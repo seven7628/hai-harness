@@ -82,6 +82,20 @@ func NewSeatbelt(workspace string, opts ...SeatbeltOption) (*Seatbelt, error) {
 	for _, p := range defaultReadOnlyOpenSubpaths {
 		s.ReadOnlySubpaths = append(s.ReadOnlySubpaths, resolveRealPath(resolveHome(s.Home, p)))
 	}
+	// 产物版本库只读（M18）：`<ws>/.artifacts` 是 V2 的唯一事实源，模型既不能用文件
+	// 工具改它（tools/builtin 的 ARTIFACT_STORE_READONLY 闸），也不能用 bash/python
+	// 绕过 —— 后者跑在沙箱里，只有内核级 deny 拦得住。
+	//
+	// 复用现成的 ReadOnlySubpaths 机制（读 allow + 策略**末尾**的 deny file-write*）：
+	// 位置必须在 workspace 的 `(allow file-write* (subpath ws))` 之后，否则那一条
+	// 宽放行会覆盖掉 deny（SBPL 后规则胜）。buildPolicy 里这段就是末尾语义，
+	// 往它后面追加规则时要注意别把 deny 挤出末尾。
+	//
+	// Windows/Linux 没有 Seatbelt：那边只有文件工具闸，bash 侧不设防（§12.2 M18
+	// 明确列为"文档化的已知限制"，不假装拦住了）。
+	if s.Workspace != "" {
+		s.ReadOnlySubpaths = append(s.ReadOnlySubpaths, filepath.Join(s.Workspace, ".artifacts"))
+	}
 	s.ReadOnlySubpaths = filterExplicitDenied(s.ReadOnlySubpaths, explicitSensitive)
 	s.Policy = s.buildPolicy()
 	if !s.noProbe {
