@@ -510,14 +510,12 @@ func (h *PreviewHost) serveInspector(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// InspectorScript 导出给测试与诊断用（内容非空 + 含契约标记由 P4 的测试断言）。
-func InspectorScript() []byte { return []byte(previewInspectorStub) }
-
-// previewInspectorStub P2 阶段的 Inspector：真正的实现是 P4 的 artifacts/inspector.js
-// （go:embed 之后由 InspectorScript 转发）。这里刻意留一个**能跑**的最小脚本而不是空串：
-// 注入它的页面不会因为 src 返回空而报语法错误，且契约标记 __HAI_ARTIFACT__ 已经在位，
-// 前端联调可以先接通道。
-const previewInspectorStub = `(function(){'use strict';window.__HAI_ARTIFACT__=window.__HAI_ARTIFACT__||{};})();`
+// InspectorScript 页面侧 Inspector 的源码（go:embed 的 artifacts/inspector.js）。
+//
+// 转发一层而不是让调用方直接 import artifacts：本文件已经是"预览宿主"对外的唯一门面，
+// 路由 /__inspector.js 与注入器里的 script src 是同一个常量（previewInspectorPath），
+// 让这两处必须一起改的东西尽量挨着。
+func InspectorScript() []byte { return artifacts.InspectorScript() }
 
 // serveEvents SSE：`reload`（有新版本）/ `beat`（心跳）。
 func (h *PreviewHost) serveEvents(w http.ResponseWriter, r *http.Request) {

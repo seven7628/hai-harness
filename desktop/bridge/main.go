@@ -1598,16 +1598,16 @@ type manager struct {
 	// 同一把锁）。懒建：没人打开预览就不该占端口。宿主持有 store 引用，因此**先关
 	// 宿主再关库**（bridge 退出时随进程结束；测试见 artifactTestManager 的收尾）。
 	previewHosts map[string]*PreviewHost
-	provCfg        *providerConfig  // 全局 provider 配置（热切换；set_provider 更新）
-	memPrefs       *memoryPrefStore // Project Memory 用户开关（设置面板；下一个会话生效）
-	out            *out
-	metrics        *FileMetricsStore // 全局指标（跨 workspace，~/.go-code/metrics.jsonl）
-	seq            atomic.Int64      // 会话 id 序号。atomic：cronTick 与 dreamTick 两个 goroutine 都会调 genID
-	embed          embedBridge       // M2：嵌入式浏览器 CDP 转发器（跨工作区共享单个内嵌视图）
-	cron           *cron.Store       // 全局定时任务库（跨会话；~/.go-code/cron.json + 运行账本）
-	cronCtx        context.Context
-	cronCancel     context.CancelFunc
-	oauthWaiter    oauthPromptWaiter // OAuth 登录 manual 输入等待表（oauth_prompt_answer 命令回填）
+	provCfg      *providerConfig  // 全局 provider 配置（热切换；set_provider 更新）
+	memPrefs     *memoryPrefStore // Project Memory 用户开关（设置面板；下一个会话生效）
+	out          *out
+	metrics      *FileMetricsStore // 全局指标（跨 workspace，~/.go-code/metrics.jsonl）
+	seq          atomic.Int64      // 会话 id 序号。atomic：cronTick 与 dreamTick 两个 goroutine 都会调 genID
+	embed        embedBridge       // M2：嵌入式浏览器 CDP 转发器（跨工作区共享单个内嵌视图）
+	cron         *cron.Store       // 全局定时任务库（跨会话；~/.go-code/cron.json + 运行账本）
+	cronCtx      context.Context
+	cronCancel   context.CancelFunc
+	oauthWaiter  oauthPromptWaiter // OAuth 登录 manual 输入等待表（oauth_prompt_answer 命令回填）
 	// imPlugin IM 集成插件 —— **连接面进程级共享 + 归属面（agent/group/workspace）隔离**。
 	//
 	// 两层要分清（BR-21 修法，与 hookTrust 同一口径）：
