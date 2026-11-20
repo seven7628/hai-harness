@@ -406,19 +406,50 @@
   </ul>
 </div>
 
-<h3>3.5 Wave 2（本轮不做，依赖 Wave 1 合并后）</h3>
+<h3>3.5 Wave 2 · 预览宿主与工具面（本轮继续交付）</h3>
+<div class="card">
+  <p style="margin-top:0"><b>Wave 2 的瓶颈是预览宿主</b>：有了签名 URL 与注入，才有"右栏标签 → 选区 → 引用 → 工具面 → 自检"。
+  其余三块（守卫/工具/导出）与之并行。</p>
+</div>
 <table>
-  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>对应文档</th><th>状态</th></tr></thead>
+  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>文件</th><th>验收</th><th>commit</th><th>状态</th></tr></thead>
   <tbody>
-    <tr><td><b>W2-1</b></td><td>预览宿主：HTTP + 签名 + <code>view_token</code> + 注入 <code>data-src</code> + SSE</td><td>A6</td><td>§10 / M1–M4 / N10 / N12</td><td><span class="pill s-next">NEXT</span></td></tr>
-    <tr><td><b>W2-2</b></td><td>右栏 <code>kind:"artifact"</code> Surface + 原生视图承载</td><td>W2-1</td><td>§14.11 / F11–F23</td><td><span class="pill s-next">NEXT</span></td></tr>
-    <tr><td><b>W2-3</b></td><td>选区协议 + 写守卫（引擎前闸）+ 注入</td><td>W2-1</td><td>§8.2 / §9 / §14.9–14.14 / N13/N14/M10/M16</td><td><span class="pill s-next">NEXT</span></td></tr>
-    <tr><td><b>W2-4</b></td><td>自检闭环 + 回灌</td><td>W2-1</td><td>§15</td><td><span class="pill s-next">NEXT</span></td></tr>
-    <tr><td><b>W2-5</b></td><td>产物工具 11 个 + CodeMode 暴露</td><td>A6</td><td>§6.1 / §11 / M15</td><td><span class="pill s-next">NEXT</span></td></tr>
-    <tr><td><b>W2-6</b></td><td>导出（HTML/PDF/MD/PNG/ZIP）+ 进度</td><td>W2-1</td><td>§16</td><td><span class="pill s-next">NEXT</span></td></tr>
-    <tr><td><b>W2-7</b></td><td>Design type / 画布 / 设计系统</td><td>W2-2</td><td>§17</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td><b>P1</b></td><td><code>artifacts/htmlutil.go</code>：<code>lineIndex</code>（字节→行列）、<code>withAttr</code>（只追加/无引号/自闭合）、<code>injectPreview</code>（base + inspector + data-src，不插换行）</td><td>—</td><td><code>artifacts/htmlutil.go</code>、测试</td><td>§14.1 的四条约束各一条用例；2MB 走 partial；无 <code>&lt;head&gt;</code> 不崩</td><td class="commit">feat(artifacts): P1 html injection utilities</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td><b>P2</b></td><td><code>desktop/bridge/preview_host.go</code>：127.0.0.1 随机端口、HMAC 签名（含 wsKey）、Host/Origin 校验、<code>view_token</code> Cookie、manifest→blob 取文件、注入、SSE（reload/beat）、50MB/413</td><td>P1</td><td><code>preview_host.go</code>、<code>preview_host_test.go</code></td><td>错签名/过期/Host 403；子资源 200；跨工作区 403；SSE 两条帧；HTML 响应含 base+inspector+data-src（磁盘未变）</td><td class="commit">feat(artifacts): P2 preview host with signed URLs</td><td><span class="pill s-todo">TODO</span></td></tr>
+    <tr><td><b>P3</b></td><td>命令：<code>artifact_cmd_preview</code>（签名 URL + viewToken）、<code>artifact_cmd_cover</code>（data URL）；publish 后触发 SSE reload</td><td>P2</td><td><code>artifact_commands.go</code>、<code>command_registry.go</code>、<code>main.go</code></td><td>preview 返回可用 URL；cover 回 data URL 且 ≤256KB；publish 后打开的页面收到 reload</td><td class="commit">feat(artifacts): P3 preview and cover commands</td><td><span class="pill s-todo">TODO</span></td></tr>
+    <tr><td><b>P4</b></td><td>Inspector 脚本 <code>artifacts/inspector.js</code>（<code>go:embed</code>）：hover/点选/框选/文本/面包屑/高亮；<code>postMessage</code> nonce 握手；引用模式默认关</td><td>P1</td><td><code>artifacts/inspector.js</code></td><td>脚本 <code>node --check</code> 通过；选择器生成与 2KB 裁剪有单测（Go 侧对 JS 的契约用 fixture 断言）</td><td class="commit">feat(artifacts): P4 inspector script</td><td><span class="pill s-todo">TODO</span></td></tr>
+    <tr><td><b>G1</b></td><td><code>artifacts/guard.go</code>（N14）：Scope + Check（write_file/edit_file 路径、run_python 声明 outputs、bash 一律拒）</td><td>—</td><td><code>artifacts/guard.go</code>、测试</td><td>路径归一化后比较；无 scope 放行；bash/未声明 outputs 拒</td><td class="commit">feat(artifacts): G1 write guard core</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td><b>G2</b></td><td>引擎执行前闸（M16）：<code>tools/engine.go</code> <code>execute()</code>；覆盖 direct + nested</td><td>G1</td><td><code>tools/engine.go</code>、测试</td><td>direct/nested 都被拦；停用后放行；错误码进 tool_result</td><td class="commit">feat(artifacts): G2 engine write gate</td><td><span class="pill s-todo">TODO</span></td></tr>
+    <tr><td><b>G3</b></td><td><code>artifacts/selection.go</code>（N13）：SelectionRef、去重键（不含 version）、2KB 裁剪、<code>sent</code>、Pending、会话清理</td><td>—</td><td><code>artifacts/selection.go</code>、测试</td><td>去重键稳定；裁剪不破 JSON；AgentEnd 只清 sent</td><td class="commit">feat(artifacts): G3 selection refs store</td><td><span class="pill s-todo">TODO</span></td></tr>
+    <tr><td><b>G4</b></td><td>bridge：<code>artifact_cmd_selection</code> + M10 注入（CmdAsk/CmdAskBatch/agent_send，唯一写点）</td><td>G3</td><td><code>artifact_commands.go</code>、<code>main.go</code>、测试</td><td>注入**恰好一次**；四条发送路径一致；无选区不加空块</td><td class="commit">feat(artifacts): G4 selection submission and injection</td><td><span class="pill s-todo">TODO</span></td></tr>
+    <tr><td><b>T1</b></td><td>工具 6 个：<code>artifact_publish</code>/<code>promote</code>/<code>edit</code>/<code>artifact_refs_get</code>/<code>source_get</code>/<code>source_find</code> + 注册与暴露（M15）</td><td>—</td><td><code>tools/builtin/artifact.go</code>、<code>agents/mode.go</code>、<code>tools/exposure.go</code>、测试</td><td>plan 模式不可见写类；CodeMode 可调；<code>source_get</code> context≤20；edit 的 old_str 唯一校验</td><td class="commit">feat(artifacts): T1 artifact tools and exposure</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td><b>T2</b></td><td><code>AgentEnd.ArtifactVersions</code>（M7）+ reducer 透传</td><td>T1</td><td><code>events/agent.go</code>、<code>view_reducer.go</code>、测试</td><td>旧日志空；reducer 原样带出；12 条用例不回归</td><td class="commit">feat(artifacts): T2 artifact versions projection</td><td><span class="pill s-todo">TODO</span></td></tr>
+    <tr><td><b>X1</b></td><td><code>artifacts/export.go</code>：HTML（内联资源、剥离 data-src/inspector）、Markdown（warnings）、ZIP（仅 Files）</td><td>—</td><td><code>artifacts/export.go</code>、测试</td><td>导出只读版本快照；产物目录不含注入；50MB 上限；命名 <code>&lt;title&gt;-&lt;v&gt;.ext</code></td><td class="commit">feat(artifacts): X1 export html markdown zip</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td><b>X2</b></td><td><code>artifact_cmd_export</code> + <code>artifact_export</code> 工具接线</td><td>X1、T1</td><td><code>artifact_commands.go</code>、<code>tools/builtin/artifact.go</code></td><td>命令与工具同一实现；返回绝对路径 + warnings</td><td class="commit">feat(artifacts): X2 export command and tool</td><td><span class="pill s-todo">TODO</span></td></tr>
   </tbody>
 </table>
+
+<h3>3.6 Wave 2 后续（依赖 P2 合并）</h3>
+<table>
+  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>说明</th><th>状态</th></tr></thead>
+  <tbody>
+    <tr><td><b>U1</b></td><td>右栏 <code>kind:"artifact"</code> Surface + 原生视图承载（<code>nativeHost</code>/<code>previewEmbedActive</code> 按标签）</td><td>P2</td><td>§14.11.1 的 12 处 + §14.11.3</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td><b>U2</b></td><td>卡片「打开」改为 <code>openArtifactTab</code>（替换 <code>openFile</code> 降级）</td><td>U1</td><td>C3 里已留替换点</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td><b>V1</b></td><td>自检闭环（debugger 收集 + 双视口截图 + 回灌，≤2 轮）</td><td>P2</td><td>§15</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td><b>S1</b></td><td>选区 UI：引用模式开关、chip、intent、<code>artifact_ready</code> 后高亮</td><td>U1、G4</td><td>§14.9/§14.10</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td><b>E4</b></td><td>E2E：预览 URL 打开 → 点选 → chip → 发送 → 请求含 <code>&lt;selection&gt;</code></td><td>U1、S1</td><td>交付门禁</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td><b>W2-7</b></td><td>Design type / 画布 / 设计系统</td><td>U1</td><td>§17</td><td><span class="pill s-next">NEXT</span></td></tr>
+  </tbody>
+</table>
+
+<div class="card warn">
+  <p style="margin-top:0"><b>Wave 2 泳道与合并顺序</b></p>
+  <ul class="chk">
+    <li><b>P</b> <code>w2-preview</code> → <b>G</b> <code>w2-guard</code> → <b>T</b> <code>w2-tools</code> → <b>X</b> <code>w2-export</code>（四者文件面基本不重叠：P=bridge/artifacts、G=artifacts/tools/engine/bridge、T=tools/builtin/agents、X=artifacts/export）</li>
+    <li>冲突热点：<code>artifact_commands.go</code>（P3/G4/X2 都加命令）→ 合并顺序 P → G → X，后合并者重排常量</li>
+    <li>P2 合并后才允许开 U1（否则没有 URL 可加载）</li>
+  </ul>
+</div>
 
 <h2 id="gate">4. Review 门禁清单（主会话逐条打勾）</h2>
 <div class="grid2">

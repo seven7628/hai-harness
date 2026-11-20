@@ -3566,4 +3566,63 @@ Wave 1（19 个任务）已按 `docs/artifacts-tasks.html` 全部合并进 `main
 
 ---
 
+## 29. 实施记录（Wave 2 落地 + 验收，2026-11-20）
+
+Wave 2（选区/守卫/预览宿主/工具/导出）已合并进 `main`，随后完成一次**全方位验收**
+（Review + E2E + 性能）。完整证据、缺口清单与收尾计划见
+**`docs/ARTIFACTS_V2_ACCEPTANCE_2026-11-20.md`**，本节只记偏差与结论。
+
+### 29.1 合并结果
+
+| 泳道 | 分支 | 合并 commit | 内容 |
+|---|---|---|---|
+| G | `w2-guard` | `4f5a9a7` | 写守卫纯函数 + 引擎前闸 + 选区引用表 + bridge 接线 |
+| P | `w2-preview` | `ae955af` | 预览宿主（签名 URL/`view_token`/SSE）+ 注入工具 + inspector |
+| T | `w2-tools` | `4076eb6` | 6 个 Agent 工具 + 版本投影 |
+| X | `w2-export` | `86bf5e3` | 导出（HTML/Markdown/ZIP） |
+| 验收修复 | main | `0517fe7`、`0c2b8a0` | 守卫激活 + `artifact_refs_get` 接线；选区"送达才算已发"；导出错误码三分法 |
+
+### 29.2 Wave 2 新增偏差（接 §28.2 编号）
+
+| # | 本文 | 实现 | 影响 / 何时补齐 |
+|---|---|---|---|
+| 11 | §8.2 守卫生命周期表（"唯一 activator = bridge 选区提交回调"） | 初版只交了纯函数与引擎闸，**没有 activator**（`Check` 恒放行）；`0517fe7` 补上：`Engine.SetWriteGuard` + 单一装配点 + 选区提交激活 + AgentEnd/删除会话解除 | 已闭环，`artifact_guard_wire_test.go` 4 条钉住 |
+| 12 | §6.1 `artifact_refs_get` 读本会话 pending 引用 | 初版 `ArtifactDeps.Refs` 恒 nil（工具恒返回空）；`0517fe7` 补 `artifactRefsProvider` 投影 | 已闭环（`TestArtifactSelectionRefsProjectsPending`） |
+| 13 | §9.3 "标记必须与真正入队同步" | 初版 `injectSelection` 先 `MarkSent` 再返回，`Ask`/`agent_send` 失败即丢引用；`0c2b8a0` 改为入队成功后标记 | 已闭环 |
+| 14 | §14.15.3 点卡片 = 开 `kind:"artifact"` 标签 | **未实现**（U1）：`openFile` 降级仍在，`listSurfaces()` 无 `artifact` kind | 预览宿主已可用但无 UI 消费者；U1 是下一批 P0 |
+| 15 | §14.15 版本过期横幅 + "选区已失效"文案 | 只有封面右上 4px 圆点 + `title` tooltip（E4） | 用户几乎看不到失效提示 |
+| 16 | §15 自检闭环 | **未实现**（V1）：无 pageerror 采集与回灌 | 坏页面可直接交付 |
+| 17 | §16 导出对用户可见 | 库层 + 12 条单测已落地；`artifact_cmd_export` 未注册、`Export*` 无调用点 | 导出不可达（X2） |
+| 18 | §12.2 的 11 个工具（Phase 1 = 10） | 落了 6 个；缺 `artifact_export` / `preview_locate` / `preview_screenshot` / `preview_inspect` / `designsystem_get` | 选区与自检的模型侧入口缺失 |
+| 19 | §20.3 "后台会话 publish 时右栏不展开、只出现未读点" | **未实现**：`unreadViews` 只服务 web 标签 | 后台会话产物无提示 |
+| 20 | §20.6 门槛 #1（冷启动 ≤150ms） | **干净重启 23.35ms（达标）**；**崩溃重启（journal 4096 行）1396ms = 门槛 9.3 倍** | 按 §20.6 规定须回 §22 重评对账策略；修法见验收报告 §5.1 |
+| 21 | §20.6 门槛 #8（blob 读缓存命中 ≥80%） | **未实现**：`ReadVersionFile` 每次读盘 + 重算 sha256，命中率 0% | 需文档层拍板"哈希复核 vs 缓存" |
+| 22 | §20.6 门槛 #6（快照 diff ≤80ms @2w） | p50 72.0ms / p95 74.2ms（达标），bench 单次峰值 85ms | 边际达标，大工作区需留意 |
+
+### 29.3 验收证据（可复现）
+
+| 项 | 命令 | 结果 |
+|---|---|---|
+| 编译 / 静态 | `go build ./...`；`go vet ./artifacts/ ./tools/ ./desktop/bridge/` | 通过 |
+| Go 单元/集成 | `go test ./artifacts/ ./agents/ ./tools/ ./events/ ./desktop/bridge/ -count=1` | 全绿（bridge 整包 180s） |
+| Go E2E | `go test ./artifacts/ -run 'TestE1'`；`go test ./agents/ -run 'Artifact'` | 3/3、8/8 |
+| 前端类型 | `npx tsc --noEmit` + `tsc -p tsconfig.electron.json --noEmit` | 0 错误 |
+| 前端 E2E | `npm run e2e:artifacts-page`、`npm run e2e:artifacts` | 23/23、90/90 断言 |
+| 性能 | `PERF_LAB=1 go test ./artifacts/ -run 'TestPerfGate'`；`go test ./artifacts/ -bench InjectPreview` | 见验收报告 §5（6 达标 / 1 边际 / 2 越线） |
+
+> 取证坑（已踩过一次，写进这里防复现）：`artifacts/e2e_test.go` 的用例前缀是 `TestE1`，
+> 用 `-run 'E2E'` 会得到 `[no tests to run]` 的**假绿**。
+
+### 29.4 交付边界（更新 §28.4）
+
+- **闭环**：发现（文件系统唯一事实源）→ 版本化 → 管理页（卡片/封面/搜索/排序/重命名/删除/只读态）
+  → 预览（签名 URL + `view_token` + SSE + inspector）→ 选区引用（命令面 + 3 条注入路径）
+  → 写守卫（引擎前闸，覆盖 direct/nested/子 agent）→ 编辑（`base_version`）。
+- **未闭环**：右栏 `kind:"artifact"` 标签（U1）、选区 chip（S1）、自检回灌（V1）、
+  过期横幅（E4）、导出命令面（X2）、5 个工具、会话作用域未读点。
+- 因此产品主承诺"产物在右栏里可点、可选、可引用"**仍未闭环**；当前闭环是
+  "**可发现、可版本化、可管理、可预览（API 层）、可引用（命令层）、可守范围**"。
+
+---
+
 _文档结束。实现与本文不一致处，必须回写本文对应章节。_
