@@ -275,6 +275,21 @@ type Block struct {
 	// 挂靠会丢展示；与 divider 同属「运行结束追加标记块」的既有先例。
 	Artifacts          []ArtifactRef `json:"artifacts,omitempty"`
 	ArtifactsTruncated bool          `json:"artifacts_truncated,omitempty"`
+
+	// ArtifactVersions 本轮发布的产物版本投影（AgentEnd.ArtifactVersions 原样透传，
+	// Artifacts V2 §12.2 M7）。与 Artifacts 并存而不是合并：Artifacts 是「改了哪些
+	// 文件」（文件级），这里是「哪些产物有了第几版」（产物级），同一个产物可含多文件。
+	// omitempty + 旧 checkpoint 无此键 ⇒ 老日志反序列化得到 nil，渲染层按「无版本」处理。
+	ArtifactVersions []ArtifactVersionRef `json:"artifact_versions,omitempty"`
+}
+
+// ArtifactVersionRef 是 events.ArtifactVersionRef 的 checkpoint 稳定投影（§12.2 M7）。
+// 字段一一对应、不裁剪：这一层是 wire schema，前端与 replay 都按它读。
+type ArtifactVersionRef struct {
+	Path       string `json:"path"`
+	ArtifactID string `json:"artifact_id"`
+	Version    int    `json:"version"`
+	VersionID  string `json:"version_id"`
 }
 
 // NestedCall 是 core.NestedCallRecord 的稳定投影（checkpoint schema，独立于 core 的演进）。
@@ -2997,6 +3012,11 @@ func (r *ViewReducer) applyAgentEndLocked(e *events.AgentEnd) {
 				b.Artifacts = artifactRefs(e.Artifacts)
 				b.ArtifactsTruncated = e.ArtifactsTruncated
 			}
+			// 版本投影与 Artifacts 分开透传：本轮可能只 publish 了（没改文件），
+			// 也可能只改了文件（没 publish）——两者互不蕴含。
+			if len(e.ArtifactVersions) > 0 {
+				b.ArtifactVersions = artifactVersionRefs(e.ArtifactVersions)
+			}
 			r.blocks[idx] = b
 			r.markBlockDirty(b.ID)
 		}
@@ -3107,7 +3127,8 @@ func appendArtifactsBlockLocked(r *ViewReducer, blocks []Block, e *events.AgentE
 	}
 	return append(blocks, Block{
 		Kind: blockKindArtifacts, ID: r.nextBlockID(), RunID: e.RunId,
-		Artifacts: refs, ArtifactsTruncated: e.ArtifactsTruncated, Ts: millis(now),
+		Artifacts: refs, ArtifactsTruncated: e.ArtifactsTruncated,
+		ArtifactVersions: artifactVersionRefs(e.ArtifactVersions), Ts: millis(now),
 	})
 }
 
@@ -3119,6 +3140,21 @@ func artifactRefs(in []core.Artifact) []ArtifactRef {
 			Name: a.Name, Path: a.Path, Kind: a.Kind,
 			Added: a.Added, Removed: a.Removed,
 			Size: a.Size, Lines: a.Lines, SHA256: a.SHA256,
+		})
+	}
+	return out
+}
+
+// artifactVersionRefs 把事件侧版本投影拷贝成 checkpoint 形态（无输入 = nil，
+// 不落空数组：omitempty 才有意义）。
+func artifactVersionRefs(in []events.ArtifactVersionRef) []ArtifactVersionRef {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ArtifactVersionRef, 0, len(in))
+	for _, v := range in {
+		out = append(out, ArtifactVersionRef{
+			Path: v.Path, ArtifactID: v.ArtifactID, Version: v.Version, VersionID: v.VersionID,
 		})
 	}
 	return out
@@ -4152,6 +4188,8 @@ func cloneBlocks(in []Block) []Block {
 		// Artifacts 是切片：值拷贝 out[i]=b 会共享底层数组，必须显式复制
 		// （否则 Snapshot 的深拷贝语义被破坏——调用方 append 会写到共享数组）。
 		b.Artifacts = append([]ArtifactRef{}, b.Artifacts...)
+		// ArtifactVersions 同理（切片共享底层数组会破坏 Snapshot 的深拷贝语义）。
+		b.ArtifactVersions = append([]ArtifactVersionRef{}, b.ArtifactVersions...)
 		if b.ErrorInfo != nil {
 			ei := *b.ErrorInfo
 			b.ErrorInfo = &ei

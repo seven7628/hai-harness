@@ -1,0 +1,449 @@
+package builtin
+
+// 产物 Agent 工具的单测（Artifacts V2 §6.1 / §6.3 / §6.4 / §6.5 / §28.2-1）。
+//
+// 覆盖的是**协议行为**而不是实现细节：正常发布、四类失败码、幂等短路、promote 不覆盖、
+// edit 的唯一匹配/三种错误码/上限、source_get 越界、source_find 空结果、plan 模式可见性。
+// 每条断言都对应规格里的一句可观测承诺 —— 改实现时这些句子必须仍然成立。
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/seven7628/hai-harness/agents"
+	"github.com/seven7628/hai-harness/artifacts"
+	"github.com/seven7628/hai-harness/tools"
+)
+
+// artifactHarness 一个工作区 + 已打开的版本库 + 六个工具。
+type artifactHarness struct {
+	root  string
+	store *artifacts.Store
+	tools map[string]tools.Tool
+	deps  ArtifactDeps
+}
+
+func newArtifactHarness(t *testing.T) *artifactHarness {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "artifacts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := artifacts.Open(filepath.Join(root, ".artifacts"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	h := &artifactHarness{
+		root:  root,
+		store: st,
+		tools: map[string]tools.Tool{},
+		deps: ArtifactDeps{
+			Root:    root,
+			WSKey:   root,
+			Store:   st,
+			Session: func() string { return "s-1" },
+		},
+	}
+	for _, tl := range NewArtifactTools(h.deps) {
+		h.tools[tl.Name()] = tl
+	}
+	return h
+}
+
+// write 在工作区里落一个文件（自动建父目录）。
+func (h *artifactHarness) write(t *testing.T, rel, content string) {
+	t.Helper()
+	abs := filepath.Join(h.root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// call 调一个工具并解出 JSON 结果对象。
+func (h *artifactHarness) call(t *testing.T, name string, args map[string]any) map[string]any {
+	t.Helper()
+	tl := h.tools[name]
+	if tl == nil {
+		t.Fatalf("tool %s not built", name)
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, cerr := tl.Call(context.Background(), name, string(raw))
+	if cerr != nil {
+		t.Fatalf("%s returned Go error %v (protocol says never throw)", name, cerr)
+	}
+	var res map[string]any
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("%s result is not JSON: %q", name, out)
+	}
+	return res
+}
+
+func (h *artifactHarness) publishOK(t *testing.T, entry string) map[string]any {
+	t.Helper()
+	res := h.call(t, "artifact_publish", map[string]any{"entry": entry})
+	if res["ok"] != true {
+		t.Fatalf("publish %s failed: %v", entry, res)
+	}
+	return res
+}
+
+// TestArtifactPublishClosureAndResult §6.3：闭包 = 入口所在目录的常规文件（跳过噪声），
+// 响应必须带 closure:"phase1-dir" 与版本三件套。
+func TestArtifactPublishClosureAndResult(t *testing.T) {
+	h := newArtifactHarness(t)
+	h.write(t, "artifacts/report/index.html", "<h1>hi</h1>")
+	h.write(t, "artifacts/report/style.css", "body{}")
+	h.write(t, "artifacts/report/app.js", "1")
+	h.write(t, "artifacts/report/.DS_Store", "junk")
+	h.write(t, "artifacts/report/index.html.bak", "junk")
+	h.write(t, "artifacts/report/shared/util.css", "nested") // 子目录：Phase 1 不收
+	h.write(t, "artifacts/other/x.html", "other")            // 别的产物：不收
+
+	res := h.publishOK(t, "artifacts/report/index.html")
+	if res["closure"] != "phase1-dir" {
+		t.Fatalf("closure = %v, want phase1-dir", res["closure"])
+	}
+	if got := res["files"]; got != float64(3) {
+		t.Fatalf("files = %v, want 3 (index.html + style.css + app.js)", got)
+	}
+	if res["artifact_id"] == "" || res["version_id"] == "" {
+		t.Fatalf("result must carry artifact_id/version_id: %v", res)
+	}
+	if got := res["version"]; got != float64(1) {
+		t.Fatalf("first publish version = %v, want 1", got)
+	}
+}
+
+// TestArtifactPublishIdempotent §6.3 步骤 3.5：同内容重复 publish 不新建版本。
+func TestArtifactPublishIdempotent(t *testing.T) {
+	h := newArtifactHarness(t)
+	h.write(t, "artifacts/p/index.html", "same")
+	first := h.publishOK(t, "artifacts/p/index.html")
+	second := h.publishOK(t, "artifacts/p/index.html")
+	if first["version_id"] != second["version_id"] {
+		t.Fatalf("version_id changed on identical republish: %v vs %v", first["version_id"], second["version_id"])
+	}
+	if first["version"] != second["version"] {
+		t.Fatalf("version bumped on identical republish: %v -> %v", first["version"], second["version"])
+	}
+	// 内容变了才允许新版本。
+	h.write(t, "artifacts/p/index.html", "changed")
+	third := h.publishOK(t, "artifacts/p/index.html")
+	if third["version"] != float64(2) {
+		t.Fatalf("content change must create v2, got %v", third["version"])
+	}
+}
+
+// TestArtifactPublishEntryGuards ENTRY_MISSING / ENTRY_OUTSIDE 两条输入闸门。
+func TestArtifactPublishEntryGuards(t *testing.T) {
+	h := newArtifactHarness(t)
+	h.write(t, "artifacts/p/index.html", "x")
+
+	cases := []struct {
+		name  string
+		entry string
+		code  string
+	}{
+		{"不存在的入口", "artifacts/p/nope.html", codeEntryMissing},
+		{"不在产物区", "index.html", codeEntryOutside},
+		{"点头逃出产物区", "artifacts/../secret.html", codeEntryOutside},
+		{"绝对路径越界", "/etc/hosts", codeEntryOutside},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res := h.call(t, "artifact_publish", map[string]any{"entry": c.entry})
+			if res["ok"] != false {
+				t.Fatalf("want ok=false, got %v", res)
+			}
+			if res["code"] != c.code {
+				t.Fatalf("code = %v, want %s (message=%v)", res["code"], c.code, res["message"])
+			}
+			if res["message"] == "" {
+				t.Fatal("失败必须带一句人话（§6.2）")
+			}
+		})
+	}
+}
+
+// TestArtifactPromoteNeverOverwrites NOT_IN_SCRATCH / TARGET_EXISTS。
+func TestArtifactPromoteNeverOverwrites(t *testing.T) {
+	h := newArtifactHarness(t)
+	h.write(t, ".scratch/draft/index.html", "<p>draft</p>")
+	h.write(t, ".scratch/draft/a.css", "x")
+
+	out := h.call(t, "artifact_promote", map[string]any{"from": "artifacts/p/index.html"})
+	if out["code"] != codeNotInScratch {
+		t.Fatalf("from outside .scratch/ → %v, want NOT_IN_SCRATCH", out["code"])
+	}
+
+	res := h.call(t, "artifact_promote", map[string]any{"from": ".scratch/draft"})
+	if res["ok"] != true {
+		t.Fatalf("promote failed: %v", res)
+	}
+	if _, err := os.Stat(filepath.Join(h.root, "artifacts", "draft", "index.html")); err != nil {
+		t.Fatalf("promoted file missing: %v", err)
+	}
+
+	again := h.call(t, "artifact_promote", map[string]any{"from": ".scratch/draft"})
+	if again["code"] != codeTargetExists {
+		t.Fatalf("second promote → %v, want TARGET_EXISTS", again["code"])
+	}
+}
+
+// TestArtifactEditRules §6.4：唯一匹配 + 三种错误码 + edits 上限 + 成功即新版本。
+func TestArtifactEditRules(t *testing.T) {
+	h := newArtifactHarness(t)
+	h.write(t, "artifacts/doc/index.html", "<h1>Hello</h1>\n<p>Hello</p>\n<p>World</p>")
+	pub := h.publishOK(t, "artifacts/doc/index.html")
+	id := pub["artifact_id"].(string)
+	base := int(pub["version"].(float64))
+
+	// 0 次匹配 → OLD_STR_NOT_FOUND
+	res := h.call(t, "artifact_edit", map[string]any{
+		"artifact_id": id, "base_version": base,
+		"edits": []map[string]any{{"file": "index.html", "old_str": "Absent", "new_str": "x"}},
+	})
+	if res["code"] != codeOldStrNotFound {
+		t.Fatalf("0 matches → %v, want OLD_STR_NOT_FOUND", res["code"])
+	}
+
+	// >1 次匹配 → OLD_STR_NOT_UNIQUE
+	res = h.call(t, "artifact_edit", map[string]any{
+		"artifact_id": id, "base_version": base,
+		"edits": []map[string]any{{"file": "index.html", "old_str": "Hello", "new_str": "x"}},
+	})
+	if res["code"] != codeOldStrNotUnique {
+		t.Fatalf("2 matches → %v, want OLD_STR_NOT_UNIQUE", res["code"])
+	}
+
+	// 超过 20 条 → EDITS_TOO_MANY
+	edits := make([]map[string]any, 0, maxArtifactEditOps+1)
+	for i := 0; i <= maxArtifactEditOps; i++ {
+		edits = append(edits, map[string]any{"file": "index.html", "old_str": "World", "new_str": "W"})
+	}
+	res = h.call(t, "artifact_edit", map[string]any{"artifact_id": id, "base_version": base, "edits": edits})
+	if res["code"] != codeEditsTooMany {
+		t.Fatalf("%d edits → %v, want EDITS_TOO_MANY", len(edits), res["code"])
+	}
+
+	// 成功：唯一匹配 → 源码改完再 publish，版本 +1
+	res = h.call(t, "artifact_edit", map[string]any{
+		"artifact_id": id, "base_version": base,
+		"edits": []map[string]any{{"file": "index.html", "old_str": "<p>World</p>", "new_str": "<p>Earth</p>"}},
+	})
+	if res["ok"] != true {
+		t.Fatalf("edit failed: %v", res)
+	}
+	if res["version"] != float64(base+1) {
+		t.Fatalf("version = %v, want %d", res["version"], base+1)
+	}
+	src, err := os.ReadFile(filepath.Join(h.root, "artifacts", "doc", "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "<p>Earth</p>"; !containsStr(string(src), want) {
+		t.Fatalf("source not written before publish: %q", string(src))
+	}
+
+	// 过期 base（内容已变）→ VERSION_CONFLICT + current_version
+	res = h.call(t, "artifact_edit", map[string]any{
+		"artifact_id": id, "base_version": base,
+		"edits": []map[string]any{{"file": "index.html", "old_str": "Earth", "new_str": "Mars"}},
+	})
+	if res["code"] != codeVersionConflict {
+		t.Fatalf("stale base → %v, want VERSION_CONFLICT", res["code"])
+	}
+	if res["current_version"] != float64(base+1) {
+		t.Fatalf("VERSION_CONFLICT must carry current_version, got %v", res)
+	}
+}
+
+// TestArtifactEditUnsupportedForReact §6.4 例外：*.tsx/*.jsx 不走字符串替换。
+func TestArtifactEditUnsupportedForReact(t *testing.T) {
+	h := newArtifactHarness(t)
+	h.write(t, "artifacts/app/index.tsx", "export default () => null")
+	pub := h.publishOK(t, "artifacts/app/index.tsx")
+	res := h.call(t, "artifact_edit", map[string]any{
+		"artifact_id": pub["artifact_id"], "base_version": pub["version"],
+		"edits": []map[string]any{{"file": "index.tsx", "old_str": "null", "new_str": "1"}},
+	})
+	if res["code"] != codeUnsupported {
+		t.Fatalf("react edit → %v, want UNSUPPORTED", res["code"])
+	}
+}
+
+// TestArtifactRefsGetEmptyNilsInjection 无注入（nil）= 空列表，不是报错。
+func TestArtifactRefsGetEmptyNilsInjection(t *testing.T) {
+	h := newArtifactHarness(t)
+	res := h.call(t, "artifact_refs_get", map[string]any{})
+	if res["ok"] != true {
+		t.Fatalf("refs_get failed: %v", res)
+	}
+	refs, okArr := res["refs"].([]any)
+	if !okArr || len(refs) != 0 {
+		t.Fatalf("refs = %v, want empty array", res["refs"])
+	}
+}
+
+// TestArtifactRefsGetPassesSessionRefs 注入后必须原样投影，且带会话 id。
+func TestArtifactRefsGetPassesSessionRefs(t *testing.T) {
+	h := newArtifactHarness(t)
+	var gotSID string
+	h.deps.Refs = func(sid string) []SelectionRef {
+		gotSID = sid
+		return []SelectionRef{{ArtifactID: "art_1", VersionID: "v1", Kind: "element", Selector: "#hero"}}
+	}
+	for _, tl := range NewArtifactTools(h.deps) {
+		h.tools[tl.Name()] = tl
+	}
+	res := h.call(t, "artifact_refs_get", map[string]any{})
+	if gotSID != "s-1" {
+		t.Fatalf("Refs got session %q, want s-1", gotSID)
+	}
+	refs := res["refs"].([]any)
+	if len(refs) != 1 {
+		t.Fatalf("refs = %v", refs)
+	}
+	first := refs[0].(map[string]any)
+	if first["artifact_id"] != "art_1" || first["version_id"] != "v1" || first["selector"] != "#hero" {
+		t.Fatalf("ref projection mismatch: %v", first)
+	}
+}
+
+// TestSourceGetRanges source_get：正常片段 + 越界 OUT_OF_RANGE + 产物区外拒绝。
+func TestSourceGetRanges(t *testing.T) {
+	h := newArtifactHarness(t)
+	h.write(t, "artifacts/s/index.html", "l1\nl2\nl3\nl4")
+
+	res := h.call(t, "source_get", map[string]any{"path": "artifacts/s/index.html", "line": 2, "context_lines": 1})
+	if res["ok"] != true {
+		t.Fatalf("source_get failed: %v", res)
+	}
+	if res["snippet"] != "l1\nl2\nl3" {
+		t.Fatalf("snippet = %q", res["snippet"])
+	}
+	if res["total_lines"] != float64(4) {
+		t.Fatalf("total_lines = %v", res["total_lines"])
+	}
+
+	res = h.call(t, "source_get", map[string]any{"path": "artifacts/s/index.html", "line": 99})
+	if res["code"] != codeOutOfRange {
+		t.Fatalf("line 99 → %v, want OUT_OF_RANGE", res["code"])
+	}
+
+	res = h.call(t, "source_get", map[string]any{"path": "README.md", "line": 1})
+	if res["code"] != codeEntryOutside {
+		t.Fatalf("outside artifacts/ → %v, want ENTRY_OUTSIDE", res["code"])
+	}
+}
+
+// TestSourceFindCandidates source_find：命中 ≤5 + 空结果是成功而非错误。
+func TestSourceFindCandidates(t *testing.T) {
+	h := newArtifactHarness(t)
+	for i := 0; i < 8; i++ {
+		h.write(t, filepath.ToSlash(filepath.Join("artifacts", "many", namespaced(i))), "needle here\n")
+	}
+	res := h.call(t, "source_find", map[string]any{"query": "needle"})
+	if res["ok"] != true {
+		t.Fatalf("source_find failed: %v", res)
+	}
+	cands := res["candidates"].([]any)
+	if len(cands) != maxArtifactSourceFindCandidates {
+		t.Fatalf("candidates = %d, want %d", len(cands), maxArtifactSourceFindCandidates)
+	}
+	if res["truncated"] != true {
+		t.Fatalf("8 matches must report truncated=true: %v", res)
+	}
+
+	empty := h.call(t, "source_find", map[string]any{"query": "no-such-text-anywhere"})
+	if empty["ok"] != true {
+		t.Fatalf("empty result must still be ok:true, got %v", empty)
+	}
+	if got := empty["candidates"].([]any); len(got) != 0 {
+		t.Fatalf("candidates = %v, want empty", got)
+	}
+}
+
+// TestArtifactToolsPlanVisibility §6.5 第 2/3 道闸门：写类在 plan 模式不可见，
+// 只读三个可见（用 agents.PlanMode 的真实判据断言，而不是自己复述规则）。
+func TestArtifactToolsPlanVisibility(t *testing.T) {
+	h := newArtifactHarness(t)
+	plan := agents.PlanMode()
+
+	readOnly := map[string]bool{
+		"artifact_refs_get": true,
+		"source_get":        true,
+		"source_find":       true,
+	}
+	writers := []string{"artifact_publish", "artifact_promote", "artifact_edit"}
+
+	for _, name := range writers {
+		tl := h.tools[name]
+		if tl == nil {
+			t.Fatalf("tool %s not built", name)
+		}
+		if plan.AllowTool(tl) {
+			t.Fatalf("plan 模式不得看见写类工具 %s", name)
+		}
+		if _, ok := tl.(agents.PlanSafeTool); ok && tl.(agents.PlanSafeTool).PlanSafe() {
+			t.Fatalf("写类工具 %s 不得声明 PlanSafe", name)
+		}
+	}
+	for name := range readOnly {
+		tl := h.tools[name]
+		if tl == nil {
+			t.Fatalf("tool %s not built", name)
+		}
+		if !plan.AllowTool(tl) {
+			t.Fatalf("plan 模式必须看见只读工具 %s", name)
+		}
+		ps, isPlanSafe := tl.(agents.PlanSafeTool)
+		if !isPlanSafe || !ps.PlanSafe() {
+			t.Fatalf("只读工具 %s 必须声明 PlanSafe", name)
+		}
+	}
+}
+
+// TestArtifactToolsCallableFromScript §6.5 第 4 道闸门：六个都可被 CodeMode 脚本调用。
+func TestArtifactToolsCallableFromScript(t *testing.T) {
+	h := newArtifactHarness(t)
+	for name, tl := range h.tools {
+		if !tools.CallableFromScript(tl) {
+			t.Fatalf("%s 必须可被脚本调用（exposure=direct）", name)
+		}
+		if !tools.DeclaredToModel(tl) {
+			t.Fatalf("%s 必须声明给模型", name)
+		}
+		if got := tools.ToolExposureOf(tl); got != tools.ExposureDirect {
+			t.Fatalf("%s exposure = %v, want direct", name, got)
+		}
+	}
+}
+
+func namespaced(i int) string {
+	return "f" + string(rune('a'+i)) + ".html"
+}
+
+func containsStr(haystack, needle string) bool {
+	return len(haystack) >= len(needle) && (haystack == needle ||
+		len(needle) == 0 || indexOf(haystack, needle) >= 0)
+}
+
+func indexOf(haystack, needle string) int {
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		if haystack[i:i+len(needle)] == needle {
+			return i
+		}
+	}
+	return -1
+}

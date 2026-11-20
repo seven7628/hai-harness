@@ -96,7 +96,31 @@ type AgentEnd struct {
 	// ArtifactsTruncated 产出数超过上限（maxArtifacts）被截断，宿主提示残余数量。
 	ArtifactsTruncated bool `json:"artifacts_truncated,omitempty"`
 
+	// ArtifactVersions 产物 → 版本的映射（Artifacts V2 §12.2 M7）：本轮哪些入口文件
+	// 有了第几版、哪个内容哈希。**与 Artifacts 分开**：Artifacts 回答「本轮改了哪些
+	// 文件」，这里回答「哪些产物被我发布成了哪一版」—— 前者的键是文件路径，后者的键
+	// 是产物入口，两者数量与语义都不同（一个产物可以含 6 个文件）。
+	//
+	// 填充方是宿主（RunOptions.ArtifactVersions 回调）而不是 agents 包：版本库在宿主
+	// 手里（desktop/bridge 按工作区缓存 Store），agents 不认识 artifacts/ 的写入口。
+	// 拿不到版本库时**留空**是设计允许的（SDK 独立使用、旧日志、未接版本库的宿主），
+	// 所以 omitempty —— 空数组不写进 JSON，checkpoint 体积逐字节不变。
+	ArtifactVersions []ArtifactVersionRef `json:"artifact_versions,omitempty"`
+
 	EventType EventType `json:"event_type"`
+}
+
+// ArtifactVersionRef 产物入口 → 版本的投影（checkpoint 稳定 schema）。
+//
+// 单独成类型而不是复用 artifacts.ArtifactVersion：事件包不能反向依赖版本库实现
+// （事件是 wire 格式，要能在任何宿主/前端还原），且这里只需要四个字段。Path 与
+// core.Artifact.Path 同一口径（工作区根相对 + posix），前端据此把「产出卡片」与
+// 「产物版本」对到同一个文件上。
+type ArtifactVersionRef struct {
+	Path       string `json:"path"`        // 入口相对路径（与 core.Artifact.Path 对得上）
+	ArtifactID string `json:"artifact_id"` // 产物稳定 id（art_xxxxxxxx）
+	Version    int    `json:"version"`     // 第几版（1 起）
+	VersionID  string `json:"version_id"`  // 内容哈希（选区失效判定基准，§5.5）
 }
 
 func (a *AgentEnd) Type() EventType {

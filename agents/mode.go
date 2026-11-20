@@ -138,6 +138,12 @@ func WrapApprover(inner events.Approver, mode *Mode) events.Approver {
 // PlanMode 预置：只读规划。只读工具 + plan 安全子 agent 可见（Auto 放行），
 // 修改工具不可见（执行防御拒绝），SystemHint 指导输出计划。
 // 行为约束靠机制（工具不可见 = 无法调用），Hint 仅提升计划输出质量，可改可关。
+//
+// 产物工具（Artifacts V2 §6.5 第 2/3 道闸门）也走这条判据，不另立白名单：
+// artifact_refs_get / source_get / source_find 声明 ReadOnly_ + PlanSafe ⇒ 规划时可见；
+// artifact_publish / artifact_promote / artifact_edit 两者皆否 ⇒ 规划时不可见。
+// 两个维度必须**同源**（schema 过滤与执行前防御读的是同一个 AllowTool），
+// 否则就会出现「看不见但调得动」。
 func PlanMode() *Mode {
 	return &Mode{
 		Name: "plan",

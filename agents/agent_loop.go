@@ -980,6 +980,15 @@ type RunOptions struct {
 	// 二者均 nil = 中断路由不可用（直接运行、无宿主的场景）。
 	BatchCreated func(b *tools.BatchController)
 	BatchClosed  func(b *tools.BatchController)
+
+	// ArtifactVersions 产物版本投影的来源（Artifacts V2 §12.2 M7）：在 collector.collect()
+	// 之后、AgentEnd 发出之前调用一次，返回值原样放进 AgentEnd.ArtifactVersions。
+	//
+	// 为什么是可选回调而不是 agents 直接读版本库：Store 在宿主手里（按工作区缓存、
+	// 生命周期比 loop 长），agents 包也不该认识产物区的写入语义。nil = 不填充
+	// （SDK 独立使用 / 未接版本库的宿主）——字段因此必须可空，这是设计允许的状态，
+	// 不是「忘了接线」的静默降级：旧日志里这个字段本来就为空。
+	ArtifactVersions func() []events.ArtifactVersionRef
 }
 
 // Run 执行一次 agent 运行（无插话），返回携带最终状态与累计结果的 AgentContext。
@@ -1525,6 +1534,11 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 	// 产出汇总（纯内存，见 agents/artifacts.go）：在任何结束原因下都携带——
 	// 中断/失败前写入的文件是真实产出，不应因为 run 未正常结束而丢失。
 	artifacts, artifactsTruncated := collector.collect()
+	// 版本投影（§12.2 M7）：宿主钩子；nil = 空（字段可空是设计允许的）。
+	var artifactVersions []events.ArtifactVersionRef
+	if opts.ArtifactVersions != nil {
+		artifactVersions = opts.ArtifactVersions()
+	}
 	ac.Handler(ac.ctx, &events.AgentEnd{
 		Index:              int64(ac.Iteration),
 		Content:            lastContent,
@@ -1536,6 +1550,7 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 		ErrorKind:          errKind,
 		Artifacts:          artifacts,
 		ArtifactsTruncated: artifactsTruncated,
+		ArtifactVersions:   artifactVersions,
 		RunId:              ac.RunId,
 		TaskId:             opts.TaskId, // 与 AgentStart 同源：前端终态收敛兜底锚点
 		ParentRunId:        ac.ParentRunId,
