@@ -6349,6 +6349,35 @@ func wireAgentResume(bs *bridgeSession, eng *tools.Engine) {
 	}
 }
 
+// artifactStoreProvider 宿主注入的版本库取用器（nil = 未接线：产物工具不注册）。
+//
+// 为什么是包级注入点而不是 newSessionEngine 的参数：后者已有 20+ 参数、10 处调用点
+// （含 6 个测试文件），加参会为每个调用点凭空造一个假版本库，与 pythonRuntime 的
+// 结论同一个道理（见 pythonRuntime 注释）。唯一写者是 serve()（构造 manager 之后、
+// 任何会话装配之前），此后只读 ⇒ 无并发写。
+//
+// 为什么不在这里自己 Open 一个：desktop/bridge/artifact_commands.go 的
+// manager.artifactStore 按工作区缓存实例，多开一个 Store 会让两个实例各自持有
+// journal 与 L1 索引（同目录双写 = 版本号互相覆盖）。
+var artifactStoreProvider func(ws string) (*artifacts.Store, error)
+
+// artifactWSKey 版本库的稳定工作区键（= 工作区真实路径）。
+//
+// 与 artifactWorkspace 同口径（EvalSymlinks）：同一个项目经软链接打开时必须落进同一份
+// 索引，否则 R1 的隔离会变成「同一工作区自己跟自己串不到一起」。装配期只有路径没有
+// command，所以单独成函数而不是复用那个方法。
+func artifactWSKey(ws string) string {
+	abs, err := filepath.Abs(ws)
+	if err != nil {
+		return filepath.Clean(ws)
+	}
+	abs = filepath.Clean(abs)
+	if real, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		return real
+	}
+	return abs
+}
+
 // newSessionEngine 项目 / Hub 会话的工具引擎（record/journal 的会话子树根 = wsSessionsDir(workspace)）。
 //
 // 插件虚拟 Project 走 newSessionEngineAt（sessionsRoot 由 runtime 提供，见 09 §4.3 第 3 点）；
@@ -6429,6 +6458,27 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 			}
 		}
 		eng.RegisterTool(context.Background(), t)
+	}
+	// 产物 Agent 工具（Artifacts V2 §6.1 / §6.5 第 1 道闸门）：与 write_file **同一装配处**。
+	//
+	// 缺 store（SDK 直接装配 / 单元测试）就不注册：注册一批必然 STORE_UNAVAILABLE 的
+	// 工具只会让模型白耗轮次。其余四道闸门各管一段——plan 可见性在 agents.PlanMode
+	// （读类 ReadOnly_+PlanSafe，写类两者皆否）、可编排在 artifactTool.Exposure（direct）、
+	// 手机端 allowlist 默认拒绝（artifact 工具不进白名单）。
+	//
+	// Refs 暂为 nil：选区引用的宿主存储属 W2-1 泳道（artifacts/read.go + guard.go）；
+	// 注入点已按 ArtifactDeps.Refs 留好，接线后 artifact_refs_get 自动生效。
+	if artifactStoreProvider != nil {
+		if st, aerr := artifactStoreProvider(workspace); aerr == nil && st != nil {
+			for _, t := range builtin.NewArtifactTools(builtin.ArtifactDeps{
+				Root:    workspace,
+				WSKey:   artifactWSKey(workspace),
+				Store:   st,
+				Session: func() string { return sid },
+			}) {
+				eng.RegisterTool(context.Background(), t)
+			}
+		}
 	}
 	for _, t := range todo.Tools() { // 会话级待办（todo_add/update/list）；Store 由 Session 注入
 		eng.RegisterTool(context.Background(), t)
@@ -7579,6 +7629,9 @@ func serve() error {
 		hub:            session.NewHub(meshNodeID()),               // Session Mesh Hub（node id 持久化解析）
 		memPrefs:       newMemoryPrefStore(),                       // Project Memory 开关（面板读写；会话装配期取值）
 	}
+	// 产物工具的版本库取用器（与产物 IPC 命令共用同一份按工作区缓存的实例，
+	// 见 artifactStoreProvider 注释）。必须在任何会话装配之前接上。
+	artifactStoreProvider = m.artifactStore
 	// 会话文件维护清扫（后台）：把「已结束、不会再被写入」的会话文件里
 	// 攒下的 O(N²) 一次性收掉（实测子智能体 journal 13.4GB / 主会话 jsonl 6.8GB）。
 	//
