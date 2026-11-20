@@ -612,18 +612,15 @@ func (t *RunPythonTool) outputDiff(o runPythonOutput) *core.FileDiff {
 	return d
 }
 
-// outputPath 产物路径口径：工作区内 → 工作区相对；工作区外 → 绝对（宿主可直接打开）。
-// 与 agents/artifacts.go 的 displayPath 同一判据（那边对绝对路径再做一次相对化，幂等）。
+// outputPath 产物路径口径：工作区内 → 工作区根相对 + posix；工作区外 → 绝对（宿主可直接打开）。
+//
+// **必须复用 FileTools.relRoot**，不再在这里写第二份实现（2026-11-19，Artifacts V2 §1.4）：
+// write_file / edit_file 与 run_python 是同一批产物的两条写入链路，口径分叉就会出现
+// 「同一文件出 2 个产物」（write_file 给相对、这里若给绝对，或反之）；而 relRoot 还多做了
+// ToSlash（Windows 下反斜杠会让 ArtifactID / wsKey 派生出两个身份）。
+// 旧实现在 root 相对时只返回 rel、不回退 —— relRoot 对"根为空/非绝对"的情形更保守。
 func (t *RunPythonTool) outputPath(abs string) string {
-	root := t.ft.root
-	if root == "" || !filepath.IsAbs(abs) {
-		return abs
-	}
-	rel, err := filepath.Rel(root, abs)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return abs // 工作区外：保留绝对路径
-	}
-	return rel
+	return t.ft.relRoot(abs)
 }
 
 // resolveScript 解析脚本来源：返回（源码, 已就位的绝对路径（script 形态为空）, error）。

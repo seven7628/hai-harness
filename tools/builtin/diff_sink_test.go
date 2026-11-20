@@ -55,8 +55,10 @@ func TestConcurrentWritesKeepOwnDiff(t *testing.T) {
 		if results[i] == nil {
 			t.Fatalf("第 %d 个写入没有产出 diff", i)
 		}
-		if results[i].Path != paths[i] {
-			t.Errorf("第 %d 个写入的 diff 串味了：Path=%q，want %q", i, results[i].Path, paths[i])
+		// Path 口径 = 工作区根相对 + posix（Artifacts V2 §1.4 M0，见 artifact_path_test.go）：
+		// 下列文件都直接落在工作区根内 ⇒ 期望值就是文件名，不再是绝对路径。
+		if want := filepath.ToSlash(filepath.Base(paths[i])); results[i].Path != want {
+			t.Errorf("第 %d 个写入的 diff 串味了：Path=%q，want %q", i, results[i].Path, want)
 		}
 	}
 	// 文件确实写对了（内容没串）
@@ -107,8 +109,9 @@ func TestConcurrentEditsKeepOwnDiff(t *testing.T) {
 		if errs[i] != nil {
 			t.Fatalf("第 %d 个编辑失败: %v", i, errs[i])
 		}
-		if diffs[i] == nil || diffs[i].Path != paths[i] {
-			t.Errorf("第 %d 个编辑的 diff 串味了：%+v", i, diffs[i])
+		// 同上：Path 是工作区根相对 + posix（文件直接落在根内 ⇒ 文件名）。
+		if want := filepath.ToSlash(filepath.Base(paths[i])); diffs[i] == nil || diffs[i].Path != want {
+			t.Errorf("第 %d 个编辑的 diff 串味了：%+v（want Path=%q）", i, diffs[i], want)
 		}
 	}
 }
