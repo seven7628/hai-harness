@@ -1003,6 +1003,25 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 	collector := newArtifactCollector(a.cfg.WorkingDir)
 	handler = collector.wrap(handler)
 
+	// 变更检测通道（设计文档 §8.3，D13「文件系统是唯一事实源」）：
+	// 工具 hook 只能**归因**（bash 重定向、构建、脚本、rm/mv 一个都不经过它），
+	// 所以「本轮改了什么」由开始快照 ↔ 收尾快照的差集发现，watcher 只负责把收尾
+	// 那次遍历从全树缩到脏目录。两者都在这里建立：早于任何工具执行。
+	startSnap, snapOK := Snapshot{}, false
+	if strings.TrimSpace(a.cfg.WorkingDir) != "" {
+		snap, snapErr := CaptureSnapshot(a.cfg.WorkingDir, SnapshotOpts{})
+		if snapErr != nil {
+			// 快照失败不阻断 run：只剩 hook 单通道（会漏 bash/脚本写入），但运行照旧。
+			logArtifactDetect("开始快照失败，本轮退化为 hook 单通道: %v", snapErr)
+		} else {
+			startSnap, snapOK = snap, true
+		}
+	}
+	// NewChangeWatch 失败不返回错误（降级对象 + nil）：fsnotify 起不来是预期情形，
+	// 收尾走纯快照模式（R22）。defer 覆盖 abort/error/正常三种退出路径。
+	watcher, _ := NewChangeWatch(a.cfg.WorkingDir, WatchOpts{})
+	defer func() { _ = watcher.Close() }()
+
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -1481,6 +1500,28 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 	}
 	usage := ac.Usage
 	ac.FinalResponse = lastContent
+	// 收尾检测（§8.3.6）：**先停 watcher 再定稿** —— 边扫边变会让「读到的 size」
+	// 与「稍后的事件」互相矛盾，先停事件流再读盘才能得到一致的一帧。
+	// Close 幂等，上面的 defer 仍会再调一次（abort 早退路径也停）。
+	_ = watcher.Close()
+	if snapOK {
+		// rescan 范围：watcher 可用且没溢出 → 只扫脏目录；否则（降级 / 事件溢出 /
+		// 根本没建起来）→ 全树兜底。这条分支就是 R22 的「双通道」实现：watcher 只是
+		// 增量，权威永远由这次快照给出。
+		opts := SnapshotOpts{}
+		if !watcher.Degraded() && !watcher.Dropped() {
+			opts.OnlyDirs = watcher.DirtyDirs()
+		}
+		rescan, rescanErr := CaptureSnapshot(a.cfg.WorkingDir, opts)
+		if rescanErr != nil {
+			logArtifactDetect("收尾快照失败，本轮只有 hook 通道: %v", rescanErr)
+		} else {
+			// bash/构建/脚本/rm/mv 的写入只可能出现在这里；与 hook delta 的合并
+			// 规则见 absorbChanges（路径并集、created 取并集、size/hash 以盘为准）。
+			collector.absorbChanges(DiffSnapshots(startSnap, rescan), a.cfg.WorkingDir)
+		}
+	}
+
 	// 产出汇总（纯内存，见 agents/artifacts.go）：在任何结束原因下都携带——
 	// 中断/失败前写入的文件是真实产出，不应因为 run 未正常结束而丢失。
 	artifacts, artifactsTruncated := collector.collect()

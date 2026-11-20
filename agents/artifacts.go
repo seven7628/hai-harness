@@ -2,6 +2,8 @@ package agents
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -86,7 +88,7 @@ func (c *artifactCollector) observe(tr *events.ToolResponse) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.acc = append(c.acc, artifactDelta{
-		path:    tr.Diff.Path,
+		path:    c.canonArtifactPath(tr.Diff.Path),
 		created: tr.Diff.Created,
 		added:   tr.Diff.Added,
 		removed: tr.Diff.Removed,
@@ -94,6 +96,88 @@ func (c *artifactCollector) observe(tr *events.ToolResponse) {
 		lines:   tr.Diff.Lines,
 		sha256:  tr.Diff.SHA256,
 	})
+}
+
+// absorbChanges 把「快照 diff」发现的变更吸收进累积表（§8.3.2 的合并规则）。
+//
+// 这是**发现**通道与**归因**通道唯一的汇合点：
+//   - deleted 不进清单：卡片回答的是「本轮生成了什么」，删除属于变更日志（§8.3.2/§8.3.7）。
+//     删除仍需参与判定（入口文件没了 → 产物标 entry_missing），那属于版本库一侧的事，
+//     不写进 AgentEnd.Artifacts（schema 不变，见 §8.3.6 的注）。
+//   - moved 折成「删除 + 新增」：旧路径不出现，新路径按 created 记。**不新增 movedFrom
+//     字段** —— core.Artifact 里没有它，往 delta 上挂一个下游没人读的字段只会误导后来人；
+//     「算 1 次变更而不是 2 次」在 Change 层（DiffSnapshots 已折叠）就已经成立。
+//   - lines 记 0（未知）：快照没有行数，填 0 而不是瞎猜。mergeArtifactDeltas 里
+//     0 不覆盖非 0，所以 hook 若算过行数就保留 hook 的。
+//   - created 取并集：mergeArtifactDeltas 对同路径做 `created = created || d.created`，
+//     本函数追加在 hook delta **之后**，因此「hook 新建」与「快照新建」任一为真即 created。
+//   - size/hash 以盘为准：同样因为本函数最后追加，非零值会覆盖 hook 从内存算出的值。
+//
+// path 口径：快照键与写成相对路径（posix）对齐 —— 只有相对与相对才能和 hook delta
+// 命中同一行（见 canonArtifactPath）。root 只用于「手工构造的 Change 缺 size」时兜底 stat。
+func (c *artifactCollector) absorbChanges(changes []Change, root string) {
+	if c == nil || len(changes) == 0 {
+		return
+	}
+	deltas := make([]artifactDelta, 0, len(changes))
+	for _, ch := range changes {
+		if ch.Kind == ChangeDeleted {
+			continue
+		}
+		p := c.canonArtifactPath(ch.Path)
+		if p == "" {
+			continue
+		}
+		size, hash := ch.size, ch.hash
+		if size == 0 && hash == "" && root != "" {
+			// 快照没带属性（手工构造的 Change，或 partial 快照的边界条目）→ 盘上值兜底。
+			// 这是收尾路径上的单次 lstat，不在 watcher 回调里，不会拖慢事件流。
+			disk := filepath.Join(root, filepath.FromSlash(p))
+			if info, err := os.Stat(disk); err == nil && info.Mode().IsRegular() {
+				size = info.Size()
+			}
+		}
+		deltas = append(deltas, artifactDelta{
+			path:    p,
+			created: ch.Kind == ChangeCreated || ch.Kind == ChangeMoved,
+			size:    size,
+			sha256:  hash,
+		})
+	}
+	if len(deltas) == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.acc = append(c.acc, deltas...)
+	c.mu.Unlock()
+}
+
+// canonArtifactPath 归并键：工作区**内** → 工作区根相对 posix；工作区外 → 绝对 posix。
+//
+// 为什么必须归一：hook 侧的路径是「模型写的那个字符串」（可能是 out/x.html、
+// ./out/x.html、甚至绝对路径），快照侧键恒为根相对 posix。不归一，同一文件就会
+// 落成两条 delta —— 一条带 ±行数、一条带 size，合并规则也就无从谈起，
+// 用户看到卡片里同一个文件出现两次。
+func (c *artifactCollector) canonArtifactPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	clean := filepath.Clean(p)
+	if c.root != "" && filepath.IsAbs(clean) {
+		if rel, err := filepath.Rel(c.root, clean); err == nil && rel != ".." &&
+			!strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return strings.TrimPrefix(filepath.ToSlash(clean), "./")
+}
+
+// logArtifactDetect 检测通道的诊断日志（只在降级/失败时调用，正常路径不产生输出）。
+// agents 包没有日志依赖，不为一行诊断引入 logger；写 stderr 是因为「本轮生成了什么」
+// 这张卡片不完整时，除了这行日志没有第二处线索可查。
+func logArtifactDetect(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "[artifacts/detect] "+format+"\n", args...)
 }
 
 // collect 汇总产出清单：合并同路径 → 过滤噪声 → 排序 → 截断 → 归一化。
