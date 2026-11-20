@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { getTransport } from '../transport'
 import type { RightLayout } from '../lib/layout'
 import { afterDrag, collapse as layoutCollapse, expand as layoutExpand, normalizeLayout } from '../lib/layout'
-import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, OfficeKitStatus, HubConversationSettings } from '../transport/types'
+import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, OfficeKitStatus, HubConversationSettings, ArtifactListItem, ArtifactSort, ArtifactWriteReply, ArtifactGetReply } from '../transport/types'
 import type { AnyEvent, BridgeCommand } from './events'
 // 运行位收敛诊断（BR-15）：只做有界记录，状态改写仍在 store
 import { recordRunSettle, type RunSettleSource } from './events'
@@ -3226,6 +3226,158 @@ export interface TermRuntime {
   error?: string
 }
 
+/**
+ * 产物管理页的列表状态（§14.15.6，单一事实源）。
+ *
+ * 为什么是「一个对象」而不是散在顶层的 artifactsItems / artifactsLoading / …：
+ * 搜索、排序、筛选、加载、错误、高亮永远是**同一屏**的联合状态（改 q 就重拉、重拉期间
+ * 旧 items 仍要显示以免闪空）。拆成七个字段会让每个读它的组件都订阅七次，且拆分后
+ * 「哪些字段必须一起变」这件事只存在于注释里。
+ */
+export interface ArtifactsState {
+  items: ArtifactListItem[]
+  total: number
+  loading: boolean
+  error: string
+  q: string
+  sort: ArtifactSort
+  /** 类型筛选（'' = 全部）；值来自 §6.8 的 type 枚举。 */
+  type: string
+  /** 从卡片/通知点进来的那一条：卡片描边 + 键盘 j/k 的起点。 */
+  highlightId?: string
+  /** 分页游标（§27-22：每页 60；undefined = 没有下一页）。 */
+  nextCursor?: string
+  /** 当前工作区不可写（只读挂载 / 另一个实例持锁）：只读细条 + 写动作按钮禁用。 */
+  readonly: boolean
+}
+
+/** 封面缓存上限（§14.15.4：进页懒生成、并发 1；缓存同理要封顶，否则来回翻页内存直线上涨）。 */
+export const ARTIFACT_COVER_CACHE_MAX = 200
+/** 列表每页条数（§27-22 已定口径：60）。 */
+export const ARTIFACT_PAGE_SIZE = 60
+
+// 列表请求序号（见 refreshArtifacts）：模块级而不是 state —— 它不参与渲染，
+// 进 state 只会让每次重拉都多唤醒一批订阅者。
+let artifactListSeq = 0
+// 封面在途表（`${id}@${hash}` → Promise）：同 hash 并发只发一次请求（卡片重渲染很频繁），
+// 后到的调用者**共享同一个 Promise** —— 顺序加载（并发 1）才能真的等到「这一张好了」。
+const artifactCoverInflight = new Map<string, Promise<void>>()
+
+// artifactCoverPut 写入封面缓存并按 LRU 裁剪（新值挪到末尾 = 最近刚用过）。
+function artifactCoverPut(key: string, dataUrl: string, isNew: boolean): void {
+  const cur = useAppStore.getState().artifactCovers
+  if (!isNew && !cur.has(key)) return
+  const next = new Map(cur)
+  next.delete(key)
+  next.set(key, dataUrl)
+  while (next.size > ARTIFACT_COVER_CACHE_MAX) {
+    const oldest = next.keys().next()
+    if (oldest.done) break
+    next.delete(oldest.value)
+  }
+  useAppStore.setState({ artifactCovers: next })
+}
+
+// artifactCoverDrop 丢掉某个产物的**所有**封面键（重拍封面 / cover_ready 到达时用）：
+// 键里带哈希，所以「旧图」不是一条能被覆盖的记录，必须按 id 前缀整批清。
+function artifactCoverDrop(id: string): void {
+  const cur = useAppStore.getState().artifactCovers
+  if (cur.size === 0) return
+  const prefix = `${id}@`
+  const next = new Map(cur)
+  for (const k of cur.keys()) if (k.startsWith(prefix)) next.delete(k)
+  if (next.size !== cur.size) useAppStore.setState({ artifactCovers: next })
+}
+
+/**
+ * applyArtifactEvent：产物事件只做**局部更新或插入**，绝不整页重拉（§14.15.6）。
+ *
+ * 为什么这一条值得较真：管理页是 auto-fill 网格，60 张卡一次重拉会让整屏骨架闪一下，
+ * 并把手动滚到的位置打回顶部 —— 而事件带来的变化永远只是「某一条产物的某个字段」。
+ * 事件字段按 wire 的 snake_case 读（与 main.ts 的 artifact_* 同形），缺的不动。
+ */
+function applyArtifactEvent(ev: AnyEvent): void {
+  const id = typeof ev.id === 'string' ? ev.id : ''
+  if (!id) return
+  const st = useAppStore.getState()
+  const str = (k: string): string | undefined => (typeof ev[k] === 'string' ? (ev[k] as string) : undefined)
+  const num = (k: string): number | undefined => (typeof ev[k] === 'number' ? (ev[k] as number) : undefined)
+  const idx = st.artifacts.items.findIndex((it) => it.id === id)
+
+  if (ev.event_type === 'artifact_cover_ready') {
+    const hash = str('hash') ?? str('cover_hash')
+    if (!hash) return
+    const version = num('version')
+    if (idx >= 0) {
+      const items = st.artifacts.items.map((it, i) =>
+        i === idx
+          ? { ...it, coverHash: hash, coverVersion: Math.max(it.coverVersion, version ?? it.coverVersion) }
+          : it,
+      )
+      useAppStore.setState({ artifacts: { ...st.artifacts, items } })
+    }
+    // 旧图立刻作废（缓存键 = `${id}@${hash}`），再按新哈希取一次 —— 这是一次**单图**请求，
+    // 不是重拉列表；页面没开着就不取（拿回来没人看，白占 LRU）。
+    artifactCoverDrop(id)
+    if (st.inArtifacts) void st.loadArtifactCover(id, hash)
+    return
+  }
+
+  const title = str('title')
+  const entry = str('entry')
+  const type = str('type')
+  const coverHash = str('cover_hash')
+  const updatedAt = str('updated_at')
+  const latest = num('latest')
+  const fileCount = num('file_count')
+  const totalBytes = num('total_bytes')
+  const coverVersion = num('cover_version')
+  const entryMissing = typeof ev.entry_missing === 'boolean' ? ev.entry_missing : undefined
+
+  if (idx >= 0) {
+    const items = st.artifacts.items.map((it, i) =>
+      i === idx
+        ? {
+            ...it,
+            ...(title !== undefined ? { title } : {}),
+            ...(entry !== undefined ? { entry } : {}),
+            ...(type !== undefined ? { type } : {}),
+            ...(latest !== undefined ? { latest } : {}),
+            ...(fileCount !== undefined ? { fileCount } : {}),
+            ...(totalBytes !== undefined ? { totalBytes } : {}),
+            ...(coverVersion !== undefined ? { coverVersion } : {}),
+            ...(coverHash !== undefined ? { coverHash } : {}),
+            ...(updatedAt !== undefined ? { updatedAt } : {}),
+            ...(entryMissing !== undefined ? { entryMissing } : {}),
+          }
+        : it,
+    )
+    useAppStore.setState({ artifacts: { ...st.artifacts, items } })
+    return
+  }
+
+  // 新产物：信息不够插一条卡片（至少要有标题与入口）就静默丢弃 —— 半条卡片比没有更糟。
+  if (!title || !entry) return
+  const item: ArtifactListItem = {
+    id,
+    title,
+    entry,
+    type: type ?? 'html',
+    latest: latest ?? 1,
+    fileCount: fileCount ?? 0,
+    totalBytes: totalBytes ?? 0,
+    coverVersion: coverVersion ?? 0,
+    coverHash: coverHash ?? '',
+    updatedAt: updatedAt ?? new Date().toISOString(),
+    entryMissing: entryMissing === true,
+  }
+  useAppStore.setState({
+    artifacts: { ...st.artifacts, items: [item, ...st.artifacts.items], total: st.artifacts.total + 1 },
+  })
+  if (st.inArtifacts && item.coverHash) void st.loadArtifactCover(id, item.coverHash)
+}
+
+
 export interface AppState {
   bridgeStatus: 'idle' | 'starting' | 'running' | 'stopped' | 'error'
   bridgeError?: string
@@ -3300,6 +3452,15 @@ export interface AppState {
   activeCronRun?: CronRunDetail // 正在查看的某次执行详情（cron_runs_detail；CronRunDetailPage 数据源）
   cronDetailLoading: boolean // 详情拉取中
   cronDetailOpen: boolean // 详情子页开关（CronRunsPage → CronRunDetailPage）
+  // —— 产物管理页（Artifacts，§14.15）——
+  // 为什么是独立布尔而不是「右栏一个标签」：管理页是**全屏子页**（与 Skills/Cron 同构），
+  // 打开/关闭只动这一个布尔 —— 明确**不碰 activeSessionId**（关掉管理页必须回到原来那个
+  // 会话，而不是回到「上次激活的会话」；两者在跨项目浏览时会不同）。
+  inArtifacts: boolean
+  artifacts: ArtifactsState
+  // 封面缓存（键 = `${id}@${hash}`，LRU 200）：键里带哈希，所以「同一 id 换了封面」自然
+  // 分两条记录 —— 用 id 当键就得在每次版本变更时手工失效，漏一次就是旧图配新标题。
+  artifactCovers: Map<string, string>
   settings: AppSettings // 全局设置（theme/lang/provider；boot 水合）
   browserEngine?: 'mcp' | 'ego' // 浏览器引擎（browser_engine_get；SettingsModal 插件 tab）
   egoStatus?: { installed?: boolean; available?: boolean; app_running?: boolean; cli_found?: boolean; app_path?: string; version?: string; error?: string } // ego lite 检测结果
@@ -3767,6 +3928,16 @@ export interface AppState {
   closeCron(): void
   openCronRuns(job: CronJob): void // 点击任务 → 全新「执行历史」页（拉取该任务 cron_runs）
   closeCronRuns(): void // 从执行历史页返回任务列表
+  // —— 产物管理页（§14.15）——
+  openArtifacts(id?: string): void // 打开管理页；带 id = 从卡片/通知点进来，高亮那一条
+  closeArtifacts(): void // 关管理页回会话（**不改 activeSessionId**）
+  refreshArtifacts(): void // 按当前 q/sort/type 重拉列表（丢弃过期响应）
+  setArtifactsQuery(patch: { q?: string; sort?: ArtifactSort; type?: string }): void // 改筛选 → 自动重拉
+  loadArtifactCover(id: string, hash?: string): Promise<void> // 取封面（同 hash 不重复请求；LRU 200）
+  renameArtifact(id: string, title: string): Promise<ArtifactWriteReply> // 只改标题（§27-20）
+  deleteArtifact(id: string, deleteFiles?: boolean): Promise<ArtifactWriteReply> // 默认只删版本库（§27-21）
+  regenerateArtifactCover(id: string): Promise<{ ok: boolean; error?: string }> // 重拍封面 → 就地换图
+  getArtifact(id: string, version?: number): Promise<ArtifactGetReply> // 详情抽屉（版本/文件/自检）
   fetchCron(): void // 拉取 cron_list → 更新 jobs + enabled/auto_clean
   fetchCronRuns(jobId?: string): void // 拉取运行账本（cron_runs）
   fetchCronRunDetail(jobId: string, runId: string): void // 拉取某次执行详情（cron_runs_detail）
@@ -10247,6 +10418,13 @@ function wire(): void {
       // Hub 事件只归 useHubStore（§17.6 单一入口）：主 store 的 views/busySids 只认工作区
       // 会话，把 hub.<id>.dm 的流灌进来会留下永不清理的正文与常亮运行点（P1-08 复核 N1）。
       if (typeof ev.event_type === 'string' && ev.event_type.startsWith('hub_')) return
+      // 产物管理页（§14.15.6）：artifact_ready / artifact_cover_ready 是**全局**事件
+      // （没有 session_id，也不建视图），在这里就地消费并返回 —— 让它们落到下面的通用
+      // 分发只会穿过一堆不认这个 event_type 的分支。
+      if (ev.event_type === 'artifact_ready' || ev.event_type === 'artifact_cover_ready') {
+        applyArtifactEvent(ev)
+        return
+      }
       // 同一条判据的**第二种形状**：Hub 会话的流式/运行事件没有 hub_ 前缀（content_chunk /
       // reasoning_chunk / agent_start / agent_end / llm_end / tool_run_*），靠 session_id 才认得出
       // 是 hub.<agent>.dm / hub.<agent>.g.<gid>。它们以前漏进主 store：setView 建出永不清理的
@@ -10424,6 +10602,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeCronRun: undefined,
   cronDetailLoading: false,
   cronDetailOpen: false,
+  inArtifacts: false,
+  artifacts: { items: [], total: 0, loading: false, error: '', q: '', sort: 'updated', type: '', readonly: false },
+  artifactCovers: new Map<string, string>(),
   settings: DEFAULT_SETTINGS,
   meshStatus: null,
   toast: null,
@@ -13005,6 +13186,116 @@ export const useAppStore = create<AppState>((set, get) => ({
     send({ type: 'cron_runs_detail', payload: { job_id: jobId, run_id: runId } })
   },
   clearCronRunDetail: () => set({ activeCronRun: undefined, cronDetailLoading: false }),
+
+  // —— 产物管理页（Artifacts，§14.15）——
+  //
+  // 打开/关闭只动 inArtifacts：**不改 activeSessionId**（关页必须回到用户原来那个会话）。
+  // 也不动右栏标签 —— 管理页是独立全屏子页，与 Skills/Cron 同构（§27-16/17）。
+  openArtifacts: (id) => {
+    const cur = get().artifacts
+    set({ inArtifacts: true, artifacts: { ...cur, highlightId: id } })
+    // 列表由页面挂载时的刷新负责（与 SkillsPage 一致）：这里重拉会让「打开 → 立刻又拉一次」。
+  },
+  closeArtifacts: () => set({ inArtifacts: false }),
+  refreshArtifacts: () => {
+    const ws = get().workspace
+    const { q, sort, type } = get().artifacts
+    if (!ws) {
+      set((s) => ({ artifacts: { ...s.artifacts, loading: false, error: '未选择工作区' } }))
+      return
+    }
+    // 请求序号：搜索框逐字重拉时，先发后到的响应必须被丢弃，否则列表会「跳回上一次查询」。
+    const seq = ++artifactListSeq
+    set((s) => ({ artifacts: { ...s.artifacts, loading: true, error: '' } }))
+    void transport
+      .artifactList({ workspace: ws, q: q || undefined, type: type || undefined, sort, limit: ARTIFACT_PAGE_SIZE })
+      .then((r) => {
+        if (seq !== artifactListSeq) return
+        if (!r.ok) {
+          set((s) => ({ artifacts: { ...s.artifacts, loading: false, error: r.error || '读取产物列表失败' } }))
+          return
+        }
+        set((s) => ({
+          artifacts: {
+            ...s.artifacts,
+            items: r.items ?? [],
+            total: typeof r.total === 'number' ? r.total : (r.items ?? []).length,
+            nextCursor: r.nextCursor,
+            readonly: r.readonly === true,
+            loading: false,
+            error: '',
+          },
+        }))
+      })
+  },
+  setArtifactsQuery: (patch) => {
+    set((s) => ({ artifacts: { ...s.artifacts, ...patch } }))
+    get().refreshArtifacts()
+  },
+  loadArtifactCover: (id, hash) => {
+    const want = hash ?? get().artifacts.items.find((it) => it.id === id)?.coverHash ?? ''
+    const key = `${id}@${want}`
+    const cached = get().artifactCovers.get(key)
+    if (cached) {
+      // 命中：把这条挪到 Map 末尾（LRU 的「最近刚用过」），不再发请求 —— 同 hash 重复请求
+      // 是纯浪费：滚动一次网格就会为同一张图发几十次。
+      artifactCoverPut(key, cached, false)
+      return Promise.resolve()
+    }
+    // 在途去重：同一 hash 已经有人在取，就把那个 Promise 交回去（调用方仍能等到完成）。
+    const inflight = artifactCoverInflight.get(key)
+    if (inflight) return inflight
+    const p = transport.artifactCover({ id }).then((r) => {
+      artifactCoverInflight.delete(key)
+      // 失败**不重试**（§27-19：失败占位，等下次进页或用户点「重新生成封面」）：
+      // 旧产物首次截图失败往往是页面本身的问题，自动重试只会把 CPU 烧在同一个错上。
+      if (!r.ok || !r.dataUrl) return
+      artifactCoverPut(`${id}@${r.hash || want}`, r.dataUrl, true)
+    })
+    artifactCoverInflight.set(key, p)
+    return p
+  },
+  // getArtifact：详情抽屉的一次性读取（版本列表 / 文件清单 / 自检摘要）。
+  // 为什么不进全局 state：抽屉关掉后这些数据就该跟着消失，留在 store 里只会变成
+  // 「上一次点开的那个产物」的陈旧副本（换工作区后更糟：路径全对不上）。
+  getArtifact: (id, version) => transport.artifactGet({ id, ...(version ? { version } : {}) }),
+  renameArtifact: async (id, title) => {
+    const r = await transport.artifactRename({ id, title: title.trim() })
+    // 就地改标题，不重拉整页：重拉会把滚动位置与悬浮态打回原样（§14.15.6「局部更新」）。
+    if (r.ok) {
+      const clean = title.trim()
+      set((s) => ({ artifacts: { ...s.artifacts, items: s.artifacts.items.map((it) => (it.id === id ? { ...it, title: clean } : it)) } }))
+    }
+    return r
+  },
+  deleteArtifact: async (id, deleteFiles) => {
+    const r = await transport.artifactDelete({ id, deleteFiles: deleteFiles === true })
+    if (r.ok) {
+      set((s) => ({
+        artifacts: {
+          ...s.artifacts,
+          items: s.artifacts.items.filter((it) => it.id !== id),
+          total: Math.max(0, s.artifacts.total - 1),
+        },
+      }))
+    }
+    return r
+  },
+  regenerateArtifactCover: async (id) => {
+    const r = await transport.artifactCover({ id })
+    if (!r.ok || !r.dataUrl) return { ok: false, ...(r.error ? { error: r.error } : {}) }
+    // 重拍之后旧图就是废的：清掉这个 id 的所有旧键，再按新哈希写入。
+    artifactCoverDrop(id)
+    const hash = r.hash || get().artifacts.items.find((it) => it.id === id)?.coverHash || ''
+    artifactCoverPut(`${id}@${hash}`, r.dataUrl, true)
+    set((s) => ({
+      artifacts: {
+        ...s.artifacts,
+        items: s.artifacts.items.map((it) => (it.id === id ? { ...it, coverHash: hash, coverVersion: it.latest } : it)),
+      },
+    }))
+    return { ok: true }
+  },
 
   // —— 链路 tab：trace ——
   // 拉取历史 trace 摘要列表（bridge 读事件日志按需投影；零新增存储）。

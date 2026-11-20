@@ -16,7 +16,7 @@
  * `await import(...)` 之前注入，正是这个原因）。
  */
 
-import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest } from '../transport/types'
+import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply } from '../transport/types'
 
 export type DesktopApi = {
   startupMark: (phase: string) => Promise<boolean>
@@ -129,6 +129,20 @@ export type DesktopApi = {
   // python-pptx 不能渲染），故文档/UI 措辞都要带「近似」，别在前端许诺保真。
   watchDocx: (req: { path: string; workspace: string }) => Promise<{ ok: boolean; html_path?: string; error?: string }>
   watchPptx: (req: { path: string; workspace: string }) => Promise<{ ok: boolean; html_path?: string; error?: string }>
+  // —— 产物管理页（§14.15）——
+  // 五条命令 + 一条封面渲染。命令的正文在 bridge 的 data 里，所以都走主进程直发
+  // （renderer 的 command 通道只结算 ok/error）。失败不抛，错误码原样带回 UI。
+  artifactList: (req: ArtifactListRequest) => Promise<ArtifactListReply>
+  artifactGet: (req: { id: string; version?: number }) => Promise<ArtifactGetReply>
+  artifactCover: (req: { id: string; version?: number }) => Promise<ArtifactCoverReply>
+  artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReply>
+  artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReply>
+  /**
+   * 封面渲染（§14.15.4，主进程离屏 BrowserWindow 截图）。与 artifactCover 分工：
+   * artifactCover 是**取**已有封面（bridge 读盘回 dataUrl），这条是**生成**一张新的。
+   * outPath 由调用方给（必须落在 <ws>/.artifacts/<id>/v<N>/cover.png），主进程不猜路径。
+   */
+  artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) => Promise<{ ok: boolean; path?: string; bytes?: number; error?: string }>
   // 右栏终端（PTY）控制面（docs/TERMINAL_DESIGN.md §5.1）：三条都是「主进程直发 bridge 命令
   // + 把 command_response 的 data 原样带回」，因为渲染层的 command 通道只结算 ok/error，
   // 拿不到 data（pty_create 的 pty_id、pty_ticket 的 url/ticket 都在 data 里）。

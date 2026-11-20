@@ -23,6 +23,66 @@ export interface PluginHostRequestWire {
   payload?: unknown
 }
 
+// —— 产物管理页（Artifacts，§14.15）的 IPC 线格式 ——
+// 与 src/transport/types.ts 的同名类型逐字段对齐（preload 编译单元不引 src，只能各一份；
+// 漏一个字段的后果只是那一格空着，不会静默错位 —— 所以宁可显式列全）。
+export type ArtifactSortWire = 'updated' | 'created' | 'title' | 'version'
+export interface ArtifactListItemWire {
+  id: string
+  title: string
+  entry: string
+  type: string
+  latest: number
+  fileCount: number
+  totalBytes: number
+  coverVersion: number
+  coverHash: string
+  updatedAt: string
+  entryMissing: boolean
+}
+export interface ArtifactVersionItemWire {
+  version: number
+  hash: string
+  createdAt: string
+  bytes: number
+  files: number
+}
+export interface ArtifactVerifyWire {
+  status: string
+  warnings: string[]
+}
+export interface ArtifactListReplyWire {
+  ok: boolean
+  items?: ArtifactListItemWire[]
+  total?: number
+  nextCursor?: string
+  readonly?: boolean
+  error?: string
+  code?: string
+}
+export interface ArtifactGetReplyWire {
+  ok: boolean
+  artifact?: ArtifactListItemWire
+  versions?: ArtifactVersionItemWire[]
+  files?: { path: string; size: number }[]
+  verify?: ArtifactVerifyWire
+  error?: string
+  code?: string
+}
+export interface ArtifactCoverReplyWire {
+  ok: boolean
+  dataUrl?: string
+  bytes?: number
+  hash?: string
+  error?: string
+  code?: string
+}
+export interface ArtifactWriteReplyWire {
+  ok: boolean
+  error?: string
+  code?: string
+}
+
 // 与 main.ts 的 AppSettings 对齐（renderer 侧只读消费；写经 settings:set/provider:save/mcp:save）
 export interface ProviderCfg {
   base_url: string
@@ -287,6 +347,22 @@ const api = {
   // 只是主进程侧换 bridge 命令（mammoth / python-pptx）。调用方见 store 的 previewOfficeFile。
   watchDocx: (req: { path: string; workspace: string; approximate?: boolean }) => ipcRenderer.invoke('docx:preview', req) as Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>,
   watchPptx: (req: { path: string; workspace: string; approximate?: boolean }) => ipcRenderer.invoke('pptx:preview', req) as Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>,
+  // 产物管理页（§14.15）：五条命令都转发到主进程 → bridge artifact_cmd_*。
+  // 为什么不在渲染层走 command 通道：那条只结算 ok/error，items/versions/dataUrl 全在 data 里。
+  artifactList: (req: { workspace: string; q?: string; type?: string; sort?: ArtifactSortWire; cursor?: string; limit?: number }) =>
+    ipcRenderer.invoke('artifact:list', req) as Promise<ArtifactListReplyWire>,
+  artifactGet: (req: { id: string; version?: number }) =>
+    ipcRenderer.invoke('artifact:get', req) as Promise<ArtifactGetReplyWire>,
+  artifactCover: (req: { id: string; version?: number }) =>
+    ipcRenderer.invoke('artifact:cover-data', req) as Promise<ArtifactCoverReplyWire>,
+  artifactRename: (req: { id: string; title: string }) =>
+    ipcRenderer.invoke('artifact:rename', req) as Promise<ArtifactWriteReplyWire>,
+  artifactDelete: (req: { id: string; deleteFiles?: boolean }) =>
+    ipcRenderer.invoke('artifact:delete', req) as Promise<ArtifactWriteReplyWire>,
+  // 封面**渲染**（离屏截图）：outPath 由渲染层给（`<ws>/.artifacts/<id>/v<N>/cover.png`），
+  // 主进程只做路径闸 + 写盘 —— 产物 id/版本号的唯一事实源在 bridge 侧。
+  artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) =>
+    ipcRenderer.invoke('artifact:cover', req) as Promise<{ ok: boolean; path?: string; bytes?: number; width?: number; height?: number; mime?: string; error?: string }>,
   // 右栏终端（PTY）控制面（docs/TERMINAL_DESIGN.md §5.1）：三条都**主进程直发** bridge 命令
   // 并把 command_response 的 data 带回来（渲染层 command 通道只结算 ok/error，拿不到
   // pty_id / url / ticket）。WS 数据面不过 IPC —— 渲染层拿 url 自己开 WebSocket。
@@ -397,6 +473,13 @@ export interface HostApi {
   // 拖拽/选择得到的 File → 磁盘路径（JS 构造的 File 返回空串）
   getPathForFile: (file: File) => string
   watchXlsx: (req: { path: string; workspace: string; approximate?: boolean }) => Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>
+  // —— 产物管理页（§14.15，线格式见文件顶部 Artifact*Wire）——
+  artifactList: (req: { workspace: string; q?: string; type?: string; sort?: ArtifactSortWire; cursor?: string; limit?: number }) => Promise<ArtifactListReplyWire>
+  artifactGet: (req: { id: string; version?: number }) => Promise<ArtifactGetReplyWire>
+  artifactCover: (req: { id: string; version?: number }) => Promise<ArtifactCoverReplyWire>
+  artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReplyWire>
+  artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReplyWire>
+  artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) => Promise<{ ok: boolean; path?: string; bytes?: number; width?: number; height?: number; mime?: string; error?: string }>
   applyTheme: (theme: string) => Promise<{ ok: boolean }>
   embedShow: (p: { url?: string; rect?: { x: number; y: number; width: number; height: number } }) => Promise<{ ok: boolean; error?: string; state?: unknown }>
   embedResize: (rect: { x: number; y: number; width: number; height: number }) => Promise<{ ok: boolean }>

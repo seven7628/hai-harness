@@ -1,4 +1,4 @@
-import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult } from './types'
+import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult, ArtifactListItem, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactVersionItem, ArtifactVerify } from './types'
 import type { BridgeCommand } from '../store/events'
 import type { MCPProjectInfo, MCPProjectServer, HookSectionView } from '../store/useAppStore'
 import currentProjectReadmeZh from '../../../../README.zh-CN.md?raw'
@@ -629,6 +629,180 @@ function mockOpTrash(req: { workspace: string; path: string }): { ok: boolean; p
     if (k === mockNorm(req.path) || k.startsWith(mockNorm(req.path) + '/')) mockTree.delete(k)
   }
   return { ok: true, path: mockNorm(req.path) }
+}
+
+// —— 产物管理页（Artifacts，§14.15）的 mock 数据源 ——
+//
+// 为什么要一份内存里的「版本库」而不是常量数组：重命名 / 删除 / 重新生成封面这三条
+// 写动作在浏览器里必须**真的生效**（刷新后仍是新标题、删掉的卡片不再回来），否则 e2e
+// 只能断言「请求发出去了」，做不到 §14.15.9 要求的「刷新后仍是新标题」。
+//
+// 形状刻意与 bridge 一致：列表只带 coverHash、**不带 dataUrl** —— 封面是单独一次
+// artifactCover 取的（60 张封面塞进列表会把首屏推爆，真 bridge 也不这么干）。
+type MockArtifactRecord = {
+  item: ArtifactListItem
+  versions: ArtifactVersionItem[]
+  files: { path: string; size: number }[]
+  verify: ArtifactVerify
+}
+
+const mockArtifactStore = new Map<string, MockArtifactRecord>()
+
+// mockArtifactSeed 首次访问时铺三条，覆盖三种卡片形态：
+//   ① 封面齐全（coverVersion === latest），最普通的卡；
+//   ② 封面落后一版（coverVersion < latest）→ 卡片右下角「封面待更新」点；
+//   ③ 入口文件已丢（entryMissing）→ 卡片上的告警点 + 详情抽屉里的警示。
+function mockArtifactRecords(): Map<string, MockArtifactRecord> {
+  if (mockArtifactStore.size > 0) return mockArtifactStore
+  const now = Date.now()
+  const iso = (msAgo: number) => new Date(now - msAgo).toISOString()
+  const seed: MockArtifactRecord[] = [
+    {
+      item: {
+        id: 'art_flappy', title: '打砖块小游戏', entry: 'artifacts/flappy-bird/index.html',
+        type: 'html', latest: 3, fileCount: 4, totalBytes: 61_233,
+        coverVersion: 3, coverHash: 'c9f1a2', updatedAt: iso(12 * 60_000), entryMissing: false,
+      },
+      versions: [
+        { version: 3, hash: 'h3a1', createdAt: iso(12 * 60_000), bytes: 61_233, files: 4 },
+        { version: 2, hash: 'h2b7', createdAt: iso(86_400_000), bytes: 58_002, files: 4 },
+        { version: 1, hash: 'h1c4', createdAt: iso(3 * 86_400_000), bytes: 41_900, files: 3 },
+      ],
+      files: [
+        { path: 'index.html', size: 15_249 },
+        { path: 'assets/game.js', size: 38_112 },
+        { path: 'assets/style.css', size: 4_120 },
+        { path: 'assets/sprite.svg', size: 3_752 },
+      ],
+      verify: { status: 'pass', warnings: [] },
+    },
+    {
+      item: {
+        id: 'art_pricing', title: '定价分析报告', entry: 'artifacts/pricing/report.html',
+        type: 'html', latest: 5, fileCount: 2, totalBytes: 118_904,
+        coverVersion: 4, coverHash: 'b7d30e', updatedAt: iso(2 * 3_600_000), entryMissing: false,
+      },
+      versions: [
+        { version: 5, hash: 'h5d2', createdAt: iso(2 * 3_600_000), bytes: 118_904, files: 2 },
+        { version: 4, hash: 'h4e8', createdAt: iso(9 * 3_600_000), bytes: 112_400, files: 2 },
+      ],
+      files: [
+        { path: 'report.html', size: 96_512 },
+        { path: 'data/prices.json', size: 22_392 },
+      ],
+      verify: { status: 'warn', warnings: ['外部图片 2 张未随产物落盘'] },
+    },
+    {
+      item: {
+        id: 'art_quarter', title: 'Q4 渠道预算表', entry: 'artifacts/quarter/budget.pdf',
+        type: 'pdf', latest: 1, fileCount: 1, totalBytes: 240_128,
+        coverVersion: 0, coverHash: '', updatedAt: iso(4 * 86_400_000), entryMissing: true,
+      },
+      versions: [{ version: 1, hash: 'h1f9', createdAt: iso(4 * 86_400_000), bytes: 240_128, files: 1 }],
+      files: [{ path: 'budget.pdf', size: 240_128 }],
+      verify: { status: 'fail', warnings: ['入口文件不存在：artifacts/quarter/budget.pdf'] },
+    },
+  ]
+  for (const r of seed) mockArtifactStore.set(r.item.id, r)
+  return mockArtifactStore
+}
+
+// 只读口径的 dev 接缝（与 __mockEmit 同性质）：浏览器里没有「只读挂载的工作区」，
+// e2e 需要在 bundle 求值前把它打开才能验「只读态按钮 disabled」这条。
+function mockArtifactsReadonly(): boolean {
+  return (globalThis as { __haiArtifactsReadonly?: boolean }).__haiArtifactsReadonly === true
+}
+
+// 封面占位图：**真实可渲染的 SVG data URL**（离屏截图在浏览器里不存在，但卡片的
+// object-fit / 16:10 / 首像素非背景色都必须能被看见与断言）。底色按 id 派生、互不相同。
+function mockArtifactCoverDataUrl(item: ArtifactListItem): string {
+  const palettes = ['#d97a66', '#4f7f9b', '#8f7ac2', '#5f9163']
+  const idx = [...item.id].reduce((n, c) => n + c.charCodeAt(0), 0) % palettes.length
+  const bg = palettes[idx]
+  const tw = item.title.length * 15 + 24
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400" viewBox="0 0 640 400">`
+    + `<rect width="640" height="400" fill="${bg}"/>`
+    + `<rect x="0" y="0" width="640" height="28" fill="rgba(255,255,255,0.22)"/>`
+    + `<text x="24" y="200" font-size="26" fill="#ffffff" font-family="sans-serif">${escapeXml(item.title)}</text>`
+    + `<text x="24" y="236" font-size="14" fill="rgba(255,255,255,0.78)" font-family="sans-serif">v${item.latest} · ${item.fileCount} files</text>`
+    + `<rect x="24" y="272" width="${Math.min(tw, 560)}" height="10" rx="5" fill="rgba(255,255,255,0.5)"/>`
+    + `</svg>`
+  const b64 = btoa(Array.from(new TextEncoder().encode(svg), (b) => String.fromCharCode(b)).join(''))
+  return `data:image/svg+xml;base64,${b64}`
+}
+
+function escapeXml(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c] ?? c))
+}
+
+function mockArtifactList(req: ArtifactListRequest): ArtifactListReply {
+  const all = [...mockArtifactRecords().values()].map((r) => r.item)
+  const q = (req.q ?? '').trim().toLowerCase()
+  const type = (req.type ?? '').trim().toLowerCase()
+  let items = all.filter((it) => {
+    if (q && !`${it.title} ${it.entry} ${it.id}`.toLowerCase().includes(q)) return false
+    if (type && it.type.toLowerCase() !== type) return false
+    return true
+  })
+  const sort = req.sort ?? 'updated'
+  items = items.sort((a, b) => {
+    if (sort === 'title') return a.title.localeCompare(b.title)
+    if (sort === 'version') return b.latest - a.latest
+    if (sort === 'created') return a.updatedAt.localeCompare(b.updatedAt) * -1
+    return b.updatedAt.localeCompare(a.updatedAt)
+  })
+  const total = items.length
+  // 游标 = 偏移量（真 bridge 是不透明串；前端只用「有没有 nextCursor」这一件事）
+  const start = Number(req.cursor ?? 0) || 0
+  const limit = req.limit && req.limit > 0 ? req.limit : 60
+  const page = items.slice(start, start + limit)
+  const next = start + limit < total ? String(start + limit) : undefined
+  return { ok: true, items: page, total, ...(next ? { nextCursor: next } : {}), readonly: mockArtifactsReadonly() }
+}
+
+function mockArtifactGet(req: { id: string; version?: number }): ArtifactGetReply {
+  const rec = mockArtifactRecords().get(req.id)
+  if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
+  return { ok: true, artifact: rec.item, versions: rec.versions, files: rec.files, verify: rec.verify }
+}
+
+function mockArtifactCover(req: { id: string; version?: number }): ArtifactCoverReply {
+  const rec = mockArtifactRecords().get(req.id)
+  if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
+  // version 指定旧版时如实回那条版本的哈希：前端缓存键是 `${id}@${hash}`，
+  // 若这里恒回最新哈希，「重开旧版本」会命中最新的图（静默错图）。
+  const version = req.version && req.version > 0 ? req.version : rec.item.coverVersion || rec.item.latest
+  const dataUrl = mockArtifactCoverDataUrl({ ...rec.item, latest: version })
+  // hash 与列表侧对齐：没封面（coverHash 空）时给出一个确定性值，仍能走缓存与去重。
+  const hash = rec.item.coverHash || `mock${version}`
+  return { ok: true, dataUrl, bytes: dataUrl.length, hash }
+}
+
+function mockArtifactRename(req: { id: string; title: string }): ArtifactWriteReply {
+  if (mockArtifactsReadonly()) return { ok: false, error: '当前工作区为只读（另一个窗口正在写入）', code: 'READONLY' }
+  const rec = mockArtifactRecords().get(req.id)
+  if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
+  const title = (req.title ?? '').trim()
+  if (!title) return { ok: false, error: '标题不能为空' }
+  rec.item = { ...rec.item, title }
+  return { ok: true }
+}
+
+function mockArtifactDelete(req: { id: string; deleteFiles?: boolean }): ArtifactWriteReply {
+  if (mockArtifactsReadonly()) return { ok: false, error: '当前工作区为只读（另一个窗口正在写入）', code: 'READONLY' }
+  const rec = mockArtifactRecords().get(req.id)
+  if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
+  // deleteFiles 的语义（§14.15.7）：默认只删版本库，源码留在 artifacts/ 里；
+  // 勾选才连源码一起删。mock 里「源码」就是虚拟文件树，两半都按真实面处理。
+  mockArtifactStore.delete(req.id)
+  if (req.deleteFiles) {
+    for (const k of [...mockTree.keys()]) {
+      if (k === mockNorm(rec.item.entry) || k.startsWith(mockNorm(rec.item.entry).split('/').slice(0, -1).join('/') + '/')) {
+        mockTree.delete(k)
+      }
+    }
+  }
+  return { ok: true }
 }
 
 // mock 侧「算不算图片」的扩展名集合：与 electron/read-image.ts 的 IMAGE_MIMES 同集合，
@@ -2501,6 +2675,24 @@ class MockTransport implements Transport {
   }
   async fsImport(req: { workspace: string; destDir: string; sources: string[] }) {
     return mockOpImport(req)
+  }
+
+  // —— 产物管理页（§14.15）：五条命令的浏览器版。写动作改内存版本库，读动作按
+  // q/type/sort/limit 真过滤真排序 —— 页面上的搜索/排序/删除在 mock 下就是可验的。 ——
+  async artifactList(req: ArtifactListRequest): Promise<ArtifactListReply> {
+    return mockArtifactList(req)
+  }
+  async artifactGet(req: { id: string; version?: number }): Promise<ArtifactGetReply> {
+    return mockArtifactGet(req)
+  }
+  async artifactCover(req: { id: string; version?: number }): Promise<ArtifactCoverReply> {
+    return mockArtifactCover(req)
+  }
+  async artifactRename(req: { id: string; title: string }): Promise<ArtifactWriteReply> {
+    return mockArtifactRename(req)
+  }
+  async artifactDelete(req: { id: string; deleteFiles?: boolean }): Promise<ArtifactWriteReply> {
+    return mockArtifactDelete(req)
   }
 
   // xlsx 工作簿预览（mock）：不真转（无 Python/浏览器渲染），直接给一个失败结果并说明

@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import type { ReactNode } from 'react'
 import { useT } from '../i18n'
 
 // 通用确认弹窗（居中，`.modal-hint` 既有模式；删除等不可逆操作用 danger 按钮）。
@@ -9,6 +10,7 @@ export default function ConfirmModal({
   confirmLabel,
   cancelLabel,
   danger,
+  extra,
   onConfirm,
   onCancel,
 }: {
@@ -17,6 +19,9 @@ export default function ConfirmModal({
   confirmLabel: string
   cancelLabel: string
   danger?: boolean
+  // extra：确认文案与按钮之间的可选附加控件（产物删除的「同时删除源码」勾选项）。
+  // 放进通用弹窗而不是各页自己搭一套：Esc / 点背景取消、danger 按钮这些行为必须一致。
+  extra?: ReactNode
   onConfirm: () => void
   onCancel: () => void
 }) {
@@ -38,6 +43,7 @@ export default function ConfirmModal({
           <span style={{ color: 'var(--crimson)' }}>✕</span> {title}
         </h3>
         <p className="confirm-desc">{message}</p>
+        {extra ? <div className="confirm-extra">{extra}</div> : null}
         <div className="acts">
           <button className="btn" onClick={onCancel}>
             {cancelLabel}

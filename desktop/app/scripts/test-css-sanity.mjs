@@ -27,6 +27,8 @@ const FILES = [
   'src/hub/HubInlineTodos.css',
   'src/hub/CollapsibleMarkdown.css',
   'src/mobile/mobile.css',
+  // 组件级样式（随组件 import）：产物管理页 —— 网格/卡片/抽屉全在这一份里。
+  'src/components/artifacts-page.css',
 ]
 
 let bad = 0
