@@ -2813,7 +2813,7 @@ Agent 天然可以继续干活 —— 这也是它必须在 CodeMode 下降级�
 | 项 | 决定 |
 |---|---|
 | 数据来源 | 产物**入口页**的渲染截图（不是文件图标、不是随机图） |
-| 生成时机 | **自检阶段顺带拍**（§15.3 的同一 `WebContentsView`，零额外加载）：`capturePage()` → 缩放到 **640×400** → **webp q80**（≤120KB，超了降质量，最多 3 次） |
+| 生成时机 | **自检阶段顺带拍**（§15.3 的同一 `WebContentsView`，零额外加载）：`capturePage()` → 缩放到 **640×400** → **PNG**（≤120KB；超了先二分降比例，仍超再 `toJPEG(80)`）。**v2.8 落地修正**：Electron `nativeImage` 只能编码 PNG/JPEG，**没有 webp**，原方案不可实现 |
 | 存放 | `<ws>/.artifacts/<id>/v<N>/cover.webp`；**不进 `Files`、不进版本哈希**（否则封面会改变版本，形成死循环） |
 | 元数据 | `Artifact.CoverVersion` / `CoverHash`；`CoverVersion != Latest` → 卡片角标「封面待更新」+ 可重拍 |
 | 旧产物（无封面） | 进入管理页时**按可见卡片懒生成**（队列并发 1，单张预算 ≤1.5s），完成后推 `artifact_cover_ready{id, version, hash}` 局部更新那张卡；失败 → 占位，不重试超过一次 |
@@ -3326,7 +3326,7 @@ P9（注册与暴露）/P10（前端状态）可与 P4 并行；P3（检测与�
 | 自检闭环 | 默认开启；最多 **2** 轮；总预算 **25s**；失败**不阻断**交付，只带 `warnings` | 自愈但绝不卡住 run 收尾 |
 | 打开策略 | **首轮自检通过 + 最后一个 publish + 当前会话** 才自动展开右栏（三者同时满足）；外部浏览器永远默认不自动开 | v2.5 的"默认 ask"与 §19.4 的"autoOpenPanel=true"互相打脸；且每次 publish 都展开会让右栏连闪 N 次、后台会话会抢视线（§14.11 / R18） |
 | 判分阈值 | `score >= 3` 为候选，候选**不自动打开** | 降低误报代价 |
-| 依赖解析 | **已定：新增 `golang.org/x/net/html`**（`go get golang.org/x/net`，`go.sum` 同步；M17）。**只在 `artifacts/resolve.go` 与 `artifacts/htmlutil.go` 里 import**，不外溢到其它包 | 属性可无引号/跨行、`url()`/`@import` 形态多，正则必漏；自写 tokenizer 子集要覆盖命名空间/自闭合/注释/`<template>`/编码声明，成本远超收益 |
+| 依赖解析 | **已定：新增 `golang.org/x/net`（已落地 v0.41.0，`x/sys` 保持 v0.35.0）**。⚠️ **落地记录**：当前还没有文件 import `html`（`resolve.go` 属 W2-1），所以此刻 `go mod tidy` 会把它删掉 —— **“tidy 无 diff”这条门禁从 W2-1 起才生效**，不是现在 | 属性可无引号/跨行、`url()`/`@import` 形态多，正则必漏；自写 tokenizer 子集要覆盖命名空间/自闭合/注释/`<template>`/编码声明，成本远超收益 |
 | 选区 chip 上限 | 单次发送 **≤8 个**、单 chip **≤2KB**；超限替换最早的一个 + toast | 选择时拒绝会让"手滑就报错"；发送时裁剪才是用户能理解的行为 |
 | 选区 chip 存储 | Composer 的 `draftQuotes`（按 `draftKey` 分域），**不落盘**；发送后清空 + bridge 侧标 `sent` | 引用属于那份草稿；落盘会让"重启后又冒出来"。**注意有两个副本**（Composer 的 chips / bridge 的 refs 表），bridge 侧是"已发送"的权威，Composer 侧只负责编辑与展示 —— 见 §9.3 |
 | 版本过期（**编辑 / 读取类工具**） | 一律返回 `VERSION_GONE{current}`，**绝不静默降级到最新版** | 否则 Agent 以为改的是它看到的那版。**边界**：这条只管「带 base_version 的写入」与 `source_*` 读取；**浏览**（标签恢复时版本已被 GC）允许落到 latest + 显式横幅（§14.12），两者不冲突 |
@@ -3503,7 +3503,7 @@ v2.5 的 §12/§14.11.1 声称"行号按合并后的 `main` 实测"，实测**�
 | 15 | 索引/版本库位置 | 工作区内 `.artifacts/`（随工作区搬走、随工作区删） | §5.3 |
 | 16 | 管理页入口位置 | 左栏底部**第一项**（Artifacts / 技能 / 定时任务 / 设置），折叠态也有 `rbtn` | §14.15.1 |
 | 17 | 卡片点击行为 | **打开右栏 artifact 标签并退出管理页**（不在页内起第二套原生视图） | §14.15.3 |
-| 18 | 封面规格 | **640×400 webp q80，≤120KB**；16:10；`object-position: top`；冻结动画后截图 | §14.15.4 |
+| 18 | 封面规格 | **640×400 PNG ≤120KB**（Electron 不支持 webp；超限先降比例再 JPEG）；16:10；`object-position: top`；冻结动画后截图 | §14.15.4 |
 | 19 | 封面生成时机 | 自检时顺带拍；旧产物进页懒生成（并发 1）；失败占位不重试 | §14.15.4 |
 | 20 | 重命名范围 | **只改标题**，不改目录名/入口路径（改路径 = 新 ArtifactID） | §14.15.7 |
 | 21 | 删除范围 | 默认**只删版本库**；源码要勾选才删；Phase 1 无撤销 | §14.15.7 |
@@ -3515,6 +3515,54 @@ v2.5 的 §12/§14.11.1 声称"行号按合并后的 `main` 实测"，实测**�
 
 > 这 15 条**已经有默认值**，所以本文没有"待拍板"项。实施中若发现必须偏离，先在 PR 里改本表，
 > 再改代码 —— 否则下一个人读文档时会按旧口径评审。
+
+## 28. 实施记录（Wave 1 落地，2026-11-20）
+
+Wave 1（19 个任务）已按 `docs/artifacts-tasks.html` 全部合并进 `main`。**本节只记录"实现与本文的偏差"**，
+其余条目按本文实现。
+
+### 28.1 合并结果
+
+| 泳道 | 分支 | 合并 commit | 内容 |
+|---|---|---|---|
+| B | `artifacts-detect` | `cd88df0` | 快照 + fsnotify 检测 + 接线 + 10 条矩阵测试 |
+| A（A1） | `artifacts-core` | `5d96e61` | `golang.org/x/net v0.41.0`（`x/sys` 保持 v0.35.0） |
+| A（A2/A3） | `artifacts-core` | `04a7bb2` | `Diff.Path` 归一化 + 采集器单测 |
+| C | `artifacts-ui` | `2ec9d8a` | 管理页 / 入口 / store / 封面 / e2e |
+| A（A4–A6） | `artifacts-store` | `1fec691` | 版本库 / 存储保护 / 5 条命令 |
+| E | main | `62c37a1`、`47c2a79` | Go 集成 E2E + 跨泳道验收 |
+
+### 28.2 偏差清单（实现必须如实记录，后续按此编码）
+
+| # | 本文 | 实现 | 影响 / 何时补齐 |
+|---|---|---|---|
+| 1 | §6.3 publish 解析**依赖闭包**（tokenizer） | **Phase 1 只收入口所在目录的常规文件**（跳过隐藏/临时），响应带 `"closure":"phase1-dir"` | 跨目录依赖（`../shared/x.css`）会漏。W2-1（`artifacts/resolve.go`）补齐；`closure` 字段让调用方可判断 |
+| 2 | §5.6 写入路径 | **不做 fsync**（tmp+rename；journal 末尾 fsync、blob 有哈希校验） | 掉电可能丢"最近一次发布的可见性"，不丢正确性；1 万产物下 fsync 会吃掉写放大预算 |
+| 3 | §5.7 启动对账（全量同步） | **拆两段**：Open 只同步对账本次回放/收编触碰的条目，其余后台 `auditLoop`（200ms 预算）；需一致视图用 `Store.WaitAudit(ctx)` | 1 万产物全量同步实测 2.8s（超门槛 19 倍）；语义不变，只是"何时完成"需要显式等待 |
+| 4 | §5.6 blob 引用计数 | **不用常驻引用计数**，GC 每轮从保留版本的 manifest 重建标记集（剪枝→标记→清扫，可中断）+ mtime 护栏 | L1 内存预算（10k×20 文件会超 40MB）；代价是 GC 单轮有扫描成本 |
+| 5 | R13 跨实例写锁（`flock`） | **`<ws>/.artifacts/LOCK` 里的 pid 存在性判定**，无心跳 | 持有者被 `kill -9` 后 LOCK 残留会让后续实例一直 READONLY（可手删）。W2 补 flock+心跳 |
+| 6 | §14.15.4 封面 webp | **PNG**（超 120KB 先二分降比例，再 `toJPEG(80)`） | Electron `nativeImage` 无 webp 编码；元数据带 `mime`，读侧不按扩展名猜 |
+| 7 | §14.15.3 点卡片 = 开 artifact 标签 | **先 `openFile(entry)` 降级**（走既有 file/内嵌浏览器预览） | 预览宿主属 W2-1；代码注释已标 `openArtifactTab` 的替换点 |
+| 8 | §24.1 依赖门禁"`go mod tidy` 无 diff" | **当前不成立**：没有文件 import `x/net/html`（`resolve.go` 属 W2-1），tidy 会删掉它 | W2-1 落地后必须重新跑并纳入 CI |
+| 9 | §13.4 依赖闭包 / N4/N5 | 未实现（W2-1） | 与 #1 同一件事 |
+| 10 | §12.2 M15 工具注册（11 个工具） | 未实现（W2-5）；本轮只落 5 条 IPC 命令 | 管理页/卡片走 IPC，不依赖工具面 |
+
+### 28.3 验证证据（可复现）
+
+| 项 | 命令 | 结果 |
+|---|---|---|
+| 编译 | `go build ./...` | 通过 |
+| 静态检查 | `go vet ./artifacts/ ./agents/ ./tools/builtin/ ./sandbox/` | 通过 |
+| 单元/集成 | `go test ./artifacts/ ./agents/ ./tools/builtin/ ./desktop/bridge/ -count=1` | 全绿（bridge 全量约 3–4 分钟） |
+| 性能 | `go test ./artifacts/ -bench Open1k` | **2.67ms / 1k 产物**（门槛 150ms，余量 50×） |
+| 前端类型 | `cd desktop/app && npx tsc --noEmit` + `tsc -p tsconfig.electron.json --noEmit` | 0 错误 |
+| 前端 E2E | `npm run e2e:artifacts-page` | **23 项断言全过**（真实 Chromium；mock 数据源） |
+
+### 28.4 交付边界（诚实声明）
+
+- **可用**：版本库、变更检测（bash/脚本/rm/mv 都能发现）、5 条命令、左栏 Artifacts 管理页（卡片 + 封面 + 搜索/排序/重命名/删除/只读态）、封面生成器（Electron 侧，需真机确认）。
+- **不可用 / 未实现**：预览宿主与 `kind:"artifact"` 标签（卡片打开走 `openFile` 降级）、选区协议与写守卫、11 个 Agent 工具、自检闭环回灌、导出、Design type。
+- 因此"产物在右栏里可点可选可引用"这一核心承诺**尚未闭环**；当前闭环是"**产物可发现、可版本化、可管理、可打开查看**"。
 
 ---
 

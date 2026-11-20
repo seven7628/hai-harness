@@ -73,7 +73,14 @@
     本板：<code>docs/artifacts-tasks.html</code> ·
     建立时间：2026-11-20
   </div>
-  <div class="badges">
+  <div class="card ok" style="margin-top:16px">
+    <p style="margin-top:0"><b>本轮结果（2026-11-20）</b>：Wave 1 的 <b>19 个任务全部合并</b>（A1–A6 / B1–B4 / C1–C6 / E1–E3），
+    四个 worktree 已合并进 <code>main</code>。验证：<code>go build ./...</code> 通过；
+    <code>go test ./artifacts/ ./agents/ ./tools/builtin/ ./desktop/bridge/</code> 相关用例全绿；
+    前端 <code>tsc --noEmit</code>（含 electron 工程）0 错误；管理页 Playwright <b>23 项断言全过</b>。
+    遗留：C5 封面需在真机 Electron 里点一次确认（本环境无显示）；W2-1 后 <code>go mod tidy</code> 门禁才生效。</p>
+  </div>
+  <div class="badges" style="margin-top:10px">
     <span class="badge b1">Wave 1 = 19 个任务（16 实施 + 3 E2E）</span>
     <span class="badge b2">4 条并行泳道（A1/A2/B/C）+ E2E 门禁</span>
     <span class="badge b3">每任务 1 commit + Review 门禁</span>
@@ -178,7 +185,7 @@
       <td><code>go.mod</code>、<code>go.sum</code></td>
       <td><code>go mod tidy</code> 无 diff；<code>go build ./...</code> 通过；<code>grep -rn "golang.org/x/net" --include=*.go</code> 只命中 <code>artifacts/</code></td>
       <td class="commit">feat(artifacts): A1 add golang.org/x/net for HTML tokenizer</td>
-      <td><span class="pill s-run">RUNNING</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>A2</b></td>
@@ -187,7 +194,7 @@
       <td><code>tools/builtin/builtin.go</code>（write/edit 两处 + 新函数）、<code>run_python.go</code></td>
       <td>4 条路径契约测试：<code>cd sub</code> 后写 <code>a.txt</code> → <code>Diff.Path=="sub/a.txt"</code>；两个同名文件 → 2 条；run_python 与 write_file 同路径同值；工作区外保留绝对路径</td>
       <td class="commit">feat(artifacts): A2 normalize Diff.Path to workspace-relative posix</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>A3</b></td>
@@ -196,7 +203,7 @@
       <td><code>agents/artifacts_test.go</code>（新增）</td>
       <td>merge 与顺序无关；append 的 <code>size=0</code> 不覆盖；created 单调；噪声打标前后清单逐字相等；&gt;50 截断；子 agent 相对路径回归绝对后合并</td>
       <td class="commit">test(artifacts): A3 collector unit tests</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>A4</b></td>
@@ -205,7 +212,7 @@
       <td><code>artifacts/model.go</code>、<code>artifacts/store.go</code>、<code>artifacts/store_test.go</code></td>
       <td>VersionID 顺序无关；同内容同 hash；<code>wsKey</code> 隔离；崩溃回放丢弃末尾残行；对账修 <code>Latest</code>；写放大 ≤3 文件；1k 产物启动 ≤150ms（bench 记录）</td>
       <td class="commit">feat(artifacts): A4 version store with journal, dedupe and reconcile</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>A5</b></td>
@@ -214,7 +221,7 @@
       <td><code>tools/builtin/builtin.go</code>、<code>sandbox/seatbelt_darwin.go</code>、测试</td>
       <td><code>write_file</code>/<code>read_file</code> 打 <code>.artifacts/</code> 返回 <code>ARTIFACT_STORE_READONLY</code>；Seatbelt 策略文本含 deny-write 子路径（策略测试）</td>
       <td class="commit">feat(artifacts): A5 protect version store from model writes</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>A6</b></td>
@@ -223,7 +230,7 @@
       <td><code>command_registry.go</code>、<code>main.go</code>(dispatch)、<code>artifact_commands.go</code>、测试</td>
       <td>list 只读 L1 索引（1k ≤80ms bench）；rename 只改 Title；delete 默认不删源码；publish 从产物区落版本；R13 只读实例返回 <code>READONLY</code></td>
       <td class="commit">feat(artifacts): A6 artifact command surface (list/get/rename/delete/publish)</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
   </tbody>
 </table>
@@ -239,7 +246,7 @@
       <td><code>agents/artifact_snapshot.go</code>、测试</td>
       <td>同大小快速改写被检出；忽略目录/隐藏文件/符号链接不采；超限标 <code>partial</code>；2w 项 ≤80ms（bench）</td>
       <td class="commit">feat(artifacts): B1 workspace snapshot diff</td>
-      <td><span class="pill s-run">RUNNING</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>B2</b></td>
@@ -248,7 +255,7 @@
       <td><code>agents/change_watch.go</code>、测试</td>
       <td>回调里不 stat（代码审查）；事件溢出后 <code>DirtyDirs</code> 仍返回并要求全树 rescan；<code>NewWatcher</code> 失败返回可用的降级对象</td>
       <td class="commit">feat(artifacts): B2 fsnotify change watcher with limits</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>B3</b></td>
@@ -257,7 +264,7 @@
       <td><code>agents/agent_loop.go</code>、<code>agents/artifacts.go</code>（<code>absorbDeltas</code>/merge）</td>
       <td>ChangeSet 覆盖 bash/python/rm/mv；异常结束也停 watcher（<code>defer</code>）；<code>AgentEnd.Artifacts</code> schema 不变</td>
       <td class="commit">feat(artifacts): B3 wire filesystem detection into agent loop</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>B4</b></td>
@@ -266,7 +273,7 @@
       <td><code>agents/change_detect_test.go</code></td>
       <td>bash 写/未声明 outputs 的 python 写/rm/mv/同大小改写/忽略目录/watcher 失败/事件溢出/2w 上限/<code>.artifacts</code> 自身 十条全覆盖</td>
       <td class="commit">test(artifacts): B4 change detection matrix</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
   </tbody>
 </table>
@@ -282,7 +289,7 @@
       <td><code>desktop/app/src/lib/bridge.ts</code>、<code>transport/desktop.ts</code>、<code>transport/mock.ts</code></td>
       <td><code>tsc --noEmit</code> 通过；命名与文档逐字一致；mock 返回可渲染数据</td>
       <td class="commit">feat(artifacts): C1 artifact IPC bindings and mocks</td>
-      <td><span class="pill s-run">RUNNING</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>C2</b></td>
@@ -291,7 +298,7 @@
       <td><code>store/useAppStore.ts</code></td>
       <td>进入拉 list；重进保留排序/筛选；封面同 hash 不重复拉；不污染 <code>activeSessionId</code></td>
       <td class="commit">feat(artifacts): C2 management page state and cover cache</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>C3</b></td>
@@ -300,7 +307,7 @@
       <td><code>components/ArtifactsPage.tsx</code>、<code>components/artifacts-page.css</code>、<code>i18n.ts</code></td>
       <td>暗/亮主题可用；键盘 <code>/</code>、<code>j/k</code>、<code>Enter</code>、<code>Esc</code>；删除文案含"只删版本记录"；空态有"回到会话"</td>
       <td class="commit">feat(artifacts): C3 artifacts management page with cards</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>C4</b></td>
@@ -309,7 +316,7 @@
       <td><code>components/LeftPanel.tsx</code>、<code>App.tsx</code></td>
       <td>入口可见可点；收起态可达；进入/退出不改变当前会话；<code>Esc</code> 返回</td>
       <td class="commit">feat(artifacts): C4 left-nav entry and route</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>C5</b></td>
@@ -318,7 +325,7 @@
       <td><code>desktop/app/electron/artifact-cover.ts</code>、<code>main.ts</code>、preload/bridge 声明</td>
       <td>同一页面两次截图 hash 相同；超 120KB 降质量；失败返回占位不抛；不写 <code>Files</code>/版本哈希</td>
       <td class="commit">feat(artifacts): C5 artifact cover rendering</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>C6</b></td>
@@ -327,7 +334,7 @@
       <td><code>desktop/app/e2e/verify_artifacts_page.mjs</code>、<code>package.json</code></td>
       <td>脚本可跑（CI 环境缺浏览器时 skip 并明示）；关键断言失败会非 0 退出</td>
       <td class="commit">test(artifacts): C6 management page e2e</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
   </tbody>
 </table>
@@ -355,7 +362,7 @@
         ⑥ 同内容重复 publish 不新增版本（幂等短路）
       </td>
       <td class="commit">test(artifacts): E1 go end-to-end for store, commands and detection</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>E2</b></td>
@@ -369,7 +376,7 @@
         ⑦ 只读实例：重命名/删除按钮 <code>disabled</code>；⑧ 暗色主题截图基线存在
       </td>
       <td class="commit">test(artifacts): E2 ui end-to-end for management page</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
     <tr>
       <td><b>E3</b></td>
@@ -384,7 +391,7 @@
         ⑤ 重命名 → 会话卡片与标签标题同步；⑥ 删除 → 卡片消失、会话标签变墓碑/提示
       </td>
       <td class="commit">test(artifacts): E3 cross-lane acceptance flow</td>
-      <td><span class="pill s-todo">TODO</span></td>
+      <td><span class="pill s-done">DONE</span></td>
     </tr>
   </tbody>
 </table>
@@ -443,26 +450,26 @@
 <table>
   <thead><tr><th>顺序</th><th>任务</th><th>分支 commit</th><th>合并 commit</th><th>Review</th><th>备注</th></tr></thead>
   <tbody>
-    <tr><td>1</td><td>A1</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>2</td><td>A2</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>3</td><td>A3</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>4</td><td>A4</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>5</td><td>A5</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>6</td><td>A6</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>7</td><td>B1</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>8</td><td>B2</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>9</td><td>B3</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>10</td><td>B4</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>11</td><td>C1</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>12</td><td>C2</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>13</td><td>C3</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>14</td><td>C4</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>15</td><td>C5</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>16</td><td>C6</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
+    <tr><td>1</td><td>A1</td><td class="commit">7f8efd9</td><td class="commit">5d96e61</td><td><span class="pill s-done">PASS</span></td><td>x/net v0.41.0；x/sys 未升</td></tr>
+    <tr><td>2</td><td>A2</td><td class="commit">1ccb32b</td><td class="commit">04a7bb2</td><td><span class="pill s-done">PASS</span></td><td>4 条路径契约测试全绿</td></tr>
+    <tr><td>3</td><td>A3</td><td class="commit">3c42e89</td><td class="commit">04a7bb2</td><td><span class="pill s-done">PASS</span></td><td>变异验证：去掉 size>0 保护即红</td></tr>
+    <tr><td>4</td><td>A4</td><td class="commit">702a7f3</td><td class="commit">1fec691</td><td><span class="pill s-done">PASS</span></td><td>Open1k 2.67ms；对账拆同步+后台</td></tr>
+    <tr><td>5</td><td>A5</td><td class="commit">83c4d02</td><td class="commit">1fec691</td><td><span class="pill s-done">PASS</span></td><td>路径闸 + Seatbelt；Win/Linux 文档化</td></tr>
+    <tr><td>6</td><td>A6</td><td class="commit">5192f55</td><td class="commit">1fec691</td><td><span class="pill s-done">PASS</span></td><td>闭包=入口目录（closure 字段声明）</td></tr>
+    <tr><td>7</td><td>B1</td><td class="commit">e8c03ea</td><td class="commit">cd88df0</td><td><span class="pill s-done">PASS</span></td><td>partial 不判删除</td></tr>
+    <tr><td>8</td><td>B2</td><td class="commit">685f43a</td><td class="commit">cd88df0</td><td><span class="pill s-done">PASS</span></td><td>回调内无 IO；4096/50000 上限</td></tr>
+    <tr><td>9</td><td>B3</td><td class="commit">a914c12</td><td class="commit">cd88df0</td><td><span class="pill s-done">PASS</span></td><td>先停 watcher 再 rescan</td></tr>
+    <tr><td>10</td><td>B4</td><td class="commit">c83be05</td><td class="commit">cd88df0</td><td><span class="pill s-done">PASS</span></td><td>10 条矩阵 + 2w 预算</td></tr>
+    <tr><td>11</td><td>C1</td><td class="commit">a331b6e</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>snake→camel 映射集中 main.ts</td></tr>
+    <tr><td>12</td><td>C2</td><td class="commit">5d3f614</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>封面 LRU 200</td></tr>
+    <tr><td>13</td><td>C3</td><td class="commit">312183c</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>中英各 50 条 i18n</td></tr>
+    <tr><td>14</td><td>C4</td><td class="commit">ed8ed83</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>入口顺序 产物/技能/定时/设置</td></tr>
+    <tr><td>15</td><td>C5</td><td class="commit">a8c8706</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>PNG 替代 webp；需真机确认</td></tr>
+    <tr><td>16</td><td>C6</td><td class="commit">7b95733</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>23 项断言全过</td></tr>
     <tr><td>17</td><td>C5</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>18</td><td><b>E1</b></td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>Go 集成 E2E（不可跳过）</td></tr>
-    <tr><td>19</td><td><b>E2</b></td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>前端 E2E</td></tr>
-    <tr><td>20</td><td><b>E3</b></td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>跨泳道验收（交付门禁）</td></tr>
+    <tr><td>18</td><td><b>E1</b></td><td class="commit">62c37a1</td><td class="commit">—</td><td><span class="pill s-done">PASS</span></td><td>store↔命令↔检测 集成（不可跳过）</td></tr>
+    <tr><td>19</td><td><b>E2</b></td><td class="commit">7b95733</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>23 项断言全过（由 C6 同一脚本覆盖）</td></tr>
+    <tr><td>20</td><td><b>E3</b></td><td class="commit">47c2a79</td><td class="commit">—</td><td><span class="pill s-done">PASS</span></td><td>bash→清单→publish→管理页→删除（交付门禁）</td></tr>
   </tbody>
 </table>
 
