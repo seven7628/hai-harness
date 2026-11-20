@@ -307,6 +307,42 @@ func (f *FileTools) cwd(ctx context.Context) string {
 	return f.root
 }
 
+// relRoot 产物路径口径：把**已解析的绝对路径**折算成「工作区根相对 + posix」。
+//
+// # 为什么必须有这一层（2026-11-19，Artifacts V2 §1.4 / D5）
+//
+// 改造前 Diff.Path 写的是**模型给的原文**（a.Path），而相对路径的锚点已经是
+// **会话级 cwd**（模型 `cd sub` 后锚在 sub/）。于是同一句话写两个同名文件：
+//
+//	cd sub   && write_file("a.txt")   → 落盘 <ws>/sub/a.txt，Diff.Path = "a.txt"
+//	cd other && write_file("a.txt")   → 落盘 <ws>/other/a.txt，Diff.Path = "a.txt"
+//
+// 两条 delta 键相同 ⇒ 采集器把它们**合并成 1 个产物**，而卡片上的 "a.txt" 在
+// 根目录根本不存在（publish / 预览 / 选区 data-src 全去找错文件）。反之
+// run_python 的 outputs 走的是**工作区根相对**，同一文件于是出 2 个产物。
+//
+// 所以工具侧只认一个口径：**已解析的绝对路径 → 工作区根相对 + posix**。
+// 相对化必须发生在"解析之后"（resolveWriteAt / resolveAt 的返回值），拿原始入参
+// 相对化只会把假路径原样传下去。
+//
+// 三种不相对化的情形（都返回入参本身，调用方无须判空）：
+//   - root 为空（SDK 独立使用未注入工作区）或非绝对：没有可相对的根；
+//   - abs 非绝对：契约要求传已解析的绝对路径，传进来别的形式说明调用方已经有口径；
+//   - 工作区外（`..` 逃逸或干脆是别的盘）：保留绝对路径，宿主可直接打开/标注「工作区外」。
+//
+// posix 归一（filepath.ToSlash）是为了与 ArtifactID / wsKey / data-src 的派生
+// 一致：Windows 下反斜杠会让「同一个文件」在不同消费方算出两个身份。
+func (f *FileTools) relRoot(abs string) string {
+	if f.root == "" || !filepath.IsAbs(f.root) || !filepath.IsAbs(abs) {
+		return abs
+	}
+	rel, err := filepath.Rel(f.root, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return abs // 工作区外：保留绝对路径（采集器据此打 outside 标）
+	}
+	return filepath.ToSlash(rel)
+}
+
 // denyHarnessConfigPath 拒绝 go-code 自身配置/密钥路径（~/.go-code）：settings.json
 // 可能含 api_key。无法定位 home 时放弃该保护（与旧行为一致，不阻塞正常路径）。
 //
@@ -1050,16 +1086,17 @@ func (t *writeFileTool) Call(ctx context.Context, _, arguments string) (string, 
 			return "", err
 		}
 		created := errors.Is(statErr, os.ErrNotExist)
+		// Path 同覆盖写分支：一律 t.relRoot(p)（工作区根相对 + posix）。
 		var d *core.FileDiff
 		if created {
 			// 新建文件：追加内容即全文 → size/lines/指纹均为精确事实
-			d = finalizeDiff(&core.FileDiff{Path: a.Path, Added: strings.Count(a.Content, "\n")}, a.Content)
+			d = finalizeDiff(&core.FileDiff{Path: t.relRoot(p), Added: strings.Count(a.Content, "\n")}, a.Content)
 		} else {
 			// 既有文件：content 是纯增量 → Added 是增量语义；
 			// 全量 size/lines 需读整个文件（与「工具侧零额外 IO」冲突）→ 留空，
 			// 宿主对空值不展示该维度（诚实优于错数）。指纹为增量指纹（变更判定有效）。
 			d = &core.FileDiff{
-				Path:   a.Path,
+				Path:   t.relRoot(p),
 				Added:  strings.Count(a.Content, "\n"),
 				SHA256: contentFingerprint(a.Content),
 			}
@@ -1103,9 +1140,11 @@ func (t *writeFileTool) Call(ctx context.Context, _, arguments string) (string, 
 		lock.Close()
 		locked = false
 	}
+	// Path 走 t.relRoot(p)：p 是 resolveWriteAt 解析出的**绝对路径**，不是模型原文
+	//（原文锚在会话级 cwd，`cd sub` 后 "a.txt" 与根目录的 a.txt 会撞成一个产物）。
 	// Created：lock==nil ⇔ 文件此前不存在（lockPath 对不存在的文件返回 nil 锁）。
 	// 不能用 Removed==0 推断（纯插入内容同样是 +N -0）。
-	d := finalizeDiff(computeFileDiff(a.Path, old, a.Content), a.Content)
+	d := finalizeDiff(computeFileDiff(t.relRoot(p), old, a.Content), a.Content)
 	d.Created = lock == nil
 	t.setDiff(ctx, d)
 	added, removed := d.Added, d.Removed
@@ -1248,7 +1287,7 @@ func (t *editFileTool) Call(ctx context.Context, _, arguments string) (string, e
 	}
 	// 旧全文 s 与 replaced 均在手，免费产 diff（信息源头在工具）。
 	// edit_file 入口已 statPath 要求文件存在 → Created 恒 false（modified）。
-	d := finalizeDiff(computeFileDiff(a.Path, s, replaced), replaced)
+	d := finalizeDiff(computeFileDiff(t.relRoot(p), s, replaced), replaced)
 	t.setDiff(ctx, d)
 	added, removed := d.Added, d.Removed
 	notice, err := t.notifyPostWrite(ctx, p)
