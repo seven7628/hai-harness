@@ -1,0 +1,841 @@
+package main
+
+// preview_host.go —— 预览宿主（V2 §10，N10）：签名 URL + view_token + 注入 + SSE。
+//
+// 一句话：把版本库里的一个版本**只读地**用 HTTP 暴露在回环地址上，页面长得和磁盘上
+// 一样（只多了一个 Inspector 脚本和 data-src），发布新版本时推一条 reload。
+//
+// 安全边界（§19.1，每一条都对应一个测试）：
+//  1. 只绑 `127.0.0.1:0`（随机端口），进程内记录；
+//  2. `Host` 头必须是 `127.0.0.1:<port>` / `localhost:<port>`（挡 DNS rebinding）；
+//  3. 有 `Origin` 头时必须同源（挡跨站页面对回环服务的 CSRF）；
+//  4. 路径签名覆盖 `wsKey\x00id\x00version\x00rel\x00exp`，TTL 10 分钟；
+//  5. 首跳之后由**视图级 `view_token`**（Cookie）接管：路径签名 10 分钟就会过期，
+//     而页面会活得更久（迟到 fetch / SSE 重连 / 休眠恢复），只靠签名会让页面自坏（R17）；
+//  6. 不返回任何 CORS 头；所有响应 `Cache-Control: no-store` + `nosniff`。
+//
+// 依赖倒置：本文件只读 `artifacts.Store` 的导出方法（Get/ReadManifest/ReadVersionFile），
+// 版本库的磁盘布局不进这里。
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/seven7628/hai-harness/artifacts"
+)
+
+const (
+	// previewDefaultTTL 路径签名有效期（§10.5）：只管"打开"，打开之后是 view_token 的事。
+	previewDefaultTTL = 10 * time.Minute
+	// previewMaxFileBytes 单文件响应上限（§10.5：超过 50MB 回 413，不流式转发）。
+	// 理由：预览是给人看的，50MB 以上的产物是视频/数据集，走下载而不是预览。
+	previewMaxFileBytes = 50 << 20
+	// previewBeatInterval SSE 心跳：25s 比手机端的应用层心跳（15s）宽松，
+	// 目的只是让中间层别把小连接当僵尸掐掉，以及让前端能区分"断线"与"页面没变"。
+	previewBeatInterval = 25 * time.Second
+	// previewMaxSSEPerArtifact 单产物并发 SSE 上限。多个标签/多端会各开一条，
+	// 但同产物同时开 8 条以上只可能是泄漏（没有心跳会自己断，这里要兜住洪泛）。
+	previewMaxSSEPerArtifact = 8
+	// previewCookiePrefix 视图 Cookie 名前缀：`hai_art_<8hex>`。
+	//
+	// 为什么名字里带一段随机：同一个产物开两个版本（v3/v4）时两条 Cookie 的 Path
+	// 不同、但浏览器会把 Path 前缀匹配的 Cookie 全都发出来；用不同名字才能让服务端
+	// 分清"这个请求带的是哪条视图的令牌"。"同名不同 Path"会让后写的覆盖先写的。
+	previewCookiePrefix = "hai_art_"
+	// previewCookieTokenSuffix Cookie 名的随机段长度（8 个十六进制字符）。
+	previewCookieTokenSuffix = 8
+	// previewSigLen 签名串长度（base64url 前 22 字符 ≈ 132 bit）。
+	previewSigLen = 22
+	// previewEventsPath SSE 端点（§7.2：只有 reload / beat 两种事件）。
+	previewEventsPath = "/__events"
+	// previewInspectorPath Inspector 脚本端点；与注入器里的常量是同一个契约值。
+	previewInspectorPath = "/__inspector.js"
+)
+
+// ErrPreviewCrossWorkspace 产物属于别的工作区（跨 wsKey）。
+//
+// 单独一个错误：命令面要把它翻成 FORBIDDEN 而不是 NOT_FOUND —— "不属于你"和
+// "不存在"对排查完全不是一件事。
+var ErrPreviewCrossWorkspace = errors.New("artifact belongs to another workspace")
+
+// PreviewOption 预览宿主的构造选项（默认值即生产口径；选项只给测试定制）。
+type PreviewOption func(*PreviewHost)
+
+// WithPreviewTTL 改路径签名有效期。0 = 默认 10 分钟；负数允许（测试过期路径）。
+func WithPreviewTTL(d time.Duration) PreviewOption {
+	return func(h *PreviewHost) {
+		if d != 0 {
+			h.ttl = d
+		}
+	}
+}
+
+// WithPreviewMaxFileBytes 改单文件响应上限（测试用：不必真造 50MB 就能覆盖 413）。
+func WithPreviewMaxFileBytes(n int64) PreviewOption {
+	return func(h *PreviewHost) {
+		if n > 0 {
+			h.maxFileBytes = n
+		}
+	}
+}
+
+// WithPreviewLogger 注入日志出口（默认丢弃）。
+//
+// 谁需要它：签名失败/跨源请求这类"本该不发生"的请求要有痕迹，但宿主不该决定写到哪里
+// （bridge 有 stdout 协议、测试有自己的 buffer）。
+func WithPreviewLogger(fn func(format string, args ...any)) PreviewOption {
+	return func(h *PreviewHost) {
+		if fn != nil {
+			h.logf = fn
+		}
+	}
+}
+
+// previewView 一条视图令牌（Cookie 里那把钥匙）绑定的 (id, version)。
+//
+// 令牌**不绑定具体文件**：同一视图下的任何子资源都该能加载，否则 `<img src>` 每张图
+// 都要单独签名——这正是 R17 要避免的事。
+type previewView struct {
+	id      artifacts.ArtifactID
+	version int
+}
+
+// previewSub 一条 SSE 订阅（一个已连接的页面）。
+type previewSub struct {
+	id   artifacts.ArtifactID
+	ch   chan string
+	done chan struct{}
+	once sync.Once
+}
+
+func newPreviewSub(id artifacts.ArtifactID) *previewSub {
+	return &previewSub{id: id, ch: make(chan string, 4), done: make(chan struct{})}
+}
+
+// send 非阻塞投递：慢客户端不能拖住发布路径（Reload 是在 publish 之后同步调的）。
+func (s *previewSub) send(ev string) {
+	select {
+	case s.ch <- ev:
+	default: // 缓冲区满 = 这个客户端已经跟不上了，丢掉这一条；下一次 reload 会补上
+	}
+}
+
+func (s *previewSub) close() { s.once.Do(func() { close(s.done) }) }
+
+// PreviewHost 一个工作区一个预览服务（进程内、随机端口、独立 secret）。
+type PreviewHost struct {
+	store *artifacts.Store
+	// wsKey 版本库用的键（工作区绝对路径）；slug 是它在 URL 里的样子。
+	//
+	// 为什么 URL 里不用 wsKey 原文：它是绝对路径（`/Users/x/ws`），直接拼进 URL 会把
+	// 路径分隔符变成路由分隔符（`//Users/x/ws/...`），签名段也就没法当独立 segment 校验。
+	// slug = `ws_` + sha256(wsKey) 前 12 hex，稳定、无斜杠、不泄露本机目录结构。
+	// 签名仍然覆盖**真实** wsKey。
+	wsKey        string
+	slug         string
+	secret       []byte
+	ttl          time.Duration
+	maxFileBytes int64
+	logf         func(format string, args ...any)
+
+	ln   net.Listener
+	srv  *http.Server
+	port int
+
+	mu     sync.Mutex
+	views  map[string]previewView
+	subs   map[artifacts.ArtifactID]map[*previewSub]struct{}
+	closed bool
+	wg     sync.WaitGroup
+}
+
+// NewPreviewHost 起一个预览服务（监听成功才返回；失败时不留半启动状态）。
+func NewPreviewHost(store *artifacts.Store, wsKey string, opts ...PreviewOption) (*PreviewHost, error) {
+	if store == nil {
+		return nil, errors.New("preview host: store is nil")
+	}
+	wsKey = strings.TrimSpace(wsKey)
+	if wsKey == "" {
+		return nil, errors.New("preview host: wsKey is empty")
+	}
+	h := &PreviewHost{
+		store:        store,
+		wsKey:        wsKey,
+		slug:         previewWSKeySlug(wsKey),
+		ttl:          previewDefaultTTL,
+		maxFileBytes: previewMaxFileBytes,
+		logf:         func(string, ...any) {},
+		views:        map[string]previewView{},
+		subs:         map[artifacts.ArtifactID]map[*previewSub]struct{}{},
+	}
+	for _, o := range opts {
+		if o != nil {
+			o(h)
+		}
+	}
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		return nil, fmt.Errorf("preview host: secret: %w", err)
+	}
+	h.secret = secret
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("preview host: listen: %w", err)
+	}
+	h.ln = ln
+	if a, ok := ln.Addr().(*net.TCPAddr); ok {
+		h.port = a.Port
+	} else {
+		ln.Close()
+		return nil, errors.New("preview host: unexpected listener type")
+	}
+	h.srv = &http.Server{
+		Handler:           http.HandlerFunc(h.handle),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	h.wg.Add(1)
+	go func() {
+		defer h.wg.Done()
+		if err := h.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			h.logf("preview host: serve: %v", err)
+		}
+	}()
+	return h, nil
+}
+
+// previewWSKeySlug 把工作区路径折成 URL 段（见 PreviewHost.wsKey 的注释）。
+func previewWSKeySlug(wsKey string) string {
+	sum := sha256.Sum256([]byte(wsKey))
+	return "ws_" + hex.EncodeToString(sum[:])[:12]
+}
+
+// Close 停监听并断开所有 SSE；幂等（重复调不报错）。
+func (h *PreviewHost) Close() error {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil
+	}
+	h.closed = true
+	subs := make([]*previewSub, 0, len(h.subs))
+	for _, set := range h.subs {
+		for s := range set {
+			subs = append(subs, s)
+		}
+	}
+	h.subs = nil
+	h.views = nil
+	h.mu.Unlock()
+
+	for _, s := range subs {
+		s.close()
+	}
+	var err error
+	if h.srv != nil {
+		err = h.srv.Close() // 同时关掉在飞的连接（含 SSE 的 hijacked 之外的响应）
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+	}
+	h.wg.Wait()
+	return err
+}
+
+// Reload 向该产物的所有视图广播 reload（publish 之后调用）。
+//
+// 为什么要按 id 广播而不是按版本：打开着 v3 的页面在 v4 发布后**也**该知道"有新版本了"
+// ——前端据此决定自动切到新版本还是给一条"有新版本"的提示（§14.12）。播哪一半由前端定。
+func (h *PreviewHost) Reload(id artifacts.ArtifactID) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	subs := make([]*previewSub, 0, len(h.subs[id]))
+	for s := range h.subs[id] {
+		subs = append(subs, s)
+	}
+	h.mu.Unlock()
+	for _, s := range subs {
+		s.send("reload")
+	}
+}
+
+// URL 生成一个可打开的预览地址（并按需登记视图令牌）。
+//
+// 返回：
+//   - url 形如 `http://127.0.0.1:<port>/<wsKey>/<id>/<v>/<sig>/<rel>?e=<unix>`；
+//   - viewToken 视图令牌（前端可缓存；子资源与 SSE 都靠它，见 §10.1）；
+//   - expiresAt 路径签名的到期时刻（过期后**页面仍可用**，只是不能再开新 URL）；
+//   - entry 为空表示入口页；非空时可以是"入口目录相对"或"manifest 键"两种写法。
+func (h *PreviewHost) URL(id artifacts.ArtifactID, version int, entry string) (string, string, time.Time, error) {
+	if h == nil {
+		return "", "", time.Time{}, errors.New("preview host: nil")
+	}
+	if strings.TrimSpace(string(id)) == "" {
+		return "", "", time.Time{}, errors.New("preview host: empty artifact id")
+	}
+	a, err := h.store.Get(id)
+	if err != nil {
+		return "", "", time.Time{}, err
+	}
+	if a.WSKey != h.wsKey {
+		return "", "", time.Time{}, fmt.Errorf("%w: %s", ErrPreviewCrossWorkspace, id)
+	}
+	if version <= 0 {
+		version = a.Latest
+	}
+	if version < 1 {
+		return "", "", time.Time{}, fmt.Errorf("%w: %s has no version yet", artifacts.ErrVersionNotFound, id)
+	}
+	v, err := h.store.ReadManifest(id, version)
+	if err != nil {
+		return "", "", time.Time{}, err
+	}
+	rel, err := previewEntryRel(v, entry)
+	if err != nil {
+		return "", "", time.Time{}, err
+	}
+	exp := time.Now().Add(h.ttl)
+	sig := h.sign(id, version, rel, exp.Unix())
+	var b strings.Builder
+	fmt.Fprintf(&b, "http://127.0.0.1:%d/%s/%s/%d/%s/", h.port, h.slug, url.PathEscape(string(id)), version, sig)
+	if rel != "" {
+		b.WriteString(previewEscapeRel(rel))
+	}
+	fmt.Fprintf(&b, "?e=%d", exp.Unix())
+
+	token, err := h.newView(id, version)
+	if err != nil {
+		return "", "", time.Time{}, err
+	}
+	return b.String(), token, exp, nil
+}
+
+// previewEntryRel 把 URL() 的 entry 参数归一成"入口目录相对路径"（入口页 = ""）。
+//
+// 三种输入都要支持：
+//   - ""：入口页，URL 以 `/` 结尾（浏览器按目录解析相对链接，正好对上 base href）；
+//   - "about.html"：入口目录相对（多页产物里点进来的一页）；
+//   - "artifacts/landing/about.html"：manifest 键（工具/Agent 直接照 manifest 说话）。
+func previewEntryRel(v artifacts.ArtifactVersion, entry string) (string, error) {
+	entry = strings.TrimSpace(entry)
+	if entry == "" {
+		return "", nil
+	}
+	rel, err := artifacts.NormalizeRel(entry)
+	if err != nil {
+		return "", err
+	}
+	dir := path.Dir(v.Entry)
+	if rel == v.Entry || (dir != "." && strings.HasPrefix(rel, dir+"/")) {
+		rel = strings.TrimPrefix(strings.TrimPrefix(rel, dir), "/")
+	}
+	if rel == "" {
+		return "", nil
+	}
+	if _, ok := v.Files[path.Join(dir, rel)]; !ok {
+		if _, ok := v.Files[rel]; !ok {
+			return "", fmt.Errorf("%w: %s v%d has no %q", artifacts.ErrFileNotFound, v.ArtifactID, v.Version, entry)
+		}
+	}
+	return rel, nil
+}
+
+// previewEscapeRel 逐段转义相对路径（保留 `/` 分隔）。
+func previewEscapeRel(rel string) string {
+	segs := strings.Split(rel, "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	return strings.Join(segs, "/")
+}
+
+// sign 路径签名：HMAC-SHA256(secret, wsKey\x00id\x00version\x00rel\x00exp) 的前 22 字符。
+//
+// 每个字段都必须进 HMAC：
+//   - wsKey：换工作区不能靠改路径段绕过；slug 只是丑化，不是凭据；
+//   - id / version：不能把一个产物的签名挪给另一个产物/另一个版本；
+//   - rel：子资源不能"借"入口页的签名去读版本里没打算暴露的文件；
+//   - exp：不能把 `?e=` 往后改（否则 TTL 形同虚设）。
+func (h *PreviewHost) sign(id artifacts.ArtifactID, version int, rel string, exp int64) string {
+	mac := hmac.New(sha256.New, h.secret)
+	fmt.Fprintf(mac, "%s\x00%s\x00%d\x00%s\x00%d", h.wsKey, id, version, rel, exp)
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))[:previewSigLen]
+}
+
+// sigMatches 常量时间比较（签名是凭据，别让比较耗时泄漏前缀）。
+func (h *PreviewHost) sigMatches(id artifacts.ArtifactID, version int, rel, sig string, exp int64) bool {
+	if len(sig) != previewSigLen || exp <= 0 {
+		return false
+	}
+	want := h.sign(id, version, rel, exp)
+	return subtle.ConstantTimeCompare([]byte(want), []byte(sig)) == 1
+}
+
+// newView 登记一条视图令牌（随机 32 字节 base64url）。
+//
+// 不设过期：视图的生命周期 = 宿主进程的生命周期（§19.1「view_token 随视图存续」）。
+// 视图表的规模只有"用户打开过多少个预览"，且 Close 时整表丢弃。
+func (h *PreviewHost) newView(id artifacts.ArtifactID, version int) (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("preview host: view token: %w", err)
+	}
+	tok := base64.RawURLEncoding.EncodeToString(raw)
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return "", errors.New("preview host: closed")
+	}
+	h.views[tok] = previewView{id: id, version: version}
+	h.mu.Unlock()
+	return tok, nil
+}
+
+// viewCookieValid 请求里是否带着"这个 (id, version) 的有效视图 Cookie"。
+//
+// 为什么要遍历所有 `hai_art_*` Cookie 而不是只取一个名字：同产物两个版本同时打开时，
+// 两条 Cookie 的 Path 都可能是当前请求的前缀，浏览器会把两条都发上来；服务端按
+// 「哪条属于我这个 (id, version)」挑，而不是按名字猜。
+func (h *PreviewHost) viewCookieValid(r *http.Request, id artifacts.ArtifactID, version int) bool {
+	for _, c := range r.Cookies() {
+		if !strings.HasPrefix(c.Name, previewCookiePrefix) {
+			continue
+		}
+		h.mu.Lock()
+		v, ok := h.views[c.Value]
+		h.mu.Unlock()
+		if ok && v.id == id && v.version == version {
+			return true
+		}
+	}
+	return false
+}
+
+// handle 是唯一入口：先把"这条请求该不该进"判完，再分路由。
+func (h *PreviewHost) handle(w http.ResponseWriter, r *http.Request) {
+	if !h.trustedHost(r) {
+		h.deny(w, r, http.StatusForbidden, "bad host")
+		return
+	}
+	if !h.trustedOrigin(r) {
+		h.deny(w, r, http.StatusForbidden, "cross-site origin")
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		h.deny(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	switch r.URL.Path {
+	case previewInspectorPath:
+		h.serveInspector(w, r)
+	case previewEventsPath:
+		h.serveEvents(w, r)
+	default:
+		h.serveArtifact(w, r)
+	}
+}
+
+// trustedHost Host 头白名单（挡 DNS rebinding：攻击者把自己的域名解析到 127.0.0.1）。
+func (h *PreviewHost) trustedHost(r *http.Request) bool {
+	host := r.Host
+	return host == "127.0.0.1:"+strconv.Itoa(h.port) ||
+		host == "localhost:"+strconv.Itoa(h.port) ||
+		host == "[::1]:"+strconv.Itoa(h.port)
+}
+
+// trustedOrigin 有 Origin 时必须同源；没有 Origin（顶层导航、curl、SSE）才放行。
+//
+// 注意 `Origin: null` 一律拒绝：沙箱 iframe 与跨站页面都会发 null，而我们没有任何
+// 合法场景需要一个 null 源来读版本库（§19.1）。
+func (h *PreviewHost) trustedOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	return origin == "http://127.0.0.1:"+strconv.Itoa(h.port) ||
+		origin == "http://localhost:"+strconv.Itoa(h.port)
+}
+
+// deny 统一拒绝响应：不带任何 CORS 头（§19.1），也不带可探测的内部信息。
+func (h *PreviewHost) deny(w http.ResponseWriter, r *http.Request, code int, msg string) {
+	hdr := w.Header()
+	hdr.Set("Content-Type", "text/plain; charset=utf-8")
+	hdr.Set("Cache-Control", "no-store")
+	hdr.Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(code)
+	if r.Method != http.MethodHead {
+		io.WriteString(w, msg+"\n")
+	}
+}
+
+// serveInspector 下发 Inspector 脚本（go:embed，来自 artifacts/inspector.js）。
+//
+// 为什么同源下发而不内联进每个页面：内联会让每份 HTML 响应都多出几十 KB，
+// 而且 `nonce` 的唯一作用就是标记"这一份脚本是本次响应授权的"——放在同源路径上
+// 才能用查询串携带。
+func (h *PreviewHost) serveInspector(w http.ResponseWriter, r *http.Request) {
+	hdr := w.Header()
+	hdr.Set("Content-Type", "application/javascript; charset=utf-8")
+	hdr.Set("Cache-Control", "no-store")
+	hdr.Set("X-Content-Type-Options", "nosniff")
+	body := InspectorScript()
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		w.Write(body)
+	}
+}
+
+// InspectorScript 导出给测试与诊断用（内容非空 + 含契约标记由 P4 的测试断言）。
+func InspectorScript() []byte { return []byte(previewInspectorStub) }
+
+// previewInspectorStub P2 阶段的 Inspector：真正的实现是 P4 的 artifacts/inspector.js
+// （go:embed 之后由 InspectorScript 转发）。这里刻意留一个**能跑**的最小脚本而不是空串：
+// 注入它的页面不会因为 src 返回空而报语法错误，且契约标记 __HAI_ARTIFACT__ 已经在位，
+// 前端联调可以先接通道。
+const previewInspectorStub = `(function(){'use strict';window.__HAI_ARTIFACT__=window.__HAI_ARTIFACT__||{};})();`
+
+// serveEvents SSE：`reload`（有新版本）/ `beat`（心跳）。
+func (h *PreviewHost) serveEvents(w http.ResponseWriter, r *http.Request) {
+	token := r.URL.Query().Get("token")
+	h.mu.Lock()
+	view, ok := h.views[token]
+	closed := h.closed
+	h.mu.Unlock()
+	if closed {
+		h.deny(w, r, http.StatusServiceUnavailable, "closed")
+		return
+	}
+	if !ok || token == "" {
+		h.deny(w, r, http.StatusForbidden, "bad view token")
+		return
+	}
+	flusher, canFlush := w.(http.Flusher)
+	if !canFlush {
+		h.deny(w, r, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	sub := newPreviewSub(view.id)
+	h.mu.Lock()
+	if h.subs == nil {
+		h.subs = map[artifacts.ArtifactID]map[*previewSub]struct{}{}
+	}
+	set := h.subs[view.id]
+	if set == nil {
+		set = map[*previewSub]struct{}{}
+		h.subs[view.id] = set
+	}
+	if len(set) >= previewMaxSSEPerArtifact {
+		h.mu.Unlock()
+		h.deny(w, r, http.StatusTooManyRequests, "too many streams")
+		return
+	}
+	set[sub] = struct{}{}
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		if s := h.subs[view.id]; s != nil {
+			delete(s, sub)
+			if len(s) == 0 {
+				delete(h.subs, view.id)
+			}
+		}
+		h.mu.Unlock()
+		sub.close()
+	}()
+
+	hdr := w.Header()
+	hdr.Set("Content-Type", "text/event-stream; charset=utf-8")
+	hdr.Set("Cache-Control", "no-store")
+	hdr.Set("X-Content-Type-Options", "nosniff")
+	hdr.Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprintf(w, "event: beat\ndata: %s\n\n", previewEventData("beat", view.id, view.version))
+	flusher.Flush()
+
+	tick := time.NewTicker(previewBeatInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-sub.done:
+			return
+		case ev := <-sub.ch:
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev, previewEventData(ev, view.id, view.version))
+			flusher.Flush()
+		case <-tick.C:
+			fmt.Fprintf(w, "event: beat\ndata: %s\n\n", previewEventData("beat", view.id, view.version))
+			flusher.Flush()
+		}
+	}
+}
+
+// previewEventData SSE 载荷：JSON（前端 JSON.parse，不用再拼字符串）。
+func previewEventData(ev string, id artifacts.ArtifactID, version int) string {
+	return fmt.Sprintf(`{"type":%q,"artifactId":%q,"version":%d,"ts":%d}`, ev, string(id), version, time.Now().UnixMilli())
+}
+
+// serveArtifact 路由 `/<wsKey>/<id>/<v>/<sig>/<path...>` 的取文件响应。
+func (h *PreviewHost) serveArtifact(w http.ResponseWriter, r *http.Request) {
+	segs := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 5)
+	if len(segs) < 4 {
+		h.deny(w, r, http.StatusNotFound, "not found")
+		return
+	}
+	slug, idSeg, vSeg, sig := segs[0], segs[1], segs[2], segs[3]
+	rest := ""
+	if len(segs) == 5 {
+		rest = segs[4]
+	}
+	if !h.slugMatches(slug) {
+		h.logf("preview: cross-workspace request %q", r.URL.Path)
+		h.deny(w, r, http.StatusForbidden, "cross-workspace")
+		return
+	}
+	id := artifacts.ArtifactID(idSeg)
+	version, err := strconv.Atoi(vSeg)
+	if err != nil || version < 1 {
+		h.deny(w, r, http.StatusForbidden, "bad version")
+		return
+	}
+	rel := strings.TrimSuffix(rest, "/")
+	if rel != "" {
+		norm, err := artifacts.NormalizeRel(rel)
+		if err != nil {
+			h.deny(w, r, http.StatusForbidden, "bad path")
+			return
+		}
+		rel = norm
+	}
+
+	// 凭据：Cookie（视图令牌）或路径签名，任一有效即放行（§10.1 / R17）。
+	if !h.viewCookieValid(r, id, version) {
+		exp, _ := strconv.ParseInt(r.URL.Query().Get("e"), 10, 64)
+		if !h.sigMatches(id, version, rel, sig, exp) {
+			h.logf("preview: bad signature %s v%d %q", id, version, rel)
+			h.deny(w, r, http.StatusForbidden, "bad signature")
+			return
+		}
+		if time.Now().Unix() > exp {
+			h.deny(w, r, http.StatusGone, "url expired, reopen the artifact")
+			return
+		}
+	}
+
+	a, err := h.store.Get(id)
+	if err != nil {
+		h.deny(w, r, http.StatusNotFound, "artifact not found")
+		return
+	}
+	if a.WSKey != h.wsKey {
+		h.deny(w, r, http.StatusForbidden, "cross-workspace")
+		return
+	}
+	v, err := h.store.ReadManifest(id, version)
+	if err != nil {
+		h.deny(w, r, http.StatusNotFound, "version not found")
+		return
+	}
+	key, data, err := h.readVersionRel(v, rel)
+	if err != nil {
+		h.deny(w, r, http.StatusNotFound, "file not found")
+		return
+	}
+	if int64(len(data)) > h.maxFileBytes {
+		h.deny(w, r, http.StatusRequestEntityTooLarge, "file too large to preview")
+		return
+	}
+
+	hdr := w.Header()
+	hdr.Set("Cache-Control", "no-store")
+	hdr.Set("X-Content-Type-Options", "nosniff")
+	hdr.Set("Content-Type", previewContentType(key))
+
+	if previewIsHTML(key) {
+		nonce := previewNonce()
+		base := fmt.Sprintf("/%s/%s/%d/%s/", h.slug, url.PathEscape(string(id)), version, sig)
+		out, partial := artifacts.InjectPreview(data, key, base, nonce, string(id), version)
+		if partial {
+			hdr.Set("X-Artifact-Injected", "partial")
+		} else {
+			hdr.Set("X-Artifact-Injected", "full")
+		}
+		data = out
+		// 文档请求通过校验 → 下发视图 Cookie，接管首跳之后的所有子资源请求。
+		h.setViewCookie(w, id, version, r)
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		w.Write(data)
+	}
+}
+
+// slugMatches 路径段是否就是本工作区的 slug（跨 wsKey → 403）。
+func (h *PreviewHost) slugMatches(slug string) bool {
+	return subtle.ConstantTimeCompare([]byte(slug), []byte(h.slug)) == 1
+}
+
+// setViewCookie 下发视图 Cookie。
+//
+// 属性都是必须的：
+//   - Path 精确到 `/<wsKey>/<id>/<v>/`：同源的其他预览（别的产物/版本）收不到这条 Cookie；
+//   - HttpOnly：页面脚本读不到令牌（令牌是能力，不该给页面自己的 JS）；
+//   - SameSite=Strict：跨站发起的请求根本不带它（配合 Origin 校验构成两道闸）。
+func (h *PreviewHost) setViewCookie(w http.ResponseWriter, id artifacts.ArtifactID, version int, r *http.Request) {
+	if h.viewCookieValid(r, id, version) {
+		return // 已有有效令牌：不刷新（刷新等于让 Cookie 名无限增长）
+	}
+	token, err := h.newView(id, version)
+	if err != nil {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     previewCookiePrefix + previewNonce(),
+		Value:    token,
+		Path:     fmt.Sprintf("/%s/%s/%d/", h.slug, url.PathEscape(string(id)), version),
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// previewNonce 8 个十六进制字符的随机串（Cookie 名 / 响应 nonce 共用）。
+func previewNonce() string {
+	b := make([]byte, previewCookieTokenSuffix/2)
+	if _, err := rand.Read(b); err != nil {
+		// crypto/rand 失败在这里无法优雅降级：宁可给一个不可预测性归零但形状合法的值，
+		// 让请求继续（Cookie 名/响应 nonce 都不是凭据，真正的凭据是 HMAC 与视图令牌）。
+		return strconv.FormatInt(time.Now().UnixNano(), 16)[:previewCookieTokenSuffix]
+	}
+	return hex.EncodeToString(b)
+}
+
+// readVersionRel 把「URL 里的相对路径」解析成「manifest 键」并读字节。
+//
+// 两级查找（顺序固定，先精确后入口目录相对）：
+//  1. manifest 里就有这个键：这是"工作区相对"的深链写法（工具/Agent 直接用 manifest 键）；
+//  2. `path.Dir(entry)` + rel：这是页面里的相对链接（`./app.js`、`assets/a.css`）。
+//     注入的 `<base href="…/<sig>/">` 让页面相对链接落在 1) 之外，所以必须有 2)。
+//
+// 两条都挡住 `..`：`NormalizeRel` 在路由层已经拒绝过一遍，这里 path.Join 之前再校验，
+// 保证拼出来的键仍在入口目录之下（§19.2）。
+func (h *PreviewHost) readVersionRel(v artifacts.ArtifactVersion, rel string) (string, []byte, error) {
+	key := v.Entry
+	if rel != "" {
+		dir := path.Dir(v.Entry)
+		candidate := path.Join(dir, rel)
+		switch {
+		case hasFile(v, rel):
+			key = rel
+		case hasFile(v, candidate):
+			key = candidate
+		default:
+			return "", nil, fmt.Errorf("%w: %q", artifacts.ErrFileNotFound, rel)
+		}
+	}
+	if !hasFile(v, key) {
+		return "", nil, fmt.Errorf("%w: %q", artifacts.ErrFileNotFound, key)
+	}
+	data, err := h.store.ReadVersionFile(v.ArtifactID, v.Version, key)
+	if err != nil {
+		return "", nil, err
+	}
+	return key, data, nil
+}
+
+// hasFile manifest 里是否存在该键（值必须非空才是有效 blob 引用）。
+func hasFile(v artifacts.ArtifactVersion, key string) bool {
+	h, ok := v.Files[key]
+	return ok && h != ""
+}
+
+// previewIsHTML 是否需要注入（其余类型原样下发）。
+func previewIsHTML(rel string) bool {
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".html", ".htm", ".xhtml":
+		return true
+	}
+	return false
+}
+
+// previewContentType 按扩展名给 MIME；文本类**必须**带 charset=utf-8（§19.1 硬要求）。
+//
+// 不用 `mime.TypeByExtension`：它依赖系统的 mime.types，同一份代码在 macOS 与
+// 精简容器里会得到不同结果（`text/javascript` vs `application/javascript`），
+// 而未登记扩展名（`.mjs`、`.wasm`）在有的机器上直接返回空 → 浏览器当二进制下载。
+func previewContentType(rel string) string {
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".html", ".htm", ".xhtml":
+		return "text/html; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".js", ".mjs":
+		return "application/javascript; charset=utf-8"
+	case ".json", ".map":
+		return "application/json; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml; charset=utf-8"
+	case ".txt", ".log":
+		return "text/plain; charset=utf-8"
+	case ".md", ".markdown":
+		return "text/markdown; charset=utf-8"
+	case ".xml":
+		return "application/xml; charset=utf-8"
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".avif":
+		return "image/avif"
+	case ".ico":
+		return "image/x-icon"
+	case ".woff":
+		return "font/woff"
+	case ".woff2":
+		return "font/woff2"
+	case ".ttf":
+		return "font/ttf"
+	case ".otf":
+		return "font/otf"
+	case ".pdf":
+		return "application/pdf"
+	case ".mp4":
+		return "video/mp4"
+	case ".webm":
+		return "video/webm"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".wasm":
+		return "application/wasm"
+	default:
+		return "application/octet-stream"
+	}
+}
