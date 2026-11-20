@@ -235,14 +235,21 @@ const (
 	// 前缀 artifact_cmd_ 与 Agent 工具名（artifact_publish 等）**刻意分开**：PDF 那套
 	// "同名不同义"是长期的归因陷阱（日志/trace 里分不清是模型调的还是用户点的）。
 	//
-	// 只登记 5 条：管理页真正需要的读写。preview / cover / selection / export 各有
-	// 自己的前置能力（签名 URL、截图队列、选区注入、导出矩阵），没有实现就不注册 ——
-	// 注册一条返回"未实现"的命令，只会让前端以为功能在。
+	// 只登记真正能落地的命令：管理页的读写 + 选区 chip 上报（W2-G4）。
+	// preview / cover / export 各有自己的前置能力（签名 URL、截图队列、导出矩阵），
+	// 没有实现就不注册 —— 注册一条返回"未实现"的命令，只会让前端以为功能在。
 	CmdArtifactList    Command = "artifact_cmd_list"
 	CmdArtifactGet     Command = "artifact_cmd_get"
 	CmdArtifactRename  Command = "artifact_cmd_rename"
 	CmdArtifactDelete  Command = "artifact_cmd_delete"
 	CmdArtifactPublish Command = "artifact_cmd_publish"
+	// CmdArtifactSelection 选区 chip 上报（V2 §9.3 / M10，W2-G4）。
+	//
+	// 语义只有一条：把 Composer 上 chip 的 {sid, refs:[{artifactId, version, versionId,
+	// kind, selector|text}]} 写进会话的引用表；**正文不在这里拼**（D7：注入的唯一写点
+	// 是 bridge 的 injectSelection，见 case CmdAsk / CmdAskBatch / agent_send）。
+	// chip 不进正文，所以重试、队列、历史回放、子 agent 通道才能自然一致。
+	CmdArtifactSelection Command = "artifact_cmd_selection"
 
 	// —— Git ——
 	CmdGitSnapshot   Command = "git_snapshot"

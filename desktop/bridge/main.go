@@ -387,6 +387,10 @@ type bridgeSession struct {
 	// 传整个 AgentEnd 而不只是正文：结果回推触发的群 run 要按 FinishReason 决定
 	// 是否落账（被中断的运行不写半截总结）。segs 是按 LLM 轮次分段的正文。
 	hubOnAgentEnd func(ae *events.AgentEnd, segs []hubSegment)
+	// selections 选区引用表（与 manager.selections 是**同一份**的内存地址；nil = 手工
+	// 构造的测试会话）。只用于 AgentEnd 收尾「就地清 sent」——不给 bridgeSession 反向
+	// 持有 manager（那会让装配环依赖，且已有大量字面量构造的测试会话）。
+	selections *artifacts.SelectionStore
 	// hubOnRunEnd 群会话根 run **真正**收尾（running/闩都已放开）之后的推进钩子
 	// （P3b-04：自动对话串行泵 + 忙目标任务泵）。nil = 非群会话。
 	hubOnRunEnd func()
@@ -991,6 +995,15 @@ func (bs *bridgeSession) emit(e events.Event) {
 			bs.out.writeLine(map[string]any{"event_type": "cron_changed", "workspace": bs.workspace, "session_id": bs.id})
 		}
 	case *events.AgentEnd:
+		// 选区引用收尾（V2 §12.2 M11）：只清**已注入**的 refs —— 用户在这次运行期间
+		// 新选、还没发送的 chip 必须留着（清了就是「我明明选了却没生效」）。会话删除
+		// 才无条件全清（见 case CmdDeleteSession）。
+		//
+		// 只认根 run 的收尾：子 agent 的 AgentEnd 也走同一个 handler（subagent 直接把
+		// tc.Handler 交给子 loop），不过滤会在子任务结束时把主会话的待发 chip 清掉。
+		if bs.selections != nil && ev.ParentRunId == "" && ev.Depth == 0 {
+			bs.selections.ClearSent(bs.id)
+		}
 		// 注意：快照归档（finishCronRun 内 ExtractMessages 读事件日志）必须在本事件
 		// 写入日志之后执行，否则 agent_end 尚未落盘，最后一条助手回复会丢失。
 		// 因此这里只记录状态，归档推迟到 logEventLine 之后（见 emit 尾部）。
@@ -1739,6 +1752,11 @@ type manager struct {
 	// "是不是卡住了"与"卡住的是哪一轮"（见 dream_scheduler.go 的 dreamWatchdog）。
 	dreamSince  time.Time
 	dreamRunSID string
+	// selections 选区引用表（V2 §5.4 / §9.3，W2-G4）。
+	// 零值可用（内嵌值 + 自带锁）：manager 由多处字面量构造，指针字段在漏初始化的
+	// 路径上会静默变成 no-op —— 那时 Composer 上 chip 还在、bridge 里没有，发送时
+	// 注入空块，用户看到「我明明选了却没生效」。
+	selections artifacts.SelectionStore
 }
 
 // previewService 取（或懒创建）转换服务单例（R08a）。
@@ -2552,7 +2570,7 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	}
 	startupLog("A6.NewSession", nsStart)
 	ctx, cancel := context.WithCancel(context.Background())
-	bs = &bridgeSession{id: id, wd: wd, eng: eng, runtime: ws, s: s, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }}
+	bs = &bridgeSession{id: id, wd: wd, eng: eng, runtime: ws, s: s, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }, selections: &m.selections}
 	bs.hubInterrupt = func() { bs.s.Interrupt() }
 	bs.hubNeed = func(e events.Event) { m.recordHubNeed(bs, e) }
 	bs.hubExpireNeeds = func() { m.scheduleHubExpire(bs) }
@@ -3321,14 +3339,17 @@ func (m *manager) dispatch(c command) {
 			m.respCode(c, false, "session not found", "session_not_found", nil)
 			return
 		}
-		text := str(c.Payload, "text")
+		rawText := str(c.Payload, "text")
+		// 选区引用（Selection Refs）在此注入 —— 这是 D7 定下的**唯一写点**：
+		// Composer 永远不拼正文，否则重试/队列/历史回放各拼一遍 = 双份 <selection>。
+		text := m.injectSelection(sid, rawText)
 		if err := bs.s.Ask(context.Background(), core.NewUserMessage(core.Content{Type: core.ContentTypeText, Content: text})); err != nil {
 			m.resp(c, false, err.Error(), nil)
 			return
 		}
 		bs.lastActive.Store(time.Now().UnixMilli()) // 用户输入 → 更新最近活跃
 		bs.wakeRun()
-		m.maybeGenSessionTitle(ws, bs, text) // 首次用户输入 → 异步生成 AI 标题
+		m.maybeGenSessionTitle(ws, bs, rawText) // 首次用户输入 → 异步生成 AI 标题（用原文，别把 <selection> 当标题）
 		m.resp(c, true, "", nil)
 
 	case CmdAskBatch:
@@ -3355,6 +3376,7 @@ func (m *manager) dispatch(c command) {
 		}
 		sent := 0
 		var firstText string
+		selectionInjected := false // 选区整批只注入一次（见循环内注释）
 		for mi, it := range rawMsgs {
 			mObj, ok := it.(map[string]any)
 			if !ok {
@@ -3387,6 +3409,20 @@ func (m *manager) dispatch(c command) {
 			// 空消息（无内容块 / 全是纯空文本）跳过：与单条 ask 的空文本语义一致
 			if len(blocks) == 0 || isEmptyContent(blocks) {
 				continue
+			}
+			// 选区注入（与 CmdAsk 同一个函数、同一条语义）：整批只注**一次**，
+			// 落在第一条有效消息上 —— 逐条注入会让模型在同一次请求里看到 N 份选区。
+			if !selectionInjected {
+				selectionInjected = true
+				if ti := firstTextBlockIndex(blocks); ti >= 0 {
+					blocks[ti].Content = m.injectSelection(sid, blocks[ti].Content)
+				} else {
+					// 纯图片消息（无文本块）：选区块单独成块前插，仍不混进指令区。
+					blocks = append([]core.Content{{
+						Type:    core.ContentTypeText,
+						Content: m.injectSelection(sid, ""),
+					}}, blocks...)
+				}
 			}
 			if err := bs.s.Ask(context.Background(), core.NewUserMessage(blocks...)); err != nil {
 				m.resp(c, false, err.Error(), nil)
@@ -3582,6 +3618,9 @@ func (m *manager) dispatch(c command) {
 			m.respCode(c, false, "task_id and text are required", "bad_request", nil)
 			return
 		}
+		// 选区注入的第 3 条发送路径（§9.3）：不覆盖这条，选中的东西发给子 agent 时
+		// 会静默丢失。注入后同一次发送只带一份（MarkSent 保证）。
+		text = m.injectSelection(sid, text)
 		if err := reg.Send(taskID, text); err != nil {
 			if errors.Is(err, subagent.ErrTaskFinished) && bs.resumeTask != nil {
 				ctx := bs.ctx
@@ -4843,6 +4882,7 @@ func (m *manager) dispatch(c command) {
 			return
 		}
 		m.deleteSession(ws, sid)
+		m.selections.ClearSession(sid) // 会话删除 = 无条件全清（§12.2 M11 第 3 处）
 		m.resp(c, true, "", map[string]any{"sessions": m.listSessions(ws)})
 
 	case CmdSessionRename: // 重命名会话（手动标题，跨端共享；空标题 = 清除覆盖）

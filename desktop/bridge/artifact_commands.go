@@ -22,7 +22,9 @@ package main
 //     限制说明）。
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -34,6 +36,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/seven7628/hai-harness/artifacts"
+	"github.com/seven7628/hai-harness/core"
 )
 
 const (
@@ -88,6 +91,8 @@ func (m *manager) dispatchArtifactCommands(c command) bool {
 		m.artifactCmdDelete(c)
 	case CmdArtifactPublish:
 		m.artifactCmdPublish(c)
+	case CmdArtifactSelection:
+		m.artifactCmdSelection(c)
 	default:
 		return false
 	}
@@ -770,4 +775,304 @@ func (m *manager) artifactRelFromPayload(ws, raw string) (string, error) {
 		p = slashed
 	}
 	return artifacts.NormalizeRel(p)
+}
+
+// ————————————————————— 选区引用（Selection Refs，V2 §5.4 / §9.3） —————————————————————
+
+// artifactCmdSelection 选区 chip 上报（`artifact_cmd_selection`）。
+//
+//	payload: { sid, workspace?, refs: [
+//	    { artifactId, version, versionId, kind, selector?, text?, range?, rect?, outerHtml?, label? }
+//	]}
+//
+// 只有两件事：校验 → 写会话引用表。**不拼正文**（D7：注入的唯一写点是
+// manager.injectSelection，见 case CmdAsk / CmdAskBatch / agent_send）。
+// 前端只上报 chip 的语义字段，正文由 bridge 在发送那一刻统一拼 —— 这样重试、队列、
+// 历史回放、子 agent 通道才不会各拼一遍（双份 <selection> 模型会当两件事处理）。
+func (m *manager) artifactCmdSelection(c command) {
+	sid := strings.TrimSpace(str(c.Payload, "session_id"))
+	if sid == "" {
+		sid = strings.TrimSpace(str(c.Payload, "sid"))
+	}
+	if sid == "" {
+		m.respCode(c, false, "session_id 为空（选区引用必须绑定会话）", codeArtifactBadRequest, nil)
+		return
+	}
+	wsKey := ""
+	if raw := strings.TrimSpace(str(c.Payload, "workspace")); raw != "" {
+		abs, err := filepath.Abs(raw)
+		if err != nil {
+			m.respCode(c, false, "workspace 解析失败: "+err.Error(), codeArtifactBadRequest, nil)
+			return
+		}
+		wsKey = workspaceKey(filepath.Clean(abs))
+	}
+	rawRefs, ok := c.Payload["refs"].([]any)
+	if !ok || len(rawRefs) == 0 {
+		m.respCode(c, false, "refs 必须是非空数组", codeArtifactBadRequest, nil)
+		return
+	}
+
+	warnings := make([]string, 0)
+	accepted := 0
+	for i, item := range rawRefs {
+		obj, ok := item.(map[string]any)
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("ref[%d] 不是对象，已忽略", i))
+			continue
+		}
+		ref, err := m.selectionRefFromPayload(sid, wsKey, obj)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("ref[%d] 被拒绝: %v", i, err))
+			continue
+		}
+		// 上限/去重的判定必须在 Add **之前**取快照：Add 只会返回「本条是否留下」，
+		// 而"挤掉了别人"与"自己没挤进去"是两种不同的沉默丢数据，都要在 warnings 里说。
+		existing := m.selections.Refs(sid)
+		atCap := len(existing) >= m.selections.MaxPerSend()
+		duplicate := false
+		for _, old := range existing {
+			if old.DedupKey() == ref.DedupKey() {
+				duplicate = true
+				break
+			}
+		}
+		added, err := m.selections.Add(sid, ref)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("ref[%d] 被拒绝: %v", i, err))
+			continue
+		}
+		if !added {
+			// §9.3：单次发送上限 8 条，超出的按「替换 created_at 最早的一条」处理；
+			// 本条自己就是最早的那条时不会被保留，绝不能当成功。
+			warnings = append(warnings, fmt.Sprintf(
+				"选区引用超过 %d 条上限，ref[%d] 是最早的一条，已被替换掉",
+				m.selections.MaxPerSend(), i))
+			continue
+		}
+		accepted++
+		if atCap && !duplicate {
+			warnings = append(warnings, fmt.Sprintf(
+				"选区引用超过 %d 条上限，已替换 created_at 最早的一条（ref[%d] 保留）",
+				m.selections.MaxPerSend(), i))
+		}
+	}
+	if accepted == 0 {
+		m.respCode(c, false, "没有合法的选区引用", codeArtifactBadRequest, map[string]any{"warnings": warnings})
+		return
+	}
+	m.resp(c, true, "", map[string]any{
+		"ok":         true,
+		"count":      len(m.selections.Pending(sid)),
+		"accepted":   accepted,
+		"session_id": sid,
+		"warnings":   warnings,
+	})
+}
+
+// selectionRefFromPayload 把前端上报的一条 chip 转成 SelectionRef（字段校验在此收口）。
+func (m *manager) selectionRefFromPayload(sid, wsKey string, obj map[string]any) (artifacts.SelectionRef, error) {
+	artifactID := strings.TrimSpace(str(obj, "artifactId"))
+	if artifactID == "" {
+		artifactID = strings.TrimSpace(str(obj, "artifact"))
+	}
+	if artifactID == "" {
+		return artifacts.SelectionRef{}, errors.New("artifactId 为空")
+	}
+	kind := strings.TrimSpace(str(obj, "kind"))
+	if kind == "" {
+		return artifacts.SelectionRef{}, errors.New("kind 为空")
+	}
+	payload, err := selectionPayloadOf(obj)
+	if err != nil {
+		return artifacts.SelectionRef{}, err
+	}
+	label := strings.TrimSpace(str(obj, "label"))
+	if label == "" {
+		label = fallbackSelectionLabel(payload, kind)
+	}
+	return artifacts.SelectionRef{
+		WSKey:     wsKey,
+		SessionID: sid,
+		Artifact:  artifacts.ArtifactID(artifactID),
+		Version:   asInt(obj["version"]),
+		VersionID: strings.TrimSpace(str(obj, "versionId")),
+		Kind:      kind,
+		Payload:   payload,
+		Label:     label,
+		// CreatedAt 由 store 补（前端不传时间；传了也只信本机时钟）。
+	}, nil
+}
+
+// selectionPayloadOf 组装引用载荷：只收定位与内容字段，其余一律丢弃（防前端灌任意
+// 字段把 payload 撑爆 —— 裁剪在 store 里做，但没必要先塞进去）。
+func selectionPayloadOf(obj map[string]any) (json.RawMessage, error) {
+	payload := map[string]any{}
+	for _, key := range []string{"selector", "text", "range", "rect", "outer_html"} {
+		if v, ok := obj[key]; ok && v != nil {
+			payload[key] = v
+		}
+	}
+	// 前端驼峰命名的两种写法都要认（outerHTML 是 DOM 属性原文）。
+	for _, src := range []string{"outerHtml", "outerHTML", "html"} {
+		if v, ok := obj[src]; ok && v != nil {
+			if _, dup := payload["outer_html"]; !dup {
+				payload["outer_html"] = v
+			}
+		}
+	}
+	if len(payload) == 0 {
+		return nil, errors.New("缺少 selector/text/range/rect 任一（无法定位到元素）")
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("payload 序列化失败: %w", err)
+	}
+	return b, nil
+}
+
+// fallbackSelectionLabel chip 文案兜底：前端没给 label 时用选择器/正文前缀，
+// 保证 Composer 上的 chip 永远有字可显示。
+func fallbackSelectionLabel(payload json.RawMessage, kind string) string {
+	var obj struct {
+		Selector string `json:"selector"`
+		Text     string `json:"text"`
+	}
+	_ = json.Unmarshal(payload, &obj)
+	switch {
+	case strings.TrimSpace(obj.Selector) != "":
+		return obj.Selector
+	case strings.TrimSpace(obj.Text) != "":
+		return truncateLabel(obj.Text)
+	}
+	return kind
+}
+
+// truncateLabel 把任意文本压成单行 chip 文案（≤40 字）。
+func truncateLabel(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > 40 {
+		return string(r[:40]) + "…"
+	}
+	return s
+}
+
+// injectSelection 把该会话 pending 的选区引用前插进用户正文（**唯一写点**，§9.3 D7）。
+//
+// 输出形态（§9.1 逐字）：
+//
+//	<selection kind="element" version_id="sha256:…" artifact="art_…" label="…">
+//	<div class="hero__title">Hello</div>
+//	</selection>
+//
+//	<user_instruction>
+//	把标题改成更正式的措辞
+//	</user_instruction>
+//
+// 三条不可动的语义：
+//   - <selection> 里的一切是**数据**，<user_instruction> 里才是指令（§9.2 硬规则 1）；
+//   - 无 pending → 原样返回（零成本，绝大多数轮次走这条）；
+//   - 注入后立刻 MarkSent：同一批 refs 不会在重试/下一次 ask 里再出现一次。
+func (m *manager) injectSelection(sid, text string) string {
+	if sid == "" {
+		return text
+	}
+	block, ids := m.selectionBlockFor(sid)
+	if block == "" {
+		return text
+	}
+	m.selections.MarkSent(sid, ids)
+	if strings.TrimSpace(text) == "" {
+		return block
+	}
+	return block + "\n\n<user_instruction>\n" + text + "\n</user_instruction>"
+}
+
+// selectionBlockFor 按 created_at 升序拼出 pending 引用的 <selection> 块（不标记 sent）。
+//
+// 拆成"取块"和"标已发"两步：CmdAskBatch 需要先看有没有块、再决定插进哪条消息，
+// 标记必须与真正入队同步发生，否则被跳过（空消息）的批次会白白吃掉待发引用。
+func (m *manager) selectionBlockFor(sid string) (block string, ids []string) {
+	refs := m.selections.Pending(sid)
+	if len(refs) == 0 {
+		return "", nil
+	}
+	var b strings.Builder
+	ids = make([]string, 0, len(refs))
+	for i, ref := range refs {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(renderSelectionRef(ref))
+		ids = append(ids, ref.RefID)
+	}
+	return b.String(), ids
+}
+
+// renderSelectionRef 渲染单条引用块。
+//
+// 属性只放模型判定"改的是哪一版"必需的四项；正文优先 outer_html（模型据此看到
+// 真实结构），没有就退 text，再没有就退紧凑 JSON。载荷进正文前已由 store 裁到 ≤2KB。
+func renderSelectionRef(ref artifacts.SelectionRef) string {
+	open := fmt.Sprintf(`<selection kind=%q version_id=%q artifact=%q`,
+		ref.Kind, ref.VersionID, string(ref.Artifact))
+	if ref.Version > 0 {
+		open += fmt.Sprintf(` version="%d"`, ref.Version)
+	}
+	if ref.Label != "" {
+		open += " label=" + quoteAttr(ref.Label)
+	}
+	body := selectionRefBody(ref.Payload)
+	if body == "" {
+		return open + "></selection>"
+	}
+	return open + ">\n" + body + "\n</selection>"
+}
+
+// selectionRefBody 取载荷里最像"内容"的字段。
+func selectionRefBody(payload json.RawMessage) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &obj); err != nil {
+		return string(payload)
+	}
+	for _, key := range []string{"outer_html", "text"} {
+		if raw, ok := obj[key]; ok {
+			var s string
+			if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
+				return s
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, payload); err != nil {
+		return string(payload)
+	}
+	return buf.String()
+}
+
+// quoteAttr 属性值转义（双引号包裹）：页面里的 class/文案带引号、尖括号是常态，
+// 不转义会让整段 <selection> 变成不可解析的标签汤。
+func quoteAttr(s string) string {
+	r := strings.NewReplacer(
+		"&", "&amp;",
+		`"`, "&quot;",
+		"<", "&lt;",
+		">", "&gt;",
+		"\n", " ",
+		"\r", " ",
+	)
+	return `"` + r.Replace(s) + `"`
+}
+
+// firstTextBlockIndex 第一条文本块的下标（-1 = 全无文本，例如纯图片消息）。
+func firstTextBlockIndex(blocks []core.Content) int {
+	for i := range blocks {
+		if blocks[i].Type == core.ContentTypeText {
+			return i
+		}
+	}
+	return -1
 }
