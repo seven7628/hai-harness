@@ -1116,19 +1116,24 @@ func truncateLabel(s string) string {
 //   - <selection> 里的一切是**数据**，<user_instruction> 里才是指令（§9.2 硬规则 1）；
 //   - 无 pending → 原样返回（零成本，绝大多数轮次走这条）；
 //   - 注入后立刻 MarkSent：同一批 refs 不会在重试/下一次 ask 里再出现一次。
-func (m *manager) injectSelection(sid, text string) string {
+// 返回值第二项是**本次用掉的引用 id**：调用方必须在消息真正入队之后才 MarkSent。
+//
+// 为什么不在本函数里标（P1，本轮 review 修正）：`Ask`/`agent_send` 都可能失败（会话
+// 已停、子任务已结束、审批拒绝……）。先标记再入队，一旦入队失败，这些 refs 就变成
+// 「已发送」——AgentEnd 的 ClearSent 会把它们清掉，而用户只看到 chip 消失、下一条
+// 消息不带选区，全程没有任何提示。「选中却没生效」这种最难查的隐式状态就是这么来的。
+func (m *manager) injectSelection(sid, text string) (string, []string) {
 	if sid == "" {
-		return text
+		return text, nil
 	}
 	block, ids := m.selectionBlockFor(sid)
 	if block == "" {
-		return text
+		return text, nil
 	}
-	m.selections.MarkSent(sid, ids)
 	if strings.TrimSpace(text) == "" {
-		return block
+		return block, ids
 	}
-	return block + "\n\n<user_instruction>\n" + text + "\n</user_instruction>"
+	return block + "\n\n<user_instruction>\n" + text + "\n</user_instruction>", ids
 }
 
 // selectionBlockFor 按 created_at 升序拼出 pending 引用的 <selection> 块（不标记 sent）。

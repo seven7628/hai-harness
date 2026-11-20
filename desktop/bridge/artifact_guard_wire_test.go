@@ -17,6 +17,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -220,5 +221,51 @@ func TestArtifactSelectionRefsProjectsPending(t *testing.T) {
 	m.selections.MarkSent(sid, []string{got[0].RefID})
 	if got := m.artifactSelectionRefs(sid); len(got) != 0 {
 		t.Fatalf("sent 之后不该再投影，得到 %+v", got)
+	}
+}
+
+// TestSelectionNotMarkedWhenSendFails 入队失败不得吞掉引用（P1，本轮 review 修正）。
+//
+// 语义：injectSelection 只**取块**，MarkSent 由调用方在入队成功后做。若 Ask 失败
+// （会话已停 / 审批拒绝 / 子任务已结束），这些 refs 必须仍是 pending —— 否则 AgentEnd
+// 的 ClearSent 会把它们清掉，用户看到 chip 消失、下一条消息不带选区，且无任何提示。
+func TestSelectionNotMarkedWhenSendFails(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws := artifactWorkspaceFixture(t)
+	sid := newSessionID(t, m, buf, ws)
+	id, ver, vid := publishLanding(t, m, buf, ws)
+
+	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_selection", map[string]any{
+		"workspace": ws, "sid": sid,
+		"refs": []any{map[string]any{
+			"artifactId": id, "version": ver, "versionId": vid,
+			"kind": "element", "selector": "#hero", "label": "Hero",
+		}},
+	}))
+
+	// 只注入、不标记 = "Ask 失败"的那条路径。
+	out, ids := m.injectSelection(sid, "改标题")
+	if !strings.Contains(out, "<selection ") || len(ids) != 1 {
+		t.Fatalf("应取出 1 条选区块: out=%q ids=%v", out, ids)
+	}
+	if len(m.selections.Pending(sid)) != 1 {
+		t.Fatal("没标记之前 pending 必须保持 1 条")
+	}
+
+	// AgentEnd 的收尾只清 sent —— 没送出去的必须留着。
+	bs := m.get(ws, sid)
+	bs.emit(&events.AgentEnd{RunId: "r1", Timestamp: time.Now()})
+	if len(m.selections.Pending(sid)) != 1 {
+		t.Fatal("发送失败的那条引用不能在 AgentEnd 被清掉")
+	}
+
+	// 重发时还能带上（同一元素不会因为"失败过一次"就消失）。
+	out2, ids2 := m.injectSelection(sid, "改标题")
+	if !strings.Contains(out2, "<selection ") || len(ids2) != 1 {
+		t.Fatalf("重发应再次带上选区: out=%q", out2)
+	}
+	m.selections.MarkSent(sid, ids2)
+	if len(m.selections.Pending(sid)) != 0 {
+		t.Fatal("MarkSent 之后 pending 应清空")
 	}
 }

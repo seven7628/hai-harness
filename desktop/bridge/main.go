@@ -3367,11 +3367,14 @@ func (m *manager) dispatch(c command) {
 		rawText := str(c.Payload, "text")
 		// 选区引用（Selection Refs）在此注入 —— 这是 D7 定下的**唯一写点**：
 		// Composer 永远不拼正文，否则重试/队列/历史回放各拼一遍 = 双份 <selection>。
-		text := m.injectSelection(sid, rawText)
+		text, usedRefs := m.injectSelection(sid, rawText)
 		if err := bs.s.Ask(context.Background(), core.NewUserMessage(core.Content{Type: core.ContentTypeText, Content: text})); err != nil {
 			m.resp(c, false, err.Error(), nil)
 			return
 		}
+		// 入队成功后才标"已注入"（失败时 refs 仍是 pending，用户重发还能带上——
+		// 反过来会在 AgentEnd 被 ClearSent 清掉，表现为"选了却没生效"）。
+		m.selections.MarkSent(sid, usedRefs)
 		bs.lastActive.Store(time.Now().UnixMilli()) // 用户输入 → 更新最近活跃
 		bs.wakeRun()
 		m.maybeGenSessionTitle(ws, bs, rawText) // 首次用户输入 → 异步生成 AI 标题（用原文，别把 <selection> 当标题）
@@ -3402,6 +3405,7 @@ func (m *manager) dispatch(c command) {
 		sent := 0
 		var firstText string
 		selectionInjected := false // 选区整批只注入一次（见循环内注释）
+		var usedRefs []string      // 同上：等这一条真正入队成功再 MarkSent
 		for mi, it := range rawMsgs {
 			mObj, ok := it.(map[string]any)
 			if !ok {
@@ -3440,19 +3444,21 @@ func (m *manager) dispatch(c command) {
 			if !selectionInjected {
 				selectionInjected = true
 				if ti := firstTextBlockIndex(blocks); ti >= 0 {
-					blocks[ti].Content = m.injectSelection(sid, blocks[ti].Content)
+					blocks[ti].Content, usedRefs = m.injectSelection(sid, blocks[ti].Content)
 				} else {
 					// 纯图片消息（无文本块）：选区块单独成块前插，仍不混进指令区。
-					blocks = append([]core.Content{{
-						Type:    core.ContentTypeText,
-						Content: m.injectSelection(sid, ""),
-					}}, blocks...)
+					var block string
+					block, usedRefs = m.injectSelection(sid, "")
+					blocks = append([]core.Content{{Type: core.ContentTypeText, Content: block}}, blocks...)
 				}
 			}
 			if err := bs.s.Ask(context.Background(), core.NewUserMessage(blocks...)); err != nil {
 				m.resp(c, false, err.Error(), nil)
 				return
 			}
+			// 携带选区块的那一条入队成功 ⇒ 标记已注入（之后的消息块里没有选区，空切片无操作）。
+			m.selections.MarkSent(sid, usedRefs)
+			usedRefs = nil
 			if firstText == "" {
 				firstText = firstTextOf(blocks) // 首条有效文本（AI 标题输入）
 			}
@@ -3645,7 +3651,8 @@ func (m *manager) dispatch(c command) {
 		}
 		// 选区注入的第 3 条发送路径（§9.3）：不覆盖这条，选中的东西发给子 agent 时
 		// 会静默丢失。注入后同一次发送只带一份（MarkSent 保证）。
-		text = m.injectSelection(sid, text)
+		var usedRefs []string
+		text, usedRefs = m.injectSelection(sid, text)
 		if err := reg.Send(taskID, text); err != nil {
 			if errors.Is(err, subagent.ErrTaskFinished) && bs.resumeTask != nil {
 				ctx := bs.ctx
@@ -3657,6 +3664,7 @@ func (m *manager) dispatch(c command) {
 					m.respCode(c, false, rerr.Error(), "resume_failed", nil)
 					return
 				}
+				m.selections.MarkSent(sid, usedRefs) // 续跑投递成功才算送达
 				m.resp(c, true, "", map[string]any{"resumed": true, "task_id": resumedID})
 				return
 			}
@@ -3665,6 +3673,7 @@ func (m *manager) dispatch(c command) {
 			m.respCode(c, false, err.Error(), sendErrCode(err), nil)
 			return
 		}
+		m.selections.MarkSent(sid, usedRefs) // 投递成功 ⇒ 这批引用已用在本次发送里
 		m.resp(c, true, "", nil)
 
 	case "promote_task": // 把运行中的工具调用摘离为后台任务（主 loop 立即拿占位继续；后台完成自动回传）

@@ -131,7 +131,7 @@ func TestSelectionInjectExactlyOnce(t *testing.T) {
 	}))
 
 	const instruction = "把标题改成更正式的措辞"
-	first := m.injectSelection(sid, instruction)
+	first := injectAndMark(m, sid, instruction)
 	if !strings.Contains(first, `<selection kind="element"`) {
 		t.Fatalf("注入块缺 <selection>: %q", first)
 	}
@@ -155,7 +155,7 @@ func TestSelectionInjectExactlyOnce(t *testing.T) {
 	}
 
 	// 第二次：同一批 refs 已标 sent → 原样返回（不重复注入）。
-	second := m.injectSelection(sid, instruction)
+	second := injectAndMark(m, sid, instruction)
 	if second != instruction {
 		t.Fatalf("同一批 refs 第二次注入必须为空操作，得到 %q", second)
 	}
@@ -164,7 +164,7 @@ func TestSelectionInjectExactlyOnce(t *testing.T) {
 	}
 
 	// 无 pending → 连包装都不加（零成本路径）。
-	if got := m.injectSelection(sid, "hi"); got != "hi" {
+	if got := injectAndMark(m, sid, "hi"); got != "hi" {
 		t.Fatalf("无 pending 时应原样返回: %q", got)
 	}
 }
@@ -180,7 +180,7 @@ func TestSelectionMultipleRefsOrderedByCreatedAt(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	out := m.injectSelection(sid, "hi")
+	out := injectAndMark(m, sid, "hi")
 	if strings.Index(out, "#second") > strings.Index(out, "#first") {
 		t.Fatalf("多个引用应按 created_at 升序拼接: %q", out)
 	}
@@ -201,7 +201,7 @@ func TestSelectionSurvivesAgentEndAndClearsOnDelete(t *testing.T) {
 	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_selection", map[string]any{
 		"workspace": ws, "sid": sid, "refs": []any{selectionChip("#hero", "Hello")},
 	}))
-	if got := m.injectSelection(sid, "改标题"); !strings.Contains(got, "<selection ") {
+	if got := injectAndMark(m, sid, "改标题"); !strings.Contains(got, "<selection ") {
 		t.Fatalf("首轮应注入: %q", got)
 	}
 	// 运行期间用户又选了一个、还没发送。
@@ -222,7 +222,7 @@ func TestSelectionSurvivesAgentEndAndClearsOnDelete(t *testing.T) {
 		t.Fatalf("留下的必须是最新那个未发送引用: %+v", pending[0])
 	}
 	// 下一轮仍能注入未被吞掉的那条。
-	if got := m.injectSelection(sid, "继续改"); !strings.Contains(got, "New") {
+	if got := injectAndMark(m, sid, "继续改"); !strings.Contains(got, "New") {
 		t.Fatalf("AgentEnd 后 pending 应仍可注入: %q", got)
 	}
 
@@ -300,6 +300,17 @@ func TestSelectionInjectionOnAllSendPaths(t *testing.T) {
 }
 
 // newSelectionRefForTest 造一条可控 created_at 的引用（只给顺序/清理类用例用）。
+// injectAndMark 模拟**生产调用点**的两步（注入 → 入队成功后 MarkSent）。
+//
+// 为什么测试不能只调 injectSelection：本轮 review 之前 injectSelection 自己 mark，
+// 于是"入队失败也标已发送"这个 bug 无处暴露。拆开之后，生产路径的语义是
+// "注入 → 发送成功 → 标记"，测试必须照抄这条序，否则测的还是错的形状。
+func injectAndMark(m *manager, sid, text string) string {
+	out, ids := m.injectSelection(sid, text)
+	m.selections.MarkSent(sid, ids)
+	return out
+}
+
 func newSelectionRefForTest(selector string, at time.Time) artifacts.SelectionRef {
 	payload, _ := json.Marshal(map[string]any{"selector": selector, "text": "x"})
 	return artifacts.SelectionRef{

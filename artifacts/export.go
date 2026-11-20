@@ -265,7 +265,10 @@ func (r *exportRun) read(rel string) ([]byte, error) {
 		return nil, err
 	}
 	if _, ok := r.ver.Files[clean]; !ok {
-		return nil, fmt.Errorf("%w: %s is not in %s v%d", ErrVersionNotFound, clean, r.ver.ArtifactID, r.ver.Version)
+		// 三分法（与 read.go 一致）：文件不在这一版里 ≠ 版本被回收。前者是"页面引用了一张
+		// 不存在的图"（可解释、可修复），后者是"版本已被 GC"（需要重新发布）；混用会让
+		// bridge 把前者映射成 VERSION_GONE，前端于是提示"只保留最近 10 版"，答非所问。
+		return nil, fmt.Errorf("%w: %s is not in %s v%d", ErrFileNotFound, clean, r.ver.ArtifactID, r.ver.Version)
 	}
 	b, err := r.src.ReadVersionFile(r.ver.ArtifactID, r.ver.Version, clean)
 	if err != nil {
