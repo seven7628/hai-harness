@@ -126,6 +126,25 @@ git revert -m 1 5d96e61   # A1（x/net）
 
 ---
 
+## 7.5 合并后核查发现（已修）
+
+合并完成后逐个分支比对内容，发现 `artifacts-detect` 在合并之后又被改写过（rebased，SHA 变化：
+`e8c03ea…` → `af77f09…`），其中 **3 个文件**是合并时没有的新改进：
+
+| 文件 | 改进 | 为什么重要 |
+|---|---|---|
+| `agents/artifact_snapshot.go` | `scopeIsNoise` + **非 nil 空 scope = "什么都没扫"** 语义；hash 预算 15ms→10ms（实测） | 否则 `OnlyDirs` 传入 `node_modules` 一类忽略目录时会把依赖文件当成产物；全噪声时还可能误判"删除" |
+| `agents/artifact_snapshot_test.go` | 上述两条的回归用例 | — |
+| `agents/change_watch.go` | 注释说明「为什么不做 300ms 去抖」 | 与规格 §8.3.5 的转载经验不同，必须写明是有意为之 |
+
+已以 **`fa13db2` `fix(artifacts): B5 tighten snapshot scope semantics and hash budget`** 补入 `main`，
+`go test ./agents/ -count=1` 全绿。其余三个分支（core/store/ui）合并后未再变动（`git log main..<branch>` = 0）。
+
+> 教训（写进流程）：**合并后要再对一次分支内容**（`git diff --stat main <branch>`），
+> 不能只看合并那一刻的 SHA —— 子智能体可能在合并后继续提交/改写。
+
+---
+
 ## 8. 建议的下一步（按依赖）
 
 1. **W2-1 预览宿主**（N10/N12/N13 签名与注入）→ 有了 URL 才能做 W2-2/W2-3。
