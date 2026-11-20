@@ -30,8 +30,17 @@ func artifactTestManager(t *testing.T) (*manager, *syncBuf) {
 		for _, s := range m.artifactStores {
 			stores = append(stores, s)
 		}
+		hosts := make([]*PreviewHost, 0, len(m.previewHosts))
+		for _, h := range m.previewHosts {
+			hosts = append(hosts, h)
+		}
 		m.artifactStores = map[string]*artifacts.Store{}
+		m.previewHosts = nil
 		m.artifactMu.Unlock()
+		// 顺序：**先关宿主再关库**。宿主的 SSE goroutine 会读库，反着关会在已关的库上读。
+		for _, h := range hosts {
+			_ = h.Close()
+		}
 		for _, s := range stores {
 			_ = s.Close()
 		}

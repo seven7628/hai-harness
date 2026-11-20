@@ -1594,6 +1594,10 @@ type manager struct {
 	// 进程退出时随进程结束 —— journal 是追加日志，硬停也可靠启动回放恢复。
 	artifactMu     sync.Mutex
 	artifactStores map[string]*artifacts.Store
+	// previewHosts 每个工作区一个预览宿主（key = 工作区绝对路径，与 artifactStores
+	// 同一把锁）。懒建：没人打开预览就不该占端口。宿主持有 store 引用，因此**先关
+	// 宿主再关库**（bridge 退出时随进程结束；测试见 artifactTestManager 的收尾）。
+	previewHosts map[string]*PreviewHost
 	provCfg        *providerConfig  // 全局 provider 配置（热切换；set_provider 更新）
 	memPrefs       *memoryPrefStore // Project Memory 用户开关（设置面板；下一个会话生效）
 	out            *out
