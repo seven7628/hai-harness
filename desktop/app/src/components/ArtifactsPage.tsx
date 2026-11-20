@@ -1,0 +1,662 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useAppStore } from '../store/useAppStore'
+import type { ArtifactListItem, ArtifactSort, ArtifactGetReply } from '../transport/types'
+import { useT, useLang } from '../i18n'
+import { bridge } from '../lib/bridge'
+import { copyText } from '../lib/clipboard'
+import { fmtBytesShort } from '../lib/format'
+import PageHead from './PageHead'
+import ConfirmModal from './ConfirmModal'
+import {
+  LayersIcon,
+  MoreIcon,
+  SearchIcon,
+  RefreshIcon,
+  TrashIcon,
+  CopyIcon,
+  PencilIcon,
+  ImageIcon,
+  EyeIcon,
+  AlertIcon,
+  ChevronDown,
+} from './icons'
+import './artifacts-page.css'
+
+// 产物管理页（Artifacts，§14.15）—— v2.7 的第四个用户面。
+//
+// 三条口径先写在最前面，改这个文件之前先读：
+//   ① **一个产物一个 id**：卡片、详情抽屉、打开动作只认 id，标题可改、路径不可改（§27-20）。
+//   ② **列表是缓存的**：任何写动作（重命名/删除/重拍封面）都只在本地就地更新那一条，
+//      绝不整页重拉 —— 重拉会把网格闪一次、把手动滚动到的位置打回顶部（§14.15.6）。
+//   ③ **卡片点击 = 回会话并打开入口**（§27-17：不在这里起第二套原生视图）。
+//      见 openCard 的 DEVIATION 注释：右栏 artifact 标签的宿主（W2-1）还没就绪。
+//
+// 组件只通过 store 的 action 说话（不直接碰 transport）：mock / 桌面 / 手机三条 transport
+// 的差异全部留在 store 里，页面本身在任何一个环境下都能渲染。
+
+const SORTS: ArtifactSort[] = ['updated', 'created', 'title', 'version']
+// 类型筛选的固定顺序（§6.8 的 type 枚举）。用固定表而不是「从当前 items 里现算」：
+// 现算的结果会随筛选结果变化 —— 选到 image 后下拉里就只剩 image，用户再也换不回来。
+const TYPES = ['html', 'pdf', 'image', 'markdown', 'data', 'text']
+
+/** 路径中间省略：入口路径的尾段（文件名）比首段有用得多，截中间才能同时看见两头。 */
+function midEllipsis(s: string, max: number): string {
+  if (s.length <= max) return s
+  const head = Math.ceil((max - 1) / 2)
+  const tail = max - 1 - head
+  return `${s.slice(0, head)}…${s.slice(s.length - tail)}`
+}
+
+function typeLabel(type: string): string {
+  return type ? type.toUpperCase() : '—'
+}
+
+export default function ArtifactsPage() {
+  const t = useT()
+  const lang = useLang()
+  const artifacts = useAppStore((s) => s.artifacts)
+  const covers = useAppStore((s) => s.artifactCovers)
+  const workspace = useAppStore((s) => s.workspace)
+  const refreshArtifacts = useAppStore((s) => s.refreshArtifacts)
+  const setArtifactsQuery = useAppStore((s) => s.setArtifactsQuery)
+  const loadArtifactCover = useAppStore((s) => s.loadArtifactCover)
+  const renameArtifact = useAppStore((s) => s.renameArtifact)
+  const deleteArtifact = useAppStore((s) => s.deleteArtifact)
+  const regenerateArtifactCover = useAppStore((s) => s.regenerateArtifactCover)
+  const getArtifact = useAppStore((s) => s.getArtifact)
+  const closeArtifacts = useAppStore((s) => s.closeArtifacts)
+  const openFile = useAppStore((s) => s.openFile)
+  const showToast = useAppStore((s) => s.showToast)
+
+  const [qInput, setQInput] = useState(artifacts.q)
+  const [menuId, setMenuId] = useState<string | null>(null)
+  const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [renameValue, setRenameValue] = useState('')
+  const [deleteTarget, setDeleteTarget] = useState<ArtifactListItem | null>(null)
+  const [deleteFiles, setDeleteFiles] = useState(false)
+  const [detailId, setDetailId] = useState<string | null>(null)
+  const [detail, setDetail] = useState<ArtifactGetReply | null>(null)
+  const [detailError, setDetailError] = useState('')
+  const [coverBusyId, setCoverBusyId] = useState<string | null>(null)
+  // 键盘游标（j/k、↑↓ 移动；Enter 打开）。用 id 而不是下标：列表会在事件里插入/删除条目，
+  // 下标会指向「另一条卡片」，用户按 Enter 打开的就成了别的东西。
+  const [cursorId, setCursorId] = useState<string | null>(null)
+
+  const searchRef = useRef<HTMLInputElement | null>(null)
+  const cardRefs = useRef(new Map<string, HTMLElement>())
+  // 重命名输入框的「本次提交已被取消 / 已保存」标记：Esc 会触发 blur，若 blur 也提交，
+  // 用户按 Esc 反而把新标题存了下去。
+  const renameDoneRef = useRef(false)
+
+  const items = artifacts.items
+  const visible = artifacts.loading && items.length === 0
+  const filtering = artifacts.q !== '' || artifacts.type !== ''
+
+  useEffect(() => {
+    refreshArtifacts()
+  }, [refreshArtifacts])
+
+  // 搜索框 → store：250ms 去抖。逐字重拉在真实桥上是每条一次索引查询，打字时完全没有必要，
+  // 且响应乱序会让列表闪回（store 侧另有序号丢弃，但去抖从源头减少了大半）。
+  useEffect(() => {
+    if (qInput === artifacts.q) return
+    const timer = window.setTimeout(() => setArtifactsQuery({ q: qInput }), 250)
+    return () => window.clearTimeout(timer)
+  }, [qInput, artifacts.q, setArtifactsQuery])
+
+  // 封面按**并发 1**预取（§14.15.4）：一屏可能 60 张，同时发 60 个 IPC 会把（首次进页时
+  // 还会懒生成的）封面串成一条长队；顺序取还能让第一屏早点亮起来。
+  useEffect(() => {
+    let cancelled = false
+    const run = async () => {
+      for (const it of items) {
+        if (cancelled) return
+        // 没有 coverHash = 这个产物还没封面（旧产物进页懒生成由 bridge 侧负责）：
+        // 前端不去猜路径、也不发一条注定失败的请求。
+        if (!it.coverHash) continue
+        if (covers.has(`${it.id}@${it.coverHash}`)) continue
+        await loadArtifactCover(it.id, it.coverHash)
+      }
+    }
+    void run()
+    return () => {
+      cancelled = true
+    }
+  }, [items, covers, loadArtifactCover])
+
+  // ⋯ 菜单：点页面任何地方收起（菜单内的点击自己 stopPropagation）。
+  useEffect(() => {
+    if (!menuId) return
+    const close = () => setMenuId(null)
+    window.addEventListener('click', close)
+    return () => window.removeEventListener('click', close)
+  }, [menuId])
+
+  // 详情抽屉：打开时取一次详情（版本 / 文件 / 自检）；关掉就丢弃 —— 陈旧副本比没有更糟。
+  useEffect(() => {
+    if (!detailId) {
+      setDetail(null)
+      setDetailError('')
+      return
+    }
+    let cancelled = false
+    setDetail(null)
+    setDetailError('')
+    void getArtifact(detailId).then((r) => {
+      if (cancelled) return
+      if (!r.ok) {
+        setDetailError(r.error || 'unknown')
+        return
+      }
+      setDetail(r)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [detailId, getArtifact])
+
+  const absOf = useCallback(
+    (entry: string) => (entry.startsWith('/') || !workspace ? entry : `${workspace.replace(/\/+$/, '')}/${entry}`),
+    [workspace],
+  )
+
+  /**
+   * 打开卡片（§27-17：回会话 + 打开入口）。
+   *
+   * DEVIATION（C3，W2-1 后改）：规格要求「打开右栏 artifact 标签并退出管理页」，但 artifact
+   * 标签的**预览宿主**（Inspector ↔ Host 页面协议、§7/§10 的签名 URL 与注入）还没落地，
+   * 现在建出来的标签只会是一张空白。因此本轮先走既有的 openFile(entry)：html/pdf/图片
+   * 落内嵌浏览器预览标签，文本类落文件标签 —— 行为正确、可回退，等 W2-1 落地后把这里
+   * 换成 openArtifactTab(id, version) 即可（其余交互不需要变）。
+   */
+  const openCard = useCallback(
+    (item: ArtifactListItem) => {
+      if (item.entryMissing) {
+        showToast(t('artifacts.page.openMissing'), 'error')
+        return
+      }
+      const abs = absOf(item.entry)
+      closeArtifacts()
+      openFile(abs)
+    },
+    [absOf, closeArtifacts, openFile, showToast, t],
+  )
+
+  const startRename = (item: ArtifactListItem) => {
+    setMenuId(null)
+    renameDoneRef.current = false
+    setRenameValue(item.title)
+    setRenamingId(item.id)
+  }
+
+  const commitRename = async (item: ArtifactListItem) => {
+    if (renameDoneRef.current) return
+    renameDoneRef.current = true
+    const next = renameValue.trim()
+    setRenamingId(null)
+    if (!next || next === item.title) return
+    const r = await renameArtifact(item.id, next)
+    if (!r.ok) showToast(t('artifacts.page.renameFailed').replace('{err}', r.error ?? ''), 'error')
+  }
+
+  const confirmDelete = async () => {
+    if (!deleteTarget) return
+    const target = deleteTarget
+    setDeleteTarget(null)
+    const r = await deleteArtifact(target.id, deleteFiles)
+    setDeleteFiles(false)
+    if (!r.ok) showToast(t('artifacts.page.deleteFailed').replace('{err}', r.error ?? ''), 'error')
+    if (detailId === target.id) setDetailId(null)
+  }
+
+  const refreshCover = async (item: ArtifactListItem) => {
+    setMenuId(null)
+    setCoverBusyId(item.id)
+    const r = await regenerateArtifactCover(item.id)
+    setCoverBusyId(null)
+    if (!r.ok) showToast(t('artifacts.page.coverFailed').replace('{err}', r.error ?? ''), 'error')
+  }
+
+  const revealInFolder = (item: ArtifactListItem) => {
+    setMenuId(null)
+    void bridge?.showItemInFolder?.(absOf(item.entry))
+  }
+
+  const copyPath = async (item: ArtifactListItem) => {
+    setMenuId(null)
+    const ok = await copyText(absOf(item.entry))
+    showToast(ok ? t('artifacts.page.copied') : t('artifacts.page.copyFailed'), ok ? 'ok' : 'error')
+  }
+
+  // —— 键盘（§14.15.8）—— `/` 聚焦搜索、j/k 或 ↑↓ 移动、Enter 打开、Esc 关抽屉。
+  // 只在焦点不在输入框/下拉时才接管按键：搜索框里打 "j" 必须还是打字母。
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null
+      const inField = !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)
+      if (e.key === 'Escape') {
+        if (detailId) {
+          setDetailId(null)
+          return
+        }
+        if (menuId) setMenuId(null)
+        return
+      }
+      if (inField) return
+      if (e.key === '/') {
+        e.preventDefault()
+        searchRef.current?.focus()
+        return
+      }
+      if (e.key === 'j' || e.key === 'ArrowDown' || e.key === 'k' || e.key === 'ArrowUp') {
+        if (items.length === 0) return
+        e.preventDefault()
+        const step = e.key === 'j' || e.key === 'ArrowDown' ? 1 : -1
+        const at = cursorId ? items.findIndex((it) => it.id === cursorId) : -1
+        const next = at < 0 ? (step > 0 ? 0 : items.length - 1) : Math.min(items.length - 1, Math.max(0, at + step))
+        const id = items[next]?.id ?? null
+        setCursorId(id)
+        if (id) {
+          const node = cardRefs.current.get(id)
+          node?.focus()
+          node?.scrollIntoView({ block: 'nearest' })
+        }
+        return
+      }
+      if (e.key === 'Enter' && cursorId) {
+        const item = items.find((it) => it.id === cursorId)
+        if (item) {
+          e.preventDefault()
+          openCard(item)
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [items, cursorId, detailId, menuId, openCard])
+
+  // 相对时间：用 Intl 而不是自己拼「N 分钟前」，中英切换时不用同步两份文案。
+  const rel = useMemo(() => {
+    const rtf = new Intl.RelativeTimeFormat(lang === 'en' ? 'en' : 'zh-CN', { numeric: 'auto' })
+    return (iso: string): string => {
+      const at = Date.parse(iso)
+      if (!Number.isFinite(at)) return ''
+      const secs = Math.round((at - Date.now()) / 1000)
+      const abs = Math.abs(secs)
+      if (abs < 60) return rtf.format(Math.round(secs), 'second')
+      if (abs < 3600) return rtf.format(Math.round(secs / 60), 'minute')
+      if (abs < 86400) return rtf.format(Math.round(secs / 3600), 'hour')
+      return rtf.format(Math.round(secs / 86400), 'day')
+    }
+  }, [lang])
+
+  const detailItem = detailId ? (items.find((it) => it.id === detailId) ?? detail?.artifact ?? null) : null
+  const detailCover = detailItem && detailItem.coverHash ? covers.get(`${detailItem.id}@${detailItem.coverHash}`) : undefined
+
+  return (
+    <div className="artifacts-page" role="region" aria-label={t('artifacts.page.title')}>
+      <PageHead
+        className="ap-head"
+        backLabel={t('artifacts.page.close')}
+        onBack={closeArtifacts}
+        icon={<LayersIcon size={15} />}
+        title={t('artifacts.page.title')}
+        subtitle={t('artifacts.page.subtitle')}
+        right={
+          <>
+            <label className="ap-search">
+              <SearchIcon size={13} />
+              <input
+                ref={searchRef}
+                type="search"
+                value={qInput}
+                aria-label={t('artifacts.page.search')}
+                placeholder={t('artifacts.page.searchPlaceholder')}
+                onChange={(e) => setQInput(e.target.value)}
+              />
+            </label>
+            <label className="ap-select" title={t('artifacts.page.sort')}>
+              <select
+                aria-label={t('artifacts.page.sort')}
+                value={artifacts.sort}
+                onChange={(e) => setArtifactsQuery({ sort: e.target.value as ArtifactSort })}
+              >
+                {SORTS.map((s) => (
+                  <option key={s} value={s}>
+                    {t(`artifacts.page.sort.${s}`)}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown size={12} />
+            </label>
+            <label className="ap-select" title={t('artifacts.page.type')}>
+              <select
+                aria-label={t('artifacts.page.type')}
+                value={artifacts.type}
+                onChange={(e) => setArtifactsQuery({ type: e.target.value })}
+              >
+                <option value="">{t('artifacts.page.type.all')}</option>
+                {TYPES.map((ty) => (
+                  <option key={ty} value={ty}>
+                    {typeLabel(ty)}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown size={12} />
+            </label>
+            <button className="ap-icon-btn" title={t('artifacts.page.retry')} aria-label={t('artifacts.page.retry')} onClick={refreshArtifacts}>
+              <RefreshIcon size={13} />
+            </button>
+          </>
+        }
+      />
+
+      {artifacts.readonly && (
+        <div className="ap-readonly" role="status">
+          <AlertIcon size={12} />
+          {t('artifacts.page.readonly')}
+        </div>
+      )}
+
+      {artifacts.error !== '' && (
+        <div className="ap-error" role="alert">
+          <AlertIcon size={12} />
+          <span>{t('artifacts.page.error')}</span>
+          <span className="ap-error-msg">{artifacts.error}</span>
+          <button className="btn" onClick={refreshArtifacts}>
+            {t('artifacts.page.retry')}
+          </button>
+        </div>
+      )}
+
+      <div className="ap-body">
+        {visible ? (
+          <div className="ap-grid" aria-busy="true" aria-label={t('artifacts.page.loading')}>
+            {Array.from({ length: 12 }, (_, i) => (
+              <div className="art-card art-skel" key={i}>
+                <div className="art-card-cover" />
+                <div className="art-card-body">
+                  <span className="skel-line w70" />
+                  <span className="skel-line w45" />
+                  <span className="skel-line w30" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : items.length === 0 ? (
+          <div className="ap-empty">
+            <LayersIcon size={26} />
+            {filtering ? (
+              <>
+                <h3>{t('artifacts.page.noResults')}</h3>
+                <p>{t('artifacts.page.noResultsHint')}</p>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    setQInput('')
+                    setArtifactsQuery({ q: '', type: '' })
+                  }}
+                >
+                  {t('artifacts.page.clearFilters')}
+                </button>
+              </>
+            ) : (
+              <>
+                <h3>{t('artifacts.page.empty')}</h3>
+                <p>{t('artifacts.page.emptyHint')}</p>
+                <button className="btn" onClick={closeArtifacts}>
+                  {t('common.backToSession')}
+                </button>
+              </>
+            )}
+          </div>
+        ) : (
+          <div className="ap-grid" role="list">
+            {items.map((item) => {
+              const cover = item.coverHash ? covers.get(`${item.id}@${item.coverHash}`) : undefined
+              const stale = item.coverVersion < item.latest
+              const highlighted = artifacts.highlightId === item.id
+              return (
+                <article
+                  key={item.id}
+                  role="listitem"
+                  ref={(node) => {
+                    if (node) cardRefs.current.set(item.id, node)
+                    else cardRefs.current.delete(item.id)
+                  }}
+                  tabIndex={0}
+                  data-artifact-id={item.id}
+                  className={`art-card${highlighted ? ' highlight' : ''}${cursorId === item.id ? ' cursor' : ''}`}
+                  aria-label={item.title}
+                  onClick={() => openCard(item)}
+                  onKeyDown={(e) => {
+                    // 卡片自身可聚焦（键盘可达）：Enter/Space 等于点击。输入中的 Enter
+                    // 属于重命名框，这里先排除掉。
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      if ((e.target as HTMLElement).tagName === 'INPUT') return
+                      e.preventDefault()
+                      openCard(item)
+                    }
+                  }}
+                >
+                  <div className="art-card-cover">
+                    {cover ? (
+                      <img src={cover} alt="" draggable={false} />
+                    ) : (
+                      <span className="art-cover-placeholder">
+                        <ImageIcon size={18} />
+                        {typeLabel(item.type)}
+                      </span>
+                    )}
+                    <span className="art-badges">
+                      <span className="art-badge">{typeLabel(item.type)}</span>
+                      <span className="art-badge ver">v{item.latest}</span>
+                    </span>
+                    {item.entryMissing && (
+                      <span className="art-dot warn" title={t('artifacts.page.entryMissing')} aria-label={t('artifacts.page.entryMissing')} />
+                    )}
+                    {stale && (
+                      <span
+                        className="art-dot stale"
+                        title={t('artifacts.page.coverStale').replace('{version}', String(item.latest))}
+                      />
+                    )}
+                    <span className="art-acts">
+                      <button
+                        className="art-act"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          openCard(item)
+                        }}
+                      >
+                        <EyeIcon size={12} /> {t('artifacts.page.open')}
+                      </button>
+                      <button
+                        className="art-act icon"
+                        aria-label={t('artifacts.page.more')}
+                        title={t('artifacts.page.more')}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setMenuId((cur) => (cur === item.id ? null : item.id))
+                        }}
+                      >
+                        <MoreIcon size={13} />
+                      </button>
+                    </span>
+                    {coverBusyId === item.id && <span className="art-cover-busy" aria-hidden="true" />}
+                  </div>
+                  <div className="art-card-body">
+                    {renamingId === item.id ? (
+                      <input
+                        className="art-rename"
+                        autoFocus
+                        value={renameValue}
+                        placeholder={t('artifacts.page.renameHint')}
+                        aria-label={t('artifacts.page.rename')}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setRenameValue(e.target.value)}
+                        onBlur={() => void commitRename(item)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            void commitRename(item)
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault()
+                            renameDoneRef.current = true
+                            setRenamingId(null)
+                          }
+                        }}
+                      />
+                    ) : (
+                      <h3 className="art-card-title" title={item.title}>
+                        {item.title}
+                      </h3>
+                    )}
+                    <p className="art-card-entry" title={item.entry}>
+                      {midEllipsis(item.entry, 38)}
+                    </p>
+                    <p className="art-card-meta">
+                      {t('artifacts.page.meta').replace('{files}', String(item.fileCount)).replace('{size}', fmtBytesShort(item.totalBytes))}
+                      {item.updatedAt ? <span className="art-card-ago"> · {rel(item.updatedAt)}</span> : null}
+                    </p>
+                  </div>
+                  {menuId === item.id && (
+                    <div className="art-menu" role="menu" onClick={(e) => e.stopPropagation()}>
+                      <button role="menuitem" onClick={() => { setMenuId(null); setDetailId(item.id) }}>
+                        <LayersIcon size={12} /> {t('artifacts.page.details')}
+                      </button>
+                      <button
+                        role="menuitem"
+                        disabled={artifacts.readonly}
+                        onClick={() => startRename(item)}
+                      >
+                        <PencilIcon size={12} /> {t('artifacts.page.rename')}
+                      </button>
+                      <button
+                        role="menuitem"
+                        disabled={artifacts.readonly || coverBusyId === item.id}
+                        onClick={() => void refreshCover(item)}
+                      >
+                        <ImageIcon size={12} /> {t('artifacts.page.regenerateCover')}
+                      </button>
+                      <button role="menuitem" onClick={() => revealInFolder(item)}>
+                        <LayersIcon size={12} /> {t('artifacts.page.reveal')}
+                      </button>
+                      <button role="menuitem" onClick={() => void copyPath(item)}>
+                        <CopyIcon size={12} /> {t('artifacts.page.copyPath')}
+                      </button>
+                      <button
+                        role="menuitem"
+                        className="danger"
+                        disabled={artifacts.readonly}
+                        onClick={() => {
+                          setMenuId(null)
+                          setDeleteFiles(false)
+                          setDeleteTarget(item)
+                        }}
+                      >
+                        <TrashIcon size={12} /> {t('artifacts.page.delete')}
+                      </button>
+                    </div>
+                  )}
+                </article>
+              )
+            })}
+          </div>
+        )}
+      </div>
+
+      {detailId && (
+        <aside className="ap-drawer" role="dialog" aria-label={t('artifacts.page.drawerTitle')}>
+          <header className="ap-drawer-head">
+            <h2>{detailItem?.title ?? t('artifacts.page.drawerTitle')}</h2>
+            <button className="ap-icon-btn" aria-label={t('artifacts.page.drawerClose')} onClick={() => setDetailId(null)}>
+              ✕
+            </button>
+          </header>
+          <div className="ap-drawer-body">
+            {detailError !== '' ? (
+              <p className="ap-drawer-err">{t('artifacts.page.detailFailed').replace('{err}', detailError)}</p>
+            ) : !detail ? (
+              <p className="ap-drawer-loading">{t('artifacts.page.loading')}</p>
+            ) : (
+              <>
+                {/* 自检截图位：契约里 verify 只有 status/warnings（截图走 bridge 侧另存），
+                    没有图时用封面大图顶上，并把「这不是截图」说清楚，避免误读为自检结果。 */}
+                <div className="ap-drawer-shot">
+                  {detailCover ? (
+                    <img src={detailCover} alt="" draggable={false} />
+                  ) : (
+                    <span className="ap-drawer-shot-empty">{t('artifacts.page.verifyNoShot')}</span>
+                  )}
+                </div>
+                <section className="ap-drawer-sec">
+                  <h3>{t('artifacts.page.verify')}</h3>
+                  <p className={`ap-verify ${detail.verify?.status ?? 'unknown'}`}>
+                    {detail.verify?.status === 'pass'
+                      ? t('artifacts.page.verifyPass')
+                      : detail.verify?.status === 'warn'
+                        ? t('artifacts.page.verifyWarn')
+                        : t('artifacts.page.verifyFail')}
+                  </p>
+                  {(detail.verify?.warnings ?? []).map((w) => (
+                    <p className="ap-verify-warn" key={w}>
+                      <AlertIcon size={11} /> {w}
+                    </p>
+                  ))}
+                </section>
+                <section className="ap-drawer-sec">
+                  <h3>{t('artifacts.page.versions')}</h3>
+                  <ul className="ap-version-list">
+                    {(detail.versions ?? []).map((v) => (
+                      <li key={v.version}>
+                        <span className="ap-version-no">{t('artifacts.page.versionN').replace('{n}', String(v.version))}</span>
+                        {v.version === detailItem?.latest && <span className="ap-version-latest">{t('artifacts.page.latestVersion')}</span>}
+                        <span className="ap-version-meta">{fmtBytesShort(v.bytes)}</span>
+                        <span className="ap-version-meta">{rel(v.createdAt)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+                <section className="ap-drawer-sec">
+                  <h3>{t('artifacts.page.files')}</h3>
+                  <ul className="ap-file-list">
+                    {(detail.files ?? []).map((f) => (
+                      <li key={f.path}>
+                        <span className="ap-file-path" title={f.path}>
+                          {f.path}
+                        </span>
+                        <span className="ap-version-meta">{fmtBytesShort(f.size)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              </>
+            )}
+          </div>
+        </aside>
+      )}
+
+      {deleteTarget && (
+        <ConfirmModal
+          title={t('artifacts.page.deleteTitle')}
+          message={t('artifacts.page.deleteMessage').replace('{entry}', deleteTarget.entry)}
+          confirmLabel={t('artifacts.page.deleteConfirm')}
+          cancelLabel={t('common.cancel')}
+          danger
+          extra={
+            <label className="ap-check">
+              <input type="checkbox" checked={deleteFiles} onChange={(e) => setDeleteFiles(e.target.checked)} />
+              {t('artifacts.page.deleteWithFiles')}
+            </label>
+          }
+          onConfirm={() => void confirmDelete()}
+          onCancel={() => {
+            setDeleteFiles(false)
+            setDeleteTarget(null)
+          }}
+        />
+      )}
+    </div>
+  )
+}

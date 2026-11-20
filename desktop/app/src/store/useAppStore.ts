@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { getTransport } from '../transport'
 import type { RightLayout } from '../lib/layout'
 import { afterDrag, collapse as layoutCollapse, expand as layoutExpand, normalizeLayout } from '../lib/layout'
-import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, OfficeKitStatus, HubConversationSettings, ArtifactListItem, ArtifactSort, ArtifactWriteReply } from '../transport/types'
+import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, OfficeKitStatus, HubConversationSettings, ArtifactListItem, ArtifactSort, ArtifactWriteReply, ArtifactGetReply } from '../transport/types'
 import type { AnyEvent, BridgeCommand } from './events'
 // 运行位收敛诊断（BR-15）：只做有界记录，状态改写仍在 store
 import { recordRunSettle, type RunSettleSource } from './events'
@@ -3259,8 +3259,9 @@ export const ARTIFACT_PAGE_SIZE = 60
 // 列表请求序号（见 refreshArtifacts）：模块级而不是 state —— 它不参与渲染，
 // 进 state 只会让每次重拉都多唤醒一批订阅者。
 let artifactListSeq = 0
-// 封面在途键（`${id}@${hash}`）：同 hash 并发只发一次请求（卡片重渲染很频繁）。
-const artifactCoverInflight = new Set<string>()
+// 封面在途表（`${id}@${hash}` → Promise）：同 hash 并发只发一次请求（卡片重渲染很频繁），
+// 后到的调用者**共享同一个 Promise** —— 顺序加载（并发 1）才能真的等到「这一张好了」。
+const artifactCoverInflight = new Map<string, Promise<void>>()
 
 // artifactCoverPut 写入封面缓存并按 LRU 裁剪（新值挪到末尾 = 最近刚用过）。
 function artifactCoverPut(key: string, dataUrl: string, isNew: boolean): void {
@@ -3318,7 +3319,7 @@ function applyArtifactEvent(ev: AnyEvent): void {
     // 旧图立刻作废（缓存键 = `${id}@${hash}`），再按新哈希取一次 —— 这是一次**单图**请求，
     // 不是重拉列表；页面没开着就不取（拿回来没人看，白占 LRU）。
     artifactCoverDrop(id)
-    if (st.inArtifacts) st.loadArtifactCover(id, hash)
+    if (st.inArtifacts) void st.loadArtifactCover(id, hash)
     return
   }
 
@@ -3373,7 +3374,7 @@ function applyArtifactEvent(ev: AnyEvent): void {
   useAppStore.setState({
     artifacts: { ...st.artifacts, items: [item, ...st.artifacts.items], total: st.artifacts.total + 1 },
   })
-  if (st.inArtifacts && item.coverHash) st.loadArtifactCover(id, item.coverHash)
+  if (st.inArtifacts && item.coverHash) void st.loadArtifactCover(id, item.coverHash)
 }
 
 
@@ -3932,10 +3933,11 @@ export interface AppState {
   closeArtifacts(): void // 关管理页回会话（**不改 activeSessionId**）
   refreshArtifacts(): void // 按当前 q/sort/type 重拉列表（丢弃过期响应）
   setArtifactsQuery(patch: { q?: string; sort?: ArtifactSort; type?: string }): void // 改筛选 → 自动重拉
-  loadArtifactCover(id: string, hash?: string): void // 取封面（同 hash 不重复请求；LRU 200）
+  loadArtifactCover(id: string, hash?: string): Promise<void> // 取封面（同 hash 不重复请求；LRU 200）
   renameArtifact(id: string, title: string): Promise<ArtifactWriteReply> // 只改标题（§27-20）
   deleteArtifact(id: string, deleteFiles?: boolean): Promise<ArtifactWriteReply> // 默认只删版本库（§27-21）
   regenerateArtifactCover(id: string): Promise<{ ok: boolean; error?: string }> // 重拍封面 → 就地换图
+  getArtifact(id: string, version?: number): Promise<ArtifactGetReply> // 详情抽屉（版本/文件/自检）
   fetchCron(): void // 拉取 cron_list → 更新 jobs + enabled/auto_clean
   fetchCronRuns(jobId?: string): void // 拉取运行账本（cron_runs）
   fetchCronRunDetail(jobId: string, runId: string): void // 拉取某次执行详情（cron_runs_detail）
@@ -13238,19 +13240,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       // 命中：把这条挪到 Map 末尾（LRU 的「最近刚用过」），不再发请求 —— 同 hash 重复请求
       // 是纯浪费：滚动一次网格就会为同一张图发几十次。
       artifactCoverPut(key, cached, false)
-      return
+      return Promise.resolve()
     }
-    // 在途去重：同一 hash 已经有人在取，就不再叠加一次（卡片重渲染很频繁）。
-    if (artifactCoverInflight.has(key)) return
-    artifactCoverInflight.add(key)
-    void transport.artifactCover({ id }).then((r) => {
+    // 在途去重：同一 hash 已经有人在取，就把那个 Promise 交回去（调用方仍能等到完成）。
+    const inflight = artifactCoverInflight.get(key)
+    if (inflight) return inflight
+    const p = transport.artifactCover({ id }).then((r) => {
       artifactCoverInflight.delete(key)
       // 失败**不重试**（§27-19：失败占位，等下次进页或用户点「重新生成封面」）：
       // 旧产物首次截图失败往往是页面本身的问题，自动重试只会把 CPU 烧在同一个错上。
       if (!r.ok || !r.dataUrl) return
       artifactCoverPut(`${id}@${r.hash || want}`, r.dataUrl, true)
     })
+    artifactCoverInflight.set(key, p)
+    return p
   },
+  // getArtifact：详情抽屉的一次性读取（版本列表 / 文件清单 / 自检摘要）。
+  // 为什么不进全局 state：抽屉关掉后这些数据就该跟着消失，留在 store 里只会变成
+  // 「上一次点开的那个产物」的陈旧副本（换工作区后更糟：路径全对不上）。
+  getArtifact: (id, version) => transport.artifactGet({ id, ...(version ? { version } : {}) }),
   renameArtifact: async (id, title) => {
     const r = await transport.artifactRename({ id, title: title.trim() })
     // 就地改标题，不重拉整页：重拉会把滚动位置与悬浮态打回原样（§14.15.6「局部更新」）。
