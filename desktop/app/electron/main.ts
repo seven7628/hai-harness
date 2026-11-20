@@ -1513,6 +1513,112 @@ function sendBridgeRequest(type: string, payload: Record<string, unknown> = {}, 
   })
 }
 
+// —— 产物管理页（Artifacts，§14.15）：wire 形状与命令直发 ——
+//
+// Go 侧字段一律 snake_case（仓库通用），渲染层要 camelCase；**映射只在这一处做**。
+// 前端拿到的对象与 src/transport/types.ts 的 ArtifactListItem 同形，组件与 store 不需要
+// 知道 wire 长什么样。缺字段按零值兜（表现是那一格空着），不静默错位、也不抛。
+type ArtifactItemWire = {
+  id: string
+  title: string
+  entry: string
+  type: string
+  latest: number
+  fileCount: number
+  totalBytes: number
+  coverVersion: number
+  coverHash: string
+  updatedAt: string
+  entryMissing: boolean
+}
+type ArtifactVersionWire = { version: number; hash: string; createdAt: string; bytes: number; files: number }
+type ArtifactVerifyWire = { status: string; warnings: string[] }
+
+const wireStr = (v: unknown): string => (typeof v === 'string' ? v : '')
+const wireNum = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+
+function artifactItemOf(v: unknown): ArtifactItemWire | null {
+  if (!v || typeof v !== 'object') return null
+  const o = v as Record<string, unknown>
+  const id = wireStr(o.id)
+  if (!id) return null // 没有 id 的条目一律丢：三个用户面靠 id 认同一件产物（§3.1）
+  return {
+    id,
+    title: wireStr(o.title),
+    entry: wireStr(o.entry),
+    type: wireStr(o.type),
+    latest: wireNum(o.latest),
+    fileCount: wireNum(o.file_count),
+    totalBytes: wireNum(o.total_bytes),
+    coverVersion: wireNum(o.cover_version),
+    coverHash: wireStr(o.cover_hash),
+    updatedAt: wireStr(o.updated_at),
+    entryMissing: o.entry_missing === true,
+  }
+}
+
+function artifactItemsOf(v: unknown): ArtifactItemWire[] {
+  if (!Array.isArray(v)) return []
+  return v.map(artifactItemOf).filter((x): x is ArtifactItemWire => x !== null)
+}
+
+function artifactVersionsOf(v: unknown): ArtifactVersionWire[] {
+  if (!Array.isArray(v)) return []
+  const out: ArtifactVersionWire[] = []
+  for (const raw of v) {
+    if (!raw || typeof raw !== 'object') continue
+    const o = raw as Record<string, unknown>
+    const version = wireNum(o.version)
+    if (version <= 0) continue
+    out.push({
+      version,
+      hash: wireStr(o.hash),
+      createdAt: wireStr(o.created_at),
+      bytes: wireNum(o.bytes),
+      files: wireNum(o.files),
+    })
+  }
+  return out
+}
+
+function artifactFilesOf(v: unknown): { path: string; size: number }[] {
+  if (!Array.isArray(v)) return []
+  const out: { path: string; size: number }[] = []
+  for (const raw of v) {
+    if (!raw || typeof raw !== 'object') continue
+    const o = raw as Record<string, unknown>
+    const p = wireStr(o.path)
+    if (!p) continue
+    out.push({ path: p, size: wireNum(o.size) })
+  }
+  return out
+}
+
+function artifactVerifyOf(v: unknown): ArtifactVerifyWire | undefined {
+  if (!v || typeof v !== 'object') return undefined
+  const o = v as Record<string, unknown>
+  const warnings = Array.isArray(o.warnings) ? o.warnings.filter((w): w is string => typeof w === 'string') : []
+  return { status: wireStr(o.status), warnings }
+}
+
+// 读/写类命令的超时：bridge 侧都是「查索引 / 改一条记录」，实测毫秒级；15s 只用于区分
+// 「慢」与「桥没了」（后者由 sendBridgeRequest 统一归并成错误）。
+const ARTIFACT_CMD_TIMEOUT_MS = 15_000
+// 取封面单独放宽到 60s：旧产物首次进页会懒生成封面（§14.15.4，并发 1）。
+const ARTIFACT_COVER_TIMEOUT_MS = 60_000
+
+// sendArtifactCommand：产物命令的统一出口（保证桥没起时也能拿到结构化错误，而不是抛）。
+async function sendArtifactCommand(
+  type: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<BridgeCommandResponse> {
+  const started = await ensureBridgeBin()
+  if (!started.ok || !started.bin) return { ok: false, error: started.error ?? 'bridge 不可用', code: 'BRIDGE_DOWN' }
+  if (!spawnBridge(started.bin)) return { ok: false, error: 'bridge 启动失败', code: 'BRIDGE_DOWN' }
+  return sendBridgeRequest(type, payload, timeoutMs)
+}
+
 function stopBridge(): void {
   if (bridge) bridge.kill('SIGTERM')
 }
@@ -1963,6 +2069,102 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     //（kit 缺失时如实说明「当前为近似渲染」）—— 缺省按 approximate，不谎称保真。
     const renderer = response.data?.renderer === 'libreoffice' ? 'libreoffice' : 'approximate'
     return { ok: true, html_path: htmlPath, renderer }
+  })
+  // —— 产物管理页（Artifacts，§14.15）——
+  //
+  // 五条命令（list/get/cover/rename/delete）都走主进程直发 bridge（sendBridgeRequest，负 id），
+  // 与 xlsx/docx/pptx/pty 同一条通道形态，理由相同：
+  //   ① 正文在 data 里（items / versions / files / dataUrl），渲染层的 command 通道只结算
+  //      ok/error —— 走那条通道等于把列表内容丢掉；
+  //   ② 一问一答自带超时，不该进事件流广播给所有窗口。
+  // 形状校验放在这里（**唯一闸口**）：bridge 字段漂移时表现是「某一格空着」，而不是页面
+  // 白屏；错误码（§6.7）原样带回，UI 只按 code 分支、不靠文案匹配。
+  ipcMain.handle('artifact:list', async (e, req: { workspace?: string; q?: string; type?: string; sort?: string; cursor?: string; limit?: number } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const workspace = String(req?.workspace ?? '')
+    if (!workspace) return { ok: false, error: 'artifact_list: 缺少 workspace' }
+    const r = await sendArtifactCommand('artifact_cmd_list', {
+      workspace,
+      ...(req?.q ? { q: String(req.q) } : {}),
+      ...(req?.type ? { type: String(req.type) } : {}),
+      ...(req?.sort ? { sort: String(req.sort) } : {}),
+      ...(req?.cursor ? { cursor: String(req.cursor) } : {}),
+      // 每页上限对齐 §27-22（60）：前端不传时也不该让 bridge 回无穷多。
+      limit: typeof req?.limit === 'number' && req.limit > 0 ? Math.min(req.limit, 60) : 60,
+    }, ARTIFACT_CMD_TIMEOUT_MS)
+    if (!r.ok) return { ok: false, error: r.error ?? '读取产物列表失败', ...(r.code ? { code: r.code } : {}) }
+    const data = r.data ?? {}
+    const items = artifactItemsOf(data.items)
+    return {
+      ok: true,
+      items,
+      total: typeof data.total === 'number' ? data.total : items.length,
+      ...(typeof data.next_cursor === 'string' && data.next_cursor ? { nextCursor: data.next_cursor } : {}),
+      // 只读 = 工作区不可写（只读挂载 / 另一个实例持锁）。缺省按可写处理：
+      // 真写失败有 READONLY 错误码兜底，不会出现「按钮亮着却写不进去还静默」。
+      readonly: data.readonly === true,
+    }
+  })
+  ipcMain.handle('artifact:get', async (e, req: { id?: string; version?: number } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const id = String(req?.id ?? '')
+    if (!id) return { ok: false, error: 'artifact_get: 缺少 id' }
+    const r = await sendArtifactCommand('artifact_cmd_get', {
+      id,
+      ...(typeof req?.version === 'number' && req.version > 0 ? { version: req.version } : {}),
+    }, ARTIFACT_CMD_TIMEOUT_MS)
+    if (!r.ok) return { ok: false, error: r.error ?? '读取产物详情失败', ...(r.code ? { code: r.code } : {}) }
+    const data = r.data ?? {}
+    const versions = artifactVersionsOf(data.versions)
+    const files = artifactFilesOf(data.files)
+    const verify = artifactVerifyOf(data.verify)
+    const artifact = artifactItemOf(data.artifact)
+    return {
+      ok: true,
+      ...(artifact ? { artifact } : {}),
+      versions,
+      files,
+      ...(verify ? { verify } : {}),
+    }
+  })
+  // 取封面（读盘回 dataUrl）。超时放宽到 60s：旧产物首次进管理页会**懒生成**封面
+  //（§14.15.4，并发 1），冷启 soffice/chromium 那一下不属于「请求失败」。
+  ipcMain.handle('artifact:cover-data', async (e, req: { id?: string; version?: number } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const id = String(req?.id ?? '')
+    if (!id) return { ok: false, error: 'artifact_cover: 缺少 id' }
+    const r = await sendArtifactCommand('artifact_cmd_cover', {
+      id,
+      ...(typeof req?.version === 'number' && req.version > 0 ? { version: req.version } : {}),
+    }, ARTIFACT_COVER_TIMEOUT_MS)
+    if (!r.ok) return { ok: false, error: r.error ?? '读取封面失败', ...(r.code ? { code: r.code } : {}) }
+    const data = r.data ?? {}
+    const dataUrl = typeof data.data_url === 'string' ? data.data_url : ''
+    if (!dataUrl) return { ok: false, error: '该产物还没有封面', ...(r.code ? { code: r.code } : {}) }
+    return {
+      ok: true,
+      dataUrl,
+      ...(typeof data.bytes === 'number' ? { bytes: data.bytes } : {}),
+      ...(typeof data.hash === 'string' ? { hash: data.hash } : {}),
+    }
+  })
+  ipcMain.handle('artifact:rename', async (e, req: { id?: string; title?: string } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const id = String(req?.id ?? '')
+    // 只改标题、不改目录名/入口路径（§27-20）：改路径 = 新 ArtifactID，预览标签与引用全断。
+    const title = String(req?.title ?? '').trim()
+    if (!id) return { ok: false, error: 'artifact_rename: 缺少 id' }
+    if (!title) return { ok: false, error: '标题不能为空' }
+    const r = await sendArtifactCommand('artifact_cmd_rename', { id, title }, ARTIFACT_CMD_TIMEOUT_MS)
+    return { ok: r.ok, ...(r.error ? { error: r.error } : {}), ...(r.code ? { code: r.code } : {}) }
+  })
+  ipcMain.handle('artifact:delete', async (e, req: { id?: string; deleteFiles?: boolean } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const id = String(req?.id ?? '')
+    if (!id) return { ok: false, error: 'artifact_delete: 缺少 id' }
+    // 默认只删版本库、不删源码（§27-21）；deleteFiles 只会由用户在确认弹窗里显式勾选。
+    const r = await sendArtifactCommand('artifact_cmd_delete', { id, delete_files: req?.deleteFiles === true }, ARTIFACT_CMD_TIMEOUT_MS)
+    return { ok: r.ok, ...(r.error ? { error: r.error } : {}), ...(r.code ? { code: r.code } : {}) }
   })
   // —— 右栏终端（PTY，docs/TERMINAL_DESIGN.md §5.1 / docs/TERMINAL_BRIDGE_SPEC.md §1.3）——
   //

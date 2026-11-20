@@ -104,6 +104,19 @@ export function electronTransport(): Transport {
     // docx/pptx 预览：与 watchXlsx 同一条通路（主进程转发 bridge docx_preview / pptx_preview）。
     watchDocx: (req) => d.watchDocx(req),
     watchPptx: (req) => d.watchPptx(req),
+    // 产物管理页（§14.15）：五条命令都是「主进程直发 bridge artifact_cmd_* + data 平铺带回」。
+    // 旧主进程（preload 未更新）没有这些方法时归成 unsupported（与其它可选能力同一口径）：
+    // 页面显示错误 + 重试，而不是抛 TypeError 让整棵 React 树白屏。
+    artifactList: (req) =>
+      typeof d.artifactList === 'function' ? d.artifactList(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
+    artifactGet: (req) =>
+      typeof d.artifactGet === 'function' ? d.artifactGet(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
+    artifactCover: (req) =>
+      typeof d.artifactCover === 'function' ? d.artifactCover(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
+    artifactRename: (req) =>
+      typeof d.artifactRename === 'function' ? d.artifactRename(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
+    artifactDelete: (req) =>
+      typeof d.artifactDelete === 'function' ? d.artifactDelete(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     sttTranscribe: (audio, mimeType) => d.sttTranscribe({ audio, mimeType }),
     // 右栏终端（docs/TERMINAL_DESIGN.md §5.1）：控制面三条。这里只做「桥 data → 结构化
     // 结果」的映射；**不抛** —— 形状不对与业务失败对面板来说是同一件事。

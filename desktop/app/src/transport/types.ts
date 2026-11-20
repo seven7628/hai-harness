@@ -538,6 +538,95 @@ export interface FsImageResult {
   mime?: string
   error?: string
 }
+// —— 产物管理页（Artifacts，§14.15）——
+//
+// 六个用户面（左栏入口 / 管理页卡片 / 右栏预览标签 / 卡片动作 / 详情抽屉 / 命令行）共用
+// **同一个 ArtifactID**（§3.1）：这里所有请求都只带 id，不带路径 —— 路径一旦出现在前端
+// 请求里，就会出现「同一条产物两个身份」。标题可以改（§27-20），id 不可以。
+export type ArtifactSort = 'updated' | 'created' | 'title' | 'version'
+
+/** 列表/详情共用的条目形状（bridge artifact_cmd_list / artifact_cmd_get 的 items[]）。 */
+export interface ArtifactListItem {
+  id: string
+  title: string
+  /** 入口文件，**相对工作区**（§13.3 入口优先级选出来的那一个）。 */
+  entry: string
+  /** 类型枚举（§6.8 能力矩阵：html/pdf/image/markdown/data/text/react…）。 */
+  type: string
+  /** 最新版本号；与 versions[].version 对齐。 */
+  latest: number
+  fileCount: number
+  totalBytes: number
+  /** 封面截自哪一版：< latest 即「封面待更新」（卡片上那个小点）。 */
+  coverVersion: number
+  /** 封面内容哈希；空串 = 还没有封面。缓存键 = `${id}@${hash}`（见 store artifactCovers）。 */
+  coverHash: string
+  /** RFC3339；相对时间由前端格式化。 */
+  updatedAt: string
+  /** 入口文件在磁盘上不见了（源码被删/改名）——只读告警，不影响列表。 */
+  entryMissing: boolean
+}
+
+export interface ArtifactVersionItem {
+  version: number
+  hash: string
+  createdAt: string
+  bytes: number
+  files: number
+}
+
+/** 自检摘要（§15.1 的七项由 Go 侧跑；前端只展示状态与告警文本）。 */
+export interface ArtifactVerify {
+  status: string
+  warnings: string[]
+}
+
+export interface ArtifactListRequest {
+  workspace: string
+  q?: string
+  type?: string
+  sort?: ArtifactSort
+  cursor?: string
+  limit?: number
+}
+
+export interface ArtifactListReply {
+  ok: boolean
+  items?: ArtifactListItem[]
+  total?: number
+  nextCursor?: string
+  /** 当前工作区不可写（只读挂载 / 非本地工作区）：管理页显示只读细条，写动作按钮禁用。 */
+  readonly?: boolean
+  error?: string
+  code?: string
+}
+
+export interface ArtifactGetReply {
+  ok: boolean
+  artifact?: ArtifactListItem
+  versions?: ArtifactVersionItem[]
+  files?: { path: string; size: number }[]
+  verify?: ArtifactVerify
+  error?: string
+  code?: string
+}
+
+/** 封面取图：dataUrl 直接喂 <img>（bridge 读 <ws>/.artifacts/<id>/v<N>/cover.png）。 */
+export interface ArtifactCoverReply {
+  ok: boolean
+  dataUrl?: string
+  bytes?: number
+  hash?: string
+  error?: string
+  code?: string
+}
+
+export interface ArtifactWriteReply {
+  ok: boolean
+  error?: string
+  code?: string
+}
+
 export interface Transport {
   start(workspace: string): Promise<{ ok: boolean; error?: string }>
   pickWorkspace(): Promise<string | null>
@@ -618,6 +707,15 @@ export interface Transport {
   // xlsx 工作簿预览：bridge 用受管 Python（openpyxl）转 HTML → 返回产物路径 →
   // 前端送内嵌浏览器 file://（与 PDF 预览同一条通路；见 store 的 previewXlsx）。
   watchXlsx(req: OfficePreviewRequest): Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>
+  // —— 产物管理页（§14.15）——
+  // 五条都走「主进程直发 bridge artifact_cmd_*」：命令的正文在 data 里，renderer 的
+  // command 通道只结算 ok/error（拿不到 data），见 src/transport/electron.ts 的同名映射。
+  // 失败一律**不抛**：错误码（§6.7）要原样到 UI 才能给出「怎么修」的文案。
+  artifactList(req: ArtifactListRequest): Promise<ArtifactListReply>
+  artifactGet(req: { id: string; version?: number }): Promise<ArtifactGetReply>
+  artifactCover(req: { id: string; version?: number }): Promise<ArtifactCoverReply>
+  artifactRename(req: { id: string; title: string }): Promise<ArtifactWriteReply>
+  artifactDelete(req: { id: string; deleteFiles?: boolean }): Promise<ArtifactWriteReply>
   /**
    * docx 文档 / pptx 演示文稿预览：与 watchXlsx 是**同一条通路**（同形态入参、同样返回
    * HTML 产物路径、同样送内嵌浏览器 file://），桥接层只换命令名（docx_preview /
