@@ -42,14 +42,14 @@ const (
 	// 检出能力」的上限；将来的二进制哈希若放开，也只能从这里放宽。
 	snapshotMaxHashBytes int64 = 8 << 20
 
-	// snapshotHashBudget 单次快照花在「读文件算 hash」上的时间上限。
+	// defaultSnapshotHashBudget 单次快照花在「读文件算 hash」上的时间上限（默认值）。
 	//
 	// 为什么必须有：算 hash 是唯一的**读内容**操作，也是唯一不可省略的 O(文件数) IO。
 	// 实测（darwin/APFS，2 万个 15 字节 html）遍历本身约 60ms，而逐个开文件算 sha256
 	// 要约 3.1s —— 收尾预算 80ms（R23）根本容不下。超预算后剩余文件 Hash 留空：
 	// 退化的只是「同大小同 mtime 改写」在那一部分的检出能力，新增/删除/大小变化
 	// 全都照旧可靠。宁可少一个增强信号，也不能让 AgentEnd 卡住。
-	snapshotHashBudget = 15 * time.Millisecond
+	defaultSnapshotHashBudget = 15 * time.Millisecond
 
 	// snapshotMaxEntries 条目数上限（默认值见变量声明）。
 	// 超过 → 只扫 artifacts/ 前缀，Partial=true（§8.3.3）。20k 条 ≈ 单次收尾 80ms 预算。
@@ -59,6 +59,9 @@ const (
 
 // snapshotMaxEntries 条目数上限（var 供测试临时下调）。
 var snapshotMaxEntries = defaultSnapshotMaxEntries
+
+// snapshotHashBudget 算 hash 的时间预算（var 供测试置 0 来测量「纯遍历」基线）。
+var snapshotHashBudget = defaultSnapshotHashBudget
 
 // snapshotHashExts 计算内容 sha256 的扩展名白名单（**文本**类）。
 // 只收「差一两个字节就算改过」的文本产物；二进制（png/zip/pdf）本来 mtime 就会变，
