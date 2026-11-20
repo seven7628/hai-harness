@@ -276,3 +276,34 @@ func keysOf(m map[string]SnapEntry) []string {
 	}
 	return out
 }
+
+// TestSnapshotNoiseScopeScansNothing OnlyDirs 落到忽略表里的目录时不扫、也**不断言删除**
+// （否则一次误传的 node_modules 会同时产生噪声条目和一整片「已删除」）。
+func TestSnapshotNoiseScopeScansNothing(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root, "node_modules/pkg/i.js", "x")
+	mustWrite(t, root, "notes.txt", "k")
+	full := mustSnapshot(t, root, SnapshotOpts{})
+
+	scoped := mustSnapshot(t, root, SnapshotOpts{OnlyDirs: []string{"node_modules"}})
+	if len(scoped.Entries) != 0 {
+		t.Fatalf("忽略表内的范围不应扫描：%v", keysOf(scoped.Entries))
+	}
+	for _, c := range DiffSnapshots(full, scoped) {
+		t.Fatalf("范围未覆盖时不应有任何变更（尤其不能报删除）：%+v", c)
+	}
+}
+
+// TestDiffZeroSnapshotAssumesFull diff 用的零值 Snapshot（scope=nil）表示「我知道全部」，
+// 删除判定照常成立 —— 与「非 nil 空范围 = 什么都没扫」必须区分开。
+func TestDiffZeroSnapshotAssumesFull(t *testing.T) {
+	old := Snapshot{Entries: map[string]SnapEntry{"a.txt": {MTime: 1, Size: 1}}}
+	if changes := DiffSnapshots(old, Snapshot{Entries: map[string]SnapEntry{}}); len(changes) != 1 ||
+		changes[0].Kind != ChangeDeleted {
+		t.Fatalf("零值快照应按全树判定删除：%+v", changes)
+	}
+	empty := Snapshot{Entries: map[string]SnapEntry{}, scope: []string{}}
+	if changes := DiffSnapshots(old, empty); len(changes) != 0 {
+		t.Fatalf("空范围快照不得断言删除：%+v", changes)
+	}
+}

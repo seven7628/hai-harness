@@ -45,11 +45,12 @@ const (
 	// defaultSnapshotHashBudget 单次快照花在「读文件算 hash」上的时间上限（默认值）。
 	//
 	// 为什么必须有：算 hash 是唯一的**读内容**操作，也是唯一不可省略的 O(文件数) IO。
-	// 实测（darwin/APFS，2 万个 15 字节 html）遍历本身约 60ms，而逐个开文件算 sha256
-	// 要约 3.1s —— 收尾预算 80ms（R23）根本容不下。超预算后剩余文件 Hash 留空：
+	// 实测（Apple M4 / APFS，2 万个 15 字节 html）：遍历本身约 57-60ms，逐个开文件算
+	// sha256 要约 3.1s —— 收尾预算 80ms（R23）根本容不下；给 hash 留 10ms 后整次
+	// 快照稳定在 70-80ms。超预算后剩余文件 Hash 留空：
 	// 退化的只是「同大小同 mtime 改写」在那一部分的检出能力，新增/删除/大小变化
 	// 全都照旧可靠。宁可少一个增强信号，也不能让 AgentEnd 卡住。
-	defaultSnapshotHashBudget = 15 * time.Millisecond
+	defaultSnapshotHashBudget = 10 * time.Millisecond
 
 	// snapshotMaxEntries 条目数上限（默认值见变量声明）。
 	// 超过 → 只扫 artifacts/ 前缀，Partial=true（§8.3.3）。20k 条 ≈ 单次收尾 80ms 预算。
@@ -80,6 +81,17 @@ var snapshotHashExts = map[string]bool{
 //   - .venv/ target/ out/ coverage/：依赖与构建输出，与 dist/ build/ 同性质
 var snapshotExtraNoiseDirs = []string{
 	".venv", "target", "out", "coverage", ".artifacts", ".scratch",
+}
+
+// scopeIsNoise 判定扫描范围是否落在忽略表里（任一目录段命中即算）。
+func scopeIsNoise(scope string) bool {
+	skip := snapshotSkipDirNames()
+	for _, seg := range strings.Split(strings.ToLower(scope), "/") {
+		if skip[seg] {
+			return true
+		}
+	}
+	return false
 }
 
 // snapshotSkipDirNames 目录名集合（小写，无路径分隔符）：命中即整棵跳过。
@@ -231,9 +243,26 @@ func normalizeSnapshotScopes(dirs []string) []string {
 	if len(out) == 0 {
 		return []string{"."} // 全部被拒绝 = 没有可扫范围 → 退回全树（宁可慢，不可漏）
 	}
+	// 忽略表内的目录不做扫描范围：脏目录理论上不会来自这些目录（watcher 也不挂它们），
+	// 但 OnlyDirs 是导出选项 —— 一旦有人传进来，扫它就会把 node_modules 的内容
+	// 当成新产物。全部命中 → 返回**非 nil 的空范围**（见 covers：断言「什么都没扫」）。
+	noisy := make([]bool, len(out))
+	allNoise := true
+	for i, d := range out {
+		noisy[i] = scopeIsNoise(d)
+		if !noisy[i] {
+			allNoise = false
+		}
+	}
+	if allNoise {
+		return []string{}
+	}
 	sort.Strings(out)
 	kept := out[:0]
-	for _, d := range out {
+	for i, d := range out {
+		if noisy[i] {
+			continue
+		}
 		covered := false
 		for _, p := range kept {
 			if d == p || strings.HasPrefix(d, p+"/") {
@@ -410,9 +439,12 @@ func snapEntryEqual(a, b SnapEntry) bool {
 }
 
 // covers 判定路径是否落在本次扫描范围内（"." = 全树）。
-// scope 为空（手工构造的 Snapshot）按全树处理：调用方显式构造的意思是「我知道全部」。
+//
+// nil scope（零值 / 手工构造的 Snapshot）按全树处理：调用方显式构造的意思是
+// 「我知道全部」。**非 nil 的空 scope** 则是相反的意思「本快照什么都没扫」——
+// 于是删除判定一律不成立（这是 normalizeSnapshotScopes 全噪声时返回的形态）。
 func (s Snapshot) covers(p string) bool {
-	if len(s.scope) == 0 {
+	if s.scope == nil {
 		return true
 	}
 	for _, sc := range s.scope {
