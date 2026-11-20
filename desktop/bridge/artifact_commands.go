@@ -2,9 +2,10 @@ package main
 
 // artifact_commands.go —— 产物管理命令面（V2 §6.6，A6）。
 //
-// 只有 5 条：list / get / rename / delete / publish。preview、cover、selection、
-// export 需要各自的前置能力（签名 URL、截图队列、选区注入、导出矩阵），本批次
-// 概不注册 —— 宁可"命令不存在"，也不要一条永远返回"未实现"的命令。
+// 现有 7 条：list / get / rename / delete / publish / preview / cover。
+// preview 与 cover 的前置能力是预览宿主（preview_host.go：签名 URL + 视图令牌 +
+// 封面取字节）。selection、export 仍未注册 —— 宁可"命令不存在"，也不要一条永远
+// 返回"未实现"的命令。
 //
 // 三条纪律（改这个文件前先读）：
 //  1. **命令面不是第二个真相源**：所有读写都经过 artifacts.Store，本文件只做
@@ -23,16 +24,20 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/seven7628/hai-harness/artifacts"
@@ -91,6 +96,10 @@ func (m *manager) dispatchArtifactCommands(c command) bool {
 		m.artifactCmdDelete(c)
 	case CmdArtifactPublish:
 		m.artifactCmdPublish(c)
+	case CmdArtifactPreview:
+		m.artifactCmdPreview(c)
+	case CmdArtifactCover:
+		m.artifactCmdCover(c)
 	case CmdArtifactSelection:
 		m.artifactCmdSelection(c)
 	default:
@@ -744,6 +753,11 @@ func (m *manager) artifactCmdPublish(c command) {
 		artifactRespErr(c, m, perr)
 		return
 	}
+	// 发布成功 → 向该产物已打开的预览推一条 reload（§10.2：SSE 只有 reload/beat）。
+	// 用"已存在才推"的查法：没人打开过预览时不该顺手起一个监听端口。
+	if h := m.previewHostIfAny(ws); h != nil {
+		h.Reload(a.ID)
+	}
 	m.resp(c, true, "", map[string]any{
 		"ok":          true,
 		"artifact_id": string(a.ID),
@@ -1075,4 +1089,162 @@ func firstTextBlockIndex(blocks []core.Content) int {
 		}
 	}
 	return -1
+}
+
+// ——————————————————————————— preview / cover（P3 / §6.6、§10.1） ———————————————————
+
+// artifacts/artifactCoverMaxBytes 封面 data URL 的字节上限（§6.5：封面是缩略图，
+// 超过 256KB 说明编码器给了一张原图，直接塞进 data URL 会让 IPC 行变成几 MB）。
+const artifactCoverMaxBytes = 256 << 10
+
+// previewHost 取（必要时起）某个工作区的预览宿主。
+//
+// 顺序很关键：**先拿 store 再拿锁起宿主**。artifactStore 自己也拿 artifactMu，
+// 如果在锁内调它就会自锁死。
+func (m *manager) previewHost(ws, wsKey string) (*PreviewHost, error) {
+	st, err := m.artifactStore(ws)
+	if err != nil {
+		return nil, err
+	}
+	m.artifactMu.Lock()
+	defer m.artifactMu.Unlock()
+	if h := m.previewHosts[ws]; h != nil {
+		return h, nil
+	}
+	if m.previewHosts == nil {
+		m.previewHosts = make(map[string]*PreviewHost)
+	}
+	h, err := NewPreviewHost(st, wsKey, WithPreviewLogger(func(format string, args ...any) {
+		// 预览宿主的日志全是"本该不发生的请求"（错签名、跨源、跨工作区）。
+		// 走 stderr：既不污染 stdout 的 IPC 协议，也不会让前端为它渲染卡片。
+		fmt.Fprintf(os.Stderr, "[PREVIEW] "+format+"\n", args...)
+	}))
+	if err != nil {
+		return nil, err
+	}
+	m.previewHosts[ws] = h
+	return h, nil
+}
+
+// previewHostIfAny 只查不起（publish 推 reload、delete 之类不该顺手开端口）。
+func (m *manager) previewHostIfAny(ws string) *PreviewHost {
+	m.artifactMu.Lock()
+	defer m.artifactMu.Unlock()
+	return m.previewHosts[ws]
+}
+
+// artifactCmdPreview `artifact_cmd_preview`：给一个产物/版本换一条可打开的预览地址。
+//
+// 返回 `{ok, url, viewToken, expiresAt}`：
+//   - url 是**带签名**的首跳地址（10 分钟有效）；
+//   - viewToken 是视图令牌，前端可缓存用于 SSE 重连；
+//   - expiresAt 只是首跳的有效期 —— 页面本身由 Cookie 接管（§10.1 / R17），
+//     前端不该把 expiresAt 当成"标签多久失效"。
+func (m *manager) artifactCmdPreview(c command) {
+	ws, wsKey, ok := m.artifactWorkspace(c)
+	if !ok {
+		return
+	}
+	id := artifacts.ArtifactID(strings.TrimSpace(str(c.Payload, "id")))
+	if id == "" {
+		m.respCode(c, false, "id 为空", codeArtifactBadRequest, nil)
+		return
+	}
+	h, err := m.previewHost(ws, wsKey)
+	if err != nil {
+		m.respCode(c, false, "起预览服务失败: "+err.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	url, token, exp, err := h.URL(id, intNum(c.Payload, "version", 0), strings.TrimSpace(str(c.Payload, "entry")))
+	if err != nil {
+		if errors.Is(err, artifacts.ErrArtifactNotFound) || errors.Is(err, artifacts.ErrVersionNotFound) {
+			m.respCode(c, false, "产物或版本不存在", codeArtifactNotFound, nil)
+			return
+		}
+		if errors.Is(err, ErrPreviewCrossWorkspace) {
+			m.respCode(c, false, "产物不属于当前工作区", codeArtifactBadRequest, nil)
+			return
+		}
+		if errors.Is(err, artifacts.ErrFileNotFound) || errors.Is(err, artifacts.ErrInvalidPath) {
+			m.respCode(c, false, "入口不存在或不在工作区内: "+err.Error(), codeArtifactEntryMissing, nil)
+			return
+		}
+		artifactRespErr(c, m, err)
+		return
+	}
+	m.resp(c, true, "", map[string]any{
+		"ok":        true,
+		"url":       url,
+		"viewToken": token,
+		"expiresAt": exp.UTC().Format(time.RFC3339),
+	})
+}
+
+// artifactCmdCover `artifact_cmd_cover`：把封面字节转成 data URL（§6.6）。
+//
+// 为什么回 data URL 而不是文件路径：IPC 的接收侧（渲染进程）不该拿到任意文件路径，
+// 而封面本来就是几十 KB 的缩略图 —— 一次内联比"给路径 + 再开一个协议处理器"简单得多。
+// 超过 256KB 说明封面不是缩略图，回 TOO_LARGE 让前端走截图队列重建。
+func (m *manager) artifactCmdCover(c command) {
+	ws, _, ok := m.artifactWorkspace(c)
+	if !ok {
+		return
+	}
+	id := artifacts.ArtifactID(strings.TrimSpace(str(c.Payload, "id")))
+	if id == "" {
+		m.respCode(c, false, "id 为空", codeArtifactBadRequest, nil)
+		return
+	}
+	st, err := m.artifactStore(ws)
+	if err != nil {
+		m.respCode(c, false, "打开产物库失败: "+err.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	a, err := st.Get(id)
+	if err != nil {
+		m.respCode(c, false, "产物不存在", codeArtifactNotFound, nil)
+		return
+	}
+	version := intNum(c.Payload, "version", 0)
+	if version <= 0 {
+		version = a.Latest
+	}
+	data, err := st.CoverBytes(id, version)
+	if err != nil {
+		// 还没生成封面是**正常状态**（自检/截图队列可能没跑过），不是错误路径的 bug。
+		m.respCode(c, false, fmt.Sprintf("该版本还没有封面（%s v%d）", id, version), codeArtifactNotFound, nil)
+		return
+	}
+	if len(data) > artifactCoverMaxBytes {
+		m.respCode(c, false, fmt.Sprintf("封面过大（%d 字节，上限 256KB）", len(data)), codeArtifactTooLarge, nil)
+		return
+	}
+	mime := artifactCoverMime(st, id, version, data)
+	sum := sha256.Sum256(data)
+	m.resp(c, true, "", map[string]any{
+		"ok":      true,
+		"dataUrl": "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
+		"bytes":   len(data),
+		"hash":    hex.EncodeToString(sum[:]),
+		"mime":    mime,
+	})
+}
+
+// artifactCoverMime 判封面 MIME：先按字节嗅探，再用文件扩展名兜两处嗅探不了的情况。
+//
+// 为什么不能只靠扩展名：`store.CoverPath` 支持 webp/png/jpg/svg 四种，而 svg 的字节
+// 嗅探结果是 `text/xml` —— 直接塞进 data URL 会被 `<img>` 当文本拒掉。
+// 为什么不能只靠嗅探：空/极短文件（损坏的封面）嗅探不出东西，退回 octet-stream 更诚实。
+func artifactCoverMime(st *artifacts.Store, id artifacts.ArtifactID, version int, data []byte) string {
+	mime := http.DetectContentType(data)
+	if i := strings.IndexByte(mime, ';'); i > 0 {
+		mime = strings.TrimSpace(mime[:i])
+	}
+	if p, ok := st.CoverPath(id, version); ok && strings.EqualFold(filepath.Ext(p), ".svg") {
+		return "image/svg+xml"
+	}
+	if mime == "" || mime == "application/octet-stream" {
+		return "application/octet-stream"
+	}
+	return mime
 }

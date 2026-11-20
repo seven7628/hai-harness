@@ -1,0 +1,444 @@
+package main
+
+// preview_host_test.go —— 预览宿主的契约测试（P2 / §10.1–§10.5、§19.1、§22 R7/R17）。
+//
+// 全部走**真实 listener + 真实 http.Client**（不用 httptest.NewRecorder）：
+// 被验的正是 Host/Origin/Cookie/SSE 这些"只有在真 HTTP 栈里才存在"的东西，
+// 用 recorder 断言等于自己给自己发绿灯。
+//
+// 每个用例都对应 §22 的一行风险：
+//   R7  预览服务暴露 → 错 Host 403 / 错签名 403 / 跨视图 403；
+//   R17 10 分钟签名 vs 长寿命标签 → 签名过期后子请求靠 view_token 仍然 200。
+
+import (
+	"bufio"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/seven7628/hai-harness/artifacts"
+)
+
+const previewTestHTML = `<!DOCTYPE html>
+<html>
+<head><title>landing</title><link rel="stylesheet" href="app.css"></head>
+<body>
+  <h1 id="hero">hello</h1>
+  <script src="app.js"></script>
+</body>
+</html>
+`
+
+// previewFixture 造一个真工作区 + 真版本库，发布一版，返回 (host, id, 版本库, wsKey)。
+//
+// 收尾顺序很重要：先关宿主再关版本库（反了的话宿主的 goroutine 会在已关的库上读，
+// 刷出与用例无关的 stderr）。
+func previewFixture(t *testing.T, opts ...PreviewOption) (*PreviewHost, artifacts.ArtifactID, *artifacts.Store, string) {
+	t.Helper()
+	ws := t.TempDir()
+	writeArtifactFile(t, ws, "artifacts/landing/index.html", previewTestHTML)
+	writeArtifactFile(t, ws, "artifacts/landing/app.js", "console.log(1)")
+	writeArtifactFile(t, ws, "artifacts/landing/app.css", "h1{color:red}")
+
+	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	if err != nil {
+		t.Fatalf("打开版本库: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	files := map[string][]byte{
+		"artifacts/landing/index.html": []byte(previewTestHTML),
+		"artifacts/landing/app.js":     []byte("console.log(1)"),
+		"artifacts/landing/app.css":    []byte("h1{color:red}"),
+	}
+	a, _, err := st.Publish(artifacts.PublishRequest{
+		WSKey: ws, Entry: "artifacts/landing/index.html", Files: files,
+	})
+	if err != nil {
+		t.Fatalf("发布: %v", err)
+	}
+	h, err := NewPreviewHost(st, ws, opts...)
+	if err != nil {
+		t.Fatalf("起预览宿主: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	return h, a.ID, st, ws
+}
+
+// previewGet 发一个 GET（有 client 就带 Cookie jar）。
+func previewGet(t *testing.T, c *http.Client, rawURL string, mut func(*http.Request)) (*http.Response, string) {
+	t.Helper()
+	if c == nil {
+		c = &http.Client{Timeout: 5 * time.Second}
+	}
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		t.Fatalf("构造请求: %v", err)
+	}
+	if mut != nil {
+		mut(req)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", rawURL, err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("读响应: %v", err)
+	}
+	return resp, string(b)
+}
+
+func TestPreviewHostServesInjectedHTML(t *testing.T) {
+	h, id, _, ws := previewFixture(t)
+	u, token, exp, err := h.URL(id, 0, "")
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	if token == "" {
+		t.Fatal("URL 没返回 viewToken")
+	}
+	if d := time.Until(exp); d < 9*time.Minute || d > 11*time.Minute {
+		t.Fatalf("TTL = %v, want ~10 分钟", d)
+	}
+	if !strings.Contains(u, "/"+string(id)+"/1/") || !strings.Contains(u, "?e=") {
+		t.Fatalf("URL 形态不对: %s", u)
+	}
+
+	resp, body := previewGet(t, nil, u, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("状态 %d: %s", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "text/html; charset=utf-8" {
+		t.Fatalf("Content-Type = %q（必须带 charset）", got)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q", got)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("缺 nosniff: %q", got)
+	}
+	if got := resp.Header.Get("X-Artifact-Injected"); got != "full" {
+		t.Fatalf("X-Artifact-Injected = %q", got)
+	}
+	// 注入的三样东西必须都在：base、Inspector、data-src。
+	for _, want := range []string{`<base href="/ws_`, `/__inspector.js?nonce=`, `data-artifact="` + string(id) + `"`, `data-src="artifacts/landing/index.html:5:3"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("响应缺 %s\n%s", want, body)
+		}
+	}
+	// 文档请求要下发视图 Cookie（名带 hai_art_ 前缀，Path 精确到版本）。
+	var found bool
+	for _, c := range resp.Cookies() {
+		if strings.HasPrefix(c.Name, "hai_art_") && c.Path == "/ws_"+hashSlugTail(t, ws)+"/"+string(id)+"/1/" {
+			found = c.HttpOnly && c.SameSite == http.SameSiteStrictMode
+		}
+	}
+	if !found {
+		t.Fatalf("没有下发视图 Cookie（HttpOnly + SameSite=Strict）: %v", resp.Cookies())
+	}
+
+	// 磁盘源文件永不改动（§20.2：注入只发生在响应里）。
+	raw, err := os.ReadFile(filepath.Join(ws, "artifacts", "landing", "index.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "data-src") || strings.Contains(string(raw), "__inspector.js") {
+		t.Fatalf("磁盘文件被注入了:\n%s", raw)
+	}
+}
+
+// hashSlugTail 取 slug 里 id 之前那段（`ws_` + 12 hex），用于断言 Cookie Path。
+func hashSlugTail(t *testing.T, wsKey string) string {
+	t.Helper()
+	slug := previewWSKeySlug(wsKey)
+	return strings.TrimPrefix(slug, "ws_")
+}
+
+func TestPreviewHostSubresourceViaViewCookie(t *testing.T) {
+	h, id, _, _ := previewFixture(t)
+	u, token, _, err := h.URL(id, 0, "")
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	jar, _ := cookiejar.New(nil)
+	c := &http.Client{Timeout: 5 * time.Second, Jar: jar}
+	if resp, body := previewGet(t, c, u, nil); resp.StatusCode != 200 {
+		t.Fatalf("文档请求 %d: %s", resp.StatusCode, body)
+	}
+
+	// 子资源：签名故意写坏，只靠 Cookie 也必须能读到（R17：页面活过 10 分钟后仍可用）。
+	base := strings.SplitN(u, "/1/", 2)[0] + "/1/"
+	badSig := base + strings.Repeat("0", previewSigLen) + "/app.js?e=1"
+	resp, body := previewGet(t, c, badSig, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("带视图 Cookie 的子资源请求应该 200，实际 %d: %s", resp.StatusCode, body)
+	}
+	if body != "console.log(1)" {
+		t.Fatalf("子资源内容 = %q", body)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "application/javascript; charset=utf-8" {
+		t.Fatalf("js Content-Type = %q", got)
+	}
+	// 没有 Cookie 的同类请求必须 403（两道闸都关着）。
+	if resp, _ := previewGet(t, nil, badSig, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("无凭据的子资源请求应该 403，实际 %d", resp.StatusCode)
+	}
+	// 签名有效的子资源：不带任何 Cookie 也应 200（首跳/深链）。
+	sigURL := base + url.PathEscape(mustSig(t, h, id, 1, "app.css")) + "/app.css?e=" + previewItoa(time.Now().Add(time.Minute).Unix())
+	if resp, body := previewGet(t, nil, sigURL, nil); resp.StatusCode != 200 {
+		t.Fatalf("有效签名的子资源应该 200，实际 %d: %s", resp.StatusCode, body)
+	}
+	_ = token
+}
+
+// mustSig 由宿主自己算签名（测试要构造"合法但不是由 URL() 产出"的地址）。
+func mustSig(t *testing.T, h *PreviewHost, id artifacts.ArtifactID, version int, rel string) string {
+	t.Helper()
+	return h.sign(id, version, rel, time.Now().Add(time.Minute).Unix())
+}
+
+// previewItoa 十进制字符串（包内已有 previewItoa(int)，这里要 int64 的端口/时间戳）。
+func previewItoa(v int64) string { return strconv.FormatInt(v, 10) }
+
+func TestPreviewHostRejectsBadCredentials(t *testing.T) {
+	h, id, _, _ := previewFixture(t)
+	u, _, _, err := h.URL(id, 0, "")
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	base := strings.SplitN(u, "/1/", 2)[0] + "/1/"
+	exp := strings.SplitN(u, "?e=", 2)[1]
+
+	// ① 错签名
+	if resp, _ := previewGet(t, nil, base+strings.Repeat("A", previewSigLen)+"/?e="+exp, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("错签名应该 403，实际 %d", resp.StatusCode)
+	}
+	// ② 改过期时间（签名覆盖 exp，所以改 e 等于改签名）
+	later := previewItoa(time.Now().Add(24 * time.Hour).Unix())
+	sig := mustSig(t, h, id, 1, "")
+	if resp, _ := previewGet(t, nil, base+sig+"/?e="+later, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("篡改 e 应该 403，实际 %d", resp.StatusCode)
+	}
+	// ③ 跨 wsKey（改 slug 段，签名不变）→ 403
+	other := strings.Replace(base, "ws_"+hashSlugTail(t, mustWS(t, h)), "ws_deadbeef0000", 1)
+	if resp, _ := previewGet(t, nil, other+sig+"/?e="+exp, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("跨 wsKey 应该 403，实际 %d", resp.StatusCode)
+	}
+	// ④ 跨版本（v1 的签名挪到 v2）→ 403
+	cross := strings.SplitN(base, "/1/", 2)[0] + "/2/"
+	if resp, _ := previewGet(t, nil, cross+sig+"/?e="+exp, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("跨版本应该 403，实际 %d", resp.StatusCode)
+	}
+	// ⑤ 错 Host（DNS rebinding）
+	if resp, _ := previewGet(t, nil, u, func(r *http.Request) { r.Host = "evil.example:" + previewPort(t, h) }); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("错 Host 应该 403，实际 %d", resp.StatusCode)
+	}
+	// ⑥ 跨站 Origin（CSRF 面）
+	for _, origin := range []string{"http://evil.example", "https://127.0.0.1:" + previewPort(t, h), "null"} {
+		if resp, _ := previewGet(t, nil, u, func(r *http.Request) { r.Header.Set("Origin", origin) }); resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("Origin=%s 应该 403，实际 %d", origin, resp.StatusCode)
+		}
+	}
+	// ⑦ 同源 Origin 放行（页面自己的 fetch）
+	if resp, _ := previewGet(t, nil, u, func(r *http.Request) {
+		r.Header.Set("Origin", "http://127.0.0.1:"+previewPort(t, h))
+	}); resp.StatusCode != 200 {
+		t.Fatalf("同源 Origin 应该 200，实际 %d", resp.StatusCode)
+	}
+}
+
+// mustWS 从宿主里拿真实 wsKey（测试断言用）。
+func mustWS(t *testing.T, h *PreviewHost) string {
+	t.Helper()
+	if h.wsKey == "" {
+		t.Fatal("宿主没有 wsKey")
+	}
+	return h.wsKey
+}
+
+// previewPort 取宿主端口（测试构造 Host/Origin 用；包内已有 portOf(string)）。
+func previewPort(t *testing.T, h *PreviewHost) string {
+	t.Helper()
+	return previewItoa(int64(h.port))
+}
+
+func TestPreviewHostExpiredURLIs410(t *testing.T) {
+	// 负 TTL：直接得到"已过期但签名合法"的 URL。
+	h, id, _, _ := previewFixture(t, WithPreviewTTL(-time.Minute))
+	u, _, _, err := h.URL(id, 0, "")
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	resp, body := previewGet(t, nil, u, nil)
+	if resp.StatusCode != http.StatusGone {
+		t.Fatalf("过期签名应该 410，实际 %d: %s", resp.StatusCode, body)
+	}
+}
+
+func TestPreviewHostTooLargeIs413(t *testing.T) {
+	h, id, _, _ := previewFixture(t, WithPreviewMaxFileBytes(8))
+	u, _, _, err := h.URL(id, 0, "")
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	if resp, _ := previewGet(t, nil, u, nil); resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("超限应该 413，实际 %d", resp.StatusCode)
+	}
+}
+
+func TestPreviewHostNoHeadStillInjects(t *testing.T) {
+	// 无 <head> 的产物：补最小 head（预览的最常见失败是"注入片段没进去"）。
+	ws := t.TempDir()
+	writeArtifactFile(t, ws, "artifacts/bare/index.html", "<div>x</div>")
+	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	a, _, err := st.Publish(artifacts.PublishRequest{
+		WSKey: ws, Entry: "artifacts/bare/index.html",
+		Files: map[string][]byte{"artifacts/bare/index.html": []byte("<div>x</div>")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewPreviewHost(st, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	u, _, _, err := h.URL(a.ID, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body := previewGet(t, nil, u, nil)
+	if !strings.Contains(body, "<head><base href=") || !strings.Contains(body, "__inspector.js") {
+		t.Fatalf("无 head 文档没有补注入:\n%s", body)
+	}
+}
+
+func TestPreviewHostCrossWorkspaceURL(t *testing.T) {
+	hA, idA, st, wsA := previewFixture(t)
+	if _, _, _, err := hA.URL(idA, 0, ""); err != nil {
+		t.Fatalf("本工作区 URL 应该成功: %v", err)
+	}
+	// 用同一份版本库、但声称是另一个工作区的宿主：必须拒绝（不许靠改 wsKey 读别人的产物）。
+	hB, err := NewPreviewHost(st, wsA+"-other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hB.Close() })
+	if _, _, _, err := hB.URL(idA, 0, ""); err == nil {
+		t.Fatal("跨工作区 URL 应该失败")
+	}
+	// 404：根本不存在的产物
+	if _, _, _, err := hA.URL("art_doesnotexist", 0, ""); err == nil {
+		t.Fatal("不存在的产物应该报错")
+	}
+}
+
+func TestPreviewHostSSEReload(t *testing.T) {
+	h, id, _, _ := previewFixture(t)
+	_, token, _, err := h.URL(id, 0, "")
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	events := "http://127.0.0.1:" + previewPort(t, h) + previewEventsPath + "?token=" + url.QueryEscape(token)
+	req, _ := http.NewRequest(http.MethodGet, events, nil)
+	resp, err := (&http.Client{Timeout: 0}).Do(req)
+	if err != nil {
+		t.Fatalf("连 SSE: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("SSE 状态 %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/event-stream") {
+		t.Fatalf("SSE Content-Type = %q", got)
+	}
+
+	lines := make(chan string, 16)
+	go func() {
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+
+	// 首帧是 beat（前端据此判断"链路活着"）。
+	select {
+	case ln := <-lines:
+		if !strings.Contains(ln, "beat") {
+			t.Fatalf("首帧应是 beat，实际 %q", ln)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("3s 内没收到首帧")
+	}
+
+	h.Reload(id)
+	// SSE 帧是 "event: …\ndata: …\n\n"；按**空行**切帧再断言，
+	// 否则会拿半帧（"event: reload"）去比 artifactId。
+	deadline := time.After(3 * time.Second)
+	frame := ""
+	for {
+		select {
+		case ln, ok := <-lines:
+			if !ok {
+				t.Fatal("SSE 流被关闭了")
+			}
+			if ln == "" {
+				if strings.HasPrefix(frame, "event: reload") {
+					if !strings.Contains(frame, string(id)) {
+						t.Fatalf("reload 帧缺 artifactId: %q", frame)
+					}
+					return
+				}
+				frame = ""
+				continue
+			}
+			frame += ln + "\n"
+		case <-deadline:
+			t.Fatal("3s 内没收到 reload")
+		}
+	}
+}
+
+func TestPreviewHostSSERejectsBadToken(t *testing.T) {
+	h, _, _, _ := previewFixture(t)
+	events := "http://127.0.0.1:" + previewPort(t, h) + previewEventsPath + "?token=nope"
+	if resp, _ := previewGet(t, nil, events, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("错 token 应该 403，实际 %d", resp.StatusCode)
+	}
+}
+
+func TestPreviewHostCloseIsIdempotent(t *testing.T) {
+	h, id, _, _ := previewFixture(t)
+	u, _, _, err := h.URL(id, 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("重复 Close 不该报错: %v", err)
+	}
+	if _, err := http.Get(u); err == nil {
+		t.Fatal("关闭后不该还能连上")
+	}
+	// 关闭之后 Reload/URL 必须安全（不 panic、返回错误）。
+	h.Reload(id)
+	if _, _, _, err := h.URL(id, 0, ""); err == nil {
+		t.Fatal("关闭后 URL 应该报错")
+	}
+}

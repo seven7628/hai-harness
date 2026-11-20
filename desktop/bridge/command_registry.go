@@ -235,15 +235,21 @@ const (
 	// 前缀 artifact_cmd_ 与 Agent 工具名（artifact_publish 等）**刻意分开**：PDF 那套
 	// "同名不同义"是长期的归因陷阱（日志/trace 里分不清是模型调的还是用户点的）。
 	//
-	// 只登记真正能落地的命令：管理页的读写 + 选区 chip 上报（W2-G4）。
-	// preview / cover / export 各有自己的前置能力（签名 URL、截图队列、导出矩阵），
-	// 没有实现就不注册 —— 注册一条返回"未实现"的命令，只会让前端以为功能在。
+	// 只登记**有实现**的条目：没有前置能力的命令不注册 —— 注册一条返回"未实现"的
+	// 命令，只会让前端以为功能在。当前已落地 8 条：
+	//   list/get/rename/delete/publish（W1-A6）
+	//   preview/cover（W2-P3：签名 URL + 视图令牌 + 封面字节转 data URL）
+	//   selection（W2-G4：chip 上报；注入的唯一写点仍是 bridge 的 injectSelection）
+	// 未注册：export（导出矩阵尚未接线到命令面）。
 	CmdArtifactList    Command = "artifact_cmd_list"
 	CmdArtifactGet     Command = "artifact_cmd_get"
 	CmdArtifactRename  Command = "artifact_cmd_rename"
 	CmdArtifactDelete  Command = "artifact_cmd_delete"
 	CmdArtifactPublish Command = "artifact_cmd_publish"
-	// CmdArtifactSelection 选区 chip 上报（V2 §9.3 / M10，W2-G4）。
+	CmdArtifactPreview Command = "artifact_cmd_preview"
+	CmdArtifactCover   Command = "artifact_cmd_cover"
+
+	// CmdArtifactSelection 选区 chip 上报（V2 §9.3 / M10）。
 	//
 	// 语义只有一条：把 Composer 上 chip 的 {sid, refs:[{artifactId, version, versionId,
 	// kind, selector|text}]} 写进会话的引用表；**正文不在这里拼**（D7：注入的唯一写点

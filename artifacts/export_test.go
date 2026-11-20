@@ -436,8 +436,10 @@ func TestExportFromRealStoreReadsOnlySnapshot(t *testing.T) {
 	if b, err := store.ReadVersionFile(art.ID, ver.Version, "artifacts/site/style.css"); err != nil || string(b) != "body{margin:0}" {
 		t.Fatalf("ReadVersionFile = %q, %v", b, err)
 	}
-	if _, err := store.ReadVersionFile(art.ID, ver.Version, "artifacts/site/nope.css"); !errors.Is(err, artifacts.ErrVersionNotFound) {
-		t.Fatalf("missing file error = %v, want ErrVersionNotFound", err)
+	// 语义澄清（合并时统一）：文件不在版本里 ≠ 版本被回收。前者是 404 该资源，
+	// 后者才是 410；混用会让「页面里少一张图」看起来像「版本坏了」。
+	if _, err := store.ReadVersionFile(art.ID, ver.Version, "artifacts/site/nope.css"); !errors.Is(err, artifacts.ErrFileNotFound) {
+		t.Fatalf("missing file error = %v, want ErrFileNotFound", err)
 	}
 	if _, err := store.ReadVersionFile(art.ID, ver.Version, "../escape.css"); !errors.Is(err, artifacts.ErrInvalidPath) {
 		t.Fatalf("escape error = %v, want ErrInvalidPath", err)
