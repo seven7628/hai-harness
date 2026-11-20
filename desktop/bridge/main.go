@@ -391,6 +391,10 @@ type bridgeSession struct {
 	// 构造的测试会话）。只用于 AgentEnd 收尾「就地清 sent」——不给 bridgeSession 反向
 	// 持有 manager（那会让装配环依赖，且已有大量字面量构造的测试会话）。
 	selections *artifacts.SelectionStore
+	// guard 写守卫（与 manager.guard 是**同一份**地址，理由同 selections：会话不持有
+	// manager）。AgentEnd 收尾时用它解除本次任务的写范围；nil = 手工构造的会话
+	//（测试/SDK），此时收尾无事可做。
+	guard *artifacts.Guard
 	// hubOnRunEnd 群会话根 run **真正**收尾（running/闩都已放开）之后的推进钩子
 	// （P3b-04：自动对话串行泵 + 忙目标任务泵）。nil = 非群会话。
 	hubOnRunEnd func()
@@ -1003,6 +1007,12 @@ func (bs *bridgeSession) emit(e events.Event) {
 		// tc.Handler 交给子 loop），不过滤会在子任务结束时把主会话的待发 chip 清掉。
 		if bs.selections != nil && ev.ParentRunId == "" && ev.Depth == 0 {
 			bs.selections.ClearSent(bs.id)
+			// 守卫解除（§8.2 生命周期表倒数第二行）：run 结束 ⇒ 写范围回归全工作区。
+			// 与 ClearSent 同一个条件（只认根 run）：子 agent 结束时解除会提前放开
+			// 主会话仍在进行中的选区任务。allowedPaths 保留到下次激活以便审计。
+			if bs.guard != nil {
+				bs.guard.Deactivate(bs.id)
+			}
 		}
 		// 注意：快照归档（finishCronRun 内 ExtractMessages 读事件日志）必须在本事件
 		// 写入日志之后执行，否则 agent_end 尚未落盘，最后一条助手回复会丢失。
@@ -1761,6 +1771,17 @@ type manager struct {
 	// 路径上会静默变成 no-op —— 那时 Composer 上 chip 还在、bridge 里没有，发送时
 	// 注入空块，用户看到「我明明选了却没生效」。
 	selections artifacts.SelectionStore
+	// guard 写守卫（V2 §8.2；纯函数在 artifacts/guard.go，闸在 tools/engine.go）。
+	//
+	// 为什么在 manager 上而不是 bridgeSession 上：守卫状态是 per-sid 的（Guard 内部
+	// 按 sid 分表），manager 持唯一实例即可；反过来若每个会话各造一个，引擎那边闭包
+	// 的是哪个实例就成了隐式约定 —— 两套实例 = 守卫静默失效。
+	//
+	// 为什么是"指针 + 懒建"而不是像 selections 那样内嵌值：Guard 零值不可用（内部
+	// map 未初始化），而这里漏初始化不会 panic 而是 Check 直接放行 —— 安全边界上
+	// "静默放行"比"显式崩溃"危险得多，所以统一走 writeGuard() 懒建。
+	guardMu sync.Mutex
+	guard   *artifacts.Guard
 }
 
 // previewService 取（或懒创建）转换服务单例（R08a）。
@@ -2574,7 +2595,7 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	}
 	startupLog("A6.NewSession", nsStart)
 	ctx, cancel := context.WithCancel(context.Background())
-	bs = &bridgeSession{id: id, wd: wd, eng: eng, runtime: ws, s: s, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }, selections: &m.selections}
+	bs = &bridgeSession{id: id, wd: wd, eng: eng, runtime: ws, s: s, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }, selections: &m.selections, guard: m.writeGuard()}
 	bs.hubInterrupt = func() { bs.s.Interrupt() }
 	bs.hubNeed = func(e events.Event) { m.recordHubNeed(bs, e) }
 	bs.hubExpireNeeds = func() { m.scheduleHubExpire(bs) }
@@ -4887,6 +4908,11 @@ func (m *manager) dispatch(c command) {
 		}
 		m.deleteSession(ws, sid)
 		m.selections.ClearSession(sid) // 会话删除 = 无条件全清（§12.2 M11 第 3 处）
+		// 守卫同样要清：sid 是可复用的（同一 sid 重新打开会话时应当是"未激活"），
+		// 而 Guard 的 scopes 是按 sid 分表的常驻 map —— 不清就是跨会话泄漏写范围。
+		if g := m.writeGuard(); g.Active(sid) {
+			g.Deactivate(sid)
+		}
 		m.resp(c, true, "", map[string]any{"sessions": m.listSessions(ws)})
 
 	case CmdSessionRename: // 重命名会话（手动标题，跨端共享；空标题 = 清除覆盖）
@@ -6405,6 +6431,14 @@ func wireAgentResume(bs *bridgeSession, eng *tools.Engine) {
 // journal 与 L1 索引（同目录双写 = 版本号互相覆盖）。
 var artifactStoreProvider func(ws string) (*artifacts.Store, error)
 
+// artifactRefsProvider 宿主注入的「本会话未发送选区引用」读取器（nil = 不接线：
+// artifact_refs_get 恒返回空列表）。
+//
+// 与 artifactStoreProvider 同一个理由（newSessionEngineAt 没有 manager），也同一个纪律：
+// 唯一写者是 serve()，此后只读。它只是把 manager.selections.Pending 搬给工具层，
+// **不持有第二份引用表** —— 引用表的唯一事实源永远在 manager.selections。
+var artifactRefsProvider func(sid string) []builtin.SelectionRef
+
 // artifactWSKey 版本库的稳定工作区键（= 工作区真实路径）。
 //
 // 与 artifactWorkspace 同口径（EvalSymlinks）：同一个项目经软链接打开时必须落进同一份
@@ -6510,8 +6544,6 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	// （读类 ReadOnly_+PlanSafe，写类两者皆否）、可编排在 artifactTool.Exposure（direct）、
 	// 手机端 allowlist 默认拒绝（artifact 工具不进白名单）。
 	//
-	// Refs 暂为 nil：选区引用的宿主存储属 W2-1 泳道（artifacts/read.go + guard.go）；
-	// 注入点已按 ArtifactDeps.Refs 留好，接线后 artifact_refs_get 自动生效。
 	if artifactStoreProvider != nil {
 		if st, aerr := artifactStoreProvider(workspace); aerr == nil && st != nil {
 			for _, t := range builtin.NewArtifactTools(builtin.ArtifactDeps{
@@ -6519,6 +6551,10 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 				WSKey:   artifactWSKey(workspace),
 				Store:   st,
 				Session: func() string { return sid },
+				// 选区引用（§6.1 artifact_refs_get）：把会话引用表投影给工具。
+				// 不接这一条时工具恒返回空列表 —— 模型看不到用户刚选的元素，
+				// "选中→引用→编辑"这条链就断在最后一跳（此前 Refs 为 nil）。
+				Refs: artifactRefsProvider,
 			}) {
 				eng.RegisterTool(context.Background(), t)
 			}
@@ -6720,6 +6756,12 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		// 开关判定在注册函数内部：调用点只有这一处，摆在外面就成了两处各自解释同一个开关。
 		m.registerSurfaceTools(eng)
 	}
+	// 写守卫的**唯一装配点**（V2 §8.2 / M16）：闸的判定闭包本会话 sid，闸本身挂在
+	// 引擎 execute() 前，所以 direct / nested（CodeMode 脚本）/ 子 agent（共享本引擎）
+	// 三条写路径一处覆盖。撤销见 AgentEnd 与 delete_session 的收尾点。
+	//
+	// 未激活时 Check 直接放行（零成本，§8.2 生命周期表第 1 行），因此无条件装配。
+	eng.SetWriteGuard(m.engineWriteGuard(sid))
 	startupLog("A7.newSessionEngine", engStart)
 	// TEMP-STARTUP A7：newProvider
 	pvStart := time.Now()
@@ -7676,6 +7718,8 @@ func serve() error {
 	// 产物工具的版本库取用器（与产物 IPC 命令共用同一份按工作区缓存的实例，
 	// 见 artifactStoreProvider 注释）。必须在任何会话装配之前接上。
 	artifactStoreProvider = m.artifactStore
+	// 选区引用投影（§6.1 artifact_refs_get）：与引用表同一实例，只在读取时复制字段。
+	artifactRefsProvider = m.artifactSelectionRefs
 	// 会话文件维护清扫（后台）：把「已结束、不会再被写入」的会话文件里
 	// 攒下的 O(N²) 一次性收掉（实测子智能体 journal 13.4GB / 主会话 jsonl 6.8GB）。
 	//

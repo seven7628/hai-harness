@@ -63,6 +63,10 @@ type Engine struct {
 	// execute() 里，direct / nested / 子 agent 三条路径一处装配即全覆盖。
 	// nil = 不装闸（既有行为逐字节不变）。见 WithWriteGuard。
 	writeGuard func(ctx context.Context, name string, args json.RawMessage) (blocked bool, reason string)
+	// guardMu 保护 writeGuard 的读写：构造期 WithWriteGuard 之后还能用 SetWriteGuard
+	// 在运行期装配/撤销（闸的判定要闭包会话 id，构造期拿不到）。读在 execute 热路径上
+	// 但只加一次 RLock（每次工具调用一次，不是每个 token 一次），可忽略。
+	guardMu sync.RWMutex
 
 	// taskAlphabet/taskIDPrefix 工具任务 id 生成（tooltask-<8位随机>；事件/占位结果/
 	// 前端关联同源）。随机 id 与 subagent 侧 newTaskID 同设计（registry.go taskIDAlphabet）：
@@ -146,7 +150,31 @@ func WithMaxResponseSize(n int) Option {
 // fn 必须并发安全（并行工具批会在多个 goroutine 里同时调用它），且**不得回调引擎**。
 // 传 nil = 撤闸（行为与未装配逐字节相同）。
 func WithWriteGuard(fn func(ctx context.Context, name string, args json.RawMessage) (blocked bool, reason string)) Option {
-	return func(e *Engine) { e.writeGuard = fn }
+	return func(e *Engine) { e.SetWriteGuard(fn) }
+}
+
+// writeGuardFn 执行前闸的签名（引擎内部与 SetWriteGuard 共用的形参类型别名）。
+type writeGuardFn = func(ctx context.Context, name string, args json.RawMessage) (blocked bool, reason string)
+
+// SetWriteGuard 运行期装配/撤销执行前闸（WithWriteGuard 的运行期等价物）。
+//
+// 为什么需要它：闸的判定必须闭包**会话 id**（守卫是 per-session 状态），而引擎在
+// `newSessionEngineAt` 里构造 —— 那里没有 manager、也不该知道选区；session id 在
+// bridge 装配层才现成。两个入口同一份存储，语义完全一致（后写覆盖前写，nil = 撤闸）。
+//
+// 并发：任何时刻都可调用；已进入 execute 的调用不会被"半途换闸"打断（读一次快照）。
+func (e *Engine) SetWriteGuard(fn writeGuardFn) {
+	e.guardMu.Lock()
+	e.writeGuard = fn
+	e.guardMu.Unlock()
+}
+
+// currentWriteGuard 取当前闸的快照（无闸返回 nil）。
+func (e *Engine) currentWriteGuard() writeGuardFn {
+	e.guardMu.RLock()
+	fn := e.writeGuard
+	e.guardMu.RUnlock()
+	return fn
 }
 
 // WithSpillDir 设置「截断即落盘」的目录（"" = 关闭，行为与历史逐字节相同）。
@@ -1332,8 +1360,8 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 	//
 	// 覆盖范围：ExecuteOne（CodeMode 脚本的 tools.write_file(...) 与子 agent）最终也
 	// 走这里，因此一处装配即覆盖 direct + nested。
-	if e.writeGuard != nil {
-		if blocked, reason := e.writeGuard(ctx, call.Name, json.RawMessage(call.Arguments)); blocked {
+	if guard := e.currentWriteGuard(); guard != nil {
+		if blocked, reason := guard(ctx, call.Name, json.RawMessage(call.Arguments)); blocked {
 			return e.finish(ctx, handler, call, finishInput{result: reason, isErr: true})
 		}
 	}

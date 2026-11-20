@@ -1005,3 +1005,48 @@ func TestWriteGuardGateAbsentBehaviorUnchanged(t *testing.T) {
 		t.Fatalf("nil 钩子应照常执行（calls=%d）", got)
 	}
 }
+
+// TestSetWriteGuardWiresAfterConstruction 运行期装配闸（SetWriteGuard）。
+//
+// 为什么要单测这一条：守卫的判定必须闭包**会话 id**，而引擎在 agents/bridge 的装配
+// 函数里构造（拿不到 session），所以生产路径走的是构造**之后**的 SetWriteGuard。
+// 若只有 WithWriteGuard 的用例，生产唯一那条路一行都没被覆盖 —— 装配漏了也不会红。
+func TestSetWriteGuardWiresAfterConstruction(t *testing.T) {
+	tool := &mockTool{name: "write_file"}
+	e := NewToolEngine()
+	e.RegisterTool(context.Background(), tool)
+	// 未装配：逐字节保持既有行为（不装闸）。
+	if r := e.ExecuteOne(context.Background(),
+		core.ToolCall{Id: "c0", Name: "write_file", Arguments: `{"path":"any.html"}`},
+		ExecuteOpts{}); r.IsError {
+		t.Fatalf("未装闸时不该拒: %+v", r)
+	}
+	base := tool.calls.Load() // 上面那次已执行过，后面的断言只看增量
+
+	e.SetWriteGuard(func(_ context.Context, name string, _ json.RawMessage) (bool, string) {
+		if name == "write_file" {
+			return true, "选区任务只允许修改选中的文件"
+		}
+		return false, ""
+	})
+	r := e.ExecuteOne(context.Background(),
+		core.ToolCall{Id: "c1", Name: "write_file", Arguments: `{"path":"any.html"}`},
+		ExecuteOpts{})
+	if !r.IsError || !strings.Contains(r.Result, "选区任务只允许修改选中的文件") {
+		t.Fatalf("运行期装配的闸必须生效: %+v", r)
+	}
+	if got := tool.calls.Load(); got != base {
+		t.Fatalf("被拒的调用不得真正执行工具（calls=%d, base=%d）", got, base)
+	}
+
+	// 撤闸（nil）→ 恢复放行：撤销路径同样不能半生效。
+	e.SetWriteGuard(nil)
+	if r := e.ExecuteOne(context.Background(),
+		core.ToolCall{Id: "c2", Name: "write_file", Arguments: `{"path":"any.html"}`},
+		ExecuteOpts{}); r.IsError {
+		t.Fatalf("撤闸后应放行: %+v", r)
+	}
+	if got := tool.calls.Load(); got != base+1 {
+		t.Fatalf("撤闸后应真正执行一次（calls=%d, base=%d）", got, base)
+	}
+}

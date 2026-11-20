@@ -24,6 +24,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -42,6 +43,7 @@ import (
 
 	"github.com/seven7628/hai-harness/artifacts"
 	"github.com/seven7628/hai-harness/core"
+	"github.com/seven7628/hai-harness/tools/builtin"
 )
 
 const (
@@ -813,13 +815,17 @@ func (m *manager) artifactCmdSelection(c command) {
 		return
 	}
 	wsKey := ""
+	// 守卫 Activate 需要一个**绝对工作区根**做归一化基准（allowedPaths 的键是根相对
+	// posix，绝对路径入参也靠它归一化），所以这里把解析后的绝对路径留住。
+	wsAbs := ""
 	if raw := strings.TrimSpace(str(c.Payload, "workspace")); raw != "" {
 		abs, err := filepath.Abs(raw)
 		if err != nil {
 			m.respCode(c, false, "workspace 解析失败: "+err.Error(), codeArtifactBadRequest, nil)
 			return
 		}
-		wsKey = workspaceKey(filepath.Clean(abs))
+		wsAbs = filepath.Clean(abs)
+		wsKey = workspaceKey(wsAbs)
 	}
 	rawRefs, ok := c.Payload["refs"].([]any)
 	if !ok || len(rawRefs) == 0 {
@@ -875,13 +881,136 @@ func (m *manager) artifactCmdSelection(c command) {
 		m.respCode(c, false, "没有合法的选区引用", codeArtifactBadRequest, map[string]any{"warnings": warnings})
 		return
 	}
+	// 激活写守卫（§8.2 生命周期表第 2/3 行，**唯一 activator 就是这里**）：
+	// 选区一旦提交，本次任务的写入范围就收窄到选中版本的文件全集；bash 整体拒绝、
+	// run_python 必须声明 ⊆ 选区的 outputs。解除在 AgentEnd（见 main.go 的收尾点）。
+	//
+	// 失败不 trade off 选区本身：引用已经写进表里了（用户选中是事实），守卫激活失败
+	// 只降级为"没有写范围限制"，因此进 warnings 而不是把整条命令判失败。
+	if wsAbs != "" {
+		if err := m.activateSelectionGuard(sid, wsAbs); err != nil {
+			warnings = append(warnings, "写守卫未激活: "+err.Error())
+		}
+	}
 	m.resp(c, true, "", map[string]any{
 		"ok":         true,
 		"count":      len(m.selections.Pending(sid)),
 		"accepted":   accepted,
 		"session_id": sid,
 		"warnings":   warnings,
+		"guard":      m.writeGuard().Active(sid),
 	})
+}
+
+// artifactSelectionRefs 把会话 pending 的选区引用投影成产物工具的期望形状
+// （builtin.SelectionRef）。
+//
+// 为什么要有这一层投影而不是直接把 artifacts.SelectionRef 交给工具：builtin 不认识
+// artifacts 包（避免 tools/builtin ←→ artifacts 依赖环，见 ArtifactDeps 注释），它只要
+// §5.4 的字段形状。**唯一的事实源仍是 artifacts 包里的引用表**，这里只做字段搬运，
+// 不做任何过滤 —— "哪些该给模型看"由 Pending 定义（未发送的）。
+func (m *manager) artifactSelectionRefs(sid string) []builtin.SelectionRef {
+	refs := m.selections.Pending(sid)
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]builtin.SelectionRef, 0, len(refs))
+	for _, r := range refs {
+		var p struct {
+			Selector string `json:"selector"`
+			Text     string `json:"text"`
+		}
+		_ = json.Unmarshal(r.Payload, &p) // 坏 payload 不该让整份清单消失
+		out = append(out, builtin.SelectionRef{
+			RefID:      r.RefID,
+			ArtifactID: string(r.Artifact),
+			Version:    r.Version,
+			VersionID:  r.VersionID,
+			Kind:       r.Kind,
+			Selector:   p.Selector,
+			Text:       p.Text,
+			Label:      r.Label,
+			CreatedAt:  r.CreatedAt,
+		})
+	}
+	return out
+}
+
+// writeGuard 取（必要时创建）写守卫单例。
+//
+// 懒建而不是在 manager 构造里建：manager 有大量字面量构造（含测试），漏一处就是
+// 指针为 nil；nil Guard 的 Check 放行 —— 安全边界上"静默放行"最难发现，所以读侧
+// 一律经这个函数。
+func (m *manager) writeGuard() *artifacts.Guard {
+	m.guardMu.Lock()
+	defer m.guardMu.Unlock()
+	if m.guard == nil {
+		m.guard = artifacts.NewGuard()
+	}
+	return m.guard
+}
+
+// engineWriteGuard 把 sid 闭进守卫判定，交给 tools.Engine.SetWriteGuard。
+//
+// 引擎只装配一次、守卫按 sid 分表，所以闭包 sid 是唯一的"会话维度"来源；
+// 引擎侧不需要认识 session 概念（见 tools.WithWriteGuard 的约束）。
+func (m *manager) engineWriteGuard(sid string) func(context.Context, string, json.RawMessage) (bool, string) {
+	g := m.writeGuard()
+	return func(_ context.Context, name string, args json.RawMessage) (bool, string) {
+		return g.Check(sid, name, args)
+	}
+}
+
+// activateSelectionGuard 把该会话**当前 pending** 的全部选区引用并成写范围并激活。
+//
+// 语义按 §8.2 生命周期表：首次提交 = Activate（含 root）；同一 run 内追加 = Extend
+// （并集，root 沿用首次的值）。用 pending 而不是"本次 payload 的 refs"：用户可能分
+// 两次选（两次命令），而写入范围应覆盖他选过的全部 —— pending 正是"还没发送的全部"。
+//
+// allowedPaths 取每个引用**那一版**的 Files 全集（不是 latest）：守住的是"选中时
+// 看到的那份文件清单"，模型不该因为期间有新版本而获得额外写权限。
+func (m *manager) activateSelectionGuard(sid, wsRoot string) error {
+	refs := m.selections.Pending(sid)
+	if len(refs) == 0 {
+		return nil
+	}
+	st, err := m.artifactStore(wsRoot)
+	if err != nil || st == nil {
+		if err == nil {
+			err = errors.New("版本库不可用")
+		}
+		return err
+	}
+	allowed := make([]string, 0, len(refs)*4)
+	for _, ref := range refs {
+		version := ref.Version
+		if version <= 0 {
+			a, gerr := st.Get(ref.Artifact)
+			if gerr != nil {
+				continue
+			}
+			version = a.Latest
+		}
+		v, merr := st.ReadManifest(ref.Artifact, version)
+		if merr != nil {
+			continue
+		}
+		for rel := range v.Files {
+			allowed = append(allowed, rel)
+		}
+	}
+	if len(allowed) == 0 {
+		// 一条都取不到文件清单（版本被 GC / 引用指向已删产物）→ 不激活：
+		// 激活一个空集合等于"任何写都拒"，会把用户困在无法修改的状态里。
+		return errors.New("选区引用的版本文件清单为空（版本可能已被回收）")
+	}
+	g := m.writeGuard()
+	if g.Active(sid) {
+		g.Extend(sid, allowed)
+		return nil
+	}
+	g.Activate(sid, wsRoot, allowed)
+	return nil
 }
 
 // selectionRefFromPayload 把前端上报的一条 chip 转成 SelectionRef（字段校验在此收口）。
