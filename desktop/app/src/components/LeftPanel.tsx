@@ -4,7 +4,7 @@ import { useAppStore, titleKey, MAX_WORKSPACE_PINS, MAX_SESSION_PINS } from '../
 import ConfirmModal from './ConfirmModal'
 import WorkspaceFiles from './WorkspaceFiles'
 import HaiLogo from './HaiLogo'
-import { ChevronDown, Plus, FolderPlus, FolderIcon, FolderOpenIcon, SessionPlus, PinIcon, Sparkles, Gear, SessionIcon, PanelLeft, Clock, MoreIcon, PluginIcon } from './icons'
+import { ChevronDown, Plus, FolderPlus, FolderIcon, FolderOpenIcon, SessionPlus, PinIcon, Sparkles, Gear, SessionIcon, PanelLeft, Clock, MoreIcon, PluginIcon, LayersIcon } from './icons'
 // 虚拟 Project（插件）的判据/分组：与 store、插件分组渲染共用同一份纯函数
 // （virtual 标记 + 插件 home 路径特征），左栏不再各写一次 p.virtual。
 import { isVirtualProject, pluginProjectLabel, realProjects, splitPluginProjects } from '../lib/pluginProjects'
@@ -75,6 +75,7 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
     if (hubOpen) closeHub()
   }
   const openCron = useAppStore((s) => s.openCron)
+  const openArtifacts = useAppStore((s) => s.openArtifacts)
   const openSettings = useAppStore((s) => s.openSettings)
   const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace)
   const toggleWorkspacePin = useAppStore((s) => s.toggleWorkspacePin)
@@ -651,6 +652,9 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
           <div className="left-bottom">
             {/* Hub 入口只保留上方「智能体/群组」section；这里不再放第二个「智能体」按钮。
                 files 视图本身有「返回任务」（即回到工作区）入口。 */}
+            {/* 产物排在第一个（§27-16）：它比技能/定时任务更常被回看 —— 技能装上就不动，
+                产物每轮都变。图标用 LayersIcon：图标集里没有 Package/Box，层叠与「版本库」同义。 */}
+            <button className="nav-item" onClick={() => openArtifacts()}><LayersIcon size={15} /> {t('left.artifacts')}</button>
             <button className="nav-item" onClick={openSkills}><Sparkles /> {t('left.skills')}</button>
             <button className="nav-item" onClick={openCron}><Clock /> {t('left.cron')}</button>
             <button className="nav-item" onClick={openSettings}><Gear /> {t('left.settings')}</button>
@@ -724,6 +728,7 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
           </button>
           <div className="rail-spacer" />
           <div className="rail-bottom">
+            <button className="rbtn" data-tip={t('left.artifacts')} onClick={() => { toggleLeft(); openArtifacts() }} aria-label={t('left.artifacts')}><LayersIcon size={15} /></button>
             <button className="rbtn" data-tip={t('left.skills')} onClick={() => { toggleLeft(); openSkills() }} aria-label={t('left.skills')}><Sparkles /></button>
             <button className="rbtn" data-tip={t('left.cron')} onClick={() => { toggleLeft(); openCron() }} aria-label={t('left.cron')}><Clock /></button>
             <button className="rbtn" data-tip={t('left.settings')} onClick={openSettings} aria-label={t('left.settings')}><Gear /></button>
