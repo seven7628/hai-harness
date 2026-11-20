@@ -19,6 +19,7 @@ import { isMainWindowPermissionAllowed } from './permission-policy'
 import { isSensitiveFsPath } from './fs-guard'
 // Markdown 预览的本地图片：绝对路径 → data URL（README 里的 <img src="brand/x.svg">）
 import { readImageAsDataUrl } from './read-image'
+import { captureArtifactCover } from './artifact-cover'
 // 文件树写操作（重命名/移动/新建/复制副本）：守卫与实现同源，见 fs-ops.ts
 import { copyEntry, createDir, createFile, duplicateEntry, guardTrash, importEntry, moveEntry, renameEntry } from './fs-ops'
 // 输入框历史本地文件（~/.go-code/input-history.json；与 renderer 的 localStorage 镜像配合）
@@ -2165,6 +2166,24 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     // 默认只删版本库、不删源码（§27-21）；deleteFiles 只会由用户在确认弹窗里显式勾选。
     const r = await sendArtifactCommand('artifact_cmd_delete', { id, delete_files: req?.deleteFiles === true }, ARTIFACT_CMD_TIMEOUT_MS)
     return { ok: r.ok, ...(r.error ? { error: r.error } : {}), ...(r.code ? { code: r.code } : {}) }
+  })
+  // 封面**渲染**（§14.15.4）：离屏截图写盘。与 artifact:cover-data（**取**已有封面）分工不同，
+  // 两条通道刻意分开命名 —— 一个读一个写，混成一个名字迟早有人把写当成读来调。
+  //
+  // 路径闸（与 §6.7 的 ARTIFACT_STORE_READONLY 同一意图）：渲染结果只许落在
+  // `<ws>/.artifacts/**/cover.*`。缺了这道闸，渲染层的任意一条 IPC 就能往工作区任意位置写
+  // 二进制文件 —— 那是把「截图」变成「文件写入原语」。
+  ipcMain.handle('artifact:cover', async (e, req: { entryPath?: string; outPath?: string; width?: number; height?: number } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const entryPath = String(req?.entryPath ?? '')
+    const outPath = String(req?.outPath ?? '')
+    if (!entryPath || !outPath) return { ok: false, error: 'artifact_cover: entryPath / outPath 不能为空' }
+    if (!path.isAbsolute(entryPath) || !path.isAbsolute(outPath)) return { ok: false, error: 'artifact_cover: 必须是绝对路径' }
+    const normalized = outPath.replaceAll('\\', '/')
+    if (!normalized.includes('/.artifacts/') || !/\.(png|jpg|jpeg)$/i.test(normalized)) {
+      return { ok: false, error: 'artifact_cover: outPath 必须落在 <ws>/.artifacts/**/cover.(png|jpg)' }
+    }
+    return captureArtifactCover({ entryPath, outPath, ...(req?.width ? { width: req.width } : {}), ...(req?.height ? { height: req.height } : {}) })
   })
   // —— 右栏终端（PTY，docs/TERMINAL_DESIGN.md §5.1 / docs/TERMINAL_BRIDGE_SPEC.md §1.3）——
   //

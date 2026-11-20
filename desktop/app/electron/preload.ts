@@ -359,6 +359,10 @@ const api = {
     ipcRenderer.invoke('artifact:rename', req) as Promise<ArtifactWriteReplyWire>,
   artifactDelete: (req: { id: string; deleteFiles?: boolean }) =>
     ipcRenderer.invoke('artifact:delete', req) as Promise<ArtifactWriteReplyWire>,
+  // 封面**渲染**（离屏截图）：outPath 由渲染层给（`<ws>/.artifacts/<id>/v<N>/cover.png`），
+  // 主进程只做路径闸 + 写盘 —— 产物 id/版本号的唯一事实源在 bridge 侧。
+  artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) =>
+    ipcRenderer.invoke('artifact:cover', req) as Promise<{ ok: boolean; path?: string; bytes?: number; width?: number; height?: number; mime?: string; error?: string }>,
   // 右栏终端（PTY）控制面（docs/TERMINAL_DESIGN.md §5.1）：三条都**主进程直发** bridge 命令
   // 并把 command_response 的 data 带回来（渲染层 command 通道只结算 ok/error，拿不到
   // pty_id / url / ticket）。WS 数据面不过 IPC —— 渲染层拿 url 自己开 WebSocket。
@@ -475,6 +479,7 @@ export interface HostApi {
   artifactCover: (req: { id: string; version?: number }) => Promise<ArtifactCoverReplyWire>
   artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReplyWire>
   artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReplyWire>
+  artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) => Promise<{ ok: boolean; path?: string; bytes?: number; width?: number; height?: number; mime?: string; error?: string }>
   applyTheme: (theme: string) => Promise<{ ok: boolean }>
   embedShow: (p: { url?: string; rect?: { x: number; y: number; width: number; height: number } }) => Promise<{ ok: boolean; error?: string; state?: unknown }>
   embedResize: (rect: { x: number; y: number; width: number; height: number }) => Promise<{ ok: boolean }>
