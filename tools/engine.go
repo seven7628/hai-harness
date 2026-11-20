@@ -56,6 +56,14 @@ type Engine struct {
 	maxImageBytes int // 单张图片 data URL 上限（默认 3MB ≈ 2.2MB 原始字节，视觉模型足够）
 	maxImages     int // 单次工具结果图片数量上限（默认 4）
 
+	// writeGuard 执行前闸（V2 §8.2 / M16）：在被拒绝前每一次工具调用都会经过它。
+	//
+	// 为什么在这里而不是 PreToolUse：PreToolUse 在 agents 层，且**不覆盖嵌套调用**
+	//（tools/nested.go 登记、tools/nested_test.go 的负向用例钉死）。守卫挂在这条
+	// execute() 里，direct / nested / 子 agent 三条路径一处装配即全覆盖。
+	// nil = 不装闸（既有行为逐字节不变）。见 WithWriteGuard。
+	writeGuard func(ctx context.Context, name string, args json.RawMessage) (blocked bool, reason string)
+
 	// taskAlphabet/taskIDPrefix 工具任务 id 生成（tooltask-<8位随机>；事件/占位结果/
 	// 前端关联同源）。随机 id 与 subagent 侧 newTaskID 同设计（registry.go taskIDAlphabet）：
 	// Engine 随 loop 重建（重启/切模型/切 persona）而重新实例化，递增序列会跨代归零 →
@@ -124,6 +132,21 @@ func (e *Engine) SetMaxParallel(n int) {
 // WithMaxResponseSize 设置工具响应的最大截断长度（默认 20000，0 表示不截断）。
 func WithMaxResponseSize(n int) Option {
 	return func(e *Engine) { e.maxResponse = n }
+}
+
+// WithWriteGuard 装配「执行前写闸」（V2 §8.2 / M16）。
+//
+// fn 在每次工具执行前被调用（direct 与嵌套路径**都**经过它）；blocked=true 时
+// 工具不执行，reason 作为 tool_result 正文回给模型（模型据此改路径或结束选区任务）。
+//
+// 为什么是引擎 Option 而不是 PreToolUse 链：PreToolUse 只存在于 agents 层且不覆盖
+// 嵌套调用（tools/nested.go:232-238 登记，tools/nested_test.go 负向用例钉死）——
+// 挂在那里会让 CodeMode 脚本与子 agent 的写调用全部绕过守卫。
+//
+// fn 必须并发安全（并行工具批会在多个 goroutine 里同时调用它），且**不得回调引擎**。
+// 传 nil = 撤闸（行为与未装配逐字节相同）。
+func WithWriteGuard(fn func(ctx context.Context, name string, args json.RawMessage) (blocked bool, reason string)) Option {
+	return func(e *Engine) { e.writeGuard = fn }
 }
 
 // WithSpillDir 设置「截断即落盘」的目录（"" = 关闭，行为与历史逐字节相同）。
@@ -1295,6 +1318,24 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 			msg += "; arguments is not valid JSON (auto-repair failed)"
 		}
 		return e.finish(ctx, handler, call, finishInput{result: msg, isErr: true})
+	}
+
+	// 写守卫（V2 §8.2 / M16）：Exposure 守卫（GetTool）之后、真正调工具之前。
+	//
+	// 位置的三条理由：
+	//  1. 在 GetTool 之后 —— 守卫拿到的是**解析过的**工具名（别名 Write→write_file
+	//     已归位），且未注册工具仍走它一贯的 "not registered" 结果，不被守卫话术盖掉；
+	//  2. 在 ValidParams 之后 —— 参数已做过语法修复，守卫读到的是实际要执行的 args；
+	//  3. 在 BeforeCall / callTool 之前 —— 被拒的调用**不产生任何副作用**（不写盘、
+	//     不起进程），但不能跳过 ToolStart/ToolResponse（finish 会发），否则 UI 上
+	//     这次调用凭空消失，模型也看不到拒绝原因。
+	//
+	// 覆盖范围：ExecuteOne（CodeMode 脚本的 tools.write_file(...) 与子 agent）最终也
+	// 走这里，因此一处装配即覆盖 direct + nested。
+	if e.writeGuard != nil {
+		if blocked, reason := e.writeGuard(ctx, call.Name, json.RawMessage(call.Arguments)); blocked {
+			return e.finish(ctx, handler, call, finishInput{result: reason, isErr: true})
+		}
 	}
 
 	// 嵌套记录槽：本次调用**自己**那一个 recorder（已有则沿用外层 —— 嵌套调用经

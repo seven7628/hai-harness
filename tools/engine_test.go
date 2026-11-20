@@ -900,3 +900,108 @@ func TestParseToolErrorCompactDefaults(t *testing.T) {
 		t.Fatalf("explicit retrySame = %+v", same)
 	}
 }
+
+// —— 写守卫的执行前闸（V2 §8.2 / M16，§20.3「守卫（direct）/（嵌套）」） ——
+//
+// 这三条用例钉的是**位置**，不是"有没有调用 fn"：
+//   - direct：模型直呼 write_file → 越界被拒、工具一次都没执行；
+//   - nested：CodeMode 脚本里的 tools.write_file(...) → 同样被拒（这正是不能用
+//     PreToolUse 的理由，见 tools/nested_test.go 的负向用例）；
+//   - 无钩子：行为与未装配逐字节相同（既有 500+ 用例依赖这条）。
+
+func TestWriteGuardGateBlocksDirect(t *testing.T) {
+	tool := &mockTool{name: "write_file"}
+	e := NewToolEngine(WithWriteGuard(func(_ context.Context, name string, args json.RawMessage) (bool, string) {
+		if name != "write_file" {
+			return false, ""
+		}
+		if strings.Contains(string(args), `"outside.html"`) {
+			return true, "选区任务只允许修改选中的文件"
+		}
+		return false, ""
+	}))
+	e.RegisterTool(context.Background(), tool)
+
+	r := e.ExecuteOne(context.Background(),
+		core.ToolCall{Id: "c1", Name: "write_file", Arguments: `{"path":"outside.html","content":"x"}`},
+		ExecuteOpts{})
+	if !r.IsError {
+		t.Fatalf("越界写入必须被拒，得到 %+v", r)
+	}
+	if !strings.Contains(r.Result, "选区任务只允许修改选中的文件") {
+		t.Fatalf("reason 必须作为 tool_result 正文回给模型: %q", r.Result)
+	}
+	if got := tool.calls.Load(); got != 0 {
+		t.Fatalf("被拒的调用不得真正执行工具（calls=%d）", got)
+	}
+
+	// 选区内 → 放行。
+	r = e.ExecuteOne(context.Background(),
+		core.ToolCall{Id: "c2", Name: "write_file", Arguments: `{"path":"artifacts/a/index.html","content":"x"}`},
+		ExecuteOpts{})
+	if r.IsError {
+		t.Fatalf("选区内写入应放行: %+v", r)
+	}
+	if got := tool.calls.Load(); got != 1 {
+		t.Fatalf("放行的调用应真正执行一次（calls=%d）", got)
+	}
+}
+
+func TestWriteGuardGateBlocksNested(t *testing.T) {
+	tool := &mockTool{name: "write_file"}
+	var seen []string
+	var mu sync.Mutex
+	e := NewToolEngine(WithWriteGuard(func(_ context.Context, name string, args json.RawMessage) (bool, string) {
+		mu.Lock()
+		seen = append(seen, name)
+		mu.Unlock()
+		return true, "选区任务只允许修改选中的文件；需要写别的文件请先结束选区任务"
+	}))
+	e.RegisterTool(context.Background(), tool)
+
+	// Depth>0 = 由编排脚本发起（codemode 的 tools.write_file(...)）。
+	r := e.ExecuteOne(context.Background(),
+		core.ToolCall{Id: "n1", Name: "write_file", Arguments: `{"path":"src/main.go","content":"x"}`},
+		ExecuteOpts{ParentCallId: "p1", Depth: 1})
+	if !r.IsError {
+		t.Fatalf("嵌套路径的越界写入同样必须被拒（守卫不是 PreToolUse）: %+v", r)
+	}
+	if !strings.Contains(r.Result, "先结束选区任务") {
+		t.Fatalf("嵌套路径的 reason 应说明先结束选区任务: %q", r.Result)
+	}
+	if got := tool.calls.Load(); got != 0 {
+		t.Fatalf("嵌套路径被拒时工具不得执行（calls=%d）", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 1 || seen[0] != "write_file" {
+		t.Fatalf("嵌套路径必须经过守卫钩子: %v", seen)
+	}
+}
+
+func TestWriteGuardGateAbsentBehaviorUnchanged(t *testing.T) {
+	tool := &mockTool{name: "write_file"}
+	e := NewToolEngine() // 不装钩子
+	e.RegisterTool(context.Background(), tool)
+	r := e.ExecuteOne(context.Background(),
+		core.ToolCall{Id: "c1", Name: "write_file", Arguments: `{"path":"anywhere.html","content":"x"}`},
+		ExecuteOpts{})
+	if r.IsError {
+		t.Fatalf("未装配守卫时不得拦截: %+v", r)
+	}
+	if got := tool.calls.Load(); got != 1 {
+		t.Fatalf("未装配守卫时应照常执行（calls=%d）", got)
+	}
+	// 显式传 nil 等价于不装（撤闸路径）。
+	tool2 := &mockTool{name: "write_file"}
+	e2 := NewToolEngine(WithWriteGuard(nil))
+	e2.RegisterTool(context.Background(), tool2)
+	if r := e2.ExecuteOne(context.Background(),
+		core.ToolCall{Id: "c2", Name: "write_file", Arguments: `{"path":"x.html","content":"x"}`},
+		ExecuteOpts{}); r.IsError {
+		t.Fatalf("nil 钩子不得拦截: %+v", r)
+	}
+	if got := tool2.calls.Load(); got != 1 {
+		t.Fatalf("nil 钩子应照常执行（calls=%d）", got)
+	}
+}
