@@ -55,6 +55,7 @@ import (
 	"github.com/seven7628/hai-harness/agenthub"
 	"github.com/seven7628/hai-harness/agents"
 	"github.com/seven7628/hai-harness/agents/prompt"
+	"github.com/seven7628/hai-harness/artifacts"
 	"github.com/seven7628/hai-harness/computer"
 	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/cron"
@@ -1586,16 +1587,23 @@ type manager struct {
 	hubUnpricedWarned map[agenthub.AgentID]bool
 	// hubSessionLocks 每个智能体一把装配锁（见 lockHubAgent）。
 	hubSessionLocks map[string]*sync.Mutex
-	provCfg         *providerConfig  // 全局 provider 配置（热切换；set_provider 更新）
-	memPrefs        *memoryPrefStore // Project Memory 用户开关（设置面板；下一个会话生效）
-	out             *out
-	metrics         *FileMetricsStore // 全局指标（跨 workspace，~/.go-code/metrics.jsonl）
-	seq             atomic.Int64      // 会话 id 序号。atomic：cronTick 与 dreamTick 两个 goroutine 都会调 genID
-	embed           embedBridge       // M2：嵌入式浏览器 CDP 转发器（跨工作区共享单个内嵌视图）
-	cron            *cron.Store       // 全局定时任务库（跨会话；~/.go-code/cron.json + 运行账本）
-	cronCtx         context.Context
-	cronCancel      context.CancelFunc
-	oauthWaiter     oauthPromptWaiter // OAuth 登录 manual 输入等待表（oauth_prompt_answer 命令回填）
+	// —— 产物版本库（V2 A4/A6，见 artifact_commands.go） ——
+	//
+	// artifactStores 每个工作区一个版本库实例（key = 工作区绝对路径），懒开。
+	// 权限/收尾：**不在会话/工作区关闭时 Close**（见 artifactStore 的注释），
+	// 进程退出时随进程结束 —— journal 是追加日志，硬停也可靠启动回放恢复。
+	artifactMu     sync.Mutex
+	artifactStores map[string]*artifacts.Store
+	provCfg        *providerConfig  // 全局 provider 配置（热切换；set_provider 更新）
+	memPrefs       *memoryPrefStore // Project Memory 用户开关（设置面板；下一个会话生效）
+	out            *out
+	metrics        *FileMetricsStore // 全局指标（跨 workspace，~/.go-code/metrics.jsonl）
+	seq            atomic.Int64      // 会话 id 序号。atomic：cronTick 与 dreamTick 两个 goroutine 都会调 genID
+	embed          embedBridge       // M2：嵌入式浏览器 CDP 转发器（跨工作区共享单个内嵌视图）
+	cron           *cron.Store       // 全局定时任务库（跨会话；~/.go-code/cron.json + 运行账本）
+	cronCtx        context.Context
+	cronCancel     context.CancelFunc
+	oauthWaiter    oauthPromptWaiter // OAuth 登录 manual 输入等待表（oauth_prompt_answer 命令回填）
 	// imPlugin IM 集成插件 —— **连接面进程级共享 + 归属面（agent/group/workspace）隔离**。
 	//
 	// 两层要分清（BR-21 修法，与 hookTrust 同一口径）：
@@ -2732,6 +2740,11 @@ func (m *manager) dispatch(c command) {
 	}
 	// Hub 命令分派集中在新文件里（命令面会持续变长，不往这个 switch 里再塞 20 个 case）。
 	if m.dispatchHub(c) {
+		return
+	}
+	// 产物管理命令（artifact_cmd_*，V2 §6.6）。与 hub 同构：自带 workspace 解析，
+	// 不该被下面"workspace 为空就报错"的分支按另一种口径拦掉。
+	if m.dispatchArtifactCommands(c) {
 		return
 	}
 	// TEMP-STARTUP A9：命令耗时（仅启动相关命令，避免全量噪音）

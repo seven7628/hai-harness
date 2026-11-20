@@ -231,6 +231,19 @@ const (
 	CmdPluginEnable    Command = "plugin_enable"
 	CmdPluginDisable   Command = "plugin_disable"
 
+	// —— 产物管理（V2 §6.6） ——
+	// 前缀 artifact_cmd_ 与 Agent 工具名（artifact_publish 等）**刻意分开**：PDF 那套
+	// "同名不同义"是长期的归因陷阱（日志/trace 里分不清是模型调的还是用户点的）。
+	//
+	// 只登记 5 条：管理页真正需要的读写。preview / cover / selection / export 各有
+	// 自己的前置能力（签名 URL、截图队列、选区注入、导出矩阵），没有实现就不注册 ——
+	// 注册一条返回"未实现"的命令，只会让前端以为功能在。
+	CmdArtifactList    Command = "artifact_cmd_list"
+	CmdArtifactGet     Command = "artifact_cmd_get"
+	CmdArtifactRename  Command = "artifact_cmd_rename"
+	CmdArtifactDelete  Command = "artifact_cmd_delete"
+	CmdArtifactPublish Command = "artifact_cmd_publish"
+
 	// —— Git ——
 	CmdGitSnapshot   Command = "git_snapshot"
 	CmdGitFileDiff   Command = "git_file_diff"
