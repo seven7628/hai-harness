@@ -291,7 +291,88 @@ func (f *FileTools) resolveFor(ctx context.Context, raw string, op PathOp) (stri
 	if err := denyHarnessConfigPath(p, op); err != nil {
 		return "", err
 	}
+	// 版本库闸（M18）：<root>/.artifacts/ 对**读写都**拒绝。
+	//
+	// 为什么读也拒绝：blobs/<hash> 是二进制、manifest.json 是我们自己的私有格式，
+	// 模型读它们只能培养出"自己解析宿主私有格式"的耦合；需要的信息一律由
+	// artifact_* 工具以结构化形式给出（§12.2 M18 的决策）。
+	//
+	// 放在 resolveFor（而不是 evaluate 两个分支各写一次）是刻意的：读/写两条路
+	// 唯一的区别就是 op，判定必须共用同一份实现 —— 与 denyHarnessConfigPath 同因。
+	if err := denyArtifactStorePath(f.root, p, op); err != nil {
+		return "", err
+	}
 	return p, nil
+}
+
+// ArtifactStoreReadOnlyCode 版本库写闸的稳定错误码（§6.7 唯一索引里的一行）。
+//
+// 为什么要有常量而不是让调用方 `strings.Contains(err, "ARTIFACT_STORE_READONLY")`：
+// 界面/日志/测试只该按 code 分支，不该解析文案。
+const ArtifactStoreReadOnlyCode = "ARTIFACT_STORE_READONLY"
+
+// ArtifactStoreReadOnlyError 目标落在 `<ws>/.artifacts/` 时的错误。
+//
+// 独立类型（而不是 fmt.Errorf 一个字符串）是为了让上层能 errors.As 出"这是版本库闸"
+// —— 它和"越界""受保护配置目录"是三种不同的用户可见语义（403 各有各的说法）。
+// Error() 以 ARTIFACT_STORE_READONLY 开头，沿用本仓库"错误码打头"的既有约定。
+type ArtifactStoreReadOnlyError struct {
+	Path string
+	Op   PathOp
+}
+
+func (e *ArtifactStoreReadOnlyError) Error() string {
+	action := "read"
+	if e.Op == PathWrite {
+		action = "modify"
+	}
+	return fmt.Sprintf("ARTIFACT_STORE_READONLY: refusing to %s %q: the artifact version store (.artifacts/) "+
+		"is managed by the harness and cannot be read or written directly — use the artifact_* tools "+
+		"(artifact_publish / artifact_versions_get / artifact_source_get) instead", action, e.Path)
+}
+
+// Code 供上层直接取错误码（空实现会让调用方重新 parse 文案）。
+func (e *ArtifactStoreReadOnlyError) Code() string { return ArtifactStoreReadOnlyCode }
+
+// Is 让 errors.Is(err, ErrArtifactStoreReadOnly) 成立，调用方不必 errors.As 也能判类。
+func (e *ArtifactStoreReadOnlyError) Is(target error) bool { return target == ErrArtifactStoreReadOnly }
+
+// ErrArtifactStoreReadOnly 版本库闸的哨兵（errors.Is 判类用）。
+var ErrArtifactStoreReadOnly = errors.New("ARTIFACT_STORE_READONLY")
+
+// denyArtifactStorePath 判定「目标是否落在工作区的版本库 <root>/.artifacts/ 内」。
+//
+// 为什么独立于 denyHarnessConfigPath：那一条保护的是 **home 下**的 ~/.go-code（宿主
+// 自身配置/密钥），本条保护的是**工作区内**的 `.artifacts/`。两者的放行子树、错误码、
+// 文案全不同，混在一个函数里迟早有一档被另一档的放行名单覆盖。
+//
+// 两个判据都要用（只做词法会被软链接桥绕过）：
+//   - 词法：Clean 后的绝对路径是否在 store 下（挡住 ../ 与拼写形态）；
+//   - 真实路径：对最深的已存在祖先 EvalSymlinks 后再判（挡住 `ln -s .artifacts x`）。
+//
+// root 与目标本身可能都在软链接世界里（macOS 上 /tmp → /private/tmp），所以两侧
+// 都要按"原样 + 真实"各算一份 store 根。
+func denyArtifactStorePath(root, abs string, op PathOp) error {
+	if root == "" || abs == "" {
+		return nil
+	}
+	cleanRoot := filepath.Clean(root)
+	candidates := []string{filepath.Join(cleanRoot, ".artifacts")}
+	if realRoot := resolveRealTarget(cleanRoot); realRoot != cleanRoot {
+		candidates = append(candidates, filepath.Join(realRoot, ".artifacts"))
+	}
+	targets := []string{filepath.Clean(abs)}
+	if real := resolveRealTarget(abs); real != targets[0] {
+		targets = append(targets, real)
+	}
+	for _, store := range candidates {
+		for _, t := range targets {
+			if t == store || strings.HasPrefix(t, store+string(filepath.Separator)) {
+				return &ArtifactStoreReadOnlyError{Path: abs, Op: op}
+			}
+		}
+	}
+	return nil
 }
 
 // WorkdirState 暴露本工具集使用的会话级 cwd 状态（tools.WorkdirAware）。
