@@ -606,6 +606,8 @@ export interface ArtifactGetReply {
   artifact?: ArtifactListItem
   versions?: ArtifactVersionItem[]
   files?: { path: string; size: number }[]
+  /** design 版本里的画板（D3-A Slice 1；非 design 为空数组）。 */
+  boards?: ArtifactBoard[]
   verify?: ArtifactVerify
   /**
    * 自检采集（§15）：这一版预览页跑出来的运行时报错（内存，进程重启即清）。
@@ -663,12 +665,25 @@ export interface ArtifactPreviewReply {
 }
 
 /**
+ * 一块设计画板（D3-A Slice 1）。entry 是**工作区相对**路径（如
+ * `artifacts/landing/boards/home.html`），不是产物内相对路径；前端拼预览 URL 时
+ * 交给 artifactPreview 的 entry 参数（bridge 两种写法都认）。
+ */
+export interface ArtifactBoard {
+  id: string
+  title?: string
+  order?: number
+  entry: string
+  size?: { w: number; h: number }
+}
+
+/**
  * 设计模式能力（§3.3，唯一实现在 artifacts/design.go）。
  *
  * mode 是**能力**不是偏好：'none' 时 inspector 整块不可用（PDF/图片/SVG/设计画布等），
- * 'reference' 表示只能当引用读（部分 HTML），'full' 才允许选元素改样式。
- * reason 是常量（HTML_OK / INSPECTOR_BLOCKED / ...），文案在 i18n 表里按它查 —— 别把
- * 服务端文案搬进 UI，同一个判定要能用三种语言说清楚。
+ * 'reference' 表示只能当引用读（部分 HTML / 非画板入口），'full' 才允许选元素改样式。
+ * reason 是常量（HTML_OK / DESIGN_OK / DESIGN_PARTIAL / ...），文案在 i18n 表里按它查
+ * —— 别把服务端文案搬进 UI，同一个判定要能用三种语言说清楚。
  */
 export interface ArtifactDesignInfo {
   mode: 'full' | 'reference' | 'none'
@@ -678,6 +693,12 @@ export interface ArtifactDesignInfo {
   type: string
   partial: boolean
   max_elements: number
+  /** 画布（多板同屏 + 平移缩放）是否可用；Slice 1 恒 false。 */
+  canvas?: boolean
+  /** 当前入口对应的 boardId（入口不是画板时为空）。 */
+  board?: string
+  /** 这一版里的画板（按 Order/ID 排序；非 design 为空）。 */
+  boards?: ArtifactBoard[]
 }
 
 /**
