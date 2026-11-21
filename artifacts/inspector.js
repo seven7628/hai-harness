@@ -584,6 +584,113 @@
     return t ? tag + ' · ' + t : tag;
   }
 
+  // 面包屑：从根到当前元素的一条短路径（最多 4 层 + …）。用标签/ID/首个 class，
+  // 不放文本 —— 胶囊还要显示"已选 N 个"，再塞整段文本会把它撑成一条横幅。
+  function crumbOf(el) {
+    var tag = (el.tagName || '').toLowerCase();
+    if (el.id) {
+      return tag + '#' + el.id;
+    }
+    var cls = el.classList && el.classList.length ? el.classList[0] : '';
+    return cls ? tag + '.' + cls : tag;
+  }
+
+  function breadcrumbChain(el) {
+    var chain = [];
+    var cur = el;
+    var n = 0;
+    while (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement && n < 4) {
+      chain.unshift(cur);
+      cur = cur.parentElement;
+      n++;
+    }
+    if (cur && cur.nodeType === 1 && cur !== document.body && cur !== document.documentElement) {
+      chain.unshift(null); // 被截断的祖先用 … 表示
+    }
+    return chain;
+  }
+
+  function breadcrumbOf(el) {
+    var chain = breadcrumbChain(el);
+    var parts = [];
+    for (var i = 0; i < chain.length; i++) {
+      parts.push(chain[i] ? crumbOf(chain[i]) : '…');
+    }
+    return parts.join(' › ');
+  }
+
+  // 左上角面包屑（§5.3）：每一段可点，点祖先 = 选中它。放在 Shadow DOM 里，
+  // 不污染页面；宿主 pointer-events:none，只有这条自己开 auto。
+  function crumbEl() {
+    var ov = ensureOverlay();
+    var root = ov.root || ov.host;
+    var el = root.querySelector ? root.querySelector('#hai-design-crumb') : null;
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'hai-design-crumb';
+      el.style.cssText = 'position:fixed;left:12px;top:12px;max-width:calc(100vw - 24px);' +
+        'background:rgba(17,17,17,.92);color:#fff;font:11px/1.6 system-ui,-apple-system,sans-serif;' +
+        'padding:4px 8px;border-radius:6px;z-index:2147483646;pointer-events:auto;' +
+        'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:none';
+      root.appendChild(el);
+    }
+    return el;
+  }
+
+  function hideCrumb() {
+    if (!overlay) {
+      return;
+    }
+    var root = overlay.root || overlay.host;
+    var el = root.querySelector ? root.querySelector('#hai-design-crumb') : null;
+    if (el) {
+      el.style.display = 'none';
+    }
+  }
+
+  function renderCrumb() {
+    if (!state.design || state.selected.length !== 1 || state.selectedKind !== 'element') {
+      hideCrumb();
+      return;
+    }
+    var el = crumbEl();
+    el.textContent = '';
+    var chain = breadcrumbChain(state.selected[0]);
+    for (var i = 0; i < chain.length; i++) {
+      if (i > 0) {
+        var sep = document.createElement('span');
+        sep.textContent = ' › ';
+        sep.style.cssText = 'color:#8b949e';
+        el.appendChild(sep);
+      }
+      if (!chain[i]) {
+        var more = document.createElement('span');
+        more.textContent = '…';
+        more.style.cssText = 'color:#8b949e';
+        el.appendChild(more);
+        continue;
+      }
+      var seg = document.createElement('span');
+      var isLast = i === chain.length - 1;
+      seg.setAttribute('data-crumb', String(i));
+      seg.textContent = crumbOf(chain[i]);
+      seg.style.cssText = isLast
+        ? 'color:#fff;font-weight:600'
+        : 'color:#9ecbff;cursor:pointer;text-decoration:underline dotted';
+      if (!isLast) {
+        seg.addEventListener('click', (function (target) {
+          return function (ev) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            selectElement(target, 'breadcrumb');
+          };
+        })(chain[i]));
+      }
+      el.appendChild(seg);
+    }
+    el.style.display = 'block';
+  }
+
   // showPill 每次都重写文案：胶囊是"当前选区"的回显，不是一条只播报一次的通知。
   function showPill() {
     if (!state.design) {
@@ -593,14 +700,16 @@
     if (state.selected.length) {
       var label = selectionLabel();
       el.textContent = '设计模式 · 已选 ' + state.selected.length + ' 个' +
-        (label ? '（' + label + '）' : '') + ' · Esc 清空';
+        (label ? '（' + label + '）' : '') + ' · ↑↓ 层级 · Esc 清空';
     } else {
       el.textContent = '设计模式 · 点击选择元素 · Esc 退出';
     }
     el.style.display = 'block';
+    renderCrumb();
   }
 
   function hidePill() {
+    hideCrumb();
     if (!overlay) {
       return;
     }
@@ -674,6 +783,49 @@
     }
     reportSelection('element', [elementRef(el, el)], { count: 1, bySelector: String(sel) });
     return true;
+  }
+
+  // selectBySelectors 一次点亮多条（rebase 恢复多选）：逐条 selectBySelector 会把
+  // 前一条的高亮覆盖掉，最后只剩一个元素亮着 —— 用户看到 chip 有 3 个、页面只亮 1 个。
+  // 返回与 list 等长的命中数组，宿主据此标出"这一版里确实没有"的 chip。
+  function selectBySelectors(list, silent) {
+    var els = [];
+    var hits = [];
+    var arr = list && list.length ? list : [];
+    for (var i = 0; i < arr.length; i++) {
+      var el = null;
+      try {
+        el = document.querySelector(String(arr[i] || ''));
+      } catch (e) {
+        el = null;
+      }
+      if (!el || el === overlayHost()) {
+        hits.push(false);
+        continue;
+      }
+      hits.push(true);
+      if (els.indexOf(el) === -1) {
+        els.push(el);
+      }
+    }
+    state.selected = els;
+    state.selectedKind = els.length > 1 ? 'elements' : (els.length ? 'element' : '');
+    if (els.length) {
+      drawSelection();
+      showPill();
+      if (!silent) {
+        var refs = [];
+        for (var j = 0; j < els.length; j++) {
+          refs.push(elementRef(els[j], els[j]));
+        }
+        reportSelection(els.length > 1 ? 'elements' : 'element', refs, { count: refs.length, bySelector: true });
+      }
+    } else {
+      clearMarks();
+      hideCrumb();
+      showPill();
+    }
+    return hits;
   }
 
   function reportSelection(kind, refs, extra) {
@@ -765,6 +917,11 @@
 
   function onMouseDown(ev) {
     if (!state.enabled || ev.button !== 0) {
+      return;
+    }
+    // 覆盖层自己的控件（面包屑）：不要 preventDefault，否则段上的 click 可能收不到。
+    if (overlay && overlay.host &&
+        ((ev.composedPath && ev.composedPath().indexOf(overlay.host) >= 0) || ev.target === overlay.host)) {
       return;
     }
     var range = currentRange();
@@ -879,8 +1036,65 @@
     handleClick(el, p.shift || ev.shiftKey, p.alt || ev.altKey);
   }
 
+  // ↑/↓ 在当前选区的层级里移动（设计模式）：↑ 父级、↓ 第一个可见子元素。
+  // 只处理"单选一个元素"——多选/文本/框选没有唯一的层级路径，硬猜只会让用户
+  // 看到高亮跳到别处。命中后走与单击同一条 reportSelection，chip 才能同步。
+  function navParent(el) {
+    var cur = el.parentElement;
+    while (cur && cur.nodeType === 1) {
+      if (cur === document.body || cur === document.documentElement || cur === overlayHost()) {
+        return null;
+      }
+      if (visible(cur)) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function navChild(el) {
+    var kids = el.children || [];
+    for (var i = 0; i < kids.length; i++) {
+      if (visible(kids[i])) {
+        return kids[i];
+      }
+    }
+    return null;
+  }
+
+  function selectElement(el, via) {
+    if (!el || el === overlayHost()) {
+      return;
+    }
+    state.selected = [el];
+    state.selectedKind = 'element';
+    drawSelection();
+    reportSelection('element', [elementRef(el, el)], { count: 1, via: via || 'select' });
+  }
+
+  function moveSelection(dir) {
+    if (!state.design || state.selected.length !== 1 || state.selectedKind !== 'element') {
+      return false;
+    }
+    var cur = state.selected[0];
+    var next = dir === 'up' ? navParent(cur) : navChild(cur);
+    if (!next) {
+      return false;
+    }
+    selectElement(next, 'arrow');
+    return true;
+  }
+
   function onKeyDown(ev) {
     if (!state.enabled) {
+      return;
+    }
+    if (state.design && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
+      if (moveSelection(ev.key === 'ArrowUp' ? 'up' : 'down')) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
       return;
     }
     if (ev.key === 'Escape') {
@@ -914,6 +1128,12 @@
   // 引用模式下点链接不该跳走：捕获阶段吞掉 click（mousedown 已经把意图拿走了）。
   function onClick(ev) {
     if (!state.enabled) {
+      return;
+    }
+    // 覆盖层自己的点击（面包屑祖先段）不能被当成"点页面"吞掉：事件从 closed
+    // shadow root 重定向到 host，先放行，段上的 click 处理器才能跑。
+    if (overlay && overlay.host &&
+        ((ev.composedPath && ev.composedPath().indexOf(overlay.host) >= 0) || ev.target === overlay.host)) {
       return;
     }
     ev.preventDefault();
@@ -1160,6 +1380,7 @@
   function clearSelection() {
     state.selected = [];
     state.selectedKind = '';
+    hideCrumb();
     clearMarks();
     // 清空也是一次"选区变化"（kind:'none' + 空 refs），不另造一个只在页面侧存在的
     // 消息类型：宿主/前端只需要认识 selection_changed 一条。
@@ -1259,7 +1480,39 @@
     isDesign: function () {
       return state.design;
     },
+    // 测试/宿主可读的当前面包屑（只读；不参与状态机）。
+    breadcrumb: function () {
+      return state.selected.length ? breadcrumbOf(state.selected[0]) : '';
+    },
+    // 当前高亮数量（测试/宿主只读）：多选恢复要证明"亮着的不止最后一个"。
+    selectedCount: function () {
+      return state.selected.length;
+    },
+    // 面包屑的屏幕矩形（测试/宿主只读）：段在 closed shadow 里，外部无法 query，
+    // 真鼠标点击验证需要这块坐标。
+    crumbBox: function () {
+      if (!state.design || state.selected.length !== 1 || state.selectedKind !== 'element') {
+        return null;
+      }
+      var r = crumbEl().getBoundingClientRect();
+      return { x: r.left, y: r.top, width: r.width, height: r.height };
+    },
+    // 每段面包屑的矩形（测试/宿主只读）：真鼠标点祖先段用，不靠猜 padding。
+    crumbSegments: function () {
+      if (!state.design || state.selected.length !== 1 || state.selectedKind !== 'element') {
+        return [];
+      }
+      var root = crumbEl();
+      var nodes = root.querySelectorAll ? root.querySelectorAll('[data-crumb]') : [];
+      var out = [];
+      for (var i = 0; i < nodes.length; i++) {
+        var r = nodes[i].getBoundingClientRect();
+        out.push({ index: Number(nodes[i].getAttribute('data-crumb')), text: nodes[i].textContent, x: r.left, y: r.top, width: r.width, height: r.height });
+      }
+      return out;
+    },
     selectBySelector: selectBySelector,
+    selectBySelectors: selectBySelectors,
     clear: clearSelection,
     artifact: cfg,
     version: PROTOCOL_VERSION

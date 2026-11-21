@@ -259,6 +259,61 @@ async function run(win) {
   check('chip 带源码定位（文件:行）', /index\.html:\d+/.test(chip.title), chip.title)
   check('chip 不是“已失效”红标', chip.gone === false, JSON.stringify(chip))
 
+  // ↑/↓ 层级导航：真键盘事件进页面 → inspector 改选中 → chip 跟着换。
+  // 用面包屑（只读句柄）证明移动的是层级，而不是又点了一次同一个元素。
+  const beforeCrumb = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.breadcrumb?.() || ''`)
+  check('选中 h1 后面包屑含层级分隔', /›/.test(beforeCrumb) && /h1/.test(beforeCrumb), beforeCrumb)
+  await evalIn(pwc, `
+    window.__e2eKeys = []
+    document.addEventListener('keydown', (e) => window.__e2eKeys.push({ key: e.key, code: e.code, target: e.target && e.target.tagName }), true)
+    return true
+  `)
+  pwc.focus()
+  pwc.sendInputEvent({ type: 'keyDown', keyCode: 'Up' })
+  pwc.sendInputEvent({ type: 'keyUp', keyCode: 'Up' })
+  await sleep(400)
+  const keys = await evalIn(pwc, `return window.__e2eKeys`)
+  const upCrumb = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.breadcrumb?.() || ''`)
+  console.log(`  · ↑ 后 keys=${JSON.stringify(keys)} crumb=${JSON.stringify(upCrumb)}`)
+  check('真键盘事件到达页面（不是 DOM dispatchEvent）',
+    keys.some((k) => k.key === 'ArrowUp'), JSON.stringify(keys))
+  const up = await waitFor(async () => {
+    const label = await hostDom(win)(`return document.querySelector('[data-artifact-chip] .doc-chip-name')?.textContent || ''`)
+    if (label === chip.label) return null
+    return { label, crumb: await evalIn(pwc, `return window.__HAI_INSPECTOR__?.breadcrumb?.() || ''`) }
+  }, { label: '↑ 到父级后 chip 更新', timeout: 10000 })
+  check('↑ 到父级（main）', /^main\b/.test(up.label) && /main/.test(up.crumb), JSON.stringify(up))
+  pwc.sendInputEvent({ type: 'keyDown', keyCode: 'Down' })
+  pwc.sendInputEvent({ type: 'keyUp', keyCode: 'Down' })
+  const down = await waitFor(async () => {
+    const label = await hostDom(win)(`return document.querySelector('[data-artifact-chip] .doc-chip-name')?.textContent || ''`)
+    return label === chip.label ? { label, crumb: await evalIn(pwc, `return window.__HAI_INSPECTOR__?.breadcrumb?.() || ''`) } : null
+  }, { label: '↓ 回到 h1 后 chip 复原', timeout: 10000 })
+  check('↓ 回到 h1（chip 文案复原）', /h1/.test(down.crumb), JSON.stringify(down))
+  // 面包屑祖先段可点：closed shadow 里拿不到 DOM，用只读 crumbSegments 拿到每段矩形，
+  // 再发真鼠标事件。段索引 0 是根（main），最后一段是当前元素。
+  const segs = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.crumbSegments?.() || []`)
+  const first = segs[0]
+  check('面包屑至少两段且祖先段有矩形', segs.length >= 2 && !!first && first.width > 0 && first.height > 0,
+    JSON.stringify(segs))
+  if (first) {
+    const cx = Math.round(first.x + first.width / 2)
+    const cy = Math.round(first.y + first.height / 2)
+    pwc.sendInputEvent({ type: 'mouseDown', x: cx, y: cy, button: 'left', clickCount: 1 })
+    pwc.sendInputEvent({ type: 'mouseUp', x: cx, y: cy, button: 'left', clickCount: 1 })
+    const byCrumb = await waitFor(async () => {
+      const label = await hostDom(win)(`return document.querySelector('[data-artifact-chip] .doc-chip-name')?.textContent || ''`)
+      return /^main\b/.test(label) ? label : null
+    }, { label: '点面包屑祖先段 → chip 变 main', timeout: 10000 })
+    check('点面包屑祖先段选中父级', /^main\b/.test(byCrumb), byCrumb)
+  }
+
+  // 多选恢复：批量点亮必须同时保留两条高亮（逐条 selectBySelector 只会留最后一个）。
+  const hits = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectBySelectors?.(['h1', 'p'], true) || []`)
+  const selectedCount = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectedCount?.() ?? 0`)
+  check('批量点亮命中两条且高亮保留', Array.isArray(hits) && hits[0] === true && hits[1] === true && selectedCount === 2,
+    JSON.stringify({ hits, selectedCount }))
+
   console.log('\n[5.1/6] 真机 capturePage（preview_screenshot 的最后一公里）')
   check('找到预览的 embed 条目（capture 的入口）', !!embedEntry)
   if (embedEntry) {

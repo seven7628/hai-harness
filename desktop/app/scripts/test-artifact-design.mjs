@@ -181,6 +181,8 @@ async function main() {
   const rebaseExpr = calls.evaluate.map((c) => c.expr).join('\n')
   assert(rebaseExpr.includes('selectBySelector') && /selectBySelector\([^)]*,true\)/.test(rebaseExpr),
     `rebase 必须静默（第二参数 true），否则每次重定位都覆盖用户选区：实际 ${rebaseExpr}`)
+  assert(/selectBySelectors\(.*\[.*#hero.*\],true\)/.test(rebaseExpr),
+    `多选恢复必须最后批量点亮（逐条只留最后一个高亮）：实际 ${rebaseExpr}`)
   // rebase 更新的是 chip 的 version/versionId；必须**全量 replace 同步一次**，否则
   // bridge 里的引用还指向旧版本，模型拿到的 version_id 与用户看到的不一致。
   // 关键不是"零同步"，而是"同步的是当前 chip 全量、不是 inspector 的最后一条"。

@@ -255,8 +255,13 @@ type PreviewHost struct {
 	subs     map[artifacts.ArtifactID]map[*previewSub]struct{}
 	// selectionLast 选区上报节流表（key = `id@version`），由 mu 保护。
 	selectionLast map[string]time.Time
-	closed        bool
-	wg            sync.WaitGroup
+	// selectionPending / selectionTimers 尾沿合并：窗口内只保留**最后一条**，窗口结束
+	// 再交付。选区是状态，不是事件流 —— 丢掉最后一条会让 chip 永远停在旧元素上
+	// （↑/↓ 层级导航、连续点两个元素时最容易踩到）。
+	selectionPending map[string]PreviewSelection
+	selectionTimers  map[string]*time.Timer
+	closed           bool
+	wg               sync.WaitGroup
 }
 
 // NewPreviewHost 起一个预览服务（监听成功才返回；失败时不留半启动状态）。
@@ -340,6 +345,11 @@ func (h *PreviewHost) Close() error {
 	h.subs = nil
 	h.views = nil
 	h.openSIDs = nil
+	for _, t := range h.selectionTimers {
+		t.Stop()
+	}
+	h.selectionTimers = nil
+	h.selectionPending = nil
 	h.mu.Unlock()
 
 	for _, s := range subs {
@@ -978,13 +988,10 @@ func (h *PreviewHost) readSelection(w http.ResponseWriter, r *http.Request, id a
 		}
 	case "selection_changed", "selection_rejected":
 		// 节流（inspector 已按 100ms 节流，这里兜住"页面被改过/多标签同开"的洪泛）：
-		// 同一视图 1 秒内只认一条，多的直接丢 —— 选区是**状态**不是事件流，丢中间态无害。
-		if !h.allowSelection(id, version) {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
+		// 同一视图 1 秒内只交付一条，但窗口内**保留最后一条**，窗口结束补发。
+		// 直接丢中间态是对的；丢最后一条会让 chip 停在旧元素（↑/↓ 导航就踩这个）。
 		if h.onSelection != nil {
-			h.onSelection(PreviewSelection{ArtifactID: id, Version: version, SessionID: sid, Raw: json.RawMessage(body)})
+			h.queueSelection(PreviewSelection{ArtifactID: id, Version: version, SessionID: sid, Raw: json.RawMessage(body)})
 		}
 	default:
 		h.deny(w, r, http.StatusBadRequest, "unsupported message type")
@@ -993,20 +1000,59 @@ func (h *PreviewHost) readSelection(w http.ResponseWriter, r *http.Request, id a
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// allowSelection 选区上报的每秒节流（per 视图）。
-func (h *PreviewHost) allowSelection(id artifacts.ArtifactID, version int) bool {
+// queueSelection 选区上报的每秒节流（per 视图），带**尾沿合并**。
+//
+// 语义：窗口内的第一条立即交付；窗口内的后续消息只留最后一条，窗口结束时补发。
+// 为什么不能简单丢弃：选区是"当前选中了什么"的状态，最后一条才是真值。连续点
+// 两个元素 / ↑↓ 层级导航都在 1 秒内完成，丢掉最后一条 = chip 永远落后一步。
+func (h *PreviewHost) queueSelection(sel PreviewSelection) {
+	key := string(sel.ArtifactID) + "@" + strconv.Itoa(sel.Version)
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
 	if h.selectionLast == nil {
 		h.selectionLast = map[string]time.Time{}
 	}
-	key := string(id) + "@" + strconv.Itoa(version)
 	now := time.Now()
-	if last, ok := h.selectionLast[key]; ok && now.Sub(last) < time.Second {
-		return false
+	last := h.selectionLast[key]
+	wait := time.Second - now.Sub(last)
+	if last.IsZero() || wait <= 0 {
+		h.selectionLast[key] = now
+		h.mu.Unlock()
+		h.onSelection(sel)
+		return
 	}
-	h.selectionLast[key] = now
-	return true
+	if h.selectionPending == nil {
+		h.selectionPending = map[string]PreviewSelection{}
+		h.selectionTimers = map[string]*time.Timer{}
+	}
+	h.selectionPending[key] = sel
+	if h.selectionTimers[key] == nil {
+		h.selectionTimers[key] = time.AfterFunc(wait, func() { h.flushSelection(key) })
+	}
+	h.mu.Unlock()
+}
+
+// flushSelection 交付窗口内最后一条选区；没有 pending（被更新的窗口/关闭清掉）则空跑。
+func (h *PreviewHost) flushSelection(key string) {
+	h.mu.Lock()
+	if h.closed {
+		delete(h.selectionTimers, key)
+		h.mu.Unlock()
+		return
+	}
+	sel, ok := h.selectionPending[key]
+	delete(h.selectionPending, key)
+	delete(h.selectionTimers, key)
+	if ok {
+		h.selectionLast[key] = time.Now()
+	}
+	h.mu.Unlock()
+	if ok && h.onSelection != nil {
+		h.onSelection(sel)
+	}
 }
 
 // slugMatches 路径段是否就是本工作区的 slug（跨 wsKey → 403）。

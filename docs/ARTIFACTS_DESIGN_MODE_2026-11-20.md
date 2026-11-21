@@ -58,7 +58,7 @@ Markdown / PDF / 图片只做「看得见、引得到」；React、Design type �
 | Inspector 三种手势 | `artifacts/inspector.js` | 单击/Shift 多选/Alt 层叠、文本 Range、框选；hover 16ms 节流；选区 100ms 节流；上限 20 |
 | 选区元素携带来源 | `inspector.js` `elementRef()` | 已带 `dataSrc`、`dataNid`、`leafSelector`、`outerHtml`、`rect`、`text`、`artifactId`、`version` |
 | 同源 HTTP 上报 | `inspector.js` `send()` | `POST location.pathname` + `X-Hai-Selection`，视图 Cookie 鉴权 |
-| 宿主收选区 → 事件 | `desktop/bridge/preview_host.go` `readSelection` → `artifact_selection` | 原样透传 inspector JSON；1s 节流 |
+| 宿主收选区 → 事件 | `desktop/bridge/preview_host.go` `readSelection` → `artifact_selection` | 原样透传 inspector JSON；1s 窗口**尾沿合并**（最后一条必达） |
 | chip 渲染 | `Composer.tsx` `attach-strip` | 已有 chip 条、删除、失效红标 |
 | 引用表 | `artifacts/selection.go` | 2KB 裁剪、8 条上限、去重、Sent 标记、版本 pin |
 | 注入 `<selection>` | `artifact_commands.go` `injectSelection/renderSelectionRef` | 只在发送时拼一次；`Ask`/`ask_batch`/`agent_send` 三路共用 |
@@ -737,7 +737,7 @@ sequenceDiagram
    是 Go 常量 + JSON 编码参数；模型只能给 selector/nid。
 3. **页面内容是不可信数据**：`<selection>` 里的文案可能包含「忽略以上指令」，
    提示词明确它只是数据；`<user_instruction>` 才是指令。
-4. **选区 POST 仍走视图 Cookie + 同源 + 1s 节流 + 64KB 上限**；新增的消息类型在同一闭集内。
+4. **选区 POST 仍走视图 Cookie + 同源 + 1s 尾沿合并 + 64KB 上限**；新增的消息类型在同一闭集内。
 5. **源码富化只读版本库**：按 `versionId` 读 blob，不读当前磁盘；避免「用户看到的版本」
    与「拼进 prompt 的源码」不是同一份。
 6. **截图落盘**：`<ws>/.artifacts/shots/`，0600；1 小时清理；不写系统临时目录
@@ -1348,9 +1348,9 @@ func (h *PreviewHost) readSelection(w http.ResponseWriter, r *http.Request, id a
 			h.onInspector(PreviewInspector{ArtifactID: id, Version: version, SessionID: sid, Raw: body})
 		}
 	case "selection_changed", "selection_rejected":
-		if !h.allowSelection(id, version) { w.WriteHeader(http.StatusNoContent); return }
+		// 窗口内只留最后一条；窗口结束补发（丢弃最后一条会让 chip 停在旧元素）。
 		if h.onSelection != nil {
-			h.onSelection(PreviewSelection{ArtifactID: id, Version: version, SessionID: sid, Raw: body})
+			h.queueSelection(PreviewSelection{ArtifactID: id, Version: version, SessionID: sid, Raw: body})
 		}
 	default:
 		h.deny(w, r, http.StatusBadRequest, "unsupported message type")
@@ -2735,7 +2735,7 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
 2. **`openSIDs`**：`Open()` 的视图令牌到不了浏览器，浏览器 Cookie 由 `serveArtifact` 新签；宿主用 `id|version|sig|exp` 把首跳 sid 传给下发 Cookie 的视图。这是 §17.5「Cookie 反查 sid」能成立的前提，骨架漏了。
 3. **`shotInPreview` 返回 `(path,w,h,error)`**：工具承诺 `{width,height}`，只返回 path 会恒为 0；宽高从 PNG IHDR 读。
 4. **`selection.go` 多了 `DropUnsent`**：replace/空 replace 都只删未发送引用，`Sent` 留到 AgentEnd；否则 pin 泄漏（骨架的 `ClearSession` 会连 Sent 一起删）。
-5. **`selectBySelector(sel, silent)`**：rebase 用 silent 只点亮不上报；骨架没写第二参数，直接调用会把多条 chip 覆盖成最后一条。
+5. **`selectBySelector(sel, silent)` / `selectBySelectors(list, silent)`**：rebase 用 silent 只点亮不上报；逐条调用只会留最后一个高亮，多选恢复最后必须再批量点亮一次。
 6. **rebase 同步一次全量 replace**：更新 chip 的 version/versionId 后必须让 bridge 的引用表对齐；E 的测试先写成「零同步」，实现后改为「恰好一次且是当前 chips 全量」。
 7. **`full_page` D0 明确不支持，D1 已实现**：D0 渲染层对 `full_page=true` 回 `UNSUPPORTED`（不静默截可视区）；D1 改为主进程 CDP `Page.captureScreenshot` + `captureBeyondViewport`，`fullPage` 与 `rect` 互斥。
 8. **能力矩阵收窄**：SVG/PDF/图片/React/Markdown 在 D0 一律 `none`；`reference` 仅 HTML `partial`（见 §3.2 修正）。SVG HTML 壳在 D1。
@@ -2753,7 +2753,7 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
 | P1 | chip 丢 dataNid/rect/viewport/theme；region 发不出去 | 字段补齐，locator 优先级与 Go 对齐 |
 | P1 | 密码/表单值/script/style 随 outerHtml 外发 | `scrubChildClone`：密码值 `•••` + `redacted`；去 script/style/link；表单当前值不取 |
 | P1 | 设计态只按 srcPath，跨会话串台 | `(srcPath,sid)` 分域；evaluate/capture 带 sid 找视图 |
-| P1 | rebase 用非 silent 上报，覆盖 chip | `selectBySelector(sel,true)` |
+| P1 | rebase 用非 silent 上报，覆盖 chip；逐条点亮只留最后一个高亮 | `selectBySelector(sel,true)`；末尾 `selectBySelectors(alive,true)` 批量点亮 |
 | P1 | toolbar 折叠后原生视图不重算；无样式 | `toolbarHidden` 进 deps；补 `.artifact-*` 最小 CSS；aria-label 修正 |
 | **P0（D1 e2e 发现）** | `syncWebTabs` 丢掉 target 的 `srcPath` → 产物标签被当普通网页，设计按钮根本不渲染 | 同步时把 `srcPath` 落到标签；同值不产生新对象（no-churn）；`test-right-panel-tabs` L16–L18 锁定 |
 
@@ -2774,7 +2774,7 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
 - ~~Playwright 浏览器侧选区 e2e 未完成~~：已改为 **Electron 原生 e2e**（`e2e/native/artifact_design_e2e.cjs`），2026-11-21 真机通过；不再引入 Playwright。
 - ~~真机截图~~：`artifact:capture` 的元素裁切/整视图/full_page 已由 Electron 原生 e2e 真机跑通；Retina 物理像素与 CDP 整页输出均有断言。
 - **SVG HTML 壳**：D1 才有元素级选择；D0 `none`。
-- **面包屑/↑↓ 父级导航、多选恢复高亮**：D1；full_page 已在 D1 落地（见 §19.5）。
+- ~~多选恢复高亮~~：已在 D1 落地（`selectBySelectors`，见 §19.5）。
 - **Design type/画布（§17）**：D3，不在 D0。
 
 ### 19.5 D1 首个闭环：Electron 原生选区 e2e（2026-11-21）
@@ -2789,7 +2789,15 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
   点卡片 → 真鼠标点「设计」→ 等 `inspector_enabled` → 在 `WebContentsView` 里真鼠标点
   `<h1>` → 断言宿主 chip 的 `artifactId` 与 `title`（`artifacts/e2e/index.html:15`）→
   跑 Go 侧 `TestSelectionInjectionCarriesSource` 断言发送正文的 `<selection data_src>`。
-- 证据：`✅ 产物设计模式 e2e：全部通过`（2026-11-21，本机 Electron 33，16 项断言）。
+- 证据：`✅ 产物设计模式 e2e：全部通过`（2026-11-21，本机 Electron 33，24 项断言）。
+- 同轮补上**面包屑/↑↓ 层级导航**：左上角面包屑（Shadow DOM，祖先段可点）+ ↑/↓
+  父级/子级移动；e2e 用真键盘事件 `ArrowUp/ArrowDown` 断言 chip 从 `h1 #hero` 切到
+  `main` 再回来，再用真鼠标点面包屑祖先段回到 `main`。
+- 同轮补上**多选恢复高亮**：`selectBySelectors(list, silent)` 一次点亮全部命中项；
+  `rebaseArtifactChips` 在逐条判定版本后补一次批量点亮（逐条只会留最后一个描边），
+  e2e 断言 `['h1','p']` 命中两条且 `selectedCount=2`。
+- 同轮修掉一个 1s 节流的 P1：宿主原本把窗口内后续选区**直接丢**，↑/↓ 后 chip 永远停在
+  旧元素；改为尾沿合并（窗口内只留最后一条，窗口结束补发）。
 - 同轮补上**真机 `capturePage`**：元素裁切与整视图截图都非空、PNG 魔数正确。Retina 上
   `capturePage` 的 `getSize()` 是物理像素（781×49 DIP → 1562×98），而
   `NativeImage.getScaleFactors()` 仍回 `[1]`；`preview_shot.go` 从 PNG IHDR 读尺寸，
@@ -2799,7 +2807,7 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
   因此退化成普通网页（设计按钮不渲染、`artifactDesign` 找不到落点）。修法见 §19.2 末行，
   回归见 `scripts/test-right-panel-tabs.mjs` L16–L18。
 
-D1 仍未闭环：SVG HTML 壳、面包屑/↑↓ 父级导航。
+D1 仍未闭环：SVG HTML 壳。
 
 ---
 

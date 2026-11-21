@@ -13792,6 +13792,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     }))
     set({ artifactChips: next, artifactChipGone: gone })
     void get().syncArtifactChips()
+    // 多选恢复高亮：逐条 selectBySelector 只会留下最后一个亮着（每次替换 state.selected），
+    // 用户看到 3 个 chip 却只有 1 个描边。最后用一次批量调用把**全部命中项**点亮；
+    // silent=true：这是恢复，不是一次新的用户选择，不能反过来覆盖刚恢复的 chips。
+    const aliveSelectors = next.filter((c) => c.selector && !gone[c.key]).map((c) => c.selector as string)
+    if (aliveSelectors.length) {
+      await evalInPreview(
+        srcPath,
+        `(function(){var i=window.__HAI_INSPECTOR__;if(!i||typeof i.selectBySelectors!=='function')return 'no-inspector';return i.selectBySelectors(${JSON.stringify(aliveSelectors)},true)})()`,
+      )
+    }
   },
   toggleArtifactDesign: async (srcPath) => {
     const d = get().artifactDesign[srcPath]

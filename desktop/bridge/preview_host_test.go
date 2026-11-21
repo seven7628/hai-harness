@@ -449,7 +449,8 @@ func TestPreviewHostCloseIsIdempotent(t *testing.T) {
 //  1. 走**升级后的文档 URL**（界面就是这么写的）能上报成功，且 sink 收到原文与 (id, version)；
 //  2. 没有凭据的 POST 被 403 —— 上报不是"任何本机进程都能写"；
 //  3. Content-Type 不对 / type 不在闭集 → 4xx，且 sink 不收到；
-//  4. 1 秒内同视图第二条被节流（204 但 sink 只收到一条）—— 选区是状态不是事件流。
+//  4. 1 秒内同视图的连续上报只交付**最后一条**（尾沿合并）—— 选区是状态，丢最后一条
+//     会让 chip 停在旧元素（↑/↓ 层级导航就踩这个）。
 func TestPreviewHostSelectionSink(t *testing.T) {
 	got := make(chan PreviewSelection, 8)
 	h, id, _, ws := previewFixture(t, WithPreviewSelectionSink(func(sel PreviewSelection) { got <- sel }))
@@ -514,14 +515,28 @@ func TestPreviewHostSelectionSink(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("sink 没有收到选消息")
 	}
-	// 4) 同一视图 1 秒内第二条 → 节流（204 但 sink 不再收到）
-	if code := post(body, "application/json", true); code != http.StatusNoContent {
+	// 4) 同一视图 1 秒内连续两条 → 窗口内只留最后一条，窗口结束补发。
+	//    直接丢最后一条会让 chip 停在旧元素；这里用不同的 selector 证明补发的是**后一条**。
+	body2 := strings.Replace(body, `"#hero"`, `"#hero2"`, 1)
+	body3 := strings.Replace(body, `"#hero"`, `"#hero3"`, 1)
+	if code := post(body2, "application/json", true); code != http.StatusNoContent {
+		t.Fatalf("节流分支应回 204（对页面来说是正常），got %d", code)
+	}
+	if code := post(body3, "application/json", true); code != http.StatusNoContent {
 		t.Fatalf("节流分支应回 204（对页面来说是正常），got %d", code)
 	}
 	select {
 	case sel := <-got:
-		t.Fatalf("节流失败：1 秒内第二条也进了 sink（%+v）", sel)
-	case <-time.After(150 * time.Millisecond):
+		if !strings.Contains(string(sel.Raw), `"#hero3"`) {
+			t.Fatalf("尾沿补发必须是最新一条（#hero3），实际 %s", sel.Raw)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("尾沿补发超时：1 秒窗口结束后没有交付最后一条选区")
+	}
+	select {
+	case sel := <-got:
+		t.Fatalf("窗口内只应补发最后一条，却又收到 %s", sel.Raw)
+	case <-time.After(120 * time.Millisecond):
 	}
 }
 

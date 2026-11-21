@@ -3748,7 +3748,7 @@ Wave 2（选区/守卫/预览宿主/工具/导出）已合并进 `main`，随后
 | 20 | §20.6 门槛 #1（冷启动 ≤150ms） | **干净重启 23.35ms（达标）**；**崩溃重启（journal 4096 行）1396ms = 门槛 9.3 倍** | 按 §20.6 规定须回 §22 重评对账策略；修法见验收报告 §5.1 |
 | 21 | §20.6 门槛 #8（blob 读缓存命中 ≥80%） | **未实现**：`ReadVersionFile` 每次读盘 + 重算 sha256，命中率 0% | 需文档层拍板"哈希复核 vs 缓存" |
 | 22 | §20.6 门槛 #6（快照 diff ≤80ms @2w） | p50 72.0ms / p95 74.2ms（达标），bench 单次峰值 85ms | 边际达标，大工作区需留意 |
-| 23 | §9.3 选区「页面 → 宿主」通道 | inspector 只在 CDP binding / iframe postMessage 时能上报；顶层视图里两条都不成立，消息**静默丢弃** | 已补：同源 `fetch` POST 到**已验签的文档路径**（复用视图 Cookie，鉴权面不扩大）+ 1s 节流；`artifact_cmd_selection` 增 `replace` 全量语义 |
+| 23 | §9.3 选区「页面 → 宿主」通道 | inspector 只在 CDP binding / iframe postMessage 时能上报；顶层视图里两条都不成立，消息**静默丢弃** | 已补：同源 `fetch` POST 到**已验签的文档路径**（复用视图 Cookie，鉴权面不扩大）+ 1s 窗口尾沿合并（最后一条必达）；`artifact_cmd_selection` 增 `replace` 全量语义 |
 | 24 | §5.6 被引用版本不回收 | `SetVersionReferenced` 全仓零调用点，`refs` 只在内存 | 已补：选区提交 pin（磁盘标记 `<id>/v<N>/pinned`，跨重启有效）、run 收尾 `TakeSent` 释放 |
 | 25 | §8.3 GC 与 publish 写序 | mark 集来自轮初 id 快照，blob 先写 manifest 后写 ⇒ 可能删掉在用 blob | 已修：mark/sweep 三闸（在途写、epoch、unlink 前 lockMu 复核）；有写在飞时本轮不删 blob |
 | 26 | §15 自检闭环 | 采集端 + 回灌都已落地：inspector 报错 → 宿主 `runtime_error` → 版本级记录 → 抽屉展示 → 根 run 收尾自动回灌（≤2 轮） | 回灌以 `Ask` 投一条普通用户消息（走完整发送路径），不是另造通道 |
@@ -3840,7 +3840,7 @@ W2-8「Design Mode」按 `docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md` 落地的第
 
 - 浏览器侧「真实鼠标点选 → chip」已改为 **Electron 原生 e2e**（`desktop/app/e2e/native/artifact_design_e2e.cjs`，`npm run e2e:artifact-design:native`），2026-11-21 真机通过；不引入 Playwright。
 - 真机 `capturePage` 的元素裁切/整视图截图已由 Electron 原生 e2e 实跑通过（Retina 返回物理像素，781×49 DIP → 1562×98）；`full_page` 也已实现：主进程 CDP `Page.captureScreenshot` + `captureBeyondViewport`，877×1827 > 766 视口。
-- SVG 壳、面包屑/↑↓ 父级导航、Design type 画布（§17）均后置 D1/D3。
+- SVG 壳、Design type 画布（§17）均后置 D1/D3；面包屑/↑↓/祖先段点击与多选恢复高亮已在 D1 落地。
 
 ---
 ---
