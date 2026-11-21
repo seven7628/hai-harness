@@ -120,6 +120,8 @@ func (m *manager) dispatchArtifactCommands(c command) bool {
 		m.artifactCmdDesignApply(c)
 	case CmdArtifactDesignGet:
 		m.artifactCmdDesignGet(c)
+	case CmdArtifactLint:
+		m.artifactCmdLint(c)
 	case CmdArtifactPreviewEvalResult:
 		m.artifactCmdPreviewEvalResult(c)
 	case CmdArtifactPreviewShotResult:
@@ -542,6 +544,16 @@ func (m *manager) artifactCmdGet(c command) {
 	if a.Type == artifacts.TypeDesign && want != a.Latest {
 		designSystem = artifactDesignSystemSummaryAt(st, id, want, a)
 	}
+	// tokens lint 摘要（D3-A Slice 4）：只给 {counts, truncated}，完整报告走
+	// artifact_cmd_lint。lint 的读取本身有界（200 文件 / 2MB 每文件），但抽屉打开
+	// 一次就扫一遍画板仍然不便宜 —— 失败/非 design 一律 null，前端当"还没算过"。
+	var lintSummary *artifacts.LintSummary
+	if a.Type == artifacts.TypeDesign && want > 0 {
+		if rep, lerr := st.LintVersion(id, want); lerr == nil {
+			s := rep.Summary()
+			lintSummary = &s
+		}
+	}
 	m.resp(c, true, "", map[string]any{
 		"artifact":   a,
 		"versions":   views,
@@ -554,6 +566,7 @@ func (m *manager) artifactCmdGet(c command) {
 		// path/hash/计数），完整 tokens 走 artifact_cmd_design_get —— 列表/抽屉不该为
 		// 一份几百 token 的文件多背几十 KB。
 		"design_system": designSystem,
+		"lint":          lintSummary,
 		// 自检（§15 采集端）：这一版预览页跑出来的运行时报错（内存、进程重启即清）。
 		// 空数组而不是 nil：前端直接 .map()/length，null 会崩（与 verify 同一条）。
 		"runtime_errors": m.runtimeErrorsOf(ws, id, want),
@@ -580,6 +593,60 @@ func artifactDesignSystemSummaryAt(st *artifacts.Store, id artifacts.ArtifactID,
 		return nil
 	}
 	return artifacts.DesignSystemRefFor(rel, raw, ds)
+}
+
+// ——————————————————————————— lint ———————————————————————————
+
+// artifactCmdLint `artifact_cmd_lint`：一个版本的 tokens lint 报告（D3-A Slice 4，§4）。
+//
+// 只读：入参 `{workspace, id, version?}`（version 缺省 = Latest）。与 Agent 工具
+// artifact_lint **同源**（同一个 artifacts.Store.LintVersion）：规则只有一份，
+// "模型看到的报告"与"用户在面板里看到的报告"必须对得上 —— 前端拿到的 files 只有
+// blob 哈希，把规则抄进 TS 等于维护第二份实现。
+//
+// 为什么非 design 回 UNSUPPORTED 而不是空报告：空报告（ok:true, issues:[]）会被读成
+// "检查过了，没问题"，而真相是"这份产物没有可检查的画板"。
+func (m *manager) artifactCmdLint(c command) {
+	ws, _, ok := m.artifactWorkspace(c)
+	if !ok {
+		return
+	}
+	id := artifacts.ArtifactID(strings.TrimSpace(str(c.Payload, "id")))
+	if id == "" {
+		m.respCode(c, false, "id 为空", codeArtifactBadRequest, nil)
+		return
+	}
+	st, err := m.artifactStore(ws)
+	if err != nil {
+		m.respCode(c, false, "打开产物库失败: "+err.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	rep, err := st.LintVersion(id, intNum(c.Payload, "version", 0))
+	if err != nil {
+		if errors.Is(err, artifacts.ErrLintNotDesign) {
+			m.respCode(c, false, err.Error(), codeArtifactUnsupported, nil)
+			return
+		}
+		artifactRespErr(c, m, err)
+		return
+	}
+	m.resp(c, true, "", artifactReportMap(rep))
+}
+
+// artifactReportMap 把一份报告结构体平铺成 map（resp 只收 map）。
+//
+// 不手抄字段：字段名是磁盘/命令契约（LintReport 的 json tag 是唯一事实），抄一遍就是
+// 第二份会漂移的契约。编码失败返回空 map（不该发生：报告只含基础类型）。
+func artifactReportMap(v any) map[string]any {
+	out := map[string]any{}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return out
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return map[string]any{}
+	}
+	return out
 }
 
 // ——————————————————————————— rename ———————————————————————————
@@ -819,7 +886,7 @@ func (m *manager) artifactCmdPublish(c command) {
 		"artifact_id": string(a.ID),
 		"version":     a.Latest,
 	})
-	m.resp(c, true, "", map[string]any{
+	resp := map[string]any{
 		"ok":          true,
 		"artifact_id": string(a.ID),
 		"version":     a.Latest,
@@ -831,7 +898,15 @@ func (m *manager) artifactCmdPublish(c command) {
 		// 而不是完整的依赖闭包（W2-1）。
 		"closure": closure.Kind,
 		"kind":    v.Kind,
-	})
+	}
+	// D3-A Slice 4：design 发布附一份 lint 摘要（advisory）。发布已经落盘，lint 只是
+	// "顺手告诉你这一版有几处硬编码"——它失败绝不能让发布看起来失败（省略即可）。
+	if a.Type == artifacts.TypeDesign {
+		if rep, lerr := st.LintVersion(a.ID, a.Latest); lerr == nil {
+			resp["lint"] = rep.Summary()
+		}
+	}
+	m.resp(c, true, "", resp)
 }
 
 // artifactRelFromPayload 把 entry 归一化成"工作区相对 posix 路径"。

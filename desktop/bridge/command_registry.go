@@ -272,6 +272,13 @@ const (
 	// artifacts.LoadDesignSystem），错误码逐字相同。
 	CmdArtifactDesignGet Command = "artifact_cmd_design_get"
 
+	// CmdArtifactLint 一个版本的 tokens lint 报告（D3-A Slice 4，实施计划 §4）。
+	//
+	// 只读：入参 {workspace, id, version?}（version 缺省 = Latest）。与 Agent 工具
+	// artifact_lint 同源（同一个 artifacts.Store.LintVersion）：规则只有一份，模型与
+	// 用户在面板里看到的报告是同一份字节。手机端 allowlist 默认拒绝（同其余产物命令）。
+	CmdArtifactLint Command = "artifact_cmd_lint"
+
 	// CmdArtifactPreviewEvalResult 预览视图内 JS 求值的**回包**（内部命令，仅渲染层用）。
 	//
 	// 为什么不进 UI 的 command 白名单：它没有用户语义，只有"把结果交回等待中的工具"。

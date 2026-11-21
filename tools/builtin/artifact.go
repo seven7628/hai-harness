@@ -165,6 +165,8 @@ func NewArtifactTools(d ArtifactDeps) []tools.Tool {
 		&sourceFindTool{artifactTool: artifactTool{BaseTool: s.sourceFindBase(), planSafe: true}, s: s},
 		// D3-A Slice 3：设计系统只读（§17.4 / §17.9）。
 		&designSystemGetTool{artifactTool: artifactTool{BaseTool: s.designSystemGetBase(), planSafe: true}, s: s},
+		// D3-A Slice 4：tokens lint（只读，§4）。
+		&artifactLintTool{artifactTool: artifactTool{BaseTool: s.lintBase(), planSafe: true}, s: s},
 	}
 }
 
@@ -348,7 +350,7 @@ func (s *artifactTools) publishFiles(entry string, files map[string][]byte, clos
 	if s.d.OnPublished != nil {
 		s.d.OnPublished(s.d.Session(), string(art.ID), art.Latest)
 	}
-	return ok(map[string]any{
+	fields := map[string]any{
 		"artifact_id": string(art.ID),
 		"version":     ver.Version,
 		"version_id":  ver.VersionID,
@@ -357,7 +359,15 @@ func (s *artifactTools) publishFiles(entry string, files map[string][]byte, clos
 		// closure 是契约的一部分：调用方据此知道这次收的是入口目录还是整个产物根。
 		"closure": closure.Kind,
 		"kind":    ver.Kind,
-	}), true
+	}
+	// D3-A Slice 4：design 发布附一份 lint 摘要（advisory）。发布已经落盘，lint 只是
+	// "顺手告诉你这一版有几处硬编码"——它失败（读盘/版本竞态）绝不能让发布看起来失败。
+	if art.Type == artifacts.TypeDesign {
+		if rep, lerr := s.d.Store.LintVersion(art.ID, ver.Version); lerr == nil {
+			fields["lint"] = rep.Summary()
+		}
+	}
+	return ok(fields), true
 }
 
 // —————————————————————————— artifact_publish ——————————————————————————
