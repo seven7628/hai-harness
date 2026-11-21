@@ -91,6 +91,7 @@
     <tr><td>E4</td><td>过期/失效提示：钉住版本落后横幅 + 版本已回收横幅 + chip 失效红标</td><td><code>WebTab.tsx</code>、<code>lib/artifactTab.ts</code>、<code>Composer</code></td><td class="commit">e605568 · 541b56f · 5c39fcc</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td>U3</td><td>会话作用域未读点（§20.3）：后台会话发布只出点、不抢视线</td><td><code>LeftPanel</code>、store、bridge 事件</td><td class="commit">962ced2</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td>W2-7</td><td>Design type / 画布 / 设计系统 —— 规格已扩写为 §17.4–17.11（schema/stamping/op 协议/画布选型/lint/验收/成本 A 10–14 · B 5–8 · C 12–18 人日）；<b>实现未开始</b></td><td><code>docs/ARTIFACTS_V2_2026-11-19.md</code> §17</td><td class="commit">66c25d6</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td>W2-8</td><td>Design Mode（先于 W2-7）：任意 HTML 产物「选中元素 → 引用到对话 → 精确改源码 → 新版本」；含文件类型矩阵（一期仅 HTML，SVG 二期）、Electron evaluate、chip 字段链路、&lt;source&gt; 富化、session 绑定；D0 3–4 人日 + D1 4–6 人日</td><td><code>docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md</code></td><td class="commit">设计稿 v1</td><td><span class="pill s-next">NEXT</span></td></tr>
   </tbody>
 </table>
 <p class="note">说明：本表曾出现「已实现但仍标 TODO/重复行」的错标（P2/P3/P4/G2/G3/G4/T2/V1、重复的 X2 行、整页重复），已在 commit <code>6b04518</code> 按代码事实校正。校正方法：逐条 grep 生产代码 + 跑对应测试，不以"任务描述里写了"为准。</p>
@@ -140,6 +141,17 @@
         <code>&lt;selection&gt;</code>
       </td>
     </tr>
+  </tbody>
+</table>
+
+<h2>4.2 Design Mode（W2-8，设计稿已出）</h2>
+<table>
+  <thead><tr><th>项</th><th>结论</th><th>依据</th></tr></thead>
+  <tbody>
+    <tr><td>定位</td><td>Design 是 Artifact 的能力层，不是新类型：任意 HTML 产物进入「设计模式」→ 点选元素 → 引用到对话 → 模型按 <code>data-src</code> 精确改源码 → 新版本</td><td><code>docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md</code> §0</td></tr>
+    <tr><td>文件类型</td><td><b>一期只有 HTML</b>（含多文件静态资源，≤2MB、非 frameset）；SVG 二期用 HTML 壳；Markdown/PDF/图片只读引用；React / Design type / Slides 明确不支持</td><td>同上 §3</td></tr>
+    <tr><td>必须补的断点</td><td>Inspector 无法被打开、<code>inspector_ready</code> 被宿主 400、chip 丢 <code>data-src/outerHtml/page/versionId</code>、<code>outer_html</code> 含注入属性、去重键不含页面、chip 永不消费、选区不绑会话、Electron <code>artifact:evaluate</code> 缺失</td><td>同上 §2.2（逐项有代码证据）</td></tr>
+    <tr><td>一期范围</td><td>D0 打通 3–4 人日 + D1 精度 4–6 人日；D2 直接操作 / D3 画布后置</td><td>同上 §12</td></tr>
   </tbody>
 </table>
 

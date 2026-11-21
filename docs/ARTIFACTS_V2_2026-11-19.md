@@ -2984,6 +2984,12 @@ AgentEnd 但本轮**无 artifact**（只有文件清单卡片 / 未达判定阈�
 
 ## 17. 画布与 Design type（结构约束先行，实现后置）
 
+> **2026-11-20 落地顺序调整**：Design 先交付**通用编辑层**（Design Mode：任意 HTML 上
+> 选中元素 → 引用到对话 → 精确改源码 → 新版本），再进入本章的 Design type（画布、
+> `data-nid`、tokens）。完整设计（文件类型矩阵、交互、协议、源码定位、分期与验收）
+> 见 `docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md`。本章 §17.4–17.11 仍是 Design type
+> 的规格，与 Design Mode 不冲突：前者是后者的 Type 层，后者先把共用底座的「通用编辑层」补齐。
+
 ### 17.1 Design 是 Artifact 的一种 type
 
 | 层 | 内容 | 适用 |
