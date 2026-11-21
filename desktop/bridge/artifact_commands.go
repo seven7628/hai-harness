@@ -516,6 +516,9 @@ func (m *manager) artifactCmdGet(c command) {
 		"version_id": versionID,
 		"files":      files,
 		"verify":     verify,
+		// 自检（§15 采集端）：这一版预览页跑出来的运行时报错（内存、进程重启即清）。
+		// 空数组而不是 nil：前端直接 .map()/length，null 会崩（与 verify 同一条）。
+		"runtime_errors": m.runtimeErrorsOf(ws, id, want),
 	})
 }
 
@@ -1354,6 +1357,11 @@ func (m *manager) previewHost(ws, wsKey string) (*PreviewHost, error) {
 		// 宿主**不**直接写引用表：引用表的唯一写点仍是 artifact_cmd_selection（前端带着
 		// 用户看到的 chip 一起提交）。否则会出现"页面里选了、chip 不在"，但桥里已有 refs
 		// 的隐式状态 —— 用户删不掉它，下一条消息还会带着它注入。
+		// 运行时报错（§15 自检采集端）：按产物记最近 N 条，详情抽屉展示。
+		// 只留内存（进程重启即清）：它是"这次预览跑出来的事实"，不是版本库的持久属性。
+		WithPreviewRuntimeErrorSink(func(ev PreviewRuntimeError) {
+			m.rememberRuntimeError(ws, ev)
+		}),
 		WithPreviewSelectionSink(func(sel PreviewSelection) {
 			m.out.writeLine(map[string]any{
 				"event_type": "artifact_selection",

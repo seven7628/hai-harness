@@ -556,3 +556,54 @@ func TestPreviewHostSelectionRequiresCredentials(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+// TestPreviewHostRuntimeErrorSink 运行时报错上报（§15 自检采集端）。
+//
+// 只测"收得到、认得对、别的 type 仍被拒"：报错语义（去重/上限/展示）在 bridge 的
+// selfCheck 里，见 artifact_selfcheck_test.go。
+func TestPreviewHostRuntimeErrorSink(t *testing.T) {
+	got := make(chan PreviewRuntimeError, 2)
+	h, id, _, _ := previewFixture(t, WithPreviewRuntimeErrorSink(func(ev PreviewRuntimeError) { got <- ev }))
+	u, _, _, err := h.URL(id, 0, "")
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	pathURL := strings.SplitN(u, "?", 2)[0]
+	query := u[strings.Index(u, "?"):]
+
+	post := func(body string) int {
+		req, err := http.NewRequest(http.MethodPost, pathURL+query, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("构造请求: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(previewSelectionHeader, "1")
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+
+	// 选区 sink 没接：runtime_error 走报错 sink，不该把 204 变成错误。
+	if code := post(`{"type":"runtime_error","payload":{"kind":"error","message":"ReferenceError: x is not defined"}}`); code != http.StatusNoContent {
+		t.Fatalf("runtime_error = %d, want 204", code)
+	}
+	select {
+	case ev := <-got:
+		if ev.ArtifactID != id || ev.Version != 1 {
+			t.Fatalf("sink 收到的身份不对: %+v", ev)
+		}
+		if !strings.Contains(string(ev.Raw), "ReferenceError") {
+			t.Fatalf("原文必须透传: %s", ev.Raw)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sink 没有收到运行时报错")
+	}
+	// 闭集之外仍然拒。
+	if code := post(`{"type":"console_log"}`); code != http.StatusBadRequest {
+		t.Fatalf("未知 type = %d, want 400", code)
+	}
+}

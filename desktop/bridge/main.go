@@ -1790,6 +1790,8 @@ type manager struct {
 	// "静默放行"比"显式崩溃"危险得多，所以统一走 writeGuard() 懒建。
 	guardMu sync.Mutex
 	guard   *artifacts.Guard
+	// selfCheck 预览页运行时报错的采集表（§15 自检；进程级内存，见 artifact_selfcheck.go）。
+	selfCheck selfCheckState
 }
 
 // previewService 取（或懒创建）转换服务单例（R08a）。

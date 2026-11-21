@@ -842,6 +842,33 @@
   // 全部挂在 capture 阶段，但**只在 enabled 时**做拦截：引用模式关掉之后页面必须
   // 完全回到"能点的样子"（这也是不用 `pointer-events` 覆盖层的原因）。
 
+  // 运行时报错上报（§15 自检的采集端）：与选区同一条 send() 通道、同一个请求头，
+  // 所以鉴权与节流策略天然一致。**只报错不接管**：不 preventDefault、不改页面行为。
+  window.addEventListener('error', function (e) {
+    try {
+      send('runtime_error', {
+        artifactId: cfg.artifactId || '',
+        version: cfg.version || 0,
+        kind: 'error',
+        message: String((e && e.message) || 'script error'),
+        source: String((e && e.filename) || ''),
+        line: Number((e && e.lineno) || 0),
+        column: Number((e && e.colno) || 0)
+      });
+    } catch (_) { /* 上报失败不能影响页面自己的报错处理 */ }
+  }, true);
+  window.addEventListener('unhandledrejection', function (e) {
+    try {
+      var r = e && e.reason;
+      send('runtime_error', {
+        artifactId: cfg.artifactId || '',
+        version: cfg.version || 0,
+        kind: 'unhandledrejection',
+        message: String((r && (r.message || r)) || 'unhandled rejection')
+      });
+    } catch (_) { /* 同上 */ }
+  });
+
   var passive = { capture: true, passive: false };
   document.addEventListener('mousedown', onMouseDown, passive);
   document.addEventListener('mousemove', onMouseMove, passive);

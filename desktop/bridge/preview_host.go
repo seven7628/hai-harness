@@ -87,6 +87,23 @@ type PreviewSelection struct {
 	Raw        json.RawMessage
 }
 
+// PreviewRuntimeError 页面运行时报错（§15 自检的采集端）：window.onerror /
+// unhandledrejection 的原样上报。
+type PreviewRuntimeError struct {
+	ArtifactID artifacts.ArtifactID
+	Version    int
+	Raw        json.RawMessage
+}
+
+// WithPreviewRuntimeErrorSink 运行时报错的接收端（nil = 只回 204，不外送）。
+func WithPreviewRuntimeErrorSink(fn func(PreviewRuntimeError)) PreviewOption {
+	return func(h *PreviewHost) {
+		if fn != nil {
+			h.onRuntimeError = fn
+		}
+	}
+}
+
 // WithPreviewSelectionSink 选区消息的接收端（nil = 不接收：上报仍回 204，但不往外送）。
 //
 // 回调在 HTTP 处理 goroutine 里执行，实现方**不得**阻塞（bridge 侧只做一次 writeLine）。
@@ -185,6 +202,8 @@ type PreviewHost struct {
 	logf         func(format string, args ...any)
 	// onSelection 选区上报接收端（S1；nil = 没人接，消息丢弃但不报错）。
 	onSelection func(PreviewSelection)
+	// onRuntimeError 页面运行时报错接收端（§15 自检；nil = 丢弃）。
+	onRuntimeError func(PreviewRuntimeError)
 
 	ln   net.Listener
 	srv  *http.Server
@@ -775,8 +794,19 @@ func (h *PreviewHost) readSelection(w http.ResponseWriter, r *http.Request, id a
 		h.deny(w, r, http.StatusBadRequest, "malformed json")
 		return
 	}
-	if msg.Type != "selection_changed" && msg.Type != "selection_rejected" {
+	// 协议闭集（§7.1）：选区两条 + 运行时报错一条（§15 自检的采集端）。
+	// runtime_error 复用同一个通道，是因为它与选区同源同鉴权（都是"这一页在跑"的事实），
+	// 再开一条端点只会多一份要维护的鉴权面。
+	if msg.Type != "selection_changed" && msg.Type != "selection_rejected" && msg.Type != "runtime_error" {
 		h.deny(w, r, http.StatusBadRequest, "unsupported message type")
+		return
+	}
+	// 运行时报错不需要 1s 节流（一次页面崩溃只有几条），也不进选区 sink。
+	if msg.Type == "runtime_error" {
+		if h.onRuntimeError != nil {
+			h.onRuntimeError(PreviewRuntimeError{ArtifactID: id, Version: version, Raw: json.RawMessage(body)})
+		}
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	// 节流（inspector 已按 100ms 节流，这里兜住"页面被改过/多标签同开"的洪泛）：
