@@ -14,11 +14,16 @@ package artifacts
 //	blobs/<h[0:2]>/<h>            # 内容寻址，同 hash 只存一份
 //	scratch/                      # 草稿区索引（7 天 GC，不进版本快照）
 //
-// 三条不能破的纪律（改这个文件前先读）：
+// 四条不能破的纪律（改这个文件前先读）：
 //  1. **唯一写序**：blob → manifest → meta.json → journal → L1。任何一步失败都停在
 //     "磁盘领先于索引"，由启动对账（reconcile）收口，绝不出现"索引指向不存在的内容"。
 //  2. **版本号不回收**：publish 失败留下空洞是允许的（manifest 不存在 = 未提交）。
 //  3. **请求路径不许 Walk**：所有查询走 L1（内存），冷路径走 L2 单分片，GC 才允许扫目录。
+//  4. **GC 只能在"看得清引用集"的时候删东西**：写序的第 1→2 步之间（blob 已落、manifest
+//     未落）在磁盘上没有任何引用关系，任何据此做的回收都会删掉一次成功发布的内容。
+//     所以会写 blob/版本目录的入口必须 beginWrite 登记，GC 的 mark/sweep 都以登记
+//     + 写序号（epoch）为准；pin（外部引用）是磁盘上的标记文件，必须跟着版本目录一起
+//     被尊重，不能只活在内存里。
 
 import (
 	"bytes"
@@ -130,7 +135,14 @@ func WithGCInterval(d time.Duration) Option {
 // 并发模型：
 //   - s.mu（RWMutex）保护 L1 内存索引；读路径只用 RLock，写路径末尾才取 Lock；
 //   - s.locks 给每个 artifact 一把锁：同一产物串行（版本号不会撞），不同产物并行；
-//   - s.jmu 串行化 journal 文件写入（append 单行 + fsync 批量）。
+//   - s.jmu 串行化 journal 文件写入（append 单行 + fsync 批量）；
+//   - s.lockMu 与 s.pinMu 是**叶子锁**：只保护自己的 map/计数器，临界区里除了极短的
+//     map 读写与一次 unlink/RemoveAll 之外什么都不做，**从不**在持有时去取 mu/jmu/
+//     gcMu 或 per-id 锁。所以任何顺序上都不会成环：
+//     per-id 锁 → lockMu（Publish 先 lockID 再 beginWrite）、
+//     gcMu → lockMu（sweep 的 unlink 复核）、gcMu → pinMu（prune 的 pin 判定与删目录）。
+//     注意 pruneVersions **不取 per-id 锁**：Delete 是"持 per-id 锁 → runGC → 等 gcMu"，
+//     若 prune 再去等别的 per-id 锁，两个 Delete 就会互相等成死锁。
 type Store struct {
 	root         string
 	logf         func(format string, args ...any)
@@ -159,7 +171,17 @@ type Store struct {
 
 	lockMu sync.Mutex
 	locks  map[ArtifactID]*sync.Mutex
-	refs   map[string]struct{} // 外部引用（选区引用等）的版本键，GC 不回收
+	// inflight 在途写（per-id 计数，见 beginWrite）：这些 id 盘上的版本列表随时会变，
+	// GC 的 mark 不能拿它当引用集、sweep 更不能据此删 blob。
+	inflight map[ArtifactID]int
+	// writeSeq 每次 beginWrite 自增的"写序号"。gcPass 记下开跑时的值，清扫前比对：
+	// 参考集在 pass 期间动过 ⇒ 整轮放弃（宁可下一轮从 L1 快照重标，也不误删）。
+	writeSeq uint64
+
+	// pinMu 让"pin 判定 + 删版本目录"与"写/删 pin 标记"互斥（叶子锁）。
+	// 少了它就有"prune 判定时还没 pin、删完 pin 才落盘"的窗口：一次
+	// SetVersionReferenced(true) 会静默失效（pin 住了，可版本已经没了）。
+	pinMu sync.Mutex
 
 	gcMu sync.Mutex
 	gc   *gcPass
@@ -199,7 +221,7 @@ func Open(root string, opts ...Option) (*Store, error) {
 		byPath:       map[string]ArtifactID{},
 		corrupt:      map[string]bool{},
 		locks:        map[ArtifactID]*sync.Mutex{},
-		refs:         map[string]struct{}{},
+		inflight:     map[ArtifactID]int{},
 		compactCh:    make(chan struct{}, 1),
 		touched:      map[ArtifactID]struct{}{},
 		auditDone:    make(chan struct{}),
@@ -503,6 +525,14 @@ func (s *Store) Publish(req PublishRequest) (Artifact, ArtifactVersion, error) {
 		}
 	}
 
+	// 在途写登记必须早于任何 writeBlob：GC 的全部安全闸都以它和 writeSeq 为准，
+	// 晚一步就会留下"blob 已落、登记还没做"的真空。
+	//
+	// 为什么放在幂等短路之后：内容没变的重复 publish（看门狗每次存盘都可能触发）
+	// 一个字节都不写，不该推进 epoch —— 否则那种空发布会把每一轮 GC 都顶掉。
+	endWrite := s.beginWrite(id)
+	defer endWrite()
+
 	now := time.Now().UTC()
 	art := Artifact{
 		ID:         id,
@@ -672,6 +702,11 @@ func (s *Store) Delete(id ArtifactID, deleteFiles bool, removeSource func(rel st
 	unlock := s.lockID(id)
 	defer unlock()
 
+	// 删除会一口气拿走 "<id>/v*/" 这整片引用源，也算"在途写"：本轮 GC 若正读到一半，
+	// 它看到的版本列表既不是删前也不是删后。
+	endWrite := s.beginWrite(id)
+	defer endWrite()
+
 	s.mu.RLock()
 	cur := s.byID[id]
 	var art Artifact
@@ -711,6 +746,8 @@ func (s *Store) Delete(id ArtifactID, deleteFiles bool, removeSource func(rel st
 
 	s.dropShard(art.WSKey, art.Entry)
 	// blob 回收走统一的 mark-sweep（引用计数为 0 才删）；预算内跑不完就留给后台。
+	// 先退掉自己的在途写登记，否则这轮 GC 会被我们自己挡住（sweep 见到在途写就整轮放弃）。
+	endWrite()
 	s.runGC(gcBudget)
 	return nil
 }
@@ -771,6 +808,10 @@ func (s *Store) PutCover(id ArtifactID, version int, data []byte, ext string) (s
 		return "", errors.New("artifacts: cover image is empty")
 	}
 	h := hashBytes(data)
+	// 封面的写序也是 blob → 版本目录：这段窗口里 blob 没有任何引用者，
+	// 必须让 GC 看见"这个 id 正在写"，否则刚截的图会被当成孤儿回收。
+	endWrite := s.beginWrite(id)
+	defer endWrite()
 	if err := s.writeBlob(h, data); err != nil {
 		return "", err
 	}
@@ -780,19 +821,73 @@ func (s *Store) PutCover(id ArtifactID, version int, data []byte, ext string) (s
 	return h, nil
 }
 
+// ——————————————————————————— 版本 pin（外部引用） ———————————————————————————
+
+// pinFile 版本目录里的 pin 标记文件名（`<id>/v<N>/pinned`）。
+//
+// 为什么是"版本目录里的标记文件"，而不是 Artifact 上的一个字段（写进 meta.json）：
+//  1. **不会和 Publish 抢 meta.json**：Publish 的写序是"复制上一份 Artifact → 改字段
+//     → writeMeta"，pin 若也整份重写 meta，两边就会互相覆盖 —— 丢 pin，或者更糟：
+//     把刚发布的 Latest 写回旧值。
+//  2. **生命周期自动对齐**：版本目录被回收时标记跟着消失，不会留下指向不存在版本的
+//     陈旧 pin；取消 pin 就是删这个文件，没有"列表里少一项"的读改写。
+//  3. **向后兼容**：老的版本库只是没有这个文件 = 没有 pin，读路径一行都不用改；
+//     版本目录里多一个文件也不影响任何既有读者（没有代码枚举版本目录）。
+//
+// 内容是给人看的 JSON（版本号 + 时间），解析与否都不影响语义：判定只看"在不在"。
+const pinFile = "pinned"
+
 // SetVersionReferenced 标记/取消标记"外部引用了这个版本"（选区引用、固定版本等）。
 //
-// 保留策略是"最近 10 版 + 被引用版本"：没有这个钩子，用户引用着的版本会在第 11 次
+// 保留策略是"最近 10 版 + 被 pin 的版本"：没有这个钩子，用户引用着的版本会在第 11 次
 // publish 之后被 GC 悄悄回收，前端拿 VERSION_GONE 也解释不清"谁删的"。
+//
+// 语义（签名不变）：referenced=true 让该版本在**重启之后**仍然不被保留策略回收；
+// referenced=false 立刻让它重新参与常规保留策略（最近 retain 版，默认 10）。
+// 落盘而不是只记内存，是因为"固定"这个词本身就是跨会话的承诺 —— 纯内存 map 重启即丢，
+// 等于一个"下次开机前有效"的假 pin。
 func (s *Store) SetVersionReferenced(id ArtifactID, version int, referenced bool) {
-	s.lockMu.Lock()
-	defer s.lockMu.Unlock()
-	key := corruptKey(id, version)
-	if referenced {
-		s.refs[key] = struct{}{}
-	} else {
-		delete(s.refs, key)
+	if version < 1 {
+		return
 	}
+	// 日志放在锁外：logf 是宿主传进来的，不能假设它不会回调本 store。
+	if warn := s.setPinned(id, version, referenced); warn != "" {
+		s.logf("%s", warn)
+	}
+}
+
+// setPinned 落盘/删掉 pin 标记，返回需要记日志的告警（空 = 一切正常）。
+func (s *Store) setPinned(id ArtifactID, version int, referenced bool) (warn string) {
+	s.pinMu.Lock()
+	defer s.pinMu.Unlock()
+	marker := s.pinPath(id, version)
+	if !referenced {
+		if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Sprintf("artifacts: unpin %s v%d: %v", id, version, err)
+		}
+		return ""
+	}
+	// 只给真实存在的版本落标记：否则会在 `<id>/` 下凭空造出一个 v<N> 目录
+	// （versionsOnDisk 以 manifest 为准，不会把它当版本，但脏目录没有任何意义）。
+	if st, err := os.Stat(s.manifestPath(id, version)); err != nil || !st.Mode().IsRegular() {
+		return fmt.Sprintf("artifacts: pin %s v%d: version is not on disk", id, version)
+	}
+	body := fmt.Sprintf("{\"version\":%d,\"pinned_at\":%q}\n", version, time.Now().UTC().Format(time.RFC3339Nano))
+	if err := s.writeAtomic(marker, []byte(body)); err != nil {
+		return fmt.Sprintf("artifacts: pin %s v%d: %v", id, version, err)
+	}
+	return ""
+}
+
+func (s *Store) pinPath(id ArtifactID, v int) string {
+	return filepath.Join(s.versionDir(id, v), pinFile)
+}
+
+// versionPinned 该版本是否被 pin —— 磁盘上的事实，不缓存（重启后自动生效，
+// 也不会出现"内存说 pin 了、盘上没有"的分歧）。
+func (s *Store) versionPinned(id ArtifactID, v int) bool {
+	st, err := os.Stat(s.pinPath(id, v))
+	return err == nil && st.Mode().IsRegular()
 }
 
 // ——————————————————————————— 磁盘原语 ———————————————————————————
@@ -1008,6 +1103,62 @@ func (s *Store) lockID(id ArtifactID) func() {
 	s.lockMu.Unlock()
 	l.Lock()
 	return l.Unlock
+}
+
+// ——————————————————————————— 在途写（GC 的安全闸） ———————————————————————————
+
+// beginWrite 登记一次"会写 blob / manifest / 版本目录的在途写"，返回的 end 必须
+// defer 调用（可重复调用，第二次起是空操作）。
+//
+// 为什么 GC 需要它：写序是 blob → manifest（纪律 1），这两步之间磁盘上没有任何引用
+// 关系。一轮 pass 若正好在这段窗口里扫过这个 id，blob 就既不在标记集、mtime 又可能
+// 早于本轮开始时刻 —— 删掉它就是删掉一次成功发布的内容；read.go 的哈希复核事后能
+// 发现（VERSION_CORRUPT），但字节已经没了。登记的作用是告诉 GC："这个 id 现在不能
+// 代表它最终的引用集"。
+//
+// 每次登记都推进 writeSeq（epoch）：一次写只要开始过，本轮 pass 的标记集就不再可信
+// ——即使它在本轮结束前已经写完（这时 in-flight 已经空了，只有 epoch 记得它动过）。
+func (s *Store) beginWrite(id ArtifactID) (end func()) {
+	s.lockMu.Lock()
+	s.writeSeq++
+	s.inflight[id]++
+	s.lockMu.Unlock()
+
+	var done bool
+	return func() {
+		s.lockMu.Lock()
+		defer s.lockMu.Unlock()
+		if done {
+			return
+		}
+		done = true
+		if n := s.inflight[id]; n > 1 {
+			s.inflight[id] = n - 1
+			return
+		}
+		delete(s.inflight, id)
+	}
+}
+
+// writing 该 id 是否正有在途写。
+func (s *Store) writing(id ArtifactID) bool {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	return s.inflight[id] > 0
+}
+
+// anyWriting 是否有任何在途写（清扫前用：这时它可能正要引用任意 blob）。
+func (s *Store) anyWriting() bool {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	return len(s.inflight) > 0
+}
+
+// writeEpoch 当前写序号（gcPass 用它判断"参考集在本轮期间动过没有"）。
+func (s *Store) writeEpoch() uint64 {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	return s.writeSeq
 }
 
 // ——————————————————————————— L2 分片 ———————————————————————————
@@ -1557,7 +1708,9 @@ func (s *Store) runGC(budget time.Duration) {
 			s.gc = &gcPass{
 				ids:      s.artifactIDs(),
 				mark:     map[string]struct{}{},
+				markedAt: map[ArtifactID]time.Time{},
 				started:  time.Now(),
+				epoch:    s.writeEpoch(),
 				pruneIdx: 0,
 				markIdx:  0,
 			}
@@ -1582,28 +1735,78 @@ func (s *Store) gcStep(deadline time.Time) bool {
 	if p == nil {
 		return true
 	}
-	if p.markIdx < len(p.ids) {
-		for p.markIdx < len(p.ids) && time.Now().Before(deadline) {
-			id := p.ids[p.markIdx]
-			p.markIdx++
-			for _, v := range s.versionsOnDisk(id) {
-				mv, err := s.readManifest(id, v)
-				if err != nil {
-					continue
-				}
-				for _, h := range mv.Files {
-					p.mark[h] = struct{}{}
-				}
+	if !s.markStep(p, deadline) {
+		return false // 预算用完，下一 tick 接着标
+	}
+	return s.sweepStep(p, deadline)
+}
+
+// markStep 标记阶段：按 L1 快照逐个 id 读盘上的 manifest，收集"还有人引用"的 blob。
+//
+// 在途写的 id 一律跳过，并把本轮记成"不可清扫"：本轮读到的是它写到一半的版本列表，
+// 既不能当作它的最终引用集，也就不能据此删任何 blob（它下一步就可能引用任意 blob ——
+// 内容寻址下同 hash 的文件是直接跳过写入的，新版本完全可以引用一个"看起来没人要"的
+// 旧 blob）。
+//
+// 被 pin 的版本不需要单独分支：pin 让 pruneVersions 保住了它的版本目录，所以这里
+// 照常能读到它的 manifest，它的 blob 自然进标记集。
+func (s *Store) markStep(p *gcPass, deadline time.Time) bool {
+	for p.markIdx < len(p.ids) && time.Now().Before(deadline) {
+		id := p.ids[p.markIdx]
+		p.markIdx++
+		// 记下"这个 id 被 mark 的时刻"：sweep 的 mtime 护栏以它为准（见 gcPass.cutoff）。
+		p.markedAt[id] = time.Now()
+		if s.writing(id) {
+			p.inflight = true
+			continue
+		}
+		for _, v := range s.versionsOnDisk(id) {
+			mv, err := s.readManifest(id, v)
+			if err != nil {
+				continue
+			}
+			for _, h := range mv.Files {
+				p.mark[h] = struct{}{}
 			}
 		}
-		if p.markIdx < len(p.ids) {
-			return false // 预算用完，下一 tick 接着标
-		}
+	}
+	return p.markIdx >= len(p.ids)
+}
+
+// sweepStep 清扫阶段：删掉"没被标记 + 足够旧 + 本轮期间参考集没动过"的 blob。
+//
+// 三道闸，缺一不可（它们一起覆盖 publish 的 blob → manifest 窗口）：
+//
+//	闸一（mark 时）：这个 id 有在途写 ⇒ 不标 + p.inflight。
+//	  覆盖"写在本轮开始**之前**就登记、在本轮 mark 期间才写完"的发布：它的版本在
+//	  mark 看来是旧的那一份，manifest 却在 mark 之后才落盘，那时 in-flight 已经空了、
+//	  epoch 也没变（登记发生在本轮开始前），只有 p.inflight 还记得它。
+//	闸二（sweep 时）：仍有在途写 ⇒ 整轮放弃。覆盖"在本轮 mark 之后才开始"的写。
+//	闸三（sweep 时）：epoch 变了 ⇒ 整轮放弃。覆盖"本轮开始后登记、清扫前结束"的写
+//	  —— 这时 in-flight 已经空了，闸二看不见它，但它已经改过引用集。
+//
+// 三道闸都放行之后，剩下的判定只有"不太旧的孤儿"，且每一次 unlink 前都会在 lockMu 下
+// 重做闸二/闸三（见 removeBlobIfQuiet）—— 那是唯一能覆盖"检查完到删完之间"的收口点。
+//
+// 放弃是整轮放弃而不是跳过几个 blob：blob 是跨 id 共享的，一个过期的标记集无法局部修补。
+// 代价是"有写在飞就不回收"，但 pass 本身可中断、下一 tick 从 L1 快照重建，不会饿死。
+func (s *Store) sweepStep(p *gcPass, deadline time.Time) bool {
+	if p.markIdx < len(p.ids) {
+		return false
+	}
+	if p.inflight {
+		s.logf("artifacts: gc: defer sweep (a write was in flight while marking)")
+		return true
+	}
+	if s.anyWriting() || s.writeEpoch() != p.epoch {
+		s.logf("artifacts: gc: defer sweep (writes overlapped this pass)")
+		return true
 	}
 	// 清扫：列出 blob 目录（只在标记完整之后，且只做一次）
 	if p.sweep == nil {
 		p.sweep = s.listBlobs()
 	}
+	cutoff := p.cutoff()
 	for p.sweepIdx < len(p.sweep) && time.Now().Before(deadline) {
 		h := p.sweep[p.sweepIdx]
 		p.sweepIdx++
@@ -1615,32 +1818,56 @@ func (s *Store) gcStep(deadline time.Time) bool {
 		if err != nil {
 			continue
 		}
-		// mtime 护栏：标记阶段开始之后才写入的 blob 可能属于一个还没进 L1 的发布
+		// mtime 护栏：晚于 mark 时刻写下的 blob 可能属于一个还没进 manifest 的发布
 		// （blob 先写、manifest 后写）。删它就是删掉一次成功的发布的内容 ——
 		// 宁可留到下一轮（那时它已经被引用或已经成为孤儿）。
-		if !st.ModTime().Before(p.started) {
+		if !st.ModTime().Before(cutoff) {
 			continue
 		}
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		quiet, err := s.removeBlobIfQuiet(path, p.epoch)
+		if !quiet {
+			s.logf("artifacts: gc: defer sweep (a write started mid-sweep)")
+			return true
+		}
+		if err != nil {
 			s.logf("artifacts: gc: remove blob %s: %v", path, err)
 		}
 	}
 	return p.sweepIdx >= len(p.sweep)
 }
 
-// pruneVersions 删除超出保留策略的版本目录（最近 retain 版 + 被引用版本）。
+// removeBlobIfQuiet 在 lockMu 下复核"没有在途写、参考集自本轮开跑后没动过"，再 unlink。
+//
+// 复核与 unlink 必须在同一个临界区里：beginWrite（登记 + epoch++）早于同一次写的
+// 任何 writeBlob，所以对一个 blob 只有两种可能 ——
+//   - 复核时看得见那次写 ⇒ 跳过；
+//   - 那次写在我们删完之后才登记 ⇒ 它随后的 writeBlob 先 stat 后写，会把同 hash 的
+//     内容原样写回来。
+//
+// 不存在"写方已经确认 blob 在、清扫又把它删了"的中间状态。lockMu 是叶子锁，临界区
+// 里只有一次 map 判断 + 一次 unlink；日志/回调一律放到锁外（logf 是宿主给的，
+// 不能保证它不回调本 store）。
+func (s *Store) removeBlobIfQuiet(path string, epoch uint64) (quiet bool, err error) {
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if len(s.inflight) > 0 || s.writeSeq != epoch {
+		return false, nil
+	}
+	if e := os.Remove(path); e != nil && !errors.Is(e, os.ErrNotExist) {
+		return true, e
+	}
+	return true, nil
+}
+
+// pruneVersions 删除超出保留策略的版本目录（最近 retain 版 + 被 pin 的版本）。
 //
 // 顺序上先于标记：删掉的版本若还被别处引用，下一阶段标记就不会包含它的 blob，
 // 而那些 blob 此时确实已经无人引用（引用它的版本刚被删）。
+//
+// pin 是**磁盘上的事实**（`<id>/v<N>/pinned`），不是内存 map：重启后它必须还在，
+// 否则"用户固定了 v3"会在下次开机时静默失效、v3 在第 11 次 publish 后消失。
 func (s *Store) pruneVersions(deadline time.Time) {
-	ids := s.artifactIDs()
-	s.lockMu.Lock()
-	refs := make(map[string]struct{}, len(s.refs))
-	for k := range s.refs {
-		refs[k] = struct{}{}
-	}
-	s.lockMu.Unlock()
-	for _, id := range ids {
+	for _, id := range s.artifactIDs() {
 		if time.Now().After(deadline) {
 			return
 		}
@@ -1650,15 +1877,33 @@ func (s *Store) pruneVersions(deadline time.Time) {
 		}
 		cut := len(versions) - s.retain
 		for _, v := range versions[:cut] {
-			if _, pinned := refs[corruptKey(id, v)]; pinned {
-				continue
+			if time.Now().After(deadline) {
+				return // pin 判定要读盘：一个一个来，保持可中断
 			}
-			dir := s.versionDir(id, v)
-			if err := os.RemoveAll(dir); err != nil {
-				s.logf("artifacts: gc: remove version dir %s: %v", dir, err)
+			if err := s.pruneVersion(id, v); err != nil {
+				s.logf("artifacts: gc: %v", err)
 			}
 		}
 	}
+}
+
+// pruneVersion 删一个版本目录，除非它被 pin。
+//
+// pin 判定与删除必须在同一把 pinMu 下：否则就有"判定时还没 pin、删完 pin 才落盘"的
+// 窗口，一次 SetVersionReferenced(true) 会静默失效（pin 住了，可版本已经没了）。
+// pinMu 只在这一处和 SetVersionReferenced 里用，临界区是一次 stat(+一次 writeAtomic)
+// 或一次 RemoveAll，不嵌套其它锁；删除失败也只把错误交回调用方去记日志。
+func (s *Store) pruneVersion(id ArtifactID, v int) error {
+	s.pinMu.Lock()
+	defer s.pinMu.Unlock()
+	if s.versionPinned(id, v) {
+		return nil
+	}
+	dir := s.versionDir(id, v)
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("remove version dir %s: %w", dir, err)
+	}
+	return nil
 }
 
 // listBlobs 列出 blobs/ 下所有内容文件（只取两字符分片里的常规文件）。
@@ -1700,13 +1945,41 @@ func (s *Store) artifactIDs() []ArtifactID {
 
 // gcPass 一轮 GC 的进度（可中断的核心：索引即断点）。
 type gcPass struct {
-	ids      []ArtifactID
-	mark     map[string]struct{}
+	ids  []ArtifactID
+	mark map[string]struct{}
+	// markedAt 每个 id 被 mark 的时刻（sweep 的 mtime 护栏口径，见 cutoff）。
+	markedAt map[ArtifactID]time.Time
 	started  time.Time
+	// epoch 本轮开跑时的写序号；清扫前与当前值比对，变过就整轮放弃（见 sweepStep 闸三）。
+	epoch uint64
+	// inflight 本轮 mark 期间撞上过在途写 ⇒ 标记集不完整 ⇒ 整轮不许清扫（闸一）。
+	inflight bool
 	pruneIdx int
 	markIdx  int
 	sweep    []string
 	sweepIdx int
+}
+
+// cutoff 本轮清扫的 mtime 下界。
+//
+// 口径是"每个 id 被 mark 的时刻"而不是"本轮开始的时刻"：对某个 id 来说，只有早于它
+// 被 mark 的 blob 才可能属于"mark 已经看漏了"的状态 —— 晚于那一刻写下的 blob 一定
+// 来自那一刻之后才开始的写，而那种写会推进 epoch，本轮在 sweepStep 的闸二/闸三里
+// 已经整轮放弃了。
+//
+// 但 blob 是内容寻址、跨 id 共享的：sweep 拿到一个 hash 时不知道它属于哪个 id
+// （去重让同一个 hash 同时被十个 id 引用），所以只能取所有 mark 时刻里**最早**的那个
+// 当全局下界，再与 pass 开始时刻取较早者。取值恒有 markedAt >= started，因此它不会让
+// 护栏比"pass.started"更松 —— 写成 min 是为了把"为什么是这一刻"钉在 mark 时刻上，
+// 而不是留一个与标记行为无关的常量；真正的收口在 sweepStep 的三道闸。
+func (p *gcPass) cutoff() time.Time {
+	c := p.started
+	for _, at := range p.markedAt {
+		if at.Before(c) {
+			c = at
+		}
+	}
+	return c
 }
 
 // ——————————————————————————— 小工具 ———————————————————————————
