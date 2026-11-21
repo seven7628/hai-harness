@@ -33,6 +33,9 @@
 | `0517fe7` | 写守卫在生产里从未激活（§8.2 整套机制等于不存在）→ `Engine.SetWriteGuard` + 单一装配点 + 选区提交激活 + AgentEnd/删除会话解除；`artifact_refs_get` 恒空（`Refs` 从未赋值）→ 投影接线 |
 | `0c2b8a0` | 选区注入"先标已发再入队"→ 发送失败即静默丢引用 → 改为入队成功后 `MarkSent`（3 条发送路径）；导出把"文件不在版本里"误报 `VERSION_GONE` → `ErrFileNotFound` |
 | `e251f45` | **U1**：点卡片打开产物预览标签（本地 HTTP 预览宿主 + Electron `WebContentsView`，非 iframe）；IPC/transport/store/页面/标题全部接线 |
+| `d720b61` | **S1**：选区 chip 全链路（宿主接收 POST → bridge 事件 → chip 解析 → Composer chip 条 → 引用表 `replace` 全量语义）+ **版本 pin**（选区提交 pin、run 收尾释放） |
+| `2a78ec0` | **GC 两条 P0**：mark/sweep 三闸（在途写 / epoch / unlink 前锁内复核）+ 被引用版本持久 pin（`<id>/v<N>/pinned`，跨重启有效） |
+| `1426f45` | **X2**：`artifact_cmd_export` + `artifact_export` 工具（格式/落点/命名只写一份，HTML 剥注入、Markdown warnings、ZIP 只含快照） |
 
 **可用**：产物可发现（bash/脚本/rm/mv 都能检出）→ 可版本化 → 可管理（卡片/封面/搜索/排序/重命名/删除/只读态）
 → 可预览（签名 URL + view_token + SSE reload + inspector 注入）→ 可引用（`artifact_cmd_selection` →
@@ -267,6 +270,10 @@ PERF_LAB=1 go test ./agents/ -run 'TestPerfGate06' -v -count 1
 
 ### 5.1 性能结论与必须的动作
 
+> **口径（2026-11-20 决策）**：性能不是死目标 —— 尽最大努力优化，不为了一个数字改存储结构。
+> 因此 #1c（崩溃重启 1396ms）与 #8（读缓存）都按"先优化、必要时再评估"处理，
+> 不触发 §20.6 的"回 §22 重评存储结构"强制条款。
+
 **唯二越线项**（其余 6 项达标或边际达标）：
 
 1. **崩溃重启的索引重建 1396ms / 门槛 150ms（9.3 倍）** —— `store.go:1358-1408` 的同步对账对
@@ -323,6 +330,9 @@ PERF_LAB=1 go test ./agents/ -run 'TestPerfGate06' -v -count 1
 | 导出把"文件不在版本里"报成 `ErrVersionNotFound` | `export.go:267` | 改 `ErrFileNotFound`（与 `read.go` 三分法一致） | `0c2b8a0` |
 
 ### 6.2 未修，但**必须**在下一个批次处理（P0）
+
+> ✅ 本节两条 P0 已在 `2a78ec0` 修掉（实现见该 commit；三闸 + 持久 pin，含变异验证）。
+> 下面保留原始问题描述作为背景。
 
 **A. GC 的 mark/sweep 与 publish 的写序之间有窗口，会删掉仍被 manifest 引用的 blob**
 
