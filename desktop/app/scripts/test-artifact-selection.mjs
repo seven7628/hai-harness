@@ -32,6 +32,11 @@ const selections = []
 global.window = {
   desktop: {
     command: async () => ({ ok: true }),
+    artifactGet: async (req) => {
+      // 版本清单：art_1 只有 v2/v3（v1 已被回收），供"chip 失效"用例判断。
+      if (req.id === 'art_1') return { ok: true, versions: [{ version: 2, versionId: 'a' }, { version: 3, versionId: 'b' }], files: [], artifact: { id: 'art_1', latest: 3 } }
+      return { ok: false, error: 'not found', code: 'NOT_FOUND' }
+    },
     artifactSelectionSet: async (req) => {
       selections.push(req)
       return { ok: true }
@@ -182,6 +187,33 @@ async function main() {
   assert(useAppStore.getState().artifactChips.length === 0, 'kind=none 必须清空 chips')
   assert(selections.length === 1 && selections[0].refs.length === 0 && selections[0].replace === true,
     '清空也必须上报（replace + 空 refs），否则桥里还留着旧选区')
+
+  // ===== chip 失效标记（§5.6）：引用的版本已被回收 → 标红；仍在的版本不标 =====
+  // 注意：选区消息是**全量**语义（每次替换），所以 v1 与 v3 必须分两次上报、各自校验。
+  useAppStore.setState({
+    workspace: '/mock/ws', activeSessionId: 's1', artifactChips: [], artifactChipGone: {}, toast: null,
+  })
+  useAppStore.getState().applyArtifactSelection('/mock/ws', msg({
+    artifactId: 'art_1', version: 1, kind: 'element', refs: [{ kind: 'element', selector: '#old' }],
+  }))
+  await new Promise((r) => setTimeout(r, 80))
+  let gone = useAppStore.getState().artifactChipGone
+  assert(Object.keys(gone).some((k) => k.includes('#old')), `v1 已被回收 → chip 必须标失效：${JSON.stringify(gone)}`)
+
+  useAppStore.getState().applyArtifactSelection('/mock/ws', msg({
+    artifactId: 'art_1', version: 3, kind: 'element', refs: [{ kind: 'element', selector: '#new' }],
+  }))
+  await new Promise((r) => setTimeout(r, 80))
+  gone = useAppStore.getState().artifactChipGone
+  assert(!Object.keys(gone).some((k) => k.includes('#new')), `v3 仍在 → 不该标失效：${JSON.stringify(gone)}`)
+
+  // 产物整个查不到（NOT_FOUND）→ 不标（交给发送时的错误码，避免列表未同步时误标）
+  useAppStore.getState().applyArtifactSelection('/mock/ws', msg({
+    artifactId: 'art_404', version: 1, kind: 'element', refs: [{ kind: 'element', selector: '#x' }],
+  }))
+  await new Promise((r) => setTimeout(r, 80))
+  gone = useAppStore.getState().artifactChipGone
+  assert(!Object.keys(gone).some((k) => k.includes('art_404')), '产物查不到时不要瞎标失效')
 
   console.log(`PASS ${pass} 项断言（S1 选区 chip）`)
 }

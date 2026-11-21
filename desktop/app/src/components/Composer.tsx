@@ -295,6 +295,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   // 预览选区 chips（S1）：真值在 store（右栏预览是另一棵组件树），这里只渲染与删。
   const artifactChips = useAppStore((s) => s.artifactChips)
   const removeArtifactChip = useAppStore((s) => s.removeArtifactChip)
+  const chipGone = useAppStore((s) => s.artifactChipGone)
   // 插件引用的来源 chips（与上面几份草稿同构：按 draftKey 分域，切会话各自恢复）。
   const [draftQuotes, setDraftQuotes] = useState<Record<string, DraftQuote[]>>({})
   const quotes = draftQuotes[draftKey] ?? NO_QUOTES
@@ -1547,13 +1548,14 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
             {/* 预览里的选区（S1）：chip 只表示"我要引用这个元素/这段文本"，正文由 bridge 在
                 发送时统一注入 <selection>（D7：前端永远不拼正文，否则重试/队列/回放各拼一遍）。
                 × 删 chip 会立刻把**剩下的全量**重报给 bridge —— 用户删掉的选区不能再被注入。 */}
-            {artifactChips.map((c) => (
+            {artifactChips.map((c) => { const gone = !!chipGone[c.key]; return (
               <div
-                className="attach-chip doc-chip artifact-chip"
+                className={`attach-chip doc-chip artifact-chip${gone ? ' gone' : ''}`}
                 role="listitem"
                 key={c.key}
                 data-artifact-chip={c.artifactId}
-                title={`${c.label}\n${t('artifacts.selection.hint')}`}
+                data-gone={gone ? '1' : undefined}
+                title={`${c.label}\n${gone ? t('artifacts.selection.goneHint') : t('artifacts.selection.hint')}`}
               >
                 <span className="doc-chip-name">{c.label}</span>
                 {c.version > 0 && <span className="doc-chip-size">v{c.version}</span>}
@@ -1564,7 +1566,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                   title={t('artifacts.selection.remove')}
                 >×</button>
               </div>
-            ))}
+            )})}
             {/* 插件面板引用进来的文本（composer.quote）：只标来源，**不重复正文**
                 （正文已经在输入框里，用户可以照常编辑）。× 只摘 chip、不动正文 ——
                 删用户可能已经改过的文字比留一个多余的标更糟。 */}

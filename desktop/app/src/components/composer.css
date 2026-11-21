@@ -1,0 +1,5 @@
+
+/* 失效的选区 chip（引用的版本已被回收）：整条降饱和 + 红边，点击仍可删除。
+   不用 color:red 覆盖正文：chip 是"可删的旧物"，不是错误提示。 */
+.artifact-chip.gone { opacity: .65; border-color: color-mix(in srgb, var(--bad, #f85149) 45%, transparent); }
+.artifact-chip.gone .doc-chip-name { text-decoration: line-through; }

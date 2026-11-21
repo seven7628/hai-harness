@@ -3490,6 +3490,11 @@ export interface AppState {
    * （卡片就在眼前），而别的会话发布若什么都不显示，用户会以为没发布成功。
    */
   artifactUnread: Record<string, number>
+  /**
+   * 已失效的 chip（key → true）：引用的版本已被保留策略回收（§5.6），发送时 bridge 只会
+   * 回 VERSION_GONE。用户在**发送之前**就该看到（否则模型收到一个指向不存在版本的引用）。
+   */
+  artifactChipGone: Record<string, boolean>
   // 封面缓存（键 = `${id}@${hash}`，LRU 200）：键里带哈希，所以「同一 id 换了封面」自然
   // 分两条记录 —— 用 id 当键就得在每次版本变更时手工失效，漏一次就是旧图配新标题。
   artifactCovers: Map<string, string>
@@ -3991,6 +3996,8 @@ export interface AppState {
    * 而"跨工作区丢弃 / none 清空 / 立刻同步 bridge"这三条都值得单测。
    */
   applyArtifactSelection(workspace: string, message: unknown): void
+  /** 校验当前 chips 引用的版本是否还在（§5.6）：不在 → 标记失效（chip 变红）。 */
+  validateArtifactChips(): Promise<void>
   /** 记录一次发布事件（§20.3）：非当前会话 → 未读计数 +1；当前会话 → 忽略。 */
   noteArtifactPublished(workspace: string, sessionID: string, artifactID: string): void
   /** 清空未读（进管理页 = 已看）。 */
@@ -10691,6 +10698,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   artifactChips: [],
   artifactGone: {},
   artifactUnread: {},
+  artifactChipGone: {},
   settings: DEFAULT_SETTINGS,
   meshStatus: null,
   toast: null,
@@ -13405,7 +13413,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 尾斜杠不算不同工作区（同一个目录的两种写法）；跨工作区的事件直接丢 ——
     // 另一个工作区的产物 id 在本会话里不存在，留着只会在发送时变成"产物不存在"。
     if (evWs && cur && evWs.replace(/\/+$/, '') !== cur.replace(/\/+$/, '')) return
-    set({ artifactChips: chipsFromSelectionMessage(message) })
+    const chips = chipsFromSelectionMessage(message)
+    set({ artifactChips: chips, artifactChipGone: {} })
+    // 版本校验是异步的（每个产物一次 IPC），不挡事件处理；结果只影响 chip 的红标。
+    void get().validateArtifactChips()
     // 立刻让 bridge 的引用表与 UI 对齐（发送时由 injectSelection 统一注入正文）。
     // 失败不打扰用户：chip 仍在，发送时 bridge 会回 BAD_REQUEST，前端按错误码提示。
     void get().syncArtifactChips()
@@ -13421,6 +13432,26 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({ artifactUnread: { ...s.artifactUnread, [artifactID]: (s.artifactUnread[artifactID] ?? 0) + 1 } }))
   },
   clearArtifactUnread: () => set({ artifactUnread: {} }),
+  validateArtifactChips: async () => {
+    const chips = get().artifactChips
+    if (!chips.length) return
+    // 每个产物只查一次（同一产物多个元素共用一次版本清单）。
+    const ids = [...new Set(chips.map((c) => c.artifactId))]
+    const versionsOf = new Map<string, Set<number>>()
+    await Promise.all(ids.map(async (id) => {
+      const r = await transport.artifactGet({ id })
+      if (!r.ok || !r.versions) return // 查不到（产物已删/别的会话）→ 不标，交给发送时错误码
+      versionsOf.set(id, new Set(r.versions.map((v) => v.version)))
+    }))
+    if (versionsOf.size === 0) return
+    const gone: Record<string, boolean> = {}
+    for (const c of chips) {
+      const set = versionsOf.get(c.artifactId)
+      if (set && c.version > 0 && !set.has(c.version)) gone[c.key] = true
+    }
+    // 只在 chips 没被换掉时写回（异步期间用户可能又选了一条）。
+    if (get().artifactChips === chips) set({ artifactChipGone: gone })
+  },
   // syncArtifactChips：把**当前** chips 全量写给 bridge（replace 语义）。
   //
   // 为什么是全量而不是"加一条/删一条"：引用表的真相在前端 chip 列表（用户看得见、删得掉）。

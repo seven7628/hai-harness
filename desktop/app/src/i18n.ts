@@ -2518,6 +2518,7 @@ const zh: Record<string, string> = {
   'artifacts.page.exportUnsupported': '这个格式暂不支持导出（支持 HTML / Markdown / ZIP）',
   'artifacts.selection.remove': '移除这个选区',
   'artifacts.selection.hint': '预览里选中的元素/文本，发送时作为 <selection> 附给模型',
+  'artifacts.selection.goneHint': '这一版已被回收，引用不再有效；请打开最新版重选。',
 
 }
 
@@ -4957,6 +4958,7 @@ const en: Record<string, string> = {
   'artifacts.page.exportUnsupported': 'This format cannot be exported (HTML / Markdown / ZIP)',
   'artifacts.selection.remove': 'Remove this selection',
   'artifacts.selection.hint': 'Elements/text selected in the preview are attached to your message as <selection>',
+  'artifacts.selection.goneHint': 'This version has been pruned; the reference is no longer valid. Re-select on the latest version.',
 
 }
 
