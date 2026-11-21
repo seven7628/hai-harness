@@ -1,6 +1,6 @@
 package artifacts
 
-// export.go 产物导出（§16）：HTML 单文件、Markdown、ZIP。
+// export.go 产物导出（§16）：HTML 单文件、Markdown、ZIP（design 是画板包，见 ExportZip）。
 //
 // 三条不可协商的前提（§16.2）：
 //  1. **只读版本快照**：本文件只通过 ver.Files 取文件，绝不碰产物区（工作区）。
@@ -18,6 +18,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -49,7 +50,7 @@ const (
 // ErrTooLarge 导出的单个文件超过 50MB（§6.7 TOO_LARGE）。
 var ErrTooLarge = errors.New("artifact export too large")
 
-// ErrUnsupported 该产物类型不支持这种导出格式（§6.7 UNSUPPORTED；§16.1 design 的 Markdown）。
+// ErrUnsupported 该产物类型不支持这种导出格式（§6.7 UNSUPPORTED；§16.1 design 的 HTML/Markdown）。
 var ErrUnsupported = errors.New("artifact export unsupported")
 
 // FileSource 版本库存取的读接口：按 (产物, 版本, 相对路径) 取字节。
@@ -77,6 +78,12 @@ type ExportResult struct {
 // 以及 CSS（外链与 `<style>`/`style=` 属性）里的 `url(...)`。
 // 剥离：`data-src`、`data-nid`、注入的 `__inspector.js` 脚本、`<base>`。
 func ExportHTML(src FileSource, art Artifact, ver ArtifactVersion, dst string) (ExportResult, error) {
+	// D3-A Slice 5 / §16.1：design 的 HTML 列是 UNSUPPORTED。一份 design 是多块画板
+	// + 共享资产，压成单个 .html 只能留下其中一块（其余画板静默消失）；判定放在
+	// 读文件之前，因为这是 (type, format) 的格式矩阵结论，不是这一版内容的问题。
+	if art.Type == TypeDesign {
+		return ExportResult{}, fmt.Errorf("%w: design artifacts have no single-file html export (use zip)", ErrUnsupported)
+	}
 	r, err := newExportRun(src, art, ver)
 	if err != nil {
 		return ExportResult{}, err
@@ -122,7 +129,9 @@ func ExportMarkdown(src FileSource, art Artifact, ver ArtifactVersion, dst strin
 	}
 	if art.Type == TypeDesign {
 		// §16.1：design 的 Markdown 列是 UNSUPPORTED（按画板分节没有文本等价物）。
-		return ExportResult{}, fmt.Errorf("%w: design artifacts have no markdown equivalent (use PDF or PNG)", ErrUnsupported)
+		// 提示语指向 zip：design 的 PDF/PNG 列同样不存在，让用户去试一个也不支持的
+		// 格式只会多一次失败（Slice 5 的格式矩阵里 design 只有 zip）。
+		return ExportResult{}, fmt.Errorf("%w: design artifacts have no markdown equivalent (use zip)", ErrUnsupported)
 	}
 	ext := strings.ToLower(path.Ext(r.entry))
 	if ext == ".md" || ext == ".markdown" || art.Type == TypeMarkdown {
@@ -131,17 +140,48 @@ func ExportMarkdown(src FileSource, art Artifact, ver ArtifactVersion, dst strin
 	return r.exportMarkdownFromHTML(dst)
 }
 
-// ExportZip 把版本快照原样打成一个 ZIP（§16.2 约束 10：只打 Files）。
+// ExportZip 把版本快照打成一个 ZIP（§16.2 约束 10：只打 Files）。
 //
-// 不含 verify 截图、封面、注入脚本 —— 它们本来就不在 ver.Files 里，这里不做任何
-// "补充收集"，因此条目数恒等于 len(ver.Files)。目录结构按入口所在目录为根保留：
-// 导出一个产物得到的是"解压即站点"，而不是 `artifacts/demo/...` 这种工作区前缀。
+// 两种形状，由 type 决定（与闭包/改稿范围同一个判据，见 ArtifactRootFor）：
+//
+//	非 design（Slice 5 之前的行为，一个字没改）：条目数恒等于 len(ver.Files)，
+//	          目录结构按入口所在目录为根保留 —— 解压即站点，而不是
+//	          `artifacts/demo/...` 这种工作区前缀。
+//
+//	design（D3-A Slice 5）：导出的是**画板包**，ZIP 根 = 产物根（`boards/` 的父目录）：
+//
+//	    boards/**            画板与共享资产（boards/assets/**）
+//	    design-system.json   设计系统 tokens（存在时；本文件只按名字收，不解析）
+//	    design.json          模型写的原始画板清单（存在时，见下）
+//	    boards.json          **生成**的已解析画板清单（见 buildBoardsManifest）
+//
+// 为什么 design 以产物根而不是入口目录为根：design 的入口通常就是
+// `boards/<id>.html`，以入口目录为根会得到 `home.html` + `assets/…` —— 解压后既没有
+// "这是哪块板"的信息，boards.json 里的 entry 也指不回 `boards/`。
+//
+// 为什么保留 design.json（计划 §6 的清单里只写了 boards/** + design-system.json +
+// boards.json）：design 是**唯一**能落地的导出格式（html/markdown 都 UNSUPPORTED），
+// 而 design.json 是模型亲手写的原始标注；只导出生成的 boards.json 会让用户拿到一份
+// 无法再编辑/再发布的副本。两份清单的分工写在文件里：design.json = 输入（标注），
+// boards.json = 输出（文件事实 + 标注合并后的结果）。
+//
+// 不导出的根文件：入口页（`index.html`，封面/导航，不是画板）、README 等。计划 §6
+// 只要求画板与设计系统；多带一个根页面会让"解压即画板包"的契约变模糊。根文件是
+// 显式白名单（design.json / design-system.json / boards/**），新增一个要改这里。
 func ExportZip(src FileSource, art Artifact, ver ArtifactVersion, dst string) (ExportResult, error) {
 	r, err := newExportRun(src, art, ver)
 	if err != nil {
 		return ExportResult{}, err
 	}
-	paths := ver.FilePaths()
+	if art.Type == TypeDesign {
+		return r.exportDesignZip(dst)
+	}
+	return r.exportSnapshotZip(dst)
+}
+
+// exportSnapshotZip 非 design 的 ZIP：逐文件原样打包（条目名见 ExportZip 注释）。
+func (r *exportRun) exportSnapshotZip(dst string) (ExportResult, error) {
+	paths := r.ver.FilePaths()
 	entries := make([]string, len(paths))
 	seen := make(map[string]string, len(paths))
 	for i, rel := range paths {
@@ -162,18 +202,7 @@ func ExportZip(src FileSource, art Artifact, ver ArtifactVersion, dst string) (E
 			if err != nil {
 				return err
 			}
-			total += int64(len(b))
-			if total > maxExportZipBytes {
-				return fmt.Errorf("%w: zip exceeds %d bytes", ErrTooLarge, maxExportZipBytes)
-			}
-			f, err := zw.CreateHeader(&zip.FileHeader{
-				Name:   entries[i],
-				Method: zip.Deflate,
-			})
-			if err != nil {
-				return err
-			}
-			if _, err := f.Write(b); err != nil {
+			if err := writeZipEntry(zw, entries[i], b, &total); err != nil {
 				return err
 			}
 		}
@@ -183,6 +212,238 @@ func ExportZip(src FileSource, art Artifact, ver ArtifactVersion, dst string) (E
 		return ExportResult{}, err
 	}
 	return ExportResult{Path: absPath(dst), Bytes: n, Warnings: r.warnings()}, nil
+}
+
+// exportDesignZip 画板包（见 ExportZip 注释的形状与理由）。
+//
+// 条目只来自两处：产物根下的白名单文件，以及生成的 boards.json。名字一律由
+// zipNameUnderRoot 映射，**不接受**调用方给的路径 —— 这是这条路径上唯一的 zip-slip
+// 面（版本键里出现 `..` 或绝对路径时直接丢弃该条目，而不是"修好"它）。
+//
+// HTML 条目剥 data-src/data-nid（宿主注入/stamping 写的元数据，不是源码）；其余
+// 资产逐字节保留（字体/图片的字节变了就等于换了一张图）。
+func (r *exportRun) exportDesignZip(dst string) (ExportResult, error) {
+	// ArtifactRootFor 已经归一化（"": 工作区根；否则无首尾斜杠的相对目录）。
+	root := ArtifactRootFor(r.entry, TypeDesign)
+	type designZipEntry struct {
+		name string // ZIP 内名字（相对产物根）
+		rel  string // 版本快照键（工作区相对）
+	}
+	entries := make([]designZipEntry, 0, len(r.ver.Files))
+	for _, rel := range r.ver.FilePaths() {
+		name, ok := zipNameUnderRoot(root, rel)
+		if !ok {
+			// 产物根之外的文件按设计不导出（不吵）；但非法/非规范化键是坏数据，
+			// 静默少一个文件是导出最难查的问题，所以要说出来。
+			if clean, err := NormalizeRel(rel); err != nil || clean != rel {
+				r.warnf("跳过非法或非规范化的版本路径 %q", rel)
+			}
+			continue
+		}
+		if name == exportBoardsManifestFile {
+			// 产物根自带一个 boards.json：生成的那份才是契约（消费侧只认它），
+			// 覆盖并留 warning，而不是让两个同名条目在包里打架。
+			r.warnf("产物根已有 %s，导出时以生成的画板清单覆盖", exportBoardsManifestFile)
+			continue
+		}
+		if !isDesignExportFile(name) {
+			continue
+		}
+		entries = append(entries, designZipEntry{name: name, rel: rel})
+	}
+	manifest, err := r.buildBoardsManifest(root)
+	if err != nil {
+		return ExportResult{}, err
+	}
+	var total int64
+	n, err := writeExportFile(dst, func(w io.Writer) error {
+		zw := zip.NewWriter(w)
+		for _, e := range entries {
+			b, err := r.read(e.rel)
+			if err != nil {
+				return err
+			}
+			if IsHTMLDocument(e.name) {
+				b = stripExportHostAttrs(b)
+			}
+			if err := writeZipEntry(zw, e.name, b, &total); err != nil {
+				return err
+			}
+		}
+		if err := writeZipEntry(zw, exportBoardsManifestFile, manifest, &total); err != nil {
+			return err
+		}
+		return zw.Close()
+	})
+	if err != nil {
+		return ExportResult{}, err
+	}
+	return ExportResult{Path: absPath(dst), Bytes: n, Warnings: r.warnings()}, nil
+}
+
+const (
+	// exportBoardsManifestFile 导出的已解析画板清单（生成文件，位于 ZIP 根）。
+	exportBoardsManifestFile = "boards.json"
+)
+
+// designBoardsManifest 是 `boards.json` 的形状。
+//
+// 与 design.json 同一代 schema（designManifestSchema），但语义是**已解析**：
+//   - boards 来自文件事实（`boards/<id>.html` 存在 = 板存在），再按 design.json
+//     合并标题/顺序/尺寸（MergeDesignManifest）—— 清单里写了但文件没有的板不会出现；
+//   - entry 是 **ZIP 内相对路径**（`boards/home.html`），不是 design.json 里的工作区
+//     相对路径：解压后没有工作区，`artifacts/landing/boards/home.html` 指不到任何文件；
+//   - boards 恒为数组（空时 `[]` 而不是 null）：消费侧可以直接 `.length` / `.map()`。
+//
+// 字段顺序由 struct 固定、boards 顺序由 sortBoards 固定 → 同一份版本两次导出得到
+// 逐字节相同的 boards.json（可复现，便于测试与 diff）。
+type designBoardsManifest struct {
+	Schema       int     `json:"schema"`
+	Title        string  `json:"title,omitempty"`
+	DefaultBoard string  `json:"default_board,omitempty"`
+	Boards       []Board `json:"boards"`
+}
+
+// buildBoardsManifest 生成 boards.json 的字节。
+//
+// design.json 的两种坏数据都**降级而不是失败**（导出的主体是画板文件，元数据坏了
+// 不该让人拿不到画板）：读不到 / 解析不了 → warning + 只按文件推导；schema 比本进程
+// 新 → ParseDesignManifest 已拒绝，同样降级。
+func (r *exportRun) buildBoardsManifest(root string) ([]byte, error) {
+	files := make(map[string]string, len(r.ver.Files))
+	for rel, hash := range r.ver.Files {
+		name, ok := zipNameUnderRoot(root, rel)
+		if !ok || !strings.HasPrefix(name, DesignBoardsDir+"/") {
+			continue
+		}
+		files[rel] = hash
+	}
+	boards := BoardsFromFiles(files)
+	out := designBoardsManifest{Schema: designManifestSchema}
+	manifestRel := path.Join(root, DesignManifestFile)
+	if _, inSnapshot := r.ver.Files[manifestRel]; inSnapshot {
+		b, err := r.read(manifestRel)
+		if err != nil {
+			r.warnf("%s 读取失败，boards.json 只按文件推导：%v", DesignManifestFile, err)
+		} else if m, perr := ParseDesignManifest(b); perr != nil {
+			r.warnf("%s 解析失败，boards.json 只按文件推导：%v", DesignManifestFile, perr)
+		} else {
+			out.Title = m.Title
+			out.DefaultBoard = m.DefaultBoard
+			boards = MergeDesignManifest(boards, m)
+		}
+	}
+	out.Boards = make([]Board, 0, len(boards))
+	for _, b := range boards {
+		name, ok := zipNameUnderRoot(root, b.Entry)
+		if !ok {
+			continue // 理论上不可达：boards 是从已过滤的文件集合推导出来的
+		}
+		b.Entry = name
+		out.Boards = append(out.Boards, b)
+	}
+	if out.DefaultBoard != "" && !boardsContainID(out.Boards, out.DefaultBoard) {
+		// 默认板指向一块不存在的板：已解析清单不该留一个打开必 404 的默认项。
+		out.DefaultBoard = ""
+	}
+	b, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("artifacts: marshal %s: %w", exportBoardsManifestFile, err)
+	}
+	return append(b, '\n'), nil
+}
+
+// isDesignExportFile design ZIP 的根文件白名单（见 ExportZip 注释）。
+func isDesignExportFile(name string) bool {
+	if name == DesignManifestFile || name == DesignSystemFile {
+		return true
+	}
+	return strings.HasPrefix(name, DesignBoardsDir+"/")
+}
+
+// zipNameUnderRoot 把版本快照键映射成"落在 root 之内"的 ZIP 条目名。
+//
+// 路径安全的两道闸都在这里：
+//   - 快照键先过 NormalizeRel（拒绝绝对路径、NUL 与 `..` 逃逸），且要求归一化后
+//     与原文相同 —— 非规范化键（`./a`、`a/../b`）在版本库里本来就是坏数据（r.read
+//     也按规范化键查 Files），导出时丢弃而不是替它猜一个目标；
+//   - 名字必须是 root 的**子路径**；映射后再归一化一次并比对，保证 `name` 不会
+//     以 `../` 开头或等于 `.`。
+func zipNameUnderRoot(root, rel string) (string, bool) {
+	clean, err := NormalizeRel(rel)
+	if err != nil || clean != rel {
+		return "", false
+	}
+	name := clean
+	if root != "" {
+		if !strings.HasPrefix(clean, root+"/") {
+			return "", false
+		}
+		name = clean[len(root)+1:]
+	}
+	if name == "" || name == "." || name == DesignBoardsDir {
+		return "", false
+	}
+	if got, err := NormalizeRel(name); err != nil || got != name {
+		return "", false
+	}
+	return name, true
+}
+
+// stripExportHostAttrs 字节保真地剥掉 `data-src`（预览注入）与 `data-nid`（stamping）。
+//
+// 与 StripStampedBytes 共用 stripAttrFromTag 这条扫描器，而不是解析成 DOM 再
+// Render：导出的是**产物源码**，重排属性/统一引号/重写实体会让导出的画板与源文件
+// 不再逐字节可比（diff、再发布、按 data-src 回查源码都依赖这一点）。文本、注释、
+// 结束标签与其余属性原样带出；tokenizer 未消费的尾部残片也原样带出，绝不丢字节。
+//
+// 只删这两个精确名字（大小写不敏感，见 stripAttrFromTag 的 EqualFold）：
+// `data-component` 之类是页面自己的属性，不在剥离表里。
+func stripExportHostAttrs(src []byte) []byte {
+	z := html.NewTokenizer(bytes.NewReader(src))
+	var buf bytes.Buffer
+	buf.Grow(len(src))
+	consumed := 0
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			buf.Write(src[consumed:])
+			break
+		}
+		raw := z.Raw()
+		consumed += len(raw)
+		if tt == html.StartTagToken || tt == html.SelfClosingTagToken {
+			raw = stripAttrFromTag(raw, "data-src")
+			raw = stripAttrFromTag(raw, "data-nid")
+		}
+		buf.Write(raw)
+	}
+	return buf.Bytes()
+}
+
+// writeZipEntry 写一个条目，并把**未压缩**字节计入总上限（§16.2 约束 5）。
+//
+// 计数放在写之前：超过 200MB 时连最后那个条目都不写，而不是先落盘再报错。
+func writeZipEntry(zw *zip.Writer, name string, b []byte, total *int64) error {
+	*total += int64(len(b))
+	if *total > maxExportZipBytes {
+		return fmt.Errorf("%w: zip exceeds %d bytes", ErrTooLarge, maxExportZipBytes)
+	}
+	f, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate})
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	return err
+}
+
+func boardsContainID(boards []Board, id string) bool {
+	for _, b := range boards {
+		if b.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // ExportFileName 规范导出文件名 `<title>-<versionShort>.<ext>`（§16.2 约束 4）。

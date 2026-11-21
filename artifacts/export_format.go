@@ -69,6 +69,10 @@ func (f ExportFormat) Ext() string {
 // 只读 ver.Files（版本快照），不碰产物区源码（§16.2 约束 1）；dstDir 不存在时由
 // writeExportFile 建目录。未知 format 返回 ErrUnsupported 而不是 panic —— 命令面与
 // 工具面都可能在 `switch` 之外被调用（脚本/测试），默认分支必须是一个可翻译的错误。
+//
+// 产物类型 × 格式的矩阵**不在这里**：design 的 html/markdown 由 ExportHTML /
+// ExportMarkdown 自己返回 ErrUnsupported（Slice 5）。这里只认 format 这一个维度，
+// 否则同一张矩阵会分散到两个 switch，改一处漏一处就是"命令面能导、工具面不能导"。
 func ExportSnapshot(src FileSource, art Artifact, ver ArtifactVersion, format ExportFormat, dstDir string) (ExportResult, error) {
 	// 先选函数、再拼落点：未知 format 在碰文件系统之前就被拒绝（Ext() 对未知值
 	// 没有意义，不能让它先拼出一个 ".html" 的名字再报错）。
