@@ -536,6 +536,8 @@ func (m *manager) artifactCmdGet(c command) {
 	boards := []artifacts.Board{}
 	if a.Type == artifacts.TypeDesign {
 		boards = artifacts.BoardsFromFiles(files)
+		root := artifacts.ArtifactRootFor(a.Entry, a.Type)
+		boards = designBoardsWithManifest(st, id, want, root, boards)
 	}
 	// 设计系统摘要必须跟着**所选版本**走：a.DesignSystem 是 Latest 的派生缓存，
 	// 抽屉回看 v3 时拿它会把 v5 的 tokens 冒充成 v3 的。旧版本按 manifest 读一次
@@ -2008,6 +2010,26 @@ func (m *manager) previewHostIfAny(ws string) *PreviewHost {
 	return m.previewHosts[ws]
 }
 
+// designBoardsWithManifest 把 design.json 的标题/顺序/尺寸合并到文件事实派生的画板列表。
+//
+// DesignCapabilityFor 是纯函数（只有版本文件路径，没有字节），所以它只能给出 id/entry；
+// 标题是 design.json 的标注，必须在 bridge 这一层补。解析失败时**保留文件事实**：
+// 一份坏 manifest 不该让预览打不开，画板仍可按 id 显示。
+func designBoardsWithManifest(st *artifacts.Store, id artifacts.ArtifactID, version int, root string, boards []artifacts.Board) []artifacts.Board {
+	if len(boards) == 0 {
+		return boards
+	}
+	raw, err := st.ReadVersionFile(id, version, path.Join(root, artifacts.DesignManifestFile))
+	if err != nil {
+		return boards
+	}
+	m, err := artifacts.ParseDesignManifest(raw)
+	if err != nil {
+		return boards
+	}
+	return artifacts.MergeDesignManifest(boards, m)
+}
+
 // artifactCmdPreview `artifact_cmd_preview`：给一个产物/版本换一条可打开的预览地址。
 //
 // 返回 `{ok, url, viewToken, expiresAt, version, versionId, design}`：
@@ -2066,6 +2088,14 @@ func (m *manager) artifactCmdPreview(c command) {
 		}
 	}
 	design := artifacts.DesignCapabilityFor(open.Artifact, open.Version, docRel, open.Partial)
+	if open.Artifact.Type == artifacts.TypeDesign {
+		// previewHost 自己持有 store，但 m.artifactStores 可能还没登记（首次预览）；
+		// 用 artifactStore 走同一条懒打开路径，否则标题合并会因为 st=nil 静默跳过。
+		if st, serr := m.artifactStore(ws); serr == nil && st != nil {
+			root := artifacts.ArtifactRootFor(open.Version.Entry, artifacts.TypeDesign)
+			design.Boards = designBoardsWithManifest(st, open.Artifact.ID, open.Version.Version, root, design.Boards)
+		}
+	}
 	m.resp(c, true, "", map[string]any{
 		"ok":        true,
 		"url":       open.URL,

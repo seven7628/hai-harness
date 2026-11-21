@@ -15795,6 +15795,9 @@ body.is-electron .page-head {
   background: color-mix(in srgb, var(--paper-2) 86%, transparent);
   border-bottom: 1px solid var(--border);
   backdrop-filter: blur(8px);
+  /* 画板切换的紧凑档位按**工具条自身宽度**判定（见文件下方 @container art-toolbar）。 */
+  container-type: inline-size;
+  container-name: art-toolbar;
 }
 .artifact-toolbar .at-kind {
   flex: 0 0 auto;
@@ -15881,6 +15884,187 @@ body.is-electron .page-head {
   color: var(--text);
 }
 .artifact-toolbar .at-action:disabled { opacity: 0.35; cursor: default; }
+/* —— D3-A Slice 6a 画板切换（多板产物的工具条控件）——
+   触发钮与 at-design 同高同圆角（28px/8px），标签可截断：右栏最窄 320px 时
+   「类型 + v3 + 画板名 + 设计 + 导出 + 刷新」必须都还在（名字让位，动作不让位）。
+   浮层是 portal 到 body 的 fixed 面板（见 ArtifactBoardSwitcher 的文件头）。 */
+.artifact-toolbar .at-boards {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 7px 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--paper-3);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.artifact-toolbar .at-boards:hover:not(:disabled),
+.artifact-toolbar .at-boards.open {
+  background: var(--paper-2);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.artifact-toolbar .at-boards:disabled,
+.artifact-toolbar .at-boards.blocked { opacity: 0.45; cursor: default; }
+/* 焦点环：键盘用户必须看得出"我现在在画板按钮上"（工具条里按钮密集）。 */
+.artifact-toolbar .at-boards:focus-visible {
+  outline: none;
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-weak);
+}
+.at-boards-label {
+  min-width: 0;
+  max-width: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 「N」= 这块产物有几块画板（宽档位里它是数量徽标，窄档位里换成「N 板」）。 */
+.at-boards-count {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  color: var(--accent);
+  font-size: 10px;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+}
+/* 紧凑档位的「N 板」：默认不占位，窄工具条时才替换掉名字 + 数量徽标。 */
+.at-boards-compact {
+  display: none;
+  flex: 0 0 auto;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.at-boards-chev { flex: 0 0 auto; opacity: 0.6; transition: transform 0.12s ease; }
+.at-boards.open .at-boards-chev { transform: rotate(180deg); }
+.at-boards-spin {
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid var(--border-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: adp-spin 0.7s linear infinite;
+}
+/* 单板：静态 chip（不是按钮 —— 没有可点的东西就不该占 Tab 位）。 */
+.artifact-toolbar .at-board-chip {
+  cursor: default;
+  padding-right: 9px;
+  color: var(--text-3);
+}
+/* 浮层：fixed + portal。z-index 只需压过右栏内部的层（原生视图在 DOM 之上，
+   所以打开期间由 WebTab 先 hide 视图，见 boardMenuOpen）。 */
+.at-board-pop {
+  position: fixed;
+  z-index: 90;
+  width: 248px;
+  max-width: calc(100vw - 16px);
+  overflow: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--paper-2);
+  box-shadow:
+    0 16px 40px rgba(0, 0, 0, 0.22),
+    0 1px 0 color-mix(in srgb, #fff 6%, transparent) inset;
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+.at-board-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 8px 6px;
+  color: var(--text-3);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.at-board-pop-count { text-transform: none; letter-spacing: 0; color: var(--text-3); }
+.at-board-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.at-board-item:hover,
+.at-board-item:focus-visible {
+  background: var(--paper-3);
+  color: var(--text);
+  outline: none;
+}
+.at-board-item.on { color: var(--text); }
+.at-board-item:focus-visible { box-shadow: 0 0 0 2px var(--accent-weak) inset; }
+.at-board-item-check {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+}
+.at-board-item-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.at-board-item.on .at-board-item-label { font-weight: 600; }
+.at-board-item-size { flex: 0 0 auto; color: var(--text-3); font-size: 10px; }
+/* 「你在看的入口不在这份清单里」：说清楚原因，而不是让勾无处可落。 */
+.at-board-pop-note {
+  margin: 4px 4px 2px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--text-3);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+/* 窄窗（右栏可拖窄，最窄 ~320px）：名字让位给动作按钮 —— 先缩短，再整体换档，
+   最后只剩「N 板 + 箭头」（空间紧时那个 N 就是唯一还能读的信息）。
+   分界都是实测的**内容盒**宽度（容器查询量的就是内容盒，比工具条外宽少 ~22px）：
+   · < 380px：名字放不下（实测 380px 时标题只剩 8px，会变成"…"），换「N 板」；
+   · < 300px：连「N 板」都放不下，只留数量徽标 + 箭头。单板 chip 不参与（它没有徽标/箭头，藏了名字就只剩空盒子）。
+   用容器查询而不是窗口宽度：右栏宽度与窗口宽度无关（用户可拖），窗口很宽但右栏很窄
+   时窗口媒体查询会误判成"还有地方"。`container-type` 在这里安全：浮层是 portal 到
+   body 的，不是工具条的后代（否则 contain: layout 会把 fixed 定位改成相对工具条）。 */
+@container art-toolbar (max-width: 450px) {
+  .at-boards-label { max-width: 78px; }
+}
+@container art-toolbar (max-width: 380px) {
+  .artifact-toolbar .at-boards:not(.at-board-chip) .at-boards-label,
+  .artifact-toolbar .at-boards:not(.at-board-chip) .at-boards-count { display: none; }
+  .artifact-toolbar .at-boards .at-boards-compact { display: inline; }
+}
+/* 极窄（右栏拖到最窄 ~320px）：连「N 板」都放不下 —— 只留数量徽标 + 箭头，
+   单板 chip 直接收起（它没有徽标，缩下去会变成一个空药丸）。 */
+@container art-toolbar (max-width: 300px) {
+  .artifact-toolbar .at-boards:not(.at-board-chip) .at-boards-compact { display: none; }
+  .artifact-toolbar .at-boards:not(.at-board-chip) .at-boards-count { display: inline-block; }
+  .artifact-toolbar .at-board-chip { display: none; }
+}
 .artifact-quick { gap: 6px; padding-top: 6px; }
 .artifact-quick-btn {
   padding: 0 10px;

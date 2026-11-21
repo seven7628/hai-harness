@@ -62,6 +62,32 @@ function isTransparent(value: string): boolean {
   return !v || v === 'transparent' || v === 'rgba(0,0,0,0)' || v === '#00000000'
 }
 
+/**
+ * 草稿 → ops：只把**真的改过**的字段变成 op（空输入 = "没有改动"，不是"清空这条样式"）。
+ *
+ * 提到模块级（D3-A Slice 6a）是为了让"有没有未应用的草稿"能在组件的 early return
+ * **之前**算出来 —— 工具条上的画板切换要靠它决定是否禁用（切板 = 导航预览页，
+ * 草稿会被新页面的选区重新播种，用户刚打的字就没了）。
+ */
+function opsOf(info: ArtifactSelectionInfo, draft: Draft): ArtifactDesignOp[] {
+  const ops: ArtifactDesignOp[] = []
+  const base = {
+    ...(info.selector ? { selector: info.selector } : {}),
+    ...(info.dataSrc ? { data_src: info.dataSrc } : {}),
+    ...(info.tag ? { tag: info.tag } : {}),
+  }
+  if (info.textEditable && draft.text !== info.text) {
+    ops.push({ op: 'setText', ...base, text: draft.text })
+  }
+  for (const prop of DESIGN_STYLE_PROPS) {
+    const next = (draft.styles[prop] ?? '').trim()
+    if (!next) continue
+    if (next === (info.styles[prop] ?? '').trim()) continue
+    ops.push({ op: 'setStyle', ...base, prop, value: next })
+  }
+  return ops
+}
+
 export function ArtifactDesignPanel({ srcPath }: { srcPath: string }) {
   const t = useT()
   const design = useAppStore((s) => s.artifactDesign[srcPath])
@@ -127,6 +153,16 @@ export function ArtifactDesignPanel({ srcPath }: { srcPath: string }) {
     if (typeof el.select === 'function') el.select()
   }, [focusReq])
 
+  // 未应用的草稿项数发布给 store（D3-A Slice 6a）：工具条上的画板切换读它来禁用切换。
+  // 切画板 = 导航预览页 → 选区重新播种 → 草稿被覆盖；挡住那一次点击比静默吞掉输入好。
+  // 卸载/收起时归零（否则这条 srcPath 会永远显示"有未保存改动"，切换器再也点不动）。
+  const pendingCount = designOn && info ? opsOf(info, draft).length : 0
+  const setDesignDirty = useAppStore((s) => s.setArtifactDesignDirty)
+  useEffect(() => {
+    setDesignDirty(srcPath, pendingCount)
+    return () => setDesignDirty(srcPath, 0)
+  }, [srcPath, pendingCount, setDesignDirty])
+
   // 面板的可见性只看页面自己的选区（纪律 3）。设计模式没开 / 没有单元素选区 → 不渲染。
   if (!designOn || !info) return null
 
@@ -139,33 +175,13 @@ export function ArtifactDesignPanel({ srcPath }: { srcPath: string }) {
   const undoDepth = history?.undo?.length ?? 0
   const redoDepth = history?.redo?.length ?? 0
 
-  // buildOps 只把**真的改过**的字段变成 op：空输入 = "没有改动"（不是"清空这条样式"）。
   // 想撤销某条样式请用撤销按钮（它会发服务端读出的 remove 逆操作）。
-  const buildOps = (): ArtifactDesignOp[] => {
-    const ops: ArtifactDesignOp[] = []
-    const base = {
-      ...(info.selector ? { selector: info.selector } : {}),
-      ...(info.dataSrc ? { data_src: info.dataSrc } : {}),
-      ...(info.tag ? { tag: info.tag } : {}),
-    }
-    if (info.textEditable && draft.text !== info.text) {
-      ops.push({ op: 'setText', ...base, text: draft.text })
-    }
-    for (const prop of DESIGN_STYLE_PROPS) {
-      const next = (draft.styles[prop] ?? '').trim()
-      if (!next) continue
-      if (next === (info.styles[prop] ?? '').trim()) continue
-      ops.push({ op: 'setStyle', ...base, prop, value: next })
-    }
-    return ops
-  }
-
-  const pending = buildOps()
+  const pending = opsOf(info, draft)
   const dirty = pending.length > 0
 
   const commit = async () => {
     if (!canEdit) return
-    const ops = buildOps()
+    const ops = opsOf(info, draft)
     if (!ops.length) return
     const sig = JSON.stringify(ops)
     if (sig === lastSentRef.current) return

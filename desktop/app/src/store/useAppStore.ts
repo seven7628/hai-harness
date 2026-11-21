@@ -16,6 +16,7 @@ import { parseQuestionOptions, type QuestionOption } from '../lib/questionOption
 import { looksSubRun } from '../lib/sessionScope'
 import { visualKindOf, isVisualPath, BROWSER_EXTS, extOf } from '../lib/visualFile'
 import { artifactIdOfSrc, artifactSrcPath } from '../lib/artifactTab'
+import { boardLabel, boardOfEntry, entryLabel } from '../lib/artifactBoards'
 import { copyText } from '../lib/clipboard'
 import { chipsFromSelectionMessage, selectionRefPayloadOf, type ArtifactChip } from '../lib/artifactSelection'
 import { dataUrlBytes, fmtBytes, MAX_MESSAGE_IMAGE_BYTES } from '../lib/imageAttach'
@@ -3660,8 +3661,12 @@ export interface AppState {
    * 为什么不从视图池的 target.title 取：那是**页面自己**的 <title>（可能为空、可能是
    * "Untitled"），而标签栏该显示的是产物标题 + 版本号（用户要一眼分清 v2 与 v3）。
    * 这份表只在打开时写一次，随标签关闭/工作区切换清空，不参与持久化。
+   *
+   * `entry`（D3-A Slice 6a）= 这条标签**当前看的那块画板**（工作区相对路径，空串 = 默认入口）。
+   * 为什么记在 srcPath 上而不是组件里：刷新/唤醒/改稿重开都走 openArtifactTab，不带 entry
+   * 就会静默跳回 manifest 的默认入口 —— 用户看到的是"切了画板又自己跳回去"。
    */
-  artifactViewMeta: Record<string, { title: string; version: number; versionId?: string }>
+  artifactViewMeta: Record<string, { title: string; version: number; versionId?: string; entry?: string }>
   /**
    * 预览里当前选中的元素/文本/框选（S1 chip；每次事件**全量替换**，见 lib/artifactSelection.ts）。
    *
@@ -3716,6 +3721,14 @@ export interface AppState {
   artifactDesignHistory: Record<string, ArtifactDesignHistory>
   /** design_apply 在途（key = srcPath）：面板禁用输入 + 按钮 spinner。 */
   artifactDesignBusy: Record<string, boolean>
+  /**
+   * 属性面板里**还没应用**的草稿项数（key = srcPath；D3-A Slice 6a）。
+   *
+   * 为什么需要它：草稿在面板组件的 useState 里（`draft`），工具条上的画板切换看不到。
+   * 切画板 = 导航预览页 → 选区重新播种 → 用户刚打的字静默消失。面板把计数发布到这里，
+   * 切换器据此禁用并说明原因（宁可挡住一次点击，也不要吞掉用户的输入）。
+   */
+  artifactDesignDirty: Record<string, number>
   /**
    * 右键菜单请求聚焦的属性字段（key = srcPath；D2-B）。
    *
@@ -4226,8 +4239,13 @@ export interface AppState {
    * 视图池与同一套去重规则，区别只在"内容从哪来"。
    *
    * quiet：后台/自动打开用（失败不弹 toast，与 openInBrowserTab 的 quiet 同口径）。
+   *
+   * entry（D3-A Slice 6a）：要打开的那块**画板**（工作区相对路径，见 transport/types 的
+   * ArtifactBoard.entry）。省略 = 沿用这条 srcPath 上次选中的板；显式给空串 = 回到默认入口。
+   * 它**不参与标签身份**：srcPath 仍是 `artifact:<id>[@vN]`，所以切板只是让同一个视图池条目
+   * 换一条 URL（embedOpenTarget 按 srcPath 命中后导航），不会多出第二个标签。
    */
-  openArtifactTab(id: string, opts?: { version?: number; title?: string; quiet?: boolean }): Promise<{ ok: boolean; error?: string }>
+  openArtifactTab(id: string, opts?: { version?: number; title?: string; quiet?: boolean; entry?: string }): Promise<{ ok: boolean; error?: string }>
   /** 删掉一个选区 chip（S1）：本地先删、随后把**剩下的**全量同步给 bridge（replace）。 */
   removeArtifactChip(key: string): void
   /** 把当前 chips 全量写给 bridge（`artifact_cmd_selection` + replace；空选区 = 清空）。 */
@@ -4287,6 +4305,12 @@ export interface AppState {
   applyArtifactDesignOps(srcPath: string, ops: ArtifactDesignOp[], opts?: { record?: boolean }): Promise<ArtifactDesignApplyResult>
   /** 设计态搬家（钉住标签改稿后切版本用；见实现注释）。 */
   moveDesignState(from: string, to: string): void
+  /**
+   * 发布属性面板的"未应用草稿项数"（D3-A Slice 6a；面板是唯一写入方）。
+   *
+   * 0 = 干净（也用于面板卸载/收起时复位）。工具条上的画板切换读它来决定是否禁用。
+   */
+  setArtifactDesignDirty(srcPath: string, count: number): void
   /** 撤销一次改稿（发 inverseOps 作为**新版本**，不回退版本号）。 */
   undoArtifactDesign(srcPath: string): Promise<ArtifactDesignApplyResult>
   /** 重做（把撤销掉的那组 ops 再发一次）。 */
@@ -11099,6 +11123,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   artifactDesignPatches: {},
   artifactDesignHistory: {},
   artifactDesignBusy: {},
+  artifactDesignDirty: {},
   artifactDesignFocus: {},
   lastPreviewSrcPath: {},
   focusComposerAt: 0,
@@ -13780,11 +13805,17 @@ export const useAppStore = create<AppState>((set, get) => ({
   //  ② srcPath 用 artifact:<id>[@vN] 作为视图池身份：同一产物重复点 = 刷新/激活已有标签，
   //    不会每点一次多一个；latest 与钉住版本并存（见 lib/artifactTab.ts）；
   //  ③ 失败不静默：用户点击必须看到 toast；quiet（后台自动打开）才安静失败。
+  //
+  // 画板（D3-A Slice 6a）：`opts.entry` 只改**打开哪一块板**，不改 srcPath 身份 ——
+  // 同一产物同一版本永远只有一条标签，切板 = 让那条视图换 URL（主进程按 srcPath 命中后
+  // 导航，见 electron/embed.ts openEmbedTarget）。省略 entry 时沿用这条 srcPath 上次选中的
+  // 板：刷新 / 唤醒 / 改稿重开都会再走一遍这个函数，不沿用就等于"静默跳回默认板"。
   openArtifactTab: async (id, opts) => {
     const st = get()
     const version = opts?.version && opts.version > 0 ? opts.version : undefined
     const srcPath = artifactSrcPath(id, version)
     const quiet = opts?.quiet === true
+    const wantedEntry = String(opts?.entry ?? st.artifactViewMeta[srcPath]?.entry ?? '').trim()
     st.focusBrowserForPreview() // ①
     const fail = (msg: string) => {
       if (!quiet) st.showToast(msg, 'error')
@@ -13799,12 +13830,28 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!ws) return fail(i18nT('artifacts.page.previewFail').replace('{err}', 'workspace is empty'))
       // session_id 随 URL 绑定（§6.8）：预览页 POST 选区时宿主据此填 sid → 事件带 session_id。
       // 没有它，跨会话的选区就只能靠"当前激活会话"猜，后台会话的产物永远选不中。
-      const r = await transport.artifactPreview({
+      const previewOnce = (entry: string) => transport.artifactPreview({
         workspace: ws,
         id,
         ...(version ? { version } : {}),
+        ...(entry ? { entry } : {}),
         session_id: st.activeSessionId,
       })
+      let entry = wantedEntry
+      let r = await previewOnce(entry)
+      // 选中的画板不见了（模型重发产物时删了这块板 / 改名成别的 id）：**退回默认入口再开一次**，
+      // 并明确告诉用户是哪块板没了。让用户停在宿主的 404 文本上是最糟的形态 ——
+      // 页面"坏了"却没有任何线索指向"这块板已经不在这一版里"。
+      if (!r.ok && entry && r.code === 'ENTRY_MISSING') {
+        const goneBoard = boardLabel(boardOfEntry(st.artifactDesign[srcPath]?.capability.boards, entry)) || entryLabel(entry)
+        const retry = await previewOnce('')
+        if (retry.ok) {
+          r = retry
+          entry = ''
+          // quiet 也要说：这是"你看到的内容不是你选的那块板"，静默等于谎报。
+          get().showToast(i18nT('artifacts.board.gone').replace('{board}', goneBoard), 'error')
+        }
+      }
       if (!r.ok || !r.url) {
         // 错误码优先（§6.7）：VERSION_GONE 与"产物不存在"要给不同的说法。
         if (r.code === 'VERSION_GONE') {
@@ -13845,7 +13892,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         return {
           artifactViewMeta: {
             ...s.artifactViewMeta,
-            [srcPath]: { title: opts?.title ?? '', version: shownVersion, ...(r.versionId ? { versionId: r.versionId } : {}) },
+            // 标题缺省时**沿用**上一次的：切画板/唤醒/改稿重开都不带 title，写成空串会让
+            // 标签名退化成"产物/Artifact"（webSurface 的 title() 以 meta.title 为准）。
+            // entry 显式写（含空串）：切回默认板也是一次真实的选择，不能靠"键不存在"表达。
+            [srcPath]: {
+              title: opts?.title ?? s.artifactViewMeta[srcPath]?.title ?? '',
+              version: shownVersion,
+              ...(r.versionId ? { versionId: r.versionId } : {}),
+              entry,
+            },
           },
           artifactDesign: {
             ...s.artifactDesign,
@@ -14117,6 +14172,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       const { [from]: _oldPatch, ...patchRest } = s.artifactDesignPatches
       const { [from]: _oldInfo, ...infoRest } = s.artifactSelectionInfo
       const { [from]: _oldBusy, ...busyRest } = s.artifactDesignBusy
+      // 草稿计数跟着搬（面板会立刻按新 srcPath 重新发布一次；这里先清零，避免旧键
+      // 永远留着"未保存"，把日后重新打开 vN 的画板切换误锁住）。
+      const { [from]: _oldDirty, ...dirtyRest } = s.artifactDesignDirty
       return {
         artifactDesign: d
           ? { ...designRest, [to]: { ...d, inspector: 'unknown' as const, enabled: false, busy: false } }
@@ -14127,8 +14185,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         artifactDesignPatches: { ...patchRest, [to]: s.artifactDesignPatches[from] ?? [] },
         artifactSelectionInfo: { ...infoRest, [to]: s.artifactSelectionInfo[from] },
         artifactDesignBusy: { ...busyRest, [to]: false },
+        artifactDesignDirty: { ...dirtyRest, [to]: 0 },
       }
     })
+  },
+  // 属性面板 → 工具条的"有没有未应用的草稿"（D3-A Slice 6a）。同值不 set：
+  // 面板每次渲染都会发一次，无谓的重渲染会打断画板菜单的键盘焦点。
+  setArtifactDesignDirty: (srcPath, count) => {
+    if (!srcPath) return
+    const n = count > 0 ? count : 0
+    set((s) => (s.artifactDesignDirty[srcPath] === n
+      ? s
+      : { artifactDesignDirty: { ...s.artifactDesignDirty, [srcPath]: n } }))
   },
   applyArtifactDesignOps: async (srcPath, ops, opts) => {
     const st = get()
@@ -14235,14 +14303,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       const scope = tabScopeKey(get())
       const oldTabId = (get().tabsByScope[scope]?.tabs ?? []).find((t) => t.kind === 'web' && t.srcPath === srcPath)?.id
       const nextSrc = artifactSrcPath(art.id, version)
+      // 画板跟着版本走（D3-A Slice 6a）：用户正在看 pricing 板，改完稿切到新版本标签时
+      // 必须还停在 pricing —— 新 srcPath 上没有记录，不显式带过去就会跳回默认入口。
+      const curEntry = st.artifactViewMeta[srcPath]?.entry ?? ''
       get().moveDesignState(srcPath, nextSrc)
       if (oldTabId) get().closeTabNow(oldTabId)
-      const r = await get().openArtifactTab(art.id, { version, quiet: true })
+      const r = await get().openArtifactTab(art.id, { version, quiet: true, entry: curEntry })
       if (!r.ok) {
         // 新版本标签开不出来（视图池满/宿主异常）：把状态搬回旧标签并重开旧版本 ——
         // 宁可停在旧版，也不给用户留一块空白面板。
         get().moveDesignState(nextSrc, srcPath)
-        await get().openArtifactTab(art.id, { version: pinnedVersion, quiet: true })
+        await get().openArtifactTab(art.id, { version: pinnedVersion, quiet: true, entry: curEntry })
         return { ok: true, version, changed: true, inverse }
       }
       // 等 syncWebTabs 把新标签接进来（embed 事件是异步的），然后**显式激活**它：

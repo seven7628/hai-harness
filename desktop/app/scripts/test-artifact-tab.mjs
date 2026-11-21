@@ -43,6 +43,8 @@ global.window = {
     command: async () => ({ ok: true }),
     artifactPreview: async (req) => {
       calls.preview.push(req)
+      // previewReply 可以是函数：画板回退要验"第一次 ENTRY_MISSING、第二次成功"。
+      if (typeof previewReply === 'function') return previewReply(req)
       return previewReply ?? { ok: true, url: `http://127.0.0.1:1/art/${req.id}/index.html`, viewToken: 'vt', expiresAt: '2030-01-01T00:00:00Z' }
     },
     embedOpenTarget: async (url, opts) => {
@@ -76,6 +78,14 @@ await build({
 })
 const { artifactStalenessOf } = require(tabFile)
 
+// 画板切换的判定（D3-A Slice 6a）同样是纯函数：标签/选中/missing/浮层定位。
+const boardFile = join(dir, 'artifactBoards.cjs')
+await build({
+  entryPoints: [join(__dirname, '../src/lib/artifactBoards.ts')],
+  bundle: true, format: 'cjs', platform: 'node', outfile: boardFile, logLevel: 'silent',
+})
+const artifactBoards = require(boardFile)
+
 const WS = '/mock/ws'
 const ID = 'art_3f9a2c1b'
 
@@ -90,6 +100,9 @@ function reset() {
     rightExpanded: false,
     artifactViewMeta: {},
     toasts: [],
+    // 真实的 toast 键是 `toast`（单条）。不清掉会让"这次到底弹没弹"读到上一条。
+    toast: null,
+    artifactGone: {},
   })
   // 负面断言的道具：如果实现退回 openFile 降级，这条 spy 会记下来。
   useAppStore.setState({
@@ -177,7 +190,13 @@ async function main() {
   // ===== 场景 5：过期横幅判定（E4）=====
   await stalenessCases(artifactStalenessOf)
 
-  console.log(`PASS ${pass} 项断言（U1 产物预览标签 + E4 过期判定）`)
+  // ===== 场景 6：画板切换（D3-A Slice 6a）=====
+  await boardTabCases()
+
+  // ===== 场景 7：画板判定/浮层定位（纯函数）=====
+  await boardPureCases(artifactBoards)
+
+  console.log(`PASS ${pass} 项断言（U1 产物预览标签 + E4 过期判定 + D3-A 画板切换）`)
 }
 
 main().catch((e) => {
@@ -195,4 +214,134 @@ async function stalenessCases(stalenessOf) {
   assert(stalenessOf('artifact:art_9@v1', items) === undefined, '库里查不到该产物时不要瞎猜（交给 404）')
   assert(stalenessOf('file:///ws/a.html', items) === undefined, '非产物标签不受影响')
   assert(stalenessOf('artifact:art_1@v3', undefined) === undefined, '列表还没拉到时不算过期')
+}
+// —— D3-A Slice 6a：画板切换（store 侧）——
+//
+// 这条链的失败模式同样全是"看起来没坏"：
+//   · entry 没送到 bridge → 预览停在默认板（用户以为"切了没生效"）；
+//   · 切板改变了 srcPath → 同一产物多出一条标签（撞上视图池上限才发现）；
+//   · 重开（刷新/唤醒/改稿）不沿用 entry → 用户切到 pricing 后一改稿又跳回首页；
+//   · 画板被删后停在宿主 404 文本 → "预览坏了"，没有任何线索指向"这块板没了"。
+const BOARD_A = 'artifacts/studio/boards/home.html'
+const BOARD_B = 'artifacts/studio/boards/pricing.html'
+const BOARDS = [
+  { id: 'home', title: '首页', order: 0, entry: BOARD_A },
+  { id: 'pricing', title: '定价', order: 1, entry: BOARD_B },
+]
+const designReply = (board) => ({
+  mode: 'full', reason: 'DESIGN_OK', editable: true, entry: BOARD_A, type: 'design',
+  partial: false, max_elements: 8, board, boards: BOARDS,
+})
+
+async function boardTabCases() {
+  const open = () => useAppStore.getState().openArtifactTab
+
+  // 6a：带 entry 打开 → 请求带 entry、身份不变、选择落到 meta
+  reset()
+  previewReply = (req) => ({
+    ok: true, url: `http://127.0.0.1:1/art/${req.id}/boards/pricing.html`,
+    viewToken: 'vt', expiresAt: '2030-01-01T00:00:00Z', version: 4, versionId: 'vid4', design: designReply('pricing'),
+  })
+  const r6 = await open()(ID, { version: 4, entry: BOARD_B, title: 'Studio' })
+  assert(r6.ok, `切画板应成功，实际 ${JSON.stringify(r6)}`)
+  assert(calls.preview.length === 1, `切画板只该取一次预览首跳（实际 ${calls.preview.length} 次）`)
+  assert(calls.preview[0].entry === BOARD_B,
+    `画板入口必须随请求下发给 bridge（否则预览停在默认板）：实际 ${JSON.stringify(calls.preview[0])}`)
+  assert(calls.open.length === 1 && calls.open[0].opts.srcPath === `artifact:${ID}@v4`,
+    `切画板不得改变视图池身份（否则同一产物会多出第二个标签）：实际 ${JSON.stringify(calls.open[0]?.opts)}`)
+  const metaA = useAppStore.getState().artifactViewMeta[`artifact:${ID}@v4`]
+  assert(metaA?.entry === BOARD_B, `选中的画板要按 srcPath 记下来（刷新/重开都靠它）：实际 ${JSON.stringify(metaA)}`)
+  assert(metaA?.title === 'Studio' && metaA?.version === 4,
+    `标签标题/版本不能因为切画板而丢：实际 ${JSON.stringify(metaA)}`)
+
+  // 6b：不带 entry 重开（刷新/唤醒/改稿重开）→ 沿用上次选中的画板
+  //     这里**不能** reset：要验的正是"同一个 srcPath 上记住的选择"。
+  calls.preview.length = 0
+  calls.open.length = 0
+  previewReply = (req) => ({
+    ok: true, url: `http://127.0.0.1:1/art/${req.id}/boards/pricing.html`,
+    version: 4, design: designReply('pricing'),
+  })
+  await open()(ID, { version: 4 })
+  assert(calls.preview[0].entry === BOARD_B,
+    `重开必须沿用上次选中的画板（否则"切了板又自己跳回去"）：实际 ${JSON.stringify(calls.preview[0])}`)
+  const metaB = useAppStore.getState().artifactViewMeta[`artifact:${ID}@v4`]
+  assert(metaB?.title === 'Studio', `重开不带 title 时沿用上次标题（否则标签名退化成"产物"）：实际 ${JSON.stringify(metaB)}`)
+
+  // 6c：显式切回默认入口（entry: ''）→ 请求不带 entry，meta 清空
+  reset()
+  previewReply = { ok: true, url: 'http://127.0.0.1:1/art/x/index.html', version: 4, design: designReply('') }
+  await open()(ID, { version: 4, entry: '' })
+  assert(!('entry' in calls.preview[0]), `切回默认入口时不该把 entry 写进请求：实际 ${JSON.stringify(calls.preview[0])}`)
+  const metaC = useAppStore.getState().artifactViewMeta[`artifact:${ID}@v4`]
+  assert(metaC?.entry === '', `切回默认入口要显式写空串（不是"键不存在"）：实际 ${JSON.stringify(metaC)}`)
+
+  // 6d：选中的画板没了（ENTRY_MISSING）→ 退回默认入口 + 明确说明，不停在 404
+  reset()
+  previewReply = (req) => (req.entry
+    ? { ok: false, error: `${req.entry} not found`, code: 'ENTRY_MISSING' }
+    : { ok: true, url: 'http://127.0.0.1:1/art/x/index.html', version: 4, design: designReply('') })
+  const r6d = await open()(ID, { version: 4, entry: BOARD_B })
+  assert(r6d.ok === true, `画板被删时应退回默认入口打开，而不是整条失败：实际 ${JSON.stringify(r6d)}`)
+  assert(calls.preview.length === 2, `应恰好重试一次（首次带 entry、失败后不带）：实际 ${calls.preview.length} 次`)
+  assert(calls.preview[0].entry === BOARD_B && !('entry' in calls.preview[1]),
+    `重试必须是"不带 entry"的默认入口：实际 ${JSON.stringify(calls.preview.map((c) => c.entry))}`)
+  const toast6d = useAppStore.getState().toast
+  assert(/不在了|gone/i.test(String(toast6d?.msg ?? '')),
+    `画板消失必须给出说法（否则用户只看到一块别的板）：实际 ${JSON.stringify(toast6d)}`)
+  assert(/定价/.test(String(toast6d?.msg ?? '')), `提示里要指名是哪块板（从旧 boards 列表取标题）：实际 ${JSON.stringify(toast6d)}`)
+  const metaD = useAppStore.getState().artifactViewMeta[`artifact:${ID}@v4`]
+  assert(metaD?.entry === '', `失效的画板选择必须清掉（否则每次重开都白跑一次失败请求）：实际 ${JSON.stringify(metaD)}`)
+  assert(calls.open.length === 1, `退回默认入口后仍只开一个视图（实际 ${calls.open.length} 次）`)
+
+  // 6e：默认入口本身缺失（没有选画板）→ 不重试，直接失败
+  reset()
+  previewReply = { ok: false, error: 'entry missing', code: 'ENTRY_MISSING' }
+  const r6e = await open()(ID, { version: 4, quiet: true })
+  assert(r6e.ok === false && calls.preview.length === 1,
+    `没有选画板时不该重试第二次（实际 ${calls.preview.length} 次）`)
+}
+
+// —— D3-A Slice 6a：判定与浮层定位（纯函数）——
+async function boardPureCases(lib) {
+  const { boardLabel, boardSelectionOf, boardSwitcherMode, placeBoardPopover, entryLabel, sameEntry } = lib
+  const B = [
+    { id: 'home', title: '首页', entry: BOARD_A },
+    { id: 'pricing', entry: BOARD_B },
+  ]
+  // 形态：0 块不画、1 块静态 chip、2 块以上才给切换器
+  assert(boardSwitcherMode(undefined) === 'none' && boardSwitcherMode([]) === 'none',
+    '没有画板信息时不渲染任何控件（老 bridge 也要安静）')
+  assert(boardSwitcherMode([B[0]]) === 'chip', '单板退化成静态 chip（点开只有一项的菜单是噪音）')
+  assert(boardSwitcherMode(B) === 'menu', '多板才给切换器')
+  // 标签：title 优先，缺省回 id（design.json 是标注，缺了也要能显示）
+  assert(boardLabel(B[0]) === '首页' && boardLabel(B[1]) === 'pricing' && boardLabel(undefined) === '',
+    '画板名 = 标题 || id（缺标题不能显示空按钮）')
+  assert(entryLabel('artifacts/studio/boards/pricing.html') === 'pricing', '入口兜底名 = 文件名去扩展名')
+  // 选中：entry（意图）优先于 bridge 的 boardId；入口不在清单 → missing
+  assert(boardSelectionOf(B, BOARD_B, 'home').active?.id === 'pricing',
+    'entry 是用户意图，优先于上一次打开留下的 boardId')
+  assert(boardSelectionOf(B, '', 'home').active?.id === 'home', '没有 entry 时按 boardId 认当前板')
+  assert(boardSelectionOf(B, 'artifacts/studio/boards/gone.html', '').missing === true,
+    '入口不在清单 → missing（UI 说明原因，而不是让勾无处可落）')
+  assert(boardSelectionOf([], 'artifacts/studio/boards/gone.html', '').missing === false,
+    '没有画板清单时不说"板没了"（老 bridge 的 boards 为空，那是未知不是消失）')
+  // 路径归一化：两种写法指向同一个文件
+  assert(sameEntry('./artifacts/x/boards/a.html', 'artifacts/x//boards/a.html'),
+    '入口比较要归一化（bridge 两种写法都认，前端别把同一块板当成两块）')
+  // 浮层定位
+  const vp = { width: 1400, height: 900 }
+  const anchor = { left: 900, top: 40, right: 1040, bottom: 68 }
+  const down = placeBoardPopover(anchor, { width: 248, height: 220 }, vp)
+  assert(down.placement === 'down' && down.top === 74 && down.left === 900,
+    `空间足够时贴着锚点向下展开：实际 ${JSON.stringify(down)}`)
+  const edge = placeBoardPopover({ left: 1350, top: 40, right: 1390, bottom: 68 }, { width: 248, height: 220 }, vp)
+  assert(edge.left === vp.width - 8 - 248,
+    `贴右边缘要夹回视口（右侧栏默认就在右边）：实际 ${JSON.stringify(edge)}`)
+  const up = placeBoardPopover({ left: 100, top: 800, right: 200, bottom: 828 }, { width: 248, height: 220 }, vp)
+  assert(up.placement === 'up' && up.top === 800 - 6 - 220,
+    `下方放不下要翻到上方（面板被压矮时）：实际 ${JSON.stringify(up)}`)
+  const tall = placeBoardPopover({ left: 100, top: 100, right: 200, bottom: 128 }, { width: 248, height: 400 }, { width: 1400, height: 300 })
+  assert(tall.maxHeight === 300 - 8 - 134,
+    `上下都放不下时按可用高度钳制（菜单内部滚动，绝不溢出视口）：实际 ${JSON.stringify(tall)}`)
 }

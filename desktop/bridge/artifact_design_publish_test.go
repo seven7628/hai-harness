@@ -146,6 +146,10 @@ func TestArtifactPreviewDesignCapability(t *testing.T) {
 	if first["id"] != "home" || first["entry"] == "" {
 		t.Fatalf("画板条目缺 id/entry: %v", first)
 	}
+	// design.json 的标题是标注，必须合并进 preview 的 boards（否则切换器只能显示 id）。
+	if first["title"] != "Home" {
+		t.Fatalf("preview 画板标题没有合并 design.json: %v", first)
+	}
 
 	// 同一版里点开**另一块**板：能力判定看那块板，不是 manifest 的入口。
 	other := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_preview", map[string]any{
@@ -166,6 +170,10 @@ func TestArtifactPreviewDesignCapability(t *testing.T) {
 	getBoards, _ := get["boards"].([]any)
 	if len(getBoards) != 2 {
 		t.Fatalf("artifact_cmd_get 的 boards = %v，want 2", get["boards"])
+	}
+	gfirst, _ := getBoards[0].(map[string]any)
+	if gfirst["title"] != "Home" {
+		t.Fatalf("artifact_cmd_get 画板标题没有合并 design.json: %v", gfirst)
 	}
 }
 

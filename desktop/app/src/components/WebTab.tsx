@@ -26,6 +26,7 @@ import type { WebTabInstance } from '../store/useAppStore'
 import type { SurfaceRenderContext } from '../surfaces/types'
 import { bridge } from '../lib/bridge'
 import { ArtifactDesignPanel } from './ArtifactDesignPanel'
+import { ArtifactBoardSwitcher } from './ArtifactBoardSwitcher'
 
 // embedRectOf 已提到 lib/embedRect.ts（R08b：pdf 预览面板也要驱动同一个原生视图）。
 // 那段注释解释了为什么「量不到」必须返回 undefined 而不是钳成 80×80 —— 看它，别在这里重写。
@@ -51,6 +52,10 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   // —— R06c：原先由 RightPanel 传入的四样东西，各归其位（取值不变）——
   // 沉浸（隐藏标签条）：RP 里只有这一个消费者 → 内部 state。切标签不重置（组件不重挂载）。
   const [immersive, setImmersive] = useState(false)
+  // 画板切换浮层是否打开（D3-A Slice 6a）：原生视图恒合成在窗口 DOM 之上，
+  // 浮层（portal 到 body 的 fixed 面板）同样会被预览画面盖住 —— 打开期间先隐藏视图，
+  // 与面板级菜单（menuOpen）同一口径。
+  const [boardMenuOpen, setBoardMenuOpen] = useState(false)
   const toolbarHidden = immersive
   const onToggleTabs = useCallback(() => setImmersive((v) => !v), [])
   // 右栏是否展开：可见性仲裁的输入。**挂载期间恒为 true** —— RightPanel 在 !rightExpanded 时
@@ -283,12 +288,12 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
     const rect = embedRectOf(el)
     // 量不到 → 只有两条合法归宿：有覆盖层/无页面时本就该 hide；否则**不下发 show**
     //（把视图交给上一次的 bounds，绝不拿假的 80×80 去缩视图 —— 见 embedRectOf）。
-    if (uiModalOpen || menuOpen || domOverlayOpen || !hasPages || !rect) void bridge?.embedHide()
+    if (uiModalOpen || menuOpen || boardMenuOpen || domOverlayOpen || !hasPages || !rect) void bridge?.embedHide()
     else void bridge?.embedShow({ rect })
     // toolbarHidden 必须进依赖（§17.11）：折叠/展开标签栏会改变 `.browser-shot` 的
     // 上边界，而原生视图的 rect 是**外部**状态 —— 不重算就会盖住工具条或留一条空白。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nativeViewMode, hasPages, uiModalOpen, menuOpen, domOverlayOpen, toolbarHidden])
+  }, [nativeViewMode, hasPages, uiModalOpen, menuOpen, boardMenuOpen, domOverlayOpen, toolbarHidden])
 
   // 预览 vs 真网页：预览（file:// / data:）用精简工具条（见下），真网页保留完整导航。
   const isPreviewUrl = /^(file|data):/.test(nav?.url ?? '')
@@ -426,6 +431,11 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
               <span className="at-ver doc-chip-size mono" title={t('artifacts.page.versionN').replace('{n}', String(versionLabel))}>
                 v{versionLabel}
               </span>
+              {/* D3-A Slice 6a：多板产物的画板切换。紧贴版本号（"我在看哪一版/哪一块板"
+                  是同一类身份信息）；单板时它退化成静态 chip，不占 Tab 位。 */}
+              {tab.srcPath ? (
+                <ArtifactBoardSwitcher srcPath={tab.srcPath} onOpenChange={setBoardMenuOpen} />
+              ) : null}
               <span className="at-sep" aria-hidden="true" />
               <button
                 className={`at-design${designOn ? ' on' : ''}`}
