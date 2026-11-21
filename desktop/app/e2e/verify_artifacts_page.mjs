@@ -253,6 +253,21 @@ async function main() {
   const exportToast = await page.evaluate(() => String(globalThis.__store.getState().toast?.msg ?? ''))
   assert(/\.artifacts\/exports\//.test(exportToast), `导出成功要给出落点（实际 "${exportToast}"）`)
 
+  // ── ⑥c 详情抽屉 + 自检运行时报错（§15 采集端）──
+  await first.hover()
+  await first.locator('.art-act.icon').click()
+  await page.locator('.art-menu button', { hasText: '详情' }).click()
+  await page.waitForSelector('.ap-drawer', { timeout: 10_000 })
+  await page.waitForSelector('.ap-drawer-sec', { timeout: 10_000 })
+  const drawerSecs = await page.locator('.ap-drawer-sec h3').allTextContents()
+  assert(drawerSecs.some((x) => x.includes('自检')), `抽屉有"自检"区块（实际：${drawerSecs.join(' / ')}）`)
+  const errsCount = await page.locator('.ap-runtime-error').count()
+  assert(errsCount === 2, `自检报错逐条列出（mock 第一张卡给了 2 条，实际 ${errsCount}）`)
+  assert((await page.locator('.ap-runtime-msg').first().textContent() ?? '').includes('ReferenceError'),
+    '报错条目要显示消息正文（不是只有一个图标）')
+  // 关掉抽屉（Escape）—— 后面的删除流程需要干净的菜单态
+  await page.keyboard.press('Escape')
+
   // ── ⑦ 删除 → 卡片消失，重拉也不回来 ──
   const before = await page.locator('.art-card:not(.art-skel)').count()
   await first.hover()

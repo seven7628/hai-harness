@@ -643,3 +643,10 @@
     transition: none;
   }
 }
+
+/* 自检：运行时报错清单（§15 采集端）。等宽字体 + 单行省略：错误信息是给开发者看的，
+   这里的目标是"一眼看出是哪一类错、说了什么"，不是完整日志（title 里有全文）。 */
+.ap-runtime-errors { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.ap-runtime-error { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-2); }
+.ap-runtime-kind { flex: none; font-size: 10px; padding: 0 4px; border-radius: 3px; background: var(--bg-3); color: var(--text-2); }
+.ap-runtime-msg { font-family: var(--mono, ui-monospace, monospace); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

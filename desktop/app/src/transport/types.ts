@@ -607,6 +607,11 @@ export interface ArtifactGetReply {
   versions?: ArtifactVersionItem[]
   files?: { path: string; size: number }[]
   verify?: ArtifactVerify
+  /**
+   * 自检采集（§15）：这一版预览页跑出来的运行时报错（内存，进程重启即清）。
+   * 空数组 = 没报错；缺省（老 bridge）= 未知，UI 不显示该区块而不是显示"0 个错误"。
+   */
+  runtimeErrors?: { kind: string; message: string; at: number }[]
   error?: string
   code?: string
 }

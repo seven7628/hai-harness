@@ -66,6 +66,8 @@ export interface ArtifactGetReplyWire {
   versions?: ArtifactVersionItemWire[]
   files?: { path: string; size: number }[]
   verify?: ArtifactVerifyWire
+  // 自检采集（§15）：预览页运行时报错（bridge 内存态）。
+  runtimeErrors?: { kind: string; message: string; at: number }[]
   error?: string
   code?: string
 }

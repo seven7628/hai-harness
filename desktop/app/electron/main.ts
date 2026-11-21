@@ -2122,12 +2122,24 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     const files = artifactFilesOf(data.files)
     const verify = artifactVerifyOf(data.verify)
     const artifact = artifactItemOf(data.artifact)
+    // 自检采集（§15）：bridge 的 `runtime_errors` 是**形状稳定**的数组（空数组=没报错）；
+    // 老 bridge 没有这个字段 → 保持 undefined，UI 据此不渲染该区块（不谎报"0 个错误"）。
+    const runtimeErrors = Array.isArray(data.runtime_errors)
+      ? (data.runtime_errors as { kind?: unknown; message?: unknown; at?: unknown }[])
+        .map((x) => ({
+          kind: String(x?.kind ?? 'error'),
+          message: String(x?.message ?? ''),
+          at: typeof x?.at === 'number' ? x.at : 0,
+        }))
+        .filter((x) => x.message !== '')
+      : undefined
     return {
       ok: true,
       ...(artifact ? { artifact } : {}),
       versions,
       files,
       ...(verify ? { verify } : {}),
+      ...(runtimeErrors ? { runtimeErrors } : {}),
     }
   })
   // 选区引用上报（S1 → bridge `artifact_cmd_selection`）：chip 列表 → 会话引用表。

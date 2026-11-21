@@ -763,7 +763,15 @@ function mockArtifactList(req: ArtifactListRequest): ArtifactListReply {
 function mockArtifactGet(req: { id: string; version?: number }): ArtifactGetReply {
   const rec = mockArtifactRecords().get(req.id)
   if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
-  return { ok: true, artifact: rec.item, versions: rec.versions, files: rec.files, verify: rec.verify }
+  // 自检采集（§15）：浏览器档没有真的预览页，但 e2e 需要一个"有报错"的样本才能验抽屉区块
+  // —— 只给第一张卡（id 以 mock 数据里的顺序为准），其余返回空数组（= 没报错）。
+  const runtimeErrors = rec === mockArtifactRecords().values().next().value
+    ? [
+        { kind: 'error', message: 'ReferenceError: heroTitle is not defined', at: Date.now() },
+        { kind: 'unhandledrejection', message: 'TypeError: fetch failed', at: Date.now() },
+      ]
+    : []
+  return { ok: true, artifact: rec.item, versions: rec.versions, files: rec.files, verify: rec.verify, runtimeErrors }
 }
 
 // 预览首跳（mock）：真 bridge 回的是本地 HTTP 预览宿主的签名 URL；浏览器 mock 没有宿主，

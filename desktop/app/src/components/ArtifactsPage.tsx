@@ -633,6 +633,27 @@ export default function ArtifactsPage() {
                     </p>
                   ))}
                 </section>
+                {/* 自检采集（§15）：预览页跑出来的运行时报错。只在**老 bridge 缺字段**时
+                    整块隐藏；空数组也渲染（"0 条"是结论，不是未知 —— 用户要能确认
+                    "这一版我预览过、没报错"）。 */}
+                {detail.runtimeErrors !== undefined && (
+                  <section className="ap-drawer-sec" data-runtime-errors={detail.runtimeErrors.length}>
+                    <h3>{t('artifacts.page.runtimeErrors')}</h3>
+                    {detail.runtimeErrors.length === 0 ? (
+                      <p className="ap-verify pass">{t('artifacts.page.runtimeErrorsNone')}</p>
+                    ) : (
+                      <ul className="ap-runtime-errors">
+                        {detail.runtimeErrors.map((e) => (
+                          <li key={`${e.kind}:${e.message}`} className="ap-runtime-error">
+                            <AlertIcon size={11} />
+                            <span className="ap-runtime-kind">{e.kind}</span>
+                            <span className="ap-runtime-msg" title={e.message}>{e.message}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
+                )}
                 <section className="ap-drawer-sec">
                   <h3>{t('artifacts.page.versions')}</h3>
                   <ul className="ap-version-list">
