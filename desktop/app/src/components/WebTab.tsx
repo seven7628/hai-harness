@@ -19,7 +19,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useT } from '../i18n'
 import { embedRectOf } from '../lib/embedRect'
-import { artifactStalenessOf } from '../lib/artifactTab'
+import { artifactStalenessOf, artifactIdOfSrc } from '../lib/artifactTab'
 import { useDomOverlayOpen, useUiModalOpen } from '../lib/uiOverlay'
 import { useAppStore } from '../store/useAppStore'
 import type { WebTabInstance } from '../store/useAppStore'
@@ -293,6 +293,8 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   const artifacts = useAppStore((s) => s.artifacts)
   const openArtifactTab = useAppStore((s) => s.openArtifactTab)
   const stale = artifactStalenessOf(tab.srcPath, artifacts.items)
+  const artifactGone = useAppStore((s) => s.artifactGone)
+  const gone = !!(tab.srcPath && artifactGone[tab.srcPath])
   const staleTitle = artifacts.items.find((it) => it.id === stale?.artifactId)?.title ?? '' 
   // —— M6：地址栏跟随激活视图 URL（store 层已全局订阅 embed-nav；用户输入中不打断）——
   const navUrl = nav?.url ?? ''
@@ -368,6 +370,25 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
           {embeddedMode && aiActive && lastAction && <div className="btab-action mono">{lastAction}</div>}
           {/* R08d：降级横幅。放在 .browser-shot **之上**：原生视图的矩形由 embedRectOf(shotRef)
               量出，横幅占掉的高度会自动让视图下移（不会盖住横幅）。 */}
+          {gone && (
+            // 版本已被保留策略回收（§5.6）：宿主对这一版只会回 404，用户看到的是
+            // "页面坏了"。横幅把原因与出口说清楚（最新版仍然可用）。
+            <div className="office-kit-banner art-gone-banner" role="status">
+              <span className="okb-mark" aria-hidden="true">!</span>
+              <span className="okb-text">
+                {t('artifacts.tab.goneBanner').replace('{version}', String(artifactIdOfSrc(tab.srcPath)?.version ?? ''))}
+              </span>
+              <button
+                className="okb-link"
+                onClick={() => {
+                  const a = artifactIdOfSrc(tab.srcPath)
+                  if (a) void openArtifactTab(a.id, { title: staleTitle })
+                }}
+              >
+                {t('artifacts.tab.openLatest')}
+              </button>
+            </div>
+          )}
           {stale && (
             <div className="office-kit-banner art-stale-banner" role="status">
               <span className="okb-mark" aria-hidden="true">!</span>

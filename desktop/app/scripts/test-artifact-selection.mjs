@@ -151,6 +151,38 @@ async function main() {
   await useAppStore.getState().syncArtifactChips()
   assert(selections.length === 0, '没有会话时不该上报（引用表按会话隔离）')
 
+  // ===== 事件路径（applyArtifactSelection）：跨工作区丢弃 / none 清空 / 正常设置 =====
+  useAppStore.setState({ workspace: '/mock/ws', activeSessionId: 's1', artifactChips: [], toast: null })
+  selections.length = 0
+  useAppStore.getState().applyArtifactSelection('/other/ws', msg({
+    artifactId: 'art_1', version: 1, kind: 'element', refs: [{ kind: 'element', selector: '#x' }],
+  }))
+  await new Promise((r) => setTimeout(r, 30))
+  assert(useAppStore.getState().artifactChips.length === 0 && selections.length === 0,
+    '别的会话/工作区的选区事件必须整条丢弃（不设 chip、不上报）')
+
+  useAppStore.getState().applyArtifactSelection('/mock/ws', msg({
+    artifactId: 'art_1', version: 2, kind: 'element', refs: [{ kind: 'element', selector: '#hero' }],
+  }))
+  await new Promise((r) => setTimeout(r, 30))
+  assert(useAppStore.getState().artifactChips.length === 1, '本工作区的选区事件应设置 chip')
+  assert(selections.length === 1 && selections[0].replace === true && selections[0].refs.length === 1,
+    `事件到达后必须立刻全量同步给 bridge：${JSON.stringify(selections[0])}`)
+
+  // 尾斜杠不算不同工作区（同一目录的两种写法）
+  useAppStore.getState().applyArtifactSelection('/mock/ws/', msg({
+    artifactId: 'art_1', version: 2, kind: 'element', refs: [{ kind: 'element', selector: '#hero' }],
+  }))
+  assert(useAppStore.getState().artifactChips.length === 1, '尾斜杠差异不该把事件丢掉')
+
+  // kind='none'（用户清空选区）→ chips 清空 + 全量重报（清空也是一种状态）
+  selections.length = 0
+  useAppStore.getState().applyArtifactSelection('/mock/ws', msg({ artifactId: 'art_1', version: 2, kind: 'none', refs: [] }))
+  await new Promise((r) => setTimeout(r, 30))
+  assert(useAppStore.getState().artifactChips.length === 0, 'kind=none 必须清空 chips')
+  assert(selections.length === 1 && selections[0].refs.length === 0 && selections[0].replace === true,
+    '清空也必须上报（replace + 空 refs），否则桥里还留着旧选区')
+
   console.log(`PASS ${pass} 项断言（S1 选区 chip）`)
 }
 

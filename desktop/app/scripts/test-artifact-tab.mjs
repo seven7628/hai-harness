@@ -148,6 +148,14 @@ async function main() {
   assert(r4.ok === false, '没有内嵌视图通道时必须明确失败（quiet 下不弹 toast）')
   assert(calls.preview.length === 0, `没有视图通道时不该白取一次预览：实际 ${calls.preview.length} 次`)
 
+  // ===== 场景 4b：VERSION_GONE → 标签失效标记（404 横幅的数据源）=====
+  reset()
+  previewReply = { ok: false, error: 'version 99 not found', code: 'VERSION_GONE' }
+  await useAppStore.getState().openArtifactTab(ID, { version: 99, quiet: true })
+  const goneKeys = Object.keys(useAppStore.getState().artifactGone ?? {})
+  assert(goneKeys.includes(`artifact:${ID}@v99`),
+    `版本被回收时必须记下失效标记（否则标签里显示的是宿主 404 文本）：实际 ${JSON.stringify(goneKeys)}`)
+
   // ===== 场景 5：过期横幅判定（E4）=====
   await stalenessCases(artifactStalenessOf)
 

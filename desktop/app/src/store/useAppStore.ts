@@ -3475,6 +3475,14 @@ export interface AppState {
    * 而"删除 chip"必须让 bridge 的引用表跟着变，所以真值必须在 store（组件间共享 + 可测）。
    */
   artifactChips: ArtifactChip[]
+  /**
+   * 产物标签的失效状态（key = srcPath）：`gone` = 这一版已被保留策略回收。
+   *
+   * 为什么要在前端记：预览宿主对已回收的版本回 404，而 WebContentsView 里显示的
+   * 就是一张 404 文本 —— 用户看到"页面坏了"，不知道是"版本没了、请开最新版"。
+   * 打开时就已知（artifact_cmd_preview 回 VERSION_GONE）的，写在这里。
+   */
+  artifactGone: Record<string, boolean>
   // 封面缓存（键 = `${id}@${hash}`，LRU 200）：键里带哈希，所以「同一 id 换了封面」自然
   // 分两条记录 —— 用 id 当键就得在每次版本变更时手工失效，漏一次就是旧图配新标题。
   artifactCovers: Map<string, string>
@@ -3969,6 +3977,13 @@ export interface AppState {
   removeArtifactChip(key: string): void
   /** 把当前 chips 全量写给 bridge（`artifact_cmd_selection` + replace；空选区 = 清空）。 */
   syncArtifactChips(): Promise<void>
+  /**
+   * 应用一条预览页的选区消息（bridge 事件 `artifact_selection` 的唯一入口）。
+   *
+   * 抽成公开动作而不是直接在事件 switch 里写逻辑：事件 switch 不可测，
+   * 而"跨工作区丢弃 / none 清空 / 立刻同步 bridge"这三条都值得单测。
+   */
+  applyArtifactSelection(workspace: string, message: unknown): void
   /**
    * 导出一个版本快照（§16）。成功 → toast「已导出」+ 在访达里定位；失败按错误码给文案。
    *
@@ -5669,15 +5684,7 @@ export function dispatchEvent(raw: AnyEvent): void {
       // 跨工作区的事件直接丢：另一个工作区的产物 id 在本会话里不存在，留着只会在发送时
       // 变成"产物不存在"，而用户根本没在当前页面选过任何东西。
       case 'artifact_selection': {
-        const evWs = String(raw.workspace ?? '')
-        const cur = getState().workspace ?? ''
-        // 尾斜杠不算不同工作区（同一个目录的两种写法）。
-        if (evWs && cur && evWs.replace(/\/+$/, '') !== cur.replace(/\/+$/, '')) break
-        const chips = chipsFromSelectionMessage(raw.message)
-        setState({ artifactChips: chips })
-        // 立刻让 bridge 的引用表与 UI 对齐（发送时由 injectSelection 统一注入正文）。
-        // 失败不打扰用户：chip 仍在，发送时 bridge 会回 BAD_REQUEST，前端按错误码提示。
-        void getState().syncArtifactChips()
+        getState().applyArtifactSelection(String(raw.workspace ?? ''), raw.message)
         break
       }
       // Dream 运行开始/结束（bridge 在触发与收口各推一次）。
@@ -10663,6 +10670,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   artifactCovers: new Map<string, string>(),
   artifactViewMeta: {},
   artifactChips: [],
+  artifactGone: {},
   settings: DEFAULT_SETTINGS,
   meshStatus: null,
   toast: null,
@@ -13349,6 +13357,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       })
       if (!r.ok || !r.url) {
         // 错误码优先（§6.7）：VERSION_GONE 与"产物不存在"要给不同的说法。
+        if (r.code === 'VERSION_GONE') {
+          // 记下来：标签里显示"这一版已被回收"的横幅（否则用户看到的是宿主 404 文本）。
+          set((st) => ({ artifactGone: { ...st.artifactGone, [srcPath]: true } }))
+        }
         const base = r.code === 'VERSION_GONE'
           ? i18nT('artifacts.page.previewGone')
           : i18nT('artifacts.page.previewFail')
@@ -13364,6 +13376,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (e) {
       return fail(i18nT('artifacts.page.previewFail').replace('{err}', e instanceof Error ? e.message : String(e)))
     }
+  },
+  applyArtifactSelection: (workspace, message) => {
+    const cur = get().workspace ?? ''
+    const evWs = String(workspace ?? '')
+    // 尾斜杠不算不同工作区（同一个目录的两种写法）；跨工作区的事件直接丢 ——
+    // 另一个工作区的产物 id 在本会话里不存在，留着只会在发送时变成"产物不存在"。
+    if (evWs && cur && evWs.replace(/\/+$/, '') !== cur.replace(/\/+$/, '')) return
+    set({ artifactChips: chipsFromSelectionMessage(message) })
+    // 立刻让 bridge 的引用表与 UI 对齐（发送时由 injectSelection 统一注入正文）。
+    // 失败不打扰用户：chip 仍在，发送时 bridge 会回 BAD_REQUEST，前端按错误码提示。
+    void get().syncArtifactChips()
   },
   // syncArtifactChips：把**当前** chips 全量写给 bridge（replace 语义）。
   //
