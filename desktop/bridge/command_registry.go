@@ -236,11 +236,11 @@ const (
 	// "同名不同义"是长期的归因陷阱（日志/trace 里分不清是模型调的还是用户点的）。
 	//
 	// 只登记**有实现**的条目：没有前置能力的命令不注册 —— 注册一条返回"未实现"的
-	// 命令，只会让前端以为功能在。当前已落地 8 条：
+	// 命令，只会让前端以为功能在。当前已落地 9 条：
 	//   list/get/rename/delete/publish（W1-A6）
 	//   preview/cover（W2-P3：签名 URL + 视图令牌 + 封面字节转 data URL）
+	//   export（X2：html/markdown/zip 落到 <ws>/.artifacts/exports/）
 	//   selection（W2-G4：chip 上报；注入的唯一写点仍是 bridge 的 injectSelection）
-	// 未注册：export（导出矩阵尚未接线到命令面）。
 	CmdArtifactList    Command = "artifact_cmd_list"
 	CmdArtifactGet     Command = "artifact_cmd_get"
 	CmdArtifactRename  Command = "artifact_cmd_rename"
@@ -248,6 +248,7 @@ const (
 	CmdArtifactPublish Command = "artifact_cmd_publish"
 	CmdArtifactPreview Command = "artifact_cmd_preview"
 	CmdArtifactCover   Command = "artifact_cmd_cover"
+	CmdArtifactExport  Command = "artifact_cmd_export"
 
 	// CmdArtifactSelection 选区 chip 上报（V2 §9.3 / M10）。
 	//

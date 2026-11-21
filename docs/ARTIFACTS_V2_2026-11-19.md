@@ -3581,6 +3581,7 @@ Wave 2（选区/守卫/预览宿主/工具/导出）已合并进 `main`，随后
 | T | `w2-tools` | `4076eb6` | 6 个 Agent 工具 + 版本投影 |
 | X | `w2-export` | `86bf5e3` | 导出（HTML/Markdown/ZIP） |
 | 验收修复 | main | `0517fe7`、`0c2b8a0` | 守卫激活 + `artifact_refs_get` 接线；选区"送达才算已发"；导出错误码三分法 |
+| U1 | main | `e251f45` | 点卡片 → 产物预览标签（本地 HTTP 预览宿主 + `WebContentsView`，非 iframe） |
 
 ### 29.2 Wave 2 新增偏差（接 §28.2 编号）
 
@@ -3589,7 +3590,7 @@ Wave 2（选区/守卫/预览宿主/工具/导出）已合并进 `main`，随后
 | 11 | §8.2 守卫生命周期表（"唯一 activator = bridge 选区提交回调"） | 初版只交了纯函数与引擎闸，**没有 activator**（`Check` 恒放行）；`0517fe7` 补上：`Engine.SetWriteGuard` + 单一装配点 + 选区提交激活 + AgentEnd/删除会话解除 | 已闭环，`artifact_guard_wire_test.go` 4 条钉住 |
 | 12 | §6.1 `artifact_refs_get` 读本会话 pending 引用 | 初版 `ArtifactDeps.Refs` 恒 nil（工具恒返回空）；`0517fe7` 补 `artifactRefsProvider` 投影 | 已闭环（`TestArtifactSelectionRefsProjectsPending`） |
 | 13 | §9.3 "标记必须与真正入队同步" | 初版 `injectSelection` 先 `MarkSent` 再返回，`Ask`/`agent_send` 失败即丢引用；`0c2b8a0` 改为入队成功后标记 | 已闭环 |
-| 14 | §14.15.3 点卡片 = 开 `kind:"artifact"` 标签 | **未实现**（U1）：`openFile` 降级仍在，`listSurfaces()` 无 `artifact` kind | 预览宿主已可用但无 UI 消费者；U1 是下一批 P0 |
+| 14 | §14.15.3 点卡片 = 开 `kind:"artifact"` 标签 | **部分实现**（U1，`e251f45`）：内容走本地 HTTP 预览宿主 + `WebContentsView`，但标签 **kind 仍是 `web`**（身份 = `srcPath: artifact:<id>[@vN]`），没有独立 `artifact` kind | 用户可见行为已达标（渲染页面、标题带 vN）；独立 kind 只为将来"标签内版本切换器"服务，届时再评估 |
 | 15 | §14.15 版本过期横幅 + "选区已失效"文案 | 只有封面右上 4px 圆点 + `title` tooltip（E4） | 用户几乎看不到失效提示 |
 | 16 | §15 自检闭环 | **未实现**（V1）：无 pageerror 采集与回灌 | 坏页面可直接交付 |
 | 17 | §16 导出对用户可见 | 库层 + 12 条单测已落地；`artifact_cmd_export` 未注册、`Export*` 无调用点 | 导出不可达（X2） |
@@ -3598,6 +3599,20 @@ Wave 2（选区/守卫/预览宿主/工具/导出）已合并进 `main`，随后
 | 20 | §20.6 门槛 #1（冷启动 ≤150ms） | **干净重启 23.35ms（达标）**；**崩溃重启（journal 4096 行）1396ms = 门槛 9.3 倍** | 按 §20.6 规定须回 §22 重评对账策略；修法见验收报告 §5.1 |
 | 21 | §20.6 门槛 #8（blob 读缓存命中 ≥80%） | **未实现**：`ReadVersionFile` 每次读盘 + 重算 sha256，命中率 0% | 需文档层拍板"哈希复核 vs 缓存" |
 | 22 | §20.6 门槛 #6（快照 diff ≤80ms @2w） | p50 72.0ms / p95 74.2ms（达标），bench 单次峰值 85ms | 边际达标，大工作区需留意 |
+| 23 | §9.3 选区「页面 → 宿主」通道 | inspector 只在 CDP binding / iframe postMessage 时能上报；顶层视图里两条都不成立，消息**静默丢弃** | 已补：同源 `fetch` POST 到**已验签的文档路径**（复用视图 Cookie，鉴权面不扩大）+ 1s 节流；`artifact_cmd_selection` 增 `replace` 全量语义 |
+| 24 | §5.6 被引用版本不回收 | `SetVersionReferenced` 全仓零调用点，`refs` 只在内存 | 已补：选区提交 pin（磁盘标记 `<id>/v<N>/pinned`，跨重启有效）、run 收尾 `TakeSent` 释放 |
+| 25 | §8.3 GC 与 publish 写序 | mark 集来自轮初 id 快照，blob 先写 manifest 后写 ⇒ 可能删掉在用 blob | 已修：mark/sweep 三闸（在途写、epoch、unlink 前 lockMu 复核）；有写在飞时本轮不删 blob |
+
+### 29.2.1 承载机制决策（2026-11-20，产品口径）
+
+U1 的承载在"iframe"与"WebContentsView"之间有过文档与代码的分歧（见设计期 review P0-4）。
+**结论：内容走本地 HTTP 预览宿主，承载复用 Electron `WebContentsView` 视图池，不用 iframe。**
+
+理由：① 预览必须"所见即真实页面"（相对路径、模块脚本、`fetch` 同源行为都要求真文档上下文），
+iframe 的 opaque origin 会让 `<script type="module">` 与相对资源全部走样；② Host/Origin
+白名单、`view_token` Cookie、SSE reload 这套安全设计是围绕"独立视图 + 本地 HTTP"写的；
+③ inspector 的 CDP 路线（`__HAI_BINDING__`）只在视图里成立。
+代价：标签 kind 没有独立成 `artifact`（见偏差 #14），版本切换器要等真要做的再加。
 
 ### 29.3 验收证据（可复现）
 
@@ -3618,10 +3633,13 @@ Wave 2（选区/守卫/预览宿主/工具/导出）已合并进 `main`，随后
 - **闭环**：发现（文件系统唯一事实源）→ 版本化 → 管理页（卡片/封面/搜索/排序/重命名/删除/只读态）
   → 预览（签名 URL + `view_token` + SSE + inspector）→ 选区引用（命令面 + 3 条注入路径）
   → 写守卫（引擎前闸，覆盖 direct/nested/子 agent）→ 编辑（`base_version`）。
-- **未闭环**：右栏 `kind:"artifact"` 标签（U1）、选区 chip（S1）、自检回灌（V1）、
-  过期横幅（E4）、导出命令面（X2）、5 个工具、会话作用域未读点。
-- 因此产品主承诺"产物在右栏里可点、可选、可引用"**仍未闭环**；当前闭环是
-  "**可发现、可版本化、可管理、可预览（API 层）、可引用（命令层）、可守范围**"。
+- **已闭环（验收后补）**：右栏产物预览（U1，`e251f45`）—— 点卡片 → HTTP 预览宿主渲染的页面，
+  标题带版本号；写守卫在生产中真正激活（`0517fe7`）。
+- **未闭环**：选区 chip（S1）、自检回灌（V1）、过期横幅（E4）、导出命令面（X2）、
+  5 个工具、会话作用域未读点。
+- 因此产品主承诺"产物在右栏里可点、可选、可引用"**完成了"可点"**；"**可选**"（S1 选区 chip）
+  与"**自检**"（V1）仍未闭环。当前闭环是
+  "**可发现、可版本化、可管理、可预览（右栏渲染）、可引用（命令层）、可守范围**"。
 
 ---
 

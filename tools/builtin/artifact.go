@@ -65,13 +65,15 @@ const (
 	maxArtifactSourceLine = 240
 )
 
-// 错误码（§6.7 总表；本文件只实现 Phase 1 六个工具会返回的那些）。
+// 错误码（§6.7 总表；本文件实现 Phase 1 的七个工具会返回的那些）。
 const (
 	codeEntryMissing     = "ENTRY_MISSING"
 	codeEntryOutside     = "ENTRY_OUTSIDE"
 	codeNotInScratch     = "NOT_IN_SCRATCH"
 	codeTargetExists     = "TARGET_EXISTS"
 	codeVersionConflict  = "VERSION_CONFLICT"
+	codeVersionGone      = "VERSION_GONE"
+	codeVersionCorrupt   = "VERSION_CORRUPT"
 	codeOldStrNotFound   = "OLD_STR_NOT_FOUND"
 	codeOldStrNotUnique  = "OLD_STR_NOT_UNIQUE"
 	codeEditsTooMany     = "EDITS_TOO_MANY"
@@ -87,6 +89,9 @@ const (
 	// codePublishFailed 版本库写入失败（磁盘满 / 权限 / 索引损坏）。协议表的
 	// 三类失败码都是「输入问题」，落盘失败不在此列，给一个能解释清楚的独立码。
 	codePublishFailed = "PUBLISH_FAILED"
+	// codeExportFailed 导出落盘失败（磁盘满 / 权限 / 输出目录不可写）。
+	// 与 codePublishFailed 同一个理由：输入没问题，是宿主环境的问题。
+	codeExportFailed = "EXPORT_FAILED"
 )
 
 // SelectionRef 选区引用的**最小投影**（§5.4 / §6.1 artifact_refs_get 的响应形态）。
@@ -122,27 +127,28 @@ type ArtifactDeps struct {
 	Session func() string
 }
 
-// NewArtifactTools 造 Phase 1 的六个产物工具（注册顺序与 §6.1 表一致）。
+// NewArtifactTools 造 Phase 1 的七个产物工具（注册顺序与 §6.1 表一致）。
 func NewArtifactTools(d ArtifactDeps) []tools.Tool {
 	s := &artifactTools{d: d}
 	return []tools.Tool{
 		&artifactPublishTool{artifactTool: artifactTool{BaseTool: s.publishBase()}, s: s},
 		&artifactPromoteTool{artifactTool: artifactTool{BaseTool: s.promoteBase()}, s: s},
 		&artifactEditTool{artifactTool: artifactTool{BaseTool: s.editBase()}, s: s},
+		&artifactExportTool{artifactTool: artifactTool{BaseTool: s.exportBase(), planSafe: true}, s: s},
 		&artifactRefsGetTool{artifactTool: artifactTool{BaseTool: s.refsGetBase(), planSafe: true}, s: s},
 		&sourceGetTool{artifactTool: artifactTool{BaseTool: s.sourceGetBase(), planSafe: true}, s: s},
 		&sourceFindTool{artifactTool: artifactTool{BaseTool: s.sourceFindBase(), planSafe: true}, s: s},
 	}
 }
 
-// artifactTool 六个工具的共用底座。
+// artifactTool 七个工具的共用底座。
 //
 // 三件事都在这里一次说清，避免每个工具各写一份而漂移：
 //   - ValidParams：引擎的参数校验钩子（本文件的解析足够严格，校验交给 Call）；
-//   - Exposure：显式声明 direct —— 六者都**可被 CodeMode 脚本调用**（§6.5 第 4 道闸门）。
+//   - Exposure：显式声明 direct —— 七者都**可被 CodeMode 脚本调用**（§6.5 第 4 道闸门）。
 //     未实现 ExposureProvider 时默认就是 direct，这里写明是为了让「可编排」成为被
 //     测试钉住的**声明**而不是依赖默认值的巧合；
-//   - PlanSafe：读类三个的 plan 白名单声明（§6.5 第 3 道闸门）。写类恒 false。
+//   - PlanSafe：读类四个的 plan 白名单声明（§6.5 第 3 道闸门）。写类恒 false。
 type artifactTool struct {
 	tools.BaseTool
 	planSafe bool
@@ -150,13 +156,13 @@ type artifactTool struct {
 
 func (a *artifactTool) ValidParams(context.Context, string, string) error { return nil }
 
-// Exposure 六者都声明 direct（声明给模型 + 可编排）。
+// Exposure 七者都声明 direct（声明给模型 + 可编排）。
 func (a *artifactTool) Exposure() tools.ToolExposure { return tools.ExposureDirect }
 
-// PlanSafe plan 模式可见性声明：只有只读的三个为 true。
+// PlanSafe plan 模式可见性声明：只有只读的四个为 true。
 func (a *artifactTool) PlanSafe() bool { return a.planSafe }
 
-// artifactTools 六个工具共享的路径/落盘/闭包逻辑。
+// artifactTools 七个工具共享的路径/落盘/闭包逻辑。
 type artifactTools struct{ d ArtifactDeps }
 
 func (s *artifactTools) root() string {
@@ -854,6 +860,107 @@ func writeFileAtomic(abs string, data []byte) error {
 		return err
 	}
 	return nil
+}
+
+// —————————————————————————— artifact_export ——————————————————————————
+
+type artifactExportTool struct {
+	artifactTool
+	s *artifactTools
+}
+
+func (s *artifactTools) exportBase() tools.BaseTool {
+	return tools.BaseTool{
+		Name_: "artifact_export",
+		Description_: "Export a stored artifact VERSION to a file under .artifacts/exports/ and return its absolute path. " +
+			"Read-only: it works from the version snapshot, never from the workspace source (edits on disk after publish do not appear). " +
+			"format=html gives one self-contained file with local assets inlined; format=markdown is lossy for non-Markdown entries and reports why in warnings; " +
+			"format=zip packs exactly the snapshot files (no verify screenshots or cover). " +
+			"Returns {ok, artifact_id, version, format, path, bytes, warnings}; unknown format → UNSUPPORTED, pruned version → VERSION_GONE, oversize file → TOO_LARGE.",
+		Params_: tools.Obj(map[string]any{
+			"artifact_id": tools.Str("Artifact id (art_…), as returned by artifact_publish."),
+			"version": tools.Map{
+				"type":        "integer",
+				"minimum":     1,
+				"description": "Version to export (default: the artifact's latest version).",
+			},
+			"format": tools.Str("Export format: html | markdown | zip."),
+		}, "artifact_id", "format"),
+		CanParallel_: true,
+		ReadOnly_:    true,
+	}
+}
+
+func (t *artifactExportTool) Call(_ context.Context, _ string, arguments string) (string, error) {
+	var args struct {
+		ArtifactID string `json:"artifact_id"`
+		Version    int    `json:"version"`
+		Format     string `json:"format"`
+	}
+	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
+		return fail(codeInvalidArg, "invalid arguments: "+err.Error()), nil
+	}
+	id := strings.TrimSpace(args.ArtifactID)
+	if id == "" {
+		return fail(codeInvalidArg, "artifact_id is required"), nil
+	}
+	rawFormat := strings.TrimSpace(args.Format)
+	if rawFormat == "" {
+		return fail(codeInvalidArg, "format is required (html | markdown | zip)"), nil
+	}
+	format, known := artifacts.ParseExportFormat(rawFormat)
+	if !known {
+		return fail(codeUnsupported, fmt.Sprintf("unsupported export format %q (use html, markdown or zip)", rawFormat)), nil
+	}
+	if t.s.d.Store == nil {
+		return fail(codeStoreUnavailable, "artifact store is not wired in this host"), nil
+	}
+	st := t.s.d.Store
+	art, err := st.Get(artifacts.ArtifactID(id))
+	if err != nil {
+		return fail(codeArtifactNotFound, "artifact not found: "+id), nil
+	}
+	version := args.Version
+	if version <= 0 {
+		version = art.Latest
+	}
+	ver, err := st.ReadManifest(art.ID, version)
+	if err != nil {
+		switch {
+		case errors.Is(err, artifacts.ErrVersionNotFound):
+			return fail(codeVersionGone, fmt.Sprintf("version %d of %s is gone (only the latest versions are kept)", version, id)), nil
+		case errors.Is(err, artifacts.ErrVersionCorrupt):
+			return fail(codeVersionCorrupt, "version data is corrupt, republish to fix: "+err.Error()), nil
+		default:
+			return fail(codeExportFailed, "read version "+fmt.Sprint(version)+": "+err.Error()), nil
+		}
+	}
+	res, err := artifacts.ExportSnapshot(st, art, ver, format, st.ExportDir())
+	if err != nil {
+		switch {
+		case errors.Is(err, artifacts.ErrUnsupported):
+			return fail(codeUnsupported, err.Error()), nil
+		case errors.Is(err, artifacts.ErrTooLarge):
+			return fail(codeTooLarge, err.Error()), nil
+		case errors.Is(err, artifacts.ErrVersionNotFound):
+			return fail(codeVersionGone, err.Error()), nil
+		case errors.Is(err, artifacts.ErrVersionCorrupt):
+			return fail(codeVersionCorrupt, "version data is corrupt, republish to fix: "+err.Error()), nil
+		case errors.Is(err, artifacts.ErrEntryMissing), errors.Is(err, artifacts.ErrFileNotFound):
+			return fail(codeEntryMissing, err.Error()), nil
+		default:
+			return fail(codeExportFailed, "export failed: "+err.Error()), nil
+		}
+	}
+	return ok(map[string]any{
+		"artifact_id": string(art.ID),
+		"version":     ver.Version,
+		"format":      string(format),
+		"path":        res.Path,
+		"bytes":       res.Bytes,
+		// warnings 恒为数组（空数组而不是 null）：脚本里直接 .length 不会崩。
+		"warnings": res.Warnings,
+	}), nil
 }
 
 // —————————————————————————— artifact_refs_get ——————————————————————————

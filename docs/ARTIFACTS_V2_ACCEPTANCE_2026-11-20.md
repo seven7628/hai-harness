@@ -32,6 +32,7 @@
 |---|---|
 | `0517fe7` | 写守卫在生产里从未激活（§8.2 整套机制等于不存在）→ `Engine.SetWriteGuard` + 单一装配点 + 选区提交激活 + AgentEnd/删除会话解除；`artifact_refs_get` 恒空（`Refs` 从未赋值）→ 投影接线 |
 | `0c2b8a0` | 选区注入"先标已发再入队"→ 发送失败即静默丢引用 → 改为入队成功后 `MarkSent`（3 条发送路径）；导出把"文件不在版本里"误报 `VERSION_GONE` → `ErrFileNotFound` |
+| `e251f45` | **U1**：点卡片打开产物预览标签（本地 HTTP 预览宿主 + Electron `WebContentsView`，非 iframe）；IPC/transport/store/页面/标题全部接线 |
 
 **可用**：产物可发现（bash/脚本/rm/mv 都能检出）→ 可版本化 → 可管理（卡片/封面/搜索/排序/重命名/删除/只读态）
 → 可预览（签名 URL + view_token + SSE reload + inspector 注入）→ 可引用（`artifact_cmd_selection` →
@@ -39,8 +40,7 @@
 导出库层（HTML 内联 / Markdown 有损 / ZIP）已实现且有 12 条单测，但**命令面未注册**，用户不可达。
 
 **不可用**（详见 §3 / §7）：
-1. 右栏没有 `kind:"artifact"` 标签 —— 点卡片仍走 `openFile` 降级（U1）；
-2. 前端没有选区 chip —— `artifact_cmd_selection` 暂无 UI 生产者，用户无法"选中→引用"（S1）；
+1. 前端没有选区 chip —— `artifact_cmd_selection` 暂无 UI 生产者，用户无法"选中→引用"（S1）；
 3. 自检闭环（Verifier，§15）未实现：坏页面不会被自动检出并回灌一轮；
 4. `artifact_cmd_export` 未注册、`artifacts.Export*` 无调用点（X2）——导出能力只有单测能用；
 5. 11 个 Agent 工具只落了 6 个（缺 `artifact_export` / `preview_locate` / `preview_screenshot` /
@@ -118,23 +118,47 @@
 - **验证**：`desktop/bridge/artifact_guard_wire_test.go` 4 条（运行期装闸/撤闸、选区提交激活、
   引擎真拦截越界写且不落盘、收尾解除 + 子 run 不误解除）。
 
-### P0-2 右栏没有 `kind:"artifact"` 标签（U1 未实现）
+### P0-2 右栏没有产物预览入口（U1）—— ✅ 已在 `e251f45` 修复
 
-- `desktop/app/src/surfaces/builtin/index-test.ts:81` 断言白名单仍是
-  `['term','git','file','web','activity']`；`ArtifactsPage.tsx:170` 的 `openCard` 走 `openFile(abs)`。
-- 后果：预览宿主、`view_token`、SSE reload、inspector 注入这一整套（Wave 2 P1–P4）**没有消费者**；
-  用户点产物看到的是源文件（对 html 产物等于"看到源码而不是渲染结果"）。
-- 影响面：产品主承诺（§0 的"可点可选可引用"）在 UI 上不成立。
-- 建议：新增 `artifactSurface`（`kind:'artifact'`，`defaultSpec:{kind:'artifact', id, version}`），
-  `render` 走 `artifact_cmd_preview` 拿 URL → 复用 web 标签的承载（见 §7 U1）。
+- **现象（修前）**：`listSurfaces()` 白名单只有 `term/git/file/web/activity`；`ArtifactsPage.openCard`
+  走 `openFile(abs)` —— html 产物打开的是**源码**，而预览宿主（P1–P4 的签名 URL/`view_token`/SSE/
+  inspector）没有任何消费者。
+- **修复（按产品口径选承载）**：内容走**本地 HTTP 预览宿主**，承载复用 Electron
+  `WebContentsView` 视图池（`embedOpenTarget`），**不是 iframe**。
+  - IPC `artifact:preview` → `artifact_cmd_preview`；preload/transport（electron+isa mock）接线；
+  - store `openArtifactTab(id,{version,title,quiet})`：同步切面板 → 取签名 URL → 建/激活视图；
+    视图池身份 = `srcPath: artifact:<id>[@vN]`（同产物重复点只刷新，latest 与钉版本可并存）；
+  - 点卡片**钉住 `item.latest`**（卡片写 vN 就必须开 vN，跟随 latest 会在点击瞬间跳版）；
+  - 标签栏显示「标题 · vN」+ 文件图标（`artifactViewMeta`，不吃页面自己的 `<title>`）。
+- **DEVIATION**：标签 kind 仍为 `web`（+`srcPath` 身份），未新增 `kind:'artifact'`。新增 kind 要同时
+  改标签持久化 / 视图池同步 / 原生视图仲裁 / 关闭语义四处，收益只是标签栏换个名字；版本徽标由
+  `artifactViewMeta` 提供。若后续要做"标签内版本切换器"（U2），再决定是否值得独立 kind。
+- **验证**：`npm run test:artifact-tab` 19 项断言（不得退回 openFile / srcPath 钉版本 /
+  VERSION_GONE 文案 / 无视图通道时明确失败）；`npm run e2e:artifacts-page` 25 项（新增 2 条）。
 
-### P0-3 前端没有选区 chip（S1 未实现）
+### P0-3 前端没有选区 chip（S1）—— ✅ 已修复（本次提交）
 
-- 全局 grep：`artifact_cmd_selection` 在 `desktop/`（含 `src/`、`e2e/`）**没有任何调用点**。
-- 后果：`SelectionStore` 只能被测试或手写命令写入；`<selection>` 注入链路（Go 侧已完整、3 条发送路径）
-  没有真实输入源。写守卫刚修好也因此仍无法被真实用户流程触发。
-- 建议：Composer 增加 chip 区（`{artifactId, version, kind, selector|text, label}`），
-  选中即发 `artifact_cmd_selection`；发送时**不进正文**（D7：正文只由 bridge 注入）。
+- **现象（修前）**：`artifact_cmd_selection` 在 `desktop/` 下**零调用点**；`SelectionStore` 只能被
+  测试写入。inspector 的 `send()` 只有在宿主 `exposeBinding` 或 iframe `parent.postMessage` 时才
+  能把选区送出去 —— 我们的页面是顶层 `WebContentsView`，两条都不成立，消息**被静默丢弃**。
+- **修复（一条完整链路）**：
+  1. **宿主接收**：预览宿主新增 `POST <已验签的文档路径>` + `X-Hai-Selection: 1`
+     （复用文档路径与视图 Cookie/签名，鉴权面不扩大；Content-Type 必须 JSON、64KB 上限、
+     type 闭集、每视图 1 秒节流）。`readSelection` 只做搬运，不解析 payload 语义。
+  2. **发送**：inspector 的 `send()` 优先同源 `fetch`（`keepalive:true`，切标签也不丢），
+     其次 CDP binding，最后 `postMessage`。
+  3. **前端**：bridge 事件 `artifact_selection` → `lib/artifactSelection.ts` 解析成 chips
+     （元素/文本/框选；去重键**不含 version**；无定位字段丢弃；`kind:'none'` = 清空）。
+  4. **引用表**：`artifact_cmd_selection` 新增 `replace`（前端 chip 列表是全量真值，
+     删 chip 能真删掉；空 refs + replace = 清空）。
+  5. **Composer**：chip 条复用 `attach-strip`，× 删除即全量重报。
+  6. **版本 pin**（§5.6）：选区提交时 `SetVersionReferenced(true)`，run 收尾
+     `TakeSent` + `(false)` —— 用户引用着的版本不会被"最近 10 版"回收。
+- **验证**：`TestPreviewHostSelectionSink`（合法/无门槛头/错 Content-Type/未知 type/节流）、
+  `TestPreviewHostSelectionRequiresCredentials`（无凭据 403 且不进 sink）、
+  `TestArtifactSelectionReplaceIsFullState`（replace 全量、空 refs 清空）、
+  `TestTakeSentReturnsAndClears`、`TestSelectionPinsAndReleasesVersion`（pin 落盘 → 释放）、
+  `npm run test:artifact-selection` 17 条断言。
 
 ### P1-1 `artifact_refs_get` 恒返回空列表 —— ✅ 已在 `0517fe7` 修复
 
@@ -386,7 +410,7 @@ PERF_LAB=1 go test ./agents/ -run 'TestPerfGate06' -v -count 1
 
 | # | 任务 | 依赖 | 验收 |
 |---|---|---|---|
-| U1 | `artifactSurface`（`kind:'artifact'`）替换 `openFile` 降级 | — | 点卡片 → 右栏出现渲染后的页面；`verify_artifacts_page` 增加"点开卡片"用例 |
+| ~~U1~~ | ~~产物预览入口~~ | — | ✅ `e251f45`（web kind + `artifact:` srcPath 身份；19+2 条断言） |
 | U2 | 标签头部：版本徽标 / latest 切换 / `version-gone` 横幅 / 只读态 | U1 | 删掉当前 version 目录后重启 → 落 latest + 横幅，不出现 failed |
 | S1 | Composer 选区 chip（选中 → `artifact_cmd_selection` → chip 列表 → 可删除） | U1 | 提交带 chip 的消息 → 下一轮请求含 `<selection …>`（E2E 断言正文出现一次） |
 | V1 | 自检闭环：pageerror 采集 → 回灌 1 轮 → 第 2 轮通过 | U1 | 注入 `throw` → 检出 → 回灌 → 通过 |

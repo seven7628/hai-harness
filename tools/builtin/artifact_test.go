@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/seven7628/hai-harness/agents"
@@ -381,6 +382,7 @@ func TestArtifactToolsPlanVisibility(t *testing.T) {
 	plan := agents.PlanMode()
 
 	readOnly := map[string]bool{
+		"artifact_export":   true,
 		"artifact_refs_get": true,
 		"source_get":        true,
 		"source_find":       true,
@@ -427,6 +429,95 @@ func TestArtifactToolsCallableFromScript(t *testing.T) {
 		if got := tools.ToolExposureOf(tl); got != tools.ExposureDirect {
 			t.Fatalf("%s exposure = %v, want direct", name, got)
 		}
+	}
+}
+
+// TestArtifactExportHTML §16：读类工具导出的是**版本快照**，落在
+// <ws>/.artifacts/exports/，且 HTML 已剥离预览宿主的注入痕迹。
+func TestArtifactExportHTML(t *testing.T) {
+	h := newArtifactHarness(t)
+	h.write(t, "artifacts/report/index.html", `<!doctype html>
+<html><head><link rel="stylesheet" href="style.css"></head>
+<body><h1>Report</h1>
+<div data-src="artifacts/report/index.html" data-nid="n_ab12cd"></div>
+<script src="/__inspector.js"></script></body></html>`)
+	h.write(t, "artifacts/report/style.css", "h1{color:#333}")
+	pub := h.publishOK(t, "artifacts/report/index.html")
+	id, _ := pub["artifact_id"].(string)
+	if id == "" {
+		t.Fatalf("publish 没有返回 artifact_id: %v", pub)
+	}
+	// 发布后改源码：导出必须仍取快照（§16.2 约束 1）。
+	h.write(t, "artifacts/report/index.html", "<h1>CHANGED</h1>")
+
+	res := h.call(t, "artifact_export", map[string]any{"artifact_id": id, "format": "html"})
+	if res["ok"] != true {
+		t.Fatalf("export failed: %v", res)
+	}
+	path, _ := res["path"].(string)
+	wantDir := filepath.Join(h.root, ".artifacts", "exports")
+	if !filepath.IsAbs(path) || filepath.Dir(path) != wantDir {
+		t.Fatalf("path = %q, want absolute path under %q", path, wantDir)
+	}
+	if res["format"] != "html" || res["version"] != float64(1) {
+		t.Fatalf("回执字段不对: %v", res)
+	}
+	warns, ok := res["warnings"].([]any)
+	if !ok || len(warns) != 0 {
+		t.Fatalf("warnings 必须是空数组（不是 null）: %#v", res["warnings"])
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read export: %v", err)
+	}
+	if res["bytes"] != float64(len(b)) || len(b) == 0 {
+		t.Fatalf("bytes = %v, file = %d", res["bytes"], len(b))
+	}
+	got := string(b)
+	if !strings.Contains(got, "Report") || strings.Contains(got, "CHANGED") {
+		t.Fatalf("导出的不是发布时的快照:\n%s", got)
+	}
+	for _, banned := range []string{"data-src", "data-nid", "__inspector"} {
+		if strings.Contains(got, banned) {
+			t.Fatalf("导出的 HTML 仍含注入痕迹 %q:\n%s", banned, got)
+		}
+	}
+	if !strings.Contains(got, "h1{color:#333") {
+		t.Fatalf("本地样式没有内联:\n%s", got)
+	}
+}
+
+// TestArtifactExportErrors 工具面的失败形状：{ok:false, code, message}，
+// 三个协议码必须是 UNSUPPORTED / VERSION_GONE / ARTIFACT_NOT_FOUND。
+func TestArtifactExportErrors(t *testing.T) {
+	h := newArtifactHarness(t)
+	h.write(t, "artifacts/report/index.html", "<h1>hi</h1>")
+	pub := h.publishOK(t, "artifacts/report/index.html")
+	id, _ := pub["artifact_id"].(string)
+
+	cases := []struct {
+		name string
+		args map[string]any
+		code string
+	}{
+		{"不支持的格式", map[string]any{"artifact_id": id, "format": "pdf"}, codeUnsupported},
+		{"版本已回收", map[string]any{"artifact_id": id, "version": 99, "format": "html"}, codeVersionGone},
+		{"未知产物", map[string]any{"artifact_id": "art_00000000", "format": "html"}, codeArtifactNotFound},
+		{"缺少 format", map[string]any{"artifact_id": id}, codeInvalidArg},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := h.call(t, "artifact_export", tc.args)
+			if res["ok"] != false {
+				t.Fatalf("应失败却成功了: %v", res)
+			}
+			if res["code"] != tc.code {
+				t.Fatalf("code = %v, want %s (res=%v)", res["code"], tc.code, res)
+			}
+			if msg, _ := res["message"].(string); msg == "" {
+				t.Fatalf("失败结果缺 message: %v", res)
+			}
+		})
 	}
 }
 

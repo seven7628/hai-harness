@@ -384,6 +384,8 @@ func TestArtifactWriteGateReadOnly(t *testing.T) {
 		{"artifact_cmd_publish", map[string]any{"workspace": ws, "entry": "artifacts/landing/index.html"}},
 		{"artifact_cmd_rename", map[string]any{"workspace": ws, "id": id, "title": "x"}},
 		{"artifact_cmd_delete", map[string]any{"workspace": ws, "id": id}},
+		// 导出把文件写进版本库根下的 exports/（§6.6 归为写类），第二实例不得写。
+		{"artifact_cmd_export", map[string]any{"workspace": ws, "id": id, "format": "html"}},
 	} {
 		resp := artifactCall(t, m, buf, tc.typ, tc.payload)
 		if resp["ok"] == true || artifactCode(resp) != "READONLY" {

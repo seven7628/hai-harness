@@ -2,10 +2,9 @@ package main
 
 // artifact_commands.go —— 产物管理命令面（V2 §6.6，A6）。
 //
-// 现有 7 条：list / get / rename / delete / publish / preview / cover。
+// 现有 9 条：list / get / rename / delete / publish / preview / cover / export / selection。
 // preview 与 cover 的前置能力是预览宿主（preview_host.go：签名 URL + 视图令牌 +
-// 封面取字节）。selection、export 仍未注册 —— 宁可"命令不存在"，也不要一条永远
-// 返回"未实现"的命令。
+// 封面取字节）；selection 是选区 chip 上报（正文注入的唯一写点见 injectSelection）。
 //
 // 三条纪律（改这个文件前先读）：
 //  1. **命令面不是第二个真相源**：所有读写都经过 artifacts.Store，本文件只做
@@ -76,6 +75,9 @@ const (
 	codeArtifactVersionGone    = "VERSION_GONE"
 	codeArtifactVersionCorrupt = "VERSION_CORRUPT"
 	codeArtifactReadOnly       = "READONLY"
+	// codeArtifactUnsupported 格式/产物类型不在导出矩阵里（§16.1 的 design→Markdown）。
+	// 与 BAD_REQUEST 分开：前者是"这个组合永远不行"，后者是"这次参数写错了"。
+	codeArtifactUnsupported = "UNSUPPORTED"
 )
 
 // errArtifactStoreReadOnly 只有"另一个实例持有写锁"这一种 (R13)，与
@@ -98,6 +100,8 @@ func (m *manager) dispatchArtifactCommands(c command) bool {
 		m.artifactCmdDelete(c)
 	case CmdArtifactPublish:
 		m.artifactCmdPublish(c)
+	case CmdArtifactExport:
+		m.artifactCmdExport(c)
 	case CmdArtifactPreview:
 		m.artifactCmdPreview(c)
 	case CmdArtifactCover:
@@ -791,6 +795,85 @@ func (m *manager) artifactRelFromPayload(ws, raw string) (string, error) {
 		p = slashed
 	}
 	return artifacts.NormalizeRel(p)
+}
+
+// ——————————————————————————— export ———————————————————————————
+
+// artifactCmdExport `artifact_cmd_export`：把一个版本快照导出成文件（§16.2 约束 8）。
+//
+// 入参 `{id, version?, format}`；返回 `{ok, path, bytes, warnings}`，path 是**绝对路径**
+// （前端要能在访达里直接定位）。version 缺省 = latest；指定的版本被保留策略回收 →
+// VERSION_GONE（不是 NOT_FOUND：产物还在，只是这一版没了）。
+//
+// 为什么过 artifactWriteGate：虽然导出只**读**版本快照（§16.2 约束 1），它却要把结果
+// 写进版本库根下的 exports/ —— §6.6 因此把它列为写类，第二实例必须 READONLY，而不是
+// 两个实例往同一个输出目录里各写一份同名文件。
+func (m *manager) artifactCmdExport(c command) {
+	ws, _, ok := m.artifactWorkspace(c)
+	if !ok {
+		return
+	}
+	id := artifacts.ArtifactID(strings.TrimSpace(str(c.Payload, "id")))
+	if id == "" {
+		m.respCode(c, false, "id 为空", codeArtifactBadRequest, nil)
+		return
+	}
+	rawFormat := strings.TrimSpace(str(c.Payload, "format"))
+	if rawFormat == "" {
+		m.respCode(c, false, "format 为空（支持 html / markdown / zip）", codeArtifactBadRequest, nil)
+		return
+	}
+	format, ok := artifacts.ParseExportFormat(rawFormat)
+	if !ok {
+		m.respCode(c, false, fmt.Sprintf("不支持的导出格式 %q（支持 html / markdown / zip）", rawFormat),
+			codeArtifactUnsupported, nil)
+		return
+	}
+	if err := m.artifactWriteGate(ws); err != nil {
+		artifactRespErr(c, m, err)
+		return
+	}
+	st, err := m.artifactStore(ws)
+	if err != nil {
+		m.respCode(c, false, "打开产物库失败: "+err.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	art, err := st.Get(id)
+	if err != nil {
+		artifactRespErr(c, m, err)
+		return
+	}
+	version := intNum(c.Payload, "version", 0)
+	if version <= 0 {
+		version = art.Latest
+	}
+	ver, err := st.ReadManifest(id, version)
+	if err != nil {
+		artifactRespErr(c, m, err)
+		return
+	}
+	res, err := artifacts.ExportSnapshot(st, art, ver, format, st.ExportDir())
+	if err != nil {
+		switch {
+		case errors.Is(err, artifacts.ErrUnsupported):
+			m.respCode(c, false, err.Error(), codeArtifactUnsupported, nil)
+		case errors.Is(err, artifacts.ErrTooLarge):
+			m.respCode(c, false, err.Error(), codeArtifactTooLarge, nil)
+		default:
+			artifactRespErr(c, m, err)
+		}
+		return
+	}
+	m.resp(c, true, "", map[string]any{
+		"ok":          true,
+		"artifact_id": string(art.ID),
+		"version":     ver.Version,
+		"format":      string(format),
+		"path":        res.Path,
+		"bytes":       res.Bytes,
+		// 空数组而不是 nil：前端直接 .map()/length，null 会崩（与 get.verify 同一条）。
+		"warnings": res.Warnings,
+	})
 }
 
 // ————————————————————— 选区引用（Selection Refs，V2 §5.4 / §9.3） —————————————————————
