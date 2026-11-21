@@ -2,8 +2,10 @@ package agents
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -518,5 +520,107 @@ func TestDetectWiringEndToEnd(t *testing.T) {
 	}
 	if artifactByPath(end.Artifacts, "artifacts/page/index.html") == nil {
 		t.Fatalf("bash 类工具的直写没进 AgentEnd.Artifacts：%v", pathsOf(end.Artifacts))
+	}
+}
+
+// captureDetectLog 截获 logArtifactDetect 的输出（它直接写 os.Stderr，见 artifacts.go）。
+// 只在这个用例里临时换掉 os.Stderr：包内测试串行执行，且这是唯一一处需要读诊断
+// 日志的地方 —— 检测通道的「降级/不完整」只要能观测，就必须有测试钉住，
+// 否则「日志里写一句」这种修复下次重构会被悄悄删掉。
+func captureDetectLog(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	got := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		got <- string(b)
+	}()
+	fn()
+	os.Stderr = old
+	_ = w.Close()
+	out := <-got
+	_ = r.Close()
+	return out
+}
+
+// TestDetectPartialSnapshotLogged 走**真实的 RunStream**：起始快照被条目上限截断
+// （Partial）+ 收尾做全量，是本轮最容易被误读成「这一轮什么都没改」的组合
+// （验收报告 §6.3-3 / §6.3-4）。
+//
+// 要同时成立三件事：
+//  1. 既有文件不能变成「本轮新增」（old.Partial 也参与 created 判定）；
+//  2. 范围内真实新增仍要在清单里（降级不等于什么都不要）；
+//  3. detection 日志必须说明「这一轮没看全」——不新增事件、不改前端契约。
+func TestDetectPartialSnapshotLogged(t *testing.T) {
+	root := t.TempDir()
+	// 开始快照之前就把上限压到 1，并铺好「本来就存在」的文件：
+	// 于是起始快照只扫 artifacts/ 且 Partial（>2 万条工作区的真实成因）。
+	orig := snapshotMaxEntries
+	snapshotMaxEntries = 1
+	t.Cleanup(func() { snapshotMaxEntries = orig })
+	for _, rel := range []string{"notes.txt", "keep.md"} {
+		if err := os.WriteFile(filepath.Join(root, rel), []byte(rel), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	p := &mockProvider{rounds: []func(handler func(e provider.StreamEvent) error) error{
+		func(handler func(e provider.StreamEvent) error) error {
+			return handler(provider.LLMEndEvent{
+				FinishReason: core.FinishReasonToolCall,
+				ToolCalls:    []core.ToolCall{{Id: "c1", Name: "fake_bash", Arguments: `{}`}},
+			})
+		},
+		func(handler func(e provider.StreamEvent) error) error {
+			// 收尾一侧恢复默认上限（= 全量），并在根目录留下一次「外部写入」：
+			// 根目录脏 → 收尾走全树，与本用例的前提（起始截断 + 收尾全量）一致。
+			snapshotMaxEntries = orig
+			_ = os.WriteFile(filepath.Join(root, "late.md"), []byte("late"), 0o644)
+			return handler(provider.LLMEndEvent{FinishReason: core.FinishReasonStop, Content: "done"})
+		},
+	}}
+
+	engine := tools.NewToolEngine(tools.WithMaxParallel(1))
+	engine.RegisterTool(context.Background(), fakeBashTool{root: root, rel: "artifacts/page/index.html", body: "<html>shell</html>"})
+
+	loop := NewAgentLoop(
+		WithProvider(p),
+		WithToolEngine(engine),
+		WithModel("mock-model"),
+		WithMaxIterations(3),
+		WithWorkingDir(root),
+	)
+	handler, list := collectEvents()
+	logOut := captureDetectLog(t, func() {
+		loop.Run(context.Background(), []core.Message{core.NewUserMessage(core.Content{Type: "text", Content: "生成页面"})}, handler)
+	})
+
+	var end *events.AgentEnd
+	for _, e := range *list {
+		if ae, ok := e.(*events.AgentEnd); ok {
+			end = ae
+		}
+	}
+	if end == nil {
+		t.Fatalf("未收到 AgentEnd")
+	}
+	// ① 范围内真实新增仍在清单里（bash 直写，只有快照通道能看见）。
+	if artifactByPath(end.Artifacts, "artifacts/page/index.html") == nil {
+		t.Fatalf("artifacts/ 下的真新增被一起牺牲了：%v", pathsOf(end.Artifacts))
+	}
+	// ② 起始快照没扫到的既有文件不得变成「本轮新增」。
+	for _, p := range []string{"notes.txt", "keep.md"} {
+		if got := artifactByPath(end.Artifacts, p); got != nil {
+			t.Fatalf("起始快照截断后既有文件被误报新增：%s（全部：%v）", p, pathsOf(end.Artifacts))
+		}
+	}
+	// ③ detection 标注必须说明「没看全」。
+	if !strings.Contains(logOut, "快照覆盖不完整") || !strings.Contains(logOut, "old.Partial=true") {
+		t.Fatalf("快照覆盖不完整没有任何痕迹（上层只能看到一份「干净」清单）：%q", logOut)
 	}
 }

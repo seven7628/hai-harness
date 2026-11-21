@@ -1527,7 +1527,16 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 		} else {
 			// bash/构建/脚本/rm/mv 的写入只可能出现在这里；与 hook delta 的合并
 			// 规则见 absorbChanges（路径并集、created 取并集、size/hash 以盘为准）。
-			collector.absorbChanges(DiffSnapshots(startSnap, rescan), a.cfg.WorkingDir)
+			// 用 Detail 版本而不是 DiffSnapshots：快照没看全（条目上限截断）这件事
+			// 必须留下痕迹 —— 否则「没变」和「没看全」在清单上长得一模一样（§6.3-3）。
+			diff := DiffSnapshotsDetail(startSnap, rescan)
+			collector.absorbChanges(diff.Changes, a.cfg.WorkingDir)
+			if diff.Partial() {
+				// 只写诊断日志：不新增事件、不改前端契约（两侧的误报已由 diff 按覆盖度
+				// 抑制，这里补的是「这份清单完整吗」这个结论本身）。
+				logArtifactDetect("快照覆盖不完整（old.Partial=%v new.Partial=%v，条目上限 %d）：本轮产出清单可能漏报，已发现变更 %d 条",
+					diff.OldPartial, diff.NewPartial, snapshotMaxEntries, len(diff.Changes))
+			}
 		}
 	}
 

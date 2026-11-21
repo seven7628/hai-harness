@@ -307,3 +307,131 @@ func TestDiffZeroSnapshotAssumesFull(t *testing.T) {
 		t.Fatalf("空范围快照不得断言删除：%+v", changes)
 	}
 }
+
+// TestSnapshotPartialSignalSurfaces 快照的覆盖度必须能从「变更集」一起带出来
+// （验收报告 §6.3-3：Partial 以前只在内层抑制删除，上层拿到的是干净清单，
+// 于是「这一轮什么都没改」和「没看全」在日志/卡片上无法区分）。
+func TestSnapshotPartialSignalSurfaces(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root, "notes.txt", "hi")
+	mustWrite(t, root, "src/app.js", "1")
+	mustWrite(t, root, "artifacts/keep.html", "<html>")
+
+	full := mustSnapshot(t, root, SnapshotOpts{})
+	if full.Partial {
+		t.Fatalf("用例前提：默认上限下不该 Partial：%+v", full.Entries)
+	}
+
+	// 真实的降级路径（不是手工塞 Partial 字段）：上限压到 1 → 只扫 artifacts/。
+	orig := snapshotMaxEntries
+	snapshotMaxEntries = 1
+	t.Cleanup(func() { snapshotMaxEntries = orig })
+	partial := mustSnapshot(t, root, SnapshotOpts{})
+	if !partial.Partial {
+		t.Fatal("条目超限必须标 Partial")
+	}
+	if len(partial.scope) != 1 || partial.scope[0] != "artifacts" {
+		t.Fatalf("截断后应只声明扫过 artifacts/：%v", partial.scope)
+	}
+	snapshotMaxEntries = orig // 收尾一侧做全量
+
+	// 三种组合的信号必须都对得上（否则调用方还是会误判成「没变」）。
+	if d := DiffSnapshotsDetail(partial, full); !d.Partial() || !d.OldPartial || d.NewPartial {
+		t.Fatalf("old 截断时必须带出 OldPartial：%+v", d)
+	}
+	if d := DiffSnapshotsDetail(full, partial); !d.Partial() || d.OldPartial || !d.NewPartial {
+		t.Fatalf("new 截断时必须带出 NewPartial：%+v", d)
+	}
+	if d := DiffSnapshotsDetail(full, full); d.Partial() {
+		t.Fatalf("两侧都完整时不该标 Partial：%+v", d)
+	}
+	// 只有清单的老接口不能和 Detail 说两套话（同一个 diff，同一批变更）。
+	if a, b := DiffSnapshots(partial, full), DiffSnapshotsDetail(partial, full).Changes; len(a) != len(b) {
+		t.Fatalf("DiffSnapshots 与 Detail 的变更集不一致：%d vs %d", len(a), len(b))
+	}
+}
+
+// TestSnapshotPartialOldNoFalseCreated 起始快照被截断 + 收尾全量 ⇒ 不能把**本来就存在**
+// 的文件报成「本轮新增」（§6.3-4：20000 条以上的工作区会一次性冒出上万条假产物）。
+func TestSnapshotPartialOldNoFalseCreated(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root, "notes.txt", "hi")
+	mustWrite(t, root, "src/app.js", "1")
+	mustWrite(t, root, "src/lib.css", "a{}")
+	mustWrite(t, root, "artifacts/keep.html", "<html>")
+
+	orig := snapshotMaxEntries
+	snapshotMaxEntries = 2 // 截断：只扫 artifacts/
+	t.Cleanup(func() { snapshotMaxEntries = orig })
+	old := mustSnapshot(t, root, SnapshotOpts{})
+	if !old.Partial {
+		t.Fatal("用例前提：起始快照应被截断")
+	}
+	snapshotMaxEntries = orig
+	new := mustSnapshot(t, root, SnapshotOpts{})
+
+	diff := DiffSnapshotsDetail(old, new)
+	if !diff.OldPartial || diff.NewPartial {
+		t.Fatalf("前提：只有 old 该是 Partial：%+v", diff)
+	}
+	for _, c := range diff.Changes {
+		if c.Kind == ChangeCreated {
+			t.Fatalf("起始快照没扫到的既有文件被误报新增：%+v", c)
+		}
+	}
+	// 对照组：范围内**真的**新增仍要检出（不能因为 old 截断就把这张卡片的意义也牺牲掉）。
+	mustWrite(t, root, "artifacts/new.html", "<html>new")
+	fresh := mustSnapshot(t, root, SnapshotOpts{})
+	cm := changeMap(DiffSnapshotsDetail(old, fresh).Changes)
+	if cm["artifacts/new.html"].Kind != ChangeCreated {
+		t.Fatalf("artifacts/ 下真实新增必须检出：%+v", DiffSnapshotsDetail(old, fresh).Changes)
+	}
+	if _, ok := cm["notes.txt"]; ok {
+		t.Fatalf("范围外路径不应出现在变更集里：%+v", DiffSnapshotsDetail(old, fresh).Changes)
+	}
+}
+
+// TestSnapshotPartialNilScopeNoCreated 声明了 Partial 却给不出扫描范围 = 什么都没看全：
+// 一律不当 created 的证据（宁可漏报新增，也不要把既有文件报成新产物）。
+func TestSnapshotPartialNilScopeNoCreated(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root, "a.txt", "a")
+	mustWrite(t, root, "b.txt", "b")
+	full := mustSnapshot(t, root, SnapshotOpts{})
+
+	blind := Snapshot{Entries: map[string]SnapEntry{}, Partial: true} // scope = nil
+	if d := DiffSnapshotsDetail(blind, full); len(d.Changes) != 0 || !d.Partial() {
+		t.Fatalf("无范围的 Partial 快照不得断言 created：%+v", d)
+	}
+	// 非 partial 的零值快照仍是「我知道全部」（与 TestDiffZeroSnapshotAssumesFull 对称）。
+	known := Snapshot{Entries: map[string]SnapEntry{}}
+	if d := DiffSnapshotsDetail(known, full); len(d.Changes) != 2 {
+		t.Fatalf("非 partial 的空快照应按全树判定 created：%+v", d.Changes)
+	}
+}
+
+// TestSnapshotDoubleTruncationNoCreated artifacts/ 自己也超限时不能假装「这个范围我扫全了」：
+// 否则那些没扫到的产物会在收尾时全变成「本轮新增」（§6.3-4 的极端形态）。
+func TestSnapshotDoubleTruncationNoCreated(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{"artifacts/a.html", "artifacts/b.html", "artifacts/c.html"} {
+		mustWrite(t, root, rel, "<html>")
+	}
+	orig := snapshotMaxEntries
+	snapshotMaxEntries = 1 // 全树超限 → 退到 artifacts/，artifacts/ 也超限
+	t.Cleanup(func() { snapshotMaxEntries = orig })
+	blind := mustSnapshot(t, root, SnapshotOpts{})
+	if !blind.Partial {
+		t.Fatal("超限必须标 Partial")
+	}
+	if blind.scope == nil || len(blind.scope) != 0 {
+		t.Fatalf("二次超限后范围必须收成空集（没有路径能当证据），实际 %v", blind.scope)
+	}
+	snapshotMaxEntries = orig
+	full := mustSnapshot(t, root, SnapshotOpts{})
+	for _, c := range DiffSnapshotsDetail(blind, full).Changes {
+		if c.Kind == ChangeCreated {
+			t.Fatalf("二次截断后既有产物被误报新增：%+v", c)
+		}
+	}
+}

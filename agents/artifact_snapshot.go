@@ -123,7 +123,9 @@ type SnapEntry struct {
 // Snapshot 一次遍历的结果：键 = 工作区根相对、posix 分隔的路径。
 //
 // Partial=true 表示**这次遍历没有覆盖整棵树**（条目超限 → 只扫了 artifacts/）。
-// 它只影响删除判定：partial 快照里「没有某个路径」不代表它被删了。
+// 它同时影响两个方向的判定：partial 快照里「没有某个路径」既不代表它被删了，
+// 也不代表它是本轮新写的 —— 「没有」只有在扫过之后才算证据（见 DiffSnapshotsDetail）。
+// 覆盖度本身也会随 SnapshotDiff.Partial 外带到诊断日志（§6.3-3）。
 type Snapshot struct {
 	Entries map[string]SnapEntry
 	Partial bool
@@ -216,7 +218,14 @@ func captureArtifactsOnly(absRoot string) Snapshot {
 		Partial: true,
 		scope:   []string{"artifacts"},
 	}
-	_ = walkSnapshot(absRoot, filepath.Join(absRoot, "artifacts"), &snap, &hashBudget{left: snapshotHashBudget})
+	err := walkSnapshot(absRoot, filepath.Join(absRoot, "artifacts"), &snap, &hashBudget{left: snapshotHashBudget})
+	if errors.Is(err, errSnapshotOverflow) {
+		// artifacts/ 自己也超限：连这个范围都不算「看全」。收成空范围（= 没有任何路径
+		// 能被当成「我扫过」的证据），于是 created / deleted 两侧都不再断言 —— 与
+		// 「非 nil 空 scope 的删除判定一律不成立」是同一个语义。宁可只留 hook 通道的
+		// 归因，也不要把既有的几万条产物报成「本轮新增」（§6.3-4）。
+		snap.scope = []string{}
+	}
 	return snap
 }
 
@@ -377,24 +386,59 @@ func hashFile(p string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)[:16]), nil
 }
 
-// DiffSnapshots 求两次快照的差集（§8.3.3 / §8.3.2 合并规则里的「发现」一半）。
+// SnapshotDiff 一次「开始快照 ↔ 收尾快照」的比较结果（§8.3.3）。
 //
-//	新增        new 有 old 无
+// 为什么必须把 Partial 一起带出来（而不是只让它在内层抑制删除判定）：Partial 快照
+// **没看全整棵树**，「diff 里没有这条路径」既可能是「没变」也可能是「没扫到」。
+// 只拿 []Change 的调用方无法区分这两种情形，于是「没看全」在用户眼里长成了
+// 「这一轮什么都没改」（§6.3-3）。信号必须能一路走到诊断日志。
+type SnapshotDiff struct {
+	// Changes 变更集（created/modified/deleted/moved，已按路径排序）。
+	Changes []Change
+
+	// OldPartial / NewPartial 两个快照各自的覆盖度（见 Snapshot.Partial）。
+	OldPartial bool
+	NewPartial bool
+}
+
+// Partial 参与比较的任一快照没看全整棵树 ⇒ 这份 Changes 可能**漏报**（不是「没变」）。
+func (d SnapshotDiff) Partial() bool { return d.OldPartial || d.NewPartial }
+
+// DiffSnapshots 只要变更集（不需要覆盖度信号的调用方用）。
+//
+// **收尾路径（agent_loop）必须用 DiffSnapshotsDetail**：本函数会把「没看全」这件事
+// 丢掉，只留下一份看起来完整的清单。保留它是为了那些确实只关心「变了哪些路径」的
+// 场景（测试、只看清单的调用点）不必随身携带一个结构体。
+func DiffSnapshots(old, new Snapshot) []Change {
+	return DiffSnapshotsDetail(old, new).Changes
+}
+
+// DiffSnapshotsDetail 求两次快照的差集，连「覆盖度是否完整」一起返回
+// （§8.3.3 / §8.3.2 合并规则里的「发现」一半）。
+//
+//	新增        new 有 old 无 **且 old 确实扫过该路径**
 //	mtime/size 变 → modified
 //	mtime+size 同但小文件 hash 变 → modified（R11：同大小快速改写）
 //	old 有 new 无 → deleted（**仅当 new 覆盖了该路径**，见下）
 //	(dev,ino) 相同且一删一增 → moved（仅 HasIno 平台）
 //
-// 两条防误报的硬规则：
+// 三条防误报的硬规则（两个方向对称：**「没有」只有在扫过之后才算证据**）：
 //   - new.Partial（只扫了 artifacts/）→ **完全不判删除**：没扫到的路径不是被删的路径；
+//   - old.Partial（起始快照被条目上限截断）→ **不判该快照范围外的 created**：没扫到的
+//     路径不是新文件。否则「起始快照截断 + 收尾全量」会把工作区里本就存在的上万文件
+//     一次性报成「本轮新增」（§6.3-4）；
 //   - new.scope 只覆盖脏目录 → 只在该范围内判删除。否则一次「只 rescan artifacts/x」
 //     会把整棵树的旧条目报成删除，用户会看到「本次删除了 5000 个文件」。
-func DiffSnapshots(old, new Snapshot) []Change {
+func DiffSnapshotsDetail(old, new Snapshot) SnapshotDiff {
+	diff := SnapshotDiff{OldPartial: old.Partial, NewPartial: new.Partial}
 	var changes []Change
 
 	for p, ne := range new.Entries {
 		oe, ok := old.Entries[p]
 		if !ok {
+			if !old.coversCreated(p) {
+				continue // 起始快照没扫过这里：「old 里没有」不是「这一轮新写的」
+			}
 			changes = append(changes, Change{Path: p, Kind: ChangeCreated, size: ne.Size, hash: ne.Hash})
 			continue
 		}
@@ -422,7 +466,8 @@ func DiffSnapshots(old, new Snapshot) []Change {
 		}
 		return changes[i].Kind < changes[j].Kind
 	})
-	return changes
+	diff.Changes = changes
+	return diff
 }
 
 // snapEntryEqual 判定快照项是否等价。
@@ -436,6 +481,25 @@ func snapEntryEqual(a, b SnapEntry) bool {
 		return a.Hash == b.Hash
 	}
 	return true
+}
+
+// coversCreated 判定「old 里没有这个路径」能否被当作 created 的证据。
+//
+// 与删除方向的 new.covers 完全对称：partial 快照只信任它**显式声明扫过**的范围。
+// 典型场景是 >snapshotMaxEntries 条的工作区：起始快照退化成只扫 artifacts/
+// （Partial + scope=["artifacts"]），收尾做全量 —— 不判这一步，工作区里本来就存在的
+// 上万个文件会一次性变成「本轮新增」，卡片上就是满屏的假产物（§6.3-4）。
+//
+// 不把「Partial 就一律不判 created」写死：范围内确实新出现的文件仍要报（那正是这张
+// 卡片的意义），不能因为起始快照被截断就把 artifacts/ 里的真新增也一起牺牲掉。
+//
+// 零值 scope 的非 partial 快照仍按「我知道全部」处理（手工构造的完整快照）；
+// 声明了 Partial 却给不出范围 = 什么都没看全，一律不当证据。
+func (s Snapshot) coversCreated(p string) bool {
+	if s.Partial && s.scope == nil {
+		return false
+	}
+	return s.covers(p)
 }
 
 // covers 判定路径是否落在本次扫描范围内（"." = 全树）。

@@ -122,25 +122,40 @@ func NewChangeWatch(root string, opts WatchOpts) (*ChangeWatch, error) {
 
 	// 初始递归挂载：跳过与快照同一张忽略表（两处若用不同表，watcher 会把
 	// node_modules 标脏，收尾就去扫一棵没人关心的树）。
-	if !cw.addTree(abs) {
-		cw.degraded = true
-	}
+	// 返回值不必再看：addTree 自己会把「有目录没挂上」落到 degraded 上（唯一口子，
+	// 免得将来又多一个「拿到 false 却什么都不做」的调用点）。
+	cw.addTree(abs)
 	cw.wg.Add(2)
 	go cw.loop()
 	go cw.dirWorker()
 	return cw, nil
 }
 
-// addTree 递归挂载 dir 及其子目录（跳过忽略表）。返回 false = 监听不完整（降级）。
-func (cw *ChangeWatch) addTree(dir string) bool {
+// addTree 递归挂载 dir 及其子目录（跳过忽略表）。返回 false = 监听不完整。
+//
+// **任何一处挂不上都直接置 degraded**，不指望调用方看返回值（`watchNewDir` 里那处
+// 就曾经把返回值丢了）：漏挂一个目录 = 那片子树**不产生任何事件**，于是它既不会进
+// 脏目录表，收尾那次「只扫脏目录」也永远扫不到 —— 静默的长期漏检比多扫一遍树贵得多。
+// 返回值留着只作旁证（日志/测试）。
+func (cw *ChangeWatch) addTree(dir string) bool { return cw.addTreeWalk(dir, filepath.WalkDir) }
+
+// addTreeWalk 同 addTree，遍历函数可注入。
+//
+// 为什么要留这个注入点：WalkDir 的「Lstat 成功、ReadDir 失败」错误分支在生产里只出现在
+// 竞态窗口（权限不够时 watchDir 的 Add 往往先失败、已经置过降级），用真实目录造不出来；
+// 而它一旦判断错了就是静默漏检。可测性是这条分支能不能守住的前提。
+func (cw *ChangeWatch) addTreeWalk(dir string, walk func(string, fs.WalkDirFunc) error) bool {
 	skipDirs := snapshotSkipDirNames()
-	ok := true
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	incomplete := false
+	err := walk(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
+			// 读不到（权限/被删/IO 错误）= 这棵子树挂不上 watch。以前这里对子目录
+			// 直接 return nil（静默跳过），等于把「监听不完整」伪装成「一切正常」。
+			incomplete = true
 			if p == dir {
-				return fs.SkipAll // 连起点都读不了：交给调用方降级
+				return fs.SkipAll // 连起点都读不了：不用再往下走
 			}
-			return nil
+			return nil // 继续挂兄弟目录：局部失败不该让整轮退化成纯快照
 		}
 		if !d.IsDir() {
 			return nil
@@ -149,18 +164,34 @@ func (cw *ChangeWatch) addTree(dir string) bool {
 			return fs.SkipDir
 		}
 		if !cw.watchDir(p) {
-			ok = false
-			return fs.SkipAll // 目录数到顶：停止递归（§8.3.5），收尾全树兜底
+			incomplete = true
+			return fs.SkipAll // 目录数到顶 / 已关闭：停止递归（§8.3.5），收尾全树兜底
 		}
 		return nil
 	})
 	if err != nil {
-		return false
+		incomplete = true
 	}
-	return ok
+	if incomplete {
+		cw.markDegraded()
+	}
+	return !incomplete
 }
 
-// watchDir 挂一个目录；超过上限或 Add 失败返回 false（调用方据此降级）。
+// markDegraded 置降级（幂等）。**关闭之后不再置**：`Degraded()` 是收尾定稿时
+// 「要不要全树 rescan」的唯一判据，而 Close 之后 watchDir 必然一个目录都挂不上 ——
+// 把「已经关了」当成「监听不完整」，等于每个正常结束的 run 都白白全树扫一遍。
+func (cw *ChangeWatch) markDegraded() {
+	cw.mu.Lock()
+	if !cw.closed {
+		cw.degraded = true
+	}
+	cw.mu.Unlock()
+}
+
+// watchDir 挂一个目录；返回 false = 这个目录没挂上（目录数到顶或已关闭）。
+// 降级就地置（Add 失败 / 到顶），因为「已关闭」与「挂不上」必须区分：前者不算
+// 监听不完整（见 markDegraded）。
 func (cw *ChangeWatch) watchDir(dir string) bool {
 	cw.mu.Lock()
 	if cw.closed {
@@ -245,6 +276,11 @@ func (cw *ChangeWatch) onEvent(ev fsnotify.Event) {
 		select {
 		case cw.dirCand <- ev.Name:
 		default:
+			// 队列满 = 这个（可能新建的）目录挂不上 watch，而**没有 watch 就没有事件**：
+			// 它子树里的写入既不会进脏目录表，收尾那次「只扫脏目录」也永远扫不到 ——
+			// 这是一条**静默**的长期漏检。所以丢弃必须等价于降级（收尾走全树 rescan，
+			// R22），代价只是这一轮多扫一遍树（§6.3-1）。
+			cw.markDegraded()
 		}
 	}
 }
@@ -276,6 +312,7 @@ func (cw *ChangeWatch) watchNewDir(p string) {
 	if closed || dropped {
 		return
 	}
+	// 失败已在 addTree 内部置 degraded（含「子目录读不到」），这里不看返回值。
 	cw.addTree(p)
 }
 

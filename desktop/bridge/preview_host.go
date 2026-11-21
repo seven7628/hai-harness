@@ -757,9 +757,23 @@ func (h *PreviewHost) serveArtifact(w http.ResponseWriter, r *http.Request) {
 			hdr.Set("X-Artifact-Injected", "full")
 		}
 		data = out
-		// 文档请求通过校验 → 下发视图 Cookie，接管首跳之后的所有子资源请求。
-		h.setViewCookie(w, id, version, r)
 	}
+	// 所有 200 的版本内响应都下发视图 Cookie（**不只**入口 HTML）。
+	//
+	// 为什么非 HTML 也要发：入口可能是 .svg / .css / .json（图表、样式表、数据文件），
+	// 它们引用的子资源同样走 `/<slug>/<id>/<v>/<path>`。只有 HTML 分支发 Cookie 的话，
+	// 这类页面首跳拿不到令牌，子资源就只能靠路径签名 —— 而签名是按 (rel) 逐文件算的，
+	// 页面里 `<img src="内嵌资源">`、CSS 的 url()、fetch 拼出来的地址天然带不上，
+	// 于是整页 403，用户看到的是「预览坏了」而不是「权限不足」。
+	//
+	// 为什么这样不放大权限：
+	//   - Cookie 的 Path 精确到 `/<slug>/<id>/<v>/`（见 setViewCookie），别的产物/版本
+	//     收不到它；SameSite=Strict 让跨站请求根本不带它，handle 里还有 Host/Origin 校验；
+	//   - 能走到这里的请求都已经过了凭据校验（视图 Cookie 或路径签名），所以下发它
+	//     等于确认「打开这一页的人」对「这一页的资源」的关系，没有越过原授权；
+	//   - 已有有效令牌就不刷新（setViewCookie 首行），因此 Cookie **不会**随子资源
+	//     请求增长，数量上界仍是「打开过的 (产物, 版本) 数」。
+	h.setViewCookie(w, id, version, r)
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		w.Write(data)

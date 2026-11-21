@@ -607,3 +607,126 @@ func TestPreviewHostRuntimeErrorSink(t *testing.T) {
 		t.Fatalf("未知 type = %d, want 400", code)
 	}
 }
+
+// TestPreviewHostNonHTMLEntrySetsViewCookie 非 HTML 入口（.svg/.css/.json）同样要让首跳
+// 带上视图 Cookie（验收报告 §6.3-7）。
+//
+// 原行为：setViewCookie 只在 previewIsHTML 分支里发 → 入口是 chart.svg 时首跳没有任何
+// 令牌，页面引用的子资源只能靠路径签名，而签名是按 (rel, exp) 逐文件算的，页面里的
+// `url()` / `<image href>` / `fetch("./data.json")` 拼出来的地址天然带不上 → 整页 403，
+// 看起来像「预览坏了」。
+//
+// 两次真实请求（同一个 http.Client + cookiejar）：首跳拿 Cookie，子资源**故意用坏签名**
+// 只靠 Cookie 必须 200 —— 这才证明 Cookie 真的被浏览器收下并按 Path 生效。
+func TestPreviewHostNonHTMLEntrySetsViewCookie(t *testing.T) {
+	const svgEntry = `<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><image href="logo.svg"/></svg>`
+	const svgLogo = `<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>`
+	ws := t.TempDir()
+	writeArtifactFile(t, ws, "artifacts/plot/chart.svg", svgEntry)
+	writeArtifactFile(t, ws, "artifacts/plot/logo.svg", svgLogo)
+	writeArtifactFile(t, ws, "artifacts/plot/theme.css", "svg{}")
+
+	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	if err != nil {
+		t.Fatalf("打开版本库: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	a, _, err := st.Publish(artifacts.PublishRequest{
+		WSKey: ws, Entry: "artifacts/plot/chart.svg",
+		Files: map[string][]byte{
+			"artifacts/plot/chart.svg": []byte(svgEntry),
+			"artifacts/plot/logo.svg":  []byte(svgLogo),
+			"artifacts/plot/theme.css": []byte("svg{}"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("发布: %v", err)
+	}
+	h, err := NewPreviewHost(st, ws)
+	if err != nil {
+		t.Fatalf("起预览宿主: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	u, _, _, err := h.URL(a.ID, 0, "")
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	jar, _ := cookiejar.New(nil)
+	c := &http.Client{Timeout: 5 * time.Second, Jar: jar}
+
+	// ① 首跳：非 HTML 原样下发，但**必须**下发视图 Cookie。
+	resp, body := previewGet(t, c, u, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("首跳 %d: %s", resp.StatusCode, body)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "image/svg+xml; charset=utf-8" {
+		t.Fatalf("svg Content-Type = %q", got)
+	}
+	if body != svgEntry {
+		t.Fatalf("非 HTML 必须原样下发（不注入）：%q", body)
+	}
+	wantPath := "/ws_" + hashSlugTail(t, ws) + "/" + string(a.ID) + "/1/"
+	var gotPath string
+	for _, ck := range resp.Cookies() {
+		if !strings.HasPrefix(ck.Name, "hai_art_") {
+			continue
+		}
+		gotPath = ck.Path
+		if !ck.HttpOnly || ck.SameSite != http.SameSiteStrictMode {
+			t.Fatalf("视图 Cookie 属性不对（HttpOnly=%v SameSite=%v）", ck.HttpOnly, ck.SameSite)
+		}
+	}
+	if gotPath == "" {
+		t.Fatalf("非 HTML 入口没有下发视图 Cookie（子资源只能靠签名 → 页面内引用全 403）：%v", resp.Cookies())
+	}
+	if gotPath != wantPath {
+		t.Fatalf("Cookie Path = %q，want %q（必须精确到版本）", gotPath, wantPath)
+	}
+
+	// ② 子资源：签名故意写坏 + 过期时间无意义，只靠 jar 里的 Cookie。
+	base := strings.SplitN(u, "/1/", 2)[0] + "/1/"
+	bad := func(rel string) string {
+		return base + strings.Repeat("0", previewSigLen) + "/" + rel + "?e=1"
+	}
+	for _, tc := range []struct{ rel, want, ctype string }{
+		{"logo.svg", svgLogo, "image/svg+xml; charset=utf-8"},
+		{"theme.css", "svg{}", "text/css; charset=utf-8"},
+	} {
+		resp, body := previewGet(t, c, bad(tc.rel), nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s 带视图 Cookie 应 200，实际 %d: %s", tc.rel, resp.StatusCode, body)
+		}
+		if body != tc.want {
+			t.Fatalf("%s 内容 = %q", tc.rel, body)
+		}
+		if got := resp.Header.Get("Content-Type"); got != tc.ctype {
+			t.Fatalf("%s Content-Type = %q", tc.rel, got)
+		}
+		// 幂等：已有有效令牌就不再刷新，否则每次子资源请求都多一条 Cookie。
+		for _, ck := range resp.Cookies() {
+			if strings.HasPrefix(ck.Name, "hai_art_") {
+				t.Fatalf("%s 的响应不该再下发视图 Cookie：%v", tc.rel, resp.Cookies())
+			}
+		}
+	}
+	// jar 里对这个版本仍然只有一条令牌（Cookie 数量不随子资源请求增长）。
+	baseURL, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(jar.Cookies(baseURL)); n != 1 {
+		t.Fatalf("该版本应只有 1 条视图 Cookie，实际 %d: %v", n, jar.Cookies(baseURL))
+	}
+
+	// ③ 反向对照：不带 Cookie 的同一请求必须 403（Cookie 就是这里的唯一凭据）。
+	if resp, _ := previewGet(t, nil, bad("logo.svg"), nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("无凭据的子资源请求应该 403，实际 %d", resp.StatusCode)
+	}
+	// ④ 同源 Origin（页面自己 fetch/内联引用）也要走通。
+	if resp, _ := previewGet(t, c, bad("logo.svg"), func(r *http.Request) {
+		r.Header.Set("Origin", "http://127.0.0.1:"+previewPort(t, h))
+	}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("同源子资源请求应该 200，实际 %d", resp.StatusCode)
+	}
+}
