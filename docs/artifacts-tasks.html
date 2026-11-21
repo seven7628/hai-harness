@@ -433,10 +433,12 @@
 <table>
   <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>说明</th><th>状态</th></tr></thead>
   <tbody>
-    <tr><td><b>U1</b></td><td>右栏 <code>kind:"artifact"</code> Surface + 原生视图承载（<code>nativeHost</code>/<code>previewEmbedActive</code> 按标签）</td><td>P2</td><td>§14.11.1 的 12 处 + §14.11.3</td><td><span class="pill s-next">NEXT</span></td></tr>
-    <tr><td><b>U2</b></td><td>卡片「打开」改为 <code>openArtifactTab</code>（替换 <code>openFile</code> 降级）</td><td>U1</td><td>C3 里已留替换点</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td><b>U1</b></td><td>右栏 <code>kind:"artifact"</code> Surface + 原生视图承载（<code>nativeHost</code>/<code>previewEmbedActive</code> 按标签）</td><td>P2</td><td>§14.11.1 的 12 处 + §14.11.3</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td><b>U2</b></td><td>卡片「打开」改为 <code>openArtifactTab</code>（替换 <code>openFile</code> 降级）</td><td>U1</td><td>C3 里已留替换点</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td><b>V1</b></td><td>自检闭环（debugger 收集 + 双视口截图 + 回灌，≤2 轮）</td><td>P2</td><td>§15</td><td><span class="pill s-next">NEXT</span></td></tr>
-    <tr><td><b>S1</b></td><td>选区 UI：引用模式开关、chip、intent、<code>artifact_ready</code> 后高亮</td><td>U1、G4</td><td>§14.9/§14.10</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td><b>S1</b></td><td>选区 UI：引用模式开关、chip、intent、<code>artifact_ready</code> 后高亮</td><td>U1、G4</td><td>§14.9/§14.10</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td><b>X2</b></td><td>导出命令面 + 工具：<code>artifact_cmd_export</code> / <code>artifact_export</code>（HTML/Markdown/ZIP，落 <code>&lt;ws&gt;/.artifacts/exports/</code>）</td><td>X1</td><td><code>artifacts/export_format.go</code>、<code>desktop/bridge/artifact_commands.go</code>、<code>tools/builtin/artifact.go</code>、测试</td><td>命令与工具共用同一入口（格式/命名只写一份）；HTML 不含 data-src/__inspector.js；ZIP 只含快照文件；READONLY 断言</td><td class="commit">feat(artifacts): X2 导出接线</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td><b>G5</b></td><td>GC 数据安全：mark/sweep 与 publish 写序窗口 + 被引用版本持久 pin</td><td>—</td><td><code>artifacts/store.go</code>、<code>store_gc_test.go</code></td><td>三闸（在途写/epoch/unlink 前锁内复核）；pin 见 <code>&lt;id&gt;/v&lt;N&gt;/pinned</code>；变异验证过用例有效</td><td class="commit">fix(artifacts): GC 不再删掉仍在引用的 blob</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td><b>E4</b></td><td>E2E：预览 URL 打开 → 点选 → chip → 发送 → 请求含 <code>&lt;selection&gt;</code></td><td>U1、S1</td><td>交付门禁</td><td><span class="pill s-next">NEXT</span></td></tr>
     <tr><td><b>W2-7</b></td><td>Design type / 画布 / 设计系统</td><td>U1</td><td>§17</td><td><span class="pill s-next">NEXT</span></td></tr>
   </tbody>
