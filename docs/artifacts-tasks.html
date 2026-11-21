@@ -6,503 +6,129 @@
 <title>Artifacts V2 · 任务跟进（Task Board）</title>
 <style>
   :root{
-    --bg:#0f1115; --panel:#161a21; --panel2:#1c222b; --line:#28303c; --line2:#334050;
+    --bg:#0f1115; --panel:#161a21; --panel2:#1c222b; --line:#28303c;
     --fg:#e6e9ef; --muted:#98a2b3; --dim:#6b7686;
-    --acc:#7aa2ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --purple:#bc8cff;
+    --ok:#3fb950; --warn:#d29922; --bad:#f85149; --purple:#bc8cff; --acc:#7aa2ff;
     --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
   }
   @media (prefers-color-scheme: light){
-    :root{ --bg:#f6f7f9; --panel:#ffffff; --panel2:#f0f2f5; --line:#e3e6ea; --line2:#d3d8df;
-           --fg:#1b1f24; --muted:#5b6675; --dim:#8a94a3; --acc:#2f6feb; --ok:#1a7f37; --warn:#9a6700; --bad:#cf222e; --purple:#8250df; }
+    :root{ --bg:#f6f7f9; --panel:#fff; --panel2:#f0f2f5; --line:#e3e6ea;
+           --fg:#1b1f24; --muted:#5b6675; --dim:#8a94a3;
+           --ok:#1a7f37; --warn:#9a6700; --bad:#cf222e; --purple:#8250df; --acc:#2f6feb; }
   }
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--fg);
-       font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}
+       font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
   .wrap{max-width:1180px;margin:0 auto;padding:32px 24px 80px}
-  header h1{margin:0 0 6px;font-size:26px;letter-spacing:.2px}
-  header .sub{color:var(--muted);font-size:13px}
+  h1{margin:0 0 6px;font-size:26px}
+  h2{margin:34px 0 10px;font-size:18px;border-left:3px solid var(--acc);padding-left:10px}
+  .sub{color:var(--muted);font-size:13px}
   .badges{margin:14px 0 0;display:flex;gap:8px;flex-wrap:wrap}
-  .badge{font-size:12px;padding:3px 9px;border-radius:999px;border:1px solid var(--line2);color:var(--muted)}
-  .badge.b1{border-color:var(--acc);color:var(--acc)}
-  .badge.b2{border-color:var(--ok);color:var(--ok)}
-  .badge.b3{border-color:var(--warn);color:var(--warn)}
-  h2{margin:34px 0 10px;font-size:18px;padding-bottom:6px;border-bottom:1px solid var(--line)}
-  h3{margin:22px 0 8px;font-size:15px;color:var(--fg)}
-  p{margin:8px 0;color:var(--fg)}
-  .muted{color:var(--muted)}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin:14px 0}
-  .card.warn{border-color:color-mix(in srgb,var(--warn) 45%,var(--line))}
-  .card.ok{border-color:color-mix(in srgb,var(--ok) 40%,var(--line))}
-  .rule{display:grid;grid-template-columns:26px 1fr;gap:10px;margin:8px 0}
-  .rule .n{font-family:var(--mono);color:var(--acc)}
-  table{width:100%;border-collapse:collapse;margin:10px 0;font-size:13px}
-  th,td{border:1px solid var(--line);padding:8px 10px;vertical-align:top;text-align:left}
-  th{background:var(--panel2);color:var(--muted);font-weight:600;font-size:12px;letter-spacing:.3px;text-transform:uppercase}
-  tr:nth-child(even) td{background:color-mix(in srgb,var(--panel2) 45%,transparent)}
-  code,kbd{font-family:var(--mono);font-size:12.5px;background:color-mix(in srgb,var(--panel2) 80%,transparent);
-           border:1px solid var(--line);border-radius:5px;padding:1px 5px}
-  pre{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;overflow:auto;
-      font-family:var(--mono);font-size:12.5px;line-height:1.6;color:var(--muted)}
-  .pill{display:inline-block;font-size:11.5px;padding:1px 8px;border-radius:999px;border:1px solid var(--line2);color:var(--muted);white-space:nowrap}
-  .s-todo{color:var(--dim);border-color:var(--line2)}
-  .s-run{color:var(--acc);border-color:var(--acc)}
-  .s-done{color:var(--ok);border-color:var(--ok)}
-  .s-block{color:var(--warn);border-color:var(--warn)}
-  .s-next{color:var(--purple);border-color:var(--purple)}
-  .lane{display:inline-block;font-family:var(--mono);font-weight:700;color:var(--acc)}
-  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-  @media (max-width:860px){.grid2{grid-template-columns:1fr}}
-  .kv{font-size:13px}
-  .kv div{display:flex;gap:10px;padding:3px 0;border-bottom:1px dashed var(--line)}
-  .kv b{min-width:104px;color:var(--muted);font-weight:500}
-  .chk{list-style:none;padding-left:0;margin:6px 0}
-  .chk li{padding:3px 0 3px 24px;position:relative}
-  .chk li:before{content:"☐";position:absolute;left:2px;color:var(--muted)}
+  .badge{border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:12px;color:var(--muted)}
+  table{width:100%;border-collapse:collapse;margin:10px 0 4px;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  th,td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top;text-align:left}
+  th{background:var(--panel2);font-size:12px;color:var(--muted);font-weight:600}
+  tr:last-child td{border-bottom:none}
+  td code, p code{font-family:var(--mono);font-size:12px;background:var(--panel2);padding:1px 5px;border-radius:4px}
+  .pill{display:inline-block;font-size:11px;padding:1px 8px;border-radius:999px;border:1px solid var(--line);white-space:nowrap}
+  .s-done{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 40%,transparent)}
+  .s-run{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,transparent)}
+  .s-next{color:var(--purple);border-color:color-mix(in srgb,var(--purple) 40%,transparent)}
+  .s-block{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,transparent)}
   .commit{font-family:var(--mono);font-size:12px;color:var(--muted)}
-  .tag{font-family:var(--mono);font-size:11.5px;color:var(--dim)}
+  .note{color:var(--muted);font-size:13px}
   footer{margin-top:40px;color:var(--dim);font-size:12px}
 </style>
 </head>
 <body>
 <div class="wrap">
 
-<header>
-  <h1>Artifacts V2 · 任务跟进板</h1>
-  <div class="sub">
-    唯一技术依据：<code>docs/ARTIFACTS_V2_2026-11-19.md</code>（v2.8，3521 行） ·
-    本板：<code>docs/artifacts-tasks.html</code> ·
-    建立时间：2026-11-20
-  </div>
-  <div class="card ok" style="margin-top:16px">
-    <p style="margin-top:0"><b>本轮结果（2026-11-20）</b>：Wave 1 的 <b>19 个任务全部合并</b>（A1–A6 / B1–B4 / C1–C6 / E1–E3），
-    四个 worktree 已合并进 <code>main</code>。验证：<code>go build ./...</code> 通过；
-    <code>go test ./artifacts/ ./agents/ ./tools/builtin/ ./desktop/bridge/</code> 相关用例全绿；
-    前端 <code>tsc --noEmit</code>（含 electron 工程）0 错误；管理页 Playwright <b>23 项断言全过</b>。
-    遗留：C5 封面需在真机 Electron 里点一次确认（本环境无显示）；W2-1 后 <code>go mod tidy</code> 门禁才生效。</p>
-  </div>
-  <div class="badges" style="margin-top:10px">
-    <span class="badge b1">Wave 1 = 19 个任务（16 实施 + 3 E2E）</span>
-    <span class="badge b2">4 条并行泳道（A1/A2/B/C）+ E2E 门禁</span>
-    <span class="badge b3">每任务 1 commit + Review 门禁</span>
-    <span class="badge">全部在 worktree 内开发</span>
-  </div>
-</header>
-
-<h2>0. 目标与交付定义</h2>
-<div class="card">
-  <p><b>目标（Wave 1，本轮交付）</b>：把「产物」从"会话里的文件清单"变成<b>可管理的资产</b> ——
-  左栏底部 <b>Artifacts</b> 入口 → 卡片网格（每张卡片用<b>该产物首页的截图</b>做封面）→
-  可搜索/排序/重命名/删除；数据来自版本库（<code>.artifacts/</code>），由
-  <b>文件系统变更检测</b>（快照 + fsnotify）驱动，而不是只有 <code>write_file</code>/<code>edit_file</code> 的 hook。</p>
-  <p><b>Definition of Done（每个任务都适用，逐条验收）</b></p>
-  <ul class="chk">
-    <li>功能可用：按验收标准手验（或 e2e）通过，不留"点了没反应"的入口</li>
-    <li><code>go build ./...</code> 与 <code>go vet</code> 通过；<code>gofmt -l</code> 为空</li>
-    <li>新增/修改的包有单测；<code>go test ./&lt;受影响的包&gt; -count=1</code> 全绿</li>
-    <li>前端改动 <code>npx tsc --noEmit</code> 与 <code>npm run lint</code> 通过（若该任务涉及前端）</li>
-    <li>无 <code>TODO</code>/<code>FIXME</code>/<code>panic("not implemented")</code>/空实现占位；无 <code>@ts-nocheck</code></li>
-    <li>与 <code>docs/ARTIFACTS_V2_2026-11-19.md</code> 对应章节逐条一致（含常量、错误码、字段名）</li>
-    <li>恰好 1 个 commit，message 用下面表格里给的那一行</li>
-  </ul>
+<h1>Artifacts V2 · 任务跟进（Task Board）</h1>
+<div class="sub">规格唯一依据：<code>docs/ARTIFACTS_V2_2026-11-19.md</code>（v2.8 + §29 实施记录） · 验收报告：<code>docs/ARTIFACTS_V2_ACCEPTANCE_2026-11-20.md</code></div>
+<div class="badges">
+  <span class="badge">Wave 1：19 任务全 DONE</span>
+  <span class="badge">Wave 2：UI/（守卫生效 + 选区 chip + 预览标签 + 导出 + 自检）</span>
+  <span class="badge">每任务 1 commit + Review 门禁</span>
 </div>
 
-<h2>1. 协作规则（硬约束）</h2>
-<div class="card">
-  <div class="rule"><div class="n">R1</div><div><b>worktree 隔离</b>：每条泳道一个 worktree（<code>.go-code/worktrees/&lt;lane&gt;</code>），
-    不能改其它泳道的文件；<code>main</code> 只由主会话合并。</div></div>
-  <div class="rule"><div class="n">R2</div><div><b>一任务一 commit</b>：commit 必须只包含该任务的文件；message 严格用本板给的行，
-    便于 <code>git log --grep</code> 对账。</div></div>
-  <div class="rule"><div class="n">R3</div><div><b>Review 门禁</b>：任务完成后由主会话按 <a href="#gate">§4 门禁清单</a> review，
-    不通过 → 打回该泳道修复（同分支追加 commit 或 amend），<b>未通过不得进入下一阶段</b>。</div></div>
-  <div class="rule"><div class="n">R4</div><div><b>依赖方向</b>：只允许依赖 DAG 指向的任务；被依赖任务未合并时，下游可先写代码，
-    但<b>不得</b>自造一套替代实现（例如预览宿主未就绪时，卡片打开走既有 <code>openFile</code> 降级，并在报告里写明）。</div></div>
-  <div class="rule"><div class="n">R5</div><div><b>禁止改文档</b>：实现与技术文档冲突时，先在报告里标 <code>DEVIATION</code>，
-    由主会话决定改代码还是改文档；不允许私自改 <code>ARTIFACTS_V2_2026-11-19.md</code>。</div></div>
-  <div class="rule"><div class="n">R6</div><div><b>已知失败不背锅</b>：仓库有 11 条既有失败（沙箱/fsnotify 受限，见文档 §24.2.1），
-    不要追；只在你的包内保证新增测试全绿。</div></div>
-  <div class="rule"><div class="n">R7</div><div><b>合并顺序</b>：<span class="tag">A → B → C</span>。
-    A 与 B 都改 <code>agents/</code>，合并时以 A 为基；C 只改 <code>desktop/app</code>，最后合。</div></div>
-</div>
-
-<h2>2. 泳道与依赖</h2>
+<h2>1. Wave 1（已合并，commit 见 §5）</h2>
 <table>
-  <thead><tr><th>泳道</th><th>worktree / 分支</th><th>负责范围</th><th>允许改的目录</th><th>合并顺序</th></tr></thead>
+  <thead><tr><th>任务</th><th>内容</th><th>状态</th></tr></thead>
   <tbody>
-    <tr>
-      <td><span class="lane">A</span> Core</td>
-      <td><code>artifacts-core</code> / <code>feat/artifacts-core</code></td>
-      <td>路径归一化、版本库、命令面、存储保护、依赖</td>
-      <td><code>artifacts/</code>、<code>tools/builtin/</code>、<code>desktop/bridge/artifact_commands.go</code>、
-          <code>command_registry.go</code>、<code>main.go</code>(仅 dispatch)、<code>go.mod</code></td>
-      <td>1</td>
-    </tr>
-    <tr>
-      <td><span class="lane">B</span> Detect</td>
-      <td><code>artifacts-detect</code> / <code>feat/artifacts-detect</code></td>
-      <td>文件系统变更检测（快照 + fsnotify）、与 hook 合并</td>
-      <td><code>agents/artifact_snapshot.go</code>、<code>agents/change_watch.go</code>、
-          <code>agents/agent_loop.go</code>、<code>agents/artifacts.go</code>(仅 absorb/merge)</td>
-      <td>2</td>
-    </tr>
-    <tr>
-      <td><span class="lane">E</span> E2E</td>
-      <td><code>—</code>（主会话，合并后跑）</td>
-      <td>端到端验收：跨泳道集成、真实 run、重启持久化</td>
-      <td><code>desktop/app/e2e/</code>、<code>artifacts/e2e_test.go</code>（新增）</td>
-      <td>最后（合并后）</td>
-    </tr>
-    <tr>
-      <td><span class="lane">C</span> UI</td>
-      <td><code>artifacts-ui</code> / <code>feat/artifacts-ui</code></td>
-      <td>左栏入口、管理页、卡片与封面、IPC 封装、i18n</td>
-      <td><code>desktop/app/src/</code>、<code>desktop/app/electron/</code>、<code>desktop/app/e2e/</code></td>
-      <td>3</td>
-    </tr>
+    <tr><td>A1</td><td><code>golang.org/x/net</code> 依赖（M17）</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>A2</td><td>M0 路径归一化：<code>relRoot</code> + <code>computeFileDiff</code> 一律根相对 posix</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>A3</td><td>采集器单测（N15）：合并顺序无关 / created 单调 / 噪声打标不改输出</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>A4</td><td>版本库 N1/N2/N3：<code>model.go</code> + <code>store.go</code>（版本目录、blob 去重、journal、对账）</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>A5</td><td>存储保护 M18：<code>.artifacts/</code> 模型不可读写（路径闸 + Seatbelt）</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>A6</td><td>命令面 M8/M9：list / get / rename / delete / publish</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>B1–B4</td><td>快照 diff（64KB hash / 2w 条目）+ fsnotify watcher（4096 目录）+ 接线 + 十条矩阵测试</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>C1–C6</td><td>IPC 封装、store、管理页（卡片/封面/搜索/排序/抽屉）、左栏入口、离屏封面、e2e</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>E1–E3</td><td>Go 集成 E2E、前端 E2E、跨泳道验收（bash 写盘 → 卡片 → publish → 删除）</td><td><span class="pill s-done">DONE</span></td></tr>
   </tbody>
 </table>
 
-<pre>
-                      ┌──────────────────────────── Lane A（Core） ────────────────────────────┐
-  A1 x/net ──► A2 M0 路径归一化 ──► A3 采集器单测 ──► A4 版本库(N1/N2/N3) ──► A5 存储保护(M18) ──► A6 命令面(list/get/rename/delete/publish)
-                                                              │                                        │
-                                                              └────────────┬───────────────────────────┘
-                                                                           ▼
-                      ┌────────────────── Lane B（Detect） ──────────────────┐      ┌──── Lane C（UI） ────┐
-                      B1 快照(N6) ──► B2 watcher(N18) ──► B3 接线/合并(M5/M6/M20) ──► B4 检测测试      C1 IPC 封装 ──► C2 store ──► C3 管理页 ──► C4 入口/路由 ──► C5 封面生成
-                                                                                                        （C 可先按 §6.7 契约开工，A6 合并后联调）
-</pre>
-
-<h2>3. 任务清单</h2>
-
-<h3>3.1 Lane A · Core（worktree <code>artifacts-core</code>）</h3>
+<h2>2. Wave 2（已合并 + 验收补丁）</h2>
 <table>
-  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>文件</th><th>验收</th><th>commit</th><th>状态</th></tr></thead>
+  <thead><tr><th>任务</th><th>内容</th><th>关键文件</th><th>commit</th><th>状态</th></tr></thead>
   <tbody>
-    <tr>
-      <td><b>A1</b></td>
-      <td>加 <code>golang.org/x/net</code> 依赖（文档 M17）</td>
-      <td>—</td>
-      <td><code>go.mod</code>、<code>go.sum</code></td>
-      <td><code>go mod tidy</code> 无 diff；<code>go build ./...</code> 通过；<code>grep -rn "golang.org/x/net" --include=*.go</code> 只命中 <code>artifacts/</code></td>
-      <td class="commit">feat(artifacts): A1 add golang.org/x/net for HTML tokenizer</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>A2</b></td>
-      <td><b>M0 路径归一化</b>：<code>FileTools.relRoot</code>；<code>computeFileDiff</code> 一律传「工作区根相对 + posix」（文档 §1.4 / D5）</td>
-      <td>A1</td>
-      <td><code>tools/builtin/builtin.go</code>（write/edit 两处 + 新函数）、<code>run_python.go</code></td>
-      <td>4 条路径契约测试：<code>cd sub</code> 后写 <code>a.txt</code> → <code>Diff.Path=="sub/a.txt"</code>；两个同名文件 → 2 条；run_python 与 write_file 同路径同值；工作区外保留绝对路径</td>
-      <td class="commit">feat(artifacts): A2 normalize Diff.Path to workspace-relative posix</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>A3</b></td>
-      <td>采集器单测（N15）</td>
-      <td>A2</td>
-      <td><code>agents/artifacts_test.go</code>（新增）</td>
-      <td>merge 与顺序无关；append 的 <code>size=0</code> 不覆盖；created 单调；噪声打标前后清单逐字相等；&gt;50 截断；子 agent 相对路径回归绝对后合并</td>
-      <td class="commit">test(artifacts): A3 collector unit tests</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>A4</b></td>
-      <td>版本库 N1/N2/N3：<code>model.go</code>（类型/ID 派生/校验）、<code>store.go</code>（版本目录、blob 去重、per-id 锁、journal + 快照压缩 + 回放、启动对账、GC）</td>
-      <td>A3</td>
-      <td><code>artifacts/model.go</code>、<code>artifacts/store.go</code>、<code>artifacts/store_test.go</code></td>
-      <td>VersionID 顺序无关；同内容同 hash；<code>wsKey</code> 隔离；崩溃回放丢弃末尾残行；对账修 <code>Latest</code>；写放大 ≤3 文件；1k 产物启动 ≤150ms（bench 记录）</td>
-      <td class="commit">feat(artifacts): A4 version store with journal, dedupe and reconcile</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>A5</b></td>
-      <td>存储保护 M18：<code>.artifacts/</code> 模型不可读写（路径闸 + Seatbelt <code>ReadOnlySubpaths</code>）</td>
-      <td>A4</td>
-      <td><code>tools/builtin/builtin.go</code>、<code>sandbox/seatbelt_darwin.go</code>、测试</td>
-      <td><code>write_file</code>/<code>read_file</code> 打 <code>.artifacts/</code> 返回 <code>ARTIFACT_STORE_READONLY</code>；Seatbelt 策略文本含 deny-write 子路径（策略测试）</td>
-      <td class="commit">feat(artifacts): A5 protect version store from model writes</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>A6</b></td>
-      <td>命令面：M8 常量 + M9 dispatch + <code>artifact_commands.go</code> 实现 <b>list / get / rename / delete / publish</b>（<code>preview/selection/export/cover</code> 由后续任务补，<b>不要注册</b>）</td>
-      <td>A5</td>
-      <td><code>command_registry.go</code>、<code>main.go</code>(dispatch)、<code>artifact_commands.go</code>、测试</td>
-      <td>list 只读 L1 索引（1k ≤80ms bench）；rename 只改 Title；delete 默认不删源码；publish 从产物区落版本；R13 只读实例返回 <code>READONLY</code></td>
-      <td class="commit">feat(artifacts): A6 artifact command surface (list/get/rename/delete/publish)</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
+    <tr><td>P1</td><td>HTML 注入工具：<code>lineIndex</code>/<code>withAttr</code>/<code>InjectPreview</code></td><td><code>artifacts/htmlutil.go</code></td><td class="commit">P1 html injection utilities</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>P2</td><td>预览宿主：<code>127.0.0.1:0</code>、HMAC 签名、<code>view_token</code> Cookie、SSE reload/beat、Host/Origin 白名单</td><td><code>desktop/bridge/preview_host.go</code></td><td class="commit">merge: w2-preview</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>P3</td><td>命令：<code>artifact_cmd_preview</code>（签名 URL + viewToken）、<code>artifact_cmd_cover</code>（data URL ≤256KB）</td><td><code>desktop/bridge/artifact_commands.go</code></td><td class="commit">merge: w2-preview</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>P4</td><td>Inspector（go:embed）：hover/点选/框选/文本、Shadow DOM 高亮、100ms 节流、运行时报错上报</td><td><code>artifacts/inspector.js</code></td><td class="commit">P4 inspector script</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>G1</td><td>写守卫纯函数：<code>Scope.Check</code>（write/edit 路径、run_python outputs、bash 一律拒）</td><td><code>artifacts/guard.go</code></td><td class="commit">G1 write guard core</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>G2</td><td>引擎执行前闸（M16）：<code>execute()</code> 覆盖 direct + nested；运行期 <code>SetWriteGuard</code></td><td><code>tools/engine.go</code></td><td class="commit">G2 engine write gate · 0517fe7</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>G3</td><td>选区引用：<code>SelectionRef</code>、去重键不含 version、2KB 裁剪、<code>Pending/MarkSent/TakeSent</code></td><td><code>artifacts/selection.go</code></td><td class="commit">G3 selection refs store</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>G4</td><td>bridge：<code>artifact_cmd_selection</code> + 注入三条路径（ask / ask_batch / agent_send）+ <code>replace</code> 全量语义</td><td><code>desktop/bridge/artifact_commands.go</code></td><td class="commit">G4 · d720b61</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>G5</td><td>GC 数据安全：mark/sweep 与 publish 写序三闸 + 被引用版本持久 pin</td><td><code>artifacts/store.go</code></td><td class="commit">2a78ec0</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>T1</td><td>6 个工具：publish / promote / edit / refs_get / source_get / source_find + 暴露闸门</td><td><code>tools/builtin/artifact.go</code></td><td class="commit">T1 artifact tools and exposure</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>T2</td><td><code>AgentEnd.ArtifactVersions</code>（M7）+ reducer 透传</td><td><code>agents/agent_loop.go</code>、bridge reducer</td><td class="commit">T2 versions projection</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>X1</td><td>导出库层：HTML 内联/剥注入、Markdown warnings、ZIP 仅快照</td><td><code>artifacts/export.go</code></td><td class="commit">X1 export html markdown zip</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>X2</td><td>导出命令面 + 工具 + 前端入口：<code>artifact_cmd_export</code> / <code>artifact_export</code> / 卡片菜单 3 项 + 定位文件</td><td><code>artifacts/export_format.go</code>、bridge、<code>ArtifactsPage</code></td><td class="commit">1426f45 · 48bba82</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>U1</td><td>产物预览标签：本地 HTTP 预览宿主 + <code>WebContentsView</code>（非 iframe）；身份 <code>artifact:&lt;id&gt;[@vN]</code></td><td><code>store.openArtifactTab</code>、<code>lib/artifactTab.ts</code></td><td class="commit">e251f45</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>U2</td><td>点卡片改走 <code>openArtifactTab</code>（删除 <code>openFile</code> 降级）</td><td><code>ArtifactsPage.openCard</code></td><td class="commit">e251f45</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>S1</td><td>选区 chip：宿主接收 POST → bridge 事件 → chips → Composer 条 → 引用表；含版本 pin</td><td><code>preview_host.go</code>、<code>inspector.js</code>、<code>lib/artifactSelection.ts</code></td><td class="commit">d720b61</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>V1</td><td>自检闭环：采集（onerror/unhandledrejection）→ 抽屉展示 → 回灌 ≤2 轮</td><td><code>artifact_selfcheck.go</code>、抽屉、<code>AgentEnd</code></td><td class="commit">9627da9 · 3c37cbd · b99571e</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>E4</td><td>过期横幅（钉住版本落后 → 打开最新）<b>已做</b>；<b>剩余</b>：预览 404（版本已回收）独立文案 + 选区链路端到端 e2e</td><td><code>WebTab.tsx</code>、<code>lib/artifactTab.ts</code></td><td class="commit">e605568</td><td><span class="pill s-run">RUNNING</span></td></tr>
+    <tr><td>W2-7</td><td>Design type / 画布 / 设计系统（<code>designsystem_get</code>）—— 文档 §17 明确定义为 Phase 2</td><td>—</td><td class="commit">—</td><td><span class="pill s-next">NEXT</span></td></tr>
+  </tbody>
+</table>
+<p class="note">说明：本表曾出现「已实现但仍标 TODO/重复行」的错标（P2/P3/P4/G2/G3/G4/T2/V1、重复的 X2 行、整页重复），已在 commit <code>6b04518</code> 按代码事实校正。校正方法：逐条 grep 生产代码 + 跑对应测试，不以"任务描述里写了"为准。</p>
+
+<h2>3. 验收证据（可复现）</h2>
+<table>
+  <thead><tr><th>项</th><th>命令</th><th>结果</th></tr></thead>
+  <tbody>
+    <tr><td>编译 / 静态</td><td><code>go build ./...</code>；<code>go vet ./artifacts/ ./tools/ ./desktop/bridge/</code></td><td><span class="pill s-done">PASS</span></td></tr>
+    <tr><td>Go 单元/集成</td><td><code>go test ./artifacts/ ./agents/ ./tools/ ./tools/builtin/ ./desktop/bridge/ -count=1</code></td><td><span class="pill s-done">PASS</span>（bridge 整包 ~198s）</td></tr>
+    <tr><td>Go E2E</td><td><code>go test ./artifacts/ -run 'TestE1'</code>；<code>go test ./agents/ -run 'Artifact'</code></td><td><span class="pill s-done">PASS</span> 3/3、8/8</td></tr>
+    <tr><td>前端类型</td><td><code>npx tsc --noEmit</code> + <code>tsc -p tsconfig.electron.json --noEmit</code></td><td><span class="pill s-done">PASS</span> 0 错误</td></tr>
+    <tr><td>前端 e2e</td><td><code>npm run e2e:artifacts-page</code>；<code>npm run e2e:artifacts</code></td><td><span class="pill s-done">PASS</span> 34 + 90 断言</td></tr>
+    <tr><td>前端单测（node）</td><td><code>test:artifact-tab</code> / <code>test:artifact-selection</code> / <code>test:artifact-export</code></td><td><span class="pill s-done">PASS</span> 25 / 17 / 18</td></tr>
+    <tr><td>性能门槛</td><td><code>PERF_LAB=1 go test ./artifacts/ -run 'TestPerfGate'</code></td><td><span class="pill s-run">6 达标 / 1 边际 / 2 越线</span>（崩溃重启 1396ms、读缓存未实现；按产品口径 best-effort，不触发存储重评）</td></tr>
   </tbody>
 </table>
 
-<h3>3.2 Lane B · Detect（worktree <code>artifacts-detect</code>）</h3>
+<h2>4. 未完成清单（按顺序）</h2>
 <table>
-  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>文件</th><th>验收</th><th>commit</th><th>状态</th></tr></thead>
+  <thead><tr><th>#</th><th>项</th><th>说明</th><th>状态</th></tr></thead>
   <tbody>
-    <tr>
-      <td><b>B1</b></td>
-      <td>N6 快照：<code>captureSnapshot</code> / <code>diffSnapshot</code>（忽略表、64KB 小文件 hash、2w 条目上限、<code>(dev,inode)</code>）</td>
-      <td>—</td>
-      <td><code>agents/artifact_snapshot.go</code>、测试</td>
-      <td>同大小快速改写被检出；忽略目录/隐藏文件/符号链接不采；超限标 <code>partial</code>；2w 项 ≤80ms（bench）</td>
-      <td class="commit">feat(artifacts): B1 workspace snapshot diff</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>B2</b></td>
-      <td>N18 watcher：fsnotify 递归监听、只写脏目录 map、300ms 去抖、4096 目录 / 50000 事件上限、失败降级</td>
-      <td>B1</td>
-      <td><code>agents/change_watch.go</code>、测试</td>
-      <td>回调里不 stat（代码审查）；事件溢出后 <code>DirtyDirs</code> 仍返回并要求全树 rescan；<code>NewWatcher</code> 失败返回可用的降级对象</td>
-      <td class="commit">feat(artifacts): B2 fsnotify change watcher with limits</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>B3</b></td>
-      <td>接线 M5/M6/M20：AgentStart 快照+watcher、AgentEnd 停+rescan+合并（路径并集、属性以盘为准、moved 折叠）</td>
-      <td>B2、A2</td>
-      <td><code>agents/agent_loop.go</code>、<code>agents/artifacts.go</code>（<code>absorbDeltas</code>/merge）</td>
-      <td>ChangeSet 覆盖 bash/python/rm/mv；异常结束也停 watcher（<code>defer</code>）；<code>AgentEnd.Artifacts</code> schema 不变</td>
-      <td class="commit">feat(artifacts): B3 wire filesystem detection into agent loop</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>B4</b></td>
-      <td>检测测试矩阵（文档 §8.3.8 十条）</td>
-      <td>B3</td>
-      <td><code>agents/change_detect_test.go</code></td>
-      <td>bash 写/未声明 outputs 的 python 写/rm/mv/同大小改写/忽略目录/watcher 失败/事件溢出/2w 上限/<code>.artifacts</code> 自身 十条全覆盖</td>
-      <td class="commit">test(artifacts): B4 change detection matrix</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
+    <tr><td>1</td><td>E4 剩余</td><td>预览 404（版本已回收）独立文案；「预览 URL → 点选 → chip → 发送 → 请求含 <code>&lt;selection&gt;</code>」端到端 e2e</td><td><span class="pill s-run">RUNNING</span></td></tr>
+    <tr><td>2</td><td>会话作用域未读点（§20.3）</td><td>后台会话发布产物时右栏不展开、只出未读点</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td>3</td><td>chip 失效标记</td><td>引用的版本被回收时 chip 标红（现在只有发送后 bridge 回 VERSION_GONE）</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td>4</td><td>三个预览工具</td><td><code>preview_locate</code> / <code>preview_screenshot</code> / <code>preview_inspect</code>（模型侧选区与截图）</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td>5</td><td>性能 P1 / P2</td><td>崩溃重启对账提速、blob 读缓存（best-effort，见验收报告 §5.1）</td><td><span class="pill s-run">RUNNING</span></td></tr>
+    <tr><td>6</td><td>W2-7</td><td>Design type / 画布 / 设计系统 —— 文档 §17 的 Phase 2，不在本轮范围</td><td><span class="pill s-next">NEXT</span></td></tr>
   </tbody>
 </table>
 
-<h3>3.3 Lane C · UI（worktree <code>artifacts-ui</code>）</h3>
+<h2>5. 合并与提交记录</h2>
 <table>
-  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>文件</th><th>验收</th><th>commit</th><th>状态</th></tr></thead>
+  <thead><tr><th>批次</th><th>commit</th><th>内容</th></tr></thead>
   <tbody>
-    <tr>
-      <td><b>C1</b></td>
-      <td>IPC 封装：<code>artifactList/Get/Cover/Rename/Delete/Publish</code> 类型与调用（按文档 §6.6 / §14.15.2 的契约写，A6 合并后联调）</td>
-      <td>—</td>
-      <td><code>desktop/app/src/lib/bridge.ts</code>、<code>transport/desktop.ts</code>、<code>transport/mock.ts</code></td>
-      <td><code>tsc --noEmit</code> 通过；命名与文档逐字一致；mock 返回可渲染数据</td>
-      <td class="commit">feat(artifacts): C1 artifact IPC bindings and mocks</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>C2</b></td>
-      <td>store：<code>inArtifacts</code>/<code>openArtifacts(id?)</code>/<code>closeArtifacts()</code>、列表状态、封面 dataURL LRU(200)、订阅 <code>artifact_ready</code>/<code>artifact_cover_ready</code> 局部更新</td>
-      <td>C1</td>
-      <td><code>store/useAppStore.ts</code></td>
-      <td>进入拉 list；重进保留排序/筛选；封面同 hash 不重复拉；不污染 <code>activeSessionId</code></td>
-      <td class="commit">feat(artifacts): C2 management page state and cover cache</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>C3</b></td>
-      <td>N20 管理页：卡片网格（16:10 封面、badge、元信息、悬浮动作）、骨架/空态/只读态、搜索/排序/筛选、详情抽屉、重命名/删除确认</td>
-      <td>C2</td>
-      <td><code>components/ArtifactsPage.tsx</code>、<code>components/artifacts-page.css</code>、<code>i18n.ts</code></td>
-      <td>暗/亮主题可用；键盘 <code>/</code>、<code>j/k</code>、<code>Enter</code>、<code>Esc</code>；删除文案含"只删版本记录"；空态有"回到会话"</td>
-      <td class="commit">feat(artifacts): C3 artifacts management page with cards</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>C4</b></td>
-      <td>M19 入口与路由：左栏底部 <b>Artifacts / 技能 / 定时任务 / 设置</b>、折叠态 <code>rbtn</code>、<code>App.tsx</code> 全屏子页</td>
-      <td>C3</td>
-      <td><code>components/LeftPanel.tsx</code>、<code>App.tsx</code></td>
-      <td>入口可见可点；收起态可达；进入/退出不改变当前会话；<code>Esc</code> 返回</td>
-      <td class="commit">feat(artifacts): C4 left-nav entry and route</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>C5</b></td>
-      <td>N19 封面生成：electron 主进程离屏 <code>WebContentsView</code> 加载入口（<code>file://</code> 或预览 URL），冻结动画 → <code>capturePage</code> → 640×400 webp ≤120KB → 写 <code>cover.webp</code>；<code>artifact_cmd_cover</code> 回 data URL</td>
-      <td>C1</td>
-      <td><code>desktop/app/electron/artifact-cover.ts</code>、<code>main.ts</code>、preload/bridge 声明</td>
-      <td>同一页面两次截图 hash 相同；超 120KB 降质量；失败返回占位不抛；不写 <code>Files</code>/版本哈希</td>
-      <td class="commit">feat(artifacts): C5 artifact cover rendering</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>C6</b></td>
-      <td>e2e：<code>verify_artifacts_page.mjs</code>（入口→卡片→封面首像素→搜索→重命名→删除→只读）</td>
-      <td>C4</td>
-      <td><code>desktop/app/e2e/verify_artifacts_page.mjs</code>、<code>package.json</code></td>
-      <td>脚本可跑（CI 环境缺浏览器时 skip 并明示）；关键断言失败会非 0 退出</td>
-      <td class="commit">test(artifacts): C6 management page e2e</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-  </tbody>
-</table>
-
-<h3>3.4 Lane E · 端到端验收（合并后由主会话执行；<b>不通过不得交付</b>）</h3>
-<div class="card warn">
-  <p style="margin-top:0"><b>为什么单独设 E2E 任务</b>：单元测试全绿 ≠ 功能可用。本方案跨 Go 包、
-  跨进程（bridge↔electron）、跨界面（会话↔管理页），必须有<b>从用户动作出发</b>的验收：
-  「跑一次真的 run → 左栏出现卡片 → 封面不是空图 → 打开/重命名/删除 → 重启后状态正确」。
-  每个实施任务自带的测试只保证"零件对"，E2E 保证"整机对"。</p>
-</div>
-<table>
-  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>文件</th><th>验收（全过才算 PASS）</th><th>commit</th><th>状态</th></tr></thead>
-  <tbody>
-    <tr>
-      <td><b>E1</b></td>
-      <td>Go 侧集成 E2E：<code>store</code> ↔ 命令面 ↔ 检测</td>
-      <td>A6、B4</td>
-      <td><code>artifacts/e2e_test.go</code>（新增）</td>
-      <td>
-        ① 临时工作区 → 用 <code>bash</code> 等价写盘（直接写文件 + 走 ChangeSet 合并）→ publish → list 能看到；
-        ② rename 后 list 标题变、<code>ArtifactID</code> 不变；③ delete 默认保留源码、版本目录消失；
-        ④ 关掉 Store 再 <code>Open</code>（等价重启）→ 列表、版本、封面字段都在；
-        ⑤ 模型侧 <code>write_file</code> 打 <code>.artifacts/</code> 被拒（<code>ARTIFACT_STORE_READONLY</code>）；
-        ⑥ 同内容重复 publish 不新增版本（幂等短路）
-      </td>
-      <td class="commit">test(artifacts): E1 go end-to-end for store, commands and detection</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>E2</b></td>
-      <td>前端 E2E（Playwright/electron harness）：管理页全流程</td>
-      <td>C6</td>
-      <td><code>desktop/app/e2e/verify_artifacts_page.mjs</code></td>
-      <td>
-        ① 左栏 <b>Artifacts</b> 可见且点击进入；② 卡片数 = 预置产物数；
-        ③ 每张卡封面 <code>&lt;img&gt;</code> <b>首像素非背景色</b>（防空图）；④ <code>/</code> 搜索过滤正确；
-        ⑤ 重命名后<b>刷新页面</b>仍是新标题；⑥ 删除后卡片消失、源码目录仍在（断言 fs）；
-        ⑦ 只读实例：重命名/删除按钮 <code>disabled</code>；⑧ 暗色主题截图基线存在
-      </td>
-      <td class="commit">test(artifacts): E2 ui end-to-end for management page</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>E3</b></td>
-      <td><b>跨泳道验收</b>：一条真实 run 的完整闭环（合并三泳道后）</td>
-      <td>E1、E2</td>
-      <td><code>desktop/app/e2e/verify_artifacts_flow.mjs</code>（新增）</td>
-      <td>
-        ① 让 Agent 用 <code>bash</code> 生成 <code>artifacts/demo/index.html</code>（脚本内 pronto，不走 write_file）；
-        ② 该轮「本次改动」<b>出现</b>该文件（证明检测换源生效）；
-        ③ publish 后左栏管理页出现卡片，<b>封面可辨认</b>（非空白）；
-        ④ 卡片「打开」→ 右栏标签/或既有 <code>openFile</code> 降级路径确实打开；
-        ⑤ 重命名 → 会话卡片与标签标题同步；⑥ 删除 → 卡片消失、会话标签变墓碑/提示
-      </td>
-      <td class="commit">test(artifacts): E3 cross-lane acceptance flow</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-  </tbody>
-</table>
-
-<div class="card ok">
-  <p style="margin-top:0"><b>E2E 门禁规则</b></p>
-  <ul class="chk">
-    <li>E1/E2/E3 <b>任一失败 = 本轮不交付</b>；只能报告「已交付部分 + 失败项 + 原因」</li>
-    <li>E2E 必须在<b>合并后的 main</b> 上跑（不在各自 worktree），避免"分支间自洽、合并后互踩"</li>
-    <li>缺浏览器/显示环境时：允许 <code>skip</code>，但必须在报告里标 <code>E2E-SKIPPED</code> + 原因，且 E1 不可跳过</li>
-    <li>E2E 断言失败时<b>不许改断言迁就实现</b>；改实现或标 <code>DEVIATION</code> 由主会话裁决</li>
-  </ul>
-</div>
-
-<h3>3.5 Wave 2 · 预览宿主与工具面（本轮继续交付）</h3>
-<div class="card">
-  <p style="margin-top:0"><b>Wave 2 的瓶颈是预览宿主</b>：有了签名 URL 与注入，才有"右栏标签 → 选区 → 引用 → 工具面 → 自检"。
-  其余三块（守卫/工具/导出）与之并行。</p>
-</div>
-<table>
-  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>文件</th><th>验收</th><th>commit</th><th>状态</th></tr></thead>
-  <tbody>
-    <tr><td><b>P1</b></td><td><code>artifacts/htmlutil.go</code>：<code>lineIndex</code>（字节→行列）、<code>withAttr</code>（只追加/无引号/自闭合）、<code>injectPreview</code>（base + inspector + data-src，不插换行）</td><td>—</td><td><code>artifacts/htmlutil.go</code>、测试</td><td>§14.1 的四条约束各一条用例；2MB 走 partial；无 <code>&lt;head&gt;</code> 不崩</td><td class="commit">feat(artifacts): P1 html injection utilities</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>P2</b></td><td><code>desktop/bridge/preview_host.go</code>：127.0.0.1 随机端口、HMAC 签名（含 wsKey）、Host/Origin 校验、<code>view_token</code> Cookie、manifest→blob 取文件、注入、SSE（reload/beat）、50MB/413</td><td>P1</td><td><code>preview_host.go</code>、<code>preview_host_test.go</code></td><td>错签名/过期/Host 403；子资源 200；跨工作区 403；SSE 两条帧；HTML 响应含 base+inspector+data-src（磁盘未变）</td><td class="commit">feat(artifacts): P2 preview host with signed URLs</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>P3</b></td><td>命令：<code>artifact_cmd_preview</code>（签名 URL + viewToken）、<code>artifact_cmd_cover</code>（data URL）；publish 后触发 SSE reload</td><td>P2</td><td><code>artifact_commands.go</code>、<code>command_registry.go</code>、<code>main.go</code></td><td>preview 返回可用 URL；cover 回 data URL 且 ≤256KB；publish 后打开的页面收到 reload</td><td class="commit">feat(artifacts): P3 preview and cover commands</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>P4</b></td><td>Inspector 脚本 <code>artifacts/inspector.js</code>（<code>go:embed</code>）：hover/点选/框选/文本/面包屑/高亮；<code>postMessage</code> nonce 握手；引用模式默认关</td><td>P1</td><td><code>artifacts/inspector.js</code></td><td>脚本 <code>node --check</code> 通过；选择器生成与 2KB 裁剪有单测（Go 侧对 JS 的契约用 fixture 断言）</td><td class="commit">feat(artifacts): P4 inspector script</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>G1</b></td><td><code>artifacts/guard.go</code>（N14）：Scope + Check（write_file/edit_file 路径、run_python 声明 outputs、bash 一律拒）</td><td>—</td><td><code>artifacts/guard.go</code>、测试</td><td>路径归一化后比较；无 scope 放行；bash/未声明 outputs 拒</td><td class="commit">feat(artifacts): G1 write guard core</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>G2</b></td><td>引擎执行前闸（M16）：<code>tools/engine.go</code> <code>execute()</code>；覆盖 direct + nested</td><td>G1</td><td><code>tools/engine.go</code>、测试</td><td>direct/nested 都被拦；停用后放行；错误码进 tool_result</td><td class="commit">feat(artifacts): G2 engine write gate</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>G3</b></td><td><code>artifacts/selection.go</code>（N13）：SelectionRef、去重键（不含 version）、2KB 裁剪、<code>sent</code>、Pending、会话清理</td><td>—</td><td><code>artifacts/selection.go</code>、测试</td><td>去重键稳定；裁剪不破 JSON；AgentEnd 只清 sent</td><td class="commit">feat(artifacts): G3 selection refs store</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>G4</b></td><td>bridge：<code>artifact_cmd_selection</code> + M10 注入（CmdAsk/CmdAskBatch/agent_send，唯一写点）</td><td>G3</td><td><code>artifact_commands.go</code>、<code>main.go</code>、测试</td><td>注入**恰好一次**；四条发送路径一致；无选区不加空块</td><td class="commit">feat(artifacts): G4 selection submission and injection</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>T1</b></td><td>工具 6 个：<code>artifact_publish</code>/<code>promote</code>/<code>edit</code>/<code>artifact_refs_get</code>/<code>source_get</code>/<code>source_find</code> + 注册与暴露（M15）</td><td>—</td><td><code>tools/builtin/artifact.go</code>、<code>agents/mode.go</code>、<code>tools/exposure.go</code>、测试</td><td>plan 模式不可见写类；CodeMode 可调；<code>source_get</code> context≤20；edit 的 old_str 唯一校验</td><td class="commit">feat(artifacts): T1 artifact tools and exposure</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>T2</b></td><td><code>AgentEnd.ArtifactVersions</code>（M7）+ reducer 透传</td><td>T1</td><td><code>events/agent.go</code>、<code>view_reducer.go</code>、测试</td><td>旧日志空；reducer 原样带出；12 条用例不回归</td><td class="commit">feat(artifacts): T2 artifact versions projection</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>X1</b></td><td><code>artifacts/export.go</code>：HTML（内联资源、剥离 data-src/inspector）、Markdown（warnings）、ZIP（仅 Files）</td><td>—</td><td><code>artifacts/export.go</code>、测试</td><td>导出只读版本快照；产物目录不含注入；50MB 上限；命名 <code>&lt;title&gt;-&lt;v&gt;.ext</code></td><td class="commit">feat(artifacts): X1 export html markdown zip</td><td><span class="pill s-done">DONE</span></td></tr>
-    
-  </tbody>
-</table>
-
-<h3>3.6 Wave 2 后续（依赖 P2 合并）</h3>
-<table>
-  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>说明</th><th>状态</th></tr></thead>
-  <tbody>
-    <tr><td><b>U1</b></td><td>右栏 <code>kind:"artifact"</code> Surface + 原生视图承载（<code>nativeHost</code>/<code>previewEmbedActive</code> 按标签）</td><td>P2</td><td>§14.11.1 的 12 处 + §14.11.3</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>U2</b></td><td>卡片「打开」改为 <code>openArtifactTab</code>（替换 <code>openFile</code> 降级）</td><td>U1</td><td>C3 里已留替换点</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>V1</b></td><td>自检闭环（debugger 收集 + 双视口截图 + 回灌，≤2 轮）</td><td>P2</td><td>§15</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>S1</b></td><td>选区 UI：引用模式开关、chip、intent、<code>artifact_ready</code> 后高亮</td><td>U1、G4</td><td>§14.9/§14.10</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>X2</b></td><td>导出命令面 + 工具：<code>artifact_cmd_export</code> / <code>artifact_export</code>（HTML/Markdown/ZIP，落 <code>&lt;ws&gt;/.artifacts/exports/</code>）</td><td>X1</td><td><code>artifacts/export_format.go</code>、<code>desktop/bridge/artifact_commands.go</code>、<code>tools/builtin/artifact.go</code>、测试</td><td>命令与工具共用同一入口（格式/命名只写一份）；HTML 不含 data-src/__inspector.js；ZIP 只含快照文件；READONLY 断言</td><td class="commit">feat(artifacts): X2 导出接线</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>G5</b></td><td>GC 数据安全：mark/sweep 与 publish 写序窗口 + 被引用版本持久 pin</td><td>—</td><td><code>artifacts/store.go</code>、<code>store_gc_test.go</code></td><td>三闸（在途写/epoch/unlink 前锁内复核）；pin 见 <code>&lt;id&gt;/v&lt;N&gt;/pinned</code>；变异验证过用例有效</td><td class="commit">fix(artifacts): GC 不再删掉仍在引用的 blob</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>E4</b></td><td>E2E：预览 URL 打开 → 点选 → chip → 发送 → 请求含 <code>&lt;selection&gt;</code></td><td>U1、S1</td><td>交付门禁</td><td><span class="pill s-run">RUNNING</span></td></tr>
-    <tr><td><b>W2-7</b></td><td>Design type / 画布 / 设计系统</td><td>U1</td><td>§17</td><td><span class="pill s-next">NEXT</span></td></tr>
-  </tbody>
-</table>
-
-<div class="card warn">
-  <p style="margin-top:0"><b>Wave 2 泳道与合并顺序</b></p>
-  <ul class="chk">
-    <li><b>P</b> <code>w2-preview</code> → <b>G</b> <code>w2-guard</code> → <b>T</b> <code>w2-tools</code> → <b>X</b> <code>w2-export</code>（四者文件面基本不重叠：P=bridge/artifacts、G=artifacts/tools/engine/bridge、T=tools/builtin/agents、X=artifacts/export）</li>
-    <li>冲突热点：<code>artifact_commands.go</code>（P3/G4/X2 都加命令）→ 合并顺序 P → G → X，后合并者重排常量</li>
-    <li>P2 合并后才允许开 U1（否则没有 URL 可加载）</li>
-  </ul>
-</div>
-
-<h2 id="gate">4. Review 门禁清单（主会话逐条打勾）</h2>
-<div class="grid2">
-  <div class="card">
-    <h3 style="margin-top:0">通用（每任务）</h3>
-    <ul class="chk">
-      <li>diff 只动本任务声明的文件（<code>git show --stat</code>）</li>
-      <li>commit message 与本板逐字一致；1 个 commit</li>
-      <li>无 TODO/FIXME/空实现/@ts-nocheck</li>
-      <li><code>go build ./...</code> / <code>go vet ./...</code> / <code>gofmt -l</code> 干净</li>
-      <li>新增测试存在且全绿；测试名能看出场景</li>
-      <li>常量/字段名/错误码与文档一致（抽查 3 处）</li>
-      <li>无新增全局可变状态；锁与 ctx 使用正确</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3 style="margin-top:0">按泳道附加</h3>
-    <ul class="chk">
-      <li><b>A</b>：路径统一走 <code>relRoot</code>；<code>.artifacts/</code> 拒绝读写；命令只读 L1 索引</li>
-      <li><b>B</b>：watcher 回调内无 IO；<code>defer Close</code> 覆盖异常路径；降级路径有测试</li>
-      <li><b>C</b>：<code>tsc --noEmit</code> 通过；封面 <code>object-position: top</code>；卡片无布局跳动；删除文案准确</li>
-      <li>合并后跑一次受影响包的 <code>go test</code> 与前端脚本</li>
-      <li><b>合并后必须跑 E1/E2/E3</b>；E1 不可跳过；E2/E3 跳过需在交付报告标 <code>E2E-SKIPPED</code></li>
-    </ul>
-  </div>
-</div>
-
-<h2>5. 合并与提交记录（主会话填写）</h2>
-<table>
-  <thead><tr><th>顺序</th><th>任务</th><th>分支 commit</th><th>合并 commit</th><th>Review</th><th>备注</th></tr></thead>
-  <tbody>
-    <tr><td>1</td><td>A1</td><td class="commit">7f8efd9</td><td class="commit">5d96e61</td><td><span class="pill s-done">PASS</span></td><td>x/net v0.41.0；x/sys 未升</td></tr>
-    <tr><td>2</td><td>A2</td><td class="commit">1ccb32b</td><td class="commit">04a7bb2</td><td><span class="pill s-done">PASS</span></td><td>4 条路径契约测试全绿</td></tr>
-    <tr><td>3</td><td>A3</td><td class="commit">3c42e89</td><td class="commit">04a7bb2</td><td><span class="pill s-done">PASS</span></td><td>变异验证：去掉 size>0 保护即红</td></tr>
-    <tr><td>4</td><td>A4</td><td class="commit">702a7f3</td><td class="commit">1fec691</td><td><span class="pill s-done">PASS</span></td><td>Open1k 2.67ms；对账拆同步+后台</td></tr>
-    <tr><td>5</td><td>A5</td><td class="commit">83c4d02</td><td class="commit">1fec691</td><td><span class="pill s-done">PASS</span></td><td>路径闸 + Seatbelt；Win/Linux 文档化</td></tr>
-    <tr><td>6</td><td>A6</td><td class="commit">5192f55</td><td class="commit">1fec691</td><td><span class="pill s-done">PASS</span></td><td>闭包=入口目录（closure 字段声明）</td></tr>
-    <tr><td>7</td><td>B1</td><td class="commit">e8c03ea</td><td class="commit">cd88df0</td><td><span class="pill s-done">PASS</span></td><td>partial 不判删除</td></tr>
-    <tr><td>8</td><td>B2</td><td class="commit">685f43a</td><td class="commit">cd88df0</td><td><span class="pill s-done">PASS</span></td><td>回调内无 IO；4096/50000 上限</td></tr>
-    <tr><td>9</td><td>B3</td><td class="commit">a914c12</td><td class="commit">cd88df0</td><td><span class="pill s-done">PASS</span></td><td>先停 watcher 再 rescan</td></tr>
-    <tr><td>10</td><td>B4</td><td class="commit">c83be05</td><td class="commit">cd88df0</td><td><span class="pill s-done">PASS</span></td><td>10 条矩阵 + 2w 预算</td></tr>
-    <tr><td>11</td><td>C1</td><td class="commit">a331b6e</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>snake→camel 映射集中 main.ts</td></tr>
-    <tr><td>12</td><td>C2</td><td class="commit">5d3f614</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>封面 LRU 200</td></tr>
-    <tr><td>13</td><td>C3</td><td class="commit">312183c</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>中英各 50 条 i18n</td></tr>
-    <tr><td>14</td><td>C4</td><td class="commit">ed8ed83</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>入口顺序 产物/技能/定时/设置</td></tr>
-    <tr><td>15</td><td>C5</td><td class="commit">a8c8706</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>PNG 替代 webp；需真机确认</td></tr>
-    <tr><td>16</td><td>C6</td><td class="commit">7b95733</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>23 项断言全过</td></tr>
-    <tr><td>17</td><td>C5</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>18</td><td><b>E1</b></td><td class="commit">62c37a1</td><td class="commit">—</td><td><span class="pill s-done">PASS</span></td><td>store↔命令↔检测 集成（不可跳过）</td></tr>
-    <tr><td>19</td><td><b>E2</b></td><td class="commit">7b95733</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>23 项断言全过（由 C6 同一脚本覆盖）</td></tr>
-    <tr><td>20</td><td><b>E3</b></td><td class="commit">47c2a79</td><td class="commit">—</td><td><span class="pill s-done">PASS</span></td><td>bash→清单→publish→管理页→删除（交付门禁）</td></tr>
+    <tr><td>Wave 1</td><td class="commit">cd88df0 · 5d96e61 · 04a7bb2 · 2ec9d8a · 1fec691 · 62c37a1 · 47c2a79</td><td>检测 / 依赖 / 归一化 / 管理页 / 版本库 / 集成 e2e</td></tr>
+    <tr><td>Wave 2</td><td class="commit">4f5a9a7 · ae955af · 4076eb6 · 86bf5e3</td><td>守卫 / 预览宿主 / 工具 / 导出（分支已删）</td></tr>
+    <tr><td>验收修复</td><td class="commit">0517fe7 · 0c2b8a0 · e251f45 · d720b61 · 2a78ec0 · 1426f45 · 48bba82 · 9627da9 · 3c37cbd · b99571e · e605568</td><td>守卫激活 / 送达才算已发 / U1 / S1+pin / GC / X2 / 导出入口 / V1 / E4 横幅</td></tr>
+    <tr><td>文档</td><td class="commit">82bc64f · 536a035 · e0f19fb · f3e33aa · 87f0ac9 · 6b04518</td><td>验收报告、§29 实施记录、本任务板校正</td></tr>
   </tbody>
 </table>
 
@@ -510,535 +136,16 @@
 <table>
   <thead><tr><th>风险</th><th>触发信号</th><th>回退动作</th></tr></thead>
   <tbody>
-    <tr><td>A4 版本库设计过重，超时</td><td>A4 超过预期且测试不稳</td><td>保留 <code>model.go</code> + 简化 store（单文件 index.json + 无 journal），在报告标 <code>DEVIATION</code>，后续补 journal</td></tr>
-    <tr><td>B lane 的 fsnotify 在 macOS 漏事件</td><td>B4 测试间歇失败</td><td>以快照为唯一权威，watcher 只做优化；测试改为断言"最终 ChangeSet 正确"而非"事件条数"</td></tr>
-    <tr><td>C5 离屏 <code>capturePage</code> 截空白</td><td>封面全黑/全透明</td><td>改用「加载 → 显式 show 1×1 窗口 → 截图 → hide」或复用自检截图（W2-4 后再切）</td></tr>
-    <tr><td>合并冲突（A/B 同改 <code>agent_loop.go</code>）</td><td>merge 冲突</td><td>以 A 为基手工解，B 的 watcher 段整体插入；解完跑 B4 + A3 测试</td></tr>
-    CTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Artifacts V2 · 任务跟进（Task Board）</title>
-<style>
-  :root{
-    --bg:#0f1115; --panel:#161a21; --panel2:#1c222b; --line:#28303c; --line2:#334050;
-    --fg:#e6e9ef; --muted:#98a2b3; --dim:#6b7686;
-    --acc:#7aa2ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --purple:#bc8cff;
-    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
-  }
-  @media (prefers-color-scheme: light){
-    :root{ --bg:#f6f7f9; --panel:#ffffff; --panel2:#f0f2f5; --line:#e3e6ea; --line2:#d3d8df;
-           --fg:#1b1f24; --muted:#5b6675; --dim:#8a94a3; --acc:#2f6feb; --ok:#1a7f37; --warn:#9a6700; --bad:#cf222e; --purple:#8250df; }
-  }
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--fg);
-       font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;}
-  .wrap{max-width:1180px;margin:0 auto;padding:32px 24px 80px}
-  header h1{margin:0 0 6px;font-size:26px;letter-spacing:.2px}
-  header .sub{color:var(--muted);font-size:13px}
-  .badges{margin:14px 0 0;display:flex;gap:8px;flex-wrap:wrap}
-  .badge{font-size:12px;padding:3px 9px;border-radius:999px;border:1px solid var(--line2);color:var(--muted)}
-  .badge.b1{border-color:var(--acc);color:var(--acc)}
-  .badge.b2{border-color:var(--ok);color:var(--ok)}
-  .badge.b3{border-color:var(--warn);color:var(--warn)}
-  h2{margin:34px 0 10px;font-size:18px;padding-bottom:6px;border-bottom:1px solid var(--line)}
-  h3{margin:22px 0 8px;font-size:15px;color:var(--fg)}
-  p{margin:8px 0;color:var(--fg)}
-  .muted{color:var(--muted)}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin:14px 0}
-  .card.warn{border-color:color-mix(in srgb,var(--warn) 45%,var(--line))}
-  .card.ok{border-color:color-mix(in srgb,var(--ok) 40%,var(--line))}
-  .rule{display:grid;grid-template-columns:26px 1fr;gap:10px;margin:8px 0}
-  .rule .n{font-family:var(--mono);color:var(--acc)}
-  table{width:100%;border-collapse:collapse;margin:10px 0;font-size:13px}
-  th,td{border:1px solid var(--line);padding:8px 10px;vertical-align:top;text-align:left}
-  th{background:var(--panel2);color:var(--muted);font-weight:600;font-size:12px;letter-spacing:.3px;text-transform:uppercase}
-  tr:nth-child(even) td{background:color-mix(in srgb,var(--panel2) 45%,transparent)}
-  code,kbd{font-family:var(--mono);font-size:12.5px;background:color-mix(in srgb,var(--panel2) 80%,transparent);
-           border:1px solid var(--line);border-radius:5px;padding:1px 5px}
-  pre{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;overflow:auto;
-      font-family:var(--mono);font-size:12.5px;line-height:1.6;color:var(--muted)}
-  .pill{display:inline-block;font-size:11.5px;padding:1px 8px;border-radius:999px;border:1px solid var(--line2);color:var(--muted);white-space:nowrap}
-  .s-todo{color:var(--dim);border-color:var(--line2)}
-  .s-run{color:var(--acc);border-color:var(--acc)}
-  .s-done{color:var(--ok);border-color:var(--ok)}
-  .s-block{color:var(--warn);border-color:var(--warn)}
-  .s-next{color:var(--purple);border-color:var(--purple)}
-  .lane{display:inline-block;font-family:var(--mono);font-weight:700;color:var(--acc)}
-  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-  @media (max-width:860px){.grid2{grid-template-columns:1fr}}
-  .kv{font-size:13px}
-  .kv div{display:flex;gap:10px;padding:3px 0;border-bottom:1px dashed var(--line)}
-  .kv b{min-width:104px;color:var(--muted);font-weight:500}
-  .chk{list-style:none;padding-left:0;margin:6px 0}
-  .chk li{padding:3px 0 3px 24px;position:relative}
-  .chk li:before{content:"☐";position:absolute;left:2px;color:var(--muted)}
-  .commit{font-family:var(--mono);font-size:12px;color:var(--muted)}
-  .tag{font-family:var(--mono);font-size:11.5px;color:var(--dim)}
-  footer{margin-top:40px;color:var(--dim);font-size:12px}
-</style>
-</head>
-<body>
-<div class="wrap">
-
-<header>
-  <h1>Artifacts V2 · 任务跟进板</h1>
-  <div class="sub">
-    唯一技术依据：<code>docs/ARTIFACTS_V2_2026-11-19.md</code>（v2.8，3521 行） ·
-    本板：<code>docs/artifacts-tasks.html</code> ·
-    建立时间：2026-11-20
-  </div>
-  <div class="card ok" style="margin-top:16px">
-    <p style="margin-top:0"><b>本轮结果（2026-11-20）</b>：Wave 1 的 <b>19 个任务全部合并</b>（A1–A6 / B1–B4 / C1–C6 / E1–E3），
-    四个 worktree 已合并进 <code>main</code>。验证：<code>go build ./...</code> 通过；
-    <code>go test ./artifacts/ ./agents/ ./tools/builtin/ ./desktop/bridge/</code> 相关用例全绿；
-    前端 <code>tsc --noEmit</code>（含 electron 工程）0 错误；管理页 Playwright <b>23 项断言全过</b>。
-    遗留：C5 封面需在真机 Electron 里点一次确认（本环境无显示）；W2-1 后 <code>go mod tidy</code> 门禁才生效。</p>
-  </div>
-  <div class="badges" style="margin-top:10px">
-    <span class="badge b1">Wave 1 = 19 个任务（16 实施 + 3 E2E）</span>
-    <span class="badge b2">4 条并行泳道（A1/A2/B/C）+ E2E 门禁</span>
-    <span class="badge b3">每任务 1 commit + Review 门禁</span>
-    <span class="badge">全部在 worktree 内开发</span>
-  </div>
-</header>
-
-<h2>0. 目标与交付定义</h2>
-<div class="card">
-  <p><b>目标（Wave 1，本轮交付）</b>：把「产物」从"会话里的文件清单"变成<b>可管理的资产</b> ——
-  左栏底部 <b>Artifacts</b> 入口 → 卡片网格（每张卡片用<b>该产物首页的截图</b>做封面）→
-  可搜索/排序/重命名/删除；数据来自版本库（<code>.artifacts/</code>），由
-  <b>文件系统变更检测</b>（快照 + fsnotify）驱动，而不是只有 <code>write_file</code>/<code>edit_file</code> 的 hook。</p>
-  <p><b>Definition of Done（每个任务都适用，逐条验收）</b></p>
-  <ul class="chk">
-    <li>功能可用：按验收标准手验（或 e2e）通过，不留"点了没反应"的入口</li>
-    <li><code>go build ./...</code> 与 <code>go vet</code> 通过；<code>gofmt -l</code> 为空</li>
-    <li>新增/修改的包有单测；<code>go test ./&lt;受影响的包&gt; -count=1</code> 全绿</li>
-    <li>前端改动 <code>npx tsc --noEmit</code> 与 <code>npm run lint</code> 通过（若该任务涉及前端）</li>
-    <li>无 <code>TODO</code>/<code>FIXME</code>/<code>panic("not implemented")</code>/空实现占位；无 <code>@ts-nocheck</code></li>
-    <li>与 <code>docs/ARTIFACTS_V2_2026-11-19.md</code> 对应章节逐条一致（含常量、错误码、字段名）</li>
-    <li>恰好 1 个 commit，message 用下面表格里给的那一行</li>
-  </ul>
-</div>
-
-<h2>1. 协作规则（硬约束）</h2>
-<div class="card">
-  <div class="rule"><div class="n">R1</div><div><b>worktree 隔离</b>：每条泳道一个 worktree（<code>.go-code/worktrees/&lt;lane&gt;</code>），
-    不能改其它泳道的文件；<code>main</code> 只由主会话合并。</div></div>
-  <div class="rule"><div class="n">R2</div><div><b>一任务一 commit</b>：commit 必须只包含该任务的文件；message 严格用本板给的行，
-    便于 <code>git log --grep</code> 对账。</div></div>
-  <div class="rule"><div class="n">R3</div><div><b>Review 门禁</b>：任务完成后由主会话按 <a href="#gate">§4 门禁清单</a> review，
-    不通过 → 打回该泳道修复（同分支追加 commit 或 amend），<b>未通过不得进入下一阶段</b>。</div></div>
-  <div class="rule"><div class="n">R4</div><div><b>依赖方向</b>：只允许依赖 DAG 指向的任务；被依赖任务未合并时，下游可先写代码，
-    但<b>不得</b>自造一套替代实现（例如预览宿主未就绪时，卡片打开走既有 <code>openFile</code> 降级，并在报告里写明）。</div></div>
-  <div class="rule"><div class="n">R5</div><div><b>禁止改文档</b>：实现与技术文档冲突时，先在报告里标 <code>DEVIATION</code>，
-    由主会话决定改代码还是改文档；不允许私自改 <code>ARTIFACTS_V2_2026-11-19.md</code>。</div></div>
-  <div class="rule"><div class="n">R6</div><div><b>已知失败不背锅</b>：仓库有 11 条既有失败（沙箱/fsnotify 受限，见文档 §24.2.1），
-    不要追；只在你的包内保证新增测试全绿。</div></div>
-  <div class="rule"><div class="n">R7</div><div><b>合并顺序</b>：<span class="tag">A → B → C</span>。
-    A 与 B 都改 <code>agents/</code>，合并时以 A 为基；C 只改 <code>desktop/app</code>，最后合。</div></div>
-</div>
-
-<h2>2. 泳道与依赖</h2>
-<table>
-  <thead><tr><th>泳道</th><th>worktree / 分支</th><th>负责范围</th><th>允许改的目录</th><th>合并顺序</th></tr></thead>
-  <tbody>
-    <tr>
-      <td><span class="lane">A</span> Core</td>
-      <td><code>artifacts-core</code> / <code>feat/artifacts-core</code></td>
-      <td>路径归一化、版本库、命令面、存储保护、依赖</td>
-      <td><code>artifacts/</code>、<code>tools/builtin/</code>、<code>desktop/bridge/artifact_commands.go</code>、
-          <code>command_registry.go</code>、<code>main.go</code>(仅 dispatch)、<code>go.mod</code></td>
-      <td>1</td>
-    </tr>
-    <tr>
-      <td><span class="lane">B</span> Detect</td>
-      <td><code>artifacts-detect</code> / <code>feat/artifacts-detect</code></td>
-      <td>文件系统变更检测（快照 + fsnotify）、与 hook 合并</td>
-      <td><code>agents/artifact_snapshot.go</code>、<code>agents/change_watch.go</code>、
-          <code>agents/agent_loop.go</code>、<code>agents/artifacts.go</code>(仅 absorb/merge)</td>
-      <td>2</td>
-    </tr>
-    <tr>
-      <td><span class="lane">E</span> E2E</td>
-      <td><code>—</code>（主会话，合并后跑）</td>
-      <td>端到端验收：跨泳道集成、真实 run、重启持久化</td>
-      <td><code>desktop/app/e2e/</code>、<code>artifacts/e2e_test.go</code>（新增）</td>
-      <td>最后（合并后）</td>
-    </tr>
-    <tr>
-      <td><span class="lane">C</span> UI</td>
-      <td><code>artifacts-ui</code> / <code>feat/artifacts-ui</code></td>
-      <td>左栏入口、管理页、卡片与封面、IPC 封装、i18n</td>
-      <td><code>desktop/app/src/</code>、<code>desktop/app/electron/</code>、<code>desktop/app/e2e/</code></td>
-      <td>3</td>
-    </tr>
-  </tbody>
-</table>
-
-<pre>
-                      ┌──────────────────────────── Lane A（Core） ────────────────────────────┐
-  A1 x/net ──► A2 M0 路径归一化 ──► A3 采集器单测 ──► A4 版本库(N1/N2/N3) ──► A5 存储保护(M18) ──► A6 命令面(list/get/rename/delete/publish)
-                                                              │                                        │
-                                                              └────────────┬───────────────────────────┘
-                                                                           ▼
-                      ┌────────────────── Lane B（Detect） ──────────────────┐      ┌──── Lane C（UI） ────┐
-                      B1 快照(N6) ──► B2 watcher(N18) ──► B3 接线/合并(M5/M6/M20) ──► B4 检测测试      C1 IPC 封装 ──► C2 store ──► C3 管理页 ──► C4 入口/路由 ──► C5 封面生成
-                                                                                                        （C 可先按 §6.7 契约开工，A6 合并后联调）
-</pre>
-
-<h2>3. 任务清单</h2>
-
-<h3>3.1 Lane A · Core（worktree <code>artifacts-core</code>）</h3>
-<table>
-  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>文件</th><th>验收</th><th>commit</th><th>状态</th></tr></thead>
-  <tbody>
-    <tr>
-      <td><b>A1</b></td>
-      <td>加 <code>golang.org/x/net</code> 依赖（文档 M17）</td>
-      <td>—</td>
-      <td><code>go.mod</code>、<code>go.sum</code></td>
-      <td><code>go mod tidy</code> 无 diff；<code>go build ./...</code> 通过；<code>grep -rn "golang.org/x/net" --include=*.go</code> 只命中 <code>artifacts/</code></td>
-      <td class="commit">feat(artifacts): A1 add golang.org/x/net for HTML tokenizer</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>A2</b></td>
-      <td><b>M0 路径归一化</b>：<code>FileTools.relRoot</code>；<code>computeFileDiff</code> 一律传「工作区根相对 + posix」（文档 §1.4 / D5）</td>
-      <td>A1</td>
-      <td><code>tools/builtin/builtin.go</code>（write/edit 两处 + 新函数）、<code>run_python.go</code></td>
-      <td>4 条路径契约测试：<code>cd sub</code> 后写 <code>a.txt</code> → <code>Diff.Path=="sub/a.txt"</code>；两个同名文件 → 2 条；run_python 与 write_file 同路径同值；工作区外保留绝对路径</td>
-      <td class="commit">feat(artifacts): A2 normalize Diff.Path to workspace-relative posix</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>A3</b></td>
-      <td>采集器单测（N15）</td>
-      <td>A2</td>
-      <td><code>agents/artifacts_test.go</code>（新增）</td>
-      <td>merge 与顺序无关；append 的 <code>size=0</code> 不覆盖；created 单调；噪声打标前后清单逐字相等；&gt;50 截断；子 agent 相对路径回归绝对后合并</td>
-      <td class="commit">test(artifacts): A3 collector unit tests</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>A4</b></td>
-      <td>版本库 N1/N2/N3：<code>model.go</code>（类型/ID 派生/校验）、<code>store.go</code>（版本目录、blob 去重、per-id 锁、journal + 快照压缩 + 回放、启动对账、GC）</td>
-      <td>A3</td>
-      <td><code>artifacts/model.go</code>、<code>artifacts/store.go</code>、<code>artifacts/store_test.go</code></td>
-      <td>VersionID 顺序无关；同内容同 hash；<code>wsKey</code> 隔离；崩溃回放丢弃末尾残行；对账修 <code>Latest</code>；写放大 ≤3 文件；1k 产物启动 ≤150ms（bench 记录）</td>
-      <td class="commit">feat(artifacts): A4 version store with journal, dedupe and reconcile</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>A5</b></td>
-      <td>存储保护 M18：<code>.artifacts/</code> 模型不可读写（路径闸 + Seatbelt <code>ReadOnlySubpaths</code>）</td>
-      <td>A4</td>
-      <td><code>tools/builtin/builtin.go</code>、<code>sandbox/seatbelt_darwin.go</code>、测试</td>
-      <td><code>write_file</code>/<code>read_file</code> 打 <code>.artifacts/</code> 返回 <code>ARTIFACT_STORE_READONLY</code>；Seatbelt 策略文本含 deny-write 子路径（策略测试）</td>
-      <td class="commit">feat(artifacts): A5 protect version store from model writes</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>A6</b></td>
-      <td>命令面：M8 常量 + M9 dispatch + <code>artifact_commands.go</code> 实现 <b>list / get / rename / delete / publish</b>（<code>preview/selection/export/cover</code> 由后续任务补，<b>不要注册</b>）</td>
-      <td>A5</td>
-      <td><code>command_registry.go</code>、<code>main.go</code>(dispatch)、<code>artifact_commands.go</code>、测试</td>
-      <td>list 只读 L1 索引（1k ≤80ms bench）；rename 只改 Title；delete 默认不删源码；publish 从产物区落版本；R13 只读实例返回 <code>READONLY</code></td>
-      <td class="commit">feat(artifacts): A6 artifact command surface (list/get/rename/delete/publish)</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-  </tbody>
-</table>
-
-<h3>3.2 Lane B · Detect（worktree <code>artifacts-detect</code>）</h3>
-<table>
-  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>文件</th><th>验收</th><th>commit</th><th>状态</th></tr></thead>
-  <tbody>
-    <tr>
-      <td><b>B1</b></td>
-      <td>N6 快照：<code>captureSnapshot</code> / <code>diffSnapshot</code>（忽略表、64KB 小文件 hash、2w 条目上限、<code>(dev,inode)</code>）</td>
-      <td>—</td>
-      <td><code>agents/artifact_snapshot.go</code>、测试</td>
-      <td>同大小快速改写被检出；忽略目录/隐藏文件/符号链接不采；超限标 <code>partial</code>；2w 项 ≤80ms（bench）</td>
-      <td class="commit">feat(artifacts): B1 workspace snapshot diff</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>B2</b></td>
-      <td>N18 watcher：fsnotify 递归监听、只写脏目录 map、300ms 去抖、4096 目录 / 50000 事件上限、失败降级</td>
-      <td>B1</td>
-      <td><code>agents/change_watch.go</code>、测试</td>
-      <td>回调里不 stat（代码审查）；事件溢出后 <code>DirtyDirs</code> 仍返回并要求全树 rescan；<code>NewWatcher</code> 失败返回可用的降级对象</td>
-      <td class="commit">feat(artifacts): B2 fsnotify change watcher with limits</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>B3</b></td>
-      <td>接线 M5/M6/M20：AgentStart 快照+watcher、AgentEnd 停+rescan+合并（路径并集、属性以盘为准、moved 折叠）</td>
-      <td>B2、A2</td>
-      <td><code>agents/agent_loop.go</code>、<code>agents/artifacts.go</code>（<code>absorbDeltas</code>/merge）</td>
-      <td>ChangeSet 覆盖 bash/python/rm/mv；异常结束也停 watcher（<code>defer</code>）；<code>AgentEnd.Artifacts</code> schema 不变</td>
-      <td class="commit">feat(artifacts): B3 wire filesystem detection into agent loop</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>B4</b></td>
-      <td>检测测试矩阵（文档 §8.3.8 十条）</td>
-      <td>B3</td>
-      <td><code>agents/change_detect_test.go</code></td>
-      <td>bash 写/未声明 outputs 的 python 写/rm/mv/同大小改写/忽略目录/watcher 失败/事件溢出/2w 上限/<code>.artifacts</code> 自身 十条全覆盖</td>
-      <td class="commit">test(artifacts): B4 change detection matrix</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-  </tbody>
-</table>
-
-<h3>3.3 Lane C · UI（worktree <code>artifacts-ui</code>）</h3>
-<table>
-  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>文件</th><th>验收</th><th>commit</th><th>状态</th></tr></thead>
-  <tbody>
-    <tr>
-      <td><b>C1</b></td>
-      <td>IPC 封装：<code>artifactList/Get/Cover/Rename/Delete/Publish</code> 类型与调用（按文档 §6.6 / §14.15.2 的契约写，A6 合并后联调）</td>
-      <td>—</td>
-      <td><code>desktop/app/src/lib/bridge.ts</code>、<code>transport/desktop.ts</code>、<code>transport/mock.ts</code></td>
-      <td><code>tsc --noEmit</code> 通过；命名与文档逐字一致；mock 返回可渲染数据</td>
-      <td class="commit">feat(artifacts): C1 artifact IPC bindings and mocks</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>C2</b></td>
-      <td>store：<code>inArtifacts</code>/<code>openArtifacts(id?)</code>/<code>closeArtifacts()</code>、列表状态、封面 dataURL LRU(200)、订阅 <code>artifact_ready</code>/<code>artifact_cover_ready</code> 局部更新</td>
-      <td>C1</td>
-      <td><code>store/useAppStore.ts</code></td>
-      <td>进入拉 list；重进保留排序/筛选；封面同 hash 不重复拉；不污染 <code>activeSessionId</code></td>
-      <td class="commit">feat(artifacts): C2 management page state and cover cache</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>C3</b></td>
-      <td>N20 管理页：卡片网格（16:10 封面、badge、元信息、悬浮动作）、骨架/空态/只读态、搜索/排序/筛选、详情抽屉、重命名/删除确认</td>
-      <td>C2</td>
-      <td><code>components/ArtifactsPage.tsx</code>、<code>components/artifacts-page.css</code>、<code>i18n.ts</code></td>
-      <td>暗/亮主题可用；键盘 <code>/</code>、<code>j/k</code>、<code>Enter</code>、<code>Esc</code>；删除文案含"只删版本记录"；空态有"回到会话"</td>
-      <td class="commit">feat(artifacts): C3 artifacts management page with cards</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>C4</b></td>
-      <td>M19 入口与路由：左栏底部 <b>Artifacts / 技能 / 定时任务 / 设置</b>、折叠态 <code>rbtn</code>、<code>App.tsx</code> 全屏子页</td>
-      <td>C3</td>
-      <td><code>components/LeftPanel.tsx</code>、<code>App.tsx</code></td>
-      <td>入口可见可点；收起态可达；进入/退出不改变当前会话；<code>Esc</code> 返回</td>
-      <td class="commit">feat(artifacts): C4 left-nav entry and route</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>C5</b></td>
-      <td>N19 封面生成：electron 主进程离屏 <code>WebContentsView</code> 加载入口（<code>file://</code> 或预览 URL），冻结动画 → <code>capturePage</code> → 640×400 webp ≤120KB → 写 <code>cover.webp</code>；<code>artifact_cmd_cover</code> 回 data URL</td>
-      <td>C1</td>
-      <td><code>desktop/app/electron/artifact-cover.ts</code>、<code>main.ts</code>、preload/bridge 声明</td>
-      <td>同一页面两次截图 hash 相同；超 120KB 降质量；失败返回占位不抛；不写 <code>Files</code>/版本哈希</td>
-      <td class="commit">feat(artifacts): C5 artifact cover rendering</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>C6</b></td>
-      <td>e2e：<code>verify_artifacts_page.mjs</code>（入口→卡片→封面首像素→搜索→重命名→删除→只读）</td>
-      <td>C4</td>
-      <td><code>desktop/app/e2e/verify_artifacts_page.mjs</code>、<code>package.json</code></td>
-      <td>脚本可跑（CI 环境缺浏览器时 skip 并明示）；关键断言失败会非 0 退出</td>
-      <td class="commit">test(artifacts): C6 management page e2e</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-  </tbody>
-</table>
-
-<h3>3.4 Lane E · 端到端验收（合并后由主会话执行；<b>不通过不得交付</b>）</h3>
-<div class="card warn">
-  <p style="margin-top:0"><b>为什么单独设 E2E 任务</b>：单元测试全绿 ≠ 功能可用。本方案跨 Go 包、
-  跨进程（bridge↔electron）、跨界面（会话↔管理页），必须有<b>从用户动作出发</b>的验收：
-  「跑一次真的 run → 左栏出现卡片 → 封面不是空图 → 打开/重命名/删除 → 重启后状态正确」。
-  每个实施任务自带的测试只保证"零件对"，E2E 保证"整机对"。</p>
-</div>
-<table>
-  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>文件</th><th>验收（全过才算 PASS）</th><th>commit</th><th>状态</th></tr></thead>
-  <tbody>
-    <tr>
-      <td><b>E1</b></td>
-      <td>Go 侧集成 E2E：<code>store</code> ↔ 命令面 ↔ 检测</td>
-      <td>A6、B4</td>
-      <td><code>artifacts/e2e_test.go</code>（新增）</td>
-      <td>
-        ① 临时工作区 → 用 <code>bash</code> 等价写盘（直接写文件 + 走 ChangeSet 合并）→ publish → list 能看到；
-        ② rename 后 list 标题变、<code>ArtifactID</code> 不变；③ delete 默认保留源码、版本目录消失；
-        ④ 关掉 Store 再 <code>Open</code>（等价重启）→ 列表、版本、封面字段都在；
-        ⑤ 模型侧 <code>write_file</code> 打 <code>.artifacts/</code> 被拒（<code>ARTIFACT_STORE_READONLY</code>）；
-        ⑥ 同内容重复 publish 不新增版本（幂等短路）
-      </td>
-      <td class="commit">test(artifacts): E1 go end-to-end for store, commands and detection</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>E2</b></td>
-      <td>前端 E2E（Playwright/electron harness）：管理页全流程</td>
-      <td>C6</td>
-      <td><code>desktop/app/e2e/verify_artifacts_page.mjs</code></td>
-      <td>
-        ① 左栏 <b>Artifacts</b> 可见且点击进入；② 卡片数 = 预置产物数；
-        ③ 每张卡封面 <code>&lt;img&gt;</code> <b>首像素非背景色</b>（防空图）；④ <code>/</code> 搜索过滤正确；
-        ⑤ 重命名后<b>刷新页面</b>仍是新标题；⑥ 删除后卡片消失、源码目录仍在（断言 fs）；
-        ⑦ 只读实例：重命名/删除按钮 <code>disabled</code>；⑧ 暗色主题截图基线存在
-      </td>
-      <td class="commit">test(artifacts): E2 ui end-to-end for management page</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-    <tr>
-      <td><b>E3</b></td>
-      <td><b>跨泳道验收</b>：一条真实 run 的完整闭环（合并三泳道后）</td>
-      <td>E1、E2</td>
-      <td><code>desktop/app/e2e/verify_artifacts_flow.mjs</code>（新增）</td>
-      <td>
-        ① 让 Agent 用 <code>bash</code> 生成 <code>artifacts/demo/index.html</code>（脚本内 pronto，不走 write_file）；
-        ② 该轮「本次改动」<b>出现</b>该文件（证明检测换源生效）；
-        ③ publish 后左栏管理页出现卡片，<b>封面可辨认</b>（非空白）；
-        ④ 卡片「打开」→ 右栏标签/或既有 <code>openFile</code> 降级路径确实打开；
-        ⑤ 重命名 → 会话卡片与标签标题同步；⑥ 删除 → 卡片消失、会话标签变墓碑/提示
-      </td>
-      <td class="commit">test(artifacts): E3 cross-lane acceptance flow</td>
-      <td><span class="pill s-done">DONE</span></td>
-    </tr>
-  </tbody>
-</table>
-
-<div class="card ok">
-  <p style="margin-top:0"><b>E2E 门禁规则</b></p>
-  <ul class="chk">
-    <li>E1/E2/E3 <b>任一失败 = 本轮不交付</b>；只能报告「已交付部分 + 失败项 + 原因」</li>
-    <li>E2E 必须在<b>合并后的 main</b> 上跑（不在各自 worktree），避免"分支间自洽、合并后互踩"</li>
-    <li>缺浏览器/显示环境时：允许 <code>skip</code>，但必须在报告里标 <code>E2E-SKIPPED</code> + 原因，且 E1 不可跳过</li>
-    <li>E2E 断言失败时<b>不许改断言迁就实现</b>；改实现或标 <code>DEVIATION</code> 由主会话裁决</li>
-  </ul>
-</div>
-
-<h3>3.5 Wave 2 · 预览宿主与工具面（本轮继续交付）</h3>
-<div class="card">
-  <p style="margin-top:0"><b>Wave 2 的瓶颈是预览宿主</b>：有了签名 URL 与注入，才有"右栏标签 → 选区 → 引用 → 工具面 → 自检"。
-  其余三块（守卫/工具/导出）与之并行。</p>
-</div>
-<table>
-  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>文件</th><th>验收</th><th>commit</th><th>状态</th></tr></thead>
-  <tbody>
-    <tr><td><b>P1</b></td><td><code>artifacts/htmlutil.go</code>：<code>lineIndex</code>（字节→行列）、<code>withAttr</code>（只追加/无引号/自闭合）、<code>injectPreview</code>（base + inspector + data-src，不插换行）</td><td>—</td><td><code>artifacts/htmlutil.go</code>、测试</td><td>§14.1 的四条约束各一条用例；2MB 走 partial；无 <code>&lt;head&gt;</code> 不崩</td><td class="commit">feat(artifacts): P1 html injection utilities</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>P2</b></td><td><code>desktop/bridge/preview_host.go</code>：127.0.0.1 随机端口、HMAC 签名（含 wsKey）、Host/Origin 校验、<code>view_token</code> Cookie、manifest→blob 取文件、注入、SSE（reload/beat）、50MB/413</td><td>P1</td><td><code>preview_host.go</code>、<code>preview_host_test.go</code></td><td>错签名/过期/Host 403；子资源 200；跨工作区 403；SSE 两条帧；HTML 响应含 base+inspector+data-src（磁盘未变）</td><td class="commit">feat(artifacts): P2 preview host with signed URLs</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>P3</b></td><td>命令：<code>artifact_cmd_preview</code>（签名 URL + viewToken）、<code>artifact_cmd_cover</code>（data URL）；publish 后触发 SSE reload</td><td>P2</td><td><code>artifact_commands.go</code>、<code>command_registry.go</code>、<code>main.go</code></td><td>preview 返回可用 URL；cover 回 data URL 且 ≤256KB；publish 后打开的页面收到 reload</td><td class="commit">feat(artifacts): P3 preview and cover commands</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>P4</b></td><td>Inspector 脚本 <code>artifacts/inspector.js</code>（<code>go:embed</code>）：hover/点选/框选/文本/面包屑/高亮；<code>postMessage</code> nonce 握手；引用模式默认关</td><td>P1</td><td><code>artifacts/inspector.js</code></td><td>脚本 <code>node --check</code> 通过；选择器生成与 2KB 裁剪有单测（Go 侧对 JS 的契约用 fixture 断言）</td><td class="commit">feat(artifacts): P4 inspector script</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>G1</b></td><td><code>artifacts/guard.go</code>（N14）：Scope + Check（write_file/edit_file 路径、run_python 声明 outputs、bash 一律拒）</td><td>—</td><td><code>artifacts/guard.go</code>、测试</td><td>路径归一化后比较；无 scope 放行；bash/未声明 outputs 拒</td><td class="commit">feat(artifacts): G1 write guard core</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>G2</b></td><td>引擎执行前闸（M16）：<code>tools/engine.go</code> <code>execute()</code>；覆盖 direct + nested</td><td>G1</td><td><code>tools/engine.go</code>、测试</td><td>direct/nested 都被拦；停用后放行；错误码进 tool_result</td><td class="commit">feat(artifacts): G2 engine write gate</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>G3</b></td><td><code>artifacts/selection.go</code>（N13）：SelectionRef、去重键（不含 version）、2KB 裁剪、<code>sent</code>、Pending、会话清理</td><td>—</td><td><code>artifacts/selection.go</code>、测试</td><td>去重键稳定；裁剪不破 JSON；AgentEnd 只清 sent</td><td class="commit">feat(artifacts): G3 selection refs store</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>G4</b></td><td>bridge：<code>artifact_cmd_selection</code> + M10 注入（CmdAsk/CmdAskBatch/agent_send，唯一写点）</td><td>G3</td><td><code>artifact_commands.go</code>、<code>main.go</code>、测试</td><td>注入**恰好一次**；四条发送路径一致；无选区不加空块</td><td class="commit">feat(artifacts): G4 selection submission and injection</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>T1</b></td><td>工具 6 个：<code>artifact_publish</code>/<code>promote</code>/<code>edit</code>/<code>artifact_refs_get</code>/<code>source_get</code>/<code>source_find</code> + 注册与暴露（M15）</td><td>—</td><td><code>tools/builtin/artifact.go</code>、<code>agents/mode.go</code>、<code>tools/exposure.go</code>、测试</td><td>plan 模式不可见写类；CodeMode 可调；<code>source_get</code> context≤20；edit 的 old_str 唯一校验</td><td class="commit">feat(artifacts): T1 artifact tools and exposure</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>T2</b></td><td><code>AgentEnd.ArtifactVersions</code>（M7）+ reducer 透传</td><td>T1</td><td><code>events/agent.go</code>、<code>view_reducer.go</code>、测试</td><td>旧日志空；reducer 原样带出；12 条用例不回归</td><td class="commit">feat(artifacts): T2 artifact versions projection</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>X1</b></td><td><code>artifacts/export.go</code>：HTML（内联资源、剥离 data-src/inspector）、Markdown（warnings）、ZIP（仅 Files）</td><td>—</td><td><code>artifacts/export.go</code>、测试</td><td>导出只读版本快照；产物目录不含注入；50MB 上限；命名 <code>&lt;title&gt;-&lt;v&gt;.ext</code></td><td class="commit">feat(artifacts): X1 export html markdown zip</td><td><span class="pill s-done">DONE</span></td></tr>
-    
-  </tbody>
-</table>
-
-<h3>3.6 Wave 2 后续（依赖 P2 合并）</h3>
-<table>
-  <thead><tr><th>ID</th><th>任务</th><th>依赖</th><th>说明</th><th>状态</th></tr></thead>
-  <tbody>
-    <tr><td><b>U1</b></td><td>右栏 <code>kind:"artifact"</code> Surface + 原生视图承载（<code>nativeHost</code>/<code>previewEmbedActive</code> 按标签）</td><td>P2</td><td>§14.11.1 的 12 处 + §14.11.3</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>U2</b></td><td>卡片「打开」改为 <code>openArtifactTab</code>（替换 <code>openFile</code> 降级）</td><td>U1</td><td>C3 里已留替换点</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>V1</b></td><td>自检闭环（debugger 收集 + 双视口截图 + 回灌，≤2 轮）</td><td>P2</td><td>§15</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>S1</b></td><td>选区 UI：引用模式开关、chip、intent、<code>artifact_ready</code> 后高亮</td><td>U1、G4</td><td>§14.9/§14.10</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>X2</b></td><td>导出命令面 + 工具：<code>artifact_cmd_export</code> / <code>artifact_export</code>（HTML/Markdown/ZIP，落 <code>&lt;ws&gt;/.artifacts/exports/</code>）</td><td>X1</td><td><code>artifacts/export_format.go</code>、<code>desktop/bridge/artifact_commands.go</code>、<code>tools/builtin/artifact.go</code>、测试</td><td>命令与工具共用同一入口（格式/命名只写一份）；HTML 不含 data-src/__inspector.js；ZIP 只含快照文件；READONLY 断言</td><td class="commit">feat(artifacts): X2 导出接线</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>G5</b></td><td>GC 数据安全：mark/sweep 与 publish 写序窗口 + 被引用版本持久 pin</td><td>—</td><td><code>artifacts/store.go</code>、<code>store_gc_test.go</code></td><td>三闸（在途写/epoch/unlink 前锁内复核）；pin 见 <code>&lt;id&gt;/v&lt;N&gt;/pinned</code>；变异验证过用例有效</td><td class="commit">fix(artifacts): GC 不再删掉仍在引用的 blob</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td><b>E4</b></td><td>E2E：预览 URL 打开 → 点选 → chip → 发送 → 请求含 <code>&lt;selection&gt;</code></td><td>U1、S1</td><td>交付门禁</td><td><span class="pill s-run">RUNNING</span></td></tr>
-    <tr><td><b>W2-7</b></td><td>Design type / 画布 / 设计系统</td><td>U1</td><td>§17</td><td><span class="pill s-next">NEXT</span></td></tr>
-  </tbody>
-</table>
-
-<div class="card warn">
-  <p style="margin-top:0"><b>Wave 2 泳道与合并顺序</b></p>
-  <ul class="chk">
-    <li><b>P</b> <code>w2-preview</code> → <b>G</b> <code>w2-guard</code> → <b>T</b> <code>w2-tools</code> → <b>X</b> <code>w2-export</code>（四者文件面基本不重叠：P=bridge/artifacts、G=artifacts/tools/engine/bridge、T=tools/builtin/agents、X=artifacts/export）</li>
-    <li>冲突热点：<code>artifact_commands.go</code>（P3/G4/X2 都加命令）→ 合并顺序 P → G → X，后合并者重排常量</li>
-    <li>P2 合并后才允许开 U1（否则没有 URL 可加载）</li>
-  </ul>
-</div>
-
-<h2 id="gate">4. Review 门禁清单（主会话逐条打勾）</h2>
-<div class="grid2">
-  <div class="card">
-    <h3 style="margin-top:0">通用（每任务）</h3>
-    <ul class="chk">
-      <li>diff 只动本任务声明的文件（<code>git show --stat</code>）</li>
-      <li>commit message 与本板逐字一致；1 个 commit</li>
-      <li>无 TODO/FIXME/空实现/@ts-nocheck</li>
-      <li><code>go build ./...</code> / <code>go vet ./...</code> / <code>gofmt -l</code> 干净</li>
-      <li>新增测试存在且全绿；测试名能看出场景</li>
-      <li>常量/字段名/错误码与文档一致（抽查 3 处）</li>
-      <li>无新增全局可变状态；锁与 ctx 使用正确</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3 style="margin-top:0">按泳道附加</h3>
-    <ul class="chk">
-      <li><b>A</b>：路径统一走 <code>relRoot</code>；<code>.artifacts/</code> 拒绝读写；命令只读 L1 索引</li>
-      <li><b>B</b>：watcher 回调内无 IO；<code>defer Close</code> 覆盖异常路径；降级路径有测试</li>
-      <li><b>C</b>：<code>tsc --noEmit</code> 通过；封面 <code>object-position: top</code>；卡片无布局跳动；删除文案准确</li>
-      <li>合并后跑一次受影响包的 <code>go test</code> 与前端脚本</li>
-      <li><b>合并后必须跑 E1/E2/E3</b>；E1 不可跳过；E2/E3 跳过需在交付报告标 <code>E2E-SKIPPED</code></li>
-    </ul>
-  </div>
-</div>
-
-<h2>5. 合并与提交记录（主会话填写）</h2>
-<table>
-  <thead><tr><th>顺序</th><th>任务</th><th>分支 commit</th><th>合并 commit</th><th>Review</th><th>备注</th></tr></thead>
-  <tbody>
-    <tr><td>1</td><td>A1</td><td class="commit">7f8efd9</td><td class="commit">5d96e61</td><td><span class="pill s-done">PASS</span></td><td>x/net v0.41.0；x/sys 未升</td></tr>
-    <tr><td>2</td><td>A2</td><td class="commit">1ccb32b</td><td class="commit">04a7bb2</td><td><span class="pill s-done">PASS</span></td><td>4 条路径契约测试全绿</td></tr>
-    <tr><td>3</td><td>A3</td><td class="commit">3c42e89</td><td class="commit">04a7bb2</td><td><span class="pill s-done">PASS</span></td><td>变异验证：去掉 size>0 保护即红</td></tr>
-    <tr><td>4</td><td>A4</td><td class="commit">702a7f3</td><td class="commit">1fec691</td><td><span class="pill s-done">PASS</span></td><td>Open1k 2.67ms；对账拆同步+后台</td></tr>
-    <tr><td>5</td><td>A5</td><td class="commit">83c4d02</td><td class="commit">1fec691</td><td><span class="pill s-done">PASS</span></td><td>路径闸 + Seatbelt；Win/Linux 文档化</td></tr>
-    <tr><td>6</td><td>A6</td><td class="commit">5192f55</td><td class="commit">1fec691</td><td><span class="pill s-done">PASS</span></td><td>闭包=入口目录（closure 字段声明）</td></tr>
-    <tr><td>7</td><td>B1</td><td class="commit">e8c03ea</td><td class="commit">cd88df0</td><td><span class="pill s-done">PASS</span></td><td>partial 不判删除</td></tr>
-    <tr><td>8</td><td>B2</td><td class="commit">685f43a</td><td class="commit">cd88df0</td><td><span class="pill s-done">PASS</span></td><td>回调内无 IO；4096/50000 上限</td></tr>
-    <tr><td>9</td><td>B3</td><td class="commit">a914c12</td><td class="commit">cd88df0</td><td><span class="pill s-done">PASS</span></td><td>先停 watcher 再 rescan</td></tr>
-    <tr><td>10</td><td>B4</td><td class="commit">c83be05</td><td class="commit">cd88df0</td><td><span class="pill s-done">PASS</span></td><td>10 条矩阵 + 2w 预算</td></tr>
-    <tr><td>11</td><td>C1</td><td class="commit">a331b6e</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>snake→camel 映射集中 main.ts</td></tr>
-    <tr><td>12</td><td>C2</td><td class="commit">5d3f614</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>封面 LRU 200</td></tr>
-    <tr><td>13</td><td>C3</td><td class="commit">312183c</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>中英各 50 条 i18n</td></tr>
-    <tr><td>14</td><td>C4</td><td class="commit">ed8ed83</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>入口顺序 产物/技能/定时/设置</td></tr>
-    <tr><td>15</td><td>C5</td><td class="commit">a8c8706</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>PNG 替代 webp；需真机确认</td></tr>
-    <tr><td>16</td><td>C6</td><td class="commit">7b95733</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>23 项断言全过</td></tr>
-    <tr><td>17</td><td>C5</td><td class="commit">—</td><td class="commit">—</td><td><span class="pill s-todo">PENDING</span></td><td>—</td></tr>
-    <tr><td>18</td><td><b>E1</b></td><td class="commit">62c37a1</td><td class="commit">—</td><td><span class="pill s-done">PASS</span></td><td>store↔命令↔检测 集成（不可跳过）</td></tr>
-    <tr><td>19</td><td><b>E2</b></td><td class="commit">7b95733</td><td class="commit">2ec9d8a</td><td><span class="pill s-done">PASS</span></td><td>23 项断言全过（由 C6 同一脚本覆盖）</td></tr>
-    <tr><td>20</td><td><b>E3</b></td><td class="commit">47c2a79</td><td class="commit">—</td><td><span class="pill s-done">PASS</span></td><td>bash→清单→publish→管理页→删除（交付门禁）</td></tr>
-  </tbody>
-</table>
-
-<h2>6. 已知风险与回退</h2>
-<table>
-  <thead><tr><th>风险</th><th>触发信号</th><th>回退动作</th></tr></thead>
-  <tbody>
-    <tr><td>A4 版本库设计过重，超时</td><td>A4 超过预期且测试不稳</td><td>保留 <code>model.go</code> + 简化 store（单文件 index.json + 无 journal），在报告标 <code>DEVIATION</code>，后续补 journal</td></tr>
-    <tr><td>B lane 的 fsnotify 在 macOS 漏事件</td><td>B4 测试间歇失败</td><td>以快照为唯一权威，watcher 只做优化；测试改为断言"最终 ChangeSet 正确"而非"事件条数"</td></tr>
-    <tr><td>C5 离屏 <code>capturePage</code> 截空白</td><td>封面全黑/全透明</td><td>改用「加载 → 显式 show 1×1 窗口 → 截图 → hide」或复用自检截图（W2-4 后再切）</td></tr>
-    <tr><td>合并冲突（A/B 同改 <code>agent_loop.go</code>）</td><td>merge 冲突</td><td>以 A 为基手工解，B 的 watcher 段整体插入；解完跑 B4 + A3 测试</td></tr>
-    <tr><td>契约漂移（C 先写、A6 后实现）</td><td>字段名/错误码不一致</td><td>以文档 §6.6/§6.7 为准，C 改；A 不改文档</td></tr>
+    <tr><td>封面离屏 <code>capturePage</code> 截空白</td><td>封面全黑/全透明</td><td>改「加载 → show 1×1 → 截图 → hide」或复用自检截图；<b>真机未验证</b></td></tr>
+    <tr><td>GC 与 publish 并发</td><td>版本出现 <code>VERSION_CORRUPT</code></td><td>已修（三闸 + pin，<code>2a78ec0</code>）；再出问题回 <code>store_gc_test.go</code> 的变异用例</td></tr>
+    <tr><td>崩溃重启对账超门槛</td><td>4096 行 journal 下 Open &gt; 150ms</td><td>惰性 blob 校验 / manifest 合并解码 / 对账分批（性能 P1 任务中）</td></tr>
+    <tr><td>自检回灌循环</td><td>同一产物反复"发布→报错→回灌"</td><td>已限 ≤2 轮（<code>artifact_selfcheck.go</code>）</td></tr>
   </tbody>
 </table>
 
 <footer>
-  本板只做<b>跟进</b>，规格以 <code>docs/ARTIFACTS_V2_2026-11-19.md</code> 为准；两者冲突时以规格为准并回写本板。<br>
-  状态图例：<span class="pill s-todo">TODO</span> 未开始 · <span class="pill s-run">RUNNING</span> 进行中 ·
-  <span class="pill s-done">DONE</span> 已合并 · <span class="pill s-block">BLOCKED</span> 被阻塞 ·
-  <span class="pill s-next">NEXT</span> 下一波
+  状态图例：<span class="pill s-done">DONE</span> 已完成并验证 · <span class="pill s-run">RUNNING</span> 部分完成 ·
+  <span class="pill s-next">NEXT</span> 未开始 · <span class="pill s-block">BLOCKED</span> 被阻塞
 </footer>
 
 </div>
