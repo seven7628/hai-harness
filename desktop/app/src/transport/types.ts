@@ -608,6 +608,8 @@ export interface ArtifactGetReply {
   files?: { path: string; size: number }[]
   /** design 版本里的画板（D3-A Slice 1；非 design 为空数组）。 */
   boards?: ArtifactBoard[]
+  /** 所选版本的设计系统摘要（D3-A Slice 3；非 design/无文件为 null）。 */
+  design_system?: ArtifactDesignSystemRef | null
   verify?: ArtifactVerify
   /**
    * 自检采集（§15）：这一版预览页跑出来的运行时报错（内存，进程重启即清）。
@@ -675,6 +677,16 @@ export interface ArtifactBoard {
   order?: number
   entry: string
   size?: { w: number; h: number }
+}
+
+/** 设计系统摘要（D3-A Slice 3，唯一实现见 artifacts/designsystem.go）。 */
+export interface ArtifactDesignSystemRef {
+  schema: number
+  path: string
+  hash: string
+  tokens: number
+  token_counts: Record<string, number>
+  components: number
 }
 
 /**
