@@ -3839,7 +3839,7 @@ W2-8「Design Mode」按 `docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md` 落地的第
 **未闭环（诚实声明）**
 
 - 浏览器侧「真实鼠标点选 → chip」已改为 **Electron 原生 e2e**（`desktop/app/e2e/native/artifact_design_e2e.cjs`，`npm run e2e:artifact-design:native`），2026-11-21 真机通过；不引入 Playwright。
-- 真机 `capturePage` 截图（元素裁切/全页）未在桌面端实跑；D1 用 `debug/` 手验 + Electron 回归补。
+- 真机 `capturePage` 的元素裁切/整视图截图已由 Electron 原生 e2e 实跑通过（Retina 返回物理像素，781×49 DIP → 1562×98）；`full_page` 仍未实现（渲染层明确回 `UNSUPPORTED`）。
 - `full_page`、SVG 壳、面包屑/↑↓ 父级导航、Design type 画布（§17）均后置 D1/D3。
 
 ---

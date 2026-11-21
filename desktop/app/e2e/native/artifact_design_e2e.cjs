@@ -182,10 +182,11 @@ async function run(win) {
   }, { label: '预览 WebContentsView', timeout: 30000 })
   console.log(`  · 预览 ${pwc.getURL()}（type=${pwc.getType()}）`)
   // 诊断：预览视图在宿主窗口里的矩形（sendInputEvent 用视图局部坐标；这里同时打印供核对）。
+  let embedEntry = null
   try {
     const { findEntryBySrcPath } = require(path.join(APP, 'dist-electron', 'embed.js'))
-    const entry = findEntryBySrcPath(`artifact:${seeded.id}@v${seeded.version}`)
-    console.log(`  · embed entry=${entry ? entry.id : 'null'} bounds=${entry ? JSON.stringify(entry.view.getBounds()) : '-'}`)
+    embedEntry = findEntryBySrcPath(`artifact:${seeded.id}@v${seeded.version}`)
+    console.log(`  · embed entry=${embedEntry ? embedEntry.id : 'null'} bounds=${embedEntry ? JSON.stringify(embedEntry.view.getBounds()) : '-'}`)
   } catch (e) { console.log(`  · embed 诊断失败：${e.message}`) }
   const inspectorState = await evalIn(pwc, `
     return {
@@ -212,7 +213,12 @@ async function run(win) {
       const h = document.querySelector('h1')
       if (!h) return null
       const b = h.getBoundingClientRect()
-      return { x: b.left + b.width / 2, y: b.top + b.height / 2, text: h.textContent.trim() }
+      return {
+        x: b.left + b.width / 2,
+        y: b.top + b.height / 2,
+        text: h.textContent.trim(),
+        rect: { x: b.left, y: b.top, width: b.width, height: b.height },
+      }
     `)
     return r
   }, { label: '预览页 <h1>', timeout: 30000 })
@@ -252,6 +258,40 @@ async function run(win) {
   check('chip 属于刚打开的产物', chip.artifactId === seeded.id, `期望 ${seeded.id}，实际 ${chip.artifactId}`)
   check('chip 带源码定位（文件:行）', /index\.html:\d+/.test(chip.title), chip.title)
   check('chip 不是“已失效”红标', chip.gone === false, JSON.stringify(chip))
+
+  console.log('\n[5.1/6] 真机 capturePage（preview_screenshot 的最后一公里）')
+  check('找到预览的 embed 条目（capture 的入口）', !!embedEntry)
+  if (embedEntry) {
+    await sleep(300) // 等一帧画完；首帧未画时 capturePage 会回 0×0
+    const crop = {
+      x: Math.max(0, Math.floor(target.rect.x)),
+      y: Math.max(0, Math.floor(target.rect.y)),
+      width: Math.max(1, Math.ceil(target.rect.width)),
+      height: Math.max(1, Math.ceil(target.rect.height)),
+    }
+    const img = await embedEntry.view.webContents.capturePage(crop)
+    const size = img.getSize()
+    const png = img.isEmpty() ? Buffer.alloc(0) : img.toPNG()
+    // Retina：capturePage 的 getSize() 是**物理像素**（crop 是 DIP）。本机 2x 屏上
+    // 781×49 DIP 回 1562×98；`NativeImage.getScaleFactors()` 仍是 [1]，不能拿它算。
+    // 只断言「非空 + 不缩小 + 横纵同比例」，把真实倍率打进日志。
+    const sx = size.width / crop.width
+    const sy = size.height / crop.height
+    check('元素裁切非空且尺寸合理（物理像素，允许 Retina 倍率）',
+      !img.isEmpty() && sx >= 1 && sy >= 1 && Math.abs(sx - sy) < 0.05,
+      JSON.stringify({ crop, size, ratio: [sx, sy] }))
+    check('PNG 魔数正确', png.length > 1000 && png[0] === 0x89 && png.toString('ascii', 1, 4) === 'PNG',
+      `bytes=${png.length}`)
+    const full = await embedEntry.view.webContents.capturePage()
+    const fsize = full.getSize()
+    check('整视图截图非空（工具默认路径）', !full.isEmpty() && fsize.width > 100 && fsize.height > 100,
+      JSON.stringify(fsize))
+    if (png.length) {
+      const shot = path.join(os.tmpdir(), 'hai-artifact-design-e2e.png')
+      fs.writeFileSync(shot, png)
+      console.log(`  · 截图落盘 ${shot}（${size.width}×${size.height}，${png.length} bytes，像素比 ${sx.toFixed(2)}）`)
+    }
+  }
 
   console.log('\n[6/6] 发送正文里的 <selection data_src>（Go 侧唯一注入点）')
   const go = spawnSync('go', [

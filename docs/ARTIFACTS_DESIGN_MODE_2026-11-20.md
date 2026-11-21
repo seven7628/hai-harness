@@ -2782,12 +2782,16 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
   点卡片 → 真鼠标点「设计」→ 等 `inspector_enabled` → 在 `WebContentsView` 里真鼠标点
   `<h1>` → 断言宿主 chip 的 `artifactId` 与 `title`（`artifacts/e2e/index.html:15`）→
   跑 Go 侧 `TestSelectionInjectionCarriesSource` 断言发送正文的 `<selection data_src>`。
-- 证据：`✅ 产物设计模式 e2e：全部通过`（2026-11-21，本机 Electron 33）。
+- 证据：`✅ 产物设计模式 e2e：全部通过`（2026-11-21，本机 Electron 33，16 项断言）。
+- 同轮补上**真机 `capturePage`**：元素裁切与整视图截图都非空、PNG 魔数正确。Retina 上
+  `capturePage` 的 `getSize()` 是物理像素（781×49 DIP → 1562×98），而
+  `NativeImage.getScaleFactors()` 仍回 `[1]`；`preview_shot.go` 从 PNG IHDR 读尺寸，
+  与工具回报同口径。`full_page` 仍明确 `UNSUPPORTED`，未偷截可视区。
 - 同轮修掉的 P0：`syncWebTabs` 只按视图池 key 建标签，丢了 target 的 `srcPath`；产物标签
   因此退化成普通网页（设计按钮不渲染、`artifactDesign` 找不到落点）。修法见 §19.2 末行，
   回归见 `scripts/test-right-panel-tabs.mjs` L16–L18。
 
-D1 仍未闭环：真机 `capturePage` 截图、SVG HTML 壳、`full_page`、面包屑/↑↓ 父级导航。
+D1 仍未闭环：SVG HTML 壳、`full_page`、面包屑/↑↓ 父级导航。
 
 ---
 
