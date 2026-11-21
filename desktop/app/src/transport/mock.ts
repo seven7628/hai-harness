@@ -2752,7 +2752,7 @@ class MockTransport implements Transport {
   }
   // 选区上报（mock）：浏览器档没有预览宿主，也就没有页面选区来源；但 Composer 的 chip
   // 删除/清空仍会调到这里 —— 记进内存，让 e2e 能断言"删除 chip 真的上报了 replace"。
-  async artifactSelectionSet(req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }): Promise<ArtifactWriteReply> {
+  async artifactSelectionSet(req: { session_id: string; workspace?: string; refs: Record<string, unknown>[]; replace?: boolean }): Promise<ArtifactWriteReply> {
     mockArtifactSelections.set(req.session_id, { refs: req.refs, replace: req.replace === true })
     return { ok: true }
   }

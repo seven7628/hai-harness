@@ -808,16 +808,22 @@ export interface Transport {
    * 主进程拿它在本进程的视图池里精确比对。没有匹配的活视图时回 ok:false（可能标签正在休眠），
    * 调用方按「重新打开标签再读」处理，别重试到超时。
    */
-  artifactEvaluate(req: { srcPath: string; expr: string; timeoutMs?: number }): Promise<ArtifactEvalReply>
+  artifactEvaluate(req: { srcPath: string; sid?: string; expr: string; timeoutMs?: number }): Promise<ArtifactEvalReply>
   /** 截取产物预览视图（PNG data URL）。rect 是视图内 DIP 坐标，缺省 = 整个视图。 */
-  artifactCapture(req: { srcPath: string; rect?: { x: number; y: number; width: number; height: number } }): Promise<ArtifactCaptureReply>
+  artifactCapture(req: { srcPath: string; sid?: string; rect?: { x: number; y: number; width: number; height: number } }): Promise<ArtifactCaptureReply>
   /**
    * 选区引用上报（S1 → bridge `artifact_cmd_selection`）。
    *
    * replace=true：以本次 refs 为**全量真值**（前端 chip 列表说了算），用于表达"用户删掉了
    * 一个 chip"。空 refs + replace 是合法的"清空选区"。
    */
-  artifactSelectionSet(req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }): Promise<ArtifactWriteReply>
+  /**
+   * 上报选区 chip（`artifact_cmd_selection`）。
+   *
+   * `workspace` 不是可选装饰：bridge 的写守卫（绝对工作区根）与 `<source>` 行窗口
+   * （读版本 blob）都以它为前提，缺了就静默降级为"只有元素、没有源码"。
+   */
+  artifactSelectionSet(req: { session_id: string; workspace?: string; refs: Record<string, unknown>[]; replace?: boolean }): Promise<ArtifactWriteReply>
   /** 导出一个版本快照（html / markdown / zip）到 `<ws>/.artifacts/exports/`。 */
   artifactExport(req: { workspace: string; id: string; version?: number; format: string }): Promise<ArtifactExportReply>
   artifactCover(req: { id: string; version?: number }): Promise<ArtifactCoverReply>

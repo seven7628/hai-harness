@@ -108,6 +108,14 @@ export type { ArtifactDesignInfo }
  *  · `busy` = 命令在途（按钮 spinner + 防连点）。
  */
 export interface ArtifactDesignState {
+  /**
+   * 归属会话（§6.8）。
+   *
+   * 设计态按 srcPath 存，而**同一个产物可以被两个会话各打开一次** —— 两块视图共用
+   * 同一个 `artifact:<id>` srcPath，只按 srcPath 存会让 A 会话的"已开启"显示在 B 会话里，
+   * 事件也会落到错误的标签上。视图池的 evaluate/capture 同样按 sid 过滤。
+   */
+  sid: string
   capability: ArtifactDesignInfo
   wanted: boolean
   enabled: boolean
@@ -117,6 +125,15 @@ export interface ArtifactDesignState {
 
 /** 主进程在"这个 srcPath 在视图池里没有活条目"时回的错误（休眠/已回收的标签）。 */
 const NO_PREVIEW_VIEW = 'no matching preview view'
+
+/**
+ * 等 `inspector_enabled` 的兜底时长（§5.1）。
+ *
+ * 500ms 是"页面侧已经装好 Inspector"与"注入被拦截/页面卡死"的分界：更久会让用户
+ * 盯着一个按下却没反应的按钮，更短会把慢页面误判成 blocked。超时即判 blocked
+ * **并清 wanted** —— 按钮回到"可以再点一次"的形态，而不是假装还在开启中。
+ */
+const DESIGN_ACK_TIMEOUT_MS = 500
 
 /**
  * 在产物预览视图里求值，**带一次唤醒后重试**（C 流的 evaluate 对休眠视图回
@@ -130,9 +147,11 @@ const NO_PREVIEW_VIEW = 'no matching preview view'
  * 错误原样交回调用方（调用方负责落到 blocked/toast/回包，不许静默）。
  */
 async function evalInPreview(srcPath: string, expr: string, timeoutMs?: number): Promise<ArtifactEvalReply> {
+  // 会话一起传（§6.8）：同一个 srcPath 在两个会话里各有一块视图，丢 sid 会读到别人的页面。
+  const sid = useAppStore.getState().activeSessionId ?? ''
   const attempt = async (): Promise<ArtifactEvalReply> => {
     try {
-      return await transport.artifactEvaluate({ srcPath, expr, ...(timeoutMs ? { timeoutMs } : {}) })
+      return await transport.artifactEvaluate({ srcPath, ...(sid ? { sid } : {}), expr, ...(timeoutMs ? { timeoutMs } : {}) })
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) }
     }
@@ -150,23 +169,37 @@ async function evalInPreview(srcPath: string, expr: string, timeoutMs?: number):
   return r
 }
 
-/** 设计模式开关要 Inspector 做的两件事（§17.10；`enabled` 只认 `inspector_enabled` 事件）。 */
-const INSPECTOR_ENABLE_EXPR = 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.enable && window.__HAI_INSPECTOR__.enable()'
-const INSPECTOR_DISABLE_EXPR = 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.disable && window.__HAI_INSPECTOR__.disable()'
+/**
+ * 设计模式开关要 Inspector 做的两件事（§17.10；`enabled` 只认 `inspector_enabled` 事件）。
+ *
+ * 必须走 `setDesign`（A 已导出），**不能**用 `enable()/disable()`：后者只开"引用模式"，
+ * 页内胶囊、12 项样式快照、8 条上限都挂在 `state.design` 上 —— 用 enable 打开的是
+ * 半套设计模式，退出时胶囊也会留在页面上。
+ */
+const INSPECTOR_ENABLE_EXPR = 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.setDesign && window.__HAI_INSPECTOR__.setDesign(true)'
+const INSPECTOR_DISABLE_EXPR = 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.setDesign && window.__HAI_INSPECTOR__.setDesign(false)'
 
 /** 产物事件 → 它所在的标签 srcPath（钉住的那版优先，其次跟随 latest 的那条）。 */
 function srcPathForArtifact(
-  s: { tabsByScope: Record<ScopeKey, TabSet>; activeSessionId?: string; workspace?: string },
+  s: {
+    tabsByScope: Record<ScopeKey, TabSet>
+    activeSessionId?: string
+    workspace?: string
+    // 事件可能先于标签同步到达（打开后立刻握手/选区）；此时标签列表里还没有它，
+    // 但 artifactDesign 已经按 srcPath 建好了条目。两处都认，避免丢掉第一帧事件。
+    artifactDesign?: Record<string, unknown>
+  },
   artifactId: string,
   version: number,
 ): string {
   if (!artifactId) return ''
   const tabs = s.tabsByScope[tabScopeKey(s)]?.tabs ?? []
   const has = (p: string) => tabs.some((t) => t.kind === 'web' && t.srcPath === p)
+  const known = (p: string) => has(p) || !!s.artifactDesign?.[p]
   const pinned = version > 0 ? artifactSrcPath(artifactId, version) : ''
-  if (pinned && has(pinned)) return pinned
+  if (pinned && known(pinned)) return pinned
   const latest = artifactSrcPath(artifactId)
-  return has(latest) ? latest : ''
+  return known(latest) ? latest : ''
 }
 // R11b：选择器同 webTab 系列一并 re-export —— RightPanel 等读点的 import 路径不分裂
 //（一半从 store、一半从 lib 取同一条判据，是这类判据最常见的分叉起点）。
@@ -5864,6 +5897,10 @@ export function dispatchEvent(raw: AnyEvent): void {
       }
       // Inspector 握手/事件（§6.7）：`enabled` 只认这里的 inspector_enabled，不认命令回包。
       case 'artifact_inspector': {
+        // 会话分域（§6.8）：同一个 srcPath 可以在两个会话里各开一块视图，事件必须落到
+        // 它自己那个标签上。没有 session_id 的旧桥照样处理（只能按当前会话看待）。
+        const evSid = String(raw.session_id ?? '')
+        if (evSid && evSid !== (getState().activeSessionId ?? '')) break
         // `message` 是 inspector 的原始消息。正常是对象（与 artifact_selection 同口径），
         // 但桥若把它序列化成字符串也必须认得 —— 猜错格式会让按钮一直停在"没反应"。
         const rawMsg = raw.message
@@ -5882,7 +5919,8 @@ export function dispatchEvent(raw: AnyEvent): void {
         const eventVersion = Number(raw.version ?? p.version ?? 0) || 0
         const srcPath = srcPathForArtifact(getState(), eventArtifact, eventVersion)
         const d = srcPath ? getState().artifactDesign[srcPath] : undefined
-        if (!srcPath || !d) break
+        // 设计态也必须属于当前会话：别的会话留下的 enabled 不能被这一条事件点亮。
+        if (!srcPath || !d || d.sid !== (getState().activeSessionId ?? '')) break
         if (type === 'inspector_ready') {
           setState((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, inspector: 'ready' } } }))
           // 页面重载（publish/刷新）会重装 Inspector：用户之前点过设计 → 这里补发一次 enable。
@@ -5893,8 +5931,13 @@ export function dispatchEvent(raw: AnyEvent): void {
           if (eventArtifact) void getState().rebaseArtifactChips(eventArtifact, eventVersion)
         } else if (type === 'inspector_enabled') {
           setState((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, enabled: true, busy: false, inspector: 'ready' } } }))
-        } else if (type === 'inspector_disabled') {
-          setState((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, enabled: false, busy: false } } }))
+        } else if (type === 'inspector_disabled' || type === 'design_disabled') {
+          // 两个关闭事件都要把 `wanted` 一起清掉：页面侧关掉设计模式是**事实**，前端
+          // 还留着 wanted=true 会让按钮显示"已开启"、再点一次却是"开启"（意图与事实分叉）。
+          // `inspector` 不回 blocked：关闭是正常状态，页面没坏。
+          setState((s) => ({
+            artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, wanted: false, enabled: false, busy: false } },
+          }))
         }
         break
       }
@@ -13601,35 +13644,48 @@ export const useAppStore = create<AppState>((set, get) => ({
       // ② 标题/版本记在 store（标签栏只认这份，不吃页面自己的 <title>）。
       // versionId 记下来只为"发布事件不带 version_id"时兜底（见 rebaseArtifactChips）。
       const shownVersion = version ?? (Number(r.version ?? 0) || 0)
-      set((s) => ({
-        artifactViewMeta: {
-          ...s.artifactViewMeta,
-          [srcPath]: { title: opts?.title ?? '', version: shownVersion, ...(r.versionId ? { versionId: r.versionId } : {}) },
-        },
+      const designSid = st.activeSessionId ?? ''
+      set((s) => {
+        const prev = s.artifactDesign[srcPath]
+        // 只有**同一会话**的旧状态才可继承。换会话打开同一个 srcPath 时，那块视图是
+        // 另一个标签，wanted 带过来会变成"新标签一打开就自动进设计模式"。
+        const same = !!prev && prev.sid === designSid
         // ③ 设计能力（§6.7 / §17.10）：bridge 回什么就显示什么。没有 `design` 字段的旧桥
         // 一律按能力 `none` 处理（按钮置灰 + 原因），绝不在没有能力时放行设计模式。
-        artifactDesign: {
-          ...s.artifactDesign,
-          [srcPath]: {
-            capability: r.design ?? {
-              mode: 'none',
-              // 没有 `design` 字段 = 老 bridge / 浏览器 mock：如实说"没有能力信息"，
-              // 而不是借一个像 'NOT_A_PAGE' 这样具体的原因去误导用户。
-              reason: 'UNKNOWN',
-              editable: false,
-              entry: '',
-              type: '',
-              partial: false,
-              max_elements: 0,
-            },
-            wanted: false,
-            enabled: false,
-            inspector: 'unknown',
-            busy: false,
+        //
+        // **合并而不是重置**（§5.1）：休眠标签唤醒会再走一次 openArtifactTab，重置
+        // `wanted` 等于把用户开着的设计模式关掉（而页面其实还停在 picking）。
+        // 只把"页面重载后必然未知"的三项打回：inspector / enabled / busy。
+        const capability = r.design ?? (same ? prev.capability : {
+          mode: 'none',
+          // 没有 `design` 字段 = 老 bridge / 浏览器 mock：如实说"没有能力信息"，
+          // 而不是借一个像 'NOT_A_PAGE' 这样具体的原因去误导用户。
+          reason: 'UNKNOWN',
+          editable: false,
+          entry: '',
+          type: '',
+          partial: false,
+          max_elements: 0,
+        } as ArtifactDesignInfo)
+        return {
+          artifactViewMeta: {
+            ...s.artifactViewMeta,
+            [srcPath]: { title: opts?.title ?? '', version: shownVersion, ...(r.versionId ? { versionId: r.versionId } : {}) },
           },
-        },
-        ...(st.activeSessionId ? { lastPreviewSrcPath: { ...s.lastPreviewSrcPath, [st.activeSessionId]: srcPath } } : {}),
-      }))
+          artifactDesign: {
+            ...s.artifactDesign,
+            [srcPath]: {
+              ...(same ? prev : { sid: designSid, wanted: false }),
+              sid: designSid,
+              capability,
+              inspector: 'unknown',
+              enabled: false,
+              busy: false,
+            },
+          },
+          ...(designSid ? { lastPreviewSrcPath: { ...s.lastPreviewSrcPath, [designSid]: srcPath } } : {}),
+        }
+      })
       const res = await d.embedOpenTarget(r.url, { sid: st.activeSessionId ?? '', activate: true, srcPath })
       if (!res?.ok) return fail(i18nT('artifacts.page.previewFail').replace('{err}', res?.error ?? ''))
       return { ok: true }
@@ -13677,8 +13733,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     const next = before.filter((c) => !refIds.has(c.refId) && !keys.has(c.key))
     if (next.length === before.length) return
     set({ artifactChips: next })
-    // chip 消失 ⇔ 引用表里那条也没了：同步一次，别让桥里的"已消费"引用被下一条消息再注入。
-    void get().syncArtifactChips()
+    // 只剩"已发送"引用时**不要**空列表同步（§6.10.1）：空 replace 会清掉桥里的引用表，
+    // 而 Sent 那批的 pin 要留到 AgentEnd 才能释放 —— 前端一同步，pin 就再也放不掉了。
+    // chips 还有剩余时照常同步（用户删掉的那部分必须从桥上消失）。
+    if (next.length > 0) void get().syncArtifactChips()
   },
   rebaseArtifactChips: async (artifactId, version, versionId) => {
     const id = String(artifactId ?? '').trim()
@@ -13687,7 +13745,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 只处理**跟随 latest** 的标签：钉住 v3 的标签不会因为 v4 发布就换内容（§5.1 reloading）。
     const srcPath = artifactSrcPath(id)
     const tabs = get().tabsByScope[tabScopeKey(get())]?.tabs ?? []
-    if (!tabs.some((t) => t.kind === 'web' && t.srcPath === srcPath)) return
+    // 标签同步可能晚于发布事件；artifactDesign 已按 srcPath 建好条目时也认，
+    // 否则第一帧 rebase 会被静默丢掉（chip 停在旧版本）。
+    if (!tabs.some((t) => t.kind === 'web' && t.srcPath === srcPath) && !get().artifactDesign[srcPath]) return
     const want = version > 0 ? version : (get().artifacts.items.find((it) => it.id === id)?.latest ?? 0)
     const wantVid = String(versionId ?? '') || (get().artifactViewMeta[srcPath]?.version === want ? get().artifactViewMeta[srcPath]?.versionId ?? '' : '')
     const gone: Record<string, boolean> = {}
@@ -13700,7 +13760,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       // `'no-inspector'` = 页面还没装好 Inspector（时序问题，不能说成元素失效）。
       const r = await evalInPreview(
         srcPath,
-        `(function(){var i=window.__HAI_INSPECTOR__;if(!i||typeof i.selectBySelector!=='function')return 'no-inspector';return i.selectBySelector(${q})?true:false})()`,
+        // 第二个参数 silent=true：rebase 只点亮页面上的选中态，**不上报**。否则每次
+        // 重定位都会产生一条 selection 事件，把前端刚恢复的 chip 全量覆盖成最后一条。
+        `(function(){var i=window.__HAI_INSPECTOR__;if(!i||typeof i.selectBySelector!=='function')return 'no-inspector';return i.selectBySelector(${q},true)?true:false})()`,
       )
       if (r.ok && r.value === true) {
         delete gone[c.key]
@@ -13721,6 +13783,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const d = get().artifactDesign[srcPath]
     // 能力 `none`（或根本不知道能力）→ 没有可开的东西。别把按钮点成"按下了但没反应"。
     if (!d || d.capability.mode === 'none' || d.busy) return
+    // 会话分域（§6.8）：设计态属于 (srcPath, sid)。不是眼前这个会话的状态就拒绝操作 ——
+    // 否则切会话后残留的按钮会把命令发到别人的预览视图里。
+    if (d.sid !== (get().activeSessionId ?? '')) return
     if (d.wanted || d.enabled) {
       // 退出：先改意图（UI 立刻回 idle），再让页面停止拦截手势。命令失败也不回滚 ——
       // 用户已经明确表示"不要了"，页面下次重载自然回到未启用。
@@ -13731,18 +13796,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, wanted: true, busy: true } } }))
     const r = await evalInPreview(srcPath, INSPECTOR_ENABLE_EXPR)
     if (!r.ok) {
+      // 命令本身就失败（视图池里没有条目 / 求值被拒）：这是"注入不了"，不是"页面慢"。
       set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, wanted: false, busy: false, inspector: 'blocked' } } }))
       get().showToast(i18nT('artifacts.design.blocked'), 'error')
       return
     }
     // 不变式 1：命令回 ok **不算**启用 —— 只有 `inspector_enabled` 事件才置 enabled（§5.1）。
-    // 600ms 兜底：页面侧脚本没装上/被 CSP 拦了，也必须落到 `blocked`，不能停在"看起来还在选"。
+    // 500ms 兜底：页面侧脚本没装上/被 CSP 拦了/主进程没把事件送回来，也必须落到
+    // `blocked`，不能停在"看起来还在选"。`wanted` 一起清掉：握手的反面是"没开成"，
+    // 留着一个"想开但没开"的意图只会让按钮高亮与页面实际状态分叉（再点一次就是重试）。
     setTimeout(() => {
       const cur = get().artifactDesign[srcPath]
       if (cur && cur.wanted && !cur.enabled) {
-        set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...cur, busy: false, inspector: 'blocked' } } }))
+        set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...cur, wanted: false, busy: false, inspector: 'blocked' } } }))
+        get().showToast(i18nT('artifacts.design.blockedTimeout'), 'error')
       }
-    }, 600)
+    }, DESIGN_ACK_TIMEOUT_MS)
   },
   forwardPreviewEval: async (ev) => {
     const st = get()
@@ -13760,6 +13829,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   forwardPreviewShot: async (ev) => {
     const st = get()
+    // full_page 还没实现（预览视图是 WebContentsView，拿不到整页高度）。**明确回错**而不是
+    // 静默截可视区：模型会以为拿到的是整页，据此判断"下面那段没被改坏"。
+    if (ev.full_page === true) {
+      send({ type: 'artifact_cmd_preview_shot_result', payload: { id: ev.id, error: 'UNSUPPORTED: full_page screenshot is not implemented' } })
+      return
+    }
     const srcPath = String(ev.src_path ?? '') || st.lastPreviewSrcPath[st.activeSessionId ?? ''] || ''
     if (!srcPath) {
       send({ type: 'artifact_cmd_preview_shot_result', payload: { id: ev.id, error: 'src_path missing' } })
@@ -13781,9 +13856,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     // 截图同样带一次唤醒重试：休眠视图的 capturePage 会回空图/找不到视图（C 流在
     // main.ts 里对「池里没有条目」回 no matching preview view），先重开标签再截一次。
+    // sid 一起传（§6.8）：同一 srcPath 在两个会话里各有一块视图，只按 srcPath 截会串台。
+    const capSid = st.activeSessionId ?? ''
     const captureOnce = async (): Promise<ArtifactCaptureReply> => {
       try {
-        return await transport.artifactCapture({ srcPath, ...(rect ? { rect } : {}) })
+        return await transport.artifactCapture({ srcPath, ...(capSid ? { sid: capSid } : {}), ...(rect ? { rect } : {}) })
       } catch (e) {
         return { ok: false, error: e instanceof Error ? e.message : String(e) }
       }
@@ -13846,7 +13923,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     const sid = st.activeSessionId
     if (!sid) return
     const refs = selectionRefPayloadOf(st.artifactChips)
-    const r = await transport.artifactSelectionSet({ session_id: sid, refs, replace: true })
+    // workspace 必须带上（§19.7）：bridge 的写守卫要一个绝对工作区根做归一化基准，
+    // `<source>` 行窗口也要靠它读版本 blob。只带 sid 时这两件事都**静默**降级 ——
+    // 选区还在、模型却拿不到源码行号，看起来"只是没给源码"。
+    const r = await transport.artifactSelectionSet({
+      session_id: sid,
+      ...(st.workspace ? { workspace: st.workspace } : {}),
+      refs,
+      replace: true,
+    })
     // 空选区也是一次合法上报（= 清空）：没有合法 ref 时 bridge 回 BAD_REQUEST，
     // 那是"没有选区"的正常形态，不该弹错。
     if (!r.ok && refs.length > 0) {

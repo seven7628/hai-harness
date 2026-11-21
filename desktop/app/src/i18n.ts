@@ -2522,7 +2522,9 @@ const zh: Record<string, string> = {
   // ===== Design Mode（§17.13）：按 (srcPath, sessionId) 的设计模式开关与选区快捷动作 =====
   'artifacts.design.toggle': '设计',
   'artifacts.design.on': '设计模式已开启',
-  'artifacts.design.blocked': '页面禁止注入选择器（CSP），无法进入设计模式',
+  'artifacts.design.blocked': '无法进入设计模式：页面禁止注入选择器，或预览视图不可用',
+  'artifacts.design.blockedTimeout': '页面无响应：选择器脚本未就绪或注入被拦截，请刷新后重试',
+  'artifacts.design.quick': '设计快捷动作',
   'artifacts.design.reason.HTML_OK': '可选中元素并精确修改源码',
   'artifacts.design.reason.HTML_PARTIAL': '页面过大或含 frameset：可选中，但没有源码行号',
   'artifacts.design.reason.INSPECTOR_BLOCKED': '页面禁止脚本注入',
@@ -4994,7 +4996,9 @@ const en: Record<string, string> = {
   // ===== Design Mode (§17.13) =====
   'artifacts.design.toggle': 'Design',
   'artifacts.design.on': 'Design mode is on',
-  'artifacts.design.blocked': 'This page blocks injected selectors (CSP) — design mode is unavailable',
+  'artifacts.design.blocked': 'Cannot enter design mode: this page blocks injected selectors, or the preview view is unavailable',
+  'artifacts.design.blockedTimeout': 'The page is not responding: the selector script is not ready or injection was blocked. Reload and retry.',
+  'artifacts.design.quick': 'Design quick actions',
   'artifacts.design.reason.HTML_OK': 'Select elements and edit the exact source',
   'artifacts.design.reason.HTML_PARTIAL': 'Large page or frameset: selectable, but no source line numbers',
   'artifacts.design.reason.INSPECTOR_BLOCKED': 'This page blocks script injection',

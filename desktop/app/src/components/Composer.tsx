@@ -1630,7 +1630,9 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
         {/* 快捷动作（§17.11）：有选区 chip 时才出现，就在输入框上方 —— 用户刚选完元素，
             下一步几乎总是"改文案/换颜色/调间距"中的一件。只填模板 + 聚焦，不发送。 */}
         {artifactChips.length > 0 && (
-          <div className="attach-strip artifact-quick" role="toolbar" aria-label={t('artifacts.design.toggle')}>
+          // aria-label 说"这组按钮是什么"，不是"设计模式开关"：快捷动作只填模板，
+          // 用开关的名字会让读屏用户以为点了会进设计模式。
+          <div className="attach-strip artifact-quick" role="toolbar" aria-label={t('artifacts.design.quick')}>
             {ARTIFACT_QUICK_ACTIONS.map((a) => (
               <button
                 type="button"

@@ -167,10 +167,16 @@ function activeEntry(): EmbedEntry | null {
 // 休眠视图（dormant）不在这里命中：sleepEntry 已经把它的渲染进程销毁（destroyed=true），
 // 唤回要异步重建视图 + 等首个文档，不该发生在一次读样式的 IPC 里。宁可回「没有匹配的预览
 // 视图」让调用方重新打开标签，也不回一个空壳结果 —— 静默的错值比响亮的失败贵得多。
-export function findEntryBySrcPath(srcPath: string): EmbedEntry | undefined {
+export function findEntryBySrcPath(srcPath: string, sid?: string): EmbedEntry | undefined {
   if (!srcPath) return undefined
+  const want = String(sid ?? '')
   for (const e of views.values()) {
-    if (!e.destroyed && e.srcPath === srcPath) return e
+    if (e.destroyed || e.srcPath !== srcPath) continue
+    // sid 分域（§6.8）：同一个 srcPath（`artifact:<id>`）在两个会话里可以各有一块视图。
+    // 只按 srcPath 取会命中"另一个会话的那块" —— 读样式、点亮选择器、截图全串台。
+    // sid 缺省（老调用方）保持原行为：按 srcPath 取第一块。
+    if (want && e.sid !== want) continue
+    return e
   }
   return undefined
 }

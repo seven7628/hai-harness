@@ -37,6 +37,7 @@
     "test:effort": "node scripts/test-effort-inherit.mjs",
     "test:store:scoping": "node scripts/test-store-scoping.mjs",
     "test:artifact-tab": "node scripts/test-artifact-tab.mjs",
+    "test:artifact-design": "node scripts/test-artifact-design.mjs",
     "test:artifact-selection": "node scripts/test-artifact-selection.mjs",
     "test:artifact-export": "node scripts/test-artifact-export.mjs",
     "test:activeid": "node scripts/test-activeid-authority.mjs",

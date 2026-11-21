@@ -15785,3 +15785,39 @@ body.is-electron .page-head {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* —— D0 产物标签工具条（§17.11）——
+   与迷你浏览器共用 `.browser-toolbar` 的排布，这里只补产物的三处差异：
+   类型/版本是**只读**元信息（等宽、不抢焦点），设计是**开关**（按下去要看得出来），
+   快捷动作是"选区 chip 旁边的下一句"。全部用主题变量，深/浅色自动跟。 */
+.artifact-toolbar { gap: 6px; }
+.artifact-toolbar .at-kind {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  text-transform: lowercase;
+}
+.artifact-toolbar .at-ver { flex: 0 0 auto; padding: 0 2px; }
+.artifact-toolbar .at-design {
+  width: auto;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+}
+/* 按下态：wanted（等 inspector_enabled 的那 500ms）与 enabled 都显示为按下 ——
+   否则用户会在"没反应"的错觉里点第二下，把刚打开的设计模式又关掉。 */
+.artifact-toolbar .at-design.on {
+  background: var(--surface-2);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.artifact-toolbar .at-design.on:hover:not(:disabled) { color: var(--accent); }
+/* 快捷动作条：紧贴 chip 条，按钮比 chip 更轻（它只是"填一句模板"，不是引用本身）。 */
+.artifact-quick { gap: 6px; padding-top: 6px; }
+.artifact-quick-btn {
+  padding: 0 10px;
+  border-radius: 999px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.artifact-quick-btn:hover { color: var(--text-1); border-color: var(--accent); }

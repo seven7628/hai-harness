@@ -30,9 +30,21 @@ export interface ArtifactChip {
   /** 文档自己的路径（`artifacts/landing/index.html`），不是入口路径。 */
   page?: string
   kind: ArtifactChipKind
+  /**
+   * 生成侧给的稳定 id（§6.1）。比 selector 更可靠：改结构不改元素身份。
+   *
+   * 少了它，bridge 去重键的第一优先级（data_nid）在前端根本不存在 —— 两个元素会被
+   * 拼成同一个 key，用户删一个就以为删了两个。
+   */
+  dataNid?: string
   selector?: string
   dataSrc?: string
   text?: string
+  /** 框选的矩形（视口坐标）：region 没有它，bridge 的 hasSelectionLocator 直接判负。 */
+  rect?: { left: number; top: number; width: number; height: number }
+  /** 视口快照（§6.2）：模型据此判断"12px 在 2x 下是不是错觉"。 */
+  viewport?: { w: number; h: number; dpr: number }
+  theme?: 'light' | 'dark'
   outerHtml?: string
   styles?: Record<string, string>
   /** chip 文案（元素显示 tag/selector，文本显示引文，框选显示尺寸）。 */
@@ -44,6 +56,7 @@ export interface ArtifactChip {
 interface RawRef {
   kind?: string
   selector?: string
+  dataNid?: string
   dataSrc?: string
   text?: string
   tag?: string
@@ -53,6 +66,8 @@ interface RawRef {
   html?: string
   styles?: Record<string, unknown>
   rect?: { left?: number; top?: number; width?: number; height?: number }
+  viewport?: { w?: number; h?: number; dpr?: number }
+  theme?: string
 }
 
 interface RawSelectionMessage {
@@ -92,6 +107,27 @@ function chipLabelOf(kind: string, ref: RawRef): string {
   return sel || tag || '元素'
 }
 
+/** 矩形只留四个数值（缺省/非数 → 0）；全 0 视为"没量到"，不当作定位字段。 */
+function rectOf(v: RawRef['rect']): ArtifactChip['rect'] | undefined {
+  if (!v || typeof v !== 'object') return undefined
+  const r = {
+    left: Number(v.left ?? 0) || 0,
+    top: Number(v.top ?? 0) || 0,
+    width: Number(v.width ?? 0) || 0,
+    height: Number(v.height ?? 0) || 0,
+  }
+  return r.width > 0 || r.height > 0 ? r : undefined
+}
+
+/** 视口只收 w/h/dpr 三个正数（§6.2）；缺一个就不带 —— 半份视口比没有更容易误判。 */
+function viewportOf(v: RawRef['viewport']): ArtifactChip['viewport'] | undefined {
+  if (!v || typeof v !== 'object') return undefined
+  const w = Number(v.w ?? 0) || 0
+  const h = Number(v.h ?? 0) || 0
+  const dpr = Number(v.dpr ?? 0) || 0
+  return w > 0 && h > 0 && dpr > 0 ? { w, h, dpr } : undefined
+}
+
 /** `styles` 只收字符串值（数字/对象一律丢：bridge 那边同样只认字符串，§6.4）。 */
 function stylesOf(v: unknown): Record<string, string> | undefined {
   if (!v || typeof v !== 'object') return undefined
@@ -123,13 +159,21 @@ export function chipsFromSelectionMessage(msg: unknown, fallbackVersion = 0): Ar
   const seen = new Set<string>()
   for (const ref of p.refs) {
     if (!ref || typeof ref !== 'object') continue
+    const dataNid = String(ref.dataNid ?? '').trim()
     const selector = String(ref.selector ?? '').trim()
     const dataSrc = String(ref.dataSrc ?? '').trim()
     const text = String(ref.text ?? '').trim()
-    const r = ref.rect
-    const rectKey = r ? `${Math.round(Number(r.left ?? 0))},${Math.round(Number(r.top ?? 0))},${Math.round(Number(r.width ?? 0))},${Math.round(Number(r.height ?? 0))}` : ''
-    const locator = selector || dataSrc || rectKey || text
+    const rect = rectOf(ref.rect)
+    const viewport = viewportOf(ref.viewport)
+    const theme = ref.theme === 'light' || ref.theme === 'dark' ? ref.theme : undefined
+    const rectKey = rect ? `${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)},${Math.round(rect.height)}` : ''
+    // 定位优先级 = 身份强度（与 bridge 的 payloadLocator 同一口径，§6.1）：
+    // dataNid（生成侧稳定 id）> selector（结构路径）> dataSrc（源码行列）> rect > text。
+    const locator = dataNid || selector || dataSrc || rectKey || text
     if (!locator) continue // 无法定位 → 丢了比留着好（模型会照着它瞎改）
+    // 框选没有 selector/dataSrc：rect 是它唯一的定位依据。缺 rect 的 region 上报到
+    // bridge 会被 hasSelectionLocator 判负（整条 100% 失败），所以在源头就丢掉。
+    if (kind === 'region' && !rect) continue
     // page 进键（§6.9）：同一产物里的两份文档可以有同一个 selector。
     // 没有 page 的旧 payload 退回旧键 —— 老引用不失效（bridge 侧同一口径）。
     const key = `${artifactId}:${kind}${page ? `:${page}` : ''}:${locator}`
@@ -145,9 +189,13 @@ export function chipsFromSelectionMessage(msg: unknown, fallbackVersion = 0): Ar
       ...(versionId ? { versionId } : {}),
       ...(page ? { page } : {}),
       kind: kind || 'element',
+      ...(dataNid ? { dataNid } : {}),
       ...(selector ? { selector } : {}),
       ...(dataSrc ? { dataSrc } : {}),
       ...(text ? { text } : {}),
+      ...(rect ? { rect } : {}),
+      ...(viewport ? { viewport } : {}),
+      ...(theme ? { theme } : {}),
       ...(outerHtml ? { outerHtml } : {}),
       ...(styles ? { styles } : {}),
       label: chipLabelOf(kind, ref),
@@ -167,17 +215,28 @@ export function chipLocationOf(c: ArtifactChip): { page: string; line: number } 
   return { page: String(c.page ?? '').trim(), line: 0 }
 }
 
-/** 上报给 bridge 的 refs（`artifact_cmd_selection` 的 refs[]）。字段名保持驼峰，bridge 转 snake_case。 */
+/**
+ * 上报给 bridge 的 refs（`artifact_cmd_selection` 的 refs[]）。字段名保持驼峰，bridge 转 snake_case。
+ *
+ * `key` 也一起带上（§6.7）：bridge 的去重键是 `\x00` 分隔的 Go 结构，前端拼不出来；
+ * 回 `consumed` 时用**前端自己的** key 才能精确对上 chip（老桥不认 key 时退回 DedupKey）。
+ * `rect` 对 region 是必需的定位字段，缺了整条会被 bridge 判负。
+ */
 export function selectionRefPayloadOf(chips: ArtifactChip[]): Record<string, unknown>[] {
   return chips.map((c) => ({
     ref_id: c.refId,
+    key: c.key,
     artifactId: c.artifactId,
     version: c.version,
     ...(c.versionId ? { versionId: c.versionId } : {}),
     kind: c.kind,
     ...(c.page ? { page: c.page } : {}),
+    ...(c.dataNid ? { dataNid: c.dataNid } : {}),
     ...(c.selector ? { selector: c.selector } : {}),
     ...(c.dataSrc ? { dataSrc: c.dataSrc } : {}),
+    ...(c.rect ? { rect: c.rect } : {}),
+    ...(c.viewport ? { viewport: c.viewport } : {}),
+    ...(c.theme ? { theme: c.theme } : {}),
     ...(c.outerHtml ? { outerHtml: c.outerHtml } : {}),
     ...(c.styles ? { styles: c.styles } : {}),
     ...(c.text ? { text: c.text } : {}),

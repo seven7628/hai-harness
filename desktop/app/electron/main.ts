@@ -2198,15 +2198,18 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   })
   // 选区引用上报（S1 → bridge `artifact_cmd_selection`）：chip 列表 → 会话引用表。
   // **不拼正文**（D7）：正文由 bridge 在发送那一刻统一注入，重试/队列/历史回放才不会各拼一遍。
-  ipcMain.handle('artifact:selection-set', async (e, req: { session_id?: string; refs?: Record<string, unknown>[]; replace?: boolean } = {}) => {
+  ipcMain.handle('artifact:selection-set', async (e, req: { session_id?: string; workspace?: string; refs?: Record<string, unknown>[]; replace?: boolean } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
     const sid = String(req?.session_id ?? '')
     if (!sid) return { ok: false, error: 'artifact_selection: 缺少 session_id' }
     const refs = Array.isArray(req?.refs) ? req.refs : []
+    // workspace 原样转发（有值才带）：bridge 的写守卫与 <source> 行窗口都靠它。
+    const workspace = String(req?.workspace ?? '').trim()
     // 空 + replace 是合法的"清空选区"；空 + 非 replace 没有意义（bridge 会回 BAD_REQUEST）。
     const r = await sendArtifactCommand('artifact_cmd_selection', {
       sid,
       refs,
+      ...(workspace ? { workspace } : {}),
       ...(req?.replace === true ? { replace: true } : {}),
     }, ARTIFACT_CMD_TIMEOUT_MS)
     return { ok: r.ok, ...(r.error ? { error: r.error } : {}), ...(r.code ? { code: r.code } : {}) }
@@ -2342,11 +2345,12 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   // srcPath 前缀闸：这两条通道等于把「视图池句柄」变成「任意 JS 执行 / 任意像素读取」。
   // 要求 `artifact:` 开头 + 视图池精确比对，把它限死在产物预览上：普通 web 标签/文件预览
   // 即便猜到 URL 也没有对应条目，于是别处即便拿到 IPC 名字也打不进来。
-  ipcMain.handle('artifact:evaluate', async (e, req: { srcPath?: string; expr?: string; timeoutMs?: number } = {}) => {
+  ipcMain.handle('artifact:evaluate', async (e, req: { srcPath?: string; sid?: string; expr?: string; timeoutMs?: number } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
     const srcPath = String(req?.srcPath ?? '')
     if (!srcPath.startsWith('artifact:')) return { ok: false, error: 'bad srcPath' }
-    const entry = findEntryBySrcPath(srcPath)
+    // sid 一起传（§6.8）：同一 srcPath 在两个会话里各有一块视图，只按 srcPath 取会串台。
+    const entry = findEntryBySrcPath(srcPath, String(req?.sid ?? ''))
     if (!entry) return { ok: false, error: 'no matching preview view' }
     // 上限 30s：超时只是放弃等待，挂太久会把 inspector 的 loading 一直转下去。
     const asked = Number(req?.timeoutMs)
@@ -2354,11 +2358,11 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     return evaluateInEntry(entry, String(req?.expr ?? ''), timeoutMs)
   })
   // 截图（§17.9）：rect 缺省 = 整个视图。返回 PNG data URL（渲染层直接喂 <img>/剪贴板）。
-  ipcMain.handle('artifact:capture', async (e, req: { srcPath?: string; rect?: { x?: number; y?: number; width?: number; height?: number } } = {}) => {
+  ipcMain.handle('artifact:capture', async (e, req: { srcPath?: string; sid?: string; rect?: { x?: number; y?: number; width?: number; height?: number } } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
     const srcPath = String(req?.srcPath ?? '')
     if (!srcPath.startsWith('artifact:')) return { ok: false, error: 'bad srcPath' }
-    const entry = findEntryBySrcPath(srcPath)
+    const entry = findEntryBySrcPath(srcPath, String(req?.sid ?? ''))
     if (!entry) return { ok: false, error: 'no matching preview view' }
     const rect = captureRectOf(req?.rect)
     try {

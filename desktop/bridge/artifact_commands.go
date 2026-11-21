@@ -946,17 +946,11 @@ func (m *manager) artifactCmdSelection(c command) {
 	//  3. 只有"一条都还没发过"时才解除写守卫：守卫一旦在 run 中途放宽，模型的写范围
 	//     就在任务进行中变大了（§6.10.1 的唯一铁律是"只收窄，不在 run 中放宽"）。
 	if replace && len(rawRefs) == 0 {
-		old := m.selections.Refs(sid)
-		unsent := make([]artifacts.SelectionRef, 0, len(old))
-		hadSent := false
-		for _, r := range old {
-			if r.Sent {
-				hadSent = true
-			} else {
-				unsent = append(unsent, r)
-			}
-		}
-		m.selections.ClearSession(sid)
+		// **只删未发送的**：已注入的引用（Sent）留到 AgentEnd 的 TakeSent —— 它们的版本
+		// 在这次 run 的上下文里，pin 中途放开会让 pruneVersions 回收正在被读的那一版；
+		// 而 ClearSession 会把 Sent 一起删掉，TakeSent 永远拿不到 → pin 泄漏到进程结束。
+		unsent := m.selections.DropUnsent(sid)
+		hadSent := len(m.selections.Refs(sid)) > 0
 		m.unpinSelectionRefs(unsent)
 		if !hadSent {
 			if g := m.writeGuard(); g.Active(sid) {
@@ -978,7 +972,10 @@ func (m *manager) artifactCmdSelection(c command) {
 	// 桥里 → 下一条消息带着"用户已经取消的选区"一起注入，模型照着改一个他以为还在选的
 	// 元素。replace 让每次上报 = "现在选中的就是这些"，删除自然被表达出来。
 	if replace {
-		m.selections.ClearSession(sid)
+		// 只删未发送的：Sent 引用已在这次 run 的上下文里，删了 TakeSent 就永远拿不到
+		// → pin 泄漏；而它们也不在 Pending 里，不会影响"本次上报 = 当前选区"的语义。
+		dropped := m.selections.DropUnsent(sid)
+		m.unpinSelectionRefs(dropped)
 	}
 
 	warnings := make([]string, 0)
@@ -1242,6 +1239,9 @@ var selectionPayloadAliases = []struct{ from, to string }{
 	{"viewport", "viewport"},
 	{"theme", "theme"},
 	{"outerHtml", "outer_html"}, {"outerHTML", "outer_html"}, {"outer_html", "outer_html"},
+	// key 是**前端**的去重键（§6.7）：它拼不出 Go 的 DedupKey（`\x00` 分隔），
+	// 回 consumed 时按这个键才能精确对上 chip。只用于回传，不参与 bridge 去重。
+	{"key", "key"},
 }
 
 // bridge 侧的展示预算（与 artifacts 包内部预算分开：这里只截 prompt 里的那一份）。
@@ -1310,6 +1310,29 @@ func selectionPayloadOf(obj map[string]any) (json.RawMessage, error) {
 	return b, nil
 }
 
+// selectionPayloadKey 取前端带来的去重键（§6.7）。
+//
+// bridge 的 DedupKey 是 `\x00` 分隔的内部形状，前端无法复现；`consumed` 要按**前端自己的**
+// key 回传才能精确删 chip。这里只读不校验：键的合法性由前端负责（它只是个回传值）。
+func selectionPayloadKey(payload json.RawMessage) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &obj); err != nil {
+		return ""
+	}
+	raw, ok := obj["key"]
+	if !ok || len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var k string
+	if err := json.Unmarshal(raw, &k); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(k)
+}
+
 // hasSelectionLocator 载荷里是否有能定位到元素/文本的字段。
 func hasSelectionLocator(m map[string]any) bool {
 	for _, k := range []string{"selector", "data_src", "range", "rect", "text", "data_nid"} {
@@ -1321,20 +1344,27 @@ func hasSelectionLocator(m map[string]any) bool {
 }
 
 // sanitizeSelectionStyles 只留白名单属性、字符串值、≤12 项、每个值 ≤64B。
+//
+// 顺序**固定**（键的字典序）：早先按 map 迭代 + break 取前 12，哪 12 个取决于运行时
+// 迭代顺序 —— 同一份页面两次上报可能得到不同的样式子集，prompt 与测试都不稳定。
 func sanitizeSelectionStyles(in map[string]any) map[string]string {
 	out := map[string]string{}
-	for k, v := range in {
-		if !selectionStyleKeys[k] {
-			continue
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		if selectionStyleKeys[k] {
+			keys = append(keys, k)
 		}
-		s, ok := v.(string)
-		if !ok || strings.TrimSpace(s) == "" {
-			continue
-		}
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
 		if len(out) >= selectionStyleCountMax {
 			break
 		}
-		out[k] = truncateBytes(strings.TrimSpace(s), selectionStyleKeyMax)
+		v, ok := in[k].(string)
+		if !ok || strings.TrimSpace(v) == "" {
+			continue
+		}
+		out[k] = truncateBytes(strings.TrimSpace(v), selectionStyleKeyMax)
 	}
 	return out
 }
@@ -1497,7 +1527,13 @@ func (m *manager) markSelectionSent(sid, via string, ids []string) {
 	items := make([]map[string]string, 0, len(ids))
 	for _, r := range m.selections.Refs(sid) {
 		if want[r.RefID] {
-			items = append(items, map[string]string{"ref_id": r.RefID, "key": r.DedupKey()})
+			item := map[string]string{"ref_id": r.RefID, "key": r.DedupKey()}
+			// 前端上报时带了自己的去重键（§6.7）：`\x00` 分隔的 DedupKey 前端拼不出来，
+			// 回 consumed 时按前端的键才能精确删 chip。缺失/空串才退回 DedupKey。
+			if k := selectionPayloadKey(r.Payload); k != "" {
+				item["key"] = k
+			}
+			items = append(items, item)
 		}
 	}
 	m.selections.MarkSent(sid, ids)

@@ -270,6 +270,77 @@
     return { html: t, truncated: false };
   }
 
+  // —— 外发 HTML 的隐私处理（§18.4.3）——
+  //
+  // 两条不能含糊的边界：
+  //  1. 页面里的 `<script>` / `<style>` 子树不进 payload：用户选中的是一个卡片，
+  //     没有理由把整段脚本（可能含 token）发到模型上下文里；
+  //  2. 表单的**当前值**不外发。DOM 序列化只带 attribute，但框架常把值写成 attribute，
+  //     密码框的值尤其不能出去 —— 密码框统一换成 `•••` 并标记 `redacted`。
+  // 必须在 clone 上做：改页面元素的属性会污染用户页面（本文件的第一条纪律）。
+  function scrubChildClone(el) {
+    var clone;
+    try {
+      clone = el.cloneNode(true);
+    } catch (e) {
+      return null; // 老引擎/异常：调用方退回 plain outerHTML（至少不崩）
+    }
+    var junk = clone.querySelectorAll ? clone.querySelectorAll('script, style, noscript, link[rel="stylesheet"]') : [];
+    for (var i = junk.length - 1; i >= 0; i--) {
+      if (junk[i].parentNode) junk[i].parentNode.removeChild(junk[i]);
+    }
+    var fields = clone.querySelectorAll ? clone.querySelectorAll('input, textarea, select, option') : [];
+    for (var j = 0; j < fields.length; j++) {
+      var f = fields[j];
+      var tag = String(f.tagName || '').toUpperCase();
+      if (tag === 'INPUT') {
+        var type = String(f.getAttribute('type') || '').toLowerCase();
+        if (type === 'password') {
+          f.setAttribute('value', '•••');
+        } else {
+          f.removeAttribute('value');
+        }
+        f.removeAttribute('checked');
+      } else {
+        f.removeAttribute('value');
+        f.removeAttribute('checked');
+        f.removeAttribute('selected');
+        if (tag === 'TEXTAREA') f.textContent = '';
+      }
+    }
+    try {
+      return clone.outerHTML;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // isPasswordField 判"这条引用碰的是密码框"：元素自身是密码框，或它内部含密码框。
+  // 后者不能漏 —— 用户选中的常常是整张登录卡片。
+  function isPasswordField(el) {
+    if (!el || !el.tagName) {
+      return false;
+    }
+    var tag = String(el.tagName).toUpperCase();
+    if (tag === 'INPUT' && String(el.getAttribute('type') || '').toLowerCase() === 'password') {
+      return true;
+    }
+    return !!(el.querySelector && el.querySelector('input[type=password]'));
+  }
+
+  // sanitizeHTML 生成**可外发**的快照：先 scrub 再按 MAX_OUTER_HTML 截。
+  function sanitizeHTML(el) {
+    var raw = scrubChildClone(el);
+    if (raw == null) {
+      try {
+        raw = String(el.outerHTML || '');
+      } catch (e) {
+        raw = '';
+      }
+    }
+    return clipHTML(raw);
+  }
+
   // ————————————————————— 语义提升（§14.2，不改变原始命中点） —————————————————————
   //
   // 用户点的是 `<span>` 里的文字，想引用的通常是它所在的那张卡片。规则：
@@ -391,9 +462,15 @@
   }
 
   function elementRef(el, leaf) {
+    var pwd = isPasswordField(el);
     var text = clipText(el.textContent);
-    var html = clipHTML(el.outerHTML);
-    return {
+    // 密码框内的文字**一概不发**：用户可能把密码打在了非 password 的输入里，
+    // 也可能是"显示密码"切换后的明文；这条引用只用来定位元素，正文没有价值。
+    if (pwd) {
+      text = { text: '', truncated: false };
+    }
+    var html = sanitizeHTML(el);
+    var ref = {
       kind: 'element',
       // page 是"这份引用属于哪一页"（§6.1 / I7）。多页产物里选择器每页都会重复，
       // 少了它，去重键会把两页上的同一个位置收敛成一条 chip。
@@ -417,6 +494,12 @@
       viewport: viewportOf(),
       theme: themeOf()
     };
+    // 打标而不是静默清空：模型/前端知道"这里的值被刻意抹掉了"，
+    // 才不会把 `•••` 当成用户真的填了三个点。（ES5 写法：本文件要能在老引擎里跑。）
+    if (pwd) {
+      ref.redacted = 'password';
+    }
+    return ref;
   }
 
   // ————————————————————————— 设计模式（§17.12） —————————————————————————
@@ -528,24 +611,51 @@
     }
   }
 
-  function setDesign(on) {
-    state.design = !!on;
-    if (state.design) {
-      setEnabled(true); // 设计模式隐含"引用模式打开"：手势、高亮、上报都复用引用模式
-      showPill();
-      return;
-    }
+  // —— 开关的**唯一出口**（宿主消息与 `__HAI_INSPECTOR__` 句柄共用）——
+  //
+  // 为什么句柄也必须发事件：前端 store 的 `enabled` **只认** `inspector_enabled`
+  // （§5.1 不变式 1：发过命令不算启用）。句柄若只改 state，按钮会在超时后被误判成
+  // blocked，而页面其实早就进设计模式了 —— 状态与事件不能有第二条路径。
+  //
+  // 每条路径**各发一次**（setDesign(true) 内部走 enableRef 但不再重复发）：
+  // 同一件事发两遍会让前端的 busy 指示多闪一下，也让 consumed 类事件难对齐。
+
+  function enableRef() {
+    setEnabled(true);
+    send('inspector_enabled', basePayload());
+  }
+
+  function disableRef() {
+    // 关引用模式 = 设计模式也一起关：design 是 enabled 的超集，留着 design=true
+    // 会出现"点选不生效但胶囊还在"的半开状态。
+    state.design = false;
     hidePill();
     // 设计模式关掉 = 回到"能点的预览"（§5.5）。手势拦截必须一起撤掉，否则用户
     // 以为退出了设计模式，点链接却仍然不跳转（setEnabled 自己会清高亮）。
     setEnabled(false);
+    send('design_disabled', basePayload());
+    send('inspector_disabled', basePayload());
+  }
+
+  function setDesign(on) {
+    if (!on) {
+      disableRef();
+      return;
+    }
+    state.design = true; // 设计模式隐含"引用模式打开"：手势、高亮、上报都复用引用模式
+    enableRef();
+    showPill();
   }
 
   // selectBySelector 给宿主/前端一个"按选择器点亮"的入口（截图核验、测试、重放）。
   //
   // 命中后走与单击同一条上报路径（reportSelection），不另造消息：否则去重键、
   // 节流、8 个上限会各有一套行为。
-  function selectBySelector(sel) {
+  //
+  // silent=true：只改页面上的选中态（rebase 用）。发布/重载后前端会把 chip 按选择器
+  // 重新点亮，那**不是**一次新的用户选择 —— 再 reportSelection 一次等于把前端刚恢复
+  // 的 chip 全量覆盖掉（用户看到自己的选区被"重新选中"成一条）。
+  function selectBySelector(sel, silent) {
     var el = null;
     try {
       el = document.querySelector(String(sel || ''));
@@ -559,6 +669,9 @@
     state.selectedKind = 'element';
     drawSelection();
     showPill();
+    if (silent) {
+      return true;
+    }
     reportSelection('element', [elementRef(el, el)], { count: 1, bySelector: String(sel) });
     return true;
   }
@@ -1104,21 +1217,17 @@
     }
     switch (d.type) {
       case 'inspector_enable':
-        setEnabled(true);
-        send('inspector_enabled', basePayload());
+        enableRef();
         break;
       case 'inspector_disable':
-        setEnabled(false);
-        send('inspector_disabled', basePayload());
+        disableRef();
         break;
       case 'design_enable':
         // 设计模式隐含"引用模式打开"：宿主只需要发一条 design_enable。
         setDesign(true);
-        send('inspector_enabled', basePayload());
         break;
       case 'design_disable':
         setDesign(false);
-        send('inspector_disabled', basePayload());
         break;
       case 'highlight':
         drawSelection();
@@ -1134,10 +1243,10 @@
   // 给宿主/前端一个直接可用的句柄（省一次 postMessage 往返，也方便本地调试）。
   window.__HAI_INSPECTOR__ = {
     enable: function () {
-      setEnabled(true);
+      enableRef();
     },
     disable: function () {
-      setEnabled(false);
+      disableRef();
     },
     isEnabled: function () {
       return state.enabled;

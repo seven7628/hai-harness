@@ -284,8 +284,10 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
     //（把视图交给上一次的 bounds，绝不拿假的 80×80 去缩视图 —— 见 embedRectOf）。
     if (uiModalOpen || menuOpen || domOverlayOpen || !hasPages || !rect) void bridge?.embedHide()
     else void bridge?.embedShow({ rect })
+    // toolbarHidden 必须进依赖（§17.11）：折叠/展开标签栏会改变 `.browser-shot` 的
+    // 上边界，而原生视图的 rect 是**外部**状态 —— 不重算就会盖住工具条或留一条空白。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nativeViewMode, hasPages, uiModalOpen, menuOpen, domOverlayOpen])
+  }, [nativeViewMode, hasPages, uiModalOpen, menuOpen, domOverlayOpen, toolbarHidden])
 
   // 预览 vs 真网页：预览（file:// / data:）用精简工具条（见下），真网页保留完整导航。
   const isPreviewUrl = /^(file|data):/.test(nav?.url ?? '')
@@ -308,7 +310,13 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   // —— D0 设计模式（§17.11）：产物标签用**自己的**工具条（类型 / 版本 / 设计 / 刷新 / 导出）
   //    取代地址栏。判据只有 srcPath 身份（lib/artifactTab）：普通网页永远走原来的导航条。 ——
   const isArtifact = !!artifactIdOfSrc(tab.srcPath)
-  const design = useAppStore((s) => (tab.srcPath ? s.artifactDesign[tab.srcPath] : undefined))
+  const designState = useAppStore((s) => (tab.srcPath ? s.artifactDesign[tab.srcPath] : undefined))
+  // 会话分域（§6.8）：设计态属于 (srcPath, sid)。别的会话在同一 srcPath 上留下的
+  // "已开启"绝不能在这个标签里显示 —— 两块视图是不同标签，状态也各算各的。
+  const design = designState && designState.sid === activeSessionId ? designState : undefined
+  // 按下态 = "想要"或"已确认"：等 inspector_enabled 的那 500ms 里按钮必须已经看起来是按下的，
+  // 否则用户会重复点（第二次点击被当成"退出"）。
+  const designOn = !!design && (design.wanted || design.enabled)
   const toggleDesign = useAppStore((s) => s.toggleArtifactDesign)
   const viewMeta = useAppStore((s) => (tab.srcPath ? s.artifactViewMeta[tab.srcPath] : undefined))
   const exportArtifact = useAppStore((s) => s.exportArtifact)
@@ -415,12 +423,12 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
               <span className="at-ver doc-chip-size mono" title={t('artifacts.page.versionN').replace('{n}', String(versionLabel))}>
                 v{versionLabel}
               </span>
-              {/* 按下态要**看得出**：本轮不改 CSS，所以用主题变量内联（深/浅色都跟得上）。 */}
+              {/* 按下态由 `.at-design.on` 给（index.css）：wanted 与 enabled 都算按下，
+                  颜色/边框跟着主题变量走，深色浅色都不用手工对。 */}
               <button
-                className={`bt-nav at-design${design?.enabled ? ' on' : ''}`}
-                style={{ width: 'auto', padding: '0 8px', ...(design?.enabled ? { background: 'var(--surface-2)', color: 'var(--accent)' } : {}) }}
-                aria-pressed={!!design?.enabled}
-                aria-label={design?.enabled ? t('artifacts.design.on') : t('artifacts.design.toggle')}
+                className={`bt-nav at-design${designOn ? ' on' : ''}`}
+                aria-pressed={designOn}
+                aria-label={designOn ? t('artifacts.design.on') : t('artifacts.design.toggle')}
                 disabled={!design || design.capability.mode === 'none' || design.busy}
                 title={designTitle}
                 onClick={() => {

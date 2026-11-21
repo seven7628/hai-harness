@@ -347,6 +347,42 @@ func (s *SelectionStore) TakeSent(sid string) []SelectionRef {
 	return taken
 }
 
+// DropUnsent 删掉该会话**尚未发送**的引用，返回被删的那批（§6.10.1 空 replace）。
+//
+// 与 ClearSession 的区别就是"留不留 Sent"：空 replace 表示"用户把 chip 全删了"，
+// 但**已经注入过**的引用仍在这次 run 的上下文里 —— 它们的 pin 必须留到 AgentEnd
+// （TakeSent）才能释放。ClearSession 会把它们一起删掉，于是 TakeSent 永远取不到，
+// 那些版本就被 pin 到进程结束（§5.6 保留策略失效）。
+//
+// 调用方负责对被删的 unsent 做 unpin：这里只动引用表，不碰 pin/守卫。
+func (s *SelectionStore) DropUnsent(sid string) []SelectionRef {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list := s.bySession[sid]
+	if len(list) == 0 {
+		return nil
+	}
+	dropped := make([]SelectionRef, 0, len(list))
+	kept := make([]SelectionRef, 0, len(list))
+	for _, r := range list {
+		if r.Sent {
+			kept = append(kept, r)
+		} else {
+			dropped = append(dropped, r)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.bySession, sid)
+	} else {
+		s.bySession[sid] = kept
+	}
+	if len(dropped) == 0 {
+		return nil
+	}
+	sortByCreatedAt(dropped)
+	return dropped
+}
+
 // ClearSession 删会话时无条件清空该会话的引用表（§12.2 M11 第 3 处清理点）。
 func (s *SelectionStore) ClearSession(sid string) {
 	s.mu.Lock()
