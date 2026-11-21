@@ -1,0 +1,308 @@
+#!/usr/bin/env electron
+// artifact_design_e2e.cjs —— 产物「设计模式」的 Electron 原生 e2e（**不用 Playwright**）。
+//
+// 为什么不用 Playwright：这条链路的最后一公里是**真鼠标**。Electron 自己在主进程里就有
+// `webContents.sendInputEvent`，事件从 Chromium 的输入管线进入页面（与用户点击同一条路），
+// 不需要外部驱动库；而 Playwright 的 `_electron` 只能替我们启动应用，最后仍要回到
+// `evaluate` 派发 DOM 事件，反而更远。
+//
+// 覆盖（全部真件：真 Electron / 真 preload / 真 Go 桥 / 真 WebContentsView）：
+//   1. 临时 HOME + 临时工作区，种一个已发布的 HTML 产物（e2e/native/seed）；
+//   2. 启动真应用，注入 localStorage 后重启渲染层 → 真项目树 / 真会话；
+//   3. 点「产物」→ 点卡片 → 真 WebContentsView 打开预览；
+//   4. 真鼠标点「设计」→ 等 inspector_enabled；
+//   5. 在预览视图里真鼠标点 <h1> → 宿主 Composer 出现 artifact chip；
+//   6. 跑 Go 侧 `TestSelectionInjectionCarriesSource`，断言发送正文里的
+//      `<selection … data_src="…">`（注入是桥的唯一写点，浏览器侧看不到）。
+//
+// 用法：cd desktop/app && npm run e2e:artifact-design:native
+// 退出码：0 通过 / 1 断言失败 / 2 前置不满足（缺 dist / 桥起不来 / 种子失败）。
+const { app, webContents } = require('electron')
+const { execFileSync, spawnSync } = require('node:child_process')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+
+const APP = path.resolve(__dirname, '..', '..')
+const REPO = path.resolve(APP, '..', '..')
+const ORIG_HOME = process.env.HOME || os.homedir()
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+// 应用自己要把 HOME 指到临时数据根（bridge 读写 <HOME>/.go-code）；但 `go` 不该跟着丢
+// 模块缓存 —— 否则 e2e 会在离线/弱网机器上卡在 `go: downloading ...`。Go 命令固定用
+// 调用者的真实 HOME。
+const goEnv = { ...process.env, HOME: ORIG_HOME }
+
+class Precondition extends Error {}
+const fails = []
+function check(label, cond, detail = '') {
+  if (cond) console.log(`  ✅ ${label}`)
+  else {
+    fails.push(label)
+    console.log(`  ❌ ${label}${detail ? ` —— ${detail}` : ''}`)
+  }
+}
+
+function makeTemp(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+}
+
+async function waitFor(fn, { timeout = 30000, label = '条件', interval = 150 } = {}) {
+  const end = Date.now() + timeout
+  let last
+  while (Date.now() < end) {
+    try {
+      const v = await fn()
+      if (v) return v
+      last = v
+    } catch (e) {
+      last = e
+    }
+    await sleep(interval)
+  }
+  throw new Error(`等待超时：${label}${last instanceof Error ? `（${last.message}）` : ''}`)
+}
+
+function seedArtifact(ws) {
+  try {
+    const out = execFileSync('go', ['run', './desktop/app/e2e/native/seed', ws], {
+      cwd: REPO,
+      encoding: 'utf8',
+      env: goEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
+    const parsed = JSON.parse(line)
+    if (!parsed.id || !parsed.version) throw new Error(`种子没有回 id/version：${line}`)
+    return parsed
+  } catch (e) {
+    throw new Precondition(`种产物失败：${e.message}`)
+  }
+}
+
+// 主进程里没有 Playwright 的 page.evaluate；这就是它的替代：直接问 webContents。
+function evalIn(wc, expr) {
+  return wc.executeJavaScript(`(async () => { ${expr} })()`, true)
+}
+
+async function waitForWindow() {
+  return await waitFor(() => require('electron').BrowserWindow.getAllWindows()[0] || null, {
+    label: '主窗口',
+    timeout: 30000,
+  })
+}
+
+async function waitForLoad(win) {
+  await waitFor(() => !win.webContents.isLoading(), { label: '主窗口首帧', timeout: 30000 })
+}
+
+function hostDom(win) {
+  return (expr) => evalIn(win.webContents, expr)
+}
+
+async function run(win) {
+  console.log('\n[1/6] 种产物 + 启动真应用')
+  // 种子必须在打开产物管理页之前落盘；与窗口创建并行，省几秒。
+  const seeded = seedArtifact(ws)
+  console.log(`  · 工作区 ${ws}`)
+  console.log(`  · 产物 ${seeded.id} v${seeded.version}`)
+  await waitForLoad(win)
+  win.show()
+  win.focus()
+
+  console.log('\n[2/6] 注入项目树并重启渲染层')
+  const projects = JSON.stringify({ paths: [ws], active: ws })
+  await hostDom(win)(`localStorage.setItem('go-code.projects', ${JSON.stringify(projects)}); return true`)
+  await win.webContents.reload()
+  const shell = await waitFor(() => hostDom(win)(`return !!document.querySelector('.new-session-btn')`), {
+    label: '应用壳（.new-session-btn）',
+  })
+  check('应用进入工作区（不是 BootScreen）', shell === true)
+
+  console.log('\n[3/6] 新建会话 → 打开产物管理页 → 点卡片')
+  const clickedNew = await hostDom(win)(`
+    const b = document.querySelector('.new-session-btn')
+    if (!b) return false
+    b.click(); return true
+  `)
+  check('点「新建会话」', clickedNew === true)
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('.session-item.active')`), {
+    label: '活跃会话',
+    timeout: 40000,
+  })
+
+  const openedArtifacts = await hostDom(win)(`
+    const b = [...document.querySelectorAll('button')].find((x) => /产物|Artifacts/.test(x.getAttribute('aria-label') || ''))
+    if (!b) return false
+    b.click(); return true
+  `)
+  check('点左栏「产物」', openedArtifacts === true)
+  await waitFor(() => hostDom(win)(`return document.querySelectorAll('.art-card[data-artifact-id]').length > 0`), {
+    label: '产物卡片',
+    timeout: 30000,
+  })
+  const cardInfo = await hostDom(win)(`
+    const c = document.querySelector('.art-card[data-artifact-id]')
+    const id = c.getAttribute('data-artifact-id')
+    c.click()
+    return { id }
+  `)
+  check('点产物卡片', cardInfo.id === seeded.id, `期望 ${seeded.id}，实际 ${cardInfo.id}`)
+
+  console.log('\n[4/6] 真鼠标点「设计」')
+  await waitFor(() => hostDom(win)(`
+    const b = document.querySelector('.at-design')
+    return !!b && !b.disabled
+  `), { label: '设计按钮可用', timeout: 30000 })
+  const btn = await hostDom(win)(`
+    const b = document.querySelector('.at-design')
+    const r = b.getBoundingClientRect()
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, title: b.title, pressed: b.getAttribute('aria-pressed') }
+  `)
+  console.log(`  · 设计按钮 @ (${Math.round(btn.x)}, ${Math.round(btn.y)}) title=${JSON.stringify(btn.title)}`)
+  win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round(btn.x), y: Math.round(btn.y) })
+  win.webContents.sendInputEvent({ type: 'mouseDown', x: Math.round(btn.x), y: Math.round(btn.y), button: 'left', clickCount: 1 })
+  win.webContents.sendInputEvent({ type: 'mouseUp', x: Math.round(btn.x), y: Math.round(btn.y), button: 'left', clickCount: 1 })
+  await waitFor(() => hostDom(win)(`
+    const b = document.querySelector('.at-design')
+    return !!b && b.getAttribute('aria-pressed') === 'true' && !b.disabled
+  `), { label: '设计模式开启（aria-pressed=true）', timeout: 10000 })
+  // 500ms 是 store 的 ACK 兜底：过了还没开成会自己退回 blocked。
+  await sleep(700)
+  const designOn = await hostDom(win)(`
+    const b = document.querySelector('.at-design')
+    return !!b && b.getAttribute('aria-pressed') === 'true'
+  `)
+  check('设计模式保持开启（没有被 ACK 超时打回 blocked）', designOn === true)
+
+  console.log('\n[5/6] 在预览视图里真鼠标点 <h1>')
+  const pwc = await waitFor(() => {
+    const list = webContents.getAllWebContents().filter((w) => !w.isDestroyed())
+    const hit = list.find((w) => /^http:\/\/127\.0\.0\.1:/.test(w.getURL()))
+    return hit || null
+  }, { label: '预览 WebContentsView', timeout: 30000 })
+  console.log(`  · 预览 ${pwc.getURL()}（type=${pwc.getType()}）`)
+  // 诊断：预览视图在宿主窗口里的矩形（sendInputEvent 用视图局部坐标；这里同时打印供核对）。
+  try {
+    const { findEntryBySrcPath } = require(path.join(APP, 'dist-electron', 'embed.js'))
+    const entry = findEntryBySrcPath(`artifact:${seeded.id}@v${seeded.version}`)
+    console.log(`  · embed entry=${entry ? entry.id : 'null'} bounds=${entry ? JSON.stringify(entry.view.getBounds()) : '-'}`)
+  } catch (e) { console.log(`  · embed 诊断失败：${e.message}`) }
+  const inspectorState = await evalIn(pwc, `
+    return {
+      has: !!window.__HAI_INSPECTOR__,
+      enabled: window.__HAI_INSPECTOR__?.isEnabled?.() ?? null,
+      design: window.__HAI_INSPECTOR__?.isDesign?.() ?? null,
+    }
+  `)
+  console.log(`  · inspector ${JSON.stringify(inspectorState)}`)
+  check('Inspector 已注入且处于 design（按钮按下 ≠ 页面真的接管）',
+    inspectorState.has === true && inspectorState.enabled === true && inspectorState.design === true,
+    JSON.stringify(inspectorState))
+  await evalIn(pwc, `
+    window.__e2eEvents = []
+    for (const t of ['pointerdown', 'mousedown', 'mouseup', 'click']) {
+      document.addEventListener(t, (e) => {
+        window.__e2eEvents.push({ t, x: e.clientX, y: e.clientY, target: e.target && e.target.tagName })
+      }, true)
+    }
+    return true
+  `)
+  const target = await waitFor(async () => {
+    const r = await evalIn(pwc, `
+      const h = document.querySelector('h1')
+      if (!h) return null
+      const b = h.getBoundingClientRect()
+      return { x: b.left + b.width / 2, y: b.top + b.height / 2, text: h.textContent.trim() }
+    `)
+    return r
+  }, { label: '预览页 <h1>', timeout: 30000 })
+  const zoom = pwc.getZoomFactor()
+  const px = Math.round(target.x * zoom)
+  const py = Math.round(target.y * zoom)
+  console.log(`  · <h1> "${target.text}" @ (${px}, ${py}) zoom=${zoom}`)
+  pwc.focus()
+  pwc.sendInputEvent({ type: 'mouseMove', x: px, y: py })
+  await sleep(80)
+  pwc.sendInputEvent({ type: 'mouseDown', x: px, y: py, button: 'left', clickCount: 1 })
+  pwc.sendInputEvent({ type: 'mouseUp', x: px, y: py, button: 'left', clickCount: 1 })
+  await sleep(500)
+  const events = await evalIn(pwc, `return window.__e2eEvents`)
+  console.log(`  · 预览收到的事件 ${JSON.stringify(events)}`)
+  check('真鼠标事件到达 <h1>（不是 DOM .click()）',
+    events.some((e) => e.t === 'mousedown' && e.target === 'H1'),
+    JSON.stringify(events))
+  const hit = await evalIn(pwc, `return { enabled: window.__HAI_INSPECTOR__?.isEnabled?.(), design: window.__HAI_INSPECTOR__?.isDesign?.(), at: document.elementFromPoint(${px}, ${py})?.tagName }`)
+  console.log(`  · inspector 点击后 ${JSON.stringify(hit)}`)
+  check('点击落点就是 h1', hit.at === 'H1', JSON.stringify(hit))
+
+  const chip = await waitFor(async () => {
+    const c = await hostDom(win)(`
+      const el = document.querySelector('[data-artifact-chip]')
+      if (!el) return null
+      return {
+        artifactId: el.getAttribute('data-artifact-chip'),
+        label: el.querySelector('.doc-chip-name')?.textContent ?? '',
+        title: el.getAttribute('title') || '',
+        gone: el.getAttribute('data-gone') === '1',
+      }
+    `)
+    return c
+  }, { label: 'Composer 选区 chip', timeout: 15000 })
+  console.log(`  · chip ${JSON.stringify(chip)}`)
+  check('chip 属于刚打开的产物', chip.artifactId === seeded.id, `期望 ${seeded.id}，实际 ${chip.artifactId}`)
+  check('chip 带源码定位（文件:行）', /index\.html:\d+/.test(chip.title), chip.title)
+  check('chip 不是“已失效”红标', chip.gone === false, JSON.stringify(chip))
+
+  console.log('\n[6/6] 发送正文里的 <selection data_src>（Go 侧唯一注入点）')
+  const go = spawnSync('go', [
+    'test', './desktop/bridge',
+    '-run', 'TestSelectionInjectionCarriesSource',
+    '-count=1',
+  ], { cwd: REPO, env: goEnv, stdio: 'inherit' })
+  check('TestSelectionInjectionCarriesSource 通过', go.status === 0, `exit=${go.status}`)
+
+  console.log(`\n${fails.length ? '❌' : '✅'} 产物设计模式 e2e：${fails.length ? `${fails.length} 项失败` : '全部通过'}`)
+  if (fails.length) console.log(fails.map((f) => `  · ${f}`).join('\n'))
+  return fails.length ? 1 : 0
+}
+
+// —— 主进程入口：临时 HOME 必须在 require main 之前设好 ——
+// main 模块求值时就决定 cfgDir / userData（HAI_DATA_DIR 多实例模式），晚一步就会
+// 写到用户真实的 ~/.go-code 里。
+const dataDir = makeTemp('hai-design-e2e-data-')
+const ws = makeTemp('hai-design-e2e-ws-')
+process.env.HOME = dataDir
+process.env.HAI_DATA_DIR = dataDir
+process.env.HAI_E2E = '1'
+const winPromise = waitForWindow()
+require(path.join(APP, 'dist-electron', 'main.js'))
+let mainWin = null
+winPromise.then((w) => { mainWin = w })
+
+// 只在这一条脚本里接管主进程：main.js 已经注册了 whenReady，本脚本的 then 排在它后面。
+app.whenReady().then(async () => {
+  let code = 1
+  try {
+    code = await run(await winPromise)
+  } catch (e) {
+    console.error(`\n❌ e2e 中断：${e && e.stack ? e.stack : e}`)
+    if (mainWin && !mainWin.isDestroyed()) {
+      try {
+        const dump = await mainWin.webContents.executeJavaScript(`({
+          text: document.body.innerText.slice(0, 1800),
+          sessions: [...document.querySelectorAll('.session-item')].map((x) => x.className + ':' + (x.textContent || '').trim().slice(0, 40)),
+          toasts: [...document.querySelectorAll('.toast, [class*=toast]')].map((x) => (x.textContent || '').trim()).slice(0, 6),
+          bridge: document.querySelector('[class*=bridge]')?.textContent || '',
+        })`, true)
+        console.error('\n[debug] ' + JSON.stringify(dump, null, 2))
+      } catch (de) { console.error('[debug] dump failed: ' + de.message) }
+    }
+    code = e instanceof Precondition ? 2 : 1
+  }
+  // before-quit 里可能有脏文档确认框；e2e 明确结束，直接退出。
+  // app.exit 之外再兜一层 process.exit：桥/原生视图偶发把事件循环挂住时，不能让 CI 永久等。
+  setTimeout(() => {
+    app.exit(code)
+    setTimeout(() => process.exit(code), 800)
+  }, 200)
+})

@@ -724,7 +724,7 @@ sequenceDiagram
 | Go 单测 | 能力矩阵 7 类；payload allowlist 保留新字段；`StripInjectedAttrs` 只去 data-src；`<selection>` 含 data_src/source；4KB 裁剪不丢身份字段；`DedupKey` 多页不撞；consumed 只在 MarkSent 后发 |
 | Go e2e | 模拟 POST（带 data_src/page/versionId）→ 事件 → chip payload → 引用表 → `ask` → 注入块包含 `<source>` 与 `data_src` |
 | 渲染层 | chip 解析保留字段；sid 过滤；consumed 移除；快捷动作只填不发送；置灰逻辑 |
-| Playwright | harness 打开预览 → 点「设计」→ 点 h1 → 断言 chip → 发送 → 断言请求含 `<selection data_src>`；改稿后断言 v+1 与 chip 升版 |
+| Electron 原生 e2e | `npm run e2e:artifact-design:native`：真应用打开预览 → 真鼠标点「设计」→ 真鼠标点 h1 → 断言 chip 带 `文件:行`；Go 侧 `TestSelectionInjectionCarriesSource` 断言 `<selection data_src>` |
 | 视觉 | 选中高亮不改变布局（截图 diff 只允许描边像素）；深色主题；1440/768 两档 |
 
 ---
@@ -769,7 +769,7 @@ sequenceDiagram
 | 阶段 | 内容 | 人日 | 交付判据 |
 |---|---|---|---|
 | **D0 打通** | B1–B6、B9、B10；Electron evaluate；工具栏设计开关；chip 字段链路；`<source>` 富化；consumed | **3–4** | HTML 产物能「点选 → chip → 发送 → 模型拿到 data_src + 源码行 → artifact_edit 成功」 |
-| **D1 精度** | B7/B8；`preview_screenshot`；chip 重定位与恢复高亮；SVG 壳；`inspector_ready` 降级；Playwright e2e | **4–6** | 改稿后 chip 自动升版或红标；截图回灌模型；SVG 可选元素 |
+| **D1 精度** | B7/B8；`preview_screenshot`；chip 重定位与恢复高亮；SVG 壳；`inspector_ready` 降级；Electron 原生 e2e | **4–6** | 改稿后 chip 自动升版或红标；截图回灌模型；SVG 可选元素 |
 | **D2 直接操作** | 结构化 op（setText/setStyle/class）、属性面板、撤销（revert 命令）、CDP matched styles、tokens lint | **8–12** | 用户不打字也能改颜色/字号；撤销一步到位 |
 | **D3 Design type** | §17 画板、stamping、变体对比、设计系统 | **10–14** | 多画板 + tokens 约束闭环 |
 
@@ -2560,17 +2560,27 @@ func TestStripInjectedAttrsOnlyRemovesDataSrc(t *testing.T) {
 }
 ```
 
-Playwright（D1）：
+Electron 原生 e2e（D1，**不用 Playwright**）：
 
-```ts
-test('design mode: pick h1 → chip → selection block', async ({ page }) => {
-  await page.getByRole('button', { name: '设计' }).click()
-  await page.frameLocator('iframe[data-artifact-view]').locator('h1').click()
-  await expect(page.locator('[data-artifact-chip]')).toContainText('h1')
-  await page.getByPlaceholder(/描述/).fill('标题改短')
-  await page.keyboard.press('Enter')
-  // bridge 侧断言：<selection ... data_src="artifacts/landing/index.html:14:6">...
-})
+```js
+// e2e/native/artifact_design_e2e.cjs —— 主进程就是测试进程，直接拿 webContents。
+const btn = await evalIn(win.webContents, `(() => {
+  const b = document.querySelector('.at-design')
+  const r = b.getBoundingClientRect()
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+})()`)
+win.webContents.sendInputEvent({ type: 'mouseDown', x: btn.x, y: btn.y, button: 'left', clickCount: 1 })
+win.webContents.sendInputEvent({ type: 'mouseUp', x: btn.x, y: btn.y, button: 'left', clickCount: 1 })
+
+const view = webContents.getAllWebContents().find((w) => /^http:\/\/127\.0\.0\.1:/.test(w.getURL()))
+const h1 = await evalIn(view, `(() => {
+  const r = document.querySelector('h1').getBoundingClientRect()
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+})()`)
+view.focus()
+view.sendInputEvent({ type: 'mouseDown', x: h1.x, y: h1.y, button: 'left', clickCount: 1 })
+view.sendInputEvent({ type: 'mouseUp', x: h1.x, y: h1.y, button: 'left', clickCount: 1 })
+// 断言：宿主 [data-artifact-chip] 出现，title 带 `artifacts/…/index.html:15`
 ```
 
 ---
@@ -2738,12 +2748,13 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
 | P1 | 设计态只按 srcPath，跨会话串台 | `(srcPath,sid)` 分域；evaluate/capture 带 sid 找视图 |
 | P1 | rebase 用非 silent 上报，覆盖 chip | `selectBySelector(sel,true)` |
 | P1 | toolbar 折叠后原生视图不重算；无样式 | `toolbarHidden` 进 deps；补 `.artifact-*` 最小 CSS；aria-label 修正 |
+| **P0（D1 e2e 发现）** | `syncWebTabs` 丢掉 target 的 `srcPath` → 产物标签被当普通网页，设计按钮根本不渲染 | 同步时把 `srcPath` 落到标签；同值不产生新对象（no-churn）；`test-right-panel-tabs` L16–L18 锁定 |
 
 ### 19.3 验证矩阵（D0 完成判据）
 
 | 判据 | 证据 |
 |---|---|
-| HTML 产物可选元素并生成 chip | `test:artifact-design` 20 项；前端 `artifactSelection` 26 项 |
+| HTML 产物可选元素并生成 chip | `test:artifact-design` 20 项；前端 `artifactSelection` 26 项；**Electron 原生 e2e 真鼠标点 h1 → chip** |
 | chip 字段完整到 bridge | `test-artifact-selection` 断言 `page/dataSrc/versionId/styles/rect/viewport/theme` |
 | 注入块含源码定位且剥离注入属性 | `TestSelectionInjectionCarriesSource` |
 | 编辑走 `artifact_edit(base_version)` | 既有 `artifact_edit` 测试；E 未改写入路径 |
@@ -2753,11 +2764,30 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
 
 ### 19.4 未闭环（D1 输入）
 
-- **Playwright 浏览器侧选区 e2e 未完成**：缺 Electron `WebContentsView` + 预览宿主的测试 harness；现有 Playwright 只跑浏览器页面。不得写成已通过。
+- ~~Playwright 浏览器侧选区 e2e 未完成~~：已改为 **Electron 原生 e2e**（`e2e/native/artifact_design_e2e.cjs`），2026-11-21 真机通过；不再引入 Playwright。
 - **真机截图**：`artifact:capture` 的 `capturePage` 未在桌面端实跑（元素 rect/缩放/空图）。
 - **SVG HTML 壳**：D1 才有元素级选择；D0 `none`。
 - **full_page 截图、面包屑/↑↓ 父级导航、多选恢复高亮**：D1。
 - **Design type/画布（§17）**：D3，不在 D0。
+
+### 19.5 D1 首个闭环：Electron 原生选区 e2e（2026-11-21）
+
+**结论：D0 的浏览器侧最后一公里已真机跑通，且发现并修掉一个 D0 评审漏掉的 P0。**
+
+- 脚本：`desktop/app/e2e/native/artifact_design_e2e.cjs`，命令 `npm run e2e:artifact-design:native`。
+- 为什么不用 Playwright：Electron 主进程自带 `webContents.sendInputEvent`，事件从 Chromium
+  输入管线进入页面，与用户点击同一条路；Playwright 的 `_electron` 最后仍要 `evaluate`
+  派发 DOM 事件，反而更远。仓库里既有的 `e2e/*.mjs` 是 Playwright，**这条不沿用**。
+- 覆盖：临时 HOME + 临时工作区种一个已发布 HTML 产物 → 真应用 → 新建会话 → 产物页
+  点卡片 → 真鼠标点「设计」→ 等 `inspector_enabled` → 在 `WebContentsView` 里真鼠标点
+  `<h1>` → 断言宿主 chip 的 `artifactId` 与 `title`（`artifacts/e2e/index.html:15`）→
+  跑 Go 侧 `TestSelectionInjectionCarriesSource` 断言发送正文的 `<selection data_src>`。
+- 证据：`✅ 产物设计模式 e2e：全部通过`（2026-11-21，本机 Electron 33）。
+- 同轮修掉的 P0：`syncWebTabs` 只按视图池 key 建标签，丢了 target 的 `srcPath`；产物标签
+  因此退化成普通网页（设计按钮不渲染、`artifactDesign` 找不到落点）。修法见 §19.2 末行，
+  回归见 `scripts/test-right-panel-tabs.mjs` L16–L18。
+
+D1 仍未闭环：真机 `capturePage` 截图、SVG HTML 壳、`full_page`、面包屑/↑↓ 父级导航。
 
 ---
 

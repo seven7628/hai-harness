@@ -3834,10 +3834,11 @@ W2-8「Design Mode」按 `docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md` 落地的第
 4. 能力矩阵：SVG/PDF/图片/React/Markdown 在 D0 一律 `none`（Inspector 进不去，或预览未渲染）；`reference` 只留给 HTML `partial`（>2MB/frameset）。SVG 的 HTML 壳在 D1。
 5. 选区 `replace` 与空 `replace` 都**只删未发送**引用（`DropUnsent`），`Sent` 留到 AgentEnd 的 `TakeSent`；否则 pin 泄漏。
 6. Inspector 的 `selectBySelector(sel, silent)` 第二参数给 rebase 用；非 silent 仍走一次 `selection_changed`（与单击同一条上报路径）。
+7. 预览标签的 `srcPath` 必须由 `syncWebTabs` 从 target 落到标签上；D1 e2e 发现这里曾整段丢失，产物标签因此退化成普通网页（设计按钮不渲染）。同值同步不产生新对象，保持 no-churn。
 
 **未闭环（诚实声明）**
 
-- 浏览器侧「真实鼠标点选 → chip」的 Playwright 用例**未完成**：现有 Playwright 只跑浏览器页面，没有能驱动 Electron `WebContentsView` + 预览宿主的 harness；不伪造通过。
+- 浏览器侧「真实鼠标点选 → chip」已改为 **Electron 原生 e2e**（`desktop/app/e2e/native/artifact_design_e2e.cjs`，`npm run e2e:artifact-design:native`），2026-11-21 真机通过；不引入 Playwright。
 - 真机 `capturePage` 截图（元素裁切/全页）未在桌面端实跑；D1 用 `debug/` 手验 + Electron 回归补。
 - `full_page`、SVG 壳、面包屑/↑↓ 父级导航、Design type 画布（§17）均后置 D1/D3。
 

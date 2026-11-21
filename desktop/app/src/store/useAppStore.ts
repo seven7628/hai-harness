@@ -13180,7 +13180,21 @@ export const useAppStore = create<AppState>((set, get) => ({
       const { url: _snapshot, ...live } = pending.splice(i, 1)[0]
       return { ...live, viewId: x.key }
     }
-    let webTabs = items.map((x) => byKey.get(x.key) ?? claim(x) ?? makeWebTab(source, x.key))
+    // ②c 预览的源文件身份（D0 §17.11）：`srcPath` 不在视图池的 key 里，但标签工具条
+    //     （产物类型/版本/设计）与「这个 srcPath 有没有标签」全按它判。丢了它 = 产物标签
+    //     被当成普通网页：设计按钮不渲染、artifactDesign 找不到落点。只在本轮真带了
+    //     srcPath 时才改写；无变化时保留原对象引用（L7/L14b 的 no-churn 契约）。
+    const withSrcPath = (t: TabInstance, srcPath: string): TabInstance => {
+      const want = srcPath || undefined
+      const cur = (t as WebTabInstance).srcPath
+      if (cur === want) return t
+      if (!want) {
+        const { srcPath: _drop, ...rest } = t as WebTabInstance
+        return rest as TabInstance
+      }
+      return { ...t, srcPath: want } as TabInstance
+    }
+    let webTabs = items.map((x) => withSrcPath(byKey.get(x.key) ?? claim(x) ?? makeWebTab(source, x.key), x.srcPath ?? ''))
     // ③ 收养：用户点「+ 浏览器」开的空标签认领第一个页面（否则它永远空着）
     if (generics.length && webTabs.length) {
       const adopted = generics[0]

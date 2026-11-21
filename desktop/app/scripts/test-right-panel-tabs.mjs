@@ -707,6 +707,21 @@ async function main() {
     // 对照：真关闭（条目从 targets 消失）→ 标签才删（休眠 ≠ 关闭）
     st().syncWebTabs('native', [{ key: 't1', url: 'file:///a.pdf', title: 'A' }], 't1')
     eq(webIds().join(','), 't1', 'L15 真关闭（条目从 targets 消失）→ 标签删除（与休眠区分）')
+
+    // —— L16–L18：预览的 srcPath 必须落到标签上（D0 产物工具条的唯一身份）——
+    // 视图池的 key 是 tN，srcPath 只是随 target 带过来的旁路字段；syncWebTabs 若把它丢掉，
+    // WebTab 的 `isArtifact` 就永远是 false —— 产物标签退化成普通网页，设计按钮不渲染。
+    reset({ activeSessionId: S1 })
+    st().syncTabsToRightTab()
+    const artSrc = 'artifact:art_e2e@v3'
+    st().syncWebTabs('native', [{ key: 't9', url: 'http://127.0.0.1:1/p/x', title: 'Artifact', srcPath: artSrc }], 't9')
+    const artTab = setOf().tabs.find((x) => x.viewId === 't9')
+    eq(artTab.srcPath, artSrc, 'L16 预览 target 的 srcPath → 标签（产物工具条/设计态靠它）')
+    const stable = st().tabsByScope
+    st().syncWebTabs('native', [{ key: 't9', url: 'http://127.0.0.1:1/p/x', title: 'Artifact', srcPath: artSrc }], 't9')
+    assert(st().tabsByScope === stable, 'L17 同一 srcPath 再同步 → 引用不变（不 churn）')
+    st().syncWebTabs('native', [{ key: 't9', url: 'https://example.com/away', title: 'Away' }], 't9')
+    eq(setOf().tabs.find((x) => x.viewId === 't9').srcPath, undefined, 'L18 导航离开预览 → srcPath 清掉（不冒充产物）')
   }
 
   // —— Lb. ＋ → 网页 在「池里还没有真实页面」时必须真的开出一个标签（2026-09-21 用户报障）——
