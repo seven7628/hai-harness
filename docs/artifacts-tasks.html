@@ -90,7 +90,7 @@
     <tr><td>V1</td><td>自检闭环：采集（onerror/unhandledrejection）→ 抽屉展示 → 回灌 ≤2 轮</td><td><code>artifact_selfcheck.go</code>、抽屉、<code>AgentEnd</code></td><td class="commit">9627da9 · 3c37cbd · b99571e</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td>E4</td><td>过期/失效提示：钉住版本落后横幅 + 版本已回收横幅 + chip 失效红标</td><td><code>WebTab.tsx</code>、<code>lib/artifactTab.ts</code>、<code>Composer</code></td><td class="commit">e605568 · 541b56f · 5c39fcc</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td>U3</td><td>会话作用域未读点（§20.3）：后台会话发布只出点、不抢视线</td><td><code>LeftPanel</code>、store、bridge 事件</td><td class="commit">962ced2</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td>W2-7</td><td>Design type / 画布 / 设计系统（<code>designsystem_get</code>）—— 文档 §17 明确定义为 Phase 2</td><td>—</td><td class="commit">—</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td>W2-7</td><td>Design type / 画布 / 设计系统 —— 规格已扩写为 §17.4–17.11（schema/stamping/op 协议/画布选型/lint/验收/成本 A 10–14 · B 5–8 · C 12–18 人日）；<b>实现未开始</b></td><td><code>docs/ARTIFACTS_V2_2026-11-19.md</code> §17</td><td class="commit">66c25d6</td><td><span class="pill s-next">NEXT</span></td></tr>
   </tbody>
 </table>
 <p class="note">说明：本表曾出现「已实现但仍标 TODO/重复行」的错标（P2/P3/P4/G2/G3/G4/T2/V1、重复的 X2 行、整页重复），已在 commit <code>6b04518</code> 按代码事实校正。校正方法：逐条 grep 生产代码 + 跑对应测试，不以"任务描述里写了"为准。</p>
@@ -116,6 +116,30 @@
     <tr><td>1</td><td>选区链路端到端 e2e</td><td><b>Go 侧已完成</b>（<code>87fc61a</code>：首跳 → 视图 Cookie → POST 选区 → 事件 → 引用表 → 注入）。<b>剩</b>：浏览器侧"真的用鼠标选中"需要一个能跑内嵌视图的 harness（现有浏览器探针没有该通道）</td><td><span class="pill s-run">RUNNING</span></td></tr>
     <tr><td>2</td><td>三个预览工具</td><td><code>preview_locate</code> / <code>preview_screenshot</code> / <code>preview_inspect</code>（模型侧选区与截图）</td><td><span class="pill s-next">NEXT</span></td></tr>
     <tr><td>3</td><td>W2-7</td><td>Design type / 画布 / 设计系统 —— 文档 §17 的 Phase 2，不在本轮范围</td><td><span class="pill s-next">NEXT</span></td></tr>
+  </tbody>
+</table>
+
+<h2>4.1 下一批实施蓝图（两项共用一个 Electron harness）</h2>
+<table>
+  <thead><tr><th>项</th><th>为什么是同一批</th><th>步骤</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>选区链路浏览器侧 e2e<br>+ 三个预览工具<br>（preview_locate / screenshot / inspect）</td>
+      <td>两者都要"在真实预览页里执行动作并拿回结果"：e2e 要点选一次，工具要读运行时。
+      现在这条通道只存在于 Electron 主进程（<code>webContents.executeJavaScript</code> /
+      <code>embedDebuggerProxy</code>），bridge 与渲染层都没有出口 —— 分开做等于接两次。</td>
+      <td>
+        ① Electron 主进程：<code>artifact:evaluate</code>（按 viewId 或 srcPath 定位视图，
+        <code>executeJavaScript</code>，超时 + 返回 JSON）<br>
+        ② 渲染层转发：bridge 事件 <code>preview_eval_request</code> → 渲染层调 IPC →
+        <code>preview_eval_result</code> 命令回传（带 id、超时 5s）<br>
+        ③ bridge：一个 <code>previewEval</code> 请求/应答表（按 id 关联、超时降级为 PROBE_TIMEOUT）<br>
+        ④ 三个工具建在它上面：locate（selector → nid/rect）、inspect（nid → computed styles）、
+        screenshot（视图截图 → data URL ≤1MB，复用封面渲染的离屏通道）<br>
+        ⑤ e2e：Playwright 里用 harness 打开预览 → 选中一个元素 → 断言 chip 与请求里的
+        <code>&lt;selection&gt;</code>
+      </td>
+    </tr>
   </tbody>
 </table>
 
