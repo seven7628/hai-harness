@@ -1404,7 +1404,9 @@ func (m *manager) artifactCmdPreview(c command) {
 		"ok":         true,
 		"url":        open.URL,
 		"viewToken":  open.ViewToken,
-		"expiresAt":  open.ExpiresAt.Unix(),
+		// 保持既有协议：Electron preload/transport 的 ArtifactPreviewReply.expiresAt 是
+		// RFC3339 字符串（C 流已按 string 实现并兼容数字；不要在这里改成 Unix 秒）。
+		"expiresAt":  open.ExpiresAt.UTC().Format(time.RFC3339),
 		"version":    open.Version.Version,
 		"versionId":  open.Version.VersionID,
 		"design":     design,
