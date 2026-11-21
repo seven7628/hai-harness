@@ -133,6 +133,20 @@ type ArtifactDeps struct {
 	// nil = 没有运行时通道（SDK/测试装配），两个工具会明确回 PROBE_UNAVAILABLE，
 	// 而不是静默返回空结果。
 	Eval func(ctx context.Context, srcPath, expr string) (json.RawMessage, error)
+	// Capture 把预览视图（或其中一个元素）截成 PNG 并**落盘**，返回路径与像素尺寸
+	// （preview_screenshot 的地基）。nil = 没有截图通道 → 工具回 PROBE_UNAVAILABLE。
+	//
+	// 为什么返回路径而不是字节：bridge 侧的临时文件有生命周期（1h 清扫）与权限
+	// （0600），工具只需读一次交给 ImageSink；把几百 KB 塞进工具返回值会让事件日志
+	// 与会话文件一起变大。
+	Capture func(ctx context.Context, srcPath, selector string, fullPage bool) (CaptureResult, error)
+}
+
+// CaptureResult 一次截图的落盘结果（Path 是绝对路径）。
+type CaptureResult struct {
+	Path   string
+	Width  int
+	Height int
 }
 
 // NewArtifactTools 造 Phase 1 的七个产物工具（注册顺序与 §6.1 表一致）。
@@ -146,6 +160,7 @@ func NewArtifactTools(d ArtifactDeps) []tools.Tool {
 		&artifactRefsGetTool{artifactTool: artifactTool{BaseTool: s.refsGetBase(), planSafe: true}, s: s},
 		&previewLocateTool{artifactTool: artifactTool{BaseTool: s.previewLocateBase(), planSafe: true}, s: s},
 		&previewInspectTool{artifactTool: artifactTool{BaseTool: s.previewInspectBase(), planSafe: true}, s: s},
+		&previewScreenshotTool{artifactTool: artifactTool{BaseTool: s.previewScreenshotBase(), planSafe: true}, s: s},
 		&sourceGetTool{artifactTool: artifactTool{BaseTool: s.sourceGetBase(), planSafe: true}, s: s},
 		&sourceFindTool{artifactTool: artifactTool{BaseTool: s.sourceFindBase(), planSafe: true}, s: s},
 	}

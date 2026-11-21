@@ -22,7 +22,6 @@ package main
 //     限制说明）。
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -110,6 +109,8 @@ func (m *manager) dispatchArtifactCommands(c command) bool {
 		m.artifactCmdSelection(c)
 	case CmdArtifactPreviewEvalResult:
 		m.artifactCmdPreviewEvalResult(c)
+	case CmdArtifactPreviewShotResult:
+		m.artifactCmdPreviewShotResult(c)
 	default:
 		return false
 	}
@@ -936,6 +937,41 @@ func (m *manager) artifactCmdSelection(c command) {
 		return
 	}
 
+	// 空 refs + replace = 用户把 chip 全删了（§6.10.1「空 replace」）。
+	//
+	// 这条路比"清空引用表"多三件事，所以单独一条分支：
+	//  1. **未发送**的引用释放 pin（它们的版本不再被这次任务引用）；
+	//  2. **已发送**的 pin 留到 AgentEnd —— 那一版已经在这次 run 里进过上下文，
+	//     中途放开会让 pruneVersions 回收正在被读的版本；
+	//  3. 只有"一条都还没发过"时才解除写守卫：守卫一旦在 run 中途放宽，模型的写范围
+	//     就在任务进行中变大了（§6.10.1 的唯一铁律是"只收窄，不在 run 中放宽"）。
+	if replace && len(rawRefs) == 0 {
+		old := m.selections.Refs(sid)
+		unsent := make([]artifacts.SelectionRef, 0, len(old))
+		hadSent := false
+		for _, r := range old {
+			if r.Sent {
+				hadSent = true
+			} else {
+				unsent = append(unsent, r)
+			}
+		}
+		m.selections.ClearSession(sid)
+		m.unpinSelectionRefs(unsent)
+		if !hadSent {
+			if g := m.writeGuard(); g.Active(sid) {
+				g.Deactivate(sid)
+			}
+		}
+		m.resp(c, true, "", map[string]any{
+			"ok":      true,
+			"cleared": true,
+			"count":   0,
+			"guard":   m.writeGuard().Active(sid),
+		})
+		return
+	}
+
 	// replace：前端 chip 列表是**全量真值**（用户删掉 chip 也要生效）。
 	//
 	// 为什么需要它：引用表按 dedupe 键增量合并，用户把 chip 删掉后再发，旧的 ref 仍留在
@@ -1149,7 +1185,14 @@ func (m *manager) selectionRefFromPayload(sid, wsKey string, obj map[string]any)
 	if label == "" {
 		label = fallbackSelectionLabel(payload, kind)
 	}
+	// 客户端 ref_id 原样保留（B2）：`artifact_selection_consumed` 靠它让前端**精确**
+	// 移除 chip。非法值退回空串 → store 生成（老客户端不传时走同一条路，事件里带 key 兜底）。
+	refID := strings.TrimSpace(str(obj, "ref_id"))
+	if !validClientRefID(refID) {
+		refID = ""
+	}
 	return artifacts.SelectionRef{
+		RefID:     refID,
 		WSKey:     wsKey,
 		SessionID: sid,
 		Artifact:  artifacts.ArtifactID(artifactID),
@@ -1162,31 +1205,186 @@ func (m *manager) selectionRefFromPayload(sid, wsKey string, obj map[string]any)
 	}, nil
 }
 
+// validClientRefID 客户端生成的引用 id 形状：`ref_` + 4–60 个 [A-Za-z0-9_-]（总长 8–64）。
+//
+// 为什么要校验：它会原样回到 `artifact_selection_consumed`，前端拿它当 DOM key 删 chip。
+// 前端被注入的页面内容影响不了它（ref_id 由渲染层生成），但"能进事件与日志的字符串"
+// 一律按白名单收口，比事后在每个读点转义更省心。
+func validClientRefID(s string) bool {
+	if !strings.HasPrefix(s, "ref_") || len(s) < 8 || len(s) > 64 {
+		return false
+	}
+	for _, r := range s[4:] {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// selectionPayloadAliases 前端字段 → 引用表字段的白名单（§6.4）。
+//
+// 映射是**白名单**而不是黑名单：页面（可能是别人写的产物）通过 inspector 发上来的
+// 对象可以有任意键，不设白名单就等于给了一条"把任意内容写进模型上下文"的通道。
+// 同一目标字段可能有多种写法（snake/camel/DOM 属性名），**先出现的赢**。
+var selectionPayloadAliases = []struct{ from, to string }{
+	{"selector", "selector"},
+	{"page", "page"},
+	{"dataSrc", "data_src"}, {"data_src", "data_src"},
+	{"dataNid", "data_nid"}, {"data_nid", "data_nid"},
+	{"leafSelector", "leaf_selector"}, {"leaf_selector", "leaf_selector"},
+	{"tag", "tag"},
+	{"text", "text"},
+	{"range", "range"},
+	{"rect", "rect"},
+	{"styles", "styles"},
+	{"viewport", "viewport"},
+	{"theme", "theme"},
+	{"outerHtml", "outer_html"}, {"outerHTML", "outer_html"}, {"outer_html", "outer_html"},
+}
+
+// bridge 侧的展示预算（与 artifacts 包内部预算分开：这里只截 prompt 里的那一份）。
+const (
+	// selectionOuterHTMLMax `<dom>` 的字节上限（§6.2 子预算 2KB）。
+	selectionOuterHTMLMax = 2 << 10
+	// selectionStyleKeyMax 单条样式值的字节上限（"rgb(17, 24, 39)" 这类值够用）。
+	selectionStyleKeyMax = 64
+	// selectionStyleCountMax styles 最多几个键（§6.2：≈12 项，正好覆盖一套改稿要读的值）。
+	selectionStyleCountMax = 12
+	// selectionSourceMaxBytes `<source>` 窗口的字节上限（§6.2 子预算 800B ≈ 20 行，
+	// 这里取 line±3 = 7 行，正常远低于它；超长行（压缩过的 HTML）靠它兜住）。
+	selectionSourceMaxBytes = 800
+)
+
+// selectionStyleKeys styles 白名单：只有这些属性会进 prompt。
+//
+// 为什么是固定 12 项而不是"全部 computed style"：computed style 有 300+ 条，全塞进去
+// 一条就能吃掉整个 4KB 预算，而模型改稿真正需要的就是这十几个值。要读别的属性，
+// 它该用 preview_inspect（按需、当前态）。
+var selectionStyleKeys = map[string]bool{
+	"font-size": true, "font-weight": true, "color": true, "background-color": true,
+	"margin": true, "padding": true, "border-radius": true, "line-height": true,
+	"display": true, "gap": true, "max-width": true, "text-align": true,
+}
+
 // selectionPayloadOf 组装引用载荷：只收定位与内容字段，其余一律丢弃（防前端灌任意
 // 字段把 payload 撑爆 —— 裁剪在 store 里做，但没必要先塞进去）。
 func selectionPayloadOf(obj map[string]any) (json.RawMessage, error) {
-	payload := map[string]any{}
-	for _, key := range []string{"selector", "text", "range", "rect", "outer_html"} {
-		if v, ok := obj[key]; ok && v != nil {
-			payload[key] = v
+	out := map[string]any{}
+	for _, a := range selectionPayloadAliases {
+		if _, exists := out[a.to]; exists {
+			continue // 先出现的别名赢
+		}
+		if v, ok := obj[a.from]; ok && v != nil {
+			out[a.to] = v
 		}
 	}
-	// 前端驼峰命名的两种写法都要认（outerHTML 是 DOM 属性原文）。
-	for _, src := range []string{"outerHtml", "outerHTML", "html"} {
-		if v, ok := obj[src]; ok && v != nil {
-			if _, dup := payload["outer_html"]; !dup {
-				payload["outer_html"] = v
-			}
+	// 三个有内部结构的字段单独洗：styles/viewport 是对象，theme 是闭集，outer_html 有预算。
+	if v, ok := out["styles"].(map[string]any); ok {
+		out["styles"] = sanitizeSelectionStyles(v)
+	} else {
+		delete(out, "styles")
+	}
+	if v, ok := out["viewport"].(map[string]any); ok {
+		out["viewport"] = sanitizeSelectionViewport(v)
+	} else {
+		delete(out, "viewport")
+	}
+	if th, _ := out["theme"].(string); th != "light" && th != "dark" {
+		delete(out, "theme") // 闭集：未知主题不是"另一种主题"，是脏数据
+	}
+	if v, ok := out["outer_html"].(string); ok {
+		if len(v) > selectionOuterHTMLMax {
+			out["outer_html"] = v[:selectionOuterHTMLMax] + "…"
 		}
 	}
-	if len(payload) == 0 {
-		return nil, errors.New("缺少 selector/text/range/rect 任一（无法定位到元素）")
+	// 定位字段至少一个；page 单独不算定位（它只是"哪一页"）。
+	if !hasSelectionLocator(out) {
+		return nil, errors.New("缺少 selector/data_src/range/rect/text 任一（无法定位到元素）")
 	}
-	b, err := json.Marshal(payload)
+	b, err := json.Marshal(out)
 	if err != nil {
 		return nil, fmt.Errorf("payload 序列化失败: %w", err)
 	}
 	return b, nil
+}
+
+// hasSelectionLocator 载荷里是否有能定位到元素/文本的字段。
+func hasSelectionLocator(m map[string]any) bool {
+	for _, k := range []string{"selector", "data_src", "range", "rect", "text", "data_nid"} {
+		if v, ok := m[k]; ok && v != nil && fmt.Sprint(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeSelectionStyles 只留白名单属性、字符串值、≤12 项、每个值 ≤64B。
+func sanitizeSelectionStyles(in map[string]any) map[string]string {
+	out := map[string]string{}
+	for k, v := range in {
+		if !selectionStyleKeys[k] {
+			continue
+		}
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			continue
+		}
+		if len(out) >= selectionStyleCountMax {
+			break
+		}
+		out[k] = truncateBytes(strings.TrimSpace(s), selectionStyleKeyMax)
+	}
+	return out
+}
+
+// sanitizeSelectionViewport 视口只收三个数值（w/h/dpr），其余字段一概不进。
+//
+// 为什么要 dpr：1x 下 12px 与 2x 下 12px 是两种观感，模型据此判断"是不是缩放导致的错觉"。
+func sanitizeSelectionViewport(in map[string]any) map[string]float64 {
+	out := map[string]float64{}
+	for _, k := range []string{"w", "h", "dpr"} {
+		if v, ok := in[k]; ok {
+			if f, ok := toFloat(v); ok && f > 0 && f < 1e6 {
+				out[k] = f
+			}
+		}
+	}
+	return out
+}
+
+// toFloat 把 JSON 数字（或数字字符串）转成 float64。
+func toFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		return f, err == nil
+	}
+	return 0, false
+}
+
+// truncateBytes 按**字节**截断但保证不切坏 UTF-8（prompt 里出现半个汉字是脏数据）。
+func truncateBytes(s string, max int) string {
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	cut := s[:max]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut
 }
 
 // fallbackSelectionLabel chip 文案兜底：前端没给 label 时用选择器/正文前缀，
@@ -1256,6 +1454,11 @@ func (m *manager) injectSelection(sid, text string) (string, []string) {
 //
 // 拆成"取块"和"标已发"两步：CmdAskBatch 需要先看有没有块、再决定插进哪条消息，
 // 标记必须与真正入队同步发生，否则被跳过（空消息）的批次会白白吃掉待发引用。
+//
+// 每条引用在这里补两件事（而不是在提交时就想办法拿到）：
+//   - fillSelectionIdentity：page / version_id 缺失时从 manifest 补（老客户端 / 手写引用）；
+//   - sourceWindowFor：从**该版本的 blob** 取 line±3 行（§6.6），让模型第一次看到选区
+//     就有可用的 old_str 锚点，不用再多打一轮 source_get。
 func (m *manager) selectionBlockFor(sid string) (block string, ids []string) {
 	refs := m.selections.Pending(sid)
 	if len(refs) == 0 {
@@ -1267,54 +1470,256 @@ func (m *manager) selectionBlockFor(sid string) (block string, ids []string) {
 		if i > 0 {
 			b.WriteString("\n")
 		}
-		b.WriteString(renderSelectionRef(ref))
+		ref = m.fillSelectionIdentity(ref)
+		b.WriteString(renderSelectionRef(ref, m.sourceWindowFor(ref)))
 		ids = append(ids, ref.RefID)
 	}
 	return b.String(), ids
 }
 
-// renderSelectionRef 渲染单条引用块。
+// markSelectionSent 是 MarkSent 的**唯一**封装：标记 + 通知前端 + 保留 pin 到 AgentEnd。
 //
-// 属性只放模型判定"改的是哪一版"必需的四项；正文优先 outer_html（模型据此看到
-// 真实结构），没有就退 text，再没有就退紧凑 JSON。载荷进正文前已由 store 裁到 ≤2KB。
-func renderSelectionRef(ref artifacts.SelectionRef) string {
-	open := fmt.Sprintf(`<selection kind=%q version_id=%q artifact=%q`,
-		ref.Kind, ref.VersionID, string(ref.Artifact))
-	if ref.Version > 0 {
-		open += fmt.Sprintf(` version="%d"`, ref.Version)
+// 为什么必须单点（§18.2 I3）：`consumed` 让前端删 chip。它只能在"真的入队之后"发生 ——
+// 前端自己在 send() 时清 chip 会在入队失败/会话已停/审批拒绝时误删（用户以为选中的
+// 元素已经交给模型，其实没有）。而 MarkSent 有四个调用点（ask / ask_batch / agent_send
+// 的两条路径），各写一遍"标记 + 发事件"迟早会漏一处（漏了就是幽灵 chip）。
+//
+// items 必须在 MarkSent **之前**取：标记之后再读会把 Sent 也读出来，但更重要的是
+// 顺序一旦反过来，读到的可能是被下一次上报替换过的新引用。
+func (m *manager) markSelectionSent(sid, via string, ids []string) {
+	if sid == "" || len(ids) == 0 {
+		return
 	}
-	if ref.Label != "" {
-		open += " label=" + quoteAttr(ref.Label)
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
 	}
-	body := selectionRefBody(ref.Payload)
-	if body == "" {
-		return open + "></selection>"
-	}
-	return open + ">\n" + body + "\n</selection>"
-}
-
-// selectionRefBody 取载荷里最像"内容"的字段。
-func selectionRefBody(payload json.RawMessage) string {
-	if len(payload) == 0 {
-		return ""
-	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &obj); err != nil {
-		return string(payload)
-	}
-	for _, key := range []string{"outer_html", "text"} {
-		if raw, ok := obj[key]; ok {
-			var s string
-			if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
-				return s
-			}
+	items := make([]map[string]string, 0, len(ids))
+	for _, r := range m.selections.Refs(sid) {
+		if want[r.RefID] {
+			items = append(items, map[string]string{"ref_id": r.RefID, "key": r.DedupKey()})
 		}
 	}
-	var buf bytes.Buffer
-	if err := json.Compact(&buf, payload); err != nil {
-		return string(payload)
+	m.selections.MarkSent(sid, ids)
+	m.out.writeLine(map[string]any{
+		"event_type": "artifact_selection_consumed",
+		"session_id": sid,
+		"via":        via,
+		"items":      items,
+	})
+}
+
+// selectionSource 一条引用对应的源码窗口（<source> 的内容，§6.5）。
+//
+// 成功时 Context 非空；失败时 Error 是**错误码**（进 XML 属性，不进正文）——
+// 模型据此知道"这段源码为什么没给"，而不是以为页面这一段是空的。
+type selectionSource struct {
+	Path    string `json:"path,omitempty"`
+	Line    int    `json:"line,omitempty"`
+	Col     int    `json:"col,omitempty"`
+	Context string `json:"context,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// splitDataSrc 解析 `artifacts/landing/index.html:14:6`。
+//
+// 用 LastIndex 从右往左取两段：工作区相对路径里理论上可以有 `:`（文件名里就允许），
+// 而 line/col 一定是最后两段。任一段不是正整数即判非法（回 bad_data_src）。
+func splitDataSrc(s string) (p string, line, col int, ok bool) {
+	i := strings.LastIndexByte(s, ':')
+	if i <= 0 {
+		return "", 0, 0, false
 	}
-	return buf.String()
+	j := strings.LastIndexByte(s[:i], ':')
+	if j <= 0 {
+		return "", 0, 0, false
+	}
+	line, e1 := strconv.Atoi(s[j+1 : i])
+	col, e2 := strconv.Atoi(s[i+1:])
+	if e1 != nil || e2 != nil || line < 1 || col < 1 {
+		return "", 0, 0, false
+	}
+	return s[:j], line, col, true
+}
+
+// fillSelectionIdentity 补齐 page 与 version_id，保证 <selection> 永不为空（§18.2 I6）。
+//
+// 谁会缺：老客户端（不传 versionId）、手写/回放的引用、以及 page 字段上线前存下的引用。
+// 补的来源只能是 manifest（版本库是这两件事的唯一事实源），补不上就原样返回 ——
+// 渲染层会把空的 version_id 写成 `unavailable`，而不是编一个。payload 里写回 page
+// 是为了让后续几条拼块的人（以及事件里的 dedup key）看到同一份事实。
+func (m *manager) fillSelectionIdentity(ref artifacts.SelectionRef) artifacts.SelectionRef {
+	var p struct {
+		Page string `json:"page"`
+	}
+	_ = json.Unmarshal(ref.Payload, &p) // 坏 payload 不该让整条引用消失
+	st := m.artifactStoreByWSKey(ref.WSKey)
+	if st == nil {
+		return ref
+	}
+	v, err := st.ReadManifest(ref.Artifact, ref.Version)
+	if err != nil {
+		return ref // 版本没了：version_id 留空，渲染层会标 unavailable
+	}
+	if ref.VersionID == "" {
+		ref.VersionID = v.VersionID
+	}
+	if p.Page == "" {
+		var obj map[string]any
+		if json.Unmarshal(ref.Payload, &obj) != nil || obj == nil {
+			obj = map[string]any{}
+		}
+		obj["page"] = v.Entry
+		if b, err := json.Marshal(obj); err == nil {
+			ref.Payload = b
+		}
+	}
+	return ref
+}
+
+// sourceWindowFor 从**该版本的 blob** 取 line±3 行，不回读磁盘（§6.6）。
+//
+// 为什么不读磁盘源码：`<source>` 与 `version_id` 必须严格一致。磁盘可能已经被用户
+// 手改、或被下一次 publish 推进 —— 那时给模型的 old_str 会指向"已不存在的文本"，
+// artifact_edit 必然 OLD_STR_NOT_FOUND，而模型无从判断是自己记错了还是文件变了。
+//
+// 错误语义（对齐 §7.3）：版本没了 → version_gone；版本哈希对不上 → version_mismatch；
+// 文件不在该版本里 → file_missing；行号越界/解析失败 → out_of_range / bad_data_src。
+// 全部**只丢 <source>**，不整体拒绝这条引用（§6.6 第 4 条）。
+func (m *manager) sourceWindowFor(ref artifacts.SelectionRef) *selectionSource {
+	var p struct {
+		DataSrc string `json:"data_src"`
+		Page    string `json:"page"`
+	}
+	if json.Unmarshal(ref.Payload, &p) != nil || p.DataSrc == "" {
+		return &selectionSource{Path: p.Page, Error: "no_data_src"}
+	}
+	pth, line, col, ok := splitDataSrc(p.DataSrc)
+	if !ok {
+		return &selectionSource{Path: p.Page, Error: "bad_data_src"}
+	}
+	st := m.artifactStoreByWSKey(ref.WSKey)
+	if st == nil {
+		return &selectionSource{Path: pth, Line: line, Col: col, Error: "store_unavailable"}
+	}
+	v, err := st.ReadManifest(ref.Artifact, ref.Version)
+	if err != nil {
+		return &selectionSource{Path: pth, Line: line, Col: col, Error: "version_gone"}
+	}
+	if ref.VersionID != "" && ref.VersionID != v.VersionID {
+		return &selectionSource{Path: pth, Line: line, Col: col, Error: "version_mismatch"}
+	}
+	data, err := st.ReadVersionFile(ref.Artifact, ref.Version, pth)
+	if err != nil {
+		return &selectionSource{Path: pth, Line: line, Col: col, Error: "file_missing"}
+	}
+	lines := strings.Split(string(data), "\n")
+	lo, hi := line-3, line+3
+	if lo < 1 {
+		lo = 1
+	}
+	if hi > len(lines) {
+		hi = len(lines)
+	}
+	if lo > hi {
+		return &selectionSource{Path: pth, Line: line, Col: col, Error: "out_of_range"}
+	}
+	var b strings.Builder
+	for i := lo; i <= hi; i++ {
+		fmt.Fprintf(&b, "%d: %s\n", i, lines[i-1])
+	}
+	return &selectionSource{Path: pth, Line: line, Col: col, Context: truncateBytes(b.String(), selectionSourceMaxBytes)}
+}
+
+// renderSelectionRef 渲染单条引用块（§6.5 的形状，逐字段）。
+//
+// 三条硬规则（改之前先读）：
+//  1. `<dom>` 必须用 StripInjectedAttrs：`data-src` 是服务时为定位注入的，磁盘源码里
+//     没有；模型照抄进 old_str 必然匹配不到。只去这一个属性（data-nid/class 是页面自己的）。
+//  2. `<source>` 是**唯一**可信的 old_str 来源（来自版本 blob，见 sourceWindowFor）。
+//  3. 空 version_id 写成 `unavailable`，不留空串 —— 空串会被模型读成"这一版没有 id"，
+//     而事实是"这条引用没告诉我们"。
+func renderSelectionRef(ref artifacts.SelectionRef, src *selectionSource) string {
+	var p struct {
+		Page      string            `json:"page"`
+		DataSrc   string            `json:"data_src"`
+		Selector  string            `json:"selector"`
+		OuterHTML string            `json:"outer_html"`
+		Text      string            `json:"text"`
+		Styles    map[string]string `json:"styles"`
+		Viewport  struct {
+			W   float64 `json:"w"`
+			H   float64 `json:"h"`
+			DPR float64 `json:"dpr"`
+		} `json:"viewport"`
+		Theme string `json:"theme"`
+	}
+	_ = json.Unmarshal(ref.Payload, &p)
+
+	versionID := ref.VersionID
+	if versionID == "" {
+		versionID = "unavailable"
+	}
+	attrs := []string{
+		"kind=" + quoteAttr(ref.Kind),
+		"artifact=" + quoteAttr(string(ref.Artifact)),
+		"version=" + strconv.Itoa(ref.Version),
+		"version_id=" + quoteAttr(versionID),
+	}
+	if ref.Label != "" {
+		attrs = append(attrs, "label="+quoteAttr(ref.Label))
+	}
+	if p.Page != "" {
+		attrs = append(attrs, "page="+quoteAttr(p.Page))
+	}
+	if p.DataSrc != "" {
+		attrs = append(attrs, "data_src="+quoteAttr(p.DataSrc))
+	}
+	if p.Selector != "" {
+		attrs = append(attrs, "selector="+quoteAttr(p.Selector))
+	}
+	if p.Viewport.W > 0 {
+		attrs = append(attrs, "viewport="+quoteAttr(fmt.Sprintf("%.0fx%.0f", p.Viewport.W, p.Viewport.H)))
+	}
+	if p.Theme != "" {
+		attrs = append(attrs, "theme="+quoteAttr(p.Theme))
+	}
+
+	var b strings.Builder
+	b.WriteString("<selection " + strings.Join(attrs, " ") + ">")
+	if p.OuterHTML != "" {
+		b.WriteString("\n<dom injected_removed=\"data-src\">\n")
+		b.WriteString(artifacts.StripInjectedAttrs(p.OuterHTML))
+		b.WriteString("\n</dom>")
+	} else if p.Text != "" {
+		b.WriteString("\n<text>")
+		b.WriteString(escapeXMLText(p.Text))
+		b.WriteString("</text>")
+	}
+	if src != nil {
+		if src.Context != "" {
+			fmt.Fprintf(&b, "\n<source path=%s line=\"%d\" col=\"%d\" context=\"3\">\n", quoteAttr(src.Path), src.Line, src.Col)
+			b.WriteString(escapeXMLText(src.Context))
+			b.WriteString("\n</source>")
+		} else if src.Error != "" {
+			fmt.Fprintf(&b, "\n<source path=%s error=%s />", quoteAttr(src.Path), quoteAttr(src.Error))
+		}
+	}
+	if len(p.Styles) > 0 {
+		if raw, err := json.Marshal(p.Styles); err == nil {
+			b.WriteString("\n<styles>")
+			b.Write(raw)
+			b.WriteString("</styles>")
+		}
+	}
+	b.WriteString("\n</selection>")
+	return b.String()
+}
+
+// escapeXMLText 正文转义：只转 `& < >`，不转引号（正文不是属性值，转义引号只会让模型
+// 看到 `&quot;` 这种源码里不存在的字符，改稿时照抄就错）。
+func escapeXMLText(s string) string {
+	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
 }
 
 // quoteAttr 属性值转义（双引号包裹）：页面里的 class/文案带引号、尖括号是常态，
@@ -1379,11 +1784,27 @@ func (m *manager) previewHost(ws, wsKey string) (*PreviewHost, error) {
 			m.out.writeLine(map[string]any{
 				"event_type": "artifact_selection",
 				"workspace":  ws,
+				// session_id（B10）：打开这个预览的会话。前端只认 activeSessionId 一致的
+				// 事件 —— 否则 A 会话预览里选中的元素会漂到 B 会话的 Composer 上。
+				"session_id": sel.SessionID,
 				"artifact":   string(sel.ArtifactID),
 				"version":    sel.Version,
 				// message 原样透传 inspector 的 JSON（含 kind/refs/text…）：
 				// 解析职责在前端（它要知道 8 种 kind 的字段差异），bridge 只做搬运。
 				"message": sel.Raw,
+			})
+		}),
+		// Inspector 握手/能力事件（§5.1）：ready → 能力可用；enabled/disabled → 状态机；
+		// design_focus_composer → 页面把焦点还给了输入框。前端据此决定按钮态与置灰原因，
+		// bridge 只做转发（它不懂 Inspector 的内部状态，也不该懂）。
+		WithPreviewInspectorSink(func(ev PreviewInspector) {
+			m.out.writeLine(map[string]any{
+				"event_type": "artifact_inspector",
+				"workspace":  ws,
+				"session_id": ev.SessionID,
+				"artifact":   string(ev.ArtifactID),
+				"version":    ev.Version,
+				"message":    ev.Raw,
 			})
 		}),
 		WithPreviewLogger(func(format string, args ...any) {
@@ -1407,11 +1828,16 @@ func (m *manager) previewHostIfAny(ws string) *PreviewHost {
 
 // artifactCmdPreview `artifact_cmd_preview`：给一个产物/版本换一条可打开的预览地址。
 //
-// 返回 `{ok, url, viewToken, expiresAt}`：
+// 返回 `{ok, url, viewToken, expiresAt, version, versionId, design}`：
 //   - url 是**带签名**的首跳地址（10 分钟有效）；
 //   - viewToken 是视图令牌，前端可缓存用于 SSE 重连；
-//   - expiresAt 只是首跳的有效期 —— 页面本身由 Cookie 接管（§10.1 / R17），
-//     前端不该把 expiresAt 当成"标签多久失效"。
+//   - expiresAt 只是首跳的有效期（RFC3339）—— 页面本身由 Cookie 接管（§10.1 / R17），
+//     前端不该把 expiresAt 当成"标签多久失效"；
+//   - version/versionId 是**真正打开的那一版**（入参 version=0 表示"最新"，前端要回填）；
+//   - design 是能力对象（§3.3）：按钮亮不亮、置灰说什么，全看它。
+//
+// session_id（B10）：打开预览的会话，存进视图令牌。页面后来的选区上报靠视图 Cookie
+// 反查出它，事件带着 session_id 回到前端，于是"在 A 会话的预览里选中"不会漂到 B。
 func (m *manager) artifactCmdPreview(c command) {
 	ws, wsKey, ok := m.artifactWorkspace(c)
 	if !ok {
@@ -1427,7 +1853,7 @@ func (m *manager) artifactCmdPreview(c command) {
 		m.respCode(c, false, "起预览服务失败: "+err.Error(), codeArtifactBadRequest, nil)
 		return
 	}
-	url, token, exp, err := h.URL(id, intNum(c.Payload, "version", 0), strings.TrimSpace(str(c.Payload, "entry")))
+	open, err := h.Open(id, intNum(c.Payload, "version", 0), strings.TrimSpace(str(c.Payload, "entry")), strings.TrimSpace(str(c.Payload, "session_id")))
 	if err != nil {
 		if errors.Is(err, artifacts.ErrArtifactNotFound) || errors.Is(err, artifacts.ErrVersionNotFound) {
 			m.respCode(c, false, "产物或版本不存在", codeArtifactNotFound, nil)
@@ -1444,11 +1870,15 @@ func (m *manager) artifactCmdPreview(c command) {
 		artifactRespErr(c, m, err)
 		return
 	}
+	design := artifacts.DesignCapability(open.Artifact, open.Version, open.Partial)
 	m.resp(c, true, "", map[string]any{
 		"ok":        true,
-		"url":       url,
-		"viewToken": token,
-		"expiresAt": exp.UTC().Format(time.RFC3339),
+		"url":       open.URL,
+		"viewToken": open.ViewToken,
+		"expiresAt": open.ExpiresAt.UTC().Format(time.RFC3339),
+		"version":   open.Version.Version,
+		"versionId": open.Version.VersionID,
+		"design":    design,
 	})
 }
 

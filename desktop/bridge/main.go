@@ -1812,6 +1812,9 @@ type manager struct {
 	selfCheck selfCheckState
 	// previewEval 预览视图内 JS 求值的请求/应答表（见 preview_eval.go）。
 	previewEval previewEvalHub
+	// previewShot 预览视图截图的请求/应答表（见 preview_shot.go）。零值可用
+	// （内嵌值 + 自带锁），与 previewEval 同一纪律。
+	previewShot previewShotHub
 }
 
 // previewService 取（或懒创建）转换服务单例（R08a）。
@@ -3404,7 +3407,9 @@ func (m *manager) dispatch(c command) {
 		}
 		// 入队成功后才标"已注入"（失败时 refs 仍是 pending，用户重发还能带上——
 		// 反过来会在 AgentEnd 被 ClearSent 清掉，表现为"选了却没生效"）。
-		m.selections.MarkSent(sid, usedRefs)
+		// 走 markSelectionSent 而不是裸 MarkSent：前端要收到 consumed 才知道该删哪几个
+		// chip（§18.2 I3：consumed 只在真正入队之后发）。
+		m.markSelectionSent(sid, "ask", usedRefs)
 		bs.lastActive.Store(time.Now().UnixMilli()) // 用户输入 → 更新最近活跃
 		bs.wakeRun()
 		m.maybeGenSessionTitle(ws, bs, rawText) // 首次用户输入 → 异步生成 AI 标题（用原文，别把 <selection> 当标题）
@@ -3487,7 +3492,7 @@ func (m *manager) dispatch(c command) {
 				return
 			}
 			// 携带选区块的那一条入队成功 ⇒ 标记已注入（之后的消息块里没有选区，空切片无操作）。
-			m.selections.MarkSent(sid, usedRefs)
+			m.markSelectionSent(sid, "ask_batch", usedRefs)
 			usedRefs = nil
 			if firstText == "" {
 				firstText = firstTextOf(blocks) // 首条有效文本（AI 标题输入）
@@ -3694,7 +3699,7 @@ func (m *manager) dispatch(c command) {
 					m.respCode(c, false, rerr.Error(), "resume_failed", nil)
 					return
 				}
-				m.selections.MarkSent(sid, usedRefs) // 续跑投递成功才算送达
+				m.markSelectionSent(sid, "agent_send", usedRefs) // 续跑投递成功才算送达
 				m.resp(c, true, "", map[string]any{"resumed": true, "task_id": resumedID})
 				return
 			}
@@ -3703,7 +3708,7 @@ func (m *manager) dispatch(c command) {
 			m.respCode(c, false, err.Error(), sendErrCode(err), nil)
 			return
 		}
-		m.selections.MarkSent(sid, usedRefs) // 投递成功 ⇒ 这批引用已用在本次发送里
+		m.markSelectionSent(sid, "agent_send", usedRefs) // 投递成功 ⇒ 这批引用已用在本次发送里
 		m.resp(c, true, "", nil)
 
 	case "promote_task": // 把运行中的工具调用摘离为后台任务（主 loop 立即拿占位继续；后台完成自动回传）
@@ -6489,6 +6494,12 @@ var artifactPublishedHook func(ws, sid, artifactID string, version int)
 // 与其它包级注入点同一纪律：唯一写者是 serve()，此后只读。
 var artifactEvalHook func(ctx context.Context, srcPath, expr string) (json.RawMessage, error)
 
+// artifactShotHook 预览截图出口（nil = 不可用：工具回 PROBE_UNAVAILABLE）。
+//
+// 签名里带 ws：截图的落盘位置是**工作区相对**的（`<ws>/.artifacts/shots/`），
+// 而工具只知道自己的 Root；把 ws 留在 bridge 侧，工具就不必知道临时文件的布局。
+var artifactShotHook func(ctx context.Context, ws, srcPath, selector string, fullPage bool) (string, int, int, error)
+
 // artifactWSKey 版本库的稳定工作区键（= 工作区真实路径）。
 //
 // 与 artifactWorkspace 同口径（EvalSymlinks）：同一个项目经软链接打开时必须落进同一份
@@ -6612,6 +6623,18 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 						return nil, errors.New("preview eval unavailable")
 					}
 					return artifactEvalHook(ctx, srcPath, expr)
+				},
+				// 截图（preview_screenshot 的地基）：bridge 让渲染层截一张图、自己落盘，
+				// 工具只拿到路径。通道没接时 Capture 为 nil → 工具回 PROBE_UNAVAILABLE。
+				Capture: func(ctx context.Context, srcPath, selector string, fullPage bool) (builtin.CaptureResult, error) {
+					if artifactShotHook == nil {
+						return builtin.CaptureResult{}, errors.New("preview capture unavailable")
+					}
+					path, w, h, err := artifactShotHook(ctx, workspace, srcPath, selector, fullPage)
+					if err != nil {
+						return builtin.CaptureResult{}, err
+					}
+					return builtin.CaptureResult{Path: path, Width: w, Height: h}, nil
 				},
 				// 非当前会话发布时只出未读点、不抢视线（§20.3）：事件带 sid，前端据此判断。
 				OnPublished: func(psid, aid string, ver int) {
@@ -7786,6 +7809,9 @@ func serve() error {
 	artifactRefsProvider = m.artifactSelectionRefs
 	// 运行时求值出口（preview_locate / preview_inspect）：见 preview_eval.go。
 	artifactEvalHook = m.evalInPreview
+	// 截图出口（preview_screenshot）：见 preview_shot.go。落盘在工作区下，
+	// 因此把 ws 一起透传（工具不需要知道临时目录布局）。
+	artifactShotHook = m.shotInPreview
 	// 发布事件出口（§20.3 会话作用域未读点）。
 	artifactPublishedHook = func(ws, sid, artifactID string, version int) {
 		m.out.writeLine(map[string]any{

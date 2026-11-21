@@ -84,6 +84,23 @@ const (
 type PreviewSelection struct {
 	ArtifactID artifacts.ArtifactID
 	Version    int
+	// SessionID 打开这个预览的会话（B10）；空 = 老 URL / 非会话入口。
+	//
+	// 为什么由宿主填而不是让页面自报：页面是产物自己的 HTML（可能是恶意内容），
+	// 它能伪造任意 payload，但不该能决定"这条选区算哪个会话的"。宿主从视图令牌
+	// 反查（viewForRequest），页面碰不到这个字段。
+	SessionID string
+	Raw       json.RawMessage
+}
+
+// PreviewInspector Inspector 握手/能力的变化（§5.1 状态机的段首）。
+//
+// 四种 type 合成一条事件：ready/enabled/disabled/focus 都不带选区内容，前端只需要
+// 更新"Inspector 现在到哪一步了"，分开四条事件只会让前端多三个 case。
+type PreviewInspector struct {
+	ArtifactID artifacts.ArtifactID
+	Version    int
+	SessionID  string
 	Raw        json.RawMessage
 }
 
@@ -111,6 +128,15 @@ func WithPreviewSelectionSink(fn func(PreviewSelection)) PreviewOption {
 	return func(h *PreviewHost) {
 		if fn != nil {
 			h.onSelection = fn
+		}
+	}
+}
+
+// WithPreviewInspectorSink Inspector 握手事件的接收端（nil = 不接收，上报仍回 204）。
+func WithPreviewInspectorSink(fn func(PreviewInspector)) PreviewOption {
+	return func(h *PreviewHost) {
+		if fn != nil {
+			h.onInspector = fn
 		}
 	}
 }
@@ -161,6 +187,11 @@ func WithPreviewLogger(fn func(format string, args ...any)) PreviewOption {
 type previewView struct {
 	id      artifacts.ArtifactID
 	version int
+	// sid 打开这条视图的会话（B10）；空 = 老 URL / 非会话入口。
+	sid string
+	// createdAt 令牌登记时刻（诊断用：视图表不设过期，但"这条视图是多久以前开的"
+	// 是排查"选区落到了哪个会话"的第一手信息）。
+	createdAt time.Time
 }
 
 // previewSub 一条 SSE 订阅（一个已连接的页面）。
@@ -204,6 +235,8 @@ type PreviewHost struct {
 	onSelection func(PreviewSelection)
 	// onRuntimeError 页面运行时报错接收端（§15 自检；nil = 丢弃）。
 	onRuntimeError func(PreviewRuntimeError)
+	// onInspector Inspector 握手事件接收端（§5.1；nil = 丢弃）。
+	onInspector func(PreviewInspector)
 
 	ln   net.Listener
 	srv  *http.Server
@@ -211,7 +244,15 @@ type PreviewHost struct {
 
 	mu    sync.Mutex
 	views map[string]previewView
-	subs  map[artifacts.ArtifactID]map[*previewSub]struct{}
+	// openSIDs 首跳 URL（已签名）→ 会话 id；文档首跳据此把 sid 写进它下发的
+	// 视图 Cookie（见 setViewCookie）。
+	//
+	// 为什么需要这张表：`Open()` 建的那条视图令牌从来不会到达浏览器（URL 里带的是
+	// 路径签名，不是令牌），浏览器拿到的 Cookie 是 serveArtifact 当场新签的 —— 不在
+	// 这里记一笔，sid 就断在"签发"与"下发"之间，选区永远归不到会话。key 是
+	// `id|version|sig|exp`：正是首跳 URL 的身份，页面上别的请求不会命中。
+	openSIDs map[string]string
+	subs     map[artifacts.ArtifactID]map[*previewSub]struct{}
 	// selectionLast 选区上报节流表（key = `id@version`），由 mu 保护。
 	selectionLast map[string]time.Time
 	closed        bool
@@ -298,6 +339,7 @@ func (h *PreviewHost) Close() error {
 	}
 	h.subs = nil
 	h.views = nil
+	h.openSIDs = nil
 	h.mu.Unlock()
 
 	for _, s := range subs {
@@ -337,40 +379,63 @@ func (h *PreviewHost) Reload(id artifacts.ArtifactID) {
 	}
 }
 
-// URL 生成一个可打开的预览地址（并按需登记视图令牌）。
+// PreviewOpen 一次打开预览的全部事实（URL/版本/能力判定需要的 partial，§17.5）。
+//
+// 为什么要打包而不是让调用方自己再查一遍 store：能力判定要的 partial 只有读到入口
+// blob 才知道（InjectionPartial 与注入器同源），而 URL 里那个版本号可能只是 "0"（= 最新）。
+// 把"这次打开到底是哪一版、哪个文件、能不能 full"一次返回，命令面就不用二次解析。
+type PreviewOpen struct {
+	URL       string
+	ViewToken string
+	ExpiresAt time.Time
+	Artifact  artifacts.Artifact
+	Version   artifacts.ArtifactVersion
+	EntryRel  string
+	Partial   bool
+}
+
+// Open 生成一个可打开的预览地址（并按需登记视图令牌）。
 //
 // 返回：
-//   - url 形如 `http://127.0.0.1:<port>/<wsKey>/<id>/<v>/<sig>/<rel>?e=<unix>`；
-//   - viewToken 视图令牌（前端可缓存；子资源与 SSE 都靠它，见 §10.1）；
-//   - expiresAt 路径签名的到期时刻（过期后**页面仍可用**，只是不能再开新 URL）；
-//   - entry 为空表示入口页；非空时可以是"入口目录相对"或"manifest 键"两种写法。
-func (h *PreviewHost) URL(id artifacts.ArtifactID, version int, entry string) (string, string, time.Time, error) {
+//   - URL 形如 `http://127.0.0.1:<port>/<slug>/<id>/<v>/<sig>/<rel>?e=<unix>`；
+//   - ViewToken 视图令牌（前端可缓存；子资源与 SSE 都靠它，见 §10.1）；
+//   - ExpiresAt 路径签名的到期时刻（过期后**页面仍可用**，只是不能再开新 URL）；
+//   - sid 打开这条预览的会话（B10）：空 = 老调用方 / 非会话入口。
+//
+// entry 为空表示入口页；非空时可以是"入口目录相对"或"manifest 键"两种写法。
+func (h *PreviewHost) Open(id artifacts.ArtifactID, version int, entry, sid string) (PreviewOpen, error) {
 	if h == nil {
-		return "", "", time.Time{}, errors.New("preview host: nil")
+		return PreviewOpen{}, errors.New("preview host: nil")
 	}
 	if strings.TrimSpace(string(id)) == "" {
-		return "", "", time.Time{}, errors.New("preview host: empty artifact id")
+		return PreviewOpen{}, errors.New("preview host: empty artifact id")
 	}
 	a, err := h.store.Get(id)
 	if err != nil {
-		return "", "", time.Time{}, err
+		return PreviewOpen{}, err
 	}
 	if a.WSKey != h.wsKey {
-		return "", "", time.Time{}, fmt.Errorf("%w: %s", ErrPreviewCrossWorkspace, id)
+		return PreviewOpen{}, fmt.Errorf("%w: %s", ErrPreviewCrossWorkspace, id)
 	}
 	if version <= 0 {
 		version = a.Latest
 	}
 	if version < 1 {
-		return "", "", time.Time{}, fmt.Errorf("%w: %s has no version yet", artifacts.ErrVersionNotFound, id)
+		return PreviewOpen{}, fmt.Errorf("%w: %s has no version yet", artifacts.ErrVersionNotFound, id)
 	}
 	v, err := h.store.ReadManifest(id, version)
 	if err != nil {
-		return "", "", time.Time{}, err
+		return PreviewOpen{}, err
 	}
 	rel, err := previewEntryRel(v, entry)
 	if err != nil {
-		return "", "", time.Time{}, err
+		return PreviewOpen{}, err
+	}
+	// partial 只在能读到入口 blob 时才算得出来；读不到就当 full（真正的读取失败会在
+	// 页面请求时以 404/410 暴露，不该把"库读不动"伪装成"页面太大"）。
+	partial := false
+	if data, rerr := h.store.ReadVersionFile(id, version, v.Entry); rerr == nil {
+		partial = artifacts.InjectionPartial(data)
 	}
 	exp := time.Now().Add(h.ttl)
 	sig := h.sign(id, version, rel, exp.Unix())
@@ -381,11 +446,66 @@ func (h *PreviewHost) URL(id artifacts.ArtifactID, version int, entry string) (s
 	}
 	fmt.Fprintf(&b, "?e=%d", exp.Unix())
 
-	token, err := h.newView(id, version)
+	tok, err := h.newView(id, version, sid)
 	if err != nil {
-		return "", "", time.Time{}, err
+		return PreviewOpen{}, err
 	}
-	return b.String(), token, exp, nil
+	// 记下"这条签名 URL 属于哪个会话"：文档首跳（serveArtifact）据此把 sid 写进它
+	// 下发的视图 Cookie。空 sid 不用记（记了也只会把老 URL 的视图算成"某个会话"）。
+	h.rememberOpenSID(id, version, sig, exp.Unix(), sid)
+	return PreviewOpen{
+		URL: b.String(), ViewToken: tok, ExpiresAt: exp,
+		Artifact: a, Version: v, EntryRel: rel, Partial: partial,
+	}, nil
+}
+
+// URL 保留旧签名，内部走 Open（老调用方不关心 design/sid）。
+func (h *PreviewHost) URL(id artifacts.ArtifactID, version int, entry string) (string, string, time.Time, error) {
+	o, err := h.Open(id, version, entry, "")
+	return o.URL, o.ViewToken, o.ExpiresAt, err
+}
+
+// openSIDKey 首跳 URL 的身份键（签名的全部输入 + 过期时刻）。
+func openSIDKey(id artifacts.ArtifactID, version int, sig string, exp int64) string {
+	return string(id) + "|" + strconv.Itoa(version) + "|" + sig + "|" + strconv.FormatInt(exp, 10)
+}
+
+// rememberOpenSID 登记"这条签名 URL 是哪个会话开的"。
+//
+// 顺带按过期时刻清旧条目：签名 URL 的有效期就是 TTL（10 分钟），过期的条目永远不会
+// 再被命中，留着只会让这张表随"打开过多少次预览"无界增长。
+func (h *PreviewHost) rememberOpenSID(id artifacts.ArtifactID, version int, sig string, exp int64, sid string) {
+	if sid == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
+	if h.openSIDs == nil {
+		h.openSIDs = map[string]string{}
+	}
+	now := time.Now().Unix()
+	for k := range h.openSIDs {
+		// key 的末段是过期时刻；解析失败（不该发生）就当过期条目清掉。
+		i := strings.LastIndexByte(k, '|')
+		if i < 0 {
+			delete(h.openSIDs, k)
+			continue
+		}
+		if e, err := strconv.ParseInt(k[i+1:], 10, 64); err != nil || e < now {
+			delete(h.openSIDs, k)
+		}
+	}
+	h.openSIDs[openSIDKey(id, version, sig, exp)] = sid
+}
+
+// openSIDFor 取首跳 URL 对应的会话（没有登记过返回空串）。
+func (h *PreviewHost) openSIDFor(id artifacts.ArtifactID, version int, sig string, exp int64) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.openSIDs[openSIDKey(id, version, sig, exp)]
 }
 
 // previewEntryRel 把 URL() 的 entry 参数归一成"入口目录相对路径"（入口页 = ""）。
@@ -453,7 +573,7 @@ func (h *PreviewHost) sigMatches(id artifacts.ArtifactID, version int, rel, sig 
 //
 // 不设过期：视图的生命周期 = 宿主进程的生命周期（§19.1「view_token 随视图存续」）。
 // 视图表的规模只有"用户打开过多少个预览"，且 Close 时整表丢弃。
-func (h *PreviewHost) newView(id artifacts.ArtifactID, version int) (string, error) {
+func (h *PreviewHost) newView(id artifacts.ArtifactID, version int, sid string) (string, error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", fmt.Errorf("preview host: view token: %w", err)
@@ -464,7 +584,7 @@ func (h *PreviewHost) newView(id artifacts.ArtifactID, version int) (string, err
 		h.mu.Unlock()
 		return "", errors.New("preview host: closed")
 	}
-	h.views[tok] = previewView{id: id, version: version}
+	h.views[tok] = previewView{id: id, version: version, sid: sid, createdAt: time.Now()}
 	h.mu.Unlock()
 	return tok, nil
 }
@@ -487,6 +607,25 @@ func (h *PreviewHost) viewCookieValid(r *http.Request, id artifacts.ArtifactID, 
 		}
 	}
 	return false
+}
+
+// viewForRequest 从视图 Cookie 反查这条请求的视图（选区/握手事件要带 sid）。
+//
+// 为什么按 Cookie 反查而不是让页面自报 sid：sid 是"这条选区算谁的"的唯一依据，
+// 页面（产物自己的 HTML，可能是恶意内容）没有资格声明它。
+func (h *PreviewHost) viewForRequest(r *http.Request, id artifacts.ArtifactID, version int) (previewView, bool) {
+	for _, c := range r.Cookies() {
+		if !strings.HasPrefix(c.Name, previewCookiePrefix) {
+			continue
+		}
+		h.mu.Lock()
+		v, ok := h.views[c.Value]
+		h.mu.Unlock()
+		if ok && v.id == id && v.version == version {
+			return v, true
+		}
+	}
+	return previewView{}, false
 }
 
 // handle 是唯一入口：先把"这条请求该不该进"判完，再分路由。
@@ -698,8 +837,8 @@ func (h *PreviewHost) serveArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 凭据：Cookie（视图令牌）或路径签名，任一有效即放行（§10.1 / R17）。
+	exp, _ := strconv.ParseInt(r.URL.Query().Get("e"), 10, 64)
 	if !h.viewCookieValid(r, id, version) {
-		exp, _ := strconv.ParseInt(r.URL.Query().Get("e"), 10, 64)
 		if !h.sigMatches(id, version, rel, sig, exp) {
 			h.logf("preview: bad signature %s v%d %q", id, version, rel)
 			h.deny(w, r, http.StatusForbidden, "bad signature")
@@ -750,7 +889,17 @@ func (h *PreviewHost) serveArtifact(w http.ResponseWriter, r *http.Request) {
 	if previewIsHTML(key) {
 		nonce := previewNonce()
 		base := fmt.Sprintf("/%s/%s/%d/%s/", h.slug, url.PathEscape(string(id)), version, sig)
-		out, partial := artifacts.InjectPreview(data, key, base, nonce, string(id), version)
+		// Rel 用 manifest 键（= 文件的工作区相对路径）：Inspector 的 data-src 前缀与
+		// `<source path>` 必须是同一个字符串，模型才能拿它去 source_get/artifact_edit。
+		// VersionID 让 Inspector 告诉宿主"我看到的是哪一份字节"（§6.1）。
+		out, partial := artifacts.InjectPreviewWithIdentity(data, artifacts.PreviewIdentity{
+			Rel:        key,
+			BaseURL:    base,
+			Nonce:      nonce,
+			ArtifactID: string(id),
+			Version:    version,
+			VersionID:  v.VersionID,
+		})
 		if partial {
 			hdr.Set("X-Artifact-Injected", "partial")
 		} else {
@@ -773,19 +922,22 @@ func (h *PreviewHost) serveArtifact(w http.ResponseWriter, r *http.Request) {
 	//     等于确认「打开这一页的人」对「这一页的资源」的关系，没有越过原授权；
 	//   - 已有有效令牌就不刷新（setViewCookie 首行），因此 Cookie **不会**随子资源
 	//     请求增长，数量上界仍是「打开过的 (产物, 版本) 数」。
-	h.setViewCookie(w, id, version, r)
+	// 文档首跳的 sid：Open() 登记过才非空（老 URL / 非会话入口为空）。
+	h.setViewCookie(w, id, version, r, h.openSIDFor(id, version, sig, exp))
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		w.Write(data)
 	}
 }
 
-// readSelection 收一条选区消息（POST + previewSelectionHeader）。
+// readSelection 收一条页面侧消息（POST + previewSelectionHeader）。
 //
 // 校验顺序与安全口径：
 //  1. Content-Type 必须是 JSON —— 表单/纯文本一律拒（挡 CSRF 式的简单请求）；
-//  2. 体积上限 64KB（§14.9：payload ≤2KB，超限只可能是有人在刷）；
-//  3. 只接受 `selection_changed` / `selection_rejected` 两种 type（协议闭集，§7.1）；
+//  2. 体积上限 64KB（§6.2：payload ≤4KB，超限只可能是有人在刷）；
+//  3. 只接受协议闭集里的 7 种 type（§6.7 / §17.12）：两条选区、一条运行时错误、
+//     四条 Inspector 握手/能力事件。**闭集**是这一层的核心承诺 —— 页面不能靠
+//     "发明一个 type" 让宿主外送任意内容；
 //  4. 解析失败回 400，但**不**把解析错误原文回给页面（不回显内部结构）。
 func (h *PreviewHost) readSelection(w http.ResponseWriter, r *http.Request, id artifacts.ArtifactID, version int) {
 	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
@@ -808,29 +960,35 @@ func (h *PreviewHost) readSelection(w http.ResponseWriter, r *http.Request, id a
 		h.deny(w, r, http.StatusBadRequest, "malformed json")
 		return
 	}
-	// 协议闭集（§7.1）：选区两条 + 运行时报错一条（§15 自检的采集端）。
-	// runtime_error 复用同一个通道，是因为它与选区同源同鉴权（都是"这一页在跑"的事实），
-	// 再开一条端点只会多一份要维护的鉴权面。
-	if msg.Type != "selection_changed" && msg.Type != "selection_rejected" && msg.Type != "runtime_error" {
-		h.deny(w, r, http.StatusBadRequest, "unsupported message type")
-		return
-	}
-	// 运行时报错不需要 1s 节流（一次页面崩溃只有几条），也不进选区 sink。
-	if msg.Type == "runtime_error" {
+	// 会话归属：页面不自报 sid，宿主从视图 Cookie 反查（B10）。
+	view, _ := h.viewForRequest(r, id, version)
+	sid := view.sid
+	switch msg.Type {
+	// 运行时报错（§15 自检的采集端）：不需要 1s 节流（一次页面崩溃只有几条），
+	// 也不进选区 sink。与选区同源同鉴权，所以复用同一个通道。
+	case "runtime_error":
 		if h.onRuntimeError != nil {
 			h.onRuntimeError(PreviewRuntimeError{ArtifactID: id, Version: version, Raw: json.RawMessage(body)})
 		}
-		w.WriteHeader(http.StatusNoContent)
+	// Inspector 握手/能力（§5.1）：同样不节流 —— 它们是**状态变化**，不是高频事件流，
+	// 节流反而会把"刚启用又禁用"压成一条，前端状态机停在一个过期的档位上。
+	case "inspector_ready", "inspector_enabled", "inspector_disabled", "design_focus_composer":
+		if h.onInspector != nil {
+			h.onInspector(PreviewInspector{ArtifactID: id, Version: version, SessionID: sid, Raw: json.RawMessage(body)})
+		}
+	case "selection_changed", "selection_rejected":
+		// 节流（inspector 已按 100ms 节流，这里兜住"页面被改过/多标签同开"的洪泛）：
+		// 同一视图 1 秒内只认一条，多的直接丢 —— 选区是**状态**不是事件流，丢中间态无害。
+		if !h.allowSelection(id, version) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if h.onSelection != nil {
+			h.onSelection(PreviewSelection{ArtifactID: id, Version: version, SessionID: sid, Raw: json.RawMessage(body)})
+		}
+	default:
+		h.deny(w, r, http.StatusBadRequest, "unsupported message type")
 		return
-	}
-	// 节流（inspector 已按 100ms 节流，这里兜住"页面被改过/多标签同开"的洪泛）：
-	// 同一视图 1 秒内只认一条，多的直接丢 —— 选区是**状态**不是事件流，丢中间态无害。
-	if !h.allowSelection(id, version) {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if h.onSelection != nil {
-		h.onSelection(PreviewSelection{ArtifactID: id, Version: version, Raw: json.RawMessage(body)})
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -862,11 +1020,11 @@ func (h *PreviewHost) slugMatches(slug string) bool {
 //   - Path 精确到 `/<wsKey>/<id>/<v>/`：同源的其他预览（别的产物/版本）收不到这条 Cookie；
 //   - HttpOnly：页面脚本读不到令牌（令牌是能力，不该给页面自己的 JS）；
 //   - SameSite=Strict：跨站发起的请求根本不带它（配合 Origin 校验构成两道闸）。
-func (h *PreviewHost) setViewCookie(w http.ResponseWriter, id artifacts.ArtifactID, version int, r *http.Request) {
+func (h *PreviewHost) setViewCookie(w http.ResponseWriter, id artifacts.ArtifactID, version int, r *http.Request, sid string) {
 	if h.viewCookieValid(r, id, version) {
 		return // 已有有效令牌：不刷新（刷新等于让 Cookie 名无限增长）
 	}
-	token, err := h.newView(id, version)
+	token, err := h.newView(id, version, sid)
 	if err != nil {
 		return
 	}

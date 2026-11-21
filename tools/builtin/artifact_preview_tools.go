@@ -1,18 +1,24 @@
 package builtin
 
-// artifact_preview_tools.go —— 预览运行时的两个读工具（preview_locate / preview_inspect）。
+// artifact_preview_tools.go —— 预览运行时的读工具（preview_locate / preview_inspect /
+// preview_screenshot）。
 //
 // 它们读的是**运行时**事实，静态解析 HTML 得不到：selector 命中哪个元素（受脚本改 DOM 影响）、
 // 元素此刻的 computed styles 与 rect（受布局/继承影响）。执行能力来自宿主注入的
 // `ArtifactDeps.Eval`（bridge → 渲染层 → Electron executeJavaScript）；本文件只负责
 // 构造**受控的**表达式（参数一律经 JSON 编码，不做字符串拼接拼进代码）与裁剪结果。
+// preview_screenshot 走另一条通道（`ArtifactDeps.Capture`：图不是 JSON，塞不进 Eval 的
+// 256KB 预算），但同一族纪律：通道缺失 → PROBE_UNAVAILABLE，绝不静默回空结果。
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 
+	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/tools"
 )
 
@@ -186,4 +192,64 @@ func (t *previewInspectTool) Call(ctx context.Context, _ string, args string) (s
 	}
 	target, _ := json.Marshal(map[string]string{"nid": nid, "selector": sel})
 	return t.s.runProbe(ctx, in.SrcPath, previewInspectScript+"("+string(target)+");")
+}
+
+// ---------- preview_screenshot ----------
+
+type previewScreenshotTool struct {
+	artifactTool
+	s *artifactTools
+}
+
+func (s *artifactTools) previewScreenshotBase() tools.BaseTool {
+	return tools.BaseTool{
+		Name_: "preview_screenshot",
+		Description_: "Capture the open artifact preview (or one element) as a PNG the model can SEE. " +
+			"Use it after a visual edit to verify the result; do not call it for text-only changes. " +
+			"selector is optional (omit = whole viewport). Returns {ok, path, width, height, bytes} and attaches the image. " +
+			"Requires an open preview; otherwise PROBE_UNAVAILABLE.",
+		Params_: tools.Obj(map[string]any{
+			"selector":  tools.Str("CSS selector of the element to capture (optional; omit for the viewport)."),
+			"full_page": map[string]any{"type": "boolean", "default": false, "description": "Capture the full scrollable page (expensive)."},
+			"src_path":  tools.Str("Optional artifact tab identity (artifact:<id>[@vN]); omit for the active preview."),
+		}),
+		CanParallel_: true,
+		ReadOnly_:    true,
+	}
+}
+
+func (t *previewScreenshotTool) Call(ctx context.Context, _ string, args string) (string, error) {
+	var in struct {
+		Selector string `json:"selector"`
+		FullPage bool   `json:"full_page"`
+		SrcPath  string `json:"src_path"`
+	}
+	if err := json.Unmarshal([]byte(args), &in); err != nil {
+		return fail(codeInvalidArg, "invalid arguments: "+err.Error()), nil
+	}
+	// 没有截图通道（SDK 直接装配 / 宿主未接 artifact:capture）：告诉模型下一步怎么走，
+	// 而不是回一张空白图 —— 后者会让它"看图确认"一个根本没看到的页面。
+	if t.s.d.Capture == nil {
+		return failProbe(probeUnavailableCode, "截图通道不可用：请先在右栏打开这个产物（预览标签）后重试")
+	}
+	res, err := t.s.d.Capture(ctx, in.SrcPath, strings.TrimSpace(in.Selector), in.FullPage)
+	if err != nil {
+		return failProbe(probeUnavailableCode, "截图失败："+err.Error())
+	}
+	data, err := os.ReadFile(res.Path)
+	if err != nil {
+		// 图已经生成了（Capture 成功）但读不动：这是宿主环境问题，不是模型参数问题。
+		return failProbe("PROBE_FAILED", "截图已生成但读取失败："+err.Error())
+	}
+	// 模型"看见"的入口：图片块（ImageSink 由引擎在每次调用前注入，nil 安全）。
+	if sink := tools.ImageSinkFrom(ctx); sink != nil {
+		sink.Add(core.Content{
+			Type:     core.ContentTypeImage,
+			MimeType: "image/png",
+			Content:  "data:image/png;base64," + base64.StdEncoding.EncodeToString(data),
+		})
+	}
+	return ok(map[string]any{
+		"path": res.Path, "width": res.Width, "height": res.Height, "bytes": len(data),
+	}), nil
 }

@@ -264,6 +264,12 @@ const (
 	// 登记在这里是为了走同一条 dispatch（错误码/日志一致），手机端 allowlist 默认拒绝。
 	CmdArtifactPreviewEvalResult Command = "artifact_cmd_preview_eval_result"
 
+	// CmdArtifactPreviewShotResult 预览视图截图的**回包**（内部命令，仅渲染层用）。
+	//
+	// 与 eval 回包同一理由：没有用户语义，只有"把图交回等待中的工具"。
+	// 单独一条而不是复用 eval 回包：载荷量级差一个数量级（图 vs. 一段 JSON）。
+	CmdArtifactPreviewShotResult Command = "artifact_cmd_preview_shot_result"
+
 	// —— Git ——
 	CmdGitSnapshot   Command = "git_snapshot"
 	CmdGitFileDiff   Command = "git_file_diff"
