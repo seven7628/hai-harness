@@ -1605,6 +1605,8 @@ function artifactVerifyOf(v: unknown): ArtifactVerifyWire | undefined {
 // 读/写类命令的超时：bridge 侧都是「查索引 / 改一条记录」，实测毫秒级；15s 只用于区分
 // 「慢」与「桥没了」（后者由 sendBridgeRequest 统一归并成错误）。
 const ARTIFACT_CMD_TIMEOUT_MS = 15_000
+// 导出要内联资源 + 打包 zip，大产物比普通命令慢一个量级（50MB 上限下 ~几秒）。
+const ARTIFACT_EXPORT_TIMEOUT_MS = 120_000
 // 取封面单独放宽到 60s：旧产物首次进页会懒生成封面（§14.15.4，并发 1）。
 const ARTIFACT_COVER_TIMEOUT_MS = 60_000
 
@@ -2142,6 +2144,35 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       ...(req?.replace === true ? { replace: true } : {}),
     }, ARTIFACT_CMD_TIMEOUT_MS)
     return { ok: r.ok, ...(r.error ? { error: r.error } : {}), ...(r.code ? { code: r.code } : {}) }
+  })
+  // 导出（§16）：命令面把文件写到 `<ws>/.artifacts/exports/`，这里只做形状校验与转发。
+  // format 不在闭集里就**不**发请求（bridge 会回 UNSUPPORTED，但一个本地可判的错不该
+  // 白跑一次 IPC + 一条 bridge 往返）。
+  ipcMain.handle('artifact:export', async (e, req: { workspace?: string; id?: string; version?: number; format?: string } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const workspace = String(req?.workspace ?? '')
+    const id = String(req?.id ?? '')
+    const format = String(req?.format ?? '').toLowerCase()
+    if (!workspace) return { ok: false, error: 'artifact_export: 缺少 workspace' }
+    if (!id) return { ok: false, error: 'artifact_export: 缺少 id' }
+    if (!['html', 'markdown', 'zip'].includes(format)) {
+      return { ok: false, error: `不支持的导出格式：${format || '(空)'}`, code: 'UNSUPPORTED' }
+    }
+    const version = typeof req?.version === 'number' && req.version > 0 ? req.version : 0
+    const r = await sendArtifactCommand('artifact_cmd_export', {
+      workspace, id, format,
+      ...(version ? { version } : {}),
+    }, ARTIFACT_EXPORT_TIMEOUT_MS)
+    if (!r.ok) return { ok: false, error: r.error ?? '导出失败', ...(r.code ? { code: r.code } : {}) }
+    const data = r.data ?? {}
+    const outPath = typeof data.path === 'string' ? data.path : ''
+    if (!outPath) return { ok: false, error: '导出成功但 bridge 没有返回路径' }
+    return {
+      ok: true,
+      path: outPath,
+      ...(typeof data.bytes === 'number' ? { bytes: data.bytes } : {}),
+      ...(Array.isArray(data.warnings) ? { warnings: data.warnings.map((x: unknown) => String(x)) } : {}),
+    }
   })
   // 产物预览（§10.1）：只回"首跳地址 + 视图令牌"，**不**在这里建视图 ——
   // 承载是渲染层的 embedOpenTarget（WebContentsView），主进程不该替它决定标签/

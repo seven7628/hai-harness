@@ -1,4 +1,4 @@
-import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult, ArtifactListItem, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactVersionItem, ArtifactVerify } from './types'
+import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult, ArtifactListItem, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactVersionItem, ArtifactVerify } from './types'
 import type { BridgeCommand } from '../store/events'
 import type { MCPProjectInfo, MCPProjectServer, HookSectionView } from '../store/useAppStore'
 import currentProjectReadmeZh from '../../../../README.zh-CN.md?raw'
@@ -2708,6 +2708,23 @@ class MockTransport implements Transport {
   }
   async artifactPreview(req: { workspace: string; id: string; version?: number; entry?: string }): Promise<ArtifactPreviewReply> {
     return mockArtifactPreview(req)
+  }
+  // 导出（mock）：浏览器档不真写盘，返回一条可断言的路径（前端据此弹"已导出"toast）。
+  // 错误码路径用一个显式的假 id 触发，便于 e2e 验"失败不静默"。
+  async artifactExport(req: { workspace: string; id: string; version?: number; format: string }): Promise<ArtifactExportReply> {
+    const rec = mockArtifactRecords().get(req.id)
+    if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
+    if (!['html', 'markdown', 'zip'].includes(req.format)) {
+      return { ok: false, error: `不支持的导出格式 ${req.format}`, code: 'UNSUPPORTED' }
+    }
+    const ext = req.format === 'markdown' ? 'md' : req.format
+    const version = req.version && req.version > 0 ? req.version : rec.item.latest
+    return {
+      ok: true,
+      path: `${req.workspace.replace(/\/+$/, '')}/.artifacts/exports/${rec.item.title}-v${version}.${ext}`,
+      bytes: 1024,
+      warnings: req.format === 'markdown' ? ['外链图片未内联（有损转换）'] : [],
+    }
   }
   // 选区上报（mock）：浏览器档没有预览宿主，也就没有页面选区来源；但 Composer 的 chip
   // 删除/清空仍会调到这里 —— 记进内存，让 e2e 能断言"删除 chip 真的上报了 replace"。

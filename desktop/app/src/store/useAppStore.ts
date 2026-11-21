@@ -3969,6 +3969,13 @@ export interface AppState {
   removeArtifactChip(key: string): void
   /** 把当前 chips 全量写给 bridge（`artifact_cmd_selection` + replace；空选区 = 清空）。 */
   syncArtifactChips(): Promise<void>
+  /**
+   * 导出一个版本快照（§16）。成功 → toast「已导出」+ 在访达里定位；失败按错误码给文案。
+   *
+   * 为什么不让调用方自己拼 toast：三条格式（html/markdown/zip）与错误分支完全一样，
+   * 每个入口各写一份就会出现"从这个菜单导出失败是静默的"。
+   */
+  exportArtifact(id: string, format: 'html' | 'markdown' | 'zip', version?: number): Promise<{ ok: boolean; error?: string; path?: string }>
   fetchCron(): void // 拉取 cron_list → 更新 jobs + enabled/auto_clean
   fetchCronRuns(jobId?: string): void // 拉取运行账本（cron_runs）
   fetchCronRunDetail(jobId: string, runId: string): void // 拉取某次执行详情（cron_runs_detail）
@@ -13379,6 +13386,27 @@ export const useAppStore = create<AppState>((set, get) => ({
   removeArtifactChip: (key) => {
     set((s) => ({ artifactChips: s.artifactChips.filter((c) => c.key !== key) }))
     void get().syncArtifactChips()
+  },
+  exportArtifact: async (id, format, version) => {
+    const st = get()
+    const ws = st.workspace ?? ''
+    if (!ws) return { ok: false, error: 'workspace is empty' }
+    const r = await transport.artifactExport({ workspace: ws, id, format, ...(version ? { version } : {}) })
+    if (!r.ok || !r.path) {
+      const msg = r.code === 'UNSUPPORTED'
+        ? i18nT('artifacts.page.exportUnsupported')
+        : r.code === 'VERSION_GONE'
+          ? i18nT('artifacts.page.previewGone')
+          : i18nT('artifacts.page.exportFail').replace('{err}', r.error ?? '')
+      st.showToast(msg, 'error')
+      return { ok: false, error: r.error ?? msg }
+    }
+    // 有损转换（Markdown 外链图片等）如实说一句：用户以为"导出了全部"，打开发现少了图。
+    const warn = r.warnings && r.warnings.length ? `（${r.warnings.join('；')}）` : ''
+    st.showToast(i18nT('artifacts.page.exportDone').replace('{path}', r.path).replace('{warn}', warn), 'ok')
+    // 在访达/资源管理器里定位导出文件：导出是"要给用户拿去用的"，只说成功不指路等于没说。
+    void bridge?.showItemInFolder?.(r.path)
+    return { ok: true, path: r.path }
   },
   renameArtifact: async (id, title) => {
     const r = await transport.artifactRename({ id, title: title.trim() })

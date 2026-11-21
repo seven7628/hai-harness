@@ -627,6 +627,17 @@ export interface ArtifactWriteReply {
   code?: string
 }
 
+// 导出结果（§16）：path 是**绝对路径**（前端要能在访达里定位），warnings 是 Markdown
+// 有损转换的说明（比如外链图片没有内联）。
+export interface ArtifactExportReply {
+  ok: boolean
+  path?: string
+  bytes?: number
+  warnings?: string[]
+  error?: string
+  code?: string
+}
+
 // 产物预览首跳（§10.1）。url 带签名、10 分钟有效；页面本身靠视图 Cookie 续命，
 // 所以 expiresAt 只描述"这条地址还能不能直接打开"，不是标签寿命。
 export interface ArtifactPreviewReply {
@@ -733,6 +744,8 @@ export interface Transport {
    * 一个 chip"。空 refs + replace 是合法的"清空选区"。
    */
   artifactSelectionSet(req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }): Promise<ArtifactWriteReply>
+  /** 导出一个版本快照（html / markdown / zip）到 `<ws>/.artifacts/exports/`。 */
+  artifactExport(req: { workspace: string; id: string; version?: number; format: string }): Promise<ArtifactExportReply>
   artifactCover(req: { id: string; version?: number }): Promise<ArtifactCoverReply>
   artifactRename(req: { id: string; title: string }): Promise<ArtifactWriteReply>
   artifactDelete(req: { id: string; deleteFiles?: boolean }): Promise<ArtifactWriteReply>

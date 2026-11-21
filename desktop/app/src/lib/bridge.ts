@@ -16,7 +16,7 @@
  * `await import(...)` 之前注入，正是这个原因）。
  */
 
-import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply } from '../transport/types'
+import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply } from '../transport/types'
 
 export type DesktopApi = {
   startupMark: (phase: string) => Promise<boolean>
@@ -138,6 +138,8 @@ export type DesktopApi = {
   artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string }) => Promise<ArtifactPreviewReply>
   /** 选区引用上报（S1）：chip 列表 → 会话引用表（replace = 全量真值）。 */
   artifactSelectionSet: (req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }) => Promise<ArtifactWriteReply>
+  /** 导出一个版本快照（html / markdown / zip）。结果写在 `<ws>/.artifacts/exports/`。 */
+  artifactExport: (req: { workspace: string; id: string; version?: number; format: string }) => Promise<ArtifactExportReply>
   artifactCover: (req: { id: string; version?: number }) => Promise<ArtifactCoverReply>
   artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReply>
   artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReply>

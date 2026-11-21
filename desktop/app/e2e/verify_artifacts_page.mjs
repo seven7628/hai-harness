@@ -242,6 +242,17 @@ async function main() {
   await page.waitForFunction(() => document.querySelector('.art-card-title')?.textContent?.trim() === '打砖块 v2', null, { timeout: 10_000 })
   assert(true, '重新拉列表后仍是新标题（写动作落到了数据源）')
 
+  // ── ⑥b 导出（§16）：三种格式各一项，点了有明确落点 ──
+  await first.hover()
+  await first.locator('.art-act.icon').click()
+  const exportItems = page.locator('.art-menu button', { hasText: '导出' })
+  assert((await exportItems.count()) === 3, '卡片菜单有 3 个导出项（HTML / Markdown / ZIP）')
+  await page.evaluate(() => { globalThis.__store.setState({ toast: null }) })
+  await page.locator('.art-menu button', { hasText: '导出 HTML' }).click()
+  await page.waitForFunction(() => String(globalThis.__store.getState().toast?.msg ?? '').includes('.artifacts/exports/'), null, { timeout: 10_000 })
+  const exportToast = await page.evaluate(() => String(globalThis.__store.getState().toast?.msg ?? ''))
+  assert(/\.artifacts\/exports\//.test(exportToast), `导出成功要给出落点（实际 "${exportToast}"）`)
+
   // ── ⑦ 删除 → 卡片消失，重拉也不回来 ──
   const before = await page.locator('.art-card:not(.art-skel)').count()
   await first.hover()
@@ -274,6 +285,12 @@ async function main() {
   const deleteBtn = page.locator('.art-menu button', { hasText: '删除' })
   assert(await renameBtn.isDisabled(), '只读态：重命名菜单项 disabled')
   assert(await deleteBtn.isDisabled(), '只读态：删除菜单项 disabled')
+  // 导出写 <ws>/.artifacts/exports/（§6.6 归为写类）⇒ 只读实例必须置灰。
+  const exportBtns = page.locator('.art-menu button', { hasText: '导出' })
+  assert((await exportBtns.count()) === 3, '只读态：导出项仍在（不是消失）')
+  for (let i = 0; i < 3; i++) {
+    assert(await exportBtns.nth(i).isDisabled(), `只读态：导出项 ${i + 1} disabled`)
+  }
 
   // ── ⑨ 点卡片 = 打开**产物预览**，不再退回 openFile（U1）──
   //

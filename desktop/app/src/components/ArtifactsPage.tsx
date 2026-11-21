@@ -18,6 +18,8 @@ import {
   ImageIcon,
   EyeIcon,
   AlertIcon,
+  FileIcon,
+  ArchiveIcon,
   ChevronDown,
 } from './icons'
 import './artifacts-page.css'
@@ -65,6 +67,7 @@ export default function ArtifactsPage() {
   const regenerateArtifactCover = useAppStore((s) => s.regenerateArtifactCover)
   const getArtifact = useAppStore((s) => s.getArtifact)
   const openArtifactTab = useAppStore((s) => s.openArtifactTab)
+  const exportArtifact = useAppStore((s) => s.exportArtifact)
   const closeArtifacts = useAppStore((s) => s.closeArtifacts)
   const showToast = useAppStore((s) => s.showToast)
 
@@ -539,6 +542,30 @@ export default function ArtifactsPage() {
                         onClick={() => void refreshCover(item)}
                       >
                         <ImageIcon size={12} /> {t('artifacts.page.regenerateCover')}
+                      </button>
+                      {/* 导出（§16）：三种格式分开列，不做一个"导出…"再弹二级选择 ——
+                          少一次点击，且用户要的通常就是"给我一个能直接发出去的 html"。
+                          只读态下禁用：导出会写 <ws>/.artifacts/exports/（按 §6.6 属写类）。 */}
+                      <button
+                        role="menuitem"
+                        disabled={artifacts.readonly}
+                        onClick={() => { setMenuId(null); void exportArtifact(item.id, 'html', item.latest) }}
+                      >
+                        <LayersIcon size={12} /> {t('artifacts.page.exportHtml')}
+                      </button>
+                      <button
+                        role="menuitem"
+                        disabled={artifacts.readonly}
+                        onClick={() => { setMenuId(null); void exportArtifact(item.id, 'markdown', item.latest) }}
+                      >
+                        <FileIcon size={12} /> {t('artifacts.page.exportMarkdown')}
+                      </button>
+                      <button
+                        role="menuitem"
+                        disabled={artifacts.readonly}
+                        onClick={() => { setMenuId(null); void exportArtifact(item.id, 'zip', item.latest) }}
+                      >
+                        <ArchiveIcon size={12} /> {t('artifacts.page.exportZip')}
                       </button>
                       <button role="menuitem" onClick={() => revealInFolder(item)}>
                         <LayersIcon size={12} /> {t('artifacts.page.reveal')}

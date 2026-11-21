@@ -85,6 +85,15 @@ export interface ArtifactWriteReplyWire {
 
 // 产物预览首跳（§10.1）：url 是**带签名**的首跳地址（10 分钟有效），viewToken 供 SSE 重连，
 // expiresAt（RFC3339）只是首跳有效期 —— 页面本身由视图 Cookie 接管，不能当"标签多久失效"。
+export interface ArtifactExportReplyWire {
+  ok: boolean
+  path?: string
+  bytes?: number
+  warnings?: string[]
+  error?: string
+  code?: string
+}
+
 export interface ArtifactPreviewReplyWire {
   ok: boolean
   url?: string
@@ -371,6 +380,10 @@ const api = {
   // 选区引用上报（S1）：chip 列表 → 会话引用表；replace=true 表示"以这次为全量真值"。
   artifactSelectionSet: (req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }) =>
     ipcRenderer.invoke('artifact:selection-set', req) as Promise<ArtifactWriteReplyWire>,
+  // 导出（§16）：把某个版本快照写成文件（html / markdown / zip），落在
+  // `<ws>/.artifacts/exports/`。返回绝对路径，前端据此在访达里定位。
+  artifactExport: (req: { workspace: string; id: string; version?: number; format: string }) =>
+    ipcRenderer.invoke('artifact:export', req) as Promise<ArtifactExportReplyWire>,
   artifactCover: (req: { id: string; version?: number }) =>
     ipcRenderer.invoke('artifact:cover-data', req) as Promise<ArtifactCoverReplyWire>,
   artifactRename: (req: { id: string; title: string }) =>
@@ -496,6 +509,7 @@ export interface HostApi {
   artifactGet: (req: { id: string; version?: number }) => Promise<ArtifactGetReplyWire>
   artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string }) => Promise<ArtifactPreviewReplyWire>
   artifactSelectionSet: (req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }) => Promise<ArtifactWriteReplyWire>
+  artifactExport: (req: { workspace: string; id: string; version?: number; format: string }) => Promise<ArtifactExportReplyWire>
   artifactCover: (req: { id: string; version?: number }) => Promise<ArtifactCoverReplyWire>
   artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReplyWire>
   artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReplyWire>
