@@ -3015,8 +3015,10 @@ AgentEnd 但本轮**无 artifact**（只有文件清单卡片 / 未达判定阈�
 
 ### 17.4 设计系统文件（`design-system.json`）
 
-位置：`.artifacts/<id>/design-system.json`（**版本无关**：它是这套设计稿的"事实"，随产物走，
-不随版本走；版本目录里只存引用它的 HTML）。
+位置（D3-A Slice 3 定稿）：canonical 文件是 `artifacts/<name>/design-system.json`（模型可写、
+进发布快照/导出）；store 另存一份**版本无关**镜像 `.artifacts/<id>/design-system.json`，
+原子写、不随版本 GC。读取顺序是**源码优先、镜像兜底**：源码文件坏了直接报
+`DESIGN_SYSTEM_INVALID`，不会被旧镜像静默掩盖。
 
 ```jsonc
 {
@@ -3035,7 +3037,8 @@ AgentEnd 但本轮**无 artifact**（只有文件清单卡片 / 未达判定阈�
 ```
 
 规则：
-- token 名 `^[a-z][a-z0-9-]{0,31}$`；值必须是**单值**（不允许 `!important`、不允许逗号列表）。
+- token 名 `^[a-z][a-z0-9-]{0,31}$`；值必须是**单标量**（字符串或数字；允许 `rgba(...)`、
+  字体栈里的逗号，但禁止 `!important` 与数组/对象）。schema 比本进程新时拒绝而不是按 v1 读。
 - 生成规范：CSS 里只允许 `var(--color-bg)` 这类引用；字面量由 lint（§17.8）拦。
 - 缺文件时 `designsystem_get` 返回 `NOT_FOUND`（不是空对象 —— 模型要能区分"没有设计系统"与"有但没这个 token"）。
 
@@ -3043,7 +3046,7 @@ AgentEnd 但本轮**无 artifact**（只有文件清单卡片 / 未达判定阈�
 
 目标：**同一元素跨版本保持同一 `nid`**，且删除后的 id 永不复用。
 
-算法（Host 侧，publish 之后、写 manifest 之前）：
+算法（Host 侧，publish 时、写 blob/manifest 之前）：
 
 1. 用 `golang.org/x/net/html` 解析入口与画板文件（这是 `x/net` 的第一个真实用途，M17 的依赖门禁就此成立）。
 2. 对每个元素算**指纹** `fp = sha256(tag + 规范化属性集合 + nid 缺失时的结构路径)`：

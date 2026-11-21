@@ -131,3 +131,22 @@ artifacts/<name>/
 1. Type design capability 从 `none` 翻成 `full`：用户已要求推进 D3，按计划执行。
 2. design-system canonical 放 `artifacts/<name>/` + store 镜像：按计划执行，文档记录偏差。
 3. stamping 用 tokenizer 而非 DOM parse+render：按计划执行，文档记录偏差。
+
+## 13. 进度（2026-11-21）
+
+| 切片 | 状态 | 提交 |
+|---|---|---|
+| S0 stamping/nid 纯核心 | 完成 | `1e62a54` 之前 |
+| S1 publishWith/PublishStamped + closure + capability + de-stamp | 完成 | `2d5fd26` |
+| S2 design manifest/closure/capability | 并入 S1 | `2d5fd26` |
+| S3 design-system + designsystem_get + mirror | 完成 | `9a9fcc1` |
+| S5 design zip + boards.json | 完成 | `ddafaec` |
+| S4 tokens lint L1–L6 | 进行中 | — |
+| S6 board switcher + lint badge + i18n | 待 S4 | — |
+| S7 Electron-native e2e + docs | 待 S6 | — |
+
+定稿偏差：
+- `design-system.json` canonical 在 `artifacts/<name>/`，store 镜像在 `.artifacts/<id>/`；§17.4 已同步。
+- design zip 根是产物根，包含 `boards/**`、`design.json`、`design-system.json` 和生成的
+  `boards.json`；根 `index.html` 不进入画板包。
+- `designsystem_get` 的 token 值是单标量；`rgba(...)` / 字体栈里的逗号合法。
