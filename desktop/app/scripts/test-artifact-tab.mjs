@@ -68,6 +68,14 @@ await build({
 })
 const { useAppStore } = require(outfile)
 
+// 过期横幅判定（E4）是纯函数，单独打包一份（store 包里没导出它）。
+const tabFile = join(dir, 'artifactTab.cjs')
+await build({
+  entryPoints: [join(__dirname, '../src/lib/artifactTab.ts')],
+  bundle: true, format: 'cjs', platform: 'node', outfile: tabFile, logLevel: 'silent',
+})
+const { artifactStalenessOf } = require(tabFile)
+
 const WS = '/mock/ws'
 const ID = 'art_3f9a2c1b'
 
@@ -140,10 +148,25 @@ async function main() {
   assert(r4.ok === false, '没有内嵌视图通道时必须明确失败（quiet 下不弹 toast）')
   assert(calls.preview.length === 0, `没有视图通道时不该白取一次预览：实际 ${calls.preview.length} 次`)
 
-  console.log(`PASS ${pass} 项断言（U1 产物预览标签）`)
+  // ===== 场景 5：过期横幅判定（E4）=====
+  await stalenessCases(artifactStalenessOf)
+
+  console.log(`PASS ${pass} 项断言（U1 产物预览标签 + E4 过期判定）`)
 }
 
 main().catch((e) => {
   console.error('FAIL', e instanceof Error ? e.message : e)
   process.exit(1)
 })
+
+// E4：过期横幅的判定（纯函数，挂在同一个脚本里 —— 它只服务产物标签）。
+async function stalenessCases(stalenessOf) {
+  const items = [{ id: 'art_1', latest: 5 }]
+  const stale = stalenessOf('artifact:art_1@v3', items)
+  assert(stale?.version === 3 && stale?.latest === 5, `钉住 v3 而最新 v5 → 应判过期：${JSON.stringify(stale)}`)
+  assert(stalenessOf('artifact:art_1@v5', items) === undefined, '已是最新（v5）不该显示过期横幅')
+  assert(stalenessOf('artifact:art_1', items) === undefined, '跟随 latest 的标签永远不算过期')
+  assert(stalenessOf('artifact:art_9@v1', items) === undefined, '库里查不到该产物时不要瞎猜（交给 404）')
+  assert(stalenessOf('file:///ws/a.html', items) === undefined, '非产物标签不受影响')
+  assert(stalenessOf('artifact:art_1@v3', undefined) === undefined, '列表还没拉到时不算过期')
+}

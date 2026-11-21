@@ -19,6 +19,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useT } from '../i18n'
 import { embedRectOf } from '../lib/embedRect'
+import { artifactStalenessOf } from '../lib/artifactTab'
 import { useDomOverlayOpen, useUiModalOpen } from '../lib/uiOverlay'
 import { useAppStore } from '../store/useAppStore'
 import type { WebTabInstance } from '../store/useAppStore'
@@ -286,6 +287,13 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   const officeKit = useAppStore((s) => s.officeKit)
   const [kitHelpOpen, setKitHelpOpen] = useState(false)
   const kitMissing = officeKit?.available === false && isOfficeSourcePath(tab.srcPath)
+  // E4：产物标签钉住的版本落后于最新版 → 顶部横幅（"这一版不是最新的"+ 一键打开最新）。
+  // 判定是纯函数（lib/artifactTab.ts）：跟随 latest 的标签、库中查不到的产物、
+  // 非产物标签都返回 undefined —— 宁可不说，也不要瞎猜"过期"。
+  const artifacts = useAppStore((s) => s.artifacts)
+  const openArtifactTab = useAppStore((s) => s.openArtifactTab)
+  const stale = artifactStalenessOf(tab.srcPath, artifacts.items)
+  const staleTitle = artifacts.items.find((it) => it.id === stale?.artifactId)?.title ?? '' 
   // —— M6：地址栏跟随激活视图 URL（store 层已全局订阅 embed-nav；用户输入中不打断）——
   const navUrl = nav?.url ?? ''
   useEffect(() => {
@@ -360,6 +368,20 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
           {embeddedMode && aiActive && lastAction && <div className="btab-action mono">{lastAction}</div>}
           {/* R08d：降级横幅。放在 .browser-shot **之上**：原生视图的矩形由 embedRectOf(shotRef)
               量出，横幅占掉的高度会自动让视图下移（不会盖住横幅）。 */}
+          {stale && (
+            <div className="office-kit-banner art-stale-banner" role="status">
+              <span className="okb-mark" aria-hidden="true">!</span>
+              <span className="okb-text">
+                {t('artifacts.tab.staleBanner').replace('{old}', String(stale.version)).replace('{new}', String(stale.latest))}
+              </span>
+              <button
+                className="okb-link"
+                onClick={() => void openArtifactTab(stale.artifactId, { version: stale.latest, title: staleTitle })}
+              >
+                {t('artifacts.tab.staleOpenLatest').replace('{n}', String(stale.latest))}
+              </button>
+            </div>
+          )}
           {kitMissing && isPreviewUrl && (
             <div className="office-kit-banner" role="status">
               <span className="okb-mark" aria-hidden="true">!</span>
