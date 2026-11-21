@@ -115,8 +115,8 @@
   <thead><tr><th>#</th><th>项</th><th>说明</th><th>状态</th></tr></thead>
   <tbody>
     <tr><td>1</td><td>选区链路端到端 e2e</td><td><b>Go 侧已完成</b>（<code>87fc61a</code>：首跳 → 视图 Cookie → POST 选区 → 事件 → 引用表 → 注入）。<b>剩</b>：浏览器侧"真的用鼠标选中"需要一个能跑内嵌视图的 harness（现有浏览器探针没有该通道）</td><td><span class="pill s-run">RUNNING</span></td></tr>
-    <tr><td>2</td><td>三个预览工具</td><td><code>preview_locate</code> / <code>preview_screenshot</code> / <code>preview_inspect</code>（模型侧选区与截图）</td><td><span class="pill s-next">NEXT</span></td></tr>
-    <tr><td>3</td><td>W2-7</td><td>Design type / 画布 / 设计系统 —— 文档 §17 的 Phase 2，不在本轮范围</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td>2</td><td>三个预览工具</td><td><code>preview_locate</code> / <code>preview_inspect</code>（<code>f4a6b72</code>）+ <code>preview_screenshot</code>（<code>82833cc</code>，落盘 &lt;ws&gt;/.artifacts/shots + ImageSink）；<b>已完成</b></td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>3</td><td>W2-7</td><td>Design type / 画布 / 设计系统 —— 文档 §17 的 D3，不在 D0 范围；D1（Playwright/真机截图/SVG 壳/full_page）先于它</td><td><span class="pill s-next">NEXT</span></td></tr>
   </tbody>
 </table>
 
