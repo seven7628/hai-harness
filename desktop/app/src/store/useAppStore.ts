@@ -13843,12 +13843,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   forwardPreviewShot: async (ev) => {
     const st = get()
-    // full_page 还没实现（预览视图是 WebContentsView，拿不到整页高度）。**明确回错**而不是
-    // 静默截可视区：模型会以为拿到的是整页，据此判断"下面那段没被改坏"。
-    if (ev.full_page === true) {
-      send({ type: 'artifact_cmd_preview_shot_result', payload: { id: ev.id, error: 'UNSUPPORTED: full_page screenshot is not implemented' } })
-      return
-    }
+    // full_page 走主进程的 CDP captureBeyondViewport（D1）；selector 对整页无意义，
+    // 这里不再量 rect，避免 main 的「fullPage 与 rect 互斥」闸把正常请求拒掉。
+    const fullPage = ev.full_page === true
     const srcPath = String(ev.src_path ?? '') || st.lastPreviewSrcPath[st.activeSessionId ?? ''] || ''
     if (!srcPath) {
       send({ type: 'artifact_cmd_preview_shot_result', payload: { id: ev.id, error: 'src_path missing' } })
@@ -13857,7 +13854,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     // selector → rect：在**页面内**量（渲染层拿不到预览页的 DOM），再交给主进程截图。
     // 量不到（元素没了）就退回可视区截图 —— 一张能看的图比"截图失败"有用。
     let rect: { x: number; y: number; width: number; height: number } | undefined
-    if (ev.selector) {
+    if (ev.selector && !fullPage) {
       const q = JSON.stringify(String(ev.selector))
       const rr = await evalInPreview(
         srcPath,
@@ -13874,7 +13871,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     const capSid = st.activeSessionId ?? ''
     const captureOnce = async (): Promise<ArtifactCaptureReply> => {
       try {
-        return await transport.artifactCapture({ srcPath, ...(capSid ? { sid: capSid } : {}), ...(rect ? { rect } : {}) })
+        return await transport.artifactCapture({
+          srcPath,
+          ...(capSid ? { sid: capSid } : {}),
+          ...(fullPage ? { fullPage: true } : {}),
+          ...(rect ? { rect } : {}),
+        })
       } catch (e) {
         return { ok: false, error: e instanceof Error ? e.message : String(e) }
       }

@@ -203,6 +203,27 @@ async function main() {
   assert(designOf('art_1')?.enabled === false,
     `别的会话的 inspector_enabled 不能点亮当前标签（§6.8）：${JSON.stringify(designOf('art_1'))}`)
 
+  // ===== ⑦ full_page：必须把 fullPage 原样交给主进程，且不再量 selector rect =====
+  reset()
+  useAppStore.setState({ lastPreviewSrcPath: { [SID]: 'artifact:art_1@v3' } })
+  calls.evaluate.length = 0
+  calls.capture.length = 0
+  await useAppStore.getState().forwardPreviewShot({
+    id: 'ps_full', src_path: 'artifact:art_1@v3', selector: 'h1', full_page: true,
+  })
+  const fullReq = calls.capture.at(-1)
+  assert(fullReq?.fullPage === true && fullReq?.rect === undefined,
+    `full_page 必须带 fullPage=true 且不带 rect（main 侧两者互斥）：${JSON.stringify(fullReq)}`)
+  assert(calls.evaluate.length === 0,
+    `full_page 不该再为 selector 量 rect（量了也只会被 main 拒）：实际 ${calls.evaluate.length} 次 eval`)
+  calls.evaluate.length = 0
+  calls.capture.length = 0
+  await useAppStore.getState().forwardPreviewShot({
+    id: 'ps_area', src_path: 'artifact:art_1@v3', selector: 'h1',
+  })
+  assert(calls.capture.at(-1)?.fullPage === undefined,
+    `普通截图不能带 fullPage：${JSON.stringify(calls.capture.at(-1))}`)
+
   console.log(`PASS ${pass} 项断言（D0 设计模式状态机）`)
 }
 

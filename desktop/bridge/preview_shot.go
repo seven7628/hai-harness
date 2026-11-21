@@ -30,8 +30,8 @@ import (
 )
 
 var (
-	// previewShotTimeout 单次截图上限：比 eval（5s）宽 —— 全页截图要合成长图，
-	// 页面里还有字体/图片在解码。超时后工具必须能失败退出（不能让一次截图挂住 run）。
+	// previewShotTimeout 单次截图上限：比 eval（5s）宽 —— 整页截图要等布局与字体稳定，
+	// 页面里还有图片在解码。超时后工具必须能失败退出（不能让一次截图挂住 run）。
 	previewShotTimeout = 8 * time.Second
 )
 

@@ -7,7 +7,7 @@ import * as fs from 'fs'
 import * as os from 'os'
 import { randomUUID } from 'crypto'
 // M0 POC：右侧栏内嵌浏览器视图（WebContentsView + CDP 驱动通路）
-import { showEmbed, setEmbedBounds, reflowEmbed, hideEmbed, embedCommand, embedStatus, destroyEmbed, startDebuggerProxy, stopDebuggerProxy, navigateEmbed, embedGoBack, embedGoForward, embedReload, reloadEmbedTarget, navigateEmbedTarget, openEmbedTarget, activateEmbedTarget, closeEmbedTarget, setEmbedSession, setBusySids, findEntryBySrcPath, evaluateInEntry } from './embed'
+import { showEmbed, setEmbedBounds, reflowEmbed, hideEmbed, embedCommand, embedStatus, destroyEmbed, startDebuggerProxy, stopDebuggerProxy, navigateEmbed, embedGoBack, embedGoForward, embedReload, reloadEmbedTarget, navigateEmbedTarget, openEmbedTarget, activateEmbedTarget, closeEmbedTarget, setEmbedSession, setBusySids, findEntryBySrcPath, evaluateInEntry, captureEntryFullPage } from './embed'
 // URL 型插件（2026-11）：原生视图池 + 页面 ↔ 渲染层 host 的桥。与 embed 分开（不接 CDP）。
 import { closeAllPluginApps, hideAllPluginApps, registerPluginAppIpc, setPluginAppWindow } from './plugin-app'
 // 登录同步：一键导入用户 Chrome 登录状态（读+解密 → 写入 Electron partition；见 chrome-import.ts）
@@ -2357,13 +2357,25 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     const timeoutMs = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 30_000) : 3000
     return evaluateInEntry(entry, String(req?.expr ?? ''), timeoutMs)
   })
-  // 截图（§17.9）：rect 缺省 = 整个视图。返回 PNG data URL（渲染层直接喂 <img>/剪贴板）。
-  ipcMain.handle('artifact:capture', async (e, req: { srcPath?: string; sid?: string; rect?: { x?: number; y?: number; width?: number; height?: number } } = {}) => {
+  // 截图（§17.9）：rect 缺省 = 整个视图；fullPage=true = 整页（CDP captureBeyondViewport）。
+  // 返回 PNG data URL（渲染层直接喂 <img>/剪贴板）。
+  ipcMain.handle('artifact:capture', async (e, req: { srcPath?: string; sid?: string; fullPage?: boolean; rect?: { x?: number; y?: number; width?: number; height?: number } } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
     const srcPath = String(req?.srcPath ?? '')
     if (!srcPath.startsWith('artifact:')) return { ok: false, error: 'bad srcPath' }
     const entry = findEntryBySrcPath(srcPath, String(req?.sid ?? ''))
     if (!entry) return { ok: false, error: 'no matching preview view' }
+    // fullPage 与 rect 互斥：同时给等于"要整页又要裁切"，两种语义都成立会让调用方
+    // 猜我们选了哪个。明确拒绝，让工具层改参数。
+    if (req?.fullPage === true && req?.rect) return { ok: false, error: 'fullPage 与 rect 不能同时给' }
+    if (req?.fullPage === true) {
+      try {
+        const r = await captureEntryFullPage(entry)
+        return { ok: true, dataUrl: r.dataUrl, width: r.width, height: r.height }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
     const rect = captureRectOf(req?.rect)
     try {
       const img = rect ? await entry.view.webContents.capturePage(rect) : await entry.view.webContents.capturePage()

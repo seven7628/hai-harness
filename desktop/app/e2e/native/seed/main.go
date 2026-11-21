@@ -33,6 +33,9 @@ const html = `<!doctype html>
 <main>
   <h1 id="hero">Hello Design</h1>
   <p>Click the heading in Design mode; the inspector should turn it into a composer chip.</p>
+  <!-- 整页截图判据：内容高度必须超过预览视口（~765 DIP），否则 capturePage 与
+       captureBeyondViewport 的结果一样，测不出 full_page 真的生效。 -->
+  <div style="height:1600px"></div>
 </main>
 </body>
 </html>

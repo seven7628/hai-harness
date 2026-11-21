@@ -1997,9 +1997,16 @@ ipcMain.handle('artifact:evaluate', async (_e, req: { srcPath?: string; expr?: s
   return evaluateInEntry(entry, String(req?.expr ?? ''), Number(req?.timeoutMs) || 3000)
 })
 
-ipcMain.handle('artifact:capture', async (_e, req: { srcPath?: string; rect?: { x: number; y: number; width: number; height: number } }) => {
+ipcMain.handle('artifact:capture', async (_e, req: {
+  srcPath?: string; fullPage?: boolean; rect?: { x: number; y: number; width: number; height: number }
+}) => {
   const entry = findEntryBySrcPath(String(req?.srcPath ?? ''))
   if (!entry) return { ok: false, error: 'no matching preview view' }
+  if (req?.fullPage) {
+    // 整页：CDP captureBeyondViewport（capturePage 只能截可视区）；与 rect 互斥。
+    const r = await captureEntryFullPage(entry)
+    return { ok: true, ...r }
+  }
   const img = await entry.view.webContents.capturePage(req?.rect)
   if (img.isEmpty()) return { ok: false, error: 'empty capture' }
   const size = img.getSize()
@@ -2730,7 +2737,7 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
 4. **`selection.go` 多了 `DropUnsent`**：replace/空 replace 都只删未发送引用，`Sent` 留到 AgentEnd；否则 pin 泄漏（骨架的 `ClearSession` 会连 Sent 一起删）。
 5. **`selectBySelector(sel, silent)`**：rebase 用 silent 只点亮不上报；骨架没写第二参数，直接调用会把多条 chip 覆盖成最后一条。
 6. **rebase 同步一次全量 replace**：更新 chip 的 version/versionId 后必须让 bridge 的引用表对齐；E 的测试先写成「零同步」，实现后改为「恰好一次且是当前 chips 全量」。
-7. **`full_page` 明确不支持**：D0 渲染层对 `full_page=true` 回 `UNSUPPORTED`，不静默截可视区；D1 再实现。
+7. **`full_page` D0 明确不支持，D1 已实现**：D0 渲染层对 `full_page=true` 回 `UNSUPPORTED`（不静默截可视区）；D1 改为主进程 CDP `Page.captureScreenshot` + `captureBeyondViewport`，`fullPage` 与 `rect` 互斥。
 8. **能力矩阵收窄**：SVG/PDF/图片/React/Markdown 在 D0 一律 `none`；`reference` 仅 HTML `partial`（见 §3.2 修正）。SVG HTML 壳在 D1。
 
 ### 19.2 E 流修复的 P0/P1（评审证据）
@@ -2765,9 +2772,9 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
 ### 19.4 未闭环（D1 输入）
 
 - ~~Playwright 浏览器侧选区 e2e 未完成~~：已改为 **Electron 原生 e2e**（`e2e/native/artifact_design_e2e.cjs`），2026-11-21 真机通过；不再引入 Playwright。
-- **真机截图**：`artifact:capture` 的 `capturePage` 未在桌面端实跑（元素 rect/缩放/空图）。
+- ~~真机截图~~：`artifact:capture` 的元素裁切/整视图/full_page 已由 Electron 原生 e2e 真机跑通；Retina 物理像素与 CDP 整页输出均有断言。
 - **SVG HTML 壳**：D1 才有元素级选择；D0 `none`。
-- **full_page 截图、面包屑/↑↓ 父级导航、多选恢复高亮**：D1。
+- **面包屑/↑↓ 父级导航、多选恢复高亮**：D1；full_page 已在 D1 落地（见 §19.5）。
 - **Design type/画布（§17）**：D3，不在 D0。
 
 ### 19.5 D1 首个闭环：Electron 原生选区 e2e（2026-11-21）
@@ -2786,12 +2793,13 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
 - 同轮补上**真机 `capturePage`**：元素裁切与整视图截图都非空、PNG 魔数正确。Retina 上
   `capturePage` 的 `getSize()` 是物理像素（781×49 DIP → 1562×98），而
   `NativeImage.getScaleFactors()` 仍回 `[1]`；`preview_shot.go` 从 PNG IHDR 读尺寸，
-  与工具回报同口径。`full_page` 仍明确 `UNSUPPORTED`，未偷截可视区。
+  与工具回报同口径。`full_page` 也已真机跑通：CDP `captureBeyondViewport` 输出 877×1827，
+  高于 766 的预览视口（fixture 有 1600px 内容），不再退化成可视区截图。
 - 同轮修掉的 P0：`syncWebTabs` 只按视图池 key 建标签，丢了 target 的 `srcPath`；产物标签
   因此退化成普通网页（设计按钮不渲染、`artifactDesign` 找不到落点）。修法见 §19.2 末行，
   回归见 `scripts/test-right-panel-tabs.mjs` L16–L18。
 
-D1 仍未闭环：SVG HTML 壳、`full_page`、面包屑/↑↓ 父级导航。
+D1 仍未闭环：SVG HTML 壳、面包屑/↑↓ 父级导航。
 
 ---
 

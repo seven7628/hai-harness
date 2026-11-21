@@ -208,6 +208,56 @@ export async function evaluateInEntry(
   }
 }
 
+// captureEntryFullPage 整页截图（D1 §17.7）：`capturePage()` 只能截可视区，整页要走
+// CDP 的 `Page.captureScreenshot` + `captureBeyondViewport`。
+//
+// 两个边界：
+//  · 超长页面不无限放大：长边 ≤16384、总像素 ≤16MP，超出等比缩小（截图是"看一眼"，
+//    不是原图；不设上限会让一张图把预览进程的内存打满，随后 preview_shot 的 1MB 闸也会拒）；
+//  · debugger 由视图创建时 attach（FX 脚本需要它），这里只在"恰好没 attach"时补一次，
+//    并在自己 attach 的情况下 detach —— 不抢 FX/adapter 的长期连接。
+//
+// 返回的 width/height 是**输出像素**（clip.scale 之后），与 PNG IHDR 一致。
+export async function captureEntryFullPage(
+  e: EmbedEntry | undefined | null,
+): Promise<{ dataUrl: string; width: number; height: number }> {
+  if (!e || e.destroyed) throw new Error('view not found')
+  const wc = e.view.webContents
+  const dbg = wc.debugger
+  const attachedHere = !dbg.isAttached()
+  if (attachedHere) dbg.attach('1.3')
+  try {
+    const metrics = (await dbg.sendCommand('Page.getLayoutMetrics')) as {
+      cssContentSize?: { width?: number; height?: number }
+    }
+    const rawW = Math.max(1, Math.ceil(Number(metrics.cssContentSize?.width ?? 0)))
+    const rawH = Math.max(1, Math.ceil(Number(metrics.cssContentSize?.height ?? 0)))
+    if (rawW <= 1 || rawH <= 1) throw new Error('empty page')
+    const MAX_SIDE = 16384
+    const MAX_PIXELS = 16 * 1024 * 1024
+    const scale = Math.min(
+      1,
+      MAX_SIDE / rawW,
+      MAX_SIDE / rawH,
+      Math.sqrt(MAX_PIXELS / (rawW * rawH)),
+    )
+    const width = Math.max(1, Math.round(rawW * scale))
+    const height = Math.max(1, Math.round(rawH * scale))
+    const shot = (await dbg.sendCommand('Page.captureScreenshot', {
+      format: 'png',
+      captureBeyondViewport: true,
+      clip: { x: 0, y: 0, width: rawW, height: rawH, scale },
+    })) as { data?: string }
+    const data = String(shot?.data ?? '')
+    if (!data) throw new Error('empty capture')
+    return { dataUrl: `data:image/png;base64,${data}`, width, height }
+  } finally {
+    if (attachedHere && dbg.isAttached()) {
+      try { dbg.detach() } catch { /* 视图销毁竞态 */ }
+    }
+  }
+}
+
 // createEntry 新建一个内嵌视图（独立 partition、拦截新窗口、CDP attach、导航事件接线）。
 // idOverride 只给「休眠恢复」用：恢复必须沿用**原 id**（标签身份 = id，见 §11.4），
 // 而默认路径每次递增 targetSeq（新标签）。

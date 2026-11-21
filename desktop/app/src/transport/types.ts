@@ -810,7 +810,7 @@ export interface Transport {
    */
   artifactEvaluate(req: { srcPath: string; sid?: string; expr: string; timeoutMs?: number }): Promise<ArtifactEvalReply>
   /** 截取产物预览视图（PNG data URL）。rect 是视图内 DIP 坐标，缺省 = 整个视图。 */
-  artifactCapture(req: { srcPath: string; sid?: string; rect?: { x: number; y: number; width: number; height: number } }): Promise<ArtifactCaptureReply>
+  artifactCapture(req: { srcPath: string; sid?: string; fullPage?: boolean; rect?: { x: number; y: number; width: number; height: number } }): Promise<ArtifactCaptureReply>
   /**
    * 选区引用上报（S1 → bridge `artifact_cmd_selection`）。
    *

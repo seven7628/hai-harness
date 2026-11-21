@@ -286,6 +286,21 @@ async function run(win) {
     const fsize = full.getSize()
     check('整视图截图非空（工具默认路径）', !full.isEmpty() && fsize.width > 100 && fsize.height > 100,
       JSON.stringify(fsize))
+    // full_page：走 CDP captureBeyondViewport，输出必须**高于视口**（fixture 里放了 1600px
+    // 的空白段）。只比可视区截图高还不够 —— 高度要接近内容高度，才说明不是退化成可视区。
+    const { captureEntryFullPage } = require(path.join(APP, 'dist-electron', 'embed.js'))
+    const pageShot = await captureEntryFullPage(embedEntry)
+    const pagePng = Buffer.from(String(pageShot.dataUrl).split(',')[1] || '', 'base64')
+    const viewH = embedEntry.view.getBounds().height
+    check('full_page 高于视口且 PNG 有效',
+      pageShot.height > viewH && pageShot.height >= 1500 && pageShot.width >= 800 &&
+        pagePng.length > 1000 && pagePng[0] === 0x89,
+      JSON.stringify({ viewH, size: { width: pageShot.width, height: pageShot.height }, bytes: pagePng.length }))
+    if (pagePng.length) {
+      const pagePath = path.join(os.tmpdir(), 'hai-artifact-design-full.png')
+      fs.writeFileSync(pagePath, pagePng)
+      console.log(`  · 整页截图落盘 ${pagePath}（${pageShot.width}×${pageShot.height}，${pagePng.length} bytes）`)
+    }
     if (png.length) {
       const shot = path.join(os.tmpdir(), 'hai-artifact-design-e2e.png')
       fs.writeFileSync(shot, png)
