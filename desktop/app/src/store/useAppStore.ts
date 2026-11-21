@@ -16,6 +16,7 @@ import { parseQuestionOptions, type QuestionOption } from '../lib/questionOption
 import { looksSubRun } from '../lib/sessionScope'
 import { visualKindOf, isVisualPath, BROWSER_EXTS, extOf } from '../lib/visualFile'
 import { artifactIdOfSrc, artifactSrcPath } from '../lib/artifactTab'
+import { copyText } from '../lib/clipboard'
 import { chipsFromSelectionMessage, selectionRefPayloadOf, type ArtifactChip } from '../lib/artifactSelection'
 import { dataUrlBytes, fmtBytes, MAX_MESSAGE_IMAGE_BYTES } from '../lib/imageAttach'
 import { parseHostOps, parseNestedCalls, spillPathFrom, type HostOpsView, type NestedCallView } from '../lib/codemodeNested'
@@ -3716,6 +3717,13 @@ export interface AppState {
   /** design_apply 在途（key = srcPath）：面板禁用输入 + 按钮 spinner。 */
   artifactDesignBusy: Record<string, boolean>
   /**
+   * 右键菜单请求聚焦的属性字段（key = srcPath；D2-B）。
+   *
+   * 用 `{ field, nonce }` 而不是一个字符串：同一字段连点两次「改颜色」也必须重新聚焦
+   * 并选中输入框（字符串第二次不变化 → 不触发 effect）。面板只消费、不写回。
+   */
+  artifactDesignFocus: Record<string, { field: string; nonce: number } | undefined>
+  /**
    * 每个会话**最后一次**打开的产物标签 srcPath（sessionId → srcPath）。
    *
    * 用途只有一个：bridge 的 `preview_eval_request` / `preview_shot_request` 偶尔不带
@@ -4255,6 +4263,15 @@ export interface AppState {
    * DOM 变了"——预览页在另一个进程里，只有它自己能回答。
    */
   refreshDesignSelection(srcPath: string): Promise<ArtifactSelectionInfo | undefined>
+  /** 右键菜单要求面板把某个字段滚进视野并聚焦（`text` / `color` / `font-size`）。 */
+  focusArtifactDesignField(srcPath: string, field: string): void
+  /**
+   * 预览页右键菜单的唯一入口（`context_action`）。
+   *
+   * 页面只上报"用户点了哪个动作 + 当前元素的身份"，真正的副作用（剪贴板、打开源码、
+   * 聚焦输入框、退出设计）都在宿主做 —— 页面拿不到剪贴板/文件系统，也不该拿。
+   */
+  handleArtifactContextAction(srcPath: string, action: string, payload: Record<string, unknown>): void
   /**
    * 应用一组改稿 op（D2-A）：乐观预览 → 桥落盘 → 新版本重载。
    *
@@ -6043,6 +6060,12 @@ export function dispatchEvent(raw: AnyEvent): void {
         const d = srcPath ? getState().artifactDesign[srcPath] : undefined
         // 设计态也必须属于当前会话：别的会话留下的 enabled 不能被这一条事件点亮。
         if (!srcPath || !d || d.sid !== (getState().activeSessionId ?? '')) break
+        // 右键菜单：页面只上报动作，副作用在宿主（剪贴板/源码/聚焦/退出）。
+        // 放在设计态校验之后：没有设计态的 srcPath 不允许借菜单触发宿主动作。
+        if (type === 'context_action') {
+          getState().handleArtifactContextAction(srcPath, String(p.action ?? ''), p)
+          break
+        }
         if (type === 'inspector_ready') {
           setState((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, inspector: 'ready' } } }))
           // 新文档 = 乐观预览的补丁已经没必要了（页面里的 DOM 就是新版本的真实结果）。
@@ -11076,6 +11099,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   artifactDesignPatches: {},
   artifactDesignHistory: {},
   artifactDesignBusy: {},
+  artifactDesignFocus: {},
   lastPreviewSrcPath: {},
   focusComposerAt: 0,
   settings: DEFAULT_SETTINGS,
@@ -13990,6 +14014,78 @@ export const useAppStore = create<AppState>((set, get) => ({
     const info = r.value && typeof r.value === 'object' ? (r.value as ArtifactSelectionInfo) : undefined
     set((s) => ({ artifactSelectionInfo: { ...s.artifactSelectionInfo, [srcPath]: info } }))
     return info
+  },
+  focusArtifactDesignField: (srcPath, field) => {
+    if (!srcPath || !field) return
+    set((s) => ({
+      artifactDesignFocus: { ...s.artifactDesignFocus, [srcPath]: { field, nonce: Date.now() } },
+    }))
+  },
+  handleArtifactContextAction: (srcPath, action, payload) => {
+    const st = get()
+    const p = payload ?? {}
+    const selector = String(p.selector ?? '')
+    switch (action) {
+      case 'focus_text':
+        st.focusArtifactDesignField(srcPath, 'text')
+        break
+      case 'focus_color':
+        st.focusArtifactDesignField(srcPath, 'color')
+        break
+      case 'focus_font-size':
+        st.focusArtifactDesignField(srcPath, 'font-size')
+        break
+      case 'copy_selector': {
+        if (!selector) {
+          st.showToast(i18nT('artifacts.design.context.noSelector'), 'error')
+          break
+        }
+        void copyText(selector).then((ok) => {
+          get().showToast(
+            ok
+              ? i18nT('artifacts.design.context.selectorCopied').replace('{selector}', selector)
+              : i18nT('artifacts.design.context.copyFailed'),
+            ok ? 'ok' : 'error',
+          )
+        })
+        break
+      }
+      case 'open_source': {
+        // data-src 是 `相对路径:行[:列]`（§6.6）；路径相对**当前工作区**，不是进程 cwd。
+        const src = String(p.dataSrc ?? '').trim()
+        const m = /^(.*?):(\d+)(?::\d+)?$/.exec(src)
+        const rel = (m ? m[1] : src).replace(/\\/g, '/')
+        const line = m ? Number(m[2]) : 0
+        const ws = String(st.workspace ?? '').replace(/\\/g, '/').replace(/\/$/, '')
+        if (!rel || !ws) {
+          st.showToast(i18nT('artifacts.design.context.noSource'), 'error')
+          break
+        }
+        const abs = rel.startsWith('/') ? rel : `${ws}/${rel}`
+        st.openFile(abs, undefined, 'source', line || undefined)
+        break
+      }
+      case 'reference': {
+        // 右键已经走同一条 selectElement 上报；正常情况下 chip 已到。若 1s 尾沿合并
+        // 还没把最后一条送上来，先提示并补读一次，别把用户丢进一个没有 chip 的输入框。
+        const chip = st.artifactChips.find(
+          (c) => c.artifactId === String(p.artifactId ?? '') && (!selector || c.selector === selector),
+        )
+        if (!chip) {
+          st.showToast(i18nT('artifacts.design.context.syncing'), 'error')
+          void st.refreshDesignSelection(srcPath)
+          break
+        }
+        st.showToast(i18nT('artifacts.design.context.referenced'), 'ok')
+        set({ focusComposerAt: Date.now() })
+        break
+      }
+      case 'exit_design':
+        void st.toggleArtifactDesign(srcPath)
+        break
+      default:
+        break
+    }
   },
   /**
    * 把一个预览标签的设计态搬到另一个 srcPath（钉住标签改稿后切版本用）。

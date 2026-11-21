@@ -746,3 +746,43 @@ func TestPreviewHostNonHTMLEntrySetsViewCookie(t *testing.T) {
 		t.Fatalf("同源子资源请求应该 200，实际 %d", resp.StatusCode)
 	}
 }
+
+// TestPreviewHostContextActionSink 右键菜单动作走 Inspector sink（D2-B）。
+//
+// 菜单的副作用（剪贴板/源码/聚焦/退出）在宿主，页面只上报 action；这条测试锁定
+// "context_action 在闭集里、原样透传"，防止后续收窄闭集时把右键菜单悄悄打断。
+func TestPreviewHostContextActionSink(t *testing.T) {
+	got := make(chan PreviewInspector, 1)
+	h, id, _, _ := previewFixture(t, WithPreviewInspectorSink(func(ev PreviewInspector) { got <- ev }))
+	// previewFixture 已发布一个 v1；直接拿它的 URL。
+	u, _, _, err := h.URL(id, 0, "")
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	pathURL := strings.SplitN(u, "?", 2)[0]
+	query := u[strings.Index(u, "?"):]
+	body := `{"v":1,"type":"context_action","seq":9,"payload":{"artifactId":"x","version":1,"action":"focus_text","selector":"h1","dataSrc":"index.html:3:1"}}`
+	req, err := http.NewRequest(http.MethodPost, pathURL+query, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("构造请求: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(previewSelectionHeader, "1")
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("context_action = %d, want 204", resp.StatusCode)
+	}
+	select {
+	case ev := <-got:
+		if !strings.Contains(string(ev.Raw), `"context_action"`) || !strings.Contains(string(ev.Raw), "focus_text") {
+			t.Fatalf("context_action 原文必须透传: %s", ev.Raw)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Inspector sink 没有收到 context_action")
+	}
+}

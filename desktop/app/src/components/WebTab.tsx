@@ -417,17 +417,18 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
               后续样式按产物细调 —— 这一轮不改 CSS 文件。 */}
           {!toolbarHidden && isArtifact && (
             <div className="browser-toolbar artifact-toolbar" role="toolbar" aria-label={t('artifacts.tab.title')}>
-              <button className="bt-nav" onClick={() => onToggleTabs?.()} aria-label={t('rp.browser.hideTabs')} title={t('rp.browser.hideTabs')}>▴</button>
+              <button className="at-action" onClick={() => onToggleTabs?.()} aria-label={t('rp.browser.hideTabs')} title={t('rp.browser.hideTabs')}>
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="m4 10 4-4 4 4" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
+              </button>
               <span className="at-kind doc-chip-size" title={designTitle}>
                 {design?.capability.type || 'html'}
               </span>
               <span className="at-ver doc-chip-size mono" title={t('artifacts.page.versionN').replace('{n}', String(versionLabel))}>
                 v{versionLabel}
               </span>
-              {/* 按下态由 `.at-design.on` 给（index.css）：wanted 与 enabled 都算按下，
-                  颜色/边框跟着主题变量走，深色浅色都不用手工对。 */}
+              <span className="at-sep" aria-hidden="true" />
               <button
-                className={`bt-nav at-design${designOn ? ' on' : ''}`}
+                className={`at-design${designOn ? ' on' : ''}`}
                 aria-pressed={designOn}
                 aria-label={designOn ? t('artifacts.design.on') : t('artifacts.design.toggle')}
                 disabled={!design || design.capability.mode === 'none' || design.busy}
@@ -436,11 +437,16 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
                   if (tab.srcPath) void toggleDesign(tab.srcPath)
                 }}
               >
-                {design?.busy ? '…' : t('artifacts.design.toggle')}
+                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="m3 11.8.5-2.6 6.9-6.9a1.2 1.2 0 0 1 1.7 0l1.6 1.6a1.2 1.2 0 0 1 0 1.7l-6.9 6.9-2.6.5Z" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" /><path d="m9.7 3.7 2.6 2.6" fill="none" stroke="currentColor" strokeWidth="1.2" /></svg>
+                <span>{design?.busy ? '…' : t('artifacts.design.toggle')}</span>
               </button>
-              <span style={{ flex: '1 1 auto' }} />
-              <button className="bt-nav" onClick={onExportArtifact} title={t('artifacts.page.exportHtml')} aria-label={t('artifacts.page.export')}>⤓</button>
-              <button className="bt-nav" onClick={() => void bridge?.embedReload()} aria-label={t('browser.nav.reload')} title={t('browser.nav.reload')}>⟳</button>
+              <span className="at-spacer" />
+              <button className="at-action" onClick={onExportArtifact} title={t('artifacts.page.exportHtml')} aria-label={t('artifacts.page.export')}>
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 2v7m0 0 2.7-2.7M8 9 5.3 6.3M3 11.5v1A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5v-1" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" /></svg>
+              </button>
+              <button className="at-action" onClick={() => void bridge?.embedReload()} aria-label={t('browser.nav.reload')} title={t('browser.nav.reload')}>
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.8v3.4h-3.4" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" /></svg>
+              </button>
             </div>
           )}
           {/* D2-A 属性面板：设计模式开 + 恰好一个元素选中时才出现（可见性由页面自己的

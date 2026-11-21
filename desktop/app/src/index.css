@@ -15787,32 +15787,100 @@ body.is-electron .page-head {
 }
 
 /* —— D0 产物标签工具条（§17.11）——
-   与迷你浏览器共用 `.browser-toolbar` 的排布，这里只补产物的三处差异：
-   类型/版本是**只读**元信息（等宽、不抢焦点），设计是**开关**（按下去要看得出来），
-   快捷动作是"选区 chip 旁边的下一句"。全部用主题变量，深/浅色自动跟。 */
-.artifact-toolbar { gap: 6px; }
+   类型/版本是只读元信息；设计是开关（按下去要看得出来）；右侧动作收成同尺寸图标按钮。 */
+.artifact-toolbar {
+  gap: 8px;
+  min-height: 44px;
+  padding: 7px 10px;
+  background: color-mix(in srgb, var(--paper-2) 86%, transparent);
+  border-bottom: 1px solid var(--border);
+  backdrop-filter: blur(8px);
+}
 .artifact-toolbar .at-kind {
   flex: 0 0 auto;
-  padding: 2px 6px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  text-transform: lowercase;
-}
-.artifact-toolbar .at-ver { flex: 0 0 auto; padding: 0 2px; }
-.artifact-toolbar .at-design {
-  width: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
   padding: 0 8px;
   border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--paper-3);
+  color: var(--text-2);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  text-transform: lowercase;
 }
-/* 按下态：wanted（等 inspector_enabled 的那 500ms）与 enabled 都显示为按下 ——
-   否则用户会在"没反应"的错觉里点第二下，把刚打开的设计模式又关掉。 */
+.artifact-toolbar .at-kind::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-weak);
+}
+.artifact-toolbar .at-ver {
+  flex: 0 0 auto;
+  padding: 0 2px;
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+.artifact-toolbar .at-sep {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 18px;
+  margin: 0 2px;
+  background: var(--border);
+}
+.artifact-toolbar .at-design {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--paper-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.artifact-toolbar .at-design:hover:not(:disabled) {
+  background: var(--paper-3);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
 .artifact-toolbar .at-design.on {
-  background: var(--surface-2);
-  border-color: var(--accent);
+  background: var(--accent-weak);
+  border-color: var(--accent-border);
   color: var(--accent);
 }
-.artifact-toolbar .at-design.on:hover:not(:disabled) { color: var(--accent); }
-/* 快捷动作条：紧贴 chip 条，按钮比 chip 更轻（它只是"填一句模板"，不是引用本身）。 */
+.artifact-toolbar .at-design.on:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+.artifact-toolbar .at-design svg { flex: 0 0 auto; }
+.artifact-toolbar .at-spacer { flex: 1 1 auto; }
+.artifact-toolbar .at-action {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.artifact-toolbar .at-action:hover:not(:disabled) {
+  background: var(--paper-3);
+  color: var(--text);
+}
+.artifact-toolbar .at-action:disabled { opacity: 0.35; cursor: default; }
 .artifact-quick { gap: 6px; padding-top: 6px; }
 .artifact-quick-btn {
   padding: 0 10px;
@@ -15821,91 +15889,420 @@ body.is-electron .page-head {
   cursor: pointer;
 }
 .artifact-quick-btn:hover { color: var(--text-1); border-color: var(--accent); }
-/* —— D2-A 属性面板（设计模式「直接操作」）——
-   紧凑两行网格：文案占一整行，5 条样式按 2 列铺开。刻意不用浮层（原生视图恒合成在
-   DOM 之上，§17.11）：面板占布局高度，视图自动下移。颜色全走主题变量。 */
+
+/* —— D2-A 属性 Inspector（设计模式「直接操作」）——
+   身份条 → 三张分组卡 → 状态/主操作。可收起；窄窗自动从三列变一列。
+   不用浮层：原生视图恒合成在 DOM 之上（§17.11），面板占布局高度让视图下移。 */
 .art-design-panel {
   flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 6px 8px 8px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-2, color-mix(in srgb, var(--ink) 4%, transparent));
-  font-size: 11px;
+  margin: 10px 12px 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--paper-2) 96%, var(--accent) 4%),
+    var(--paper-2)
+  );
+  box-shadow:
+    0 12px 34px rgba(0, 0, 0, 0.16),
+    inset 0 1px 0 color-mix(in srgb, #fff 6%, transparent);
+  color: var(--text);
+  font-size: 12px;
+  overflow: hidden;
 }
-.art-design-panel .adp-hd {
+.art-design-panel.busy { cursor: progress; }
+.art-design-panel .adp-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 12px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
 }
-.art-design-panel .adp-title {
-  font-weight: 600;
-  color: var(--text-1);
+.art-design-panel.collapsed .adp-head { border-bottom: 0; }
+.art-design-panel .adp-id {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: 1 1 auto;
+  min-width: 0;
 }
-/* 元素身份（tag · data-src）：等宽 + 可截断 —— 这是"我正在改谁"的唯一回执。 */
+.art-design-panel .adp-glyph {
+  flex: 0 0 30px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--accent-border);
+  border-radius: 9px;
+  background: var(--accent-weak);
+  color: var(--accent);
+  font: 600 9px/1 var(--font-mono);
+  letter-spacing: -0.04em;
+}
+.art-design-panel .adp-id-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.art-design-panel .adp-id-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
 .art-design-panel .adp-tag {
-  max-width: 55%;
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--paper-3);
+  color: var(--text-2);
+  font-size: 10px;
+  line-height: 1.5;
+  text-transform: lowercase;
+}
+.art-design-panel .adp-selector {
+  max-width: 320px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--text-3, var(--text-2));
-  font-size: 10px;
-  opacity: 0.8;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
 }
-.art-design-panel .adp-act {
-  width: auto;
-  padding: 0 6px;
-  font-size: 11px;
-  border: 1px solid var(--border);
+.art-design-panel .adp-ver {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--paper-3);
+  color: var(--text-3);
+  font-size: 9.5px;
 }
-.art-design-panel .adp-hint {
-  color: var(--text-3, var(--text-2));
-  font-size: 10px;
-  line-height: 1.4;
-}
-.art-design-panel .adp-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px 10px;
-}
-.art-design-panel .adp-row {
-  display: flex;
+.art-design-panel .adp-source {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
+  gap: 5px;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-3);
+  font: 10px/1.4 var(--font-mono);
+  text-align: left;
+  cursor: pointer;
 }
-.art-design-panel .adp-row-text {
-  grid-column: 1 / -1;
-  align-items: flex-start;
+.art-design-panel .adp-source:hover:not(:disabled) { color: var(--accent); }
+.art-design-panel .adp-source:disabled { cursor: default; }
+.art-design-panel .adp-source-dot {
+  flex: 0 0 4px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--success);
 }
-.art-design-panel .adp-label {
-  flex: 0 0 48px;
-  color: var(--text-2);
+.art-design-panel .adp-source.missing .adp-source-dot { background: var(--text-3); }
+.art-design-panel .adp-source-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
-.art-design-panel .adp-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 22px;
-  padding: 0 6px;
+.art-design-panel .adp-source-pos { color: var(--text-3); opacity: 0.85; }
+.art-design-panel .adp-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+.art-design-panel .adp-icon-btn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.art-design-panel .adp-icon-btn:hover:not(:disabled) {
+  background: var(--paper-3);
+  color: var(--text);
+}
+.art-design-panel .adp-icon-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.art-design-panel .adp-icon-btn:disabled { opacity: 0.32; cursor: default; }
+.art-design-panel .adp-count {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 11px;
+  height: 11px;
+  padding: 0 3px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--paper);
+  font: 600 8px/11px var(--font-mono);
+  text-align: center;
+}
+.art-design-panel .adp-vline {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: var(--border);
+}
+.art-design-panel .adp-collapse svg { transition: transform 0.16s ease; }
+.art-design-panel .adp-collapse.is-collapsed svg { transform: rotate(-90deg); }
+.art-design-panel .adp-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 8px 12px 0;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+.art-design-panel .adp-note.warn {
+  background: color-mix(in srgb, var(--error) 10%, transparent);
+  color: var(--error);
+}
+.art-design-panel .adp-note-dot {
+  flex: 0 0 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.art-design-panel .adp-body {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  padding: 10px 12px 8px;
+  flex-wrap: wrap;
+}
+.art-design-panel .adp-card {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 210px;
+  padding: 9px 10px 8px;
   border: 1px solid var(--border);
-  border-radius: 5px;
-  background: var(--bg, transparent);
-  color: var(--text-1);
-  font-size: 11px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--paper) 55%, transparent);
+}
+.art-design-panel .adp-card-content { flex: 1.35 1 280px; }
+.art-design-panel .adp-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.art-design-panel .adp-card-meta {
+  color: var(--text-3);
+  font-size: 9.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  opacity: 0.75;
 }
 .art-design-panel .adp-textarea {
-  height: auto;
-  padding: 3px 6px;
-  line-height: 1.45;
-  resize: vertical;
-}
-.art-design-panel .adp-input:focus {
+  width: 100%;
+  min-height: 62px;
+  max-height: 120px;
+  box-sizing: border-box;
+  padding: 8px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--text);
+  font: 12px/1.55 var(--font-mono);
   outline: none;
-  border-color: var(--accent);
+  resize: vertical;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
 }
+.art-design-panel .adp-textarea:focus,
+.art-design-panel .adp-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-weak);
+}
+.art-design-panel .adp-textarea:disabled,
 .art-design-panel .adp-input:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+.art-design-panel .adp-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 14px;
+  color: var(--text-3);
+  font-size: 9.5px;
+}
+.art-design-panel .adp-card-foot kbd {
+  padding: 1px 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--paper-3);
+  color: var(--text-3);
+  font: 9px var(--font-mono);
+}
+.art-design-panel .adp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.art-design-panel .adp-label {
+  color: var(--text-3);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+}
+.art-design-panel .adp-input {
+  width: 100%;
+  height: 28px;
+  box-sizing: border-box;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--paper);
+  color: var(--text);
+  font: 11px/1 var(--font-mono);
+  outline: none;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+.art-design-panel .adp-stepper {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.art-design-panel .adp-step {
+  flex: 0 0 26px;
+  width: 26px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--paper-3);
+  color: var(--text-2);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.art-design-panel .adp-step:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.art-design-panel .adp-step:disabled { opacity: 0.35; cursor: default; }
+.art-design-panel .adp-color {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.art-design-panel .adp-color .adp-input { flex: 1 1 auto; min-width: 0; }
+.art-design-panel .adp-swatch {
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+.art-design-panel .adp-swatch.transparent {
+  background-image:
+    linear-gradient(45deg, var(--paper-3) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--paper-3) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--paper-3) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--paper-3) 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+}
+.art-design-panel .adp-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+}
+.art-design-panel .adp-pair .adp-input {
+  padding: 0 6px;
+  font-size: 10px;
+}
+.art-design-panel .adp-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--paper) 40%, transparent);
+}
+.art-design-panel .adp-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-3);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.art-design-panel .adp-status-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--success);
+}
+.art-design-panel .adp-status.dirty { color: var(--accent); }
+.art-design-panel .adp-status.dirty .adp-status-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-weak);
+}
+.art-design-panel .adp-foot-hint {
+  flex: 1 1 auto;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 9.5px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.art-design-panel .adp-apply {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 14px;
+  border: 1px solid var(--accent-border);
+  border-radius: 8px;
+  background: var(--accent-solid);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.art-design-panel .adp-apply:hover:not(:disabled) { background: var(--accent-hover); }
+.art-design-panel .adp-apply:disabled { opacity: 0.38; cursor: default; }
+.art-design-panel .adp-spinner {
+  width: 11px;
+  height: 11px;
+  border: 1.5px solid rgba(255, 255, 255, 0.4);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: adp-spin 0.7s linear infinite;
+}
+@keyframes adp-spin { to { transform: rotate(360deg); } }
+@media (max-width: 900px) {
+  .art-design-panel .adp-body { flex-direction: column; }
+  .art-design-panel .adp-card { min-width: 0; }
+  .art-design-panel .adp-foot-hint { display: none; }
 }

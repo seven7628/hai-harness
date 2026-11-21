@@ -123,13 +123,50 @@
       var style = document.createElement('style');
       style.textContent = [
         '.hover{position:fixed;pointer-events:none;box-sizing:border-box;',
-        'outline:1px solid #4c9ffe;outline-offset:-1px;background:rgba(76,159,254,.10);border-radius:2px;}',
+        'outline:1px solid #4c9ffe;outline-offset:-1px;background:rgba(76,159,254,.10);border-radius:2px;z-index:3;}',
         '.sel{position:fixed;pointer-events:none;box-sizing:border-box;',
-        'outline:1px solid #2f7bd6;outline-offset:-1px;background:rgba(47,123,214,.14);border-radius:2px;}',
+        'outline:1px solid #2f7bd6;outline-offset:-1px;background:rgba(47,123,214,.14);border-radius:2px;z-index:3;}',
         '.marquee{position:fixed;pointer-events:none;box-sizing:border-box;',
         'border:1px dashed #2f7bd6;background:rgba(47,123,214,.08);}',
         '.tag{position:fixed;pointer-events:none;font:11px/16px ui-monospace,SFMono-Regular,Menlo,monospace;',
-        'color:#fff;background:#2f7bd6;padding:0 4px;border-radius:3px;white-space:nowrap;}'
+        'color:#fff;background:#2f7bd6;padding:0 4px;border-radius:3px;white-space:nowrap;z-index:4;}',
+        // 选区聚光（D2-B UX）：四块遮罩围出选中元素，左右两侧额外毛玻璃 —— 参考
+        // 设计工具里"把画布压暗、只留当前对象"的聚焦感。pointer-events:none：遮罩
+        // 只负责看，不能把用户的下一次点击吃掉。
+        '.spot{position:fixed;pointer-events:none;z-index:1;background:rgba(8,10,14,.46);',
+        'transition:left .14s cubic-bezier(.2,.8,.2,1),top .14s cubic-bezier(.2,.8,.2,1),',
+        'width .14s cubic-bezier(.2,.8,.2,1),height .14s cubic-bezier(.2,.8,.2,1);}',
+        // 左右两侧加一层很轻的白色反光 + 毛玻璃：纯压暗在深色页面上会变成一块死黑，
+        // 看不出"玻璃"；这一点反光让边缘像被磨砂玻璃盖住（参考图的左右遮罩质感）。
+        '.spot.side{background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.012)),',
+        'rgba(8,10,14,.30);backdrop-filter:blur(6px) saturate(.82);',
+        '-webkit-backdrop-filter:blur(6px) saturate(.82);box-shadow:inset 0 0 32px rgba(255,255,255,.025);}',
+        '.spot-glow{position:fixed;pointer-events:none;z-index:2;border-radius:6px;',
+        'box-shadow:0 0 0 1px rgba(91,157,255,.78),0 0 0 4px rgba(91,157,255,.10),0 14px 44px rgba(0,0,0,.34);',
+        'transition:left .14s cubic-bezier(.2,.8,.2,1),top .14s cubic-bezier(.2,.8,.2,1),',
+        'width .14s cubic-bezier(.2,.8,.2,1),height .14s cubic-bezier(.2,.8,.2,1);}',
+        '.hai-ctx{position:fixed;width:236px;padding:7px;box-sizing:border-box;',
+        'background:var(--ctx-bg);color:var(--ctx-fg);border:1px solid var(--ctx-line);border-radius:12px;',
+        'box-shadow:0 22px 60px rgba(0,0,0,.42),0 4px 14px rgba(0,0,0,.24),inset 0 1px 0 rgba(255,255,255,.04);',
+        'font:12px/1.45 system-ui,-apple-system,sans-serif;pointer-events:auto;z-index:2147483647;',
+        'animation:hai-ctx-in .12s cubic-bezier(.2,.8,.2,1);transform-origin:top left;}',
+        '@keyframes hai-ctx-in{from{opacity:0;transform:translateY(-3px) scale(.985)}to{opacity:1;transform:none}}',
+        '.hai-ctx-head{padding:7px 9px 8px;margin-bottom:3px;border-bottom:1px solid var(--ctx-line);',
+        'color:var(--ctx-muted);font-size:10px;line-height:1.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+        '.hai-ctx-head b{display:inline-block;max-width:100%;vertical-align:bottom;overflow:hidden;text-overflow:ellipsis;',
+        'color:var(--ctx-fg);font:600 11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;}',
+        '.hai-ctx-item{display:flex;align-items:center;gap:9px;width:100%;height:32px;padding:0 9px;',
+        'border:0;border-radius:7px;background:transparent;color:var(--ctx-fg);font:inherit;',
+        'text-align:left;cursor:pointer;white-space:nowrap;transition:background .1s ease,color .1s ease;}',
+        '.hai-ctx-item:hover,.hai-ctx-item:focus-visible{background:var(--ctx-hover);outline:none;}',
+        '.hai-ctx-item:focus-visible{box-shadow:inset 0 0 0 1px var(--ctx-accent);}',
+        '.hai-ctx-item.primary{background:var(--ctx-accent-weak);color:var(--ctx-accent);font-weight:600;}',
+        '.hai-ctx-item.primary:hover,.hai-ctx-item.primary:focus-visible{background:var(--ctx-accent-hover);}',
+        '.hai-ctx-ico{display:grid;place-items:center;width:17px;height:17px;flex:0 0 17px;border-radius:5px;',
+        'background:var(--ctx-hover);color:var(--ctx-accent);font:600 11px/1 ui-monospace,Menlo,monospace;}',
+        '.hai-ctx-item.primary .hai-ctx-ico{background:var(--ctx-accent);color:var(--ctx-bg);}',
+        '.hai-ctx-key{margin-left:auto;color:var(--ctx-muted);font:10px ui-monospace,Menlo,monospace;letter-spacing:.02em;}',
+        '.hai-ctx-sep{height:1px;margin:5px 7px;background:var(--ctx-line);}'
       ].join('');
       root.appendChild(style);
       root.appendChild(box);
@@ -146,10 +183,30 @@
       return;
     }
     var box = overlay.box;
-    while (box.firstChild) {
-      box.removeChild(box.firstChild);
+    // 聚光遮罩单独保留：hover 每次移动都会 clearMarks，如果连遮罩一起删，鼠标一动
+    // 聚光就闪一下（而且每帧重建 5 个 fixed 层，长页面会明显掉帧）。选区真正清空时
+    // 由 clearSpotlight() 明确收掉。
+    for (var i = box.children.length - 1; i >= 0; i--) {
+      var child = box.children[i];
+      if (child.className && String(child.className).indexOf('spot') === 0) {
+        continue;
+      }
+      box.removeChild(child);
     }
     overlay.marks = [];
+  }
+
+  function clearSpotlight() {
+    if (!overlay) {
+      return;
+    }
+    var box = overlay.box;
+    for (var i = box.children.length - 1; i >= 0; i--) {
+      var child = box.children[i];
+      if (child.className && String(child.className).indexOf('spot') === 0) {
+        box.removeChild(child);
+      }
+    }
   }
 
   function makeMark(className, rect) {
@@ -158,17 +215,17 @@
     el.className = className;
     el.style.left = Math.round(rect.left) + 'px';
     el.style.top = Math.round(rect.top) + 'px';
-    el.style.width = Math.max(0, Math.round(rect.width)) + 'px';
-    el.style.height = Math.max(0, Math.round(rect.height)) + 'px';
+    // 标签是内容宽度，不能沿用矩形宽度：width:0 时背景只剩 8px，文字会飘在元素上。
+    if (className === 'tag') {
+      el.style.width = 'auto';
+      el.style.height = Math.max(0, Math.round(rect.height)) + 'px';
+    } else {
+      el.style.width = Math.max(0, Math.round(rect.width)) + 'px';
+      el.style.height = Math.max(0, Math.round(rect.height)) + 'px';
+    }
     o.box.appendChild(el);
     o.marks.push(el);
     return el;
-  }
-
-  function labelFor(el) {
-    var stamp = el.getAttribute && el.getAttribute('data-src');
-    var tag = (el.tagName || '').toLowerCase();
-    return stamp ? tag + ' · ' + stamp : tag;
   }
 
   function rectOf(el) {
@@ -176,16 +233,75 @@
     return { left: r.left, top: r.top, width: r.width, height: r.height };
   }
 
+  // drawSpotlight 用四块 fixed 遮罩围出当前选区的并集矩形；左右两块加毛玻璃。
+  // 为什么不是一块 `box-shadow: 0 0 0 9999px`：backdrop-filter 只能作用在元素自己的
+  // 盒子上，一整块会把选中元素也糊掉；四块分开才能做到"左右糊、中间清楚"。
+  function drawSpotlight() {
+    if (!state.design || !state.selected.length || !overlay) {
+      return;
+    }
+    var vw = window.innerWidth || 0;
+    var vh = window.innerHeight || 0;
+    if (!vw || !vh) {
+      return;
+    }
+    var left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (var i = 0; i < state.selected.length; i++) {
+      var r = state.selected[i].getBoundingClientRect();
+      if (!r || r.width <= 0 || r.height <= 0) {
+        continue;
+      }
+      left = Math.min(left, r.left);
+      top = Math.min(top, r.top);
+      right = Math.max(right, r.right);
+      bottom = Math.max(bottom, r.bottom);
+    }
+    if (!isFinite(left) || !isFinite(top) || right <= left || bottom <= top) {
+      return;
+    }
+    // 夹到视口内：元素滚出一半时，遮罩不能出现负宽/负高。
+    left = Math.max(0, Math.min(vw, left));
+    right = Math.max(0, Math.min(vw, right));
+    top = Math.max(0, Math.min(vh, top));
+    bottom = Math.max(0, Math.min(vh, bottom));
+    if (right <= left || bottom <= top) {
+      return;
+    }
+    var box = overlay.box;
+    clearSpotlight();
+    function panel(cls, x, y, w, h) {
+      if (w <= 0 || h <= 0) {
+        return;
+      }
+      var el = document.createElement('div');
+      el.className = 'spot' + (cls ? ' ' + cls : '');
+      el.style.left = Math.round(x) + 'px';
+      el.style.top = Math.round(y) + 'px';
+      el.style.width = Math.round(w) + 'px';
+      el.style.height = Math.round(h) + 'px';
+      box.appendChild(el);
+    }
+    panel('', 0, 0, vw, top);                       // 上
+    panel('', 0, bottom, vw, vh - bottom);          // 下
+    panel('side', 0, top, left, bottom - top);      // 左（毛玻璃）
+    panel('side', right, top, vw - right, bottom - top); // 右（毛玻璃）
+    var glow = document.createElement('div');
+    glow.className = 'spot-glow';
+    glow.style.left = Math.round(left) + 'px';
+    glow.style.top = Math.round(top) + 'px';
+    glow.style.width = Math.round(right - left) + 'px';
+    glow.style.height = Math.round(bottom - top) + 'px';
+    box.appendChild(glow);
+  }
+
   function drawSelection() {
     clearMarks();
     for (var i = 0; i < state.selected.length; i++) {
       makeMark('sel', rectOf(state.selected[i]));
     }
-    if (state.selected.length === 1) {
-      var r = state.selected[0].getBoundingClientRect();
-      var tag = makeMark('tag', { left: r.left, top: Math.max(0, r.top - 18), width: 0, height: 18 });
-      tag.textContent = labelFor(state.selected[0]);
-    }
+    // 不再画元素标签：面包屑（`main > h1#hero`）与宿主 Inspector 的身份条已经把
+    // tag/selector/源码位置说全了；再叠一个标签会和面包屑/大标题抢同一块顶部空间。
+    drawSpotlight();
   }
 
   function drawHover(el) {
@@ -966,6 +1082,180 @@
     }
   }
 
+  // —— 右键操作栏（D2-B / UX）——
+  //
+  // 为什么菜单画在页面内而不是宿主 DOM：WebContentsView 恒合成在宿主 DOM 之上，宿主
+  // 的浮层会被预览画面盖住；而菜单必须贴着鼠标出现。放在 Inspector 的 closed shadow
+  // 里既不会被页面样式影响，也不需要把 DOM 结构暴露给页面。
+  function currentMenu() {
+    if (!overlay) {
+      return null;
+    }
+    var root = overlay.root || overlay.host;
+    return root.querySelector ? root.querySelector('#hai-design-menu') : null;
+  }
+
+  function hideContextMenu() {
+    var el = currentMenu();
+    if (!el) {
+      return false;
+    }
+    el.remove();
+    return true;
+  }
+
+  function onMenuKeyDown(ev) {
+    var menu = currentMenu();
+    if (!menu) {
+      return;
+    }
+    var items = [];
+    var all = menu.querySelectorAll('.hai-ctx-item');
+    for (var i = 0; i < all.length; i++) {
+      items.push(all[i]);
+    }
+    if (!items.length) {
+      return;
+    }
+    // closed shadow 的 document.activeElement 会被重定向成 host；要从菜单所在的
+    // shadow root 读真正的焦点项，否则 ↓ 每次都只回到第一项。
+    var root = menu.getRootNode ? menu.getRootNode() : null;
+    var active = root && root.activeElement ? root.activeElement : document.activeElement;
+    var at = items.indexOf(active);
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      var step = ev.key === 'ArrowDown' ? 1 : -1;
+      var next = at < 0 ? 0 : (at + step + items.length) % items.length;
+      items[next].focus();
+      return;
+    }
+    if (ev.key === 'Home' || ev.key === 'End') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      items[ev.key === 'Home' ? 0 : items.length - 1].focus();
+      return;
+    }
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      hideContextMenu();
+    }
+  }
+
+  function ctxButton(menu, label, action, opts) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'hai-ctx-item' + (opts && opts.primary ? ' primary' : '');
+    b.setAttribute('role', 'menuitem');
+    if (opts && opts.icon) {
+      var ico = document.createElement('span');
+      ico.className = 'hai-ctx-ico';
+      ico.textContent = opts.icon;
+      b.appendChild(ico);
+    }
+    var txt = document.createElement('span');
+    txt.textContent = label;
+    b.appendChild(txt);
+    if (opts && opts.key) {
+      var k = document.createElement('span');
+      k.className = 'hai-ctx-key';
+      k.textContent = opts.key;
+      b.appendChild(k);
+    }
+    b.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (action === 'parent') {
+        var parent = navParent(menu.__el);
+        if (parent) {
+          hideContextMenu();
+          selectElement(parent, 'context-parent');
+        }
+        return;
+      }
+      var payload = basePayload();
+      payload.action = action;
+      payload.selector = cssPath(menu.__el);
+      payload.dataSrc = menu.__el.getAttribute ? menu.__el.getAttribute('data-src') || '' : '';
+      payload.tag = (menu.__el.tagName || '').toLowerCase();
+      send('context_action', payload);
+      hideContextMenu();
+    });
+    menu.appendChild(b);
+    return b;
+  }
+
+  function showContextMenu(x, y, el) {
+    hideContextMenu();
+    var ov = ensureOverlay();
+    var root = ov.root || ov.host;
+    var menu = document.createElement('div');
+    menu.id = 'hai-design-menu';
+    menu.className = 'hai-ctx';
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', '元素操作');
+    menu.__el = el;
+    var dark = themeOf() === 'dark';
+    menu.style.setProperty('--ctx-bg', dark ? 'rgba(35,29,26,.98)' : 'rgba(255,251,247,.99)');
+    menu.style.setProperty('--ctx-fg', dark ? '#f0e9e4' : '#1b1917');
+    menu.style.setProperty('--ctx-muted', dark ? '#ada19a' : '#6b625b');
+    menu.style.setProperty('--ctx-line', dark ? '#42382f' : '#e6ddd5');
+    menu.style.setProperty('--ctx-hover', dark ? 'rgba(240,233,228,.08)' : 'rgba(27,25,23,.06)');
+    menu.style.setProperty('--ctx-accent', dark ? '#d97a66' : '#b23a2c');
+    menu.style.setProperty('--ctx-accent-weak', dark ? 'rgba(217,122,102,.14)' : 'rgba(178,58,44,.09)');
+    menu.style.setProperty('--ctx-accent-hover', dark ? 'rgba(217,122,102,.22)' : 'rgba(178,58,44,.14)');
+
+    var head = document.createElement('div');
+    head.className = 'hai-ctx-head';
+    var strong = document.createElement('b');
+    strong.textContent = (el.tagName || '').toLowerCase() + (el.id ? '#' + el.id : '');
+    head.appendChild(strong);
+    var src = el.getAttribute ? el.getAttribute('data-src') || '' : '';
+    if (src) head.appendChild(document.createTextNode('  ' + src));
+    menu.appendChild(head);
+
+    ctxButton(menu, '引用到会话', 'reference', { primary: true, icon: '↗', key: '⌘↵' });
+    var sep1 = document.createElement('div'); sep1.className = 'hai-ctx-sep'; menu.appendChild(sep1);
+    ctxButton(menu, '改文案', 'focus_text', { icon: 'T' });
+    ctxButton(menu, '改颜色', 'focus_color', { icon: '◐' });
+    ctxButton(menu, '改字号', 'focus_font-size', { icon: 'Aa' });
+    ctxButton(menu, '选中父级', 'parent', { icon: '↑', key: '↑' });
+    var sep2 = document.createElement('div'); sep2.className = 'hai-ctx-sep'; menu.appendChild(sep2);
+    ctxButton(menu, '复制选择器', 'copy_selector', { icon: '⧉' });
+    ctxButton(menu, '在源码中打开', 'open_source', { icon: '</>' });
+    var sep3 = document.createElement('div'); sep3.className = 'hai-ctx-sep'; menu.appendChild(sep3);
+    ctxButton(menu, '退出设计模式', 'exit_design', { icon: '×', key: 'Esc' });
+
+    root.appendChild(menu);
+    var r = menu.getBoundingClientRect();
+    var left = Math.max(8, Math.min(x, (window.innerWidth || 0) - r.width - 8));
+    var top = Math.max(8, Math.min(y, (window.innerHeight || 0) - r.height - 8));
+    menu.style.left = Math.round(left) + 'px';
+    menu.style.top = Math.round(top) + 'px';
+    menu.addEventListener('keydown', onMenuKeyDown);
+    var first = menu.querySelector('.hai-ctx-item');
+    if (first) first.focus();
+  }
+
+  function onContextMenu(ev) {
+    if (!state.enabled || !state.design) {
+      return;
+    }
+    if (overlay && overlay.host &&
+        ((ev.composedPath && ev.composedPath().indexOf(overlay.host) >= 0) || ev.target === overlay.host)) {
+      return;
+    }
+    var el = hitTarget(ev);
+    if (!el) {
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    selectElement(el, 'context');
+    showContextMenu(ev.clientX, ev.clientY, el);
+  }
+
   // —— 开关的**唯一出口**（宿主消息与 `__HAI_INSPECTOR__` 句柄共用）——
   //
   // 为什么句柄也必须发事件：前端 store 的 `enabled` **只认** `inspector_enabled`
@@ -985,6 +1275,7 @@
     // 会出现"点选不生效但胶囊还在"的半开状态。
     state.design = false;
     hidePill();
+    clearSpotlight();
     // 还没落盘的乐观预览一起撤销：用户退出了设计模式，页面上的改动没有任何入口
     // 再提交，留着它就是在骗用户"已经改了"（落盘成功的那些会被新版本重载换掉）。
     clearPreviewPatches();
@@ -1339,6 +1630,20 @@
     if (!state.enabled) {
       return;
     }
+    // 菜单自己处理方向键/Esc：document capture 先到，不 return 会把 ↓ 当成"选子级"。
+    // closed shadow 里的 target 到 document 时被重定向成 host，必须看 composedPath。
+    var menu = currentMenu();
+    var menuPath = menu && ev.composedPath ? ev.composedPath() : [];
+    var inMenu = !!(menu && (menuPath.indexOf(menu) >= 0 || document.activeElement === overlayHost()));
+    if (inMenu) {
+      return;
+    }
+    if (menu && ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      hideContextMenu();
+      return;
+    }
     if (state.design && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
       if (moveSelection(ev.key === 'ArrowUp' ? 'up' : 'down')) {
         ev.preventDefault();
@@ -1515,6 +1820,7 @@
     if (leaves.length === 0) {
       // 无 DOM 可引用（canvas / 跨域 iframe / closed shadow）→ 区域引用（§14.9 第 5 条）。
       clearMarks();
+      clearSpotlight();
       makeMark('marquee', rect);
       state.selected = [];
       var regionRef = {
@@ -1631,6 +1937,7 @@
     state.selectedKind = '';
     hideCrumb();
     clearMarks();
+    clearSpotlight();
     // 清空也是一次"选区变化"（kind:'none' + 空 refs），不另造一个只在页面侧存在的
     // 消息类型：宿主/前端只需要认识 selection_changed 一条。
     var payload = basePayload();
@@ -1672,13 +1979,38 @@
     } catch (_) { /* 同上 */ }
   });
 
+  // 点菜单外任意位置：先收菜单，再让这次点击照常选元素。用 pointerdown 而不是
+  // mousedown：触控板/笔也走同一条，且早于页面自己的 mousedown 处理器。
+  function onDocPointerDown(ev) {
+    var menu = currentMenu();
+    if (!menu) {
+      return;
+    }
+    var path = ev.composedPath ? ev.composedPath() : [];
+    if (path.indexOf(menu) >= 0) {
+      return;
+    }
+    // closed shadow 在部分 Chromium 版本上会把 composedPath 截到 host：坐标兜底，
+    // 否则点菜单项会先被这里收掉，菜单看起来"点了没反应"。
+    var r = menu.getBoundingClientRect();
+    if (ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom) {
+      return;
+    }
+    hideContextMenu();
+  }
+
   var passive = { capture: true, passive: false };
+  document.addEventListener('contextmenu', onContextMenu, true);
+  document.addEventListener('pointerdown', onDocPointerDown, true);
   document.addEventListener('mousedown', onMouseDown, passive);
   document.addEventListener('mousemove', onMouseMove, passive);
   document.addEventListener('mouseup', onMouseUp, passive);
   document.addEventListener('click', onClick, true);
   document.addEventListener('dragstart', onDragStart, true);
   document.addEventListener('keydown', onKeyDown, true);
+  // 滚动/改窗口大小时菜单的坐标就失效了：收起比让它飘在错的位置好。
+  window.addEventListener('scroll', hideContextMenu, true);
+  window.addEventListener('resize', hideContextMenu);
 
   window.addEventListener('message', function (ev) {
     var d = ev.data;
@@ -1759,6 +2091,34 @@
         out.push({ index: Number(nodes[i].getAttribute('data-crumb')), text: nodes[i].textContent, x: r.left, y: r.top, width: r.width, height: r.height });
       }
       return out;
+    },
+    // 右键菜单的只读快照（测试/宿主）：菜单在 closed shadow 里，外部拿不到 DOM；
+    // 真鼠标点击菜单项需要每项的屏幕矩形，和 crumbSegments 同一处置。
+    menuSnapshot: function () {
+      var menu = currentMenu();
+      if (!menu) {
+        return null;
+      }
+      var r = menu.getBoundingClientRect();
+      var nodes = menu.querySelectorAll('.hai-ctx-item');
+      var items = [];
+      for (var i = 0; i < nodes.length; i++) {
+        var b = nodes[i].getBoundingClientRect();
+        items.push({
+          label: String(nodes[i].textContent || '').trim(),
+          primary: nodes[i].className.indexOf('primary') >= 0,
+          x: b.left,
+          y: b.top,
+          width: b.width,
+          height: b.height
+        });
+      }
+      var root = menu.getRootNode ? menu.getRootNode() : null;
+      var active = root && root.activeElement ? root.activeElement : document.activeElement;
+      return {
+        x: r.left, y: r.top, width: r.width, height: r.height, items: items,
+        active: active && active.textContent ? String(active.textContent).trim() : ''
+      };
     },
     selectBySelector: selectBySelector,
     selectBySelectors: selectBySelectors,

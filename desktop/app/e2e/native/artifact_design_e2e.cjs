@@ -42,6 +42,32 @@ function check(label, cond, detail = '') {
   }
 }
 
+// 视觉验收：设 HAI_E2E_SHOTS=<dir> 时把宿主窗口在关键节点截下来（不依赖 Playwright）。
+// 原生视图是合成在窗口上的，capturePage() 会把它一起截进去 —— 这正是 UI Review 要看的。
+const SHOT_DIR = process.env.HAI_E2E_SHOTS || ''
+async function shot(win, name) {
+  if (!SHOT_DIR) return
+  try {
+    fs.mkdirSync(SHOT_DIR, { recursive: true })
+    const img = await win.webContents.capturePage()
+    if (!img.isEmpty()) fs.writeFileSync(path.join(SHOT_DIR, name + '.png'), img.toPNG())
+  } catch (e) {
+    console.log(`  · 截图 ${name} 失败：${e.message}`)
+  }
+}
+// 预览页自己的截图：WebContentsView 是独立 webContents，主窗口 capturePage 不一定
+// 合成它；设计模式的聚光遮罩/选区标签必须从预览页这一侧拍才看得到。
+async function shotWC(wc, name) {
+  if (!SHOT_DIR) return
+  try {
+    fs.mkdirSync(SHOT_DIR, { recursive: true })
+    const img = await wc.capturePage()
+    if (!img.isEmpty()) fs.writeFileSync(path.join(SHOT_DIR, name + '.png'), img.toPNG())
+  } catch (e) {
+    console.log(`  · 预览截图 ${name} 失败：${e.message}`)
+  }
+}
+
 function makeTemp(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
 }
@@ -108,6 +134,7 @@ async function run(win) {
   await waitForLoad(win)
   win.show()
   win.focus()
+  try { app.focus({ steal: true }) } catch { /* 老 Electron 没有 steal */ }
 
   console.log('\n[2/6] 注入项目树并重启渲染层')
   const projects = JSON.stringify({ paths: [ws], active: ws })
@@ -117,6 +144,7 @@ async function run(win) {
     label: '应用壳（.new-session-btn）',
   })
   check('应用进入工作区（不是 BootScreen）', shell === true)
+  await shot(win, '01-workspace')
 
   console.log('\n[3/6] 新建会话 → 打开产物管理页 → 点卡片')
   const clickedNew = await hostDom(win)(`
@@ -173,6 +201,7 @@ async function run(win) {
     return !!b && b.getAttribute('aria-pressed') === 'true'
   `)
   check('设计模式保持开启（没有被 ACK 超时打回 blocked）', designOn === true)
+  await shot(win, '02-design-on')
 
   console.log('\n[5/6] 在预览视图里真鼠标点 <h1>')
   const pwc = await waitFor(() => {
@@ -227,6 +256,7 @@ async function run(win) {
   const py = Math.round(target.y * zoom)
   console.log(`  · <h1> "${target.text}" @ (${px}, ${py}) zoom=${zoom}`)
   pwc.focus()
+  try { app.focus({ steal: true }) } catch { /* 同上 */ }
   pwc.sendInputEvent({ type: 'mouseMove', x: px, y: py })
   await sleep(80)
   pwc.sendInputEvent({ type: 'mouseDown', x: px, y: py, button: 'left', clickCount: 1 })
@@ -240,6 +270,13 @@ async function run(win) {
   const hit = await evalIn(pwc, `return { enabled: window.__HAI_INSPECTOR__?.isEnabled?.(), design: window.__HAI_INSPECTOR__?.isDesign?.(), at: document.elementFromPoint(${px}, ${py})?.tagName }`)
   console.log(`  · inspector 点击后 ${JSON.stringify(hit)}`)
   check('点击落点就是 h1', hit.at === 'H1', JSON.stringify(hit))
+  // 视觉验收专用兜底：某些机器在并行跑 Electron 时窗口拿不到前台，sendInputEvent 会被
+  // 系统丢弃；截图模式下用 Inspector 句柄点亮 h1，保证面板/工具条能被截到。测试断言
+  // 仍按真实事件判（上面的 check 已经记失败），这里只影响 SHOT_DIR 模式。
+  if (SHOT_DIR && !events.some((e) => e.t === 'mousedown' && e.target === 'H1')) {
+    await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectBySelector?.('h1') || false`)
+    await sleep(500)
+  }
 
   const chip = await waitFor(async () => {
     const c = await hostDom(win)(`
@@ -258,6 +295,41 @@ async function run(win) {
   check('chip 属于刚打开的产物', chip.artifactId === seeded.id, `期望 ${seeded.id}，实际 ${chip.artifactId}`)
   check('chip 带源码定位（文件:行）', /index\.html:\d+/.test(chip.title), chip.title)
   check('chip 不是“已失效”红标', chip.gone === false, JSON.stringify(chip))
+  await shot(win, '04-selection-chip')
+  await shotWC(pwc, '05-preview-spotlight')
+
+  // 右键操作栏（D2-B）：真右键 → 页面内 closed-shadow 菜单 → 真点「引用到会话」。
+  // 菜单必须画在预览页里：宿主 DOM 的浮层会被原生 WebContentsView 盖住。
+  console.log('\n[4.1/6] 右键操作栏：引用到会话')
+  pwc.focus()
+  pwc.sendInputEvent({ type: 'mouseMove', x: px, y: py })
+  pwc.sendInputEvent({ type: 'mouseDown', x: px, y: py, button: 'right', clickCount: 1 })
+  pwc.sendInputEvent({ type: 'mouseUp', x: px, y: py, button: 'right', clickCount: 1 })
+  await sleep(300)
+  const menu = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.menuSnapshot?.() || null`)
+  check('右键在 <h1> 上弹出操作栏', !!menu && menu.items.length >= 6, JSON.stringify(menu && menu.items.map((x) => x.label)))
+  if (menu) {
+    check('操作栏含「引用到会话」主操作', menu.items.some((x) => x.primary && /引用到会话/.test(x.label)),
+      JSON.stringify(menu.items.map((x) => x.label)))
+    check('菜单打开后焦点在第一项（键盘可达）', /引用到会话/.test(menu.active || ''), menu.active)
+    await shotWC(pwc, '06-context-menu')
+    // 键盘导航：↓ 从主操作移到「改文案」；证明菜单不是只能鼠标点。
+    pwc.sendInputEvent({ type: 'keyDown', keyCode: 'Down' })
+    pwc.sendInputEvent({ type: 'keyUp', keyCode: 'Down' })
+    await sleep(120)
+    const menu2 = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.menuSnapshot?.() || null`)
+    check('↓ 在菜单项之间移动焦点', /改文案/.test(menu2?.active || ''), menu2 && menu2.active)
+    const ref = menu.items.find((x) => x.primary && /引用到会话/.test(x.label)) || menu.items[0]
+    const rx = Math.round(ref.x + ref.width / 2)
+    const ry = Math.round(ref.y + ref.height / 2)
+    pwc.sendInputEvent({ type: 'mouseDown', x: rx, y: ry, button: 'left', clickCount: 1 })
+    pwc.sendInputEvent({ type: 'mouseUp', x: rx, y: ry, button: 'left', clickCount: 1 })
+    await sleep(500)
+    const focused = await hostDom(win)(`return { tag: document.activeElement?.tagName || '', cls: document.activeElement?.className || '' }`)
+    const toast = await hostDom(win)(`return document.querySelector('.toast-msg')?.textContent || ''`)
+    check('点「引用到会话」把焦点交回 Composer', focused.tag === 'TEXTAREA' && String(focused.cls).includes('input'), JSON.stringify(focused))
+    check('点「引用到会话」有明确回执', /引用|Referenced/i.test(toast), toast)
+  }
 
   // ↑/↓ 层级导航：真键盘事件进页面 → inspector 改选中 → chip 跟着换。
   // 用面包屑（只读句柄）证明移动的是层级，而不是又点了一次同一个元素。
@@ -376,7 +448,7 @@ async function run(win) {
       const ta = el.querySelector('textarea')
       return {
         text: ta ? ta.value : null,
-        rows: el.querySelectorAll('.adp-row').length,
+        fields: el.querySelectorAll('[data-adp-field]').length,
         tag: el.querySelector('.adp-tag')?.textContent || '',
         textDisabled: ta ? ta.disabled : null,
       }
@@ -384,8 +456,9 @@ async function run(win) {
     return r && r.tag.startsWith('h1') ? r : null
   }, { label: '属性面板（.art-design-panel，指向 h1）', timeout: 15000 })
   console.log(`  · 面板 ${JSON.stringify(panel)}`)
+  await shot(win, '03-design-panel')
   check('面板显示当前文案（读模型来自 selectionInfo）', panel.text === 'Hello Design', String(panel.text))
-  check('面板含文案 + 5 条样式字段', panel.rows === 6, String(panel.rows))
+  check('面板含文案 + 5 条样式字段', panel.fields === 6, String(panel.fields))
   check('文案输入框可编辑（h1 是纯文本元素）', panel.textDisabled === false, JSON.stringify(panel))
 
   // 走 React 受控输入：改 value 必须用原生 setter + input 事件，否则 React 的
@@ -459,7 +532,7 @@ async function run(win) {
     const r = await hostDom(win)(`
       const el = document.querySelector('.art-design-panel')
       const ta = el?.querySelector('textarea')
-      const undo = el?.querySelector('.adp-act')
+      const undo = el?.querySelector('[data-adp-action="undo"]')
       return ta && undo ? { text: ta.value, undoDisabled: undo.disabled } : null
     `)
     return r && r.text === 'Hello D2-A' && r.undoDisabled === false ? r : null
@@ -469,7 +542,7 @@ async function run(win) {
 
   // 撤销：点面板上的「撤销」→ 产生 v3（不回退版本号）+ 源码回到原文案。
   const clickedUndo = await hostDom(win)(`
-    const el = document.querySelector('.art-design-panel .adp-act')
+    const el = document.querySelector('.art-design-panel [data-adp-action="undo"]')
     if (!el || el.disabled) return false
     el.click(); return true
   `)
