@@ -6476,6 +6476,13 @@ var artifactStoreProvider func(ws string) (*artifacts.Store, error)
 // **不持有第二份引用表** —— 引用表的唯一事实源永远在 manager.selections。
 var artifactRefsProvider func(sid string) []builtin.SelectionRef
 
+// artifactPublishedHook 发布事件出口（nil = 不推事件）。
+//
+// 与 artifactStoreProvider 同一个理由：工具在 newSessionEngineAt 里注册，那里没有 manager。
+// 唯一写者是 serve()，此后只读。推给渲染层的是一条 `artifact_published` 事件，
+// 前端据此在"非当前会话"里只出未读点、不抢视线（§20.3）。
+var artifactPublishedHook func(ws, sid, artifactID string, version int)
+
 // artifactWSKey 版本库的稳定工作区键（= 工作区真实路径）。
 //
 // 与 artifactWorkspace 同口径（EvalSymlinks）：同一个项目经软链接打开时必须落进同一份
@@ -6592,6 +6599,12 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 				// 不接这一条时工具恒返回空列表 —— 模型看不到用户刚选的元素，
 				// "选中→引用→编辑"这条链就断在最后一跳（此前 Refs 为 nil）。
 				Refs: artifactRefsProvider,
+				// 非当前会话发布时只出未读点、不抢视线（§20.3）：事件带 sid，前端据此判断。
+				OnPublished: func(psid, aid string, ver int) {
+					if artifactPublishedHook != nil {
+						artifactPublishedHook(workspace, psid, aid, ver)
+					}
+				},
 			}) {
 				eng.RegisterTool(context.Background(), t)
 			}
@@ -7757,6 +7770,16 @@ func serve() error {
 	artifactStoreProvider = m.artifactStore
 	// 选区引用投影（§6.1 artifact_refs_get）：与引用表同一实例，只在读取时复制字段。
 	artifactRefsProvider = m.artifactSelectionRefs
+	// 发布事件出口（§20.3 会话作用域未读点）。
+	artifactPublishedHook = func(ws, sid, artifactID string, version int) {
+		m.out.writeLine(map[string]any{
+			"event_type":  "artifact_published",
+			"workspace":   ws,
+			"session_id":  sid,
+			"artifact_id": artifactID,
+			"version":     version,
+		})
+	}
 	// 会话文件维护清扫（后台）：把「已结束、不会再被写入」的会话文件里
 	// 攒下的 O(N²) 一次性收掉（实测子智能体 journal 13.4GB / 主会话 jsonl 6.8GB）。
 	//

@@ -770,6 +770,14 @@ func (m *manager) artifactCmdPublish(c command) {
 	// 自检观察（§15）：这一轮跑完后，如果预览页报了运行时报错，就把事实回灌一次。
 	// 登记在 publish 之后而不是 AgentEnd 里翻事件：只有"发布过"的才值得自检。
 	m.rememberPublishedArtifact(ws, strings.TrimSpace(str(c.Payload, "session_id")), a.ID, a.Latest)
+	// 发布事件（§20.3）：前端据此在**非当前会话**里只出未读点，不在用户眼前掀开右栏。
+	m.out.writeLine(map[string]any{
+		"event_type":  "artifact_published",
+		"workspace":   ws,
+		"session_id":  strings.TrimSpace(str(c.Payload, "session_id")),
+		"artifact_id": string(a.ID),
+		"version":     a.Latest,
+	})
 	m.resp(c, true, "", map[string]any{
 		"ok":          true,
 		"artifact_id": string(a.ID),

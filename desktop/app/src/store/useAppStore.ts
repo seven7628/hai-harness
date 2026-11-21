@@ -3483,6 +3483,13 @@ export interface AppState {
    * 打开时就已知（artifact_cmd_preview 回 VERSION_GONE）的，写在这里。
    */
   artifactGone: Record<string, boolean>
+  /**
+   * 未读的产物发布（artifactId → 次数；§20.3 会话作用域）。
+   *
+   * 只记"**别的会话**发布过、用户还没去管理页看"的那些：在当前会话发布不需要提示
+   * （卡片就在眼前），而别的会话发布若什么都不显示，用户会以为没发布成功。
+   */
+  artifactUnread: Record<string, number>
   // 封面缓存（键 = `${id}@${hash}`，LRU 200）：键里带哈希，所以「同一 id 换了封面」自然
   // 分两条记录 —— 用 id 当键就得在每次版本变更时手工失效，漏一次就是旧图配新标题。
   artifactCovers: Map<string, string>
@@ -3984,6 +3991,10 @@ export interface AppState {
    * 而"跨工作区丢弃 / none 清空 / 立刻同步 bridge"这三条都值得单测。
    */
   applyArtifactSelection(workspace: string, message: unknown): void
+  /** 记录一次发布事件（§20.3）：非当前会话 → 未读计数 +1；当前会话 → 忽略。 */
+  noteArtifactPublished(workspace: string, sessionID: string, artifactID: string): void
+  /** 清空未读（进管理页 = 已看）。 */
+  clearArtifactUnread(): void
   /**
    * 导出一个版本快照（§16）。成功 → toast「已导出」+ 在访达里定位；失败按错误码给文案。
    *
@@ -5683,6 +5694,14 @@ export function dispatchEvent(raw: AnyEvent): void {
       // 空 refs 也必须走到这里（用户清空选区 ⇒ chip 消失）。
       // 跨工作区的事件直接丢：另一个工作区的产物 id 在本会话里不存在，留着只会在发送时
       // 变成"产物不存在"，而用户根本没在当前页面选过任何东西。
+      case 'artifact_published': {
+        getState().noteArtifactPublished(
+          String(raw.workspace ?? ''),
+          String(raw.session_id ?? ''),
+          String(raw.artifact_id ?? ''),
+        )
+        break
+      }
       case 'artifact_selection': {
         getState().applyArtifactSelection(String(raw.workspace ?? ''), raw.message)
         break
@@ -10671,6 +10690,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   artifactViewMeta: {},
   artifactChips: [],
   artifactGone: {},
+  artifactUnread: {},
   settings: DEFAULT_SETTINGS,
   meshStatus: null,
   toast: null,
@@ -13259,7 +13279,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 也不动右栏标签 —— 管理页是独立全屏子页，与 Skills/Cron 同构（§27-16/17）。
   openArtifacts: (id) => {
     const cur = get().artifacts
-    set({ inArtifacts: true, artifacts: { ...cur, highlightId: id } })
+    // 进管理页 = 已看：未读点在这里清（而不是在卡片渲染时清 —— 那样滚过一遍就没了，
+    // 用户还没真正看到新版本）。
+    set({ inArtifacts: true, artifacts: { ...cur, highlightId: id }, artifactUnread: {} })
     // 列表由页面挂载时的刷新负责（与 SkillsPage 一致）：这里重拉会让「打开 → 立刻又拉一次」。
   },
   closeArtifacts: () => set({ inArtifacts: false }),
@@ -13388,6 +13410,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 失败不打扰用户：chip 仍在，发送时 bridge 会回 BAD_REQUEST，前端按错误码提示。
     void get().syncArtifactChips()
   },
+  noteArtifactPublished: (workspace, sessionID, artifactID) => {
+    const st = get()
+    const cur = st.workspace ?? ''
+    const ws = String(workspace ?? '')
+    if (ws && cur && ws.replace(/\/+$/, '') !== cur.replace(/\/+$/, '')) return
+    if (!artifactID) return
+    // 当前会话的发布：卡片就在眼前，不再加未读点（否则每次发布都"有人找你"）。
+    if (sessionID && sessionID === st.activeSessionId) return
+    set((s) => ({ artifactUnread: { ...s.artifactUnread, [artifactID]: (s.artifactUnread[artifactID] ?? 0) + 1 } }))
+  },
+  clearArtifactUnread: () => set({ artifactUnread: {} }),
   // syncArtifactChips：把**当前** chips 全量写给 bridge（replace 语义）。
   //
   // 为什么是全量而不是"加一条/删一条"：引用表的真相在前端 chip 列表（用户看得见、删得掉）。

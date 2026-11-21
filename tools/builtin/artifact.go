@@ -125,6 +125,10 @@ type ArtifactDeps struct {
 	Store   *artifacts.Store
 	Refs    func(sid string) []SelectionRef
 	Session func() string
+	// OnPublished 发布成功后的宿主回调（可选）：bridge 用它推 artifact_published 事件，
+	// 前端据此在**别的会话**发布时只出未读点、不抢视线（§20.3 会话作用域）。
+	// 参数：sessionID、artifactID、version。nil = 不通知（SDK/测试装配）。
+	OnPublished func(sid, artifactID string, version int)
 }
 
 // NewArtifactTools 造 Phase 1 的七个产物工具（注册顺序与 §6.1 表一致）。
@@ -394,6 +398,10 @@ func (s *artifactTools) publishFiles(entry string, files map[string][]byte, titl
 		default:
 			return fail(codePublishFailed, "publish failed: "+err.Error()), false
 		}
+	}
+	// 通知宿主（§20.3）：把"谁发布的、哪一版"交给 bridge，让它在非当前会话时只出未读点。
+	if s.d.OnPublished != nil {
+		s.d.OnPublished(s.d.Session(), string(art.ID), art.Latest)
 	}
 	return ok(map[string]any{
 		"artifact_id": string(art.ID),

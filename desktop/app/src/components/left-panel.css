@@ -1,0 +1,4 @@
+
+/* 产物入口未读点（§20.3）：只表示"别的会话发布过新版本"，点击进管理页即清。
+   与 .dot 的区别：那个是会话状态（active/running/done），这个是"有新东西"。 */
+.nav-unread { width: 6px; height: 6px; border-radius: 50%; background: var(--acc, #7aa2ff); margin-left: 6px; flex: none; }

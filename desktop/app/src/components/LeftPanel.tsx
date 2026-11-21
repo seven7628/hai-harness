@@ -76,6 +76,8 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
   }
   const openCron = useAppStore((s) => s.openCron)
   const openArtifacts = useAppStore((s) => s.openArtifacts)
+  // 产物未读总数（§20.3）：别的会话发布过、用户还没进过管理页。
+  const artifactUnreadCount = useAppStore((s) => Object.keys(s.artifactUnread ?? {}).length)
   const openSettings = useAppStore((s) => s.openSettings)
   const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace)
   const toggleWorkspacePin = useAppStore((s) => s.toggleWorkspacePin)
@@ -654,7 +656,11 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
                 files 视图本身有「返回任务」（即回到工作区）入口。 */}
             {/* 产物排在第一个（§27-16）：它比技能/定时任务更常被回看 —— 技能装上就不动，
                 产物每轮都变。图标用 LayersIcon：图标集里没有 Package/Box，层叠与「版本库」同义。 */}
-            <button className="nav-item" onClick={() => openArtifacts()}><LayersIcon size={15} /> {t('left.artifacts')}</button>
+            <button className="nav-item" onClick={() => openArtifacts()}>
+              <LayersIcon size={15} /> {t('left.artifacts')}
+              {/* §20.3：别的会话发布过产物 → 这里一个小点（不抢视线、不掀面板）。 */}
+              {artifactUnreadCount > 0 && <span className="nav-unread" aria-label={t('left.artifactsUnread').replace('{n}', String(artifactUnreadCount))} />}
+            </button>
             <button className="nav-item" onClick={openSkills}><Sparkles /> {t('left.skills')}</button>
             <button className="nav-item" onClick={openCron}><Clock /> {t('left.cron')}</button>
             <button className="nav-item" onClick={openSettings}><Gear /> {t('left.settings')}</button>
@@ -728,7 +734,10 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
           </button>
           <div className="rail-spacer" />
           <div className="rail-bottom">
-            <button className="rbtn" data-tip={t('left.artifacts')} onClick={() => { toggleLeft(); openArtifacts() }} aria-label={t('left.artifacts')}><LayersIcon size={15} /></button>
+            <button className="rbtn" data-tip={t('left.artifacts')} onClick={() => { toggleLeft(); openArtifacts() }} aria-label={t('left.artifacts')}>
+              <LayersIcon size={15} />
+              {artifactUnreadCount > 0 && <span className="nav-unread" />}
+            </button>
             <button className="rbtn" data-tip={t('left.skills')} onClick={() => { toggleLeft(); openSkills() }} aria-label={t('left.skills')}><Sparkles /></button>
             <button className="rbtn" data-tip={t('left.cron')} onClick={() => { toggleLeft(); openCron() }} aria-label={t('left.cron')}><Clock /></button>
             <button className="rbtn" data-tip={t('left.settings')} onClick={openSettings} aria-label={t('left.settings')}><Gear /></button>

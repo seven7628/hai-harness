@@ -156,6 +156,24 @@ async function main() {
   assert(goneKeys.includes(`artifact:${ID}@v99`),
     `版本被回收时必须记下失效标记（否则标签里显示的是宿主 404 文本）：实际 ${JSON.stringify(goneKeys)}`)
 
+  // ===== 场景 4c：发布事件的未读语义（§20.3 会话作用域）=====
+  reset()
+  useAppStore.setState({ artifactUnread: {} })
+  // 当前会话的发布 → 不加未读（卡片就在眼前）
+  useAppStore.getState().noteArtifactPublished(WS, 's1', 'art_1')
+  assert(Object.keys(useAppStore.getState().artifactUnread).length === 0, '当前会话发布不该产生未读点')
+  // 别的会话的发布 → 未读 +1，且累加
+  useAppStore.getState().noteArtifactPublished(WS, 's2', 'art_1')
+  useAppStore.getState().noteArtifactPublished(WS, 's2', 'art_2')
+  assert(useAppStore.getState().artifactUnread.art_1 === 1 && useAppStore.getState().artifactUnread.art_2 === 1,
+    `别的会话发布应产生未读：${JSON.stringify(useAppStore.getState().artifactUnread)}`)
+  // 别的 workspace → 丢弃
+  useAppStore.getState().noteArtifactPublished('/other/ws', 's2', 'art_9')
+  assert(useAppStore.getState().artifactUnread.art_9 === undefined, '别的工作区的发布事件必须丢弃')
+  // 进管理页 = 已看 → 清空
+  useAppStore.getState().openArtifacts()
+  assert(Object.keys(useAppStore.getState().artifactUnread).length === 0, '进管理页必须清空未读')
+
   // ===== 场景 5：过期横幅判定（E4）=====
   await stalenessCases(artifactStalenessOf)
 
