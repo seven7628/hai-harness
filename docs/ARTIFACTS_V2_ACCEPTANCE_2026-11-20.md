@@ -38,6 +38,9 @@
 | `1426f45` | **X2**：`artifact_cmd_export` + `artifact_export` 工具（格式/落点/命名只写一份，HTML 剥注入、Markdown warnings、ZIP 只含快照） |
 | `48bba82` | **X2 前端入口**：管理页菜单 3 项导出 + IPC + 成功定位文件 + warnings 可见 + 只读置灰 |
 | `9627da9` | **V1 采集端**：inspector `onerror`/`unhandledrejection` → 宿主 `runtime_error` → 版本级记录 → `artifact_cmd_get.runtime_errors`（去重/上限/版本隔离） |
+| `3c37cbd` | **V1 展示**：详情抽屉「运行时报错（自检）」区块（老 bridge 缺字段→隐藏；空数组→「没有运行时报错」） |
+| `b99571e` | **V1 回灌**：发布登记 → 报错 → 根 run 收尾自动再修一轮（≤2 轮，正文只给事实与修复指引） |
+| `e605568` | **E4 过期横幅**：标签钉住版本落后 → 顶部横幅 +「打开 vN」（判定纯函数，5 种边界都不瞎猜） |
 
 **可用**：产物可发现（bash/脚本/rm/mv 都能检出）→ 可版本化 → 可管理（卡片/封面/搜索/排序/重命名/删除/只读态）
 → 可预览（签名 URL + view_token + SSE reload + inspector 注入）→ 可引用（`artifact_cmd_selection` →

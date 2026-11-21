@@ -3602,6 +3602,8 @@ Wave 2（选区/守卫/预览宿主/工具/导出）已合并进 `main`，随后
 | 23 | §9.3 选区「页面 → 宿主」通道 | inspector 只在 CDP binding / iframe postMessage 时能上报；顶层视图里两条都不成立，消息**静默丢弃** | 已补：同源 `fetch` POST 到**已验签的文档路径**（复用视图 Cookie，鉴权面不扩大）+ 1s 节流；`artifact_cmd_selection` 增 `replace` 全量语义 |
 | 24 | §5.6 被引用版本不回收 | `SetVersionReferenced` 全仓零调用点，`refs` 只在内存 | 已补：选区提交 pin（磁盘标记 `<id>/v<N>/pinned`，跨重启有效）、run 收尾 `TakeSent` 释放 |
 | 25 | §8.3 GC 与 publish 写序 | mark 集来自轮初 id 快照，blob 先写 manifest 后写 ⇒ 可能删掉在用 blob | 已修：mark/sweep 三闸（在途写、epoch、unlink 前 lockMu 复核）；有写在飞时本轮不删 blob |
+| 26 | §15 自检闭环 | 采集端 + 回灌都已落地：inspector 报错 → 宿主 `runtime_error` → 版本级记录 → 抽屉展示 → 根 run 收尾自动回灌（≤2 轮） | 回灌以 `Ask` 投一条普通用户消息（走完整发送路径），不是另造通道 |
+| 27 | §14.15 过期横幅 | 已做"钉住版本落后"横幅；"版本已被回收（404）"的独立文案仍未做（需要 404 探测） | 判定是纯函数，宁可不说也不瞎猜 |
 
 ### 29.2.1 承载机制决策（2026-11-20，产品口径）
 
