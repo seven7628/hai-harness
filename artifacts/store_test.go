@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -51,6 +53,40 @@ func waitAudit(t *testing.T, s *Store) {
 	if err := s.WaitAudit(ctx); err != nil {
 		t.Fatalf("等待启动对账: %v", err)
 	}
+}
+
+// logSink 可并发使用的日志落地（给 WithLogger 用）。
+//
+// 为什么必须同步：Open 返回之后，启动对账的后台段（auditLoop）仍然在 logf，而测试
+// 也会读它。裸的 `var logs []string` + `append` 在 -race 下就是真实数据竞争
+// （append 换掉底层数组时，读者会读到旧数组）。P1 把逐产物对账挪进后台之后，这类
+// 竞争从"几乎不触发"变成了"必然触发"，所以统一用它。
+type logSink struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (l *logSink) logf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.msgs = append(l.msgs, fmt.Sprintf(format, args...))
+}
+
+func (l *logSink) has(sub string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, m := range l.msgs {
+		if strings.Contains(m, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *logSink) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.msgs...)
 }
 
 func publish(t *testing.T, s *Store, wsKey, entry string, files map[string]string, opts ...func(*PublishRequest)) (Artifact, ArtifactVersion) {
@@ -208,6 +244,57 @@ func TestPublishIsIdempotent(t *testing.T) {
 	}
 }
 
+// Publish 的"meta.json 优先"闸门：崩溃停在"meta 已落、journal 行没落"时 L1 会落后于
+// 磁盘，此时若照 L1 的 Latest 算下一个版本号，writeManifest（rename）会**覆盖**已经
+// 提交的 v(N+1)/manifest.json —— 静默丢一个版本。
+//
+// 这个闸门是 P1 从启动对账搬到写路径的（Open 不再逐产物读 meta，见 store.go 的
+// reconcile 注释），所以必须有自己的回归用例：把 L1 打回旧值，看下一次 publish 是否
+// 还落在旧版本号上。
+func TestPublishDoesNotClobberCommittedVersion(t *testing.T) {
+	s := newStore(t)
+	files := map[string]string{"artifacts/x/index.html": "v1"}
+	a1, v1 := publish(t, s, "ws", "artifacts/x/index.html", files)
+	files["artifacts/x/index.html"] = "v2"
+	_, v2 := publish(t, s, "ws", "artifacts/x/index.html", files)
+	if v2.Version != 2 {
+		t.Fatalf("第二次发布 = v%d, want v2", v2.Version)
+	}
+
+	// 模拟回放后的落后面：L1 只剩 v1 那一刻的记录（meta.json 仍然写着 Latest=2）。
+	s.mu.Lock()
+	stale := a1
+	stale.Latest = 1
+	s.byID[a1.ID] = &stale
+	s.mu.Unlock()
+	if got, err := s.Get(a1.ID); err != nil || got.Latest != 1 {
+		t.Fatalf("用例前提被破坏：L1 latest = %d err=%v", got.Latest, err)
+	}
+
+	files["artifacts/x/index.html"] = "v3"
+	a3, v3 := publish(t, s, "ws", "artifacts/x/index.html", files)
+	if v3.Version != 3 {
+		t.Fatalf("新版本落在 v%d（Publish 用了落后的 L1 Latest，会覆盖 v2 的 manifest）", v3.Version)
+	}
+	if a3.Latest != 3 {
+		t.Fatalf("latest = %d, want 3", a3.Latest)
+	}
+	// v2 的清单必须还是 v2：版本目录一旦提交就不再改写。
+	mv, err := s.readManifest(a1.ID, 2)
+	if err != nil {
+		t.Fatalf("v2 manifest: %v", err)
+	}
+	if mv.VersionID != v2.VersionID {
+		t.Fatalf("v2 的 manifest 被覆盖了: %s → %s", v2.VersionID, mv.VersionID)
+	}
+	if b, err := s.ReadVersionFile(a1.ID, 2, "artifacts/x/index.html"); err != nil || string(b) != "v2" {
+		t.Fatalf("v2 的内容被改写了: %q %v", b, err)
+	}
+	if b, err := s.ReadVersionFile(a1.ID, 1, "artifacts/x/index.html"); err != nil || string(b) != "v1" {
+		t.Fatalf("v1 的内容变了（%s）: %q %v", v1.VersionID, b, err)
+	}
+}
+
 // ——————————————————————————— journal 回放 ———————————————————————————
 
 // journal 回放：崩溃（无快照、无 Close）后重开，产物必须都在；末尾撕裂的半条记录
@@ -249,8 +336,8 @@ func TestJournalReplayDropsTornTail(t *testing.T) {
 		t.Fatalf("用例前提被破坏：崩溃前不该有快照（%v）", err)
 	}
 
-	var logs []string
-	re, err := Open(root, WithGCInterval(0), WithLogger(func(f string, a ...any) { logs = append(logs, f) }))
+	sink := &logSink{}
+	re, err := Open(root, WithGCInterval(0), WithLogger(sink.logf))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,8 +347,9 @@ func TestJournalReplayDropsTornTail(t *testing.T) {
 			t.Fatalf("回放丢了产物 %s: %v", want, err)
 		}
 	}
-	if len(logs) == 0 || !strings.Contains(strings.Join(logs, "\n"), "journal_repaired") {
-		t.Fatalf("丢弃残行没有记 journal_repaired 日志: %v", logs)
+	// 残行修复在 Open 内同步完成（同步段），这里读日志不必等后台段。
+	if !sink.has("journal_repaired") {
+		t.Fatalf("丢弃残行没有记 journal_repaired 日志: %v", sink.all())
 	}
 	// 修复后 journal 必须只含合法行（否则每次启动都要重丢一遍）。
 	raw, err := os.ReadFile(jp)
@@ -297,12 +385,13 @@ func TestReconcileRollsBackLatest(t *testing.T) {
 	if err := os.Remove(s.manifestPath(a.ID, 2)); err != nil {
 		t.Fatal(err)
 	}
-	var logs []string
-	re, err := Open(root, WithGCInterval(0), WithLogger(func(f string, a ...any) { logs = append(logs, f) }))
+	sink := &logSink{}
+	re, err := Open(root, WithGCInterval(0), WithLogger(sink.logf))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer re.Close()
+	// 回退发生在后台对账段（Open 不再逐产物读 meta/manifest），所以要等它跑完。
 	waitAudit(t, re)
 	got, err := re.Get(a.ID)
 	if err != nil {
@@ -311,8 +400,8 @@ func TestReconcileRollsBackLatest(t *testing.T) {
 	if got.Latest != 1 {
 		t.Fatalf("对账后 latest = %d, want 1（应回退到最大的存在版本）", got.Latest)
 	}
-	if !strings.Contains(strings.Join(logs, "\n"), "rolled back") {
-		t.Fatalf("回退没有记 warn 日志: %v", logs)
+	if !sink.has("rolled back") {
+		t.Fatalf("回退没有记 warn 日志: %v", sink.all())
 	}
 	// 回退要持久化：再开一次不能又跳回 2。
 	_ = re.Close()
@@ -331,38 +420,59 @@ func TestReconcileRollsBackLatest(t *testing.T) {
 	}
 }
 
-// 对账：blob 缺失 → 版本标记 corrupt（列表可见、打开 VERSION_CORRUPT，§5.7）。
-func TestReconcileMarksCorruptVersion(t *testing.T) {
+// 对账的惰性（§5.1-1，P1 换来的契约）：manifest 在、blob 缺 → Open 不报错、启动
+// 对账也不判坏；损坏由**读路径**（read.go 的哈希复核）发现并 markCorrupt。
+//
+// 取代旧的 TestReconcileMarksCorruptVersion（它要求"启动时逐 blob stat 就能标坏"）：
+// 20 次 stat/产物 × min(回放行数,4096) 装不进 §20.6 #1 的预算（见 store.go reconcile
+// 的注释）。这里用 waitAudit 等**整个后台审计**跑完再断言"仍然没标坏"，因为后台段
+// 也不该 stat blob —— 惰性是对启动路径（同步段 + 后台段）整体说的，不是只对同步段。
+func TestReconcileIsLazy(t *testing.T) {
 	root := filepath.Join(t.TempDir(), ".artifacts")
 	s, err := Open(root, WithGCInterval(0))
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, v := publish(t, s, "ws", "artifacts/x/index.html", map[string]string{"artifacts/x/index.html": "content"})
+	a, v := publish(t, s, "ws", "artifacts/x/index.html", map[string]string{
+		"artifacts/x/index.html": "<h1>x</h1>",
+		"artifacts/x/app.css":    "h1{}",
+	})
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, h := range v.Files {
-		if err := os.Remove(s.blobPath(h)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	re, err := Open(root, WithGCInterval(0))
-	if err != nil {
+	// version 目录与 manifest 都完好，只把其中一个 blob 拿掉（磁盘损坏/用户手删）。
+	if err := os.Remove(s.blobPath(v.Files["artifacts/x/app.css"])); err != nil {
 		t.Fatal(err)
 	}
+
+	re, err := Open(root, WithGCInterval(0))
+	if err != nil {
+		t.Fatalf("Open 不该因为缺 blob 失败: %v", err)
+	}
 	defer re.Close()
-	waitAudit(t, re)
-	if !re.VersionCorrupt(a.ID, 1) {
-		t.Fatal("blob 缺失没有标记 corrupt")
+	waitAudit(t, re) // 后台段跑完：它也不 stat blob
+	if re.VersionCorrupt(a.ID, v.Version) {
+		t.Fatal("启动对账把 blob 逐个 stat 了（惰性校验被破坏）")
 	}
-	if _, err := re.ReadManifest(a.ID, 1); !errors.Is(err, ErrVersionCorrupt) {
-		t.Fatalf("读损坏版本应返回 ErrVersionCorrupt，实际 %v", err)
+	// 产物本身仍然可见可列（静默消失比报错更糟）。
+	if list, err := re.List("ws"); err != nil || len(list) != 1 {
+		t.Fatalf("缺 blob 让产物从列表消失了: %v %v", list, err)
 	}
-	// 列表里仍然可见（静默消失比报错更糟）。
-	list, err := re.List("ws")
-	if err != nil || len(list) != 1 {
-		t.Fatalf("损坏版本让产物从列表消失了: %v %v", list, err)
+	// 没缺的那个文件照常读得出来（惰性 ≠ 整个版本不可用）。
+	if b, err := re.ReadVersionFile(a.ID, v.Version, "artifacts/x/index.html"); err != nil || string(b) != "<h1>x</h1>" {
+		t.Fatalf("完好的文件读不出来: %q %v", b, err)
+	}
+	// 读到缺的那个文件时才报损坏，并且**这一次**要贴上标记（管理页据此置灰）。
+	if _, err := re.ReadVersionFile(a.ID, v.Version, "artifacts/x/app.css"); !errors.Is(err, ErrVersionCorrupt) {
+		t.Fatalf("缺 blob 应返回 ErrVersionCorrupt，实际 %v", err)
+	}
+	if !re.VersionCorrupt(a.ID, v.Version) {
+		t.Fatal("读路径发现损坏后没有 markCorrupt")
+	}
+	// "打开产物"（ReadManifest）仍然当场校验全量 blob —— 那是用户显式打开这一版的
+	// 时刻，20 次 stat 值得；只有**启动**不再做这件事。
+	if _, err := re.ReadManifest(a.ID, v.Version); !errors.Is(err, ErrVersionCorrupt) {
+		t.Fatalf("ReadManifest 应返回 ErrVersionCorrupt，实际 %v", err)
 	}
 }
 

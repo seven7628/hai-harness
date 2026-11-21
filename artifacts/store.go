@@ -155,13 +155,17 @@ type Store struct {
 	byWS   map[string]map[ArtifactID]struct{}
 	byPath map[string]ArtifactID // wsKey + "\x00" + entry
 	// touched 本次启动里"回放/收编"触碰到的产物 id：这些的磁盘状态**确定变过**，
-	// 必须在 Open 返回前对账完（数量 = journal 尾部行数，远小于总数）。
+	// 是后台对账的第一优先级（它们才可能"磁盘领先于索引"）。
 	touched   map[ArtifactID]struct{}
 	auditDone chan struct{}
 
+	// blobCache 已复核 blob 字节的进程内 LRU（§5.1-2，容量/淘汰见 read.go）。
+	// 放在 Store 上而不是全局：不同版本库根目录的 hash 空间互不相干，Close 时一起释放。
+	blobCache *blobCache
+
 	// corrupt 版本级损坏标记（artifactID + "\x00" + version）。
-	// 只放内存：它是"这次启动扫到 blob 缺失"的结论，重建成本很低（一次 stat），
-	// 写进 index.json 反而会让坏记录活过用户重新 publish 的修复。
+	// 只放内存：它是"这次进程里发现过缺 blob / manifest 解不开"的结论，重建成本很低
+	// （打开这一版即可复现），写进 index.json 反而会让坏记录活过用户重新 publish 的修复。
 	corrupt map[string]bool
 
 	jmu          sync.Mutex
@@ -225,6 +229,7 @@ func Open(root string, opts ...Option) (*Store, error) {
 		compactCh:    make(chan struct{}, 1),
 		touched:      map[ArtifactID]struct{}{},
 		auditDone:    make(chan struct{}),
+		blobCache:    newBlobCache(blobCacheBudget, blobCacheMaxEntry),
 	}
 	for _, o := range opts {
 		o(s)
@@ -284,6 +289,9 @@ func (s *Store) Close() error {
 		s.bgCancel()
 	}
 	s.bgWG.Wait()
+
+	// blob 读缓存是纯内存的加速层：Close 就是它的生命周期终点（不落盘、不影响下次启动）。
+	s.blobCache.reset()
 
 	_ = s.compactLocked()
 	s.jmu.Lock()
@@ -393,8 +401,10 @@ func (s *Store) ManifestPath(id ArtifactID, version int) string {
 
 // ReadManifest 读某个版本的清单；blob 缺失时返回 ErrVersionCorrupt（不是 404）。
 //
-// 这是"打开产物"的唯一入口，所以在**读**的时候校验一次 blob 存在性：在启动对账里
-// 全量校验 10k×20 个 blob 会吃掉启动预算，而真正需要知道"坏了"的时刻就是现在。
+// 这是"打开产物"的唯一入口，所以在**读**的时候校验一次 blob 存在性：调用方是
+// "用户真的要打开这一版"，此时 20 次 stat（本机 ~40µs）换"打开前就知道坏没坏"值得。
+// 启动对账不再做这件事（§20.6 #1 的预算装不下，见 reconcile 注释），所以"坏版本"
+// 的发现时机就从"启动后全量扫"变成了"打开它的那一刻 + 读文件时的哈希复核"。
 func (s *Store) ReadManifest(id ArtifactID, version int) (ArtifactVersion, error) {
 	v, err := s.readManifest(id, version)
 	if err != nil {
@@ -510,13 +520,12 @@ func (s *Store) Publish(req PublishRequest) (Artifact, ArtifactVersion, error) {
 	unlock := s.lockID(id)
 	defer unlock()
 
+	// 先问磁盘（meta.json），再退回索引：见 metaAuthority 的注释 —— 这一读就是
+	// "启动对账不再逐产物读 meta" 的代价换来的那道闸门。
 	var prev *Artifact
-	s.mu.RLock()
-	if a := s.byID[id]; a != nil {
-		cp := *a
-		prev = &cp
+	if a, err := s.currentRecord(id); err == nil {
+		prev = &a
 	}
-	s.mu.RUnlock()
 
 	vid := VersionID(hashes)
 	if prev != nil && prev.Latest > 0 {
@@ -630,15 +639,11 @@ func (s *Store) Rename(id ArtifactID, title string) error {
 	unlock := s.lockID(id)
 	defer unlock()
 
-	s.mu.RLock()
-	cur := s.byID[id]
-	var art Artifact
-	if cur != nil {
-		art = *cur
-	}
-	s.mu.RUnlock()
-	if cur == nil {
-		return ErrArtifactNotFound
+	// 用磁盘上的记录而不是索引里的：改名只改 Title，但如果索引里的 Latest 落后，
+	// writeMeta 会把旧的 Latest 写回去（一次崩溃后的改名就能"回退一个版本"）。
+	art, err := s.currentRecord(id)
+	if err != nil {
+		return err
 	}
 	art.Title = title
 	art.UpdatedAt = time.Now().UTC()
@@ -661,15 +666,9 @@ func (s *Store) Rename(id ArtifactID, title string) error {
 func (s *Store) SetEntryMissing(id ArtifactID, missing bool) error {
 	unlock := s.lockID(id)
 	defer unlock()
-	s.mu.RLock()
-	cur := s.byID[id]
-	var art Artifact
-	if cur != nil {
-		art = *cur
-	}
-	s.mu.RUnlock()
-	if cur == nil {
-		return ErrArtifactNotFound
+	art, err := s.currentRecord(id) // 同样以磁盘为准：别把落后的 Latest 写回去
+	if err != nil {
+		return err
 	}
 	if art.EntryMissing == missing {
 		return nil
@@ -768,15 +767,9 @@ func (s *Store) SetCover(id ArtifactID, version int, hash, ext string) error {
 	unlock := s.lockID(id)
 	defer unlock()
 
-	s.mu.RLock()
-	cur := s.byID[id]
-	art := Artifact{}
-	if cur != nil {
-		art = *cur
-	}
-	s.mu.RUnlock()
-	if cur == nil {
-		return ErrArtifactNotFound
+	art, err := s.currentRecord(id) // 以磁盘为准（CoverVersion 与 Latest 一起写回）
+	if err != nil {
+		return err
 	}
 	src, err := os.ReadFile(s.blobPath(hash))
 	if err != nil {
@@ -1006,6 +999,43 @@ func (s *Store) readMeta(id ArtifactID) (Artifact, error) {
 	return a, nil
 }
 
+// metaAuthority 写路径的"meta.json 是权威"闸门（对账四件事里的第 1 件，§5.7）。
+//
+// 为什么这道闸门从启动挪到了写路径：Open 不再逐产物读 meta.json（理由与实测见
+// reconcile 注释），而"meta 已落盘、journal 行没落"的窗口依然存在 —— 那正是
+// reconcileOne 第 1 件事要修的分歧。现在由"要动这个产物的人"在读改写之前收口：
+// 读路径（List/Get）短暂落后是可见且自愈的，而写路径拿着旧 Latest 去写会**覆盖**
+// 已经提交的版本目录（writeManifest 是 rename，静默丢一个版本）。
+//
+// 代价：每次写多一次 os.ReadFile（本机 ~0.12ms）。写路径本来就要落 blob + manifest +
+// meta + journal（20 文件的一次 publish ≈ 3ms），这一次读不改变量级。
+func (s *Store) metaAuthority(id ArtifactID) (Artifact, bool) {
+	a, err := s.readMeta(id)
+	if err != nil {
+		return Artifact{}, false // 没有/读不动：退回索引记录（见 currentRecord 的调用方）
+	}
+	if a.ID != id {
+		return Artifact{}, false // 路径与内容对不上 = 这份 meta 不可信
+	}
+	return a, true
+}
+
+// currentRecord 取一个产物当前的**权威**记录：meta.json 优先，退回 L1 索引。
+//
+// 两个都要：meta.json 是 Latest 的权威（磁盘可能领先），而索引是"meta 已被用户删掉"
+// 时唯一还记得这个产物的地方（Delete 之外的场景不该因为一份 meta 丢失就丢整个记录）。
+func (s *Store) currentRecord(id ArtifactID) (Artifact, error) {
+	if a, ok := s.metaAuthority(id); ok {
+		return a, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if cur := s.byID[id]; cur != nil {
+		return *cur, nil
+	}
+	return Artifact{}, ErrArtifactNotFound
+}
+
 // versionsOnDisk 一个产物目录下真实存在的版本号（升序）。
 func (s *Store) versionsOnDisk(id ArtifactID) []int {
 	entries, err := os.ReadDir(filepath.Join(s.root, string(id)))
@@ -1030,6 +1060,12 @@ func (s *Store) versionsOnDisk(id ArtifactID) []int {
 	return out
 }
 
+// firstMissingBlob 该版本的第一个缺失 blob（"" = 全部存在）。
+//
+// 只给 ReadManifest（"用户要打开这一版"）用：那里值得为 20 次 stat（本机 ~40µs）
+// 换"打开前就知道坏没坏"。**启动对账不再调用它**（§5.1-1）：20 次 stat/产物 × 1 万
+// 产物是 20 万次 syscall，而读路径的哈希复核（read.go）能给出更强的结论 —— 不仅
+// "在不在"，还有"内容对不对"。
 func (s *Store) firstMissingBlob(v ArtifactVersion) string {
 	for _, h := range v.Files {
 		if st, err := os.Stat(s.blobPath(h)); err != nil || !st.Mode().IsRegular() {
@@ -1490,24 +1526,43 @@ func (s *Store) recoverJournal(dropped int) error {
 
 // ——————————————————————————— 启动对账 ———————————————————————————
 
-// reconcile 启动对账（§5.7）。分两段，**语义不变，只是把"全量"从启动路径挪掉**：
+// reconcile 启动对账（§5.7）。同步段只做"收编"，逐产物校验全部在后台段：
 //
-//	A. 同步段（Open 返回前）：收编磁盘上有、索引里没有的产物；对"本次回放/收编
-//	   触碰到的"产物做完整对账。数量 = journal 尾部行数（≤4096）而不是产物总数。
-//	B. 后台段（auditLoop）：其余产物按 200ms 预算切片审计，Open 不必等它。
+//	A. 同步段（Open 返回前）：收编磁盘上有、索引里没有的产物（一次 root ReadDir +
+//	   每个**未知** id 一次 meta 读；正常情况下 0 次）。除此之外不读任何产物文件。
+//	B. 后台段（auditLoop）：全量产物按 200ms 预算切片对账，本次 journal 触碰到的
+//	   排在前面（它们才可能"磁盘领先于索引"）。
 //
-// 为什么必须分两段（§20.6 指标 1 是硬门槛）：全量对账要为**每个**产物读 meta.json、
-// stat manifest、stat blob，实测约 0.28ms/产物 ⇒ 1 万产物 2.8s，超门槛 19 倍。
-// 而"没被这次启动触碰过"的产物，其索引就来自上一次的快照/journal，磁盘不可能凭空
-// 变过（变过的话 journal 里会有它的记录，它必然在 touched 里）。
+// 为什么同步段连 meta.json 都不读了（性能 P1 的核心取舍，§20.6 #1）：
+//   - 旧实现对 min(回放行数,4096) 个产物各做一次完整对账：readMeta（open+read+close）
+//     → stat manifest → readManifest（再一次 open+read+close）→ 20 个 blob 的 stat，
+//     实测 0.335ms/产物 ⇒ 4096 个 ≈ 1.4s，超门槛 9 倍。
+//   - 本机实测（Apple M4 + APFS + 企业端点安全代理）**一次 open ≈ 116µs**，而 stat
+//     只有 ≈2µs、pread 命中页缓存 ≈0.6µs。门槛预算是 150ms/4096 产物 = 36µs/产物，
+//     连一次 open 都装不下 —— 所以同步段必须做到"每个产物 0 次 open"，而不是"少几次
+//     syscall"。换一台 open 只要几微秒的机器，这个结论也不会反过来（0 次 open 永远
+//     不比 N 次差）。首次启动的"收编"是例外：它按**磁盘上有、索引里没有**计数，
+//     一个全新目录下才发生，量级是"用户拷进来的产物数"，不是"回放行数"。
+//   - 少读一份 meta.json 的代价：崩溃恰好停在"meta 已落盘、journal 行没落"时，L1 会
+//     短暂落后于 meta.json（List/Get 少一个版本号，毫秒级，随后被后台段拉回）。
+//     这条分歧本来由同步段收口，现在由三处共同兜住：
+//     1. **写路径**：Publish/Rename/SetEntryMissing/SetCover 在 per-id 锁内先走
+//     currentRecord()（meta.json 优先），绝不用落后的 Latest 覆盖已提交的版本目录；
+//     2. **后台段**：auditLoop 以 touched 优先的顺序把 L1 拉回 meta；
+//     3. **读路径**：ReadManifest/ReadVersionFile 以磁盘为准，读到的版本一定真实存在。
 //
-// 对账本身（reconcileOne）的四件事，顺序不能换：
+// 对账本身（reconcileOne）现在还做三件事，顺序不能换：
 //  1. meta.json 是 Latest 的权威（磁盘领先是正常态）；
 //  2. Latest 的 manifest 不存在 → 回退到最大的存在版本（记 warn + 补 journal）；
-//  3. Latest 的 blob 缺失 → 标记 corrupt（列表可见、打开 VERSION_CORRUPT）；
-//  4. 任何修正都要落盘（meta + journal），否则下次启动又回到坏状态。
+//  3. manifest 解不开 → 标记 corrupt；
+//     任何修正都要落盘（meta + journal），否则下次启动又回到坏状态。
+//
+// blob 的**存在性**不再在启动期逐个 stat（§5.1-1）：那是 20 次 stat/产物、1 万产物
+// 就是 20 万次，而为它换来的结论（"缺了"）读路径用哈希复核能给出更强的版本
+// （不只是"在"，还要"内容对得上"，见 read.go）。要全量体检就打开产物（ReadManifest，
+// 每版一次）或跑 GC —— 默认启动路径不做。
 func (s *Store) reconcile() {
-	// ① 收编：一次 root ReadDir（1 万条目也只是一次目录读），不按产物开文件。
+	// 收编：一次 root ReadDir（1 万条目也只是一次目录读），不按产物开文件。
 	entries, err := os.ReadDir(s.root)
 	if err != nil {
 		s.logf("artifacts: reconcile: read root: %v", err)
@@ -1539,29 +1594,26 @@ func (s *Store) reconcile() {
 		s.mu.Unlock()
 		s.logf("artifacts: reconcile: adopted %s (%s) from disk", id, a.Entry)
 	}
-
-	// ② 同步对账：只碰"确定变过"的那批。
-	s.mu.Lock()
-	ids := make([]ArtifactID, 0, len(s.touched))
-	for id := range s.touched {
-		ids = append(ids, id)
-	}
-	s.touched = map[ArtifactID]struct{}{}
-	s.mu.Unlock()
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	for _, id := range ids {
-		s.reconcileOne(id)
-	}
 }
 
 // auditLoop 启动对账的后台段：全量审计一次，按 200ms 切片让出（可中断）。
 //
 // 只在启动时跑一轮 —— 它在修"上次进程死得不好看"留下的分歧，不是持续监听：
 // 版本库对产物区**不监听** fsync 变更（§5.7），常态下磁盘与索引本来就可能不一致。
+//
+// 顺序：本次 journal 触碰到的 id 排在最前（touched）。它们是唯一"确定变过"的那批，
+// 也就是唯一可能"meta 领先于 L1"的那批；其余产物排后面，早一轮晚一轮都对不上号。
 func (s *Store) auditLoop() {
 	defer s.bgWG.Done()
-	defer close(s.auditDone)
-	ids := s.artifactIDs()
+	defer func() {
+		// touched 只服务于"后台对账从哪儿开始"：跑完就放掉，否则它会跟着 Store 活到
+		// Close（1 万产物 ≈ 240KB 的死数据）。
+		s.mu.Lock()
+		s.touched = map[ArtifactID]struct{}{}
+		s.mu.Unlock()
+		close(s.auditDone)
+	}()
+	ids := s.auditOrder()
 	deadline := time.Now().Add(gcBudget)
 	for i := 0; i < len(ids); {
 		for i < len(ids) && time.Now().Before(deadline) {
@@ -1580,7 +1632,41 @@ func (s *Store) auditLoop() {
 	}
 }
 
-// reconcileOne 对单个产物做 §5.7 的对账（可重入、幂等；同步段与后台段共用）。
+// auditOrder 后台审计顺序：touched（按 id 排序，稳定）在前，其余在后。
+func (s *Store) auditOrder() []ArtifactID {
+	s.mu.RLock()
+	prio := make([]ArtifactID, 0, len(s.touched))
+	for id := range s.touched {
+		prio = append(prio, id)
+	}
+	s.mu.RUnlock()
+	sort.Slice(prio, func(i, j int) bool { return prio[i] < prio[j] })
+
+	all := s.artifactIDs()
+	if len(prio) == 0 || len(prio) == len(all) {
+		return all
+	}
+	seen := make(map[ArtifactID]struct{}, len(prio))
+	for _, id := range prio {
+		seen[id] = struct{}{}
+	}
+	out := make([]ArtifactID, 0, len(all))
+	out = append(out, prio...)
+	for _, id := range all {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+// reconcileOne 对单个产物做 §5.7 的对账（可重入、幂等；只在后台段调用）。
+//
+// 每个产物 2 次 open（meta.json + v<N>/manifest.json），各自 decode 一次。这两份是
+// **不同目录下的不同文件**，没有"一次 open 读两份"的办法；能省的冗余访问已经省掉：
+// 旧实现是 stat manifest → open+read+close manifest，现在 stat 的结论（在不在）由
+// ReadFile 的 os.ErrNotExist 回答 —— 少一次目录查找，且不再"先问一遍再读一遍"。
 func (s *Store) reconcileOne(id ArtifactID) {
 	unlock := s.lockID(id)
 	defer unlock()
@@ -1604,9 +1690,22 @@ func (s *Store) reconcileOne(id ArtifactID) {
 	}
 
 	changed := false
-	latest := a.Latest
-	if latest > 0 {
-		if st, err := os.Stat(s.manifestPath(id, latest)); err != nil || !st.Mode().IsRegular() {
+	if latest := a.Latest; latest > 0 {
+		// 一次 ReadFile 同时回答"manifest 在不在"和"能不能解开"：
+		//   - 旧实现先 os.Stat 再 readManifest，两次都要走目录查找/打开，而 stat 的
+		//     结论（在不在）已经包含在 ReadFile 的错误里（os.ErrNotExist）；
+		//   - ErrVersionNotFound 是 readManifest 对"文件不存在"的映射（见它的实现），
+		//     所以回退分支的判据一行都不用改。
+		_, mErr := s.readManifest(id, latest)
+		switch {
+		case mErr == nil:
+			// manifest 在且能解开：没有要修的东西。
+			//
+			// 这里**不**再 stat 20 个 blob（§5.1-1），也**不** clearCorrupt：
+			// manifest 能解开 ≠ blob 都在（那正是我们不 stat 的东西），而把读路径
+			// 刚发现（read.go 的哈希复核 → markCorrupt）的缺失在这里抹掉，等于让
+			// 管理页把坏版本显示成正常版本。
+		case errors.Is(mErr, ErrVersionNotFound):
 			if onDisk := s.versionsOnDisk(id); len(onDisk) > 0 {
 				a.Latest = onDisk[len(onDisk)-1]
 			} else {
@@ -1615,14 +1714,17 @@ func (s *Store) reconcileOne(id ArtifactID) {
 			a.UpdatedAt = time.Now().UTC()
 			changed = true
 			s.logf("artifacts: reconcile: %s latest %d has no manifest, rolled back to %d", id, latest, a.Latest)
-		}
-	}
-	if a.Latest > 0 {
-		if mv, err := s.readManifest(id, a.Latest); err != nil || s.firstMissingBlob(mv) != "" {
-			s.markCorrupt(id, a.Latest)
-			s.logf("artifacts: reconcile: %s v%d is corrupt (manifest or blob missing)", id, a.Latest)
-		} else {
-			s.clearCorrupt(id, a.Latest)
+			// 回退后的 Latest 必须能打开：再读一次是被版本号变化逼出来的，
+			// 而且只发生在"latest 的 manifest 丢了"这条罕见路径上。
+			if a.Latest > 0 {
+				if _, err := s.readManifest(id, a.Latest); err != nil {
+					s.markCorrupt(id, a.Latest)
+					s.logf("artifacts: reconcile: %s v%d manifest unreadable (%v)", id, a.Latest, err)
+				}
+			}
+		default:
+			s.markCorrupt(id, latest)
+			s.logf("artifacts: reconcile: %s v%d manifest unreadable (%v)", id, latest, mErr)
 		}
 	}
 	if a.CoverVersion > 0 {

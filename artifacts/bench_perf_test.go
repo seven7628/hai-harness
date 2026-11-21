@@ -152,8 +152,13 @@ func perfOpenSamples(tb testing.TB, root string, iters int, before func()) []tim
 // 两个口径必须分开报，因为代码里它们是**两条完全不同的路径**：
 //   - clean：进程正常退出后重启。Close 写过快照 ⇒ journal 0 行、touched 0，启动只读
 //     一个 index.json + 一次 root ReadDir；
-//   - crash：崩溃重启。journal 4096 行 ⇒ 回放后 touched ≈ min(N,4096)，Open 返回前
-//     要对这一批做**同步**对账（reconcileOne：读 meta + stat manifest + stat 全部 blob）。
+//   - crash：崩溃重启。journal 4096 行 ⇒ 回放后 touched ≈ min(N,4096)。
+//
+// P1（§5.1-1）之后这两个口径的 Open **都不再读任何产物文件**：逐产物对账（读 meta、
+// stat manifest、stat 全部 blob）整体挪到了后台 auditLoop，Open 里只剩"解析 journal
+// 的 JSON 行"。所以 crash 与 clean 的差现在主要是 4096 行的解码量，不再是 4096×24 次
+// syscall —— 本机一次 open 就要 ~116µs（APFS + 端点安全代理），同步段只要还 per-产物
+// 开文件，这道 150ms 的门槛就不可能过。
 //
 // 门槛原文写的是"快照 + journal 回放"，所以 clean 与 crash 都要看，不能只报好的那个。
 func TestPerfGate01ColdOpen(t *testing.T) {
@@ -381,10 +386,10 @@ func perfPreviewFixture(tb testing.TB) (string, ArtifactID) {
 
 // perfServeEntry 走 preview_host.serveArtifact 在包内能复现的那一段：
 //
-//	Get → ReadManifest → ReadVersionFile（读 blob + 复核 sha256）→ InjectPreview
+//	Get → ReadManifest → ReadVersionFile（命中缓存 / 否则读 blob + 复核 sha256）→ InjectPreview
 //
 // 不在口径内的（如实标注）：HTTP 连接/写响应、Cookie 与路径签名校验、浏览器解析与渲染。
-// 也不含任何缓存层 —— 因为实现里就没有（见 #8）。
+// 含 blob 读缓存（§5.1-2）：冷读是一次 miss，之后同 hash 的读都命中（省 open+sha256）。
 func perfServeEntry(t *testing.T, s *Store, id ArtifactID) (time.Duration, time.Duration, time.Duration, int) {
 	t.Helper()
 	t0 := time.Now()
@@ -435,9 +440,14 @@ func TestPerfGate0304PreviewFirstByte(t *testing.T) {
 	tp50, tp95, tmax := perfPct(totals)
 	rp50, _, _ := perfPct(reads)
 	ip50, _, _ := perfPct(injects)
+	hits, misses := s.CacheStats()
+	rate := 0.0
+	if n := hits + misses; n > 0 {
+		rate = 100 * float64(hits) / float64(n)
+	}
 	t.Logf("PERF #3 hot total p50=%s p95=%s max=%s | read p50=%s | inject p50=%s | iters=%d",
 		perfDur(tp50), perfDur(tp95), perfDur(tmax), perfDur(rp50), perfDur(ip50), iters)
-	t.Logf("PERF #3 caveat: 无缓存层 ⇒ '热' ≈ '冷'（同一份工作重复做）；HTTP/签名/浏览器不在包内口径")
+	t.Logf("PERF #3 blob_cache hits=%d misses=%d (命中率 %.0f%%)", hits, misses, rate)
 }
 
 // ——————————————————————————— #5 注入开销 ———————————————————————————
@@ -523,11 +533,15 @@ func TestPerfGate07L1IndexMemory(t *testing.T) {
 
 // TestPerfGate08BlobReadCache §20.6 #8：连续 10 次切换版本的 blob 读命中率 ≥80%。
 //
-// 实现里**没有**任何 blob 读缓存：ReadVersionFile 每次都 os.ReadFile + 重算 sha256
-// （artifacts/read.go:70 起）。所以命中率恒为 0，"≥80%"这条无法达标也不该伪造。
-// 本用例不复述这个结论，只用两个可观测量证明它：
-//   - 连续 10 次读同一版本同一文件，耗时**不下降**（有缓存的话第二次就该掉一档）；
-//   - 每次读都产生完整的一次性分配（TotalAlloc 线性增长）。
+// 口径（§5.1-2 选的折中，写清楚以免这个数被当成"跳过校验"）：
+//   - 键是**内容哈希**，入缓存前已经按哈希复核过，所以命中时不再 open、不再读盘、
+//     不再重算 sha256；返回的是**副本**（公开 API 的既有契约：[]byte 归调用方所有）。
+//   - 命中路径仍保留一次 stat（~2µs）：缓存省成本，不改"blob 还在不在"这个判据。
+//   - 大文件（>2MB）不进缓存，所以它们的读永远算 miss（见 TestBlobCacheSkipsLargeFiles）。
+//
+// 数据集："连续切换版本"用两个只差一个文件的版本来表达 —— 入口文件两版内容相同，
+// 内容寻址 ⇒ 同一个 hash ⇒ 交替读两个版本应当命中。命中率按 CacheStats 实测，
+// 不靠耗时推断。
 func TestPerfGate08BlobReadCache(t *testing.T) {
 	perfSkipUnlessEnabled(t)
 	root := filepath.Join(t.TempDir(), ".artifacts")
@@ -537,25 +551,30 @@ func TestPerfGate08BlobReadCache(t *testing.T) {
 	}
 	defer s.Close()
 
-	dir := "artifacts/cache"
-	payload := []byte(strings.Repeat("cache-probe;", 64<<10/12))
-	if _, _, err := s.Publish(PublishRequest{
-		WSKey: perfWSKey, Entry: dir + "/index.html",
-		Files: map[string][]byte{dir + "/index.html": []byte("<html>x</html>"), dir + "/big.bin": payload},
-	}); err != nil {
-		t.Fatalf("publish: %v", err)
+	const dir = "artifacts/cache"
+	entry := dir + "/index.html"
+	// 64KB 的入口：足够大到让 sha256 与 open 的差别显出来，又远小于 2MB 的上限。
+	page := []byte("<html>" + strings.Repeat("cache-probe;", 64<<10/12) + "</html>")
+	v1 := map[string][]byte{entry: page, dir + "/style.css": []byte("h1{color:red}")}
+	v2 := map[string][]byte{entry: page, dir + "/style.css": []byte("h1{color:blue}")}
+	if _, _, err := s.Publish(PublishRequest{WSKey: perfWSKey, Entry: entry, Files: v1}); err != nil {
+		t.Fatalf("publish v1: %v", err)
 	}
-	id := NewArtifactID(perfWSKey, dir+"/index.html")
+	if _, _, err := s.Publish(PublishRequest{WSKey: perfWSKey, Entry: entry, Files: v2}); err != nil {
+		t.Fatalf("publish v2: %v", err)
+	}
+	id := NewArtifactID(perfWSKey, entry)
 
 	var samples []time.Duration
 	var allocs []uint64
 	runtime.GC()
 	for i := 0; i < 10; i++ {
+		ver := 1 + i%2 // 在同一份 blob 上交替读 v1/v2
 		var m0, m1 runtime.MemStats
 		runtime.ReadMemStats(&m0)
 		start := time.Now()
-		if _, err := s.ReadVersionFile(id, 1, dir+"/big.bin"); err != nil {
-			t.Fatalf("ReadVersionFile: %v", err)
+		if _, err := s.ReadVersionFile(id, ver, entry); err != nil {
+			t.Fatalf("ReadVersionFile(v%d): %v", ver, err)
 		}
 		samples = append(samples, time.Since(start))
 		runtime.ReadMemStats(&m1)
@@ -565,5 +584,58 @@ func TestPerfGate08BlobReadCache(t *testing.T) {
 	t.Logf("PERF #8 first=%s p50(2..10)=%s alloc_first=%dB alloc_p50=%dB",
 		perfDur(samples[0]), perfDur(p50), allocs[0], allocs[len(allocs)/2])
 	t.Logf("PERF #8 samples=%v allocs=%v", samples, allocs)
-	t.Logf("PERF #8 verdict: 无缓存层（每次 os.ReadFile + sha256），命中率 0%% ⇒ 门槛未实现")
+
+	hits, misses := s.CacheStats()
+	total := hits + misses
+	rate := 0.0
+	if total > 0 {
+		rate = float64(hits) / float64(total)
+	}
+	t.Logf("PERF #8 hits=%d misses=%d hit_rate=%.0f%% (门槛 ≥80%%, 10 次切换版本)", hits, misses, 100*rate)
+	t.Logf("PERF #8 alloc 口径：命中仍有一次 memcpy（返回副本），省掉的是 open+read+sha256")
+	if rate < 0.80 {
+		t.Fatalf("blob 读缓存命中率 %.0f%% < 80%%（§20.6 #8）", 100*rate)
+	}
+}
+
+// BenchmarkReadVersionFileColdWarm 同一个 100KB blob 的冷读（未命中）与热读（命中）：
+// 差值就是"缓存省下的 open + read + sha256"。放在这里是因为它是 #8 的实现依据。
+func BenchmarkReadVersionFileColdWarm(b *testing.B) {
+	root := filepath.Join(b.TempDir(), ".artifacts")
+	s, err := Open(root, WithGCInterval(0))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	const dir = "artifacts/bench"
+	src := []byte(strings.Repeat("0123456789abcdef", (100<<10)/16))
+	if _, _, err := s.Publish(PublishRequest{
+		WSKey: perfWSKey, Entry: dir + "/index.html",
+		Files: map[string][]byte{dir + "/index.html": []byte("<html>x</html>"), dir + "/asset.bin": src},
+	}); err != nil {
+		b.Fatal(err)
+	}
+	id := NewArtifactID(perfWSKey, dir+"/index.html")
+	b.SetBytes(int64(len(src)))
+
+	b.Run("warm", func(b *testing.B) {
+		if _, err := s.ReadVersionFile(id, 1, dir+"/asset.bin"); err != nil { // 先填缓存
+			b.Fatal(err)
+		}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := s.ReadVersionFile(id, 1, dir+"/asset.bin"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("cold", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			s.blobCache.reset() // 每轮清空 = 每次都是未命中（os.ReadFile + sha256）
+			if _, err := s.ReadVersionFile(id, 1, dir+"/asset.bin"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
