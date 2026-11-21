@@ -627,6 +627,17 @@ export interface ArtifactWriteReply {
   code?: string
 }
 
+// 产物预览首跳（§10.1）。url 带签名、10 分钟有效；页面本身靠视图 Cookie 续命，
+// 所以 expiresAt 只描述"这条地址还能不能直接打开"，不是标签寿命。
+export interface ArtifactPreviewReply {
+  ok: boolean
+  url?: string
+  viewToken?: string
+  expiresAt?: string
+  error?: string
+  code?: string
+}
+
 export interface Transport {
   start(workspace: string): Promise<{ ok: boolean; error?: string }>
   pickWorkspace(): Promise<string | null>
@@ -713,6 +724,8 @@ export interface Transport {
   // 失败一律**不抛**：错误码（§6.7）要原样到 UI 才能给出「怎么修」的文案。
   artifactList(req: ArtifactListRequest): Promise<ArtifactListReply>
   artifactGet(req: { id: string; version?: number }): Promise<ArtifactGetReply>
+  /** 产物预览首跳（§10）：拿签名 URL 交给内嵌视图（WebContentsView），不是 iframe。 */
+  artifactPreview(req: { workspace: string; id: string; version?: number; entry?: string }): Promise<ArtifactPreviewReply>
   artifactCover(req: { id: string; version?: number }): Promise<ArtifactCoverReply>
   artifactRename(req: { id: string; title: string }): Promise<ArtifactWriteReply>
   artifactDelete(req: { id: string; deleteFiles?: boolean }): Promise<ArtifactWriteReply>

@@ -15,6 +15,7 @@ import { toolNodeLabel } from '../lib/toolSummary'
 import { parseQuestionOptions, type QuestionOption } from '../lib/questionOptions'
 import { looksSubRun } from '../lib/sessionScope'
 import { visualKindOf, isVisualPath, BROWSER_EXTS, extOf } from '../lib/visualFile'
+import { artifactSrcPath } from '../lib/artifactTab'
 import { dataUrlBytes, fmtBytes, MAX_MESSAGE_IMAGE_BYTES } from '../lib/imageAttach'
 import { parseHostOps, parseNestedCalls, spillPathFrom, type HostOpsView, type NestedCallView } from '../lib/codemodeNested'
 import { isEditorEnabled, isTextLikePath } from '../lib/editorState'
@@ -3458,6 +3459,14 @@ export interface AppState {
   // 会话，而不是回到「上次激活的会话」；两者在跨项目浏览时会不同）。
   inArtifacts: boolean
   artifacts: ArtifactsState
+  /**
+   * 产物预览标签的标题/版本（key = srcPath，见 lib/artifactTab.ts）。
+   *
+   * 为什么不从视图池的 target.title 取：那是**页面自己**的 <title>（可能为空、可能是
+   * "Untitled"），而标签栏该显示的是产物标题 + 版本号（用户要一眼分清 v2 与 v3）。
+   * 这份表只在打开时写一次，随标签关闭/工作区切换清空，不参与持久化。
+   */
+  artifactViewMeta: Record<string, { title: string; version: number }>
   // 封面缓存（键 = `${id}@${hash}`，LRU 200）：键里带哈希，所以「同一 id 换了封面」自然
   // 分两条记录 —— 用 id 当键就得在每次版本变更时手工失效，漏一次就是旧图配新标题。
   artifactCovers: Map<string, string>
@@ -3938,6 +3947,16 @@ export interface AppState {
   deleteArtifact(id: string, deleteFiles?: boolean): Promise<ArtifactWriteReply> // 默认只删版本库（§27-21）
   regenerateArtifactCover(id: string): Promise<{ ok: boolean; error?: string }> // 重拍封面 → 就地换图
   getArtifact(id: string, version?: number): Promise<ArtifactGetReply> // 详情抽屉（版本/文件/自检）
+  /**
+   * 打开产物预览标签（U1）：走本地 HTTP 预览宿主（签名 URL）→ 内嵌视图（WebContentsView）。
+   *
+   * 与 openInBrowserTab 的分工：那条吃的是**磁盘路径**（file://，桌面端渲染）；这条吃的是
+   * **版本**（HTTP，预览宿主负责 data-src 注入 / inspector / SSE reload）。两者共用同一个
+   * 视图池与同一套去重规则，区别只在"内容从哪来"。
+   *
+   * quiet：后台/自动打开用（失败不弹 toast，与 openInBrowserTab 的 quiet 同口径）。
+   */
+  openArtifactTab(id: string, opts?: { version?: number; title?: string; quiet?: boolean }): Promise<{ ok: boolean; error?: string }>
   fetchCron(): void // 拉取 cron_list → 更新 jobs + enabled/auto_clean
   fetchCronRuns(jobId?: string): void // 拉取运行账本（cron_runs）
   fetchCronRunDetail(jobId: string, runId: string): void // 拉取某次执行详情（cron_runs_detail）
@@ -10605,6 +10624,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   inArtifacts: false,
   artifacts: { items: [], total: 0, loading: false, error: '', q: '', sort: 'updated', type: '', readonly: false },
   artifactCovers: new Map<string, string>(),
+  artifactViewMeta: {},
   settings: DEFAULT_SETTINGS,
   meshStatus: null,
   toast: null,
@@ -13259,6 +13279,54 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 为什么不进全局 state：抽屉关掉后这些数据就该跟着消失，留在 store 里只会变成
   // 「上一次点开的那个产物」的陈旧副本（换工作区后更糟：路径全对不上）。
   getArtifact: (id, version) => transport.artifactGet({ id, ...(version ? { version } : {}) }),
+  // openArtifactTab：产物预览（U1）—— 本地 HTTP 预览宿主 + 内嵌视图（WebContentsView）。
+  //
+  // 三条纪律（踩过就知道）：
+  //  ① 面板切换必须**同步**发生（在任何 await 之前）：调用方/getState 的读取依赖
+  //    「调完这个 action，激活标签已经是 web」（与 openInBrowserTab 同一条铁律）；
+  //  ② srcPath 用 artifact:<id>[@vN] 作为视图池身份：同一产物重复点 = 刷新/激活已有标签，
+  //    不会每点一次多一个；latest 与钉住版本并存（见 lib/artifactTab.ts）；
+  //  ③ 失败不静默：用户点击必须看到 toast；quiet（后台自动打开）才安静失败。
+  openArtifactTab: async (id, opts) => {
+    const st = get()
+    const version = opts?.version && opts.version > 0 ? opts.version : undefined
+    const srcPath = artifactSrcPath(id, version)
+    const quiet = opts?.quiet === true
+    st.focusBrowserForPreview() // ①
+    const fail = (msg: string) => {
+      if (!quiet) st.showToast(msg, 'error')
+      return { ok: false, error: msg }
+    }
+    try {
+      const d = bridge
+      if (!d?.embedOpenTarget) return fail(i18nT('common.browserUnsupported'))
+      const ws = st.workspace ?? ''
+      // 预览宿主按工作区隔离（R1）：没有工作区就没有版本库，别把空串发下去换一个
+      // "产物不存在"的误导性错误。
+      if (!ws) return fail(i18nT('artifacts.page.previewFail').replace('{err}', 'workspace is empty'))
+      const r = await transport.artifactPreview({
+        workspace: ws,
+        id,
+        ...(version ? { version } : {}),
+      })
+      if (!r.ok || !r.url) {
+        // 错误码优先（§6.7）：VERSION_GONE 与"产物不存在"要给不同的说法。
+        const base = r.code === 'VERSION_GONE'
+          ? i18nT('artifacts.page.previewGone')
+          : i18nT('artifacts.page.previewFail')
+        return fail(base.replace('{err}', r.error ?? ''))
+      }
+      // ② 标题/版本记在 store（标签栏只认这份，不吃页面自己的 <title>）。
+      set((s) => ({
+        artifactViewMeta: { ...s.artifactViewMeta, [srcPath]: { title: opts?.title ?? '', version: version ?? 0 } },
+      }))
+      const res = await d.embedOpenTarget(r.url, { sid: st.activeSessionId ?? '', activate: true, srcPath })
+      if (!res?.ok) return fail(i18nT('artifacts.page.previewFail').replace('{err}', res?.error ?? ''))
+      return { ok: true }
+    } catch (e) {
+      return fail(i18nT('artifacts.page.previewFail').replace('{err}', e instanceof Error ? e.message : String(e)))
+    }
+  },
   renameArtifact: async (id, title) => {
     const r = await transport.artifactRename({ id, title: title.trim() })
     // 就地改标题，不重拉整页：重拉会把滚动位置与悬浮态打回原样（§14.15.6「局部更新」）。

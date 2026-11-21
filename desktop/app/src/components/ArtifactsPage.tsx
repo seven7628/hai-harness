@@ -64,8 +64,8 @@ export default function ArtifactsPage() {
   const deleteArtifact = useAppStore((s) => s.deleteArtifact)
   const regenerateArtifactCover = useAppStore((s) => s.regenerateArtifactCover)
   const getArtifact = useAppStore((s) => s.getArtifact)
+  const openArtifactTab = useAppStore((s) => s.openArtifactTab)
   const closeArtifacts = useAppStore((s) => s.closeArtifacts)
-  const openFile = useAppStore((s) => s.openFile)
   const showToast = useAppStore((s) => s.showToast)
 
   const [qInput, setQInput] = useState(artifacts.q)
@@ -161,13 +161,15 @@ export default function ArtifactsPage() {
   )
 
   /**
-   * 打开卡片（§27-17：回会话 + 打开入口）。
+   * 打开卡片（§27-17：退出管理页 + 在右栏打开这一版）。
    *
-   * DEVIATION（C3，W2-1 后改）：规格要求「打开右栏 artifact 标签并退出管理页」，但 artifact
-   * 标签的**预览宿主**（Inspector ↔ Host 页面协议、§7/§10 的签名 URL 与注入）还没落地，
-   * 现在建出来的标签只会是一张空白。因此本轮先走既有的 openFile(entry)：html/pdf/图片
-   * 落内嵌浏览器预览标签，文本类落文件标签 —— 行为正确、可回退，等 W2-1 落地后把这里
-   * 换成 openArtifactTab(id, version) 即可（其余交互不需要变）。
+   * U1 起走 `openArtifactTab`（预览宿主 / 签名 URL / 注入 / SSE reload 都在这条路上），
+   * 不再用 `openFile(entry)` 降级 —— 那会打开**源码**（html 产物于是看到的是 HTML 文本），
+   * 与"产物是渲染后的页面"直接矛盾。
+   *
+   * 钉住 `item.latest` 而不是跟随 latest：卡片上写的是 vN，用户点开必须是 vN（跟随会让
+   * 标签在他点击的瞬间跳到更新的版本 —— 那个更新可能是别的会话刚发布的）。
+   * entryMissing 仍然优先拦：入口文件被删时预览宿主会 404，提前给可行动的文案。
    */
   const openCard = useCallback(
     (item: ArtifactListItem) => {
@@ -175,11 +177,10 @@ export default function ArtifactsPage() {
         showToast(t('artifacts.page.openMissing'), 'error')
         return
       }
-      const abs = absOf(item.entry)
       closeArtifacts()
-      openFile(abs)
+      void openArtifactTab(item.id, { version: item.latest, title: item.title })
     },
-    [absOf, closeArtifacts, openFile, showToast, t],
+    [closeArtifacts, openArtifactTab, showToast, t],
   )
 
   const startRename = (item: ArtifactListItem) => {

@@ -83,6 +83,17 @@ export interface ArtifactWriteReplyWire {
   code?: string
 }
 
+// 产物预览首跳（§10.1）：url 是**带签名**的首跳地址（10 分钟有效），viewToken 供 SSE 重连，
+// expiresAt（RFC3339）只是首跳有效期 —— 页面本身由视图 Cookie 接管，不能当"标签多久失效"。
+export interface ArtifactPreviewReplyWire {
+  ok: boolean
+  url?: string
+  viewToken?: string
+  expiresAt?: string
+  error?: string
+  code?: string
+}
+
 // 与 main.ts 的 AppSettings 对齐（renderer 侧只读消费；写经 settings:set/provider:save/mcp:save）
 export interface ProviderCfg {
   base_url: string
@@ -353,6 +364,10 @@ const api = {
     ipcRenderer.invoke('artifact:list', req) as Promise<ArtifactListReplyWire>,
   artifactGet: (req: { id: string; version?: number }) =>
     ipcRenderer.invoke('artifact:get', req) as Promise<ArtifactGetReplyWire>,
+  // 产物预览（§10）：拿签名 URL 交给内嵌视图（WebContentsView），**不是** iframe ——
+  // 页面来自本地 HTTP 预览宿主（127.0.0.1 随机端口），Host/Origin 白名单在宿主侧。
+  artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string }) =>
+    ipcRenderer.invoke('artifact:preview', req) as Promise<ArtifactPreviewReplyWire>,
   artifactCover: (req: { id: string; version?: number }) =>
     ipcRenderer.invoke('artifact:cover-data', req) as Promise<ArtifactCoverReplyWire>,
   artifactRename: (req: { id: string; title: string }) =>
@@ -476,6 +491,7 @@ export interface HostApi {
   // —— 产物管理页（§14.15，线格式见文件顶部 Artifact*Wire）——
   artifactList: (req: { workspace: string; q?: string; type?: string; sort?: ArtifactSortWire; cursor?: string; limit?: number }) => Promise<ArtifactListReplyWire>
   artifactGet: (req: { id: string; version?: number }) => Promise<ArtifactGetReplyWire>
+  artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string }) => Promise<ArtifactPreviewReplyWire>
   artifactCover: (req: { id: string; version?: number }) => Promise<ArtifactCoverReplyWire>
   artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReplyWire>
   artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReplyWire>

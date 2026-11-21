@@ -2128,6 +2128,34 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       ...(verify ? { verify } : {}),
     }
   })
+  // 产物预览（§10.1）：只回"首跳地址 + 视图令牌"，**不**在这里建视图 ——
+  // 承载是渲染层的 embedOpenTarget（WebContentsView），主进程不该替它决定标签/
+  // 激活/去重（那套身份规则只有一份，见 store 的 openInBrowserTab）。
+  ipcMain.handle('artifact:preview', async (e, req: { workspace?: string; id?: string; version?: number; entry?: string } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const workspace = String(req?.workspace ?? '')
+    const id = String(req?.id ?? '')
+    if (!workspace) return { ok: false, error: 'artifact_preview: 缺少 workspace' }
+    if (!id) return { ok: false, error: 'artifact_preview: 缺少 id' }
+    // 版本不传 = latest（bridge 侧解析）；传 0 等于没传，别把 0 写进 payload 让它当成非法版本。
+    const version = typeof req?.version === 'number' && req.version > 0 ? req.version : 0
+    const r = await sendArtifactCommand('artifact_cmd_preview', {
+      workspace,
+      id,
+      ...(version ? { version } : {}),
+      ...(req?.entry ? { entry: String(req.entry) } : {}),
+    }, ARTIFACT_CMD_TIMEOUT_MS)
+    if (!r.ok) return { ok: false, error: r.error ?? '打开预览失败', ...(r.code ? { code: r.code } : {}) }
+    const data = r.data ?? {}
+    const url = typeof data.url === 'string' ? data.url : ''
+    if (!url) return { ok: false, error: '预览地址为空（bridge 未返回 url）' }
+    return {
+      ok: true,
+      url,
+      ...(typeof data.viewToken === 'string' ? { viewToken: data.viewToken } : {}),
+      ...(typeof data.expiresAt === 'string' ? { expiresAt: data.expiresAt } : {}),
+    }
+  })
   // 取封面（读盘回 dataUrl）。超时放宽到 60s：旧产物首次进管理页会**懒生成**封面
   //（§14.15.4，并发 1），冷启 soffice/chromium 那一下不属于「请求失败」。
   ipcMain.handle('artifact:cover-data', async (e, req: { id?: string; version?: number } = {}) => {

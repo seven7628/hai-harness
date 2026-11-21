@@ -2498,6 +2498,9 @@ const zh: Record<string, string> = {
   'artifacts.page.latestVersion': '最新',
   'artifacts.page.detailFailed': '读取详情失败：{err}',
   'artifacts.page.openMissing': '入口文件已丢失，先在文件面板确认它是否被改名或删除。',
+  'artifacts.page.previewFail': '打开预览失败：{err}',
+  'artifacts.page.previewGone': '这个版本已被回收（只保留最近 10 版），请打开最新版。',
+  'artifacts.tab.title': '产物',
 
 }
 
@@ -4917,6 +4920,9 @@ const en: Record<string, string> = {
   'artifacts.page.latestVersion': 'latest',
   'artifacts.page.detailFailed': 'Failed to load details: {err}',
   'artifacts.page.openMissing': 'The entry file is gone — check the file panel to see whether it was renamed or deleted.',
+  'artifacts.page.previewFail': 'Could not open the preview: {err}',
+  'artifacts.page.previewGone': 'This version has been pruned (only the latest 10 are kept) — open the latest version.',
+  'artifacts.tab.title': 'Artifact',
 
 }
 

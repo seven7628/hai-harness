@@ -275,6 +275,37 @@ async function main() {
   assert(await renameBtn.isDisabled(), '只读态：重命名菜单项 disabled')
   assert(await deleteBtn.isDisabled(), '只读态：删除菜单项 disabled')
 
+  // ── ⑨ 点卡片 = 打开**产物预览**，不再退回 openFile（U1）──
+  //
+  // 为什么这条必须在此刻钉（浏览器档没有 Electron 内嵌视图通道）：
+  //   · U1 之前 openCard 调 `openFile(entry)` —— html 产物打开的是**源码**，
+  //     而页面上一切正常，只有点下去才知道错了；
+  //   · 这一档里 openArtifactTab 会因缺 embedOpenTarget 明确失败（quiet=false → toast），
+  //     但**绝不能**退回 openFile —— 断言的就是这条边界。
+  //   真正的 HTTP 预览 + 视图池身份由 scripts/test-artifact-tab.mjs 用假宿主桥钉。
+  await page.evaluate(() => {
+    const st = globalThis.__store
+    globalThis.__openFileCalls = []
+    st.setState({ openFile: (p) => globalThis.__openFileCalls.push(p) })
+  })
+  // 上一段（只读态）把「⋯」菜单留在打开状态：先关掉，否则点击落在菜单遮罩上。
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('.art-menu', { state: 'detached', timeout: 5_000 }).catch(() => {})
+  // 点卡片上的「打开」按钮（而不是卡片中心）：卡片中心可能正好落在 ⋯ 按钮上，
+  // 那种不确定性会让这条断言时红时绿。
+  const firstCard = page.locator('.art-card:not(.art-skel)').first()
+  await firstCard.hover()
+  await firstCard.locator('.art-act').first().click()
+  await page.waitForFunction(() => globalThis.__store.getState().inArtifacts === false, undefined, { timeout: 10_000 })
+  const openCardRes = await page.evaluate(() => ({
+    calls: globalThis.__openFileCalls ?? [],
+    toast: globalThis.__store.getState().toast?.msg ?? '',
+  }))
+  assert(openCardRes.calls.length === 0,
+    `点卡片不得退回 openFile(entry)（U1：html 产物会把源码当预览）；实际调了 ${JSON.stringify(openCardRes.calls)}`)
+  assert(/预览|preview|浏览器/i.test(openCardRes.toast),
+    `浏览器档缺内嵌视图通道时必须给出可行动的提示（不是静默无反应）；实际 toast=${JSON.stringify(openCardRes.toast)}`)
+
   assert(errs.length === 0, `无页面脚本错误（${errs.length ? errs.join(' | ') : 'clean'}）`)
 
   await browser.close()

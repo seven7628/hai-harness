@@ -15,6 +15,7 @@ import { BarChart, FileIcon, Globe, ImageIcon } from '../../components/icons'
 import { WebTab } from '../../components/WebTab'
 import { fileUrlToPath } from '../../lib/filePaths'
 import { visualKindOf } from '../../lib/visualFile'
+import { artifactIdOfSrc } from '../../lib/artifactTab'
 import { activePageIdOf, useAppStore } from '../../store/useAppStore'
 import type { WebTabInstance } from '../../store/useAppStore'
 import { registerSurface } from '../registry'
@@ -81,11 +82,26 @@ export const webSurface: SurfaceProvider<WebTabInstance> = {
   nativeHost: () => true,
   title: (tab, t) => {
     const tp = liveTarget(tab)
+    // 产物标签（U1）：显示「产物标题 · vN」而不是页面的 <title>，也不显示 127.0.0.1:port。
+    // 身份来自 srcPath（lib/artifactTab.ts），标题来自打开时写下的 artifactViewMeta ——
+    // 视图池里的 target.title 是页面自己的标题，分不清 v2 与 v3。
+    const art = artifactIdOfSrc(tp?.srcPath ?? tab.srcPath)
+    if (art) {
+      const meta = useAppStore.getState().artifactViewMeta[tp?.srcPath ?? tab.srcPath ?? '']
+      const name = meta?.title?.trim() || t('artifacts.tab.title')
+      const version = meta?.version || art.version
+      return version ? `${name} · v${version}` : name
+    }
     return tabLabel(tp?.url ?? tab.url ?? '', tp?.title ?? '') || t('rp.tab.web')
   },
   // 图标：PR-11 起 RightPanel 不再有本地 switch，这里是唯一真相。入参可省 —— ＋ 菜单与
   // 空态能力面板只列「能开什么」，没有实例，给通用 Globe（与旧 RP 的兜底字面一致）。
-  icon: (tab) => (tab ? tabIcon(liveTarget(tab)?.url ?? tab.url ?? '') : <Globe size={12} />),
+  icon: (tab) => {
+    const src = tab ? (liveTarget(tab)?.srcPath ?? tab.srcPath) : undefined
+    // 产物标签统一用文件图标：它是"某个版本的产物"，不是外部站点（Globe 会误导）。
+    if (artifactIdOfSrc(src)) return <FileIcon size={12} />
+    return tab ? tabIcon(liveTarget(tab)?.url ?? tab.url ?? '') : <Globe size={12} />
+  },
   // 打开时的默认实例（PR-11 起这是 makeTab('web') 的**唯一**来源）：池里认得出「当前激活的
   // 真实页面」就带上它的 viewId（新标签直接接在那一页上），认不出就是空 web 标签 ——
   // 后者交给 syncWebTabs 的收养分支（见 store 里 activePageIdOf 的注释）。

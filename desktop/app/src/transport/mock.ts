@@ -1,4 +1,4 @@
-import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult, ArtifactListItem, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactVersionItem, ArtifactVerify } from './types'
+import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult, ArtifactListItem, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactVersionItem, ArtifactVerify } from './types'
 import type { BridgeCommand } from '../store/events'
 import type { MCPProjectInfo, MCPProjectServer, HookSectionView } from '../store/useAppStore'
 import currentProjectReadmeZh from '../../../../README.zh-CN.md?raw'
@@ -764,6 +764,24 @@ function mockArtifactGet(req: { id: string; version?: number }): ArtifactGetRepl
   const rec = mockArtifactRecords().get(req.id)
   if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
   return { ok: true, artifact: rec.item, versions: rec.versions, files: rec.files, verify: rec.verify }
+}
+
+// 预览首跳（mock）：真 bridge 回的是本地 HTTP 预览宿主的签名 URL；浏览器 mock 没有宿主，
+// 就给一条**可断言**的占位 URL —— e2e 要验的是"点了卡片 → 走的不是 openFile，而是
+// embedOpenTarget(这条 url)"，而不是页面真渲染了什么（渲染由 Go 侧 e2e 覆盖）。
+function mockArtifactPreview(req: { id: string; version?: number }): ArtifactPreviewReply {
+  const rec = mockArtifactRecords().get(req.id)
+  if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
+  const version = req.version && req.version > 0 ? req.version : rec.item.latest
+  if (!rec.versions.some((v) => v.version === version)) {
+    return { ok: false, error: `版本已回收：v${version}`, code: 'VERSION_GONE' }
+  }
+  return {
+    ok: true,
+    url: `http://127.0.0.1:1/mock/${encodeURIComponent(req.id)}/${version}/index.html`,
+    viewToken: `mock-${req.id}-${version}`,
+    expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+  }
 }
 
 function mockArtifactCover(req: { id: string; version?: number }): ArtifactCoverReply {
@@ -2684,6 +2702,9 @@ class MockTransport implements Transport {
   }
   async artifactGet(req: { id: string; version?: number }): Promise<ArtifactGetReply> {
     return mockArtifactGet(req)
+  }
+  async artifactPreview(req: { workspace: string; id: string; version?: number; entry?: string }): Promise<ArtifactPreviewReply> {
+    return mockArtifactPreview(req)
   }
   async artifactCover(req: { id: string; version?: number }): Promise<ArtifactCoverReply> {
     return mockArtifactCover(req)
