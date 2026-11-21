@@ -1810,6 +1810,8 @@ type manager struct {
 	guard   *artifacts.Guard
 	// selfCheck 预览页运行时报错的采集表（§15 自检；进程级内存，见 artifact_selfcheck.go）。
 	selfCheck selfCheckState
+	// previewEval 预览视图内 JS 求值的请求/应答表（见 preview_eval.go）。
+	previewEval previewEvalHub
 }
 
 // previewService 取（或懒创建）转换服务单例（R08a）。
@@ -6483,6 +6485,10 @@ var artifactRefsProvider func(sid string) []builtin.SelectionRef
 // 前端据此在"非当前会话"里只出未读点、不抢视线（§20.3）。
 var artifactPublishedHook func(ws, sid, artifactID string, version int)
 
+// artifactEvalHook 预览运行时求值出口（nil = 不可用：工具回 PROBE_UNAVAILABLE）。
+// 与其它包级注入点同一纪律：唯一写者是 serve()，此后只读。
+var artifactEvalHook func(ctx context.Context, srcPath, expr string) (json.RawMessage, error)
+
 // artifactWSKey 版本库的稳定工作区键（= 工作区真实路径）。
 //
 // 与 artifactWorkspace 同口径（EvalSymlinks）：同一个项目经软链接打开时必须落进同一份
@@ -6599,6 +6605,14 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 				// 不接这一条时工具恒返回空列表 —— 模型看不到用户刚选的元素，
 				// "选中→引用→编辑"这条链就断在最后一跳（此前 Refs 为 nil）。
 				Refs: artifactRefsProvider,
+				// 运行时求值（preview_locate / preview_inspect 的地基）：bridge → 渲染层 →
+				// Electron executeJavaScript。事件里带 src_path，渲染层据此找唯一视图。
+				Eval: func(ctx context.Context, srcPath, expr string) (json.RawMessage, error) {
+					if artifactEvalHook == nil {
+						return nil, errors.New("preview eval unavailable")
+					}
+					return artifactEvalHook(ctx, srcPath, expr)
+				},
 				// 非当前会话发布时只出未读点、不抢视线（§20.3）：事件带 sid，前端据此判断。
 				OnPublished: func(psid, aid string, ver int) {
 					if artifactPublishedHook != nil {
@@ -7770,6 +7784,8 @@ func serve() error {
 	artifactStoreProvider = m.artifactStore
 	// 选区引用投影（§6.1 artifact_refs_get）：与引用表同一实例，只在读取时复制字段。
 	artifactRefsProvider = m.artifactSelectionRefs
+	// 运行时求值出口（preview_locate / preview_inspect）：见 preview_eval.go。
+	artifactEvalHook = m.evalInPreview
 	// 发布事件出口（§20.3 会话作用域未读点）。
 	artifactPublishedHook = func(ws, sid, artifactID string, version int) {
 		m.out.writeLine(map[string]any{

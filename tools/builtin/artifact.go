@@ -129,6 +129,10 @@ type ArtifactDeps struct {
 	// 前端据此在**别的会话**发布时只出未读点、不抢视线（§20.3 会话作用域）。
 	// 参数：sessionID、artifactID、version。nil = 不通知（SDK/测试装配）。
 	OnPublished func(sid, artifactID string, version int)
+	// Eval 在预览视图里执行 JS（preview_locate / preview_inspect 的地基）。
+	// nil = 没有运行时通道（SDK/测试装配），两个工具会明确回 PROBE_UNAVAILABLE，
+	// 而不是静默返回空结果。
+	Eval func(ctx context.Context, srcPath, expr string) (json.RawMessage, error)
 }
 
 // NewArtifactTools 造 Phase 1 的七个产物工具（注册顺序与 §6.1 表一致）。
@@ -140,6 +144,8 @@ func NewArtifactTools(d ArtifactDeps) []tools.Tool {
 		&artifactEditTool{artifactTool: artifactTool{BaseTool: s.editBase()}, s: s},
 		&artifactExportTool{artifactTool: artifactTool{BaseTool: s.exportBase(), planSafe: true}, s: s},
 		&artifactRefsGetTool{artifactTool: artifactTool{BaseTool: s.refsGetBase(), planSafe: true}, s: s},
+		&previewLocateTool{artifactTool: artifactTool{BaseTool: s.previewLocateBase(), planSafe: true}, s: s},
+		&previewInspectTool{artifactTool: artifactTool{BaseTool: s.previewInspectBase(), planSafe: true}, s: s},
 		&sourceGetTool{artifactTool: artifactTool{BaseTool: s.sourceGetBase(), planSafe: true}, s: s},
 		&sourceFindTool{artifactTool: artifactTool{BaseTool: s.sourceFindBase(), planSafe: true}, s: s},
 	}

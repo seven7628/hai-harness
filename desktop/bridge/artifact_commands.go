@@ -108,6 +108,8 @@ func (m *manager) dispatchArtifactCommands(c command) bool {
 		m.artifactCmdCover(c)
 	case CmdArtifactSelection:
 		m.artifactCmdSelection(c)
+	case CmdArtifactPreviewEvalResult:
+		m.artifactCmdPreviewEvalResult(c)
 	default:
 		return false
 	}

@@ -258,6 +258,12 @@ const (
 	// chip 不进正文，所以重试、队列、历史回放、子 agent 通道才能自然一致。
 	CmdArtifactSelection Command = "artifact_cmd_selection"
 
+	// CmdArtifactPreviewEvalResult 预览视图内 JS 求值的**回包**（内部命令，仅渲染层用）。
+	//
+	// 为什么不进 UI 的 command 白名单：它没有用户语义，只有"把结果交回等待中的工具"。
+	// 登记在这里是为了走同一条 dispatch（错误码/日志一致），手机端 allowlist 默认拒绝。
+	CmdArtifactPreviewEvalResult Command = "artifact_cmd_preview_eval_result"
+
 	// —— Git ——
 	CmdGitSnapshot   Command = "git_snapshot"
 	CmdGitFileDiff   Command = "git_file_diff"

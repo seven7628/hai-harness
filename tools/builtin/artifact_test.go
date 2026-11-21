@@ -29,6 +29,13 @@ type artifactHarness struct {
 
 func newArtifactHarness(t *testing.T) *artifactHarness {
 	t.Helper()
+	return newArtifactHarnessWithEval(t, nil)
+}
+
+// newArtifactHarnessWithEval 同 newArtifactHarness，但注入运行时求值通道
+// （preview_locate / preview_inspect 需要它；nil = 没有通道，工具应回 PROBE_UNAVAILABLE）。
+func newArtifactHarnessWithEval(t *testing.T, eval func(ctx context.Context, srcPath, expr string) (json.RawMessage, error)) *artifactHarness {
+	t.Helper()
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "artifacts"), 0o755); err != nil {
 		t.Fatal(err)
@@ -47,6 +54,7 @@ func newArtifactHarness(t *testing.T) *artifactHarness {
 			WSKey:   root,
 			Store:   st,
 			Session: func() string { return "s-1" },
+			Eval:    eval,
 		},
 	}
 	for _, tl := range NewArtifactTools(h.deps) {
