@@ -2625,7 +2625,9 @@ button.hub-context-chip:focus-visible { outline: 2px solid var(--accent-border);
   .left.expanded .left-head { padding-top: 4px; padding-bottom: 2px; }
   .left.expanded .new-session-btn { padding-top: 5px; padding-bottom: 5px; }
   .left.expanded .add-ws-btn { padding-top: 4px; padding-bottom: 4px; }
-  .left-bottom { padding-top: 3px; padding-bottom: 5px; }
+  /* 底栏是一行图标条：height 由 .left-bottom 固定，这里只压图标内边距（展开态由
+     .left-bottom.open .nav-item 的更高优先级接管，不受影响）。 */
+  .left-bottom { height: 30px; }
   .left-bottom .nav-item { padding-top: 4px; padding-bottom: 4px; }
 }
 

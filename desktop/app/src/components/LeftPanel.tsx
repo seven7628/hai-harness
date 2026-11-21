@@ -11,6 +11,7 @@ import { isVirtualProject, pluginProjectLabel, realProjects, splitPluginProjects
 import PluginAssetIcon from '../surfaces/PluginAssetIcon'
 import { isPluginAssetPath } from '../surfaces/pluginAsset'
 import { useT } from '../i18n'
+import './left-panel.css'
 import { AgentTree } from './AgentTree'
 import { Bot } from './icons'
 import { useHubStore } from '../hub/useHubStore'
@@ -21,6 +22,12 @@ import { accentOfAgent, accentOfGroup } from '../hub/agentAccent'
 // 算法：行左右 margin 12 + padding 10 + 预留 81 + chevron 11 + 图标 15 + 两处 gap 14 + 计数 ~10
 // + 名字下限 26 ≈ 179 —— 再留些余量到 240，否则名字只剩两三个字（默认宽度 236 即走窄形态）。
 const ROW_ACTIONS_MIN_W = 240
+
+// 底部四项（产物/技能/定时任务/设置）收起态只有一行图标，指针**停留**这么久才向上浮出带文字
+// 的完整菜单。为什么不是纯 CSS :hover 立刻展开：底栏贴窗口下沿，展开只能向上长，四项会整体
+// 挪位 —— 指针一进就展开的话，用户「瞄着产物按下去」真正命中的是挪到指针下的「设置」（probe
+// 实测：进入后 30ms 按下 → 命中 设置）。迟这一下 + pointerdown 取消，快速瞄准点击仍落在原图标上。
+const NAV_OPEN_DELAY = 180
 
 // 左栏 = 工作区管理：显式「添加工作区」（选择已有 / 新建文件夹），每个工作区目录下挂多个会话。
 // 两种视图（leftView）：任务列表（默认）| 工作区文件浏览（WorkspaceFiles）。
@@ -95,6 +102,17 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
   const toggleSessionPin = useAppStore((s) => s.toggleSessionPin)
   // 「添加工作区」下拉展开
   const [addOpen, setAddOpen] = useState(false)
+  // 底栏图标条的展开态（由上面的 NAV_OPEN_DELAY 定时器/键盘焦点驱动；CSS 见 .left-bottom.open）。
+  const [navOpen, setNavOpen] = useState(false)
+  const navTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const cancelNavOpen = (): void => {
+    if (navTimer.current != null) {
+      clearTimeout(navTimer.current)
+      navTimer.current = null
+    }
+  }
+  // 卸载时清掉挂起的定时器（否则迟到的 setNavOpen 落在已卸载组件上）
+  useEffect(() => cancelNavOpen, [])
   // 折叠态「添加工作区」菜单容器（fixed 定位需读图标按钮 rect；点外部关闭）
   const addMenuRef = useRef<HTMLDivElement>(null)
   const addBtnRef = useRef<HTMLButtonElement>(null)
@@ -651,19 +669,60 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
           })()}
 
           <div className="left-spacer" />
-          <div className="left-bottom">
-            {/* Hub 入口只保留上方「智能体/群组」section；这里不再放第二个「智能体」按钮。
-                files 视图本身有「返回任务」（即回到工作区）入口。 */}
-            {/* 产物排在第一个（§27-16）：它比技能/定时任务更常被回看 —— 技能装上就不动，
-                产物每轮都变。图标用 LayersIcon：图标集里没有 Package/Box，层叠与「版本库」同义。 */}
-            <button className="nav-item" onClick={() => openArtifacts()}>
-              <LayersIcon size={15} /> {t('left.artifacts')}
-              {/* §20.3：别的会话发布过产物 → 这里一个小点（不抢视线、不掀面板）。 */}
-              {artifactUnreadCount > 0 && <span className="nav-unread" aria-label={t('left.artifactsUnread').replace('{n}', String(artifactUnreadCount))} />}
-            </button>
-            <button className="nav-item" onClick={openSkills}><Sparkles /> {t('left.skills')}</button>
-            <button className="nav-item" onClick={openCron}><Clock /> {t('left.cron')}</button>
-            <button className="nav-item" onClick={openSettings}><Gear /> {t('left.settings')}</button>
+          {/* 底部四个独立入口（产物/技能/定时任务/设置）默认收成**一行图标条**：这四项都不是
+              高频操作，竖排常驻要吃掉 ~140px 列表高度。指针停留（NAV_OPEN_DELAY）或键盘 Tab
+              进来时向上浮出带文字的完整菜单 —— 浮层盖在列表上、不参与 flex 布局，所以列表
+              不重排、不跳滚动；指针移开即收回。收起态只有图标，名字由 aria-label 保住。 */}
+          <div
+            className={`left-bottom${navOpen ? ' open' : ''}`}
+            onPointerEnter={() => {
+              cancelNavOpen()
+              navTimer.current = setTimeout(() => setNavOpen(true), NAV_OPEN_DELAY)
+            }}
+            onPointerLeave={() => {
+              cancelNavOpen()
+              setNavOpen(false)
+            }}
+            // 按下即取消展开：这一下点击要落在用户瞄准的那个图标上（见 NAV_OPEN_DELAY 注释）
+            onPointerDown={cancelNavOpen}
+            onFocus={(e) => {
+              // 键盘进来（:focus-visible）立刻展开；鼠标点击留下的焦点不展开，否则菜单会粘住
+              if (e.target instanceof HTMLElement && e.target.matches(':focus-visible')) {
+                cancelNavOpen()
+                setNavOpen(true)
+              }
+            }}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                cancelNavOpen()
+                setNavOpen(false)
+              }
+            }}
+          >
+            <div className="nav-stack">
+              {/* Hub 入口只保留上方「智能体/群组」section；这里不再放第二个「智能体」按钮。
+                  files 视图本身有「返回任务」（即回到工作区）入口。 */}
+              {/* 产物排在第一个（§27-16）：它比技能/定时任务更常被回看 —— 技能装上就不动，
+                  产物每轮都变。图标用 LayersIcon：图标集里没有 Package/Box，层叠与「版本库」同义。 */}
+              <button className="nav-item" aria-label={t('left.artifacts')} onClick={() => openArtifacts()}>
+                <LayersIcon size={15} />
+                <span className="nav-label">{t('left.artifacts')}</span>
+                {/* §20.3：别的会话发布过产物 → 这里一个小点（不抢视线、不掀面板）。 */}
+                {artifactUnreadCount > 0 && <span className="nav-unread" aria-label={t('left.artifactsUnread').replace('{n}', String(artifactUnreadCount))} />}
+              </button>
+              <button className="nav-item" aria-label={t('left.skills')} onClick={openSkills}>
+                <Sparkles />
+                <span className="nav-label">{t('left.skills')}</span>
+              </button>
+              <button className="nav-item" aria-label={t('left.cron')} onClick={openCron}>
+                <Clock />
+                <span className="nav-label">{t('left.cron')}</span>
+              </button>
+              <button className="nav-item" aria-label={t('left.settings')} onClick={openSettings}>
+                <Gear />
+                <span className="nav-label">{t('left.settings')}</span>
+              </button>
+            </div>
           </div>
         </div>
       ) : (

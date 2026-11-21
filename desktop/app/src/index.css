@@ -1088,9 +1088,53 @@ body.is-electron .left-brand {
   overflow-x: hidden;
   padding-bottom: 4px;
 }
+/* 底部固定入口（产物/技能/定时任务/设置）——默认只占**一行图标条**（34px）。
+   这四项不是高频操作（技能装上就不动、定时任务偶尔看一次），常驻竖排要吃掉 ~140px 列表
+   高度，而工作区树才是左栏的主体。指针停留 / 键盘进入时才向上浮出带文字的完整菜单。
+   .left-bottom.open 由 LeftPanel 的定时器加上（见该文件 NAV_OPEN_DELAY 注释）：
+   **不能直接写 :hover** —— 底栏贴窗口下沿，展开只能向上长，四项会整体挪位；
+   指针一进就展开的话，用户「瞄着产物点下去」实际命中的是挪到指针下的「设置」（实测如此）。
+   迟 180ms 展开 + pointerdown 取消，让快速瞄准点击落在原图标上；停留才出菜单。
+
+   浮层用 absolute + bottom:0 贴底边生长，**不参与 .left 的 flex 布局**，
+   所以列表高度不变、不重排、不跳滚动；指针移开即收回。 */
 .left-bottom {
-  padding: 6px 6px 8px;
+  position: relative;
+  flex: 0 0 auto;
+  height: 34px;
   border-top: 1px solid var(--border);
+}
+.left-bottom .nav-stack {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 5; /* 盖住 .proj-list 的末行与滚动条 */
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 6px 4px;
+  background: var(--bg); /* 不透明：浮出时挡住下面的列表 */
+  border-radius: 9px 9px 0 0;
+}
+/* 展开态：竖排 + 文字，底边对齐、向上浮出 */
+.left-bottom.open .nav-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 6px 6px 8px;
+  background: var(--elevated); /* 抬起一档：与 .ctx-menu 同一套浮层语言，和列表底分开 */
+  border: 1px solid var(--border-strong);
+  border-bottom: none;
+  box-shadow: 0 -14px 32px -8px rgb(0 0 0 / 40%);
+  animation: nav-stack-rise 120ms var(--ease);
+}
+@keyframes nav-stack-rise {
+  from {
+    opacity: 0.6;
+    transform: translateY(10px);
+  }
 }
 .nav-item {
   display: flex;
@@ -1114,6 +1158,44 @@ body.is-electron .left-brand {
 .nav-item svg {
   flex: 0 0 auto;
   color: var(--text-3);
+}
+
+/* —— 收起态：四项平分一行，只留图标（文字收进 .nav-label） —— */
+.left-bottom .nav-item {
+  position: relative; /* 未读点的定位基准 */
+  flex: 1 1 0;
+  min-width: 0;
+  width: auto;
+  margin: 0;
+  padding: 6px 0;
+  justify-content: center;
+  gap: 0;
+}
+.left-bottom .nav-label {
+  display: none;
+}
+/* 未读点：收起态贴在图标右上角（不占宽度、不把图标挤歪） */
+.left-bottom .nav-unread {
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  margin: 0 0 0 7px;
+}
+/* —— 展开态：回到竖排 + 文字，底边对齐、向上浮出 —— */
+.left-bottom.open .nav-item {
+  flex: 0 0 auto;
+  width: 100%;
+  margin: 1px 0;
+  padding: 7px 10px;
+  justify-content: flex-start;
+  gap: 9px;
+}
+.left-bottom.open .nav-label {
+  display: inline;
+}
+.left-bottom.open .nav-unread {
+  position: static;
+  margin: 0 0 0 6px;
 }
 
 /* 图标条 */
