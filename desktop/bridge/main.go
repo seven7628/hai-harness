@@ -398,6 +398,9 @@ type bridgeSession struct {
 	// unpinRefs 释放已发送引用对应的版本 pin（§5.6）。会话不持有 manager，用回调注入
 	// （与 hubFinishTask / hubTaskRunning 同一形态）；nil = 手工构造的会话（测试/SDK）。
 	unpinRefs func([]artifacts.SelectionRef)
+	// selfCheckFeedback 取本轮该回灌的自检正文（§15；空串 = 不回灌）。会话不持有 manager，
+	// 用回调注入（与 unpinRefs 同一形态）；nil = 不做自检回灌（测试/SDK 装配）。
+	selfCheckFeedback func() string
 	// hubOnRunEnd 群会话根 run **真正**收尾（running/闩都已放开）之后的推进钩子
 	// （P3b-04：自动对话串行泵 + 忙目标任务泵）。nil = 非群会话。
 	hubOnRunEnd func()
@@ -1008,6 +1011,21 @@ func (bs *bridgeSession) emit(e events.Event) {
 		//
 		// 只认根 run 的收尾：子 agent 的 AgentEnd 也走同一个 handler（subagent 直接把
 		// tc.Handler 交给子 loop），不过滤会在子任务结束时把主会话的待发 chip 清掉。
+		// 自检回灌（§15 第二半）：只认根 run 的收尾，且**必须**在 run 真正结束后再发 ——
+		// 在 emit 里同步 Ask 会撞上正在收尾的 loop。延一拍（500ms）+ 独立 goroutine：
+		// 失败不影响收尾（Ask 只可能因为会话已删而失败，那时也该静默）。
+		if ev.ParentRunId == "" && ev.Depth == 0 && bs.selfCheckFeedback != nil {
+			if text := bs.selfCheckFeedback(); text != "" {
+				go func() {
+					time.Sleep(500 * time.Millisecond)
+					if err := bs.s.Ask(context.Background(), core.NewUserMessage(core.Content{
+						Type: core.ContentTypeText, Content: text,
+					})); err == nil {
+						bs.wakeRun()
+					}
+				}()
+			}
+		}
 		if bs.selections != nil && ev.ParentRunId == "" && ev.Depth == 0 {
 			// 取走而不是清掉：被取走的这批引用对应的版本要释放 pin（§5.6）——
 			// 只清不留会让 pin 永久累积，保留策略等于失效。
@@ -2605,7 +2623,7 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	}
 	startupLog("A6.NewSession", nsStart)
 	ctx, cancel := context.WithCancel(context.Background())
-	bs = &bridgeSession{id: id, wd: wd, eng: eng, runtime: ws, s: s, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }, selections: &m.selections, guard: m.writeGuard(), unpinRefs: m.unpinSelectionRefs}
+	bs = &bridgeSession{id: id, wd: wd, eng: eng, runtime: ws, s: s, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }, selections: &m.selections, guard: m.writeGuard(), unpinRefs: m.unpinSelectionRefs, selfCheckFeedback: func() string { return m.selfCheckFeedbackFor(id) }}
 	bs.hubInterrupt = func() { bs.s.Interrupt() }
 	bs.hubNeed = func(e events.Event) { m.recordHubNeed(bs, e) }
 	bs.hubExpireNeeds = func() { m.scheduleHubExpire(bs) }

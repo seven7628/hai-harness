@@ -767,6 +767,9 @@ func (m *manager) artifactCmdPublish(c command) {
 	if h := m.previewHostIfAny(ws); h != nil {
 		h.Reload(a.ID)
 	}
+	// 自检观察（§15）：这一轮跑完后，如果预览页报了运行时报错，就把事实回灌一次。
+	// 登记在 publish 之后而不是 AgentEnd 里翻事件：只有"发布过"的才值得自检。
+	m.rememberPublishedArtifact(ws, strings.TrimSpace(str(c.Payload, "session_id")), a.ID, a.Latest)
 	m.resp(c, true, "", map[string]any{
 		"ok":          true,
 		"artifact_id": string(a.ID),

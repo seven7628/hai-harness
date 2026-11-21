@@ -11,6 +11,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,6 +44,8 @@ type runtimeErrorKey struct {
 type selfCheckState struct {
 	mu    sync.Mutex
 	byKey map[runtimeErrorKey][]runtimeErrorView
+	// pending 已发布、等这一轮跑完做自检回灌的版本（见 watchPublished / takeFeedback）。
+	pending map[runtimeErrorKey]*selfCheckPending
 }
 
 func (s *selfCheckState) add(key runtimeErrorKey, view runtimeErrorView) {
@@ -124,4 +127,108 @@ func (m *manager) selfCheckSummary(ws string, id artifacts.ArtifactID, version i
 		return ""
 	}
 	return fmt.Sprintf("%d runtime error(s), first: %s", len(errs), errs[0].Message)
+}
+
+// ————————————————————— 自检回灌（§15 第二半） —————————————————————
+
+// selfCheckWatch 一次"发布的产物版本 + 它属于哪个会话"的登记。
+type selfCheckWatch struct {
+	ws      string
+	id      artifacts.ArtifactID
+	version int
+	sid     string
+}
+
+// selfCheckState 增补：等待自检回灌的版本 + 已经回灌过的次数。
+//
+// 为什么要计数而不是布尔：回灌会让模型再发布一版（v2）。如果 v2 还有报错，
+// 只允许再回灌一次（§15：≤2 轮），超过就停手交给用户 —— 否则一个改不好的页面
+// 会让会话在"发布→报错→回灌"里无限循环，烧的是用户的额度。
+type selfCheckPending struct {
+	watch  selfCheckWatch
+	rounds int
+}
+
+// watchPublished 发布成功后登记"等这一轮跑完做一次自检回灌"。
+func (s *selfCheckState) watchPublished(w selfCheckWatch) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending == nil {
+		s.pending = map[runtimeErrorKey]*selfCheckPending{}
+	}
+	key := runtimeErrorKey{ws: w.ws, id: w.id, version: w.version}
+	if p := s.pending[key]; p != nil {
+		p.watch = w // 同一版本重复发布：只保留最新一次登记（sid 可能不同）
+		return
+	}
+	s.pending[key] = &selfCheckPending{watch: w}
+}
+
+// takeFeedback 取出该会话**应当回灌**的自检文本（没有则空串）。
+//
+// 条件（全部满足才回灌）：① 这个版本有运行时报错；② 该版本还没回灌过或未超过 2 轮；
+// ③ 会话 id 与登记一致。取走后轮次 +1，因此同一版本的第二次调用会返回空 ——
+// 不会因为 AgentEnd 被触发多次而重复灌。
+func (s *selfCheckState) takeFeedback(sid string) (selfCheckWatch, []runtimeErrorView, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, p := range s.pending {
+		if p.watch.sid != sid || p.rounds >= selfCheckMaxRounds {
+			continue
+		}
+		errs := s.byKey[key]
+		if len(errs) == 0 {
+			continue
+		}
+		p.rounds++
+		if p.rounds >= selfCheckMaxRounds {
+			delete(s.pending, key)
+		}
+		out := make([]runtimeErrorView, len(errs))
+		copy(out, errs)
+		return p.watch, out, true
+	}
+	return selfCheckWatch{}, nil, false
+}
+
+// selfCheckMaxRounds 同一版本最多自动回灌几轮（§15：≤2）。
+const selfCheckMaxRounds = 2
+
+// selfCheckFeedbackText 回灌正文：只给事实与边界，不给"必须改"的指令式语气 ——
+// 模型要自己判断是页面 bug 还是外部依赖失败（例如 CDN 被墙也会抛 fetch 失败）。
+func selfCheckFeedbackText(w selfCheckWatch, errs []runtimeErrorView) string {
+	var b strings.Builder
+	b.WriteString("自检：你刚发布的产物 ")
+	b.WriteString(string(w.id))
+	if w.version > 0 {
+		b.WriteString(fmt.Sprintf(" v%d", w.version))
+	}
+	b.WriteString(" 在预览里报了运行时报错（浏览器实际执行时抛出的）：\n")
+	for i, e := range errs {
+		if i >= 5 {
+			b.WriteString(fmt.Sprintf("…以及另外 %d 条\n", len(errs)-5))
+			break
+		}
+		b.WriteString(fmt.Sprintf("- %s: %s\n", e.Kind, e.Message))
+	}
+	b.WriteString("\n如需修复，请直接改产物区源码并重新 artifact_publish；" +
+		"若是外部依赖（网络/第三方脚本）导致的，说明原因即可，不必强行改。")
+	return b.String()
+}
+
+// rememberPublishedArtifact 供 publish 命令调用：登记一次自检观察。
+func (m *manager) rememberPublishedArtifact(ws string, sid string, id artifacts.ArtifactID, version int) {
+	if sid == "" || id == "" || version <= 0 {
+		return
+	}
+	m.selfCheck.watchPublished(selfCheckWatch{ws: ws, id: id, version: version, sid: sid})
+}
+
+// selfCheckFeedbackFor 取出该会话本轮该回灌的正文（空串 = 不回灌）。
+func (m *manager) selfCheckFeedbackFor(sid string) string {
+	w, errs, ok := m.selfCheck.takeFeedback(sid)
+	if !ok {
+		return ""
+	}
+	return selfCheckFeedbackText(w, errs)
 }
