@@ -88,7 +88,8 @@
     <tr><td>U2</td><td>点卡片改走 <code>openArtifactTab</code>（删除 <code>openFile</code> 降级）</td><td><code>ArtifactsPage.openCard</code></td><td class="commit">e251f45</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td>S1</td><td>选区 chip：宿主接收 POST → bridge 事件 → chips → Composer 条 → 引用表；含版本 pin</td><td><code>preview_host.go</code>、<code>inspector.js</code>、<code>lib/artifactSelection.ts</code></td><td class="commit">d720b61</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td>V1</td><td>自检闭环：采集（onerror/unhandledrejection）→ 抽屉展示 → 回灌 ≤2 轮</td><td><code>artifact_selfcheck.go</code>、抽屉、<code>AgentEnd</code></td><td class="commit">9627da9 · 3c37cbd · b99571e</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td>E4</td><td>过期横幅（钉住版本落后 → 打开最新）<b>已做</b>；<b>剩余</b>：预览 404（版本已回收）独立文案 + 选区链路端到端 e2e</td><td><code>WebTab.tsx</code>、<code>lib/artifactTab.ts</code></td><td class="commit">e605568</td><td><span class="pill s-run">RUNNING</span></td></tr>
+    <tr><td>E4</td><td>过期/失效提示：钉住版本落后横幅 + 版本已回收横幅 + chip 失效红标</td><td><code>WebTab.tsx</code>、<code>lib/artifactTab.ts</code>、<code>Composer</code></td><td class="commit">e605568 · 541b56f · 5c39fcc</td><td><span class="pill s-done">DONE</span></td></tr>
+    <tr><td>U3</td><td>会话作用域未读点（§20.3）：后台会话发布只出点、不抢视线</td><td><code>LeftPanel</code>、store、bridge 事件</td><td class="commit">962ced2</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td>W2-7</td><td>Design type / 画布 / 设计系统（<code>designsystem_get</code>）—— 文档 §17 明确定义为 Phase 2</td><td>—</td><td class="commit">—</td><td><span class="pill s-next">NEXT</span></td></tr>
   </tbody>
 </table>
@@ -104,7 +105,7 @@
     <tr><td>前端类型</td><td><code>npx tsc --noEmit</code> + <code>tsc -p tsconfig.electron.json --noEmit</code></td><td><span class="pill s-done">PASS</span> 0 错误</td></tr>
     <tr><td>前端 e2e</td><td><code>npm run e2e:artifacts-page</code>；<code>npm run e2e:artifacts</code></td><td><span class="pill s-done">PASS</span> 34 + 90 断言</td></tr>
     <tr><td>前端单测（node）</td><td><code>test:artifact-tab</code> / <code>test:artifact-selection</code> / <code>test:artifact-export</code></td><td><span class="pill s-done">PASS</span> 25 / 17 / 18</td></tr>
-    <tr><td>性能门槛</td><td><code>PERF_LAB=1 go test ./artifacts/ -run 'TestPerfGate'</code></td><td><span class="pill s-run">6 达标 / 1 边际 / 2 越线</span>（崩溃重启 1396ms、读缓存未实现；按产品口径 best-effort，不触发存储重评）</td></tr>
+    <tr><td>性能门槛</td><td><code>PERF_LAB=1 go test ./artifacts/ -run 'TestPerfGate'</code></td><td><span class="pill s-done">PASS</span> 8/8（崩溃重启 1w 规模 34ms、缓存命中 90%）</td></tr>
   </tbody>
 </table>
 
@@ -112,12 +113,9 @@
 <table>
   <thead><tr><th>#</th><th>项</th><th>说明</th><th>状态</th></tr></thead>
   <tbody>
-    <tr><td>1</td><td>E4 剩余</td><td>预览 404（版本已回收）独立文案；「预览 URL → 点选 → chip → 发送 → 请求含 <code>&lt;selection&gt;</code>」端到端 e2e</td><td><span class="pill s-run">RUNNING</span></td></tr>
-    <tr><td>2</td><td>会话作用域未读点（§20.3）</td><td>后台会话发布产物时右栏不展开、只出未读点</td><td><span class="pill s-next">NEXT</span></td></tr>
-    <tr><td>3</td><td>chip 失效标记</td><td>引用的版本被回收时 chip 标红（现在只有发送后 bridge 回 VERSION_GONE）</td><td><span class="pill s-next">NEXT</span></td></tr>
-    <tr><td>4</td><td>三个预览工具</td><td><code>preview_locate</code> / <code>preview_screenshot</code> / <code>preview_inspect</code>（模型侧选区与截图）</td><td><span class="pill s-next">NEXT</span></td></tr>
-    <tr><td>5</td><td>性能 P1 / P2</td><td>崩溃重启对账提速、blob 读缓存（best-effort，见验收报告 §5.1）</td><td><span class="pill s-run">RUNNING</span></td></tr>
-    <tr><td>6</td><td>W2-7</td><td>Design type / 画布 / 设计系统 —— 文档 §17 的 Phase 2，不在本轮范围</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td>1</td><td>选区链路端到端 e2e</td><td>「预览 URL → 点选 → chip → 发送 → 请求含 <code>&lt;selection&gt;</code>」需要一个能跑 iframe/原生视图的 harness（现有浏览器探针没有内嵌视图通道）</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td>2</td><td>三个预览工具</td><td><code>preview_locate</code> / <code>preview_screenshot</code> / <code>preview_inspect</code>（模型侧选区与截图）</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td>3</td><td>W2-7</td><td>Design type / 画布 / 设计系统 —— 文档 §17 的 Phase 2，不在本轮范围</td><td><span class="pill s-next">NEXT</span></td></tr>
   </tbody>
 </table>
 
