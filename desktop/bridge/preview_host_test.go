@@ -647,7 +647,7 @@ func TestPreviewHostNonHTMLEntrySetsViewCookie(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	a, _, err := st.Publish(artifacts.PublishRequest{
-		WSKey: ws, Entry: "artifacts/plot/chart.svg",
+		WSKey: ws, Entry: "artifacts/plot/theme.css",
 		Files: map[string][]byte{
 			"artifacts/plot/chart.svg": []byte(svgEntry),
 			"artifacts/plot/logo.svg":  []byte(svgLogo),
@@ -670,15 +670,16 @@ func TestPreviewHostNonHTMLEntrySetsViewCookie(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	c := &http.Client{Timeout: 5 * time.Second, Jar: jar}
 
-	// ① 首跳：非 HTML 原样下发，但**必须**下发视图 Cookie。
+	// ① 首跳：非 HTML（这里用 .css，SVG 入口已改走 HTML 壳，见 preview_host_svg_test.go）
+	// 原样下发，但**必须**下发视图 Cookie。
 	resp, body := previewGet(t, c, u, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("首跳 %d: %s", resp.StatusCode, body)
 	}
-	if got := resp.Header.Get("Content-Type"); got != "image/svg+xml; charset=utf-8" {
-		t.Fatalf("svg Content-Type = %q", got)
+	if got := resp.Header.Get("Content-Type"); got != "text/css; charset=utf-8" {
+		t.Fatalf("css Content-Type = %q", got)
 	}
-	if body != svgEntry {
+	if body != "svg{}" {
 		t.Fatalf("非 HTML 必须原样下发（不注入）：%q", body)
 	}
 	wantPath := "/ws_" + hashSlugTail(t, ws) + "/" + string(a.ID) + "/1/"

@@ -823,7 +823,7 @@ base_version != artifact.Latest
 |---|---|---|---|---|---|
 | `html`（默认） | 入口 `.html`/`.htm` | ✅ 注入 `data-src` | ✅ 8 种 | ✅（`old_str`） | HTML / PDF / MD |
 | `markdown` | 入口 `.md` | ✅ 渲染后注入 | ✅（文本/页面，元素级降级为容器） | ✅ | MD / HTML / PDF |
-| `svg` | 入口 `.svg` | ✅ 直接加载 | ⚠️ 仅 `page`/`region`（DOM 结构特殊） | ✅（文本替换） | SVG / PDF |
+| `svg` | 入口 `.svg` | ✅ HTML 壳内联（D1） | ✅ 元素/文本/区域（壳内 Inspector 与 HTML 同链路） | ✅（文本替换） | SVG / PDF |
 | `pdf` | 入口 `.pdf` | ✅ Chromium 内建 | ❌ 禁用（提示"PDF 不支持选区"） | ❌ `UNSUPPORTED` | PDF |
 | `slides` | manifest 声明 | ✅（每页一屏） | ✅ | ✅ | HTML / PDF / MD（按 `---` 分页） |
 | `design` | manifest 声明 + `data-nid` | ✅（画布） | ✅ 精确（`data-nid`） | ✅ | 逐画板 |
@@ -3831,7 +3831,7 @@ W2-8「Design Mode」按 `docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md` 落地的第
 1. `expiresAt` 保持 **RFC3339 字符串**（Electron transport 既有类型），不是 §17.6.1 初稿的 Unix 秒；C 侧兼容数字，但生产走字符串。
 2. 预览会话绑定多了一张 `openSIDs` 表：`Open()` 建的首跳令牌到不了浏览器，浏览器 Cookie 是 `serveArtifact` 当场新签的，必须把 sid 从首跳传到下发 Cookie 的视图。已知边界：同一 `(id,version,rel)` 同一秒被两个会话打开时后写覆盖（低频，D1 再收）。
 3. `shotInPreview` 额外返回 PNG 宽高（工具承诺 `{width,height}`，只返回 path 会恒为 0）；`full_page` 在 D0 明确不支持（渲染层回 `UNSUPPORTED`，不静默截可视区）。
-4. 能力矩阵：SVG/PDF/图片/React/Markdown 在 D0 一律 `none`（Inspector 进不去，或预览未渲染）；`reference` 只留给 HTML `partial`（>2MB/frameset）。SVG 的 HTML 壳在 D1。
+4. 能力矩阵：D0 时 SVG/PDF/图片/React/Markdown 一律 `none`；D1 起 SVG 由 HTML 壳内联（`artifacts/svg.go`，data-src 行号按原 SVG 文件）进入 `full`，partial（>2MB）降 `reference`。PDF/图片/React/Markdown 仍 `none`。
 5. 选区 `replace` 与空 `replace` 都**只删未发送**引用（`DropUnsent`），`Sent` 留到 AgentEnd 的 `TakeSent`；否则 pin 泄漏。
 6. Inspector 的 `selectBySelector(sel, silent)` 第二参数给 rebase 用；非 silent 仍走一次 `selection_changed`（与单击同一条上报路径）。
 7. 预览标签的 `srcPath` 必须由 `syncWebTabs` 从 target 落到标签上；D1 e2e 发现这里曾整段丢失，产物标签因此退化成普通网页（设计按钮不渲染）。同值同步不产生新对象，保持 no-churn。
@@ -3840,7 +3840,7 @@ W2-8「Design Mode」按 `docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md` 落地的第
 
 - 浏览器侧「真实鼠标点选 → chip」已改为 **Electron 原生 e2e**（`desktop/app/e2e/native/artifact_design_e2e.cjs`，`npm run e2e:artifact-design:native`），2026-11-21 真机通过；不引入 Playwright。
 - 真机 `capturePage` 的元素裁切/整视图截图已由 Electron 原生 e2e 实跑通过（Retina 返回物理像素，781×49 DIP → 1562×98）；`full_page` 也已实现：主进程 CDP `Page.captureScreenshot` + `captureBeyondViewport`，877×1827 > 766 视口。
-- SVG 壳、Design type 画布（§17）均后置 D1/D3；面包屑/↑↓/祖先段点击与多选恢复高亮已在 D1 落地。
+- Design type 画布（§17）后置 D3；SVG 壳、面包屑/↑↓/祖先段点击与多选恢复高亮已在 D1 落地。
 
 ---
 ---

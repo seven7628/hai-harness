@@ -3,9 +3,9 @@ package artifacts
 // design_test.go —— 能力矩阵的契约（§3 / §17.2）。
 //
 // 断言的都是"用户能看见的档位与原因"，不是实现细节：
-//   - 只有 HTML 全量注入才是 full（可编辑）；
-//   - HTML partial 是 reference（能选、没有源码行号），**不可编辑**；
-//   - SVG / Markdown / PDF / 图片 / React / design / slides 一律 none；
+//   - HTML 与 SVG（HTML 壳）全量注入是 full（可编辑）；
+//   - HTML / SVG partial 是 reference（能选、没有源码行号），**不可编辑**；
+//   - SVG 有 HTML 壳：full（partial 时 reference）；Markdown / PDF / 图片 / React / design / slides 一律 none；
 //   - `.css` 这类被 InferType 标成 html 的入口也必须是 none（NOT_A_PAGE）——
 //     这是整个矩阵最容易写错的一条：`Artifact.Type == "html"` 不等于"是页面"。
 
@@ -54,8 +54,8 @@ func TestDesignCapabilityMatrix(t *testing.T) {
 		{"html partial", "index.html", TypeHTML, true, DesignReference, ReasonHTMLPartial, false},
 		// 老 manifest 没写 type：Type 为空时按 html 处理，但仍要看扩展名。
 		{"html type empty", "index.html", "", false, DesignFull, ReasonHTMLOK, true},
-		// Type 层先判：未实现的类型不是"页面不对"。
-		{"svg", "logo.svg", TypeSVG, false, DesignNone, ReasonSVGShellPending, false},
+		// Type 层先判：SVG 走壳（full/reference），未实现的类型仍是 none。
+		{"svg", "logo.svg", TypeSVG, false, DesignFull, ReasonSVGOK, true},
 		{"markdown", "README.md", TypeMarkdown, false, DesignNone, ReasonMarkdownUnrendered, false},
 		{"pdf", "spec.pdf", TypePDF, false, DesignNone, ReasonPDFViewer, false},
 		{"react", "App.tsx", TypeReact, false, DesignNone, ReasonReactNoBuild, false},
@@ -69,8 +69,8 @@ func TestDesignCapabilityMatrix(t *testing.T) {
 		{"css entry", "style.css", "", false, DesignNone, ReasonNotAPage, false},
 		{"js entry", "app.js", "", false, DesignNone, ReasonNotAPage, false},
 		{"json entry", "data.json", TypeHTML, false, DesignNone, ReasonNotAPage, false},
-		// SVG partial 也不能借 partial 洗成 reference：档位只看类型。
-		{"svg partial", "logo.svg", TypeSVG, true, DesignNone, ReasonSVGShellPending, false},
+		// SVG partial 仍是 reference：能选中，但没有源码行号。
+		{"svg partial", "logo.svg", TypeSVG, true, DesignReference, ReasonSVGPartial, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -134,11 +134,11 @@ func TestDesignBlocked(t *testing.T) {
 	if blocked.Mode != DesignNone || blocked.Reason != ReasonInspectorBlocked || blocked.Editable {
 		t.Fatalf("握手失败必须降成 none(INSPECTOR_BLOCKED)，得到 %+v", blocked)
 	}
-	// 已经更弱的能力原样返回：不能把"SVG 待一期"说成"CSP 拦了"。
-	a2, v2 := designArtifact("logo.svg", TypeSVG)
-	svg := DesignCapability(a2, v2, false)
-	if got := DesignBlocked(svg); got != svg {
-		t.Fatalf("非 full 的能力不该被改写: %+v → %+v", svg, got)
+	// 已经更弱的能力原样返回：不能把"PDF 只能看"说成"CSP 拦了"。
+	a2, v2 := designArtifact("spec.pdf", TypePDF)
+	pdf := DesignCapability(a2, v2, false)
+	if got := DesignBlocked(pdf); got != pdf {
+		t.Fatalf("非 full 的能力不该被改写: %+v → %+v", pdf, got)
 	}
 	// partial(reference) 同理：没有 Inspector 的 partial 仍然是"注入没生效"，
 	// 但降级只能由宿主调用；这里保证 DesignBlocked 不做无依据的降级。

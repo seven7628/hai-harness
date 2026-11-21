@@ -441,10 +441,16 @@ func (h *PreviewHost) Open(id artifacts.ArtifactID, version int, entry, sid stri
 	if err != nil {
 		return PreviewOpen{}, err
 	}
+	// rel="" 表示"入口页本身"（URL 不带文件名）；算 partial / 判断 SVG 壳时要用
+	// 真正的入口键，否则 .svg 入口会被当成非 SVG，壳标记丢失。
+	docRel := rel
+	if docRel == "" {
+		docRel = v.Entry
+	}
 	// partial 只在能读到入口 blob 时才算得出来；读不到就当 full（真正的读取失败会在
 	// 页面请求时以 404/410 暴露，不该把"库读不动"伪装成"页面太大"）。
 	partial := false
-	if data, rerr := h.store.ReadVersionFile(id, version, v.Entry); rerr == nil {
+	if data, rerr := h.store.ReadVersionFile(id, version, docRel); rerr == nil {
 		partial = artifacts.InjectionPartial(data)
 	}
 	exp := time.Now().Add(h.ttl)
@@ -455,6 +461,11 @@ func (h *PreviewHost) Open(id artifacts.ArtifactID, version int, entry, sid stri
 		b.WriteString(previewEscapeRel(rel))
 	}
 	fmt.Fprintf(&b, "?e=%d", exp.Unix())
+	// 只给**文档首跳**打壳标记：同目录的 .svg 子资源（被 <img>/<use> 引用）必须继续
+	// 按 image/svg+xml 原样发，否则一张图会变成一整个 HTML 文档。
+	if previewIsSVG(docRel) {
+		b.WriteString("&shell=svg")
+	}
 
 	tok, err := h.newView(id, version, sid)
 	if err != nil {
@@ -896,20 +907,30 @@ func (h *PreviewHost) serveArtifact(w http.ResponseWriter, r *http.Request) {
 	hdr.Set("X-Content-Type-Options", "nosniff")
 	hdr.Set("Content-Type", previewContentType(key))
 
-	if previewIsHTML(key) {
+	if previewIsHTML(key) || (previewIsSVG(key) && r.URL.Query().Get("shell") == "svg") {
 		nonce := previewNonce()
 		base := fmt.Sprintf("/%s/%s/%d/%s/", h.slug, url.PathEscape(string(id)), version, sig)
 		// Rel 用 manifest 键（= 文件的工作区相对路径）：Inspector 的 data-src 前缀与
 		// `<source path>` 必须是同一个字符串，模型才能拿它去 source_get/artifact_edit。
 		// VersionID 让 Inspector 告诉宿主"我看到的是哪一份字节"（§6.1）。
-		out, partial := artifacts.InjectPreviewWithIdentity(data, artifacts.PreviewIdentity{
+		identity := artifacts.PreviewIdentity{
 			Rel:        key,
 			BaseURL:    base,
 			Nonce:      nonce,
 			ArtifactID: string(id),
 			Version:    version,
 			VersionID:  v.VersionID,
-		})
+		}
+		var out []byte
+		var partial bool
+		if previewIsSVG(key) {
+			// SVG 入口包成 HTML 壳：data-src 行号仍按原 SVG 文件算，Inspector 与选区
+			// 协议完全复用 HTML 链路（见 artifacts/svg.go）。
+			out, partial = artifacts.SVGPreviewShell(data, identity)
+			hdr.Set("Content-Type", "text/html; charset=utf-8")
+		} else {
+			out, partial = artifacts.InjectPreviewWithIdentity(data, identity)
+		}
 		if partial {
 			hdr.Set("X-Artifact-Injected", "partial")
 		} else {
@@ -1140,6 +1161,12 @@ func previewIsHTML(rel string) bool {
 		return true
 	}
 	return false
+}
+
+// previewIsSVG 只认**入口**扩展名：子资源里的 .svg 仍按 image/svg+xml 原样发
+// （它可能被 `<img>` 引用，包壳会让图片变成一整个 HTML 文档）。
+func previewIsSVG(rel string) bool {
+	return strings.EqualFold(path.Ext(rel), ".svg")
 }
 
 // previewContentType 按扩展名给 MIME；文本类**必须**带 charset=utf-8（§19.1 硬要求）。

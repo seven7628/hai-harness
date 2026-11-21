@@ -13,7 +13,7 @@
 
 **Design 模式不是新的 Artifact 类型，而是现有 HTML 产物上的一层「选择 → 引用 → 对话改稿 → 新版本」能力。**
 
-一期只把**静态 HTML**（含同目录 CSS/JS/图片）做成完整闭环；SVG 二期用 HTML 壳升级；
+一期把**静态 HTML**（含同目录 CSS/JS/图片）与 **SVG（D1 HTML 壳内联）**做成完整闭环；
 Markdown / PDF / 图片只做「看得见、引得到」；React、Design type 画布、Slides **明确不做**。
 
 之所以先做这一层而不是 §17 的 Design type：
@@ -119,7 +119,7 @@ B8 是「模型能不能自己看页面」的地基，B10/B11 是「会不会串
 | 入口 | `Artifact.Type` | 当前预览事实 | Design 档位 | 可选粒度 | 可直接改源码 | 阶段 |
 |---|---|---|---|---|---|---|
 | `.html` / `.htm` / `.xhtml` | `html` | 注入 Inspector + `data-src`（≤2MB、非 frameset） | **`full`** | 元素 / 多选 / 文本 / 框选 | ✅ `artifact_edit` | **D0** |
-| `.svg` | `svg` | 原样 `image/svg+xml`，**不注入**（SVG 文档里 `createElement` 的 HTML 浮层不渲染） | **`none`**（D0）→ **`full`**（D1，HTML 壳内联） | —（D0）/ 元素（D1） | ✅ 文本替换 | D1 |
+| `.svg` | `svg` | **HTML 壳内联**（D1）：源 SVG 先注入 `data-src`（行号仍按原文件），再包进最小 HTML；partial（>2MB）只包壳 | **`full`**（D1；partial → `reference`） | 元素 / 多选 / 文本 / 框选 | ✅ `artifact_edit` | **D1** |
 | `.md` / `.markdown` | `markdown` | `text/markdown` **原文直出，未渲染** | **`none`** | — | ✅（但无预览闭环） | D2 再评估 |
 | `.pdf` | `pdf` | Chromium 内建 viewer（插件进程，`executeJavaScript` 进不去） | **`none`** | — | ❌ | 不排期 |
 | `.png` / `.jpg` / `.webp` … | `html`（`InferType` 默认） | 原图 | **`none`**（D0）→ `reference`（D2，需 eval 注入 Inspector） | —（D0）/ 区域（D2） | ❌ | D2 |
@@ -128,7 +128,7 @@ B8 是「模型能不能自己看页面」的地基，B10/B11 是「会不会串
 | manifest `slides` | `slides` | 未实现 | **`none`** | — | — | D3 |
 | `.css` / `.js` / `.json` 作为入口 | `html`（默认） | 文本/二进制直出，不注入 | **`none`** | — | — | — |
 
-**一句话回答：一期只有 HTML 是完整支持；SVG 二期补齐；Markdown / PDF / 图片目前一律 `none`；React 与 Design type 明确不支持。**
+**一句话回答：D1 起 HTML 与 SVG（HTML 壳）是完整支持；Markdown / PDF / 图片目前一律 `none`；React 与 Design type 明确不支持。**
 （PDF 与图片的「区域标注」不是靠 Inspector，而是要在原生视图之上另做截图覆盖层；那是 D2 的独立工作，不能写成「现在就能引用」。）
 
 ### 3.3 判定规则（不要用 `Type` 单独判）
@@ -147,7 +147,7 @@ B8 是「模型能不能自己看页面」的地基，B10/B11 是「会不会串
 ```json
 "design": {
   "mode": "full | reference | none",
-  "reason": "HTML_OK | HTML_PARTIAL | INSPECTOR_BLOCKED | SVG_SHELL_PENDING | MARKDOWN_UNRENDERED | PDF_VIEWER | IMAGE_DOCUMENT | REACT_NO_BUILD | NOT_A_PAGE | DESIGN_CANVAS_DEFERRED | SLIDES_DEFERRED",
+  "reason": "HTML_OK | HTML_PARTIAL | SVG_OK | SVG_PARTIAL | INSPECTOR_BLOCKED | MARKDOWN_UNRENDERED | PDF_VIEWER | IMAGE_DOCUMENT | REACT_NO_BUILD | NOT_A_PAGE | DESIGN_CANVAS_DEFERRED | SLIDES_DEFERRED",
   "editable": true,
   "entry": "index.html",
   "type": "html",
@@ -798,7 +798,7 @@ sequenceDiagram
 ### 14.1 已定（不再讨论）
 
 1. **Design 是 Artifact 的能力层，不是新类型**；不改扩展名、不要求 `data-nid`。
-2. 一期只完整支持 **HTML**；SVG 二期；Markdown/PDF/图片只读引用；React/Design/Slides 不支持。
+2. D1 起完整支持 **HTML** 与 **SVG（HTML 壳）**；Markdown/PDF/图片只读引用；React/Design/Slides 不支持。
 3. 编辑只走 **`artifact_edit` + `base_version`**，不新增写路径；写守卫不放松。
 4. 选中只产生**引用**，不直接改文件；直接操作（属性面板/op）放 D2。
 5. 注入块里的 `<source>` 来自**版本库**，不读磁盘当前内容。
@@ -839,8 +839,8 @@ data-src 定位          CSS matched styles          stamping 版本
 | # | 决策 | 理由 |
 |---|---|---|
 | D1 | 先做通用编辑层，Design type 后置 | 用户要的是改现有 HTML，不是画布；底座已具备 |
-| D2 | 一期 HTML-only | 只有 HTML 同时具备 DOM + 源码 + 预览注入 |
-| D3 | SVG 用 HTML 壳升级 | 直接 `image/svg+xml` 无法注入 Inspector；壳内联 SVG 可保留 DOM |
+| D2 | HTML + SVG 壳 | HTML 同时具备 DOM + 源码 + 预览注入；SVG 需先包 HTML 壳才能有同样的 DOM/注入面 |
+| D3 | SVG 用 HTML 壳（D1 已落地） | 直接 `image/svg+xml` 无法注入 Inspector；壳内联 SVG 可保留 DOM 与源码行号 |
 | D4 | Markdown 暂不支持 Design | 当前预览是原文直出，没有渲染就没有可点元素；先补渲染再谈 |
 | D5 | 选区 4KB / 8 条 | 一轮内完成细节修改，避免多一轮 inspect；最坏上下文仍可忽略 |
 | D6 | `<source>` 由 bridge 富化 | 避免模型把含 `data-src` 的 outerHTML 当 old_str；省一轮 source_get |
@@ -909,7 +909,8 @@ const (
 	ReasonHTMLOK             DesignReason = "HTML_OK"
 	ReasonHTMLPartial        DesignReason = "HTML_PARTIAL"
 	ReasonInspectorBlocked   DesignReason = "INSPECTOR_BLOCKED"
-	ReasonSVGShellPending    DesignReason = "SVG_SHELL_PENDING"
+	ReasonSVGOK              DesignReason = "SVG_OK"
+	ReasonSVGPartial         DesignReason = "SVG_PARTIAL"
 	ReasonMarkdownUnrendered DesignReason = "MARKDOWN_UNRENDERED"
 	ReasonPDFViewer          DesignReason = "PDF_VIEWER"
 	ReasonImageDocument      DesignReason = "IMAGE_DOCUMENT"
@@ -978,7 +979,12 @@ func DesignCapability(a Artifact, v ArtifactVersion, partial bool) DesignInfo {
 		info.Mode, info.Reason = DesignNone, ReasonPDFViewer
 		return info
 	case TypeSVG:
-		info.Mode, info.Reason = DesignNone, ReasonSVGShellPending
+		// D1：HTML 壳内联后与页面同一条 Inspector 链路；partial 只降 reference。
+		if partial {
+			info.Mode, info.Reason = DesignReference, ReasonSVGPartial
+			return info
+		}
+		info.Mode, info.Reason, info.Editable = DesignFull, ReasonSVGOK, true
 		return info
 	}
 	if !IsHTMLDocument(v.Entry) {
@@ -2498,7 +2504,8 @@ window.addEventListener('message', function (ev) {
 'artifacts.design.reason.HTML_OK': '可选中元素并精确修改源码',
 'artifacts.design.reason.HTML_PARTIAL': '页面过大或含 frameset：可选中，但没有源码行号',
 'artifacts.design.reason.INSPECTOR_BLOCKED': '页面禁止脚本注入',
-'artifacts.design.reason.SVG_SHELL_PENDING': 'SVG 需要 HTML 壳，二期支持',
+'artifacts.design.reason.SVG_OK': 'SVG 页面：可选中元素并精确修改源码',
+'artifacts.design.reason.SVG_PARTIAL': 'SVG 过大：可选中，但没有源码行号',
 'artifacts.design.reason.MARKDOWN_UNRENDERED': 'Markdown 尚未渲染',
 'artifacts.design.reason.PDF_VIEWER': 'PDF 由浏览器内建查看器渲染，无法选中',
 'artifacts.design.reason.IMAGE_DOCUMENT': '图片只能区域标注（二期）',
@@ -2532,7 +2539,8 @@ func TestDesignCapabilityMatrix(t *testing.T) {
 	}{
 		{"html full", TypeHTML, "index.html", false, DesignFull, ReasonHTMLOK},
 		{"html partial", TypeHTML, "index.html", true, DesignReference, ReasonHTMLPartial},
-		{"svg pending", TypeSVG, "logo.svg", false, DesignNone, ReasonSVGShellPending},
+		{"svg full", TypeSVG, "logo.svg", false, DesignFull, ReasonSVGOK},
+		{"svg partial", TypeSVG, "logo.svg", true, DesignReference, ReasonSVGPartial},
 		{"markdown", TypeMarkdown, "README.md", false, DesignNone, ReasonMarkdownUnrendered},
 		{"pdf", TypePDF, "doc.pdf", false, DesignNone, ReasonPDFViewer},
 		{"image as html", TypeHTML, "shot.png", false, DesignNone, ReasonImageDocument},
@@ -2738,7 +2746,7 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
 5. **`selectBySelector(sel, silent)` / `selectBySelectors(list, silent)`**：rebase 用 silent 只点亮不上报；逐条调用只会留最后一个高亮，多选恢复最后必须再批量点亮一次。
 6. **rebase 同步一次全量 replace**：更新 chip 的 version/versionId 后必须让 bridge 的引用表对齐；E 的测试先写成「零同步」，实现后改为「恰好一次且是当前 chips 全量」。
 7. **`full_page` D0 明确不支持，D1 已实现**：D0 渲染层对 `full_page=true` 回 `UNSUPPORTED`（不静默截可视区）；D1 改为主进程 CDP `Page.captureScreenshot` + `captureBeyondViewport`，`fullPage` 与 `rect` 互斥。
-8. **能力矩阵收窄**：SVG/PDF/图片/React/Markdown 在 D0 一律 `none`；`reference` 仅 HTML `partial`（见 §3.2 修正）。SVG HTML 壳在 D1。
+8. **能力矩阵**：D0 时 SVG/PDF/图片/React/Markdown 一律 `none`；D1 起 SVG 由 HTML 壳进入 `full`（partial → `reference`），PDF/图片/React/Markdown 仍 `none`（见 §3.2 修正）。
 
 ### 19.2 E 流修复的 P0/P1（评审证据）
 
@@ -2773,13 +2781,13 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
 
 - ~~Playwright 浏览器侧选区 e2e 未完成~~：已改为 **Electron 原生 e2e**（`e2e/native/artifact_design_e2e.cjs`），2026-11-21 真机通过；不再引入 Playwright。
 - ~~真机截图~~：`artifact:capture` 的元素裁切/整视图/full_page 已由 Electron 原生 e2e 真机跑通；Retina 物理像素与 CDP 整页输出均有断言。
-- **SVG HTML 壳**：D1 才有元素级选择；D0 `none`。
+- ~~SVG HTML 壳~~：D1 已落地（`artifacts/svg.go`；`TestPreviewHostSVGShell`）。
 - ~~多选恢复高亮~~：已在 D1 落地（`selectBySelectors`，见 §19.5）。
 - **Design type/画布（§17）**：D3，不在 D0。
 
-### 19.5 D1 首个闭环：Electron 原生选区 e2e（2026-11-21）
+### 19.5 D1 闭环：Electron 原生选区 e2e 与精度项（2026-11-21）
 
-**结论：D0 的浏览器侧最后一公里已真机跑通，且发现并修掉一个 D0 评审漏掉的 P0。**
+**结论：D1 的验收项已全部闭环；过程中发现并修掉一个 D0 评审漏掉的 P0 与一个 1s 节流 P1。**
 
 - 脚本：`desktop/app/e2e/native/artifact_design_e2e.cjs`，命令 `npm run e2e:artifact-design:native`。
 - 为什么不用 Playwright：Electron 主进程自带 `webContents.sendInputEvent`，事件从 Chromium
@@ -2796,6 +2804,10 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
 - 同轮补上**多选恢复高亮**：`selectBySelectors(list, silent)` 一次点亮全部命中项；
   `rebaseArtifactChips` 在逐条判定版本后补一次批量点亮（逐条只会留最后一个描边），
   e2e 断言 `['h1','p']` 命中两条且 `selectedCount=2`。
+- 同轮补上 **SVG HTML 壳**：`artifacts.SVGPreviewShell` 先给 SVG 源注入 `data-src`
+  （行列仍按原 SVG 文件），再内联进最小 HTML；`preview_host` 对 `.svg` 入口回
+  `text/html` + Inspector。`TestSVGPreviewShell*` 与 `TestPreviewHostSVGShell` 锁定
+  “第 2 行的 rect 仍是第 2 行”；partial（>2MB）只包壳、能力降 reference。
 - 同轮修掉一个 1s 节流的 P1：宿主原本把窗口内后续选区**直接丢**，↑/↓ 后 chip 永远停在
   旧元素；改为尾沿合并（窗口内只留最后一条，窗口结束补发）。
 - 同轮补上**真机 `capturePage`**：元素裁切与整视图截图都非空、PNG 魔数正确。Retina 上
@@ -2807,7 +2819,7 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
   因此退化成普通网页（设计按钮不渲染、`artifactDesign` 找不到落点）。修法见 §19.2 末行，
   回归见 `scripts/test-right-panel-tabs.mjs` L16–L18。
 
-D1 仍未闭环：SVG HTML 壳。
+D1 的验收项已全部闭环（e2e / 截图 / full_page / 面包屑 / 多选 / SVG 壳）；D2 直接操作与 D3 画布仍后置。
 
 ---
 

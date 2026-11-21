@@ -6,14 +6,15 @@ package artifacts
 // UI（按钮亮不亮、置灰时说什么）、工具（能不能 artifact_edit）、测试都调这里的
 // 唯一实现，不允许第二处再写一遍 `if type == "html"`：
 //
-//	非 HTML → none；HTML + partial → reference；HTML + full → full
+//	HTML / SVG 壳：full + partial → reference；其余类型 → none
 //
 // 三条容易写错的地方（改之前先读）：
 //  1. **不要用 Artifact.Type 单独判**。InferType 对未知扩展名默认返回 TypeHTML
 //     （model.go），于是 `.css` / `.png` 也会被标成 html。入口扩展名必须自己再看一眼
 //     （IsHTMLDocument）。
-//  2. **partial 只影响 HTML**。SVG/PDF/图片一律 none：Inspector 根本进不去那些文档，
-//     报 reference 会变成"能选中但改不了"的假能力（§3.1）。
+//  2. **partial 只影响页面型入口**。SVG 在 D1 由预览宿主包成 HTML 壳，与 HTML 同一条
+//     Inspector 链路；PDF/图片仍一律 none（Inspector 根本进不去那些文档，报 reference
+//     会变成"能选中但改不了"的假能力，§3.1）。
 //  3. **握手失败不能降级成 reference**。HTML+full 但没有 inspector_ready 时是
 //     none(INSPECTOR_BLOCKED)：没有 Inspector 连选区都产生不了，reference 也不成立。
 //     这一条由预览宿主调 DesignCapability 时把 mode 改成 none 实现（本文件的
@@ -46,7 +47,8 @@ const (
 	ReasonHTMLOK             DesignReason = "HTML_OK"
 	ReasonHTMLPartial        DesignReason = "HTML_PARTIAL"
 	ReasonInspectorBlocked   DesignReason = "INSPECTOR_BLOCKED"
-	ReasonSVGShellPending    DesignReason = "SVG_SHELL_PENDING"
+	ReasonSVGOK              DesignReason = "SVG_OK"
+	ReasonSVGPartial         DesignReason = "SVG_PARTIAL"
 	ReasonMarkdownUnrendered DesignReason = "MARKDOWN_UNRENDERED"
 	ReasonPDFViewer          DesignReason = "PDF_VIEWER"
 	ReasonImageDocument      DesignReason = "IMAGE_DOCUMENT"
@@ -120,7 +122,13 @@ func DesignCapability(a Artifact, v ArtifactVersion, partial bool) DesignInfo {
 		info.Mode, info.Reason = DesignNone, ReasonPDFViewer
 		return info
 	case TypeSVG:
-		info.Mode, info.Reason = DesignNone, ReasonSVGShellPending
+		// D1：SVG 由预览宿主包成 HTML 壳后与页面同一条 Inspector 链路。
+		// partial（>2MB）仍可选中，但没有 data-src → reference，不可编辑。
+		if partial {
+			info.Mode, info.Reason = DesignReference, ReasonSVGPartial
+			return info
+		}
+		info.Mode, info.Reason, info.Editable = DesignFull, ReasonSVGOK, true
 		return info
 	}
 	// 到这里 Type 是 html（或空：老 manifest 没写 type 时按 html 处理，与
@@ -148,7 +156,7 @@ func DesignCapability(a Artifact, v ArtifactVersion, partial bool) DesignInfo {
 // 为什么单独一个函数而不是在调用点改 mode：握手失败只有一种正确结论（none），
 // 而 reference 是给"注入成功但没有源码定位"的档位；两者混用会让 UI 对着一份
 // 根本选不了的页面说"可以选中，只是没有行号"。非 full 的能力原样返回 —— 已经
-// 更弱的结论不需要再降一次（也避免把 SVG_SHELL_PENDING 之类的原因覆盖掉）。
+// 更弱的结论不需要再降一次（也避免把 SVG_PARTIAL 之类的原因覆盖掉）。
 func DesignBlocked(info DesignInfo) DesignInfo {
 	if info.Mode != DesignFull {
 		return info
