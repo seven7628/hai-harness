@@ -2501,6 +2501,9 @@ const zh: Record<string, string> = {
   'artifacts.page.previewFail': '打开预览失败：{err}',
   'artifacts.page.previewGone': '这个版本已被回收（只保留最近 10 版），请打开最新版。',
   'artifacts.tab.title': '产物',
+  'artifacts.selection.syncFail': '选区同步失败：{err}',
+  'artifacts.selection.remove': '移除这个选区',
+  'artifacts.selection.hint': '预览里选中的元素/文本，发送时作为 <selection> 附给模型',
 
 }
 
@@ -4923,6 +4926,9 @@ const en: Record<string, string> = {
   'artifacts.page.previewFail': 'Could not open the preview: {err}',
   'artifacts.page.previewGone': 'This version has been pruned (only the latest 10 are kept) — open the latest version.',
   'artifacts.tab.title': 'Artifact',
+  'artifacts.selection.syncFail': 'Could not sync the selection: {err}',
+  'artifacts.selection.remove': 'Remove this selection',
+  'artifacts.selection.hint': 'Elements/text selected in the preview are attached to your message as <selection>',
 
 }
 

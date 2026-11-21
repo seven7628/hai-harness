@@ -250,6 +250,38 @@ func (s *SelectionStore) ClearSent(sid string) {
 	s.bySession[sid] = kept
 }
 
+// TakeSent 取走并清空**已发送**的引用（AgentEnd 的收尾），返回被取走的那批。
+//
+// 与 ClearSent 的区别只在返回值：bridge 需要知道"这一轮到底引用过哪些版本"，
+// 才能把它们的 pin 释放掉（§5.6 保留策略：被引用的版本不回收）。只删不留会让 pin
+// 永久累积；而回读 Refs 再清空有两步竞态（中间可能又被标记 sent）。
+func (s *SelectionStore) TakeSent(sid string) []SelectionRef {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list := s.bySession[sid]
+	if len(list) == 0 {
+		return nil
+	}
+	taken := make([]SelectionRef, 0, len(list))
+	kept := make([]SelectionRef, 0, len(list))
+	for _, r := range list {
+		if r.Sent {
+			taken = append(taken, r)
+		} else {
+			kept = append(kept, r)
+		}
+	}
+	if len(kept) == 0 {
+		delete(s.bySession, sid)
+	} else {
+		s.bySession[sid] = kept
+	}
+	if len(taken) == 0 {
+		return nil // 没有已发送的 → nil（调用方据此跳过 pin 释放，不做空循环）
+	}
+	return taken
+}
+
 // ClearSession 删会话时无条件清空该会话的引用表（§12.2 M11 第 3 处清理点）。
 func (s *SelectionStore) ClearSession(sid string) {
 	s.mu.Lock()

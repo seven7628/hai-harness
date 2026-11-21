@@ -269,3 +269,52 @@ func TestSelectionNotMarkedWhenSendFails(t *testing.T) {
 		t.Fatal("MarkSent 之后 pending 应清空")
 	}
 }
+
+// TestSelectionPinsAndReleasesVersion 选区引用的版本 pin（§5.6）：引用期间不被回收，
+// run 收尾释放。
+//
+// 不 pin 的后果是**不可恢复**的：用户选中 v1，产物再发布 10 次 → prune 把 v1 删掉 →
+// 详情抽屉/预览/导出全变 VERSION_GONE。Store 的 SetVersionReferenced 早就存在，
+// 但全仓没有调用点 —— 这条测试钉的就是"接上了没有"。
+func TestSelectionPinsAndReleasesVersion(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws := artifactWorkspaceFixture(t)
+	sid := newSessionID(t, m, buf, ws)
+	id, ver, vid := publishLanding(t, m, buf, ws)
+
+	st, err := m.artifactStore(ws)
+	if err != nil || st == nil {
+		t.Fatalf("取版本库失败: %v", err)
+	}
+	// 前置：v1 还没被 pin（新发布的版本不需要保护，它是最新一版）。
+	if _, err := os.Stat(filepath.Join(st.Root(), string(id), "v1", "pinned")); err == nil {
+		t.Fatal("前置失败：v1 不该已经有 pin 标记")
+	}
+
+	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_selection", map[string]any{
+		"workspace": ws, "sid": sid,
+		"refs": []any{map[string]any{
+			"artifactId": id, "version": ver, "versionId": vid,
+			"kind": "element", "selector": "#hero", "label": "Hero",
+		}},
+	}))
+	if _, err := os.Stat(filepath.Join(st.Root(), string(id), "v1", "pinned")); err != nil {
+		t.Fatalf("选区提交后 v1 必须被 pin（否则第 11 次 publish 后引用失效）: %v", err)
+	}
+
+	// 真正发送过一次（MarkSent）→ AgentEnd 收尾释放 pin。
+	out, ids := m.injectSelection(sid, "改标题")
+	if !strings.Contains(out, "<selection ") || len(ids) != 1 {
+		t.Fatalf("前置失败：应取到 1 条选区块（out=%q ids=%v）", out, ids)
+	}
+	m.selections.MarkSent(sid, ids)
+	bs := m.get(ws, sid)
+	bs.emit(&events.AgentEnd{RunId: "r1", Timestamp: time.Now()})
+	if _, err := os.Stat(filepath.Join(st.Root(), string(id), "v1", "pinned")); !os.IsNotExist(err) {
+		t.Fatalf("run 收尾后 pin 必须释放（否则保留策略失效、版本只增不减）: %v", err)
+	}
+	// 未发送的 chip 不影响 pin 的释放语义：它们仍 pending，下一轮发送时会重新 pin。
+	if n := len(m.selections.Pending(sid)); n != 0 {
+		t.Fatalf("已发送的引用收尾后应清空，剩 %d", n)
+	}
+}

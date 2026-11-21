@@ -24,6 +24,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -65,7 +66,37 @@ const (
 	previewEventsPath = "/__events"
 	// previewInspectorPath Inspector 脚本端点；与注入器里的常量是同一个契约值。
 	previewInspectorPath = "/__inspector.js"
+	// previewSelectionHeader 选区上报的请求头（S1）。
+	//
+	// 为什么复用一个**已验签的文档路径**做 POST，而不是新开 `/__selection` 路由：
+	// 新路由要么再开一次鉴权面（自己再签一次名），要么变成"任何本机进程都能写的端点"。
+	// 复用文档路径 + 视图 Cookie/路径签名，等于"能打开这一页的人才能从这一页上报"，
+	// 鉴权面一个字节都没扩大。请求头是**门槛不是凭据**（凭据仍是 Cookie/签名）。
+	previewSelectionHeader = "X-Hai-Selection"
+	// previewSelectionMaxBytes 单条选区消息上限（§14.9：payload ≤2KB，留足包装与未来字段）。
+	previewSelectionMaxBytes = 64 << 10
 )
+
+// PreviewSelection 页面侧上报的一条选区消息（原样透传 inspector 的 JSON）。
+//
+// 不在这里解析 payload 的语义：图层（Inspector ↔ Host 协议，§7）只有它知道 8 种 kind
+// 的字段差异；宿主只负责"哪一版、原文是什么、别丢字节"。
+type PreviewSelection struct {
+	ArtifactID artifacts.ArtifactID
+	Version    int
+	Raw        json.RawMessage
+}
+
+// WithPreviewSelectionSink 选区消息的接收端（nil = 不接收：上报仍回 204，但不往外送）。
+//
+// 回调在 HTTP 处理 goroutine 里执行，实现方**不得**阻塞（bridge 侧只做一次 writeLine）。
+func WithPreviewSelectionSink(fn func(PreviewSelection)) PreviewOption {
+	return func(h *PreviewHost) {
+		if fn != nil {
+			h.onSelection = fn
+		}
+	}
+}
 
 // ErrPreviewCrossWorkspace 产物属于别的工作区（跨 wsKey）。
 //
@@ -152,16 +183,20 @@ type PreviewHost struct {
 	ttl          time.Duration
 	maxFileBytes int64
 	logf         func(format string, args ...any)
+	// onSelection 选区上报接收端（S1；nil = 没人接，消息丢弃但不报错）。
+	onSelection func(PreviewSelection)
 
 	ln   net.Listener
 	srv  *http.Server
 	port int
 
-	mu     sync.Mutex
-	views  map[string]previewView
-	subs   map[artifacts.ArtifactID]map[*previewSub]struct{}
-	closed bool
-	wg     sync.WaitGroup
+	mu    sync.Mutex
+	views map[string]previewView
+	subs  map[artifacts.ArtifactID]map[*previewSub]struct{}
+	// selectionLast 选区上报节流表（key = `id@version`），由 mu 保护。
+	selectionLast map[string]time.Time
+	closed        bool
+	wg            sync.WaitGroup
 }
 
 // NewPreviewHost 起一个预览服务（监听成功才返回；失败时不留半启动状态）。
@@ -445,6 +480,18 @@ func (h *PreviewHost) handle(w http.ResponseWriter, r *http.Request) {
 		h.deny(w, r, http.StatusForbidden, "cross-site origin")
 		return
 	}
+	// 只读服务只放行一种写：选区上报（S1）。判据是"请求头 + 不是两个自有端点"，
+	// 真正的鉴权在 serveArtifact 里（Cookie/路径签名），这里只负责不给别的 POST 开门。
+	if r.Method == http.MethodPost {
+		if r.Header.Get(previewSelectionHeader) == "1" &&
+			r.URL.Path != previewInspectorPath && r.URL.Path != previewEventsPath {
+			h.serveArtifact(w, r)
+			return
+		}
+		w.Header().Set("Allow", "GET, HEAD")
+		h.deny(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		h.deny(w, r, http.StatusMethodNotAllowed, "method not allowed")
@@ -654,6 +701,13 @@ func (h *PreviewHost) serveArtifact(w http.ResponseWriter, r *http.Request) {
 		h.deny(w, r, http.StatusForbidden, "cross-workspace")
 		return
 	}
+	// 选区上报：走到这里说明凭据（Cookie 或路径签名）与工作区归属都已通过。
+	// 放在读 manifest 之前：上报不需要文件清单，版本被 GC 时也该能报（模型会收到
+	// VERSION_GONE，比"点了没反应"好）。
+	if r.Method == http.MethodPost {
+		h.readSelection(w, r, id, version)
+		return
+	}
 	v, err := h.store.ReadManifest(id, version)
 	if err != nil {
 		h.deny(w, r, http.StatusNotFound, "version not found")
@@ -691,6 +745,66 @@ func (h *PreviewHost) serveArtifact(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		w.Write(data)
 	}
+}
+
+// readSelection 收一条选区消息（POST + previewSelectionHeader）。
+//
+// 校验顺序与安全口径：
+//  1. Content-Type 必须是 JSON —— 表单/纯文本一律拒（挡 CSRF 式的简单请求）；
+//  2. 体积上限 64KB（§14.9：payload ≤2KB，超限只可能是有人在刷）；
+//  3. 只接受 `selection_changed` / `selection_rejected` 两种 type（协议闭集，§7.1）；
+//  4. 解析失败回 400，但**不**把解析错误原文回给页面（不回显内部结构）。
+func (h *PreviewHost) readSelection(w http.ResponseWriter, r *http.Request, id artifacts.ArtifactID, version int) {
+	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		h.deny(w, r, http.StatusUnsupportedMediaType, "application/json required")
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, previewSelectionMaxBytes+1))
+	if err != nil {
+		h.deny(w, r, http.StatusBadRequest, "read body failed")
+		return
+	}
+	if len(body) > previewSelectionMaxBytes {
+		h.deny(w, r, http.StatusRequestEntityTooLarge, "selection message too large")
+		return
+	}
+	var msg struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(body, &msg) != nil {
+		h.deny(w, r, http.StatusBadRequest, "malformed json")
+		return
+	}
+	if msg.Type != "selection_changed" && msg.Type != "selection_rejected" {
+		h.deny(w, r, http.StatusBadRequest, "unsupported message type")
+		return
+	}
+	// 节流（inspector 已按 100ms 节流，这里兜住"页面被改过/多标签同开"的洪泛）：
+	// 同一视图 1 秒内只认一条，多的直接丢 —— 选区是**状态**不是事件流，丢中间态无害。
+	if !h.allowSelection(id, version) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if h.onSelection != nil {
+		h.onSelection(PreviewSelection{ArtifactID: id, Version: version, Raw: json.RawMessage(body)})
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// allowSelection 选区上报的每秒节流（per 视图）。
+func (h *PreviewHost) allowSelection(id artifacts.ArtifactID, version int) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.selectionLast == nil {
+		h.selectionLast = map[string]time.Time{}
+	}
+	key := string(id) + "@" + strconv.Itoa(version)
+	now := time.Now()
+	if last, ok := h.selectionLast[key]; ok && now.Sub(last) < time.Second {
+		return false
+	}
+	h.selectionLast[key] = now
+	return true
 }
 
 // slugMatches 路径段是否就是本工作区的 slug（跨 wsKey → 403）。

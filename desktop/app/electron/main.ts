@@ -2128,6 +2128,21 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       ...(verify ? { verify } : {}),
     }
   })
+  // 选区引用上报（S1 → bridge `artifact_cmd_selection`）：chip 列表 → 会话引用表。
+  // **不拼正文**（D7）：正文由 bridge 在发送那一刻统一注入，重试/队列/历史回放才不会各拼一遍。
+  ipcMain.handle('artifact:selection-set', async (e, req: { session_id?: string; refs?: Record<string, unknown>[]; replace?: boolean } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const sid = String(req?.session_id ?? '')
+    if (!sid) return { ok: false, error: 'artifact_selection: 缺少 session_id' }
+    const refs = Array.isArray(req?.refs) ? req.refs : []
+    // 空 + replace 是合法的"清空选区"；空 + 非 replace 没有意义（bridge 会回 BAD_REQUEST）。
+    const r = await sendArtifactCommand('artifact_cmd_selection', {
+      sid,
+      refs,
+      ...(req?.replace === true ? { replace: true } : {}),
+    }, ARTIFACT_CMD_TIMEOUT_MS)
+    return { ok: r.ok, ...(r.error ? { error: r.error } : {}), ...(r.code ? { code: r.code } : {}) }
+  })
   // 产物预览（§10.1）：只回"首跳地址 + 视图令牌"，**不**在这里建视图 ——
   // 承载是渲染层的 embedOpenTarget（WebContentsView），主进程不该替它决定标签/
   // 激活/去重（那套身份规则只有一份，见 store 的 openInBrowserTab）。

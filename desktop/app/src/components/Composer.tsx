@@ -292,6 +292,9 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   // 图片附件（模型支持图片输入时允许上传；随消息一起发送，块结构对齐 ask_batch image 块）
   const [draftAttachments, setDraftAttachments] = useState<Record<string, QueuedContent[]>>({})
   const attachments = draftAttachments[draftKey] ?? NO_ATTACHMENTS
+  // 预览选区 chips（S1）：真值在 store（右栏预览是另一棵组件树），这里只渲染与删。
+  const artifactChips = useAppStore((s) => s.artifactChips)
+  const removeArtifactChip = useAppStore((s) => s.removeArtifactChip)
   // 插件引用的来源 chips（与上面几份草稿同构：按 draftKey 分域，切会话各自恢复）。
   const [draftQuotes, setDraftQuotes] = useState<Record<string, DraftQuote[]>>({})
   const quotes = draftQuotes[draftKey] ?? NO_QUOTES
@@ -1525,7 +1528,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
             )}
           </div>
         )}
-        {(docRefs.length > 0 || quotes.length > 0) && (
+        {(docRefs.length > 0 || quotes.length > 0 || artifactChips.length > 0) && (
           <div className="attach-strip" role="list" aria-label={t('composer.attach.strip')}>
             {/* 文档附件：文件名 + 大小 + 移除（不复制，仅记路径 → 发送时进 @引用）。
                 size < 0 = stat 不可用，显示 — 而不是假造 0B。 */}
@@ -1538,6 +1541,27 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                   className="attach-x"
                   onClick={() => setDocRefs((prev) => prev.filter((_, j) => j !== i))}
                   aria-label={t('composer.attach.docRemove')}
+                >×</button>
+              </div>
+            ))}
+            {/* 预览里的选区（S1）：chip 只表示"我要引用这个元素/这段文本"，正文由 bridge 在
+                发送时统一注入 <selection>（D7：前端永远不拼正文，否则重试/队列/回放各拼一遍）。
+                × 删 chip 会立刻把**剩下的全量**重报给 bridge —— 用户删掉的选区不能再被注入。 */}
+            {artifactChips.map((c) => (
+              <div
+                className="attach-chip doc-chip artifact-chip"
+                role="listitem"
+                key={c.key}
+                data-artifact-chip={c.artifactId}
+                title={`${c.label}\n${t('artifacts.selection.hint')}`}
+              >
+                <span className="doc-chip-name">{c.label}</span>
+                {c.version > 0 && <span className="doc-chip-size">v{c.version}</span>}
+                <button
+                  className="attach-x"
+                  onClick={() => removeArtifactChip(c.key)}
+                  aria-label={t('artifacts.selection.remove')}
+                  title={t('artifacts.selection.remove')}
                 >×</button>
               </div>
             ))}

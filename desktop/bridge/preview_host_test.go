@@ -442,3 +442,117 @@ func TestPreviewHostCloseIsIdempotent(t *testing.T) {
 		t.Fatal("关闭后 URL 应该报错")
 	}
 }
+
+// TestPreviewHostSelectionSink 选区上报（S1）：页面 → 宿主 的唯一写通道。
+//
+// 断言四件事（每一条都对应一种"看起来能用、其实坏了"）：
+//  1. 走**升级后的文档 URL**（界面就是这么写的）能上报成功，且 sink 收到原文与 (id, version)；
+//  2. 没有凭据的 POST 被 403 —— 上报不是"任何本机进程都能写"；
+//  3. Content-Type 不对 / type 不在闭集 → 4xx，且 sink 不收到；
+//  4. 1 秒内同视图第二条被节流（204 但 sink 只收到一条）—— 选区是状态不是事件流。
+func TestPreviewHostSelectionSink(t *testing.T) {
+	got := make(chan PreviewSelection, 8)
+	h, id, _, ws := previewFixture(t, WithPreviewSelectionSink(func(sel PreviewSelection) { got <- sel }))
+	_ = ws
+
+	u, _, _, err := h.URL(id, 0, "")
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	// 文档 URL 的 path 就是上报地址（复用已验签路径），查询串要保留（签名在里面）。
+	pathURL := strings.SplitN(u, "?", 2)[0]
+	query := ""
+	if i := strings.Index(u, "?"); i >= 0 {
+		query = u[i:]
+	}
+
+	post := func(body string, ct string, withHeader bool) int {
+		req, err := http.NewRequest(http.MethodPost, pathURL+query, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("构造请求: %v", err)
+		}
+		req.Header.Set("Content-Type", ct)
+		if withHeader {
+			req.Header.Set(previewSelectionHeader, "1")
+		}
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+
+	const okBody = `{"v":1,"type":"selection_changed","seq":1,"payload":{"artifactId":"%s","version":1,"kind":"element","refs":[{"kind":"element","selector":"#hero"}]}}`
+	body := strings.Replace(okBody, "%s", string(id), 1)
+
+	// 2) 不带门槛头 → 405（只读服务不为普通 POST 开门）
+	if code := post(body, "application/json", false); code != http.StatusMethodNotAllowed {
+		t.Fatalf("无门槛头 POST = %d, want 405", code)
+	}
+	// 3) Content-Type 不对 → 415
+	if code := post(body, "text/plain", true); code != http.StatusUnsupportedMediaType {
+		t.Fatalf("text/plain = %d, want 415", code)
+	}
+	// 3b) type 不在闭集 → 400
+	if code := post(`{"type":"delete_everything"}`, "application/json", true); code != http.StatusBadRequest {
+		t.Fatalf("未知 type = %d, want 400", code)
+	}
+	// 1) 正常上报 → 204 + sink 收到
+	if code := post(body, "application/json", true); code != http.StatusNoContent {
+		t.Fatalf("合法上报 = %d, want 204", code)
+	}
+	select {
+	case sel := <-got:
+		if sel.ArtifactID != id || sel.Version != 1 {
+			t.Fatalf("sink 收到的身份不对: %+v", sel)
+		}
+		if !strings.Contains(string(sel.Raw), `"#hero"`) {
+			t.Fatalf("sink 必须拿到原文（不能被二次序列化丢字段）: %s", sel.Raw)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sink 没有收到选消息")
+	}
+	// 4) 同一视图 1 秒内第二条 → 节流（204 但 sink 不再收到）
+	if code := post(body, "application/json", true); code != http.StatusNoContent {
+		t.Fatalf("节流分支应回 204（对页面来说是正常），got %d", code)
+	}
+	select {
+	case sel := <-got:
+		t.Fatalf("节流失败：1 秒内第二条也进了 sink（%+v）", sel)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+// TestPreviewHostSelectionRequiresCredentials 无凭据的上报必须 403（不能变成"本机可写端点"）。
+func TestPreviewHostSelectionRequiresCredentials(t *testing.T) {
+	got := make(chan PreviewSelection, 1)
+	h, id, _, _ := previewFixture(t, WithPreviewSelectionSink(func(sel PreviewSelection) { got <- sel }))
+	u, _, _, err := h.URL(id, 0, "")
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	pathURL := strings.SplitN(u, "?", 2)[0]
+
+	// 不带签名、不带 Cookie
+	req, err := http.NewRequest(http.MethodPost, pathURL, strings.NewReader(`{"type":"selection_changed","payload":{}}`))
+	if err != nil {
+		t.Fatalf("构造请求: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(previewSelectionHeader, "1")
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("无凭据上报 = %d, want 403", resp.StatusCode)
+	}
+	select {
+	case sel := <-got:
+		t.Fatalf("无凭据不该进 sink: %+v", sel)
+	case <-time.After(100 * time.Millisecond):
+	}
+}

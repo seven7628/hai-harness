@@ -136,6 +136,8 @@ export type DesktopApi = {
   artifactGet: (req: { id: string; version?: number }) => Promise<ArtifactGetReply>
   /** 产物预览首跳（§10）：签名 URL 交给内嵌视图（WebContentsView），不是 iframe。 */
   artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string }) => Promise<ArtifactPreviewReply>
+  /** 选区引用上报（S1）：chip 列表 → 会话引用表（replace = 全量真值）。 */
+  artifactSelectionSet: (req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }) => Promise<ArtifactWriteReply>
   artifactCover: (req: { id: string; version?: number }) => Promise<ArtifactCoverReply>
   artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReply>
   artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReply>

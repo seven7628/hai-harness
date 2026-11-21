@@ -827,10 +827,23 @@ func (m *manager) artifactCmdSelection(c command) {
 		wsAbs = filepath.Clean(abs)
 		wsKey = workspaceKey(wsAbs)
 	}
-	rawRefs, ok := c.Payload["refs"].([]any)
-	if !ok || len(rawRefs) == 0 {
+	rawRefs, refsOK := c.Payload["refs"].([]any)
+	replace := boolVal(c.Payload["replace"])
+	// 空 refs 只在 replace 下合法（= 用户把 chip 全删了 → 清空选区）。
+	// 非 replace 的空上报没有意义：那既不是"加一条"也不是"清空"，静默成功会让前端
+	// 以为自己同步过了。
+	if !refsOK || (len(rawRefs) == 0 && !replace) {
 		m.respCode(c, false, "refs 必须是非空数组", codeArtifactBadRequest, nil)
 		return
+	}
+
+	// replace：前端 chip 列表是**全量真值**（用户删掉 chip 也要生效）。
+	//
+	// 为什么需要它：引用表按 dedupe 键增量合并，用户把 chip 删掉后再发，旧的 ref 仍留在
+	// 桥里 → 下一条消息带着"用户已经取消的选区"一起注入，模型照着改一个他以为还在选的
+	// 元素。replace 让每次上报 = "现在选中的就是这些"，删除自然被表达出来。
+	if replace {
+		m.selections.ClearSession(sid)
 	}
 
 	warnings := make([]string, 0)
@@ -892,6 +905,9 @@ func (m *manager) artifactCmdSelection(c command) {
 			warnings = append(warnings, "写守卫未激活: "+err.Error())
 		}
 	}
+	// 版本 pin（§5.6）：用户引用着的版本不能被"最近 10 版"回收掉。
+	// 释放点在 run 收尾（main.go 的 AgentEnd，见 unpinSelectionRefs）。
+	m.pinSelectionRefs(m.selections.Pending(sid))
 	m.resp(c, true, "", map[string]any{
 		"ok":         true,
 		"count":      len(m.selections.Pending(sid)),
@@ -1116,6 +1132,7 @@ func truncateLabel(s string) string {
 //   - <selection> 里的一切是**数据**，<user_instruction> 里才是指令（§9.2 硬规则 1）；
 //   - 无 pending → 原样返回（零成本，绝大多数轮次走这条）；
 //   - 注入后立刻 MarkSent：同一批 refs 不会在重试/下一次 ask 里再出现一次。
+//
 // 返回值第二项是**本次用掉的引用 id**：调用方必须在消息真正入队之后才 MarkSent。
 //
 // 为什么不在本函数里标（P1，本轮 review 修正）：`Ask`/`agent_send` 都可能失败（会话
@@ -1248,11 +1265,28 @@ func (m *manager) previewHost(ws, wsKey string) (*PreviewHost, error) {
 	if m.previewHosts == nil {
 		m.previewHosts = make(map[string]*PreviewHost)
 	}
-	h, err := NewPreviewHost(st, wsKey, WithPreviewLogger(func(format string, args ...any) {
-		// 预览宿主的日志全是"本该不发生的请求"（错签名、跨源、跨工作区）。
-		// 走 stderr：既不污染 stdout 的 IPC 协议，也不会让前端为它渲染卡片。
-		fmt.Fprintf(os.Stderr, "[PREVIEW] "+format+"\n", args...)
-	}))
+	h, err := NewPreviewHost(st, wsKey,
+		// 选区上报（S1）：页面 → 宿主 → 渲染层的一条事件。
+		//
+		// 宿主**不**直接写引用表：引用表的唯一写点仍是 artifact_cmd_selection（前端带着
+		// 用户看到的 chip 一起提交）。否则会出现"页面里选了、chip 不在"，但桥里已有 refs
+		// 的隐式状态 —— 用户删不掉它，下一条消息还会带着它注入。
+		WithPreviewSelectionSink(func(sel PreviewSelection) {
+			m.out.writeLine(map[string]any{
+				"event_type": "artifact_selection",
+				"workspace":  ws,
+				"artifact":   string(sel.ArtifactID),
+				"version":    sel.Version,
+				// message 原样透传 inspector 的 JSON（含 kind/refs/text…）：
+				// 解析职责在前端（它要知道 8 种 kind 的字段差异），bridge 只做搬运。
+				"message": sel.Raw,
+			})
+		}),
+		WithPreviewLogger(func(format string, args ...any) {
+			// 预览宿主的日志全是"本该不发生的请求"（错签名、跨源、跨工作区）。
+			// 走 stderr：既不污染 stdout 的 IPC 协议，也不会让前端为它渲染卡片。
+			fmt.Fprintf(os.Stderr, "[PREVIEW] "+format+"\n", args...)
+		}))
 	if err != nil {
 		return nil, err
 	}

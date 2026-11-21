@@ -769,6 +769,9 @@ function mockArtifactGet(req: { id: string; version?: number }): ArtifactGetRepl
 // 预览首跳（mock）：真 bridge 回的是本地 HTTP 预览宿主的签名 URL；浏览器 mock 没有宿主，
 // 就给一条**可断言**的占位 URL —— e2e 要验的是"点了卡片 → 走的不是 openFile，而是
 // embedOpenTarget(这条 url)"，而不是页面真渲染了什么（渲染由 Go 侧 e2e 覆盖）。
+/** mock 的选区上报记录（sid → 最后一次上报）：e2e 用它断言"删 chip 会重报全量"。 */
+export const mockArtifactSelections = new Map<string, { refs: Record<string, unknown>[]; replace: boolean }>()
+
 function mockArtifactPreview(req: { id: string; version?: number }): ArtifactPreviewReply {
   const rec = mockArtifactRecords().get(req.id)
   if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
@@ -2705,6 +2708,12 @@ class MockTransport implements Transport {
   }
   async artifactPreview(req: { workspace: string; id: string; version?: number; entry?: string }): Promise<ArtifactPreviewReply> {
     return mockArtifactPreview(req)
+  }
+  // 选区上报（mock）：浏览器档没有预览宿主，也就没有页面选区来源；但 Composer 的 chip
+  // 删除/清空仍会调到这里 —— 记进内存，让 e2e 能断言"删除 chip 真的上报了 replace"。
+  async artifactSelectionSet(req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }): Promise<ArtifactWriteReply> {
+    mockArtifactSelections.set(req.session_id, { refs: req.refs, replace: req.replace === true })
+    return { ok: true }
   }
   async artifactCover(req: { id: string; version?: number }): Promise<ArtifactCoverReply> {
     return mockArtifactCover(req)

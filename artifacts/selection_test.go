@@ -299,3 +299,44 @@ func TestSelectionConcurrentAccess(t *testing.T) {
 		t.Fatalf("并发写入后条数 = %d，超上限 %d", n, SelectionMaxPerSend)
 	}
 }
+
+// TestTakeSentReturnsAndClears 只取已发送的、留下未发送的（§5.6 pin 释放依赖它）。
+//
+// 为什么不是"先 Refs 再 ClearSent"：两步之间可能又有引用被标 sent（并发发送路径），
+// 取走的那批与清掉的那批就不一致 —— pin 会泄漏或多释放。取与清必须原子。
+func TestTakeSentReturnsAndClears(t *testing.T) {
+	var st SelectionStore
+	const sid = "s1"
+	r1 := SelectionRef{Artifact: "art_" + sid + "1", Version: 3, Kind: "element", Payload: []byte(`{"selector":"#a"}`)}
+	r2 := SelectionRef{Artifact: "art_" + sid + "2", Version: 1, Kind: "text", Payload: []byte(`{"text":"b"}`)}
+	if _, err := st.Add(sid, r1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Add(sid, r2); err != nil {
+		t.Fatal(err)
+	}
+	refs := st.Pending(sid)
+	if len(refs) != 2 {
+		t.Fatalf("前置：pending = %d, want 2", len(refs))
+	}
+	st.MarkSent(sid, []string{refs[0].RefID})
+
+	taken := st.TakeSent(sid)
+	if len(taken) != 1 || taken[0].RefID != refs[0].RefID {
+		t.Fatalf("TakeSent 应只取走已发送的那条：%+v", taken)
+	}
+	if taken[0].Version != 3 || taken[0].Artifact != r1.Artifact {
+		t.Fatalf("取走的必须是原样（pin 释放要用 artifact+version）：%+v", taken[0])
+	}
+	left := st.Pending(sid)
+	if len(left) != 1 || left[0].RefID != refs[1].RefID {
+		t.Fatalf("未发送的那条必须留下：%+v", left)
+	}
+	// 没有 sent 时返回 nil，且不动 pending（幂等）。
+	if got := st.TakeSent(sid); got != nil {
+		t.Fatalf("没有已发送引用时应返回 nil，得到 %+v", got)
+	}
+	if n := len(st.Pending(sid)); n != 1 {
+		t.Fatalf("空取不该动 pending，剩 %d", n)
+	}
+}

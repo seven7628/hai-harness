@@ -113,6 +113,8 @@ export function electronTransport(): Transport {
       typeof d.artifactGet === 'function' ? d.artifactGet(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     artifactPreview: (req) =>
       typeof d.artifactPreview === 'function' ? d.artifactPreview(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
+    artifactSelectionSet: (req) =>
+      typeof d.artifactSelectionSet === 'function' ? d.artifactSelectionSet(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     artifactCover: (req) =>
       typeof d.artifactCover === 'function' ? d.artifactCover(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     artifactRename: (req) =>

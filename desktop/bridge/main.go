@@ -395,6 +395,9 @@ type bridgeSession struct {
 	// manager）。AgentEnd 收尾时用它解除本次任务的写范围；nil = 手工构造的会话
 	//（测试/SDK），此时收尾无事可做。
 	guard *artifacts.Guard
+	// unpinRefs 释放已发送引用对应的版本 pin（§5.6）。会话不持有 manager，用回调注入
+	// （与 hubFinishTask / hubTaskRunning 同一形态）；nil = 手工构造的会话（测试/SDK）。
+	unpinRefs func([]artifacts.SelectionRef)
 	// hubOnRunEnd 群会话根 run **真正**收尾（running/闩都已放开）之后的推进钩子
 	// （P3b-04：自动对话串行泵 + 忙目标任务泵）。nil = 非群会话。
 	hubOnRunEnd func()
@@ -1006,7 +1009,12 @@ func (bs *bridgeSession) emit(e events.Event) {
 		// 只认根 run 的收尾：子 agent 的 AgentEnd 也走同一个 handler（subagent 直接把
 		// tc.Handler 交给子 loop），不过滤会在子任务结束时把主会话的待发 chip 清掉。
 		if bs.selections != nil && ev.ParentRunId == "" && ev.Depth == 0 {
-			bs.selections.ClearSent(bs.id)
+			// 取走而不是清掉：被取走的这批引用对应的版本要释放 pin（§5.6）——
+			// 只清不留会让 pin 永久累积，保留策略等于失效。
+			sent := bs.selections.TakeSent(bs.id)
+			if len(sent) > 0 && bs.unpinRefs != nil {
+				bs.unpinRefs(sent)
+			}
 			// 守卫解除（§8.2 生命周期表倒数第二行）：run 结束 ⇒ 写范围回归全工作区。
 			// 与 ClearSent 同一个条件（只认根 run）：子 agent 结束时解除会提前放开
 			// 主会话仍在进行中的选区任务。allowedPaths 保留到下次激活以便审计。
@@ -2595,7 +2603,7 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	}
 	startupLog("A6.NewSession", nsStart)
 	ctx, cancel := context.WithCancel(context.Background())
-	bs = &bridgeSession{id: id, wd: wd, eng: eng, runtime: ws, s: s, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }, selections: &m.selections, guard: m.writeGuard()}
+	bs = &bridgeSession{id: id, wd: wd, eng: eng, runtime: ws, s: s, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }, selections: &m.selections, guard: m.writeGuard(), unpinRefs: m.unpinSelectionRefs}
 	bs.hubInterrupt = func() { bs.s.Interrupt() }
 	bs.hubNeed = func(e events.Event) { m.recordHubNeed(bs, e) }
 	bs.hubExpireNeeds = func() { m.scheduleHubExpire(bs) }

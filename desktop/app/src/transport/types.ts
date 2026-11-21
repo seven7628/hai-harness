@@ -726,6 +726,13 @@ export interface Transport {
   artifactGet(req: { id: string; version?: number }): Promise<ArtifactGetReply>
   /** 产物预览首跳（§10）：拿签名 URL 交给内嵌视图（WebContentsView），不是 iframe。 */
   artifactPreview(req: { workspace: string; id: string; version?: number; entry?: string }): Promise<ArtifactPreviewReply>
+  /**
+   * 选区引用上报（S1 → bridge `artifact_cmd_selection`）。
+   *
+   * replace=true：以本次 refs 为**全量真值**（前端 chip 列表说了算），用于表达"用户删掉了
+   * 一个 chip"。空 refs + replace 是合法的"清空选区"。
+   */
+  artifactSelectionSet(req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }): Promise<ArtifactWriteReply>
   artifactCover(req: { id: string; version?: number }): Promise<ArtifactCoverReply>
   artifactRename(req: { id: string; title: string }): Promise<ArtifactWriteReply>
   artifactDelete(req: { id: string; deleteFiles?: boolean }): Promise<ArtifactWriteReply>

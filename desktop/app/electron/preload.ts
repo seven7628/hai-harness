@@ -368,6 +368,9 @@ const api = {
   // 页面来自本地 HTTP 预览宿主（127.0.0.1 随机端口），Host/Origin 白名单在宿主侧。
   artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string }) =>
     ipcRenderer.invoke('artifact:preview', req) as Promise<ArtifactPreviewReplyWire>,
+  // 选区引用上报（S1）：chip 列表 → 会话引用表；replace=true 表示"以这次为全量真值"。
+  artifactSelectionSet: (req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }) =>
+    ipcRenderer.invoke('artifact:selection-set', req) as Promise<ArtifactWriteReplyWire>,
   artifactCover: (req: { id: string; version?: number }) =>
     ipcRenderer.invoke('artifact:cover-data', req) as Promise<ArtifactCoverReplyWire>,
   artifactRename: (req: { id: string; title: string }) =>
@@ -492,6 +495,7 @@ export interface HostApi {
   artifactList: (req: { workspace: string; q?: string; type?: string; sort?: ArtifactSortWire; cursor?: string; limit?: number }) => Promise<ArtifactListReplyWire>
   artifactGet: (req: { id: string; version?: number }) => Promise<ArtifactGetReplyWire>
   artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string }) => Promise<ArtifactPreviewReplyWire>
+  artifactSelectionSet: (req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }) => Promise<ArtifactWriteReplyWire>
   artifactCover: (req: { id: string; version?: number }) => Promise<ArtifactCoverReplyWire>
   artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReplyWire>
   artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReplyWire>

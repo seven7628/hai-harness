@@ -185,6 +185,28 @@
     } catch (e) {
       return; // 循环引用之类：宁可丢一条消息，也不要让页面抛异常
     }
+    // ⓪ 同源 HTTP 上报（S1 的默认通道）：宿主是本地预览服务，页面与它同源。
+    //
+    // 为什么不让宿主用 CDP binding 就够了：binding 要在视图上 `exposeBinding`，而我们的
+    // WebContentsView 是通用池（同一套代码也承载 file:// 预览/外部页面）；HTTP 上报只依赖
+    // "这一页是预览宿主发的"，没有额外装配。凭据就是这条文档路径的视图 Cookie。
+    // 复用 location.pathname（**文档自己的**已验签路径）+ 专用请求头，不新开路由。
+    if (typeof fetch === 'function' && window.location && window.location.protocol === 'http:') {
+      try {
+        fetch(window.location.pathname, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Hai-Selection': '1' },
+          body: json,
+          // keepalive：用户点完就切标签/关面板时，这条消息仍要发出去。
+          keepalive: true
+        }).catch(function () {
+          /* 宿主不在（页面被另存后本地打开）→ 静默丢弃，不打扰页面 */
+        });
+        return;
+      } catch (e) {
+        /* fetch 被 CSP/沙箱拦 → 落到下面的 binding/postMessage */
+      }
+    }
     // ① 顶层文档 + CDP binding：CDP 的 exposeBinding 只在主帧上，这条路最省一次序列化往返。
     if (typeof window.__HAI_BINDING__ === 'function') {
       try {

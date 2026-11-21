@@ -16,6 +16,7 @@ import { parseQuestionOptions, type QuestionOption } from '../lib/questionOption
 import { looksSubRun } from '../lib/sessionScope'
 import { visualKindOf, isVisualPath, BROWSER_EXTS, extOf } from '../lib/visualFile'
 import { artifactSrcPath } from '../lib/artifactTab'
+import { chipsFromSelectionMessage, selectionRefPayloadOf, type ArtifactChip } from '../lib/artifactSelection'
 import { dataUrlBytes, fmtBytes, MAX_MESSAGE_IMAGE_BYTES } from '../lib/imageAttach'
 import { parseHostOps, parseNestedCalls, spillPathFrom, type HostOpsView, type NestedCallView } from '../lib/codemodeNested'
 import { isEditorEnabled, isTextLikePath } from '../lib/editorState'
@@ -3467,6 +3468,13 @@ export interface AppState {
    * 这份表只在打开时写一次，随标签关闭/工作区切换清空，不参与持久化。
    */
   artifactViewMeta: Record<string, { title: string; version: number }>
+  /**
+   * 预览里当前选中的元素/文本/框选（S1 chip；每次事件**全量替换**，见 lib/artifactSelection.ts）。
+   *
+   * 为什么不放在 Composer 组件里：选区来自右栏预览（另一个组件树），Composer 需要读它；
+   * 而"删除 chip"必须让 bridge 的引用表跟着变，所以真值必须在 store（组件间共享 + 可测）。
+   */
+  artifactChips: ArtifactChip[]
   // 封面缓存（键 = `${id}@${hash}`，LRU 200）：键里带哈希，所以「同一 id 换了封面」自然
   // 分两条记录 —— 用 id 当键就得在每次版本变更时手工失效，漏一次就是旧图配新标题。
   artifactCovers: Map<string, string>
@@ -3957,6 +3965,10 @@ export interface AppState {
    * quiet：后台/自动打开用（失败不弹 toast，与 openInBrowserTab 的 quiet 同口径）。
    */
   openArtifactTab(id: string, opts?: { version?: number; title?: string; quiet?: boolean }): Promise<{ ok: boolean; error?: string }>
+  /** 删掉一个选区 chip（S1）：本地先删、随后把**剩下的**全量同步给 bridge（replace）。 */
+  removeArtifactChip(key: string): void
+  /** 把当前 chips 全量写给 bridge（`artifact_cmd_selection` + replace；空选区 = 清空）。 */
+  syncArtifactChips(): Promise<void>
   fetchCron(): void // 拉取 cron_list → 更新 jobs + enabled/auto_clean
   fetchCronRuns(jobId?: string): void // 拉取运行账本（cron_runs）
   fetchCronRunDetail(jobId: string, runId: string): void // 拉取某次执行详情（cron_runs_detail）
@@ -5641,6 +5653,24 @@ export function dispatchEvent(raw: AnyEvent): void {
           // 停留在旧状态（"我明明关了它还显示启用"）。
           if (list.some((p) => p.id === 'im')) send({ type: 'im_status', payload: {} })
         }
+        break
+      }
+      // 选区 chip（S1）：预览页面里选中元素/文本/框选 → 宿主 → 这里。
+      //
+      // 全量替换（不是追加）：inspector 的语义就是"当前选区是什么"，kind='none' 的
+      // 空 refs 也必须走到这里（用户清空选区 ⇒ chip 消失）。
+      // 跨工作区的事件直接丢：另一个工作区的产物 id 在本会话里不存在，留着只会在发送时
+      // 变成"产物不存在"，而用户根本没在当前页面选过任何东西。
+      case 'artifact_selection': {
+        const evWs = String(raw.workspace ?? '')
+        const cur = getState().workspace ?? ''
+        // 尾斜杠不算不同工作区（同一个目录的两种写法）。
+        if (evWs && cur && evWs.replace(/\/+$/, '') !== cur.replace(/\/+$/, '')) break
+        const chips = chipsFromSelectionMessage(raw.message)
+        setState({ artifactChips: chips })
+        // 立刻让 bridge 的引用表与 UI 对齐（发送时由 injectSelection 统一注入正文）。
+        // 失败不打扰用户：chip 仍在，发送时 bridge 会回 BAD_REQUEST，前端按错误码提示。
+        void getState().syncArtifactChips()
         break
       }
       // Dream 运行开始/结束（bridge 在触发与收口各推一次）。
@@ -10625,6 +10655,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   artifacts: { items: [], total: 0, loading: false, error: '', q: '', sort: 'updated', type: '', readonly: false },
   artifactCovers: new Map<string, string>(),
   artifactViewMeta: {},
+  artifactChips: [],
   settings: DEFAULT_SETTINGS,
   meshStatus: null,
   toast: null,
@@ -13326,6 +13357,28 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (e) {
       return fail(i18nT('artifacts.page.previewFail').replace('{err}', e instanceof Error ? e.message : String(e)))
     }
+  },
+  // syncArtifactChips：把**当前** chips 全量写给 bridge（replace 语义）。
+  //
+  // 为什么是全量而不是"加一条/删一条"：引用表的真相在前端 chip 列表（用户看得见、删得掉）。
+  // 增量 API 迟早与 UI 分叉（用户删了 chip、桥里还留着），下一次发送就会注入"用户已经
+  // 取消的选区"——模型于是改了一个他以为还在选中的元素。
+  syncArtifactChips: async () => {
+    const st = get()
+    const sid = st.activeSessionId
+    if (!sid) return
+    const refs = selectionRefPayloadOf(st.artifactChips)
+    const r = await transport.artifactSelectionSet({ session_id: sid, refs, replace: true })
+    // 空选区也是一次合法上报（= 清空）：没有合法 ref 时 bridge 回 BAD_REQUEST，
+    // 那是"没有选区"的正常形态，不该弹错。
+    if (!r.ok && refs.length > 0) {
+      st.showToast(i18nT('artifacts.selection.syncFail').replace('{err}', r.error ?? ''), 'error')
+    }
+  },
+  // removeArtifactChip：删一个 chip → 立刻全量同步（同一条纪律）。
+  removeArtifactChip: (key) => {
+    set((s) => ({ artifactChips: s.artifactChips.filter((c) => c.key !== key) }))
+    void get().syncArtifactChips()
   },
   renameArtifact: async (id, title) => {
     const r = await transport.artifactRename({ id, title: title.trim() })

@@ -323,3 +323,50 @@ func newSelectionRefForTest(selector string, at time.Time) artifacts.SelectionRe
 		CreatedAt: at,
 	}
 }
+
+// TestArtifactSelectionReplaceIsFullState 前端 chip 列表是**全量真值**（S1）。
+//
+// 增量上报（只 Add）时，用户删掉的 chip 仍留在引用表里 → 下一条消息照样带着它注入，
+// 模型于是改了一个"用户已经取消"的元素。replace=true 让"本次上报 = 现在是这些"。
+func TestArtifactSelectionReplaceIsFullState(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws := artifactWorkspaceFixture(t)
+	sid := newSessionID(t, m, buf, ws)
+	id, ver, vid := publishLanding(t, m, buf, ws)
+
+	chip := func(sel string) map[string]any {
+		return map[string]any{
+			"artifactId": id, "version": ver, "versionId": vid,
+			"kind": "element", "selector": sel, "label": sel,
+		}
+	}
+	// 先报两条（增量）
+	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_selection", map[string]any{
+		"workspace": ws, "sid": sid, "refs": []any{chip("#a"), chip("#b")},
+	}))
+	if n := len(m.selections.Pending(sid)); n != 2 {
+		t.Fatalf("前置：pending = %d, want 2", n)
+	}
+	// 用户删掉 #a → 全量重报只剩 #b
+	data := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_selection", map[string]any{
+		"workspace": ws, "sid": sid, "replace": true,
+		"refs": []any{chip("#b")},
+	}))
+	if data["count"] != float64(1) {
+		t.Fatalf("replace 后 count = %v, want 1", data["count"])
+	}
+	pending := m.selections.Pending(sid)
+	if len(pending) != 1 {
+		t.Fatalf("replace 后 pending = %d, want 1（#a 必须被删掉）", len(pending))
+	}
+	if !strings.Contains(pending[0].Label, "#b") {
+		t.Fatalf("留下的必须是 #b: %+v", pending[0])
+	}
+	// 空 + replace = 清空（用户把 chip 全删了）
+	artifactCall(t, m, buf, "artifact_cmd_selection", map[string]any{
+		"workspace": ws, "sid": sid, "replace": true, "refs": []any{},
+	})
+	if n := len(m.selections.Pending(sid)); n != 0 {
+		t.Fatalf("replace + 空 refs 应清空，剩 %d 条", n)
+	}
+}
