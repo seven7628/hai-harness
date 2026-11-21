@@ -59,7 +59,7 @@ func TestInjectPreviewDataSrcLineCol(t *testing.T) {
 		t.Fatalf("<head> 不该有 data-src:\n%s", got)
 	}
 	// 注入片段必须紧跟在 <head> 之后（base 在 Inspector 之前）。
-	if !strings.Contains(got, `<head><base href="/ws_x/art_1/1/sig/"><script src="/__inspector.js?nonce=abc123" data-artifact="art_1" data-version="1" data-src-base="index.html"></script>`) {
+	if !strings.Contains(got, `<head><base href="/ws_x/art_1/1/sig/"><script src="/__inspector.js?nonce=abc123" data-artifact="art_1" data-version="1" data-version-id="" data-src-base="index.html"></script>`) {
 		t.Fatalf("head 注入片段不对:\n%s", got)
 	}
 	// 注入串里不得有换行：数一遍行数必须与原文档一致。

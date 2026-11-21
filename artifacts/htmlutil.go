@@ -15,6 +15,7 @@ import (
 	"fmt"
 	stdhtml "html"
 	"sort"
+	"strings"
 
 	"golang.org/x/net/html"
 )
@@ -118,25 +119,40 @@ func withAttr(raw []byte, name, val string) []byte {
 	return out
 }
 
-// InjectPreview 把磁盘 HTML 转成「发给浏览器」的副本：注入 Inspector、base href、data-src。
+// PreviewIdentity 一次预览注入的身份（§17.4 新增）。
 //
-// 参数：
-//   - rel 该文件在工作区里的相对路径（posix）。它就是 data-src 的前缀，也是
-//     Inspector 的 data-src-base —— 必须是**文件自己的**路径（子文档各自注入，§14.1 约束 2）；
-//   - baseURL 写进 `<base href>`；`/<wsKey>/<id>/<v>/<sig>/` 这种路径形态即可（§10.3）；
-//   - nonce 本次响应的随机串，写进 script src 的 query（§10.4 加固第 8 条）；
-//   - artID / ver 写进 data-artifact / data-version。
+// 打散成结构体而不是继续加位置参数：`InjectPreview(src, rel, baseURL, nonce, artID, ver)`
+// 已经六个参数、其中三个都是 string，再插一个 versionID 就没人能靠读调用点分辨顺序了。
+// 老签名保留（InjectPreview 只是它的薄壳），因为已有调用方与测试按位置参数写。
+type PreviewIdentity struct {
+	Rel        string // 该文件的工作区相对 posix 路径（data-src 前缀）
+	BaseURL    string // 写进 `<base href>`
+	Nonce      string // 本次响应的随机串（script src query）
+	ArtifactID string
+	Version    int
+	VersionID  string // 版本哈希；Inspector 靠它告诉宿主"你看到的是哪一份字节"
+}
+
+// InjectPreview 保留旧签名（老测试/老调用方），内部走 identity。
+func InjectPreview(src []byte, rel, baseURL, nonce, artID string, ver int) ([]byte, bool) {
+	return InjectPreviewWithIdentity(src, PreviewIdentity{
+		Rel: rel, BaseURL: baseURL, Nonce: nonce, ArtifactID: artID, Version: ver,
+	})
+}
+
+// InjectPreviewWithIdentity 把磁盘 HTML 转成「发给浏览器」的副本：注入 Inspector、
+// base href、data-src（§10.3）。
 //
 // 返回值 partial 表示「只注入了 Inspector，没有注入 data-src」，调用方必须把它
-// 变成响应头 `X-Artifact-Injected: partial`（§10.5）。两种触发条件：
-// 源 > 2MB，或页面含 `<frameset>`（框选/行号映射在这种文档上没有意义）。
+// 变成响应头 `X-Artifact-Injected: partial`（§10.5），并据此把 Design 能力降成
+// reference（§3.3）。两种触发条件：源 > 2MB，或页面含 `<frameset>`。
 //
 // 无 `<head>` 的文档会补一个最小 head。插入点取「文档最前」，但会跳过 BOM 与
 // `<!DOCTYPE …>`：把 head 放到 doctype 之前会让浏览器进入 quirks 模式，页面会整体变形，
 // 那是比"缺 head"严重得多的问题。
-func InjectPreview(src []byte, rel, baseURL, nonce, artID string, ver int) (out []byte, partial bool) {
-	partial = len(src) > previewInjectMaxBytes || containsFrameset(src)
-	snip := []byte(previewHeadSnippet(baseURL, nonce, artID, ver, rel))
+func InjectPreviewWithIdentity(src []byte, id PreviewIdentity) (out []byte, partial bool) {
+	partial = InjectionPartial(src)
+	snip := []byte(previewHeadSnippet(id))
 	ix := newLineIndex(src)
 
 	var buf bytes.Buffer
@@ -172,7 +188,7 @@ func InjectPreview(src []byte, rel, baseURL, nonce, artID string, ver int) (out 
 				continue
 			}
 			line, col := ix.lineCol(tokStart)
-			buf.Write(withAttr(raw, "data-src", fmt.Sprintf("%s:%d:%d", rel, line, col)))
+			buf.Write(withAttr(raw, "data-src", fmt.Sprintf("%s:%d:%d", id.Rel, line, col)))
 		default:
 			// 文本 / 注释 / doctype / 结束标签：一律原样。
 			// `<script>` 与 `<style>` 的正文在这里就是 TextToken，因此永远不会被注入
@@ -199,19 +215,83 @@ func InjectPreview(src []byte, rel, baseURL, nonce, artID string, ver int) (out 
 	return merged, partial
 }
 
+// InjectionPartial 预览宿主在 Open() 里用它算 `design.partial`（§3.3 / §17.4）。
+//
+// 与 InjectPreviewWithIdentity 的第二个返回值同源、同实现：**只算一次判定规则**。
+// 两处各写一遍 `len(src) > 2<<20 || frameset` 的话，改门槛时必然漏掉一处，
+// 表现是"注入写了 data-src，能力却说没有"（反之亦然），排查起来极难。
+func InjectionPartial(src []byte) bool {
+	return len(src) > previewInjectMaxBytes || containsFrameset(src)
+}
+
 // previewHeadSnippet 拼 `<base>` + Inspector `<script>` 两个标签，**单行、无换行**。
 //
 // 顺序固定（§10.3：base 在 Inspector 之前）：Inspector 是绝对路径同源脚本，
 // 不依赖 base，但页面自己的相对资源依赖它，所以 base 必须排在最前。
-func previewHeadSnippet(baseURL, nonce, artID string, ver int, rel string) string {
-	return fmt.Sprintf(`<base href="%s"><script src="%s?nonce=%s" data-artifact="%s" data-version="%d" data-src-base="%s"></script>`,
-		singleLine(stdhtml.EscapeString(baseURL)),
+//
+// data-version-id 是本轮新增的（§6.1 / §17.4）：Inspector 把它读进 `cfg.versionId`，
+// 每条选区引用都带上，于是 bridge 能判断"用户选的是不是当前这一版"—— 版本链接
+// `/<id>/<v>/<sig>/` 里的 `v` 只是序号，同一个序号在不同 sig 下内容可能不同。
+func previewHeadSnippet(id PreviewIdentity) string {
+	return fmt.Sprintf(`<base href="%s"><script src="%s?nonce=%s" data-artifact="%s" data-version="%d" data-version-id="%s" data-src-base="%s"></script>`,
+		singleLine(stdhtml.EscapeString(id.BaseURL)),
 		inspectorScriptPath,
-		singleLine(stdhtml.EscapeString(nonce)),
-		singleLine(stdhtml.EscapeString(artID)),
-		ver,
-		singleLine(stdhtml.EscapeString(rel)),
+		singleLine(stdhtml.EscapeString(id.Nonce)),
+		singleLine(stdhtml.EscapeString(id.ArtifactID)),
+		id.Version,
+		singleLine(stdhtml.EscapeString(id.VersionID)),
+		singleLine(stdhtml.EscapeString(id.Rel)),
 	)
+}
+
+// StripInjectedAttrs 去掉服务时注入的 `data-src`，保留其余属性与它们的顺序。
+//
+// 用途（§17.6.5）：`<selection><dom>` 里给模型看的是**源码形态**，不是"发往浏览器的
+// 副本"。`data-src` 是服务端为定位而加的，出现在 prompt 里会诱导模型照抄一个源码中
+// 不存在的属性（拿到 `old_str` 里做替换必然找不到）。
+//
+// 三条边界：
+//   - 只去 `data-src`。`data-nid` / `class` / `data-component` 是页面自己的，一个不动；
+//     `<script>` 上的 `data-version-id` / `data-src-base` 名字不同，也不会被误删。
+//   - 文本、注释、结束标签**原样**带出（tokenizer 的 Raw），不做实体转义。
+//   - 属性会被规范化（引号统一成 `"`、属性名小写、无值属性保持无值）。所以它的输出
+//     **只用于展示，不要拿去做 old_str** —— old_str 必须来自 `<source>`（§7.2）。
+func StripInjectedAttrs(s string) string {
+	z := html.NewTokenizer(strings.NewReader(s))
+	var b strings.Builder
+	b.Grow(len(s))
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			break
+		}
+		raw := z.Raw()
+		if tt != html.StartTagToken && tt != html.SelfClosingTagToken {
+			b.WriteString(string(raw)) // 文本/注释/结束标签原样
+			continue
+		}
+		name, hasAttr := z.TagName()
+		b.WriteByte('<')
+		b.Write(name)
+		for hasAttr {
+			key, val, more := z.TagAttr()
+			if string(key) != "data-src" {
+				b.WriteByte(' ')
+				b.Write(key)
+				if len(val) > 0 {
+					b.WriteString(`="`)
+					b.WriteString(stdhtml.EscapeString(string(val)))
+					b.WriteByte('"')
+				}
+			}
+			hasAttr = more
+		}
+		if tt == html.SelfClosingTagToken {
+			b.WriteString(" /")
+		}
+		b.WriteByte('>')
+	}
+	return b.String()
 }
 
 // headInsertOffset 无 head 时的插入点：跳过 BOM 与前导 `<!DOCTYPE …>`。

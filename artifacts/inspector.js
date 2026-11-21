@@ -27,10 +27,23 @@
   var PROTOCOL_VERSION = 1;
   var DRAG_THRESHOLD = 4; // px：小于它算单击（手抖不算拖拽）
   var MAX_ELEMENTS = 20; // 选择时上限：超出**拒绝**并提示（不静默截断，§14.9）
-  var MAX_OUTER_HTML = 2048; // 单引用 payload ≤2KB
+  var DESIGN_MAX = 8; // 设计模式单次最多 8 个元素（§6.7 / §17.12）：设计改稿是"逐处精修"，
+  //                     一条消息带 9 个元素时模型只能挑着改，用户看到的就是"少改了两个"
+  var MAX_OUTER_HTML = 2048; // 单引用 payload ≤2KB（子预算，§6.2）
   var MAX_TEXT = 300; // 文本引用 ≤300 字
+  var MAX_STYLE_VALUE = 64; // 样式值截断（§17.12）：12 个属性 × 64B 才装得进 600B 子预算
   var HOVER_MIN_INTERVAL = 16; // hover 节流 16ms（§7.2）
   var SELECTION_MIN_INTERVAL = 100; // selection_changed 节流 100ms
+
+  // 设计模式带上的样式白名单（§17.12 的 12 个键）。
+  //
+  // 为什么是这批：它们是"照着眼下的样子改"所必需的最小集合 —— 字号/字重/颜色/背景
+  // 决定视觉层级，margin/padding/gap 决定留白，radius/line-height/display/max-width/
+  // text-align 决定盒子与排布。全量 computed style 有 300+ 项，带上它一条引用就超 4KB。
+  var STYLE_KEYS = [
+    'font-size', 'font-weight', 'color', 'background-color', 'margin', 'padding',
+    'border-radius', 'line-height', 'display', 'gap', 'max-width', 'text-align'
+  ];
 
   // ——————————————————————— 配置（宿主注入的属性 → window.__HAI_ARTIFACT__） ———————————————————————
 
@@ -50,6 +63,11 @@
     if (!cfg.srcBase) {
       cfg.srcBase = s.dataset.srcBase || '';
     }
+    // 版本哈希（§6.1）：每条引用都带上，宿主据此判断"用户选的是不是当前这一版"。
+    // 必须在 readOwnScript 里读 —— 只有这里 document.currentScript 才指向自己。
+    if (!cfg.versionId) {
+      cfg.versionId = s.dataset.versionId || '';
+    }
     if (!cfg.nonce) {
       try {
         cfg.nonce = new URL(s.src, location.href).searchParams.get('nonce') || '';
@@ -64,6 +82,7 @@
 
   var state = {
     enabled: false, // 引用模式（不持久化：切标签/刷新回到可交互）
+    design: false, // 设计模式（enabled 的超集：胶囊 + 样式快照 + 8 个元素上限）
     seq: 0,
     pointer: null,
     hover: null, // 当前悬停的元素
@@ -376,6 +395,9 @@
     var html = clipHTML(el.outerHTML);
     return {
       kind: 'element',
+      // page 是"这份引用属于哪一页"（§6.1 / I7）。多页产物里选择器每页都会重复，
+      // 少了它，去重键会把两页上的同一个位置收敛成一条 chip。
+      page: cfg.srcBase || '',
       selector: cssPath(el),
       tag: (el.tagName || '').toLowerCase(),
       dataSrc: el.getAttribute ? el.getAttribute('data-src') || '' : '',
@@ -386,12 +408,174 @@
       htmlTruncated: html.truncated,
       rect: rectOf(el),
       leafSelector: leaf && leaf !== el ? cssPath(leaf) : '',
+      // 样式快照只在设计模式里带：引用模式下用户只是想"指一下这块"，多带 12 个属性
+      // 只是把 4KB 预算提前花光（§6.2 的 styles 子预算 600B）。
+      styles: state.design ? styleSnapshot(el) : null,
       artifactId: cfg.artifactId || '',
-      version: cfg.version || 0
+      version: cfg.version || 0,
+      versionId: cfg.versionId || '',
+      viewport: viewportOf(),
+      theme: themeOf()
     };
   }
 
+  // ————————————————————————— 设计模式（§17.12） —————————————————————————
+  //
+  // 设计模式 = 引用模式 + 三件额外的事：
+  //  1. 页内胶囊（aria-live，播报选中数）；
+  //  2. 每条引用带 12 个白名单样式值（模型照着改，不凭空猜一套间距）；
+  //  3. 元素上限从 20 降到 8（一条消息带太多元素，模型只会挑着改）。
+
+  function viewportOf() {
+    return {
+      w: window.innerWidth || 0,
+      h: window.innerHeight || 0,
+      dpr: window.devicePixelRatio || 1
+    };
+  }
+
+  function themeOf() {
+    try {
+      return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    } catch (e) {
+      return 'light'; // 老引擎没有 matchMedia：按浅色报，不编造一个主题
+    }
+  }
+
+  // styleSnapshot 只取白名单里的 12 项，值截到 64 字符。
+  //
+  // 空值不放进 payload：`gap: ""` 与"没有 gap"对模型是两种意思，而前者只是噪声。
+  function styleSnapshot(el) {
+    var out = {};
+    var cs;
+    try {
+      cs = window.getComputedStyle(el);
+    } catch (e) {
+      return out; // 取不到样式（detached 节点）：返回空对象，不阻断引用
+    }
+    if (!cs) {
+      return out;
+    }
+    for (var i = 0; i < STYLE_KEYS.length; i++) {
+      var k = STYLE_KEYS[i];
+      var v = cs.getPropertyValue(k);
+      if (!v) {
+        continue;
+      }
+      v = String(v).replace(/\s+/g, ' ').trim();
+      if (!v) {
+        continue;
+      }
+      out[k] = v.length > MAX_STYLE_VALUE ? v.slice(0, MAX_STYLE_VALUE) + '…' : v;
+    }
+    return out;
+  }
+
+  function elementLimit() {
+    return state.design ? DESIGN_MAX : MAX_ELEMENTS;
+  }
+
+  function pillEl() {
+    var ov = ensureOverlay();
+    var root = ov.root || ov.host; // 旧 WebView 没有 shadow root：退化成 light DOM
+    var el = root.querySelector ? root.querySelector('#hai-design-pill') : null;
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'hai-design-pill';
+      el.setAttribute('aria-live', 'polite');
+      el.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);' +
+        'background:#111;color:#fff;font:12px/1.6 system-ui,-apple-system,sans-serif;' +
+        'padding:6px 12px;border-radius:999px;z-index:2147483647;pointer-events:none;white-space:nowrap';
+      root.appendChild(el);
+    }
+    return el;
+  }
+
+  function selectionLabel() {
+    if (!state.selected.length) {
+      return '';
+    }
+    var el = state.selected[0];
+    var tag = (el.tagName || '').toLowerCase();
+    var t = clipText(el.textContent).text.slice(0, 24);
+    return t ? tag + ' · ' + t : tag;
+  }
+
+  // showPill 每次都重写文案：胶囊是"当前选区"的回显，不是一条只播报一次的通知。
+  function showPill() {
+    if (!state.design) {
+      return;
+    }
+    var el = pillEl();
+    if (state.selected.length) {
+      var label = selectionLabel();
+      el.textContent = '设计模式 · 已选 ' + state.selected.length + ' 个' +
+        (label ? '（' + label + '）' : '') + ' · Esc 清空';
+    } else {
+      el.textContent = '设计模式 · 点击选择元素 · Esc 退出';
+    }
+    el.style.display = 'block';
+  }
+
+  function hidePill() {
+    if (!overlay) {
+      return;
+    }
+    var root = overlay.root || overlay.host;
+    var el = root.querySelector ? root.querySelector('#hai-design-pill') : null;
+    if (el) {
+      el.style.display = 'none';
+    }
+  }
+
+  function setDesign(on) {
+    state.design = !!on;
+    if (state.design) {
+      setEnabled(true); // 设计模式隐含"引用模式打开"：手势、高亮、上报都复用引用模式
+      showPill();
+      return;
+    }
+    hidePill();
+    // 设计模式关掉 = 回到"能点的预览"（§5.5）。手势拦截必须一起撤掉，否则用户
+    // 以为退出了设计模式，点链接却仍然不跳转（setEnabled 自己会清高亮）。
+    setEnabled(false);
+  }
+
+  // selectBySelector 给宿主/前端一个"按选择器点亮"的入口（截图核验、测试、重放）。
+  //
+  // 命中后走与单击同一条上报路径（reportSelection），不另造消息：否则去重键、
+  // 节流、8 个上限会各有一套行为。
+  function selectBySelector(sel) {
+    var el = null;
+    try {
+      el = document.querySelector(String(sel || ''));
+    } catch (e) {
+      return false; // 非法选择器：宿主传坏了，不抛到页面上
+    }
+    if (!el || el === overlayHost()) {
+      return false;
+    }
+    state.selected = [el];
+    state.selectedKind = 'element';
+    drawSelection();
+    showPill();
+    reportSelection('element', [elementRef(el, el)], { count: 1, bySelector: String(sel) });
+    return true;
+  }
+
   function reportSelection(kind, refs, extra) {
+    // 设计模式的上限是 8（§6.7）。超了**拒绝**而不是截断：截断后的引用与用户看到的
+    // 高亮不一致，比拒绝更糟（与框选上限同一条纪律，§14.9）。
+    if (state.design && refs.length > DESIGN_MAX) {
+      send('selection_rejected', {
+        reason: 'too_many',
+        count: refs.length,
+        limit: DESIGN_MAX,
+        artifactId: cfg.artifactId || '',
+        version: cfg.version || 0
+      });
+      return;
+    }
     var now = Date.now();
     if (kind !== 'element' && kind !== 'text' && now - state.lastSelectionAt < SELECTION_MIN_INTERVAL) {
       return; // 节流：框选过程里的连续更新不需要每帧上报
@@ -399,8 +583,14 @@
     state.lastSelectionAt = now;
     state.selectedKind = kind;
     var payload = basePayload();
+    payload.versionId = cfg.versionId || '';
+    payload.page = cfg.srcBase || ''; // 文档自己的路径（§6.1）：多页产物里"这一批引用属于哪一页"
     payload.kind = kind;
     payload.refs = refs;
+    // viewport/theme 放在 payload 顶层：同一批 refs 一定来自同一次渲染，逐条重复
+    // 只是多花 8×60B；但模型要判断"移动端宽度还是桌面宽度下看到的"必须能一眼拿到。
+    payload.viewport = viewportOf();
+    payload.theme = themeOf();
     if (extra) {
       for (var k in extra) {
         if (Object.prototype.hasOwnProperty.call(extra, k)) {
@@ -409,6 +599,7 @@
       }
     }
     send('selection_changed', payload);
+    showPill(); // 胶囊是选区的回显：每次上报后都要跟着变（设计模式外是空操作）
   }
 
   // ————————————————————————— 手势 —————————————————————————
@@ -580,9 +771,30 @@
       return;
     }
     if (ev.key === 'Escape') {
+      // §5.4：有选区先清空，没有选区才退出设计模式 —— 一次 Esc 不该同时丢掉两样东西。
+      if (state.design && state.selected.length) {
+        clearSelection();
+        return;
+      }
+      if (state.design) {
+        setDesign(false);
+        send('design_disabled', basePayload());
+        send('inspector_disabled', basePayload());
+        return;
+      }
       clearSelection();
       setEnabled(false);
       send('inspector_disabled', basePayload());
+      return;
+    }
+    if (ev.key === 'Enter' && state.design) {
+      // 设计模式里 Enter 是"说到输入框去"，不是"点页面上的按钮"（§5.4）。
+      // preventDefault：否则页面里的 form/button 会先吃掉这次回车（提交/弹窗）。
+      ev.preventDefault();
+      var payload = basePayload();
+      payload.kind = state.selectedKind || '';
+      payload.count = state.selected.length;
+      send('design_focus_composer', payload);
     }
   }
 
@@ -618,6 +830,10 @@
     var clipped = clipText(text);
     var ref = {
       kind: 'text',
+      // 文本引用也要带 page/versionId：去重键含 page（§6.9），少了它，两页上的
+      // 同名段落会收敛成一条 chip。
+      page: cfg.srcBase || '',
+      versionId: cfg.versionId || '',
       selector: el ? cssPath(el) : '',
       tag: el ? (el.tagName || '').toLowerCase() : '',
       dataSrc: el && el.getAttribute ? el.getAttribute('data-src') || '' : '',
@@ -703,12 +919,12 @@
     }
     var hits = hitsInRect(rect, intersect);
     var leaves = dropAncestors(hits);
-    if (leaves.length > MAX_ELEMENTS) {
+    if (leaves.length > elementLimit()) {
       // 超出**拒绝**而不是截断：截断后的引用于用户看到的高亮不一致，比拒绝更糟（§14.9）。
       send('selection_rejected', {
         reason: 'too_many',
         count: leaves.length,
-        limit: MAX_ELEMENTS,
+        limit: elementLimit(),
         artifactId: cfg.artifactId || '',
         version: cfg.version || 0
       });
@@ -721,6 +937,8 @@
       state.selected = [];
       var regionRef = {
         kind: 'region',
+        page: cfg.srcBase || '',
+        versionId: cfg.versionId || '',
         rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
         selector: '',
         artifactId: cfg.artifactId || '',
@@ -747,13 +965,14 @@
       return;
     }
     if (shift) {
-      // 追加（≤20：选择时按 20 拒绝，发送时才按 8 替换，两者不是同一层）
+      // 追加（引用模式 ≤20；设计模式 ≤8 —— 选择时按上限拒绝，发送时才按 8 替换，
+      // 两者不是同一层）
       if (state.selected.indexOf(target) === -1) {
-        if (state.selected.length >= MAX_ELEMENTS) {
+        if (state.selected.length >= elementLimit()) {
           send('selection_rejected', {
             reason: 'too_many',
             count: state.selected.length + 1,
-            limit: MAX_ELEMENTS,
+            limit: elementLimit(),
             artifactId: cfg.artifactId || '',
             version: cfg.version || 0
           });
@@ -835,6 +1054,7 @@
     payload.kind = 'none';
     payload.refs = [];
     send('selection_changed', payload);
+    showPill(); // 设计模式下胶囊回到"点击选择元素"
   }
 
   // ————————————————————————— 事件接线 —————————————————————————
@@ -891,6 +1111,15 @@
         setEnabled(false);
         send('inspector_disabled', basePayload());
         break;
+      case 'design_enable':
+        // 设计模式隐含"引用模式打开"：宿主只需要发一条 design_enable。
+        setDesign(true);
+        send('inspector_enabled', basePayload());
+        break;
+      case 'design_disable':
+        setDesign(false);
+        send('inspector_disabled', basePayload());
+        break;
       case 'highlight':
         drawSelection();
         break;
@@ -913,6 +1142,15 @@
     isEnabled: function () {
       return state.enabled;
     },
+    // 设计模式三个入口：设计态/查态/按选择器点亮（宿主与测试都用它们，省一次
+    // postMessage 往返；行为与对应消息完全一致，不另造路径）。
+    setDesign: function (on) {
+      setDesign(on);
+    },
+    isDesign: function () {
+      return state.design;
+    },
+    selectBySelector: selectBySelector,
     clear: clearSelection,
     artifact: cfg,
     version: PROTOCOL_VERSION

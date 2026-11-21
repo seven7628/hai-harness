@@ -235,12 +235,12 @@ func TestSelectionTrimPayloadKeepsValidJSON(t *testing.T) {
 	// 非对象 payload（前端塞了个字符串）：兜底信封，仍是合法 JSON。
 	out = TrimSelectionPayload(json.RawMessage(`"` + strings.Repeat("z", 5000) + `"`))
 	if len(out) > SelectionMaxPayloadBytes || !json.Valid(out) {
-		t.Fatalf("非对象 payload 的兜底必须是合法 JSON 且 ≤2KB: %d bytes", len(out))
+		t.Fatalf("非对象 payload 的兜底必须是合法 JSON 且 ≤4KB: %d bytes", len(out))
 	}
 	// 数组 payload 同理。
 	out = TrimSelectionPayload(json.RawMessage(`["` + strings.Repeat("z", 5000) + `"]`))
 	if len(out) > SelectionMaxPayloadBytes || !json.Valid(out) {
-		t.Fatalf("数组 payload 的兜底必须是合法 JSON 且 ≤2KB: %d bytes", len(out))
+		t.Fatalf("数组 payload 的兜底必须是合法 JSON 且 ≤4KB: %d bytes", len(out))
 	}
 }
 
