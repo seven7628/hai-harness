@@ -3007,6 +3007,149 @@ AgentEnd 但本轮**无 artifact**（只有文件清单卡片 / 未达判定阈�
 每画板一个沙箱 iframe；外层 `transform: translate() scale()` 做平移缩放；
 选区矩形换算 `rect × scale + offset`；变体对比 = 同 artifact 多版本同屏。
 
+### 17.4 设计系统文件（`design-system.json`）
+
+位置：`.artifacts/<id>/design-system.json`（**版本无关**：它是这套设计稿的"事实"，随产物走，
+不随版本走；版本目录里只存引用它的 HTML）。
+
+```jsonc
+{
+  "schema": 1,
+  "tokens": {
+    "color":   { "bg": "#0f1115", "fg": "#e6e9ef", "accent": "#7aa2ff" },
+    "spacing": { "xs": "4px", "sm": "8px", "md": "16px", "lg": "24px" },
+    "radius":  { "sm": "4px", "md": "8px" },
+    "font":    { "body": "14px/1.6 -apple-system", "h1": "26px/1.2 -apple-system" },
+    "shadow":  { "card": "0 1px 2px rgba(0,0,0,.2)" }
+  },
+  "components": [
+    { "id": "card", "name": "卡片", "usage": "容器；不要嵌套超过 2 层", "props": ["title", "cover"] }
+  ]
+}
+```
+
+规则：
+- token 名 `^[a-z][a-z0-9-]{0,31}$`；值必须是**单值**（不允许 `!important`、不允许逗号列表）。
+- 生成规范：CSS 里只允许 `var(--color-bg)` 这类引用；字面量由 lint（§17.8）拦。
+- 缺文件时 `designsystem_get` 返回 `NOT_FOUND`（不是空对象 —— 模型要能区分"没有设计系统"与"有但没这个 token"）。
+
+### 17.5 stamping（`data-nid` 补齐）
+
+目标：**同一元素跨版本保持同一 `nid`**，且删除后的 id 永不复用。
+
+算法（Host 侧，publish 之后、写 manifest 之前）：
+
+1. 用 `golang.org/x/net/html` 解析入口与画板文件（这是 `x/net` 的第一个真实用途，M17 的依赖门禁就此成立）。
+2. 对每个元素算**指纹** `fp = sha256(tag + 规范化属性集合 + nid 缺失时的结构路径)`：
+   - 结构路径 = 从 `<body>` 起的 `tag[n]` 序列（同名兄弟的序号），不依赖 class（class 常被改）。
+3. 查注册表 `<id>/nid.json`（`{ "n_ab12cd": { "fp": "...", "deleted": false } }`）：
+   - 指纹命中 → 复用该 `nid`；
+   - 未命中 → 分配新 id：`n_` + 6 位 base36（`crypto/rand`），冲突重试；写入注册表。
+4. 被 `deleted` 标记的 id 永不分配（墓碑保留，防"删了又新建同路径"复活旧引用）。
+5. 若本次没有任何"新分配"且结构未变（指纹集合与上次相同）→ **不产生 stamp 版本**（幂等）。
+
+版本语义（与保留策略的交互，必须先定死）：
+
+| 情形 | 行为 |
+|---|---|
+| 首次 publish 且元素缺 id | 产出 `kind:"stamp"` 版本，`Latest = 该版本`，`Provenance.declared_by = "stamp"` |
+| 内容未变、重复 publish | **不 stamp**（内容哈希相同 → 幂等短路，避免版本爆炸） |
+| 打开画布 / 切换标签 | **不 stamp**（stamp 只在 publish 时发生） |
+| 保留策略 | stamp 版本**单独计数**：最近 3 个 stamp + 全部 snapshot + 被 pin 的版本；不挤占 snapshot 的 10 个名额 |
+| 删除产物 | `nid.json` 随产物目录一起删 |
+
+### 17.6 画布编辑协议（结构化 op，不走"整文件重写"）
+
+```jsonc
+// artifact_edit 的扩展：scope = { kind: "design", board: "<boardId>" }
+{
+  "artifact_id": "art_3f9a2c1b",
+  "base_version": 7,
+  "scope": { "kind": "design", "board": "home" },
+  "ops": [
+    { "op": "setText",  "nid": "n_ab12cd", "text": "更正式的措辞" },
+    { "op": "setStyle", "nid": "n_ab12cd", "prop": "color", "value": "var(--color-fg)" },
+    { "op": "move",     "nid": "n_9x8y7z", "x": 12, "y": -8 },
+    { "op": "resize",   "nid": "n_9x8y7z", "w": 240, "h": 120 },
+    { "op": "reorder",  "nid": "n_9x8y7z", "before": "n_ab12cd" }
+  ]
+}
+```
+
+约束（每条都要有测试）：
+- `nid` 必须存在于该 artifact 的注册表且未 `deleted`；否则 `NID_NOT_FOUND`（**不是** 静默跳过）。
+- `setStyle.prop` 只接受白名单（color/background/font-size/font-weight/margin*/padding*/border-radius/box-shadow），
+  值必须是 `var(--…)` 或数值；写死颜色 → `TOKEN_REQUIRED`。
+- 一个 op 列表 = 一个事务：全部成功才产生新版本；任一失败 → 无副作用。
+- `base_version != Latest` → `VERSION_CONFLICT`（客户端应提示"这一版已过期"并让用户刷新，§14.15）。
+- 撤销：**客户端栈**（把 op 的逆操作记下来重放），服务端不保留历史 —— 版本库本身就是历史，
+  再加一层服务端撤销栈只会出现两个真相源。
+
+### 17.7 画布 UI（与预览宿主的关系）
+
+| 项 | 决定 | 理由 |
+|---|---|---|
+| 承载 | **每画板一个 iframe**，指向预览宿主的**画板级 URL**（`/…/<boardId>.html`） | 画布要 N 块文档同屏；`WebContentsView` 一屏只能是一块，且视图池上限 12 |
+| 与预览标签的关系 | 画布是**独立 type 的查看器**（`kind:"board"` 标签），不复用单文档预览标签 | 两者的交互模型不同（单文档 = 选中引用；画布 = 平移/缩放/多板） |
+| 宿主侧开关 | 预览宿主新增 `frame-ancestors` 允许应用来源 + `?canvas=1` 时**不注入** inspector | iframe 里注入 inspector 会与画布自己的选区层打架 |
+| 坐标 | 画布容器 `transform: translate(tx,ty) scale(s)`；选区矩形 `rect × s + t`；`s ∈ [0.1, 4]` | §17.3 |
+| 选区聚合 | 画布用 `postMessage` 与各 iframe 通信（`{type:'hai:canvas-select', nid}`），**不共用** inspector 的 POST 通道 | inspector 通道是"单文档 + 版本 Cookie"语义，画布是多文档视图 |
+| 变体对比 | 同 artifact 多版本 → 多 iframe 并排；每块带版本徽标，默认 2 分屏 | §17.3 |
+| 属性面板 | 右栏第二列：位置尺寸（只读数值 + 可改）、颜色/字号（**下拉取自 tokens**，不给取色器）、文本（多行） | 只能选 token = 从源头防止设计漂移 |
+
+### 17.8 tokens lint（规则表）
+
+| # | 规则 | 严重度 | 修法提示 |
+|---|---|---|---|
+| L1 | 颜色字面量（`#rgb`/`rgb()`/`hsl()`/命名色）出现在 `style` 或内联属性 | error | 用 `var(--color-*)` |
+| L2 | `font-size`/`margin*`/`padding*`/`gap` 的非 token 数值 | warn | 用 `var(--spacing-*)` |
+| L3 | `z-index` 字面量 | warn | 用层级 token（若设计系统未定义则建议补） |
+| L4 | 内联 `style` 属性（整条） | warn | 移到 `<style>` 或类 |
+| L5 | `data-nid` 缺失 | error | 重新 publish（stamping 会补） |
+| L6 | token 引用了 `design-system.json` 里不存在的名字 | error | 补 token 或改名 |
+
+输出（`artifact_export` 之外的独立命令 `artifact_cmd_lint`）：
+
+```json
+{ "ok": true, "issues": [ { "rule": "L1", "severity": "error", "file": "boards/home.html", "line": 42, "col": 9, "nid": "n_ab12cd", "message": "颜色字面量 #333", "hint": "用 var(--color-fg)" } ] }
+```
+
+回灌：lint 有 error 时**复用自检通道**（§15）：追加到 `runtime_errors` 同一份 facts 里，
+由 AgentEnd 的 ≤2 轮回灌送模型 —— 不新造第二条回灌路径。
+
+### 17.9 `designsystem_get` 与摘要注入
+
+- 工具：`{ token?: "color.fg", component?: "card" }` → `{ ok, token|component, tokens? }`；
+  两者都空 → 返回**完整** tokens（≤2K token 由摘要保证，不靠截断）。
+- 摘要（进系统提示固定前缀）：`颜色 N 个 / 间距 N 个 / 字号 N 个 / 组件 N 个` + 每条 token 一行
+  `--color-fg = #e6e9ef`；**不含组件源码**（按需 `designsystem_get`）。
+- 缓存：按 `(artifact, design-system.json 的 sha256)` 缓存摘要，文件变即失效。
+
+### 17.10 验收标准（新增，补 §20 的空缺）
+
+| 层 | 用例 | 断言 |
+|---|---|---|
+| stamping | 首次 publish 缺 id | 产出 `kind:stamp` 版本；同元素再发布仍是同一 `nid`；删除后同路径重建 ≠ 旧 id |
+| stamping | 幂等 | 内容不变重复 publish 不产生新版本 |
+| 保留 | stamp 与 snapshot 计数 | 11 次 snapshot + 3 次 stamp ⇒ snapshot 保留 10、stamp 保留 3 |
+| 编辑 | 5 种 op | 每种都改到正确元素；`nid` 不存在 → `NID_NOT_FOUND`；`base_version` 旧 → `VERSION_CONFLICT`；失败无副作用 |
+| lint | L1/L6 | 硬编码颜色与未知 token 都能报出 line/col/nid |
+| 工具 | designsystem_get | 有/无设计系统、token 不存在三种 |
+| 画布 | 平移缩放 | 选区矩形在 s=0.5/2 下与元素重合（DOM 断言 rect 误差 ≤1px） |
+| 画布 | 变体对比 | 两版本同屏，各自选区互不串 |
+| 导出 | design | PNG 逐画板 / ZIP 全源码 / handoff 包含 design-system.json 与截图 |
+
+### 17.11 成本与阶段（与验收报告一致）
+
+| 阶段 | 内容 | 人日 |
+|---|---|---|
+| A 结构层（无画布） | §17.4/17.5/17.8/17.9 + 导出补 design | 10–14 |
+| B 画布只读 | §17.7 承载、平移缩放、变体对比 | 5–8 |
+| C 画布编辑 | §17.6 op 协议、属性面板、撤销 | 12–18 |
+
+> 仍然先做 A：A 完成后"模型生成的 design 可被精确定位、受 tokens 约束、可导出交接包"已经可用，
+> 且不依赖 §17.7 的承载选型；B/C 在 A 的 `nid` 地基之上才谈得上"精确编辑"。
+
 ---
 
 ## 18. 成本控制
@@ -3615,6 +3758,14 @@ iframe 的 opaque origin 会让 `<script type="module">` 与相对资源全部�
 白名单、`view_token` Cookie、SSE reload 这套安全设计是围绕"独立视图 + 本地 HTTP"写的；
 ③ inspector 的 CDP 路线（`__HAI_BINDING__`）只在视图里成立。
 代价：标签 kind 没有独立成 `artifact`（见偏差 #14），版本切换器要等真要做的再加。
+
+### 29.2.2 Design type 规格扩写（2026-11-20）
+
+W2-7 原本只有 28 行（§17.1–17.3），不足以排期。本次补齐 **§17.4–17.11**：
+`design-system.json` schema、stamping 算法（指纹/注册表/墓碑/幂等 + 与保留策略的交互）、
+画布编辑协议（5 种 op + 事务/冲突/撤销口径）、画布 UI 承载选型（iframe vs WebContentsView
+的判断与理由）、tokens lint 六条规则与输出格式、`designsystem_get` 与摘要注入、11 条验收标准、
+A/B/C 三阶段成本。**实现仍未开始**（按产品口径先做 A 阶段）。
 
 ### 29.3 验收证据（可复现）
 
