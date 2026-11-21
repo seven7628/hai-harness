@@ -14066,18 +14066,28 @@ export const useAppStore = create<AppState>((set, get) => ({
         break
       }
       case 'reference': {
-        // 右键已经走同一条 selectElement 上报；正常情况下 chip 已到。若 1s 尾沿合并
-        // 还没把最后一条送上来，先提示并补读一次，别把用户丢进一个没有 chip 的输入框。
-        const chip = st.artifactChips.find(
-          (c) => c.artifactId === String(p.artifactId ?? '') && (!selector || c.selector === selector),
-        )
-        if (!chip) {
-          st.showToast(i18nT('artifacts.design.context.syncing'), 'error')
-          void st.refreshDesignSelection(srcPath)
-          break
+        // 右键已经走同一条 selectElement 上报；正常情况下 chip 已到。但选区 sink 有
+        // 1s 尾沿合并，用户手快时菜单动作会先于 chip 到达 —— 这里最多等 ~1.8s，
+        // 等到了再聚焦输入框；否则提示并补读一次，别把用户丢进一个没有 chip 的输入框。
+        const artifactId = String(p.artifactId ?? '')
+        const findChip = () =>
+          get().artifactChips.find(
+            (c) => c.artifactId === artifactId && (!selector || c.selector === selector),
+          )
+        const focusWhenReady = (tries: number) => {
+          if (findChip()) {
+            get().showToast(i18nT('artifacts.design.context.referenced'), 'ok')
+            set({ focusComposerAt: Date.now() })
+            return
+          }
+          if (tries < 12) {
+            setTimeout(() => focusWhenReady(tries + 1), 150)
+            return
+          }
+          get().showToast(i18nT('artifacts.design.context.syncing'), 'error')
+          void get().refreshDesignSelection(srcPath)
         }
-        st.showToast(i18nT('artifacts.design.context.referenced'), 'ok')
-        set({ focusComposerAt: Date.now() })
+        focusWhenReady(0)
         break
       }
       case 'exit_design':
