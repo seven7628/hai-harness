@@ -257,6 +257,42 @@ func previewHeadSnippet(id PreviewIdentity) string {
 //   - 属性会被规范化（引号统一成 `"`、属性名小写、无值属性保持无值）。所以它的输出
 //     **只用于展示，不要拿去做 old_str** —— old_str 必须来自 `<source>`（§7.2）。
 func StripInjectedAttrs(s string) string {
+	return stripAttrs(s, injectedAttrSet)
+}
+
+// StripStampedAttrs 去掉 stamping 写的 `data-nid`，保留其余属性与它们的顺序。
+//
+// 为什么 `<dom>` 也要剥（§3 的「设计编辑必现 OLD_STR_NOT_FOUND」）：stamp 版本里
+// **blob** 带 data-nid，而**磁盘源码**不带（stamp 只改入库字节）。模型若把 `<dom>`
+// 里的 data-nid 抄进 old_str，artifact_edit 在源码里必然匹配不到。
+//
+// 与 StripStampedBytes 的分工：本函数走 tokenizer、会规范化属性（**只用于展示**）；
+// 要拿去做"磁盘 vs blob"逐字节比对的场景用 StripStampedBytes。
+func StripStampedAttrs(s string) string {
+	return stripAttrs(s, stampedAttrSet)
+}
+
+// StripInjectedAndStampedAttrs 一次剥掉 `data-src` 与 `data-nid`。
+//
+// 为什么要有"合起来"的版本：stamp 版本上 `<dom>` 同时带着两种服务端写的属性
+// （data-src 是注入的、data-nid 是 stamping 的），源码里**两个都没有**。串两次
+// stripAttrs 在语义上等价，但每次都会重新解析+重新转义一遍属性值 —— 一次就够。
+func StripInjectedAndStampedAttrs(s string) string {
+	return stripAttrs(s, bothAttrSet)
+}
+
+// injectedAttrSet / stampedAttrSet 两组剥离表。
+//
+// 分开而不是合成一个"全剥"：`<dom>` 的 injected_removed 属性要如实说明**这一次**
+// 剥了什么（selection 引用是给模型读的协议，多剥一个属性等于让它以为源码里没有）。
+var (
+	injectedAttrSet = map[string]bool{"data-src": true}
+	stampedAttrSet  = map[string]bool{"data-nid": true}
+	bothAttrSet     = map[string]bool{"data-src": true, "data-nid": true}
+)
+
+// stripAttrs 剥离表里的属性（其余属性、顺序、文本/注释/结束标签一字不动）。
+func stripAttrs(s string, drop map[string]bool) string {
 	z := html.NewTokenizer(strings.NewReader(s))
 	var b strings.Builder
 	b.Grow(len(s))
@@ -275,7 +311,7 @@ func StripInjectedAttrs(s string) string {
 		b.Write(name)
 		for hasAttr {
 			key, val, more := z.TagAttr()
-			if string(key) != "data-src" {
+			if !drop[string(key)] {
 				b.WriteByte(' ')
 				b.Write(key)
 				if len(val) > 0 {
@@ -292,6 +328,98 @@ func StripInjectedAttrs(s string) string {
 		b.WriteByte('>')
 	}
 	return b.String()
+}
+
+// StripStampedBytes 字节保真地去掉 `data-nid`：只删这个属性的那一段字节，其余一个
+// 字节都不动（不重排属性、不统一引号、不动实体与空白）。
+//
+// 用途与 StripStampedAttrs 不同：`artifact_cmd_design_apply` 的基线是 base_version 的
+// blob（带 data-nid），而磁盘源码不带 —— 纪律 2 要求"磁盘必须与基线逐字节一致"，
+// 所以必须先做一次**无损**还原再比。用 tokenizer 重新序列化的版本（StripStampedAttrs）
+// 会把 `class=hero` 变成 `class="hero"`，那样的"基线"和磁盘永远不相等。
+func StripStampedBytes(src []byte) []byte {
+	z := html.NewTokenizer(bytes.NewReader(src))
+	var buf bytes.Buffer
+	buf.Grow(len(src))
+	consumed := 0
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			// 尾部（含 tokenizer 未消费的残片）原样带出，绝不丢字节（与 stampBodyElements 同）。
+			buf.Write(src[consumed:])
+			break
+		}
+		raw := z.Raw()
+		consumed += len(raw)
+		if tt == html.StartTagToken || tt == html.SelfClosingTagToken {
+			buf.Write(stripAttrFromTag(raw, nidAttrName))
+			continue
+		}
+		buf.Write(raw)
+	}
+	return buf.Bytes()
+}
+
+// stripAttrFromTag 从**单个标签的原始字节**里删掉 name 属性（连同它前面的空白）。
+//
+// 自己扫而不是用 tokenizer 的属性 API：tokenizer 只给属性名/值，不给它们在原字节里
+// 的偏移，而"字节保真"要的正是偏移。扫描规则与 HTML 的属性语法一致（无引号、单引号、
+// 双引号、`=` 两侧空白），遇到 `>` 或 `/` 就停（自闭合斜杠与标签末尾空白都留在原处）。
+func stripAttrFromTag(raw []byte, name string) []byte {
+	i := 1 // 跳过 '<'
+	for i < len(raw) && !isHTMLSpace(raw[i]) && raw[i] != '>' && raw[i] != '/' {
+		i++
+	}
+	var out []byte
+	keep := 0
+	for i < len(raw) {
+		ws := i
+		for i < len(raw) && isHTMLSpace(raw[i]) {
+			i++
+		}
+		if i >= len(raw) || raw[i] == '>' || raw[i] == '/' {
+			break
+		}
+		nameStart := i
+		for i < len(raw) && raw[i] != '=' && raw[i] != '>' && !isHTMLSpace(raw[i]) && raw[i] != '/' {
+			i++
+		}
+		attrName := string(raw[nameStart:i])
+		end := i
+		if i < len(raw) && raw[i] == '=' {
+			i++
+			for i < len(raw) && isHTMLSpace(raw[i]) {
+				i++
+			}
+			if i < len(raw) && (raw[i] == '"' || raw[i] == '\'') {
+				quote := raw[i]
+				i++
+				for i < len(raw) && raw[i] != quote {
+					i++
+				}
+				if i < len(raw) {
+					i++
+				}
+			} else {
+				for i < len(raw) && !isHTMLSpace(raw[i]) && raw[i] != '>' {
+					i++
+				}
+			}
+			end = i
+		}
+		if strings.EqualFold(attrName, name) {
+			if out == nil {
+				out = make([]byte, 0, len(raw))
+			}
+			out = append(out, raw[keep:ws]...) // 空白之前的全部保留（空白随属性一起删）
+			keep = end
+		}
+	}
+	if out == nil {
+		return raw // 没有这个属性：原样返回（同一个 slice，零分配）
+	}
+	out = append(out, raw[keep:]...)
+	return out
 }
 
 // headInsertOffset 无 head 时的插入点：跳过 BOM 与前导 `<!DOCTYPE …>`。

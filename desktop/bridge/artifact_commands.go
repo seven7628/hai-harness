@@ -57,11 +57,8 @@ const (
 	// 那是 promote 工具的事。
 	artifactSourceRoot   = "artifacts"
 	artifactSourcePrefix = artifactSourceRoot + "/"
-	// artifactMaxFileBytes 单文件上限（§6.7 TOO_LARGE：>50MB）。
-	artifactMaxFileBytes = 50 << 20
-	// artifactMaxTotalBytes 单次发布的总体积上限。50MB 的"单文件"门槛不该同时是
-	// "整个产物"的门槛——一个带视频的落地页合法地超过 50MB 总量。
-	artifactMaxTotalBytes = 200 << 20
+	// 单文件 50MB / 单产物 200MB 的上限在 artifacts/closure.go（闭包的唯一实现）：
+	// bridge 与 Agent 工具共用同一份，避免"工具放行、用户点发布被拒"这种分叉。
 )
 
 // 命令面错误码（§6.7 唯一索引里的一行一个；前端只按 code 分支，不解析文案）。
@@ -521,6 +518,12 @@ func (m *manager) artifactCmdGet(c command) {
 			verify = shots
 		}
 	}
+	// 画板列表（design 才有）：详情抽屉/标签页靠它出"这一版有哪几块板"，
+	// 不必为了列表去打开一次预览。非 design 留空（前端不渲染这一块）。
+	boards := []artifacts.Board{}
+	if a.Type == artifacts.TypeDesign {
+		boards = artifacts.BoardsFromFiles(files)
+	}
 	m.resp(c, true, "", map[string]any{
 		"artifact":   a,
 		"versions":   views,
@@ -528,6 +531,7 @@ func (m *manager) artifactCmdGet(c command) {
 		"version_id": versionID,
 		"files":      files,
 		"verify":     verify,
+		"boards":     boards,
 		// 自检（§15 采集端）：这一版预览页跑出来的运行时报错（内存、进程重启即清）。
 		// 空数组而不是 nil：前端直接 .map()/length，null 会崩（与 verify 同一条）。
 		"runtime_errors": m.runtimeErrorsOf(ws, id, want),
@@ -713,63 +717,44 @@ func (m *manager) artifactCmdPublish(c command) {
 		return
 	}
 
-	// 依赖闭包（Phase 1 简化）：入口所在目录的常规文件。
-	files := map[string][]byte{}
-	var total int64
-	entries, rerr := os.ReadDir(filepath.Dir(abs))
-	if rerr != nil {
-		m.respCode(c, false, "读取入口目录失败: "+rerr.Error(), codeArtifactBadRequest, nil)
-		return
-	}
-	for _, e := range entries {
-		if !e.Type().IsRegular() || strings.HasPrefix(e.Name(), ".") {
-			continue // 隐藏文件/临时文件不是产物的一部分（.DS_Store、.tmp-xxx）
-		}
-		rel := path.Join(path.Dir(entryRel), e.Name())
-		p, jerr := artifactJoinWorkspace(ws, rel)
-		if jerr != nil {
-			m.respCode(c, false, jerr.Error(), codeArtifactEntryOutside, nil)
-			return
-		}
-		info, ierr := e.Info()
-		if ierr != nil {
-			m.respCode(c, false, "读取文件信息失败: "+ierr.Error(), codeArtifactBadRequest, nil)
-			return
-		}
-		if info.Size() > artifactMaxFileBytes {
-			m.respCode(c, false, fmt.Sprintf("文件过大（>50MB），已取消: %s", rel), codeArtifactTooLarge, nil)
-			return
-		}
-		total += info.Size()
-		if total > artifactMaxTotalBytes {
-			m.respCode(c, false, "产物总体积超过 200MB，已取消", codeArtifactTooLarge, nil)
-			return
-		}
-		data, derr := os.ReadFile(p)
-		if derr != nil {
-			m.respCode(c, false, "读取文件失败: "+derr.Error(), codeArtifactBadRequest, nil)
-			return
-		}
-		files[rel] = data
-	}
-	if len(files) == 0 {
-		m.respCode(c, false, "入口所在目录没有可发布的文件", codeArtifactEntryMissing, nil)
-		return
-	}
-
 	st, err := m.artifactStore(ws)
 	if err != nil {
 		m.respCode(c, false, "打开产物库失败: "+err.Error(), codeArtifactBadRequest, nil)
 		return
 	}
-	a, v, perr := st.Publish(artifacts.PublishRequest{
+	// 依赖闭包（唯一实现在 artifacts/closure.go）：非 design 只收入口所在目录，
+	// design 递归产物根（boards/ 下的画板与共用资源、design.json 必须在同一版里）。
+	//
+	// 没带 type 时沿用**已有产物**的类型再收集：否则一次"没写 type"的重发布会把
+	// design 的闭包退回入口目录，其他画板直接从新版本里消失（store 侧同一条兜底）。
+	typ := strings.TrimSpace(str(c.Payload, "type"))
+	if typ == "" {
+		if cur, gerr := st.Get(artifacts.NewArtifactID(wsKey, entryRel)); gerr == nil {
+			typ = cur.Type
+		}
+	}
+	files, closure, cerr := artifacts.CollectClosure(ws, entryRel, typ)
+	if cerr != nil {
+		switch {
+		case errors.Is(cerr, artifacts.ErrClosureTooLarge):
+			m.respCode(c, false, "产物超出上限: "+cerr.Error(), codeArtifactTooLarge, nil)
+		case errors.Is(cerr, artifacts.ErrEntryMissing):
+			m.respCode(c, false, "入口所在目录没有可发布的文件", codeArtifactEntryMissing, nil)
+		default:
+			m.respCode(c, false, "读取入口目录失败: "+cerr.Error(), codeArtifactBadRequest, nil)
+		}
+		return
+	}
+
+	// PublishCollected 按 type 选写路径：design 先 stamping（补 data-nid），其余快照。
+	a, v, perr := st.PublishCollected(artifacts.PublishRequest{
 		WSKey:      wsKey,
 		Entry:      entryRel,
-		Type:       strings.TrimSpace(str(c.Payload, "type")),
+		Type:       typ,
 		Title:      strings.TrimSpace(str(c.Payload, "title")),
 		Files:      files,
 		DeclaredBy: artifacts.DeclaredByUser, // IPC 命令 = 用户点的"设为产物"
-	})
+	}, closure.Root)
 	if perr != nil {
 		artifactRespErr(c, m, perr)
 		return
@@ -798,8 +783,10 @@ func (m *manager) artifactCmdPublish(c command) {
 		"file_count":  a.FileCount,
 		"total_bytes": a.TotalBytes,
 		// closure 是**契约的一部分**，必须回给调用方：前端/模型据此知道这次发布
-		// 收集的是"入口目录"，而不是完整的依赖闭包（W2-1）。
-		"closure": "phase1-dir",
+		// 收集的是"入口目录"（phase1-dir）还是整个产物根（design-recursive），
+		// 而不是完整的依赖闭包（W2-1）。
+		"closure": closure.Kind,
+		"kind":    v.Kind,
 	})
 }
 
@@ -1564,6 +1551,13 @@ type selectionSource struct {
 	Col     int    `json:"col,omitempty"`
 	Context string `json:"context,omitempty"`
 	Error   string `json:"error,omitempty"`
+	// Destamped 这一版里被剥掉的属性名（目前只会是 "data-nid"）。
+	//
+	// 为什么需要它：stamp 版本**blob** 带 data-nid、磁盘源码不带。模型若照抄 <source>
+	// 里的 data-nid，artifact_edit 在源码里必然 OLD_STR_NOT_FOUND。剥了还要在协议里
+	// **说出来**（<source destamped=…> / <dom injected_removed=…>），否则模型会以为
+	// 自己看到的就是源码，下一次改稿照抄一个"刚才明明在"的属性。
+	Destamped string `json:"destamped,omitempty"`
 }
 
 // splitDataSrc 解析 `artifacts/landing/index.html:14:6`。
@@ -1669,20 +1663,35 @@ func (m *manager) sourceWindowFor(ref artifacts.SelectionRef) *selectionSource {
 	if lo > hi {
 		return &selectionSource{Path: pth, Line: line, Col: col, Error: "out_of_range"}
 	}
-	var b strings.Builder
-	for i := lo; i <= hi; i++ {
-		fmt.Fprintf(&b, "%d: %s\n", i, lines[i-1])
+	// stamp 版本：blob 里带 data-nid，源码里没有 —— 窗口必须**字节保真**地剥掉它
+	// （StripStampedBytes 只删属性那一段，不重排属性/不改引号），行号因此不变。
+	destamped := ""
+	window := lines[lo-1 : hi]
+	if v.Kind == artifacts.KindStamp || v.Stamp != nil {
+		destamped = "data-nid"
+		body := strings.Join(window, "\n")
+		window = strings.Split(string(artifacts.StripStampedBytes([]byte(body))), "\n")
 	}
-	return &selectionSource{Path: pth, Line: line, Col: col, Context: truncateBytes(b.String(), selectionSourceMaxBytes)}
+	var b strings.Builder
+	for i, ln := range window {
+		fmt.Fprintf(&b, "%d: %s\n", lo+i, ln)
+	}
+	return &selectionSource{
+		Path: pth, Line: line, Col: col, Destamped: destamped,
+		Context: truncateBytes(b.String(), selectionSourceMaxBytes),
+	}
 }
 
 // renderSelectionRef 渲染单条引用块（§6.5 的形状，逐字段）。
 //
-// 三条硬规则（改之前先读）：
+// 四条硬规则（改之前先读）：
 //  1. `<dom>` 必须用 StripInjectedAttrs：`data-src` 是服务时为定位注入的，磁盘源码里
-//     没有；模型照抄进 old_str 必然匹配不到。只去这一个属性（data-nid/class 是页面自己的）。
-//  2. `<source>` 是**唯一**可信的 old_str 来源（来自版本 blob，见 sourceWindowFor）。
-//  3. 空 version_id 写成 `unavailable`，不留空串 —— 空串会被模型读成"这一版没有 id"，
+//     没有；模型照抄进 old_str 必然匹配不到。class 是页面自己的，一个不动。
+//  2. stamp 版本上还要多剥一个 `data-nid`（stamping 写的，源码里同样没有）：用
+//     StripInjectedAndStampedAttrs，并把实际剥掉的属性写进 injected_removed，别让模型
+//     以为"刚才明明在"的属性是源码的一部分。
+//  3. `<source>` 是**唯一**可信的 old_str 来源（来自版本 blob，见 sourceWindowFor）。
+//  4. 空 version_id 写成 `unavailable`，不留空串 —— 空串会被模型读成"这一版没有 id"，
 //     而事实是"这条引用没告诉我们"。
 func renderSelectionRef(ref artifacts.SelectionRef, src *selectionSource) string {
 	var p struct {
@@ -1733,8 +1742,13 @@ func renderSelectionRef(ref artifacts.SelectionRef, src *selectionSource) string
 	var b strings.Builder
 	b.WriteString("<selection " + strings.Join(attrs, " ") + ">")
 	if p.OuterHTML != "" {
-		b.WriteString("\n<dom injected_removed=\"data-src\">\n")
-		b.WriteString(artifacts.StripInjectedAttrs(p.OuterHTML))
+		removed, dom := "data-src", artifacts.StripInjectedAttrs(p.OuterHTML)
+		if src != nil && src.Destamped != "" {
+			// stamp 版本：data-nid 也是服务端写的（stamping），源码里没有。
+			removed, dom = "data-src "+src.Destamped, artifacts.StripInjectedAndStampedAttrs(p.OuterHTML)
+		}
+		b.WriteString("\n<dom injected_removed=" + quoteAttr(removed) + ">\n")
+		b.WriteString(dom)
 		b.WriteString("\n</dom>")
 	} else if p.Text != "" {
 		b.WriteString("\n<text>")
@@ -1743,7 +1757,11 @@ func renderSelectionRef(ref artifacts.SelectionRef, src *selectionSource) string
 	}
 	if src != nil {
 		if src.Context != "" {
-			fmt.Fprintf(&b, "\n<source path=%s line=\"%d\" col=\"%d\" context=\"3\">\n", quoteAttr(src.Path), src.Line, src.Col)
+			destamp := ""
+			if src.Destamped != "" {
+				destamp = " destamped=" + quoteAttr(src.Destamped)
+			}
+			fmt.Fprintf(&b, "\n<source path=%s line=\"%d\" col=\"%d\" context=\"3\"%s>\n", quoteAttr(src.Path), src.Line, src.Col, destamp)
 			b.WriteString(escapeXMLText(src.Context))
 			b.WriteString("\n</source>")
 		} else if src.Error != "" {
@@ -1915,7 +1933,20 @@ func (m *manager) artifactCmdPreview(c command) {
 		artifactRespErr(c, m, err)
 		return
 	}
-	design := artifacts.DesignCapability(open.Artifact, open.Version, open.Partial)
+	// 入口用**这次打开的文件**（open.EntryRel）：同一版里点开第二块画板时，
+	// 能力判定必须看那块板，而不是 manifest 声明的入口页。
+	//
+	// EntryRel 是"入口目录相对"的写法（previewEntryRel 的返回值），而 DesignInfo.entry
+	// 的契约是**工作区相对**路径 —— 这里还原成 manifest 键，避免同一个字段两种坐标系。
+	docRel := open.Version.Entry
+	if open.EntryRel != "" {
+		if _, ok := open.Version.Files[open.EntryRel]; ok {
+			docRel = open.EntryRel // 调用方直接给了 manifest 键
+		} else {
+			docRel = path.Join(path.Dir(open.Version.Entry), open.EntryRel)
+		}
+	}
+	design := artifacts.DesignCapabilityFor(open.Artifact, open.Version, docRel, open.Partial)
 	m.resp(c, true, "", map[string]any{
 		"ok":        true,
 		"url":       open.URL,

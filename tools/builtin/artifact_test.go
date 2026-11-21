@@ -546,3 +546,68 @@ func indexOf(haystack, needle string) int {
 	}
 	return -1
 }
+
+// TestArtifactPublishDesignRecursiveAndStamped D3-A Slice 1：design 的发布走
+// 递归闭包 + stamping，非 design 仍然只收入口目录（两条口径同一份实现）。
+//
+// 为什么在工具层再钉一遍：bridge 与工具是两个调用点，闭包口径分叉的表现是
+// "Agent 发布的画板打不开 CSS、用户点发布的正常"——单看任何一侧都测不出来。
+func TestArtifactPublishDesignRecursiveAndStamped(t *testing.T) {
+	h := newArtifactHarness(t)
+	h.write(t, "artifacts/studio/index.html", "<!DOCTYPE html><html><body><div id=\"cover\">c</div></body></html>")
+	h.write(t, "artifacts/studio/design.json", `{"schema":1,"default_board":"home"}`)
+	h.write(t, "artifacts/studio/boards/home.html", "<!DOCTYPE html><html><body><h1 class=\"hero\">Hi</h1></body></html>")
+	h.write(t, "artifacts/studio/boards/assets/app.css", "body{}")
+	h.write(t, "artifacts/studio/node_modules/x.js", "junk")
+
+	res := h.call(t, "artifact_publish", map[string]any{
+		"entry": "artifacts/studio/boards/home.html", "type": artifacts.TypeDesign,
+	})
+	if res["ok"] != true {
+		t.Fatalf("design publish failed: %v", res)
+	}
+	if res["closure"] != "design-recursive" {
+		t.Fatalf("closure = %v，want design-recursive", res["closure"])
+	}
+	if res["kind"] != artifacts.KindStamp {
+		t.Fatalf("首次发布应分配 nid（kind=stamp），得到 %v", res["kind"])
+	}
+	// 入口页 + design.json + 一块板 + css = 4（node_modules 不收）。
+	if got := res["files"]; got != float64(4) {
+		t.Fatalf("files = %v，want 4（递归产物根）", got)
+	}
+	// 版本 blob 带 data-nid，磁盘不带。
+	id := artifacts.ArtifactID(res["artifact_id"].(string))
+	ver := int(res["version"].(float64))
+	blob, err := h.store.ReadVersionFile(id, ver, "artifacts/studio/boards/home.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(blob), "data-nid=") {
+		t.Fatalf("版本 blob 里没有 data-nid:\n%s", blob)
+	}
+	disk, err := os.ReadFile(filepath.Join(h.root, "artifacts", "studio", "boards", "home.html"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(disk), "data-nid=") {
+		t.Fatalf("stamp 写到了磁盘源码上:\n%s", disk)
+	}
+
+	// artifact_edit 改**画板**（入口在产物根的另一条路径上）：编辑范围是产物根。
+	edited := h.call(t, "artifact_edit", map[string]any{
+		"artifact_id":  string(id),
+		"base_version": ver,
+		"edits": []any{map[string]any{
+			"file":    "boards/home.html",
+			"old_str": `class="hero">Hi<`,
+			"new_str": `class="hero">Hi v2<`,
+		}},
+	})
+	if edited["ok"] != true {
+		t.Fatalf("artifact_edit 改画板失败: %v", edited)
+	}
+	if int(edited["version"].(float64)) != ver+1 {
+		t.Fatalf("改稿应产生新版本: %v", edited["version"])
+	}
+}

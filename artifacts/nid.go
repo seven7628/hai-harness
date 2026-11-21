@@ -46,7 +46,11 @@ const (
 	nidAlphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
 )
 
-// NIDRegistry 一份产物的 nid 注册表（`artifacts/<name>/nid.json`）。
+// NIDRegistry 一份产物的 nid 注册表（`<ws>/.artifacts/<id>/nid.json`）。
+//
+// 为什么在版本库里而不是产物区（`artifacts/<name>/nid.json`）：注册表是**版本库的
+// 元信息**（和 meta.json 同级），写进产物区会变成源码的一部分 —— 下一次发布把它当
+// 页面文件收进版本，模型的 write_file 也会把它当"可以改的文件"。
 //
 // 键是 nid 本身而不是指纹：nid 是**唯一**的身份，指纹只是"我猜这个元素和上次那个是
 // 同一个"的线索。反过来存（fp → nid）会让"同一指纹出现在两个文件里"互相覆盖。
@@ -62,7 +66,7 @@ type NIDRegistry struct {
 // 版本号；时间戳还得反查。
 type NIDRecord struct {
 	FP      string `json:"fp"`                // 指纹（§17.5：sha256(tag\0sorted(k=v)\0path)[:16]）
-	File    string `json:"file"`              // 归属文件（产物内相对 posix 路径）
+	File    string `json:"file"`              // 归属文件（发布时的工作区相对 posix 路径，与 manifest 键一致）
 	First   int    `json:"first"`             // 首次出现的版本
 	Last    int    `json:"last"`              // 最近出现的版本
 	Deleted bool   `json:"deleted,omitempty"` // 墓碑：永不复活、永不复用

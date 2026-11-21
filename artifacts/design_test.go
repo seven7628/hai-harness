@@ -5,12 +5,15 @@ package artifacts
 // 断言的都是"用户能看见的档位与原因"，不是实现细节：
 //   - HTML 与 SVG（HTML 壳）全量注入是 full（可编辑）；
 //   - HTML / SVG partial 是 reference（能选、没有源码行号），**不可编辑**；
-//   - SVG 有 HTML 壳：full（partial 时 reference）；Markdown / PDF / 图片 / React / design / slides 一律 none；
+//   - SVG 有 HTML 壳：full（partial 时 reference）；Markdown / PDF / 图片 / React / slides 一律 none；
+//   - design：入口是画板（boards/<id>.html）时 full(DESIGN_OK)，否则 reference
+//     (DESIGN_PARTIAL)；画布本身恒不可用（Canvas=false，Slice 1 只做结构层）；
 //   - `.css` 这类被 InferType 标成 html 的入口也必须是 none（NOT_A_PAGE）——
 //     这是整个矩阵最容易写错的一条：`Artifact.Type == "html"` 不等于"是页面"。
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -59,7 +62,10 @@ func TestDesignCapabilityMatrix(t *testing.T) {
 		{"markdown", "README.md", TypeMarkdown, false, DesignNone, ReasonMarkdownUnrendered, false},
 		{"pdf", "spec.pdf", TypePDF, false, DesignNone, ReasonPDFViewer, false},
 		{"react", "App.tsx", TypeReact, false, DesignNone, ReasonReactNoBuild, false},
-		{"design canvas", "board.json", TypeDesign, false, DesignNone, ReasonCanvasDeferred, false},
+		// design：入口必须是画板本身。board.json / 产物根 index.html 只有 reference。
+		{"design non-board entry", "board.json", TypeDesign, false, DesignReference, ReasonDesignPartial, false},
+		{"design board entry", "artifacts/landing/boards/home.html", TypeDesign, false, DesignFull, ReasonDesignOK, true},
+		{"design board partial", "artifacts/landing/boards/home.html", TypeDesign, true, DesignReference, ReasonDesignPartial, false},
 		{"slides", "deck.json", TypeSlides, false, DesignNone, ReasonSlidesDeferred, false},
 		// 图片入口：InferType 给的是 html，能力判定必须自己认出它不是页面。
 		{"png", "shot.png", "", false, DesignNone, ReasonImageDocument, false},
@@ -137,14 +143,54 @@ func TestDesignBlocked(t *testing.T) {
 	// 已经更弱的能力原样返回：不能把"PDF 只能看"说成"CSP 拦了"。
 	a2, v2 := designArtifact("spec.pdf", TypePDF)
 	pdf := DesignCapability(a2, v2, false)
-	if got := DesignBlocked(pdf); got != pdf {
+	if got := DesignBlocked(pdf); got.Mode != pdf.Mode || got.Reason != pdf.Reason || got.Editable != pdf.Editable {
 		t.Fatalf("非 full 的能力不该被改写: %+v → %+v", pdf, got)
 	}
 	// partial(reference) 同理：没有 Inspector 的 partial 仍然是"注入没生效"，
 	// 但降级只能由宿主调用；这里保证 DesignBlocked 不做无依据的降级。
 	a3, v3 := designArtifact("index.html", TypeHTML)
 	ref := DesignCapability(a3, v3, true)
-	if got := DesignBlocked(ref); got != ref {
+	if got := DesignBlocked(ref); got.Mode != ref.Mode || got.Reason != ref.Reason || got.Editable != ref.Editable {
 		t.Fatalf("reference 不该被 DesignBlocked 改写: %+v → %+v", ref, got)
+	}
+}
+
+// Design 的能力对象必须带结构信息（§2 / Slice 1）：画布恒 false，画板列表来自版本
+// 文件集合，入口对应的 boardId 单独给一份（前端开标签时不必自己从路径里抠）。
+func TestDesignCapabilityDesignBoards(t *testing.T) {
+	a, v := designArtifact("artifacts/landing/boards/home.html", TypeDesign)
+	v.Files = map[string]string{
+		"artifacts/landing/index.html":            "h1",
+		"artifacts/landing/design.json":           "h2",
+		"artifacts/landing/boards/home.html":      "h3",
+		"artifacts/landing/boards/pricing.html":   "h4",
+		"artifacts/landing/boards/assets/app.css": "h5",
+		"artifacts/landing/boards/nested/x.html":  "h6",
+	}
+	info := DesignCapability(a, v, false)
+	if info.Mode != DesignFull || info.Reason != ReasonDesignOK || !info.Editable {
+		t.Fatalf("画板入口必须是 full/DESIGN_OK: %+v", info)
+	}
+	if info.Canvas {
+		t.Fatal("Slice 1 的画布能力必须恒为 false（多板同屏是 Slice 3+）")
+	}
+	if info.Board != "home" {
+		t.Fatalf("board = %q，want home", info.Board)
+	}
+	ids := make([]string, 0, len(info.Boards))
+	for _, b := range info.Boards {
+		ids = append(ids, b.ID)
+		if b.Entry == "" {
+			t.Fatalf("画板必须带版本内路径: %+v", b)
+		}
+	}
+	want := []string{"home", "pricing"} // 嵌套画板与 assets 不进列表（无合法 boardId）
+	if strings.Join(ids, ",") != strings.Join(want, ",") {
+		t.Fatalf("boards = %v，want %v", ids, want)
+	}
+	// 非 design 类型不带画板信息：多出来的字段会让前端对 PDF 也去渲染画板列表。
+	pdfA, pdfV := designArtifact("spec.pdf", TypePDF)
+	if got := DesignCapability(pdfA, pdfV, false); len(got.Boards) != 0 || got.Canvas {
+		t.Fatalf("非 design 不该有画板/画布: %+v", got)
 	}
 }

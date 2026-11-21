@@ -229,24 +229,37 @@ func (s *artifactTools) abs(rel string) string {
 
 // resolveArtifactFile 把 artifact_edit 的 file 参数解析成工作区相对路径。
 //
-// 两种写法都收：工作区相对（"artifacts/report/index.html"）与**产物目录相对**
-// （"index.html"）。后者是模型最自然的写法（它刚看过 source_get 的 path 或 refs 的
-// selector），只支持前者会让它每次都写长前缀、写错一次就浪费一轮。
-func (s *artifactTools) resolveArtifactFile(raw, entryDir string) (string, error) {
+// 三种写法都收：工作区相对（"artifacts/report/index.html"）、**入口目录相对**
+// （"index.html"）与**产物根相对**（design 的 "boards/home.html"）。后两种是模型最
+// 自然的写法（它刚看过 source_get 的 path 或 refs 的 selector），只支持第一种会让它
+// 每次都写长前缀、写错一次就浪费一轮。
+//
+// 入口目录优先、产物根兜底：非 design 时两者相同（零变化）；design 时入口目录是
+// `boards/`，模型写 "home.html" 与 "boards/home.html" 都该落到同一块板上。
+func (s *artifactTools) resolveArtifactFile(raw, entryDir, artifactRoot string) (string, error) {
 	if rel, err := s.rel(raw); err == nil && underArtifacts(rel) {
 		return rel, nil
 	}
-	return s.rel(path.Join(entryDir, strings.TrimSpace(raw)))
+	first, err := s.rel(path.Join(entryDir, strings.TrimSpace(raw)))
+	if err != nil || artifactRoot == "" || artifactRoot == entryDir {
+		return first, err
+	}
+	if _, statErr := os.Stat(s.abs(first)); statErr == nil {
+		return first, nil
+	}
+	second, err2 := s.rel(path.Join(artifactRoot, strings.TrimSpace(raw)))
+	if err2 != nil {
+		return first, nil
+	}
+	if _, statErr := os.Stat(s.abs(second)); statErr == nil {
+		return second, nil
+	}
+	return first, nil
 }
 
 // underArtifacts 是否在产物区（`artifacts/...`）。
 func underArtifacts(rel string) bool {
 	return strings.HasPrefix(rel, artifactDirPrefix+"/")
-}
-
-// inArtifactDir file 是否在某个产物的目录里（含该目录本身）。
-func inArtifactDir(file, entryDir string) bool {
-	return file == entryDir || strings.HasPrefix(file, entryDir+"/")
 }
 
 // fail 失败结果（§6.2：永不抛异常 —— 返回对象，不返回 error）。
@@ -281,135 +294,40 @@ func artifactJSON(v any) string {
 	return string(b)
 }
 
-// artifactNoiseDir 隐藏/临时/噪声目录（Phase 1 闭包跳过，§28.2-1）。
-func artifactNoiseDir(name string) bool {
-	if strings.HasPrefix(name, ".") {
-		return true
-	}
-	switch name {
-	case "node_modules", "__pycache__", "venv", "dist", "build", "target",
-		"vendor", "coverage", ".cache", "tmp", "temp":
-		return true
-	}
-	return false
-}
-
-// artifactNoiseFile 隐藏/临时/噪声文件（编辑器备份、系统垃圾、字节码）。
-func artifactNoiseFile(name string) bool {
-	if strings.HasPrefix(name, ".") {
-		return true
-	}
-	switch name {
-	case "Thumbs.db", "desktop.ini":
-		return true
-	}
-	if strings.HasSuffix(name, "~") {
-		return true
-	}
-	for _, suffix := range []string{".swp", ".swo", ".tmp", ".bak", ".part", ".pyc", ".DS_Store"} {
-		if strings.HasSuffix(name, suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-// collectDirClosure 收集产物目录的 Phase 1 闭包：**只收入口所在目录的常规文件**
-// （§28.2-1 的偏差 #1；跨目录依赖由 W2-1 的 artifacts/resolve.go 补齐）。
+// artifactNoiseDir 隐藏/临时/噪声目录（promote 复制草稿时跳过）。
 //
-// 为什么返回 map[string][]byte 而不是路径列表：Store.Publish 的入参就是内容（版本库要
-// 算哈希、写 blob），先读成列表再让 Store 自己读一遍就是两次 IO，而且两次之间文件可能
-// 被改（快照与源码对不上的老问题）。
+// 判定本身在 artifacts.IsClosureNoiseDir：闭包收集与"复制草稿"必须用同一份规则，
+// 否则会出现"复制进来一个 .bak、发布时又被跳过"的怪异中间态。
+func artifactNoiseDir(name string) bool { return artifacts.IsClosureNoiseDir(name) }
+
+// artifactNoiseFile 隐藏/临时/噪声文件（promote 复制草稿时跳过；闭包侧同源）。
+func artifactNoiseFile(name string) bool { return artifacts.IsClosureNoiseFile(name) }
+
+// collectClosure 收集一次发布的闭包（唯一实现在 artifacts/closure.go）。
 //
-// entry 恒被收入（即使它命中噪声规则）：它是「这个产物是什么」的声明，跳过它等于
-// 让 publish 必然 ENTRY_MISSING。
-func collectDirClosure(root, dirAbs, entryAbs string) (map[string][]byte, int64, string) {
-	ents, err := os.ReadDir(dirAbs)
-	if err != nil {
-		return nil, 0, "read dir: " + err.Error()
-	}
-	files := make(map[string][]byte, len(ents))
-	var total int64
-	for _, e := range ents {
-		if e.IsDir() {
-			continue
-		}
-		abs := filepath.Join(dirAbs, e.Name())
-		isEntry := sameFile(abs, entryAbs)
-		if !isEntry && artifactNoiseFile(e.Name()) {
-			continue
-		}
-		info, ierr := e.Info()
-		if ierr != nil {
-			continue
-		}
-		if !info.Mode().IsRegular() {
-			// 软链接/设备文件不跟进：Phase 1 闭包只认本目录里的常规文件。跟进符号链接等于
-			// 让闭包范围由磁盘上的链接决定（§6.3 步骤 2 的 ENTRY_OUTSIDE 逃逸面）。
-			if !isEntry {
-				continue
-			}
-			if st, serr := os.Stat(abs); serr != nil || !st.Mode().IsRegular() {
-				continue
-			}
-		}
-		if info.Size() > maxArtifactFileBytes {
-			return nil, 0, fmt.Sprintf("%s is larger than the %d-byte limit", e.Name(), maxArtifactFileBytes)
-		}
-		data, rerr := os.ReadFile(abs)
-		if rerr != nil {
-			return nil, 0, "read " + e.Name() + ": " + rerr.Error()
-		}
-		total += int64(len(data))
-		if total > maxArtifactTotalBytes {
-			return nil, 0, fmt.Sprintf("total size exceeds the %d-byte limit", maxArtifactTotalBytes)
-		}
-		// 键必须是「工作区根相对 + posix」：VersionID 以它为输入，绝对路径会让同一个
-		// 文件在不同调用方下算出不同版本哈希（幂等短路立刻失效）。
-		rel, rerr := relPathFrom(root, abs)
-		if rerr != nil {
-			return nil, 0, "normalize " + e.Name() + ": " + rerr.Error()
-		}
-		files[rel] = data
-	}
-	return files, total, ""
-}
-
-// relPathFrom 绝对路径 → 工作区根相对 posix 路径（越界 = 错误）。
-func relPathFrom(root, abs string) (string, error) {
-	r, err := filepath.Rel(root, abs)
-	if err != nil {
-		return "", err
-	}
-	return artifacts.NormalizeRel(filepath.ToSlash(r))
-}
-
-// sameFile 两条绝对路径是否指向同一个文件（闭包里「entry 不受噪声规则约束」的判定）。
-func sameFile(a, b string) bool {
-	if a == b {
-		return true
-	}
-	if b == "" {
-		return false
-	}
-	return filepath.Clean(a) == filepath.Clean(b)
+// 为什么不再在工具里自己读目录：闭包的口径（design 递归产物根、非 design 只收入口
+// 目录、200 文件/50MB/200MB 上限）现在同时被 Agent 工具与 bridge 命令使用。两处各写
+// 一份的话，"工具发布的产物少一个文件"这种差异只会在用户点发布时暴露。
+func (s *artifactTools) collectClosure(entryRel, typ string) (map[string][]byte, artifacts.ClosureInfo, error) {
+	return artifacts.CollectClosure(s.root(), entryRel, typ)
 }
 
 // publishFiles 调版本库发布（三个写工具共用：publish / promote / edit 最后一步都是它）。
 //
 // 返回 (结果 JSON, 是否成功)。失败时结果已是 §6.2 形态的对象。
-func (s *artifactTools) publishFiles(entry string, files map[string][]byte, title, typ string) (string, bool) {
+func (s *artifactTools) publishFiles(entry string, files map[string][]byte, closure artifacts.ClosureInfo, title, typ string) (string, bool) {
 	if s.d.Store == nil {
 		return fail(codeStoreUnavailable, "artifact store is not wired in this host"), false
 	}
-	art, ver, err := s.d.Store.Publish(artifacts.PublishRequest{
+	// PublishCollected 按 type 选写路径：design 先 stamping（补 data-nid），其余快照。
+	art, ver, err := s.d.Store.PublishCollected(artifacts.PublishRequest{
 		WSKey:      s.d.WSKey,
 		Entry:      entry,
 		Type:       typ,
 		Title:      title,
 		Files:      files,
 		DeclaredBy: artifacts.DeclaredByTool,
-	})
+	}, closure.Root)
 	if err != nil {
 		switch {
 		case errors.Is(err, artifacts.ErrEntryMissing):
@@ -430,7 +348,9 @@ func (s *artifactTools) publishFiles(entry string, files map[string][]byte, titl
 		"version_id":  ver.VersionID,
 		"files":       len(ver.Files),
 		"total_bytes": ver.TotalBytes,
-		"closure":     "phase1-dir",
+		// closure 是契约的一部分：调用方据此知道这次收的是入口目录还是整个产物根。
+		"closure": closure.Kind,
+		"kind":    ver.Kind,
 	}), true
 }
 
@@ -447,8 +367,10 @@ func (s *artifactTools) publishBase() tools.BaseTool {
 		Description_: "Publish a file in the artifacts/ folder as an artifact version (snapshot of its directory). " +
 			"entry must be a path inside artifacts/ (e.g. artifacts/report/index.html) that exists on disk. " +
 			"The published file set is, for Phase 1, every regular file in the entry's own directory (hidden/temp/node_modules noise is skipped; cross-directory dependencies are not followed) — the response reports closure:\"phase1-dir\" so callers can tell. " +
+			"For type=design the closure is the whole artifact root (the directory containing boards/), recursively: boards/, boards/assets/ and design.json must land in the same version; the response reports closure:\"design-recursive\". " +
+			"Design versions are stamped (each board element gets a stable data-nid) and the response reports kind:\"stamp\" when new ids were allocated, \"snapshot\" when only existing ids were reused. " +
 			"Publishing identical content again is a no-op and does NOT create a new version (idempotent, so scripts can call it freely). " +
-			"Returns {ok, artifact_id, version, version_id, files, total_bytes}. Failures return {ok:false, code, message} with code ENTRY_MISSING / ENTRY_OUTSIDE / TOO_LARGE.",
+			"Returns {ok, artifact_id, version, version_id, files, total_bytes, closure, kind}. Failures return {ok:false, code, message} with code ENTRY_MISSING / ENTRY_OUTSIDE / TOO_LARGE.",
 		Params_: tools.Obj(map[string]any{
 			"entry": tools.Str("Entry file path, relative to the workspace root and inside artifacts/ (e.g. \"artifacts/report/index.html\"). Absolute paths under the workspace are accepted too."),
 			"title": tools.Str("Optional human title for the artifact card. Omitted on later publishes keeps the existing title."),
@@ -484,14 +406,22 @@ func (t *artifactPublishTool) Call(_ context.Context, _ string, arguments string
 	if typ := strings.TrimSpace(args.Type); typ != "" && !artifacts.ValidType(typ) {
 		return fail(codeInvalidArg, "type "+typ+" is not in the artifact type enum"), nil
 	}
-	files, _, perr := collectDirClosure(t.s.root(), filepath.Dir(entryAbs), entryAbs)
-	if perr != "" {
-		if strings.Contains(perr, "limit") {
-			return fail(codeTooLarge, perr), nil
+	// 没带 type 时沿用**已有产物**的类型再收集闭包：否则一次"没写 type"的重发布会
+	// 把 design 的闭包退回入口目录，其他画板直接从新版本里消失（store 侧同一条兜底）。
+	typ := strings.TrimSpace(args.Type)
+	if typ == "" && t.s.d.Store != nil {
+		if cur, gerr := t.s.d.Store.Get(artifacts.NewArtifactID(t.s.d.WSKey, rel)); gerr == nil {
+			typ = cur.Type
 		}
-		return fail(codePublishFailed, perr), nil
 	}
-	out, _ := t.s.publishFiles(rel, files, args.Title, args.Type)
+	files, closure, cerr := t.s.collectClosure(rel, typ)
+	if cerr != nil {
+		if errors.Is(cerr, artifacts.ErrClosureTooLarge) {
+			return fail(codeTooLarge, cerr.Error()), nil
+		}
+		return fail(codePublishFailed, cerr.Error()), nil
+	}
+	out, _ := t.s.publishFiles(rel, files, closure, args.Title, typ)
 	return out, nil
 }
 
@@ -568,14 +498,23 @@ func (t *artifactPromoteTool) Call(_ context.Context, _ string, arguments string
 	if eerr != nil {
 		return fail(codeEntryMissing, eerr.Error()), nil
 	}
-	files, _, perr := collectDirClosure(t.s.root(), targetAbs, t.s.abs(entryRel))
-	if perr != "" {
-		if strings.Contains(perr, "limit") {
-			return fail(codeTooLarge, perr), nil
-		}
-		return fail(codePublishFailed, perr), nil
+	// promote 没有 type 参数：用草稿目录的结构判定 design。只看 design.json 不够
+	// （模型可能只建了 boards/），两处任一存在就按 design 收递归闭包；否则提升一个
+	// 设计稿会只带走入口目录，boards/ 下的画板全部消失。
+	typ := ""
+	if fi, err := os.Stat(filepath.Join(targetAbs, "design.json")); err == nil && !fi.IsDir() {
+		typ = artifacts.TypeDesign
+	} else if fi, err := os.Stat(filepath.Join(targetAbs, "boards")); err == nil && fi.IsDir() {
+		typ = artifacts.TypeDesign
 	}
-	out, published := t.s.publishFiles(entryRel, files, args.Title, "")
+	files, closure, cerr := t.s.collectClosure(entryRel, typ)
+	if cerr != nil {
+		if errors.Is(cerr, artifacts.ErrClosureTooLarge) {
+			return fail(codeTooLarge, cerr.Error()), nil
+		}
+		return fail(codePublishFailed, cerr.Error()), nil
+	}
+	out, published := t.s.publishFiles(entryRel, files, closure, args.Title, typ)
 	if !published {
 		return out, nil
 	}
@@ -717,7 +656,7 @@ func (s *artifactTools) editBase() tools.BaseTool {
 				"items": tools.Map{
 					"type": "object",
 					"properties": map[string]any{
-						"file":    tools.Str("File to edit: workspace-relative (\"artifacts/report/index.html\") or relative to the artifact directory (\"index.html\")."),
+						"file":    tools.Str("File to edit: workspace-relative (\"artifacts/report/index.html\"), relative to the entry directory (\"index.html\"), or relative to the artifact root (\"boards/home.html\" for design artifacts)."),
 						"old_str": tools.Str("Exact text to replace; must appear exactly once in the file."),
 						"new_str": tools.Str("Replacement text (may be empty to delete old_str)."),
 					},
@@ -782,15 +721,19 @@ func (t *artifactEditTool) Call(_ context.Context, _ string, arguments string) (
 		// 内容未变（例如刚被重新 publish 成新版本号）→ 放行。
 	}
 	entryDir := path.Dir(art.Entry)
+	// 编辑范围 = 产物根（与闭包/改稿命令同一个 ArtifactRootFor）：design 的根是
+	// boards/ 的父目录，入口可能是产物根的 index.html —— 用入口目录当范围会让
+	// "模型能改封面、不能改画板"，而用户在面板里恰恰只能改画板。
+	editRoot := artifacts.ArtifactRootFor(art.Entry, art.Type)
 	pending := map[string][]byte{}
 	var order []string
 	for i, op := range args.Edits {
-		fileRel, rerr := t.s.resolveArtifactFile(op.File, entryDir)
+		fileRel, rerr := t.s.resolveArtifactFile(op.File, entryDir, editRoot)
 		if rerr != nil || !underArtifacts(fileRel) {
 			return fail(codeEntryOutside, fmt.Sprintf("edits[%d].file must be inside artifacts/", i)), nil
 		}
-		if !inArtifactDir(fileRel, entryDir) {
-			return fail(codeEntryOutside, fmt.Sprintf("edits[%d].file %s is outside the artifact directory %s", i, fileRel, entryDir)), nil
+		if !artifacts.RelUnderRoot(fileRel, editRoot) {
+			return fail(codeEntryOutside, fmt.Sprintf("edits[%d].file %s is outside the artifact root %s", i, fileRel, editRoot)), nil
 		}
 		if strings.TrimSpace(op.OldStr) == "" {
 			return fail(codeInvalidArg, fmt.Sprintf("edits[%d].old_str is empty", i)), nil
@@ -828,15 +771,14 @@ func (t *artifactEditTool) Call(_ context.Context, _ string, arguments string) (
 			return fail(codePublishFailed, "write "+fileRel+": "+werr.Error()), nil
 		}
 	}
-	entryAbs := t.s.abs(art.Entry)
-	files, _, perr := collectDirClosure(t.s.root(), filepath.Dir(entryAbs), entryAbs)
-	if perr != "" {
-		if strings.Contains(perr, "limit") {
-			return fail(codeTooLarge, perr), nil
+	files, closure, cerr := t.s.collectClosure(art.Entry, art.Type)
+	if cerr != nil {
+		if errors.Is(cerr, artifacts.ErrClosureTooLarge) {
+			return fail(codeTooLarge, cerr.Error()), nil
 		}
-		return fail(codePublishFailed, perr), nil
+		return fail(codePublishFailed, cerr.Error()), nil
 	}
-	out, published := t.s.publishFiles(art.Entry, files, "", art.Type)
+	out, published := t.s.publishFiles(art.Entry, files, closure, "", art.Type)
 	if !published {
 		return out, nil
 	}
@@ -1196,7 +1138,7 @@ func (t *sourceFindTool) Call(_ context.Context, _ string, arguments string) (st
 		if !utf8.Valid(data) {
 			return nil // 二进制不参与文本搜索
 		}
-		rel, rerr := relPathFrom(t.s.root(), p)
+		rel, rerr := artifacts.RelFromRoot(t.s.root(), p)
 		if rerr != nil {
 			return nil
 		}

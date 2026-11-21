@@ -51,21 +51,31 @@ func NewArtifactID(wsKey, entry string) ArtifactID {
 // CoverVersion < Latest 是正常状态（管理页显示"封面待更新"），而不是把封面删掉重来
 // ——用户看到的是"内容变了但封面还是旧的"，比空封面诚实。
 type Artifact struct {
-	ID           ArtifactID  `json:"id"`
-	WSKey        string      `json:"ws_key"`
-	Title        string      `json:"title"`
-	Entry        string      `json:"entry"`
-	Type         string      `json:"type"`
-	Latest       int         `json:"latest"`
-	DeclaredBy   string      `json:"declared_by"`
-	FileCount    int         `json:"file_count"`
-	TotalBytes   int64       `json:"total_bytes"`
-	CoverVersion int         `json:"cover_version,omitempty"`
-	CoverHash    string      `json:"cover_hash,omitempty"`
-	EntryMissing bool        `json:"entry_missing,omitempty"`
-	Provenance   *Provenance `json:"provenance,omitempty"`
-	CreatedAt    time.Time   `json:"created_at"`
-	UpdatedAt    time.Time   `json:"updated_at"`
+	ID           ArtifactID `json:"id"`
+	WSKey        string     `json:"ws_key"`
+	Title        string     `json:"title"`
+	Entry        string     `json:"entry"`
+	Type         string     `json:"type"`
+	Latest       int        `json:"latest"`
+	DeclaredBy   string     `json:"declared_by"`
+	FileCount    int        `json:"file_count"`
+	TotalBytes   int64      `json:"total_bytes"`
+	CoverVersion int        `json:"cover_version,omitempty"`
+	CoverHash    string     `json:"cover_hash,omitempty"`
+	EntryMissing bool       `json:"entry_missing,omitempty"`
+	// SourceVersionID 是 Latest 版本的**源码**哈希（stamp 之前）。Design 的幂等判据
+	// 用它而不是 VersionID：stamp 会改字节，拿"戳过的字节"比"磁盘源码"永远不相等，
+	// 于是每次存盘都会凭空多出版本（§17.5 幂等）。非 Design 类型两者恒相等。
+	SourceVersionID string `json:"source_version_id,omitempty"`
+	// Boards 是 Latest 版本里的画板（只有 Design 有；按 Order/ID 排序）。
+	//
+	// 为什么不从 manifest 现算：管理页/抽屉要"这个产物有几块板"时，manifest 的
+	// Files 只是一堆路径，前端不该为了一个列表去理解 `boards/<id>.html` 这个约定。
+	// 它是**派生缓存**，唯一事实仍是版本文件集合（每次发布重算）。
+	Boards     []Board     `json:"boards,omitempty"`
+	Provenance *Provenance `json:"provenance,omitempty"`
+	CreatedAt  time.Time   `json:"created_at"`
+	UpdatedAt  time.Time   `json:"updated_at"`
 }
 
 // Provenance 生成来源（§5.2）：脚本产物不是"Agent 手写"的，要能"重新生成"。
@@ -86,7 +96,16 @@ type ArtifactVersion struct {
 	Files      map[string]string `json:"files"`
 	TotalBytes int64             `json:"total_bytes"`
 	Kind       string            `json:"kind"`
-	CreatedAt  time.Time         `json:"created_at"`
+	// SourceVersionID 是 stamp **之前**那份源码的版本哈希（D3-A §2/§3）。
+	//
+	// 为什么版本里要存两份哈希：VersionID 描述"这一版的字节"（可能带 data-nid），
+	// 幂等却必须比"源码有没有变"（SourceVersionID）。只存 VersionID 的话，设计稿
+	// 第一次 stamp 之后每次 publish 都会得到"与 Latest 不同"的结论 —— 版本爆炸。
+	// 老 manifest 没有这个字段（空串），幂等退回比 VersionID（与 Slice 0 之前一致）。
+	SourceVersionID string `json:"source_version_id,omitempty"`
+	// Stamp 是这一版的 stamping 计数（Kind=stamp 时必有；snapshot 上 Allocated 恒 0）。
+	Stamp     *StampInfo `json:"stamp,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 // 版本 Kind：snapshot = 整份快照；stamp = Design type 的增量戳。
@@ -231,10 +250,12 @@ func (a Artifact) Validate() error {
 
 // Validate 校验版本记录自洽：版本号、版本哈希、入口与文件集合必须互相对得上。
 //
-// 三条都要查，因为它们各自能单独坏掉：
+// 四条都要查，因为它们各自能单独坏掉：
 //   - Latest 版本号在路径里（v<N>/manifest.json），与内容不符 = 目录名与记录打架；
 //   - VersionID 必须等于 Files 的哈希，否则幂等短路会认错版本；
-//   - Entry 必须在 Files 里，否则「打开产物」指向一个快照里不存在的文件。
+//   - Entry 必须在 Files 里，否则「打开产物」指向一个快照里不存在的文件；
+//   - Kind 与 Stamp 必须自洽（stamp ⟺ 本次分配过 nid），否则保留策略按错误的分账
+//     回收版本（§17.5「stamp 单独计数」）。
 func (v ArtifactVersion) Validate() error {
 	if v.ArtifactID == "" {
 		return errors.New("version artifact_id is empty")
@@ -263,6 +284,21 @@ func (v ArtifactVersion) Validate() error {
 	}
 	if v.Kind != "" && v.Kind != KindSnapshot && v.Kind != KindStamp {
 		return fmt.Errorf("version kind %q is not snapshot|stamp", v.Kind)
+	}
+	// SourceVersionID 与 VersionID 同一口径（64 hex）：它是幂等判据，坏值会让
+	// "内容没变"被当成"变了"（版本爆炸）或反之（静默丢改动）。
+	if v.SourceVersionID != "" && len(v.SourceVersionID) != 64 {
+		return fmt.Errorf("version source_version_id %q is not a 64-hex hash", v.SourceVersionID)
+	}
+	// Kind 与 Stamp 必须自洽（§2）：stamp 版本 = 这一次真的分配了新 nid；
+	// 一个 nid 都没分配（全部按指纹复用/源码自带）就不是 stamp，只是 snapshot。
+	// 反过来，Kind=stamp 却没有 Stamp 计数说明记录被写坏了 —— 保留策略要按它分账，
+	// 读到一个"看起来是 stamp、其实不知道"的版本会让配额算错。
+	switch {
+	case v.Kind == KindStamp && (v.Stamp == nil || v.Stamp.Allocated <= 0):
+		return errors.New("version kind=stamp requires stamp.allocated > 0")
+	case v.Kind == KindSnapshot && v.Stamp != nil && v.Stamp.Allocated > 0:
+		return errors.New("version kind=snapshot must not allocate nids (kind should be stamp)")
 	}
 	return nil
 }

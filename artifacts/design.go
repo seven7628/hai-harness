@@ -6,7 +6,9 @@ package artifacts
 // UI（按钮亮不亮、置灰时说什么）、工具（能不能 artifact_edit）、测试都调这里的
 // 唯一实现，不允许第二处再写一遍 `if type == "html"`：
 //
-//	HTML / SVG 壳：full + partial → reference；其余类型 → none
+//	HTML / SVG 壳：full + partial → reference
+//	Design：画板入口 full(DESIGN_OK)，其它入口/partial → reference(DESIGN_PARTIAL)
+//	其余类型 → none
 //
 // 三条容易写错的地方（改之前先读）：
 //  1. **不要用 Artifact.Type 单独判**。InferType 对未知扩展名默认返回 TypeHTML
@@ -54,8 +56,14 @@ const (
 	ReasonImageDocument      DesignReason = "IMAGE_DOCUMENT"
 	ReasonReactNoBuild       DesignReason = "REACT_NO_BUILD"
 	ReasonNotAPage           DesignReason = "NOT_A_PAGE"
-	ReasonCanvasDeferred     DesignReason = "DESIGN_CANVAS_DEFERRED"
+	ReasonDesignOK           DesignReason = "DESIGN_OK"
+	ReasonDesignPartial      DesignReason = "DESIGN_PARTIAL"
 	ReasonSlidesDeferred     DesignReason = "SLIDES_DEFERRED"
+	// ReasonCanvasDeferred 画布（多板同屏/平移缩放）尚未实现。D3-A Slice 1 起
+	// DesignCapability **不再返回它**：Design 的能力现在由"入口是不是画板"决定
+	// （DESIGN_OK / DESIGN_PARTIAL），画布本身由 DesignInfo.Canvas=false 表达。
+	// 常量保留：旧前端 i18n 表按字面量查文案，删掉会让老版本 UI 显示原始 key。
+	ReasonCanvasDeferred DesignReason = "DESIGN_CANVAS_DEFERRED"
 )
 
 // DesignInfo 是 `artifact_cmd_preview` 返回的 `design` 对象（§3.3 的 JSON 形状）。
@@ -67,6 +75,13 @@ type DesignInfo struct {
 	Type        string       `json:"type"`
 	Partial     bool         `json:"partial"`
 	MaxElements int          `json:"max_elements"`
+	// Canvas 画布（多板同屏 + 平移缩放）是否可用。D3-A Slice 1 恒为 false：
+	// 能力只回答"这一版能不能进单文档编辑"，画布是 Slice 3+ 的查看器。
+	Canvas bool `json:"canvas"`
+	// Board 当前入口对应的 boardId（入口不是画板时为空）。
+	Board string `json:"board,omitempty"`
+	// Boards 这一版里的画板（按 Order/ID 排序；非 design 类型为空）。
+	Boards []Board `json:"boards,omitempty"`
 }
 
 // IsHTMLDocument 只看入口扩展名，不看 Artifact.Type（理由见文件头第 1 条）。
@@ -98,16 +113,40 @@ func isImageDocument(entry string) bool {
 // 不支持"，不是"页面不对"）→ 再看入口扩展名（.css/.png 也可能是 html type）→
 // 最后看 partial。
 func DesignCapability(a Artifact, v ArtifactVersion, partial bool) DesignInfo {
+	return DesignCapabilityFor(a, v, v.Entry, partial)
+}
+
+// DesignCapabilityFor 同 DesignCapability，但入口用**这次真正打开的文件**。
+//
+// 为什么需要它：预览可以按 `entry` 参数打开同一版里的另一块画板（`boards/pricing.html`），
+// 而 manifest 的 Entry 只有"声明入口"一个。拿 v.Entry 判能力的话，用户点开第二块板会
+// 得到 reference（"入口不是画板"），而屏幕上明明是一块可编辑的画板。
+// entry 为空时退回 v.Entry。
+func DesignCapabilityFor(a Artifact, v ArtifactVersion, entry string, partial bool) DesignInfo {
+	if strings.TrimSpace(entry) == "" {
+		entry = v.Entry
+	}
 	info := DesignInfo{
-		Entry:       v.Entry,
+		Entry:       entry,
 		Type:        a.Type,
 		Partial:     partial,
 		MaxElements: SelectionMaxPerSend,
 	}
-	// Type 层先判：design/slides 是"未实现"，不是"页面类型不对"。
+	// Type 层先判：slides/react/markdown/pdf 是"类型本身不支持"，不是"页面不对"。
 	switch a.Type {
 	case TypeDesign:
-		info.Mode, info.Reason = DesignNone, ReasonCanvasDeferred
+		// D3-A Slice 1：画板文件本身就是一份可定位的页面（boards/<id>.html），
+		// 与 HTML 走同一条 Inspector 链路 —— 选中、引用、artifact_cmd_design_apply
+		// 都成立。入口不是画板（产物根的 index.html、boards/assets/*.css）时只有
+		// reference：能看能引用，但没有"这一版里这块板"的身份。
+		info.Canvas = false
+		info.Boards = BoardsFromFiles(v.Files)
+		info.Board, _ = BoardIDFor(entry)
+		if info.Board == "" || partial {
+			info.Mode, info.Reason = DesignReference, ReasonDesignPartial
+			return info
+		}
+		info.Mode, info.Reason, info.Editable = DesignFull, ReasonDesignOK, true
 		return info
 	case TypeSlides:
 		info.Mode, info.Reason = DesignNone, ReasonSlidesDeferred

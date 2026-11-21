@@ -111,12 +111,31 @@ func (m *manager) artifactCmdDesignApply(c command) {
 	}
 	// partial（>2MB / frameset）页面没有 data-src，源码定位不成立 —— 与 UI 的能力判定
 	// 用同一个函数，避免"按钮说不可编辑、命令却能改"。
+	//
+	// design 的门槛与页面型产物不同：它的入口可能只是封面页（产物根的 index.html），
+	// 真正可编辑的单元是 boards/ 里的画板。拿封面页的能力判整块板子，会让"从 index.html
+	// 发布的设计稿"每一块板都改不了（DESIGN_PARTIAL）—— 只要这一版有画板就放行，
+	// 具体改哪一块由 ops 的 data_src/selector 定位。
 	if entryBytes, rerr := st.ReadVersionFile(id, base, man.Entry); rerr == nil {
-		if info := artifacts.DesignCapability(art, man, artifacts.InjectionPartial(entryBytes)); info.Mode != artifacts.DesignFull {
+		info := artifacts.DesignCapability(art, man, artifacts.InjectionPartial(entryBytes))
+		allowed := info.Mode == artifacts.DesignFull
+		if art.Type == artifacts.TypeDesign {
+			allowed = len(info.Boards) > 0
+			if !allowed {
+				info.Reason = artifacts.ReasonDesignPartial
+			}
+		}
+		if !allowed {
 			m.respCode(c, false, "这个产物不支持直接改稿（"+string(info.Reason)+"）", codeArtifactUnsupported, nil)
 			return
 		}
 	}
+
+	// 改稿范围 = 产物根（design 是 boards/ 的父目录）。D3-A Slice 1 之前这里是
+	// "入口同目录"：画板在 boards/ 下、入口在产物根，于是**每一块画板都改不了**。
+	// 用闭包同一个根（ArtifactRootFor）而不是自己再拼一遍路径，避免"能改但发布时
+	// 被闭包丢掉"这种半截语义。
+	artifactRoot := artifacts.ArtifactRootFor(man.Entry, art.Type)
 
 	// ① 按文件分组（一次面板交互通常只碰一个文件；多页产物可能碰多个）。
 	order := make([]string, 0, 2)
@@ -154,17 +173,31 @@ func (m *manager) artifactCmdDesignApply(c command) {
 			m.respCode(c, false, "只能直接改页面文件（html/xhtml/svg）: "+rel, codeArtifactUnsupported, nil)
 			return
 		}
-		// 当前发布闭包仍是「入口目录、非递归」（D2-A 沿用既有 artifact_cmd_publish 口径）。
-		// 编辑闭包之外的文件会在发布时被静默丢掉 —— 宁可在写盘前拒绝，也不能让一次
-		// 属性面板改稿把多页产物的子页面从新版本里删掉。D3-A 的递归 Closure 落地后放开。
-		if path.Dir(rel) != path.Dir(man.Entry) {
-			m.respCode(c, false, "改稿暂只支持入口同目录文件（递归闭包在 D3-A）: "+rel, codeArtifactUnsupported, nil)
+		// 闭包之外的文件在发布时会被静默丢掉 —— 宁可在写盘前拒绝，也不能让一次属性
+		// 面板改稿把产物里别的文件从新版本里删掉。
+		if !artifacts.RelUnderRoot(rel, artifactRoot) {
+			m.respCode(c, false, "改稿只能落在产物根（"+artifactRoot+"）之内: "+rel, codeArtifactUnsupported, nil)
 			return
 		}
 		blob, berr := st.ReadVersionFile(id, base, rel)
 		if berr != nil {
 			artifactRespErr(c, m, berr)
 			return
+		}
+		// stamp 版本：blob 带 data-nid、磁盘源码不带（stamp 只改入库字节）。
+		//
+		// 基线比对用**去 stamp 后的源码**；但 ApplyDesignOps 必须跑在 **blob** 上：
+		// data_src 的 line:col 是预览页（也就是 stamped blob）里的坐标，先去掉
+		// data-nid 会让同一行后面元素的列号整体前移，改稿会落到相邻元素上。
+		// 改完再把输出去 stamp 写回磁盘，源码仍然保持"没有 data-nid"的形态。
+		stamped := man.Kind == artifacts.KindStamp || man.Stamp != nil
+		source := blob
+		applyBase := blob
+		if stamped {
+			source = artifacts.StripStampedBytes(blob)
+			applyBase = blob
+		} else {
+			applyBase = source
 		}
 		abs, jerr := artifactJoinWorkspace(ws, rel)
 		if jerr != nil {
@@ -177,18 +210,27 @@ func (m *manager) artifactCmdDesignApply(c command) {
 			m.respCode(c, false, "源码文件不存在: "+rel, codeArtifactEntryMissing, nil)
 			return
 		}
-		if !bytes.Equal(disk, blob) {
+		// 源码里如果本来就有合法 data-nid（stamp 会 adopt 而不是新加），两边都
+		// 归一化后再比，避免把"源码自带的 id"误判成磁盘被改。
+		diskBase := disk
+		if stamped {
+			diskBase = artifacts.StripStampedBytes(disk)
+		}
+		if !bytes.Equal(diskBase, source) {
 			// 纪律 2：磁盘已经不是用户看到的那一版。写回去会吃掉别人的改动。
 			m.respCode(c, false, "源码已被改动（磁盘与 v"+fmt.Sprint(base)+" 不一致），请刷新后重试",
 				codeArtifactVersionConflict, map[string]any{"current_version": art.Latest})
 			return
 		}
-		out, res, aerr := artifacts.ApplyDesignOps(blob, rel, grouped[rel])
+		out, res, aerr := artifacts.ApplyDesignOps(applyBase, rel, grouped[rel])
 		if aerr != nil {
 			m.respCode(c, false, designErrMessage(aerr, rel), artifactDesignOpCode(aerr), nil)
 			return
 		}
-		edits = append(edits, fileEdit{rel: rel, abs: abs, old: blob, new: out, applied: res.Applied, inverse: res.Inverse})
+		if stamped {
+			out = artifacts.StripStampedBytes(out)
+		}
+		edits = append(edits, fileEdit{rel: rel, abs: abs, old: disk, new: out, applied: res.Applied, inverse: res.Inverse})
 		allApplied = append(allApplied, res.Applied...)
 		allInverse = append(allInverse, res.Inverse...)
 	}
@@ -235,21 +277,25 @@ func (m *manager) artifactCmdDesignApply(c command) {
 		}
 	}
 
-	// ④ 发布新版本（唯一写序，§5.7）：闭包与 artifact_cmd_publish 同一口径
-	// （入口所在目录的常规文件）。
-	files, ferr := artifactCollectClosure(ws, man.Entry)
-	if ferr != nil {
+	// ④ 发布新版本（唯一写序，§5.7）：闭包与 artifact_cmd_publish 同一实现
+	// （design 递归产物根，其余入口目录）。Design 走 PublishStamped 补 data-nid。
+	files, closure, cerr := artifacts.CollectClosure(ws, man.Entry, art.Type)
+	if cerr != nil {
 		rollback()
-		m.respCode(c, false, "收集发布文件失败: "+ferr.Error(), codeArtifactBadRequest, nil)
+		if errors.Is(cerr, artifacts.ErrClosureTooLarge) {
+			m.respCode(c, false, "产物超出上限: "+cerr.Error(), codeArtifactTooLarge, nil)
+			return
+		}
+		m.respCode(c, false, "收集发布文件失败: "+cerr.Error(), codeArtifactBadRequest, nil)
 		return
 	}
-	pubArt, ver, perr := st.Publish(artifacts.PublishRequest{
+	pubArt, ver, perr := st.PublishCollected(artifacts.PublishRequest{
 		WSKey:      wsKey,
 		Entry:      man.Entry,
 		Type:       art.Type,
 		Files:      files,
 		DeclaredBy: artifacts.DeclaredByUser,
-	})
+	}, closure.Root)
 	if perr != nil {
 		rollback()
 		artifactRespErr(c, m, perr)
@@ -342,51 +388,6 @@ func designErrMessage(err error, rel string) string {
 		return "这个值不能直接写入（只支持字号/颜色/背景色/外边距/内边距的合法 CSS 值）"
 	}
 	return err.Error()
-}
-
-// artifactCollectClosure 收集入口目录的常规文件（与 artifact_cmd_publish 同一口径：
-// 隐藏文件/临时文件不是产物的一部分）。
-func artifactCollectClosure(ws, entryRel string) (map[string][]byte, error) {
-	abs, err := artifactJoinWorkspace(ws, entryRel)
-	if err != nil {
-		return nil, err
-	}
-	entries, err := os.ReadDir(filepath.Dir(abs))
-	if err != nil {
-		return nil, err
-	}
-	files := make(map[string][]byte, len(entries))
-	var total int64
-	for _, e := range entries {
-		if !e.Type().IsRegular() || strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		rel := path.Join(path.Dir(entryRel), e.Name())
-		p, jerr := artifactJoinWorkspace(ws, rel)
-		if jerr != nil {
-			return nil, jerr
-		}
-		info, ierr := e.Info()
-		if ierr != nil {
-			return nil, ierr
-		}
-		if info.Size() > artifactMaxFileBytes {
-			return nil, fmt.Errorf("文件过大（>50MB）: %s", rel)
-		}
-		total += info.Size()
-		if total > artifactMaxTotalBytes {
-			return nil, errors.New("产物总体积超过 200MB")
-		}
-		data, rerr := os.ReadFile(p)
-		if rerr != nil {
-			return nil, rerr
-		}
-		files[rel] = data
-	}
-	if len(files) == 0 {
-		return nil, errors.New("入口所在目录没有可发布的文件")
-	}
-	return files, nil
 }
 
 // artifactWriteFileAtomic tmp + rename：绝不留下写一半的源码文件（与 artifact_edit

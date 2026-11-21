@@ -245,6 +245,15 @@ func isBoardFile(p, root string) bool {
 			return false // 相对根/绝对路径混着传：判不了，如实说"不是"
 		}
 		rel = filepath.ToSlash(r)
+	} else if root != "" && !filepath.IsAbs(root) {
+		// 相对键 + 相对根：调用方（版本库）给的是**工作区相对**路径，根是它前面那一段
+		// （`artifacts/demo/boards/home.html` + `artifacts/demo`）。Slice 0 的调用方给的是
+		// "产物内相对"路径 + 绝对根，走不到这里 —— 两种坐标系都要认，否则 store 侧
+		// 一块画板都戳不到（isBoardFile 恒 false，stamp 静默变成空操作）。
+		r := filepath.ToSlash(filepath.Clean(root))
+		if r != "." && r != "" && strings.HasPrefix(rel, r+"/") {
+			rel = rel[len(r)+1:]
+		}
 	}
 	rel = path.Clean(rel) // `./boards/x.html` → `boards/x.html`
 	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {

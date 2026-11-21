@@ -63,6 +63,10 @@ const (
 	// defaultRetainedVersions 保留最近 10 版（§6.7 VERSION_GONE 的口径就是按这 10 版
 	// 判"已回收"）+ 被引用版本。
 	defaultRetainedVersions = 10
+	// defaultRetainedStamps stamp 版本单独计数（§17.5 保留表）：3 个。stamp 是"补 id"
+	// 的机械版本，和用户真正改稿产生的 snapshot 抢同一个 10 版名额，等于让设计稿的
+	// 历史凭空少掉三分之一。
+	defaultRetainedStamps = 3
 	// journalFlushEvery fsync 批量窗口：每 200ms 或 64 条一次（§5.7）。逐条 fsync 在
 	// 机械盘/网络盘上会把 publish 拖到 10ms 级。
 	journalFlushEvery = 200 * time.Millisecond
@@ -122,6 +126,19 @@ func WithRetainedVersions(n int) Option {
 	}
 }
 
+// WithRetainedStamps 改 stamp 版本单独保留的数量（§17.5：默认 3）。
+//
+// 单独一个选项而不是复用 WithRetainedVersions：两种版本的回收口径是**两条产品
+// 决策**（"用户看得到最近十次改稿"与"补 id 的机械版本留三份够回看"），合成一个数
+// 就会在某一侧调参时把另一侧一起改掉。
+func WithRetainedStamps(n int) Option {
+	return func(s *Store) {
+		if n >= 0 {
+			s.retainStamps = n
+		}
+	}
+}
+
 // WithGCInterval 改后台 GC 间隔。WithGCInterval(0) 关闭后台 GC（只保留 Close 时的收尾），
 // 让"GC 不参与"的读写用例不被后台删除干扰。
 func WithGCInterval(d time.Duration) Option {
@@ -148,6 +165,7 @@ type Store struct {
 	logf         func(format string, args ...any)
 	compactLines int
 	retain       int
+	retainStamps int
 	gcEvery      time.Duration
 
 	mu     sync.RWMutex
@@ -219,6 +237,7 @@ func Open(root string, opts ...Option) (*Store, error) {
 		logf:         func(string, ...any) {},
 		compactLines: defaultCompactLines,
 		retain:       defaultRetainedVersions,
+		retainStamps: defaultRetainedStamps,
 		gcEvery:      defaultGCInterval,
 		byID:         map[ArtifactID]*Artifact{},
 		byWS:         map[string]map[ArtifactID]struct{}{},
@@ -473,7 +492,46 @@ func (s *Store) VerifyShots(id ArtifactID, version int) []string {
 //
 // 幂等短路：版本哈希与 Latest 相同就直接返回现有版本，**不新建目录、不写 journal**
 // ——"又 publish 了一次没改任何东西"不该在历史里留下一个空版本。
+//
+// 这是**非 Design** 的入口（快照版本）。Design 的 stamping 走 PublishStamped，
+// 两者共用 publishWith 的同一份写序：多一条写路径就是多一处"顺序写错了"的机会。
 func (s *Store) Publish(req PublishRequest) (Artifact, ArtifactVersion, error) {
+	return s.publishWith(req, nil)
+}
+
+// publishCtx 一次发布在**版本号确定之后**的事实（stamping 的 First/Last 要它）。
+type publishCtx struct {
+	ID      ArtifactID
+	Version int // 本次要写的版本号
+	Latest  int // 上一版的版本号（0 = 首次发布）
+}
+
+// publishPre 一次发布的可选前置/后置钩子（目前只有 Design stamping 用；nil = 老行为）。
+//
+// 三个钩子对应 §3 的写序，缺一不可：
+//
+//	Transform（版本号确定后、任何 blob 之前）：stamping + **注册表预留**
+//	Sidecar  （manifest 之后、meta 之前）：v<N>/nidmap.json
+//	Commit   （journal/L1 之后）：墓碑落盘
+//
+// 为什么墓碑必须最后写：墓碑是"这些 id 死了"的不可逆宣告。发布在写 blob/manifest
+// 途中失败时版本根本不存在，此时把 id 判死就是**凭空销毁**一份身份 —— 下一次成功
+// 的发布只能给同一批元素发新 id，用户手里的引用全部失效。
+type publishPre struct {
+	Transform func(pc publishCtx, files map[string][]byte) (map[string][]byte, *StampInfo, error)
+	Sidecar   func(pc publishCtx, ver ArtifactVersion, files map[string][]byte) error
+	Commit    func(pc publishCtx, ver ArtifactVersion) error
+}
+
+// kindForStamp Kind 的判据（§2）：分配过新 nid 才是 stamp，纯复用/源码自带是 snapshot。
+func kindForStamp(info *StampInfo) string {
+	if info != nil && info.Allocated > 0 {
+		return KindStamp
+	}
+	return KindSnapshot
+}
+
+func (s *Store) publishWith(req PublishRequest, pre *publishPre) (Artifact, ArtifactVersion, error) {
 	if s.isClosed() {
 		return Artifact{}, ArtifactVersion{}, ErrStoreClosed
 	}
@@ -504,13 +562,8 @@ func (s *Store) Publish(req PublishRequest) (Artifact, ArtifactVersion, error) {
 	if _, ok := hashes[entry]; !ok {
 		return Artifact{}, ArtifactVersion{}, fmt.Errorf("%w: %s is not in the published file set", ErrEntryMissing, entry)
 	}
-	typ := strings.TrimSpace(req.Type)
-	if typ == "" {
-		typ = InferType(entry)
-	}
-	if !ValidType(typ) {
-		return Artifact{}, ArtifactVersion{}, fmt.Errorf("artifacts: type %q is not in the §6.8 enum", typ)
-	}
+	// 源码版本哈希在 stamp **之前**算：它是幂等判据（stamp 会改字节，VersionID 比不了）。
+	sourceVID := VersionID(hashes)
 	declaredBy := strings.TrimSpace(req.DeclaredBy)
 	if declaredBy == "" {
 		declaredBy = DeclaredByTool
@@ -527,10 +580,33 @@ func (s *Store) Publish(req PublishRequest) (Artifact, ArtifactVersion, error) {
 		prev = &a
 	}
 
-	vid := VersionID(hashes)
+	// 类型解析：显式给了就用它；没给时**沿用已有产物的类型**，最后才按入口扩展名推断。
+	// 为什么不能直接推断：重发布一个 design 产物（调用方没带 type）会把类型降成 html，
+	// 于是闭包从"递归产物根"退回"入口目录"—— 一次重发布丢掉其他画板，用户只看到
+	// "别的页面 404 了"。类型是产物的属性，不该因为"这次没说"而改变。
+	typ := strings.TrimSpace(req.Type)
+	if typ == "" && prev != nil {
+		typ = prev.Type
+	}
+	if typ == "" {
+		typ = InferType(entry)
+	}
+	if !ValidType(typ) {
+		return Artifact{}, ArtifactVersion{}, fmt.Errorf("artifacts: type %q is not in the §6.8 enum", typ)
+	}
+
 	if prev != nil && prev.Latest > 0 {
-		if mv, err := s.readManifest(id, prev.Latest); err == nil && mv.VersionID == vid {
-			return *prev, mv, nil // 幂等短路：内容一字不差
+		if mv, err := s.readManifest(id, prev.Latest); err == nil {
+			// Design 比源码哈希（stamp 会改字节）；其余类型比版本哈希 —— 与 Slice 0
+			// 之前逐字一致。老 manifest 没有 SourceVersionID 时不走这条短路：它多半
+			// 是 stamp 之前的快照，值得补一次 stamp（升级路径只走一次）。
+			same := mv.VersionID == sourceVID
+			if pre != nil {
+				same = mv.SourceVersionID != "" && mv.SourceVersionID == sourceVID
+			}
+			if same {
+				return *prev, mv, nil // 幂等短路：内容一字不差
+			}
 		}
 	}
 
@@ -567,6 +643,41 @@ func (s *Store) Publish(req PublishRequest) (Artifact, ArtifactVersion, error) {
 	if prev != nil {
 		art.Latest = prev.Latest + 1
 	}
+	pc := publishCtx{ID: id, Version: art.Latest}
+	if prev != nil {
+		pc.Latest = prev.Latest
+	}
+
+	// ① Design stamping（只有 pre 非 nil 时）：字节变换 + 注册表预留。
+	//
+	// 位置是硬约束（§3）：注册表必须在**任何 blob 之前**落盘 —— 否则"blob 已写、
+	// 注册表还没记"的中间态里，下一次 publish 会给同一批元素发第二组 id。
+	var stamp *StampInfo
+	if pre != nil && pre.Transform != nil {
+		out, info, terr := pre.Transform(pc, req.Files)
+		if terr != nil {
+			return Artifact{}, ArtifactVersion{}, terr
+		}
+		stamp = info
+		// stamped 字节 ≠ 源码字节：重新算哈希/内容（entry 必须还在，否则宁可失败）。
+		hashes = make(map[string]string, len(out))
+		contents = make(map[string][]byte, len(out))
+		total = 0
+		for p, c := range out {
+			rel, rerr := NormalizeRel(p)
+			if rerr != nil {
+				return Artifact{}, ArtifactVersion{}, rerr
+			}
+			h := hashBytes(c)
+			hashes[rel] = h
+			contents[h] = c
+			total += int64(len(c))
+		}
+		if _, ok := hashes[entry]; !ok {
+			return Artifact{}, ArtifactVersion{}, fmt.Errorf("%w: %s is not in the published file set", ErrEntryMissing, entry)
+		}
+	}
+
 	// 标题只在"没给"且"还没有"时用默认名：rename 过的标题必须活过后续 publish，
 	// 否则用户每次重新发布都要再改一次名字。
 	if t := strings.TrimSpace(req.Title); t != "" {
@@ -577,36 +688,56 @@ func (s *Store) Publish(req PublishRequest) (Artifact, ArtifactVersion, error) {
 	art.FileCount = len(hashes)
 	art.TotalBytes = total
 	art.EntryMissing = false
+	art.SourceVersionID = sourceVID
+	// 画板列表是**派生缓存**（唯一事实是版本文件集合）：类型换了就清掉，否则一个
+	// 从 design 改成 html 的产物会一直挂着一份过期的画板清单。
+	art.Boards = nil
+	if typ == TypeDesign {
+		art.Boards = BoardsFromFiles(hashes)
+	}
 	art.UpdatedAt = now
 	if err := art.Validate(); err != nil {
 		return Artifact{}, ArtifactVersion{}, err
 	}
 
-	// ① blob：同 hash 跳过（内容寻址 = 天然去重，"没改的文件不产生新字节"）。
+	// ② blob：同 hash 跳过（内容寻址 = 天然去重，"没改的文件不产生新字节"）。
 	for h, c := range contents {
 		if err := s.writeBlob(h, c); err != nil {
 			return Artifact{}, ArtifactVersion{}, err
 		}
 	}
-	// ② manifest（原子写，§5.7：写一半的清单不存在）
+	// ③ manifest（原子写，§5.7：写一半的清单不存在）
 	ver := ArtifactVersion{
-		ArtifactID: id,
-		Version:    art.Latest,
-		VersionID:  vid,
-		Entry:      entry,
-		Files:      hashes,
-		TotalBytes: total,
-		Kind:       KindSnapshot,
-		CreatedAt:  now,
+		ArtifactID:      id,
+		Version:         art.Latest,
+		VersionID:       VersionID(hashes),
+		Entry:           entry,
+		Files:           hashes,
+		TotalBytes:      total,
+		Kind:            KindSnapshot,
+		SourceVersionID: sourceVID,
+		Stamp:           stamp,
+		CreatedAt:       now,
+	}
+	if pre != nil {
+		ver.Kind = kindForStamp(stamp)
 	}
 	if err := s.writeManifest(ver); err != nil {
 		return Artifact{}, ArtifactVersion{}, err
 	}
-	// ③ meta.json（单产物单文件，读隔离）
+	// ④ 版本内投影（v<N>/nidmap.json）：manifest 之后、meta 之前 —— 它是**这一版**
+	// 的附属文件，版本还没提交时写它无害（下一次同号发布会覆盖），提交后再写就可能
+	// 留下"版本已可见但 nidmap 缺失"的窗口。
+	if pre != nil && pre.Sidecar != nil {
+		if err := pre.Sidecar(pc, ver, contentsOf(hashes, contents)); err != nil {
+			return Artifact{}, ArtifactVersion{}, err
+		}
+	}
+	// ⑤ meta.json（单产物单文件，读隔离）
 	if err := s.writeMeta(art); err != nil {
 		return Artifact{}, ArtifactVersion{}, err
 	}
-	// ④ journal + ⑤ L1：两者必须在同一把写锁里，否则上一次 journal 与 L1 之间
+	// ⑥ journal + ⑦ L1：两者必须在同一把写锁里，否则上一次 journal 与 L1 之间
 	// 可能插进一次压缩（快照 + 截断），把这行日志连同它的版本一起丢掉。
 	s.mu.Lock()
 	if err := s.appendJournal(journalRecord{Op: opPut, ID: id, Artifact: &art, TS: now}); err != nil {
@@ -618,7 +749,29 @@ func (s *Store) Publish(req PublishRequest) (Artifact, ArtifactVersion, error) {
 
 	s.writeShard(wsKey, entry, id)
 	s.clearCorrupt(id, art.Latest)
+
+	// ⑧ 版本已可见之后的收尾（墓碑落盘）。失败只记日志：版本已经提交，把一次成功的
+	// 发布报成失败会让调用方回滚源码，而版本库已经领先了。
+	if pre != nil && pre.Commit != nil {
+		if err := pre.Commit(pc, ver); err != nil {
+			s.logf("artifacts: %s v%d committed but post-commit hook failed: %v", id, art.Latest, err)
+		}
+	}
 	return art, ver, nil
+}
+
+// contentsOf 按 manifest 的路径→哈希还原路径→字节（sidecar 要按文件写）。
+//
+// contents 是以**哈希**为键的（同内容只留一份），这里按 manifest 反查：nidmap 需要
+// 的是"每个文件自己的字节"，不能拿哈希表当文件表用。
+func contentsOf(hashes map[string]string, contents map[string][]byte) map[string][]byte {
+	out := make(map[string][]byte, len(hashes))
+	for p, h := range hashes {
+		if c, ok := contents[h]; ok {
+			out[p] = c
+		}
+	}
+	return out
 }
 
 // Rename 只改 Title（不改路径/ID/版本，§6.6）。
@@ -1961,7 +2114,19 @@ func (s *Store) removeBlobIfQuiet(path string, epoch uint64) (quiet bool, err er
 	return true, nil
 }
 
-// pruneVersions 删除超出保留策略的版本目录（最近 retain 版 + 被 pin 的版本）。
+// pruneVersions 删除超出保留策略的版本目录（§17.5 保留表）。
+//
+// 两条配额**分开算**：
+//   - snapshot：最近 retain 版（默认 10）；
+//   - stamp：最近 retainStamps 版（默认 3）—— stamp 版本是"补 id"的机械版本，
+//     它挤占 snapshot 的 10 个名额会让用户真正的十次改稿只剩七个。
+//
+// 外加两条永不回收：Latest（否则最新一版被删 = 产物打不开）与被 pin 的版本。
+//
+// 实现上从新到旧扫、按 kind 分账：每读一份 manifest 就给对应的配额记一笔，超了
+// 就删。**不能**用"位置预算"（第 retain+retainStamps 新的版本之后一律删）省读盘：
+// 两种版本交错时，一个刚超出总预算的旧 snapshot 仍然在它的 10 版配额里（例：stamp
+// 与 snapshot 交替发布），按位置删会把它误杀。
 //
 // 顺序上先于标记：删掉的版本若还被别处引用，下一阶段标记就不会包含它的 blob，
 // 而那些 blob 此时确实已经无人引用（引用它的版本刚被删）。
@@ -1974,16 +2139,44 @@ func (s *Store) pruneVersions(deadline time.Time) {
 			return
 		}
 		versions := s.versionsOnDisk(id)
-		if len(versions) <= s.retain {
+		// 快路径：装得下最小配额时不必读任何 manifest（绝大多数产物停在这里：
+		// 3 版以内，两种配额都还没满）。
+		smallest := s.retain
+		if s.retainStamps < smallest {
+			smallest = s.retainStamps
+		}
+		if len(versions) <= smallest {
 			continue
 		}
-		cut := len(versions) - s.retain
-		for _, v := range versions[:cut] {
+		latest := versions[len(versions)-1]
+		stamps, snaps := 0, 0
+		for i := len(versions) - 1; i >= 0; i-- {
 			if time.Now().After(deadline) {
 				return // pin 判定要读盘：一个一个来，保持可中断
 			}
-			if err := s.pruneVersion(id, v); err != nil {
-				s.logf("artifacts: gc: %v", err)
+			v := versions[i]
+			mv, err := s.readManifest(id, v)
+			if err != nil {
+				// 读不懂的版本不动它：它可能是正在写（在途写已在别处挡住 GC）或磁盘
+				// 损坏，两种都不该由剪枝来"顺手清理"。
+				continue
+			}
+			if mv.Kind == KindStamp {
+				stamps++
+				// Latest 永不回收：即使调用方把 retainStamps 调成 0，最新一版也
+				// 必须能打开（否则产物管理页/预览直接 404）。
+				if stamps > s.retainStamps && v != latest {
+					if err := s.pruneVersion(id, v); err != nil {
+						s.logf("artifacts: gc: %v", err)
+					}
+				}
+				continue
+			}
+			snaps++ // Kind 为空（老版本）按 snapshot 算，与它当时的语义一致
+			if snaps > s.retain && v != latest {
+				if err := s.pruneVersion(id, v); err != nil {
+					s.logf("artifacts: gc: %v", err)
+				}
 			}
 		}
 	}
