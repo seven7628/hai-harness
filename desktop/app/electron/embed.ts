@@ -158,6 +158,50 @@ function activeEntry(): EmbedEntry | null {
   return activeId ? views.get(activeId) ?? null : null
 }
 
+// —— Design Mode：按 srcPath 找预览视图 + 在页面里求值（docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md §17.9）——
+//
+// srcPath 的身份见 src/lib/artifactTab.ts：`artifact:<id>`（跟随 latest）/ `artifact:<id>@v<N>`。
+// 精确比对是**刻意**的：跟随 latest 与钉住 v3 是两块视图，各算各的；前缀/模糊匹配会把
+// 「读 v3 的样式」算到 latest 头上（而这两版 DOM 可能已经不同）。
+//
+// 休眠视图（dormant）不在这里命中：sleepEntry 已经把它的渲染进程销毁（destroyed=true），
+// 唤回要异步重建视图 + 等首个文档，不该发生在一次读样式的 IPC 里。宁可回「没有匹配的预览
+// 视图」让调用方重新打开标签，也不回一个空壳结果 —— 静默的错值比响亮的失败贵得多。
+export function findEntryBySrcPath(srcPath: string): EmbedEntry | undefined {
+  if (!srcPath) return undefined
+  for (const e of views.values()) {
+    if (!e.destroyed && e.srcPath === srcPath) return e
+  }
+  return undefined
+}
+
+// evaluateInEntry 在预览页里跑一段表达式（inspector 读 computed style / 量 rect 走这条）。
+// 三条约定：
+//   · userGesture=true —— 与 DevTools 里手敲一样，避免被自动播放/剪贴板之类的手势闸挡住；
+//   · 超时**只放弃等待**，不打断页面（executeJavaScript 没有取消接口）：晚到的结果由
+//     Promise.race 丢弃，不会回写到已经超时返回的那次调用；
+//   · 错误一律折叠成 { ok:false, error } —— 调用方要的是一句能显示/能回给模型的话，
+//     而不是一条穿过 IPC 抛到渲染层的异常（那会变成「未处理的 rejection」而不是
+//     「读样式失败」，UI 侧再也判不出来）。
+export async function evaluateInEntry(
+  e: EmbedEntry | undefined | null, expr: string, timeoutMs = 3000,
+): Promise<{ ok: boolean; value?: unknown; error?: string }> {
+  if (!e || e.destroyed) return { ok: false, error: 'view not found' }
+  if (!expr.trim()) return { ok: false, error: 'empty expression' }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('evaluate timeout')), Math.max(1, timeoutMs))
+  })
+  try {
+    const value = await Promise.race([e.view.webContents.executeJavaScript(expr, true), timeout])
+    return { ok: true, value }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 // createEntry 新建一个内嵌视图（独立 partition、拦截新窗口、CDP attach、导航事件接线）。
 // idOverride 只给「休眠恢复」用：恢复必须沿用**原 id**（标签身份 = id，见 §11.4），
 // 而默认路径每次递增 targetSeq（新标签）。

@@ -16,7 +16,7 @@
  * `await import(...)` 之前注入，正是这个原因）。
  */
 
-import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply } from '../transport/types'
+import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactEvalReply, ArtifactCaptureReply } from '../transport/types'
 
 export type DesktopApi = {
   startupMark: (phase: string) => Promise<boolean>
@@ -135,7 +135,13 @@ export type DesktopApi = {
   artifactList: (req: ArtifactListRequest) => Promise<ArtifactListReply>
   artifactGet: (req: { id: string; version?: number }) => Promise<ArtifactGetReply>
   /** 产物预览首跳（§10）：签名 URL 交给内嵌视图（WebContentsView），不是 iframe。 */
-  artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string }) => Promise<ArtifactPreviewReply>
+  artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }) => Promise<ArtifactPreviewReply>
+  /**
+   * 在产物预览视图里求值 / 截图（Design Mode，§17.9）。主进程持视图，渲染层只有 srcPath
+   * （`artifact:<id>[@vN]`）这一把钥匙 —— 没有任何 WebContents 句柄过桥。
+   */
+  artifactEvaluate: (req: { srcPath: string; expr: string; timeoutMs?: number }) => Promise<ArtifactEvalReply>
+  artifactCapture: (req: { srcPath: string; rect?: { x: number; y: number; width: number; height: number } }) => Promise<ArtifactCaptureReply>
   /** 选区引用上报（S1）：chip 列表 → 会话引用表（replace = 全量真值）。 */
   artifactSelectionSet: (req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }) => Promise<ArtifactWriteReply>
   /** 导出一个版本快照（html / markdown / zip）。结果写在 `<ws>/.artifacts/exports/`。 */

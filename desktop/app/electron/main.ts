@@ -7,7 +7,7 @@ import * as fs from 'fs'
 import * as os from 'os'
 import { randomUUID } from 'crypto'
 // M0 POC：右侧栏内嵌浏览器视图（WebContentsView + CDP 驱动通路）
-import { showEmbed, setEmbedBounds, reflowEmbed, hideEmbed, embedCommand, embedStatus, destroyEmbed, startDebuggerProxy, stopDebuggerProxy, navigateEmbed, embedGoBack, embedGoForward, embedReload, reloadEmbedTarget, navigateEmbedTarget, openEmbedTarget, activateEmbedTarget, closeEmbedTarget, setEmbedSession, setBusySids } from './embed'
+import { showEmbed, setEmbedBounds, reflowEmbed, hideEmbed, embedCommand, embedStatus, destroyEmbed, startDebuggerProxy, stopDebuggerProxy, navigateEmbed, embedGoBack, embedGoForward, embedReload, reloadEmbedTarget, navigateEmbedTarget, openEmbedTarget, activateEmbedTarget, closeEmbedTarget, setEmbedSession, setBusySids, findEntryBySrcPath, evaluateInEntry } from './embed'
 // URL 型插件（2026-11）：原生视图池 + 页面 ↔ 渲染层 host 的桥。与 embed 分开（不接 CDP）。
 import { closeAllPluginApps, hideAllPluginApps, registerPluginAppIpc, setPluginAppWindow } from './plugin-app'
 // 登录同步：一键导入用户 Chrome 登录状态（读+解密 → 写入 Electron partition；见 chrome-import.ts）
@@ -1602,6 +1602,60 @@ function artifactVerifyOf(v: unknown): ArtifactVerifyWire | undefined {
   return { status: wireStr(o.status), warnings }
 }
 
+// 设计能力对象（§3.3，唯一实现在 artifacts/design.go 的 DesignCapability）。bridge 是另一个
+// 进程，它多给的字段不该顺势成为渲染层 API —— 这里按白名单搬，形状不对就整块丢掉（UI 据此
+// 关掉 inspector；比拿半截能力对象去猜"能不能改"安全）。
+type ArtifactDesignWire = {
+  mode: 'full' | 'reference' | 'none'
+  reason: string
+  editable: boolean
+  entry: string
+  type: string
+  partial: boolean
+  max_elements: number
+}
+
+function artifactDesignOf(v: unknown): ArtifactDesignWire | undefined {
+  if (!v || typeof v !== 'object') return undefined
+  const o = v as Record<string, unknown>
+  const mode = wireStr(o.mode)
+  if (mode !== 'full' && mode !== 'reference' && mode !== 'none') return undefined
+  return {
+    mode,
+    reason: wireStr(o.reason),
+    editable: o.editable === true,
+    entry: wireStr(o.entry),
+    type: wireStr(o.type),
+    partial: o.partial === true,
+    max_elements: wireNum(o.max_elements),
+  }
+}
+
+// 首跳有效期：既有形状是 RFC3339 字符串，§17.6 改成回 Unix **秒**。两种都收（>1e12 当毫秒），
+// 统一成字符串交给渲染层 —— 前端只在"还能不能直接打开"这一件事上用它，不值得为一个数字/字符串
+// 的形状差异让整条预览回复掉字段。
+function artifactExpiresAtOf(v: unknown): string | undefined {
+  if (typeof v === 'string') return v || undefined
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+    const ms = v > 1e12 ? v : v * 1000
+    return new Date(ms).toISOString()
+  }
+  return undefined
+}
+
+// capturePage 的 rect 是**视图内 DIP 坐标**（渲染层按预览页视口算好递下来）。这里只做形状闸：
+// 四个数都有限且宽高 > 0，否则当"没给"（整视图）。坏矩形传给原生层只会换来一个 inspector
+// 无从解释的异常，不如自己退回默认。
+function captureRectOf(v: unknown): { x: number; y: number; width: number; height: number } | undefined {
+  if (!v || typeof v !== 'object') return undefined
+  const o = v as Record<string, unknown>
+  const nums = [o.x, o.y, o.width, o.height]
+  if (!nums.every((n) => typeof n === 'number' && Number.isFinite(n))) return undefined
+  const [x, y, width, height] = nums as number[]
+  if (width <= 0 || height <= 0) return undefined
+  return { x, y, width, height }
+}
+
 // 读/写类命令的超时：bridge 侧都是「查索引 / 改一条记录」，实测毫秒级；15s 只用于区分
 // 「慢」与「桥没了」（后者由 sendBridgeRequest 统一归并成错误）。
 const ARTIFACT_CMD_TIMEOUT_MS = 15_000
@@ -2189,7 +2243,7 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   // 产物预览（§10.1）：只回"首跳地址 + 视图令牌"，**不**在这里建视图 ——
   // 承载是渲染层的 embedOpenTarget（WebContentsView），主进程不该替它决定标签/
   // 激活/去重（那套身份规则只有一份，见 store 的 openInBrowserTab）。
-  ipcMain.handle('artifact:preview', async (e, req: { workspace?: string; id?: string; version?: number; entry?: string } = {}) => {
+  ipcMain.handle('artifact:preview', async (e, req: { workspace?: string; id?: string; version?: number; entry?: string; session_id?: string } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
     const workspace = String(req?.workspace ?? '')
     const id = String(req?.id ?? '')
@@ -2202,16 +2256,25 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       id,
       ...(version ? { version } : {}),
       ...(req?.entry ? { entry: String(req.entry) } : {}),
+      // §6.8（B10）：会话随预览下传，预览宿主据此把选区事件标上归属；缺省空串 = 不绑会话
+      //（老渲染层/后台打开）。老 bridge 忽略这个键，所以这条可以先生效。
+      ...(req?.session_id ? { session_id: String(req.session_id) } : {}),
     }, ARTIFACT_CMD_TIMEOUT_MS)
     if (!r.ok) return { ok: false, error: r.error ?? '打开预览失败', ...(r.code ? { code: r.code } : {}) }
     const data = r.data ?? {}
     const url = typeof data.url === 'string' ? data.url : ''
     if (!url) return { ok: false, error: '预览地址为空（bridge 未返回 url）' }
+    const expiresAt = artifactExpiresAtOf(data.expiresAt)
+    const design = artifactDesignOf(data.design)
     return {
       ok: true,
       url,
       ...(typeof data.viewToken === 'string' ? { viewToken: data.viewToken } : {}),
-      ...(typeof data.expiresAt === 'string' ? { expiresAt: data.expiresAt } : {}),
+      ...(expiresAt ? { expiresAt } : {}),
+      // §17.6.1：钉住版本的事实（版本号 + 内容哈希）与设计能力都从 bridge 来，前端不推断。
+      ...(typeof data.version === 'number' && data.version > 0 ? { version: data.version } : {}),
+      ...(typeof data.versionId === 'string' && data.versionId ? { versionId: data.versionId } : {}),
+      ...(design ? { design } : {}),
     }
   })
   // 取封面（读盘回 dataUrl）。超时放宽到 60s：旧产物首次进管理页会**懒生成**封面
@@ -2270,6 +2333,49 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       return { ok: false, error: 'artifact_cover: outPath 必须落在 <ws>/.artifacts/**/cover.(png|jpg)' }
     }
     return captureArtifactCover({ entryPath, outPath, ...(req?.width ? { width: req.width } : {}), ...(req?.height ? { height: req.height } : {}) })
+  })
+  // —— Design Mode：在**活着的预览视图**里求值 / 截图（docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md §17.9）——
+  //
+  // 为什么必须在视图里跑：inspector 读的是「用户此刻看到的这一版」的 computed style 与 rect，
+  // 那是运行态 DOM 的事实；静态读版本 blob 只拿到源码，量不出布局。
+  //
+  // srcPath 前缀闸：这两条通道等于把「视图池句柄」变成「任意 JS 执行 / 任意像素读取」。
+  // 要求 `artifact:` 开头 + 视图池精确比对，把它限死在产物预览上：普通 web 标签/文件预览
+  // 即便猜到 URL 也没有对应条目，于是别处即便拿到 IPC 名字也打不进来。
+  ipcMain.handle('artifact:evaluate', async (e, req: { srcPath?: string; expr?: string; timeoutMs?: number } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const srcPath = String(req?.srcPath ?? '')
+    if (!srcPath.startsWith('artifact:')) return { ok: false, error: 'bad srcPath' }
+    const entry = findEntryBySrcPath(srcPath)
+    if (!entry) return { ok: false, error: 'no matching preview view' }
+    // 上限 30s：超时只是放弃等待，挂太久会把 inspector 的 loading 一直转下去。
+    const asked = Number(req?.timeoutMs)
+    const timeoutMs = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 30_000) : 3000
+    return evaluateInEntry(entry, String(req?.expr ?? ''), timeoutMs)
+  })
+  // 截图（§17.9）：rect 缺省 = 整个视图。返回 PNG data URL（渲染层直接喂 <img>/剪贴板）。
+  ipcMain.handle('artifact:capture', async (e, req: { srcPath?: string; rect?: { x?: number; y?: number; width?: number; height?: number } } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const srcPath = String(req?.srcPath ?? '')
+    if (!srcPath.startsWith('artifact:')) return { ok: false, error: 'bad srcPath' }
+    const entry = findEntryBySrcPath(srcPath)
+    if (!entry) return { ok: false, error: 'no matching preview view' }
+    const rect = captureRectOf(req?.rect)
+    try {
+      const img = rect ? await entry.view.webContents.capturePage(rect) : await entry.view.webContents.capturePage()
+      // 空图必须报错：首帧未画 / 视图已休眠时 capturePage 回一张 0×0 的 NativeImage，
+      // 当成功就是把「截了但什么都没有」的图交给模型，比失败更难查。
+      if (img.isEmpty()) return { ok: false, error: 'empty capture' }
+      const size = img.getSize()
+      return {
+        ok: true,
+        dataUrl: 'data:image/png;base64,' + img.toPNG().toString('base64'),
+        width: size.width,
+        height: size.height,
+      }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    }
   })
   // —— 右栏终端（PTY，docs/TERMINAL_DESIGN.md §5.1 / docs/TERMINAL_BRIDGE_SPEC.md §1.3）——
   //

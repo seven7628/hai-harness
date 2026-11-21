@@ -645,11 +645,65 @@ export interface ArtifactExportReply {
 
 // 产物预览首跳（§10.1）。url 带签名、10 分钟有效；页面本身靠视图 Cookie 续命，
 // 所以 expiresAt 只描述"这条地址还能不能直接打开"，不是标签寿命。
+// §17.6.1 起还带**钉住版本**的事实（version / versionId）与设计能力（design）——
+// 三个都由 bridge 给，前端不推断（版本过期要靠 versionId 比对，见 §12）。
 export interface ArtifactPreviewReply {
   ok: boolean
   url?: string
   viewToken?: string
   expiresAt?: string
+  /** 这次打开的是第几版（bridge 解析后的真值；跟随 latest 时就是当时的 latest）。 */
+  version?: number
+  /** 该版本的内容哈希（Design Mode 的引用基准与失效判定都靠它，§12）。 */
+  versionId?: string
+  /** 设计模式能力（见 artifacts/design.go 的 DesignCapability；缺省 = 老 bridge，别猜）。 */
+  design?: ArtifactDesignInfo
+  error?: string
+  code?: string
+}
+
+/**
+ * 设计模式能力（§3.3，唯一实现在 artifacts/design.go）。
+ *
+ * mode 是**能力**不是偏好：'none' 时 inspector 整块不可用（PDF/图片/SVG/设计画布等），
+ * 'reference' 表示只能当引用读（部分 HTML），'full' 才允许选元素改样式。
+ * reason 是常量（HTML_OK / INSPECTOR_BLOCKED / ...），文案在 i18n 表里按它查 —— 别把
+ * 服务端文案搬进 UI，同一个判定要能用三种语言说清楚。
+ */
+export interface ArtifactDesignInfo {
+  mode: 'full' | 'reference' | 'none'
+  reason: string
+  editable: boolean
+  entry: string
+  type: string
+  partial: boolean
+  max_elements: number
+}
+
+/**
+ * 在**活着的预览视图**里跑一段表达式（Design Mode 读 computed style / 量 rect，§17.9）。
+ *
+ * value 是页面里那条表达式的原返回值（经结构化克隆过 IPC，只能是 JSON 可表达的东西）。
+ * 失败一律 ok:false + 一句人能看懂的 error —— 主进程侧把异常折叠成文本，不往渲染层抛。
+ */
+export interface ArtifactEvalReply {
+  ok: boolean
+  value?: unknown
+  error?: string
+  /** 与其它产物回复同一口径（UNSUPPORTED = 当前宿主没有这条通道，比如浏览器 mock）。 */
+  code?: string
+}
+
+/**
+ * 预览视图截图（PNG data URL，§17.9）。width/height 是 NativeImage 的 **DIP** 尺寸
+ * （`toPNG()` 的实际像素 = 它 × 屏幕缩放因子），与渲染层递下来的 rect 同一坐标系；
+ * 需要像素尺寸的地方请按 dataUrl 实际解码结果算，别拿这两个数当像素。
+ */
+export interface ArtifactCaptureReply {
+  ok: boolean
+  dataUrl?: string
+  width?: number
+  height?: number
   error?: string
   code?: string
 }
@@ -740,8 +794,23 @@ export interface Transport {
   // 失败一律**不抛**：错误码（§6.7）要原样到 UI 才能给出「怎么修」的文案。
   artifactList(req: ArtifactListRequest): Promise<ArtifactListReply>
   artifactGet(req: { id: string; version?: number }): Promise<ArtifactGetReply>
-  /** 产物预览首跳（§10）：拿签名 URL 交给内嵌视图（WebContentsView），不是 iframe。 */
-  artifactPreview(req: { workspace: string; id: string; version?: number; entry?: string }): Promise<ArtifactPreviewReply>
+  /**
+   * 产物预览首跳（§10）：拿签名 URL 交给内嵌视图（WebContentsView），不是 iframe。
+   *
+   * session_id 是**会话归属**（§6.8 / B10）：预览宿主把它记进视图，之后的选择事件都带这个
+   * sid，前端据此只更新当前会话的 chip。缺省空串 = 不绑会话（老调用方）。
+   */
+  artifactPreview(req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }): Promise<ArtifactPreviewReply>
+  /**
+   * 在产物预览视图里跑一段表达式（Design Mode 的读样式/量尺寸，§17.9）。
+   *
+   * srcPath 是**标签身份**（`artifact:<id>[@vN]`，见 src/lib/artifactTab.ts），不是文件路径：
+   * 主进程拿它在本进程的视图池里精确比对。没有匹配的活视图时回 ok:false（可能标签正在休眠），
+   * 调用方按「重新打开标签再读」处理，别重试到超时。
+   */
+  artifactEvaluate(req: { srcPath: string; expr: string; timeoutMs?: number }): Promise<ArtifactEvalReply>
+  /** 截取产物预览视图（PNG data URL）。rect 是视图内 DIP 坐标，缺省 = 整个视图。 */
+  artifactCapture(req: { srcPath: string; rect?: { x: number; y: number; width: number; height: number } }): Promise<ArtifactCaptureReply>
   /**
    * 选区引用上报（S1 → bridge `artifact_cmd_selection`）。
    *

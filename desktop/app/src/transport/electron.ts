@@ -123,6 +123,13 @@ export function electronTransport(): Transport {
       typeof d.artifactRename === 'function' ? d.artifactRename(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     artifactDelete: (req) =>
       typeof d.artifactDelete === 'function' ? d.artifactDelete(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
+    // §17.9：求值/截图都落在主进程的视图池里（渲染层不持有 WebContents，也不该有句柄）。
+    // 旧 preload 缺方法时归成 unsupported —— 与上面几条同一口径：inspector 显示"不可用"，
+    // 而不是抛 TypeError 把标签页整块炸掉。
+    artifactEvaluate: (req) =>
+      typeof d.artifactEvaluate === 'function' ? d.artifactEvaluate(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
+    artifactCapture: (req) =>
+      typeof d.artifactCapture === 'function' ? d.artifactCapture(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     sttTranscribe: (audio, mimeType) => d.sttTranscribe({ audio, mimeType }),
     // 右栏终端（docs/TERMINAL_DESIGN.md §5.1）：控制面三条。这里只做「桥 data → 结构化
     // 结果」的映射；**不抛** —— 形状不对与业务失败对面板来说是同一件事。

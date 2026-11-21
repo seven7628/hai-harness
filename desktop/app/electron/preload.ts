@@ -101,6 +101,39 @@ export interface ArtifactPreviewReplyWire {
   url?: string
   viewToken?: string
   expiresAt?: string
+  // §17.6.1：钉住版本的事实 + 设计能力，均由 bridge 给（前端不推断版本）。
+  version?: number
+  versionId?: string
+  design?: ArtifactDesignInfoWire
+  error?: string
+  code?: string
+}
+
+// 设计能力（§3.3 / artifacts/design.go 的 DesignInfo）：形状与 src/transport/types.ts 的
+// ArtifactDesignInfo 一致 —— preload 只做透传与形状声明，不做判定（判定的唯一实现在 Go）。
+export interface ArtifactDesignInfoWire {
+  mode: 'full' | 'reference' | 'none'
+  reason: string
+  editable: boolean
+  entry: string
+  type: string
+  partial: boolean
+  max_elements: number
+}
+
+// Design Mode 读页面/截图（§17.9）：主进程在预览视图里求值后原样回，错误是文本不是异常。
+export interface ArtifactEvalReplyWire {
+  ok: boolean
+  value?: unknown
+  error?: string
+  code?: string
+}
+
+export interface ArtifactCaptureReplyWire {
+  ok: boolean
+  dataUrl?: string
+  width?: number
+  height?: number
   error?: string
   code?: string
 }
@@ -377,8 +410,15 @@ const api = {
     ipcRenderer.invoke('artifact:get', req) as Promise<ArtifactGetReplyWire>,
   // 产物预览（§10）：拿签名 URL 交给内嵌视图（WebContentsView），**不是** iframe ——
   // 页面来自本地 HTTP 预览宿主（127.0.0.1 随机端口），Host/Origin 白名单在宿主侧。
-  artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string }) =>
+  // session_id 随预览下传（§6.8 / B10）：预览宿主据此给选择事件标会话归属。
+  artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }) =>
     ipcRenderer.invoke('artifact:preview', req) as Promise<ArtifactPreviewReplyWire>,
+  // Design Mode（§17.9）：读预览页的运行时样式 / 截图。两条都只认 `artifact:` 开头的
+  // srcPath（主进程侧做前缀闸 + 视图池精确比对），渲染层拿不到 WebContents 句柄。
+  artifactEvaluate: (req: { srcPath: string; expr: string; timeoutMs?: number }) =>
+    ipcRenderer.invoke('artifact:evaluate', req) as Promise<ArtifactEvalReplyWire>,
+  artifactCapture: (req: { srcPath: string; rect?: { x: number; y: number; width: number; height: number } }) =>
+    ipcRenderer.invoke('artifact:capture', req) as Promise<ArtifactCaptureReplyWire>,
   // 选区引用上报（S1）：chip 列表 → 会话引用表；replace=true 表示"以这次为全量真值"。
   artifactSelectionSet: (req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }) =>
     ipcRenderer.invoke('artifact:selection-set', req) as Promise<ArtifactWriteReplyWire>,
@@ -509,7 +549,9 @@ export interface HostApi {
   // —— 产物管理页（§14.15，线格式见文件顶部 Artifact*Wire）——
   artifactList: (req: { workspace: string; q?: string; type?: string; sort?: ArtifactSortWire; cursor?: string; limit?: number }) => Promise<ArtifactListReplyWire>
   artifactGet: (req: { id: string; version?: number }) => Promise<ArtifactGetReplyWire>
-  artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string }) => Promise<ArtifactPreviewReplyWire>
+  artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }) => Promise<ArtifactPreviewReplyWire>
+  artifactEvaluate: (req: { srcPath: string; expr: string; timeoutMs?: number }) => Promise<ArtifactEvalReplyWire>
+  artifactCapture: (req: { srcPath: string; rect?: { x: number; y: number; width: number; height: number } }) => Promise<ArtifactCaptureReplyWire>
   artifactSelectionSet: (req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }) => Promise<ArtifactWriteReplyWire>
   artifactExport: (req: { workspace: string; id: string; version?: number; format: string }) => Promise<ArtifactExportReplyWire>
   artifactCover: (req: { id: string; version?: number }) => Promise<ArtifactCoverReplyWire>

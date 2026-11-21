@@ -1,4 +1,4 @@
-import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult, ArtifactListItem, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactVersionItem, ArtifactVerify } from './types'
+import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult, ArtifactListItem, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactVersionItem, ArtifactVerify, ArtifactEvalReply, ArtifactCaptureReply } from './types'
 import type { BridgeCommand } from '../store/events'
 import type { MCPProjectInfo, MCPProjectServer, HookSectionView } from '../store/useAppStore'
 import currentProjectReadmeZh from '../../../../README.zh-CN.md?raw'
@@ -784,7 +784,8 @@ function mockArtifactPreview(req: { id: string; version?: number }): ArtifactPre
   const rec = mockArtifactRecords().get(req.id)
   if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
   const version = req.version && req.version > 0 ? req.version : rec.item.latest
-  if (!rec.versions.some((v) => v.version === version)) {
+  const hit = rec.versions.find((v) => v.version === version)
+  if (!hit) {
     return { ok: false, error: `版本已回收：v${version}`, code: 'VERSION_GONE' }
   }
   return {
@@ -792,6 +793,21 @@ function mockArtifactPreview(req: { id: string; version?: number }): ArtifactPre
     url: `http://127.0.0.1:1/mock/${encodeURIComponent(req.id)}/${version}/index.html`,
     viewToken: `mock-${req.id}-${version}`,
     expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+    // 版本事实（§17.6.1）：mock 也如实回，前端「chip 带 version/versionId」这类断言才能在
+    // 浏览器探针里跑起来，而不是只有真 bridge 上才成立。
+    version,
+    versionId: hit.hash,
+    // 设计能力（§3.3）：浏览器档**没有**预览视图，也就没有求值/截图通道 → 如实报 none。
+    // 这里刻意不报 'full'：那会让 inspector 在 mock 下打开，然后每条读样式都撞 UNSUPPORTED。
+    design: {
+      mode: 'none',
+      reason: 'INSPECTOR_BLOCKED',
+      editable: false,
+      entry: rec.item.entry,
+      type: rec.item.type,
+      partial: false,
+      max_elements: 8, // = artifacts.SelectionMaxPerSend
+    },
   }
 }
 
@@ -2748,6 +2764,15 @@ class MockTransport implements Transport {
   }
   async artifactDelete(req: { id: string; deleteFiles?: boolean }): Promise<ArtifactWriteReply> {
     return mockArtifactDelete(req)
+  }
+  // Design Mode 的求值/截图（§17.9）：浏览器档**没有**产物预览视图（预览是 Electron 的
+  // WebContentsView），所以按能力缺失回 UNSUPPORTED —— 与 pty/xlsx 那几条同一口径。
+  // 绝不假成功：inspector 拿到一张假图或假的 style 比拿到"不可用"危险得多。
+  async artifactEvaluate(): Promise<ArtifactEvalReply> {
+    return { ok: false, error: '浏览器预览模式不支持页面求值（需桌面端）', code: 'UNSUPPORTED' }
+  }
+  async artifactCapture(): Promise<ArtifactCaptureReply> {
+    return { ok: false, error: '浏览器预览模式不支持预览截图（需桌面端）', code: 'UNSUPPORTED' }
   }
 
   // xlsx 工作簿预览（mock）：不真转（无 Python/浏览器渲染），直接给一个失败结果并说明
