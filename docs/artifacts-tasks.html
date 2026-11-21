@@ -113,7 +113,7 @@
 <table>
   <thead><tr><th>#</th><th>项</th><th>说明</th><th>状态</th></tr></thead>
   <tbody>
-    <tr><td>1</td><td>选区链路端到端 e2e</td><td>「预览 URL → 点选 → chip → 发送 → 请求含 <code>&lt;selection&gt;</code>」需要一个能跑 iframe/原生视图的 harness（现有浏览器探针没有内嵌视图通道）</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td>1</td><td>选区链路端到端 e2e</td><td><b>Go 侧已完成</b>（<code>87fc61a</code>：首跳 → 视图 Cookie → POST 选区 → 事件 → 引用表 → 注入）。<b>剩</b>：浏览器侧"真的用鼠标选中"需要一个能跑内嵌视图的 harness（现有浏览器探针没有该通道）</td><td><span class="pill s-run">RUNNING</span></td></tr>
     <tr><td>2</td><td>三个预览工具</td><td><code>preview_locate</code> / <code>preview_screenshot</code> / <code>preview_inspect</code>（模型侧选区与截图）</td><td><span class="pill s-next">NEXT</span></td></tr>
     <tr><td>3</td><td>W2-7</td><td>Design type / 画布 / 设计系统 —— 文档 §17 的 Phase 2，不在本轮范围</td><td><span class="pill s-next">NEXT</span></td></tr>
   </tbody>
