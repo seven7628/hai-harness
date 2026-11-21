@@ -163,6 +163,8 @@ func NewArtifactTools(d ArtifactDeps) []tools.Tool {
 		&previewScreenshotTool{artifactTool: artifactTool{BaseTool: s.previewScreenshotBase(), planSafe: true}, s: s},
 		&sourceGetTool{artifactTool: artifactTool{BaseTool: s.sourceGetBase(), planSafe: true}, s: s},
 		&sourceFindTool{artifactTool: artifactTool{BaseTool: s.sourceFindBase(), planSafe: true}, s: s},
+		// D3-A Slice 3：设计系统只读（§17.4 / §17.9）。
+		&designSystemGetTool{artifactTool: artifactTool{BaseTool: s.designSystemGetBase(), planSafe: true}, s: s},
 	}
 }
 
@@ -334,6 +336,10 @@ func (s *artifactTools) publishFiles(entry string, files map[string][]byte, clos
 			return fail(codeEntryMissing, "entry "+entry+" is not in the published file set"), false
 		case errors.Is(err, artifacts.ErrInvalidPath):
 			return fail(codeEntryOutside, "path is outside the workspace: "+err.Error()), false
+		case errors.Is(err, artifacts.ErrDesignSystemInvalid):
+			// D3-A Slice 3：design-system.json 坏了就整次发布失败（fail closed）。模型
+			// 需要稳定码才能分流（"去修文件"），而不是把 PUBLISH_FAILED 当成磁盘问题重试。
+			return fail(codeDesignSystemInvalid, "design system invalid: "+err.Error()), false
 		default:
 			return fail(codePublishFailed, "publish failed: "+err.Error()), false
 		}

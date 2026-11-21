@@ -610,6 +610,28 @@ func (s *Store) publishWith(req PublishRequest, pre *publishPre) (Artifact, Arti
 		}
 	}
 
+	// 设计系统校验（D3-A Slice 3，fail closed）：design 产物根下有 design-system.json
+	// 就必须解析通过，否则**整次发布失败**。静默发布一套坏 tokens 的代价是之后所有
+	// `var(--x)` 都指向不存在的名字（L6），而模型拿到的错误已经太晚。
+	//
+	// 位置：幂等短路之后（内容没变的重复发布不重复校验）、beginWrite 之前（纯内存，
+	// 失败不该推进 GC epoch）。非 design 完全不碰这个文件。
+	var (
+		ds      DesignSystem
+		dsBytes []byte
+		dsPath  string
+	)
+	if typ == TypeDesign {
+		root := ArtifactRootFor(entry, typ)
+		parsed, raw, ok, derr := DesignSystemFromFiles(req.Files, root)
+		if derr != nil {
+			return Artifact{}, ArtifactVersion{}, derr
+		}
+		if ok {
+			ds, dsBytes, dsPath = parsed, raw, DesignSystemPathFor(root)
+		}
+	}
+
 	// 在途写登记必须早于任何 writeBlob：GC 的全部安全闸都以它和 writeSeq 为准，
 	// 晚一步就会留下"blob 已落、登记还没做"的真空。
 	//
@@ -692,8 +714,15 @@ func (s *Store) publishWith(req PublishRequest, pre *publishPre) (Artifact, Arti
 	// 画板列表是**派生缓存**（唯一事实是版本文件集合）：类型换了就清掉，否则一个
 	// 从 design 改成 html 的产物会一直挂着一份过期的画板清单。
 	art.Boards = nil
+	// 设计系统摘要同理（D3-A Slice 3）：非 design 恒 nil；design 无文件也 nil。
+	// 字节取自发布入参 —— design-system.json 不是 HTML，stamping 不碰它，所以它与
+	// 入库字节逐字节相同（下面的镜像也写这份）。
+	art.DesignSystem = nil
 	if typ == TypeDesign {
 		art.Boards = BoardsFromFiles(hashes)
+		if dsBytes != nil {
+			art.DesignSystem = DesignSystemRefFor(dsPath, dsBytes, ds)
+		}
 	}
 	art.UpdatedAt = now
 	if err := art.Validate(); err != nil {
@@ -724,6 +753,21 @@ func (s *Store) publishWith(req PublishRequest, pre *publishPre) (Artifact, Arti
 	}
 	if err := s.writeManifest(ver); err != nil {
 		return Artifact{}, ArtifactVersion{}, err
+	}
+	// ③.5 design-system 镜像（§2）：版本无关、原子写、不 GC。放在 meta 之前 ——
+	// 镜像写失败就让整次发布失败，不留"版本已提交、镜像还是旧的"分叉。源码里没有
+	// 这个文件时镜像会被删掉（同一个事实，不能留旧副本）。
+	if typ == TypeDesign {
+		if err := s.syncDesignSystemMirror(id, dsBytes); err != nil {
+			return Artifact{}, ArtifactVersion{}, err
+		}
+	} else {
+		// 类型从 design 改成 html 时，旧镜像必须一起消失：镜像按 artifact id 存，
+		// 不随类型自动清；留着它会让下一次 designsystem_get 读到一个已经不属于
+		// 这个产物的设计系统。
+		if err := s.syncDesignSystemMirror(id, nil); err != nil {
+			return Artifact{}, ArtifactVersion{}, err
+		}
 	}
 	// ④ 版本内投影（v<N>/nidmap.json）：manifest 之后、meta 之前 —— 它是**这一版**
 	// 的附属文件，版本还没提交时写它无害（下一次同号发布会覆盖），提交后再写就可能

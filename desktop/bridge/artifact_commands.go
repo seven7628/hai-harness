@@ -81,6 +81,11 @@ const (
 	// codeArtifactUnsupported 格式/产物类型不在导出矩阵里（§16.1 的 design→Markdown）。
 	// 与 BAD_REQUEST 分开：前者是"这个组合永远不行"，后者是"这次参数写错了"。
 	codeArtifactUnsupported = "UNSUPPORTED"
+	// 设计系统（D3-A Slice 3，实施计划 §5）。三个码与 Agent 工具 designsystem_get
+	// **逐字相同**：同一份文件，模型与用户看到的失败原因必须对得上。
+	codeArtifactDesignSystemInvalid = "DESIGN_SYSTEM_INVALID"
+	codeArtifactTokenNotFound       = "TOKEN_NOT_FOUND"
+	codeArtifactComponentNotFound   = "COMPONENT_NOT_FOUND"
 )
 
 // errArtifactStoreReadOnly 只有"另一个实例持有写锁"这一种 (R13)，与
@@ -113,6 +118,8 @@ func (m *manager) dispatchArtifactCommands(c command) bool {
 		m.artifactCmdSelection(c)
 	case CmdArtifactDesignApply:
 		m.artifactCmdDesignApply(c)
+	case CmdArtifactDesignGet:
+		m.artifactCmdDesignGet(c)
 	case CmdArtifactPreviewEvalResult:
 		m.artifactCmdPreviewEvalResult(c)
 	case CmdArtifactPreviewShotResult:
@@ -258,6 +265,10 @@ func artifactRespErr(c command, m *manager, err error) {
 		m.respCode(c, false, err.Error(), codeArtifactReadOnly, nil)
 	case errors.Is(err, artifacts.ErrInvalidPath):
 		m.respCode(c, false, "只能操作工作区内的相对路径: "+err.Error(), codeArtifactEntryOutside, nil)
+	case errors.Is(err, artifacts.ErrDesignSystemInvalid):
+		// D3-A Slice 3：design 发布遇到坏 design-system.json 是 fail closed —— 用户要
+		// 知道"是哪一行坏了"，而不是一句 BAD_REQUEST。
+		m.respCode(c, false, err.Error(), codeArtifactDesignSystemInvalid, nil)
 	default:
 		m.respCode(c, false, err.Error(), codeArtifactBadRequest, nil)
 	}
@@ -524,6 +535,13 @@ func (m *manager) artifactCmdGet(c command) {
 	if a.Type == artifacts.TypeDesign {
 		boards = artifacts.BoardsFromFiles(files)
 	}
+	// 设计系统摘要必须跟着**所选版本**走：a.DesignSystem 是 Latest 的派生缓存，
+	// 抽屉回看 v3 时拿它会把 v5 的 tokens 冒充成 v3 的。旧版本按 manifest 读一次
+	// design-system.json；没有/坏了就给 nil（详情页不该因为一份旧文件整页失败）。
+	designSystem := a.DesignSystem
+	if a.Type == artifacts.TypeDesign && want != a.Latest {
+		designSystem = artifactDesignSystemSummaryAt(st, id, want, a)
+	}
 	m.resp(c, true, "", map[string]any{
 		"artifact":   a,
 		"versions":   views,
@@ -532,10 +550,36 @@ func (m *manager) artifactCmdGet(c command) {
 		"files":      files,
 		"verify":     verify,
 		"boards":     boards,
+		// 设计系统摘要（D3-A Slice 3）：非 design 或无文件时为 null。只给摘要（schema/
+		// path/hash/计数），完整 tokens 走 artifact_cmd_design_get —— 列表/抽屉不该为
+		// 一份几百 token 的文件多背几十 KB。
+		"design_system": designSystem,
 		// 自检（§15 采集端）：这一版预览页跑出来的运行时报错（内存、进程重启即清）。
 		// 空数组而不是 nil：前端直接 .map()/length，null 会崩（与 verify 同一条）。
 		"runtime_errors": m.runtimeErrorsOf(ws, id, want),
 	})
+}
+
+// artifactDesignSystemSummaryAt 读某个旧版本的 design-system 摘要。
+//
+// 只用于 artifact_cmd_get 的版本视图；Latest 走 Artifact.DesignSystem 缓存，不重复读盘。
+// 文件不存在/解析失败都返回 nil：摘要不是详情页的硬依赖，坏文件由 designsystem_get
+// 给出明确的 DESIGN_SYSTEM_INVALID，不该让整个 get 变成错误。
+func artifactDesignSystemSummaryAt(st *artifacts.Store, id artifacts.ArtifactID, version int, a artifacts.Artifact) *artifacts.DesignSystemRef {
+	if version <= 0 {
+		return nil
+	}
+	root := artifacts.ArtifactRootFor(a.Entry, a.Type)
+	rel := artifacts.DesignSystemPathFor(root)
+	raw, err := st.ReadVersionFile(id, version, rel)
+	if err != nil {
+		return nil
+	}
+	ds, err := artifacts.ParseDesignSystem(raw)
+	if err != nil {
+		return nil
+	}
+	return artifacts.DesignSystemRefFor(rel, raw, ds)
 }
 
 // ——————————————————————————— rename ———————————————————————————

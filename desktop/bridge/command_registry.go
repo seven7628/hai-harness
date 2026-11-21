@@ -265,6 +265,13 @@ const (
 	// 两者都不进聊天正文 —— 一个是给模型的上下文，一个根本不需要模型。
 	CmdArtifactDesignApply Command = "artifact_cmd_design_apply"
 
+	// CmdArtifactDesignGet 读产物的设计系统（D3-A Slice 3，实施计划 §5 / §17.4 / §17.9）。
+	//
+	// 只读：入参 {workspace, id, token?, component?}，无选择器时给全量 tokens+components
+	// （2K token 预算，截断如实回报）。与 Agent 工具 designsystem_get 同源（同一个
+	// artifacts.LoadDesignSystem），错误码逐字相同。
+	CmdArtifactDesignGet Command = "artifact_cmd_design_get"
+
 	// CmdArtifactPreviewEvalResult 预览视图内 JS 求值的**回包**（内部命令，仅渲染层用）。
 	//
 	// 为什么不进 UI 的 command 白名单：它没有用户语义，只有"把结果交回等待中的工具"。

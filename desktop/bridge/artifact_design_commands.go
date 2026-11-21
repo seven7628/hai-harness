@@ -427,3 +427,113 @@ func artifactWriteFileAtomic(abs string, data []byte) error {
 	}
 	return nil
 }
+
+// ———————————————————————— 设计系统（D3-A Slice 3） ————————————————————————
+
+// artifactCmdDesignGet `artifact_cmd_design_get`：读产物的设计系统（只读，实施计划 §5）。
+//
+// 入参：`{workspace, id, token?, component?}`
+// 回执：`{ok, artifact_id, schema, path, hash, token_count, component_count, truncated,
+// warnings, tokens, components}`；给了 token/component 时只回那一条。
+//
+// 为什么和 Agent 工具 designsystem_get 走同一个 artifacts.LoadDesignSystem：读取顺序
+// （产物区源码优先、store 镜像兜底）与解析规则只能有一份 —— 两处各写一遍，模型和用户
+// 就会看到"同一个文件、两个结论"。错误码也逐字相同（DESIGN_SYSTEM_INVALID /
+// TOKEN_NOT_FOUND / COMPONENT_NOT_FOUND / NOT_FOUND）。
+//
+// 只读：不过 artifactWriteGate，也不碰任何文件。
+func (m *manager) artifactCmdDesignGet(c command) {
+	ws, wsKey, ok := m.artifactWorkspace(c)
+	if !ok {
+		return
+	}
+	// id 是其他产物命令的叫法；artifact_id 与工具参数同名，两个都收（脚本/模型各用各的）。
+	rawID := strings.TrimSpace(str(c.Payload, "id"))
+	if rawID == "" {
+		rawID = strings.TrimSpace(str(c.Payload, "artifact_id"))
+	}
+	id := artifacts.ArtifactID(rawID)
+	if id == "" {
+		m.respCode(c, false, "id 为空", codeArtifactBadRequest, nil)
+		return
+	}
+	token := strings.TrimSpace(str(c.Payload, "token"))
+	component := strings.TrimSpace(str(c.Payload, "component"))
+	if token != "" && component != "" {
+		m.respCode(c, false, "token 与 component 只能给一个", codeArtifactBadRequest, nil)
+		return
+	}
+	st, err := m.artifactStore(ws)
+	if err != nil {
+		m.respCode(c, false, "打开产物库失败: "+err.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	a, err := st.Get(id)
+	if err != nil {
+		artifactRespErr(c, m, err)
+		return
+	}
+	if a.WSKey != wsKey {
+		// 跨工作区读是 NOT_FOUND 而不是 FORBIDDEN：id 只在本工作区有意义，另一个工作区
+		// 的产物对这里就是不存在（与 artifact_cmd_get 同一条）。
+		m.respCode(c, false, "产物不存在: "+rawID, codeArtifactNotFound, nil)
+		return
+	}
+	ds, src, lerr := artifacts.LoadDesignSystem(ws, st, a)
+	if lerr != nil {
+		switch {
+		case errors.Is(lerr, artifacts.ErrDesignSystemInvalid):
+			m.respCode(c, false, lerr.Error(), codeArtifactDesignSystemInvalid, nil)
+		case errors.Is(lerr, artifacts.ErrDesignSystemNotFound):
+			m.respCode(c, false, lerr.Error(), codeArtifactNotFound, nil)
+		default:
+			m.respCode(c, false, "读取设计系统失败: "+lerr.Error(), codeArtifactBadRequest, nil)
+		}
+		return
+	}
+	if token != "" {
+		lk := ds.LookupToken(token)
+		if !lk.Found {
+			if len(lk.Candidates) > 0 {
+				m.respCode(c, false, "token 名 \""+token+"\" 有歧义，请用其中一种写法: "+strings.Join(lk.Candidates, ", "),
+					codeArtifactBadRequest, map[string]any{"candidates": lk.Candidates})
+				return
+			}
+			m.respCode(c, false, "token 不存在: "+token, codeArtifactTokenNotFound, nil)
+			return
+		}
+		m.respDesignData(c, artifacts.BuildDesignSystemTokenResult(id, src, ds, lk.Token))
+		return
+	}
+	if component != "" {
+		comp, found := ds.Component(component)
+		if !found {
+			m.respCode(c, false, "组件不存在: "+component, codeArtifactComponentNotFound, nil)
+			return
+		}
+		m.respDesignData(c, artifacts.BuildDesignSystemComponentResult(id, src, ds, comp))
+		return
+	}
+	m.respDesignData(c, artifacts.BuildDesignSystemSnapshot(id, src, ds, artifacts.DesignSystemBudgetChars))
+}
+
+// respDesignData 把一个设计系统读模型结构体回给调用方。
+//
+// 结构体 tag 是唯一契约（全量 / 单 token / 单组件共用信封）：手抄 map 就等于维护三份
+// 会漂移的 JSON 形状。转 map 而不是直接 marshal，是为了走 m.resp 的统一回包通道。
+func (m *manager) respDesignData(c command, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		m.respCode(c, false, "编码设计系统失败: "+err.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	var data map[string]any
+	// UseNumber：token 值里可能有大整数（z 分类），走 float64 会改掉它的字面量。
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if err := dec.Decode(&data); err != nil {
+		m.respCode(c, false, "编码设计系统失败: "+err.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	m.resp(c, true, "", data)
+}

@@ -72,10 +72,15 @@ type Artifact struct {
 	// 为什么不从 manifest 现算：管理页/抽屉要"这个产物有几块板"时，manifest 的
 	// Files 只是一堆路径，前端不该为了一个列表去理解 `boards/<id>.html` 这个约定。
 	// 它是**派生缓存**，唯一事实仍是版本文件集合（每次发布重算）。
-	Boards     []Board     `json:"boards,omitempty"`
-	Provenance *Provenance `json:"provenance,omitempty"`
-	CreatedAt  time.Time   `json:"created_at"`
-	UpdatedAt  time.Time   `json:"updated_at"`
+	//
+	// DesignSystem 是 Latest 对应的设计系统摘要（D3-A Slice 3；只有 Design 有，缺文件
+	// 为 nil），与 Boards 同一性质：派生缓存，每次发布重算，唯一事实是产物根下的
+	// design-system.json。
+	Boards       []Board          `json:"boards,omitempty"`
+	DesignSystem *DesignSystemRef `json:"design_system,omitempty"`
+	Provenance   *Provenance      `json:"provenance,omitempty"`
+	CreatedAt    time.Time        `json:"created_at"`
+	UpdatedAt    time.Time        `json:"updated_at"`
 }
 
 // Provenance 生成来源（§5.2）：脚本产物不是"Agent 手写"的，要能"重新生成"。
@@ -244,6 +249,16 @@ func (a Artifact) Validate() error {
 	}
 	if a.Latest < 0 {
 		return fmt.Errorf("artifact latest = %d, want >= 0", a.Latest)
+	}
+	// 设计系统摘要只能挂在 design 产物上（D3-A Slice 3）：挂在别的类型上说明 meta.json
+	// 被写坏了，而 UI 会据此以为一个 html 产物有 tokens。
+	if a.DesignSystem != nil {
+		if a.Type != TypeDesign {
+			return fmt.Errorf("artifact type %q must not carry a design system", a.Type)
+		}
+		if a.DesignSystem.Schema < 1 {
+			return fmt.Errorf("design system schema = %d, want >= 1", a.DesignSystem.Schema)
+		}
 	}
 	return nil
 }
