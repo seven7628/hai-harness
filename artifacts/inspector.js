@@ -89,7 +89,11 @@
     selected: [], // 当前引用集合（元素数组）
     selectedKind: '', // element / elements / text / region
     lastHoverAt: 0,
-    lastSelectionAt: 0
+    lastSelectionAt: 0,
+    // 乐观预览的补丁（D2-A）：每条 {el, kind:'text'|'style', prop, prev, next, nodes?}。
+    // 它们**不是**页面状态的一部分，而是"还没落盘的改动"，读引用时必须先还原。
+    patches: [],
+    pristine: false // withPristine 的重入闸（还原期间再读一次不该再还原一次）
   };
 
   // ————————————————————— 覆盖层（Shadow DOM，不碰页面样式） —————————————————————
@@ -462,6 +466,14 @@
   }
 
   function elementRef(el, leaf) {
+    // 乐观预览的改动（D2-A）**不能**进模型看到的引用：它是还没落盘的假象。
+    // withPristine 同步还原 → 读 → 恢复，中间没有绘制，所以用户看不到闪烁。
+    return withPristine(function () {
+      return elementRefPristine(el, leaf);
+    });
+  }
+
+  function elementRefPristine(el, leaf) {
     var pwd = isPasswordField(el);
     var text = clipText(el.textContent);
     // 密码框内的文字**一概不发**：用户可能把密码打在了非 password 的输入里，
@@ -556,6 +568,240 @@
 
   function elementLimit() {
     return state.design ? DESIGN_MAX : MAX_ELEMENTS;
+  }
+
+  // ————————————————— 乐观预览（D2-A 属性面板） —————————————————
+  //
+  // 属性面板的交互是"改完立刻看到，落盘在后面"：先在这份 DOM 上做一次可撤销的改动
+  // （乐观预览），桥确认成功 → 新版本重载把真实结果换上来；失败 → 宿主调
+  // revertPreviewOps 把页面还原并 toast。
+  //
+  // 三条纪律：
+  //  1. **可撤销**：每条改动都记下"改之前是什么"（文本是原始子节点引用，样式是
+  //     inline 的原值与优先级）。还原必须回到字节/节点级原样，不能靠 innerHTML 重建
+  //     （那会丢掉页面自己的事件监听）。
+  //  2. **不能进模型看到的 payload**：乐观改动是"还没落盘的假象"，带进 `<selection>`
+  //     会让模型照着改一个源码里不存在的值。elementRef/selectionInfo 一律走
+  //     withPristine()：临时还原 → 读 → 原样恢复（同步，中间不会有一帧绘制）。
+  //  3. **退出设计模式即撤销**：页面上的改动没有落盘就不该留在页面上（用户会以为
+  //     已经生效）。宿主重载页面后 patches 自然清空（新文档）。
+
+  var INFO_KEYS = ['font-size', 'color', 'background-color', 'margin', 'padding'];
+  var INFO_TEXT_MAX = 4000;
+
+  function patchFor(el, kind, prop) {
+    for (var i = 0; i < state.patches.length; i++) {
+      var p = state.patches[i];
+      if (p.el === el && p.kind === kind && p.prop === prop) {
+        return p;
+      }
+    }
+    return null;
+  }
+
+  function applyPatchRecord(rec) {
+    if (rec.kind === 'text') {
+      while (rec.el.firstChild) {
+        rec.el.removeChild(rec.el.firstChild);
+      }
+      rec.el.appendChild(document.createTextNode(rec.next));
+      return;
+    }
+    if (rec.nextRemove) {
+      rec.el.style.removeProperty(rec.prop);
+      return;
+    }
+    rec.el.style.setProperty(rec.prop, rec.next);
+  }
+
+  function revertPatchRecord(rec) {
+    if (rec.kind === 'text') {
+      while (rec.el.firstChild) {
+        rec.el.removeChild(rec.el.firstChild);
+      }
+      for (var i = 0; i < rec.nodes.length; i++) {
+        rec.el.appendChild(rec.nodes[i]);
+      }
+      return;
+    }
+    if (rec.prev) {
+      rec.el.style.setProperty(rec.prop, rec.prev, rec.prevPriority || '');
+    } else {
+      rec.el.style.removeProperty(rec.prop);
+    }
+  }
+
+  // elForOp 按 op 里的选择器找元素。选择器来自 selectionInfo（cssPath），宿主原样回传。
+  function elForOp(op) {
+    var sel = op && op.selector ? String(op.selector) : '';
+    if (!sel) {
+      return null;
+    }
+    try {
+      var el = document.querySelector(sel);
+      return el && el !== overlayHost() ? el : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // applyPreviewOps 在页面上做一次可撤销的乐观改动；返回 {ok, count, error?}。
+  //
+  // 只允许在设计模式里调用：面板是设计模式的一部分，别的时候改页面等于"用户没在编辑
+  // 却被改了"，而那条改动没有任何 UI 可以撤销。
+  function applyPreviewOps(ops) {
+    if (!state.design) {
+      return { ok: false, error: 'design mode is off', count: 0 };
+    }
+    var list = ops && ops.length ? ops : [];
+    if (!list.length) {
+      return { ok: false, error: 'no ops', count: 0 };
+    }
+    // 先全部解析 + 校验成 (el, op)，任何一条不成立就整批不动（不留半份预览）。
+    var targets = [];
+    for (var i = 0; i < list.length; i++) {
+      var op = list[i] || {};
+      if (op.op !== 'setText' && op.op !== 'setStyle') {
+        return { ok: false, error: 'unsupported op: ' + String(op.op || ''), count: 0 };
+      }
+      var el = elForOp(op);
+      if (!el) {
+        return { ok: false, error: 'target not found: ' + String(op.selector || ''), count: 0 };
+      }
+      if (op.op === 'setText' && el.children && el.children.length) {
+        // 与服务端同一条边界（含子元素 → UNSUPPORTED）：预览不能展示一个注定失败的改动。
+        return { ok: false, error: 'element has child elements', count: 0 };
+      }
+      targets.push({ el: el, op: op });
+    }
+    for (var j = 0; j < targets.length; j++) {
+      var t = targets[j];
+      if (t.op.op === 'setText') {
+        var rec = patchFor(t.el, 'text', '');
+        if (!rec) {
+          var nodes = [];
+          for (var k = 0; k < t.el.childNodes.length; k++) {
+            nodes.push(t.el.childNodes[k]);
+          }
+          rec = { el: t.el, kind: 'text', prop: '', nodes: nodes, prev: t.el.textContent, next: '', nextRemove: false };
+          state.patches.push(rec);
+        }
+        rec.next = String(t.op.text == null ? '' : t.op.text);
+        applyPatchRecord(rec);
+        continue;
+      }
+      var prop = String(t.op.prop || '').toLowerCase();
+      var srec = patchFor(t.el, 'style', prop);
+      if (!srec) {
+        srec = {
+          el: t.el,
+          kind: 'style',
+          prop: prop,
+          prev: t.el.style.getPropertyValue(prop),
+          prevPriority: t.el.style.getPropertyPriority(prop),
+          next: '',
+          nextRemove: false
+        };
+        state.patches.push(srec);
+      }
+      srec.nextRemove = t.op.remove === true;
+      srec.next = srec.nextRemove ? '' : String(t.op.value == null ? '' : t.op.value);
+      applyPatchRecord(srec);
+    }
+    return { ok: true, count: targets.length };
+  }
+
+  // revertPreviewOps 撤销这一批 op 在页面上留下的改动（桥失败时宿主调用）。
+  //
+  // 按 op 找到**当初记下的那条记录**再还原：同一属性被连续改两次时，记录里存的是
+  // 最早的 inline 原值，所以还原一次就回到"用户开始编辑之前"。
+  function revertPreviewOps(ops) {
+    var list = ops && ops.length ? ops : [];
+    for (var i = 0; i < list.length; i++) {
+      var op = list[i] || {};
+      var el = elForOp(op);
+      if (!el) {
+        continue; // 元素已经不在了（页面重载过）：无需还原
+      }
+      var kind = op.op === 'setText' ? 'text' : 'style';
+      var prop = kind === 'text' ? '' : String(op.prop || '').toLowerCase();
+      var rec = patchFor(el, kind, prop);
+      if (!rec) {
+        continue;
+      }
+      revertPatchRecord(rec);
+      state.patches.splice(state.patches.indexOf(rec), 1);
+    }
+    return { ok: true, remaining: state.patches.length };
+  }
+
+  // clearPreviewPatches 撤销全部乐观改动（退出设计模式/宿主主动清理）。
+  function clearPreviewPatches() {
+    var n = state.patches.length;
+    for (var i = state.patches.length - 1; i >= 0; i--) {
+      revertPatchRecord(state.patches[i]);
+    }
+    state.patches = [];
+    return { ok: true, cleared: n };
+  }
+
+  // withPristine 在"没有乐观改动"的页面上执行 fn（读引用/读样式快照用）。
+  //
+  // 同步还原 → 读 → 同步恢复：中间没有一帧绘制，用户看不到闪烁；而模型拿到的
+  // outer_html / styles / text 一定是源码里的值（纪律 2）。
+  function withPristine(fn) {
+    if (!state.patches.length || state.pristine) {
+      return fn();
+    }
+    var snapshot = state.patches.slice();
+    state.pristine = true;
+    for (var i = snapshot.length - 1; i >= 0; i--) {
+      revertPatchRecord(snapshot[i]);
+    }
+    try {
+      return fn();
+    } finally {
+      for (var j = 0; j < snapshot.length; j++) {
+        applyPatchRecord(snapshot[j]);
+      }
+      state.pristine = false;
+    }
+  }
+
+  // selectionInfo 属性面板的读模型（只读，单元素）。null = 当前不是"一个元素"的选区。
+  function selectionInfo() {
+    if (!state.design || state.selected.length !== 1 || state.selectedKind !== 'element') {
+      return null;
+    }
+    var el = state.selected[0];
+    return withPristine(function () {
+      var snap = styleSnapshot(el);
+      var styles = {};
+      for (var i = 0; i < INFO_KEYS.length; i++) {
+        if (snap[INFO_KEYS[i]]) {
+          styles[INFO_KEYS[i]] = snap[INFO_KEYS[i]];
+        }
+      }
+      var text = String(el.textContent == null ? '' : el.textContent);
+      if (text.length > INFO_TEXT_MAX) {
+        text = text.slice(0, INFO_TEXT_MAX);
+      }
+      return {
+        selector: cssPath(el),
+        dataSrc: el.getAttribute ? el.getAttribute('data-src') || '' : '',
+        tag: (el.tagName || '').toLowerCase(),
+        text: text,
+        // textEditable：含子元素的元素不能改文案（服务端 UNSUPPORTED，见 design_patch.go
+        // 文件头第 4 条）。面板据此禁用输入框并说明原因，而不是让用户改完才失败。
+        textEditable: !(el.children && el.children.length),
+        styles: styles,
+        inline: el.getAttribute ? el.getAttribute('style') || '' : '',
+        editable: !!(el.getAttribute && el.getAttribute('data-src')),
+        patched: state.patches.length,
+        artifactId: cfg.artifactId || '',
+        version: cfg.version || 0
+      };
+    });
   }
 
   function pillEl() {
@@ -739,6 +985,9 @@
     // 会出现"点选不生效但胶囊还在"的半开状态。
     state.design = false;
     hidePill();
+    // 还没落盘的乐观预览一起撤销：用户退出了设计模式，页面上的改动没有任何入口
+    // 再提交，留着它就是在骗用户"已经改了"（落盘成功的那些会被新版本重载换掉）。
+    clearPreviewPatches();
     // 设计模式关掉 = 回到"能点的预览"（§5.5）。手势拦截必须一起撤掉，否则用户
     // 以为退出了设计模式，点链接却仍然不跳转（setEnabled 自己会清高亮）。
     setEnabled(false);
@@ -1513,6 +1762,18 @@
     },
     selectBySelector: selectBySelector,
     selectBySelectors: selectBySelectors,
+    // D2-A 属性面板的三个入口（只读 / 乐观改动 / 撤销）：
+    //   selectionInfo  → {selector, dataSrc, tag, text, styles, …} 或 null
+    //   applyPreviewOps → 可撤销的 DOM 改动（**不进**引用 payload）
+    //   revertPreviewOps → 桥失败时还原
+    // clearPreviewPatches 供宿主在退出/重载前主动清理（幂等）。
+    selectionInfo: selectionInfo,
+    applyPreviewOps: applyPreviewOps,
+    revertPreviewOps: revertPreviewOps,
+    clearPreviewPatches: clearPreviewPatches,
+    patchedCount: function () {
+      return state.patches.length;
+    },
     clear: clearSelection,
     artifact: cfg,
     version: PROTOCOL_VERSION

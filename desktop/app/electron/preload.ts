@@ -138,6 +138,40 @@ export interface ArtifactCaptureReplyWire {
   code?: string
 }
 
+/**
+ * 设计模式的一条结构化改稿 op（D2-A，线格式与 artifacts.DesignOp 一致）。
+ *
+ * 渲染层只搬字段，不做解释：`old_value`/`old_text` 只出现在响应里（服务端从源码读），
+ * 撤销栈存的是服务端回的 `inverse`（原样发回来即可）。
+ */
+export interface ArtifactDesignOpWire {
+  op: 'setText' | 'setStyle'
+  selector?: string
+  data_src?: string
+  tag?: string
+  text?: string
+  prop?: string
+  value?: string
+  remove?: boolean
+  old_value?: string
+  old_text?: string
+}
+
+/** 设计模式「直接操作」的回执（`artifact_cmd_design_apply`）。 */
+export interface ArtifactDesignApplyReplyWire {
+  ok: boolean
+  artifact_id?: string
+  version?: number
+  versionId?: string
+  changed?: boolean
+  applied?: ArtifactDesignOpWire[]
+  inverse?: ArtifactDesignOpWire[]
+  files?: string[]
+  current_version?: number
+  error?: string
+  code?: string
+}
+
 // 与 main.ts 的 AppSettings 对齐（renderer 侧只读消费；写经 settings:set/provider:save/mcp:save）
 export interface ProviderCfg {
   base_url: string
@@ -419,6 +453,10 @@ const api = {
     ipcRenderer.invoke('artifact:evaluate', req) as Promise<ArtifactEvalReplyWire>,
   artifactCapture: (req: { srcPath: string; sid?: string; fullPage?: boolean; rect?: { x: number; y: number; width: number; height: number } }) =>
     ipcRenderer.invoke('artifact:capture', req) as Promise<ArtifactCaptureReplyWire>,
+  // 设计模式「直接操作」（D2-A）：属性面板的 op → bridge artifact_cmd_design_apply →
+  // 源码 + 新版本。主进程只做形状校验与转发（工作区/版本的判定在 bridge）。
+  artifactDesignApply: (req: { workspace: string; id: string; base_version: number; ops: ArtifactDesignOpWire[]; session_id?: string }) =>
+    ipcRenderer.invoke('artifact:design-apply', req) as Promise<ArtifactDesignApplyReplyWire>,
   // 选区引用上报（S1）：chip 列表 → 会话引用表；replace=true 表示"以这次为全量真值"。
   artifactSelectionSet: (req: { session_id: string; workspace?: string; refs: Record<string, unknown>[]; replace?: boolean }) =>
     ipcRenderer.invoke('artifact:selection-set', req) as Promise<ArtifactWriteReplyWire>,
@@ -552,6 +590,7 @@ export interface HostApi {
   artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }) => Promise<ArtifactPreviewReplyWire>
   artifactEvaluate: (req: { srcPath: string; sid?: string; expr: string; timeoutMs?: number }) => Promise<ArtifactEvalReplyWire>
   artifactCapture: (req: { srcPath: string; sid?: string; fullPage?: boolean; rect?: { x: number; y: number; width: number; height: number } }) => Promise<ArtifactCaptureReplyWire>
+  artifactDesignApply: (req: { workspace: string; id: string; base_version: number; ops: ArtifactDesignOpWire[]; session_id?: string }) => Promise<ArtifactDesignApplyReplyWire>
   artifactSelectionSet: (req: { session_id: string; workspace?: string; refs: Record<string, unknown>[]; replace?: boolean }) => Promise<ArtifactWriteReplyWire>
   artifactExport: (req: { workspace: string; id: string; version?: number; format: string }) => Promise<ArtifactExportReplyWire>
   artifactCover: (req: { id: string; version?: number }) => Promise<ArtifactCoverReplyWire>

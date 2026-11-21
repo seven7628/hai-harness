@@ -708,6 +708,67 @@ export interface ArtifactCaptureReply {
   code?: string
 }
 
+/**
+ * 设计模式的一条结构化改稿 op（D2-A，服务端实现见 artifacts/design_patch.go）。
+ *
+ * 定位用 `data_src`（预览页注入的 `rel:line:col`）；没有它时只允许 `#id` 选择器降级。
+ * `remove:true` 表示"删掉这条 inline 声明"（撤销一条原本不存在的声明时服务端会这样回）。
+ * `old_value` / `old_text` **只在响应里有**：旧值必须由服务端从源码读，客户端不推断
+ * （否则会把 computed style 冻成 inline）。
+ */
+export interface ArtifactDesignOp {
+  op: 'setText' | 'setStyle'
+  selector?: string
+  data_src?: string
+  tag?: string
+  text?: string
+  prop?: string
+  value?: string
+  remove?: boolean
+  old_value?: string
+  old_text?: string
+}
+
+/**
+ * 设计模式「直接操作」的回执（`artifact_cmd_design_apply`）。
+ *
+ * `applied` / `inverse` 一一对应、顺序相同，且 `data_src` 已重算成**新版本**里的行列 ——
+ * 撤销栈直接存 inverse，撤销时原样发回来（§17.6：撤销栈在客户端，服务端不保留历史）。
+ * `changed:false` 表示这次改稿没有改变字节（不产生空版本，version 仍是 base_version）。
+ */
+export interface ArtifactDesignApplyReply {
+  ok: boolean
+  artifact_id?: string
+  version?: number
+  versionId?: string
+  changed?: boolean
+  applied?: ArtifactDesignOp[]
+  inverse?: ArtifactDesignOp[]
+  files?: string[]
+  /** VERSION_CONFLICT 时带当前最新版本（前端提示"这一版已过期，请刷新"）。 */
+  current_version?: number
+  error?: string
+  code?: string
+}
+
+/** 属性面板的读模型（inspector.js 的 `selectionInfo()`）。 */
+export interface ArtifactSelectionInfo {
+  selector: string
+  dataSrc: string
+  tag: string
+  text: string
+  /** 含子元素的元素不能直接改文案（服务端会回 UNSUPPORTED）。 */
+  textEditable: boolean
+  styles: Record<string, string>
+  /** 元素自己的 inline style 原文（面板据此区分"这条样式来自 inline 还是级联"）。 */
+  inline: string
+  /** 有 data-src 才能精确落到源码行；没有就只能当引用（§7.5）。 */
+  editable: boolean
+  patched: number
+  artifactId: string
+  version: number
+}
+
 export interface Transport {
   start(workspace: string): Promise<{ ok: boolean; error?: string }>
   pickWorkspace(): Promise<string | null>
@@ -824,6 +885,14 @@ export interface Transport {
    * （读版本 blob）都以它为前提，缺了就静默降级为"只有元素、没有源码"。
    */
   artifactSelectionSet(req: { session_id: string; workspace?: string; refs: Record<string, unknown>[]; replace?: boolean }): Promise<ArtifactWriteReply>
+  /**
+   * 设计模式「直接操作」：把属性面板的 op 落到源码并发布新版本（D2-A）。
+   *
+   * `base_version` 必须是**用户眼前那一版**（bridge 用它挡"这一版已过期"）：不等就回
+   * VERSION_CONFLICT + current_version，前端提示刷新而不是把改动硬塞进别的版本。
+   * 成功时返回新版本与 inverse（撤销栈的原料）。
+   */
+  artifactDesignApply(req: { workspace: string; id: string; base_version: number; ops: ArtifactDesignOp[]; session_id?: string }): Promise<ArtifactDesignApplyReply>
   /** 导出一个版本快照（html / markdown / zip）到 `<ws>/.artifacts/exports/`。 */
   artifactExport(req: { workspace: string; id: string; version?: number; format: string }): Promise<ArtifactExportReply>
   artifactCover(req: { id: string; version?: number }): Promise<ArtifactCoverReply>

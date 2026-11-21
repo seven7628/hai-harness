@@ -3842,6 +3842,30 @@ W2-8「Design Mode」按 `docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md` 落地的第
 - 真机 `capturePage` 的元素裁切/整视图截图已由 Electron 原生 e2e 实跑通过（Retina 返回物理像素，781×49 DIP → 1562×98）；`full_page` 也已实现：主进程 CDP `Page.captureScreenshot` + `captureBeyondViewport`，877×1827 > 766 视口。
 - Design type 画布（§17）后置 D3；SVG 壳、面包屑/↑↓/祖先段点击与多选恢复高亮已在 D1 落地。
 
+## 30. D2-A 实施记录（2026-11-21）
+
+**直接操作（属性面板 → 源码 → 新版本）已落地，不经过模型。**
+
+| 项 | 事实 |
+|---|---|
+| 命令 | `artifact_cmd_design_apply`；IPC `artifact:design-apply`；transport `artifactDesignApply` |
+| op | `setText` / `setStyle`（font-size/color/background-color/margin/padding）；一次 ≤20 条；服务端事务 apply |
+| 写序 | 版本 blob 为基线；磁盘必须等于 blob；临时文件+rename；`Store.Publish` 出版本；失败回滚源码 |
+| 撤销 | 服务端读出的 inverse；每 srcPath 栈上限 20；撤销/重做产生新版本；外部发布冲突清栈 + toast |
+| 钉住标签 | 改完切到 `@vN+1`，设计态/撤销栈搬走，旧标签关闭；失败回退 |
+| 验证 | `go test ./desktop/bridge` 185s 全绿；`test:artifact-design` 97 项；Electron 原生 e2e 36 项 |
+
+**实现偏差 / 边界**
+
+1. 样式只写 inline `style`；规则级（CDP matched styles）、class 替换、颜色选择器不在 D2-A。
+2. `setText` 只支持纯文本元素；含子元素回 `UNSUPPORTED`。
+3. 无 `data-src` 只回退 `#id`/`tag#id`。
+4. 改稿暂只支持入口同目录文件（递归闭包在 D3-A）；入口外文件明确拒绝，避免发布时静默丢文件。
+5. 撤销栈只在内存；版本历史是持久记录。
+6. 面板一次只发单元素批次（服务端支持多文件/多元素）。
+
+**D2-B 剩余**：CDP matched styles、规则级/class 样式、tokens lint 的 UI 联动、拖拽 resize。
+
 ---
 ---
 

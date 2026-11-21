@@ -130,6 +130,9 @@ export function electronTransport(): Transport {
       typeof d.artifactEvaluate === 'function' ? d.artifactEvaluate(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     artifactCapture: (req) =>
       typeof d.artifactCapture === 'function' ? d.artifactCapture(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
+    // D2-A：属性面板落盘。旧 preload 缺方法 → unsupported（面板提示不可用），绝不假装成功。
+    artifactDesignApply: (req) =>
+      typeof d.artifactDesignApply === 'function' ? d.artifactDesignApply(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     sttTranscribe: (audio, mimeType) => d.sttTranscribe({ audio, mimeType }),
     // 右栏终端（docs/TERMINAL_DESIGN.md §5.1）：控制面三条。这里只做「桥 data → 结构化
     // 结果」的映射；**不抛** —— 形状不对与业务失败对面板来说是同一件事。

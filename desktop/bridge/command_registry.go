@@ -258,6 +258,13 @@ const (
 	// chip 不进正文，所以重试、队列、历史回放、子 agent 通道才能自然一致。
 	CmdArtifactSelection Command = "artifact_cmd_selection"
 
+	// CmdArtifactDesignApply 设计模式的「直接操作」落盘（Design Mode D2-A）。
+	//
+	// 与 artifact_cmd_selection 的分工：selection 只说"用户选中了什么"（引用，给模型看）；
+	// design_apply 是"用户直接改了什么"（结构化 op，落源码 + 发布新版本，不经过模型）。
+	// 两者都不进聊天正文 —— 一个是给模型的上下文，一个根本不需要模型。
+	CmdArtifactDesignApply Command = "artifact_cmd_design_apply"
+
 	// CmdArtifactPreviewEvalResult 预览视图内 JS 求值的**回包**（内部命令，仅渲染层用）。
 	//
 	// 为什么不进 UI 的 command 白名单：它没有用户语义，只有"把结果交回等待中的工具"。

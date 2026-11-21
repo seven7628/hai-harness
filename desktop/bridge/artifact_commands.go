@@ -74,6 +74,13 @@ const (
 	codeArtifactVersionGone    = "VERSION_GONE"
 	codeArtifactVersionCorrupt = "VERSION_CORRUPT"
 	codeArtifactReadOnly       = "READONLY"
+	// codeArtifactVersionConflict base_version 已过期（§6.7）：用户看到的版本与
+	// Latest 不一致（别人发布过，或源码被别处改过）。前端要提示"这一版已过期，请刷新"，
+	// 而不是把用户的改动硬塞进一个已经不是它的版本。
+	codeArtifactVersionConflict = "VERSION_CONFLICT"
+	// codeOldStrNotFound 定位失败（§6.7）：设计模式改稿时 data-src 指的位置上不是那个
+	// 元素。与工具侧同名同义 —— 前端/模型看到同一个码就该做同一件事（刷新后重试）。
+	codeOldStrNotFound = "OLD_STR_NOT_FOUND"
 	// codeArtifactUnsupported 格式/产物类型不在导出矩阵里（§16.1 的 design→Markdown）。
 	// 与 BAD_REQUEST 分开：前者是"这个组合永远不行"，后者是"这次参数写错了"。
 	codeArtifactUnsupported = "UNSUPPORTED"
@@ -107,6 +114,8 @@ func (m *manager) dispatchArtifactCommands(c command) bool {
 		m.artifactCmdCover(c)
 	case CmdArtifactSelection:
 		m.artifactCmdSelection(c)
+	case CmdArtifactDesignApply:
+		m.artifactCmdDesignApply(c)
 	case CmdArtifactPreviewEvalResult:
 		m.artifactCmdPreviewEvalResult(c)
 	case CmdArtifactPreviewShotResult:

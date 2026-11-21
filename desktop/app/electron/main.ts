@@ -2214,6 +2214,51 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     }, ARTIFACT_CMD_TIMEOUT_MS)
     return { ok: r.ok, ...(r.error ? { error: r.error } : {}), ...(r.code ? { code: r.code } : {}) }
   })
+  // 设计模式「直接操作」（D2-A）：属性面板的 op → bridge artifact_cmd_design_apply。
+  //
+  // 为什么不在渲染层直接改源码：用户手势的落盘必须和 Agent 走**同一条写序**
+  // （先写产物区源码，再 Store.Publish 出版本），主进程只做形状校验与转发。
+  // base_version 原样带下去：版本是否过期只有 bridge（持有版本库）说了算。
+  ipcMain.handle('artifact:design-apply', async (e, req: { workspace?: string; id?: string; base_version?: number; ops?: unknown[]; session_id?: string } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const workspace = String(req?.workspace ?? '').trim()
+    const id = String(req?.id ?? '').trim()
+    if (!workspace) return { ok: false, error: 'artifact_design_apply: 缺少 workspace', code: 'BAD_REQUEST' }
+    if (!id) return { ok: false, error: 'artifact_design_apply: 缺少 id', code: 'BAD_REQUEST' }
+    const baseVersion = Number(req?.base_version)
+    if (!Number.isFinite(baseVersion) || baseVersion < 1) {
+      return { ok: false, error: 'artifact_design_apply: base_version 必须 >= 1', code: 'BAD_REQUEST' }
+    }
+    if (!Array.isArray(req?.ops) || req.ops.length === 0) {
+      return { ok: false, error: 'artifact_design_apply: ops 为空', code: 'BAD_REQUEST' }
+    }
+    const sessionID = String(req?.session_id ?? '').trim()
+    const r = await sendArtifactCommand('artifact_cmd_design_apply', {
+      workspace, id, base_version: baseVersion, ops: req.ops,
+      ...(sessionID ? { session_id: sessionID } : {}),
+    }, ARTIFACT_CMD_TIMEOUT_MS)
+    const data = (r.data ?? {}) as Record<string, unknown>
+    if (!r.ok) {
+      return {
+        ok: false,
+        error: r.error ?? '改稿失败',
+        ...(r.code ? { code: r.code } : {}),
+        // VERSION_CONFLICT 的当前版本在 data 里：前端要据此提示"已过期，请刷新"。
+        ...(typeof data.current_version === 'number' ? { current_version: data.current_version } : {}),
+      }
+    }
+    const ops = (v: unknown) => (Array.isArray(v) ? (v as Record<string, unknown>[]) : [])
+    return {
+      ok: true,
+      ...(typeof data.artifact_id === 'string' ? { artifact_id: data.artifact_id } : {}),
+      ...(typeof data.version === 'number' ? { version: data.version } : {}),
+      ...(typeof data.version_id === 'string' ? { versionId: data.version_id } : {}),
+      changed: data.changed === true,
+      applied: ops(data.applied),
+      inverse: ops(data.inverse),
+      files: Array.isArray(data.files) ? data.files.map((x) => String(x)) : [],
+    }
+  })
   // 导出（§16）：命令面把文件写到 `<ws>/.artifacts/exports/`，这里只做形状校验与转发。
   // format 不在闭集里就**不**发请求（bridge 会回 UNSUPPORTED，但一个本地可判的错不该
   // 白跑一次 IPC + 一条 bridge 往返）。

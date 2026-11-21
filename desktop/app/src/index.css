@@ -15821,3 +15821,91 @@ body.is-electron .page-head {
   cursor: pointer;
 }
 .artifact-quick-btn:hover { color: var(--text-1); border-color: var(--accent); }
+/* —— D2-A 属性面板（设计模式「直接操作」）——
+   紧凑两行网格：文案占一整行，5 条样式按 2 列铺开。刻意不用浮层（原生视图恒合成在
+   DOM 之上，§17.11）：面板占布局高度，视图自动下移。颜色全走主题变量。 */
+.art-design-panel {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2, color-mix(in srgb, var(--ink) 4%, transparent));
+  font-size: 11px;
+}
+.art-design-panel .adp-hd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.art-design-panel .adp-title {
+  font-weight: 600;
+  color: var(--text-1);
+}
+/* 元素身份（tag · data-src）：等宽 + 可截断 —— 这是"我正在改谁"的唯一回执。 */
+.art-design-panel .adp-tag {
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3, var(--text-2));
+  font-size: 10px;
+  opacity: 0.8;
+}
+.art-design-panel .adp-act {
+  width: auto;
+  padding: 0 6px;
+  font-size: 11px;
+  border: 1px solid var(--border);
+}
+.art-design-panel .adp-hint {
+  color: var(--text-3, var(--text-2));
+  font-size: 10px;
+  line-height: 1.4;
+}
+.art-design-panel .adp-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 10px;
+}
+.art-design-panel .adp-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.art-design-panel .adp-row-text {
+  grid-column: 1 / -1;
+  align-items: flex-start;
+}
+.art-design-panel .adp-label {
+  flex: 0 0 48px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.art-design-panel .adp-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg, transparent);
+  color: var(--text-1);
+  font-size: 11px;
+}
+.art-design-panel .adp-textarea {
+  height: auto;
+  padding: 3px 6px;
+  line-height: 1.45;
+  resize: vertical;
+}
+.art-design-panel .adp-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.art-design-panel .adp-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

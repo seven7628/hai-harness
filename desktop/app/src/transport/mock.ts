@@ -1,4 +1,4 @@
-import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult, ArtifactListItem, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactVersionItem, ArtifactVerify, ArtifactEvalReply, ArtifactCaptureReply } from './types'
+import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult, ArtifactListItem, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactVersionItem, ArtifactVerify, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignApplyReply } from './types'
 import type { BridgeCommand } from '../store/events'
 import type { MCPProjectInfo, MCPProjectServer, HookSectionView } from '../store/useAppStore'
 import currentProjectReadmeZh from '../../../../README.zh-CN.md?raw'
@@ -2773,6 +2773,11 @@ class MockTransport implements Transport {
   }
   async artifactCapture(): Promise<ArtifactCaptureReply> {
     return { ok: false, error: '浏览器预览模式不支持预览截图（需桌面端）', code: 'UNSUPPORTED' }
+  }
+  // 设计模式「直接操作」（D2-A）：浏览器档没有预览视图，也就没有 data-src / 源码改稿
+  // 的能力 —— 与上面两条同一口径，如实回 UNSUPPORTED，绝不假装改成功。
+  async artifactDesignApply(): Promise<ArtifactDesignApplyReply> {
+    return { ok: false, error: '浏览器预览模式不支持直接改稿（需桌面端）', code: 'UNSUPPORTED' }
   }
 
   // xlsx 工作簿预览（mock）：不真转（无 Python/浏览器渲染），直接给一个失败结果并说明

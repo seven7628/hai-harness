@@ -770,7 +770,7 @@ sequenceDiagram
 |---|---|---|---|
 | **D0 打通** | B1–B6、B9、B10；Electron evaluate；工具栏设计开关；chip 字段链路；`<source>` 富化；consumed | **3–4** | HTML 产物能「点选 → chip → 发送 → 模型拿到 data_src + 源码行 → artifact_edit 成功」 |
 | **D1 精度** | B7/B8；`preview_screenshot`；chip 重定位与恢复高亮；SVG 壳；`inspector_ready` 降级；Electron 原生 e2e | **4–6** | 改稿后 chip 自动升版或红标；截图回灌模型；SVG 可选元素 |
-| **D2 直接操作** | 结构化 op（setText/setStyle/class）、属性面板、撤销（revert 命令）、CDP matched styles、tokens lint | **8–12** | 用户不打字也能改颜色/字号；撤销一步到位 |
+| **D2 直接操作** | D2-A 已落地：setText/setStyle、属性面板、乐观预览、撤销/重做、事务落盘；D2-B：class/规则级样式、CDP matched styles、tokens lint | **8–12** | 用户不打字也能改颜色/字号；撤销一步到位 |
 | **D3 Design type** | §17 画板、stamping、变体对比、设计系统 | **10–14** | 多画板 + tokens 约束闭环 |
 
 一期只承诺 **D0 + D1（7–10 人日）**，对应研究稿 B 阶段；D2/D3 不在本次排期。
@@ -2820,6 +2820,50 @@ D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全�
   回归见 `scripts/test-right-panel-tabs.mjs` L16–L18。
 
 D1 的验收项已全部闭环（e2e / 截图 / full_page / 面包屑 / 多选 / SVG 壳）；D2 直接操作与 D3 画布仍后置。
+
+## 20. D2-A 直接操作实施记录（2026-11-21）
+
+D2-A 把「选中 → 聊天里描述」扩展成「选中 → 属性面板直接改 → 新版本」，全程不经过模型。
+
+### 20.1 交付
+
+| 层 | 内容 |
+|---|---|
+| Inspector | `selectionInfo()` 读模型；`applyPreviewOps()` / `revertPreviewOps()` / `clearPreviewPatches()`；乐观补丁可逐条还原，且 `elementRef`/`selectionInfo` 走 `withPristine()`，**不会把未落盘的假象发给模型** |
+| 渲染层 | `ArtifactDesignPanel`：文案 + font-size/color/background-color/margin/padding；失焦/Enter 应用；撤销/重做按钮与深度；钉住版本提示 |
+| IPC / transport | `artifact:design-apply` → `artifactDesignApply` |
+| Bridge | `artifact_cmd_design_apply`：`base_version` 闸 → 版本 blob 为基线 → 磁盘必须与 blob 一致 → 内存事务 apply → 临时文件+rename → `Store.Publish` → 发布事件/SSE reload |
+| Go | `artifacts.ApplyDesignOps` / `ParseDataSrc` / `DesignOp`；`setText`/`setStyle`；服务端读出的 inverse；`data_src` 在新源码上重算 |
+| 撤销 | 每 srcPath 一个栈（上限 20）；撤销/重做都产生**新版本**，不回退版本号；外部发布导致 `VERSION_CONFLICT` 时明确清栈 + toast |
+
+### 20.2 行为与边界
+
+- 钉住版本（点卡片打开的 `artifact:<id>@vN`）也能改：改完自动切到 `@vN+1`，设计态/撤销栈一起搬走，旧标签关闭；打开失败回退。
+- `setText` 只支持**纯文本元素**；含子元素 → `UNSUPPORTED`（面板提前禁用）。
+- 样式只写 **inline `style`**；外部 CSS / Tailwind class / 作用域规则不在 D2-A（需要 CDP matched styles，D2-B）。
+- 无 `data-src` 时只回退到 `#id` / `tag#id`；其它选择器 → `OLD_STR_NOT_FOUND`。
+- 改稿暂只支持**入口同目录**文件；递归闭包在 D3-A（见 §20.4）。
+- 撤销栈只在内存；版本历史才是持久记录。
+
+### 20.3 验证
+
+| 项 | 结果 |
+|---|---|
+| `go build ./...` | 通过 |
+| `go test ./artifacts` | 通过 |
+| `go test ./desktop/bridge` | **185s 全绿** |
+| 两套 `tsc --noEmit` | 0 错误 |
+| `test:artifact-design` | **97 项** |
+| `test:right-panel-tabs` | 241 项 |
+| `test:artifact-selection` / `tab` / `export` | 26 / 30 / 18 |
+| Electron 原生 e2e | **36 项**，含面板真改文案 → v2 落盘 → 撤销 → v3 源码还原 |
+
+### 20.4 已知缺口 / D3 交接
+
+1. 递归闭包：D2 沿用入口目录非递归；D3-A `artifacts.Closure` 落地后放开（当前编辑入口同目录之外会明确拒绝，避免静默丢文件）。
+2. 规则级样式（CDP matched styles）、颜色选择器、拖拽 resize、token 下拉：D2-B / D3-B。
+3. 撤销栈不持久化（重启丢失）；版本历史仍可回看。
+4. 多文件 op 批处理服务端已支持，面板一次只发单元素批次。
 
 ---
 

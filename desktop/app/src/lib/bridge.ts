@@ -16,7 +16,7 @@
  * `await import(...)` 之前注入，正是这个原因）。
  */
 
-import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactEvalReply, ArtifactCaptureReply } from '../transport/types'
+import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply } from '../transport/types'
 
 export type DesktopApi = {
   startupMark: (phase: string) => Promise<boolean>
@@ -142,6 +142,12 @@ export type DesktopApi = {
    */
   artifactEvaluate: (req: { srcPath: string; expr: string; timeoutMs?: number }) => Promise<ArtifactEvalReply>
   artifactCapture: (req: { srcPath: string; rect?: { x: number; y: number; width: number; height: number } }) => Promise<ArtifactCaptureReply>
+  /**
+   * 设计模式「直接操作」（D2-A）：属性面板的 op → bridge `artifact_cmd_design_apply`。
+   * 成功时回新版本 + inverse（撤销栈原料）；失败按 code 分支（VERSION_CONFLICT 带
+   * current_version，OLD_STR_NOT_FOUND 表示元素在当前版本里定位不到了）。
+   */
+  artifactDesignApply: (req: { workspace: string; id: string; base_version: number; ops: ArtifactDesignOp[]; session_id?: string }) => Promise<ArtifactDesignApplyReply>
   /** 选区引用上报（S1）：chip 列表 → 会话引用表（replace = 全量真值）。 */
   artifactSelectionSet: (req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }) => Promise<ArtifactWriteReply>
   /** 导出一个版本快照（html / markdown / zip）。结果写在 `<ws>/.artifacts/exports/`。 */

@@ -25,6 +25,7 @@ import { useAppStore } from '../store/useAppStore'
 import type { WebTabInstance } from '../store/useAppStore'
 import type { SurfaceRenderContext } from '../surfaces/types'
 import { bridge } from '../lib/bridge'
+import { ArtifactDesignPanel } from './ArtifactDesignPanel'
 
 // embedRectOf 已提到 lib/embedRect.ts（R08b：pdf 预览面板也要驱动同一个原生视图）。
 // 那段注释解释了为什么「量不到」必须返回 undefined 而不是钳成 80×80 —— 看它，别在这里重写。
@@ -441,6 +442,12 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
               <button className="bt-nav" onClick={onExportArtifact} title={t('artifacts.page.exportHtml')} aria-label={t('artifacts.page.export')}>⤓</button>
               <button className="bt-nav" onClick={() => void bridge?.embedReload()} aria-label={t('browser.nav.reload')} title={t('browser.nav.reload')}>⟳</button>
             </div>
+          )}
+          {/* D2-A 属性面板：设计模式开 + 恰好一个元素选中时才出现（可见性由页面自己的
+              selectionInfo 决定，不看全局 chip —— chip 是跨产物共享的）。放在工具条与
+              `.browser-shot` 之间，占掉的高度会让原生视图自动下移，不盖住面板。 */}
+          {!toolbarHidden && isArtifact && tab.srcPath && designOn && (
+            <ArtifactDesignPanel srcPath={tab.srcPath} />
           )}
           {embeddedMode && aiActive && lastAction && <div className="btab-action mono">{lastAction}</div>}
           {/* R08d：降级横幅。放在 .browser-shot **之上**：原生视图的矩形由 embedRectOf(shotRef)

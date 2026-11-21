@@ -32,12 +32,24 @@ global.localStorage = {
   removeItem: (k) => mem.delete(k),
 }
 
-const calls = { preview: [], open: [], evaluate: [], capture: [], selectionSet: [] }
+const calls = { preview: [], open: [], evaluate: [], capture: [], selectionSet: [], designApply: [] }
 const DESIGN_OK = {
   mode: 'html', reason: 'HTML_OK', editable: true,
   entry: 'artifacts/landing/index.html', type: 'html', partial: false, max_elements: 8,
 }
 let previewReply = null
+// D2-A：previewLatest 跟着 design_apply 的新版本走 —— 应用成功后再 openArtifactTab 时
+// mock 的 artifactPreview 必须回**新**版本，否则 viewMeta 会退回旧版（真实 bridge 会回最新）。
+let previewLatest = 3
+// 属性面板的读模型（模拟 inspector 的 selectionInfo()）。
+let selectionInfoReply = {
+  selector: '#hero', dataSrc: 'artifacts/landing/index.html:4:3', tag: 'h1',
+  text: 'Hello', textEditable: true,
+  styles: { 'font-size': '24px', color: 'rgb(0, 0, 0)', 'background-color': 'rgba(0, 0, 0, 0)', margin: '0px', padding: '0px' },
+  inline: '', editable: true, patched: 0, artifactId: 'art_1', version: 3,
+}
+// design_apply 的回执（测试逐个覆盖）。
+let designApplyReply = null
 global.window = {
   desktop: {
     command: async () => ({ ok: true }),
@@ -45,7 +57,7 @@ global.window = {
       calls.preview.push(req)
       return previewReply ?? {
         ok: true, url: `http://127.0.0.1:1/art/${req.id}/index.html`,
-        version: req.version ?? 3, versionId: 'vid3', design: DESIGN_OK,
+        version: req.version ?? previewLatest, versionId: `vid${req.version ?? previewLatest}`, design: DESIGN_OK,
       }
     },
     artifactGet: async () => ({ ok: true, versions: [{ version: 3, versionId: 'vid3' }], files: [], artifact: { id: 'art_1', latest: 3 } }),
@@ -56,7 +68,28 @@ global.window = {
     embedStatus: async () => ({ ready: true, visible: true, attached: true, targets: [], activeId: null }),
     artifactEvaluate: async (req) => {
       calls.evaluate.push(req)
+      const expr = String(req.expr ?? '')
+      // 页面侧三个 D2-A 入口按表达式分派（真实实现见 artifacts/inspector.js）：
+      //   selectionInfo()      → 读模型
+      //   applyPreviewOps(ops) → {ok, count}
+      //   revertPreviewOps()   → {ok, remaining}
+      if (expr.includes('.selectionInfo')) return { ok: true, value: selectionInfoReply }
+      if (expr.includes('.applyPreviewOps')) return { ok: true, value: { ok: true, count: 1 } }
+      if (expr.includes('.revertPreviewOps')) return { ok: true, value: { ok: true, remaining: 0 } }
       return { ok: true, value: true }
+    },
+    artifactDesignApply: async (req) => {
+      calls.designApply.push(req)
+      if (designApplyReply) return designApplyReply
+      const version = (req.base_version ?? 0) + 1
+      previewLatest = version
+      return {
+        ok: true, artifact_id: req.id, version, versionId: `vid${version}`, changed: true,
+        applied: req.ops, inverse: req.ops.map((op) => (op.op === 'setText'
+          ? { op: 'setText', selector: op.selector, data_src: op.data_src, tag: op.tag, text: 'Hello' }
+          : { op: 'setStyle', selector: op.selector, data_src: op.data_src, tag: op.tag, prop: op.prop, remove: true })),
+        files: ['artifacts/landing/index.html'],
+      }
     },
     artifactCapture: async (req) => {
       calls.capture.push(req)
@@ -102,13 +135,27 @@ function reset() {
   calls.evaluate.length = 0
   calls.capture.length = 0
   calls.selectionSet.length = 0
+  calls.designApply.length = 0
   previewReply = null
+  previewLatest = 3
+  designApplyReply = null
+  selectionInfoReply = {
+    selector: '#hero', dataSrc: 'artifacts/landing/index.html:4:3', tag: 'h1',
+    text: 'Hello', textEditable: true,
+    styles: { 'font-size': '24px', color: 'rgb(0, 0, 0)', 'background-color': 'rgba(0, 0, 0, 0)', margin: '0px', padding: '0px' },
+    inline: '', editable: true, patched: 0, artifactId: 'art_1', version: 3,
+  }
   useAppStore.setState({
     workspace: WS,
     activeSessionId: SID,
     artifactDesign: {},
     artifactChips: [],
     artifactChipGone: {},
+    artifactSelectionInfo: {},
+    artifactDesignPatches: {},
+    artifactDesignHistory: {},
+    artifactDesignBusy: {},
+    artifactViewMeta: {},
     toasts: [],
     toast: null,
   })
@@ -226,7 +273,164 @@ async function main() {
   assert(calls.capture.at(-1)?.fullPage === undefined,
     `普通截图不能带 fullPage：${JSON.stringify(calls.capture.at(-1))}`)
 
-  console.log(`PASS ${pass} 项断言（D0 设计模式状态机）`)
+  // ===== ⑧ D2-A：乐观预览 → 落盘 → 新版本（顺序与 base_version 都不能错）=====
+  reset()
+  await openAndToggle('art_1')
+  inspect({ type: 'inspector_enabled', payload: {} })
+  useAppStore.setState({
+    artifactChips: [{ key: 'art_1:element:index.html:#hero', refId: 'ref_a', artifactId: 'art_1', version: 3, page: 'index.html', kind: 'element', selector: '#hero', label: 'h1' }],
+  })
+  calls.evaluate.length = 0
+  const info = await useAppStore.getState().refreshDesignSelection(srcOf('art_1'))
+  assert(info?.selector === '#hero' && info?.dataSrc === 'artifacts/landing/index.html:4:3',
+    `selectionInfo 必须原样落到 store（面板的读模型只有这一个来源）：${JSON.stringify(info)}`)
+  assert((calls.evaluate.at(-1)?.expr ?? '').includes('selectionInfo'),
+    `读属性必须走页面的 selectionInfo()：${calls.evaluate.at(-1)?.expr}`)
+  calls.evaluate.length = 0
+  calls.designApply.length = 0
+  const ops = [{ op: 'setText', selector: '#hero', data_src: 'artifacts/landing/index.html:4:3', tag: 'h1', text: 'Hi there' }]
+  const res = await useAppStore.getState().applyArtifactDesignOps(srcOf('art_1'), ops)
+  assert(res.ok && res.version === 4, `改稿应成功并回新版本：${JSON.stringify(res)}`)
+  const exprs = calls.evaluate.map((c) => c.expr)
+  const iPreview = exprs.findIndex((e) => e.includes('applyPreviewOps'))
+  assert(iPreview >= 0, `必须先做乐观预览（applyPreviewOps）：${exprs.join(' | ')}`)
+  assert(calls.designApply.length === 1, `一次改稿只发一条 design_apply：${calls.designApply.length}`)
+  const req1 = calls.designApply[0]
+  assert(req1.base_version === 3,
+    `base_version 必须是**用户眼前那一版**（不是 latest 猜测）：${JSON.stringify(req1)}`)
+  assert(req1.workspace === WS && req1.id === 'art_1' && req1.ops.length === 1,
+    `design_apply 的入参形状不对：${JSON.stringify(req1)}`)
+  assert(req1.session_id === SID, `design_apply 必须带会话（发布事件要落回这个会话）：${JSON.stringify(req1)}`)
+  const st1 = useAppStore.getState()
+  assert((st1.artifactDesignPatches[srcOf('art_1')] ?? []).length === 1,
+    `乐观预览必须记账（新版本重载后才清）：${JSON.stringify(st1.artifactDesignPatches)}`)
+  assert(st1.artifactViewMeta[srcOf('art_1')]?.version === 4,
+    `改稿成功后 viewMeta 必须前移（下一次改稿的 base_version 靠它）：${JSON.stringify(st1.artifactViewMeta[srcOf('art_1')])}`)
+  const hist1 = st1.artifactDesignHistory[srcOf('art_1')]
+  assert(hist1?.undo?.length === 1 && hist1.undo[0].version === 4 && hist1.undo[0].inverseOps.length === 1,
+    `必须压一条撤销记录（version = 改稿后的版本）：${JSON.stringify(hist1)}`)
+  assert(hist1.undo[0].inverseOps[0].text === 'Hello',
+    `逆操作必须来自服务端（不是前端推断）：${JSON.stringify(hist1.undo[0].inverseOps)}`)
+
+  // 新版本重载（inspector_ready）→ 乐观补丁记账清空 + 属性重读。
+  calls.evaluate.length = 0
+  inspect({ type: 'inspector_ready', payload: {} })
+  await sleep(30)
+  const st2 = useAppStore.getState()
+  assert((st2.artifactDesignPatches[srcOf('art_1')] ?? []).length === 0,
+    `新版本重载后必须清掉乐观补丁记账（否则面板永远显示"未保存"）：${JSON.stringify(st2.artifactDesignPatches)}`)
+  assert((calls.evaluate.map((c) => c.expr).join('\n')).includes('selectionInfo'),
+    `重载后必须重读属性（DOM 已换成新版本）：${calls.evaluate.map((c) => c.expr).join(' | ')}`)
+
+  // ===== ⑨ 桥失败：还原预览 + toast + 不留撤销记录 =====
+  reset()
+  await openAndToggle('art_1')
+  inspect({ type: 'inspector_enabled', payload: {} })
+  calls.evaluate.length = 0
+  designApplyReply = { ok: false, error: '这一版已过期', code: 'VERSION_CONFLICT', current_version: 7 }
+  const bad = await useAppStore.getState().applyArtifactDesignOps(srcOf('art_1'), ops)
+  assert(!bad.ok && bad.code === 'VERSION_CONFLICT', `失败必须原样回错误码：${JSON.stringify(bad)}`)
+  const exprs2 = calls.evaluate.map((c) => c.expr)
+  assert(exprs2.some((e) => e.includes('revertPreviewOps')),
+    `桥失败必须还原乐观预览（不能留半份改动）：${exprs2.join(' | ')}`)
+  assert((useAppStore.getState().artifactDesignPatches[srcOf('art_1')] ?? []).length === 0,
+    '失败后不能留下补丁记账')
+  assert(!useAppStore.getState().artifactDesignHistory[srcOf('art_1')],
+    '失败不能压撤销记录')
+  const toastMsg = String(useAppStore.getState().toast?.msg ?? '')
+  assert(toastMsg.includes('7'), `VERSION_CONFLICT 的 toast 要说明当前版本（用户该做的是刷新）：${toastMsg}`)
+  assert(useAppStore.getState().artifactDesignBusy[srcOf('art_1')] === false,
+    '失败后 busy 必须复位（否则面板永久禁用）')
+
+  // ===== ⑩ 撤销/重做：发 inverse 作为**新版本**，redo 再发原 ops =====
+  reset()
+  await openAndToggle('art_1')
+  inspect({ type: 'inspector_enabled', payload: {} })
+  calls.designApply.length = 0
+  await useAppStore.getState().applyArtifactDesignOps(srcOf('art_1'), ops)
+  assert(calls.designApply.length === 1 && calls.designApply[0].base_version === 3, '第一次改稿 base=3')
+  calls.designApply.length = 0
+  const undoRes = await useAppStore.getState().undoArtifactDesign(srcOf('art_1'))
+  assert(undoRes.ok && undoRes.version === 5, `撤销应产生新版本（不回退版本号）：${JSON.stringify(undoRes)}`)
+  assert(calls.designApply.length === 1 && calls.designApply[0].base_version === 4,
+    `撤销必须以上一次改稿的版本为 base：${JSON.stringify(calls.designApply[0])}`)
+  assert(calls.designApply[0].ops[0].text === 'Hello',
+    `撤销发的是服务端回的 inverseOps：${JSON.stringify(calls.designApply[0].ops)}`)
+  let h = useAppStore.getState().artifactDesignHistory[srcOf('art_1')]
+  assert(h.undo.length === 0 && h.redo.length === 1,
+    `撤销后条目应移到 redo：${JSON.stringify(h)}`)
+  calls.designApply.length = 0
+  const redoRes = await useAppStore.getState().redoArtifactDesign(srcOf('art_1'))
+  assert(redoRes.ok, `重做应成功：${JSON.stringify(redoRes)}`)
+  assert(calls.designApply[0].ops[0].text === 'Hi there',
+    `重做发的是原来的 ops：${JSON.stringify(calls.designApply[0].ops)}`)
+  h = useAppStore.getState().artifactDesignHistory[srcOf('art_1')]
+  assert(h.undo.length === 1 && h.redo.length === 0, `重做后条目应回到 undo：${JSON.stringify(h)}`)
+
+  // 撤销遇到版本冲突 → 明确清栈（不静默留一条点不动的记录）。
+  designApplyReply = { ok: false, error: 'stale', code: 'VERSION_CONFLICT', current_version: 9 }
+  const undoBad = await useAppStore.getState().undoArtifactDesign(srcOf('art_1'))
+  assert(!undoBad.ok && undoBad.code === 'VERSION_CONFLICT', `撤销冲突要回 VERSION_CONFLICT：${JSON.stringify(undoBad)}`)
+  h = useAppStore.getState().artifactDesignHistory[srcOf('art_1')]
+  assert(h.undo.length === 0 && h.redo.length === 0,
+    `撤销失败（版本被取代）必须明确清栈：${JSON.stringify(h)}`)
+
+  // ===== ⑪ 钉住版本的标签（点卡片打开的就是这条）：能改，改完切到新版本 =====
+  // 不切的话这条标签的 URL 永远指向 vN —— 用户"改成功了却看不到结果"，比拒绝更糟。
+  reset()
+  await useAppStore.getState().openArtifactTab('art_1', { version: 3, quiet: true })
+  await useAppStore.getState().toggleArtifactDesign(srcOf('art_1', 3))
+  inspect({ type: 'inspector_enabled', payload: {} })
+  calls.designApply.length = 0
+  const pinnedRes = await useAppStore.getState().applyArtifactDesignOps(srcOf('art_1', 3), ops)
+  assert(pinnedRes.ok && pinnedRes.version === 4, `钉住标签的改稿应成功：${JSON.stringify(pinnedRes)}`)
+  assert(calls.designApply.length === 1 && calls.designApply[0].base_version === 3,
+    `钉住标签的 base_version 是它钉住的那一版：${JSON.stringify(calls.designApply[0])}`)
+  const newSrc = srcOf('art_1', 4)
+  assert(!!useAppStore.getState().artifactDesign[newSrc]?.wanted,
+    `新版本标签必须继承设计态（否则面板一开就退出设计模式）：${JSON.stringify(useAppStore.getState().artifactDesign[newSrc])}`)
+  assert(!useAppStore.getState().artifactDesign[srcOf('art_1', 3)] &&
+    !useAppStore.getState().artifactDesignHistory[srcOf('art_1', 3)],
+    `旧版本标签的状态必须搬走而不是复制（否则重开 v3 会继承 wanted/撤销栈）`)
+  assert((useAppStore.getState().artifactDesignHistory[newSrc]?.undo ?? []).length === 1,
+    `撤销栈必须跟着标签搬到新版本（不能静默清空）：${JSON.stringify(useAppStore.getState().artifactDesignHistory[newSrc])}`)
+  assert(useAppStore.getState().artifactViewMeta[newSrc]?.version === 4,
+    `新标签的版本必须是改稿后的版本：${JSON.stringify(useAppStore.getState().artifactViewMeta[newSrc])}`)
+  const tabsNow = useAppStore.getState().tabsByScope['/mock/ws']?.tabs ?? []
+  assert(!tabsNow.some((t) => t.kind === 'web' && t.srcPath === srcOf('art_1', 3)),
+    `旧版本标签必须被关掉（不能一次改稿留下两个标签）：${JSON.stringify(tabsNow.map((t) => t.srcPath))}`)
+
+  // ===== ⑫ 撤销栈上限 20（新改动清 redo）=====
+  reset()
+  await openAndToggle('art_1')
+  inspect({ type: 'inspector_enabled', payload: {} })
+  for (let i = 0; i < 25; i++) {
+    const r = await useAppStore.getState().applyArtifactDesignOps(srcOf('art_1'), [
+      { op: 'setStyle', selector: '#hero', data_src: 'artifacts/landing/index.html:4:3', prop: 'color', value: `rgb(0, 0, ${i})` },
+    ])
+    assert(r.ok, `第 ${i + 1} 次改稿应成功`)
+  }
+  h = useAppStore.getState().artifactDesignHistory[srcOf('art_1')]
+  assert(h.undo.length === 20, `撤销栈上限 20（不能无限长）：${h.undo.length}`)
+  assert(h.redo.length === 0, '新改动必须清空 redo')
+  assert(h.undo.at(-1).version === 28, `栈顶是最近一次改稿的版本：${h.undo.at(-1).version}`)
+
+  // ===== ⑬ 无选区 / 设计模式关：没有读模型，也没有面板 =====
+  reset()
+  selectionInfoReply = null
+  await openAndToggle('art_1')
+  inspect({ type: 'inspector_enabled', payload: {} })
+  const none = await useAppStore.getState().refreshDesignSelection(srcOf('art_1'))
+  assert(none === undefined, `没有单元素选区时读模型必须是 undefined：${JSON.stringify(none)}`)
+  assert(useAppStore.getState().artifactSelectionInfo[srcOf('art_1')] === undefined,
+    '没有选区不能留下一个假的读模型')
+  useAppStore.setState({ artifactDesign: {} })
+  calls.evaluate.length = 0
+  const off = await useAppStore.getState().refreshDesignSelection(srcOf('art_1'))
+  assert(off === undefined && calls.evaluate.length === 0,
+    `设计模式没开时不该为读属性唤醒视图：${calls.evaluate.length} 次求值`)
+
+  console.log(`PASS ${pass} 项断言（D0 设计模式状态机 + D2-A 直接操作）`)
 }
 
 main().catch((e) => {

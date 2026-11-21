@@ -90,8 +90,9 @@
     <tr><td>V1</td><td>自检闭环：采集（onerror/unhandledrejection）→ 抽屉展示 → 回灌 ≤2 轮</td><td><code>artifact_selfcheck.go</code>、抽屉、<code>AgentEnd</code></td><td class="commit">9627da9 · 3c37cbd · b99571e</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td>E4</td><td>过期/失效提示：钉住版本落后横幅 + 版本已回收横幅 + chip 失效红标</td><td><code>WebTab.tsx</code>、<code>lib/artifactTab.ts</code>、<code>Composer</code></td><td class="commit">e605568 · 541b56f · 5c39fcc</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td>U3</td><td>会话作用域未读点（§20.3）：后台会话发布只出点、不抢视线</td><td><code>LeftPanel</code>、store、bridge 事件</td><td class="commit">962ced2</td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td>W2-7</td><td>Design type / 画布 / 设计系统 —— 规格已扩写为 §17.4–17.11（schema/stamping/op 协议/画布选型/lint/验收/成本 A 10–14 · B 5–8 · C 12–18 人日）；<b>实现未开始</b></td><td><code>docs/ARTIFACTS_V2_2026-11-19.md</code> §17</td><td class="commit">66c25d6</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td>W2-7</td><td>Design type / 画布 / 设计系统 —— 规格 §17.4–17.11；<b>D3-A Slice 0 完成</b>（nid/stamping 纯核心，<code>663e8ce</code>），Slice 1（publishWith/PublishStamped/capability/closure）待派单；画布/变体属 D3-B</td><td><code>docs/D3A_IMPLEMENTATION_PLAN_2026-11-21.md</code>、<code>ARTIFACTS_V2</code> §17</td><td class="commit">663e8ce</td><td><span class="pill s-run">D3-A RUNNING</span></td></tr>
     <tr><td>W2-8</td><td>Design Mode（先于 W2-7）：HTML / SVG 产物「选中元素 → 引用到对话 → 精确改源码 → 新版本」；<b>D0 完成</b>（5 流 + E 修复，见 §4.3）；<b>D1 完成</b>：Electron 原生真鼠标选区 e2e（不用 Playwright）、真机 capturePage/full_page、面包屑/↑↓、多选恢复、SVG HTML 壳；同轮修掉 <code>syncWebTabs</code> 丢 <code>srcPath</code> 的 P0</td><td><code>docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md</code> §19、<code>ARTIFACTS_V2</code> §29.5</td><td class="commit">c982226 · ca41f05 · 68ef8f8 · 82833cc · 65c5b70 · 本提交</td><td><span class="pill s-done">D0 DONE</span> <span class="pill s-done">D1 DONE</span></td></tr>
+    <tr><td>W2-9</td><td><b>D2-A 直接操作</b>：属性面板 + setText/setStyle + 乐观预览 + 事务落盘 + 撤销/重做；钉住标签改完切新版本；Electron 原生 e2e 覆盖面板改稿 → v2 → 撤销 v3</td><td><code>ARTIFACTS_DESIGN_MODE</code> §20、<code>ARTIFACTS_V2</code> §30</td><td class="commit">本提交</td><td><span class="pill s-done">D2-A DONE</span></td></tr>
   </tbody>
 </table>
 <p class="note">说明：本表曾出现「已实现但仍标 TODO/重复行」的错标（P2/P3/P4/G2/G3/G4/T2/V1、重复的 X2 行、整页重复），已在 commit <code>6b04518</code> 按代码事实校正。校正方法：逐条 grep 生产代码 + 跑对应测试，不以"任务描述里写了"为准。</p>
@@ -105,8 +106,8 @@
     <tr><td>Go E2E</td><td><code>go test ./artifacts/ -run 'TestE1'</code>；<code>go test ./agents/ -run 'Artifact'</code></td><td><span class="pill s-done">PASS</span> 3/3、8/8</td></tr>
     <tr><td>前端类型</td><td><code>npx tsc --noEmit</code> + <code>tsc -p tsconfig.electron.json --noEmit</code></td><td><span class="pill s-done">PASS</span> 0 错误</td></tr>
     <tr><td>前端 e2e</td><td><code>npm run e2e:artifacts-page</code>；<code>npm run e2e:artifacts</code></td><td><span class="pill s-done">PASS</span> 34 + 90 断言</td></tr>
-    <tr><td>Electron 原生 e2e</td><td><code>npm run e2e:artifact-design:native</code>（真应用 + 真鼠标 + 真 WebContentsView）</td><td><span class="pill s-done">PASS</span> 24 项（真鼠标 chip 文件:行 + 真机 capturePage + full_page + 面包屑/↑↓ + 多选高亮 + <code>&lt;selection data_src&gt;</code>）；SVG 壳由 Go 集成测试锁定</td></tr>
-    <tr><td>前端单测（node）</td><td><code>test:artifact-tab</code> / <code>test:artifact-selection</code> / <code>test:artifact-export</code></td><td><span class="pill s-done">PASS</span> 25 / 17 / 18</td></tr>
+    <tr><td>Electron 原生 e2e</td><td><code>npm run e2e:artifact-design:native</code>（真应用 + 真鼠标 + 真 WebContentsView）</td><td><span class="pill s-done">PASS</span> 36 项（真鼠标 chip 文件:行 + 真机 capturePage + full_page + 面包屑/↑↓ + 多选高亮 + 面板改稿 v2/撤销 v3 + <code>&lt;selection data_src&gt;</code>）；SVG 壳由 Go 集成测试锁定</td></tr>
+    <tr><td>前端单测（node）</td><td><code>test:artifact-tab</code> / <code>test:artifact-selection</code> / <code>test:artifact-export</code> / <code>test:artifact-design</code></td><td><span class="pill s-done">PASS</span> 30 / 26 / 18 / 97</td></tr>
     <tr><td>性能门槛</td><td><code>PERF_LAB=1 go test ./artifacts/ -run 'TestPerfGate'</code></td><td><span class="pill s-done">PASS</span> 8/8（崩溃重启 1w 规模 34ms、缓存命中 90%）</td></tr>
   </tbody>
 </table>
@@ -117,7 +118,7 @@
   <tbody>
     <tr><td>1</td><td>选区链路端到端 e2e</td><td><b>已完成</b>：Go 侧（<code>87fc61a</code>：首跳 → Cookie → POST → 事件 → 引用表 → 注入）+ Electron 原生 e2e（<code>e2e/native/artifact_design_e2e.cjs</code>，2026-11-21）：真应用 → 真鼠标点设计 → 真鼠标点 h1 → chip（<code>index.html:15</code>）→ Go 侧 <code>&lt;selection data_src&gt;</code>。不用 Playwright。</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td>2</td><td>三个预览工具</td><td><code>preview_locate</code> / <code>preview_inspect</code>（<code>f4a6b72</code>）+ <code>preview_screenshot</code>（<code>82833cc</code>，落盘 &lt;ws&gt;/.artifacts/shots + ImageSink）；<b>已完成</b></td><td><span class="pill s-done">DONE</span></td></tr>
-    <tr><td>3</td><td>W2-7</td><td>Design type / 画布 / 设计系统 —— 文档 §17 的 D3，不在 D0 范围；D1 已完成，先于它</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td>3</td><td>W2-7 / D3</td><td>D3-A 结构层：Slice 0 已完成；Slice 1（publishWith/PublishStamped/capability/closure）待 D2 合并后派单；D3-B 画布/变体后置</td><td><span class="pill s-run">RUNNING</span></td></tr>
   </tbody>
 </table>
 

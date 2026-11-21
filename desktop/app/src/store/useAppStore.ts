@@ -84,7 +84,7 @@ import { startUISnapshot } from '../lib/uiSnapshot'
 import { startPluginLoader, surfaceBaseUrl } from '../surfaces/plugin/loader'
 import { emitUI } from '../lib/uiBus'
 import { bridge } from '../lib/bridge'
-import type { ArtifactDesignInfo, ArtifactEvalReply, ArtifactCaptureReply } from '../transport/types'
+import type { ArtifactDesignInfo, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactSelectionInfo } from '../transport/types'
 export { isPendingWebTab, samePreviewTarget, webTabKey }
 
 // —— Design Mode（D0 的 D 流：渲染层 store / UI，设计稿 §5.1 / §6.7 / §17.10）——
@@ -96,7 +96,7 @@ export { isPendingWebTab, samePreviewTarget, webTabKey }
 // `version` / `versionId` / `design` 原样透传；`artifactEvaluate` / `artifactCapture` 落在
 // **主进程的视图池**里，`srcPath` 按字符串精确比对 —— 所以这里只能传
 // lib/artifactTab.ts 的 `artifactSrcPath()` 产出的身份，绝不能自己拼 `artifact:<id>@vN`。
-export type { ArtifactDesignInfo }
+export type { ArtifactDesignInfo, ArtifactDesignOp, ArtifactSelectionInfo }
 
 /**
  * 一个产物标签的设计模式状态（key = srcPath）。
@@ -134,6 +134,62 @@ const NO_PREVIEW_VIEW = 'no matching preview view'
  * **并清 wanted** —— 按钮回到"可以再点一次"的形态，而不是假装还在开启中。
  */
 const DESIGN_ACK_TIMEOUT_MS = 500
+
+/**
+ * 撤销栈上限（§17.6：撤销是**客户端栈**，服务端不保留历史）。
+ *
+ * 20 条是"一次会话里手改的合理上限"：再多的改稿属于设计迭代，应该靠版本列表回溯
+ * （版本库本身就是历史），而不是让前端内存里挂着一条越来越长的 op 链。
+ */
+const DESIGN_UNDO_MAX = 20
+
+/**
+ * 一条撤销/重做记录：一次 design_apply 的**正/逆** op，以及它产生的版本。
+ *
+ * `version` 是"应用完这批 op 之后的版本"——撤销时以它为 `base_version` 发 inverseOps；
+ * 重做时以撤销产生的版本为 base 发 ops。两个方向都只**新增**版本，绝不回退版本号。
+ *
+ * 逆操作由服务端从源码读出（`old_value` / `old_text` / `remove`），前端不推断：
+ * 客户端看到的是 computed style，拿它当旧值会把级联样式冻成 inline。
+ */
+export interface ArtifactDesignUndoEntry {
+  version: number
+  ops: ArtifactDesignOp[]
+  inverseOps: ArtifactDesignOp[]
+}
+
+/**
+ * 一个预览标签（srcPath）的撤销/重做栈。
+ *
+ * **不静默丢弃**：别处（Agent / 另一个会话）发布新版本时栈保留在原地 —— 它只是"过期"了，
+ * 用户点撤销会拿到 VERSION_CONFLICT，此时才清栈并明确告知（"这一版已被新版本取代"）。
+ * 这样用户不会出现"点撤销什么都没发生"的黑洞，也不会以为改动已经撤销。
+ */
+export interface ArtifactDesignHistory {
+  undo: ArtifactDesignUndoEntry[]
+  redo: ArtifactDesignUndoEntry[]
+}
+
+/** 属性面板允许改的 5 条样式（与服务端 DesignStyleProps 同一份白名单）。 */
+const DESIGN_STYLE_PROPS = ['font-size', 'color', 'background-color', 'margin', 'padding'] as const
+export type ArtifactDesignStyleProp = (typeof DESIGN_STYLE_PROPS)[number]
+export { DESIGN_STYLE_PROPS }
+
+/** 一次 design_apply 的对外结果（面板据此决定"保持草稿"还是"回滚输入"）。 */
+export interface ArtifactDesignApplyResult {
+  ok: boolean
+  version?: number
+  changed?: boolean
+  /**
+   * 服务端读出的逆操作（撤销栈的原料）。
+   *
+   * 撤销/重做自己搬条目时要**用这一次的** inverse（而不是旧的）：inline 声明的旧值
+   * 会随着每次改稿变化，拿旧的逆操作去撤第二次会写回一个中间态。
+   */
+  inverse?: ArtifactDesignOp[]
+  error?: string
+  code?: string
+}
 
 /**
  * 在产物预览视图里求值，**带一次唤醒后重试**（C 流的 evaluate 对休眠视图回
@@ -201,6 +257,27 @@ function srcPathForArtifact(
   const latest = artifactSrcPath(artifactId)
   return known(latest) ? latest : ''
 }
+/**
+ * 用户眼前那一版的版本号 —— 改稿的 `base_version`。
+ *
+ * 只认 `artifactViewMeta`（打开预览时由 bridge 回的 `version` 写入，改稿成功后再前移）。
+ * 为什么不从 `artifacts.items` 的 latest 取：那是管理页的列表快照，可能比用户正在看的
+ * 标签新/旧；改稿必须绑"用户看到的那一版"，否则 bridge 的 VERSION_CONFLICT 判据就失效了。
+ */
+function designBaseVersion(s: { artifactViewMeta: Record<string, { version: number }> }, srcPath: string): number {
+  return Number(s.artifactViewMeta[srcPath]?.version ?? 0) || 0
+}
+
+/**
+ * 压一条撤销记录：最多 20 条，**新改动清空 redo**（标准撤销语义）。
+ *
+ * 为什么不在这里处理"版本跳变"：别处发布新版本时栈留在原地（不静默丢弃），
+ * 过期由 undo 时的 VERSION_CONFLICT 明确报出来并清栈 —— 见 ArtifactDesignHistory 注释。
+ */
+function pushDesignUndo(h: ArtifactDesignHistory | undefined, entry: ArtifactDesignUndoEntry): ArtifactDesignHistory {
+  return { undo: [...(h?.undo ?? []), entry].slice(-DESIGN_UNDO_MAX), redo: [] }
+}
+
 // R11b：选择器同 webTab 系列一并 re-export —— RightPanel 等读点的 import 路径不分裂
 //（一半从 store、一半从 lib 取同一条判据，是这类判据最常见的分叉起点）。
 export { selectRightTab }
@@ -3620,6 +3697,25 @@ export interface AppState {
    */
   artifactDesign: Record<string, ArtifactDesignState>
   /**
+   * 属性面板的读模型（key = srcPath；D2-A）。
+   *
+   * 来源只有一个：预览页的 `__HAI_INSPECTOR__.selectionInfo()`（computed style 与文本
+   * 只能从活着的 DOM 读）。undefined = 当前不是"恰好一个元素"的选区，面板不渲染。
+   * **乐观预览的改动不在里面**：inspector 读它之前会先还原 patch（见 withPristine）。
+   */
+  artifactSelectionInfo: Record<string, ArtifactSelectionInfo | undefined>
+  /**
+   * 已经应用到页面上、还没被新版本重载替换掉的乐观 op（key = srcPath）。
+   *
+   * 为什么要在 store 里留一份：新版本重载（`inspector_ready`）之后 DOM 已经是真实结果，
+   * 这份记账必须跟着清空；否则面板会一直显示"未保存"，而页面其实早就换了。
+   */
+  artifactDesignPatches: Record<string, ArtifactDesignOp[]>
+  /** 撤销/重做栈（key = srcPath，各 20 条上限，见 ArtifactDesignHistory）。 */
+  artifactDesignHistory: Record<string, ArtifactDesignHistory>
+  /** design_apply 在途（key = srcPath）：面板禁用输入 + 按钮 spinner。 */
+  artifactDesignBusy: Record<string, boolean>
+  /**
    * 每个会话**最后一次**打开的产物标签 srcPath（sessionId → srcPath）。
    *
    * 用途只有一个：bridge 的 `preview_eval_request` / `preview_shot_request` 偶尔不带
@@ -4152,6 +4248,32 @@ export interface AppState {
   rebaseArtifactChips(artifactId: string, version: number, versionId?: string): Promise<void>
   /** 设计模式开关（用户点「设计」）：enable 后**不立即算成功**，等 `inspector_enabled`（§5.1）。 */
   toggleArtifactDesign(srcPath: string): Promise<void>
+  /**
+   * 重新读一次当前单元素选区（`selectionInfo()`，D2-A）。
+   *
+   * 调用时机由 UI 决定（选区变了 / 页面重载完了 / 新版本上来了）：store 不猜"什么时候
+   * DOM 变了"——预览页在另一个进程里，只有它自己能回答。
+   */
+  refreshDesignSelection(srcPath: string): Promise<ArtifactSelectionInfo | undefined>
+  /**
+   * 应用一组改稿 op（D2-A）：乐观预览 → 桥落盘 → 新版本重载。
+   *
+   * 三条顺序不能换：
+   *   ① 先 applyPreviewOps（用户立刻看到结果，不用等桥）；
+   *   ② 桥失败 → revertPreviewOps + toast（页面回到原样，**不留半份预览**）；
+   *   ③ 成功 → 记一条撤销记录 + 重开标签加载新版本；新版本 `inspector_ready` 时清 patch。
+   */
+  /**
+   * opts.record=false：**不**压撤销记录（撤销/重做自己管栈，否则一次撤销会把自己
+   * 又压成一条新记录 —— 用户点一次撤销，栈里还留着一条）。
+   */
+  applyArtifactDesignOps(srcPath: string, ops: ArtifactDesignOp[], opts?: { record?: boolean }): Promise<ArtifactDesignApplyResult>
+  /** 设计态搬家（钉住标签改稿后切版本用；见实现注释）。 */
+  moveDesignState(from: string, to: string): void
+  /** 撤销一次改稿（发 inverseOps 作为**新版本**，不回退版本号）。 */
+  undoArtifactDesign(srcPath: string): Promise<ArtifactDesignApplyResult>
+  /** 重做（把撤销掉的那组 ops 再发一次）。 */
+  redoArtifactDesign(srcPath: string): Promise<ArtifactDesignApplyResult>
   /** bridge 的 `preview_eval_request` → 预览页求值 → 回 `artifact_cmd_preview_eval_result`。 */
   forwardPreviewEval(ev: AnyEvent): Promise<void>
   /** bridge 的 `preview_shot_request` → 预览页量 rect + 截图 → 回 `artifact_cmd_preview_shot_result`。 */
@@ -5923,12 +6045,23 @@ export function dispatchEvent(raw: AnyEvent): void {
         if (!srcPath || !d || d.sid !== (getState().activeSessionId ?? '')) break
         if (type === 'inspector_ready') {
           setState((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, inspector: 'ready' } } }))
+          // 新文档 = 乐观预览的补丁已经没必要了（页面里的 DOM 就是新版本的真实结果）。
+          // 记账必须一起清：否则属性面板会一直显示"未保存"，而页面其实早就换了。
+          setState((s) => ({
+            artifactDesignPatches: { ...s.artifactDesignPatches, [srcPath]: [] },
+            artifactSelectionInfo: { ...s.artifactSelectionInfo, [srcPath]: undefined },
+          }))
           // 页面重载（publish/刷新）会重装 Inspector：用户之前点过设计 → 这里补发一次 enable。
           // 只在 wanted && !enabled 时补，用户已经退出（wanted=false）就不该被重新打开。
           if (d.wanted && !d.enabled) void evalInPreview(srcPath, INSPECTOR_ENABLE_EXPR)
           // `reloading → picking`（§5.1）：页面这次是真的准备好了，此刻重定位引用才可信
           //（发布瞬间页面可能还在导航中，那时 selectBySelector 找不到元素是**时序**而不是失效）。
-          if (eventArtifact) void getState().rebaseArtifactChips(eventArtifact, eventVersion)
+          // 重定位是异步的（先点亮选区再读属性）：读 selectionInfo 放在它之后，
+          // 否则读到的是"还没点亮"的 null，面板会空一拍。
+          void (async () => {
+            if (eventArtifact) await getState().rebaseArtifactChips(eventArtifact, eventVersion)
+            await getState().refreshDesignSelection(srcPath)
+          })()
         } else if (type === 'inspector_enabled') {
           setState((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, enabled: true, busy: false, inspector: 'ready' } } }))
         } else if (type === 'inspector_disabled' || type === 'design_disabled') {
@@ -10939,6 +11072,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   artifactUnread: {},
   artifactChipGone: {},
   artifactDesign: {},
+  artifactSelectionInfo: {},
+  artifactDesignPatches: {},
+  artifactDesignHistory: {},
+  artifactDesignBusy: {},
   lastPreviewSrcPath: {},
   focusComposerAt: 0,
   settings: DEFAULT_SETTINGS,
@@ -13756,12 +13893,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     const id = String(artifactId ?? '').trim()
     const chips = get().artifactChips
     if (!id || !chips.length || !chips.some((c) => c.artifactId === id)) return
-    // 只处理**跟随 latest** 的标签：钉住 v3 的标签不会因为 v4 发布就换内容（§5.1 reloading）。
-    const srcPath = artifactSrcPath(id)
     const tabs = get().tabsByScope[tabScopeKey(get())]?.tabs ?? []
     // 标签同步可能晚于发布事件；artifactDesign 已按 srcPath 建好条目时也认，
     // 否则第一帧 rebase 会被静默丢掉（chip 停在旧版本）。
-    if (!tabs.some((t) => t.kind === 'web' && t.srcPath === srcPath) && !get().artifactDesign[srcPath]) return
+    const known = (p: string) => tabs.some((t) => t.kind === 'web' && t.srcPath === p) || !!get().artifactDesign[p]
+    // 优先"正在显示这一版"的标签：设计模式改稿后标签会切到 `artifact:<id>@vN`（钉住新版本），
+    // 此时 chips 必须重定位到**它** —— 只认跟随 latest 的标签会让用户眼前这条标签的选区
+    // 永远恢复不了（面板随之消失，改稿成功却看不到属性）。
+    // 没有对应版本的标签时仍退回 latest（D0 的老行为）。
+    const pinnedSrc = version > 0 ? artifactSrcPath(id, version) : ''
+    const srcPath = pinnedSrc && known(pinnedSrc) ? pinnedSrc : artifactSrcPath(id)
+    if (!known(srcPath)) return
     const want = version > 0 ? version : (get().artifacts.items.find((it) => it.id === id)?.latest ?? 0)
     const wantVid = String(versionId ?? '') || (get().artifactViewMeta[srcPath]?.version === want ? get().artifactViewMeta[srcPath]?.versionId ?? '' : '')
     const gone: Record<string, boolean> = {}
@@ -13836,6 +13978,230 @@ export const useAppStore = create<AppState>((set, get) => ({
         get().showToast(i18nT('artifacts.design.blockedTimeout'), 'error')
       }
     }, DESIGN_ACK_TIMEOUT_MS)
+  },
+  refreshDesignSelection: async (srcPath) => {
+    const d = get().artifactDesign[srcPath]
+    // 设计模式没开就没有面板，也就没有要读的东西 —— 别为一次无意义的 IPC 唤醒视图。
+    if (!d || (!d.wanted && !d.enabled)) return undefined
+    const r = await evalInPreview(srcPath, 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.selectionInfo ? window.__HAI_INSPECTOR__.selectionInfo() : null')
+    // 读失败（视图休眠/页面正在导航）不当作"没有选区"：保留上一次的值，避免面板
+    // 在重载窗口里闪成空白（用户会以为选区丢了）。
+    if (!r.ok) return get().artifactSelectionInfo[srcPath]
+    const info = r.value && typeof r.value === 'object' ? (r.value as ArtifactSelectionInfo) : undefined
+    set((s) => ({ artifactSelectionInfo: { ...s.artifactSelectionInfo, [srcPath]: info } }))
+    return info
+  },
+  /**
+   * 把一个预览标签的设计态搬到另一个 srcPath（钉住标签改稿后切版本用）。
+   *
+   * 搬的是"这次编辑会话"的全部记账：设计态（wanted 必须跟过去，否则面板不出现）、
+   * 撤销/重做栈、乐观补丁、读模型。不搬 = 用户在眼前这条新标签里丢掉撤销能力
+   * （旧标签马上要被关掉，等于静默清栈，而 §17.6 要求撤销栈在客户端一直有效）。
+   *
+   * 用 setState 而不是模块函数：它要读的字段很多，抄一遍类型不如就地读写。
+   */
+  moveDesignState: (from, to) => {
+    if (!from || !to || from === to) return
+    set((s) => {
+      const d = s.artifactDesign[from]
+      // 搬走而不是复制：旧标签马上要被关掉，留着旧键会在用户日后重新打开 vN 时
+      // 继承一个 `wanted=true` 的幽灵设计态（面板自动出现、撤销栈指向已不存在的版本）。
+      const { [from]: _oldDesign, ...designRest } = s.artifactDesign
+      const { [from]: _oldHist, ...historyRest } = s.artifactDesignHistory
+      const { [from]: _oldPatch, ...patchRest } = s.artifactDesignPatches
+      const { [from]: _oldInfo, ...infoRest } = s.artifactSelectionInfo
+      const { [from]: _oldBusy, ...busyRest } = s.artifactDesignBusy
+      return {
+        artifactDesign: d
+          ? { ...designRest, [to]: { ...d, inspector: 'unknown' as const, enabled: false, busy: false } }
+          : designRest,
+        artifactDesignHistory: s.artifactDesignHistory[from]
+          ? { ...historyRest, [to]: s.artifactDesignHistory[from] }
+          : historyRest,
+        artifactDesignPatches: { ...patchRest, [to]: s.artifactDesignPatches[from] ?? [] },
+        artifactSelectionInfo: { ...infoRest, [to]: s.artifactSelectionInfo[from] },
+        artifactDesignBusy: { ...busyRest, [to]: false },
+      }
+    })
+  },
+  applyArtifactDesignOps: async (srcPath, ops, opts) => {
+    const st = get()
+    const art = artifactIdOfSrc(srcPath)
+    const ws = st.workspace ?? ''
+    if (!art) return { ok: false, error: 'not an artifact tab', code: 'BAD_REQUEST' }
+    if (!ws) return { ok: false, error: 'workspace is empty', code: 'BAD_REQUEST' }
+    if (!ops.length) return { ok: false, error: 'no ops', code: 'BAD_REQUEST' }
+    // 钉住版本的标签（artifact:<id>@vN，点卡片打开的就是这条）**可以**改稿，但改完必须
+    // 把标签切到新版本：这条标签的 URL 永远指向 vN，不切就看不到结果（用户会以为没生效）。
+    // 版本是否真的还是最新由 bridge 判（base_version != Latest → VERSION_CONFLICT），
+    // 前端不替它猜 —— 点开卡片时钉住的 vN 通常就是 latest。
+    const pinnedVersion = art.version && art.version > 0 ? art.version : 0
+    if (st.artifactDesignBusy[srcPath]) return { ok: false, error: 'busy', code: 'BUSY' }
+    const base = designBaseVersion(get(), srcPath)
+    if (base < 1) return { ok: false, error: 'unknown base version', code: 'BAD_REQUEST' }
+
+    // ① 乐观预览：先让用户看到结果（失败也只是一次可撤销的 DOM 改动）。
+    const preview = await evalInPreview(
+      srcPath,
+      `window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.applyPreviewOps ? window.__HAI_INSPECTOR__.applyPreviewOps(${JSON.stringify(ops)}) : {ok:false,error:'inspector unavailable'}`,
+    )
+    const previewOk = preview.ok && !!preview.value && (preview.value as { ok?: boolean }).ok === true
+    if (!previewOk) {
+      // 预览都做不了（元素不在了 / 含子元素）：直接失败，别让用户等一次必然失败的桥调用。
+      const why = preview.ok && preview.value ? String((preview.value as { error?: string }).error ?? '') : String(preview.error ?? '')
+      get().showToast(i18nT('artifacts.design.panel.previewFail').replace('{err}', why), 'error')
+      return { ok: false, error: why || 'preview failed', code: 'PREVIEW_FAILED' }
+    }
+    set((s) => ({
+      artifactDesignPatches: { ...s.artifactDesignPatches, [srcPath]: [...(s.artifactDesignPatches[srcPath] ?? []), ...ops] },
+      artifactDesignBusy: { ...s.artifactDesignBusy, [srcPath]: true },
+    }))
+
+    const revert = async (msg: string, code?: string): Promise<ArtifactDesignApplyResult> => {
+      // ② 失败：把页面还原成"用户动手之前"，并把原因说清楚（不静默）。
+      await evalInPreview(
+        srcPath,
+        `window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.revertPreviewOps ? window.__HAI_INSPECTOR__.revertPreviewOps(${JSON.stringify(ops)}) : null`,
+      )
+      set((s) => {
+        const left = (s.artifactDesignPatches[srcPath] ?? []).slice(0, Math.max(0, (s.artifactDesignPatches[srcPath] ?? []).length - ops.length))
+        return {
+          artifactDesignPatches: { ...s.artifactDesignPatches, [srcPath]: left },
+          artifactDesignBusy: { ...s.artifactDesignBusy, [srcPath]: false },
+        }
+      })
+      get().showToast(msg, 'error')
+      return { ok: false, error: msg, ...(code ? { code } : {}) }
+    }
+
+    let r: ArtifactDesignApplyReply
+    try {
+      r = await transport.artifactDesignApply({ workspace: ws, id: art.id, base_version: base, ops, ...(st.activeSessionId ? { session_id: st.activeSessionId } : {}) })
+    } catch (e) {
+      return await revert(i18nT('artifacts.design.panel.failed').replace('{err}', e instanceof Error ? e.message : String(e)))
+    }
+    if (!r.ok) {
+      // VERSION_CONFLICT 有专门的文案（用户要做的是"刷新"，不是"再试一次"）。
+      if (r.code === 'VERSION_CONFLICT') {
+        const cur = Number(r.current_version ?? 0)
+        return await revert(i18nT('artifacts.design.panel.conflict').replace('{v}', String(cur || '?')), r.code)
+      }
+      const key = r.code === 'OLD_STR_NOT_FOUND' ? 'artifacts.design.panel.staleElement'
+        : r.code === 'UNSUPPORTED' ? 'artifacts.design.panel.unsupported'
+          : 'artifacts.design.panel.failed'
+      return await revert(i18nT(key).replace('{err}', r.error ?? ''), r.code)
+    }
+
+    // ③ 成功：记账（撤销记录 + 版本前移），然后重开标签把新版本加载上来。
+    const version = Number(r.version ?? 0) || base
+    const inverse = r.inverse ?? []
+    set((s) => ({
+      artifactDesignBusy: { ...s.artifactDesignBusy, [srcPath]: false },
+      artifactViewMeta: {
+        ...s.artifactViewMeta,
+        [srcPath]: { ...(s.artifactViewMeta[srcPath] ?? { title: '', version }), version, ...(r.versionId ? { versionId: r.versionId } : {}) },
+      },
+      artifactDesignHistory: opts?.record === false
+        // 撤销/重做自己搬条目：这里再压一条会让"点一次撤销"变成"压一条 + 弹一条"。
+        ? s.artifactDesignHistory
+        : {
+          ...s.artifactDesignHistory,
+          // 新的一次改稿清空 redo（标准撤销语义）：redo 栈只在"连续撤销"里有效。
+          [srcPath]: pushDesignUndo(s.artifactDesignHistory[srcPath], { version, ops, inverseOps: inverse }),
+        },
+    }))
+    if (r.changed === false) {
+      // 改成原样：没有新版本，页面也不需要重载（patch 就是真实结果，直接清账）。
+      set((s) => ({ artifactDesignPatches: { ...s.artifactDesignPatches, [srcPath]: [] } }))
+      get().showToast(i18nT('artifacts.design.panel.noChange'), 'ok')
+      return { ok: true, version, changed: false, inverse }
+    }
+    get().showToast(i18nT('artifacts.design.panel.applied').replace('{v}', String(version)), 'ok')
+    if (pinnedVersion > 0) {
+      // 钉住标签：新版本 = **新 srcPath**（视图池按 srcPath 去重），所以要把标签切到新版本，
+      // 否则这条标签的 URL 永远停在 vN —— 用户"改成功了却看不到结果"。
+      //
+      // 顺序是刻意的：
+      //   ① 先把设计态/撤销栈搬到新 srcPath（新标签挂载时 wanted 必须已经是 true，
+      //      否则面板不会出现 —— 设计模式只认 wanted）；
+      //   ② 关旧标签（真关视图，不留僵尸渲染进程）；
+      //   ③ 开新版本标签（关完再开，池里的激活页与标签条的激活项才落在同一个上）。
+      const scope = tabScopeKey(get())
+      const oldTabId = (get().tabsByScope[scope]?.tabs ?? []).find((t) => t.kind === 'web' && t.srcPath === srcPath)?.id
+      const nextSrc = artifactSrcPath(art.id, version)
+      get().moveDesignState(srcPath, nextSrc)
+      if (oldTabId) get().closeTabNow(oldTabId)
+      const r = await get().openArtifactTab(art.id, { version, quiet: true })
+      if (!r.ok) {
+        // 新版本标签开不出来（视图池满/宿主异常）：把状态搬回旧标签并重开旧版本 ——
+        // 宁可停在旧版，也不给用户留一块空白面板。
+        get().moveDesignState(nextSrc, srcPath)
+        await get().openArtifactTab(art.id, { version: pinnedVersion, quiet: true })
+        return { ok: true, version, changed: true, inverse }
+      }
+      // 等 syncWebTabs 把新标签接进来（embed 事件是异步的），然后**显式激活**它：
+      // 关旧标签会把激活项顺延到左邻居（过程 tab），而 syncWebTabs 的"跟随池里的激活页"
+      // 只在"当前激活标签本身是 web"时生效 —— 不显式激活，用户会停在一块空面板上
+      //（改稿成功了却看不到页面，比报错更难查）。
+      let nextTabId = ''
+      for (let i = 0; i < 25 && !nextTabId; i++) {
+        const s2 = get()
+        const hit = (s2.tabsByScope[tabScopeKey(s2)]?.tabs ?? []).find((t) => t.kind === 'web' && t.srcPath === nextSrc)
+        if (hit) {
+          nextTabId = hit.id
+          break
+        }
+        await new Promise((res) => setTimeout(res, 40))
+      }
+      if (nextTabId) get().activateTab(nextTabId)
+      return { ok: true, version, changed: true, inverse }
+    }
+    // 跟随 latest 的标签：同一个 srcPath 重开 = 视图原地导航到新版本 URL，
+    // 新文档里的 inspector_ready 会清掉 patch 记账（见事件处理）。
+    await get().openArtifactTab(art.id, { quiet: true })
+    return { ok: true, version, changed: true, inverse }
+  },
+  undoArtifactDesign: async (srcPath) => {
+    const hist = get().artifactDesignHistory[srcPath]
+    const entry = hist?.undo?.[hist.undo.length - 1]
+    if (!entry) return { ok: false, error: 'nothing to undo', code: 'EMPTY' }
+    if (get().artifactDesignBusy[srcPath]) return { ok: false, error: 'busy', code: 'BUSY' }
+    const r = await get().applyArtifactDesignOps(srcPath, entry.inverseOps, { record: false })
+    if (!r.ok) {
+      // 撤销失败 = 栈的基准版本已经不作数（别处发布过）。**明确清栈并告知**，
+      // 而不是留着一条永远点不动的记录（用户会一直点，以为界面坏了）。
+      if (r.code === 'VERSION_CONFLICT') {
+        set((s) => ({ artifactDesignHistory: { ...s.artifactDesignHistory, [srcPath]: { undo: [], redo: [] } } }))
+      }
+      return r
+    }
+    set((s) => {
+      const h = s.artifactDesignHistory[srcPath] ?? { undo: [], redo: [] }
+      const undo = h.undo.slice(0, -1)
+      const redo = [...h.redo, { version: r.version ?? entry.version, ops: entry.ops, inverseOps: r.inverse ?? entry.inverseOps }].slice(-DESIGN_UNDO_MAX)
+      return { artifactDesignHistory: { ...s.artifactDesignHistory, [srcPath]: { undo, redo } } }
+    })
+    return r
+  },
+  redoArtifactDesign: async (srcPath) => {
+    const hist = get().artifactDesignHistory[srcPath]
+    const entry = hist?.redo?.[hist.redo.length - 1]
+    if (!entry) return { ok: false, error: 'nothing to redo', code: 'EMPTY' }
+    if (get().artifactDesignBusy[srcPath]) return { ok: false, error: 'busy', code: 'BUSY' }
+    const r = await get().applyArtifactDesignOps(srcPath, entry.ops, { record: false })
+    if (!r.ok) {
+      if (r.code === 'VERSION_CONFLICT') {
+        set((s) => ({ artifactDesignHistory: { ...s.artifactDesignHistory, [srcPath]: { undo: [], redo: [] } } }))
+      }
+      return r
+    }
+    set((s) => {
+      const h = s.artifactDesignHistory[srcPath] ?? { undo: [], redo: [] }
+      // 重做 = 再压一条撤销记录（版本是重做产生的新版本，逆操作是服务端刚读出的）。
+      const undo = [...h.undo, { version: r.version ?? entry.version, ops: entry.ops, inverseOps: r.inverse ?? entry.inverseOps }].slice(-DESIGN_UNDO_MAX)
+      return { artifactDesignHistory: { ...s.artifactDesignHistory, [srcPath]: { undo, redo: h.redo.slice(0, -1) } } }
+    })
+    return r
   },
   forwardPreviewEval: async (ev) => {
     const st = get()

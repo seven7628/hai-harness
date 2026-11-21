@@ -363,6 +363,127 @@ async function run(win) {
     }
   }
 
+  console.log('\n[5.2/6] 属性面板：真改一次文案 → 落成新版本 → 撤销')
+  // 多选恢复那一步把选区留成了 [h1, p]；面板只在"恰好一个元素"时出现，先点回 h1。
+  const reselect = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectBySelector?.('h1') || false`)
+  check('重新单选 <h1>（属性面板的前提）', reselect === true)
+  // 面板是"页面自己的选区"驱动的（selectionInfo），所以要等它**指向 h1**：
+  // 上一步的面包屑导航把选区留在了 main 上，面板可能还显示着上一个元素。
+  const panel = await waitFor(async () => {
+    const r = await hostDom(win)(`
+      const el = document.querySelector('.art-design-panel')
+      if (!el) return null
+      const ta = el.querySelector('textarea')
+      return {
+        text: ta ? ta.value : null,
+        rows: el.querySelectorAll('.adp-row').length,
+        tag: el.querySelector('.adp-tag')?.textContent || '',
+        textDisabled: ta ? ta.disabled : null,
+      }
+    `)
+    return r && r.tag.startsWith('h1') ? r : null
+  }, { label: '属性面板（.art-design-panel，指向 h1）', timeout: 15000 })
+  console.log(`  · 面板 ${JSON.stringify(panel)}`)
+  check('面板显示当前文案（读模型来自 selectionInfo）', panel.text === 'Hello Design', String(panel.text))
+  check('面板含文案 + 5 条样式字段', panel.rows === 6, String(panel.rows))
+  check('文案输入框可编辑（h1 是纯文本元素）', panel.textDisabled === false, JSON.stringify(panel))
+
+  // 走 React 受控输入：改 value 必须用原生 setter + input 事件，否则 React 的
+  // onChange 不触发（面板的草稿就不会变）。随后 blur = "失焦即应用"。
+  const typed = await hostDom(win)(`
+    const el = document.querySelector('.art-design-panel textarea')
+    if (!el) return false
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set
+    setter.call(el, 'Hello D2-A')
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    return true
+  `)
+  // 分两步：输入与失焦必须在**不同的任务**里。React 的 setState 是批处理的，
+  // 同一任务里 focus+blur 时 onBlur 闭包还拿着旧草稿（真实用户不可能这样操作）。
+  await sleep(200)
+  const afterInput = await hostDom(win)(`
+    const el = document.querySelector('.art-design-panel textarea')
+    return el ? { value: el.value, focused: document.activeElement === el } : null
+  `)
+  console.log(`  · 输入后 ${JSON.stringify(afterInput)}`)
+  const blurred = await hostDom(win)(`
+    const el = document.querySelector('.art-design-panel textarea')
+    if (!el) return false
+    const v = el.value
+    el.focus()
+    // React 18 的 onBlur 挂在 focusout 上：窗口未必是前台（开发实例可能也在跑），
+    // el.blur() 在没拿到焦点时是空操作，所以显式派发一次 focusout 再 blur（两条都走）。
+    el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
+    el.blur()
+    return v
+  `)
+  check('在面板里改文案并失焦（= 应用）', blurred === 'Hello D2-A', String(blurred))
+
+  // 先把可能的 toast 抓下来（成功/失败都要说清楚；失败时它就是唯一线索）。
+  const toastText = await (async () => {
+    const end = Date.now() + 4000
+    while (Date.now() < end) {
+      const msg = await hostDom(win)(`return document.querySelector('.toast-msg')?.textContent || ''`)
+      if (msg) return msg
+      await sleep(100)
+    }
+    return ''
+  })()
+  const diag = await hostDom(win)(`
+    return {
+      tabs: [...document.querySelectorAll('.rtab')].map((x) => ({ t: x.textContent.trim().slice(0, 24), on: x.classList.contains('on') })),
+      toolbar: !!document.querySelector('.artifact-toolbar'),
+      panel: !!document.querySelector('.art-design-panel'),
+      shot: !!document.querySelector('.browser-shot'),
+      right: document.querySelector('.right')?.className || '',
+    }
+  `)
+  console.log(`  · 诊断 ${JSON.stringify(diag)}`)
+  const verNow = await hostDom(win)(`return document.querySelector('.artifact-toolbar .at-ver')?.textContent?.trim() || ''`)
+  const diskNow = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
+  console.log(`  · toast ${JSON.stringify(toastText)}；版本 ${verNow}；源码含新文案=${diskNow.includes('Hello D2-A')}`)
+
+  // 成功判据不靠 UI 自说自话：版本号前移 + **磁盘源码真的变了** + 新版本 blob 一致。
+  const afterEdit = await waitFor(async () => {
+    const ver = await hostDom(win)(`return document.querySelector('.artifact-toolbar .at-ver')?.textContent?.trim() || ''`)
+    if (!/^v2$/.test(ver)) return null
+    const disk = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
+    if (!disk.includes('>Hello D2-A<')) return null
+    return { ver, disk }
+  }, { label: '改稿落盘（v2 + 源码含新文案）', timeout: 20000 })
+  check('面板改稿产生了 v2', afterEdit.ver === 'v2', afterEdit.ver)
+  check('源码文件真的写入了新文案（不是假成功）', /<h1 id="hero"[^>]*>Hello D2-A<\/h1>/.test(afterEdit.disk))
+
+  // 新版本重载后：面板值保持（不闪回旧文案），撤销按钮可用。
+  const afterReload = await waitFor(async () => {
+    const r = await hostDom(win)(`
+      const el = document.querySelector('.art-design-panel')
+      const ta = el?.querySelector('textarea')
+      const undo = el?.querySelector('.adp-act')
+      return ta && undo ? { text: ta.value, undoDisabled: undo.disabled } : null
+    `)
+    return r && r.text === 'Hello D2-A' && r.undoDisabled === false ? r : null
+  }, { label: '重载后面板保持新值 + 撤销可用', timeout: 20000 })
+  check('新版本重载后面板保持新文案', afterReload.text === 'Hello D2-A', afterReload.text)
+  check('撤销按钮可用（栈里有一条）', afterReload.undoDisabled === false, JSON.stringify(afterReload))
+
+  // 撤销：点面板上的「撤销」→ 产生 v3（不回退版本号）+ 源码回到原文案。
+  const clickedUndo = await hostDom(win)(`
+    const el = document.querySelector('.art-design-panel .adp-act')
+    if (!el || el.disabled) return false
+    el.click(); return true
+  `)
+  check('点「撤销」', clickedUndo === true)
+  const afterUndo = await waitFor(async () => {
+    const ver = await hostDom(win)(`return document.querySelector('.artifact-toolbar .at-ver')?.textContent?.trim() || ''`)
+    if (!/^v3$/.test(ver)) return null
+    const disk = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
+    if (!disk.includes('>Hello Design<')) return null
+    return { ver, disk }
+  }, { label: '撤销落盘（v3 + 源码回到原文案）', timeout: 20000 })
+  check('撤销产生了 v3（版本号只增不减）', afterUndo.ver === 'v3', afterUndo.ver)
+  check('撤销把源码还原成原文案', /<h1 id="hero"[^>]*>Hello Design<\/h1>/.test(afterUndo.disk))
+
   console.log('\n[6/6] 发送正文里的 <selection data_src>（Go 侧唯一注入点）')
   const go = spawnSync('go', [
     'test', './desktop/bridge',
