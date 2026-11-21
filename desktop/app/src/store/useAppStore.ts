@@ -15,7 +15,7 @@ import { toolNodeLabel } from '../lib/toolSummary'
 import { parseQuestionOptions, type QuestionOption } from '../lib/questionOptions'
 import { looksSubRun } from '../lib/sessionScope'
 import { visualKindOf, isVisualPath, BROWSER_EXTS, extOf } from '../lib/visualFile'
-import { artifactSrcPath } from '../lib/artifactTab'
+import { artifactIdOfSrc, artifactSrcPath } from '../lib/artifactTab'
 import { chipsFromSelectionMessage, selectionRefPayloadOf, type ArtifactChip } from '../lib/artifactSelection'
 import { dataUrlBytes, fmtBytes, MAX_MESSAGE_IMAGE_BYTES } from '../lib/imageAttach'
 import { parseHostOps, parseNestedCalls, spillPathFrom, type HostOpsView, type NestedCallView } from '../lib/codemodeNested'
@@ -84,7 +84,90 @@ import { startUISnapshot } from '../lib/uiSnapshot'
 import { startPluginLoader, surfaceBaseUrl } from '../surfaces/plugin/loader'
 import { emitUI } from '../lib/uiBus'
 import { bridge } from '../lib/bridge'
+import type { ArtifactDesignInfo, ArtifactEvalReply, ArtifactCaptureReply } from '../transport/types'
 export { isPendingWebTab, samePreviewTarget, webTabKey }
+
+// —— Design Mode（D0 的 D 流：渲染层 store / UI，设计稿 §5.1 / §6.7 / §17.10）——
+//
+// 设计模式的**状态属于 (srcPath, sessionId)**：同一产物的 latest 与 v3 是两个标签，互不影响
+// （会话隔离由 tabsByScope 本身给出）。四条字段的真相来源见 ArtifactDesignState。
+//
+// 与 transport 的分工（C 流，已落地）：`artifactPreview` 带 `session_id` 并把 bridge 的
+// `version` / `versionId` / `design` 原样透传；`artifactEvaluate` / `artifactCapture` 落在
+// **主进程的视图池**里，`srcPath` 按字符串精确比对 —— 所以这里只能传
+// lib/artifactTab.ts 的 `artifactSrcPath()` 产出的身份，绝不能自己拼 `artifact:<id>@vN`。
+export type { ArtifactDesignInfo }
+
+/**
+ * 一个产物标签的设计模式状态（key = srcPath）。
+ *
+ * 四个字段各自的真相来源（§5.1 不变式 1，别合并）：
+ *  · `wanted`  = **用户意图**（点了设计）——只有用户动作与退出能改；
+ *  · `enabled` = **Inspector 已确认**（`inspector_enabled` 事件）——只发命令不算启用；
+ *  · `inspector` = 握手状态（unknown/ready/blocked），页面每次重载都会回到 unknown；
+ *  · `busy` = 命令在途（按钮 spinner + 防连点）。
+ */
+export interface ArtifactDesignState {
+  capability: ArtifactDesignInfo
+  wanted: boolean
+  enabled: boolean
+  inspector: 'unknown' | 'ready' | 'blocked'
+  busy: boolean
+}
+
+/** 主进程在"这个 srcPath 在视图池里没有活条目"时回的错误（休眠/已回收的标签）。 */
+const NO_PREVIEW_VIEW = 'no matching preview view'
+
+/**
+ * 在产物预览视图里求值，**带一次唤醒后重试**（C 流的 evaluate 对休眠视图回
+ * `no matching preview view`）。
+ *
+ * 为什么必须重试而不是直接把错误交回去：标签休眠（重启恢复、切走很久、视图池回收）时，
+ * 视图是"按需重建"的 —— 用户点一下设计/工具让截个图，第一次必然落空。静默/直接报错
+ * 会让用户以为"设计模式坏了"，而事实只是那条视图还没被创建。
+ * 唤醒 = 用**同一个 srcPath** 重新打开该产物标签（openArtifactTab 内部走
+ * `artifactSrcPath(id, version)`，与视图池的键逐字一致），然后重试**一次**；再失败就把
+ * 错误原样交回调用方（调用方负责落到 blocked/toast/回包，不许静默）。
+ */
+async function evalInPreview(srcPath: string, expr: string, timeoutMs?: number): Promise<ArtifactEvalReply> {
+  const attempt = async (): Promise<ArtifactEvalReply> => {
+    try {
+      return await transport.artifactEvaluate({ srcPath, expr, ...(timeoutMs ? { timeoutMs } : {}) })
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  }
+  let r = await attempt()
+  if (r.ok || !String(r.error ?? '').includes(NO_PREVIEW_VIEW)) return r
+  const art = artifactIdOfSrc(srcPath)
+  if (!art) return r
+  const reopened = await useAppStore.getState().openArtifactTab(art.id, {
+    ...(art.version ? { version: art.version } : {}),
+    quiet: true,
+  })
+  if (!reopened.ok) return r
+  r = await attempt()
+  return r
+}
+
+/** 设计模式开关要 Inspector 做的两件事（§17.10；`enabled` 只认 `inspector_enabled` 事件）。 */
+const INSPECTOR_ENABLE_EXPR = 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.enable && window.__HAI_INSPECTOR__.enable()'
+const INSPECTOR_DISABLE_EXPR = 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.disable && window.__HAI_INSPECTOR__.disable()'
+
+/** 产物事件 → 它所在的标签 srcPath（钉住的那版优先，其次跟随 latest 的那条）。 */
+function srcPathForArtifact(
+  s: { tabsByScope: Record<ScopeKey, TabSet>; activeSessionId?: string; workspace?: string },
+  artifactId: string,
+  version: number,
+): string {
+  if (!artifactId) return ''
+  const tabs = s.tabsByScope[tabScopeKey(s)]?.tabs ?? []
+  const has = (p: string) => tabs.some((t) => t.kind === 'web' && t.srcPath === p)
+  const pinned = version > 0 ? artifactSrcPath(artifactId, version) : ''
+  if (pinned && has(pinned)) return pinned
+  const latest = artifactSrcPath(artifactId)
+  return has(latest) ? latest : ''
+}
 // R11b：选择器同 webTab 系列一并 re-export —— RightPanel 等读点的 import 路径不分裂
 //（一半从 store、一半从 lib 取同一条判据，是这类判据最常见的分叉起点）。
 export { selectRightTab }
@@ -3467,7 +3550,7 @@ export interface AppState {
    * "Untitled"），而标签栏该显示的是产物标题 + 版本号（用户要一眼分清 v2 与 v3）。
    * 这份表只在打开时写一次，随标签关闭/工作区切换清空，不参与持久化。
    */
-  artifactViewMeta: Record<string, { title: string; version: number }>
+  artifactViewMeta: Record<string, { title: string; version: number; versionId?: string }>
   /**
    * 预览里当前选中的元素/文本/框选（S1 chip；每次事件**全量替换**，见 lib/artifactSelection.ts）。
    *
@@ -3495,6 +3578,29 @@ export interface AppState {
    * 回 VERSION_GONE。用户在**发送之前**就该看到（否则模型收到一个指向不存在版本的引用）。
    */
   artifactChipGone: Record<string, boolean>
+  /**
+   * 设计模式状态（D0 / §17.10），key = srcPath（产物标签身份，见 lib/artifactTab.ts）。
+   *
+   * 为什么按 srcPath 而不是 artifactId：同一产物的 latest 与 `@v3` 是两个标签、两份文档，
+   * 用户在 v3 里打开设计模式不该让 latest 标签的按钮也变"已按下"（§5.1 状态属于
+   * (srcPath, sessionId)，会话由标签集本身隔离）。
+   */
+  artifactDesign: Record<string, ArtifactDesignState>
+  /**
+   * 每个会话**最后一次**打开的产物标签 srcPath（sessionId → srcPath）。
+   *
+   * 用途只有一个：bridge 的 `preview_eval_request` / `preview_shot_request` 偶尔不带
+   * `src_path`（老版本桥），这时按"用户眼前那个产物标签"兜底 —— 猜错比拒绝更糟，
+   * 所以只在**唯一**候选时使用。
+   */
+  lastPreviewSrcPath: Record<string, string>
+  /**
+   * 请求聚焦聊天输入框的时间戳（Inspector 里按 Enter → `design_focus_composer`）。
+   *
+   * 用时间戳而不是布尔：同一秒内连按两次也必须触发（布尔第二次不变化 → 不重渲染 → 不聚焦）。
+   * Composer 只在变化时 `focus()`，不做别的（不抢焦点给别的组件）。
+   */
+  focusComposerAt: number
   // 封面缓存（键 = `${id}@${hash}`，LRU 200）：键里带哈希，所以「同一 id 换了封面」自然
   // 分两条记录 —— 用 id 当键就得在每次版本变更时手工失效，漏一次就是旧图配新标题。
   artifactCovers: Map<string, string>
@@ -3995,7 +4101,28 @@ export interface AppState {
    * 抽成公开动作而不是直接在事件 switch 里写逻辑：事件 switch 不可测，
    * 而"跨工作区丢弃 / none 清空 / 立刻同步 bridge"这三条都值得单测。
    */
-  applyArtifactSelection(workspace: string, message: unknown): void
+  applyArtifactSelection(workspace: string, message: unknown, eventSessionId?: string): void
+  /**
+   * 删掉被 bridge **真正消费**掉的 chip（`artifact_selection_consumed`）。
+   *
+   * 为什么不在 send() 里清：发送成功只有 bridge 知道（入队成功后才 MarkSent）。前端自己清，
+   * 在「入队失败 / 会话已停 / 审批拒绝」时会误删（用户以为引用丢了，其实没发出去）。
+   */
+  consumeArtifactSelection(sessionId: string, items: unknown): void
+  /**
+   * 发布后把 chips 重新定位到新版本（§5.1 `reloading` → `picking`/`stale`）。
+   *
+   * 只处理**跟随 latest** 的标签：钉住 v3 的标签不会因为 v4 发布就改变内容。
+   * 定位失败（元素被删/被改名）→ `artifactChipGone[key] = true`：红标 + 原因，
+   * 而不是留一个"看起来还在选中"的 chip。
+   */
+  rebaseArtifactChips(artifactId: string, version: number, versionId?: string): Promise<void>
+  /** 设计模式开关（用户点「设计」）：enable 后**不立即算成功**，等 `inspector_enabled`（§5.1）。 */
+  toggleArtifactDesign(srcPath: string): Promise<void>
+  /** bridge 的 `preview_eval_request` → 预览页求值 → 回 `artifact_cmd_preview_eval_result`。 */
+  forwardPreviewEval(ev: AnyEvent): Promise<void>
+  /** bridge 的 `preview_shot_request` → 预览页量 rect + 截图 → 回 `artifact_cmd_preview_shot_result`。 */
+  forwardPreviewShot(ev: AnyEvent): Promise<void>
   /** 校验当前 chips 引用的版本是否还在（§5.6）：不在 → 标记失效（chip 变红）。 */
   validateArtifactChips(): Promise<void>
   /** 记录一次发布事件（§20.3）：非当前会话 → 未读计数 +1；当前会话 → 忽略。 */
@@ -5707,10 +5834,79 @@ export function dispatchEvent(raw: AnyEvent): void {
           String(raw.session_id ?? ''),
           String(raw.artifact_id ?? ''),
         )
+        // 发布 = 页面要重载成新版本（SPA 之外的产物预览会整页刷新）：选区此时可能已经
+        // 不存在了。只有**当前会话**的发布才重定位 —— 别的会话的发布与眼前这份文档无关。
+        const pubSid = String(raw.session_id ?? '')
+        const pubArtifact = String(raw.artifact_id ?? '')
+        if (!pubSid || pubSid === getState().activeSessionId) {
+          // 重载会让 Inspector 重装 → `enabled` 必须回到"未确认"（§5.1 不变式 1：只发过命令
+          // 不算启用）。`wanted` 保留：用户开着设计模式时，重载后应自动回到 picking。
+          const designPath = srcPathForArtifact(getState(), pubArtifact, 0)
+          const d = designPath ? getState().artifactDesign[designPath] : undefined
+          if (designPath && d && (d.enabled || d.inspector !== 'unknown')) {
+            setState((s) => ({
+              artifactDesign: { ...s.artifactDesign, [designPath]: { ...d, enabled: false, busy: false, inspector: 'unknown' } },
+            }))
+          }
+          void getState().rebaseArtifactChips(pubArtifact, Number(raw.version ?? 0) || 0, String(raw.version_id ?? ''))
+        }
         break
       }
       case 'artifact_selection': {
-        getState().applyArtifactSelection(String(raw.workspace ?? ''), raw.message)
+        getState().applyArtifactSelection(String(raw.workspace ?? ''), raw.message, String(raw.session_id ?? ''))
+        break
+      }
+      // bridge 确认"选区已随消息入队"（§6.7 consumed）：按 ref_id 精确删 chip。
+      // 这是 chip 消失的**唯一**时点 —— send() 时前端自己删会在入队失败时误删。
+      case 'artifact_selection_consumed': {
+        getState().consumeArtifactSelection(String(raw.session_id ?? ''), raw.items)
+        break
+      }
+      // Inspector 握手/事件（§6.7）：`enabled` 只认这里的 inspector_enabled，不认命令回包。
+      case 'artifact_inspector': {
+        // `message` 是 inspector 的原始消息。正常是对象（与 artifact_selection 同口径），
+        // 但桥若把它序列化成字符串也必须认得 —— 猜错格式会让按钮一直停在"没反应"。
+        const rawMsg = raw.message
+        const parsed = typeof rawMsg === 'string'
+          ? (() => { try { return JSON.parse(rawMsg) as unknown } catch { return undefined } })()
+          : rawMsg
+        const m = parsed as { type?: string; payload?: Record<string, unknown> } | undefined
+        const type = String(m?.type ?? '')
+        const p = (m?.payload ?? {}) as Record<string, unknown>
+        if (type === 'design_focus_composer') {
+          // Inspector 里按 Enter = "去写指令"：只聚焦输入框，不抢别的东西。
+          setState({ focusComposerAt: Date.now() })
+          break
+        }
+        const eventArtifact = String(raw.artifact ?? p.artifactId ?? '')
+        const eventVersion = Number(raw.version ?? p.version ?? 0) || 0
+        const srcPath = srcPathForArtifact(getState(), eventArtifact, eventVersion)
+        const d = srcPath ? getState().artifactDesign[srcPath] : undefined
+        if (!srcPath || !d) break
+        if (type === 'inspector_ready') {
+          setState((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, inspector: 'ready' } } }))
+          // 页面重载（publish/刷新）会重装 Inspector：用户之前点过设计 → 这里补发一次 enable。
+          // 只在 wanted && !enabled 时补，用户已经退出（wanted=false）就不该被重新打开。
+          if (d.wanted && !d.enabled) void evalInPreview(srcPath, INSPECTOR_ENABLE_EXPR)
+          // `reloading → picking`（§5.1）：页面这次是真的准备好了，此刻重定位引用才可信
+          //（发布瞬间页面可能还在导航中，那时 selectBySelector 找不到元素是**时序**而不是失效）。
+          if (eventArtifact) void getState().rebaseArtifactChips(eventArtifact, eventVersion)
+        } else if (type === 'inspector_enabled') {
+          setState((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, enabled: true, busy: false, inspector: 'ready' } } }))
+        } else if (type === 'inspector_disabled') {
+          setState((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, enabled: false, busy: false } } }))
+        }
+        break
+      }
+      // bridge 让预览页做一次求值/截图（工具侧 preview_eval / preview_shot）：渲染层只转发。
+      // 为什么不在这里等结果：结果必须由 bridge 用它自己那条 command 结算（`*_result` 事件），
+      // 渲染层拿到值只负责回传，不做任何解释。
+      case 'preview_eval_request': {
+        void getState().forwardPreviewEval(raw)
+        break
+      }
+      case 'preview_shot_request': {
+        void getState().forwardPreviewShot(raw)
         break
       }
       // Dream 运行开始/结束（bridge 在触发与收口各推一次）。
@@ -10699,6 +10895,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   artifactGone: {},
   artifactUnread: {},
   artifactChipGone: {},
+  artifactDesign: {},
+  lastPreviewSrcPath: {},
+  focusComposerAt: 0,
   settings: DEFAULT_SETTINGS,
   meshStatus: null,
   toast: null,
@@ -13380,10 +13579,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       // 预览宿主按工作区隔离（R1）：没有工作区就没有版本库，别把空串发下去换一个
       // "产物不存在"的误导性错误。
       if (!ws) return fail(i18nT('artifacts.page.previewFail').replace('{err}', 'workspace is empty'))
+      // session_id 随 URL 绑定（§6.8）：预览页 POST 选区时宿主据此填 sid → 事件带 session_id。
+      // 没有它，跨会话的选区就只能靠"当前激活会话"猜，后台会话的产物永远选不中。
       const r = await transport.artifactPreview({
         workspace: ws,
         id,
         ...(version ? { version } : {}),
+        session_id: st.activeSessionId,
       })
       if (!r.ok || !r.url) {
         // 错误码优先（§6.7）：VERSION_GONE 与"产物不存在"要给不同的说法。
@@ -13397,8 +13599,36 @@ export const useAppStore = create<AppState>((set, get) => ({
         return fail(base.replace('{err}', r.error ?? ''))
       }
       // ② 标题/版本记在 store（标签栏只认这份，不吃页面自己的 <title>）。
+      // versionId 记下来只为"发布事件不带 version_id"时兜底（见 rebaseArtifactChips）。
+      const shownVersion = version ?? (Number(r.version ?? 0) || 0)
       set((s) => ({
-        artifactViewMeta: { ...s.artifactViewMeta, [srcPath]: { title: opts?.title ?? '', version: version ?? 0 } },
+        artifactViewMeta: {
+          ...s.artifactViewMeta,
+          [srcPath]: { title: opts?.title ?? '', version: shownVersion, ...(r.versionId ? { versionId: r.versionId } : {}) },
+        },
+        // ③ 设计能力（§6.7 / §17.10）：bridge 回什么就显示什么。没有 `design` 字段的旧桥
+        // 一律按能力 `none` 处理（按钮置灰 + 原因），绝不在没有能力时放行设计模式。
+        artifactDesign: {
+          ...s.artifactDesign,
+          [srcPath]: {
+            capability: r.design ?? {
+              mode: 'none',
+              // 没有 `design` 字段 = 老 bridge / 浏览器 mock：如实说"没有能力信息"，
+              // 而不是借一个像 'NOT_A_PAGE' 这样具体的原因去误导用户。
+              reason: 'UNKNOWN',
+              editable: false,
+              entry: '',
+              type: '',
+              partial: false,
+              max_elements: 0,
+            },
+            wanted: false,
+            enabled: false,
+            inspector: 'unknown',
+            busy: false,
+          },
+        },
+        ...(st.activeSessionId ? { lastPreviewSrcPath: { ...s.lastPreviewSrcPath, [st.activeSessionId]: srcPath } } : {}),
       }))
       const res = await d.embedOpenTarget(r.url, { sid: st.activeSessionId ?? '', activate: true, srcPath })
       if (!res?.ok) return fail(i18nT('artifacts.page.previewFail').replace('{err}', res?.error ?? ''))
@@ -13407,19 +13637,173 @@ export const useAppStore = create<AppState>((set, get) => ({
       return fail(i18nT('artifacts.page.previewFail').replace('{err}', e instanceof Error ? e.message : String(e)))
     }
   },
-  applyArtifactSelection: (workspace, message) => {
+  applyArtifactSelection: (workspace, message, eventSessionId) => {
     const cur = get().workspace ?? ''
     const evWs = String(workspace ?? '')
     // 尾斜杠不算不同工作区（同一个目录的两种写法）；跨工作区的事件直接丢 ——
     // 另一个工作区的产物 id 在本会话里不存在，留着只会在发送时变成"产物不存在"。
     if (evWs && cur && evWs.replace(/\/+$/, '') !== cur.replace(/\/+$/, '')) return
+    // 跨会话同样丢（§6.8）：选区属于"某个会话的某个产物标签"，不跨会话漂移。
+    // 没有 sid 的旧 URL（兼容）照样处理 —— 此时只能按当前会话看待。
+    const sid = String(eventSessionId ?? '')
+    if (sid && sid !== (get().activeSessionId ?? '')) return
     const chips = chipsFromSelectionMessage(message)
     set({ artifactChips: chips, artifactChipGone: {} })
     // 版本校验是异步的（每个产物一次 IPC），不挡事件处理；结果只影响 chip 的红标。
     void get().validateArtifactChips()
     // 立刻让 bridge 的引用表与 UI 对齐（发送时由 injectSelection 统一注入正文）。
     // 失败不打扰用户：chip 仍在，发送时 bridge 会回 BAD_REQUEST，前端按错误码提示。
+    // 空 chips 也走这一趟：`replace + 空 refs` 是**合法的清空**（§6.10.1），提前返回会让
+    // 桥里永远留着用户已经清掉的选区。
     void get().syncArtifactChips()
+  },
+  consumeArtifactSelection: (sessionId, items) => {
+    const sid = String(sessionId ?? '')
+    if (sid && sid !== (get().activeSessionId ?? '')) return
+    const list = Array.isArray(items) ? items : []
+    const refIds = new Set<string>()
+    const keys = new Set<string>()
+    for (const it of list) {
+      if (!it || typeof it !== 'object') continue
+      const o = it as Record<string, unknown>
+      const rid = String(o.ref_id ?? '').trim()
+      if (rid) refIds.add(rid)
+      // 老客户端不传 ref_id 时按 key 兜底（§6.7）——key 是前端自己去重键，桥原样回。
+      const key = String(o.key ?? '').trim()
+      if (key) keys.add(key)
+    }
+    if (!refIds.size && !keys.size) return
+    const before = get().artifactChips
+    const next = before.filter((c) => !refIds.has(c.refId) && !keys.has(c.key))
+    if (next.length === before.length) return
+    set({ artifactChips: next })
+    // chip 消失 ⇔ 引用表里那条也没了：同步一次，别让桥里的"已消费"引用被下一条消息再注入。
+    void get().syncArtifactChips()
+  },
+  rebaseArtifactChips: async (artifactId, version, versionId) => {
+    const id = String(artifactId ?? '').trim()
+    const chips = get().artifactChips
+    if (!id || !chips.length || !chips.some((c) => c.artifactId === id)) return
+    // 只处理**跟随 latest** 的标签：钉住 v3 的标签不会因为 v4 发布就换内容（§5.1 reloading）。
+    const srcPath = artifactSrcPath(id)
+    const tabs = get().tabsByScope[tabScopeKey(get())]?.tabs ?? []
+    if (!tabs.some((t) => t.kind === 'web' && t.srcPath === srcPath)) return
+    const want = version > 0 ? version : (get().artifacts.items.find((it) => it.id === id)?.latest ?? 0)
+    const wantVid = String(versionId ?? '') || (get().artifactViewMeta[srcPath]?.version === want ? get().artifactViewMeta[srcPath]?.versionId ?? '' : '')
+    const gone: Record<string, boolean> = {}
+    for (const [k, v] of Object.entries(get().artifactChipGone)) if (v) gone[k] = true
+    const next = await Promise.all(chips.map(async (c) => {
+      if (c.artifactId !== id) return c
+      if (!c.selector) return c // 文本/框选没有稳定 selector：重定位靠不住，保留原样
+      const q = JSON.stringify(c.selector)
+      // 三态而不是两态：`true` = 重新选中了；`false` = 这个版本里真的没有这个元素；
+      // `'no-inspector'` = 页面还没装好 Inspector（时序问题，不能说成元素失效）。
+      const r = await evalInPreview(
+        srcPath,
+        `(function(){var i=window.__HAI_INSPECTOR__;if(!i||typeof i.selectBySelector!=='function')return 'no-inspector';return i.selectBySelector(${q})?true:false})()`,
+      )
+      if (r.ok && r.value === true) {
+        delete gone[c.key]
+        return { ...c, ...(want > 0 ? { version: want } : {}), ...(wantVid ? { versionId: wantVid } : {}) }
+      }
+      // `ok:false` = **不知道**（视图休眠/页面正在导航/Inspector 没装好）：原样保留，别把
+      // "没问出来"说成"元素没了"（那会让用户在一切都好的时候看到红标）。下一次 inspector_ready
+      // 会再跑一遍这个动作；真的删了元素时那次会回 false。
+      if (!r.ok || r.value !== false) return c
+      // `ok:true` 且 selectBySelector 明确回 false = 元素在当前版本里真的找不到了 → 红标 + 原因。
+      gone[c.key] = true
+      return c
+    }))
+    set({ artifactChips: next, artifactChipGone: gone })
+    void get().syncArtifactChips()
+  },
+  toggleArtifactDesign: async (srcPath) => {
+    const d = get().artifactDesign[srcPath]
+    // 能力 `none`（或根本不知道能力）→ 没有可开的东西。别把按钮点成"按下了但没反应"。
+    if (!d || d.capability.mode === 'none' || d.busy) return
+    if (d.wanted || d.enabled) {
+      // 退出：先改意图（UI 立刻回 idle），再让页面停止拦截手势。命令失败也不回滚 ——
+      // 用户已经明确表示"不要了"，页面下次重载自然回到未启用。
+      set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, wanted: false, enabled: false, busy: false } } }))
+      void evalInPreview(srcPath, INSPECTOR_DISABLE_EXPR)
+      return
+    }
+    set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, wanted: true, busy: true } } }))
+    const r = await evalInPreview(srcPath, INSPECTOR_ENABLE_EXPR)
+    if (!r.ok) {
+      set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, wanted: false, busy: false, inspector: 'blocked' } } }))
+      get().showToast(i18nT('artifacts.design.blocked'), 'error')
+      return
+    }
+    // 不变式 1：命令回 ok **不算**启用 —— 只有 `inspector_enabled` 事件才置 enabled（§5.1）。
+    // 600ms 兜底：页面侧脚本没装上/被 CSP 拦了，也必须落到 `blocked`，不能停在"看起来还在选"。
+    setTimeout(() => {
+      const cur = get().artifactDesign[srcPath]
+      if (cur && cur.wanted && !cur.enabled) {
+        set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...cur, busy: false, inspector: 'blocked' } } }))
+      }
+    }, 600)
+  },
+  forwardPreviewEval: async (ev) => {
+    const st = get()
+    // src_path 缺失的老桥 → 用"用户眼前那个产物标签"兜底（唯一候选才算，见 lastPreviewSrcPath）。
+    const srcPath = String(ev.src_path ?? '') || st.lastPreviewSrcPath[st.activeSessionId ?? ''] || ''
+    if (!srcPath) {
+      send({ type: 'artifact_cmd_preview_eval_result', payload: { id: ev.id, error: 'src_path missing' } })
+      return
+    }
+    const r = await evalInPreview(srcPath, String(ev.expr ?? ''))
+    send({
+      type: 'artifact_cmd_preview_eval_result',
+      payload: { id: ev.id, ...(r.ok ? { value: r.value ?? null } : { error: r.error ?? 'evaluate failed' }) },
+    })
+  },
+  forwardPreviewShot: async (ev) => {
+    const st = get()
+    const srcPath = String(ev.src_path ?? '') || st.lastPreviewSrcPath[st.activeSessionId ?? ''] || ''
+    if (!srcPath) {
+      send({ type: 'artifact_cmd_preview_shot_result', payload: { id: ev.id, error: 'src_path missing' } })
+      return
+    }
+    // selector → rect：在**页面内**量（渲染层拿不到预览页的 DOM），再交给主进程截图。
+    // 量不到（元素没了）就退回可视区截图 —— 一张能看的图比"截图失败"有用。
+    let rect: { x: number; y: number; width: number; height: number } | undefined
+    if (ev.selector) {
+      const q = JSON.stringify(String(ev.selector))
+      const rr = await evalInPreview(
+        srcPath,
+        `(function(){var e=document.querySelector(${q});if(!e)return null;var r=e.getBoundingClientRect();return {x:r.left,y:r.top,width:r.width,height:r.height}})()`,
+      )
+      if (rr.ok && rr.value && typeof rr.value === 'object') {
+        const v = rr.value as Record<string, unknown>
+        rect = { x: Number(v.x ?? 0), y: Number(v.y ?? 0), width: Number(v.width ?? 0), height: Number(v.height ?? 0) }
+      }
+    }
+    // 截图同样带一次唤醒重试：休眠视图的 capturePage 会回空图/找不到视图（C 流在
+    // main.ts 里对「池里没有条目」回 no matching preview view），先重开标签再截一次。
+    const captureOnce = async (): Promise<ArtifactCaptureReply> => {
+      try {
+        return await transport.artifactCapture({ srcPath, ...(rect ? { rect } : {}) })
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    }
+    let r = await captureOnce()
+    if (!r.ok && String(r.error ?? '').includes(NO_PREVIEW_VIEW)) {
+      const art = artifactIdOfSrc(srcPath)
+      if (art && (await get().openArtifactTab(art.id, { ...(art.version ? { version: art.version } : {}), quiet: true })).ok) {
+        r = await captureOnce()
+      }
+    }
+    send({
+      type: 'artifact_cmd_preview_shot_result',
+      payload: {
+        id: ev.id,
+        ...(r.ok
+          ? { data_url: r.dataUrl ?? '', width: r.width ?? 0, height: r.height ?? 0 }
+          : { error: r.error ?? 'capture failed' }),
+      },
+    })
   },
   noteArtifactPublished: (workspace, sessionID, artifactID) => {
     const st = get()

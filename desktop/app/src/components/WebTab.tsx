@@ -36,6 +36,15 @@ function isOfficeSourcePath(p?: string): boolean {
   return !!p && /\.(docx|docm|doc|pptx|pptm|ppt|xlsx|xlsm|xls)$/i.test(p)
 }
 
+// 设计按钮的 title：原因码 → 文案。未知原因码（后端新增档位而前端还没翻）回退到
+// 「页面禁止注入选择器」这句通用原因 —— 显示 `artifacts.design.reason.XXX` 这种键名
+// 比没有说明更糟（用户会以为界面坏了）。
+function designReasonText(reason: string, t: (key: string) => string): string {
+  const key = `artifacts.design.reason.${reason}`
+  const s = t(key)
+  return s === key ? t('artifacts.design.blocked') : s
+}
+
 export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   const t = useT()
   // —— R06c：原先由 RightPanel 传入的四样东西，各归其位（取值不变）——
@@ -296,6 +305,31 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   const artifactGone = useAppStore((s) => s.artifactGone)
   const gone = !!(tab.srcPath && artifactGone[tab.srcPath])
   const staleTitle = artifacts.items.find((it) => it.id === stale?.artifactId)?.title ?? '' 
+  // —— D0 设计模式（§17.11）：产物标签用**自己的**工具条（类型 / 版本 / 设计 / 刷新 / 导出）
+  //    取代地址栏。判据只有 srcPath 身份（lib/artifactTab）：普通网页永远走原来的导航条。 ——
+  const isArtifact = !!artifactIdOfSrc(tab.srcPath)
+  const design = useAppStore((s) => (tab.srcPath ? s.artifactDesign[tab.srcPath] : undefined))
+  const toggleDesign = useAppStore((s) => s.toggleArtifactDesign)
+  const viewMeta = useAppStore((s) => (tab.srcPath ? s.artifactViewMeta[tab.srcPath] : undefined))
+  const exportArtifact = useAppStore((s) => s.exportArtifact)
+  const art = artifactIdOfSrc(tab.srcPath)
+  // 版本号：钉住的版本优先（打开时写下的 meta）→ 该产物当前 latest → srcPath 里的 @vN。
+  // 三者都没有（库还没拉到）时显示 v0 —— 宁可显示一个明显不对劲的数字，也不假装有版本号。
+  const artLatest = art ? (artifacts.items.find((it) => it.id === art.id)?.latest ?? 0) : 0
+  const versionLabel = viewMeta?.version && viewMeta.version > 0 ? viewMeta.version : (artLatest || art?.version || 0)
+  // 按钮置灰时必须说清原因（§5.1 disabled 档）：没有能力信息（老桥/浏览器 mock）也要有话说。
+  const designTitle = !design
+    ? t('artifacts.design.reason.UNKNOWN')
+    : design.inspector === 'blocked'
+      ? t('artifacts.design.blocked')
+      : designReasonText(design.capability.reason, t)
+  // 导出入口：产物标签里导出**这一版**的 HTML 单文件（其它格式在产物管理页，导出逻辑共用
+  // store.exportArtifact —— 成功 toast + 访达定位只有一份）。不做下拉菜单：原生视图恒合成在
+  // DOM 之上，工具条里的浮层会被画面盖住（lib/uiOverlay 的闸门只认宿主矩形被压住的情况）。
+  const onExportArtifact = () => {
+    if (!art) return
+    void exportArtifact(art.id, 'html', versionLabel > 0 ? versionLabel : undefined)
+  }
   // —— M6：地址栏跟随激活视图 URL（store 层已全局订阅 embed-nav；用户输入中不打断）——
   const navUrl = nav?.url ?? ''
   useEffect(() => {
@@ -345,7 +379,7 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
                   「如果是浏览器Tab，是不是就不需要这个头部了」「红线这一层完全没必要了」）。
                   预览的刷新收进标签右键菜单。
                 · 真网页（http/https，或还没开页）→ 保留完整导航（用户可自主输入地址）。 */}
-          {nativeViewMode && !toolbarHidden && !isPreviewUrl && (
+          {nativeViewMode && !toolbarHidden && !isPreviewUrl && !isArtifact && (
             <div className="browser-toolbar">
               <button className="bt-nav" onClick={() => onToggleTabs?.()} aria-label={t('rp.browser.hideTabs')} title={t('rp.browser.hideTabs')}>▴</button>
               <button className="bt-nav" disabled={!nav?.canGoBack} onClick={() => void bridge?.embedBack()} aria-label={t('browser.nav.back')} title={t('browser.nav.back')}>←</button>
@@ -365,6 +399,39 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
                 }}
               />
               <span className={`btab-ai ${aiActive ? 'on' : ''}`} title={t('browser.ai.controlled')}>{t('browser.ai.badge')}</span>
+            </div>
+          )}
+          {/* D0 产物标签的专属工具条（§17.11）：类型 / 版本 / 设计 / 刷新 / 导出。
+              位置在 `.browser-shot` **之前**：原生视图的矩形由 embedRectOf(shotRef) 量，
+              工具条占掉的高度会让视图自动下移，不会盖住按钮。
+              `.browser-toolbar` 的类名保留（同一行 flex 布局），另加 `artifact-toolbar` 供
+              后续样式按产物细调 —— 这一轮不改 CSS 文件。 */}
+          {!toolbarHidden && isArtifact && (
+            <div className="browser-toolbar artifact-toolbar" role="toolbar" aria-label={t('artifacts.tab.title')}>
+              <button className="bt-nav" onClick={() => onToggleTabs?.()} aria-label={t('rp.browser.hideTabs')} title={t('rp.browser.hideTabs')}>▴</button>
+              <span className="at-kind doc-chip-size" title={designTitle}>
+                {design?.capability.type || 'html'}
+              </span>
+              <span className="at-ver doc-chip-size mono" title={t('artifacts.page.versionN').replace('{n}', String(versionLabel))}>
+                v{versionLabel}
+              </span>
+              {/* 按下态要**看得出**：本轮不改 CSS，所以用主题变量内联（深/浅色都跟得上）。 */}
+              <button
+                className={`bt-nav at-design${design?.enabled ? ' on' : ''}`}
+                style={{ width: 'auto', padding: '0 8px', ...(design?.enabled ? { background: 'var(--surface-2)', color: 'var(--accent)' } : {}) }}
+                aria-pressed={!!design?.enabled}
+                aria-label={design?.enabled ? t('artifacts.design.on') : t('artifacts.design.toggle')}
+                disabled={!design || design.capability.mode === 'none' || design.busy}
+                title={designTitle}
+                onClick={() => {
+                  if (tab.srcPath) void toggleDesign(tab.srcPath)
+                }}
+              >
+                {design?.busy ? '…' : t('artifacts.design.toggle')}
+              </button>
+              <span style={{ flex: '1 1 auto' }} />
+              <button className="bt-nav" onClick={onExportArtifact} title={t('artifacts.page.exportHtml')} aria-label={t('artifacts.page.export')}>⤓</button>
+              <button className="bt-nav" onClick={() => void bridge?.embedReload()} aria-label={t('browser.nav.reload')} title={t('browser.nav.reload')}>⟳</button>
             </div>
           )}
           {embeddedMode && aiActive && lastAction && <div className="btab-action mono">{lastAction}</div>}
