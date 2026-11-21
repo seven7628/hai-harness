@@ -36,6 +36,8 @@
 | `d720b61` | **S1**：选区 chip 全链路（宿主接收 POST → bridge 事件 → chip 解析 → Composer chip 条 → 引用表 `replace` 全量语义）+ **版本 pin**（选区提交 pin、run 收尾释放） |
 | `2a78ec0` | **GC 两条 P0**：mark/sweep 三闸（在途写 / epoch / unlink 前锁内复核）+ 被引用版本持久 pin（`<id>/v<N>/pinned`，跨重启有效） |
 | `1426f45` | **X2**：`artifact_cmd_export` + `artifact_export` 工具（格式/落点/命名只写一份，HTML 剥注入、Markdown warnings、ZIP 只含快照） |
+| `48bba82` | **X2 前端入口**：管理页菜单 3 项导出 + IPC + 成功定位文件 + warnings 可见 + 只读置灰 |
+| `9627da9` | **V1 采集端**：inspector `onerror`/`unhandledrejection` → 宿主 `runtime_error` → 版本级记录 → `artifact_cmd_get.runtime_errors`（去重/上限/版本隔离） |
 
 **可用**：产物可发现（bash/脚本/rm/mv 都能检出）→ 可版本化 → 可管理（卡片/封面/搜索/排序/重命名/删除/只读态）
 → 可预览（签名 URL + view_token + SSE reload + inspector 注入）→ 可引用（`artifact_cmd_selection` →
