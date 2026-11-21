@@ -111,24 +111,25 @@ B8 是「模型能不能自己看页面」的地基，B10/B11 是「会不会串
 | 档位 | 含义 | 允许的操作 |
 |---|---|---|
 | `full` | 有可定位的 DOM 与源码，选中即可精确改 | 元素/多选/文本/框选；引用；`artifact_edit`；截图验证 |
-| `reference` | 能看见、能引用，但改源码不可靠 | 区域/文本引用；截图；模型自行判断改哪里 |
-| `none` | 不具备 Design 能力 | 只能预览；按钮置灰并说明原因 |
+| `reference` | 能选中/引用，但**没有可靠源码定位**（HTML `partial`：页面 >2MB 或 frameset） | 元素/文本/区域；引用；`source_find` 兜底；截图 |
+| `none` | 不具备 Design 能力（非 HTML 文档、Inspector 被 CSP 拦、未实现的类型） | 只能预览；按钮置灰并说明原因 |
 
 ### 3.2 类型矩阵（一期决定）
 
 | 入口 | `Artifact.Type` | 当前预览事实 | Design 档位 | 可选粒度 | 可直接改源码 | 阶段 |
 |---|---|---|---|---|---|---|
 | `.html` / `.htm` / `.xhtml` | `html` | 注入 Inspector + `data-src`（≤2MB、非 frameset） | **`full`** | 元素 / 多选 / 文本 / 框选 | ✅ `artifact_edit` | **D0** |
-| `.svg` | `svg` | 原样 `image/svg+xml`，**不注入** | `reference`（D0）→ **`full`**（D1） | 区域（D0）/ 元素（D1） | ✅ 文本替换 | D1 |
+| `.svg` | `svg` | 原样 `image/svg+xml`，**不注入**（SVG 文档里 `createElement` 的 HTML 浮层不渲染） | **`none`**（D0）→ **`full`**（D1，HTML 壳内联） | —（D0）/ 元素（D1） | ✅ 文本替换 | D1 |
 | `.md` / `.markdown` | `markdown` | `text/markdown` **原文直出，未渲染** | **`none`** | — | ✅（但无预览闭环） | D2 再评估 |
-| `.pdf` | `pdf` | Chromium 内建 viewer | `reference`（仅区域） | 区域 | ❌ | D2 |
-| `.png` / `.jpg` / `.webp` … | `html`（`InferType` 默认） | 原图 | `reference`（仅区域） | 区域 | ❌ | D2 |
+| `.pdf` | `pdf` | Chromium 内建 viewer（插件进程，`executeJavaScript` 进不去） | **`none`** | — | ❌ | 不排期 |
+| `.png` / `.jpg` / `.webp` … | `html`（`InferType` 默认） | 原图 | **`none`**（D0）→ `reference`（D2，需 eval 注入 Inspector） | —（D0）/ 区域（D2） | ❌ | D2 |
 | `.tsx` / `.jsx` | `react` | 不自动构建 | **`none`** | — | ❌ `UNSUPPORTED` | 不做 |
 | manifest `design` | `design` | 未实现画布 | **`none`** | — | — | D3（§17） |
 | manifest `slides` | `slides` | 未实现 | **`none`** | — | — | D3 |
 | `.css` / `.js` / `.json` 作为入口 | `html`（默认） | 文本/二进制直出，不注入 | **`none`** | — | — | — |
 
-**一句话回答：一期只有 HTML 是完整支持；SVG 二期补齐；Markdown / PDF / 图片只读引用；React 与 Design type 明确不支持。**
+**一句话回答：一期只有 HTML 是完整支持；SVG 二期补齐；Markdown / PDF / 图片目前一律 `none`；React 与 Design type 明确不支持。**
+（PDF 与图片的「区域标注」不是靠 Inspector，而是要在原生视图之上另做截图覆盖层；那是 D2 的独立工作，不能写成「现在就能引用」。）
 
 ### 3.3 判定规则（不要用 `Type` 单独判）
 
@@ -136,13 +137,17 @@ B8 是「模型能不能自己看页面」的地基，B10/B11 是「会不会串
 也会被标成 `html`。能力判定必须同时看：
 
 1. 入口扩展名是否真在 `html/htm/xhtml` 集合；
-2. 预览宿主这次是否真的注入了 Inspector（`X-Artifact-Injected: full`）；
+2. 预览宿主这次是否真的注入了 Inspector（`X-Artifact-Injected` 是 `full` 还是 `partial`）；
 3. 页面是否在 500ms 内回了 `inspector_ready`（CSP/沙箱可能拦掉脚本）。
+
+判定顺序是**先看类型、再看注入结果、最后看握手**：
+`非 HTML → none`；`HTML + partial → reference`；`HTML + full + 无握手 → none(INSPECTOR_BLOCKED)`；
+`HTML + full + 有握手 → full`。握手失败不能降成 `reference` —— 没有 Inspector 就连选区都产生不了。
 
 ```json
 "design": {
   "mode": "full | reference | none",
-  "reason": "HTML_OK | HTML_PARTIAL | INSPECTOR_BLOCKED | SVG_SHELL | MARKDOWN_UNRENDERED | PDF_VIEWER | REACT_NO_BUILD | NOT_A_PAGE | DESIGN_CANVAS_DEFERRED",
+  "reason": "HTML_OK | HTML_PARTIAL | INSPECTOR_BLOCKED | SVG_SHELL_PENDING | MARKDOWN_UNRENDERED | PDF_VIEWER | IMAGE_DOCUMENT | REACT_NO_BUILD | NOT_A_PAGE | DESIGN_CANVAS_DEFERRED | SLIDES_DEFERRED",
   "editable": true,
   "entry": "index.html",
   "type": "html",
@@ -224,16 +229,28 @@ B8 是「模型能不能自己看页面」的地基，B10/B11 是「会不会串
 
 ### 5.1 设计模式状态机
 
-| 状态 | 进入条件 | 页面 | UI | 退出 |
-|---|---|---|---|---|
-| `idle` | 默认 | 可正常点击 | 工具栏「设计」 | 点「设计」 |
-| `picking` | `enable` 成功 | 拦截手势，hover 高亮 | 页内胶囊 + 十字光标 | Esc / 再点「设计」 |
-| `selected` | 有 chip | 保持 picking（可继续加选） | chip 条 + 快捷动作 | 清空 / 发送 |
-| `sending` | 消息进入队列 | 保持高亮 | chip 显示「发送中」 | 成功 → `consumed`；失败 → 回 `selected` |
-| `reloading` | publish / SSE | 页面重载，Inspector 重装 | 工具栏版本号变化 | `inspector_ready` → 重定位 |
-| `stale` | 重定位失败 | 清空高亮 | chip 红标 + 「这一版已失效」 | 用户重选 |
+状态属于 **(srcPath, sessionId)** 这一对键；同一产物的 latest 与 v3 标签、两个会话的同一标签互不影响。
 
-**任何一步失败都必须可见**：不允许「chip 还在但引用表没有」或「页面已换版但 chip 还指向旧行」。
+| 状态 | 进入条件 | 页面 | 聊天 | 退出 / 不变式 |
+|---|---|---|---|---|
+| `idle` | 默认 | 可正常点击 | 工具栏「设计」 | 点「设计」→ `enabling` |
+| `enabling` | 调 `__HAI_INSPECTOR__.enable()` | 还没接收手势 | 按钮 spinner | 收到 `inspector_enabled` → `picking`；500ms 无回包 → `blocked` |
+| `picking` | Inspector 确认启用 | 拦截手势，hover 高亮 | 页内胶囊 + 十字光标 | Esc / 再点「设计」→ `idle`；选中 → `selected` |
+| `selected` | 有至少 1 个 chip | 保持 picking（可继续加选） | chip 条 + 快捷动作 | 清空 → `picking`；发送 → `sending` |
+| `sending` | 消息已入本地暂存队列 | 保持高亮 | chip 显示「发送中」，删除禁用 | 入队成功 → `sent`；入队失败 → `selected` + toast |
+| `sent` | bridge `consumed` 事件 | 高亮保留到下一次选择/刷新 | chip 移除 | 下一次选择 → `selected`；AgentEnd → 无 chip |
+| `reloading` | publish / SSE reload | 页面重载，Inspector 重装 | 工具栏版本号变化 | `inspector_ready` → 重定位 → `picking`/`stale` |
+| `stale` | 重定位失败（元素没了/版本被回收/源码不匹配） | 清空高亮 | chip 红标 + 原因 + 「重选」 | 用户重选 → `selected` |
+| `blocked` | 握手超时/CSP/eval 失败 | 正常页面（不拦截） | 按钮置灰 + 原因 | 刷新后重试；能力降为 `none` |
+| `page_changed` | 页面内跳到 `about.html` | 新文档 Inspector 重新 ready | 旧 chip 保留但标「另一页」 | 重新 enable → `picking`；选中会整体替换 chip |
+| `disabled` | 能力 `none` | 正常页面 | 按钮置灰 + `reason` | 用户无操作 |
+
+**四条不变式**：
+
+1. `enabled=true` 必须同时满足「用户点了设计」+「Inspector 回了 `inspector_enabled`」；只发命令不算启用。
+2. chip 存在 ⇔ 引用表里有一条未发送的同键引用（由 §6.8 的全量 `replace` 保证）；`consumed` 之后两者同时消失。
+3. `reloading` 期间不接受新手势；重载完成且 `inspector_ready` 之前，chip 不更新版本号。
+4. 任何失败都必须落到一个**有名字的状态**（`blocked` / `stale` / `send_failed`），不允许停在「看起来还在选」的中间态。
 
 ### 5.2 页内浮层（Inspector Shadow DOM）
 
@@ -431,7 +448,7 @@ text, range, rect, styles, viewport, theme, outer_html
 |---|---|---|
 | `artifact_cmd_preview`（改） | 渲染层 → bridge | 入参加 `session_id`；返回加 `versionId`、`design` 能力对象 |
 | `artifact_selection`（改） | bridge → 渲染层 | 加 `session_id`、`page`、`version_id` |
-| `artifact_selection_consumed`（新） | bridge → 渲染层 | 注入并成功入队后，回传 `{session_id, ref_ids, message_id}`；前端据此移除 chip |
+| `artifact_selection_consumed`（新） | bridge → 渲染层 | 注入并成功入队后，回传 `{session_id, via, items:[{ref_id, key}]}`；前端按 `ref_id` 精确移除 chip |
 | `artifact_inspector`（新） | bridge → 渲染层 | 转发 `inspector_ready` / `inspector_enabled` / `inspector_disabled` / `design_focus_composer` |
 | `preview_eval_request`（已有） | bridge → 渲染层 | `{id, src_path, expr}` |
 | `artifact_cmd_preview_eval_result`（已有） | 渲染层 → bridge | `{id, value 或 error}` |
@@ -441,6 +458,25 @@ text, range, rect, styles, viewport, theme, outer_html
 **为什么 `consumed` 要单独一条事件**：发送成功的事实只有 bridge 知道（入队后
 `MarkSent`）。前端在 `send()` 时清 chip 会在「入队失败/会话已停/审批拒绝」时误删；
 不清又会幽灵显示（B9）。由 bridge 在标记成功后发事件，是唯一不会说错的时点。
+
+**事件形状固定为**（`via` 便于排查三条注入路径）：
+
+```json
+{
+  "event_type": "artifact_selection_consumed",
+  "session_id": "s_123",
+  "via": "ask_batch",
+  "items": [
+    { "ref_id": "ref_9f2c…", "key": "art_1a2b3c4d:element:artifacts/landing/index.html:#hero > h1" }
+  ]
+}
+```
+
+- `ref_id` 由**前端生成**（`ref_` + UUID），随 `artifact_cmd_selection` 上报，bridge 原样保留；
+  这样 bridge 不需要猜「哪个 chip 对应哪条引用」。
+- 老客户端不传 `ref_id` 时，bridge 生成并在事件里回 `key`；前端按 `key` 兜底删除。
+- `consumed` 只在**真正入队之后**发；`Ask` 失败、会话已停、审批拒绝一律不发。
+- 一批消息里选区只注入到**第一条**文本消息（`ask_batch` 的既有语义）；`items` 就是那一批。
 
 **为什么截图不复用 eval 通道**：`previewEvalMaxResponse` 是 256KB，而一张可看的
 截图 200–400KB（base64 后更大）。截图单独走一条通道，bridge 收到后写到
@@ -457,14 +493,60 @@ text, range, rect, styles, viewport, theme, outer_html
 ### 6.9 去重键（B7）
 
 ```go
-// 旧：artifact + kind + (selector|range|rect)
-// 新：artifact + kind + page + (data_nid|data_src|selector|range|rect)
+// 旧：artifact + "\x00" + kind + "\x00" + (selector|range|rect)
+// 新：artifact + "\x00" + kind + "\x00" + page + "\x00" + locator
+//
+// locator 只取**一个**字段，优先级（高 → 低）：
+//   data_nid   > selector > data_src > range > rect > 整份 payload
 ```
 
 - `page` 是文档自己的路径（`artifacts/landing/index.html`），不是入口路径；
-- `data_src` 参与去重只在同一页内，避免行号变化导致「同一个元素变成两条」；
-  所以优先级是 `data_nid > page+selector > data_src > selector > rect`；
-- 兼容：payload 没有 `page` 时退回旧键，老引用不失效。
+- `selector` 放在 `data_src` 之前：`cssPath` 在文档内唯一，而行号会随编辑漂移；
+  `data_src` 只在没有 selector（例如纯文本引用）时兜底；
+- `data_nid` 只有二期 stamping 后才存在，存在时优先级最高；
+- 兼容：payload 没有 `page` 时退回旧键（`artifact+kind+locator`），老引用不失效；
+- **不含 `version`**：同一元素跨版本仍是同一条引用（新版本替换旧引用，而不是并存）。
+
+### 6.10 引用之外的三条隐式状态（必须显式化）
+
+#### 6.10.1 写守卫：只收窄，不在 run 中放宽
+
+| 时刻 | 动作 | 理由 |
+|---|---|---|
+| `artifact_cmd_selection` 接受 ≥1 条引用 | `activateSelectionGuard(sid, wsAbs)` | 既有行为：用户选中即表达「改这个产物」，先把写入面收窄 |
+| `artifact_cmd_selection` 收到 `replace && refs=[]` 且旧引用**没有** `Sent` | 清引用 + 释放未发送引用的 pin + `Deactivate(sid)` | 从未开始过 run，守卫没有保护对象，留着只会误伤 bash/python |
+| `replace && refs=[]` 但旧引用里有 `Sent` | 清引用；**保留守卫**到 AgentEnd | run 可能还在跑，中途放宽等于给模型扩大权限 |
+| AgentEnd | `Deactivate(sid)` + `unpinSelectionRefs(TakeSent)` | 既有收尾；sent 引用至此完成使命 |
+
+**禁止**：在 run 进行中因为用户删了 chip 就释放守卫。守卫是单调的：本次 run 里只会更窄，不会变宽。
+
+#### 6.10.2 版本 pin：未发送的引用随删随放，已发送的引用等 AgentEnd
+
+| 时刻 | 动作 |
+|---|---|
+| 引用被接受 | `pinSelectionRefs`（版本不被「最近 10 版」回收） |
+| 用户删除 chip / 全量 replace 不再包含它，且 `Sent=false` | 立即 `unpinSelectionRefs` |
+| `MarkSent` 之后 | 继续 pin，直到 AgentEnd（模型可能还在读这一版） |
+| AgentEnd | `TakeSent` → `unpinSelectionRefs` |
+
+#### 6.10.3 `preview_eval` 的「当前视图」不能靠猜
+
+`preview_locate` / `preview_inspect` / `preview_screenshot` 的 `src_path` 可以为空。
+空值定义：**该会话最近一次获得焦点的产物预览视图**，由渲染层在 tab 激活时记
+`lastPreviewSrcPath[sid]`。
+
+- 找不到（没开过产物预览）→ `PROBE_UNAVAILABLE`，提示「先打开产物」；
+- 找到多个但都不在当前会话 → `PROBE_UNAVAILABLE`（不跨会话猜）；
+- 视图在休眠池（dormant）→ `VIEW_SLEEPING`，提示「先激活该标签」。
+
+**禁止**用「当前激活的浏览器标签」替代：用户可能正在看网页，模型却去改了别的产物。
+
+#### 6.10.4 `ask_batch` 只把选区注入第一条文本消息
+
+- 用户在暂存队列里排了 3 条，选区只属于**第一条**；
+- `consumed.items` 就是第一条实际用掉的 refs；
+- 第 2/3 条不会重复注入（`MarkSent` 已生效），chip 在第一条入队后移除；
+- 如果第一条不是文本消息（纯图片），选区前插成一条独立文本消息（既有 `injectSelection("")` 行为）。
 
 ---
 
@@ -533,7 +615,7 @@ DOM 的行号；元素起始标签在源码里的位置是准确的。
 | 闭合 Shadow DOM / canvas / 跨域 iframe | 退化为区域引用（`kind=region`）；模型只能看截图 |
 | 伪元素 | 不可选；选宿主，模型改对应规则 |
 | 页面 >2MB / frameset | `partial`：只注 Inspector，无 `data-src`；selector + 文本指纹 + `source_find` |
-| CSP 拦掉 Inspector | 500ms 内没有 `inspector_ready` → 能力降为 `reference`，工具栏提示「此页面禁止脚本注入」 |
+| CSP 拦掉 Inspector | 500ms 内没有 `inspector_ready` → 能力 `none(INSPECTOR_BLOCKED)`，工具栏提示「此页面禁止脚本注入」；**不降成 reference**（没有 Inspector 就没有手势） |
 
 ---
 
@@ -699,7 +781,7 @@ sequenceDiagram
 
 | 风险 | 概率 | 影响 | 对策 |
 |---|---|---|---|
-| CSP 禁止同源脚本 | 中 | Inspector 不工作 | 500ms 握手超时 → `reference`，工具栏明说；不假装可选 |
+| CSP 禁止同源脚本 | 中 | Inspector 不工作 | 500ms 握手超时 → `none(INSPECTOR_BLOCKED)`，工具栏明说；不假装可选 |
 | 页面是 JS 动态生成，元素无 `data-src` | 高 | 选中后无法精确改 | 向上找有 `data-src` 的祖先并标 `generated`；模型改数据/脚本 |
 | `old_str` 不唯一 | 高 | 编辑失败 | 错误码已明确；提示补上下文；不做「自动猜一处」 |
 | 行号漂移 | 高 | 引用失效 | 绑 version + page+selector 重定位；失败红标 |
@@ -766,6 +848,1853 @@ data-src 定位          CSS matched styles          stamping 版本
 | D8 | 工具栏占布局，不做覆盖浮层 | WebContentsView 盖住渲染层，这是硬约束 |
 | D9 | 截图落盘 + ImageSink | eval 通道 256KB；工具需要把图给模型看 |
 | D10 | React 明确不支持 | 没有构建预览与 AST 映射，硬做会给出「点了但改错文件」的假能力 |
+
+---
+
+## 17. 详细代码实现（代码级）
+
+> 这一节是**实现骨架**，不是最终代码。所有签名、字段名、错误码都与 `f4a6b72` 的现有代码对齐；
+> `// 新增` 标出本次要加的部分，未标的沿用现有实现。完整实现时按小节顺序改，先 Go 后 Electron 后 UI。
+
+### 17.1 分层与调用方向
+
+```
+Inspector(页面) ──POST──▶ PreviewHost ──sink──▶ bridge ──event──▶ 渲染层
+                                                    │                 │
+                                                    │◀──command───────┘
+                                                    │
+                                              SelectionStore
+                                                    │
+                                            injectSelection
+                                                    │
+                                              Agent Loop
+                                                    │
+                              preview_eval / preview_shot  ◀── tools
+                                                    │
+                                          event ──▶ 渲染层 ──IPC──▶ Electron
+```
+
+四层各自只做一件事：
+
+| 层 | 只负责 | 绝不做 |
+|---|---|---|
+| Inspector | 手势、高亮、上报、页内浮层 | 读写源码、知道版本库 |
+| PreviewHost | 鉴权、原样转发、会话绑定 | 解析选区语义、拼 prompt |
+| bridge | 引用表、`<selection>`、守卫、版本、工具 | 在页面里执行 JS |
+| Electron | `executeJavaScript` / `capturePage` | 决定改哪个文件 |
+
+### 17.2 `artifacts/design.go`（新增，完整）
+
+```go
+package artifacts
+
+import (
+	"path"
+	"strings"
+)
+
+// DesignMode 是 UI 与工具唯一认的能力档位。
+type DesignMode string
+
+const (
+	DesignFull      DesignMode = "full"
+	DesignReference DesignMode = "reference"
+	DesignNone      DesignMode = "none"
+)
+
+// DesignReason 是给 UI 的一句话（i18n 映射），不是给模型的错误码。
+type DesignReason string
+
+const (
+	ReasonHTMLOK             DesignReason = "HTML_OK"
+	ReasonHTMLPartial        DesignReason = "HTML_PARTIAL"
+	ReasonInspectorBlocked   DesignReason = "INSPECTOR_BLOCKED"
+	ReasonSVGShellPending    DesignReason = "SVG_SHELL_PENDING"
+	ReasonMarkdownUnrendered DesignReason = "MARKDOWN_UNRENDERED"
+	ReasonPDFViewer          DesignReason = "PDF_VIEWER"
+	ReasonImageDocument      DesignReason = "IMAGE_DOCUMENT"
+	ReasonReactNoBuild       DesignReason = "REACT_NO_BUILD"
+	ReasonNotAPage           DesignReason = "NOT_A_PAGE"
+	ReasonCanvasDeferred     DesignReason = "DESIGN_CANVAS_DEFERRED"
+	ReasonSlidesDeferred     DesignReason = "SLIDES_DEFERRED"
+)
+
+type DesignInfo struct {
+	Mode        DesignMode   `json:"mode"`
+	Reason      DesignReason `json:"reason"`
+	Editable    bool         `json:"editable"`
+	Entry       string       `json:"entry"`
+	Type        string       `json:"type"`
+	Partial     bool         `json:"partial"`
+	MaxElements int          `json:"max_elements"`
+}
+
+// IsHTMLDocument 只看入口扩展名，不看 Artifact.Type。
+//
+// 为什么不用 a.Type：InferType 对未知扩展名默认返回 TypeHTML（见 model.go），
+// .css/.png 也会被标成 html。能力判定必须自己再判一次扩展名。
+func IsHTMLDocument(entry string) bool {
+	switch strings.ToLower(path.Ext(entry)) {
+	case ".html", ".htm", ".xhtml":
+		return true
+	}
+	return false
+}
+
+func isImageDocument(entry string) bool {
+	switch strings.ToLower(path.Ext(entry)) {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif":
+		return true
+	}
+	return false
+}
+
+// DesignCapability 是能力矩阵的唯一实现（UI、工具、测试都调它）。
+//
+// partial 由预览宿主在读到入口 blob 时算：>2MB 或 frameset → true。
+// 注意：partial 只影响 HTML；非 HTML 一律 none，避免"能选中但改不了"的假能力。
+func DesignCapability(a Artifact, v ArtifactVersion, partial bool) DesignInfo {
+	info := DesignInfo{
+		Entry:       v.Entry,
+		Type:        a.Type,
+		Partial:     partial,
+		MaxElements: SelectionMaxPerSend,
+	}
+	// Type 层先判：design/slides 是"未实现"，不是"页面类型不对"。
+	switch a.Type {
+	case TypeDesign:
+		info.Mode, info.Reason = DesignNone, ReasonCanvasDeferred
+		return info
+	case TypeSlides:
+		info.Mode, info.Reason = DesignNone, ReasonSlidesDeferred
+		return info
+	case TypeReact:
+		info.Mode, info.Reason = DesignNone, ReasonReactNoBuild
+		return info
+	case TypeMarkdown:
+		info.Mode, info.Reason = DesignNone, ReasonMarkdownUnrendered
+		return info
+	case TypePDF:
+		info.Mode, info.Reason = DesignNone, ReasonPDFViewer
+		return info
+	case TypeSVG:
+		info.Mode, info.Reason = DesignNone, ReasonSVGShellPending
+		return info
+	}
+	if !IsHTMLDocument(v.Entry) {
+		if isImageDocument(v.Entry) {
+			info.Mode, info.Reason = DesignNone, ReasonImageDocument
+		} else {
+			info.Mode, info.Reason = DesignNone, ReasonNotAPage
+		}
+		return info
+	}
+	if partial {
+		info.Mode, info.Reason = DesignReference, ReasonHTMLPartial
+		return info
+	}
+	info.Mode, info.Reason, info.Editable = DesignFull, ReasonHTMLOK, true
+	return info
+}
+```
+
+### 17.3 `artifacts/selection.go`（改造）
+
+```go
+const (
+	// SelectionMaxPayloadBytes 单条引用载荷上限。
+	//
+	// 2KB → 4KB（Design Mode）：outer_html 一截断，styles 与 source 就放不下，
+	// 模型只能多打一轮 preview_inspect。8 条 × 4KB = 32KB 最坏值，仍可忽略。
+	SelectionMaxPayloadBytes = 4 << 10
+	selectionOuterHTMLLimit  = 2 << 10
+	selectionStylesLimit     = 600
+	selectionTextLimit       = 300
+	SelectionMaxPerSend      = 8
+)
+
+// DedupKey 去重键：artifact + kind + page + locator。
+//
+// 不含 version：同一元素跨版本必须替换旧引用。
+// locator 只取一个字段，优先级 data_nid > selector > data_src > range > rect。
+func (r SelectionRef) DedupKey() string {
+	base := string(r.Artifact) + "\x00" + strings.TrimSpace(r.Kind) + "\x00" +
+		payloadString(r.Payload, "page") + "\x00"
+	if loc := payloadLocatorV2(r.Payload); loc != "" {
+		return base + loc
+	}
+	return base + "payload=" + compactJSON(r.Payload)
+}
+
+func payloadLocatorV2(p json.RawMessage) string {
+	for _, k := range []string{"data_nid", "selector", "data_src", "range", "rect"} {
+		if v := payloadString(p, k); v != "" {
+			return k + "=" + v
+		}
+	}
+	return ""
+}
+
+// payloadString 取一个字段的字符串形式；对象（rect/range）退化为紧凑 JSON。
+func payloadString(p json.RawMessage, key string) string {
+	if len(p) == 0 {
+		return ""
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(p, &obj) != nil {
+		return ""
+	}
+	raw, ok := obj[key]
+	if !ok || len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	return compactJSON(raw)
+}
+
+// selectionKeepFields 裁到"丢字段"这一步仍必须保留的身份字段。
+var selectionKeepFields = map[string]bool{
+	"trimmed": true, "truncated": true,
+	"artifact": true, "artifact_id": true,
+	"version": true, "version_id": true,
+	"kind": true, "selector": true, "range": true, "rect": true,
+	"page": true, "data_src": true, "data_nid": true, "leaf_selector": true,
+}
+
+// TrimSelectionPayload 先按子字段预算裁，再按总预算裁。
+func TrimSelectionPayload(p json.RawMessage) json.RawMessage {
+	if len(p) == 0 {
+		return nil
+	}
+	if len(p) <= SelectionMaxPayloadBytes && json.Valid(p) {
+		return p
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(p, &obj) != nil || obj == nil {
+		return truncatedPayloadEnvelope(p)
+	}
+	obj["trimmed"] = json.RawMessage("true")
+	trimStringField(obj, "outer_html", selectionOuterHTMLLimit)
+	trimStylesField(obj, "styles", selectionStylesLimit)
+	shrinkStringField(obj, "text", selectionTextLimit)
+
+	out := marshalPayload(obj)
+	for len(out) > SelectionMaxPayloadBytes {
+		if !halveLongestString(obj) {
+			break
+		}
+		out = marshalPayload(obj)
+	}
+	if len(out) <= SelectionMaxPayloadBytes {
+		return out
+	}
+	for _, k := range droppableFields(obj) {
+		delete(obj, k)
+		if out = marshalPayload(obj); len(out) <= SelectionMaxPayloadBytes {
+			return out
+		}
+	}
+	return truncatedPayloadEnvelope(p)
+}
+
+func trimStringField(obj map[string]json.RawMessage, key string, limit int) {
+	raw, ok := obj[key]
+	if !ok {
+		return
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return
+	}
+	if len(s) > limit {
+		s = strings.ToValidUTF8(s[:limit], "") + "…"
+		obj[key], _ = json.Marshal(s)
+	}
+}
+
+func mustJSON(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+func trimStylesField(obj map[string]json.RawMessage, key string, limit int) {
+	raw, ok := obj[key]
+	if !ok {
+		return
+	}
+	var m map[string]string
+	if json.Unmarshal(raw, &m) != nil {
+		delete(obj, key)
+		return
+	}
+	for len(mustJSON(m)) > limit && len(m) > 0 {
+		longest := ""
+		for k, v := range m {
+			if longest == "" || len(v) > len(m[longest]) {
+				longest = k
+			}
+		}
+		delete(m, longest)
+	}
+	obj[key] = mustJSON(m)
+}
+```
+
+### 17.4 `artifacts/htmlutil.go`（改造）
+
+```go
+// PreviewIdentity 一次预览注入的身份（新增）。
+type PreviewIdentity struct {
+	Rel        string // 该文件的工作区相对 posix 路径
+	BaseURL    string
+	Nonce      string
+	ArtifactID string
+	Version    int
+	VersionID  string
+}
+
+// InjectPreview 保留旧签名（老测试/老调用方），内部走 identity。
+func InjectPreview(src []byte, rel, baseURL, nonce, artID string, ver int) ([]byte, bool) {
+	return InjectPreviewWithIdentity(src, PreviewIdentity{
+		Rel: rel, BaseURL: baseURL, Nonce: nonce, ArtifactID: artID, Version: ver,
+	})
+}
+
+func InjectPreviewWithIdentity(src []byte, id PreviewIdentity) ([]byte, bool) {
+	partial := len(src) > previewInjectMaxBytes || containsFrameset(src)
+	// ...（原 InjectPreview 函数体，把 previewHeadSnippet(...) 改成 previewHeadSnippet(id)）
+	return out, partial
+}
+
+// InjectionPartial 预览宿主在 Open() 里用它算 design.partial。
+func InjectionPartial(src []byte) bool {
+	return len(src) > previewInjectMaxBytes || containsFrameset(src)
+}
+
+func previewHeadSnippet(id PreviewIdentity) string {
+	return fmt.Sprintf(
+		`<base href="%s"><script src="%s?nonce=%s" data-artifact="%s" data-version="%d" data-version-id="%s" data-src-base="%s"></script>`,
+		singleLine(stdhtml.EscapeString(id.BaseURL)),
+		inspectorScriptPath,
+		singleLine(stdhtml.EscapeString(id.Nonce)),
+		singleLine(stdhtml.EscapeString(id.ArtifactID)),
+		id.Version,
+		singleLine(stdhtml.EscapeString(id.VersionID)),
+		singleLine(stdhtml.EscapeString(id.Rel)),
+	)
+}
+
+// StripInjectedAttrs 去掉服务时注入的 data-src，保留其余属性与顺序。
+//
+// 用途：<selection><dom> 里给模型看的是"源码形态"，不是"发往浏览器的副本"。
+// 只去 data-src；data-version-id 只出现在 <script> 上，不在选中元素的 outerHTML 里。
+func StripInjectedAttrs(s string) string {
+	z := html.NewTokenizer(strings.NewReader(s))
+	var b strings.Builder
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			break
+		}
+		if tt != html.StartTagToken && tt != html.SelfClosingTagToken {
+			b.WriteString(string(z.Raw())) // 文本/注释/结束标签原样
+			continue
+		}
+		name, hasAttr := z.TagName()
+		b.WriteByte('<')
+		b.Write(name)
+		for hasAttr {
+			key, val, more := z.TagAttr()
+			if string(key) != "data-src" {
+				b.WriteByte(' ')
+				b.Write(key)
+				if len(val) > 0 {
+					b.WriteString(`="`)
+					b.WriteString(stdhtml.EscapeString(string(val)))
+					b.WriteByte('"')
+				}
+			}
+			hasAttr = more
+		}
+		if tt == html.SelfClosingTagToken {
+			b.WriteString(" /")
+		}
+		b.WriteByte('>')
+	}
+	return b.String()
+}
+```
+
+> 注意：`StripInjectedAttrs` 会规范化属性引号（`'` → `"`、无值属性保持无值）。它只用于
+> prompt 展示，不写回磁盘；不要拿它的输出去做 `old_str` —— `old_str` 必须来自 `<source>`。
+
+### 17.5 `desktop/bridge/preview_host.go`（改造）
+
+```go
+// previewView 增加会话归属（B10）。
+type previewView struct {
+	id        artifacts.ArtifactID
+	version   int
+	sid       string    // 打开这个预览的会话；空 = 老 URL / 非会话入口
+	createdAt time.Time
+}
+
+type PreviewSelection struct {
+	ArtifactID artifacts.ArtifactID
+	Version    int
+	SessionID  string // 新增
+	Raw        json.RawMessage
+}
+
+type PreviewInspector struct { // 新增
+	ArtifactID artifacts.ArtifactID
+	Version    int
+	SessionID  string
+	Raw        json.RawMessage
+}
+
+func WithPreviewInspectorSink(fn func(PreviewInspector)) PreviewOption { /* 同 SelectionSink */ }
+
+// PreviewOpen 一次打开预览的全部事实（URL/版本/能力判定需要的 partial）。
+type PreviewOpen struct {
+	URL       string
+	ViewToken string
+	ExpiresAt time.Time
+	Artifact  artifacts.Artifact
+	Version   artifacts.ArtifactVersion
+	EntryRel  string
+	Partial   bool
+}
+
+func (h *PreviewHost) Open(id artifacts.ArtifactID, version int, entry, sid string) (PreviewOpen, error) {
+	a, err := h.store.Get(id)
+	if err != nil {
+		return PreviewOpen{}, err
+	}
+	if a.WSKey != h.wsKey {
+		return PreviewOpen{}, fmt.Errorf("%w: %s", ErrPreviewCrossWorkspace, id)
+	}
+	if version <= 0 {
+		version = a.Latest
+	}
+	v, err := h.store.ReadManifest(id, version)
+	if err != nil {
+		return PreviewOpen{}, err
+	}
+	rel, err := previewEntryRel(v, entry)
+	if err != nil {
+		return PreviewOpen{}, err
+	}
+	partial := false
+	if data, rerr := h.store.ReadVersionFile(id, version, v.Entry); rerr == nil {
+		partial = artifacts.InjectionPartial(data)
+	}
+	exp := time.Now().Add(h.ttl)
+	sig := h.sign(id, version, rel, exp.Unix())
+	var b strings.Builder
+	fmt.Fprintf(&b, "http://127.0.0.1:%d/%s/%s/%d/%s/", h.port, h.slug,
+		url.PathEscape(string(id)), version, sig)
+	if rel != "" {
+		b.WriteString(previewEscapeRel(rel))
+	}
+	fmt.Fprintf(&b, "?e=%d", exp.Unix())
+	tok, err := h.newView(id, version, sid)
+	if err != nil {
+		return PreviewOpen{}, err
+	}
+	return PreviewOpen{URL: b.String(), ViewToken: tok, ExpiresAt: exp,
+		Artifact: a, Version: v, EntryRel: rel, Partial: partial}, nil
+}
+
+// URL 保留旧签名，内部走 Open（老调用方不关心 design/sid）。
+func (h *PreviewHost) URL(id artifacts.ArtifactID, version int, entry string) (string, string, time.Time, error) {
+	o, err := h.Open(id, version, entry, "")
+	return o.URL, o.ViewToken, o.ExpiresAt, err
+}
+
+func (h *PreviewHost) newView(id artifacts.ArtifactID, version int, sid string) (string, error) {
+	// ...原逻辑，previewView{id: id, version: version, sid: sid, createdAt: time.Now()}
+}
+
+// viewForRequest 从视图 Cookie 反查 view（选区/握手事件要带 sid）。
+func (h *PreviewHost) viewForRequest(r *http.Request, id artifacts.ArtifactID, version int) (previewView, bool) {
+	for _, c := range r.Cookies() {
+		if !strings.HasPrefix(c.Name, previewCookiePrefix) {
+			continue
+		}
+		h.mu.Lock()
+		v, ok := h.views[c.Value]
+		h.mu.Unlock()
+		if ok && v.id == id && v.version == version {
+			return v, true
+		}
+	}
+	return previewView{}, false
+}
+
+// readSelection 的协议闭集扩到 7 种；inspector_* 不进选区节流。
+func (h *PreviewHost) readSelection(w http.ResponseWriter, r *http.Request, id artifacts.ArtifactID, version int) {
+	// ...原有 Content-Type / 64KB / json 校验
+	view, _ := h.viewForRequest(r, id, version)
+	sid := view.sid
+	switch msg.Type {
+	case "runtime_error":
+		if h.onRuntimeError != nil { h.onRuntimeError(...) }
+	case "inspector_ready", "inspector_enabled", "inspector_disabled", "design_focus_composer":
+		if h.onInspector != nil {
+			h.onInspector(PreviewInspector{ArtifactID: id, Version: version, SessionID: sid, Raw: body})
+		}
+	case "selection_changed", "selection_rejected":
+		if !h.allowSelection(id, version) { w.WriteHeader(http.StatusNoContent); return }
+		if h.onSelection != nil {
+			h.onSelection(PreviewSelection{ArtifactID: id, Version: version, SessionID: sid, Raw: body})
+		}
+	default:
+		h.deny(w, r, http.StatusBadRequest, "unsupported message type")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+```
+
+宿主事件（`previewHost` 装配处，两个 sink 都带 `session_id`）：
+
+```go
+WithPreviewSelectionSink(func(sel PreviewSelection) {
+	m.out.writeLine(map[string]any{
+		"event_type": "artifact_selection",
+		"workspace":  ws,
+		"session_id": sel.SessionID, // 新增：B10
+		"artifact":   string(sel.ArtifactID),
+		"version":    sel.Version,
+		"message":    sel.Raw,
+	})
+}),
+WithPreviewInspectorSink(func(ev PreviewInspector) {
+	m.out.writeLine(map[string]any{
+		"event_type": "artifact_inspector",
+		"workspace":  ws,
+		"session_id": ev.SessionID,
+		"artifact":   string(ev.ArtifactID),
+		"version":    ev.Version,
+		"message":    ev.Raw, // inspector_ready / enabled / disabled / design_focus_composer
+	})
+}),
+```
+
+### 17.6 `desktop/bridge/artifact_commands.go`（改造）
+
+#### 17.6.1 `artifact_cmd_preview` 返回能力
+
+```go
+func (m *manager) artifactCmdPreview(c command) {
+	ws, wsKey, ok := m.artifactWorkspace(c)
+	if !ok { return }
+	id := artifacts.ArtifactID(strings.TrimSpace(str(c.Payload, "id")))
+	sid := strings.TrimSpace(str(c.Payload, "session_id"))
+	h, err := m.previewHost(ws, wsKey)
+	if err != nil { /* ... */ }
+	open, err := h.Open(id, intNum(c.Payload, "version", 0), strings.TrimSpace(str(c.Payload, "entry")), sid)
+	if err != nil { /* VERSION_GONE / NOT_FOUND 分支不变 */ }
+	design := artifacts.DesignCapability(open.Artifact, open.Version, open.Partial)
+	m.resp(c, true, "", map[string]any{
+		"ok":         true,
+		"url":        open.URL,
+		"viewToken":  open.ViewToken,
+		"expiresAt":  open.ExpiresAt.Unix(),
+		"version":    open.Version.Version,
+		"versionId":  open.Version.VersionID,
+		"design":     design,
+	})
+}
+```
+
+#### 17.6.2 选区 payload 映射（B3/B4）
+
+```go
+// 字段映射是**白名单**：未知字段一律丢，防止前端灌任意内容把 payload 撑爆。
+var selectionPayloadAliases = []struct{ from, to string }{
+	{"selector", "selector"},
+	{"page", "page"},
+	{"dataSrc", "data_src"}, {"data_src", "data_src"},
+	{"dataNid", "data_nid"}, {"data_nid", "data_nid"},
+	{"leafSelector", "leaf_selector"},
+	{"tag", "tag"},
+	{"text", "text"},
+	{"range", "range"},
+	{"rect", "rect"},
+	{"styles", "styles"},
+	{"viewport", "viewport"},
+	{"theme", "theme"},
+	{"outerHtml", "outer_html"}, {"outerHTML", "outer_html"}, {"outer_html", "outer_html"},
+}
+
+// bridge 侧的展示预算（与 artifacts 包内部预算分开：这里只截 prompt 里的 DOM）。
+const selectionOuterHTMLMax = 2 << 10
+
+var selectionStyleKeys = map[string]bool{
+	"font-size": true, "font-weight": true, "color": true, "background-color": true,
+	"margin": true, "padding": true, "border-radius": true, "line-height": true,
+	"display": true, "gap": true, "max-width": true, "text-align": true,
+}
+
+func selectionPayloadOf(obj map[string]any) (json.RawMessage, error) {
+	out := map[string]any{}
+	for _, a := range selectionPayloadAliases {
+		if _, exists := out[a.to]; exists { continue } // 先出现的别名赢
+		if v, ok := obj[a.from]; ok && v != nil {
+			out[a.to] = v
+		}
+	}
+	if v, ok := obj["styles"].(map[string]any); ok {
+		out["styles"] = sanitizeStyles(v)
+	}
+	if v, ok := obj["viewport"].(map[string]any); ok {
+		out["viewport"] = sanitizeViewport(v)
+	}
+	if s, _ := out["theme"].(string); s != "light" && s != "dark" {
+		delete(out, "theme")
+	}
+	if s, _ := out["outer_html"].(string); len(s) > selectionOuterHTMLMax {
+		out["outer_html"] = s[:selectionOuterHTMLMax] + "…"
+	}
+	// 定位字段至少一个；page 单独不算定位（它只是"哪一页"）。
+	if !hasSelectionLocator(out) {
+		return nil, errors.New("缺少 selector/data_src/range/rect/text 任一（无法定位到元素）")
+	}
+	b, err := json.Marshal(out)
+	if err != nil { return nil, err }
+	return b, nil
+}
+
+func hasSelectionLocator(m map[string]any) bool {
+	for _, k := range []string{"selector", "data_src", "range", "rect", "text"} {
+		if v, ok := m[k]; ok && v != nil && fmt.Sprint(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeStyles(in map[string]any) map[string]string {
+	out := map[string]string{}
+	for k, v := range in {
+		if !selectionStyleKeys[k] { continue }
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" { continue }
+		if len(out) >= 12 { break }
+		out[k] = truncateBytes(strings.TrimSpace(s), 64)
+	}
+	return out
+}
+```
+
+#### 17.6.3 客户端 `ref_id`
+
+```go
+func (m *manager) selectionRefFromPayload(sid, wsKey string, obj map[string]any) (artifacts.SelectionRef, error) {
+	// ...artifactId / kind / payload / label 不变
+	refID := strings.TrimSpace(str(obj, "ref_id"))
+	if !validClientRefID(refID) {
+		refID = "" // 交给 store 生成
+	}
+	return artifacts.SelectionRef{
+		RefID: refID, WSKey: wsKey, SessionID: sid,
+		Artifact: artifacts.ArtifactID(artifactID),
+		Version: asInt(obj["version"]), VersionID: strings.TrimSpace(str(obj, "versionId")),
+		Kind: kind, Payload: payload, Label: label,
+	}, nil
+}
+
+func validClientRefID(s string) bool {
+	if !strings.HasPrefix(s, "ref_") || len(s) < 8 || len(s) > 64 {
+		return false
+	}
+	for _, r := range s[4:] {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+```
+
+`SelectionStore.Add` 现在会在 `ref.RefID == ""` 时生成；保留。
+
+#### 17.6.4 源码窗口富化（B5/B6）
+
+```go
+type selectionSource struct {
+	Path    string `json:"path,omitempty"`
+	Line    int    `json:"line,omitempty"`
+	Col     int    `json:"col,omitempty"`
+	Context string `json:"context,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// splitDataSrc 解析 "artifacts/landing/index.html:14:6"。
+// 路径里可能有 `:`（Windows 盘符不会出现在工作区相对路径里，但仍用 LastIndex 防怪路径）。
+func splitDataSrc(s string) (path string, line, col int, ok bool) {
+	i := strings.LastIndexByte(s, ':')
+	if i <= 0 { return "", 0, 0, false }
+	j := strings.LastIndexByte(s[:i], ':')
+	if j <= 0 { return "", 0, 0, false }
+	line, e1 := strconv.Atoi(s[j+1 : i])
+	col, e2 := strconv.Atoi(s[i+1:])
+	if e1 != nil || e2 != nil || line < 1 || col < 1 { return "", 0, 0, false }
+	return s[:j], line, col, true
+}
+
+// fillSelectionIdentity 补齐 page 与 version_id，保证 <selection> 永不为空。
+func (m *manager) fillSelectionIdentity(ref artifacts.SelectionRef) artifacts.SelectionRef {
+	var p struct {
+		Page string `json:"page"`
+	}
+	_ = json.Unmarshal(ref.Payload, &p)
+	st := m.artifactStoreByWSKey(ref.WSKey)
+	if st == nil {
+		return ref
+	}
+	v, err := st.ReadManifest(ref.Artifact, ref.Version)
+	if err != nil {
+		return ref
+	}
+	if ref.VersionID == "" {
+		ref.VersionID = v.VersionID
+	}
+	if p.Page == "" {
+		var obj map[string]any
+		_ = json.Unmarshal(ref.Payload, &obj)
+		if obj == nil { obj = map[string]any{} }
+		obj["page"] = v.Entry
+		if b, err := json.Marshal(obj); err == nil {
+			ref.Payload = b
+		}
+	}
+	return ref
+}
+
+// sourceWindowFor 从**该版本的 blob**取 line±3 行，不回读磁盘。
+func (m *manager) sourceWindowFor(ref artifacts.SelectionRef) *selectionSource {
+	var p struct {
+		DataSrc string `json:"data_src"`
+		Page    string `json:"page"`
+	}
+	if json.Unmarshal(ref.Payload, &p) != nil || p.DataSrc == "" {
+		return &selectionSource{Path: p.Page, Error: "no_data_src"}
+	}
+	path, line, col, ok := splitDataSrc(p.DataSrc)
+	if !ok {
+		return &selectionSource{Path: p.Page, Error: "bad_data_src"}
+	}
+	st := m.artifactStoreByWSKey(ref.WSKey)
+	if st == nil {
+		return &selectionSource{Path: path, Line: line, Col: col, Error: "store_unavailable"}
+	}
+	v, err := st.ReadManifest(ref.Artifact, ref.Version)
+	if err != nil {
+		return &selectionSource{Path: path, Line: line, Col: col, Error: "version_gone"}
+	}
+	if ref.VersionID != "" && ref.VersionID != v.VersionID {
+		return &selectionSource{Path: path, Line: line, Col: col, Error: "version_mismatch"}
+	}
+	data, err := st.ReadVersionFile(ref.Artifact, ref.Version, path)
+	if err != nil {
+		return &selectionSource{Path: path, Line: line, Col: col, Error: "file_missing"}
+	}
+	lines := strings.Split(string(data), "\n")
+	lo, hi := line-3, line+3
+	if lo < 1 { lo = 1 }
+	if hi > len(lines) { hi = len(lines) }
+	if lo > hi { return &selectionSource{Path: path, Line: line, Col: col, Error: "out_of_range"} }
+	var b strings.Builder
+	for i := lo; i <= hi; i++ {
+		fmt.Fprintf(&b, "%d: %s\n", i, lines[i-1])
+	}
+	ctx := truncateBytes(b.String(), 800)
+	return &selectionSource{Path: path, Line: line, Col: col, Context: ctx}
+}
+```
+
+`selectionBlockFor` 改为：
+
+```go
+func (m *manager) selectionBlockFor(sid string) (block string, ids []string) {
+	refs := m.selections.Pending(sid)
+	if len(refs) == 0 { return "", nil }
+	var b strings.Builder
+	ids = make([]string, 0, len(refs))
+	for i, ref := range refs {
+		if i > 0 { b.WriteString("\n") }
+		ref = m.fillSelectionIdentity(ref) // page/version_id 缺失时从 manifest 补
+		src := m.sourceWindowFor(ref)
+		b.WriteString(renderSelectionRef(ref, src))
+		ids = append(ids, ref.RefID)
+	}
+	return b.String(), ids
+}
+```
+
+#### 17.6.5 `<selection>` 渲染
+
+```go
+func renderSelectionRef(ref artifacts.SelectionRef, src *selectionSource) string {
+	var p struct {
+		Page      string            `json:"page"`
+		DataSrc   string            `json:"data_src"`
+		Selector  string            `json:"selector"`
+		OuterHTML string            `json:"outer_html"`
+		Text      string            `json:"text"`
+		Styles    map[string]string `json:"styles"`
+		Viewport  struct {
+			W   float64 `json:"w"`
+			H   float64 `json:"h"`
+			DPR float64 `json:"dpr"`
+		} `json:"viewport"`
+		Theme string `json:"theme"`
+	}
+	_ = json.Unmarshal(ref.Payload, &p)
+
+	versionID := ref.VersionID
+	if versionID == "" { versionID = "unavailable" } // 旧客户端：明确标出来，不留空串
+	attrs := []string{
+		"kind=" + quoteAttr(ref.Kind),
+		"artifact=" + quoteAttr(string(ref.Artifact)),
+		"version=" + strconv.Itoa(ref.Version),
+		"version_id=" + quoteAttr(versionID),
+	}
+	if ref.Label != "" { attrs = append(attrs, "label="+quoteAttr(ref.Label)) }
+	if p.Page != "" { attrs = append(attrs, "page="+quoteAttr(p.Page)) }
+	if p.DataSrc != "" { attrs = append(attrs, "data_src="+quoteAttr(p.DataSrc)) }
+	if p.Selector != "" { attrs = append(attrs, "selector="+quoteAttr(p.Selector)) }
+	if p.Viewport.W > 0 {
+		attrs = append(attrs, fmt.Sprintf("viewport=%q", fmt.Sprintf("%.0fx%.0f", p.Viewport.W, p.Viewport.H)))
+	}
+	if p.Theme != "" { attrs = append(attrs, "theme="+quoteAttr(p.Theme)) }
+
+	var b strings.Builder
+	b.WriteString("<selection " + strings.Join(attrs, " ") + ">")
+	if p.OuterHTML != "" {
+		b.WriteString("\n<dom injected_removed=\"data-src\">\n")
+		b.WriteString(artifacts.StripInjectedAttrs(p.OuterHTML))
+		b.WriteString("\n</dom>")
+	} else if p.Text != "" {
+		b.WriteString("\n<text>")
+		b.WriteString(escapeXMLText(p.Text))
+		b.WriteString("</text>")
+	}
+	if src != nil {
+		if src.Context != "" {
+			fmt.Fprintf(&b, "\n<source path=%s line=\"%d\" col=\"%d\" context=\"3\">\n", quoteAttr(src.Path), src.Line, src.Col)
+			b.WriteString(escapeXMLText(src.Context))
+			b.WriteString("\n</source>")
+		} else if src.Error != "" {
+			fmt.Fprintf(&b, "\n<source path=%s error=%s />", quoteAttr(src.Path), quoteAttr(src.Error))
+		}
+	}
+	if len(p.Styles) > 0 {
+		raw, _ := json.Marshal(p.Styles)
+		b.WriteString("\n<styles>")
+		b.Write(raw)
+		b.WriteString("</styles>")
+	}
+	b.WriteString("\n</selection>")
+	return b.String()
+}
+```
+
+`escapeXMLText`：转义 `& < >`，不转义引号（正文）。
+
+#### 17.6.6 `consumed` 事件
+
+```go
+// markSelectionSent 是 MarkSent 的唯一封装：标记 + 通知前端 + 保留 pin 到 AgentEnd。
+func (m *manager) markSelectionSent(sid, via string, ids []string) {
+	if len(ids) == 0 { return }
+	want := map[string]bool{}
+	for _, id := range ids { want[id] = true }
+	items := make([]map[string]string, 0, len(ids))
+	for _, r := range m.selections.Refs(sid) { // 必须在 MarkSent 之前取
+		if want[r.RefID] {
+			items = append(items, map[string]string{"ref_id": r.RefID, "key": r.DedupKey()})
+		}
+	}
+	m.selections.MarkSent(sid, ids)
+	m.out.writeLine(map[string]any{
+		"event_type": "artifact_selection_consumed",
+		"session_id": sid,
+		"via":        via,
+		"items":      items,
+	})
+}
+```
+
+四个调用点替换：
+
+```go
+// main.go CmdAsk
+m.markSelectionSent(sid, "ask", usedRefs)
+// CmdAskBatch
+m.markSelectionSent(sid, "ask_batch", usedRefs)
+// agent_send 两条路径
+m.markSelectionSent(sid, "agent_send", usedRefs)
+```
+
+#### 17.6.7 空 `replace` 的语义（6.10.1）
+
+```go
+if replace && len(rawRefs) == 0 {
+	old := m.selections.Refs(sid)
+	var unsent []artifacts.SelectionRef
+	hadSent := false
+	for _, r := range old {
+		if r.Sent { hadSent = true } else { unsent = append(unsent, r) }
+	}
+	m.selections.ClearSession(sid)
+	m.unpinSelectionRefs(unsent) // 已发送的 pin 留到 AgentEnd
+	if !hadSent {
+		if g := m.writeGuard(); g.Active(sid) { g.Deactivate(sid) }
+	}
+	m.resp(c, true, "", map[string]any{
+		"ok": true, "cleared": true, "count": 0,
+		"guard": m.writeGuard().Active(sid),
+	})
+	return
+}
+```
+
+启动装配（`main.go` 的 manager 初始化处）：
+
+```go
+// manager 字段
+previewShot previewShotHub
+
+// 命令常量（command_registry.go）
+CmdArtifactPreviewShotResult Command = "artifact_cmd_preview_shot_result"
+```
+
+### 17.7 `desktop/bridge/preview_shot.go`（新增）
+
+```go
+package main
+
+// preview_shot.go —— 预览视图截图（preview_screenshot 的地基）。
+// 与 preview_eval.go 同构：bridge 发事件 → 渲染层 IPC → Electron capturePage → 渲染层回命令。
+// 区别：结果不是 JSON 而是图片；bridge 落盘到 <ws>/.artifacts/shots/，工具从文件读入 ImageSink。
+
+const (
+	previewShotTimeout  = 8 * time.Second
+	previewShotMaxBytes = 1 << 20
+)
+
+type previewShotResult struct {
+	DataURL string
+	Width   int
+	Height  int
+	Err     string
+}
+
+type previewShotHub struct {
+	mu      sync.Mutex
+	seq     uint64
+	pending map[string]chan previewShotResult
+}
+
+func (h *previewShotHub) newRequest() (string, chan previewShotResult) { /* 同 previewEvalHub */ }
+func (h *previewShotHub) deliver(id string, res previewShotResult) bool { /* 同 */ }
+func (h *previewShotHub) forget(id string) { /* 同 */ }
+
+// shotInPreview 让渲染层截一张图，bridge 负责落盘与清理。
+func (m *manager) shotInPreview(ctx context.Context, ws, srcPath, selector string, fullPage bool) (string, error) {
+	id, ch := m.previewShot.newRequest()
+	m.out.writeLine(map[string]any{
+		"event_type": "preview_shot_request",
+		"id":         id,
+		"src_path":   srcPath,
+		"selector":   selector,
+		"full_page":  fullPage,
+	})
+	t := time.NewTimer(previewShotTimeout)
+	defer t.Stop()
+	var res previewShotResult
+	select {
+	case <-ctx.Done():
+		m.previewShot.forget(id); return "", ctx.Err()
+	case <-t.C:
+		m.previewShot.forget(id); return "", errors.New("screenshot timeout")
+	case res = <-ch:
+	}
+	if res.Err != "" { return "", errors.New(res.Err) }
+	raw, err := decodePNGDataURL(res.DataURL)
+	if err != nil { return "", err }
+	if len(raw) > previewShotMaxBytes { return "", fmt.Errorf("screenshot too large: %d", len(raw)) }
+	dir := filepath.Join(ws, ".artifacts", "shots")
+	if err := os.MkdirAll(dir, 0o700); err != nil { return "", err }
+	path := filepath.Join(dir, id+".png")
+	if err := os.WriteFile(path, raw, 0o600); err != nil { return "", err }
+	sweepShots(dir, time.Hour)
+	return path, nil
+}
+
+func decodePNGDataURL(s string) ([]byte, error) {
+	const p = "data:image/png;base64,"
+	if !strings.HasPrefix(s, p) { return nil, errors.New("not a png data URL") }
+	return base64.StdEncoding.DecodeString(s[len(p):])
+}
+
+// sweepShots 删掉 1 小时前的截图：截图是临时证据，不是产物。
+func sweepShots(dir string, ttl time.Duration) {
+	entries, _ := os.ReadDir(dir)
+	cutoff := time.Now().Add(-ttl)
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+func (m *manager) artifactCmdPreviewShotResult(c command) {
+	id := str(c.Payload, "id")
+	if id == "" { m.respCode(c, false, "id 为空", codeArtifactBadRequest, nil); return }
+	delivered := m.previewShot.deliver(id, previewShotResult{
+		DataURL: str(c.Payload, "data_url"),
+		Width:   intNum(c.Payload, "width", 0),
+		Height:  intNum(c.Payload, "height", 0),
+		Err:     str(c.Payload, "error"),
+	})
+	m.resp(c, true, "", map[string]any{"delivered": delivered})
+}
+```
+
+### 17.8 `tools/builtin/artifact_preview_tools.go`（新增截图工具）
+
+```go
+// ArtifactDeps 增加（artifact.go）：
+type CaptureResult struct {
+	Path   string
+	Width  int
+	Height int
+}
+type ArtifactDeps struct {
+	// ...原有字段
+	Capture func(ctx context.Context, srcPath, selector string, fullPage bool) (CaptureResult, error)
+}
+
+type previewScreenshotTool struct {
+	artifactTool
+	s *artifactTools
+}
+
+func (s *artifactTools) previewScreenshotBase() tools.BaseTool {
+	return tools.BaseTool{
+		Name_: "preview_screenshot",
+		Description_: "Capture the open artifact preview (or one element) as a PNG the model can SEE. " +
+			"Use it after a visual edit to verify the result; do not call it for text-only changes. " +
+			"selector is optional (omit = whole viewport). Returns {ok, path, width, height, bytes} and attaches the image. " +
+			"Requires an open preview; otherwise PROBE_UNAVAILABLE.",
+		Params_: tools.Obj(map[string]any{
+			"selector":  tools.Str("CSS selector of the element to capture (optional; omit for the viewport)."),
+			"full_page": tools.Map{"type": "boolean", "default": false, "description": "Capture the full scrollable page (expensive)."},
+			"src_path":  tools.Str("Optional artifact tab identity (artifact:<id>[@vN]); omit for the active preview."),
+		}),
+		CanParallel_: true,
+		ReadOnly_:    true,
+	}
+}
+
+func (t *previewScreenshotTool) Call(ctx context.Context, _ string, args string) (string, error) {
+	var in struct {
+		Selector string `json:"selector"`
+		FullPage bool   `json:"full_page"`
+		SrcPath  string `json:"src_path"`
+	}
+	if err := json.Unmarshal([]byte(args), &in); err != nil {
+		return fail(codeInvalidArg, "invalid arguments: "+err.Error()), nil
+	}
+	if t.s.d.Capture == nil {
+		return failProbe(probeUnavailableCode, "截图通道不可用：请先在右栏打开这个产物")
+	}
+	res, err := t.s.d.Capture(ctx, in.SrcPath, strings.TrimSpace(in.Selector), in.FullPage)
+	if err != nil {
+		return failProbe(probeUnavailableCode, "截图失败："+err.Error())
+	}
+	data, err := os.ReadFile(res.Path)
+	if err != nil {
+		return failProbe("PROBE_FAILED", "截图已生成但读取失败："+err.Error())
+	}
+	if sink := tools.ImageSinkFrom(ctx); sink != nil {
+		sink.Add(core.Content{
+			Type:     core.ContentTypeImage,
+			MimeType: "image/png",
+			Content:  "data:image/png;base64," + base64.StdEncoding.EncodeToString(data),
+		})
+	}
+	return ok(map[string]any{
+		"path": res.Path, "width": res.Width, "height": res.Height, "bytes": len(data),
+	}), nil
+}
+```
+
+注册：`&previewScreenshotTool{artifactTool: artifactTool{BaseTool: s.previewScreenshotBase(), planSafe: true}, s: s}`。
+
+`main.go` 的 `NewArtifactTools` 装配：
+
+```go
+Capture: func(ctx context.Context, srcPath, selector string, fullPage bool) (builtin.CaptureResult, error) {
+	path, err := artifactShotHook(ctx, workspace, srcPath, selector, fullPage)
+	if err != nil {
+		return builtin.CaptureResult{}, err
+	}
+	return builtin.CaptureResult{Path: path}, nil
+},
+```
+
+### 17.9 Electron 主进程 / preload
+
+`desktop/app/electron/embed.ts`：
+
+```ts
+export function findEntryBySrcPath(srcPath: string): EmbedEntry | undefined {
+  for (const e of views.values()) {
+    if (!e.destroyed && e.srcPath === srcPath) return e
+  }
+  return undefined
+}
+
+export async function evaluateInEntry(
+  e: EmbedEntry, expr: string, timeoutMs = 3000,
+): Promise<{ ok: boolean; value?: unknown; error?: string }> {
+  if (!e || e.destroyed) return { ok: false, error: 'view not found' }
+  if (!expr.trim()) return { ok: false, error: 'empty expression' }
+  let timer: NodeJS.Timeout | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('evaluate timeout')), timeoutMs)
+  })
+  try {
+    const value = await Promise.race([e.view.webContents.executeJavaScript(expr, true), timeout])
+    return { ok: true, value }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+```
+
+`desktop/app/electron/main.ts`：
+
+```ts
+ipcMain.handle('artifact:evaluate', async (_e, req: { srcPath?: string; expr?: string; timeoutMs?: number }) => {
+  const srcPath = String(req?.srcPath ?? '')
+  if (!srcPath.startsWith('artifact:')) return { ok: false, error: 'bad srcPath' }
+  const entry = findEntryBySrcPath(srcPath)
+  if (!entry) return { ok: false, error: 'no matching preview view' }
+  return evaluateInEntry(entry, String(req?.expr ?? ''), Number(req?.timeoutMs) || 3000)
+})
+
+ipcMain.handle('artifact:capture', async (_e, req: { srcPath?: string; rect?: { x: number; y: number; width: number; height: number } }) => {
+  const entry = findEntryBySrcPath(String(req?.srcPath ?? ''))
+  if (!entry) return { ok: false, error: 'no matching preview view' }
+  const img = await entry.view.webContents.capturePage(req?.rect)
+  if (img.isEmpty()) return { ok: false, error: 'empty capture' }
+  const size = img.getSize()
+  const png = img.toPNG()
+  return { ok: true, dataUrl: 'data:image/png;base64,' + png.toString('base64'), width: size.width, height: size.height }
+})
+```
+
+`desktop/app/electron/preload.ts`：
+
+```ts
+artifactEvaluate: (req) => ipcRenderer.invoke('artifact:evaluate', req),
+artifactCapture: (req) => ipcRenderer.invoke('artifact:capture', req),
+```
+
+### 17.10 渲染层：transport 与 store
+
+`desktop/app/src/transport/types.ts`：
+
+```ts
+export interface ArtifactDesignInfo {
+  mode: 'full' | 'reference' | 'none'
+  reason: string
+  editable: boolean
+  entry: string
+  type: string
+  partial: boolean
+  max_elements: number
+}
+export interface ArtifactPreviewReply {
+  ok: boolean
+  url?: string
+  viewToken?: string
+  expiresAt?: number
+  version?: number
+  versionId?: string
+  design?: ArtifactDesignInfo
+  error?: string
+  code?: string
+}
+export interface ArtifactEvalReply { ok: boolean; value?: unknown; error?: string }
+export interface ArtifactCaptureReply { ok: boolean; dataUrl?: string; width?: number; height?: number; error?: string }
+
+// artifactPreview 入参加 session_id，返回加 versionId/design
+artifactPreview(req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }): Promise<ArtifactPreviewReply>
+artifactEvaluate(req: { srcPath: string; expr: string; timeoutMs?: number }): Promise<ArtifactEvalReply>
+artifactCapture(req: { srcPath: string; rect?: { x: number; y: number; width: number; height: number } }): Promise<ArtifactCaptureReply>
+```
+
+`lib/artifactSelection.ts` 的字段链路：
+
+```ts
+function newRefID(): string {
+  const c = globalThis.crypto as Crypto | undefined
+  return `ref_${c?.randomUUID?.() ?? Math.random().toString(36).slice(2) + Date.now().toString(36)}`
+}
+
+export function chipsFromSelectionMessage(msg: unknown, fallbackVersion = 0): ArtifactChip[] {
+  const p = (msg as any)?.payload
+  if (!p || !Array.isArray(p.refs)) return []
+  const artifactId = String(p.artifactId ?? '').trim()
+  if (!artifactId) return []
+  const version = Number(p.version ?? fallbackVersion) || 0
+  const versionId = String(p.versionId ?? '').trim()
+  const page = String(p.page ?? '').trim()
+  const kind = String(p.kind ?? '').trim()
+  if (kind === 'none' || p.refs.length === 0) return []
+  const out: ArtifactChip[] = []
+  const seen = new Set<string>()
+  for (const ref of p.refs) {
+    const selector = String(ref.selector ?? '').trim()
+    const dataSrc = String(ref.dataSrc ?? '').trim()
+    const text = String(ref.text ?? '').trim()
+    const locator = selector || dataSrc || text
+    if (!locator) continue
+    const key = `${artifactId}:${kind}:${page}:${locator}` // page 进键（B7）
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      key,
+      refId: newRefID(),
+      artifactId, version, ...(versionId ? { versionId } : {}),
+      ...(page ? { page } : {}),
+      kind: kind || 'element',
+      ...(selector ? { selector } : {}),
+      ...(dataSrc ? { dataSrc } : {}),
+      ...(text ? { text } : {}),
+      ...(ref.outerHtml ? { outerHtml: String(ref.outerHtml) } : {}),
+      ...(ref.styles && typeof ref.styles === 'object' ? { styles: ref.styles } : {}),
+      label: chipLabelOf(kind, ref),
+    })
+  }
+  return out
+}
+
+export function selectionRefPayloadOf(chips: ArtifactChip[]): Record<string, unknown>[] {
+  return chips.map((c) => ({
+    ref_id: c.refId,
+    artifactId: c.artifactId,
+    version: c.version,
+    ...(c.versionId ? { versionId: c.versionId } : {}),
+    kind: c.kind,
+    ...(c.page ? { page: c.page } : {}),
+    ...(c.selector ? { selector: c.selector } : {}),
+    ...(c.dataSrc ? { dataSrc: c.dataSrc } : {}),
+    ...(c.outerHtml ? { outerHtml: c.outerHtml } : {}),
+    ...(c.styles ? { styles: c.styles } : {}),
+    ...(c.text ? { text: c.text } : {}),
+    label: c.label,
+  }))
+}
+```
+
+`useAppStore` 状态：
+
+```ts
+export interface ArtifactDesignState {
+  capability: ArtifactDesignInfo
+  wanted: boolean                    // 用户意图
+  enabled: boolean                   // Inspector 已确认
+  inspector: 'unknown' | 'ready' | 'blocked'
+  busy: boolean
+}
+// state 新增
+artifactDesign: Record<string, ArtifactDesignState>  // key = srcPath
+lastPreviewSrcPath: Record<string, string>           // key = sessionId
+focusComposerAt: number
+```
+
+`openArtifactTab` 调 `artifactPreview` 时把会话带下去：
+
+```ts
+const r = await transport.artifactPreview({
+  workspace: ws, id, ...(version ? { version } : {}),
+  session_id: st.activeSessionId ?? '', // 新增
+})
+```
+
+`openArtifactTab` 成功后：
+
+```ts
+const info = r.design
+if (info) {
+  set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { capability: info, wanted: false, enabled: false, inspector: 'unknown', busy: false } } }))
+}
+```
+
+动作：
+
+```ts
+toggleArtifactDesign: async (srcPath) => {
+  const d = get().artifactDesign[srcPath]
+  if (!d || d.capability.mode === 'none') return
+  if (d.enabled) {
+    await transport.artifactEvaluate({ srcPath, expr: 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.disable()' })
+    set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, wanted: false, enabled: false } } }))
+    return
+  }
+  set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, wanted: true, busy: true } } }))
+  const r = await transport.artifactEvaluate({ srcPath, expr: 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.enable()' })
+  if (!r.ok) {
+    set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, wanted: false, busy: false, inspector: 'blocked' } } }))
+    get().showToast(i18nT('artifacts.design.blocked'), 'error')
+    return
+  }
+  // enabled 以 inspector_enabled 事件为准；500ms 没等到 → blocked
+  setTimeout(() => {
+    const cur = get().artifactDesign[srcPath]
+    if (cur?.wanted && !cur.enabled) {
+      set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...cur, busy: false, inspector: 'blocked' } } }))
+    }
+  }, 600)
+},
+```
+
+事件处理前先定义（`tabs` 是渲染层的标签列表）：
+
+```ts
+function srcPathForArtifact(tabs: TabInstance[], artifactId: string, version: number): string {
+  if (!artifactId) return ''
+  const pinned = `artifact:${artifactId}@v${version}`
+  if (tabs.some((t) => t.srcPath === pinned)) return pinned
+  const latest = `artifact:${artifactId}`
+  return tabs.some((t) => t.srcPath === latest) ? latest : ''
+}
+```
+
+事件处理：
+
+```ts
+case 'artifact_inspector': {
+  const p = raw.message?.payload ?? {}
+  const srcPath = srcPathForArtifact(get().tabs, String(raw.artifact ?? p.artifactId ?? ''), Number(raw.version ?? p.version ?? 0))
+  if (!srcPath) break
+  const d = get().artifactDesign[srcPath]
+  if (!d) break
+  const type = String(raw.message?.type ?? '')
+  if (type === 'inspector_ready') {
+    set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, inspector: 'ready' } } }))
+    if (d.wanted && !d.enabled) {
+      void transport.artifactEvaluate({ srcPath, expr: 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.enable()' })
+    }
+  } else if (type === 'inspector_enabled') {
+    set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, enabled: true, busy: false } } }))
+  } else if (type === 'inspector_disabled') {
+    set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, enabled: false, busy: false } } }))
+  } else if (type === 'design_focus_composer') {
+    set({ focusComposerAt: Date.now() })
+  }
+  break
+}
+case 'artifact_selection': {
+  getState().applyArtifactSelection(
+    String(raw.workspace ?? ''), raw.message, String(raw.session_id ?? ''),
+  )
+  break
+}
+case 'artifact_selection_consumed': {
+  getState().consumeArtifactSelection(String(raw.session_id ?? ''), raw.items)
+  break
+}
+case 'preview_eval_request': {
+  void getState().forwardPreviewEval(raw)
+  break
+}
+case 'preview_shot_request': {
+  void getState().forwardPreviewShot(raw)
+  break
+}
+```
+
+`applyArtifactSelection` 加 sid 过滤：
+
+```ts
+applyArtifactSelection: (workspace, message, eventSessionId) => {
+  const sid = String(eventSessionId ?? '')
+  if (sid && sid !== get().activeSessionId) return // 不跨会话
+  // ...原逻辑
+}
+```
+
+`consumeArtifactSelection`：
+
+```ts
+consumeArtifactSelection: (sid, items) => {
+  if (sid && sid !== get().activeSessionId) return
+  const ids = new Set((items ?? []).map((x: any) => String(x.ref_id ?? '')))
+  if (!ids.size) return
+  const chips = get().artifactChips.filter((c) => !ids.has(c.refId))
+  set({ artifactChips: chips })
+  void get().syncArtifactChips()
+}
+```
+
+`forwardPreviewEval` / `forwardPreviewShot`：
+
+```ts
+forwardPreviewEval: async (ev) => {
+  const r = await transport.artifactEvaluate({ srcPath: String(ev.src_path ?? ''), expr: String(ev.expr ?? '') })
+  send({ type: 'artifact_cmd_preview_eval_result', payload: { id: ev.id, ...(r.ok ? { value: r.value } : { error: r.error ?? 'evaluate failed' }) } })
+},
+forwardPreviewShot: async (ev) => {
+  const srcPath = String(ev.src_path ?? '')
+  let rect: { x: number; y: number; width: number; height: number } | undefined
+  if (ev.selector) {
+    const q = JSON.stringify(String(ev.selector))
+    const rr = await transport.artifactEvaluate({ srcPath, expr: `(function(){var e=document.querySelector(${q});if(!e)return null;var r=e.getBoundingClientRect();return {x:r.left,y:r.top,width:r.width,height:r.height}})()` })
+    if (rr.ok && rr.value && typeof rr.value === 'object') rect = rr.value as any
+  }
+  const r = await transport.artifactCapture({ srcPath, ...(rect ? { rect } : {}) })
+  send({ type: 'artifact_cmd_preview_shot_result', payload: { id: ev.id, ...(r.ok ? { data_url: r.dataUrl, width: r.width, height: r.height } : { error: r.error ?? 'capture failed' }) } })
+},
+```
+
+`rebaseArtifactChips`（发布后）：
+
+```ts
+rebaseArtifactChips: async (artifactId, version, versionId) => {
+  const chips = get().artifactChips
+  if (!chips.length) return
+  const tab = get().tabs.find((t) => t.srcPath === `artifact:${artifactId}`)
+  if (!tab?.srcPath) return // 钉住版本的标签不自动升版
+  const gone: Record<string, boolean> = {}
+  const next = await Promise.all(chips.map(async (c) => {
+    if (c.artifactId !== artifactId || !c.selector) return c
+    const q = JSON.stringify(c.selector)
+    const r = await transport.artifactEvaluate({ srcPath: tab.srcPath, expr: `window.__HAI_INSPECTOR__ ? window.__HAI_INSPECTOR__.selectBySelector(${q}) : false` })
+    if (r.ok && r.value === true) return { ...c, version, versionId }
+    gone[c.key] = true
+    return c
+  }))
+  set({ artifactChips: next, artifactChipGone: gone })
+  void get().syncArtifactChips()
+}
+```
+
+### 17.11 渲染层 UI：WebTab / Composer
+
+`WebTab.tsx`：
+
+```tsx
+const isArtifact = !!artifactIdOfSrc(tab.srcPath)
+const design = useAppStore((s) => (tab.srcPath ? s.artifactDesign[tab.srcPath] : undefined))
+const toggleDesign = useAppStore((s) => s.toggleArtifactDesign)
+
+{nativeViewMode && isArtifact && (
+  <div className="artifact-toolbar">
+    <span className="at-kind">{design?.capability.type ?? 'html'}</span>
+    <span className="at-ver">v{versionLabel}</span>{/* 从 artifactViewMeta[srcPath].version 取 */}
+    <button
+      className={`bt-nav at-design ${design?.enabled ? 'on' : ''}`}
+      aria-pressed={!!design?.enabled}
+      disabled={!design || design.capability.mode === 'none' || design.busy}
+      title={!design ? '' : i18nT(`artifacts.design.reason.${design.capability.reason}`)}
+      onClick={() => tab.srcPath && void toggleDesign(tab.srcPath)}
+    >
+      {design?.busy ? '…' : i18nT('artifacts.design.toggle')}
+    </button>
+    <button className="bt-nav" onClick={() => void bridge?.embedReload()}>⟳</button>
+    {/* 导出/更多复用现有菜单 */}
+  </div>
+)}
+```
+
+> 位置：放在 `.browser-shot` **之前**。原生视图的 bounds 由 `embedRectOf(shotRef)`
+> 量，工具条占高度后视图自动下移，不会盖住按钮。
+
+`Composer.tsx` 快捷动作：
+
+```tsx
+const quick = [
+  ['artifacts.design.quick.text', '把选中元素的文案改为：'],
+  ['artifacts.design.quick.color', '把选中元素的颜色改为：'],
+  ['artifacts.design.quick.spacing', '调整选中元素的间距：'],
+  ['artifacts.design.quick.font', '调整选中元素的字号：'],
+  ['artifacts.design.quick.layout', '调整选中元素的布局：'],
+  ['artifacts.design.quick.explain', '解释这个元素的作用和样式来源：'],
+] as const
+
+{artifactChips.length > 0 && (
+  <div className="artifact-quick">
+    {quick.map(([key, text]) => (
+      <button key={key} onClick={() => { setText((prev) => prev || text); textareaRef.current?.focus() }}>
+        {i18nT(key)}
+      </button>
+    ))}
+  </div>
+)}
+```
+
+`focusComposerAt` effect：
+
+```tsx
+const focusAt = useAppStore((s) => s.focusComposerAt)
+useEffect(() => { if (focusAt) textareaRef.current?.focus() }, [focusAt])
+```
+
+### 17.12 `artifacts/inspector.js`（改造）
+
+```js
+var DESIGN_MAX = 8;
+
+var cfg = window.__HAI_ARTIFACT__ || {};
+// 新增：版本哈希在 readOwnScript 里读（那里才有 document.currentScript）：
+//   if (!cfg.versionId) cfg.versionId = s.dataset.versionId || '';
+
+var state = { enabled: false, design: false, selected: [], /* ... */ };
+
+function setDesign(on) {
+  state.design = !!on;
+  if (on) { setEnabled(true); showPill(); } else { hidePill(); }
+}
+
+function showPill() {
+  var host = overlayHost();           // 现有 Shadow DOM 宿主
+  var el = host.shadowRoot.getElementById('hai-design-pill');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'hai-design-pill';
+    el.setAttribute('aria-live', 'polite');
+    el.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);' +
+      'background:#111;color:#fff;font:12px/1.6 system-ui;padding:6px 12px;border-radius:999px;' +
+      'z-index:2147483647;pointer-events:none;white-space:nowrap';
+    host.shadowRoot.appendChild(el);
+  }
+  el.textContent = state.selected.length
+    ? '设计模式 · 已选 ' + state.selected.length + ' 个 · Esc 清空'
+    : '设计模式 · 点击选择元素 · Esc 退出';
+  el.style.display = 'block';
+}
+
+function styleSnapshot(el) {
+  var keys = ['font-size','font-weight','color','background-color','margin','padding',
+              'border-radius','line-height','display','gap','max-width','text-align'];
+  var cs = window.getComputedStyle(el), out = {};
+  for (var i = 0; i < keys.length; i++) {
+    var v = cs.getPropertyValue(keys[i]);
+    if (v) out[keys[i]] = v.length > 64 ? v.slice(0, 64) + '…' : v;
+  }
+  return out;
+}
+
+function elementRef(el, leaf) {
+  var text = clipText(el.textContent);
+  var html = clipHTML(el.outerHTML);
+  return {
+    kind: 'element',
+    page: cfg.srcBase || '',
+    selector: cssPath(el),
+    tag: (el.tagName || '').toLowerCase(),
+    dataSrc: el.getAttribute ? el.getAttribute('data-src') || '' : '',
+    dataNid: el.getAttribute ? el.getAttribute('data-nid') || '' : '',
+    text: text.text,
+    textTruncated: text.truncated,
+    outerHtml: html.html,
+    htmlTruncated: html.truncated,
+    rect: rectOf(el),
+    styles: styleSnapshot(el),
+    artifactId: cfg.artifactId || '',
+    version: cfg.version || 0
+  };
+}
+
+function reportSelection(kind, refs, extra) {
+  if (state.design && refs.length > DESIGN_MAX) {
+    send('selection_rejected', {
+      reason: 'too_many', count: refs.length, limit: DESIGN_MAX,
+      artifactId: cfg.artifactId || '', version: cfg.version || 0
+    });
+    return;
+  }
+  // ...原节流逻辑
+  var payload = {
+    artifactId: cfg.artifactId || '',
+    version: cfg.version || 0,
+    versionId: cfg.versionId || '',
+    kind: kind,
+    refs: refs,
+    viewport: { w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio || 1 },
+    theme: window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
+    text: extra && extra.text
+  };
+  send('selection_changed', payload);
+  showPill();
+}
+
+function selectBySelector(sel) {
+  var el = null;
+  try { el = document.querySelector(sel); } catch (e) { return false; }
+  if (!el) return false;
+  state.selected = [el];
+  drawSelection();
+  showPill();
+  return true;
+}
+
+window.__HAI_INSPECTOR__ = {
+  enable: function () { setEnabled(true); },
+  disable: function () { setEnabled(false); },
+  setDesign: setDesign,
+  isEnabled: function () { return state.enabled; },
+  isDesign: function () { return state.design; },
+  selectBySelector: selectBySelector,
+  clear: clearSelection,
+  artifact: cfg,
+  version: PROTOCOL_VERSION
+};
+
+window.addEventListener('message', function (ev) {
+  var d = ev.data;
+  if (!d || typeof d.type !== 'string') return;
+  switch (d.type) {
+    case 'inspector_enable': setEnabled(true); send('inspector_enabled', basePayload()); break;
+    case 'inspector_disable': setEnabled(false); send('inspector_disabled', basePayload()); break;
+    case 'design_enable': setDesign(true); send('inspector_enabled', basePayload()); break;
+    case 'design_disable': setDesign(false); send('inspector_disabled', basePayload()); break;
+    // highlight / clear 不变
+  }
+});
+```
+
+### 17.13 i18n 键
+
+```ts
+// zh
+'artifacts.design.toggle': '设计',
+'artifacts.design.on': '设计模式已开启',
+'artifacts.design.blocked': '页面禁止注入选择器（CSP），无法进入设计模式',
+'artifacts.design.reason.HTML_OK': '可选中元素并精确修改源码',
+'artifacts.design.reason.HTML_PARTIAL': '页面过大或含 frameset：可选中，但没有源码行号',
+'artifacts.design.reason.INSPECTOR_BLOCKED': '页面禁止脚本注入',
+'artifacts.design.reason.SVG_SHELL_PENDING': 'SVG 需要 HTML 壳，二期支持',
+'artifacts.design.reason.MARKDOWN_UNRENDERED': 'Markdown 尚未渲染',
+'artifacts.design.reason.PDF_VIEWER': 'PDF 由浏览器内建查看器渲染，无法选中',
+'artifacts.design.reason.IMAGE_DOCUMENT': '图片只能区域标注（二期）',
+'artifacts.design.reason.REACT_NO_BUILD': 'React 产物没有构建预览',
+'artifacts.design.reason.NOT_A_PAGE': '入口不是网页',
+'artifacts.design.reason.DESIGN_CANVAS_DEFERRED': 'Design 画布尚未实现',
+'artifacts.design.reason.SLIDES_DEFERRED': 'Slides 尚未实现',
+'artifacts.design.quick.text': '改文案',
+'artifacts.design.quick.color': '换颜色',
+'artifacts.design.quick.spacing': '调间距',
+'artifacts.design.quick.font': '改字号',
+'artifacts.design.quick.layout': '换布局',
+'artifacts.design.quick.explain': '解释元素',
+'artifacts.design.chip.page': '{page}:{line}',
+'artifacts.design.stale.version': '这一版已被回收',
+'artifacts.design.stale.element': '这个元素在当前版本里找不到了',
+'artifacts.design.privacy.hint': '选中内容（HTML、样式、源码片段）会随消息发送给模型',
+```
+
+### 17.14 测试骨架
+
+```go
+func TestDesignCapabilityMatrix(t *testing.T) {
+	cases := []struct {
+		name    string
+		typ     string
+		entry   string
+		partial bool
+		mode    DesignMode
+		reason  DesignReason
+	}{
+		{"html full", TypeHTML, "index.html", false, DesignFull, ReasonHTMLOK},
+		{"html partial", TypeHTML, "index.html", true, DesignReference, ReasonHTMLPartial},
+		{"svg pending", TypeSVG, "logo.svg", false, DesignNone, ReasonSVGShellPending},
+		{"markdown", TypeMarkdown, "README.md", false, DesignNone, ReasonMarkdownUnrendered},
+		{"pdf", TypePDF, "doc.pdf", false, DesignNone, ReasonPDFViewer},
+		{"image as html", TypeHTML, "shot.png", false, DesignNone, ReasonImageDocument},
+		{"react", TypeReact, "App.tsx", false, DesignNone, ReasonReactNoBuild},
+		{"css entry", TypeHTML, "style.css", false, DesignNone, ReasonNotAPage},
+		{"design", TypeDesign, "boards/a.html", false, DesignNone, ReasonCanvasDeferred},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DesignCapability(Artifact{Type: tc.typ}, ArtifactVersion{Entry: tc.entry}, tc.partial)
+			if got.Mode != tc.mode || got.Reason != tc.reason {
+				t.Fatalf("got %s/%s, want %s/%s", got.Mode, got.Reason, tc.mode, tc.reason)
+			}
+		})
+	}
+}
+
+func TestSelectionDedupKeyIncludesPage(t *testing.T) {
+	a := SelectionRef{Artifact: "art_1", Kind: "element", Payload: json.RawMessage(`{"page":"a.html","selector":"h1"}`)}
+	b := SelectionRef{Artifact: "art_1", Kind: "element", Payload: json.RawMessage(`{"page":"b.html","selector":"h1"}`)}
+	if a.DedupKey() == b.DedupKey() {
+		t.Fatal("不同页面的同名 selector 不能撞键")
+	}
+}
+
+func TestStripInjectedAttrsOnlyRemovesDataSrc(t *testing.T) {
+	in := `<h1 class="x" data-src="a.html:1:2" data-nid="n_1">Hi</h1>`
+	got := StripInjectedAttrs(in)
+	if strings.Contains(got, "data-src") || !strings.Contains(got, `data-nid="n_1"`) || !strings.Contains(got, `class="x"`) {
+		t.Fatalf("unexpected: %s", got)
+	}
+}
+```
+
+Playwright（D1）：
+
+```ts
+test('design mode: pick h1 → chip → selection block', async ({ page }) => {
+  await page.getByRole('button', { name: '设计' }).click()
+  await page.frameLocator('iframe[data-artifact-view]').locator('h1').click()
+  await expect(page.locator('[data-artifact-chip]')).toContainText('h1')
+  await page.getByPlaceholder(/描述/).fill('标题改短')
+  await page.keyboard.press('Enter')
+  // bridge 侧断言：<selection ... data_src="artifacts/landing/index.html:14:6">...
+})
+```
+
+---
+
+## 18. 状态所有权、不变量与隐私边界
+
+> 这一节回答两个问题：**每个状态谁说了算**、**哪些数据会离开本机**。
+> 设计评审时先看这两张表；实现时任何新字段都要能填进其中一行。
+
+### 18.1 状态所有权（source of truth）
+
+| 状态 | 唯一事实源 | 镜像/缓存 | 生命周期 | 失效/清理 | 用户可见信号 |
+|---|---|---|---|---|---|
+| 产物版本 `latest` / `Files` | `artifacts.Store` | 前端 `artifacts.items` | 持久 | GC/删除 | 版本号、过期横幅 |
+| 标签钉住版本 | 渲染层 `tab.srcPath` | — | 标签存活期 | 关标签 | 标题 `vN` |
+| 设计模式「想开」`wanted` | 渲染层 `artifactDesign[srcPath].wanted` | — | 标签存活期 | 关标签/退出 | 按钮 `aria-pressed` |
+| Inspector 已启用 `enabled` | **页面** `state.enabled` | 渲染层 `artifactDesign[].enabled` | 文档存活期 | reload 清零 | 页内胶囊、按钮态 |
+| Inspector 握手 `inspector` | 页面 `inspector_ready` 事件 | 渲染层 `inspector` | 文档存活期 | reload → `unknown` | 置灰 + 原因 |
+| 能力 `capability` | bridge `DesignCapability` | 渲染层 `artifactDesign[].capability` | 一次打开 | 新版本/新预览 | 按钮置灰 + `reason` |
+| 页面选区 | 页面 `state.selected` | 渲染层 chips | 文档存活期 | reload/清空 | 高亮 + chip |
+| chip 列表 | 渲染层 `artifactChips` | — | 会话活跃期 | consumed/删除/切会话 | chip 条 |
+| 引用表 refs | bridge `SelectionStore` | — | 进程内存 | consumed/AgentEnd/删会话 | 无（仅日志 id） |
+| `Sent` | bridge `SelectionRef.Sent` | 渲染层不镜像 | 到 AgentEnd | `ClearSent` | `consumed` 事件 |
+| 写守卫 | `artifacts.Guard`（按 sid） | `guard.Active(sid)` | run | AgentEnd | 工具拒绝原因 |
+| 版本 pin | store 的 `pin` 标记文件 | — | 到 AgentEnd | `unpinSelectionRefs` | 无 |
+| eval 请求 | bridge `previewEvalHub` | — | ≤5s | 超时/回包 | 工具错误码 |
+| 截图请求 | bridge `previewShotHub` | — | ≤8s | 超时/回包 | 工具错误码 |
+| 截图文件 | `<ws>/.artifacts/shots/` | — | 1h | `sweepShots` | 工具返回 path |
+| 「当前预览视图」 | 渲染层 `lastPreviewSrcPath[sid]` | — | 会话 | 切会话/关标签 | 工具 `PROBE_UNAVAILABLE` |
+| 会话归属 | `previewView.sid` | 事件 `session_id` | 视图 | 关标签 | 事件被丢弃时无 UI |
+
+**四条所有权纪律**：
+
+1. **页面状态不由渲染层伪造**：`enabled` 必须等 `inspector_enabled`；渲染层只能记 `wanted`。
+2. **引用表不由页面直接写**：页面只 POST 事件；引用表的唯一写点是 `artifact_cmd_selection`。
+3. **版本事实不由前端推断**：`versionId`/`Files`/`partial` 都从 bridge 返回；前端不猜。
+4. **截图不由页面生成**：页面只能提供 rect；像素由 Electron `capturePage` 产生。
+
+### 18.2 不变量（实现与测试都按这个查）
+
+| # | 不变量 | 违反时的表现 | 守卫 |
+|---|---|---|---|
+| I1 | `enabled ⇒ inspector === 'ready'` | 按钮亮着但点不到元素 | 状态机只认事件 |
+| I2 | chip 存在 ⇒ 引用表有同键未发送引用（IPC 在途 <1s 除外） | 幽灵 chip / 空注入 | 全量 `replace` |
+| I3 | `consumed` 只在 `MarkSent` 之后发 | chip 提前消失 | `markSelectionSent` 单点 |
+| I4 | 守卫只收窄；run 中不因删 chip 释放 | 模型获得额外写权限 | §6.10.1 |
+| I5 | 未发送引用删除即 unpin；已发送引用 run 结束才 unpin | 版本被提前回收 | §6.10.2 |
+| I6 | `<selection version_id>` 永不为空（缺失填 `unavailable`） | 模型无法判断版本 | `renderSelectionRef` |
+| I7 | HTML 引用的 `page` 永不为空（缺失填入口） | 多页去重撞键 | `normalizeSelectionRef` |
+| I8 | 选区消息类型是闭集；未知类型 400 | 页面伪造事件 | `readSelection` |
+| I9 | 能力 `none` 时绝不发 `enable` | 用户点了没反应 | `toggleArtifactDesign` |
+| I10 | 设计状态按 `(srcPath, sid)` 分域，不用全局 bool | 两个标签互相点亮 | store 键 |
+| I11 | 截图只在 `.artifacts/shots/`，≤1MB，0600 | 隐私/磁盘泄漏 | `shotInPreview` |
+| I12 | 所有 eval/shot 请求最终有回包或超时 | 工具挂死 | hub + timeout |
+| I13 | 跨会话/跨工作区的选区事件不落到当前 chip | 改错上下文 | sid/wsKey 过滤 |
+| I14 | 每个用户可见失败都有 `code` + i18n 文案 | 静默失败 | 错误码表 |
+
+### 18.3 禁止的隐式状态（评审清单）
+
+下面每一条都是「看起来没问题，实际在说谎」，实现时不允许出现：
+
+| 隐式状态 | 为什么危险 | 显式替代 |
+|---|---|---|
+| 「发过 enable 就当已启用」 | CSP/页面重载后根本没装 | 等 `inspector_enabled`；超时 → `blocked` |
+| 「chip 还在就是还引用着」 | `Sent` 后引用表已不 pending | `consumed` 事件 + 全量 replace |
+| 「选区是全局的」 | A 会话选中，B 会话发送 | `session_id` 绑定 |
+| 「空 refs 是错误」 | 用户删光 chip 无法表达 | `replace:true + refs:[]` → `cleared:true` |
+| 「version_id 空着没关系」 | 模型不知道改的是哪版 | 填 `unavailable` 或从 manifest 补 |
+| 「当前视图 = 当前激活标签」 | 用户在看网页，模型改了别的产物 | `lastPreviewSrcPath[sid]` |
+| 「截图放临时目录就行」 | 工具读不到 / 泄漏 | `.artifacts/shots/` + TTL |
+| 「能力默认 full」 | PDF/React 点了才报错 | `DesignCapability` 先判 |
+| 「删了 chip 就该释放守卫」 | run 中扩大写权限 | 单调守卫 |
+| 「页面自报 artifactId 可信」 | 页面脚本可伪造 | 以视图 Cookie/URL 为准 |
+| 「旧客户端没有 ref_id 也能删 chip」 | 事件对不上 | 回 `key` 兜底 |
+
+### 18.4 隐私与数据边界
+
+#### 18.4.1 数据分级
+
+| 级别 | 数据 | 默认去向 |
+|---|---|---|
+| P0 公共 | 产物 id、版本号、页面路径（工作区相对） | 可进日志/事件 |
+| P1 页面内容 | `outer_html`、文案、样式 | 选中后随消息发给模型 |
+| P2 源码 | `<source>` 的 line±3 行 | 选中后随消息发给模型 |
+| P3 截图 | 预览页/元素像素 | **只在工具调用时**发给模型；落盘 1h |
+| 机密 | Cookie/视图令牌/工作区绝对路径/其他会话 | **永不**发给模型、永不进日志 |
+
+#### 18.4.2 谁会看到什么
+
+| 数据 | 页面 | 渲染层 | bridge | 模型 provider | 磁盘 |
+|---|---|---|---|---|---|
+| 选区 DOM/文案 | ✅ 产生 | ✅ chip | ✅ 引用表 | ✅ `<selection><dom>` | ❌（仅内存） |
+| 源码窗口 | ❌ | ❌ | ✅ 读版本库 | ✅ `<source>` | ❌（仅 prompt） |
+| computed styles | ✅ 产生 | ✅ chip | ✅ 引用表 | ✅ `<styles>` | ❌ |
+| 截图 | ✅ 被截 | 转发 | 落盘 | ✅ 工具图片块 | ✅ 1h |
+| 视图 Cookie | ✅ 持有 | ❌ | ✅ 校验 | ❌ | 浏览器内存 |
+| 工作区绝对路径 | ❌ | ✅ | ✅ | ❌（`page` 是相对路径） | ❌ |
+
+#### 18.4.3 脱敏规则（实现时必须做）
+
+1. `input[type="password"]`：`outer_html` 里的 `value` 替换为 `•••`，`text` 置空，
+   `<selection>` 加 `redacted="password"`。
+2. `input/textarea/select` 的 **当前值**不取：只取 `tag/selector/label`；用户要改的是
+   样式/文案，不是把表单里的秘密发给模型。
+3. 页面里的 `<script>`/`<style>` 内容不随 `outer_html` 发送（`outerHTML` 只到元素边界；
+   若选中 `<body>`，Inspector 需把 `script/style` 子树剔除后再截断）。
+4. 截图只截**视图矩形**，不截桌面/其他窗口；`capturePage` 的边界就是视图。
+5. 日志只记 `artifact/version/ref_id`，不记 payload、源码、selector 全文。
+
+#### 18.4.4 保留与删除
+
+| 数据 | 保留 | 删除点 |
+|---|---|---|
+| 选区引用 | 会话内存，到 AgentEnd | `ClearSent` / 删会话 / 清空 replace |
+| chips | 渲染层内存，到 consumed/切会话 | `consumeArtifactSelection` |
+| 截图 | 1 小时 | `sweepShots`；宿主关闭 |
+| 视图 Cookie | 浏览器会话 | 关标签/关应用 |
+| eval/shot 在途 | ≤5s/8s | 超时 `forget` |
+| `<source>` | 不落盘 | 只存在于 prompt 与消息历史（由会话历史策略管理） |
+
+#### 18.4.5 用户告知
+
+- chip tooltip 固定一句：**「选中内容（HTML、样式、源码片段）会随消息发送给模型」**。
+- 第一次进入设计模式时，页内胶囊显示一次 `内容会随消息发送给模型`（3s 后回到操作提示）。
+- 截图工具的描述里写明「会把画面发给模型」；模型不应在纯文本改动时调用。
+- 导出与 handoff **不包含** `<selection>`、`<source>`、截图、Cookie。
 
 ---
 

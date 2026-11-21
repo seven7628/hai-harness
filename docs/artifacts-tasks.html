@@ -91,7 +91,7 @@
     <tr><td>E4</td><td>过期/失效提示：钉住版本落后横幅 + 版本已回收横幅 + chip 失效红标</td><td><code>WebTab.tsx</code>、<code>lib/artifactTab.ts</code>、<code>Composer</code></td><td class="commit">e605568 · 541b56f · 5c39fcc</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td>U3</td><td>会话作用域未读点（§20.3）：后台会话发布只出点、不抢视线</td><td><code>LeftPanel</code>、store、bridge 事件</td><td class="commit">962ced2</td><td><span class="pill s-done">DONE</span></td></tr>
     <tr><td>W2-7</td><td>Design type / 画布 / 设计系统 —— 规格已扩写为 §17.4–17.11（schema/stamping/op 协议/画布选型/lint/验收/成本 A 10–14 · B 5–8 · C 12–18 人日）；<b>实现未开始</b></td><td><code>docs/ARTIFACTS_V2_2026-11-19.md</code> §17</td><td class="commit">66c25d6</td><td><span class="pill s-next">NEXT</span></td></tr>
-    <tr><td>W2-8</td><td>Design Mode（先于 W2-7）：任意 HTML 产物「选中元素 → 引用到对话 → 精确改源码 → 新版本」；含文件类型矩阵（一期仅 HTML，SVG 二期）、Electron evaluate、chip 字段链路、&lt;source&gt; 富化、session 绑定；D0 3–4 人日 + D1 4–6 人日</td><td><code>docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md</code></td><td class="commit">设计稿 v1</td><td><span class="pill s-next">NEXT</span></td></tr>
+    <tr><td>W2-8</td><td>Design Mode（先于 W2-7）：任意 HTML 产物「选中元素 → 引用到对话 → 精确改源码 → 新版本」；D0 拆 4 条子智能体流并行（见 §4.3）；设计稿含文件类型矩阵、代码级实现、状态所有权/隐私边界</td><td><code>docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md</code></td><td class="commit">52dadb0 · 设计稿 v2</td><td><span class="pill s-run">RUNNING</span></td></tr>
   </tbody>
 </table>
 <p class="note">说明：本表曾出现「已实现但仍标 TODO/重复行」的错标（P2/P3/P4/G2/G3/G4/T2/V1、重复的 X2 行、整页重复），已在 commit <code>6b04518</code> 按代码事实校正。校正方法：逐条 grep 生产代码 + 跑对应测试，不以"任务描述里写了"为准。</p>
@@ -154,6 +154,20 @@
     <tr><td>一期范围</td><td>D0 打通 3–4 人日 + D1 精度 4–6 人日；D2 直接操作 / D3 画布后置</td><td>同上 §12</td></tr>
   </tbody>
 </table>
+
+<h2>4.3 Design Mode D0 执行看板（子智能体分工）</h2>
+<table>
+  <thead><tr><th>流</th><th>负责</th><th>文件所有权（只改这些）</th><th>依赖</th><th>状态</th></tr></thead>
+  <tbody>
+    <tr><td><b>A</b></td><td>artifacts 核心 + Inspector JS：能力矩阵、4KB 载荷、去重含 page、StripInjectedAttrs、version-id 注入、设计模式 UI/字段/上限</td><td><code>artifacts/design.go</code>（新）、<code>artifacts/selection.go</code>、<code>artifacts/htmlutil.go</code>、<code>artifacts/inspector.js</code>、对应 <code>*_test.go</code></td><td>—</td><td><span class="pill s-run">RUNNING</span></td></tr>
+    <tr><td><b>B</b></td><td>bridge + 工具：sid 绑定、消息闭集、preview 返回 design/versionId、payload allowlist、ref_id、&lt;source&gt; 富化、consumed、截图 hub、preview_screenshot</td><td><code>desktop/bridge/preview_host.go</code>、<code>artifact_commands.go</code>、<code>preview_shot.go</code>（新）、<code>command_registry.go</code>、<code>main.go</code>、<code>tools/builtin/artifact*.go</code></td><td>A（类型/常量）</td><td><span class="pill s-next">BLOCKED</span></td></tr>
+    <tr><td><b>C</b></td><td>Electron + transport：<code>artifact:evaluate</code>、<code>artifact:capture</code>、embed 查找/超时、preload、transport 类型与降级</td><td><code>desktop/app/electron/embed.ts</code>、<code>main.ts</code>、<code>preload.ts</code>、<code>desktop/app/src/transport/*</code>、<code>lib/bridge.ts</code></td><td>—</td><td><span class="pill s-run">RUNNING</span></td></tr>
+    <tr><td><b>D</b></td><td>渲染层：design 状态机/事件、chip 字段、工具条、快捷动作、i18n、chip 消费/重定位</td><td><code>store/useAppStore.ts</code>、<code>components/WebTab.tsx</code>、<code>components/Composer.tsx</code>、<code>lib/artifactSelection.ts</code>、<code>i18n.ts</code></td><td>C（方法签名按 §17.10）</td><td><span class="pill s-run">RUNNING</span></td></tr>
+    <tr><td><b>E</b></td><td>Review + fix：按 §9/§11/§18 逐条验收，补测试、修跨流接口不一致</td><td>全部（只修不扩）</td><td>A/B/C/D</td><td><span class="pill s-next">TODO</span></td></tr>
+    <tr><td><b>F</b></td><td>e2e + 进度：Go e2e（data_src 入 prompt）、Playwright 选区、任务板/实施记录</td><td><code>test/</code>、<code>playwright-tests/</code>、<code>docs/</code></td><td>E</td><td><span class="pill s-next">TODO</span></td></tr>
+  </tbody>
+</table>
+<p class="note">纪律：子智能体不 commit、不碰别人的文件、不跑会写 <code>dist/</code> 的全量构建；主会话只做合并、Review 派单、进度更新。合并顺序 A → B → C → D → E → F；A/C/D 可并行，B 等 A 的导出符号落地。</p>
 
 <h2>5. 合并与提交记录</h2>
 <table>
