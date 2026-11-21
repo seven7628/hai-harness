@@ -3802,6 +3802,46 @@ A/B/C 三阶段成本。**实现仍未开始**（按产品口径先做 A 阶段�
   与"**自检**"（V1）仍未闭环。当前闭环是
   "**可发现、可版本化、可管理、可预览（右栏渲染）、可引用（命令层）、可守范围**"。
 
+### 29.5 Design Mode D0 实施记录（2026-11-20）
+
+W2-8「Design Mode」按 `docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md` 落地的第一条闭环：
+**任意 HTML 产物 → 设计模式 → 点选元素 → chip → 对话 → 精确改源码 → 新版本**。
+它复用 §5/§9/§14 的底座，不是 §17 的 Design type（画布仍后置）。
+
+| 流 | 内容 | commit |
+|---|---|---|
+| A | 能力矩阵 `artifacts/design.go`；选区 4KB/子预算/去重含 page；`PreviewIdentity` + `data-version-id`；`InjectionPartial`；`StripInjectedAttrs`；Inspector 设计模式 UI/字段/8 条上限/`selectBySelector` | `c982226` |
+| C | Electron `artifact:evaluate` / `artifact:capture`；embed 按 srcPath 查视图（后补 sid）；preload/transport 契约；mock 降级 | `ca41f05` |
+| D | 渲染层 `artifactDesign` 状态机；产物工具条（类型/版本/设计/导出/刷新）；chip 字段链路；6 个快捷动作；i18n | `68ef8f8` |
+| B | 宿主 sid 绑定（`openSIDs`）；消息闭集 7 种；preview 回 `design/version/versionId`；payload 白名单；`ref_id`；`<source>` 从版本 blob 富化；`artifact_selection_consumed`；`preview_shot` hub + `preview_screenshot` | `82833cc` |
+| E | 评审 3 P0 + D0 前必修 P1：inspector 事件出口、`setDesign`、selection 带 workspace、wanted/blocked、唤醒保留意图、`DropUnsent`（Sent 留到 AgentEnd）、chip `dataNid/rect/viewport/theme`、隐私脱敏、sid 分域、rebase silent、toolbar deps/CSS | `65c5b70` |
+
+**验证（可复现）**
+
+| 项 | 命令 | 结果 |
+|---|---|---|
+| 编译 | `go build ./...` | 通过 |
+| Go | `go test ./artifacts/ ./tools/builtin/ ./desktop/bridge/ -count=1` | 0.9s / 28.2s / 185.2s 全绿 |
+| 前端类型 | `npx tsc --noEmit`；`tsc -p tsconfig.electron.json --noEmit` | 0 错误 |
+| 前端断言 | `test:artifact-selection` / `tab` / `export` / `design` | 26 / 30 / 18 / 20 全过 |
+| Go E2E | `TestSelectionInjectionCarriesSource` | 注入块含 `data_src`/`page`/`version_id`/`<source>`，`<dom>` 不含 `data-src` |
+
+**与文档的偏差（实现事实，后续按此读）**
+
+1. `expiresAt` 保持 **RFC3339 字符串**（Electron transport 既有类型），不是 §17.6.1 初稿的 Unix 秒；C 侧兼容数字，但生产走字符串。
+2. 预览会话绑定多了一张 `openSIDs` 表：`Open()` 建的首跳令牌到不了浏览器，浏览器 Cookie 是 `serveArtifact` 当场新签的，必须把 sid 从首跳传到下发 Cookie 的视图。已知边界：同一 `(id,version,rel)` 同一秒被两个会话打开时后写覆盖（低频，D1 再收）。
+3. `shotInPreview` 额外返回 PNG 宽高（工具承诺 `{width,height}`，只返回 path 会恒为 0）；`full_page` 在 D0 明确不支持（渲染层回 `UNSUPPORTED`，不静默截可视区）。
+4. 能力矩阵：SVG/PDF/图片/React/Markdown 在 D0 一律 `none`（Inspector 进不去，或预览未渲染）；`reference` 只留给 HTML `partial`（>2MB/frameset）。SVG 的 HTML 壳在 D1。
+5. 选区 `replace` 与空 `replace` 都**只删未发送**引用（`DropUnsent`），`Sent` 留到 AgentEnd 的 `TakeSent`；否则 pin 泄漏。
+6. Inspector 的 `selectBySelector(sel, silent)` 第二参数给 rebase 用；非 silent 仍走一次 `selection_changed`（与单击同一条上报路径）。
+
+**未闭环（诚实声明）**
+
+- 浏览器侧「真实鼠标点选 → chip」的 Playwright 用例**未完成**：现有 Playwright 只跑浏览器页面，没有能驱动 Electron `WebContentsView` + 预览宿主的 harness；不伪造通过。
+- 真机 `capturePage` 截图（元素裁切/全页）未在桌面端实跑；D1 用 `debug/` 手验 + Electron 回归补。
+- `full_page`、SVG 壳、面包屑/↑↓ 父级导航、Design type 画布（§17）均后置 D1/D3。
+
+---
 ---
 
 _文档结束。实现与本文不一致处，必须回写本文对应章节。_

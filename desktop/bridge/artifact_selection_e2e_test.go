@@ -117,3 +117,55 @@ func TestSelectionE2EFromPreviewToInjection(t *testing.T) {
 		t.Fatal("选区块必须在用户正文之前（§9.3）")
 	}
 }
+
+// TestSelectionInjectionCarriesSource 钉住 D0 的判据：模型拿到的正文必须同时有
+// data_src / page / version_id / <source>，而 <dom> 里不能有服务时注入的 data-src。
+//
+// 为什么单独一条：B 流的 sourceWindowFor 读的是**版本 blob**（不是磁盘），
+// renderSelectionRef 又要剥掉注入属性；两件事任一断掉，模型都会照抄一个源码里
+// 不存在的属性做 old_str，最后只会得到 OLD_STR_NOT_FOUND。
+func TestSelectionInjectionCarriesSource(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws := artifactWorkspaceFixture(t)
+	sid := newSessionID(t, m, buf, ws)
+	id, ver, vid := publishLanding(t, m, buf, ws)
+
+	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_selection", map[string]any{
+		"workspace": ws, "sid": sid, "replace": true,
+		"refs": []any{map[string]any{
+			"ref_id": "ref_e2e_source", "artifactId": id, "version": ver, "versionId": vid,
+			"kind": "element", "page": "artifacts/landing/index.html",
+			"selector": "#hero", "label": "Hero",
+			"dataSrc":   "artifacts/landing/index.html:1:1",
+			"outerHtml": `<h1 id="hero" data-src="artifacts/landing/index.html:1:1">标题</h1>`,
+			"styles":    map[string]any{"font-size": "32px", "color": "rgb(0, 0, 0)"},
+			"text":      "标题",
+		}},
+	}))
+
+	text, ids := m.injectSelection(sid, "把标题改大一点")
+	if len(ids) != 1 || ids[0] != "ref_e2e_source" {
+		t.Fatalf("注入应消费前端传的 ref_id，得到 %v", ids)
+	}
+	for _, want := range []string{
+		`<selection `,
+		`version_id="` + vid + `"`,
+		`data_src="artifacts/landing/index.html:1:1"`,
+		`page="artifacts/landing/index.html"`,
+		`<source path="artifacts/landing/index.html" line="1"`,
+		`<styles>`,
+		`<dom injected_removed="data-src">`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("注入正文缺少 %q：\n%s", want, text)
+		}
+	}
+	start := strings.Index(text, "<dom")
+	end := strings.Index(text, "</dom>")
+	if start < 0 || end < start {
+		t.Fatalf("没有 <dom> 段：\n%s", text)
+	}
+	if strings.Contains(text[start:end], "data-src=") {
+		t.Fatalf("<dom> 里仍带注入的 data-src（模型会照抄）：\n%s", text[start:end])
+	}
+}

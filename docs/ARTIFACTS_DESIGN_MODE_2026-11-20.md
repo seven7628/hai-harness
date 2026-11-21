@@ -2700,6 +2700,67 @@ test('design mode: pick h1 → chip → selection block', async ({ page }) => {
 
 ---
 
+## 19. D0 实施记录（2026-11-20，已落地）
+
+D0 的 5 条流全部合并，E 流评审修复后三包测试与两套 tsc 全绿。
+
+| 流 | commit | 主要交付 |
+|---|---|---|
+| A | `c982226` | `artifacts/design.go`；selection 4KB/子预算/含 page 去重；`PreviewIdentity`/`data-version-id`；`InjectionPartial`；`StripInjectedAttrs`；inspector 设计模式 |
+| C | `ca41f05` | `artifact:evaluate` / `artifact:capture` IPC；embed 按 srcPath 查视图；transport 契约 |
+| D | `68ef8f8` | `artifactDesign` 状态机；产物工具条；chip 字段链路；快捷动作；i18n |
+| B | `82833cc` | 宿主 sid 绑定；消息闭集；preview design/versionId；payload 白名单；`<source>` 富化；consumed；截图 hub；`preview_screenshot` |
+| E | `65c5b70` | 3 P0 + D0 前必修 P1；`test-artifact-design` 20 项；Go 选区单测 |
+
+### 19.1 实际实现 vs §17 代码骨架的差异
+
+1. **`expiresAt` 用 RFC3339**（不是骨架里的 Unix 秒）：C 流 transport 既有类型是 string，生产以 string 为准。
+2. **`openSIDs`**：`Open()` 的视图令牌到不了浏览器，浏览器 Cookie 由 `serveArtifact` 新签；宿主用 `id|version|sig|exp` 把首跳 sid 传给下发 Cookie 的视图。这是 §17.5「Cookie 反查 sid」能成立的前提，骨架漏了。
+3. **`shotInPreview` 返回 `(path,w,h,error)`**：工具承诺 `{width,height}`，只返回 path 会恒为 0；宽高从 PNG IHDR 读。
+4. **`selection.go` 多了 `DropUnsent`**：replace/空 replace 都只删未发送引用，`Sent` 留到 AgentEnd；否则 pin 泄漏（骨架的 `ClearSession` 会连 Sent 一起删）。
+5. **`selectBySelector(sel, silent)`**：rebase 用 silent 只点亮不上报；骨架没写第二参数，直接调用会把多条 chip 覆盖成最后一条。
+6. **rebase 同步一次全量 replace**：更新 chip 的 version/versionId 后必须让 bridge 的引用表对齐；E 的测试先写成「零同步」，实现后改为「恰好一次且是当前 chips 全量」。
+7. **`full_page` 明确不支持**：D0 渲染层对 `full_page=true` 回 `UNSUPPORTED`，不静默截可视区；D1 再实现。
+8. **能力矩阵收窄**：SVG/PDF/图片/React/Markdown 在 D0 一律 `none`；`reference` 仅 HTML `partial`（见 §3.2 修正）。SVG HTML 壳在 D1。
+
+### 19.2 E 流修复的 P0/P1（评审证据）
+
+| 级别 | 问题 | 修法 |
+|---|---|---|
+| P0 | Inspector 的 `enable()/setDesign()` 不发 `inspector_enabled` → 600ms 后误报 blocked | 句柄与消息共用 `enableRef/disableRef`，每条路径各发一次 |
+| P0 | 开关调 `enable()/disable()` 而非 `setDesign()` → 胶囊/styles/8 上限不生效、退出不彻底 | store 改用 `setDesign(true/false)` |
+| P0 | `artifact_cmd_selection` 不带 workspace → 写守卫/pin/`<source>` 静默失效 | store 带 workspace；transport/main 原样转发 |
+| P1 | blocked 后 `wanted` 仍 true；Esc 只翻 enabled | 500ms 兜底清 wanted；`design_disabled`/`inspector_disabled` 清 wanted/enabled/busy |
+| P1 | `openArtifactTab` 唤醒重置 wanted | 合并已有条目，只重置 inspector/enabled/busy |
+| P1 | consumed 后同步空列表 → Sent 被删、pin 泄漏 | D 侧不同步空列表；B 侧 `DropUnsent` 保留 Sent |
+| P1 | chip 丢 dataNid/rect/viewport/theme；region 发不出去 | 字段补齐，locator 优先级与 Go 对齐 |
+| P1 | 密码/表单值/script/style 随 outerHtml 外发 | `scrubChildClone`：密码值 `•••` + `redacted`；去 script/style/link；表单当前值不取 |
+| P1 | 设计态只按 srcPath，跨会话串台 | `(srcPath,sid)` 分域；evaluate/capture 带 sid 找视图 |
+| P1 | rebase 用非 silent 上报，覆盖 chip | `selectBySelector(sel,true)` |
+| P1 | toolbar 折叠后原生视图不重算；无样式 | `toolbarHidden` 进 deps；补 `.artifact-*` 最小 CSS；aria-label 修正 |
+
+### 19.3 验证矩阵（D0 完成判据）
+
+| 判据 | 证据 |
+|---|---|
+| HTML 产物可选元素并生成 chip | `test:artifact-design` 20 项；前端 `artifactSelection` 26 项 |
+| chip 字段完整到 bridge | `test-artifact-selection` 断言 `page/dataSrc/versionId/styles/rect/viewport/theme` |
+| 注入块含源码定位且剥离注入属性 | `TestSelectionInjectionCarriesSource` |
+| 编辑走 `artifact_edit(base_version)` | 既有 `artifact_edit` 测试；E 未改写入路径 |
+| 会话/视图不串台 | `test-artifact-design` 的 sid 用例；`findEntryBySrcPath(srcPath,sid)` |
+| 隐私边界 | inspector `redacted=password`；`<dom>` 去 data-src；截图 0600/1h |
+| 失败可见 | blocked/stale/send_failed 三态；500ms 兜底；toast |
+
+### 19.4 未闭环（D1 输入）
+
+- **Playwright 浏览器侧选区 e2e 未完成**：缺 Electron `WebContentsView` + 预览宿主的测试 harness；现有 Playwright 只跑浏览器页面。不得写成已通过。
+- **真机截图**：`artifact:capture` 的 `capturePage` 未在桌面端实跑（元素 rect/缩放/空图）。
+- **SVG HTML 壳**：D1 才有元素级选择；D0 `none`。
+- **full_page 截图、面包屑/↑↓ 父级导航、多选恢复高亮**：D1。
+- **Design type/画布（§17）**：D3，不在 D0。
+
+---
+
 ## 附录 A：一期完成后的用户可见变化
 
 - 产物标签不再是一条地址栏，而是「设计 / 版本 / 刷新 / 导出」。
