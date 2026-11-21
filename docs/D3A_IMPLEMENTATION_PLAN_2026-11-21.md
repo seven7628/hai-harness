@@ -141,8 +141,9 @@ artifacts/<name>/
 | S2 design manifest/closure/capability | 并入 S1 | `2d5fd26` |
 | S3 design-system + designsystem_get + mirror | 完成 | `9a9fcc1` |
 | S5 design zip + boards.json | 完成 | `ddafaec` |
-| S4 tokens lint L1–L6 | 进行中 | — |
-| S6 board switcher + lint badge + i18n | 待 S4 | — |
+| S4 tokens lint L1–L6 | 完成 | `160344a` |
+| S6a board switcher + design.json titles | 完成 | `2064620` |
+| S6b lint badge | 进行中 | — |
 | S7 Electron-native e2e + docs | 待 S6 | — |
 
 定稿偏差：
