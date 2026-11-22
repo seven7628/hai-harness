@@ -1587,7 +1587,9 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 
 ### 12.2 进行中（worktree 隔离）
 
-当前无。P1-9 / P1-6 已合并；下一批从 P1-5 开始。
+| 任务 | worktree | 状态 | 主会话验收门槛 |
+|---|---|---|---|
+| 临时：统一悬浮 toolbar 视觉（Board 选区条为基准） | `.go-code/worktrees/toolbar-unify` | 子智能体实现中 | CSS/tsc + Board/Whiteboard/Design 原生 E2E；仅视觉，不改 data 钩子与动作 |
 
 ### 12.3 排队（按顺序，避免热点冲突）
 
