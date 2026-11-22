@@ -281,6 +281,26 @@ const (
 	// 用户在面板里看到的报告是同一份字节。手机端 allowlist 默认拒绝（同其余产物命令）。
 	CmdArtifactLint Command = "artifact_cmd_lint"
 
+	// CmdArtifactWhiteboardGet 读一个白板版本的场景（Whiteboard Slice 2，计划 §6）。
+	//
+	// 只读：入参 {workspace, id, version?}（version 缺省 = Latest），回
+	// {ok, id, version, versionId, entry, scene}。scene 是**版本快照里那份原始 JSON**
+	// （不重排、不缩进）：前端把它当文档打开，任何重编码都会让"保存"变成一次假 diff。
+	// 文件不在这一版里 → WHITEBOARD_NOT_FOUND（不是 VERSION_GONE：版本还在，只是它
+	// 没有 whiteboard.json）。手机端 allowlist 默认拒绝（同其余产物命令）。
+	CmdArtifactWhiteboardGet Command = "artifact_cmd_whiteboard_get"
+
+	// CmdArtifactWhiteboardSave 把前端编辑后的场景落盘并发布新版本（Whiteboard Slice 2）。
+	//
+	// 写类：入参 {workspace, id, base_version?, scene}。base_version 给了就必须等于
+	// Latest（否则 VERSION_CONFLICT + current_version，前端提示"这一版已过期"），
+	// 缺省 = 不校验（首次保存/明确覆盖）。写的是**源码** `whiteboard.json`，新版本一律
+	// 经 Store.PublishCollected 产生 —— 与 artifact_cmd_publish 同一条写序，失败回滚旧字节。
+	//
+	// 为什么不给 Agent 加一条 whiteboard_apply 工具：模型侧用 write_file + artifact_publish
+	// 已经够（InferType 认 whiteboard.json），多一条工具只是多一处场景校验的实现。
+	CmdArtifactWhiteboardSave Command = "artifact_cmd_whiteboard_save"
+
 	// CmdArtifactPreviewEvalResult 预览视图内 JS 求值的**回包**（内部命令，仅渲染层用）。
 	//
 	// 为什么不进 UI 的 command 白名单：它没有用户语义，只有"把结果交回等待中的工具"。

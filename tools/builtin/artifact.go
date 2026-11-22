@@ -385,6 +385,7 @@ func (s *artifactTools) publishBase() tools.BaseTool {
 			"The published file set is, for Phase 1, every regular file in the entry's own directory (hidden/temp/node_modules noise is skipped; cross-directory dependencies are not followed) — the response reports closure:\"phase1-dir\" so callers can tell. " +
 			"For type=design the closure is the whole artifact root (the directory containing boards/), recursively: boards/, boards/assets/ and design.json must land in the same version; the response reports closure:\"design-recursive\". " +
 			"Design versions are stamped (each board element gets a stable data-nid) and the response reports kind:\"stamp\" when new ids were allocated, \"snapshot\" when only existing ids were reused. " +
+			"For type=whiteboard the entry must be a whiteboard.json scene (JSON: {schema:1, elements:[...], arrows:[...]}); it is a structured board, NOT an HTML page — it has no HTML preview, and the desktop app reads/saves it through artifact_cmd_whiteboard_get/save. " +
 			"Publishing identical content again is a no-op and does NOT create a new version (idempotent, so scripts can call it freely). " +
 			"Returns {ok, artifact_id, version, version_id, files, total_bytes, closure, kind}. Failures return {ok:false, code, message} with code ENTRY_MISSING / ENTRY_OUTSIDE / TOO_LARGE.",
 		Params_: tools.Obj(map[string]any{
@@ -392,8 +393,8 @@ func (s *artifactTools) publishBase() tools.BaseTool {
 			"title": tools.Str("Optional human title for the artifact card. Omitted on later publishes keeps the existing title."),
 			"type": tools.Map{
 				"type":        "string",
-				"enum":        []string{artifacts.TypeHTML, artifacts.TypeMarkdown, artifacts.TypeSVG, artifacts.TypePDF, artifacts.TypeSlides, artifacts.TypeDesign, artifacts.TypeReact},
-				"description": "Optional artifact type (§6.8 enum). Omit to infer from the entry extension (html by default).",
+				"enum":        []string{artifacts.TypeHTML, artifacts.TypeMarkdown, artifacts.TypeSVG, artifacts.TypePDF, artifacts.TypeSlides, artifacts.TypeDesign, artifacts.TypeReact, artifacts.TypeWhiteboard},
+				"description": "Optional artifact type (§6.8 enum). Omit to infer from the entry (whiteboard.json → whiteboard, otherwise the entry extension; html by default).",
 			},
 		}, "entry"),
 		CanParallel_: true,
@@ -436,6 +437,18 @@ func (t *artifactPublishTool) Call(_ context.Context, _ string, arguments string
 			return fail(codeTooLarge, cerr.Error()), nil
 		}
 		return fail(codePublishFailed, cerr.Error()), nil
+	}
+	// 白板场景必须 fail closed：模型可以直接 write_file 出一份 elements:null 的 JSON，
+	// 若放它进版本库，桌面端打开只会得到一块空板。校验与 artifact_cmd_whiteboard_save
+	// 共用同一个 ValidateWhiteboardScene（错误文案也一致）。
+	if typ == artifacts.TypeWhiteboard {
+		raw, rerr := os.ReadFile(entryAbs)
+		if rerr != nil {
+			return fail(codePublishFailed, "读取 whiteboard.json 失败: "+rerr.Error()), nil
+		}
+		if verr := artifacts.ValidateWhiteboardScene(raw); verr != nil {
+			return fail(codeInvalidArg, verr.Error()), nil
+		}
 	}
 	out, _ := t.s.publishFiles(rel, files, closure, args.Title, typ)
 	return out, nil
