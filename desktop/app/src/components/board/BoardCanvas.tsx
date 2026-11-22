@@ -1,27 +1,78 @@
-// Board 画布：网格背景、世界层 transform、手势（平移 / 缩放 / 拖动节点）、选择。
+// Board 画布：网格背景、世界层 transform、手势（平移 / 缩放 / 拖动 / 缩放节点 / 框选）、选择、快捷键。
 //
 // 坐标约定与白板一致：`viewport.{x,y}` 是屏幕像素偏移、`k` 是缩放；世界层用
-// `translate(x,y) scale(k)` 一次变换，因此节点/箭头都只写世界坐标。
+// `translate(x,y) scale(k)` 一次变换，因此节点/箭头/手柄都只写世界坐标。
 //
-// 与 WhiteboardCanvas 的差别（Phase 2A 的边界）：
-//   · 没有工具条与就地编辑：元素是**只读**渲染，编辑留给 Phase 3；
+// 与 WhiteboardCanvas 的差别（Phase 2A 的边界 + P0-1 几何编辑）：
+//   · 没有工具条与就地编辑以外的编辑面：元素渲染仍复用白板视图；
 //   · 多一类节点：ArtifactNode（产物卡片，双击进产物标签）；
-//   · 拖动只改坐标（store 的 moveNode），pointerup 时合并成一条历史。
+//   · 几何编辑：8 个缩放手柄（保持屏幕 8px，靠 --wb-k 反缩放）、空白拖拽框选、
+//     方向键微移、8px 网格 + 相邻边缘/中线吸附；
+//   · 拖动/缩放只改热路径（moveNode / setNodeFrame），pointerup 时由 endGesture
+//     把整段手势合并成**一条**历史，并落盘；
+//   · 连线（P0-2）：选中节点上的 4 个端口拖出预览线、落到另一节点建边；点边/键盘选中、
+//     双击改标签、Delete 删除。线的渲染在 BoardEdges，本文件只管手势与「选中谁」。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useT } from '../../i18n'
+import { useLang, useT } from '../../i18n'
 import { syncBoardSize, useBoardStore } from '../../store/useBoardStore'
-import { boardToWhiteboard, isArtifactNode, type ArtifactNode, type BoardElement } from '../../lib/board'
-import { boardHeadBounds, screenToWorld, type WhiteboardScene } from '../../lib/whiteboard'
-import WhiteboardArrows from '../whiteboard/WhiteboardArrows'
+import {
+  boardToWhiteboard,
+  isArtifactNode,
+  type BoardElement,
+  type BoardFrame,
+  type BoardNode,
+} from '../../lib/board'
+import type { BoardOp } from '../../lib/boardOps'
+import { arrowEndpoints, boardHeadBounds, rectEdgePoint, screenToWorld } from '../../lib/whiteboard'
 import WhiteboardElementView, { type EditField } from '../whiteboard/WhiteboardElementView'
 import ArtifactNodeView from './ArtifactNodeView'
+import BoardEdges, { EdgeLabelEditor } from './BoardEdges'
+import './boardEdges.css'
+
+type Rect = BoardFrame
+type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
 
 interface DragState {
   pointerId: number
   sx: number
   sy: number
   ids: string[]
-  origins: Map<string, { x: number; y: number }>
+  origins: Map<string, Rect>
+  /** 手势开始时的选区包围盒：吸附以它为准，避免每帧累积误差。 */
+  box: Rect
+  moved: boolean
+  /** 按下的那个节点（收拢选区用）与这次按下是不是 Shift 追加。 */
+  pressedId: string
+  additive: boolean
+  /**
+   * 「按下的是多选里的一个」：按下时**不能**立刻收拢（否则整组拖动就废了），
+   * 等 pointerup 发现没拖动再收拢成单选。
+   */
+  collapse: boolean
+}
+
+interface ResizeState {
+  pointerId: number
+  handle: ResizeHandle
+  sx: number
+  sy: number
+  ids: string[]
+  origins: Map<string, Rect>
+  mins: Map<string, { w: number; h: number }>
+  box: Rect
+  /** 该轴允许的最小缩放比（多选时取最紧的那个，保证谁都缩不到最小尺寸以下）。 */
+  minSx: number
+  minSy: number
+  moved: boolean
+}
+
+interface MarqueeState {
+  pointerId: number
+  /** 起点：相对画布左上角的屏幕 px（框选矩形也按屏幕画，不吃 k）。 */
+  sx: number
+  sy: number
+  base: string[]
+  additive: boolean
   moved: boolean
 }
 
@@ -33,11 +84,210 @@ interface PanState {
   vy: number
 }
 
+/** 从端口拉线：起点固定是 `from`，终点跟着指针走。 */
+interface ConnectState {
+  pointerId: number
+  from: string
+  sx: number
+  sy: number
+  /** 2px 死区：点一下端口不该留下一条 0 长度的预览线。 */
+  moved: boolean
+}
+
+interface ConnectPreview {
+  from: string
+  /** 指针的世界坐标（预览线终点）。 */
+  x: number
+  y: number
+  /** 指针正下方的落点节点（null = 空白/自身，松手即取消）。 */
+  target: string | null
+}
+
 const GRID_LINE = 120
 const GRID_DOT = 24
+const HANDLES: readonly ResizeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
+/** 吸附网格：世界坐标 8px（board.json 里的坐标因此始终是 8 的倍数附近，便于对齐）。 */
+const SNAP_GRID = 8
+/** 相邻节点边缘/中线吸附阈值：**屏幕** 6px，换算世界单位要除以 k。 */
+const SNAP_SCREEN = 6
+/** 最小尺寸：产物卡片要留得下标题栏 + 一张看得清的封面；普通元素是白板卡片的下限。 */
+const MIN_ARTIFACT = { w: 240, h: 160 }
+const MIN_ELEMENT = { w: 120, h: 80 }
+
+const HANDLE_LABEL: Record<ResizeHandle, { zh: string; en: string }> = {
+  nw: { zh: '缩放：左上角', en: 'Resize: top-left' },
+  n: { zh: '缩放：上边', en: 'Resize: top' },
+  ne: { zh: '缩放：右上角', en: 'Resize: top-right' },
+  e: { zh: '缩放：右边', en: 'Resize: right' },
+  se: { zh: '缩放：右下角', en: 'Resize: bottom-right' },
+  s: { zh: '缩放：下边', en: 'Resize: bottom' },
+  sw: { zh: '缩放：左下角', en: 'Resize: bottom-left' },
+  w: { zh: '缩放：左边', en: 'Resize: left' },
+}
+
+/**
+ * 连接端口：方向 → 卡片边框上的锚点。端口是**画布级**覆盖层（与缩放手柄同一套），
+ * 节点视图保持只读 —— 把拉线塞进 ArtifactNodeView / WhiteboardElementView 会让两个
+ * 视图各写一遍手势，而且「从哪个节点出发」在多选时说不清，所以只在单选时出现。
+ */
+const PORTS = ['top', 'right', 'bottom', 'left'] as const
+type PortDir = (typeof PORTS)[number]
+
+const PORT_LABEL: Record<PortDir, { zh: string; en: string }> = {
+  top: { zh: '从此处拉线（上）', en: 'Drag a connection (top)' },
+  right: { zh: '从此处拉线（右）', en: 'Drag a connection (right)' },
+  bottom: { zh: '从此处拉线（下）', en: 'Drag a connection (bottom)' },
+  left: { zh: '从此处拉线（左）', en: 'Drag a connection (left)' },
+}
+
+const EDGE_COPY = {
+  /** 同 from/to 只留一条：两条完全重叠的线用户既看不见也点不中第二条。 */
+  dup: { zh: '这两个节点之间已有连线', en: 'These nodes are already connected' },
+}
+
+/** 节点在世界层的矩形：ArtifactNode 用 frame，普通元素是平铺的 x/y/w/h。 */
+function nodeRect(n: BoardNode): Rect {
+  return isArtifactNode(n) ? n.frame : { x: n.x, y: n.y, w: n.w, h: n.h }
+}
+
+function minSizeOf(n: BoardNode): { w: number; h: number } {
+  return isArtifactNode(n) ? MIN_ARTIFACT : MIN_ELEMENT
+}
+
+function unionRect(rects: readonly Rect[]): Rect | null {
+  if (!rects.length) return null
+  let x1 = Infinity
+  let y1 = Infinity
+  let x2 = -Infinity
+  let y2 = -Infinity
+  for (const r of rects) {
+    x1 = Math.min(x1, r.x)
+    y1 = Math.min(y1, r.y)
+    x2 = Math.max(x2, r.x + r.w)
+    y2 = Math.max(y2, r.y + r.h)
+  }
+  if (!Number.isFinite(x1)) return null
+  return { x: x1, y: y1, w: Math.max(1, x2 - x1), h: Math.max(1, y2 - y1) }
+}
+
+/** 相交即选中（不要求完全包含）：与白板/常见画布工具一致，小节点也能被框住。 */
+function rectsIntersect(a: Rect, b: Rect): boolean {
+  return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+function snapGrid(v: number): number {
+  return Math.round(v / SNAP_GRID) * SNAP_GRID
+}
+
+/** 在候选坐标里找最近的一处吸附（返回位移），阈值外返回 null。 */
+function edgeDelta(edges: readonly number[], targets: readonly number[], tol: number): number | null {
+  let best = Infinity
+  for (const e of edges) {
+    for (const t of targets) {
+      const d = t - e
+      if (Math.abs(d) <= tol && Math.abs(d) < Math.abs(best)) best = d
+    }
+  }
+  return Number.isFinite(best) ? best : null
+}
+
+/** 单条边吸附：优先相邻节点边缘/中线，没有命中就落 8px 网格。 */
+function snapEdge(v: number, targets: readonly number[], tol: number): number {
+  const d = edgeDelta([v], targets, tol)
+  return d === null ? snapGrid(v) : v + d
+}
+
+/** 其它节点的左/中/右、上/中/下：吸附的候选线。 */
+function snapTargets(nodes: readonly BoardNode[], skip: readonly string[]): { xs: number[]; ys: number[] } {
+  const xs: number[] = []
+  const ys: number[] = []
+  for (const n of nodes) {
+    if (skip.includes(n.id)) continue
+    const r = nodeRect(n)
+    xs.push(r.x, r.x + r.w / 2, r.x + r.w)
+    ys.push(r.y, r.y + r.h / 2, r.y + r.h)
+  }
+  return { xs, ys }
+}
+
+/**
+ * 拖动的最终位移：先看相邻节点的边/中线（6px 屏幕内），没命中就落 8px 网格。
+ * 输入输出都是世界坐标 —— 阈值在调用方换算成世界单位（6 / k）。
+ */
+function snapMoveDelta(
+  box: Rect,
+  dx: number,
+  dy: number,
+  xs: readonly number[],
+  ys: readonly number[],
+  tol: number,
+): { dx: number; dy: number } {
+  const rawX = box.x + dx
+  const rawY = box.y + dy
+  const ex = edgeDelta([rawX, rawX + box.w / 2, rawX + box.w], xs, tol)
+  const ey = edgeDelta([rawY, rawY + box.h / 2, rawY + box.h], ys, tol)
+  const nx = ex === null ? snapGrid(rawX) : rawX + ex
+  const ny = ey === null ? snapGrid(rawY) : rawY + ey
+  return { dx: nx - box.x, dy: ny - box.y }
+}
+
+/**
+ * 缩放的最终矩形（世界坐标）。
+ *
+ * 只吸「正在拖的那条边」：拖右下角时左上角必须钉死，否则整块会漂。缩到最小尺寸以下
+ * 时把**被拖的那条边**推回去，而不是把对边拉过来（对边是用户的锚点）。
+ * 多选按包围盒的缩放比等比换算每个节点，并各自再夹一次最小值。
+ */
+function resizedRects(
+  rs: Pick<ResizeState, 'handle' | 'box' | 'origins' | 'mins' | 'minSx' | 'minSy'>,
+  dx: number,
+  dy: number,
+  xs: readonly number[],
+  ys: readonly number[],
+  tol: number,
+): Map<string, Rect> {
+  const box = rs.box
+  const west = rs.handle.includes('w')
+  const east = rs.handle.includes('e')
+  const north = rs.handle.includes('n')
+  const south = rs.handle.includes('s')
+  let left = box.x
+  let right = box.x + box.w
+  let top = box.y
+  let bottom = box.y + box.h
+  if (west) left = snapEdge(box.x + dx, xs, tol)
+  if (east) right = snapEdge(box.x + box.w + dx, xs, tol)
+  if (north) top = snapEdge(box.y + dy, ys, tol)
+  if (south) bottom = snapEdge(box.y + box.h + dy, ys, tol)
+  // 最小尺寸：按包围盒换算成缩放比的下限，再把被拖的那条边推回去。
+  const minW = box.w * rs.minSx
+  const minH = box.h * rs.minSy
+  if (right - left < minW) {
+    if (west) left = right - minW
+    else if (east) right = left + minW
+  }
+  if (bottom - top < minH) {
+    if (north) top = bottom - minH
+    else if (south) bottom = top + minH
+  }
+  const sx = right > left ? (right - left) / box.w : 1
+  const sy = bottom > top ? (bottom - top) / box.h : 1
+  const rects = new Map<string, Rect>()
+  for (const [id, o] of rs.origins) {
+    const min = rs.mins.get(id) ?? MIN_ELEMENT
+    rects.set(id, {
+      x: Math.round(left + (o.x - box.x) * sx),
+      y: Math.round(top + (o.y - box.y) * sy),
+      w: Math.max(min.w, Math.round(o.w * sx)),
+      h: Math.max(min.h, Math.round(o.h * sy)),
+    })
+  }
+  return rects
+}
 
 export default function BoardCanvas() {
   const t = useT()
+  const lang = useLang()
   const board = useBoardStore((s) => s.board)
   const viewport = useBoardStore((s) => s.viewport)
   const selection = useBoardStore((s) => s.selection)
@@ -46,13 +296,104 @@ export default function BoardCanvas() {
   const rootRef = useRef<HTMLDivElement>(null)
   const panRef = useRef<PanState | null>(null)
   const dragRef = useRef<DragState | null>(null)
+  const resizeRef = useRef<ResizeState | null>(null)
+  const marqueeRef = useRef<MarqueeState | null>(null)
+  const connectRef = useRef<ConnectState | null>(null)
+  /** 边选中的 ref 镜像：window 键盘监听只挂一次，读 state 会读到闭包里的旧值。 */
+  const edgeSelRef = useRef<string | null>(null)
+  const noteTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const rafRef = useRef(0)
   const pendingRef = useRef<{ dx: number; dy: number } | null>(null)
+  const pendingResizeRef = useRef<Map<string, Rect> | null>(null)
   const spaceRef = useRef(false)
 
   const [panning, setPanning] = useState(false)
   const [space, setSpace] = useState(false)
+  const [marquee, setMarquee] = useState<Rect | null>(null)
   const [editing, setEditing] = useState<{ id: string; field: EditField } | null>(null)
+  const [connect, setConnect] = useState<ConnectPreview | null>(null)
+  const [edgeSel, setEdgeSel] = useState<string | null>(null)
+  const [edgeEdit, setEdgeEdit] = useState<{ id: string; value: string } | null>(null)
+  const [edgeNote, setEdgeNote] = useState('')
+
+  /** 边选中：与节点选中**互斥**（选边就清节点；选节点时由 onNodePointerDown 反向清）。 */
+  const selectEdge = useCallback((id: string | null): void => {
+    edgeSelRef.current = id
+    setEdgeSel(id)
+    if (id) useBoardStore.getState().clearSelection()
+  }, [])
+
+  /** 画布内的轻提示（重复连线等）：不占用 store 的 note —— 那条通道属于保存/冲突。 */
+  const showNote = useCallback((msg: string): void => {
+    setEdgeNote(msg)
+    if (noteTimer.current) clearTimeout(noteTimer.current)
+    noteTimer.current = setTimeout(() => setEdgeNote(''), 2600)
+  }, [])
+
+  useEffect(() => () => {
+    if (noteTimer.current) clearTimeout(noteTimer.current)
+  }, [])
+
+  const deleteEdge = useCallback((id: string): void => {
+    useBoardStore.getState().applyOps([{ op: 'disconnect', edgeId: id }])
+    if (edgeSelRef.current === id) selectEdge(null)
+  }, [selectEdge])
+
+  /** 世界坐标下的落点节点：按 nodes 顺序**倒着**找（末尾 = 画在最上），跳过起点自身。 */
+  const dropTargetAt = (world: { x: number; y: number }, from: string): string | null => {
+    const st = useBoardStore.getState()
+    for (let i = st.board.nodes.length - 1; i >= 0; i--) {
+      const n = st.board.nodes[i]
+      if (n.id === from) continue
+      const r = nodeRect(n)
+      if (world.x >= r.x && world.x <= r.x + r.w && world.y >= r.y && world.y <= r.y + r.h) return n.id
+    }
+    return null
+  }
+
+  const connectNodes = (from: string, to: string): void => {
+    const st = useBoardStore.getState()
+    if (from === to) return
+    if (st.board.edges.some((e) => e.from === from && e.to === to)) {
+      showNote(EDGE_COPY.dup[lang])
+      return
+    }
+    // 走 applyOps：一条 op = 一条历史 + 一次落盘（与 Ask 的 ops 同一条写入口）。
+    st.applyOps([{ op: 'connect', from, to }])
+  }
+
+  /**
+   * 标签提交：同一批里 disconnect 同 id + connect 同 id（connect 的 edgeId 是追加字段，
+   * 正是为了这种「原地重建」）。一条历史、一次落盘，Agent 侧看到的 op 集合没有新增种类。
+   * 空标签 = 不带 label 的 connect，等价于删掉标签。
+   */
+  const commitEdgeLabel = (id: string, raw: string): void => {
+    setEdgeEdit(null)
+    const st = useBoardStore.getState()
+    const edge = st.board.edges.find((e) => e.id === id)
+    if (!edge) return
+    const next = raw.trim()
+    if (next === (edge.label ?? '').trim()) return // 没改：不留一条空历史
+    const ops: BoardOp[] = [
+      { op: 'disconnect', edgeId: id },
+      {
+        op: 'connect',
+        from: edge.from,
+        to: edge.to,
+        edgeId: id,
+        ...(next ? { label: next } : {}),
+        ...(edge.dashed ? { dashed: true } : {}),
+      },
+    ]
+    st.applyOps(ops)
+  }
+
+  const openEdgeLabel = (id: string): void => {
+    const edge = useBoardStore.getState().board.edges.find((e) => e.id === id)
+    if (!edge) return
+    selectEdge(id) // 先选中：提交后接着按 Delete 就是删这条
+    setEdgeEdit({ id, value: edge.label ?? '' })
+  }
 
   // —— 尺寸：fit 与「以中心缩放」都依赖它 ——
   useEffect(() => {
@@ -88,7 +429,7 @@ export default function BoardCanvas() {
     return () => el.removeEventListener('wheel', onWheel)
   }, [])
 
-  // —— 键盘：空格临时抓手 / Esc 取消选中 / Cmd+Z 撤销（Board 级历史）——
+  // —— 键盘：空格临时抓手 / 方向键微移 / Cmd+A 全选 / Esc / Delete / Cmd+Z ——
   useEffect(() => {
     const isTyping = (target: EventTarget | null): boolean => {
       const el = target as HTMLElement | null
@@ -96,12 +437,12 @@ export default function BoardCanvas() {
       return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable
     }
     // 按钮/链接上的空格是**激活**：抢掉会让键盘用户按不了顶栏按钮。
+    // 这里只认真正的交互控件（不是 role="button" 的节点）：节点上的空格仍归画布平移。
     const isInteractive = (target: EventTarget | null): boolean => {
       const el = target as HTMLElement | null
       if (!el || !el.tagName) return false
       const tag = el.tagName
-      return tag === 'BUTTON' || tag === 'A' || tag === 'SELECT' || tag === 'SUMMARY'
-        || el.isContentEditable || !!el.closest?.('[role="button"], [role="option"]')
+      return tag === 'BUTTON' || tag === 'A' || tag === 'SELECT' || tag === 'SUMMARY' || el.isContentEditable
     }
 
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -121,16 +462,63 @@ export default function BoardCanvas() {
         else st.undo()
         return
       }
-      if ((e.key === 'Delete' || e.key === 'Backspace') && st.selection.length) {
-        // 与白板/画布类应用一致：Delete 删节点并连带删线；输入框里的 Delete 由
-        // isTyping 提前挡掉，不会误删正在编辑的文字。
+      if (mod && (e.key === 'a' || e.key === 'A')) {
+        // 全选只在板上有节点时接管：空板按 Cmd+A 应该是「选页面文字」的默认行为。
+        if (!st.board.nodes.length) return
         e.preventDefault()
-        st.removeNodes(st.selection)
+        st.setSelection(st.board.nodes.map((n) => n.id))
         return
       }
-      if (e.key === 'Escape' && st.selection.length) {
+      if (e.key === 'Escape') {
+        // 拉线途中 Esc = 放弃这条线：预览消失，松手也不会建边。
+        if (connectRef.current) {
+          e.preventDefault()
+          connectRef.current = null
+          setConnect(null)
+          return
+        }
+        // 框选途中 Esc = 放弃这次框选，选区回到拖拽前（不是清空）。
+        const m = marqueeRef.current
+        if (m) {
+          e.preventDefault()
+          marqueeRef.current = null
+          setMarquee(null)
+          st.setSelection(m.base)
+          return
+        }
+        // 边选中与节点选中互斥，所以「先清谁」不会打架。
+        if (edgeSelRef.current) {
+          e.preventDefault()
+          selectEdge(null)
+          return
+        }
+        if (st.selection.length) {
+          e.preventDefault()
+          st.clearSelection()
+        }
+        return
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        // 边优先：选中边时节点选区一定是空的（互斥），不会被节点删除抢走。
+        if (edgeSelRef.current) {
+          e.preventDefault()
+          deleteEdge(edgeSelRef.current)
+          return
+        }
+        if (st.selection.length) {
+          // 与白板/画布类应用一致：Delete 删节点并连带删线；输入框里的 Delete 由
+          // isTyping 提前挡掉，不会误删正在编辑的文字。
+          e.preventDefault()
+          st.removeNodes(st.selection)
+        }
+        return
+      }
+      if (e.key.startsWith('Arrow') && st.selection.length) {
         e.preventDefault()
-        st.clearSelection()
+        const step = e.shiftKey ? 10 : 1
+        const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
+        const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0
+        st.nudge(dx, dy)
       }
     }
     const onKeyUp = (e: KeyboardEvent): void => {
@@ -151,19 +539,41 @@ export default function BoardCanvas() {
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onBlur)
     }
-  }, [])
+    // selectEdge / deleteEdge 是 useCallback([]) 的稳定引用：不会反复重挂监听。
+  }, [deleteEdge, selectEdge])
 
-  const flushDrag = useCallback((): void => {
+  // 撤销/远端 ops 可能让「当前选中的边」凭空消失：选中态和标签输入必须跟着消失，
+  // 否则下一次 Delete 会去删一条已经不存在的 id，输入框会浮在空气里。
+  useEffect(() => {
+    if (edgeSelRef.current && !board.edges.some((e) => e.id === edgeSelRef.current)) selectEdge(null)
+    if (edgeEdit && !board.edges.some((e) => e.id === edgeEdit.id)) setEdgeEdit(null)
+  }, [board.edges, edgeEdit, selectEdge])
+
+  // 「节点选中 / 边选中互斥」的兜底：选区还能从 Cmd+A、添加节点、远端 ops 改到，
+  // 逐个调用点去清一遍迟早漏一个 —— 这里按不变式收口（selectEdge(null) 不会再改选区，
+  // 所以不会来回抖）。
+  useEffect(() => {
+    if (edgeSelRef.current && selection.length) selectEdge(null)
+  }, [selection, selectEdge])
+
+  /** 一帧一次的世界层写入：拖动与缩放共用（谁在手势里就写谁）。 */
+  const flushGesture = useCallback((): void => {
     rafRef.current = 0
+    const st = useBoardStore.getState()
+    const rects = pendingResizeRef.current
+    pendingResizeRef.current = null
+    if (rects) {
+      // 每个节点一次 set：数量是「选中的节点数」，不是帧数（rAF 已把帧合并掉了）。
+      for (const [id, r] of rects) st.setNodeFrame(id, r)
+      return
+    }
     const d = dragRef.current
     const p = pendingRef.current
     pendingRef.current = null
     if (!d || !p) return
-    const st = useBoardStore.getState()
     for (const id of d.ids) {
       const o = d.origins.get(id)
       if (!o) continue
-      // 每个节点一次 set：数量是「选中的节点数」，不是帧数（rAF 已把帧合并掉了）。
       st.moveNode(id, o.x + p.dx, o.y + p.dy)
     }
   }, [])
@@ -182,8 +592,23 @@ export default function BoardCanvas() {
       return
     }
     if (e.button !== 0) return
-    // 点空白 = 取消选中（与白板同一条手感）。
-    useBoardStore.getState().clearSelection()
+    // 画布里的按钮（空态的「新建卡片」等）自己吃这次点击：指针捕获会把后续 click
+    // 重定向到画布根节点，按钮就永远点不动了。
+    const target = e.target as HTMLElement | null
+    if (target?.closest('button, a, input, textarea, select, [contenteditable="true"]')) return
+    // 空白拖拽 = 框选。**不在这里清选中**：单击（没拖动）在 pointerup 时清，
+    // 否则框选刚开始就把用户原有选区抹掉，Shift 追加也没得追加。
+    const r = rootRef.current?.getBoundingClientRect()
+    const st = useBoardStore.getState()
+    marqueeRef.current = {
+      pointerId: e.pointerId,
+      sx: e.clientX - (r?.left ?? 0),
+      sy: e.clientY - (r?.top ?? 0),
+      base: st.selection,
+      additive: e.shiftKey,
+      moved: false,
+    }
+    rootRef.current?.setPointerCapture(e.pointerId)
   }
 
   const onNodePointerDown = (id: string) => (e: React.PointerEvent<HTMLDivElement>): void => {
@@ -194,6 +619,8 @@ export default function BoardCanvas() {
       return
     }
     if (e.button !== 0) return
+    // 选中节点 = 放弃边选中（两者互斥，永远只有一个「当前对象」）。
+    if (edgeSelRef.current) selectEdge(null)
     const st = useBoardStore.getState()
     const additive = e.shiftKey
     const already = st.selection.includes(id)
@@ -202,23 +629,167 @@ export default function BoardCanvas() {
 
     const ids = useBoardStore.getState().selection
     if (!ids.length) return
-    const origins = new Map<string, { x: number; y: number }>()
+    const origins = new Map<string, Rect>()
     for (const node of useBoardStore.getState().board.nodes) {
       if (!ids.includes(node.id)) continue
-      origins.set(node.id, isArtifactNode(node) ? { x: node.frame.x, y: node.frame.y } : { x: node.x, y: node.y })
+      origins.set(node.id, nodeRect(node))
     }
+    const box = unionRect([...origins.values()])
+    if (!box) return
     useBoardStore.getState().beginGesture()
     rootRef.current?.setPointerCapture(e.pointerId)
-    dragRef.current = { pointerId: e.pointerId, sx: e.clientX, sy: e.clientY, ids, origins, moved: false }
+    dragRef.current = {
+      pointerId: e.pointerId,
+      sx: e.clientX,
+      sy: e.clientY,
+      ids,
+      origins,
+      box,
+      moved: false,
+      pressedId: id,
+      additive,
+      // 多选里按下其中一个：先保持整组（要能一起拖），没拖动就在 pointerup 收拢成单选。
+      collapse: !additive && already && ids.length > 1,
+    }
+  }
+
+  /**
+   * 手柄按下：捕获指针 + 记下起始矩形。
+   *
+   * 手柄是画布的**子元素**（不是节点内部的 DOM）：节点视图是只读渲染，把缩放塞进去
+   * 会让 ArtifactNodeView / WhiteboardElementView 各写一遍手势；而且多选要缩的是
+   * 「整个选区」，只有一个包围盒。
+   */
+  const onResizePointerDown = (handle: ResizeHandle) => (e: React.PointerEvent<HTMLButtonElement>): void => {
+    if (e.button !== 0) return
+    e.stopPropagation()
+    e.preventDefault()
+    const st = useBoardStore.getState()
+    const ids = st.selection
+    if (!ids.length) return
+    const origins = new Map<string, Rect>()
+    const mins = new Map<string, { w: number; h: number }>()
+    let minSx = 0
+    let minSy = 0
+    for (const node of st.board.nodes) {
+      if (!ids.includes(node.id)) continue
+      const r = nodeRect(node)
+      const min = minSizeOf(node)
+      origins.set(node.id, r)
+      mins.set(node.id, min)
+      minSx = Math.max(minSx, min.w / Math.max(1, r.w))
+      minSy = Math.max(minSy, min.h / Math.max(1, r.h))
+    }
+    const box = unionRect([...origins.values()])
+    if (!box) return
+    st.beginGesture()
+    rootRef.current?.setPointerCapture(e.pointerId)
+    resizeRef.current = {
+      pointerId: e.pointerId,
+      handle,
+      sx: e.clientX,
+      sy: e.clientY,
+      ids: [...origins.keys()],
+      origins,
+      mins,
+      box,
+      minSx,
+      minSy,
+      moved: false,
+    }
+  }
+
+  /** 指针的 client 坐标 → 世界坐标（先减画布左上角，再按 viewport 反变换）。 */
+  const pointerWorld = (e: { clientX: number; clientY: number }): { x: number; y: number } => {
+    const r = rootRef.current?.getBoundingClientRect()
+    const st = useBoardStore.getState()
+    return screenToWorld(st.viewport, { x: e.clientX - (r?.left ?? 0), y: e.clientY - (r?.top ?? 0) })
+  }
+
+  /**
+   * 端口按下：记起点并立刻挂上预览线，**不**碰 dragRef / marqueeRef。
+   *
+   * 端口是画布的子元素，不 stopPropagation 就会被根节点的框选接管；捕获指针放在根节点上，
+   * 是为了拖到节点外（甚至画布外）时仍能收到 pointermove/pointerup —— 与拖动/缩放同一套。
+   */
+  const onPortPointerDown = (from: string) => (e: React.PointerEvent<HTMLButtonElement>): void => {
+    if (e.button !== 0) return
+    e.stopPropagation()
+    e.preventDefault()
+    if (edgeSelRef.current) selectEdge(null)
+    rootRef.current?.setPointerCapture(e.pointerId)
+    connectRef.current = { pointerId: e.pointerId, from, sx: e.clientX, sy: e.clientY, moved: false }
+    // 预览从按下那一刻就存在（0 长度，屏幕上只是端口上的一点）：松手前它必须已经在 DOM 里。
+    setConnect({ from, ...pointerWorld(e), target: null })
   }
 
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>): void => {
+    // —— 从端口拉线（预览只画，不写 board）——
+    const c = connectRef.current
+    if (c && c.pointerId === e.pointerId) {
+      const dx = e.clientX - c.sx
+      const dy = e.clientY - c.sy
+      // 2px 死区只挡「建边」，不挡预览：手抖 1px 不该落一条边，但线要跟着走。
+      if (!c.moved && Math.abs(dx) + Math.abs(dy) >= 2) c.moved = true
+      const w = pointerWorld(e)
+      setConnect({ from: c.from, x: w.x, y: w.y, target: dropTargetAt(w, c.from) })
+      return
+    }
     const pan = panRef.current
     if (pan && pan.pointerId === e.pointerId) {
       const st = useBoardStore.getState()
       st.setViewport({ x: pan.vx + (e.clientX - pan.sx), y: pan.vy + (e.clientY - pan.sy), k: st.viewport.k })
       return
     }
+
+    // —— 框选 ——
+    const m = marqueeRef.current
+    if (m && m.pointerId === e.pointerId) {
+      const r = rootRef.current?.getBoundingClientRect()
+      const cx = e.clientX - (r?.left ?? 0)
+      const cy = e.clientY - (r?.top ?? 0)
+      // 3px 死区：单击不应该留下一闪而过的框选矩形。
+      if (!m.moved && Math.abs(cx - m.sx) + Math.abs(cy - m.sy) < 3) return
+      m.moved = true
+      const box = {
+        x: Math.min(m.sx, cx),
+        y: Math.min(m.sy, cy),
+        w: Math.abs(cx - m.sx),
+        h: Math.abs(cy - m.sy),
+      }
+      setMarquee(box)
+      const st = useBoardStore.getState()
+      const a = screenToWorld(st.viewport, { x: box.x, y: box.y })
+      const b = screenToWorld(st.viewport, { x: box.x + box.w, y: box.y + box.h })
+      const world: Rect = { x: a.x, y: a.y, w: b.x - a.x, h: b.y - a.y }
+      const hit = st.board.nodes.filter((n) => rectsIntersect(nodeRect(n), world)).map((n) => n.id)
+      // 框选一开动就放弃边选中：否则「节点选中 + 边选中」会同时存在。
+      if (edgeSelRef.current) selectEdge(null)
+      st.setSelection(m.additive ? [...new Set([...m.base, ...hit])] : hit)
+      return
+    }
+
+    // —— 缩放 ——
+    const rs = resizeRef.current
+    if (rs && rs.pointerId === e.pointerId) {
+      const st = useBoardStore.getState()
+      const k = st.viewport.k || 1
+      if (!rs.moved && Math.abs(e.clientX - rs.sx) + Math.abs(e.clientY - rs.sy) < 2) return
+      rs.moved = true
+      const { xs, ys } = snapTargets(st.board.nodes, rs.ids)
+      pendingResizeRef.current = resizedRects(
+        rs,
+        (e.clientX - rs.sx) / k,
+        (e.clientY - rs.sy) / k,
+        xs,
+        ys,
+        SNAP_SCREEN / k,
+      )
+      if (!rafRef.current) rafRef.current = requestAnimationFrame(flushGesture)
+      return
+    }
+
+    // —— 拖动节点 ——
     const d = dragRef.current
     if (!d || d.pointerId !== e.pointerId) return
     const dxScreen = e.clientX - d.sx
@@ -226,27 +797,68 @@ export default function BoardCanvas() {
     // 2px 死区：双击/单击不应该产生一条「移动了 0.3px」的历史。
     if (!d.moved && Math.abs(dxScreen) + Math.abs(dyScreen) < 2) return
     d.moved = true
-    const k = useBoardStore.getState().viewport.k || 1
-    pendingRef.current = { dx: dxScreen / k, dy: dyScreen / k }
-    if (!rafRef.current) rafRef.current = requestAnimationFrame(flushDrag)
+    const st = useBoardStore.getState()
+    const k = st.viewport.k || 1
+    const { xs, ys } = snapTargets(st.board.nodes, d.ids)
+    pendingRef.current = snapMoveDelta(d.box, dxScreen / k, dyScreen / k, xs, ys, SNAP_SCREEN / k)
+    if (!rafRef.current) rafRef.current = requestAnimationFrame(flushGesture)
   }
 
-  const endPointer = (e: React.PointerEvent<HTMLDivElement>): void => {
+  const endPointer = (e: React.PointerEvent<HTMLDivElement>, cancelled = false): void => {
+    // —— 拉线松手：落在节点上才建边；空白/自身 = 静默取消 ——
+    const c = connectRef.current
+    if (c && c.pointerId === e.pointerId) {
+      connectRef.current = null
+      setConnect(null)
+      if (!cancelled && c.moved) {
+        const target = dropTargetAt(pointerWorld(e), c.from)
+        if (target) connectNodes(c.from, target)
+      }
+    }
+
     const pan = panRef.current
     if (pan && pan.pointerId === e.pointerId) {
       panRef.current = null
       setPanning(false)
     }
+
+    const m = marqueeRef.current
+    if (m && m.pointerId === e.pointerId) {
+      marqueeRef.current = null
+      setMarquee(null)
+      // 没拖动 = 空白处单击：这时才清选中（框选结束后那一下 click 不会清掉刚选中的）。
+      if (!m.moved && !cancelled && !m.additive) {
+        useBoardStore.getState().clearSelection()
+        selectEdge(null)
+      }
+    }
+
+    const rs = resizeRef.current
+    if (rs && rs.pointerId === e.pointerId) {
+      if (rafRef.current) {
+        cancelAnimationFrame(rafRef.current)
+        flushGesture()
+      }
+      resizeRef.current = null
+      useBoardStore.getState().endGesture()
+    }
+
     const d = dragRef.current
     if (d && d.pointerId === e.pointerId) {
       if (rafRef.current) {
         cancelAnimationFrame(rafRef.current)
-        flushDrag()
+        flushGesture()
       }
       dragRef.current = null
+      const st = useBoardStore.getState()
+      // 多选里「按下→没拖动→抬起」= 点选：收拢成只选这一个。只在没拖动、
+      // 非 Shift、且按下时确实是多选的情况下做，拖动仍然整组移动（见 collapse 注释）。
+      // 只改选区：不进历史、不落盘（board 没变）。
+      if (!d.moved && !cancelled && !d.additive && d.collapse) st.select(d.pressedId)
       // 一次拖动 = 一条历史（beginGesture 的快照 vs 现在的板）。
-      useBoardStore.getState().endGesture()
+      st.endGesture()
     }
+
     if (rootRef.current?.hasPointerCapture(e.pointerId)) rootRef.current.releasePointerCapture(e.pointerId)
   }
 
@@ -278,30 +890,54 @@ export default function BoardCanvas() {
     }
   }, [viewport])
 
-  // 元素节点与 ArtifactNode 分开渲染：前者复用白板的只读元素视图，后者是产物卡片。
+  // 板头（标题/副标题）的宽度仍要按世界坐标量：它跟着世界层一起平移缩放。
   const scene = useMemo(() => boardToWhiteboard(board), [board])
-  const artifacts = useMemo(() => board.nodes.filter(isArtifactNode) as ArtifactNode[], [board])
-  const elements = useMemo(() => board.nodes.filter((n) => !isArtifactNode(n)) as BoardElement[], [board])
 
-  // 箭头层只认 scene.elements 的矩形：把 ArtifactNode 的 frame 也喂进去，
-  // 否则「便签 → 产物」这类连线会因为端点缺失整条消失。
-  const arrowScene = useMemo<WhiteboardScene>(() => ({
-    ...scene,
-    elements: [
-      ...scene.elements,
-      ...artifacts.map((n) => ({
-        id: n.id,
-        type: 'card' as const,
-        x: n.frame.x,
-        y: n.frame.y,
-        w: n.frame.w,
-        h: n.frame.h,
-        title: '',
-      })),
-    ],
-  }), [scene, artifacts])
+  // 选区包围盒：单选就是一个节点的矩形，多选是它们的并集（手柄只画一套）。
+  const selBox = useMemo(() => {
+    if (!selection.length) return null
+    const byId = new Map(board.nodes.map((n) => [n.id, n]))
+    const rects: Rect[] = []
+    for (const id of selection) {
+      const n = byId.get(id)
+      if (n) rects.push(nodeRect(n))
+    }
+    return unionRect(rects)
+  }, [board, selection])
 
-  const cursorCls = panning ? 'is-panning' : space ? 'is-hand' : ''
+  /** 所有节点的世界矩形：连线端点、落点命中、端口位置共用这一份读法。 */
+  const nodeRects = useMemo(() => {
+    const m = new Map<string, Rect>()
+    for (const n of board.nodes) m.set(n.id, nodeRect(n))
+    return m
+  }, [board])
+
+  // 端口只画在**单选**的节点上：「从哪个节点出发」在多选里说不清，宁可不给入口。
+  const portNode = selection.length === 1 ? board.nodes.find((n) => n.id === selection[0]) : undefined
+  const portRect = portNode ? nodeRects.get(portNode.id) : undefined
+
+  /** 预览线：起点取节点边缘（与最终连线同一套算法），终点是指针。 */
+  const previewD = useMemo(() => {
+    if (!connect) return null
+    const r = nodeRects.get(connect.from)
+    if (!r) return null
+    const p = rectEdgePoint(r, { x: connect.x, y: connect.y })
+    return `M${p.x} ${p.y} L${connect.x} ${connect.y}`
+  }, [connect, nodeRects])
+
+  /** 标签输入框挂在边的中点（与 SVG 里的标签同一个位置）。 */
+  const edgeEditPoint = useMemo(() => {
+    if (!edgeEdit) return null
+    const e = board.edges.find((x) => x.id === edgeEdit.id)
+    if (!e) return null
+    const a = nodeRects.get(e.from)
+    const b = nodeRects.get(e.to)
+    if (!a || !b) return null
+    const { mx, my } = arrowEndpoints(a, b)
+    return { mx, my }
+  }, [edgeEdit, board.edges, nodeRects])
+
+  const cursorCls = panning ? 'is-panning' : space ? 'is-hand' : marquee ? 'is-selecting' : ''
   const head = boardHeadBounds(scene)
   const worldStyle = {
     transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.k})`,
@@ -328,7 +964,7 @@ export default function BoardCanvas() {
       onPointerDown={onCanvasPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={endPointer}
-      onPointerCancel={endPointer}
+      onPointerCancel={(e) => endPointer(e, true)}
       onContextMenu={(e) => e.preventDefault()}
     >
       <div className="wb-world board-world" style={worldStyle}>
@@ -337,31 +973,22 @@ export default function BoardCanvas() {
           {board.subtitle ? <div className="wb-head-sub">{board.subtitle}</div> : null}
         </div>
 
-        <WhiteboardArrows scene={arrowScene} selection={selection} />
+        {/* 连线层：与白板箭头共用 .wb-* 类名（视觉一致），另外多一条宽透明 hit path
+            与 role=button 的 <g>（可点、可 Tab、可 Delete）。 */}
+        <BoardEdges
+          edges={board.edges}
+          rects={nodeRects}
+          selectedId={edgeSel}
+          editingId={edgeEdit?.id ?? null}
+          lang={lang}
+          onSelect={selectEdge}
+          onEdit={openEdgeLabel}
+          onDelete={deleteEdge}
+        />
 
-        {elements.map((el) => (
-          <WhiteboardElementView
-            key={el.id}
-            el={el}
-            selected={selection.includes(el.id)}
-            editingField={editing?.id === el.id ? editing.field : null}
-            onPointerDown={onNodePointerDown(el.id)}
-            onEditStart={(field) => setEditing({ id: el.id, field })}
-            onEditCommit={(field, value) => {
-              // Phase 3 的最小就地编辑：只走 BoardStore.applyOps（统一写入口），
-              // 不直接改 board 对象；提交后由 store 记历史 + 防抖保存。
-              const patch = field === 'title' ? { title: value }
-                : field === 'body' ? { body: value }
-                  : field === 'text' ? { text: value }
-                    : { label: value }
-              useBoardStore.getState().applyOps([{ op: 'update_element', id: el.id, patch }])
-              setEditing(null)
-            }}
-            onEditCancel={() => setEditing(null)}
-          />
-        ))}
-
-        {artifacts.map((node) => (
+        {/* 按 board.nodes 顺序渲染：数组顺序就是层级（置顶/置底重排它）。
+            元素与产物卡片混排在同一层，不再分两段渲染，否则层级按钮点下去没反应。 */}
+        {board.nodes.map((node) => (isArtifactNode(node) ? (
           <ArtifactNodeView
             key={node.id}
             node={node}
@@ -369,8 +996,112 @@ export default function BoardCanvas() {
             onPointerDown={onNodePointerDown(node.id)}
             onOpen={() => useBoardStore.getState().focusNode(node.id)}
           />
-        ))}
+        ) : (
+          <WhiteboardElementView
+            key={node.id}
+            el={node as BoardElement}
+            selected={selection.includes(node.id)}
+            editingField={editing?.id === node.id ? editing.field : null}
+            onPointerDown={onNodePointerDown(node.id)}
+            onEditStart={(field) => setEditing({ id: node.id, field })}
+            onEditCommit={(field, value) => {
+              // Phase 3 的最小就地编辑：只走 BoardStore.applyOps（统一写入口），
+              // 不直接改 board 对象；提交后由 store 记历史 + 防抖保存。
+              const patch = field === 'title' ? { title: value }
+                : field === 'body' ? { body: value }
+                  : field === 'text' ? { text: value }
+                    : { label: value }
+              useBoardStore.getState().applyOps([{ op: 'update_element', id: node.id, patch }])
+              setEditing(null)
+            }}
+            onEditCancel={() => setEditing(null)}
+          />
+        )))}
+
+        {/* 缩放手柄层：盖在节点之上，只有 8 个手柄吃指针（框体本身 pointer-events:none）。 */}
+        {selBox && (
+          <div
+            className="board-resize"
+            style={{ left: selBox.x, top: selBox.y, width: selBox.w, height: selBox.h }}
+            data-board-resize-box="1"
+          >
+            {HANDLES.map((h) => (
+              <button
+                key={h}
+                type="button"
+                className={`board-resize-h h-${h}`}
+                data-board-resize={h}
+                aria-label={HANDLE_LABEL[h][lang]}
+                title={HANDLE_LABEL[h][lang]}
+                onPointerDown={onResizePointerDown(h)}
+              />
+            ))}
+          </div>
+        )}
+
+        {/* 连接端口层：同样盖在节点之上，只有 4 个端口吃指针。
+            单选才出现 —— 多选时「从哪个节点出发」没有唯一答案。 */}
+        {portNode && portRect && (
+          <div
+            className="board-ports"
+            style={{ left: portRect.x, top: portRect.y, width: portRect.w, height: portRect.h }}
+            data-board-ports={portNode.id}
+          >
+            {PORTS.map((dir) => (
+              <button
+                key={dir}
+                type="button"
+                className={`board-port p-${dir}`}
+                data-board-port={dir}
+                aria-label={PORT_LABEL[dir][lang]}
+                title={PORT_LABEL[dir][lang]}
+                onPointerDown={onPortPointerDown(portNode.id)}
+              />
+            ))}
+          </div>
+        )}
+
+        {/* 拉线预览：画在世界层里，跟着平移缩放走；落点合法时变实线 + 朱红。 */}
+        {previewD && (
+          <svg className="board-edge-preview-layer" aria-hidden="true">
+            <path
+              className={`board-edge-preview${connect?.target ? ' is-valid' : ''}`}
+              data-board-edge-preview="1"
+              d={previewD}
+              markerEnd="url(#bd-ah-sel)"
+            />
+          </svg>
+        )}
+
+        {/* 边标签输入：HTML 层，位置与字号按 --wb-k 反缩放，任何缩放下都可读。 */}
+        {edgeEdit && edgeEditPoint && (
+          <EdgeLabelEditor
+            key={edgeEdit.id}
+            value={edgeEdit.value}
+            lang={lang}
+            style={{ left: edgeEditPoint.mx, top: edgeEditPoint.my }}
+            onCommit={(v) => commitEdgeLabel(edgeEdit.id, v)}
+            onCancel={() => setEdgeEdit(null)}
+          />
+        )}
       </div>
+
+      {/* 框选矩形按屏幕坐标画：世界层是 scale 过的，画在里面会跟着缩放变粗变细。 */}
+      {marquee && (
+        <div
+          className="board-marquee"
+          data-board-marquee="1"
+          aria-hidden="true"
+          style={{ left: marquee.x, top: marquee.y, width: marquee.w, height: marquee.h }}
+        />
+      )}
+
+      {/* 「不能建重复边」这类手势提示：贴在画布顶部，2.6s 自动消失，不吃指针。 */}
+      {edgeNote && (
+        <div className="board-edge-note" data-board-edge-note="1" role="status">
+          {edgeNote}
+        </div>
+      )}
 
       {ready && board.nodes.length === 0 && (
         <div className="board-empty" data-board-empty="1">

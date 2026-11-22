@@ -143,6 +143,11 @@ export type DesktopApi = {
   artifactBoardGet: (req: { workspace: string; id: string; version?: number }) => Promise<import('../transport/types').ArtifactBoardGetReply>
   artifactBoardSave: (req: { workspace: string; id: string; baseVersion?: number; board: Record<string, unknown> }) => Promise<import('../transport/types').ArtifactBoardSaveReply>
   /**
+   * 导出当前 Board（P1-8：json / png / pdf）。**只读**：不发布版本、不改 board.json。
+   * 保存路径由主进程决定（showSaveDialog；HAI_E2E=1 时固定 `<ws>/exports/`）。
+   */
+  boardExport: (req: import('../transport/types').BoardExportRequest) => Promise<import('../transport/types').BoardExportReply>
+  /**
    * 在产物预览视图里求值 / 截图（Design Mode，§17.9）。主进程持视图，渲染层只有 srcPath
    * （`artifact:<id>[@vN]`）这一把钥匙 —— 没有任何 WebContents 句柄过桥。
    */

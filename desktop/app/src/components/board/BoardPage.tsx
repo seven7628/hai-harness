@@ -3,14 +3,16 @@
 // 整块替换右栏内容（与白板同一种「整页形态」，不是新标签）—— 规格 §8 的结论对 Board
 // 同样成立：标签持久化不该因为一块画布多出一行。
 import { useEffect, useRef, useState } from 'react'
-import { useT } from '../../i18n'
+import { useLang, useT } from '../../i18n'
 import { useAppStore } from '../../store/useAppStore'
 import { useBoardStore } from '../../store/useBoardStore'
 import { screenToWorld, ZOOM_STEPS } from '../../lib/whiteboard'
-import { isArtifactNode } from '../../lib/board'
+import { isArtifactNode, type BoardFrame, type BoardNode } from '../../lib/board'
+import type { BoardOp } from '../../lib/boardOps'
 import type { ArtifactVersionItem } from '../../transport/types'
 import BoardCanvas from './BoardCanvas'
 import BoardAsk from './BoardAsk'
+import BoardExport from './BoardExport'
 import { ChevronDownIcon, CloseIcon, FitIcon, GridIcon, LockIcon, PlusIcon, RedoIcon, SparkleIcon, UndoIcon } from '../whiteboard/icons'
 import '../whiteboard/whiteboard.css'
 import './board.css'
@@ -87,10 +89,127 @@ function ZoomControl() {
  * 选区上下文动作条。
  *
  * 单产物节点：打开 / 设计 / 版本（切换或并排多版本）/ 删除 / Ask。
- * 多选或普通元素：删除 / Ask。只渲染**真接线**的动作，不做点了没反应的按钮。
+ * 多选或普通元素：删除 / Ask。
+ * 多选（≥2）：对齐 / 分布；单选与多选都有层级（置顶 / 置底）。
+ * 只渲染**真接线**的动作，不做点了没反应的按钮。
  */
+
+type AlignKind = 'left' | 'center' | 'right' | 'top' | 'middle' | 'bottom'
+type LayerTo = 'front' | 'back'
+
+const ALIGNS: readonly AlignKind[] = ['left', 'center', 'right', 'top', 'middle', 'bottom']
+
+const ALIGN_LABEL: Record<AlignKind, { zh: string; en: string }> = {
+  left: { zh: '左对齐', en: 'Align left' },
+  center: { zh: '水平居中', en: 'Align center' },
+  right: { zh: '右对齐', en: 'Align right' },
+  top: { zh: '顶部对齐', en: 'Align top' },
+  middle: { zh: '垂直居中', en: 'Align middle' },
+  bottom: { zh: '底部对齐', en: 'Align bottom' },
+}
+
+const DISTRIBUTE_LABEL = {
+  h: { zh: '水平分布', en: 'Distribute horizontally' },
+  v: { zh: '垂直分布', en: 'Distribute vertically' },
+} as const
+
+const LAYER_LABEL: Record<LayerTo, { zh: string; en: string }> = {
+  front: { zh: '置于顶层', en: 'Bring to front' },
+  back: { zh: '置于底层', en: 'Send to back' },
+}
+
+const GROUP_LABEL = {
+  align: { zh: '对齐与分布', en: 'Align and distribute' },
+  layer: { zh: '层级', en: 'Layer order' },
+} as const
+
+/**
+ * 对齐/分布/层级的图标：三条不同长度的线（或两个方块）比文字更省位置，
+ * 语义都写进 aria-label/title（纯图形按钮没有可读文字）。
+ */
+function AlignIcon({ kind }: { kind: AlignKind }) {
+  const horizontal = kind === 'left' || kind === 'center' || kind === 'right'
+  const bars = horizontal ? [4, 8, 12] : [4, 8, 12]
+  const lengths = horizontal ? [8, 5, 10] : [8, 5, 10]
+  const base = kind === 'left' ? 3 : kind === 'center' || kind === 'middle' ? 8 : 13
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      {horizontal ? (
+        <>
+          <path d={`M${base} 2.5V13.5`} stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" opacity="0.45" />
+          {bars.map((y, i) => (
+            <rect
+              key={y}
+              x={kind === 'left' ? base + 1 : kind === 'center' ? base - lengths[i] / 2 : base - 1 - lengths[i]}
+              y={y - 1.5}
+              width={lengths[i]}
+              height="3"
+              rx="1"
+              fill="currentColor"
+            />
+          ))}
+        </>
+      ) : (
+        <>
+          <path d={`M2.5 ${base}H13.5`} stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" opacity="0.45" />
+          {bars.map((x, i) => (
+            <rect
+              key={x}
+              x={x - 1.5}
+              y={kind === 'top' ? base + 1 : kind === 'middle' ? base - lengths[i] / 2 : base - 1 - lengths[i]}
+              width="3"
+              height={lengths[i]}
+              rx="1"
+              fill="currentColor"
+            />
+          ))}
+        </>
+      )}
+    </svg>
+  )
+}
+
+function DistributeIcon({ axis }: { axis: 'h' | 'v' }) {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      {axis === 'h' ? (
+        <>
+          <rect x="2.5" y="3" width="2.6" height="10" rx="1" fill="currentColor" opacity="0.5" />
+          <rect x="6.7" y="5" width="2.6" height="6" rx="1" fill="currentColor" />
+          <rect x="10.9" y="3" width="2.6" height="10" rx="1" fill="currentColor" opacity="0.5" />
+        </>
+      ) : (
+        <>
+          <rect x="3" y="2.5" width="10" height="2.6" rx="1" fill="currentColor" opacity="0.5" />
+          <rect x="5" y="6.7" width="6" height="2.6" rx="1" fill="currentColor" />
+          <rect x="3" y="10.9" width="10" height="2.6" rx="1" fill="currentColor" opacity="0.5" />
+        </>
+      )}
+    </svg>
+  )
+}
+
+function LayerIcon({ to }: { to: LayerTo }) {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      {to === 'front' ? (
+        <>
+          <rect x="2.5" y="2.5" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.2" opacity="0.5" />
+          <rect x="6.5" y="6.5" width="7" height="7" rx="1.5" fill="currentColor" />
+        </>
+      ) : (
+        <>
+          <rect x="6.5" y="6.5" width="7" height="7" rx="1.5" fill="none" stroke="currentColor" strokeWidth="1.2" opacity="0.5" />
+          <rect x="2.5" y="2.5" width="7" height="7" rx="1.5" fill="currentColor" />
+        </>
+      )}
+    </svg>
+  )
+}
+
 function SelectionBar() {
   const t = useT()
+  const lang = useLang()
   const board = useBoardStore((s) => s.board)
   const selection = useBoardStore((s) => s.selection)
   const askOpen = useBoardStore((s) => s.askOpen)
@@ -178,6 +297,67 @@ function SelectionBar() {
     setVerOpen(false)
   }
 
+  // —— 对齐 / 分布 / 层级（P0-1）——
+  // 全部走 applyOps：一次点击 = 一批 op = **一条**历史 + 一次落盘。几何编辑不再开第二条
+  // 写入口，undo/冲突/Agent 应用 ops 才都走同一条路。
+  const frameOf = (n: BoardNode): BoardFrame => (isArtifactNode(n) ? n.frame : { x: n.x, y: n.y, w: n.w, h: n.h })
+
+  const moveTo = (targets: { id: string; x: number; y: number }[]): void => {
+    const ops: BoardOp[] = targets.map((m) => ({
+      op: 'move_node',
+      nodeId: m.id,
+      frame: { x: Math.round(m.x), y: Math.round(m.y) },
+    }))
+    if (ops.length) useBoardStore.getState().applyOps(ops)
+  }
+
+  const alignTo = (kind: AlignKind): void => {
+    if (picked.length < 2) return
+    const rects = picked.map((n) => ({ id: n!.id, r: frameOf(n!) }))
+    const minX = Math.min(...rects.map((it) => it.r.x))
+    const maxR = Math.max(...rects.map((it) => it.r.x + it.r.w))
+    const minY = Math.min(...rects.map((it) => it.r.y))
+    const maxB = Math.max(...rects.map((it) => it.r.y + it.r.h))
+    const cx = (minX + maxR) / 2
+    const cy = (minY + maxB) / 2
+    moveTo(rects.map(({ id, r }) => ({
+      id,
+      x: kind === 'left' ? minX : kind === 'center' ? cx - r.w / 2 : kind === 'right' ? maxR - r.w : r.x,
+      y: kind === 'top' ? minY : kind === 'middle' ? cy - r.h / 2 : kind === 'bottom' ? maxB - r.h : r.y,
+    })))
+  }
+
+  /** 分布：首尾不动，中间按等间距摆开（用外沿间距算，不是按中心）。 */
+  const distribute = (axis: 'h' | 'v'): void => {
+    if (picked.length < 3) return
+    const items = picked.map((n) => ({ id: n!.id, r: frameOf(n!) }))
+    const key = axis === 'h' ? 'x' : 'y'
+    const size = axis === 'h' ? 'w' : 'h'
+    items.sort((a, b) => a.r[key] - b.r[key])
+    const first = items[0]
+    const last = items[items.length - 1]
+    const span = last.r[key] + last.r[size] - first.r[key]
+    const used = items.reduce((sum, it) => sum + it.r[size], 0)
+    const gap = (span - used) / (items.length - 1)
+    let cursor = first.r[key]
+    const targets = items.map((it) => {
+      const at = cursor
+      cursor += it.r[size] + gap
+      return { id: it.id, x: axis === 'h' ? at : it.r.x, y: axis === 'v' ? at : it.r.y }
+    })
+    moveTo(targets)
+  }
+
+  const toLayer = (to: LayerTo): void => {
+    const ids = picked.map((n) => n!.id)
+    if (!ids.length) return
+    // 往 front 挪要倒序：逐个「挪到末尾」时正序会把多选之间的相对顺序翻过来。
+    const ordered = to === 'front' ? [...ids].reverse() : ids
+    useBoardStore.getState().applyOps(
+      ordered.map((nodeId) => ({ op: 'reorder_node' as const, nodeId, to })),
+    )
+  }
+
   return (
     <div className={`board-selbar${askOpen ? ' is-ask-open' : ''}`} data-board-selection={kind} role="toolbar" aria-label={t('bd.sel')}>
       <span className="board-selbar-label" data-board-selection-label={kind}>{label}</span>
@@ -252,6 +432,53 @@ function SelectionBar() {
           </div>
         </>
       ) : null}
+      {picked.length >= 2 ? (
+        <div className="board-selbar-group" role="group" aria-label={GROUP_LABEL.align[lang]}>
+          {ALIGNS.map((kind) => (
+            <button
+              key={kind}
+              type="button"
+              className="board-selbar-btn board-selbar-icon"
+              data-board-align={kind}
+              aria-label={ALIGN_LABEL[kind][lang]}
+              title={ALIGN_LABEL[kind][lang]}
+              onClick={() => alignTo(kind)}
+            >
+              <AlignIcon kind={kind} />
+            </button>
+          ))}
+          {(['h', 'v'] as const).map((axis) => (
+            <button
+              key={axis}
+              type="button"
+              className="board-selbar-btn board-selbar-icon"
+              data-board-distribute={axis}
+              aria-label={DISTRIBUTE_LABEL[axis][lang]}
+              title={DISTRIBUTE_LABEL[axis][lang]}
+              // 两个节点之间没有「中间那个」：按钮置灰比点了没反应诚实。
+              disabled={picked.length < 3}
+              onClick={() => distribute(axis)}
+            >
+              <DistributeIcon axis={axis} />
+            </button>
+          ))}
+        </div>
+      ) : null}
+      <div className="board-selbar-group" role="group" aria-label={GROUP_LABEL.layer[lang]}>
+        {(['front', 'back'] as const).map((to) => (
+          <button
+            key={to}
+            type="button"
+            className="board-selbar-btn board-selbar-icon"
+            data-board-layer={to}
+            aria-label={LAYER_LABEL[to][lang]}
+            title={LAYER_LABEL[to][lang]}
+            onClick={() => toLayer(to)}
+          >
+            <LayerIcon to={to} />
+          </button>
+        ))}
+      </div>
       <button
         type="button"
         className="board-selbar-btn"
@@ -392,6 +619,10 @@ export default function BoardPage() {
           >
             <SparkleIcon size={15} />
           </button>
+          <span className="wb-vsep" aria-hidden="true" />
+          {/* 导出（P1-8）：菜单挂在顶栏里，画布/选区一律不碰 —— 截图前的临时收起由
+              BoardExport 自己负责，这里只交出「产物选择器」这个局部状态。 */}
+          <BoardExport onBeforeCapture={() => setPickerOpen(false)} />
           <span className="wb-vsep" aria-hidden="true" />
           <button
             type="button"

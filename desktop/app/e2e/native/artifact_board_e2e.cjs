@@ -166,6 +166,54 @@ async function typeText(win, text) {
   }
 }
 
+/**
+ * 拖动，但**在松手前**跑一次 probe。
+ *
+ * 框选矩形/手势中的中间态只在鼠标按下期间存在，realDrag 一步到位就查不到；
+ * probe 里也可以按 Esc（测「框选途中取消」）。
+ */
+async function realDragProbe(win, from, to, probe, steps = 10, modifiers = []) {
+  const wc = win.webContents
+  const x1 = Math.round(from.x)
+  const y1 = Math.round(from.y)
+  const x2 = Math.round(to.x)
+  const y2 = Math.round(to.y)
+  wc.sendInputEvent({ type: 'mouseMove', x: x1, y: y1 })
+  await sleep(60)
+  wc.sendInputEvent({ type: 'mouseDown', x: x1, y: y1, button: 'left', clickCount: 1, modifiers })
+  for (let i = 1; i <= steps; i++) {
+    await sleep(18)
+    wc.sendInputEvent({
+      type: 'mouseMove',
+      x: Math.round(x1 + (x2 - x1) * i / steps),
+      y: Math.round(y1 + (y2 - y1) * i / steps),
+      button: 'left',
+      buttons: 1,
+      modifiers,
+    })
+  }
+  await sleep(80)
+  const seen = probe ? await probe() : null
+  wc.sendInputEvent({ type: 'mouseUp', x: x2, y: y2, button: 'left', clickCount: 1, modifiers })
+  return seen
+}
+
+/**
+ * 带 Shift 的拖动/点击。
+ *
+ * MouseInputEvent 的类型定义里没有 modifiers，但运行时和键盘事件走同一套修饰键状态，
+ * 所以两手都用上：先按住 Shift（Chromium 记住状态），事件里再显式带 modifiers。
+ */
+async function withShift(win, fn) {
+  const wc = win.webContents
+  wc.sendInputEvent({ type: 'keyDown', keyCode: 'Shift', modifiers: ['shift'] })
+  try {
+    return await fn()
+  } finally {
+    wc.sendInputEvent({ type: 'keyUp', keyCode: 'Shift' })
+  }
+}
+
 async function realCombo(win, keyCode, modifiers = []) {
   const wc = win.webContents
   wc.sendInputEvent({ type: 'keyDown', keyCode, modifiers })
@@ -179,6 +227,23 @@ async function rectOf(win, selector) {
     const r = el.getBoundingClientRect()
     if (!r.width || !r.height) return null
     return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }
+  `)
+}
+
+/**
+ * 节点当前的屏幕中心（CSS px）。
+ *
+ * 几何编辑（缩放/对齐/微移）和视口变化都会让节点换位置，缓存下来的坐标会落空；
+ * 而且 `boardState().box` 的 `x/y` 是左上角（那是 resize 手柄的位置），
+ * 点/双击要用 `cx/cy`。所以凡是「点节点」的地方都现取一次。
+ */
+async function nodeCenter(win, id) {
+  return await hostDom(win)(`
+    const el = document.querySelector('[data-board-node-id="' + ${JSON.stringify(id)} + '"], .wb-el[data-el-id="' + ${JSON.stringify(id)} + '"]')
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    if (!r.width || !r.height) return null
+    return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) }
   `)
 }
 
@@ -270,6 +335,10 @@ function boardState(win) {
       selected: el.classList.contains('is-selected'),
       text: (el.textContent || '').trim().slice(0, 200),
       left: el.style.left, top: el.style.top,
+      // 世界坐标尺寸（style 上的 px）：缩放断言用它，别用 getBoundingClientRect
+      // ——后者跟着视口 k 变，k≠1 时对不上 board.json。
+      w: parseFloat(el.style.width) || 0,
+      h: parseFloat(el.style.height) || 0,
       box: box(el),
     }))
     const artifact = nodes.find((n) => n.artifactId)
@@ -398,10 +467,233 @@ async function main(win) {
   `), { label: 'Board 卡片标题已提交', timeout: 5000 })
   check('Board 普通元素可就地编辑并提交', /Board 卡片 EDIT/.test(edited), edited)
 
+  console.log('\n[1.8/6] P0-1 几何编辑：手柄缩放 / 框选 / 方向键 / 对齐 / 层级')
+  const selectedIds = async () => (await boardState(win)).nodes.filter((n) => n.selected).map((n) => n.id)
+  const domOrder = () => hostDom(win)(`
+    return [...document.querySelectorAll('[data-board-node-id], .wb-el[data-el-id]')]
+      .map((el) => el.getAttribute('data-board-node-id') || el.getAttribute('data-el-id'))
+  `)
+  const nodeById = async (id) => (await boardState(win)).nodes.find((n) => n.id === id)
+
+  // ① 8 个手柄（ArtifactNode）
+  const artBox = await rectOf(win, '[data-board-node-id="n-page"]')
+  await realClick(win, artBox.x, artBox.y)
+  const handles = await waitFor(() => hostDom(win)(`
+    const hs = [...document.querySelectorAll('[data-board-resize]')]
+    if (hs.length !== 8) return null
+    return {
+      values: hs.map((h) => h.getAttribute('data-board-resize')).sort().join(','),
+      labelled: hs.every((h) => !!(h.getAttribute('aria-label') || '') && !!(h.getAttribute('title') || '')),
+      size: Math.round(hs[0].getBoundingClientRect().width),
+    }
+  `), { label: 'ArtifactNode 的 8 个缩放手柄', timeout: 15000 })
+  check('选中 ArtifactNode 出现 8 个手柄（nw,n,ne,e,se,s,sw,w）', handles.values === 'e,n,ne,nw,s,se,sw,w', handles.values)
+  check('缩放手柄有 aria-label 与 title', handles.labelled === true)
+  check('手柄屏幕尺寸约 8px', handles.size >= 6 && handles.size <= 10, `${handles.size}px`)
+
+  // ② 最小尺寸：产物卡片 ≥ 240×160
+  const artBefore = await nodeById('n-page')
+  const artSe = await rectOf(win, '[data-board-resize="se"]')
+  const artBoxNow = artBefore.box
+  await realDrag(win, { x: artSe.x, y: artSe.y }, { x: artBoxNow.x + 14, y: artBoxNow.y + 14 }, 10)
+  const artMin = await waitFor(async () => {
+    const n = await nodeById('n-page')
+    return n && n.w < artBefore.w ? n : null
+  }, { label: '产物卡片缩到最小', timeout: 10000 })
+  check('ArtifactNode 缩不到 240×160 以下', artMin.w >= 240 && artMin.h >= 160, `${artMin.w}×${artMin.h}`)
+  await realCombo(win, 'Z', ['meta'])
+  const artRestored = await waitFor(async () => {
+    const n = await nodeById('n-page')
+    return n && Math.round(n.w) === Math.round(artBefore.w) ? n : null
+  }, { label: '一次 undo 复原产物卡片尺寸', timeout: 8000 })
+  check('一次手势 = 一条历史（一次 undo 复原尺寸）',
+    Math.round(artRestored.w) === Math.round(artBefore.w) && Math.round(artRestored.h) === Math.round(artBefore.h),
+    `${artRestored.w}×${artRestored.h}`)
+
+  // ③ 8 个手柄（BoardElement）+ 放大 + 最小尺寸 120×80
+  const cardClick = await rectOf(win, '.wb-el[data-el-id="c1"]')
+  await realClick(win, cardClick.x, cardClick.y)
+  const elHandles = await hostDom(win)(`return document.querySelectorAll('[data-board-resize]').length`)
+  check('选中 BoardElement 也有 8 个手柄', elHandles === 8, String(elHandles))
+  const cardBefore = await nodeById('c1')
+  const elSe = await rectOf(win, '[data-board-resize="se"]')
+  await realDrag(win, { x: elSe.x, y: elSe.y }, { x: elSe.x + 96, y: elSe.y + 64 }, 10)
+  const cardBig = await waitFor(async () => {
+    const n = await nodeById('c1')
+    return n && n.w > cardBefore.w + 8 ? n : null
+  }, { label: 'SE 手柄放大 BoardElement', timeout: 10000 })
+  check('SE 手柄放大 BoardElement（宽高都变大）',
+    cardBig.w > cardBefore.w && cardBig.h > cardBefore.h, `${cardBefore.w}×${cardBefore.h} → ${cardBig.w}×${cardBig.h}`)
+  const elSe2 = await rectOf(win, '[data-board-resize="se"]')
+  const cardBigBox = (await nodeById('c1')).box
+  await realDrag(win, { x: elSe2.x, y: elSe2.y }, { x: cardBigBox.x + 12, y: cardBigBox.y + 12 }, 10)
+  const cardMin = await waitFor(async () => {
+    const n = await nodeById('c1')
+    return n && n.w < cardBig.w ? n : null
+  }, { label: 'BoardElement 缩到最小', timeout: 10000 })
+  check('普通元素缩不到 120×80 以下', cardMin.w >= 120 && cardMin.h >= 80, `${cardMin.w}×${cardMin.h}`)
+  // 两段缩放 = 两条历史：撤两次回到初始尺寸
+  await realCombo(win, 'Z', ['meta'])
+  await realCombo(win, 'Z', ['meta'])
+  await waitFor(async () => {
+    const n = await nodeById('c1')
+    return n && Math.round(n.w) === Math.round(cardBefore.w) ? n : null
+  }, { label: '两次 undo 回到初始尺寸', timeout: 8000 })
+  check('缩放只进历史一条/次（两次 undo 复原）', true)
+
+  // ④ 层级：重排 board.nodes 顺序（DOM 顺序就是层级）
+  check('初始层级 c1 在 n-page 之后', JSON.stringify(await domOrder()) === JSON.stringify(['n-page', 'c1']),
+    JSON.stringify(await domOrder()))
+  await clickEl(win, '[data-board-layer="back"]', '层级：置底')
+  await waitFor(async () => (await domOrder())[0] === 'c1', { label: '置底后排到最前', timeout: 8000 })
+  check('置底把节点排到 nodes 最前', (await domOrder())[0] === 'c1', JSON.stringify(await domOrder()))
+  await clickEl(win, '[data-board-layer="front"]', '层级：置顶')
+  await waitFor(async () => (await domOrder()).slice(-1)[0] === 'c1', { label: '置顶后排到最后', timeout: 8000 })
+  check('置顶把节点排到 nodes 最后', (await domOrder()).slice(-1)[0] === 'c1', JSON.stringify(await domOrder()))
+
+  // ⑤ 框选：拖出 data-board-marquee，相交节点被选中；松手后的 click 不清空
+  await realCombo(win, 'Escape')
+  await waitFor(async () => (await selectedIds()).length === 0, { label: 'Esc 清空选区', timeout: 5000 })
+  const canvasRect = await hostDom(win)(`
+    const r = document.querySelector('[data-board-canvas]').getBoundingClientRect()
+    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+  `)
+  const boxes = (await boardState(win)).nodes.map((n) => n.box)
+  const mStart = {
+    x: Math.max(canvasRect.left + 4, Math.min(...boxes.map((b) => b.x)) - 16),
+    y: Math.max(canvasRect.top + 4, Math.min(...boxes.map((b) => b.y)) - 16),
+  }
+  const mEnd = {
+    x: Math.min(canvasRect.right - 4, Math.max(...boxes.map((b) => b.x + b.w)) + 16),
+    y: Math.min(canvasRect.bottom - 4, Math.max(...boxes.map((b) => b.y + b.h)) + 16),
+  }
+  const marqueeSeen = await realDragProbe(win, mStart, mEnd, () => hostDom(win)(`
+    const m = document.querySelector('[data-board-marquee]')
+    if (!m) return null
+    const r = m.getBoundingClientRect()
+    return { w: Math.round(r.width), h: Math.round(r.height) }
+  `))
+  check('拖拽空白出现 data-board-marquee 矩形', !!marqueeSeen && marqueeSeen.w > 20 && marqueeSeen.h > 20,
+    JSON.stringify(marqueeSeen))
+  const marqueed = await waitFor(async () => {
+    const ids = await selectedIds()
+    return ids.length === 2 ? ids : null
+  }, { label: '框选选中相交节点', timeout: 8000 })
+  check('框选选中相交的 2 个节点', marqueed.length === 2, JSON.stringify(marqueed))
+  await sleep(150)
+  check('框选结束后的 click 不清空选区', (await selectedIds()).length === 2,
+    JSON.stringify(await selectedIds()))
+
+  // ⑥ Shift 追加：先单选产物，再 Shift 框住卡片 → 两个都选中
+  // 点节点**中心**（cx/cy）：box 的 x/y 是左上角，那里正好是选中包围盒的 resize 手柄，
+  // pointerdown 会被手柄吃掉、选区不变。坐标每次现取，别用几何编辑之前的缓存。
+  const artAt = await waitFor(() => nodeCenter(win, 'n-page'), { label: '产物节点中心', timeout: 15000 })
+  await realClick(win, artAt.cx, artAt.cy)
+  check('单击产物节点只选中它', JSON.stringify(await selectedIds()) === JSON.stringify(['n-page']),
+    JSON.stringify(await selectedIds()))
+  const cardBox2 = (await nodeById('c1')).box
+  await withShift(win, () => realDragProbe(
+    win,
+    { x: Math.max(canvasRect.left + 4, cardBox2.x - 12), y: Math.max(canvasRect.top + 4, cardBox2.y - 12) },
+    { x: Math.min(canvasRect.right - 4, cardBox2.x + cardBox2.w + 12), y: Math.min(canvasRect.bottom - 4, cardBox2.y + cardBox2.h + 12) },
+    null,
+    10,
+    ['shift'],
+  ))
+  const appended = await waitFor(async () => {
+    const ids = await selectedIds()
+    return ids.length === 2 ? ids : null
+  }, { label: 'Shift 框选追加', timeout: 8000 })
+  check('Shift 框选追加到已有选区', appended.length === 2, JSON.stringify(appended))
+
+  // ⑦ 框选途中 Esc = 取消这次框选，选区不变
+  const escSeen = await realDragProbe(
+    win,
+    { x: Math.max(canvasRect.left + 4, mStart.x), y: mStart.y },
+    { x: mStart.x + 120, y: mStart.y + 90 },
+    async () => {
+      await realCombo(win, 'Escape')
+      await sleep(80)
+      return await hostDom(win)(`return !document.querySelector('[data-board-marquee]')`)
+    },
+  )
+  check('框选途中 Esc 取消矩形', escSeen === true)
+  check('框选取消后选区不变', (await selectedIds()).length === 2, JSON.stringify(await selectedIds()))
+
+  // ⑧ 方向键微移：1px / Shift 10px（连按合并成一条历史）
+  const cardSolo = await rectOf(win, '.wb-el[data-el-id="c1"]')
+  await realClick(win, cardSolo.x, cardSolo.y)
+  const x0 = parseFloat((await nodeById('c1')).left)
+  await realCombo(win, 'Right')
+  const x1 = await waitFor(async () => {
+    const n = await nodeById('c1')
+    const v = parseFloat(n.left)
+    return v !== x0 ? v : null
+  }, { label: '方向键微移 1px', timeout: 5000 })
+  check('方向键微移 1px', Math.abs(x1 - x0 - 1) < 0.01, `${x0} → ${x1}`)
+  await realCombo(win, 'Right', ['shift'])
+  const x2 = await waitFor(async () => {
+    const v = parseFloat((await nodeById('c1')).left)
+    return Math.abs(v - x1 - 10) < 0.01 ? v : null
+  }, { label: 'Shift+方向键微移 10px', timeout: 5000 })
+  check('Shift+方向键微移 10px', Math.abs(x2 - x1 - 10) < 0.01, `${x1} → ${x2}`)
+  await realCombo(win, 'Z', ['meta'])
+  await waitFor(async () => Math.abs(parseFloat((await nodeById('c1')).left) - x0) < 0.01,
+    { label: '一次 undo 撤销整段微移', timeout: 5000 })
+  check('连按微移合并成一条历史（一次 undo 回到原位）', true)
+
+  // ⑨ Cmd+A 全选 → 对齐 → 分布按钮在 2 个节点时置灰
+  await realCombo(win, 'A', ['meta'])
+  const allSel = await waitFor(async () => {
+    const ids = await selectedIds()
+    return ids.length === 2 ? ids : null
+  }, { label: 'Cmd+A 全选', timeout: 5000 })
+  check('Cmd/Ctrl+A 全选', allSel.length === 2)
+  const alignBtns = await hostDom(win)(`
+    const vals = [...document.querySelectorAll('[data-board-align]')].map((b) => b.getAttribute('data-board-align')).sort()
+    const dist = [...document.querySelectorAll('[data-board-distribute]')].map((b) => ({ axis: b.getAttribute('data-board-distribute'), disabled: b.disabled }))
+    return { vals: vals.join(','), dist }
+  `)
+  check('多选出现 6 个对齐按钮', alignBtns.vals === 'bottom,center,left,middle,right,top', alignBtns.vals)
+  check('多选出现水平/垂直分布按钮（2 个节点时置灰）',
+    alignBtns.dist.length === 2 && alignBtns.dist.every((d) => d.disabled === true), JSON.stringify(alignBtns.dist))
+  await clickEl(win, '[data-board-align="left"]', '左对齐')
+  const aligned = await waitFor(async () => {
+    const st = await boardState(win)
+    const ls = st.nodes.map((n) => Math.round(parseFloat(n.left)))
+    return new Set(ls).size === 1 ? ls : null
+  }, { label: '左对齐后左边缘一致', timeout: 8000 })
+  check('左对齐把 2 个节点的左边缘对齐', new Set(aligned).size === 1, JSON.stringify(aligned))
+  await realCombo(win, 'Z', ['meta'])
+  await waitFor(async () => {
+    const st = await boardState(win)
+    return new Set(st.nodes.map((n) => Math.round(parseFloat(n.left)))).size === 2
+  }, { label: '一次 undo 撤销对齐', timeout: 5000 })
+  check('对齐进历史一条（一次 undo 复原）', true)
+
+  // ⑩ 手柄尺寸不随视口缩放（--wb-k 反缩放）；最后把视口还原成 100%
+  const artAt2 = await waitFor(() => nodeCenter(win, 'n-page'), { label: '产物节点中心', timeout: 15000 })
+  await realClick(win, artAt2.cx, artAt2.cy)
+  await clickEl(win, '.board-zoom', '缩放菜单')
+  await clickMatch(win, '.wb-zoom-item', /^50%$/, '缩放 50%')
+  await sleep(150)
+  const zoomedSize = await hostDom(win)(`
+    const hs = [...document.querySelectorAll('[data-board-resize]')]
+    return hs.length ? Math.round(hs[0].getBoundingClientRect().width) : 0
+  `)
+  check('50% 缩放下手柄仍是约 8px', zoomedSize >= 6 && zoomedSize <= 10, `${zoomedSize}px`)
+  await clickEl(win, '.board-zoom', '缩放菜单')
+  await clickMatch(win, '.wb-zoom-item', /^100%$/, '缩放 100%')
+  await realCombo(win, 'Escape')
+  // 视口/节点位置在几何编辑段里变过：第 1 步抓的 box 已经过期，后面要用的地方
+  // 各自重新取一次（别在这里改写 first.artifact.box —— 那个形状没有 cx/cy）。
+  await shot(win, 'board-geometry')
+
   console.log('\n[2/6] 真鼠标双击 ArtifactNode → FocusView')
-  const node = first.artifact
-  if (!node?.box) throw new Error('ArtifactNode 没有可点击 box')
-  await realDoubleClick(win, node.box.cx, node.box.cy)
+  // 坐标**现取**：几何编辑段（缩放/对齐/微移/改视口）动过位置，第 1 步抓的 box 已经过期，
+  // 而且 box 的 x/y 是左上角（resize 手柄所在），双击必须用 cx/cy。
+  const nodeAt = await waitFor(() => nodeCenter(win, 'n-page'), { label: 'ArtifactNode 最新位置', timeout: 15000 })
+  await realDoubleClick(win, nodeAt.cx, nodeAt.cy)
   await waitFor(() => hostDom(win)(`return !document.querySelector('[data-board="1"]') && !!document.querySelector('.rtab.on')`), {
     label: 'FocusView（Artifact 标签）',
     timeout: 30000,

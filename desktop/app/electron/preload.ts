@@ -183,6 +183,38 @@ export interface ArtifactBoardSaveReplyWire {
   code?: string
 }
 
+/**
+ * Board 导出（P1-8）。与 `artifact:export`（产物版本导出，走 bridge）**不是**一条通道：
+ * 这里导出的是**当前画布**（含未发布的本地编辑），落盘由主进程直接做，不经过版本库。
+ *
+ * 请求里的路径字段一个都没有 —— 保存位置只能由主进程决定（showSaveDialog / HAI_E2E 固定
+ * 目录），否则这条 IPC 就成了「往任意路径写文件」的原语。
+ */
+export interface BoardExportRequestWire {
+  workspace: string
+  id: string
+  version?: number
+  title?: string
+  /** 白名单（主进程再校验一次）：json / png / pdf。 */
+  format: string
+  /** format=json：boardToWire 的线上形状。 */
+  board?: Record<string, unknown>
+  /** format=pdf：自包含 HTML。 */
+  html?: string
+  /** format=png：`.board-canvas` 的视口内 CSS px 矩形。 */
+  rect?: { x: number; y: number; width: number; height: number }
+}
+
+export interface BoardExportReplyWire {
+  ok: boolean
+  path?: string
+  bytes?: number
+  /** 用户取消了「另存为」：不是失败。 */
+  canceled?: boolean
+  error?: string
+  code?: string
+}
+
 // 设计能力（§3.3 / artifacts/design.go 的 DesignInfo）：形状与 src/transport/types.ts 的
 // ArtifactDesignInfo 一致 —— preload 只做透传与形状声明，不做判定（判定的唯一实现在 Go）。
 export interface ArtifactBoardInfoWire {
@@ -566,6 +598,10 @@ const api = {
   // `<ws>/.artifacts/exports/`。返回绝对路径，前端据此在访达里定位。
   artifactExport: (req: { workspace: string; id: string; version?: number; format: string }) =>
     ipcRenderer.invoke('artifact:export', req) as Promise<ArtifactExportReplyWire>,
+    // Board 导出（P1-8）：与产物导出走不同的 IPC —— 它导的是**画布当前状态**，
+    // 不读版本库、不发布版本（见 main.ts 的 `board:export`）。
+    boardExport: (req: BoardExportRequestWire) =>
+      ipcRenderer.invoke('board:export', req) as Promise<BoardExportReplyWire>,
   // 封面取用（§14.15.4）：workspace 必填（产物命令一律绑定工作区）；没有封面时主进程
   // 会用离屏截图**懒生成**一张再回 dataUrl。force=true 跳过读盘直接重拍。
   artifactCover: (req: { workspace: string; id: string; version?: number; force?: boolean }) =>
@@ -702,6 +738,8 @@ export interface HostApi {
   artifactDesignApply: (req: { workspace: string; id: string; base_version: number; ops: ArtifactDesignOpWire[]; session_id?: string }) => Promise<ArtifactDesignApplyReplyWire>
   artifactSelectionSet: (req: { session_id: string; workspace?: string; refs: Record<string, unknown>[]; replace?: boolean }) => Promise<ArtifactWriteReplyWire>
   artifactExport: (req: { workspace: string; id: string; version?: number; format: string }) => Promise<ArtifactExportReplyWire>
+  /** Board 导出（P1-8）：json / png / pdf；路径由主进程决定。 */
+  boardExport: (req: BoardExportRequestWire) => Promise<BoardExportReplyWire>
   artifactCover: (req: { workspace: string; id: string; version?: number; force?: boolean }) => Promise<ArtifactCoverReplyWire>
   artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReplyWire>
   artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReplyWire>

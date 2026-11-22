@@ -739,6 +739,47 @@ export interface ArtifactBoardSaveReply {
 }
 
 /**
+ * Board 导出（P1-8）：三种格式共用一条 IPC，语义各不相同（见 electron/main.ts 的
+ * `board:export`）。
+ *
+ *   json —— 渲染层已经过 `boardToWire` 的**线上形状**，主进程原样写盘；
+ *   png  —— `.board-canvas` 的截图（rect 是视口内 CSS px，主进程换算成 DIP）；
+ *   pdf  —— 渲染层生成的自包含 HTML，主进程离屏窗口 loadURL(data:text/html) + printToPDF。
+ *
+ * 三者共同点：**只读导出** —— 不发布新版本、不写 board.json。版本号只用于文件名/页脚。
+ */
+export type BoardExportFormat = 'json' | 'png' | 'pdf'
+
+/** Board 导出请求。渲染层**不能**指定保存路径：路径由主进程拼（见 §IPC 的路径闸）。 */
+export interface BoardExportRequest {
+  workspace: string
+  /** 产物 id（`art_…`）：文件名与 E2E 落盘路径用它，不是文件路径。 */
+  id: string
+  /** 当前版本（文件名 + PDF 页脚）。0/缺省 = 还没落地过。 */
+  version?: number
+  /** 文档标题（「另存为」的默认文件名 / PDF 抬头）。 */
+  title?: string
+  format: BoardExportFormat
+  /** format=json：`boardToWire` 的线上形状（主进程原样写盘，不做二次转换）。 */
+  board?: Record<string, unknown>
+  /** format=pdf：自包含 HTML（节点绝对定位、封面内联、连线用 SVG）。 */
+  html?: string
+  /** format=png：`.board-canvas` 的视口内矩形（CSS px）。 */
+  rect?: { x: number; y: number; width: number; height: number }
+}
+
+export interface BoardExportReply {
+  ok: boolean
+  /** 绝对路径（成功时必有）：toast 显示它，E2E 直接断言它。 */
+  path?: string
+  bytes?: number
+  /** 用户关掉「另存为」：不是失败，前端不弹错误 toast。 */
+  canceled?: boolean
+  error?: string
+  code?: string
+}
+
+/**
  * 一块设计画板（D3-A Slice 1）。entry 是**工作区相对**路径（如
  * `artifacts/landing/boards/home.html`），不是产物内相对路径；前端拼预览 URL 时
  * 交给 artifactPreview 的 entry 参数（bridge 两种写法都认）。
@@ -1046,6 +1087,13 @@ export interface Transport {
   artifactBoardGet(req: { workspace: string; id: string; version?: number }): Promise<ArtifactBoardGetReply>
   /** 写 board.json + 发布新版本；baseVersion 是 CAS 基准（0/缺省 = 不校验）。 */
   artifactBoardSave(req: { workspace: string; id: string; baseVersion?: number; board: Record<string, unknown> }): Promise<ArtifactBoardSaveReply>
+  /**
+   * 导出当前 Board（json / png / pdf）。**只读**：不发布版本、不改 board.json。
+   *
+   * 保存路径由主进程决定（showSaveDialog；HAI_E2E=1 时固定写 `<ws>/exports/`），
+   * 渲染层只能给 workspace/id/version 与内容 —— 给不了路径。
+   */
+  boardExport(req: BoardExportRequest): Promise<BoardExportReply>
   /**
    * 在产物预览视图里跑一段表达式（Design Mode 的读样式/量尺寸，§17.9）。
    *

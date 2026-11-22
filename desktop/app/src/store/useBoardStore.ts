@@ -25,6 +25,7 @@ import {
   type BoardDoc,
   type ArtifactNode,
   type BoardElement,
+  type BoardFrame,
   type BoardNode,
   type BoardViewport,
 } from '../lib/board'
@@ -127,6 +128,13 @@ export interface BoardState {
 
   /** 拖动热路径：不记历史、不落盘（pointerup 时由 endGesture 合并成一条）。 */
   moveNode: (id: string, x: number, y: number) => void
+  /**
+   * 缩放热路径：与 moveNode 同一条纪律（不记历史、不落盘），只是整块 rect 一起改。
+   * 尺寸合法性由调用方保证（手柄按节点类型夹最小值），这里只挡 NaN / 非正尺寸。
+   */
+  setNodeFrame: (id: string, frame: BoardFrame) => void
+  /** 方向键微移：同一次连按（600ms 内）合并成一条历史，松手不再额外落一条。 */
+  nudge: (dx: number, dy: number) => void
   beginGesture: () => void
   endGesture: () => void
   select: (id: string | null, additive?: boolean) => void
@@ -173,6 +181,9 @@ let docToken = ''
 let saveTimer: ReturnType<typeof setTimeout> | undefined
 let saveQueued = false
 let gestureBase: BoardDoc | null = null
+/** 方向键微移的合并窗口：连按（长按重复）合并成一条历史，与白板同一条手感。 */
+let lastNudgeAt = 0
+const NUDGE_MERGE_MS = 600
 
 /** 在途/失败的封面请求：同一个 (id,version) 不重复打 IPC，失败也不无限重试。 */
 const coverInflight = new Set<string>()
@@ -645,6 +656,50 @@ export const useBoardStore = create<BoardState>((set, get) => {
       if (node.x === x && node.y === y) return
       const next: BoardNode = { ...node, x, y }
       set({ board: { ...s.board, nodes: s.board.nodes.map((n) => (n.id === id ? next : n)) } })
+    },
+
+    setNodeFrame: (id, frame) => {
+      const s = get()
+      const node = s.board.nodes.find((n) => n.id === id)
+      if (!node) return
+      const { x, y, w, h } = frame
+      if (![x, y, w, h].every((v) => Number.isFinite(v)) || w <= 0 || h <= 0) return
+      let next: BoardNode
+      if (isArtifactNode(node)) {
+        const f = node.frame
+        if (f.x === x && f.y === y && f.w === w && f.h === h) return
+        next = { ...node, frame: { x, y, w, h } }
+      } else {
+        if (node.x === x && node.y === y && node.w === w && node.h === h) return
+        next = { ...node, x, y, w, h }
+      }
+      set({ board: { ...s.board, nodes: s.board.nodes.map((n) => (n.id === id ? next : n)) } })
+    },
+
+    nudge: (dx, dy) => {
+      const s = get()
+      if (!s.selection.length || (dx === 0 && dy === 0)) return
+      const ids = new Set(s.selection)
+      let moved = false
+      const nodes = s.board.nodes.map((n): BoardNode => {
+        if (!ids.has(n.id)) return n
+        moved = true
+        return isArtifactNode(n)
+          ? { ...n, frame: { ...n.frame, x: n.frame.x + dx, y: n.frame.y + dy } }
+          : { ...n, x: n.x + dx, y: n.y + dy }
+      })
+      if (!moved) return
+      const board = { ...s.board, nodes }
+      const now = Date.now()
+      const merge = now - lastNudgeAt < NUDGE_MERGE_MS
+      lastNudgeAt = now
+      // 合并：连按只留**第一下之前**那份快照（一次 undo 回到连按前，而不是一格一格退）。
+      if (merge) {
+        set({ board, dirty: true, note: '' })
+        scheduleSave(true)
+        return
+      }
+      commitBoard(board)
     },
 
     beginGesture: () => {

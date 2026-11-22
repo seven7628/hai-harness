@@ -1697,6 +1697,185 @@ function captureRectOf(v: unknown): { x: number; y: number; width: number; heigh
   return { x, y, width, height }
 }
 
+// —— Board 导出（P1-8：json / png / pdf）——
+//
+// 三条格式共用一条 IPC，但落盘路径完全不同：
+//   json —— 渲染层已经过 boardToWire，主进程只写字节（不发布版本、不动 board.json）；
+//   png  —— 主窗口 capturePage(rect)：rect 由渲染层按 `.board-canvas` 的
+//           getBoundingClientRect 给（视口内 CSS px），这里按 zoom 换成 DIP；
+//   pdf  —— 离屏窗口 loadURL(data:text/html) + printToPDF（自包含 HTML 由渲染层生成）。
+//
+// 三道闸，缺一不可：
+//   ① 来源：只认主窗口主 frame（isTrustedIpcSender）；
+//   ② 格式：白名单（format 决定扩展名与分支，别的值直接拒）；
+//   ③ **路径由主进程拼**：渲染层的请求里没有任何路径字段 —— 否则这条 IPC 就成了
+//      「往磁盘任意位置写文件」的原语。
+const BOARD_EXPORT_FORMATS = ['json', 'png', 'pdf'] as const
+type BoardExportFormat = (typeof BOARD_EXPORT_FORMATS)[number]
+
+function isBoardExportFormat(v: unknown): v is BoardExportFormat {
+  return typeof v === 'string' && (BOARD_EXPORT_FORMATS as readonly string[]).includes(v)
+}
+
+/** 文件名里的标题：抹掉路径分隔符与控制字符 —— 标题不该把保存位置带到别的目录。 */
+function boardExportSafeName(raw: string): string {
+  let cleaned = ''
+  for (const ch of raw) {
+    const code = ch.codePointAt(0) ?? 0
+    // 控制字符（含 \n \t）与路径分隔符/Windows 保留字符都换成空格：这些字符在
+    // showSaveDialog 的 defaultPath 里会改变目录或让文件名非法。
+    cleaned += code < 0x20 || code === 0x7f || '/\\:*?"<>|'.includes(ch) ? ' ' : ch
+  }
+  return cleaned.replace(/\s+/g, ' ').trim().slice(0, 60) || 'board'
+}
+
+/**
+ * 导出落盘路径。**只有主进程能决定**（渲染层请求里没有路径字段）。
+ *
+ * HAI_E2E=1 → `<ws>/exports/board-<id>-v<N>.<ext>`：固定、可断言。系统「另存为」在无头
+ * 环境里点不动，也测不出「文件真的写出来了吗」，所以 e2e 走这条固定路径。
+ * 其它 → showSaveDialog，默认文件名带**标题 + 版本**（用户改不改都行）。
+ */
+async function boardExportTargetPath(req: {
+  workspace: string
+  id: string
+  version: number
+  title: string
+  format: BoardExportFormat
+}): Promise<{ ok: true; path: string } | { ok: false; canceled?: boolean; error?: string }> {
+  if (process.env.HAI_E2E === '1') {
+    const dir = path.join(req.workspace, 'exports')
+    try {
+      await fs.promises.mkdir(dir, { recursive: true })
+    } catch (err) {
+      return { ok: false, error: `创建导出目录失败：${err instanceof Error ? err.message : String(err)}` }
+    }
+    return { ok: true, path: path.join(dir, `board-${req.id}-v${req.version}.${req.format}`) }
+  }
+  const ext = req.format
+  const opts: Electron.SaveDialogOptions = {
+    title: '导出 Board',
+    defaultPath: path.join(app.getPath('downloads'), `${boardExportSafeName(req.title)}-v${req.version}.${ext}`),
+    filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
+  }
+  const r = mainWindow ? await dialog.showSaveDialog(mainWindow, opts) : await dialog.showSaveDialog(opts)
+  if (r.canceled || !r.filePath) return { ok: false, canceled: true }
+  // 用户可能把扩展名删掉了：补回来，但不覆盖他自己写的其它扩展名。
+  return { ok: true, path: path.extname(r.filePath) ? r.filePath : `${r.filePath}.${ext}` }
+}
+
+/**
+ * 渲染层的 `.board-canvas` 矩形（视口内 **CSS px**）→ capturePage 要的 **DIP**。
+ *
+ * 页面缩放（webContents.setZoomFactor）下 1 CSS px = zoom DIP：不换算的话，缩放过页面的
+ * 截图会错位/少一块。最后夹到视口内 —— capturePage 对越界矩形不报错，只会给一张残缺图。
+ */
+function boardExportDipRect(
+  css: { x: number; y: number; width: number; height: number },
+  zoom: number,
+  view: { width: number; height: number },
+): { x: number; y: number; width: number; height: number } | undefined {
+  const z = Number.isFinite(zoom) && zoom > 0 ? zoom : 1
+  const x = Math.max(0, Math.round(css.x * z))
+  const y = Math.max(0, Math.round(css.y * z))
+  const width = Math.min(Math.round(css.width * z), Math.max(0, Math.round(view.width) - x))
+  const height = Math.min(Math.round(css.height * z), Math.max(0, Math.round(view.height) - y))
+  if (width <= 0 || height <= 0) return undefined
+  return { x, y, width, height }
+}
+
+// Chromium 的 URL 上限是 2MB：base64 后再留点余量。超过就走临时文件（大板 + 多张封面）。
+const PDF_DATA_URL_MAX = 1_500_000
+// 打印前等一拍：字体加载/封面图片解码都在 did-finish-load 之后，抢跑会印出空白卡片。
+const PDF_SETTLE_MS = 250
+const PDF_LOAD_TIMEOUT_MS = 15_000
+
+/**
+ * 一个隐藏窗口把 url 打印成 PDF。加载失败 / 打印失败都**抛** —— 是否兜底重试由调用方决定
+ * （打印是幂等的，重试一次没有副作用）。
+ *
+ * preferCSSPageSize：页面尺寸由 HTML 自己的 `@page { size: Wpx Hpx }` 决定 —— 板有多大
+ * 纸就多大，不会被缩到 Letter 上留一圈白边（或裁掉右半块）。
+ */
+async function printHtmlToPdf(url: string): Promise<Buffer> {
+  let win: BrowserWindow | null = null
+  try {
+    win = new BrowserWindow({
+      show: false,
+      width: 1240,
+      height: 900,
+      // paintWhenInitiallyHidden 默认 true：隐藏窗口也会排版/解码图片，否则打印出空卡片。
+      paintWhenInitiallyHidden: true,
+      webPreferences: {
+        sandbox: true,
+        nodeIntegration: false,
+        contextIsolation: true,
+        backgroundThrottling: false,
+        webSecurity: true,
+        images: true,
+        allowRunningInsecureContent: false,
+      },
+    })
+    // 这份 HTML 只该加载它自己：window.open / 导航一律拦掉（没有外链，这是兜底）。
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    win.webContents.on('will-navigate', (ev, to) => {
+      if (to !== url) ev.preventDefault()
+    })
+    const loaded = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('导出页面加载超时')), PDF_LOAD_TIMEOUT_MS)
+      win!.webContents.once('did-finish-load', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+      win!.webContents.once('did-fail-load', (_e, code, desc) => {
+        clearTimeout(timer)
+        reject(new Error(`导出页面加载失败（${code} ${desc}）`))
+      })
+    })
+    void win.loadURL(url)
+    await loaded
+    await new Promise((r) => setTimeout(r, PDF_SETTLE_MS))
+    return await win.webContents.printToPDF({
+      printBackground: true,
+      preferCSSPageSize: true,
+      margins: { marginType: 'none' },
+    })
+  } finally {
+    win?.destroy()
+  }
+}
+
+/**
+ * 自包含 HTML → PDF（P1-8）：隐藏窗口 loadURL(data:text/html) + printToPDF。
+ *
+ * 为什么优先 data: 而不是临时文件：这份 HTML 由渲染层一次生成，没有任何外部引用（封面
+ * 是 dataUrl），落临时文件只会在异常退出时留下垃圾。但 Chromium 的 URL 上限是 2MB，
+ * 而且不同版本对 `data:` 顶层导航的容忍度不完全一致 —— 所以「太长」或「data: 打不开」
+ * 都退回临时文件（打完就删），不让用户卡在一个空白 PDF 上。
+ */
+async function boardExportPdf(html: string): Promise<Buffer> {
+  const dataUrl = `data:text/html;base64,${Buffer.from(html, 'utf8').toString('base64')}`
+  if (dataUrl.length <= PDF_DATA_URL_MAX) {
+    try {
+      return await printHtmlToPdf(dataUrl)
+    } catch {
+      // 走到下面：临时文件兜底。第一次的错误不单独上报 —— 用户要的是 PDF，
+      // 兜底成功就不该看见红条。
+    }
+  }
+  const tmpFile = path.join(os.tmpdir(), `hai-board-export-${randomUUID()}.html`)
+  try {
+    await fs.promises.writeFile(tmpFile, html, 'utf8')
+    return await printHtmlToPdf(pathToFileURL(tmpFile).toString())
+  } finally {
+    try {
+      await fs.promises.unlink(tmpFile)
+    } catch {
+      /* 临时文件删不掉不影响导出结果 */
+    }
+  }
+}
+
 // 读/写类命令的超时：bridge 侧都是「查索引 / 改一条记录」，实测毫秒级；15s 只用于区分
 // 「慢」与「桥没了」（后者由 sendBridgeRequest 统一归并成错误）。
 const ARTIFACT_CMD_TIMEOUT_MS = 15_000
@@ -2663,6 +2842,93 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       ...(typeof d.versionId === 'string' && d.versionId ? { versionId: d.versionId } : {}),
       ...(typeof d.entry === 'string' && d.entry ? { entry: d.entry } : {}),
     }
+  })
+
+  // Board 导出（P1-8）：json / png / pdf。**只读** —— 不发布版本、不改 board.json
+  // （导出的 json 就是画布当前状态，含未发布的本地编辑；那正是用户想拿走的东西）。
+  //
+  // 路径只由主进程拼（见 boardExportTargetPath）：请求里没有路径字段，所以渲染层即使
+  // 被注入也写不到任意位置。失败一律结构化回包，不许「静默成功」。
+  ipcMain.handle('board:export', async (e, req: {
+    workspace?: string
+    id?: string
+    version?: number
+    title?: string
+    format?: string
+    board?: Record<string, unknown>
+    html?: string
+    rect?: { x?: number; y?: number; width?: number; height?: number }
+  } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    // ① 格式白名单
+    const format = req?.format
+    if (!isBoardExportFormat(format)) {
+      return { ok: false, error: `board_export: 不支持的格式（${String(format)}）`, code: 'BAD_REQUEST' }
+    }
+    // ② 身份：workspace 必须是绝对路径，id 必须是产物 id（两者都只用来**拼文件名**，
+    // 不参与读盘 —— 导出不碰版本库）。
+    const workspace = String(req?.workspace ?? '').trim()
+    if (!workspace || !path.isAbsolute(workspace)) {
+      return { ok: false, error: 'board_export: workspace 必须是绝对路径', code: 'BAD_REQUEST' }
+    }
+    const id = String(req?.id ?? '').trim()
+    if (!ARTIFACT_ID_RE.test(id)) {
+      return { ok: false, error: `board_export: 非法产物 id（${id}）`, code: 'BAD_REQUEST' }
+    }
+    const version = typeof req.version === 'number' && req.version > 0 ? Math.floor(req.version) : 0
+    const title = String(req?.title ?? '').trim()
+
+    // ③ 每种格式的必需载荷：缺了就拒，不许写一份空文件充数。
+    if (format === 'json' && (!req.board || typeof req.board !== 'object' || Array.isArray(req.board))) {
+      return { ok: false, error: 'board_export: json 缺少 board 文档', code: 'BAD_REQUEST' }
+    }
+    if (format === 'pdf' && (typeof req.html !== 'string' || !req.html.trim())) {
+      return { ok: false, error: 'board_export: pdf 缺少 html', code: 'BAD_REQUEST' }
+    }
+    const cssRect = format === 'png' ? captureRectOf(req.rect) : undefined
+    if (format === 'png' && !cssRect) {
+      return { ok: false, error: 'board_export: png 缺少有效截图矩形', code: 'BAD_REQUEST' }
+    }
+
+    const target = await boardExportTargetPath({ workspace, id, version: version || 1, title, format })
+    if (!target.ok) {
+      return target.canceled
+        ? { ok: false, canceled: true, error: '已取消' }
+        : { ok: false, error: target.error ?? 'board_export: 无法确定保存位置', code: 'BAD_REQUEST' }
+    }
+
+    let bytes: Buffer
+    try {
+      if (format === 'json') {
+        bytes = Buffer.from(`${JSON.stringify(req.board, null, 2)}\n`, 'utf8')
+      } else if (format === 'png') {
+        if (!mainWindow) return { ok: false, error: 'board_export: 主窗口不可用', code: 'NO_WINDOW' }
+        const view = mainWindow.getContentBounds()
+        const rect = boardExportDipRect(cssRect!, mainWindow.webContents.getZoomFactor(), view)
+        if (!rect) return { ok: false, error: 'board_export: 截图矩形超出窗口可视区', code: 'BAD_RECT' }
+        const img = await mainWindow.webContents.capturePage(rect)
+        // 空图必须报错：首帧未画 / 窗口被遮挡时 capturePage 回一张 0×0 的 NativeImage，
+        // 写成文件就是 0 字节的"成功"。
+        if (img.isEmpty()) return { ok: false, error: '截图失败（空图）：画布可能还没画出来', code: 'EMPTY_CAPTURE' }
+        bytes = img.toPNG()
+      } else {
+        bytes = await boardExportPdf(String(req.html))
+      }
+    } catch (err) {
+      return { ok: false, error: `board_export: ${err instanceof Error ? err.message : String(err)}`, code: 'EXPORT_FAILED' }
+    }
+    if (!bytes.length) return { ok: false, error: 'board_export: 导出内容为空', code: 'EMPTY_OUTPUT' }
+    // PDF 必须真的是 PDF：printToPDF 失败时回的是空/坏缓冲，别把坏文件交给用户。
+    if (format === 'pdf' && bytes.subarray(0, 5).toString('latin1') !== '%PDF-') {
+      return { ok: false, error: 'board_export: 生成的 PDF 无效', code: 'BAD_PDF' }
+    }
+    try {
+      await fs.promises.mkdir(path.dirname(target.path), { recursive: true })
+      await fs.promises.writeFile(target.path, bytes)
+    } catch (err) {
+      return { ok: false, error: `board_export: 写文件失败（${err instanceof Error ? err.message : String(err)}）`, code: 'WRITE_FAILED' }
+    }
+    return { ok: true, path: target.path, bytes: bytes.length }
   })
 
   // 取封面（读盘回 dataUrl；没有就**懒生成**一张）。超时放宽到 60s：旧产物首次进管理页

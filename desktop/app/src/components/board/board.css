@@ -295,9 +295,12 @@
   left: 50%;
   z-index: 6;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  max-width: min(92%, 680px);
+  row-gap: 4px;
+  /* 对齐/分布/层级多了 10 个图标按钮：允许换行，别把标签挤成省略号。 */
+  max-width: min(96%, 780px);
   padding: 4px 6px 4px 10px;
   transform: translateX(-50%);
   border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
@@ -519,3 +522,88 @@
 }
 /* FocusView 的 Ask 是占布局的 dock，不参与居中位移动画。 */
 .wb-ask.is-dock { animation: none; }
+/* —— 几何编辑（P0-1）——
+ *
+ * 缩放手柄是**画布级**覆盖层（不是节点内部 DOM）：多选缩的是整个选区包围盒，
+ * 节点视图保持只读。尺寸类样式一律 calc(px / var(--wb-k)) 反缩放 —— 世界层整体
+ * scale，手柄要在屏幕上恒为 8px，否则 40% 缩放下点不中、200% 下糊成一片。
+ */
+
+.board-canvas.is-selecting { cursor: crosshair; }
+
+.board-resize {
+  position: absolute;
+  /* 框体只是几何基准：只有 8 个手柄吃指针，节点本身仍可直接拖动。 */
+  pointer-events: none;
+}
+
+.board-resize-h {
+  position: absolute;
+  box-sizing: border-box;
+  width: calc(8px / var(--wb-k));
+  height: calc(8px / var(--wb-k));
+  padding: 0;
+  border: calc(1.5px / var(--wb-k)) solid var(--accent-border);
+  border-radius: calc(2px / var(--wb-k));
+  background: var(--paper-2);
+  pointer-events: auto;
+  touch-action: none;
+}
+
+/* 视觉 8px、命中区 16px：手小/触控板也不用瞄像素。 */
+.board-resize-h::after {
+  content: '';
+  position: absolute;
+  inset: calc(-4px / var(--wb-k));
+}
+
+.board-resize-h:hover { background: var(--accent-border); }
+.board-resize-h:focus-visible {
+  outline: calc(1.5px / var(--wb-k)) solid var(--accent-border);
+  outline-offset: calc(2px / var(--wb-k));
+}
+
+.board-resize-h.h-nw { left: 0; top: 0; transform: translate(-50%, -50%); cursor: nwse-resize; }
+.board-resize-h.h-n { left: 50%; top: 0; transform: translate(-50%, -50%); cursor: ns-resize; }
+.board-resize-h.h-ne { left: 100%; top: 0; transform: translate(-50%, -50%); cursor: nesw-resize; }
+.board-resize-h.h-e { left: 100%; top: 50%; transform: translate(-50%, -50%); cursor: ew-resize; }
+.board-resize-h.h-se { left: 100%; top: 100%; transform: translate(-50%, -50%); cursor: nwse-resize; }
+.board-resize-h.h-s { left: 50%; top: 100%; transform: translate(-50%, -50%); cursor: ns-resize; }
+.board-resize-h.h-sw { left: 0; top: 100%; transform: translate(-50%, -50%); cursor: nesw-resize; }
+.board-resize-h.h-w { left: 0; top: 50%; transform: translate(-50%, -50%); cursor: ew-resize; }
+
+/* 框选矩形：屏幕坐标，不吃世界层缩放（否则线宽随 k 变粗变细）。 */
+.board-marquee {
+  position: absolute;
+  z-index: 4;
+  border: 1px solid var(--accent-border);
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  pointer-events: none;
+}
+
+/* 选区条里的成组图标按钮（对齐 / 分布 / 层级）。 */
+.board-selbar-group {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 1px;
+  padding: 1px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+
+.board-selbar-icon {
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  background: transparent;
+}
+
+.board-selbar-icon svg { display: block; }
+.board-selbar-icon:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--paper-3);
+}
+.board-selbar-icon:disabled { opacity: 0.36; cursor: default; }

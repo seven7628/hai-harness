@@ -45,6 +45,11 @@ export type BoardOp =
   | { op: 'move_node'; nodeId: string; frame: Partial<BoardFrame> }
   | { op: 'remove_node'; nodeId: string }
   /**
+   * 层级重排（P0-1 几何编辑）：把节点挪到 nodes 数组的末尾（front，画在最上）或开头
+   * （back，画在最下）。层级 = 数组顺序，所以这是一条**顺序** op，不改节点内容。
+   */
+  | { op: 'reorder_node'; nodeId: string; to: 'front' | 'back' }
+  /**
    * `edgeId` / `dashed` 是计划 §5.2 之外的两个**可选**字段：没有 edgeId，Agent 连完线
    * 就无法在下一轮 disconnect（自动 id 它拿不到）；没有 dashed，BoardEdge 的虚线段
    * 永远只能由 UI 生成。两者都是追加，不影响既有调用方。
@@ -217,8 +222,8 @@ function patchChanges(target: Record<string, unknown>, patch: Record<string, unk
 }
 
 /**
- * 唯一写入口：add_node / update_node / move_node / remove_node / connect / disconnect /
- * set_board_title / add_element / update_element / remove_element。
+ * 唯一写入口：add_node / update_node / move_node / reorder_node / remove_node / connect /
+ * disconnect / set_board_title / add_element / update_element / remove_element。
  *
  * 不变式（每一条都对应一个曾经踩过的坑）：
  *   · **不 mutate 输入**：所有改动都在新数组/新节点对象上做，输入 board 及其节点引用原样保留
@@ -331,6 +336,20 @@ export function applyBoardOps(board: BoardDoc, ops: readonly unknown[]): BoardOp
         nodes = nodes.filter((n) => n.id !== nodeId)
         // 连带删边：指向已删节点的线在画布上画不出来，留在文档里只会在下次加同 id 时诈尸。
         edges = edges.filter((e) => e.from !== nodeId && e.to !== nodeId)
+        applied++
+        return
+      }
+      case 'reorder_node': {
+        const nodeId = rawOp.nodeId
+        const to = rawOp.to
+        if (!nonEmpty(nodeId) || (to !== 'front' && to !== 'back')) return skip(index, rawOp, 'invalid')
+        const i = nodes.findIndex((n) => n.id === nodeId)
+        if (i < 0) return skip(index, rawOp, 'missing')
+        // 已经在端点 = 没生效：不记历史，也不动数组（否则 undo 会「撤到同一份文档」）。
+        if (to === 'front' ? i === nodes.length - 1 : i === 0) return skip(index, rawOp, 'noop')
+        const node = nodes[i]
+        const rest = nodes.filter((_, j) => j !== i)
+        nodes = to === 'front' ? [...rest, node] : [node, ...rest]
         applied++
         return
       }

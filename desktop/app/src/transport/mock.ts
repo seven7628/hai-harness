@@ -1,4 +1,4 @@
-import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult, ArtifactListItem, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactVersionItem, ArtifactVerify, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignApplyReply } from './types'
+import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult, ArtifactListItem, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactVersionItem, ArtifactVerify, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignApplyReply, BoardExportRequest, BoardExportReply } from './types'
 import type { BridgeCommand } from '../store/events'
 import type { MCPProjectInfo, MCPProjectServer, HookSectionView } from '../store/useAppStore'
 import currentProjectReadmeZh from '../../../../README.zh-CN.md?raw'
@@ -2765,6 +2765,32 @@ class MockTransport implements Transport {
   }
   async artifactBoardSave(req: { workspace: string; id: string; baseVersion?: number; board: Record<string, unknown> }) {
     return { ok: true, version: (req.baseVersion ?? 0) + 1, versionId: 'mock-board-next', entry: 'artifacts/mock/board.json' }
+  }
+  // Board 导出（mock）：浏览器档不写盘，但**形状与桌面档一致**（path/bytes/code），
+  // 所以顶栏「导出」的忙碌态、成功 toast、失败分支在浏览器里都能真跑一遍。
+  // 路径口径刻意与主进程的 HAI_E2E 分支相同：`<ws>/exports/board-<id>-v<N>.<ext>`。
+  async boardExport(req: BoardExportRequest): Promise<BoardExportReply> {
+    if (!req || typeof req.workspace !== 'string' || !req.workspace) {
+      return { ok: false, error: '缺少工作区', code: 'BAD_REQUEST' }
+    }
+    if (req.format !== 'json' && req.format !== 'png' && req.format !== 'pdf') {
+      return { ok: false, error: `不支持的导出格式 ${String(req.format)}`, code: 'BAD_REQUEST' }
+    }
+    // 每种格式的**必需载荷**：缺了就报错，不许写出一份空文件充数。
+    if (req.format === 'json' && !req.board) return { ok: false, error: '缺少 board 文档', code: 'BAD_REQUEST' }
+    if (req.format === 'pdf' && !req.html) return { ok: false, error: '缺少 PDF HTML', code: 'BAD_REQUEST' }
+    if (req.format === 'png' && !req.rect) return { ok: false, error: '缺少截图矩形', code: 'BAD_REQUEST' }
+    const version = req.version && req.version > 0 ? Math.floor(req.version) : 0
+    const bytes = req.format === 'json'
+      ? JSON.stringify(req.board).length
+      : req.format === 'pdf'
+        ? (req.html ?? '').length
+        : Math.round((req.rect?.width ?? 0) * (req.rect?.height ?? 0) * 3)
+    return {
+      ok: true,
+      path: `${req.workspace.replace(/\/+$/, '')}/exports/board-${req.id}-v${version || 1}.${req.format}`,
+      bytes,
+    }
   }
   // 导出（mock）：浏览器档不真写盘，返回一条可断言的路径（前端据此弹"已导出"toast）。
   // 错误码路径用一个显式的假 id 触发，便于 e2e 验"失败不静默"。
