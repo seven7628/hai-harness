@@ -786,3 +786,43 @@ func TestPreviewHostContextActionSink(t *testing.T) {
 		t.Fatal("Inspector sink 没有收到 context_action")
 	}
 }
+
+// TestPreviewHostDesignActionSink 设计工具条动作走 Inspector sink（Phase 5 收口）。
+//
+// design_action 与 context_action 同属"页面只描述动作，宿主做副作用"，但它是工具条
+// 的全局入口。闭集里漏掉它时 HTTP 会 400，页面侧看起来"点了没反应"——这条测试锁住
+// 桥的透传，避免把 text/ask/comment/exit 悄悄挡在预览宿主外面。
+func TestPreviewHostDesignActionSink(t *testing.T) {
+	got := make(chan PreviewInspector, 1)
+	h, id, _, _ := previewFixture(t, WithPreviewInspectorSink(func(ev PreviewInspector) { got <- ev }))
+	u, _, _, err := h.URL(id, 0, "")
+	if err != nil {
+		t.Fatalf("URL: %v", err)
+	}
+	pathURL := strings.SplitN(u, "?", 2)[0]
+	query := u[strings.Index(u, "?"):]
+	body := `{"v":1,"type":"design_action","seq":10,"payload":{"artifactId":"x","version":1,"action":"text","tool":"text","phase":"tool"}}`
+	req, err := http.NewRequest(http.MethodPost, pathURL+query, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("构造请求: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(previewSelectionHeader, "1")
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("design_action = %d, want 204", resp.StatusCode)
+	}
+	select {
+	case ev := <-got:
+		if !strings.Contains(string(ev.Raw), `"design_action"`) || !strings.Contains(string(ev.Raw), `"action":"text"`) {
+			t.Fatalf("design_action 原文必须透传: %s", ev.Raw)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Inspector sink 没有收到 design_action")
+	}
+}

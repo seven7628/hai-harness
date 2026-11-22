@@ -388,15 +388,21 @@ async function openDesign(win) {
     timeout: 15000,
   })
   await clickEl(win, '[data-ctx-design]', '标签菜单 Design 模式')
-  await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-design-dock]')`), {
-    label: 'Design dock 出现',
-    timeout: 15000,
-  })
-  await sleep(700)
-  return await waitFor(() => {
-    const wc = webContents.getAllWebContents().find((w) => !w.isDestroyed() && /^http:\/\/127\.0\.0\.1:/.test(w.getURL()))
-    return wc || null
+  // Phase 5 收口：Design Mode **没有宿主 dock** 可等（整条状态条已删）。判据只能是
+  // "页面自己的 inspector 进了 design" —— 那才是唯一常驻 UI 在页面里的直接证据。
+  const wc = await waitFor(() => {
+    const w = webContents.getAllWebContents().find((x) => !x.isDestroyed() && /^http:\/\/127\.0\.0\.1:/.test(x.getURL()))
+    return w || null
   }, { label: '预览 WebContents', timeout: 30000 })
+  await waitFor(async () => {
+    try {
+      return (await evalIn(wc, `return window.__HAI_INSPECTOR__?.isDesign?.() === true`)) === true ? true : null
+    } catch {
+      return null // 求值前一刻被销毁：下一轮重新找
+    }
+  }, { label: '页面 inspector 进入 design', timeout: 20000 })
+  await sleep(300)
+  return wc
 }
 
 async function main(win) {
@@ -702,6 +708,10 @@ async function main(win) {
 
   console.log('\n[3/6] FocusView → Design Mode → 选中 h1')
   const pwc = await openDesign(win)
+  // 属性面板只在「文本」工具下出现（Phase 5 收口：宿主不再常驻渲染它）。先切工具，
+  // 再选中 h1 —— 与用户"点文本工具 → 点元素"是同一条路（setTool 也是工具条按钮的出口）。
+  const toText = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.setTool?.('text') || ''`)
+  check('切到文本工具（属性面板的入口）', toText === 'text', String(toText))
   const selected = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectBySelector?.('h1') || false`)
   check('Design Mode 里选中 h1', selected === true)
   const panel = await waitFor(() => hostDom(win)(`
@@ -711,16 +721,33 @@ async function main(win) {
   `), { label: '设计属性面板', timeout: 20000 })
   check('面板读模型是 h1 的文案', panel.value === 'Board Page v1', panel.value)
 
-  // 聚光层：四块遮罩、无 glow 阴影、选区内部不铺蓝底；滚动后遮罩跟着元素走。
+  // 选区视觉：**没有外部遮罩**（spots 恒 0）。四块磨砂遮罩会把选区右侧的内容也糊掉，
+  // 用户明确否掉；现在只在选区内部画半透明蓝 + 1.5px 描边 + 呼吸灯，外部完全不 blur/dim。
   const spot = await evalIn(pwc, `
     const i = window.__HAI_INSPECTOR__
     const info = i && i.overlayInfo ? i.overlayInfo() : { spots: 0, glow: 0, firstTop: null, selBg: '' }
     info.h1Top = document.querySelector('h1')?.getBoundingClientRect().top ?? null
     return info
   `)
-  check('聚光层是四块遮罩（上/下/左/右）', spot.spots === 4, JSON.stringify(spot))
-  check('没有 spot-glow 阴影层', spot.glow === 0, JSON.stringify(spot))
-  check('选区内部不是蓝色蒙版', !/rgba?\(47,\s*123,\s*214/.test(spot.selBg), spot.selBg)
+  console.log(`  · 选区视觉 ${JSON.stringify(spot)}`)
+  check('没有外部遮罩（spots === 0，四块磨砂已删除）', spot.spots === 0, JSON.stringify(spot))
+  check('也没有 spot-glow 阴影层', spot.glow === 0, JSON.stringify(spot))
+  check('选区高亮只有一个（.sel）', spot.selCount === 1, String(spot.selCount))
+  // 呼吸灯在跑：背景 alpha 在 .06–.14 之间摆动，所以判"是 rgba(138,160,255,α) 且 α 在这个区间"。
+  const bgParts = (function () {
+    const m = /^rgba?\(([^)]+)\)$/.exec(String(spot.selBg || '').trim())
+    return m ? m[1].split(',').map((x) => parseFloat(x)) : []
+  })()
+  check('选区内部是半透明蓝底（rgba(138,160,255,.06–.14)）',
+    bgParts.length === 4 && bgParts[0] === 138 && bgParts[1] === 160 && bgParts[2] === 255 &&
+    bgParts[3] > 0.05 && bgParts[3] < 0.16,
+    spot.selBg)
+  check('描边是 accent 1.5px',
+    /rgba\(138,\s*160,\s*255/.test(spot.selBorder || '') && parseFloat(spot.selBorderWidth) === 1.5,
+    JSON.stringify({ color: spot.selBorder, width: spot.selBorderWidth }))
+  check('呼吸灯在跑（hai-breathe 2.4s）',
+    /hai-breathe/.test(spot.selAnimation || '') && /2\.4s/.test(spot.selAnimation || ''),
+    spot.selAnimation)
   await evalIn(pwc, `document.body.style.minHeight = '2000px'; window.scrollBy(0, 80); return true`)
   await sleep(250)
   const scrolled = await evalIn(pwc, `
@@ -728,9 +755,11 @@ async function main(win) {
     info.h1Top = document.querySelector('h1')?.getBoundingClientRect().top ?? null
     return info
   `)
-  check('滚动后聚光遮罩跟随元素（不是留在原地）',
-    scrolled.firstTop !== null && spot.firstTop !== null && scrolled.firstTop !== spot.firstTop,
-    JSON.stringify({ before: spot, after: scrolled }))
+  check('滚动后高亮跟随元素（sel rect top 与 h1 一起移动）',
+    scrolled.selTop !== null && spot.selTop !== null &&
+    Math.abs(scrolled.selTop - spot.selTop) > 10 &&
+    scrolled.h1Top !== null && Math.abs(scrolled.selTop - scrolled.h1Top) < 2,
+    JSON.stringify({ before: { selTop: spot.selTop, h1Top: spot.h1Top }, after: { selTop: scrolled.selTop, h1Top: scrolled.h1Top } }))
 
   console.log('\n[4/6] 改文案 → 发布 v2')
   const typed = await hostDom(win)(`
@@ -882,11 +911,30 @@ async function main(win) {
     label: '选区条「设计」按钮', timeout: 10000,
   })
   await clickEl(win, '[data-board-design-node]', '设计按钮')
-  await waitFor(() => hostDom(win)(`
-    return !document.querySelector('[data-board="1"]')
-      && !!document.querySelector('[data-design-dock]')
-  `), { label: '从画布直接进入 Design dock', timeout: 30000 })
-  check('画布选区条「设计」直接打开 FocusView + Design Mode', true)
+  // Phase 5 收口：没有 `[data-design-dock]` 可等 —— Design Mode 的 chrome 只在页面内工具条上。
+  // 判据是"离开 Board 画布 + 预览页自己进了 design"（宿主不再画任何常驻部件）。
+  await waitFor(() => hostDom(win)(`return !document.querySelector('[data-board="1"]')`), {
+    label: '离开 Board 画布（进 FocusView）', timeout: 30000,
+  })
+  await waitFor(async () => {
+    const wc = webContents.getAllWebContents().find((x) => !x.isDestroyed() && /^http:\/\/127\.0\.0\.1:/.test(x.getURL()))
+    if (!wc) return null
+    try {
+      return (await evalIn(wc, `return window.__HAI_INSPECTOR__?.isDesign?.() === true`)) === true ? true : null
+    } catch {
+      return null
+    }
+  }, { label: '页面 inspector 进入 design', timeout: 30000 })
+  const fromCanvas = await hostDom(win)(`
+    return {
+      dock: document.querySelectorAll('[data-design-dock], .design-dock').length,
+      board: !!document.querySelector('[data-board="1"]'),
+    }
+  `)
+  // 属性面板此刻可能还开着（[3/6] 用文本工具打开过，FocusView 是同一个标签）—— 它是
+  // 临时面板，不是常驻 chrome，所以这里只判"没有 dock、离开了画布"。
+  check('画布选区条「设计」直接打开 FocusView + Design Mode（宿主无 dock）',
+    fromCanvas.dock === 0 && fromCanvas.board === false, JSON.stringify(fromCanvas))
   await clickEl(win, '[data-board-return]', '返回画板')
   await waitFor(async () => {
     const st = await boardState(win)

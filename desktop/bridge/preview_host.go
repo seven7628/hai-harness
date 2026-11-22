@@ -966,8 +966,8 @@ func (h *PreviewHost) serveArtifact(w http.ResponseWriter, r *http.Request) {
 // 校验顺序与安全口径：
 //  1. Content-Type 必须是 JSON —— 表单/纯文本一律拒（挡 CSRF 式的简单请求）；
 //  2. 体积上限 64KB（§6.2：payload ≤4KB，超限只可能是有人在刷）；
-//  3. 只接受协议闭集里的 8 种 type（§6.7 / §17.12）：两条选区、一条运行时错误、
-//     五条 Inspector 握手/能力/菜单事件。**闭集**是这一层的核心承诺 —— 页面不能靠
+//  3. 只接受协议闭集里的 9 种 type（§6.7 / §17.12）：两条选区、一条运行时错误、
+//     六条 Inspector 握手/能力/菜单/设计动作事件。**闭集**是这一层的核心承诺 —— 页面不能靠
 //     "发明一个 type" 让宿主外送任意内容；
 //  4. 解析失败回 400，但**不**把解析错误原文回给页面（不回显内部结构）。
 func (h *PreviewHost) readSelection(w http.ResponseWriter, r *http.Request, id artifacts.ArtifactID, version int) {
@@ -1003,7 +1003,7 @@ func (h *PreviewHost) readSelection(w http.ResponseWriter, r *http.Request, id a
 		}
 	// Inspector 握手/能力（§5.1）：同样不节流 —— 它们是**状态变化**，不是高频事件流，
 	// 节流反而会把"刚启用又禁用"压成一条，前端状态机停在一个过期的档位上。
-	case "inspector_ready", "inspector_enabled", "inspector_disabled", "design_focus_composer", "context_action":
+	case "inspector_ready", "inspector_enabled", "inspector_disabled", "design_focus_composer", "context_action", "design_action":
 		if h.onInspector != nil {
 			h.onInspector(PreviewInspector{ArtifactID: id, Version: version, SessionID: sid, Raw: json.RawMessage(body)})
 		}

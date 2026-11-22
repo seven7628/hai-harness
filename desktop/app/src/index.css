@@ -16398,12 +16398,14 @@ body.is-electron .page-head {
 .artifact-quick-btn:hover { color: var(--text-1); border-color: var(--accent); }
 
 /* —— D2-A 属性 Inspector（设计模式「直接操作」）——
-   底部悬浮面板：身份条 → 分组卡 → 状态/主操作。它放在 `.browser-shot` 之后，
-   原生视图由 shotRect 量高，所以面板不会被 WebContentsView 盖住；视觉上像画布的
-   悬浮编辑条，而不是顶栏下一条大边框。 */
+   **临时紧凑面板**：身份条 → 分组卡 → 状态/主操作。Design Mode 没有宿主 dock，
+   它只在用户选了「文本」工具、或右键菜单点了「改文案/改颜色/改字号」时出现，
+   收起时连 DOM 都不存在。放在 `.browser-shot` 之后：原生视图按 shotRect 量高，
+   面板占掉的底部高度会让视图自动缩短，不会被 WebContentsView 盖住。
+   高度上限 min(320px, 32vh)：一出现就挤掉预览高度，所以宁可内部滚动，也不许长成半屏。 */
 .art-design-panel {
   flex: 0 0 auto;
-  max-height: 42vh;
+  max-height: min(320px, 32vh);
   overflow: auto;
   margin: 8px 12px 12px;
   border: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
@@ -16416,48 +16418,27 @@ body.is-electron .page-head {
   -webkit-backdrop-filter: blur(14px) saturate(1.04);
   color: var(--text);
   font-size: 12px;
+  animation: adp-in 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@keyframes adp-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .art-design-panel { animation: none; }
 }
 .art-design-panel.busy { cursor: progress; }
+/* 身份条：**一行**（标签 + 选择器 + 源码位置 + 动作）。它不是面板的"标题栏"，而是一份
+   紧凑的读模型回显 —— 面板只在用户选文本工具/右键「改…」时出现，多占一行就多挤掉
+   一截预览。 */
 .art-design-panel .adp-head {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px 12px;
+  gap: 8px;
+  padding: 7px 10px;
   border-bottom: 1px solid var(--border);
 }
-.art-design-panel.collapsed .adp-head { border-bottom: 0; }
-.art-design-panel .adp-id {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.art-design-panel .adp-glyph {
-  flex: 0 0 30px;
-  display: grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  border: 1px solid var(--accent-border);
-  border-radius: 9px;
-  background: var(--accent-weak);
-  color: var(--accent);
-  font: 600 9px/1 var(--font-mono);
-  letter-spacing: -0.04em;
-}
-.art-design-panel .adp-id-body {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-.art-design-panel .adp-id-line {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
+.art-design-panel .adp-head-spacer { flex: 1 1 auto; min-width: 8px; }
 .art-design-panel .adp-tag {
   flex: 0 0 auto;
   padding: 1px 6px;
@@ -16470,6 +16451,7 @@ body.is-electron .page-head {
   text-transform: lowercase;
 }
 .art-design-panel .adp-selector {
+  min-width: 0;
   max-width: 320px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -16477,14 +16459,6 @@ body.is-electron .page-head {
   color: var(--text);
   font-size: 12px;
   font-weight: 600;
-}
-.art-design-panel .adp-ver {
-  flex: 0 0 auto;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--paper-3);
-  color: var(--text-3);
-  font-size: 9.5px;
 }
 .art-design-panel .adp-source {
   display: inline-flex;
@@ -16563,8 +16537,6 @@ body.is-electron .page-head {
   margin: 0 4px;
   background: var(--border);
 }
-.art-design-panel .adp-collapse svg { transition: transform 0.16s ease; }
-.art-design-panel .adp-collapse.is-collapsed svg { transform: rotate(-90deg); }
 .art-design-panel .adp-note {
   display: flex;
   align-items: center;
@@ -16962,121 +16934,8 @@ body.is-electron .page-head {
   .art-design-panel .adp-card { min-width: 0; }
   .art-design-panel .adp-foot-hint { display: none; }
 }
-/* —— 产物 Design Mode 底部悬浮 dock（Phase 5 收口）——
-   放在 `.browser-shot` 之后：原生视图按 shot rect 量高，dock 占掉的高度会让视图缩短，
-   所以它不是“被视图盖住的浮层”，而是画布式底部编辑区。 */
-.design-dock {
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  max-height: 46vh;
-  margin: 8px 12px 12px;
-  overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
-  border-radius: 16px;
-  background: color-mix(in srgb, var(--paper-2) 94%, transparent);
-  box-shadow:
-    0 18px 48px rgba(0, 0, 0, 0.24),
-    0 1px 0 color-mix(in srgb, #fff 5%, transparent) inset;
-  backdrop-filter: blur(16px) saturate(1.04);
-  -webkit-backdrop-filter: blur(16px) saturate(1.04);
-  container-type: inline-size;
-  container-name: design-dock;
-  animation: design-dock-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-@keyframes design-dock-in {
-  from { opacity: 0; transform: translateY(8px); }
-  to { opacity: 1; transform: none; }
-}
-.design-dock-bar {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 8px;
-  min-height: 34px;
-  padding: 5px 10px;
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
-}
-.design-dock-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--success);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 16%, transparent);
-}
-.design-dock-title {
-  color: var(--text);
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-}
-.design-dock-kind {
-  flex: 0 0 auto;
-  height: 20px;
-  padding: 0 7px;
-  border: 1px solid color-mix(in srgb, var(--border) 76%, transparent);
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--paper-3) 80%, transparent);
-  color: var(--text-3);
-  font: 10px/18px var(--font-mono);
-  text-transform: lowercase;
-}
-.design-dock-ver {
-  flex: 0 0 auto;
-  color: var(--text-3);
-  font-size: 10px;
-  letter-spacing: 0.02em;
-}
-/* dock 复用工具条里的画板切换器 / lint 徽标：它们的选择器挂在 `.artifact-toolbar` 下，
-   这里把 dock bar 也标成同族，再把工具条的条状外观覆盖回 dock 自己的。 */
-.design-dock-bar.artifact-toolbar {
-  min-height: 34px;
-  padding: 5px 10px;
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
-  background: transparent;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  container-type: normal;
-  container-name: none;
-}
-.design-dock .at-boards-label { max-width: 96px; }
-.design-dock .at-boards-count { display: none; }
-@container (max-width: 460px) {
-  .design-dock .at-boards-label { display: none; }
-  .design-dock .at-boards-compact { display: inline; }
-  .design-dock .design-dock-hint { display: none; }
-}
-.design-dock-hint {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text-3);
-  font: 10.5px/1.4 var(--font-mono);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.design-dock-exit {
-  flex: 0 0 auto;
-  height: 24px;
-  padding: 0 9px;
-  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
-  border-radius: 7px;
-  background: var(--paper-3);
-  color: var(--text-2);
-  font-size: 11px;
-  cursor: pointer;
-}
-.design-dock-exit:hover { color: var(--text); border-color: var(--accent-border); }
-.design-dock .art-design-panel {
-  margin: 0;
-  max-height: calc(46vh - 35px);
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-}
-@media (prefers-reduced-motion: reduce) {
-  .design-dock { animation: none; }
-}
+/* —— Design Mode 没有宿主 dock（Phase 5 收口，2026-11 口径）——
+   类型 / 版本 / 画板 / lint / 退出设计全部在**页面内**的悬浮工具条上（artifacts/inspector.js）；
+   宿主只在用户选了「文本」工具（或右键「改文案/改颜色/改字号」）时挂一块临时属性面板
+   （见上面 `.art-design-panel` 的注释），收起时连 DOM 都不存在。所以这里不再有
+   `.design-dock` 这一层，也没有"常驻状态条"要占掉预览的高度。 */

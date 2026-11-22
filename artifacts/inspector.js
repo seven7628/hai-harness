@@ -93,8 +93,141 @@
     // 乐观预览的补丁（D2-A）：每条 {el, kind:'text'|'style', prop, prev, next, nodes?}。
     // 它们**不是**页面状态的一部分，而是"还没落盘的改动"，读引用时必须先还原。
     patches: [],
-    pristine: false // withPristine 的重入闸（还原期间再读一次不该再还原一次）
+    pristine: false, // withPristine 的重入闸（还原期间再读一次不该再还原一次）
+    // 当前工具（工具条）：select = 点选；hand = 暂停点选，把页面还给用户（滚动/点链接）；
+    // text = 点选 + 请求宿主展开属性并聚焦文案。note/frame/arrow 这类画布工具不属于
+    // Design Mode，故意不在这里留位置（渲染一个点了没用的按钮比不渲染更糟）。
+    tool: 'select'
   };
+
+  // ——————————————— 设计模式浮层的色板与几何（唯一来源） ———————————————
+  //
+  // 色值 = 应用自己的黑曜石令牌（不是另造一套）。**浮层靠"明度阶梯 + 边线 + 顶部高光 +
+  // 阴影 + 玻璃"分层，不靠色相偏移**：褐/橙那类暖色和黑曜石主题是冲突的，一眼就能看出
+  // "这是另一个软件"。所以这里没有任何色相偏移 —— 深色是近黑底 + 冷蓝强调，浅色是同一
+  // 套关系的纸感版本；三块表面（工具条 / 菜单 / 输入框）只差在明度与边线强度上。
+  //
+  // 放在 JS 而不是样式表：两条主题共用一组 --hx-* 变量名，applyPalette() 一次注入，
+  // 换主题不需要重建 DOM。
+  var PALETTE_DARK = {
+    // 菜单/卡片（更实，保证文字可读）
+    bg: '#121216',
+    // 工具条/胶囊（更透，常驻在作品上）
+    tb: 'rgba(10,10,13,.82)',
+    // 输入框底（比菜单再亮一档，输入区要能看出边界）
+    field: '#101015',
+    // 工具条边线（细、低对比）
+    line: 'rgba(255,255,255,.10)',
+    // 菜单/卡片边线（比工具条强一档）
+    'line-2': 'rgba(255,255,255,.12)',
+    // 顶部 1px 高光：黑曜石"有厚度"的关键，没有它整块会显得是贴纸
+    hl: 'rgba(255,255,255,.06)',
+    fg: '#f2f2f3',
+    muted: '#9a9aa1',
+    accent: '#8aa0ff',
+    'accent-solid': '#4a5fd0',
+    // 强调实底上的文字必须是白的：原来的 #0a0a0c 压 #4a5fd0 只有 ≈3.6:1（低于 AA 4.5:1），
+    // 而 Ask Agent 是 12px/600 的标签，不算"大字号"。白字约 ≈5.5:1。
+    'accent-fg': '#ffffff',
+    'accent-bg': 'rgba(138,160,255,.14)',
+    'accent-line': 'rgba(138,160,255,.45)',
+    'accent-hover': 'rgba(138,160,255,.24)',
+    hover: 'rgba(255,255,255,.06)',
+    danger: '#ff7386',
+    shadow: '0 18px 48px rgba(0,0,0,.55), 0 2px 8px rgba(0,0,0,.45)'
+  };
+  var PALETTE_LIGHT = {
+    bg: '#ffffff',
+    tb: 'rgba(251,250,249,.92)',
+    field: '#f0efec',
+    line: '#e4e2de',
+    'line-2': '#e4e2de',
+    hl: 'rgba(255,255,255,.7)',
+    fg: '#131316',
+    muted: '#6b6b73',
+    accent: '#3b5bdb',
+    'accent-solid': '#3b5bdb',
+    'accent-fg': '#ffffff',
+    'accent-bg': 'rgba(59,91,219,.10)',
+    'accent-line': 'rgba(59,91,219,.35)',
+    'accent-hover': 'rgba(59,91,219,.18)',
+    hover: 'rgba(59,91,219,.09)',
+    danger: '#dc3552',
+    shadow: '0 18px 48px rgba(19,19,22,.14), 0 2px 8px rgba(19,19,22,.10)'
+  };
+  var TB_BOTTOM = 18; // 距视口底部（参考图：16–20px）
+  var TB_HEIGHT = 42; // 紧凑悬浮条（参考图：40–44px）
+
+  // 视口尺寸：position:fixed 的百分比与"夹在视口内"都该按初始包含块算，也就是
+  // clientWidth/clientHeight（不含经典滚动条）。用 innerWidth 会让右下角的浮层
+  // 压到滚动条底下。没有 documentElement 的极端情况退回 innerWidth。
+  function viewportSize() {
+    var de = document.documentElement;
+    return {
+      w: (de && de.clientWidth) || window.innerWidth || 0,
+      h: (de && de.clientHeight) || window.innerHeight || 0
+    };
+  }
+
+  // applyPalette 把一组 --hx-* 变量写到元素上。工具条 / 菜单 / composer 共用同一份
+  // 色板，所以"菜单改了颜色、工具条没跟上"这种漂移不会发生。
+  function applyPalette(el, dark) {
+    var v = dark ? PALETTE_DARK : PALETTE_LIGHT;
+    for (var k in v) {
+      if (Object.prototype.hasOwnProperty.call(v, k)) {
+        el.style.setProperty('--hx-' + k, v[k]);
+      }
+    }
+    el.style.setProperty('--hx-sans', '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif');
+    el.style.setProperty('--hx-mono', 'ui-monospace, "SF Mono", Menlo, Consolas, monospace');
+    el.setAttribute('data-hai-tone', dark ? 'dark' : 'light');
+  }
+
+  // 图标一律用内联 SVG（1.35px 描边、16px 网格）：字形图标（↗ ◐ ⧉）在不同系统上
+  // 字重/基线都不一样，而且没有"看起来像工具"的语义。SVG 也不参与 textContent，
+  // 菜单项的可读文案因此保持干净（menuSnapshot 的 label 就是纯文案）。
+  var ICONS = {
+    pointer: 'M4.4 2.6l7.2 5.4-3.3.4 1.7 3.3-1.5.8-1.7-3.4-2.4 2.1z',
+    hand: 'M5.2 8.2V5a1.05 1.05 0 012.1 0v3M7.3 8V4a1.05 1.05 0 012.1 0v4M9.4 8.2V5a1.05 1.05 0 012.1 0v4.6',
+    text: 'M4.2 3.9h7.6M8 3.9v8.2M6.3 12.1h3.4',
+    comment: 'M3.6 3.8h8.8v6H7.9L5.2 12v-2.2H3.6z',
+    more: 'M3.6 8h.01M8 8h.01M12.4 8h.01',
+    spark: 'M8 2.6l1.2 3.2 3.2 1.2-3.2 1.2L8 11.4 6.8 8.2 3.6 7l3.2-1.2z',
+    reference: 'M4.6 11.4L11.4 4.6M6 4.6h5.4V10',
+    color: 'M8 3.2l3.1 3.5a3.1 3.1 0 11-6.2 0z',
+    parent: 'M8 12.6V4.2M4.6 7.6L8 4.2l3.4 3.4',
+    copy: 'M5.8 5.8h6.4v6.4H5.8zM4 10.2V4.4a1 1 0 011-1h5.8',
+    source: 'M5.8 5.2L3 8l2.8 2.8M10.2 5.2L13 8l-2.8 2.8',
+    reload: 'M12.4 8a4.4 4.4 0 11-1.6-3.4M12.6 3.2v3h-3',
+    exit: 'M4.6 4.6l6.8 6.8M11.4 4.6l-6.8 6.8'
+  };
+
+  function iconSvg(name) {
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.35');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    // 实心图标（指针/星星/三个点）要 fill，其余是描边；分开写比给每个 path 加属性短。
+    var solid = name === 'spark';
+    if (solid) {
+      svg.setAttribute('fill', 'currentColor');
+      svg.setAttribute('stroke', 'none');
+    }
+    var d = ICONS[name] || '';
+    var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', d);
+    if (name === 'more') {
+      // 三个点用 2px 圆头线段画出来（stroke-width 1.35 的点几乎看不见）。
+      svg.setAttribute('stroke-width', '2.4');
+    }
+    svg.appendChild(path);
+    return svg;
+  }
 
   // ————————————————————— 覆盖层（Shadow DOM，不碰页面样式） —————————————————————
   //
@@ -126,65 +259,144 @@
         // 设计模式下真正的主角是"被留出来的那块区域"，不是覆盖层。
         '.hover{position:fixed;pointer-events:none;box-sizing:border-box;',
         'outline:1px solid rgba(255,255,255,.14);outline-offset:-1px;background:transparent;border-radius:2px;z-index:3;}',
-        // 选中态不再画蓝框/蓝底：边界由四周的磨砂遮罩自然形成，选区内部必须完全透明，
-        // 让用户看到的是原始页面，而不是一层半透明蓝色蒙版。
+        // 选中态 = **只在选区内部**画一层极淡的蓝 + 1.5px 描边 + 呼吸灯。
+        //
+        // 为什么不再有外部遮罩：四块磨砂遮罩会把选区**旁边**的内容也糊掉（截图里右侧
+        // 整块发灰），用户明确否掉了。现在外部页面完全不动 —— 不 blur、不 dim、不压暗；
+        // 边界只由这条描边表达，"正在编辑哪一块"由呼吸灯提示。
         '.sel{position:fixed;pointer-events:none;box-sizing:border-box;',
-        'outline:0;background:transparent;border-radius:2px;z-index:3;}',
+        'background:rgba(138,160,255,.10);border:1.5px solid rgba(138,160,255,.85);',
+        'box-shadow:inset 0 0 0 1px rgba(138,160,255,.25);border-radius:4px;z-index:3;',
+        'animation:hai-breathe 2.4s ease-in-out infinite;}',
+        '@keyframes hai-breathe{',
+        '0%,100%{background:rgba(138,160,255,.06);box-shadow:inset 0 0 0 1px rgba(138,160,255,.35);}',
+        '50%{background:rgba(138,160,255,.14);box-shadow:inset 0 0 0 1px rgba(138,160,255,.65);}}',
+        // 减少动态偏好：呼吸灯关掉，静态高亮仍然在（信息不丢）。
+        '@media (prefers-reduced-motion:reduce){.sel{animation:none;}}',
         '.marquee{position:fixed;pointer-events:none;box-sizing:border-box;',
         'border:1px dashed #2f7bd6;background:rgba(47,123,214,.08);}',
         '.tag{position:fixed;pointer-events:none;font:11px/16px ui-monospace,SFMono-Regular,Menlo,monospace;',
         'color:#fff;background:#2f7bd6;padding:0 4px;border-radius:3px;white-space:nowrap;z-index:4;}',
-        // 选区聚光（D2-B UX，参考图2）：四块遮罩把选区外压暗+毛玻璃，选区内部完全
-        // 透明；**不画蓝底、不画外阴影、不画 1px 框**。边界靠 mask 的 24px 渐变羽化，
-        // 而不是 box-shadow —— 阴影会在选区四周留一圈脏边，正是用户明确否掉的形态。
-        '.spot{position:fixed;pointer-events:none;z-index:1;',
-        'background:rgba(6,7,10,.40);',
-        'backdrop-filter:blur(14px) saturate(.78) brightness(.76);',
-        '-webkit-backdrop-filter:blur(14px) saturate(.78) brightness(.76);',
-        'transition:none;}',
-        // 四条边的羽化方向：靠近选区的一侧渐隐，远离选区的一侧保持遮罩。
-        '.spot.top{-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 24px),transparent);',
-        'mask-image:linear-gradient(to bottom,#000 calc(100% - 24px),transparent);}',
-        '.spot.bottom{-webkit-mask-image:linear-gradient(to top,#000 calc(100% - 24px),transparent);',
-        'mask-image:linear-gradient(to top,#000 calc(100% - 24px),transparent);}',
-        '.spot.left{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 24px),transparent);',
-        'mask-image:linear-gradient(to right,#000 calc(100% - 24px),transparent);}',
-        '.spot.right{-webkit-mask-image:linear-gradient(to left,#000 calc(100% - 24px),transparent);',
-        'mask-image:linear-gradient(to left,#000 calc(100% - 24px),transparent);}',
-        // 浅色画板：白色磨砂，而不是把深色页面的黑罩直接盖上去。
-        '.spot.light{background:rgba(250,249,246,.34);',
-        'backdrop-filter:blur(16px) saturate(.86) brightness(1.03);',
-        '-webkit-backdrop-filter:blur(16px) saturate(.86) brightness(1.03);}',
-        // 不支持 backdrop-filter 的宿主：用更实的底色保证"选区外变暗"仍成立，但
-        // 仍然不引入蓝底/阴影。
-        '@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){',
-        '.spot{background:rgba(6,7,10,.62);}.spot.light{background:rgba(250,249,246,.58);}}',
-        // 右键菜单：几何/字号/颜色对齐应用内 .ctx-menu（208px / 8px / 28px 行），
-        // 不再是一套独立的 236px 大圆角暖色卡片；颜色由 showContextMenu 按 ink/paper 注入。
-        '.hai-ctx{position:fixed;width:208px;padding:4px;box-sizing:border-box;',
-        'background:var(--ctx-bg);color:var(--ctx-fg);border:1px solid var(--ctx-line);border-radius:8px;',
-        'box-shadow:0 12px 32px rgba(0,0,0,.34);',
-        'font:12px/1.45 var(--ctx-sans);pointer-events:auto;z-index:2147483647;',
-        'animation:hai-ctx-in .1s cubic-bezier(.2,.8,.2,1);transform-origin:top left;}',
-        '@keyframes hai-ctx-in{from{opacity:0;transform:translateY(-3px) scale(.985)}to{opacity:1;transform:none}}',
-        '.hai-ctx-head{padding:6px 9px 7px;margin-bottom:3px;border-bottom:1px solid var(--ctx-line);',
-        'color:var(--ctx-muted);font:10px/1.5 var(--ctx-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
-        '.hai-ctx-head b{display:inline-block;max-width:100%;vertical-align:bottom;overflow:hidden;text-overflow:ellipsis;',
-        'color:var(--ctx-fg);font:600 10.5px/1.4 var(--ctx-mono);}',
-        '.hai-ctx-item{display:flex;align-items:center;gap:9px;width:100%;height:28px;padding:0 9px;',
-        'border:0;border-radius:5px;background:transparent;color:var(--ctx-item);font:12px/1 var(--ctx-sans);',
-        'text-align:left;cursor:pointer;white-space:nowrap;transition:background .1s ease,color .1s ease;}',
-        '.hai-ctx-item:hover,.hai-ctx-item:focus-visible{background:var(--ctx-hover);color:var(--ctx-fg);outline:none;}',
-        '.hai-ctx-item:focus-visible{box-shadow:inset 0 0 0 1px var(--ctx-accent-border);}',
-        '.hai-ctx-item.primary{background:var(--ctx-accent-weak);color:var(--ctx-accent);font-weight:500;}',
-        '.hai-ctx-item.primary:hover,.hai-ctx-item.primary:focus-visible{background:var(--ctx-accent-hover);color:var(--ctx-accent);}',
-        '.hai-ctx-item.danger{color:var(--ctx-muted);}',
-        '.hai-ctx-item.danger:hover,.hai-ctx-item.danger:focus-visible{color:var(--ctx-danger);}',
-        '.hai-ctx-ico{display:grid;place-items:center;width:16px;height:16px;flex:0 0 16px;border-radius:0;',
-        'background:transparent;color:var(--ctx-muted);font:500 10.5px/1 var(--ctx-mono);}',
-        '.hai-ctx-item.primary .hai-ctx-ico{color:var(--ctx-accent);}',
-        '.hai-ctx-key{margin-left:auto;color:var(--ctx-muted);font:9.5px var(--ctx-mono);letter-spacing:.02em;}',
-        '.hai-ctx-sep{height:1px;margin:4px 6px;background:var(--ctx-line);}'
+        // 外部遮罩（.spot 四块）已删除：clearSpotlight() 仍会清掉旧版本留下的节点，
+        // 但新代码不再创建任何外部遮罩。
+        // —— 设计模式的两块页面内浮层（工具条 / 右键菜单）——
+        //
+        // 色值全部走 --hx-* 变量（applyPalette() 按深/浅主题注入），换主题不改样式表。
+        // 两条铁律：① 用**应用自己的黑曜石令牌**，不另造色；② 不出现暖棕/橙——
+        // 浮层属于编辑器，颜色必须和宿主同一套，混搭会让人以为这是另一个软件。
+        '.hai-tb{position:fixed;left:50%;transform:translateX(-50%);box-sizing:border-box;',
+        'display:flex;align-items:center;gap:2px;height:42px;padding:0 5px;',
+        // 窄视口护栏：条本身绝不超过视口（居中 + translateX(-50%) 时，一旦超宽会
+        // 左右各溢出一半，右侧的 Ask Agent 就只剩 "As"）。
+        'max-width:calc(100vw - 24px);',
+        'background:var(--hx-tb);border:1px solid var(--hx-line);border-radius:13px;',
+        'box-shadow:var(--hx-shadow),inset 0 1px 0 var(--hx-hl);',
+        'backdrop-filter:blur(18px) saturate(1.15);',
+        '-webkit-backdrop-filter:blur(18px) saturate(1.15);',
+        'font:12px/1 var(--hx-sans);color:var(--hx-fg);pointer-events:auto;z-index:2147483000;',
+        // 入场只淡入、**不做位移动画**：工具条的 rect 是测试/宿主读的几何（距底 18px、
+        // 按钮可点区域），translateY 会让头 160ms 内的测量值偏 6px —— 视觉上几乎看不出，
+        // 却足以让"底部间距"这条断言变成抽奖。
+        'animation:hai-tb-in .14s ease-out;}',
+        '@keyframes hai-tb-in{from{opacity:0}to{opacity:1}}',
+        // flex:0 0 32px —— 图标按钮不参与收缩（收缩会把图标挤成一条缝，看起来像坏图）。
+        '.hai-tb-btn{display:grid;place-items:center;flex:0 0 32px;width:32px;height:32px;padding:0;border:0;border-radius:8px;',
+        'background:transparent;color:var(--hx-muted);cursor:pointer;',
+        'transition:background .12s ease,color .12s ease;}',
+        '.hai-tb-btn:hover{background:var(--hx-hover);color:var(--hx-fg);}',
+        '.hai-tb-btn:focus-visible{outline:none;box-shadow:inset 0 0 0 1px var(--hx-accent);color:var(--hx-fg);}',
+        '.hai-tb-btn.on{background:var(--hx-accent-bg);color:var(--hx-accent);',
+        'box-shadow:inset 0 0 0 1px var(--hx-accent-line);}',
+        '.hai-tb-btn:disabled{opacity:.34;cursor:default;}',
+        '.hai-tb-btn:disabled:hover{background:transparent;color:var(--hx-muted);}',
+        '.hai-tb-btn svg{width:16px;height:16px;display:block;}',
+        '.hai-tb-sep{width:1px;height:18px;margin:0 5px;background:var(--hx-line);flex:0 0 1px;}',
+        // 主按钮允许**收缩自己的文案**（ellipsis），但不许把图标/文字挤没；窄视口下还会
+        // 由 syncToolbarDensity() 换成短标签（Ask）。
+        //
+        // width:auto + min-width 是必须的：这个按钮同时带着 .hai-tb-btn（32px 方形图标键），
+        // 不覆盖 width 就会被钉死成 32px —— 文案被 overflow:hidden 裁成 0 宽，只剩图标
+        // （真机截图里 Ask Agent 只剩 "As" 就是这么来的）。
+        '.hai-tb-primary{display:flex;align-items:center;gap:6px;flex:0 1 auto;width:auto;min-width:48px;',
+        'height:30px;padding:0 12px;margin-left:2px;',
+        'border:0;border-radius:9px;background:var(--hx-accent-solid);color:var(--hx-accent-fg);',
+        'font:600 12px/1 var(--hx-sans);cursor:pointer;white-space:nowrap;',
+        'transition:filter .12s ease,box-shadow .12s ease;}',
+        '.hai-tb-primary:hover{filter:brightness(1.06);}',
+        '.hai-tb-primary:active{filter:brightness(.95);}',
+        '.hai-tb-primary:focus-visible{outline:none;box-shadow:0 0 0 2px var(--hx-bg),0 0 0 3px var(--hx-accent);}',
+        '.hai-tb-primary svg{width:14px;height:14px;flex:0 0 14px;display:block;}',
+        '.hai-tb-primary span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}',
+        '.hai-tb[data-compact="1"] .hai-tb-primary{padding:0 9px;}',
+        // 状态胶囊（工具条上方）：工具条左侧/上方显示「设计模式 · 已选 N 个 (tag#id)」。
+        // 它同时是"打开属性面板"的入口（点一下 = design_action properties）。
+        '.hai-pill{position:fixed;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:7px;',
+        'box-sizing:border-box;max-width:min(560px,calc(100vw - 32px));height:26px;padding:0 11px;',
+        'background:var(--hx-tb);border:1px solid var(--hx-line);border-radius:999px;color:var(--hx-fg);',
+        'font:11.5px/1 var(--hx-sans);white-space:nowrap;',
+        'box-shadow:var(--hx-shadow),inset 0 1px 0 var(--hx-hl);',
+        'backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);pointer-events:auto;z-index:2147483001;}',
+        '.hai-pill[data-has-target="1"]{cursor:pointer;}',
+        '.hai-pill[data-has-target="1"]:hover{border-color:var(--hx-accent);}',
+        '.hai-pill:focus-visible{outline:none;border-color:var(--hx-accent);}',
+        '.hai-pill-dot{width:6px;height:6px;border-radius:50%;background:var(--hx-accent);flex:0 0 6px;}',
+        '.hai-pill-txt{overflow:hidden;text-overflow:ellipsis;}',
+        // 右键菜单：黑曜石卡片（240px / 14px 圆角 / 32px 行），图标 + 文案 + 快捷键。
+        '.hai-ctx{position:fixed;width:240px;padding:6px;box-sizing:border-box;',
+        'background:var(--hx-bg);color:var(--hx-fg);border:1px solid var(--hx-line-2);border-radius:14px;',
+        'box-shadow:var(--hx-shadow);',
+        'font:12px/1.45 var(--hx-sans);pointer-events:auto;z-index:2147483647;',
+        'animation:hai-ctx-in .12s cubic-bezier(.2,.8,.2,1);transform-origin:top left;}',
+        '@keyframes hai-ctx-in{from{opacity:0;transform:translateY(-4px) scale(.98)}to{opacity:1;transform:none}}',
+        '.hai-ctx-head{padding:5px 9px 8px;margin-bottom:5px;border-bottom:1px solid var(--hx-line);',
+        'color:var(--hx-muted);font:10px/1.5 var(--hx-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+        '.hai-ctx-head b{display:inline-block;max-width:100%;vertical-align:bottom;overflow:hidden;',
+        'text-overflow:ellipsis;color:var(--hx-fg);font:600 11px/1.4 var(--hx-mono);}',
+        '.hai-ctx-item{display:flex;align-items:center;gap:10px;width:100%;height:32px;padding:0 9px;',
+        'box-sizing:border-box;border:0;border-radius:9px;background:transparent;color:var(--hx-fg);',
+        'font:12px/1 var(--hx-sans);text-align:left;cursor:pointer;white-space:nowrap;',
+        'transition:background .1s ease,color .1s ease;}',
+        '.hai-ctx-item:hover,.hai-ctx-item:focus-visible{background:var(--hx-hover);color:var(--hx-fg);outline:none;}',
+        '.hai-ctx-item:focus-visible{box-shadow:inset 0 0 0 1px var(--hx-accent);}',
+        '.hai-ctx-item.primary{background:var(--hx-accent-bg);color:var(--hx-accent);font-weight:600;',
+        'box-shadow:inset 0 0 0 1px var(--hx-accent-line);}',
+        '.hai-ctx-item.primary:hover,.hai-ctx-item.primary:focus-visible{background:var(--hx-accent-hover);}',
+        '.hai-ctx-item:disabled{opacity:.4;cursor:default;}',
+        '.hai-ctx-item:disabled:hover{background:transparent;color:var(--hx-fg);}',
+        '.hai-ctx-item.danger{color:var(--hx-muted);}',
+        '.hai-ctx-item.danger:hover,.hai-ctx-item.danger:focus-visible{color:var(--hx-danger);}',
+        '.hai-ctx-ico{display:grid;place-items:center;width:16px;height:16px;flex:0 0 16px;',
+        'background:transparent;color:var(--hx-muted);font:600 10px/1 var(--hx-mono);}',
+        '.hai-ctx-ico svg{width:15px;height:15px;display:block;}',
+        '.hai-ctx-item.primary .hai-ctx-ico{color:var(--hx-accent);}',
+        '.hai-ctx-item.danger:hover .hai-ctx-ico{color:var(--hx-danger);}',
+        '.hai-ctx-key{margin-left:auto;color:var(--hx-muted);font:9.5px var(--hx-mono);letter-spacing:.02em;}',
+        '.hai-ctx-sep{height:1px;margin:5px 7px;background:var(--hx-line-2);opacity:.9;}',
+        '.hai-more{width:196px;}',
+        // 评论 composer（design4 的 comment 模式）：一个小卡片，贴在工具条上方。
+        '.hai-pop{position:fixed;width:300px;padding:8px;box-sizing:border-box;background:var(--hx-bg);',
+        'color:var(--hx-fg);border:1px solid var(--hx-line-2);border-radius:14px;box-shadow:var(--hx-shadow);',
+        'font:12px/1.45 var(--hx-sans);pointer-events:auto;z-index:2147483646;',
+        'animation:hai-ctx-in .12s cubic-bezier(.2,.8,.2,1);}',
+        '.hai-pop-head{padding:2px 4px 8px;color:var(--hx-muted);font:10px/1.4 var(--hx-mono);',
+        'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+        '.hai-pop-head b{color:var(--hx-fg);font:600 11px/1.4 var(--hx-mono);}',
+        '.hai-pop-ta{display:block;width:100%;box-sizing:border-box;height:72px;max-height:160px;resize:none;',
+        'padding:8px 9px;border:1px solid var(--hx-line-2);border-radius:9px;background:var(--hx-field);',
+        'color:var(--hx-fg);font:12px/1.5 var(--hx-sans);outline:none;}',
+        '.hai-pop-ta::placeholder{color:var(--hx-muted);}',
+        '.hai-pop-ta:focus{border-color:var(--hx-accent);}',
+        '.hai-pop-foot{display:flex;align-items:center;gap:6px;padding-top:8px;}',
+        '.hai-pop-hint{flex:1;color:var(--hx-muted);font:9.5px/1.3 var(--hx-mono);',
+        'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+        '.hai-btn{height:26px;padding:0 11px;border:1px solid var(--hx-line);border-radius:8px;background:transparent;',
+        'color:var(--hx-fg);font:600 11.5px/1 var(--hx-sans);cursor:pointer;',
+        'transition:background .1s ease,filter .1s ease;}',
+        '.hai-btn:hover{background:var(--hx-hover);}',
+        '.hai-btn:focus-visible{outline:none;box-shadow:inset 0 0 0 1px var(--hx-accent);}',
+        '.hai-btn.primary{background:var(--hx-accent-solid);border-color:transparent;color:var(--hx-accent-fg);}',
+        '.hai-btn.primary:hover{filter:brightness(1.06);}',
+        '.hai-btn:disabled{opacity:.42;cursor:default;pointer-events:none;}'
       ].join('');
       root.appendChild(style);
       root.appendChild(box);
@@ -251,99 +463,73 @@
     return { left: r.left, top: r.top, width: r.width, height: r.height };
   }
 
-  // pageIsLight 读页面自己的底色，决定遮罩是"暗场压暗"还是"亮场白磨砂"。
-  // 不能用应用主题：同一份 artifact 可以在 ink / paper 两种宿主主题下打开，
-  // 但被压暗的是页面本身，遮罩必须跟页面走。
-  function pageIsLight() {
-    try {
-      var bg = getComputedStyle(document.body).backgroundColor || '';
-      var m = /rgba?\((\d+)[,\s]+(\d+)[,\s]+(\d+)/.exec(bg);
-      if (!m) {
-        return false;
+  // 外部聚光/磨砂遮罩已经整体删除（用户否决：它会把选区旁边的内容也糊掉）。
+  // 选中的视觉只剩 drawSelection() 里那个 .sel（内部半透明蓝 + 1.5px 描边 + 呼吸灯）。
+  // clearSpotlight() 保留：它只负责清掉旧版本可能留下的 .spot* 节点。
+
+  function setMarkRect(el, rect) {
+    el.style.left = Math.round(rect.left) + 'px';
+    el.style.top = Math.round(rect.top) + 'px';
+    el.style.width = Math.max(0, Math.round(rect.width)) + 'px';
+    el.style.height = Math.max(0, Math.round(rect.height)) + 'px';
+  }
+
+  // 只丢掉某一类标记（不动别的层）：hover 每帧都在变，不能顺手把选中层也重建。
+  function dropMarks(className) {
+    if (!overlay) {
+      return;
+    }
+    for (var i = overlay.marks.length - 1; i >= 0; i--) {
+      var m = overlay.marks[i];
+      if (String(m.className || '') !== className) {
+        continue;
       }
-      var lum = (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
-      return lum > 0.55;
-    } catch (e) {
-      return false;
+      if (m.parentNode) {
+        m.parentNode.removeChild(m);
+      }
+      overlay.marks.splice(i, 1);
     }
   }
 
-  // drawSpotlight 用四块 fixed 遮罩围出当前选区的并集矩形；左右两块加毛玻璃。
-  // 为什么不是一块 `box-shadow: 0 0 0 9999px`：backdrop-filter 只能作用在元素自己的
-  // 盒子上，一整块会把选中元素也糊掉；四块分开才能做到"左右糊、中间清楚"。
-  function drawSpotlight() {
-    if (!state.design || !state.selected.length || !overlay) {
-      return;
-    }
-    var vw = window.innerWidth || 0;
-    var vh = window.innerHeight || 0;
-    if (!vw || !vh) {
-      return;
-    }
-    var left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
-    for (var i = 0; i < state.selected.length; i++) {
-      var r = state.selected[i].getBoundingClientRect();
-      if (!r || r.width <= 0 || r.height <= 0) {
-        continue;
+  // 选中层：数量变了才重建，否则原地复用。
+  // 为什么：`.sel` 上有 2.4s 的呼吸动画，元素重新插入会让动画从头播 —— 滚动时每帧
+  // 重建 = 呼吸灯永远停在第一帧，看起来像"根本没动"。
+  function ensureSelMarks() {
+    var o = ensureOverlay();
+    var sels = [];
+    for (var i = 0; i < o.marks.length; i++) {
+      if (String(o.marks[i].className || '') === 'sel') {
+        sels.push(o.marks[i]);
       }
-      left = Math.min(left, r.left);
-      top = Math.min(top, r.top);
-      right = Math.max(right, r.right);
-      bottom = Math.max(bottom, r.bottom);
     }
-    if (!isFinite(left) || !isFinite(top) || right <= left || bottom <= top) {
-      return;
-    }
-    // 夹到视口内：元素滚出一半时，遮罩不能出现负宽/负高。
-    left = Math.max(0, Math.min(vw, left));
-    right = Math.max(0, Math.min(vw, right));
-    top = Math.max(0, Math.min(vh, top));
-    bottom = Math.max(0, Math.min(vh, bottom));
-    if (right <= left || bottom <= top) {
-      return;
-    }
-    var box = overlay.box;
-    var light = pageIsLight();
-    if (overlay.host && overlay.host.setAttribute) {
-      overlay.host.setAttribute('data-hai-page-tone', light ? 'light' : 'dark');
-    }
-    clearSpotlight();
-    function panel(cls, x, y, w, h) {
-      if (w <= 0 || h <= 0) {
-        return;
+    if (sels.length !== state.selected.length) {
+      dropMarks('sel');
+      sels = [];
+      for (var j = 0; j < state.selected.length; j++) {
+        sels.push(makeMark('sel', rectOf(state.selected[j])));
       }
-      var el = document.createElement('div');
-      el.className = 'spot' + (cls ? ' ' + cls : '') + (light ? ' light' : '');
-      el.style.left = Math.round(x) + 'px';
-      el.style.top = Math.round(y) + 'px';
-      el.style.width = Math.round(w) + 'px';
-      el.style.height = Math.round(h) + 'px';
-      box.appendChild(el);
     }
-    panel('top', 0, 0, vw, top);                       // 上
-    panel('bottom', 0, bottom, vw, vh - bottom);        // 下
-    panel('left', 0, top, left, bottom - top);          // 左
-    panel('right', right, top, vw - right, bottom - top); // 右
+    return sels;
   }
 
   function drawSelection() {
-    clearMarks();
-    for (var i = 0; i < state.selected.length; i++) {
-      makeMark('sel', rectOf(state.selected[i]));
+    dropMarks('hover');
+    dropMarks('marquee');
+    var sels = ensureSelMarks();
+    for (var k = 0; k < sels.length; k++) {
+      setMarkRect(sels[k], rectOf(state.selected[k]));
     }
-    // 不再画元素标签：面包屑（`main > h1#hero`）与宿主 Inspector 的身份条已经把
-    // tag/selector/源码位置说全了；再叠一个标签会和面包屑/大标题抢同一块顶部空间。
-    drawSpotlight();
+    // 这里**不再**调用 drawSpotlight()：外部一个像素都不动。
+    // 也不再画元素标签：身份信息由底部状态胶囊（设计模式 · 已选 N 个 (tag#id)）说清。
   }
 
   function drawHover(el) {
-    clearMarks();
+    // 只重画 hover 这一层；选中层原地不动（否则鼠标一动呼吸灯就重启一次）。
+    dropMarks('hover');
     if (el) {
       makeMark('hover', rectOf(el));
     }
-    for (var i = 0; i < state.selected.length; i++) {
-      makeMark('sel', rectOf(state.selected[i]));
-    }
+    ensureSelMarks(); // 拖拽的 clearMarks 可能把选中层清掉过：数量不匹配时补回来
   }
 
   // ————————————————————————— 上报（唯一出口） —————————————————————————
@@ -402,6 +588,67 @@
       srcBase: cfg.srcBase || '',
       nonce: cfg.nonce || ''
     };
+  }
+
+  // ——————————————— design_action：工具条/菜单 → 宿主的唯一上行通道 ———————————————
+  //
+  // 与 context_action 的分工（产品边界，别混）：
+  //   · context_action = **元素级动作**，右键菜单的既有契约（reference / focus_text /
+  //     focus_color / focus_font-size / parent / copy_selector / open_source），一个名字
+  //     都不能改。
+  //   · design_action = **模式与全局入口**：select | hand | text | comment | ask |
+  //     properties | reload | exit。其中 comment 是 design4 的 comment 模式（一条带选区的
+  //     prompt），properties 由状态胶囊触发，exit 由工具条右侧的「退出设计」触发
+  //     （右键菜单里没有退出；页面只发意图，真正的退出由宿主做）。
+  // 两者都只描述"用户点了什么 + 当前选区是谁"，副作用（剪贴板、打开源码、重载、展开
+  // 属性面板、退出设计、发对话）全在宿主做 —— 页面拿不到这些能力，也不该拿。
+  //
+  // 每条都带 tool / phase / count：宿主可以只看 tool 镜像工具状态，也可以按 phase 区分
+  // "用户切了工具"（phase:tool）与"用户用这个工具点了元素"（phase:element）。
+  function designTargetInfo() {
+    var el = state.selected.length ? state.selected[0] : null;
+    var selectors = [];
+    for (var i = 0; i < state.selected.length; i++) {
+      selectors.push(cssPath(state.selected[i]));
+    }
+    var text = '';
+    if (el) {
+      try {
+        text = clipText(el.textContent).text.slice(0, 80);
+      } catch (e) {
+        text = '';
+      }
+    }
+    return {
+      selector: el ? cssPath(el) : '',
+      tag: el ? (el.tagName || '').toLowerCase() : '',
+      dataSrc: el && el.getAttribute ? el.getAttribute('data-src') || '' : '',
+      text: text,
+      count: state.selected.length,
+      selectors: selectors,
+      kind: state.selectedKind || ''
+    };
+  }
+
+  function sendDesignAction(action, extra) {
+    var payload = basePayload();
+    payload.action = action;
+    payload.tool = state.tool;
+    var info = designTargetInfo();
+    for (var k in info) {
+      if (Object.prototype.hasOwnProperty.call(info, k)) {
+        payload[k] = info[k];
+      }
+    }
+    if (extra) {
+      for (var e in extra) {
+        if (Object.prototype.hasOwnProperty.call(extra, e)) {
+          payload[e] = extra[e];
+        }
+      }
+    }
+    send('design_action', payload);
+    return payload;
   }
 
   function clipText(s) {
@@ -1240,30 +1487,565 @@
     });
   }
 
+  // —— 设计模式的状态胶囊（工具条上方）——
+  //
+  // 它是"当前选区"的回显（不是一条只播报一次的通知），也是属性面板的入口：
+  // 点一下 = design_action properties（宿主展开属性面板并聚焦）。
   function pillEl() {
     var ov = ensureOverlay();
     var root = ov.root || ov.host; // 旧 WebView 没有 shadow root：退化成 light DOM
     var el = root.querySelector ? root.querySelector('#hai-design-pill') : null;
     if (!el) {
-      el = document.createElement('div');
+      el = document.createElement('button');
+      el.type = 'button';
       el.id = 'hai-design-pill';
+      // 保留 .hai-design-pill 这个类名：页面侧/测试里可能按它找胶囊（id 一样好用，
+      // 但类名不花任何代价，能留就留）。
+      el.className = 'hai-pill hai-design-pill';
       el.setAttribute('aria-live', 'polite');
-      el.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);' +
-        'background:#111;color:#fff;font:12px/1.6 system-ui,-apple-system,sans-serif;' +
-        'padding:6px 12px;border-radius:999px;z-index:2147483647;pointer-events:none;white-space:nowrap';
+      el.style.cssText = 'position:fixed;left:50%;bottom:' + (TB_BOTTOM + TB_HEIGHT + 10) + 'px;' +
+        'transform:translateX(-50%);display:none;';
+      applyPalette(el, themeOf() === 'dark');
+      var dot = document.createElement('span');
+      dot.className = 'hai-pill-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      var txt = document.createElement('span');
+      txt.className = 'hai-pill-txt';
+      el.appendChild(dot);
+      el.appendChild(txt);
+      el.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        // 没有选区时点它没有意义：宁可什么都不发，也不发一条"空属性"给宿主。
+        if (!state.selected.length) {
+          return;
+        }
+        sendDesignAction('properties', { phase: 'pill' });
+      });
       root.appendChild(el);
     }
     return el;
   }
 
-  function selectionLabel() {
+  // 状态文案（参考图的格式）：设计模式 · 已选 N 个 (tag#id)
+  function statusText() {
     if (!state.selected.length) {
-      return '';
+      return '设计模式 · 点击选择元素';
     }
-    var el = state.selected[0];
-    var tag = (el.tagName || '').toLowerCase();
-    var t = clipText(el.textContent).text.slice(0, 24);
-    return t ? tag + ' · ' + t : tag;
+    if (state.selected.length === 1) {
+      return '设计模式 · 已选 1 个 (' + crumbOf(state.selected[0]) + ')';
+    }
+    return '设计模式 · 已选 ' + state.selected.length + ' 个';
+  }
+
+  // —— 设计模式工具条（页面内悬浮，不是宿主底部 dock）——
+  //
+  // 为什么画在页面里：WebContentsView 恒合成在宿主 DOM 之上，宿主画的浮层会被预览
+  // 画面盖住。工具条必须"贴着被编辑的页面"，所以它只能是页面内的元素 —— 这也正好
+  // 让它天然浮在内容之上、又不占页面布局。
+  //
+  // 只有工具条自己开 pointer-events:auto（宿主 div 是 none），条外一个像素都不挡。
+  //
+  // 工具集刻意只有三件：select / hand / text。note / frame / arrow 这类画布工具属于
+  // 设计工具，不属于 Design Mode（它改的是**已有页面**的文案与样式），渲染出来只会是
+  // 假入口 —— 点了没反应比没有更糟。
+
+  function currentToolbar() {
+    if (!overlay) {
+      return null;
+    }
+    var root = overlay.root || overlay.host;
+    return root.querySelector ? root.querySelector('#hai-design-toolbar') : null;
+  }
+
+  function tbSep() {
+    var s = document.createElement('span');
+    s.className = 'hai-tb-sep';
+    s.setAttribute('aria-hidden', 'true');
+    return s;
+  }
+
+  function tbButton(toolbar, kind, id, opts) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    var o = opts || {};
+    b.className = 'hai-tb-btn' + (o.primary ? ' hai-tb-primary' : '');
+    b.setAttribute('data-hai-' + kind, id);
+    b.setAttribute('title', o.title || id);
+    b.setAttribute('data-hai-title', o.title || id);
+    b.setAttribute('aria-label', o.title || id);
+    if (kind === 'tool') {
+      b.setAttribute('aria-pressed', 'false');
+    }
+    if (o.icon) {
+      b.appendChild(iconSvg(o.icon));
+    }
+    if (o.text) {
+      var t = document.createElement('span');
+      t.textContent = o.text;
+      b.appendChild(t);
+    }
+    toolbar.appendChild(b);
+    return b;
+  }
+
+  function toolbarEl() {
+    var ov = ensureOverlay();
+    var root = ov.root || ov.host;
+    var el = root.querySelector ? root.querySelector('#hai-design-toolbar') : null;
+    if (el) {
+      return el;
+    }
+    el = document.createElement('div');
+    el.id = 'hai-design-toolbar';
+    el.className = 'hai-tb hai-design-toolbar';
+    el.setAttribute('role', 'toolbar');
+    el.setAttribute('aria-label', '设计工具');
+    el.style.cssText = 'bottom:' + TB_BOTTOM + 'px;display:none;';
+    applyPalette(el, themeOf() === 'dark');
+    tbButton(el, 'tool', 'select', { icon: 'pointer', title: '选择 (V)' });
+    tbButton(el, 'tool', 'hand', { icon: 'hand', title: '抓手 (H)：暂停点选，页面可以正常滚动' });
+    tbButton(el, 'tool', 'text', { icon: 'text', title: '文本 (T)：点元素改文案' });
+    el.appendChild(tbSep());
+    // 评论 = design4 的 comment 模式：选一个区域 → 写一句 → 交给宿主走 Ask 同一条链路。
+    // 工具条只做"模式与全局入口"，元素级编辑（改文案/改颜色/改字号）只在右键菜单里。
+    tbButton(el, 'act', 'comment', { icon: 'comment', title: '评论：对当前选区写一条评论' });
+    tbButton(el, 'act', 'more', { icon: 'more', title: '更多' });
+    el.appendChild(tbSep());
+    tbButton(el, 'act', 'ask-agent', { primary: true, icon: 'spark', text: 'Ask Agent', title: 'Ask Agent：带着当前选区提问' });
+    el.appendChild(tbSep());
+    // 退出设计是**唯一**常驻 chrome 里的退出入口（右键菜单里没有退出）。
+    // 页面只发 design_action exit，真正的退出由宿主做（它才知道 wanted/enabled 的账）。
+    tbButton(el, 'act', 'exit', { icon: 'exit', title: '退出设计模式 (Esc)' });
+    el.addEventListener('click', onToolbarClick);
+    root.appendChild(el);
+    return el;
+  }
+
+  // 窄视口密度：<900px 时 Ask Agent 收成「图标 + Ask」。
+  //
+  // 为什么按视口宽度而不是"量一次有没有溢出"：溢出判据要先布局再改文案，会闪一帧；
+  // 而 800–900px 是必须完整显示的现实区间（截图验收就是 877px）。title/aria-label
+  // 始终是完整的 "Ask Agent：…"，短标签只影响视觉，不丢语义。
+  function syncToolbarDensity() {
+    var tb = currentToolbar();
+    if (!tb) {
+      return;
+    }
+    var compact = viewportSize().w < 900;
+    tb.setAttribute('data-compact', compact ? '1' : '0');
+    var label = tb.querySelector ? tb.querySelector('.hai-tb-primary span') : null;
+    if (label) {
+      var want = compact ? 'Ask' : 'Ask Agent';
+      if (label.textContent !== want) {
+        label.textContent = want;
+      }
+    }
+  }
+
+  function showToolbar() {
+    if (!state.design) {
+      return;
+    }
+    var tb = toolbarEl();
+    applyToolState(tb);
+    syncToolbarTargets();
+    syncToolbarDensity();
+    tb.style.display = 'flex';
+  }
+
+  function hideToolbar() {
+    hideMoreMenu();
+    hideCommentComposer();
+    var tb = currentToolbar();
+    if (tb) {
+      tb.style.display = 'none';
+    }
+  }
+
+  // 依赖选区的入口（目前只有「评论」）在没有选区时禁用：按钮在那儿却点了没反应，
+  // 比不渲染更像假按钮。Ask Agent 不禁用 —— 不带选区提问是合法用法。
+  function syncToolbarTargets() {
+    var tb = currentToolbar();
+    if (!tb || !tb.querySelector) {
+      return;
+    }
+    var has = state.selected.length > 0;
+    var names = ['comment'];
+    for (var i = 0; i < names.length; i++) {
+      var b = tb.querySelector('[data-hai-act="' + names[i] + '"]');
+      if (!b) {
+        continue;
+      }
+      b.disabled = !has;
+      b.setAttribute('aria-disabled', has ? 'false' : 'true');
+      var base = b.getAttribute('data-hai-title') || b.getAttribute('title') || '';
+      b.title = has ? base : '先选一个元素';
+    }
+  }
+
+  function applyToolState(tb) {
+    var btns = tb.querySelectorAll ? tb.querySelectorAll('[data-hai-tool]') : [];
+    for (var i = 0; i < btns.length; i++) {
+      var on = btns[i].getAttribute('data-hai-tool') === state.tool;
+      btns[i].setAttribute('aria-pressed', on ? 'true' : 'false');
+      if (on) {
+        btns[i].classList.add('on');
+      } else {
+        btns[i].classList.remove('on');
+      }
+    }
+  }
+
+  // setTool 是工具切换的**唯一出口**：工具条按钮、快捷键 V/H/T、
+  // `__HAI_INSPECTOR__.setTool`（宿主/测试）都走它。
+  //
+  // silent=true 只改页面侧状态、不发消息（退出设计时复位用：那时宿主已经在关了）。
+  function setTool(tool, silent) {
+    var t = tool === 'hand' || tool === 'text' ? tool : 'select';
+    var changed = state.tool !== t;
+    state.tool = t;
+    applyCursor();
+    hideMoreMenu();
+    hideCommentComposer();
+    var tb = currentToolbar();
+    if (tb) {
+      applyToolState(tb);
+    }
+    if (changed && !silent) {
+      // 工具切换也是一条 design_action（action = select|hand|text, phase = tool）：
+      // 宿主据此镜像状态（比如暂时收起自己的点选光标）。工具本身的行为在页面侧已经
+      // 生效，所以宿主不回执也不影响可用性。
+      sendDesignAction(t, { phase: 'tool' });
+    }
+    return t;
+  }
+
+  // 光标是工具的唯一"页面侧可见副作用"：抓手必须让页面看起来是能抓的，
+  // 文本工具必须是 I 型（点下去之前用户就得知道会发生什么）。
+  function applyCursor() {
+    if (!state.enabled) {
+      return;
+    }
+    var c = state.tool === 'hand' ? 'grab' : state.tool === 'text' ? 'text' : 'crosshair';
+    try {
+      document.documentElement.style.cursor = c;
+    } catch (e) {
+      /* 忽略 */
+    }
+  }
+
+  function onToolbarClick(ev) {
+    var t = ev.target;
+    // 点在 SVG / path 上：一路往上找到按钮（shadow 内部的 parentNode 链）。
+    while (t && t !== ev.currentTarget &&
+      !(t.getAttribute && (t.getAttribute('data-hai-tool') || t.getAttribute('data-hai-act')))) {
+      t = t.parentNode;
+    }
+    if (!t || !t.getAttribute) {
+      return;
+    }
+    var tool = t.getAttribute('data-hai-tool');
+    if (tool) {
+      ev.preventDefault();
+      setTool(tool);
+      return;
+    }
+    var act = t.getAttribute('data-hai-act');
+    if (!act) {
+      return;
+    }
+    ev.preventDefault();
+    if (act === 'comment') {
+      // 再点一次 = 收起（和 more 一样是开关），不另造"关闭评论"的入口。
+      if (currentPopover()) {
+        hideCommentComposer();
+      } else {
+        openCommentComposer();
+      }
+      return;
+    }
+    hideCommentComposer();
+    if (act === 'more') {
+      toggleMoreMenu();
+      return;
+    }
+    hideMoreMenu();
+    if (act === 'ask-agent') {
+      sendDesignAction('ask', { intent: 'agent', phase: 'button' });
+      return;
+    }
+    if (act === 'exit') {
+      // 不在这里 setDesign(false)：退出是宿主的决定（它要清 wanted/关面板/可能还要
+      // 处理未落盘草稿）。页面擅自退出会让宿主状态与页面分叉。
+      sendDesignAction('exit', { phase: 'button' });
+      return;
+    }
+  }
+
+  // —— 工具条的「更多…」——
+  //
+  // 这里只放**全局**动作（重载 / 清空选区）：元素级动作（复制选择器 / 打开源码）
+  // 在右键菜单里，退出设计在宿主 dock 的状态条上 —— 两处都不在这里重复。
+  // 菜单复用右键菜单的同一套样式，位置贴着 more 按钮往上弹（工具条在底部）。
+  function currentMoreMenu() {
+    if (!overlay) {
+      return null;
+    }
+    var root = overlay.root || overlay.host;
+    return root.querySelector ? root.querySelector('#hai-design-more') : null;
+  }
+
+  function hideMoreMenu() {
+    var el = currentMoreMenu();
+    if (!el) {
+      return false;
+    }
+    if (el.parentNode) {
+      el.parentNode.removeChild(el);
+    }
+    return true;
+  }
+
+  function toggleMoreMenu() {
+    if (currentMoreMenu()) {
+      hideMoreMenu();
+      return;
+    }
+    showMoreMenu();
+  }
+
+  function onMorePick(action) {
+    hideMoreMenu();
+    if (action === 'clear') {
+      // 纯页面侧动作（清空选区 → selection_changed kind:none，宿主已认识），
+      // 不需要再发一条 design_action 让宿主猜。
+      clearSelection();
+      return;
+    }
+    sendDesignAction(action, { phase: 'more' });
+  }
+
+  function showMoreMenu() {
+    hideMoreMenu();
+    hideCommentComposer();
+    var tb = currentToolbar();
+    if (!tb) {
+      return;
+    }
+    var ov = ensureOverlay();
+    var root = ov.root || ov.host;
+    var menu = document.createElement('div');
+    menu.id = 'hai-design-more';
+    menu.className = 'hai-ctx hai-more hai-ctx-obsidian';
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', '更多');
+    applyPalette(menu, themeOf() === 'dark');
+    // 只放**全局**动作：元素级的复制选择器/在源代码中打开属于右键菜单，
+    // 退出设计属于宿主 dock 的状态条（唯一出口）—— 两处都不在这里重复。
+    ctxButton(menu, '重新加载', 'reload', { icon: 'reload', key: '⌘R', pick: onMorePick });
+    ctxButton(menu, '清空选区', 'clear', { icon: 'exit', key: 'Esc', pick: onMorePick, disabled: !state.selected.length });
+    menu.addEventListener('keydown', onMenuKeyDown);
+    root.appendChild(menu);
+    // 位置：以 more 按钮为锚，先量再摆（菜单宽度是固定的，但视口可能很窄）。
+    var btn = tb.querySelector ? tb.querySelector('[data-hai-act="more"]') : null;
+    var anchor = (btn || tb).getBoundingClientRect();
+    var r = menu.getBoundingClientRect();
+    var vp = viewportSize();
+    var left = anchor.left + anchor.width / 2 - r.width / 2;
+    left = Math.max(8, Math.min(left, vp.w - r.width - 8));
+    var top = anchor.top - r.height - 8;
+    if (top < 8) {
+      top = Math.min(vp.h - r.height - 8, anchor.bottom + 8);
+    }
+    menu.style.left = Math.round(left) + 'px';
+    menu.style.top = Math.round(Math.max(8, top)) + 'px';
+    var first = menu.querySelector ? menu.querySelector('.hai-ctx-item') : null;
+    if (first) {
+      first.focus();
+    }
+  }
+
+  // —— 评论 composer（design4 的 comment 模式）——
+  //
+  // 「选中一个区域 → 写一条 comment → 按 comment 改对应区域」：页面只负责收文字、
+  // 把"文字 + 当前选区"一起发出去。真正的对话/改稿在宿主，走与 Ask Agent 同一条链路
+  // （design_action comment 的 payload 就是一条带选区的 prompt）。
+  //
+  // 为什么是页面内浮层：它必须贴着被评论的元素出现（预览是 WebContentsView，宿主 DOM
+  // 盖不上去）；也因为输入框要在页面这一侧拿到焦点，用户才不会"点评论 → 焦点跑到别处"。
+  function currentPopover() {
+    if (!overlay) {
+      return null;
+    }
+    var root = overlay.root || overlay.host;
+    return root.querySelector ? root.querySelector('#hai-design-comment') : null;
+  }
+
+  function hideCommentComposer() {
+    var pop = currentPopover();
+    if (!pop) {
+      return false;
+    }
+    if (pop.parentNode) {
+      pop.parentNode.removeChild(pop);
+    }
+    return true;
+  }
+
+  function openCommentComposer() {
+    if (!state.selected.length) {
+      return false; // 没有选区就没有评论对象（按钮此时也是 disabled）
+    }
+    var existing = currentPopover();
+    if (existing) {
+      var ta0 = existing.querySelector ? existing.querySelector('.hai-pop-ta') : null;
+      if (ta0) {
+        ta0.focus();
+      }
+      return true;
+    }
+    var tb = currentToolbar();
+    if (!tb) {
+      return false;
+    }
+    var ov = ensureOverlay();
+    var root = ov.root || ov.host;
+    hideMoreMenu();
+    var pop = document.createElement('div');
+    pop.id = 'hai-design-comment';
+    pop.className = 'hai-pop hai-comment';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', '评论');
+    applyPalette(pop, themeOf() === 'dark');
+
+    var head = document.createElement('div');
+    head.className = 'hai-pop-head';
+    var strong = document.createElement('b');
+    strong.textContent = '评论 · ' + crumbOf(state.selected[0]);
+    head.appendChild(strong);
+    pop.appendChild(head);
+
+    var ta = document.createElement('textarea');
+    ta.className = 'hai-pop-ta';
+    ta.setAttribute('aria-label', '评论内容');
+    ta.setAttribute('placeholder', '说这条评论：要改什么？（⌘↵ 发送）');
+    pop.appendChild(ta);
+
+    var foot = document.createElement('div');
+    foot.className = 'hai-pop-foot';
+    var hint = document.createElement('span');
+    hint.className = 'hai-pop-hint';
+    hint.textContent = '⌘↵ 发送 · Esc 取消';
+    var cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'hai-btn';
+    cancel.setAttribute('data-hai-pop', 'cancel');
+    cancel.textContent = '取消';
+    var sendBtn = document.createElement('button');
+    sendBtn.type = 'button';
+    sendBtn.className = 'hai-btn primary';
+    sendBtn.setAttribute('data-hai-pop', 'send');
+    sendBtn.textContent = '发送';
+    sendBtn.disabled = true; // 空评论不发：发送键从"不可用"开始，输入后才亮
+    foot.appendChild(hint);
+    foot.appendChild(cancel);
+    foot.appendChild(sendBtn);
+    pop.appendChild(foot);
+
+    function sync() {
+      sendBtn.disabled = String(ta.value || '').trim().length === 0;
+    }
+    function submit() {
+      var text = String(ta.value || '').trim();
+      if (!text) {
+        return;
+      }
+      // payload 就是宿主需要的那条 prompt：comment 文本 + 当前选区身份。
+      // elementText 单独带上（不覆盖 text）：宿主拼 prompt 时两边都可能要用。
+      sendDesignAction('comment', { text: text, elementText: designTargetInfo().text, phase: 'composer' });
+      hideCommentComposer();
+    }
+    ta.addEventListener('input', sync);
+    ta.addEventListener('keydown', function (ev) {
+      // 输入框里的按键属于输入框：别让页面的 V/H/T、↑↓ 快捷键看到。
+      ev.stopPropagation();
+      if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) {
+        ev.preventDefault();
+        submit();
+        return;
+      }
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        hideCommentComposer();
+      }
+    });
+    cancel.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      hideCommentComposer();
+    });
+    sendBtn.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      submit();
+    });
+    pop.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        hideCommentComposer();
+      }
+    });
+
+    root.appendChild(pop);
+    // 位置：贴在评论按钮正上方（工具条在底部，往下弹一定出屏）。
+    var btn = tb.querySelector ? tb.querySelector('[data-hai-act="comment"]') : null;
+    var anchorRect = (btn || tb).getBoundingClientRect();
+    var r = pop.getBoundingClientRect();
+    var vp = viewportSize();
+    var left = anchorRect.left + anchorRect.width / 2 - r.width / 2;
+    left = Math.max(8, Math.min(left, vp.w - r.width - 8));
+    var top = anchorRect.top - r.height - 8;
+    if (top < 8) {
+      top = Math.min(vp.h - r.height - 8, anchorRect.bottom + 8);
+    }
+    pop.style.left = Math.round(left) + 'px';
+    pop.style.top = Math.round(Math.max(8, top)) + 'px';
+    ta.focus();
+    return true;
+  }
+
+  // showPill 每次都重写文案：胶囊是"当前选区"的回显，不是一条只播报一次的通知。
+  function showPill() {
+    if (!state.design) {
+      return;
+    }
+    showToolbar(); // 胶囊和工具条同生同死：任何"该显示胶囊"的路径都该有工具条
+    var el = pillEl();
+    var txt = el.querySelector ? el.querySelector('.hai-pill-txt') : null;
+    var text = statusText();
+    if (txt) {
+      txt.textContent = text;
+    } else {
+      el.textContent = text;
+    }
+    el.setAttribute('data-has-target', state.selected.length ? '1' : '0');
+    syncToolbarTargets();
+    el.setAttribute('aria-label', state.selected.length ? text + '，打开属性面板' : text);
+    el.style.display = 'flex';
+  }
+
+  function hidePill() {
+    hideToolbar();
+    if (!overlay) {
+      return;
+    }
+    var root = overlay.root || overlay.host;
+    var el = root.querySelector ? root.querySelector('#hai-design-pill') : null;
+    if (el) {
+      el.style.display = 'none';
+    }
   }
 
   // 面包屑：从根到当前元素的一条短路径（最多 4 层 + …）。用标签/ID/首个 class，
@@ -1301,106 +2083,9 @@
     return parts.join(' › ');
   }
 
-  // 左上角面包屑（§5.3）：每一段可点，点祖先 = 选中它。放在 Shadow DOM 里，
-  // 不污染页面；宿主 pointer-events:none，只有这条自己开 auto。
-  function crumbEl() {
-    var ov = ensureOverlay();
-    var root = ov.root || ov.host;
-    var el = root.querySelector ? root.querySelector('#hai-design-crumb') : null;
-    if (!el) {
-      el = document.createElement('div');
-      el.id = 'hai-design-crumb';
-      el.style.cssText = 'position:fixed;left:12px;top:12px;max-width:calc(100vw - 24px);' +
-        'background:rgba(17,17,17,.92);color:#fff;font:11px/1.6 system-ui,-apple-system,sans-serif;' +
-        'padding:4px 8px;border-radius:6px;z-index:2147483646;pointer-events:auto;' +
-        'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:none';
-      root.appendChild(el);
-    }
-    return el;
-  }
-
-  function hideCrumb() {
-    if (!overlay) {
-      return;
-    }
-    var root = overlay.root || overlay.host;
-    var el = root.querySelector ? root.querySelector('#hai-design-crumb') : null;
-    if (el) {
-      el.style.display = 'none';
-    }
-  }
-
-  function renderCrumb() {
-    if (!state.design || state.selected.length !== 1 || state.selectedKind !== 'element') {
-      hideCrumb();
-      return;
-    }
-    var el = crumbEl();
-    el.textContent = '';
-    var chain = breadcrumbChain(state.selected[0]);
-    for (var i = 0; i < chain.length; i++) {
-      if (i > 0) {
-        var sep = document.createElement('span');
-        sep.textContent = ' › ';
-        sep.style.cssText = 'color:#8b949e';
-        el.appendChild(sep);
-      }
-      if (!chain[i]) {
-        var more = document.createElement('span');
-        more.textContent = '…';
-        more.style.cssText = 'color:#8b949e';
-        el.appendChild(more);
-        continue;
-      }
-      var seg = document.createElement('span');
-      var isLast = i === chain.length - 1;
-      seg.setAttribute('data-crumb', String(i));
-      seg.textContent = crumbOf(chain[i]);
-      seg.style.cssText = isLast
-        ? 'color:#fff;font-weight:600'
-        : 'color:#9ecbff;cursor:pointer;text-decoration:underline dotted';
-      if (!isLast) {
-        seg.addEventListener('click', (function (target) {
-          return function (ev) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            selectElement(target, 'breadcrumb');
-          };
-        })(chain[i]));
-      }
-      el.appendChild(seg);
-    }
-    el.style.display = 'block';
-  }
-
-  // showPill 每次都重写文案：胶囊是"当前选区"的回显，不是一条只播报一次的通知。
-  function showPill() {
-    if (!state.design) {
-      return;
-    }
-    var el = pillEl();
-    if (state.selected.length) {
-      var label = selectionLabel();
-      el.textContent = '设计模式 · 已选 ' + state.selected.length + ' 个' +
-        (label ? '（' + label + '）' : '') + ' · ↑↓ 层级 · Esc 清空';
-    } else {
-      el.textContent = '设计模式 · 点击选择元素 · Esc 退出';
-    }
-    el.style.display = 'block';
-    renderCrumb();
-  }
-
-  function hidePill() {
-    hideCrumb();
-    if (!overlay) {
-      return;
-    }
-    var root = overlay.root || overlay.host;
-    var el = root.querySelector ? root.querySelector('#hai-design-pill') : null;
-    if (el) {
-      el.style.display = 'none';
-    }
-  }
+  // 页面内面包屑（#hai-design-crumb）已删除：Design Mode 只保留底部悬浮工具条，
+  // 不再有第二个常驻 chrome。层级的只读字符串仍由 breadcrumbOf() 提供（宿主/测试用），
+  // 但不再渲染成 DOM —— 点祖先改用右键菜单的「选中父级」。
 
   // —— 右键操作栏（D2-B / UX）——
   //
@@ -1424,68 +2109,160 @@
     return true;
   }
 
-  function onMenuKeyDown(ev) {
-    var menu = currentMenu();
-    if (!menu) {
-      return;
-    }
-    var items = [];
-    var all = menu.querySelectorAll('.hai-ctx-item');
+  // 两个菜单（右键菜单 / 工具条的「更多…」）共用这一套键盘处理：
+  // ↑↓ 在项之间移动、Home/End 到首尾、Enter/Space 由原生 button 触发 click、
+  // Esc 收起。菜单自己可能是那个菜单，所以用 currentTarget 而不是按 id 去找。
+  function menuItems(menu) {
+    var out = [];
+    var all = menu.querySelectorAll ? menu.querySelectorAll('.hai-ctx-item') : [];
     for (var i = 0; i < all.length; i++) {
-      items.push(all[i]);
+      out.push(all[i]);
     }
+    return out;
+  }
+
+  // 当前焦点项的下标。closed shadow 的 document.activeElement 会被重定向成 host，
+  // 所以要从菜单所在的 shadow root 读；读不到就退回上一次记住的下标（键盘激活必须
+  // 有一个确定的 focusIndex，不能"看起来在哪儿就在哪儿"）。
+  function menuFocusIndex(menu, items) {
+    var root = menu.getRootNode ? menu.getRootNode() : null;
+    var active = root && root.activeElement ? root.activeElement : null;
+    var at = items.indexOf(active);
+    if (at >= 0) {
+      return at;
+    }
+    var last = typeof menu.__haiIndex === 'number' ? menu.__haiIndex : 0;
+    return Math.max(0, Math.min(last, items.length - 1));
+  }
+
+  function focusMenuItem(menu, items, idx) {
     if (!items.length) {
       return;
     }
-    // closed shadow 的 document.activeElement 会被重定向成 host；要从菜单所在的
-    // shadow root 读真正的焦点项，否则 ↓ 每次都只回到第一项。
-    var root = menu.getRootNode ? menu.getRootNode() : null;
-    var active = root && root.activeElement ? root.activeElement : document.activeElement;
-    var at = items.indexOf(active);
+    var n = ((idx % items.length) + items.length) % items.length;
+    menu.__haiIndex = n;
+    items[n].focus();
+  }
+
+  // 键盘激活：**不依赖原生按钮的 Enter/Space 默认动作**。
+  //
+  // 为什么：真机（Electron + webContents.sendInputEvent）上 Enter 不会产生原生 click，
+  // 菜单看起来"按了没反应"；而且各引擎的原生时机还不一样（Enter 在 keydown、Space 在
+  // keyup）。所以这里自己取 focusIndex → 调该项的 click()（与鼠标点击走**同一条**处理器）。
+  //
+  // 防重：合成 click 之后打一个时间戳，ctxButton 的 click 处理器会丢掉紧随其后的原生
+  // click —— 否则一次 Enter 会跑两遍（真机/真浏览器都可能）。
+  function activateMenuItem(menu, items) {
+    var idx = menuFocusIndex(menu, items);
+    var item = items[idx];
+    if (!item || item.disabled) {
+      return false;
+    }
+    menu.__haiIndex = idx;
+    // 先把上一枚时间戳清掉：这一次合成的 click 绝不能被"上一次键盘激活"的戳挡掉。
+    menu.__haiKeyAt = 0;
+    item.click();
+    menu.__haiKeyAt = Date.now(); // 在 click() 之后打戳：挡住浏览器随后补发的原生 click
+    return true;
+  }
+
+  function onMenuKeyDown(ev) {
+    var menu = ev.currentTarget;
+    if (!menu || !menu.querySelectorAll) {
+      return;
+    }
+    var items = menuItems(menu);
+    if (!items.length) {
+      return;
+    }
+    var at = menuFocusIndex(menu, items);
     if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
       ev.preventDefault();
       ev.stopPropagation();
-      var step = ev.key === 'ArrowDown' ? 1 : -1;
-      var next = at < 0 ? 0 : (at + step + items.length) % items.length;
-      items[next].focus();
+      focusMenuItem(menu, items, at + (ev.key === 'ArrowDown' ? 1 : -1));
       return;
     }
     if (ev.key === 'Home' || ev.key === 'End') {
       ev.preventDefault();
       ev.stopPropagation();
-      items[ev.key === 'Home' ? 0 : items.length - 1].focus();
+      focusMenuItem(menu, items, ev.key === 'Home' ? 0 : items.length - 1);
+      return;
+    }
+    if (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'Spacebar') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      activateMenuItem(menu, items);
       return;
     }
     if (ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
-      hideContextMenu();
+      if (menu.id === 'hai-design-more') {
+        hideMoreMenu();
+      } else {
+        hideContextMenu();
+      }
     }
   }
 
+  function ctxSep() {
+    var s = document.createElement('div');
+    s.className = 'hai-ctx-sep';
+    s.setAttribute('role', 'separator');
+    return s;
+  }
+
+  // ctxButton 同时服务右键菜单与「更多…」：
+  //   · 右键菜单：点击 → send('context_action', {action, selector, dataSrc, tag})，
+  //     action 名沿用既有契约（reference / focus_text / focus_color / focus_font-size /
+  //     parent / copy_selector / open_source / exit_design），宿主已按这套分派；
+  //   · 「更多…」：传 opts.pick，自己决定发什么（这里发 design_action）。
   function ctxButton(menu, label, action, opts) {
+    var o = opts || {};
     var b = document.createElement('button');
     b.type = 'button';
-    b.className = 'hai-ctx-item' + (opts && opts.primary ? ' primary' : '') + (opts && opts.danger ? ' danger' : '');
+    b.className = 'hai-ctx-item' + (o.primary ? ' primary' : '') + (o.danger ? ' danger' : '');
+    if (o.disabled) {
+      b.disabled = true;
+      b.setAttribute('aria-disabled', 'true');
+    }
     b.setAttribute('role', 'menuitem');
-    if (opts && opts.icon) {
+    b.setAttribute('data-hai-action', action);
+    // 文字图标（Aa / T）与 SVG 图标走同一个格子：**条件必须覆盖 iconText**，
+    // 否则只传 iconText 的行会整格没有图标（真机截图里「改字号」就是这么空掉的）。
+    if (o.icon || o.iconText) {
       var ico = document.createElement('span');
       ico.className = 'hai-ctx-ico';
-      ico.textContent = opts.icon;
+      if (o.iconText) {
+        ico.classList.add('txt');
+        ico.textContent = o.iconText;
+      } else {
+        ico.appendChild(iconSvg(o.icon));
+      }
       b.appendChild(ico);
     }
     var txt = document.createElement('span');
     txt.textContent = label;
     b.appendChild(txt);
-    if (opts && opts.key) {
+    if (o.key) {
       var k = document.createElement('span');
       k.className = 'hai-ctx-key';
-      k.textContent = opts.key;
+      k.textContent = o.key;
       b.appendChild(k);
     }
     b.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
+      // 键盘激活已经跑过这一项：浏览器若再补一条原生 click（Enter/Space 的默认动作），
+      // 丢掉它 —— 否则一次 Enter 会执行两遍。合成的那次 click 发生在打戳**之前**，
+      // 所以不会被这里挡住（见 activateMenuItem）。
+      if (menu.__haiKeyAt && Date.now() - menu.__haiKeyAt < 200) {
+        return;
+      }
+      if (o.pick) {
+        o.pick(action);
+        return;
+      }
       if (action === 'parent') {
         var parent = navParent(menu.__el);
         if (parent) {
@@ -1508,31 +2285,19 @@
 
   function showContextMenu(x, y, el) {
     hideContextMenu();
+    hideMoreMenu(); // 同一时刻只允许一个菜单
     var ov = ensureOverlay();
     var root = ov.root || ov.host;
     var menu = document.createElement('div');
     menu.id = 'hai-design-menu';
-    menu.className = 'hai-ctx';
+    menu.className = 'hai-ctx hai-ctx-obsidian';
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', '元素操作');
     menu.__el = el;
-    // 颜色直接对应用户当前主题的 ink/paper 令牌（--paper-3 / --ink / --ink-line-2 /
-    // --cinnabar-2），不是另造一套暖色。themeOf() 读的是 prefers-color-scheme；主进程
-    // 用 nativeTheme.themeSource 把应用主题同步给它，所以切亮/切暗菜单会一起变。
-    var dark = themeOf() === 'dark';
-    menu.style.setProperty('--ctx-bg', dark ? '#2e2622' : '#f5f2f0');
-    menu.style.setProperty('--ctx-fg', dark ? '#f0e9e4' : '#1b1917');
-    menu.style.setProperty('--ctx-item', dark ? '#ada19a' : '#5e5955');
-    menu.style.setProperty('--ctx-muted', dark ? '#ada19a' : '#5e5955');
-    menu.style.setProperty('--ctx-line', dark ? '#42382f' : '#d9d2cc');
-    menu.style.setProperty('--ctx-hover', dark ? '#231d1a' : '#eae5e1');
-    menu.style.setProperty('--ctx-accent', dark ? '#e68c74' : '#9e2c22');
-    menu.style.setProperty('--ctx-accent-weak', dark ? 'rgba(217,122,102,.14)' : 'rgba(178,58,44,.09)');
-    menu.style.setProperty('--ctx-accent-hover', dark ? 'rgba(217,122,102,.22)' : 'rgba(178,58,44,.14)');
-    menu.style.setProperty('--ctx-accent-border', dark ? 'rgba(217,122,102,.45)' : 'rgba(178,58,44,.42)');
-    menu.style.setProperty('--ctx-danger', dark ? '#e4746a' : '#c0392b');
-    menu.style.setProperty('--ctx-sans', '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif');
-    menu.style.setProperty('--ctx-mono', 'ui-monospace, "SF Mono", Menlo, Consolas, monospace');
+    // 黑曜石色板（深色）：底 #0a0a0d、边 #22222a、正文 #f2f2f3、次要 #9a9aa1、
+    // 强调 #8aa0ff。浅色是同一套关系的纸感版本。themeOf() 读 prefers-color-scheme，
+    // 主进程用 nativeTheme.themeSource 同步，所以切亮/切暗菜单会一起变。
+    applyPalette(menu, themeOf() === 'dark');
 
     var head = document.createElement('div');
     head.className = 'hai-ctx-head';
@@ -1543,22 +2308,25 @@
     if (src) head.appendChild(document.createTextNode('  ' + src));
     menu.appendChild(head);
 
-    ctxButton(menu, '引用到会话', 'reference', { primary: true, icon: '↗', key: '⌘↵' });
-    var sep1 = document.createElement('div'); sep1.className = 'hai-ctx-sep'; menu.appendChild(sep1);
-    ctxButton(menu, '改文案', 'focus_text', { icon: 'T' });
-    ctxButton(menu, '改颜色', 'focus_color', { icon: '◐' });
-    ctxButton(menu, '改字号', 'focus_font-size', { icon: 'Aa' });
-    ctxButton(menu, '选中父级', 'parent', { icon: '↑', key: '↑' });
-    var sep2 = document.createElement('div'); sep2.className = 'hai-ctx-sep'; menu.appendChild(sep2);
-    ctxButton(menu, '复制选择器', 'copy_selector', { icon: '⧉' });
-    ctxButton(menu, '在源码中打开', 'open_source', { icon: '</>' });
-    var sep3 = document.createElement('div'); sep3.className = 'hai-ctx-sep'; menu.appendChild(sep3);
-    ctxButton(menu, '退出设计模式', 'exit_design', { icon: '×', key: 'Esc', danger: true });
+    ctxButton(menu, '引用到会话', 'reference', { primary: true, icon: 'reference', key: '⌘↵' });
+    menu.appendChild(ctxSep());
+    ctxButton(menu, '改文案', 'focus_text', { icon: 'text', key: '↵' });
+    ctxButton(menu, '改颜色', 'focus_color', { icon: 'color' });
+    ctxButton(menu, '改字号', 'focus_font-size', { iconText: 'Aa' });
+    ctxButton(menu, '选中父级', 'parent', { icon: 'parent', key: '↑' });
+    menu.appendChild(ctxSep());
+    ctxButton(menu, '复制选择器', 'copy_selector', { icon: 'copy', key: '⌘C' });
+    ctxButton(menu, '在源码中打开', 'open_source', { icon: 'source' });
+    // 这里**没有**「退出设计模式」：退出只有宿主 dock 状态条一个出口（产品边界）。
+    // 元素级动作（引用/改文案/改颜色/改字号/选中父级/复制选择器/打开源码）才是这张
+    // 菜单的全部内容。
 
     root.appendChild(menu);
     var r = menu.getBoundingClientRect();
-    var left = Math.max(8, Math.min(x, (window.innerWidth || 0) - r.width - 8));
-    var top = Math.max(8, Math.min(y, (window.innerHeight || 0) - r.height - 8));
+    // 夹在视口内：右下角右键时菜单不能有一半出屏（x/y 是鼠标位置，不是左上角）。
+    var vp = viewportSize();
+    var left = Math.max(8, Math.min(x, vp.w - r.width - 8));
+    var top = Math.max(8, Math.min(y, vp.h - r.height - 8));
     menu.style.left = Math.round(left) + 'px';
     menu.style.top = Math.round(top) + 'px';
     menu.addEventListener('keydown', onMenuKeyDown);
@@ -1568,6 +2336,10 @@
 
   function onContextMenu(ev) {
     if (!state.enabled || !state.design) {
+      return;
+    }
+    // 抓手工具把右键还给页面（与左键一致：暂停点选 = 什么都不拦）。
+    if (state.tool === 'hand') {
       return;
     }
     if (overlay && overlay.host &&
@@ -1602,7 +2374,10 @@
     // 关引用模式 = 设计模式也一起关：design 是 enabled 的超集，留着 design=true
     // 会出现"点选不生效但胶囊还在"的半开状态。
     state.design = false;
-    hidePill();
+    hidePill(); // 胶囊 + 工具条 + 「更多…」一起收
+    // 工具复位成 select（silent：宿主已经在关了，不必再回一条 design_action）。
+    // 下次进设计模式从"点选"开始 —— 用户不该继承上次的抓手/文本工具。
+    setTool('select', true);
     clearSpotlight();
     // 还没落盘的乐观预览一起撤销：用户退出了设计模式，页面上的改动没有任何入口
     // 再提交，留着它就是在骗用户"已经改了"（落盘成功的那些会被新版本重载换掉）。
@@ -1690,7 +2465,6 @@
       }
     } else {
       clearMarks();
-      hideCrumb();
       showPill();
     }
     return hits;
@@ -1787,9 +2561,15 @@
     if (!state.enabled || ev.button !== 0) {
       return;
     }
-    // 覆盖层自己的控件（面包屑）：不要 preventDefault，否则段上的 click 可能收不到。
+    // 覆盖层自己的控件（面包屑/工具条）：不要 preventDefault，否则控件上的 click 可能收不到。
     if (overlay && overlay.host &&
         ((ev.composedPath && ev.composedPath().indexOf(overlay.host) >= 0) || ev.target === overlay.host)) {
+      return;
+    }
+    // 抓手工具：**什么都不拦**。用户明确说了"我现在不想选元素，我想滚页面/点链接"，
+    // 这时候再 preventDefault 就是在跟用户作对。不设 state.pointer，mouseup 也就
+    // 不会走 handleClick（那条路只在有 pointer 时才触发）。
+    if (state.tool === 'hand') {
       return;
     }
     var range = currentRange();
@@ -1828,6 +2608,15 @@
 
   function onMouseMove(ev) {
     if (!state.enabled) {
+      return;
+    }
+    // 抓手工具：不做 hover 高亮，也不往宿主发 hover（页面在"暂停点选"里应该安静）。
+    if (state.tool === 'hand') {
+      return;
+    }
+    // 指针在浮层自己身上（工具条 / 胶囊 / composer / 菜单）：不把"浮层下面的页面元素"
+    // 当成 hover 目标。否则鼠标划过工具条会一路给宿主发 hover，高亮还在浮层背后闪。
+    if (overlay && overlay.host && ev.composedPath && ev.composedPath().indexOf(overlay.host) >= 0) {
       return;
     }
     var p = state.pointer;
@@ -1954,13 +2743,35 @@
     return true;
   }
 
+  // 工具快捷键的护栏：在输入框/可编辑区里，V/H/T 是文字，不是工具切换。
+  // 用 composedPath 的第一段取真实目标：页面组件库常把 <input> 藏在 shadow 里，
+  // 到 document 时 ev.target 已经被重定向成宿主元素了。
+  function isEditableTarget(ev) {
+    var t = ev && ev.composedPath ? ev.composedPath()[0] || ev.target : ev && ev.target;
+    if (editableNode(t)) {
+      return true;
+    }
+    // closed shadow：事件路径在 document 这侧被截到 host，只能问 shadow root 的焦点。
+    var sr = overlay && overlay.root;
+    return !!(sr && sr.activeElement && editableNode(sr.activeElement));
+  }
+
+  function editableNode(t) {
+    if (!t || !t.tagName) {
+      return false;
+    }
+    var tag = String(t.tagName).toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t.isContentEditable === true;
+  }
+
   function onKeyDown(ev) {
     if (!state.enabled) {
       return;
     }
     // 菜单自己处理方向键/Esc：document capture 先到，不 return 会把 ↓ 当成"选子级"。
-    // closed shadow 里的 target 到 document 时被重定向成 host，必须看 composedPath。
-    var menu = currentMenu();
+    // closed shadow 里的 target 到 document 时被重定向成 host（composedPath 也被截断），
+    // 所以两条判据都要：路径里有菜单，或者焦点被重定向到了我们的 host。
+    var menu = currentMenu() || currentMoreMenu();
     var menuPath = menu && ev.composedPath ? ev.composedPath() : [];
     var inMenu = !!(menu && (menuPath.indexOf(menu) >= 0 || document.activeElement === overlayHost()));
     if (inMenu) {
@@ -1969,8 +2780,63 @@
     if (menu && ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
-      hideContextMenu();
+      if (menu.id === 'hai-design-more') {
+        hideMoreMenu();
+      } else {
+        hideContextMenu();
+      }
       return;
+    }
+    // 焦点在工具条/胶囊/评论输入框上（同样被重定向到 host）。
+    var ovRoot = overlay && overlay.root;
+    var ovFocus = ovRoot && ovRoot.activeElement ? ovRoot.activeElement : null;
+    if (ovFocus) {
+      var fTag = String(ovFocus.tagName || '').toUpperCase();
+      // 输入框在打字：方向键/空格/字母都属于它（Esc 由 composer 自己处理）。
+      if (fTag === 'INPUT' || fTag === 'TEXTAREA' || fTag === 'SELECT' || ovFocus.isContentEditable) {
+        return;
+      }
+    }
+    if (document.activeElement && document.activeElement === overlayHost()) {
+      if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+        var tb = currentToolbar();
+        var btns = tb && tb.querySelectorAll ? tb.querySelectorAll('[data-hai-tool],[data-hai-act]') : [];
+        var list = [];
+        for (var i = 0; i < btns.length; i++) {
+          list.push(btns[i]);
+        }
+        if (list.length) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          var root = tb.getRootNode ? tb.getRootNode() : null;
+          var cur = root && root.activeElement ? root.activeElement : null;
+          var at = list.indexOf(cur);
+          var step = ev.key === 'ArrowRight' ? 1 : -1;
+          var next = at < 0 ? 0 : (at + step + list.length) % list.length;
+          list[next].focus();
+        }
+        return;
+      }
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        hideMoreMenu();
+        if (document.activeElement && document.activeElement.blur) {
+          document.activeElement.blur();
+        }
+        return;
+      }
+    }
+    // 工具快捷键 V / H / T（工具条按钮的 title 里写着，就必须真的能用）。
+    // 输入框/可编辑区里的按键一律不抢：那是用户在打字，不是在选工具。
+    if (state.design && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      var key = String(ev.key || '').toLowerCase();
+      if ((key === 'v' || key === 'h' || key === 't') && !isEditableTarget(ev)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setTool(key === 'v' ? 'select' : key);
+        return;
+      }
     }
     if (state.design && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) {
       if (moveSelection(ev.key === 'ArrowUp' ? 'up' : 'down')) {
@@ -2012,10 +2878,14 @@
     if (!state.enabled) {
       return;
     }
-    // 覆盖层自己的点击（面包屑祖先段）不能被当成"点页面"吞掉：事件从 closed
-    // shadow root 重定向到 host，先放行，段上的 click 处理器才能跑。
+    // 覆盖层自己的点击（面包屑祖先段/工具条按钮）不能被当成"点页面"吞掉：事件从
+    // closed shadow root 重定向到 host，先放行，控件上的 click 处理器才能跑。
     if (overlay && overlay.host &&
         ((ev.composedPath && ev.composedPath().indexOf(overlay.host) >= 0) || ev.target === overlay.host)) {
+      return;
+    }
+    // 抓手工具：页面要能正常点（链接、按钮、表单）。这是它存在的理由。
+    if (state.tool === 'hand') {
       return;
     }
     ev.preventDefault();
@@ -2023,7 +2893,8 @@
   }
 
   function onDragStart(ev) {
-    if (state.enabled) {
+    // 抓手模式下页面自己的拖拽（比如地图、拖拽排序）必须还能用。
+    if (state.enabled && state.tool !== 'hand') {
       ev.preventDefault();
     }
   }
@@ -2176,6 +3047,11 @@
   }
 
   function handleClick(el, shift, alt) {
+    // 抓手工具绝不选元素（唯一入口的兜底：即使 mousedown 发生在切工具之前，
+    // mouseup 也不能把页面点成选区）。
+    if (state.tool === 'hand') {
+      return;
+    }
     var target = alt ? scopeCycle(el) : promote(el);
     if (!target) {
       return;
@@ -2210,6 +3086,15 @@
       count: refs.length,
       stack: alt
     });
+    // 文本工具：选完立刻请宿主展开属性面板并聚焦文案（design_action text）。
+    // 仍然照常选中元素 —— 用户看到的选区/面包屑/胶囊与选择工具完全一致，
+    // 区别只在"顺手把改文案的入口打开"。
+    if (state.tool === 'text' && !alt) {
+      sendDesignAction('text', {
+        phase: 'element',
+        textEditable: !!(target.children && target.children.length === 0)
+      });
+    }
   }
 
   // Alt+单击：同一点上轮换层叠节点（§14.9 第 3 条）。每点一次取下一层。
@@ -2252,18 +3137,14 @@
       }
     } else {
       ensureOverlay();
-      try {
-        document.documentElement.style.cursor = 'crosshair';
-      } catch (e) {
-        /* 忽略 */
-      }
+      // 光标由当前工具决定（crosshair / grab / text），不在这里写死。
+      applyCursor();
     }
   }
 
   function clearSelection() {
     state.selected = [];
     state.selectedKind = '';
-    hideCrumb();
     clearMarks();
     clearSpotlight();
     // 清空也是一次"选区变化"（kind:'none' + 空 refs），不另造一个只在页面侧存在的
@@ -2310,6 +3191,36 @@
   // 点菜单外任意位置：先收菜单，再让这次点击照常选元素。用 pointerdown 而不是
   // mousedown：触控板/笔也走同一条，且早于页面自己的 mousedown 处理器。
   function onDocPointerDown(ev) {
+    // 「更多…」与右键菜单一样：点外面就收。但**工具条自己不算外面** ——
+    // 否则再点一次 more 会先被这里收掉、click 又把它打开，菜单永远关不上。
+    var more = currentMoreMenu();
+    if (more) {
+      var mpath = ev.composedPath ? ev.composedPath() : [];
+      var mr = more.getBoundingClientRect();
+      var tb = currentToolbar();
+      var tr = tb ? tb.getBoundingClientRect() : null;
+      var insideMenu = mpath.indexOf(more) >= 0 ||
+        (ev.clientX >= mr.left && ev.clientX <= mr.right && ev.clientY >= mr.top && ev.clientY <= mr.bottom);
+      var inBar = (tr && ev.clientX >= tr.left && ev.clientX <= tr.right &&
+        ev.clientY >= tr.top && ev.clientY <= tr.bottom) || (tb && mpath.indexOf(tb) >= 0);
+      if (!insideMenu && !inBar) {
+        hideMoreMenu();
+      }
+    }
+    var pop = currentPopover();
+    if (pop) {
+      var ppath = ev.composedPath ? ev.composedPath() : [];
+      var pr = pop.getBoundingClientRect();
+      var popTb = currentToolbar();
+      var popTr = popTb ? popTb.getBoundingClientRect() : null;
+      var insidePop = ppath.indexOf(pop) >= 0 ||
+        (ev.clientX >= pr.left && ev.clientX <= pr.right && ev.clientY >= pr.top && ev.clientY <= pr.bottom);
+      var popInBar = (popTr && ev.clientX >= popTr.left && ev.clientX <= popTr.right &&
+        ev.clientY >= popTr.top && ev.clientY <= popTr.bottom) || (popTb && ppath.indexOf(popTb) >= 0);
+      if (!insidePop && !popInBar) {
+        hideCommentComposer();
+      }
+    }
     var menu = currentMenu();
     if (!menu) {
       return;
@@ -2337,8 +3248,39 @@
   document.addEventListener('dragstart', onDragStart, true);
   document.addEventListener('keydown', onKeyDown, true);
   // 滚动/改窗口大小时菜单的坐标就失效了：收起比让它飘在错的位置好。
-  window.addEventListener('scroll', hideContextMenu, true);
-  window.addEventListener('resize', hideContextMenu);
+  window.addEventListener('scroll', function () { hideMoreMenu(); hideContextMenu(); }, true);
+  window.addEventListener('resize', function () {
+    hideMoreMenu();
+    hideContextMenu();
+    syncToolbarDensity(); // 窄了就把 Ask Agent 收成 Ask（工具条不能因为文案溢出视口）
+  });
+  // 系统主题切换：工具条/胶囊是常驻元素，不会重建，得主动重刷色板（菜单每次新建，
+  // 天然跟着走）。没有 matchMedia 的引擎就只是不跟着变，不影响功能。
+  try {
+    var toneMq = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+    if (toneMq) {
+      var onTone = function () {
+        var dark = themeOf() === 'dark';
+        var tb = currentToolbar();
+        if (tb) {
+          applyPalette(tb, dark);
+        }
+        var p = overlay && (overlay.root || overlay.host).querySelector
+          ? (overlay.root || overlay.host).querySelector('#hai-design-pill')
+          : null;
+        if (p) {
+          applyPalette(p, dark);
+        }
+      };
+      if (toneMq.addEventListener) {
+        toneMq.addEventListener('change', onTone);
+      } else if (toneMq.addListener) {
+        toneMq.addListener(onTone);
+      }
+    }
+  } catch (e) {
+    /* 忽略：主题切换不是功能 */
+  }
   // 选区/聚光层是 fixed 的，但元素矩形会随滚动/布局变化。不重画就会看到
   // “框留在原地、内容已经滚走”。滚动事件用 rAF 合并：一次滚动只画一帧，
   // 捕获阶段覆盖页面内部滚动容器；resize 同样重画。
@@ -2387,6 +3329,170 @@
     }
   });
 
+  // 把一条浮层的"看起来是什么"读成数据：e2e 断言颜色/圆角/高度时不能靠截图，
+  // 得读 computed style（#0a0a0d 在 computed 里是 rgb(10, 10, 13)）。
+  function styleBox(el) {
+    var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (!cs) {
+      return {};
+    }
+    return {
+      background: cs.backgroundColor,
+      color: cs.color,
+      borderColor: cs.borderTopColor,
+      borderWidth: cs.borderTopWidth,
+      radius: cs.borderTopLeftRadius,
+      boxShadow: cs.boxShadow,
+      backdropFilter: cs.backdropFilter || cs.webkitBackdropFilter || '',
+      zIndex: cs.zIndex,
+      pointerEvents: cs.pointerEvents,
+      position: cs.position
+    };
+  }
+
+  // 工具条快照（测试/宿主只读）。buttons 按 DOM 顺序给出每个可点控件的 id 与矩形，
+  // 真鼠标点击就靠这些坐标；tool/active 是"点了之后状态有没有变"的判据。
+  function toolbarSnapshot() {
+    var tb = currentToolbar();
+    if (!tb || tb.style.display === 'none') {
+      return null;
+    }
+    var r = tb.getBoundingClientRect();
+    var nodes = tb.querySelectorAll ? tb.querySelectorAll('[data-hai-tool],[data-hai-act]') : [];
+    var buttons = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var b = nodes[i].getBoundingClientRect();
+      var tool = nodes[i].getAttribute('data-hai-tool');
+      var bcs = window.getComputedStyle ? window.getComputedStyle(nodes[i]) : null;
+      var sp = nodes[i].querySelector ? nodes[i].querySelector('span') : null;
+      buttons.push({
+        id: tool || nodes[i].getAttribute('data-hai-act'),
+        kind: tool ? 'tool' : 'action',
+        label: String(nodes[i].textContent || '').trim(),
+        title: nodes[i].getAttribute('title') || '',
+        active: nodes[i].getAttribute('aria-pressed') === 'true',
+        disabled: nodes[i].disabled === true,
+        primary: String(nodes[i].className || '').indexOf('hai-tb-primary') >= 0,
+        // 主按钮的颜色要能被断言（e2e 判"Ask Agent 用 accent-solid，不是橙"）。
+        background: bcs ? bcs.backgroundColor : '',
+        color: bcs ? bcs.color : '',
+        // 文案实际渲染宽度：主按钮被压成 32px 时这里会是 0（只剩图标），
+        // 比"看截图"更早发现"Ask Agent 只剩 As"这类回归。
+        labelWidth: sp ? sp.getBoundingClientRect().width : 0,
+        x: b.left,
+        y: b.top,
+        width: b.width,
+        height: b.height
+      });
+    }
+    var pill = pillEl();
+    var pr = pill.getBoundingClientRect();
+    var pillTxt = pill.querySelector ? pill.querySelector('.hai-pill-txt') : null;
+    // 量法摊开给测试看：position:fixed 的 bottom 是按**初始包含块**（clientWidth/
+    // clientHeight，不含滚动条）解析的，不是 innerHeight。两个都给，出问题一眼能看出
+    // 是"CSS 没生效"还是"量错了视口"。
+    var de = document.documentElement;
+    var innerH = window.innerHeight || 0;
+    var clientH = (de && de.clientHeight) || innerH;
+    var cs = window.getComputedStyle ? window.getComputedStyle(tb) : null;
+    return {
+      x: r.left,
+      y: r.top,
+      width: r.width,
+      height: r.height,
+      right: r.right,
+      rectTop: r.top,
+      rectBottom: r.bottom,
+      innerWidth: window.innerWidth || 0,
+      clientWidth: (de && de.clientWidth) || window.innerWidth || 0,
+      compact: tb.getAttribute('data-compact') === '1',
+      innerHeight: innerH,
+      clientHeight: clientH,
+      visualViewportHeight: window.visualViewport ? window.visualViewport.height : 0,
+      cssBottom: cs ? cs.bottom : '',
+      cssHeight: cs ? cs.height : '',
+      bottomGap: Math.round(clientH - r.bottom),
+      bottomGapInner: Math.round(innerH - r.bottom),
+      tool: state.tool,
+      separators: tb.querySelectorAll ? tb.querySelectorAll('.hai-tb-sep').length : 0,
+      buttons: buttons,
+      pill: {
+        text: String((pillTxt ? pillTxt.textContent : pill.textContent) || '').trim(),
+        x: pr.left,
+        y: pr.top,
+        width: pr.width,
+        height: pr.height,
+        visible: pill.style.display !== 'none'
+      },
+      style: styleBox(tb)
+    };
+  }
+
+  // 评论 composer 的只读快照（测试/宿主只读）：textarea 与两个按钮的矩形 + 当前草稿。
+  // 与 menuSnapshot 同一处置 —— 卡片在 closed shadow 里，真鼠标/真打字需要坐标。
+  function popoverSnapshot() {
+    var pop = currentPopover();
+    if (!pop) {
+      return null;
+    }
+    var r = pop.getBoundingClientRect();
+    var ta = pop.querySelector ? pop.querySelector('.hai-pop-ta') : null;
+    var tr = ta ? ta.getBoundingClientRect() : null;
+    var nodes = pop.querySelectorAll ? pop.querySelectorAll('[data-hai-pop]') : [];
+    var buttons = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var b = nodes[i].getBoundingClientRect();
+      buttons.push({
+        id: nodes[i].getAttribute('data-hai-pop'),
+        label: String(nodes[i].textContent || '').trim(),
+        disabled: nodes[i].disabled === true,
+        x: b.left,
+        y: b.top,
+        width: b.width,
+        height: b.height
+      });
+    }
+    var head = pop.querySelector ? pop.querySelector('.hai-pop-head') : null;
+    return {
+      kind: 'comment',
+      x: r.left,
+      y: r.top,
+      width: r.width,
+      height: r.height,
+      head: head ? String(head.textContent || '').trim() : '',
+      textarea: tr ? { x: tr.left, y: tr.top, width: tr.width, height: tr.height } : null,
+      value: ta ? String(ta.value || '') : '',
+      placeholder: ta ? String(ta.getAttribute('placeholder') || '') : '',
+      buttons: buttons,
+      style: styleBox(pop)
+    };
+  }
+
+  // 「更多…」快照：与 menuSnapshot 同形状（items/active/坐标），只是没有 head。
+  function moreSnapshot() {
+    var menu = currentMoreMenu();
+    if (!menu) {
+      return null;
+    }
+    var r = menu.getBoundingClientRect();
+    var nodes = menu.querySelectorAll('.hai-ctx-item');
+    var items = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var b = nodes[i].getBoundingClientRect();
+      items.push({
+        label: String(nodes[i].textContent || '').trim(),
+        action: nodes[i].getAttribute('data-hai-action') || '',
+        disabled: nodes[i].disabled === true,
+        icon: !!nodes[i].querySelector('.hai-ctx-ico'),
+        x: b.left,
+        y: b.top,
+        width: b.width,
+        height: b.height
+      });
+    }
+    return { x: r.left, y: r.top, width: r.width, height: r.height, items: items };
+  }
+
   // 给宿主/前端一个直接可用的句柄（省一次 postMessage 往返，也方便本地调试）。
   window.__HAI_INSPECTOR__ = {
     enable: function () {
@@ -2414,56 +3520,63 @@
     selectedCount: function () {
       return state.selected.length;
     },
-    // 聚光层只读探针（测试用）：overlay 在 closed shadow 里，外部 query 不到；
-    // 返回 spots/glow/首个遮罩 top/选区背景，专门钉"四块遮罩、无阴影、无蓝底、跟随滚动"。
+    // 选区视觉的只读探针（测试用）：overlay 在 closed shadow 里，外部 query 不到。
+    //
+    // 现在的形态是**只在选区内部**画：半透明蓝底 + 1.5px 描边 + 呼吸灯；外部没有任何
+    // 遮罩。所以 spots 恒为 0 —— 保留这个字段（连同 glow/firstTop）是为了让老断言/老
+    // 宿主读到的仍然是 0/null，而不是 undefined。
     overlayInfo: function () {
+      var info = {
+        spots: 0, // 外部遮罩已删除：恒 0
+        glow: 0, // 旧字段（spot-glow 阴影层）：恒 0
+        firstTop: null, // 旧字段（首个遮罩的 top）：没有遮罩就是 null
+        selBg: '',
+        selBorder: '',
+        selBorderWidth: '',
+        selAnimation: '',
+        selCount: 0,
+        selTop: null,
+        selRect: null
+      };
       if (!overlay) {
-        return { spots: 0, glow: 0, firstTop: null, selBg: '' };
+        return info;
       }
       var kids = overlay.box.children || [];
-      var spots = [];
-      var glow = 0;
       var sel = null;
       for (var i = 0; i < kids.length; i++) {
-        var c = kids[i];
-        var cls = String(c.className || '');
-        if (cls.indexOf('spot-glow') === 0) glow++;
-        else if (cls.indexOf('spot') === 0) spots.push(c);
-        if (!sel && cls.indexOf('sel') === 0) sel = c;
+        if (String(kids[i].className || '').indexOf('sel') === 0) {
+          info.selCount++;
+          if (!sel) {
+            sel = kids[i];
+          }
+        }
       }
-      var first = spots.length ? spots[0].getBoundingClientRect() : null;
-      return {
-        spots: spots.length,
-        glow: glow,
-        firstTop: first ? first.top : null,
-        selBg: sel ? window.getComputedStyle(sel).backgroundColor : '',
-      };
+      if (!sel) {
+        return info;
+      }
+      var cs = window.getComputedStyle ? window.getComputedStyle(sel) : null;
+      var r = sel.getBoundingClientRect();
+      info.selBg = cs ? cs.backgroundColor : '';
+      info.selBorder = cs ? cs.borderTopColor : '';
+      info.selBorderWidth = cs ? cs.borderTopWidth : '';
+      info.selAnimation = cs ? (cs.animationName || '') + ' ' + (cs.animationDuration || '') : '';
+      info.selTop = r.top;
+      info.selRect = { x: r.left, y: r.top, width: r.width, height: r.height };
+      return info;
     },
-    // 面包屑的屏幕矩形（测试/宿主只读）：段在 closed shadow 里，外部无法 query，
-    // 真鼠标点击验证需要这块坐标。
+    // 面包屑 DOM 已删除（页面内只保留底部工具条）：两个探针保留形状、恒返回空，
+    // 老调用方不会因为 null.querySelector 抛错。层级的字符串看 breadcrumb()。
     crumbBox: function () {
-      if (!state.design || state.selected.length !== 1 || state.selectedKind !== 'element') {
-        return null;
-      }
-      var r = crumbEl().getBoundingClientRect();
-      return { x: r.left, y: r.top, width: r.width, height: r.height };
+      return null;
     },
-    // 每段面包屑的矩形（测试/宿主只读）：真鼠标点祖先段用，不靠猜 padding。
     crumbSegments: function () {
-      if (!state.design || state.selected.length !== 1 || state.selectedKind !== 'element') {
-        return [];
-      }
-      var root = crumbEl();
-      var nodes = root.querySelectorAll ? root.querySelectorAll('[data-crumb]') : [];
-      var out = [];
-      for (var i = 0; i < nodes.length; i++) {
-        var r = nodes[i].getBoundingClientRect();
-        out.push({ index: Number(nodes[i].getAttribute('data-crumb')), text: nodes[i].textContent, x: r.left, y: r.top, width: r.width, height: r.height });
-      }
-      return out;
+      return [];
     },
     // 右键菜单的只读快照（测试/宿主）：菜单在 closed shadow 里，外部拿不到 DOM；
     // 真鼠标点击菜单项需要每项的屏幕矩形，和 crumbSegments 同一处置。
+    //
+    // 除了几何，还带 cls/tone/style：e2e 要断言"菜单是黑曜石色"不能只看截图，
+    // 读 computed style 才是真的（背景 #0a0a0d → rgb(10, 10, 13)）。
     menuSnapshot: function () {
       var menu = currentMenu();
       if (!menu) {
@@ -2474,9 +3587,21 @@
       var items = [];
       for (var i = 0; i < nodes.length; i++) {
         var b = nodes[i].getBoundingClientRect();
+        var ics = window.getComputedStyle ? window.getComputedStyle(nodes[i]) : null;
         items.push({
           label: String(nodes[i].textContent || '').trim(),
+          action: nodes[i].getAttribute('data-hai-action') || '',
           primary: nodes[i].className.indexOf('primary') >= 0,
+          danger: nodes[i].className.indexOf('danger') >= 0,
+          disabled: nodes[i].disabled === true,
+          color: ics ? ics.color : '',
+          // 每一行都必须有图标（SVG 或文字图标 Aa）：空图标格是截图验收能直接看出来的缺陷。
+          icon: !!nodes[i].querySelector('.hai-ctx-ico'),
+          iconKind: (function () {
+            var ic = nodes[i].querySelector ? nodes[i].querySelector('.hai-ctx-ico') : null;
+            if (!ic) return '';
+            return ic.querySelector('svg') ? 'svg' : String(ic.textContent || '').trim() ? 'text' : 'empty';
+          })(),
           x: b.left,
           y: b.top,
           width: b.width,
@@ -2487,9 +3612,27 @@
       var active = root && root.activeElement ? root.activeElement : document.activeElement;
       return {
         x: r.left, y: r.top, width: r.width, height: r.height, items: items,
-        active: active && active.textContent ? String(active.textContent).trim() : ''
+        active: active && active.textContent ? String(active.textContent).trim() : '',
+        cls: String(menu.className || ''),
+        tone: menu.getAttribute('data-hai-tone') || '',
+        separators: menu.querySelectorAll('.hai-ctx-sep').length,
+        style: styleBox(menu)
       };
     },
+    // 工具条的只读快照（测试/宿主）：与 menuSnapshot 同一处置 —— 条在 closed shadow
+    // 里，真鼠标点击每个按钮需要屏幕矩形。
+    toolbarSnapshot: toolbarSnapshot,
+    // 工具切换的唯一入口（宿主/测试）：返回生效后的工具名。
+    setTool: function (tool) {
+      return setTool(tool);
+    },
+    getTool: function () {
+      return state.tool;
+    },
+    // 「更多…」的只读快照：打开时才有内容，测试据此点它的项。
+    moreSnapshot: moreSnapshot,
+    // 评论 composer 的只读快照（打开时才有内容）。
+    popoverSnapshot: popoverSnapshot,
     selectBySelector: selectBySelector,
     selectBySelectors: selectBySelectors,
     // D2-A 属性面板的三个入口（只读 / 乐观改动 / 撤销）：

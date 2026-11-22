@@ -280,6 +280,16 @@ async function evalInPreview(srcPath: string, expr: string, timeoutMs?: number):
 const INSPECTOR_ENABLE_EXPR = 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.setDesign && window.__HAI_INSPECTOR__.setDesign(true)'
 const INSPECTOR_DISABLE_EXPR = 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.setDesign && window.__HAI_INSPECTOR__.setDesign(false)'
 
+/**
+ * 页面工具条里**宿主有副作用**的那些 `design_action`（Phase 5 收口）。
+ *
+ * select / hand 也要进表：宿主用它们收起属性面板（"离开改文案"）；properties 仍不进表，
+ * 状态胶囊是纯展示。存进队列不会覆盖 text：text 会先被 WebTab 消费，用户再切工具才来下一条。
+ * 表里七条一一对应宿主动作：text 展开属性面板并聚焦文案、select/hand 收起面板、
+ * ask/comment 打开 Ask 输入条（comment 再自动提交一条）、reload 重开当前版本/入口、exit 退出设计模式。
+ */
+const HOST_DESIGN_ACTIONS = new Set(['ask', 'comment', 'text', 'reload', 'exit', 'select', 'hand'])
+
 /** 产物事件 → 它所在的标签 srcPath（钉住的那版优先，其次跟随 latest 的那条）。 */
 function srcPathForArtifact(
   s: {
@@ -3856,6 +3866,34 @@ export interface AppState {
    */
   artifactDesignFocus: Record<string, { field: string; nonce: number } | undefined>
   /**
+   * 页面工具条（design_action）发来的宿主动作，key = srcPath（Phase 5 收口）。
+   *
+   * 为什么过 store 而不是直接回调：动作来自**预览页**（另一个 webContents），宿主这边
+   * 没有 prop 通路。`at` 是去重键 —— WebTab 只处理 `at` 比上一次更大的那条，处理完
+   * 立刻 `consumeArtifactDesignUiAction` 清空；否则每次重渲染/重挂载都会再"打开一次
+   * 面板"或"再提交一次评论"。
+   *
+   * 只装**宿主有副作用**的动作（text / ask / comment / reload / exit）。select / hand /
+   * properties 是页面自己的状态镜像，宿主无事可做 —— 存进来只会把前一条还没消费的动作顶掉。
+   */
+  artifactDesignUiAction: Record<string, { action: string; payload: Record<string, unknown>; at: number } | undefined>
+  /**
+   * 属性面板是否展开（key = artifactId，不是 srcPath）。
+   *
+   * 钉住版本改稿会把标签从 @vN 关掉再开 @vN+1，WebTab 会重挂载；local state 在这个
+   * 瞬间归零，用户刚改完的文案面板会"成功之后消失"。按 artifactId 存，版本切换不丢；
+   * 进入/退出设计模式时显式清零，避免新设计会话继承上一次的展开态。
+   */
+  artifactDesignPanelOpen: Record<string, boolean>
+  /**
+   * 发布前最后一次设计选区（key = artifactId，仅内部恢复用）。
+   *
+   * 钉住标签发布时会关旧标签/开新标签；页面重载后的 selectionInfo 可能暂时是空/父级。
+   * 这份快照是"用户刚才正在编辑谁"的事实来源，用来在新页面里 selectBySelectors 恢复，
+   * 避免改完 h1 却把面板切到 main。
+   */
+  artifactDesignRestoreSelection: Record<string, ArtifactSelectionInfo | undefined>
+  /**
    * 每个会话**最后一次**打开的产物标签 srcPath（sessionId → srcPath）。
    *
    * 用途只有一个：bridge 的 `preview_eval_request` / `preview_shot_request` 偶尔不带
@@ -4420,6 +4458,10 @@ export interface AppState {
   refreshDesignSelection(srcPath: string): Promise<ArtifactSelectionInfo | undefined>
   /** 右键菜单要求面板把某个字段滚进视野并聚焦（`text` / `color` / `font-size`）。 */
   focusArtifactDesignField(srcPath: string, field: string): void
+  /** 取走（并清空）页面工具条发来的那条宿主动作：同一条只消费一次。 */
+  consumeArtifactDesignUiAction(srcPath: string): void
+  /** 属性面板展开态（按 artifactId；见字段注释）。 */
+  setArtifactDesignPanelOpen(artifactId: string, open: boolean): void
   /**
    * 预览页右键菜单的唯一入口（`context_action`）。
    *
@@ -6258,6 +6300,24 @@ export function dispatchEvent(raw: AnyEvent): void {
         const d = srcPath ? getState().artifactDesign[srcPath] : undefined
         // 设计态也必须属于当前会话：别的会话留下的 enabled 不能被这一条事件点亮。
         if (!srcPath || !d || d.sid !== (getState().activeSessionId ?? '')) break
+        // 页面工具条（design_action）：页面只描述"用户点了什么 + 当前选区"，副作用全在宿主
+        //（剪贴板/源码/重载/展开属性面板/发对话）。与 context_action 的分工见
+        // artifacts/inspector.js 的文件头注释：元素级动作仍走 context_action，这里只接
+        // **模式与全局入口** —— 两个入口不重叠，别在这里再补一份元素级动作。
+        if (type === 'design_action') {
+          const action = String(p.action ?? '')
+          if (!HOST_DESIGN_ACTIONS.has(action)) break
+          // 只认**已启用设计态**的 srcPath：退出设计那一刻页面可能还有一条迟到的消息，
+          // 它不该把面板重新展开、也不该再发一条评论。
+          if (!(d.wanted || d.enabled)) break
+          setState((s) => ({
+            artifactDesignUiAction: {
+              ...s.artifactDesignUiAction,
+              [srcPath]: { action, payload: p, at: Date.now() },
+            },
+          }))
+          break
+        }
         // 右键菜单：页面只上报动作，副作用在宿主（剪贴板/源码/聚焦/退出）。
         // 放在设计态校验之后：没有设计态的 srcPath 不允许借菜单触发宿主动作。
         if (type === 'context_action') {
@@ -6268,9 +6328,15 @@ export function dispatchEvent(raw: AnyEvent): void {
           setState((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, inspector: 'ready' } } }))
           // 新文档 = 乐观预览的补丁已经没必要了（页面里的 DOM 就是新版本的真实结果）。
           // 记账必须一起清：否则属性面板会一直显示"未保存"，而页面其实早就换了。
+          // 先留下旧读模型：发布/刷新后页面选区会短暂清空，没有 chips 时
+          // rebaseArtifactChips 会早退，面板就会在成功改稿后消失。下面刷新读模型时
+          // 用这份 selector 把页面选中态重新点亮（元素已删则自然失败，面板照常收起）。
+          const prevSelection = getState().artifactSelectionInfo[srcPath]
           setState((s) => ({
             artifactDesignPatches: { ...s.artifactDesignPatches, [srcPath]: [] },
-            artifactSelectionInfo: { ...s.artifactSelectionInfo, [srcPath]: undefined },
+            // 不在这里清 selectionInfo：页面重载到 Inspector 重新接上的这段窗口里，
+            // 属性面板还要靠旧读模型留在屏幕上（发布成功后面板不能先消失再出现）。
+            // 真正的"选区没了"由页面 selection_changed kind:none / refresh 覆盖。
           }))
           // 页面重载（publish/刷新）会重装 Inspector：用户之前点过设计 → 这里补发一次 enable。
           // 只在 wanted && !enabled 时补，用户已经退出（wanted=false）就不该被重新打开。
@@ -6282,6 +6348,28 @@ export function dispatchEvent(raw: AnyEvent): void {
           void (async () => {
             if (eventArtifact) await getState().rebaseArtifactChips(eventArtifact, eventVersion)
             await getState().refreshDesignSelection(srcPath)
+            const restoreKey = eventArtifact || artifactIdOfSrc(srcPath)?.id || ''
+            const restore = (restoreKey ? getState().artifactDesignRestoreSelection[restoreKey] : undefined) ?? prevSelection
+            if (!restore) return
+            const selectors = (restore.targets?.length
+              ? restore.targets.map((t) => t.selector)
+              : [restore.selector]
+            ).filter((x): x is string => !!x)
+            if (!selectors.length) return
+            // 页面刚重载时 Inspector 可能还没接上/设计还没 enable：短重试几次，
+            // 但不无限等（元素真的没了就该让面板收起，而不是挂着一个假选区）。
+            const expr = `(function(){var i=window.__HAI_INSPECTOR__;if(!i||typeof i.selectBySelectors!=='function')return 'no-inspector';return i.selectBySelectors(${JSON.stringify(selectors)},true)})()`
+            for (let i = 0; i < 4; i++) {
+              const r = await evalInPreview(srcPath, expr)
+              if (r.ok && Array.isArray(r.value) && r.value.some(Boolean)) {
+                const info = await getState().refreshDesignSelection(srcPath)
+                if ((info?.count ?? 0) > 0 && (!info?.selector || selectors.includes(info.selector) || selectors.length > 1)) {
+                  if (restoreKey) setState((s) => ({ artifactDesignRestoreSelection: { ...s.artifactDesignRestoreSelection, [restoreKey]: undefined } }))
+                  break
+                }
+              }
+              await new Promise((resolve) => setTimeout(resolve, 120))
+            }
           })()
         } else if (type === 'inspector_enabled') {
           setState((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, enabled: true, busy: false, inspector: 'ready' } } }))
@@ -11302,6 +11390,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   artifactDesignBusy: {},
   artifactDesignDirty: {},
   artifactDesignFocus: {},
+  artifactDesignUiAction: {},
+  artifactDesignPanelOpen: {},
+  artifactDesignRestoreSelection: {},
   lastPreviewSrcPath: {},
   focusComposerAt: 0,
   settings: DEFAULT_SETTINGS,
@@ -14333,10 +14424,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 会话分域（§6.8）：设计态属于 (srcPath, sid)。不是眼前这个会话的状态就拒绝操作 ——
     // 否则切会话后残留的按钮会把命令发到别人的预览视图里。
     if (d.sid !== (get().activeSessionId ?? '')) return
+    const panelArtifactId = artifactIdOfSrc(srcPath)?.id ?? ''
+    if (panelArtifactId) {
+      set((s) => ({ artifactDesignPanelOpen: { ...s.artifactDesignPanelOpen, [panelArtifactId]: false } }))
+    }
     if (d.wanted || d.enabled) {
       // 退出：先改意图（UI 立刻回 idle），再让页面停止拦截手势。命令失败也不回滚 ——
       // 用户已经明确表示"不要了"，页面下次重载自然回到未启用。
-      set((s) => ({ artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, wanted: false, enabled: false, busy: false } } }))
+      set((s) => ({
+        artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, wanted: false, enabled: false, busy: false } },
+        // 退出时丢掉还没消费的页面动作：否则退出瞬间点的那一下会在下次进入设计时补放
+        //（比如"面板自己又展开了"）。
+        artifactDesignUiAction: { ...s.artifactDesignUiAction, [srcPath]: undefined },
+      }))
       void evalInPreview(srcPath, INSPECTOR_DISABLE_EXPR)
       return
     }
@@ -14377,6 +14477,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({
       artifactDesignFocus: { ...s.artifactDesignFocus, [srcPath]: { field, nonce: Date.now() } },
     }))
+  },
+  consumeArtifactDesignUiAction: (srcPath) => {
+    if (!srcPath) return
+    if (!get().artifactDesignUiAction[srcPath]) return
+    set((s) => ({ artifactDesignUiAction: { ...s.artifactDesignUiAction, [srcPath]: undefined } }))
+  },
+  setArtifactDesignPanelOpen: (artifactId, open) => {
+    const id = String(artifactId ?? '').trim()
+    if (!id) return
+    if (get().artifactDesignPanelOpen[id] === open) return
+    set((s) => ({ artifactDesignPanelOpen: { ...s.artifactDesignPanelOpen, [id]: open } }))
   },
   handleArtifactContextAction: (srcPath, action, payload) => {
     const st = get()
@@ -14477,6 +14588,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       // 草稿计数跟着搬（面板会立刻按新 srcPath 重新发布一次；这里先清零，避免旧键
       // 永远留着"未保存"，把日后重新打开 vN 的画板切换误锁住）。
       const { [from]: _oldDirty, ...dirtyRest } = s.artifactDesignDirty
+      // 未消费的页面动作**不搬**：它是"用户刚点了哪个入口"，属于旧标签那一刻的上下文；
+      // 搬到新标签会在切换版本的瞬间补放一次（面板自己展开 / 又发一条评论）。
+      const { [from]: _oldUi, ...uiActionRest } = s.artifactDesignUiAction
       // lint 缓存**不搬**：搬过去意味着新版本标签上直接显示旧版本的错误数（版本已经前移，
       // 那份报告不再描述眼前这一版）。新标签挂载时按新版本自己拉一次（每版只拉一次）。
       const { [from]: _oldLint, ...lintRest } = s.artifactLint
@@ -14491,6 +14605,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         artifactSelectionInfo: { ...infoRest, [to]: s.artifactSelectionInfo[from] },
         artifactDesignBusy: { ...busyRest, [to]: false },
         artifactDesignDirty: { ...dirtyRest, [to]: 0 },
+        artifactDesignUiAction: uiActionRest,
         artifactLint: lintRest,
       }
     })
@@ -14598,6 +14713,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     get().showToast(i18nT('artifacts.design.panel.applied').replace('{v}', String(version)), 'ok')
     if (pinnedVersion > 0) {
+      // 发布前把"用户正在编辑谁"留一份：新标签的页面选区可能还没恢复，
+      // 不能靠刷新后的 selectionInfo 猜（它可能暂时是空/父级）。
+      const keepSelection = get().artifactSelectionInfo[srcPath]
+      if (keepSelection) {
+        set((s) => ({ artifactDesignRestoreSelection: { ...s.artifactDesignRestoreSelection, [art.id]: keepSelection } }))
+      }
       // 钉住标签：新版本 = **新 srcPath**（视图池按 srcPath 去重），所以要把标签切到新版本，
       // 否则这条标签的 URL 永远停在 vN —— 用户"改成功了却看不到结果"。
       //

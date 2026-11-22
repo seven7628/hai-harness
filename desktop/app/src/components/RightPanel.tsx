@@ -990,7 +990,10 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
             </>
           )}
         </div>
-        {boardFocusVisible && <BoardAsk dock />}
+        {/* Ask 输入条：FocusView 的常驻入口之外，产物标签里的页面工具条（design_action
+            ask/comment）也会把它叫出来 —— 那时没有"从哪块板来"的回路，但输入条本身
+            一样要能用（评论自动提交走同一条 submit 管线）。 */}
+        {(boardFocusVisible || boardAskOpen) && <BoardAsk dock />}
         <div className={`right-body ${activeTab?.kind === 'file' ? 'file-mode' : ''}${activeFullBleed ? ' full-mode' : ''}`}>
           {!activeTab && (
             <div className="empty rtabs-empty">

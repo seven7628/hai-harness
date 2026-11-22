@@ -20,8 +20,12 @@ import type { ArtifactBoardGetReply } from '../transport/types'
 import {
   boardFromWire,
   boardToWire,
+  coverKeyFor,
   emptyBoard,
   isArtifactNode,
+  isFollowLatest,
+  latestVersionOf,
+  resolvedArtifactVersion,
   type BoardDoc,
   type ArtifactNode,
   type BoardElement,
@@ -70,6 +74,31 @@ export interface BoardSource {
   srcPath: string
 }
 
+/**
+ * 一条待自动提交的 Ask（页面工具条的「评论」走它，与手打 Ask 同一条 submit 管线）。
+ *
+ * `text` 是评论正文（用户原话）；`selection` 是评论对象 —— 产物标签里的 Ask 没有 Board
+ * 文档，selector/tag/源码位置只能由页面侧那条 design_action 带过来。
+ */
+export interface BoardAskDraft {
+  text: string
+  /** true = 到点直接提交（评论）；false = 只把文字填进输入框，等人按发送。 */
+  autoSubmit: boolean
+  /** 去重键（毫秒时间戳）：同一条草稿只消费一次。 */
+  at: number
+  selection?: {
+    selector?: string
+    tag?: string
+    dataSrc?: string
+    count?: number
+    /** 页面侧元素可见文案（comment 的 elementText）：帮助模型认出"这个区域是哪个"。 */
+    elementText?: string
+  }
+  /** 评论针对的产物（prompt 里说明改哪一份的哪一版）。 */
+  artifactId?: string
+  version?: number
+}
+
 export interface BoardState {
   open: boolean
   /** 打开来源：undefined = 还没有任何 Board（整页不渲染）。 */
@@ -109,6 +138,16 @@ export interface BoardState {
   agentBusy: boolean
   /** Ask 的收尾提示（没有发布/没有可应用修改/失败原因）：不许静默。 */
   agentNote: string
+  /**
+   * 待自动提交的一条 Ask（页面工具条的「评论」入口写、BoardAsk 读）。
+   *
+   * 为什么要过 store 而不是直接调 BoardAsk：评论是**预览页**发起的（design_action
+   * comment），而输入条是宿主的另一个组件树；中间没有 prop 通路。`at` 是去重键 ——
+   * 同一条评论只能自动提交一次（effect 重跑、StrictMode 双调用都不许发两条）。
+   * `selection` 带着评论对象（selector/tag/源码位置）：产物标签没有 Board 文档，
+   * prompt 里的选区上下文只能从这儿来。
+   */
+  boardAskDraft?: BoardAskDraft
 
   openArtifact: (req: BoardOpenRequest) => Promise<void>
   /** 重载服务端最新版。`discard` = 用户显式确认丢弃本地修改（冲突解决按钮）。 */
@@ -118,10 +157,18 @@ export interface BoardState {
   closeBoard: () => void
   /** FocusView → Board：把整页还给画布（右栏最大化）。 */
   returnToBoard: () => void
-  /** 双击 ArtifactNode：进现有产物标签（Phase 2A 的 FocusView），Board 页让位。 */
+  /**
+   * 双击 ArtifactNode：进现有产物标签（Phase 2A 的 FocusView），Board 页让位。
+   *
+   * version=0（follow latest）时**先解析 latest 再打开**（见实现）：`artifact:<id>` 这条
+   * srcPath 本来就是"跟随最新"，但预览宿主需要具体版本号；解析不出来（产物已删/列表没拉
+   * 且 bridge 也查不到）就留在 Board 上给错误，绝不打开一个空白页。
+   */
   focusNode: (nodeId: string, opts?: { design?: boolean }) => void
 
   setAskOpen: (open: boolean) => void
+  /** 排一条待自动提交的 Ask（评论）；BoardAsk 消费后必须调 `setBoardAskDraft(undefined)` 清空。 */
+  setBoardAskDraft: (draft: BoardAskDraft | undefined) => void
   /** 置 busy 会同时装一个硬兜底定时器（见 AGENT_BUSY_TIMEOUT）。 */
   setAgentBusy: (busy: boolean) => void
   setAgentNote: (note: string) => void
@@ -148,7 +195,12 @@ export interface BoardState {
   fitToView: () => void
   /** 空态入口：在当前视口中心建一张卡片（内容编辑留给 Phase 3）。 */
   addCard: (at: { x: number; y: number }) => string
-  /** 把一个产物按固定版本放上板（空态/工具条的「从产物添加」）。 */
+  /**
+   * 把一个产物按**固定版本**放上板（空态/工具条的「从产物添加」）。
+   *
+   * 只接受 version > 0：菜单里的「并排添加」是"把这一版也放上板对照"，加一个 0
+   * 会得到两张都跟着最新跑的卡，对照就没意义了。要 follow latest 就加完再切换。
+   */
   addArtifactNode: (ref: { artifactId: string; version: number; entry: string }, at: { x: number; y: number }) => string
   /** 删除节点并连带删除相关连线；返回实际删除的节点数。 */
   removeNodes: (ids: string[]) => number
@@ -166,9 +218,22 @@ export interface BoardState {
    * 设计改稿发布新版本后，把 ArtifactNode 钉住的版本前移（计划 §5.3）。
    *
    * 只改匹配节点的 `artifact.version`，**不动布局/选区/历史**：用户眼前的板不该因为
-   * 一次改稿而跳一下。版本只进不退（见实现）。
+   * 一次改稿而跳一下。版本只进不退，且**跟随最新的节点一律不动**（见实现）：
+   * 把它写成具体版本等于悄悄把用户选的 follow latest 改成 pin。
    */
   updateArtifactNodeVersion: (nodeId: string, version: number) => void
+
+  /**
+   * 从 Board 自己的历史版本恢复（P0-4 的 BoardVersion 时间线）。
+   *
+   * 语义：读**旧 board 文档** → 应用回当前 store（进历史、标脏）→ 走既有 save 流程
+   * 发布成**新版本**。绝不原地改旧版（那会丢当前历史），也不改当前 store 的 source
+   * 版本号（Board 的身份没变，变的只是内容）。
+   *
+   * 有未保存修改时**不**在这里自作主张：调用方（历史 popover）先问用户 保存/放弃/取消，
+   * 再决定调用前要不要先 save。返回 `{ok, error}` 供 UI 贴原因。
+   */
+  restoreVersion: (version: number) => Promise<{ ok: boolean; error?: string; version?: number }>
 
   /** 取一个 ArtifactNode 的封面（缓存到 covers；失败保留占位，不重试）。 */
   loadCover: (artifactId: string, version: number) => Promise<void>
@@ -189,9 +254,10 @@ const NUDGE_MERGE_MS = 600
 const coverInflight = new Set<string>()
 const coverFailed = new Set<string>()
 
-function coverKey(artifactId: string, version: number): string {
-  return `${artifactId}@${version}`
-}
+// 封面键的唯一实现搬到 board.ts（coverKeyFor）：它必须用 **effective version**，
+// 而 effective 的解析（0 → latest）也在那边。这里只保留一个本地别名，免得调用点
+// 各写一遍 `${id}@${v}` 把 follow latest 缓存成 `id@0`。
+const coverKey = coverKeyFor
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
@@ -457,6 +523,52 @@ export const useBoardStore = create<BoardState>((set, get) => {
       await get().reloadArtifact({ discard: true })
     },
 
+    restoreVersion: async (version) => {
+      const s = get()
+      const src = s.source
+      const v = Math.floor(Number(version) || 0)
+      // 没有落地文档就没有"恢复"的对象（ready=false 时 board 只是占位骨架）。
+      if (!src || !s.ready || s.loading) return { ok: false, error: i18nT('bd.history.notReady') }
+      if (v <= 0) return { ok: false, error: i18nT('bd.history.badVersion') }
+      const seq = docSeq
+      let r: ArtifactBoardGetReply
+      try {
+        r = await getTransport().artifactBoardGet({ workspace: src.workspace, id: src.artifactId, version: v })
+      } catch (e) {
+        return { ok: false, error: errText(e) }
+      }
+      // 回包到达时换了板/关了页：不许把 A 的历史版本写到 B 上。
+      if (seq !== docSeq || get().source?.artifactId !== src.artifactId) {
+        return { ok: false, error: i18nT('bd.history.gone') }
+      }
+      if (!r.ok || !r.board) {
+        // 版本被 GC / 这一版没有 board.json：如实说，别把当前板清空。
+        return { ok: false, error: r.error ?? i18nT('bd.history.gone') }
+      }
+      const board = boardFromWire(r.board)
+      if (!board) return { ok: false, error: i18nT('bd.badBoard') }
+      const cur = get()
+      // 恢复 = 一次新的编辑，不是"回到上一次失败的状态"：清掉旧的 error/conflict，
+      // 否则 saveArtifactNow 的前置闸会把它挡住（用户点了恢复却什么都没发布）。
+      // 若服务端确实已经前进，save 会照常回 VERSION_CONFLICT —— 那条路径更诚实。
+      set({ error: '', conflict: false, conflictVersion: undefined })
+      // 恢复的是**内容**（节点/连线/标题），不是"上次看到哪"：把视口也拨回旧版会把用户
+      // 扔到一张可能早已不在意的位置。视口留当前值，节点位置照旧文档。
+      commitBoard({ ...board, viewport: cur.viewport })
+      // 显式落一次盘：走既有 save 流程发布成**新版本**（不是原地改旧版），历史不丢。
+      // 不 await scheduleSave 的防抖：popover 关掉前就要看到新版本号。
+      await get().saveArtifactNow()
+      // 撞上在途保存时 saveArtifactNow 只是排队（saveQueued），回执里的版本号还是旧的。
+      // 等它排空（≤1s）再报，否则 popover 刷新出来的列表里看不到"刚发布的那一版"。
+      for (let i = 0; i < 20 && !get().error && (get().saving || get().dirty); i++) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 50))
+      }
+      const after = get()
+      return after.error
+        ? { ok: false, error: after.error }
+        : { ok: true, version: after.version }
+    },
+
     saveArtifactNow: async () => {
       const s = get()
       const src = s.source
@@ -549,6 +661,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
         conflictVersion: undefined,
         focusedNodeId: undefined,
         askOpen: false,
+        boardAskDraft: undefined,
         agentNote: '',
         note: '',
       })
@@ -570,63 +683,119 @@ export const useBoardStore = create<BoardState>((set, get) => {
       if (!node || !isArtifactNode(node)) return
       const ref = node.artifact
       const seq = docSeq
-      // 先收起 Board 页：右栏要让位给产物标签（Phase 2A 的 FocusView = 现有 Artifact 标签）。
-      set({ focusedNodeId: node.id, selection: [node.id], open: false, note: '' })
-      // SelectionRef 接线（Phase 3 §5.5）：把「标签 srcPath → 板上节点」写进 App store。
-      // 两个键都写：钉住版本与跟随 latest 都可能是实际标签的 srcPath（发布后 rebase 会切），
-      // 两者指向同一个节点 —— 身份是节点，不是标签。没有 source 就不写（宁可没有映射，
-      // 也不给一条 boardId 为空的 ref：那会让 Ask 指向一块不存在的板）。
       const boardId = s.source?.artifactId ?? ''
-      if (boardId) {
-        useAppStore.getState().setBoardFocus({
-          srcPaths: [artifactSrcPath(ref.artifactId, ref.version), artifactSrcPath(ref.artifactId)],
-          boardId,
-          nodeId: node.id,
-        })
+
+      // 真正打开标签的那一步：此刻 effective 已经解析好（>0），不会开一个空白页。
+      const start = (effective: number): void => {
+        if (seq !== docSeq || !get().source) return
+        // 先收起 Board 页：右栏要让位给产物标签（Phase 2A 的 FocusView = 现有 Artifact 标签）。
+        set({ focusedNodeId: node.id, selection: [node.id], open: false, note: '', error: '' })
+        // SelectionRef 接线（Phase 3 §5.5）：把「标签 srcPath → 板上节点」写进 App store。
+        // 两个键都写：`@0` 的语义路径（follow latest = 没有版本键，发布后 rebase 会切到
+        // 它）与解析后的 `@latest`（此刻实际打开的标签），两者指向同一个节点 —— 身份是
+        // 节点，不是标签。没有 source 就不写（宁可没有映射，也不给一条 boardId 为空的
+        // ref：那会让 Ask 指向一块不存在的板）。
+        if (boardId) {
+          useAppStore.getState().setBoardFocus({
+            srcPaths: [
+              artifactSrcPath(ref.artifactId, ref.version),
+              artifactSrcPath(ref.artifactId, effective),
+            ],
+            boardId,
+            nodeId: node.id,
+          })
+        }
+        void useAppStore
+          .getState()
+          .openArtifactTab(ref.artifactId, { version: effective, entry: ref.entry })
+          .then((res) => {
+            if (res.ok) {
+              if (!opts?.design) return
+              // 「设计」直接进 Design Mode：等 openArtifactTab 把能力对象写进 store 后再开。
+              // 刚建好的视图可能还没进池，前几次拿不到就短重试；能力为 none 时如实说原因，
+              // 不把按钮点成"按下了但没反应"。
+              const srcPath = artifactSrcPath(ref.artifactId, effective)
+              const enable = (attempt = 0): void => {
+                const d = useAppStore.getState().artifactDesign[srcPath]
+                if (!d) {
+                  if (attempt < 12) setTimeout(() => enable(attempt + 1), 80)
+                  return
+                }
+                if (d.capability.mode === 'none' || d.capability.editable === false) {
+                  useAppStore.getState().showToast(i18nT('bd.design.unsupported'), 'error')
+                  return
+                }
+                if (d.wanted || d.enabled) return
+                void useAppStore.getState().toggleArtifactDesign(srcPath)
+              }
+              setTimeout(() => enable(), 60)
+              return
+            }
+            // 打开失败：回到 Board 并把原因贴上去 —— 不能把用户留在一块白页上。
+            if (seq !== docSeq || !get().source) return
+            useAppStore.getState().clearBoardFocus()
+            set({
+              open: true,
+              focusedNodeId: undefined,
+              error: i18nT('bd.focusFail').replace('{err}', res.error ?? ''),
+            })
+          })
+          .catch((e: unknown) => {
+            if (seq !== docSeq || !get().source) return
+            useAppStore.getState().clearBoardFocus()
+            set({ open: true, focusedNodeId: undefined, error: i18nT('bd.focusFail').replace('{err}', errText(e)) })
+          })
       }
+
+      // 钉住的版本：直接开，和 P0-4 之前完全一致（旧 Board 行为不变）。
+      if (!isFollowLatest(ref)) {
+        start(ref.version)
+        return
+      }
+
+      // follow latest：先用产物列表里的 latest（不花 IPC）。列表只带 latest，绝大多数
+      // 时候这里就能命中 —— 命中时全程同步，用户感知不到多了一步。
+      const known = latestVersionOf(useAppStore.getState().artifacts.items, ref.artifactId)
+      if (known > 0) {
+        start(known)
+        return
+      }
+
+      // 列表没拉到（重启恢复/别的会话/刚发布）：显式问一次 bridge。
+      // 仍然拿不到就不打开（空白预览页比"留在板上看错误"更糟），走现有错误路径。
+      set({ selection: [node.id], note: '' })
       void useAppStore
         .getState()
-        .openArtifactTab(ref.artifactId, { version: ref.version, entry: ref.entry })
-        .then((res) => {
-          if (res.ok) {
-            if (!opts?.design) return
-            // 「设计」直接进 Design Mode：等 openArtifactTab 把能力对象写进 store 后再开。
-            // 刚建好的视图可能还没进池，前几次拿不到就短重试；能力为 none 时如实说原因，
-            // 不把按钮点成"按下了但没反应"。
-            const srcPath = artifactSrcPath(ref.artifactId, ref.version)
-            const enable = (attempt = 0): void => {
-              const d = useAppStore.getState().artifactDesign[srcPath]
-              if (!d) {
-                if (attempt < 12) setTimeout(() => enable(attempt + 1), 80)
-                return
-              }
-              if (d.capability.mode === 'none' || d.capability.editable === false) {
-                useAppStore.getState().showToast(i18nT('bd.design.unsupported'), 'error')
-                return
-              }
-              if (d.wanted || d.enabled) return
-              void useAppStore.getState().toggleArtifactDesign(srcPath)
-            }
-            setTimeout(() => enable(), 60)
+        .getArtifact(ref.artifactId)
+        .then((r) => {
+          if (seq !== docSeq || !get().source) return
+          const latest = r.ok ? Number(r.artifact?.latest ?? 0) : 0
+          const effective = resolvedArtifactVersion(ref, latest)
+          if (effective > 0) {
+            start(effective)
             return
           }
-          // 打开失败：回到 Board 并把原因贴上去 —— 不能把用户留在一块白页上。
-          if (seq !== docSeq || !get().source) return
-          useAppStore.getState().clearBoardFocus()
+          // 产物没了 / 版本被 GC：不打开空白页，留在 Board 上说清原因。
           set({
-            open: true,
-            focusedNodeId: undefined,
-            error: i18nT('bd.focusFail').replace('{err}', res.error ?? ''),
+            error: i18nT('bd.focusLatestUnknown').replace('{err}', r.error ?? ''),
+            note: '',
           })
         })
         .catch((e: unknown) => {
           if (seq !== docSeq || !get().source) return
-          useAppStore.getState().clearBoardFocus()
-          set({ open: true, focusedNodeId: undefined, error: i18nT('bd.focusFail').replace('{err}', errText(e)) })
+          set({ error: i18nT('bd.focusLatestUnknown').replace('{err}', errText(e)) })
         })
     },
 
-    setAskOpen: (open) => set({ askOpen: open, agentNote: open ? get().agentNote : '' }),
+    setAskOpen: (open) => set({
+      askOpen: open,
+      agentNote: open ? get().agentNote : '',
+      // 关掉输入条 = 放弃这条待提交的评论：留着它会在下次打开时"补发"一条用户
+      // 早就关掉的请求（面板上看起来像自己动了一下）。
+      ...(open ? {} : { boardAskDraft: undefined }),
+    }),
+
+    setBoardAskDraft: (draft) => set({ boardAskDraft: draft }),
 
     setAgentBusy: (busy) => {
       if (agentBusyTimer) { clearTimeout(agentBusyTimer); agentBusyTimer = undefined }
@@ -778,6 +947,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
 
     addArtifactNode: (ref, at) => {
       const s = get()
+      // 只收具体版本：0 虽然合法（follow latest），但"加一张跟着最新跑的对照卡"没有意义，
+      // 两张卡会永远显示同一版。要 follow latest 就加完再用版本菜单切换。
       if (!s.ready || !ref.artifactId || !ref.entry || ref.version <= 0) return ''
       const id = `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
       const node: ArtifactNode = {
@@ -848,6 +1019,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
       if (!nodeId || v <= 0) return
       const node = s.board.nodes.find((n) => n.id === nodeId)
       if (!node || !isArtifactNode(node)) return
+      // 跟随最新的节点**一律不动**：把它写成 v 等于悄悄把用户选的 follow latest 改成
+      // pin（下一次发布就再也追不上）。它本来就指向最新，不需要"推进"。
+      if (isFollowLatest(node.artifact)) return
       // 版本只进不退：设计改稿的回执可能落后于本地已经钉住的版本（同一节点连改两次、
       // 或 published 事件先到），把引用拨回去会让板显示一张更旧的画面。
       // 想主动钉回旧版本是另一条路径：`update_node`（计划 §5.6 的「固定版本」）。
@@ -954,6 +1128,9 @@ setBoardPublishedHandler((artifactId, version) => {
   let changed = false
   const nodes = st.board.nodes.map((n) => {
     if (!isArtifactNode(n) || n.artifact.artifactId !== artifactId) return n
+    // 跟随最新的节点本来就在追最新：**不许**把 0 写成 v（那是把用户的 follow latest
+    // 悄悄改成 pin）。它的封面键用 effective version，本来就会随 latest 换一张。
+    if (isFollowLatest(n.artifact)) return n
     if (v <= n.artifact.version) return n
     changed = true
     return { ...n, artifact: { ...n.artifact, version: v } }

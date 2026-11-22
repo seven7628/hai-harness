@@ -27,7 +27,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { t as i18nT, useT } from '../../i18n'
 import { mainRunActive, useAppStore, type MsgBlock, type SessionView } from '../../store/useAppStore'
-import { useBoardStore } from '../../store/useBoardStore'
+import { useBoardStore, type BoardAskDraft } from '../../store/useBoardStore'
 import {
   buildBoardAskPrompt,
   parseBoardProposal,
@@ -35,7 +35,8 @@ import {
   type BoardProposal,
 } from '../../lib/boardAsk'
 import { selectionRefsForBoard, type SelectionRef } from '../../lib/boardSelection'
-import { isArtifactNode, type BoardDoc } from '../../lib/board'
+import { artifactIdOfSrc } from '../../lib/artifactTab'
+import { isArtifactNode, latestVersionOf, type BoardDoc } from '../../lib/board'
 import { SparkleIcon } from '../whiteboard/icons'
 import './boardProposal.css'
 
@@ -90,6 +91,34 @@ function clearTimer(ref: { current: ReturnType<typeof setTimeout> | undefined })
   if (!ref.current) return
   clearTimeout(ref.current)
   ref.current = undefined
+}
+
+/**
+ * 产物标签里的 Ask（没有 Board 文档）的上下文块。
+ *
+ * 页面工具条的 Ask/评论是从**预览页**发起的，宿主的 Board 文档可能压根没加载；
+ * 那时模型唯一能用的定位是"用户眼前这个产物的这一版 + 页面当前选区"。
+ * `lastPreviewSrcPath` 就是"用户眼前那个产物标签"（与 preview_eval 的兜底同一条判据）。
+ * 没有它，prompt 里只剩一句"你在编辑一块 Board（未命名）"，模型只能瞎猜。
+ */
+function artifactAskContext(): string {
+  const app = useAppStore.getState()
+  const srcPath = app.lastPreviewSrcPath[app.activeSessionId ?? ''] ?? ''
+  if (!srcPath) return ''
+  const ident = artifactIdOfSrc(srcPath)
+  const info = app.artifactSelectionInfo[srcPath]
+  const where = [
+    ident
+      ? `${i18nT('bd.ask.comment.artifact')}: ${ident.id}${ident.version ? ` v${ident.version}` : ''}`
+      : '',
+    info
+      ? (info.count ?? 1) > 1
+        ? i18nT('bd.ask.selectedHtml').replace('{n}', String(info.count ?? 1))
+        : [info.tag, info.selector].filter(Boolean).join(' ')
+      : '',
+    info?.dataSrc ? `${i18nT('bd.ask.comment.source')}: ${info.dataSrc}` : '',
+  ].filter(Boolean)
+  return where.length ? `${i18nT('bd.ask.comment.target')}：${where.join(' · ')}` : ''
 }
 
 /** 板上引用到的产物元数据（type/editable 决定 Agent 能不能走元素级改稿）。 */
@@ -302,11 +331,24 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
 
   const refs: SelectionRef[] = htmlRefs.length
     ? htmlRefs
-    : selectionRefsForBoard(board, selection, source?.artifactId ?? '')
+    : selectionRefsForBoard(
+      board,
+      selection,
+      source?.artifactId ?? '',
+      // follow latest 节点的 version 是 0：Ask 的 SelectionRef 必须带**当前有效版本**，
+      // 否则模型会收到 v0，或在提示里把一个跟随节点当成失效引用。
+      (id) => latestVersionOf(useAppStore.getState().artifacts.items, id),
+    )
 
-  const submit = (): void => {
-    const instruction = input.trim()
-    if (!instruction || busy) return
+  /**
+   * 一条请求的唯一提交实现（手打 Ask / 页面工具条的「评论」都走这里）。
+   *
+   * 为什么评论不另起一条发送路径：Ask 的收尾信号（published / 提案回执 / 硬超时）、
+   * 提案基线、busy 与 note 全部挂在这一段上；复制一份 = 两条会分叉的收尾逻辑。
+   */
+  const submitInstruction = (instruction: string, opts?: { allowNoBoard?: boolean }): void => {
+    const text = instruction.trim()
+    if (!text || busy) return
     const app = useAppStore.getState()
     if (!app.workspace) {
       app.showToast(t('bd.ask.noWorkspace'), 'error')
@@ -314,16 +356,21 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
     }
     const b = useBoardStore.getState()
     const src = b.source
-    if (!src) {
+    // 没有 Board 文档 = 用户是从**产物标签**里点的 Ask/评论（Phase 5 的页面工具条）：
+    // 那时选区来自预览页的 DOM refs，prompt 里没有板级上下文可用，改用"产物 + 当前选区"
+    // 这一段补上定位。只有"既没有板、也没有 DOM 选区、连产物都定位不到"才拒绝 ——
+    // 那才是真正的"什么都没加载好"。
+    const ctx = src ? '' : artifactAskContext()
+    if (!src && !htmlRefs.length && !ctx && !opts?.allowNoBoard) {
       app.showToast(t('bd.notLoaded'), 'error')
       return
     }
     const prompt = buildBoardAskPrompt({
       board: b.board,
-      boardId: src.artifactId,
+      boardId: src?.artifactId ?? '',
       selection: refs,
       artifacts: artifactMetaOf(),
-      instruction,
+      instruction: ctx ? `${ctx}\n${text}` : text,
     })
     const sid = app.activeSessionId ?? null
     const watch = { sid, baseline: sid ? lastAssistantId(app.views[sid]) : -1, at: Date.now() }
@@ -352,21 +399,89 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
     }, ASK_HARD_TIMEOUT_MS)
   }
 
+  const submit = (): void => submitInstruction(input)
+
+  /**
+   * 页面工具条「评论」的自动提交：评论正文 + 当前选区 → 与手打 Ask 同一条管线。
+   *
+   * prompt 前缀必须说清"这是一条针对选中区域的评论"：模型看不到宿主的面板，也看不到
+   * 用户点的是哪一块 —— selector / tag / 源码位置 / 区域文案就是评论对象本身。
+   */
+  const submitText = (text: string, draft?: BoardAskDraft): void => {
+    const body = text.trim()
+    if (!body) return
+    const sel = draft?.selection
+    const where = [
+      sel?.selector ? `selector: ${sel.selector}` : '',
+      sel?.tag ? `tag: ${sel.tag}` : '',
+      draft?.artifactId
+        ? `${i18nT('bd.ask.comment.artifact')}: ${draft.artifactId}${draft.version ? ` v${draft.version}` : ''}`
+        : '',
+      sel?.dataSrc ? `${i18nT('bd.ask.comment.source')}: ${sel.dataSrc}` : '',
+    ].filter(Boolean).join(' · ')
+    const areaText = String(sel?.elementText ?? '').replace(/\s+/g, ' ').trim().slice(0, 80)
+    const instruction = [
+      `${i18nT('bd.ask.comment.prefix')}${where ? `（${where}）` : ''}`,
+      areaText ? `${i18nT('bd.ask.comment.areaText')}: ${areaText}` : '',
+      body,
+    ].filter(Boolean).join('\n')
+    // 带了目标（selector/tag/源码）就是一条有对象的请求：没有 Board 文档也照发。
+    submitInstruction(instruction, { allowNoBoard: !!where })
+  }
+
+  // 页面工具条「评论」→ 自动提交（Phase 5 收口）。草稿由 store 的 design_action handler
+  // 写进 useBoardStore，这里消费一次就清空：`at` 是去重键（effect 重跑 / StrictMode
+  // 双调用都不许发两条）。busy 时**排队**而不是丢弃 —— 上一轮没跑完就再发一条会把
+  // 收尾信号搅在一起。
+  const askDraft = useBoardStore((s) => s.boardAskDraft)
+  const draftAtRef = useRef(0)
+  // 评论的目标（selector/tag）：产物标签里的 Ask 没有 Board 选区，chip 若退回"整块 Board"
+  // 就是在骗人 —— 用户明明对着 h1 写的评论。这里把页面那条 design_action 带过来的
+  // 目标留在本地，只用于 chip 与 scope 的回显。
+  const [commentTarget, setCommentTarget] = useState<{ selector?: string; tag?: string; count?: number } | null>(null)
+  useEffect(() => {
+    if (!askDraft || askDraft.at <= draftAtRef.current) return
+    if (askDraft.autoSubmit && busy) return
+    draftAtRef.current = askDraft.at
+    useBoardStore.getState().setBoardAskDraft(undefined)
+    const sel = askDraft.selection
+    if (sel && (sel.selector || sel.tag)) {
+      setCommentTarget({ selector: sel.selector, tag: sel.tag, count: sel.count || 1 })
+    }
+    if (askDraft.autoSubmit) submitText(askDraft.text, askDraft)
+    else setInput(askDraft.text)
+    // submitText / submitInstruction 每帧都是新函数（读的是这一帧的 busy/refs）：
+    // 去重靠 draftAtRef，不靠依赖数组的稳定性。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [askDraft, busy])
+
   if (!open) return null
 
-  // chip 文案：ArtifactNode 显示「Artifact vN」，普通元素显示 BoardElement，未选中显示整块板。
+  // chip 文案：评论带来的页面选区 → 「已选 N 个页面元素 · selector」；ArtifactNode 显示
+  // 「Artifact vN」，普通元素显示 BoardElement，未选中显示整块板。
   const byId = new Map(board.nodes.map((n) => [n.id, n]))
   const picked = selection.map((id) => byId.get(id)).filter((n) => !!n)
   const artifactNodes = picked.filter((n) => n && isArtifactNode(n))
+  const commentChip = commentTarget
+    ? `${t('bd.ask.selectedHtml').replace('{n}', String(commentTarget.count || 1))}${
+      commentTarget.selector || commentTarget.tag ? ` · ${commentTarget.selector || commentTarget.tag}` : ''
+    }`
+    : ''
   const chip = htmlRefs.length
     ? t('bd.ask.selectedHtml').replace('{n}', String(htmlRefs.length))
-    : artifactNodes.length && artifactNodes.length === picked.length
-      ? t('bd.ask.selectedArtifact')
-          .replace('{n}', String(artifactNodes.length))
-          .replace('{version}', artifactNodes.map((n) => (isArtifactNode(n!) ? `v${n.artifact.version}` : '')).join(' / '))
-      : picked.length
-        ? t('bd.ask.selectedElement').replace('{n}', String(picked.length))
-        : t('bd.ask.scopeAll')
+    : commentChip
+      ? commentChip
+      : artifactNodes.length && artifactNodes.length === picked.length
+        ? t('bd.ask.selectedArtifact')
+            .replace('{n}', String(artifactNodes.length))
+            .replace('{version}', artifactNodes.map((n) => {
+              if (!isArtifactNode(n!)) return ''
+              const v = n.artifact.version || latestVersionOf(useAppStore.getState().artifacts.items, n.artifact.artifactId)
+              return v ? `v${v}` : ''
+            }).join(' / '))
+        : picked.length
+          ? t('bd.ask.selectedElement').replace('{n}', String(picked.length))
+          : t('bd.ask.scopeAll')
   // 提案摘要：生效条数 + 变更节点/连线/标题 + 跳过的条数（全量原因在 title 里）。
   const summary = proposal
     ? [
@@ -378,7 +493,7 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
       ].join(' · ')
     : ''
 
-  const scope = htmlRefs.length
+  const scope = htmlRefs.length || commentChip
     ? 'html_element'
     : artifactNodes.length && artifactNodes.length === picked.length
       ? 'artifact'

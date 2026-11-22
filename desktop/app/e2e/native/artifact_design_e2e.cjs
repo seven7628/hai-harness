@@ -259,13 +259,33 @@ async function run(win) {
     timeout: 15000,
   })
   await hostDom(win)(`document.querySelector('[data-ctx-design]').click(); return true`)
-  await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-design-dock]')`), {
-    label: 'Design dock 出现',
-    timeout: 10000,
-  })
-  await sleep(700)
-  const designOn = await hostDom(win)(`return !!document.querySelector('[data-design-dock]')`)
-  check('设计模式保持开启（Design dock 仍在）', designOn === true)
+  // Design Mode 没有宿主 chrome（2026-11 口径）：类型/版本/画板/lint/退出设计全在**页面内**
+  // 的悬浮工具条上，宿主只在用户选「文本」工具时挂一块临时属性面板。所以这里的判据
+  // 不再是"dock 出现"，而是"页面真的接管了 design"+"宿主没有多画任何东西"。
+  const designReady = await waitFor(async () => {
+    const wc = findPreviewWC()
+    if (!wc) return null
+    try {
+      const on = await evalIn(wc, `return window.__HAI_INSPECTOR__?.isDesign?.() === true`)
+      return on === true ? wc : null
+    } catch {
+      return null // 求值前一刻被销毁：下一轮重新找
+    }
+  }, { label: '设计模式接管预览页', timeout: 20000 })
+  console.log(`  · 预览 ${designReady.getURL()}`)
+  await sleep(300)
+  const hostChrome = await hostDom(win)(`
+    return {
+      dock: !!document.querySelector('[data-design-dock]'),
+      panel: !!document.querySelector('.art-design-panel'),
+      designChrome: document.querySelectorAll('.design-dock, .design-dock-bar').length,
+    }
+  `)
+  check('设计模式接管预览页（页面 isDesign=true）', (await evalIn(designReady, `return window.__HAI_INSPECTOR__?.isDesign?.() === true`)) === true)
+  check('宿主不再有常驻 Design dock 状态条', hostChrome.dock === false && hostChrome.designChrome === 0,
+    JSON.stringify(hostChrome))
+  check('默认不渲染属性面板（只有文本工具/右键「改…」才出现）', hostChrome.panel === false,
+    JSON.stringify(hostChrome))
   await shot(win, '02-design-on')
 
   console.log('\n[5/6] 在预览视图里真鼠标点 <h1>')
@@ -361,6 +381,16 @@ async function run(win) {
   check('chip 不是“已失效”红标', chip.gone === false, JSON.stringify(chip))
   await shot(win, '04-selection-chip')
   await shotWC(pwc, '05-preview-spotlight')
+  // 选中 h1（选择工具）之后宿主仍然什么都不画：属性面板的入口是**文本工具**，
+  // 不是"选了个元素"。这条断言就是本次收口的产品口径。
+  const afterSelectChrome = await hostDom(win)(`
+    return {
+      panel: !!document.querySelector('.art-design-panel'),
+      dock: !!document.querySelector('[data-design-dock]'),
+    }
+  `)
+  check('选中元素后仍然没有属性面板（默认不渲染）', afterSelectChrome.panel === false, JSON.stringify(afterSelectChrome))
+  check('选中元素后也没有宿主 dock', afterSelectChrome.dock === false, JSON.stringify(afterSelectChrome))
 
   // 右键操作栏（D2-B）：真右键 → 页面内 closed-shadow 菜单 → 真点「引用到会话」。
   // 菜单必须画在预览页里：宿主 DOM 的浮层会被原生 WebContentsView 盖住。
@@ -426,22 +456,43 @@ async function run(win) {
     return label === chip.label ? { label, crumb: await evalIn(pwc, `return window.__HAI_INSPECTOR__?.breadcrumb?.() || ''`) } : null
   }, { label: '↓ 回到 h1 后 chip 复原', timeout: 10000 })
   check('↓ 回到 h1（chip 文案复原）', /h1/.test(down.crumb), JSON.stringify(down))
-  // 面包屑祖先段可点：closed shadow 里拿不到 DOM，用只读 crumbSegments 拿到每段矩形，
-  // 再发真鼠标事件。段索引 0 是根（main），最后一段是当前元素。
+  // 页面内面包屑已删除（Design Mode 只保留底部工具条）：点祖先段选父级的能力移到右键
+  // 菜单的「选中父级」。这里用只读的 menuSnapshot 拿矩形，再发真鼠标事件 —— 与原来
+  // "点面包屑祖先段"验的是同一条能力，只是入口换了。
   const segs = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.crumbSegments?.() || []`)
-  const first = segs[0]
-  check('面包屑至少两段且祖先段有矩形', segs.length >= 2 && !!first && first.width > 0 && first.height > 0,
-    JSON.stringify(segs))
-  if (first) {
-    const cx = Math.round(first.x + first.width / 2)
-    const cy = Math.round(first.y + first.height / 2)
-    pwc.sendInputEvent({ type: 'mouseDown', x: cx, y: cy, button: 'left', clickCount: 1 })
-    pwc.sendInputEvent({ type: 'mouseUp', x: cx, y: cy, button: 'left', clickCount: 1 })
-    const byCrumb = await waitFor(async () => {
+  check('面包屑不再渲染（crumbSegments 恒空）', Array.isArray(segs) && segs.length === 0, JSON.stringify(segs))
+  await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectBySelector?.('h1') || false`)
+  await sleep(400)
+  const zoom2 = pwc.getZoomFactor()
+  const h1Box = await evalIn(pwc, `
+    const h = document.querySelector('h1')
+    if (!h) return null
+    const b = h.getBoundingClientRect()
+    return { x: b.left + b.width / 2, y: b.top + b.height / 2 }
+  `)
+  const menuParent = await (async () => {
+    if (!h1Box) return null
+    const rx = Math.round(h1Box.x * zoom2)
+    const ry = Math.round(h1Box.y * zoom2)
+    pwc.focus()
+    pwc.sendInputEvent({ type: 'mouseDown', x: rx, y: ry, button: 'right', clickCount: 1 })
+    pwc.sendInputEvent({ type: 'mouseUp', x: rx, y: ry, button: 'right', clickCount: 1 })
+    await sleep(300)
+    return await evalIn(pwc, `return window.__HAI_INSPECTOR__?.menuSnapshot?.() || null`)
+  })()
+  const parentItem = ((menuParent && menuParent.items) || []).find((x) => x.action === 'parent')
+  check('右键菜单里有「选中父级」（面包屑删除后的替代入口）',
+    !!parentItem, JSON.stringify(menuParent && menuParent.items.map((x) => x.action)))
+  if (parentItem) {
+    const px2 = Math.round((parentItem.x + parentItem.width / 2) * zoom2)
+    const py2 = Math.round((parentItem.y + parentItem.height / 2) * zoom2)
+    pwc.sendInputEvent({ type: 'mouseDown', x: px2, y: py2, button: 'left', clickCount: 1 })
+    pwc.sendInputEvent({ type: 'mouseUp', x: px2, y: py2, button: 'left', clickCount: 1 })
+    const byParent = await waitFor(async () => {
       const label = await hostDom(win)(`return document.querySelector('[data-artifact-chip] .doc-chip-name')?.textContent || ''`)
       return /^main\b/.test(label) ? label : null
-    }, { label: '点面包屑祖先段 → chip 变 main', timeout: 10000 })
-    check('点面包屑祖先段选中父级', /^main\b/.test(byCrumb), byCrumb)
+    }, { label: '点「选中父级」→ chip 变 main', timeout: 10000 })
+    check('点「选中父级」选中父级', /^main\b/.test(byParent), byParent)
   }
 
   // 多选恢复：批量点亮必须同时保留两条高亮（逐条 selectBySelector 只会留最后一个）。
@@ -499,8 +550,13 @@ async function run(win) {
     }
   }
 
-  console.log('\n[5.2/6] 属性面板：真改一次文案 → 落成新版本 → 撤销')
-  // 多选恢复那一步把选区留成了 [h1, p]；面板只在"恰好一个元素"时出现，先点回 h1。
+  console.log('\n[5.2/6] 属性面板：文本工具 → 真改一次文案 → 落成新版本 → 撤销')
+  // 面板的**唯一自动入口**是页面工具条的「文本」工具（design_action text）。用
+  // `setTool` 而不是直接改 store：它就是工具条按钮走的那条路（setTool → sendDesignAction），
+  // 所以这里测的仍是真实契约，不是"宿主自己把面板打开"。
+  const toText = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.setTool?.('text') || ''`)
+  check('切到文本工具（页面工具条的唯一面板入口）', toText === 'text', String(toText))
+  // 多选恢复那一步把选区留成了 [h1, p]；面板只在"恰好一个元素"时给文案框，先点回 h1。
   const reselect = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectBySelector?.('h1') || false`)
   check('重新单选 <h1>（属性面板的前提）', reselect === true)
   // 面板是"页面自己的选区"驱动的（selectionInfo），所以要等它**指向 h1**：
@@ -515,12 +571,15 @@ async function run(win) {
         fields: el.querySelectorAll('[data-adp-field]').length,
         tag: el.querySelector('.adp-tag')?.textContent || '',
         textDisabled: ta ? ta.disabled : null,
+        height: Math.round(el.getBoundingClientRect().height),
       }
     `)
     return r && r.tag.startsWith('h1') ? r : null
   }, { label: '属性面板（.art-design-panel，指向 h1）', timeout: 15000 })
   console.log(`  · 面板 ${JSON.stringify(panel)}`)
   await shot(win, '03-design-panel')
+  check('文本工具让面板出现，且是临时紧凑面板（≤340px，不是半屏）',
+    panel.height > 80 && panel.height <= 340, String(panel.height))
   check('面板显示当前文案（读模型来自 selectionInfo）', panel.text === 'Hello Design', String(panel.text))
   // P1-7 S1：margin/padding 从"一个字符串"拆成四边输入 —— 文案 1 + 字号 1 + 文字色 1 +
   // 背景色 1 + margin 4 + padding 4 = 12。字段名逐个在 [5.3] 里钉（数量只是第一道闸）。
@@ -571,7 +630,7 @@ async function run(win) {
   const diag = await hostDom(win)(`
     return {
       tabs: [...document.querySelectorAll('.rtab')].map((x) => ({ t: x.textContent.trim().slice(0, 24), on: x.classList.contains('on') })),
-      toolbar: !!document.querySelector('[data-design-dock]'),
+      dock: !!document.querySelector('[data-design-dock]'),
       panel: !!document.querySelector('.art-design-panel'),
       shot: !!document.querySelector('.browser-shot'),
       right: document.querySelector('.right')?.className || '',
