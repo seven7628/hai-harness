@@ -155,6 +155,20 @@ export default function WhiteboardToolbar() {
                 {t('wb.delete')}<span className="wb-menu-kbd">⌫</span>
               </button>
               <div className="wb-menu-sep" />
+              <button
+                type="button"
+                className="wb-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  const s = useWhiteboardStore.getState()
+                  // 示例是整板替换，不是追加：非空场景先确认；空板直接插入。
+                  if (s.scene.elements.length > 0 && !window.confirm(t('wb.insertExampleConfirm'))) return
+                  s.insertExampleTemplate()
+                  setMenuOpen(false)
+                }}
+              >
+                {t('wb.insertExample')}
+              </button>
               <button type="button" className="wb-menu-item" role="menuitem" onClick={() => void copyJson()}>
                 {t('wb.copyJson')}
               </button>
