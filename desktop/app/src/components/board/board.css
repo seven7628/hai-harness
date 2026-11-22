@@ -305,3 +305,18 @@
   z-index: 7;
   width: min(420px, calc(100% - 24px));
 }
+/* FocusView 顶部回路条里的 Ask 按钮：与返回白板同一行，开启时用强调色描边。 */
+.rtabs-return-btn.on {
+  border-color: var(--accent-border);
+  color: var(--ink);
+  background: color-mix(in srgb, var(--accent-border) 10%, var(--paper-2));
+}
+
+/* BoardAsk 在 FocusView 里挂在 .right 内：贴底居中，不遮顶栏/标签。 */
+.right > .wb-ask.board-ask {
+  right: 16px;
+  bottom: 16px;
+  left: auto;
+  width: min(520px, calc(100% - 32px));
+  transform: none;
+}

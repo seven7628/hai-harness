@@ -26,9 +26,10 @@ import { useLang, useT } from '../i18n'
 import { bridge } from '../lib/bridge'
 import { useWhiteboardStore } from '../store/useWhiteboardStore'
 import WhiteboardPage from './whiteboard/WhiteboardPage'
-import { GridIcon } from './whiteboard/icons'
+import { GridIcon, SparkleIcon } from './whiteboard/icons'
 import { useBoardStore } from '../store/useBoardStore'
 import BoardPage from './board/BoardPage'
+import BoardAsk from './board/BoardAsk'
 
 // Tab 分两段：主段 = 会话工作流核心（链路 · 变更）；辅段 = 预览工具（文件 · 网页）。
 // 这里**没有**「任务」tab（2026-10 用户拍板退役）：子智能体/异步 Bash 就是另一个会话，
@@ -183,6 +184,7 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   const boardOpen = useBoardStore((s) => s.open)
   // 双击节点进过产物标签后 Board 收起：右栏顶部要给一个明确的回路（计划 §11.1）。
   const boardFocused = useBoardStore((s) => !!s.focusedNodeId)
+  const boardAskOpen = useBoardStore((s) => s.askOpen)
   const browserConfig = useAppStore((s) => s.browserConfig)
   // —— 标签模型（阶段 1）——
   const tabsByScope = useAppStore((s) => s.tabsByScope)
@@ -626,8 +628,21 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
               <GridIcon size={14} />
               {t('bd.return')}
             </button>
+            <button
+              type="button"
+              className={`rtabs-return-btn${boardAskOpen ? ' on' : ''}`}
+              data-board-focus-ask="1"
+              title={t('bd.ask')}
+              aria-label={t('bd.ask')}
+              aria-pressed={boardAskOpen}
+              onClick={() => useBoardStore.getState().setAskOpen(!boardAskOpen)}
+            >
+              <SparkleIcon size={14} />
+              {t('bd.ask')}
+            </button>
           </div>
         )}
+        {boardFocused && !boardOpen && <BoardAsk />}
         <div className="rtabs" role="tablist" aria-label={t('rp.aria')}>
           <button
             className="rtabs-more"

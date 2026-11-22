@@ -93,6 +93,9 @@ func TestSelectionE2EFromPreviewToInjection(t *testing.T) {
 	if ev["workspace"] != ws || ev["artifact"] != id || ev["version"] != float64(1) {
 		t.Fatalf("事件字段不对: %v", ev)
 	}
+	if want := "artifact:" + id + "@v1"; ev["src_path"] != want {
+		t.Fatalf("src_path = %v, want %s（Board FocusView 的 DOM 选区映射靠它）", ev["src_path"], want)
+	}
 
 	// 4) 前端提交 chip（replace）→ 引用表 → 注入正文。
 	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_selection", map[string]any{

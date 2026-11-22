@@ -1961,6 +1961,17 @@ func firstTextBlockIndex(blocks []core.Content) int {
 	return -1
 }
 
+// artifactPreviewSrcPath 预览视图的稳定身份（与前端 artifactSrcPath 逐字一致）。
+//
+// version<=0 表示跟随 latest；钉住版本必须带 @vN —— 前端 Board FocusView 的映射
+// 按这两个键分别写入，事件里少一个字段就只能靠猜。
+func artifactPreviewSrcPath(id artifacts.ArtifactID, version int) string {
+	if version > 0 {
+		return fmt.Sprintf("artifact:%s@v%d", id, version)
+	}
+	return fmt.Sprintf("artifact:%s", id)
+}
+
 // ——————————————————————————— preview / cover（P3 / §6.6、§10.1） ———————————————————
 
 // artifacts/artifactCoverMaxBytes 封面 data URL 的字节上限（§6.5：封面是缩略图，
@@ -2002,8 +2013,12 @@ func (m *manager) previewHost(ws, wsKey string) (*PreviewHost, error) {
 				// session_id（B10）：打开这个预览的会话。前端只认 activeSessionId 一致的
 				// 事件 —— 否则 A 会话预览里选中的元素会漂到 B 会话的 Composer 上。
 				"session_id": sel.SessionID,
-				"artifact":   string(sel.ArtifactID),
-				"version":    sel.Version,
+				// src_path（Phase 3 §5.5）：预览视图的稳定身份（artifact:<id>[@vN]）。
+				// Board 的 FocusView 靠它把 DOM 选区映射回 (boardId,nodeId)；老桥没有
+				// 这个字段时前端只按 chip 的 artifact+version 反查映射，不猜节点。
+				"src_path": artifactPreviewSrcPath(sel.ArtifactID, sel.Version),
+				"artifact": string(sel.ArtifactID),
+				"version":  sel.Version,
 				// message 原样透传 inspector 的 JSON（含 kind/refs/text…）：
 				// 解析职责在前端（它要知道 8 种 kind 的字段差异），bridge 只做搬运。
 				"message": sel.Raw,
