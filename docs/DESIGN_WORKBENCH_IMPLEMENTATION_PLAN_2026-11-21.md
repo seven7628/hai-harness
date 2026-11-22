@@ -1589,7 +1589,9 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 
 ### 12.2 进行中（worktree 隔离）
 
-当前无。下一批从 P1-5 + P1-10 开始。
+| 任务 | worktree | 状态 | 主会话验收门槛 |
+|---|---|---|---|
+| P1-5 + P1-10（同一 worktree 串行） | `.go-code/worktrees/board-p1` | 子智能体实现中 | picker 搜索/版本/拖拽；标题/模板/复制板；Board 单测 + Go duplicate 测试 + Board 原生 E2E |
 
 ### 12.3 排队（按顺序，避免热点冲突）
 
@@ -1627,5 +1629,6 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-22 P1-6：`test-board` 123 / `test-board-store` 22 / `test-board-ops` 25（113 断言）/ `test-board-ask` 13（58 断言）、`go test ./desktop/bridge -run 'ArtifactGet|ManifestKeys'`、`go test ./artifacts`、Board 原生 E2E 全通过；E2E 的框选/滚动探针改为等首帧，避免系统忙时假红。
 - 2026-11-22 toolbar：`tsc`、`test:css`、`test-board` 123 / `test-whiteboard` 119 / `test-whiteboard-store` 8 / `test-artifact-design` 145、Design Toolbar / Design / Board / Whiteboard / Board-Ask / Design-Host 原生 E2E 全通过；Board/Whiteboard/Design 三条高度与居中一致，Ask 与图标键同皮肤。
 - 2026-11-22 白板默认空白：`test:whiteboard` 126 / `test:whiteboard-store` 12、`tsc` 全通过；`insertExampleTemplate` 可撤销、不直接发布。
+- 2026-11-22 合并后主树重建（vite + electron + bridge）并复跑：Whiteboard / Board / Design Toolbar 三条 Electron 原生 E2E 全通过。
 - 单测：`test:board` / `test:board-store` / `test:board-ops` / `test:board-ask` / `test:artifact-design` / `test:artifact-tab` / `test:artifact-selection` / `test:whiteboard*`。
 - `npx tsc --noEmit` 0 error；Go `Board|PreviewHostDesignAction` 测试通过。
