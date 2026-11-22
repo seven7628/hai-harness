@@ -452,7 +452,6 @@ export function ArtifactDesignPanel({ srcPath }: { srcPath: string }) {
               <span className="adp-status-dot" aria-hidden="true" />
               {dirty ? t('artifacts.design.panel.dirty').replace('{n}', String(pending.length)) : t('artifacts.design.panel.clean')}
             </span>
-            <span className="adp-foot-hint">{t('artifacts.design.panel.sourceHint')}</span>
             <button type="button" className="adp-apply" disabled={!dirty || !canEdit} onClick={() => void commit()}>
               {busy ? <span className="adp-spinner" aria-hidden="true" /> : null}
               {t('artifacts.design.panel.apply')}

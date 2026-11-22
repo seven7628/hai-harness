@@ -110,6 +110,17 @@ async function realClick(win, x, y) {
   return { x: px, y: py }
 }
 
+async function realRightClick(win, x, y) {
+  const px = Math.round(x)
+  const py = Math.round(y)
+  const wc = win.webContents
+  wc.sendInputEvent({ type: 'mouseMove', x: px, y: py })
+  await sleep(60)
+  wc.sendInputEvent({ type: 'mouseDown', x: px, y: py, button: 'right', clickCount: 1 })
+  wc.sendInputEvent({ type: 'mouseUp', x: px, y: py, button: 'right', clickCount: 1 })
+  return { x: px, y: py }
+}
+
 async function realDoubleClick(win, x, y) {
   const px = Math.round(x)
   const py = Math.round(y)
@@ -283,14 +294,34 @@ async function closeBoard(win) {
 }
 
 async function openDesign(win) {
-  await waitFor(() => hostDom(win)(`return !!document.querySelector('.at-design') && !document.querySelector('.at-design').disabled`), {
-    label: '设计按钮可用',
-    timeout: 30000,
+  // Phase 5：产物顶栏已移除，Design 入口收进标签右键菜单（用户口径「做到 tab 上」）。
+  const tab = await rectOf(win, '.rtab.on')
+  if (!tab) throw new Error('没有激活的 Artifact 标签')
+  await realRightClick(win, tab.x, tab.y)
+  await sleep(250)
+  const menuOpen = await hostDom(win)(`return !!document.querySelector('[data-ctx-design]')`)
+  if (!menuOpen) {
+    // Electron 的 sendInputEvent 右键在部分 macOS 组合下不会合成 contextmenu；
+    // 菜单本身不是被测核心，补一次 DOM contextmenu（仍由 React 的 onContextMenu 处理）。
+    await hostDom(win)(`
+      const el = document.querySelector('.rtab.on')
+      if (!el) return false
+      const r = el.getBoundingClientRect()
+      el.dispatchEvent(new MouseEvent('contextmenu', {
+        bubbles: true, cancelable: true, button: 2, buttons: 2,
+        clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+      }))
+      return true
+    `)
+  }
+  await waitFor(() => hostDom(win)(`const b=document.querySelector('[data-ctx-design]'); return !!b && !b.disabled`), {
+    label: '标签菜单「Design 模式」可用',
+    timeout: 15000,
   })
-  await clickEl(win, '.at-design', '设计按钮')
-  await waitFor(() => hostDom(win)(`return document.querySelector('.at-design')?.getAttribute('aria-pressed') === 'true'`), {
-    label: '设计模式开启',
-    timeout: 10000,
+  await clickEl(win, '[data-ctx-design]', '标签菜单 Design 模式')
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-design-dock]')`), {
+    label: 'Design dock 出现',
+    timeout: 15000,
   })
   await sleep(700)
   return await waitFor(() => {
@@ -332,6 +363,28 @@ async function main(win) {
   check('普通卡片与 ArtifactNode 同屏', first.nodes.some((n) => !n.artifactId && /Board 卡片/.test(n.text)))
   await shot(win, 'board-open')
 
+  console.log('\n[1.2/6] 从产物添加节点 → Delete 删除')
+  await clickEl(win, '[data-board-add-artifact]', '添加产物')
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-board-picker] .board-picker-item')`), {
+    label: '产物选择器列表',
+    timeout: 15000,
+  })
+  const pickerCount = await hostDom(win)(`return document.querySelectorAll('[data-board-picker] .board-picker-item').length`)
+  check('产物选择器列出可添加产物', pickerCount > 0, String(pickerCount))
+  await clickEl(win, '[data-board-picker] .board-picker-item', '产物选择器第一项')
+  const added = await waitFor(async () => {
+    const st = await boardState(win)
+    return st.nodes.length === 3 ? st : null
+  }, { label: '新增 ArtifactNode', timeout: 15000 })
+  check('从产物添加后节点数 +1', added.nodes.length === 3)
+  await win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Delete' })
+  await win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Delete' })
+  const removed = await waitFor(async () => {
+    const st = await boardState(win)
+    return st.nodes.length === 2 ? st : null
+  }, { label: 'Delete 删除节点', timeout: 10000 })
+  check('Delete 删除节点（连带边）', removed.nodes.length === 2)
+
   console.log('\n[1.5/6] 双击普通卡片标题 → 就地编辑 → ⌘Enter')
   const cardTitle = await rectOf(win, '.wb-el[data-el-id="c1"] .wb-card-title')
   if (!cardTitle) throw new Error('普通卡片标题不可点')
@@ -349,7 +402,7 @@ async function main(win) {
   const node = first.artifact
   if (!node?.box) throw new Error('ArtifactNode 没有可点击 box')
   await realDoubleClick(win, node.box.cx, node.box.cy)
-  await waitFor(() => hostDom(win)(`return !document.querySelector('[data-board="1"]') && !!document.querySelector('.at-design')`), {
+  await waitFor(() => hostDom(win)(`return !document.querySelector('[data-board="1"]') && !!document.querySelector('.rtab.on')`), {
     label: 'FocusView（Artifact 标签）',
     timeout: 30000,
   })
@@ -365,6 +418,27 @@ async function main(win) {
     return ta ? { value: ta.value, disabled: ta.disabled } : null
   `), { label: '设计属性面板', timeout: 20000 })
   check('面板读模型是 h1 的文案', panel.value === 'Board Page v1', panel.value)
+
+  // 聚光层：四块遮罩、无 glow 阴影、选区内部不铺蓝底；滚动后遮罩跟着元素走。
+  const spot = await evalIn(pwc, `
+    const i = window.__HAI_INSPECTOR__
+    const info = i && i.overlayInfo ? i.overlayInfo() : { spots: 0, glow: 0, firstTop: null, selBg: '' }
+    info.h1Top = document.querySelector('h1')?.getBoundingClientRect().top ?? null
+    return info
+  `)
+  check('聚光层是四块遮罩（上/下/左/右）', spot.spots === 4, JSON.stringify(spot))
+  check('没有 spot-glow 阴影层', spot.glow === 0, JSON.stringify(spot))
+  check('选区内部不是蓝色蒙版', !/rgba?\(47,\s*123,\s*214/.test(spot.selBg), spot.selBg)
+  await evalIn(pwc, `document.body.style.minHeight = '2000px'; window.scrollBy(0, 80); return true`)
+  await sleep(250)
+  const scrolled = await evalIn(pwc, `
+    const info = window.__HAI_INSPECTOR__?.overlayInfo?.() || { spots: 0, glow: 0, firstTop: null, selBg: '' }
+    info.h1Top = document.querySelector('h1')?.getBoundingClientRect().top ?? null
+    return info
+  `)
+  check('滚动后聚光遮罩跟随元素（不是留在原地）',
+    scrolled.firstTop !== null && spot.firstTop !== null && scrolled.firstTop !== spot.firstTop,
+    JSON.stringify({ before: spot, after: scrolled }))
 
   console.log('\n[4/6] 改文案 → 发布 v2')
   const typed = await hostDom(win)(`
@@ -385,17 +459,55 @@ async function main(win) {
     el.blur(); return true
   `)
   const v2 = await waitFor(async () => {
-    const ver = await hostDom(win)(`return document.querySelector('.artifact-toolbar .at-ver')?.textContent?.trim() || ''`)
-    if (!/^v2$/.test(ver)) return null
+    const ver = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
+    if (!/v2/.test(ver)) return null
     const disk = fs.readFileSync(path.join(ws, seeded.page.entry), 'utf8')
     return disk.includes('Board Page v2') ? ver : null
   }, { label: '设计修改发布 v2 并落盘', timeout: 30000 })
-  check('Design Mode 修改产生 v2', v2 === 'v2', v2)
+  check('Design Mode 修改产生 v2', /v2/.test(v2), v2)
   check('页面源码真的写入新文案', fs.readFileSync(path.join(ws, seeded.page.entry), 'utf8').includes('Board Page v2'))
   await shot(win, 'board-focus-design')
 
+  console.log('\n[4.5/6] 标签右键菜单：Design / 三种导出格式')
+  const activeTab = await rectOf(win, '.rtab.on')
+  if (!activeTab) throw new Error('没有激活标签')
+  await realRightClick(win, activeTab.x, activeTab.y)
+  await sleep(200)
+  if (!(await hostDom(win)(`return !!document.querySelector('[data-ctx-design]')`))) {
+    await hostDom(win)(`
+      const el = document.querySelector('.rtab.on')
+      if (!el) return false
+      const r = el.getBoundingClientRect()
+      el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, buttons: 2, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }))
+      return true
+    `)
+  }
+  const exports = await waitFor(() => hostDom(win)(`
+    const xs = [...document.querySelectorAll('[data-ctx-export]')].map((x) => x.getAttribute('data-ctx-export'))
+    return xs.length ? xs : null
+  `), { label: '标签菜单三种导出格式', timeout: 10000 })
+  check('标签菜单提供 HTML / Markdown / ZIP 三种导出', JSON.stringify(exports.sort()) === JSON.stringify(['html', 'markdown', 'zip']), JSON.stringify(exports))
+  check('标签菜单提供 Design 模式入口', await hostDom(win)(`return !!document.querySelector('[data-ctx-design]')`))
+  await realCombo(win, 'Escape')
+  await sleep(200)
+
+  console.log('\n[4.7/6] FocusView Ask 占布局高度（不被原生视图盖住）')
+  await clickEl(win, '[data-board-focus-ask]', 'FocusView Ask 按钮')
+  const askBox = await waitFor(() => hostDom(win)(`
+    const el = document.querySelector('[data-board-ask-panel]')
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+    return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), visible: !!at && (at === el || el.contains(at)) }
+  `), { label: 'FocusView Ask 面板', timeout: 10000 })
+  check('FocusView Ask 面板有尺寸且可命中', askBox.w > 200 && askBox.h > 40 && askBox.visible, JSON.stringify(askBox))
+  await sleep(300)
+  await shot(win, 'board-focus-ask')
+  await clickEl(win, '[data-board-ask-close]', '关闭 FocusView Ask')
+  await waitFor(() => hostDom(win)(`return !document.querySelector('[data-board-ask-panel]')`), { label: 'FocusView Ask 收起', timeout: 5000 })
+
   console.log('\n[5/6] 返回 Board → 节点版本更新')
-  await clickEl(win, '[data-board-return]', '返回白板')
+  await clickEl(win, '[data-board-return]', '返回画板')
   const back = await waitFor(async () => {
     const st = await boardState(win)
     return st.page && st.artifact?.version === 2 ? st : null

@@ -2,7 +2,7 @@ import { Fragment, useEffect, useReducer, useRef, useState, useCallback } from '
 import type { KeyboardEvent as ReactKeyboardEvent, ReactElement, ReactNode } from 'react'
 import { useAppStore, isPendingWebTab, rebuildWebTab, selectRightTab, TABS_MAX_VISIBLE } from '../store/useAppStore'
 import type { FileTabInstance, RightTab, TabKind, TabInstance, TabSpec } from '../store/useAppStore'
-import { Activity, GitBranch, FileIcon, Globe, PanelRight, ChevronDown, Plus, MaximizeIcon, RestoreIcon } from './icons'
+import { Activity, GitBranch, FileIcon, Globe, PanelRight, ChevronDown, ChevronLeft, Plus, MaximizeIcon, RestoreIcon } from './icons'
 import { ChangesTab } from './ChangesTab'
 import { WebTab } from './WebTab'
 import { TermIcon } from './terminal/TermIcon'
@@ -10,6 +10,7 @@ import { ActivityTab } from './ActivityTab'
 import { FilePreviewTab } from './FilePreview'
 import { EditorConfirm } from './EditorConfirm'
 import { fileUrlToPath } from '../lib/filePaths'
+import { artifactIdOfSrc } from '../lib/artifactTab'
 import { activeTabOf, pluginEntrySpec } from '../lib/rightPanel'
 import { getSurface, subscribeSurfaces } from '../surfaces/registry'
 import { SurfaceBoundary, SurfaceTombstone } from '../surfaces/SurfaceBoundary'
@@ -185,6 +186,7 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   // 双击节点进过产物标签后 Board 收起：右栏顶部要给一个明确的回路（计划 §11.1）。
   const boardFocused = useBoardStore((s) => !!s.focusedNodeId)
   const boardAskOpen = useBoardStore((s) => s.askOpen)
+  const artifactDesignMap = useAppStore((s) => s.artifactDesign)
   const browserConfig = useAppStore((s) => s.browserConfig)
   // —— 标签模型（阶段 1）——
   const tabsByScope = useAppStore((s) => s.tabsByScope)
@@ -204,6 +206,10 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   const tabs = tabSet?.tabs ?? []
   const closedTabs = tabSet?.closed ?? []
   const activeTab = tabs.find((x) => x.id === tabSet?.activeId) ?? null
+  const boardFocusMap = useAppStore((s) => s.boardFocusBySrcPath)
+  // 只要聚焦产物标签还开着，就保留回路；用户临时切到「过程」再回来，不该丢掉返回入口。
+  const boardFocusVisible = boardFocused && !boardOpen
+    && tabs.some((x) => x.kind === 'web' && !!x.srcPath && !!boardFocusMap[x.srcPath])
   // URL 型插件声明 fullBleed：内容自己铺满右栏（去掉 .right-body 的 10px 内边距/滚动）。
   // 这里读注册表而不是写 kind 判别 —— 判定权属于 provider（与 nativeHost 同一条纪律）。
   const activeFullBleed = !!activeTab && (getSurface(activeTab.kind)?.fullBleed ?? false)
@@ -389,6 +395,19 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   const ctxCopyPath = async () => { if (ctxPath) await copyText(ctxPath); setCtx(null) }
   const ctxReveal = async () => { if (ctxPath) await bridge?.showItemInFolder?.(ctxPath); setCtx(null) }
   const ctxOpenDefault = async () => { if (ctxPath) await bridge?.openPath?.(ctxPath); setCtx(null) }
+  const ctxArt = ctxTab?.kind === 'web' && ctxTab.srcPath ? artifactIdOfSrc(ctxTab.srcPath) : null
+  const ctxDesign = ctxTab?.kind === 'web' && ctxTab.srcPath ? artifactDesignMap[ctxTab.srcPath] : undefined
+  const ctxDesignOn = !!ctxDesign && (ctxDesign.wanted || ctxDesign.enabled)
+  const ctxToggleDesign = () => {
+    if (ctxTab?.kind !== 'web' || !ctxTab.srcPath) return
+    void useAppStore.getState().toggleArtifactDesign(ctxTab.srcPath)
+    setCtx(null)
+  }
+  const ctxExport = (format: 'html' | 'markdown' | 'zip') => {
+    if (!ctxArt) return
+    void useAppStore.getState().exportArtifact(ctxArt.id, format, (ctxArt.version ?? 0) > 0 ? ctxArt.version : undefined)
+    setCtx(null)
+  }
   useEffect(() => {
     if (!ctx) return
     const onDown = (e: MouseEvent) => {
@@ -611,7 +630,7 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   return (
     <aside className={`right expanded${maximized ? ' maximized' : ''}`} aria-label={t('rp.aria')} data-maximized={maximized ? '1' : undefined}>
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-        {boardFocused && !boardOpen && (
+        {boardFocusVisible && (
           // FocusView 的回路：Board 收起后仍要知道「你从哪块板来的」，且一键可回。
           <div className="rtabs-return">
             <button
@@ -625,7 +644,7 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
                 setRightMaximized(true)
               }}
             >
-              <GridIcon size={14} />
+              <ChevronLeft size={14} />
               {t('bd.return')}
             </button>
             <button
@@ -642,7 +661,6 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
             </button>
           </div>
         )}
-        {boardFocused && !boardOpen && <BoardAsk />}
         <div className="rtabs" role="tablist" aria-label={t('rp.aria')}>
           <button
             className="rtabs-more"
@@ -914,6 +932,24 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
                   <button className="ctx-item" role="menuitem" onClick={() => void ctxOpenDefault()}>{t('browser.menu.openDefault')}</button>
                 </>
               )}
+              {ctxTab.kind === 'web' && ctxArt && (
+                <>
+                  <div className="ctx-sep" />
+                  <button
+                    className="ctx-item"
+                    role="menuitem"
+                    data-ctx-design="1"
+                    disabled={!ctxDesign || ctxDesign.capability.mode === 'none' || ctxDesign.busy}
+                    onClick={ctxToggleDesign}
+                  >
+                    {ctxDesignOn ? t('artifacts.design.exit') : t('artifacts.design.mode')}
+                  </button>
+                  <div className="ctx-sep" />
+                  <button className="ctx-item" role="menuitem" data-ctx-export="html" onClick={() => ctxExport('html')}>{t('artifacts.page.exportHtml')}</button>
+                  <button className="ctx-item" role="menuitem" data-ctx-export="markdown" onClick={() => ctxExport('markdown')}>{t('artifacts.page.exportMarkdown')}</button>
+                  <button className="ctx-item" role="menuitem" data-ctx-export="zip" onClick={() => ctxExport('zip')}>{t('artifacts.page.exportZip')}</button>
+                </>
+              )}
             </div>
           )}
           {menu && (
@@ -938,6 +974,7 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
             </>
           )}
         </div>
+        {boardFocusVisible && <BoardAsk dock />}
         <div className={`right-body ${activeTab?.kind === 'file' ? 'file-mode' : ''}${activeFullBleed ? ' full-mode' : ''}`}>
           {!activeTab && (
             <div className="empty rtabs-empty">

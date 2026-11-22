@@ -176,31 +176,28 @@ async function run(win) {
   `)
   check('点产物卡片', cardInfo.id === seeded.id, `期望 ${seeded.id}，实际 ${cardInfo.id}`)
 
-  console.log('\n[4/6] 真鼠标点「设计」')
-  await waitFor(() => hostDom(win)(`
-    const b = document.querySelector('.at-design')
-    return !!b && !b.disabled
-  `), { label: '设计按钮可用', timeout: 30000 })
-  const btn = await hostDom(win)(`
-    const b = document.querySelector('.at-design')
-    const r = b.getBoundingClientRect()
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2, title: b.title, pressed: b.getAttribute('aria-pressed') }
+  console.log('\n[4/6] 标签右键菜单 → Design 模式')
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('.rtab.on')`), { label: '激活产物标签', timeout: 30000 })
+  // Phase 5：产物顶栏已移除，Design 入口在标签右键菜单（用户口径「做到 tab 上」）。
+  await hostDom(win)(`
+    const el = document.querySelector('.rtab.on')
+    if (!el) return false
+    const r = el.getBoundingClientRect()
+    el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, buttons: 2, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }))
+    return true
   `)
-  console.log(`  · 设计按钮 @ (${Math.round(btn.x)}, ${Math.round(btn.y)}) title=${JSON.stringify(btn.title)}`)
-  win.webContents.sendInputEvent({ type: 'mouseMove', x: Math.round(btn.x), y: Math.round(btn.y) })
-  win.webContents.sendInputEvent({ type: 'mouseDown', x: Math.round(btn.x), y: Math.round(btn.y), button: 'left', clickCount: 1 })
-  win.webContents.sendInputEvent({ type: 'mouseUp', x: Math.round(btn.x), y: Math.round(btn.y), button: 'left', clickCount: 1 })
-  await waitFor(() => hostDom(win)(`
-    const b = document.querySelector('.at-design')
-    return !!b && b.getAttribute('aria-pressed') === 'true' && !b.disabled
-  `), { label: '设计模式开启（aria-pressed=true）', timeout: 10000 })
-  // 500ms 是 store 的 ACK 兜底：过了还没开成会自己退回 blocked。
+  await waitFor(() => hostDom(win)(`const b=document.querySelector('[data-ctx-design]'); return !!b && !b.disabled`), {
+    label: '标签菜单「Design 模式」可用',
+    timeout: 15000,
+  })
+  await hostDom(win)(`document.querySelector('[data-ctx-design]').click(); return true`)
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-design-dock]')`), {
+    label: 'Design dock 出现',
+    timeout: 10000,
+  })
   await sleep(700)
-  const designOn = await hostDom(win)(`
-    const b = document.querySelector('.at-design')
-    return !!b && b.getAttribute('aria-pressed') === 'true'
-  `)
-  check('设计模式保持开启（没有被 ACK 超时打回 blocked）', designOn === true)
+  const designOn = await hostDom(win)(`return !!document.querySelector('[data-design-dock]')`)
+  check('设计模式保持开启（Design dock 仍在）', designOn === true)
   await shot(win, '02-design-on')
 
   console.log('\n[5/6] 在预览视图里真鼠标点 <h1>')
@@ -505,26 +502,26 @@ async function run(win) {
   const diag = await hostDom(win)(`
     return {
       tabs: [...document.querySelectorAll('.rtab')].map((x) => ({ t: x.textContent.trim().slice(0, 24), on: x.classList.contains('on') })),
-      toolbar: !!document.querySelector('.artifact-toolbar'),
+      toolbar: !!document.querySelector('[data-design-dock]'),
       panel: !!document.querySelector('.art-design-panel'),
       shot: !!document.querySelector('.browser-shot'),
       right: document.querySelector('.right')?.className || '',
     }
   `)
   console.log(`  · 诊断 ${JSON.stringify(diag)}`)
-  const verNow = await hostDom(win)(`return document.querySelector('.artifact-toolbar .at-ver')?.textContent?.trim() || ''`)
+  const verNow = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
   const diskNow = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
   console.log(`  · toast ${JSON.stringify(toastText)}；版本 ${verNow}；源码含新文案=${diskNow.includes('Hello D2-A')}`)
 
   // 成功判据不靠 UI 自说自话：版本号前移 + **磁盘源码真的变了** + 新版本 blob 一致。
   const afterEdit = await waitFor(async () => {
-    const ver = await hostDom(win)(`return document.querySelector('.artifact-toolbar .at-ver')?.textContent?.trim() || ''`)
-    if (!/^v2$/.test(ver)) return null
+    const ver = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
+    if (!/v2/.test(ver)) return null
     const disk = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
     if (!disk.includes('>Hello D2-A<')) return null
     return { ver, disk }
   }, { label: '改稿落盘（v2 + 源码含新文案）', timeout: 20000 })
-  check('面板改稿产生了 v2', afterEdit.ver === 'v2', afterEdit.ver)
+  check('面板改稿产生了 v2', /v2/.test(afterEdit.ver), afterEdit.ver)
   check('源码文件真的写入了新文案（不是假成功）', /<h1 id="hero"[^>]*>Hello D2-A<\/h1>/.test(afterEdit.disk))
 
   // 新版本重载后：面板值保持（不闪回旧文案），撤销按钮可用。
@@ -548,13 +545,13 @@ async function run(win) {
   `)
   check('点「撤销」', clickedUndo === true)
   const afterUndo = await waitFor(async () => {
-    const ver = await hostDom(win)(`return document.querySelector('.artifact-toolbar .at-ver')?.textContent?.trim() || ''`)
-    if (!/^v3$/.test(ver)) return null
+    const ver = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
+    if (!/v3/.test(ver)) return null
     const disk = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
     if (!disk.includes('>Hello Design<')) return null
     return { ver, disk }
   }, { label: '撤销落盘（v3 + 源码回到原文案）', timeout: 20000 })
-  check('撤销产生了 v3（版本号只增不减）', afterUndo.ver === 'v3', afterUndo.ver)
+  check('撤销产生了 v3（版本号只增不减）', /v3/.test(afterUndo.ver), afterUndo.ver)
   check('撤销把源码还原成原文案', /<h1 id="hero"[^>]*>Hello Design<\/h1>/.test(afterUndo.disk))
 
   console.log('\n[6/6] 发送正文里的 <selection data_src>（Go 侧唯一注入点）')

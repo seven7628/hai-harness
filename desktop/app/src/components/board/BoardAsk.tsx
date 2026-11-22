@@ -65,7 +65,7 @@ function artifactMetaOf(): BoardAskArtifactMeta[] {
   return [...out.values()]
 }
 
-export default function BoardAsk() {
+export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
   const t = useT()
   const open = useBoardStore((s) => s.askOpen)
   const busy = useBoardStore((s) => s.agentBusy)
@@ -199,7 +199,13 @@ export default function BoardAsk() {
         : 'board'
 
   return (
-    <div className="wb-ask board-ask" role="dialog" aria-label={t('bd.ask')} data-board-ask-panel="1">
+    <div
+      className={`wb-ask board-ask${dock ? ' is-dock' : ''}`}
+      role="dialog"
+      aria-label={t('bd.ask')}
+      data-board-ask-panel="1"
+      style={dock ? { position: 'static', width: 'auto', margin: '8px 12px', transform: 'none', flex: '0 0 auto' } : undefined}
+    >
       <div className="wb-ask-top">
         <span className="wb-ask-chip" title={chip} data-board-ask-chip={scope}>
           <SparkleIcon size={12} />
@@ -216,6 +222,7 @@ export default function BoardAsk() {
         <button
           type="button"
           className="wb-ico-btn"
+          data-board-ask-close="1"
           title={t('bd.ask.close')}
           aria-label={t('bd.ask.close')}
           onClick={() => useBoardStore.getState().setAskOpen(false)}

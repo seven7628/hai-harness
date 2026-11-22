@@ -23,6 +23,7 @@ import {
   emptyBoard,
   isArtifactNode,
   type BoardDoc,
+  type ArtifactNode,
   type BoardElement,
   type BoardNode,
   type BoardViewport,
@@ -139,6 +140,10 @@ export interface BoardState {
   fitToView: () => void
   /** 空态入口：在当前视口中心建一张卡片（内容编辑留给 Phase 3）。 */
   addCard: (at: { x: number; y: number }) => string
+  /** 把一个产物按固定版本放上板（空态/工具条的「从产物添加」）。 */
+  addArtifactNode: (ref: { artifactId: string; version: number; entry: string }, at: { x: number; y: number }) => string
+  /** 删除节点并连带删除相关连线；返回实际删除的节点数。 */
+  removeNodes: (ids: string[]) => number
   undo: () => void
   redo: () => void
   /**
@@ -686,12 +691,39 @@ export const useBoardStore = create<BoardState>((set, get) => {
         y: Math.round(at.y - size.h / 2),
         w: size.w,
         h: size.h,
-        tone: 'neutral',
+        // neutral 在深色画布上几乎等于背景色：新卡片默认蓝色，用户一眼能看到。
+        tone: 'blue',
         title: i18nT('bd.newCard'),
         body: '',
       }
       commitBoard({ ...s.board, nodes: [...s.board.nodes, node] }, { selection: [id] })
       return id
+    },
+
+    addArtifactNode: (ref, at) => {
+      const s = get()
+      if (!s.ready || !ref.artifactId || !ref.entry || ref.version <= 0) return ''
+      const id = `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+      const node: ArtifactNode = {
+        id,
+        kind: 'artifact',
+        frame: { x: Math.round(at.x - 240), y: Math.round(at.y - 160), w: 480, h: 320 },
+        artifact: { artifactId: ref.artifactId, version: Math.floor(ref.version), entry: ref.entry, display: 'snapshot' },
+      }
+      commitBoard({ ...s.board, nodes: [...s.board.nodes, node] }, { selection: [id] })
+      return id
+    },
+
+    removeNodes: (ids) => {
+      const s = get()
+      const drop = new Set(ids.filter(Boolean))
+      if (!drop.size) return 0
+      const nodes = s.board.nodes.filter((n) => !drop.has(n.id))
+      const removed = s.board.nodes.length - nodes.length
+      if (!removed) return 0
+      const edges = s.board.edges.filter((e) => !drop.has(e.from) && !drop.has(e.to))
+      commitBoard({ ...s.board, nodes, edges }, { selection: [] })
+      return removed
     },
 
     undo: () => {
@@ -753,6 +785,14 @@ export const useBoardStore = create<BoardState>((set, get) => {
         covers: dropCovers(node.artifact.artifactId),
         dirty: s.ready ? true : s.dirty,
       })
+      // FocusView 的 srcPath 会从 @v2 切到 @v3；映射不跟着走，返回条就会消失。
+      if (s.source) {
+        useAppStore.getState().setBoardFocus({
+          srcPaths: [artifactSrcPath(node.artifact.artifactId, v), artifactSrcPath(node.artifact.artifactId)],
+          boardId: s.source.artifactId,
+          nodeId,
+        })
+      }
       if (s.open && s.ready) scheduleSave(true)
     },
 
@@ -845,5 +885,13 @@ setBoardPublishedHandler((artifactId, version) => {
   if (!changed) return
   // 新版本的封面还没取：旧图不能继续挂在新版本号上（宁可先显示占位）。
   useBoardStore.setState({ board: { ...st.board, nodes }, covers: dropCovers(artifactId), dirty: st.ready ? true : st.dirty })
+  const hit = nodes.find((n) => isArtifactNode(n) && n.artifact.artifactId === artifactId)
+  if (hit && st.source) {
+    useAppStore.getState().setBoardFocus({
+      srcPaths: [artifactSrcPath(artifactId, v), artifactSrcPath(artifactId)],
+      boardId: st.source.artifactId,
+      nodeId: hit.id,
+    })
+  }
   if (st.open && st.ready) scheduleSave(true)
 })

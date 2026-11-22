@@ -83,17 +83,6 @@ function InlineEditor({
   )
 }
 
-function Handles() {
-  return (
-    <span className="wb-handles" aria-hidden="true">
-      <i className="wb-handle nw" />
-      <i className="wb-handle ne" />
-      <i className="wb-handle sw" />
-      <i className="wb-handle se" />
-    </span>
-  )
-}
-
 export default function WhiteboardElementView({
   el,
   selected,
@@ -153,7 +142,6 @@ export default function WhiteboardElementView({
             ) : el.body}
           </div>
         )}
-        {selected && <Handles />}
       </div>
     )
   }
@@ -178,7 +166,6 @@ export default function WhiteboardElementView({
             onCancel={onEditCancel}
           />
         ) : el.text}
-        {selected && <Handles />}
       </div>
     )
   }
@@ -204,7 +191,6 @@ export default function WhiteboardElementView({
           ) : el.text}
         </div>
         {el.author && <div className="wb-note-author">{el.author}</div>}
-        {selected && <Handles />}
       </div>
     )
   }
@@ -229,7 +215,6 @@ export default function WhiteboardElementView({
       ) : (
         <div className="wb-shape-label">{el.label}</div>
       )}
-      {selected && <Handles />}
     </div>
   )
 }

@@ -119,6 +119,14 @@ function SelectionBar() {
       <button
         type="button"
         className="board-selbar-btn"
+        data-board-delete="1"
+        onClick={() => useBoardStore.getState().removeNodes(picked.map((n) => n!.id))}
+      >
+        {t('bd.sel.delete')}
+      </button>
+      <button
+        type="button"
+        className="board-selbar-btn"
         data-board-selection-ask="1"
         onClick={() => useBoardStore.getState().setAskOpen(true)}
       >
@@ -141,6 +149,8 @@ export default function BoardPage() {
   const note = useBoardStore((s) => s.note)
   const ready = useBoardStore((s) => s.ready)
   const askOpen = useBoardStore((s) => s.askOpen)
+  const artifacts = useAppStore((s) => s.artifacts.items)
+  const [pickerOpen, setPickerOpen] = useState(false)
 
   // 标题只是**文档标题**：改名属于编辑，留给 Phase 3（这里不做假的可点输入框）。
   const title = board.title.trim() || source?.title?.trim() || t('bd.title')
@@ -157,6 +167,18 @@ export default function BoardPage() {
       : { x: 320, y: 260 }
     st.addCard(at)
   }
+
+  const addArtifact = (id: string): void => {
+    const st = useBoardStore.getState()
+    const item = artifacts.find((a) => a.id === id)
+    if (!item || item.latest <= 0) return
+    const at = st.size.w > 40
+      ? screenToWorld(st.viewport, { x: st.size.w / 2, y: st.size.h / 2 })
+      : { x: 320, y: 260 }
+    st.addArtifactNode({ artifactId: item.id, version: item.latest, entry: item.entry }, at)
+    setPickerOpen(false)
+  }
+  const addableArtifacts = artifacts.filter((a) => a.type !== 'board' && a.type !== 'whiteboard' && !a.entryMissing)
 
   return (
     <div className="wb-page board-page" data-board="1">
@@ -205,6 +227,17 @@ export default function BoardPage() {
           <button
             type="button"
             className="wb-ico-btn"
+            data-board-add-artifact="1"
+            title={t('bd.addArtifact')}
+            aria-label={t('bd.addArtifact')}
+            disabled={!ready}
+            onClick={() => setPickerOpen(true)}
+          >
+            <GridIcon size={15} />
+          </button>
+          <button
+            type="button"
+            className="wb-ico-btn"
             title={t('bd.fit')}
             aria-label={t('bd.fit')}
             onClick={() => useBoardStore.getState().fitToView()}
@@ -240,6 +273,26 @@ export default function BoardPage() {
       <div className="wb-stage">
         <BoardCanvas />
         <SelectionBar />
+        {pickerOpen && (
+          <div className="board-picker" data-board-picker="1" role="dialog" aria-label={t('bd.addArtifact')}>
+            <div className="board-picker-head">
+              <span>{t('bd.addArtifact')}</span>
+              <button type="button" className="board-picker-close" onClick={() => setPickerOpen(false)} aria-label={t('bd.close')}>✕</button>
+            </div>
+            {addableArtifacts.length ? (
+              <div className="board-picker-list">
+                {addableArtifacts.map((a) => (
+                  <button key={a.id} type="button" className="board-picker-item" onClick={() => addArtifact(a.id)}>
+                    <span className="board-picker-title">{a.title || a.entry}</span>
+                    <span className="board-picker-meta">{a.type} · v{a.latest}</span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="board-picker-empty">{t('bd.picker.empty')}</div>
+            )}
+          </div>
+        )}
         <BoardAsk />
         {loading && <div className="wb-status" role="status">{t('bd.loading')}</div>}
         {conflict ? (

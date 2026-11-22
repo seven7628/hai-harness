@@ -100,7 +100,8 @@ export default function BoardCanvas() {
       const el = target as HTMLElement | null
       if (!el || !el.tagName) return false
       const tag = el.tagName
-      return tag === 'BUTTON' || tag === 'A' || tag === 'SELECT' || tag === 'SUMMARY' || el.isContentEditable
+      return tag === 'BUTTON' || tag === 'A' || tag === 'SELECT' || tag === 'SUMMARY'
+        || el.isContentEditable || !!el.closest?.('[role="button"], [role="option"]')
     }
 
     const onKeyDown = (e: KeyboardEvent): void => {
@@ -118,6 +119,13 @@ export default function BoardCanvas() {
         e.preventDefault()
         if (e.shiftKey) st.redo()
         else st.undo()
+        return
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && st.selection.length) {
+        // 与白板/画布类应用一致：Delete 删节点并连带删线；输入框里的 Delete 由
+        // isTyping 提前挡掉，不会误删正在编辑的文字。
+        e.preventDefault()
+        st.removeNodes(st.selection)
         return
       }
       if (e.key === 'Escape' && st.selection.length) {
