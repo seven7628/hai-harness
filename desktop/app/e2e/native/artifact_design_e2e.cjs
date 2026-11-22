@@ -780,30 +780,58 @@ async function run(win) {
   console.log('\n[5.5/6] S3 多选批量：Shift+点击两个元素 → 批量改文字色 → 一次提交')
   // 真 Shift+点击（不是 selectBySelectors 直调）：面板的多选读模型必须由**用户手势**
   // 产生的那条 selection 上报驱动，否则测的是"函数能跑"而不是"Shift 能用"。
-  const pRect = await evalIn(pwc, `
-    const el = document.querySelector('main > p')
-    if (!el) return null
-    const r = el.getBoundingClientRect()
-    return { x: Math.round(r.x + Math.min(40, r.width / 2)), y: Math.round(r.y + r.height / 2) }
-  `)
-  check('找到 <p> 的屏幕坐标（Shift+点击的落点）', !!pRect && pRect.x > 0 && pRect.y > 0, JSON.stringify(pRect))
-  // 起点不稳：改稿重载后的 rebase 是 silent 的（不产生新的 selection 上报），完成时机不比
-  // design 握手早；它若落在我这次点击之后，会把选区打回 [h1]（多选就没了）。所以
-  //   · 选区空了先点亮 h1（silent：不碰 chip，紧接着的 Shift+点击自己会上报）；
-  //   · 判据是"面板真的切成了 2 个元素"，没切成就在隔一会儿之后重按一次 —— Shift+点击
-  //     对已选中的元素是幂等的（只追加，不切换），重按不会把选区点没。
+  //
+  // 真机上这一步有三条坑（[5.5] 曾经就停在"面板还是单选 h1、selectedCount=1"）：
+  //   ① **坐标必须现取**：新视图加载/字体替换/滚动都会让 getBoundingClientRect 变，
+  //      算一次用到底就会点在空处（点空了什么都不发生，选区停在原处）；
+  //   ② **新 WebContents 不一定有焦点**：没有焦点的视图 sendInputEvent 不派发
+  //      （同一份代码在 [5/6] 里能点中，是因为那里先调了 pwc.focus()）；
+  //   ③ **起点必须是 [h1]**：改稿重载后的 rebase 是 silent 的，可能还没落地或落成了
+  //      别的元素；Shift+点击是"追加到当前选区"，起点不对就凑不出 h1+p。
+  // 所以每次重试都重新读一次矩形、重新 focus、并把起点归一到 h1；count 已经是 2 就不再点
+  // （判据始终是面板 data-adp-multi=2，不是"我点过一次"）。
   let clickedAt = 0
+  let lastRect = null
+  let clicks = 0
   const shiftClickP = async () => {
-    const cur = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectedCount?.() ?? 0`)
-    if (cur === 0) {
+    const cur = await evalIn(pwc, `
+      const i = window.__HAI_INSPECTOR__
+      const n = i?.selectedCount?.() ?? 0
+      return { n, sel: n === 1 ? (i.selectionInfo?.()?.selector || '') : '' }
+    `)
+    if (cur && cur.n >= 2) return { skipped: true, rect: lastRect } // 已经多选：不要再点
+    if (!cur || cur.n !== 1 || cur.sel !== '#hero') {
+      // 归一到"单选 h1"。silent：不碰 chip，紧接着的 Shift+点击自己会上报。
       await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectBySelector?.('h1', true) || false`)
     }
-    if (!pRect) return
-    pwc.sendInputEvent({ type: 'mouseDown', x: pRect.x, y: pRect.y, button: 'left', clickCount: 1, modifiers: ['shift'] })
-    pwc.sendInputEvent({ type: 'mouseUp', x: pRect.x, y: pRect.y, button: 'left', clickCount: 1, modifiers: ['shift'] })
+    // ① 每次重试都重算落点（取文字左缘内 40px：<p> 整行都是文字，别点在行尾空白上）
+    lastRect = await evalIn(pwc, `
+      const el = document.querySelector('main > p')
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      if (!r || !r.width || !r.height) return null
+      return { x: Math.round(r.x + Math.min(40, r.width / 2)), y: Math.round(r.y + r.height / 2) }
+    `)
+    if (!lastRect) return { skipped: true, rect: null }
+    // ② 焦点：视图在销毁中时 focus() 会抛，不阻断（下一轮重新取句柄）
+    try { pwc.focus() } catch (e) { /* 视图正在销毁 */ }
+    // 先 move 再 down/up：与文件里其它真鼠标步骤同一形态（Chromium 会按坐标命中，
+    // 顺带把 hover 高亮对到同一处，失败时的截图才看得出点在哪）。
+    pwc.sendInputEvent({ type: 'mouseMove', x: lastRect.x, y: lastRect.y, modifiers: ['shift'] })
+    pwc.sendInputEvent({ type: 'mouseDown', x: lastRect.x, y: lastRect.y, button: 'left', clickCount: 1, modifiers: ['shift'] })
+    pwc.sendInputEvent({ type: 'mouseUp', x: lastRect.x, y: lastRect.y, button: 'left', clickCount: 1, modifiers: ['shift'] })
+    clicks++
+    return { skipped: false, rect: lastRect }
   }
   const multiPanel = await waitFor(async () => {
-    const count = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectedCount?.() ?? 0`)
+    let count = 0
+    try {
+      count = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectedCount?.() ?? 0`)
+    } catch (e) {
+      // 句柄失效（这一步不改稿，理论上不该发生）：重新找，下一轮继续
+      pwc = await previewAt(seeded.id, 5)
+      return null
+    }
     const r = await hostDom(win)(`
       const el = document.querySelector('.art-design-panel')
       if (!el) return null
@@ -817,10 +845,14 @@ async function run(win) {
     if (count === 2 && r && r.multi === '2') return { count, ...r }
     if (Date.now() - clickedAt > 1500) {
       clickedAt = Date.now()
-      await shiftClickP()
+      const attempt = await shiftClickP()
+      console.log(`  · Shift+点击 ${attempt.skipped ? '跳过' : '发送'} @ ${JSON.stringify(attempt.rect)}（当前 selectedCount=${count}）`)
     }
     return null
   }, { label: 'Shift+点击后面板切成多选批量（已选 2 个元素）', timeout: 25000 })
+  check('Shift+点击真的发出去过，落点取自点击当时的 <p> 矩形（每次重试重算 + 先 focus）',
+    clicks > 0 && !!lastRect && lastRect.x > 0 && lastRect.y > 0,
+    `clicks=${clicks} rect=${JSON.stringify(lastRect)}`)
   console.log(`  · 多选面板 ${JSON.stringify(multiPanel)}`)
   check('面板显示「已选 2 个元素」', /2/.test(multiPanel.badge), multiPanel.badge)
   check('批量模式只留可批量字段（字号/文字色/背景色），没有文案框',
