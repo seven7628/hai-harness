@@ -13,7 +13,7 @@ import { syncBoardSize, useBoardStore } from '../../store/useBoardStore'
 import { boardToWhiteboard, isArtifactNode, type ArtifactNode, type BoardElement } from '../../lib/board'
 import { boardHeadBounds, screenToWorld, type WhiteboardScene } from '../../lib/whiteboard'
 import WhiteboardArrows from '../whiteboard/WhiteboardArrows'
-import WhiteboardElementView from '../whiteboard/WhiteboardElementView'
+import WhiteboardElementView, { type EditField } from '../whiteboard/WhiteboardElementView'
 import ArtifactNodeView from './ArtifactNodeView'
 
 interface DragState {
@@ -52,6 +52,7 @@ export default function BoardCanvas() {
 
   const [panning, setPanning] = useState(false)
   const [space, setSpace] = useState(false)
+  const [editing, setEditing] = useState<{ id: string; field: EditField } | null>(null)
 
   // —— 尺寸：fit 与「以中心缩放」都依赖它 ——
   useEffect(() => {
@@ -307,8 +308,6 @@ export default function BoardCanvas() {
     st.addCard(at)
   }
 
-  const noop = (): void => {}
-
   return (
     <div
       ref={rootRef}
@@ -334,11 +333,20 @@ export default function BoardCanvas() {
             key={el.id}
             el={el}
             selected={selection.includes(el.id)}
-            editingField={null}
+            editingField={editing?.id === el.id ? editing.field : null}
             onPointerDown={onNodePointerDown(el.id)}
-            onEditStart={noop}
-            onEditCommit={noop}
-            onEditCancel={noop}
+            onEditStart={(field) => setEditing({ id: el.id, field })}
+            onEditCommit={(field, value) => {
+              // Phase 3 的最小就地编辑：只走 BoardStore.applyOps（统一写入口），
+              // 不直接改 board 对象；提交后由 store 记历史 + 防抖保存。
+              const patch = field === 'title' ? { title: value }
+                : field === 'body' ? { body: value }
+                  : field === 'text' ? { text: value }
+                    : { label: value }
+              useBoardStore.getState().applyOps([{ op: 'update_element', id: el.id, patch }])
+              setEditing(null)
+            }}
+            onEditCancel={() => setEditing(null)}
           />
         ))}
 

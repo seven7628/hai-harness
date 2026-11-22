@@ -148,6 +148,19 @@ async function realDrag(win, from, to, steps = 8) {
   return { x1, y1, x2, y2 }
 }
 
+async function typeText(win, text) {
+  for (const ch of text) {
+    win.webContents.sendInputEvent({ type: 'char', keyCode: ch })
+    await sleep(12)
+  }
+}
+
+async function realCombo(win, keyCode, modifiers = []) {
+  const wc = win.webContents
+  wc.sendInputEvent({ type: 'keyDown', keyCode, modifiers })
+  wc.sendInputEvent({ type: 'keyUp', keyCode, modifiers })
+}
+
 async function rectOf(win, selector) {
   return await hostDom(win)(`
     const el = document.querySelector(${JSON.stringify(selector)})
@@ -318,6 +331,19 @@ async function main(win) {
     JSON.stringify(first.artifact))
   check('普通卡片与 ArtifactNode 同屏', first.nodes.some((n) => !n.artifactId && /Board 卡片/.test(n.text)))
   await shot(win, 'board-open')
+
+  console.log('\n[1.5/6] 双击普通卡片标题 → 就地编辑 → ⌘Enter')
+  const cardTitle = await rectOf(win, '.wb-el[data-el-id="c1"] .wb-card-title')
+  if (!cardTitle) throw new Error('普通卡片标题不可点')
+  await realDoubleClick(win, cardTitle.x, cardTitle.y)
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('.wb-canvas textarea')`), { label: 'Board 就地编辑 textarea' })
+  await typeText(win, ' EDIT')
+  await realCombo(win, 'Return', ['meta'])
+  const edited = await waitFor(() => hostDom(win)(`
+    const t = document.querySelector('.wb-el[data-el-id="c1"] .wb-card-title')?.textContent || ''
+    return t.includes('EDIT') ? t : null
+  `), { label: 'Board 卡片标题已提交', timeout: 5000 })
+  check('Board 普通元素可就地编辑并提交', /Board 卡片 EDIT/.test(edited), edited)
 
   console.log('\n[2/6] 真鼠标双击 ArtifactNode → FocusView')
   const node = first.artifact
