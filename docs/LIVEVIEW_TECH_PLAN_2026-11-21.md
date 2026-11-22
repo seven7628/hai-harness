@@ -697,10 +697,12 @@ const TRANSITIONS: Partial<Record<LiveState, Partial<Record<LiveEvent['type'], L
 ```ts
 const tp = nav.targets.find((x) => x.id === live.viewId)
 if (!tp) return setLiveState('closed')                       // 条目消失 = 真关闭
+// crashed 必须排在 loading/sleeping 之前：崩溃后 getURL() 仍是旧 URL、isLoading() 为 false，
+// 先判 loading 会把崩溃误判成 ready（2026-11-22 审计）。
+if (tp.crashed) return setLiveState('crashed')                // A1 新增字段
 if (tp.sleeping) return setLiveState('ready')                 // 休眠 = 保活未销毁
 if (tp.restoring) return setLiveState('loading')
 if (tp.loading === false && tp.url && tp.url !== 'about:blank') setLiveState('ready')
-if (tp.crashed) setLiveState('crashed')                       // 建议新增字段
 ```
 
 注意：`loading:false` 只表示「当前没有在加载」，不代表文档可交互；`ready` 只用于**显示骨架的退出**，
@@ -813,3 +815,16 @@ srcPath 上。A0 必须把这两个定时器收进 `handles.timers`，并在 `en
 - Q6：同一产物允许 latest + pinned 并存，但只有当前聚焦节点是 live。
 
 **实施顺序**：LiveView 实现（A0–A3）排在 P1-5 / P1-6 / P1-9 / P1-10 / P2-11 / P2-12 / P2-13 全部合并验收之后；B1 默认不做。当前只保留本文作为实现依据，不提前改代码。
+
+### 16.1 A0–A3 落地口径（2026-11-22 代码审计后）
+
+1. **G4 口径修正**：`isFollowLatest` 守卫已在 `useBoardStore` 的 published handler 中（b3b4f31）；A2 真正要修的是 **pinned 节点被别处广播推进** + 广播误置 `dirty`。A2 必须同时做「删广播写回」和「面板发布后 rebase」两半，否则 Board E2E 的「返回后版本 = v2」会红。
+2. **A1 崩溃字段落点**：`crashed` 加在 `electron/embed.ts` 的 `EmbedTargetInfo` / `targetInfos()` / `EmbedNavState`，以及 `useAppStore` 的渲染层镜像；`electron/main.ts` 的 `embed:status` 不需要单独改。派生状态时 **crashed 必须排在 loading/ready 之前**（见 §15.4）。
+3. **TTL**：Q3 的 10min 由 A1 在 `embed.ts` 内做空闲扫描（复用 `sleepEntry`），不新增 IPC；`lib/liveView.ts` 的 `shouldSleep` 只做纯模型。若扫描无法安全实现，回传时明确标注，不许假装已做。
+4. **关闭 FocusView 标签**：接受「视图被 `closeTabNow` 销毁，下次进入重新 mounting」，不在 A0 改 `closeTabNow` 的销毁语义；A0 只负责把 `live` 置 `closed` 并回 Board。
+5. **A3 Esc 边界**：宿主层（RightPanel / 属性面板 / Ask）用捕获层 + `preventDefault`；页面内（评论 composer / 选区）继续由 `inspector.js` 自己的捕获链处理。**不新增 `before-input-event` 跨进程转发**，因为原生视图获得焦点后宿主收不到 keydown；这是本阶段的明确边界，不再声称覆盖页面内所有层。
+6. **A3 composer 遮挡**：按 §10.2 在 `inspector.js` 约 `:2009` 做几何抬升，不改 z-index 体系。
+7. **测试脚手架**：用 `desktop/app/src/lib/liveView-test.ts` + `package.json` 的 `test:live-view`（esbuild → `node --test`），不要另写 `scripts/test-live-view.mjs`。
+8. **A1 data 属性**：`data-live-view` / `data-live-state` 同时加在 `RightPanel` 的 `aside.right` 和 `WebTab` 的根节点，避免 L1 选择器落空。
+9. **B1 不做**：`setEntryBounds` / `embed:entry-bounds` / `LivePatchLayer` / 画布贴片全部不做；A1 只做 `render-process-gone` + `crashed`。
+10. **锚点会漂移**：实现时按「文件 + 函数名」定位，行号只作起点；P1/P2 合并后必须重新 grep 锚点。
