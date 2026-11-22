@@ -769,6 +769,16 @@ async function main(win) {
     timeout: 30000,
   })
   check('双击后离开 Board，进入现有 Artifact 标签', true)
+  // A0/A1：LiveView 会话是 FocusView 的唯一真值；宿主 aside 必须带 data-live-view/state，
+  // 返回条必须同时出现（用户不会因为标签开出来晚一点就丢掉回路）。
+  const liveHost = await waitFor(() => hostDom(win)(`
+    const r = document.querySelector('.right[data-live-view="1"]')
+    const ret = document.querySelector('[data-board-return]')
+    const state = r ? r.getAttribute('data-live-state') : ''
+    return r && ret && (state === 'live' || state === 'editing') ? { state, ret: true } : null
+  `), { label: 'LiveView 宿主标记 + 返回条（live）', timeout: 30000 })
+  check('FocusView 宿主带 data-live-view=1 且返回条可见', liveHost.ret === true)
+  check('LiveView 会话进入 live（不是 mounting/closed）', liveHost.state === 'live' || liveHost.state === 'editing', String(liveHost.state))
 
   console.log('\n[3/6] FocusView → Design Mode → 选中 h1')
   const pwc = await openDesign(win)
@@ -911,6 +921,13 @@ async function main(win) {
   check('返回 Board 页面', back.page === true)
   check('ArtifactNode 版本更新为 v2', back.artifact.version === 2, JSON.stringify(back.artifact))
   check('Board 没有丢掉普通卡片', back.nodes.some((n) => !n.artifactId && /Board 卡片/.test(n.text)))
+  // A0：返回 Board 只隐藏视图、不结束会话（Q4）。节点必须保留 live 痕迹（data-live-state），
+  // 否则用户从画板上看不到「刚才那块产物还开着」。
+  const liveBack = await waitFor(() => hostDom(win)(`
+    const n = document.querySelector('[data-board-node-id="n-page"]')
+    return n ? { state: n.getAttribute('data-live-state') } : null
+  `), { label: '返回 Board 后节点的 live 会话痕迹', timeout: 10000 })
+  check('返回 Board 后 live 会话保留（节点 data-live-state=ready）', liveBack.state === 'ready', String(liveBack.state))
   const card = back.nodes.find((n) => !n.artifactId)
   let movedLeft = ''
   if (card?.box) {
