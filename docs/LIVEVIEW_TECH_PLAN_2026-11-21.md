@@ -605,7 +605,7 @@ pop.style.maxHeight = Math.max(120, pillTop - 16 - 8) + 'px'       // 空间不�
 | 阶段 | 目标 | 文件清单 | 验收 | 风险 / 回滚 |
 |---|---|---|---|---|
 | **A0** | 单例 + 状态机 + 关标签回路 | `lib/liveView.ts`（新）、`lib/liveView-test.ts`（新）、`store/useBoardStore.ts`、`components/RightPanel.tsx`、`package.json` | L3、L4；`test:live-view` 绿 | `focusNode` 改签名会波及 e2e → 保留同名壳；回滚 = 删字段、恢复 `focusedNodeId` 判定 |
-| **A1** | Live 徽标 + loading/error/pruned + 崩溃面 | `components/board/ArtifactNodeView.tsx`、`board/board.css`、`components/WebTab.tsx`、`electron/embed.ts`（`render-process-gone`）、`electron/main.ts`（status） | L1、L5、L8、L9 | 只加类与状态，不动链路；回滚 = 移除新类/CSS |
+| **A1** | Live 徽标 + loading/error/pruned + 崩溃面 | `components/board/ArtifactNodeView.tsx`、`board/board.css`、`components/WebTab.tsx`、`electron/embed.ts`（`render-process-gone` + `crashed` + TTL 空闲扫描）、`store/useAppStore.ts`（embed 镜像加 `crashed`） | L1、L5、L8、L9 | 只加类与状态，不动链路；回滚 = 移除新类/CSS |
 | **A2** | 版本回流正确性（修 G4/G5） | `store/useBoardStore.ts`（published handler）、`store/useAppStore.ts`（面板发布后 rebase） | L6、L7 | 会改变「别处发布推进节点」的既有行为 → 需在 PR 说明中标注语义变更 |
 | **A3** | 键盘/a11y/Esc 栈 + composer 遮挡 | `components/RightPanel.tsx`、`components/WebTab.tsx`、`artifacts/inspector.js` | L10 + 键盘手测 | Esc 栈可能与 Board 的 Esc 抢事件 → 用捕获层 + 消费标记 |
 | **B1** | 画布内贴片（flag `boardLiveInline`） | `electron/embed.ts`（per-view bounds）、`electron/main.ts`（`embed:entry-bounds`）、`components/board/LivePatchLayer.tsx`（新）、`BoardCanvas.tsx` | 仅 §12.3 场景 | 高：transform/裁剪/命中/层级；默认关，回滚 = 关 flag |

@@ -1589,19 +1589,22 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | P1-5 产物拖入 Board | picker 搜索（多关键词 AND）+ 版本选择（follow/latest/历史）+ 拖拽落点（client→world）+ ArtifactsPage 卡片 drag；保留全部 data 钩子 | `d3d60ab`（merge `e9e670d`） |
 | P1-10 Board 标题/描述/模板/复制板 | 标题/副标题就地编辑；空白/产品评审/知识地图模板（整份替换、可 undo）；`artifact_cmd_board_duplicate` 新产物 + 冲突自动改名/ENTRY_CONFLICT | `abd0c92`（merge `e9e670d`） |
 | P2-11 性能 | viewport rAF 合并；`moveNodes`/`setNodeFrames` 批量写（通知 50→1）；节点/边 memo + 稳定 dispatcher；删每帧 `boardToWhiteboard` | `83722fa`（merge `0434d0b`） |
+| P2-12 可访问性/键盘 | `boardKeys` 意图表；节点/元素 role+tabIndex+焦点选中；卡头真按钮；`boardOverlay` 浮层计数（10 处）；`useMenuKeys` 菜单键盘（6 处）；`BoardLive` aria-live；焦点环统一 | `bcf0f67`（merge `8470990`） |
+| P2-13 触控 | 指针捕获阶段登记；两指 pinch + 中点平移走 rAF；单指空白仍框选；长按 500ms 上下文菜单；coarse 命中区 24/28px；`resolveGesture` 纯函数 | `b78a848` + `bed08b2`（merge `8470990`） |
+
+> P2-12/13 单测、tsc、eslint 全绿（a11y 33 项 / gesture 40 项）；**五条 Board 原生 E2E 因屏幕锁定尚未复跑**，解锁后作为最终验收门槛统一执行。
 
 ### 12.2 进行中（worktree 隔离）
 
 | 任务 | worktree | 状态 | 主会话验收门槛 |
 |---|---|---|---|
-| P2-12 + P2-13（同一 worktree 串行） | `.go-code/worktrees/board-p2-a11y-touch` | 子智能体实现中 | 键盘可达/aria/菜单模式；pinch/长按/命中区；单测 + 解锁后五条 Board 原生 E2E |
+| LiveView 实现 A0–A3 | `.go-code/worktrees/liveview-a0-a3` | 子智能体实现中 | 按 `LIVEVIEW_TECH_PLAN_2026-11-21.md` §12/§16.1；单测 + tsc + 构建，原生 E2E 解锁后复跑 |
 
 ### 12.3 排队（按顺序，避免热点冲突）
 
 | 顺序 | 任务 | 主要文件 | 说明 |
 |---|---|---|---|
-| 1 | P2-12 + P2-13 可访问性/触控 | BoardCanvas、BoardPage、board.css | 同一 worktree 串行，两个 commit |
-| 2 | LiveView 实现 A0–A3 | 按 `LIVEVIEW_TECH_PLAN_2026-11-21.md` | **所有 P1/P2 合并验收后再开始**；B1 默认不做 |
+| 1 | 最终交付验收 | 全仓 | 重建 dist/bridge、全量单测 + Electron 原生 E2E、更新进度文档、清理 worktree |
 
 ### 12.4 Worktree / 合并规则
 
