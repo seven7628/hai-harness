@@ -15,7 +15,7 @@ import { BarChart, FileIcon, Globe, ImageIcon } from '../../components/icons'
 import { WebTab } from '../../components/WebTab'
 import { fileUrlToPath } from '../../lib/filePaths'
 import { visualKindOf } from '../../lib/visualFile'
-import { artifactIdOfSrc } from '../../lib/artifactTab'
+import { artifactIdOfSrc, artifactTabTitle } from '../../lib/artifactTab'
 import { activePageIdOf, useAppStore } from '../../store/useAppStore'
 import type { WebTabInstance } from '../../store/useAppStore'
 import { registerSurface } from '../registry'
@@ -83,15 +83,19 @@ export const webSurface: SurfaceProvider<WebTabInstance> = {
   title: (tab, t) => {
     const tp = liveTarget(tab)
     // 产物标签（U1）：显示「产物标题 · vN」而不是页面的 <title>，也不显示 127.0.0.1:port。
-    // 身份来自 srcPath（lib/artifactTab.ts），标题来自打开时写下的 artifactViewMeta ——
-    // 视图池里的 target.title 是页面自己的标题，分不清 v2 与 v3。
-    const art = artifactIdOfSrc(tp?.srcPath ?? tab.srcPath)
-    if (art) {
-      const meta = useAppStore.getState().artifactViewMeta[tp?.srcPath ?? tab.srcPath ?? '']
-      const name = meta?.title?.trim() || t('artifacts.tab.title')
-      const version = meta?.version || art.version
-      return version ? `${name} · v${version}` : name
-    }
+    // 身份来自 srcPath，标题的三级优先级（当前 artifacts.items 的 title → 打开时写下的
+    // artifactViewMeta → i18n 兜底）与版本口径都在 lib/artifactTab.ts 的 artifactTabTitle
+    // 里 —— 这里只做**读**，不写状态：列表一变 RightPanel 就重渲（它订阅了 artifacts.items），
+    // 本函数随即读到新标题，所以「改名后标签还叫旧名字」不会再出现。
+    const srcPath = tp?.srcPath ?? tab.srcPath
+    const st = useAppStore.getState()
+    const label = artifactTabTitle({
+      srcPath,
+      items: st.artifacts.items,
+      meta: st.artifactViewMeta[srcPath ?? ''],
+      fallback: t('artifacts.tab.title'),
+    })
+    if (label) return label
     return tabLabel(tp?.url ?? tab.url ?? '', tp?.title ?? '') || t('rp.tab.web')
   },
   // 图标：PR-11 起 RightPanel 不再有本地 switch，这里是唯一真相。入参可省 —— ＋ 菜单与

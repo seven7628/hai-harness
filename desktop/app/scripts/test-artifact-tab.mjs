@@ -36,7 +36,7 @@ global.localStorage = {
 //    store 模块求值时按"有没有宿主桥"选 transport（有 → electronTransport）。
 //    这里刻意选 electron 档：U1 要验的正是 `artifactPreview` + `embedOpenTarget` 这两条
 //    IPC，不是浏览器 mock。
-const calls = { preview: [], open: [], openFile: [] }
+const calls = { preview: [], open: [], openFile: [], rename: [] }
 let previewReply = null
 global.window = {
   desktop: {
@@ -52,6 +52,8 @@ global.window = {
       return { ok: true, state: { targets: [{ id: 'v1', url }], activeId: 'v1' } }
     },
     embedStatus: async () => ({ ready: true, visible: true, attached: true, targets: [], activeId: null }),
+    // 改名（U1b 场景 ⑩）：标签标题要跟着改名走，这条链路从 IPC 回执开始验。
+    artifactRename: async (req) => { calls.rename.push(req); return { ok: true } },
   },
 }
 global.window.__haiClaimHostApi = () => global.window.desktop ?? null
@@ -76,7 +78,7 @@ await build({
   entryPoints: [join(__dirname, '../src/lib/artifactTab.ts')],
   bundle: true, format: 'cjs', platform: 'node', outfile: tabFile, logLevel: 'silent',
 })
-const { artifactStalenessOf } = require(tabFile)
+const { artifactStalenessOf, artifactTabTitle } = require(tabFile)
 
 // 画板切换的判定（D3-A Slice 6a）同样是纯函数：标签/选中/missing/浮层定位。
 const boardFile = join(dir, 'artifactBoards.cjs')
@@ -93,12 +95,16 @@ function reset() {
   calls.preview.length = 0
   calls.open.length = 0
   calls.openFile.length = 0
+  calls.rename.length = 0
   previewReply = null
   useAppStore.setState({
     workspace: WS,
     activeSessionId: 's1',
     rightExpanded: false,
     artifactViewMeta: {},
+    // 列表也要清：标签标题优先取 artifacts.items 的 title（U1b），上一条场景留下的
+    // 条目会让下一条场景读到别人的名字。
+    artifacts: { items: [], total: 0, loading: false, error: '', q: '', sort: 'updated', type: '', readonly: false },
     toasts: [],
     // 真实的 toast 键是 `toast`（单条）。不清掉会让"这次到底弹没弹"读到上一条。
     toast: null,
@@ -190,13 +196,16 @@ async function main() {
   // ===== 场景 5：过期横幅判定（E4）=====
   await stalenessCases(artifactStalenessOf)
 
+  // ===== 场景 5b：标签标题（U1b）=====
+  await titleCases(artifactTabTitle)
+
   // ===== 场景 6：画板切换（D3-A Slice 6a）=====
   await boardTabCases()
 
   // ===== 场景 7：画板判定/浮层定位（纯函数）=====
   await boardPureCases(artifactBoards)
 
-  console.log(`PASS ${pass} 项断言（U1 产物预览标签 + E4 过期判定 + D3-A 画板切换）`)
+  console.log(`PASS ${pass} 项断言（U1 产物预览标签 + E4 过期判定 + U1b 标签标题 + D3-A 画板切换）`)
 }
 
 main().catch((e) => {
@@ -214,6 +223,80 @@ async function stalenessCases(stalenessOf) {
   assert(stalenessOf('artifact:art_9@v1', items) === undefined, '库里查不到该产物时不要瞎猜（交给 404）')
   assert(stalenessOf('file:///ws/a.html', items) === undefined, '非产物标签不受影响')
   assert(stalenessOf('artifact:art_1@v3', undefined) === undefined, '列表还没拉到时不算过期')
+}
+
+// —— U1b：标签标题（用户看到的那一行字）——
+//
+// 这条链坏起来"看起来一切正常"：标签写着「产物 · v2」，而卡片上明明叫「Landing」。
+// 三种退化各有各的成因，必须逐条钉住：
+//   · 只认打开时写下的 meta → 用户改名后标签永远叫旧名字；
+//   · meta 里压根没写 title（从卡片/画板点进来时不带 title）→ 退化成 i18n 的「产物」；
+//   · 反过来只认列表 → 列表还没拉到（重启恢复 / 别的会话）时连上次的名字都丢了。
+const TITLE_ITEM = (title) => ({ id: ID, title, entry: 'index.html', type: 'html', latest: 3, fileCount: 1, totalBytes: 0, coverVersion: 0, coverHash: '' })
+
+async function titleCases(tabTitleOf) {
+  const FB = '产物'
+
+  // ① 列表里有 title → 「Title · v2」
+  assert(tabTitleOf({ srcPath: `artifact:${ID}@v2`, items: [TITLE_ITEM('Landing')], fallback: FB }) === 'Landing · v2',
+    '列表里有 title 时标签必须是「Title · v2」')
+  // ② 列表还没拉到（重启恢复/别的会话/已删除）→ 退到打开时记下的 meta
+  assert(tabTitleOf({ srcPath: `artifact:${ID}@v2`, items: [], meta: { title: 'Studio', version: 4 }, fallback: FB }) === 'Studio · v4',
+    '列表没有这条时沿用 meta 的标题，版本认预览回执的 v4（不是 srcPath 钉住的 v2）')
+  // ③ 什么都没有 → 旧的 fallback（与 U1 之前逐字一致，版本照旧追加）
+  assert(tabTitleOf({ srcPath: `artifact:${ID}@v2`, items: [], fallback: FB }) === '产物 · v2',
+    '没有标题时退回 i18n 的「产物」并保留版本后缀')
+  assert(tabTitleOf({ srcPath: `artifact:${ID}`, items: [], fallback: FB }) === '产物',
+    '跟随 latest（没有版本）时不追加 · vN')
+  // ④ 改名 → 已开标签跟着用新 title（meta 里的旧名字不能赢）
+  assert(tabTitleOf({ srcPath: `artifact:${ID}@v3`, items: [TITLE_ITEM('Landing 2025')], meta: { title: 'Landing', version: 3 }, fallback: FB }) === 'Landing 2025 · v3',
+    '改名后已开标签要显示新 title（meta 是打开那一刻的快照，不能压过当前列表）')
+  // ⑤ 空白 title 不算标题（别把「  · v2」摆到标签上）
+  assert(tabTitleOf({ srcPath: `artifact:${ID}`, items: [TITLE_ITEM('   ')], meta: { title: 'Studio' }, fallback: FB }) === 'Studio',
+    '列表里的空白 title 要跳过，继续往下退')
+  // ⑥ 普通 web / 文件标签不受影响（本函数当场让位给各自 provider）
+  assert(tabTitleOf({ srcPath: 'file:///ws/a.html', items: [TITLE_ITEM('Landing')], fallback: FB }) === undefined,
+    '非产物标签必须返回 undefined（文件名/页面标题的规则不归这里管）')
+
+  // ⑦ store 侧：opts.title 缺省时也要把**当前列表的 title**写进 meta —— 否则 meta 为空，
+  //    标签就退化成「产物」（这条 bug 的另一半）。
+  reset()
+  useAppStore.setState({ artifacts: { ...useAppStore.getState().artifacts, items: [TITLE_ITEM('Landing')] } })
+  await useAppStore.getState().openArtifactTab(ID, { version: 3 })
+  const metaA = useAppStore.getState().artifactViewMeta[`artifact:${ID}@v3`]
+  assert(metaA?.title === 'Landing',
+    `不带 title 打开时 meta 要从当前列表补上标题（否则标签退化成「产物」）：实际 ${JSON.stringify(metaA)}`)
+
+  // ⑧ 改名后再重开（刷新/唤醒/改稿）→ meta 跟着新名字走，不是上次的旧快照
+  useAppStore.setState({ artifacts: { ...useAppStore.getState().artifacts, items: [TITLE_ITEM('Landing 2025')] } })
+  await useAppStore.getState().openArtifactTab(ID, { version: 3 })
+  const metaB = useAppStore.getState().artifactViewMeta[`artifact:${ID}@v3`]
+  assert(metaB?.title === 'Landing 2025',
+    `改名后重开必须写新 title（否则 meta 把旧名字钉死）：实际 ${JSON.stringify(metaB)}`)
+
+  // ⑨ 列表拉不到时重开 → 沿用上次的标题（不能把已有名字抹成空）
+  useAppStore.setState({ artifacts: { ...useAppStore.getState().artifacts, items: [] } })
+  await useAppStore.getState().openArtifactTab(ID, { version: 3 })
+  const metaC = useAppStore.getState().artifactViewMeta[`artifact:${ID}@v3`]
+  assert(metaC?.title === 'Landing 2025',
+    `列表为空时重开要沿用上次的标题（不能被清成空串）：实际 ${JSON.stringify(metaC)}`)
+
+  // ⑩ 改名（renameArtifact）必须换**新引用**：RightPanel 的订阅按引用比较，原地改字段
+  //    不会触发重渲 —— 那样标签会一直停在旧名字上（provider 读得再对也没人问它）。
+  useAppStore.setState({ artifacts: { ...useAppStore.getState().artifacts, items: [TITLE_ITEM('Landing 2025')] } })
+  const itemsBefore = useAppStore.getState().artifacts.items
+  const renamed = await useAppStore.getState().renameArtifact(ID, 'Landing 2026')
+  assert(renamed.ok && calls.rename[0]?.title === 'Landing 2026',
+    `改名要真的发给 bridge：实际 ${JSON.stringify(calls.rename)}`)
+  assert(useAppStore.getState().artifacts.items !== itemsBefore,
+    '改名必须换新的 items 引用（原地改字段的话订阅不触发，标签不会重渲）')
+  // ⑪ 改名后**不重开**，标签就该显示新 title（meta 里还是旧名字，这是这条 bug 的正身）
+  assert(tabTitleOf({
+    srcPath: `artifact:${ID}@v3`,
+    items: useAppStore.getState().artifacts.items,
+    meta: useAppStore.getState().artifactViewMeta[`artifact:${ID}@v3`],
+    fallback: FB,
+  }) === 'Landing 2026 · v3', '改名后（不重开标签）直接显示新 title')
 }
 // —— D3-A Slice 6a：画板切换（store 侧）——
 //

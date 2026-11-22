@@ -35,6 +35,39 @@ export function artifactIdOfSrc(srcPath: string | undefined): { id: string; vers
   if (!id) return undefined
   return Number.isFinite(version) && version > 0 ? { id, version } : { id }
 }
+/**
+ * 产物标签的显示名：`<标题> · v<版本>`。srcPath 不是产物标签 → undefined（调用方保留
+ * 自己那套规则：file 的文件名、普通网页的页面标题，都不归这里管）。
+ *
+ * 标题的三级来源，顺序是刻意的：
+ *  ① **当前产物列表里的 title**（`artifacts.items`）—— 用户改名后已开标签要跟着改。
+ *     `artifactViewMeta` 是"打开那一刻"的快照，只认它标签就永远叫旧名字；
+ *  ② `artifactViewMeta[srcPath].title` —— 列表还没拉到（重启恢复 / 别的会话 / 已删除）
+ *     时的上次已知；
+ *  ③ `fallback`（i18n 的 `artifacts.tab.title`）—— 什么都没记下时的「产物/Artifact」。
+ *
+ * 版本：meta 里的（预览回执的真实版本）> srcPath 里钉住的版本。**不从视图池的目标读**：
+ * 那里的 title 是页面自己的 `<title>`，分不清 v2 与 v3。
+ *
+ * 纯函数（无 store、无 React）：单测直接喂字面量。界面侧唯一的调用点是 webSurface.title ——
+ * 判定只有这一份，RightPanel 的 tabTitle 不另写一遍。
+ */
+export function artifactTabTitle(input: {
+  srcPath: string | undefined
+  /** 当前产物列表（`artifacts.items`）：只用到 id/title。 */
+  items?: readonly { id: string; title?: string }[]
+  /** 打开预览时写下的元数据（`artifactViewMeta[srcPath]`）。 */
+  meta?: { title?: string; version?: number }
+  fallback: string
+}): string | undefined {
+  const ident = artifactIdOfSrc(input.srcPath)
+  if (!ident) return undefined
+  const listed = input.items?.find((it) => it.id === ident.id)?.title?.trim()
+  const name = listed || input.meta?.title?.trim() || input.fallback
+  const version = input.meta?.version || ident.version
+  return version ? `${name} · v${version}` : name
+}
+
 /** 产物标签的过期状态（E4）：标签钉住的版本 vs 该产物当前最新版。 */
 export interface ArtifactTabStaleness {
   artifactId: string

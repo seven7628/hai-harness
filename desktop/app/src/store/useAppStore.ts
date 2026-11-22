@@ -14112,10 +14112,16 @@ export const useAppStore = create<AppState>((set, get) => ({
           artifactViewMeta: {
             ...s.artifactViewMeta,
             // 标题缺省时**沿用**上一次的：切画板/唤醒/改稿重开都不带 title，写成空串会让
-            // 标签名退化成"产物/Artifact"（webSurface 的 title() 以 meta.title 为准）。
+            // 标签名退化成"产物/Artifact"（webSurface 的 title() 先看列表、再看这里）。
+            // 但"上一次"之前先问**当前列表**（artifacts.items）：用户改名后 meta 里是旧名字，
+            // 只靠 `?? 上次` 会把旧名字一直钉在 meta 上；列表比 meta 新，顺序不能反过来。
+            // （`||` 而不是 `??`：显式传空串 title 也是"没有标题"，不该覆盖成空。）
             // entry 显式写（含空串）：切回默认板也是一次真实的选择，不能靠"键不存在"表达。
             [srcPath]: {
-              title: opts?.title ?? s.artifactViewMeta[srcPath]?.title ?? '',
+              title: opts?.title?.trim()
+                || s.artifacts.items.find((it) => it.id === id)?.title?.trim()
+                || s.artifactViewMeta[srcPath]?.title
+                || '',
               version: shownVersion,
               ...(r.versionId ? { versionId: r.versionId } : {}),
               entry,
