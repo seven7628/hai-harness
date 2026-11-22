@@ -20,10 +20,9 @@
 //   1. 元素是平铺的 x/y/w/h，Go 侧 BoardNode 是 `frame:{x,y,w,h}`；
 //   2. 节点同时带 type 与 kind，Go 侧只认 kind（ValidateBoardDoc 用
 //      DisallowUnknownFields，多一个字段就是坏文档）；
-//   3. 这里有 subtitle（旧白板场景有、画布在渲染），Go 侧 BoardDoc 目前没有。
-//   Phase 2 把 store 切到 BoardDoc 时，写盘前必须经过一次 wire 适配（frame 化、
-//   去 type、对齐 subtitle），适配器属于 store / bridge 那一层，不属于本文件 ——
-//   本文件只保证"场景内容在渲染侧不丢"。
+//   3. 渲染侧 type 是旧 Canvas 的判别键，写盘前必须去掉。
+//   `boardToWire` / `boardFromWire` 是唯一的线上适配层：store 写盘前过 `boardToWire`，
+//   读回后过 `boardFromWire`。不要让组件自己拼 frame —— 那等于把两套形状散到全项目。
 
 import type { WhiteboardElement, WhiteboardScene, WhiteboardTone } from './whiteboard'
 
@@ -81,10 +80,31 @@ export interface BoardEdge {
 export interface BoardDoc {
   schema: 1
   title: string
-  /** 旧白板场景的副标题（画布头部在渲染）。Go 侧暂时没有这个字段，见文件头 ⚠️ 3。 */
+  /** 旧白板场景的副标题（画布头部在渲染）。Go 侧 BoardDoc 已保留该可选字段。 */
   subtitle?: string
   viewport?: BoardViewport
   nodes: BoardNode[]
+  edges: BoardEdge[]
+}
+
+/**
+ * board.json 的节点形状（线上形状）。
+ *
+ * ArtifactNode 在渲染侧本来就带 frame；元素节点在渲染侧是平铺 x/y/w/h，
+ * 写盘时收进 frame，并去掉旧 Canvas 的 type 判别键（Go 的 DisallowUnknownFields
+ * 会把它当坏文档）。这是一个**判别联合**，不是 `Record<string, unknown>`：
+ * 拼错字段名应该在 tsc 就失败，而不是等 bridge 的 BAD_REQUEST。
+ */
+export type BoardWireNode =
+  | Omit<ArtifactNode, 'frame'> & { frame: BoardFrame }
+  | Omit<BoardElement, 'x' | 'y' | 'w' | 'h' | 'type'> & { frame: BoardFrame }
+
+export interface BoardWireDoc {
+  schema: 1
+  title: string
+  subtitle?: string
+  viewport?: BoardViewport
+  nodes: BoardWireNode[]
   edges: BoardEdge[]
 }
 
@@ -141,5 +161,137 @@ export function boardToWhiteboard(board: BoardDoc): WhiteboardScene {
       }),
     // 箭头补回 type='arrow'：旧渲染器与旧 store 都以它为判别键。
     arrows: board.edges.map((e) => ({ ...e, type: 'arrow' as const })),
+  }
+}
+
+/**
+ * 渲染侧 BoardDoc → board.json 线上形状。
+ *
+ * 唯一允许做 frame 化 / 去 type 的地方。store 保存与 Agent 工具写盘都走它；
+ * 组件与 store 内部只认 BoardDoc 的平铺坐标。
+ */
+export function boardToWire(board: BoardDoc): BoardWireDoc {
+  const nodes: BoardWireNode[] = board.nodes.map((n) => {
+    if (isArtifactNode(n)) return { ...n, frame: { ...n.frame } }
+    const { type: _type, x, y, w, h, ...rest } = n
+    return { ...rest, frame: { x, y, w, h } }
+  })
+  return {
+    schema: BOARD_SCHEMA,
+    title: board.title,
+    ...(board.subtitle !== undefined ? { subtitle: board.subtitle } : {}),
+    ...(board.viewport ? { viewport: { ...board.viewport } } : {}),
+    nodes,
+    // edges 没有 type；显式拷贝，避免把未来加的渲染字段带进 Go 的 fail-closed 校验。
+    edges: board.edges.map((e) => ({
+      id: e.id,
+      from: e.from,
+      to: e.to,
+      ...(e.label !== undefined ? { label: e.label } : {}),
+      ...(e.dashed !== undefined ? { dashed: e.dashed } : {}),
+    })),
+  }
+}
+
+/**
+ * board.json 线上形状 → 渲染侧 BoardDoc。
+ *
+ * 宽进：同时接受线上 frame 和旧白板平铺 x/y/w/h（兼容手写/旧转换器写出的文件）。
+ * 但坏到无法渲染的节点直接返回 null，让调用方显示"文档损坏"，而不是画半块板。
+ */
+export function boardFromWire(raw: unknown): BoardDoc | null {
+  if (!isRecord(raw) || raw.schema !== BOARD_SCHEMA) return null
+  if (typeof raw.title !== 'string' || !Array.isArray(raw.nodes)) return null
+
+  const nodes: BoardNode[] = []
+  for (const value of raw.nodes) {
+    if (!isRecord(value) || typeof value.id !== 'string' || !value.id.trim()) return null
+    const frame = readFrame(value.frame) ?? readFrame(value)
+    if (!frame) return null
+    if (value.kind === 'artifact') {
+      const artifact = readArtifactRef(value.artifact)
+      if (!artifact) return null
+      nodes.push({ id: value.id, kind: 'artifact', frame, artifact })
+      continue
+    }
+    const kind = value.kind ?? value.type
+    if (!isElementKind(kind)) return null
+    // 去掉线上专有字段与旧 type，再补渲染侧平铺坐标与 type。
+    const { frame: _frame, type: _type, artifact: _artifact, ...rest } = value
+    nodes.push({
+      ...rest,
+      id: value.id,
+      kind,
+      type: kind,
+      x: frame.x,
+      y: frame.y,
+      w: frame.w,
+      h: frame.h,
+    } as BoardElement)
+  }
+
+  const edges: BoardEdge[] = []
+  if (raw.edges !== undefined) {
+    if (!Array.isArray(raw.edges)) return null
+    for (const value of raw.edges) {
+      if (!isRecord(value) || typeof value.id !== 'string' || typeof value.from !== 'string' || typeof value.to !== 'string') {
+        return null
+      }
+      edges.push({
+        id: value.id,
+        from: value.from,
+        to: value.to,
+        ...(typeof value.label === 'string' ? { label: value.label } : {}),
+        ...(typeof value.dashed === 'boolean' ? { dashed: value.dashed } : {}),
+      })
+    }
+  }
+
+  const viewport = readViewport(raw.viewport)
+  return {
+    schema: BOARD_SCHEMA,
+    title: raw.title,
+    ...(typeof raw.subtitle === 'string' ? { subtitle: raw.subtitle } : {}),
+    ...(viewport ? { viewport } : {}),
+    nodes,
+    edges,
+  }
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v)
+}
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v)
+}
+
+function isElementKind(v: unknown): v is BoardElement['kind'] {
+  return v === 'card' || v === 'text' || v === 'note' || v === 'shape'
+}
+
+function readFrame(v: unknown): BoardFrame | null {
+  if (!isRecord(v)) return null
+  const { x, y, w, h } = v
+  if (!isFiniteNumber(x) || !isFiniteNumber(y) || !isFiniteNumber(w) || !isFiniteNumber(h)) return null
+  return { x, y, w, h }
+}
+
+function readViewport(v: unknown): BoardViewport | null {
+  if (!isRecord(v)) return null
+  const { x, y, k } = v
+  if (!isFiniteNumber(x) || !isFiniteNumber(y) || !isFiniteNumber(k) || k <= 0) return null
+  return { x, y, k }
+}
+
+function readArtifactRef(v: unknown): BoardArtifactRef | null {
+  if (!isRecord(v) || typeof v.artifactId !== 'string' || !v.artifactId.trim()) return null
+  if (typeof v.entry !== 'string' || !v.entry.trim()) return null
+  if (!isFiniteNumber(v.version) || v.version <= 0) return null
+  return {
+    artifactId: v.artifactId,
+    version: Math.floor(v.version),
+    entry: v.entry,
+    ...(v.display === 'snapshot' || v.display === 'live' || v.display === 'design' ? { display: v.display } : {}),
   }
 }

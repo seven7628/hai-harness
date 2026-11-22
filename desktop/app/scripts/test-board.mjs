@@ -187,6 +187,39 @@ function toWhiteboardCases() {
 }
 
 // ===== 5. 往返：内容必须逐字段相等（键序无关）=====
+function wireCases() {
+  const board = bd.boardFromWhiteboard(richScene())
+  const wire = bd.boardToWire(board)
+  assert(wire.schema === 1 && wire.title === '富场景', 'wire 保留 schema/title')
+  assert(wire.subtitle === '每个可选字段都出现', 'wire 保留 subtitle')
+  assert(wire.nodes.every((n) => !!n.frame && !('x' in n) && !('y' in n) && !('w' in n) && !('h' in n)),
+    'wire 节点用 frame，不再有平铺 x/y/w/h')
+  assert(wire.nodes.every((n) => !('type' in n)), 'wire 节点去掉旧 Canvas 的 type（Go 会按未知字段拒绝）')
+  assert(wire.edges.every((e) => !('type' in e)), 'wire 连线不带 type')
+
+  const back = bd.boardFromWire(wire)
+  assert(!!back, 'boardFromWire 能读回 boardToWire 的产物')
+  assert(canonStr(back) === canonStr(board), 'board → wire → board 内容完全相等')
+
+  const mixed = bd.emptyBoard()
+  mixed.title = '混排'
+  mixed.nodes = [
+    { id: 'n-art', kind: 'artifact', frame: { x: 10, y: 20, w: 480, h: 320 }, artifact: { artifactId: 'art_1', version: 3, entry: 'artifacts/landing/index.html', display: 'snapshot' } },
+    { id: 'c1', kind: 'card', type: 'card', x: 500, y: 20, w: 196, h: 104, title: '卡片' },
+  ]
+  mixed.edges = [{ id: 'e1', from: 'n-art', to: 'c1', label: '引用' }]
+  const mixedWire = bd.boardToWire(mixed)
+  const mixedBack = bd.boardFromWire(mixedWire)
+  assert(!!mixedBack, '混排 Board 能过 wire 往返')
+  assert(canonStr(mixedBack) === canonStr(mixed), 'ArtifactNode + 元素混排往返不丢字段')
+
+  // 坏 frame 必须整份拒绝：画半块板比明确报错更难查
+  assert(bd.boardFromWire({ schema: 1, title: '坏', nodes: [{ id: 'x', kind: 'card', frame: { x: 0, y: 0, w: 'wide', h: 10 } }], edges: [] }) === null,
+    'frame 非数字 → boardFromWire 返回 null')
+  assert(bd.boardFromWire({ schema: 1, title: '坏', nodes: [{ id: 'a', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'a', version: 0, entry: 'x' } }], edges: [] }) === null,
+    'artifact.version <= 0 → boardFromWire 返回 null')
+}
+
 function roundTripCases() {
   const cases = [
     ['富场景', richScene()],
@@ -211,6 +244,7 @@ async function main() {
   isArtifactCases()
   fromWhiteboardCases()
   toWhiteboardCases()
+  wireCases()
   roundTripCases()
   console.log(`\n全部通过（${pass} 项）`)
 }
