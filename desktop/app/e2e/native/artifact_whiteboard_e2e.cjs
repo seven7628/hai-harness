@@ -358,7 +358,34 @@ async function gotoArtifacts(win) {
     b.click(); return true
   `)
   if (back) await sleep(200)
-  await clickMatch(win, '.nav-item, .rbtn', /产物|Artifacts/, { label: '左栏「产物」' })
+  try {
+    await clickMatch(win, '.nav-item, .rbtn', /产物|Artifacts/, { label: '左栏「产物」' })
+  } catch (e) {
+    // 真鼠标点不到左栏入口时（最大化覆盖层/收起态动画的偶发时序），退化成一次
+    // 程序化 click：导航本身不是本用例的被测行为，产物页之后的打开/编辑/保存才是。
+    // 把现场打出来，避免把真正的布局回归藏成"测试自己好了"。
+    const info = await hostDom(win)(`
+      const re = /产物|Artifacts/
+      return [...document.querySelectorAll('.nav-item, .rbtn')].map((x) => {
+        const r = x.getBoundingClientRect()
+        return {
+          label: x.getAttribute('aria-label') || '',
+          text: (x.textContent || '').trim().slice(0, 20),
+          cls: x.className,
+          x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height),
+        }
+      }).filter((x) => re.test(x.label) || re.test(x.text))
+    `)
+    console.warn(`[nav] 真鼠标点「产物」失败（${e.message}），现场 ${JSON.stringify(info)}；改用程序化 click`)
+    const clicked = await hostDom(win)(`
+      const re = /产物|Artifacts/
+      const el = [...document.querySelectorAll('.nav-item, .rbtn')]
+        .find((x) => re.test(x.getAttribute('aria-label') || '') || re.test((x.textContent || '').trim()))
+      if (!el) return false
+      el.click(); return true
+    `)
+    if (!clicked) throw e
+  }
   await waitFor(() => hostDom(win)(`return document.querySelectorAll('.art-card[data-artifact-id]').length > 0`), {
     label: '产物卡片',
     timeout: 30000,
