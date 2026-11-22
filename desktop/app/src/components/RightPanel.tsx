@@ -11,7 +11,7 @@ import { FilePreviewTab } from './FilePreview'
 import { EditorConfirm } from './EditorConfirm'
 import { fileUrlToPath } from '../lib/filePaths'
 import { artifactIdOfSrc } from '../lib/artifactTab'
-import { isLiveActive } from '../lib/liveView'
+import { isLiveActive, liveBadgeOf } from '../lib/liveView'
 import { activeTabOf, pluginEntrySpec } from '../lib/rightPanel'
 import { getSurface, subscribeSurfaces } from '../surfaces/registry'
 import { SurfaceBoundary, SurfaceTombstone } from '../surfaces/SurfaceBoundary'
@@ -197,6 +197,7 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   // 后者只记"进过哪个节点"，关标签/关板时没人清它，于是会出现"标签已经没了、返回条
   // 还在"（G3）。会话是唯一真值：标签被关会把它收尾成 closed（见 closeTabNow 的通知）。
   const liveState = useBoardStore((s) => s.live?.state)
+  const liveBadge = liveBadgeOf(liveState)
   const boardFocused = isLiveActive(liveState)
   const boardAskOpen = useBoardStore((s) => s.askOpen)
   const artifactDesignMap = useAppStore((s) => s.artifactDesign)
@@ -652,7 +653,16 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   }
 
   return (
-    <aside className={`right expanded${maximized ? ' maximized' : ''}`} aria-label={t('rp.aria')} data-maximized={maximized ? '1' : undefined}>
+    <aside
+      className={`right expanded${maximized ? ' maximized' : ''}`}
+      aria-label={t('rp.aria')}
+      data-maximized={maximized ? '1' : undefined}
+      /* A1（§16.1-8）：LiveView 的宿主舞台标记。E2E 的 L1/L8 直接读这两个属性
+         （`.right[data-live-state="live"]` / `"crashed"`），所以它必须挂在 aside 上，
+         而不是只在页面内部 —— 页面内是原生视图，DOM 查询够不着。 */
+      data-live-view={isLiveActive(liveState) ? '1' : undefined}
+      data-live-state={liveState}
+    >
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
         {boardFocusVisible && (
           // FocusView 的回路：Board 收起后仍要知道「你从哪块板来的」，且一键可回。
@@ -669,6 +679,13 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
               }}
             >
               <ChevronLeft size={14} />
+              {/* 返回条上的状态点：会话是「打开中 / 已就绪 / 崩溃 / 版本回收」时形状与颜色不同
+                  —— 用户不必回看页面就知道那边现在是什么状态。 */}
+              <span
+                className={`rtabs-return-dot${liveBadge ? ` is-${liveBadge}` : ''}`}
+                data-live-badge={liveBadge ?? undefined}
+                aria-hidden="true"
+              />
               {t('bd.return')}
             </button>
             <button

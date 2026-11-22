@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useLang, useT } from '../../i18n'
 import { useAppStore } from '../../store/useAppStore'
 import { useBoardStore } from '../../store/useBoardStore'
+import { isLiveActive } from '../../lib/liveView'
 import { screenToWorld, ZOOM_STEPS } from '../../lib/whiteboard'
 import {
   countNodesNeedingRefresh,
@@ -271,6 +272,17 @@ function SelectionBar() {
   const single = selected && isArtifactNode(selected) ? selected : undefined
   const meta = single ? items.find((a) => a.id === single.artifact.artifactId) : undefined
   const canDesign = meta?.type === 'html' || meta?.type === 'svg'
+  // —— A1：LiveView 回路（§6.1）——
+  // 「回到 LiveView」：这个节点就是当前会话的目标、且会话没关 —— 点一下直接回去，
+  // 不必再双击（双击会走 enterLive 的新一轮，等于把视图重新打开一遍）。
+  const liveSession = useBoardStore((s) => s.live)
+  const liveOfNode = liveSession && single && liveSession.target.nodeId === single.id ? liveSession : undefined
+  const canReturnLive = !!liveOfNode && isLiveActive(liveOfNode.state)
+  // 版本被回收的节点不能切版本（那一版已经不在版本库里，切过去只会再撞一次 pruned）。
+  // 订阅而不是 getState()：健康表会在「发布 / 刷新」后异步更新，读一次快照会让按钮
+  // 停在旧状态（用户点了没反应）。
+  const nodeHealth = useBoardStore((s) => (single ? s.artifactNodeHealth[single.id] : undefined))
+  const nodePruned = nodeHealth?.version === 'pruned'
   const latestVersion = versions?.[0]?.version ?? meta?.latest
 
   // 换节点 = 旧版本清单作废（不同 artifact 的版本号没有可比性）。
@@ -450,6 +462,18 @@ function SelectionBar() {
           >
             {t('bd.sel.open')}
           </button>
+          {canReturnLive ? (
+            <button
+              type="button"
+              className="hai-toolbar-btn is-live"
+              data-board-live-return="1"
+              data-board-live-state={liveOfNode?.state}
+              title={t('bd.live.resumeHint')}
+              onClick={() => useBoardStore.getState().resumeLive()}
+            >
+              {t('bd.live.resume')}
+            </button>
+          ) : null}
           {canDesign ? (
             <button
               type="button"
@@ -468,6 +492,8 @@ function SelectionBar() {
               data-board-versions="1"
               aria-haspopup="menu"
               aria-expanded={verOpen}
+              disabled={nodePruned}
+              title={nodePruned ? t('bd.health.prunedHint') : undefined}
               onClick={() => void toggleVersions()}
               onKeyDown={(e) => {
                 if (e.key === 'ArrowDown' && !verOpen) {

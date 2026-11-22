@@ -46,6 +46,7 @@ import {
 import { applyBoardOps, type BoardElementOp, type BoardOp, type BoardOpsResult } from '../lib/boardOps'
 import { applyBoardTemplate, isBoardTemplateId, type BoardTemplateId } from '../lib/boardTemplates'
 import {
+  isLiveActive,
   liveKeyOf,
   nextLiveState,
   type LiveEvent,
@@ -54,6 +55,7 @@ import {
   type LiveTarget,
 } from '../lib/liveView'
 import { artifactSrcPath } from '../lib/artifactTab'
+import { tabScopeKey } from '../lib/rightPanel'
 import {
   clampZoom,
   DEFAULT_SIZES,
@@ -236,6 +238,15 @@ export interface BoardState {
    * 视图**不销毁**（Q3 的池化 + TTL 休眠由 embed.ts 的空闲扫描执行，见 §16.1-3）。
    */
   exitLive: (opts?: { toBoard?: boolean; reason?: 'user' | 'tab-closed' | 'board-closed' }) => void
+  /**
+   * 回到**已经在跑**的 LiveView（画板选区条上的「回到 LiveView」）。
+   *
+   * 与 `enterLive` 的区别是这里不新建会话、不推进 epoch、不重新解析版本：视图还在池里、
+   * 标签还在标签条上，用户要的只是"把面板切回去"。所以它**不能**用 `returnToBoard`
+   *（那是反方向：离开 LiveView 回画布），也不能用 `enterLive`（那会按最新版本重开一轮，
+   * 把"我正在看 v3"变成"按 latest 重开"，还多一条 epoch）。
+   */
+  resumeLive: () => void
   /** 重载当前 live 视图（崩溃后同 id 重建；正常态 = reload）。 */
   reloadLive: () => Promise<void>
   /** 低层写入口：直接置状态（事件驱动的路径请走内部 `liveEvent`，它会校验转移）。 */
@@ -1367,6 +1378,48 @@ export const useBoardStore = create<BoardState>((set, get) => {
       if (toBoard) useAppStore.getState().setRightMaximized(true)
     },
 
+    resumeLive: () => {
+      const s = get()
+      const live = s.live
+      if (!live || !isLiveActive(live.state)) return
+      const boardId = s.source?.artifactId ?? ''
+      if (!boardId) return
+      const app = useAppStore.getState()
+      // 会话对象**原样保留**（epoch / state / viewId 都不动）：这是"回到那个视图"，
+      // 不是"再进一次"。推进 epoch 会让那条链上还在跑的定时器与回包全部作废 —— 而它们
+      // 属于同一个会话，作废之后视图 id 永远补不上。
+      set({
+        open: false,
+        focusedNodeId: live.target.nodeId,
+        selection: [live.target.nodeId],
+        note: '',
+        error: '',
+      })
+      // 映射要恢复：回画布时被 clearBoardFocus 清掉了，而 Ask 的选区链路与返回条都靠它。
+      app.setBoardFocus({
+        srcPaths: [artifactSrcPath(live.target.artifactId, live.target.version), live.target.srcPath],
+        boardId,
+        nodeId: live.target.nodeId,
+      })
+      app.setRightMaximized(true)
+      // 右栏要显示的是**那条产物标签**（用户可能已经在板上切到过别的标签）。
+      // 视图 id 也顺手补一次：标签在 = 视图在（同一次同步里写入，不额外发 IPC）。
+      const scope = tabScopeKey(app)
+      const tab = (app.tabsByScope[scope]?.tabs ?? []).find(
+        (t) => t.kind === 'web' && t.srcPath === live.target.srcPath,
+      )
+      if (tab) {
+        app.activateTab(tab.id)
+        return
+      }
+      // 标签不在了（池子回收后没恢复 / 关闭通知没到）：按**同一个已解析版本**重开。
+      // 仍然不新建会话、不推进 epoch —— 它属于同一个会话，回来的回包应当被接受。
+      void app.openArtifactTab(live.target.artifactId, {
+        version: live.target.resolvedVersion,
+        entry: live.target.entry,
+      })
+    },
+
     reloadLive: async () => {
       const live = get().live
       if (!live) return
@@ -2093,6 +2146,13 @@ useAppStore.subscribe((s, prev) => {
   // 视图不在池里：可能是标签还没接进来（viewIdFor 还在轮询），也可能是被真关掉了
   //（那条走 ① 的标签关闭通知）。这里不猜。
   if (!tp) return
+  // 崩溃优先于一切（§15.4：派生状态时 crashed 必须排在 loading/ready 之前）。
+  // 崩溃的视图 URL 可能还停在最后一帧、loading 也可能是 false —— 按那些判据会得出
+  // 「ready」，于是界面写着 LIVE 而页面其实已经没了。
+  if (tp.crashed) {
+    st.onLiveCrash('render-process-gone')
+    return
+  }
   if (tp.sleeping) {
     // 休眠 = 渲染进程已销毁、条目还在（标签身份不变）。会话保持现状：下次进入会
     // reviveEntry（同 id）。**不**把状态推成 crashed —— 休眠不是崩溃。

@@ -2382,6 +2382,9 @@ export interface EmbedTargetInfo {
   // 当作「页面存在」（从 targets 消失才是真关闭）；restoring = 重建中（标签显示「正在恢复…」）。
   sleeping?: boolean
   restoring?: boolean
+  // 渲染进程崩溃（A1：与主进程 embed.ts 的 EmbedTargetInfo.crashed 镜像）。
+  // 崩溃只标**这一个**条目：其它标签照常显示，不能因为一页崩了把整块面板判成坏的。
+  crashed?: boolean
 }
 export interface EmbedNavState extends EmbedTargetInfo {
   canGoBack: boolean

@@ -63,13 +63,14 @@ writeFileSync(entry, [
   `export { useBoardStore, syncBoardSize } from ${JSON.stringify(join(src, 'store/useBoardStore.ts'))}`,
   `export { notifyBoardPublished, notifyBoardTabClosed } from ${JSON.stringify(join(src, 'lib/boardBridge.ts'))}`,
   `export { useAppStore } from ${JSON.stringify(join(src, 'store/useAppStore.ts'))}`,
+  `export { tabScopeKey } from ${JSON.stringify(join(src, 'lib/rightPanel.ts'))}`,
 ].join('\n'))
 const outfile = join(dir, 'board-store.cjs')
 await build({
   entryPoints: [entry], bundle: true, format: 'cjs', platform: 'node', outfile,
   logLevel: 'silent', plugins: [stubPlugin, assetPlugin],
 })
-const { useBoardStore, notifyBoardPublished, notifyBoardTabClosed, useAppStore } = require(outfile)
+const { useBoardStore, notifyBoardPublished, notifyBoardTabClosed, useAppStore, tabScopeKey } = require(outfile)
 
 const calls = { get: [], save: [], cover: [], detail: [], dup: [] }
 let getImpl = async () => ({ ok: false, error: 'no get' })
@@ -117,6 +118,7 @@ const wireB = { schema: 1, title: 'B', nodes: [], edges: [] }
 
 let openCalls = []
 let maximized = []
+let activated = []
 function reset() {
   st().closeBoard()
   useBoardStore.setState({
@@ -137,12 +139,16 @@ function reset() {
   coverImpl = async () => ({ ok: true, dataUrl: 'data:image/png;base64,AAA' })
   openCalls = []
   maximized = []
+  activated = []
   useAppStore.setState((s) => ({
     ...s,
     workspace: '/ws',
     artifacts: { ...s.artifacts, items: [] },
     openArtifactTab: async (id, opts) => { openCalls.push({ id, opts }); return { ok: true } },
     setRightMaximized: (v) => { maximized.push(v) },
+    activateTab: (id) => { activated.push(id) },
+    // 标签条清干净：上一个用例造的标签会漏到下一个（resumeLive 先找标签再决定重开）。
+    tabsByScope: {},
   }))
 }
 
@@ -762,6 +768,61 @@ test('exitLive：回 Board（状态 ready、视图只隐藏不销毁、映射清
   assert.equal(st().live.target.nodeId, 'n1', '返回后仍记得是哪个节点（徽标/回路要用）')
   assert.deepEqual(useAppStore.getState().boardFocusBySrcPath, {}, '返回画布 = 映射失效')
   assert.deepEqual(hid, [])
+})
+
+// 画板选区条的「回到 LiveView」：回到**已经在跑**的那个视图，不是"再进一次"。
+// 回归点：这个按钮最初接的是 returnToBoard（反方向），点它只会再退出一次 —— 用户
+// 在画板上看到 LIVE 却回不去，会话还停在 ready。
+test('resumeLive：回 Board 后再回 LiveView —— 不新建会话、不推进 epoch、不重开标签', async () => {
+  reset()
+  await openA()
+  st().focusNode('n1')
+  await tick()
+  const epoch = st().live.epoch
+  // 标签还在标签条上（真实路径：returnToBoard 只把页面让出来，不关标签）
+  const scope = tabScopeKey(useAppStore.getState())
+  const tabs = [{ id: 'tab1', kind: 'web', srcPath: st().live.target.srcPath, viewId: 't1' }]
+  useAppStore.setState((s0) => ({
+    ...s0,
+    tabsByScope: { ...s0.tabsByScope, [scope]: { tabs, activeId: null, closed: [] } },
+  }))
+  st().returnToBoard()
+  assert.equal(st().open, true)
+  assert.equal(st().live.state, 'ready')
+  const opensBefore = openCalls.length
+  st().resumeLive()
+  assert.equal(st().open, false, '要回到产物标签（不是再退出一次）')
+  assert.equal(st().focusedNodeId, 'n1')
+  assert.equal(st().live.state, 'ready', '会话状态不动（显示后由 embed-nav 推 live）')
+  assert.notEqual(st().live.state, 'closed', '绝不能把会话关掉')
+  assert.equal(st().live.epoch, epoch, '不推进 epoch（这不是新一次进入）')
+  assert.equal(st().live.target.nodeId, 'n1')
+  assert.equal(openCalls.length, opensBefore, '标签还在就不许重开')
+  assert.deepEqual(activated, ['tab1'], '要把右栏激活回那条产物标签')
+  assert.ok(Object.keys(useAppStore.getState().boardFocusBySrcPath).length > 0, '映射要恢复（返回条/Ask 靠它）')
+})
+
+test('resumeLive：标签已不在时按同一个已解析版本重开（仍然不新建会话）', async () => {
+  reset()
+  await openA()
+  st().focusNode('n1')
+  await tick()
+  const epoch = st().live.epoch
+  st().returnToBoard()
+  const opensBefore = openCalls.length
+  st().resumeLive()
+  assert.equal(st().open, false)
+  assert.equal(st().live.epoch, epoch, '重开标签也不推进 epoch')
+  assert.equal(st().live.target.resolvedVersion, 3, '不重新解析版本（不许从 v3 跳 latest）')
+  assert.deepEqual(openCalls[opensBefore], { id: 'art_x', opts: { version: 3, entry: 'index.html' } })
+})
+
+test('resumeLive：没有会话 / 会话已关闭时什么都不做', async () => {
+  reset()
+  await openA()
+  st().resumeLive()
+  assert.equal(st().open, true, '没有会话就不该把页面让出去')
+  assert.equal(openCalls.length, 0)
 })
 
 test('关掉 FocusView 的产物标签 = 回 Board（Q4 / G3）', async () => {
