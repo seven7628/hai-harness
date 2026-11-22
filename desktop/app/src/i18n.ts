@@ -732,11 +732,11 @@ const zh: Record<string, string> = {
   'tool.promote.fail': '移到后台失败：工具已结束或任务不存在，请重试',
   'tool.promoted': '后台运行中',
   // 输入
-  'composer.placeholder': '输入消息…（@ 引用文件/目录 · / 开头为命令：/技能名、/summary、/clear）',
+  'composer.placeholder': '输入消息…',
   // 手机（P8-02）：@ 引用与斜杠命令在手机上不可用（见 Composer 的 variant 注释），
   // 占位符不能再承诺它们 —— 否则用户打一个 / 什么都不出现。
-  'composer.placeholderMobile': '输入消息…（Enter 发送，Shift+Enter 换行）',
-  'composer.placeholderSub': '输入消息给子智能体…（@ 引用文件/目录 · Enter 发送）',
+  'composer.placeholderMobile': '输入消息…',
+  'composer.placeholderSub': '输入消息给子智能体…',
   'composer.expanding': '正在展开引用…',
   'composer.queueFull': '排队已满（最多 {n} 条）· 正在依次处理',
   'composer.send': '发送',
@@ -3361,9 +3361,9 @@ const en: Record<string, string> = {
   'tool.promote.hint': 'Move to background: main loop continues, result auto-delivered when done',
   'tool.promote.fail': 'Move to background failed: tool already finished or task not found, please retry',
   'tool.promoted': 'Running in background',
-  'composer.placeholder': 'Type a message… (@ reference files/folders · / for commands: /skill, /summary, /clear)',
-  'composer.placeholderMobile': 'Message… (Enter to send, Shift+Enter for a new line)',
-  'composer.placeholderSub': 'Message the subagent… (@ reference files/folders · Enter to send)',
+  'composer.placeholder': 'Type a message…',
+  'composer.placeholderMobile': 'Message…',
+  'composer.placeholderSub': 'Message the subagent…',
   'composer.expanding': 'Expanding references…',
   'composer.queueFull': 'Queue full (max {n}) · processing in order',
   'composer.send': 'Send',
