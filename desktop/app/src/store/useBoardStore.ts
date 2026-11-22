@@ -28,6 +28,7 @@ import {
   type BoardViewport,
 } from '../lib/board'
 import { applyBoardOps, type BoardElementOp, type BoardOp, type BoardOpsResult } from '../lib/boardOps'
+import { artifactSrcPath } from '../lib/artifactTab'
 import {
   clampZoom,
   DEFAULT_SIZES,
@@ -42,6 +43,21 @@ import {
 const HISTORY_MAX = 60
 /** artifact 发布比本地写盘重得多：合并 1.2s 内的连续编辑，避免一次拖动发几十版。 */
 const ARTIFACT_SAVE_DEBOUNCE = 1200
+/**
+ * Ask 的硬兜底窗口（与组件里的 90s 超时同一口径）：纯工具轮/会话切换可能永远等不到
+ * 收尾事件，到点必须自己解除 busy 并说清「没有发布」—— 卡在 busy 比失败更糟。
+ */
+const AGENT_BUSY_TIMEOUT = 120_000
+let agentBusyTimer: ReturnType<typeof setTimeout> | undefined
+
+/** 解除 busy 并清掉兜底定时器（published / 收尾 / 关闭都走它，避免定时器泄漏）。 */
+function clearAgentBusy(extra: Partial<BoardState> = {}): void {
+  if (agentBusyTimer) {
+    clearTimeout(agentBusyTimer)
+    agentBusyTimer = undefined
+  }
+  useBoardStore.setState({ agentBusy: false, ...extra })
+}
 
 export interface BoardSource {
   workspace: string
@@ -85,6 +101,13 @@ export interface BoardState {
   /** 首次打开且文档没有 viewport 时自动适配一次；之后尊重用户自己的视口。 */
   needFit: boolean
 
+  /** Ask 输入条是否展开（Board 整页里的一个浮层，不是新标签）。 */
+  askOpen: boolean
+  /** Agent 正在按这次 Ask 修改：输入条显示 busy、发送按钮置灰。 */
+  agentBusy: boolean
+  /** Ask 的收尾提示（没有发布/没有可应用修改/失败原因）：不许静默。 */
+  agentNote: string
+
   openArtifact: (req: BoardOpenRequest) => Promise<void>
   /** 重载服务端最新版。`discard` = 用户显式确认丢弃本地修改（冲突解决按钮）。 */
   reloadArtifact: (opts?: { discard?: boolean }) => Promise<void>
@@ -95,6 +118,11 @@ export interface BoardState {
   returnToBoard: () => void
   /** 双击 ArtifactNode：进现有产物标签（Phase 2A 的 FocusView），Board 页让位。 */
   focusNode: (nodeId: string) => void
+
+  setAskOpen: (open: boolean) => void
+  /** 置 busy 会同时装一个硬兜底定时器（见 AGENT_BUSY_TIMEOUT）。 */
+  setAgentBusy: (busy: boolean) => void
+  setAgentNote: (note: string) => void
 
   /** 拖动热路径：不记历史、不落盘（pointerup 时由 endGesture 合并成一条）。 */
   moveNode: (id: string, x: number, y: number) => void
@@ -286,11 +314,17 @@ export const useBoardStore = create<BoardState>((set, get) => {
     future: [],
     size: { w: 0, h: 0 },
     needFit: false,
+    askOpen: false,
+    agentBusy: false,
+    agentNote: '',
 
     openArtifact: async (req) => {
       const seq = beginDoc()
       // Board 与白板都是右栏整页：打开一个，另一个必须让位（否则两块页面抢同一块画布）。
       useWhiteboardStore.getState().closeWhiteboard()
+      // 换板 = 旧映射作废（nodeId 只在它自己那块板上唯一）。
+      useAppStore.getState().clearBoardFocus()
+      clearAgentBusy()
       set({
         open: true,
         source: { ...req },
@@ -489,12 +523,17 @@ export const useBoardStore = create<BoardState>((set, get) => {
       if (s.source && s.ready && s.dirty && !s.error && !s.loading) void get().saveArtifactNow()
       // 关页即作废：在途 get/save 回包与定时器都不许再改 store。
       beginDoc()
+      // FocusView 映射随板作废：留着会让旧标签的 DOM 选区继续被当成「这块板上的节点」。
+      useAppStore.getState().clearBoardFocus()
+      clearAgentBusy()
       set({
         open: false,
         saving: false,
         conflict: false,
         conflictVersion: undefined,
         focusedNodeId: undefined,
+        askOpen: false,
+        agentNote: '',
         note: '',
       })
     },
@@ -503,6 +542,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
       const s = get()
       // 没有来源 = 从来没有一块板（或已关闭到无文档），返回一个空壳没有意义。
       if (!s.source) return
+      // 回到画布 = 离开 FocusView：映射失效（画布上的选区由 BoardStore.selection 表达）。
+      useAppStore.getState().clearBoardFocus()
       set({ open: true, focusedNodeId: undefined, error: '' })
       useAppStore.getState().setRightMaximized(true)
     },
@@ -515,6 +556,18 @@ export const useBoardStore = create<BoardState>((set, get) => {
       const seq = docSeq
       // 先收起 Board 页：右栏要让位给产物标签（Phase 2A 的 FocusView = 现有 Artifact 标签）。
       set({ focusedNodeId: node.id, selection: [node.id], open: false, note: '' })
+      // SelectionRef 接线（Phase 3 §5.5）：把「标签 srcPath → 板上节点」写进 App store。
+      // 两个键都写：钉住版本与跟随 latest 都可能是实际标签的 srcPath（发布后 rebase 会切），
+      // 两者指向同一个节点 —— 身份是节点，不是标签。没有 source 就不写（宁可没有映射，
+      // 也不给一条 boardId 为空的 ref：那会让 Ask 指向一块不存在的板）。
+      const boardId = s.source?.artifactId ?? ''
+      if (boardId) {
+        useAppStore.getState().setBoardFocus({
+          srcPaths: [artifactSrcPath(ref.artifactId, ref.version), artifactSrcPath(ref.artifactId)],
+          boardId,
+          nodeId: node.id,
+        })
+      }
       void useAppStore
         .getState()
         .openArtifactTab(ref.artifactId, { version: ref.version, entry: ref.entry })
@@ -522,6 +575,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
           if (res.ok) return
           // 打开失败：回到 Board 并把原因贴上去 —— 不能把用户留在一块白页上。
           if (seq !== docSeq || !get().source) return
+          useAppStore.getState().clearBoardFocus()
           set({
             open: true,
             focusedNodeId: undefined,
@@ -530,9 +584,27 @@ export const useBoardStore = create<BoardState>((set, get) => {
         })
         .catch((e: unknown) => {
           if (seq !== docSeq || !get().source) return
+          useAppStore.getState().clearBoardFocus()
           set({ open: true, focusedNodeId: undefined, error: i18nT('bd.focusFail').replace('{err}', errText(e)) })
         })
     },
+
+    setAskOpen: (open) => set({ askOpen: open, agentNote: open ? get().agentNote : '' }),
+
+    setAgentBusy: (busy) => {
+      if (agentBusyTimer) { clearTimeout(agentBusyTimer); agentBusyTimer = undefined }
+      set({ agentBusy: busy })
+      if (!busy) return
+      agentBusyTimer = setTimeout(() => {
+        agentBusyTimer = undefined
+        const cur = get()
+        if (!cur.agentBusy) return
+        // 到点还在 busy = 这次 Ask 没有任何收尾信号：解除并说明，别让输入条永远转圈。
+        set({ agentBusy: false, agentNote: i18nT('bd.ask.noPublish') })
+      }, AGENT_BUSY_TIMEOUT)
+    },
+
+    setAgentNote: (note) => set({ agentNote: note }),
 
     moveNode: (id, x, y) => {
       const s = get()
@@ -744,6 +816,13 @@ setBoardPublishedHandler((artifactId, version) => {
   const v = Number(version) || 0
   if (!artifactId || v <= 0) return
   if (!st.source || st.saving) return
+
+  // Ask 的闭环（Phase 4）：Agent 发布了**与这块板相关**的产物（板自己，或板上引用的
+  // 某个产物）就解除 busy —— 与下文的「要不要重载」无关：不重载不等于没结果。
+  // saving 期间不清（那是自己保存的回声，不是 Agent 的答复）。
+  const touchesBoard = st.source.artifactId === artifactId
+    || st.board.nodes.some((n) => isArtifactNode(n) && n.artifact.artifactId === artifactId)
+  if (touchesBoard) clearAgentBusy({ agentNote: '' })
 
   if (st.source.artifactId === artifactId) {
     if (!st.open || v <= (st.version ?? 0)) return

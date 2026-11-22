@@ -248,3 +248,60 @@
 }
 
 .rtabs-return-btn svg { color: var(--cinnabar); }
+/* —— 选区动作条（Phase 3 §5.6 最小切片）——
+ *
+ * 只做"选中时出现、给出真动作"：位置贴着画布顶部居中，不遮节点（浮在空白处）。
+ * 视觉细节留给 Phase 5，这里只保证不压住顶栏、点击区够大。 */
+
+.board-selbar {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(80%, 520px);
+  padding: 4px 6px 4px 10px;
+  transform: translateX(-50%);
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+  border-radius: 10px;
+  background: var(--paper-2);
+  box-shadow: 0 8px 22px color-mix(in srgb, #000 18%, transparent);
+}
+
+.board-selbar-label {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.board-selbar-btn {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: var(--paper-3);
+  color: var(--ink);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.board-selbar-btn:hover { border-color: var(--accent-border); }
+
+/* Ask 浮层：复用 whiteboard.css 的 .wb-ask，只钉住它在画布里的位置。 */
+.board-ask {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  left: auto;
+  z-index: 7;
+  width: min(420px, calc(100% - 24px));
+}

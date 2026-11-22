@@ -20,6 +20,7 @@ import { boardLabel, boardOfEntry, entryLabel } from '../lib/artifactBoards'
 import { lintReplyLooksLikeReport, lintTargetOf, normalizeLintReply, type ArtifactLintEntry } from '../lib/artifactLint'
 import { copyText } from '../lib/clipboard'
 import { chipsFromSelectionMessage, selectionRefPayloadOf, type ArtifactChip } from '../lib/artifactSelection'
+import { htmlSelectionRefsFromChips, type SelectionRef } from '../lib/boardSelection'
 import { dataUrlBytes, fmtBytes, MAX_MESSAGE_IMAGE_BYTES } from '../lib/imageAttach'
 import { parseHostOps, parseNestedCalls, spillPathFrom, type HostOpsView, type NestedCallView } from '../lib/codemodeNested'
 import { isEditorEnabled, isTextLikePath } from '../lib/editorState'
@@ -3722,6 +3723,26 @@ export interface AppState {
    */
   artifactChips: ArtifactChip[]
   /**
+   * Board 的 FocusView 映射（key = 产物标签 srcPath → 板上的节点身份）。
+   *
+   * 为什么需要它：预览里的 DOM 选区只带 srcPath（视图池身份），而 SelectionRef 要求
+   * (boardId, nodeId)。这层映射是两者之间**唯一**的桥，且只能由 `focusNode` 写 ——
+   * 猜 nodeId（例如"唯一一个同 artifact 的节点"）会在两块板/两个节点引用同一产物时认错。
+   *
+   * 不持久化：它描述的是"这个标签是刚从哪个节点打开的"，关掉标签/退出 Board 即失效。
+   */
+  boardFocusBySrcPath: Record<string, { boardId: string; nodeId: string }>
+  /** 当前处于 FocusView 的 Board id（没有则为 undefined）：Ask 的落点判断用它。 */
+  boardFocusBoardId?: string
+  /**
+   * Board 上下文的 DOM 选区（html_element refs）。
+   *
+   * 与 `artifactChips` 并存而不是替换：旧预览标签的 chip 语义一个字都不能变（那是已上线
+   * 的选区引用链路）。只有 srcPath 命中 `boardFocusBySrcPath` 时才写这里，供 BoardAsk /
+   * 设计面板读 —— 没命中的 DOM 选区没有 Board 归属，进不了 Ask（规格 §5 规则 1）。
+   */
+  boardSelectionRefs: SelectionRef[]
+  /**
    * 产物标签的失效状态（key = srcPath）：`gone` = 这一版已被保留策略回收。
    *
    * 为什么要在前端记：预览宿主对已回收的版本回 404，而 WebContentsView 里显示的
@@ -4315,12 +4336,25 @@ export interface AppState {
   /** 把当前 chips 全量写给 bridge（`artifact_cmd_selection` + replace；空选区 = 清空）。 */
   syncArtifactChips(): Promise<void>
   /**
+   * 写入 Board FocusView 映射（`focusNode` 打开产物标签前调用）。
+   *
+   * 一次写多个 srcPath：`artifact:x@v3`（钉住）与 `artifact:x`（跟随 latest）都可能成为
+   * 实际标签的 srcPath（发布后 rebase 会把标签切到 latest），两个键指向**同一个节点**是
+   * 正确的 —— 身份是节点，不是标签。
+   */
+  setBoardFocus(focus: { srcPaths: readonly string[]; boardId: string; nodeId: string }): void
+  /** 清掉 Board FocusView 映射与 Board 选区（退出/关闭/换板时调用，避免旧选区漂到新板）。 */
+  clearBoardFocus(): void
+  /**
    * 应用一条预览页的选区消息（bridge 事件 `artifact_selection` 的唯一入口）。
    *
    * 抽成公开动作而不是直接在事件 switch 里写逻辑：事件 switch 不可测，
    * 而"跨工作区丢弃 / none 清空 / 立刻同步 bridge"这三条都值得单测。
+   *
+   * `srcPath` = 事件自带的视图身份（老桥没有这个字段）：命中 `boardFocusBySrcPath` 时
+   * 额外产出 Board 的 html_element refs，否则只更新旧 chip（旧预览标签行为不变）。
    */
-  applyArtifactSelection(workspace: string, message: unknown, eventSessionId?: string): void
+  applyArtifactSelection(workspace: string, message: unknown, eventSessionId?: string, srcPath?: string): void
   /**
    * 删掉被 bridge **真正消费**掉的 chip（`artifact_selection_consumed`）。
    *
@@ -6150,7 +6184,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         break
       }
       case 'artifact_selection': {
-        getState().applyArtifactSelection(String(raw.workspace ?? ''), raw.message, String(raw.session_id ?? ''))
+        getState().applyArtifactSelection(String(raw.workspace ?? ''), raw.message, String(raw.session_id ?? ''), String(raw.src_path ?? ''))
         break
       }
       // bridge 确认"选区已随消息入队"（§6.7 consumed）：按 ref_id 精确删 chip。
@@ -11216,6 +11250,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   artifactCovers: new Map<string, string>(),
   artifactViewMeta: {},
   artifactChips: [],
+  boardFocusBySrcPath: {},
+  boardSelectionRefs: [],
   artifactGone: {},
   artifactUnread: {},
   artifactChipGone: {},
@@ -14106,7 +14142,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       return fail(i18nT('artifacts.page.previewFail').replace('{err}', e instanceof Error ? e.message : String(e)))
     }
   },
-  applyArtifactSelection: (workspace, message, eventSessionId) => {
+  setBoardFocus: (focus) => {
+    const boardId = String(focus.boardId ?? '').trim()
+    const nodeId = String(focus.nodeId ?? '').trim()
+    if (!boardId || !nodeId) return
+    const next: Record<string, { boardId: string; nodeId: string }> = {}
+    for (const raw of focus.srcPaths ?? []) {
+      const p = String(raw ?? '').trim()
+      if (p) next[p] = { boardId, nodeId }
+    }
+    if (!Object.keys(next).length) return
+    // 换板/换节点 = 旧选区作废：refs 里带着旧的 (boardId, nodeId)，留着会让下一条 Ask
+    // 同时指向两块板（跨 Board 不共享是规格 §5 规则 1 的硬约束）。
+    set({ boardFocusBySrcPath: next, boardFocusBoardId: boardId, boardSelectionRefs: [] })
+  },
+  clearBoardFocus: () => {
+    if (!Object.keys(get().boardFocusBySrcPath).length && !get().boardFocusBoardId && !get().boardSelectionRefs.length) return
+    set({ boardFocusBySrcPath: {}, boardFocusBoardId: undefined, boardSelectionRefs: [] })
+  },
+  applyArtifactSelection: (workspace, message, eventSessionId, srcPath) => {
     const cur = get().workspace ?? ''
     const evWs = String(workspace ?? '')
     // 尾斜杠不算不同工作区（同一个目录的两种写法）；跨工作区的事件直接丢 ——
@@ -14117,7 +14171,23 @@ export const useAppStore = create<AppState>((set, get) => ({
     const sid = String(eventSessionId ?? '')
     if (sid && sid !== (get().activeSessionId ?? '')) return
     const chips = chipsFromSelectionMessage(message)
-    set({ artifactChips: chips, artifactChipGone: {} })
+    // Board 归属：优先事件自带的 srcPath（Phase 4 桥契约），老桥没有这个字段时按 chip 的
+    // (artifactId, version) 拼候选键 —— 但**只认映射里已有的条目**，绝不猜 nodeId。
+    const focusMap = get().boardFocusBySrcPath
+    let focus: { boardId: string; nodeId: string } | undefined
+    const direct = String(srcPath ?? '').trim()
+    if (direct && focusMap[direct]) focus = focusMap[direct]
+    if (!focus) {
+      for (const c of chips) {
+        const keys = [artifactSrcPath(c.artifactId, c.version), artifactSrcPath(c.artifactId)]
+        const hit = keys.map((k) => (k ? focusMap[k] : undefined)).find((v) => !!v)
+        if (hit) { focus = hit; break }
+      }
+    }
+    // 命中 = 这条选区属于 Board 上的某个节点：额外产出一份 html_element refs 给 BoardAsk。
+    // 未命中 = 普通预览标签：refs 清空（旧 chip 语义完全不变）。
+    const boardRefs = focus ? htmlSelectionRefsFromChips(chips, focus) : []
+    set({ artifactChips: chips, artifactChipGone: {}, boardSelectionRefs: boardRefs })
     // 版本校验是异步的（每个产物一次 IPC），不挡事件处理；结果只影响 chip 的红标。
     void get().validateArtifactChips()
     // 立刻让 bridge 的引用表与 UI 对齐（发送时由 injectSelection 统一注入正文）。

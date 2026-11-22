@@ -14,6 +14,9 @@
 // 该不该在"，漏判的症状是 Ask prompt 里出现半条 ref（有 nodeId 没 version）。四变体
 // 判别联合让"缺字段"在编译期就红，运行期只剩 DOM 事件那一个入口需要收敛。
 
+import type { BoardDoc } from './board'
+import type { ArtifactChip } from './artifactSelection'
+
 export type SelectionRef =
   | { kind: 'board_node'; boardId: string; nodeId: string }
   | { kind: 'artifact'; boardId: string; nodeId: string; artifactId: string; version: number; entry: string }
@@ -85,4 +88,92 @@ export function htmlSelectionRef(input: {
     selector: input.selector,
     ...(input.nid ? { nid: input.nid } : {}),
   }
+}
+// —— Phase 3 UI 接线（计划 §5.5 / §6.2） ——
+//
+// 下面两个函数是"画布选中 → SelectionRef"与"DOM 选区 chip → SelectionRef"的唯一收敛点。
+// 两者都在这里（而不是各自组件里）是因为它们必须**同一套规则**：id 不认识就丢、没有
+// 版本就丢、重复就合并。散到组件里之后，两处漏一条判据的表现是 Agent 收到半条 ref。
+
+/**
+ * Board 画布上的选中 id → SelectionRef[]。
+ *
+ * `boardId` 必须由调用方给（store 的 `source.artifactId`）：BoardDoc 里**没有**自己的 id
+ * —— 身份属于文档所在的产物，硬塞进 board.json 会让同一份内容复制到别的产物后认错自己。
+ * 没有 boardId 时返回空数组而不是伪造一个：规格 §5 规则 1 说没有 boardId 的选区无效，
+ * fail closed 比给 Agent 一条不能落地的 ref 好（后者会变成"改了但没生效"）。
+ *
+ * 顺序 = 用户选中的顺序（chips 与 prompt 都按它渲染，跳序会让"第一个"失去意义）；
+ * 不认识的 id 静默丢弃（选中态可能比节点多活一帧：节点刚被删）。
+ */
+export function selectionRefsForBoard(
+  board: BoardDoc,
+  selection: readonly string[],
+  boardId?: string,
+): SelectionRef[] {
+  const bid = String(boardId ?? '').trim()
+  if (!bid) return []
+  const byId = new Map(board.nodes.map((n) => [n.id, n]))
+  const out: SelectionRef[] = []
+  const seen = new Set<string>()
+  for (const raw of selection ?? []) {
+    const node = byId.get(String(raw ?? ''))
+    if (!node) continue
+    // ArtifactNode 的引用没有版本 = 无效选区（规格 §5 规则 2）：宁可少一条，不给半条。
+    if (node.kind === 'artifact' && (!node.artifact.artifactId || !(node.artifact.version > 0))) continue
+    const ref: SelectionRef = node.kind === 'artifact'
+      ? {
+          kind: 'artifact',
+          boardId: bid,
+          nodeId: node.id,
+          artifactId: node.artifact.artifactId,
+          version: node.artifact.version,
+          entry: node.artifact.entry,
+        }
+      : { kind: 'board_element', boardId: bid, elementId: node.id }
+    const key = selectionKey(ref)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(ref)
+  }
+  return out
+}
+
+/**
+ * 预览里的 DOM 选区 chip → html_element SelectionRef[]。
+ *
+ * 只有**元素级** chip 能转：文本/框选没有稳定 selector（重定位靠不住，规格 §5 规则 3），
+ * 版本为 0 的 chip 指向"不知道哪一版"，同样丢弃。`focus` 是 `boardFocusBySrcPath` 的
+ * 命中项 —— 它证明这条选区属于 Board 上的某个节点，这是它进入 Ask 的唯一凭据。
+ *
+ * nid 用条件展开（见 htmlSelectionRef）：没有就不要有键。
+ */
+export function htmlSelectionRefsFromChips(
+  chips: readonly ArtifactChip[],
+  focus: { boardId: string; nodeId: string },
+): SelectionRef[] {
+  const boardId = String(focus.boardId ?? '').trim()
+  const nodeId = String(focus.nodeId ?? '').trim()
+  if (!boardId || !nodeId) return []
+  const out: SelectionRef[] = []
+  const seen = new Set<string>()
+  for (const chip of chips ?? []) {
+    const selector = String(chip?.selector ?? '').trim()
+    const artifactId = String(chip?.artifactId ?? '').trim()
+    const version = Number(chip?.version ?? 0) || 0
+    if (!selector || !artifactId || version <= 0) continue
+    const ref = htmlSelectionRef({
+      boardId,
+      nodeId,
+      artifactId,
+      version,
+      selector,
+      ...(chip.dataNid ? { nid: chip.dataNid } : {}),
+    })
+    const key = selectionKey(ref)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(ref)
+  }
+  return out
 }

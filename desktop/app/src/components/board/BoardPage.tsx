@@ -7,8 +7,10 @@ import { useT } from '../../i18n'
 import { useAppStore } from '../../store/useAppStore'
 import { useBoardStore } from '../../store/useBoardStore'
 import { screenToWorld, ZOOM_STEPS } from '../../lib/whiteboard'
+import { isArtifactNode } from '../../lib/board'
 import BoardCanvas from './BoardCanvas'
-import { ChevronDownIcon, CloseIcon, FitIcon, GridIcon, LockIcon, PlusIcon, RedoIcon, UndoIcon } from '../whiteboard/icons'
+import BoardAsk from './BoardAsk'
+import { ChevronDownIcon, CloseIcon, FitIcon, GridIcon, LockIcon, PlusIcon, RedoIcon, SparkleIcon, UndoIcon } from '../whiteboard/icons'
 import '../whiteboard/whiteboard.css'
 import './board.css'
 
@@ -80,6 +82,53 @@ function ZoomControl() {
   )
 }
 
+/**
+ * 选区上下文动作条（Phase 3 §5.6 的最小切片）。
+ *
+ * 只做**真接线**的两个动作：`打开`（focusNode → FocusView）与 `Ask Agent`。改色/连线/复制
+ * 留给 Phase 3 后续，这里不放假入口 —— 点了没反应的按钮比没有按钮更糟。
+ */
+function SelectionBar() {
+  const t = useT()
+  const board = useBoardStore((s) => s.board)
+  const selection = useBoardStore((s) => s.selection)
+  if (!selection.length) return null
+  const byId = new Map(board.nodes.map((n) => [n.id, n]))
+  const picked = selection.map((id) => byId.get(id)).filter((n) => !!n)
+  if (!picked.length) return null
+  const artifacts = picked.filter((n) => n && isArtifactNode(n))
+  const onlyArtifacts = artifacts.length === picked.length
+  const kind = onlyArtifacts ? 'artifact' : 'element'
+  const label = onlyArtifacts
+    ? `${t('bd.sel.artifact')} · ${artifacts.map((n) => (isArtifactNode(n!) ? `v${n.artifact.version}` : '')).join(' / ')}`
+    : t('bd.sel.element').replace('{n}', String(picked.length))
+
+  return (
+    <div className="board-selbar" data-board-selection={kind} role="toolbar" aria-label={t('bd.sel')}>
+      <span className="board-selbar-label" data-board-selection-label={kind}>{label}</span>
+      {onlyArtifacts && picked.length === 1 ? (
+        <button
+          type="button"
+          className="board-selbar-btn"
+          data-board-open-node="1"
+          onClick={() => useBoardStore.getState().focusNode(picked[0]!.id)}
+        >
+          {t('bd.sel.open')}
+        </button>
+      ) : null}
+      <button
+        type="button"
+        className="board-selbar-btn"
+        data-board-selection-ask="1"
+        onClick={() => useBoardStore.getState().setAskOpen(true)}
+      >
+        <SparkleIcon size={12} />
+        {t('bd.ask')}
+      </button>
+    </div>
+  )
+}
+
 export default function BoardPage() {
   const t = useT()
   const board = useBoardStore((s) => s.board)
@@ -91,6 +140,7 @@ export default function BoardPage() {
   const conflict = useBoardStore((s) => s.conflict)
   const note = useBoardStore((s) => s.note)
   const ready = useBoardStore((s) => s.ready)
+  const askOpen = useBoardStore((s) => s.askOpen)
 
   // 标题只是**文档标题**：改名属于编辑，留给 Phase 3（这里不做假的可点输入框）。
   const title = board.title.trim() || source?.title?.trim() || t('bd.title')
@@ -165,6 +215,18 @@ export default function BoardPage() {
           <button
             type="button"
             className="wb-ico-btn"
+            title={t('bd.ask')}
+            aria-label={t('bd.ask')}
+            aria-pressed={askOpen}
+            data-board-ask="1"
+            onClick={() => useBoardStore.getState().setAskOpen(!askOpen)}
+          >
+            <SparkleIcon size={15} />
+          </button>
+          <span className="wb-vsep" aria-hidden="true" />
+          <button
+            type="button"
+            className="wb-ico-btn"
             title={t('bd.close')}
             aria-label={t('bd.close')}
             data-board-close="1"
@@ -177,6 +239,8 @@ export default function BoardPage() {
 
       <div className="wb-stage">
         <BoardCanvas />
+        <SelectionBar />
+        <BoardAsk />
         {loading && <div className="wb-status" role="status">{t('bd.loading')}</div>}
         {conflict ? (
           // 冲突不自动重载（那会静默丢编辑）：给一个显式出口，点之前本地修改一直在。
