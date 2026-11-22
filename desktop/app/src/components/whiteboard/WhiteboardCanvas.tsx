@@ -94,12 +94,22 @@ export default function WhiteboardCanvas() {
       return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable
     }
 
+    // 空格是「临时抓手」，但按钮/链接的空格是**激活**。抢掉 preventDefault 会让键盘
+    // 用户按不了工具条按钮（P2-3），所以交互元素上的空格一律放行。
+    const isInteractive = (target: EventTarget | null): boolean => {
+      const el = target as HTMLElement | null
+      if (!el || !el.tagName) return false
+      const tag = el.tagName
+      return tag === 'BUTTON' || tag === 'A' || tag === 'SELECT' || tag === 'SUMMARY' || el.isContentEditable
+    }
+
     const onKeyDown = (e: KeyboardEvent): void => {
       if (isTyping(e.target)) return
       const st = useWhiteboardStore.getState()
       const mod = e.metaKey || e.ctrlKey
 
       if (e.key === ' ' && !e.repeat) {
+        if (isInteractive(e.target)) return
         spaceRef.current = true
         setSpace(true)
         e.preventDefault()
@@ -195,13 +205,18 @@ export default function WhiteboardCanvas() {
     )
   }, [])
 
+  const startPan = (e: React.PointerEvent<HTMLDivElement>): void => {
+    e.preventDefault()
+    const st = useWhiteboardStore.getState()
+    rootRef.current?.setPointerCapture(e.pointerId)
+    panRef.current = { pointerId: e.pointerId, sx: e.clientX, sy: e.clientY, vx: st.viewport.x, vy: st.viewport.y }
+    setPanning(true)
+  }
+
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
     const st = useWhiteboardStore.getState()
     if (e.button === 1 || spaceRef.current || st.tool === 'hand') {
-      e.preventDefault()
-      rootRef.current?.setPointerCapture(e.pointerId)
-      panRef.current = { pointerId: e.pointerId, sx: e.clientX, sy: e.clientY, vx: st.viewport.x, vy: st.viewport.y }
-      setPanning(true)
+      startPan(e)
       return
     }
     if (e.button !== 0) return
@@ -231,6 +246,12 @@ export default function WhiteboardCanvas() {
 
   const onElementPointerDown = (el: WhiteboardElement) => (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation()
+    // P2-3：空格 / 抓手工具在**元素上**也要能平移。元素自己 stopPropagation 了，
+    // 根节点的 onPointerDown 收不到，所以这里必须自己起一次平移。
+    if (spaceRef.current || useWhiteboardStore.getState().tool === 'hand' || e.button === 1) {
+      startPan(e)
+      return
+    }
     if (e.button !== 0) return
     const st = useWhiteboardStore.getState()
 

@@ -704,6 +704,8 @@ export interface ArtifactWhiteboardSaveReply {
   version?: number
   versionId?: string
   entry?: string
+  /** VERSION_CONFLICT 时的服务端版本（bridge 的 current_version）。 */
+  currentVersion?: number
   error?: string
   code?: string
 }

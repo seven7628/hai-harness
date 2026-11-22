@@ -870,3 +870,16 @@
   backdrop-filter: blur(12px);
 }
 .wb-status.is-error { color: var(--crimson, var(--cinnabar)); border-color: color-mix(in srgb, var(--crimson, var(--cinnabar)) 40%, transparent); }
+/* 冲突条：错误文案 + 显式「加载最新版（丢弃我的修改）」。用 flex 让按钮贴右，不换行撑破药丸。 */
+.wb-status:has(.wb-status-act) { display: flex; align-items: center; gap: 10px; border-radius: 12px; }
+.wb-status-act {
+  flex: none;
+  padding: 3px 9px;
+  border: 1px solid color-mix(in srgb, var(--crimson, var(--cinnabar)) 40%, transparent);
+  border-radius: 999px;
+  background: var(--paper-2);
+  color: var(--ink-2);
+  font-size: 11px;
+  cursor: pointer;
+}
+.wb-status-act:hover { color: var(--cinnabar); border-color: var(--accent-border); }

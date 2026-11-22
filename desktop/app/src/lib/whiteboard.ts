@@ -508,27 +508,74 @@ export interface WhiteboardSave {
   updatedAt: number
 }
 
-/** 宽松校验：坏数据（手改过的 localStorage、旧版本）宁可丢，也不要让白板打不开。 */
+/** 空骨架：artifact 场景到达前的占位。绝不能用上一块白板的 scene 顶替（会把 A 写进 B）。 */
+export function emptyWhiteboardScene(): WhiteboardScene {
+  return { schema: WHITEBOARD_SCHEMA, title: '', elements: [], arrows: [] }
+}
+
+/**
+ * 宽松校验：坏数据（手改过的 localStorage、旧版本）宁可丢，也不要让白板打不开。
+ *
+ * 契约以 Go 的 `ValidateWhiteboardScene` 为准：**elements 必填**，title / arrows 可省
+ * （Agent 只写 elements 也能发布）。以前这里要求 title+arrows，于是 Go 放过的场景
+ * 前端打不开 —— 校验器比生产者更严就是"合法产物打不开"的 bug。
+ */
 export function isWhiteboardScene(v: unknown): v is WhiteboardScene {
   if (!v || typeof v !== 'object') return false
   const s = v as Partial<WhiteboardScene>
-  return s.schema === WHITEBOARD_SCHEMA
-    && typeof s.title === 'string'
-    && Array.isArray(s.elements)
-    && Array.isArray(s.arrows)
+  if (s.schema !== WHITEBOARD_SCHEMA) return false
+  if (!Array.isArray(s.elements)) return false
+  if (s.title !== undefined && typeof s.title !== 'string') return false
+  if (s.arrows !== undefined && !Array.isArray(s.arrows)) return false
+  return true
 }
 
 /**
  * 把 bridge / localStorage 里的一份 JSON 值收敛成场景（artifact 版入口）。
  * 与 parseSavedScene 的区别：输入已经是对象（whiteboard.json），不是存档包装。
+ * title / arrows 缺失时补默认值，与 Go 校验器的"可省"保持一致。
  */
 export function parseSceneValue(v: unknown): WhiteboardScene | null {
   if (!isWhiteboardScene(v)) return null
+  const arrows = Array.isArray(v.arrows) ? v.arrows : []
   return {
     ...v,
-    elements: v.elements.filter((e) => e && typeof e.id === 'string').map((e) => normalizeElement(e)),
-    arrows: v.arrows.filter((a) => a && typeof a.id === 'string' && typeof a.from === 'string' && typeof a.to === 'string'),
+    title: typeof v.title === 'string' ? v.title : '',
+    elements: v.elements
+      .filter((e) => e && typeof e.id === 'string' && typeof e.type === 'string')
+      .map((e) => normalizeElement(e)),
+    arrows: arrows.filter((a) => a && typeof a.id === 'string' && typeof a.from === 'string' && typeof a.to === 'string'),
   }
+}
+
+/**
+ * 场景内容指纹（不含 viewport）：判断"重载回来的内容是否与本地相同"。
+ *
+ * 为什么需要：自己保存也会触发 artifact_published，若只看版本号就 reload，会把用户的
+ * past/future 清空 —— 刚改完一版就撤销不了。内容一致时保留历史，只是把版本号对齐。
+ *
+ * 为什么要**键排序**：bridge 保存时把 scene 重新编码（map 的键按字典序），回读的元素
+ * 键序与本地对象不同；直接 JSON.stringify 会把同一份内容判成"变了"。
+ */
+function stableValue(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(stableValue)
+  if (v && typeof v === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+      out[k] = stableValue((v as Record<string, unknown>)[k])
+    }
+    return out
+  }
+  return v
+}
+
+export function sceneContentKey(scene: WhiteboardScene): string {
+  return JSON.stringify(stableValue({
+    title: scene.title ?? '',
+    subtitle: scene.subtitle ?? '',
+    elements: scene.elements,
+    arrows: scene.arrows,
+  }))
 }
 
 export function parseSavedScene(raw: string | null | undefined): WhiteboardSave | null {
@@ -716,8 +763,16 @@ export interface AskPromptInput {
 }
 
 /**
- * Ask Agent 的 prompt 契约（规格 §5.2）。Slice 1 靠解析回复里的 ```json 代码块闭环，
- * 所以这段文案本身也是「协议」：op 名、字段、id 规则都要说清楚，否则模型会自由发挥。
+ * Ask Agent 的 prompt 契约（规格 §5.2）。
+ *
+ * 两种模式**互斥**，不能同时教：
+ *   · artifact（有 source）：唯一写入路径是「读 whiteboard.json → 只改需要的字段 →
+ *     write_file 写回完整文件 → artifact_publish」。这里绝不能出现 ops DSL：模型会
+ *     二选一，而只回 ops 不写文件时画布不会变（P1-6 的双写冲突）。
+ *   · 本地 demo（无 source）：没有文件可写，才回 ```json ops 让 UI 应用。
+ *
+ * artifact 模式直接给**带坐标的完整 JSON**（白板很小），而不是省略坐标的摘要：
+ * 摘要会让模型"重写整个文件"时自己编坐标，版式当场被毁。
  */
 export function buildAskPrompt({ scene, selection, instruction, artifact }: AskPromptInput): string {
   const byId = new Map(scene.elements.map((e) => [e.id, e]))
@@ -726,22 +781,38 @@ export function buildAskPrompt({ scene, selection, instruction, artifact }: AskP
     ? picked.map((e) => `- ${e.id} | ${e.type} | ${truncate(elementLabel(e), 80)}`).join('\n')
     : '（无，用户没有选中元素）'
 
-  const artifactLines = artifact
-    ? [
-        `你在编辑白板文件 ${artifact.entry}（artifact ${artifact.artifactId}）。`,
-        '请直接用 write_file 修改这个 whiteboard.json（保持 schema/elements/arrows 结构），',
-        '然后用 artifact_publish 发布新版本（entry 同上，type 填 "whiteboard"）。',
-        '不要只回复 JSON 代码块；只有真正写文件并发布，画布才会更新。',
-        '改文案/改色/移动优先用 update 语义改对应元素，不要 remove + add 重建。',
-        '',
-      ]
-    : [
-        '你在编辑一块结构化白板。只输出一个 ```json 代码块，不要解释，不要输出别的代码块。',
-        '格式：{"ops":[{"op":"update","id":"...","patch":{"title":"..."}}]}',
-        '可用 op：add / update / remove / connect / disconnect / set_title。',
-      ]
+  if (artifact) {
+    return [
+      `你在编辑白板文件 ${artifact.entry}（artifact ${artifact.artifactId}）。`,
+      '步骤：',
+      `1. 先用 read_file 读 ${artifact.entry}，以磁盘上的内容为准。`,
+      '2. 只改需要改的字段；**保留所有元素的 x/y/w/h 与未涉及的元素**，不要重排、不要删掉没提到的卡片。',
+      `3. 用 write_file 把**完整**的 whiteboard.json 写回（JSON 对象；schema=1 与 elements 必填，title/arrows 可省略）。`,
+      `4. 再调用 artifact_publish：entry=${artifact.entry}，type=whiteboard。只有发布成功，画布才会更新。`,
+      '不要只回复 JSON 代码块；不要用 update/add 之类的 ops 语法，也不要 remove + add 重建元素。',
+      '',
+      '元素类型与字段：',
+      '  card  {title, body, tone}',
+      '  text  {text, size}',
+      '  note  {text, author}',
+      '  shape {shape:"rect"|"ellipse", label, tone}',
+      'tone 取值：neutral | blue | green | orange | red | violet',
+      'id 保持不变；新增元素用 el_ 前缀的新 id，不要与已有 id 重复。',
+      '',
+      '当前场景（完整 JSON，含坐标；按它保留未改动部分）：',
+      JSON.stringify(scene, null, 2),
+      '',
+      '选中元素：',
+      pickedText,
+      '',
+      `用户要求：${instruction}`,
+    ].join('\n')
+  }
+
   return [
-    ...artifactLines,
+    '你在编辑一块结构化白板。只输出一个 ```json 代码块，不要解释，不要输出别的代码块。',
+    '格式：{"ops":[{"op":"update","id":"...","patch":{"title":"..."}}]}',
+    '可用 op：add / update / remove / connect / disconnect / set_title。',
     '元素类型与字段：',
     '  card  {title, body, tone}',
     '  text  {text, size}',

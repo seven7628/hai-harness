@@ -134,6 +134,9 @@ func TestValidateWhiteboardSceneRejects(t *testing.T) {
 		{"缺 schema", `{"elements":[]}`, "schema 缺失"},
 		{"schema 非 1", `{"schema":2,"elements":[]}`, "schema = 2"},
 		{"schema 是字符串", `{"schema":"1","elements":[]}`, "schema 必须是整数"},
+		{"title 不是字符串", `{"schema":1,"title":7,"elements":[]}`, "title 必须是字符串"},
+		{"title 是 null", `{"schema":1,"title":null,"elements":[]}`, "title 必须是字符串"},
+		{"subtitle 不是字符串", `{"schema":1,"subtitle":[],"elements":[]}`, "subtitle 必须是字符串"},
 		{"缺 elements", `{"schema":1}`, "elements 缺失"},
 		{"elements 不是数组", `{"schema":1,"elements":{}}`, "elements 必须是数组"},
 		{"elements 是 null", `{"schema":1,"elements":null}`, "elements 必须是数组"},
@@ -199,5 +202,58 @@ func TestValidateWhiteboardSceneDoesNotMutate(t *testing.T) {
 	var v map[string]any
 	if err := json.Unmarshal(raw, &v); err != nil {
 		t.Fatalf("输入仍是合法 JSON: %v", err)
+	}
+}
+
+// TestWhiteboardSceneContract 前后端场景契约（P1-3）。
+//
+// 生产者和消费者必须认同一个"最小合法形状"：Go 的 ValidateWhiteboardScene 放过的
+// 场景，前端 parseSceneValue 必须能解析。曾经 Go 允许省略 title/arrows，前端却要求
+// 两者都在 —— Agent 合法发布、桌面端打不开。这里钉住 Go 侧的放行集合与默认值语义
+// （title 缺失 == ""，arrows 缺失 == []，elements 必填），前端在
+// desktop/app/scripts/test-whiteboard.mjs 用同一组输入断言 parseSceneValue。
+func TestWhiteboardSceneContract(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		wantTitl string
+		wantArrs int
+	}{
+		{"title 可省", `{"schema":1,"elements":[]}`, "", 0},
+		{"title 是空串", `{"schema":1,"title":"","elements":[]}`, "", 0},
+		{"arrows 可省", `{"schema":1,"title":"白板","elements":[{"id":"c1","type":"card","x":0,"y":0,"w":196,"h":104,"title":"卡片"}]}`, "白板", 0},
+		{"完整场景", `{"schema":1,"title":"白板","elements":[{"id":"c1","type":"card"}],"arrows":[{"from":"c1","to":"c1"}]}`, "白板", 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateWhiteboardScene([]byte(tc.raw)); err != nil {
+				t.Fatalf("Go 校验器应放过这个形状（否则前端不会有机会解析）: %v", err)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal([]byte(tc.raw), &doc); err != nil {
+				t.Fatalf("测试输入不是 JSON: %v", err)
+			}
+			// elements 必填且是数组：前端 isWhiteboardScene 的唯一硬条件。
+			if _, ok := doc["elements"].([]any); !ok {
+				t.Fatalf("elements 必须是数组: %T", doc["elements"])
+			}
+			// title 缺失与空串等价：前端 parseSceneValue 会补 ""。
+			title, _ := doc["title"].(string)
+			if title != tc.wantTitl {
+				t.Fatalf("title = %q，want %q", title, tc.wantTitl)
+			}
+			// arrows 缺失与空数组等价：前端补 []，不能因为"没有箭头"整块白板打不开。
+			arrows := 0
+			if v, ok := doc["arrows"]; ok {
+				arr, ok := v.([]any)
+				if !ok {
+					t.Fatalf("arrows 若出现必须是数组: %T", v)
+				}
+				arrows = len(arr)
+			}
+			if arrows != tc.wantArrs {
+				t.Fatalf("arrows 数量 = %d，want %d", arrows, tc.wantArrs)
+			}
+		})
 	}
 }

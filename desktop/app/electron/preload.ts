@@ -154,6 +154,8 @@ export interface ArtifactWhiteboardSaveReplyWire {
   version?: number
   versionId?: string
   entry?: string
+  /** VERSION_CONFLICT 时的服务端版本（bridge 的 current_version），供冲突提示显示 vN。 */
+  currentVersion?: number
   error?: string
   code?: string
 }

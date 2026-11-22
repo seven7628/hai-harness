@@ -281,6 +281,28 @@ function storageCases() {
   const fixed = wb.parseSavedScene(messy)
   assert(fixed?.scene.elements.length === 1, '缺 id 的元素被丢掉')
   assert(fixed?.scene.arrows.length === 0, '缺 from/to 的箭头被丢掉')
+
+  // 前后端场景契约（P1-3）：Go 的 ValidateWhiteboardScene 放过的形状，parseSceneValue
+  // 必须能解析 —— title / arrows 可省（补默认值），elements 必填。
+  const bare = wb.parseSceneValue({ schema: 1, elements: [] })
+  assert(bare && bare.title === '' && bare.arrows.length === 0, '缺 title/arrows → 空串/空数组，不是打不开')
+  const noArrows = wb.parseSceneValue({
+    schema: 1, title: 't', elements: [{ id: 'c1', type: 'card', x: 1, y: 2, w: 3, h: 4 }],
+  })
+  assert(noArrows?.arrows.length === 0 && noArrows.elements.length === 1, '缺 arrows 仍能解析元素')
+  assert(wb.parseSceneValue({ schema: 1, title: 't' }) === null, 'elements 必填：缺了不猜')
+  assert(wb.parseSceneValue({ schema: 1, title: 7, elements: [] }) === null, 'title 给了就必须是字符串')
+  const noType = wb.parseSceneValue({ schema: 1, elements: [{ id: 'x' }] })
+  assert(noType && noType.elements.length === 0, '缺 type 的元素不渲染')
+
+  // 内容指纹：viewport 不算内容（自己保存的 published 回声不该清空撤销历史）
+  const keyA = wb.sceneContentKey(wb.seedWhiteboard())
+  const keyB = wb.sceneContentKey({ ...wb.seedWhiteboard(), viewport: { x: 9, y: 9, k: 2 } })
+  assert(keyA === keyB, 'sceneContentKey 忽略 viewport')
+  // bridge 保存时按字典序重编码 JSON：键序不同但内容相同，不能判成"变了"（会清空撤销历史）
+  const ordered = { schema: 1, title: 't', elements: [{ id: 'c1', type: 'card', x: 1, y: 2, w: 3, h: 4 }], arrows: [] }
+  const reordered = { schema: 1, arrows: [], elements: [{ type: 'card', h: 4, w: 3, id: 'c1', y: 2, x: 1 }], title: 't' }
+  assert(wb.sceneContentKey(ordered) === wb.sceneContentKey(reordered), 'sceneContentKey 对键序稳定')
 }
 
 // ===== 6. Ask Agent：prompt 与回复解析 =====
@@ -296,6 +318,23 @@ function askCases() {
   assert(!/"x":|x:/.test(summary), '场景摘要省略坐标（省 token）')
   assert(summary.includes('el-data | card | 数据准备'), '场景摘要按「id | 类型 | 文案」列元素')
   assert(summary.includes('a_1: el-data → el-pretrain'), '场景摘要列出箭头两端（Agent 才知道连线结构）')
+
+  // artifact 模式（P1-4 / P1-6）：只教「读文件 → 只改字段 → write_file → publish」。
+  // 同时出现 ops DSL 会让模型只回 JSON、不写文件，和 Agent 的 write_file 抢同一个文件。
+  const artifactPrompt = wb.buildAskPrompt({
+    scene,
+    selection: ['el-pretrain'],
+    instruction: '把标题改成蓝色',
+    artifact: { artifactId: 'art_1', entry: 'artifacts/wb/whiteboard.json' },
+  })
+  assert(!artifactPrompt.includes('{"op":'), 'artifact prompt 不得包含 ops DSL')
+  assert(!artifactPrompt.includes('add 必须带完整元素'), 'artifact prompt 不得教 add 元素语法')
+  assert(artifactPrompt.includes('read_file') && artifactPrompt.includes('write_file'), 'artifact prompt 要求先读后写')
+  assert(artifactPrompt.includes('artifact_publish'), 'artifact prompt 要求发布新版本')
+  assert(artifactPrompt.includes('保留所有元素的 x/y/w/h'), 'artifact prompt 明确保留坐标与未涉及元素')
+  assert(/"x":\s*\d+/.test(artifactPrompt) && /"y":\s*\d+/.test(artifactPrompt), 'artifact prompt 带坐标（摘要会诱使模型重写版式）')
+  assert(artifactPrompt.includes('el-data') && artifactPrompt.includes('a_1'), 'artifact prompt 是完整场景（含未选中元素与箭头）')
+  assert(artifactPrompt.includes('el-pretrain'), 'artifact prompt 带选中元素 id')
 
   // ① 围栏 + 前后解释文字
   const fenced = '好的，我来改。\n```json\n{"ops":[{"op":"update","id":"el-data","patch":{"title":"X"}}]}\n```\n改好了。'

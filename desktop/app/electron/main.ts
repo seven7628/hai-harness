@@ -2583,7 +2583,18 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     const r = await sendArtifactCommand('artifact_cmd_whiteboard_save', {
       workspace, id, scene: req.scene, ...(baseVersion ? { base_version: baseVersion } : {}),
     }, ARTIFACT_CMD_TIMEOUT_MS)
-    if (!r.ok) return { ok: false, error: r.error ?? '保存白板失败', ...(r.code ? { code: r.code } : {}) }
+    if (!r.ok) {
+      const d = r.data ?? {}
+      return {
+        ok: false,
+        error: r.error ?? '保存白板失败',
+        ...(r.code ? { code: r.code } : {}),
+        // CAS 冲突时 bridge 带回当前版本：前端要显示"白板已被更新（vN）"，而不是只给一句失败。
+        ...(typeof d.current_version === 'number' && d.current_version > 0
+          ? { currentVersion: d.current_version }
+          : {}),
+      }
+    }
     const d = r.data ?? {}
     return {
       ok: true,

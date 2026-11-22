@@ -16,6 +16,7 @@ import {
   boardHeadBounds,
   clampZoom,
   DEFAULT_VIEWPORT,
+  emptyWhiteboardScene,
   fitViewport,
   makeComment,
   makeElement,
@@ -23,6 +24,7 @@ import {
   parseSceneValue,
   removeElements,
   sceneBounds,
+  sceneContentKey,
   seedWhiteboard,
   serializeScene,
   whiteboardStorageKey,
@@ -67,8 +69,15 @@ export interface WhiteboardState {
   /** 打开来源：undefined = 本地 demo；有值 = artifact 版本（读写 whiteboard.json）。 */
   source?: WhiteboardSource
   loading: boolean
+  /** 场景真的从 whiteboard.json 落地过。保存闸门只认它 —— loading 中的空骨架不是"用户的白板"。 */
+  ready: boolean
+  /** 有未发布的本地修改。close/save 只看它，避免"打开就保存"刷版本。 */
+  dirty: boolean
   saving: boolean
   error: string
+  /** 保存撞上 VERSION_CONFLICT：本地编辑保留，等用户显式选择"加载最新版（丢弃我的修改）"。 */
+  conflict: boolean
+  conflictVersion?: number
   version?: number
   versionId?: string
   /** 持久化作用域（= 打开时的 workspace）。换工作区后重新加载。 */
@@ -92,7 +101,10 @@ export interface WhiteboardState {
 
   openWhiteboard: () => void
   openArtifact: (req: WhiteboardOpenRequest) => Promise<void>
-  reloadArtifact: () => Promise<void>
+  /** 重载服务端最新版。`discard` = 用户显式确认丢弃本地修改（冲突解决按钮）。 */
+  reloadArtifact: (opts?: { discard?: boolean }) => Promise<void>
+  /** 冲突后的显式动作：加载最新版并丢弃本地修改（不自动执行）。 */
+  resolveConflict: () => Promise<void>
   saveArtifactNow: () => Promise<void>
   closeWhiteboard: () => void
   setTool: (tool: WhiteboardTool) => void
@@ -137,6 +149,38 @@ let lastNudgeAt = 0
 let saveTimer: ReturnType<typeof setTimeout> | undefined
 let artifactTimer: ReturnType<typeof setTimeout> | undefined
 let artifactQueued = false
+let agentBusyTimer: ReturnType<typeof setTimeout> | undefined
+
+/**
+ * 文档世代令牌（P0-1 / P2-10）。
+ *
+ * 每次 openArtifact / openWhiteboard / closeWhiteboard 都 `++docSeq`：异步 get/save
+ * 回包只有「发起时的世代仍是最新」才允许落地。没有它，打开 B 时 A 的迟到回包会把
+ * A 的场景写进 B（更糟的是 get 失败时 baseVersion 为空，CAS 也挡不住）。
+ *
+ * `docToken` 是**已落地文档**的身份（`artifactId@seq`），定时器捕获它：fire 时对不上
+ * 就说明用户已经换了白板，这个保存属于上一块板，直接丢弃。
+ */
+let docSeq = 0
+let docToken = ''
+
+/** Ask 的硬兜底：纯工具轮/会话切换可能收不到收尾信号，不能永久 busy（P1-5）。 */
+const AGENT_BUSY_TIMEOUT = 120_000
+
+function clearDocTimers(): void {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = undefined }
+  if (artifactTimer) { clearTimeout(artifactTimer); artifactTimer = undefined }
+  if (agentBusyTimer) { clearTimeout(agentBusyTimer); agentBusyTimer = undefined }
+  artifactQueued = false
+}
+
+/** 开始一份新文档：作废在途请求与上一块白板的定时器，返回本次世代号。 */
+function beginDoc(): number {
+  docSeq++
+  docToken = ''
+  clearDocTimers()
+  return docSeq
+}
 
 function readStorage(key: string): string | null {
   try {
@@ -175,6 +219,7 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
       past: [...s.past, s.scene].slice(-HISTORY_MAX),
       future: [],
       selection: pruneSelection(scene, s.selection),
+      dirty: true,
       ...extra,
     })
     scheduleSave(true)
@@ -184,18 +229,37 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
     if (saveTimer) clearTimeout(saveTimer)
     saveTimer = setTimeout(() => get().saveNow(), SAVE_DEBOUNCE)
     // 只有**场景变化**才发布；视口平移/缩放只写 localStorage，否则拖一次画布发几十版。
-    if (artifact && get().source) {
-      if (artifactTimer) clearTimeout(artifactTimer)
-      artifactTimer = setTimeout(() => { void get().saveArtifactNow() }, ARTIFACT_SAVE_DEBOUNCE)
-    }
+    if (!artifact) return
+    // 上一次保存失败的 error 属于**旧场景**：用户又改了，就该允许重试。冲突除外 ——
+    // 冲突要等用户显式选择，不能被一次拖动悄悄清掉。加载失败由 ready=false 挡住，
+    // 不靠 error（所以这里只在 ready 时清）。
+    if (get().error && get().ready && !get().conflict) set({ error: '' })
+    const s = get()
+    const src = s.source
+    // 没落地（loading / get 失败）时排保存，等于把空骨架写成新版本。
+    if (!src || !s.ready || s.loading || !docToken) return
+    // 捕获**排程时**的文档身份：fire 时对不上就说明用户已经换了白板（P0-2）。
+    const token = docToken
+    if (artifactTimer) clearTimeout(artifactTimer)
+    artifactTimer = setTimeout(() => {
+      artifactTimer = undefined
+      const cur = get()
+      if (docToken !== token || cur.source?.artifactId !== src.artifactId) return
+      if (!cur.ready || cur.loading || cur.error || !cur.dirty) return
+      void cur.saveArtifactNow()
+    }, ARTIFACT_SAVE_DEBOUNCE)
   }
 
   return {
     open: false,
     source: undefined,
     loading: false,
+    ready: false,
+    dirty: false,
     saving: false,
     error: '',
+    conflict: false,
+    conflictVersion: undefined,
     version: undefined,
     versionId: undefined,
     scope: '',
@@ -219,14 +283,20 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
         set({ open: true })
         return
       }
+      // 本地 demo 也是一份文档：换来源时作废在途的 artifact get/save。
+      beginDoc()
       const saved = parseSavedScene(readStorage(whiteboardStorageKey(scope)))
       const scene = saved?.scene ?? seedWhiteboard()
       set({
         open: true,
         source: undefined,
         loading: false,
+        ready: true,
+        dirty: false,
         saving: false,
         error: '',
+        conflict: false,
+        conflictVersion: undefined,
         version: undefined,
         versionId: undefined,
         scope,
@@ -247,15 +317,28 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
     },
 
     openArtifact: async (req) => {
-      // 白板页面先打开（骨架），再异步拉场景；失败也留在页面上显示错误，不闪回标签。
+      // 白板页面先打开（空骨架），再异步拉场景；失败也留在页面上显示错误，不闪回标签。
+      //
+      // 关键（P0-1）：await 前必须把 scene 换成**空骨架**，不能沿用上一块白板。
+      // 否则打开 B 的这段时间里画布上还是 A 的内容，用户一拖一改就把 A 写进了 B。
+      const seq = beginDoc()
       useAppStore.getState().setRightMaximized(true)
       set({
         open: true,
         scope: req.workspace,
         source: { ...req },
+        scene: emptyWhiteboardScene(),
+        viewport: { ...DEFAULT_VIEWPORT },
+        needFit: true,
         loading: true,
+        ready: false,
+        dirty: false,
         saving: false,
         error: '',
+        conflict: false,
+        conflictVersion: undefined,
+        version: undefined,
+        versionId: undefined,
         selection: [],
         past: [],
         future: [],
@@ -269,20 +352,26 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
         const r = await getTransport().artifactWhiteboardGet({
           workspace: req.workspace, id: req.artifactId, version: req.version,
         })
+        // 用户在 await 期间又打开了别的白板：这次回包属于上一份文档，整包丢弃。
+        if (seq !== docSeq) return
         if (!r.ok || !r.scene) {
-          set({ loading: false, error: i18nT('wb.loadFail').replace('{err}', r.error ?? '') })
+          set({ loading: false, ready: false, error: i18nT('wb.loadFail').replace('{err}', r.error ?? '') })
           return
         }
         const scene = parseSceneValue(r.scene)
         if (!scene) {
-          set({ loading: false, error: i18nT('wb.badScene') })
+          set({ loading: false, ready: false, error: i18nT('wb.badScene') })
           return
         }
+        // 只有真正落地才发令牌：保存定时器/回执都认它，loading 中的空板永远没有身份。
+        docToken = `${req.artifactId}@${seq}`
         set({
           scene,
           viewport: scene.viewport ? { ...scene.viewport } : { ...DEFAULT_VIEWPORT },
           needFit: !scene.viewport,
           loading: false,
+          ready: true,
+          dirty: false,
           error: '',
           version: r.version ?? req.version,
           versionId: r.versionId,
@@ -294,44 +383,71 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
           },
         })
       } catch (e) {
-        set({ loading: false, error: e instanceof Error ? e.message : String(e) })
+        if (seq !== docSeq) return
+        set({ loading: false, ready: false, error: e instanceof Error ? e.message : String(e) })
       }
     },
 
-    reloadArtifact: async () => {
+    reloadArtifact: async (opts) => {
       const s = get()
       const src = s.source
       if (!src) return
+      const seq = docSeq
+      const prevScene = s.scene
+      const prevSelection = s.selection
       // 冲突/Agent 发布后要读**最新版**，不能再用旧 s.version 把旧内容读回来。
       const r = await getTransport().artifactWhiteboardGet({
         workspace: src.workspace, id: src.artifactId,
       })
+      if (seq !== docSeq || get().source?.artifactId !== src.artifactId) return
       if (!r.ok || !r.scene) {
-        set({ error: i18nT('wb.loadFail').replace('{err}', r.error ?? '') })
+        set({ loading: false, error: i18nT('wb.loadFail').replace('{err}', r.error ?? '') })
         return
       }
       const scene = parseSceneValue(r.scene)
       if (!scene) {
-        set({ error: i18nT('wb.badScene') })
+        set({ loading: false, error: i18nT('wb.badScene') })
         return
       }
+      // 内容一致（自己的保存回声 / Agent 重写了同样内容）：**不清历史**，只对齐版本号。
+      // 只有内容真的变了才丢弃 past/future —— 那两步撤销的是另一份文档。
+      const same = sceneContentKey(prevScene) === sceneContentKey(scene)
+      const discard = opts?.discard === true || !same
       set({
-        scene,
-        selection: pruneSelection(scene, s.selection),
-        past: [],
-        future: [],
+        scene: same ? prevScene : scene,
+        selection: same ? prevSelection : pruneSelection(scene, prevSelection),
+        ...(discard ? { past: [], future: [] } : {}),
+        ready: true,
+        loading: false,
+        dirty: false,
+        saving: false,
+        conflict: false,
+        conflictVersion: undefined,
         version: r.version ?? s.version,
-        versionId: r.versionId,
+        versionId: r.versionId ?? s.versionId,
         error: '',
         needFit: false,
       })
     },
 
+    resolveConflict: async () => {
+      // 显式动作：用户在冲突状态条上点「加载最新版（丢弃我的修改）」才走到这里。
+      // 保存失败时 reloadArtifact 会留下 error 且 conflict 仍为 true，可以重试。
+      await get().reloadArtifact({ discard: true })
+    },
+
     saveArtifactNow: async () => {
       const s = get()
       const src = s.source
-      if (!src) return
+      // 前置闸（P0-1）：没有来源 / 还没落地 / 有错误 / 冲突未解决 —— 一律不发保存。
+      // 尤其是 get 失败（ready=false）：此时 baseVersion 为空，CAS 挡不住，写出去就是
+      // 用空骨架覆盖别人刚发布的白板。
+      if (!src || s.loading || !s.ready || s.error || s.conflict) return
       if (s.saving) { artifactQueued = true; return }
+      const seq = docSeq
+      const token = docToken
+      const sceneAtSave = s.scene
+      const viewportAtSave = s.viewport
       set({ saving: true, error: '' })
       try {
         const r = await getTransport().artifactWhiteboardSave({
@@ -339,33 +455,72 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
           id: src.artifactId,
           ...(s.version ? { baseVersion: s.version } : {}),
           // viewport 跟着场景走：下次打开回到用户离开的位置。
-          scene: { ...s.scene, viewport: s.viewport } as unknown as Record<string, unknown>,
+          scene: { ...sceneAtSave, viewport: viewportAtSave } as unknown as Record<string, unknown>,
         })
+        // 回包到达时文档已经换了（open B / close）：不许把 A 的版本号写到 B 上。
+        if (seq !== docSeq || docToken !== token || get().source?.artifactId !== src.artifactId) return
         if (!r.ok) {
+          if (r.code === 'VERSION_CONFLICT') {
+            // 不自动 reload（P1-2）：那会静默抹掉本地编辑。保留场景 + 冲突状态，
+            // 由用户在状态条上显式选择"加载最新版（丢弃我的修改）"。
+            artifactQueued = false
+            set({
+              saving: false,
+              conflict: true,
+              conflictVersion: r.currentVersion,
+              error: i18nT(r.currentVersion ? 'wb.conflict' : 'wb.conflictUnknown')
+                .replace('{version}', String(r.currentVersion ?? '')),
+            })
+            return
+          }
           set({ saving: false, error: i18nT('wb.saveFail').replace('{err}', r.error ?? '') })
-          // 版本被别人推进了：不覆盖，重载最新版（Agent 可能刚发布过）。
-          if (r.code === 'VERSION_CONFLICT') await get().reloadArtifact()
           if (artifactQueued) { artifactQueued = false; void get().saveArtifactNow() }
           return
         }
+        const cur = get()
+        // 保存回执里的 version 是唯一真值：内容没变时 PublishCollected 是幂等的
+        // （不建新版本、回同一个 version），所以不能假设 base+1，也不能让版本倒退。
+        const nextVersion = Math.max(r.version ?? 0, src.version, cur.version ?? 0) || undefined
         set({
           saving: false,
           error: '',
+          conflict: false,
+          conflictVersion: undefined,
+          // 保存期间又改了：保留 dirty，下一轮定时器会再发一版。
+          dirty: cur.scene === sceneAtSave && cur.viewport === viewportAtSave ? false : cur.dirty,
           lastSavedAt: Date.now(),
-          ...(r.version ? { version: r.version } : {}),
+          ...(nextVersion ? { version: nextVersion } : {}),
           ...(r.versionId ? { versionId: r.versionId } : {}),
         })
         if (artifactQueued) { artifactQueued = false; void get().saveArtifactNow() }
       } catch (e) {
+        if (seq !== docSeq || docToken !== token) return
         set({ saving: false, error: e instanceof Error ? e.message : String(e) })
         if (artifactQueued) { artifactQueued = false; void get().saveArtifactNow() }
       }
     },
 
     closeWhiteboard: () => {
-      get().saveNow()
-      void get().saveArtifactNow()
-      set({ open: false, editing: null, askOpen: false, agentBusy: false })
+      const s = get()
+      if (s.source) {
+        // artifact 版：只有真加载成功、有改动、且没有未解决错误才保存。
+        // get 失败时 ready=false，这里必须什么都不做 —— 这正是 P0-1 的"空板写进新产物"。
+        if (s.ready && s.dirty && !s.error && !s.loading) void get().saveArtifactNow()
+      } else {
+        // 本地 demo 没有版本库，关闭即落 localStorage（P2-1：artifact 模式不写）。
+        get().saveNow()
+      }
+      // 关页即作废：在途 get/save 回包与定时器都不许再改 store。
+      beginDoc()
+      set({
+        open: false,
+        saving: false,
+        editing: null,
+        askOpen: false,
+        agentBusy: false,
+        agentNote: '',
+        conflict: false,
+      })
     },
 
     setTool: (tool) => set({ tool, editing: null }),
@@ -425,6 +580,7 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
           future: [],
           selection: pruneSelection(res.scene, s.selection),
           agentNote: '',
+          dirty: true,
         })
         scheduleSave(true)
       }
@@ -463,7 +619,7 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
       if (!base) return
       const cur = get().scene
       if (cur === base) return // 只是点了一下，没动：不产生历史
-      set({ past: [...get().past, base].slice(-HISTORY_MAX), future: [] })
+      set({ past: [...get().past, base].slice(-HISTORY_MAX), future: [], dirty: true })
       scheduleSave(true)
     },
 
@@ -476,8 +632,8 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
       const ids = new Set(s.selection)
       const elements = s.scene.elements.map((el) => (ids.has(el.id) ? { ...el, x: el.x + dx, y: el.y + dy } : el))
       const scene = { ...s.scene, elements }
-      if (merge) set({ scene })
-      else set({ scene, past: [...s.past, s.scene].slice(-HISTORY_MAX), future: [] })
+      if (merge) set({ scene, dirty: true })
+      else set({ scene, past: [...s.past, s.scene].slice(-HISTORY_MAX), future: [], dirty: true })
       scheduleSave(true)
     },
 
@@ -512,6 +668,7 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
         past: [...s.past, s.scene].slice(-HISTORY_MAX),
         future: [],
         selection: copies.map((c) => c.id),
+        dirty: true,
       })
       scheduleSave(true)
     },
@@ -533,6 +690,7 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
         future: [],
         selection: [el.id],
         tool: 'select',
+        dirty: true,
       })
       scheduleSave(true)
       return el.id
@@ -576,6 +734,7 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
         future: [s.scene, ...s.future].slice(0, HISTORY_MAX),
         selection: pruneSelection(prev, s.selection),
         editing: null,
+        dirty: true,
       })
       scheduleSave(true)
     },
@@ -590,12 +749,28 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
         future: s.future.slice(1),
         selection: pruneSelection(next, s.selection),
         editing: null,
+        dirty: true,
       })
       scheduleSave(true)
     },
 
     setAskOpen: (open) => set({ askOpen: open, agentNote: open ? get().agentNote : '' }),
-    setAgentBusy: (busy) => set({ agentBusy: busy }),
+    setAgentBusy: (busy) => {
+      if (agentBusyTimer) { clearTimeout(agentBusyTimer); agentBusyTimer = undefined }
+      set({ agentBusy: busy })
+      if (!busy) return
+      // 硬兜底（P1-5）：Ask 的监听靠会话事件收尾，纯工具轮/会话切换可能永远等不到
+      // 收尾信号。到点强制解除 busy，并说清"没有可应用的修改/没有发布"。
+      agentBusyTimer = setTimeout(() => {
+        agentBusyTimer = undefined
+        const cur = get()
+        if (!cur.agentBusy) return
+        set({
+          agentBusy: false,
+          agentNote: i18nT(cur.source ? 'wb.ask.noPublish' : 'wb.ask.noOps'),
+        })
+      }, AGENT_BUSY_TIMEOUT)
+    },
     setAgentNote: (note) => set({ agentNote: note }),
 
     saveNow: () => {
@@ -604,6 +779,9 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
         clearTimeout(saveTimer)
         saveTimer = undefined
       }
+      // P2-1：artifact 版的唯一真源是版本库里的 whiteboard.json。再往 localStorage 写
+      // 一份只会在"换工作区/重开"时读到过期副本，也会在冲突时掩盖服务端版本。
+      if (s.source) return
       if (!s.scope && !s.open) return
       writeStorage(whiteboardStorageKey(s.scope), serializeScene(s.scene, s.viewport))
       set({ lastSavedAt: Date.now() })
@@ -614,7 +792,12 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
 /** 画布尺寸变化时调用（Canvas 的 ResizeObserver）：顺带补上首次自动适配。 */
 export function syncWhiteboardSize(size: { w: number; h: number }): void {
   const st = useWhiteboardStore.getState()
-  if (st.size.w === size.w && st.size.h === size.h) return
+  if (st.size.w === size.w && st.size.h === size.h) {
+    // P2-5：尺寸没变但还没适配过（例如先量到 0×0 再量到真尺寸，或 fit 被推迟）——
+    // 不能因为"尺寸相等"就永远不 fit，否则首屏停在默认视口。
+    if (st.needFit && size.w > 40 && size.h > 40) st.fitToView()
+    return
+  }
   st.setSize(size)
   if (st.needFit && size.w > 40 && size.h > 40) useWhiteboardStore.getState().fitToView()
 }
@@ -630,11 +813,15 @@ setWhiteboardOpenHandler((req) => {
   void useWhiteboardStore.getState().openArtifact(req)
 })
 
-// Agent 发布新版本（write_file + artifact_publish）后，只有同一个 artifact 且版本推进才重载；
-// 自己保存触发的 published 事件通常 version == 本地 version，不会打断选区。
+// Agent 发布新版本（write_file + artifact_publish）后，只有同一个 artifact 且版本推进才重载。
+//
+// P1-1：**自己保存也会发 artifact_published**，而且通常比 save 回执先到。saving 期间
+// 一律不重载 —— 否则每存一次都先 reload 一次（清空 past/future，撤销历史当场消失），
+// 再被回执把版本号对齐。保存的结果由回执负责。
 setWhiteboardPublishedHandler((artifactId, version) => {
   const st = useWhiteboardStore.getState()
   if (!st.source || st.source.artifactId !== artifactId) return
+  if (st.saving) return
   if (version <= (st.version ?? 0)) return
   // Agent 发布完成 = Ask 的闭环完成：重载场景后清 busy，输入条上的「正在修改」才会消失。
   void st.reloadArtifact().then(() => {

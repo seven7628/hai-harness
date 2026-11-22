@@ -410,3 +410,32 @@ func TestWhiteboardSaveRollsBackWhenPublishFails(t *testing.T) {
 		t.Fatalf("发布失败不许产生新版本：latest = %d", cur.Latest)
 	}
 }
+
+// 预览首跳必须把 type=whiteboard 带回来：桌面端 openArtifactTab 靠它分流到
+// DOM 白板页（而不是建一个 WebContentsView 去渲染 JSON）。这条断言是前后端
+// 唯一的分流契约，别只测 get/save 就以为链路通了。
+func TestWhiteboardPreviewReportsType(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a, v := wbFixture(t, m)
+
+	resp := artifactCall(t, m, buf, "artifact_cmd_preview", map[string]any{
+		"workspace": ws, "id": string(a.ID), "version": 1,
+	})
+	got := artifactRespData(t, resp)
+	if u, _ := got["url"].(string); !strings.HasPrefix(u, "http://127.0.0.1:") {
+		t.Fatalf("url = %q，应为本地预览地址", u)
+	}
+	if n, _ := got["version"].(float64); int(n) != v.Version {
+		t.Fatalf("version = %v, want %d", got["version"], v.Version)
+	}
+	design, ok := got["design"].(map[string]any)
+	if !ok {
+		t.Fatalf("design 不是对象: %T", got["design"])
+	}
+	if design["type"] != artifacts.TypeWhiteboard {
+		t.Fatalf("design.type = %v, want %s（否则前端会走 WebContentsView）", design["type"], artifacts.TypeWhiteboard)
+	}
+	if design["mode"] != "none" {
+		t.Fatalf("design.mode = %v，白板不该进 HTML 设计模式", design["mode"])
+	}
+}

@@ -385,7 +385,7 @@ func (s *artifactTools) publishBase() tools.BaseTool {
 			"The published file set is, for Phase 1, every regular file in the entry's own directory (hidden/temp/node_modules noise is skipped; cross-directory dependencies are not followed) — the response reports closure:\"phase1-dir\" so callers can tell. " +
 			"For type=design the closure is the whole artifact root (the directory containing boards/), recursively: boards/, boards/assets/ and design.json must land in the same version; the response reports closure:\"design-recursive\". " +
 			"Design versions are stamped (each board element gets a stable data-nid) and the response reports kind:\"stamp\" when new ids were allocated, \"snapshot\" when only existing ids were reused. " +
-			"For type=whiteboard the entry must be a whiteboard.json scene (JSON: {schema:1, elements:[...], arrows:[...]}); it is a structured board, NOT an HTML page — it has no HTML preview, and the desktop app reads/saves it through artifact_cmd_whiteboard_get/save. " +
+			"For type=whiteboard the entry must be named whiteboard.json and contain a scene JSON: {schema:1, elements:[{id,type,x,y,w,h,...}], arrows?:[...]}. elements is required; title and arrows may be omitted (title defaults to \"\", arrows to []). It is a structured board, NOT an HTML page — it has no HTML preview, and the desktop app reads/saves it through artifact_cmd_whiteboard_get/save. Publishing whiteboard.json with any other type is rejected. " +
 			"Publishing identical content again is a no-op and does NOT create a new version (idempotent, so scripts can call it freely). " +
 			"Returns {ok, artifact_id, version, version_id, files, total_bytes, closure, kind}. Failures return {ok:false, code, message} with code ENTRY_MISSING / ENTRY_OUTSIDE / TOO_LARGE.",
 		Params_: tools.Obj(map[string]any{
@@ -431,12 +431,28 @@ func (t *artifactPublishTool) Call(_ context.Context, _ string, arguments string
 			typ = cur.Type
 		}
 	}
+	// 新产物没带 type：按入口推断（whiteboard.json → whiteboard；其余沿用扩展名）。
+	// 这一步也是白板校验的开关：typ 为空时下面的 Validate 会被跳过。
+	if typ == "" {
+		typ = artifacts.InferType(rel)
+	}
 	files, closure, cerr := t.s.collectClosure(rel, typ)
 	if cerr != nil {
 		if errors.Is(cerr, artifacts.ErrClosureTooLarge) {
 			return fail(codeTooLarge, cerr.Error()), nil
 		}
 		return fail(codePublishFailed, cerr.Error()), nil
+	}
+	// 白板闸门看**入口文件名**，不只 type（P2-8）：模型传 type=html 但写的是
+	// whiteboard.json 时，版本库里会留下一份没校验过的"HTML 白板"——前端按 type 分流，
+	// 打开只会得到一块空板。反过来 type=whiteboard 的入口不是 whiteboard.json 也不行：
+	// artifact_cmd_whiteboard_get/save 按文件名找场景，发布出去就是个打不开的产物。
+	if artifacts.IsWhiteboardEntry(rel) {
+		if typ != artifacts.TypeWhiteboard {
+			return fail(codeInvalidArg, "entry "+rel+" is a whiteboard scene and must be published with type="+artifacts.TypeWhiteboard+" (got "+typ+")"), nil
+		}
+	} else if typ == artifacts.TypeWhiteboard {
+		return fail(codeInvalidArg, "type="+artifacts.TypeWhiteboard+" requires the entry to be named "+artifacts.WhiteboardFile), nil
 	}
 	// 白板场景必须 fail closed：模型可以直接 write_file 出一份 elements:null 的 JSON，
 	// 若放它进版本库，桌面端打开只会得到一块空板。校验与 artifact_cmd_whiteboard_save

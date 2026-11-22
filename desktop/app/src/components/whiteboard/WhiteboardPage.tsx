@@ -97,6 +97,7 @@ export default function WhiteboardPage() {
   const canRedo = useWhiteboardStore((s) => s.future.length > 0)
   const loading = useWhiteboardStore((s) => s.loading)
   const error = useWhiteboardStore((s) => s.error)
+  const conflict = useWhiteboardStore((s) => s.conflict)
 
   const [renaming, setRenaming] = useState(false)
   const [draft, setDraft] = useState('')
@@ -227,7 +228,21 @@ export default function WhiteboardPage() {
       <div className="wb-stage">
         <WhiteboardCanvas />
         {loading && <div className="wb-status" role="status">{t('wb.loading')}</div>}
-        {error && <div className="wb-status is-error" role="alert">{error}</div>}
+        {conflict ? (
+          // P1-2：冲突不自动重载（那会静默丢编辑）。给一个显式出口，点之前本地修改一直在。
+          <div className="wb-status is-error" role="alert">
+            <span>{error || t('wb.conflictUnknown')}</span>
+            <button
+              type="button"
+              className="wb-status-act"
+              onClick={() => void useWhiteboardStore.getState().resolveConflict()}
+            >
+              {t('wb.conflictReload')}
+            </button>
+          </div>
+        ) : error ? (
+          <div className="wb-status is-error" role="alert">{error}</div>
+        ) : null}
         <WhiteboardToolbar />
         <ZoomControl />
         <WhiteboardAsk />

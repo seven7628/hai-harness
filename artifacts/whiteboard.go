@@ -121,6 +121,15 @@ func ValidateWhiteboardScene(raw []byte) error {
 	if err := validateWhiteboardSchema(doc["schema"]); err != nil {
 		return err
 	}
+	// title / subtitle 可缺省（前端补 ""），但给了必须是字符串。前端 isWhiteboardScene
+	// 只接受 string：这里放过数字/null 就又变成"Go 放行、前端打不开"（P1-3）。
+	for _, field := range []string{"title", "subtitle"} {
+		if raw, ok := doc[field]; ok {
+			if err := validateWhiteboardString(field, raw); err != nil {
+				return err
+			}
+		}
+	}
 
 	rawEls, ok := doc["elements"]
 	if !ok {
@@ -154,6 +163,19 @@ func ValidateWhiteboardScene(raw []byte) error {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// validateWhiteboardString 校验一个可省略的字符串字段（null 也不算字符串）。
+func validateWhiteboardString(field string, raw json.RawMessage) error {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return fmt.Errorf("%w: scene.%s 解析失败: %v", ErrWhiteboardInvalid, field, err)
+	}
+	if _, ok := v.(string); !ok {
+		return fmt.Errorf("%w: scene.%s 必须是字符串（可省略，但不能是 %s）",
+			ErrWhiteboardInvalid, field, jsonKindName(v))
 	}
 	return nil
 }

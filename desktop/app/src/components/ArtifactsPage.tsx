@@ -241,6 +241,8 @@ export default function ArtifactsPage() {
   }
 
   const refreshCover = async (item: ArtifactListItem) => {
+    // 白板入口是 whiteboard.json：离屏窗口截出来是 JSON 文本，不是白板缩略图（P2-6）。
+    if (item.type === 'whiteboard') return
     setMenuId(null)
     setCoverBusyId(item.id)
     const r = await regenerateArtifactCover(item.id)
@@ -445,7 +447,9 @@ export default function ArtifactsPage() {
           <div className="ap-grid" role="list">
             {items.map((item) => {
               const cover = item.coverHash ? covers.get(`${item.id}@${item.coverHash}`) : undefined
-              const stale = item.coverVersion < item.latest
+              // 白板没有"封面过期"这回事：它的封面是场景缩略图（Slice 2 才做），
+              // 按 HTML 截图只会得到一张 JSON 文本，角标永远消不掉（P2-6）。
+              const stale = item.type !== 'whiteboard' && item.coverVersion < item.latest
               const highlighted = artifacts.highlightId === item.id
               return (
                 <article
@@ -563,13 +567,15 @@ export default function ArtifactsPage() {
                       >
                         <PencilIcon size={12} /> {t('artifacts.page.rename')}
                       </button>
-                      <button
-                        role="menuitem"
-                        disabled={artifacts.readonly || coverBusyId === item.id}
-                        onClick={() => void refreshCover(item)}
-                      >
-                        <ImageIcon size={12} /> {t('artifacts.page.regenerateCover')}
-                      </button>
+                      {item.type !== 'whiteboard' && (
+                        <button
+                          role="menuitem"
+                          disabled={artifacts.readonly || coverBusyId === item.id}
+                          onClick={() => void refreshCover(item)}
+                        >
+                          <ImageIcon size={12} /> {t('artifacts.page.regenerateCover')}
+                        </button>
+                      )}
                       {/* 导出（§16）：三种格式分开列，不做一个"导出…"再弹二级选择 ——
                           少一次点击，且用户要的通常就是"给我一个能直接发出去的 html"。
                           只读态下禁用：导出会写 <ws>/.artifacts/exports/（按 §6.6 属写类）。 */}
