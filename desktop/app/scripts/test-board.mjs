@@ -1,0 +1,221 @@
+#!/usr/bin/env node
+// Board 文档的渲染侧模型验收（Design Workbench Phase 1，计划 §3.7）：纯函数 lib/board.ts。
+//
+// 为什么单独钉这几组：
+//   ① emptyBoard / isArtifactNode 是 store 与渲染层共用的最小判据 —— 判别键一旦退化成
+//      "有没有 artifact 字段"，手写文档或旧数据就会把卡片当成 Artifact 去开标签；
+//   ② 旧 whiteboard.json 必须能无损读成 BoardDoc：Phase 1 的兼容入口靠它，丢字段的
+//      症状是"换到 Board 之后副标题/字号/色调全没了"，而且只在视觉上，测试不钉就没人发现；
+//   ③ 反向转换要能喂回现有 Canvas：kind → type、ArtifactNode 不进 elements、箭头补回
+//      type='arrow'（旧渲染器以它为判别键）；
+//   ④ 往返（whiteboard → board → whiteboard）必须逐字段相等 —— 包括键序无关的比较，
+//      因为 bridge 重编码 JSON 时键序会变，但内容不能变。
+//
+// 用法：cd desktop/app && npm run test:board
+// 退出码：全通过 0；任一断言失败非 0。
+import { build } from 'esbuild'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+
+const __dirname = fileURLToPath(new URL('.', import.meta.url))
+const require = createRequire(import.meta.url)
+
+let pass = 0
+const ok = (m) => { pass++; console.log(`  ✅ ${m}`) }
+const assert = (cond, m) => { if (!cond) throw new Error(`断言失败: ${m}`); ok(m) }
+
+// esbuild 打包真实模块 → CJS → require（与其它 test:*.mjs 同一套习惯）。
+// 一次 build 两个入口：board.ts 只 type-import whiteboard.ts，运行时不会带上它，
+// 但测试需要 seedWhiteboard() 当输入，所以单独打一份。
+const dir = mkdtempSync(join(tmpdir(), 'board-'))
+await build({
+  entryPoints: [join(__dirname, '../src/lib/board.ts'), join(__dirname, '../src/lib/whiteboard.ts')],
+  bundle: true,
+  format: 'cjs',
+  platform: 'node',
+  outdir: dir,
+  // 入口是 .ts，默认产物是 .js；显式改成 .cjs，避免被外层 package.json 的 type=module 影响。
+  outExtension: { '.js': '.cjs' },
+  logLevel: 'silent',
+})
+const bd = require(join(dir, 'board.cjs'))
+const wb = require(join(dir, 'whiteboard.cjs'))
+
+/** 键序无关的规范化：往返比较不能因为 bridge 重排键就判成"内容变了"。 */
+function canon(v) {
+  if (Array.isArray(v)) return v.map(canon)
+  if (v && typeof v === 'object') {
+    const out = {}
+    for (const k of Object.keys(v).sort()) out[k] = canon(v[k])
+    return out
+  }
+  return v
+}
+const canonStr = (v) => JSON.stringify(canon(v))
+
+/** 覆盖四种元素 + 全部可选字段的手写场景：seed 不会用到每个字段，往返要单独钉。 */
+function richScene() {
+  return {
+    schema: 1,
+    title: '富场景',
+    subtitle: '每个可选字段都出现',
+    viewport: { x: 12.5, y: -8, k: 0.75 },
+    elements: [
+      { id: 'c1', type: 'card', x: 10, y: 20, w: 196, h: 104, title: '卡片', body: '正文', tone: 'blue', radius: 12, locked: true },
+      { id: 't1', type: 'text', x: 0, y: 0, w: 300, h: 40, text: '标题', size: 28, weight: 600, align: 'center', tone: 'green' },
+      { id: 'n1', type: 'note', x: 5, y: 6, w: 180, h: 120, text: '便签', author: 'me', tone: 'orange' },
+      { id: 's1', type: 'shape', x: 7, y: 8, w: 120, h: 120, shape: 'ellipse', label: '圆', fill: 'violet', stroke: true, tone: 'red' },
+    ],
+    arrows: [
+      { id: 'a1', type: 'arrow', from: 'c1', to: 't1', label: '说明', dashed: true },
+      { id: 'a2', type: 'arrow', from: 't1', to: 'n1' },
+    ],
+  }
+}
+
+// ===== 1. emptyBoard：新建 Board 的起点 =====
+function emptyCases() {
+  const b = bd.emptyBoard()
+  assert(b.schema === 1 && bd.BOARD_SCHEMA === 1, 'emptyBoard 是 schema 1（与 Go 的 boardSchema 同数）')
+  assert(b.title === '', '空板标题是空串（不是 undefined：渲染层直接读它）')
+  assert(Array.isArray(b.nodes) && b.nodes.length === 0, '空板 nodes 是空数组')
+  assert(Array.isArray(b.edges) && b.edges.length === 0, '空板 edges 是空数组')
+  assert(b.viewport === undefined, '空板不带 viewport（首次打开由前端 fit）')
+
+  // 每次全新对象：store 会就地改，共享引用会让两块板串内容
+  const a = bd.emptyBoard()
+  a.nodes.push({ id: 'x', kind: 'card', frame: { x: 0, y: 0, w: 1, h: 1 } })
+  a.title = '改了'
+  assert(bd.emptyBoard().nodes.length === 0 && bd.emptyBoard().title === '', 'emptyBoard 每次返回全新对象（不能共享引用）')
+}
+
+// ===== 2. isArtifactNode：只认 kind =====
+function isArtifactCases() {
+  const artifact = { id: 'n-art', kind: 'artifact', frame: { x: 0, y: 0, w: 480, h: 320 }, artifact: { artifactId: 'art_1', version: 3, entry: 'artifacts/landing/index.html' } }
+  assert(bd.isArtifactNode(artifact) === true, 'kind=artifact 是 ArtifactNode')
+
+  for (const kind of ['card', 'text', 'note', 'shape']) {
+    const el = { id: `n-${kind}`, kind, frame: { x: 0, y: 0, w: 10, h: 10 } }
+    assert(bd.isArtifactNode(el) === false, `kind=${kind} 不是 ArtifactNode`)
+  }
+
+  // 判别键不能退化成"有没有 artifact 字段"：手写文档 / 将来加的字段都可能带它
+  const weird = { id: 'n1', kind: 'card', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'art_1', version: 1, entry: 'index.html' } }
+  assert(bd.isArtifactNode(weird) === false, '带 artifact 字段但 kind=card 的节点不是 ArtifactNode（判别只认 kind）')
+}
+
+// ===== 3. whiteboard → Board：补 kind、剥箭头 type =====
+function fromWhiteboardCases() {
+  const scene = richScene()
+  const before = JSON.stringify(scene)
+  const board = bd.boardFromWhiteboard(scene)
+
+  assert(board.schema === 1, '转换结果是 schema 1')
+  assert(board.title === '富场景', '标题原样带过来')
+  assert(board.subtitle === '每个可选字段都出现', '副标题带过来（画布头部在渲染，丢了是可见回归）')
+  assert(canonStr(board.viewport) === canonStr({ x: 12.5, y: -8, k: 0.75 }), 'viewport 原样带过来')
+  assert(board.nodes.length === scene.elements.length, `节点数不变：实际 ${board.nodes.length}`)
+  assert(board.edges.length === scene.arrows.length, `连线数不变：实际 ${board.edges.length}`)
+
+  // kind 补齐，且与 type 一致；type 保留（渲染层还在读它）
+  for (const node of board.nodes) {
+    assert(node.kind === node.type, `节点 ${node.id} 的 kind 必须等于 type`)
+    assert(typeof node.type === 'string', `节点 ${node.id} 仍保留 type（Phase 1 渲染层还读它）`)
+    assert(!('artifact' in node), `元素节点 ${node.id} 不带 artifact 引用`)
+  }
+
+  // 箭头剥掉 type='arrow'：Go 侧 BoardEdge 没有这个字段，留着会让校验器按未知字段拒绝
+  assert(board.edges.every((e) => !('type' in e)), '连线不带 type（Go 的 BoardEdge 没有这个字段）')
+  assert(board.edges[0].label === '说明' && board.edges[0].dashed === true, '连线的 label/dashed 不丢')
+  assert(board.edges[1].from === 't1' && board.edges[1].to === 'n1', '连线的 from/to 不丢')
+
+  // 入参不可变：store 里同一份 scene 会被反复转换
+  assert(JSON.stringify(scene) === before, 'boardFromWhiteboard 不得就地修改入参场景')
+  assert(scene.arrows[0].type === 'arrow', '入参箭头仍是 type=arrow（没被剥掉）')
+
+  // 缺省项：没有 subtitle / viewport 时不留空键（键存在性会被上层判断用到）
+  const bare = bd.boardFromWhiteboard({ schema: 1, title: '空', elements: [], arrows: [] })
+  assert(!('subtitle' in bare) && !('viewport' in bare), 'subtitle/viewport 缺省时不产生空键')
+}
+
+// ===== 4. Board → whiteboard：kind → type、ArtifactNode 不进 elements =====
+function toWhiteboardCases() {
+  const board = bd.boardFromWhiteboard(richScene())
+  const scene = bd.boardToWhiteboard(board)
+
+  assert(scene.schema === 1 && scene.title === '富场景', '标题与 schema 带回来')
+  assert(scene.subtitle === '每个可选字段都出现', '副标题带回来')
+  assert(canonStr(scene.viewport) === canonStr({ x: 12.5, y: -8, k: 0.75 }), 'viewport 带回来')
+
+  // kind → type
+  const byId = new Map(scene.elements.map((e) => [e.id, e]))
+  for (const [id, kind] of [['c1', 'card'], ['t1', 'text'], ['n1', 'note'], ['s1', 'shape']]) {
+    assert(byId.get(id)?.type === kind, `${id} 的 type 由 kind 映射而来（${kind}）`)
+  }
+  assert(scene.elements.every((e) => !('kind' in e)), 'elements 里不残留 kind（旧渲染器按 type 判别）')
+  assert(scene.arrows.every((a) => a.type === 'arrow'), '箭头补回 type=arrow')
+
+  // 每个可选字段都还在（逐字段，不看整体相等 —— 失败时要说得清是哪一类丢了）
+  const c1 = byId.get('c1')
+  assert(c1.body === '正文' && c1.tone === 'blue' && c1.radius === 12 && c1.locked === true, 'card 的 body/tone/radius/locked 不丢')
+  assert(c1.x === 10 && c1.y === 20 && c1.w === 196 && c1.h === 104, 'card 的坐标不丢')
+  const t1 = byId.get('t1')
+  assert(t1.text === '标题' && t1.size === 28 && t1.weight === 600 && t1.align === 'center', 'text 的 text/size/weight/align 不丢')
+  const n1 = byId.get('n1')
+  assert(n1.text === '便签' && n1.author === 'me', 'note 的 text/author 不丢')
+  const s1 = byId.get('s1')
+  assert(s1.shape === 'ellipse' && s1.label === '圆' && s1.fill === 'violet' && s1.stroke === true, 'shape 的 shape/label/fill/stroke 不丢')
+
+  // ArtifactNode 不属于 elements：塞进去旧渲染器会按未知 type 丢掉（还可能崩）
+  const mixed = bd.emptyBoard()
+  mixed.title = '混排'
+  mixed.nodes = [
+    { id: 'n-art', kind: 'artifact', frame: { x: 0, y: 0, w: 480, h: 320 }, artifact: { artifactId: 'art_1', version: 2, entry: 'artifacts/landing/index.html', display: 'snapshot' } },
+    { id: 'c1', kind: 'card', frame: { x: 500, y: 0, w: 196, h: 104 }, title: '卡片', type: 'card' },
+  ]
+  mixed.edges = [{ id: 'e1', from: 'n-art', to: 'c1' }]
+  const mixedScene = bd.boardToWhiteboard(mixed)
+  assert(mixedScene.elements.length === 1 && mixedScene.elements[0].id === 'c1', 'ArtifactNode 不进 elements（只留元素节点）')
+  assert(mixedScene.arrows.length === 1 && mixedScene.arrows[0].from === 'n-art', 'ArtifactNode 仍可作为连线端点（连线结构不丢）')
+
+  // kind 是唯一权威：手写文档里留着一个与 kind 不一致的旧 type，以 kind 为准
+  const stale = bd.boardToWhiteboard({ schema: 1, title: '', nodes: [{ id: 'x', kind: 'note', type: 'card', frame: { x: 0, y: 0, w: 10, h: 10 }, text: '便签' }], edges: [] })
+  assert(stale.elements[0].type === 'note', 'kind 覆盖残留的 type（kind → type 映射是权威）')
+}
+
+// ===== 5. 往返：内容必须逐字段相等（键序无关）=====
+function roundTripCases() {
+  const cases = [
+    ['富场景', richScene()],
+    ['seed 场景', wb.seedWhiteboard()],
+    ['空场景', { schema: 1, title: '', elements: [], arrows: [] }],
+    ['只有元素没有箭头', { schema: 1, title: '单卡', elements: [{ id: 'c1', type: 'card', x: 0, y: 0, w: 10, h: 10, title: '卡' }], arrows: [] }],
+  ]
+  for (const [name, scene] of cases) {
+    const back = bd.boardToWhiteboard(bd.boardFromWhiteboard(scene))
+    assert(canonStr(back) === canonStr(scene), `${name}：whiteboard → board → whiteboard 内容完全相等`)
+  }
+
+  // 二次往返稳定：转换函数不能每转一次多/少一个字段
+  const once = bd.boardFromWhiteboard(richScene())
+  const twice = bd.boardFromWhiteboard(bd.boardToWhiteboard(once))
+  assert(canonStr(twice) === canonStr(once), 'board → whiteboard → board 也相等（转换是幂等的）')
+}
+
+async function main() {
+  console.log('Board 渲染侧模型（Phase 1）')
+  emptyCases()
+  isArtifactCases()
+  fromWhiteboardCases()
+  toWhiteboardCases()
+  roundTripCases()
+  console.log(`\n全部通过（${pass} 项）`)
+}
+
+main().catch((e) => {
+  console.error(`\n❌ ${e.message}`)
+  process.exitCode = 1
+})

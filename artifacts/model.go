@@ -122,8 +122,9 @@ const (
 // type 枚举（§6.8）。存常量而不是散落的字符串字面量：UI 的能力矩阵、导出的矩阵、
 // 编辑的可用性都以这个枚举为唯一事实源。
 //
-// TypeWhiteboard 是唯一**入口文件名即类型**的成员（`whiteboard.json`，见
-// whiteboard.go）：它的入口不是页面，预览宿主不该按 HTML 去渲染它。
+// TypeWhiteboard / TypeBoard 是**入口文件名即类型**的成员（`whiteboard.json` /
+// `board.json`，见 whiteboard.go / board.go）：它们的入口不是页面，预览宿主不该按
+// HTML 去渲染它们。
 const (
 	TypeHTML       = "html"
 	TypeMarkdown   = "markdown"
@@ -133,6 +134,10 @@ const (
 	TypeDesign     = "design"
 	TypeReact      = "react"
 	TypeWhiteboard = "whiteboard"
+	// TypeBoard 是 Design Workbench 的画布文档（board.json）：它不是页面，也不是
+	// "白板 scene 的别名"，而是 nodes+edges+viewport 的版本化文档。TypeWhiteboard
+	// 保留为 Slice 1 兼容类型（现有白板 UI 仍只认它，Phase 2 之后逐步只读）。
+	TypeBoard = "board"
 )
 
 // declared_by 取值（§5.2）：谁把这个文件认定为产物入口。
@@ -165,7 +170,7 @@ var ErrInvalidPath = errors.New("invalid artifact path")
 // ValidType type 是否在 §6.8 的枚举内。
 func ValidType(t string) bool {
 	switch t {
-	case TypeHTML, TypeMarkdown, TypeSVG, TypePDF, TypeSlides, TypeDesign, TypeReact, TypeWhiteboard:
+	case TypeHTML, TypeMarkdown, TypeSVG, TypePDF, TypeSlides, TypeDesign, TypeReact, TypeWhiteboard, TypeBoard:
 		return true
 	}
 	return false
@@ -176,10 +181,17 @@ func ValidType(t string) bool {
 // 大小写不敏感：模型产出的 `Index.HTML` 与 `.html` 是同一个东西，不该因此被判成
 // 未知类型再回退到 html——那会让 `.MD` 被当成 html 预览（渲染出原始 Markdown 文本）。
 //
-// whiteboard 是**按文件名**而不是扩展名认的：`.json` 的默认仍是 html（既有行为，
-// 发布一份 data.json 不会被突然标成白板），只有 basename == whiteboard.json 才是
-// 白板场景。这条规则与 IsWhiteboardEntry 是同一份判定。
+// board 与 whiteboard 都是**按文件名**而不是扩展名认的：`.json` 的默认仍是 html
+// （既有行为，发布一份 data.json 不会被突然标成画布文档），只有 basename ==
+// board.json / whiteboard.json 才是画布文档。这两条规则与 IsBoardEntry /
+// IsWhiteboardEntry 是同一份判定。
+//
+// 顺序（board 先于 whiteboard）只影响可读性：两个文件名互斥，不会同时命中；把新类型
+// 放在判断链前面，新增画布类型时不必回头重排这里的条件。
 func InferType(entry string) string {
+	if IsBoardEntry(entry) {
+		return TypeBoard
+	}
 	if IsWhiteboardEntry(entry) {
 		return TypeWhiteboard
 	}
