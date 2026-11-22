@@ -174,6 +174,184 @@
   opacity: 0.75;
 }
 
+/* —— 节点生命周期（P1-6）——
+ *
+ * 三件事只在卡片上做：角标（说清是什么状态）、动作（说清怎么修）、忙碌态（说清在跑）。
+ * 颜色仍然只取 ink/paper 令牌 + 强调色；"坏"用一层低饱和红边（与 history 的危险按钮同一
+ * 色相），不引入新的褐色系，也不在画布上加任何外部聚光/遮罩 —— 画布本身是黑曜石底，
+ * 遮罩只会让其它节点看起来"被禁用"。
+ */
+
+.board-node.has-health {
+  border-color: color-mix(in srgb, #ff9a86 34%, transparent);
+}
+
+.board-node.is-pruned {
+  border-color: color-mix(in srgb, #ff9a86 46%, transparent);
+}
+
+/* 封面上的角标：贴在左上角，不挡住封面主体，也不吃 pointer（拖动/双击照旧）。 */
+.board-node-badges {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: calc(100% - 12px);
+  pointer-events: none;
+}
+
+.board-node-badge {
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, #ff9a86 42%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, #1a1412 82%, transparent);
+  color: #ffc2b6;
+  font-size: 9.5px;
+  font-weight: 560;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.board-node-badge.is-stale {
+  border-color: color-mix(in srgb, var(--accent) 46%, transparent);
+  color: color-mix(in srgb, var(--accent) 82%, #fff);
+}
+
+/* 动作条：只在有状态时出现，所以不会让"正常的卡片"多一行。 */
+.board-node-acts {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 5px 7px;
+  border-top: 1px solid color-mix(in srgb, var(--ink-line) 80%, transparent);
+  background: var(--paper-3);
+}
+
+.board-node-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+  border-radius: 7px;
+  background: var(--paper-2);
+  color: var(--ink-2);
+  font-size: 10.5px;
+  font-weight: 520;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.board-node-act:hover:not(:disabled) { border-color: var(--accent-border); color: var(--ink); }
+.board-node-act:focus-visible { outline: 1px solid var(--accent-border); outline-offset: 1px; }
+.board-node-act:disabled { cursor: default; opacity: 0.45; }
+.board-node-act.is-primary { border-color: var(--accent-border); color: var(--accent); }
+.board-node-act.is-danger { border-color: color-mix(in srgb, #ff9a86 40%, transparent); color: #ffb4a8; }
+
+/* 卡片头里的刷新按钮：与版本徽标同高，图标化以免挤掉标题。 */
+.board-node-refresh {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.board-node-refresh:hover:not(:disabled) { border-color: var(--accent-border); color: var(--accent); }
+.board-node-refresh:focus-visible { outline: 1px solid var(--accent-border); outline-offset: 1px; }
+.board-node-refresh:disabled { cursor: default; opacity: 0.6; }
+
+/* 选择画板的小浮层：向上弹（动作条在卡片底部），宽度跟卡片走。 */
+.board-node-boardpick { position: relative; display: inline-flex; }
+
+.board-node-boardlist {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 0;
+  z-index: 3;
+  min-width: 160px;
+  max-width: 240px;
+  max-height: 168px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 92%, transparent);
+  border-radius: 9px;
+  background: var(--paper-2);
+  box-shadow: 0 10px 24px color-mix(in srgb, #000 42%, transparent);
+}
+
+.board-node-boardrow {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.board-node-boardrow:hover { background: var(--paper-3); color: var(--ink); }
+.board-node-boardrow.on { color: var(--accent); }
+.board-node-boardname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.board-node-boardfile { margin-left: auto; color: var(--ink-3); font: 9.5px/1.4 var(--font-mono); }
+
+/* 刷新中的小转环：不用动画也能看出"在跑"（aria-busy 同时给了读屏）。 */
+.board-node-spin {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid color-mix(in srgb, var(--ink-3) 55%, transparent);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: board-node-spin 0.7s linear infinite;
+}
+
+@keyframes board-node-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .board-node-spin { animation: none; border-top-color: var(--ink-3); }
+}
+
+/* 版本已回收的占位：不是"封面不可用"，是"这一版没了"，语气要更硬一点。 */
+.board-node-shot-empty.is-bad .board-node-shot-note { color: #ffb4a8; opacity: 0.9; }
+
+/* 顶部「刷新全部过期」的计数点。 */
+.board-refresh-all { position: relative; }
+
+.board-refresh-count {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  min-width: 12px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #ff9a86 82%, transparent);
+  color: #24100c;
+  font-size: 8.5px;
+  font-weight: 700;
+  line-height: 12px;
+  text-align: center;
+}
+
 /* —— 空态 —— */
 
 .board-empty {

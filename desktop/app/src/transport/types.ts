@@ -608,6 +608,18 @@ export interface ArtifactGetReply {
   files?: { path: string; size: number }[]
   /** design 版本里的画板（D3-A Slice 1；非 design 为空数组）。 */
   boards?: ArtifactBoard[]
+  /**
+   * 所选版本 manifest 声明的入口（工作区相对）。Board 节点「打开默认入口」用它 ——
+   * `artifact.entry` 是 **Latest** 的入口，拿它去修一个钉在旧版的节点会跳到另一版的内容。
+   * 缺省（老 bridge）= 未知，调用方退回 `artifact.entry`。
+   */
+  entry?: string
+  /**
+   * 所选版本 manifest 的键（工作区相对、排序、bridge 侧有上限）。Board 节点靠它判
+   * 「引用的入口还在不在这一版里」—— 不打开预览就能得到答案。
+   * 缺省（老 bridge）= 未知：**不要**把它当"空清单"，那会把所有节点误报成入口已失效。
+   */
+  entries?: string[]
   /** 所选版本的设计系统摘要（D3-A Slice 3；非 design/无文件为 null）。 */
   design_system?: ArtifactDesignSystemRef | null
   verify?: ArtifactVerify

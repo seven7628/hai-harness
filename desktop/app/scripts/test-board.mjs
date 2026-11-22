@@ -278,6 +278,83 @@ function roundTripCases() {
   assert(canonStr(twice) === canonStr(once), 'board → whiteboard → board 也相等（转换是幂等的）')
 }
 
+// —— P1-6：节点生命周期健康（版本回收 / 入口丢失 / 快照过期）——
+//
+// 这一组钉的是"判定表"，不是 UI：角标什么时候出现、什么时候**不**出现，全在这里。
+// 最要紧的一条是 unknown 不误报 —— 把"没查到"渲染成"版本已回收"会让整块板看起来
+// 全坏了，而用户其实只是断了一次 IPC。
+function healthCases() {
+  // ① 版本：pin 看版本清单，follow 看 latest 是否解析出来。
+  const versions = [{ version: 3 }, { version: 2 }]
+  assert(bd.versionHealthOf({ version: 3 }, versions, 3) === 'ok', 'pin 的版本还在清单里 → ok')
+  assert(bd.versionHealthOf({ version: 1 }, versions, 3) === 'pruned', 'pin 的版本不在清单里 → pruned')
+  assert(bd.versionHealthOf({ version: 1 }, undefined, 3) === 'unknown',
+    '版本清单没拿到（查失败）→ unknown，**不能**判成 pruned')
+  assert(bd.versionHealthOf({ version: 1 }, [], 3) === 'pruned',
+    '空清单是"一版都没有"（产物已删），与"不知道"是两件事')
+  assert(bd.versionHealthOf({ version: 0 }, versions, 3) === 'ok', 'follow latest 解析出 latest → ok')
+  assert(bd.versionHealthOf({ version: 0 }, versions, 0) === 'unknown', 'follow latest 但 latest 未知 → unknown')
+  assert(bd.versionHealthOf({ version: -1 }, versions, 3) === 'unknown', '负版本是坏数据 → unknown（不谎报回收）')
+
+  // ② 入口：必须在**这一版**的 manifest 键里。
+  const entries = ['artifacts/land/a.html', 'artifacts/land/app.css']
+  assert(bd.entryHealthOf('artifacts/land/a.html', entries) === 'ok', 'entry 在清单里 → ok')
+  assert(bd.entryHealthOf('artifacts/land/gone.html', entries) === 'missing', 'entry 不在清单里 → missing')
+  assert(bd.entryHealthOf('artifacts/land/a.html', undefined) === 'unknown',
+    '没有清单（老 bridge / 没查到）→ unknown，绝不能按"空清单"判 missing')
+  assert(bd.entryHealthOf('', entries) === 'unknown', '节点没写 entry → unknown（不是"失效"）')
+  assert(bd.entryHealthOf('./artifacts/land/a.html', entries) === 'ok', './ 前缀不该造成误报')
+  assert(bd.entryHealthOf('artifacts\\land\\a.html', entries) === 'ok', '反斜杠路径归一后相等')
+  assert(bd.entryHealthOf('artifacts/land/a.html/', entries) === 'ok', '尾斜杠归一后相等')
+  assert(bd.normEntryPath(' ./a//b/ ') === 'a/b', 'normEntryPath 去 ./、折叠重复斜杠、去尾斜杠')
+
+  // ③ 封面：当前版本有没有图；只有旧版本的图 = 过期。
+  const covers = { 'art_x@2': 'data:old' }
+  assert(bd.coverHealthOf('art_x', 2, covers) === 'fresh', '当前版本有图 → fresh')
+  assert(bd.coverHealthOf('art_x', 3, covers) === 'stale', '当前版本没图、旧版本有 → stale（板子上留着旧画面）')
+  assert(bd.coverHealthOf('art_y', 3, covers) === 'unknown', '这个产物一张图都没有 → unknown（"还没取到"不是"过期"）')
+  assert(bd.coverHealthOf('art_x', 0, covers) === 'unknown', 'effective 未知（0）→ unknown')
+  assert(bd.coverHealthOf('art_x', 3, {}) === 'unknown', '空缓存 → unknown')
+
+  // ④ 角标 / 计数：只有"确定的坏"才出角标。
+  assert(bd.nodeHealthIssues(undefined).length === 0, '没有健康条目 → 没有角标')
+  assert(bd.nodeHealthIssues({ version: 'unknown', entry: 'unknown', cover: 'unknown', checkedAt: 0 }).length === 0,
+    '三个 unknown → 没有角标（不误报）')
+  assert(
+    bd.nodeHealthIssues({ version: 'pruned', entry: 'unknown', cover: 'unknown', checkedAt: 1 }).join(',') === 'pruned',
+    '只有版本问题 → 只出一个角标',
+  )
+  assert(
+    bd.nodeHealthIssues({ version: 'pruned', entry: 'missing', cover: 'stale', checkedAt: 1 }).join(',') === 'pruned,entry,stale',
+    '角标顺序：版本 > 入口 > 封面（严重的在前）',
+  )
+  assert(bd.nodeHealthNeedsRefresh(undefined) === false, '没检查过 → 不需要刷新')
+  assert(bd.nodeHealthNeedsRefresh({ version: 'ok', entry: 'ok', cover: 'stale', checkedAt: 1 }) === true,
+    '快照过期 → 需要刷新')
+  assert(bd.nodeHealthNeedsRefresh({ version: 'ok', entry: 'ok', cover: 'fresh', checkedAt: 1 }) === false,
+    '全绿 → 不需要刷新')
+
+  const nodes = [
+    { id: 'n1', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'art_x', version: 3, entry: 'a' } },
+    { id: 'n2', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'art_y', version: 1, entry: 'b' } },
+    { id: 'c1', kind: 'card', frame: { x: 0, y: 0, w: 10, h: 10 }, title: '卡' },
+  ]
+  const health = {
+    n1: { version: 'pruned', entry: 'unknown', cover: 'unknown', checkedAt: 1 },
+    n2: { version: 'ok', entry: 'ok', cover: 'fresh', checkedAt: 1 },
+    // 上一块板残留的条目：不在当前 nodes 里，不能计入
+    n9: { version: 'pruned', entry: 'missing', cover: 'stale', checkedAt: 1 },
+  }
+  assert(bd.countNodesNeedingRefresh(nodes, health) === 1, '计数只看当前板上的节点（残留条目不算）')
+  assert(bd.countNodesNeedingRefresh(nodes, {}) === 0, '没有健康表 → 0')
+
+  // ⑤ effective 版本：产物列表优先，列表没拉时退回 bridge 回包的 latest。
+  assert(bd.effectiveVersionFor({ version: 3 }, [{ id: 'art_x', latest: 9 }], 'art_x', 5) === 3, 'pin 忽略 latest')
+  assert(bd.effectiveVersionFor({ version: 0 }, [{ id: 'art_x', latest: 9 }], 'art_x', 5) === 9, 'follow 取列表 latest')
+  assert(bd.effectiveVersionFor({ version: 0 }, [], 'art_x', 5) === 5, '列表没拉 → 用健康检查带回来的 latest')
+  assert(bd.effectiveVersionFor({ version: 0 }, [], 'art_x', 0) === 0, '两边都不知道 → 0')
+}
+
 async function main() {
   console.log('Board 渲染侧模型（Phase 1）')
   emptyCases()
@@ -286,6 +363,7 @@ async function main() {
   toWhiteboardCases()
   wireCases()
   versionCases()
+  healthCases()
   roundTripCases()
   console.log(`\n全部通过（${pass} 项）`)
 }

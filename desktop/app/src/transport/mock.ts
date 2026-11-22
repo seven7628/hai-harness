@@ -771,7 +771,28 @@ function mockArtifactGet(req: { id: string; version?: number }): ArtifactGetRepl
         { kind: 'unhandledrejection', message: 'TypeError: fetch failed', at: Date.now() },
       ]
     : []
-  return { ok: true, artifact: rec.item, versions: rec.versions, files: rec.files, verify: rec.verify, runtimeErrors }
+  return {
+    ok: true,
+    artifact: rec.item,
+    versions: rec.versions,
+    files: rec.files,
+    // 这一版的入口与 manifest 键（P1-6）：浏览器档也要给，否则 Board 节点的
+    // 「入口已失效」在 mock 下永远判成"不知道"，e2e 就验不到这条角标。
+    // 真 bridge 的键是**工作区相对**（artifacts/x/index.html），mock 的 files 是产物内
+    // 相对路径，所以这里按入口目录拼一次 —— 形状必须一致，否则前端要分两套比较。
+    entry: rec.item.entry,
+    entries: mockManifestKeys(rec),
+    verify: rec.verify,
+    runtimeErrors,
+  }
+}
+
+/** mock 的 manifest 键：入口目录 + 产物内相对路径（与真 bridge 同口径）。 */
+function mockManifestKeys(rec: MockArtifactRecord): string[] {
+  const dir = rec.item.entry.includes('/') ? rec.item.entry.slice(0, rec.item.entry.lastIndexOf('/')) : ''
+  const keys = rec.files.map((f) => (dir ? `${dir}/${f.path}` : f.path))
+  if (!keys.includes(rec.item.entry)) keys.push(rec.item.entry)
+  return keys.sort()
 }
 
 // 预览首跳（mock）：真 bridge 回的是本地 HTTP 预览宿主的签名 URL；浏览器 mock 没有宿主，

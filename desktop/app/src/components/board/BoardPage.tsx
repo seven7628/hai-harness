@@ -8,6 +8,7 @@ import { useAppStore } from '../../store/useAppStore'
 import { useBoardStore } from '../../store/useBoardStore'
 import { screenToWorld, ZOOM_STEPS } from '../../lib/whiteboard'
 import {
+  countNodesNeedingRefresh,
   isArtifactNode,
   isFollowLatest,
   latestVersionOf,
@@ -211,6 +212,16 @@ function LayerIcon({ to }: { to: LayerTo }) {
           <rect x="2.5" y="2.5" width="7" height="7" rx="1.5" fill="currentColor" />
         </>
       )}
+    </svg>
+  )
+}
+
+/** 刷新（↻）：顶部「刷新全部过期」与节点上的刷新共用同一个语义（只重取，不改文档）。 */
+function RefreshIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+      <path d="M13 8a5 5 0 1 1-1.6-3.7" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+      <path d="M13.4 2.4v3.1h-3.1" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   )
 }
@@ -560,6 +571,10 @@ export default function BoardPage() {
   const ready = useBoardStore((s) => s.ready)
   const askOpen = useBoardStore((s) => s.askOpen)
   const artifacts = useAppStore((s) => s.artifacts.items)
+  // 顶部「刷新全部过期」：只数**当前板上**需要处理的节点（版本回收/入口失效/快照过期）。
+  // 计数从健康表读，不在这里发请求 —— 刷新是用户动作，不是渲染副作用。
+  const staleCount = useBoardStore((s) => countNodesNeedingRefresh(s.board.nodes, s.artifactNodeHealth))
+  const healthAllBusy = useBoardStore((s) => s.healthAllBusy)
   const [pickerOpen, setPickerOpen] = useState(false)
 
   // 标题只是**文档标题**：改名属于编辑，留给 Phase 3（这里不做假的可点输入框）。
@@ -653,6 +668,24 @@ export default function BoardPage() {
             onClick={() => useBoardStore.getState().fitToView()}
           >
             <FitIcon size={15} />
+          </button>
+          {/* 刷新全部过期（P1-6）：Board 上的引用会随版本库变化（GC / 别人发布），
+              这是**唯一**的批量"重新对账"入口。只重取封面与版本信息 —— 不改 board.json、
+              不发布新版本，所以它可以放心地放在顶栏常驻。 */}
+          <button
+            type="button"
+            className="wb-ico-btn board-refresh-all"
+            data-board-refresh-all="1"
+            title={`${t('bd.health.refreshAll')}${staleCount > 0 ? ` · ${t('bd.health.needCount').replace('{n}', String(staleCount))}` : `\n${t('bd.health.refreshAllHint')}`}`}
+            aria-label={t('bd.health.refreshAll')}
+            aria-busy={healthAllBusy || undefined}
+            disabled={healthAllBusy || !ready}
+            onClick={() => void useBoardStore.getState().refreshAllStale()}
+          >
+            {healthAllBusy ? <span className="board-node-spin" aria-hidden="true" /> : <RefreshIcon size={15} />}
+            {staleCount > 0 && !healthAllBusy ? (
+              <span className="board-refresh-count" aria-hidden="true">{staleCount}</span>
+            ) : null}
           </button>
           {/* 历史（P0-4）：Board 自己的版本时间线。放顶栏而不是底部常驻 dock ——
               低频动作不该长期占画布高度，恢复也不是"随手点"的操作。 */}

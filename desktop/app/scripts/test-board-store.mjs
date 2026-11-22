@@ -71,13 +71,28 @@ await build({
 })
 const { useBoardStore, notifyBoardPublished, useAppStore } = require(outfile)
 
-const calls = { get: [], save: [], cover: [] }
+const calls = { get: [], save: [], cover: [], detail: [] }
 let getImpl = async () => ({ ok: false, error: 'no get' })
 let saveImpl = async (req) => ({ ok: true, version: (req.baseVersion ?? 0) + 1, versionId: 'vid' })
+// 健康检查（P1-6）走的是 artifactGet：默认给一份"什么都正常"的回包，
+// 每个用例按需覆盖（按 (id, version) 分发）。
+let detailImpl = async (req) => detailOk(req.id, 3, { entries: ['index.html'], entry: 'index.html' })
+let coverImpl = async () => ({ ok: true, dataUrl: 'data:image/png;base64,AAA' })
 globalThis.__BOARD_TRANSPORT__ = {
   artifactBoardGet: (req) => { calls.get.push(req); return getImpl(req) },
   artifactBoardSave: (req) => { calls.save.push(req); return saveImpl(req) },
-  artifactCover: (req) => { calls.cover.push(req); return Promise.resolve({ ok: true, dataUrl: 'data:image/png;base64,AAA' }) },
+  artifactCover: (req) => { calls.cover.push(req); return coverImpl(req) },
+  artifactGet: (req) => { calls.detail.push(req); return detailImpl(req) },
+}
+
+/** 产物详情回包（形状与 electron main 搬过来的 ArtifactGetReply 一致）。 */
+function detailOk(id, latest, extra = {}) {
+  return {
+    ok: true,
+    artifact: { id, title: id, entry: 'index.html', type: 'html', latest, fileCount: 1, totalBytes: 1, coverVersion: latest, coverHash: 'h', updatedAt: '', entryMissing: false },
+    versions: Array.from({ length: latest }, (_, i) => ({ version: i + 1, hash: 'h', createdAt: '', bytes: 1, files: 1 })),
+    ...extra,
+  }
 }
 
 const tick = () => new Promise((r) => realSetTimeout(r, 0))
@@ -106,18 +121,30 @@ function reset() {
     open: false, source: undefined, loading: false, ready: false, dirty: false, saving: false,
     error: '', conflict: false, conflictVersion: undefined, version: undefined, versionId: undefined,
     note: '', covers: {}, past: [], future: [], selection: [], focusedNodeId: undefined,
+    artifactNodeHealth: {}, artifactNodeMeta: {}, healthBusy: {}, healthAllBusy: false,
     board: { schema: 1, title: '', nodes: [], edges: [] }, viewport: { x: 48, y: 40, k: 1 },
   })
   calls.get.length = 0
   calls.save.length = 0
   calls.cover.length = 0
+  calls.detail.length = 0
+  // 每个用例默认回到"一切正常"：需要坏状态的用例自己覆盖 detailImpl / coverImpl。
+  detailImpl = async (req) => detailOk(req.id, 3, { entries: ['index.html'], entry: 'index.html' })
+  coverImpl = async () => ({ ok: true, dataUrl: 'data:image/png;base64,AAA' })
   openCalls = []
   maximized = []
-  useAppStore.setState({
+  useAppStore.setState((s) => ({
+    ...s,
     workspace: '/ws',
+    artifacts: { ...s.artifacts, items: [] },
     openArtifactTab: async (id, opts) => { openCalls.push({ id, opts }); return { ok: true } },
     setRightMaximized: (v) => { maximized.push(v) },
-  })
+  }))
+}
+
+/** 等健康检查（openArtifact 之后异步跑）落定。 */
+async function settleHealth() {
+  for (let i = 0; i < 20; i++) await tick()
 }
 
 async function openA() {
@@ -371,6 +398,152 @@ test('cover：按 (id,version) 取图并缓存；失败留占位', async () => {
   assert.equal(st().covers['art_x@3'], 'data:image/png;base64,AAA')
   await st().loadCover('art_x', 3)
   assert.equal(calls.cover.length, 1, '同一版本不重复取图')
+})
+
+// —— P1-6：节点生命周期（版本回收 / 入口丢失 / 快照过期 / 刷新）——
+//
+// 这一组钉的是 store 的**行为**：什么时候自动对账、并发是否去重、失败是否保留旧值、
+// 恢复动作是否走"改文档 + 正常保存"（而不是偷偷改 board.json）。
+
+test('健康：板加载后自动对账，ok / pruned / entry missing / stale 各自成立', async () => {
+  // ① 正常：版本在清单里、入口在 manifest 里。
+  reset()
+  await openA()
+  await settleHealth()
+  assert.equal(st().artifactNodeHealth.n1?.version, 'ok', 'v3 在版本清单里 → ok')
+  assert.equal(st().artifactNodeHealth.n1?.entry, 'ok', 'index.html 在 manifest 里 → ok')
+  assert.equal(st().artifactNodeHealth.n1?.cover, 'unknown', '还没取封面 → unknown（不是 stale，首次打开不许满屏告警）')
+
+  // ② 版本被回收：清单里没有 v3。
+  reset()
+  detailImpl = async (req) => detailOk(req.id, 2, { entries: ['index.html'], entry: 'index.html' })
+  await openA()
+  await settleHealth()
+  assert.equal(st().artifactNodeHealth.n1.version, 'pruned', 'v3 不在清单里 → pruned')
+  assert.equal(st().artifactNodeHealth.n1.entry, 'unknown', '版本没了就没有可判的入口（不叠两个角标）')
+
+  // ③ 入口丢失：这一版的 manifest 里没有 index.html（画板被改名/删掉）。
+  reset()
+  detailImpl = async (req) => detailOk(req.id, 3, {
+    entries: ['artifacts/x/boards/home.html'],
+    entry: 'artifacts/x/boards/home.html',
+    boards: [{ id: 'home', entry: 'artifacts/x/boards/home.html', title: '首页' }],
+  })
+  await openA()
+  await settleHealth()
+  assert.equal(st().artifactNodeHealth.n1.version, 'ok', '版本还在')
+  assert.equal(st().artifactNodeHealth.n1.entry, 'missing', '入口不在这份 manifest 里 → missing')
+  assert.equal(st().artifactNodeMeta.n1.defaultEntry, 'artifacts/x/boards/home.html', '默认入口取**那一版**的入口')
+  assert.equal(st().artifactNodeMeta.n1.boards.length, 1, '画板清单原样带回（「选择画板」用它）')
+
+  // ④ 快照过期：只有更旧版本的图。
+  reset()
+  await openA()
+  await settleHealth()
+  useBoardStore.setState({ covers: { 'art_x@2': 'data:old' } })
+  await st().refreshNodeHealth()
+  assert.equal(st().artifactNodeHealth.n1.cover, 'stale', '当前版没图、旧版有 → stale')
+})
+
+test('健康：查不到时是 unknown（不误报），刷新失败保留旧值', async () => {
+  reset()
+  detailImpl = async () => ({ ok: false, error: 'ipc down', code: 'IPC' })
+  await openA()
+  await settleHealth()
+  assert.equal(st().artifactNodeHealth.n1?.version, 'unknown', '查询失败 → unknown，绝不判成 pruned')
+  assert.equal(st().artifactNodeHealth.n1?.entry, 'unknown', '同上：入口也不许猜成 missing')
+
+  // 已知 ok 之后再失败：保留旧结论（刷新不该把已知状态降级成"未知"）。
+  reset()
+  await openA()
+  await settleHealth()
+  assert.equal(st().artifactNodeHealth.n1.version, 'ok')
+  detailImpl = async () => ({ ok: false, error: 'boom', code: 'IPC' })
+  await st().refreshNodeHealth()
+  assert.equal(st().artifactNodeHealth.n1.version, 'ok', '失败保留旧值')
+  assert.equal(st().artifactNodeHealth.n1.entry, 'ok', '失败保留旧值（入口）')
+
+  // 用户手动点刷新时失败：保留旧封面 + toast（静默的"点了没反应"比报错更糟）。
+  coverImpl = async () => ({ ok: false, error: 'no cover' })
+  useAppStore.setState((s) => ({ ...s, toast: undefined }))
+  await st().refreshNode('n1')
+  assert.equal(useBoardStore.getState().artifactNodeHealth.n1.version, 'ok', '刷新失败仍是旧结论')
+  assert.ok(useAppStore.getState().toast?.msg, '失败必须 toast（不能静默）')
+  assert.equal(useAppStore.getState().toast.kind, 'error')
+
+  // 产物被删除（NOT_FOUND）是**明确**的回收：这一条要真的变 pruned。
+  detailImpl = async () => ({ ok: false, error: '产物不存在', code: 'NOT_FOUND' })
+  await st().refreshNodeHealth()
+  assert.equal(st().artifactNodeHealth.n1.version, 'pruned', 'NOT_FOUND 是明确的"引用指不到东西"')
+})
+
+test('健康：并发刷新去重（同一 (id,version) 只发一次详情请求）', async () => {
+  reset()
+  await openA()
+  await settleHealth()
+  calls.detail.length = 0
+  await Promise.all([st().refreshNodeHealth(), st().refreshNodeHealth(), st().refreshNodeHealth()])
+  assert.equal(calls.detail.length, 1, `三次并发刷新只发一次详情请求（实际 ${calls.detail.length}）`)
+  assert.equal(calls.detail[0].id, 'art_x')
+  assert.equal(calls.detail[0].version, undefined, '基准请求不带 version（让 bridge 取 latest）')
+})
+
+test('健康：单个节点刷新只重取封面/元数据，不改 board.json、不发布', async () => {
+  reset()
+  await openA()
+  await settleHealth()
+  const before = JSON.stringify(st().board)
+  const dirtyBefore = st().dirty
+  await st().refreshNode('n1')
+  assert.equal(JSON.stringify(st().board), before, '刷新不改文档')
+  assert.equal(calls.save.length, 0, '刷新不发布新版本')
+  assert.equal(st().dirty, dirtyBefore, '刷新不把板标脏')
+  assert.equal(st().healthBusy.n1, undefined, '刷新结束要收掉忙碌标记（spinner 不许常亮）')
+  assert.ok(calls.cover.length >= 1, '刷新要真的重取封面')
+})
+
+test('健康：版本被回收 → 切到最新走正常保存；入口失效 → 换板写回归一后的路径', async () => {
+  reset()
+  detailImpl = async (req) => detailOk(req.id, 5, { entries: ['index.html'], entry: 'index.html' })
+  await openA()
+  await settleHealth()
+  assert.equal(st().artifactNodeHealth.n1.version, 'ok', 'v3 仍在（1..5）')
+  assert.equal(st().pinNodeToLatest('n1'), true, '切到最新应成功')
+  assert.equal(st().board.nodes[0].artifact.version, 5, '版本改写成具体 latest（不是 follow 的 0）')
+  assert.equal(st().dirty, true, '改引用 = 改文档 → 标脏，走正常保存')
+
+  st().setNodeEntry('n1', './artifacts/x/boards/home.html')
+  assert.equal(st().board.nodes[0].artifact.entry, 'artifacts/x/boards/home.html', 'entry 归一后写回文档')
+
+  // 不知道 latest 时不许动：猜一个版本比留一条"版本已回收"更糟。
+  reset()
+  await openA()
+  await settleHealth()
+  detailImpl = async () => ({ ok: false, error: 'x', code: 'IPC' })
+  useBoardStore.setState({ artifactNodeMeta: {} })
+  useAppStore.setState((s) => ({ ...s, artifacts: { ...s.artifacts, items: [] } }))
+  assert.equal(st().pinNodeToLatest('n1'), false, 'latest 未知 → 不动文档')
+})
+
+test('健康：入口失效时 focusNode 明确提示、不开空白页；带 entry 覆盖才打开', async () => {
+  reset()
+  detailImpl = async (req) => detailOk(req.id, 3, {
+    entries: ['artifacts/x/boards/other.html'],
+    entry: 'artifacts/x/boards/other.html',
+  })
+  await openA()
+  await settleHealth()
+  assert.equal(st().artifactNodeHealth.n1.entry, 'missing')
+
+  st().focusNode('n1')
+  await tick()
+  assert.equal(openCalls.length, 0, '入口失效时不开空白页')
+  assert.ok(st().error.includes('index.html'), '提示要说清是哪个入口失效（把路径带出来）')
+
+  st().focusNode('n1', { entry: st().artifactNodeMeta.n1.defaultEntry })
+  await tick()
+  assert.equal(openCalls.length, 1, '「打开默认入口」走同一条 FocusView 路径')
+  assert.equal(openCalls[0].opts.entry, 'artifacts/x/boards/other.html', '打开的是那一版 manifest 的入口')
 })
 
 let failed = 0

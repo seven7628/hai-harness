@@ -453,3 +453,76 @@ func TestArtifactStoreRootIsWorkspaceLocal(t *testing.T) {
 		}
 	}
 }
+
+// artifact_cmd_get 必须回「这一版的入口 + manifest 键」（P1-6 生命周期）。
+//
+// 为什么这条要在 Go 侧钉住：Board 节点判「入口已失效」用的是 `entries`，而这个字段是
+// **所选版本**的清单 —— 一旦有人把 entries 改成 Latest 的键，钉在旧版的节点就会集体
+// 误报（"入口没了"，其实只是新版删了那块板）。entry/entries 与 version 必须同源。
+func TestArtifactGetEntryKeysArePerVersion(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws := artifactWorkspaceFixture(t)
+	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
+		"workspace": ws, "entry": "artifacts/landing/index.html",
+	}))
+	id := pub["artifact_id"].(string)
+
+	get := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_get", map[string]any{"workspace": ws, "id": id}))
+	if get["entry"] != "artifacts/landing/index.html" {
+		t.Fatalf("get.entry = %v, want 入口路径", get["entry"])
+	}
+	entries, ok := get["entries"].([]any)
+	if !ok || len(entries) != 2 {
+		t.Fatalf("get.entries 应是 2 个键的数组: %#v", get["entries"])
+	}
+	// 排序是截断确定性的前提（见 manifestKeys 的注释）。
+	if entries[0] != "artifacts/landing/app.js" || entries[1] != "artifacts/landing/index.html" {
+		t.Fatalf("get.entries 未排序: %v", entries)
+	}
+
+	// v2 多一个文件：v1 的 entries 不能被 v2 的清单污染。
+	writeArtifactFile(t, ws, "artifacts/landing/extra.css", "body{}")
+	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
+		"workspace": ws, "entry": "artifacts/landing/index.html",
+	}))
+	v1 := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_get", map[string]any{
+		"workspace": ws, "id": id, "version": 1,
+	}))
+	if v1["version"] != float64(1) {
+		t.Fatalf("显式要 v1 却拿到 %v", v1["version"])
+	}
+	if got, _ := v1["entries"].([]any); len(got) != 2 {
+		t.Fatalf("v1 的 entries 应仍是 2 个键: %#v", v1["entries"])
+	}
+	v2 := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_get", map[string]any{"workspace": ws, "id": id}))
+	if got, _ := v2["entries"].([]any); len(got) != 3 {
+		t.Fatalf("最新版 entries 应是 3 个键: %#v", v2["entries"])
+	}
+
+	// 回收/不存在的版本：仍然是 VERSION_GONE，而不是"空 entries" —— 前端靠这个码判
+	// 「版本已回收」，静默回空清单会让节点显示成"入口已失效"，那是另一种误导。
+	if resp := artifactCall(t, m, buf, "artifact_cmd_get", map[string]any{
+		"workspace": ws, "id": id, "version": 99,
+	}); artifactCode(resp) != "VERSION_GONE" {
+		t.Fatalf("缺版本应回 VERSION_GONE: %v", resp)
+	}
+}
+
+// manifestKeys：排序 + 上限 + 空清单给空数组（不是 nil，前端直接 .map()）。
+func TestManifestKeysSortedAndCapped(t *testing.T) {
+	if got := manifestKeys(nil, 10); got == nil || len(got) != 0 {
+		t.Fatalf("空 manifest 应回空数组: %#v", got)
+	}
+	files := map[string]string{
+		"artifacts/a/c.html": "",
+		"artifacts/a/a.html": "",
+		"artifacts/a/b.html": "",
+	}
+	got := manifestKeys(files, 2)
+	if len(got) != 2 || got[0] != "artifacts/a/a.html" || got[1] != "artifacts/a/b.html" {
+		t.Fatalf("截断必须先排序再取前 N 条: %v", got)
+	}
+	if all := manifestKeys(files, 0); len(all) != 3 || all[2] != "artifacts/a/c.html" {
+		t.Fatalf("max<=0 应回全量: %v", all)
+	}
+}

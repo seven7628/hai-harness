@@ -1,9 +1,16 @@
-// 一个 ArtifactNode：Board 上的「产物卡片」（Phase 2A 只读）。
+// 一个 ArtifactNode：Board 上的「产物卡片」（Phase 2A 只读 + P1-6 生命周期）。
 //
 // 为什么这里不自己实现拖动：拖动是**画布级**手势（pointer capture + rAF 合并 + 多选一起
 // 移动），节点只上报起点。节点内部自己拖会让「选中多个一起拖」「拖到画布外继续跟手」
 // 这两件事各写一遍，且每帧都写一次 React 历史。
-import { useEffect, useState } from 'react'
+//
+// 生命周期（P1-6）：卡片是"这条引用现在还能不能用"的唯一可见处 ——
+//   · 版本已回收 → 不再显示旧封面（静默显示旧画面比报错更误导），给「切到最新 / 移除节点」；
+//   · 入口已失效 → 给「打开默认入口 / 选择画板」（用 bridge 回来的那一版画板清单）；
+//   · 快照过期 → 给「刷新」（只重取封面/元数据，不改 board.json、不发布）。
+// 三个角标都来自 store 的 artifactNodeHealth（不在这里发请求）：渲染可能每帧发生，
+// 判定必须发生在"板加载 / 版本列表变化 / 发布 / 用户点刷新"这几个时刻。
+import { useEffect, useRef, useState } from 'react'
 import { useT } from '../../i18n'
 import { useBoardStore } from '../../store/useBoardStore'
 import { useAppStore } from '../../store/useAppStore'
@@ -11,8 +18,11 @@ import {
   coverKeyFor,
   isFollowLatest,
   latestVersionOf,
+  nodeHealthIssues,
   resolvedArtifactVersion,
+  UNKNOWN_NODE_HEALTH,
   type ArtifactNode,
+  type NodeHealthIssue,
 } from '../../lib/board'
 
 interface Props {
@@ -29,10 +39,20 @@ export default function ArtifactNodeView({ node, selected, onPointerDown, onOpen
   // follow latest（version=0）时，卡片上显示/取图的都是**解析后的**版本：
   //   · 直接拿 0 去拼缓存键会得到 `id@0` —— 那不是真实版本，永远取不到图；
   //   · 直接渲染 "v0" 会让用户以为产物只有第 0 版。
-  // latest 来自产物列表（只带 latest，不花 IPC）；未知时 effective=0 → 显示"等待最新版本"。
+  // latest 来自产物列表（只带 latest，不花 IPC）；列表没拉到时退回健康检查带回来的
+  // latest（同一份事实的另一个来源），未知才是 0 → 显示"等待最新版本"。
   const latest = useAppStore((s) => latestVersionOf(s.artifacts.items, artifactId))
+  const meta = useBoardStore((s) => s.artifactNodeMeta[node.id])
+  // 没查过 = 三个 unknown（不显示角标）：默认值放在这里，组件里就不用到处判 undefined。
+  const health = useBoardStore((s) => s.artifactNodeHealth[node.id]) ?? UNKNOWN_NODE_HEALTH
+  const busy = useBoardStore((s) => s.healthBusy[node.id]) === true
+  const effectiveLatest = latest || meta?.latest || 0
   const following = isFollowLatest(node.artifact)
-  const effective = resolvedArtifactVersion(node.artifact, latest)
+  const effective = resolvedArtifactVersion(node.artifact, effectiveLatest)
+  const issues = nodeHealthIssues(health)
+  // 版本被回收 = 卡片上那张图**不是**这条引用指向的那一版：宁可不显示，也不静默拿旧画面
+  // 冒充当前状态（计划 §4.4「版本被回收显示占位」）。
+  const pruned = health.version === 'pruned'
   // 封面按 (id, effective version) 缓存：同一产物不同版本是两张图，不能混用。
   const coverKey = coverKeyFor(artifactId, effective)
   const cover = useBoardStore((s) => (coverKey ? s.covers[coverKey] : undefined))
@@ -49,8 +69,15 @@ export default function ArtifactNodeView({ node, selected, onPointerDown, onOpen
   // 封面三态：loading 骨架 / ok 图 / fail 说明。store 只缓存成功结果，失败不重试；
   // 这里等一次 loadCover 的 Promise 再判，避免把「还没回来」误报成「不可用」。
   const [coverState, setCoverState] = useState<'loading' | 'ok' | 'fail'>('loading')
+  const [boardMenuOpen, setBoardMenuOpen] = useState(false)
+  const menuRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
+    // 版本已回收：不取图（那一版没有封面可读），直接进占位分支。
+    if (pruned) {
+      setCoverState('fail')
+      return
+    }
     if (cover) {
       setCoverState('ok')
       return
@@ -68,11 +95,45 @@ export default function ArtifactNodeView({ node, selected, onPointerDown, onOpen
       setCoverState(useBoardStore.getState().covers[coverKey] ? 'ok' : 'fail')
     })
     return () => { alive = false }
-  }, [artifactId, effective, coverKey, cover])
+  }, [artifactId, effective, coverKey, cover, pruned])
+
+  // 「选择画板」是节点内的小浮层（不是新的大菜单）：点外面收起，Esc 收起。
+  useEffect(() => {
+    if (!boardMenuOpen) return
+    const onDown = (e: PointerEvent): void => {
+      if (menuRef.current?.contains(e.target as Node)) return
+      setBoardMenuOpen(false)
+    }
+    // Esc 收起：浮层在画布的世界层里，键盘用户不该被迫去点外面才关得掉。
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setBoardMenuOpen(false)
+    }
+    window.addEventListener('pointerdown', onDown, true)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [boardMenuOpen])
+
+  /** 节点内的按钮都不许把 pointer 事件漏给画布（否则点一下就开始拖）。 */
+  const swallow = (e: React.PointerEvent | React.MouseEvent): void => {
+    e.stopPropagation()
+  }
+
+  const badge: Record<NodeHealthIssue, { text: string; hint: string }> = {
+    pruned: { text: t('bd.health.pruned'), hint: t('bd.health.prunedHint') },
+    entry: { text: t('bd.health.entry'), hint: t('bd.health.entryHint') },
+    stale: { text: t('bd.health.stale'), hint: t('bd.health.staleHint') },
+  }
+
+  const defaultEntry = meta?.defaultEntry ?? ''
+  const boards = meta?.boards ?? []
+  const canSwitchLatest = pruned && (meta?.latest ?? 0) > 0 && (meta?.latest ?? 0) !== version
 
   return (
     <div
-      className={`board-node${selected ? ' is-selected' : ''}${following ? ' is-following' : ''}`}
+      className={`board-node${selected ? ' is-selected' : ''}${following ? ' is-following' : ''}${issues.length ? ' has-health' : ''}${pruned ? ' is-pruned' : ''}`}
       style={{ left: node.frame.x, top: node.frame.y, width: node.frame.w, height: node.frame.h }}
       data-board-node-id={node.id}
       data-artifact-id={artifactId}
@@ -80,10 +141,15 @@ export default function ArtifactNodeView({ node, selected, onPointerDown, onOpen
       data-artifact-version={version}
       data-artifact-effective-version={effective || undefined}
       data-board-follow-latest={following ? '1' : undefined}
+      // 测试钩子：`pruned` / `entry` / `stale`（空格分隔），健康时就是 `ok` ——
+      // e2e 既要能断言"出了角标"，也要能断言"没有误报"。
+      data-board-node-health={issues.length ? issues.join(' ') : 'ok'}
+      data-board-node-busy={busy ? '1' : undefined}
       data-node-kind="artifact"
       role="button"
       tabIndex={0}
-      aria-label={`${label} · ${versionText}`}
+      aria-label={`${label} · ${versionText}${issues.length ? ` · ${issues.map((i) => badge[i].text).join(' / ')}` : ''}`}
+      aria-busy={busy || undefined}
       title={`${entry || artifactId}\n${t('bd.node.open')}`}
       onPointerDown={onPointerDown}
       onDoubleClick={(e) => {
@@ -100,6 +166,24 @@ export default function ArtifactNodeView({ node, selected, onPointerDown, onOpen
     >
       <div className="board-node-head">
         <span className="board-node-label" title={entry || artifactId}>{label}</span>
+        {issues.length ? (
+          <button
+            type="button"
+            className="board-node-refresh"
+            data-board-node-refresh="1"
+            aria-label={busy ? t('bd.health.refreshing') : t('bd.health.refresh')}
+            title={t('bd.health.refresh')}
+            disabled={busy}
+            onPointerDown={swallow}
+            onDoubleClick={swallow}
+            onClick={(e) => {
+              e.stopPropagation()
+              void useBoardStore.getState().refreshNode(node.id)
+            }}
+          >
+            {busy ? <span className="board-node-spin" aria-hidden="true" /> : '↻'}
+          </button>
+        ) : null}
         <span
           className={`board-node-ver${following ? ' is-follow' : ''}`}
           data-board-node-version-label={versionText}
@@ -108,7 +192,12 @@ export default function ArtifactNodeView({ node, selected, onPointerDown, onOpen
         </span>
       </div>
       <div className="board-node-shot">
-        {coverState === 'ok' && cover ? (
+        {pruned ? (
+          <div className="board-node-shot-empty is-bad" data-board-node-placeholder="pruned">
+            <span className="board-node-shot-entry">{entry || artifactId}</span>
+            <span className="board-node-shot-note">{t('bd.health.prunedHint')}</span>
+          </div>
+        ) : coverState === 'ok' && cover ? (
           <img src={cover} alt="" draggable={false} />
         ) : coverState === 'loading' ? (
           <div className="board-node-shot-skeleton" aria-hidden="true">
@@ -120,7 +209,120 @@ export default function ArtifactNodeView({ node, selected, onPointerDown, onOpen
             <span className="board-node-shot-note">{t('bd.node.coverFail')}</span>
           </div>
         )}
+        {issues.length ? (
+          <div className="board-node-badges" role="group" aria-label={t('bd.health.aria')}>
+            {issues.map((issue) => (
+              <span key={issue} className={`board-node-badge is-${issue}`} title={badge[issue].hint}>
+                {badge[issue].text}
+              </span>
+            ))}
+          </div>
+        ) : null}
       </div>
+      {issues.length ? (
+        <div className="board-node-acts" role="group" aria-label={t('bd.health.aria')} onPointerDown={swallow}>
+          {pruned ? (
+            <>
+              {canSwitchLatest ? (
+                <button
+                  type="button"
+                  className="board-node-act is-primary"
+                  data-board-node-switch-latest="1"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    useBoardStore.getState().pinNodeToLatest(node.id)
+                  }}
+                >
+                  {t('bd.health.switchLatest')}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="board-node-act is-danger"
+                data-board-node-remove="1"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  useBoardStore.getState().removeNodes([node.id])
+                }}
+              >
+                {t('bd.health.removeNode')}
+              </button>
+            </>
+          ) : null}
+          {health.entry === 'missing' ? (
+            <>
+              <button
+                type="button"
+                className="board-node-act is-primary"
+                data-board-node-open-default="1"
+                disabled={!defaultEntry}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  useBoardStore.getState().focusNode(node.id, { entry: defaultEntry })
+                }}
+              >
+                {t('bd.health.openDefault')}
+              </button>
+              <div className="board-node-boardpick" ref={menuRef}>
+                <button
+                  type="button"
+                  className="board-node-act"
+                  data-board-node-choose-board="1"
+                  aria-haspopup="menu"
+                  aria-expanded={boardMenuOpen}
+                  disabled={boards.length === 0}
+                  title={boards.length === 0 ? t('bd.health.noBoard') : t('bd.health.chooseBoard')}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setBoardMenuOpen((v) => !v)
+                  }}
+                >
+                  {t('bd.health.chooseBoard')}
+                </button>
+                {boardMenuOpen ? (
+                  <div className="board-node-boardlist" role="menu" aria-label={t('bd.health.chooseBoard')}>
+                    {boards.map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        className={`board-node-boardrow${b.entry === entry ? ' on' : ''}`}
+                        role="menuitem"
+                        data-board-node-board-entry={b.entry}
+                        title={b.entry}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setBoardMenuOpen(false)
+                          // 换板 = 改文档（进历史、走正常保存）+ 立刻打开这一块：
+                          // 只改不打开，用户还得再点一次才能确认选对了。
+                          useBoardStore.getState().setNodeEntry(node.id, b.entry)
+                          useBoardStore.getState().focusNode(node.id, { entry: b.entry })
+                        }}
+                      >
+                        <span className="board-node-boardname">{b.title || b.id}</span>
+                        <span className="board-node-boardfile">{b.entry.split('/').pop() || b.entry}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            </>
+          ) : null}
+          {health.cover === 'stale' ? (
+            <button
+              type="button"
+              className="board-node-act"
+              data-board-node-refresh-cover="1"
+              disabled={busy}
+              onClick={(e) => {
+                e.stopPropagation()
+                void useBoardStore.getState().refreshNode(node.id)
+              }}
+            >
+              {busy ? t('bd.health.refreshing') : t('bd.health.refresh')}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   )
 }
