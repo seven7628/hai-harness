@@ -137,6 +137,14 @@ export interface ArtifactPreviewReplyWire {
 
 // 设计能力（§3.3 / artifacts/design.go 的 DesignInfo）：形状与 src/transport/types.ts 的
 // ArtifactDesignInfo 一致 —— preload 只做透传与形状声明，不做判定（判定的唯一实现在 Go）。
+export interface ArtifactBoardInfoWire {
+  id: string
+  title?: string
+  order?: number
+  entry: string
+  size?: { w: number; h: number }
+}
+
 export interface ArtifactDesignInfoWire {
   mode: 'full' | 'reference' | 'none'
   reason: string
@@ -145,6 +153,12 @@ export interface ArtifactDesignInfoWire {
   type: string
   partial: boolean
   max_elements: number
+  /** 画布能力（D3-B 起；当前恒 false）。 */
+  canvas?: boolean
+  /** 当前入口对应的画板 id（入口不是画板时缺省）。 */
+  board?: string
+  /** 这一版里的画板；非 design 或缺省时为空。 */
+  boards?: ArtifactBoardInfoWire[]
 }
 
 // Design Mode 读页面/截图（§17.9）：主进程在预览视图里求值后原样回，错误是文本不是异常。

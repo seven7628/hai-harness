@@ -1605,6 +1605,17 @@ function artifactVerifyOf(v: unknown): ArtifactVerifyWire | undefined {
 // 设计能力对象（§3.3，唯一实现在 artifacts/design.go 的 DesignCapability）。bridge 是另一个
 // 进程，它多给的字段不该顺势成为渲染层 API —— 这里按白名单搬，形状不对就整块丢掉（UI 据此
 // 关掉 inspector；比拿半截能力对象去猜"能不能改"安全）。
+// 画板列表是工具条画板切换器的唯一数据源：bridge 的 DesignInfo.Boards 必须原样搬过来。
+// 少搬这一块，渲染层的 capability.boards 永远是 undefined —— 单测 mock store 看不出来，
+// 只有真实 Electron e2e（artifact_design_board_e2e.cjs）会暴露。
+type ArtifactBoardWire = {
+  id: string
+  title?: string
+  order?: number
+  entry: string
+  size?: { w: number; h: number }
+}
+
 type ArtifactDesignWire = {
   mode: 'full' | 'reference' | 'none'
   reason: string
@@ -1613,6 +1624,32 @@ type ArtifactDesignWire = {
   type: string
   partial: boolean
   max_elements: number
+  canvas?: boolean
+  board?: string
+  boards?: ArtifactBoardWire[]
+}
+
+function artifactBoardsOf(v: unknown): ArtifactBoardWire[] | undefined {
+  if (!Array.isArray(v)) return undefined
+  const out: ArtifactBoardWire[] = []
+  for (const raw of v) {
+    if (!raw || typeof raw !== 'object') continue
+    const o = raw as Record<string, unknown>
+    const id = wireStr(o.id)
+    const entry = wireStr(o.entry)
+    if (!id || !entry) continue
+    const size = o.size && typeof o.size === 'object' ? o.size as Record<string, unknown> : undefined
+    out.push({
+      id,
+      entry,
+      ...(wireStr(o.title) ? { title: wireStr(o.title) } : {}),
+      ...(typeof o.order === 'number' && Number.isFinite(o.order) ? { order: o.order } : {}),
+      ...(size && typeof size.w === 'number' && typeof size.h === 'number'
+        ? { size: { w: wireNum(size.w), h: wireNum(size.h) } }
+        : {}),
+    })
+  }
+  return out
 }
 
 function artifactDesignOf(v: unknown): ArtifactDesignWire | undefined {
@@ -1620,6 +1657,7 @@ function artifactDesignOf(v: unknown): ArtifactDesignWire | undefined {
   const o = v as Record<string, unknown>
   const mode = wireStr(o.mode)
   if (mode !== 'full' && mode !== 'reference' && mode !== 'none') return undefined
+  const boards = artifactBoardsOf(o.boards)
   return {
     mode,
     reason: wireStr(o.reason),
@@ -1628,6 +1666,9 @@ function artifactDesignOf(v: unknown): ArtifactDesignWire | undefined {
     type: wireStr(o.type),
     partial: o.partial === true,
     max_elements: wireNum(o.max_elements),
+    ...(o.canvas === true ? { canvas: true } : {}),
+    ...(wireStr(o.board) ? { board: wireStr(o.board) } : {}),
+    ...(boards ? { boards } : {}),
   }
 }
 
