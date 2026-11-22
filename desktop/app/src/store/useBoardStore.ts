@@ -16,7 +16,7 @@ import { useAppStore } from './useAppStore'
 import { useWhiteboardStore } from './useWhiteboardStore'
 import { getTransport } from '../transport'
 import { bridge } from '../lib/bridge'
-import { setBoardOpenHandler, setBoardPublishedHandler, setBoardTabClosedHandler, type BoardOpenRequest } from '../lib/boardBridge'
+import { setBoardNodeRebaseHandler, setBoardOpenHandler, setBoardPublishedHandler, setBoardTabClosedHandler, type BoardOpenRequest } from '../lib/boardBridge'
 import type { ArtifactBoard, ArtifactBoardGetReply, ArtifactGetReply } from '../transport/types'
 import {
   boardFromWire,
@@ -2034,11 +2034,13 @@ setBoardOpenHandler((req) => {
   void useBoardStore.getState().openArtifact(req)
 })
 
-// Agent 发布（write_file + artifact_publish）后的两种情形，**都不重载整块板**：
+// 产物发布（write_file + artifact_publish）后的两种情形，**都不重载整块板**：
 //
-//   ① 发布的是某块 ArtifactNode 引用的产物：只推进该节点的 version + 丢封面。
-//      Board 是版本化文档，钉住的版本变了就必须保存，但用户眼前的布局、选区、历史
-//      一个都不能动 —— 重载 board.json 会把还没保存的拖动一起抹掉。
+//   ① 发布的是某块 ArtifactNode 引用的产物：A2 起**只**丢封面 + 提示，不写节点版本。
+//      为什么（G4）：广播分不清「用户在这块板上自己点的改稿」与「别处/Agent 发布」，
+//      按广播写回会把 pinned 节点偷偷推进 —— 用户钉住 v3 做对照，别处发一版就变成 v4，
+//      「当时的样子」当场消失。显式 rebase 只来自带 nodeId 的发布路径（§4.2 规则 2，
+//      见 setBoardNodeRebaseHandler 的注册处与 applyEditOps 的既有调用）。
 //   ② 发布的是 Board 自己（Agent 重写了 board.json）：本地有未保存修改时只提示，
 //      等用户保存/关闭后再重载；干净时才静默对齐。
 //
@@ -2056,6 +2058,8 @@ setBoardPublishedHandler((artifactId, version) => {
   const touchesBoard = st.source.artifactId === artifactId
     || st.board.nodes.some((n) => isArtifactNode(n) && n.artifact.artifactId === artifactId)
   if (touchesBoard) clearAgentBusy({ agentNote: '' })
+  // LiveView：新版本到达但**不自动跳**（Q2）。只记一条"有新版本"的提示，用户点重载才换。
+  st.onLivePublished(artifactId, v)
 
   if (st.source.artifactId === artifactId) {
     if (!st.open || v <= (st.version ?? 0)) return
@@ -2068,38 +2072,21 @@ setBoardPublishedHandler((artifactId, version) => {
     return
   }
 
-  let changed = false
-  const nodes = st.board.nodes.map((n) => {
-    if (!isArtifactNode(n) || n.artifact.artifactId !== artifactId) return n
-    // 跟随最新的节点本来就在追最新：**不许**把 0 写成 v（那是把用户的 follow latest
-    // 悄悄改成 pin）。它的封面键用 effective version，本来就会随 latest 换一张。
-    if (isFollowLatest(n.artifact)) return n
-    if (v <= n.artifact.version) return n
-    changed = true
-    return { ...n, artifact: { ...n.artifact, version: v } }
-  })
-  if (!changed) {
-    // follow latest 的节点没改文档，但它指向的版本变了（latest 前进了）：健康表与封面
-    // 必须跟着重算 —— 否则卡片会一直显示上一版的图，角标也不会从 fresh 变 stale。
-    if (st.board.nodes.some((n) => isArtifactNode(n) && n.artifact.artifactId === artifactId)) {
-      void useBoardStore.getState().refreshNodeHealth()
-    }
-    return
-  }
-  // 新版本的封面还没取：旧图不能继续挂在新版本号上（宁可先显示占位）。
-  useBoardStore.setState({ board: { ...st.board, nodes }, covers: dropCovers(artifactId), dirty: st.ready ? true : st.dirty })
-  // 版本前进了：先按新版本重算一次封面结论（同步、无 IPC），再对一次账。
+  const hit = st.board.nodes.find((n) => isArtifactNode(n) && n.artifact.artifactId === artifactId)
+  // 板上没有引用这个产物：与这块板无关，什么都不做（尤其不许标脏）。
+  if (!hit || !isArtifactNode(hit)) return
+  // 有新版本 = 手上这版可能已经不是最新：旧封面不能继续挂在这个节点上。
+  // dropCovers 按 artifactId 丢（同一产物的各版本封面一起失效），这样 follow latest
+  // 的节点换 effective 版本时不会拿到上一版的图。
+  useBoardStore.setState({ covers: dropCovers(artifactId) })
   syncCoverHealth()
   void useBoardStore.getState().refreshNodeHealth()
-  const hit = nodes.find((n) => isArtifactNode(n) && n.artifact.artifactId === artifactId)
-  if (hit && st.source) {
-    useAppStore.getState().setBoardFocus({
-      srcPaths: [artifactSrcPath(artifactId, v), artifactSrcPath(artifactId)],
-      boardId: st.source.artifactId,
-      nodeId: hit.id,
-    })
+  // pinned 节点在这里**不改 version、不标脏、不排保存**（G4 回归）。
+  // 只给一条软提示：别处有新版本，想要的话用节点上的版本菜单切过去。
+  // follow latest 的节点不需要提示（它本来就跟着最新，effective 已经变了）。
+  if (!isFollowLatest(hit.artifact) && v > hit.artifact.version) {
+    useBoardStore.setState({ note: i18nT('bd.publishedNewVersion').replace('{v}', String(v)) })
   }
-  if (st.open && st.ready) scheduleSave(true)
 })
 // 产物列表变化（别的会话发布 / 产物页刷新 / 工作区切换）→ 板上引用可能整体变了：
 // follow latest 的节点会换 effective version，pinned 节点的版本可能被回收。
@@ -2130,7 +2117,39 @@ setBoardTabClosedHandler((srcPath) => {
   st.exitLive({ toBoard: true, reason: 'tab-closed' })
 })
 
-// ② embed-nav → 状态机（§15.4：渲染层只能从 embed 事件知道 ready / crashed / 可见性）。
+// ② 面板改稿成功 → 节点版本 rebase（§4.2 规则 2 / A2）。
+//
+// 这是 pinned 节点被推进的**唯一**入口（广播不再写版本）：面板路径靠 boardFocusBySrcPath
+// 反查 nodeId，Ask 路径已有 updateArtifactNodeVersion 的直接调用。
+setBoardNodeRebaseHandler((srcPath, version) => {
+  const st = useBoardStore.getState()
+  const focus = useAppStore.getState().boardFocusBySrcPath[srcPath]
+  if (!focus) return
+  // 先 rebase 文档（写 board.json 的引用），再让 live 会话跟着换 srcPath。
+  st.updateArtifactNodeVersion(focus.nodeId, version)
+  const live = useBoardStore.getState().live
+  if (!live || live.target.nodeId !== focus.nodeId) return
+  if (!(version > live.target.resolvedVersion)) return
+  const target = {
+    ...live.target,
+    resolvedVersion: version,
+    // follow latest 的语义路径（`artifact:<id>`）不变；pinned 的切到新版本。
+    srcPath: live.target.version === 0 ? live.target.srcPath : artifactSrcPath(live.target.artifactId, version),
+  }
+  // publishing → reloading 是文档里 PUBLISHED 的出边；其它状态（用户直接在板上改稿、
+  // 会话停在 ready）用 RELOAD 的语义：同 id 重载，不新建标签。
+  // 两条边都走不通时（还在 loading / 已 ready）**只换目标**：版本与标签身份是会话事实，
+  // 不该因为状态机没有这条边就丢掉 —— 丢了会让 live.target 停在 v3，而标签已经 v4。
+  if (nextLiveState(live.state, { type: 'PUBLISHED', version })) {
+    liveEvent({ type: 'PUBLISHED', version }, { target })
+  } else if (nextLiveState(live.state, { type: 'RELOAD' })) {
+    liveEvent({ type: 'RELOAD' }, { target })
+  } else {
+    commitLive({ ...live, target })
+  }
+})
+
+// ③ embed-nav → 状态机（§15.4：渲染层只能从 embed 事件知道 ready / crashed / 可见性）。
 //
 // 为什么不塞进 useAppStore 的 onEmbedNav：那条回调在 App store 里，而 Board store 是
 // 它的下游（反向 import 会成环）。订阅只看引用（embed-nav 每次推送都换新对象），

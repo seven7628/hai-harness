@@ -89,7 +89,7 @@ import { startPluginLoader, surfaceBaseUrl } from '../surfaces/plugin/loader'
 import { emitUI } from '../lib/uiBus'
 import { bridge } from '../lib/bridge'
 import { requestWhiteboardOpen, notifyWhiteboardPublished } from '../lib/whiteboardBridge'
-import { requestBoardOpen, notifyBoardPublished, notifyBoardTabClosed } from '../lib/boardBridge'
+import { requestBoardOpen, notifyBoardPublished, notifyBoardNodeRebase, notifyBoardTabClosed } from '../lib/boardBridge'
 import type { ArtifactDesignInfo, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactLintReply, ArtifactSelectionInfo as TransportSelectionInfo } from '../transport/types'
 // P1-9 冲突 diff：行的构造/勾选/rebase 全是纯函数（lib/designConflict.ts 有单测），
 // store 只负责"什么时候记一条冲突、什么时候清掉"。
@@ -14810,6 +14810,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       return { ok: true, version, changed: false, inverse }
     }
     get().showToast(i18nT('artifacts.design.panel.applied').replace('{v}', String(version)), 'ok')
+    // A2（§4.2 规则 2）：显式 rebase —— 只认「带 nodeId 的发布路径」。
+    // 反查 boardFocusBySrcPath（这个标签指向板上哪个节点），把节点引用推进到新版本。
+    // 必须在下面 closeTabNow(oldTabId) **之前**：关闭旧标签会触发「标签被关」通知，
+    // 那时 live 会话的 srcPath 若还停在旧版本，会被误判成"用户关掉了 FocusView"。
+    notifyBoardNodeRebase(srcPath, version)
 
     if (pinnedVersion > 0) {
       // 发布前把"用户正在编辑谁"留一份：新标签的页面选区可能还没恢复，

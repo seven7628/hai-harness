@@ -2288,6 +2288,7 @@ const zh: Record<string, string> = {
   'bd.health.entryBlocked': '这个节点的入口已失效（{entry}），已拦下避免打开空白页：先「打开默认入口」或「选择画板」。',
   'bd.health.refreshFail': '刷新失败，已保留旧封面（可以再试一次）',
   'bd.health.refreshFailCount': '{n} 个节点没能刷新（已保留旧封面）',
+  'bd.publishedNewVersion': '别处发布了 v{v}；你的引用仍钉在原来那一版（点节点上的版本菜单可切到最新）',
   // —— LiveView（A0–A3）：会话状态 / 徽标 / 崩溃面 / 关闭回路 ——
   'bd.live.badge': 'LIVE',
   'bd.live.opening': '打开中…',
@@ -5189,6 +5190,7 @@ const en: Record<string, string> = {
   'bd.health.entryBlocked': 'This node\'s entry is gone ({entry}); not opening a blank page — use "Open default entry" or "Choose board" first.',
   'bd.health.refreshFail': 'Refresh failed — the previous preview was kept (try again)',
   'bd.health.refreshFailCount': '{n} node(s) could not be refreshed (previous previews kept)',
+  'bd.publishedNewVersion': 'v{v} was published elsewhere; your reference stays pinned (use the node version menu to switch to latest)',
   // —— LiveView (A0–A3): session state / badge / crash surface / close loop ——
   'bd.live.badge': 'LIVE',
   'bd.live.opening': 'Opening…',

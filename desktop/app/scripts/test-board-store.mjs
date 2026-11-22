@@ -7,7 +7,7 @@
 //   4. 拖动：dirty → 防抖后保存带 baseVersion 与 frame，版本推进；
 //   5. VERSION_CONFLICT：保留本地编辑，不自动 reload；
 //   6. focusNode → openArtifactTab + 收起 Board；returnToBoard 回来；
-//   7. published：只推进匹配节点的版本 + 丢封面；Board 自己且 dirty 时只提示不重载；
+//   7. published：**不写节点版本**（A2 / G4），只丢封面 + 提示；Board 自己且 dirty 时只提示不重载；
 //   8. close：ready+dirty 才保存；cover 按 (id,version) 缓存；
 //   9. P0-4 follow latest：focusNode 解析 latest 后才开标签（拿不到就留在板上报错）、
 //      发布回执不把 follow 节点钉住、restoreVersion 把旧版发布成新版本。
@@ -61,7 +61,7 @@ const dir = mkdtempSync(join(tmpdir(), 'board-store-'))
 const entry = join(dir, 'entry.ts')
 writeFileSync(entry, [
   `export { useBoardStore, syncBoardSize } from ${JSON.stringify(join(src, 'store/useBoardStore.ts'))}`,
-  `export { notifyBoardPublished, notifyBoardTabClosed } from ${JSON.stringify(join(src, 'lib/boardBridge.ts'))}`,
+  `export { notifyBoardPublished, notifyBoardTabClosed, notifyBoardNodeRebase } from ${JSON.stringify(join(src, 'lib/boardBridge.ts'))}`,
   `export { useAppStore } from ${JSON.stringify(join(src, 'store/useAppStore.ts'))}`,
   `export { tabScopeKey } from ${JSON.stringify(join(src, 'lib/rightPanel.ts'))}`,
 ].join('\n'))
@@ -70,7 +70,7 @@ await build({
   entryPoints: [entry], bundle: true, format: 'cjs', platform: 'node', outfile,
   logLevel: 'silent', plugins: [stubPlugin, assetPlugin],
 })
-const { useBoardStore, notifyBoardPublished, notifyBoardTabClosed, useAppStore, tabScopeKey } = require(outfile)
+const { useBoardStore, notifyBoardPublished, notifyBoardTabClosed, notifyBoardNodeRebase, useAppStore, tabScopeKey } = require(outfile)
 
 const calls = { get: [], save: [], cover: [], detail: [], dup: [] }
 let getImpl = async () => ({ ok: false, error: 'no get' })
@@ -261,7 +261,12 @@ test('focusNode：开产物标签 + 收起 Board；returnToBoard 回来', async 
   assert.deepEqual(maximized, [true, true], '返回时右栏保持最大化')
 })
 
-test('published：只推进匹配节点的版本 + 丢封面，不重载整块板', async () => {
+// A2 / G4（计划 §4.2 规则 1）：广播**不写节点版本**。
+//
+// 广播分不清「用户在这块板上自己点的改稿」与「别处/Agent 发布」，按它写回会把 pinned
+// 节点偷偷推进 —— 用户钉住 v3 做对照，别处发一版就变成 v4，「当时的样子」当场消失。
+// 显式 rebase 只来自带 nodeId 的发布路径（applyEditOps / notifyBoardNodeRebase）。
+test('published（A2）：pinned 节点版本不动 + 丢封面 + 只给提示，不重载整块板', async () => {
   reset()
   await openA()
   st().setSelection(['n1'])
@@ -269,11 +274,68 @@ test('published：只推进匹配节点的版本 + 丢封面，不重载整块�
   const gets = calls.get.length
   notifyBoardPublished('art_x', 4)
   const node = st().board.nodes.find((n) => n.id === 'n1')
-  assert.equal(node.artifact.version, 4, '节点引用要推进到新版本')
+  assert.equal(node.artifact.version, 3, 'pinned 节点不许被广播推进（G4）')
   assert.equal(calls.get.length, gets, '不许重载 board.json')
   assert.deepEqual(st().covers, { 'art_y@1': 'data:keep' }, '旧封面必须丢弃，其他产物保留')
-  assert.equal(st().dirty, true, '引用变了 = 板内容变了，要保存')
+  assert.equal(st().dirty, false, '广播不改文档 = 不许标脏（否则每次发布都白存一版）')
   assert.deepEqual(st().selection, ['n1'], '选区不能因为发布而丢')
+  assert.ok(st().note.includes('4'), '要提示有新版本（不静默）')
+})
+
+test('published（A2）：与这块板无关的产物发布 → 什么都不改', async () => {
+  reset()
+  await openA()
+  const before = st().board
+  notifyBoardPublished('art_unrelated', 9)
+  assert.equal(st().board, before, '板文档引用没变')
+  assert.equal(st().dirty, false)
+  assert.equal(st().note, '', '无关产物不该打扰用户')
+})
+
+// A2 / §4.2 规则 2：面板改稿成功后**显式** rebase（反查 boardFocusBySrcPath → nodeId）。
+// 这是 pinned 节点被推进的唯一入口 —— 删掉广播写回之后，没有它就等于「改完稿回板还是 v3」。
+test('notifyBoardNodeRebase：面板改稿成功 → 节点引用推进到新版本', async () => {
+  reset()
+  await openA()
+  st().focusNode('n1')
+  await tick()
+  // 页面已落定、正在看（loading → live 由 embed-nav 推；Node 里没有 nav，直接置位）
+  st().setLiveState('live')
+  assert.equal(st().live.target.srcPath, 'artifact:art_x@v3')
+  notifyBoardNodeRebase('artifact:art_x@v3', 4)
+  const node = st().board.nodes.find((n) => n.id === 'n1')
+  assert.equal(node.artifact.version, 4, '钉住的节点要 rebase 到新版本（否则回板还是 v3）')
+  assert.equal(st().live.target.resolvedVersion, 4, 'live 会话跟着换版本')
+  assert.equal(st().live.target.srcPath, 'artifact:art_x@v4', '会话的标签身份切到新版本')
+  assert.equal(st().live.state, 'reloading', 'live → reloading（等新版本的文档落定）')
+  // 再推一次旧版本：只进不退
+  notifyBoardNodeRebase('artifact:art_x@v4', 3)
+  assert.equal(st().board.nodes.find((n) => n.id === 'n1').artifact.version, 4, '版本只进不退')
+})
+
+test('notifyBoardNodeRebase：没有节点映射（不是从板上打开的标签）→ 不动文档', async () => {
+  reset()
+  await openA()
+  const before = st().board
+  notifyBoardNodeRebase('artifact:art_x@v3', 4)
+  assert.equal(st().board, before, '没有 nodeId 可反查就不许猜')
+  assert.equal(st().dirty, false)
+})
+
+test('notifyBoardNodeRebase：follow latest 的节点保持 0（语义路径不换）', async () => {
+  reset()
+  getImpl = async () => ({ ok: true, id: 'art_a', version: 1, versionId: 'a1', entry: reqA.entry, board: wireFollow })
+  await st().openArtifact(reqA)
+  setItems([{ id: 'art_x', latest: 5, title: 'X' }])
+  st().focusNode('n1')
+  await tick()
+  assert.equal(st().live.target.srcPath, 'artifact:art_x@v5')
+  notifyBoardNodeRebase('artifact:art_x@v5', 6)
+  assert.equal(st().board.nodes.find((n) => n.id === 'n1').artifact.version, 0, 'follow 永远是 0')
+  // follow 的 srcPath 是语义路径（`artifact:<id>`，无版本键）：会话的目标版本前进，
+  // 但标签身份不变（同一个"跟随最新"的标签）。
+  assert.equal(st().live.target.resolvedVersion, 6, '会话的目标版本跟着前进')
+  assert.equal(st().live.target.srcPath, 'artifact:art_x@v5', 'follow 的标签身份不换版本键')
 })
 
 test('published（Board 自己）且本地 dirty：只提示，不重载', async () => {
