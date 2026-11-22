@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "title": "HAI Harness — 产品介绍",
+  "default_board": "home",
+  "boards": [
+    { "id": "home", "title": "总览", "order": 1 },
+    { "id": "why", "title": "为什么是 HAI", "order": 2 },
+    { "id": "execution", "title": "执行链", "order": 3 },
+    { "id": "artifacts", "title": "产物 × 设计", "order": 4 },
+    { "id": "start", "title": "开始", "order": 5 }
+  ]
+}

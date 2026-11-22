@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HAI Harness — 产物 × 设计</title>
+  <link rel="stylesheet" href="assets/app.css">
+</head>
+<body data-board="artifacts">
+  <div class="page">
+    <header class="topbar">
+      <a class="brand" href="home.html" aria-label="HAI Harness 总览">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32">
+            <path class="slash" d="M8 26 12 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+            <path d="M12 17h12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+            <path d="M20 26 24 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+          </svg>
+        </span>
+        <span class="brand-name">HAI</span>
+        <span class="brand-sub">HARNESS</span>
+      </a>
+      <nav class="nav" aria-label="产品介绍画板">
+        <a class="nav-link" href="home.html">Overview</a>
+        <a class="nav-link" href="why.html">Why HAI</a>
+        <a class="nav-link" href="execution.html">Execution</a>
+        <a class="nav-link active" href="artifacts.html" aria-current="page">Artifacts</a>
+        <a class="nav-link" href="start.html">Start</a>
+      </nav>
+      <div class="top-meta">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>DESIGN / v2</span>
+      </div>
+    </header>
+
+    <main class="board board-artifacts">
+      <header class="section-head">
+        <div>
+          <div class="kicker"><span class="kicker-line" aria-hidden="true"></span>03 / ARTIFACTS × DESIGN</div>
+          <h2>这份介绍，<br><em>本身就是一个 artifact。</em></h2>
+        </div>
+        <p class="section-lede">五块画板来自同一份 design.json；每个元素都有稳定的 data-nid；改稿生成新版本，而不是覆盖旧版本。你正在看的，就是产物系统的现场。</p>
+      </header>
+
+      <section class="artifact-grid" aria-label="当前 artifact 的三个切面">
+        <article class="artifact-card">
+          <div class="card-kicker"><span>BOARDS</span><span class="card-meta">design.json</span></div>
+          <ol class="board-list">
+            <li class="active"><span class="bnum">01</span><span>总览</span><span class="bstate">CURRENT</span></li>
+            <li><span class="bnum">02</span><span>为什么是 HAI</span><span></span></li>
+            <li><span class="bnum">03</span><span>执行链</span><span></span></li>
+            <li><span class="bnum">04</span><span>产物 × 设计</span><span></span></li>
+            <li><span class="bnum">05</span><span>开始</span><span></span></li>
+          </ol>
+          <p class="board-note">用工具条里的画板切换器跳转。每块板是独立的 HTML，但共享一套设计系统与版本历史。</p>
+          <div class="board-entry"><span>ENTRY</span><span class="entry-path">boards/home.html</span></div>
+        </article>
+
+        <article class="artifact-card">
+          <div class="card-kicker"><span>DESIGN SYSTEM</span><span class="card-meta">tokens</span></div>
+          <div class="token-swatches" aria-label="设计系统色板">
+            <span class="swatch bg" title="color.bg"></span>
+            <span class="swatch surface" title="color.surface-2"></span>
+            <span class="swatch text" title="color.text"></span>
+            <span class="swatch accent" title="color.accent"></span>
+            <span class="swatch green" title="color.green"></span>
+            <span class="swatch blue" title="color.blue"></span>
+            <span class="swatch amber" title="color.amber"></span>
+          </div>
+          <div class="token-meta">
+            <b>15</b> color · <b>7</b> spacing<br>
+            <b>4</b> radius · <b>3</b> type<br>
+            <b>2</b> shadow · <b>2</b> z-index
+          </div>
+          <div class="type-specimen">
+            <span class="type-aa">Aa</span>
+            <div>
+              <b>DISPLAY / IOWAN OLD STYLE</b>
+              <span>Songti SC · Palatino · Georgia</span>
+            </div>
+          </div>
+          <div class="component-row" aria-label="设计系统组件">
+            <span class="component-chip">button</span>
+            <span class="component-chip">card</span>
+            <span class="component-chip">kicker</span>
+            <span class="component-chip">trace</span>
+            <span class="component-chip">swatch</span>
+          </div>
+          <p class="board-note">颜色、间距、圆角、字体与阴影都是命名 token。设计模式改样式时，面板读到的也是这套值。</p>
+        </article>
+
+        <article class="artifact-card">
+          <div class="card-kicker"><span>TOKENS LINT</span><span class="card-meta">L1–L6</span></div>
+          <div class="lint-score">
+            <span class="lint-zero">0</span>
+            <span class="lint-label">errors / warnings</span>
+          </div>
+          <span class="lint-pill"><span class="status-dot" aria-hidden="true"></span>CLEAN</span>
+          <ul class="lint-rules">
+            <li><span>L1 颜色字面量</span><span class="ok">OK</span></li>
+            <li><span>L2 裸数字尺寸</span><span class="ok">OK</span></li>
+            <li><span>L3 裸 z-index</span><span class="ok">OK</span></li>
+            <li><span>L4 内联样式</span><span class="ok">OK</span></li>
+            <li><span>L5 画板缺 data-nid</span><span class="ok">OK</span></li>
+            <li><span>L6 未知 token</span><span class="ok">OK</span></li>
+          </ul>
+        </article>
+      </section>
+
+      <section class="try-it" aria-label="如何体验设计模式">
+        <div class="try-head">TRY IT / 30 SECONDS</div>
+        <ol class="try-list">
+          <li><span class="step">01</span><b>切一块画板</b>，看标题与预览同步。</li>
+          <li><span class="step">02</span><b>点「设计」</b>，进入设计模式。</li>
+          <li><span class="step">03</span><b>点一个标题或卡片</b>，看聚光遮罩与属性面板。</li>
+          <li><span class="step">04</span><b>右键 → 引用到会话</b>，把元素带进对话。</li>
+          <li><span class="step">05</span><b>改文案 / 颜色 / 字号</b>，面板会标出未应用草稿。</li>
+          <li><span class="step">06</span><b>应用更改</b>，生成新版本；旧版本仍在。</li>
+        </ol>
+      </section>
+
+      <div class="version-strip" aria-label="版本历史示意">
+        <span>VERSION</span>
+        <span class="vchip">v1 · 初版</span>
+        <span class="vchip now">v2 · 当前</span>
+        <span class="vchip">v3 · 下一次改稿</span>
+        <span>· 版本只增不改</span>
+      </div>
+    </main>
+
+    <footer class="foot">
+      <span>HAI HARNESS / ARTIFACTS</span>
+      <span class="foot-note">用上方画板切换器浏览 · 04 / 05</span>
+    </footer>
+  </div>
+</body>
+</html>
