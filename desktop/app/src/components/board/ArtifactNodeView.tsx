@@ -174,12 +174,27 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
       onPointerDown={onPointerDown}
       // 焦点即选中（K1）：Tab 到卡片 = 告诉屏幕阅读器「当前对象是它」，也让随后的
       // Delete / 方向键有明确目标。只读选区，不进历史。
-      onFocus={() => useBoardStore.getState().select(node.id)}
+      //
+      // 但焦点事件有两个来源不能当成「用户选了这个节点」，否则多选会被收拢成单选：
+      //   · 卡片里的按钮拿到焦点（onFocus 会冒泡上来）：子按钮不该改选区；
+      //   · 卡片已经在选区里（Shift 追加 / 多选里点其中一个 / 整组拖动）：保持整组。
+      // 这里读 store 的实时选区而不是 `selected` prop —— 鼠标按下到焦点事件是同一个
+      // 任务，React 还没重渲，prop 可能是旧的（Shift 刚追加的那个 id 会读不到）。
+      onFocus={(e) => {
+        if (e.target !== e.currentTarget) return
+        const st = useBoardStore.getState()
+        if (st.selection.includes(node.id)) return
+        st.select(node.id)
+      }}
       onDoubleClick={(e) => {
         e.stopPropagation()
         onOpen()
       }}
       onKeyDown={(e) => {
+        // K3：卡片里的按钮（打开 / 刷新 / 切到最新 / 移除 / 选择画板）自己就是键盘目标 ——
+        // 回车 = 按下按钮、空格 = 点击按钮。根的 Enter/Space/Delete 只在焦点**就是根**
+        // 时生效，否则 Tab 到「刷新」按空格会变成选中整张卡片，按钮永远点不动。
+        if (e.target !== e.currentTarget) return
         // 键盘用户不用双击：Enter 就是「打开」，Shift+Enter 是「追加选中」。
         if (e.key === 'Enter') {
           e.preventDefault()

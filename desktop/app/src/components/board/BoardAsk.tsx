@@ -37,7 +37,6 @@ import {
 import { selectionRefsForBoard, type SelectionRef } from '../../lib/boardSelection'
 import { artifactIdOfSrc } from '../../lib/artifactTab'
 import { isArtifactNode, latestVersionOf, type BoardDoc } from '../../lib/board'
-import { useOverlayOpen } from '../../lib/boardOverlay'
 import { SparkleIcon } from '../whiteboard/icons'
 import './boardProposal.css'
 
@@ -151,8 +150,11 @@ function artifactMetaOf(): BoardAskArtifactMeta[] {
 export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
   const t = useT()
   const open = useBoardStore((s) => s.askOpen)
-  // K4：Ask 打开时画布不接管键盘（方向键/Esc 属于输入框）。
-  useOverlayOpen(open)
+  // P1-3：Ask 是**非模态的停靠条**，开着也能继续编辑画布，所以它**不登记**浮层
+  // （useOverlayOpen）—— 登记会让 BoardCanvas 的 `overlayCount() > 0` 提前返回，
+  // Cmd+Z / Cmd+A / Delete / 方向键 / 空格全部失效，等于开一条条子就把画布锁死。
+  // 在输入框里打字仍然安全：画布的 keydown 有 isTyping（textarea/input）闸门，
+  // Esc 也由下面的 textarea onKeyDown 自己处理（关掉 Ask）。
   const busy = useBoardStore((s) => s.agentBusy)
   const note = useBoardStore((s) => s.agentNote)
   const selection = useBoardStore((s) => s.selection)

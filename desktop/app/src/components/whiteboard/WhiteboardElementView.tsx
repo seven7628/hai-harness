@@ -147,10 +147,15 @@ function WhiteboardElementView({
       // 没有回调就**不拦**：白板页复用本组件但没接这些语义，空格/Delete 必须继续冒泡到
       // 白板画布（那里用空格平移、用 Delete 删选区），否则白板会静默失去这两个键。
       if (e.key === 'Enter') {
+        // P2-6：回车的闸门与空格一致 —— 用 onSelect 判断「这个页面接没接键盘语义」。
+        // 白板页只传了 onEditStart（双击进编辑要用），没传 onSelect/onDelete：以前这里
+        // 只挡了空格和 Delete，于是白板页按回车会**偷偷进编辑态**，而屏幕阅读器念的是
+        // "按钮"、用户以为回车 = 选中。没接语义就不拦，让回车继续冒泡给画布。
+        if (!onSelect) return
         e.preventDefault()
         e.stopPropagation()
         // Shift+Enter = 追加选中（多选时不误进编辑态）。
-        if (e.shiftKey) onSelect?.(true)
+        if (e.shiftKey) onSelect(true)
         else onEditStart(editField)
         return
       }

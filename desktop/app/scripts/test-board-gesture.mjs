@@ -10,7 +10,8 @@
 //   ② 两根触屏 = pinch（id 升序、只在没有手势或"触屏单指手势"时接管）；
 //   ③ 鼠标/笔的手势不被打断（第二根手指只登记）；
 //   ④ 强制平移：空格 / 中键 / 笔的侧键（button 5）；
-//   ⑤ pinch 数学：k' = k0·dist/dist0，锚点 = 两指中点，中点位移 = 视口平移。
+//   ⑤ pinch 数学：k' = k0·dist/dist0，锚点 = 两指中点，中点位移 = 视口平移；
+//   ⑥ 第三根手指（P2-2）与上下文菜单落点（P2-4）：捏合中不再起新手势、菜单夹在画布内。
 //
 // 用法：cd desktop/app && node scripts/test-board-gesture.mjs
 // 退出码：全通过 0；任一断言失败非 0。
@@ -31,7 +32,10 @@ const near = (a, b, m) => assert(Math.abs(a - b) < 1e-9, `${m}（期望 ${b}，�
 
 const dir = mkdtempSync(join(tmpdir(), 'board-gesture-'))
 await build({
-  entryPoints: [join(__dirname, '../src/lib/boardGesture.ts')],
+  entryPoints: [
+    join(__dirname, '../src/lib/boardGesture.ts'),
+    join(__dirname, '../src/lib/boardMenu.ts'),
+  ],
   bundle: true,
   format: 'cjs',
   platform: 'node',
@@ -40,6 +44,7 @@ await build({
   logLevel: 'silent',
 })
 const { resolveGesture, pinchBaseAt, pinchViewport, pointerKindOf } = require(join(dir, 'boardGesture.cjs'))
+const { ctxMenuPoint, CTX_MENU_W, CTX_MENU_H, CTX_MENU_MARGIN } = require(join(dir, 'boardMenu.cjs'))
 
 const touch = (id, x = 0, y = 0) => ({ id, x, y, type: 'touch' })
 const mouse = (id = 1) => ({ id, x: 0, y: 0, type: 'mouse' })
@@ -159,6 +164,38 @@ console.log('gesture：pinch 数学（k\' = k0 · dist/dist0，锚点 = 两指�
   const vp = pinchViewport(base, { x: 100, y: 100 }, { x: 300, y: 100 })
   near(vp.k, 2, '带偏移视口：距离翻倍 → k 翻倍')
   near(worldX * vp.k + vp.x, 200, '起始中点下方的世界点跟到新中点下方（锚点 + 中点平移）')
+}
+
+console.log('gesture：第三根手指（P2-2）')
+{
+  // 捏合中落下第三根手指：仍是 pinch，但不给新的 pinchIds —— 画布据此**不能**继续往
+  // 下走长按（否则捏合途中会弹出上下文菜单）。
+  const d = resolveGesture([touch(1), touch(2), touch(3)], {
+    surface: 'node',
+    active: { kind: 'pinch', pointerId: 1, type: 'touch' },
+  })
+  assert(d.kind === 'pinch', '捏合中第三根手指：手势仍是 pinch')
+  assert(d.pinchIds === null, '捏合中第三根手指：pinchIds 为 null（不重设起点，也不起长按）')
+}
+
+console.log('menu：上下文菜单落点（P2-4）')
+{
+  const rect = { left: 100, top: 50, width: 400, height: 300 }
+  const mid = ctxMenuPoint(rect, { x: 150, y: 120 })
+  assert(mid.x === 50 && mid.y === 70, '画布中间：菜单左上角 = 指针（画布相对坐标）')
+
+  const br = ctxMenuPoint(rect, { x: 499, y: 349 })
+  assert(br.x === 400 - CTX_MENU_W - CTX_MENU_MARGIN, '右下角：x 夹进画布（菜单不被 overflow:hidden 裁掉）')
+  assert(br.y === 300 - CTX_MENU_H - CTX_MENU_MARGIN, '右下角：y 夹进画布')
+
+  const tl = ctxMenuPoint(rect, { x: 90, y: 40 })
+  assert(tl.x === CTX_MENU_MARGIN && tl.y === CTX_MENU_MARGIN, '画布外左上：夹到留白（菜单整体可见）')
+
+  const tiny = ctxMenuPoint({ left: 0, top: 0, width: 80, height: 60 }, { x: 40, y: 30 })
+  assert(tiny.x === CTX_MENU_MARGIN && tiny.y === CTX_MENU_MARGIN, '画布比菜单还小：落在留白，不产出负坐标')
+
+  const none = ctxMenuPoint(null, { x: 150, y: 120 })
+  assert(none.x === 150 && none.y === 120, '画布没量到尺寸：退回旧行为（client 坐标）')
 }
 
 console.log(`\n全部通过：${pass} 项`)
