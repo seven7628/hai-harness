@@ -1025,3 +1025,171 @@ func TestBoardProposeRegisteredInBridgeToolset(t *testing.T) {
 		t.Fatal("同一个 Board 的提案必须串行")
 	}
 }
+// ——————————————————————————— duplicate（P1-10） ———————————————————————————
+
+// bdReadDiskDoc 读某个入口的磁盘文档（复制后要断言"新文件真的写在那"）。
+func bdReadDiskDoc(t *testing.T, ws, entry string) map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(entry)))
+	if err != nil {
+		t.Fatalf("读磁盘 %s 失败: %v", entry, err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatalf("磁盘 %s 不是 JSON: %v", entry, err)
+	}
+	return doc
+}
+
+// 成功：新产物 / 新入口 / 同节点数；原件一个字节都不动。
+func TestBoardDuplicateCreatesNewArtifact(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a, _ := bdFixture(t, m)
+
+	got := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_duplicate", map[string]any{
+		"workspace": ws,
+		"id":        string(a.ID),
+		"board":     bdDocMap(t, "副本标题"),
+		"title":     "Board 副本",
+	}))
+	newID, _ := got["id"].(string)
+	entry, _ := got["entry"].(string)
+	if newID == "" || newID == string(a.ID) {
+		t.Fatalf("复制必须产生新 artifact id: %v", got)
+	}
+	if entry != "artifacts/bd-copy/board.json" {
+		t.Fatalf("新入口 = %q, want artifacts/bd-copy/board.json", entry)
+	}
+	if n, _ := got["version"].(float64); int(n) != 1 {
+		t.Fatalf("新产物应是 v1: %v", got)
+	}
+	if title, _ := got["title"].(string); title != "Board 副本" {
+		t.Fatalf("回执标题 = %q", title)
+	}
+
+	// 版本库里读回副本：文档是 payload 那份（含未保存的本地编辑），节点数与原件一致。
+	g := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
+		"workspace": ws, "id": newID,
+	}))
+	if g["entry"] != entry {
+		t.Fatalf("get 回执入口 = %v, want %s", g["entry"], entry)
+	}
+	board, _ := g["board"].(map[string]any)
+	if board["title"] != "副本标题" {
+		t.Fatalf("副本标题 = %v（payload.board 应原样落盘）", board["title"])
+	}
+	orig := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
+		"workspace": ws, "id": string(a.ID),
+	}))
+	origBoard, _ := orig["board"].(map[string]any)
+	if origBoard["title"] != "v1" {
+		t.Fatalf("原件标题被改了: %v", origBoard["title"])
+	}
+	if n, _ := orig["version"].(float64); int(n) != 1 {
+		t.Fatalf("复制不许给原件发新版本: v%v", orig["version"])
+	}
+	if origNodes, _ := origBoard["nodes"].([]any); len(origNodes) != 1 {
+		t.Fatalf("原件节点数 = %d", len(origNodes))
+	}
+	if nodes, _ := board["nodes"].([]any); len(nodes) != 1 {
+		t.Fatalf("副本节点数 = %d, want 1", len(nodes))
+	}
+	// 磁盘上真有这份新文件。
+	if disk := bdReadDiskDoc(t, ws, entry); disk["title"] != "副本标题" {
+		t.Fatalf("磁盘副本标题 = %v", disk["title"])
+	}
+}
+
+// 不带 board：读 Latest 版本快照复制（脚本/工具路径）。
+func TestBoardDuplicateFromLatestSnapshot(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a, _ := bdFixture(t, m)
+	got := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_duplicate", map[string]any{
+		"workspace": ws, "id": string(a.ID),
+	}))
+	g := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
+		"workspace": ws, "id": got["id"].(string),
+	}))
+	board, _ := g["board"].(map[string]any)
+	if board["title"] != "v1" {
+		t.Fatalf("没给 board 时应复制 Latest 快照（title=v1），实际 %v", board["title"])
+	}
+	if title, _ := got["title"].(string); title != "Board copy" {
+		t.Fatalf("缺省标题 = %q, want %q", title, "Board copy")
+	}
+}
+
+// 非法文档：BAD_REQUEST，且不留下"没发布过的 board.json"。
+func TestBoardDuplicateRejectsInvalidDoc(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a, _ := bdFixture(t, m)
+	r := artifactCall(t, m, buf, "artifact_cmd_board_duplicate", map[string]any{
+		"workspace": ws,
+		"id":        string(a.ID),
+		"board":     map[string]any{"schema": 1, "title": "坏", "nodes": "不是数组"},
+	})
+	if artifactCode(r) != "BAD_REQUEST" {
+		t.Fatalf("非法文档应 BAD_REQUEST: %v", r)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "artifacts", "bd-copy")); !os.IsNotExist(err) {
+		t.Fatalf("失败不许留下新目录（err=%v）", err)
+	}
+}
+
+// 自动改名：目标目录已被磁盘文件占用 → 退到 -copy-2，不覆盖、不报错。
+func TestBoardDuplicateAutoSuffixOnDiskConflict(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a, _ := bdFixture(t, m)
+	writeArtifactFile(t, ws, "artifacts/bd-copy/board.json", bdDocJSON("别人的文件"))
+	got := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_duplicate", map[string]any{
+		"workspace": ws, "id": string(a.ID),
+	}))
+	if entry, _ := got["entry"].(string); entry != "artifacts/bd-copy-2/board.json" {
+		t.Fatalf("入口 = %q, want artifacts/bd-copy-2/board.json", entry)
+	}
+	if disk := bdReadDiskDoc(t, ws, "artifacts/bd-copy/board.json"); disk["title"] != "别人的文件" {
+		t.Fatalf("既有文件被覆盖了: %v", disk["title"])
+	}
+}
+
+// 显式 entry 冲突：ENTRY_CONFLICT（明确错误，不静默改名 —— 用户点名了位置）。
+func TestBoardDuplicateExplicitEntryConflict(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a, _ := bdFixture(t, m)
+	writeArtifactFile(t, ws, "artifacts/taken/board.json", bdDocJSON("占用"))
+	r := artifactCall(t, m, buf, "artifact_cmd_board_duplicate", map[string]any{
+		"workspace": ws, "id": string(a.ID), "entry": "artifacts/taken/board.json",
+	})
+	if artifactCode(r) != "ENTRY_CONFLICT" {
+		t.Fatalf("显式入口冲突应 ENTRY_CONFLICT: %v", r)
+	}
+	if disk := bdReadDiskDoc(t, ws, "artifacts/taken/board.json"); disk["title"] != "占用" {
+		t.Fatalf("冲突时不许覆盖: %v", disk["title"])
+	}
+
+	// 入口不在 artifacts/ 下或不是 board.json：BAD_REQUEST。
+	bad := artifactCall(t, m, buf, "artifact_cmd_board_duplicate", map[string]any{
+		"workspace": ws, "id": string(a.ID), "entry": "reports/board.json",
+	})
+	if artifactCode(bad) != "BAD_REQUEST" {
+		t.Fatalf("artifacts/ 之外的入口应 BAD_REQUEST: %v", bad)
+	}
+}
+
+// 候选顺序是纯函数：目录名稳定、递增，测试与用户预期一致。
+func TestBoardCopyEntryCandidates(t *testing.T) {
+	got := boardCopyEntryCandidates("artifacts/demo/board.json", 3)
+	want := []string{
+		"artifacts/demo-copy/board.json",
+		"artifacts/demo-copy-2/board.json",
+		"artifacts/demo-copy-3/board.json",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("候选 = %v, want %v", got, want)
+	}
+	// 源入口直接在 artifacts/ 根下：副本也放在这一层。
+	root := boardCopyEntryCandidates("artifacts/board.json", 2)
+	if root[0] != "artifacts/board-copy/board.json" {
+		t.Fatalf("根层候选 = %v", root)
+	}
+}

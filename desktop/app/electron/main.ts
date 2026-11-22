@@ -2855,6 +2855,43 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     }
   })
 
+  // 复制画板（P1-10）：把当前文档发布成**新产物**（新 id / 新 entry），原件不动。
+  //
+  // 与 board-save 的差别：不带 baseVersion（新产物没有历史）、回执带回新身份
+  // （id/entry/title）。目标入口的冲突判定在 bridge（磁盘 + 版本库两处都要空），
+  // 主进程只做形状校验与转发。
+  ipcMain.handle('artifact:board-duplicate', async (e, req: {
+    workspace?: string; id?: string; board?: Record<string, unknown>; title?: string; entry?: string
+  } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const workspace = String(req?.workspace ?? '').trim()
+    const id = String(req?.id ?? '').trim()
+    if (!workspace) return { ok: false, error: 'board_duplicate: 缺少 workspace' }
+    if (!id) return { ok: false, error: 'board_duplicate: 缺少 id' }
+    if (req?.board !== undefined && (!req.board || typeof req.board !== 'object')) {
+      return { ok: false, error: 'board_duplicate: board 不是对象' }
+    }
+    const title = typeof req?.title === 'string' ? req.title.trim() : ''
+    const entry = typeof req?.entry === 'string' ? req.entry.trim() : ''
+    const r = await sendArtifactCommand('artifact_cmd_board_duplicate', {
+      workspace,
+      id,
+      ...(req?.board ? { board: req.board } : {}),
+      ...(title ? { title } : {}),
+      ...(entry ? { entry } : {}),
+    }, ARTIFACT_CMD_TIMEOUT_MS)
+    if (!r.ok) return { ok: false, error: r.error ?? '复制画板失败', ...(r.code ? { code: r.code } : {}) }
+    const d = r.data ?? {}
+    return {
+      ok: true,
+      ...(typeof d.id === 'string' && d.id ? { id: d.id } : {}),
+      ...(typeof d.entry === 'string' && d.entry ? { entry: d.entry } : {}),
+      ...(typeof d.title === 'string' && d.title ? { title: d.title } : {}),
+      ...(typeof d.version === 'number' && d.version > 0 ? { version: d.version } : {}),
+      ...(typeof d.versionId === 'string' && d.versionId ? { versionId: d.versionId } : {}),
+    }
+  })
+
   // Board 导出（P1-8）：json / png / pdf。**只读** —— 不发布版本、不改 board.json
   // （导出的 json 就是画布当前状态，含未发布的本地编辑；那正是用户想拿走的东西）。
   //

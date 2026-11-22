@@ -346,6 +346,20 @@ const (
 	// 只会多一份"预览"的语义实现，而预览与落地不一致正是这条流程最怕的事。
 	CmdArtifactBoardApply Command = "artifact_cmd_board_apply"
 
+	// CmdArtifactBoardDuplicate 把一块画板复制成**新产物**（P1-10）。
+	//
+	// 写类：入参 {workspace, id, board?, title?, entry?, session_id?}，回
+	// {ok, id, entry, title, version, versionId}。
+	//
+	// 为什么必须是新产物：复制板的用途是"在这份基础上开平行分支"，同一产物里多一版做不到
+	// —— 版本是线性的，打开哪一版都是同一张卡片。新入口默认 `<源目录>-copy/board.json`，
+	// 冲突时退到 `-copy-2`…；磁盘或版本库已有同 entry → ENTRY_CONFLICT（不覆盖别人的文件，
+	// 也不把副本写进原件的历史）。
+	//
+	// board 缺省时读 Latest 版本快照（与 board_get 同一读序）；给了就用它 —— 那是用户
+	// 眼前这份，含未保存的本地编辑。
+	CmdArtifactBoardDuplicate Command = "artifact_cmd_board_duplicate"
+
 	// CmdArtifactPreviewEvalResult 预览视图内 JS 求值的**回包**（内部命令，仅渲染层用）。
 	//
 	// 为什么不进 UI 的 command 白名单：它没有用户语义，只有"把结果交回等待中的工具"。

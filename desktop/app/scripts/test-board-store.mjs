@@ -71,16 +71,18 @@ await build({
 })
 const { useBoardStore, notifyBoardPublished, useAppStore } = require(outfile)
 
-const calls = { get: [], save: [], cover: [], detail: [] }
+const calls = { get: [], save: [], cover: [], detail: [], dup: [] }
 let getImpl = async () => ({ ok: false, error: 'no get' })
 let saveImpl = async (req) => ({ ok: true, version: (req.baseVersion ?? 0) + 1, versionId: 'vid' })
 // 健康检查（P1-6）走的是 artifactGet：默认给一份"什么都正常"的回包，
 // 每个用例按需覆盖（按 (id, version) 分发）。
 let detailImpl = async (req) => detailOk(req.id, 3, { entries: ['index.html'], entry: 'index.html' })
 let coverImpl = async () => ({ ok: true, dataUrl: 'data:image/png;base64,AAA' })
+let dupImpl = async (req) => ({ ok: true, id: 'art_copy', entry: 'artifacts/a-copy/board.json', title: req.title, version: 1, versionId: 'copy1' })
 globalThis.__BOARD_TRANSPORT__ = {
   artifactBoardGet: (req) => { calls.get.push(req); return getImpl(req) },
   artifactBoardSave: (req) => { calls.save.push(req); return saveImpl(req) },
+  artifactBoardDuplicate: (req) => { calls.dup.push(req); return dupImpl(req) },
   artifactCover: (req) => { calls.cover.push(req); return coverImpl(req) },
   artifactGet: (req) => { calls.detail.push(req); return detailImpl(req) },
 }
@@ -128,6 +130,8 @@ function reset() {
   calls.save.length = 0
   calls.cover.length = 0
   calls.detail.length = 0
+  calls.dup.length = 0
+  dupImpl = async (req) => ({ ok: true, id: 'art_copy', entry: 'artifacts/a-copy/board.json', title: req.title, version: 1, versionId: 'copy1' })
   // 每个用例默认回到"一切正常"：需要坏状态的用例自己覆盖 detailImpl / coverImpl。
   detailImpl = async (req) => detailOk(req.id, 3, { entries: ['index.html'], entry: 'index.html' })
   coverImpl = async () => ({ ok: true, dataUrl: 'data:image/png;base64,AAA' })
@@ -572,6 +576,73 @@ test('添加节点：固定版本 / 跟随最新 / 非法版本（P1-5 的版本
     '缺 entry 拒绝')
   assert.equal(st().board.nodes.length, before, '被拒绝的添加不写文档')
   assert.equal(st().dirty, true, '加节点 = 文档变了（走正常保存）')
+})
+
+test('标题/副标题：进历史、可 undo、空标题合法，走正常保存（P1-10）', async () => {
+  reset()
+  await openA()
+
+  st().setBoardTitle('新标题')
+  assert.equal(st().board.title, '新标题')
+  assert.equal(st().past.length, 1, '改标题进撤销栈')
+  assert.equal(st().dirty, true, '改标题 = 文档变了')
+
+  st().undo()
+  assert.equal(st().board.title, 'A', 'undo 回到原标题')
+  st().redo()
+  assert.equal(st().board.title, '新标题', 'redo 回到新标题')
+
+  st().setBoardSubtitle('一句描述')
+  assert.equal(st().board.subtitle, '一句描述', '副标题写进文档')
+
+  st().setBoardTitle('')
+  assert.equal(st().board.title, '', '空标题合法（渲染层回退默认文案，文档不变成缺字段）')
+
+  // 防抖后保存：文档里是空串而不是缺字段。
+  await sleep(1350)
+  for (let i = 0; i < 20 && st().saving; i++) await tick()
+  assert.ok(calls.save.length >= 1, '标题改动走既有保存链路')
+  const last = calls.save[calls.save.length - 1]
+  assert.equal(last.board.title, '', '保存的文档标题是空串')
+  assert.equal(last.board.subtitle, '一句描述', '保存的文档副标题一并落盘')
+
+  // 没落地（ready=false）时不接受编辑：空骨架不能被写成新版本。
+  reset()
+  st().setBoardTitle('不该生效')
+  assert.equal(st().board.title, '', 'ready=false 时改标题无效')
+})
+
+test('复制画板：新产物 + 打开新板；失败给 toast 且留在原件（P1-10）', async () => {
+  reset()
+  await openA()
+  // 先制造一处未保存改动：复制前必须先把原件落盘（复制不是"把改动搬走"）。
+  st().setBoardTitle('A 改')
+
+  const r = await st().duplicateBoard()
+  assert.equal(r.ok, true, '复制成功')
+  assert.equal(calls.dup.length, 1, '发了一次 duplicate 命令')
+  const req = calls.dup[0]
+  assert.equal(req.workspace, '/ws')
+  assert.equal(req.id, 'art_a', '复制的是当前产物')
+  assert.equal(req.board.title, 'A 改 副本', '文档标题加「副本」后缀')
+  assert.equal(req.board.nodes.length, 2, '复制当前 nodes（含未保存改动）')
+  assert.equal(req.title, 'A 改 副本', '产物标题同样带副本后缀')
+  assert.ok(calls.save.length >= 1, '复制前先把原件的未保存改动落盘')
+
+  assert.equal(st().source.artifactId, 'art_copy', '复制成功后打开新板（新 artifact id）')
+  assert.ok(st().open, '新板是打开状态')
+  assert.equal(useAppStore.getState().toast?.kind, 'ok', '成功有 toast')
+  assert.ok(st().source.entry.includes('copy'), '新入口来自回执（不是原入口）')
+
+  // 失败：ENTRY_CONFLICT → 返回错误 + 错误 toast，不换板。
+  reset()
+  await openA()
+  dupImpl = async () => ({ ok: false, error: 'ENTRY_CONFLICT: artifacts/a-copy/board.json 已被占用', code: 'ENTRY_CONFLICT' })
+  const bad = await st().duplicateBoard()
+  assert.equal(bad.ok, false, '复制失败要返回错误')
+  assert.equal(st().source.artifactId, 'art_a', '失败不换板')
+  assert.equal(useAppStore.getState().toast?.kind, 'error', '失败有错误 toast（不静默）')
+  assert.ok(String(useAppStore.getState().toast?.msg).includes('ENTRY_CONFLICT'), 'toast 带出原因')
 })
 
 let failed = 0

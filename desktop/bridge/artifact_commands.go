@@ -132,6 +132,12 @@ const (
 	// 前端：Board 是结构化文档，缺节点/悬空边会让画布静默少东西，用户再保存就把坏
 	// 文档固化了（fail closed）。
 	codeBoardInvalid = "BOARD_INVALID"
+	// codeArtifactEntryConflict 复制板的目标入口已被占用（磁盘上有文件，或版本库里已有
+	// 同 entry 的产物）。
+	//
+	// 不复用 BAD_REQUEST：调用方要能区分"你给的路径不合法"（改参数）与"这个位置已经有
+	// 东西了"（换名字/先删）—— 前端文案与重试策略都不同。
+	codeArtifactEntryConflict = "ENTRY_CONFLICT"
 )
 
 // errArtifactStoreReadOnly 只有"另一个实例持有写锁"这一种 (R13)，与
@@ -180,6 +186,8 @@ func (m *manager) dispatchArtifactCommands(c command) bool {
 		m.artifactCmdBoardSave(c)
 	case CmdArtifactBoardApply:
 		m.artifactCmdBoardApply(c)
+	case CmdArtifactBoardDuplicate:
+		m.artifactCmdBoardDuplicate(c)
 	case CmdArtifactPreviewEvalResult:
 		m.artifactCmdPreviewEvalResult(c)
 	case CmdArtifactPreviewShotResult:

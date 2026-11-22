@@ -10,6 +10,7 @@
 //   ② 拖拽载荷走 lib/boardDrag 的协议（自定义 MIME + JSON），不在这里拼第二套；
 //   ③ 所有异步失败都要说出来（版本列表拉不到 → toast + 菜单内文案），不许静默。
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useT } from '../../i18n'
 import { useAppStore } from '../../store/useAppStore'
 import { useBoardStore } from '../../store/useBoardStore'
@@ -41,7 +42,15 @@ export default function BoardPicker({ onClose }: { onClose: () => void }) {
   const [query, setQuery] = useState('')
   // artifactId → 选择的版本（0 = 跟随最新）。缺省 = latest（点击添加的老行为）。
   const [pins, setPins] = useState<Record<string, number>>({})
-  const [menuId, setMenuId] = useState<string | null>(null)
+  /**
+   * 版本菜单的锚点（fixed 坐标）。
+   *
+   * 为什么用 portal + fixed 而不是列表内的 absolute：选择器面板与列表都有滚动容器，
+   * absolute 菜单会被 `overflow:auto/hidden` 裁掉（截图里只剩一条边）。菜单是**浮层**，
+   * 不该受列表滚动区域约束；portal 到 body 后坐标用按钮的 getBoundingClientRect。
+   */
+  const [menu, setMenu] = useState<{ id: string; top: number; left: number } | null>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
   const [versions, setVersions] = useState<Record<string, number[]>>({})
   const [verBusy, setVerBusy] = useState<string | null>(null)
   const [verErr, setVerErr] = useState('')
@@ -60,14 +69,15 @@ export default function BoardPicker({ onClose }: { onClose: () => void }) {
   // 点外面 / Esc 关闭：capture 阶段监听，避免画布自己的 pointerdown 先接管。
   useEffect(() => {
     const onDown = (e: PointerEvent): void => {
-      if (rootRef.current?.contains(e.target as Node)) return
+      const node = e.target as Node
+      if (rootRef.current?.contains(node) || menuRef.current?.contains(node)) return
       onClose()
     }
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
       e.stopPropagation()
-      if (menuId) {
-        setMenuId(null)
+      if (menu) {
+        setMenu(null)
         return
       }
       onClose()
@@ -78,7 +88,7 @@ export default function BoardPicker({ onClose }: { onClose: () => void }) {
       window.removeEventListener('pointerdown', onDown, true)
       window.removeEventListener('keydown', onKey, true)
     }
-  }, [menuId, onClose])
+  }, [menu, onClose])
 
   const versionOf = (a: ArtifactListItem): number => {
     const pin = pins[a.id]
@@ -114,30 +124,35 @@ export default function BoardPicker({ onClose }: { onClose: () => void }) {
   }
 
   /** 打开版本菜单：第一次打开才拉历史版本（每行一次，失败可重试）。 */
-  const toggleMenu = async (a: ArtifactListItem): Promise<void> => {
-    if (menuId === a.id) {
-      setMenuId(null)
+  const toggleMenu = async (a: ArtifactListItem, anchor: HTMLElement): Promise<void> => {
+    if (menu?.id === a.id) {
+      setMenu(null)
       return
     }
-    setMenuId(a.id)
+    const box = anchor.getBoundingClientRect()
+    // 菜单宽 140（与 CSS 一致）：贴按钮右下角，靠左不足 8px 时夹到 8px。
+    setMenu({ id: a.id, top: Math.round(box.bottom + 4), left: Math.round(Math.max(8, box.right - 140)) })
     setVerErr('')
     if (versions[a.id]) return
     setVerBusy(a.id)
-    const r = await useAppStore.getState().getArtifact(a.id)
+    const reply = await useAppStore.getState().getArtifact(a.id)
     setVerBusy(null)
-    if (!r.ok || !r.versions) {
+    if (!reply.ok || !reply.versions) {
       const msg = t('bd.ver.fail')
       setVerErr(msg)
       useAppStore.getState().showToast(msg, 'error')
       return
     }
-    setVersions((cur) => ({ ...cur, [a.id]: r.versions!.map((v) => v.version).sort((x, y) => y - x) }))
+    setVersions((cur) => ({ ...cur, [a.id]: reply.versions!.map((v) => v.version).sort((x, y) => y - x) }))
   }
 
   const pick = (a: ArtifactListItem, v: number): void => {
     setPins((cur) => ({ ...cur, [a.id]: v }))
-    setMenuId(null)
+    setMenu(null)
   }
+
+  // 菜单指向的那一行（行被搜索过滤掉时菜单自然消失）。
+  const menuItem = menu ? list.find((x) => x.id === menu.id) ?? null : null
 
   return (
     <div className="board-picker" data-board-picker="1" role="dialog" aria-label={t('bd.addArtifact')} ref={rootRef}>
@@ -167,7 +182,7 @@ export default function BoardPicker({ onClose }: { onClose: () => void }) {
       {filtered.length ? (
         <div className="board-picker-list" role="list">
           {filtered.map((a) => {
-            const open = menuId === a.id
+            const open = menu?.id === a.id
             const label = versionLabel(a)
             return (
               <div
@@ -200,49 +215,11 @@ export default function BoardPicker({ onClose }: { onClose: () => void }) {
                     aria-expanded={open}
                     aria-label={`${t('bd.picker.version')} · ${label}`}
                     title={`${t('bd.picker.version')} · ${label}`}
-                    onClick={(e) => { e.stopPropagation(); void toggleMenu(a) }}
+                    onClick={(e) => { e.stopPropagation(); void toggleMenu(a, e.currentTarget) }}
                   >
                     {label}
                     <ChevronDownIcon size={10} />
                   </button>
-                  {open && (
-                    <div className="board-picker-ver-menu" role="menu" aria-label={t('bd.picker.version')}>
-                      {verBusy === a.id ? (
-                        <div className="board-picker-ver-note">{t('bd.ver.loading')}</div>
-                      ) : verErr && !versions[a.id] ? (
-                        <div className="board-picker-ver-note is-error">{verErr}</div>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={versionOf(a) === 0}
-                            className={`board-picker-ver-item${versionOf(a) === 0 ? ' on' : ''}`}
-                            data-board-picker-version-opt="0"
-                            title={t('bd.ver.followHint')}
-                            onClick={() => pick(a, 0)}
-                          >
-                            {t('bd.ver.follow')}
-                          </button>
-                          <div className="board-picker-ver-sep" aria-hidden="true" />
-                          {(versions[a.id] ?? [a.latest]).map((v) => (
-                            <button
-                              key={v}
-                              type="button"
-                              role="menuitemradio"
-                              aria-checked={versionOf(a) === v}
-                              className={`board-picker-ver-item${versionOf(a) === v ? ' on' : ''}`}
-                              data-board-picker-version-opt={v}
-                              onClick={() => pick(a, v)}
-                            >
-                              v{v}
-                              {v === a.latest ? <span className="board-picker-ver-tag">{t('bd.ver.latest')}</span> : null}
-                            </button>
-                          ))}
-                        </>
-                      )}
-                    </div>
-                  )}
                 </div>
               </div>
             )
@@ -253,6 +230,53 @@ export default function BoardPicker({ onClose }: { onClose: () => void }) {
           {list.length ? t('bd.picker.noMatch') : t('bd.picker.empty')}
         </div>
       )}
+      {menuItem
+        ? createPortal(
+          <div
+            ref={menuRef}
+            className="board-picker-ver-menu"
+            role="menu"
+            aria-label={t('bd.picker.version')}
+            style={{ position: 'fixed', top: menu!.top, left: menu!.left }}
+          >
+            {verBusy === menuItem.id ? (
+              <div className="board-picker-ver-note">{t('bd.ver.loading')}</div>
+            ) : verErr && !versions[menuItem.id] ? (
+              <div className="board-picker-ver-note is-error">{verErr}</div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={versionOf(menuItem) === 0}
+                  className={`board-picker-ver-item${versionOf(menuItem) === 0 ? ' on' : ''}`}
+                  data-board-picker-version-opt="0"
+                  title={t('bd.ver.followHint')}
+                  onClick={() => pick(menuItem, 0)}
+                >
+                  {t('bd.ver.follow')}
+                </button>
+                <div className="board-picker-ver-sep" aria-hidden="true" />
+                {(versions[menuItem.id] ?? [menuItem.latest]).map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={versionOf(menuItem) === v}
+                    className={`board-picker-ver-item${versionOf(menuItem) === v ? ' on' : ''}`}
+                    data-board-picker-version-opt={v}
+                    onClick={() => pick(menuItem, v)}
+                  >
+                    v{v}
+                    {v === menuItem.latest ? <span className="board-picker-ver-tag">{t('bd.ver.latest')}</span> : null}
+                  </button>
+                ))}
+              </>
+            )}
+          </div>,
+          document.body,
+        )
+        : null}
     </div>
   )
 }

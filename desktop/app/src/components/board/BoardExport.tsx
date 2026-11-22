@@ -533,7 +533,7 @@ export default function BoardExport({ onBeforeCapture }: BoardExportProps) {
         // 菜单是顶栏的一部分（不是画布浮层）：指针事件落不到 .board-canvas 上，所以打开
         // 菜单不会触发平移/框选；这里再挡一层，避免将来把它挪到 stage 里时踩坑。
         <div
-          className="board-export-menu"
+          className="board-menu"
           role="menu"
           data-board-export-menu="1"
           aria-label={label}
@@ -544,7 +544,7 @@ export default function BoardExport({ onBeforeCapture }: BoardExportProps) {
               key={f}
               type="button"
               role="menuitem"
-              className="board-export-item"
+              className="board-menu-item"
               data-board-export-format={f}
               disabled={!!busy}
               onClick={() => void run(f)}

@@ -36,6 +36,7 @@ await build({
     join(__dirname, '../src/lib/board.ts'),
     join(__dirname, '../src/lib/whiteboard.ts'),
     join(__dirname, '../src/lib/boardDrag.ts'),
+    join(__dirname, '../src/lib/boardTemplates.ts'),
   ],
   bundle: true,
   format: 'cjs',
@@ -48,6 +49,7 @@ await build({
 const bd = require(join(dir, 'board.cjs'))
 const wb = require(join(dir, 'whiteboard.cjs'))
 const drag = require(join(dir, 'boardDrag.cjs'))
+const tpl = require(join(dir, 'boardTemplates.cjs'))
 
 /** 键序无关的规范化：往返比较不能因为 bridge 重排键就判成"内容变了"。 */
 function canon(v) {
@@ -415,6 +417,68 @@ function dragCases() {
   assert(drag.filterBoardArtifacts(items, 'nope').length === 0, '没有匹配 → 空数组（UI 出空态）')
 }
 
+// ===== 9. 模板 / 复制文档（P1-10）：纯函数 =====
+//
+// 模板的验收点是**文档形状**：节点/连线自洽（端点都在）、标题保留、写盘形状里没有
+// 渲染侧的 type 字段（Go 的 ValidateBoardDoc 用 DisallowUnknownFields，多一个字段
+// 就是坏文档）。这些断言不需要浏览器，所以钉在这里。
+function templateCases() {
+  // ① 菜单清单：空白永远第一，id 唯一且都被 isBoardTemplateId 认。
+  assert(tpl.BOARD_TEMPLATES.length === 3, '模板菜单有 3 项')
+  assert(tpl.BOARD_TEMPLATES[0].id === 'blank', '空白板排第一')
+  assert(tpl.BOARD_TEMPLATES.every((x) => tpl.isBoardTemplateId(x.id)), '清单里的 id 都被 isBoardTemplateId 认')
+  assert(tpl.isBoardTemplateId('nope') === false, '未知 id 不是模板')
+
+  // ② 空白板：清空 nodes/edges，保留标题/副标题；原文档不被修改。
+  const base = {
+    schema: 1,
+    title: '我的板',
+    subtitle: '副标题',
+    nodes: [{ id: 'c1', kind: 'card', type: 'card', x: 0, y: 0, w: 10, h: 10, title: 'x' }],
+    edges: [{ id: 'e1', from: 'c1', to: 'c1' }],
+  }
+  const blank = tpl.applyBoardTemplate(base, 'blank')
+  assert(blank.nodes.length === 0 && blank.edges.length === 0, '空白板清空 nodes/edges')
+  assert(blank.title === '我的板' && blank.subtitle === '副标题', '空白板保留标题/副标题')
+  assert(base.nodes.length === 1, '应用模板不修改传入的文档（纯函数）')
+
+  // ③ 产品评审 / 知识地图：有内容、连线端点自洽、标题保留。
+  for (const id of ['review', 'knowledge']) {
+    const doc = tpl.applyBoardTemplate(base, id)
+    const ids = new Set(doc.nodes.map((n) => n.id))
+    assert(doc.nodes.length >= 3, `${id}: 至少 3 个节点`)
+    assert(doc.edges.length >= 1, `${id}: 至少 1 条连线`)
+    assert(doc.edges.every((e) => ids.has(e.from) && ids.has(e.to)), `${id}: 连线端点都在节点里`)
+    assert(new Set(doc.nodes.map((n) => n.id)).size === doc.nodes.length, `${id}: 节点 id 不重复`)
+    assert(doc.title === '我的板', `${id}: 保留标题`)
+    assert(doc.nodes.every((n) => n.kind === n.type), `${id}: kind 与 type 一致（渲染侧双判别键）`)
+    // 写盘形状：frame 收拢 + 去掉 type（Go 侧 DisallowUnknownFields）。
+    const wire = bd.boardToWire(doc)
+    assert(wire.nodes.every((n) => !('type' in n)), `${id}: 线上形状不带 type`)
+    assert(wire.nodes.every((n) => n.frame && Number.isFinite(n.frame.w)), `${id}: 线上形状带 frame`)
+  }
+
+  // ④ 两次应用拿到的是不同对象：模板内容不能被画布上的编辑"记住"。
+  const a1 = tpl.applyBoardTemplate(base, 'review')
+  const a2 = tpl.applyBoardTemplate(base, 'review')
+  assert(a1.nodes[0] !== a2.nodes[0], '两次应用不共享节点对象')
+  assert(JSON.stringify(a1) === JSON.stringify(a2), '同一模板两次应用内容一致（可复现）')
+
+  // ⑤ 空板判定：nodes/edges 都空才算空（有边没节点是不可能的文档，但判据要明确）。
+  assert(tpl.boardIsEmpty({ schema: 1, title: 't', nodes: [], edges: [] }) === true, '空板 = nodes/edges 都空')
+  assert(tpl.boardIsEmpty(base) === false, '有节点就不是空板')
+
+  // ⑥ 复制文档：换标题、内容等价、深拷贝（改副本不影响原件）。
+  const copy = tpl.duplicateBoardDoc(base, '我的板 副本')
+  assert(copy.title === '我的板 副本', '副本标题 = 传入标题')
+  assert(copy.nodes.length === base.nodes.length && copy.edges.length === base.edges.length, '副本节点/连线数一致')
+  assert(copy.nodes[0] !== base.nodes[0], '副本是深拷贝（节点对象不共享）')
+  assert(copy.edges[0] !== base.edges[0], '副本是深拷贝（连线对象不共享）')
+  copy.nodes[0].title = '改了'
+  assert(base.nodes[0].title === 'x', '改副本不影响原件')
+  assert(JSON.stringify(copy.edges) === JSON.stringify(base.edges), '连线内容等价（id 不变）')
+}
+
 async function main() {
   console.log('Board 渲染侧模型（Phase 1）')
   emptyCases()
@@ -425,6 +489,7 @@ async function main() {
   versionCases()
   healthCases()
   dragCases()
+  templateCases()
   roundTripCases()
   console.log(`\n全部通过（${pass} 项）`)
 }

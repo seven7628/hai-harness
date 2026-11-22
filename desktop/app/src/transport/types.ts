@@ -738,6 +738,23 @@ export interface ArtifactBoardGetReply {
   code?: string
 }
 
+/**
+ * Board 复制（P1-10）：把当前文档发布成**新产物**（新 id / 新 entry），原件不动。
+ *
+ * 与 save 的差别：没有 baseVersion（新产物没有历史），回执带回新身份。入口冲突
+ * （磁盘或版本库已占用）→ code=ENTRY_CONFLICT，前端要提示"换名字/先删"。
+ */
+export interface ArtifactBoardDuplicateReply {
+  ok: boolean
+  id?: string
+  entry?: string
+  title?: string
+  version?: number
+  versionId?: string
+  error?: string
+  code?: string
+}
+
 /** Board 保存：落盘 + 发布新版本；baseVersion 用于 CAS（冲突时 UI 提示重载）。 */
 export interface ArtifactBoardSaveReply {
   ok: boolean
@@ -1099,6 +1116,13 @@ export interface Transport {
   artifactBoardGet(req: { workspace: string; id: string; version?: number }): Promise<ArtifactBoardGetReply>
   /** 写 board.json + 发布新版本；baseVersion 是 CAS 基准（0/缺省 = 不校验）。 */
   artifactBoardSave(req: { workspace: string; id: string; baseVersion?: number; board: Record<string, unknown> }): Promise<ArtifactBoardSaveReply>
+  /**
+   * 复制画板：把 board（缺省 = Latest 快照）发布成新产物，回执带回新 id/entry。
+   *
+   * 为什么不复用 artifactBoardSave：save 只能写**已有产物**，复制要的是新身份；
+   * 用 save + 前端改 entry 会绕开"目标路径必须为空"的闸门（会覆盖别人的文件）。
+   */
+  artifactBoardDuplicate(req: { workspace: string; id: string; board?: Record<string, unknown>; title?: string; entry?: string }): Promise<ArtifactBoardDuplicateReply>
   /**
    * 导出当前 Board（json / png / pdf）。**只读**：不发布版本、不改 board.json。
    *
