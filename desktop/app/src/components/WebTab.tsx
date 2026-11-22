@@ -27,6 +27,7 @@ import type { SurfaceRenderContext } from '../surfaces/types'
 import { bridge } from '../lib/bridge'
 import { ArtifactDesignPanel } from './ArtifactDesignPanel'
 import { ArtifactBoardSwitcher } from './ArtifactBoardSwitcher'
+import { ArtifactLintBadge } from './ArtifactLintBadge'
 
 // embedRectOf 已提到 lib/embedRect.ts（R08b：pdf 预览面板也要驱动同一个原生视图）。
 // 那段注释解释了为什么「量不到」必须返回 undefined 而不是钳成 80×80 —— 看它，别在这里重写。
@@ -56,6 +57,8 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   // 浮层（portal 到 body 的 fixed 面板）同样会被预览画面盖住 —— 打开期间先隐藏视图，
   // 与面板级菜单（menuOpen）同一口径。
   const [boardMenuOpen, setBoardMenuOpen] = useState(false)
+  // 同一口径：lint 浮层也 portal 到 body，原生视图会盖住它。
+  const [lintPopoverOpen, setLintPopoverOpen] = useState(false)
   const toolbarHidden = immersive
   const onToggleTabs = useCallback(() => setImmersive((v) => !v), [])
   // 右栏是否展开：可见性仲裁的输入。**挂载期间恒为 true** —— RightPanel 在 !rightExpanded 时
@@ -288,12 +291,12 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
     const rect = embedRectOf(el)
     // 量不到 → 只有两条合法归宿：有覆盖层/无页面时本就该 hide；否则**不下发 show**
     //（把视图交给上一次的 bounds，绝不拿假的 80×80 去缩视图 —— 见 embedRectOf）。
-    if (uiModalOpen || menuOpen || boardMenuOpen || domOverlayOpen || !hasPages || !rect) void bridge?.embedHide()
+    if (uiModalOpen || menuOpen || boardMenuOpen || lintPopoverOpen || domOverlayOpen || !hasPages || !rect) void bridge?.embedHide()
     else void bridge?.embedShow({ rect })
     // toolbarHidden 必须进依赖（§17.11）：折叠/展开标签栏会改变 `.browser-shot` 的
     // 上边界，而原生视图的 rect 是**外部**状态 —— 不重算就会盖住工具条或留一条空白。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nativeViewMode, hasPages, uiModalOpen, menuOpen, boardMenuOpen, domOverlayOpen, toolbarHidden])
+  }, [nativeViewMode, hasPages, uiModalOpen, menuOpen, boardMenuOpen, lintPopoverOpen, domOverlayOpen, toolbarHidden])
 
   // 预览 vs 真网页：预览（file:// / data:）用精简工具条（见下），真网页保留完整导航。
   const isPreviewUrl = /^(file|data):/.test(nav?.url ?? '')
@@ -435,6 +438,12 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
                   是同一类身份信息）；单板时它退化成静态 chip，不占 Tab 位。 */}
               {tab.srcPath ? (
                 <ArtifactBoardSwitcher srcPath={tab.srcPath} onOpenChange={setBoardMenuOpen} />
+              ) : null}
+              {/* D3-A Slice 6b：tokens lint 徽标。只在 design + 有版本号时出现（判定在
+                  组件里，工具条不写"不可用"提示）。紧贴画板切换：两者都是"这一版/这一块
+                  板对不对"的同一类信息。浮层打开期间要隐藏原生视图（lintPopoverOpen）。 */}
+              {tab.srcPath ? (
+                <ArtifactLintBadge srcPath={tab.srcPath} onOpenChange={setLintPopoverOpen} />
               ) : null}
               <span className="at-sep" aria-hidden="true" />
               <button

@@ -17,6 +17,7 @@ import { looksSubRun } from '../lib/sessionScope'
 import { visualKindOf, isVisualPath, BROWSER_EXTS, extOf } from '../lib/visualFile'
 import { artifactIdOfSrc, artifactSrcPath } from '../lib/artifactTab'
 import { boardLabel, boardOfEntry, entryLabel } from '../lib/artifactBoards'
+import { lintReplyLooksLikeReport, lintTargetOf, normalizeLintReply, type ArtifactLintEntry } from '../lib/artifactLint'
 import { copyText } from '../lib/clipboard'
 import { chipsFromSelectionMessage, selectionRefPayloadOf, type ArtifactChip } from '../lib/artifactSelection'
 import { dataUrlBytes, fmtBytes, MAX_MESSAGE_IMAGE_BYTES } from '../lib/imageAttach'
@@ -86,7 +87,7 @@ import { startUISnapshot } from '../lib/uiSnapshot'
 import { startPluginLoader, surfaceBaseUrl } from '../surfaces/plugin/loader'
 import { emitUI } from '../lib/uiBus'
 import { bridge } from '../lib/bridge'
-import type { ArtifactDesignInfo, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactSelectionInfo } from '../transport/types'
+import type { ArtifactDesignInfo, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactLintReply, ArtifactSelectionInfo } from '../transport/types'
 export { isPendingWebTab, samePreviewTarget, webTabKey }
 
 // —— Design Mode（D0 的 D 流：渲染层 store / UI，设计稿 §5.1 / §6.7 / §17.10）——
@@ -3703,6 +3704,18 @@ export interface AppState {
    */
   artifactDesign: Record<string, ArtifactDesignState>
   /**
+   * tokens lint 的缓存（D3-A Slice 6b），key = srcPath（与 artifactDesign 同一把钥匙）。
+   *
+   * 三条纪律（都由 lib/artifactLint.ts 的纯函数钉住，见 scripts/test-artifact-lint.mjs）：
+   *  · **每版只拉一次**：条目记着自己对应的版本，同版本再来就是缓存命中；
+   *  · **旧版本不覆盖新版本**：写回前比对请求序号（seq），晚到的旧响应直接丢弃；
+   *  · **不同版本不冒充**：条目版本 ≠ 当前版本时徽标退回骨架屏，而不是显示上一版的数字。
+   *
+   * 为什么按 srcPath 而不是 (id, version)：标签就是"用户在看的这一版"，钉住 v3 与跟随
+   * latest 的两个标签可以同时存在，缓存跟着标签走才不会互相顶掉（与设计态同一条理由）。
+   */
+  artifactLint: Record<string, ArtifactLintEntry>
+  /**
    * 属性面板的读模型（key = srcPath；D2-A）。
    *
    * 来源只有一个：预览页的 `__HAI_INSPECTOR__.selectionInfo()`（computed style 与文本
@@ -4332,6 +4345,16 @@ export interface AppState {
    * 每个入口各写一份就会出现"从这个菜单导出失败是静默的"。
    */
   exportArtifact(id: string, format: 'html' | 'markdown' | 'zip', version?: number): Promise<{ ok: boolean; error?: string; path?: string }>
+  /**
+   * 拉一次某个产物标签的 tokens lint 报告（D3-A Slice 6b；bridge `artifact_cmd_lint`）。
+   *
+   * 五种"不发请求"的情形都是刻意的（判定见 lib/artifactLint.ts 的 lintTargetOf）：
+   * 不是产物标签 / 不是 design / 没有版本号 / 改稿在途（等新版本）/ 同版本已拉过。
+   *
+   * force=true 只用于用户显式点「重新检查」：缓存命中不会自动刷新（lint 是只读的、
+   * 输入是**已发布的版本**，同一版本两次结果逐字段相同，重拉只是白跑一次 IPC）。
+   */
+  fetchArtifactLint(srcPath: string, opts?: { force?: boolean }): Promise<ArtifactLintFetchResult>
   fetchCron(): void // 拉取 cron_list → 更新 jobs + enabled/auto_clean
   fetchCronRuns(jobId?: string): void // 拉取运行账本（cron_runs）
   fetchCronRunDetail(jobId: string, runId: string): void // 拉取某次执行详情（cron_runs_detail）
@@ -4407,6 +4430,29 @@ export interface AppState {
 }
 
 const transport = getTransport()
+
+/**
+ * lint 的在途请求（D3-A Slice 6b）。
+ *
+ * 为什么放在**模块级**而不是 store 状态里：这是一份"谁在等"的登记表，写进 state 会让每次
+ * 请求多两次无关的重渲染，而 UI 需要的只有 loading/ready/error（在 artifactLint 里）。
+ * 键是 srcPath，值是这一版的那次请求 —— 同版本重复调用直接复用同一个 promise
+ * （React StrictMode 的 effect 双跑、两个组件同时挂载都只会发一次）。
+ */
+const lintInflight = new Map<string, { version: number; seq: number; promise: Promise<ArtifactLintFetchResult> }>()
+/** 请求序号：**只增**，store 用它挡"旧版本的响应晚到，盖掉新版本的报告"。 */
+let lintSeq = 0
+
+export interface ArtifactLintFetchResult {
+  ok: boolean
+  status: ArtifactLintEntry['status']
+  version: number
+  report?: ArtifactLintEntry['report']
+  error?: string
+  code?: string
+  /** 命中缓存（这一版已经拉过）—— 徽标据此不必再转一次骨架屏。 */
+  cached?: boolean
+}
 
 // __traceSpy：测试专用（Node 回归脚本 scripts/test-trace.mjs）—— 记录实际发出的命令，
 // 用于断言 trace 命令的 payload（如「加载更多」必须显式传 limit）。
@@ -11119,6 +11165,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   artifactUnread: {},
   artifactChipGone: {},
   artifactDesign: {},
+  artifactLint: {},
   artifactSelectionInfo: {},
   artifactDesignPatches: {},
   artifactDesignHistory: {},
@@ -14175,6 +14222,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       // 草稿计数跟着搬（面板会立刻按新 srcPath 重新发布一次；这里先清零，避免旧键
       // 永远留着"未保存"，把日后重新打开 vN 的画板切换误锁住）。
       const { [from]: _oldDirty, ...dirtyRest } = s.artifactDesignDirty
+      // lint 缓存**不搬**：搬过去意味着新版本标签上直接显示旧版本的错误数（版本已经前移，
+      // 那份报告不再描述眼前这一版）。新标签挂载时按新版本自己拉一次（每版只拉一次）。
+      const { [from]: _oldLint, ...lintRest } = s.artifactLint
       return {
         artifactDesign: d
           ? { ...designRest, [to]: { ...d, inspector: 'unknown' as const, enabled: false, busy: false } }
@@ -14186,6 +14236,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         artifactSelectionInfo: { ...infoRest, [to]: s.artifactSelectionInfo[from] },
         artifactDesignBusy: { ...busyRest, [to]: false },
         artifactDesignDirty: { ...dirtyRest, [to]: 0 },
+        artifactLint: lintRest,
       }
     })
   },
@@ -14532,6 +14583,128 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 在访达/资源管理器里定位导出文件：导出是"要给用户拿去用的"，只说成功不指路等于没说。
     void bridge?.showItemInFolder?.(r.path)
     return { ok: true, path: r.path }
+  },
+  // fetchArtifactLint：一个版本的 tokens lint（D3-A Slice 6b）—— 每版只拉一次。
+  //
+  // 失败**不弹 toast**：lint 是后台的旁路检查，用户没主动要求"现在检查"时弹一个错误条
+  // 只会打断工作。失败落在 artifactLint 条目的 error 上，徽标显示一个紧凑的错误入口
+  // （title + 浮层里写原因 + 重试），这才是"如实说"的正确位置。
+  fetchArtifactLint: async (srcPath, opts) => {
+    const st = get()
+    const art = artifactIdOfSrc(srcPath)
+    const listed = art ? st.artifacts.items.find((it) => it.id === art.id)?.type ?? '' : ''
+    const target = lintTargetOf({
+      srcPath,
+      // capability.type 是 preview 回执里的**能力事实**（design/html/slides/…），列表里的
+      // type 只是兜底：老 bridge 不回 design 信息时，至少别对非 design 白跑一次。
+      type: String(st.artifactDesign[srcPath]?.capability.type ?? '') || String(listed),
+      pinned: art?.version ?? 0,
+      viewVersion: Number(st.artifactViewMeta[srcPath]?.version ?? 0) || 0,
+      publishing: st.artifactDesignBusy[srcPath] === true,
+    })
+    if (!target.ok) {
+      // 不发请求的四种理由都**不写缓存**：前三种是"这个标签本来就不该有 lint"（写进去
+      // 会让徽标记住一个假的 unsupported），第四种是"再等等就有的"（版本前移后调用方
+      // 会带着新版本再来一次，见 ArtifactLintBadge 的 effect）。
+      const code = target.reason === 'not-design'
+        ? 'UNSUPPORTED'
+        : target.reason === 'publishing'
+          ? 'BUSY'
+          : 'BAD_REQUEST'
+      return { ok: false, status: 'idle', version: 0, code, error: target.reason }
+    }
+    const ws = String(st.workspace ?? '')
+    // 通道判定要在"工作区/在途"之前：没有通道时**必须**落一条 unsupported 缓存，否则
+    // 徽标会永远停在骨架屏上（浏览器档 / 旧 preload 都会走到这里）。
+    const call = typeof bridge?.artifactLint === 'function'
+      ? (req: { workspace: string; id: string; version?: number }) => bridge!.artifactLint!(req)
+      : typeof transport.artifactLint === 'function'
+        ? (req: { workspace: string; id: string; version?: number }) => transport.artifactLint!(req)
+        : null
+    if (!call) {
+      // Go 命令已实现，主进程 IPC/preload 的转发还没接通（见 transport/types.ts 的注释）。
+      // 能力缺失不是 lint 失败 —— 给每个设计标签挂一个永远打不开的坏徽标比不显示更糟，
+      // 所以徽标读到 unsupported 就不渲染。
+      const seq = ++lintSeq
+      set((s) => ({ artifactLint: { ...s.artifactLint, [srcPath]: { status: 'unsupported', version: target.version, seq, code: 'UNSUPPORTED' } } }))
+      return { ok: false, status: 'unsupported', version: target.version, code: 'UNSUPPORTED', error: 'artifactLint is not available in this build' }
+    }
+    if (!ws) {
+      // 没有工作区就发不出命令（bridge 必须绑定工作区）。落 error 而不是 idle：
+      // 停在骨架屏上等于"永远在查"，而真相是"这一版查不了"。
+      const seq = ++lintSeq
+      set((s) => ({ artifactLint: { ...s.artifactLint, [srcPath]: { status: 'error', version: target.version, seq, error: 'workspace is empty' } } }))
+      return { ok: false, status: 'error', version: target.version, code: 'BAD_REQUEST', error: 'workspace is empty' }
+    }
+    // 缓存命中：同一版本的结果是**确定的**（lint 只读已发布版本），重拉只是白跑一次
+    // bridge 往返。force 只给用户显式点「重新检查」用。
+    const cur = st.artifactLint[srcPath]
+    if (!opts?.force && cur && cur.version === target.version
+      && (cur.status === 'ready' || cur.status === 'error' || cur.status === 'unsupported')) {
+      return {
+        ok: cur.status === 'ready',
+        status: cur.status,
+        version: cur.version,
+        ...(cur.report ? { report: cur.report } : {}),
+        ...(cur.error ? { error: cur.error } : {}),
+        ...(cur.code ? { code: cur.code } : {}),
+        cached: true,
+      }
+    }
+    // 同版本在途 → 复用同一个 promise（StrictMode 双跑 / 两个徽标同时挂载都只发一次）。
+    const running = lintInflight.get(srcPath)
+    if (running && running.version === target.version) return running.promise
+    const seq = ++lintSeq
+    set((s) => ({ artifactLint: { ...s.artifactLint, [srcPath]: { status: 'loading', version: target.version, seq } } }))
+    const promise = (async (): Promise<ArtifactLintFetchResult> => {
+      let reply: ArtifactLintReply | undefined
+      // 两条入口的顺序是有意的：① 宿主 bridge（preload 直接给）—— 这条一接通就能用，
+      // 不需要再改 transport；② transport（electron transport 转发）—— IPC 接通后的
+      // 正规入口。上面已经确认至少有一条在（call 非空）。
+      try {
+        reply = await call({ workspace: ws, id: target.id, version: target.version })
+      } catch (e) {
+        reply = { ok: false, error: e instanceof Error ? e.message : String(e) }
+      }
+      const isReport = lintReplyLooksLikeReport(reply)
+      const code = String(reply?.code ?? '')
+      const status: ArtifactLintEntry['status'] = isReport ? 'ready' : code === 'UNSUPPORTED' ? 'unsupported' : 'error'
+      const report = isReport ? normalizeLintReply(reply, target.version) : undefined
+      const error = status === 'error' ? String(reply?.error ?? '').trim() || 'lint failed' : undefined
+      // 写回闸门：**只有这次请求仍是该 srcPath 上最新的一次**才允许覆盖。
+      // 反例：v3 标签上点了「重新检查」，同一瞬间发布把标签切到 v4 —— v3 的响应晚到
+      // 200ms，没有这道闸门就会把 v4 的骨架屏换成 v3 的错误数（而且看不出来）。
+      set((s) => {
+        const now = s.artifactLint[srcPath]
+        if (now && now.seq > seq) return {}
+        return {
+          artifactLint: {
+            ...s.artifactLint,
+            [srcPath]: {
+              status,
+              version: target.version,
+              seq,
+              ...(report ? { report } : {}),
+              ...(error ? { error } : {}),
+              ...(code ? { code } : {}),
+            },
+          },
+        }
+      })
+      return {
+        ok: status === 'ready',
+        status,
+        version: target.version,
+        ...(report ? { report } : {}),
+        ...(error ? { error } : {}),
+        ...(code ? { code } : {}),
+      }
+    })()
+    lintInflight.set(srcPath, { version: target.version, seq, promise })
+    void promise.finally(() => {
+      if (lintInflight.get(srcPath)?.seq === seq) lintInflight.delete(srcPath)
+    })
+    return promise
   },
   renameArtifact: async (id, title) => {
     const r = await transport.artifactRename({ id, title: title.trim() })

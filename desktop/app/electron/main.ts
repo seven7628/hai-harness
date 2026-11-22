@@ -2196,6 +2196,35 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       ...(runtimeErrors ? { runtimeErrors } : {}),
     }
   })
+  // tokens lint（D3-A Slice 4/6b）：只读报告。主进程只做形状校验 + 摊平 data；
+  // **不要**把 data.ok 覆盖到回执的 ok 上：报告里的 ok 是"没有 error 级问题"，而
+  // 命令成功是另一件事。前端用 counts/issues 的形状判报告（见 lib/artifactLint.ts）。
+  ipcMain.handle('artifact:lint', async (e, req: { workspace?: string; id?: string; version?: number } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const workspace = String(req?.workspace ?? '').trim()
+    const id = String(req?.id ?? '').trim()
+    if (!workspace) return { ok: false, error: 'artifact_lint: 缺少 workspace', code: 'BAD_REQUEST' }
+    if (!id) return { ok: false, error: 'artifact_lint: 缺少 id', code: 'BAD_REQUEST' }
+    const version = typeof req?.version === 'number' && req.version > 0 ? req.version : 0
+    const r = await sendArtifactCommand('artifact_cmd_lint', {
+      workspace, id, ...(version ? { version } : {}),
+    }, ARTIFACT_CMD_TIMEOUT_MS)
+    if (!r.ok) return { ok: false, error: r.error ?? 'lint 失败', ...(r.code ? { code: r.code } : {}) }
+    const d = r.data ?? {}
+    return {
+      ok: true,
+      ...(typeof d.artifact_id === 'string' ? { artifact_id: d.artifact_id } : {}),
+      ...(typeof d.version === 'number' ? { version: d.version } : {}),
+      ...(typeof d.version_id === 'string' ? { version_id: d.version_id } : {}),
+      ...(typeof d.kind === 'string' ? { kind: d.kind } : {}),
+      ...(Array.isArray(d.boards) ? { boards: d.boards.map((x) => String(x)) } : {}),
+      ...(d.counts && typeof d.counts === 'object' ? { counts: d.counts } : {}),
+      ...(Array.isArray(d.issues) ? { issues: d.issues } : {}),
+      truncated: d.truncated === true,
+      ...(d.tokens && typeof d.tokens === 'object' ? { tokens: d.tokens } : {}),
+      ...(Array.isArray(d.warnings) ? { warnings: d.warnings.map((x) => String(x)) } : {}),
+    }
+  })
   // 选区引用上报（S1 → bridge `artifact_cmd_selection`）：chip 列表 → 会话引用表。
   // **不拼正文**（D7）：正文由 bridge 在发送那一刻统一注入，重试/队列/历史回放才不会各拼一遍。
   ipcMain.handle('artifact:selection-set', async (e, req: { session_id?: string; workspace?: string; refs?: Record<string, unknown>[]; replace?: boolean } = {}) => {

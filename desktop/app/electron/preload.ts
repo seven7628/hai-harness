@@ -84,6 +84,32 @@ export interface ArtifactWriteReplyWire {
   error?: string
   code?: string
 }
+/** tokens lint（D3-A Slice 4/6b）：字段与 src/transport/types.ts 的 ArtifactLintReport 对齐。 */
+export interface ArtifactLintCountsWire { error: number; warn: number }
+export interface ArtifactLintIssueWire {
+  rule: string
+  severity: 'error' | 'warn' | string
+  file: string
+  line: number
+  col: number
+  message: string
+  snippet: string
+}
+export interface ArtifactLintReplyWire {
+  ok?: boolean
+  artifact_id?: string
+  version?: number
+  version_id?: string
+  kind?: string
+  boards?: string[]
+  counts?: ArtifactLintCountsWire
+  issues?: ArtifactLintIssueWire[]
+  truncated?: boolean
+  tokens?: Record<string, number>
+  warnings?: string[]
+  error?: string
+  code?: string
+}
 
 // 产物预览首跳（§10.1）：url 是**带签名**的首跳地址（10 分钟有效），viewToken 供 SSE 重连，
 // expiresAt（RFC3339）只是首跳有效期 —— 页面本身由视图 Cookie 接管，不能当"标签多久失效"。
@@ -442,6 +468,10 @@ const api = {
     ipcRenderer.invoke('artifact:list', req) as Promise<ArtifactListReplyWire>,
   artifactGet: (req: { id: string; version?: number }) =>
     ipcRenderer.invoke('artifact:get', req) as Promise<ArtifactGetReplyWire>,
+  // tokens lint（D3-A Slice 4/6b）：只读报告。主进程把 bridge 的 data 摊平，但**不**
+  // 把报告自带的 ok（=没有 error 级问题）覆盖成命令成功 —— 前端按 counts 判断。
+  artifactLint: (req: { workspace: string; id: string; version?: number }) =>
+    ipcRenderer.invoke('artifact:lint', req) as Promise<ArtifactLintReplyWire>,
   // 产物预览（§10）：拿签名 URL 交给内嵌视图（WebContentsView），**不是** iframe ——
   // 页面来自本地 HTTP 预览宿主（127.0.0.1 随机端口），Host/Origin 白名单在宿主侧。
   // session_id 随预览下传（§6.8 / B10）：预览宿主据此给选择事件标会话归属。

@@ -690,6 +690,77 @@ export interface ArtifactDesignSystemRef {
 }
 
 /**
+ * 一条 tokens lint 问题（D3-A Slice 4/6b，唯一实现见 artifacts/lint.go 的 LintIssue）。
+ *
+ * `rule` 是**协议**（L1_COLOR_LITERAL … L6_UNKNOWN_TOKEN）：前端/模型按它分支，改名等于改
+ * 协议，所以 UI 只做「规则 id → 文案」的查表，绝不在这里重新判定问题。
+ * `file` 是**工作区相对**路径，line/col 是 1 基字节列（与 data-src 同一口径）。
+ */
+export interface ArtifactLintIssue {
+  rule: string
+  severity: 'error' | 'warn' | string
+  file: string
+  line: number
+  col: number
+  message: string
+  snippet: string
+}
+
+/** 问题计数：只统计**实际回出去的**问题（counts 与 issues 永远对得上）。 */
+export interface ArtifactLintCounts {
+  error: number
+  warn: number
+}
+
+/**
+ * 一份 lint 报告（字段名是磁盘/命令契约，见 artifacts/lint.go 的 LintReport）。
+ *
+ * `ok` = **没有 error 级问题**（Go 侧 `rep.OK = counts.Error == 0`），**不是**"命令成功"。
+ * 这两件事必须分开：命令失败由 transport 的 `code`/`error` 表达，报告里的 ok 只回答
+ * "这一版干净吗"（见 lib/artifactLint.ts 的 lintReplyLooksLikeReport）。
+ */
+export interface ArtifactLintReport {
+  ok: boolean
+  artifact_id: string
+  version: number
+  version_id: string
+  kind: string
+  /** 被检查的画板 id（字典序）；没有画板时是 `[]`，不是 null。 */
+  boards: string[]
+  counts: ArtifactLintCounts
+  issues: ArtifactLintIssue[]
+  /** 问题被上限截断，或有画板没被扫描（200 文件 / 2MB 每文件 / 读盘失败）。 */
+  truncated: boolean
+  /** 设计系统的 token 分类计数（没有设计系统时为空对象）。 */
+  tokens: Record<string, number>
+  /** 报告级说明（没扫完 / 没有设计系统 …），与 issues 不是一回事。 */
+  warnings: string[]
+}
+
+/**
+ * lint 命令的回执：成功时就是一份 LintReport 的字段，失败时只有 error/code。
+ *
+ * 全部可选是刻意的 —— ① 失败回执没有报告字段；② 主进程的转发层（尚未接通，见下）
+ * 会把 data 摊平进回执，字段取舍属于它，前端不能假设形状齐全。判定"这是不是一份报告"
+ * 只认 lintReplyLooksLikeReport()，**不认 ok**（报告自带 ok = 没有 error 级问题）。
+ */
+export interface ArtifactLintReply {
+  ok?: boolean
+  artifact_id?: string
+  version?: number
+  version_id?: string
+  kind?: string
+  boards?: string[]
+  counts?: ArtifactLintCounts
+  issues?: ArtifactLintIssue[]
+  truncated?: boolean
+  tokens?: Record<string, number>
+  warnings?: string[]
+  error?: string
+  code?: string
+}
+
+/**
  * 设计模式能力（§3.3，唯一实现在 artifacts/design.go）。
  *
  * mode 是**能力**不是偏好：'none' 时 inspector 整块不可用（PDF/图片/SVG/设计画布等），
@@ -928,6 +999,23 @@ export interface Transport {
   artifactDesignApply(req: { workspace: string; id: string; base_version: number; ops: ArtifactDesignOp[]; session_id?: string }): Promise<ArtifactDesignApplyReply>
   /** 导出一个版本快照（html / markdown / zip）到 `<ws>/.artifacts/exports/`。 */
   artifactExport(req: { workspace: string; id: string; version?: number; format: string }): Promise<ArtifactExportReply>
+  /**
+   * 一个版本的 tokens lint 报告（D3-A Slice 6b；bridge `artifact_cmd_lint`）。
+   *
+   * **可选**，而且是本切片唯一没接通的一段：Go 侧命令（`artifactCmdLint`）已经实现，
+   * 但主进程的 IPC 通道（electron/main.ts 的 `artifact:lint`）与 preload 的转发还没做
+   * （Slice 6b 的范围只有渲染层）。所以：
+   *   · 旧 preload / 手机档 → 方法不存在，调用方按 UNSUPPORTED 处理（徽标不渲染），
+   *     不是"lint 失败"；
+   *   · 通道接通后这里一行都不用改，store 已经在等这个方法。
+   *
+   * 调用顺序见 store 的 fetchArtifactLint：先宿主 bridge（`DesktopApi.artifactLint`，
+   * preload 一接通就能用），再退到这条 transport 入口（electron transport 转发）。
+   *
+   * 只对 **design** 产物有意义：非 design 由 bridge 回 UNSUPPORTED（空报告会被读成
+   * "检查过了没问题"，见 artifacts/lint.go 的 ErrLintNotDesign）。
+   */
+  artifactLint?(req: { workspace: string; id: string; version?: number }): Promise<ArtifactLintReply>
   artifactCover(req: { id: string; version?: number }): Promise<ArtifactCoverReply>
   artifactRename(req: { id: string; title: string }): Promise<ArtifactWriteReply>
   artifactDelete(req: { id: string; deleteFiles?: boolean }): Promise<ArtifactWriteReply>

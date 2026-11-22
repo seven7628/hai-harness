@@ -16,7 +16,7 @@
  * `await import(...)` 之前注入，正是这个原因）。
  */
 
-import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply } from '../transport/types'
+import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactLintReply, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply } from '../transport/types'
 
 export type DesktopApi = {
   startupMark: (phase: string) => Promise<boolean>
@@ -152,6 +152,14 @@ export type DesktopApi = {
   artifactSelectionSet: (req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }) => Promise<ArtifactWriteReply>
   /** 导出一个版本快照（html / markdown / zip）。结果写在 `<ws>/.artifacts/exports/`。 */
   artifactExport: (req: { workspace: string; id: string; version?: number; format: string }) => Promise<ArtifactExportReply>
+  /**
+   * 一个版本的 tokens lint 报告（D3-A Slice 6b）。
+   *
+   * 可选：Go 侧 `artifact_cmd_lint` 已实现，但主进程 IPC 与 preload 的转发还没接通
+   * （本切片只铺渲染层）。方法不存在 ⇒ 这个构建没有 lint 能力，调用方按 UNSUPPORTED
+   * 处理（徽标不渲染），**不是**"lint 失败"。
+   */
+  artifactLint?: (req: { workspace: string; id: string; version?: number }) => Promise<ArtifactLintReply>
   artifactCover: (req: { id: string; version?: number }) => Promise<ArtifactCoverReply>
   artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReply>
   artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReply>

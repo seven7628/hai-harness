@@ -16065,6 +16065,329 @@ body.is-electron .page-head {
   .artifact-toolbar .at-boards:not(.at-board-chip) .at-boards-count { display: inline-block; }
   .artifact-toolbar .at-board-chip { display: none; }
 }
+/* —— D3-A Slice 6b tokens lint 徽标 ——
+   四个状态共用同一个 26px 高的小药丸（与画板切换同高同圆角）：骨架 / 计数 / 勾 / 错误入口。
+   为什么不是图标按钮：计数本身就是结论（「2」比一个红点有用），而"干净"不需要数字 ——
+   勾比 0 更短，也更少被误读成"零个检查"。错误态只换红边、不加红底：
+   它是"没查成"，不是"查出错"，不该比真的错误计数更响。 */
+.artifact-toolbar .at-lint {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--paper-2);
+  color: var(--text-2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.artifact-toolbar .at-lint:hover {
+  background: var(--paper-3);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.artifact-toolbar .at-lint:focus-visible {
+  outline: none;
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-weak) inset;
+}
+.artifact-toolbar .at-lint.open {
+  background: var(--paper-3);
+  border-color: var(--accent-border);
+  color: var(--text);
+}
+.artifact-toolbar .at-lint.loading { cursor: progress; }
+/* 干净状态刻意低调：工具条上最响的应该是"有错"，不是"没事"。 */
+.artifact-toolbar .at-lint.clean { color: var(--text-3); }
+.artifact-toolbar .at-lint.clean .at-lint-check { color: var(--accent); opacity: 0.8; }
+.artifact-toolbar .at-lint.error {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 34%, var(--border));
+}
+.artifact-toolbar .at-lint.error:hover {
+  background: color-mix(in srgb, var(--danger) 9%, var(--paper-2));
+  color: var(--danger);
+}
+.at-lint-count { display: inline-flex; align-items: center; gap: 4px; }
+.at-lint-count + .at-lint-count { margin-left: 1px; }
+.at-lint-num { font-size: 11px; font-weight: 600; }
+.at-lint-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+.at-lint-dot.err {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 14%, transparent);
+}
+.at-lint-dot.warn {
+  background: var(--warning);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 14%, transparent);
+}
+/* 骨架条：不做转圈 —— 这不是"在等用户"，是"后台在算"。 */
+.at-lint-skel {
+  display: inline-block;
+  width: 26px;
+  height: 6px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+.at-lint-skel.short { width: 14px; }
+/* 浮层：fixed + portal（与 .at-board-pop 同一套；z-index 只需压过右栏内部，
+   原生视图在 DOM 之上 ⇒ 打开期间由 WebTab 先 hide 视图）。 */
+.at-lint-pop {
+  position: fixed;
+  z-index: 90;
+  width: 348px;
+  max-width: calc(100vw - 16px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--paper-2);
+  box-shadow:
+    0 16px 40px rgba(0, 0, 0, 0.22),
+    0 1px 0 color-mix(in srgb, #fff 6%, transparent) inset;
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+.at-lint-pop:focus-visible { border-color: var(--accent-border); }
+.at-lint-pop-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px 0;
+}
+.at-lint-pop-title {
+  color: var(--text-3);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.at-lint-pop-ver { color: var(--text-3); font-size: 10.5px; }
+.at-lint-pop-spacer { flex: 1 1 auto; }
+.at-lint-pop-x {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.at-lint-pop-x:hover { background: var(--paper-3); color: var(--text); }
+.at-lint-pop-x:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--accent-weak) inset; }
+.at-lint-pop-counts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px;
+}
+.at-lint-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--paper-3);
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.at-lint-pill.err {
+  border-color: color-mix(in srgb, var(--danger) 30%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--paper-2));
+  color: var(--danger);
+}
+.at-lint-pill.warn {
+  border-color: color-mix(in srgb, var(--warning) 32%, var(--border));
+  background: color-mix(in srgb, var(--warning) 9%, var(--paper-2));
+  color: var(--text-2);
+}
+.at-lint-refresh {
+  margin-left: auto;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+.at-lint-refresh:hover { background: var(--paper-3); color: var(--accent); }
+.at-lint-refresh:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--accent-weak) inset; }
+.at-lint-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 10px;
+}
+/* 行是可聚焦的"位置"而不是按钮：回车复制位置（读列表的下一步就是去那一行看），
+   选中态用内描边而不是背景反色 —— 30 行里反色块会盖掉严重度的颜色。 */
+.at-lint-issue {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.at-lint-issue:hover { background: var(--paper-3); }
+.at-lint-issue.on {
+  background: var(--paper-3);
+  border-color: var(--border);
+  box-shadow: 0 0 0 2px var(--accent-weak) inset;
+}
+/* 行的焦点态就是 .on（roving tabindex 会同步 activeIdx）：不要再叠一层浏览器默认描边。 */
+.at-lint-issue:focus-visible { outline: none; }
+.at-lint-issue-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.at-lint-issue.error .at-lint-dot { background: var(--danger); }
+.at-lint-issue.warn .at-lint-dot { background: var(--warning); }
+.at-lint-rule {
+  flex: 0 0 auto;
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.at-lint-where {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: 10px;
+}
+.at-lint-msg {
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.at-lint-snip {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 10px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.at-lint-copied { flex: 0 0 auto; color: var(--accent); font-size: 10px; }
+.at-lint-copied.bad { color: var(--danger); }
+.at-lint-pop-note {
+  padding: 2px 6px;
+  color: var(--text-3);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+/* 「报告被截断」比普通说明更重要一档：它说的是"你看到的不是全部"。 */
+.at-lint-pop-note.warn { color: var(--warning); }
+.at-lint-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  color: var(--text-2);
+  font-size: 12px;
+}
+.at-lint-empty svg { flex: 0 0 auto; color: var(--accent); }
+.at-lint-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warning) 7%, transparent);
+}
+.at-lint-warnings-head {
+  color: var(--text-3);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.at-lint-warn { color: var(--text-2); font-size: 10.5px; line-height: 1.5; }
+.at-lint-pop-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 6px 0;
+  border-top: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.at-lint-pop-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px 4px;
+}
+.at-lint-pop-loading .at-lint-skel { width: 100%; height: 8px; }
+.at-lint-pop-loading .at-lint-skel.short { width: 45%; }
+.at-lint-pop-error {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px 8px;
+}
+.at-lint-pop-error-msg {
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.at-lint-retry {
+  align-self: flex-start;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--paper-3);
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+}
+.at-lint-retry:hover { border-color: var(--accent-border); color: var(--accent); }
+.at-lint-retry:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--accent-weak) inset; }
+
+/* lint 徽标的让位顺序与画板切换一致：先丢数字（点还在，精确数字在 title/aria 里），
+   再整体收起（面板拖到最窄时，宁可少一个入口，也不要挤掉导出/刷新）。
+   430px 是实测阈值：低于它时「类型 + v3 + 画板 + 徽标 + 设计 + 两个动作」开始互相顶。 */
+@container art-toolbar (max-width: 430px) {
+  .artifact-toolbar .at-lint-num { display: none; }
+}
+@container art-toolbar (max-width: 300px) {
+  .artifact-toolbar .at-lint { display: none; }
+}
 .artifact-quick { gap: 6px; padding-top: 6px; }
 .artifact-quick-btn {
   padding: 0 10px;
