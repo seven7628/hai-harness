@@ -117,6 +117,10 @@ export function electronTransport(): Transport {
       typeof d.artifactWhiteboardGet === 'function' ? d.artifactWhiteboardGet(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     artifactWhiteboardSave: (req) =>
       typeof d.artifactWhiteboardSave === 'function' ? d.artifactWhiteboardSave(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
+    artifactBoardGet: (req) =>
+      typeof d.artifactBoardGet === 'function' ? d.artifactBoardGet(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
+    artifactBoardSave: (req) =>
+      typeof d.artifactBoardSave === 'function' ? d.artifactBoardSave(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     artifactSelectionSet: (req) =>
       typeof d.artifactSelectionSet === 'function' ? d.artifactSelectionSet(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     artifactExport: (req) =>

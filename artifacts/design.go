@@ -8,6 +8,7 @@ package artifacts
 //
 //	HTML / SVG 壳：full + partial → reference
 //	Design：画板入口 full(DESIGN_OK)，其它入口/partial → reference(DESIGN_PARTIAL)
+//	Board：none(NOT_A_PAGE) —— board.json 是画布文档，不是页面（Workbench 另走入口）
 //	其余类型 → none
 //
 // 三条容易写错的地方（改之前先读）：
@@ -153,6 +154,18 @@ func DesignCapabilityFor(a Artifact, v ArtifactVersion, entry string, partial bo
 		return info
 	case TypeReact:
 		info.Mode, info.Reason = DesignNone, ReasonReactNoBuild
+		return info
+	case TypeBoard:
+		// Board 是 Design Workbench 的画布文档（board.json），**不是页面**：预览宿主
+		// 能把它当 JSON 文本打开，但没有可定位的 DOM/源码，设计模式一律 none。
+		//
+		// 为什么不走下面的"入口扩展名"兜底：那条路对 board.json 恰好也得到
+		// none(NOT_A_PAGE)，但结论取决于文件名；显式在 Type 层判，等于说"type=board
+		// 永远不是页面"—— 即使历史数据里有人把 board 的入口写成 index.html，也不会
+		// 突然变成可编辑的 HTML（fail closed）。
+		//
+		// 前端分流靠 info.Type=board（DesignInfo.Type 原样回填 a.Type），不是靠 reason。
+		info.Mode, info.Reason = DesignNone, ReasonNotAPage
 		return info
 	case TypeMarkdown:
 		info.Mode, info.Reason = DesignNone, ReasonMarkdownUnrendered

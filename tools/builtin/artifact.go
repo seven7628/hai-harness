@@ -386,6 +386,7 @@ func (s *artifactTools) publishBase() tools.BaseTool {
 			"For type=design the closure is the whole artifact root (the directory containing boards/), recursively: boards/, boards/assets/ and design.json must land in the same version; the response reports closure:\"design-recursive\". " +
 			"Design versions are stamped (each board element gets a stable data-nid) and the response reports kind:\"stamp\" when new ids were allocated, \"snapshot\" when only existing ids were reused. " +
 			"For type=whiteboard the entry must be named whiteboard.json and contain a scene JSON: {schema:1, elements:[{id,type,x,y,w,h,...}], arrows?:[...]}. elements is required; title and arrows may be omitted (title defaults to \"\", arrows to []). It is a structured board, NOT an HTML page — it has no HTML preview, and the desktop app reads/saves it through artifact_cmd_whiteboard_get/save. Publishing whiteboard.json with any other type is rejected. " +
+			"For type=board the entry must be named board.json and contain a BoardDoc JSON: {schema:1, nodes:[{id,kind,frame:{x,y,w,h},...}], edges?:[...]}. nodes is required (may be empty); title, edges and viewport may be omitted. kind is artifact|card|text|note|shape; artifact nodes must carry artifact:{artifactId,version>0,entry}; edges must reference existing node ids. It is a canvas document, NOT an HTML page — the desktop app reads/saves it through artifact_cmd_board_get/save. Publishing board.json with any other type, or type=board with another entry name, is rejected, and an invalid BoardDoc is never published. " +
 			"Publishing identical content again is a no-op and does NOT create a new version (idempotent, so scripts can call it freely). " +
 			"Returns {ok, artifact_id, version, version_id, files, total_bytes, closure, kind}. Failures return {ok:false, code, message} with code ENTRY_MISSING / ENTRY_OUTSIDE / TOO_LARGE.",
 		Params_: tools.Obj(map[string]any{
@@ -393,8 +394,8 @@ func (s *artifactTools) publishBase() tools.BaseTool {
 			"title": tools.Str("Optional human title for the artifact card. Omitted on later publishes keeps the existing title."),
 			"type": tools.Map{
 				"type":        "string",
-				"enum":        []string{artifacts.TypeHTML, artifacts.TypeMarkdown, artifacts.TypeSVG, artifacts.TypePDF, artifacts.TypeSlides, artifacts.TypeDesign, artifacts.TypeReact, artifacts.TypeWhiteboard},
-				"description": "Optional artifact type (§6.8 enum). Omit to infer from the entry (whiteboard.json → whiteboard, otherwise the entry extension; html by default).",
+				"enum":        []string{artifacts.TypeHTML, artifacts.TypeMarkdown, artifacts.TypeSVG, artifacts.TypePDF, artifacts.TypeSlides, artifacts.TypeDesign, artifacts.TypeReact, artifacts.TypeWhiteboard, artifacts.TypeBoard},
+				"description": "Optional artifact type (§6.8 enum). Omit to infer from the entry (board.json → board, whiteboard.json → whiteboard, otherwise the entry extension; html by default).",
 			},
 		}, "entry"),
 		CanParallel_: true,
@@ -454,6 +455,17 @@ func (t *artifactPublishTool) Call(_ context.Context, _ string, arguments string
 	} else if typ == artifacts.TypeWhiteboard {
 		return fail(codeInvalidArg, "type="+artifacts.TypeWhiteboard+" requires the entry to be named "+artifacts.WhiteboardFile), nil
 	}
+	// Board 闸门同理（Phase 1）：type 与入口文件名必须互相印证。只认 type 的话，
+	// 模型写 board.json 却传 type=html，版本库里会留下一份没校验过的"HTML Board"；
+	// 反过来 type=board 但入口是 index.html，artifact_cmd_board_get/save 按
+	// board.json 找文档，发布出去就是个打不开的卡片。
+	if artifacts.IsBoardEntry(rel) {
+		if typ != artifacts.TypeBoard {
+			return fail(codeInvalidArg, "entry "+rel+" is a board doc and must be published with type="+artifacts.TypeBoard+" (got "+typ+")"), nil
+		}
+	} else if typ == artifacts.TypeBoard {
+		return fail(codeInvalidArg, "type="+artifacts.TypeBoard+" requires the entry to be named "+artifacts.BoardFile), nil
+	}
 	// 白板场景必须 fail closed：模型可以直接 write_file 出一份 elements:null 的 JSON，
 	// 若放它进版本库，桌面端打开只会得到一块空板。校验与 artifact_cmd_whiteboard_save
 	// 共用同一个 ValidateWhiteboardScene（错误文案也一致）。
@@ -463,6 +475,18 @@ func (t *artifactPublishTool) Call(_ context.Context, _ string, arguments string
 			return fail(codePublishFailed, "读取 whiteboard.json 失败: "+rerr.Error()), nil
 		}
 		if verr := artifacts.ValidateWhiteboardScene(raw); verr != nil {
+			return fail(codeInvalidArg, verr.Error()), nil
+		}
+	}
+	// Board 文档同样 fail closed：board.json 是 nodes+edges 的结构化文档，一份 schema
+	// 不对/悬空引用的文档进版本库，桌面端画布会静默少东西。校验与
+	// artifact_cmd_board_save 共用同一个 ValidateBoardDoc（错误文案也一致）。
+	if typ == artifacts.TypeBoard {
+		raw, rerr := os.ReadFile(entryAbs)
+		if rerr != nil {
+			return fail(codePublishFailed, "读取 board.json 失败: "+rerr.Error()), nil
+		}
+		if verr := artifacts.ValidateBoardDoc(raw); verr != nil {
 			return fail(codeInvalidArg, verr.Error()), nil
 		}
 	}

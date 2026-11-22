@@ -711,6 +711,34 @@ export interface ArtifactWhiteboardSaveReply {
 }
 
 /**
+ * Board 文档（Design Workbench Phase 1）：board.json 的**原样 JSON**，不在前端做类型收窄。
+ * 节点/边的强类型属于 Board 纯模型（Phase 1 的 src/lib/board.ts）；这里只保证能安全地
+ * 交给它。与 `ArtifactBoard`（Design 里的一块 HTML 画板）不是同一个概念。
+ */
+export interface ArtifactBoardGetReply {
+  ok: boolean
+  id?: string
+  version?: number
+  versionId?: string
+  entry?: string
+  board?: Record<string, unknown>
+  error?: string
+  code?: string
+}
+
+/** Board 保存：落盘 + 发布新版本；baseVersion 用于 CAS（冲突时 UI 提示重载）。 */
+export interface ArtifactBoardSaveReply {
+  ok: boolean
+  version?: number
+  versionId?: string
+  entry?: string
+  /** VERSION_CONFLICT 时的服务端版本（bridge 的 current_version）。 */
+  currentVersion?: number
+  error?: string
+  code?: string
+}
+
+/**
  * 一块设计画板（D3-A Slice 1）。entry 是**工作区相对**路径（如
  * `artifacts/landing/boards/home.html`），不是产物内相对路径；前端拼预览 URL 时
  * 交给 artifactPreview 的 entry 参数（bridge 两种写法都认）。
@@ -1014,6 +1042,10 @@ export interface Transport {
   artifactWhiteboardGet(req: { workspace: string; id: string; version?: number }): Promise<ArtifactWhiteboardGetReply>
   /** 写 whiteboard.json + 发布新版本；baseVersion 是 CAS 基准（0/缺省 = 不校验）。 */
   artifactWhiteboardSave(req: { workspace: string; id: string; baseVersion?: number; scene: Record<string, unknown> }): Promise<ArtifactWhiteboardSaveReply>
+  /** 读 board.json（精确版本；缺省 Latest）。Board 文档在 bridge 侧过 ValidateBoardDoc。 */
+  artifactBoardGet(req: { workspace: string; id: string; version?: number }): Promise<ArtifactBoardGetReply>
+  /** 写 board.json + 发布新版本；baseVersion 是 CAS 基准（0/缺省 = 不校验）。 */
+  artifactBoardSave(req: { workspace: string; id: string; baseVersion?: number; board: Record<string, unknown> }): Promise<ArtifactBoardSaveReply>
   /**
    * 在产物预览视图里跑一段表达式（Design Mode 的读样式/量尺寸，§17.9）。
    *

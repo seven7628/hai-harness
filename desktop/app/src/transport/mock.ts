@@ -2750,6 +2750,22 @@ class MockTransport implements Transport {
   async artifactWhiteboardSave(req: { workspace: string; id: string; baseVersion?: number; scene: Record<string, unknown> }) {
     return { ok: true, version: (req.baseVersion ?? 0) + 1, versionId: 'mock-whiteboard-next', entry: 'artifacts/mock/whiteboard.json' }
   }
+  // Board（mock）：浏览器档返回一份最小 BoardDoc，保存只推进版本号；桌面档由 bridge 负责。
+  async artifactBoardGet(req: { workspace: string; id: string; version?: number }) {
+    return {
+      ok: true, id: req.id, version: req.version && req.version > 0 ? req.version : 1,
+      versionId: 'mock-board', entry: 'artifacts/mock/board.json',
+      board: {
+        schema: 1, title: 'Mock Board',
+        viewport: { x: 0, y: 0, k: 1 },
+        nodes: [{ id: 'n1', kind: 'card', frame: { x: 40, y: 60, w: 220, h: 120 }, title: '卡片', body: 'mock' }],
+        edges: [],
+      },
+    }
+  }
+  async artifactBoardSave(req: { workspace: string; id: string; baseVersion?: number; board: Record<string, unknown> }) {
+    return { ok: true, version: (req.baseVersion ?? 0) + 1, versionId: 'mock-board-next', entry: 'artifacts/mock/board.json' }
+  }
   // 导出（mock）：浏览器档不真写盘，返回一条可断言的路径（前端据此弹"已导出"toast）。
   // 错误码路径用一个显式的假 id 触发，便于 e2e 验"失败不静默"。
   async artifactExport(req: { workspace: string; id: string; version?: number; format: string }): Promise<ArtifactExportReply> {

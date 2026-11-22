@@ -67,6 +67,11 @@ func TestDesignCapabilityMatrix(t *testing.T) {
 		{"design board entry", "artifacts/landing/boards/home.html", TypeDesign, false, DesignFull, ReasonDesignOK, true},
 		{"design board partial", "artifacts/landing/boards/home.html", TypeDesign, true, DesignReference, ReasonDesignPartial, false},
 		{"slides", "deck.json", TypeSlides, false, DesignNone, ReasonSlidesDeferred, false},
+		// Board 是画布文档（board.json），不是页面：预览能打开 JSON，但没有可定位的
+		// DOM/源码，设计模式一律 none。入口即使叫 index.html 也一样（fail closed，
+		// 历史数据里 type=board 的入口写错也不该突然变成可编辑的 HTML）。
+		{"board", "artifacts/bd/board.json", TypeBoard, false, DesignNone, ReasonNotAPage, false},
+		{"board html entry", "index.html", TypeBoard, false, DesignNone, ReasonNotAPage, false},
 		// 图片入口：InferType 给的是 html，能力判定必须自己认出它不是页面。
 		{"png", "shot.png", "", false, DesignNone, ReasonImageDocument, false},
 		{"jpeg", "shot.JPEG", TypeHTML, false, DesignNone, ReasonImageDocument, false},

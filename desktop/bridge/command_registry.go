@@ -301,6 +301,27 @@ const (
 	// 已经够（InferType 认 whiteboard.json），多一条工具只是多一处场景校验的实现。
 	CmdArtifactWhiteboardSave Command = "artifact_cmd_whiteboard_save"
 
+	// CmdArtifactBoardGet 读一个 Board 版本的文档（Design Workbench Phase 1，计划 §3.4）。
+	//
+	// 只读：入参 {workspace, id, version?}（version 缺省 = Latest），回
+	// {ok, id, version, versionId, entry, board}。board 是**版本快照里那份原始 JSON**
+	// （不重排、不缩进）：前端把它当文档打开，任何重编码都会让"保存"变成一次假 diff。
+	// 与 whiteboard_get 的差别不只是字段名：board.json 是 nodes+edges，读出来必须过
+	// ValidateBoardDoc（坏文档 fail closed → BOARD_INVALID），文件不在这一版里 →
+	// BOARD_NOT_FOUND。手机端 allowlist 默认拒绝（同其余产物命令）。
+	CmdArtifactBoardGet Command = "artifact_cmd_board_get"
+
+	// CmdArtifactBoardSave 把前端编辑后的 Board 文档落盘并发布新版本（Phase 1）。
+	//
+	// 写类：入参 {workspace, id, base_version?, board}。base_version 给了就必须等于
+	// Latest（否则 VERSION_CONFLICT + current_version，前端提示"这一版已过期"），
+	// 缺省 = 不校验（首次保存/明确覆盖）。写的是**源码** `board.json`，新版本一律经
+	// Store.PublishCollected 产生 —— 与 artifact_cmd_publish 同一条写序，失败回滚旧字节。
+	//
+	// 为什么不给 Agent 加一条 board_apply 工具：模型侧用 write_file + artifact_publish
+	// 已经够（InferType 认 board.json），Phase 1 只做 get/save；结构化 BoardOp 是 Phase 3。
+	CmdArtifactBoardSave Command = "artifact_cmd_board_save"
+
 	// CmdArtifactPreviewEvalResult 预览视图内 JS 求值的**回包**（内部命令，仅渲染层用）。
 	//
 	// 为什么不进 UI 的 command 白名单：它没有用户语义，只有"把结果交回等待中的工具"。

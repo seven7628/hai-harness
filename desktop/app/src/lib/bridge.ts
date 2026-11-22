@@ -139,6 +139,9 @@ export type DesktopApi = {
   /** 结构化白板：读/写 whiteboard.json（D3-B）。 */
   artifactWhiteboardGet: (req: { workspace: string; id: string; version?: number }) => Promise<import('../transport/types').ArtifactWhiteboardGetReply>
   artifactWhiteboardSave: (req: { workspace: string; id: string; baseVersion?: number; scene: Record<string, unknown> }) => Promise<import('../transport/types').ArtifactWhiteboardSaveReply>
+  /** Board 文档（Design Workbench Phase 1）：读/写 board.json。 */
+  artifactBoardGet: (req: { workspace: string; id: string; version?: number }) => Promise<import('../transport/types').ArtifactBoardGetReply>
+  artifactBoardSave: (req: { workspace: string; id: string; baseVersion?: number; board: Record<string, unknown> }) => Promise<import('../transport/types').ArtifactBoardSaveReply>
   /**
    * 在产物预览视图里求值 / 截图（Design Mode，§17.9）。主进程持视图，渲染层只有 srcPath
    * （`artifact:<id>[@vN]`）这一把钥匙 —— 没有任何 WebContents 句柄过桥。

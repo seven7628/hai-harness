@@ -91,6 +91,20 @@ const (
 	// 为什么不复用 NOT_FOUND：产物在、版本也在，缺的只是**那份场景文件**（例如从
 	// index.html 发布过的旧版本）。前端要能分开说"这个产物没了"与"这一版不是白板"。
 	codeWhiteboardNotFound = "WHITEBOARD_NOT_FOUND"
+	// codeBoardNotFound 这一版里没有 board.json（Design Workbench Phase 1）。
+	//
+	// 与 WHITEBOARD_NOT_FOUND 同一口径：产物在、版本也在，缺的只是**那份文档文件**
+	// （例如 type=board 但入口是 index.html 的版本）。前端要能分开说"产物没了"与
+	// "这一版不是 Board"。
+	codeBoardNotFound = "BOARD_NOT_FOUND"
+	// codeBoardInvalid board.json 在、字节也读得出来，但不是合法 BoardDoc（schema/
+	// 节点 id/frame/引用不合法）。
+	//
+	// 为什么不复用 BOARD_NOT_FOUND：缺文件与坏文档的修法完全不同 —— 前者换版本/重新
+	// 发布，后者是数据坏了（可能有人手改过源码）。也不能像白板那样把坏文档当 ok 回给
+	// 前端：Board 是结构化文档，缺节点/悬空边会让画布静默少东西，用户再保存就把坏
+	// 文档固化了（fail closed）。
+	codeBoardInvalid = "BOARD_INVALID"
 )
 
 // errArtifactStoreReadOnly 只有"另一个实例持有写锁"这一种 (R13)，与
@@ -133,6 +147,10 @@ func (m *manager) dispatchArtifactCommands(c command) bool {
 		m.artifactCmdWhiteboardGet(c)
 	case CmdArtifactWhiteboardSave:
 		m.artifactCmdWhiteboardSave(c)
+	case CmdArtifactBoardGet:
+		m.artifactCmdBoardGet(c)
+	case CmdArtifactBoardSave:
+		m.artifactCmdBoardSave(c)
 	case CmdArtifactPreviewEvalResult:
 		m.artifactCmdPreviewEvalResult(c)
 	case CmdArtifactPreviewShotResult:
@@ -2326,25 +2344,107 @@ func sameArtifactPath(a, b string) bool {
 	return filepath.Join(pa, filepath.Base(ca)) == filepath.Join(pb, filepath.Base(cb))
 }
 
-// ——————————————————— whiteboard（Whiteboard Slice 2，计划 §6） ———————————————————
+// ——————————————————— whiteboard / board（结构化文档命令） ———————————————————
+
+// artifactDocCommand 描述一类"入口是一份 JSON 文档"的产物命令（whiteboard.json / board.json）。
+//
+// 为什么抽成一份而不是复制两套 get/save：这里的路径推导、CAS、原子写、回滚、闭包、
+// 发布与事件是**安全逻辑**。复制之后，修好白板的一条漏洞不会自动修好 Board —— 两套
+// 写序必然在某次改动后分叉（"白板回滚了、Board 没回滚"是用户会真的丢数据的那种分叉）。
+// 两个 spec 只保留真正的差异：类型、入口文件名、字段名、校验函数、错误码、文案名词。
+//
+// 加一种新文档类型时只允许加数据（spec），不要在 artifactCmdDocGet/Save 里写 if。
+type artifactDocCommand struct {
+	typ     string
+	file    string
+	rootFor func(entry string) string
+	// validateGet get 路径的文档校验；nil = 只校验 JSON 可解析。
+	//
+	// 白板是 nil：旧场景的语义问题（未知元素 type 之类）由前端模型按缺省值兜底，
+	// 把它升级成命令失败会让"能打开的白板"突然打不开（回归）。
+	// Board 不是 nil：结构化文档缺节点/悬空边会让画布静默少东西，必须 fail closed。
+	validateGet func(raw []byte) error
+	// validateSave save 路径的文档校验（两条命令都必调，非法文档一律 BAD_REQUEST）。
+	validateSave func(raw []byte) error
+	// entryOK 入口文件名校验（nil = 不校验，保留旧白板的行为）。
+	//
+	// Board 必须非 nil：写盘位置是 BoardRootFor(entry)/board.json，若 entry 本身不是
+	// board.json，保存成功也会留下一个"声明入口 ≠ 文档入口"的产物（预览打开 index.html，
+	// Board 命令读 board.json），属于坏数据，fail closed。
+	entryOK func(entry string) bool
+	// label 错误文案里的类型名（"白板" / " Board"）。英文带前导空格是排版：
+	// 中文文案里"不是Board"要写成"不是 Board"。
+	label string
+	// getNoun get 的错误文案里的文档名词（"场景" / "Board 文档"）。
+	getNoun string
+	// saveNoun save 的错误文案里的文档名词（"场景" / "文档"）。
+	saveNoun string
+	// writeTarget save 的"不能写入<writeTarget>"（"白板场景" / "Board 文档"）。
+	writeTarget string
+	// docDesc "…为空（必须是<docDesc>）"里的说明。
+	docDesc string
+	// payloadKey / replyKey 请求与回执里的文档字段（scene / board）。
+	payloadKey string
+	replyKey   string
+	// notFoundCode 这一版里没有 <file>；invalidCode 文件在但内容不合法（仅 get）。
+	notFoundCode string
+	invalidCode  string
+}
+
+// whiteboardDocCommand 旧白板（Whiteboard Slice 2，计划 §6）。
+//
+// 行为与抽 helper 之前逐字一致：入口 whiteboard.json、type=whiteboard、
+// WHITEBOARD_NOT_FOUND、get 只校验 JSON 可解析（不校验场景语义）。
+var whiteboardDocCommand = artifactDocCommand{
+	typ:          artifacts.TypeWhiteboard,
+	file:         artifacts.WhiteboardFile,
+	rootFor:      artifacts.WhiteboardRootFor,
+	validateSave: artifacts.ValidateWhiteboardScene,
+	label:        "白板",
+	getNoun:      "场景",
+	saveNoun:     "场景",
+	writeTarget:  "白板场景",
+	docDesc:      "白板场景对象",
+	payloadKey:   "scene",
+	replyKey:     "scene",
+	notFoundCode: codeWhiteboardNotFound,
+	invalidCode:  codeWhiteboardNotFound,
+}
 
 // artifactCmdWhiteboardGet `artifact_cmd_whiteboard_get`：读一个白板版本的场景（只读）。
 //
+// 实现与 board_get 共用 artifactCmdDocGet（读序、路径推导、错误码翻译只有一份）。
+func (m *manager) artifactCmdWhiteboardGet(c command) {
+	m.artifactCmdDocGet(c, whiteboardDocCommand)
+}
+
+// artifactCmdWhiteboardSave `artifact_cmd_whiteboard_save`：场景落盘 + 发布新版本。
+//
+// 实现与 board_save 共用 artifactCmdDocSave（写序、CAS、回滚只有一份）。
+func (m *manager) artifactCmdWhiteboardSave(c command) {
+	m.artifactCmdDocSave(c, whiteboardDocCommand)
+}
+
+// artifactCmdDocGet 读一个"入口是 JSON 文档"的产物版本（只读）。
+//
 // 入参 `{workspace, id, version?}`（version 缺省 = Latest）；回执
-// `{ok, id, version, versionId, entry, scene}`。字段名是 **camelCase 的 versionId**：
-// 这条命令的消费方是白板页面（`ArtifactWhiteboardGetReply.versionId`），与产物管理页
-// 那几条的 `version_id` 不是同一个前端类型，不要为了"看起来统一"改掉它。
+// `{ok, id, version, versionId, entry, <replyKey>}`。字段名是 **camelCase 的 versionId**：
+// 这条命令的消费方是编辑器页面（`ArtifactWhiteboardGetReply.versionId` /
+// `ArtifactBoardGetReply.versionId`），与产物管理页那几条的 `version_id` 不是同一个
+// 前端类型，不要为了"看起来统一"改掉它。
 //
 // 判定顺序固定（每一种失败都有独立的码）：
 //  1. 产物必须存在且属于这个工作区 —— NOT_FOUND；
-//  2. type 必须是 whiteboard —— 否则 BAD_REQUEST（产物在，只是不是白板；说 NOT_FOUND
-//     会让前端以为卡片被删了）；
+//  2. type 必须匹配 —— 否则 BAD_REQUEST（产物在，只是类型不对；说 NOT_FOUND 会让
+//     前端以为卡片被删了）；
 //  3. 版本必须在 —— VERSION_GONE（被保留策略回收）；
-//  4. whiteboard.json 必须在**这一版的快照里** —— WHITEBOARD_NOT_FOUND。
+//  4. <file> 必须在**这一版的快照里** —— notFoundCode；
+//  5. 字节必须是合法 JSON；spec.validateGet 非 nil 时还要通过文档校验 ——
+//     文档在但内容不合法 → invalidCode（fail closed，绝不把坏文档当 ok 回给前端）。
 //
 // 读的是版本快照而不是磁盘（§16.2 约束 1）：用户回看 v3 时必须看到 v3 的字节，否则
 // "看旧版本"和"看当前文件"会给出同一个结果，版本库就成了摆设。
-func (m *manager) artifactCmdWhiteboardGet(c command) {
+func (m *manager) artifactCmdDocGet(c command, spec artifactDocCommand) {
 	ws, wsKey, ok := m.artifactWorkspace(c)
 	if !ok {
 		return
@@ -2373,8 +2473,8 @@ func (m *manager) artifactCmdWhiteboardGet(c command) {
 		m.respCode(c, false, "产物不存在: "+rawID, codeArtifactNotFound, nil)
 		return
 	}
-	if a.Type != artifacts.TypeWhiteboard {
-		m.respCode(c, false, "这个产物不是白板（type="+a.Type+"）", codeArtifactBadRequest, nil)
+	if a.Type != spec.typ {
+		m.respCode(c, false, "这个产物不是"+spec.label+"（type="+a.Type+"）", codeArtifactBadRequest, nil)
 		return
 	}
 	version := intNum(c.Payload, "version", a.Latest)
@@ -2390,24 +2490,32 @@ func (m *manager) artifactCmdWhiteboardGet(c command) {
 		artifactRespErr(c, m, merr)
 		return
 	}
-	// manifest 的键是**工作区相对**路径，WhiteboardFile 只是文件名：拼上根目录才是
+	// manifest 的键是**工作区相对**路径，spec.file 只是文件名：拼上根目录才是
 	// 版本里的那个键（ReadVersionFile 不做"入口目录相对 → 工作区相对"的换算）。
-	rel := path.Join(artifacts.WhiteboardRootFor(a.Entry), artifacts.WhiteboardFile)
+	rel := path.Join(spec.rootFor(a.Entry), spec.file)
 	b, rerr := st.ReadVersionFile(id, version, rel)
 	if rerr != nil {
 		if errors.Is(rerr, artifacts.ErrFileNotFound) {
-			m.respCode(c, false, "这一版里没有 "+rel+"（不是白板版本）", codeWhiteboardNotFound, nil)
+			m.respCode(c, false, "这一版里没有 "+rel+"（不是"+spec.label+"版本）", spec.notFoundCode, nil)
 			return
 		}
 		artifactRespErr(c, m, rerr)
 		return
 	}
 	if !json.Valid(b) {
-		// 场景坏了（手改过源码、或被别的路径发布进来的非 JSON）：不能当 json.RawMessage
+		// 文档坏了（手改过源码、或被别的路径发布进来的非 JSON）：不能当 json.RawMessage
 		// 塞进回包 —— writeLine 的 json.Marshal 会失败，那条响应会**静默消失**，
 		// 前端永远等不到回包（比一个明确的错误码糟得多）。
-		m.respCode(c, false, "whiteboard.json 不是合法 JSON，无法作为场景返回", codeWhiteboardNotFound, nil)
+		m.respCode(c, false, spec.file+" 不是合法 JSON，无法作为"+spec.getNoun+"返回", spec.notFoundCode, nil)
 		return
+	}
+	if spec.validateGet != nil {
+		if verr := spec.validateGet(b); verr != nil {
+			// fail closed：字节读得出来不等于能用。前端拿到坏文档会按缺省值画出半块
+			// 板子，用户再保存一次就把坏文档固化了。
+			m.respCode(c, false, spec.file+" 不合法: "+verr.Error(), spec.invalidCode, nil)
+			return
+		}
 	}
 	m.resp(c, true, "", map[string]any{
 		"ok":        true,
@@ -2415,15 +2523,15 @@ func (m *manager) artifactCmdWhiteboardGet(c command) {
 		"version":   version,
 		"versionId": man.VersionID,
 		"entry":     a.Entry,
-		// 原样字节：不重排、不缩进。前端把 scene 当文档，任何重编码都会让"保存"
+		// 原样字节：不重排、不缩进。前端把文档当真相源，任何重编码都会让"保存"
 		// 变成一次假 diff（用户改了一个字，整份文件都变了）。
-		"scene": json.RawMessage(b),
+		spec.replyKey: json.RawMessage(b),
 	})
 }
 
-// artifactCmdWhiteboardSave `artifact_cmd_whiteboard_save`：场景落盘 + 发布新版本。
+// artifactCmdDocSave 把前端编辑后的文档落盘 + 发布新版本。
 //
-// 入参 `{workspace, id, base_version?, scene, session_id?}`；回执
+// 入参 `{workspace, id, base_version?, <payloadKey>, session_id?}`；回执
 // `{ok, version, versionId, entry}`。
 //
 // 写序与 artifact_cmd_publish / design_apply 完全一致（§5.7 唯一写序）：
@@ -2434,7 +2542,7 @@ func (m *manager) artifactCmdWhiteboardGet(c command) {
 // 还不知道版本号，强制它先 get 一次只是多一个来回）；>0 且 != Latest → VERSION_CONFLICT
 // 并回 current_version，前端提示"这一版已过期，请刷新"。所以它不是可选的严谨性，
 // 而是"用户眼前这一版"的 CAS 基准。
-func (m *manager) artifactCmdWhiteboardSave(c command) {
+func (m *manager) artifactCmdDocSave(c command, spec artifactDocCommand) {
 	ws, wsKey, ok := m.artifactWorkspace(c)
 	if !ok {
 		return
@@ -2448,14 +2556,14 @@ func (m *manager) artifactCmdWhiteboardSave(c command) {
 		m.respCode(c, false, "id 为空", codeArtifactBadRequest, nil)
 		return
 	}
-	scene, derr := whiteboardSceneBytes(c.Payload["scene"])
+	doc, derr := artifactDocBytes(c.Payload[spec.payloadKey], spec)
 	if derr != nil {
 		m.respCode(c, false, derr.Error(), codeArtifactBadRequest, nil)
 		return
 	}
-	// 场景不合法 = 请求形状错误（BAD_REQUEST），不是 ENTRY_OUTSIDE/TOO_LARGE：
+	// 文档不合法 = 请求形状错误（BAD_REQUEST），不是 ENTRY_OUTSIDE/TOO_LARGE：
 	// 前端/模型据 message 改 JSON 后重试，换一个码只会让它去查别的地方。
-	if verr := artifacts.ValidateWhiteboardScene(scene); verr != nil {
+	if verr := spec.validateSave(doc); verr != nil {
 		m.respCode(c, false, verr.Error(), codeArtifactBadRequest, nil)
 		return
 	}
@@ -2477,8 +2585,14 @@ func (m *manager) artifactCmdWhiteboardSave(c command) {
 		m.respCode(c, false, "产物不存在: "+rawID, codeArtifactNotFound, nil)
 		return
 	}
-	if a.Type != artifacts.TypeWhiteboard {
-		m.respCode(c, false, "这个产物不是白板（type="+a.Type+"），不能写入白板场景", codeArtifactBadRequest, nil)
+	if a.Type != spec.typ {
+		m.respCode(c, false, "这个产物不是"+spec.label+"（type="+a.Type+"），不能写入"+spec.writeTarget, codeArtifactBadRequest, nil)
+		return
+	}
+	if spec.entryOK != nil && !spec.entryOK(a.Entry) {
+		// 入口不是文档文件：写盘位置由 BoardRootFor(entry) 推导，保存会成功但产物
+		// 永远处于"声明入口 ≠ 文档入口"的状态。这不是可修的数据，只能重新发布。
+		m.respCode(c, false, "产物入口不是 "+spec.file+"（entry="+a.Entry+"），不能保存"+spec.writeTarget, codeArtifactBadRequest, nil)
 		return
 	}
 	base := intNum(c.Payload, "base_version", 0)
@@ -2487,9 +2601,9 @@ func (m *manager) artifactCmdWhiteboardSave(c command) {
 			map[string]any{"current_version": a.Latest})
 		return
 	}
-	// 写盘位置由入口推导（WhiteboardRootFor 是唯一实现），再过一次工作区包含校验：
+	// 写盘位置由入口推导（rootFor 是唯一实现），再过一次工作区包含校验：
 	// 产物 entry 来自版本库的 meta.json，而 meta 在磁盘上（用户可改），不能默认它干净。
-	rel := path.Join(artifacts.WhiteboardRootFor(a.Entry), artifacts.WhiteboardFile)
+	rel := path.Join(spec.rootFor(a.Entry), spec.file)
 	abs, jerr := artifactJoinWorkspace(ws, rel)
 	if jerr != nil {
 		m.respCode(c, false, jerr.Error(), codeArtifactEntryOutside, nil)
@@ -2498,14 +2612,14 @@ func (m *manager) artifactCmdWhiteboardSave(c command) {
 	old, rerr := os.ReadFile(abs)
 	hadOld := rerr == nil
 	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-		m.respCode(c, false, "读取现有场景失败: "+rerr.Error(), codeArtifactBadRequest, nil)
+		m.respCode(c, false, "读取现有"+spec.saveNoun+"失败: "+rerr.Error(), codeArtifactBadRequest, nil)
 		return
 	}
-	if werr := artifactWriteFileAtomic(abs, scene); werr != nil {
-		m.respCode(c, false, "写场景失败: "+werr.Error(), codeArtifactBadRequest, nil)
+	if werr := artifactWriteFileAtomic(abs, doc); werr != nil {
+		m.respCode(c, false, "写"+spec.saveNoun+"失败: "+werr.Error(), codeArtifactBadRequest, nil)
 		return
 	}
-	// 回滚 = 恢复旧字节；本来没有这个文件时**删掉**它 —— 留着一个没发布过的场景，
+	// 回滚 = 恢复旧字节；本来没有这个文件时**删掉**它 —— 留着一个没发布过的文档，
 	// 下一次 publish（Agent 或用户）会把它一起带进版本，失败就变成了静默的副作用。
 	rollback := func() {
 		if hadOld {
@@ -2515,8 +2629,8 @@ func (m *manager) artifactCmdWhiteboardSave(c command) {
 		_ = os.Remove(abs)
 	}
 
-	// 闭包与 artifact_cmd_publish 同一实现：非 design 只收入口所在目录（白板的根就是
-	// 入口的父目录，场景与同目录的静态资源一起进这一版）。
+	// 闭包与 artifact_cmd_publish 同一实现：非 design 只收入口所在目录（文档的根就是
+	// 入口的父目录，文档与同目录的静态资源一起进这一版）。
 	files, closure, cerr := artifacts.CollectClosure(ws, a.Entry, a.Type)
 	if cerr != nil {
 		rollback()
@@ -2530,7 +2644,7 @@ func (m *manager) artifactCmdWhiteboardSave(c command) {
 		}
 		return
 	}
-	// Title 沿用已有产物的标题：保存场景不是"重命名"，一次保存顺手清掉用户改过的标题
+	// Title 沿用已有产物的标题：保存文档不是"重命名"，一次保存顺手清掉用户改过的标题
 	// 会让管理页的卡片变回文件名。
 	pubArt, ver, perr := st.PublishCollected(artifacts.PublishRequest{
 		WSKey:      wsKey,
@@ -2568,26 +2682,28 @@ func (m *manager) artifactCmdWhiteboardSave(c command) {
 	})
 }
 
-// whiteboardSceneBytes 把 payload.scene 归一成字节。
+// artifactDocBytes 把 payload 里的文档字段归一成字节。
 //
-// 两种形状都收：stdin 主循环用标准 json.Unmarshal（scene 是 map[string]any），
-// 测试/内部调用可以直接给 json.RawMessage（避免测试里手搓 map 丢掉键序）。
+// 四种形状都收：stdin 主循环用标准 json.Unmarshal（map[string]any），测试/内部调用
+// 可以直接给 json.RawMessage 或 []byte（避免测试里手搓 map 丢掉键序）。
 //
 // 注意 map → bytes 是**重新编码**：键按字典序排列，数字按 float64 打印（1.0 → 1、
 // 超过 2^53 的整数会丢精度 —— 坐标不是那种数）。这没问题：保存的语义就是"把这份文档
 // 写成我们自己的字节"；而读取路径（get）返回的是版本里的原样字节，不做任何重编码。
-func whiteboardSceneBytes(v any) ([]byte, error) {
+func artifactDocBytes(v any, spec artifactDocCommand) ([]byte, error) {
 	switch t := v.(type) {
 	case nil:
-		return nil, errors.New("scene 为空（必须是白板场景对象）")
+		return nil, errors.New(spec.payloadKey + " 为空（必须是" + spec.docDesc + "）")
 	case map[string]any:
 		b, err := json.Marshal(t)
 		if err != nil {
-			return nil, fmt.Errorf("scene 序列化失败: %w", err)
+			return nil, fmt.Errorf(spec.payloadKey+" 序列化失败: %w", err)
 		}
 		return b, nil
 	case json.RawMessage:
 		return t, nil
+	case []byte:
+		return t, nil
 	}
-	return nil, fmt.Errorf("scene 必须是 JSON 对象（收到 %T）", v)
+	return nil, fmt.Errorf(spec.payloadKey+" 必须是 JSON 对象（收到 %T）", v)
 }
