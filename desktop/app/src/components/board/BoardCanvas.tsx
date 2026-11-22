@@ -32,6 +32,7 @@ import {
 import type { BoardOp } from '../../lib/boardOps'
 import { BOARD_ARTIFACT_MIME, boardDropPoint, parseBoardDrag } from '../../lib/boardDrag'
 import { keyIntentOf, type KeyFocusKind } from '../../lib/boardKeys'
+import { ctxMenuPoint } from '../../lib/boardMenu'
 import {
   pinchBaseAt,
   pinchViewport,
@@ -611,8 +612,9 @@ export default function BoardCanvas() {
 
     const onKeyDown = (e: KeyboardEvent): void => {
       if (isTyping(e.target)) return
-      // K4：有浮层（缩放/版本/历史/Ask/导出/右键菜单）时画布一条键都不接 ——
-      // Esc 也留给浮层自己（它才知道关什么、焦点还给谁）。
+      // K4：有浮层（缩放/版本/历史/导出/右键菜单）时画布一条键都不接 ——
+      // Esc 也留给浮层自己（它才知道关什么、焦点还给谁）。Ask 停靠条**不**登记浮层
+      // （P1-3）：它是非模态的，开着也要能继续编辑画布。
       if (overlayCount() > 0) return
       const st = useBoardStore.getState()
       const mod = e.metaKey || e.ctrlKey
@@ -811,6 +813,24 @@ export default function BoardCanvas() {
     triggerRef: rootRef,
   })
 
+  /**
+   * P2-3：菜单把自己登记成浮层，画布的 window keydown 会整段返回 —— 所以 Delete /
+   * Backspace 只能在这里补：右键/长按弹出菜单后按 Delete，用户期待的就是「删掉菜单指向
+   * 的那个对象」。删之前先把焦点还给画布：菜单紧接着就卸载，焦点留在里面会掉到 body。
+   */
+  const onCtxKeyDown = (e: React.KeyboardEvent<HTMLElement>): void => {
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (!ctxMenu) return
+      e.preventDefault()
+      e.stopPropagation()
+      const id = ctxMenu.id
+      ctxKeys.closeAndRestore()
+      useBoardStore.getState().removeNodes([id])
+      return
+    }
+    ctxKeys.onKeyDown(e)
+  }
+
   // 点菜单外面 / 按 Esc 关掉它。捕获阶段监听：菜单里的按钮点完自己会关，这里只兜底。
   useEffect(() => {
     if (!ctxMenu) return
@@ -893,12 +913,12 @@ export default function BoardCanvas() {
     return !!owner && owner.pointerId !== pointerId
   }
 
-  const clearLongPress = (): void => {
+  const clearLongPress = useCallback((): void => {
     const lp = longPressRef.current
     if (!lp) return
     clearTimeout(lp.timer)
     longPressRef.current = null
-  }
+  }, [])
 
   /**
    * 收干净所有单指手势（进 pinch / 长按弹菜单前用）。
@@ -906,7 +926,7 @@ export default function BoardCanvas() {
    * 顺序要紧：**先**把攒着的那一帧落下去（flushGesture 读 dragRef），**再**清 ref ——
    * 反过来的话拖了一半的节点会停在上一个 rAF 的位置，用户看到"松手回弹"。
    */
-  const cancelGestures = (): void => {
+  const cancelGestures = useCallback((): void => {
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current)
       rafRef.current = 0
@@ -934,7 +954,40 @@ export default function BoardCanvas() {
       setConnect(null)
     }
     clearLongPress()
-  }
+  }, [clearLongPress, flushGesture, flushViewport])
+
+  /**
+   * P2-1：指针表原本只靠画布根的 pointerup / pointercancel 清理。指针在画布**外**抬起、
+   * 窗口失焦、切到后台时浏览器不会再给根节点发事件 —— 表里就留下一根"永远按着"的触屏，
+   * 下一次单指触摸被仲裁当成第二根手指：单指直接变 pinch，画布莫名跳一下。
+   *
+   * 兜底三件事：失焦 / 隐藏 → 清空指针表 + pinch 起点 + 收干净手势（宁可收掉正在跑的
+   * 拖动，也不要留一个跟着"幽灵手指"跑的节点）；全局 pointerup / pointercancel 只注销
+   * 那根指针，**不**收手势 —— 正常收尾（建边、合并历史）仍由画布根的 endPointer 负责。
+   */
+  useEffect(() => {
+    const resetPointers = (): void => {
+      activePointersRef.current.clear()
+      pinchRef.current = null
+      cancelGestures()
+    }
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'hidden') resetPointers()
+    }
+    const onPointerEnd = (e: PointerEvent): void => {
+      activePointersRef.current.delete(e.pointerId)
+    }
+    window.addEventListener('blur', resetPointers)
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('pointerup', onPointerEnd)
+    window.addEventListener('pointercancel', onPointerEnd)
+    return () => {
+      window.removeEventListener('blur', resetPointers)
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('pointerup', onPointerEnd)
+      window.removeEventListener('pointercancel', onPointerEnd)
+    }
+  }, [cancelGestures])
 
   /** 指针落点的类别（单指手势的判据）：手柄 > 端口 > 节点 > 边 > 空白。 */
   const surfaceOf = (target: EventTarget | null): GestureSurface => {
@@ -955,8 +1008,10 @@ export default function BoardCanvas() {
   }
 
   const openCtxMenuAt = (clientX: number, clientY: number, id: string): void => {
-    const r = rootRef.current?.getBoundingClientRect()
-    setCtxMenu({ x: clientX - (r?.left ?? 0), y: clientY - (r?.top ?? 0), id })
+    // P2-4：画布 overflow:hidden，菜单贴着右/下边缘会有一半被裁掉、点不中「删除」。
+    // 夹取规则在 lib/boardMenu.ts（纯函数，Node 里钉住边界）。
+    const at = ctxMenuPoint(rootRef.current?.getBoundingClientRect(), { x: clientX, y: clientY })
+    setCtxMenu({ x: at.x, y: at.y, id })
   }
 
   /**
@@ -1004,12 +1059,16 @@ export default function BoardCanvas() {
       button: e.button,
       space: spaceRef.current,
     })
-    if (decision.kind === 'pinch' && decision.pinchIds) {
-      if (decision.cancelActive) cancelGestures()
-      const a = map.get(decision.pinchIds[0])
-      const b = map.get(decision.pinchIds[1])
-      if (a && b) {
-        pinchRef.current = { ids: decision.pinchIds, base: pinchBaseAt(useBoardStore.getState().viewport, a, b) }
+    if (decision.kind === 'pinch') {
+      // P2-2：第三根手指落下时 pinch 已经在跑（pinchIds 为 null）—— 仍然**不能**往下
+      // 走长按：捏合途中弹出上下文菜单是最容易被误触的那一类 bug。
+      if (decision.pinchIds) {
+        if (decision.cancelActive) cancelGestures()
+        const a = map.get(decision.pinchIds[0])
+        const b = map.get(decision.pinchIds[1])
+        if (a && b) {
+          pinchRef.current = { ids: decision.pinchIds, base: pinchBaseAt(useBoardStore.getState().viewport, a, b) }
+        }
       }
       return
     }
@@ -1676,7 +1735,7 @@ export default function BoardCanvas() {
           style={{ left: ctxMenu.x, top: ctxMenu.y }}
           onPointerDown={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
-          onKeyDown={ctxKeys.onKeyDown}
+          onKeyDown={onCtxKeyDown}
         >
           {CTX_ACTIONS.map((action) => (
             <button
