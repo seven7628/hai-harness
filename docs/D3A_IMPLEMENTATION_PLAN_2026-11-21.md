@@ -143,8 +143,14 @@ artifacts/<name>/
 | S5 design zip + boards.json | 完成 | `ddafaec` |
 | S4 tokens lint L1–L6 | 完成 | `160344a` |
 | S6a board switcher + design.json titles | 完成 | `2064620` |
-| S6b lint badge | 进行中 | — |
-| S7 Electron-native e2e + docs | 待 S6 | — |
+| S6b lint badge | 完成 | `aa7568d` |
+| S7 Electron-native e2e + docs | 完成 | `953f7b2`（e2e）/ `9ee6a27`（boards 修复） |
+
+S7 验证（2026-11-21，真实 Electron，无 Playwright）：
+- 种子：`e2e/native/seed_design` 发布两块 stamping 画板（Home/Pricing）+ design-system + 一处故意的 L1/L4。
+- 命令：`GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" HAI_E2E_SHOTS=/tmp/hai-board-e2e npm run e2e:artifact-board:native`。
+- 覆盖：真鼠标切板（菜单 → Pricing → Home）、预览页 `data-board` 跟随、属性面板源码跟随、lint 徽标 → 浮层、原生视图让位/恢复、Esc/外部点击关闭；全部通过。
+- 过程中发现并修复：`electron/main.ts` 的设计能力白名单漏搬 `boards/board/canvas`，导致真实应用里切换器无数据（store 单测 mock 看不到）。已补 `9ee6a27`，e2e 覆盖整条链路。
 
 定稿偏差：
 - `design-system.json` canonical 在 `artifacts/<name>/`，store 镜像在 `.artifacts/<id>/`；§17.4 已同步。
