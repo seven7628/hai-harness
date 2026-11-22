@@ -446,6 +446,65 @@ async function main(win) {
   })
   const pickerCount = await hostDom(win)(`return document.querySelectorAll('[data-board-picker] .board-picker-item').length`)
   check('产物选择器列出可添加产物', pickerCount > 0, String(pickerCount))
+
+  // P1-5 的视觉留档（搜索 / 版本菜单 / 拖入高亮）：这里只截图，不加断言 ——
+  // 搜索过滤与落点换算的验收在 scripts/test-board.mjs（纯函数）与 test-board-store.mjs
+  // （版本语义）里，E2E 不为它们再写一遍（同一件事两处断言只会两边漂移）。
+  await shot(win, 'board-picker')
+  await hostDom(win)(`
+    const el = document.querySelector('[data-board-picker-search]')
+    if (!el) return false
+    el.focus(); el.select(); return true
+  `)
+  await typeText(win, 'Board')
+  await sleep(150)
+  await shot(win, 'board-picker-search')
+  await win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'A', modifiers: ['meta'] })
+  await win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'A', modifiers: ['meta'] })
+  await win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' })
+  await win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' })
+  await sleep(150)
+  await clickEl(win, '[data-board-picker-version]', '产物选择器版本按钮')
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-board-picker-version-opt]')`), {
+    label: '版本菜单（跟随最新 / 固定版本）', timeout: 10000,
+  })
+  await shot(win, 'board-picker-version')
+  await win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' })
+  await win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' })
+  await waitFor(() => hostDom(win)(`return !document.querySelector('[data-board-picker-version-opt]')`), {
+    label: '版本菜单关闭（Esc 只关菜单不关选择器）', timeout: 10000,
+  })
+  // 拖入高亮：只派发 dragstart + dragover（**不 drop**），截一张画布高亮的图后 dragend。
+  await hostDom(win)(`
+    const row = document.querySelector('[data-board-picker] .board-picker-item')
+    const canvas = document.querySelector('[data-board-canvas]')
+    if (!row || !canvas) return false
+    const dt = new DataTransfer()
+    row.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }))
+    const r = canvas.getBoundingClientRect()
+    canvas.dispatchEvent(new DragEvent('dragover', {
+      bubbles: true, cancelable: true, dataTransfer: dt,
+      clientX: r.left + r.width * 0.62, clientY: r.top + r.height * 0.58,
+    }))
+    window.__boardDropHighlight = !!document.querySelector('[data-board-drop-active]')
+    return true
+  `)
+  const dropHighlight = await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-board-drop-active]')`), {
+    label: '拖入画布高亮', timeout: 10000,
+  })
+  check('拖拽产物经过画布时出现落点高亮', !!dropHighlight)
+  await shot(win, 'board-picker-drag-highlight')
+  await hostDom(win)(`
+    const row = document.querySelector('[data-board-picker] .board-picker-item')
+    const canvas = document.querySelector('[data-board-canvas]')
+    if (row) row.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true }))
+    // 离开画布：relatedTarget 在画布外，高亮必须收掉（否则下一张截图里还挂着提示条）。
+    if (canvas) canvas.dispatchEvent(new DragEvent('dragleave', { bubbles: true, dataTransfer: new DataTransfer(), relatedTarget: document.body }))
+    return true
+  `)
+  await waitFor(() => hostDom(win)(`return !document.querySelector('[data-board-drop-active]')`), {
+    label: '拖拽离开后高亮收掉', timeout: 10000,
+  })
   await clickEl(win, '[data-board-picker] .board-picker-item', '产物选择器第一项')
   const added = await waitFor(async () => {
     const st = await boardState(win)
@@ -973,6 +1032,94 @@ async function main(win) {
     const card2 = reopened.nodes.find((n) => !n.artifactId)
     check('重开 Board 后普通卡片位置已落盘', card2?.left === movedLeft, `${movedLeft} → ${card2?.left}`)
   }
+  await closeBoard(win)
+
+  console.log('\n[7/7] P1-10：标题编辑 / 模板 / 复制画板')
+  await gotoArtifacts(win)
+  const cardsBefore = await hostDom(win)(`return document.querySelectorAll('.art-card[data-artifact-id]').length`)
+  await openBoardCard(win, seeded.board.id)
+  await waitFor(async () => {
+    const st = await boardState(win)
+    return st.page && st.nodes.length > 0 ? st : null
+  }, { label: '重开 Board（P1-10 段落）', timeout: 30000 })
+
+  // —— 标题就地编辑：点击 → 输入 → Enter → 落盘 → 重开仍在 ——
+  await clickEl(win, '[data-board-title]', '标题（进入编辑）')
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-board-title-input="title"]')`), {
+    label: '标题输入框', timeout: 10000,
+  })
+  await hostDom(win)(`
+    const el = document.querySelector('[data-board-title-input="title"]')
+    if (!el) return false
+    el.focus(); el.select(); return true
+  `)
+  await typeText(win, 'Board E2E 标题')
+  await win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Return' })
+  await win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Return' })
+  const titled = await waitFor(async () => {
+    const st = await boardState(win)
+    return st.title.includes('Board E2E 标题') ? st : null
+  }, { label: '标题即时生效', timeout: 10000 })
+  check('标题就地编辑：Enter 提交后顶栏立即显示新标题', titled.title.includes('Board E2E 标题'), titled.title)
+  // 等防抖保存（1.2s）+ 发布：close 本身也会保存，但这里要覆盖"防抖到点自己保存"的路径。
+  await sleep(2200)
+  await closeBoard(win)
+  await gotoArtifacts(win)
+  await openBoardCard(win, seeded.board.id)
+  const retitled = await waitFor(async () => {
+    const st = await boardState(win)
+    return st.page && st.title.includes('Board E2E 标题') ? st : null
+  }, { label: '重开后标题仍在', timeout: 30000 })
+  check('标题保存后重开仍在（走 board save 产生新版本）', retitled.title.includes('Board E2E 标题'), retitled.title)
+  await shot(win, 'board-title-edited')
+
+  // —— 模板：非空板先确认 → 应用「产品评审」→ undo 回原内容 ——
+  const beforeTpl = (await boardState(win)).nodes.length
+  await clickEl(win, '[data-board-templates]', '模板菜单')
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-board-template-menu]')`), {
+    label: '模板菜单', timeout: 10000,
+  })
+  await shot(win, 'board-template-menu')
+  await clickEl(win, '[data-board-template="review"]', '产品评审模板')
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('.modal-hint.open .confirm-card')`), {
+    label: '模板确认弹窗（非空板）', timeout: 10000,
+  })
+  check('非空板应用模板前要确认', true)
+  await clickEl(win, '.modal-hint.open .btn.primary', '确认应用模板')
+  const applied = await waitFor(async () => {
+    const st = await boardState(win)
+    return st.nodes.length === 5 ? st : null
+  }, { label: '模板应用后 5 个节点', timeout: 10000 })
+  check('应用「产品评审」模板：节点数变成 5（整份替换）', applied.nodes.length === 5, String(applied.nodes.length))
+  check('模板保留标题（不替用户改名）', applied.title.includes('Board E2E 标题'), applied.title)
+  await shot(win, 'board-template-applied')
+  await clickEl(win, '[data-board-undo]', '撤销模板')
+  const undone = await waitFor(async () => {
+    const st = await boardState(win)
+    return st.nodes.length === beforeTpl ? st : null
+  }, { label: 'undo 回到模板前', timeout: 10000 })
+  check('模板进撤销栈：undo 回到应用前的节点数', undone.nodes.length === beforeTpl, `${beforeTpl} → ${undone.nodes.length}`)
+
+  // —— 复制画板：新产物（列表 +1）→ 打开副本 → 原件标题不被覆盖 ——
+  const beforeDup = await boardState(win)
+  await clickEl(win, '[data-board-duplicate]', '复制画板')
+  const dup = await waitFor(async () => {
+    const st = await boardState(win)
+    return st.page && st.title.includes('副本') ? st : null
+  }, { label: '复制后打开新板', timeout: 30000 })
+  check('复制画板：自动打开副本（标题带「副本」）', dup.title.includes('副本'), dup.title)
+  check('复制画板：副本节点数与原件一致', dup.nodes.length === beforeDup.nodes.length, `${beforeDup.nodes.length} → ${dup.nodes.length}`)
+  await shot(win, 'board-duplicated')
+  await closeBoard(win)
+  await gotoArtifacts(win)
+  const cardsAfter = await hostDom(win)(`return document.querySelectorAll('.art-card[data-artifact-id]').length`)
+  check('复制画板：产物列表多了一张（新 artifact id，不是覆盖原件）', cardsAfter === cardsBefore + 1, `${cardsBefore} → ${cardsAfter}`)
+  await openBoardCard(win, seeded.board.id)
+  const orig = await waitFor(async () => {
+    const st = await boardState(win)
+    return st.page ? st : null
+  }, { label: '重开原件', timeout: 30000 })
+  check('复制画板：原件标题没有被副本覆盖', orig.title.includes('Board E2E 标题') && !orig.title.includes('副本'), orig.title)
   await closeBoard(win)
 
   console.log(`\n${fails.length ? '❌' : '✅'} Board e2e：${fails.length ? `${fails.length} 项失败` : '全部通过'}`)

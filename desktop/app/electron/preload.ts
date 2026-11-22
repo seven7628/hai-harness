@@ -186,6 +186,23 @@ export interface ArtifactBoardSaveReplyWire {
   error?: string
   code?: string
 }
+/**
+ * 复制画板（P1-10）：bridge 建**新产物**（新 id / 新 entry），回执带回新身份。
+ *
+ * 为什么不是 save 的变体：复制不写原件、也不需要 baseVersion（新产物没有历史）。
+ * 调用方拿到 id/entry 后走 openArtifact 打开新板。
+ */
+export interface ArtifactBoardDuplicateReplyWire {
+  ok: boolean
+  id?: string
+  entry?: string
+  title?: string
+  version?: number
+  versionId?: string
+  error?: string
+  /** ENTRY_CONFLICT（目标入口被占）/ BOARD_INVALID / NOT_FOUND / BAD_REQUEST… */
+  code?: string
+}
 
 /**
  * Board 导出（P1-8）。与 `artifact:export`（产物版本导出，走 bridge）**不是**一条通道：
@@ -585,6 +602,9 @@ const api = {
     ipcRenderer.invoke('artifact:board-get', req) as Promise<ArtifactBoardGetReplyWire>,
   artifactBoardSave: (req: { workspace: string; id: string; baseVersion?: number; board: Record<string, unknown> }) =>
     ipcRenderer.invoke('artifact:board-save', req) as Promise<ArtifactBoardSaveReplyWire>,
+  // 复制画板：board 是**当前这份**（含未保存的本地编辑）；缺省时 bridge 读 Latest 快照。
+  artifactBoardDuplicate: (req: { workspace: string; id: string; board?: Record<string, unknown>; title?: string; entry?: string }) =>
+    ipcRenderer.invoke('artifact:board-duplicate', req) as Promise<ArtifactBoardDuplicateReplyWire>,
   // Design Mode（§17.9）：读预览页的运行时样式 / 截图。两条都只认 `artifact:` 开头的
   // srcPath（主进程侧做前缀闸 + 视图池精确比对），渲染层拿不到 WebContents 句柄。
   artifactEvaluate: (req: { srcPath: string; sid?: string; expr: string; timeoutMs?: number }) =>
@@ -737,6 +757,7 @@ export interface HostApi {
   artifactWhiteboardSave: (req: { workspace: string; id: string; baseVersion?: number; scene: Record<string, unknown> }) => Promise<ArtifactWhiteboardSaveReplyWire>
   artifactBoardGet: (req: { workspace: string; id: string; version?: number }) => Promise<ArtifactBoardGetReplyWire>
   artifactBoardSave: (req: { workspace: string; id: string; baseVersion?: number; board: Record<string, unknown> }) => Promise<ArtifactBoardSaveReplyWire>
+  artifactBoardDuplicate: (req: { workspace: string; id: string; board?: Record<string, unknown>; title?: string; entry?: string }) => Promise<ArtifactBoardDuplicateReplyWire>
   artifactEvaluate: (req: { srcPath: string; sid?: string; expr: string; timeoutMs?: number }) => Promise<ArtifactEvalReplyWire>
   artifactCapture: (req: { srcPath: string; sid?: string; fullPage?: boolean; rect?: { x: number; y: number; width: number; height: number } }) => Promise<ArtifactCaptureReplyWire>
   artifactDesignApply: (req: { workspace: string; id: string; base_version: number; ops: ArtifactDesignOpWire[]; session_id?: string }) => Promise<ArtifactDesignApplyReplyWire>

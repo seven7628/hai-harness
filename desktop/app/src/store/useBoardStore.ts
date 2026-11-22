@@ -43,6 +43,7 @@ import {
   type NodeVersionHealth,
 } from '../lib/board'
 import { applyBoardOps, type BoardElementOp, type BoardOp, type BoardOpsResult } from '../lib/boardOps'
+import { applyBoardTemplate, isBoardTemplateId, type BoardTemplateId } from '../lib/boardTemplates'
 import { artifactSrcPath } from '../lib/artifactTab'
 import {
   clampZoom,
@@ -221,12 +222,35 @@ export interface BoardState {
   /** 空态入口：在当前视口中心建一张卡片（内容编辑留给 Phase 3）。 */
   addCard: (at: { x: number; y: number }) => string
   /**
-   * 把一个产物按**固定版本**放上板（空态/工具条的「从产物添加」）。
+   * 把一个产物放上板（空态/工具条的「从产物添加」/ 拖入）。
    *
-   * 只接受 version > 0：菜单里的「并排添加」是"把这一版也放上板对照"，加一个 0
-   * 会得到两张都跟着最新跑的卡，对照就没意义了。要 follow latest 就加完再切换。
+   * version 的两种语义（P0-4）：
+   *   · `> 0` = 固定到这一版（默认形状，并排对照也走它）；
+   *   · `=== 0` = 跟随最新（P1-5 的「跟随最新」选项）。picker 里显式选了才写 0 ——
+   *     默认仍然是固定 latest，不然"加两张卡对照"会得到两张永远同步的卡。
+   * 负版本 / 缺字段一律拒绝（返回空串），调用方按"没加上"处理。
    */
   addArtifactNode: (ref: { artifactId: string; version: number; entry: string }, at: { x: number; y: number }) => string
+  /**
+   * 就地改标题 / 副标题（P1-10）。
+   *
+   * 空标题**合法**：文档里存 ''，渲染层回退到产物标题或默认文案 —— 把文档清成非法
+   * 状态（schema 缺失/字段被删）才是真问题。改动进历史（可 undo）+ 走正常保存。
+   */
+  setBoardTitle: (title: string) => void
+  setBoardSubtitle: (subtitle: string) => void
+  /**
+   * 应用模板（P1-10）：整份替换 nodes/edges，保留标题；进历史、不直接发布
+   * （交给既有 save 链路）。返回 false = 板还没落地 / 模板 id 不认识。
+   */
+  applyTemplate: (id: BoardTemplateId) => boolean
+  /**
+   * 复制画板（P1-10）：bridge 建新产物（新 id / 新 entry），成功后打开它。
+   *
+   * 复制**不消耗**原件的编辑：先把原件的未保存修改落盘，再切到副本（否则用户会以为
+   * "复制一下"把原件的改动也吞了）。失败一律 toast + 返回错误，不静默。
+   */
+  duplicateBoard: () => Promise<{ ok: boolean; error?: string; artifactId?: string }>
   /** 删除节点并连带删除相关连线；返回实际删除的节点数。 */
   removeNodes: (ids: string[]) => number
   undo: () => void
@@ -1244,21 +1268,98 @@ export const useBoardStore = create<BoardState>((set, get) => {
 
     addArtifactNode: (ref, at) => {
       const s = get()
-      // 只收具体版本：0 虽然合法（follow latest），但"加一张跟着最新跑的对照卡"没有意义，
-      // 两张卡会永远显示同一版。要 follow latest 就加完再用版本菜单切换。
-      if (!s.ready || !ref.artifactId || !ref.entry || ref.version <= 0) return ''
+      // version 0 是合法的「跟随最新」（P0-4），负版本才是坏数据。默认入口仍然写具体
+      // 版本：picker 不选就固定 latest，两个并排节点才有对照意义。
+      const version = Math.floor(Number(ref.version))
+      if (!s.ready || !ref.artifactId || !ref.entry) return ''
+      if (!Number.isFinite(version) || version < 0) return ''
       const id = `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
       const node: ArtifactNode = {
         id,
         kind: 'artifact',
         frame: { x: Math.round(at.x - 240), y: Math.round(at.y - 160), w: 480, h: 320 },
-        artifact: { artifactId: ref.artifactId, version: Math.floor(ref.version), entry: ref.entry, display: 'snapshot' },
+        artifact: { artifactId: ref.artifactId, version, entry: ref.entry, display: 'snapshot' },
       }
       commitBoard({ ...s.board, nodes: [...s.board.nodes, node] }, { selection: [id] })
       // 新节点没有健康条目 = unknown（不显示角标）。立刻对一次账，让"刚加进来就已被
       // 回收"的引用在下一帧就带角标，而不是等用户点开才发现。
       void get().refreshNodeHealth()
       return id
+    },
+
+    setBoardTitle: (title) => {
+      const s = get()
+      // 没落地的空骨架不接受编辑（与 applyOps 同一条闸）：那会把加载中的占位写成新版本。
+      if (!s.ready) return
+      const next = String(title ?? '')
+      if (next === s.board.title) return
+      commitBoard({ ...s.board, title: next })
+    },
+
+    setBoardSubtitle: (subtitle) => {
+      const s = get()
+      if (!s.ready) return
+      const next = String(subtitle ?? '')
+      if (next === (s.board.subtitle ?? '')) return
+      commitBoard({ ...s.board, subtitle: next })
+    },
+
+    applyTemplate: (id) => {
+      const s = get()
+      if (!s.ready || !isBoardTemplateId(id)) return false
+      // 整份替换（不是往画布上撒节点）：模板的语义是"从这份骨架重新开始"，
+      // 保留标题/副标题，nodes/edges 全部换掉。进历史 = 一次 undo 就能回去。
+      commitBoard(applyBoardTemplate(s.board, id))
+      // 模板内容分布在 (80,100)…(940,580) 之间：适配一次，用户不用先手动找内容。
+      get().fitToView()
+      return true
+    },
+
+    duplicateBoard: async () => {
+      const s = get()
+      const src = s.source
+      if (!src || !s.ready || s.loading) {
+        const msg = i18nT('bd.dup.notReady')
+        useAppStore.getState().showToast(msg, 'error')
+        return { ok: false, error: msg }
+      }
+      // 文档标题加「副本」：画布头部显示的是文档标题，产物列表显示的是 artifact 标题，
+      // 两处都要能看出"这是副本"，否则用户分不清哪张是原件。
+      const baseTitle = s.board.title.trim() || src.title?.trim() || i18nT('bd.title')
+      const docTitle = `${baseTitle} ${i18nT('bd.dup.suffix')}`
+      const doc = boardToWire({ ...s.board, title: docTitle, viewport: s.viewport })
+      try {
+        const r = await getTransport().artifactBoardDuplicate({
+          workspace: src.workspace,
+          id: src.artifactId,
+          board: doc as unknown as Record<string, unknown>,
+          title: docTitle,
+        })
+        if (!r.ok || !r.id || !r.entry) {
+          const msg = i18nT('bd.dup.fail').replace('{err}', r.error ?? '')
+          useAppStore.getState().showToast(msg, 'error')
+          return { ok: false, error: msg }
+        }
+        // 新产物要出现在产物列表里：artifact_published 只更新已有条目、不插卡片，
+        // 所以这里显式重拉一次（用户刚点完复制，列表里必须能看到那张新卡片）。
+        useAppStore.getState().refreshArtifacts()
+        // 原件还有没保存的修改：先落盘再切走。复制不是"把改动搬走"，原件必须保持完整。
+        if (get().dirty) await get().saveArtifactNow()
+        await get().openArtifact({
+          workspace: src.workspace,
+          artifactId: r.id,
+          version: r.version && r.version > 0 ? r.version : 1,
+          entry: r.entry,
+          title: r.title ?? docTitle,
+          srcPath: artifactSrcPath(r.id),
+        })
+        useAppStore.getState().showToast(i18nT('bd.dup.done'), 'ok')
+        return { ok: true, artifactId: r.id }
+      } catch (e) {
+        const msg = i18nT('bd.dup.fail').replace('{err}', errText(e))
+        useAppStore.getState().showToast(msg, 'error')
+        return { ok: false, error: msg }
+      }
     },
 
     removeNodes: (ids) => {

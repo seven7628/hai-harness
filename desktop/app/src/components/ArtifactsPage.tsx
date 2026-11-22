@@ -4,6 +4,7 @@ import type { ArtifactListItem, ArtifactSort, ArtifactGetReply } from '../transp
 import { useT, useLang } from '../i18n'
 import { bridge } from '../lib/bridge'
 import { copyText } from '../lib/clipboard'
+import { BOARD_ARTIFACT_MIME, encodeBoardDrag } from '../lib/boardDrag'
 import { fmtBytesShort } from '../lib/format'
 import PageHead from './PageHead'
 import ConfirmModal from './ConfirmModal'
@@ -463,6 +464,30 @@ export default function ArtifactsPage() {
                   data-artifact-id={item.id}
                   className={`art-card${highlighted ? ' highlight' : ''}${cursorId === item.id ? ' cursor' : ''}`}
                   aria-label={item.title}
+                  // 拖到 Board（P1-5）：载荷协议与 Board 选择器完全一致（lib/boardDrag），
+                  // 所以同屏的 Board 画布能直接接收。跨标签拖拽目前不硬做「悬停切 tab」：
+                  // 产物页是整页形态，Board 打开时它不在同屏，drop 不会发生。
+                  draggable={!item.entryMissing}
+                  onDragStart={(e) => {
+                    // 重命名输入框 / 卡片菜单里的拖拽是文本选择与按钮，不该变成"拖产物"。
+                    const t = e.target as HTMLElement | null
+                    if (t && t.closest('input, textarea, .art-menu')) {
+                      e.preventDefault()
+                      return
+                    }
+                    if (item.entryMissing) {
+                      e.preventDefault()
+                      return
+                    }
+                    e.dataTransfer.setData(BOARD_ARTIFACT_MIME, encodeBoardDrag({
+                      artifactId: item.id,
+                      version: item.latest,
+                      entry: item.entry,
+                      title: item.title,
+                    }))
+                    e.dataTransfer.setData('text/plain', item.title || item.entry)
+                    e.dataTransfer.effectAllowed = 'copy'
+                  }}
                   onClick={() => openCard(item)}
                   onKeyDown={(e) => {
                     // 卡片自身可聚焦（键盘可达）：Enter/Space 等于点击。输入中的 Enter

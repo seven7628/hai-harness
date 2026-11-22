@@ -2787,6 +2787,20 @@ class MockTransport implements Transport {
   async artifactBoardSave(req: { workspace: string; id: string; baseVersion?: number; board: Record<string, unknown> }) {
     return { ok: true, version: (req.baseVersion ?? 0) + 1, versionId: 'mock-board-next', entry: 'artifacts/mock/board.json' }
   }
+  // Board 复制（P1-10，mock）：浏览器档不写盘，但**形状与桌面档一致**（新 id / 新 entry /
+  // v1），所以「复制画板 → 打开新板」这条 UI 链路在浏览器里也能真跑一遍。
+  async artifactBoardDuplicate(req: { workspace: string; id: string; board?: Record<string, unknown>; title?: string; entry?: string }) {
+    if (!req || !req.id) return { ok: false, error: '缺少 id', code: 'BAD_REQUEST' }
+    const title = (req.title ?? '').trim() || 'Mock Board copy'
+    return {
+      ok: true,
+      id: `${req.id}-copy`,
+      entry: req.entry || 'artifacts/mock/board-copy/board.json',
+      title,
+      version: 1,
+      versionId: 'mock-board-copy',
+    }
+  }
   // Board 导出（mock）：浏览器档不写盘，但**形状与桌面档一致**（path/bytes/code），
   // 所以顶栏「导出」的忙碌态、成功 toast、失败分支在浏览器里都能真跑一遍。
   // 路径口径刻意与主进程的 HAI_E2E 分支相同：`<ws>/exports/board-<id>-v<N>.<ext>`。

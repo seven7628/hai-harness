@@ -22,7 +22,9 @@ import BoardCanvas from './BoardCanvas'
 import BoardAsk from './BoardAsk'
 import BoardExport from './BoardExport'
 import BoardHistory from './BoardHistory'
-import { ChevronDownIcon, CloseIcon, FitIcon, GridIcon, LockIcon, PlusIcon, RedoIcon, SparkleIcon, UndoIcon } from '../whiteboard/icons'
+import BoardPicker from './BoardPicker'
+import BoardTemplates from './BoardTemplates'
+import { ChevronDownIcon, CloseIcon, CopyIcon, FitIcon, GridIcon, LockIcon, PlusIcon, RedoIcon, SparkleIcon, UndoIcon } from '../whiteboard/icons'
 import '../toolbar.css'
 import '../whiteboard/whiteboard.css'
 import './board.css'
@@ -559,6 +561,82 @@ function SelectionBar() {
   )
 }
 
+/**
+ * 顶栏就地编辑（P1-10）：标题与副标题共用一套行为。
+ *
+ * 点击进入编辑；Enter / 失焦提交；Esc 取消（Esc 必须 stopPropagation：画布自己也听
+ * Esc，不然会顺手清掉选区）。空值是合法的 —— 文档里存 ''，按钮显示回退文案
+ * （标题回退到产物标题/默认文案），绝不把文档写成缺字段的非法形状。
+ */
+function InlineField({
+  value,
+  display,
+  placeholder,
+  ariaLabel,
+  dataName,
+  className,
+  onCommit,
+}: {
+  value: string
+  /** 非编辑态的展示文案（标题为空时要回退到产物标题/默认文案，编辑态仍编辑原值）。 */
+  display?: string
+  placeholder: string
+  ariaLabel: string
+  dataName: 'title' | 'subtitle'
+  className?: string
+  onCommit: (next: string) => void
+}) {
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState(value)
+
+  const commit = (next: string): void => {
+    setEditing(false)
+    onCommit(next)
+  }
+
+  if (editing) {
+    return (
+      <input
+        className={`board-title-input ${className ?? ''}`}
+        data-board-title-input={dataName}
+        value={draft}
+        placeholder={placeholder}
+        aria-label={ariaLabel}
+        autoFocus
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={() => commit(draft)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            commit(draft)
+          } else if (e.key === 'Escape') {
+            e.preventDefault()
+            e.stopPropagation()
+            setDraft(value)
+            setEditing(false)
+          }
+        }}
+      />
+    )
+  }
+  const text = display ?? value
+  return (
+    <button
+      type="button"
+      className={`board-title ${className ?? ''}${text ? '' : ' is-empty'}`}
+      data-board-title={dataName === 'title' ? '1' : undefined}
+      title={ariaLabel}
+      aria-label={ariaLabel}
+      onClick={() => {
+        setDraft(value)
+        setEditing(true)
+      }}
+    >
+      {text || placeholder}
+    </button>
+  )
+}
+
 export default function BoardPage() {
   const t = useT()
   const board = useBoardStore((s) => s.board)
@@ -571,12 +649,13 @@ export default function BoardPage() {
   const note = useBoardStore((s) => s.note)
   const ready = useBoardStore((s) => s.ready)
   const askOpen = useBoardStore((s) => s.askOpen)
-  const artifacts = useAppStore((s) => s.artifacts.items)
   // 顶部「刷新全部过期」：只数**当前板上**需要处理的节点（版本回收/入口失效/快照过期）。
   // 计数从健康表读，不在这里发请求 —— 刷新是用户动作，不是渲染副作用。
   const staleCount = useBoardStore((s) => countNodesNeedingRefresh(s.board.nodes, s.artifactNodeHealth))
   const healthAllBusy = useBoardStore((s) => s.healthAllBusy)
   const [pickerOpen, setPickerOpen] = useState(false)
+  // 复制是"建产物 + 打开新板"两段异步：按钮自己防重入（store 不持有这个 UI 状态）。
+  const [dupBusy, setDupBusy] = useState(false)
 
   // 标题只是**文档标题**：改名属于编辑，留给 Phase 3（这里不做假的可点输入框）。
   const title = board.title.trim() || source?.title?.trim() || t('bd.title')
@@ -584,6 +663,17 @@ export default function BoardPage() {
   const close = (): void => {
     useBoardStore.getState().closeBoard()
     useAppStore.getState().setRightMaximized(false)
+  }
+
+  const duplicate = async (): Promise<void> => {
+    if (dupBusy) return
+    setDupBusy(true)
+    try {
+      // 成败都由 store 发 toast（成功"已创建副本"、失败带原因），这里不重复提示。
+      await useBoardStore.getState().duplicateBoard()
+    } finally {
+      setDupBusy(false)
+    }
   }
 
   const addCard = (): void => {
@@ -594,24 +684,28 @@ export default function BoardPage() {
     st.addCard(at)
   }
 
-  const addArtifact = (id: string): void => {
-    const st = useBoardStore.getState()
-    const item = artifacts.find((a) => a.id === id)
-    if (!item || item.latest <= 0) return
-    const at = st.size.w > 40
-      ? screenToWorld(st.viewport, { x: st.size.w / 2, y: st.size.h / 2 })
-      : { x: 320, y: 260 }
-    st.addArtifactNode({ artifactId: item.id, version: item.latest, entry: item.entry }, at)
-    setPickerOpen(false)
-  }
-  const addableArtifacts = artifacts.filter((a) => a.type !== 'board' && a.type !== 'whiteboard' && !a.entryMissing)
-
   return (
     <div className="wb-page board-page" data-board="1">
       <header className="wb-topbar">
         <div className="wb-topbar-left">
           <span className="wb-doc-glyph" aria-hidden="true"><GridIcon size={15} /></span>
-          <span className="board-title" data-board-title={title}>{title}</span>
+          <InlineField
+            value={board.title}
+            display={title}
+            placeholder={t('bd.title.placeholder')}
+            ariaLabel={t('bd.title.edit')}
+            dataName="title"
+            className="board-title-main"
+            onCommit={(v) => useBoardStore.getState().setBoardTitle(v)}
+          />
+          <InlineField
+            value={board.subtitle ?? ''}
+            placeholder={t('bd.subtitle.placeholder')}
+            ariaLabel={t('bd.subtitle.edit')}
+            dataName="subtitle"
+            className="board-subtitle-main"
+            onCommit={(v) => useBoardStore.getState().setBoardSubtitle(v)}
+          />
           <span className="wb-only-you">
             <LockIcon size={10} />
             {t('bd.onlyYou')}
@@ -622,6 +716,7 @@ export default function BoardPage() {
           <button
             type="button"
             className="wb-ico-btn"
+            data-board-undo="1"
             title={t('bd.undo')}
             aria-label={t('bd.undo')}
             disabled={!canUndo}
@@ -632,6 +727,7 @@ export default function BoardPage() {
           <button
             type="button"
             className="wb-ico-btn"
+            data-board-redo="1"
             title={t('bd.redo')}
             aria-label={t('bd.redo')}
             disabled={!canRedo}
@@ -691,6 +787,22 @@ export default function BoardPage() {
           {/* 历史（P0-4）：Board 自己的版本时间线。放顶栏而不是底部常驻 dock ——
               低频动作不该长期占画布高度，恢复也不是"随手点"的操作。 */}
           <BoardHistory />
+          {/* 模板（P1-10）：整份替换 nodes/edges，保留标题；应用后进历史、可撤销。 */}
+          <BoardTemplates />
+          {/* 复制画板（P1-10）：新产物（新 id / 新 entry），原件不动；成功后直接打开副本。 */}
+          <button
+            type="button"
+            className="wb-share-btn"
+            data-board-duplicate="1"
+            title={t('bd.dup')}
+            aria-label={t('bd.dup')}
+            aria-busy={dupBusy || undefined}
+            disabled={!ready || dupBusy}
+            onClick={() => void duplicate()}
+          >
+            <CopyIcon size={14} />
+            {t('bd.dup')}
+          </button>
           <span className="wb-vsep" aria-hidden="true" />
           <button
             type="button"
@@ -724,26 +836,7 @@ export default function BoardPage() {
       <div className="wb-stage">
         <BoardCanvas />
         <SelectionBar />
-        {pickerOpen && (
-          <div className="board-picker" data-board-picker="1" role="dialog" aria-label={t('bd.addArtifact')}>
-            <div className="board-picker-head">
-              <span>{t('bd.addArtifact')}</span>
-              <button type="button" className="board-picker-close" onClick={() => setPickerOpen(false)} aria-label={t('bd.close')}>✕</button>
-            </div>
-            {addableArtifacts.length ? (
-              <div className="board-picker-list">
-                {addableArtifacts.map((a) => (
-                  <button key={a.id} type="button" className="board-picker-item" onClick={() => addArtifact(a.id)}>
-                    <span className="board-picker-title">{a.title || a.entry}</span>
-                    <span className="board-picker-meta">{a.type} · v{a.latest}</span>
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <div className="board-picker-empty">{t('bd.picker.empty')}</div>
-            )}
-          </div>
-        )}
+        {pickerOpen && <BoardPicker onClose={() => setPickerOpen(false)} />}
         <BoardAsk />
         {loading && <div className="wb-status" role="status">{t('bd.loading')}</div>}
         {conflict ? (

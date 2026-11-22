@@ -21,6 +21,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/seven7628/hai-harness/artifacts"
@@ -208,4 +211,250 @@ func boardApplySkippedMessage(skipped []string) string {
 		msg += fmt.Sprintf("；…共 %d 条被跳过", len(skipped))
 	}
 	return msg
+}
+// ————————————————————————————— 复制画板（P1-10） —————————————————————————————
+
+// boardCopyEntryCandidates 复制画板时按源入口派生新入口（纯函数，测试直接钉）。
+//
+// 规则：同目录下 `<basename>-copy`、`<basename>-copy-2` … `<basename>-copy-N`，每个都是
+// `<dir>/board.json`。为什么不用随机 id：用户在文件树里看到的是目录名，`-copy` 一眼能
+// 认出来源；随机后缀在产物列表里等于一串无名目录。冲突由调用方按"磁盘 + 版本库"判，
+// 这里只负责**候选顺序**（顺序稳定才可测、也才可复现）。
+func boardCopyEntryCandidates(srcEntry string, max int) []string {
+	if max <= 0 {
+		max = 1
+	}
+	root := artifacts.BoardRootFor(srcEntry)
+	parent := path.Dir(root)
+	base := path.Base(root)
+	if root == artifactSourceRoot || parent == "." || parent == "/" {
+		// 源入口直接在 artifacts/ 下（root = "artifacts"）：这一层本身不能当名字用，
+		// 否则会得到 artifacts/artifacts-copy。副本仍放这一层，名字退回文档名 "board"。
+		parent = artifactSourceRoot
+		base = strings.TrimSuffix(artifacts.BoardFile, path.Ext(artifacts.BoardFile))
+	}
+	out := make([]string, 0, max)
+	for i := 0; i < max; i++ {
+		name := base + "-copy"
+		if i > 0 {
+			name = fmt.Sprintf("%s-copy-%d", base, i+1)
+		}
+		out = append(out, path.Join(parent, name, artifacts.BoardFile))
+	}
+	return out
+}
+
+// artifactCmdBoardDuplicate `artifact_cmd_board_duplicate`：把当前画板复制成**新产物**。
+//
+// 入参 `{workspace, id, board?, title?, entry?, session_id?}`；回执
+// `{ok, id, entry, version, versionId, title}`。
+//
+// 为什么是"新产物"而不是"再存一版"：复制板的用途是"在这份基础上开一个平行分支"
+// （改标题、换内容、不污染原件）。同一产物里多一版做不到这件事 —— 版本是线性的，
+// 而且打开哪一版都是同一张卡片。
+//
+// 文档字节从哪来（两种都给）：
+//   - payload.board 优先：那是用户**眼前**这份，含还没保存的本地编辑。复制丢编辑等于
+//     让"复制一份再改"丢掉刚做的改动；
+//   - 没给就读 Latest 版本快照（与 board_get 同一读序）。
+//
+// 写序：校验文档 → 选不冲突的新入口（磁盘与版本库都要空）→ 原子写新文件 →
+// CollectClosure → PublishCollected。失败回滚 = 删掉刚写的文件与空目录 —— 不能留下
+// 一个"没发布过但会被下一次 publish 带走"的 board.json。
+//
+// 失败码：BAD_REQUEST（不是 board 产物/id 为空/入口不是 artifacts/ 下的 board.json）、
+// BOARD_INVALID（文档不合法）、ENTRY_CONFLICT（目标入口已被文件或产物占用）、
+// READONLY / NOT_FOUND / VERSION_GONE / BOARD_NOT_FOUND / TOO_LARGE / ENTRY_MISSING。
+func (m *manager) artifactCmdBoardDuplicate(c command) {
+	ws, wsKey, ok := m.artifactWorkspace(c)
+	if !ok {
+		return
+	}
+	rawID := strings.TrimSpace(str(c.Payload, "id"))
+	if rawID == "" {
+		rawID = strings.TrimSpace(str(c.Payload, "artifact_id"))
+	}
+	if rawID == "" {
+		m.respCode(c, false, "id 为空", codeArtifactBadRequest, nil)
+		return
+	}
+	st, a, ok := m.artifactDocTarget(c, boardDocCommand, ws, wsKey, rawID)
+	if !ok {
+		return
+	}
+
+	var doc []byte
+	fromPayload := false
+	if raw, has := c.Payload["board"]; has && raw != nil {
+		b, derr := artifactDocBytes(raw, boardDocCommand)
+		if derr != nil {
+			m.respCode(c, false, derr.Error(), codeArtifactBadRequest, nil)
+			return
+		}
+		doc = b
+		fromPayload = true
+	} else {
+		if a.Latest <= 0 {
+			m.respCode(c, false, "这个产物还没有任何版本", codeArtifactVersionGone, nil)
+			return
+		}
+		b, _, ok := m.artifactDocVersionBytes(c, boardDocCommand, st, a, a.Latest)
+		if !ok {
+			return
+		}
+		doc = b
+	}
+	if verr := artifacts.ValidateBoardDoc(doc); verr != nil {
+		// 与 board_save 同一口径：请求里带来的文档不合法 = BAD_REQUEST（改 JSON 再试）；
+		// 版本库里的既成事实才用 BOARD_INVALID。两者混用会让前端文案指错方向。
+		code := codeArtifactBadRequest
+		if !fromPayload && errors.Is(verr, artifacts.ErrBoardInvalid) {
+			code = codeBoardInvalid
+		}
+		m.respCode(c, false, "Board 文档不合法: "+verr.Error(), code, nil)
+		return
+	}
+
+	entry, eerr := m.boardDuplicateEntry(ws, wsKey, st, a.Entry, strings.TrimSpace(str(c.Payload, "entry")))
+	if eerr != nil {
+		code := codeArtifactBadRequest
+		if errors.Is(eerr, errBoardEntryConflict) {
+			code = codeArtifactEntryConflict
+		}
+		m.respCode(c, false, eerr.Error(), code, nil)
+		return
+	}
+	abs, jerr := artifactJoinWorkspace(ws, entry)
+	if jerr != nil {
+		m.respCode(c, false, jerr.Error(), codeArtifactEntryOutside, nil)
+		return
+	}
+	dir := filepath.Dir(abs)
+	created := false
+	if _, serr := os.Stat(dir); errors.Is(serr, os.ErrNotExist) {
+		created = true // 目录是这次建的：回滚时只删空目录，不碰别人的文件
+	}
+	if merr := os.MkdirAll(dir, 0o755); merr != nil {
+		m.respCode(c, false, "创建画板目录失败: "+merr.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	if werr := artifactWriteFileAtomic(abs, doc); werr != nil {
+		if created {
+			_ = os.Remove(dir)
+		}
+		m.respCode(c, false, "写入新画板失败: "+werr.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	rollback := func() {
+		_ = os.Remove(abs)
+		if created {
+			_ = os.Remove(dir) // 只删空目录；目录里已有别的文件时 Remove 会失败，那正是想要的
+		}
+	}
+
+	files, closure, cerr := artifacts.CollectClosure(ws, entry, artifacts.TypeBoard)
+	if cerr != nil {
+		rollback()
+		switch {
+		case errors.Is(cerr, artifacts.ErrClosureTooLarge):
+			m.respCode(c, false, "产物超出上限: "+cerr.Error(), codeArtifactTooLarge, nil)
+		case errors.Is(cerr, artifacts.ErrEntryMissing):
+			m.respCode(c, false, "入口所在目录没有可发布的文件", codeArtifactEntryMissing, nil)
+		default:
+			m.respCode(c, false, "读取入口目录失败: "+cerr.Error(), codeArtifactBadRequest, nil)
+		}
+		return
+	}
+
+	title := strings.TrimSpace(str(c.Payload, "title"))
+	if title == "" {
+		// 调用方没给标题（脚本/工具）：给一个可辨认的默认值，而不是沿用原件标题 ——
+		// 产物列表里两张同名卡片，用户分不出哪张是副本。
+		title = strings.TrimSpace(a.Title) + " copy"
+	}
+	pubArt, ver, perr := st.PublishCollected(artifacts.PublishRequest{
+		WSKey:      wsKey,
+		Entry:      entry,
+		Type:       artifacts.TypeBoard,
+		Title:      title,
+		Files:      files,
+		DeclaredBy: artifacts.DeclaredByUser, // IPC 命令 = 用户点的「复制画板」
+	}, closure.Root)
+	if perr != nil {
+		rollback()
+		artifactRespErr(c, m, perr)
+		return
+	}
+	sessionID := strings.TrimSpace(str(c.Payload, "session_id"))
+	m.rememberPublishedArtifact(ws, sessionID, pubArt.ID, pubArt.Latest)
+	// 与 save/publish 同一条事件：其他窗口的产物卡片据此刷新版本号/未读点。
+	//
+	// `id` 与 `artifact_id` **两个都带**：产物事件在渲染层有两条读法 ——
+	// artifact_cover_ready 一系（applyArtifactEvent）读 `id`，artifact_published 一系
+	// （noteArtifactPublished / boardBridge）读 `artifact_id`。只写一个，换一条读法就
+	// 静默丢事件（"复制成功但列表里没有"）。这是新产物，字段宁多勿少。
+	//
+	// 注意：artifact_published 本身**不会**往产物列表插卡片（渲染层只更新已有条目），
+	// 所以复制成功后由调用方（useBoardStore.duplicateBoard）显式 refreshArtifacts()。
+	m.out.writeLine(map[string]any{
+		"event_type":  "artifact_published",
+		"workspace":   ws,
+		"session_id":  sessionID,
+		"id":          string(pubArt.ID),
+		"artifact_id": string(pubArt.ID),
+		"version":     pubArt.Latest,
+	})
+	m.resp(c, true, "", map[string]any{
+		"ok":        true,
+		"id":        string(pubArt.ID),
+		"entry":     pubArt.Entry,
+		"title":     pubArt.Title,
+		"version":   pubArt.Latest,
+		"versionId": ver.VersionID,
+	})
+}
+
+// errBoardEntryConflict 复制板的目标入口已被占用（文件或已有产物）。
+var errBoardEntryConflict = errors.New("board copy entry conflict")
+
+// boardDuplicateEntry 选一个不冲突的新入口：显式 entry 优先，否则按候选顺序找空位。
+//
+// 冲突判据是**两处都空**：磁盘上没有同名文件（否则会覆盖别人的源码），版本库里也没有
+// 同 entry 的产物（否则复制会变成"往原产物再发一版"，把用户的副本写进原件历史）。
+func (m *manager) boardDuplicateEntry(ws, wsKey string, st *artifacts.Store, srcEntry, rawExplicit string) (string, error) {
+	taken := func(rel string) bool {
+		if rel == "" {
+			return true
+		}
+		if _, err := st.Get(artifacts.NewArtifactID(wsKey, rel)); err == nil {
+			return true
+		}
+		abs, jerr := artifactJoinWorkspace(ws, rel)
+		if jerr != nil {
+			return true
+		}
+		if _, serr := os.Stat(abs); serr == nil {
+			return true
+		}
+		return false
+	}
+	if rawExplicit != "" {
+		rel, err := m.artifactRelFromPayload(ws, rawExplicit)
+		if err != nil {
+			return "", fmt.Errorf("目标入口不合法: %w", err)
+		}
+		if !strings.HasPrefix(rel, artifactSourcePrefix) || !artifacts.IsBoardEntry(rel) {
+			return "", fmt.Errorf("目标入口必须是 %s 下的 %s（收到 %s）", artifactSourcePrefix, artifacts.BoardFile, rel)
+		}
+		if taken(rel) {
+			return "", fmt.Errorf("%w: %s 已被占用（换一个目录名，或先删掉那个画板）", errBoardEntryConflict, rel)
+		}
+		return rel, nil
+	}
+	for _, rel := range boardCopyEntryCandidates(srcEntry, 50) {
+		if !taken(rel) {
+			return rel, nil
+		}
+	}
+	return "", fmt.Errorf("%w: 找不到可用的副本目录（已试 50 个 -copy 后缀）", errBoardEntryConflict)
 }
