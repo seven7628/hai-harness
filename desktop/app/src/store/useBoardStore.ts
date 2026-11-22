@@ -27,6 +27,7 @@ import {
   type BoardNode,
   type BoardViewport,
 } from '../lib/board'
+import { applyBoardOps, type BoardElementOp, type BoardOp, type BoardOpsResult } from '../lib/boardOps'
 import {
   clampZoom,
   DEFAULT_SIZES,
@@ -112,6 +113,21 @@ export interface BoardState {
   addCard: (at: { x: number; y: number }) => string
   undo: () => void
   redo: () => void
+  /**
+   * 统一写入口（Phase 3，计划 §5.4）：BoardOp / BoardElementOp 走纯函数 `applyBoardOps`，
+   * **有 op 真的生效**才进历史 / 标脏 / 排保存。
+   *
+   * design 改稿不在这里（它要打 bridge、要回执版本），走 lib/editAdapter.ts 的
+   * `applyEditOps` —— 那个入口在 design 成功后会回调 `updateArtifactNodeVersion`。
+   */
+  applyOps: (ops: (BoardOp | BoardElementOp)[]) => BoardOpsResult
+  /**
+   * 设计改稿发布新版本后，把 ArtifactNode 钉住的版本前移（计划 §5.3）。
+   *
+   * 只改匹配节点的 `artifact.version`，**不动布局/选区/历史**：用户眼前的板不该因为
+   * 一次改稿而跳一下。版本只进不退（见实现）。
+   */
+  updateArtifactNodeVersion: (nodeId: string, version: number) => void
 
   /** 取一个 ArtifactNode 的封面（缓存到 covers；失败保留占位，不重试）。 */
   loadCover: (artifactId: string, version: number) => Promise<void>
@@ -632,6 +648,40 @@ export const useBoardStore = create<BoardState>((set, get) => {
         dirty: true,
       })
       scheduleSave(true)
+    },
+
+    applyOps: (ops) => {
+      const s = get()
+      // 没落地的空骨架不接受编辑：那等于把"加载中的占位"当成用户的板去改，
+      // 之后真实文档一到就整块覆盖，用户看到的是"我刚改的东西消失了"。
+      if (!s.ready) return { board: s.board, applied: 0, skipped: [] }
+      const res = applyBoardOps(s.board, ops)
+      // 一条都没生效：不记历史、不标脏、不排保存（空快照会把撤销栈挤掉）。
+      if (!res.applied) return res
+      commitBoard(res.board)
+      return res
+    },
+
+    updateArtifactNodeVersion: (nodeId, version) => {
+      const s = get()
+      const v = Math.floor(Number(version) || 0)
+      if (!nodeId || v <= 0) return
+      const node = s.board.nodes.find((n) => n.id === nodeId)
+      if (!node || !isArtifactNode(node)) return
+      // 版本只进不退：设计改稿的回执可能落后于本地已经钉住的版本（同一节点连改两次、
+      // 或 published 事件先到），把引用拨回去会让板显示一张更旧的画面。
+      // 想主动钉回旧版本是另一条路径：`update_node`（计划 §5.6 的「固定版本」）。
+      if (v <= node.artifact.version) return
+      const nodes = s.board.nodes.map((n) =>
+        n.id === nodeId && isArtifactNode(n) ? { ...n, artifact: { ...n.artifact, version: v } } : n,
+      )
+      set({
+        board: { ...s.board, nodes },
+        // 新版本的封面还没取：旧图不能继续挂在新版本号上（宁可先显示占位）。
+        covers: dropCovers(node.artifact.artifactId),
+        dirty: s.ready ? true : s.dirty,
+      })
+      if (s.open && s.ready) scheduleSave(true)
     },
 
     loadCover: async (artifactId, version) => {
