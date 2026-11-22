@@ -18,6 +18,7 @@ import { useBoardStore } from '../../store/useBoardStore'
 import type { ArtifactVersionItem } from '../../transport/types'
 import { fmtStamp } from '../ui'
 import { HistoryIcon } from '../whiteboard/icons'
+import { useOverlayOpen } from '../../lib/boardOverlay'
 
 /** 恢复前的确认阶段：dirty 时先问 保存/放弃/取消，不 dirty 时只问"恢复这一版？"。 */
 type Pending = { version: number; stage: 'confirm' | 'dirty' }
@@ -36,6 +37,8 @@ export default function BoardHistory() {
   const wrapRef = useRef<HTMLDivElement>(null)
   const btnRef = useRef<HTMLButtonElement>(null)
   const popRef = useRef<HTMLDivElement>(null)
+  // K4：历史面板开着时画布不接管键盘（Esc 归这里：关面板 + 焦点还给触发按钮）。
+  useOverlayOpen(open)
 
   const boardId = source?.artifactId ?? ''
 
@@ -159,6 +162,8 @@ export default function BoardHistory() {
           className="board-history-pop"
           ref={popRef}
           role="dialog"
+          // K5：历史是模态的（打开后只该在面板里操作），显式声明给屏幕阅读器。
+          aria-modal="true"
           aria-label={t('bd.history.title')}
           tabIndex={-1}
           data-board-history-pop="1"

@@ -167,3 +167,20 @@
   box-shadow: 0 8px 22px color-mix(in srgb, #000 18%, transparent);
   pointer-events: none;
 }
+/* —— P2-13 T4：粗指针（触屏）的端口命中区 ——
+ *
+ * 视觉 10 → 14、命中 18 → 28 屏幕像素（14 + 2×7），并整体外推到 18px：
+ * 缩放手柄在 coarse 下视觉 12px（±6），端口中心落在 18px 处，两个中心点都还点得中。
+ * 端口 z 序在手柄之上（DOM 顺序），重叠的只是边缘那几像素，不影响各自的中心。
+ */
+@media (pointer: coarse) {
+  .board-port {
+    width: calc(14px / var(--wb-k));
+    height: calc(14px / var(--wb-k));
+  }
+  .board-port::after { inset: calc(-7px / var(--wb-k)); }
+  .board-port.p-top { top: calc(-18px / var(--wb-k)); }
+  .board-port.p-right { left: calc(100% + 18px / var(--wb-k)); }
+  .board-port.p-bottom { top: calc(100% + 18px / var(--wb-k)); }
+  .board-port.p-left { left: calc(-18px / var(--wb-k)); }
+}

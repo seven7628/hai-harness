@@ -16,6 +16,7 @@ import { useAppStore } from '../../store/useAppStore'
 import { useBoardStore } from '../../store/useBoardStore'
 import { screenToWorld } from '../../lib/whiteboard'
 import { BOARD_ARTIFACT_MIME, encodeBoardDrag, filterBoardArtifacts } from '../../lib/boardDrag'
+import { useOverlayOpen } from '../../lib/boardOverlay'
 import type { ArtifactListItem } from '../../transport/types'
 import { ChevronDownIcon } from '../whiteboard/icons'
 
@@ -56,6 +57,9 @@ export default function BoardPicker({ onClose }: { onClose: () => void }) {
   const [verErr, setVerErr] = useState('')
   const searchRef = useRef<HTMLInputElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
+  // K4：选择器由 BoardPage 条件挂载（挂载 = 打开），所以这里恒为真。
+  // 版本菜单是 portal 到 body 的第二个浮层，但它只在选择器打开时存在 —— 一个名额就够。
+  useOverlayOpen(true)
 
   const list = useMemo(() => addable(items), [items])
   const filtered = useMemo(() => filterBoardArtifacts(list, query), [list, query])

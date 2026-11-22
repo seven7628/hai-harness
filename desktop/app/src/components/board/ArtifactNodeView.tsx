@@ -12,6 +12,8 @@
 // 判定必须发生在"板加载 / 版本列表变化 / 发布 / 用户点刷新"这几个时刻。
 import { memo, useEffect, useRef, useState } from 'react'
 import { useT } from '../../i18n'
+import { useOverlayOpen } from '../../lib/boardOverlay'
+import { useMenuKeys } from './useMenuKeys'
 import { useBoardStore } from '../../store/useBoardStore'
 import { useAppStore } from '../../store/useAppStore'
 import {
@@ -77,6 +79,15 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
   const [coverState, setCoverState] = useState<'loading' | 'ok' | 'fail'>('loading')
   const [boardMenuOpen, setBoardMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
+  const menuBtnRef = useRef<HTMLButtonElement>(null)
+  // K4/K5：选画板菜单是 role=menu —— 打开时画布不接管键盘，↑↓/Home/End/Esc 一套语义。
+  useOverlayOpen(boardMenuOpen)
+  const menuKeys = useMenuKeys({
+    open: boardMenuOpen,
+    menuRef,
+    onClose: () => setBoardMenuOpen(false),
+    triggerRef: menuBtnRef,
+  })
 
   useEffect(() => {
     // 版本已回收：不取图（那一版没有封面可读），直接进占位分支。
@@ -152,26 +163,63 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
       data-board-node-health={issues.length ? issues.join(' ') : 'ok'}
       data-board-node-busy={busy ? '1' : undefined}
       data-node-kind="artifact"
-      role="button"
+      // P2-12 K3：根不再是 role=button —— 卡片里已经有「刷新 / 切到最新 / 移除 / 选择画板」
+      // 这些真按钮，再套一层 button 是嵌套可交互元素（屏幕阅读器会把子按钮读成按钮里的
+      // 文字）。根是 group（可聚焦、可整体朗读），「打开」交给卡头的真 <button>。
+      role="group"
       tabIndex={0}
       aria-label={`${label} · ${versionText}${issues.length ? ` · ${issues.map((i) => badge[i].text).join(' / ')}` : ''}`}
       aria-busy={busy || undefined}
       title={`${entry || artifactId}\n${t('bd.node.open')}`}
       onPointerDown={onPointerDown}
+      // 焦点即选中（K1）：Tab 到卡片 = 告诉屏幕阅读器「当前对象是它」，也让随后的
+      // Delete / 方向键有明确目标。只读选区，不进历史。
+      onFocus={() => useBoardStore.getState().select(node.id)}
       onDoubleClick={(e) => {
         e.stopPropagation()
         onOpen()
       }}
       onKeyDown={(e) => {
-        // 键盘用户不用双击：Enter 就是「打开」。
+        // 键盘用户不用双击：Enter 就是「打开」，Shift+Enter 是「追加选中」。
         if (e.key === 'Enter') {
           e.preventDefault()
-          onOpen()
+          e.stopPropagation()
+          if (e.shiftKey) useBoardStore.getState().select(node.id, true)
+          else onOpen()
+          return
+        }
+        if (e.key === ' ') {
+          // 空格 = 切换选中。stopPropagation 让画布的「空格抓手」收不到这一下。
+          e.preventDefault()
+          e.stopPropagation()
+          useBoardStore.getState().select(node.id, true)
+          return
+        }
+        if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault()
+          e.stopPropagation()
+          const st = useBoardStore.getState()
+          st.removeNodes(st.selection.includes(node.id) ? st.selection : [node.id])
         }
       }}
     >
       <div className="board-node-head">
-        <span className="board-node-label" title={entry || artifactId}>{label}</span>
+        {/* 卡头 = 真按钮（K3）：点它打开产物，键盘 Enter/Space 也走这里。 */}
+        <button
+          type="button"
+          className="board-node-open board-node-label"
+          data-board-node-open="1"
+          title={entry || artifactId}
+          aria-label={`${t('bd.node.openBtn')}：${label}`}
+          onPointerDown={swallow}
+          onDoubleClick={swallow}
+          onClick={(e) => {
+            e.stopPropagation()
+            onOpen()
+          }}
+        >
+          {label}
+        </button>
         {issues.length ? (
           <button
             type="button"
@@ -271,6 +319,7 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
               </button>
               <div className="board-node-boardpick" ref={menuRef}>
                 <button
+                  ref={menuBtnRef}
                   type="button"
                   className="board-node-act"
                   data-board-node-choose-board="1"
@@ -286,7 +335,12 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
                   {t('bd.health.chooseBoard')}
                 </button>
                 {boardMenuOpen ? (
-                  <div className="board-node-boardlist" role="menu" aria-label={t('bd.health.chooseBoard')}>
+                  <div
+                    className="board-node-boardlist"
+                    role="menu"
+                    aria-label={t('bd.health.chooseBoard')}
+                    onKeyDown={menuKeys.onKeyDown}
+                  >
                     {boards.map((b) => (
                       <button
                         key={b.id}

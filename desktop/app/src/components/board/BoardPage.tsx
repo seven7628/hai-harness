@@ -22,8 +22,11 @@ import BoardCanvas from './BoardCanvas'
 import BoardAsk from './BoardAsk'
 import BoardExport from './BoardExport'
 import BoardHistory from './BoardHistory'
+import BoardLive from './BoardLive'
 import BoardPicker from './BoardPicker'
 import BoardTemplates from './BoardTemplates'
+import { useMenuKeys } from './useMenuKeys'
+import { useOverlayOpen } from '../../lib/boardOverlay'
 import { ChevronDownIcon, CloseIcon, CopyIcon, FitIcon, GridIcon, LockIcon, PlusIcon, RedoIcon, SparkleIcon, UndoIcon } from '../whiteboard/icons'
 import '../toolbar.css'
 import '../whiteboard/whiteboard.css'
@@ -34,6 +37,12 @@ function ZoomControl() {
   const k = useBoardStore((s) => s.viewport.k)
   const [open, setOpen] = useState(false)
   const wrapRef = useRef<HTMLDivElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const btnRef = useRef<HTMLButtonElement>(null)
+  // K4：菜单开着时画布不接管键盘（否则 ↑↓ 会微移节点、Esc 会先清选区）。
+  useOverlayOpen(open)
+  // K5：↑↓ 循环 / Home / End / Esc 关闭并还焦。
+  const keys = useMenuKeys({ open, menuRef, onClose: () => setOpen(false), triggerRef: btnRef })
 
   useEffect(() => {
     if (!open) return
@@ -46,10 +55,15 @@ function ZoomControl() {
   }, [open])
 
   const pct = Math.round(k * 100)
+  const pick = (fn: () => void) => () => {
+    fn()
+    keys.closeAndRestore()
+  }
 
   return (
     <div className="wb-zoom-wrap" ref={wrapRef}>
       <button
+        ref={btnRef}
         type="button"
         className="wb-zoom board-zoom"
         title={t('bd.zoom')}
@@ -57,17 +71,24 @@ function ZoomControl() {
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
+        // 键盘用户按 ↓ 直接打开并把焦点送进菜单（与原生 select 的习惯一致）。
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowDown' && !open) {
+            e.preventDefault()
+            setOpen(true)
+          }
+        }}
       >
         {pct}%
         <ChevronDownIcon size={12} />
       </button>
       {open && (
-        <div className="wb-zoom-menu" role="menu">
+        <div ref={menuRef} className="wb-zoom-menu" role="menu" aria-label={t('bd.zoom')} onKeyDown={keys.onKeyDown}>
           <button
             type="button"
             className="wb-zoom-item"
             role="menuitem"
-            onClick={() => { useBoardStore.getState().fitToView(); setOpen(false) }}
+            onClick={pick(() => useBoardStore.getState().fitToView())}
           >
             {t('bd.fit')}
           </button>
@@ -75,7 +96,7 @@ function ZoomControl() {
             type="button"
             className={`wb-zoom-item${pct === 100 ? ' on' : ''}`}
             role="menuitem"
-            onClick={() => { useBoardStore.getState().zoomTo(1); setOpen(false) }}
+            onClick={pick(() => useBoardStore.getState().zoomTo(1))}
           >
             100%
           </button>
@@ -86,7 +107,7 @@ function ZoomControl() {
               type="button"
               className={`wb-zoom-item${Math.abs(step - k) < 0.005 ? ' on' : ''}`}
               role="menuitem"
-              onClick={() => { useBoardStore.getState().zoomTo(step); setOpen(false) }}
+              onClick={pick(() => useBoardStore.getState().zoomTo(step))}
             >
               {Math.round(step * 100)}%
             </button>
@@ -240,6 +261,11 @@ function SelectionBar() {
   const [versions, setVersions] = useState<ArtifactVersionItem[] | null>(null)
   const [verErr, setVerErr] = useState('')
   const verRef = useRef<HTMLDivElement>(null)
+  const verMenuRef = useRef<HTMLDivElement>(null)
+  const verBtnRef = useRef<HTMLButtonElement>(null)
+  // K4：版本菜单开着时画布不接管键盘。K5：↑↓/Home/End/Esc 一套菜单语义。
+  useOverlayOpen(verOpen)
+  const verKeys = useMenuKeys({ open: verOpen, menuRef: verMenuRef, onClose: () => setVerOpen(false), triggerRef: verBtnRef })
 
   const selected = selection.length === 1 ? board.nodes.find((n) => n.id === selection[0]) : undefined
   const single = selected && isArtifactNode(selected) ? selected : undefined
@@ -264,6 +290,8 @@ function SelectionBar() {
       if (e.key !== 'Escape') return
       e.stopPropagation()
       setVerOpen(false)
+      // 捕获阶段的 Esc 先于菜单容器的 onKeyDown：还焦在这里做（否则焦点掉到 body）。
+      verBtnRef.current?.focus()
     }
     window.addEventListener('pointerdown', onDown, true)
     window.addEventListener('keydown', onKey, true)
@@ -377,6 +405,22 @@ function SelectionBar() {
     moveTo(targets)
   }
 
+  /**
+   * K5：role=toolbar 的 ←→ 焦点移动（只走焦点，不改变选区）。
+   * stopPropagation 同时挡住画布的 window 监听 —— 否则在工具条上按 → 会微移选中的节点。
+   */
+  const onToolbarKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+    const btns = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not([disabled])'))
+    if (!btns.length) return
+    e.preventDefault()
+    e.stopPropagation()
+    const at = btns.indexOf(document.activeElement as HTMLButtonElement)
+    const dir = e.key === 'ArrowRight' ? 1 : -1
+    const next = at < 0 ? (dir > 0 ? 0 : btns.length - 1) : (at + dir + btns.length) % btns.length
+    btns[next].focus()
+  }
+
   const toLayer = (to: LayerTo): void => {
     const ids = picked.map((n) => n!.id)
     if (!ids.length) return
@@ -388,7 +432,13 @@ function SelectionBar() {
   }
 
   return (
-    <div className={`board-selbar hai-toolbar${askOpen ? ' is-ask-open' : ''}`} data-board-selection={kind} role="toolbar" aria-label={t('bd.sel')}>
+    <div
+      className={`board-selbar hai-toolbar${askOpen ? ' is-ask-open' : ''}`}
+      data-board-selection={kind}
+      role="toolbar"
+      aria-label={t('bd.sel')}
+      onKeyDown={onToolbarKeyDown}
+    >
       <span className="hai-toolbar-label" data-board-selection-label={kind}>{label}</span>
       {single ? (
         <>
@@ -412,12 +462,19 @@ function SelectionBar() {
           ) : null}
           <div className="board-ver-wrap" ref={verRef}>
             <button
+              ref={verBtnRef}
               type="button"
               className={`hai-toolbar-btn${verOpen ? ' on' : ''}`}
               data-board-versions="1"
               aria-haspopup="menu"
               aria-expanded={verOpen}
               onClick={() => void toggleVersions()}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowDown' && !verOpen) {
+                  e.preventDefault()
+                  void toggleVersions()
+                }
+              }}
             >
               {t('bd.sel.versions')}{' '}
               <span
@@ -428,7 +485,13 @@ function SelectionBar() {
               </span>
             </button>
             {verOpen ? (
-              <div className="board-ver-pop" role="menu" aria-label={t('bd.sel.versions')}>
+              <div
+                ref={verMenuRef}
+                className="board-ver-pop"
+                role="menu"
+                aria-label={t('bd.sel.versions')}
+                onKeyDown={verKeys.onKeyDown}
+              >
                 <div className="board-ver-head">
                   <span>{t('bd.sel.versions')}</span>
                   {/* 菜单头就是当前状态的唯一说明：pin 到哪一版 / 是否跟随最新。 */}
@@ -857,6 +920,8 @@ export default function BoardPage() {
           <div className="wb-status" role="status">{note}</div>
         ) : null}
         <ZoomControl />
+        {/* K7：屏幕阅读器的播报通道（视觉隐藏，只念「选中 N 个 / 删除 N 个 / 连线 / 已保存」）。 */}
+        <BoardLive />
       </div>
     </div>
   )

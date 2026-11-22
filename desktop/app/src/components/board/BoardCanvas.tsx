@@ -31,10 +31,30 @@ import {
 } from '../../lib/board'
 import type { BoardOp } from '../../lib/boardOps'
 import { BOARD_ARTIFACT_MIME, boardDropPoint, parseBoardDrag } from '../../lib/boardDrag'
-import { arrowEndpoints, rectEdgePoint, screenToWorld, zoomViewportAt } from '../../lib/whiteboard'
+import { keyIntentOf, type KeyFocusKind } from '../../lib/boardKeys'
+import {
+  pinchBaseAt,
+  pinchViewport,
+  pointerKindOf,
+  resolveGesture,
+  type ActivePointer,
+  type GestureOwner,
+  type GestureSurface,
+  type PinchBase,
+  type PointerKind,
+} from '../../lib/boardGesture'
+import { overlayCount, useOverlayOpen } from '../../lib/boardOverlay'
+import {
+  arrowEndpoints,
+  newElementId,
+  rectEdgePoint,
+  screenToWorld,
+  zoomViewportAt,
+} from '../../lib/whiteboard'
 import WhiteboardElementView, { type EditField } from '../whiteboard/WhiteboardElementView'
 import ArtifactNodeView from './ArtifactNodeView'
 import BoardEdges, { EdgeLabelEditor } from './BoardEdges'
+import { useMenuKeys } from './useMenuKeys'
 import './boardEdges.css'
 
 type Rect = BoardFrame
@@ -118,6 +138,36 @@ const HANDLES: readonly ResizeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw',
 const SNAP_GRID = 8
 /** 相邻节点边缘/中线吸附阈值：**屏幕** 6px，换算世界单位要除以 k。 */
 const SNAP_SCREEN = 6
+/** 触屏长按弹菜单的时长（T3）：与移动端「长按 = 上下文菜单」的肌肉记忆对齐。 */
+const LONG_PRESS_MS = 500
+/** 长按期间允许的抖动：超过就当成拖动/框选，不再弹菜单。 */
+const LONG_PRESS_SLOP = 8
+/** 复制节点的偏移（世界坐标）：完全重叠的副本用户看不见也点不中。 */
+const COPY_OFFSET = 24
+
+/**
+ * 指针捕获的防御（P2-13 T7）。
+ *
+ * `setPointerCapture` 对**合成** PointerEvent（测试/调试里 dispatchEvent 造的）会抛
+ * NotFoundError：那个 pointerId 根本没有对应的真实指针。捕获失败只是「指针拖出画布后
+ * 收不到续帧」，不该让整条手势路径炸掉 —— 所以一律 try/catch，不当错误处理。
+ */
+function capturePointer(el: Element | null, pointerId: number): void {
+  try {
+    el?.setPointerCapture(pointerId)
+  } catch {
+    /* 合成指针 / 指针已消失：没有捕获也能继续 */
+  }
+}
+
+function releasePointer(el: Element | null, pointerId: number): void {
+  try {
+    if (el?.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId)
+  } catch {
+    /* 同上 */
+  }
+}
+
 /** 最小尺寸：产物卡片要留得下标题栏 + 一张看得清的封面；普通元素是白板卡片的下限。 */
 const MIN_ARTIFACT = { w: 240, h: 160 }
 const MIN_ELEMENT = { w: 120, h: 80 }
@@ -152,6 +202,9 @@ const EDGE_COPY = {
   /** 同 from/to 只留一条：两条完全重叠的线用户既看不见也点不中第二条。 */
   dup: { zh: '这两个节点之间已有连线', en: 'These nodes are already connected' },
 }
+
+/** 上下文菜单的条目顺序（与 `bd.ctx.*` 一一对应）。 */
+const CTX_ACTIONS = ['open', 'select', 'delete', 'copy'] as const
 
 /** 节点在世界层的矩形：ArtifactNode 用 frame，普通元素是平铺的 x/y/w/h。 */
 function nodeRect(n: BoardNode): Rect {
@@ -350,6 +403,23 @@ export default function BoardCanvas() {
    */
   const vpRef = useRef<BoardViewport | null>(null)
   const vpRafRef = useRef(0)
+  /**
+   * 还按着的指针（T1）：pointerdown 登记、pointerup/pointercancel 删除。
+   * 坐标是**画布相对**屏幕 px（与 viewport.x/y 同一空间），两指 pinch 直接拿它算中点。
+   */
+  const activePointersRef = useRef(new Map<number, ActivePointer>())
+  /** 正在跑的 pinch（两根手指 + 起点）：null = 没在 pinch（T2）。 */
+  const pinchRef = useRef<{ ids: [number, number]; base: PinchBase } | null>(null)
+  /** 长按菜单的计时器（T3）：移动 >8px 或抬起即取消。 */
+  const longPressRef = useRef<{ x: number; y: number; id: string; timer: ReturnType<typeof setTimeout> } | null>(null)
+  /**
+   * 手柄/端口子树里是否有焦点（K6）。卸载时浏览器不保证补发 blur，所以只能记「刚才焦点
+   * 在里面」，等选区变化后的那一帧再判断它是不是已经没了。
+   */
+  const innerFocusRef = useRef(false)
+  const handlesRef = useRef<HTMLDivElement>(null)
+  const portsRef = useRef<HTMLDivElement>(null)
+  const ctxRef = useRef<HTMLDivElement>(null)
 
   const [panning, setPanning] = useState(false)
   const [space, setSpace] = useState(false)
@@ -361,6 +431,10 @@ export default function BoardCanvas() {
   const [edgeNote, setEdgeNote] = useState('')
   /** 正在把产物拖到画布上（P1-5）：只做视觉提示，不写文档。 */
   const [dropActive, setDropActive] = useState(false)
+  /** 上下文菜单（T3）：右键与触屏长按共用；坐标是画布相对屏幕 px。 */
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; id: string } | null>(null)
+  // 菜单打开时画布不接管键盘（K4）：否则 Esc 先清选区、↑↓ 会微移节点。
+  useOverlayOpen(!!ctxMenu)
 
   /** 边选中：与节点选中**互斥**（选边就清节点；选节点时由 onNodePointerDown 反向清）。 */
   const selectEdge = useCallback((id: string | null): void => {
@@ -514,18 +588,36 @@ export default function BoardCanvas() {
       return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable
     }
     // 按钮/链接上的空格是**激活**：抢掉会让键盘用户按不了顶栏按钮。
-    // 这里只认真正的交互控件（不是 role="button" 的节点）：节点上的空格仍归画布平移。
+    // `[role="button"]` 必须显式算进来（K1）：节点/元素/连线都是 role=button 的 div/g，
+    // 它们自己用空格切换选中 —— 画布再抢一次就变成"在节点上按空格 → 抓手"。
     const isInteractive = (target: EventTarget | null): boolean => {
       const el = target as HTMLElement | null
       if (!el || !el.tagName) return false
       const tag = el.tagName
-      return tag === 'BUTTON' || tag === 'A' || tag === 'SELECT' || tag === 'SUMMARY' || el.isContentEditable
+      if (tag === 'BUTTON' || tag === 'A' || tag === 'SELECT' || tag === 'SUMMARY' || el.isContentEditable) return true
+      return !!el.closest?.('[role="button"],[role="menuitem"],[role="menuitemradio"],[role="link"]')
+    }
+
+    /** 焦点落在哪类对象上：键盘意图（keyIntentOf）的判据之一。 */
+    const focusKindOf = (target: EventTarget | null): KeyFocusKind => {
+      const el = target as HTMLElement | null
+      if (!el || !el.closest) return 'canvas'
+      if (el.closest('[data-board-node-id]')) return 'node'
+      if (el.closest('[data-el-id]')) return 'element'
+      if (el.closest('[data-board-edge-id]')) return 'edge'
+      if (el === rootRef.current || el === document.body) return 'canvas'
+      return 'other'
     }
 
     const onKeyDown = (e: KeyboardEvent): void => {
       if (isTyping(e.target)) return
+      // K4：有浮层（缩放/版本/历史/Ask/导出/右键菜单）时画布一条键都不接 ——
+      // Esc 也留给浮层自己（它才知道关什么、焦点还给谁）。
+      if (overlayCount() > 0) return
       const st = useBoardStore.getState()
       const mod = e.metaKey || e.ctrlKey
+      // K1：节点/元素上的空格 = 切换选中（由视图自己处理并 stopPropagation）；
+      // 画布只在焦点不在交互控件上时把空格当临时抓手。
       if (e.key === ' ' && !e.repeat) {
         if (isInteractive(e.target)) return
         spaceRef.current = true
@@ -590,12 +682,19 @@ export default function BoardCanvas() {
         }
         return
       }
-      if (e.key.startsWith('Arrow') && st.selection.length) {
+      // 方向键微移：步长 1px / Shift 10px，判据与其它键同在 keyIntentOf（纯函数、可测）。
+      const intent = keyIntentOf({
+        key: e.key,
+        shiftKey: e.shiftKey,
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+        selectionLen: st.selection.length,
+        focusKind: focusKindOf(e.target),
+        overlayOpen: false,
+      })
+      if (intent.kind === 'nudge') {
         e.preventDefault()
-        const step = e.shiftKey ? 10 : 1
-        const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
-        const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0
-        st.nudge(dx, dy)
+        st.nudge(intent.dx, intent.dy)
       }
     }
     const onKeyUp = (e: KeyboardEvent): void => {
@@ -634,6 +733,96 @@ export default function BoardCanvas() {
   }, [selection, selectEdge])
 
   /**
+   * K6：选区变化会让手柄层/端口层整块卸载（选 0 个、或从单选变多选）。
+   *
+   * 焦点如果在被卸载的子树里，浏览器**不会**补发 blur，`document.activeElement` 直接
+   * 掉到 body —— 之后按 Tab 从页面开头重走一遍。这里把焦点送回画布根（它本来就
+   * tabIndex=0、role=application，是这块板的"当前位置"）。
+   */
+  useEffect(() => {
+    if (!innerFocusRef.current) return
+    const ae = document.activeElement
+    const stillInside = (handlesRef.current?.contains(ae) ?? false) || (portsRef.current?.contains(ae) ?? false)
+    if (stillInside) return
+    innerFocusRef.current = false
+    rootRef.current?.focus()
+  }, [selection])
+
+  /** 手柄/端口子树里出现焦点（K6 的判据）。 */
+  const onInnerFocus = (): void => {
+    innerFocusRef.current = true
+  }
+  /** 焦点正常离开（Tab 走 / 点了别处）：不算"被卸载"，不用还焦。 */
+  const onInnerBlur = (e: React.FocusEvent<HTMLElement>): void => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+    innerFocusRef.current = false
+  }
+
+  // —— 上下文菜单（T3）：右键 / 触屏长按共用 ——
+
+  const onCanvasContextMenu = (e: React.MouseEvent<HTMLDivElement>): void => {
+    // 以前这里只 preventDefault（右键什么都不发生，连系统菜单都没有）。现在右键 =
+    // 打开 Board 自己的菜单；点在空白处则关掉已打开的菜单。
+    e.preventDefault()
+    const id = nodeIdAt(e.target)
+    if (!id) {
+      setCtxMenu(null)
+      return
+    }
+    // 右键也先选中：菜单里的删除/复制作用于"当前对象"，不该悄悄作用在别的节点上。
+    useBoardStore.getState().select(id)
+    openCtxMenuAt(e.clientX, e.clientY, id)
+  }
+
+  const ctxAction = (action: 'open' | 'select' | 'delete' | 'copy'): void => {
+    const menu = ctxMenu
+    if (!menu) return
+    setCtxMenu(null)
+    const st = useBoardStore.getState()
+    const node = st.board.nodes.find((n) => n.id === menu.id)
+    if (!node) return
+    if (action === 'open') {
+      if (isArtifactNode(node)) st.focusNode(node.id)
+      else setEditing({ id: node.id, field: node.type === 'card' ? 'title' : node.type === 'shape' ? 'label' : 'text' })
+      return
+    }
+    if (action === 'select') {
+      st.select(node.id)
+      return
+    }
+    if (action === 'delete') {
+      st.removeNodes([node.id])
+      return
+    }
+    // 复制：同一份内容偏移 24px（世界坐标），新 id —— 完全重叠的副本看不见也点不中。
+    // 走 applyOps（唯一写入口）：一条 op = 一条历史 + 一次落盘。
+    const copy: BoardNode = isArtifactNode(node)
+      ? { ...node, id: newElementId('n'), frame: { ...node.frame, x: node.frame.x + COPY_OFFSET, y: node.frame.y + COPY_OFFSET } }
+      : { ...node, id: newElementId('el'), x: node.x + COPY_OFFSET, y: node.y + COPY_OFFSET }
+    const res = st.applyOps([{ op: 'add_node', node: copy }])
+    if (res.applied) st.select(copy.id)
+  }
+
+  // 菜单的键盘模式（K5）：↑↓ 循环 / Home / End / Esc 关闭并把焦点还给画布。
+  const ctxKeys = useMenuKeys({
+    open: !!ctxMenu,
+    menuRef: ctxRef,
+    onClose: () => setCtxMenu(null),
+    triggerRef: rootRef,
+  })
+
+  // 点菜单外面 / 按 Esc 关掉它。捕获阶段监听：菜单里的按钮点完自己会关，这里只兜底。
+  useEffect(() => {
+    if (!ctxMenu) return
+    const onDown = (e: PointerEvent): void => {
+      if ((e.target as HTMLElement | null)?.closest?.('[data-board-ctx-menu]')) return
+      setCtxMenu(null)
+    }
+    window.addEventListener('pointerdown', onDown, true)
+    return () => window.removeEventListener('pointerdown', onDown, true)
+  }, [ctxMenu])
+
+  /**
    * 一帧一次的世界层写入：拖动与缩放共用（谁在手势里就写谁）。
    *
    * rAF 已经把帧合并掉了，但**每个节点**还是各自一次 set —— 一次拖 50 个节点就是 50 次
@@ -669,12 +858,167 @@ export default function BoardCanvas() {
     // 先把攒着的那一帧落下来：平移的基准必须是用户眼前的位置，否则按下瞬间会跳一下。
     flushViewport()
     const st = useBoardStore.getState()
-    rootRef.current?.setPointerCapture(e.pointerId)
+    capturePointer(rootRef.current, e.pointerId)
     panRef.current = { pointerId: e.pointerId, sx: e.clientX, sy: e.clientY, vx: st.viewport.x, vy: st.viewport.y }
     setPanning(true)
   }
 
+  // —— P2-13：指针登记与手势仲裁 ——
+
+  const pointerTypeOf = (id: number): PointerKind => activePointersRef.current.get(id)?.type ?? 'mouse'
+
+  /** 当前正在跑的手势 + 它的 owner（仲裁要看"这个手势是谁的、什么设备"）。 */
+  const activeGestureOwner = (): GestureOwner | null => {
+    const p = pinchRef.current
+    if (p) return { kind: 'pinch', pointerId: p.ids[0], type: 'touch' }
+    const d = dragRef.current
+    if (d) return { kind: 'drag', pointerId: d.pointerId, type: pointerTypeOf(d.pointerId) }
+    const rs = resizeRef.current
+    if (rs) return { kind: 'resize', pointerId: rs.pointerId, type: pointerTypeOf(rs.pointerId) }
+    const m = marqueeRef.current
+    if (m) return { kind: 'marquee', pointerId: m.pointerId, type: pointerTypeOf(m.pointerId) }
+    const pan = panRef.current
+    if (pan) return { kind: 'pan', pointerId: pan.pointerId, type: pointerTypeOf(pan.pointerId) }
+    const c = connectRef.current
+    if (c) return { kind: 'connect', pointerId: c.pointerId, type: pointerTypeOf(c.pointerId) }
+    return null
+  }
+
+  /**
+   * T5：已有手势时**新**指针只登记，不启动新手势。
+   * 同一根指针自己的后续事件（比如按下后的 pointerdown 冒泡）不算"新指针"。
+   */
+  const blockedByGesture = (pointerId: number): boolean => {
+    const owner = activeGestureOwner()
+    return !!owner && owner.pointerId !== pointerId
+  }
+
+  const clearLongPress = (): void => {
+    const lp = longPressRef.current
+    if (!lp) return
+    clearTimeout(lp.timer)
+    longPressRef.current = null
+  }
+
+  /**
+   * 收干净所有单指手势（进 pinch / 长按弹菜单前用）。
+   *
+   * 顺序要紧：**先**把攒着的那一帧落下去（flushGesture 读 dragRef），**再**清 ref ——
+   * 反过来的话拖了一半的节点会停在上一个 rAF 的位置，用户看到"松手回弹"。
+   */
+  const cancelGestures = (): void => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = 0
+      flushGesture()
+    }
+    if (dragRef.current) {
+      dragRef.current = null
+      useBoardStore.getState().endGesture()
+    }
+    if (resizeRef.current) {
+      resizeRef.current = null
+      useBoardStore.getState().endGesture()
+    }
+    if (marqueeRef.current) {
+      marqueeRef.current = null
+      setMarquee(null)
+    }
+    if (panRef.current) {
+      panRef.current = null
+      flushViewport()
+      setPanning(false)
+    }
+    if (connectRef.current) {
+      connectRef.current = null
+      setConnect(null)
+    }
+    clearLongPress()
+  }
+
+  /** 指针落点的类别（单指手势的判据）：手柄 > 端口 > 节点 > 边 > 空白。 */
+  const surfaceOf = (target: EventTarget | null): GestureSurface => {
+    const el = target as HTMLElement | null
+    if (!el || !el.closest) return 'blank'
+    if (el.closest('[data-board-resize]')) return 'handle'
+    if (el.closest('[data-board-port]')) return 'port'
+    if (el.closest('[data-board-node-id],[data-el-id]')) return 'node'
+    if (el.closest('[data-board-edge-id]')) return 'edge'
+    return 'blank'
+  }
+
+  /** 指针下方的节点 id（产物卡片与普通元素两种 data 属性）。 */
+  const nodeIdAt = (target: EventTarget | null): string | null => {
+    const el = target as HTMLElement | null
+    const hit = el?.closest?.('[data-board-node-id],[data-el-id]') as HTMLElement | null
+    return hit?.getAttribute('data-board-node-id') || hit?.getAttribute('data-el-id') || null
+  }
+
+  const openCtxMenuAt = (clientX: number, clientY: number, id: string): void => {
+    const r = rootRef.current?.getBoundingClientRect()
+    setCtxMenu({ x: clientX - (r?.left ?? 0), y: clientY - (r?.top ?? 0), id })
+  }
+
+  /**
+   * 长按弹菜单（T3）：只有**触屏**、且按在节点/元素上才计时。
+   * 移动超过 LONG_PRESS_SLOP 或抬起由 pointermove / endPointer 取消（见 clearLongPress）。
+   */
+  const startLongPress = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (pointerKindOf(e.pointerType) !== 'touch') return
+    // 节点内部的按钮（刷新 / 移除 / 打开）自己就是动作：长按它们不该弹菜单。
+    if ((e.target as HTMLElement | null)?.closest?.('button, a, input, textarea')) return
+    const id = nodeIdAt(e.target)
+    if (!id) return
+    clearLongPress()
+    longPressRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      id,
+      timer: setTimeout(() => {
+        longPressRef.current = null
+        // 长按这 500ms 里可能已经起了拖动：先收干净再弹菜单，否则菜单一关节点还在跟着手指跑。
+        cancelGestures()
+        useBoardStore.getState().select(id)
+        openCtxMenuAt(e.clientX, e.clientY, id)
+      }, LONG_PRESS_MS),
+    }
+  }
+
+  /**
+   * 捕获阶段的 pointerdown：**所有**指针都在这里登记（T1），并且在这里决定要不要进
+   * pinch（T2）。放在捕获阶段是因为节点/手柄/端口的 handler 都会 stopPropagation ——
+   * 冒泡阶段收不到它们，多指就永远凑不齐两根。
+   */
+  const onPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>): void => {
+    const r = rootRef.current?.getBoundingClientRect()
+    const map = activePointersRef.current
+    map.set(e.pointerId, {
+      id: e.pointerId,
+      x: e.clientX - (r?.left ?? 0),
+      y: e.clientY - (r?.top ?? 0),
+      type: pointerKindOf(e.pointerType),
+    })
+    const decision = resolveGesture([...map.values()], {
+      surface: surfaceOf(e.target),
+      active: activeGestureOwner(),
+      button: e.button,
+      space: spaceRef.current,
+    })
+    if (decision.kind === 'pinch' && decision.pinchIds) {
+      if (decision.cancelActive) cancelGestures()
+      const a = map.get(decision.pinchIds[0])
+      const b = map.get(decision.pinchIds[1])
+      if (a && b) {
+        pinchRef.current = { ids: decision.pinchIds, base: pinchBaseAt(useBoardStore.getState().viewport, a, b) }
+      }
+      return
+    }
+    startLongPress(e)
+  }
+
   const onCanvasPointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    // T5：已经在跑的手势（含 pinch）优先，新指针只登记。
+    if (blockedByGesture(e.pointerId)) return
     if (e.button === 1 || spaceRef.current) {
       startPan(e)
       return
@@ -696,11 +1040,12 @@ export default function BoardCanvas() {
       additive: e.shiftKey,
       moved: false,
     }
-    rootRef.current?.setPointerCapture(e.pointerId)
+    capturePointer(rootRef.current, e.pointerId)
   }
 
   const onNodePointerDown = useKeyedCallback((id: string) => (e: React.PointerEvent<HTMLDivElement>): void => {
     e.stopPropagation()
+    if (blockedByGesture(e.pointerId)) return
     // 空格 / 中键在**节点上**也要能平移：节点 stopPropagation 了，根节点收不到。
     if (spaceRef.current || e.button === 1) {
       startPan(e)
@@ -725,7 +1070,7 @@ export default function BoardCanvas() {
     const box = unionRect([...origins.values()])
     if (!box) return
     useBoardStore.getState().beginGesture()
-    rootRef.current?.setPointerCapture(e.pointerId)
+    capturePointer(rootRef.current, e.pointerId)
     dragRef.current = {
       pointerId: e.pointerId,
       sx: e.clientX,
@@ -769,6 +1114,21 @@ export default function BoardCanvas() {
     setEditing(null)
   }, [])
 
+  // —— 普通元素的键盘可达性（K2）：与节点同一套 keyed 缓存，别打穿 memo ——
+  const onElementSelect = useKeyedCallback((id: string) => (additive: boolean): void => {
+    useBoardStore.getState().select(id, additive)
+  })
+
+  const onElementFocusSelect = useKeyedCallback((id: string) => (): void => {
+    // 焦点即选中（K1）：只读选区，不进历史。
+    useBoardStore.getState().select(id)
+  })
+
+  const onElementDelete = useKeyedCallback((id: string) => (): void => {
+    const st = useBoardStore.getState()
+    st.removeNodes(st.selection.includes(id) ? st.selection : [id])
+  })
+
   /**
    * 手柄按下：捕获指针 + 记下起始矩形。
    *
@@ -778,6 +1138,7 @@ export default function BoardCanvas() {
    */
   const onResizePointerDown = (handle: ResizeHandle) => (e: React.PointerEvent<HTMLButtonElement>): void => {
     if (e.button !== 0) return
+    if (blockedByGesture(e.pointerId)) return
     e.stopPropagation()
     e.preventDefault()
     const st = useBoardStore.getState()
@@ -799,7 +1160,7 @@ export default function BoardCanvas() {
     const box = unionRect([...origins.values()])
     if (!box) return
     st.beginGesture()
-    rootRef.current?.setPointerCapture(e.pointerId)
+    capturePointer(rootRef.current, e.pointerId)
     resizeRef.current = {
       pointerId: e.pointerId,
       handle,
@@ -830,16 +1191,37 @@ export default function BoardCanvas() {
    */
   const onPortPointerDown = (from: string) => (e: React.PointerEvent<HTMLButtonElement>): void => {
     if (e.button !== 0) return
+    if (blockedByGesture(e.pointerId)) return
     e.stopPropagation()
     e.preventDefault()
     if (edgeSelRef.current) selectEdge(null)
-    rootRef.current?.setPointerCapture(e.pointerId)
+    capturePointer(rootRef.current, e.pointerId)
     connectRef.current = { pointerId: e.pointerId, from, sx: e.clientX, sy: e.clientY, moved: false }
     // 预览从按下那一刻就存在（0 长度，屏幕上只是端口上的一点）：松手前它必须已经在 DOM 里。
     setConnect({ from, ...pointerWorld(e), target: null })
   }
 
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>): void => {
+    // T1：坐标每帧更新（pinch 的中点/距离从这里读，不依赖事件目标是谁）。
+    const rec = activePointersRef.current.get(e.pointerId)
+    if (rec) {
+      const r = rootRef.current?.getBoundingClientRect()
+      rec.x = e.clientX - (r?.left ?? 0)
+      rec.y = e.clientY - (r?.top ?? 0)
+    }
+    // T3：长按期间手指动了 >8px 就不是"按住不动"，取消计时（接下来交给拖动/框选）。
+    const lp = longPressRef.current
+    if (lp && Math.abs(e.clientX - lp.x) + Math.abs(e.clientY - lp.y) > LONG_PRESS_SLOP) clearLongPress()
+
+    // T2：两指 pinch —— 缩放与中点平移一起算，一帧只写一次视口（P2-11 的队列）。
+    const pinch = pinchRef.current
+    if (pinch) {
+      const a = activePointersRef.current.get(pinch.ids[0])
+      const b = activePointersRef.current.get(pinch.ids[1])
+      if (a && b) queueViewport(pinchViewport(pinch.base, a, b))
+      return
+    }
+
     // —— 从端口拉线（预览只画，不写 board）——
     const c = connectRef.current
     if (c && c.pointerId === e.pointerId) {
@@ -925,6 +1307,17 @@ export default function BoardCanvas() {
   }
 
   const endPointer = (e: React.PointerEvent<HTMLDivElement>, cancelled = false): void => {
+    // T1：抬起/取消即注销这根指针。先注销再收手势：pinch 收尾要读两根手指的最后一帧，
+    // 而那一刻已经算"结束了"，不该再被 pointermove 续上。
+    activePointersRef.current.delete(e.pointerId)
+    clearLongPress()
+    const pinch = pinchRef.current
+    if (pinch && (pinch.ids[0] === e.pointerId || pinch.ids[1] === e.pointerId)) {
+      // 一根手指抬起 = pinch 结束（剩下那根不再接管任何手势，等它自己抬起）。
+      flushViewport()
+      pinchRef.current = null
+    }
+
     // —— 拉线松手：落在节点上才建边；空白/自身 = 静默取消 ——
     const c = connectRef.current
     if (c && c.pointerId === e.pointerId) {
@@ -982,7 +1375,7 @@ export default function BoardCanvas() {
       st.endGesture()
     }
 
-    if (rootRef.current?.hasPointerCapture(e.pointerId)) rootRef.current.releasePointerCapture(e.pointerId)
+    releasePointer(rootRef.current, e.pointerId)
   }
 
   // 网格随世界移动/缩放；线宽保持 1px，密度过低时退化成纯色。
@@ -1132,11 +1525,12 @@ export default function BoardCanvas() {
       role="application"
       aria-label={t('bd.canvas')}
       tabIndex={0}
+      onPointerDownCapture={onPointerDownCapture}
       onPointerDown={onCanvasPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={endPointer}
       onPointerCancel={(e) => endPointer(e, true)}
-      onContextMenu={(e) => e.preventDefault()}
+      onContextMenu={onCanvasContextMenu}
       onDragOver={onCanvasDragOver}
       onDragLeave={onCanvasDragLeave}
       onDrop={onCanvasDrop}
@@ -1180,15 +1574,22 @@ export default function BoardCanvas() {
             onEditStart={onNodeEditStart(node.id)}
             onEditCommit={onNodeEditCommit(node.id)}
             onEditCancel={onNodeEditCancel}
+            onSelect={onElementSelect(node.id)}
+            onFocusSelect={onElementFocusSelect(node.id)}
+            onDelete={onElementDelete(node.id)}
+            typeLabel={t(`bd.el.${(node as BoardElement).type}`)}
           />
         )))}
 
         {/* 缩放手柄层：盖在节点之上，只有 8 个手柄吃指针（框体本身 pointer-events:none）。 */}
         {selBox && (
           <div
+            ref={handlesRef}
             className="board-resize"
             style={{ left: selBox.x, top: selBox.y, width: selBox.w, height: selBox.h }}
             data-board-resize-box="1"
+            onFocusCapture={onInnerFocus}
+            onBlurCapture={onInnerBlur}
           >
             {HANDLES.map((h) => (
               <button
@@ -1208,9 +1609,12 @@ export default function BoardCanvas() {
             单选才出现 —— 多选时「从哪个节点出发」没有唯一答案。 */}
         {portNode && portRect && (
           <div
+            ref={portsRef}
             className="board-ports"
             style={{ left: portRect.x, top: portRect.y, width: portRect.w, height: portRect.h }}
             data-board-ports={portNode.id}
+            onFocusCapture={onInnerFocus}
+            onBlurCapture={onInnerBlur}
           >
             {PORTS.map((dir) => (
               <button
@@ -1259,6 +1663,34 @@ export default function BoardCanvas() {
           aria-hidden="true"
           style={{ left: marquee.x, top: marquee.y, width: marquee.w, height: marquee.h }}
         />
+      )}
+
+      {/* 上下文菜单（T3）：桌面右键 + 触屏长按共用。屏幕坐标，不吃缩放。 */}
+      {ctxMenu && (
+        <div
+          ref={ctxRef}
+          className="board-ctx"
+          role="menu"
+          aria-label={t('bd.menu')}
+          data-board-ctx-menu="1"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          onKeyDown={ctxKeys.onKeyDown}
+        >
+          {CTX_ACTIONS.map((action) => (
+            <button
+              key={action}
+              type="button"
+              role="menuitem"
+              className={`board-ctx-item${action === 'delete' ? ' is-danger' : ''}`}
+              data-board-ctx={action}
+              onClick={() => ctxAction(action)}
+            >
+              {t(`bd.ctx.${action}`)}
+            </button>
+          ))}
+        </div>
       )}
 
       {/* 「不能建重复边」这类手势提示：贴在画布顶部，2.6s 自动消失，不吃指针。 */}

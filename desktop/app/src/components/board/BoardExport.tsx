@@ -20,6 +20,8 @@ import { useLang } from '../../i18n'
 import { useAppStore } from '../../store/useAppStore'
 import { useBoardStore } from '../../store/useBoardStore'
 import { getTransport } from '../../transport'
+import { useOverlayOpen } from '../../lib/boardOverlay'
+import { useMenuKeys } from './useMenuKeys'
 import type { BoardExportFormat } from '../../transport/types'
 import {
   boardToWire,
@@ -406,6 +408,11 @@ export default function BoardExport({ onBeforeCapture }: BoardExportProps) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState<BoardExportFormat | null>(null)
   const wrapRef = useRef<HTMLDivElement>(null)
+  const menuRef = useRef<HTMLDivElement>(null)
+  const btnRef = useRef<HTMLButtonElement>(null)
+  // K4：菜单开着时画布不接管键盘。K5：↑↓/Home/End/Esc + 关闭还焦。
+  useOverlayOpen(open)
+  const menuKeys = useMenuKeys({ open, menuRef, onClose: () => setOpen(false), triggerRef: btnRef })
   /** 卸载/关板时不许再 setState（导出是异步的，回包可能晚于整页消失）。 */
   const aliveRef = useRef(true)
   useEffect(() => () => {
@@ -427,6 +434,9 @@ export default function BoardExport({ onBeforeCapture }: BoardExportProps) {
       e.preventDefault()
       e.stopPropagation()
       setOpen(false)
+      // 捕获阶段的 Esc 先于菜单容器的 onKeyDown（那里也还焦），所以这里必须自己做一遍：
+      // 键盘用户关掉菜单后焦点不该掉到 body。
+      btnRef.current?.focus()
     }
     window.addEventListener('pointerdown', onDown, true)
     window.addEventListener('keydown', onKey, true)
@@ -513,6 +523,7 @@ export default function BoardExport({ onBeforeCapture }: BoardExportProps) {
   return (
     <div className="board-export-wrap" ref={wrapRef}>
       <button
+        ref={btnRef}
         type="button"
         className="wb-share-btn board-export-btn"
         data-board-export="1"
@@ -533,11 +544,13 @@ export default function BoardExport({ onBeforeCapture }: BoardExportProps) {
         // 菜单是顶栏的一部分（不是画布浮层）：指针事件落不到 .board-canvas 上，所以打开
         // 菜单不会触发平移/框选；这里再挡一层，避免将来把它挪到 stage 里时踩坑。
         <div
+          ref={menuRef}
           className="board-menu"
           role="menu"
           data-board-export-menu="1"
           aria-label={label}
           onPointerDown={(e) => e.stopPropagation()}
+          onKeyDown={menuKeys.onKeyDown}
         >
           {FORMATS.map((f) => (
             <button

@@ -119,6 +119,23 @@
   white-space: nowrap;
 }
 
+/* 卡头的「打开产物」按钮（P2-12 K3）：语义是按钮，视觉仍是那行标题。
+   去掉 button 的默认外观，只保留可聚焦/可点中的能力（键盘 Enter 与鼠标点击同一个动作）。 */
+.board-node-open {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.board-node-open:hover { color: var(--ink); }
+.board-node-open:focus-visible { outline: 1px solid var(--accent-border); outline-offset: 1px; }
+
 .board-node-ver {
   flex: 0 0 auto;
   padding: 1px 6px;
@@ -1021,11 +1038,12 @@
   touch-action: none;
 }
 
-/* 视觉 8px、命中区 16px：手小/触控板也不用瞄像素。 */
+/* 视觉 8px、命中区 24px（P2-13 T4：原来是 16px，触控板/鼠标都还要瞄）：
+   8 + 2×8 = 24 屏幕像素，换算世界单位要除以 k —— 与手柄本体同一条纪律。 */
 .board-resize-h::after {
   content: '';
   position: absolute;
-  inset: calc(-4px / var(--wb-k));
+  inset: calc(-8px / var(--wb-k));
 }
 
 .board-resize-h:hover { background: var(--accent-border); }
@@ -1054,3 +1072,97 @@
 }
 
 /* 成组图标按钮（对齐 / 分布 / 层级）的皮肤也共享（`.hai-toolbar-group` / `.hai-toolbar-icon`）。 */
+/* —— P2-12：可访问性（键盘 / 屏幕阅读器）——
+ *
+ * 这一节只做两件事：
+ *   ① 视觉隐藏但可朗读的播报通道（aria-live）；
+ *   ② 统一的 focus-visible：Board 里的按钮来自三套皮肤（工具条 / 白板缩放菜单 / 卡片动作），
+ *      各自只写了 hover。键盘用户看不到焦点 = 不知道自己在哪。
+ */
+
+.board-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  border: 0;
+  white-space: nowrap;
+}
+
+/* K8：一处定义，六类按钮共用（选中条 / 缩放菜单 / 版本菜单 / 版本并排 / 空态主按钮 / 选画板行）。 */
+.board-selbar-btn:focus-visible,
+.board-selbar .hai-toolbar-btn:focus-visible,
+.wb-zoom-item:focus-visible,
+.board-ver-main:focus-visible,
+.board-ver-add:focus-visible,
+.board-empty-primary:focus-visible,
+.board-node-boardrow:focus-visible {
+  outline: 1px solid var(--accent-border);
+  outline-offset: 1px;
+}
+
+/* 深色/半透明浮层上的焦点环要更亮一档，否则压在纸上几乎看不见。 */
+.wb-zoom-menu .wb-zoom-item:focus-visible,
+.board-ver-pop .board-ver-main:focus-visible,
+.board-ver-pop .board-ver-add:focus-visible {
+  outline-color: var(--accent);
+}
+
+/* —— 上下文菜单（P2-13 T3）：桌面右键 + 触屏长按 —— */
+
+.board-ctx {
+  position: absolute;
+  z-index: 8;
+  min-width: 132px;
+  padding: 4px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: 9px;
+  background: var(--paper-2);
+  box-shadow: 0 10px 26px color-mix(in srgb, #000 22%, transparent);
+}
+
+.board-ctx-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  /* 触屏上也要够高：菜单项不是装饰，是唯一入口。 */
+  min-height: 26px;
+  padding: 4px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.board-ctx-item:hover { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); }
+.board-ctx-item.is-danger { color: #ffb4a8; }
+.board-ctx-item:focus-visible { outline: 1px solid var(--accent-border); outline-offset: -1px; }
+
+/* —— P2-13 T4：粗指针（触屏）的命中区 ——
+ *
+ * 手指没有 1px 精度，也没有 hover 预告：所有"能点"的东西在 coarse 下都要 ≥28px 命中。
+ * 视觉尺寸只放大一档（不把画布塞满），放大的是 ::after 那层透明命中区。
+ * 端口同时往外推 4px：手柄视觉 12px（±6）+ 端口中心 18px，两者中心都还点得中。
+ */
+
+@media (pointer: coarse) {
+  .board-resize-h {
+    width: calc(12px / var(--wb-k));
+    height: calc(12px / var(--wb-k));
+    border-radius: calc(3px / var(--wb-k));
+  }
+  /* 12 + 2×6 = 24 屏幕像素。 */
+  .board-resize-h::after { inset: calc(-6px / var(--wb-k)); }
+
+  .board-node-refresh { width: 24px; height: 24px; }
+  .board-node-act { min-height: 28px; padding: 4px 9px; }
+  .board-node-open { min-height: 24px; }
+  .board-ctx-item { min-height: 32px; }
+}
