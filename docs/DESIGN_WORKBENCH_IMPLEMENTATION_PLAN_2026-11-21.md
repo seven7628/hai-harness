@@ -1529,3 +1529,40 @@ interface AskContext {
 - 功能完成后派一个**只读 UX Review** 子智能体，按 §11.1–11.4 出 P0/P1/P2；
 - 主会话只合并/派修，不在功能未通时提前雕花；
 - 最终用 Electron 原生截图（暗/亮、空态/选中/FocusView/Ask）做验收证据。
+
+### 11.6 实施状态（2026-11-22）
+
+Phase 0–4 已按本文落地；Phase 5 已完成一轮产品级收口，并保留以下**未做/延后**项，避免把"已跑通"误报成"全部完成"。
+
+已完成：
+
+- 产物标签顶栏删除；Design 模式与 HTML / Markdown / ZIP 三种导出收进标签右键菜单（`data-ctx-design` / `data-ctx-export`）。
+- Design 属性面板改为底部悬浮 dock（`.design-dock`），dock 条同时承载类型、版本、画板切换器、tokens lint 徽标与退出；原生视图按 dock 占位缩短，不再被浮层盖住。
+- 聚光遮罩改为四块羽化 mask（24px 渐变），删掉 glow 阴影与蓝色填充；滚动/尺寸变化用 rAF 合并重画，遮罩跟随元素。
+- Board：产物选择器（从产物添加）、Delete 删除节点（连带边）、就地编辑（⌘/Enter 提交、Esc 取消）、底部选区条；Ask 打开时选区条上移，不压输入条。
+- ArtifactNode：标题优先用产物 title，文件名退到 title 属性；封面三态（loading 骨架 / ok / fail 后才报不可用）。
+- 动效：dock 160ms 进入、选区条 140ms bottom 过渡、Ask/选区条 120ms pop-in；`prefers-reduced-motion` 下关闭。
+- 可访问性：Board 画布 `role="application"` + 说明；节点 `role="button"`/`tabIndex`/Enter 打开；按钮有 aria-label/pressed；空格不抢按钮激活。
+
+延后：
+
+- 连线手势、多选框选、拖拽手柄缩放（目前不渲染假手柄）。
+- pan/zoom 的"不触发 React 每帧重渲"优化（现为 rAF 合并拖动，pan 仍写 store）。
+- 跨 surface 的 Esc 逐层退出（目前 Board/白板各自处理，Ask 内 Esc 先收 Ask）。
+- 亮色主题下的逐屏截图证据（当前 E2E 截图以暗色为主）。
+
+验收证据（Electron 原生，不用 Playwright）：
+
+```bash
+cd desktop/app
+npx vite build && npm run build:electron
+cd ../.. && go build -o desktop/app/dist/hai-bridge ./desktop/bridge
+cd desktop/app
+GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_whiteboard_e2e.cjs
+GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_board_e2e.cjs
+GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_design_board_e2e.cjs
+GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_board_ask_e2e.cjs
+GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_design_e2e.cjs
+```
+
+2026-11-22 实测：五条均通过（白板 77 项、Board、画板切换 + lint、Board Ask 51+1 项、产物设计模式）。`npm run test:board` / `test:board-store` / `test:board-ops` / `test:board-ask` / `test:whiteboard*` 全绿；`tsc` 双配置 0 错误。
