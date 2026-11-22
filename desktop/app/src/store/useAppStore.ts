@@ -3457,14 +3457,29 @@ export const ARTIFACT_PAGE_SIZE = 60
 // 列表请求序号（见 refreshArtifacts）：模块级而不是 state —— 它不参与渲染，
 // 进 state 只会让每次重拉都多唤醒一批订阅者。
 let artifactListSeq = 0
-// 封面在途表（`${id}@${hash}` → Promise）：同 hash 并发只发一次请求（卡片重渲染很频繁），
-// 后到的调用者**共享同一个 Promise** —— 顺序加载（并发 1）才能真的等到「这一张好了」。
+// 封面在途表（`${id}@${hash}@v${version}` → Promise）：同一次请求并发只发一次
+//（卡片重渲染很频繁），后到的调用者**共享同一个 Promise** —— 顺序加载（并发 1）
+// 才能真的等到「这一张好了」。
+//
+// 键里必须带 version：`coverHash` 为空时（旧产物，第一次进页）所有卡片的前缀都是
+// `${id}@`，只按 hash 去重会让"请求 v2 的图"和"请求 v1 的图"撞成同一个 Promise。
 const artifactCoverInflight = new Map<string, Promise<void>>()
+// 失败过的一次请求（`${id}@${hash}@v${version}`）：**不重试**（§27-19）。
+//
+// 为什么需要这张表：失败不改任何 state，于是 effect 不会因为"这张卡"重跑；但别的卡
+// 成功时会改 `artifactCovers`，effect 依赖它 → 整批重跑 → 又去请求那张注定失败的图。
+// 一屏 60 张里有 1 张坏页面，就会变成"每来一张好图就重截一次坏页面"。
+const artifactCoverFailed = new Set<string>()
 
 // artifactCoverPut 写入封面缓存并按 LRU 裁剪（新值挪到末尾 = 最近刚用过）。
 function artifactCoverPut(key: string, dataUrl: string, isNew: boolean): void {
   const cur = useAppStore.getState().artifactCovers
   if (!isNew && !cur.has(key)) return
+  // 已经是"最近用过的同一条"：不重排、不 setState。
+  // 少了这个短路，每次命中缓存都会改一次 state；而管理页的预取 effect 依赖 covers，
+  // 于是"命中缓存 → 渲染 → 再命中缓存"就是一条无限重渲染链（看起来像页面卡死）。
+  const keys = Array.from(cur.keys())
+  if (keys.length > 0 && keys[keys.length - 1] === key && cur.get(key) === dataUrl) return
   const next = new Map(cur)
   next.delete(key)
   next.set(key, dataUrl)
@@ -3479,12 +3494,39 @@ function artifactCoverPut(key: string, dataUrl: string, isNew: boolean): void {
 // artifactCoverDrop 丢掉某个产物的**所有**封面键（重拍封面 / cover_ready 到达时用）：
 // 键里带哈希，所以「旧图」不是一条能被覆盖的记录，必须按 id 前缀整批清。
 function artifactCoverDrop(id: string): void {
+  const prefix = `${id}@`
+  for (const k of Array.from(artifactCoverFailed)) if (k.startsWith(prefix)) artifactCoverFailed.delete(k)
   const cur = useAppStore.getState().artifactCovers
   if (cur.size === 0) return
-  const prefix = `${id}@`
   const next = new Map(cur)
   for (const k of cur.keys()) if (k.startsWith(prefix)) next.delete(k)
   if (next.size !== cur.size) useAppStore.setState({ artifactCovers: next })
+}
+
+// artifactCoverKey 一次封面请求的身份（在途去重 / 失败记忆共用）。
+// hash 可能为空（旧产物还没封面）—— 空串也是一个合法的键片段，表示"还不知道哈希"。
+function artifactCoverKey(id: string, hash: string, version: number): string {
+  return `${id}@${hash}@v${version}`
+}
+
+// artifactCoverMark 把"这一版已经有封面了"写回列表项。
+//
+// 为什么必须写回：下一次渲染的 effect 用 `coverHash` + `coverVersion` 判断要不要再请求。
+// 不写回的话，懒生成每成功一次，effect 都会认为"这张卡还没有封面"，于是无限重截
+// （每轮一张图 = 一次离屏 Chromium）。这是本次修复的核心不变式。
+function artifactCoverMark(id: string, hash: string, version: number): void {
+  const st = useAppStore.getState()
+  const idx = st.artifacts.items.findIndex((it) => it.id === id)
+  if (idx < 0) return
+  const it = st.artifacts.items[idx]
+  // 旧版本的图不许覆盖新版本：跨版本事件（详情抽屉回看 v1、另一个标签重拍旧版）后到
+  // 时，把 v1 的图记成"当前封面"会让卡片显示错图，且 coverVersion 还是最新的。
+  if (version > 0 && version < it.coverVersion) return
+  const nextVersion = version > 0 ? Math.max(it.coverVersion, version) : it.coverVersion
+  if (it.coverHash === hash && it.coverVersion === nextVersion) return
+  const items = st.artifacts.items.slice()
+  items[idx] = { ...it, coverHash: hash, coverVersion: nextVersion }
+  useAppStore.setState({ artifacts: { ...st.artifacts, items } })
 }
 
 /**
@@ -3517,7 +3559,9 @@ function applyArtifactEvent(ev: AnyEvent): void {
     // 旧图立刻作废（缓存键 = `${id}@${hash}`），再按新哈希取一次 —— 这是一次**单图**请求，
     // 不是重拉列表；页面没开着就不取（拿回来没人看，白占 LRU）。
     artifactCoverDrop(id)
-    if (st.inArtifacts) void st.loadArtifactCover(id, hash)
+    // version 一起传：事件里的 version 就是"这张图对应哪一版"，缺了它请求会退回列表项的
+    // latest，跨版本事件（旧版重拍）就会把图写到错的缓存键上。
+    if (st.inArtifacts) void st.loadArtifactCover(id, hash, version && version > 0 ? version : undefined)
     return
   }
 
@@ -3572,7 +3616,7 @@ function applyArtifactEvent(ev: AnyEvent): void {
   useAppStore.setState({
     artifacts: { ...st.artifacts, items: [item, ...st.artifacts.items], total: st.artifacts.total + 1 },
   })
-  if (st.inArtifacts && item.coverHash) void st.loadArtifactCover(id, item.coverHash)
+  if (st.inArtifacts && item.coverHash) void st.loadArtifactCover(id, item.coverHash, item.latest)
 }
 
 
@@ -4239,7 +4283,12 @@ export interface AppState {
   closeArtifacts(): void // 关管理页回会话（**不改 activeSessionId**）
   refreshArtifacts(): void // 按当前 q/sort/type 重拉列表（丢弃过期响应）
   setArtifactsQuery(patch: { q?: string; sort?: ArtifactSort; type?: string }): void // 改筛选 → 自动重拉
-  loadArtifactCover(id: string, hash?: string): Promise<void> // 取封面（同 hash 不重复请求；LRU 200）
+  /**
+   * 取封面（§14.15.4）：hash 空 = 还没有封面，也要请求（主进程懒生成）；
+   * version 缺省 = 列表项最新版（`coverVersion < latest` 时传 latest 即"自愈"）。
+   * 同一次请求不重复发；失败不重试（§27-19）。缓存 LRU 200。
+   */
+  loadArtifactCover(id: string, hash?: string, version?: number): Promise<void>
   renameArtifact(id: string, title: string): Promise<ArtifactWriteReply> // 只改标题（§27-20）
   deleteArtifact(id: string, deleteFiles?: boolean): Promise<ArtifactWriteReply> // 默认只删版本库（§27-21）
   regenerateArtifactCover(id: string): Promise<{ ok: boolean; error?: string }> // 重拍封面 → 就地换图
@@ -13817,27 +13866,65 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({ artifacts: { ...s.artifacts, ...patch } }))
     get().refreshArtifacts()
   },
-  loadArtifactCover: (id, hash) => {
-    const want = hash ?? get().artifacts.items.find((it) => it.id === id)?.coverHash ?? ''
+  // loadArtifactCover：取一张封面（没有就让主进程懒生成，§14.15.4）。
+  //
+  // 三个入参都有语义：
+  //   · id：产物身份（缓存键与写回列表项都用它）；
+  //   · hash：**已知的**封面哈希（列表里的 coverHash）。空 = 这个产物还没有封面 ——
+  //     仍然要请求：bridge 回 NOT_FOUND，主进程接着截图并写库，然后把新 hash 带回来；
+  //   · version：要哪一版（缺省 = 列表项的最新版）。`coverVersion < latest` 时用 latest，
+  //     这正是"封面待更新"角标的自愈路径。
+  loadArtifactCover: (id, hash, version) => {
+    const st = get()
+    const item = st.artifacts.items.find((it) => it.id === id)
+    const wantVersion = version && version > 0 ? version : item?.latest && item.latest > 0 ? item.latest : 0
+    const want = hash ?? item?.coverHash ?? ''
     const key = `${id}@${want}`
-    const cached = get().artifactCovers.get(key)
+    // 「封面待更新」（coverVersion < latest）：缓存里那张是**旧版**的图（键只有 hash，
+    // 不带版本），命中它等于把旧图当成新版返回。这种状态必须问一次服务端。
+    const stale = !!item && item.latest > 0 && item.coverVersion < item.latest
+    const cached = stale ? undefined : get().artifactCovers.get(key)
     if (cached) {
       // 命中：把这条挪到 Map 末尾（LRU 的「最近刚用过」），不再发请求 —— 同 hash 重复请求
       // 是纯浪费：滚动一次网格就会为同一张图发几十次。
       artifactCoverPut(key, cached, false)
       return Promise.resolve()
     }
-    // 在途去重：同一 hash 已经有人在取，就把那个 Promise 交回去（调用方仍能等到完成）。
-    const inflight = artifactCoverInflight.get(key)
+    const reqKey = artifactCoverKey(id, want, wantVersion)
+    // 失败过就不重试（§27-19）：见 artifactCoverFailed 的注释（避免"每来一张好图就重截坏页面"）。
+    if (artifactCoverFailed.has(reqKey)) return Promise.resolve()
+    // 在途去重：同一次请求已经有人在跑，就把那个 Promise 交回去（调用方仍能等到完成）。
+    const inflight = artifactCoverInflight.get(reqKey)
     if (inflight) return inflight
-    const p = transport.artifactCover({ id }).then((r) => {
-      artifactCoverInflight.delete(key)
-      // 失败**不重试**（§27-19：失败占位，等下次进页或用户点「重新生成封面」）：
-      // 旧产物首次截图失败往往是页面本身的问题，自动重试只会把 CPU 烧在同一个错上。
-      if (!r.ok || !r.dataUrl) return
-      artifactCoverPut(`${id}@${r.hash || want}`, r.dataUrl, true)
-    })
-    artifactCoverInflight.set(key, p)
+    // 没有 workspace 时请求必然 BAD_REQUEST（产物命令一律绑定工作区）：不发，留占位。
+    const workspace = st.workspace ?? ''
+    if (!workspace) return Promise.resolve()
+    const p = transport
+      .artifactCover({ workspace, id, ...(wantVersion > 0 ? { version: wantVersion } : {}) })
+      .then((r) => {
+        artifactCoverInflight.delete(reqKey)
+        // 失败**不重试**（§27-19：失败占位，等下次进页或用户点「重新生成封面」）：
+        // 旧产物首次截图失败往往是页面本身的问题，自动重试只会把 CPU 烧在同一个错上。
+        if (!r.ok || !r.dataUrl) {
+          artifactCoverFailed.add(reqKey)
+          return
+        }
+        // 哈希可能变（主进程刚截的图）或没变（bridge 里早就有）：两种都按**回来的**哈希
+        // 入缓存，再写回列表项 —— 下一次渲染因此不会再为这张卡发请求。
+        const gotHash = r.hash || want
+        const gotVersion = r.version && r.version > 0 ? r.version : wantVersion
+        // 没有哈希就不入缓存：缓存键是 `${id}@${hash}`，`${id}@` 这个键页面永远查不到。
+        if (gotHash) artifactCoverPut(`${id}@${gotHash}`, r.dataUrl, true)
+        if (gotHash) artifactCoverMark(id, gotHash, gotVersion)
+        artifactCoverFailed.delete(reqKey)
+        if (gotHash !== want) artifactCoverFailed.delete(artifactCoverKey(id, gotHash, gotVersion))
+      })
+      .catch(() => {
+        // transport 抛（IPC 断了）：与"桥回失败"同一处理，别让未捕获拒绝污染控制台。
+        artifactCoverInflight.delete(reqKey)
+        artifactCoverFailed.add(reqKey)
+      })
+    artifactCoverInflight.set(reqKey, p)
     return p
   },
   // getArtifact：详情抽屉的一次性读取（版本列表 / 文件清单 / 自检摘要）。
@@ -14728,17 +14815,25 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     return r
   },
+  // regenerateArtifactCover：用户点「重新生成封面」→ **强制**重拍（force=true 跳过读盘）。
+  // 不传 force 的话 bridge 会把已有封面原样回给我们，按钮看起来"点了没反应"。
   regenerateArtifactCover: async (id) => {
-    const r = await transport.artifactCover({ id })
+    const st = get()
+    const workspace = st.workspace ?? ''
+    if (!workspace) return { ok: false, error: '没有工作区' }
+    const item = st.artifacts.items.find((it) => it.id === id)
+    const version = item && item.latest > 0 ? item.latest : 0
+    const r = await transport.artifactCover({ workspace, id, ...(version > 0 ? { version } : {}), force: true })
     if (!r.ok || !r.dataUrl) return { ok: false, ...(r.error ? { error: r.error } : {}) }
-    // 重拍之后旧图就是废的：清掉这个 id 的所有旧键，再按新哈希写入。
+    // 重拍之后旧图就是废的：清掉这个 id 的所有旧键（含失败记忆），再按新哈希写入。
     artifactCoverDrop(id)
-    const hash = r.hash || get().artifacts.items.find((it) => it.id === id)?.coverHash || ''
+    const hash = r.hash || item?.coverHash || ''
+    const gotVersion = r.version && r.version > 0 ? r.version : version
     artifactCoverPut(`${id}@${hash}`, r.dataUrl, true)
     set((s) => ({
       artifacts: {
         ...s.artifacts,
-        items: s.artifacts.items.map((it) => (it.id === id ? { ...it, coverHash: hash, coverVersion: it.latest } : it)),
+        items: s.artifacts.items.map((it) => (it.id === id ? { ...it, coverHash: hash, coverVersion: gotVersion || it.latest } : it)),
       },
     }))
     return { ok: true }

@@ -1717,6 +1717,157 @@ async function sendArtifactCommand(
   return sendBridgeRequest(type, payload, timeoutMs)
 }
 
+// ——————————————————————————— 产物封面（§14.15.4） ———————————————————————————
+
+/** 封面读/写通道的回执（`artifact:cover-data` 的形状）。 */
+type ArtifactCoverReplyIpc = {
+  ok: boolean
+  dataUrl?: string
+  bytes?: number
+  hash?: string
+  /** 这张图对应**哪一版**：前端据此把 CoverVersion 写回列表项（0/缺省 = 不知道）。 */
+  version?: number
+  error?: string
+  code?: string
+}
+
+// 产物 id 的形状闸：`art_` + 小写十六进制（artifacts/model.go 的 NewArtifactID）。
+// 主进程会用 id 拼出封面落盘路径（`<ws>/.artifacts/<id>/v<N>/cover.png`），所以必须先
+// 把 id 限死成"不含路径分隔符"的形状 —— 否则 `id=../../x` 就是一次任意位置写文件。
+// bridge 的 cover_put 也会拒（未知 id → NOT_FOUND），但那时图已经写到盘上了。
+const ARTIFACT_ID_RE = /^art_[a-z0-9]{1,64}$/
+
+// 封面懒生成队列：**并发 1**（§14.15.8）。
+//
+// 每次生成 = 一个离屏 Chromium 窗口 + 一次完整页面渲染。管理页一屏 60 张卡，同时开
+// 60 个离屏窗口会让主进程内存瞬间翻几倍。一条 Promise 链就是 FIFO：失败也接得住
+// （`then(job, job)` 让前一个任务的拒绝不影响后一个）。
+let artifactCoverQueue: Promise<unknown> = Promise.resolve()
+function enqueueArtifactCover<T>(job: () => Promise<T>): Promise<T> {
+  const run = artifactCoverQueue.then(job, job)
+  artifactCoverQueue = run.catch(() => undefined)
+  return run
+}
+
+// 在途去重：同一 (workspace,id,version,force) 只跑一次。
+// 渲染层也有一张 in-flight 表，但它只挡得住**同一个窗口** —— 两个窗口同时进管理页时，
+// 这里是唯一能避免"同一张图截两遍"的地方。
+const artifactCoverInflight = new Map<string, Promise<ArtifactCoverReplyIpc>>()
+
+// isInsideDir target 是否在 base 之内（含 base 本身）。与 readFsRef 的 containment 同一条判据。
+function isInsideDir(base: string, target: string): boolean {
+  const rel = path.relative(path.resolve(base), path.resolve(target))
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel))
+}
+
+// artifactCoverSourceEntry 封面该拍哪个文件。
+//
+// 非 design：入口本身（§14.15.4「产物入口页的渲染截图」）。
+// design：入口已经是 `boards/<id>.html` 就直接用；入口是产物根下的导航页
+//（`index.html`，通常只有 iframe/链接）时改拍 home 板 —— 封面要让人一眼认出这个产物，
+// 拍一张"只有导航条"的壳没有意义。**不是**硬编码 `boards/index.html`：哪块板存在
+// 只有版本库知道（artifact_cmd_get 的 boards 是按 manifest 算出来的事实）。
+function artifactCoverSourceEntry(entry: string, type: string, boards: unknown): string {
+  if (type !== 'design') return entry
+  const rel = entry.replaceAll('\\', '/')
+  if (/(^|\/)boards\/[^/]+\.html?$/i.test(rel)) return entry
+  const list = Array.isArray(boards) ? (boards as Record<string, unknown>[]) : []
+  const pick = list.find((b) => String(b?.id ?? '') === 'home') ?? list[0]
+  const boardEntry = pick ? String(pick.entry ?? '') : ''
+  return boardEntry || entry
+}
+
+// artifactCoverFromStore 读已有封面（bridge 读盘 → data URL）。
+//
+// 字段名两个都认：bridge 回 `dataUrl`（camelCase，与其它产物命令一致），文档/旧实现
+// 写的是 `data_url`。只认一个的后果就是本次故障的形状 —— 图明明取到了，前端却当"没有封面"。
+async function artifactCoverFromStore(workspace: string, id: string, version: number): Promise<ArtifactCoverReplyIpc> {
+  const r = await sendArtifactCommand('artifact_cmd_cover', {
+    workspace, id, ...(version > 0 ? { version } : {}),
+  }, ARTIFACT_COVER_TIMEOUT_MS)
+  if (!r.ok) return { ok: false, error: r.error ?? '读取封面失败', ...(r.code ? { code: r.code } : {}) }
+  const d = r.data ?? {}
+  const dataUrl = typeof d.dataUrl === 'string' ? d.dataUrl : typeof d.data_url === 'string' ? d.data_url : ''
+  if (!dataUrl) return { ok: false, error: '该产物还没有封面', code: 'NOT_FOUND' }
+  return {
+    ok: true,
+    dataUrl,
+    ...(typeof d.bytes === 'number' ? { bytes: d.bytes } : {}),
+    ...(typeof d.hash === 'string' && d.hash ? { hash: d.hash } : {}),
+    ...(typeof d.version === 'number' && d.version > 0 ? { version: d.version } : {}),
+  }
+}
+
+// generateArtifactCover 旧产物第一次进管理页时的懒生成（§14.15.4）。
+//
+// 四步，每一步的失败都**只影响这一张卡**（调用方拿 ok:false 留占位，列表照常）：
+//   ① artifact_cmd_get 拿入口/类型/版本（主进程不猜产物结构，§5.3）；
+//   ② 离屏截图写进 `<ws>/.artifacts/<id>/v<N>/cover.png`；
+//   ③ artifact_cmd_cover_put 交给版本库记账（CoverVersion/CoverHash 只有 Store 会写）；
+//   ④ 回读一次拿 dataUrl（mime/哈希只该有一份实现：bridge 嗅探字节，不按扩展名猜）。
+//
+// 为什么拍**源码**入口而不是版本 blob：版本库里每个文件是独立 blob（内容寻址、没有目录
+// 结构），`boards/home.html` 里的 `<link href="assets/app.css">` 在那里解析不到 —— 截出来
+// 是一张没有样式的白页。源码目录是唯一能"相对路径都成立"的渲染源。
+async function generateArtifactCover(workspace: string, id: string, version: number): Promise<ArtifactCoverReplyIpc> {
+  const got = await sendArtifactCommand('artifact_cmd_get', {
+    workspace, id, ...(version > 0 ? { version } : {}),
+  }, ARTIFACT_CMD_TIMEOUT_MS)
+  if (!got.ok) return { ok: false, error: got.error ?? '读取产物详情失败', ...(got.code ? { code: got.code } : {}) }
+  const d = got.data ?? {}
+  const art = (d.artifact ?? {}) as Record<string, unknown>
+  const entry = String(art.entry ?? '').trim()
+  const type = String(art.type ?? '')
+  const latest = typeof art.latest === 'number' && art.latest > 0 ? art.latest : 0
+  const v = typeof d.version === 'number' && d.version > 0 ? d.version : latest > 0 ? latest : version
+  if (!entry) return { ok: false, error: '产物没有入口文件，无法生成封面', code: 'ENTRY_MISSING' }
+  if (v <= 0) return { ok: false, error: '无法确定产物版本，跳过封面生成', code: 'BAD_REQUEST' }
+  const wsAbs = path.resolve(workspace)
+  const shotAbs = path.resolve(wsAbs, artifactCoverSourceEntry(entry, type, d.boards))
+  if (!isInsideDir(wsAbs, shotAbs)) return { ok: false, error: '入口路径越出工作区', code: 'ENTRY_OUTSIDE' }
+  // 落点必须是 bridge 的 cover_put 认的那个位置（它逐字比对 `<ws>/.artifacts/<id>/v<N>/cover.*`）。
+  const outPath = path.join(wsAbs, '.artifacts', id, `v${v}`, 'cover.png')
+  const shot = await enqueueArtifactCover(() => captureArtifactCover({ entryPath: shotAbs, outPath }))
+  if (!shot.ok) return { ok: false, error: `封面生成失败：${shot.error}`, code: 'COVER_FAILED' }
+  const put = await sendArtifactCommand('artifact_cmd_cover_put', {
+    workspace, id, version: v, path: outPath,
+  }, ARTIFACT_CMD_TIMEOUT_MS)
+  if (!put.ok) return { ok: false, error: put.error ?? '封面写库失败', ...(put.code ? { code: put.code } : {}) }
+  return artifactCoverFromStore(workspace, id, v)
+}
+
+// loadArtifactCoverData 封面通道的唯一入口（读 → 缺失则懒生成 → 回 dataUrl+hash+version）。
+//
+// `force` 给「重新生成封面」用：跳过读盘那一步，直接重拍（否则用户点重拍只会拿回同一张图，
+// 按钮看起来"没反应"）。失败一律是 ok:false + 可读文案：封面是装饰，不能把列表带崩。
+function loadArtifactCoverData(
+  workspace: string,
+  id: string,
+  version: number,
+  force: boolean,
+): Promise<ArtifactCoverReplyIpc> {
+  const key = [workspace, id, String(version), force ? 'force' : 'read'].join('\u0000')
+  const running = artifactCoverInflight.get(key)
+  if (running) return running
+  const job = (async (): Promise<ArtifactCoverReplyIpc> => {
+    try {
+      if (!force) {
+        const cached = await artifactCoverFromStore(workspace, id, version)
+        // 只有"确实没有封面"才进生成；读失败（桥没了/版本没了）如实回错误。
+        if (cached.ok || cached.code !== 'NOT_FOUND') return cached
+      }
+      return await generateArtifactCover(workspace, id, version)
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) }
+    }
+  })()
+  artifactCoverInflight.set(key, job)
+  void job.finally(() => {
+    if (artifactCoverInflight.get(key) === job) artifactCoverInflight.delete(key)
+  }).catch(() => undefined)
+  return job
+}
+
 function stopBridge(): void {
   if (bridge) bridge.kill('SIGTERM')
 }
@@ -2395,26 +2546,24 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       ...(design ? { design } : {}),
     }
   })
-  // 取封面（读盘回 dataUrl）。超时放宽到 60s：旧产物首次进管理页会**懒生成**封面
-  //（§14.15.4，并发 1），冷启 soffice/chromium 那一下不属于「请求失败」。
-  ipcMain.handle('artifact:cover-data', async (e, req: { id?: string; version?: number } = {}) => {
+  // 取封面（读盘回 dataUrl；没有就**懒生成**一张）。超时放宽到 60s：旧产物首次进管理页
+  // 会截一张图（§14.15.4，并发 1），冷启 chromium 那一下不属于「请求失败」。
+  //
+  // workspace 必填：产物命令一律绑定工作区（版本库在 `<ws>/.artifacts/`），缺了它 bridge
+  // 直接 BAD_REQUEST —— 这正是"卡片永远只有 DESIGN 占位"的根因（旧实现没带 workspace，
+  // 于是每次请求都失败，而 UI 只表现为"没封面"）。
+  //
+  // force=true：跳过读盘直接重拍（「重新生成封面」）。默认 false = 有就返回、没有才生成。
+  ipcMain.handle('artifact:cover-data', async (e, req: { workspace?: string; id?: string; version?: number; force?: boolean } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
-    const id = String(req?.id ?? '')
-    if (!id) return { ok: false, error: 'artifact_cover: 缺少 id' }
-    const r = await sendArtifactCommand('artifact_cmd_cover', {
-      id,
-      ...(typeof req?.version === 'number' && req.version > 0 ? { version: req.version } : {}),
-    }, ARTIFACT_COVER_TIMEOUT_MS)
-    if (!r.ok) return { ok: false, error: r.error ?? '读取封面失败', ...(r.code ? { code: r.code } : {}) }
-    const data = r.data ?? {}
-    const dataUrl = typeof data.data_url === 'string' ? data.data_url : ''
-    if (!dataUrl) return { ok: false, error: '该产物还没有封面', ...(r.code ? { code: r.code } : {}) }
-    return {
-      ok: true,
-      dataUrl,
-      ...(typeof data.bytes === 'number' ? { bytes: data.bytes } : {}),
-      ...(typeof data.hash === 'string' ? { hash: data.hash } : {}),
-    }
+    const workspace = String(req?.workspace ?? '').trim()
+    const id = String(req?.id ?? '').trim()
+    if (!workspace) return { ok: false, error: 'artifact_cover: 缺少 workspace', code: 'BAD_REQUEST' }
+    if (!id) return { ok: false, error: 'artifact_cover: 缺少 id', code: 'BAD_REQUEST' }
+    if (!ARTIFACT_ID_RE.test(id)) return { ok: false, error: `artifact_cover: 非法产物 id（${id}）`, code: 'BAD_REQUEST' }
+    if (!path.isAbsolute(workspace)) return { ok: false, error: 'artifact_cover: workspace 必须是绝对路径', code: 'BAD_REQUEST' }
+    const version = typeof req?.version === 'number' && req.version > 0 ? Math.floor(req.version) : 0
+    return loadArtifactCoverData(path.resolve(workspace), id, version, req?.force === true)
   })
   ipcMain.handle('artifact:rename', async (e, req: { id?: string; title?: string } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }

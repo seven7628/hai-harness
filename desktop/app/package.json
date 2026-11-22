@@ -39,6 +39,7 @@
     "test:effort": "node scripts/test-effort-inherit.mjs",
     "test:store:scoping": "node scripts/test-store-scoping.mjs",
     "test:artifact-tab": "node scripts/test-artifact-tab.mjs",
+    "test:artifact-cover": "node scripts/test-artifact-cover.mjs",
     "test:artifact-lint": "node scripts/test-artifact-lint.mjs",
     "test:artifact-design": "node scripts/test-artifact-design.mjs",
     "test:artifact-selection": "node scripts/test-artifact-selection.mjs",

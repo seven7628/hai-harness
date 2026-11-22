@@ -236,19 +236,21 @@ const (
 	// "同名不同义"是长期的归因陷阱（日志/trace 里分不清是模型调的还是用户点的）。
 	//
 	// 只登记**有实现**的条目：没有前置能力的命令不注册 —— 注册一条返回"未实现"的
-	// 命令，只会让前端以为功能在。当前已落地 9 条：
+	// 命令，只会让前端以为功能在。当前已落地 10 条：
 	//   list/get/rename/delete/publish（W1-A6）
 	//   preview/cover（W2-P3：签名 URL + 视图令牌 + 封面字节转 data URL）
 	//   export（X2：html/markdown/zip 落到 <ws>/.artifacts/exports/）
 	//   selection（W2-G4：chip 上报；注入的唯一写点仍是 bridge 的 injectSelection）
-	CmdArtifactList    Command = "artifact_cmd_list"
-	CmdArtifactGet     Command = "artifact_cmd_get"
-	CmdArtifactRename  Command = "artifact_cmd_rename"
-	CmdArtifactDelete  Command = "artifact_cmd_delete"
-	CmdArtifactPublish Command = "artifact_cmd_publish"
-	CmdArtifactPreview Command = "artifact_cmd_preview"
-	CmdArtifactCover   Command = "artifact_cmd_cover"
-	CmdArtifactExport  Command = "artifact_cmd_export"
+	//   cover_put（§14.15.4 懒生成：主进程截好的封面写进版本库，路径必须逐字命中封面位）
+	CmdArtifactList     Command = "artifact_cmd_list"
+	CmdArtifactGet      Command = "artifact_cmd_get"
+	CmdArtifactRename   Command = "artifact_cmd_rename"
+	CmdArtifactDelete   Command = "artifact_cmd_delete"
+	CmdArtifactPublish  Command = "artifact_cmd_publish"
+	CmdArtifactPreview  Command = "artifact_cmd_preview"
+	CmdArtifactCover    Command = "artifact_cmd_cover"
+	CmdArtifactCoverPut Command = "artifact_cmd_cover_put"
+	CmdArtifactExport   Command = "artifact_cmd_export"
 
 	// CmdArtifactSelection 选区 chip 上报（V2 §9.3 / M10）。
 	//

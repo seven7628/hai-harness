@@ -443,19 +443,54 @@ func (s *Store) VersionCorrupt(id ArtifactID, version int) bool {
 	return s.corrupt[corruptKey(id, version)]
 }
 
+// coverExts 版本目录里认的封面扩展名（顺序 = CoverPath 的探测顺序）。
+//
+// 一份表两处用（探测已有封面 / 计算写入路径）：分成两份的话，加一种编码格式时
+// 必然有一边漏掉，症状是"写进去了但读不到"。
+var coverExts = []string{"webp", "png", "jpg", "jpeg", "svg"}
+
 // CoverPath 返回某个版本的封面文件路径（不存在返回 false）。
 //
 // 为什么要试多个扩展名：封面格式由截图编码器决定（webp 优先，编码器不可用时退 png），
 // 调用方不该被"必须知道当时存的是哪种格式"绑架。
 func (s *Store) CoverPath(id ArtifactID, version int) (string, bool) {
-	dir := s.versionDir(id, version)
-	for _, ext := range []string{"webp", "png", "jpg", "jpeg", "svg"} {
-		p := filepath.Join(dir, "cover."+ext)
+	for _, ext := range coverExts {
+		p, ok := s.CoverFilePath(id, version, ext)
+		if !ok {
+			continue
+		}
 		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
 			return p, true
 		}
 	}
 	return "", false
+}
+
+// CoverFilePath 某个版本**封面文件**的规范路径（不要求文件已存在）。
+//
+// 存在的意义是给写入方一个唯一实现：`<root>/<id>/v<N>/cover.<ext>` 这件事只能有一份
+// 拼路径的代码。bridge 的 artifact_cmd_cover_put 用它校验"调用方给的路径就是这个位置"，
+// 否则那条命令就成了"往任意路径写 png"的写原语。
+//
+// 拒绝：空 id、不以 art_ 开头的 id（含路径分隔符的 id 会逃出 root）、version < 1、
+// 不认识的扩展名。
+func (s *Store) CoverFilePath(id ArtifactID, version int, ext string) (string, bool) {
+	ext = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), "."))
+	known := false
+	for _, e := range coverExts {
+		if e == ext {
+			known = true
+			break
+		}
+	}
+	if !known || version < 1 {
+		return "", false
+	}
+	name := string(id)
+	if !strings.HasPrefix(name, artifactIDPrefix) || strings.ContainsAny(name, `/\`) || name == artifactIDPrefix {
+		return "", false
+	}
+	return filepath.Join(s.versionDir(id, version), "cover."+ext), true
 }
 
 // CoverBytes 读封面字节（不存在返回 ErrVersionNotFound，让调用方区分"还没生成"与"读失败"）。

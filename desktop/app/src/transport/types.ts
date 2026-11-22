@@ -620,14 +620,31 @@ export interface ArtifactGetReply {
   code?: string
 }
 
-/** 封面取图：dataUrl 直接喂 <img>（bridge 读 <ws>/.artifacts/<id>/v<N>/cover.png）。 */
+/**
+ * 封面取图：dataUrl 直接喂 <img>（bridge 读 <ws>/.artifacts/<id>/v<N>/cover.png；
+ * 没有封面时主进程会懒生成一张，§14.15.4）。
+ */
 export interface ArtifactCoverReply {
   ok: boolean
   dataUrl?: string
   bytes?: number
   hash?: string
+  /** 这张图对应的版本（0/缺省 = 不知道）：渲染层据此写回 CoverVersion。 */
+  version?: number
   error?: string
   code?: string
+}
+
+/**
+ * 封面请求：workspace 必填 —— 产物命令一律绑定工作区（版本库在 `<ws>/.artifacts/`）。
+ * 缺了它 bridge 回 BAD_REQUEST，卡片就永远只有占位（这就是"卡片没有封面"的根因）。
+ * version 缺省 = Latest；force = 跳过读盘直接重拍（「重新生成封面」）。
+ */
+export interface ArtifactCoverRequest {
+  workspace: string
+  id: string
+  version?: number
+  force?: boolean
 }
 
 export interface ArtifactWriteReply {
@@ -1016,7 +1033,7 @@ export interface Transport {
    * "检查过了没问题"，见 artifacts/lint.go 的 ErrLintNotDesign）。
    */
   artifactLint?(req: { workspace: string; id: string; version?: number }): Promise<ArtifactLintReply>
-  artifactCover(req: { id: string; version?: number }): Promise<ArtifactCoverReply>
+  artifactCover(req: ArtifactCoverRequest): Promise<ArtifactCoverReply>
   artifactRename(req: { id: string; title: string }): Promise<ArtifactWriteReply>
   artifactDelete(req: { id: string; deleteFiles?: boolean }): Promise<ArtifactWriteReply>
   /**

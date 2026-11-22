@@ -114,6 +114,8 @@ func (m *manager) dispatchArtifactCommands(c command) bool {
 		m.artifactCmdPreview(c)
 	case CmdArtifactCover:
 		m.artifactCmdCover(c)
+	case CmdArtifactCoverPut:
+		m.artifactCmdCoverPut(c)
 	case CmdArtifactSelection:
 		m.artifactCmdSelection(c)
 	case CmdArtifactDesignApply:
@@ -2154,6 +2156,10 @@ func (m *manager) artifactCmdCover(c command) {
 		"bytes":   len(data),
 		"hash":    hex.EncodeToString(sum[:]),
 		"mime":    mime,
+		// version 回给调用方：前端缓存键是 `${id}@${hash}`，而"这张图是哪一版"决定
+		// 卡片要不要继续标「封面待更新」（CoverVersion < Latest）。不回的话调用方
+		// 只能拿自己请求时的猜测值写回，旧版本请求会被当成最新版本。
+		"version": version,
 	})
 }
 
@@ -2174,4 +2180,139 @@ func artifactCoverMime(st *artifacts.Store, id artifacts.ArtifactID, version int
 		return "application/octet-stream"
 	}
 	return mime
+}
+
+// ——————————————————————————— cover_put ———————————————————————————
+
+// artifactCmdCoverPut `artifact_cmd_cover_put`：把主进程**已经截好**的封面写进版本库（§14.15.4）。
+//
+// 为什么需要这条命令，而不是让主进程直接写文件：封面的元数据（CoverVersion / CoverHash）
+// 是版本库的一部分 —— 只有 Store.PutCover 会同时落 blob、写版本目录、更新 meta 与 journal。
+// 主进程自己写 cover.png 的话，卡片会读到"文件在但 coverHash 为空"的半状态，于是下次
+// 进页又生成一遍（永远转不完），而删除/GC 也不认这张图。
+//
+// 路径闸（必须）：调用方给的 path 必须**逐字命中** `<ws>/.artifacts/<id>/v<N>/cover.<ext>`。
+// 少了这道校验，这条命令就是"往工作区任意位置写 png"的写原语 —— 与 §6.7 的 ENTRY_OUTSIDE
+// 同一意图：写入点只认一个目录，别处一律拒绝。
+func (m *manager) artifactCmdCoverPut(c command) {
+	ws, _, ok := m.artifactWorkspace(c)
+	if !ok {
+		return
+	}
+	id := artifacts.ArtifactID(strings.TrimSpace(str(c.Payload, "id")))
+	if id == "" {
+		m.respCode(c, false, "id 为空", codeArtifactBadRequest, nil)
+		return
+	}
+	version := intNum(c.Payload, "version", 0)
+	if version <= 0 {
+		m.respCode(c, false, "version 必须为正整数（封面绑定到具体版本）", codeArtifactBadRequest, nil)
+		return
+	}
+	raw := strings.TrimSpace(str(c.Payload, "path"))
+	if raw == "" {
+		m.respCode(c, false, "path 为空", codeArtifactBadRequest, nil)
+		return
+	}
+	if !filepath.IsAbs(raw) {
+		m.respCode(c, false, "path 必须是绝对路径", codeArtifactBadRequest, nil)
+		return
+	}
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(raw), "."))
+	switch ext {
+	case "png", "jpg", "jpeg":
+	default:
+		m.respCode(c, false, "封面只接受 cover.(png|jpg|jpeg)", codeArtifactBadRequest, nil)
+		return
+	}
+	if err := m.artifactWriteGate(ws); err != nil {
+		artifactRespErr(c, m, err)
+		return
+	}
+	st, err := m.artifactStore(ws)
+	if err != nil {
+		m.respCode(c, false, "打开产物库失败: "+err.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	a, err := st.Get(id)
+	if err != nil {
+		artifactRespErr(c, m, err) // ErrArtifactNotFound → NOT_FOUND（未知 id 直接拒）
+		return
+	}
+	// 版本必须真实存在：CoverVersion 会写回 meta，指向一个不存在的版本等于给卡片
+	// 发一张"永远待更新"的封面（那个版本号永远不会被发布出来）。
+	if version > a.Latest {
+		m.respCode(c, false, fmt.Sprintf("版本不存在（%s 最新是 v%d）", id, a.Latest), codeArtifactNotFound, nil)
+		return
+	}
+	if _, serr := os.Stat(st.ManifestPath(id, version)); serr != nil {
+		m.respCode(c, false, fmt.Sprintf("版本不存在（%s v%d）", id, version), codeArtifactNotFound, nil)
+		return
+	}
+	want, ok := st.CoverFilePath(id, version, ext)
+	if !ok {
+		m.respCode(c, false, "封面路径不合法", codeArtifactBadRequest, nil)
+		return
+	}
+	if !sameArtifactPath(raw, want) {
+		m.respCode(c, false, "封面必须写在 "+want, codeArtifactEntryOutside, nil)
+		return
+	}
+	data, rerr := os.ReadFile(want)
+	if rerr != nil {
+		m.respCode(c, false, "读封面文件失败: "+rerr.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	if len(data) == 0 {
+		m.respCode(c, false, "封面文件为空", codeArtifactBadRequest, nil)
+		return
+	}
+	// 与读路径同一个上限：写进来一张 3MB 的图，读的时候只会得到 TOO_LARGE —— 那是把
+	// 失败推给下一个调用方。在写入点就拒绝，错误留在真正做错的那一步。
+	if len(data) > artifactCoverMaxBytes {
+		m.respCode(c, false, fmt.Sprintf("封面过大（%d 字节，上限 256KB）", len(data)), codeArtifactTooLarge, nil)
+		return
+	}
+	hash, perr := st.PutCover(id, version, data, ext)
+	if perr != nil {
+		artifactRespErr(c, m, perr)
+		return
+	}
+	m.resp(c, true, "", map[string]any{
+		"ok":      true,
+		"hash":    hash,
+		"version": version,
+		"bytes":   len(data),
+		"path":    want,
+	})
+	// 其他窗口/标签的卡片要就地换图（§7.2 的 artifact_cover_ready）：事件只带
+	// {id, version, hash}，图本身仍走 artifact_cmd_cover 的 data URL（不新开协议）。
+	// 形状按文档的 `{id, version, hash}`，另带 artifact_id/workspace 供日志归因。
+	m.out.writeLine(map[string]any{
+		"event_type":  "artifact_cover_ready",
+		"id":          string(id),
+		"artifact_id": string(id),
+		"workspace":   ws,
+		"version":     version,
+		"hash":        hash,
+	})
+}
+
+// sameArtifactPath 判两个绝对路径是否指向同一个文件位置。
+//
+// 为什么不能只比 filepath.Clean：macOS 的 `/var` 是 `/private/var` 的软链接，同一个
+// 工作区经两条路径打开时（`~/work` vs `/Volumes/...`）字符串永远不相等。父目录解析
+// 软链接后再比一次，覆盖"工作区路径带链接"这一整类误判；文件本身可能还不存在
+// （刚截完图时通常已经存在，但不能假设），所以只解析父目录。
+func sameArtifactPath(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	pa, aerr := filepath.EvalSymlinks(filepath.Dir(ca))
+	pb, berr := filepath.EvalSymlinks(filepath.Dir(cb))
+	if aerr != nil || berr != nil {
+		return false
+	}
+	return filepath.Join(pa, filepath.Base(ca)) == filepath.Join(pb, filepath.Base(cb))
 }

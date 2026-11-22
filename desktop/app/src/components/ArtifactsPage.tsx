@@ -85,6 +85,9 @@ export default function ArtifactsPage() {
   // 下标会指向「另一条卡片」，用户按 Enter 打开的就成了别的东西。
   const [cursorId, setCursorId] = useState<string | null>(null)
 
+  // 本次进页已请求过的封面（`${id}@${hash}@v${version}`）：见下面预取 effect 的"循环保险"。
+  // 用 ref 而不是 state：它不该参与渲染；页面重新挂载（再次进页）时自然重置 = 允许重试一次。
+  const coverAttempted = useRef(new Set<string>())
   const searchRef = useRef<HTMLInputElement | null>(null)
   const cardRefs = useRef(new Map<string, HTMLElement>())
   // 重命名输入框的「本次提交已被取消 / 已保存」标记：Esc 会触发 blur，若 blur 也提交，
@@ -109,16 +112,37 @@ export default function ArtifactsPage() {
 
   // 封面按**并发 1**预取（§14.15.4）：一屏可能 60 张，同时发 60 个 IPC 会把（首次进页时
   // 还会懒生成的）封面串成一条长队；顺序取还能让第一屏早点亮起来。
+  //
+  // **coverHash 为空也要请求**（本次修复的核心）：空 = 这个旧产物还没有封面，而"没有"
+  // 正是懒生成的触发条件 —— 主进程会截图、写库，再把 hash/dataUrl/version 一起回来。
+  // 以前这里 `if (!it.coverHash) continue` 等于把懒生成整条链掐断：captureArtifactCover
+  // 在主进程里没有任何调用者，卡片就永远停在 DESIGN 占位。
+  //
+  // 请求的 version 一律取 **latest**：coverVersion < latest（"封面待更新"）要的是新版的图，
+  // 拿 coverVersion 去请求只会把旧图原样取回来，角标永远不消失。
+  //
+  // 失败由 store 的 artifactCoverFailed 记住（§27-19 不重试），这里不需要额外判断 ——
+  // 重试会让"每来一张好图就把那张坏页面重截一次"。
   useEffect(() => {
     let cancelled = false
     const run = async () => {
       for (const it of items) {
         if (cancelled) return
-        // 没有 coverHash = 这个产物还没封面（旧产物进页懒生成由 bridge 侧负责）：
-        // 前端不去猜路径、也不发一条注定失败的请求。
-        if (!it.coverHash) continue
-        if (covers.has(`${it.id}@${it.coverHash}`)) continue
-        await loadArtifactCover(it.id, it.coverHash)
+        // 源码入口都没了：截不出图（主进程会回 ENTRY_MISSING），留占位即可。
+        if (it.entryMissing) continue
+        // react 产物 Phase 1 不预览也不截图（§6.8）：类型占位就是它的封面。
+        if (it.type === 'react') continue
+        const wantVersion = it.latest > 0 ? it.latest : 0
+        // 已有**当前版本**的封面且缓存命中：连一次 IPC 都不发（滚动一次网格会命中几十次）。
+        const current = it.coverHash !== '' && it.coverVersion >= it.latest
+        if (current && covers.has(`${it.id}@${it.coverHash}`)) continue
+        // 本次进页已经为"这张卡的这个状态"请求过：不再发（§27-19 失败不重试）。
+        // 这道闸是**循环保险**：即使 store 侧因为别的原因反复改 covers/items，
+        // 也不会把同一张封面请求成无限循环（每次都真的开一个离屏窗口）。
+        const attempt = `${it.id}@${it.coverHash}@v${wantVersion}`
+        if (coverAttempted.current.has(attempt)) continue
+        coverAttempted.current.add(attempt)
+        await loadArtifactCover(it.id, it.coverHash || undefined, wantVersion || undefined)
       }
     }
     void run()

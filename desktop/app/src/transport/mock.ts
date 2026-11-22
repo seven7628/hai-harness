@@ -811,7 +811,7 @@ function mockArtifactPreview(req: { id: string; version?: number }): ArtifactPre
   }
 }
 
-function mockArtifactCover(req: { id: string; version?: number }): ArtifactCoverReply {
+function mockArtifactCover(req: { id: string; version?: number; force?: boolean }): ArtifactCoverReply {
   const rec = mockArtifactRecords().get(req.id)
   if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
   // version 指定旧版时如实回那条版本的哈希：前端缓存键是 `${id}@${hash}`，
@@ -819,8 +819,10 @@ function mockArtifactCover(req: { id: string; version?: number }): ArtifactCover
   const version = req.version && req.version > 0 ? req.version : rec.item.coverVersion || rec.item.latest
   const dataUrl = mockArtifactCoverDataUrl({ ...rec.item, latest: version })
   // hash 与列表侧对齐：没封面（coverHash 空）时给出一个确定性值，仍能走缓存与去重。
-  const hash = rec.item.coverHash || `mock${version}`
-  return { ok: true, dataUrl, bytes: dataUrl.length, hash }
+  // 浏览器档没有版本库可写，所以"懒生成"就是**现算一张 SVG**：它同样回 hash + version，
+  // 前端那条"空 coverHash 也要请求、回来写回列表项"的路径在 mock 下能完整走通。
+  const hash = req.force ? `mock${version}-${Date.now()}` : rec.item.coverHash || `mock${version}`
+  return { ok: true, dataUrl, bytes: dataUrl.length, hash, version }
 }
 
 function mockArtifactRename(req: { id: string; title: string }): ArtifactWriteReply {
@@ -2756,7 +2758,7 @@ class MockTransport implements Transport {
     mockArtifactSelections.set(req.session_id, { refs: req.refs, replace: req.replace === true })
     return { ok: true }
   }
-  async artifactCover(req: { id: string; version?: number }): Promise<ArtifactCoverReply> {
+  async artifactCover(req: { workspace: string; id: string; version?: number; force?: boolean }): Promise<ArtifactCoverReply> {
     return mockArtifactCover(req)
   }
   async artifactRename(req: { id: string; title: string }): Promise<ArtifactWriteReply> {

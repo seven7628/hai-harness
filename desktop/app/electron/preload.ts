@@ -76,6 +76,8 @@ export interface ArtifactCoverReplyWire {
   dataUrl?: string
   bytes?: number
   hash?: string
+  /** 这张图对应的版本（0/缺省 = 不知道）：渲染层据此写回 CoverVersion。 */
+  version?: number
   error?: string
   code?: string
 }
@@ -508,13 +510,16 @@ const api = {
   // `<ws>/.artifacts/exports/`。返回绝对路径，前端据此在访达里定位。
   artifactExport: (req: { workspace: string; id: string; version?: number; format: string }) =>
     ipcRenderer.invoke('artifact:export', req) as Promise<ArtifactExportReplyWire>,
-  artifactCover: (req: { id: string; version?: number }) =>
+  // 封面取用（§14.15.4）：workspace 必填（产物命令一律绑定工作区）；没有封面时主进程
+  // 会用离屏截图**懒生成**一张再回 dataUrl。force=true 跳过读盘直接重拍。
+  artifactCover: (req: { workspace: string; id: string; version?: number; force?: boolean }) =>
     ipcRenderer.invoke('artifact:cover-data', req) as Promise<ArtifactCoverReplyWire>,
   artifactRename: (req: { id: string; title: string }) =>
     ipcRenderer.invoke('artifact:rename', req) as Promise<ArtifactWriteReplyWire>,
   artifactDelete: (req: { id: string; deleteFiles?: boolean }) =>
     ipcRenderer.invoke('artifact:delete', req) as Promise<ArtifactWriteReplyWire>,
-  // 封面**渲染**（离屏截图）：outPath 由渲染层给（`<ws>/.artifacts/<id>/v<N>/cover.png`），
+  // 封面**渲染**（离屏截图）——手动/调试入口：正常链路是 artifactCover 在主进程内部
+  // 截图（NOT_FOUND 时懒生成），不经渲染层。outPath 由调用方给（`<ws>/.artifacts/<id>/v<N>/cover.png`），
   // 主进程只做路径闸 + 写盘 —— 产物 id/版本号的唯一事实源在 bridge 侧。
   artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) =>
     ipcRenderer.invoke('artifact:cover', req) as Promise<{ ok: boolean; path?: string; bytes?: number; width?: number; height?: number; mime?: string; error?: string }>,
@@ -637,7 +642,7 @@ export interface HostApi {
   artifactDesignApply: (req: { workspace: string; id: string; base_version: number; ops: ArtifactDesignOpWire[]; session_id?: string }) => Promise<ArtifactDesignApplyReplyWire>
   artifactSelectionSet: (req: { session_id: string; workspace?: string; refs: Record<string, unknown>[]; replace?: boolean }) => Promise<ArtifactWriteReplyWire>
   artifactExport: (req: { workspace: string; id: string; version?: number; format: string }) => Promise<ArtifactExportReplyWire>
-  artifactCover: (req: { id: string; version?: number }) => Promise<ArtifactCoverReplyWire>
+  artifactCover: (req: { workspace: string; id: string; version?: number; force?: boolean }) => Promise<ArtifactCoverReplyWire>
   artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReplyWire>
   artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReplyWire>
   artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) => Promise<{ ok: boolean; path?: string; bytes?: number; width?: number; height?: number; mime?: string; error?: string }>

@@ -654,6 +654,55 @@ func TestCoverDoesNotLeakIntoManifest(t *testing.T) {
 	}
 }
 
+// CoverFilePath 是写入方（bridge 的 artifact_cmd_cover_put）的**唯一**路径实现：
+// 它必须给出 `<root>/<id>/v<N>/cover.<ext>`，并且拒绝一切会逃出 root 的 id。
+func TestCoverFilePathIsCanonicalAndBounded(t *testing.T) {
+	s := newStore(t)
+	a, v := publish(t, s, "ws", "artifacts/x/index.html", map[string]string{"artifacts/x/index.html": "x"})
+
+	want := filepath.Join(s.Root(), string(a.ID), "v1", "cover.png")
+	got, ok := s.CoverFilePath(a.ID, v.Version, "png")
+	if !ok || got != want {
+		t.Fatalf("CoverFilePath = %q,%v，want %q", got, ok, want)
+	}
+	// 扩展名归一化（调用方常带点、常大写）。
+	if p, ok := s.CoverFilePath(a.ID, 1, ".PNG"); !ok || p != want {
+		t.Fatalf("扩展名归一化失败: %q,%v", p, ok)
+	}
+	// 同一个路径写进去之后，CoverPath 必须能找到它（两份实现不能漂）。
+	if err := os.MkdirAll(filepath.Dir(want), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(want, []byte("\x89PNG\r\n\x1a\nx"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := s.CoverPath(a.ID, 1); !ok || p != want {
+		t.Fatalf("CoverPath 没找到 CoverFilePath 写的位置: %q,%v", p, ok)
+	}
+
+	// 拒绝：未知扩展名、版本 < 1、非 art_ id、带路径分隔符的 id。
+	for _, tc := range []struct {
+		name    string
+		id      ArtifactID
+		version int
+		ext     string
+	}{
+		{"未知扩展名", a.ID, 1, "gif"},
+		{"空扩展名", a.ID, 1, ""},
+		{"版本 0", a.ID, 0, "png"},
+		{"负版本", a.ID, -1, "png"},
+		{"空 id", "", 1, "png"},
+		{"非 art_ 前缀", "landing", 1, "png"},
+		{"只有前缀", ArtifactID(artifactIDPrefix), 1, "png"},
+		{"带斜杠", ArtifactID("art_../../etc"), 1, "png"},
+		{"带反斜杠", ArtifactID(`art_..\..\etc`), 1, "png"},
+	} {
+		if p, ok := s.CoverFilePath(tc.id, tc.version, tc.ext); ok {
+			t.Fatalf("%s 应该被拒，却给了 %q", tc.name, p)
+		}
+	}
+}
+
 // ——————————————————————————— 性能（§20.6 指标 1） ———————————————————————————
 
 // BenchmarkOpen1k 冷启动建索引：1k 产物、journal 压缩后只剩快照 + 少量行。

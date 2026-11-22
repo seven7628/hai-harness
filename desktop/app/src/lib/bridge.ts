@@ -160,13 +160,20 @@ export type DesktopApi = {
    * 处理（徽标不渲染），**不是**"lint 失败"。
    */
   artifactLint?: (req: { workspace: string; id: string; version?: number }) => Promise<ArtifactLintReply>
-  artifactCover: (req: { id: string; version?: number }) => Promise<ArtifactCoverReply>
+  /**
+   * 封面取图（§14.15.4）：workspace 必填；没有封面时主进程懒生成一张。
+   * force=true 跳过读盘直接重拍（「重新生成封面」）。
+   */
+  artifactCover: (req: { workspace: string; id: string; version?: number; force?: boolean }) => Promise<ArtifactCoverReply>
   artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReply>
   artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReply>
   /**
-   * 封面渲染（§14.15.4，主进程离屏 BrowserWindow 截图）。与 artifactCover 分工：
-   * artifactCover 是**取**已有封面（bridge 读盘回 dataUrl），这条是**生成**一张新的。
-   * outPath 由调用方给（必须落在 <ws>/.artifacts/<id>/v<N>/cover.png），主进程不猜路径。
+   * 封面渲染（§14.15.4，主进程离屏 BrowserWindow 截图）——**手动/调试入口**。
+   *
+   * 正常链路不再经过这里：主进程在 artifactCover 遇到 NOT_FOUND 时会自己截图并交给
+   * bridge 的 artifact_cmd_cover_put 记账（懒生成，§14.15.4 / §27-19）。保留这条 IPC
+   * 是为了"用户点了重新生成"之外还能单独验证截图能力；outPath 由调用方给，必须落在
+   * `<ws>/.artifacts/<id>/v<N>/cover.(png|jpg)`（主进程只做路径闸，不猜 id/版本）。
    */
   artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) => Promise<{ ok: boolean; path?: string; bytes?: number; error?: string }>
   // 右栏终端（PTY）控制面（docs/TERMINAL_DESIGN.md §5.1）：三条都是「主进程直发 bridge 命令
