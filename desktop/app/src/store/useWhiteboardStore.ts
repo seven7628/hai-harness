@@ -129,6 +129,11 @@ export interface WhiteboardState {
   removeSelected: () => void
   duplicateSelected: () => void
   addAt: (kind: 'card' | 'text' | 'note' | 'shape' | 'comment', at: { x: number; y: number }) => string
+  /**
+   * 把当前白板替换成示例模板（知识地图）。可撤销：当前场景进 past，一步 undo 回到原样。
+   * 非空场景要不要二次确认由 UI 负责，store 只做「替换 + 历史」。
+   */
+  insertExampleTemplate: () => void
 
   beginEdit: (id: string, field: WhiteboardEditField) => void
   commitEdit: (id: string, field: WhiteboardEditField, value: string) => void
@@ -263,7 +268,10 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
     version: undefined,
     versionId: undefined,
     scope: '',
-    scene: seedWhiteboard(),
+    // 新板默认**空白**：知识地图（seedWhiteboard）只是示例模板，由用户主动插入
+    // （insertExampleTemplate）。以前把 seed 当初始 scene，用户新建白板就冒出一张
+    // 成品图，被当成 bug 报上来。
+    scene: emptyWhiteboardScene(),
     selection: [],
     viewport: { ...DEFAULT_VIEWPORT },
     size: { w: 0, h: 0 },
@@ -286,7 +294,8 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
       // 本地 demo 也是一份文档：换来源时作废在途的 artifact get/save。
       beginDoc()
       const saved = parseSavedScene(readStorage(whiteboardStorageKey(scope)))
-      const scene = saved?.scene ?? seedWhiteboard()
+      // 没有存档 = 一块全新白板：空板，不是示例知识地图（已有存档原样保留）。
+      const scene = saved?.scene ?? emptyWhiteboardScene()
       set({
         open: true,
         source: undefined,
@@ -302,7 +311,7 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
         scope,
         scene,
         viewport: saved?.viewport ? { ...saved.viewport } : { ...DEFAULT_VIEWPORT },
-        // 有存档就回到上次的位置；没有（seed）则等画布量到尺寸后自动适配一次。
+        // 有存档就回到上次的位置；没有（新空板）则等画布量到尺寸后自动适配一次。
         needFit: !saved?.viewport,
         selection: [],
         past: [],
@@ -694,6 +703,20 @@ export const useWhiteboardStore = create<WhiteboardState>((set, get) => {
       })
       scheduleSave(true)
       return el.id
+    },
+
+    // 示例模板的唯一入口（新板默认空白后，知识地图从「打开即成品」改成「用户主动插入」）。
+    // 语义与普通编辑一致：当前场景进 past（一步 undo 回到原样）、清 future、dirty=true，
+    // 然后交给现有防抖保存/发布链路 —— 这里**不直接发版本**。
+    insertExampleTemplate: () => {
+      const s = get()
+      const scene = seedWhiteboard()
+      // 已经是示例（重复点插入）：不制造一条「撤销后什么都没变」的历史。
+      if (sceneContentKey(s.scene) === sceneContentKey(scene)) return
+      commitScene(scene, { selection: [] })
+      // 模板坐标从板头往右下铺开，插到空板上通常落在当前视口外：顺手适配一次，
+      // 插完就能看见。画布还没量到尺寸时 fitToView 只置 needFit，不会乱跳。
+      get().fitToView()
     },
 
     beginEdit: (id, field) => set({ editing: { id, field } }),

@@ -5,7 +5,9 @@
 //   ① applyOps 是**唯一**写入口 —— UI 手势和 Agent 的 JSON 都走它。它的不变式一旦破了，
 //      症状是"删了卡片但箭头还连着虚空""Agent 改 id 后下一轮找不到元素"这类难查的问题；
 //   ② 箭头取元素边缘最近点（不是中心）：拖动卡片时线要从卡片边缘出发，取中心会插进卡里；
-//   ③ seed 是打开白板的第一眼（5 张主卡 + 4 张小卡 + 4 根箭头），结构塌了界面就空了；
+//   ③ 新板默认是**空板**（emptyWhiteboardScene）；seed 只是「大模型训练知识地图」示例模板，
+//      用户主动插入（5 张主卡 + 4 张小卡 + 4 根箭头）。两者都不能塌 —— 空板不合法就存不出去，
+//      模板结构塌了示例就没意义；
 //   ④ 回复解析是 Ask Agent 闭环的唯一入口：解析器宽进（围栏/裸 JSON/whiteboard_ops），
 //      但不能把解释文字当成操作。
 //
@@ -39,7 +41,27 @@ await build({
 })
 const wb = require(outfile)
 
-// ===== 1. seed 结构（规格 §9.1：打开即是一块成品白板）=====
+// ===== 0. 空板：新白板的默认内容（不是示例知识地图）=====
+function blankCases() {
+  const blank = wb.emptyWhiteboardScene()
+  assert(blank.schema === 1, '空板也是 schema 1')
+  assert(blank.title === '', '空板没有标题')
+  assert(blank.elements.length === 0 && blank.arrows.length === 0, '空板没有元素/箭头')
+  // 空板必须过得了自己的校验器，否则「新建即空白」会变成「新建即存不出去」。
+  assert(wb.isWhiteboardScene(blank), '空板必须是合法场景（Go 校验器也要能收）')
+  const parsed = wb.parseSceneValue(blank)
+  assert(parsed !== null && parsed.elements.length === 0 && parsed.title === '', '空板能往返 parseSceneValue')
+
+  // 与 seed 一样每次返回全新对象：store 里会被就地拼装
+  const a = wb.emptyWhiteboardScene()
+  a.elements.push({ id: 'x', type: 'card', x: 0, y: 0, w: 1, h: 1 })
+  assert(wb.emptyWhiteboardScene().elements.length === 0, '空板每次返回全新数组（不能共享引用）')
+
+  // 模板 ≠ 默认：seed 仍然是一块有内容的成品白板，只是不再自动出现
+  assert(wb.seedWhiteboard().elements.length > 0 && blank.elements.length === 0, '示例模板与默认空板必须分开')
+}
+
+// ===== 1. 示例模板 seed 结构（用户主动插入，不是新板默认）=====
 function seedCases() {
   const scene = wb.seedWhiteboard()
   assert(scene.schema === 1, 'seed 必须是 schema 1')
@@ -269,7 +291,7 @@ function storageCases() {
   assert(back.viewport?.k === 0.5 && back.viewport?.x === 12, '视口一起往返（关掉再打开回到原位）')
   assert(back.updatedAt > 0, 'updatedAt 用于「最后保存」判断')
 
-  assert(wb.parseSavedScene('not json') === null, '坏 JSON → null（回落到 seed，不让白板打不开）')
+  assert(wb.parseSavedScene('not json') === null, '坏 JSON → null（回落到空板，不让白板打不开）')
   assert(wb.parseSavedScene(null) === null, '没有存档 → null')
   assert(wb.parseSavedScene(JSON.stringify({ scene: { schema: 2, title: 'x', elements: [], arrows: [] } })) === null, 'schema 不符 → null')
 
@@ -371,6 +393,7 @@ function askCases() {
 
 async function main() {
   console.log('白板 Slice 1 数据层')
+  blankCases()
   seedCases()
   applyCases()
   geometryCases()
