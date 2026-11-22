@@ -8,7 +8,9 @@
 //   5. VERSION_CONFLICT：保留本地编辑，不自动 reload；
 //   6. focusNode → openArtifactTab + 收起 Board；returnToBoard 回来；
 //   7. published：只推进匹配节点的版本 + 丢封面；Board 自己且 dirty 时只提示不重载；
-//   8. close：ready+dirty 才保存；cover 按 (id,version) 缓存。
+//   8. close：ready+dirty 才保存；cover 按 (id,version) 缓存；
+//   9. P0-4 follow latest：focusNode 解析 latest 后才开标签（拿不到就留在板上报错）、
+//      发布回执不把 follow 节点钉住、restoreVersion 把旧版发布成新版本。
 //
 // 用法：node scripts/test-board-store.mjs
 // 注意：还没接进 package.json（本次不改 package），需要时加一条 `test:board-store` 即可。
@@ -261,6 +263,105 @@ test('close：ready+dirty 才保存；保存成功后版本推进', async () => 
   await tick()
   assert.equal(calls.save.length, 1, '关闭前要落一次盘')
   assert.equal(st().open, false)
+})
+
+// —— P0-4：follow latest（version=0）——
+
+const wireFollow = {
+  schema: 1,
+  title: '跟随',
+  nodes: [
+    { id: 'n1', kind: 'artifact', frame: { x: 100, y: 100, w: 240, h: 160 }, artifact: { artifactId: 'art_x', version: 0, entry: 'index.html' } },
+  ],
+  edges: [],
+}
+
+/** 把产物列表的 latest 写进 App store（follow latest 的第一来源）。 */
+function setItems(items) {
+  useAppStore.setState({ artifacts: { ...useAppStore.getState().artifacts, items } })
+}
+
+test('focusNode（follow latest）：从 items 解析 latest 再开标签，两个 srcPath 都指向同一节点', async () => {
+  reset()
+  getImpl = async () => ({ ok: true, id: 'art_a', version: 1, versionId: 'a1', entry: reqA.entry, board: wireFollow })
+  await st().openArtifact(reqA)
+  setItems([{ id: 'art_x', latest: 5, title: 'X' }])
+  st().focusNode('n1')
+  await tick()
+  assert.deepEqual(openCalls, [{ id: 'art_x', opts: { version: 5, entry: 'index.html' } }],
+    'follow latest 必须用解析后的具体版本打开（不能传 0）')
+  assert.equal(st().open, false, 'Board 要让位给产物标签')
+  const focus = useAppStore.getState().boardFocusBySrcPath ?? {}
+  const keys = Object.keys(focus)
+  assert(keys.includes('artifact:art_x'), '语义路径（跟随最新）要在映射里')
+  assert(keys.includes('artifact:art_x@v5'), '解析后的 @latest 路径也要在映射里（返回条靠它）')
+  assert(Object.values(focus).every((v) => v.nodeId === 'n1'), '两个键都指向同一个节点')
+  assert.equal(calls.get.length, 1, 'items 里有 latest 就不许多打一次 getArtifact')
+})
+
+test('focusNode（follow latest，latest 未知）：不打开空白页，留在 Board 上给错误', async () => {
+  reset()
+  getImpl = async () => ({ ok: true, id: 'art_a', version: 1, versionId: 'a1', entry: reqA.entry, board: wireFollow })
+  await st().openArtifact(reqA)
+  setItems([]) // 列表里没有 art_x；mock transport 也查不到 → 解析失败
+  st().focusNode('n1')
+  await sleep(20)
+  assert.equal(openCalls.length, 0, '拿不到 latest 就不许开标签（空白预览页比报错更糟）')
+  assert.equal(st().open, true, '必须留在 Board 上')
+  assert.ok(st().error.length > 0, '要说清为什么没打开')
+})
+
+test('published：follow latest 的节点不被钉住（否则用户选的"跟随"会悄悄变成 pin）', async () => {
+  reset()
+  getImpl = async () => ({ ok: true, id: 'art_a', version: 1, versionId: 'a1', entry: reqA.entry, board: wireFollow })
+  await st().openArtifact(reqA)
+  notifyBoardPublished('art_x', 6)
+  const node = st().board.nodes.find((n) => n.id === 'n1')
+  assert.equal(node.artifact.version, 0, '发布回执不许把 0 改成 6')
+  assert.equal(st().dirty, false, '引用没变就不该标脏（否则每次发布都白存一版）')
+})
+
+test('updateArtifactNodeVersion：pin 的节点只进不退，follow 的节点一律不动', async () => {
+  reset()
+  getImpl = async () => ({ ok: true, id: 'art_a', version: 1, versionId: 'a1', entry: reqA.entry, board: wireA })
+  await st().openArtifact(reqA)
+  st().updateArtifactNodeVersion('n1', 4)
+  assert.equal(st().board.nodes.find((n) => n.id === 'n1').artifact.version, 4, 'pin 的节点跟进新版本')
+  st().updateArtifactNodeVersion('n1', 2)
+  assert.equal(st().board.nodes.find((n) => n.id === 'n1').artifact.version, 4, '版本只进不退')
+})
+
+test('restoreVersion：读旧版文档 → 走 save 发布成新版本（视口保留当前）', async () => {
+  reset()
+  await openA()
+  st().setViewport({ x: 1, y: 2, k: 1.5 })
+  const oldWire = { schema: 1, title: '旧版', nodes: [], edges: [] }
+  getImpl = async (req) => (req.version === 1
+    ? { ok: true, id: 'art_a', version: 1, versionId: 'old', board: oldWire }
+    : { ok: false, error: 'unexpected' })
+  saveImpl = async () => ({ ok: true, version: 9, versionId: 'v9' })
+  const res = await st().restoreVersion(1)
+  assert.equal(res.ok, true, `恢复应成功: ${res.error ?? ''}`)
+  assert.equal(res.version, 9, '恢复要发布成新版本，而不是原地改旧版')
+  assert.equal(calls.get.at(-1).version, 1, '必须按版本号读旧文档')
+  assert.equal(st().board.title, '旧版', '旧内容要应用到当前 store')
+  assert.deepEqual(st().viewport, { x: 1, y: 2, k: 1.5 }, '视口是"上次看到哪"，恢复内容不该跳位置')
+  assert.equal(calls.save.length, 1, '恢复要显式落一次盘')
+  assert.equal(calls.save[0].baseVersion, 1, 'CAS 基准是当前加载的版本（在它之上发布新版本）')
+  assert.equal(st().dirty, false)
+  assert.ok(st().past.length >= 1, '恢复要进撤销栈（用户能撤）')
+})
+
+test('restoreVersion：旧版读不到时不动当前板（版本被 GC / 回包失败）', async () => {
+  reset()
+  await openA()
+  const before = st().board.title
+  getImpl = async () => ({ ok: false, code: 'VERSION_GONE', error: 'gone' })
+  saveImpl = async () => ({ ok: true, version: 5, versionId: 'v5' })
+  const res = await st().restoreVersion(1)
+  assert.equal(res.ok, false, '读不到旧版必须失败')
+  assert.equal(st().board.title, before, '失败不许改动当前板')
+  assert.equal(calls.save.length, 0, '失败不许发布新版本')
 })
 
 test('cover：按 (id,version) 取图并缓存；失败留占位', async () => {

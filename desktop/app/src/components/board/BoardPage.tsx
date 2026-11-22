@@ -7,12 +7,20 @@ import { useLang, useT } from '../../i18n'
 import { useAppStore } from '../../store/useAppStore'
 import { useBoardStore } from '../../store/useBoardStore'
 import { screenToWorld, ZOOM_STEPS } from '../../lib/whiteboard'
-import { isArtifactNode, type BoardFrame, type BoardNode } from '../../lib/board'
+import {
+  isArtifactNode,
+  isFollowLatest,
+  latestVersionOf,
+  resolvedArtifactVersion,
+  type BoardFrame,
+  type BoardNode,
+} from '../../lib/board'
 import type { BoardOp } from '../../lib/boardOps'
 import type { ArtifactVersionItem } from '../../transport/types'
 import BoardCanvas from './BoardCanvas'
 import BoardAsk from './BoardAsk'
 import BoardExport from './BoardExport'
+import BoardHistory from './BoardHistory'
 import { ChevronDownIcon, CloseIcon, FitIcon, GridIcon, LockIcon, PlusIcon, RedoIcon, SparkleIcon, UndoIcon } from '../whiteboard/icons'
 import '../whiteboard/whiteboard.css'
 import './board.css'
@@ -258,8 +266,15 @@ function SelectionBar() {
   const artifacts = picked.filter((n) => n && isArtifactNode(n))
   const onlyArtifacts = artifacts.length === picked.length
   const kind = onlyArtifacts ? 'artifact' : 'element'
+  // 版本文案的唯一实现（与 ArtifactNodeView 同一套）：follow latest 时显示解析后的
+  // effective 版本，拿不到 latest 就说明"等待"，绝不显示成 v0。
+  const versionLabel = (ref: { version: number }, artifactId: string): string => {
+    if (!isFollowLatest(ref)) return `v${ref.version}`
+    const eff = resolvedArtifactVersion(ref, latestVersionOf(items, artifactId))
+    return eff > 0 ? `${t('bd.ver.follow')} · v${eff}` : t('bd.ver.follow')
+  }
   const label = onlyArtifacts
-    ? `${t('bd.sel.artifact')} · ${artifacts.map((n) => (isArtifactNode(n!) ? `v${n.artifact.version}` : '')).join(' / ')}`
+    ? `${t('bd.sel.artifact')} · ${artifacts.map((n) => (isArtifactNode(n!) ? versionLabel(n.artifact, n.artifact.artifactId) : '')).join(' / ')}`
     : t('bd.sel.element').replace('{n}', String(picked.length))
 
   const toggleVersions = async (): Promise<void> => {
@@ -390,11 +405,43 @@ function SelectionBar() {
               aria-expanded={verOpen}
               onClick={() => void toggleVersions()}
             >
-              {t('bd.sel.versions')} <span className="board-ver-cur">v{single.artifact.version}</span>
+              {t('bd.sel.versions')}{' '}
+              <span
+                className="board-ver-cur"
+                data-board-version-state={isFollowLatest(single.artifact) ? 'follow' : 'pinned'}
+              >
+                {versionLabel(single.artifact, single.artifact.artifactId)}
+              </span>
             </button>
             {verOpen ? (
               <div className="board-ver-pop" role="menu" aria-label={t('bd.sel.versions')}>
-                <div className="board-ver-head">{t('bd.sel.versions')}</div>
+                <div className="board-ver-head">
+                  <span>{t('bd.sel.versions')}</span>
+                  {/* 菜单头就是当前状态的唯一说明：pin 到哪一版 / 是否跟随最新。 */}
+                  <span className="board-ver-state" data-board-version-head-state={isFollowLatest(single.artifact) ? 'follow' : 'pinned'}>
+                    {isFollowLatest(single.artifact)
+                      ? t('bd.ver.following')
+                      : t('bd.ver.pinnedNow').replace('{n}', String(single.artifact.version))}
+                  </span>
+                </div>
+                {/* 「跟随最新」是**语义切换**（version=0），不是又一个版本行：它必须在
+                    版本列表之外、且不能被「并排添加」复制成 0（那会得到两张永远同版的卡）。 */}
+                <button
+                  type="button"
+                  className={`board-ver-follow${isFollowLatest(single.artifact) ? ' on' : ''}`}
+                  role="menuitemradio"
+                  aria-checked={isFollowLatest(single.artifact)}
+                  data-board-follow-latest="1"
+                  data-board-follow-active={isFollowLatest(single.artifact) ? '1' : undefined}
+                  title={t('bd.ver.followHint')}
+                  disabled={isFollowLatest(single.artifact)}
+                  onClick={() => switchVersion(0)}
+                >
+                  <span className="board-ver-follow-label">
+                    {isFollowLatest(single.artifact) ? t('bd.ver.following') : t('bd.ver.follow')}
+                  </span>
+                  <span className="board-ver-follow-hint">{t('bd.ver.followHint')}</span>
+                </button>
                 {verErr ? (
                   <div className="board-ver-note">{verErr}</div>
                 ) : !versions ? (
@@ -607,6 +654,9 @@ export default function BoardPage() {
           >
             <FitIcon size={15} />
           </button>
+          {/* 历史（P0-4）：Board 自己的版本时间线。放顶栏而不是底部常驻 dock ——
+              低频动作不该长期占画布高度，恢复也不是"随手点"的操作。 */}
+          <BoardHistory />
           <span className="wb-vsep" aria-hidden="true" />
           <button
             type="button"

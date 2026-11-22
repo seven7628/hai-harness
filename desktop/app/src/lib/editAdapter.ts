@@ -17,7 +17,7 @@
 import { useAppStore } from '../store/useAppStore'
 import { useBoardStore } from '../store/useBoardStore'
 import { artifactSrcPath } from './artifactTab'
-import { isArtifactNode } from './board'
+import { isArtifactNode, isFollowLatest, latestVersionOf, resolvedArtifactVersion } from './board'
 import { describeSkipped } from './boardOps'
 import { splitEditOps, type ApplyEditResult, type EditOp } from './editOps'
 import type { ArtifactDesignOp } from '../transport/types'
@@ -70,8 +70,8 @@ export async function applyEditOps(ops: EditOp[], ctx: EditContext): Promise<App
   // 只有 Board 那一段：成功（skipped 照实带回，调用方可提示"其中 N 条没生效"）。
   if (!designOps.length) return { ok: true, applied, ...(skipped ? { skipped } : {}) }
 
-  const { nodeId, artifactId, baseVersion } = ctx
-  if (!nodeId || !artifactId || !baseVersion || baseVersion <= 0) {
+  const { nodeId, artifactId } = ctx
+  if (!nodeId || !artifactId) {
     return fail(applied, 'DesignOp 缺少 nodeId/artifactId/baseVersion', 'MISSING_CTX', skipped)
   }
 
@@ -81,6 +81,19 @@ export async function applyEditOps(ops: EditOp[], ctx: EditContext): Promise<App
   if (!node || !isArtifactNode(node)) return fail(applied, `DesignOp 的节点 ${nodeId} 不是 ArtifactNode`, 'NODE_MISSING', skipped)
   if (node.artifact.artifactId !== artifactId) {
     return fail(applied, `节点 ${nodeId} 引用的是 ${node.artifact.artifactId}，不是 ${artifactId}`, 'NODE_MISMATCH', skipped)
+  }
+
+  // 基准版本：pin 的节点只认调用方给的（缺了就是 MISSING_CTX，既有契约不变）；
+  // **follow latest 的节点**引用里没有具体版本（0），这里解析成当前 latest ——
+  // 调用方拿节点引用去填 baseVersion 时只会得到 0，那不是"缺参数"，是"跟随最新"。
+  // 解析不出来（列表没拉/产物已删）仍然 MISSING_CTX：没有基准就不许改稿。
+  const baseVersion = ctx.baseVersion && ctx.baseVersion > 0
+    ? ctx.baseVersion
+    : isFollowLatest(node.artifact)
+      ? resolvedArtifactVersion(node.artifact, latestVersionOf(useAppStore.getState().artifacts.items, artifactId))
+      : 0
+  if (!(baseVersion > 0)) {
+    return fail(applied, 'DesignOp 缺少 nodeId/artifactId/baseVersion', 'MISSING_CTX', skipped)
   }
 
   const srcPath = artifactSrcPath(artifactId, baseVersion)

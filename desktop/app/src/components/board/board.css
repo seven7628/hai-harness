@@ -360,12 +360,52 @@
   box-shadow: 0 14px 34px color-mix(in srgb, #000 28%, transparent);
 }
 .board-ver-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
   padding: 3px 7px 5px;
   color: var(--ink-3);
   font-size: 10px;
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
+/* 菜单头右侧的当前状态（固定 v3 / 当前：跟随最新）：菜单一打开就要能回答
+   "这个节点到底钉没钉住"，不用用户自己去比对哪一行是 current。 */
+.board-ver-state {
+  flex: 0 0 auto;
+  color: var(--ink-2);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  text-transform: none;
+}
+/* 「跟随最新」是语义开关（version=0），不是版本行：视觉上与版本列表分开一条，
+   避免被当成"又一个版本"去点。 */
+.board-ver-follow {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  margin: 0 0 4px;
+  padding: 6px 7px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.board-ver-follow:hover:not(:disabled) { background: var(--paper-3); border-color: var(--accent-border); }
+.board-ver-follow.on,
+.board-ver-follow:disabled {
+  cursor: default;
+  border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.board-ver-follow-label { font-weight: 560; }
+.board-ver-follow-hint { color: var(--ink-3); font-size: 10px; }
 .board-ver-note {
   padding: 8px 7px;
   color: var(--ink-3);
@@ -412,6 +452,151 @@
   cursor: pointer;
 }
 .board-ver-add:hover { border-color: var(--accent-border); color: var(--accent); }
+
+/* —— 节点上的版本徽标：跟随最新用 accent 描边，和"固定 v3"一眼分开 ——
+   为什么不是换颜色而是换边框：徽标只有 10px，填充色在缩放到 40% 时看不出来。 */
+.board-node-ver.is-follow {
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  color: var(--accent);
+}
+
+/* —— Board 历史（P0-4）——
+   底/边/accent 是这一块的**规格值**（黑曜石明度阶梯：底 #121216、边
+   rgba(255,255,255,.10/.12)、accent #8aa0ff），不跟随暖色主题变量 —— 历史是
+   "文档的过去"，视觉上要比画布更冷、更退后。文字色因此也用白色透明度阶梯，
+   不能复用 --ink（暖色主题下会发棕）。 */
+.board-history-wrap { position: relative; display: inline-flex; flex: 0 0 auto; }
+/* 打开状态：与选区条/版本菜单同一种"按下"表现（共享按钮没有 .on 规则）。 */
+.board-history-wrap .wb-ico-btn.on {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+.board-history-pop {
+  --bh-bg: #121216;
+  --bh-line: rgba(255, 255, 255, 0.1);
+  --bh-line-2: rgba(255, 255, 255, 0.12);
+  --bh-accent: #8aa0ff;
+  --bh-ink: rgba(255, 255, 255, 0.92);
+  --bh-ink-2: rgba(255, 255, 255, 0.62);
+  --bh-ink-3: rgba(255, 255, 255, 0.42);
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 14;
+  width: 292px;
+  max-height: 340px;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--bh-line-2);
+  border-radius: 12px;
+  background: var(--bh-bg);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.46);
+  color: var(--bh-ink);
+  font-size: 11px;
+}
+.board-history-pop:focus-visible { outline: 1px solid var(--bh-accent); outline-offset: 2px; }
+.board-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 6px;
+  color: var(--bh-ink-2);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.board-history-x {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--bh-ink-3);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.board-history-x:hover { border-color: var(--bh-line-2); color: var(--bh-ink); }
+.board-history-hint {
+  padding: 0 4px 8px;
+  border-bottom: 1px solid var(--bh-line);
+  color: var(--bh-ink-3);
+  font-size: 10px;
+  line-height: 1.5;
+}
+.board-history-note { padding: 10px 4px; color: var(--bh-ink-3); font-size: 11px; }
+.board-history-note.is-err { color: #ffb4a8; }
+.board-history-list { display: flex; flex-direction: column; gap: 2px; padding-top: 6px; }
+.board-history-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+}
+.board-history-row:hover { background: rgba(255, 255, 255, 0.04); border-color: var(--bh-line); }
+.board-history-meta {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.board-history-num {
+  color: var(--bh-ink);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 560;
+}
+.board-history-tag {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--bh-ink-2);
+  font-size: 9px;
+  line-height: 15px;
+}
+.board-history-tag.latest { background: rgba(138, 160, 255, 0.16); color: var(--bh-accent); }
+.board-history-time {
+  flex: 1 0 100%;
+  color: var(--bh-ink-3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.board-history-btn {
+  flex: 0 0 auto;
+  padding: 4px 8px;
+  border: 1px solid var(--bh-line-2);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--bh-ink-2);
+  font-size: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.board-history-btn:hover:not(:disabled) { border-color: var(--bh-accent); color: var(--bh-ink); }
+.board-history-btn:disabled { cursor: default; opacity: 0.45; }
+.board-history-btn.is-primary {
+  border-color: rgba(138, 160, 255, 0.5);
+  background: rgba(138, 160, 255, 0.14);
+  color: var(--bh-accent);
+}
+.board-history-btn.is-danger { border-color: rgba(255, 150, 130, 0.4); color: #ffb4a8; }
+.board-history-ask {
+  display: flex;
+  flex: 1 0 100%;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 0 0;
+}
+.board-history-ask-label { color: var(--bh-ink-2); font-size: 10px; line-height: 1.5; }
+.board-history-ask-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 
 /* Ask 打开时把动作条抬到输入条上方：两者都贴底，不抬就会互相压住。 */
 .board-selbar.is-ask-open { bottom: 156px; }

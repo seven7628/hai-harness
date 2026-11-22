@@ -14,7 +14,9 @@ package artifacts
 //  2. Board 需要 nodes（artifact + element 两类）+ edges + viewport 的统一形状，
 //     旧场景的 elements 只是它的一个子集；
 //  3. 旧白板是"整份重写"的场景，Board 是版本化文档：旧 Board 必须能复现当时的
-//     Artifact 版本，所以引用里带 version（见 BoardArtifactRef）。
+//     Artifact 版本，所以引用里带 version。**默认 pin（version > 0）；只有作者显式选
+//     了"跟随最新"（version = 0）才会随最新变化** —— 那是用户意图，不是实现偷偷漂移
+//     （见 BoardArtifactRef）。
 //
 // 为什么仍然走 artifact 版本库：内容寻址、CAS、GC、发布事件都已经有了，Board 只是
 // type=board 的一份版本化文档，不需要第二套存储。**Board 不复制 Artifact 字节**：
@@ -110,10 +112,22 @@ type BoardViewport struct {
 	K float64 `json:"k"`
 }
 
-// BoardArtifactRef 对某个 Artifact **某一版**的引用（不复制内容字节）。
+// BoardArtifactRef 对某个 Artifact 的引用（不复制内容字节）。
 //
-// Version 必须 > 0：Board 的价值是"旧 Board 能复现当时的画面"，跟着 latest 漂的引用
-// 会让同一份 Board 在不同时间长得不一样 —— 那不是版本化文档。
+// Version 的两种语义（P0-4）：
+//   - `> 0` = **pin** 到这一版。默认形状：Board 的价值是"旧 Board 能复现当时的画面"，
+//     所以新建引用一律写具体版本；
+//   - `== 0` = **follow latest**。显式意图：作者选了"跟随最新"，这块板就要随最新版走
+//     （评审页、总览页这类"永远看当前实现"的节点）。没有这个 0，用户只能重建节点，
+//     而重建会丢掉布局/连线/批注。
+//
+// 负版本仍然非法：它不是"比最新更早"，只是坏数据。
+//
+// 为什么不用"缺省字段/多一个字段"表达 follow：schema 不升（boardSchema 仍是 1），
+// bridge 的 DisallowUnknownFields 也不加新字段 —— 旧字节原样能读。**反过来不成立**：
+// 没放宽 version 校验的旧构建读到 0 会按 BOARD_INVALID 拒绝整份文档（fail closed，
+// 不会悄悄改成 v1 或丢节点）。0 只在用户显式选择"跟随最新"时才写进文档，所以这条
+// 单向兼容的代价是"老客户端打不开显式跟随最新的板"，而不是"旧板被改写"。
 type BoardArtifactRef struct {
 	ArtifactID string `json:"artifactId"`
 	Version    int    `json:"version"`
@@ -278,8 +292,10 @@ func ValidateBoardDoc(raw []byte) error {
 			if strings.TrimSpace(n.Artifact.ArtifactID) == "" {
 				return fmt.Errorf("%w: board.nodes[%d].artifact.artifactId 为空", ErrBoardInvalid, i)
 			}
-			if n.Artifact.Version <= 0 {
-				return fmt.Errorf("%w: board.nodes[%d].artifact.version = %d，必须 > 0（Board 要钉住具体版本）",
+			if n.Artifact.Version < 0 {
+				// 0 是合法的 follow latest（见 BoardArtifactRef 的注释）：负版本不是"更早的版本"，
+				// 只可能是算错了/手写坏了。真值校验在 bridge 的读取侧（版本不存在 → VERSION_GONE）。
+				return fmt.Errorf("%w: board.nodes[%d].artifact.version = %d，不能为负（0 = 跟随最新，>0 = 固定版本）",
 					ErrBoardInvalid, i, n.Artifact.Version)
 			}
 			if strings.TrimSpace(n.Artifact.Entry) == "" {

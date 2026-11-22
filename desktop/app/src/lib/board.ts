@@ -35,10 +35,20 @@ export type BoardViewport = { x: number; y: number; k: number }
 export type BoardTone = WhiteboardTone
 
 /**
- * 对某个 Artifact **某一版**的引用（不复制内容字节）。
+ * 对某个 Artifact 的引用（不复制内容字节）。
  *
- * version 必须 > 0（Go 侧同样强制）：Board 的价值是旧文档能复现当时的画面，
- * 跟着 latest 漂的引用会让同一份 Board 在不同时间长得不一样。
+ * version 的两种语义（P0-4）：
+ *   · `> 0` = **pin** 到这一版。默认形状：Board 的价值是旧文档能复现当时的画面，
+ *     所以新建引用一律写具体版本；
+ *   · `=== 0` = **follow latest**。作者显式选的"跟随最新"：评审页/总览页这类节点
+ *     永远要看当前实现。旧 Board 的 version>0 行为完全不变 —— 它只会在作者亲手点了
+ *     "跟随最新"之后才随最新漂，那是用户意图，不是实现偷偷漂移。
+ *   · `< 0` 非法（Go 侧同样拒）：它不是"比最新更早"，只是坏数据。
+ *
+ * 线上形状不新增字段（schema 不升）：0 就是唯一表达 follow latest 的方式。
+ * 兼容是单向的：旧 board 永远能读；没放宽校验的旧 bridge 读到 0 会按 BOARD_INVALID
+ * 拒绝整份文档（fail closed，不会悄悄改成 v1）。0 只在用户显式选"跟随最新"时写盘，
+ * 所以代价是"老客户端打不开显式跟随最新的板"，而不是"旧板被改写"。
  */
 export interface BoardArtifactRef {
   artifactId: string
@@ -287,11 +297,68 @@ function readViewport(v: unknown): BoardViewport | null {
 function readArtifactRef(v: unknown): BoardArtifactRef | null {
   if (!isRecord(v) || typeof v.artifactId !== 'string' || !v.artifactId.trim()) return null
   if (typeof v.entry !== 'string' || !v.entry.trim()) return null
-  if (!isFiniteNumber(v.version) || v.version <= 0) return null
+  // 0 = follow latest（合法）；负版本是坏数据。**不能**把 <=0 一律拒：那会让"跟随最新"
+  // 的节点在读取时整块板判成坏文档（boardFromWire 是 fail closed 的）。
+  if (!isFiniteNumber(v.version) || v.version < 0) return null
   return {
     artifactId: v.artifactId,
     version: Math.floor(v.version),
     entry: v.entry,
     ...(v.display === 'snapshot' || v.display === 'live' || v.display === 'design' ? { display: v.display } : {}),
   }
+}
+
+// —— 版本语义（P0-4）：0 = follow latest，>0 = pin ——
+//
+// 这三个纯函数是"一个引用到底指哪一版"的**唯一**判据：节点卡片、封面缓存键、版本菜单、
+// focus 打开产物标签都从这里取，任何一处自己写 `version || latest` 都会分叉（0 是 falsy，
+// 于是 `0 || latest` 恰好对、`latest || 0` 恰好错，改天有人换个顺序就静默出 bug）。
+
+/** 这个引用是否跟随最新（version === 0）。负版本按非法处理：不当作 follow。 */
+export function isFollowLatest(ref: Pick<BoardArtifactRef, 'version'> | null | undefined): boolean {
+  return ref?.version === 0
+}
+
+/**
+ * 引用实际指向的版本：pin 时就是它自己；follow latest 时是传入的 latest。
+ *
+ * latest 未知（列表还没拉/产物已删/别的会话）时返回 **0**，调用方据此显示"等待最新
+ * 版本"并给占位 —— 绝不把 0 当成真实版本号渲染成 `v0`，那会让用户以为产物只有 v0。
+ */
+export function resolvedArtifactVersion(
+  ref: Pick<BoardArtifactRef, 'version'> | null | undefined,
+  latestVersion: number | null | undefined,
+): number {
+  if (!ref) return 0
+  if (!isFollowLatest(ref)) return ref.version > 0 ? ref.version : 0
+  const latest = typeof latestVersion === 'number' && Number.isFinite(latestVersion) ? Math.floor(latestVersion) : 0
+  return latest > 0 ? latest : 0
+}
+
+/**
+ * 封面的缓存键：**必须**用 effective version（见 resolvedArtifactVersion）。
+ *
+ * 用原始 ref.version 拼 `id@0` 会让所有跟随最新的节点共用一个"v0 封面"槽位：先是
+ * 永远取不到图，之后若有人把某张图写进这个键，所有产物都会显示同一张封面。
+ * effective 为 0（latest 未知）时返回空串 = 不缓存/不请求。
+ */
+export function coverKeyFor(artifactId: string, effectiveVersion: number): string {
+  const id = (artifactId ?? '').trim()
+  if (!id || !(effectiveVersion > 0)) return ''
+  return `${id}@${effectiveVersion}`
+}
+
+/**
+ * 从产物列表（`artifacts.items`）里取某产物的 latest；查不到/列表还没拉 → 0。
+ *
+ * 列表只带 latest（`ArtifactListItem.latest`），所以这是"不花 IPC 就能知道最新版本"的
+ * 唯一来源。0 是"不知道"而不是"没有版本"：产物至少有一版才会出现在列表里。
+ */
+export function latestVersionOf(
+  items: readonly { id: string; latest?: number }[] | undefined,
+  artifactId: string,
+): number {
+  const hit = items?.find((it) => it.id === artifactId)
+  const latest = hit?.latest
+  return typeof latest === 'number' && Number.isFinite(latest) && latest > 0 ? Math.floor(latest) : 0
 }

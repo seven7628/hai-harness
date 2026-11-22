@@ -23,7 +23,11 @@ import { getTransport } from '../../transport'
 import type { BoardExportFormat } from '../../transport/types'
 import {
   boardToWire,
+  coverKeyFor,
   isArtifactNode,
+  isFollowLatest,
+  latestVersionOf,
+  resolvedArtifactVersion,
   type ArtifactNode,
   type BoardDoc,
   type BoardElement,
@@ -171,8 +175,14 @@ function artifactLabel(n: ArtifactNode): string {
   return dir || stem || n.artifact.artifactId
 }
 
-function coverKeyOf(n: ArtifactNode): string {
-  return `${n.artifact.artifactId}@${n.artifact.version}`
+/**
+ * 封面键：必须用 **effective version**（follow latest 时是产物当前最新版）。
+ *
+ * 用原始 `version` 拼会得到 `id@0` —— 那个槽位永远没有图，于是导出的 PDF 里
+ * 跟随最新的节点全变成空占位，而画布上明明显示着封面。
+ */
+function coverKeyOf(n: ArtifactNode, resolveVersion: (artifactId: string) => number): string {
+  return coverKeyFor(n.artifact.artifactId, resolvedArtifactVersion(n.artifact, resolveVersion(n.artifact.artifactId)))
 }
 
 /** 一个元素节点的 HTML（文字 / 色块；不是截图）。 */
@@ -213,12 +223,12 @@ function elementHtml(n: BoardElement): string {
  * 一块板上有几个产物就要等几秒。画布上已经显示出来的封面（store.covers）就是用户看到的
  * 那张，直接用它 —— 没有封面时也不假装有（占位写明 id + 版本，比空白诚实）。
  */
-function artifactHtml(n: ArtifactNode, cover: string | undefined): string {
+function artifactHtml(n: ArtifactNode, cover: string | undefined, versionText: string): string {
   const f = n.frame
   const base = `left:${px(f.x)};top:${px(f.y)};width:${px(f.w)};height:${px(f.h)};`
   const head = '<div class="art-head">'
     + `<span class="art-title">${esc(artifactLabel(n))}</span>`
-    + `<span class="art-ver">v${n.artifact.version}</span>`
+    + `<span class="art-ver">${esc(versionText)}</span>`
     + '</div>'
   if (cover && /^data:image\//.test(cover)) {
     return `<div class="el art" style="${base}">${head}`
@@ -227,7 +237,7 @@ function artifactHtml(n: ArtifactNode, cover: string | undefined): string {
   return `<div class="el art" style="${base}">${head}`
     + '<div class="art-cover is-empty">'
     + `<span class="art-empty-id">${esc(n.artifact.artifactId)}</span>`
-    + `<span class="art-empty-ver">v${n.artifact.version}</span>`
+    + `<span class="art-empty-ver">${esc(versionText)}</span>`
     + '</div></div>'
 }
 
@@ -268,8 +278,22 @@ function edgesSvg(
 function boardExportHtml(
   board: BoardDoc,
   covers: Record<string, string>,
-  opts: { title: string; version?: number; lang: 'zh' | 'en' },
+  opts: {
+    title: string
+    version?: number
+    lang: 'zh' | 'en'
+    /** follow latest 的节点要用哪个具体版本导出（缺省 0 = 解析不出来）。 */
+    resolveVersion?: (artifactId: string) => number
+  },
 ): string {
+  const resolveVersion = opts.resolveVersion ?? (() => 0)
+  /** 节点角标：pin 就是 vN；follow latest 要写清"跟随"，否则读者会把 vN 当成钉住的版本。 */
+  const versionTextOf = (n: ArtifactNode): string => {
+    if (!isFollowLatest(n.artifact)) return `v${n.artifact.version}`
+    const eff = resolvedArtifactVersion(n.artifact, resolveVersion(n.artifact.artifactId))
+    if (eff <= 0) return opts.lang === 'en' ? 'following latest' : '跟随最新'
+    return opts.lang === 'en' ? `following · v${eff}` : `跟随最新 · v${eff}`
+  }
   const rects = board.nodes.map(nodeRect)
   let minX = Infinity
   let minY = Infinity
@@ -305,7 +329,7 @@ function boardExportHtml(
       ? { ...n, frame: { ...n.frame, x: n.frame.x + ox, y: n.frame.y + oy } }
       : { ...n, x: n.x + ox, y: n.y + oy }
     nodesHtml.push(isArtifactNode(shifted)
-      ? artifactHtml(shifted, covers[coverKeyOf(shifted)])
+      ? artifactHtml(shifted, covers[coverKeyOf(shifted, resolveVersion)], versionTextOf(shifted))
       : elementHtml(shifted))
   }
   const svg = edgesSvg(board, centers, { w: pageW, h: pageH })
@@ -461,7 +485,13 @@ export default function BoardExport({ onBeforeCapture }: BoardExportProps) {
         res = await getTransport().boardExport({
           ...base,
           format,
-          html: boardExportHtml(st.board, st.covers, { title, version, lang }),
+          html: boardExportHtml(st.board, st.covers, {
+            title,
+            version,
+            lang,
+            // 跟随最新的节点：导出也要拿到"当前最新"才能取到封面/写出真实版本。
+            resolveVersion: (id) => latestVersionOf(useAppStore.getState().artifacts.items, id),
+          }),
         })
       }
       if (!aliveRef.current) return

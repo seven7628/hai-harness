@@ -216,8 +216,48 @@ function wireCases() {
   // 坏 frame 必须整份拒绝：画半块板比明确报错更难查
   assert(bd.boardFromWire({ schema: 1, title: '坏', nodes: [{ id: 'x', kind: 'card', frame: { x: 0, y: 0, w: 'wide', h: 10 } }], edges: [] }) === null,
     'frame 非数字 → boardFromWire 返回 null')
-  assert(bd.boardFromWire({ schema: 1, title: '坏', nodes: [{ id: 'a', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'a', version: 0, entry: 'x' } }], edges: [] }) === null,
-    'artifact.version <= 0 → boardFromWire 返回 null')
+  // P0-4：0 是 follow latest（合法），负版本才是坏数据。
+  const followWire = { schema: 1, title: '跟随', nodes: [{ id: 'a', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'a', version: 0, entry: 'x' } }], edges: [] }
+  const followBack = bd.boardFromWire(followWire)
+  assert(!!followBack && followBack.nodes[0].artifact.version === 0,
+    'artifact.version = 0（跟随最新）必须能读回，且仍是 0')
+  assert(canonStr(bd.boardToWire(followBack).nodes[0].artifact) === canonStr({ artifactId: 'a', version: 0, entry: 'x' }),
+    'version=0 过 boardToWire 必须原样保留（不能被 omitempty 吞掉）')
+  assert(bd.boardFromWire({ schema: 1, title: '坏', nodes: [{ id: 'a', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'a', version: -1, entry: 'x' } }], edges: [] }) === null,
+    'artifact.version < 0 → boardFromWire 返回 null')
+}
+
+// —— P0-4：pin / follow latest 的解析（UI 与 store 共用的唯一判据）——
+function versionCases() {
+  const pinned = { version: 3 }
+  const follow = { version: 0 }
+
+  assert(bd.isFollowLatest(follow) === true, 'version=0 是 follow latest')
+  assert(bd.isFollowLatest(pinned) === false, 'version>0 是 pin')
+  assert(bd.isFollowLatest(undefined) === false && bd.isFollowLatest(null) === false,
+    '没有引用时不是 follow（调用方不该拿到 true）')
+  assert(bd.isFollowLatest({ version: -1 }) === false, '负版本不当作 follow（它是坏数据）')
+
+  assert(bd.resolvedArtifactVersion(pinned, 9) === 3, 'pin 时忽略 latest，永远解析成自己')
+  assert(bd.resolvedArtifactVersion(follow, 9) === 9, 'follow 时解析成 latest')
+  assert(bd.resolvedArtifactVersion(follow, 0) === 0, 'latest 未知 → 0（调用方显示"等待最新版本"）')
+  assert(bd.resolvedArtifactVersion(follow, undefined) === 0, 'latest 缺失 → 0')
+  assert(bd.resolvedArtifactVersion(follow, NaN) === 0, 'latest 是 NaN → 0，不能把 NaN 传给 bridge')
+  assert(bd.resolvedArtifactVersion(follow, 4.9) === 4, 'latest 取整（版本号是整数）')
+  assert(bd.resolvedArtifactVersion(undefined, 9) === 0, '没有引用 → 0')
+
+  // 封面键：必须用 effective version，否则所有 follow 节点共用 `id@0` 一个槽位。
+  assert(bd.coverKeyFor('art_1', 5) === 'art_1@5', '封面键 = id@effective')
+  assert(bd.coverKeyFor('art_1', 0) === '', 'effective 未知（0）时不缓存/不请求封面')
+  assert(bd.coverKeyFor('', 5) === '', '没有 id 时不造键')
+  assert(bd.coverKeyFor('art_1', 5) !== `art_1@${follow.version}`, '跟随最新的节点不许把 0 当真实版本')
+
+  // latest 的来源：产物列表（不花 IPC）
+  const items = [{ id: 'art_1', latest: 7 }, { id: 'art_2', latest: 0 }]
+  assert(bd.latestVersionOf(items, 'art_1') === 7, '从 items 取 latest')
+  assert(bd.latestVersionOf(items, 'art_2') === 0, 'latest=0 视为未知')
+  assert(bd.latestVersionOf(items, 'art_x') === 0, '列表里没有 → 0（未知）')
+  assert(bd.latestVersionOf(undefined, 'art_1') === 0, '列表还没拉 → 0')
 }
 
 function roundTripCases() {
@@ -245,6 +285,7 @@ async function main() {
   fromWhiteboardCases()
   toWhiteboardCases()
   wireCases()
+  versionCases()
   roundTripCases()
   console.log(`\n全部通过（${pass} 项）`)
 }

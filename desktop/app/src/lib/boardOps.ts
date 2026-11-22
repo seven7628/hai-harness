@@ -162,7 +162,8 @@ function sameRect(a: BoardNode, b: BoardNode): boolean {
 /**
  * 新增节点的归一化（fail closed）。
  *
- * 只接受**渲染侧形状**：ArtifactNode 必须自带 frame + 完整 artifact 引用（version>0）；
+ * 只接受**渲染侧形状**：ArtifactNode 必须自带 frame + 完整 artifact 引用（version>=0，
+ * 0 = follow latest、>0 = pin，见 board.ts 的 BoardArtifactRef）；
  * 元素节点必须平铺 x/y/w/h 且 kind/type 一致。多给的字段不原样透传（除了元素自己的
  * 内容字段）—— 一个手滑的 `artifact: {}` 挂在卡片上，写盘时会被 Go 的
  * DisallowUnknownFields 之外的路径放过，读回来就变成"卡片带 artifact 引用"的怪状态。
@@ -174,7 +175,8 @@ function readNewNode(raw: unknown): BoardNode | null {
     if (!isFrame(raw.frame) || !isRecord(raw.artifact)) return null
     const art = raw.artifact
     if (!nonEmpty(art.artifactId) || !nonEmpty(art.entry)) return null
-    if (!finite(art.version) || art.version <= 0) return null
+    // 0 合法（跟随最新）；负版本是坏数据。
+    if (!finite(art.version) || art.version < 0) return null
     const display = isDisplay(art.display) ? art.display : undefined
     const node: ArtifactNode = {
       id: raw.id,
@@ -302,10 +304,12 @@ export function applyBoardOps(board: BoardDoc, ops: readonly unknown[]): BoardOp
           if (Object.keys(ap).some((k) => !allowed.includes(k))) return skip(index, rawOp, 'invalid')
           const art: BoardArtifactRef = { ...node.artifact }
           if (ap.version !== undefined) {
-            if (!finite(ap.version) || ap.version <= 0) return skip(index, rawOp, 'invalid')
+            // 0 = 跟随最新（P0-4），>0 = 钉住。这条分支就是版本菜单的两个动作：
+            // 「切换到此版本」写具体版本，「跟随最新」写 0。
+            if (!finite(ap.version) || ap.version < 0) return skip(index, rawOp, 'invalid')
             // 版本**允许**回退：`update_node` 就是「固定版本」动作的入口（计划 §5.6），
             // 用户主动钉回旧版本是合法编辑；只有 store 的 updateArtifactNodeVersion
-            // （设计改稿后跟进新版本）不许回退。
+            // （设计改稿后跟进新版本）不许回退，且不许把 follow latest 的节点钉住。
             art.version = Math.floor(ap.version)
           }
           if (ap.entry !== undefined) {

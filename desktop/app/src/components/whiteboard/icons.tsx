@@ -208,3 +208,18 @@ export function LockIcon(p: IconProps) {
     </Icon>
   )
 }
+/**
+ * 历史 / 时间线图标（Board 的版本 popover，P0-4）：时钟 + 逆时针回拨箭头。
+ *
+ * 为什么不用「撤销」那个弯箭头：撤销是"改回去一步"，历史是"看整条时间线"，
+ * 两个动作在同一个顶栏里相邻，图标必须一眼能分开。
+ */
+export function HistoryIcon(p: IconProps) {
+  return (
+    <Icon {...p}>
+      <path d="M2.9 8a5.1 5.1 0 1 0 1.6-3.7" />
+      <path d="M2.6 2.9v2.6h2.6" />
+      <path d="M8 5.1V8l2.1 1.3" />
+    </Icon>
+  )
+}

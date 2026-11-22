@@ -273,8 +273,9 @@ func boardAddNode(doc *BoardDoc, op BoardOp) string {
 		if n.Artifact.ArtifactID == "" {
 			return "artifact.artifactId 为空"
 		}
-		if n.Artifact.Version <= 0 {
-			return fmt.Sprintf("artifact.version = %d，必须 > 0（节点要钉住具体版本，否则旧 Board 复现不了）",
+		if n.Artifact.Version < 0 {
+			// 0 = follow latest（合法，见 BoardArtifactRef）；负版本只是坏数据。
+			return fmt.Sprintf("artifact.version = %d，不能为负（0 = 跟随最新，>0 = 固定版本）",
 				n.Artifact.Version)
 		}
 		if n.Artifact.Entry == "" {

@@ -110,6 +110,14 @@ export function selectionRefsForBoard(
   board: BoardDoc,
   selection: readonly string[],
   boardId?: string,
+  /**
+   * follow latest（version=0）的节点要带哪个具体版本进 ref。
+   *
+   * 缺省 = 不解析，这种节点按"没有版本"丢弃（P0-4 之前的行为）。要支持 follow latest
+   * 的选区，调用方传 `(id) => latestVersionOf(artifacts.items, id)` —— 解析不出来仍然
+   * 丢弃：给 Agent 一条 version=0 的 ref 等于让它去改"不知道哪一版"。
+   */
+  resolveVersion?: (artifactId: string) => number,
 ): SelectionRef[] {
   const bid = String(boardId ?? '').trim()
   if (!bid) return []
@@ -120,14 +128,19 @@ export function selectionRefsForBoard(
     const node = byId.get(String(raw ?? ''))
     if (!node) continue
     // ArtifactNode 的引用没有版本 = 无效选区（规格 §5 规则 2）：宁可少一条，不给半条。
-    if (node.kind === 'artifact' && (!node.artifact.artifactId || !(node.artifact.version > 0))) continue
+    // follow latest（0）先尝试解析成具体版本；解析不出来就按"没有版本"丢弃。
+    let version = node.kind === 'artifact' ? node.artifact.version : 0
+    if (node.kind === 'artifact' && version === 0) {
+      version = Math.floor(Number(resolveVersion?.(node.artifact.artifactId) ?? 0) || 0)
+    }
+    if (node.kind === 'artifact' && (!node.artifact.artifactId || !(version > 0))) continue
     const ref: SelectionRef = node.kind === 'artifact'
       ? {
           kind: 'artifact',
           boardId: bid,
           nodeId: node.id,
           artifactId: node.artifact.artifactId,
-          version: node.artifact.version,
+          version,
           entry: node.artifact.entry,
         }
       : { kind: 'board_element', boardId: bid, elementId: node.id }

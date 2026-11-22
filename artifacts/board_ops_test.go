@@ -187,6 +187,36 @@ func TestApplyBoardOpsAddNodeArtifact(t *testing.T) {
 	}
 }
 
+// add_node 带 version=0（跟随最新）必须能落地，且后续 ops 不会把它改成具体版本。
+//
+// 为什么钉"后续 ops 不动引用"：Agent/工具常在一批 ops 里先加节点再 move —— 如果哪一步
+// 顺手把引用重建成 {version:0} 之外的形状（或补一个 latest），"跟随最新"就变成隐式 pin，
+// 用户再也追不上新版本。
+func TestApplyBoardOpsFollowLatestSurvivesOtherOps(t *testing.T) {
+	doc, _ := bdApplyOK(t, bdOpsBase(),
+		BoardOp{Op: "add_node", Node: bdNodeOp(BoardNode{
+			ID: "a1", Kind: "artifact", Frame: BoardFrame{X: 0, Y: 0, W: 480, H: 320},
+			Artifact: &BoardArtifactRef{ArtifactID: "art_0123abcd", Version: 0, Entry: "artifacts/landing/index.html"},
+		})},
+		BoardOp{Op: "move_node", NodeID: "a1", Frame: &BoardFramePatch{X: bdPtr(40)}},
+		BoardOp{Op: "connect", From: "a1", To: "n1", EdgeID: "e2"},
+	)
+	n := bdNodeByID(doc, "a1")
+	if n == nil || n.Artifact == nil {
+		t.Fatalf("节点丢了: %+v", n)
+	}
+	if n.Artifact.Version != 0 {
+		t.Fatalf("version=0 必须保留（跟随最新），实际 %d", n.Artifact.Version)
+	}
+	out, merr := json.Marshal(doc)
+	if merr != nil {
+		t.Fatalf("重编码失败: %v", merr)
+	}
+	if err := ValidateBoardDoc(out); err != nil {
+		t.Fatalf("含 version=0 的文档必须能通过校验: %v", err)
+	}
+}
+
 // camelCase 写法（Phase 3 前端直接发 TS 对象）必须能定位节点，否则 UI 拖拽会静默无效。
 func TestApplyBoardOpsCamelCaseAliases(t *testing.T) {
 	doc, _ := bdApplyOK(t, bdOpsBase(), BoardOp{
@@ -265,10 +295,11 @@ func TestApplyBoardOpsAddNodeRejects(t *testing.T) {
 			want: "必须带 artifact 引用",
 		},
 		{
-			name: "artifact 版本为 0",
+			// 0 是合法的 follow latest（P0-4）；只有负版本是坏数据。
+			name: "artifact 版本为负数",
 			op: BoardOp{Op: "add_node", Node: bdNodeOp(BoardNode{
 				ID: "a1", Kind: "artifact", Frame: okFrame,
-				Artifact: &BoardArtifactRef{ArtifactID: "art_1", Entry: "artifacts/x/index.html"},
+				Artifact: &BoardArtifactRef{ArtifactID: "art_1", Version: -1, Entry: "artifacts/x/index.html"},
 			})},
 			want: "artifact.version",
 		},

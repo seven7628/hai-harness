@@ -14,6 +14,8 @@ package artifacts
 // 表驱动：每个用例只坏掉一处，失败时 wantMsg 说明是"该拒的没拒"还是"拒错了理由"。
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -117,8 +119,9 @@ func TestValidateBoardDoc(t *testing.T) {
 		// —— artifact 引用 ——
 		{name: "artifact 节点没有引用", raw: bdDoc(`{"id":"n1","kind":"artifact","frame":`+bdFrameOK+`}`, ""), wantErr: true, wantMsg: "缺少 artifact 引用"},
 		{name: "artifact.artifactId 为空", raw: bdDoc(`{"id":"n1","kind":"artifact","frame":`+bdFrameOK+`,"artifact":{"artifactId":"","version":1,"entry":"index.html"}}`, ""), wantErr: true, wantMsg: "artifactId 为空"},
-		{name: "artifact.version = 0", raw: bdDoc(`{"id":"n1","kind":"artifact","frame":`+bdFrameOK+`,"artifact":{"artifactId":"art_0123abcd","version":0,"entry":"index.html"}}`, ""), wantErr: true, wantMsg: "必须 > 0"},
-		{name: "artifact.version 是负数", raw: bdDoc(`{"id":"n1","kind":"artifact","frame":`+bdFrameOK+`,"artifact":{"artifactId":"art_0123abcd","version":-2,"entry":"index.html"}}`, ""), wantErr: true, wantMsg: "必须 > 0"},
+		// P0-4：0 = follow latest，是显式语义而不是坏数据；负版本仍然非法。
+		{name: "artifact.version = 0（跟随最新）", raw: bdDoc(`{"id":"n1","kind":"artifact","frame":`+bdFrameOK+`,"artifact":{"artifactId":"art_0123abcd","version":0,"entry":"index.html"}}`, "")},
+		{name: "artifact.version 是负数", raw: bdDoc(`{"id":"n1","kind":"artifact","frame":`+bdFrameOK+`,"artifact":{"artifactId":"art_0123abcd","version":-2,"entry":"index.html"}}`, ""), wantErr: true, wantMsg: "不能为负"},
 		{name: "artifact.entry 为空", raw: bdDoc(`{"id":"n1","kind":"artifact","frame":`+bdFrameOK+`,"artifact":{"artifactId":"art_0123abcd","version":1,"entry":"  "}}`, ""), wantErr: true, wantMsg: "entry 为空"},
 
 		// —— edges ——
@@ -204,6 +207,37 @@ func TestValidateBoardDocDoesNotMutate(t *testing.T) {
 	}
 	if err := ValidateBoardDoc(raw); err != nil {
 		t.Fatalf("同一份字节必须能重复校验（幂等）: %v", err)
+	}
+}
+
+// TestBoardArtifactRefVersionZeroRoundTrip P0-4：0 = follow latest 必须原样往返。
+//
+// 只钉校验不够：save 走原始字节，但 board_apply / 工具侧是 decode → 改 → 重编码。
+// 若重编码把 0 当成"没填"丢掉（omitempty），文档就从"跟随最新"退化成"缺引用"，
+// 前端只能按坏文档处理。所以这里钉住 re-marshal 后**显式**带 version:0。
+func TestBoardArtifactRefVersionZeroRoundTrip(t *testing.T) {
+	raw := []byte(bdDoc(`{"id":"n1","kind":"artifact","frame":`+bdFrameOK+
+		`,"artifact":{"artifactId":"art_1","version":0,"entry":"index.html"}}`, ""))
+	if err := ValidateBoardDoc(raw); err != nil {
+		t.Fatalf("version=0（跟随最新）必须合法: %v", err)
+	}
+	var doc BoardDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+	ref := doc.Nodes[0].Artifact
+	if ref == nil || ref.Version != 0 {
+		t.Fatalf("0 必须被读成 0（不能当成缺省丢掉）: %+v", ref)
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("重编码失败: %v", err)
+	}
+	if !bytes.Contains(out, []byte(`"version":0`)) {
+		t.Fatalf("重编码必须显式带 version:0（omitempty 会把它吞掉）: %s", out)
+	}
+	if err := ValidateBoardDoc(out); err != nil {
+		t.Fatalf("重编码后的文档必须仍然合法: %v", err)
 	}
 }
 

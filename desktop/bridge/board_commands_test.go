@@ -323,6 +323,71 @@ func TestBoardSavePublishesNewVersion(t *testing.T) {
 	}
 }
 
+// version=0（follow latest）必须原样穿过 save → 版本库 → get。
+//
+// 为什么要在命令面钉而不是只钉库：save 的 payload 是前端 TS 对象，get 的回执又要被
+// 前端 boardFromWire 解析。任一侧把 0 当成"没填"（omitempty / 缺省补 latest），节点就会
+// 从"跟随最新"悄悄变成"钉在某一版"，用户再也追不上新版本 —— 这是只有跨这条边界才
+// 看得见的症状。负版本仍然必须被拒（BOARD_INVALID），那是坏数据不是语义。
+func TestBoardVersionZeroRoundTrip(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a, _ := bdFixture(t, m)
+
+	const follow = `{"schema":1,"title":"跟随最新","nodes":[{"id":"n1","kind":"artifact",` +
+		`"frame":{"x":0,"y":0,"w":200,"h":120},` +
+		`"artifact":{"artifactId":"art_0123abcd","version":0,"entry":"index.html"}}],"edges":[]}`
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(follow), &doc); err != nil {
+		t.Fatal(err)
+	}
+	saved := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_save", map[string]any{
+		"workspace": ws, "id": string(a.ID), "base_version": 1, "board": doc,
+	}))
+	if n, _ := saved["version"].(float64); int(n) != 2 {
+		t.Fatalf("保存 0 版本引用应当成功: %v", saved)
+	}
+
+	got := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
+		"workspace": ws, "id": string(a.ID),
+	}))
+	board, _ := got["board"].(map[string]any)
+	nodes, _ := board["nodes"].([]any)
+	if len(nodes) != 1 {
+		t.Fatalf("节点数不对: %v", board)
+	}
+	node, _ := nodes[0].(map[string]any)
+	ref, _ := node["artifact"].(map[string]any)
+	if v, ok := ref["version"].(float64); !ok || v != 0 {
+		t.Fatalf("get 必须原样带回 version=0（跟随最新），实际 %v", ref["version"])
+	}
+
+	// 负版本是坏数据：命令面必须拒（BOARD_INVALID），且不发布新版本。
+	const neg = `{"schema":1,"title":"坏","nodes":[{"id":"n1","kind":"artifact",` +
+		`"frame":{"x":0,"y":0,"w":200,"h":120},` +
+		`"artifact":{"artifactId":"art_0123abcd","version":-1,"entry":"index.html"}}],"edges":[]}`
+	var bad map[string]any
+	if err := json.Unmarshal([]byte(neg), &bad); err != nil {
+		t.Fatal(err)
+	}
+	r := artifactCall(t, m, buf, "artifact_cmd_board_save", map[string]any{
+		"workspace": ws, "id": string(a.ID), "board": bad,
+	})
+	// save 侧的不合法文档统一翻 BAD_REQUEST（"改 JSON 再试"，与 stored doc 的
+	// BOARD_INVALID 不同：那份是版本库里的既成事实）。
+	if artifactCode(r) != "BAD_REQUEST" {
+		t.Fatalf("负版本应 BAD_REQUEST: %v", r)
+	}
+	if msg, _ := r["error"].(string); !strings.Contains(msg, "不能为负") {
+		t.Fatalf("错误串应说明不能为负: %v", r["error"])
+	}
+	latest := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
+		"workspace": ws, "id": string(a.ID),
+	}))
+	if n, _ := latest["version"].(float64); int(n) != 2 {
+		t.Fatalf("收下坏文档就等于发布垃圾版本: %v", latest["version"])
+	}
+}
+
 // base_version 过期 → VERSION_CONFLICT + current_version，且不覆盖磁盘。
 func TestBoardSaveBaseVersionConflict(t *testing.T) {
 	m, buf := artifactTestManager(t)

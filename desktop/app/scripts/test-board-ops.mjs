@@ -98,7 +98,8 @@ test('add_node：合法节点落地，非法（重 id / 0 尺寸 / 缺 artifact 
     { op: 'add_node', node: node('c2', 10, 10) },
     { op: 'add_node', node: node('c1', 20, 20) }, // duplicate
     { op: 'add_node', node: node('c3', 0, 0, 0, 60) }, // w=0 → invalid
-    { op: 'add_node', node: { id: 'a9', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'art_x', version: 0, entry: 'i.html' } } }, // version=0
+    // P0-4：0 = follow latest 是合法引用；只有负版本是坏数据。
+    { op: 'add_node', node: { id: 'a9', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'art_x', version: -1, entry: 'i.html' } } }, // version<0
     { op: 'add_node', node: { id: 'a8', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'art_x', version: 2 } } }, // 缺 entry
     { op: 'add_node', node: { id: 'c4', kind: 'wat', x: 0, y: 0, w: 10, h: 10 } }, // 未知 kind
   ])
@@ -109,6 +110,29 @@ test('add_node：合法节点落地，非法（重 id / 0 尺寸 / 缺 artifact 
   assert(r.skipped[0].reason === 'duplicate', '重 id → duplicate')
   assert(r.skipped[1].reason === 'invalid', '0 尺寸 → invalid')
   eq(r.skipped.map((s) => s.reason), ['duplicate', 'invalid', 'invalid', 'invalid', 'invalid'], '原因序列')
+})
+
+test('add_node / update_node：version=0（跟随最新）合法，且能被切成 pin 再切回 0', () => {
+  const r = boardOps.applyBoardOps(doc([]), [
+    { op: 'add_node', node: artNode('a1', 0, 0, 0) },
+  ])
+  assert(r.applied === 1, 'version=0 的 ArtifactNode 必须能落地（follow latest 是显式语义）')
+  assert(r.board.nodes[0].artifact.version === 0, '落地后仍是 0（不是被补成 latest）')
+
+  const pinned = boardOps.applyBoardOps(r.board, [
+    { op: 'update_node', nodeId: 'a1', patch: { artifact: { version: 4 } } },
+  ])
+  assert(pinned.applied === 1 && pinned.board.nodes[0].artifact.version === 4, '选具体版本 = pin 到该版')
+
+  const follow = boardOps.applyBoardOps(pinned.board, [
+    { op: 'update_node', nodeId: 'a1', patch: { artifact: { version: 0 } } },
+  ])
+  assert(follow.applied === 1 && follow.board.nodes[0].artifact.version === 0, '「跟随最新」写 0 必须生效')
+
+  const bad = boardOps.applyBoardOps(follow.board, [
+    { op: 'update_node', nodeId: 'a1', patch: { artifact: { version: -2 } } },
+  ])
+  assert(bad.applied === 0 && bad.skipped[0].reason === 'invalid', '负版本仍然被拒')
 })
 
 test('add_node：ArtifactNode 引用完整时落地，display 非法就丢掉（不整条拒绝）', () => {
@@ -300,6 +324,20 @@ test('htmlSelectionRef：字段齐全，nid 可选且不带空键', () => {
   assert(sel.selectionKey(plain) === 'b1:html:n1@3:h1', '键退回 selector')
 })
 
+test('selectionRefsForBoard：follow latest 解析成具体版本；解析不出来就丢弃', () => {
+  const board = doc([artNode('a1', 0, 0, 0), artNode('a2', 0, 0, 3)])
+  // 缺省（没有 resolver）：version=0 的节点按"没有版本"丢弃，既有行为不变。
+  const plain = sel.selectionRefsForBoard(board, ['a1', 'a2'], 'b1')
+  assert(plain.length === 1 && plain[0].nodeId === 'a2', '没有 resolver 时只留 pin 住的节点')
+  // 给了 resolver：follow 的节点带上解析后的版本（Agent 需要具体版本才能落 design op）。
+  const resolved = sel.selectionRefsForBoard(board, ['a1', 'a2'], 'b1', () => 7)
+  assert(resolved.length === 2, '解析成功时 follow 节点也进选区')
+  assert(resolved[0].version === 7, 'ref.version 是解析后的具体版本，不是 0')
+  // 解析失败（产物已删）：仍然丢弃 —— 一条 version=0 的 ref 落不了地。
+  const gone = sel.selectionRefsForBoard(board, ['a1'], 'b1', () => 0)
+  assert(gone.length === 0, '解析不出来就丢弃')
+})
+
 // —— ② 真 store：applyOps / updateArtifactNodeVersion ——
 
 const realSetTimeout = global.setTimeout
@@ -430,6 +468,27 @@ test('applyEditOps：Board 先应用、design 后应用，成功后把节点钉�
   eq(designCalls[0].ops, [{ op: 'setText', selector: 'h1', text: 'X' }], '元素级 ops 原样透传')
   assert(st().board.nodes.find((n) => n.id === 'c1').x === 50, 'Board 那一段真的落地了')
   assert(st().board.nodes.find((n) => n.id === 'n1').artifact.version === 4, '节点版本前移到 4')
+})
+
+test('applyEditOps：follow latest 的节点用 latest 当基准（baseVersion=0 不是"缺参数"）', async () => {
+  await reset()
+  // 把 n1 切成 follow latest，并把产物列表的 latest 写进 App store。
+  st().applyOps([{ op: 'update_node', nodeId: 'n1', patch: { artifact: { version: 0 } } }])
+  assert(st().board.nodes.find((n) => n.id === 'n1').artifact.version === 0, '节点已跟随最新')
+  const designCalls = []
+  useAppStore.setState({
+    artifacts: { ...useAppStore.getState().artifacts, items: [{ id: 'art_x', latest: 5 }] },
+    artifactViewMeta: { 'artifact:art_x@v5': { title: 'x', version: 5, entry: 'index.html' } },
+    applyArtifactDesignOps: async (srcPath, ops) => { designCalls.push({ srcPath, ops }); return { ok: true, version: 6, changed: true } },
+  })
+  const r = await applyEditOps(
+    [{ op: 'design', ops: [{ op: 'setText', selector: 'h1', text: 'X' }] }],
+    // 调用方按节点引用填 baseVersion 时只会得到 0（follow latest 没有具体版本）。
+    { boardId: 'art_a', nodeId: 'n1', artifactId: 'art_x', baseVersion: 0 },
+  )
+  assert(r.ok, `follow latest 应该能改稿: ${r.error ?? ''}`)
+  assert(designCalls.length === 1 && designCalls[0].srcPath === 'artifact:art_x@v5', '基准解析成当前 latest 的 srcPath')
+  assert(st().board.nodes.find((n) => n.id === 'n1').artifact.version === 0, '改稿成功后节点仍然跟随最新（不被钉住）')
 })
 
 test('applyEditOps：design 失败时返回已应用的 Board 数 + error（不假装全成功）', async () => {
