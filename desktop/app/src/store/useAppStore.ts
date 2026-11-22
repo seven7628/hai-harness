@@ -90,7 +90,7 @@ import { emitUI } from '../lib/uiBus'
 import { bridge } from '../lib/bridge'
 import { requestWhiteboardOpen, notifyWhiteboardPublished } from '../lib/whiteboardBridge'
 import { requestBoardOpen, notifyBoardPublished } from '../lib/boardBridge'
-import type { ArtifactDesignInfo, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactLintReply, ArtifactSelectionInfo } from '../transport/types'
+import type { ArtifactDesignInfo, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactLintReply, ArtifactSelectionInfo as TransportSelectionInfo } from '../transport/types'
 export { isPendingWebTab, samePreviewTarget, webTabKey }
 
 // —— Design Mode（D0 的 D 流：渲染层 store / UI，设计稿 §5.1 / §6.7 / §17.10）——
@@ -102,7 +102,46 @@ export { isPendingWebTab, samePreviewTarget, webTabKey }
 // `version` / `versionId` / `design` 原样透传；`artifactEvaluate` / `artifactCapture` 落在
 // **主进程的视图池**里，`srcPath` 按字符串精确比对 —— 所以这里只能传
 // lib/artifactTab.ts 的 `artifactSrcPath()` 产出的身份，绝不能自己拼 `artifact:<id>@vN`。
-export type { ArtifactDesignInfo, ArtifactDesignOp, ArtifactSelectionInfo }
+export type { ArtifactDesignInfo, ArtifactDesignOp }
+
+/**
+ * 多选（≥2）里的一个目标：面板批量改样式时逐元素发 op 的定位信息。
+ * 由 inspector.js 的 multiSelectionInfo() 产出（selector + data_src 与服务端定位同一口径）。
+ */
+export interface ArtifactSelectionTarget {
+  selector: string
+  dataSrc: string
+  tag: string
+  text?: string
+  /** 多选里恒为 false：批量改文案不是用户的意思（见 inspector.js）。 */
+  textEditable: boolean
+  editable: boolean
+}
+
+/**
+ * 设计系统的颜色令牌（P1-7 Slice 2）：预览页自己定义、能解析成颜色的 CSS 自定义属性。
+ * 名字带 `--`，value 是解析后的颜色（面板据此画色块；点选写入 `var(--name)`）。
+ */
+export interface ArtifactSelectionToken {
+  name: string
+  value: string
+}
+
+/**
+ * 属性面板的读模型 = transport 的单元素形状 + 本切片的两个**只增**扩展：
+ *   · count / targets：多选批量（count ≥ 2 时 selector/tag/text 为空，styles 只含
+ *     所有选中元素都相同的值 —— 缺省即"混合"，面板显示占位符）；
+ *   · tokens：颜色令牌色板。
+ *
+ * 为什么扩展写在 store 而不是 transport/types.ts：这份类型是**面板的读模型**（谁渲染
+ * 谁定形状），transport 那一份只描述 bridge 侧的单元素契约；扩展字段全部可选，老 bridge
+ * 不返回它们时面板退回单元素行为，不需要版本协商。
+ */
+export interface ArtifactSelectionInfo extends TransportSelectionInfo {
+  count?: number
+  targets?: ArtifactSelectionTarget[]
+  tokens?: ArtifactSelectionToken[]
+}
 
 /**
  * 一个产物标签的设计模式状态（key = srcPath）。

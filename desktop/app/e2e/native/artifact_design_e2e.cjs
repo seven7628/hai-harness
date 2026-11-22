@@ -125,6 +125,74 @@ function hostDom(win) {
   return (expr) => evalIn(win.webContents, expr)
 }
 
+// —— 预览 WebContents 的查找（改稿之后必须重新找，不能复用旧句柄）——
+//
+// 预览是一个 WebContentsView，而**每次改稿都会换一个视图**：新版本 = 新 srcPath =
+// 新视图，旧的那份被销毁。所以版本推进之后 `evalIn(旧 pwc, …)` 会直接抛
+// `Object has been destroyed`（真机上 [5.4] 就是这么崩的）。
+//
+// 判据沿用文件里既有的那条：预览页永远是本地预览服务（127.0.0.1 的 http）。而 URL 本身
+// 就带版本段，形状是
+//   http://127.0.0.1:<port>/<slug>/<id>/<v>/<sig>/<rel>?e=…
+// 于是"找到"与"确认它是新版本"用同一个来源，不需要再问页面。
+function isPreviewUrl(wc) {
+  try {
+    return /^http:\/\/127\.0\.0\.1:/.test(wc.getURL())
+  } catch (e) {
+    return false // 正在销毁：当作不是预览
+  }
+}
+
+function findPreviewWC() {
+  return webContents.getAllWebContents().filter((w) => !w.isDestroyed()).find(isPreviewUrl) || null
+}
+
+const reEscape = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** 预览 URL 里的版本段（`/<id>/<v>/<sig>/…`）；读不到回 0。 */
+function previewVersionOf(wc, artifactId) {
+  const m = new RegExp(`/${reEscape(artifactId)}/(\\d+)/`).exec(wc.getURL())
+  return m ? Number(m[1]) : 0
+}
+
+/**
+ * 版本推进之后重新拿"当前这一份"预览。
+ *
+ * 两道条件缺一不可：
+ *  1. URL 里的版本段 ≥ minVersion —— 过渡期旧视图可能还没拆完，只认新版本；
+ *  2. 页面自己的 inspector 已经重新握手到 design —— 新视图是**新文档**，setDesign 由
+ *     宿主重新下发；早一步调 selectBySelector 会打在还没装 inspector 的页面上（静默
+ *     no-op，后面等面板就是等一个永远不来的状态）。
+ *
+ * 每一轮都重新枚举（不是拿到一次就锁死）：`Object has been destroyed` 的正确处理是
+ * "重新找"，而不是"重试同一个句柄"。
+ */
+async function previewAt(artifactId, minVersion) {
+  const re = new RegExp(`/${reEscape(artifactId)}/(\\d+)/`)
+  return waitFor(async () => {
+    const list = webContents.getAllWebContents().filter((w) => !w.isDestroyed())
+    let best = null
+    for (const w of list) {
+      if (!isPreviewUrl(w)) continue
+      const m = re.exec(w.getURL())
+      if (!m) continue
+      const v = Number(m[1]) || 0
+      if (v < minVersion) continue
+      if (!best || v >= best.v) best = { wc: w, v }
+    }
+    if (!best) return null
+    try {
+      const ready = await evalIn(best.wc, `
+        const i = window.__HAI_INSPECTOR__
+        return !!(i && i.isEnabled?.() === true && i.isDesign?.() === true)
+      `)
+      return ready === true ? best.wc : null
+    } catch (e) {
+      return null // 求值前一刻被销毁：下一轮重新找
+    }
+  }, { label: `预览页就绪（${artifactId} ≥ v${minVersion}，design 已接管）`, timeout: 30000 })
+}
+
 async function run(win) {
   console.log('\n[1/6] 种产物 + 启动真应用')
   // 种子必须在打开产物管理页之前落盘；与窗口创建并行，省几秒。
@@ -201,11 +269,10 @@ async function run(win) {
   await shot(win, '02-design-on')
 
   console.log('\n[5/6] 在预览视图里真鼠标点 <h1>')
-  const pwc = await waitFor(() => {
-    const list = webContents.getAllWebContents().filter((w) => !w.isDestroyed())
-    const hit = list.find((w) => /^http:\/\/127\.0\.0\.1:/.test(w.getURL()))
-    return hit || null
-  }, { label: '预览 WebContentsView', timeout: 30000 })
+  // 初次获取：沿用既有判据（URL 是本地预览服务）。这里**不**等 design 就绪 ——
+  // 紧接着的 inspectorState 断言就是"按钮按下 ≠ 页面真的接管"的那道闸，提前等会把
+  // 它变成恒真。
+  let pwc = await waitFor(findPreviewWC, { label: '预览 WebContentsView', timeout: 30000 })
   console.log(`  · 预览 ${pwc.getURL()}（type=${pwc.getType()}）`)
   // 诊断：预览视图在宿主窗口里的矩形（sendInputEvent 用视图局部坐标；这里同时打印供核对）。
   let embedEntry = null
@@ -455,7 +522,9 @@ async function run(win) {
   console.log(`  · 面板 ${JSON.stringify(panel)}`)
   await shot(win, '03-design-panel')
   check('面板显示当前文案（读模型来自 selectionInfo）', panel.text === 'Hello Design', String(panel.text))
-  check('面板含文案 + 5 条样式字段', panel.fields === 6, String(panel.fields))
+  // P1-7 S1：margin/padding 从"一个字符串"拆成四边输入 —— 文案 1 + 字号 1 + 文字色 1 +
+  // 背景色 1 + margin 4 + padding 4 = 12。字段名逐个在 [5.3] 里钉（数量只是第一道闸）。
+  check('面板含文案 + 字号/文字色/背景色 + 8 个盒模型输入', panel.fields === 12, String(panel.fields))
   check('文案输入框可编辑（h1 是纯文本元素）', panel.textDisabled === false, JSON.stringify(panel))
 
   // 走 React 受控输入：改 value 必须用原生 setter + input 事件，否则 React 的
@@ -553,6 +622,241 @@ async function run(win) {
   }, { label: '撤销落盘（v3 + 源码回到原文案）', timeout: 20000 })
   check('撤销产生了 v3（版本号只增不减）', /v3/.test(afterUndo.ver), afterUndo.ver)
   check('撤销把源码还原成原文案', /<h1 id="hero"[^>]*>Hello Design<\/h1>/.test(afterUndo.disk))
+
+  // ————————————————— P1-7 三个切片（深度编辑）—————————————————
+  // 每个切片都按同一条判据验收：**磁盘源码字节真的变了** + 版本号前移 + 面板状态跟着变。
+  // 光看 UI 不算数（"看起来改好了"是最容易骗过自己的失败模式）。
+
+  console.log('\n[5.3/6] S1 Box model：四边输入 → 一条 padding 简写 → 一个版本')
+  const boxFields = await hostDom(win)(`
+    const el = document.querySelector('.art-design-panel')
+    if (!el) return null
+    const sides = (p) => [...el.querySelectorAll('[data-adp-box="' + p + '"] [data-adp-field]')]
+      .map((x) => x.getAttribute('data-adp-field'))
+    return { margin: sides('margin'), padding: sides('padding'), total: el.querySelectorAll('[data-adp-field]').length }
+  `)
+  console.log(`  · 四边字段 ${JSON.stringify(boxFields)}`)
+  check('padding 拆成上/右/下/左四个带标签输入框',
+    JSON.stringify(boxFields?.padding) === JSON.stringify(['padding-top', 'padding-right', 'padding-bottom', 'padding-left']),
+    JSON.stringify(boxFields?.padding))
+  check('margin 同样拆成四个（顺序 = CSS 简写 T R B L）',
+    JSON.stringify(boxFields?.margin) === JSON.stringify(['margin-top', 'margin-right', 'margin-bottom', 'margin-left']),
+    JSON.stringify(boxFields?.margin))
+
+  const padTyped = await hostDom(win)(`
+    const el = document.querySelector('.art-design-panel [data-adp-field="padding-top"]')
+    if (!el) return null
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+    setter.call(el, '12px')
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    return el.value
+  `)
+  check('padding-top 可写（受控输入）', padTyped === '12px', String(padTyped))
+  await sleep(200)
+  const shorthand = await hostDom(win)(`
+    return document.querySelector('.art-design-panel [data-adp-box="padding"] .adp-box-shorthand')?.textContent?.trim() || ''
+  `)
+  // 四边 (12px,0px,0px,0px) → 最简简写 "12px 0px 0px"：面板要能回答"这一条到底会写成什么"。
+  check('简写预览随四边实时更新（12px 0px 0px）', shorthand === '12px 0px 0px', shorthand)
+  await hostDom(win)(`
+    const el = document.querySelector('.art-design-panel [data-adp-field="padding-top"]')
+    if (!el) return false
+    el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
+    el.blur()
+    return true
+  `)
+  const afterBox = await waitFor(async () => {
+    const ver = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
+    if (!/v4/.test(ver)) return null
+    const disk = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
+    if (!/padding:\s*12px 0px 0px/.test(disk)) return null
+    return { ver, disk }
+  }, { label: '四边改稿落盘（v4 + padding 简写）', timeout: 20000 })
+  check('四边输入落成一条 padding 简写（服务端白名单只认简写）',
+    /padding:\s*12px 0px 0px/.test(afterBox.disk) && !/padding-top/.test(afterBox.disk), afterBox.ver)
+  check('Box model 改稿产生了 v4', /v4/.test(afterBox.ver), afterBox.ver)
+
+  // 改稿 = 新版本 = **新视图**：上面那个 pwc 已经随旧视图销毁，后面所有页面侧操作
+  // （注入令牌、selectBySelector、Shift+点击）都必须用重新找到的句柄。
+  pwc = await previewAt(seeded.id, 4)
+  const pv4 = previewVersionOf(pwc, seeded.id)
+  console.log(`  · 重载后的预览 ${pwc.getURL()}（版本段 v${pv4}）`)
+  check('改稿后预览换成了 v4 的新视图（不再复用已销毁的 WebContents）', pv4 === 4, `v${pv4}`)
+
+  console.log('\n[5.4/6] S2 Design token 色板：页面定义的 --color-* → var(--token)')
+  // 先跑 inspector 自带的自检：它在**本机这个 Chromium** 里插一段 :root 令牌 → 立刻读回
+  // → 删掉。枚举层一旦坏掉（真机踩过：现代 Chrome 的 CSSStyleRule 也有 cssRules，
+  // "有 cssRules 就只递归"会跳过 r.style，于是永远返回 []），表现只是"色板空了"，
+  // 很难一眼定位。这条断言把失败点钉在枚举层，而不是后面的面板。
+  const selfTest = await evalIn(pwc, `return window.__HAI_INSPECTOR__.selfTest?.() || null`)
+  console.log(`  · designTokens 自检 ${JSON.stringify(selfTest)}`)
+  check('designTokens 自检通过（普通 CSSStyleRule 的声明能读到，同一 task 即可）',
+    !!selfTest && selfTest.ok === true && selfTest.sameTask === true, JSON.stringify(selfTest))
+
+  // 令牌来自**这份文档自己**定义的 CSS 自定义属性（不新增后端；var() 能不能用只有页面知道）。
+  // 种子里没有 :root 令牌，所以这里先注入一段 —— 等价于"产物自己的样式表里写了令牌"。
+  // 插入与读取放在同一个 task 里是**验证过的**行为（Chrome 探针：appendChild 之后立刻
+  // getComputedStyle 就能拿到值，designTokens() 同 task 返回令牌），不需要等一帧；
+  // 万一将来某个引擎把样式表解析推迟，上面的自检会如实 ok=false。
+  const tokenNames = await evalIn(pwc, `
+    if (!document.getElementById('__e2e_tokens')) {
+      const st = document.createElement('style')
+      st.id = '__e2e_tokens'
+      st.textContent = ':root{--color-brand:#ff0066;--color-surface:#101215;--radius-md:8px}'
+      document.head.appendChild(st)
+    }
+    return (window.__HAI_INSPECTOR__.designTokens?.() || []).map((t) => t.name)
+  `)
+  console.log(`  · 令牌 ${JSON.stringify(tokenNames)}`)
+  check('令牌读模型只收颜色（--color-* 进来，--radius-md 被排除）',
+    Array.isArray(tokenNames) && tokenNames.includes('--color-brand') && tokenNames.includes('--color-surface')
+      && !tokenNames.includes('--radius-md'), JSON.stringify(tokenNames))
+
+  // 面板的读模型只在"选区/版本变了"时重取（chipsSig / viewVersion），注入样式不会触发。
+  // 走一次 p → h1 的选区切换，等于用户重新点了一下元素 —— 比直接调 store 更接近真实路径。
+  // 三条时序约束（真机上踩过的，别简化）：
+  //   ① 两次切换之间要隔开：选区 sink 有 1s 尾沿合并，连着发会被并成一条（只剩 h1），
+  //      chip 签名不变 → 面板不重取；
+  //   ② 切换必须**可重试**：改稿重载后的 rebase 是 silent 的，若它落在我这次切换之后，
+  //      会把我刚点亮的 p 覆盖回 h1 —— 效果与 ① 一样（面板永不重取）；
+  //   ③ 所以判据不是"我切过一次"，而是"面板真的把色板画出来了"；没画出来就再切一次。
+  let switchedAt = 0
+  const switchSelection = async () => {
+    await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectBySelector?.('p') || false`)
+    await sleep(1200)
+    await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectBySelector?.('h1') || false`)
+  }
+  const palette = await waitFor(async () => {
+    const r = await hostDom(win)(`
+      const el = document.querySelector('.art-design-panel')
+      if (!el) return null
+      const names = [...el.querySelectorAll('[data-adp-token]')].map((x) => x.getAttribute('data-adp-token'))
+      const brand = el.querySelector('[data-adp-token="--color-brand"]')
+      return {
+        names,
+        tag: el.querySelector('.adp-tag')?.textContent || '',
+        brandBg: brand ? getComputedStyle(brand).backgroundColor : '',
+      }
+    `)
+    if (r && r.tag.startsWith('h1') && r.names.includes('--color-brand')) return r
+    if (Date.now() - switchedAt > 1600) {
+      switchedAt = Date.now()
+      await switchSelection()
+    }
+    return null
+  }, { label: '颜色字段旁的 token 色板（--color-brand）', timeout: 30000 })
+  check('文字色字段旁出现 token 色板', palette.names.includes('--color-brand') && palette.names.includes('--color-surface'),
+    JSON.stringify(palette.names))
+  // 色块画的是**解析后的颜色**（#ff0066），不是把 var() 当透明。
+  check('令牌色块显示解析后的颜色（rgb(255, 0, 102)）', /255,\s*0,\s*102/.test(palette.brandBg), palette.brandBg)
+  await shot(win, '04-design-tokens')
+
+  const picked = await hostDom(win)(`
+    const el = document.querySelector('.art-design-panel [data-adp-token="--color-brand"]')
+    if (!el) return null
+    el.click()
+    return true
+  `)
+  check('点选令牌色块', picked === true)
+  const afterToken = await waitFor(async () => {
+    const ver = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
+    if (!/v5/.test(ver)) return null
+    const disk = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
+    if (!/color:\s*var\(--color-brand\)/.test(disk)) return null
+    return { ver, disk }
+  }, { label: '令牌写稿落盘（v5 + var(--color-brand)）', timeout: 20000 })
+  // 写 var(--token) 而不是 hex：lint 的 L6 只认前者，写死颜色会被判 L1。
+  check('令牌点选写入 var(--color-brand)（不是 hex）',
+    /color:\s*var\(--color-brand\)/.test(afterToken.disk) && !/color:\s*#ff0066/.test(afterToken.disk), afterToken.ver)
+  check('令牌改稿产生了 v5', /v5/.test(afterToken.ver), afterToken.ver)
+
+  // 同上：v5 又是一次改稿 → 再换一次视图。[5.5] 的坐标读取与 sendInputEvent 都要落在
+  // 新句柄上（旧句柄上取坐标会直接抛 Object has been destroyed）。
+  pwc = await previewAt(seeded.id, 5)
+  const pv5 = previewVersionOf(pwc, seeded.id)
+  console.log(`  · 重载后的预览 ${pwc.getURL()}（版本段 v${pv5}）`)
+  check('令牌改稿后预览换成了 v5 的新视图', pv5 === 5, `v${pv5}`)
+
+  console.log('\n[5.5/6] S3 多选批量：Shift+点击两个元素 → 批量改文字色 → 一次提交')
+  // 真 Shift+点击（不是 selectBySelectors 直调）：面板的多选读模型必须由**用户手势**
+  // 产生的那条 selection 上报驱动，否则测的是"函数能跑"而不是"Shift 能用"。
+  const pRect = await evalIn(pwc, `
+    const el = document.querySelector('main > p')
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    return { x: Math.round(r.x + Math.min(40, r.width / 2)), y: Math.round(r.y + r.height / 2) }
+  `)
+  check('找到 <p> 的屏幕坐标（Shift+点击的落点）', !!pRect && pRect.x > 0 && pRect.y > 0, JSON.stringify(pRect))
+  // 起点不稳：改稿重载后的 rebase 是 silent 的（不产生新的 selection 上报），完成时机不比
+  // design 握手早；它若落在我这次点击之后，会把选区打回 [h1]（多选就没了）。所以
+  //   · 选区空了先点亮 h1（silent：不碰 chip，紧接着的 Shift+点击自己会上报）；
+  //   · 判据是"面板真的切成了 2 个元素"，没切成就在隔一会儿之后重按一次 —— Shift+点击
+  //     对已选中的元素是幂等的（只追加，不切换），重按不会把选区点没。
+  let clickedAt = 0
+  const shiftClickP = async () => {
+    const cur = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectedCount?.() ?? 0`)
+    if (cur === 0) {
+      await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectBySelector?.('h1', true) || false`)
+    }
+    if (!pRect) return
+    pwc.sendInputEvent({ type: 'mouseDown', x: pRect.x, y: pRect.y, button: 'left', clickCount: 1, modifiers: ['shift'] })
+    pwc.sendInputEvent({ type: 'mouseUp', x: pRect.x, y: pRect.y, button: 'left', clickCount: 1, modifiers: ['shift'] })
+  }
+  const multiPanel = await waitFor(async () => {
+    const count = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectedCount?.() ?? 0`)
+    const r = await hostDom(win)(`
+      const el = document.querySelector('.art-design-panel')
+      if (!el) return null
+      return {
+        multi: el.getAttribute('data-adp-multi'),
+        badge: el.querySelector('.adp-multi-tag')?.textContent?.trim() || '',
+        fields: [...el.querySelectorAll('[data-adp-field]')].map((x) => x.getAttribute('data-adp-field')),
+        textarea: !!el.querySelector('textarea'),
+      }
+    `)
+    if (count === 2 && r && r.multi === '2') return { count, ...r }
+    if (Date.now() - clickedAt > 1500) {
+      clickedAt = Date.now()
+      await shiftClickP()
+    }
+    return null
+  }, { label: 'Shift+点击后面板切成多选批量（已选 2 个元素）', timeout: 25000 })
+  console.log(`  · 多选面板 ${JSON.stringify(multiPanel)}`)
+  check('面板显示「已选 2 个元素」', /2/.test(multiPanel.badge), multiPanel.badge)
+  check('批量模式只留可批量字段（字号/文字色/背景色），没有文案框',
+    JSON.stringify(multiPanel.fields) === JSON.stringify(['font-size', 'color', 'background-color']) && multiPanel.textarea === false,
+    JSON.stringify(multiPanel.fields))
+  await shot(win, '05-design-multi')
+
+  await hostDom(win)(`
+    const el = document.querySelector('.art-design-panel [data-adp-field="color"]')
+    if (!el) return false
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+    setter.call(el, '#00ff00')
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    return true
+  `)
+  await sleep(200)
+  await hostDom(win)(`
+    const el = document.querySelector('.art-design-panel [data-adp-field="color"]')
+    if (!el) return false
+    el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
+    el.blur()
+    return true
+  `)
+  const afterBatch = await waitFor(async () => {
+    const ver = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
+    if (!/v6/.test(ver)) return null
+    const disk = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
+    const hits = (disk.match(/color:\s*#00ff00/g) || []).length
+    return hits === 2 ? { ver, disk, hits } : null
+  }, { label: '批量改色落盘（v6 + h1 与 p 都写了 color）', timeout: 20000 })
+  // 一次提交 = 多个 DesignOp = **一个**版本（不是"改了两个元素就两个版本"）。
+  check('批量改色在源码里落到两个元素（h1 + p）', afterBatch.hits === 2, String(afterBatch.hits))
+  check('批量改稿只产生一个版本（v6）', /v6/.test(afterBatch.ver), afterBatch.ver)
+  check('批量没有把文案改掉（两个元素的文案各自保留）',
+    /<h1 id="hero"[^>]*>Hello Design<\/h1>/.test(afterBatch.disk) && /Click the heading in Design mode/.test(afterBatch.disk))
+
 
   console.log('\n[6/6] 发送正文里的 <selection data_src>（Go 侧唯一注入点）')
   const go = spawnSync('go', [

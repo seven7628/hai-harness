@@ -9503,10 +9503,10 @@ body.is-electron .cron-head {
   font-weight: 500;
 }
 .mesh-peer-state.ok { color: var(--success); }
-.mesh-peer-state.err { color: var(--danger, #e5534b); }
+.mesh-peer-state.err { color: var(--danger); }
 .mesh-ping-result { margin-top: 6px; font-size: 12px; }
 .mesh-ping-result.ok { color: var(--success); }
-.mesh-ping-result.err { color: var(--danger, #e5534b); }
+.mesh-ping-result.err { color: var(--danger); }
 }
 /* —— 全局 Toast（保存成功/失败轻提示）—— */
 .toast-view {
@@ -16747,6 +16747,154 @@ body.is-electron .page-head {
 .art-design-panel .adp-pair .adp-input {
   padding: 0 6px;
   font-size: 10px;
+}
+
+/* —— P1-7 S1：Box model（四边输入）——
+   四边是**输入模型**，落盘仍是简写（服务端白名单只有 margin/padding 两条简写）。
+   2×2 网格而不是一行四列：面板最窄时（右侧栏拖到底）四列会把每个输入压到 3 个字宽。 */
+.art-design-panel .adp-box { gap: 5px; }
+.art-design-panel .adp-box-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.art-design-panel .adp-box-shorthand {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.art-design-panel .adp-box-shorthand.invalid { color: var(--danger); }
+.art-design-panel .adp-box-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+}
+.art-design-panel .adp-box-cell {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.art-design-panel .adp-box-cell .adp-input {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  height: 24px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+/* 侧名用自然宽度（zh 一~两字、en "Bottom" 六字符），别固定 22px —— 英文会被截断 */
+.art-design-panel .adp-box-side {
+  flex: 0 0 auto;
+  color: var(--text-3);
+  font-size: 9.5px;
+  text-align: right;
+  white-space: nowrap;
+}
+.art-design-panel .adp-input.invalid {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 18%, transparent);
+}
+
+/* —— P1-7 S2：token 色板 ——
+   点一下写 var(--token)（lint 的 L6 只认这个写法；写死 hex 会被判 L1）。
+   透明令牌保留棋盘格（与 .adp-swatch.transparent 同一套底纹，不另画一套）。 */
+.art-design-panel .adp-tokens {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-top: 1px;
+}
+.art-design-panel .adp-token {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+  border-radius: 5px;
+  cursor: pointer;
+  transition: transform 0.1s ease, box-shadow 0.1s ease;
+}
+.art-design-panel .adp-token:hover:not(:disabled) { transform: translateY(-1px); }
+.art-design-panel .adp-token:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--accent-weak);
+}
+.art-design-panel .adp-token.on {
+  box-shadow: 0 0 0 2px var(--accent), 0 0 0 3px var(--paper-2);
+}
+.art-design-panel .adp-token:disabled { opacity: 0.4; cursor: default; }
+.art-design-panel .adp-token.transparent {
+  background-image:
+    linear-gradient(45deg, var(--paper-3) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--paper-3) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--paper-3) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--paper-3) 75%);
+  background-size: 6px 6px;
+  background-position: 0 0, 0 3px, 3px -3px, -3px 0;
+}
+/* 有值但解析不出来（非法颜色 / 未定义的令牌）：虚线框，不谎报成透明 */
+.art-design-panel .adp-swatch.unknown {
+  border-style: dashed;
+  background-image: none;
+}
+
+/* —— P1-7 S3：多选批量 ——
+   「已选 N 个元素」替代单个 tag；body 只有能批量的三个字段 + 目标清单。 */
+.art-design-panel .adp-multi-tag {
+  flex: 0 0 auto;
+  height: 18px;
+  padding: 0 7px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  white-space: nowrap;
+}
+.art-design-panel .adp-card-batch { flex: 1.2 1 320px; }
+.art-design-panel .adp-batch-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.art-design-panel .adp-batch-grid .adp-field:first-child { grid-column: 1 / -1; }
+.art-design-panel .adp-card-targets { flex: 0.8 1 220px; }
+.art-design-panel .adp-multi-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.art-design-panel .adp-multi-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--paper-3) 70%, transparent);
+  color: var(--text-2);
+  font-size: 10px;
+}
+.art-design-panel .adp-multi-chip.missing {
+  border-style: dashed;
+  color: var(--text-3);
+}
+.art-design-panel .adp-multi-chip-sel {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .art-design-panel .adp-foot {
   display: flex;

@@ -737,6 +737,208 @@
   var INFO_KEYS = ['font-size', 'color', 'background-color', 'margin', 'padding'];
   var INFO_TEXT_MAX = 4000;
 
+  // ——————————————— 设计令牌（P1-7 Slice 2：颜色字段旁的 token 色板） ———————————————
+  //
+  // 只读，不改页面。**为什么不读 design-system.json**：宿主只把摘要（token 计数）带到
+  // 渲染层，名字与值都拿不到；而 `var(--x)` 到底能不能用，唯一可靠的判据是**这份文档
+  // 自己解析出来的值** —— 读 CSS 自定义属性既不需要新后端，也不会给用户一个点了没反应
+  // 的令牌（页面没定义这个名字 = 它本来就不该出现在色板里）。
+  //
+  // 只收颜色：值是 `CSS.supports('color', v)` 认得的单标量。间距/圆角/阴影也在 tokens
+  // 里，但颜色字段旁的色板只该放颜色 —— 混进去的点一下就写出一个非颜色的值。
+  var TOKEN_MAX = 24;
+  var TOKEN_VALUE_MAX = 120;
+
+  // 令牌名的"像不像颜色"排序：--color-* 最前，其次是常见语义名，其余按字母序。
+  // 排序而不是过滤：用户的设计系统可能用 --brand-1 这种命名，色板里仍然要有它。
+  function tokenRank(name) {
+    var n = String(name || '').toLowerCase();
+    if (n.indexOf('--color-') === 0 || n.indexOf('--colour-') === 0) {
+      return 0;
+    }
+    if (/^--(bg|fg|text|ink|accent|border|surface|muted|primary|secondary|link|danger|warn|success|info)/.test(n)) {
+      return 1;
+    }
+    return 2;
+  }
+
+  function looksLikeColor(v) {
+    var s = String(v == null ? '' : v).trim();
+    if (!s || s.indexOf('var(') === 0) {
+      return false; // 别名 token（--fg: var(--brand)）：值本身不是颜色，留给计算值去解析
+    }
+    try {
+      if (window.CSS && typeof window.CSS.supports === 'function') {
+        return window.CSS.supports('color', s);
+      }
+    } catch (e) {
+      /* 老浏览器：退化成前缀判据 */
+    }
+    return /^(#[0-9a-f]{3,8}|rgba?\(|hsla?\(|[a-z]+$)/i.test(s);
+  }
+
+  function designTokens() {
+    var out = [];
+    var seen = {};
+    function consider(name, declared) {
+      if (!name || name.indexOf('--') !== 0 || seen[name]) {
+        return;
+      }
+      // declared 只用来"确认这个名字真的有声明"（并挡掉超长值）；**值本身一律取根上的
+      // 计算值** —— 声明里的 var()/别名拿到别处就失效了。
+      var raw = String(declared == null ? '' : declared).replace(/\s+/g, ' ').trim();
+      if (!raw || raw.length > TOKEN_VALUE_MAX) {
+        return;
+      }
+      // **只收"在根上就能求值"的令牌**：面板点一下写的是 `var(--x)`，而 var() 只在
+      // 元素能继承到这个名字时才生效。只在 `.card { --x: … }` 里定义的令牌，写到别的
+      // 元素上等于写了一条无效声明 —— 那正是"点了没反应"的来源，所以不进色板。
+      // 求值顺带解决了别名：`:root { --fg: var(--brand) }` 只有在根上解析后才是颜色。
+      var value = '';
+      var roots = [document.documentElement, document.body];
+      for (var r = 0; r < roots.length && !value; r++) {
+        var cv = '';
+        try {
+          cv = String(window.getComputedStyle(roots[r]).getPropertyValue(name) || '')
+            .replace(/\s+/g, ' ').trim();
+        } catch (e) {
+          cv = '';
+        }
+        if (looksLikeColor(cv)) {
+          value = cv;
+        }
+      }
+      if (!value) {
+        return;
+      }
+      seen[name] = true;
+      out.push({ name: name, value: value });
+    }
+    // 读一个声明块里的自定义属性。**不依赖 style.length / 索引访问**：
+    //   · 现代引擎（Chromium）确实把自定义属性计入 length，但那是实现细节 ——
+    //     "只有自定义属性"的声明块在别处给过 length=0，靠它就会整块漏掉；
+    //   · 所以两个来源取并集：① 索引枚举（顺序稳定）；② cssText 解析（兜底）。
+    // 重复的名字由 consider() 里的 seen 去重，这里不必去重。
+    function collectDecl(decl) {
+      if (!decl) {
+        return;
+      }
+      var names = [];
+      var i;
+      var len = typeof decl.length === 'number' ? decl.length : 0;
+      for (i = 0; i < len; i++) {
+        names.push(decl[i]);
+      }
+      var text = String(decl.cssText || '');
+      if (text) {
+        var parts = text.split(';');
+        for (i = 0; i < parts.length; i++) {
+          var k = parts[i].indexOf(':');
+          if (k > 0) {
+            names.push(parts[i].slice(0, k).trim());
+          }
+        }
+      }
+      for (i = 0; i < names.length; i++) {
+        var nm = names[i];
+        if (nm && nm.indexOf('--') === 0) {
+          consider(nm, decl.getPropertyValue(nm));
+        }
+      }
+    }
+    function walk(rules) {
+      if (!rules || !rules.length) {
+        return;
+      }
+      for (var i = 0; i < rules.length; i++) {
+        var r = rules[i];
+        // ① **先读这条规则自己的声明**。现代 Chrome 的 CSSStyleRule 也有 `cssRules`
+        //    （CSS Nesting；普通样式规则上是**空** CSSRuleList，但对象 truthy），
+        //    所以"有 cssRules 就只递归"会把每条普通样式规则都跳过去 ——
+        //    `:root{--color-*}` 于是永远读不到（真机 [5.4] 的 [] 就是它；Chrome 探针
+        //    实测：CSSStyleRule.cssRules 存在且 length=0）。
+        collectDecl(r.style);
+        // ② 再钻进分组规则（@media / @supports / @layer / @container）与嵌套规则
+        //    （`& > x`）。两者的判据都是"**非空**的 cssRules"。
+        if (r.cssRules && r.cssRules.length) {
+          walk(r.cssRules);
+        }
+      }
+    }
+    var sheets = document.styleSheets || [];
+    for (var s = 0; s < sheets.length; s++) {
+      var rules = null;
+      try {
+        rules = sheets[s].cssRules; // 跨域样式表会抛：跳过，不当作"没有令牌"
+      } catch (e) {
+        rules = null;
+      }
+      walk(rules);
+    }
+    // 根节点的**内联**自定义属性（`<html style="--brand:#f60">` 这种写法不在样式表里）
+    var roots = [document.documentElement, document.body];
+    for (var n = 0; n < roots.length; n++) {
+      var node = roots[n];
+      var inline = node && node.style;
+      if (!inline || !inline.length) {
+        continue;
+      }
+      for (var k = 0; k < inline.length; k++) {
+        var iname = inline[k];
+        if (iname.indexOf('--') === 0) {
+          consider(iname, inline.getPropertyValue(iname));
+        }
+      }
+    }
+    out.sort(function (a, b) {
+      var ra = tokenRank(a.name);
+      var rb = tokenRank(b.name);
+      if (ra !== rb) {
+        return ra - rb;
+      }
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    });
+    return out.slice(0, TOKEN_MAX);
+  }
+
+  // designTokens 的自检（测试/调试用；幂等、不留痕）。
+  //
+  // 为什么要它：token 扫描压在两件**引擎细节**上（CSSStyleRule 有没有 cssRules、
+  // 自定义属性是否被枚举），错了以后的表现只是"色板空了"—— 很难一眼看出是枚举层
+  // 的问题（P1-7 真机就踩过一次：CSSStyleRule.cssRules 存在且为空，walk 直接跳过
+  // r.style，返回 []）。这里在**当前这个引擎**里插一段 :root 令牌 → 立刻读回 → 删掉，
+  // 所以它证明的是"这台机器上真的能读到"，而不是"代码看起来对"。
+  //
+  // sameTask=true 是刻意标出来的：插入与读取在同一个 task 里（不靠等一帧）。
+  // 若某个引擎把样式表解析推迟到下一帧，这里会如实 ok=false —— 那就是要改成
+  // "等一帧再读"的信号，而不是去改判据。
+  function designTokensSelfTest() {
+    var name = '--hai-selftest-token';
+    var st = document.createElement('style');
+    st.id = 'hai-selftest-tokens';
+    st.textContent = ':root{' + name + ':#0a0b0c}';
+    var out = { ok: false, found: null, count: 0, sameTask: true };
+    try {
+      (document.head || document.documentElement).appendChild(st);
+      var list = designTokens();
+      out.count = list.length;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].name === name) {
+          out.found = list[i];
+          break;
+        }
+      }
+      out.ok = !!out.found && String(out.found.value).toLowerCase().indexOf('#0a0b0c') >= 0;
+    } catch (e) {
+      out.error = String(e && e.message ? e.message : e);
+    } finally {
+      if (st.parentNode) {
+        st.parentNode.removeChild(st);
+      }
+    }
+    return out;
+  }
+
   function patchFor(el, kind, prop) {
     for (var i = 0; i < state.patches.length; i++) {
       var p = state.patches[i];
@@ -916,9 +1118,85 @@
     }
   }
 
-  // selectionInfo 属性面板的读模型（只读，单元素）。null = 当前不是"一个元素"的选区。
+  // multiSelectionInfo 多选（≥2）的读模型（P1-7 Slice 3：批量改色/字号）。
+  //
+  // 形状与单元素**同族**（面板只认一份读模型，不造第二条通路）：
+  //   · selector/tag/text 置空 —— 多选没有"这一个元素"，拿第一个冒充会写错元素；
+  //   · styles 只留**所有选中元素都相同**的值（其余字段缺省 = 混合，面板显示占位符）；
+  //   · targets 是逐元素定位（selector + data_src），批量 op 一条对一条。
+  // 服务端一次 `design_apply` 收整批 op（design_patch.go 按元素分组再 splice），
+  // 所以"一次提交 = 一个版本"是既有语义，不需要新命令。
+  function multiSelectionInfo() {
+    return withPristine(function () {
+      var els = state.selected;
+      var targets = [];
+      var common = null;
+      var allEditable = true;
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        var snap = styleSnapshot(el);
+        var mine = {};
+        for (var k = 0; k < INFO_KEYS.length; k++) {
+          if (snap[INFO_KEYS[k]]) {
+            mine[INFO_KEYS[k]] = snap[INFO_KEYS[k]];
+          }
+        }
+        if (common === null) {
+          common = mine;
+        } else {
+          for (var key in common) {
+            if (Object.prototype.hasOwnProperty.call(common, key) && common[key] !== mine[key]) {
+              delete common[key];
+            }
+          }
+        }
+        var src = el.getAttribute ? el.getAttribute('data-src') || '' : '';
+        if (!src) {
+          allEditable = false;
+        }
+        var txt = String(el.textContent == null ? '' : el.textContent);
+        targets.push({
+          selector: cssPath(el),
+          dataSrc: src,
+          tag: (el.tagName || '').toLowerCase(),
+          text: txt.length > 120 ? txt.slice(0, 120) : txt,
+          // 批量改文案**不做**：每个元素的文案不一样，"改成一个值"不是用户的意思。
+          // 保留这个字段是为了让面板用同一份判据禁用（见组件里的 multi 分支）。
+          textEditable: false,
+          editable: !!src
+        });
+      }
+      return {
+        selector: '',
+        dataSrc: '',
+        tag: '',
+        text: '',
+        textEditable: false,
+        styles: common || {},
+        inline: '',
+        editable: allEditable,
+        patched: state.patches.length,
+        artifactId: cfg.artifactId || '',
+        version: cfg.version || 0,
+        count: targets.length,
+        targets: targets,
+        tokens: designTokens()
+      };
+    });
+  }
+
+  // selectionInfo 属性面板的读模型（只读）。null = 当前不是"可编辑的选区"。
+  // 单元素返回逐字段读模型；多选返回 multiSelectionInfo()（count ≥ 2）。
   function selectionInfo() {
-    if (!state.design || state.selected.length !== 1 || state.selectedKind !== 'element') {
+    if (!state.design) {
+      return null;
+    }
+    if (state.selected.length > 1 && state.selectedKind === 'elements') {
+      return multiSelectionInfo();
+    }
+    // 单选：kind 为 'elements' 也可能只剩 1 个（Shift 从空选区开始点一次）—— 那在语义上
+    // 就是单选，面板不该消失。'text' 选区不显示属性面板（用户改的是文字片段，不是元素）。
+    if (state.selected.length !== 1 || (state.selectedKind !== 'element' && state.selectedKind !== 'elements')) {
       return null;
     }
     var el = state.selected[0];
@@ -947,7 +1225,17 @@
         editable: !!(el.getAttribute && el.getAttribute('data-src')),
         patched: state.patches.length,
         artifactId: cfg.artifactId || '',
-        version: cfg.version || 0
+        version: cfg.version || 0,
+        // count=1 + targets：与多选共用同一份读模型（面板只判 count，不分叉）。
+        count: 1,
+        targets: [{
+          selector: cssPath(el),
+          dataSrc: el.getAttribute ? el.getAttribute('data-src') || '' : '',
+          tag: (el.tagName || '').toLowerCase(),
+          textEditable: !(el.children && el.children.length),
+          editable: !!(el.getAttribute && el.getAttribute('data-src'))
+        }],
+        tokens: designTokens()
       };
     });
   }
@@ -2205,11 +2493,16 @@
     selectBySelector: selectBySelector,
     selectBySelectors: selectBySelectors,
     // D2-A 属性面板的三个入口（只读 / 乐观改动 / 撤销）：
-    //   selectionInfo  → {selector, dataSrc, tag, text, styles, …} 或 null
+    //   selectionInfo  → {selector, dataSrc, tag, text, styles, tokens, …} 或 null
+    //                    （多选时 count≥2 + targets[]，selector/tag/text 为空）
     //   applyPreviewOps → 可撤销的 DOM 改动（**不进**引用 payload）
     //   revertPreviewOps → 桥失败时还原
     // clearPreviewPatches 供宿主在退出/重载前主动清理（幂等）。
     selectionInfo: selectionInfo,
+    // 设计系统的颜色令牌（只读）：面板的 token 色板与调试/测试共用同一个出口。
+    designTokens: designTokens,
+    // token 扫描的自检（测试用）：在当前引擎里插一段 :root 令牌 → 立刻读回 → 删除。
+    selfTest: designTokensSelfTest,
     applyPreviewOps: applyPreviewOps,
     revertPreviewOps: revertPreviewOps,
     clearPreviewPatches: clearPreviewPatches,

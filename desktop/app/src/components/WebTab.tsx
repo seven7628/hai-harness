@@ -318,6 +318,9 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   const designOn = !!design && (design.wanted || design.enabled)
   const toggleDesign = useAppStore((s) => s.toggleArtifactDesign)
   const designInfo = useAppStore((s) => (tab.srcPath ? s.artifactSelectionInfo[tab.srcPath] : undefined))
+  // dock 上的选区提示只读这一份读模型：count ≥ 2 就是多选（页面此时不给单个 selector，
+  // 多个元素共用一个选择器字符串没有意义）。单选仍显示 selector 或原占位。
+  const dockCount = designInfo?.count ?? 1
   // 版本号只认视图条目（打开预览时由 bridge 写入）：标签 srcPath 上的 `@vN` 是**钉住**
   // 的版本，跟随时它会落后于 latest，dock 要显示"我现在看的这一版"。
   const viewMeta = useAppStore((s) => (tab.srcPath ? s.artifactViewMeta[tab.srcPath] : undefined))
@@ -501,7 +504,12 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
                   v{versionLabel}
                 </span>
                 <span className="design-dock-hint">
-                  {designInfo?.selector || t('artifacts.design.pick')}
+                  {/* 多选时 selector 为空，旧实现会退回「点击页面元素开始编辑」—— 用户明明
+                      已经选了元素，看起来却像什么都没选。说清选了几个。文案与属性面板同源
+                      （artifacts.design.panel.multi），两处别各写一份。 */}
+                  {dockCount > 1
+                    ? t('artifacts.design.panel.multi').replace('{n}', String(dockCount))
+                    : designInfo?.selector || t('artifacts.design.pick')}
                 </span>
                 {tab.srcPath ? (
                   <ArtifactBoardSwitcher srcPath={tab.srcPath} onOpenChange={setBoardMenuOpen} />
