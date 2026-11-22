@@ -31,6 +31,8 @@ import {
 } from '../../lib/board'
 import type { BoardOp } from '../../lib/boardOps'
 import { BOARD_ARTIFACT_MIME, boardDropPoint, parseBoardDrag } from '../../lib/boardDrag'
+import { keyIntentOf, type KeyFocusKind } from '../../lib/boardKeys'
+import { overlayCount } from '../../lib/boardOverlay'
 import { arrowEndpoints, rectEdgePoint, screenToWorld, zoomViewportAt } from '../../lib/whiteboard'
 import WhiteboardElementView, { type EditField } from '../whiteboard/WhiteboardElementView'
 import ArtifactNodeView from './ArtifactNodeView'
@@ -350,6 +352,13 @@ export default function BoardCanvas() {
    */
   const vpRef = useRef<BoardViewport | null>(null)
   const vpRafRef = useRef(0)
+  /**
+   * 手柄/端口子树里是否有焦点（K6）。卸载时浏览器不保证补发 blur，所以只能记「刚才焦点
+   * 在里面」，等选区变化后的那一帧再判断它是不是已经没了。
+   */
+  const innerFocusRef = useRef(false)
+  const handlesRef = useRef<HTMLDivElement>(null)
+  const portsRef = useRef<HTMLDivElement>(null)
 
   const [panning, setPanning] = useState(false)
   const [space, setSpace] = useState(false)
@@ -514,18 +523,36 @@ export default function BoardCanvas() {
       return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable
     }
     // 按钮/链接上的空格是**激活**：抢掉会让键盘用户按不了顶栏按钮。
-    // 这里只认真正的交互控件（不是 role="button" 的节点）：节点上的空格仍归画布平移。
+    // `[role="button"]` 必须显式算进来（K1）：节点/元素/连线都是 role=button 的 div/g，
+    // 它们自己用空格切换选中 —— 画布再抢一次就变成"在节点上按空格 → 抓手"。
     const isInteractive = (target: EventTarget | null): boolean => {
       const el = target as HTMLElement | null
       if (!el || !el.tagName) return false
       const tag = el.tagName
-      return tag === 'BUTTON' || tag === 'A' || tag === 'SELECT' || tag === 'SUMMARY' || el.isContentEditable
+      if (tag === 'BUTTON' || tag === 'A' || tag === 'SELECT' || tag === 'SUMMARY' || el.isContentEditable) return true
+      return !!el.closest?.('[role="button"],[role="menuitem"],[role="menuitemradio"],[role="link"]')
+    }
+
+    /** 焦点落在哪类对象上：键盘意图（keyIntentOf）的判据之一。 */
+    const focusKindOf = (target: EventTarget | null): KeyFocusKind => {
+      const el = target as HTMLElement | null
+      if (!el || !el.closest) return 'canvas'
+      if (el.closest('[data-board-node-id]')) return 'node'
+      if (el.closest('[data-el-id]')) return 'element'
+      if (el.closest('[data-board-edge-id]')) return 'edge'
+      if (el === rootRef.current || el === document.body) return 'canvas'
+      return 'other'
     }
 
     const onKeyDown = (e: KeyboardEvent): void => {
       if (isTyping(e.target)) return
+      // K4：有浮层（缩放/版本/历史/Ask/导出）时画布一条键都不接 ——
+      // Esc 也留给浮层自己（它才知道关什么、焦点还给谁）。
+      if (overlayCount() > 0) return
       const st = useBoardStore.getState()
       const mod = e.metaKey || e.ctrlKey
+      // K1：节点/元素上的空格 = 切换选中（由视图自己处理并 stopPropagation）；
+      // 画布只在焦点不在交互控件上时把空格当临时抓手。
       if (e.key === ' ' && !e.repeat) {
         if (isInteractive(e.target)) return
         spaceRef.current = true
@@ -590,12 +617,19 @@ export default function BoardCanvas() {
         }
         return
       }
-      if (e.key.startsWith('Arrow') && st.selection.length) {
+      // 方向键微移：步长 1px / Shift 10px，判据与其它键同在 keyIntentOf（纯函数、可测）。
+      const intent = keyIntentOf({
+        key: e.key,
+        shiftKey: e.shiftKey,
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+        selectionLen: st.selection.length,
+        focusKind: focusKindOf(e.target),
+        overlayOpen: false,
+      })
+      if (intent.kind === 'nudge') {
         e.preventDefault()
-        const step = e.shiftKey ? 10 : 1
-        const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
-        const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0
-        st.nudge(dx, dy)
+        st.nudge(intent.dx, intent.dy)
       }
     }
     const onKeyUp = (e: KeyboardEvent): void => {
@@ -632,6 +666,32 @@ export default function BoardCanvas() {
   useEffect(() => {
     if (edgeSelRef.current && selection.length) selectEdge(null)
   }, [selection, selectEdge])
+
+  /**
+   * K6：选区变化会让手柄层/端口层整块卸载（选 0 个、或从单选变多选）。
+   *
+   * 焦点如果在被卸载的子树里，浏览器**不会**补发 blur，`document.activeElement` 直接
+   * 掉到 body —— 之后按 Tab 从页面开头重走一遍。这里把焦点送回画布根（它本来就
+   * tabIndex=0、role=application，是这块板的"当前位置"）。
+   */
+  useEffect(() => {
+    if (!innerFocusRef.current) return
+    const ae = document.activeElement
+    const stillInside = (handlesRef.current?.contains(ae) ?? false) || (portsRef.current?.contains(ae) ?? false)
+    if (stillInside) return
+    innerFocusRef.current = false
+    rootRef.current?.focus()
+  }, [selection])
+
+  /** 手柄/端口子树里出现焦点（K6 的判据）。 */
+  const onInnerFocus = (): void => {
+    innerFocusRef.current = true
+  }
+  /** 焦点正常离开（Tab 走 / 点了别处）：不算"被卸载"，不用还焦。 */
+  const onInnerBlur = (e: React.FocusEvent<HTMLElement>): void => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+    innerFocusRef.current = false
+  }
 
   /**
    * 一帧一次的世界层写入：拖动与缩放共用（谁在手势里就写谁）。
@@ -768,6 +828,21 @@ export default function BoardCanvas() {
   const onNodeEditCancel = useCallback((): void => {
     setEditing(null)
   }, [])
+
+  // —— 普通元素的键盘可达性（K2）：与节点同一套 keyed 缓存，别打穿 memo ——
+  const onElementSelect = useKeyedCallback((id: string) => (additive: boolean): void => {
+    useBoardStore.getState().select(id, additive)
+  })
+
+  const onElementFocusSelect = useKeyedCallback((id: string) => (): void => {
+    // 焦点即选中（K1）：只读选区，不进历史。
+    useBoardStore.getState().select(id)
+  })
+
+  const onElementDelete = useKeyedCallback((id: string) => (): void => {
+    const st = useBoardStore.getState()
+    st.removeNodes(st.selection.includes(id) ? st.selection : [id])
+  })
 
   /**
    * 手柄按下：捕获指针 + 记下起始矩形。
@@ -1180,15 +1255,22 @@ export default function BoardCanvas() {
             onEditStart={onNodeEditStart(node.id)}
             onEditCommit={onNodeEditCommit(node.id)}
             onEditCancel={onNodeEditCancel}
+            onSelect={onElementSelect(node.id)}
+            onFocusSelect={onElementFocusSelect(node.id)}
+            onDelete={onElementDelete(node.id)}
+            typeLabel={t(`bd.el.${(node as BoardElement).type}`)}
           />
         )))}
 
         {/* 缩放手柄层：盖在节点之上，只有 8 个手柄吃指针（框体本身 pointer-events:none）。 */}
         {selBox && (
           <div
+            ref={handlesRef}
             className="board-resize"
             style={{ left: selBox.x, top: selBox.y, width: selBox.w, height: selBox.h }}
             data-board-resize-box="1"
+            onFocusCapture={onInnerFocus}
+            onBlurCapture={onInnerBlur}
           >
             {HANDLES.map((h) => (
               <button
@@ -1208,9 +1290,12 @@ export default function BoardCanvas() {
             单选才出现 —— 多选时「从哪个节点出发」没有唯一答案。 */}
         {portNode && portRect && (
           <div
+            ref={portsRef}
             className="board-ports"
             style={{ left: portRect.x, top: portRect.y, width: portRect.w, height: portRect.h }}
             data-board-ports={portNode.id}
+            onFocusCapture={onInnerFocus}
+            onBlurCapture={onInnerBlur}
           >
             {PORTS.map((dir) => (
               <button

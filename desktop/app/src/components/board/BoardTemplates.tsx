@@ -11,6 +11,8 @@ import { useT } from '../../i18n'
 import { useAppStore } from '../../store/useAppStore'
 import { useBoardStore } from '../../store/useBoardStore'
 import { BOARD_TEMPLATES, boardIsEmpty, type BoardTemplateId } from '../../lib/boardTemplates'
+import { useOverlayOpen } from '../../lib/boardOverlay'
+import { useMenuKeys } from './useMenuKeys'
 import ConfirmModal from '../ConfirmModal'
 import { ChevronDownIcon, ShapeIcon } from '../whiteboard/icons'
 
@@ -21,6 +23,13 @@ export default function BoardTemplates() {
   /** 待确认的模板：板非空时先问，空板直接应用。 */
   const [pending, setPending] = useState<BoardTemplateId | null>(null)
   const wrapRef = useRef<HTMLDivElement>(null)
+  // K4：模板菜单与确认弹窗都是浮层 —— 打开时画布不接管键盘（否则 ↑↓ 会微移节点、
+  // Delete 会删节点、Esc 会先清画布选区而不是关菜单）。确认框算第二个状态，一起登记。
+  useOverlayOpen(open || !!pending)
+  // K5：与导出菜单同一套键盘语义（↑↓ 循环 / Home / End / Esc 关闭并还焦）。
+  const menuRef = useRef<HTMLDivElement>(null)
+  const btnRef = useRef<HTMLButtonElement>(null)
+  const menuKeys = useMenuKeys({ open, menuRef, onClose: () => setOpen(false), triggerRef: btnRef })
 
   // 点外面 / Esc 关闭菜单（capture：画布自己的 pointerdown 不该先吃掉这一下）。
   useEffect(() => {
@@ -33,6 +42,8 @@ export default function BoardTemplates() {
       if (e.key !== 'Escape') return
       e.stopPropagation()
       setOpen(false)
+      // 捕获阶段的 Esc 先于菜单容器的 onKeyDown：还焦在这里做（否则焦点掉到 body）。
+      btnRef.current?.focus()
     }
     window.addEventListener('pointerdown', onDown, true)
     window.addEventListener('keydown', onKey, true)
@@ -75,6 +86,7 @@ export default function BoardTemplates() {
   return (
     <div className="board-menu-wrap" ref={wrapRef}>
       <button
+        ref={btnRef}
         type="button"
         className="wb-share-btn"
         data-board-templates="1"
@@ -90,7 +102,14 @@ export default function BoardTemplates() {
         <ChevronDownIcon size={12} />
       </button>
       {open && (
-        <div className="board-menu" role="menu" aria-label={label} data-board-template-menu="1">
+        <div
+          ref={menuRef}
+          className="board-menu"
+          role="menu"
+          aria-label={label}
+          data-board-template-menu="1"
+          onKeyDown={menuKeys.onKeyDown}
+        >
           {BOARD_TEMPLATES.map((tpl) => (
             <button
               key={tpl.id}

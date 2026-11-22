@@ -3,7 +3,7 @@
 // 编辑态用 textarea 而不是 contentEditable：受控输入不会在父级重渲（选中变化、Agent
 // 应用 ops）时把光标顶到行首 —— 就地编辑最容易翻车的地方就是这里。
 import { memo, useEffect, useRef, useState } from 'react'
-import type { WhiteboardElement } from '../../lib/whiteboard'
+import { elementLabel, type WhiteboardElement } from '../../lib/whiteboard'
 
 export type EditField = 'title' | 'body' | 'text' | 'label'
 
@@ -17,6 +17,17 @@ interface Props {
   onEditStart: (field: EditField) => void
   onEditCommit: (field: EditField, value: string) => void
   onEditCancel: () => void
+  /**
+   * P2-12 K2：键盘可达性。全部可选 —— 白板页复用本组件，但键盘语义由各自页面决定：
+   *   · onSelect(additive)：空格切换选中（additive=true 表示追加）；
+   *   · onFocusSelect：焦点进入元素 = 选中（只读选区，不进历史）；
+   *   · onDelete：Delete/Backspace 删除这个元素。
+   */
+  onSelect?: (additive: boolean) => void
+  onFocusSelect?: () => void
+  onDelete?: () => void
+  /** 元素类型的中文/英文名（i18n）：空元素也有可朗读的名字。 */
+  typeLabel?: string
 }
 
 /**
@@ -98,6 +109,10 @@ function WhiteboardElementView({
   onEditStart,
   onEditCommit,
   onEditCancel,
+  onSelect,
+  onFocusSelect,
+  onDelete,
+  typeLabel,
 }: Props) {
   const tone = el.tone ?? 'neutral'
   const cls = [
@@ -109,6 +124,51 @@ function WhiteboardElementView({
   ].filter(Boolean).join(' ')
 
   const style: React.CSSProperties = { left: el.x, top: el.y, width: el.w, height: el.h }
+
+  /**
+   * P2-12 K2：元素是**可聚焦的按钮**（不是可拖的 div）。
+   *
+   * 根用 role=button + aria-pressed 而不是 role=group：屏幕上它确实是一个「按一下选中、
+   * 再按一下取消」的整体；里面没有别的可交互元素（编辑态是 textarea，会把键盘事件
+   * stopPropagation 掉），所以不存在 K3 那种嵌套问题。
+   *
+   * 空格/回车必须 stopPropagation：画布的 window 监听把空格当临时抓手、把 Delete 当
+   * 删选区，不拦就会「在元素上按空格 → 画布变成抓手」。
+   */
+  const editField: EditField = el.type === 'card' ? 'title' : el.type === 'shape' ? 'label' : 'text'
+  const text = elementLabel(el).trim()
+  const a11y = {
+    role: 'button' as const,
+    tabIndex: 0,
+    'aria-pressed': selected,
+    'aria-label': `${typeLabel ?? el.type}${text ? `：${text.slice(0, 60)}` : ''}`,
+    onFocus: () => onFocusSelect?.(),
+    onKeyDown: (e: React.KeyboardEvent<HTMLDivElement>) => {
+      // 没有回调就**不拦**：白板页复用本组件但没接这些语义，空格/Delete 必须继续冒泡到
+      // 白板画布（那里用空格平移、用 Delete 删选区），否则白板会静默失去这两个键。
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        e.stopPropagation()
+        // Shift+Enter = 追加选中（多选时不误进编辑态）。
+        if (e.shiftKey) onSelect?.(true)
+        else onEditStart(editField)
+        return
+      }
+      if (e.key === ' ' || e.key === 'Spacebar') {
+        if (!onSelect) return
+        e.preventDefault()
+        e.stopPropagation()
+        onSelect(true)
+        return
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (!onDelete) return
+        e.preventDefault()
+        e.stopPropagation()
+        onDelete()
+      }
+    },
+  }
 
   const startEdit = (field: EditField) => (e: React.MouseEvent) => {
     e.stopPropagation()
@@ -124,6 +184,7 @@ function WhiteboardElementView({
         data-el-type={el.type}
         onPointerDown={onPointerDown}
         onDoubleClick={startEdit(el.body ? 'body' : 'title')}
+        {...a11y}
       >
         <div className="wb-card-title" onDoubleClick={startEdit('title')}>
           {editingField === 'title' ? (
@@ -163,6 +224,7 @@ function WhiteboardElementView({
         data-el-type={el.type}
         onPointerDown={onPointerDown}
         onDoubleClick={startEdit('text')}
+        {...a11y}
       >
         {editingField === 'text' ? (
           <InlineEditor
@@ -185,6 +247,7 @@ function WhiteboardElementView({
         data-el-type={el.type}
         onPointerDown={onPointerDown}
         onDoubleClick={startEdit('text')}
+        {...a11y}
       >
         <div className="wb-note-text">
           {editingField === 'text' ? (
@@ -210,6 +273,7 @@ function WhiteboardElementView({
       data-el-type={el.type}
       onPointerDown={onPointerDown}
       onDoubleClick={startEdit('label')}
+      {...a11y}
     >
       {editingField === 'label' ? (
         <InlineEditor

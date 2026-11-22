@@ -119,6 +119,23 @@
   white-space: nowrap;
 }
 
+/* 卡头的「打开产物」按钮（P2-12 K3）：语义是按钮，视觉仍是那行标题。
+   去掉 button 的默认外观，只保留可聚焦/可点中的能力（键盘 Enter 与鼠标点击同一个动作）。 */
+.board-node-open {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.board-node-open:hover { color: var(--ink); }
+.board-node-open:focus-visible { outline: 1px solid var(--accent-border); outline-offset: 1px; }
+
 .board-node-ver {
   flex: 0 0 auto;
   padding: 1px 6px;
@@ -1054,3 +1071,42 @@
 }
 
 /* 成组图标按钮（对齐 / 分布 / 层级）的皮肤也共享（`.hai-toolbar-group` / `.hai-toolbar-icon`）。 */
+/* —— P2-12：可访问性（键盘 / 屏幕阅读器）——
+ *
+ * 这一节只做两件事：
+ *   ① 视觉隐藏但可朗读的播报通道（aria-live）；
+ *   ② 统一的 focus-visible：Board 里的按钮来自三套皮肤（工具条 / 白板缩放菜单 / 卡片动作），
+ *      各自只写了 hover。键盘用户看不到焦点 = 不知道自己在哪。
+ */
+
+.board-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  border: 0;
+  white-space: nowrap;
+}
+
+/* K8：一处定义，六类按钮共用（选中条 / 缩放菜单 / 版本菜单 / 版本并排 / 空态主按钮 / 选画板行）。 */
+.board-selbar-btn:focus-visible,
+.board-selbar .hai-toolbar-btn:focus-visible,
+.wb-zoom-item:focus-visible,
+.board-ver-main:focus-visible,
+.board-ver-add:focus-visible,
+.board-empty-primary:focus-visible,
+.board-node-boardrow:focus-visible {
+  outline: 1px solid var(--accent-border);
+  outline-offset: 1px;
+}
+
+/* 深色/半透明浮层上的焦点环要更亮一档，否则压在纸上几乎看不见。 */
+.wb-zoom-menu .wb-zoom-item:focus-visible,
+.board-ver-pop .board-ver-main:focus-visible,
+.board-ver-pop .board-ver-add:focus-visible {
+  outline-color: var(--accent);
+}

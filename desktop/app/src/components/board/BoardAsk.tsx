@@ -37,6 +37,7 @@ import {
 import { selectionRefsForBoard, type SelectionRef } from '../../lib/boardSelection'
 import { artifactIdOfSrc } from '../../lib/artifactTab'
 import { isArtifactNode, latestVersionOf, type BoardDoc } from '../../lib/board'
+import { useOverlayOpen } from '../../lib/boardOverlay'
 import { SparkleIcon } from '../whiteboard/icons'
 import './boardProposal.css'
 
@@ -150,6 +151,8 @@ function artifactMetaOf(): BoardAskArtifactMeta[] {
 export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
   const t = useT()
   const open = useBoardStore((s) => s.askOpen)
+  // K4：Ask 打开时画布不接管键盘（方向键/Esc 属于输入框）。
+  useOverlayOpen(open)
   const busy = useBoardStore((s) => s.agentBusy)
   const note = useBoardStore((s) => s.agentNote)
   const selection = useBoardStore((s) => s.selection)
