@@ -1591,20 +1591,25 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | P2-11 性能 | viewport rAF 合并；`moveNodes`/`setNodeFrames` 批量写（通知 50→1）；节点/边 memo + 稳定 dispatcher；删每帧 `boardToWhiteboard` | `83722fa`（merge `0434d0b`） |
 | P2-12 可访问性/键盘 | `boardKeys` 意图表；节点/元素 role+tabIndex+焦点选中；卡头真按钮；`boardOverlay` 浮层计数（10 处）；`useMenuKeys` 菜单键盘（6 处）；`BoardLive` aria-live；焦点环统一 | `bcf0f67`（merge `8470990`） |
 | P2-13 触控 | 指针捕获阶段登记；两指 pinch + 中点平移走 rAF；单指空白仍框选；长按 500ms 上下文菜单；coarse 命中区 24/28px；`resolveGesture` 纯函数 | `b78a848` + `bed08b2`（merge `8470990`） |
+| P2-12/13 Review 修复 | 焦点不再打散多选；卡头/子按钮键盘不再被根抢；Ask 非模态不再锁画布快捷键；stale pointer/第三指 pinch 守卫；上下文菜单夹边 + Delete；白板 Enter 守卫 | `d54b32c`（merge `54381da`） |
+| LiveView A0 | `liveView.ts` 纯模型 + 16 项测试；`liveByBoard`/`live` 单例；enter/exit/reload/crash/published；epoch 守卫句柄；关标签回 Board；`focusNode` 兼容壳 | `c9835e2`（merge `bad3c78`） |
+| LiveView A1 | LIVE/打开中/崩溃/pruned 节点面；`embed.ts` `render-process-gone` + `crashed` 镜像 + 10min TTL 空闲扫描（crashed 不睡）；RightPanel/WebTab `data-live-state`；返回条状态点 | `21aa587`（同上） |
+| LiveView A2 | 广播不再写节点版本/不标 dirty（G4）；面板改稿成功显式 rebase（唯一写入口）；`onLivePublished` 只提示不自动跳（Q2） | `0a6184f`（同上） |
+| LiveView A3 | 宿主 Esc 分层（属性面板 → Ask → 退出 LiveView，菜单/弹窗优先）；inspector composer 几何抬升不盖胶囊；`escLayerOf` 3 项测试 | `f43c909`（同上） |
 
-> P2-12/13 单测、tsc、eslint 全绿（a11y 33 项 / gesture 40 项）；**五条 Board 原生 E2E 因屏幕锁定尚未复跑**，解锁后作为最终验收门槛统一执行。
+> P2-12/13 + LiveView 的单测、tsc、eslint、构建全绿（a11y 33 / gesture 48 / live-view 19 / board-store 43）。**Electron 原生 E2E 因屏幕锁定尚未复跑**，解锁后作为最终验收门槛统一执行。
 
 ### 12.2 进行中（worktree 隔离）
 
 | 任务 | worktree | 状态 | 主会话验收门槛 |
 |---|---|---|---|
-| LiveView 实现 A0–A3 | `.go-code/worktrees/liveview-a0-a3` | 子智能体实现中 | 按 `LIVEVIEW_TECH_PLAN_2026-11-21.md` §12/§16.1；单测 + tsc + 构建，原生 E2E 解锁后复跑 |
+| 最终交付验收 | 无（全部已合并 main `bad3c78`） | 等屏幕解锁 | 重建 dist/bridge；全量单测 + 五条 Board / 白板 / Design 原生 E2E；更新 §12；清理 worktree |
 
 ### 12.3 排队（按顺序，避免热点冲突）
 
 | 顺序 | 任务 | 主要文件 | 说明 |
 |---|---|---|---|
-| 1 | 最终交付验收 | 全仓 | 重建 dist/bridge、全量单测 + Electron 原生 E2E、更新进度文档、清理 worktree |
+| 1 | 原生 E2E 复跑 + 交付 | 全仓 | 屏幕解锁后立即执行；失败项就地修复；B1 仍不做 |
 
 ### 12.4 Worktree / 合并规则
 
