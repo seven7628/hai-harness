@@ -7,8 +7,8 @@
  *
  * 为什么需要桥：`useAppStore.openArtifactTab` 不能直接 import `useBoardStore` ——
  * Board store 依赖 `useAppStore`（读 workspace / openArtifactTab / setRightMaximized），
- * 直接互相 import 会形成模块环。这里只放「请求打开」与「已发布」两个注册表，
- * 两边都不依赖对方的 store。
+ * 直接互相 import 会形成模块环。这里只放 useAppStore → Board 的单向通知注册表
+ *（请求打开 / 已发布 / 标签被关），两边都不依赖对方的 store。
  */
 export interface BoardOpenRequest {
   /** 工作区绝对路径：board.json 的读写必须绑定工作区（版本库在 <ws>/.artifacts/）。 */
@@ -59,4 +59,27 @@ export function setBoardPublishedHandler(fn: PublishedHandler): () => void {
 export function notifyBoardPublished(artifactId: string, version: number): void {
   if (!artifactId) return
   publishedHandler?.(artifactId, version)
+}
+
+// —— 标签关闭 → LiveView 回路（计划 §11 G3 / Q4）——
+//
+// 关掉 FocusView 的产物标签 = 回 Board（Q4），不是关板、不是留一块空面板。
+// 这条信号必须从 useAppStore 出来（标签集合在那边），而 Board store 不能 import
+// useAppStore 的反向模块（会成环）—— 与上面的发布通知同一套单向桥。
+type TabClosedHandler = (srcPath: string) => void
+
+let tabClosedHandler: TabClosedHandler | null = null
+
+/** Board store 注册：产物标签被真关掉时，若它正是当前 live 会话的标签，会话要收尾。 */
+export function setBoardTabClosedHandler(fn: TabClosedHandler): () => void {
+  tabClosedHandler = fn
+  return () => {
+    if (tabClosedHandler === fn) tabClosedHandler = null
+  }
+}
+
+/** closeTabNow 里对 web 标签调用（srcPath 为空的普通网页标签不会通知）。 */
+export function notifyBoardTabClosed(srcPath: string): void {
+  if (!srcPath) return
+  tabClosedHandler?.(srcPath)
 }

@@ -89,7 +89,7 @@ import { startPluginLoader, surfaceBaseUrl } from '../surfaces/plugin/loader'
 import { emitUI } from '../lib/uiBus'
 import { bridge } from '../lib/bridge'
 import { requestWhiteboardOpen, notifyWhiteboardPublished } from '../lib/whiteboardBridge'
-import { requestBoardOpen, notifyBoardPublished } from '../lib/boardBridge'
+import { requestBoardOpen, notifyBoardPublished, notifyBoardTabClosed } from '../lib/boardBridge'
 import type { ArtifactDesignInfo, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactLintReply, ArtifactSelectionInfo as TransportSelectionInfo } from '../transport/types'
 // P1-9 冲突 diff：行的构造/勾选/rebase 全是纯函数（lib/designConflict.ts 有单测），
 // store 只负责"什么时候记一条冲突、什么时候清掉"。
@@ -13532,6 +13532,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     // web 标签 → 真关掉底层页面（视图池是进程级单例，不关就是僵尸渲染进程）。
     // 注意：关页面会触发 embed-nav → syncWebTabs 会看到该 key 消失，此时标签已不在集合里（幂等）。
     if (gone.kind === 'web') {
+      // LiveView 回路（G3 / Q4）：关掉的若是当前 live 会话的标签，Board 要回画布，
+      // 不能停在一块空面板上。通知必须在关页面之前发 —— 关页面会让 embed-nav 里的
+      // 目标消失，那时再判就分不清"用户关了标签"和"池子把它休眠了"。
+      if (gone.srcPath) notifyBoardTabClosed(gone.srcPath)
       if (gone.viewId) {
         get().markPreviewSeen(gone.viewId)
         void bridge?.embedCloseTarget?.(gone.viewId)
@@ -14803,6 +14807,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return { ok: true, version, changed: false, inverse }
     }
     get().showToast(i18nT('artifacts.design.panel.applied').replace('{v}', String(version)), 'ok')
+
     if (pinnedVersion > 0) {
       // 发布前把"用户正在编辑谁"留一份：新标签的页面选区可能还没恢复，
       // 不能靠刷新后的 selectionInfo 猜（它可能暂时是空/父级）。

@@ -61,7 +61,7 @@ const dir = mkdtempSync(join(tmpdir(), 'board-store-'))
 const entry = join(dir, 'entry.ts')
 writeFileSync(entry, [
   `export { useBoardStore, syncBoardSize } from ${JSON.stringify(join(src, 'store/useBoardStore.ts'))}`,
-  `export { notifyBoardPublished } from ${JSON.stringify(join(src, 'lib/boardBridge.ts'))}`,
+  `export { notifyBoardPublished, notifyBoardTabClosed } from ${JSON.stringify(join(src, 'lib/boardBridge.ts'))}`,
   `export { useAppStore } from ${JSON.stringify(join(src, 'store/useAppStore.ts'))}`,
 ].join('\n'))
 const outfile = join(dir, 'board-store.cjs')
@@ -69,7 +69,7 @@ await build({
   entryPoints: [entry], bundle: true, format: 'cjs', platform: 'node', outfile,
   logLevel: 'silent', plugins: [stubPlugin, assetPlugin],
 })
-const { useBoardStore, notifyBoardPublished, useAppStore } = require(outfile)
+const { useBoardStore, notifyBoardPublished, notifyBoardTabClosed, useAppStore } = require(outfile)
 
 const calls = { get: [], save: [], cover: [], detail: [], dup: [] }
 let getImpl = async () => ({ ok: false, error: 'no get' })
@@ -644,6 +644,188 @@ test('复制画板：新产物 + 打开新板；失败给 toast 且留在原件�
   assert.equal(useAppStore.getState().toast?.kind, 'error', '失败有错误 toast（不静默）')
   assert.ok(String(useAppStore.getState().toast?.msg).includes('ENTRY_CONFLICT'), 'toast 带出原因')
 })
+
+// —— A0：LiveView 会话（计划 §3.3 / §15.9）——
+//
+// 这一组钉的是「会话」本身：单例、epoch 守卫、退出顺序、关标签/关板的收尾。
+// 真视图要 Electron（屏幕锁着跑不了原生 e2e），但**判定**全在这一层，能在这里钉死。
+
+/** 一块有两个 ArtifactNode 的板：切节点用的最小文档。 */
+const wireTwo = {
+  schema: 1,
+  title: 'T',
+  nodes: [
+    { id: 'n1', kind: 'artifact', frame: { x: 100, y: 100, w: 240, h: 160 }, artifact: { artifactId: 'art_x', version: 3, entry: 'index.html' } },
+    { id: 'n2', kind: 'artifact', frame: { x: 400, y: 100, w: 240, h: 160 }, artifact: { artifactId: 'art_y', version: 1, entry: 'index.html' } },
+  ],
+  edges: [],
+}
+
+async function openTwo() {
+  getImpl = async () => ({ ok: true, id: 'art_a', version: 1, versionId: 'a1', entry: reqA.entry, board: wireTwo })
+  await st().openArtifact(reqA)
+  assert.equal(st().ready, true, 'T 应加载成功')
+}
+
+test('enterLive：建会话（mounting）+ 收起 Board + 两个 srcPath 都指向该节点', async () => {
+  reset()
+  await openA()
+  st().focusNode('n1')
+  await tick()
+  const live = st().live
+  assert.ok(live, 'focusNode 要建 live 会话（它只是 enterLive 的薄壳）')
+  // 回执一到就 mounting → loading（视图 id 由 embed-nav 反查补上，Node 里没有 nav）。
+  assert.equal(live.state, 'loading')
+  assert.equal(live.target.boardId, 'art_a', '会话键 = Board 的 artifactId')
+  assert.equal(live.target.nodeId, 'n1')
+  assert.equal(live.target.resolvedVersion, 3, 'pin 的节点直接用文档版本')
+  assert.equal(live.target.srcPath, 'artifact:art_x@v3')
+  assert.equal(liveByBoardOf('art_a')?.epoch, live.epoch, 'liveByBoard 按 boardId 记一份')
+  assert.equal(st().open, false, 'Board 页要让位给产物标签')
+  assert.equal(st().focusedNodeId, 'n1')
+  assert.deepEqual(openCalls, [{ id: 'art_x', opts: { version: 3, entry: 'index.html' } }])
+})
+
+test('enterLive：切节点仍是同一个会话（epoch 前进、不新建第二个）', async () => {
+  reset()
+  await openTwo()
+  st().focusNode('n1')
+  await tick()
+  const e1 = st().live.epoch
+  st().focusNode('n2')
+  await tick()
+  const live = st().live
+  assert.equal(live.target.nodeId, 'n2', '会话目标切到新节点')
+  assert.equal(live.epoch, e1 + 1, '切节点 = epoch+1（旧链上的回包/定时器作废）')
+  assert.deepEqual(Object.keys(st().liveByBoard), ['art_a'], '同一块板只有一个会话')
+  assert.equal(openCalls.length, 2)
+})
+
+test('enterLive：旧节点的设计启用定时器被 epoch 守卫丢掉（§15.9 的反例）', async () => {
+  reset()
+  await openTwo()
+  const toggles = []
+  useAppStore.setState((s) => ({
+    ...s,
+    artifactDesign: {
+      'artifact:art_x@v3': { capability: { mode: 'dom', editable: true }, wanted: false, enabled: false, busy: false },
+      'artifact:art_y@v1': { capability: { mode: 'dom', editable: true }, wanted: false, enabled: false, busy: false },
+    },
+    toggleArtifactDesign: async (p) => { toggles.push(p) },
+  }))
+  st().focusNode('n1', { design: true })
+  // 60ms 的启用定时器还没 fire 就切到 n2：n1 的 srcPath 已经失焦。
+  st().focusNode('n2')
+  await sleep(200)
+  assert.deepEqual(toggles, [], '旧节点的回调不许再打 toggleArtifactDesign（原来会漏）')
+  assert.equal(st().live.target.nodeId, 'n2')
+})
+
+test('enterLive：单个节点开设计 → 定时器仍然生效（守卫不能把正常的也拦掉）', async () => {
+  reset()
+  await openTwo()
+  const toggles = []
+  useAppStore.setState((s) => ({
+    ...s,
+    artifactDesign: {
+      'artifact:art_x@v3': { capability: { mode: 'dom', editable: true }, wanted: false, enabled: false, busy: false },
+    },
+    toggleArtifactDesign: async (p) => { toggles.push(p) },
+  }))
+  st().focusNode('n1', { design: true })
+  await sleep(150)
+  assert.deepEqual(toggles, ['artifact:art_x@v3'], '正常路径必须开设计模式')
+})
+
+test('enterLive：版本被回收（pruned）的节点不建视图，给原因（L5）', async () => {
+  reset()
+  await openA()
+  useBoardStore.setState({ artifactNodeHealth: { n1: { version: 'pruned', entry: 'ok', cover: 'unknown' } } })
+  st().focusNode('n1')
+  await tick()
+  assert.equal(openCalls.length, 0, '不许为已回收的版本建视图')
+  assert.equal(st().live, undefined, '不建会话')
+  assert.equal(st().open, true, '留在画板上')
+  assert.ok(st().error.includes('回收'), '要说清为什么没打开')
+})
+
+test('exitLive：回 Board（状态 ready、视图只隐藏不销毁、映射清空）', async () => {
+  reset()
+  await openA()
+  st().focusNode('n1')
+  await tick()
+  const hid = []
+  st().returnToBoard()
+  assert.equal(st().open, true)
+  assert.equal(st().focusedNodeId, undefined)
+  assert.equal(st().live.state, 'ready', '会话留着（视图保活），只是隐藏')
+  assert.equal(st().live.target.nodeId, 'n1', '返回后仍记得是哪个节点（徽标/回路要用）')
+  assert.deepEqual(useAppStore.getState().boardFocusBySrcPath, {}, '返回画布 = 映射失效')
+  assert.deepEqual(hid, [])
+})
+
+test('关掉 FocusView 的产物标签 = 回 Board（Q4 / G3）', async () => {
+  reset()
+  await openA()
+  st().focusNode('n1')
+  await tick()
+  notifyBoardTabClosed('artifact:art_x@v3')
+  assert.equal(st().open, true, '标签没了必须回画板，不许停在空面板')
+  assert.equal(st().live.state, 'closed', '会话收尾成 closed')
+  assert.ok(st().note.length > 0, '要说明"标签已关闭"')
+  assert.deepEqual(useAppStore.getState().boardFocusBySrcPath, {})
+})
+
+test('关掉别的标签不影响 live 会话', async () => {
+  reset()
+  await openA()
+  st().focusNode('n1')
+  await tick()
+  notifyBoardTabClosed('artifact:art_other@v1')
+  assert.notEqual(st().live.state, 'closed')
+  assert.equal(st().open, false, '仍然在 FocusView 里')
+})
+
+test('关板：会话清空、liveByBoard 清空', async () => {
+  reset()
+  await openA()
+  st().focusNode('n1')
+  await tick()
+  st().closeBoard()
+  assert.equal(st().live, undefined)
+  assert.deepEqual(st().liveByBoard, {})
+})
+
+test('换板：旧会话不跟到新板上', async () => {
+  reset()
+  await openA()
+  st().focusNode('n1')
+  await tick()
+  await st().openArtifact(reqB)
+  assert.equal(st().live, undefined, '换板 = 旧会话作废（nodeId 只在自己那块板上唯一）')
+  assert.deepEqual(st().liveByBoard, {})
+})
+
+test('onLivePublished：只提示有新版本，不自动跳（Q2）', async () => {
+  reset()
+  await openA()
+  st().focusNode('n1')
+  await tick()
+  st().onLivePublished('art_x', 9)
+  const live = st().live
+  assert.equal(live.target.resolvedVersion, 3, '不许自动切版本')
+  assert.equal(live.state, 'loading', '正在打开时只记提示，不动状态')
+  assert.equal(live.error?.code, 'NEW_VERSION')
+  assert.equal(live.error?.message, '9')
+  // 别的产物发布：与这个会话无关
+  st().onLivePublished('art_other', 2)
+  assert.equal(st().live.error?.message, '9')
+})
+
+/** 读 liveByBoard（测试辅助：键 = boardId）。 */
+function liveByBoardOf(boardId) {
+  return st().liveByBoard[boardId]
+}
 
 let failed = 0
 for (const { name, fn } of cases) {

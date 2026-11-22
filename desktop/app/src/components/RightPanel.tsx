@@ -11,6 +11,7 @@ import { FilePreviewTab } from './FilePreview'
 import { EditorConfirm } from './EditorConfirm'
 import { fileUrlToPath } from '../lib/filePaths'
 import { artifactIdOfSrc } from '../lib/artifactTab'
+import { isLiveActive } from '../lib/liveView'
 import { activeTabOf, pluginEntrySpec } from '../lib/rightPanel'
 import { getSurface, subscribeSurfaces } from '../surfaces/registry'
 import { SurfaceBoundary, SurfaceTombstone } from '../surfaces/SurfaceBoundary'
@@ -192,7 +193,11 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   // Board 与白板同一种「整页形态」，两者互斥（打开一个时另一个在 store 里被关掉）。
   const boardOpen = useBoardStore((s) => s.open)
   // 双击节点进过产物标签后 Board 收起：右栏顶部要给一个明确的回路（计划 §11.1）。
-  const boardFocused = useBoardStore((s) => !!s.focusedNodeId)
+  // A0 起判据是 **live 会话**（`!!s.live` 且未 closed），不再是 `focusedNodeId`：
+  // 后者只记"进过哪个节点"，关标签/关板时没人清它，于是会出现"标签已经没了、返回条
+  // 还在"（G3）。会话是唯一真值：标签被关会把它收尾成 closed（见 closeTabNow 的通知）。
+  const liveState = useBoardStore((s) => s.live?.state)
+  const boardFocused = isLiveActive(liveState)
   const boardAskOpen = useBoardStore((s) => s.askOpen)
   const artifactDesignMap = useAppStore((s) => s.artifactDesign)
   const browserConfig = useAppStore((s) => s.browserConfig)
@@ -223,9 +228,12 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   const hasArtifactTab = tabs.some(isArtifactTab) || closedTabs.some(isArtifactTab)
   useAppStore((s) => (hasArtifactTab ? s.artifacts.items : NO_ARTIFACT_ITEMS))
   const boardFocusMap = useAppStore((s) => s.boardFocusBySrcPath)
-  // 只要聚焦产物标签还开着，就保留回路；用户临时切到「过程」再回来，不该丢掉返回入口。
+  // 只要 live 会话还活着就保留回路；用户临时切到「过程」再回来，不该丢掉返回入口。
+  // 仍然要求「有打开的标签指向这块板」：会话可能在视图还没建出来时就已经存在
+  //（mounting），那时返回条抢在标签之前出现会让用户以为标签已经开好了。
   const boardFocusVisible = boardFocused && !boardOpen
-    && tabs.some((x) => x.kind === 'web' && !!x.srcPath && !!boardFocusMap[x.srcPath])
+    && (tabs.some((x) => x.kind === 'web' && !!x.srcPath && !!boardFocusMap[x.srcPath])
+      || liveState === 'mounting' || liveState === 'loading')
   // URL 型插件声明 fullBleed：内容自己铺满右栏（去掉 .right-body 的 10px 内边距/滚动）。
   // 这里读注册表而不是写 kind 判别 —— 判定权属于 provider（与 nativeHost 同一条纪律）。
   const activeFullBleed = !!activeTab && (getSurface(activeTab.kind)?.fullBleed ?? false)

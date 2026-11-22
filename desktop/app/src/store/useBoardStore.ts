@@ -15,7 +15,8 @@ import { t as i18nT } from '../i18n'
 import { useAppStore } from './useAppStore'
 import { useWhiteboardStore } from './useWhiteboardStore'
 import { getTransport } from '../transport'
-import { setBoardOpenHandler, setBoardPublishedHandler, type BoardOpenRequest } from '../lib/boardBridge'
+import { bridge } from '../lib/bridge'
+import { setBoardOpenHandler, setBoardPublishedHandler, setBoardTabClosedHandler, type BoardOpenRequest } from '../lib/boardBridge'
 import type { ArtifactBoard, ArtifactBoardGetReply, ArtifactGetReply } from '../transport/types'
 import {
   boardFromWire,
@@ -44,6 +45,14 @@ import {
 } from '../lib/board'
 import { applyBoardOps, type BoardElementOp, type BoardOp, type BoardOpsResult } from '../lib/boardOps'
 import { applyBoardTemplate, isBoardTemplateId, type BoardTemplateId } from '../lib/boardTemplates'
+import {
+  liveKeyOf,
+  nextLiveState,
+  type LiveEvent,
+  type LiveSession,
+  type LiveState,
+  type LiveTarget,
+} from '../lib/liveView'
 import { artifactSrcPath } from '../lib/artifactTab'
 import {
   clampZoom,
@@ -132,6 +141,15 @@ export interface BoardState {
   selection: string[]
   /** 双击进过哪个 ArtifactNode：Board 收起后右栏用它显示「返回白板」。 */
   focusedNodeId?: string
+  /**
+   * LiveView 会话（计划 §3.3）：`liveByBoard` 是真值表（键 = boardId），`live` 是当前板的
+   * 镜像。为什么两份：单例判定要按板查（切板不能串会话），而组件只想订阅「当前这个」——
+   * 每次渲染都从 record 里取会让每个消费者各自算一遍，且拿不到稳定的引用。
+   *
+   * 只有 `enterLive` 的 `commitLive` 一处写它们，两者不会分叉。
+   */
+  liveByBoard: Record<string, LiveSession>
+  live?: LiveSession
   /** 文档真的从 board.json 落地过。保存闸门只认它 —— 加载中的空骨架不是用户的板。 */
   ready: boolean
   loading: boolean
@@ -202,8 +220,30 @@ export interface BoardState {
    * version=0（follow latest）时**先解析 latest 再打开**（见实现）：`artifact:<id>` 这条
    * srcPath 本来就是"跟随最新"，但预览宿主需要具体版本号；解析不出来（产物已删/列表没拉
    * 且 bridge 也查不到）就留在 Board 上给错误，绝不打开一个空白页。
+   *
+   * A0 起它只是 `enterLive` 的同名薄壳（计划 §6.2）：现有 e2e / 调用点一行都不用改。
    */
   focusNode: (nodeId: string, opts?: { design?: boolean; entry?: string }) => void
+  /**
+   * 进入 LiveView（A0 的唯一入口）。语义与旧 `focusNode` 一致，额外维护 live 会话：
+   * epoch 守卫、viewId 回填、状态机、崩溃/发布/关闭的收尾。
+   */
+  enterLive: (nodeId: string, opts?: { design?: boolean; entry?: string }) => Promise<void>
+  /**
+   * 退出 LiveView（返回 Board / 关标签 / 关板共用）。
+   *
+   * `toBoard=false` 用于「切到另一个节点」：会话还要继续，只是先把旧视图隐藏。
+   * 视图**不销毁**（Q3 的池化 + TTL 休眠由 embed.ts 的空闲扫描执行，见 §16.1-3）。
+   */
+  exitLive: (opts?: { toBoard?: boolean; reason?: 'user' | 'tab-closed' | 'board-closed' }) => void
+  /** 重载当前 live 视图（崩溃后同 id 重建；正常态 = reload）。 */
+  reloadLive: () => Promise<void>
+  /** 低层写入口：直接置状态（事件驱动的路径请走内部 `liveEvent`，它会校验转移）。 */
+  setLiveState: (state: LiveState, patch?: Partial<LiveSession>) => void
+  /** 视图渲染进程崩了：置 crashed 并留下原因（其它视图不受影响）。 */
+  onLiveCrash: (reason: string) => void
+  /** 产物发布了新版本：Q2 口径 —— **不自动跳**，只提示有新版本（pinned 与 follow 一致）。 */
+  onLivePublished: (artifactId: string, version: number) => void
 
   setAskOpen: (open: boolean) => void
   /** 排一条待自动提交的 Ask（评论）；BoardAsk 消费后必须调 `setBoardAskDraft(undefined)` 清空。 */
@@ -354,6 +394,149 @@ const coverKey = coverKeyFor
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
+}
+
+// —— LiveView 会话句柄（计划 §15.9）——
+//
+// 为什么要有这张表：`focusNode` 当年有两个裸 `setTimeout`（等能力对象、短重试），
+// 用户快速连点两个节点时**旧节点的回调仍会执行**，把 toggleArtifactDesign 打到已经
+// 失焦的 srcPath 上（表现是「点 A 结果 B 进了设计模式」）。这里把会话用到的定时器
+// 与订阅全部记账，退出时先清句柄再收视图 —— 顺序反了会出现「视图已销毁、回调又回来
+// 写一个已失效的 srcPath」。
+interface LiveHandles {
+  timers: Set<ReturnType<typeof setTimeout>>
+  unsub: Array<() => void>
+}
+
+const liveHandles = new Map<string, LiveHandles>() // key = boardId
+
+/**
+ * 会话世代（单调递增，不进 state）。
+ *
+ * 为什么单独一个计数器而不是读 `live.epoch + 1`：`enterLive` 在 `await resolveLiveVersion`
+ * 之后才写会话，两个并发进入会读到同一个"当前 epoch"，于是都以为自己是最新的。
+ * 计数器在 await **之前**取值，后来者必然更大，前者自然作废。
+ */
+let liveEpochSeq = 0
+
+function liveHandlesFor(boardId: string): LiveHandles {
+  const key = boardId || ''
+  let h = liveHandles.get(key)
+  if (!h) {
+    h = { timers: new Set(), unsub: [] }
+    liveHandles.set(key, h)
+  }
+  return h
+}
+
+/** 登记一个会话定时器：fire 时若 epoch 变了就丢弃（不执行副作用）。 */
+function liveTimeout(boardId: string, epoch: number, fn: () => void, ms: number): void {
+  const h = liveHandlesFor(boardId)
+  const id = setTimeout(() => {
+    h.timers.delete(id)
+    // 会话可能已经被退出/切走：epoch 对不上 = 这次回调已经过期。
+    if ((useBoardStore.getState().live?.epoch ?? -1) !== epoch) return
+    fn()
+  }, ms)
+  h.timers.add(id)
+}
+
+/** 释放一块板的全部句柄（退出 / 关板 / 切板共用）。 */
+function releaseLiveHandles(boardId: string): void {
+  const h = liveHandles.get(boardId)
+  if (!h) return
+  for (const t of h.timers) clearTimeout(t)
+  h.timers.clear()
+  for (const fn of h.unsub) {
+    try { fn() } catch { /* 解绑失败不该阻断退出 */ }
+  }
+  h.unsub.length = 0
+  liveHandles.delete(boardId)
+}
+
+/**
+ * 写当前会话（`liveByBoard` 是真值表，`live` 是当前板的镜像）。
+ *
+ * 唯一写入口：任何地方自己 set `live` 都会让两份状态分叉，而分叉的表现是
+ * 「返回条还在、会话其实已经关了」这种只在特定顺序下出现的鬼影。
+ */
+function commitLive(session: LiveSession | undefined): void {
+  useBoardStore.setState((st) => {
+    const boardId = liveKeyOf({ boardId: st.source?.artifactId ?? '' })
+    const liveByBoard = { ...st.liveByBoard }
+    if (boardId) {
+      if (session) liveByBoard[boardId] = session
+      else delete liveByBoard[boardId]
+    }
+    return { liveByBoard, live: session }
+  })
+}
+
+/**
+ * 按事件推进会话（校验转移）。
+ *
+ * 非法转移**不静默吞**：打一条 warn 并保持原状态（§15.3）。为什么不是抛错：这些事件
+ * 来自 Electron 的异步推送（导航/崩溃/可见性），抛错会打断事件处理链，把一次状态机
+ * 毛刺升级成"后续事件全部丢失"。
+ */
+function liveEvent(ev: LiveEvent, patch?: Partial<LiveSession>): void {
+  const cur = useBoardStore.getState().live
+  if (!cur) return
+  const next = nextLiveState(cur.state, ev)
+  if (!next) {
+    console.warn('[live] 非法转移，已忽略', cur.state, ev.type)
+    return
+  }
+  commitLive({
+    ...cur,
+    ...patch,
+    state: next,
+    ...(next === cur.state ? {} : { since: Date.now() }),
+  })
+}
+
+/**
+ * 版本解析（计划 §15.8）：pin 直接用；follow 先查产物列表（不花 IPC），再退 bridge。
+ *
+ * 为什么不复用 `focusNode` 里的那段：它把「解析 + 打开 + 回滚」写在一起，而
+ * enterLive 需要先拿到版本才能建 target（srcPath 由 resolvedVersion 决定）。
+ */
+async function resolveLiveVersion(
+  ref: { artifactId: string; version: number },
+): Promise<{ ok: true; version: number } | { ok: false; error: string }> {
+  if (!isFollowLatest(ref)) {
+    return ref.version > 0 ? { ok: true, version: ref.version } : { ok: false, error: 'BAD_REF' }
+  }
+  const known = latestVersionOf(useAppStore.getState().artifacts.items, ref.artifactId)
+  if (known > 0) return { ok: true, version: known }
+  const r = await useAppStore.getState().getArtifact(ref.artifactId)
+  const latest = r.ok ? Number(r.artifact?.latest ?? 0) : 0
+  return latest > 0 ? { ok: true, version: latest } : { ok: false, error: r.error ?? 'NO_VERSION' }
+}
+
+/**
+ * 按 srcPath 反查视图池 id（计划 §15.8）。
+ *
+ * 为什么要轮询：`openArtifactTab` 的回执里没有 id，而 embed-nav 的推送晚于回执 ——
+ * 读一次就走会永远拿到空 id（于是「打开中」永远不结束）。
+ */
+function viewIdFor(boardId: string, epoch: number, srcPath: string, timeoutMs = 3000): void {
+  const t0 = Date.now()
+  const step = (): void => {
+    const cur = useBoardStore.getState().live
+    if (!cur || cur.epoch !== epoch) return
+    const tp = useAppStore.getState().embedNav?.targets?.find((x) => x.srcPath === srcPath && !x.sleeping)
+    if (tp?.id) {
+      // 还在 mounting：按事件推进（mounting→loading）。已经更靠后（导航事件先到、状态已
+      // 落定）就只补 id，不把状态往回拽。
+      if (cur.state === 'mounting') liveEvent({ type: 'VIEW_CREATED', viewId: tp.id }, { viewId: tp.id })
+      else if (!cur.viewId) commitLive({ ...cur, viewId: tp.id })
+      return
+    }
+    if (Date.now() - t0 > timeoutMs) return // 空 id = 停在「仍在加载…」，UI 已有出口（返回条可中止）
+    liveTimeout(boardId, epoch, step, 50)
+  }
+  step()
 }
 
 // —— 节点生命周期健康（P1-6）——
@@ -714,6 +897,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
     askOpen: false,
     agentBusy: false,
     agentNote: '',
+    liveByBoard: {},
+    live: undefined,
 
     openArtifact: async (req) => {
       const seq = beginDoc()
@@ -721,10 +906,15 @@ export const useBoardStore = create<BoardState>((set, get) => {
       useWhiteboardStore.getState().closeWhiteboard()
       // 换板 = 旧映射作废（nodeId 只在它自己那块板上唯一）。
       useAppStore.getState().clearBoardFocus()
+      // 换板 = 旧 LiveView 会话作废：句柄先收（回调不许再落到新板上），再丢掉旧会话。
+      // 视图本身按池规则留着（它属于旧板，用户可能回去）；休眠由 embed.ts 的 TTL 扫描管。
+      for (const boardId of Object.keys(get().liveByBoard)) releaseLiveHandles(boardId)
       clearAgentBusy()
       set({
         open: true,
         source: { ...req },
+        liveByBoard: {},
+        live: undefined,
         // 关键：await 之前清空。否则加载期间上一块板的节点仍然可点、可拖、可双击。
         board: emptyBoard(),
         viewport: { ...DEFAULT_VIEWPORT },
@@ -978,6 +1168,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
       beginDoc()
       // FocusView 映射随板作废：留着会让旧标签的 DOM 选区继续被当成「这块板上的节点」。
       useAppStore.getState().clearBoardFocus()
+      // 会话收尾：先把句柄清掉再写 closed（顺序反了，回调会在会话关掉之后仍改 store）。
+      if (s.live && s.live.state !== 'closed') liveEvent({ type: 'BOARD_CLOSED' })
+      if (s.source) releaseLiveHandles(s.source.artifactId)
       clearAgentBusy()
       set({
         open: false,
@@ -989,6 +1182,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
         boardAskDraft: undefined,
         agentNote: '',
         note: '',
+        live: undefined,
+        liveByBoard: {},
         // 健康表随板作废（与 openArtifact 的预清空对称）：关板后旧 nodeId 不该继续
         // 出现在任何计数里，重新打开时会重算。
         artifactNodeHealth: {},
@@ -1002,24 +1197,33 @@ export const useBoardStore = create<BoardState>((set, get) => {
       const s = get()
       // 没有来源 = 从来没有一块板（或已关闭到无文档），返回一个空壳没有意义。
       if (!s.source) return
-      // 回到画布 = 离开 FocusView：映射失效（画布上的选区由 BoardStore.selection 表达）。
-      useAppStore.getState().clearBoardFocus()
-      set({ open: true, focusedNodeId: undefined, error: '' })
-      useAppStore.getState().setRightMaximized(true)
+      // 回到画布 = 离开 FocusView。A0 起统一走 exitLive：它会先收句柄、再隐藏原生视图
+      //（只隐藏不销毁）、清映射，然后才把页面还给画布 —— 顺序错了会出现"先销毁视图、
+      // 再收到选区事件、写入已失效 srcPath 的 ref"（§3.3 的清理顺序）。
+      get().exitLive({ toBoard: true, reason: 'user' })
     },
 
+    // —— LiveView（A0）：focusNode 是同名薄壳，实现在 enterLive ——
+    //
+    // 为什么保留 `focusNode` 这个名字：画布双击、选区条、「打开」「设计」按钮、键盘
+    // Enter 与原生 e2e 都调它。换名字等于把一条已经验收的链路重开一遍，而语义没变。
     focusNode: (nodeId, opts) => {
+      void get().enterLive(nodeId, opts)
+    },
+
+    enterLive: async (nodeId, opts) => {
       const s = get()
       const node = s.board.nodes.find((n) => n.id === nodeId)
       if (!node || !isArtifactNode(node)) return
       const ref = node.artifact
-      const seq = docSeq
       const boardId = s.source?.artifactId ?? ''
-      // 入口失效的节点不许进 FocusView（P1-6）：预览宿主会 404 出一张空白页，用户只
-      // 会觉得"这个产物坏了"。明确说清"那块板不在这一版里"，并把修复动作留在板上
-      // （打开默认入口 / 选择画板）—— 那两个动作会带着 entry 覆盖再走一次这里。
-      const health = s.artifactNodeHealth[node.id]
+      if (!boardId) return
+      const seq = docSeq
       const entry = normEntryPath(opts?.entry) || ref.entry
+      const health = s.artifactNodeHealth[node.id]
+      // 入口失效的节点不许进 LiveView（P1-6）：预览宿主会 404 出一张空白页，用户只
+      // 会觉得"这个产物坏了"。明确说清"那块板不在这一版里"，并把修复动作留在板上
+      //（打开默认入口 / 选择画板）—— 那两个动作会带着 entry 覆盖再走一次这里。
       if (!opts?.entry && health?.entry === 'missing') {
         set({
           selection: [node.id],
@@ -1028,109 +1232,201 @@ export const useBoardStore = create<BoardState>((set, get) => {
         })
         return
       }
-
-      // 真正打开标签的那一步：此刻 effective 已经解析好（>0），不会开一个空白页。
-      const start = (effective: number): void => {
-        if (seq !== docSeq || !get().source) return
-        // 先收起 Board 页：右栏要让位给产物标签（Phase 2A 的 FocusView = 现有 Artifact 标签）。
-        set({ focusedNodeId: node.id, selection: [node.id], open: false, note: '', error: '' })
-        // SelectionRef 接线（Phase 3 §5.5）：把「标签 srcPath → 板上节点」写进 App store。
-        // 两个键都写：`@0` 的语义路径（follow latest = 没有版本键，发布后 rebase 会切到
-        // 它）与解析后的 `@latest`（此刻实际打开的标签），两者指向同一个节点 —— 身份是
-        // 节点，不是标签。没有 source 就不写（宁可没有映射，也不给一条 boardId 为空的
-        // ref：那会让 Ask 指向一块不存在的板）。
-        if (boardId) {
-          useAppStore.getState().setBoardFocus({
-            srcPaths: [
-              artifactSrcPath(ref.artifactId, ref.version),
-              artifactSrcPath(ref.artifactId, effective),
-            ],
-            boardId,
-            nodeId: node.id,
-          })
+      // 版本被回收（计划 §9 的 pruned / 验收 L5）：双击**不建视图**。
+      // 建了就是一张 404 空白页，而用户没有任何东西能把"白屏"和"这一版已被保留策略
+      // 回收"联系起来。出口留在节点上（打开最新版 / 改为跟随最新）。
+      if (health?.version === 'pruned') {
+        set({ selection: [node.id], note: '', error: i18nT('bd.live.prunedBlocked') })
+        return
+      }
+      // 单例（§3.3）：同一块板同一时刻只有一个会话。切节点 = 先释放旧视图（**不销毁**，
+      // 池子留着），再把 epoch 推一格 —— 旧节点那条链上的定时器与迟到回包都会因为
+      // epoch 对不上被丢弃（§15.9 的反例正是这里：两个裸 setTimeout 会把设计模式
+      // 打到已经失焦的 srcPath 上）。
+      if (s.live && s.live.target.nodeId !== nodeId) get().exitLive({ toBoard: false, reason: 'user' })
+      const epoch = ++liveEpochSeq
+      const resolved = await resolveLiveVersion(ref)
+      if (seq !== docSeq || !get().source) return
+      // 等待期间用户又点了别的节点 / 退出了：这一次的结果作废（不写 store、不开标签）。
+      if (epoch !== liveEpochSeq) return
+      if (!resolved.ok) {
+        // 拿不到 latest 就不打开（空白预览页比"留在板上看错误"更糟）。
+        set({
+          selection: [node.id],
+          note: '',
+          error: i18nT('bd.focusLatestUnknown').replace('{err}', resolved.error),
+        })
+        return
+      }
+      const srcPath = artifactSrcPath(ref.artifactId, resolved.version)
+      const target: LiveTarget = {
+        boardId,
+        nodeId: node.id,
+        artifactId: ref.artifactId,
+        version: ref.version,
+        resolvedVersion: resolved.version,
+        entry,
+        srcPath,
+        sid: useAppStore.getState().activeSessionId ?? '',
+      }
+      commitLive({ target, state: 'mounting', epoch, since: Date.now() })
+      // 先收起 Board 页：右栏要让位给产物标签（Phase 2A 的 FocusView = 现有 Artifact 标签）。
+      set({ focusedNodeId: node.id, selection: [node.id], open: false, note: '', error: '' })
+      // SelectionRef 接线（Phase 3 §5.5）：把「标签 srcPath → 板上节点」写进 App store。
+      // 两个键都写：`@0` 的语义路径（follow latest = 没有版本键，发布后 rebase 会切到
+      // 它）与解析后的 `@latest`（此刻实际打开的标签），两者指向同一个节点 —— 身份是
+      // 节点，不是标签。
+      useAppStore.getState().setBoardFocus({
+        srcPaths: [artifactSrcPath(ref.artifactId, ref.version), srcPath],
+        boardId,
+        nodeId: node.id,
+      })
+      let r: { ok: boolean; error?: string }
+      try {
+        r = await useAppStore.getState().openArtifactTab(ref.artifactId, { version: resolved.version, entry })
+      } catch (e) {
+        r = { ok: false, error: errText(e) }
+      }
+      if (epoch !== liveEpochSeq) return
+      if (!r.ok) {
+        // 打开失败：回到 Board 并把原因贴上去 —— 不能把用户留在一块白页上。
+        commitLive(undefined)
+        useAppStore.getState().clearBoardFocus()
+        set({
+          open: true,
+          focusedNodeId: undefined,
+          error: i18nT('bd.focusFail').replace('{err}', r.error ?? ''),
+        })
+        return
+      }
+      // 回执到了：mounting → loading。视图 id 由 viewIdFor 反查后补上（回执里没有 id，
+      // 而 embed-nav 的推送晚于回执，所以必须短轮询）。
+      const afterOpen = get().live
+      if (afterOpen && afterOpen.epoch === epoch && afterOpen.state === 'mounting') {
+        liveEvent({ type: 'VIEW_CREATED', viewId: '' })
+      }
+      viewIdFor(boardId, epoch, srcPath)
+      if (!opts?.design) return
+      // 「设计」直接进 Design Mode：等 openArtifactTab 把能力对象写进 store 后再开。
+      // 刚建好的视图可能还没进池，前几次拿不到就短重试；能力为 none 时如实说原因，
+      // 不把按钮点成"按下了但没反应"。两个定时器都过 liveTimeout（epoch 守卫）。
+      const enable = (attempt = 0): void => {
+        const d = useAppStore.getState().artifactDesign[srcPath]
+        if (!d) {
+          if (attempt < 12) liveTimeout(boardId, epoch, () => enable(attempt + 1), 80)
+          return
         }
-        void useAppStore
-          .getState()
-          .openArtifactTab(ref.artifactId, { version: effective, entry })
-          .then((res) => {
-            if (res.ok) {
-              if (!opts?.design) return
-              // 「设计」直接进 Design Mode：等 openArtifactTab 把能力对象写进 store 后再开。
-              // 刚建好的视图可能还没进池，前几次拿不到就短重试；能力为 none 时如实说原因，
-              // 不把按钮点成"按下了但没反应"。
-              const srcPath = artifactSrcPath(ref.artifactId, effective)
-              const enable = (attempt = 0): void => {
-                const d = useAppStore.getState().artifactDesign[srcPath]
-                if (!d) {
-                  if (attempt < 12) setTimeout(() => enable(attempt + 1), 80)
-                  return
-                }
-                if (d.capability.mode === 'none' || d.capability.editable === false) {
-                  useAppStore.getState().showToast(i18nT('bd.design.unsupported'), 'error')
-                  return
-                }
-                if (d.wanted || d.enabled) return
-                void useAppStore.getState().toggleArtifactDesign(srcPath)
-              }
-              setTimeout(() => enable(), 60)
-              return
-            }
-            // 打开失败：回到 Board 并把原因贴上去 —— 不能把用户留在一块白页上。
-            if (seq !== docSeq || !get().source) return
-            useAppStore.getState().clearBoardFocus()
-            set({
-              open: true,
-              focusedNodeId: undefined,
-              error: i18nT('bd.focusFail').replace('{err}', res.error ?? ''),
-            })
-          })
-          .catch((e: unknown) => {
-            if (seq !== docSeq || !get().source) return
-            useAppStore.getState().clearBoardFocus()
-            set({ open: true, focusedNodeId: undefined, error: i18nT('bd.focusFail').replace('{err}', errText(e)) })
-          })
+        if (d.capability.mode === 'none' || d.capability.editable === false) {
+          useAppStore.getState().showToast(i18nT('bd.design.unsupported'), 'error')
+          return
+        }
+        if (d.wanted || d.enabled) return
+        void useAppStore.getState().toggleArtifactDesign(srcPath)
       }
-
-      // 钉住的版本：直接开，和 P0-4 之前完全一致（旧 Board 行为不变）。
-      if (!isFollowLatest(ref)) {
-        start(ref.version)
-        return
-      }
-
-      // follow latest：先用产物列表里的 latest（不花 IPC）。列表只带 latest，绝大多数
-      // 时候这里就能命中 —— 命中时全程同步，用户感知不到多了一步。
-      const known = latestVersionOf(useAppStore.getState().artifacts.items, ref.artifactId)
-      if (known > 0) {
-        start(known)
-        return
-      }
-
-      // 列表没拉到（重启恢复/别的会话/刚发布）：显式问一次 bridge。
-      // 仍然拿不到就不打开（空白预览页比"留在板上看错误"更糟），走现有错误路径。
-      set({ selection: [node.id], note: '' })
-      void useAppStore
-        .getState()
-        .getArtifact(ref.artifactId)
-        .then((r) => {
-          if (seq !== docSeq || !get().source) return
-          const latest = r.ok ? Number(r.artifact?.latest ?? 0) : 0
-          const effective = resolvedArtifactVersion(ref, latest)
-          if (effective > 0) {
-            start(effective)
-            return
-          }
-          // 产物没了 / 版本被 GC：不打开空白页，留在 Board 上说清原因。
-          set({
-            error: i18nT('bd.focusLatestUnknown').replace('{err}', r.error ?? ''),
-            note: '',
-          })
-        })
-        .catch((e: unknown) => {
-          if (seq !== docSeq || !get().source) return
-          set({ error: i18nT('bd.focusLatestUnknown').replace('{err}', errText(e)) })
-        })
+      liveTimeout(boardId, epoch, () => enable(), 60)
     },
 
+    exitLive: (opts) => {
+      const s = get()
+      const toBoard = opts?.toBoard !== false
+      const reason = opts?.reason ?? 'user'
+      const live = s.live
+      const boardId = s.source?.artifactId ?? ''
+      if (!live) {
+        // 幂等：返回条可能被点两次，或者会话已经因为关标签收尾了 —— 只要还在
+        // FocusView 里就仍然要把页面还给画布。
+        if (toBoard && s.source && !s.open) set({ open: true, focusedNodeId: undefined })
+        return
+      }
+      // ① 句柄先收（§15.9 的顺序）：定时器与订阅不许在视图收掉之后还改 store。
+      if (boardId) releaseLiveHandles(boardId)
+      // ② 隐藏原生视图：视图**保活**（池化 + TTL 休眠），但绝不能浮在 Board 上面。
+      //    这里退回全局 embedHide（§7.2 的「否则退回 embedHide」）：同一时刻只有一个
+      //    live 视图，按 id 的可见性入口属于 B1，本阶段不新增 IPC。
+      void bridge?.embedHide?.()
+      // ③ 映射：只在真的回板 / 关闭时清。切节点时新会话马上会重写它，先清反而让
+      //    返回条闪一下。
+      if (toBoard || reason !== 'user') useAppStore.getState().clearBoardFocus()
+      // ④ 会话状态
+      if (reason === 'board-closed') {
+        liveEvent({ type: 'BOARD_CLOSED' })
+      } else if (reason === 'tab-closed') {
+        liveEvent({ type: 'TAB_CLOSED' })
+      } else if (nextLiveState(live.state, { type: 'HIDE' })) {
+        // crashed / publishing 之类没有 HIDE 出边的状态：保持原状态（崩溃现场是证据，
+        // 回到板上仍然要显示「页面已停止」），不硬拽成 ready。
+        liveEvent({ type: 'HIDE' })
+      }
+      // ⑤ 页面归属
+      if (reason === 'board-closed') return
+      set({
+        open: toBoard,
+        focusedNodeId: undefined,
+        ...(reason === 'tab-closed' ? { note: i18nT('bd.live.tabClosed') } : {}),
+      })
+      if (toBoard) useAppStore.getState().setRightMaximized(true)
+    },
+
+    reloadLive: async () => {
+      const live = get().live
+      if (!live) return
+      if (!nextLiveState(live.state, { type: 'RELOAD' })) {
+        console.warn('[live] 当前状态不能重载', live.state)
+        return
+      }
+      liveEvent({ type: 'RELOAD' })
+      const viewId = live.viewId
+      if (!viewId) return
+      // 同 id 重建（崩溃）或 reload（正常）：不新建标签，用户的标签身份不变。
+      let err = ''
+      try {
+        const r = await bridge?.embedReloadTarget?.(viewId)
+        if (!r?.ok) err = r?.error ?? ''
+      } catch (e) {
+        err = errText(e)
+      }
+      if (!err) return
+      const cur = get().live
+      if (!cur || cur.epoch !== live.epoch) return
+      liveEvent({ type: 'LOAD_FAIL', error: err }, { error: { code: 'RELOAD_FAIL', message: err, at: Date.now() } })
+    },
+
+    setLiveState: (state, patch) => {
+      const cur = get().live
+      if (!cur) return
+      commitLive({ ...cur, ...patch, state, ...(state === cur.state ? {} : { since: Date.now() }) })
+    },
+
+    onLiveCrash: (reason) => {
+      const cur = get().live
+      // crashed 是终态里的"可恢复终态"：重复事件只更新原因，不重播（role=alert 只播一次）。
+      if (!cur || cur.state === 'crashed' || cur.state === 'closed') return
+      const error = { code: 'PROCESS_GONE', message: reason, at: Date.now() }
+      if (nextLiveState(cur.state, { type: 'PROCESS_GONE', reason })) {
+        liveEvent({ type: 'PROCESS_GONE', reason }, { error })
+      } else if (nextLiveState(cur.state, { type: 'LOAD_FAIL', error: reason })) {
+        // mounting 没有 PROCESS_GONE 出边（视图还没建出来）：按"加载失败"收尾。
+        liveEvent({ type: 'LOAD_FAIL', error: reason }, { error })
+      } else {
+        // 其它状态（pruned/closed）不收崩溃事件：视图已经不该存在了。
+        console.warn('[live] 当前状态不收崩溃事件', cur.state)
+      }
+    },
+
+    onLivePublished: (artifactId, version) => {
+      const cur = get().live
+      if (!cur || !artifactId || !(version > 0)) return
+      if (cur.target.artifactId !== artifactId) return
+      if (version <= cur.target.resolvedVersion) return
+      // Q2（2026-11-22 决策）：follow latest 节点在别处发布后**不自动跳**，只提示
+      // "有新版本"，用户点重载才换。pinned 节点同理 —— 静默换版会让"我正在看 v3"
+      // 变成"我以为是 v3 其实在看 v5"。
+      const notice = { code: 'NEW_VERSION', message: String(version), at: Date.now() }
+      // 闲置态（已经回到板上）顺带进 stale；正在看/正在编辑时只记提示，不动状态 ——
+      // 把 editing 拽成 stale 会让设计工具条凭空消失。
+      if (cur.state === 'ready') get().setLiveState('stale', { error: notice })
+      else commitLive({ ...cur, error: notice })
+    },
     setAskOpen: (open) => set({
       askOpen: open,
       agentNote: open ? get().agentNote : '',
@@ -1764,4 +2060,81 @@ useAppStore.subscribe((s, prev) => {
   const st = useBoardStore.getState()
   if (!st.source || !st.ready) return
   void st.refreshNodeHealth()
+})
+// —— LiveView（A0）：事件接线 ——
+//
+// 三个来源都是「别的 store / 主进程知道、Board store 不该反过来 import」的信号，
+// 所以统一走 boardBridge 的单向注册表（与 setBoardOpenHandler 同一套纪律）。
+
+// ① 关掉 FocusView 的产物标签 = 回 Board（Q4）。不接这条，用户关掉标签后会停在一块
+//    空面板上，而会话还以为自己 live 着（G3）。
+setBoardTabClosedHandler((srcPath) => {
+  const st = useBoardStore.getState()
+  const live = st.live
+  if (!live || live.state === 'closed') return
+  // 只认当前会话的那条标签：别的产物标签被关与 LiveView 无关。
+  if (live.target.srcPath !== srcPath) return
+  st.exitLive({ toBoard: true, reason: 'tab-closed' })
+})
+
+// ② embed-nav → 状态机（§15.4：渲染层只能从 embed 事件知道 ready / crashed / 可见性）。
+//
+// 为什么不塞进 useAppStore 的 onEmbedNav：那条回调在 App store 里，而 Board store 是
+// 它的下游（反向 import 会成环）。订阅只看引用（embed-nav 每次推送都换新对象），
+// 与下面 artifacts.items 的订阅同一种写法，成本是一次引用比较。
+useAppStore.subscribe((s, prev) => {
+  if (s.embedNav === prev.embedNav) return
+  const nav = s.embedNav
+  if (!nav) return
+  const st = useBoardStore.getState()
+  const live = st.live
+  if (!live || live.state === 'closed') return
+  const tp = nav.targets.find((x) => x.srcPath === live.target.srcPath)
+  // 视图不在池里：可能是标签还没接进来（viewIdFor 还在轮询），也可能是被真关掉了
+  //（那条走 ① 的标签关闭通知）。这里不猜。
+  if (!tp) return
+  if (tp.sleeping) {
+    // 休眠 = 渲染进程已销毁、条目还在（标签身份不变）。会话保持现状：下次进入会
+    // reviveEntry（同 id）。**不**把状态推成 crashed —— 休眠不是崩溃。
+    return
+  }
+  if (tp.restoring) {
+    if (live.state !== 'mounting' && live.state !== 'loading' && live.state !== 'reloading') {
+      st.setLiveState('loading')
+    }
+    return
+  }
+  // 还在加载：骨架态，别提前报 ready（about:blank 的首帧不是"页面到了"）。
+  if (tp.loading) return
+  if (!tp.url || tp.url === 'about:blank') return
+  const cur = useBoardStore.getState().live
+  if (!cur) return
+  if (cur.state === 'mounting' || cur.state === 'loading' || cur.state === 'reloading') {
+    liveEvent({ type: 'DOC_COMMITTED' })
+  }
+  const after = useBoardStore.getState().live
+  if (!after) return
+  if (tp.visible && after.state === 'ready') liveEvent({ type: 'SHOW' })
+  else if (!tp.visible && after.state === 'live') liveEvent({ type: 'HIDE' })
+})
+// ④ 设计态 → 状态机（DESIGN_ON / DESIGN_OFF / APPLY）。
+//
+// 判据只认**当前 live 会话那条 srcPath** 的设计态：别的标签开没开设计模式与这个会话
+// 无关。转移用 nextLiveState 先问一次再发 —— 页面还没落定时开设计模式（loading）本来
+// 就是非法转移，静默忽略比每次打一条 warn 干净（真正的非法转移仍由 liveEvent 记日志）。
+useAppStore.subscribe((s, prev) => {
+  const live = useBoardStore.getState().live
+  if (!live) return
+  const src = live.target.srcPath
+  const d = s.artifactDesign[src]
+  const pd = prev.artifactDesign[src]
+  if (d !== pd) {
+    const ev: LiveEvent | null = d?.enabled && !pd?.enabled
+      ? { type: 'DESIGN_ON' }
+      : (!d?.enabled && pd?.enabled ? { type: 'DESIGN_OFF' } : null)
+    if (ev && nextLiveState(live.state, ev)) liveEvent(ev)
+  }
+  const busy = s.artifactDesignBusy[src] === true
+  const prevBusy = prev.artifactDesignBusy[src] === true
+  if (busy && !prevBusy && nextLiveState(live.state, { type: 'APPLY' })) liveEvent({ type: 'APPLY' })
 })
