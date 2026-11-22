@@ -11,7 +11,7 @@ import { FilePreviewTab } from './FilePreview'
 import { EditorConfirm } from './EditorConfirm'
 import { fileUrlToPath } from '../lib/filePaths'
 import { artifactIdOfSrc } from '../lib/artifactTab'
-import { isLiveActive, liveBadgeOf } from '../lib/liveView'
+import { escLayerOf, isLiveActive, liveBadgeOf } from '../lib/liveView'
 import { activeTabOf, pluginEntrySpec } from '../lib/rightPanel'
 import { getSurface, subscribeSurfaces } from '../surfaces/registry'
 import { SurfaceBoundary, SurfaceTombstone } from '../surfaces/SurfaceBoundary'
@@ -26,6 +26,7 @@ import type {} from '../lib/fileStatus'
 import { copyText } from '../lib/clipboard'
 import { useLang, useT } from '../i18n'
 import { bridge } from '../lib/bridge'
+import { OVERLAY_SELECTOR, useUiModalOpen } from '../lib/uiOverlay'
 import { useWhiteboardStore } from '../store/useWhiteboardStore'
 import WhiteboardPage from './whiteboard/WhiteboardPage'
 import { GridIcon, SparkleIcon } from './whiteboard/icons'
@@ -174,6 +175,14 @@ function panelFallback(tab: TabInstance, scope: string): ReactNode {
 // ref + state + panelMenuOpen 镜像，backdrop 与 Escape 也只写一份。
 type PanelMenu = 'add' | 'more' | 'overflow' | null
 
+/**
+ * 「宿主有浮层开着」的判据：菜单（`role=menu`，本仓库所有宿主菜单都带这个 role 且都是
+ * 条件渲染）+ uiOverlay 的那份覆盖层名单（光标浮层 / 灯箱 / 设置浮层）。
+ *
+ * 与 lib/uiOverlay.ts 同源而不是各写一份：新加一个浮层只补一处，另一处不会静默漏判。
+ */
+const HOST_POPUP_SELECTOR = `[role="menu"], ${OVERLAY_SELECTOR}`
+
 export default function RightPanel({ maximized = false }: { maximized?: boolean }) {
   const t = useT()
   // R16b：入口标题可能是 `{ zh, en }`，语言在**渲染点**选（快照里留声明本身 ——
@@ -196,9 +205,14 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   // A0 起判据是 **live 会话**（`!!s.live` 且未 closed），不再是 `focusedNodeId`：
   // 后者只记"进过哪个节点"，关标签/关板时没人清它，于是会出现"标签已经没了、返回条
   // 还在"（G3）。会话是唯一真值：标签被关会把它收尾成 closed（见 closeTabNow 的通知）。
-  const liveState = useBoardStore((s) => s.live?.state)
+  const liveSession = useBoardStore((s) => s.live)
+  const liveState = liveSession?.state
   const liveBadge = liveBadgeOf(liveState)
   const boardFocused = isLiveActive(liveState)
+  // 属性面板的展开态在 store 里（键 = artifactId，与版本无关）：A3 的 Esc 分层要按它先收面板。
+  const liveArtifactId = liveSession?.target.artifactId ?? ''
+  const liveDesignPanelOpen = useAppStore((s) => (liveArtifactId ? s.artifactDesignPanelOpen[liveArtifactId] === true : false))
+  const uiModalOpen = useUiModalOpen()
   const boardAskOpen = useBoardStore((s) => s.askOpen)
   const artifactDesignMap = useAppStore((s) => s.artifactDesign)
   const browserConfig = useAppStore((s) => s.browserConfig)
@@ -235,6 +249,70 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   const boardFocusVisible = boardFocused && !boardOpen
     && (tabs.some((x) => x.kind === 'web' && !!x.srcPath && !!boardFocusMap[x.srcPath])
       || liveState === 'mounting' || liveState === 'loading')
+  // —— A3：Esc 分层（计划 §11.1 / §16.1-5）——
+  //
+  // 顺序（宿主层）：属性面板 → Ask dock → 退出 LiveView；页面内的层（评论 composer /
+  // 选区）不在这条链上，由 inspector.js 自己的捕获链处理（§16.1-5 的明确边界：原生
+  // 视图拿到焦点后宿主收不到 keydown，本阶段不新增 before-input-event 转发）。
+  //
+  // 两个坑，都踩过：
+  //   ① **不能用 `e.defaultPrevented` 当消费标记**。我们在 document 的**捕获**阶段，
+  //      而 React 17+ 把 onKeyDown 挂在**根容器**的冒泡阶段 —— 捕获永远先到，
+  //      标记永远是 false。用它判定的后果：宿主里任何 `role=menu` 开着时按 Esc，
+  //      菜单还没关，LiveView 先退了。所以改成显式的"宿主浮层优先"守卫（见下）。
+  //   ② **消费 = preventDefault + stopPropagation**。只 preventDefault 的话，
+  //      下游的 React 处理器照样会跑（比如 Ask textarea 自己的 Esc），于是"关 Ask"
+  //      被执行两次（幂等，但两层同时动作会让人以为点错了）；stopPropagation 让
+  //      "谁消费谁独占"这件事真的成立。
+  //
+  // 弹窗（设置/提问/确认）打开时整条链让位：那里的 Esc 语义是"关掉弹窗"，抢了就是误退。
+  useEffect(() => {
+    if (!boardFocused && !boardAskOpen) return
+    const consume = (e: KeyboardEvent): void => {
+      e.preventDefault()
+      e.stopPropagation()
+    }
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      if (uiModalOpen) return
+      // 宿主浮层优先：菜单/光标浮层/灯箱开着时让位（判据与 WebTab 的覆盖层闸门同源）。
+      const hostPopupOpen = !!document.querySelector(HOST_POPUP_SELECTOR)
+      const layer = escLayerOf({
+        hostPopupOpen,
+        liveActive: boardFocused,
+        designPanelOpen: liveDesignPanelOpen,
+        askOpen: boardAskOpen,
+      })
+      if (!layer) return
+      if (layer === 'design-panel') {
+        // ① 属性面板：只收面板，页面选区保持不变（§10 的 text-editing → element-selected）。
+        if (!liveArtifactId) return
+        consume(e)
+        useAppStore.getState().setArtifactDesignPanelOpen(liveArtifactId, false)
+        return
+      }
+      if (layer === 'ask') {
+        // ② Ask dock：收 Ask，**不**退出 LiveView（§11「Esc 先收 Ask」）。
+        consume(e)
+        useBoardStore.getState().setAskOpen(false)
+        return
+      }
+      // ③ 退出 LiveView → 回画板，焦点回到板上原节点（§11.2，不是回标签条）。
+      const nodeId = useBoardStore.getState().live?.target.nodeId ?? ''
+      consume(e)
+      useBoardStore.getState().exitLive({ toBoard: true, reason: 'user' })
+      useAppStore.getState().setRightMaximized(true)
+      if (nodeId) {
+        requestAnimationFrame(() => {
+          const el = document.querySelector(`[data-board-node-id="${nodeId}"]`)
+          if (el instanceof HTMLElement) el.focus()
+        })
+      }
+    }
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => document.removeEventListener('keydown', onKeyDown, true)
+  }, [boardFocused, boardAskOpen, liveDesignPanelOpen, liveArtifactId, uiModalOpen])
+
   // URL 型插件声明 fullBleed：内容自己铺满右栏（去掉 .right-body 的 10px 内边距/滚动）。
   // 这里读注册表而不是写 kind 判别 —— 判定权属于 provider（与 nativeHost 同一条纪律）。
   const activeFullBleed = !!activeTab && (getSurface(activeTab.kind)?.fullBleed ?? false)

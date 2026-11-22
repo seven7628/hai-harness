@@ -2020,9 +2020,26 @@
     var vp = viewportSize();
     var left = anchorRect.left + anchorRect.width / 2 - r.width / 2;
     left = Math.max(8, Math.min(left, vp.w - r.width - 8));
+    // —— 遮挡修正（计划 §10.2 / §16.1-6）——
+    // 现状：composer 的底边约 vh-68，而胶囊占 vh-96…vh-70，且 .hai-pop 的
+    // z-index(2147483646) > 胶囊(2147483001) → **必然**盖住胶囊（那是"有没有选中
+    // 元素"的唯一回显）。这里按几何抬升，不动 z-index 体系：
+    //   ① 底边不许越过胶囊顶边 - 8；
+    //   ② 空间不够时内部滚动（max-height = 胶囊上方可用高度），而不是顶出屏幕。
+    var pill = root.querySelector ? root.querySelector('#hai-design-pill') : null;
+    var pillTop = pill && pill.style.display !== 'none' ? pill.getBoundingClientRect().top : vp.h;
     var top = anchorRect.top - r.height - 8;
+    if (top + r.height > pillTop - 8) {
+      top = pillTop - 8 - r.height; // 抬到胶囊之上
+    }
+    var maxH = Math.max(120, pillTop - 16 - 8);
+    pop.style.maxHeight = Math.round(maxH) + 'px';
+    pop.style.overflowY = 'auto';
     if (top < 8) {
+      // 抬升后仍然出屏（面板很矮 / 胶囊很高）：退回原来的"贴按钮下方"分支，
+      // 但要再夹一次胶囊，避免又盖回去。
       top = Math.min(vp.h - r.height - 8, anchorRect.bottom + 8);
+      if (top + r.height > pillTop - 8) top = pillTop - 8 - r.height;
     }
     pop.style.left = Math.round(left) + 'px';
     pop.style.top = Math.round(Math.max(8, top)) + 'px';

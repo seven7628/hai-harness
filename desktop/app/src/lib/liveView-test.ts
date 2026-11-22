@@ -12,6 +12,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   LIVE_SLEEP_AFTER_MS,
+  escLayerOf,
   isLiveActive,
   liveBadgeOf,
   liveKeyOf,
@@ -183,4 +184,38 @@ test('shouldSleep：没有会话 / 时间戳非法 = 不睡（宁可多留，不
   assert.equal(shouldSleep(session({ since: 0 }), 1e12), false)
   assert.equal(shouldSleep(session({ since: Number.NaN }), 1e12), false)
   assert.equal(shouldSleep(session({ since: 1_000 }), Number.NaN), false)
+})
+
+// —— 六、Esc 分层（§11.1）——
+//
+// 这一段是**回归**：第一版拿 `e.defaultPrevented` 当消费标记，而宿主链挂在 document 的
+// 捕获阶段、菜单的 onKeyDown 在 React 根容器的冒泡阶段 —— 捕获永远先到、标记永远是
+// false。后果：宿主里任何菜单开着时按 Esc，菜单没关，LiveView 先退了。
+
+test('escLayerOf：宿主浮层优先 —— 菜单开着时整条链让位', () => {
+  // 这是那条回归：live + 菜单开着 → null（让菜单自己关），而不是 'exit-live'。
+  assert.equal(
+    escLayerOf({ hostPopupOpen: true, liveActive: true, designPanelOpen: false, askOpen: false }),
+    null,
+    '菜单开着时不许退出 LiveView',
+  )
+  assert.equal(
+    escLayerOf({ hostPopupOpen: true, liveActive: true, designPanelOpen: true, askOpen: true }),
+    null,
+    '浮层优先于所有宿主层（包括属性面板与 Ask）',
+  )
+})
+
+test('escLayerOf：属性面板 → Ask → 退出 LiveView 的顺序', () => {
+  const base = { hostPopupOpen: false, liveActive: true, designPanelOpen: false, askOpen: false }
+  assert.equal(escLayerOf({ ...base, designPanelOpen: true }), 'design-panel', '面板最先收')
+  assert.equal(escLayerOf({ ...base, designPanelOpen: true, askOpen: true }), 'design-panel', '面板优先于 Ask')
+  assert.equal(escLayerOf({ ...base, askOpen: true }), 'ask', '其次收 Ask（不退出 LiveView）')
+  assert.equal(escLayerOf(base), 'exit-live', '最后才是退出 LiveView')
+})
+
+test('escLayerOf：没有 live 会话且 Ask 关着 → 这条链什么都不做', () => {
+  assert.equal(escLayerOf({ hostPopupOpen: false, liveActive: false, designPanelOpen: false, askOpen: false }), null)
+  // 没有会话但 Ask 开着（产物标签里叫出来的）：Esc 仍然只收 Ask
+  assert.equal(escLayerOf({ hostPopupOpen: false, liveActive: false, designPanelOpen: false, askOpen: true }), 'ask')
 })

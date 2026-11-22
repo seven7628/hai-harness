@@ -168,3 +168,40 @@ export function shouldSleep(session: LiveSession | undefined, now: number, ttl =
   if (!Number.isFinite(now)) return false
   return now - since >= Math.max(0, ttl)
 }
+
+// —— Esc 分层（计划 §11.1 / §16.1-5）——
+
+/** 宿主侧 Esc 该由谁消费。null = 这条链不管（让事件继续走）。 */
+export type EscLayer = 'design-panel' | 'ask' | 'exit-live'
+
+/**
+ * 决定这一次 Esc 归哪一层。
+ *
+ * 为什么是纯函数：顺序错了的表现是「按 Esc 退出了 LiveView，而菜单/属性面板还开着」，
+ * 这种缺陷在真浏览器里要靠"菜单开着时按一下"才能复现，而判定本身只是几个布尔的组合。
+ * 把它抽出来，`liveView-test.ts` 就能把顺序钉死。
+ *
+ * 四条口径（§11.1 的宿主段，页面内的评论 composer / 选区由 inspector.js 自己处理）：
+ *  1. **宿主浮层优先**：任何 `role=menu` / 光标浮层 / 弹窗开着时这条链整体让位 —— 那些层
+ *     的 Esc 语义是"关掉自己"。这一条必须在最前面：捕获阶段早于 React 的冒泡 onKeyDown，
+ *     宿主链抢在前面退出 LiveView 会让用户的菜单永远关不掉（而界面已经换页了）。
+ *  2. 属性面板 → 先收面板（页面选区保持不变）。
+ *  3. Ask dock → 先收 Ask，**不**退出 LiveView。
+ *  4. 退出 LiveView → 回画板。
+ */
+export function escLayerOf(input: {
+  /** 宿主有浮层开着（菜单 / 光标浮层 / 弹窗）：整条链让位。 */
+  hostPopupOpen: boolean
+  /** 有 live 会话且没关（返回条在）。 */
+  liveActive: boolean
+  /** 属性面板开着（按 artifactId 存的那个）。 */
+  designPanelOpen: boolean
+  /** Ask dock 开着。 */
+  askOpen: boolean
+}): EscLayer | null {
+  if (input.hostPopupOpen) return null
+  if (input.designPanelOpen) return 'design-panel'
+  if (input.askOpen) return 'ask'
+  if (input.liveActive) return 'exit-live'
+  return null
+}
