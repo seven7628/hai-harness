@@ -8,6 +8,7 @@ import { useAppStore } from '../../store/useAppStore'
 import { useBoardStore } from '../../store/useBoardStore'
 import { screenToWorld, ZOOM_STEPS } from '../../lib/whiteboard'
 import { isArtifactNode } from '../../lib/board'
+import type { ArtifactVersionItem } from '../../transport/types'
 import BoardCanvas from './BoardCanvas'
 import BoardAsk from './BoardAsk'
 import { ChevronDownIcon, CloseIcon, FitIcon, GridIcon, LockIcon, PlusIcon, RedoIcon, SparkleIcon, UndoIcon } from '../whiteboard/icons'
@@ -83,16 +84,54 @@ function ZoomControl() {
 }
 
 /**
- * 选区上下文动作条（Phase 3 §5.6 的最小切片）。
+ * 选区上下文动作条。
  *
- * 只做**真接线**的两个动作：`打开`（focusNode → FocusView）与 `Ask Agent`。改色/连线/复制
- * 留给 Phase 3 后续，这里不放假入口 —— 点了没反应的按钮比没有按钮更糟。
+ * 单产物节点：打开 / 设计 / 版本（切换或并排多版本）/ 删除 / Ask。
+ * 多选或普通元素：删除 / Ask。只渲染**真接线**的动作，不做点了没反应的按钮。
  */
 function SelectionBar() {
   const t = useT()
   const board = useBoardStore((s) => s.board)
   const selection = useBoardStore((s) => s.selection)
   const askOpen = useBoardStore((s) => s.askOpen)
+  const items = useAppStore((s) => s.artifacts.items)
+  const [verOpen, setVerOpen] = useState(false)
+  const [versions, setVersions] = useState<ArtifactVersionItem[] | null>(null)
+  const [verErr, setVerErr] = useState('')
+  const verRef = useRef<HTMLDivElement>(null)
+
+  const selected = selection.length === 1 ? board.nodes.find((n) => n.id === selection[0]) : undefined
+  const single = selected && isArtifactNode(selected) ? selected : undefined
+  const meta = single ? items.find((a) => a.id === single.artifact.artifactId) : undefined
+  const canDesign = meta?.type === 'html' || meta?.type === 'svg'
+  const latestVersion = versions?.[0]?.version ?? meta?.latest
+
+  // 换节点 = 旧版本清单作废（不同 artifact 的版本号没有可比性）。
+  useEffect(() => {
+    setVerOpen(false)
+    setVersions(null)
+    setVerErr('')
+  }, [single?.id])
+
+  useEffect(() => {
+    if (!verOpen) return
+    const onDown = (e: PointerEvent): void => {
+      if (verRef.current?.contains(e.target as Node)) return
+      setVerOpen(false)
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      e.stopPropagation()
+      setVerOpen(false)
+    }
+    window.addEventListener('pointerdown', onDown, true)
+    window.addEventListener('keydown', onKey, true)
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true)
+      window.removeEventListener('keydown', onKey, true)
+    }
+  }, [verOpen])
+
   if (!selection.length) return null
   const byId = new Map(board.nodes.map((n) => [n.id, n]))
   const picked = selection.map((id) => byId.get(id)).filter((n) => !!n)
@@ -104,18 +143,114 @@ function SelectionBar() {
     ? `${t('bd.sel.artifact')} · ${artifacts.map((n) => (isArtifactNode(n!) ? `v${n.artifact.version}` : '')).join(' / ')}`
     : t('bd.sel.element').replace('{n}', String(picked.length))
 
+  const toggleVersions = async (): Promise<void> => {
+    const next = !verOpen
+    setVerOpen(next)
+    if (!next || !single || versions) return
+    setVerErr('')
+    const r = await useAppStore.getState().getArtifact(single.artifact.artifactId)
+    if (!r.ok || !r.versions) {
+      setVerErr(r.error || t('bd.ver.fail'))
+      return
+    }
+    setVersions([...r.versions].sort((a, b) => b.version - a.version))
+  }
+
+  const switchVersion = (version: number): void => {
+    if (!single) return
+    useBoardStore.getState().applyOps([
+      { op: 'update_node', nodeId: single.id, patch: { artifact: { version } } },
+    ])
+    setVerOpen(false)
+  }
+
+  // 并排添加：新节点放在当前节点右侧 32px，中心坐标交给 addArtifactNode（它按 480×320 居中）。
+  const addVersion = (version: number): void => {
+    if (!single) return
+    const f = single.frame
+    const st = useBoardStore.getState()
+    st.addArtifactNode(
+      { artifactId: single.artifact.artifactId, version, entry: single.artifact.entry },
+      { x: f.x + f.w + 32 + f.w / 2, y: f.y + f.h / 2 },
+    )
+    // 并排节点可能落在视口外：添加后适配一次，保证"两个版本都在眼前"（多版本同屏的目的）。
+    st.fitToView()
+    setVerOpen(false)
+  }
+
   return (
     <div className={`board-selbar${askOpen ? ' is-ask-open' : ''}`} data-board-selection={kind} role="toolbar" aria-label={t('bd.sel')}>
       <span className="board-selbar-label" data-board-selection-label={kind}>{label}</span>
-      {onlyArtifacts && picked.length === 1 ? (
-        <button
-          type="button"
-          className="board-selbar-btn"
-          data-board-open-node="1"
-          onClick={() => useBoardStore.getState().focusNode(picked[0]!.id)}
-        >
-          {t('bd.sel.open')}
-        </button>
+      {single ? (
+        <>
+          <button
+            type="button"
+            className="board-selbar-btn"
+            data-board-open-node="1"
+            onClick={() => useBoardStore.getState().focusNode(single.id)}
+          >
+            {t('bd.sel.open')}
+          </button>
+          {canDesign ? (
+            <button
+              type="button"
+              className="board-selbar-btn"
+              data-board-design-node="1"
+              onClick={() => useBoardStore.getState().focusNode(single.id, { design: true })}
+            >
+              {t('bd.sel.design')}
+            </button>
+          ) : null}
+          <div className="board-ver-wrap" ref={verRef}>
+            <button
+              type="button"
+              className={`board-selbar-btn${verOpen ? ' on' : ''}`}
+              data-board-versions="1"
+              aria-haspopup="menu"
+              aria-expanded={verOpen}
+              onClick={() => void toggleVersions()}
+            >
+              {t('bd.sel.versions')} <span className="board-ver-cur">v{single.artifact.version}</span>
+            </button>
+            {verOpen ? (
+              <div className="board-ver-pop" role="menu" aria-label={t('bd.sel.versions')}>
+                <div className="board-ver-head">{t('bd.sel.versions')}</div>
+                {verErr ? (
+                  <div className="board-ver-note">{verErr}</div>
+                ) : !versions ? (
+                  <div className="board-ver-note">{t('bd.ver.loading')}</div>
+                ) : (
+                  versions.map((v) => (
+                    <div className="board-ver-row" key={v.version} data-board-version-row={v.version}>
+                      <button
+                        type="button"
+                        className="board-ver-main"
+                        role="menuitem"
+                        disabled={v.version === single.artifact.version}
+                        title={t('bd.ver.switch')}
+                        onClick={() => switchVersion(v.version)}
+                      >
+                        <span className="board-ver-num">v{v.version}</span>
+                        {v.version === single.artifact.version ? <span className="board-ver-tag">{t('bd.ver.current')}</span> : null}
+                        {v.version === latestVersion ? <span className="board-ver-tag latest">{t('bd.ver.latest')}</span> : null}
+                      </button>
+                      <button
+                        type="button"
+                        className="board-ver-add"
+                        data-board-version-add={v.version}
+                        title={t('bd.ver.add')}
+                        aria-label={`${t('bd.ver.add')} v${v.version}`}
+                        onClick={() => addVersion(v.version)}
+                      >
+                        ＋
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            ) : null}
+          </div>
+        </>
       ) : null}
       <button
         type="button"

@@ -4315,7 +4315,7 @@ export interface AppState {
   renameArtifact(id: string, title: string): Promise<ArtifactWriteReply> // 只改标题（§27-20）
   deleteArtifact(id: string, deleteFiles?: boolean): Promise<ArtifactWriteReply> // 默认只删版本库（§27-21）
   regenerateArtifactCover(id: string): Promise<{ ok: boolean; error?: string }> // 重拍封面 → 就地换图
-  getArtifact(id: string, version?: number): Promise<ArtifactGetReply> // 详情抽屉（版本/文件/自检）
+  getArtifact(id: string, version?: number, workspace?: string): Promise<ArtifactGetReply> // 详情抽屉（版本/文件/自检）
   /**
    * 打开产物预览标签（U1）：走本地 HTTP 预览宿主（签名 URL）→ 内嵌视图（WebContentsView）。
    *
@@ -13972,7 +13972,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   // getArtifact：详情抽屉的一次性读取（版本列表 / 文件清单 / 自检摘要）。
   // 为什么不进全局 state：抽屉关掉后这些数据就该跟着消失，留在 store 里只会变成
   // 「上一次点开的那个产物」的陈旧副本（换工作区后更糟：路径全对不上）。
-  getArtifact: (id, version) => transport.artifactGet({ id, ...(version ? { version } : {}) }),
+  getArtifact: (id, version, workspace) => transport.artifactGet({
+    workspace: workspace ?? get().workspace ?? '',
+    id,
+    ...(version ? { version } : {}),
+  }),
   // openArtifactTab：产物预览（U1）—— 本地 HTTP 预览宿主 + 内嵌视图（WebContentsView）。
   //
   // 三条纪律（踩过就知道）：

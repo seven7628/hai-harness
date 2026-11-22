@@ -2354,11 +2354,13 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       readonly: data.readonly === true,
     }
   })
-  ipcMain.handle('artifact:get', async (e, req: { id?: string; version?: number } = {}) => {
+  ipcMain.handle('artifact:get', async (e, req: { workspace?: string; id?: string; version?: number } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
     const id = String(req?.id ?? '')
     if (!id) return { ok: false, error: 'artifact_get: 缺少 id' }
+    const workspace = String(req?.workspace ?? '')
     const r = await sendArtifactCommand('artifact_cmd_get', {
+      ...(workspace ? { workspace } : {}),
       id,
       ...(typeof req?.version === 'number' && req.version > 0 ? { version: req.version } : {}),
     }, ARTIFACT_CMD_TIMEOUT_MS)

@@ -528,7 +528,7 @@ const api = {
   // 为什么不在渲染层走 command 通道：那条只结算 ok/error，items/versions/dataUrl 全在 data 里。
   artifactList: (req: { workspace: string; q?: string; type?: string; sort?: ArtifactSortWire; cursor?: string; limit?: number }) =>
     ipcRenderer.invoke('artifact:list', req) as Promise<ArtifactListReplyWire>,
-  artifactGet: (req: { id: string; version?: number }) =>
+  artifactGet: (req: { workspace?: string; id: string; version?: number }) =>
     ipcRenderer.invoke('artifact:get', req) as Promise<ArtifactGetReplyWire>,
   // tokens lint（D3-A Slice 4/6b）：只读报告。主进程把 bridge 的 data 摊平，但**不**
   // 把报告自带的 ok（=没有 error 级问题）覆盖成命令成功 —— 前端按 counts 判断。
@@ -691,7 +691,7 @@ export interface HostApi {
   watchXlsx: (req: { path: string; workspace: string; approximate?: boolean }) => Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>
   // —— 产物管理页（§14.15，线格式见文件顶部 Artifact*Wire）——
   artifactList: (req: { workspace: string; q?: string; type?: string; sort?: ArtifactSortWire; cursor?: string; limit?: number }) => Promise<ArtifactListReplyWire>
-  artifactGet: (req: { id: string; version?: number }) => Promise<ArtifactGetReplyWire>
+  artifactGet: (req: { workspace?: string; id: string; version?: number }) => Promise<ArtifactGetReplyWire>
   artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }) => Promise<ArtifactPreviewReplyWire>
   artifactWhiteboardGet: (req: { workspace: string; id: string; version?: number }) => Promise<ArtifactWhiteboardGetReplyWire>
   artifactWhiteboardSave: (req: { workspace: string; id: string; baseVersion?: number; scene: Record<string, unknown> }) => Promise<ArtifactWhiteboardSaveReplyWire>

@@ -2729,7 +2729,7 @@ class MockTransport implements Transport {
   async artifactList(req: ArtifactListRequest): Promise<ArtifactListReply> {
     return mockArtifactList(req)
   }
-  async artifactGet(req: { id: string; version?: number }): Promise<ArtifactGetReply> {
+  async artifactGet(req: { workspace?: string; id: string; version?: number }): Promise<ArtifactGetReply> {
     return mockArtifactGet(req)
   }
   async artifactPreview(req: { workspace: string; id: string; version?: number; entry?: string }): Promise<ArtifactPreviewReply> {

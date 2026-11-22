@@ -118,7 +118,7 @@ export interface BoardState {
   /** FocusView → Board：把整页还给画布（右栏最大化）。 */
   returnToBoard: () => void
   /** 双击 ArtifactNode：进现有产物标签（Phase 2A 的 FocusView），Board 页让位。 */
-  focusNode: (nodeId: string) => void
+  focusNode: (nodeId: string, opts?: { design?: boolean }) => void
 
   setAskOpen: (open: boolean) => void
   /** 置 busy 会同时装一个硬兜底定时器（见 AGENT_BUSY_TIMEOUT）。 */
@@ -553,7 +553,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
       useAppStore.getState().setRightMaximized(true)
     },
 
-    focusNode: (nodeId) => {
+    focusNode: (nodeId, opts) => {
       const s = get()
       const node = s.board.nodes.find((n) => n.id === nodeId)
       if (!node || !isArtifactNode(node)) return
@@ -577,7 +577,28 @@ export const useBoardStore = create<BoardState>((set, get) => {
         .getState()
         .openArtifactTab(ref.artifactId, { version: ref.version, entry: ref.entry })
         .then((res) => {
-          if (res.ok) return
+          if (res.ok) {
+            if (!opts?.design) return
+            // 「设计」直接进 Design Mode：等 openArtifactTab 把能力对象写进 store 后再开。
+            // 刚建好的视图可能还没进池，前几次拿不到就短重试；能力为 none 时如实说原因，
+            // 不把按钮点成"按下了但没反应"。
+            const srcPath = artifactSrcPath(ref.artifactId, ref.version)
+            const enable = (attempt = 0): void => {
+              const d = useAppStore.getState().artifactDesign[srcPath]
+              if (!d) {
+                if (attempt < 12) setTimeout(() => enable(attempt + 1), 80)
+                return
+              }
+              if (d.capability.mode === 'none' || d.capability.editable === false) {
+                useAppStore.getState().showToast(i18nT('bd.design.unsupported'), 'error')
+                return
+              }
+              if (d.wanted || d.enabled) return
+              void useAppStore.getState().toggleArtifactDesign(srcPath)
+            }
+            setTimeout(() => enable(), 60)
+            return
+          }
           // 打开失败：回到 Board 并把原因贴上去 —— 不能把用户留在一块白页上。
           if (seq !== docSeq || !get().source) return
           useAppStore.getState().clearBoardFocus()

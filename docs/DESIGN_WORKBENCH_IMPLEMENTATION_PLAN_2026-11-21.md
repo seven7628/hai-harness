@@ -1540,6 +1540,8 @@ Phase 0–4 已按本文落地；Phase 5 已完成一轮产品级收口，并保
 - Design 属性面板改为底部悬浮 dock（`.design-dock`），dock 条同时承载类型、版本、画板切换器、tokens lint 徽标与退出；原生视图按 dock 占位缩短，不再被浮层盖住。
 - 聚光遮罩改为四块羽化 mask（24px 渐变），删掉 glow 阴影与蓝色填充；滚动/尺寸变化用 rAF 合并重画，遮罩跟随元素。
 - Board：产物选择器（从产物添加）、Delete 删除节点（连带边）、就地编辑（⌘/Enter 提交、Esc 取消）、底部选区条；Ask 打开时选区条上移，不压输入条。
+- 单产物节点选区条新增「设计」与「版本」：设计直接打开该节点钉住版本的 FocusView 并进入 Design Mode；版本菜单可切换节点版本，或「并排添加」同一 Artifact 的另一版本（Snapshot 同屏，不额外创建 WebContentsView），添加后自动 fit 到两块节点都可见。
+- 修复 `artifact_cmd_get` 桌面端未带 `workspace` 的问题（详情抽屉/版本清单原先会报“workspace 为空”）。
 - ArtifactNode：标题优先用产物 title，文件名退到 title 属性；封面三态（loading 骨架 / ok / fail 后才报不可用）。
 - 动效：dock 160ms 进入、选区条 140ms bottom 过渡、Ask/选区条 120ms pop-in；`prefers-reduced-motion` 下关闭。
 - 可访问性：Board 画布 `role="application"` + 说明；节点 `role="button"`/`tabIndex`/Enter 打开；按钮有 aria-label/pressed；空格不抢按钮激活。

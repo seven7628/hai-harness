@@ -1030,7 +1030,7 @@ export interface Transport {
   // command 通道只结算 ok/error（拿不到 data），见 src/transport/electron.ts 的同名映射。
   // 失败一律**不抛**：错误码（§6.7）要原样到 UI 才能给出「怎么修」的文案。
   artifactList(req: ArtifactListRequest): Promise<ArtifactListReply>
-  artifactGet(req: { id: string; version?: number }): Promise<ArtifactGetReply>
+  artifactGet(req: { workspace?: string; id: string; version?: number }): Promise<ArtifactGetReply>
   /**
    * 产物预览首跳（§10）：拿签名 URL 交给内嵌视图（WebContentsView），不是 iframe。
    *

@@ -133,7 +133,7 @@ export type DesktopApi = {
   // 五条命令 + 一条封面渲染。命令的正文在 bridge 的 data 里，所以都走主进程直发
   // （renderer 的 command 通道只结算 ok/error）。失败不抛，错误码原样带回 UI。
   artifactList: (req: ArtifactListRequest) => Promise<ArtifactListReply>
-  artifactGet: (req: { id: string; version?: number }) => Promise<ArtifactGetReply>
+  artifactGet: (req: { workspace?: string; id: string; version?: number }) => Promise<ArtifactGetReply>
   /** 产物预览首跳（§10）：签名 URL 交给内嵌视图（WebContentsView），不是 iframe。 */
   artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }) => Promise<ArtifactPreviewReply>
   /** 结构化白板：读/写 whiteboard.json（D3-B）。 */

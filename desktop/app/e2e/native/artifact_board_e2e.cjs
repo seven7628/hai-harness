@@ -539,6 +539,69 @@ async function main(win) {
   check('board.json 落盘后引用 version=2', true, boardDisk.slice(0, 500))
   await shot(win, 'board-returned')
 
+  console.log('\n[5.2/6] 多版本同屏：版本菜单 → 并排 v1')
+  const art2 = back.nodes.find((n) => n.version === 2 && n.artifactId)
+  if (!art2?.box) throw new Error('v2 ArtifactNode 没有可点击 box')
+  await realClick(win, art2.box.cx, art2.box.cy)
+  await waitFor(() => hostDom(win)(`
+    return !!document.querySelector('[data-board-design-node]')
+      && !!document.querySelector('[data-board-versions]')
+  `), { label: '选区条「设计 / 版本」入口', timeout: 10000 })
+  check('选区条提供「设计」与「版本」入口', true)
+  await clickEl(win, '[data-board-versions]', '版本菜单')
+  const verRows = await waitFor(() => hostDom(win)(`
+    const rows = [...document.querySelectorAll('[data-board-version-row]')]
+    if (rows.length < 2) return null
+    return rows.map((r) => ({
+      version: Number(r.getAttribute('data-board-version-row')),
+      current: !!r.querySelector('.board-ver-tag:not(.latest)'),
+      latest: !!r.querySelector('.board-ver-tag.latest'),
+      canAdd: !!r.querySelector('[data-board-version-add]'),
+    }))
+  `), { label: '版本菜单列出 v1/v2', timeout: 15000 })
+  check('版本菜单列出 v1 与 v2', verRows.some((r) => r.version === 1) && verRows.some((r) => r.version === 2), JSON.stringify(verRows))
+  check('当前版本标为 v2', verRows.find((r) => r.version === 2)?.current === true, JSON.stringify(verRows))
+  check('最新版本标为 v2', verRows.find((r) => r.version === 2)?.latest === true, JSON.stringify(verRows))
+  check('每个版本都能并排添加', verRows.every((r) => r.canAdd), JSON.stringify(verRows))
+  await clickEl(win, '[data-board-version-add="1"]', '并排添加 v1')
+  const multi = await waitFor(async () => {
+    const st = await boardState(win)
+    const arts = st.nodes.filter((n) => n.artifactId)
+    return arts.length === 2 && new Set(arts.map((n) => n.version)).size === 2 ? st : null
+  }, { label: '同一产物两个版本同屏', timeout: 15000 })
+  const multiArts = multi.nodes.filter((n) => n.artifactId)
+  check('同一产物在画布上有两个节点', new Set(multiArts.map((n) => n.artifactId)).size === 1 && multiArts.length === 2, JSON.stringify(multiArts.map((n) => [n.id, n.version])))
+  check('两个节点分别钉住 v1 / v2', multiArts.some((n) => n.version === 1) && multiArts.some((n) => n.version === 2), JSON.stringify(multiArts.map((n) => n.version)))
+  check('并排添加的节点在右侧且被选中', multiArts.find((n) => n.version === 1)?.selected === true
+    && parseFloat(multiArts.find((n) => n.version === 1)?.left || '0') > parseFloat(multiArts.find((n) => n.version === 2)?.left || '0'),
+    JSON.stringify(multiArts.map((n) => [n.version, n.left, n.selected])))
+  await shot(win, 'board-multi-version')
+  // 清掉并排节点，后续「关闭/重开」仍按单节点断言。
+  await clickEl(win, '[data-board-delete]', '删除并排节点')
+  await waitFor(async () => {
+    const st = await boardState(win)
+    return st.nodes.filter((n) => n.artifactId).length === 1
+  }, { label: '并排节点已删除', timeout: 10000 })
+  check('删除并排节点后回到单节点', true)
+
+  console.log('\n[5.4/6] 选区条「设计」直接进 Design Mode')
+  await realClick(win, art2.box.cx, art2.box.cy)
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-board-design-node]')`), {
+    label: '选区条「设计」按钮', timeout: 10000,
+  })
+  await clickEl(win, '[data-board-design-node]', '设计按钮')
+  await waitFor(() => hostDom(win)(`
+    return !document.querySelector('[data-board="1"]')
+      && !!document.querySelector('[data-design-dock]')
+  `), { label: '从画布直接进入 Design dock', timeout: 30000 })
+  check('画布选区条「设计」直接打开 FocusView + Design Mode', true)
+  await clickEl(win, '[data-board-return]', '返回画板')
+  await waitFor(async () => {
+    const st = await boardState(win)
+    return st.page && st.artifact?.version === 2 ? st : null
+  }, { label: '从 Design 返回画板', timeout: 30000 })
+  check('从 Design 返回画板且节点版本仍是 v2', true)
+
   console.log('\n[6/6] 关闭/重开 Board，版本仍在')
   await closeBoard(win)
   await gotoArtifacts(win)
