@@ -615,7 +615,11 @@ function scanIdleViews(): void {
   const now = Date.now()
   let slept = false
   for (const e of [...views.values()]) {
-    if (e.destroyed || e.shown || e.id === activeId) continue
+    if (e.destroyed || e.shown) continue
+    // activeId 只在面板**可见**时代表「用户正在看这一页」；面板收起后它只是最后一次
+    // 激活的 id（LiveView 回 Board 就是这种情况：视图被 embedHide，但 activeId 不变）。
+    // 把 activeId 无条件排除会让 LiveView 的视图永远不睡 —— Q3 的 10min TTL 形同虚设。
+    if (e.id === activeId && visible) continue
     // 崩溃现场不许睡（⑥）：与 lib/liveView.ts 的 shouldSleep 同口径 —— 睡掉之后
     // dormant 快照里没有 crashed 位，「重载」会静默退化成「重建」。
     if (e.crashed) continue
