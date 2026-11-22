@@ -49,6 +49,9 @@ export interface EmbedTargetInfo {
   // —— 阶段 3：视图池 LRU 休眠（见 docs/RIGHT_PANEL_TABS_PLAN.md §11.4）——
   sleeping: boolean  // 已休眠：渲染进程已销毁，但**条目仍在 targets 里**（标签身份 = 稳定 id）
   restoring: boolean // 正在恢复：休眠条目已重建、首个文档还没加载完（标签显示「正在恢复…」）
+  crashed: boolean   // 渲染进程已崩溃（render-process-gone）：视图仍在池里，但页面没了。
+                     // 只标**这一个**条目 —— 崩溃隔离是硬要求（其它标签不受影响）。
+                     // 重载（reloadEmbedTarget → reload）会把它清回 false（did-finish-load）。
 }
 export interface EmbedState {
   ready: boolean
@@ -116,6 +119,14 @@ interface EmbedEntry {
   requestedUrl: string
   shown: boolean    // applyPanelVisibility 的判定结果（我们自己记账，Electron 无 getVisible）
   srcPath: string   // 预览的源文件路径（见 EmbedTargetInfo.srcPath）；'' = 非文件预览
+  // crashed 渲染进程崩溃（render-process-gone）。视图对象还在、webContents 还在，但页面
+  // 已经没了 —— 与 sleeping（我们主动销毁）是两件事，UI 的出口也不同（崩溃给「重载」）。
+  crashed: boolean
+  // hiddenAt 最近一次「从显示变成隐藏」的时间戳（0 = 从没显示过）。
+  // 为什么需要它：LRU 的 lastUsed 是**序号**不是时间，用它算 TTL 会把「用户看过 3 次」
+  // 误算成「3 毫秒前」。空闲休眠（Q3 的 10min）只认「真的被展示过、之后一直藏着」的视图 ——
+  // AI 后台刚建、用户还没看过的视图不归这条规则管（见 scanIdleViews）。
+  hiddenAt: number
 }
 
 // DormantInfo 休眠条目的重建信息（阶段 3）：渲染进程已销毁，但**条目与 id 保留**。
@@ -283,7 +294,7 @@ function createEntry(url: string, sid = '', srcPath = '', idOverride = ''): Embe
   view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   let readyResolve!: () => void
   const readyPromise = new Promise<void>((res) => { readyResolve = res })
-  const entry: EmbedEntry = { id, view, navWired: false, attached: false, readyPromise, readyResolve, destroyed: false, mainFrameId: '', utilityCtxId: 0, adapterInited: false, adapter: undefined as unknown as SemanticAdapter, sid, lastUsed: 0, lastCmdAt: 0, requestedUrl: url, shown: false, srcPath }
+  const entry: EmbedEntry = { id, view, navWired: false, attached: false, readyPromise, readyResolve, destroyed: false, mainFrameId: '', utilityCtxId: 0, adapterInited: false, adapter: undefined as unknown as SemanticAdapter, sid, lastUsed: 0, lastCmdAt: 0, requestedUrl: url, shown: false, srcPath, crashed: false, hiddenAt: 0 }
   // V2：创建语义适配层（host 绑定本视图的 debugger/导航/广播）
   entry.adapter = new SemanticAdapter(id, {
     targetId: id,
@@ -307,7 +318,20 @@ function createEntry(url: string, sid = '', srcPath = '', idOverride = ''): Embe
     },
     log: (msg) => browserTrace(`adapter(${id}) ${msg}`),
   })
+  // 渲染进程崩溃（计划 §3.2 的 PROCESS_GONE / 验收 L8）：只标这一个条目，不碰别的视图。
+  // 为什么不在主进程里自动重建：崩溃原因可能重复（同一页面再崩一次），自动重建会变成
+  // 无声的崩溃循环；UI 给「重载 / 回板」两个显式出口（同 id 重载，标签身份不变）。
+  view.webContents.on('render-process-gone', (_ev, details) => {
+    entry.crashed = true
+    browserTrace(`embed.crash ${entry.id} reason=${details?.reason ?? ''} exit=${details?.exitCode ?? ''}`)
+    pushEmbedNav()
+  })
   view.webContents.on('did-finish-load', () => {
+    // 新文档落定 = 崩溃/加载失败的痕迹作废（重载路径就是靠这一步把 crashed 清回去的）。
+    if (entry.crashed) {
+      entry.crashed = false
+      pushEmbedNav()
+    }
     attachEntryDebugger(entry)
     injectFxLayer(entry) // 文档就绪后才注入动效层（提前下发会悬挂并阻塞该视图全部 CDP 命令）
     // §8.1：文档已提交即视为「视图就绪」（open 等待释放）；attach 若失败由后续
@@ -448,6 +472,7 @@ function injectFxLayer(e: EmbedEntry, attempt = 0): void {
 // ensureEmbed 确保池非空（首个视图即默认 target，占位 about:blank）。
 function ensureEmbed(win: BrowserWindow): void {
   winRef = win
+  startIdleScan()
   if (views.size > 0) return
   const e = createEntry('about:blank')
   activeId = e.id
@@ -455,9 +480,14 @@ function ensureEmbed(win: BrowserWindow): void {
 
 // applyPanelVisibility 把「可见性 + 激活态」应用到全部视图（激活者显示在面板，其余隐藏但保活渲染）。
 function applyPanelVisibility(): void {
+  const now = Date.now()
   for (const [id, e] of views) {
     // e.sid === '' 放行自举视图：它是 attach/枚举载体，需保活（但不显示内容）
     const on = visible && id === activeId && (e.sid === '' || e.sid === currentSid)
+    // 空闲 TTL 的计时起点：只在「显示 → 隐藏」这一跳打点（重复的隐藏不清零，否则每帧
+    // 调用 applyPanelVisibility 都会把 TTL 重置成"刚刚隐藏"，视图永远睡不着）。
+    if (e.shown && !on) e.hiddenAt = now
+    else if (on) e.hiddenAt = 0
     e.shown = on
     e.view.setVisible(on)
   }
@@ -554,6 +584,56 @@ function sleepEntry(e: EmbedEntry): void {
     /* 已销毁忽略 */
   }
   browserTrace(`embed.sleep ${e.id} url=${dormant.get(e.id)?.url ?? ''}`)
+}
+
+// —— 空闲休眠（Q3：TTL 10min；计划 §16.1-3：在 embed.ts 内扫描，不新增 IPC）——
+//
+// 为什么要在主进程做、而不是渲染层定时器：视图是主进程的资源，渲染层只知道"右栏还开没开"。
+// 用户从 LiveView 返回 Board（或切到别的标签）后，那个渲染进程整块闲置着 —— 一个视图
+// 就是一个渲染进程（与 Chrome 标签同量级）。10 分钟没再看它就销毁，标签与 id 保留
+//（sleepEntry / reviveEntry 的既有语义），点一下立刻恢复。
+//
+// 六条不睡（宁可多留一个进程，也不许睡掉用户还要看的东西）：
+//   ① 正在显示（e.shown）—— 用户就看着它；
+//   ② 激活项 —— 兜底，理论上 ① 已覆盖；
+//   ③ 从没显示过（hiddenAt === 0）—— AI 后台产出、用户还没看过，归 LRU 上限管，不归 TTL；
+//   ④ AI 最近还在给它下命令（DORMANT_CMD_GRACE_MS）或该会话正在跑任务；
+//   ⑤ 没有可重建的 URL —— 睡了就恢复不回来，渲染层按 url 过滤标签，等于一条谁也碰不到的
+//      幽灵（与 evictCandidateId 同一条口径）；
+//   ⑥ **崩溃过**（e.crashed）—— 崩溃现场是证据，不许睡掉。
+// ⑥ 与纯模型 `lib/liveView.ts` 的 shouldSleep 同口径（那里对 crashed 恒返回 false，§12.1
+// 的用例钉住了它）。主进程这条 TTL 是独立实现的，不能只靠渲染层"状态还在"来兜：渲染层的
+// 会话状态**不依赖进程活着**没错，但视图一旦被睡，崩溃条目就变成 dormant（crashed 字段
+// 在休眠快照里没有位置）—— 「重载」会静默变成「重建」，用户再也看不出刚才为什么白屏。
+const IDLE_SLEEP_MS = 10 * 60_000
+// 扫描周期：1 分钟。TTL 是 10 分钟量级，扫得再勤也只是空转。
+const IDLE_SCAN_MS = 60_000
+let idleScanTimer: ReturnType<typeof setInterval> | undefined
+
+function scanIdleViews(): void {
+  if (!views.size) return
+  const now = Date.now()
+  let slept = false
+  for (const e of [...views.values()]) {
+    if (e.destroyed || e.shown || e.id === activeId) continue
+    // 崩溃现场不许睡（⑥）：与 lib/liveView.ts 的 shouldSleep 同口径 —— 睡掉之后
+    // dormant 快照里没有 crashed 位，「重载」会静默退化成「重建」。
+    if (e.crashed) continue
+    if (e.hiddenAt <= 0 || now - e.hiddenAt < IDLE_SLEEP_MS) continue
+    if (now - e.lastCmdAt < DORMANT_CMD_GRACE_MS) continue
+    if (e.sid !== '' && busySids.has(e.sid)) continue
+    if (!restorableUrlOf(e)) continue
+    sleepEntry(e)
+    slept = true
+  }
+  if (slept) pushEmbedNav()
+}
+
+function startIdleScan(): void {
+  if (idleScanTimer) return
+  idleScanTimer = setInterval(scanIdleViews, IDLE_SCAN_MS)
+  // 不因为一个后台定时器拖住退出（Node 的 timer 默认 keep-alive）。
+  idleScanTimer.unref?.()
 }
 
 // reviveEntry 恢复（重建）一个休眠视图：**同步**建出视图（沿用原 id）+ **异步**加载
@@ -960,13 +1040,13 @@ export interface EmbedNavState extends EmbedTargetInfo {
 function targetInfos(): EmbedTargetInfo[] {
   const out: EmbedTargetInfo[] = []
   for (const e of views.values()) {
-    out.push({ id: e.id, url: e.view.webContents.getURL(), title: e.view.webContents.getTitle(), loading: e.view.webContents.isLoading(), sid: e.sid, visible: e.shown, srcPath: e.srcPath, sleeping: false, restoring: restoringIds.has(e.id) })
+    out.push({ id: e.id, url: e.view.webContents.getURL(), title: e.view.webContents.getTitle(), loading: e.view.webContents.isLoading(), sid: e.sid, visible: e.shown, srcPath: e.srcPath, sleeping: false, restoring: restoringIds.has(e.id), crashed: e.crashed })
   }
   // 阶段 3：休眠条目**必须**出现在这里（原 id + sleeping: true）—— 渲染层 web 标签的身份
   // 就是这个 id，条目从 targets 消失 = 标签被 syncWebTabs 当「页面已关闭」删掉（§11.4）。
   // url/title 取休眠时的快照（渲染进程已销毁，没有活的 webContents 可读）。
   for (const d of dormant.values()) {
-    out.push({ id: d.id, url: d.url, title: d.title, loading: false, sid: d.sid, visible: false, srcPath: d.srcPath, sleeping: true, restoring: false })
+    out.push({ id: d.id, url: d.url, title: d.title, loading: false, sid: d.sid, visible: false, srcPath: d.srcPath, sleeping: true, restoring: false, crashed: false })
   }
   return out
 }
@@ -986,6 +1066,7 @@ function embedNavState(): EmbedNavState {
     // 激活视图恒为活条目（activeId 在保护集里，休眠永不选它），故这两项恒为 false/当前值
     sleeping: false,
     restoring: !!act && restoringIds.has(act.id),
+    crashed: !!act?.crashed,
     canGoBack: !!wc?.navigationHistory.canGoBack(),
     canGoForward: !!wc?.navigationHistory.canGoForward(),
     targets: targetInfos(),

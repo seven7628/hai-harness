@@ -15,6 +15,7 @@ import { useT } from '../../i18n'
 import { useOverlayOpen } from '../../lib/boardOverlay'
 import { useMenuKeys } from './useMenuKeys'
 import { useBoardStore } from '../../store/useBoardStore'
+import { liveBadgeOf } from '../../lib/liveView'
 import { useAppStore } from '../../store/useAppStore'
 import {
   coverKeyFor,
@@ -61,6 +62,18 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
   // 版本被回收 = 卡片上那张图**不是**这条引用指向的那一版：宁可不显示，也不静默拿旧画面
   // 冒充当前状态（计划 §4.4「版本被回收显示占位」）。
   const pruned = health.version === 'pruned'
+  // —— A1：LiveView 的节点态（计划 §9 的 live-active / loading / stale / pruned / error）——
+  // 会话只认「当前 live 目标的这个节点」：同一块板上别的节点不该跟着亮 LIVE。
+  const live = useBoardStore((s) => (s.live && s.live.target.nodeId === node.id ? s.live : undefined))
+  const liveBadge = liveBadgeOf(live?.state)
+  // 「打开中」：mounting/loading/reloading —— 双击要去抖，不许再发一次 enterLive。
+  const liveOpening = liveBadge === 'opening'
+  const liveActive = liveBadge === 'live'
+  // 有新版本（Q2：别处发布了更新的一版，但**不自动跳**）：只有 pinned 节点需要提示
+  //（follow latest 的 effective 自己会走）。
+  const newerVersion = live?.error?.code === 'NEW_VERSION' && !following
+    ? Math.floor(Number(live.error.message) || 0)
+    : 0
   // 封面按 (id, effective version) 缓存：同一产物不同版本是两张图，不能混用。
   const coverKey = coverKeyFor(artifactId, effective)
   const cover = useBoardStore((s) => (coverKey ? s.covers[coverKey] : undefined))
@@ -150,7 +163,7 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
 
   return (
     <div
-      className={`board-node${selected ? ' is-selected' : ''}${following ? ' is-following' : ''}${issues.length ? ' has-health' : ''}${pruned ? ' is-pruned' : ''}`}
+      className={`board-node${selected ? ' is-selected' : ''}${following ? ' is-following' : ''}${issues.length ? ' has-health' : ''}${pruned ? ' is-pruned' : ''}${liveActive ? ' is-live' : ''}${liveOpening ? ' is-loading' : ''}${liveBadge === 'crashed' ? ' is-error' : ''}`}
       style={{ left: node.frame.x, top: node.frame.y, width: node.frame.w, height: node.frame.h }}
       data-board-node-id={node.id}
       data-artifact-id={artifactId}
@@ -162,6 +175,11 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
       // e2e 既要能断言"出了角标"，也要能断言"没有误报"。
       data-board-node-health={issues.length ? issues.join(' ') : 'ok'}
       data-board-node-busy={busy ? '1' : undefined}
+      // A1：节点上的会话态（live / opening / stale / pruned / crashed）。e2e 的 L1/L5/L7
+      // 直接读它；没有会话时不写（= 没进过 LiveView 的普通卡片）。
+      data-live-state={live?.state}
+      data-board-node-live={liveActive ? '1' : undefined}
+      data-board-node-newer={newerVersion > 0 ? newerVersion : undefined}
       data-node-kind="artifact"
       // P2-12 K3：根不再是 role=button —— 卡片里已经有「刷新 / 切到最新 / 移除 / 选择画板」
       // 这些真按钮，再套一层 button 是嵌套可交互元素（屏幕阅读器会把子按钮读成按钮里的
@@ -169,7 +187,10 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
       role="group"
       tabIndex={0}
       aria-label={`${label} · ${versionText}${issues.length ? ` · ${issues.map((i) => badge[i].text).join(' / ')}` : ''}`}
-      aria-busy={busy || undefined}
+      aria-busy={busy || liveOpening || undefined}
+      // §9：live-active 读成「当前」；pruned 读成「不可用但仍可聚焦读原因」。
+      {...(liveActive ? { 'aria-current': true as const } : {})}
+      {...(pruned ? { 'aria-disabled': true as const } : {})}
       title={`${entry || artifactId}\n${t('bd.node.open')}`}
       onPointerDown={onPointerDown}
       // 焦点即选中（K1）：Tab 到卡片 = 告诉屏幕阅读器「当前对象是它」，也让随后的
@@ -253,6 +274,7 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
             {busy ? <span className="board-node-spin" aria-hidden="true" /> : '↻'}
           </button>
         ) : null}
+        {liveOpening ? <span className="board-node-spin" aria-hidden="true" data-board-node-spin="1" /> : null}
         <span
           className={`board-node-ver${following ? ' is-follow' : ''}`}
           data-board-node-version-label={versionText}
@@ -278,6 +300,28 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
             <span className="board-node-shot-note">{t('bd.node.coverFail')}</span>
           </div>
         )}
+        {liveBadge === 'live' || liveBadge === 'opening' ? (
+          // 左上「● LIVE」胶囊（打开中换文案、不呼吸）。不吃 pointer：拖动/双击照旧。
+          <span
+            className={`board-node-live${liveOpening ? ' is-opening' : ''}`}
+            data-board-node-live-badge={liveBadge}
+          >
+            {liveOpening ? null : <span className="board-node-live-dot" aria-hidden="true" />}
+            {liveOpening ? t('bd.live.opening') : t('bd.live.badge')}
+          </span>
+        ) : null}
+        {liveBadge === 'crashed' ? (
+          <div className="board-node-error-line" role="alert" data-board-node-live-error="1">
+            {t('bd.live.crashedTitle')}
+          </div>
+        ) : null}
+        {newerVersion > 0 ? (
+          <div className="board-node-badges" role="group" aria-label={t('bd.health.aria')}>
+            <span className="board-node-badge is-newer" data-board-node-newer-badge="1">
+              {t('bd.live.newVersion').replace('{v}', String(newerVersion))}
+            </span>
+          </div>
+        ) : null}
         {issues.length ? (
           <div className="board-node-badges" role="group" aria-label={t('bd.health.aria')}>
             {issues.map((issue) => (

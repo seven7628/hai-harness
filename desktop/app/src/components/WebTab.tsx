@@ -89,6 +89,42 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   // R4：后台打开的标签未读点 + 右键菜单（原型 .pv-tab .dot / .ctx-menu）
   const urlRef = useRef<HTMLInputElement>(null)
 
+  // —— A1：LiveView 会话（计划 §16.1-8：data-live-view / data-live-state 也要挂在这里）——
+  //
+  // 判据是「这个标签的 srcPath 就是当前 live 会话的目标」：同一块板上 latest + pinned 可以
+  // 并存（Q6），所以不能只看「有会话」—— 那样两个标签都会被打上 LIVE。
+  const liveState = useBoardStore((s) => (s.live && s.live.target.srcPath === tab.srcPath ? s.live.state : undefined))
+  const liveViewId = useBoardStore((s) => (s.live && s.live.target.srcPath === tab.srcPath ? s.live.viewId : undefined))
+  // 崩溃面（§10 / L8）：只认**这个标签**对应条目的 crashed。按 viewId 优先、srcPath 兜底
+  //（首帧还没拿到 viewId 时也能命中）。别的标签崩了不该影响这一页。
+  const crashedTarget = nav?.targets?.find((x) => (liveViewId ? x.id === liveViewId : false) || (tab.srcPath ? x.srcPath === tab.srcPath : false))
+  const crashed = crashedTarget?.crashed === true
+  // 「打开中」：原生视图还没落定。骨架只在会话真的在跑时出现，普通网页标签不受影响。
+  const liveOpening = liveState === 'mounting' || liveState === 'loading' || liveState === 'reloading'
+  // 慢：超过 8s 还没落定就补一句「仍在加载…」+ 取消（§10.3：禁止静默等待）。
+  // 取消 = exitLive 回板（视图保活，下次进来还能接着看）。
+  const [liveSlow, setLiveSlow] = useState(false)
+  /**
+   * 崩溃面的「重载」：live 标签走会话（reloadLive 会推进状态机并留错误），
+   * 普通产物标签直接按 target 重载 —— 两条路都不新开标签（同一个 viewId）。
+   */
+  const reloadCrashed = (): void => {
+    if (liveState) {
+      void useBoardStore.getState().reloadLive()
+      return
+    }
+    const id = crashedTarget?.id ?? ''
+    if (id) void bridge?.embedReloadTarget?.(id)
+  }
+  useEffect(() => {
+    if (!liveOpening) {
+      setLiveSlow(false)
+      return
+    }
+    const timer = setTimeout(() => setLiveSlow(true), 8000)
+    return () => clearTimeout(timer)
+  }, [liveOpening])
+
   const browser = plugins.find((p) => p.id === 'browser')
   const enabled = browser?.status === 'enabled'
   const egoMode = browserEngine === 'ego'
@@ -278,6 +314,12 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
     if (!nativeViewMode || embedError) return
     const el = shotRef.current
     const rect = embedRectOf(el)
+    // 崩溃的视图必须 hide：原生视图恒合成在 DOM 之上，不隐藏的话崩溃面（DOM 覆盖层）
+    // 会被那块空白/最后一帧盖住 —— 用户看到的是"白屏"，而不是"页面已停止 + 重载"。
+    if (crashed) {
+      void bridge?.embedHide()
+      return
+    }
     // 量不到 → 只有两条合法归宿：有覆盖层/无页面时本就该 hide；否则**不下发 show**
     //（把视图交给上一次的 bounds，绝不拿假的 80×80 去缩视图 —— 见 embedRectOf）。
     if (uiModalOpen || menuOpen || domOverlayOpen || !hasPages || !rect) void bridge?.embedHide()
@@ -285,7 +327,7 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
     // toolbarHidden 必须进依赖（§17.11）：折叠/展开标签栏会改变 `.browser-shot` 的
     // 上边界，而原生视图的 rect 是**外部**状态 —— 不重算就会盖住工具条或留一条空白。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nativeViewMode, hasPages, uiModalOpen, menuOpen, domOverlayOpen, toolbarHidden])
+  }, [nativeViewMode, hasPages, uiModalOpen, menuOpen, domOverlayOpen, toolbarHidden, crashed])
 
   // 预览 vs 真网页：预览（file:// / data:）用精简工具条（见下），真网页保留完整导航。
   const isPreviewUrl = /^(file|data):/.test(nav?.url ?? '')
@@ -494,7 +536,12 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   }
 
   return (
-    <div className="file-preview">
+    <div
+      className="file-preview"
+      data-live-view={liveState ? '1' : undefined}
+      data-live-state={liveState}
+      data-live-crashed={crashed ? '1' : undefined}
+    >
       {/* 沉浸态出口：收起工具条后**必须**还留一个 ☰（否则再也调不回来）。
           预览（file://）整层都不要 —— 面板级标签上已经写着同一个文件名，再来一行是重复
           （用户口径：「红线这一层完全没必要了」）；预览的刷新走标签右键菜单。
@@ -610,7 +657,61 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
             </div>
           )}
           <div className="browser-shot" ref={shotRef}>
-            {embedLive ? (
+            {crashed ? (
+              /* 崩溃面（§10 / L8）：原生视图已 hidden（见上面的可见性 effect），这块 DOM 才盖得住。
+                 role=alert 只在首次出现播报（重试后不重复：crash 状态清掉才会重新挂载）。
+                 「重载」= 同一个 viewId 原地重建，标签身份不变（不新开标签）。 */
+              <div className="live-crash" role="alert" data-live-crash="1">
+                <span className="live-crash-mark" aria-hidden="true">!</span>
+                <div className="live-crash-title">{t('bd.live.crashedTitle')}</div>
+                <div className="live-crash-body">{t('bd.live.crashedBody')}</div>
+                <div className="live-crash-actions">
+                  <button
+                    type="button"
+                    className="hai-toolbar-btn"
+                    data-live-reload="1"
+                    autoFocus
+                    title={t('bd.live.reloadHint')}
+                    onClick={reloadCrashed}
+                  >
+                    {t('bd.live.reload')}
+                  </button>
+                  {/* 「回画板」只在真的有板可回时出现：普通产物标签没有 Board，给一个点不动的
+                      按钮比不给更糟。 */}
+                  {liveState ? (
+                    <button
+                      type="button"
+                      className="hai-toolbar-btn"
+                      data-live-back="1"
+                      onClick={() => useBoardStore.getState().returnToBoard()}
+                    >
+                      {t('bd.live.crashedBack')}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ) : liveOpening ? (
+              /* 打开中：骨架 + 顶部 indeterminate 细进度条。视图此时还 hidden（did-finish-load
+                 之前不 show），所以这块 DOM 就是用户看到的全部 —— 不许是纯白。 */
+              <div className="live-skeleton" data-live-skeleton="1" aria-busy="true" aria-live="polite">
+                <div className="live-progress" aria-hidden="true" />
+                <div className="live-skeleton-bar" aria-hidden="true" />
+                <div className="live-skeleton-bar short" aria-hidden="true" />
+                {liveSlow ? (
+                  <>
+                    <div className="live-skeleton-note">{t('bd.live.stillLoading')}</div>
+                    <button
+                      type="button"
+                      className="hai-toolbar-btn"
+                      data-live-cancel="1"
+                      onClick={() => useBoardStore.getState().returnToBoard()}
+                    >
+                      {t('bd.live.cancel')}
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            ) : embedLive ? (
               // M5：实时视图 = 原生 WebContentsView 本体（覆盖本容器），DOM 只留占位/空态。
               // 有页面时视图可见盖住容器；空闲时视图隐藏，露出引导文案。
               hasPages ? null : (

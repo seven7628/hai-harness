@@ -1166,3 +1166,222 @@
   .board-node-open { min-height: 24px; }
   .board-ctx-item { min-height: 32px; }
 }
+/* —— LiveView 节点状态（A1 / 计划 §9 的状态矩阵）——
+ *
+ * 口径（§9 末段）：**LIVE 只用 accent，不用绿/橙**（绿点会被读成「运行中服务」，
+ * 与「正在编辑」混淆）；pruned 不用红色（不是错误，是历史）；只有 error 用 --danger。
+ * 几何与动效沿用现有卡片：半径 12、落影 0 6 18、只过渡 box-shadow/border-color 90ms。
+ */
+
+/* live-active：2px accent 环 + 外扩 5px 12% 光晕（与选中环同宽，缩放后视觉恒定）。 */
+.board-node.is-live {
+  border-color: transparent;
+  box-shadow:
+    0 0 0 calc(2px / var(--wb-k)) var(--accent-border),
+    0 0 0 calc(5px / var(--wb-k)) color-mix(in srgb, var(--accent) 12%, transparent),
+    0 6px 18px color-mix(in srgb, #000 16%, transparent);
+}
+
+/* 左上「● LIVE」胶囊：不挡封面主体、不吃 pointer（拖动/双击照旧）。 */
+.board-node-live {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, var(--paper-2));
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+}
+
+.board-node-live-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: board-live-breathe 2.4s ease-in-out infinite;
+}
+
+/* 打开中：同一个位置换文案（不新增第二个胶囊，避免两枚标签叠在一起）。 */
+.board-node-live.is-opening {
+  background: color-mix(in srgb, var(--accent) 10%, var(--paper-2));
+  color: color-mix(in srgb, var(--accent) 82%, var(--ink));
+}
+
+@keyframes board-live-breathe {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .board-node-live-dot { animation: none; }
+}
+
+/* 打开中：右上角 12px 环形进度（currentColor = accent），边框保持选中态。 */
+.board-node.is-loading .board-node-spin {
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 26%, transparent);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: board-node-spin 720ms linear infinite;
+}
+
+@keyframes board-node-spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .board-node.is-loading .board-node-spin { animation: none; }
+}
+
+/* 跟随最新：徽标用 accent（现状缺失 —— 与固定版本长得一样，用户分不出这两条语义）。 */
+.board-node-ver.is-follow {
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  color: var(--accent);
+}
+
+/* pruned：封面换成斜线占位（不是错误，是历史 —— 所以不用红）。 */
+.board-node.is-pruned .board-node-shot {
+  background:
+    repeating-linear-gradient(45deg,
+      color-mix(in srgb, var(--ink) 6%, transparent) 0 1px,
+      transparent 1px 8px),
+    var(--paper-3);
+}
+
+/* error：边框 --danger 40%；封面区一行原因（≤2 行省略）。 */
+.board-node.is-error {
+  border-color: color-mix(in srgb, var(--danger, #ff6b5e) 40%, transparent);
+}
+
+.board-node.is-error .board-node-shot {
+  background: color-mix(in srgb, var(--danger, #ff6b5e) 6%, var(--paper));
+}
+
+.board-node-error-line {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  padding: 10px 12px;
+  color: color-mix(in srgb, var(--danger, #ff6b5e) 78%, var(--ink));
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+/* 「有新版本 vN」：徽标尾缀，不加黄/橙（与 §9 的 LIVE 口径一致）。 */
+.board-node-badge.is-newer {
+  border-color: color-mix(in srgb, var(--accent) 46%, transparent);
+  color: color-mix(in srgb, var(--accent) 82%, #fff);
+}
+
+/* —— LiveView 宿主舞台（A1 / §10）：骨架与崩溃面 ——
+ * 这两块都在 .browser-shot 内，原生视图崩溃/未落定期间是 hidden，所以 DOM 能盖住。
+ */
+
+.live-skeleton {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 16px;
+  background: var(--paper);
+}
+
+.live-progress {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 2px;
+  width: 40%;
+  background: var(--accent);
+  animation: live-progress 1.2s ease-in-out infinite;
+}
+
+@keyframes live-progress {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(250%); }
+}
+
+.live-skeleton-bar {
+  height: 10px;
+  width: 82%;
+  border-radius: 6px;
+  background: linear-gradient(90deg,
+    color-mix(in srgb, var(--ink) 7%, transparent) 0%,
+    color-mix(in srgb, var(--ink) 14%, transparent) 40%,
+    color-mix(in srgb, var(--ink) 7%, transparent) 80%);
+  background-size: 220% 100%;
+  animation: live-shimmer 1.15s ease-in-out infinite;
+}
+
+.live-skeleton-bar.short { width: 54%; }
+
+@keyframes live-shimmer {
+  0% { background-position: 120% 0; }
+  100% { background-position: -80% 0; }
+}
+
+.live-skeleton-note {
+  margin-top: auto;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-progress, .live-skeleton-bar { animation: none; }
+}
+
+.live-crash {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  background: var(--paper-2);
+  text-align: center;
+}
+
+.live-crash-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid color-mix(in srgb, var(--danger, #ff6b5e) 46%, transparent);
+  border-radius: 50%;
+  color: var(--danger, #ff6b5e);
+  font-weight: 700;
+}
+
+.live-crash-title { color: var(--ink); font-size: 13px; font-weight: 600; }
+.live-crash-body { color: var(--ink-3); font-size: 11.5px; line-height: 1.5; max-width: 34ch; }
+.live-crash-actions { display: flex; gap: 8px; margin-top: 4px; }
+
+/* 返回条上的会话状态点（RightPanel）。 */
+.rtabs-return-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ink-3);
+}
+
+.rtabs-return-dot.is-live { background: var(--accent); }
+.rtabs-return-dot.is-opening {
+  background: transparent;
+  border: 1px solid var(--accent);
+}
+.rtabs-return-dot.is-stale { background: color-mix(in srgb, var(--accent) 55%, transparent); }
+.rtabs-return-dot.is-pruned { background: color-mix(in srgb, var(--ink-3) 70%, transparent); }
+.rtabs-return-dot.is-crashed { background: var(--danger, #ff6b5e); }

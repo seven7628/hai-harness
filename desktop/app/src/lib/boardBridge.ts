@@ -7,8 +7,8 @@
  *
  * 为什么需要桥：`useAppStore.openArtifactTab` 不能直接 import `useBoardStore` ——
  * Board store 依赖 `useAppStore`（读 workspace / openArtifactTab / setRightMaximized），
- * 直接互相 import 会形成模块环。这里只放「请求打开」与「已发布」两个注册表，
- * 两边都不依赖对方的 store。
+ * 直接互相 import 会形成模块环。这里只放 useAppStore → Board 的单向通知注册表
+ *（请求打开 / 已发布 / 标签被关 / 面板改稿成功），两边都不依赖对方的 store。
  */
 export interface BoardOpenRequest {
   /** 工作区绝对路径：board.json 的读写必须绑定工作区（版本库在 <ws>/.artifacts/）。 */
@@ -59,4 +59,51 @@ export function setBoardPublishedHandler(fn: PublishedHandler): () => void {
 export function notifyBoardPublished(artifactId: string, version: number): void {
   if (!artifactId) return
   publishedHandler?.(artifactId, version)
+}
+
+// —— 标签关闭 → LiveView 回路（计划 §11 G3 / Q4）——
+//
+// 关掉 FocusView 的产物标签 = 回 Board（Q4），不是关板、不是留一块空面板。
+// 这条信号必须从 useAppStore 出来（标签集合在那边），而 Board store 不能 import
+// useAppStore 的反向模块（会成环）—— 与上面的发布通知同一套单向桥。
+type TabClosedHandler = (srcPath: string) => void
+
+let tabClosedHandler: TabClosedHandler | null = null
+
+/** Board store 注册：产物标签被真关掉时，若它正是当前 live 会话的标签，会话要收尾。 */
+export function setBoardTabClosedHandler(fn: TabClosedHandler): () => void {
+  tabClosedHandler = fn
+  return () => {
+    if (tabClosedHandler === fn) tabClosedHandler = null
+  }
+}
+
+/** closeTabNow 里对 web 标签调用（srcPath 为空的普通网页标签不会通知）。 */
+export function notifyBoardTabClosed(srcPath: string): void {
+  if (!srcPath) return
+  tabClosedHandler?.(srcPath)
+}
+
+// —— 面板改稿成功 → 节点版本 rebase（计划 §4.2 规则 2 / A2）——
+//
+// 为什么不用广播（artifact_published）：广播分不清「用户自己在这块板上点的改稿」与
+// 「别处/Agent 发布」，按广播写回就会把 pinned 节点偷偷推进（G4）。显式 rebase 只认
+// 「带 nodeId 的发布路径」—— 面板路径靠 boardFocusBySrcPath 反查 nodeId，Ask 路径
+// 已有 updateArtifactNodeVersion 的直接调用。
+type NodeRebaseHandler = (srcPath: string, version: number) => void
+
+let nodeRebaseHandler: NodeRebaseHandler | null = null
+
+/** Board store 注册：面板改稿成功后按 srcPath 反查节点并 rebase 版本。 */
+export function setBoardNodeRebaseHandler(fn: NodeRebaseHandler): () => void {
+  nodeRebaseHandler = fn
+  return () => {
+    if (nodeRebaseHandler === fn) nodeRebaseHandler = null
+  }
+}
+
+/** useAppStore 的 applyArtifactDesignOps 成功分支调用；没有 Board 注册者时无副作用。 */
+export function notifyBoardNodeRebase(srcPath: string, version: number): void {
+  if (!srcPath || !(version > 0)) return
+  nodeRebaseHandler?.(srcPath, version)
 }
