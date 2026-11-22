@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, safeStorage, session, shell, net, clipboard, protocol } from 'electron'
+import { app, BrowserWindow, ipcMain, dialog, safeStorage, session, shell, net, clipboard, protocol, nativeTheme } from 'electron'
 import { spawn, spawnSync, execFile, ChildProcessWithoutNullStreams } from 'child_process'
 import * as readline from 'readline'
 import * as path from 'path'
@@ -2830,8 +2830,13 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     if (!res.ok) return res
     return { ok: true }
   })
-  // 主题变化 → 窗口底色跟随（防切亮色时 pre-paint 白/黑闪）；主渲染由 renderer 设 data-theme
+  // 主题变化 → 窗口底色跟随（防切亮色时 pre-paint 白/黑闪）；主渲染由 renderer 设 data-theme。
+  // nativeTheme.themeSource 也必须跟着应用主题走：预览视图里的 inspector 用
+  // matchMedia('(prefers-color-scheme: dark)') 判右键菜单的 ink/paper 色板；只设窗口底色
+  // 会让"应用切亮色、系统仍深色"时菜单还是深色（用户报的深/亮不一致）。
   ipcMain.handle('settings:apply-theme', (_e, theme: string) => {
+    const pref = theme === 'light' ? 'light' : theme === 'dark' ? 'dark' : 'system'
+    nativeTheme.themeSource = pref
     if (mainWindow) mainWindow.setBackgroundColor(theme === 'light' ? '#ffffff' : '#0d1117')
     return { ok: true }
   })

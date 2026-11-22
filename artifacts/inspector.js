@@ -122,10 +122,14 @@
     if (root) {
       var style = document.createElement('style');
       style.textContent = [
+        // 悬停只给一条极轻的白色引导线，不再用蓝色填充：蓝色实心框会盖住页面本身，
+        // 设计模式下真正的主角是"被留出来的那块区域"，不是覆盖层。
         '.hover{position:fixed;pointer-events:none;box-sizing:border-box;',
-        'outline:1px solid #4c9ffe;outline-offset:-1px;background:rgba(76,159,254,.10);border-radius:2px;z-index:3;}',
+        'outline:1px solid rgba(255,255,255,.14);outline-offset:-1px;background:transparent;border-radius:2px;z-index:3;}',
+        // 选中态不再画蓝框/蓝底：边界由四周的磨砂遮罩自然形成，选区内部必须完全透明，
+        // 让用户看到的是原始页面，而不是一层半透明蓝色蒙版。
         '.sel{position:fixed;pointer-events:none;box-sizing:border-box;',
-        'outline:1px solid #2f7bd6;outline-offset:-1px;background:rgba(47,123,214,.14);border-radius:2px;z-index:3;}',
+        'outline:0;background:transparent;border-radius:2px;z-index:3;}',
         '.marquee{position:fixed;pointer-events:none;box-sizing:border-box;',
         'border:1px dashed #2f7bd6;background:rgba(47,123,214,.08);}',
         '.tag{position:fixed;pointer-events:none;font:11px/16px ui-monospace,SFMono-Regular,Menlo,monospace;',
@@ -133,40 +137,58 @@
         // 选区聚光（D2-B UX）：四块遮罩围出选中元素，左右两侧额外毛玻璃 —— 参考
         // 设计工具里"把画布压暗、只留当前对象"的聚焦感。pointer-events:none：遮罩
         // 只负责看，不能把用户的下一次点击吃掉。
-        '.spot{position:fixed;pointer-events:none;z-index:1;background:rgba(8,10,14,.46);',
+        '.spot{position:fixed;pointer-events:none;z-index:1;background:rgba(5,6,9,.64);',
+        'backdrop-filter:blur(10px) saturate(.72) brightness(.72);',
+        '-webkit-backdrop-filter:blur(10px) saturate(.72) brightness(.72);',
         'transition:left .14s cubic-bezier(.2,.8,.2,1),top .14s cubic-bezier(.2,.8,.2,1),',
         'width .14s cubic-bezier(.2,.8,.2,1),height .14s cubic-bezier(.2,.8,.2,1);}',
-        // 左右两侧加一层很轻的白色反光 + 毛玻璃：纯压暗在深色页面上会变成一块死黑，
-        // 看不出"玻璃"；这一点反光让边缘像被磨砂玻璃盖住（参考图的左右遮罩质感）。
-        '.spot.side{background:linear-gradient(180deg,rgba(255,255,255,.055),rgba(255,255,255,.012)),',
-        'rgba(8,10,14,.30);backdrop-filter:blur(6px) saturate(.82);',
-        '-webkit-backdrop-filter:blur(6px) saturate(.82);box-shadow:inset 0 0 32px rgba(255,255,255,.025);}',
+        // 左右两侧额外加一层很轻的白色反光 + 更深的毛玻璃：纯压暗在深色页面上会变成
+        // 一块死黑，看不出"玻璃"；这层反光让边缘像被磨砂玻璃盖住（参考图的遮罩质感）。
+        '.spot.side{background:linear-gradient(180deg,rgba(255,255,255,.085),rgba(255,255,255,.018)),',
+        'rgba(5,6,9,.52);backdrop-filter:blur(16px) saturate(.62) brightness(.68);',
+        '-webkit-backdrop-filter:blur(16px) saturate(.62) brightness(.68);',
+        'box-shadow:inset 0 0 64px rgba(255,255,255,.045);}',
+        // 浅色画板：遮罩换成白色磨砂，而不是把深色页面上的黑罩直接盖上去。
+        '.spot.light{background:rgba(253,252,251,.56);',
+        'backdrop-filter:blur(14px) saturate(.80) brightness(1.04);',
+        '-webkit-backdrop-filter:blur(14px) saturate(.80) brightness(1.04);}',
+        '.spot.side.light{background:linear-gradient(180deg,rgba(255,255,255,.78),rgba(255,255,255,.52));',
+        'backdrop-filter:blur(18px) saturate(.75) brightness(1.03);',
+        '-webkit-backdrop-filter:blur(18px) saturate(.75) brightness(1.03);',
+        'box-shadow:inset 0 0 64px rgba(255,255,255,.18);}',
+        '.spot-glow.light{box-shadow:0 28px 80px rgba(0,0,0,.16);}',
+        // 只保留向外扩散的阴影，不画任何 1px 描边：参考图里的选区没有"框"，
+        // 边界由四周遮罩自然形成；再加一圈线就会回到用户不想要的"框住"感。
         '.spot-glow{position:fixed;pointer-events:none;z-index:2;border-radius:6px;',
-        'box-shadow:0 0 0 1px rgba(91,157,255,.78),0 0 0 4px rgba(91,157,255,.10),0 14px 44px rgba(0,0,0,.34);',
+        'box-shadow:0 28px 80px rgba(0,0,0,.36);',
         'transition:left .14s cubic-bezier(.2,.8,.2,1),top .14s cubic-bezier(.2,.8,.2,1),',
         'width .14s cubic-bezier(.2,.8,.2,1),height .14s cubic-bezier(.2,.8,.2,1);}',
-        '.hai-ctx{position:fixed;width:236px;padding:7px;box-sizing:border-box;',
-        'background:var(--ctx-bg);color:var(--ctx-fg);border:1px solid var(--ctx-line);border-radius:12px;',
-        'box-shadow:0 22px 60px rgba(0,0,0,.42),0 4px 14px rgba(0,0,0,.24),inset 0 1px 0 rgba(255,255,255,.04);',
-        'font:12px/1.45 system-ui,-apple-system,sans-serif;pointer-events:auto;z-index:2147483647;',
-        'animation:hai-ctx-in .12s cubic-bezier(.2,.8,.2,1);transform-origin:top left;}',
+        // 右键菜单：几何/字号/颜色对齐应用内 .ctx-menu（208px / 8px / 28px 行），
+        // 不再是一套独立的 236px 大圆角暖色卡片；颜色由 showContextMenu 按 ink/paper 注入。
+        '.hai-ctx{position:fixed;width:208px;padding:4px;box-sizing:border-box;',
+        'background:var(--ctx-bg);color:var(--ctx-fg);border:1px solid var(--ctx-line);border-radius:8px;',
+        'box-shadow:0 12px 32px rgba(0,0,0,.34);',
+        'font:12px/1.45 var(--ctx-sans);pointer-events:auto;z-index:2147483647;',
+        'animation:hai-ctx-in .1s cubic-bezier(.2,.8,.2,1);transform-origin:top left;}',
         '@keyframes hai-ctx-in{from{opacity:0;transform:translateY(-3px) scale(.985)}to{opacity:1;transform:none}}',
-        '.hai-ctx-head{padding:7px 9px 8px;margin-bottom:3px;border-bottom:1px solid var(--ctx-line);',
-        'color:var(--ctx-muted);font-size:10px;line-height:1.5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+        '.hai-ctx-head{padding:6px 9px 7px;margin-bottom:3px;border-bottom:1px solid var(--ctx-line);',
+        'color:var(--ctx-muted);font:10px/1.5 var(--ctx-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
         '.hai-ctx-head b{display:inline-block;max-width:100%;vertical-align:bottom;overflow:hidden;text-overflow:ellipsis;',
-        'color:var(--ctx-fg);font:600 11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;}',
-        '.hai-ctx-item{display:flex;align-items:center;gap:9px;width:100%;height:32px;padding:0 9px;',
-        'border:0;border-radius:7px;background:transparent;color:var(--ctx-fg);font:inherit;',
+        'color:var(--ctx-fg);font:600 10.5px/1.4 var(--ctx-mono);}',
+        '.hai-ctx-item{display:flex;align-items:center;gap:9px;width:100%;height:28px;padding:0 9px;',
+        'border:0;border-radius:5px;background:transparent;color:var(--ctx-item);font:12px/1 var(--ctx-sans);',
         'text-align:left;cursor:pointer;white-space:nowrap;transition:background .1s ease,color .1s ease;}',
-        '.hai-ctx-item:hover,.hai-ctx-item:focus-visible{background:var(--ctx-hover);outline:none;}',
-        '.hai-ctx-item:focus-visible{box-shadow:inset 0 0 0 1px var(--ctx-accent);}',
-        '.hai-ctx-item.primary{background:var(--ctx-accent-weak);color:var(--ctx-accent);font-weight:600;}',
-        '.hai-ctx-item.primary:hover,.hai-ctx-item.primary:focus-visible{background:var(--ctx-accent-hover);}',
-        '.hai-ctx-ico{display:grid;place-items:center;width:17px;height:17px;flex:0 0 17px;border-radius:5px;',
-        'background:var(--ctx-hover);color:var(--ctx-accent);font:600 11px/1 ui-monospace,Menlo,monospace;}',
-        '.hai-ctx-item.primary .hai-ctx-ico{background:var(--ctx-accent);color:var(--ctx-bg);}',
-        '.hai-ctx-key{margin-left:auto;color:var(--ctx-muted);font:10px ui-monospace,Menlo,monospace;letter-spacing:.02em;}',
-        '.hai-ctx-sep{height:1px;margin:5px 7px;background:var(--ctx-line);}'
+        '.hai-ctx-item:hover,.hai-ctx-item:focus-visible{background:var(--ctx-hover);color:var(--ctx-fg);outline:none;}',
+        '.hai-ctx-item:focus-visible{box-shadow:inset 0 0 0 1px var(--ctx-accent-border);}',
+        '.hai-ctx-item.primary{background:var(--ctx-accent-weak);color:var(--ctx-accent);font-weight:500;}',
+        '.hai-ctx-item.primary:hover,.hai-ctx-item.primary:focus-visible{background:var(--ctx-accent-hover);color:var(--ctx-accent);}',
+        '.hai-ctx-item.danger{color:var(--ctx-muted);}',
+        '.hai-ctx-item.danger:hover,.hai-ctx-item.danger:focus-visible{color:var(--ctx-danger);}',
+        '.hai-ctx-ico{display:grid;place-items:center;width:16px;height:16px;flex:0 0 16px;border-radius:0;',
+        'background:transparent;color:var(--ctx-muted);font:500 10.5px/1 var(--ctx-mono);}',
+        '.hai-ctx-item.primary .hai-ctx-ico{color:var(--ctx-accent);}',
+        '.hai-ctx-key{margin-left:auto;color:var(--ctx-muted);font:9.5px var(--ctx-mono);letter-spacing:.02em;}',
+        '.hai-ctx-sep{height:1px;margin:4px 6px;background:var(--ctx-line);}'
       ].join('');
       root.appendChild(style);
       root.appendChild(box);
@@ -233,6 +255,23 @@
     return { left: r.left, top: r.top, width: r.width, height: r.height };
   }
 
+  // pageIsLight 读页面自己的底色，决定遮罩是"暗场压暗"还是"亮场白磨砂"。
+  // 不能用应用主题：同一份 artifact 可以在 ink / paper 两种宿主主题下打开，
+  // 但被压暗的是页面本身，遮罩必须跟页面走。
+  function pageIsLight() {
+    try {
+      var bg = getComputedStyle(document.body).backgroundColor || '';
+      var m = /rgba?\((\d+)[,\s]+(\d+)[,\s]+(\d+)/.exec(bg);
+      if (!m) {
+        return false;
+      }
+      var lum = (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
+      return lum > 0.55;
+    } catch (e) {
+      return false;
+    }
+  }
+
   // drawSpotlight 用四块 fixed 遮罩围出当前选区的并集矩形；左右两块加毛玻璃。
   // 为什么不是一块 `box-shadow: 0 0 0 9999px`：backdrop-filter 只能作用在元素自己的
   // 盒子上，一整块会把选中元素也糊掉；四块分开才能做到"左右糊、中间清楚"。
@@ -268,13 +307,17 @@
       return;
     }
     var box = overlay.box;
+    var light = pageIsLight();
+    if (overlay.host && overlay.host.setAttribute) {
+      overlay.host.setAttribute('data-hai-page-tone', light ? 'light' : 'dark');
+    }
     clearSpotlight();
     function panel(cls, x, y, w, h) {
       if (w <= 0 || h <= 0) {
         return;
       }
       var el = document.createElement('div');
-      el.className = 'spot' + (cls ? ' ' + cls : '');
+      el.className = 'spot' + (cls ? ' ' + cls : '') + (light ? ' light' : '');
       el.style.left = Math.round(x) + 'px';
       el.style.top = Math.round(y) + 'px';
       el.style.width = Math.round(w) + 'px';
@@ -286,7 +329,7 @@
     panel('side', 0, top, left, bottom - top);      // 左（毛玻璃）
     panel('side', right, top, vw - right, bottom - top); // 右（毛玻璃）
     var glow = document.createElement('div');
-    glow.className = 'spot-glow';
+    glow.className = 'spot-glow' + (light ? ' light' : '');
     glow.style.left = Math.round(left) + 'px';
     glow.style.top = Math.round(top) + 'px';
     glow.style.width = Math.round(right - left) + 'px';
@@ -1146,7 +1189,7 @@
   function ctxButton(menu, label, action, opts) {
     var b = document.createElement('button');
     b.type = 'button';
-    b.className = 'hai-ctx-item' + (opts && opts.primary ? ' primary' : '');
+    b.className = 'hai-ctx-item' + (opts && opts.primary ? ' primary' : '') + (opts && opts.danger ? ' danger' : '');
     b.setAttribute('role', 'menuitem');
     if (opts && opts.icon) {
       var ico = document.createElement('span');
@@ -1196,15 +1239,23 @@
     menu.setAttribute('role', 'menu');
     menu.setAttribute('aria-label', '元素操作');
     menu.__el = el;
+    // 颜色直接对应用户当前主题的 ink/paper 令牌（--paper-3 / --ink / --ink-line-2 /
+    // --cinnabar-2），不是另造一套暖色。themeOf() 读的是 prefers-color-scheme；主进程
+    // 用 nativeTheme.themeSource 把应用主题同步给它，所以切亮/切暗菜单会一起变。
     var dark = themeOf() === 'dark';
-    menu.style.setProperty('--ctx-bg', dark ? 'rgba(35,29,26,.98)' : 'rgba(255,251,247,.99)');
+    menu.style.setProperty('--ctx-bg', dark ? '#2e2622' : '#f5f2f0');
     menu.style.setProperty('--ctx-fg', dark ? '#f0e9e4' : '#1b1917');
-    menu.style.setProperty('--ctx-muted', dark ? '#ada19a' : '#6b625b');
-    menu.style.setProperty('--ctx-line', dark ? '#42382f' : '#e6ddd5');
-    menu.style.setProperty('--ctx-hover', dark ? 'rgba(240,233,228,.08)' : 'rgba(27,25,23,.06)');
-    menu.style.setProperty('--ctx-accent', dark ? '#d97a66' : '#b23a2c');
+    menu.style.setProperty('--ctx-item', dark ? '#ada19a' : '#5e5955');
+    menu.style.setProperty('--ctx-muted', dark ? '#ada19a' : '#5e5955');
+    menu.style.setProperty('--ctx-line', dark ? '#42382f' : '#d9d2cc');
+    menu.style.setProperty('--ctx-hover', dark ? '#231d1a' : '#eae5e1');
+    menu.style.setProperty('--ctx-accent', dark ? '#e68c74' : '#9e2c22');
     menu.style.setProperty('--ctx-accent-weak', dark ? 'rgba(217,122,102,.14)' : 'rgba(178,58,44,.09)');
     menu.style.setProperty('--ctx-accent-hover', dark ? 'rgba(217,122,102,.22)' : 'rgba(178,58,44,.14)');
+    menu.style.setProperty('--ctx-accent-border', dark ? 'rgba(217,122,102,.45)' : 'rgba(178,58,44,.42)');
+    menu.style.setProperty('--ctx-danger', dark ? '#e4746a' : '#c0392b');
+    menu.style.setProperty('--ctx-sans', '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif');
+    menu.style.setProperty('--ctx-mono', 'ui-monospace, "SF Mono", Menlo, Consolas, monospace');
 
     var head = document.createElement('div');
     head.className = 'hai-ctx-head';
@@ -1225,7 +1276,7 @@
     ctxButton(menu, '复制选择器', 'copy_selector', { icon: '⧉' });
     ctxButton(menu, '在源码中打开', 'open_source', { icon: '</>' });
     var sep3 = document.createElement('div'); sep3.className = 'hai-ctx-sep'; menu.appendChild(sep3);
-    ctxButton(menu, '退出设计模式', 'exit_design', { icon: '×', key: 'Esc' });
+    ctxButton(menu, '退出设计模式', 'exit_design', { icon: '×', key: 'Esc', danger: true });
 
     root.appendChild(menu);
     var r = menu.getBoundingClientRect();
