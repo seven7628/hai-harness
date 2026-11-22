@@ -31,6 +31,8 @@ const FILES = [
   'src/components/artifacts-page.css',
   // Design Mode 冲突解决器（P1-9；临时面板，随 ArtifactDesignPanel import）。
   'src/components/artifact-design-conflict.css',
+  // 悬浮工具条的唯一配方（Board 选区条 / 白板工具条 / 白板选区条共用）。
+  'src/components/toolbar.css',
 ]
 
 let bad = 0

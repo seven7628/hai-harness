@@ -360,9 +360,6 @@ async function run(win) {
       menuLine: 'rgba(255, 255, 255, 0.12)',
       fg: 'rgb(242, 242, 243)',
       accent: 'rgb(138, 160, 255)',
-      accentSolid: 'rgb(74, 95, 208)',
-      // 实底主按钮上的文字：必须是白（AA）。#0a0a0c 压 #4a5fd0 只有 ≈3.6:1。
-      accentFg: 'rgb(255, 255, 255)',
     },
     light: {
       tb: 'rgba(251, 250, 249, 0.92)',
@@ -371,8 +368,6 @@ async function run(win) {
       menuLine: 'rgb(228, 226, 222)',
       fg: 'rgb(19, 19, 22)',
       accent: 'rgb(59, 91, 219)',
-      accentSolid: 'rgb(59, 91, 219)',
-      accentFg: 'rgb(255, 255, 255)',
     },
   }[tone]
   console.log(`  · 页面主题 ${tone}，令牌 ${JSON.stringify(TOKENS)}`)
@@ -395,7 +390,11 @@ async function run(win) {
   console.log(`  · 视口 innerHeight=${tb.innerHeight} clientHeight=${tb.clientHeight} visualViewport=${tb.visualViewportHeight}`)
   console.log(`  · computed bottom=${tb.cssBottom} height=${tb.cssHeight} → bottomGap=${tb.bottomGap}（innerHeight 口径 ${tb.bottomGapInner}）`)
   check('预览页里出现悬浮工具条（不是宿主 dock）', !!tb && tb.width > 200 && tb.height > 0, JSON.stringify(tb && { w: tb.width, h: tb.height }))
-  check('工具条紧凑：40–44px 高', Math.round(tb.height) >= 40 && Math.round(tb.height) <= 44, String(tb.height))
+  // 32–36px = 宿主 `.hai-toolbar` 的高度（24px 按钮 + 4px 上下内边距 + 1px 边线）。
+  // 2026-11 统一悬浮工具条时从 42px 收到这一档：设计模式工具条和 Board 选区条、
+  // 白板工具条必须同高（基准是用户圈出的 Board 选区条），不再是"页面里另做一套"。
+  check('工具条紧凑：32–36px 高（与宿主 .hai-toolbar 同高）',
+    Math.round(tb.height) >= 32 && Math.round(tb.height) <= 36, String(tb.height))
   // 以**真实页面视口**为准：position:fixed 的 bottom 按初始包含块（clientHeight，不含
   // 滚动条）解析，不是 innerHeight。两个口径都打印出来，失败时一眼能分清是"CSS 没生效"
   // 还是"量错了视口"。
@@ -436,24 +435,24 @@ async function run(win) {
   const askBtn = tb.buttons.find((b) => b.id === 'ask-agent')
   // 窄视口（<900）文案收成 "Ask"，宽视口是 "Ask Agent"：两种都算对，但必须和密度一致。
   const wantAskLabel = tb.clientWidth < 900 ? 'Ask' : 'Ask Agent'
-  check(`右侧 Ask Agent 是醒目的主按钮（${tb.clientWidth}px → "${wantAskLabel}"）`,
-    !!askBtn && askBtn.primary === true && askBtn.label === wantAskLabel,
+  check(`右侧 Ask Agent 与其它按钮同一皮肤（${tb.clientWidth}px → "${wantAskLabel}"）`,
+    !!askBtn && askBtn.primary === false && askBtn.label === wantAskLabel,
     JSON.stringify(askBtn && { p: askBtn.primary, l: askBtn.label, want: wantAskLabel, compact: tb.compact }))
   check('Ask Agent 按钮本身也完整在视口内（没有被裁成 "As"）',
     !!askBtn && askBtn.x + askBtn.width <= tb.clientWidth + 0.5 && askBtn.width >= 40,
     JSON.stringify(askBtn && { right: askBtn.x + askBtn.width, clientWidth: tb.clientWidth, w: askBtn.width }))
-  // 32px = 只剩图标（按钮同时带 .hai-tb-btn 的 width:32px 时的表现）。文案必须真的占到宽度：
-  // 图标 14 + 间距 6 + "Ask" ≈ 22 + 内边距 18 → compact 下也在 60px 上下。
+  // 26px = 只剩图标（按钮同时带 .hai-tb-btn 的 width:26px 时的表现）。文案必须真的占到宽度：
+  // 图标 14 + 间距 4 + "Ask" ≈ 20 + 内边距 18 → compact 下也在 55px 上下。
   check('Ask Agent 的文案真的渲染出来了（不是只剩图标/半个字）',
     !!askBtn && askBtn.width >= 48 && askBtn.labelWidth >= 12,
     JSON.stringify(askBtn && { w: askBtn.width, labelW: askBtn.labelWidth, label: askBtn.label }))
-  check(`Ask Agent 用 accent-solid（${tone} ${TOKENS.accentSolid}），不是橙色`,
-    !!askBtn && sameColor(askBtn.background, TOKENS.accentSolid),
-    JSON.stringify(askBtn && { bg: askBtn.background, want: TOKENS.accentSolid }))
-  // 对比度回归防线：实底主按钮上的字必须是白（#0a0a0c 压 #4a5fd0 只有 ≈3.6:1，低于 AA）。
-  check(`Ask Agent 的文字是白的（${tone}，AA ≈5.5:1）`,
-    !!askBtn && sameColor(askBtn.color, TOKENS.accentFg),
-    JSON.stringify(askBtn && { fg: askBtn.color, want: TOKENS.accentFg }))
+  // 基准是 Board 选区条：Ask Agent 不是实心主按钮，和图标键一样是透明底、悬停才亮。
+  check('Ask Agent 不是实心主按钮（透明底，与图标键同一皮肤）',
+    !!askBtn && /rgba\(0, 0, 0, 0\)|transparent/.test(askBtn.background),
+    JSON.stringify(askBtn && { bg: askBtn.background }))
+  check(`Ask Agent 的文字用前景色（${tone} ${TOKENS.fg}）`,
+    !!askBtn && sameColor(askBtn.color, TOKENS.fg),
+    JSON.stringify(askBtn && { fg: askBtn.color, want: TOKENS.fg }))
   const exitBtn = tb.buttons.find((b) => b.id === 'exit')
   check('右侧有「退出设计」按钮（唯一常驻的退出入口）',
     !!exitBtn && exitBtn.kind === 'action' && /退出设计/.test(exitBtn.title),

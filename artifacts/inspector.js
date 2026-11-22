@@ -134,7 +134,9 @@
     'accent-hover': 'rgba(138,160,255,.24)',
     hover: 'rgba(255,255,255,.06)',
     danger: '#ff7386',
-    shadow: '0 18px 48px rgba(0,0,0,.55), 0 2px 8px rgba(0,0,0,.45)'
+    shadow: '0 18px 48px rgba(0,0,0,.55), 0 2px 8px rgba(0,0,0,.45)',
+    // 工具条阴影：与宿主 `.hai-toolbar` 同配方（0 8px 22px），深色下 alpha 给足。
+    'tb-shadow': '0 8px 22px rgba(0,0,0,.28)'
   };
   var PALETTE_LIGHT = {
     bg: '#ffffff',
@@ -153,10 +155,13 @@
     'accent-hover': 'rgba(59,91,219,.18)',
     hover: 'rgba(59,91,219,.09)',
     danger: '#dc3552',
-    shadow: '0 18px 48px rgba(19,19,22,.14), 0 2px 8px rgba(19,19,22,.10)'
+    shadow: '0 18px 48px rgba(19,19,22,.14), 0 2px 8px rgba(19,19,22,.10)',
+    'tb-shadow': '0 8px 22px rgba(19,19,22,.14)'
   };
   var TB_BOTTOM = 18; // 距视口底部（参考图：16–20px）
-  var TB_HEIGHT = 42; // 紧凑悬浮条（参考图：40–44px）
+  // 紧凑悬浮条：24px 按钮 + 4px 上下内边距 + 1px 边线 = 34px，与宿主 `.hai-toolbar`
+  // （Board 选区条那一套）同高。状态胶囊靠它算「工具条上方」的落点。
+  var TB_HEIGHT = 34;
 
   // 视口尺寸：position:fixed 的百分比与"夹在视口内"都该按初始包含块算，也就是
   // clientWidth/clientHeight（不含经典滚动条）。用 innerWidth 会让右下角的浮层
@@ -284,50 +289,59 @@
         // 色值全部走 --hx-* 变量（applyPalette() 按深/浅主题注入），换主题不改样式表。
         // 两条铁律：① 用**应用自己的黑曜石令牌**，不另造色；② 不出现暖棕/橙——
         // 浮层属于编辑器，颜色必须和宿主同一套，混搭会让人以为这是另一个软件。
+        // 几何 = **宿主那套悬浮工具条的同一份配方**（desktop/app/src/components/toolbar.css，
+        // 基准是 Board 选区条 `.board-selbar`）：4px 6px 4px 10px 内边距、6px 间距、
+        // 10px 容器圆角、7px 按钮圆角、0 8px 22px 阴影、left:50% + translateX(-50%) 居中。
+        // 这里拿不到宿主样式表（预览页的 Shadow DOM），所以是**镜像**，改一边要同步另一边。
         '.hai-tb{position:fixed;left:50%;transform:translateX(-50%);box-sizing:border-box;',
-        'display:flex;align-items:center;gap:2px;height:42px;padding:0 5px;',
+        'display:flex;flex-wrap:wrap;align-items:center;gap:6px;row-gap:4px;',
+        'padding:4px 6px 4px 10px;',
         // 窄视口护栏：条本身绝不超过视口（居中 + translateX(-50%) 时，一旦超宽会
         // 左右各溢出一半，右侧的 Ask Agent 就只剩 "As"）。
         'max-width:calc(100vw - 24px);',
-        'background:var(--hx-tb);border:1px solid var(--hx-line);border-radius:13px;',
-        'box-shadow:var(--hx-shadow),inset 0 1px 0 var(--hx-hl);',
-        'backdrop-filter:blur(18px) saturate(1.15);',
-        '-webkit-backdrop-filter:blur(18px) saturate(1.15);',
-        'font:12px/1 var(--hx-sans);color:var(--hx-fg);pointer-events:auto;z-index:2147483000;',
+        'background:var(--hx-tb);border:1px solid var(--hx-line);border-radius:10px;',
+        // 阴影配方与宿主一致（0 8px 22px），alpha 按主题调：深色压在亮页面上要更实才看得出
+        // 分层，浅色照抄 .18 会脏。顶部 1px 高光（inset）保留 —— 黑曜石"有厚度"的关键。
+        'box-shadow:var(--hx-tb-shadow),inset 0 1px 0 var(--hx-hl);',
+        // 玻璃只在**这一侧**有意义：工具条浮在别人的页面上，底下的内容要透出来一点。
+        'backdrop-filter:blur(16px) saturate(1.15);',
+        '-webkit-backdrop-filter:blur(16px) saturate(1.15);',
+        'font:11px/1.2 var(--hx-sans);color:var(--hx-fg);pointer-events:auto;z-index:2147483000;',
         // 入场只淡入、**不做位移动画**：工具条的 rect 是测试/宿主读的几何（距底 18px、
         // 按钮可点区域），translateY 会让头 160ms 内的测量值偏 6px —— 视觉上几乎看不出，
         // 却足以让"底部间距"这条断言变成抽奖。
         'animation:hai-tb-in .14s ease-out;}',
         '@keyframes hai-tb-in{from{opacity:0}to{opacity:1}}',
-        // flex:0 0 32px —— 图标按钮不参与收缩（收缩会把图标挤成一条缝，看起来像坏图）。
-        '.hai-tb-btn{display:grid;place-items:center;flex:0 0 32px;width:32px;height:32px;padding:0;border:0;border-radius:8px;',
-        'background:transparent;color:var(--hx-muted);cursor:pointer;',
-        'transition:background .12s ease,color .12s ease;}',
-        '.hai-tb-btn:hover{background:var(--hx-hover);color:var(--hx-fg);}',
+        // flex:0 0 26px —— 图标按钮不参与收缩（收缩会把图标挤成一条缝，看起来像坏图）。
+        // 26×24 / 7px 圆角 = 宿主 `.hai-toolbar-icon` 的同一尺寸。
+        '.hai-tb-btn{display:grid;place-items:center;flex:0 0 26px;width:26px;height:24px;padding:0;',
+        'border:1px solid transparent;border-radius:7px;',
+        'background:transparent;color:var(--hx-fg);cursor:pointer;',
+        'transition:background .12s ease,border-color .12s ease,color .12s ease;}',
+        '.hai-tb-btn:hover{background:var(--hx-hover);border-color:var(--hx-accent-line);}',
         '.hai-tb-btn:focus-visible{outline:none;box-shadow:inset 0 0 0 1px var(--hx-accent);color:var(--hx-fg);}',
         '.hai-tb-btn.on{background:var(--hx-accent-bg);color:var(--hx-accent);',
-        'box-shadow:inset 0 0 0 1px var(--hx-accent-line);}',
-        '.hai-tb-btn:disabled{opacity:.34;cursor:default;}',
-        '.hai-tb-btn:disabled:hover{background:transparent;color:var(--hx-muted);}',
+        'border-color:var(--hx-accent-line);}',
+        '.hai-tb-btn:disabled{opacity:.36;cursor:default;}',
+        '.hai-tb-btn:disabled:hover{background:transparent;border-color:transparent;}',
         '.hai-tb-btn svg{width:16px;height:16px;display:block;}',
-        '.hai-tb-sep{width:1px;height:18px;margin:0 5px;background:var(--hx-line);flex:0 0 1px;}',
-        // 主按钮允许**收缩自己的文案**（ellipsis），但不许把图标/文字挤没；窄视口下还会
-        // 由 syncToolbarDensity() 换成短标签（Ask）。
+        '.hai-tb-sep{width:1px;height:18px;margin:0 2px;background:var(--hx-line);flex:0 0 1px;}',
+        // 带文字的按钮（Ask Agent）允许**收缩自己的文案**（ellipsis），但不许把图标/文字
+        // 挤没；窄视口下还会由 syncToolbarDensity() 换成短标签（Ask）。它和图标键是
+        // **同一套皮肤**，只是内容多了文字 —— 不是另一套“主按钮”。
         //
-        // width:auto + min-width 是必须的：这个按钮同时带着 .hai-tb-btn（32px 方形图标键），
-        // 不覆盖 width 就会被钉死成 32px —— 文案被 overflow:hidden 裁成 0 宽，只剩图标
+        // width:auto + min-width 是必须的：这个按钮同时带着 .hai-tb-btn（26px 方形图标键），
+        // 不覆盖 width 就会被钉死成 26px —— 文案被 overflow:hidden 裁成 0 宽，只剩图标
         // （真机截图里 Ask Agent 只剩 "As" 就是这么来的）。
-        '.hai-tb-primary{display:flex;align-items:center;gap:6px;flex:0 1 auto;width:auto;min-width:48px;',
-        'height:30px;padding:0 12px;margin-left:2px;',
-        'border:0;border-radius:9px;background:var(--hx-accent-solid);color:var(--hx-accent-fg);',
-        'font:600 12px/1 var(--hx-sans);cursor:pointer;white-space:nowrap;',
-        'transition:filter .12s ease,box-shadow .12s ease;}',
-        '.hai-tb-primary:hover{filter:brightness(1.06);}',
-        '.hai-tb-primary:active{filter:brightness(.95);}',
-        '.hai-tb-primary:focus-visible{outline:none;box-shadow:0 0 0 2px var(--hx-bg),0 0 0 3px var(--hx-accent);}',
-        '.hai-tb-primary svg{width:14px;height:14px;flex:0 0 14px;display:block;}',
-        '.hai-tb-primary span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}',
-        '.hai-tb[data-compact="1"] .hai-tb-primary{padding:0 9px;}',
+        '.hai-tb-text{display:flex;align-items:center;gap:4px;flex:0 1 auto;width:auto;min-width:48px;',
+        'height:24px;padding:0 9px;margin-left:0;',
+        'border:1px solid transparent;border-radius:7px;background:transparent;color:var(--hx-fg);',
+        'font:11px/1 var(--hx-sans);cursor:pointer;white-space:nowrap;',
+        'transition:background .12s ease,border-color .12s ease,color .12s ease;}',
+        '.hai-tb-text:hover{background:var(--hx-hover);border-color:var(--hx-accent-line);}',
+        '.hai-tb-text:focus-visible{outline:none;box-shadow:inset 0 0 0 1px var(--hx-accent);color:var(--hx-fg);}',
+        '.hai-tb-text svg{width:14px;height:14px;flex:0 0 14px;display:block;}',
+        '.hai-tb-text span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}',
         // 状态胶囊（工具条上方）：工具条左侧/上方显示「设计模式 · 已选 N 个 (tag#id)」。
         // 它同时是"打开属性面板"的入口（点一下 = design_action properties）。
         '.hai-pill{position:fixed;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:7px;',
@@ -1569,7 +1583,7 @@
     var b = document.createElement('button');
     b.type = 'button';
     var o = opts || {};
-    b.className = 'hai-tb-btn' + (o.primary ? ' hai-tb-primary' : '');
+    b.className = 'hai-tb-btn' + (o.text ? ' hai-tb-text' : '');
     b.setAttribute('data-hai-' + kind, id);
     b.setAttribute('title', o.title || id);
     b.setAttribute('data-hai-title', o.title || id);
@@ -1612,7 +1626,7 @@
     tbButton(el, 'act', 'comment', { icon: 'comment', title: '评论：对当前选区写一条评论' });
     tbButton(el, 'act', 'more', { icon: 'more', title: '更多' });
     el.appendChild(tbSep());
-    tbButton(el, 'act', 'ask-agent', { primary: true, icon: 'spark', text: 'Ask Agent', title: 'Ask Agent：带着当前选区提问' });
+    tbButton(el, 'act', 'ask-agent', { icon: 'spark', text: 'Ask Agent', title: 'Ask Agent：带着当前选区提问' });
     el.appendChild(tbSep());
     // 退出设计是**唯一**常驻 chrome 里的退出入口（右键菜单里没有退出）。
     // 页面只发 design_action exit，真正的退出由宿主做（它才知道 wanted/enabled 的账）。
@@ -1634,7 +1648,7 @@
     }
     var compact = viewportSize().w < 900;
     tb.setAttribute('data-compact', compact ? '1' : '0');
-    var label = tb.querySelector ? tb.querySelector('.hai-tb-primary span') : null;
+    var label = tb.querySelector ? tb.querySelector('.hai-tb-text span') : null;
     if (label) {
       var want = compact ? 'Ask' : 'Ask Agent';
       if (label.textContent !== want) {
@@ -3372,11 +3386,10 @@
         title: nodes[i].getAttribute('title') || '',
         active: nodes[i].getAttribute('aria-pressed') === 'true',
         disabled: nodes[i].disabled === true,
-        primary: String(nodes[i].className || '').indexOf('hai-tb-primary') >= 0,
-        // 主按钮的颜色要能被断言（e2e 判"Ask Agent 用 accent-solid，不是橙"）。
+        primary: false, // 工具栏里没有“主按钮”：Ask 与其它键同一皮肤，只多文字。
         background: bcs ? bcs.backgroundColor : '',
         color: bcs ? bcs.color : '',
-        // 文案实际渲染宽度：主按钮被压成 32px 时这里会是 0（只剩图标），
+        // 文案实际渲染宽度：带文字的按钮被压成 26px 时这里会是 0（只剩图标），
         // 比"看截图"更早发现"Ask Agent 只剩 As"这类回归。
         labelWidth: sp ? sp.getBoundingClientRect().width : 0,
         x: b.left,

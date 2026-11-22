@@ -479,73 +479,15 @@
 .wb-arrowhead-path { fill: var(--ink-3); }
 .wb-arrowhead-path.is-selected { fill: var(--cinnabar-2); }
 
-/* —— 底部工具条 —— */
+/* —— 底部工具条 ——
+ *
+ * 皮肤（面/边线/圆角/内边距/间距/按钮/分隔线/阴影/居中）来自
+ * `components/toolbar.css` 的 `.hai-toolbar`（基准 = Board 选区条）。这里只留定位：
+ * 白板工具条比选区条更贴底（16px），选区条要抬到它上方（62px）。
+ * `.wb-toolbar` / `.wb-tool` / `.wb-ask-btn` 这些类名仍留在 DOM 上（e2e 依赖），
+ * 但不再各自定义视觉。 */
 
-.wb-toolbar {
-  position: absolute;
-  left: 50%;
-  bottom: 16px;
-  z-index: 5;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 5px;
-  border: 1px solid color-mix(in srgb, var(--ink-line-2) 92%, transparent);
-  border-radius: 12px;
-  background: var(--wb-glass);
-  box-shadow: var(--wb-shadow);
-  backdrop-filter: blur(16px) saturate(1.15);
-  -webkit-backdrop-filter: blur(16px) saturate(1.15);
-  transform: translateX(-50%);
-}
-
-.wb-tool {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--ink-2);
-  cursor: pointer;
-}
-
-.wb-tool:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
-
-.wb-tool.on {
-  background: var(--accent-weak);
-  color: var(--cinnabar);
-  box-shadow: inset 0 0 0 1px var(--accent-border);
-}
-
-.wb-tool-sep {
-  width: 1px;
-  height: 20px;
-  margin: 0 4px;
-  background: color-mix(in srgb, var(--ink-line-2) 90%, transparent);
-}
-
-.wb-ask-btn {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 32px;
-  margin-left: 2px;
-  padding: 0 12px;
-  border: 1px solid color-mix(in srgb, var(--ink-line-2) 95%, transparent);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--paper-3) 92%, transparent);
-  color: var(--ink);
-  font-size: 12.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.wb-ask-btn:hover { background: var(--paper-3); border-color: var(--ink-3); }
-.wb-ask-btn.on { border-color: var(--accent-border); color: var(--cinnabar); background: var(--accent-weak); }
-.wb-ask-btn svg { color: var(--cinnabar); }
+.wb-toolbar { bottom: 16px; z-index: 5; }
 
 /* 工具条里的「更多」菜单 */
 .wb-more-wrap { position: relative; }
@@ -591,33 +533,13 @@
 
 .wb-menu-sep { height: 1px; margin: 4px 6px; background: var(--ink-line); }
 
-/* —— 选中属性条（色板 / 复制 / 删除）—— */
+/* —— 选中属性条（色板 / 复制 / 删除）——
+ * 容器同样来自 `.hai-toolbar`：和 Board 选区条是**同一条**（同底、同边线、同内边距、
+ * 同阴影、同居中），差别只有里面的色板。 */
 
-.wb-selbar {
-  position: absolute;
-  left: 50%;
-  bottom: 62px;
-  z-index: 5;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 8px;
-  border: 1px solid color-mix(in srgb, var(--ink-line-2) 92%, transparent);
-  border-radius: 10px;
-  background: var(--wb-glass);
-  box-shadow: var(--wb-shadow);
-  backdrop-filter: blur(16px) saturate(1.15);
-  -webkit-backdrop-filter: blur(16px) saturate(1.15);
-  transform: translateX(-50%);
-}
+.wb-selbar { bottom: 62px; z-index: 5; }
 
-.wb-sel-count {
-  padding: 0 4px 0 2px;
-  color: var(--ink-3);
-  font-size: 11.5px;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
+.wb-sel-count { font-variant-numeric: tabular-nums; }
 
 .wb-swatches { display: flex; align-items: center; gap: 5px; }
 

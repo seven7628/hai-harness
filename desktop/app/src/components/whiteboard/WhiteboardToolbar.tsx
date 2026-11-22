@@ -73,8 +73,8 @@ export default function WhiteboardToolbar() {
   return (
     <>
       {selection.length > 0 && !askOpen && (
-        <div className="wb-selbar" role="group" aria-label={t('wb.selectionBar')}>
-          <span className="wb-sel-count">{t('wb.selected').replace('{n}', String(selection.length))}</span>
+        <div className="wb-selbar hai-toolbar" role="group" aria-label={t('wb.selectionBar')}>
+          <span className="wb-sel-count hai-toolbar-label">{t('wb.selected').replace('{n}', String(selection.length))}</span>
           <div className="wb-swatches" role="group" aria-label={t('wb.tone')}>
             {TONES.map((toneName) => (
               <button
@@ -88,10 +88,10 @@ export default function WhiteboardToolbar() {
               />
             ))}
           </div>
-          <span className="wb-vsep" />
+          <span className="hai-toolbar-sep" aria-hidden="true" />
           <button
             type="button"
-            className="wb-ico-btn"
+            className="hai-toolbar-btn hai-toolbar-icon"
             title={t('wb.duplicate')}
             aria-label={t('wb.duplicate')}
             onClick={() => useWhiteboardStore.getState().duplicateSelected()}
@@ -100,7 +100,7 @@ export default function WhiteboardToolbar() {
           </button>
           <button
             type="button"
-            className="wb-ico-btn"
+            className="hai-toolbar-btn hai-toolbar-icon"
             title={t('wb.delete')}
             aria-label={t('wb.delete')}
             onClick={() => useWhiteboardStore.getState().removeSelected()}
@@ -110,12 +110,12 @@ export default function WhiteboardToolbar() {
         </div>
       )}
 
-      <div className="wb-toolbar" role="toolbar" aria-label={t('wb.toolbar')}>
+      <div className="wb-toolbar hai-toolbar" role="toolbar" aria-label={t('wb.toolbar')}>
         {TOOL_DEFS.map(({ tool: name, key, Icon }) => (
           <span key={name} style={{ display: 'contents' }}>
             <button
               type="button"
-              className={`wb-tool${tool === name ? ' on' : ''}`}
+              className={`wb-tool hai-toolbar-btn hai-toolbar-icon${tool === name ? ' on' : ''}`}
               title={t(key)}
               aria-label={t(key)}
               aria-pressed={tool === name}
@@ -123,14 +123,14 @@ export default function WhiteboardToolbar() {
             >
               <Icon size={17} />
             </button>
-            {SEPARATOR_AFTER.includes(name) && <span className="wb-tool-sep" aria-hidden="true" />}
+            {SEPARATOR_AFTER.includes(name) && <span className="hai-toolbar-sep" aria-hidden="true" />}
           </span>
         ))}
 
         <div className="wb-more-wrap" ref={menuRef}>
           <button
             type="button"
-            className={`wb-tool${menuOpen ? ' on' : ''}`}
+            className={`wb-tool hai-toolbar-btn hai-toolbar-icon${menuOpen ? ' on' : ''}`}
             title={t('wb.tool.more')}
             aria-label={t('wb.tool.more')}
             aria-haspopup="menu"
@@ -164,7 +164,7 @@ export default function WhiteboardToolbar() {
 
         <button
           type="button"
-          className={`wb-ask-btn${askOpen ? ' on' : ''}`}
+          className={`wb-ask-btn hai-toolbar-btn${askOpen ? ' on' : ''}`}
           aria-pressed={askOpen}
           onClick={() => useWhiteboardStore.getState().setAskOpen(!askOpen)}
         >
