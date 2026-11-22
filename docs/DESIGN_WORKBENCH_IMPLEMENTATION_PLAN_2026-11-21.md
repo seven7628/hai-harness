@@ -1,0 +1,1492 @@
+# Design Workbench · 逐文件代码变更方案
+
+> 配套 canonical 术语：`docs/DESIGN_WORKBENCH_SPEC_2026-11-21.md`
+> 状态：**实施前冻结草案**。本文只描述“怎么改代码”；产品边界以 spec 为准。
+> 基线：`main`（白板 Slice 1/2 已合：`0ead166`、`d12482d`；术语冻结：`5d88622`）。
+> 工作方式：主会话按本文派单；子智能体只按本文的文件/函数/契约实现；Review 按 §12 不变量验收。
+
+---
+
+## 0. 一句话路线
+
+```
+Phase 0  修掉白板 Slice 的 P0/P1（场景归属、定时器、发布重载、契约、Ask）
+Phase 1  BoardDoc + TypeBoard/board.json + board get/save（纯后端 + 纯前端模型）
+Phase 2  ArtifactNode 上板 + Snapshot + FocusView + Design Mode
+Phase 3  统一 SelectionRef + EditOp/EditAdapter
+Phase 4  Ask Agent 读 Board+Selection，产出 EditOp
+```
+
+**Phase 1 之前不改 UI 模型**：先把 Board 文档/命令/类型钉死，避免 UI 又长出一套平行状态。
+
+---
+
+## 1. 当前代码审计（基线 `5d88622`）
+
+### 1.1 Go 侧
+
+| 文件 | 锚点 | 现状 | 对 Board 的影响 |
+|---|---|---|---|
+| `artifacts/model.go` | `TypeWhiteboard` L135；`ValidType` L166；`InferType` L182 | 白板是独立 artifact 类型 | 需要新增 `TypeBoard`，`whiteboard` 保留兼容 |
+| `artifacts/whiteboard.go` | `WhiteboardFile` L37；`ValidateWhiteboardScene` L99 | 只认 `whiteboard.json` 的 scene | Board 需要 `board.json` + nodes/edges |
+| `artifacts/model.go` | `Artifact` L53-84；`ArtifactVersion` L96-114 | 版本库只存文件集合，不存 Board 语义 | Board 作为 `type=board` 的 artifact 复用版本库 |
+| `desktop/bridge/artifact_commands.go` | `artifactCmdWhiteboardGet` L2347；`Save` L2437 | get/save 只读写 `whiteboard.json` | Board 命令可复制同一写序，换 `board.json` + `ValidateBoardDoc` |
+| `desktop/bridge/command_registry.go` | `CmdArtifactWhiteboardGet` L291；`Save` L302 | 两条白板命令 | 新增 `CmdArtifactBoardGet/Save/Apply` |
+| `tools/builtin/artifact.go` | `artifact_publish` type enum L396；白板校验 L425-435 | 白板校验靠 `typ == whiteboard`，`type:html` 可绕过 | Board 必须按 `IsBoardEntry` fail closed |
+
+### 1.2 Electron / transport
+
+| 文件 | 锚点 | 现状 |
+|---|---|---|
+| `desktop/app/electron/main.ts` | `artifact:whiteboard-get` L2551；`save` L2573 | 转发两条白板命令 |
+| `desktop/app/electron/preload.ts` | `artifactWhiteboardGet/Save` L518-521 | 两个 API |
+| `desktop/app/src/transport/types.ts` | `ArtifactWhiteboardGetReply` L1012 附近 | `scene: Record<string, unknown>` |
+| `desktop/app/src/lib/bridge.ts` | `DesktopApi` L140-141 | 两个方法 |
+| `desktop/app/src/store/useAppStore.ts` | `openArtifactTab` L13950；whiteboard 分支 L14058 | 只对 `design.type === 'whiteboard'` 分流 |
+
+### 1.3 Renderer
+
+| 文件 | 锚点 | 现状 | 对 Board 的影响 |
+|---|---|---|---|
+| `useWhiteboardStore.ts` | `openArtifact` L249；`saveArtifactNow` L330；`closeWhiteboard` L365 | 场景/保存/关闭是白板级状态 | 需要 BoardStore + 身份令牌；Review P0 先修 |
+| `WhiteboardPage.tsx` | L93-236 | 白板页面 = 顶栏 + Canvas + Toolbar + Ask | 改为 Workbench 页面；加 ArtifactNode/FocusView |
+| `WhiteboardCanvas.tsx` | 世界层/手势 | 只渲染 `WhiteboardElement` | 增加 ArtifactNode 渲染；保留手势 |
+| `WhiteboardToolbar.tsx` | 底部工具条 | 只有元素工具 | 加 Artifact 上下文动作（打开/设计/固定版本） |
+| `WhiteboardAsk.tsx` | 选区 prompt/JSON ops | 只读 scene | 改读 Board+Selection；artifact 模式不双写 |
+| `RightPanel.tsx` | `whiteboardOpen` L575；入口按钮 L792 | 右栏整块替换 | 改为 Workbench 模式；FocusView 时保留返回 Board |
+
+---
+
+## 2. Phase 0：Review P0/P1 前置修复
+
+> 这些不是“白板小 bug”，而是**写坏 artifact 数据**和**卡死 Ask**。必须在 Board 层之前修完。
+> Review 结论来源：`task-543be5zq`（只读）。修复子智能体：`task-wgdqktdv`。
+
+### 2.1 P0-1/P0-2：场景归属 + 定时器身份
+
+**文件**：`desktop/app/src/store/useWhiteboardStore.ts`
+
+新增模块级：
+
+```ts
+/** 场景归属：artifactId@version。所有异步落地/定时器都必须带它比对。 */
+function sourceToken(src?: WhiteboardSource): string {
+  return src ? `${src.artifactId}@${src.version}` : ''
+}
+
+/** 空骨架：打开新 artifact 时先清空，绝不能让上一个场景可交互。 */
+function emptyScene(): WhiteboardScene {
+  return { schema: 1, title: '', elements: [], arrows: [] }
+}
+
+let loadSeq = 0
+let artifactTimer: ReturnType<typeof setTimeout> | undefined
+let artifactTimerToken = ''
+```
+
+`openArtifact` 开头：
+
+```diff
+ openArtifact: async (req) => {
++  const seq = ++loadSeq
++  if (artifactTimer) { clearTimeout(artifactTimer); artifactTimer = undefined; artifactTimerToken = '' }
+   useAppStore.getState().setRightMaximized(true)
+   set({
+     open: true,
+     scope: req.workspace,
+     source: { ...req },
++    // 关键：await 之前必须是空场景；否则用户能编辑上一个白板并保存到新产物。
++    scene: emptyScene(),
++    viewport: { ...DEFAULT_VIEWPORT },
++    ready: false,
++    dirty: false,
+     loading: true,
+     saving: false,
+     error: '',
+     selection: [],
+     past: [],
+     future: [],
+     editing: null,
+     askOpen: false,
+     agentBusy: false,
+     agentNote: '',
+     tool: 'select',
+   })
+   try {
+     const r = await getTransport().artifactWhiteboardGet({...})
++    if (seq !== loadSeq) return // A 的响应晚到，不能覆盖 B
+     if (!r.ok || !r.scene) {
+-      set({ loading: false, error: ... })
++      set({ loading: false, ready: false, error: ... })
+       return
+     }
+     const scene = parseSceneValue(r.scene)
+     if (!scene) {
+-      set({ loading: false, error: ... })
++      set({ loading: false, ready: false, error: ... })
+       return
+     }
+     set({
+       scene,
+       viewport: ...,
+       needFit: !scene.viewport,
++      ready: true,
++      dirty: false,
+       loading: false,
+       error: '',
+       version: ...,
+       source: {...},
+     })
+   } catch (e) {
++    if (seq !== loadSeq) return
+-    set({ loading: false, error: ... })
++    set({ loading: false, ready: false, error: ... })
+   }
+ }
+```
+
+`scheduleSave` 的 artifact 定时器：
+
+```diff
+- if (artifact && get().source) {
+-   if (artifactTimer) clearTimeout(artifactTimer)
+-   artifactTimer = setTimeout(() => { void get().saveArtifactNow() }, ARTIFACT_SAVE_DEBOUNCE)
+- }
++ if (artifact && get().source) {
++   if (artifactTimer) clearTimeout(artifactTimer)
++   const token = sourceToken(get().source)
++   artifactTimerToken = token
++   artifactTimer = setTimeout(() => {
++     // 定时器触发时 source 可能已经换了；token 不一致就丢弃，绝不写 B。
++     if (sourceToken(get().source) !== token) return
++     void get().saveArtifactNow()
++   }, ARTIFACT_SAVE_DEBOUNCE)
++ }
+```
+
+`saveArtifactNow` 前置闸：
+
+```diff
+ const s = get()
+ const src = s.source
+ if (!src) return
++if (s.loading || !s.ready || s.error) return
+ if (s.saving) { artifactQueued = true; return }
+```
+
+`closeWhiteboard`：
+
+```diff
+ closeWhiteboard: () => {
+   get().saveNow()
+-  void get().saveArtifactNow()
++  // 只有“打开成功 + 有改动”才保存；加载失败/未加载时保存 = 把旧场景写进新产物。
++  const s = get()
++  if (s.source && s.ready && s.dirty) void s.saveArtifactNow()
+   set({ open: false, editing: null, askOpen: false, agentBusy: false })
+ },
+```
+
+`dirty` 置位：`commitScene`、`applyOps`、`endGesture`、`nudge`、`duplicateSelected`、`addAt`、`undo`、`redo` 的 set 里加 `dirty: true`；保存成功/open 成功设 `dirty: false`。`setViewport` 不算 dirty（视口不是内容）。
+
+### 2.2 P1-1：自己保存触发的 published 不要重载
+
+`useWhiteboardStore.ts` 底部 handler：
+
+```diff
+ setWhiteboardPublishedHandler((artifactId, version) => {
+   const st = useWhiteboardStore.getState()
+   if (!st.source || st.source.artifactId !== artifactId) return
++  // 自己保存的响应还没回来时，事件先到；此时 st.saving=true，不能重载（会清空历史）。
++  if (st.saving) return
+   if (version <= (st.version ?? 0)) return
+-  void st.reloadArtifact().then(...)
++  void st.reloadArtifact().then(...)
+ })
+```
+
+`reloadArtifact` 增加内容比对：
+
+```ts
+const before = JSON.stringify(st.scene)
+// fetch/parse 后
+const after = JSON.stringify(scene)
+set({
+  scene,
+  selection: pruneSelection(scene, s.selection),
+  // 内容一致（例如只是 viewport/保存回执）不清历史。
+  past: before === after ? s.past : [],
+  future: before === after ? s.future : [],
+  ...
+})
+```
+
+### 2.3 P1-2：VERSION_CONFLICT 不自动丢弃本地编辑
+
+`saveArtifactNow`：
+
+```diff
+ if (!r.ok) {
+   set({ saving: false, error: ... })
+-  if (r.code === 'VERSION_CONFLICT') await get().reloadArtifact()
++  // 冲突时保留本地场景与错误；由用户显式选择“加载最新版（丢弃我的修改）”。
++  // 自动 reload 会在同一帧把 error 清掉，用户看到“改的东西自己没了”。
++  if (r.code === 'VERSION_CONFLICT') set({ conflict: true })
+   ...
+ }
+```
+
+`WhiteboardPage` 状态条增加按钮：
+
+```tsx
+{conflict && (
+  <div className="wb-status is-error">
+    {t('wb.saveConflict')}
+    <button onClick={() => { useWhiteboardStore.getState().reloadArtifact(); }}>
+      {t('wb.reloadLatest')}
+    </button>
+  </div>
+)}
+```
+
+### 2.4 P1-3：前后端 scene 契约收敛
+
+`artifacts/whiteboard.go`：
+
+```diff
+- // 规则：schema/elements 必填；arrows 可选；title 不校验
++ // 规则：schema/elements 必填；title 可缺省（默认 ""）；arrows 可缺省（默认 []）。
++ // 理由：artifact_publish 的工具描述允许模型只写 {schema,elements}；如果这里拒绝，
++ // 模型“合法发布”的场景前端会打不开。前后端必须共用同一份最小契约。
+```
+
+`ValidateWhiteboardScene` 增加：
+
+```go
+// title 可缺省；给了必须是字符串（空串合法）。
+if raw, ok := doc["title"]; ok {
+    var title string
+    if err := json.Unmarshal(raw, &title); err != nil {
+        return fmt.Errorf("%w: scene.title 必须是字符串", ErrWhiteboardInvalid)
+    }
+}
+```
+
+`desktop/app/src/lib/whiteboard.ts`：
+
+```diff
+ export function isWhiteboardScene(v: unknown): v is WhiteboardScene {
+   if (!v || typeof v !== 'object') return false
+   const s = v as Partial<WhiteboardScene>
+   return s.schema === WHITEBOARD_SCHEMA
+-    && typeof s.title === 'string'
+     && Array.isArray(s.elements)
+-    && Array.isArray(s.arrows)
++    // title/arrows 可缺省：Go 侧允许的最小契约，前端不能比后端更严。
++    && (s.title === undefined || typeof s.title === 'string')
++    && (s.arrows === undefined || Array.isArray(s.arrows))
+ }
+```
+
+`parseSceneValue` 默认化：
+
+```ts
+return {
+  schema: 1,
+  title: typeof v.title === 'string' ? v.title : '',
+  ...(v.subtitle ? { subtitle: v.subtitle } : {}),
+  elements: ...,
+  arrows: Array.isArray(v.arrows) ? ... : [],
+  ...(v.viewport ? { viewport: v.viewport } : {}),
+}
+```
+
+`tools/builtin/artifact.go` 的 `artifact_publish` 描述改成：
+
+```
+whiteboard.json: {schema:1, elements:[...], arrows?:[...], title?:string}
+```
+
+### 2.5 P1-4：artifact prompt 不再教 ops DSL / 不再省略坐标
+
+`desktop/app/src/lib/whiteboard.ts` `buildAskPrompt`：
+
+```diff
+ const artifactLines = artifact
+   ? [
+       `你在编辑白板文件 ${artifact.entry}（artifact ${artifact.artifactId}）。`,
+-      '请直接用 write_file 修改这个 whiteboard.json（保持 schema/elements/arrows 结构），',
++      '先 read_file 读取完整文件；只改需要改的字段，未涉及的元素/坐标/连线必须原样保留。',
++      '不要重写整份文件时省略 x/y/w/h；不要 remove + add 重建元素。',
++      '用 write_file 写回完整 whiteboard.json，',
+       '然后用 artifact_publish 发布新版本（entry 同上，type 填 "whiteboard"）。',
+       '不要只回复 JSON 代码块；只有真正写文件并发布，画布才会更新。',
+-      '改文案/改色/移动优先用 update 语义改对应元素，不要 remove + add 重建。',
++      // 注意：这里不再列 ops DSL；artifact 模式是“改文件”，不是“回 ops”。
++      '完整场景 JSON（含坐标，必须保留未涉及字段）：',
++      JSON.stringify(scene),
+       '',
+     ]
+   : [ ...ops DSL... ]
+```
+
+同时删除 artifact 分支后面的共用 ops 说明（`可用 op` / `add 必须带完整元素` / `connect 形如`），只在本地 demo 分支保留。
+
+### 2.6 P1-5：Ask 硬超时 / 关闭按钮
+
+`WhiteboardAsk.tsx`：
+
+- `submit()` 时启动 `hardTimer = setTimeout(() => { setAgentBusy(false); setAgentNote(noPublish/noOps); }, 90_000)`；
+- 收到 ops / published / run 结束 cancel；
+- busy 时保留 ✕ 关闭按钮（不要用 busy 脉冲替换整个操作区）；
+- `if (!fresh.length) return` 之前先检查 run 是否结束 + 超时，不要只依赖 assistant 块。
+
+### 2.7 P1-6：artifact 模式不本地 apply JSON
+
+`WhiteboardAsk.tsx` 解析分支：
+
+```diff
+ for (const block of fresh) {
+   const parsed = parseOpsFromText(block.text)
+   if (!parsed.ops.length) continue
++  // artifact 模式：Agent 的契约是 write_file+publish；UI 再 apply 一次 = 双写。
++  // 只等 artifact_published；若 Agent 只回 JSON，提示 noPublish，不写文件。
++  if (watch.artifact) {
++    watchRef.current = null
++    w.setAgentBusy(false)
++    w.setAgentNote(i18nT('wb.ask.noPublish'))
++    return
++  }
+   ...
+ }
+```
+
+### 2.8 P2 必修（同批）
+
+| # | 文件 | 修法 |
+|---|---|---|
+| P2-1 | `useWhiteboardStore.ts` `saveNow` | `if (s.source) return`，artifact 模式不写 localStorage |
+| P2-3/P2-4 | `WhiteboardCanvas.tsx` | `onElementPointerDown` 开头判断 `spaceRef.current || tool==='hand'` → 走 pan；空格 keydown 在 `button/input/textarea` 上放行 |
+| P2-5 | `useWhiteboardStore.ts` `syncWhiteboardSize` | early-return 前先 `if (st.needFit) fitToView()` |
+| P2-6 | `ArtifactsPage.tsx` | `type==='whiteboard'` 时 `stale=false`，菜单禁用“重新生成封面” |
+| P2-8 | `tools/builtin/artifact.go` | 白板校验闸门改 `artifacts.IsWhiteboardEntry(rel)`，不靠 `typ` |
+| P2-10 | `useWhiteboardStore.ts` | `openArtifact` 的 `loadSeq` 已覆盖；再加 `if (seq !== loadSeq) return` 到 catch |
+
+### 2.9 Phase 0 验收
+
+```bash
+go test ./artifacts ./desktop/bridge ./tools/builtin -run 'Whiteboard|ArtifactWhiteboard|ArtifactPublishWhiteboard' -count=1
+go build ./...
+cd desktop/app && npm run test:whiteboard && npx tsc --noEmit && npx tsc -p tsconfig.electron.json --noEmit
+```
+
+新增 store 级回归（mock transport）：
+
+1. open A 成功 → open B 挂起 → close → 不发 save(B)；
+2. B get 失败 → saveArtifactNow 不发；
+3. applyOps 后立即 open B，快进 1200ms → 保存目标只能是 A 或丢弃；
+4. 自己保存的 published 不清空 past；
+5. VERSION_CONFLICT 不自动 reload、error 保留；
+6. source 存在时不写 localStorage；
+7. artifact prompt 不含 ops DSL、含 x/y。
+
+---
+## 3. Phase 1：BoardDoc + TypeBoard + board.json
+
+> 目标：先把“Board 是版本化文档”落到后端和纯前端模型；**不切换现有白板 UI**。
+> 现有 `TypeWhiteboard`/`whiteboard.json` 保留兼容；新 Board 用 `TypeBoard`/`board.json`。
+
+### 3.1 `artifacts/model.go`
+
+```diff
+ const (
+ 	TypeHTML       = "html"
+ 	TypeMarkdown   = "markdown"
+ 	TypeSVG        = "svg"
+ 	TypePDF        = "pdf"
+ 	TypeSlides     = "slides"
+ 	TypeDesign     = "design"
+ 	TypeReact      = "react"
+ 	TypeWhiteboard = "whiteboard"
++	// TypeBoard 是 Design Workbench 的画布文档（board.json）：
++	// 它不是页面，也不是“白板 scene 的别名”，而是 nodes+edges+viewport 的版本化文档。
++	// TypeWhiteboard 保留为 Slice 1 兼容类型，Phase 3 之后逐步只读。
++	TypeBoard = "board"
+ )
+```
+
+```diff
+ func ValidType(t string) bool {
+ 	switch t {
+-	case TypeHTML, TypeMarkdown, TypeSVG, TypePDF, TypeSlides, TypeDesign, TypeReact, TypeWhiteboard:
++	case TypeHTML, TypeMarkdown, TypeSVG, TypePDF, TypeSlides, TypeDesign, TypeReact, TypeWhiteboard, TypeBoard:
+ 		return true
+ 	}
+ 	return false
+ }
+```
+
+```diff
+ func InferType(entry string) string {
++	if IsBoardEntry(entry) {
++		return TypeBoard
++	}
+ 	if IsWhiteboardEntry(entry) {
+ 		return TypeWhiteboard
+ 	}
+```
+
+### 3.2 新文件 `artifacts/board.go`
+
+```go
+package artifacts
+
+// Design Workbench 的 Board 文档（board.json）。
+//
+// 为什么 Board 不直接复用 WhiteboardScene：
+//   - WhiteboardScene 只有 elements/arrows，没有 ArtifactNode 引用；
+//   - Board 需要 nodes（artifact + element 两类）+ edges + viewport；
+//   - Board 的版本必须能钉住 ArtifactVersion，旧 Board 才能复现。
+//
+// 为什么 Board 仍然走 artifact 版本库：
+//   - 版本库已经有内容寻址、CAS、GC、发布事件；
+//   - Board 只是 type=board 的版本化文档，不需要第二套存储。
+//   - 注意：Board 不复制 Artifact 字节；ArtifactNode 只存 {artifactId, version, entry}。
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"path"
+	"strings"
+)
+
+const (
+	// BoardFile Board 文档的入口文件名（产物根下）。
+	BoardFile = "board.json"
+	// boardSchema 当前 BoardDoc schema。
+	boardSchema = 1
+	// boardMaxBytes Board 文档上限（4 MiB；比 whiteboard 2 MiB 宽，容纳节点元数据）。
+	boardMaxBytes = 4 << 20
+)
+
+var ErrBoardInvalid = errors.New("board doc invalid")
+
+func IsBoardEntry(entry string) bool {
+	base := path.Base(strings.TrimSpace(strings.ReplaceAll(entry, "\\", "/")))
+	return strings.EqualFold(base, BoardFile)
+}
+
+func BoardRootFor(entry string) string {
+	rel := path.Clean(strings.TrimSpace(strings.ReplaceAll(entry, "\\", "/")))
+	if rel == "." || rel == "/" {
+		return ""
+	}
+	dir := path.Dir(rel)
+	if dir == "." || dir == "/" {
+		return ""
+	}
+	return dir
+}
+
+type BoardFrame struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+	W float64 `json:"w"`
+	H float64 `json:"h"`
+}
+
+type BoardViewport struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+	K float64 `json:"k"`
+}
+
+type BoardArtifactRef struct {
+	ArtifactID string `json:"artifactId"`
+	Version    int    `json:"version"`
+	Entry      string `json:"entry"`
+	// Display 只是渲染提示：snapshot（默认）/ live / design。
+	Display string `json:"display,omitempty"`
+}
+
+type BoardNode struct {
+	ID    string     `json:"id"`
+	Kind  string     `json:"kind"` // artifact | card | text | note | shape
+	Frame BoardFrame `json:"frame"`
+
+	// kind=artifact
+	Artifact *BoardArtifactRef `json:"artifact,omitempty"`
+
+	// kind=card/text/note/shape
+	Title  string `json:"title,omitempty"`
+	Body   string `json:"body,omitempty"`
+	Text   string `json:"text,omitempty"`
+	Author string `json:"author,omitempty"`
+	Label  string `json:"label,omitempty"`
+	Tone   string `json:"tone,omitempty"`
+	Shape  string `json:"shape,omitempty"`
+}
+
+type BoardEdge struct {
+	ID     string `json:"id"`
+	From   string `json:"from"`
+	To     string `json:"to"`
+	Label  string `json:"label,omitempty"`
+	Dashed bool   `json:"dashed,omitempty"`
+}
+
+type BoardDoc struct {
+	Schema   int             `json:"schema"`
+	Title    string          `json:"title,omitempty"`
+	Viewport *BoardViewport  `json:"viewport,omitempty"`
+	Nodes    []BoardNode     `json:"nodes"`
+	Edges    []BoardEdge     `json:"edges,omitempty"`
+}
+
+// ValidateBoardDoc 校验一份 board.json 的原始字节。
+//
+// 与 ValidateWhiteboardScene 的取舍一致：
+//   - schema/nodes 必填；title/edges/viewport 可缺省；
+//   - node.id 全表唯一；kind 必须已知；
+//   - frame 必须有限且 w/h > 0（0 尺寸节点在画布上不可选中，属于坏文档）；
+//   - artifact node 必须带 artifactId/version>0/entry；
+//   - edge 的 from/to 必须引用存在的 node id。
+//
+// 不校验坐标的具体范围、tone 枚举、display 值：它们是渲染参数，前端有缺省。
+func ValidateBoardDoc(raw []byte) error {
+	if len(raw) == 0 {
+		return fmt.Errorf("%w: board 为空", ErrBoardInvalid)
+	}
+	if len(raw) > boardMaxBytes {
+		return fmt.Errorf("%w: board %d 字节，超过上限 %d", ErrBoardInvalid, len(raw), boardMaxBytes)
+	}
+	var probe any
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return fmt.Errorf("%w: board 不是合法 JSON: %v", ErrBoardInvalid, err)
+	}
+	if _, ok := probe.(map[string]any); !ok {
+		return fmt.Errorf("%w: board 必须是 JSON 对象", ErrBoardInvalid)
+	}
+	var doc BoardDoc
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields() // 早期 fail closed；未知字段由 schema 升级引入
+	if err := dec.Decode(&doc); err != nil {
+		return fmt.Errorf("%w: board 结构不合法: %v", ErrBoardInvalid, err)
+	}
+	if doc.Schema != boardSchema {
+		return fmt.Errorf("%w: board.schema = %d，want %d", ErrBoardInvalid, doc.Schema, boardSchema)
+	}
+	if doc.Nodes == nil {
+		return fmt.Errorf("%w: board.nodes 缺失（必须是数组，可以为空数组）", ErrBoardInvalid)
+	}
+	ids := make(map[string]bool, len(doc.Nodes))
+	for i, n := range doc.Nodes {
+		if strings.TrimSpace(n.ID) == "" {
+			return fmt.Errorf("%w: board.nodes[%d].id 为空", ErrBoardInvalid, i)
+		}
+		if ids[n.ID] {
+			return fmt.Errorf("%w: board.nodes[%d].id %q 重复", ErrBoardInvalid, i, n.ID)
+		}
+		ids[n.ID] = true
+		if !finite(n.Frame.X) || !finite(n.Frame.Y) || !finite(n.Frame.W) || !finite(n.Frame.H) || n.Frame.W <= 0 || n.Frame.H <= 0 {
+			return fmt.Errorf("%w: board.nodes[%d].frame 非法（w/h 必须 > 0）", ErrBoardInvalid, i)
+		}
+		switch n.Kind {
+		case "artifact":
+			if n.Artifact == nil || strings.TrimSpace(n.Artifact.ArtifactID) == "" || n.Artifact.Version <= 0 || strings.TrimSpace(n.Artifact.Entry) == "" {
+				return fmt.Errorf("%w: board.nodes[%d] artifact 节点缺少 artifactId/version/entry", ErrBoardInvalid, i)
+			}
+		case "card", "text", "note", "shape":
+			// 文案/色调可缺省；不在这里强制。
+		default:
+			return fmt.Errorf("%w: board.nodes[%d].kind = %q 未知", ErrBoardInvalid, i, n.Kind)
+		}
+	}
+	for i, e := range doc.Edges {
+		if strings.TrimSpace(e.ID) == "" || !ids[e.From] || !ids[e.To] {
+			return fmt.Errorf("%w: board.edges[%d] 的 id/from/to 不合法", ErrBoardInvalid, i)
+		}
+	}
+	return nil
+}
+
+func finite(n float64) bool { return !math.IsNaN(n) && !math.IsInf(n, 0) }
+```
+
+> 说明：`DisallowUnknownFields` 是 Phase 1 的 fail closed；等 Board schema 稳定后，若需要向前兼容可放宽为忽略未知字段。**Board 的 schema 升级必须升 `boardSchema`。**
+
+### 3.3 `desktop/bridge/command_registry.go`
+
+在 `CmdArtifactWhiteboardSave` 之后新增：
+
+```diff
+ 	CmdArtifactWhiteboardSave Command = "artifact_cmd_whiteboard_save"
++
++	// CmdArtifactBoardGet 读 Board 文档（Design Workbench Phase 1）。
++	// 只读：{workspace,id,version?} → {ok,id,version,versionId,entry,board}。
++	// 与 whiteboard_get 的差别：board.json 是 nodes+edges，不是 scene elements。
++	CmdArtifactBoardGet Command = "artifact_cmd_board_get"
++
++	// CmdArtifactBoardSave 写 Board 文档 + 发布新版本；base_version CAS + 原子写 + 回滚。
++	CmdArtifactBoardSave Command = "artifact_cmd_board_save"
++
++	// CmdArtifactBoardApply 结构化 BoardOp（Phase 3 使用；Phase 1 可先只做 get/save）。
++	CmdArtifactBoardApply Command = "artifact_cmd_board_apply"
+```
+
+### 3.4 `desktop/bridge/artifact_commands.go`
+
+新增错误码：
+
+```diff
+ 	codeWhiteboardNotFound = "WHITEBOARD_NOT_FOUND"
++	codeBoardNotFound      = "BOARD_NOT_FOUND"
+```
+
+dispatch：
+
+```diff
+ 	case CmdArtifactWhiteboardSave:
+ 		m.artifactCmdWhiteboardSave(c)
++	case CmdArtifactBoardGet:
++		m.artifactCmdBoardGet(c)
++	case CmdArtifactBoardSave:
++		m.artifactCmdBoardSave(c)
++	case CmdArtifactBoardApply:
++		m.artifactCmdBoardApply(c)
+```
+
+`artifactCmdBoardGet` 与 `artifactCmdWhiteboardGet` 同构，替换：
+
+```go
+if a.Type != artifacts.TypeBoard { ... BAD_REQUEST }
+rel := path.Join(artifacts.BoardRootFor(a.Entry), artifacts.BoardFile)
+b, err := st.ReadVersionFile(id, version, rel)
+if errors.Is(err, artifacts.ErrFileNotFound) { codeBoardNotFound }
+if !json.Valid(b) { codeBoardNotFound }
+m.resp(c, true, "", map[string]any{
+  "ok": true, "id": string(id), "version": version,
+  "versionId": man.VersionID, "entry": a.Entry,
+  "board": json.RawMessage(b),
+})
+```
+
+`artifactCmdBoardSave` 与 whiteboard save 同构，替换：
+
+```go
+if a.Type != artifacts.TypeBoard { BAD_REQUEST }
+board, err := boardDocBytes(c.Payload["board"]) // 新 helper：[]byte / map / json.RawMessage → []byte
+if err := artifacts.ValidateBoardDoc(board); err != nil { BAD_REQUEST }
+rel := path.Join(artifacts.BoardRootFor(a.Entry), artifacts.BoardFile)
+// 原子写 + 备份 + 失败回滚（复制 whiteboard save 的 rollback 块）
+files, closure, err := artifacts.CollectClosure(ws, a.Entry, a.Type)
+a2, v, err := st.PublishCollected(artifacts.PublishRequest{
+  WSKey: wsKey, Entry: a.Entry, Type: artifacts.TypeBoard,
+  Title: a.Title, Files: files, DeclaredBy: artifacts.DeclaredByUser,
+}, closure.Root)
+// 成功：h.Reload + artifact_published（session_id 透传）
+```
+
+`artifactCmdBoardApply`（Phase 3）：
+
+```go
+// 入参 {workspace,id,base_version,ops:[BoardOp]}
+// 服务端读当前 board → applyBoardOps → ValidateBoardDoc → 写盘/发布。
+// Phase 1 可先返回 UNSUPPORTED，等 Phase 3 实现。
+```
+
+### 3.5 `tools/builtin/artifact.go`
+
+```diff
+- "enum": []string{..., artifacts.TypeWhiteboard},
++ "enum": []string{..., artifacts.TypeWhiteboard, artifacts.TypeBoard},
+```
+
+白板/Board 校验闸门：
+
+```diff
+- if typ == artifacts.TypeWhiteboard {
++ // 不能只靠 typ：模型可以显式 type:"html" 把 whiteboard.json 绕过校验。
++ if artifacts.IsWhiteboardEntry(rel) {
+    raw, _ := os.ReadFile(entryAbs)
+    if err := artifacts.ValidateWhiteboardScene(raw); err != nil { ... }
+  }
++ if artifacts.IsBoardEntry(rel) {
++   raw, _ := os.ReadFile(entryAbs)
++   if err := artifacts.ValidateBoardDoc(raw); err != nil { ... }
++ }
+```
+
+### 3.6 Electron / preload / transport（Board 通道）
+
+`main.ts` 在 whiteboard handlers 后新增：
+
+```ts
+ipcMain.handle('artifact:board-get', async (e, req: { workspace?: string; id?: string; version?: number } = {}) => {
+  if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+  const workspace = String(req?.workspace ?? '').trim()
+  const id = String(req?.id ?? '').trim()
+  if (!workspace || !id) return { ok: false, error: 'board_get: 缺少 workspace/id' }
+  const version = typeof req?.version === 'number' && req.version > 0 ? req.version : 0
+  const r = await sendArtifactCommand('artifact_cmd_board_get', {
+    workspace, id, ...(version ? { version } : {}),
+  }, ARTIFACT_CMD_TIMEOUT_MS)
+  if (!r.ok) return { ok: false, error: r.error ?? '读取 Board 失败', ...(r.code ? { code: r.code } : {}) }
+  const d = r.data ?? {}
+  return { ok: true, ...d }
+})
+
+ipcMain.handle('artifact:board-save', async (e, req: {
+  workspace?: string; id?: string; baseVersion?: number; board?: Record<string, unknown>
+} = {}) => {
+  if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+  const workspace = String(req?.workspace ?? '').trim()
+  const id = String(req?.id ?? '').trim()
+  if (!workspace || !id || !req?.board) return { ok: false, error: 'board_save: 参数不完整' }
+  const baseVersion = typeof req.baseVersion === 'number' && req.baseVersion > 0 ? req.baseVersion : 0
+  const r = await sendArtifactCommand('artifact_cmd_board_save', {
+    workspace, id, board: req.board, ...(baseVersion ? { base_version: baseVersion } : {}),
+  }, ARTIFACT_CMD_TIMEOUT_MS)
+  if (!r.ok) return { ok: false, error: r.error ?? '保存 Board 失败', ...(r.code ? { code: r.code } : {}) }
+  return { ok: true, ...(r.data ?? {}) }
+})
+```
+
+`preload.ts` / `transport/types.ts` / `lib/bridge.ts` 同步加：
+
+```ts
+export interface ArtifactBoardGetReply {
+  ok: boolean
+  id?: string
+  version?: number
+  versionId?: string
+  entry?: string
+  board?: Record<string, unknown>
+  error?: string
+  code?: string
+}
+export interface ArtifactBoardSaveReply {
+  ok: boolean
+  version?: number
+  versionId?: string
+  entry?: string
+  error?: string
+  code?: string
+}
+```
+
+`Transport`：
+
+```ts
+artifactBoardGet(req: { workspace: string; id: string; version?: number }): Promise<ArtifactBoardGetReply>
+artifactBoardSave(req: { workspace: string; id: string; baseVersion?: number; board: Record<string, unknown> }): Promise<ArtifactBoardSaveReply>
+```
+
+### 3.7 Renderer 纯模型 `src/lib/board.ts`（新文件）
+
+```ts
+import type { WhiteboardElement, WhiteboardScene } from './whiteboard'
+
+export type BoardFrame = { x: number; y: number; w: number; h: number }
+export type BoardViewport = { x: number; y: number; k: number }
+export type BoardTone = 'neutral' | 'blue' | 'green' | 'orange' | 'red' | 'violet'
+
+export interface BoardArtifactRef {
+  artifactId: string
+  version: number
+  entry: string
+  display?: 'snapshot' | 'live' | 'design'
+}
+
+export interface ArtifactNode {
+  id: string
+  kind: 'artifact'
+  frame: BoardFrame
+  artifact: BoardArtifactRef
+}
+
+// BoardElement 复用现有元素形状，但补一个 kind（BoardNode 的判别键）。
+// 现有 WhiteboardElement 用 type；转换函数负责 type ↔ kind，组件迁移时只改判别键。
+export type BoardElement = WhiteboardElement & { kind: WhiteboardElement['type'] }
+export type BoardNode = ArtifactNode | BoardElement
+
+export interface BoardEdge {
+  id: string
+  from: string
+  to: string
+  label?: string
+  dashed?: boolean
+}
+
+export interface BoardDoc {
+  schema: 1
+  title: string
+  viewport?: BoardViewport
+  nodes: BoardNode[]
+  edges: BoardEdge[]
+}
+
+export function emptyBoard(): BoardDoc {
+  return { schema: 1, title: '', nodes: [], edges: [] }
+}
+
+export function isArtifactNode(n: BoardNode): n is ArtifactNode {
+  return n.kind === 'artifact'
+}
+
+/** 旧 whiteboard.json → BoardDoc.elements（兼容读取，不丢元素/箭头）。 */
+export function boardFromWhiteboard(scene: WhiteboardScene): BoardDoc {
+  return {
+    schema: 1,
+    title: scene.title,
+    ...(scene.viewport ? { viewport: scene.viewport } : {}),
+    // 旧元素用 type；BoardNode 用 kind 判别，转换时补上，渲染字段原样保留。
+    nodes: scene.elements.map((e) => ({ ...e, kind: e.type })),
+    edges: scene.arrows.map((a) => ({ ...a })),
+  }
+}
+
+/** BoardDoc → 旧 WhiteboardScene（Phase 2 复用现有 Canvas 渲染）。 */
+export function boardToWhiteboard(board: BoardDoc): WhiteboardScene {
+  return {
+    schema: 1,
+    title: board.title,
+    ...(board.viewport ? { viewport: board.viewport } : {}),
+    // 反向转换：kind → type；其余字段原样保留。ArtifactNode 不属于 scene.elements。
+    elements: board.nodes
+      .filter((n): n is BoardElement => !isArtifactNode(n))
+      .map((n) => {
+        const { kind, ...rest } = n
+        return { ...rest, type: kind } as WhiteboardElement
+      }),
+    arrows: board.edges,
+  }
+}
+```
+
+> Phase 1 只新增模型和转换函数，**不切换** `useWhiteboardStore`。Phase 2 再把 store 切到 BoardDoc。
+
+### 3.8 `openArtifactTab` 的 Board 分支（Phase 1 兼容入口）
+
+当前只判 `design.type === 'whiteboard'`。Phase 1 增加：
+
+```diff
+- if (r.design?.type === 'whiteboard') {
++ if (r.design?.type === 'board' || r.design?.type === 'whiteboard') {
++   // board：新 Board 文档；whiteboard：Slice 1 兼容。两者都走同一个 Workbench 入口。
++   const kind = r.design.type
+    const req = { ... }
+-   let opened = requestWhiteboardOpen(req)
++   let opened = kind === 'board' ? requestBoardOpen(req) : requestWhiteboardOpen(req)
+    if (!opened) {
+-     await import('./useWhiteboardStore')
+-     opened = requestWhiteboardOpen(req)
++     await import(kind === 'board' ? './useBoardStore' : './useWhiteboardStore')
++     opened = kind === 'board' ? requestBoardOpen(req) : requestWhiteboardOpen(req)
+    }
+```
+
+`lib/whiteboardBridge.ts` 增加 `BoardOpenRequest`/`requestBoardOpen`，或拆成 `boardBridge.ts`。**建议拆 `boardBridge.ts`**，避免白板兼容层继续长。
+
+### 3.9 Phase 1 验收
+
+```bash
+go test ./artifacts ./desktop/bridge ./tools/builtin -run 'Board|Whiteboard|ArtifactBoard' -count=1
+go build ./...
+cd desktop/app && npx tsc --noEmit && npx tsc -p tsconfig.electron.json --noEmit
+npm run test:whiteboard
+```
+
+新增测试：
+
+- `ValidateBoardDoc`：合法空板、artifact node、element node、edge、重复 id、坏 frame、悬空 edge、未知 kind、2MB/4MB 边界。
+- `artifact_cmd_board_get/save`：get 精确版本、save CAS/回滚、非 board 拒绝、board.json 缺失 `BOARD_NOT_FOUND`。
+- `artifact_publish`：`board.json` 自动推断 `type=board`；坏 board fail closed。
+- `board.ts`：`boardFromWhiteboard`/`boardToWhiteboard` 往返；artifact node 不被当成 element。
+
+---
+## 4. Phase 2：ArtifactNode 上板 + Snapshot + FocusView + Design Mode
+
+> 目标：Board 上能放 Artifact，双击进入现有 Design Mode；Board 本身仍是 DOM 画布，不依赖多个 WebContentsView。
+
+### 4.1 文件拆分（Phase 2）
+
+```
+desktop/app/src/lib/board.ts                  BoardDoc 类型/转换（Phase 1 已有）
+desktop/app/src/lib/boardSelection.ts         SelectionRef（Phase 3 提前定义）
+desktop/app/src/store/useBoardStore.ts        Board 状态（由 useWhiteboardStore 迁移）
+desktop/app/src/components/workbench/
+  WorkbenchPage.tsx                           页面壳（由 WhiteboardPage 迁移）
+  BoardCanvas.tsx                             画布（由 WhiteboardCanvas 迁移）
+  ArtifactNodeView.tsx                        新：ArtifactNode 渲染/拖动/选中
+  BoardElementView.tsx                        由 WhiteboardElementView 迁移
+  BoardArrows.tsx                             由 WhiteboardArrows 迁移
+  WorkbenchToolbar.tsx                        由 WhiteboardToolbar 迁移 + 节点动作
+  BoardAsk.tsx                                由 WhiteboardAsk 迁移（Phase 4）
+  workbench.css                               由 whiteboard.css 迁移
+desktop/app/electron/artifact-snapshot.ts     新：ArtifactNode 快照服务
+```
+
+**迁移策略**：先复制文件并改 import，最后删旧 `whiteboard/`；不要在一个提交里同时改行为和重命名。
+
+### 4.2 Store：`useWhiteboardStore` → `useBoardStore`
+
+Phase 2 的唯一真相源改为 `BoardDoc`：
+
+```ts
+interface BoardState {
+  open: boolean
+  source?: BoardSource          // {workspace, artifactId, version, entry, srcPath}
+  board: BoardDoc
+  selection: string[]           // BoardNode ids
+  viewport: CanvasViewport
+  tool: BoardTool
+  editing: BoardEdit | null
+  past: BoardDoc[]
+  future: BoardDoc[]
+  ready: boolean
+  dirty: boolean
+  loading: boolean
+  saving: boolean
+  error: string
+  conflict: boolean
+  focusedNodeId?: string
+  mode: 'board' | 'focus'
+  // ...
+}
+```
+
+- 删除 `scene` 字段；`BoardCanvas` 直接消费 `board.nodes`。
+- `boardToWhiteboard` 只作为**兼容读取**（旧 `whiteboard.json` 导入），不再作为渲染源。
+- 所有元素 op 改为 `BoardElementOp`；`WhiteboardOp` 保留为兼容别名。
+- 历史/持久化/Ask 仍走一个 `applyOps` 入口。
+
+### 4.3 Snapshot 服务
+
+**为什么不能复用 `artifact:cover-data`**：
+
+- cover 是 640×400、来源源码入口、按 latest 懒生成；
+- Board 需要**精确 ArtifactVersion + entry + 尺寸**的快照，且要缓存到版本目录；
+- 旧版本被回看时，源码可能已经变了，必须从预览 URL 截。
+
+**新文件** `desktop/app/electron/artifact-snapshot.ts`：
+
+```ts
+import { BrowserWindow } from 'electron'
+import { createHash } from 'node:crypto'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import { capturePageToFile } from './artifact-cover'
+
+const W = 960
+const H = 600
+const MAX_CACHE = 200
+const inflight = new Map<string, Promise<SnapshotResult>>()
+
+export interface SnapshotRequest {
+  workspace: string
+  artifactId: string
+  version: number
+  entry: string
+  width?: number
+  height?: number
+}
+
+export async function captureArtifactSnapshot(
+  req: SnapshotRequest,
+  resolvePreviewUrl: () => Promise<string>,
+): Promise<SnapshotResult> {
+  const width = Math.max(320, Math.round(req.width ?? W))
+  const height = Math.max(200, Math.round(req.height ?? H))
+  const key = `${req.artifactId}@${req.version}@${req.entry}@${width}x${height}`
+  const hit = await readCache(req.workspace, req.artifactId, req.version, key)
+  if (hit) return hit
+  const running = inflight.get(key)
+  if (running) return running
+  const p = captureOnce(req, width, height, key, resolvePreviewUrl)
+    .finally(() => inflight.delete(key))
+  inflight.set(key, p)
+  return p
+}
+```
+
+- 缓存路径：`<ws>/.artifacts/<id>/v<N>/snapshots/<sha1(key)>.png`。
+- `captureOnce` 调 `capturePageToFile({source:{kind:'url',url}, ...})`；复用封面重构后的离屏窗口。
+- 失败/超时 20s；`inflight` 去重；`MAX_CACHE` LRU。
+- 不写 manifest、不进版本哈希；删掉可重建。
+
+`main.ts`：
+
+```ts
+ipcMain.handle('artifact:snapshot', async (e, req: SnapshotRequest) => {
+  if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+  if (!req?.workspace || !req?.artifactId || !(req.version > 0) || !req?.entry) {
+    return { ok: false, error: 'snapshot: 缺少 workspace/artifactId/version/entry' }
+  }
+  return captureArtifactSnapshot(req, async () => {
+    const r = await sendArtifactCommand('artifact_cmd_preview', {
+      workspace: req.workspace, id: req.artifactId, version: req.version, entry: req.entry,
+    }, ARTIFACT_CMD_TIMEOUT_MS)
+    if (!r.ok || typeof r.data?.url !== 'string') throw new Error(r.error ?? '预览地址为空')
+    return r.data.url
+  })
+})
+```
+
+transport/preload 增加 `artifactSnapshot(req)`，返回 `{ok,dataUrl,width,height,hash}`。
+
+### 4.4 `ArtifactNodeView.tsx`（新）
+
+```tsx
+export function ArtifactNodeView({ node, snapshot, selected, onSelect, onMove, onFocus }: {
+  node: ArtifactNode
+  snapshot?: { dataUrl: string }
+  selected: boolean
+  onSelect: (id: string, additive: boolean) => void
+  onMove: (id: string, x: number, y: number) => void
+  onFocus: (node: ArtifactNode) => void
+}) {
+  return (
+    <div
+      className={`wb-artifact-node${selected ? ' is-selected' : ''}`}
+      style={{ left: node.frame.x, top: node.frame.y, width: node.frame.w, height: node.frame.h }}
+      data-node-id={node.id}
+      data-node-kind="artifact"
+      onPointerDown={(e) => onSelect(node.id, e.shiftKey)}
+      onDoubleClick={() => onFocus(node)}
+    >
+      <div className="wb-artifact-head">
+        <span className="wb-artifact-title">{node.artifact.entry}</span>
+        <span className="wb-artifact-version mono">v{node.artifact.version}</span>
+      </div>
+      <div className="wb-artifact-shot">
+        {snapshot ? <img src={snapshot.dataUrl} alt="" draggable={false} /> : <div className="wb-artifact-skeleton" />}
+      </div>
+      <div className="wb-artifact-foot">
+        <button onClick={(e) => { e.stopPropagation(); onFocus(node) }}>打开</button>
+      </div>
+    </div>
+  )
+}
+```
+
+- 节点拖动：复用 `BoardCanvas` 的 pointer capture；`onMove` 只更新 `node.frame.x/y`（热路径不记历史），`pointerup` 合并一条历史。
+- 节点缩放：四角手柄（Phase 2 可先视觉 + 拖动右下角改 w/h）。
+- 节点显示 `entry` + `vN`；版本被回收显示 `已回收` 占位。
+- `pointer-events`：`img` 不接收事件；双击/单击由外层节点处理。
+
+### 4.5 BoardCanvas 渲染
+
+```diff
+ {board.nodes.map((node) => {
++  if (isArtifactNode(node)) {
++    return (
++      <ArtifactNodeView
++        key={node.id}
++        node={node}
++        snapshot={snapshots.get(snapshotKey(node))}
++        selected={selection.includes(node.id)}
++        onSelect={select}
++        onMove={moveNode}
++        onFocus={focusNode}
++      />
++    )
++  }
+   return <BoardElementView key={node.id} el={node} ... />
+ })}
+```
+
+`ensureVisibleSnapshots`：只对可见 ArtifactNode 请求 `artifactSnapshot`；并发 2；失败显示占位 + 重试。
+
+### 4.6 FocusView（Phase 2A：复用现有 Artifact 标签）
+
+**约束**：原生 `WebContentsView` 不能被 CSS transform，Phase 2 不做“画布内嵌 live 页面”。
+
+Phase 2A 流程（**不新造第二个 WebTab**）：
+
+1. 双击 ArtifactNode / 点“打开”；
+2. `useBoardStore.focusNode(node, { design?: boolean })`：
+   - 记录 `focusedNodeId`，并调用 `useAppStore.openArtifactTab(node.artifact.artifactId, { version: node.artifact.version, entry: node.artifact.entry })`；
+   - 这个调用会创建/激活现有 `WebTab`（`srcPath=artifact:<id>@vN`），并展开右栏；
+   - 若 `design:true`，在 `openArtifactTab` resolve 后调 `useAppStore.getState().toggleArtifactDesign(srcPath, true)`；
+3. Workbench 暂时退出（`open:false`，但 Board 状态保留在 store）；
+4. Artifact 工具栏增加「返回白板」按钮，条件：`useBoardStore.getState().focusedNodeId` 存在：
+   ```ts
+   useBoardStore.getState().returnToBoard()
+   ```
+   `returnToBoard()` 重新 `open=true`、`setRightMaximized(true)`，不重新加载 Board；
+5. Design Mode：现有「设计」按钮/Inspector 完全复用；选区事件通过 `srcPath -> boardFocus` 映射回 `focusedNodeId`（Phase 3 统一 SelectionRef）。
+
+**为什么先全屏**：现有 `WebTab`/`ArtifactDesignPanel` 是 tab 级、依赖 `srcPath`；直接搬进 Board 会重写 Inspector/原生视图边界。Phase 2A 用“现有标签作为 FocusView”打通 Design Mode；Phase 2B 再评估把 `WebContentsView` 的 bounds 对准节点 frame（仍受“原生视图不能 CSS transform”限制）。
+
+**注意**：`openArtifactTab` 当前会先 `focusBrowserForPreview()` 并写 `artifactViewMeta`；FocusView 复用这条路径，但 `returnToBoard` 必须把右栏恢复为 Workbench，而不是留在 web 标签。建议在 `openArtifactTab` 的 whiteboard/board 分支之外，增加 `boardFocus` 标记，供 `RightPanel`/工具栏判断“这个标签是 Board 的 FocusView”。
+
+### 4.7 Design Mode 与节点绑定（Phase 2A 最小）
+
+- `useAppStore.artifactViewMeta` 增加可选 `boardNodeId?: string`；
+- `openArtifactNode(node)` 在调用 `openArtifactTab` 前把 `srcPath -> boardNodeId` 写入 `boardFocus` map；
+- `applyArtifactSelection` 收到选区事件时，从 `boardFocus[srcPath]` 取 `boardNodeId`，写入 `SelectionRef`（Phase 3）；
+- Design apply 成功后，`artifact_published` 事件带 `artifact_id/version`；`useBoardStore` 更新对应 `ArtifactNode.artifact.version` 并清 snapshot 缓存；
+- 如果节点版本被 GC，显示「已回收」，禁止进入 Design Mode。
+
+### 4.8 Phase 2 验收
+
+- Board 上添加一个 HTML ArtifactNode（手动 seed 或 Artifacts Library 按钮）；
+- 节点显示 Snapshot；双击 → FocusView → 设计 → 改标题 → 新版本 → 返回 Board，节点版本/快照更新；
+- 两个节点、不同版本同屏；LiveView 始终只有一个；
+- 关闭 FocusView 回到 Board，不丢 Board 状态；
+- 旧 `whiteboard.json` 仍可打开（兼容）。
+
+---
+## 5. Phase 3：统一 SelectionRef + EditOp / EditAdapter
+
+### 5.1 `src/lib/boardSelection.ts`（新文件）
+
+```ts
+export type SelectionRef =
+  | { kind: 'board_node'; boardId: string; nodeId: string }
+  | { kind: 'artifact'; boardId: string; nodeId: string; artifactId: string; version: number; entry: string }
+  | { kind: 'html_element'; boardId: string; nodeId: string; artifactId: string; version: number; selector: string; nid?: string }
+  | { kind: 'board_element'; boardId: string; elementId: string }
+
+export function selectionKey(ref: SelectionRef): string {
+  switch (ref.kind) {
+    case 'board_node': return `${ref.boardId}:node:${ref.nodeId}`
+    case 'artifact': return `${ref.boardId}:artifact:${ref.nodeId}@${ref.version}`
+    case 'html_element': return `${ref.boardId}:html:${ref.nodeId}@${ref.version}:${ref.nid ?? ref.selector}`
+    case 'board_element': return `${ref.boardId}:el:${ref.elementId}`
+  }
+}
+
+/** DOM 选区事件 → SelectionRef；nodeId 必须由 focus 映射提供，不能猜。 */
+export function htmlSelectionRef(input: {
+  boardId: string; nodeId: string; artifactId: string; version: number; selector: string; nid?: string
+}): SelectionRef {
+  return { kind: 'html_element', ...input }
+}
+```
+
+- `boardId` = Board artifact id；`nodeId` = BoardNode id；
+- 没有 `nodeId` 的 DOM 选区不允许进入 Ask（只能作为普通预览）；
+- `SelectionRef` 不持久化；BoardDoc 只存节点/元素。
+
+### 5.2 `src/lib/editOps.ts`（新文件）
+
+```ts
+import type { BoardDoc, BoardFrame, BoardNode } from './board'
+import type { WhiteboardElement } from './whiteboard'
+
+export type BoardOp =
+  | { op: 'add_node'; node: BoardNode }
+  | { op: 'move_node'; nodeId: string; frame: Partial<BoardFrame> }
+  | { op: 'remove_node'; nodeId: string }
+  | { op: 'connect'; from: string; to: string; label?: string }
+  | { op: 'disconnect'; edgeId: string }
+  | { op: 'set_board_title'; title: string }
+
+export type BoardElementOp =
+  | { op: 'add_element'; element: WhiteboardElement }
+  | { op: 'update_element'; id: string; patch: Partial<WhiteboardElement> }
+  | { op: 'remove_element'; id: string }
+
+export type EditOp = BoardOp | BoardElementOp | { op: 'design'; ops: unknown[] }
+
+export interface EditResult {
+  board?: BoardDoc
+  applied: number
+  error?: string
+}
+```
+
+### 5.3 `src/lib/editAdapter.ts`（新文件）
+
+```ts
+import { useAppStore } from '../store/useAppStore'
+import { useBoardStore } from '../store/useBoardStore'
+import type { EditOp } from './editOps'
+
+/**
+ * 统一编辑入口：UI 手势 / Ask Agent 都走这里。
+ * - BoardOp/BoardElementOp：改 BoardDoc；
+ * - design：调 artifact_cmd_design_apply（HTML/SVG 元素级），成功后更新节点版本。
+ */
+export async function applyEditOps(ops: EditOp[], ctx: {
+  boardId: string
+  nodeId?: string
+  artifactId?: string
+  baseVersion?: number
+}): Promise<{ ok: boolean; applied: number; error?: string }> {
+  const boardOps = ops.filter((o) => o.op !== 'design')
+  const designOps = ops.filter((o) => o.op === 'design')
+
+  if (boardOps.length) {
+    const res = useBoardStore.getState().applyOps(boardOps)
+    if (!res.applied) return { ok: false, applied: 0, error: '没有可应用的 Board 操作' }
+  }
+
+  if (designOps.length) {
+    if (!ctx.nodeId || !ctx.artifactId || !ctx.baseVersion) {
+      return { ok: false, applied: 0, error: 'DesignOp 缺少 nodeId/artifactId/baseVersion' }
+    }
+    const r = await useAppStore.getState().applyArtifactDesignOps(ctx.artifactId, {
+      baseVersion: ctx.baseVersion,
+      ops: designOps.flatMap((o) => o.op === 'design' ? o.ops : []),
+    })
+    if (!r.ok) return { ok: false, applied: 0, error: r.error }
+    // 设计发布新版本 → 更新 ArtifactNode 的引用（默认钉新版本）。
+    useBoardStore.getState().updateArtifactNodeVersion(ctx.nodeId, r.version)
+  }
+
+  return { ok: true, applied: ops.length }
+}
+```
+
+> 现有 `applyArtifactDesignOps` 需要从 `ArtifactDesignPanel`/store 中抽出（或复用 `applyArtifactDesignOps` 的底层 `artifactDesignApply`）；签名按实际代码调整。
+
+### 5.4 BoardStore 的 `applyOps`
+
+```ts
+applyOps(ops: EditOp[]): ApplyResult {
+  const s = get()
+  const res = applyBoardOpsPure(s.board, ops) // 纯函数，新文件 lib/boardOps.ts
+  if (!res.applied) return res
+  set({
+    board: res.board,
+    past: [...s.past, s.board].slice(-HISTORY_MAX),
+    future: [],
+    selection: pruneSelection(res.board, s.selection),
+    dirty: true,
+  })
+  scheduleSave(true)
+  return res
+}
+```
+
+`lib/boardOps.ts` 约束：
+
+- `add_node`：id 唯一、frame 合法、artifact ref 完整；
+- `move_node`：只改 frame，不改 artifact ref；
+- `remove_node`：连带删除相关 edges；
+- `connect`：from/to 必须存在，不能自连；
+- `update_element`：id 不可改、kind 不可改；
+- 不合法 op 返回 `skipped`，不抛异常。
+
+### 5.5 DOM 选区 → SelectionRef
+
+先补事件契约：`preview_host.go` 的 `artifact_selection` 事件增加 `src_path`（或由 bridge 用 `lastPreviewSrcPath` 解析），否则前端无法可靠把 DOM 选区映射到具体 BoardNode。`applyArtifactSelection` 当前只有 `(workspace, message, eventSessionId)`，需要新增 `srcPath` 参数或从事件里取。
+
+`useAppStore.applyArtifactSelection`（现有选区事件）增加：
+
+```diff
+ const chips = chipsFromSelectionMessage(message)
++const nodeId = get().boardFocusBySrcPath[srcPath] // openArtifactNode 时写入
++const boardId = get().boardFocusBoardId
++// 只有 FocusView 里的 DOM 选区才带 nodeId；普通预览标签保持旧 chip 语义。
++const refs = nodeId && boardId
++  ? chips.map((chip) => htmlSelectionRef({ boardId, nodeId, ...chip }))
++  : undefined
+```
+
+- `boardFocusBySrcPath: Record<srcPath, {boardId,nodeId}>` 放 `useAppStore` 或 `useBoardStore`（避免循环依赖，建议放 `useAppStore`）。
+- Design panel 的 chip 仍显示旧字段，但底层 ref 已带 `boardId/nodeId`；Ask 使用 refs。
+
+### 5.6 工具条上下文动作
+
+`WorkbenchToolbar` 增加：
+
+```
+选中 ArtifactNode:
+  [打开] [设计] [固定版本] [Ask Agent]
+选中 BoardElement:
+  [改色] [复制] [删除] [Ask Agent]
+未选中:
+  [选择/手/文字/卡片/便签/形状/箭头/评论/Ask Agent]
+```
+
+「设计」按钮：
+
+```ts
+const node = selectedArtifactNode()
+if (!node) return null
+const capability = useAppStore.getState().artifactDesign[srcPathFor(node)]?.capability
+const canDesign = capability?.editable === true
+<button disabled={!canDesign} onClick={() => focusNode(node, { design: true })}>设计</button>
+```
+
+- 只有 HTML/SVG Artifact 可 `design`；PDF/图片/React 显示禁用原因；
+- 进入 FocusView 后自动 `toggleArtifactDesign(srcPath)`（若 wanted 未开）。
+
+### 5.7 Phase 3 验收
+
+- 选中 ArtifactNode → 设计 → 选中 h1 → chip 带 `boardId/nodeId/artifactId/version/selector`；
+- Ask Agent 从 Board 选中两个节点 → prompt 包含两个 SelectionRef；
+- Board 拖动/连线/批注与 Design apply 走不同 adapter，但同一个 `applyEditOps`；
+- 旧预览标签的选区仍工作（兼容）。
+
+---
+
+## 6. Phase 4：Ask Agent 读 Board + Selection
+
+### 6.1 后端 `board_cmd_apply` / `board_apply` 工具
+
+新增 bridge 命令：
+
+```
+artifact_cmd_board_apply
+  入参 {workspace,id,base_version,ops:[BoardOp|BoardElementOp]}
+  服务端：读 board → applyBoardOps → ValidateBoardDoc → 写盘/发布 → {version,versionId}
+```
+
+新增 Agent 工具 `board_apply`（`tools/builtin/board.go`）：
+
+```go
+Name_: "board_apply"
+Description_: "Apply structured BoardOps to a Board artifact; returns new version."
+Params_: {
+  workspace? (host-injected), board_id, base_version, ops
+}
+```
+
+- 工具只接受 `BoardOp`/`BoardElementOp`，不接受任意 JSON/HTML；
+- 与 `artifact_cmd_board_apply` 共用同一份 `applyBoardOps`；
+- DesignOp 继续走 `artifact_cmd_design_apply`，由 adapter 分流。
+
+### 6.2 AskContext / prompt
+
+```ts
+interface AskContext {
+  board: BoardDoc
+  selection: SelectionRef[]
+  artifacts: Array<{ artifactId: string; version: number; entry: string; type: string; editable: boolean }>
+  instruction: string
+}
+```
+
+`buildAskPrompt` 的 artifact/board 分支：
+
+- 不再让模型重写整份 JSON；
+- 告诉模型：可用 `board_apply` 改布局/元素，`artifact_design_apply` 改 HTML 元素；
+- 给出 Board 节点摘要（id/kind/frame/artifact 版本）+ 选中元素（selector/nid）；
+- 要求返回工具调用，不返回自然语言 JSON。
+
+### 6.3 `BoardAsk.tsx`
+
+- 选区 chip 读 `SelectionRef[]`；
+- 提交 `ask(prompt)`；
+- 监听 `board_applied` / `artifact_published` 事件，刷新 Board/节点；
+- 失败/超时提示；artifact 模式不再解析 JSON ops；
+- 保留 `Ask Agent` 输入条与忙碌状态。
+
+### 6.4 Phase 4 验收
+
+- 选中两个 ArtifactNode + 一个便签，问「把这两个页面改成同一套视觉语言」；
+- Agent 产出 `design` ops（两个节点）或 `board_apply`（布局）；
+- 应用后 BoardVersion 记录新引用；节点快照刷新；
+- 不再依赖“模型回 JSON 代码块”。
+
+---
+
+## 7. 逐文件变更清单（按 Phase）
+
+| Phase | 文件 | 变更 |
+|---|---|---|
+| 0 | `useWhiteboardStore.ts` | 身份令牌、空场景、dirty、定时器 token、conflict、published 守卫 |
+| 0 | `WhiteboardAsk.tsx` | 硬超时、artifact 模式不双写、关闭按钮 |
+| 0 | `artifacts/whiteboard.go` | title 可缺省；契约与前端一致 |
+| 0 | `tools/builtin/artifact.go` | `IsWhiteboardEntry` 闸门；prompt/描述 |
+| 1 | `artifacts/model.go` | `TypeBoard` + ValidType/InferType |
+| 1 | `artifacts/board.go`（新） | BoardDoc/ValidateBoardDoc/IsBoardEntry/BoardRootFor |
+| 1 | `desktop/bridge/command_registry.go` | `CmdArtifactBoardGet/Save/Apply` |
+| 1 | `desktop/bridge/artifact_commands.go` | board get/save/apply；`BOARD_NOT_FOUND` |
+| 1 | `tools/builtin/artifact.go` | type enum + board.json 校验 |
+| 1 | `electron/main.ts` / `preload.ts` / `transport/*` / `lib/bridge.ts` | board IPC/transport |
+| 1 | `src/lib/board.ts`（新） | BoardDoc 类型/转换/空板 |
+| 1 | `src/lib/boardBridge.ts`（新） | requestBoardOpen（替代白板桥） |
+| 1 | `useAppStore.openArtifactTab` | board 分支 |
+| 2 | `src/store/useBoardStore.ts`（新） | BoardDoc 单一真相源；由 useWhiteboardStore 迁移 |
+| 2 | `components/workbench/*`（新） | WorkbenchPage/BoardCanvas/ArtifactNodeView/... |
+| 2 | `electron/artifact-snapshot.ts`（新） | 精确版本快照 + 缓存 |
+| 2 | `RightPanel.tsx` | Workbench 模式 + FocusView + 返回白板 |
+| 2 | `WebTab.tsx` / `ArtifactDesignPanel.tsx` | 复用现有 FocusView；boardNodeId 映射 |
+| 3 | `src/lib/boardSelection.ts`（新） | SelectionRef |
+| 3 | `src/lib/editOps.ts` / `editAdapter.ts`（新） | EditOp/EditAdapter |
+| 3 | `src/lib/boardOps.ts`（新） | BoardOp 纯函数 |
+| 3 | `useAppStore` / `ArtifactDesignPanel` | 选区 refs、design adapter |
+| 4 | `tools/builtin/board.go`（新） | `board_apply` 工具 |
+| 4 | `bridge` | `artifact_cmd_board_apply` |
+| 4 | `BoardAsk.tsx` | Board+Selection prompt；事件刷新 |
+| 文档 | `DESIGN_WORKBENCH_SPEC` / `WHITEBOARD_EDITOR_PLAN` / `artifacts-tasks.html` | 术语/进度同步 |
+
+---
+
+## 8. 测试矩阵
+
+### Go
+
+- `artifacts/board_test.go`：ValidateBoardDoc 合法/非法（schema、nodes null、重复 id、坏 frame、artifact ref 缺失、悬空 edge、未知 kind、4MB）。
+- `desktop/bridge/board_commands_test.go`：get 精确版本、save CAS/回滚、非 board、board.json 缺失、apply ops。
+- `tools/builtin/artifact_whiteboard_test.go`：board.json 自动推断 + 坏 board fail closed。
+- `go test ./artifacts ./desktop/bridge ./tools/builtin -run 'Board|Whiteboard|ArtifactBoard' -count=1`。
+
+### TS 纯函数
+
+- `boardFromWhiteboard`/`boardToWhiteboard` 往返；
+- `boardOps`：add/move/remove/connect/disconnect，删除节点清 edge；
+- `SelectionRef` key/映射；
+- `EditAdapter`：BoardOp 走 BoardStore、DesignOp 走 design_apply、缺 nodeId 拒绝。
+
+### Store（mock transport）
+
+- open A → open B 挂起 → close 不发 save(B)；
+- B get 失败 → saveArtifactNow 不发；
+- 定时器 token 不串号；
+- 自己保存 published 不清历史；
+- VERSION_CONFLICT 不自动 reload；
+- source 存在不写 localStorage；
+- artifact prompt 不含 ops DSL、含坐标。
+
+### Electron 原生 e2e（不用 Playwright）
+
+种子：Board + 2 个 ArtifactNode（HTML v1/v2）+ 1 个便签 + 1 条箭头。
+
+断言：
+
+1. 打开 Workbench → 两个节点 Snapshot 可见；
+2. 拖动节点 → frame 改变，箭头跟随；
+3. 双击节点 → FocusView → 设计 → 选中 h1 → chip 带 boardId/nodeId；
+4. 改标题 → 新 ArtifactVersion → 返回 Board → 节点版本/快照更新；
+5. 选中两个节点 + Ask Agent → prompt 含两个 SelectionRef；
+6. 关闭 Workbench → 右栏恢复原标签；
+7. 旧 whiteboard.json 仍可打开（兼容）。
+
+---
+
+## 9. 迁移 / 回滚
+
+### 9.1 兼容
+
+- `TypeWhiteboard`/`whiteboard.json` 保留至少一个版本周期；
+- `artifact_cmd_whiteboard_get/save` 保留为 alias；
+- 旧 Board 读取 `whiteboard.json` 时用 `boardFromWhiteboard` 转换；
+- 新 Board 写入 `board.json`；不自动删除旧文件。
+
+### 9.2 回滚
+
+- Phase 1 只新增 `TypeBoard`/`board.json`/命令，不影响旧白板；回滚 = revert 单提交。
+- Phase 2 切换 UI 前先保留 `WhiteboardPage` 旧实现；用 feature flag `workbenchBoard` 控制入口，e2e 覆盖两条。
+- Phase 3/4 的 EditAdapter/Ask 走独立文件，回滚不影响 Design 旧链路。
+
+---
+
+## 10. 待确认决策（实现前）
+
+1. **Board 存储**：确认 Board 作为 `TypeBoard` 走现有 artifact 版本库（本文默认），不新建独立 Board store。
+2. **FocusView Phase 2A**：确认先全屏复用现有 `WebTab`/Design Mode，不做“画布内嵌 LiveView”；Phase 2B 再评估。
+3. **board.json canonical**：确认 `whiteboard.json` 只做兼容读取，新写入一律 `board.json`。
+4. **Phase 0 先合**：确认先修 Review P0/P1，再开始 Board 层。
+5. **产品名**：确认 UI 继续用 **Design / Whiteboard / Board** 三个词（不把 Board 叫“白板类型”）。
+
+> 这五项确认后，Phase 1 可以按本文派单；实现子智能体只改本文列出的文件/函数，Review 按 §12 不变量验收。

@@ -416,13 +416,21 @@ Design Workbench
 
 ### 13.2 API / 命令
 
-最终命名建议：
+命名分层：
 
 ```
+# 产品/文档 canonical 名称
 board_cmd_get
 board_cmd_save
 board_cmd_apply
 board_cmd_versions
+
+# Phase 1/2 实现名（Board 作为 type=board 的 artifact，复用同一 dispatch）
+artifact_cmd_board_get
+artifact_cmd_board_save
+artifact_cmd_board_apply
+
+# 既有能力
 artifact_cmd_preview
 artifact_cmd_design_apply
 artifact_cmd_snapshot
@@ -430,7 +438,8 @@ artifact_cmd_snapshot
 
 迁移期兼容：
 
-- `artifact_cmd_whiteboard_get/save` 保留为 alias，内部转 Board；
+- Phase 1/2 用 `artifact_cmd_board_*` 落地；Phase 3 再提供 `board_cmd_*` alias，文档/Agent 工具优先 canonical 名。
+- `artifact_cmd_whiteboard_get/save` 保留为 legacy alias，内部转 Board/兼容读取；
 - `whiteboard.json` 读取兼容，写入逐步改为 `board.json`。
 
 ### 13.3 UI 文案
