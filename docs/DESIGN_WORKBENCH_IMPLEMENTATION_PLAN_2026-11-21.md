@@ -1588,21 +1588,20 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | 白板默认空白 + 示例模板 | 新板默认 `emptyWhiteboardScene()`；知识地图保留为 `seedWhiteboard()`，工具栏「更多 → 插入示例」可撤销替换；已有存档不变 | `5c0d831` + `62e3c9d`（merge `4c609c3`） |
 | P1-5 产物拖入 Board | picker 搜索（多关键词 AND）+ 版本选择（follow/latest/历史）+ 拖拽落点（client→world）+ ArtifactsPage 卡片 drag；保留全部 data 钩子 | `d3d60ab`（merge `e9e670d`） |
 | P1-10 Board 标题/描述/模板/复制板 | 标题/副标题就地编辑；空白/产品评审/知识地图模板（整份替换、可 undo）；`artifact_cmd_board_duplicate` 新产物 + 冲突自动改名/ENTRY_CONFLICT | `abd0c92`（merge `e9e670d`） |
+| P2-11 性能 | viewport rAF 合并；`moveNodes`/`setNodeFrames` 批量写（通知 50→1）；节点/边 memo + 稳定 dispatcher；删每帧 `boardToWhiteboard` | `83722fa`（merge `0434d0b`） |
 
 ### 12.2 进行中（worktree 隔离）
 
 | 任务 | worktree | 状态 | 主会话验收门槛 |
 |---|---|---|---|
-| P2-11 性能 | `.go-code/worktrees/board-p2-perf` | 子智能体实现中 | rAF viewport / 批量节点动作 / memo / head.w；perf 单测 + 五条 Board 原生 E2E |
+| P2-12 + P2-13（同一 worktree 串行） | `.go-code/worktrees/board-p2-a11y-touch` | 子智能体实现中 | 键盘可达/aria/菜单模式；pinch/长按/命中区；单测 + 解锁后五条 Board 原生 E2E |
 
 ### 12.3 排队（按顺序，避免热点冲突）
 
 | 顺序 | 任务 | 主要文件 | 说明 |
 |---|---|---|---|
-| 1 | P2-11 性能：pan 不写 store / memo / 大板虚拟化 | BoardCanvas、useBoardStore | 与 P1-5/P1-10 串行 |
-| 4 | P2-12 可访问性 / 键盘 | BoardCanvas、BoardPage、board.css | 与 P2-11 串行 |
-| 5 | P2-13 触控 / 触控板 | BoardCanvas | 最后收口 |
-| 6 | LiveView 实现 A0–A3 | 按 `LIVEVIEW_TECH_PLAN_2026-11-21.md` | **所有 P1/P2 合并验收后再开始**；B1 默认不做 |
+| 1 | P2-12 + P2-13 可访问性/触控 | BoardCanvas、BoardPage、board.css | 同一 worktree 串行，两个 commit |
+| 2 | LiveView 实现 A0–A3 | 按 `LIVEVIEW_TECH_PLAN_2026-11-21.md` | **所有 P1/P2 合并验收后再开始**；B1 默认不做 |
 
 ### 12.4 Worktree / 合并规则
 
@@ -1631,5 +1630,6 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-22 白板默认空白：`test:whiteboard` 126 / `test:whiteboard-store` 12、`tsc` 全通过；`insertExampleTemplate` 可撤销、不直接发布。
 - 2026-11-22 合并后主树重建（vite + electron + bridge）并复跑：Whiteboard / Board / Design Toolbar 三条 Electron 原生 E2E 全通过。
 - 2026-11-22 P1-5 + P1-10：`test:board` 183 / `test:board-store` 25 / `test:board-ops` 25 / `test:board-ask` 13、`go test ./desktop/bridge ./artifacts`（192s）全绿；主树 Board 原生 E2E 全通过（含 picker、标题、模板、复制板）。
+- 2026-11-22 P2-11：`test:board-perf` 硬断言 50 次通知 → 1 次、全量 map 25000 → 500；`test:board` 183 / `test:board-store` 25 / `test:board-ops` 25 / `test:board-ask` 13 全绿；Edges/Ask/Export 原生 E2E 绿；Board E2E 仅滚动 overlay 一项因**屏幕锁定 rAF 挂起**假红，解锁后复跑。
 - 单测：`test:board` / `test:board-store` / `test:board-ops` / `test:board-ask` / `test:artifact-design` / `test:artifact-tab` / `test:artifact-selection` / `test:whiteboard*`。
 - `npx tsc --noEmit` 0 error；Go `Board|PreviewHostDesignAction` 测试通过。
