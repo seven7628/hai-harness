@@ -798,3 +798,18 @@ const handles = new Map<string, LiveHandles>()  // key = boardId
 反例（现在的 `focusNode` 就有）：`setTimeout(enable, 60)` / `setTimeout(enable(attempt+1), 80)` 两个定时器
 没有任何句柄，用户快速连点两个节点时**旧节点的 enable 仍会执行**，把 `toggleArtifactDesign` 打到已经失焦的
 srcPath 上。A0 必须把这两个定时器收进 `handles.timers`，并在 `enterLive` 开头 `epoch+1` 后校验。
+
+---
+
+## 16. 决策记录（2026-11-22）
+
+用户已拍板：§14 的 Q1–Q6 **全部按推荐默认执行**，不再等待。
+
+- Q1：Phase B 画布内贴片先不做；A 上线 4 周后再按数据决定。
+- Q2：follow latest 节点在别处发布后不自动跳，只提示“有新版本”，用户点重载才换。
+- Q3：视图池保持 12 个 / TTL 10min。
+- Q4：关闭 FocusView 标签 = 回 Board。
+- Q5：pinned 节点随本节点设计发布 rebase；别处/Agent 发布不 rebase。
+- Q6：同一产物允许 latest + pinned 并存，但只有当前聚焦节点是 live。
+
+**实施顺序**：LiveView 实现（A0–A3）排在 P1-5 / P1-6 / P1-9 / P1-10 / P2-11 / P2-12 / P2-13 全部合并验收之后；B1 默认不做。当前只保留本文作为实现依据，不提前改代码。

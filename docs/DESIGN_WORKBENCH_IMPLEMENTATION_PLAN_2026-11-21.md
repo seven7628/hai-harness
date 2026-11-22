@@ -1568,3 +1568,59 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 ```
 
 2026-11-22 实测：五条均通过（白板 77 项、Board、画板切换 + lint、Board Ask 51+1 项、产物设计模式）。`npm run test:board` / `test:board-store` / `test:board-ops` / `test:board-ask` / `test:whiteboard*` 全绿；`tsc` 双配置 0 错误。
+
+---
+
+## 12. 统一进度与任务分配（2026-11-22 起，单一事实来源）
+
+> 本节是后续唯一进度看板。每完成一个 worktree 的合并验收，主会话更新本表；子智能体只实现/Review/Fix，不直接改主树。
+
+### 12.1 已完成并合并
+
+| 任务 | 结果 | 提交 |
+|---|---|---|
+| Design Mode 收口 | 宿主零 chrome；唯一常驻 UI = 页面底部 toolbar；属性面板仅文本工具临时展开；Ask/评论/退出走 `design_action`；选区内部呼吸高亮 | `b3b4f31` |
+| P0-4 版本语义 | `version=0` = follow latest，`>0` = pin；节点/封面/FocusView/Ask 用有效版本；Board 顶栏历史时间线，恢复旧版发布为新版本 | `673cab4` |
+| LiveView 技术方案 | 800 行实现级文档，Q1–Q6 已按推荐默认拍板；实现排最后 | `372bdd2` |
+
+### 12.2 进行中（worktree 隔离）
+
+| 任务 | worktree | 状态 | 主会话验收门槛 |
+|---|---|---|---|
+| P1-9 冲突 diff / 逐条解决 | `.go-code/worktrees/p1-9-conflict-diff` | 子智能体实现中 | rebase 到 main；冲突面板单测/tsc/eslint；Design E2E |
+| P1-6 节点生命周期 | `.go-code/worktrees/p1-6-node-lifecycle` | 子智能体实现中 | 健康状态单测；Board E2E；无自动删节点 |
+
+### 12.3 排队（按顺序，避免热点冲突）
+
+| 顺序 | 任务 | 主要文件 | 说明 |
+|---|---|---|---|
+| 1 | P1-5 产物拖入 Board / 添加时选版本 / 搜索过滤 | BoardPage、useBoardStore、BoardCanvas、ArtifactsPage | 等 P1-6/P1-9 合并后开 worktree |
+| 2 | P1-10 Board 标题/描述/模板/复制板 | BoardPage、useBoardStore、board.go | 与 P1-5 串行 |
+| 3 | P2-11 性能：pan 不写 store / memo / 大板虚拟化 | BoardCanvas、useBoardStore | 与 P1-5/P1-10 串行 |
+| 4 | P2-12 可访问性 / 键盘 | BoardCanvas、BoardPage、board.css | 与 P2-11 串行 |
+| 5 | P2-13 触控 / 触控板 | BoardCanvas | 最后收口 |
+| 6 | LiveView 实现 A0–A3 | 按 `LIVEVIEW_TECH_PLAN_2026-11-21.md` | **所有 P1/P2 合并验收后再开始**；B1 默认不做 |
+
+### 12.4 Worktree / 合并规则
+
+1. 每个任务一个 worktree + 独立分支，从最新 `main` 创建；`desktop/app/node_modules` 软链主树。
+2. 子智能体只在自己的 worktree 改代码、跑单测、提交；**不 push、不直接改主树**。
+3. 主会话负责：检查 diff/越界文件 → rebase main → 解决冲突 → 跑目标单测 + Electron 原生 E2E → 合并 → 删除 worktree。
+4. `BoardPage.tsx` / `useBoardStore.ts` / `BoardCanvas.tsx` 同一时间只允许一个任务占用；其余任务排队。
+5. `docs/` 在 `.gitignore`，提交文档用 `git add -f`。
+6. 不提交 `desktop/app/scripts/free-stale-stack.mjs`、`.artifacts/` 以及与本任务无关的脏文件。
+
+### 12.5 LiveView 已拍板默认值
+
+- Q1 Phase B 画布贴片：**先不做**，A 上线 4 周后按数据决定。
+- Q2 follow latest 别处发布：**不自动跳**，只提示“有新版本”，用户点重载。
+- Q3 视图池：保持 12 个 / TTL 10min。
+- Q4 关闭 FocusView 标签：**等于回 Board**。
+- Q5 pinned 节点本节点发布：**rebase**；别处/Agent 发布不 rebase。
+- Q6 同产物 latest + pinned 并存：**允许**，只有当前聚焦节点是 live。
+
+### 12.6 当前验收证据
+
+- Electron 原生 E2E 全绿：Toolbar / Design / Design-Host / Design-Board / Board / Board-Ask / Edges / Export / Whiteboard。
+- 单测：`test:board` / `test:board-store` / `test:board-ops` / `test:board-ask` / `test:artifact-design` / `test:artifact-tab` / `test:artifact-selection` / `test:whiteboard*`。
+- `npx tsc --noEmit` 0 error；Go `Board|PreviewHostDesignAction` 测试通过。
