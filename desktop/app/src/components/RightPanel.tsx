@@ -24,6 +24,9 @@ import type {} from '../lib/fileStatus'
 import { copyText } from '../lib/clipboard'
 import { useLang, useT } from '../i18n'
 import { bridge } from '../lib/bridge'
+import { useWhiteboardStore } from '../store/useWhiteboardStore'
+import WhiteboardPage from './whiteboard/WhiteboardPage'
+import { GridIcon } from './whiteboard/icons'
 
 // Tab 分两段：主段 = 会话工作流核心（链路 · 变更）；辅段 = 预览工具（文件 · 网页）。
 // 这里**没有**「任务」tab（2026-10 用户拍板退役）：子智能体/异步 Bash 就是另一个会话，
@@ -172,6 +175,8 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   const setRightExpanded = useAppStore((s) => s.setRightExpanded)
   const toggleRight = useAppStore((s) => s.toggleRight)
   const setRightMaximized = useAppStore((s) => s.setRightMaximized)
+  // 白板是右栏的一种「整页形态」（规格 §8：不新增 RightTab kind，因此标签持久化一行不动）。
+  const whiteboardOpen = useWhiteboardStore((s) => s.open)
   const browserConfig = useAppStore((s) => s.browserConfig)
   // —— 标签模型（阶段 1）——
   const tabsByScope = useAppStore((s) => s.tabsByScope)
@@ -566,6 +571,20 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
     )
   }
 
+  // 白板整页：保留 .right.expanded 外壳（宽度/最大化由 Panel 与 CSS 决定），内容整块替换。
+  if (whiteboardOpen) {
+    return (
+      <aside
+        className={`right expanded${maximized ? ' maximized' : ''}`}
+        aria-label={t('wb.open')}
+        data-maximized={maximized ? '1' : undefined}
+        data-whiteboard="1"
+      >
+        <WhiteboardPage />
+      </aside>
+    )
+  }
+
   return (
     <aside className={`right expanded${maximized ? ' maximized' : ''}`} aria-label={t('rp.aria')} data-maximized={maximized ? '1' : undefined}>
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
@@ -769,6 +788,19 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
           {/* 右栏自身动作：最大化（覆盖会话区，只留左栏）/ 关闭（回到会话）。
               最大化仍保留整条标签栏 —— 多标签/多页面在两种形态下是同一套状态。 */}
           <div className="rtabs-actions">
+            {/* 白板入口：打开即最大化（右侧整页），关闭回到标签页；不新增 tab kind。 */}
+            <button
+              className="tab-collapse"
+              data-tip={t('wb.open')}
+              onClick={() => {
+                useWhiteboardStore.getState().openWhiteboard()
+                setRightMaximized(true)
+              }}
+              title={t('wb.open')}
+              aria-label={t('wb.open')}
+            >
+              <GridIcon size={15} />
+            </button>
             <button
               className={`tab-collapse${maximized ? ' on' : ''}`}
               onClick={() => setRightMaximized(!maximized)}

@@ -2546,6 +2546,53 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       ...(design ? { design } : {}),
     }
   })
+  // 结构化白板（D3-B）：whiteboard.json 的读写。bridge 负责版本/路径/场景校验；
+  // 主进程只做形状转发与错误码透传（与 artifact:preview 同一条通道）。
+  ipcMain.handle('artifact:whiteboard-get', async (e, req: { workspace?: string; id?: string; version?: number } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const workspace = String(req?.workspace ?? '').trim()
+    const id = String(req?.id ?? '').trim()
+    if (!workspace) return { ok: false, error: 'whiteboard_get: 缺少 workspace' }
+    if (!id) return { ok: false, error: 'whiteboard_get: 缺少 id' }
+    const version = typeof req?.version === 'number' && req.version > 0 ? req.version : 0
+    const r = await sendArtifactCommand('artifact_cmd_whiteboard_get', {
+      workspace, id, ...(version ? { version } : {}),
+    }, ARTIFACT_CMD_TIMEOUT_MS)
+    if (!r.ok) return { ok: false, error: r.error ?? '读取白板失败', ...(r.code ? { code: r.code } : {}) }
+    const d = r.data ?? {}
+    return {
+      ok: true,
+      ...(typeof d.id === 'string' ? { id: d.id } : {}),
+      ...(typeof d.version === 'number' && d.version > 0 ? { version: d.version } : {}),
+      ...(typeof d.versionId === 'string' && d.versionId ? { versionId: d.versionId } : {}),
+      ...(typeof d.entry === 'string' && d.entry ? { entry: d.entry } : {}),
+      ...(d.scene && typeof d.scene === 'object' ? { scene: d.scene as Record<string, unknown> } : {}),
+    }
+  })
+
+  ipcMain.handle('artifact:whiteboard-save', async (e, req: {
+    workspace?: string; id?: string; baseVersion?: number; scene?: Record<string, unknown>
+  } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const workspace = String(req?.workspace ?? '').trim()
+    const id = String(req?.id ?? '').trim()
+    if (!workspace) return { ok: false, error: 'whiteboard_save: 缺少 workspace' }
+    if (!id) return { ok: false, error: 'whiteboard_save: 缺少 id' }
+    if (!req?.scene || typeof req.scene !== 'object') return { ok: false, error: 'whiteboard_save: scene 不是对象' }
+    const baseVersion = typeof req.baseVersion === 'number' && req.baseVersion > 0 ? req.baseVersion : 0
+    const r = await sendArtifactCommand('artifact_cmd_whiteboard_save', {
+      workspace, id, scene: req.scene, ...(baseVersion ? { base_version: baseVersion } : {}),
+    }, ARTIFACT_CMD_TIMEOUT_MS)
+    if (!r.ok) return { ok: false, error: r.error ?? '保存白板失败', ...(r.code ? { code: r.code } : {}) }
+    const d = r.data ?? {}
+    return {
+      ok: true,
+      ...(typeof d.version === 'number' && d.version > 0 ? { version: d.version } : {}),
+      ...(typeof d.versionId === 'string' && d.versionId ? { versionId: d.versionId } : {}),
+      ...(typeof d.entry === 'string' && d.entry ? { entry: d.entry } : {}),
+    }
+  })
+
   // 取封面（读盘回 dataUrl；没有就**懒生成**一张）。超时放宽到 60s：旧产物首次进管理页
   // 会截一张图（§14.15.4，并发 1），冷启 chromium 那一下不属于「请求失败」。
   //

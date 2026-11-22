@@ -684,6 +684,31 @@ export interface ArtifactPreviewReply {
 }
 
 /**
+ * 结构化白板场景（D3-B）：whiteboard.json 的**原样 JSON**，不在前端做类型收窄。
+ * 元素/箭头的强类型在 src/lib/whiteboard.ts；这里只保证能安全地交给它。
+ */
+export interface ArtifactWhiteboardGetReply {
+  ok: boolean
+  id?: string
+  version?: number
+  versionId?: string
+  entry?: string
+  scene?: Record<string, unknown>
+  error?: string
+  code?: string
+}
+
+/** 白板保存：手动编辑落盘 + 发布新版本；baseVersion 用于 CAS（冲突时 UI 提示重载）。 */
+export interface ArtifactWhiteboardSaveReply {
+  ok: boolean
+  version?: number
+  versionId?: string
+  entry?: string
+  error?: string
+  code?: string
+}
+
+/**
  * 一块设计画板（D3-A Slice 1）。entry 是**工作区相对**路径（如
  * `artifacts/landing/boards/home.html`），不是产物内相对路径；前端拼预览 URL 时
  * 交给 artifactPreview 的 entry 参数（bridge 两种写法都认）。
@@ -983,6 +1008,10 @@ export interface Transport {
    * sid，前端据此只更新当前会话的 chip。缺省空串 = 不绑会话（老调用方）。
    */
   artifactPreview(req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }): Promise<ArtifactPreviewReply>
+  /** 读 whiteboard.json（精确版本；缺省 Latest）。 */
+  artifactWhiteboardGet(req: { workspace: string; id: string; version?: number }): Promise<ArtifactWhiteboardGetReply>
+  /** 写 whiteboard.json + 发布新版本；baseVersion 是 CAS 基准（0/缺省 = 不校验）。 */
+  artifactWhiteboardSave(req: { workspace: string; id: string; baseVersion?: number; scene: Record<string, unknown> }): Promise<ArtifactWhiteboardSaveReply>
   /**
    * 在产物预览视图里跑一段表达式（Design Mode 的读样式/量尺寸，§17.9）。
    *

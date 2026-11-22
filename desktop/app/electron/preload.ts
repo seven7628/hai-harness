@@ -137,6 +137,27 @@ export interface ArtifactPreviewReplyWire {
   code?: string
 }
 
+// 结构化白板（D3-B）：whiteboard.json 的原样 JSON。scene 不做类型收窄，
+// 元素/箭头的强类型在 src/lib/whiteboard.ts（bridge 只负责读/写与版本）。
+export interface ArtifactWhiteboardGetReplyWire {
+  ok: boolean
+  id?: string
+  version?: number
+  versionId?: string
+  entry?: string
+  scene?: Record<string, unknown>
+  error?: string
+  code?: string
+}
+export interface ArtifactWhiteboardSaveReplyWire {
+  ok: boolean
+  version?: number
+  versionId?: string
+  entry?: string
+  error?: string
+  code?: string
+}
+
 // 设计能力（§3.3 / artifacts/design.go 的 DesignInfo）：形状与 src/transport/types.ts 的
 // ArtifactDesignInfo 一致 —— preload 只做透传与形状声明，不做判定（判定的唯一实现在 Go）。
 export interface ArtifactBoardInfoWire {
@@ -493,6 +514,11 @@ const api = {
   // session_id 随预览下传（§6.8 / B10）：预览宿主据此给选择事件标会话归属。
   artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }) =>
     ipcRenderer.invoke('artifact:preview', req) as Promise<ArtifactPreviewReplyWire>,
+  // 结构化白板：读/写 whiteboard.json；写会发布新版本（bridge 侧 CAS + 原子写）。
+  artifactWhiteboardGet: (req: { workspace: string; id: string; version?: number }) =>
+    ipcRenderer.invoke('artifact:whiteboard-get', req) as Promise<ArtifactWhiteboardGetReplyWire>,
+  artifactWhiteboardSave: (req: { workspace: string; id: string; baseVersion?: number; scene: Record<string, unknown> }) =>
+    ipcRenderer.invoke('artifact:whiteboard-save', req) as Promise<ArtifactWhiteboardSaveReplyWire>,
   // Design Mode（§17.9）：读预览页的运行时样式 / 截图。两条都只认 `artifact:` 开头的
   // srcPath（主进程侧做前缀闸 + 视图池精确比对），渲染层拿不到 WebContents 句柄。
   artifactEvaluate: (req: { srcPath: string; sid?: string; expr: string; timeoutMs?: number }) =>
@@ -637,6 +663,8 @@ export interface HostApi {
   artifactList: (req: { workspace: string; q?: string; type?: string; sort?: ArtifactSortWire; cursor?: string; limit?: number }) => Promise<ArtifactListReplyWire>
   artifactGet: (req: { id: string; version?: number }) => Promise<ArtifactGetReplyWire>
   artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }) => Promise<ArtifactPreviewReplyWire>
+  artifactWhiteboardGet: (req: { workspace: string; id: string; version?: number }) => Promise<ArtifactWhiteboardGetReplyWire>
+  artifactWhiteboardSave: (req: { workspace: string; id: string; baseVersion?: number; scene: Record<string, unknown> }) => Promise<ArtifactWhiteboardSaveReplyWire>
   artifactEvaluate: (req: { srcPath: string; sid?: string; expr: string; timeoutMs?: number }) => Promise<ArtifactEvalReplyWire>
   artifactCapture: (req: { srcPath: string; sid?: string; fullPage?: boolean; rect?: { x: number; y: number; width: number; height: number } }) => Promise<ArtifactCaptureReplyWire>
   artifactDesignApply: (req: { workspace: string; id: string; base_version: number; ops: ArtifactDesignOpWire[]; session_id?: string }) => Promise<ArtifactDesignApplyReplyWire>

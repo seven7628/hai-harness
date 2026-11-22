@@ -1,0 +1,872 @@
+/* 可编辑白板（Slice 1）—— 全部样式。
+ *
+ * 视觉口径来自参考图（docs/WHITEBOARD_EDITOR_PLAN_2026-11-21.md §7 + 两张 Claude 白板截图）：
+ *   · 页面底 = --paper；网格**随世界移动/缩放**（参考图里网格是内容的一部分，不是屏幕贴图）；
+ *   · 卡片 = 低饱和色调填充 + 发丝边；文字标题 --ink、正文 --ink-2、辅助 --ink-3；
+ *   · 底部居中悬浮工具条（玻璃底 + 8px 圆角 + blur），当前工具 --accent-weak/--cinnabar；
+ *   · 选中框 2px 朱砂（--accent-border），四角 8px 方块手柄；
+ *   · 箭头 --ink-3，选中 --cinnabar-2。
+ * 尺寸类样式都用 calc(px / var(--wb-k)) 反缩放：世界层整体 scale，但选中框/手柄要
+ * 保持屏幕上的 2px / 8px，否则 42% 缩放下选中框细到看不见。
+ */
+
+.wb-page {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--paper);
+  color: var(--ink);
+
+  /* 色调令牌（规格 §7：低饱和填充）。暗色给足到 40% —— 参考图里卡片是**一眼能认出颜色**
+     的色块，16% 会退化成灰。亮色只给 15%：白底上同样的比例会脏。 */
+  --wb-tone-neutral: var(--paper-2);
+  --wb-tone-blue: color-mix(in srgb, var(--indigo) 40%, var(--paper-2));
+  --wb-tone-green: color-mix(in srgb, var(--bamboo) 40%, var(--paper-2));
+  --wb-tone-orange: color-mix(in srgb, var(--ochre) 40%, var(--paper-2));
+  --wb-tone-red: color-mix(in srgb, var(--crimson, var(--cinnabar-2)) 36%, var(--paper-2));
+  --wb-tone-violet: color-mix(in srgb, var(--ft-image, #c491de) 34%, var(--paper-2));
+  /* 色板圆点：比卡片更饱和，否则一排都是深灰点，选不出颜色 */
+  --wb-swatch-blue: color-mix(in srgb, var(--indigo) 78%, var(--paper-2));
+  --wb-swatch-green: color-mix(in srgb, var(--bamboo) 78%, var(--paper-2));
+  --wb-swatch-orange: color-mix(in srgb, var(--ochre) 82%, var(--paper-2));
+  --wb-swatch-red: color-mix(in srgb, var(--crimson, var(--cinnabar-2)) 76%, var(--paper-2));
+  --wb-swatch-violet: color-mix(in srgb, var(--ft-image, #c491de) 70%, var(--paper-2));
+  --wb-swatch-neutral: color-mix(in srgb, var(--ink) 10%, var(--paper-2));
+
+  --wb-glass: color-mix(in srgb, var(--paper-2) 86%, transparent);
+  --wb-shadow: 0 10px 30px color-mix(in srgb, #000 30%, transparent), 0 1px 0 color-mix(in srgb, #fff 4%, transparent) inset;
+}
+
+[data-theme='paper'] .wb-page {
+  --wb-tone-blue: color-mix(in srgb, var(--indigo) 15%, var(--paper-2));
+  --wb-tone-green: color-mix(in srgb, var(--bamboo) 15%, var(--paper-2));
+  --wb-tone-orange: color-mix(in srgb, var(--ochre) 17%, var(--paper-2));
+  --wb-tone-red: color-mix(in srgb, var(--crimson, var(--cinnabar-2)) 13%, var(--paper-2));
+  --wb-tone-violet: color-mix(in srgb, var(--ft-image, #c491de) 14%, var(--paper-2));
+  --wb-shadow: 0 10px 26px color-mix(in srgb, #000 12%, transparent), 0 1px 0 color-mix(in srgb, #fff 60%, transparent) inset;
+}
+
+/* —— 顶栏 —— */
+
+.wb-topbar {
+  position: relative;
+  z-index: 6;
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 46px;
+  padding: 0 8px 0 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--ink-line) 80%, transparent);
+  background: var(--paper);
+}
+
+.wb-topbar-left,
+.wb-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wb-doc-glyph {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  color: var(--cinnabar);
+  flex: 0 0 auto;
+}
+
+.wb-title-btn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 560;
+  letter-spacing: -0.01em;
+  cursor: text;
+}
+
+.wb-title-btn:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); }
+
+.wb-title-btn .wb-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 34vw;
+}
+
+.wb-title-btn svg { color: var(--ink-3); flex: 0 0 auto; }
+
+.wb-title-input {
+  min-width: 180px;
+  max-width: 36vw;
+  padding: 3px 6px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background: var(--paper-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 560;
+  outline: none;
+}
+
+.wb-only-you {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 80%, transparent);
+  border-radius: 999px;
+  color: var(--ink-3);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.wb-ico-btn {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.wb-ico-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--ink);
+}
+
+.wb-ico-btn:disabled { opacity: 0.35; cursor: default; }
+
+.wb-share-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--paper-2) 70%, transparent);
+  color: var(--ink-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.wb-share-btn:hover { color: var(--ink); border-color: var(--ink-line-2); }
+
+.wb-vsep {
+  width: 1px;
+  height: 18px;
+  margin: 0 2px;
+  background: var(--ink-line);
+}
+
+/* —— 画布 —— */
+
+.wb-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.wb-canvas {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+  background-color: var(--paper);
+}
+
+.wb-canvas.is-hand { cursor: grab; }
+.wb-canvas.is-panning { cursor: grabbing; }
+.wb-canvas.is-creating { cursor: crosshair; }
+
+/* 世界层：translate + scale 一次做完，子元素全是世界坐标。 */
+.wb-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+/* 板头：标题 + 副标题（不属于元素，双击就地改）。 */
+.wb-head {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+}
+
+.wb-head-title {
+  margin: 0;
+  color: var(--ink);
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  pointer-events: auto;
+  cursor: text;
+  white-space: pre-wrap;
+}
+
+.wb-head-sub {
+  margin-top: 8px;
+  color: var(--cinnabar);
+  font-size: 14.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  pointer-events: auto;
+  cursor: text;
+}
+
+.wb-head-edit {
+  width: 100%;
+  border: 0;
+  outline: 0;
+  padding: 0;
+  margin: 0;
+  resize: none;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  letter-spacing: inherit;
+  line-height: inherit;
+  overflow: hidden;
+}
+
+.wb-head-title .wb-head-edit { font-size: 28px; font-weight: 600; }
+.wb-head-sub .wb-head-edit { font-size: 14.5px; font-weight: 500; color: var(--cinnabar); }
+
+/* —— 元素 —— */
+
+.wb-el {
+  position: absolute;
+  box-sizing: border-box;
+  border-radius: 10px;
+  background: var(--wb-fill, var(--wb-tone-neutral));
+  border: 1px solid var(--wb-line, color-mix(in srgb, var(--ink-line-2) 85%, transparent));
+  color: var(--ink);
+  transition: box-shadow 90ms ease, border-color 90ms ease;
+}
+
+.wb-el.tone-neutral { --wb-fill: var(--wb-tone-neutral); }
+.wb-el.tone-blue { --wb-fill: var(--wb-tone-blue); --wb-line: color-mix(in srgb, var(--indigo) 30%, transparent); }
+.wb-el.tone-green { --wb-fill: var(--wb-tone-green); --wb-line: color-mix(in srgb, var(--bamboo) 30%, transparent); }
+.wb-el.tone-orange { --wb-fill: var(--wb-tone-orange); --wb-line: color-mix(in srgb, var(--ochre) 32%, transparent); }
+.wb-el.tone-red { --wb-fill: var(--wb-tone-red); --wb-line: color-mix(in srgb, var(--crimson, var(--cinnabar-2)) 30%, transparent); }
+.wb-el.tone-violet { --wb-fill: var(--wb-tone-violet); --wb-line: color-mix(in srgb, var(--ft-image, #c491de) 28%, transparent); }
+
+.wb-el:hover { border-color: color-mix(in srgb, var(--ink-3) 55%, var(--wb-line, transparent)); }
+
+.wb-el.is-selected {
+  border-color: transparent;
+  box-shadow: 0 0 0 calc(2px / var(--wb-k)) var(--accent-border);
+}
+
+.wb-el.is-pending {
+  box-shadow: 0 0 0 calc(1.5px / var(--wb-k)) color-mix(in srgb, var(--cinnabar) 70%, transparent);
+}
+
+.wb-el.is-dragging { cursor: grabbing; }
+
+/* 卡片 */
+.wb-el-card {
+  display: flex;
+  flex-direction: column;
+  padding: 12px 14px;
+  /* 不在卡片上裁剪：选中手柄画在角上（translate ±50%），overflow:hidden 会把它们切掉。
+     文字溢出由 .wb-card-title / .wb-card-body 各自 overflow:hidden 负责。 */
+  overflow: visible;
+}
+
+.wb-card-title {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.005em;
+  white-space: pre-wrap;
+  overflow: hidden;
+}
+
+.wb-card-body {
+  margin-top: 6px;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow: hidden;
+}
+
+/* 文本 */
+.wb-el-text {
+  display: block;
+  padding: 2px 2px;
+  background: transparent;
+  border-color: transparent;
+  white-space: pre-wrap;
+  line-height: 1.35;
+}
+
+.wb-el-text:hover { border-color: transparent; }
+
+.wb-el-text.is-label {
+  color: var(--ink-3);
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+
+.wb-el-text.is-label:hover { border-color: transparent; }
+
+/* 便签 */
+.wb-el-note {
+  display: flex;
+  flex-direction: column;
+  padding: 12px 14px;
+  border-radius: 8px;
+  overflow: visible;
+  box-shadow: 0 2px 6px color-mix(in srgb, #000 12%, transparent);
+}
+
+.wb-el-note::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 0;
+  height: 0;
+  border-style: solid;
+  border-width: 0 12px 12px 0;
+  border-color: transparent color-mix(in srgb, var(--ink) 10%, transparent) transparent transparent;
+  pointer-events: none;
+}
+
+.wb-note-text {
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow: hidden;
+}
+
+.wb-note-author {
+  margin-top: auto;
+  padding-top: 8px;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+/* 形状 */
+.wb-el-shape {
+  display: grid;
+  place-items: center;
+  padding: 10px;
+  text-align: center;
+}
+
+.wb-el-shape.is-ellipse { border-radius: 50%; }
+
+.wb-shape-label {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow: hidden;
+}
+
+/* 就地编辑：与静态文本同槽位、同字体，看起来就是「文字变成可输入」。 */
+.wb-edit {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: inherit;
+  letter-spacing: inherit;
+  white-space: pre-wrap;
+  overflow: hidden;
+  caret-color: var(--cinnabar);
+}
+
+.wb-edit::selection { background: var(--accent-border); }
+
+.wb-edit-title { height: 1.4em; }
+
+.wb-handles {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+/* 选中手柄（四角，纯视觉；resize 二期） */
+.wb-handle {
+  position: absolute;
+  width: calc(8px / var(--wb-k));
+  height: calc(8px / var(--wb-k));
+  border: calc(1.5px / var(--wb-k)) solid var(--accent-border);
+  border-radius: calc(2px / var(--wb-k));
+  background: var(--paper-2);
+  pointer-events: none;
+}
+
+.wb-handle.nw { left: 0; top: 0; transform: translate(-50%, -50%); }
+.wb-handle.ne { right: 0; top: 0; transform: translate(50%, -50%); }
+.wb-handle.sw { left: 0; bottom: 0; transform: translate(-50%, 50%); }
+.wb-handle.se { right: 0; bottom: 0; transform: translate(50%, 50%); }
+
+/* —— 箭头层 —— */
+
+.wb-arrows {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.wb-arrow {
+  fill: none;
+  stroke: var(--ink-3);
+  stroke-width: 1.25;
+  stroke-linecap: round;
+}
+
+.wb-arrow.is-selected { stroke: var(--cinnabar-2); stroke-width: 1.6; }
+.wb-arrow.is-dashed { stroke-dasharray: 5 4; }
+
+.wb-arrow-label {
+  fill: var(--ink-3);
+  font-size: 11px;
+  letter-spacing: 0.01em;
+  paint-order: stroke;
+  stroke: var(--paper);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+
+.wb-arrowhead-path { fill: var(--ink-3); }
+.wb-arrowhead-path.is-selected { fill: var(--cinnabar-2); }
+
+/* —— 底部工具条 —— */
+
+.wb-toolbar {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 5px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 92%, transparent);
+  border-radius: 12px;
+  background: var(--wb-glass);
+  box-shadow: var(--wb-shadow);
+  backdrop-filter: blur(16px) saturate(1.15);
+  -webkit-backdrop-filter: blur(16px) saturate(1.15);
+  transform: translateX(-50%);
+}
+
+.wb-tool {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.wb-tool:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
+
+.wb-tool.on {
+  background: var(--accent-weak);
+  color: var(--cinnabar);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.wb-tool-sep {
+  width: 1px;
+  height: 20px;
+  margin: 0 4px;
+  background: color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+}
+
+.wb-ask-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  margin-left: 2px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 95%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--paper-3) 92%, transparent);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.wb-ask-btn:hover { background: var(--paper-3); border-color: var(--ink-3); }
+.wb-ask-btn.on { border-color: var(--accent-border); color: var(--cinnabar); background: var(--accent-weak); }
+.wb-ask-btn svg { color: var(--cinnabar); }
+
+/* 工具条里的「更多」菜单 */
+.wb-more-wrap { position: relative; }
+
+.wb-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  min-width: 168px;
+  padding: 5px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: 10px;
+  background: var(--paper-2);
+  box-shadow: var(--wb-shadow);
+  z-index: 7;
+}
+
+.wb-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.wb-menu-item:hover:not(:disabled) { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); }
+.wb-menu-item:disabled { opacity: 0.4; cursor: default; }
+.wb-menu-item.danger:hover:not(:disabled) { color: var(--crimson, var(--cinnabar)); }
+
+.wb-menu-kbd {
+  margin-left: auto;
+  color: var(--ink-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-menu-sep { height: 1px; margin: 4px 6px; background: var(--ink-line); }
+
+/* —— 选中属性条（色板 / 复制 / 删除）—— */
+
+.wb-selbar {
+  position: absolute;
+  left: 50%;
+  bottom: 62px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 92%, transparent);
+  border-radius: 10px;
+  background: var(--wb-glass);
+  box-shadow: var(--wb-shadow);
+  backdrop-filter: blur(16px) saturate(1.15);
+  -webkit-backdrop-filter: blur(16px) saturate(1.15);
+  transform: translateX(-50%);
+}
+
+.wb-sel-count {
+  padding: 0 4px 0 2px;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-swatches { display: flex; align-items: center; gap: 5px; }
+
+.wb-swatch {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--ink) 20%, transparent);
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.wb-swatch:hover { transform: scale(1.12); }
+.wb-swatch.on { box-shadow: 0 0 0 2px var(--paper-2), 0 0 0 3px var(--accent-border); }
+
+.wb-swatch.tone-neutral { background: var(--wb-swatch-neutral); }
+.wb-swatch.tone-blue { background: var(--wb-swatch-blue); }
+.wb-swatch.tone-green { background: var(--wb-swatch-green); }
+.wb-swatch.tone-orange { background: var(--wb-swatch-orange); }
+.wb-swatch.tone-red { background: var(--wb-swatch-red); }
+.wb-swatch.tone-violet { background: var(--wb-swatch-violet); }
+
+/* —— 缩放 —— */
+
+.wb-zoom-wrap {
+  position: absolute;
+  right: 12px;
+  bottom: 16px;
+  z-index: 6;
+}
+
+.wb-zoom {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 92%, transparent);
+  border-radius: 8px;
+  background: var(--wb-glass);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+.wb-zoom:hover { color: var(--ink); border-color: var(--ink-3); }
+
+.wb-zoom-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  min-width: 140px;
+  padding: 5px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: 10px;
+  background: var(--paper-2);
+  box-shadow: var(--wb-shadow);
+}
+
+.wb-zoom-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.wb-zoom-item:hover { background: color-mix(in srgb, var(--ink) 7%, transparent); color: var(--ink); }
+.wb-zoom-item.on { color: var(--cinnabar); }
+
+/* —— Ask Agent 输入条 —— */
+
+.wb-ask {
+  position: absolute;
+  left: 50%;
+  bottom: 62px;
+  z-index: 6;
+  width: min(600px, calc(100% - 28px));
+  padding: 9px 10px 8px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: 12px;
+  background: var(--paper-2);
+  box-shadow: var(--wb-shadow);
+  transform: translateX(-50%);
+}
+
+.wb-ask-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+
+.wb-ask-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  background: var(--accent-weak);
+  color: var(--cinnabar);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wb-ask-spacer { flex: 1; }
+
+.wb-ask-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.wb-ask-busy .wb-pulse {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--cinnabar);
+  animation: wb-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes wb-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+
+.wb-ask-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.wb-ask-input {
+  flex: 1;
+  min-height: 34px;
+  max-height: 132px;
+  padding: 7px 9px;
+  border: 1px solid var(--ink-line);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: none;
+  outline: none;
+}
+
+.wb-ask-input:focus { border-color: var(--accent-border); }
+.wb-ask-input::placeholder { color: var(--ink-3); }
+
+.wb-ask-send {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent-solid);
+  color: #fff;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.wb-ask-send:disabled { opacity: 0.4; cursor: default; }
+.wb-ask-send:hover:not(:disabled) { background: var(--accent-hover); }
+
+.wb-ask-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  color: var(--ink-3);
+  font-size: 10.5px;
+}
+
+.wb-ask-foot kbd {
+  padding: 1px 4px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 10px;
+}
+
+.wb-ask-note {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border: 1px solid color-mix(in srgb, var(--crimson, var(--cinnabar-2)) 40%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--crimson, var(--cinnabar-2)) 10%, transparent);
+  color: var(--cinnabar);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+/* 箭头工具的操作提示（贴顶居中，轻到不抢戏） */
+.wb-hint {
+  position: absolute;
+  left: 50%;
+  top: 12px;
+  z-index: 4;
+  padding: 4px 10px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+  border-radius: 999px;
+  background: var(--wb-glass);
+  color: var(--ink-3);
+  font-size: 11.5px;
+  transform: translateX(-50%);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wb-el { transition: none; }
+  .wb-ask-busy .wb-pulse { animation: none; }
+}
+
+/* —— 加载/错误状态（artifact 打开时异步读 whiteboard.json）—— */
+.wb-status {
+  position: absolute;
+  left: 50%;
+  top: 56px;
+  z-index: 8;
+  max-width: min(560px, 80%);
+  padding: 6px 12px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: 999px;
+  background: var(--wb-glass);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  box-shadow: var(--wb-shadow);
+  transform: translateX(-50%);
+  backdrop-filter: blur(12px);
+}
+.wb-status.is-error { color: var(--crimson, var(--cinnabar)); border-color: color-mix(in srgb, var(--crimson, var(--cinnabar)) 40%, transparent); }

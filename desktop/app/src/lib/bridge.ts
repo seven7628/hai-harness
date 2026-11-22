@@ -136,6 +136,9 @@ export type DesktopApi = {
   artifactGet: (req: { id: string; version?: number }) => Promise<ArtifactGetReply>
   /** 产物预览首跳（§10）：签名 URL 交给内嵌视图（WebContentsView），不是 iframe。 */
   artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }) => Promise<ArtifactPreviewReply>
+  /** 结构化白板：读/写 whiteboard.json（D3-B）。 */
+  artifactWhiteboardGet: (req: { workspace: string; id: string; version?: number }) => Promise<import('../transport/types').ArtifactWhiteboardGetReply>
+  artifactWhiteboardSave: (req: { workspace: string; id: string; baseVersion?: number; scene: Record<string, unknown> }) => Promise<import('../transport/types').ArtifactWhiteboardSaveReply>
   /**
    * 在产物预览视图里求值 / 截图（Design Mode，§17.9）。主进程持视图，渲染层只有 srcPath
    * （`artifact:<id>[@vN]`）这一把钥匙 —— 没有任何 WebContents 句柄过桥。

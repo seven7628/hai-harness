@@ -2735,6 +2735,21 @@ class MockTransport implements Transport {
   async artifactPreview(req: { workspace: string; id: string; version?: number; entry?: string }): Promise<ArtifactPreviewReply> {
     return mockArtifactPreview(req)
   }
+  // 白板（mock）：浏览器档返回一份最小场景，保存只推进版本号；桌面档由 bridge 负责。
+  async artifactWhiteboardGet(req: { workspace: string; id: string; version?: number }) {
+    return {
+      ok: true, id: req.id, version: req.version && req.version > 0 ? req.version : 1,
+      versionId: 'mock-whiteboard', entry: 'artifacts/mock/whiteboard.json',
+      scene: {
+        schema: 1, title: 'Mock 白板', subtitle: '浏览器档',
+        elements: [{ id: 'n1', type: 'card', x: 40, y: 60, w: 220, h: 120, title: '卡片', body: 'mock' }],
+        arrows: [],
+      },
+    }
+  }
+  async artifactWhiteboardSave(req: { workspace: string; id: string; baseVersion?: number; scene: Record<string, unknown> }) {
+    return { ok: true, version: (req.baseVersion ?? 0) + 1, versionId: 'mock-whiteboard-next', entry: 'artifacts/mock/whiteboard.json' }
+  }
   // 导出（mock）：浏览器档不真写盘，返回一条可断言的路径（前端据此弹"已导出"toast）。
   // 错误码路径用一个显式的假 id 触发，便于 e2e 验"失败不静默"。
   async artifactExport(req: { workspace: string; id: string; version?: number; format: string }): Promise<ArtifactExportReply> {

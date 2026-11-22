@@ -87,6 +87,7 @@ import { startUISnapshot } from '../lib/uiSnapshot'
 import { startPluginLoader, surfaceBaseUrl } from '../surfaces/plugin/loader'
 import { emitUI } from '../lib/uiBus'
 import { bridge } from '../lib/bridge'
+import { requestWhiteboardOpen, notifyWhiteboardPublished } from '../lib/whiteboardBridge'
 import type { ArtifactDesignInfo, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactLintReply, ArtifactSelectionInfo } from '../transport/types'
 export { isPendingWebTab, samePreviewTarget, webTabKey }
 
@@ -6125,6 +6126,8 @@ export function dispatchEvent(raw: AnyEvent): void {
           String(raw.session_id ?? ''),
           String(raw.artifact_id ?? ''),
         )
+        // 白板：Agent 用 write_file + artifact_publish 改完后，页面要重载场景（按版本推进）。
+        notifyWhiteboardPublished(String(raw.artifact_id ?? ''), Number(raw.version ?? 0) || 0)
         // 发布 = 页面要重载成新版本（SPA 之外的产物预览会整页刷新）：选区此时可能已经
         // 不存在了。只有**当前会话**的发布才重定位 —— 别的会话的发布与眼前这份文档无关。
         const pubSid = String(raw.session_id ?? '')
@@ -14050,6 +14053,27 @@ export const useAppStore = create<AppState>((set, get) => ({
           ...(designSid ? { lastPreviewSrcPath: { ...s.lastPreviewSrcPath, [designSid]: srcPath } } : {}),
         }
       })
+      // 结构化白板（D3-B）：不建 WebContentsView，交给白板页面（DOM 编辑器）。
+      // 判据用 bridge 的能力对象里的 type —— 白板入口是 whiteboard.json，不是 HTML 页面。
+      if (r.design?.type === 'whiteboard') {
+        const req = {
+          workspace: ws,
+          artifactId: id,
+          version: shownVersion,
+          ...(opts?.title ?? st.artifactViewMeta[srcPath]?.title ? { title: opts?.title ?? st.artifactViewMeta[srcPath]?.title } : {}),
+          entry: r.design.entry || wantedEntry,
+          srcPath,
+        }
+        let opened = requestWhiteboardOpen(req)
+        if (!opened) {
+          // 白板 store 是懒加载的（只在右栏/白板入口 import）：从产物卡片直接打开时
+          // 它可能还没注册 handler。这里补一次动态 import，再重试，避免"白板页面尚未加载"。
+          await import('./useWhiteboardStore')
+          opened = requestWhiteboardOpen(req)
+        }
+        if (!opened) return fail(i18nT('artifacts.page.previewFail').replace('{err}', '白板页面尚未加载'))
+        return { ok: true }
+      }
       const res = await d.embedOpenTarget(r.url, { sid: st.activeSessionId ?? '', activate: true, srcPath })
       if (!res?.ok) return fail(i18nT('artifacts.page.previewFail').replace('{err}', res?.error ?? ''))
       return { ok: true }

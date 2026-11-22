@@ -132,6 +132,9 @@ export default function ArtifactsPage() {
         if (it.entryMissing) continue
         // react 产物 Phase 1 不预览也不截图（§6.8）：类型占位就是它的封面。
         if (it.type === 'react') continue
+        // 白板入口是 whiteboard.json，不是 HTML 页面：离屏窗口截出来只会是空白 JSON。
+        // 它的封面应由场景缩略图生成（Slice 2），现在先保留类型占位，别截一张白图。
+        if (it.type === 'whiteboard') continue
         const wantVersion = it.latest > 0 ? it.latest : 0
         // 已有**当前版本**的封面且缓存命中：连一次 IPC 都不发（滚动一次网格会命中几十次）。
         const current = it.coverHash !== '' && it.coverVersion >= it.latest
