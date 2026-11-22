@@ -221,10 +221,13 @@ export interface BoardState {
   /** 空态入口：在当前视口中心建一张卡片（内容编辑留给 Phase 3）。 */
   addCard: (at: { x: number; y: number }) => string
   /**
-   * 把一个产物按**固定版本**放上板（空态/工具条的「从产物添加」）。
+   * 把一个产物放上板（空态/工具条的「从产物添加」/ 拖入）。
    *
-   * 只接受 version > 0：菜单里的「并排添加」是"把这一版也放上板对照"，加一个 0
-   * 会得到两张都跟着最新跑的卡，对照就没意义了。要 follow latest 就加完再切换。
+   * version 的两种语义（P0-4）：
+   *   · `> 0` = 固定到这一版（默认形状，并排对照也走它）；
+   *   · `=== 0` = 跟随最新（P1-5 的「跟随最新」选项）。picker 里显式选了才写 0 ——
+   *     默认仍然是固定 latest，不然"加两张卡对照"会得到两张永远同步的卡。
+   * 负版本 / 缺字段一律拒绝（返回空串），调用方按"没加上"处理。
    */
   addArtifactNode: (ref: { artifactId: string; version: number; entry: string }, at: { x: number; y: number }) => string
   /** 删除节点并连带删除相关连线；返回实际删除的节点数。 */
@@ -1244,15 +1247,17 @@ export const useBoardStore = create<BoardState>((set, get) => {
 
     addArtifactNode: (ref, at) => {
       const s = get()
-      // 只收具体版本：0 虽然合法（follow latest），但"加一张跟着最新跑的对照卡"没有意义，
-      // 两张卡会永远显示同一版。要 follow latest 就加完再用版本菜单切换。
-      if (!s.ready || !ref.artifactId || !ref.entry || ref.version <= 0) return ''
+      // version 0 是合法的「跟随最新」（P0-4），负版本才是坏数据。默认入口仍然写具体
+      // 版本：picker 不选就固定 latest，两个并排节点才有对照意义。
+      const version = Math.floor(Number(ref.version))
+      if (!s.ready || !ref.artifactId || !ref.entry) return ''
+      if (!Number.isFinite(version) || version < 0) return ''
       const id = `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
       const node: ArtifactNode = {
         id,
         kind: 'artifact',
         frame: { x: Math.round(at.x - 240), y: Math.round(at.y - 160), w: 480, h: 320 },
-        artifact: { artifactId: ref.artifactId, version: Math.floor(ref.version), entry: ref.entry, display: 'snapshot' },
+        artifact: { artifactId: ref.artifactId, version, entry: ref.entry, display: 'snapshot' },
       }
       commitBoard({ ...s.board, nodes: [...s.board.nodes, node] }, { selection: [id] })
       // 新节点没有健康条目 = unknown（不显示角标）。立刻对一次账，让"刚加进来就已被

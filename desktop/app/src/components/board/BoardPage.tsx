@@ -22,6 +22,7 @@ import BoardCanvas from './BoardCanvas'
 import BoardAsk from './BoardAsk'
 import BoardExport from './BoardExport'
 import BoardHistory from './BoardHistory'
+import BoardPicker from './BoardPicker'
 import { ChevronDownIcon, CloseIcon, FitIcon, GridIcon, LockIcon, PlusIcon, RedoIcon, SparkleIcon, UndoIcon } from '../whiteboard/icons'
 import '../toolbar.css'
 import '../whiteboard/whiteboard.css'
@@ -571,7 +572,6 @@ export default function BoardPage() {
   const note = useBoardStore((s) => s.note)
   const ready = useBoardStore((s) => s.ready)
   const askOpen = useBoardStore((s) => s.askOpen)
-  const artifacts = useAppStore((s) => s.artifacts.items)
   // 顶部「刷新全部过期」：只数**当前板上**需要处理的节点（版本回收/入口失效/快照过期）。
   // 计数从健康表读，不在这里发请求 —— 刷新是用户动作，不是渲染副作用。
   const staleCount = useBoardStore((s) => countNodesNeedingRefresh(s.board.nodes, s.artifactNodeHealth))
@@ -593,18 +593,6 @@ export default function BoardPage() {
       : { x: 320, y: 260 }
     st.addCard(at)
   }
-
-  const addArtifact = (id: string): void => {
-    const st = useBoardStore.getState()
-    const item = artifacts.find((a) => a.id === id)
-    if (!item || item.latest <= 0) return
-    const at = st.size.w > 40
-      ? screenToWorld(st.viewport, { x: st.size.w / 2, y: st.size.h / 2 })
-      : { x: 320, y: 260 }
-    st.addArtifactNode({ artifactId: item.id, version: item.latest, entry: item.entry }, at)
-    setPickerOpen(false)
-  }
-  const addableArtifacts = artifacts.filter((a) => a.type !== 'board' && a.type !== 'whiteboard' && !a.entryMissing)
 
   return (
     <div className="wb-page board-page" data-board="1">
@@ -724,26 +712,7 @@ export default function BoardPage() {
       <div className="wb-stage">
         <BoardCanvas />
         <SelectionBar />
-        {pickerOpen && (
-          <div className="board-picker" data-board-picker="1" role="dialog" aria-label={t('bd.addArtifact')}>
-            <div className="board-picker-head">
-              <span>{t('bd.addArtifact')}</span>
-              <button type="button" className="board-picker-close" onClick={() => setPickerOpen(false)} aria-label={t('bd.close')}>✕</button>
-            </div>
-            {addableArtifacts.length ? (
-              <div className="board-picker-list">
-                {addableArtifacts.map((a) => (
-                  <button key={a.id} type="button" className="board-picker-item" onClick={() => addArtifact(a.id)}>
-                    <span className="board-picker-title">{a.title || a.entry}</span>
-                    <span className="board-picker-meta">{a.type} · v{a.latest}</span>
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <div className="board-picker-empty">{t('bd.picker.empty')}</div>
-            )}
-          </div>
-        )}
+        {pickerOpen && <BoardPicker onClose={() => setPickerOpen(false)} />}
         <BoardAsk />
         {loading && <div className="wb-status" role="status">{t('bd.loading')}</div>}
         {conflict ? (

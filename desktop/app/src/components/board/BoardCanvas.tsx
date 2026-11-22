@@ -14,6 +14,7 @@
 //     双击改标签、Delete 删除。线的渲染在 BoardEdges，本文件只管手势与「选中谁」。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLang, useT } from '../../i18n'
+import { useAppStore } from '../../store/useAppStore'
 import { syncBoardSize, useBoardStore } from '../../store/useBoardStore'
 import {
   boardToWhiteboard,
@@ -23,6 +24,7 @@ import {
   type BoardNode,
 } from '../../lib/board'
 import type { BoardOp } from '../../lib/boardOps'
+import { BOARD_ARTIFACT_MIME, boardDropPoint, parseBoardDrag } from '../../lib/boardDrag'
 import { arrowEndpoints, boardHeadBounds, rectEdgePoint, screenToWorld } from '../../lib/whiteboard'
 import WhiteboardElementView, { type EditField } from '../whiteboard/WhiteboardElementView'
 import ArtifactNodeView from './ArtifactNodeView'
@@ -315,6 +317,8 @@ export default function BoardCanvas() {
   const [edgeSel, setEdgeSel] = useState<string | null>(null)
   const [edgeEdit, setEdgeEdit] = useState<{ id: string; value: string } | null>(null)
   const [edgeNote, setEdgeNote] = useState('')
+  /** 正在把产物拖到画布上（P1-5）：只做视觉提示，不写文档。 */
+  const [dropActive, setDropActive] = useState(false)
 
   /** 边选中：与节点选中**互斥**（选边就清节点；选节点时由 onNodePointerDown 反向清）。 */
   const selectEdge = useCallback((id: string | null): void => {
@@ -952,12 +956,56 @@ export default function BoardCanvas() {
     st.addCard(at)
   }
 
+  /**
+   * 产物拖入（P1-5）。
+   *
+   * 三个判据都只在**拖动期间**可见，所以必须分开处理：
+   *   · dragover：只有载荷带我们的 MIME 才 preventDefault（否则浏览器会把 drop 判成
+   *     不允许，画布也收不到 drop）；types 里能读到 MIME，但 getData 在 dragover 阶段
+   *     是空的 —— 这是规范行为，不是 bug。
+   *   · dragleave：指针移到子元素上也会触发，只有 relatedTarget 不在画布内才算真的离开。
+   *   · drop：先 parse 载荷（坏载荷安全忽略），再用**同一套** client → 世界坐标换算落点；
+   *     越界（落在画布外）返回 null，什么都不做。
+   */
+  const onCanvasDragOver = (e: React.DragEvent<HTMLDivElement>): void => {
+    if (!Array.from(e.dataTransfer.types).includes(BOARD_ARTIFACT_MIME)) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+    if (!dropActive) setDropActive(true)
+  }
+
+  const onCanvasDragLeave = (e: React.DragEvent<HTMLDivElement>): void => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+    setDropActive(false)
+  }
+
+  const onCanvasDrop = (e: React.DragEvent<HTMLDivElement>): void => {
+    setDropActive(false)
+    const raw = e.dataTransfer.getData(BOARD_ARTIFACT_MIME)
+    // 不是产物拖拽（文件/文本/链接）：不拦，交给浏览器默认行为。
+    if (!raw) return
+    e.preventDefault()
+    const payload = parseBoardDrag(raw)
+    const at = boardDropPoint(
+      useBoardStore.getState().viewport,
+      rootRef.current?.getBoundingClientRect() ?? null,
+      { x: e.clientX, y: e.clientY },
+    )
+    if (!payload || !at) return
+    const id = useBoardStore.getState().addArtifactNode(
+      { artifactId: payload.artifactId, version: payload.version, entry: payload.entry },
+      at,
+    )
+    if (!id) useAppStore.getState().showToast(t('bd.picker.addFail'), 'error')
+  }
+
   return (
     <div
       ref={rootRef}
-      className={`wb-canvas board-canvas ${cursorCls}`}
+      className={`wb-canvas board-canvas ${cursorCls}${dropActive ? ' is-drop-target' : ''}`}
       style={gridStyle}
       data-board-canvas="1"
+      {...(dropActive ? { 'data-board-drop-active': '1' } : {})}
       role="application"
       aria-label={t('bd.canvas')}
       tabIndex={0}
@@ -966,6 +1014,9 @@ export default function BoardCanvas() {
       onPointerUp={endPointer}
       onPointerCancel={(e) => endPointer(e, true)}
       onContextMenu={(e) => e.preventDefault()}
+      onDragOver={onCanvasDragOver}
+      onDragLeave={onCanvasDragLeave}
+      onDrop={onCanvasDrop}
     >
       <div className="wb-world board-world" style={worldStyle}>
         <div className="wb-head" style={{ width: head.w }}>
@@ -1100,6 +1151,13 @@ export default function BoardCanvas() {
       {edgeNote && (
         <div className="board-edge-note" data-board-edge-note="1" role="status">
           {edgeNote}
+        </div>
+      )}
+
+      {/* 拖入提示（P1-5）：只说明"松手会放在指针处"，落点本身由指针决定，不画假目标框。 */}
+      {dropActive && (
+        <div className="board-drop-hint" data-board-drop-hint="1" role="status">
+          {t('bd.drop.hint')}
         </div>
       )}
 

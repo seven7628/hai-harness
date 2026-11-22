@@ -815,24 +815,139 @@
   cursor: pointer;
 }
 .board-picker-close:hover { background: var(--paper-3); color: var(--ink); }
+/* 搜索框（P1-5）：常驻在选择器顶部。它不抢全局快捷键 —— 打开选择器时自动聚焦。 */
+.board-picker-search-wrap { padding: 7px 9px 3px; }
+.board-picker-search {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 80%, transparent);
+  border-radius: 8px;
+  background: var(--paper-3);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.board-picker-search::placeholder { color: var(--ink-3); }
+.board-picker-search:focus-visible { border-color: var(--accent-border); outline: none; }
 .board-picker-list { overflow: auto; padding: 4px; }
+/* 一行 = 主按钮（标题 + 元信息）+ 版本按钮；整行可拖拽（draggable 在行上）。 */
 .board-picker-item {
   display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 2px 4px 2px 2px;
+  border-radius: 8px;
+  color: var(--ink);
+}
+.board-picker-item:hover { background: var(--paper-3); }
+.board-picker-item[draggable='true'] { cursor: grab; }
+.board-picker-item[draggable='true']:active { cursor: grabbing; }
+.board-picker-main {
+  display: flex;
+  flex: 1;
   flex-direction: column;
   gap: 2px;
-  width: 100%;
-  padding: 8px 9px;
+  min-width: 0;
+  padding: 6px 7px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 7px;
   background: transparent;
   color: var(--ink);
   text-align: left;
   cursor: pointer;
 }
-.board-picker-item:hover { background: var(--paper-3); }
+.board-picker-main:disabled { opacity: 0.5; cursor: default; }
+.board-picker-main:focus-visible { outline: 1px solid var(--accent-border); outline-offset: -1px; }
+/* 版本按钮 + 菜单：与选区条的版本菜单同一套视觉（淡描边、7px 圆角、11px 字）。 */
+.board-picker-ver { position: relative; flex: 0 0 auto; }
+.board-picker-ver-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-3);
+  font: 10px/1.4 var(--font-mono);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.board-picker-ver-btn:hover,
+.board-picker-ver-btn.on { border-color: var(--accent-border); background: var(--paper-2); color: var(--accent); }
+.board-picker-ver-btn:focus-visible { outline: 1px solid var(--accent-border); outline-offset: 1px; }
+.board-picker-ver-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 128px;
+  max-height: 220px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+  border-radius: 9px;
+  background: var(--paper-2);
+  box-shadow: 0 12px 28px color-mix(in srgb, #000 26%, transparent);
+}
+.board-picker-ver-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+.board-picker-ver-item:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); }
+.board-picker-ver-item.on { color: var(--accent); }
+.board-picker-ver-item:focus-visible { outline: 1px solid var(--accent-border); outline-offset: -1px; }
+.board-picker-ver-tag {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-size: 9px;
+  line-height: 15px;
+}
+.board-picker-ver-sep { height: 1px; margin: 3px 4px; background: color-mix(in srgb, var(--ink-line) 80%, transparent); }
+.board-picker-ver-note { padding: 6px 7px; color: var(--ink-3); font-size: 10px; }
+.board-picker-ver-note.is-error { color: var(--danger, #d9534f); }
 .board-picker-title { overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-.board-picker-meta { color: var(--ink-3); font: 10px/1.4 var(--font-mono); }
+.board-picker-meta { overflow: hidden; color: var(--ink-3); font: 10px/1.4 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
 .board-picker-empty { padding: 18px 12px; color: var(--ink-3); font-size: 12px; text-align: center; }
+
+/* —— 产物拖入画布（P1-5）——
+   高亮用内阴影而不是改背景：画布背景是网格（background-image），覆盖色会把网格吃掉。
+   inset 阴影画在边框内侧，网格仍然可见；hint 贴顶部居中，不吃指针（drop 必须落到画布）。 */
+.board-canvas.is-drop-target {
+  box-shadow: inset 0 0 0 2px var(--accent-border), inset 0 0 40px color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.board-drop-hint {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  z-index: 12;
+  max-width: min(420px, calc(100% - 24px));
+  padding: 6px 12px;
+  transform: translateX(-50%);
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  background: var(--paper-2);
+  color: var(--accent);
+  font-size: 11.5px;
+  box-shadow: 0 8px 22px color-mix(in srgb, #000 18%, transparent);
+  pointer-events: none;
+}
 @media (prefers-reduced-motion: reduce) {
   .board-picker { animation: none; }
 }

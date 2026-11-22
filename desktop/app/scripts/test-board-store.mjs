@@ -546,6 +546,34 @@ test('健康：入口失效时 focusNode 明确提示、不开空白页；带 en
   assert.equal(openCalls[0].opts.entry, 'artifacts/x/boards/other.html', '打开的是那一版 manifest 的入口')
 })
 
+test('添加节点：固定版本 / 跟随最新 / 非法版本（P1-5 的版本选择）', async () => {
+  reset()
+  await openA()
+  const at = { x: 400, y: 300 }
+
+  const pinned = st().addArtifactNode({ artifactId: 'art_x', version: 3, entry: 'index.html' }, at)
+  assert.ok(pinned, '固定版本应加成功')
+  const n1 = st().board.nodes.find((n) => n.id === pinned)
+  assert.equal(n1.artifact.version, 3, '固定版本原样写进文档')
+  assert.deepEqual(n1.frame, { x: 160, y: 140, w: 480, h: 320 }, '落点按中心 480×320 换算（不是固定中心）')
+
+  const follow = st().addArtifactNode({ artifactId: 'art_x', version: 0, entry: 'index.html' }, at)
+  assert.ok(follow, '跟随最新（version=0）也是合法添加')
+  const n2 = st().board.nodes.find((n) => n.id === follow)
+  assert.equal(n2.artifact.version, 0, '0 = follow latest，不被悄悄改成具体版本')
+  assert.equal(st().board.nodes.length, 4, '两次添加都进了文档（seed 2 + 新 2）')
+
+  const before = st().board.nodes.length
+  assert.equal(st().addArtifactNode({ artifactId: 'art_x', version: -1, entry: 'index.html' }, at), '',
+    '负版本是坏数据，拒绝')
+  assert.equal(st().addArtifactNode({ artifactId: '', version: 1, entry: 'index.html' }, at), '',
+    '缺 artifactId 拒绝')
+  assert.equal(st().addArtifactNode({ artifactId: 'art_x', version: 1, entry: '' }, at), '',
+    '缺 entry 拒绝')
+  assert.equal(st().board.nodes.length, before, '被拒绝的添加不写文档')
+  assert.equal(st().dirty, true, '加节点 = 文档变了（走正常保存）')
+})
+
 let failed = 0
 for (const { name, fn } of cases) {
   try {
