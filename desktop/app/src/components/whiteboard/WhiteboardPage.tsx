@@ -20,6 +20,7 @@ import {
   ShareIcon,
   UndoIcon,
 } from './icons'
+import '../toolbar.css'
 import './whiteboard.css'
 
 function ZoomControl() {

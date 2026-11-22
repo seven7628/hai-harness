@@ -464,55 +464,17 @@
 /* —— 选区动作条（Phase 3 §5.6 最小切片）——
  *
  * 只做"选中时出现、给出真动作"：位置贴画布底部居中（与白板同一条基线），
- * 不压住板头；Ask 打开时整体上移，避免和输入条叠在一起。 */
+ * 不压住板头；Ask 打开时整体上移，避免和输入条叠在一起。
+ *
+ * 皮肤（面/边线/圆角/内边距/间距/按钮/分隔线/阴影/居中）**全部来自
+ * components/toolbar.css 的 `.hai-toolbar`** —— 这一条是所有悬浮工具条的基准，
+ * 这里只留定位与"贴底多少"的差异，别再往这里加视觉声明。 */
 
 .board-selbar {
-  position: absolute;
   bottom: 64px;
   top: auto;
-  left: 50%;
   z-index: 6;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  row-gap: 4px;
-  /* 对齐/分布/层级多了 10 个图标按钮：允许换行，别把标签挤成省略号。 */
-  max-width: min(96%, 780px);
-  padding: 4px 6px 4px 10px;
-  transform: translateX(-50%);
-  border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
-  border-radius: 10px;
-  background: var(--paper-2);
-  box-shadow: 0 8px 22px color-mix(in srgb, #000 18%, transparent);
 }
-
-.board-selbar-label {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--ink-2);
-  font-size: 11px;
-  font-weight: 560;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.board-selbar-btn {
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 9px;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: var(--paper-3);
-  color: var(--ink);
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.board-selbar-btn:hover { border-color: var(--accent-border); }
-.board-selbar-btn.on { border-color: var(--accent-border); background: color-mix(in srgb, var(--accent) 10%, var(--paper-3)); }
 
 /* —— 版本菜单（多版本同屏的入口）——
    贴选区条上沿弹出；每行两个动作：主体切换当前节点版本，右侧「＋」并排添加一个新节点。
@@ -945,28 +907,4 @@
   pointer-events: none;
 }
 
-/* 选区条里的成组图标按钮（对齐 / 分布 / 层级）。 */
-.board-selbar-group {
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: 1px;
-  padding: 1px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--ink) 5%, transparent);
-}
-
-.board-selbar-icon {
-  justify-content: center;
-  width: 26px;
-  height: 24px;
-  padding: 0;
-  background: transparent;
-}
-
-.board-selbar-icon svg { display: block; }
-.board-selbar-icon:hover:not(:disabled) {
-  border-color: var(--accent-border);
-  background: var(--paper-3);
-}
-.board-selbar-icon:disabled { opacity: 0.36; cursor: default; }
+/* 成组图标按钮（对齐 / 分布 / 层级）的皮肤也共享（`.hai-toolbar-group` / `.hai-toolbar-icon`）。 */

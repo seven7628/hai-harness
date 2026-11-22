@@ -23,6 +23,7 @@ import BoardAsk from './BoardAsk'
 import BoardExport from './BoardExport'
 import BoardHistory from './BoardHistory'
 import { ChevronDownIcon, CloseIcon, FitIcon, GridIcon, LockIcon, PlusIcon, RedoIcon, SparkleIcon, UndoIcon } from '../whiteboard/icons'
+import '../toolbar.css'
 import '../whiteboard/whiteboard.css'
 import './board.css'
 
@@ -385,13 +386,13 @@ function SelectionBar() {
   }
 
   return (
-    <div className={`board-selbar${askOpen ? ' is-ask-open' : ''}`} data-board-selection={kind} role="toolbar" aria-label={t('bd.sel')}>
-      <span className="board-selbar-label" data-board-selection-label={kind}>{label}</span>
+    <div className={`board-selbar hai-toolbar${askOpen ? ' is-ask-open' : ''}`} data-board-selection={kind} role="toolbar" aria-label={t('bd.sel')}>
+      <span className="hai-toolbar-label" data-board-selection-label={kind}>{label}</span>
       {single ? (
         <>
           <button
             type="button"
-            className="board-selbar-btn"
+            className="hai-toolbar-btn"
             data-board-open-node="1"
             onClick={() => useBoardStore.getState().focusNode(single.id)}
           >
@@ -400,7 +401,7 @@ function SelectionBar() {
           {canDesign ? (
             <button
               type="button"
-              className="board-selbar-btn"
+              className="hai-toolbar-btn"
               data-board-design-node="1"
               onClick={() => useBoardStore.getState().focusNode(single.id, { design: true })}
             >
@@ -410,7 +411,7 @@ function SelectionBar() {
           <div className="board-ver-wrap" ref={verRef}>
             <button
               type="button"
-              className={`board-selbar-btn${verOpen ? ' on' : ''}`}
+              className={`hai-toolbar-btn${verOpen ? ' on' : ''}`}
               data-board-versions="1"
               aria-haspopup="menu"
               aria-expanded={verOpen}
@@ -491,12 +492,12 @@ function SelectionBar() {
         </>
       ) : null}
       {picked.length >= 2 ? (
-        <div className="board-selbar-group" role="group" aria-label={GROUP_LABEL.align[lang]}>
+        <div className="hai-toolbar-group" role="group" aria-label={GROUP_LABEL.align[lang]}>
           {ALIGNS.map((kind) => (
             <button
               key={kind}
               type="button"
-              className="board-selbar-btn board-selbar-icon"
+              className="hai-toolbar-btn hai-toolbar-icon"
               data-board-align={kind}
               aria-label={ALIGN_LABEL[kind][lang]}
               title={ALIGN_LABEL[kind][lang]}
@@ -509,7 +510,7 @@ function SelectionBar() {
             <button
               key={axis}
               type="button"
-              className="board-selbar-btn board-selbar-icon"
+              className="hai-toolbar-btn hai-toolbar-icon"
               data-board-distribute={axis}
               aria-label={DISTRIBUTE_LABEL[axis][lang]}
               title={DISTRIBUTE_LABEL[axis][lang]}
@@ -522,12 +523,12 @@ function SelectionBar() {
           ))}
         </div>
       ) : null}
-      <div className="board-selbar-group" role="group" aria-label={GROUP_LABEL.layer[lang]}>
+      <div className="hai-toolbar-group" role="group" aria-label={GROUP_LABEL.layer[lang]}>
         {(['front', 'back'] as const).map((to) => (
           <button
             key={to}
             type="button"
-            className="board-selbar-btn board-selbar-icon"
+            className="hai-toolbar-btn hai-toolbar-icon"
             data-board-layer={to}
             aria-label={LAYER_LABEL[to][lang]}
             title={LAYER_LABEL[to][lang]}
@@ -539,7 +540,7 @@ function SelectionBar() {
       </div>
       <button
         type="button"
-        className="board-selbar-btn"
+        className="hai-toolbar-btn"
         data-board-delete="1"
         onClick={() => useBoardStore.getState().removeNodes(picked.map((n) => n!.id))}
       >
@@ -547,7 +548,7 @@ function SelectionBar() {
       </button>
       <button
         type="button"
-        className="board-selbar-btn"
+        className="hai-toolbar-btn"
         data-board-selection-ask="1"
         onClick={() => useBoardStore.getState().setAskOpen(true)}
       >

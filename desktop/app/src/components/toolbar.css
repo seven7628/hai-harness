@@ -1,0 +1,110 @@
+/* —— 悬浮工具条（唯一配方）——
+ *
+ * 基准 = Board 选区条 `.board-selbar`（用户圈出来的那一条，Phase 3 §5.6 最小切片）：
+ * 底部居中、黑曜石玻璃面、1px 边线、10px 圆角、`4px 6px 4px 10px` 内边距、6px 间距、
+ * 7px 圆角按钮、11px 标签、`0 8px 22px` 阴影。**不要再发明第二套**：所有悬浮工具条
+ * （Board 选区条 / 白板主工具条 / 白板选区条）都从这里拿皮肤，只允许内容不同。
+ *
+ * 设计模式页面内的工具条是个例外：它活在产物预览页的 Shadow DOM 里
+ * （artifacts/inspector.js，令牌是 --hx-*），拿不到这份样式表 —— 那边是**同一份配方的
+ * 镜像**（同样的内边距/间距/圆角/按钮尺寸/阴影配方）。改这里要同步改那边，反之亦然。
+ *
+ * 这里只放「容器 / 标签 / 按钮 / 分组 / 分隔线」的皮肤。各页只保留定位
+ * （bottom / z-index）与内容差异（色板、版本菜单、工具图标）。居中方式固定为
+ * `left: 50% + translateX(-50%)`，不允许各页自己写一套。
+ */
+
+.hai-toolbar {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  row-gap: 4px;
+  box-sizing: border-box;
+  /* 窄宽度允许换行，但绝不无限变宽（居中 + translateX(-50%) 一旦超宽会左右各溢出一半）。 */
+  max-width: min(96%, 780px);
+  padding: 4px 6px 4px 10px;
+  transform: translateX(-50%);
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+  border-radius: 10px;
+  background: var(--paper-2);
+  box-shadow: 0 8px 22px color-mix(in srgb, #000 18%, transparent);
+  color: var(--ink);
+  font-size: 11px;
+}
+
+/* 左侧说明文字（选中 N 个 / 产物 · v3 / 已选 2 个）。 */
+.hai-toolbar-label {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 文字按钮 / 图标按钮共用的底：7px 圆角、paper-3 面、11px 字。 */
+.hai-toolbar-btn {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: var(--paper-3);
+  color: var(--ink);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.hai-toolbar-btn:hover:not(:disabled) { border-color: var(--accent-border); }
+
+/* 开/选中态：同一套描边 + 强调色淡底（版本菜单打开、工具激活、Ask 展开都走这里）。 */
+.hai-toolbar-btn.on {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--accent) 10%, var(--paper-3));
+  color: var(--accent);
+}
+
+.hai-toolbar-btn:disabled { opacity: 0.36; cursor: default; }
+.hai-toolbar-btn:focus-visible { outline: 1px solid var(--accent-border); outline-offset: 1px; }
+
+/* 图标按钮：26×24 的方形命中区，背景透明（不吃纸面，悬停才亮）。 */
+.hai-toolbar-icon {
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  background: transparent;
+}
+
+.hai-toolbar-icon svg { display: block; }
+.hai-toolbar-icon:hover:not(:disabled) { background: var(--paper-3); }
+
+/* 成组图标（对齐 / 分布 / 层级）：外面一圈淡底，里面按钮只差 1px 缝。 */
+.hai-toolbar-group {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 1px;
+  padding: 1px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+
+/* 分组竖线：与按钮等高、上下各留一点呼吸，颜色比容器边线弱一档。 */
+.hai-toolbar-sep {
+  flex: 0 0 1px;
+  width: 1px;
+  height: 18px;
+  margin: 0 2px;
+  background: color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+}
+
