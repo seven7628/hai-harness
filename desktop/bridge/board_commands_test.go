@@ -22,11 +22,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/seven7628/hai-harness/artifacts"
+	"github.com/seven7628/hai-harness/tools"
+	"github.com/seven7628/hai-harness/tools/builtin"
 )
 
 // bdDocJSON 造一份最小合法 BoardDoc（只改标题，方便断言"读回的是哪一版"）。
@@ -906,5 +909,54 @@ func TestBoardApplyRejectsWrongTarget(t *testing.T) {
 	}
 	if latest := bdLatest(t, m, ws3, bad.ID); latest != 1 {
 		t.Fatalf("坏文档不许产生新版本：latest = %d", latest)
+	}
+}
+
+// ————————————————————————— P0-3：提案工具在 bridge 的工具面里 —————————————————————————
+//
+// Ask 的提案流只走 bridge 装配出来的 Agent 工具面：`board_propose` 没注册上时，
+// 模型会退回 board_apply（真写盘）或什么都不做，而 tools/builtin 的测试照样全绿 ——
+// 这里在**bridge 的装配点**再钉一次（同一条 NewArtifactTools 调用，与 main.go 一致）。
+//
+// 同时钉住两条边界：
+//  1. 提案是只读的（ReadOnly/PlanSafe）：它不写盘、不发版本，藏起来只会让 plan 模式
+//     看不到布局提案；
+//  2. 参数表与 board_apply 完全一致：提案能过、应用被拒是模型最难自查的一类失败。
+func TestBoardProposeRegisteredInBridgeToolset(t *testing.T) {
+	root := t.TempDir()
+	st, err := artifacts.Open(filepath.Join(root, ".artifacts"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	byName := map[string]tools.Tool{}
+	for _, tl := range builtin.NewArtifactTools(builtin.ArtifactDeps{
+		Root:    root,
+		WSKey:   root,
+		Store:   st,
+		Session: func() string { return "s-1" },
+	}) {
+		byName[tl.Name()] = tl
+	}
+	prop := byName["board_propose"]
+	if prop == nil {
+		t.Fatal("board_propose 没进 bridge 的工具面（Ask 的提案流会退回直接写盘）")
+	}
+	if apply := byName["board_apply"]; apply == nil {
+		t.Fatal("board_apply 不许被提案工具顶掉（显式直接应用还要用它）")
+	} else if !reflect.DeepEqual(apply.Parameters(), prop.Parameters()) {
+		t.Fatal("board_propose 与 board_apply 的参数表必须同源（同一组 op）")
+	}
+	ro, ok := prop.(interface{ ReadOnly() bool })
+	if !ok || !ro.ReadOnly() {
+		t.Fatal("board_propose 不写盘，必须声明 ReadOnly（plan 可见性靠它）")
+	}
+	ps, ok := prop.(interface{ PlanSafe() bool })
+	if !ok || !ps.PlanSafe() {
+		t.Fatal("board_propose 必须在 plan 模式可见（PlanSafe=true）")
+	}
+	if prop.CanParallel() {
+		t.Fatal("同一个 Board 的提案必须串行")
 	}
 }

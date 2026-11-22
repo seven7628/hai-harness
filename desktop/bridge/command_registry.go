@@ -338,6 +338,12 @@ const (
 	// 多人（用户 + Agent）同时改的文档，整份写回必然互相覆盖；op 是相对编辑，冲突面只有
 	// 被点名的那个节点/连线。Agent 侧的对应工具是 board_apply（tools/builtin/board.go），
 	// 两者共用 artifacts.ApplyBoardOps —— 语义只有一份。
+	//
+	// P0-3（提案流）：Agent 侧还有一条**只读**的 board_propose —— 同一组参数、同一份
+	// ApplyBoardOps，但只把算好的文档回给调用方：不写盘、不发布、不发 artifact_published。
+	// 前端拿到回执后把 ops 交给 useBoardStore.applyOps 落地（与用户拖拽同一条写序，
+	// 最终仍走本命令 / board_save）。所以提案**刻意没有**对应的 bridge 命令：多一条命令
+	// 只会多一份"预览"的语义实现，而预览与落地不一致正是这条流程最怕的事。
 	CmdArtifactBoardApply Command = "artifact_cmd_board_apply"
 
 	// CmdArtifactPreviewEvalResult 预览视图内 JS 求值的**回包**（内部命令，仅渲染层用）。

@@ -1,22 +1,37 @@
 // artifact_board_ask_e2e.cjs —— Board Ask Agent 的**真实全链路** e2e（Electron 原生，不用 Playwright）。
 //
 // 与 artifact_board_e2e.cjs 同一口径（临时 HOME / 真 Electron / sendInputEvent 真鼠标），
-// 但这里要证明的是「用户点发送 → 模型回 tool_calls → **真 bridge 工具** board_apply 落盘 → 画布与磁盘都变」：
+// 但这里要证明的是 P0-3 的**提案流**：
 //
+//   用户点发送 → 模型回 tool_calls(board_propose) → 工具**只算不写** → 提案条出现 →
+//   用户点「取消」/「应用」/「撤销」→ 画布、磁盘、版本库各自按预期变或不变。
+//
+// 八步（每一步都同时看 DOM 与磁盘两侧）：
 //   1. 本机 http.createServer 假 Provider（只做 POST /v1/chat/completions 与 GET /v1/models）；
 //   2. 临时 HOME 写 settings.json（provider.active=local、base_url 指向假服务、只配一个模型
 //      ⇒ 默认选择必然命中它，不需要用户在 UI 里切模型）；
 //   3. seed_board 种一块真 Board（v1，n-page 在 y=140）；
 //   4. 产物页 → Board 卡片 → 真鼠标选中 ArtifactNode → 点 Ask → 打字 → 点发送；
-//   5. 第一轮回 OpenAI tool_calls（name=board_apply，args 是 BoardOp），第二轮（messages 里
-//      出现 role=tool 之后）回文本「已移动」；
-//   6. 断言四件事同时成立：prompt 形状、Board DOM 的 top 140→240、磁盘 board.json 与版本推进、
-//      Ask 忙碌态解除且没有 error toast；并证明 Board 仍是 DOM 画布（没起 FocusView/WebContentsView）。
+//   5. 第一轮回 tool_calls（name=board_propose，args 是 BoardOp），第二轮（messages 里出现
+//      role=tool 之后）回文本 —— 此时**画布、磁盘、版本库都必须还是 v1**；
+//   6. 提案条出现（data-board-proposal）→ 点「取消」：提案条消失，画布/磁盘/版本一个字节不变；
+//   7. 再问一次 → 提案条 → 点「应用」：节点 top 140→240、磁盘 frame.y=240、版本推进到 v2，
+//      并出现「撤销」入口；
+//   8. 点「撤销」：节点回到 140、磁盘回到 140、版本推进到 v3（撤销也是一次保存/发布）。
+//
+// 另外钉住一条**布局回归**（真机截图发现的）：提案条/撤销条会让 Ask 面板变高，选区条
+// （.board-selbar.is-ask-open）必须跟着抬起来 —— 提案条出现时（第 5 步）与撤销条出现时
+// （第 6 步末）各量一次「选区条 bottom < 面板 top」，并核对面板高度确实写进了 .wb-stage
+// 的 --board-ask-h。
 //
 // 为什么不用 Playwright：这条链路的关键是**输入从 Chromium 的输入管线进页面**（真鼠标选中
-// ArtifactNode、真键盘打进 .wb-ask-input），以及「上游 → bridge → 工具 → 发布 → 渲染层事件」
-// 这一整条真实通路。测试里**不碰 store、不写 board.json**：结果只可能来自 bridge 真执行
-// board_apply（磁盘版本目录 + 第二轮 role=tool 的工具回执都能对上）。
+// ArtifactNode、真键盘打进 .wb-ask-input），以及「上游 → bridge → 工具 → 提案条 → 用户点击 →
+// store → 保存/发布 → 渲染层事件」这一整条真实通路。测试里**不碰 store、不写 board.json**：
+// 每一步的结果只可能来自真 bridge 工具与真 UI 点击（磁盘版本目录 + role=tool 的工具回执
+// 都能对上）。
+//
+// 为什么「取消」放在「应用」之前：取消的判据是"什么都没变"，先跑它，后面的版本号断言
+// （v2 / v3）才不会被上一轮的副作用污染。
 //
 // 用法：
 //   cd desktop/app
@@ -228,7 +243,7 @@ async function clickMatch(win, selector, re, label) {
 // ———————————————————————————— 假 Provider ————————————————————————————
 //
 // 只实现真 Provider 会打的两种请求。**分流按请求体**而不是按到达顺序：
-//   · 体里有 `board_apply` ⇒ 这是 Board Ask 的那一轮（prompt 由 buildBoardAskPrompt 生成）；
+//   · 体里有 `board_propose` ⇒ 这是 Board Ask 的那一轮（prompt 由 buildBoardAskPrompt 生成）；
 //   · 其中最后一条 user 之后已有 role:"tool" ⇒ 工具结果回模型的第二轮；
 //   · 其余请求（启动时的连通性探测等）回一句普通文本，别把无关请求也塞成工具轮。
 const provider = {
@@ -237,6 +252,8 @@ const provider = {
   boardId: '',
   baseVersion: 1,
   toolArgs: '',
+  /** 工具调用 id 的序号：两轮 Ask 用不同的 id，避免上游把两次调用当成同一条。 */
+  roundSeq: 0,
 }
 
 function contentTexts(m) {
@@ -275,8 +292,8 @@ function promptText(parsed) {
 
 /**
  * 会话标题生成器也是走 /v1/chat/completions 的一次请求，而它的 user 消息**就是**用户第一条
- * 消息的（截断）副本 —— 里面可能带着 `board_apply`。把它误判成 Board Ask 的一轮，假上游就会
- * 回一个 tool_calls，bridge 会**再执行一次** board_apply（版本推到 3、断言当场漂移）。
+ * 消息的（截断）副本 —— 里面可能带着 `board_propose`。把它误判成 Board Ask 的一轮，假上游
+ * 就会多回一个 tool_calls（多出一次提案、断言当场漂移）。
  * 判据放在 system 消息上：标题生成器的 system 是它自己的那段话。
  */
 function isTitleRequest(parsed) {
@@ -285,7 +302,7 @@ function isTitleRequest(parsed) {
   return sys ? /session title/i.test(contentTexts(sys).join('\n')) : false
 }
 
-/** role:"tool" 的文本（工具回执）：用来断言 board_apply 真的执行成功。 */
+/** role:"tool" 的文本（工具回执）：用来断言 board_propose 真的算出了提案。 */
 function toolTexts(parsed) {
   const out = []
   for (const m of Array.isArray(parsed?.messages) ? parsed.messages : []) {
@@ -309,7 +326,7 @@ function startFakeProvider() {
       if (req.method === 'POST' && url === CHAT_PATH) {
         let parsed = null
         try { parsed = JSON.parse(body) } catch { /* 记原文即可 */ }
-        const boardAsk = body.includes('board_apply') && !isTitleRequest(parsed)
+        const boardAsk = body.includes('board_propose') && !isTitleRequest(parsed)
         const round2 = hasToolMessage(parsed)
         const rec = { url, body, parsed, boardAsk, round2, title: isTitleRequest(parsed), at: Date.now(), respondedAt: 0 }
         provider.requests.push(rec)
@@ -326,15 +343,16 @@ function startFakeProvider() {
         const toolRound = boardAsk && !round2
         rec.reply = toolRound ? 'tool_calls' : 'text'
         if (toolRound) {
+          provider.roundSeq += 1
           // 工具轮：id/name/arguments **一帧给齐**（真实网关的常见形态；拆帧是
           // provider/toolcall_merge.go 自己的单测面）。
           frames.push({
             ...head,
             choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{
               index: 0,
-              id: 'call_board_apply_1',
+              id: `call_board_propose_${provider.roundSeq}`,
               type: 'function',
-              function: { name: 'board_apply', arguments: provider.toolArgs },
+              function: { name: 'board_propose', arguments: provider.toolArgs },
             }] } }],
           })
           frames.push({
@@ -345,7 +363,7 @@ function startFakeProvider() {
         } else {
           // 第二轮（或无关请求）：一句人话收尾。工具轮的「已移动」必须来自**工具真的跑过**
           // 之后的那次请求，否则这条用例就是在自证空气。
-          const text = boardAsk && round2 ? '已移动' : 'ok'
+          const text = boardAsk && round2 ? '提案已生成，等你在提案条上确认' : 'ok'
           frames.push({ ...head, choices: [{ index: 0, delta: { role: 'assistant', content: text } }] })
           frames.push({
             ...head,
@@ -489,6 +507,58 @@ function askState(win) {
       sendDisabled: send ? !!send.disabled : null,
       note: (q('.wb-ask-note')?.textContent || '').trim(),
       errToasts: [...document.querySelectorAll('.toast-view.error')].map((x) => (x.textContent || '').trim()),
+    }
+  `)
+}
+
+/**
+ * 提案条探针（P0-3）。三个入口分别是「应用」「取消」「撤销」的 data 属性 —— e2e 点的是
+ * 真实按钮（真鼠标），不是直接调 store：这条用例要证明的是"用户点了会发生什么"。
+ */
+function proposalState(win) {
+  return hostDom(win)(`
+    const q = (s) => document.querySelector(s)
+    const bar = q('[data-board-proposal]')
+    return {
+      present: !!bar,
+      ok: bar ? bar.getAttribute('data-board-proposal-ok') : '',
+      applied: bar ? Number(bar.getAttribute('data-board-proposal-applied') || 0) : 0,
+      skipped: bar ? Number(bar.getAttribute('data-board-proposal-skipped') || 0) : 0,
+      text: bar ? (bar.textContent || '').trim() : '',
+      hasApply: !!q('[data-board-proposal-apply]'),
+      hasCancel: !!q('[data-board-proposal-cancel]'),
+      hasUndo: !!q('[data-board-proposal-undo]'),
+      done: !!q('[data-board-proposal-done]'),
+    }
+  `)
+}
+
+/**
+ * 选区条与 Ask 面板的几何关系（P0-3 布局回归）。
+ *
+ * 提案条/撤销条会让面板变高；选区条是同一个 .wb-stage 里的贴底浮层，必须跟着抬起来。
+ * 一起读 `--board-ask-h`：它由 BoardAsk 的 ResizeObserver 写入 —— 只断言"没压住"而不看
+ * 变量，回归时只能看到结果，看不出是哪一环断的。
+ */
+function askLayout(win) {
+  return hostDom(win)(`
+    const stage = document.querySelector('.wb-stage')
+    const sel = document.querySelector('.board-selbar')
+    const ask = document.querySelector('.board-ask')
+    if (!stage || !sel) return null
+    const s = sel.getBoundingClientRect()
+    const a = ask ? ask.getBoundingClientRect() : null
+    return {
+      selVisible: s.width > 0 && s.height > 0,
+      selBottom: s.bottom,
+      // 选区条底边距 stage 底边的距离：开启时应当 ≈ 20 + 面板高度，关闭时回到默认 64。
+      selBottomFromStage: stage.getBoundingClientRect().bottom - s.bottom,
+      // 面板收起时它整个卸载（BoardAsk 返回 null）：askTop=null 就是「没有面板要躲」。
+      askTop: a ? a.top : null,
+      askH: a ? a.height : 0,
+      gap: a ? a.top - s.bottom : null,
+      cssVar: (getComputedStyle(stage).getPropertyValue('--board-ask-h') || '').trim(),
+      askOpen: sel.classList.contains('is-ask-open'),
     }
   `)
 }
@@ -651,7 +721,7 @@ async function main(win) {
     throw new Precondition(`默认模型没有命中假 Provider（chip=${chip || '空'}，期望含 ${MODEL}）`)
   }
 
-  console.log('\n[1/6] 产物页 → Board 画布')
+  console.log('\n[1/8] 产物页 → Board 画布')
   await gotoArtifacts(win)
   await openBoardCard(win, seeded.board.id)
   const first = await waitFor(async () => {
@@ -664,7 +734,7 @@ async function main(win) {
   check(`n-page 起始 top=${START_Y}`, Math.abs(parseFloat(before.styleTop) - START_Y) <= 1, before.styleTop)
   await shot(win, 'board-ask-board-open')
 
-  console.log('\n[2/6] 真鼠标选中 ArtifactNode → 打开 Ask')
+  console.log('\n[2/8] 真鼠标选中 ArtifactNode → 打开 Ask')
   await realClick(win, before.cx, before.cy)
   const picked = await waitFor(async () => {
     const st = await boardState(win)
@@ -691,7 +761,7 @@ async function main(win) {
   check('Ask 打开时选区条在输入条上方', !!lay && lay.selBottom <= lay.askTop + 1, JSON.stringify(lay))
   await shot(win, 'board-ask-open')
 
-  console.log('\n[3/6] 真键盘输入指令 → 点发送')
+  console.log('\n[3/8] 真键盘输入指令 → 点发送')
   const inputRect = await waitFor(() => rectOf(win, '.wb-ask-input'), { label: 'Ask 输入框', timeout: 15000 })
   await realClick(win, inputRect.x, inputRect.y)
   const channel = await typeInto(win, ASK_TEXT, () => hostDom(win)(`
@@ -712,7 +782,7 @@ async function main(win) {
   check('发送后输入框清空', (await askState(win)).value === '')
   await shot(win, 'board-ask-sent')
 
-  console.log('\n[4/6] 假 Provider：prompt 形状 + board_apply 工具轮')
+  console.log('\n[4/8] 假 Provider：prompt 形状 + board_propose 工具轮')
   const req1 = await waitFor(() => provider.requests.find((r) => r.boardAsk && !r.round2) || null, {
     label: 'Board Ask 第一轮请求',
     timeout: 40000,
@@ -720,7 +790,8 @@ async function main(win) {
   check('第一轮请求打到 /v1/chat/completions', req1.url === CHAT_PATH, req1.url)
   const prompt = promptText(req1.parsed)
   check('user 消息里就是 Board Ask 的 prompt（不是空的）', prompt.length > 200, `${prompt.length} 字符`)
-  check('prompt 含工具名 board_apply', prompt.includes('board_apply'))
+  check('prompt 指向提案工具 board_propose', prompt.includes('board_propose'))
+  check('prompt 仍保留 board_apply（显式直接应用）', prompt.includes('board_apply'))
   check('prompt 含 board id', prompt.includes(seeded.board.id), seeded.board.id)
   check(`prompt 含节点 id ${NODE_ID}`, prompt.includes(NODE_ID))
   check('prompt 带节点坐标（Agent 不用猜位置）', prompt.includes('x=120 y=140 w=480 h=320'),
@@ -735,8 +806,10 @@ async function main(win) {
   const advertised = (req1.parsed?.tools ?? [])
     .map((t) => t?.function?.name || t?.name || '')
     .filter(Boolean)
-  check('请求把 board_apply 报给了模型（tools 清单）', advertised.includes('board_apply'),
+  check('请求把 board_propose 报给了模型（tools 清单）', advertised.includes('board_propose'),
     advertised.length ? advertised.slice(0, 12).join(',') : '(请求里没有 tools 字段)')
+  check('请求仍把 board_apply 报给模型（显式直接应用没被顶掉）', advertised.includes('board_apply'),
+    advertised.slice(0, 12).join(','))
 
   // 工具真的执行完才会有第二轮：role:"tool" 的回执就是 bridge 的返回值。
   const req2 = await waitFor(() => provider.requests.find((r) => r.boardAsk && r.round2) || null, {
@@ -744,28 +817,132 @@ async function main(win) {
     timeout: 60000,
   })
   const toolOut = toolTexts(req2.parsed).join('\n')
-  check('第二轮带回了 board_apply 的工具回执', toolOut.includes('"ok":true'), toolOut.slice(0, 300))
-  check('工具回执里版本推进到 2', toolOut.includes('"version":2'), toolOut.slice(0, 300))
+  check('第二轮带回了 board_propose 的工具回执', toolOut.includes('"ok":true'), toolOut.slice(0, 300))
   check('工具回执 applied=1', /"applied":1\b/.test(toolOut), toolOut.slice(0, 300))
   check('工具回执带 entry（board.json）', toolOut.includes('artifacts/board-demo/board.json'))
+  check('工具回执带 preview board（提案算出来的文档）', toolOut.includes('"preview"'), toolOut.slice(0, 300))
+  check('工具回执基于 v1（based_on_version）', /"based_on_version":1\b/.test(toolOut), toolOut.slice(0, 300))
+  // 提案不是一次发布：回执里不能出现 published 版本三件套（version_id / version）。
+  check('提案没有发布版本（回执里没有 version_id）', !toolOut.includes('"version_id"'), toolOut.slice(0, 300))
 
-  console.log('\n[5/6] 断言：画布 top 140→240、磁盘落盘、busy 解除')
+  console.log('\n[5/8] 提案条出现；应用前画布/磁盘/版本都不变；点「取消」')
+  const prop1 = await waitFor(async () => {
+    const st = await proposalState(win)
+    return st.present ? st : null
+  }, { label: '提案条（data-board-proposal）', timeout: 30000 })
+  check('提案条出现（data-board-proposal）', prop1.present === true)
+  check('提案条带「应用」与「取消」两个按钮', prop1.hasApply === true && prop1.hasCancel === true, JSON.stringify(prop1))
+  check('提案条摘要带生效条数与变更节点数',
+    /1 条生效/.test(prop1.text) && /1 个节点/.test(prop1.text), prop1.text)
+  check('提案条不是失败态（data-board-proposal-ok=1）', prop1.ok === '1', prop1.ok)
+  // 布局回归：提案条让面板变高，选区条必须跟着抬起来（board.css 的固定 156px 会压住它）。
+  // 等 .board-selbar 的 bottom 过渡（140ms）走完再量。
+  await sleep(260)
+  const propLay = await askLayout(win)
+  check('提案条出现后选区条在 Ask 面板上方（bottom < top）',
+    !!propLay && propLay.askOpen && propLay.selVisible && propLay.selBottom < propLay.askTop - 1,
+    JSON.stringify(propLay))
+  check('Ask 面板高度写进了 --board-ask-h（ResizeObserver）',
+    !!propLay && /^\d+(\.\d+)?px$/.test(propLay.cssVar), propLay && propLay.cssVar)
+  check('--board-ask-h 与面板实际高度一致（±2px）',
+    !!propLay && Math.abs(parseFloat(propLay.cssVar) - propLay.askH) <= 2,
+    propLay ? `${propLay.cssVar} vs ${propLay.askH}` : 'null')
+  check('选区条 bottom = 20px + 面板高度（与高度同源，不是写死的值）',
+    !!propLay && Math.abs(propLay.selBottomFromStage - (20 + propLay.askH)) <= 2,
+    propLay ? `${propLay.selBottomFromStage.toFixed(1)} vs ${(20 + propLay.askH).toFixed(1)}` : 'null')
+  await shot(win, 'board-ask-proposal')
+
+  // 应用之前：画布、磁盘、版本库都必须一个字节没变。
+  const beforeApply = await nodeBox(win, NODE_ID)
+  check('提案未应用：画布 top 仍是 140', Math.abs(parseFloat(beforeApply.styleTop) - START_Y) <= 1, beforeApply.styleTop)
+  const diskBefore = readDiskBoard(ws, seeded.board.entry)
+  const yBefore = Math.round(Number((diskBefore?.doc?.nodes || []).find((n) => n.id === NODE_ID)?.frame?.y))
+  check('提案未应用：磁盘 frame.y 仍是 140', yBefore === START_Y, String(yBefore))
+  check('提案未应用：版本仍是 v1', readDiskVersion(ws, seeded.board.id).latest === seeded.board.version,
+    String(readDiskVersion(ws, seeded.board.id).latest))
+
+  // busy 的闭环：提案到达就是这一轮的收尾信号（不发布也不该报「没有发布新版本」）。
+  const settled = await waitFor(async () => {
+    const st = await askState(win)
+    return !st.busy ? st : null
+  }, { label: 'Ask 忙碌态解除', timeout: 30000 })
+  check('提案到达后 Ask 忙碌态解除（.wb-ask-busy 消失）', settled.busy === false)
+  check('没有「没有发布新版本」的 note（提案不是失败）', !settled.note, settled.note)
+  check('没有 error toast', settled.errToasts.length === 0, settled.errToasts.join(' | '))
+  check('Ask 输入条仍打开（结果没有把条子收掉）', settled.open === true)
+  check('输入框没有被禁用（不是卡死在 busy）', settled.inputDisabled === false)
+
+  await clickEl(win, '[data-board-proposal-cancel]', '提案「取消」')
+  const canceled = await waitFor(async () => {
+    const st = await proposalState(win)
+    return st.present || st.hasApply ? null : st
+  }, { label: '提案条消失', timeout: 15000 })
+  check('点「取消」后提案条消失（含「应用」按钮）', canceled.present === false && canceled.hasApply === false)
+  const afterCancel = await nodeBox(win, NODE_ID)
+  check('取消后画布 top 仍是 140', Math.abs(parseFloat(afterCancel.styleTop) - START_Y) <= 1, afterCancel.styleTop)
+  const diskCancel = readDiskBoard(ws, seeded.board.entry)
+  const yCancel = Math.round(Number((diskCancel?.doc?.nodes || []).find((n) => n.id === NODE_ID)?.frame?.y))
+  check('取消后磁盘 frame.y 仍是 140', yCancel === START_Y, String(yCancel))
+  check('取消后版本仍是 v1（没有产生任何版本）', readDiskVersion(ws, seeded.board.id).latest === seeded.board.version,
+    String(readDiskVersion(ws, seeded.board.id).latest))
+
+  // 取消之后输入条仍可用：发送键只被「输入为空」禁用，不被上一轮锁住。
+  const taRect = await rectOf(win, '.wb-ask-input')
+  await realClick(win, taRect.x, taRect.y)
+  const ch2 = await typeInto(win, 'x', () => hostDom(win)(`
+    const t = document.querySelector('.wb-ask-input')
+    return !!t && t.value.includes('x')
+  `))
+  check(`取消后输入条可用（通道 ${ch2}）`, (await askState(win)).sendDisabled === false)
+  await realCombo(win, 'A', ['meta'])
+  await realKey(win, 'Backspace')
+  await sleep(150)
+  check('清空输入后发送键回到禁用（只按空输入判）', (await askState(win)).sendDisabled === true)
+
+  console.log('\n[6/8] 再问一次 → 点「应用」：节点移动 + 版本推进 + 撤销入口')
+  const inputRect2 = await waitFor(() => rectOf(win, '.wb-ask-input'), { label: 'Ask 输入框（第二轮）', timeout: 15000 })
+  await realClick(win, inputRect2.x, inputRect2.y)
+  const channel3 = await typeInto(win, ASK_TEXT, () => hostDom(win)(`
+    const t = document.querySelector('.wb-ask-input')
+    return !!t && t.value.includes('ArtifactNode')
+  `))
+  check(`第二轮指令进入 .wb-ask-input（通道 ${channel3}）`, (await askState(win)).value.trim() === ASK_TEXT)
+  await clickEl(win, '[data-board-ask-send]', '发送按钮（第二轮）')
+
+  const req3 = await waitFor(() => {
+    const list = provider.requests.filter((r) => r.boardAsk && !r.round2)
+    return list.length >= 2 ? list[1] : null
+  }, { label: '第二轮 Ask 的工具轮请求', timeout: 40000 })
+  check('第二轮仍然指向 board_propose（模型没有退回直接写盘）', promptText(req3.parsed).includes('board_propose'))
+
+  const prop2 = await waitFor(async () => {
+    const st = await proposalState(win)
+    return st.present && st.hasApply ? st : null
+  }, { label: '第二个提案条', timeout: 60000 })
+  check('第二个提案条出现且可应用', prop2.present === true && prop2.hasApply === true, JSON.stringify(prop2))
+  // 应用之前再确认一次磁盘没变（这一次马上就要落地）。
+  const diskBefore2 = readDiskBoard(ws, seeded.board.entry)
+  const yBefore2 = Math.round(Number((diskBefore2?.doc?.nodes || []).find((n) => n.id === NODE_ID)?.frame?.y))
+  check('应用前磁盘 frame.y 仍是 140', yBefore2 === START_Y, String(yBefore2))
+
+  await clickEl(win, '[data-board-proposal-apply]', '提案「应用」')
   const moved = await waitFor(async () => {
     const b = await nodeBox(win, NODE_ID)
     if (!b) return null
     return Math.abs(parseFloat(b.styleTop) - TARGET_Y) <= 1 ? b : null
   }, { label: `Board 节点 top=${TARGET_Y}`, timeout: 30000 })
-  check(`Board 节点 ${NODE_ID} 的 top 变成 ${TARGET_Y}`, Math.abs(parseFloat(moved.styleTop) - TARGET_Y) <= 1, moved.styleTop)
+  check(`应用后 Board 节点 ${NODE_ID} 的 top 变成 ${TARGET_Y}`,
+    Math.abs(parseFloat(moved.styleTop) - TARGET_Y) <= 1, moved.styleTop)
   // 世界坐标差（(屏幕差)/k）：画布整体可能因状态栏/面板动画上下移动几像素，屏幕差会跟着抖，
   // 世界坐标差不会 —— 这条才真的证明「节点在板里往下走了 100」。
   check(`世界坐标位移 ≈ ${TARGET_Y - START_Y}（k=${moved.k}）`,
-    Math.abs((moved.worldTop - before.worldTop) - (TARGET_Y - START_Y)) <= 1,
-    `worldTop ${Math.round(before.worldTop)} → ${Math.round(moved.worldTop)}；屏幕 ${Math.round(before.top)} → ${Math.round(moved.top)}`)
-  check('起始世界坐标就是 seed 的 140', Math.abs(before.worldTop - START_Y) <= 1, String(before.worldTop))
+    Math.abs((moved.worldTop - beforeApply.worldTop) - (TARGET_Y - START_Y)) <= 1,
+    `worldTop ${Math.round(beforeApply.worldTop)} → ${Math.round(moved.worldTop)}；屏幕 ${Math.round(beforeApply.top)} → ${Math.round(moved.top)}`)
+  check('起始世界坐标就是 seed 的 140', Math.abs(beforeApply.worldTop - START_Y) <= 1, String(beforeApply.worldTop))
   check('移动只改 y（left/w/h 不动）',
-    moved.styleLeft === before.styleLeft
-      && Math.abs(moved.w - before.w) <= 1 && Math.abs(moved.h - before.h) <= 1,
-    `${before.styleLeft}/${before.w}x${before.h} → ${moved.styleLeft}/${moved.w}x${moved.h}`)
+    moved.styleLeft === beforeApply.styleLeft
+      && Math.abs(moved.w - beforeApply.w) <= 1 && Math.abs(moved.h - beforeApply.h) <= 1,
+    `${beforeApply.styleLeft}/${beforeApply.w}x${beforeApply.h} → ${moved.styleLeft}/${moved.w}x${moved.h}`)
 
   const disk = await waitFor(() => {
     const d = readDiskBoard(ws, seeded.board.entry)
@@ -780,38 +957,72 @@ async function main(win) {
   check('磁盘 board.json 仍是合法 BoardDoc（nodes/edges 都在）',
     Array.isArray(disk.doc.nodes) && disk.doc.nodes.length === 2 && Array.isArray(disk.doc.edges) && disk.doc.edges.length === 1)
 
-  const ver = await waitFor(() => {
+  const ver2 = await waitFor(() => {
     const v = readDiskVersion(ws, seeded.board.id)
     return v.latest >= seeded.board.version + 1 ? v : null
   }, { label: '版本推进（.artifacts/<id>/meta.json）', timeout: 20000 })
-  check('磁盘版本推进：latest=2', ver.latest === 2, String(ver.latest))
-  check('v2 版本快照落盘（v2/manifest.json）', ver.manifestExists === true)
+  check('应用后磁盘版本推进：latest=2', ver2.latest === 2, String(ver2.latest))
+  check('v2 版本快照落盘（v2/manifest.json）', ver2.manifestExists === true)
 
-  const settled = await waitFor(async () => {
-    const st = await askState(win)
-    return !st.busy ? st : null
-  }, { label: 'Ask 忙碌态解除', timeout: 30000 })
-  check('Ask 忙碌态最终解除（.wb-ask-busy 消失）', settled.busy === false)
-  check('没有「没有发布新版本」的 note', !settled.note, settled.note)
-  check('没有 error toast', settled.errToasts.length === 0, settled.errToasts.join(' | '))
-  check('Ask 输入条仍打开（结果没有把条子收掉）', settled.open === true)
-  check('输入框没有被禁用（不是卡死在 busy）', settled.inputDisabled === false)
+  const undoEntry = await waitFor(async () => {
+    const st = await proposalState(win)
+    return st.hasUndo ? st : null
+  }, { label: '「撤销」入口', timeout: 15000 })
+  check('应用后出现「撤销」入口（data-board-proposal-undo）', undoEntry.hasUndo === true)
+  check('应用后提案条消失（换成撤销条）', undoEntry.present === false, JSON.stringify(undoEntry))
+  check('应用后没有 error toast', (await askState(win)).errToasts.length === 0)
+  // 撤销条比提案条矮：高度换了一档，选区条仍要跟着走（三种高度都不能重叠）。
+  await sleep(260)
+  const undoLay = await askLayout(win)
+  check('撤销条出现后选区条仍在 Ask 面板上方',
+    !!undoLay && undoLay.askOpen && undoLay.selVisible && undoLay.selBottom < undoLay.askTop - 1,
+    JSON.stringify(undoLay))
+  check('撤销条的高度也写进了 --board-ask-h',
+    !!undoLay && Math.abs(parseFloat(undoLay.cssVar) - undoLay.askH) <= 2,
+    undoLay ? `${undoLay.cssVar} vs ${undoLay.askH}` : 'null')
+  await shot(win, 'board-ask-applied')
 
-  // 再打一个字：发送键只应被「输入为空」禁用，不应被 busy 锁住。
-  const taRect = await rectOf(win, '.wb-ask-input')
-  await realClick(win, taRect.x, taRect.y)
-  const ch2 = await typeInto(win, 'x', () => hostDom(win)(`
-    const t = document.querySelector('.wb-ask-input')
-    return !!t && t.value.includes('x')
-  `))
-  const unlocked = await askState(win)
-  check(`busy 解除后发送键可再次可用（通道 ${ch2}）`, unlocked.sendDisabled === false, String(unlocked.sendDisabled))
-  await realCombo(win, 'A', ['meta'])
-  await realKey(win, 'Backspace')
-  await sleep(150)
-  check('清空输入后发送键回到禁用（只按空输入判）', (await askState(win)).sendDisabled === true)
+  console.log('\n[7/8] 点「撤销」：画布与磁盘回到 140，版本推进到 v3')
+  await clickEl(win, '[data-board-proposal-undo]', '「撤销」')
+  const back = await waitFor(async () => {
+    const b = await nodeBox(win, NODE_ID)
+    return b && Math.abs(parseFloat(b.styleTop) - START_Y) <= 1 ? b : null
+  }, { label: '撤销后 top=140', timeout: 30000 })
+  check('撤销后画布 top 回到 140', Math.abs(parseFloat(back.styleTop) - START_Y) <= 1, back.styleTop)
+  const diskBack = await waitFor(() => {
+    const d = readDiskBoard(ws, seeded.board.entry)
+    if (!d) return null
+    const node = (d.doc.nodes || []).find((n) => n.id === NODE_ID)
+    return node && Math.round(Number(node.frame?.y)) === START_Y ? { ...d, node } : null
+  }, { label: '撤销后磁盘 frame.y=140', timeout: 20000 })
+  check('撤销后磁盘 frame.y 回到 140', Math.round(diskBack.node.frame.y) === START_Y, JSON.stringify(diskBack.node.frame))
+  const ver3 = await waitFor(() => {
+    const v = readDiskVersion(ws, seeded.board.id)
+    return v.latest >= seeded.board.version + 2 ? v : null
+  }, { label: '撤销也发布新版本（v3）', timeout: 20000 })
+  check('撤销也是一次保存/发布：版本推进到 v3', ver3.latest === 3, String(ver3.latest))
+  const undoGone = await waitFor(async () => {
+    const st = await proposalState(win)
+    return st.hasUndo ? null : st
+  }, { label: '撤销入口消失', timeout: 15000 })
+  check('撤销后撤销入口消失', undoGone.hasUndo === false)
+  check('撤销后没有 error toast', (await askState(win)).errToasts.length === 0)
 
-  console.log('\n[6/6] Board 仍是 DOM 画布（没有 FocusView / WebContentsView）')
+  // 收条子：--board-ask-h 必须被清掉（否则选区条永远给一个不存在的面板留空档）。
+  await clickEl(win, '[data-board-ask-close]', '关闭 Ask')
+  const closedOpen = await waitFor(async () => {
+    const st = await askLayout(win)
+    return st && !st.askOpen ? st : null
+  }, { label: 'Ask 关闭（选区条摘掉 is-ask-open）', timeout: 10000 })
+  check('关闭 Ask 后 --board-ask-h 被清掉', closedOpen.cssVar === '', closedOpen.cssVar)
+  // 选区条从「躲面板」回到默认 64px 有一段 140ms 的过渡：等它走完再量。
+  await sleep(260)
+  const closedLay = await askLayout(win)
+  check('关闭 Ask 后选区条回到默认 bottom=64px（不再给面板留空档）',
+    !!closedLay && Math.abs(closedLay.selBottomFromStage - 64) <= 1,
+    closedLay ? String(closedLay.selBottomFromStage) : 'null')
+
+  console.log('\n[8/8] Board 仍是 DOM 画布（没有 FocusView / WebContentsView）')
   const after = await boardState(win)
   check('Board DOM 页面还在（没跳到 FocusView）', after.page === true)
   check('没有多出 .at-design（Artifact 标签没被打开）',
@@ -822,18 +1033,18 @@ async function main(win) {
   check('没有为预览起 WebContentsView（127.0.0.1 视图为空）', extraViews.length === 0, extraViews.join(' '))
   check('Board 上仍是两个节点（Agent 没整份重写板）', after.nodes.length === 2,
     after.nodes.map((n) => n.id).join(','))
-  // 假上游的分流本身也要被钉住：标题生成请求同样带用户首条消息（可能含 board_apply），
-  // 一旦被误判成工具轮，bridge 会**再执行一次** board_apply（版本推到 3）。
+  // 假上游的分流本身也要被钉住：标题生成请求同样带用户首条消息（可能含 board_propose），
+  // 一旦被误判成工具轮，就会凭空多出一次提案（版本/提案条断言当场漂移）。
   const titleReqs = provider.requests.filter((r) => r.title)
-  check('会话标题请求没有被当成工具轮（否则会二次执行 board_apply）',
+  check('会话标题请求没有被当成工具轮（否则会多出一次提案）',
     titleReqs.every((r) => r.reply === 'text'),
     titleReqs.map((r) => r.reply).join(','))
   const askReqs = provider.requests.filter((r) => r.boardAsk)
-  check('Board Ask 恰好两轮请求（工具轮 + 收尾轮）', askReqs.length === 2,
+  check('Board Ask 恰好四轮请求（两问 × 工具轮 + 收尾轮）', askReqs.length === 4,
     askReqs.map((r) => (r.round2 ? 'tool-result' : 'tool-call')).join(' → '))
   // 收尾那一刻再确认一次：截图与日志必须描述同一个状态（之前踩过截图停在旧帧）。
   check('收尾时 Ask 仍不是 busy（截图与断言同状态）', (await askState(win)).busy === false)
-  await shot(win, 'board-ask-moved')
+  await shot(win, 'board-ask-undone')
 
   console.log(`\n${fails.length ? '❌' : '✅'} Board Ask e2e：${fails.length ? `${fails.length} 项失败` : '全部通过'}`)
   if (fails.length) console.log(fails.map((f) => `  · ${f}`).join('\n'))

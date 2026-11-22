@@ -149,10 +149,11 @@ type CaptureResult struct {
 	Height int
 }
 
-// NewArtifactTools 造产物 Agent 工具（注册顺序与 §6.1 表一致；Phase 4 加了 board_apply）。
+// NewArtifactTools 造产物 Agent 工具（注册顺序与 §6.1 表一致；Phase 4 加了 board_apply，
+// P0-3 加了只读的 board_propose —— 同一组 op，但只算不写）。
 //
 // 写类（publish/promote/edit/board_apply）PlanSafe 恒 false：plan 模式下它们必须不可见，
-// 否则"先规划、再执行"会变成"规划时就写盘"。读类显式声明 planSafe: true。
+// 否则"先规划、再执行"会变成"规划时就写盘"。读类（含 board_propose）显式声明 planSafe: true。
 func NewArtifactTools(d ArtifactDeps) []tools.Tool {
 	s := &artifactTools{d: d}
 	return []tools.Tool{
@@ -172,6 +173,9 @@ func NewArtifactTools(d ArtifactDeps) []tools.Tool {
 		&artifactLintTool{artifactTool: artifactTool{BaseTool: s.lintBase(), planSafe: true}, s: s},
 		// Design Workbench Phase 4：Board 的结构化编辑（§6.1）。写类，plan 不可见。
 		&boardApplyTool{artifactTool: artifactTool{BaseTool: s.boardApplyBase()}, s: s},
+		// P0-3：Board 的**提案**（同一组 op，只算不写）。读类：plan 模式可见 ——
+		// 它不产生版本、不碰磁盘，把它藏起来只会让 plan 模式无法预览布局改动。
+		&boardProposeTool{artifactTool: artifactTool{BaseTool: s.boardProposeBase(), planSafe: true}, s: s},
 	}
 }
 

@@ -1,12 +1,26 @@
 // Board 的 Ask Agent 输入条（Design Workbench Phase 4，计划 §6.3 / 规格 §7、§16.7）。
 //
 // 与白板 Ask 的产品口径一致（硬超时 / 可关闭 / 失败不静默），但**只保留 artifact 模式**：
-// Board 的写入口是 bridge 工具 `board_apply` / `artifact_design_apply`，前端不解析回复里的
-// JSON ops（那会和 Agent 抢同一个 board.json，形成双写 —— P1-6 的结论）。
+// Board 的写入口是 bridge 工具 `board_propose` / `board_apply` / `artifact_design_apply`，
+// 前端不解析回复里的 JSON ops（那会和 Agent 抢同一个 board.json，形成双写 —— P1-6 的结论）。
 //
-// 闭环信号有两个，缺一不可：
+// P0-3 起 Ask 走**提案流**：模型调 board_propose，工具只算不写（不落盘、不发布、不发
+// published），回执里带 preview board + ops；这里把它变成一条提案条（data-board-proposal），
+// 用户点「应用」才走 useBoardStore.applyOps —— 与用户拖拽**同一条**写序（进历史、排保存、
+// 发布新版本），应用之后给「撤销」入口。取消 = 清空提案，画布与磁盘一个字节都不动。
+//
+// 闭环信号有三个，缺一不可：
 //   ① `artifact_published`（store 的 published handler 清 busy）：Agent 真的落地了；
-//   ② run 收尾仍没发布：提示「没有发布新版本」并弹 toast，不许静默。
+//   ② `board_propose` 回执到达：提案成立（等用户确认），此时清 busy、不再判失败；
+//   ③ run 收尾仍没发布也没提案：提示「没有发布新版本」并弹 toast，不许静默。
+//
+// 提案状态是**本地 state**（不进 useBoardStore）：它属于这一块输入条的交互，不是 Board
+// 文档的一部分；放 store 会让"关掉 Ask 再打开"看起来像一次持久化，也会和并行改动打架。
+//
+// 布局契约（P0-3 回归）：提案条/撤销条会让面板变高，而选区条（.board-selbar.is-ask-open）
+// 是贴底浮层。面板高度必须由**这里**告诉 CSS —— ResizeObserver 把自身高度写成
+// `--board-ask-h`，boardProposal.css 用它算选区条的 bottom。写死一个 156px 的固定值
+// 必然在提案条出现时不够，选区条会被面板压住（真机截图确认过的回归）。
 //
 // 订阅放在这里而不是 Page：输入条收起时组件仍挂载（返回 null），Agent 跑完时用户可能已经
 // 把条子收了，结果照样要落到 store 上。
@@ -14,17 +28,56 @@ import { useEffect, useRef, useState } from 'react'
 import { t as i18nT, useT } from '../../i18n'
 import { mainRunActive, useAppStore, type MsgBlock, type SessionView } from '../../store/useAppStore'
 import { useBoardStore } from '../../store/useBoardStore'
-import { buildBoardAskPrompt, type BoardAskArtifactMeta } from '../../lib/boardAsk'
+import {
+  buildBoardAskPrompt,
+  parseBoardProposal,
+  type BoardAskArtifactMeta,
+  type BoardProposal,
+} from '../../lib/boardAsk'
 import { selectionRefsForBoard, type SelectionRef } from '../../lib/boardSelection'
-import { isArtifactNode } from '../../lib/board'
+import { isArtifactNode, type BoardDoc } from '../../lib/board'
 import { SparkleIcon } from '../whiteboard/icons'
+import './boardProposal.css'
 
 type AssistantBlock = Extract<MsgBlock, { kind: 'assistant' }>
+type ToolBlock = Extract<MsgBlock, { kind: 'tool' }>
 
 function lastAssistantId(view: SessionView | undefined): number {
   let id = -1
   for (const b of view?.blocks ?? []) if (b.kind === 'assistant' && b.id > id) id = b.id
   return id
+}
+
+/** 视图里最大的 block id（提交时记下来当提案基线：只认这之后的回执）。 */
+function lastBlockId(view: SessionView | undefined): number {
+  let id = 0
+  for (const b of view?.blocks ?? []) {
+    const bid = (b as { id?: number }).id
+    if (typeof bid === 'number' && bid > id) id = bid
+  }
+  return id
+}
+
+/**
+ * 本轮 Ask 里**最新**的一条 board_propose 回执。
+ *
+ * 三个过滤条件都不能省：`after` 挡住上一轮的旧提案（同一会话里连问两次，旧提案不许
+ * 诈尸）；`seen` 挡住同一条回执被重复消费（tool_response 可能多次触发 store 更新）；
+ * `status === 'running'` 挡住还没有结果的工具行（那是"提案进行中"，不是提案）。
+ */
+function findProposalReceipt(
+  view: SessionView | undefined,
+  after: number,
+  seen: number,
+): ToolBlock | null {
+  let hit: ToolBlock | null = null
+  for (const b of view?.blocks ?? []) {
+    if (b.kind !== 'tool' || b.name !== 'board_propose') continue
+    if (b.status === 'running' || !b.result) continue
+    if (b.id <= after || b.id <= seen) continue
+    hit = b
+  }
+  return hit
 }
 
 /** 起跑宽限：ask() 之后主 run 还没置位，太早判失败会把「刚发出」误判成「没返回」。 */
@@ -77,9 +130,27 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
   const htmlRefs = useAppStore((s) => s.boardSelectionRefs)
 
   const [input, setInput] = useState('')
+  // 提案（等用户确认）与「已应用，可撤销」是两种互斥的收尾状态：同时只显示一个。
+  const [proposal, setProposal] = useState<BoardProposal | null>(null)
+  const [undoable, setUndoable] = useState<{ applied: number } | null>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
   const watchRef = useRef<{ sid: string | null; baseline: number; at: number } | null>(null)
   const hardRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  /** 提交时的最大 block id：只认这之后的 board_propose 回执（旧提案不许诈尸）。 */
+  const proposalBaseRef = useRef(0)
+  /** 已经消费过的回执 block id（同一条回执只处理一次）。 */
+  const proposalSeenRef = useRef(0)
+  /**
+   * 是否还在等这一轮的提案。
+   *
+   * 提交时置位、应用/取消后复位 —— 不用 agentBusy 当闸门：模型可能在一轮里先提一个
+   * 案、发现某些 op 被跳过再提一个（第二个要能覆盖第一个），而 agentBusy 在第一个
+   * 提案到达时就已经清了。
+   */
+  const proposalArmedRef = useRef(false)
+  /** 提案落地后的那份文档：它一变，「撤销」就不再指向这次提案（见下面的 effect）。 */
+  const appliedBoardRef = useRef<BoardDoc | null>(null)
 
   useEffect(() => {
     if (open) inputRef.current?.focus()
@@ -131,6 +202,104 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
     }
   }, [])
 
+  // 提案回执监听（P0-3）：board_propose 只算不写，回执随会话事件到达。这里把它变成
+  // 一条提案条 —— 画布不动、磁盘不动，等用户点「应用」才落地。
+  //
+  // 为什么放在 BoardAsk 而不是 store：提案是"这一块输入条的交互"，不是 Board 文档；
+  // 而且它必须能在面板收起时照样被收下（组件仍挂载，只是返回 null）。
+  useEffect(() => {
+    const unsub = useAppStore.subscribe((state) => {
+      if (!proposalArmedRef.current) return
+      const sid = watchRef.current?.sid ?? state.activeSessionId ?? null
+      if (!sid) return
+      const hit = findProposalReceipt(state.views[sid], proposalBaseRef.current, proposalSeenRef.current)
+      if (!hit) return
+      proposalSeenRef.current = hit.id
+      const parsed = parseBoardProposal(hit.result ?? '', hit.args ?? '')
+      if (!parsed) return
+      // 提案到达 = 这一轮 Ask 的收尾信号：不再走「没有发布新版本」的失败提示
+      // （提案本来就不发布 —— 那不是失败，是等用户确认）。
+      watchRef.current = null
+      clearTimer(hardRef)
+      setProposal(parsed)
+      setUndoable(null)
+      const b = useBoardStore.getState()
+      b.setAgentBusy(false)
+      b.setAgentNote('')
+    })
+    return unsub
+  }, [])
+
+  // 面板高度 → CSS 变量（P0-3 布局回归）。提案条/撤销条是条件渲染的，高度变化发生在
+  // 提交之后好几秒（Agent 跑完才有回执）—— 渲染后量一次必然量到旧高度，所以用
+  // ResizeObserver 跟着面板自己的尺寸走。
+  //
+  // 写在最近的 .wb-stage 上（选区条与面板是同一个 stage 的两个绝对定位子元素）；
+  // 关掉/卸载时清掉，让 board.css 的默认值重新生效（面板都不在了，不该继续给选区条
+  // 留一个空档）。dock 形态在右栏里、没有 stage → 什么都不做。
+  useEffect(() => {
+    const el = panelRef.current
+    if (!open || !el) return
+    const stage = el.closest('.wb-stage')
+    if (!(stage instanceof HTMLElement)) return
+    const sync = (): void => {
+      const h = Math.round(el.getBoundingClientRect().height)
+      if (h > 0) stage.style.setProperty('--board-ask-h', `${h}px`)
+    }
+    sync()
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    return () => {
+      ro.disconnect()
+      stage.style.removeProperty('--board-ask-h')
+    }
+  }, [open])
+
+  // 「撤销」只在"提案刚落地"这一小段时间里成立：用户接着拖动/加卡片之后，undo() 撤的是
+  // 那一步而不是这次提案 —— 一个写着「撤销」却撤掉别的操作的按钮比没有按钮更糟。
+  useEffect(() => {
+    const unsub = useBoardStore.subscribe((s) => {
+      if (!appliedBoardRef.current || s.board === appliedBoardRef.current) return
+      appliedBoardRef.current = null
+      setUndoable(null)
+    })
+    return unsub
+  }, [])
+
+  const applyProposal = (): void => {
+    const p = proposal
+    if (!p || !p.ok) return
+    const b = useBoardStore.getState()
+    // 与用户拖拽同一条写入口：进历史 + 标脏 + 排保存（保存才会发布新版本）。
+    const res = b.applyOps(p.ops)
+    proposalArmedRef.current = false
+    setProposal(null)
+    if (!res.applied) {
+      // 一条都没落地（Board 已变 / 还没加载好）：不假装成功，也不给撤销入口。
+      b.setAgentNote(t('bd.ask.proposal.applyFailed'))
+      useAppStore.getState().showToast(t('bd.ask.proposal.applyFailed'), 'error')
+      return
+    }
+    appliedBoardRef.current = useBoardStore.getState().board
+    setUndoable({ applied: res.applied })
+    b.setAgentNote('')
+    useAppStore.getState().showToast(t('bd.ask.proposal.appliedNote').replace('{n}', String(res.applied)), 'ok')
+  }
+
+  const cancelProposal = (): void => {
+    // 取消 = 清空提案：画布、历史、磁盘都不动（提案从来没有落过地）。
+    proposalArmedRef.current = false
+    setProposal(null)
+    useBoardStore.getState().setAgentNote('')
+  }
+
+  const undoProposal = (): void => {
+    appliedBoardRef.current = null
+    useBoardStore.getState().undo()
+    setUndoable(null)
+    useAppStore.getState().showToast(t('bd.ask.proposal.undone'), 'ok')
+  }
+
   const refs: SelectionRef[] = htmlRefs.length
     ? htmlRefs
     : selectionRefsForBoard(board, selection, source?.artifactId ?? '')
@@ -159,6 +328,14 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
     const sid = app.activeSessionId ?? null
     const watch = { sid, baseline: sid ? lastAssistantId(app.views[sid]) : -1, at: Date.now() }
     watchRef.current = watch
+    // 新一轮提问 = 旧提案作废：提案是"这一轮的结果"，留着会让用户把上一轮的 op
+    // 应用到已经变过的板上（applyOps 会跳过，但摘要数字会骗人）。
+    proposalBaseRef.current = sid ? lastBlockId(app.views[sid]) : 0
+    proposalSeenRef.current = 0
+    proposalArmedRef.current = true
+    appliedBoardRef.current = null
+    setProposal(null)
+    setUndoable(null)
     app.ask(prompt)
     b.setAgentBusy(true)
     b.setAgentNote('')
@@ -190,6 +367,17 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
       : picked.length
         ? t('bd.ask.selectedElement').replace('{n}', String(picked.length))
         : t('bd.ask.scopeAll')
+  // 提案摘要：生效条数 + 变更节点/连线/标题 + 跳过的条数（全量原因在 title 里）。
+  const summary = proposal
+    ? [
+        t('bd.ask.proposal.applied').replace('{n}', String(proposal.applied)),
+        ...(proposal.changed.nodes ? [t('bd.ask.proposal.nodes').replace('{n}', String(proposal.changed.nodes))] : []),
+        ...(proposal.changed.edges ? [t('bd.ask.proposal.edges').replace('{n}', String(proposal.changed.edges))] : []),
+        ...(proposal.changed.title ? [t('bd.ask.proposal.titleChange')] : []),
+        ...(proposal.skipped.length ? [t('bd.ask.proposal.skipped').replace('{n}', String(proposal.skipped.length))] : []),
+      ].join(' · ')
+    : ''
+
   const scope = htmlRefs.length
     ? 'html_element'
     : artifactNodes.length && artifactNodes.length === picked.length
@@ -200,6 +388,7 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
 
   return (
     <div
+      ref={panelRef}
       className={`wb-ask board-ask${dock ? ' is-dock' : ''}`}
       role="dialog"
       aria-label={t('bd.ask')}
@@ -263,6 +452,66 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
           <SparkleIcon size={15} />
         </button>
       </div>
+
+      {/* 提案条（P0-3）：模型只提了案、还没落地。应用前画布/磁盘都不变，所以这里
+          只给「应用 / 取消」；工具拒绝时只显示原因，不给可点的应用。 */}
+      {proposal ? (
+        <div
+          className={`bd-prop${proposal.ok ? '' : ' is-failed'}`}
+          data-board-proposal="1"
+          data-board-proposal-ok={proposal.ok ? '1' : '0'}
+          data-board-proposal-applied={proposal.applied}
+          data-board-proposal-skipped={proposal.skipped.length}
+          role="group"
+          aria-label={proposal.ok ? t('bd.ask.proposal.title') : t('bd.ask.proposal.failed')}
+        >
+          <div className="bd-prop-head">
+            <span className="bd-prop-title">{proposal.ok ? t('bd.ask.proposal.title') : t('bd.ask.proposal.failed')}</span>
+            {proposal.ok ? (
+              <span className="bd-prop-sum" title={proposal.skipped.join('\n')}>{summary}</span>
+            ) : null}
+          </div>
+          {proposal.ok ? null : (
+            <div className="bd-prop-why">{proposal.message || t('bd.ask.proposal.noOps')}</div>
+          )}
+          <div className="bd-prop-actions">
+            {proposal.ok ? (
+              <button
+                type="button"
+                className="bd-prop-btn is-primary"
+                data-board-proposal-apply="1"
+                onClick={applyProposal}
+              >
+                {t('bd.ask.proposal.apply')}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="bd-prop-btn"
+              data-board-proposal-cancel="1"
+              onClick={cancelProposal}
+            >
+              {t('bd.ask.proposal.cancel')}
+            </button>
+          </div>
+        </div>
+      ) : undoable ? (
+        <div className="bd-prop is-done" data-board-proposal-done="1" role="status">
+          <div className="bd-prop-head">
+            <span className="bd-prop-title">{t('bd.ask.proposal.appliedNote').replace('{n}', String(undoable.applied))}</span>
+          </div>
+          <div className="bd-prop-actions">
+            <button
+              type="button"
+              className="bd-prop-btn"
+              data-board-proposal-undo="1"
+              onClick={undoProposal}
+            >
+              {t('bd.ask.proposal.undo')}
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {note ? <div className="wb-ask-note">{note}</div> : null}
 
