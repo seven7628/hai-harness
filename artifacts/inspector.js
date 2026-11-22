@@ -134,35 +134,31 @@
         'border:1px dashed #2f7bd6;background:rgba(47,123,214,.08);}',
         '.tag{position:fixed;pointer-events:none;font:11px/16px ui-monospace,SFMono-Regular,Menlo,monospace;',
         'color:#fff;background:#2f7bd6;padding:0 4px;border-radius:3px;white-space:nowrap;z-index:4;}',
-        // 选区聚光（D2-B UX）：四块遮罩围出选中元素，左右两侧额外毛玻璃 —— 参考
-        // 设计工具里"把画布压暗、只留当前对象"的聚焦感。pointer-events:none：遮罩
-        // 只负责看，不能把用户的下一次点击吃掉。
-        '.spot{position:fixed;pointer-events:none;z-index:1;background:rgba(5,6,9,.64);',
-        'backdrop-filter:blur(10px) saturate(.72) brightness(.72);',
-        '-webkit-backdrop-filter:blur(10px) saturate(.72) brightness(.72);',
-        'transition:left .14s cubic-bezier(.2,.8,.2,1),top .14s cubic-bezier(.2,.8,.2,1),',
-        'width .14s cubic-bezier(.2,.8,.2,1),height .14s cubic-bezier(.2,.8,.2,1);}',
-        // 左右两侧额外加一层很轻的白色反光 + 更深的毛玻璃：纯压暗在深色页面上会变成
-        // 一块死黑，看不出"玻璃"；这层反光让边缘像被磨砂玻璃盖住（参考图的遮罩质感）。
-        '.spot.side{background:linear-gradient(180deg,rgba(255,255,255,.085),rgba(255,255,255,.018)),',
-        'rgba(5,6,9,.52);backdrop-filter:blur(16px) saturate(.62) brightness(.68);',
-        '-webkit-backdrop-filter:blur(16px) saturate(.62) brightness(.68);',
-        'box-shadow:inset 0 0 64px rgba(255,255,255,.045);}',
-        // 浅色画板：遮罩换成白色磨砂，而不是把深色页面上的黑罩直接盖上去。
-        '.spot.light{background:rgba(253,252,251,.56);',
-        'backdrop-filter:blur(14px) saturate(.80) brightness(1.04);',
-        '-webkit-backdrop-filter:blur(14px) saturate(.80) brightness(1.04);}',
-        '.spot.side.light{background:linear-gradient(180deg,rgba(255,255,255,.78),rgba(255,255,255,.52));',
-        'backdrop-filter:blur(18px) saturate(.75) brightness(1.03);',
-        '-webkit-backdrop-filter:blur(18px) saturate(.75) brightness(1.03);',
-        'box-shadow:inset 0 0 64px rgba(255,255,255,.18);}',
-        '.spot-glow.light{box-shadow:0 28px 80px rgba(0,0,0,.16);}',
-        // 只保留向外扩散的阴影，不画任何 1px 描边：参考图里的选区没有"框"，
-        // 边界由四周遮罩自然形成；再加一圈线就会回到用户不想要的"框住"感。
-        '.spot-glow{position:fixed;pointer-events:none;z-index:2;border-radius:6px;',
-        'box-shadow:0 28px 80px rgba(0,0,0,.36);',
-        'transition:left .14s cubic-bezier(.2,.8,.2,1),top .14s cubic-bezier(.2,.8,.2,1),',
-        'width .14s cubic-bezier(.2,.8,.2,1),height .14s cubic-bezier(.2,.8,.2,1);}',
+        // 选区聚光（D2-B UX，参考图2）：四块遮罩把选区外压暗+毛玻璃，选区内部完全
+        // 透明；**不画蓝底、不画外阴影、不画 1px 框**。边界靠 mask 的 24px 渐变羽化，
+        // 而不是 box-shadow —— 阴影会在选区四周留一圈脏边，正是用户明确否掉的形态。
+        '.spot{position:fixed;pointer-events:none;z-index:1;',
+        'background:rgba(6,7,10,.40);',
+        'backdrop-filter:blur(14px) saturate(.78) brightness(.76);',
+        '-webkit-backdrop-filter:blur(14px) saturate(.78) brightness(.76);',
+        'transition:none;}',
+        // 四条边的羽化方向：靠近选区的一侧渐隐，远离选区的一侧保持遮罩。
+        '.spot.top{-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 24px),transparent);',
+        'mask-image:linear-gradient(to bottom,#000 calc(100% - 24px),transparent);}',
+        '.spot.bottom{-webkit-mask-image:linear-gradient(to top,#000 calc(100% - 24px),transparent);',
+        'mask-image:linear-gradient(to top,#000 calc(100% - 24px),transparent);}',
+        '.spot.left{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 24px),transparent);',
+        'mask-image:linear-gradient(to right,#000 calc(100% - 24px),transparent);}',
+        '.spot.right{-webkit-mask-image:linear-gradient(to left,#000 calc(100% - 24px),transparent);',
+        'mask-image:linear-gradient(to left,#000 calc(100% - 24px),transparent);}',
+        // 浅色画板：白色磨砂，而不是把深色页面的黑罩直接盖上去。
+        '.spot.light{background:rgba(250,249,246,.34);',
+        'backdrop-filter:blur(16px) saturate(.86) brightness(1.03);',
+        '-webkit-backdrop-filter:blur(16px) saturate(.86) brightness(1.03);}',
+        // 不支持 backdrop-filter 的宿主：用更实的底色保证"选区外变暗"仍成立，但
+        // 仍然不引入蓝底/阴影。
+        '@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){',
+        '.spot{background:rgba(6,7,10,.62);}.spot.light{background:rgba(250,249,246,.58);}}',
         // 右键菜单：几何/字号/颜色对齐应用内 .ctx-menu（208px / 8px / 28px 行），
         // 不再是一套独立的 236px 大圆角暖色卡片；颜色由 showContextMenu 按 ink/paper 注入。
         '.hai-ctx{position:fixed;width:208px;padding:4px;box-sizing:border-box;',
@@ -324,17 +320,10 @@
       el.style.height = Math.round(h) + 'px';
       box.appendChild(el);
     }
-    panel('', 0, 0, vw, top);                       // 上
-    panel('', 0, bottom, vw, vh - bottom);          // 下
-    panel('side', 0, top, left, bottom - top);      // 左（毛玻璃）
-    panel('side', right, top, vw - right, bottom - top); // 右（毛玻璃）
-    var glow = document.createElement('div');
-    glow.className = 'spot-glow' + (light ? ' light' : '');
-    glow.style.left = Math.round(left) + 'px';
-    glow.style.top = Math.round(top) + 'px';
-    glow.style.width = Math.round(right - left) + 'px';
-    glow.style.height = Math.round(bottom - top) + 'px';
-    box.appendChild(glow);
+    panel('top', 0, 0, vw, top);                       // 上
+    panel('bottom', 0, bottom, vw, vh - bottom);        // 下
+    panel('left', 0, top, left, bottom - top);          // 左
+    panel('right', right, top, vw - right, bottom - top); // 右
   }
 
   function drawSelection() {
@@ -2062,6 +2051,23 @@
   // 滚动/改窗口大小时菜单的坐标就失效了：收起比让它飘在错的位置好。
   window.addEventListener('scroll', hideContextMenu, true);
   window.addEventListener('resize', hideContextMenu);
+  // 选区/聚光层是 fixed 的，但元素矩形会随滚动/布局变化。不重画就会看到
+  // “框留在原地、内容已经滚走”。滚动事件用 rAF 合并：一次滚动只画一帧，
+  // 捕获阶段覆盖页面内部滚动容器；resize 同样重画。
+  var redrawRaf = 0;
+  function scheduleSelectionRedraw() {
+    if (redrawRaf) {
+      return;
+    }
+    redrawRaf = window.requestAnimationFrame(function () {
+      redrawRaf = 0;
+      if (state.design && state.selected.length) {
+        drawSelection();
+      }
+    });
+  }
+  window.addEventListener('scroll', scheduleSelectionRedraw, true);
+  window.addEventListener('resize', scheduleSelectionRedraw);
 
   window.addEventListener('message', function (ev) {
     var d = ev.data;
@@ -2119,6 +2125,31 @@
     // 当前高亮数量（测试/宿主只读）：多选恢复要证明"亮着的不止最后一个"。
     selectedCount: function () {
       return state.selected.length;
+    },
+    // 聚光层只读探针（测试用）：overlay 在 closed shadow 里，外部 query 不到；
+    // 返回 spots/glow/首个遮罩 top/选区背景，专门钉"四块遮罩、无阴影、无蓝底、跟随滚动"。
+    overlayInfo: function () {
+      if (!overlay) {
+        return { spots: 0, glow: 0, firstTop: null, selBg: '' };
+      }
+      var kids = overlay.box.children || [];
+      var spots = [];
+      var glow = 0;
+      var sel = null;
+      for (var i = 0; i < kids.length; i++) {
+        var c = kids[i];
+        var cls = String(c.className || '');
+        if (cls.indexOf('spot-glow') === 0) glow++;
+        else if (cls.indexOf('spot') === 0) spots.push(c);
+        if (!sel && cls.indexOf('sel') === 0) sel = c;
+      }
+      var first = spots.length ? spots[0].getBoundingClientRect() : null;
+      return {
+        spots: spots.length,
+        glow: glow,
+        firstTop: first ? first.top : null,
+        selBg: sel ? window.getComputedStyle(sel).backgroundColor : '',
+      };
     },
     // 面包屑的屏幕矩形（测试/宿主只读）：段在 closed shadow 里，外部无法 query，
     // 真鼠标点击验证需要这块坐标。

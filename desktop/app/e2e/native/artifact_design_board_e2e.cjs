@@ -198,6 +198,49 @@ async function clickEl(win, selector, { nth = 0, label = selector, timeout = 150
   return { ...r, ...at }
 }
 
+async function realRightClick(win, x, y) {
+  const px = Math.round(x)
+  const py = Math.round(y)
+  const wc = win.webContents
+  wc.sendInputEvent({ type: 'mouseMove', x: px, y: py })
+  await sleep(60)
+  wc.sendInputEvent({ type: 'mouseDown', x: px, y: py, button: 'right', clickCount: 1 })
+  wc.sendInputEvent({ type: 'mouseUp', x: px, y: py, button: 'right', clickCount: 1 })
+}
+
+// Phase 5：产物顶栏已删除，Design 入口在标签右键菜单里（`[data-ctx-design]`）。
+async function openDesign(win) {
+  const tab = await rectOf(win, '.rtab.on')
+  if (!tab) throw new Error('没有激活的产物标签')
+  await realRightClick(win, tab.x, tab.y)
+  await sleep(250)
+  const opened = await hostDom(win)(`return !!document.querySelector('[data-ctx-design]')`)
+  if (!opened) {
+    // macOS 某些组合下 sendInputEvent 的右键不合成 contextmenu；补一次 DOM 事件
+    //（仍走 React 的 onContextMenu，不直接调用菜单动作）。
+    await hostDom(win)(`
+      const el = document.querySelector('.rtab.on')
+      if (!el) return false
+      const r = el.getBoundingClientRect()
+      el.dispatchEvent(new MouseEvent('contextmenu', {
+        bubbles: true, cancelable: true, button: 2, buttons: 2,
+        clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+      }))
+      return true
+    `)
+  }
+  await waitFor(() => hostDom(win)(`const b=document.querySelector('[data-ctx-design]'); return !!b && !b.disabled`), {
+    label: '标签菜单「Design 模式」可用',
+    timeout: 20000,
+  })
+  await clickEl(win, '[data-ctx-design]', { label: '标签菜单 Design 模式' })
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-design-dock]')`), {
+    label: 'Design dock 出现',
+    timeout: 15000,
+  })
+  await sleep(700) // 500ms 是 store 的 ACK 兜底：过了还没开成会自己退回 blocked
+}
+
 // —— 真键盘 ——
 async function realKey(win, keyCode) {
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode })
@@ -299,8 +342,8 @@ async function uiState(win) {
       lintTitle: lint?.getAttribute('title') ?? '',
       lintExpanded: lint?.getAttribute('aria-expanded') ?? '',
       lintNums: [...document.querySelectorAll('.at-lint .at-lint-num')].map((x) => num(x)),
-      designPressed: document.querySelector('.at-design')?.getAttribute('aria-pressed') ?? '',
-      version: document.querySelector('.artifact-toolbar .at-ver')?.textContent?.trim() ?? '',
+      designPressed: document.querySelector('[data-design-dock]') ? 'true' : 'false',
+      version: document.querySelector('[data-design-version]')?.textContent?.trim() ?? '',
       menu: document.querySelector('.at-board-pop')
         ? {
             id: document.querySelector('.at-board-pop').id || '',
@@ -400,8 +443,8 @@ async function run(win) {
     return { id: c.getAttribute('data-artifact-id') }
   `)
   check('点产物卡片（打开的是种子产物）', card && card.id === seeded.id, `期望 ${seeded.id}，实际 ${card && card.id}`)
-  await waitFor(() => hostDom(win)(`return !!document.querySelector('.artifact-toolbar')`), {
-    label: '产物工具条',
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('.file-preview') && !!document.querySelector('.browser-shot')`), {
+    label: '产物预览面',
     timeout: 30000,
   })
   // 原生预览真的建起来了（否则后面的可见性探针没有意义）。
@@ -417,6 +460,22 @@ async function run(win) {
     embedProbe(srcPath).url)
   await shotPreview(srcPath, 'preview-home')
 
+  // Phase 5：顶栏已删，Design 入口在标签右键菜单；dock 同时承载画板切换 / lint / 版本。
+  console.log('\n[3.5/6] 标签右键菜单 → Design dock')
+  await openDesign(win)
+  const designOn = await waitFor(async () => {
+    const s = await uiState(win)
+    return s.designPressed === 'true' ? s : null
+  }, { label: 'Design dock 保持开启', timeout: 10000 })
+  check('设计模式保持开启（没有被 ACK 超时打回 blocked）', designOn.designPressed === 'true', designOn.designPressed)
+  const inspector = await waitFor(() => previewEval(srcPath, `
+    const i = window.__HAI_INSPECTOR__
+    return i ? { has: true, enabled: i.isEnabled?.() ?? null, design: i.isDesign?.() ?? null } : null
+  `), { label: 'Inspector 注入', timeout: 20000 })
+  check('预览页 Inspector 已注入且处于 design',
+    inspector.has === true && inspector.enabled === true && inspector.design === true, JSON.stringify(inspector))
+  await shot(win, 'design-on')
+
   console.log('\n[4/6] 画板切换器：菜单 → Pricing → 再切回 Home')
   const base = await waitFor(async () => {
     const s = await uiState(win)
@@ -430,7 +489,7 @@ async function run(win) {
     console.log('  · 诊断：.at-boards 未渲染 —— 设计能力对象里没有 boards'
       + '（desktop/app/electron/main.ts 的 artifactDesignOf / preload 的 ArtifactDesignInfoWire 白名单）')
   }
-  check('工具条出现画板切换器', base.hasSwitcher === true,
+  check('dock 出现画板切换器', base.hasSwitcher === true,
     base.hasSwitcher ? '' : '设计能力对象里没有 boards（见上一条诊断）')
   check('切换器显示当前板 Home', base.switcherLabel === 'Home', base.switcherLabel)
   check('切换器 aria-label 带当前板名', /Home/.test(base.switcherAria), base.switcherAria)
@@ -438,23 +497,6 @@ async function run(win) {
   check('切换器是 menu 形态（aria-haspopup=menu）', base.switcherHaspopup === 'menu', base.switcherHaspopup)
   check('lint 徽标出现', base.hasLint === true)
   check('版本号是 v1', base.version === `v${seeded.version}`, base.version)
-
-  // 设计模式：真鼠标点「设计」，等 inspector_enabled（按钮按下 ≠ 页面接管）。
-  await clickEl(win, '.at-design', { label: '设计按钮' })
-  await waitFor(() => hostDom(win)(`
-    const b = document.querySelector('.at-design')
-    return !!b && b.getAttribute('aria-pressed') === 'true' && !b.disabled
-  `), { label: '设计模式开启（aria-pressed=true）', timeout: 10000 })
-  await sleep(700) // 500ms 是 store 的 ACK 兜底：过了还没开成会自己退回 blocked
-  const designOn = await uiState(win)
-  check('设计模式保持开启（没有被 ACK 超时打回 blocked）', designOn.designPressed === 'true', designOn.designPressed)
-  const inspector = await waitFor(() => previewEval(srcPath, `
-    const i = window.__HAI_INSPECTOR__
-    return i ? { has: true, enabled: i.isEnabled?.() ?? null, design: i.isDesign?.() ?? null } : null
-  `), { label: 'Inspector 注入', timeout: 20000 })
-  check('预览页 Inspector 已注入且处于 design',
-    inspector.has === true && inspector.enabled === true && inspector.design === true, JSON.stringify(inspector))
-  await shot(win, 'design-on')
 
   // 打开画板菜单：真鼠标点触发钮。
   const trigger = await clickEl(win, '.at-boards', { label: '画板切换器' })
@@ -610,7 +652,7 @@ async function run(win) {
   await clickEl(win, '.at-lint', { label: 'lint 徽标（第二次）' })
   await waitFor(async () => (await uiState(win)).pop !== null, { label: '浮层再次打开', timeout: 15000 })
   await waitFor(() => embedProbe(srcPath)?.shown === false, { label: '浮层再次隐藏预览', timeout: 10000 })
-  const outside = await clickEl(win, '.at-kind', { label: '浮层外（类型 chip）' })
+  const outside = await clickEl(win, '[data-design-kind]', { label: '浮层外（类型 chip）' })
   console.log(`  · 外部点击 @ (${outside.x}, ${outside.y})`)
   await waitFor(async () => (await uiState(win)).pop === null, { label: '外部点击关闭浮层', timeout: 10000 })
   await waitFor(() => embedProbe(srcPath)?.shown === true, { label: '外部点击后预览恢复', timeout: 10000 })
@@ -657,7 +699,7 @@ app.whenReady().then(async () => {
           text: document.body.innerText.slice(0, 1800),
           sessions: [...document.querySelectorAll('.session-item')].map((x) => x.className + ':' + (x.textContent || '').trim().slice(0, 40)),
           toasts: [...document.querySelectorAll('.toast, [class*=toast]')].map((x) => (x.textContent || '').trim()).slice(0, 6),
-          toolbar: document.querySelector('.artifact-toolbar')?.innerText || '',
+          toolbar: document.querySelector('[data-design-dock]')?.innerText || '',
           bridge: document.querySelector('[class*=bridge]')?.textContent || '',
         })`, true)
         console.error('\n[debug] ' + JSON.stringify(dump, null, 2))

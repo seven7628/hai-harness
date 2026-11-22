@@ -39,26 +39,12 @@ function isOfficeSourcePath(p?: string): boolean {
   return !!p && /\.(docx|docm|doc|pptx|pptm|ppt|xlsx|xlsm|xls)$/i.test(p)
 }
 
-// 设计按钮的 title：原因码 → 文案。未知原因码（后端新增档位而前端还没翻）回退到
-// 「页面禁止注入选择器」这句通用原因 —— 显示 `artifacts.design.reason.XXX` 这种键名
-// 比没有说明更糟（用户会以为界面坏了）。
-function designReasonText(reason: string, t: (key: string) => string): string {
-  const key = `artifacts.design.reason.${reason}`
-  const s = t(key)
-  return s === key ? t('artifacts.design.blocked') : s
-}
 
 export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   const t = useT()
   // —— R06c：原先由 RightPanel 传入的四样东西，各归其位（取值不变）——
   // 沉浸（隐藏标签条）：RP 里只有这一个消费者 → 内部 state。切标签不重置（组件不重挂载）。
   const [immersive, setImmersive] = useState(false)
-  // 画板切换浮层是否打开（D3-A Slice 6a）：原生视图恒合成在窗口 DOM 之上，
-  // 浮层（portal 到 body 的 fixed 面板）同样会被预览画面盖住 —— 打开期间先隐藏视图，
-  // 与面板级菜单（menuOpen）同一口径。
-  const [boardMenuOpen, setBoardMenuOpen] = useState(false)
-  // 同一口径：lint 浮层也 portal 到 body，原生视图会盖住它。
-  const [lintPopoverOpen, setLintPopoverOpen] = useState(false)
   const toolbarHidden = immersive
   const onToggleTabs = useCallback(() => setImmersive((v) => !v), [])
   // 右栏是否展开：可见性仲裁的输入。**挂载期间恒为 true** —— RightPanel 在 !rightExpanded 时
@@ -67,6 +53,10 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   const panelVisible = useAppStore((s) => s.rightExpanded)
   // 面板级菜单（⌄ / ＋ / 标签右键）：RP 的 `menu !== null || ctx !== null` 镜像（R06c 上移）。
   const menuOpen = useAppStore((s) => s.panelMenuOpen)
+  // Design dock 里的画板切换 / lint 浮层是 portal 到 body 的 fixed 面板；原生视图恒在
+  // DOM 之上，打开期间必须先 hide，否则浮层会被预览画面盖住（与标签右键菜单同一道闸门）。
+  const [boardMenuOpen, setBoardMenuOpen] = useState(false)
+  const [lintPopoverOpen, setLintPopoverOpen] = useState(false)
   // 回退（MCP 页列表）模式的目标页：由**激活标签**派生（平移前是 RP 传的 activePageId prop）。
   const activePageId = tab.pageId
   const plugins = useAppStore((s) => s.plugins)
@@ -327,26 +317,11 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   // 否则用户会重复点（第二次点击被当成"退出"）。
   const designOn = !!design && (design.wanted || design.enabled)
   const toggleDesign = useAppStore((s) => s.toggleArtifactDesign)
+  const designInfo = useAppStore((s) => (tab.srcPath ? s.artifactSelectionInfo[tab.srcPath] : undefined))
+  // 版本号只认视图条目（打开预览时由 bridge 写入）：标签 srcPath 上的 `@vN` 是**钉住**
+  // 的版本，跟随时它会落后于 latest，dock 要显示"我现在看的这一版"。
   const viewMeta = useAppStore((s) => (tab.srcPath ? s.artifactViewMeta[tab.srcPath] : undefined))
-  const exportArtifact = useAppStore((s) => s.exportArtifact)
-  const art = artifactIdOfSrc(tab.srcPath)
-  // 版本号：钉住的版本优先（打开时写下的 meta）→ 该产物当前 latest → srcPath 里的 @vN。
-  // 三者都没有（库还没拉到）时显示 v0 —— 宁可显示一个明显不对劲的数字，也不假装有版本号。
-  const artLatest = art ? (artifacts.items.find((it) => it.id === art.id)?.latest ?? 0) : 0
-  const versionLabel = viewMeta?.version && viewMeta.version > 0 ? viewMeta.version : (artLatest || art?.version || 0)
-  // 按钮置灰时必须说清原因（§5.1 disabled 档）：没有能力信息（老桥/浏览器 mock）也要有话说。
-  const designTitle = !design
-    ? t('artifacts.design.reason.UNKNOWN')
-    : design.inspector === 'blocked'
-      ? t('artifacts.design.blocked')
-      : designReasonText(design.capability.reason, t)
-  // 导出入口：产物标签里导出**这一版**的 HTML 单文件（其它格式在产物管理页，导出逻辑共用
-  // store.exportArtifact —— 成功 toast + 访达定位只有一份）。不做下拉菜单：原生视图恒合成在
-  // DOM 之上，工具条里的浮层会被画面盖住（lib/uiOverlay 的闸门只认宿主矩形被压住的情况）。
-  const onExportArtifact = () => {
-    if (!art) return
-    void exportArtifact(art.id, 'html', versionLabel > 0 ? versionLabel : undefined)
-  }
+  const versionLabel = String(viewMeta?.version ?? artifactIdOfSrc(tab.srcPath)?.version ?? '')
   // —— M6：地址栏跟随激活视图 URL（store 层已全局订阅 embed-nav；用户输入中不打断）——
   const navUrl = nav?.url ?? ''
   useEffect(() => {
@@ -423,57 +398,14 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
               工具条占掉的高度会让视图自动下移，不会盖住按钮。
               `.browser-toolbar` 的类名保留（同一行 flex 布局），另加 `artifact-toolbar` 供
               后续样式按产物细调 —— 这一轮不改 CSS 文件。 */}
-          {!toolbarHidden && isArtifact && (
-            <div className="browser-toolbar artifact-toolbar" role="toolbar" aria-label={t('artifacts.tab.title')}>
-              <button className="at-action" onClick={() => onToggleTabs?.()} aria-label={t('rp.browser.hideTabs')} title={t('rp.browser.hideTabs')}>
-                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="m4 10 4-4 4 4" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
-              </button>
-              <span className="at-kind doc-chip-size" title={designTitle}>
-                {design?.capability.type || 'html'}
-              </span>
-              <span className="at-ver doc-chip-size mono" title={t('artifacts.page.versionN').replace('{n}', String(versionLabel))}>
-                v{versionLabel}
-              </span>
-              {/* D3-A Slice 6a：多板产物的画板切换。紧贴版本号（"我在看哪一版/哪一块板"
-                  是同一类身份信息）；单板时它退化成静态 chip，不占 Tab 位。 */}
-              {tab.srcPath ? (
-                <ArtifactBoardSwitcher srcPath={tab.srcPath} onOpenChange={setBoardMenuOpen} />
-              ) : null}
-              {/* D3-A Slice 6b：tokens lint 徽标。只在 design + 有版本号时出现（判定在
-                  组件里，工具条不写"不可用"提示）。紧贴画板切换：两者都是"这一版/这一块
-                  板对不对"的同一类信息。浮层打开期间要隐藏原生视图（lintPopoverOpen）。 */}
-              {tab.srcPath ? (
-                <ArtifactLintBadge srcPath={tab.srcPath} onOpenChange={setLintPopoverOpen} />
-              ) : null}
-              <span className="at-sep" aria-hidden="true" />
-              <button
-                className={`at-design${designOn ? ' on' : ''}`}
-                aria-pressed={designOn}
-                aria-label={designOn ? t('artifacts.design.on') : t('artifacts.design.toggle')}
-                disabled={!design || design.capability.mode === 'none' || design.busy}
-                title={designTitle}
-                onClick={() => {
-                  if (tab.srcPath) void toggleDesign(tab.srcPath)
-                }}
-              >
-                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="m3 11.8.5-2.6 6.9-6.9a1.2 1.2 0 0 1 1.7 0l1.6 1.6a1.2 1.2 0 0 1 0 1.7l-6.9 6.9-2.6.5Z" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" /><path d="m9.7 3.7 2.6 2.6" fill="none" stroke="currentColor" strokeWidth="1.2" /></svg>
-                <span>{design?.busy ? '…' : t('artifacts.design.toggle')}</span>
-              </button>
-              <span className="at-spacer" />
-              <button className="at-action" onClick={onExportArtifact} title={t('artifacts.page.exportHtml')} aria-label={t('artifacts.page.export')}>
-                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 2v7m0 0 2.7-2.7M8 9 5.3 6.3M3 11.5v1A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5v-1" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" /></svg>
-              </button>
-              <button className="at-action" onClick={() => void bridge?.embedReload()} aria-label={t('browser.nav.reload')} title={t('browser.nav.reload')}>
-                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.8v3.4h-3.4" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" /></svg>
-              </button>
-            </div>
-          )}
+          {/* 产物标签不再有独立顶栏：版本/设计/导出/刷新都收进标签右键菜单
+              （用户口径「上层边框没必要，可以做到 tab 上」）。这里只保留 `.browser-shot`
+              与底部 Design dock；原生视图的矩形仍由 shotRef 量。 */}
           {/* D2-A 属性面板：设计模式开 + 恰好一个元素选中时才出现（可见性由页面自己的
-              selectionInfo 决定，不看全局 chip —— chip 是跨产物共享的）。放在工具条与
-              `.browser-shot` 之间，占掉的高度会让原生视图自动下移，不盖住面板。 */}
-          {!toolbarHidden && isArtifact && tab.srcPath && designOn && (
-            <ArtifactDesignPanel srcPath={tab.srcPath} />
-          )}
+              selectionInfo 决定，不看全局 chip —— chip 是跨产物共享的）。**放在
+              `.browser-shot` 之后**：原生视图的矩形由 embedRectOf(shotRef) 量，面板
+              占掉底部高度会让视图自动缩短，所以面板不会被视图盖住；同时它看起来是
+              底部悬浮的编辑面板，而不是顶栏下方一条大边框。 */}
           {embeddedMode && aiActive && lastAction && <div className="btab-action mono">{lastAction}</div>}
           {/* R08d：降级横幅。放在 .browser-shot **之上**：原生视图的矩形由 embedRectOf(shotRef)
               量出，横幅占掉的高度会自动让视图下移（不会盖住横幅）。 */}
@@ -559,6 +491,36 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
               </div>
             )}
           </div>
+          {designOn && isArtifact && tab.srcPath && (
+            <div className="design-dock" data-design-dock="1">
+              <div className="design-dock-bar artifact-toolbar">
+                <span className="design-dock-dot" aria-hidden="true" />
+                <span className="design-dock-title">{t('artifacts.design.mode')}</span>
+                <span className="design-dock-kind" data-design-kind="1">{design?.capability.type || 'html'}</span>
+                <span className="design-dock-ver mono" data-design-version="1" title={t('artifacts.page.versionN').replace('{n}', versionLabel)}>
+                  v{versionLabel}
+                </span>
+                <span className="design-dock-hint">
+                  {designInfo?.selector || t('artifacts.design.pick')}
+                </span>
+                {tab.srcPath ? (
+                  <ArtifactBoardSwitcher srcPath={tab.srcPath} onOpenChange={setBoardMenuOpen} />
+                ) : null}
+                {tab.srcPath ? (
+                  <ArtifactLintBadge srcPath={tab.srcPath} onOpenChange={setLintPopoverOpen} />
+                ) : null}
+                <button
+                  type="button"
+                  className="design-dock-exit"
+                  data-design-exit="1"
+                  onClick={() => void toggleDesign(tab.srcPath!)}
+                >
+                  {t('artifacts.design.exit')}
+                </button>
+              </div>
+              {!toolbarHidden && <ArtifactDesignPanel srcPath={tab.srcPath} />}
+            </div>
+          )}
         </>
       )}
     </div>
