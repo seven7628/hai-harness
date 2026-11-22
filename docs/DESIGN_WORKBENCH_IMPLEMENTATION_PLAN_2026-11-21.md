@@ -1582,19 +1582,19 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | Design Mode 收口 | 宿主零 chrome；唯一常驻 UI = 页面底部 toolbar；属性面板仅文本工具临时展开；Ask/评论/退出走 `design_action`；选区内部呼吸高亮 | `b3b4f31` |
 | P0-4 版本语义 | `version=0` = follow latest，`>0` = pin；节点/封面/FocusView/Ask 用有效版本；Board 顶栏历史时间线，恢复旧版发布为新版本 | `673cab4` |
 | LiveView 技术方案 | 800 行实现级文档，Q1–Q6 已按推荐默认拍板；实现排最后 | `372bdd2` |
+| P1-9 冲突 diff / 逐条解决 | VERSION_CONFLICT 就地展开逐 op diff（本地 vs 最新值），勾选/全选/一次 rebase/放弃回 latest；桥按版本库现值回 `conflict.rows` | `4ba4350`（merge `b972854`） |
+| P1-6 节点生命周期 | 版本回收 / 入口失效 / 快照过期三态健康检查；节点角标 + 单节点刷新/切最新/换入口；顶栏「刷新全部过期」；只重取元数据，不改 board.json、不自动删节点 | `9b3f775` + `bfdf16e`（merge `9e9e2ab`） |
 
 ### 12.2 进行中（worktree 隔离）
 
-| 任务 | worktree | 状态 | 主会话验收门槛 |
-|---|---|---|---|
-| P1-9 冲突 diff / 逐条解决 | `.go-code/worktrees/p1-9-conflict-diff` | 子智能体实现中 | rebase 到 main；冲突面板单测/tsc/eslint；Design E2E |
-| P1-6 节点生命周期 | `.go-code/worktrees/p1-6-node-lifecycle` | 子智能体实现中 | 健康状态单测；Board E2E；无自动删节点 |
+当前无。P1-9 / P1-6 已合并；下一批从 P1-5 开始。
 
 ### 12.3 排队（按顺序，避免热点冲突）
 
 | 顺序 | 任务 | 主要文件 | 说明 |
 |---|---|---|---|
-| 1 | P1-5 产物拖入 Board / 添加时选版本 / 搜索过滤 | BoardPage、useBoardStore、BoardCanvas、ArtifactsPage | 等 P1-6/P1-9 合并后开 worktree |
+| 0 | **临时插入**：统一 toolbar 视觉 | BoardPage、board.css、WhiteboardToolbar、whiteboard.css、artifacts/inspector.js | 以 Board 选区条 `.board-selbar` 为唯一基准；先于 P1-5（同占 BoardPage/board.css） |
+| 1 | P1-5 产物拖入 Board / 添加时选版本 / 搜索过滤 | BoardPage、useBoardStore、BoardCanvas、ArtifactsPage | P1-6/P1-9 已合并；等 toolbar 任务合并后开 worktree |
 | 2 | P1-10 Board 标题/描述/模板/复制板 | BoardPage、useBoardStore、board.go | 与 P1-5 串行 |
 | 3 | P2-11 性能：pan 不写 store / memo / 大板虚拟化 | BoardCanvas、useBoardStore | 与 P1-5/P1-10 串行 |
 | 4 | P2-12 可访问性 / 键盘 | BoardCanvas、BoardPage、board.css | 与 P2-11 串行 |
@@ -1622,5 +1622,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 ### 12.6 当前验收证据
 
 - Electron 原生 E2E 全绿：Toolbar / Design / Design-Host / Design-Board / Board / Board-Ask / Edges / Export / Whiteboard。
+- 2026-11-22 P1-9：`test-artifact-design` 145 项、`go test ./desktop/bridge -run ArtifactDesign`、`tsc`、Design 原生 E2E 全通过。
+- 2026-11-22 P1-6：`test-board` 123 / `test-board-store` 22 / `test-board-ops` 25（113 断言）/ `test-board-ask` 13（58 断言）、`go test ./desktop/bridge -run 'ArtifactGet|ManifestKeys'`、`go test ./artifacts`、Board 原生 E2E 全通过；E2E 的框选/滚动探针改为等首帧，避免系统忙时假红。
 - 单测：`test:board` / `test:board-store` / `test:board-ops` / `test:board-ask` / `test:artifact-design` / `test:artifact-tab` / `test:artifact-selection` / `test:whiteboard*`。
 - `npx tsc --noEmit` 0 error；Go `Board|PreviewHostDesignAction` 测试通过。
