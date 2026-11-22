@@ -318,9 +318,27 @@ const (
 	// 缺省 = 不校验（首次保存/明确覆盖）。写的是**源码** `board.json`，新版本一律经
 	// Store.PublishCollected 产生 —— 与 artifact_cmd_publish 同一条写序，失败回滚旧字节。
 	//
-	// 为什么不给 Agent 加一条 board_apply 工具：模型侧用 write_file + artifact_publish
-	// 已经够（InferType 认 board.json），Phase 1 只做 get/save；结构化 BoardOp 是 Phase 3。
+	// 只改布局/连线的编辑走 CmdArtifactBoardApply（结构化 op），不要让 Agent 用
+	// write_file 重写整份文档：那会把"这一版没看到的字段"用旧值盖回去。
 	CmdArtifactBoardSave Command = "artifact_cmd_board_save"
+
+	// CmdArtifactBoardApply 对 Board 应用一组结构化 BoardOp 并发布新版本（Phase 4，计划 §6.1）。
+	//
+	// 写类：入参 {workspace, id, base_version?, ops:[BoardOp], session_id?}。服务端读
+	// **指定/Latest 版本**的 board.json（与 board_get 同一读序）→ ApplyBoardOps →
+	// ValidateBoardDoc → 与 board_save 同一写序（原子写 + 回滚 + CollectClosure +
+	// PublishCollected + artifact_published）。回 {ok, version, versionId, entry,
+	// applied, skipped, based_on_version}。
+	//
+	// 失败码：BAD_REQUEST（ops 形状不对/一条都没生效/不是 board 产物/入口不是 board.json）、
+	// BOARD_INVALID（这一版文档本身坏了）、BOARD_NOT_FOUND（这一版没有 board.json）、
+	// VERSION_CONFLICT（base_version 过期，带 current_version）。
+	//
+	// 为什么 apply 与 save 分成两条命令而不是让前端"读出来 → 改 → 整份写回"：Board 是
+	// 多人（用户 + Agent）同时改的文档，整份写回必然互相覆盖；op 是相对编辑，冲突面只有
+	// 被点名的那个节点/连线。Agent 侧的对应工具是 board_apply（tools/builtin/board.go），
+	// 两者共用 artifacts.ApplyBoardOps —— 语义只有一份。
+	CmdArtifactBoardApply Command = "artifact_cmd_board_apply"
 
 	// CmdArtifactPreviewEvalResult 预览视图内 JS 求值的**回包**（内部命令，仅渲染层用）。
 	//

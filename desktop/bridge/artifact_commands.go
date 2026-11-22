@@ -151,6 +151,8 @@ func (m *manager) dispatchArtifactCommands(c command) bool {
 		m.artifactCmdBoardGet(c)
 	case CmdArtifactBoardSave:
 		m.artifactCmdBoardSave(c)
+	case CmdArtifactBoardApply:
+		m.artifactCmdBoardApply(c)
 	case CmdArtifactPreviewEvalResult:
 		m.artifactCmdPreviewEvalResult(c)
 	case CmdArtifactPreviewShotResult:
@@ -2485,37 +2487,9 @@ func (m *manager) artifactCmdDocGet(c command, spec artifactDocCommand) {
 		m.respCode(c, false, "这个产物还没有任何版本", codeArtifactVersionGone, nil)
 		return
 	}
-	man, merr := st.ReadManifest(id, version)
-	if merr != nil {
-		artifactRespErr(c, m, merr)
+	b, man, ok := m.artifactDocVersionBytes(c, spec, st, a, version)
+	if !ok {
 		return
-	}
-	// manifest 的键是**工作区相对**路径，spec.file 只是文件名：拼上根目录才是
-	// 版本里的那个键（ReadVersionFile 不做"入口目录相对 → 工作区相对"的换算）。
-	rel := path.Join(spec.rootFor(a.Entry), spec.file)
-	b, rerr := st.ReadVersionFile(id, version, rel)
-	if rerr != nil {
-		if errors.Is(rerr, artifacts.ErrFileNotFound) {
-			m.respCode(c, false, "这一版里没有 "+rel+"（不是"+spec.label+"版本）", spec.notFoundCode, nil)
-			return
-		}
-		artifactRespErr(c, m, rerr)
-		return
-	}
-	if !json.Valid(b) {
-		// 文档坏了（手改过源码、或被别的路径发布进来的非 JSON）：不能当 json.RawMessage
-		// 塞进回包 —— writeLine 的 json.Marshal 会失败，那条响应会**静默消失**，
-		// 前端永远等不到回包（比一个明确的错误码糟得多）。
-		m.respCode(c, false, spec.file+" 不是合法 JSON，无法作为"+spec.getNoun+"返回", spec.notFoundCode, nil)
-		return
-	}
-	if spec.validateGet != nil {
-		if verr := spec.validateGet(b); verr != nil {
-			// fail closed：字节读得出来不等于能用。前端拿到坏文档会按缺省值画出半块
-			// 板子，用户再保存一次就把坏文档固化了。
-			m.respCode(c, false, spec.file+" 不合法: "+verr.Error(), spec.invalidCode, nil)
-			return
-		}
 	}
 	m.resp(c, true, "", map[string]any{
 		"ok":        true,
@@ -2551,8 +2525,7 @@ func (m *manager) artifactCmdDocSave(c command, spec artifactDocCommand) {
 	if rawID == "" {
 		rawID = strings.TrimSpace(str(c.Payload, "artifact_id"))
 	}
-	id := artifacts.ArtifactID(rawID)
-	if id == "" {
+	if strings.TrimSpace(rawID) == "" {
 		m.respCode(c, false, "id 为空", codeArtifactBadRequest, nil)
 		return
 	}
@@ -2567,32 +2540,8 @@ func (m *manager) artifactCmdDocSave(c command, spec artifactDocCommand) {
 		m.respCode(c, false, verr.Error(), codeArtifactBadRequest, nil)
 		return
 	}
-	if err := m.artifactWriteGate(ws); err != nil {
-		artifactRespErr(c, m, err)
-		return
-	}
-	st, serr := m.artifactStore(ws)
-	if serr != nil {
-		m.respCode(c, false, "打开产物库失败: "+serr.Error(), codeArtifactBadRequest, nil)
-		return
-	}
-	a, gerr := st.Get(id)
-	if gerr != nil {
-		artifactRespErr(c, m, gerr)
-		return
-	}
-	if a.WSKey != wsKey {
-		m.respCode(c, false, "产物不存在: "+rawID, codeArtifactNotFound, nil)
-		return
-	}
-	if a.Type != spec.typ {
-		m.respCode(c, false, "这个产物不是"+spec.label+"（type="+a.Type+"），不能写入"+spec.writeTarget, codeArtifactBadRequest, nil)
-		return
-	}
-	if spec.entryOK != nil && !spec.entryOK(a.Entry) {
-		// 入口不是文档文件：写盘位置由 BoardRootFor(entry) 推导，保存会成功但产物
-		// 永远处于"声明入口 ≠ 文档入口"的状态。这不是可修的数据，只能重新发布。
-		m.respCode(c, false, "产物入口不是 "+spec.file+"（entry="+a.Entry+"），不能保存"+spec.writeTarget, codeArtifactBadRequest, nil)
+	st, a, ok := m.artifactDocTarget(c, spec, ws, wsKey, rawID)
+	if !ok {
 		return
 	}
 	base := intNum(c.Payload, "base_version", 0)
@@ -2601,6 +2550,104 @@ func (m *manager) artifactCmdDocSave(c command, spec artifactDocCommand) {
 			map[string]any{"current_version": a.Latest})
 		return
 	}
+	m.artifactDocCommit(c, spec, ws, wsKey, st, a, doc, nil)
+}
+
+// artifactDocTarget 写类文档命令的公共前置：只读闸 → 版本库 → 产物 → 类型 → 入口名。
+//
+// 顺序是契约的一部分：先过只读闸（另一个窗口在写 → READONLY，连版本库都不打开），
+// 再看产物在不在（NOT_FOUND），最后才是"这不是 Board"（BAD_REQUEST）。失败时已经发过
+// 响应，调用方直接 return。
+//
+// save 与 board_apply 共用：两条命令的差别只在"文档字节从哪来"，前置判定必须只有一份
+// —— 复制之后，某次给 save 补的检查不会自动出现在 apply 上（"save 拒绝、apply 放行"
+// 是能把坏文档写进版本库的那种分叉）。
+func (m *manager) artifactDocTarget(c command, spec artifactDocCommand, ws, wsKey, rawID string) (*artifacts.Store, artifacts.Artifact, bool) {
+	if err := m.artifactWriteGate(ws); err != nil {
+		artifactRespErr(c, m, err)
+		return nil, artifacts.Artifact{}, false
+	}
+	st, serr := m.artifactStore(ws)
+	if serr != nil {
+		m.respCode(c, false, "打开产物库失败: "+serr.Error(), codeArtifactBadRequest, nil)
+		return nil, artifacts.Artifact{}, false
+	}
+	a, gerr := st.Get(artifacts.ArtifactID(rawID))
+	if gerr != nil {
+		artifactRespErr(c, m, gerr)
+		return nil, artifacts.Artifact{}, false
+	}
+	if a.WSKey != wsKey {
+		m.respCode(c, false, "产物不存在: "+rawID, codeArtifactNotFound, nil)
+		return nil, artifacts.Artifact{}, false
+	}
+	if a.Type != spec.typ {
+		m.respCode(c, false, "这个产物不是"+spec.label+"（type="+a.Type+"），不能写入"+spec.writeTarget, codeArtifactBadRequest, nil)
+		return nil, artifacts.Artifact{}, false
+	}
+	if spec.entryOK != nil && !spec.entryOK(a.Entry) {
+		// 入口不是文档文件：写盘位置由 BoardRootFor(entry) 推导，保存会成功但产物
+		// 永远处于"声明入口 ≠ 文档入口"的状态。这不是可修的数据，只能重新发布。
+		m.respCode(c, false, "产物入口不是 "+spec.file+"（entry="+a.Entry+"），不能保存"+spec.writeTarget, codeArtifactBadRequest, nil)
+		return nil, artifacts.Artifact{}, false
+	}
+	return st, a, true
+}
+
+// artifactDocVersionBytes 读一个版本里的文档字节（board_get 与 board_apply 共用）。
+//
+// 判定顺序固定（每一种失败都有独立的码）：
+//  1. 版本必须在 —— VERSION_GONE（被保留策略回收）；
+//  2. <file> 必须在**这一版的快照里** —— notFoundCode；
+//  3. 字节必须是合法 JSON；spec.validateGet 非 nil 时还要通过文档校验 ——
+//     文档在但内容不合法 → invalidCode（fail closed，绝不把坏文档当 ok 回给调用方）。
+//
+// 失败时已经发过响应，调用方直接 return。
+func (m *manager) artifactDocVersionBytes(c command, spec artifactDocCommand, st *artifacts.Store, a artifacts.Artifact, version int) ([]byte, artifacts.ArtifactVersion, bool) {
+	man, merr := st.ReadManifest(a.ID, version)
+	if merr != nil {
+		artifactRespErr(c, m, merr)
+		return nil, artifacts.ArtifactVersion{}, false
+	}
+	// manifest 的键是**工作区相对**路径，spec.file 只是文件名：拼上根目录才是
+	// 版本里的那个键（ReadVersionFile 不做"入口目录相对 → 工作区相对"的换算）。
+	rel := path.Join(spec.rootFor(a.Entry), spec.file)
+	b, rerr := st.ReadVersionFile(a.ID, version, rel)
+	if rerr != nil {
+		if errors.Is(rerr, artifacts.ErrFileNotFound) {
+			m.respCode(c, false, "这一版里没有 "+rel+"（不是"+spec.label+"版本）", spec.notFoundCode, nil)
+			return nil, man, false
+		}
+		artifactRespErr(c, m, rerr)
+		return nil, man, false
+	}
+	if !json.Valid(b) {
+		// 文档坏了（手改过源码、或被别的路径发布进来的非 JSON）：不能当 json.RawMessage
+		// 塞进回包 —— writeLine 的 json.Marshal 会失败，那条响应会**静默消失**，
+		// 前端永远等不到回包（比一个明确的错误码糟得多）。
+		m.respCode(c, false, spec.file+" 不是合法 JSON，无法作为"+spec.getNoun+"返回", spec.notFoundCode, nil)
+		return nil, man, false
+	}
+	if spec.validateGet != nil {
+		if verr := spec.validateGet(b); verr != nil {
+			// fail closed：字节读得出来不等于能用。前端拿到坏文档会按缺省值画出半块
+			// 板子，用户再保存一次就把坏文档固化了。
+			m.respCode(c, false, spec.file+" 不合法: "+verr.Error(), spec.invalidCode, nil)
+			return nil, man, false
+		}
+	}
+	return b, man, true
+}
+
+// artifactDocCommit 文档写序（§5.7 唯一写序）：路径校验 → 备份旧字节 → 原子写 →
+// 闭包 → 发布 → 失败回滚 → 预览 reload → artifact_published → 回执。
+//
+// save（前端交整份文档）与 board_apply（服务端算文档）共用：两条命令的差别只在
+// "doc 字节从哪来"。写序必须只有一份 —— "保存会回滚、apply 不回滚"这种分叉，是用户
+// 真的会丢数据的地方。
+//
+// extra 是回执里额外的字段（apply 的 applied/skipped）；nil = 只有 save 的四件套。
+func (m *manager) artifactDocCommit(c command, spec artifactDocCommand, ws, wsKey string, st *artifacts.Store, a artifacts.Artifact, doc []byte, extra map[string]any) {
 	// 写盘位置由入口推导（rootFor 是唯一实现），再过一次工作区包含校验：
 	// 产物 entry 来自版本库的 meta.json，而 meta 在磁盘上（用户可改），不能默认它干净。
 	rel := path.Join(spec.rootFor(a.Entry), spec.file)
@@ -2674,12 +2721,16 @@ func (m *manager) artifactCmdDocSave(c command, spec artifactDocCommand) {
 		"artifact_id": string(pubArt.ID),
 		"version":     pubArt.Latest,
 	})
-	m.resp(c, true, "", map[string]any{
+	data := map[string]any{
 		"ok":        true,
 		"version":   pubArt.Latest,
 		"versionId": ver.VersionID,
 		"entry":     pubArt.Entry,
-	})
+	}
+	for k, v := range extra {
+		data[k] = v
+	}
+	m.resp(c, true, "", data)
 }
 
 // artifactDocBytes 把 payload 里的文档字段归一成字节。

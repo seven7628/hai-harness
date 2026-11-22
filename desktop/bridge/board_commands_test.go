@@ -546,3 +546,365 @@ func TestBoardPreviewReportsType(t *testing.T) {
 		t.Fatalf("design.reason = %v，want NOT_A_PAGE", design["reason"])
 	}
 }
+
+// ——————————————————————————————— apply ———————————————————————————————
+//
+// Phase 4 的结构化编辑：ops 进、新版本出。这里要钉住的是 **apply 与 save 共享同一套
+// 安全语义**（读序、CAS、原子写、回滚、发布、事件），而不是它自己发明了一套：
+//  ① 有 op 生效 → 新版本 + 磁盘更新 + 旧版本仍可回看；
+//  ② base_version 过期 → VERSION_CONFLICT + current_version，磁盘一个字节都不动；
+//  ③ 一条都没生效 → BAD_REQUEST（带 skipped 原因），不写盘、不发布；
+//  ④ 坏 op 只跳过那一条，好的一条照常进新版本；
+//  ⑤ 发布失败 → 回滚旧字节（与 save 同一条 rollback）；
+//  ⑥ 非 Board / 入口不是 board.json / 这一版文档本身坏了 → 各自的码，且不写盘。
+
+// bdApplyDocJSON apply 用例的起点文档：两个 card 节点 + 一条 n1→n2 的连线。
+func bdApplyDocJSON(title string) string {
+	return `{"schema":1,"title":"` + title + `","nodes":[` +
+		`{"id":"n1","kind":"card","frame":{"x":0,"y":0,"w":200,"h":120},"title":"卡片一"},` +
+		`{"id":"n2","kind":"card","frame":{"x":300,"y":0,"w":200,"h":120},"title":"卡片二"}],` +
+		`"edges":[{"id":"e1","from":"n1","to":"n2"}]}`
+}
+
+// bdApplyFixture 发布一份 v1（两个节点 + 一条连线）。
+func bdApplyFixture(t *testing.T, m *manager) (string, artifacts.Artifact) {
+	t.Helper()
+	ws := t.TempDir()
+	writeArtifactFile(t, ws, "artifacts/bd/board.json", bdApplyDocJSON("v1"))
+	a, _ := bdPublish(t, m, ws, "artifacts/bd/board.json", "Board")
+	return ws, a
+}
+
+// bdLatest 版本库里的 latest（断言"有没有产生新版本"）。
+func bdLatest(t *testing.T, m *manager, ws string, id artifacts.ArtifactID) int {
+	t.Helper()
+	st, err := m.artifactStore(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, err := st.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cur.Latest
+}
+
+// bdDiskDoc 读磁盘上的 board.json（结构断言用；标题断言走 bdDiskTitle）。
+func bdDiskDoc(t *testing.T, ws string) artifacts.BoardDoc {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(ws, "artifacts", "bd", "board.json"))
+	if err != nil {
+		t.Fatalf("读磁盘 board.json 失败: %v", err)
+	}
+	var doc artifacts.BoardDoc
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatalf("磁盘 board.json 不是 BoardDoc: %v", err)
+	}
+	return doc
+}
+
+// bdMoveOp move_node 的 map 形状（与 stdin 解析后的 payload 一致）。
+func bdMoveOp(id string, x, y float64) map[string]any {
+	return map[string]any{"op": "move_node", "node_id": id, "frame": map[string]any{"x": x, "y": y}}
+}
+
+func TestBoardApplyPublishesNewVersion(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a := bdApplyFixture(t, m)
+
+	// 手工 dispatch：事件与 command_response 在同一个 Take 里，artifactCall 会把整段
+	// 读掉，于是永远看不到 artifact_published（与 save 的用例同一个理由）。
+	m.dispatch(cmd(7, "artifact_cmd_board_apply", map[string]any{
+		"workspace": ws, "id": string(a.ID), "base_version": 1,
+		"ops": []any{
+			bdMoveOp("n1", 40, 60),
+			map[string]any{"op": "set_board_title", "title": "排好了"},
+			map[string]any{"op": "connect", "from": "n2", "to": "n1", "label": "回边"},
+		},
+	}))
+	var resp, ev map[string]any
+	for _, l := range readLines(buf) {
+		switch l["event_type"] {
+		case "command_response":
+			resp = l
+		case "artifact_published":
+			ev = l
+		}
+	}
+	data := artifactRespData(t, resp)
+	if n, _ := data["version"].(float64); int(n) != 2 {
+		t.Fatalf("apply 后应 v2: %v", data)
+	}
+	if id, _ := data["versionId"].(string); id == "" {
+		t.Fatalf("apply 必须回 versionId: %v", data)
+	}
+	if data["entry"] != "artifacts/bd/board.json" {
+		t.Fatalf("entry = %v", data["entry"])
+	}
+	if n, _ := data["applied"].(float64); int(n) != 3 {
+		t.Fatalf("applied = %v, want 3", data["applied"])
+	}
+	if skipped, _ := data["skipped"].([]any); len(skipped) != 0 {
+		t.Fatalf("合法 op 不该被跳过: %v", data["skipped"])
+	}
+	if n, _ := data["based_on_version"].(float64); int(n) != 1 {
+		t.Fatalf("based_on_version = %v, want 1（op 是相对哪一版算的）", data["based_on_version"])
+	}
+	// 事件与 publish/save 同形：其他窗口的卡片据此刷版本号。
+	if ev == nil {
+		t.Fatal("apply 成功没有发 artifact_published 事件")
+	}
+	if ev["artifact_id"] != string(a.ID) {
+		t.Fatalf("事件 artifact_id = %v", ev["artifact_id"])
+	}
+	if n, _ := ev["version"].(float64); int(n) != 2 {
+		t.Fatalf("事件 version = %v, want 2", ev["version"])
+	}
+
+	// 磁盘：frame 改了、标题改了、连线加上了。
+	disk := bdDiskDoc(t, ws)
+	if disk.Title != "排好了" {
+		t.Fatalf("磁盘 title = %q", disk.Title)
+	}
+	if len(disk.Nodes) != 2 || disk.Nodes[0].Frame.X != 40 || disk.Nodes[0].Frame.Y != 60 {
+		t.Fatalf("磁盘节点 frame 没更新: %+v", disk.Nodes)
+	}
+	if len(disk.Edges) != 2 || disk.Edges[1].ID != "e2" {
+		t.Fatalf("连线没加上（应自动分配 e2）: %+v", disk.Edges)
+	}
+
+	// 版本不可变：v1 仍是原样，v2 是 apply 之后的样子。
+	v1 := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
+		"workspace": ws, "id": string(a.ID), "version": 1,
+	}))
+	if doc, _ := v1["board"].(map[string]any); doc["title"] != "v1" {
+		t.Fatalf("v1 被改了: %v", doc["title"])
+	}
+	v2 := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
+		"workspace": ws, "id": string(a.ID),
+	}))
+	if doc, _ := v2["board"].(map[string]any); doc["title"] != "排好了" {
+		t.Fatalf("latest title = %v, want 排好了", doc["title"])
+	}
+}
+
+// base_version 过期 → VERSION_CONFLICT + current_version；磁盘与新版本都不动。
+func TestBoardApplyBaseVersionConflict(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a := bdApplyFixture(t, m)
+
+	// 先让 latest 变成 v2。
+	first := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_apply", map[string]any{
+		"workspace": ws, "id": string(a.ID), "base_version": 1,
+		"ops": []any{bdMoveOp("n1", 10, 10)},
+	}))
+	if n, _ := first["version"].(float64); int(n) != 2 {
+		t.Fatalf("第一次 apply 应 v2: %v", first)
+	}
+
+	r := artifactCall(t, m, buf, "artifact_cmd_board_apply", map[string]any{
+		"workspace": ws, "id": string(a.ID), "base_version": 1,
+		"ops": []any{bdMoveOp("n1", 999, 999)},
+	})
+	if artifactCode(r) != "VERSION_CONFLICT" {
+		t.Fatalf("过期 base_version 应 VERSION_CONFLICT: %v", r)
+	}
+	data, _ := r["data"].(map[string]any)
+	if n, _ := data["current_version"].(float64); int(n) != 2 {
+		t.Fatalf("VERSION_CONFLICT 必须回 current_version=2: %v", r["data"])
+	}
+	if x := bdDiskDoc(t, ws).Nodes[0].Frame.X; x != 10 {
+		t.Fatalf("冲突时不许改磁盘：x = %v, want 10", x)
+	}
+	if latest := bdLatest(t, m, ws, a.ID); latest != 2 {
+		t.Fatalf("冲突不许产生新版本：latest = %d", latest)
+	}
+}
+
+// 一条都没生效 → BAD_REQUEST，message 带原因、data.skipped 带全量，磁盘与版本都不动。
+func TestBoardApplyAllOpsSkipped(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a := bdApplyFixture(t, m)
+
+	r := artifactCall(t, m, buf, "artifact_cmd_board_apply", map[string]any{
+		"workspace": ws, "id": string(a.ID),
+		"ops": []any{
+			map[string]any{"op": "remove_node", "node_id": "zz"},
+			map[string]any{"op": "disconnect", "edge_id": "zz"},
+		},
+	})
+	if artifactCode(r) != "BAD_REQUEST" {
+		t.Fatalf("全部被跳过应 BAD_REQUEST: %v", r)
+	}
+	msg, _ := r["error"].(string)
+	if !strings.Contains(msg, "没有一条 op 生效") || !strings.Contains(msg, "不存在") {
+		t.Fatalf("错误串应说明原因: %q", msg)
+	}
+	data, _ := r["data"].(map[string]any)
+	skipped, _ := data["skipped"].([]any)
+	if len(skipped) != 2 {
+		t.Fatalf("data.skipped 应带全量原因: %v", data)
+	}
+	if n, _ := data["applied"].(float64); int(n) != 0 {
+		t.Fatalf("applied = %v, want 0", data["applied"])
+	}
+	if title := bdDiskTitle(t, ws); title != "v1" {
+		t.Fatalf("全部跳过时不许写盘：title = %q", title)
+	}
+	if latest := bdLatest(t, m, ws, a.ID); latest != 1 {
+		t.Fatalf("全部跳过时不许发布：latest = %d", latest)
+	}
+}
+
+// 坏 op 只跳过那一条：好的一条照常进新版本，skipped 里带序号与原因。
+func TestBoardApplySkipsBadOpKeepsGood(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a := bdApplyFixture(t, m)
+
+	data := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_apply", map[string]any{
+		"workspace": ws, "id": string(a.ID),
+		"ops": []any{
+			bdMoveOp("n1", 77, 88),
+			map[string]any{"op": "move_node", "node_id": "zz", "frame": map[string]any{"x": 1}},
+			map[string]any{"op": "teleport_node", "node_id": "n2"},
+		},
+	}))
+	if n, _ := data["applied"].(float64); int(n) != 1 {
+		t.Fatalf("applied = %v, want 1", data["applied"])
+	}
+	skipped, _ := data["skipped"].([]any)
+	if len(skipped) != 2 {
+		t.Fatalf("skipped = %v，want 2 条", data["skipped"])
+	}
+	first, _ := skipped[0].(string)
+	if !strings.HasPrefix(first, "ops[1] move_node:") {
+		t.Fatalf("skipped[0] 应带序号与 op 名: %q", first)
+	}
+	if n, _ := data["version"].(float64); int(n) != 2 {
+		t.Fatalf("version = %v, want 2", data["version"])
+	}
+	if x := bdDiskDoc(t, ws).Nodes[0].Frame.X; x != 77 {
+		t.Fatalf("好 op 没生效：x = %v", x)
+	}
+}
+
+// 发布失败（闭包超限）→ 回滚旧字节、不产生新版本（与 save 同一条 rollback）。
+func TestBoardApplyRollsBackWhenPublishFails(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a := bdApplyFixture(t, m)
+
+	// 闭包上限 200 个文件：塞满之后发布必然失败。
+	dir := filepath.Join(ws, "artifacts", "bd")
+	for i := 0; i < 210; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%03d.txt", i)), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := artifactCall(t, m, buf, "artifact_cmd_board_apply", map[string]any{
+		"workspace": ws, "id": string(a.ID),
+		"ops": []any{bdMoveOp("n1", 123, 456)},
+	})
+	if artifactCode(r) != "TOO_LARGE" {
+		t.Fatalf("闭包超限应 TOO_LARGE: %v", r)
+	}
+	if x := bdDiskDoc(t, ws).Nodes[0].Frame.X; x != 0 {
+		t.Fatalf("发布失败必须回滚旧字节：x = %v, want 0", x)
+	}
+	if latest := bdLatest(t, m, ws, a.ID); latest != 1 {
+		t.Fatalf("发布失败不许产生新版本：latest = %d", latest)
+	}
+}
+
+// ops 的形状错误 = 请求错误（BAD_REQUEST），不写盘。
+func TestBoardApplyRejectsBadOpsShape(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a := bdApplyFixture(t, m)
+
+	cases := []struct {
+		name string
+		ops  any
+		want string
+	}{
+		{"ops 缺失", nil, "ops 为空"},
+		{"ops 不是数组", "画布", "必须是 BoardOp 数组"},
+		{"ops 空数组", []any{}, "ops 为空"},
+		{"字段名拼错", []any{map[string]any{"op": "move_node", "node_id": "n1", "fram": map[string]any{"x": 1}}}, "形状不合法"},
+		{"node 未知字段", []any{map[string]any{"op": "add_node", "node": map[string]any{
+			"kind": "card", "frame": map[string]any{"x": 0, "y": 0, "w": 1, "h": 1}, "zzz": 1,
+		}}}, "形状不合法"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := map[string]any{"workspace": ws, "id": string(a.ID)}
+			if tc.ops != nil {
+				body["ops"] = tc.ops
+			}
+			r := artifactCall(t, m, buf, "artifact_cmd_board_apply", body)
+			if artifactCode(r) != "BAD_REQUEST" {
+				t.Fatalf("%s 应 BAD_REQUEST: %v", tc.name, r)
+			}
+			if msg, _ := r["error"].(string); !strings.Contains(msg, tc.want) {
+				t.Fatalf("错误串应含 %q: %v", tc.want, r["error"])
+			}
+		})
+	}
+	if x := bdDiskDoc(t, ws).Nodes[0].Frame.X; x != 0 {
+		t.Fatalf("请求被拒时不许写盘：x = %v", x)
+	}
+	if latest := bdLatest(t, m, ws, a.ID); latest != 1 {
+		t.Fatalf("请求被拒时不许发布：latest = %d", latest)
+	}
+}
+
+// 非 Board 产物 / 入口不是 board.json / 这一版文档本身坏了：各自的码，且都不写盘。
+func TestBoardApplyRejectsWrongTarget(t *testing.T) {
+	m, buf := artifactTestManager(t)
+
+	// ① html 产物：文档合法也不能往它目录里塞 board.json。
+	ws := artifactWorkspaceFixture(t)
+	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
+		"workspace": ws, "entry": "artifacts/landing/index.html",
+	}))
+	r := artifactCall(t, m, buf, "artifact_cmd_board_apply", map[string]any{
+		"workspace": ws, "id": pub["artifact_id"],
+		"ops": []any{map[string]any{"op": "set_board_title", "title": "x"}},
+	})
+	if artifactCode(r) != "BAD_REQUEST" {
+		t.Fatalf("非 Board 产物应 BAD_REQUEST: %v", r)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "artifacts", "landing", "board.json")); err == nil {
+		t.Fatal("拒绝之后不许留下 board.json")
+	}
+
+	// ② type=board 但入口不是 board.json（声明入口 ≠ 文档入口，只能重新发布）。
+	ws2, _ := bdApplyFixture(t, m)
+	writeArtifactFile(t, ws2, "artifacts/misentry/index.html", "<h1>不是 Board</h1>")
+	mis, _ := bdPublish(t, m, ws2, "artifacts/misentry/index.html", "错入口")
+	r = artifactCall(t, m, buf, "artifact_cmd_board_apply", map[string]any{
+		"workspace": ws2, "id": string(mis.ID),
+		"ops": []any{map[string]any{"op": "set_board_title", "title": "x"}},
+	})
+	if artifactCode(r) != "BAD_REQUEST" {
+		t.Fatalf("入口不是 board.json 应 BAD_REQUEST: %v", r)
+	}
+	if msg, _ := r["error"].(string); !strings.Contains(msg, "入口不是 board.json") {
+		t.Fatalf("错误串应指出入口名: %v", r["error"])
+	}
+
+	// ③ 版本库里的 board.json 本身不合法（bdPublish 不做校验，模拟手改坏的文件）：
+	//    坏文档不参与 apply（fail closed），返回 BOARD_INVALID 而不是"改了一半"。
+	ws3 := t.TempDir()
+	writeArtifactFile(t, ws3, "artifacts/bd/board.json",
+		`{"schema":1,"nodes":[{"id":"n1","kind":"card","frame":{"x":0,"y":0,"w":1,"h":1}}],"edges":[{"id":"e1","from":"n1","to":"zz"}]}`)
+	bad, _ := bdPublish(t, m, ws3, "artifacts/bd/board.json", "坏板")
+	r = artifactCall(t, m, buf, "artifact_cmd_board_apply", map[string]any{
+		"workspace": ws3, "id": string(bad.ID),
+		"ops": []any{map[string]any{"op": "set_board_title", "title": "x"}},
+	})
+	if artifactCode(r) != "BOARD_INVALID" {
+		t.Fatalf("坏 BoardDoc 应 BOARD_INVALID: %v", r)
+	}
+	if latest := bdLatest(t, m, ws3, bad.ID); latest != 1 {
+		t.Fatalf("坏文档不许产生新版本：latest = %d", latest)
+	}
+}
