@@ -9511,14 +9511,14 @@ body.is-electron .cron-head {
 /* —— 全局 Toast（保存成功/失败轻提示）—— */
 .toast-view {
   position: fixed;
-  top: 20px;
+  top: 54px;
   left: 50%;
   transform: translateX(-50%) translateY(0);
   z-index: 9999;
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: 420px;
+  max-width: min(420px, calc(100vw - 32px));
   padding: 10px 16px;
   border-radius: 10px;
   background: var(--surface);

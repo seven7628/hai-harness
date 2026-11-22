@@ -92,6 +92,7 @@ function SelectionBar() {
   const t = useT()
   const board = useBoardStore((s) => s.board)
   const selection = useBoardStore((s) => s.selection)
+  const askOpen = useBoardStore((s) => s.askOpen)
   if (!selection.length) return null
   const byId = new Map(board.nodes.map((n) => [n.id, n]))
   const picked = selection.map((id) => byId.get(id)).filter((n) => !!n)
@@ -104,7 +105,7 @@ function SelectionBar() {
     : t('bd.sel.element').replace('{n}', String(picked.length))
 
   return (
-    <div className="board-selbar" data-board-selection={kind} role="toolbar" aria-label={t('bd.sel')}>
+    <div className={`board-selbar${askOpen ? ' is-ask-open' : ''}`} data-board-selection={kind} role="toolbar" aria-label={t('bd.sel')}>
       <span className="board-selbar-label" data-board-selection-label={kind}>{label}</span>
       {onlyArtifacts && picked.length === 1 ? (
         <button

@@ -322,6 +322,9 @@ export default function BoardCanvas() {
       className={`wb-canvas board-canvas ${cursorCls}`}
       style={gridStyle}
       data-board-canvas="1"
+      role="application"
+      aria-label={t('bd.canvas')}
+      tabIndex={0}
       onPointerDown={onCanvasPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={endPointer}

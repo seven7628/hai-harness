@@ -679,7 +679,16 @@ async function main(win) {
     return st.open ? st : null
   }, { label: 'Ask 输入条', timeout: 15000 })
   check('点 [data-board-ask] 打开 Ask 输入条', opened.open === true)
-  check('Ask chip 报「已选 Artifact · v1」', /Artifact/.test(opened.chip) && /v1/.test(opened.chip), opened.chip)
+  check('Ask chip 报「已选 1 个产物 · v1」', /产物/.test(opened.chip) && /v1/.test(opened.chip), opened.chip)
+  // Phase 5：两者都贴底，Ask 打开时选区条必须整体抬到输入条上方（否则会互相压住）。
+  // 等过渡结束再量：140ms 的 bottom 过渡中途量到的是起点，会误判成没抬。
+  await sleep(220)
+  const lay = await hostDom(win)(`
+    const s = document.querySelector('.board-selbar')?.getBoundingClientRect()
+    const a = document.querySelector('.board-ask')?.getBoundingClientRect()
+    return s && a ? { selBottom: s.bottom, askTop: a.top } : null
+  `)
+  check('Ask 打开时选区条在输入条上方', !!lay && lay.selBottom <= lay.askTop + 1, JSON.stringify(lay))
   await shot(win, 'board-ask-open')
 
   console.log('\n[3/6] 真键盘输入指令 → 点发送')
