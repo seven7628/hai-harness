@@ -1,0 +1,454 @@
+// artifact_board_e2e.cjs —— Design Workbench Board / FocusView 的 Electron 原生 e2e（不用 Playwright）。
+//
+// 覆盖：
+//   1. 临时 HOME + 临时工作区，seed 一个已发布的 HTML 产物 + 一个引用它的 Board；
+//   2. 产物卡片 → Board 画布（DOM，不是 WebContentsView）；
+//   3. ArtifactNode 显示固定版本，双击 → 现有 Artifact 标签（FocusView）→ Design Mode；
+//   4. 在预览里改 h1 → 发布 v2 → 返回 Board，节点版本更新并落盘；
+//   5. 关闭/重开 Board，节点版本与普通卡片位置仍在。
+//
+// 为什么不用 Playwright：与白板 e2e 同一口径。这里的最后一段是 pointer/dblclick 与
+// WebContentsView 的真实输入；Electron 的 sendInputEvent 走 Chromium 输入管线，
+// 比在 renderer 里派发 DOM 事件更接近用户。
+//
+// 用法：
+//   cd desktop/app
+//   npx vite build && npm run build:electron
+//   go build -o desktop/app/dist/hai-bridge ./desktop/bridge
+//   GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" HAI_E2E_SHOTS=/tmp/hai-board-e2e \
+//     npm run e2e:artifact-board:native
+// 退出码：0 通过 / 1 断言失败 / 2 前置不满足。
+const { app, webContents } = require('electron')
+const { execFileSync } = require('node:child_process')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+
+const APP = path.resolve(__dirname, '..', '..')
+const REPO = path.resolve(APP, '..', '..')
+const ORIG_HOME = process.env.HOME || os.homedir()
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const goEnv = { ...process.env, HOME: ORIG_HOME }
+
+class Precondition extends Error {}
+const fails = []
+function check(label, cond, detail = '') {
+  if (cond) console.log(`  ✅ ${label}`)
+  else {
+    fails.push(label)
+    console.log(`  ❌ ${label}${detail ? ` —— ${detail}` : ''}`)
+  }
+}
+
+const SHOT_DIR = process.env.HAI_E2E_SHOTS || ''
+async function shot(win, name) {
+  if (!SHOT_DIR) return
+  try {
+    fs.mkdirSync(SHOT_DIR, { recursive: true })
+    const img = await win.webContents.capturePage()
+    if (!img.isEmpty()) fs.writeFileSync(path.join(SHOT_DIR, name + '.png'), img.toPNG())
+  } catch (e) {
+    console.log(`  · 截图 ${name} 失败：${e.message}`)
+  }
+}
+
+function makeTemp(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+}
+
+async function waitFor(fn, { timeout = 30000, label = '条件', interval = 150 } = {}) {
+  const end = Date.now() + timeout
+  let last
+  while (Date.now() < end) {
+    try {
+      const v = await fn()
+      if (v) return v
+      last = v
+    } catch (e) {
+      last = e
+    }
+    await sleep(interval)
+  }
+  throw new Error(`等待超时：${label}${last instanceof Error ? `（${last.message}）` : ''}`)
+}
+
+async function waitSoft(fn, opts) {
+  try {
+    return await waitFor(fn, opts)
+  } catch {
+    return null
+  }
+}
+
+function evalIn(wc, expr) {
+  return wc.executeJavaScript(`(async () => { ${expr} })()`, true)
+}
+
+function hostDom(win) {
+  return (expr) => evalIn(win.webContents, expr)
+}
+
+async function waitForWindow() {
+  return await waitFor(() => require('electron').BrowserWindow.getAllWindows()[0] || null, {
+    label: '主窗口',
+    timeout: 30000,
+  })
+}
+
+async function waitForLoad(win) {
+  await waitFor(() => !win.webContents.isLoading(), { label: '主窗口首帧', timeout: 30000 })
+}
+
+async function realClick(win, x, y) {
+  const px = Math.round(x)
+  const py = Math.round(y)
+  const wc = win.webContents
+  wc.sendInputEvent({ type: 'mouseMove', x: px, y: py })
+  await sleep(60)
+  wc.sendInputEvent({ type: 'mouseDown', x: px, y: py, button: 'left', clickCount: 1 })
+  wc.sendInputEvent({ type: 'mouseUp', x: px, y: py, button: 'left', clickCount: 1 })
+  return { x: px, y: py }
+}
+
+async function realDoubleClick(win, x, y) {
+  const px = Math.round(x)
+  const py = Math.round(y)
+  const wc = win.webContents
+  wc.sendInputEvent({ type: 'mouseMove', x: px, y: py })
+  await sleep(60)
+  wc.sendInputEvent({ type: 'mouseDown', x: px, y: py, button: 'left', clickCount: 1 })
+  wc.sendInputEvent({ type: 'mouseUp', x: px, y: py, button: 'left', clickCount: 1 })
+  await sleep(40)
+  wc.sendInputEvent({ type: 'mouseDown', x: px, y: py, button: 'left', clickCount: 2 })
+  wc.sendInputEvent({ type: 'mouseUp', x: px, y: py, button: 'left', clickCount: 2 })
+  return { x: px, y: py }
+}
+
+async function realDrag(win, from, to, steps = 8) {
+  const wc = win.webContents
+  const x1 = Math.round(from.x)
+  const y1 = Math.round(from.y)
+  const x2 = Math.round(to.x)
+  const y2 = Math.round(to.y)
+  wc.sendInputEvent({ type: 'mouseMove', x: x1, y: y1 })
+  await sleep(60)
+  wc.sendInputEvent({ type: 'mouseDown', x: x1, y: y1, button: 'left', clickCount: 1 })
+  for (let i = 1; i <= steps; i++) {
+    await sleep(18)
+    wc.sendInputEvent({
+      type: 'mouseMove',
+      x: Math.round(x1 + (x2 - x1) * i / steps),
+      y: Math.round(y1 + (y2 - y1) * i / steps),
+      button: 'left',
+      buttons: 1,
+    })
+  }
+  await sleep(40)
+  wc.sendInputEvent({ type: 'mouseUp', x: x2, y: y2, button: 'left', clickCount: 1 })
+  return { x1, y1, x2, y2 }
+}
+
+async function rectOf(win, selector) {
+  return await hostDom(win)(`
+    const el = document.querySelector(${JSON.stringify(selector)})
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    if (!r.width || !r.height) return null
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }
+  `)
+}
+
+async function rectOfMatch(win, selector, re, attr = 'aria-label') {
+  return await hostDom(win)(`
+    const re = new RegExp(${JSON.stringify(re.source)}, ${JSON.stringify(re.flags)})
+    const el = [...document.querySelectorAll(${JSON.stringify(selector)})]
+      .find((x) => re.test(x.getAttribute(${JSON.stringify(attr)}) || '') || re.test((x.textContent || '').trim()))
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    if (!r.width || !r.height) return null
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }
+  `)
+}
+
+async function clickEl(win, selector, label) {
+  const r = await waitFor(() => rectOf(win, selector), { label, timeout: 30000 })
+  return await realClick(win, r.x, r.y)
+}
+
+async function clickMatch(win, selector, re, label) {
+  const r = await waitFor(() => rectOfMatch(win, selector, re), { label, timeout: 30000 })
+  return await realClick(win, r.x, r.y)
+}
+
+function seedBoard(ws) {
+  try {
+    const out = execFileSync('go', ['run', './desktop/app/e2e/native/seed_board', ws], {
+      cwd: REPO,
+      encoding: 'utf8',
+      env: goEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
+    const parsed = JSON.parse(line)
+    if (!parsed.board?.id || !parsed.page?.id) throw new Error(`种子没有回 board/page：${line}`)
+    return parsed
+  } catch (e) {
+    throw new Precondition(`种 Board 产物失败：${e.message}`)
+  }
+}
+
+async function gotoArtifacts(win) {
+  const back = await hostDom(win)(`
+    const b = document.querySelector('.page-head-back')
+    if (!b) return false
+    b.click(); return true
+  `)
+  if (back) await sleep(200)
+  try {
+    await clickMatch(win, '.nav-item, .rbtn', /产物|Artifacts/, '左栏「产物」')
+  } catch {
+    // 最大化覆盖层/收起态动画偶发点不到左栏：导航不是本用例被测行为，退化成程序化 click。
+    const clicked = await hostDom(win)(`
+      const re = /产物|Artifacts/
+      const el = [...document.querySelectorAll('.nav-item, .rbtn')]
+        .find((x) => re.test(x.getAttribute('aria-label') || '') || re.test((x.textContent || '').trim()))
+      if (!el) return false
+      el.click(); return true
+    `)
+    if (!clicked) throw new Error('找不到左栏「产物」入口')
+  }
+  await waitFor(() => hostDom(win)(`return document.querySelectorAll('.art-card[data-artifact-id]').length > 0`), {
+    label: '产物卡片',
+    timeout: 30000,
+  })
+}
+
+async function openBoardCard(win, id) {
+  await clickEl(win, `.art-card[data-artifact-id="${id}"]`, `Board 卡片 ${id}`)
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-board="1"]')`), {
+    label: 'Board 页面',
+    timeout: 30000,
+  })
+}
+
+function boardState(win) {
+  return hostDom(win)(`
+    const q = (s) => document.querySelector(s)
+    const box = (el) => {
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) }
+    }
+    const nodes = [...document.querySelectorAll('[data-board-node-id], .wb-el[data-el-id]')].map((el) => ({
+      id: el.getAttribute('data-board-node-id') || el.getAttribute('data-el-id') || '',
+      artifactId: el.getAttribute('data-artifact-id') || '',
+      version: Number(el.getAttribute('data-artifact-version') || 0) || 0,
+      selected: el.classList.contains('is-selected'),
+      text: (el.textContent || '').trim().slice(0, 200),
+      left: el.style.left, top: el.style.top,
+      box: box(el),
+    }))
+    const artifact = nodes.find((n) => n.artifactId)
+    return {
+      page: !!q('[data-board="1"]'),
+      title: (q('[data-board-title]')?.textContent || '').trim(),
+      nodes,
+      artifact,
+      zoom: (q('.board-zoom')?.textContent || '').trim(),
+      returnVisible: !!q('[data-board-return]'),
+      pageText: (q('[data-board="1"]')?.innerText || '').slice(0, 2000),
+    }
+  `)
+}
+
+async function closeBoard(win) {
+  await clickMatch(win, '[data-board-close], .board-topbar-actions button', /关闭白板|关闭画板|关闭 Board|Close board/, '关闭 Board')
+  await waitFor(() => hostDom(win)(`return !document.querySelector('[data-board="1"]')`), {
+    label: 'Board 页面关闭',
+    timeout: 15000,
+  })
+}
+
+async function openDesign(win) {
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('.at-design') && !document.querySelector('.at-design').disabled`), {
+    label: '设计按钮可用',
+    timeout: 30000,
+  })
+  await clickEl(win, '.at-design', '设计按钮')
+  await waitFor(() => hostDom(win)(`return document.querySelector('.at-design')?.getAttribute('aria-pressed') === 'true'`), {
+    label: '设计模式开启',
+    timeout: 10000,
+  })
+  await sleep(700)
+  return await waitFor(() => {
+    const wc = webContents.getAllWebContents().find((w) => !w.isDestroyed() && /^http:\/\/127\.0\.0\.1:/.test(w.getURL()))
+    return wc || null
+  }, { label: '预览 WebContents', timeout: 30000 })
+}
+
+async function main(win) {
+  const seeded = seedBoard(ws)
+  console.log(`  · 工作区 ${ws}`)
+  console.log(`  · Board ${seeded.board.id} v${seeded.board.version}；Page ${seeded.page.id} v${seeded.page.version}`)
+  await waitForLoad(win)
+  win.show()
+  win.focus()
+  try { app.focus({ steal: true }) } catch { /* 老 Electron */ }
+
+  await hostDom(win)(`localStorage.setItem('go-code.projects', ${JSON.stringify(JSON.stringify({ paths: [ws], active: ws }))}); return true`)
+  await win.webContents.reload()
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('.new-session-btn')`), { label: '应用壳' })
+  await hostDom(win)(`
+    const b = document.querySelector('.new-session-btn')
+    if (!b) return false
+    b.click(); return true
+  `)
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('.session-item.active')`), { label: '活跃会话', timeout: 40000 })
+
+  console.log('\n[1/6] 产物页 → Board 画布')
+  await gotoArtifacts(win)
+  await openBoardCard(win, seeded.board.id)
+  const first = await waitFor(async () => {
+    const st = await boardState(win)
+    return st.page && st.nodes.length >= 2 ? st : null
+  }, { label: 'Board 节点渲染', timeout: 30000 })
+  check('打开的是 Board DOM 页面', first.page === true)
+  check('Board 标题正确', first.title.includes('Board 演示'), first.title)
+  check('ArtifactNode 显示 seed 的固定版本', first.artifact?.version === seeded.page.version,
+    JSON.stringify(first.artifact))
+  check('普通卡片与 ArtifactNode 同屏', first.nodes.some((n) => !n.artifactId && /Board 卡片/.test(n.text)))
+  await shot(win, 'board-open')
+
+  console.log('\n[2/6] 真鼠标双击 ArtifactNode → FocusView')
+  const node = first.artifact
+  if (!node?.box) throw new Error('ArtifactNode 没有可点击 box')
+  await realDoubleClick(win, node.box.cx, node.box.cy)
+  await waitFor(() => hostDom(win)(`return !document.querySelector('[data-board="1"]') && !!document.querySelector('.at-design')`), {
+    label: 'FocusView（Artifact 标签）',
+    timeout: 30000,
+  })
+  check('双击后离开 Board，进入现有 Artifact 标签', true)
+
+  console.log('\n[3/6] FocusView → Design Mode → 选中 h1')
+  const pwc = await openDesign(win)
+  const selected = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.selectBySelector?.('h1') || false`)
+  check('Design Mode 里选中 h1', selected === true)
+  const panel = await waitFor(() => hostDom(win)(`
+    const el = document.querySelector('.art-design-panel')
+    const ta = el?.querySelector('textarea')
+    return ta ? { value: ta.value, disabled: ta.disabled } : null
+  `), { label: '设计属性面板', timeout: 20000 })
+  check('面板读模型是 h1 的文案', panel.value === 'Board Page v1', panel.value)
+
+  console.log('\n[4/6] 改文案 → 发布 v2')
+  const typed = await hostDom(win)(`
+    const el = document.querySelector('.art-design-panel textarea')
+    if (!el) return false
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set
+    setter.call(el, 'Board Page v2')
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+    return true
+  `)
+  check('输入新文案', typed === true)
+  await sleep(200)
+  await hostDom(win)(`
+    const el = document.querySelector('.art-design-panel textarea')
+    if (!el) return false
+    el.focus()
+    el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
+    el.blur(); return true
+  `)
+  const v2 = await waitFor(async () => {
+    const ver = await hostDom(win)(`return document.querySelector('.artifact-toolbar .at-ver')?.textContent?.trim() || ''`)
+    if (!/^v2$/.test(ver)) return null
+    const disk = fs.readFileSync(path.join(ws, seeded.page.entry), 'utf8')
+    return disk.includes('Board Page v2') ? ver : null
+  }, { label: '设计修改发布 v2 并落盘', timeout: 30000 })
+  check('Design Mode 修改产生 v2', v2 === 'v2', v2)
+  check('页面源码真的写入新文案', fs.readFileSync(path.join(ws, seeded.page.entry), 'utf8').includes('Board Page v2'))
+  await shot(win, 'board-focus-design')
+
+  console.log('\n[5/6] 返回 Board → 节点版本更新')
+  await clickEl(win, '[data-board-return]', '返回白板')
+  const back = await waitFor(async () => {
+    const st = await boardState(win)
+    return st.page && st.artifact?.version === 2 ? st : null
+  }, { label: '返回 Board 且 ArtifactNode 版本 = v2', timeout: 30000 })
+  check('返回 Board 页面', back.page === true)
+  check('ArtifactNode 版本更新为 v2', back.artifact.version === 2, JSON.stringify(back.artifact))
+  check('Board 没有丢掉普通卡片', back.nodes.some((n) => !n.artifactId && /Board 卡片/.test(n.text)))
+  const card = back.nodes.find((n) => !n.artifactId)
+  let movedLeft = ''
+  if (card?.box) {
+    const beforeLeft = card.left
+    await realDrag(win, { x: card.box.cx, y: card.box.cy }, { x: card.box.cx + 80, y: card.box.cy + 50 })
+    const moved = await waitFor(async () => {
+      const st = await boardState(win)
+      const c = st.nodes.find((n) => n.id === card.id)
+      return c && c.left !== beforeLeft ? c : null
+    }, { label: '拖动普通卡片', timeout: 10000 })
+    movedLeft = moved?.left || ''
+    check('真鼠标拖动 Board 普通节点', !!moved && moved.left !== beforeLeft, `${beforeLeft} → ${moved?.left}`)
+    // 等一次去抖保存落盘，再关闭；否则"重开后位置还在"会依赖关页保存的时序。
+    await sleep(1400)
+  } else {
+    check('普通卡片有可拖动 box', false)
+  }
+  const boardDisk = await waitFor(() => {
+    const raw = fs.readFileSync(path.join(ws, seeded.board.entry), 'utf8')
+    return /"version":\s*2/.test(raw) ? raw : null
+  }, { label: 'board.json 保存节点 version=2', timeout: 20000 })
+  check('board.json 落盘后引用 version=2', true, boardDisk.slice(0, 500))
+  await shot(win, 'board-returned')
+
+  console.log('\n[6/6] 关闭/重开 Board，版本仍在')
+  await closeBoard(win)
+  await gotoArtifacts(win)
+  await openBoardCard(win, seeded.board.id)
+  const reopened = await waitFor(async () => {
+    const st = await boardState(win)
+    return st.page && st.artifact?.version === 2 ? st : null
+  }, { label: '重开 Board 后 ArtifactNode 仍 v2', timeout: 30000 })
+  check('重开 Board 标题正确', reopened.title.includes('Board 演示'), reopened.title)
+  check('重开 Board 后 ArtifactNode 仍是 v2', reopened.artifact.version === 2, JSON.stringify(reopened.artifact))
+  check('重开 Board 后普通卡片仍在', reopened.nodes.some((n) => !n.artifactId && /Board 卡片/.test(n.text)))
+  if (movedLeft) {
+    const card2 = reopened.nodes.find((n) => !n.artifactId)
+    check('重开 Board 后普通卡片位置已落盘', card2?.left === movedLeft, `${movedLeft} → ${card2?.left}`)
+  }
+  await closeBoard(win)
+
+  console.log(`\n${fails.length ? '❌' : '✅'} Board e2e：${fails.length ? `${fails.length} 项失败` : '全部通过'}`)
+  if (fails.length) console.log(fails.map((f) => `  · ${f}`).join('\n'))
+  return fails.length ? 1 : 0
+}
+
+const dataDir = makeTemp('hai-board-e2e-data-')
+const ws = makeTemp('hai-board-e2e-ws-')
+process.env.HOME = dataDir
+process.env.HAI_DATA_DIR = dataDir
+process.env.HAI_E2E = '1'
+const winPromise = waitForWindow()
+require(path.join(APP, 'dist-electron', 'main.js'))
+let mainWin = null
+winPromise.then((w) => { mainWin = w })
+
+app.whenReady().then(async () => {
+  let code = 1
+  try {
+    code = await main(await winPromise)
+  } catch (e) {
+    console.error(`\n❌ e2e 中断：${e && e.stack ? e.stack : e}`)
+    if (mainWin && !mainWin.isDestroyed()) {
+      try {
+        const dump = await mainWin.webContents.executeJavaScript(`({
+          text: (document.body.innerText || '').slice(0, 2000),
+          board: !!document.querySelector('[data-board="1"]'),
+          tabs: [...document.querySelectorAll('.rtab')].map((x) => x.textContent.trim().slice(0, 30)),
+        })`)
+        console.error('[debug]', JSON.stringify(dump, null, 2))
+      } catch { /* ignore */ }
+    }
+  }
+  try { app.exit(code) } catch { process.exit(code) }
+})

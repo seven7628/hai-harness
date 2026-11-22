@@ -88,6 +88,7 @@ import { startPluginLoader, surfaceBaseUrl } from '../surfaces/plugin/loader'
 import { emitUI } from '../lib/uiBus'
 import { bridge } from '../lib/bridge'
 import { requestWhiteboardOpen, notifyWhiteboardPublished } from '../lib/whiteboardBridge'
+import { requestBoardOpen, notifyBoardPublished } from '../lib/boardBridge'
 import type { ArtifactDesignInfo, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactLintReply, ArtifactSelectionInfo } from '../transport/types'
 export { isPendingWebTab, samePreviewTarget, webTabKey }
 
@@ -6128,6 +6129,8 @@ export function dispatchEvent(raw: AnyEvent): void {
         )
         // 白板：Agent 用 write_file + artifact_publish 改完后，页面要重载场景（按版本推进）。
         notifyWhiteboardPublished(String(raw.artifact_id ?? ''), Number(raw.version ?? 0) || 0)
+        // Board：只推进匹配 ArtifactNode 的版本引用（不重载整块板，见 useBoardStore 的注册处）。
+        notifyBoardPublished(String(raw.artifact_id ?? ''), Number(raw.version ?? 0) || 0)
         // 发布 = 页面要重载成新版本（SPA 之外的产物预览会整页刷新）：选区此时可能已经
         // 不存在了。只有**当前会话**的发布才重定位 —— 别的会话的发布与眼前这份文档无关。
         const pubSid = String(raw.session_id ?? '')
@@ -14072,6 +14075,28 @@ export const useAppStore = create<AppState>((set, get) => ({
           opened = requestWhiteboardOpen(req)
         }
         if (!opened) return fail(i18nT('artifacts.page.previewFail').replace('{err}', '白板页面尚未加载'))
+        return { ok: true }
+      }
+      // 结构化 Board（Design Workbench Phase 2A）：board.json 是版本化文档，右栏整页画布。
+      // 判据同样是 bridge 的能力对象里的 type（不是文件名），与白板分支并列而不是合并 ——
+      // 两种文档的 store / 保存语义不同，分流必须发生在入口。
+      if (r.design?.type === 'board') {
+        const req = {
+          workspace: ws,
+          artifactId: id,
+          version: shownVersion,
+          ...(opts?.title ?? st.artifactViewMeta[srcPath]?.title ? { title: opts?.title ?? st.artifactViewMeta[srcPath]?.title } : {}),
+          entry: r.design.entry || wantedEntry,
+          srcPath,
+        }
+        let opened = requestBoardOpen(req)
+        if (!opened) {
+          // Board store 是懒加载的（只在右栏/Board 入口 import）：从产物卡片直接打开时
+          // 它可能还没注册 handler。这里补一次动态 import，再重试。
+          await import('./useBoardStore')
+          opened = requestBoardOpen(req)
+        }
+        if (!opened) return fail(i18nT('artifacts.page.previewFail').replace('{err}', i18nT('bd.notLoaded')))
         return { ok: true }
       }
       const res = await d.embedOpenTarget(r.url, { sid: st.activeSessionId ?? '', activate: true, srcPath })

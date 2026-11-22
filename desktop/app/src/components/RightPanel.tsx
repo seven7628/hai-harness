@@ -27,6 +27,8 @@ import { bridge } from '../lib/bridge'
 import { useWhiteboardStore } from '../store/useWhiteboardStore'
 import WhiteboardPage from './whiteboard/WhiteboardPage'
 import { GridIcon } from './whiteboard/icons'
+import { useBoardStore } from '../store/useBoardStore'
+import BoardPage from './board/BoardPage'
 
 // Tab 分两段：主段 = 会话工作流核心（链路 · 变更）；辅段 = 预览工具（文件 · 网页）。
 // 这里**没有**「任务」tab（2026-10 用户拍板退役）：子智能体/异步 Bash 就是另一个会话，
@@ -177,6 +179,10 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   const setRightMaximized = useAppStore((s) => s.setRightMaximized)
   // 白板是右栏的一种「整页形态」（规格 §8：不新增 RightTab kind，因此标签持久化一行不动）。
   const whiteboardOpen = useWhiteboardStore((s) => s.open)
+  // Board 与白板同一种「整页形态」，两者互斥（打开一个时另一个在 store 里被关掉）。
+  const boardOpen = useBoardStore((s) => s.open)
+  // 双击节点进过产物标签后 Board 收起：右栏顶部要给一个明确的回路（计划 §11.1）。
+  const boardFocused = useBoardStore((s) => !!s.focusedNodeId)
   const browserConfig = useAppStore((s) => s.browserConfig)
   // —— 标签模型（阶段 1）——
   const tabsByScope = useAppStore((s) => s.tabsByScope)
@@ -571,6 +577,21 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
     )
   }
 
+  // Board 整页：与白板同一套外壳，内容整块替换。放在白板分支之前 —— 两者互斥时
+  // Board 优先（openArtifact 的 board 分支刚刚要求过打开它）。
+  if (boardOpen) {
+    return (
+      <aside
+        className={`right expanded${maximized ? ' maximized' : ''}`}
+        aria-label={t('bd.aria')}
+        data-maximized={maximized ? '1' : undefined}
+        data-board="1"
+      >
+        <BoardPage />
+      </aside>
+    )
+  }
+
   // 白板整页：保留 .right.expanded 外壳（宽度/最大化由 Panel 与 CSS 决定），内容整块替换。
   if (whiteboardOpen) {
     return (
@@ -588,6 +609,25 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   return (
     <aside className={`right expanded${maximized ? ' maximized' : ''}`} aria-label={t('rp.aria')} data-maximized={maximized ? '1' : undefined}>
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+        {boardFocused && !boardOpen && (
+          // FocusView 的回路：Board 收起后仍要知道「你从哪块板来的」，且一键可回。
+          <div className="rtabs-return">
+            <button
+              type="button"
+              className="rtabs-return-btn"
+              data-board-return="1"
+              title={t('bd.return')}
+              aria-label={t('bd.return')}
+              onClick={() => {
+                useBoardStore.getState().returnToBoard()
+                setRightMaximized(true)
+              }}
+            >
+              <GridIcon size={14} />
+              {t('bd.return')}
+            </button>
+          </div>
+        )}
         <div className="rtabs" role="tablist" aria-label={t('rp.aria')}>
           <button
             className="rtabs-more"
@@ -793,6 +833,8 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
               className="tab-collapse"
               data-tip={t('wb.open')}
               onClick={() => {
+                // 互斥：Board 也是右栏整页，不先关掉就会两块页面抢同一块画布。
+                useBoardStore.getState().closeBoard()
                 useWhiteboardStore.getState().openWhiteboard()
                 setRightMaximized(true)
               }}

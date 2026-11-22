@@ -1,0 +1,250 @@
+/* Board（Design Workbench Phase 2A）—— 只写白板样式**不够用**的部分。
+ *
+ * 页面壳 / 顶栏 / 画布 / 网格 / 世界层 / 箭头 / 缩放 / 状态条全部复用
+ * whiteboard.css 的 `.wb-*`（BoardPage 先 import 它）；这里只加三样东西：
+ *   · ArtifactNode（产物卡片）—— 必须与普通元素一眼可分（计划 §11.2）；
+ *   · 空态（首次进入的「新建卡片 / 从产物添加」）；
+ *   · 顶栏标题（只读，Phase 3 才可改）。
+ *
+ * 颜色一律取 ink/paper 令牌，不引入新的硬编码色值。
+ */
+
+/* —— 顶栏标题（只读文档标题）—— */
+
+.board-title {
+  min-width: 0;
+  max-width: 34vw;
+  padding: 3px 6px;
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 560;
+  letter-spacing: -0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* —— ArtifactNode —— */
+
+.board-node {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 92%, transparent);
+  border-radius: 12px;
+  background: var(--paper-2);
+  color: var(--ink);
+  cursor: grab;
+  /* 产物卡片比普通元素「高一档」：更硬的边 + 一层落影，扫一眼就知道它不是便签。 */
+  box-shadow: 0 6px 18px color-mix(in srgb, #000 16%, transparent);
+  transition: box-shadow 90ms ease, border-color 90ms ease;
+}
+
+.board-node:active { cursor: grabbing; }
+
+.board-node:hover {
+  border-color: color-mix(in srgb, var(--ink-3) 55%, transparent);
+}
+
+.board-node:focus-visible {
+  outline: none;
+  border-color: transparent;
+  box-shadow: 0 0 0 calc(2px / var(--wb-k)) var(--accent-border);
+}
+
+.board-node.is-selected {
+  border-color: transparent;
+  box-shadow:
+    0 0 0 calc(2px / var(--wb-k)) var(--accent-border),
+    0 6px 18px color-mix(in srgb, #000 16%, transparent);
+}
+
+.board-node-head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+  padding: 0 9px;
+  border-bottom: 1px solid color-mix(in srgb, var(--ink-line) 80%, transparent);
+  background: var(--paper-3);
+}
+
+.board-node-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 560;
+  letter-spacing: 0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.board-node-ver {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+  border-radius: 999px;
+  color: var(--ink-3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.board-node-shot {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--paper);
+}
+
+.board-node-shot img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top center;
+  /* 图片不是拖动目标：浏览器原生 image drag 会抢走 pointer 手势。 */
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
+.board-node-shot-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 100%;
+  padding: 10px;
+  text-align: center;
+}
+
+.board-node-shot-entry {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.board-node-shot-note {
+  color: var(--ink-3);
+  font-size: 10.5px;
+  opacity: 0.75;
+}
+
+/* —— 空态 —— */
+
+.board-empty {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: min(360px, 78%);
+  padding: 22px 24px;
+  border: 1px dashed color-mix(in srgb, var(--ink-line-2) 95%, transparent);
+  border-radius: 14px;
+  background: var(--wb-glass);
+  text-align: center;
+  transform: translate(-50%, -50%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  /* 面板本身不拦画布手势（否则空板拖不动）；只有按钮吃指针。 */
+  pointer-events: none;
+}
+
+.board-empty-title {
+  margin: 0;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.board-empty-hint {
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.board-empty-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+  pointer-events: auto;
+}
+
+.board-empty-primary,
+.board-empty-ghost {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.board-empty-primary {
+  border: 1px solid var(--accent-border);
+  background: var(--accent-weak);
+  color: var(--cinnabar);
+}
+
+.board-empty-primary:hover { background: var(--paper-3); }
+
+.board-empty-ghost {
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 92%, transparent);
+  background: transparent;
+  color: var(--ink-2);
+}
+
+.board-empty-ghost:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .board-node { transition: none; }
+}
+
+/* —— 右栏顶部「返回白板」（Board 收起、停在产物标签时）—— */
+
+.rtabs-return {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--ink-line) 80%, transparent);
+  background: var(--paper);
+}
+
+.rtabs-return-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 92%, transparent);
+  border-radius: 7px;
+  background: var(--paper-2);
+  color: var(--ink-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.rtabs-return-btn:hover {
+  color: var(--ink);
+  border-color: var(--ink-3);
+}
+
+.rtabs-return-btn svg { color: var(--cinnabar); }
