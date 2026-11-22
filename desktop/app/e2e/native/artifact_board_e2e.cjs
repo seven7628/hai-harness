@@ -573,12 +573,17 @@ async function main(win) {
     x: Math.min(canvasRect.right - 4, Math.max(...boxes.map((b) => b.x + b.w)) + 16),
     y: Math.min(canvasRect.bottom - 4, Math.max(...boxes.map((b) => b.y + b.h)) + 16),
   }
-  const marqueeSeen = await realDragProbe(win, mStart, mEnd, () => hostDom(win)(`
-    const m = document.querySelector('[data-board-marquee]')
-    if (!m) return null
-    const r = m.getBoundingClientRect()
-    return { w: Math.round(r.width), h: Math.round(r.height) }
-  `))
+  const marqueeSeen = await realDragProbe(win, mStart, mEnd, async () => {
+    // 框选矩形是 pointermove 里的 React 状态；系统忙时 80ms 的默认探测窗口会赶在
+    // 首帧提交之前。拖拽期间矩形本来就一直存在，多等一帧不改变判据。
+    await sleep(250)
+    return await hostDom(win)(`
+      const m = document.querySelector('[data-board-marquee]')
+      if (!m) return null
+      const r = m.getBoundingClientRect()
+      return { w: Math.round(r.width), h: Math.round(r.height) }
+    `)
+  })
   check('拖拽空白出现 data-board-marquee 矩形', !!marqueeSeen && marqueeSeen.w > 20 && marqueeSeen.h > 20,
     JSON.stringify(marqueeSeen))
   const marqueed = await waitFor(async () => {
@@ -749,12 +754,23 @@ async function main(win) {
     /hai-breathe/.test(spot.selAnimation || '') && /2\.4s/.test(spot.selAnimation || ''),
     spot.selAnimation)
   await evalIn(pwc, `document.body.style.minHeight = '2000px'; window.scrollBy(0, 80); return true`)
-  await sleep(250)
-  const scrolled = await evalIn(pwc, `
+  // 滚动事件 → inspector 重算 overlay 是异步的；固定 250ms 在系统忙时会读早一帧
+  // （h1 已经 -32，selTop 还是 48）。这里等"高亮真的贴住 h1"再断言，超时后仍用
+  // 最后一次读数走原判据，失败信息不变。
+  const readScrolled = () => evalIn(pwc, `
     const info = window.__HAI_INSPECTOR__?.overlayInfo?.() || { spots: 0, glow: 0, firstTop: null, selBg: '' }
     info.h1Top = document.querySelector('h1')?.getBoundingClientRect().top ?? null
     return info
   `)
+  let scrolled = await readScrolled()
+  try {
+    scrolled = await waitFor(async () => {
+      const v = await readScrolled()
+      return v.selTop !== null && v.h1Top !== null && Math.abs(v.selTop - v.h1Top) < 2 ? v : null
+    }, { label: '滚动后高亮跟随元素', timeout: 4000 })
+  } catch {
+    scrolled = await readScrolled()
+  }
   check('滚动后高亮跟随元素（sel rect top 与 h1 一起移动）',
     scrolled.selTop !== null && spot.selTop !== null &&
     Math.abs(scrolled.selTop - spot.selTop) > 10 &&

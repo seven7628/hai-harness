@@ -16,22 +16,31 @@ import { useAppStore } from './useAppStore'
 import { useWhiteboardStore } from './useWhiteboardStore'
 import { getTransport } from '../transport'
 import { setBoardOpenHandler, setBoardPublishedHandler, type BoardOpenRequest } from '../lib/boardBridge'
-import type { ArtifactBoardGetReply } from '../transport/types'
+import type { ArtifactBoard, ArtifactBoardGetReply, ArtifactGetReply } from '../transport/types'
 import {
   boardFromWire,
   boardToWire,
+  coverHealthOf,
   coverKeyFor,
+  effectiveVersionFor,
   emptyBoard,
+  entryHealthOf,
   isArtifactNode,
   isFollowLatest,
   latestVersionOf,
+  normEntryPath,
   resolvedArtifactVersion,
-  type BoardDoc,
+  versionHealthOf,
   type ArtifactNode,
+  type ArtifactNodeHealth,
+  type ArtifactNodeMeta,
+  type BoardDoc,
   type BoardElement,
   type BoardFrame,
   type BoardNode,
   type BoardViewport,
+  type NodeEntryHealth,
+  type NodeVersionHealth,
 } from '../lib/board'
 import { applyBoardOps, type BoardElementOp, type BoardOp, type BoardOpsResult } from '../lib/boardOps'
 import { artifactSrcPath } from '../lib/artifactTab'
@@ -125,6 +134,22 @@ export interface BoardState {
   versionId?: string
   /** ArtifactNode 封面：`${artifactId}@${version}` → dataUrl。取不到就留占位。 */
   covers: Record<string, string>
+  /**
+   * 节点生命周期健康（P1-6）：版本是否还在 / 入口是否还在这一版 / 封面是不是当前版本。
+   *
+   * 为什么是 store 而不是渲染时现算：三个维度里两个要 IPC（版本清单、manifest 键），
+   * 而渲染在拖动时每帧都会发生 —— 现算等于每帧发一次请求。这里只在"板加载 / 产物列表
+   * 变化 / 发布事件 / 用户点刷新"时重算一次，组件只读结论。
+   *
+   * unknown 是**一等状态**：查不到 ≠ 坏了，UI 对 unknown 不出任何角标。
+   */
+  artifactNodeHealth: Record<string, ArtifactNodeHealth>
+  /** 健康检查带回来的修复线索（默认入口 / 画板清单 / latest）。 */
+  artifactNodeMeta: Record<string, ArtifactNodeMeta>
+  /** 正在检查健康的节点（单节点刷新时置位：spinner + aria-busy）。 */
+  healthBusy: Record<string, boolean>
+  /** 顶部「刷新全部过期」在跑。 */
+  healthAllBusy: boolean
   past: BoardDoc[]
   future: BoardDoc[]
   /** 画布可视区尺寸（fit / 以中心缩放要用；由 Canvas 的 ResizeObserver 写入）。 */
@@ -164,7 +189,7 @@ export interface BoardState {
    * srcPath 本来就是"跟随最新"，但预览宿主需要具体版本号；解析不出来（产物已删/列表没拉
    * 且 bridge 也查不到）就留在 Board 上给错误，绝不打开一个空白页。
    */
-  focusNode: (nodeId: string, opts?: { design?: boolean }) => void
+  focusNode: (nodeId: string, opts?: { design?: boolean; entry?: string }) => void
 
   setAskOpen: (open: boolean) => void
   /** 排一条待自动提交的 Ask（评论）；BoardAsk 消费后必须调 `setBoardAskDraft(undefined)` 清空。 */
@@ -237,6 +262,27 @@ export interface BoardState {
 
   /** 取一个 ArtifactNode 的封面（缓存到 covers；失败保留占位，不重试）。 */
   loadCover: (artifactId: string, version: number) => Promise<void>
+
+  // —— 生命周期（P1-6）——
+  //
+  // 不自动删节点：版本被回收/入口失效都只是**状态**，由用户决定切到最新、换一块板还是
+  // 移除。自动清理会把"用户摆了两小时的位置"连同引用一起丢掉，而引用坏掉本身是可修的。
+
+  /**
+   * 重算健康（自动触发用）：板加载 / 产物列表变化 / 发布事件都走它。
+   *
+   * 并发去重：同一时刻只有一轮，重复调用共享那一轮的 Promise（不会叠加 IPC）。
+   * 失败**保留旧值**（刷新不该把已知结论降级成"未知"），没有旧值才是 unknown。
+   */
+  refreshNodeHealth: () => Promise<void>
+  /** 单节点刷新（用户点节点上的刷新）：重算健康 + 重取封面，不动 board.json、不发布。 */
+  refreshNode: (nodeId: string) => Promise<void>
+  /** 顶部「刷新全部过期」：所有节点重算 + 过期封面重取。 */
+  refreshAllStale: () => Promise<void>
+  /** 版本被回收的恢复动作：把节点改指 latest（进历史、标脏、走正常保存）。 */
+  pinNodeToLatest: (nodeId: string) => boolean
+  /** 入口失效的恢复动作：把节点的 entry 换成一块还存在的板（进历史、标脏）。 */
+  setNodeEntry: (nodeId: string, entry: string) => void
 }
 
 // —— 文档令牌（不放进 state：它只决定回包能不能落地，不该触发重渲）——
@@ -261,6 +307,224 @@ const coverKey = coverKeyFor
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
+}
+
+// —— 节点生命周期健康（P1-6）——
+//
+// 这一段的唯一职责：把"板上的引用"与"版本库里的事实"对一次账，产出
+// `artifactNodeHealth`。三条纪律：
+//  1. **不自动改文档**：对账只写健康表，绝不改 board.json（版本回收/入口失效都要用户
+//     点头才改引用）。刷新按钮因此是安全的：它不会发布新版本；
+//  2. **失败保留旧值**：查不到 ≠ 坏了。只有一次成功且明确的回答才能把状态改成
+//     pruned/missing，否则沿用上一次的结论（首次即 unknown）；
+//  3. **并发去重**：同一 (id,version) 的在途请求共享一个 Promise；自动刷新共享同一轮
+//     （见 healthRound），用户点刷新才强制开新的一轮。
+
+/** 在途的产物详情请求：key = `${id}@${version}`（version 0 = latest）。 */
+const detailInflight = new Map<string, Promise<ArtifactGetReply>>()
+/** 健康轮次：同一时刻只有一轮（自动触发共享它）。 */
+let healthRound: Promise<{ failed: string[] }> | null = null
+/** 那一轮属于哪一份文档（beginDoc 的世代号）。换板后旧轮还在跑时不能共享它。 */
+let healthRoundSeq = -1
+
+/**
+ * 取一次产物详情（带并发去重）。
+ *
+ * 失败也返回一个 `{ok:false}` 的回包而不是抛：调用点要能区分"明确不可用"（NOT_FOUND /
+ * VERSION_GONE）与"这次没问到"（IPC 断、超时），而不是靠 try/catch 猜。
+ */
+function fetchArtifactDetail(workspace: string, id: string, version: number): Promise<ArtifactGetReply> {
+  const key = `${id}@${version > 0 ? version : 0}`
+  const hit = detailInflight.get(key)
+  if (hit) return hit
+  const p = getTransport()
+    .artifactGet({ workspace, ...(version > 0 ? { version } : {}), id })
+    .catch((e: unknown) => ({ ok: false, error: errText(e), code: 'IPC' }) as ArtifactGetReply)
+    .finally(() => { detailInflight.delete(key) })
+  detailInflight.set(key, p)
+  return p
+}
+
+/** 回包里能拿到的 latest：产物列表优先（不花 IPC，与卡片显示同源），再退回回包本身。 */
+function detailLatest(reply: ArtifactGetReply | undefined, items: readonly { id: string; latest?: number }[] | undefined, id: string): number {
+  const fromItems = latestVersionOf(items, id)
+  if (fromItems > 0) return fromItems
+  if (!reply?.ok) return 0
+  const art = Number(reply.artifact?.latest ?? 0)
+  if (art > 0) return Math.floor(art)
+  const versions = (reply.versions ?? []).map((v) => Math.floor(Number(v?.version))).filter((n) => n > 0)
+  return versions.length ? Math.max(...versions) : 0
+}
+
+/** 小并发池：产物详情是一次磁盘读，3 个并发足够，且不会把 bridge 的读队列打满。 */
+async function runPool<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0
+  const workers = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    for (;;) {
+      const i = next++
+      if (i >= items.length) return
+      await fn(items[i])
+    }
+  })
+  await Promise.all(workers)
+}
+
+/**
+ * 封面健康随 covers 变化重算（纯计算，不发请求）。
+ *
+ * 为什么单独一条：封面是**渲染时**才知道结果的（<img> 加载成功才算数），而 covers 只在
+ * loadCover 里变。把这一步挂在 covers 变更之后，健康表里的 cover 才不会一直停在
+ * "unknown"（用户看到的是图，角标却说没查过）。
+ */
+function syncCoverHealth(): void {
+  const s = useBoardStore.getState()
+  if (!s.ready) return
+  const items = useAppStore.getState().artifacts.items
+  let changed = false
+  const next: Record<string, ArtifactNodeHealth> = { ...s.artifactNodeHealth }
+  for (const node of s.board.nodes) {
+    if (!isArtifactNode(node)) continue
+    const prev = next[node.id]
+    // 没有健康条目的节点交给下一轮对账，不在这里凭空造一条（checkedAt 会撒谎）。
+    if (!prev) continue
+    const effective = effectiveVersionFor(node.artifact, items, node.artifact.artifactId, s.artifactNodeMeta[node.id]?.latest)
+    const cover = coverHealthOf(node.artifact.artifactId, effective, s.covers)
+    if (cover === prev.cover) continue
+    next[node.id] = { ...prev, cover }
+    changed = true
+  }
+  if (changed) useBoardStore.setState({ artifactNodeHealth: next })
+}
+
+/**
+ * 一轮对账：产物详情（版本清单 + 这一版的入口/manifest 键）→ 每个节点三项结论。
+ *
+ * 为什么按产物分组而不是按节点：一块板上同一个产物常有 2~3 个节点（多版本同屏是
+ * Board 的核心用法），按节点查等于把同一份 manifest 读三遍。
+ *
+ * 返回值是"这一轮没问到的产物 id"：刷新按钮要据此决定是否 toast（失败**保留旧值**，
+ * 但用户点了刷新就必须知道这次没成，不能静默）。
+ */
+async function computeHealthRound(): Promise<{ failed: string[] }> {
+  const none = { failed: [] as string[] }
+  const s = useBoardStore.getState()
+  const src = s.source
+  if (!src || !s.ready) return none
+  const seq = docSeq
+  const nodes = s.board.nodes.filter(isArtifactNode)
+  if (!nodes.length) {
+    if (Object.keys(s.artifactNodeHealth).length) useBoardStore.setState({ artifactNodeHealth: {}, artifactNodeMeta: {} })
+    return none
+  }
+  const items = useAppStore.getState().artifacts.items
+  const ids = [...new Set(nodes.map((n) => n.artifact.artifactId).filter(Boolean))]
+
+  // ① 每个产物问一次 latest + 版本清单（version 0 = 让 bridge 取 latest）。
+  const base = new Map<string, ArtifactGetReply>()
+  await runPool(ids, 3, async (id) => { base.set(id, await fetchArtifactDetail(src.workspace, id, 0)) })
+  // 这一轮没问到的产物（IPC 断/超时）：刷新按钮据此 toast，对账本身保留旧值。
+  const failed = ids.filter((id) => { const r = base.get(id); return !r || (!r.ok && r.code !== 'NOT_FOUND') })
+  if (seq !== docSeq || !useBoardStore.getState().source) return { failed }
+
+  // ② 钉在**非 latest** 版本上的节点还要那一版的 manifest 键（entry 归属哪一版必须精确，
+  //    拿 latest 的清单去判旧版节点，会把"新版删了那块板"误报成"旧版入口失效"）。
+  //
+  // planOf 是这两步共用的**唯一**判据：latest → effective → 基准回包描述的是哪一版。
+  // 分开写两遍必然会漂（一处用 items 的 latest，一处用回包的 latest）。
+  const planOf = (node: ArtifactNode): { latest: number; effective: number; baseVersion: number; detailKey: string } => {
+    const reply = base.get(node.artifact.artifactId)
+    const latest = detailLatest(reply, items, node.artifact.artifactId)
+    const effective = resolvedArtifactVersion(node.artifact, latest)
+    // 基准回包是"没指定版本"的那一次请求 = bridge 的 latest。回包里没有 version 字段
+    // （主进程没搬），所以"它描述哪一版"由请求语义决定，不能靠读字段。
+    const baseVersion = reply?.ok ? Math.floor(Number(reply.artifact?.latest ?? 0)) || latest : latest
+    return { latest, effective, baseVersion, detailKey: `${node.artifact.artifactId}@${effective}` }
+  }
+  const wanted = new Map<string, { id: string; version: number }>()
+  for (const node of nodes) {
+    const plan = planOf(node)
+    if (plan.effective > 0 && plan.effective !== plan.baseVersion) {
+      wanted.set(plan.detailKey, { id: node.artifact.artifactId, version: plan.effective })
+    }
+  }
+  const detail = new Map<string, ArtifactGetReply>()
+  await runPool([...wanted.entries()], 3, async ([key, w]) => {
+    detail.set(key, await fetchArtifactDetail(src.workspace, w.id, w.version))
+  })
+  if (seq !== docSeq || !useBoardStore.getState().source) return { failed }
+
+  // ③ 组装：每一项都由"明确的回答"或"保留旧值"二选一，没有第三种写法。
+  const now = Date.now()
+  const cur = useBoardStore.getState()
+  const nextHealth: Record<string, ArtifactNodeHealth> = {}
+  const nextMeta: Record<string, ArtifactNodeMeta> = {}
+  for (const node of nodes) {
+    const id = node.artifact.artifactId
+    const reply = base.get(id)
+    const prev = cur.artifactNodeHealth[node.id]
+    const plan = planOf(node)
+    const versionReply = plan.effective > 0 && plan.effective !== plan.baseVersion ? detail.get(plan.detailKey) : reply
+
+    let version: NodeVersionHealth
+    if (!reply) {
+      version = prev?.version ?? 'unknown'
+    } else if (!reply.ok) {
+      // NOT_FOUND = 产物被删了：引用一定指不到东西，这是**明确**的 pruned。
+      // 其它（IPC 断、超时、老 bridge 不认命令）是"没问到"：保留旧值。
+      version = reply.code === 'NOT_FOUND' ? 'pruned' : (prev?.version ?? 'unknown')
+    } else {
+      version = versionHealthOf(node.artifact, reply.versions, plan.latest)
+    }
+
+    let entry: NodeEntryHealth
+    if (version === 'pruned') {
+      // 版本都没了，manifest 也就不存在：没有可判的入口，别叠两个角标。
+      entry = 'unknown'
+    } else if (versionReply?.ok && Array.isArray(versionReply.entries)) {
+      entry = entryHealthOf(node.artifact.entry, versionReply.entries)
+    } else {
+      entry = prev?.entry ?? 'unknown'
+    }
+
+    nextHealth[node.id] = {
+      version,
+      entry,
+      cover: coverHealthOf(id, plan.effective, cur.covers),
+      checkedAt: now,
+    }
+    const boards = versionReply?.ok && Array.isArray(versionReply.boards) ? versionReply.boards : []
+    nextMeta[node.id] = {
+      latest: plan.latest,
+      // 默认入口取**那一版**的入口；版本被回收时退回产物自己的入口（Latest 的），
+      // 那是"打开默认入口"唯一还能指的东西。
+      defaultEntry: normEntryPath(
+        (versionReply?.ok ? versionReply.entry : '') || reply?.artifact?.entry || boards[0]?.entry || '',
+      ),
+      boards: boards.map((b: ArtifactBoard) => ({ id: b.id, entry: b.entry, ...(b.title ? { title: b.title } : {}) })),
+    }
+  }
+  useBoardStore.setState({ artifactNodeHealth: nextHealth, artifactNodeMeta: nextMeta })
+  return { failed }
+}
+
+/**
+ * 开一轮对账（或在"同一份文档的那一轮"里共享它）。返回这一轮失败的产物 id。
+ *
+ * 为什么"共享"要带上 docSeq：换板/关板后旧轮还在跑时共享它，新板会等一个永远不会写
+ * 它健康表的 Promise（症状：打开后一个状态都没有）。迟到返回的旧轮也不许抹掉新一轮。
+ */
+function sharedHealthRound(): Promise<{ failed: string[] }> {
+  if (healthRound && healthRoundSeq === docSeq) return healthRound
+  const p = computeHealthRound().catch(() => ({ failed: [] as string[] }))
+  healthRound = p
+  healthRoundSeq = docSeq
+  void p.then(() => {
+    if (healthRound === p) {
+      healthRound = null
+      healthRoundSeq = -1
+    }
+  })
+  return p
 }
 
 /** 开始一份新文档：作废在途请求与上一块板的定时器，返回本次世代号。 */
@@ -392,6 +656,10 @@ export const useBoardStore = create<BoardState>((set, get) => {
     conflict: false,
     note: '',
     covers: {},
+    artifactNodeHealth: {},
+    artifactNodeMeta: {},
+    healthBusy: {},
+    healthAllBusy: false,
     past: [],
     future: [],
     size: { w: 0, h: 0 },
@@ -428,6 +696,12 @@ export const useBoardStore = create<BoardState>((set, get) => {
         needFit: false,
         version: req.version > 0 ? req.version : undefined,
         versionId: undefined,
+        // 换板 = 旧健康表作废：nodeId 只在它自己那块板上唯一，留着会让顶部计数把
+        // 上一块板的节点算进来（而且新板的节点还没检查过）。
+        artifactNodeHealth: {},
+        artifactNodeMeta: {},
+        healthBusy: {},
+        healthAllBusy: false,
       })
       useAppStore.getState().setRightMaximized(true)
 
@@ -471,6 +745,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
         selection: [],
         needFit: !savedViewport,
       })
+      // 加载完成后再对账：先让画布立起来，健康状态是"第二帧"的事（不阻塞 ready）。
+      void get().refreshNodeHealth()
     },
 
     reloadArtifact: async (opts) => {
@@ -516,6 +792,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
         error: '',
         note: '',
       })
+      // 重载后版本可能整体变了（别人发布/冲突丢弃本地修改）：健康表跟着重算。
+      void get().refreshNodeHealth()
     },
 
     resolveConflict: async () => {
@@ -664,6 +942,12 @@ export const useBoardStore = create<BoardState>((set, get) => {
         boardAskDraft: undefined,
         agentNote: '',
         note: '',
+        // 健康表随板作废（与 openArtifact 的预清空对称）：关板后旧 nodeId 不该继续
+        // 出现在任何计数里，重新打开时会重算。
+        artifactNodeHealth: {},
+        artifactNodeMeta: {},
+        healthBusy: {},
+        healthAllBusy: false,
       })
     },
 
@@ -684,6 +968,19 @@ export const useBoardStore = create<BoardState>((set, get) => {
       const ref = node.artifact
       const seq = docSeq
       const boardId = s.source?.artifactId ?? ''
+      // 入口失效的节点不许进 FocusView（P1-6）：预览宿主会 404 出一张空白页，用户只
+      // 会觉得"这个产物坏了"。明确说清"那块板不在这一版里"，并把修复动作留在板上
+      // （打开默认入口 / 选择画板）—— 那两个动作会带着 entry 覆盖再走一次这里。
+      const health = s.artifactNodeHealth[node.id]
+      const entry = normEntryPath(opts?.entry) || ref.entry
+      if (!opts?.entry && health?.entry === 'missing') {
+        set({
+          selection: [node.id],
+          note: '',
+          error: i18nT('bd.health.entryBlocked').replace('{entry}', ref.entry || node.id),
+        })
+        return
+      }
 
       // 真正打开标签的那一步：此刻 effective 已经解析好（>0），不会开一个空白页。
       const start = (effective: number): void => {
@@ -707,7 +1004,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
         }
         void useAppStore
           .getState()
-          .openArtifactTab(ref.artifactId, { version: effective, entry: ref.entry })
+          .openArtifactTab(ref.artifactId, { version: effective, entry })
           .then((res) => {
             if (res.ok) {
               if (!opts?.design) return
@@ -958,6 +1255,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
         artifact: { artifactId: ref.artifactId, version: Math.floor(ref.version), entry: ref.entry, display: 'snapshot' },
       }
       commitBoard({ ...s.board, nodes: [...s.board.nodes, node] }, { selection: [id] })
+      // 新节点没有健康条目 = unknown（不显示角标）。立刻对一次账，让"刚加进来就已被
+      // 回收"的引用在下一帧就带角标，而不是等用户点开才发现。
+      void get().refreshNodeHealth()
       return id
     },
 
@@ -1043,6 +1343,10 @@ export const useBoardStore = create<BoardState>((set, get) => {
           nodeId,
         })
       }
+      // 设计改稿把节点推进到新版本：先按新版本重算封面结论（同步），再对一次账
+      // （新版本可能把某个入口删了，这条只有问 bridge 才知道）。
+      syncCoverHealth()
+      void get().refreshNodeHealth()
       if (s.open && s.ready) scheduleSave(true)
     },
 
@@ -1064,11 +1368,124 @@ export const useBoardStore = create<BoardState>((set, get) => {
           return
         }
         set({ covers: { ...get().covers, [key]: r.dataUrl } })
+        // 拿到图之后 cover 才算 fresh：角标与封面必须来自同一次事实。
+        syncCoverHealth()
       } catch {
         coverFailed.add(key)
       } finally {
         coverInflight.delete(key)
       }
+    },
+
+    refreshNodeHealth: async () => {
+      // 自动触发共享同一轮：产物列表一次变更会同时惊动很多订阅者，逐个开轮等于把
+      // 同一份 manifest 读 N 遍。用户手动刷新走 refreshNode / refreshAllStale（强制新轮）。
+      await sharedHealthRound()
+    },
+
+    refreshNode: async (nodeId) => {
+      const node = get().board.nodes.find((n) => n.id === nodeId)
+      if (!node || !isArtifactNode(node)) return
+      set({ healthBusy: { ...get().healthBusy, [nodeId]: true } })
+      try {
+        // 用户点的刷新必须看到**现在**的事实：等在途那轮排空，再开新的一轮。
+        if (healthRound && healthRoundSeq === docSeq) await healthRound
+        const round = await sharedHealthRound()
+        const failed = round.failed.includes(node.artifact.artifactId)
+        // 封面是"过期"的那一项：清掉失败缓存再重取，否则 loadCover 会直接返回，
+        // 用户点了刷新却什么都没发生（这正是"刷新按钮是摆设"的由来）。
+        const st = get()
+        const effective = effectiveVersionFor(
+          node.artifact,
+          useAppStore.getState().artifacts.items,
+          node.artifact.artifactId,
+          st.artifactNodeMeta[nodeId]?.latest,
+        )
+        const key = coverKeyFor(node.artifact.artifactId, effective)
+        if (key && !failed) {
+          coverFailed.delete(key)
+          await get().loadCover(node.artifact.artifactId, effective)
+        }
+        syncCoverHealth()
+        // 失败**保留旧封面**（covers 不动），但必须 toast：静默的"点了没反应"比报错更糟。
+        if (failed || (key && !get().covers[key])) {
+          useAppStore.getState().showToast(i18nT('bd.health.refreshFail'), 'error')
+        }
+      } finally {
+        const busy = { ...get().healthBusy }
+        delete busy[nodeId]
+        set({ healthBusy: busy })
+      }
+    },
+
+    refreshAllStale: async () => {
+      if (get().healthAllBusy) return
+      set({ healthAllBusy: true })
+      try {
+        if (healthRound && healthRoundSeq === docSeq) await healthRound
+        const round = await sharedHealthRound()
+        const st = get()
+        const items = useAppStore.getState().artifacts.items
+        // 只重取"没有当前版封面"的节点：已经有图的不该因为一次刷新掉进骨架屏。
+        const targets: { id: string; version: number }[] = []
+        for (const node of st.board.nodes) {
+          if (!isArtifactNode(node)) continue
+          const effective = effectiveVersionFor(node.artifact, items, node.artifact.artifactId, st.artifactNodeMeta[node.id]?.latest)
+          const key = coverKeyFor(node.artifact.artifactId, effective)
+          if (!key || st.covers[key]) continue
+          coverFailed.delete(key)
+          targets.push({ id: node.artifact.artifactId, version: effective })
+        }
+        await Promise.all(targets.map((t) => get().loadCover(t.id, t.version)))
+        syncCoverHealth()
+        // 批量刷新也要说清"有几项没成"：否则用户会以为全好了。
+        const missed = targets.filter((t) => !get().covers[coverKeyFor(t.id, t.version)]).length
+        const bad = round.failed.length + missed
+        if (bad > 0) {
+          useAppStore.getState().showToast(i18nT('bd.health.refreshFailCount').replace('{n}', String(bad)), 'error')
+        }
+      } finally {
+        set({ healthAllBusy: false })
+      }
+    },
+
+    pinNodeToLatest: (nodeId) => {
+      const s = get()
+      const node = s.board.nodes.find((n) => n.id === nodeId)
+      if (!node || !isArtifactNode(node)) return false
+      const latest = s.artifactNodeMeta[nodeId]?.latest
+        || latestVersionOf(useAppStore.getState().artifacts.items, node.artifact.artifactId)
+      // 不知道 latest 就不动：把节点改指一个猜出来的版本，比留一条"版本已回收"更糟。
+      if (!(latest > 0) || node.artifact.version === latest) return false
+      const board: BoardDoc = {
+        ...s.board,
+        nodes: s.board.nodes.map((n) => (
+          n.id === nodeId && isArtifactNode(n)
+            // 显式动作 = 重新 pin：version 写成具体版本（不是 0/跟随），因为用户要的是
+            // "这条引用还能用"，而不是"以后自动漂"。
+            ? { ...n, artifact: { ...n.artifact, version: latest } }
+            : n
+        )),
+      }
+      commitBoard(board)
+      void get().refreshNodeHealth()
+      return true
+    },
+
+    setNodeEntry: (nodeId, entry) => {
+      const s = get()
+      const node = s.board.nodes.find((n) => n.id === nodeId)
+      if (!node || !isArtifactNode(node)) return
+      const next = normEntryPath(entry)
+      if (!next || next === normEntryPath(node.artifact.entry)) return
+      const board: BoardDoc = {
+        ...s.board,
+        nodes: s.board.nodes.map((n) => (
+          n.id === nodeId && isArtifactNode(n) ? { ...n, artifact: { ...n.artifact, entry: next } } : n
+        )),
+      }
+      commitBoard(board)
+      void get().refreshNodeHealth()
     },
   }
 })
@@ -1135,9 +1552,19 @@ setBoardPublishedHandler((artifactId, version) => {
     changed = true
     return { ...n, artifact: { ...n.artifact, version: v } }
   })
-  if (!changed) return
+  if (!changed) {
+    // follow latest 的节点没改文档，但它指向的版本变了（latest 前进了）：健康表与封面
+    // 必须跟着重算 —— 否则卡片会一直显示上一版的图，角标也不会从 fresh 变 stale。
+    if (st.board.nodes.some((n) => isArtifactNode(n) && n.artifact.artifactId === artifactId)) {
+      void useBoardStore.getState().refreshNodeHealth()
+    }
+    return
+  }
   // 新版本的封面还没取：旧图不能继续挂在新版本号上（宁可先显示占位）。
   useBoardStore.setState({ board: { ...st.board, nodes }, covers: dropCovers(artifactId), dirty: st.ready ? true : st.dirty })
+  // 版本前进了：先按新版本重算一次封面结论（同步、无 IPC），再对一次账。
+  syncCoverHealth()
+  void useBoardStore.getState().refreshNodeHealth()
   const hit = nodes.find((n) => isArtifactNode(n) && n.artifact.artifactId === artifactId)
   if (hit && st.source) {
     useAppStore.getState().setBoardFocus({
@@ -1147,4 +1574,17 @@ setBoardPublishedHandler((artifactId, version) => {
     })
   }
   if (st.open && st.ready) scheduleSave(true)
+})
+// 产物列表变化（别的会话发布 / 产物页刷新 / 工作区切换）→ 板上引用可能整体变了：
+// follow latest 的节点会换 effective version，pinned 节点的版本可能被回收。
+//
+// 订阅放在模块级而不是组件里：Board 页面卸载（FocusView 期间 open=false）时也要能
+// 对账，否则从产物标签返回时看到的是进 FocusView 之前的健康状态。
+// 只比 `items` 的引用（store 每次刷新都会换新数组），不做深比较 —— 深比较会在每次
+// 列表刷新时把整块板遍历一遍，而引用比较已经足够表达"列表变了"。
+useAppStore.subscribe((s, prev) => {
+  if (s.artifacts.items === prev.artifacts.items) return
+  const st = useBoardStore.getState()
+  if (!st.source || !st.ready) return
+  void st.refreshNodeHealth()
 })

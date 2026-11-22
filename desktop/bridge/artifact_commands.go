@@ -59,7 +59,34 @@ const (
 	artifactSourcePrefix = artifactSourceRoot + "/"
 	// 单文件 50MB / 单产物 200MB 的上限在 artifacts/closure.go（闭包的唯一实现）：
 	// bridge 与 Agent 工具共用同一份，避免"工具放行、用户点发布被拒"这种分叉。
+	//
+	// artifactGetMaxEntries artifact_cmd_get 回给前端的 manifest 键上限（P1-6）。
+	//
+	// 这些键只用于"节点引用的入口还在不在这一版里"的存在性判断，不是文件清单；
+	// 1000 个键 ≈ 几十 KB，足够覆盖正常产物（闭包上限本身也卡着总字节）。超了截断：
+	// 截断只会让极端的巨型产物漏报"入口已失效"，而不会把 IPC 撑爆 —— 反过来（不设上限）
+	// 是每次打开详情/刷健康都把整份清单搬过进程边界。
+	artifactGetMaxEntries = 1000
 )
+
+// manifestKeys 取一份 manifest 的键（工作区相对、排序、有上限）。
+//
+// 排序的理由：截断必须**确定**，否则同一份产物在不同机器上漏掉不同的键，健康检查的
+// 结果就成了不可复现的随机数。
+func manifestKeys(files map[string]string, max int) []string {
+	if len(files) == 0 {
+		return []string{}
+	}
+	keys := make([]string, 0, len(files))
+	for k := range files {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if max > 0 && len(keys) > max {
+		keys = keys[:max]
+	}
+	return keys
+}
 
 // 命令面错误码（§6.7 唯一索引里的一行一个；前端只按 code 分支，不解析文案）。
 const (
@@ -550,6 +577,16 @@ func (m *manager) artifactCmdGet(c command) {
 	files := map[string]string{}
 	verify := []string{}
 	versionID := ""
+	// 这一版的入口与 manifest 键（P1-6 生命周期）：
+	//
+	// Board 上的 ArtifactNode 存的是 `{artifactId, version, entry}` 三件套，而 entry 是
+	// **那一版**里的一个 manifest 键。只看 `artifact.entry`（Latest 的入口）会把"钉在 v3、
+	// 但 v3 里那块板已经被删"的节点判成正常 —— 用户点开才看见空白页。所以版本视图必须
+	// 连"这一版有哪些键"一起给，前端才能在**不打开预览**的情况下判「入口已失效」。
+	//
+	// 只给键、不给字节：这是存在性判据，不是下载清单。条数上限见 artifactGetMaxEntries。
+	entryRel := ""
+	entries := []string{}
 	if want > 0 {
 		mv, merr := st.ReadManifest(id, want)
 		if merr != nil {
@@ -558,6 +595,8 @@ func (m *manager) artifactCmdGet(c command) {
 		}
 		files = mv.Files
 		versionID = mv.VersionID
+		entryRel = mv.Entry
+		entries = manifestKeys(mv.Files, artifactGetMaxEntries)
 		if shots := st.VerifyShots(id, want); len(shots) > 0 {
 			verify = shots
 		}
@@ -595,6 +634,10 @@ func (m *manager) artifactCmdGet(c command) {
 		"files":      files,
 		"verify":     verify,
 		"boards":     boards,
+		// 这一版 manifest 声明的入口（工作区相对）：Board 节点要拿它做「打开默认入口」。
+		"entry": entryRel,
+		// 这一版 manifest 的键（排序、有上限）：判节点引用的入口还在不在这一版里。
+		"entries": entries,
 		// 设计系统摘要（D3-A Slice 3）：非 design 或无文件时为 null。只给摘要（schema/
 		// path/hash/计数），完整 tokens 走 artifact_cmd_design_get —— 列表/抽屉不该为
 		// 一份几百 token 的文件多背几十 KB。

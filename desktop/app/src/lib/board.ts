@@ -362,3 +362,202 @@ export function latestVersionOf(
   const latest = hit?.latest
   return typeof latest === 'number' && Number.isFinite(latest) && latest > 0 ? Math.floor(latest) : 0
 }
+
+// —— 节点生命周期健康（P1-6）——
+//
+// 为什么健康状态要**落在 store 里**、而不是渲染时现算：
+//  1. 判「版本已回收 / 入口已失效」需要 bridge 的版本清单与 manifest 键（IPC）。渲染时算
+//     等于每次重渲染发一次请求 —— 拖动一帧一次，把主进程打满；
+//  2. 用户看到的是"这块板现在的样子"，它不该随一次偶然的重渲染抖动（同一节点两次渲染
+//     得出两种结论，比没有结论更糟）；
+//  3. 三个维度要能各自独立地"不知道"：查不到 ≠ 坏了。unknown 是本模块的一等状态，
+//     UI 对 unknown **不显示任何告警** —— 把"还没查到"渲染成"版本已回收"是在撒谎。
+//
+// 纯函数的好处是能脱离浏览器验证（scripts/test-board.mjs）：判定表、优先级、
+// "unknown 不误报"这些最容易写错的地方都在这里，store 只负责喂数据。
+
+/** 版本健康：ok = 引用的版本还在版本库里；pruned = 被保留策略回收/从未存在。 */
+export type NodeVersionHealth = 'ok' | 'pruned' | 'unknown'
+
+/** 入口健康：ok = 节点引用的 entry 在这一版 manifest 里；missing = 那块板/文件没了。 */
+export type NodeEntryHealth = 'ok' | 'missing' | 'unknown'
+
+/** 封面健康：fresh = 当前有效版本有图；stale = 只有更旧版本的图（板子上留着旧画面）。 */
+export type NodeCoverHealth = 'fresh' | 'stale' | 'unknown'
+
+/**
+ * 一个 ArtifactNode 的生命周期健康快照。
+ *
+ * `checkedAt` 是"什么时候判定的"（0 = 从未检查过）。它存在的理由：unknown 有两种，
+ * 一种是"还没查"，一种是"查了但失败"。前者不该让任何按钮亮起来，后者值得重试一次 ——
+ * 用时间戳区分，比再加一个字段/枚举诚实。
+ */
+export interface ArtifactNodeHealth {
+  version: NodeVersionHealth
+  entry: NodeEntryHealth
+  cover: NodeCoverHealth
+  checkedAt: number
+}
+
+/** 从未检查过：所有维度都是 unknown（UI 据此不显示角标、也不显示刷新按钮）。 */
+export const UNKNOWN_NODE_HEALTH: ArtifactNodeHealth = {
+  version: 'unknown',
+  entry: 'unknown',
+  cover: 'unknown',
+  checkedAt: 0,
+}
+
+/**
+ * 健康检查顺手带回来的"修复线索"：恢复动作要用，但不参与角标判定。
+ *
+ * 为什么与 health 分开：health 是**结论**（三态，UI 只读它出角标），meta 是**证据**
+ * （默认入口、画板清单、latest）。混成一个对象会让"结论没变"的刷新也触发重渲染，
+ * 也会让测试很难断言"这一项为什么是 ok"。
+ */
+export interface ArtifactNodeMeta {
+  /** bridge 报的 latest（产物列表还没拉时的兜底：节点仍能按它取封面/切版本）。 */
+  latest: number
+  /** 那一版 manifest 声明的入口（「打开默认入口」用它，而不是 Latest 的入口）。 */
+  defaultEntry: string
+  /** 那一版的画板清单（「选择画板」用它；非 design 为空）。 */
+  boards: { id: string; entry: string; title?: string }[]
+}
+
+/**
+ * 入口路径规范化（只做**比较**用的归一，不改写文档）。
+ *
+ * manifest 键是工作区相对的 posix 路径（`artifacts/land/a.html`），而 Board 文档里的
+ * entry 可能带 `./` 前缀或反斜杠（手写/Windows 上编辑过）。不做归一的话，同一个入口
+ * 会因为一个 `./` 被判成"入口已失效" —— 这是最典型的误报来源。
+ */
+export function normEntryPath(entry: string | null | undefined): string {
+  let p = String(entry ?? '').trim().replace(/\\/g, '/')
+  while (p.startsWith('./')) p = p.slice(2)
+  p = p.replace(/\/{2,}/g, '/')
+  if (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1)
+  return p
+}
+
+/**
+ * 版本健康判定。
+ *
+ * - follow latest（version=0）：只要解析出了 latest 就是 ok —— 没有"被回收的 pin"这回事；
+ *   latest 未知（列表没拉/产物已删）就是 unknown，**不能**判成 pruned。
+ * - pin：`versions` 是**权威清单**（bridge 的 artifact_cmd_get 回的是活着的版本）。
+ *   不在清单里 = pruned；清单本身没有（undefined = 没查到/查失败）= unknown。
+ *
+ * 传空数组和传 undefined 是**两件事**：空数组是"这一版都没有"（产物已删/从未发布），
+ * undefined 是"我不知道"。把两者混成一个真值判断，失败就会变成"版本已回收"。
+ */
+export function versionHealthOf(
+  ref: Pick<BoardArtifactRef, 'version'> | null | undefined,
+  versions: readonly { version: number }[] | undefined,
+  latestVersion: number | null | undefined,
+): NodeVersionHealth {
+  if (!ref || !Number.isFinite(ref.version) || ref.version < 0) return 'unknown'
+  if (isFollowLatest(ref)) {
+    const latest = typeof latestVersion === 'number' && Number.isFinite(latestVersion) ? Math.floor(latestVersion) : 0
+    return latest > 0 ? 'ok' : 'unknown'
+  }
+  if (!versions) return 'unknown'
+  return versions.some((v) => Math.floor(Number(v?.version)) === ref.version) ? 'ok' : 'pruned'
+}
+
+/**
+ * 入口健康判定：entry 必须在**这一版**的 manifest 键里。
+ *
+ * `entries` 缺省（老 bridge / 没查到）→ unknown，绝不按"清单为空"处理：那会把整块板上
+ * 所有节点同时标成「入口已失效」。
+ */
+export function entryHealthOf(
+  entry: string | null | undefined,
+  entries: readonly string[] | undefined,
+): NodeEntryHealth {
+  const want = normEntryPath(entry)
+  if (!want || !entries) return 'unknown'
+  const set = new Set(entries.map((e) => normEntryPath(e)))
+  return set.has(want) ? 'ok' : 'missing'
+}
+
+/**
+ * 封面健康判定：**按产物 + 有效版本**看板子上缓存了哪一版的图。
+ *
+ * - 当前有效版本有图 → fresh；
+ * - 当前版本没图、但同一产物**别的版本**有图 → stale（板子上留着一张旧画面，
+ *   用户看到的不是这个节点指向的那一版）；
+ * - 一张都没有 → unknown（"还没取到"不是"过期"，标成过期会让首次打开满屏告警）。
+ */
+export function coverHealthOf(
+  artifactId: string,
+  effectiveVersion: number,
+  covers: Record<string, string> | null | undefined,
+): NodeCoverHealth {
+  const key = coverKeyFor(artifactId, effectiveVersion)
+  if (!key) return 'unknown'
+  const map = covers ?? {}
+  if (map[key]) return 'fresh'
+  const prefix = `${String(artifactId ?? '').trim()}@`
+  for (const k of Object.keys(map)) {
+    if (k.startsWith(prefix) && map[k]) return 'stale'
+  }
+  return 'unknown'
+}
+
+/** 需要用户处理的健康问题（角标的判据；顺序就是角标顺序，版本 > 入口 > 封面）。 */
+export type NodeHealthIssue = 'pruned' | 'entry' | 'stale'
+
+/**
+ * 这个节点要显示哪些角标。
+ *
+ * 只认"确定的坏"，unknown 一律不出角标：健康检查本身会失败（IPC 断、bridge 旧），
+ * 那种时候用户需要的是"再试一次"，不是一条假的"版本已回收"。
+ */
+export function nodeHealthIssues(h: ArtifactNodeHealth | null | undefined): NodeHealthIssue[] {
+  if (!h) return []
+  const out: NodeHealthIssue[] = []
+  if (h.version === 'pruned') out.push('pruned')
+  if (h.entry === 'missing') out.push('entry')
+  if (h.cover === 'stale') out.push('stale')
+  return out
+}
+
+/** 这个节点算不算"过期/异常"（顶部「刷新全部过期」的计数与单节点刷新按钮的判据）。 */
+export function nodeHealthNeedsRefresh(h: ArtifactNodeHealth | null | undefined): boolean {
+  return nodeHealthIssues(h).length > 0
+}
+
+/**
+ * 整块板上有多少个节点需要关注。
+ *
+ * 只数**当前板上的**节点：健康表是按 nodeId 存的，换板后旧条目还会留一会儿
+ * （见 store 的清理），拿表长直接当计数会把上一块板的节点算进来。
+ */
+export function countNodesNeedingRefresh(
+  nodes: readonly BoardNode[] | null | undefined,
+  health: Record<string, ArtifactNodeHealth> | null | undefined,
+): number {
+  if (!nodes || !health) return 0
+  let n = 0
+  for (const node of nodes) {
+    if (!isArtifactNode(node)) continue
+    if (nodeHealthNeedsRefresh(health[node.id])) n++
+  }
+  return n
+}
+
+/**
+ * 节点当前应该按哪一版取封面/判版本。
+ *
+ * 单独一个入口（而不是各处自己 `ref.version || latest`）：健康判定、封面缓存键、
+ * 刷新动作三处必须用**同一个** effective，否则刷完还是"过期"。
+ * latest 优先取产物列表（不花 IPC），拿不到再退回 bridge 回包里的 latest。
+ */
+export function effectiveVersionFor(
+  ref: Pick<BoardArtifactRef, 'version'> | null | undefined,
+  items: readonly { id: string; latest?: number }[] | undefined,
+  artifactId: string,
+  bridgeLatest?: number,
+): number {
+  const latest = latestVersionOf(items, artifactId) || (Number(bridgeLatest) > 0 ? Math.floor(Number(bridgeLatest)) : 0)
+  return resolvedArtifactVersion(ref, latest)
+}

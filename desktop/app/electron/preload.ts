@@ -65,6 +65,10 @@ export interface ArtifactGetReplyWire {
   artifact?: ArtifactListItemWire
   versions?: ArtifactVersionItemWire[]
   files?: { path: string; size: number }[]
+  /** 所选版本里的画板（design 才有）与 manifest 键：Board 节点判「入口已失效」用。 */
+  boards?: ArtifactBoardInfoWire[]
+  entry?: string
+  entries?: string[]
   verify?: ArtifactVerifyWire
   // 自检采集（§15）：预览页运行时报错（bridge 内存态）。
   runtimeErrors?: { kind: string; message: string; at: number }[]

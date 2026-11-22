@@ -2549,6 +2549,14 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     const files = artifactFilesOf(data.files)
     const verify = artifactVerifyOf(data.verify)
     const artifact = artifactItemOf(data.artifact)
+    // 画板清单 + 这一版的入口/manifest 键（P1-6）：Board 上的 ArtifactNode 靠它们判
+    // 「入口已失效」并给出「选择画板」。**必须**原样搬过来 —— 少搬这一块，节点就只能
+    // 显示一句"打不开"，而真正的原因（那块板不在这一版里）永远到不了界面。
+    // entries 只在 bridge 给了数组时透传：老 bridge 没有这个字段 → 保持 undefined，
+    // 渲染层据此判"不知道"，而不是把空数组当成"这一版什么文件都没有"。
+    const boards = artifactBoardsOf(data.boards)
+    const entries = Array.isArray(data.entries) ? (data.entries as unknown[]).map((x) => wireStr(x)).filter(Boolean) : undefined
+    const versionEntry = wireStr(data.entry)
     // 自检采集（§15）：bridge 的 `runtime_errors` 是**形状稳定**的数组（空数组=没报错）；
     // 老 bridge 没有这个字段 → 保持 undefined，UI 据此不渲染该区块（不谎报"0 个错误"）。
     const runtimeErrors = Array.isArray(data.runtime_errors)
@@ -2565,6 +2573,9 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       ...(artifact ? { artifact } : {}),
       versions,
       files,
+      ...(boards ? { boards } : {}),
+      ...(versionEntry ? { entry: versionEntry } : {}),
+      ...(entries ? { entries } : {}),
       ...(verify ? { verify } : {}),
       ...(runtimeErrors ? { runtimeErrors } : {}),
     }
