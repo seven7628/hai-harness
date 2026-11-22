@@ -356,5 +356,60 @@ assert.equal(cardC?.compressing, false, 'SubAgent abort 清卡片压缩中')
 EV('session_closed')
 console.log('PASS 场景13：SubAgent abort 压缩收敛 + session_closed 清理不崩溃')
 
+// ===== 场景 14：子会话输入框发消息 → agent_send 续跑（新 run）必须留在子卡片里 =====
+//
+// 2026-11 用户报障：「选一个已完成的子智能体 Session，在它的 Chat 里发消息，会话过程
+// 全部展示在主 Session 中」。根因：续跑那一轮的 agent_start 没有 parent_run_id（bridge
+// 造 ToolContext 时漏了），只按父 run 判就会当成**新顶层 run**：清 trace、正文/工具行
+// 全写进主转录。这里把两种形态都钉住：
+//   · 修复后：parent_run_id = 原来那一轮的父 run；
+//   · 纵深防御：即使父 run 缺席（旧事件日志），depth>0 也只能进子卡片。
+setup()
+EV('agent_start', { run_id: 'root' })
+EV('content_chunk', { run_id: 'root', request_id: 'rq-root', content: '主会话正文' })
+EV('agent_end', { run_id: 'root', finish_reason: 'stop' })
+EV('task_started', { task_id: 'task-ab12cd34', name: 'review', tool_name: 'agent_spawn' })
+EV('agent_start', { run_id: 'sub-1', parent_run_id: 'root', depth: 1, task_id: 'task-ab12cd34', name: 'review' })
+EV('content_chunk', { run_id: 'sub-1', request_id: 'rq-1', content: '第一轮正文' })
+EV('agent_end', { run_id: 'sub-1', parent_run_id: 'root', depth: 1, task_id: 'task-ab12cd34', finish_reason: 'stop' })
+EV('task_end', { task_id: 'task-ab12cd34', status: 'completed', result: 'R1' })
+
+// 续跑：带父 run（修复后的形态）。task_started 先到（bridge 先发占位再起 run）。
+EV('task_started', { task_id: 'task-ab12cd34', parent_run_id: 'root', name: 'review', tool_name: 'agent_spawn' })
+EV('agent_start', { run_id: 'sub-2', parent_run_id: 'root', depth: 1, task_id: 'task-ab12cd34', name: 'review' })
+EV('agent_user_message', { run_id: 'sub-2', task_id: 'task-ab12cd34', text: '再改一下' })
+EV('content_chunk', { run_id: 'sub-2', request_id: 'rq-2', content: '续跑正文' })
+EV('tool_start', { run_id: 'sub-2', id: 'tool-1', name: 'bash', arguments: '{}' })
+EV('tool_response', { run_id: 'sub-2', id: 'tool-1', name: 'bash', result: 'ok' })
+let vv = view()
+assert.equal(vv.blocks.filter((b) => b.kind === 'assistant' && String(b.text || '').includes('续跑正文')).length, 0,
+  '续跑正文不得进主转录（修复后：有父 run）')
+assert.equal(vv.blocks.filter((b) => b.kind === 'tool' && b.name === 'bash').length, 0,
+  '续跑的工具行不得进主转录')
+const card2 = vv.blocks.find((b) => b.kind === 'agent' && b.runId === 'sub-2')
+assert.ok(card2, '续跑那一轮必须有自己的 agent 卡片')
+assert.ok(card2.kind === 'agent' && card2.items.some((it) => it.kind === 'text' && String(it.text || '').includes('续跑正文')),
+  '续跑正文应进卡片 items')
+assert.ok(vv.runNodes.some((n) => n.kind === 'run' && n.id === 'root'), '主 run 的 trace 不得被续跑重置')
+assert.ok(isSubAgentRun(vv, 'sub-2'), '续跑那轮必须被识别为子 agent（审批/提问/压缩据此分域）')
+
+// 同一会话再来一轮续跑，但**父 run 缺席**（旧 bridge / 旧事件日志的形态）：仍不得污染主转录。
+EV('agent_start', { run_id: 'sub-3', depth: 1, task_id: 'task-ab12cd34', name: 'review' })
+EV('content_chunk', { run_id: 'sub-3', request_id: 'rq-3', content: '旧形态续跑正文' })
+EV('tool_start', { run_id: 'sub-3', id: 'tool-2', name: 'grep', arguments: '{}' })
+vv = view()
+assert.equal(vv.blocks.filter((b) => b.kind === 'assistant' && String(b.text || '').includes('旧形态续跑正文')).length, 0,
+  '旧形态（无父 run）也不能把续跑正文写进主转录')
+assert.equal(vv.blocks.filter((b) => b.kind === 'tool' && b.name === 'grep').length, 0,
+  '旧形态续跑的工具行也不能进主转录')
+assert.ok(vv.blocks.find((b) => b.kind === 'agent' && b.runId === 'sub-3'), '旧形态续跑仍应有自己的卡片')
+assert.ok(vv.runNodes.some((n) => n.kind === 'run' && n.id === 'root'), '旧形态续跑也不得重置 trace')
+assert.ok(isSubAgentRun(vv, 'sub-3'), 'depth>0 的运行恒为子 agent（与 Go 侧 isRootRunStart 同口径）')
+const node3 = vv.runNodes.find((n) => n.kind === 'run' && n.id === 'sub-3')
+assert.equal(node3?.parentId, 'root', '旧形态续跑补锚到最近的顶层 run（与 Go 侧同一补锚，否则它会像顶层 run 一样影响运行条/记录落位）')
+const card3 = vv.blocks.find((b) => b.kind === 'agent' && b.runId === 'sub-3')
+assert.equal(card3?.parentRunId, 'root', '卡片同样补锚')
+console.log('PASS 场景14：子会话发消息（续跑）留在子卡片，主转录与 trace 不受污染')
+
 console.log('AGENT_ISOLATION_TEST_PASS')
 process.exit(0)

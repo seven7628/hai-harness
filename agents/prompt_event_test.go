@@ -93,3 +93,41 @@ func TestMainRunDoesNotEmitPromptAgentUserMessage(t *testing.T) {
 		t.Fatalf("主 run 不该补发 agent_user_message，got %d", len(umsgs))
 	}
 }
+
+// TestResumedSubRunDoesNotEchoStalePrompt 续跑（以落盘上下文为初始输入、本轮没有新
+// 初始指令）不补发 Source=prompt 事件。
+//
+// 为什么：用户对**已结束**子 agent 说话时（子会话输入框 → agent_send → 原地续跑），
+// 初始 input 是上一轮的完整上下文 —— 最后一条 user 消息是**历史**。照第一条契约补发
+// 会把旧话当成新指令再显示一遍；这句话本身走 inbox，由 Poll 发它自己的
+// AgentUserMessage。2026-11 报障修复（续跑带上父 run）后这条路径才第一次走到补发点。
+func TestResumedSubRunDoesNotEchoStalePrompt(t *testing.T) {
+	loop := NewAgentLoop(WithProvider(promptStubProvider{}), WithMaxIterations(2))
+	var mu sync.Mutex
+	var umsgs []*events.AgentUserMessage
+	handler := func(_ context.Context, e events.Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		if u, ok := e.(*events.AgentUserMessage); ok {
+			umsgs = append(umsgs, u)
+		}
+	}
+	seed := []core.Message{
+		core.NewSystemMessage("system prompt"),
+		core.NewUserMessage(core.Content{Type: core.ContentTypeText, Content: "研究 X（上一轮的任务）"}),
+		core.NewAssistantMessage([]core.Content{{Type: core.ContentTypeText, Content: "上一轮的结论"}}, "", nil),
+	}
+	ac := loop.RunStream(context.Background(), seed, handler,
+		&RunOptions{ParentRunId: "run-main", TaskId: "task-abc", Depth: 1, NoPromptEcho: true})
+	if ac == nil {
+		t.Fatal("RunStream returned nil")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, u := range umsgs {
+		if u.Source == events.AgentUserSourcePrompt {
+			t.Fatalf("续跑补发了旧 prompt: %q（应只有 inbox 那条新消息）", u.Text)
+		}
+	}
+}

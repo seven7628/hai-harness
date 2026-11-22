@@ -356,6 +356,10 @@ func (t *Tool) runBackgroundInternal(ctx context.Context, tc *events.ToolContext
 	// 旁路，任何失败都不得传导到子运行（docs §3.3）。
 	store := t.spec.Store.nilSafe()
 	opts := t.buildOptions(tc, childDepth, rs.name)
+	// 用户对已结束子 agent 说话（initialInbox 非空）且本轮没有新的恢复指令：初始 input 是
+	// 上一轮落盘的上下文，里面最后一条 user 消息是**历史**。补发初始 Prompt 会把它当成
+	// 新指令重复一遍；这句话本身走 inbox，Poll 会照常发它自己的 AgentUserMessage。
+	opts.NoPromptEcho = len(rs.initialInbox) > 0 && strings.TrimSpace(rs.instruct) == ""
 	var handler events.EventHandler
 	parentRun := ""
 	// parentTaskID 发起方后台任务 id（ToolContext.TaskId）：非空 = 本次派发发生在**另一个

@@ -9,8 +9,9 @@
 // 真实事件里主 run 也带 runId：
 //   · tools/question/question.go → AskUserQuestion.RunId = tc.RunId
 //   · tools/engine.go            → ToolApprovalRequested.RunId = tc.RunId
-// 「是不是子 agent」只有两个可信判据（与 store.isSubAgentRun 同义）：
-//   ① 有该 runId 的 agent 卡片；② runNode 带 parentId（卡片晚到时的兜底）。
+// 「是不是子 agent」只有三个可信判据（与 store.isSubAgentRun 同义）：
+//   ① 有该 runId 的 agent 卡片；② runNode 带 parentId（卡片晚到时的兜底）；
+//   ③ runNode 的 depth>0（续跑可能没有父 run，见 looksSubRun 的注释）。
 //
 // ## 作用域语义
 //   · scopeRunId === undefined → 看主会话：显示**所有不属于任何子 run** 的条目
@@ -21,10 +22,10 @@
 // **展示过滤**，不拆队列、不重排 —— 过滤后仍保持后端的到达顺序。
 import type { Approval, PendingQuestion, SessionView } from '../store/useAppStore'
 
-/** 判定所需的视图投影（只取用到的那两列，便于单测构造最小形状）。 */
+/** 判定所需的视图投影（只取用到的那几列，便于单测构造最小形状）。 */
 export interface ScopeView {
   blocks: readonly { kind: string; runId?: string }[]
-  runNodes: readonly { kind: string; id: string; parentId?: string }[]
+  runNodes: readonly { kind: string; id: string; parentId?: string; depth?: number }[]
 }
 
 /**
@@ -37,8 +38,10 @@ export function looksSubRun(v: ScopeView | undefined, runId?: string): boolean {
   if (!runId) return false
   if (!v) return false
   if (v.blocks.some((b) => b.kind === 'agent' && b.runId === runId)) return true
-  // 卡片可能晚于审批/提问事件到达（事件重排、旧日志回放）→ 用 runNode 的父子关系兜底
-  return v.runNodes.some((n) => n.kind === 'run' && n.id === runId && Boolean(n.parentId))
+  // 卡片可能晚于审批/提问事件到达（事件重排、旧日志回放）→ 用 runNode 的父子关系兜底。
+  // depth>0 也算子 run：用户对已结束子 agent 说话时父 run 可能缺席（续跑由 bridge 造
+  // ToolContext），只看 parentId 会把这一轮的审批/提问判成主会话的（2026-11 报障）。
+  return v.runNodes.some((n) => n.kind === 'run' && n.id === runId && (Boolean(n.parentId) || (n.depth ?? 0) > 0))
 }
 
 /** 某条目是否属于当前作用域。 */

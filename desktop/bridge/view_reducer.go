@@ -894,7 +894,96 @@ func (r *ViewReducer) LiveRootRunID() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, n := range r.runNodes {
-		if n.Kind == runNodeKindRun && n.ParentID == "" && n.Status == statusRunning {
+		if isRootRunNode(n) && n.Status == statusRunning {
+			return n.ID
+		}
+	}
+	return ""
+}
+
+// isRootRunNode 顶层 run 节点判据：kind=run + 没有父 run + 深度 0。
+//
+// 深度是必须的一部分（与 isRootRunStart、emit 的收尾判定同源）：用户对已结束子 agent
+// 说话时，父 run 可能缺席（旧 bridge 造的续跑 / 旧事件日志）—— 那种节点只是「没有归属
+// 锚点」，不是会话本身。把它当成顶层 run 会让 live 判定、trace 选主 run 全部错位。
+func isRootRunNode(n RunNode) bool {
+	return n.Kind == runNodeKindRun && n.ParentID == "" && n.Depth <= 0
+}
+
+// ResumeParentRunID 用户对**已结束**子 agent 说话（子会话输入框 → agent_send → 原地续跑）
+// 时，新一轮 run 应当挂在哪个 run 下面（= 写进 AgentStart.ParentRunId 的值）。
+//
+// 为什么需要它：模型自己调 agent_resume 时父 run 是**发起这次调用的 run**
+// （ToolContext.RunId 由 agent_loop 注入）；用户在子会话里发消息时没有任何 run 在跑，
+// bridge 必须自己给出一个真实的父 run —— 空串会被两侧 reducer 判成「新顶层 run」，
+// 于是整轮子会话过程（正文/工具行/时长）倒进主会话转录，会话 trace 也被重置
+// （2026-11 用户报障：「子智能体 Session 里发消息，会话过程全在主 Session 显示」）。
+//
+// 优先级全部取自**已经发生的事实**，不猜：
+//  1. 该任务卡片/run 节点记下的父 run —— 同一派发归属，续跑不改变「谁派的它」；
+//     卡片来自 checkpoint，跨进程重启后同样成立。
+//  2. 该任务自己上一轮的 run id —— 至少保证新一轮不是顶层 run；前端的 agentTree 以
+//     taskId 为节点身份，自指父会被打断成根，展示仍然正确（子会话仍挂在会话下）。
+//  3. 最近一个顶层 run —— 会话里真实存在的 run（会话有主 run 时用它当归属锚）。
+//
+// 空串只在「视图里既没有这个任务、也没有任何顶层 run」时返回（极旧/空会话）；调用方
+// 仍需照常续跑，reducer 侧另有 depth>0 的纵深防御（见 isRootRunStart）。
+func (r *ViewReducer) ResumeParentRunID(taskID string) string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if taskID != "" {
+		// 卡片优先（最新一张卡最接近当前视图）：先找**有父**的那张，没有再用它自己的 run id。
+		own := ""
+		for i := len(r.blocks) - 1; i >= 0; i-- {
+			b := r.blocks[i]
+			if b.Kind != blockKindAgent || b.TaskID != taskID {
+				continue
+			}
+			if b.ParentRunID != "" {
+				return b.ParentRunID
+			}
+			if own == "" {
+				own = b.RunID
+			}
+		}
+		for i := len(r.runNodes) - 1; i >= 0; i-- {
+			n := r.runNodes[i]
+			if n.Kind != runNodeKindRun || n.TaskID != taskID {
+				continue
+			}
+			if n.ParentID != "" {
+				return n.ParentID
+			}
+			if own == "" {
+				own = n.ID
+			}
+		}
+		if own != "" {
+			return own
+		}
+	}
+	return r.latestRootRunIDLocked()
+}
+
+// LatestRootRunID 返回最近一个顶层 run（见 isRootRunNode）的 id，不区分是否在跑。
+//
+// 与 LiveRootRunID 的分工：那个只认「正在跑」（trace 判中断残留用）；这里要的是「本会话
+// 上一个/当前这一轮是谁」—— 用户对已结束子 agent 续跑时，它常常已经收尾。
+func (r *ViewReducer) LatestRootRunID() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.latestRootRunIDLocked()
+}
+
+func (r *ViewReducer) latestRootRunIDLocked() string {
+	for i := len(r.runNodes) - 1; i >= 0; i-- {
+		if n := r.runNodes[i]; isRootRunNode(n) {
 			return n.ID
 		}
 	}
@@ -2795,6 +2884,20 @@ func (r *ViewReducer) applyAgentUserMessageLocked(e *events.AgentUserMessage) {
 	}
 }
 
+// isRootRunStart 这条 agent_start 是否开启一次**新的顶层运行**（新 trace）。
+//
+// 判据与 emit 的收尾判定同源（AgentEnd: ParentRunId == "" && Depth == 0）：父 run 为空
+// **且**深度为 0 才是会话本身。只看父 run 会把「用户对已结束子 agent 说话」的续跑判成
+// 顶层 run —— 那一轮的 run 由 bridge 手工造 ToolContext（没有发起方 run），整段子会话
+// 过程因此倒进主会话转录、trace 也被重置（2026-11 用户报障）。子运行永远有 Depth≥1，
+// 所以这条兜底不依赖父 run 是否携带：两侧 reducer 都不该让子 agent 污染主转录。
+func isRootRunStart(e *events.AgentStart) bool {
+	if e == nil {
+		return false
+	}
+	return e.ParentRunId == "" && e.Depth <= 0
+}
+
 func (r *ViewReducer) applyAgentStartLocked(e *events.AgentStart) {
 	r.flushChunkLocked()
 	key := "agent_start:" + e.RunId
@@ -2811,8 +2914,16 @@ func (r *ViewReducer) applyAgentStartLocked(e *events.AgentStart) {
 	if label == "" {
 		label = e.Content
 	}
+	root := isRootRunStart(e)
+	// 子 run 没有父锚点（旧 bridge 造的续跑 / 旧事件日志）→ 补到本会话最近的顶层 run 上。
+	// 不补的话这个节点在视图里长得跟顶层 run 一样：live 判定、收尾、trace 选主 run 都会错位
+	// （2026-11 用户报障的连带面）。补锚点只影响这一条投影，不改事件本身。
+	parentRun := e.ParentRunId
+	if !root && parentRun == "" {
+		parentRun = r.latestRootRunIDLocked()
+	}
 	node := RunNode{
-		ID: e.RunId, ParentID: e.ParentRunId, Label: label, Status: statusRunning,
+		ID: e.RunId, ParentID: parentRun, Label: label, Status: statusRunning,
 		Depth: e.Depth, Kind: runNodeKindRun, StartedAt: millis(ts),
 		// 每个 run 都记自己的窗口（含子 agent）：子 agent 可能跑在另一个模型上
 		CtxWindow: e.ContextWindow,
@@ -2824,7 +2935,7 @@ func (r *ViewReducer) applyAgentStartLocked(e *events.AgentStart) {
 		// （BR-15 复审 B1）。JSON 是 omitempty，无 task_id 的同步子 agent 输出不变。
 		TaskID: e.TaskId,
 	}
-	if e.ParentRunId == "" {
+	if root {
 		// 新顶层 run = 新 trace：丢弃旧 trace 与错误块
 		r.runNodes = []RunNode{node}
 		r.blocks = filterBlocks(r.blocks, func(b *Block) bool { return b.Kind != blockKindError })
@@ -2842,8 +2953,8 @@ func (r *ViewReducer) applyAgentStartLocked(e *events.AgentStart) {
 			b := r.blocks[idx]
 			b.Label = label
 			b.SpawnedAt = millis(ts)
-			if e.ParentRunId != "" {
-				b.ParentRunID = e.ParentRunId
+			if parentRun != "" {
+				b.ParentRunID = parentRun
 			}
 			if e.TaskId != "" {
 				b.TaskID = e.TaskId
@@ -2891,7 +3002,7 @@ func (r *ViewReducer) applyAgentStartLocked(e *events.AgentStart) {
 		r.blocks = out
 	}
 	r.blocks = append(r.blocks, Block{
-		Kind: blockKindAgent, ID: bid, RunID: e.RunId, ParentRunID: e.ParentRunId, Label: label,
+		Kind: blockKindAgent, ID: bid, RunID: e.RunId, ParentRunID: parentRun, Label: label,
 		ParentTaskID: parentTaskID,
 		Status:       statusRunning, SpawnedAt: millis(ts), TaskID: taskID,
 		CtxWindow: e.ContextWindow, // 子 agent 自己的窗口（与 runNodes 同源，块更不易被裁剪）
@@ -3300,7 +3411,7 @@ func afterRunFlag(v bool) *bool { return &v }
 func (r *ViewReducer) runLiveLocked() bool {
 	for i := len(r.runNodes) - 1; i >= 0; i-- {
 		n := r.runNodes[i]
-		if n.Kind != runNodeKindRun || n.ParentID != "" {
+		if !isRootRunNode(n) {
 			continue
 		}
 		return n.Status == statusRunning

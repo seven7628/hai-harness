@@ -52,6 +52,16 @@ test('约束 2b：判定兜底 —— 卡片还没建、只有 runNode 的父子
   assert.equal(approvalsInScope(v, [ap('a1', 'sub-x')], undefined).length, 0)
 })
 
+test('约束 2c：续跑没有父 run（用户对已结束子 agent 说话）→ 仍按子 agent 处理', () => {
+  // 2026-11 真机报障：子会话输入框发消息 → agent_send → 原地续跑，父 run 缺席
+  //（bridge 造 ToolContext 时漏了 run_id）。只按 parentId 判会把这一轮的审批/提问
+  // 当成主会话的，过程也写进主转录。
+  const v = V([], [{ id: 'sub-2', kind: 'run', depth: 1 }])
+  assert.equal(looksSubRun(v, 'sub-2'), true, 'depth>0 = 子运行，与 Go 侧 isRootRunStart 同口径')
+  assert.equal(approvalsInScope(v, [ap('a1', 'sub-2')], undefined).length, 0, '续跑的审批不该出现在主会话')
+  assert.deepEqual(approvalsInScope(v, [ap('a1', 'sub-2')], 'sub-2').map((a) => a.id), ['a1'], '看子会话时看到它自己的审批')
+})
+
 test('约束 3：看子会话 → 只有它自己的，同级的另一个不显示', () => {
   const v = V([agentCard('sub-1'), agentCard('sub-2')], [subNode('sub-1', 'main-1'), subNode('sub-2', 'main-1')])
   const list = [ap('a-main', 'main-1'), ap('a-1', 'sub-1'), ap('a-2', 'sub-2')]

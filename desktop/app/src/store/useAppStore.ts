@@ -8981,6 +8981,14 @@ export function dispatchEvent(raw: AnyEvent): void {
       // span 起点：root/子 agent 都记，agent_end 结算 durMs（事件 timestamp → 重放可重建）
       const ts = evTs(raw) ?? Date.now()
       const subName = String(raw.name || '')
+      // 「这一轮是不是子 agent」：有父 run，或 depth>0。
+      //
+      // depth 是**必须**的那一半，与 Go 侧 isRootRunStart / bridge emit 的收尾判定同源：
+      // 用户对已结束子 agent 说话（子会话输入框 → agent_send → 原地续跑）时，父 run 可能
+      // 缺席（续跑由 bridge 造 ToolContext，没有发起方 run；旧 bridge 就是空串）——
+      // 只按父 run 判会把这一轮当成**新顶层 run**：清 trace、整段子会话过程
+      //（正文/工具行/时长）写进主转录（2026-11 用户报障）。
+      const isSub = Boolean(parentId) || Number(raw.depth ?? 0) > 0
       // 这个 run 自己的窗口（agent_start.context_window）：子 agent 可能跑在另一个模型上，
       // 记在**它自己**身上，而不是覆盖会话级那一个（用户 2026-10 报障：子会话里
       // 上下文窗口/占比显示的是主智能体的）。
@@ -8988,16 +8996,22 @@ export function dispatchEvent(raw: AnyEvent): void {
       // task_id 记到节点上（此前只记在 agent 卡片）：它是「这次运行是不是后台任务」的
       // 唯一事实，agent_end 收敛同步子 run 时靠它把异步子 run 排除掉（BR-15）。
       const runTaskId = raw.task_id ? String(raw.task_id) : ''
-      const node: RunNode = {
-        id, parentId, label: subName || String(raw.content || 'run'), status: 'running',
-        depth: Number(raw.depth ?? 0), kind: 'run', startedAt: ts,
-        ...(runTaskId ? { taskId: runTaskId } : {}),
-        ...(cw > 0 ? { ctxWindow: cw } : {}),
-      }
       setState((s) => {
         const v = s.views[sid] ?? emptyView()
+        // 子 run 没有父锚点（旧 bridge 造的续跑 / 旧事件日志）→ 补到本会话最近的顶层 run 上，
+        // 与 Go 侧 applyAgentStartLocked 同一条补锚。不补的话这个节点长得跟顶层 run 一样：
+        // 运行条/记录落位/trace 选主 run 都会错位（2026-11 报障的连带面）。
+        const resolvedParentId = parentId ?? (isSub
+          ? v.runNodes.find((n) => n.kind === 'run' && !n.parentId)?.id
+          : undefined)
+        const node: RunNode = {
+          id, parentId: resolvedParentId, label: subName || String(raw.content || 'run'), status: 'running',
+          depth: Number(raw.depth ?? 0), kind: 'run', startedAt: ts,
+          ...(runTaskId ? { taskId: runTaskId } : {}),
+          ...(cw > 0 ? { ctxWindow: cw } : {}),
+        }
         // 新顶层 run = 新 trace：直接丢弃旧 trace（链路只保留最近一次 agent_start→agent_end 子树，减少数据量）
-        const runNodes = parentId ? [...v.runNodes, node] : [node]
+        const runNodes = isSub ? [...v.runNodes, node] : [node]
         // 续跑（agent_resume 复用 task_id、换 run_id）：如果用户正看着这个子会话，
         // 焦点必须跟到新 run。否则审批/提问/压缩/运行条仍按旧 runId 过滤 —— 表现是
         // 「续跑后子会话里看不到自己的审批」「计时还是上一轮」。
@@ -9007,20 +9021,20 @@ export function dispatchEvent(raw: AnyEvent): void {
           : undefined
         // 新顶层 run → 链路 tab 自动跟随最新（用户在历史 trace 上查看时也切回实时，
         // 否则新 run 开始后链路 tab 会「停在过去」且无提示）。
-        const followLatest = parentId ? {} : { activeTraceId: undefined, traceDetail: undefined }
+        const followLatest = isSub ? {} : { activeTraceId: undefined, traceDetail: undefined }
         // harness 上报的上下文窗口（问题六）：占比分母单一事实源，本地模型表仅兜底。
         // **只有根 run 改会话级的那一个**：子 run 的窗口记在它自己的节点/卡片上，
         // 否则「主会话正在跑 + 子 agent 换了个小窗模型」会把主会话的分母改掉。
         const upd = setView(s, sid, {
           ...v,
           // 主 run 起跑 = 重新进入「未结算」。子 run 不改这一位（结算只由主 run 的 AgentEnd 决定）
-          ...(parentId ? {} : { runEnded: false }),
-          ...(cw > 0 && !parentId ? { contextWindow: cw } : {}),
+          ...(isSub ? {} : { runEnded: false }),
+          ...(cw > 0 && !isSub ? { contextWindow: cw } : {}),
           ...followLatest,
           ...(nextFocus ? { focusedAgent: nextFocus } : {}),
           runNodes,
-          // 子 agent（有父 run）→ 对话页异步 Agent 卡片 + 右侧 Agent 监视器数据源
-          blocks: parentId
+          // 子 agent（有父 run / depth>0）→ 对话页异步 Agent 卡片 + 右侧 Agent 监视器数据源
+          blocks: isSub
             ? (() => {
                 let taskId = raw.task_id ? String(raw.task_id) : undefined
                 // 占位卡（task_started 建的 async_task）即将被移除，但**父任务锚在它身上**：
@@ -9038,11 +9052,11 @@ export function dispatchEvent(raw: AnyEvent): void {
                 const withoutPlaceholder = taskId
                   ? v.blocks.filter((b) => !(b.kind === 'async_task' && b.taskId === taskId))
                   : v.blocks
-                return [...withoutPlaceholder, { kind: 'agent', id: blockSeq++, runId: id, parentRunId: parentId, label: subName || String(raw.content || 'agent'), status: 'running', spawnedAt: ts, taskId, ...(parentTaskId ? { parentTaskId } : {}), ...(cw > 0 ? { ctxWindow: cw } : {}), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0, reasoning: 0 }, items: [] }]
+                return [...withoutPlaceholder, { kind: 'agent', id: blockSeq++, runId: id, parentRunId: resolvedParentId, label: subName || String(raw.content || 'agent'), status: 'running', spawnedAt: ts, taskId, ...(parentTaskId ? { parentTaskId } : {}), ...(cw > 0 ? { ctxWindow: cw } : {}), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0, reasoning: 0 }, items: [] }]
               })()
             : clearErrorBlocks(v.blocks), // 新顶层 run 开始：清上次失败的错误块
-          runningAgentCount: parentId ? v.runningAgentCount + 1 : v.runningAgentCount,
-          aborted: parentId ? v.aborted : false, // 新主 run 开始：复位中断标记
+          runningAgentCount: isSub ? v.runningAgentCount + 1 : v.runningAgentCount,
+          aborted: isSub ? v.aborted : false, // 新主 run 开始：复位中断标记
         })
         return { ...upd, busySids: busySidsFromViews(upd.views) }
       })

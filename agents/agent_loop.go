@@ -909,6 +909,13 @@ type RunOptions struct {
 	// 拿到归属，不依赖 task_started 占位卡还在不在窗口里。空 = 主 Agent 直派 / 同步子运行。
 	ParentTaskId string
 
+	// NoPromptEcho 不补发「子运行初始 Prompt」事件（Source=prompt 的 AgentUserMessage）。
+	// 只给一种运行用：以落盘上下文续跑、且本轮**没有**新初始指令的（用户对已结束子 agent
+	// 说话 —— 那句话走 inbox，Poll 会照常发它自己那条 AgentUserMessage）。此时 input 的
+	// 最后一条 user 消息是上一轮的历史，补发等于把旧话当成新指令重复一遍（见 agent_loop
+	// 里补发点的注释）。
+	NoPromptEcho bool
+
 	// Todo 会话级待办清单（todo 工具经此注入工具上下文）；nil = 无会话待办。
 	Todo *todo.Store
 
@@ -1142,8 +1149,10 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 	// 时机是硬约束：两侧 reducer（Go view_reducer / 前端 appendAgentUser）都只往
 	// **已存在的 agent 卡片**追加 user 项，早于 AgentStart 发出会被静默丢弃。
 	// 门控 ParentRunId 非空（= 子运行）：主会话的用户输入走 UserInputsConsumed，
-	// 这里补发会双份。
-	if ac.ParentRunId != "" {
+	// 这里补发会双份。NoPromptEcho 再排除一种子运行：初始 input 是**落盘的旧上下文**、
+	// 本轮没有新指令（用户对已结束子 agent 说话，那句话走 inbox 由 Poll 自己发事件）——
+	// 补发只会把历史里最后一条 user 消息当成新指令重复一遍。
+	if ac.ParentRunId != "" && !opts.NoPromptEcho {
 		if promptText := firstUserInput(input); promptText != "" {
 			ac.Handler(ac.ctx, &events.AgentUserMessage{
 				RunId:     ac.RunId,

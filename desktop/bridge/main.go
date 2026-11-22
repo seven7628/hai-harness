@@ -6458,9 +6458,24 @@ func wireAgentResume(bs *bridgeSession, eng *tools.Engine) {
 	}
 	bs.resumeTask = func(ctx context.Context, taskID, message string) (string, error) {
 		handler := func(_ context.Context, e events.Event) { bs.emit(e) }
-		tctx := events.WithToolContextForRunTask(ctx, "", "", "", 0, handler, nil, bs.s.Hooks())
+		// 父 run 必须带上：模型的 agent_resume 由 agent_loop 注入「发起调用的 run」，
+		// 而用户从子会话发消息时没有任何 run 在跑 —— 传空串会让这一轮 AgentStart 的
+		// parent_run_id 为空，两侧 reducer 都判成「新顶层 run」：清 trace、整段子会话
+		// 过程写进主转录（2026-11 用户报障）。ResumeParentRunID 从视图里取真实归属。
+		parentRun := bs.ResumeParentRunID(taskID)
+		tctx := events.WithToolContextForRunTask(ctx, parentRun, "", "", 0, handler, nil, bs.s.Hooks())
 		return rt.ResumeWithMessage(tctx, taskID, message)
 	}
+}
+
+// ResumeParentRunID 用户对已结束子 agent 说话时，新一轮运行的父 run（见
+// ViewReducer.ResumeParentRunID 的判据与理由）。reducer 未装配（no-record 会话/测试）
+// 时返回空串：reducer 侧的 depth 兜底仍会把这一轮留在子卡片里。
+func (bs *bridgeSession) ResumeParentRunID(taskID string) string {
+	if bs == nil || bs.reducer == nil {
+		return ""
+	}
+	return bs.reducer.ResumeParentRunID(taskID)
 }
 
 // artifactStoreProvider 宿主注入的版本库取用器（nil = 未接线：产物工具不注册）。
