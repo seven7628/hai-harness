@@ -91,6 +91,21 @@ import { bridge } from '../lib/bridge'
 import { requestWhiteboardOpen, notifyWhiteboardPublished } from '../lib/whiteboardBridge'
 import { requestBoardOpen, notifyBoardPublished } from '../lib/boardBridge'
 import type { ArtifactDesignInfo, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactLintReply, ArtifactSelectionInfo as TransportSelectionInfo } from '../transport/types'
+// P1-9 冲突 diff：行的构造/勾选/rebase 全是纯函数（lib/designConflict.ts 有单测），
+// store 只负责"什么时候记一条冲突、什么时候清掉"。
+import {
+  carryConflictChecks,
+  conflictBaseVersionOf,
+  conflictOpsOf,
+  conflictRowsOf,
+  setAllConflictRows,
+  toggleConflictRow,
+  type ArtifactDesignConflict,
+  type ArtifactDesignConflictDetail,
+  type ArtifactDesignConflictRow,
+  type DesignApplyReplyWithConflict,
+} from '../lib/designConflict'
+export type { ArtifactDesignConflict, ArtifactDesignConflictRow, ArtifactDesignConflictDetail }
 export { isPendingWebTab, samePreviewTarget, webTabKey }
 
 // —— Design Mode（D0 的 D 流：渲染层 store / UI，设计稿 §5.1 / §6.7 / §17.10）——
@@ -3866,6 +3881,17 @@ export interface AppState {
    */
   artifactDesignFocus: Record<string, { field: string; nonce: number } | undefined>
   /**
+   * 改稿冲突（VERSION_CONFLICT）的解决现场（key = srcPath；P1-9）。
+   *
+   * 为什么留在 store 而不是面板的 useState：冲突跨组件生命周期 —— 失败那一刻面板可能
+   * 还没挂上（选区在刷新）、钉住标签切版本会重挂载。存在 store 里，面板什么时候挂上
+   * 都能把"用户刚打的字 + 最新值 diff"原样摆回来。
+   *
+   * undefined = 没有冲突（正常编辑）。**有值 = 面板只渲染解决器**：冲突没解决之前
+   * 不提供普通编辑（否则用户会对着一个必然再冲突的 base 继续改）。
+   */
+  artifactDesignConflict: Record<string, ArtifactDesignConflict | undefined>
+  /**
    * 页面工具条（design_action）发来的宿主动作，key = srcPath（Phase 5 收口）。
    *
    * 为什么过 store 而不是直接回调：动作来自**预览页**（另一个 webContents），宿主这边
@@ -4481,7 +4507,32 @@ export interface AppState {
    * opts.record=false：**不**压撤销记录（撤销/重做自己管栈，否则一次撤销会把自己
    * 又压成一条新记录 —— 用户点一次撤销，栈里还留着一条）。
    */
-  applyArtifactDesignOps(srcPath: string, ops: ArtifactDesignOp[], opts?: { record?: boolean }): Promise<ArtifactDesignApplyResult>
+  applyArtifactDesignOps(srcPath: string, ops: ArtifactDesignOp[], opts?: { record?: boolean; baseVersion?: number; retry?: boolean }): Promise<ArtifactDesignApplyResult>
+  /**
+   * 冲突面板：单行勾选（checked 缺省 = 取反）。
+   *
+   * 勾选只动"要不要提交这一条"，**不动本地 op**：取消勾选再勾回来必须还是原来那条。
+   */
+  toggleArtifactDesignConflictRow(srcPath: string, key: string, checked?: boolean): void
+  /** 冲突面板：全选 / 全不选。 */
+  setAllArtifactDesignConflictRows(srcPath: string, checked: boolean): void
+  /**
+   * 「应用选中改动到最新版」（P1-9）：把勾中的本地 ops 以 **latest** 为 base 重发一次。
+   *
+   * 三条纪律：
+   *  ① **只重试一次**（`rebaseTried`）：再冲突就是"最新版又变了"，继续自动重试只会
+   *     在用户不知情的情况下反复写新版本；
+   *  ② 成功 = 新版本 + 清冲突（走 applyArtifactDesignOps 的正常成功路径，含撤销记录）；
+   *  ③ 失败 = **保留面板** + 记原因（行与勾选都在，用户可以只留一部分再放弃）。
+   */
+  rebaseArtifactDesignConflict(srcPath: string): Promise<ArtifactDesignApplyResult>
+  /**
+   * 「放弃本地，使用最新版」（P1-9）：清本地冲突/补丁，把标签刷到 latest，**不写盘**。
+   *
+   * 钉住 vN 的标签要换到最新版标签（否则用户点了"使用最新版"还盯着 v3 的页面）；
+   * 跟随 latest 的标签原地重开即可。
+   */
+  discardArtifactDesignConflict(srcPath: string): Promise<void>
   /** 设计态搬家（钉住标签改稿后切版本用；见实现注释）。 */
   moveDesignState(from: string, to: string): void
   /**
@@ -11390,6 +11441,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   artifactDesignBusy: {},
   artifactDesignDirty: {},
   artifactDesignFocus: {},
+  artifactDesignConflict: {},
   artifactDesignUiAction: {},
   artifactDesignPanelOpen: {},
   artifactDesignRestoreSelection: {},
@@ -14632,7 +14684,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 前端不替它猜 —— 点开卡片时钉住的 vN 通常就是 latest。
     const pinnedVersion = art.version && art.version > 0 ? art.version : 0
     if (st.artifactDesignBusy[srcPath]) return { ok: false, error: 'busy', code: 'BUSY' }
-    const base = designBaseVersion(get(), srcPath)
+    // 冲突面板的"应用选中改动到最新版"要发 latest 而不是 viewMeta 里的版本（那正是
+    // 已经过期的那个）：调用方显式给 baseVersion 时才覆盖。
+    const base = opts?.baseVersion && opts.baseVersion > 0 ? opts.baseVersion : designBaseVersion(get(), srcPath)
     if (base < 1) return { ok: false, error: 'unknown base version', code: 'BAD_REQUEST' }
 
     // ① 乐观预览：先让用户看到结果（失败也只是一次可撤销的 DOM 改动）。
@@ -14678,7 +14732,41 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!r.ok) {
       // VERSION_CONFLICT 有专门的文案（用户要做的是"刷新"，不是"再试一次"）。
       if (r.code === 'VERSION_CONFLICT') {
-        const cur = Number(r.current_version ?? 0)
+        let cur = Number(r.current_version ?? 0)
+        if (cur <= 0) {
+          // 老 bridge 不回 current_version：用 artifact_cmd_get 补一次（不新造协议）。
+          // 拿不到就回 0 —— 面板显示"?"，重试退回本地 base 让服务端自己判。
+          const got = await transport.artifactGet({ workspace: ws, id: art.id })
+          cur = Number(got.artifact?.latest ?? 0) || 0
+        }
+        // 撤销/重做（record=false）不进冲突面板：它们的语义是"搬栈"，调用方已经会清栈
+        // 并告知；塞进面板会让用户以为"撤销"也是一条可以 rebase 的本地改动。
+        if (opts?.record !== false) {
+          const detail = (r as ArtifactDesignApplyReply & DesignApplyReplyWithConflict).conflict
+          const prev = st.artifactDesignConflict[srcPath]
+          const fresh = conflictRowsOf(ops, detail?.rows)
+          const latest = cur > 0 ? cur : Number(detail?.latest_version ?? 0) || 0
+          set((s) => ({
+            artifactDesignConflict: {
+              ...s.artifactDesignConflict,
+              [srcPath]: {
+                srcPath,
+                artifactId: art.id,
+                baseVersion: base,
+                latestVersion: latest,
+                code: r.code ?? 'VERSION_CONFLICT',
+                reason: r.error ?? '',
+                // 重试失败：行要按新详情重建（最新值可能又变了），但**勾选沿用** ——
+                // 用户刚点掉的两行不能因为一次失败又被勾回来。
+                rows: opts?.retry ? carryConflictChecks(prev?.rows, fresh) : fresh,
+                rebaseTried: prev?.rebaseTried === true || opts?.retry === true,
+                // 只有重试失败才写 error：首次冲突的原因已经在 reason 里，面板分两行讲。
+                error: opts?.retry ? (r.error || r.code || 'VERSION_CONFLICT') : '',
+                at: Date.now(),
+              },
+            },
+          }))
+        }
         return await revert(i18nT('artifacts.design.panel.conflict').replace('{v}', String(cur || '?')), r.code)
       }
       const key = r.code === 'OLD_STR_NOT_FOUND' ? 'artifacts.design.panel.staleElement'
@@ -14692,6 +14780,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const inverse = r.inverse ?? []
     set((s) => ({
       artifactDesignBusy: { ...s.artifactDesignBusy, [srcPath]: false },
+      // 成功 = 冲突解除（冲突面板的"重试"成功走的也是这条路径）：现场已经作废，
+      // 留着只会让下一次冲突带着旧的勾选/旧的最新值出现。
+      artifactDesignConflict: { ...s.artifactDesignConflict, [srcPath]: undefined },
       artifactViewMeta: {
         ...s.artifactViewMeta,
         [srcPath]: { ...(s.artifactViewMeta[srcPath] ?? { title: '', version }), version, ...(r.versionId ? { versionId: r.versionId } : {}) },
@@ -14806,6 +14897,85 @@ export const useAppStore = create<AppState>((set, get) => ({
       return { artifactDesignHistory: { ...s.artifactDesignHistory, [srcPath]: { undo, redo: h.redo.slice(0, -1) } } }
     })
     return r
+  },
+  // ———————— P1-9 冲突解决（临时面板；不新增常驻 dock）————————
+  //
+  // 状态机（一条 srcPath 上只有这四个转移，别再加）：
+  //
+  //   editing ──apply→ VERSION_CONFLICT ──→ conflict(rows, rebaseTried=false)
+  //   conflict ──勾选/全选→ conflict（rows 变，op 原文不变）
+  //   conflict ──rebase→ 成功 = editing（新版本 + 清现场）
+  //                    └→ 再冲突 = conflict(rebaseTried=true, error=原因)  ← 只给一次
+  //   conflict ──discard→ editing（清本地 + 刷 latest，**不写盘**）
+  //
+  // 三条不能换的顺序：
+  //   ① 勾选只改 rows，绝不动 op 原文（用户取消勾选再勾回来必须还是那条）；
+  //   ② rebase 先把 rebaseTried 置位再发请求（中途抛错/组件卸载都不该再给第二次机会）；
+  //   ③ discard 先清现场再导航（导航会重挂载面板，晚一步就会闪一帧旧冲突）。
+  toggleArtifactDesignConflictRow: (srcPath, key, checked) => {
+    if (!srcPath || !key) return
+    set((s) => {
+      const c = s.artifactDesignConflict[srcPath]
+      if (!c) return s
+      return { artifactDesignConflict: { ...s.artifactDesignConflict, [srcPath]: { ...c, rows: toggleConflictRow(c.rows, key, checked) } } }
+    })
+  },
+  setAllArtifactDesignConflictRows: (srcPath, checked) => {
+    if (!srcPath) return
+    set((s) => {
+      const c = s.artifactDesignConflict[srcPath]
+      if (!c) return s
+      return { artifactDesignConflict: { ...s.artifactDesignConflict, [srcPath]: { ...c, rows: setAllConflictRows(c.rows, checked) } } }
+    })
+  },
+  rebaseArtifactDesignConflict: async (srcPath) => {
+    const c = get().artifactDesignConflict[srcPath]
+    if (!c) return { ok: false, error: 'no conflict', code: 'BAD_REQUEST' }
+    // 只重试一次：再冲突说明最新版在我们提交的瞬间又变了，自动重试只会替用户
+    // 反复写新版本。第二次之后唯一的出路是"放弃本地，使用最新版"。
+    if (c.rebaseTried) return { ok: false, error: 'already retried once', code: 'CONFLICT_RETRY_EXHAUSTED' }
+    const ops = conflictOpsOf(c.rows)
+    if (!ops.length) return { ok: false, error: 'nothing selected', code: 'NO_SELECTION' }
+    const base = conflictBaseVersionOf(c)
+    if (base < 1) return { ok: false, error: 'unknown base version', code: 'BAD_REQUEST' }
+    // ② 先置位再发请求（见上面的状态机注释）。
+    set((s) => {
+      const cur = s.artifactDesignConflict[srcPath]
+      if (!cur) return s
+      return { artifactDesignConflict: { ...s.artifactDesignConflict, [srcPath]: { ...cur, rebaseTried: true, error: '' } } }
+    })
+    const r = await get().applyArtifactDesignOps(srcPath, ops, { baseVersion: base, retry: true })
+    // 成功时 applyArtifactDesignOps 已经清了现场；失败时它已经把原因写进 error。
+    return r
+  },
+  discardArtifactDesignConflict: async (srcPath) => {
+    const st = get()
+    const c = st.artifactDesignConflict[srcPath]
+    // 没有冲突现场 = 没有"本地改动"要放弃：别顺手重开一次预览（那是一次真实的导航，
+    // 会把用户正在看的页面刷掉）。
+    if (!c) return
+    const art = artifactIdOfSrc(srcPath)
+    // ③ 先清现场（含乐观补丁记账：页面已经 revert 过，这份账不能留到新版本）。
+    set((s) => ({
+      artifactDesignConflict: { ...s.artifactDesignConflict, [srcPath]: undefined },
+      artifactDesignPatches: { ...s.artifactDesignPatches, [srcPath]: [] },
+    }))
+    if (!art) return
+    const latest = Number(c?.latestVersion ?? 0) || 0
+    const entry = st.artifactViewMeta[srcPath]?.entry ?? ''
+    if (art.version && latest > art.version) {
+      // 钉住 vN 的标签：最新版是**另一个 srcPath**（视图池按 srcPath 去重）。照改稿
+      // 成功那套搬家：先搬设计态，再关旧标签、开新版本标签 —— 否则用户点了"使用最新版"
+      // 却还盯着 vN 的页面（他会以为按钮没生效）。
+      const scope = tabScopeKey(get())
+      const oldTabId = (get().tabsByScope[scope]?.tabs ?? []).find((t) => t.kind === 'web' && t.srcPath === srcPath)?.id
+      get().moveDesignState(srcPath, artifactSrcPath(art.id, latest))
+      if (oldTabId) get().closeTabNow(oldTabId)
+      await get().openArtifactTab(art.id, { version: latest, quiet: true, entry })
+      return
+    }
+    // 跟随 latest 的标签：同一个 srcPath 重开 = 视图原地导航到最新版 URL。
+    await get().openArtifactTab(art.id, { quiet: true, ...(entry ? { entry } : {}) })
   },
   forwardPreviewEval: async (ev) => {
     const st = get()

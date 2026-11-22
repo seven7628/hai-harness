@@ -115,6 +115,17 @@ await build({
   loader: { '.md': 'text', '.svg': 'text', '.png': 'dataurl' },
 })
 const { useAppStore, dispatchEvent } = require(outfile)
+// P1-9 冲突行的纯模型（单独一个 bundle：它不依赖 store/transport，单测直接喂字面量）。
+const conflictOut = join(dir, 'conflict-bundle.cjs')
+await build({
+  entryPoints: [join(__dirname, '../src/lib/designConflict.ts')],
+  bundle: true,
+  format: 'cjs',
+  platform: 'node',
+  outfile: conflictOut,
+  logLevel: 'silent',
+})
+const C = require(conflictOut)
 
 const WS = '/mock/ws'
 const SID = 's1'
@@ -155,6 +166,7 @@ function reset() {
     artifactDesignPatches: {},
     artifactDesignHistory: {},
     artifactDesignBusy: {},
+    artifactDesignConflict: {},
     artifactViewMeta: {},
     toasts: [],
     toast: null,
@@ -430,7 +442,163 @@ async function main() {
   assert(off === undefined && calls.evaluate.length === 0,
     `设计模式没开时不该为读属性唤醒视图：${calls.evaluate.length} 次求值`)
 
-  console.log(`PASS ${pass} 项断言（D0 设计模式状态机 + D2-A 直接操作）`)
+  // ===== ⑭ P1-9 冲突 diff：行构造 / 勾选 / rebase 以 latest 为 base / 放弃 =====
+  //
+  // 冲突的核心不是"报错"，而是**不丢用户已经打的字**：每一条 op 都要有一行、默认勾上、
+  // 能单独取消，重试只发勾中的那些。纯函数部分先单独钉（不经过 store）。
+  const conflictOps = [
+    { op: 'setText', selector: '#hero', data_src: 'artifacts/landing/index.html:4:3', tag: 'h1', text: 'Hi' },
+    { op: 'setStyle', selector: '#hero', data_src: 'artifacts/landing/index.html:4:3', tag: 'h1', prop: 'font-size', value: '32px' },
+    { op: 'setStyle', selector: '#hero', data_src: 'artifacts/landing/index.html:4:3', tag: 'h1', prop: 'color', value: '#fff' },
+  ]
+  const detail3 = [
+    { index: 0, latest_text: 'Hello', latest_found: true },
+    { index: 1, latest_value: '24px', latest_found: true },
+    { index: 2, latest_found: true, latest_absent: true },
+  ]
+  const rows0 = C.conflictRowsOf(conflictOps, detail3)
+  assert(rows0.length === 3 && rows0.every((r) => r.checked),
+    `一条 op 一行、默认全勾（默认应用本地改动）：${JSON.stringify(rows0.map((r) => r.checked))}`)
+  assert(rows0[0].kind === 'text' && rows0[0].local === 'Hi' && rows0[0].latest === 'Hello',
+    `文案行要同时带本地值与最新值：${JSON.stringify(rows0[0])}`)
+  assert(rows0[1].kind === 'style' && rows0[1].prop === 'font-size' && rows0[1].latest === '24px',
+    `样式行要带属性名与最新值：${JSON.stringify(rows0[1])}`)
+  assert(rows0[2].latestAbsent === true, '最新版里没有这条声明要标 latestAbsent（新增 ≠ 空值）')
+  assert(rows0[1].key !== rows0[2].key && rows0.every((r) => !!r.tag && !!r.selector),
+    `行键要唯一、行里要带 tag/selector：${JSON.stringify(rows0.map((r) => r.key))}`)
+  // 没有详情（老 bridge）≠ 元素没了：latestFound=false 且 latestError 为空，文案由面板区分。
+  const noDetail = C.conflictRowsOf(conflictOps)
+  assert(noDetail.length === 3 && noDetail.every((r) => !r.latestFound && r.latestError === ''),
+    `没有详情时不能伪造成"元素没了"：${JSON.stringify(noDetail.map((r) => r.latestFound))}`)
+  // 全选 / 全不选 / 单行（取消勾选只影响提交，不改 op 原文）。
+  assert(C.setAllConflictRows(rows0, false).every((r) => !r.checked), '全不选')
+  assert(C.setAllConflictRows(C.setAllConflictRows(rows0, false), true).every((r) => r.checked), '全选')
+  const partRows = C.toggleConflictRow(rows0, rows0[1].key, false)
+  assert(C.conflictSelectionOf(partRows).selected === 2 && C.conflictSelectionOf(partRows).total === 3,
+    `部分选择要能算出来（已选 2/3）：${JSON.stringify(C.conflictSelectionOf(partRows))}`)
+  const partOps = C.conflictOpsOf(partRows)
+  assert(partOps.length === 2 && partOps[0].op === 'setText' && partOps[1].prop === 'color',
+    `选中的 ops 必须按原顺序（跳过没勾的那条）：${JSON.stringify(partOps)}`)
+  assert(C.toggleConflictRow(partRows, rows0[1].key, true)[1].op.value === '32px',
+    '取消勾选再勾回来必须还是原来那条 op（不能改写本地值）')
+  // rebase 的 base：latest 优先；拿不到 latest 才退回本地 base。
+  assert(C.conflictBaseVersionOf({ baseVersion: 3, latestVersion: 7 }) === 7,
+    'rebase 必须以 latest 为 base（用本地 base 等于再撞一次同一个冲突）')
+  assert(C.conflictBaseVersionOf({ baseVersion: 3, latestVersion: 0 }) === 3,
+    '拿不到 latest 时退回本地 base（让服务端判，不编版本号）')
+  // 第二次冲突：行重建但勾选沿用（否则"部分应用"失败一次就白选）。
+  const carried = C.carryConflictChecks(partRows, C.conflictRowsOf(conflictOps, detail3))
+  assert(carried[1].checked === false && carried[0].checked === true,
+    `重试失败重建行时必须沿用勾选：${JSON.stringify(carried.map((r) => r.checked))}`)
+
+  // —— store：VERSION_CONFLICT → 冲突现场（本地 base + latest + 逐条行），页面已还原 ——
+  const conflictReply = (latest, rows) => ({
+    ok: false, error: '这一版已过期', code: 'VERSION_CONFLICT', current_version: latest,
+    conflict: { latest_version: latest, rows },
+  })
+  reset()
+  await openAndToggle('art_1')
+  inspect({ type: 'inspector_enabled', payload: {} })
+  const src = srcOf('art_1')
+  const ops2 = conflictOps.slice(0, 2)
+  designApplyReply = conflictReply(7, detail3.slice(0, 2))
+  const badC = await useAppStore.getState().applyArtifactDesignOps(src, ops2)
+  assert(!badC.ok && badC.code === 'VERSION_CONFLICT', `冲突要原样回错误码：${JSON.stringify(badC)}`)
+  let cf = useAppStore.getState().artifactDesignConflict[src]
+  assert(cf && cf.baseVersion === 3 && cf.latestVersion === 7,
+    `冲突现场必须记下"本地基于哪版"与 latest（否则重试会撞同一版）：${JSON.stringify(cf)}`)
+  assert(cf.rows.length === 2 && cf.rows.every((r) => r.checked),
+    `每条本地 op 一行、默认勾选：${JSON.stringify(cf.rows.map((r) => r.checked))}`)
+  assert(cf.rows[0].latest === 'Hello' && cf.rows[1].latest === '24px',
+    `行里要带服务端回的最新值：${JSON.stringify(cf.rows.map((r) => r.latest))}`)
+  assert(cf.rebaseTried === false && cf.error === '', '首次冲突还没重试过（面板要给一次机会）')
+  assert((useAppStore.getState().artifactDesignPatches[src] ?? []).length === 0,
+    '冲突后页面已还原，乐观补丁记账必须清空')
+
+  // —— rebase：只发勾中的 ops，base = latest，成功清现场 ——
+  useAppStore.getState().toggleArtifactDesignConflictRow(src, cf.rows[1].key, false)
+  cf = useAppStore.getState().artifactDesignConflict[src]
+  assert(cf.rows[1].checked === false && cf.rows[0].checked === true, '取消勾选要落到 store')
+  designApplyReply = null
+  calls.designApply.length = 0
+  const rbOk = await useAppStore.getState().rebaseArtifactDesignConflict(src)
+  assert(rbOk.ok && rbOk.version === 8, `rebase 成功应产生新版本：${JSON.stringify(rbOk)}`)
+  assert(calls.designApply.length === 1, `rebase 只发一条请求：${calls.designApply.length}`)
+  assert(calls.designApply[0].base_version === 7,
+    `rebase 的 base_version 必须是 latest（不是本地 3）：${JSON.stringify(calls.designApply[0].base_version)}`)
+  assert(calls.designApply[0].ops.length === 1 && calls.designApply[0].ops[0].op === 'setText',
+    `只提交勾中的改动（未勾的那条不能偷偷带上）：${JSON.stringify(calls.designApply[0].ops)}`)
+  assert(useAppStore.getState().artifactDesignConflict[src] === undefined,
+    'rebase 成功必须清掉冲突现场')
+
+  // —— rebase 再冲突：保留面板 + 原因，且只给一次机会 ——
+  reset()
+  await openAndToggle('art_1')
+  inspect({ type: 'inspector_enabled', payload: {} })
+  designApplyReply = conflictReply(7, detail3.slice(0, 2))
+  await useAppStore.getState().applyArtifactDesignOps(src, ops2)
+  calls.designApply.length = 0
+  const rbBad = await useAppStore.getState().rebaseArtifactDesignConflict(src)
+  assert(!rbBad.ok && rbBad.code === 'VERSION_CONFLICT', `重试再冲突要回 VERSION_CONFLICT：${JSON.stringify(rbBad)}`)
+  cf = useAppStore.getState().artifactDesignConflict[src]
+  assert(!!cf, '重试失败**必须保留面板**（不能把用户挑好的改动丢掉）')
+  assert(cf.rebaseTried === true && cf.error !== '', `重试失败要记下原因：${JSON.stringify(cf.error)}`)
+  assert(cf.rows.length === 2, `重试失败行不能丢：${JSON.stringify(cf.rows.length)}`)
+  const rbAgain = await useAppStore.getState().rebaseArtifactDesignConflict(src)
+  assert(!rbAgain.ok && rbAgain.code === 'CONFLICT_RETRY_EXHAUSTED',
+    `只重试一次（第二次点不能再发请求）：${JSON.stringify(rbAgain)}`)
+  assert(calls.designApply.length === 1, `重试次数必须是 1（实际 ${calls.designApply.length}）`)
+
+  // —— 放弃本地：清现场 + 刷 latest，**不写盘** ——
+  reset()
+  await openAndToggle('art_1')
+  inspect({ type: 'inspector_enabled', payload: {} })
+  designApplyReply = conflictReply(7, detail3.slice(0, 2))
+  await useAppStore.getState().applyArtifactDesignOps(src, ops2)
+  calls.designApply.length = 0
+  calls.preview.length = 0
+  previewLatest = 7
+  await useAppStore.getState().discardArtifactDesignConflict(src)
+  assert(useAppStore.getState().artifactDesignConflict[src] === undefined, '放弃必须清掉冲突现场')
+  assert(calls.designApply.length === 0, `放弃**不写盘**（不能再发 design_apply）：${calls.designApply.length}`)
+  assert(calls.preview.length >= 1, '放弃要重新打开预览（否则用户还盯着旧版页面）')
+  assert(useAppStore.getState().artifactViewMeta[src]?.version === 7,
+    `放弃后 viewMeta 必须前移到 latest：${JSON.stringify(useAppStore.getState().artifactViewMeta[src])}`)
+  assert((useAppStore.getState().artifactDesignPatches[src] ?? []).length === 0, '放弃要清乐观补丁记账')
+
+  // —— 撤销遇到冲突**不进**冲突面板（它是"搬栈"，由撤销自己清栈）——
+  reset()
+  await openAndToggle('art_1')
+  inspect({ type: 'inspector_enabled', payload: {} })
+  await useAppStore.getState().applyArtifactDesignOps(src, [conflictOps[0]])
+  designApplyReply = conflictReply(9, detail3.slice(0, 1))
+  const undoBadC = await useAppStore.getState().undoArtifactDesign(src)
+  assert(!undoBadC.ok && undoBadC.code === 'VERSION_CONFLICT', '撤销冲突照旧回 VERSION_CONFLICT')
+  assert(useAppStore.getState().artifactDesignConflict[src] === undefined,
+    '撤销/重做的冲突不该进冲突面板（用户没有"待 rebase 的本地改动"）')
+
+  // —— 钉住 v3 的标签 + 放弃：换到 latest 标签（关旧开新，设计态跟着搬）——
+  reset()
+  const pinned = srcOf('art_1', 3)
+  await useAppStore.getState().openArtifactTab('art_1', { version: 3, quiet: true })
+  await useAppStore.getState().toggleArtifactDesign(pinned)
+  inspect({ type: 'inspector_enabled', payload: {} })
+  designApplyReply = conflictReply(7, detail3.slice(0, 1))
+  await useAppStore.getState().applyArtifactDesignOps(pinned, [conflictOps[0]])
+  assert(!!useAppStore.getState().artifactDesignConflict[pinned], '钉住标签也要有冲突现场')
+  previewLatest = 7
+  await useAppStore.getState().discardArtifactDesignConflict(pinned)
+  const latestSrc = srcOf('art_1', 7)
+  assert(useAppStore.getState().artifactDesignConflict[pinned] === undefined, '放弃要清掉钉住标签的冲突')
+  assert(!!useAppStore.getState().artifactDesign[latestSrc]?.wanted,
+    `钉住标签放弃后要换到 latest 标签（设计态跟着搬）：${JSON.stringify(useAppStore.getState().artifactDesign[latestSrc])}`)
+  assert(useAppStore.getState().artifactViewMeta[latestSrc]?.version === 7,
+    `latest 标签的版本必须是 7：${JSON.stringify(useAppStore.getState().artifactViewMeta[latestSrc])}`)
+  const tabsAfter = useAppStore.getState().tabsByScope[WS]?.tabs ?? []
+  assert(!tabsAfter.some((t) => t.kind === 'web' && t.srcPath === pinned),
+    `旧版本标签必须关掉（不能一次放弃留下两个标签）：${JSON.stringify(tabsAfter.map((t) => t.srcPath))}`)
+
+  console.log(`PASS ${pass} 项断言（D0 设计模式状态机 + D2-A 直接操作 + P1-9 冲突 diff）`)
 }
 
 main().catch((e) => {

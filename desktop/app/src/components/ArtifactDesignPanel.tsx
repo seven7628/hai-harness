@@ -40,6 +40,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useT } from '../i18n'
 import { copyText } from '../lib/clipboard'
+import { conflictSelectionOf, type ArtifactDesignConflictRow } from '../lib/designConflict'
 import { DESIGN_STYLE_PROPS, useAppStore } from '../store/useAppStore'
 import type {
   ArtifactDesignOp,
@@ -47,6 +48,9 @@ import type {
   ArtifactSelectionTarget,
   ArtifactSelectionToken,
 } from '../store/useAppStore'
+// 冲突解决器自己的样式（P1-9）：不写进 index.css —— 那是全局热点，改它要全量回归，
+// 而这段样式只服务于本面板的一个临时态。
+import './artifact-design-conflict.css'
 
 /** 样式字段的显示名（i18n 键后缀 = 属性名，`-` 换 `_`）。 */
 function styleLabelKey(prop: string): string {
@@ -117,6 +121,9 @@ type Draft = {
   /** 四边草稿（只有 BOX_PROPS 有；与 styles 里的同名字段互斥，见 boxMode()）。 */
   box: Record<BoxProp, BoxSides>
 }
+
+/** 空草稿（初值与"放弃本地"共用一份：两处各写一遍迟早会漏一个字段）。 */
+const EMPTY_DRAFT: Draft = { text: '', styles: {}, box: { margin: ['', '', '', ''], padding: ['', '', '', ''] } }
 
 function seedSides(info: ArtifactSelectionInfo, prop: BoxProp): BoxSides {
   return boxSidesOf(info.styles[prop] ?? '') ?? ['', '', '', '']
@@ -475,6 +482,12 @@ export function ArtifactDesignPanel({ srcPath, onClose }: { srcPath: string; onC
   const applyOps = useAppStore((s) => s.applyArtifactDesignOps)
   const undo = useAppStore((s) => s.undoArtifactDesign)
   const redo = useAppStore((s) => s.redoArtifactDesign)
+  // ——— P1-9 冲突（临时态；有值 = 面板只渲染解决器）———
+  const conflict = useAppStore((s) => s.artifactDesignConflict[srcPath])
+  const toggleConflictRow = useAppStore((s) => s.toggleArtifactDesignConflictRow)
+  const setAllConflictRows = useAppStore((s) => s.setAllArtifactDesignConflictRows)
+  const rebaseConflict = useAppStore((s) => s.rebaseArtifactDesignConflict)
+  const discardConflict = useAppStore((s) => s.discardArtifactDesignConflict)
   const focusReq = useAppStore((s) => s.artifactDesignFocus[srcPath])
   const openFile = useAppStore((s) => s.openFile)
   const workspace = useAppStore((s) => s.workspace)
@@ -490,8 +503,14 @@ export function ArtifactDesignPanel({ srcPath, onClose }: { srcPath: string; onC
     void refresh(srcPath)
   }, [srcPath, designOn, chipsSig, viewVersion, refresh])
 
-  const [draft, setDraft] = useState<Draft>({ text: '', styles: {}, box: { margin: ['', '', '', ''], padding: ['', '', '', ''] } })
+  const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT)
   const rootRef = useRef<HTMLDivElement>(null)
+  // ——— P1-9 冲突：Esc 的二次确认 + 焦点搬家 ———
+  // 为什么 Esc 要两次：它丢掉的是用户刚打的字，而且**没有撤销**（改稿失败本来就没落盘）。
+  // 一次就丢是"手滑即失数据"，弹一个 modal 又太重（冲突面板是临时面板，不该再开一层）。
+  // 所以第一次只把提示条换成明确文案（4 秒后自动复位），第二次才真的放弃。
+  const [escArmed, setEscArmed] = useState(false)
+  const escTimerRef = useRef<number | undefined>(undefined)
   // 上一次已经提交过的 op 签名：Enter 应用后紧接着失焦会再走一次 commit，而那时
   // info 还是旧的（新版本还没重载完），buildOps 会算出同一批 op —— 不拦就会白发一次
   // 请求（并弹一句"内容没有变化"的 toast）。必须放在任何 early return 之前（hooks 顺序）。
@@ -546,6 +565,23 @@ export function ArtifactDesignPanel({ srcPath, onClose }: { srcPath: string; onC
     return () => setDesignDirty(srcPath, 0)
   }, [srcPath, pendingCount, setDesignDirty])
 
+  // ——— P1-9 冲突的两个副作用 ———
+  // `at` 是每次冲突现场的写入时间：同一份冲突内勾选/全选不换 at，所以下面两个 effect
+  // 只在"冲突出现/换了一批"时跑，不会在用户点勾选框时抢焦点或复位 Esc 确认态。
+  const conflictAt = conflict?.at ?? 0
+  useEffect(() => {
+    setEscArmed(false)
+    return () => {
+      if (escTimerRef.current) window.clearTimeout(escTimerRef.current)
+    }
+  }, [conflictAt])
+  // 冲突出现 = body 换成了解决器，焦点原本所在的输入框已经不在 DOM 里。不把焦点搬到
+  // 面板上，键盘用户会掉到 body（Tab 从头开始，Esc 也没人接）。
+  useEffect(() => {
+    if (!conflictAt) return
+    rootRef.current?.focus()
+  }, [conflictAt])
+
   // 面板的可见性只看页面自己的选区（纪律 3）。设计模式没开 / 没有可编辑选区 → 不渲染。
   if (!designOn || !info) return null
 
@@ -565,6 +601,71 @@ export function ArtifactDesignPanel({ srcPath, onClose }: { srcPath: string; onC
     ? (seededForCurrent ? changedBatchFields(info, draft).length : 0)
     : pending.length
 
+  // ———————— P1-9 冲突解决器（就地替换 body；不新增常驻 dock）————————
+  //
+  // 面板在这一态只做两件事：把"本地值 vs 最新值"摆出来，让用户挑；
+  // 每个动作都只有一条写盘路径（rebase 走 applyArtifactDesignOps，discard 完全不写盘）。
+  const conflictSel = conflictSelectionOf(conflict?.rows ?? [])
+  const conflictFieldOf = (row: ArtifactDesignConflictRow) =>
+    (row.kind === 'text' ? t('artifacts.design.panel.content') : t(styleLabelKey(row.prop)))
+  const conflictLocalOf = (row: ArtifactDesignConflictRow) =>
+    (row.op.remove ? t('artifacts.design.conflict.removed') : (row.local || '—'))
+  // 最新值的三种状态**必须分开说**：
+  //  · latestFound      → 有值（或"未设置"：最新版里本来没有这条声明）；
+  //  · latestError 有值 → 服务端给了详情但定位失败（元素不在最新版里）；
+  //  · 两者都没有       → 压根没有详情（老 bridge / 这一版读不到）—— 说成"找不到元素"
+  //                       会让用户去找一个其实还在的元素。
+  const conflictLatestOf = (row: ArtifactDesignConflictRow): string => {
+    if (row.latestFound) {
+      if (row.kind === 'style' && row.latestAbsent) return t('artifacts.design.conflict.absent')
+      return row.latest || '—'
+    }
+    return row.latestError ? t('artifacts.design.conflict.gone') : t('artifacts.design.conflict.unknown')
+  }
+  const conflictRowAria = (row: ArtifactDesignConflictRow) =>
+    t('artifacts.design.conflict.rowAria')
+      .replace('{element}', [row.tag, row.selector].filter(Boolean).join(' ') || '—')
+      .replace('{field}', conflictFieldOf(row))
+      .replace('{local}', conflictLocalOf(row))
+      .replace('{latest}', conflictLatestOf(row))
+
+  const applySelected = async () => {
+    const r = await rebaseConflict(srcPath)
+    if (r.ok) {
+      // 新版本已经落地（store 清了冲突现场）：草稿跟着新读模型重新播种，
+      // 签名闸也要放开 —— 否则"改回同一个值再改一次"会被当成重复请求吞掉。
+      lastSentRef.current = ''
+      setDraft(info ? draftOf(info) : EMPTY_DRAFT)
+      return
+    }
+    if (r.code === 'NO_SELECTION') showToast(t('artifacts.design.conflict.noSelection'), 'error')
+    // 其它失败：store 已经把原因写进冲突记录（面板保留 + error 行），这里不再 toast 第二遍。
+  }
+
+  const discardLocal = async () => {
+    setEscArmed(false)
+    // 先清草稿再导航：跟随 latest 的标签是**同一个 srcPath**，不清的话旧草稿会被当成
+    // "新版本上的未保存改动"（状态条立刻显示 dirty，画板切换器又被禁掉）。
+    lastSentRef.current = ''
+    setDraft(EMPTY_DRAFT)
+    await discardConflict(srcPath)
+  }
+
+  /** Esc = 放弃本地并关面板（两次确认，见 escArmed 的注释）。 */
+  const onPanelKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!conflict || e.key !== 'Escape') return
+    e.preventDefault()
+    e.stopPropagation()
+    if (!escArmed) {
+      setEscArmed(true)
+      if (escTimerRef.current) window.clearTimeout(escTimerRef.current)
+      escTimerRef.current = window.setTimeout(() => setEscArmed(false), 4000)
+      return
+    }
+    void discardLocal()
+    onClose?.()
+  }
+
   /**
    * 提交一批 ops。传 next 而不是读 draft：令牌色板是"点一下就应用"，setDraft 还没
    * 落地时读 draft 会拿到旧值（等于点了没反应）。
@@ -579,7 +680,9 @@ export function ArtifactDesignPanel({ srcPath, onClose }: { srcPath: string; onC
     const r = await applyOps(srcPath, ops)
     // 失败：页面已经被 store 还原了，草稿也要跟着回去（否则面板显示的是一个
     // 并不存在的状态，用户再点一次还会发同样的 op）。同时放开签名闸，允许重试。
-    if (!r.ok && info) {
+    // **VERSION_CONFLICT 例外**：草稿要留着 —— 冲突面板展示的就是这批改动，用户还能
+    // 勾选后重新提交；这里清掉等于把他刚打的字抹了（冲突不是他造成的）。
+    if (!r.ok && info && r.code !== 'VERSION_CONFLICT') {
       lastSentRef.current = ''
       setDraft(draftOf(info))
     }
@@ -678,6 +781,11 @@ export function ArtifactDesignPanel({ srcPath, onClose }: { srcPath: string; onC
       role="region"
       aria-label={t('artifacts.design.panel.title')}
       data-adp-multi={multi ? targets.length : undefined}
+      // 冲突态下焦点被搬到面板上（见上面的 effect），Esc 由面板自己接：
+      // tabIndex=-1 只让它能被 focus()，不进 Tab 序列（Tab 该落到第一行勾选框）。
+      tabIndex={-1}
+      onKeyDown={onPanelKeyDown}
+      data-adp-conflict-open={conflict ? '1' : undefined}
     >
       {/* 身份条只留**一行**：标签 + 选择器 + 源码位置 + 动作。版本/类型/画板/lint/退出
           都在页面内的悬浮工具条上（Design Mode 的 chrome 只有那一处），面板不再重复；
@@ -710,11 +818,11 @@ export function ArtifactDesignPanel({ srcPath, onClose }: { srcPath: string; onC
           <button type="button" className="adp-icon-btn" title={t('artifacts.design.panel.copySelector')} aria-label={t('artifacts.design.panel.copySelector')} onClick={() => void copySelector()}>
             <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect x="5" y="5" width="8" height="8" rx="1.6" fill="none" stroke="currentColor" strokeWidth="1.2" /><path d="M11 5V3.6A1.6 1.6 0 0 0 9.4 2H3.6A1.6 1.6 0 0 0 2 3.6v5.8A1.6 1.6 0 0 0 3.6 11H5" fill="none" stroke="currentColor" strokeWidth="1.2" /></svg>
           </button>
-          <button type="button" className="adp-icon-btn" title={t('artifacts.design.panel.undoTitle')} aria-label={t('artifacts.design.panel.undo')} data-adp-action="undo" disabled={!undoDepth || busy} onClick={() => void undo(srcPath)}>
+          <button type="button" className="adp-icon-btn" title={t('artifacts.design.panel.undoTitle')} aria-label={t('artifacts.design.panel.undo')} data-adp-action="undo" disabled={!undoDepth || busy || !!conflict} onClick={() => void undo(srcPath)}>
             <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M5.5 3.5 2.8 6.2l2.7 2.7" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" /><path d="M2.9 6.2h5.3a4 4 0 0 1 0 8H6" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" /></svg>
             {undoDepth > 0 && <span className="adp-count">{undoDepth}</span>}
           </button>
-          <button type="button" className="adp-icon-btn" title={t('artifacts.design.panel.redoTitle')} aria-label={t('artifacts.design.panel.redo')} data-adp-action="redo" disabled={!redoDepth || busy} onClick={() => void redo(srcPath)}>
+          <button type="button" className="adp-icon-btn" title={t('artifacts.design.panel.redoTitle')} aria-label={t('artifacts.design.panel.redo')} data-adp-action="redo" disabled={!redoDepth || busy || !!conflict} onClick={() => void redo(srcPath)}>
             <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="m10.5 3.5 2.7 2.7-2.7 2.7" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" /><path d="M13.1 6.2H7.8a4 4 0 0 0 0 8H10" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" /></svg>
             {redoDepth > 0 && <span className="adp-count">{redoDepth}</span>}
           </button>
@@ -732,211 +840,349 @@ export function ArtifactDesignPanel({ srcPath, onClose }: { srcPath: string; onC
         </div>
       </div>
 
-      {/* 只有"这一版改不了"才占一条说明（输入框为什么是灰的）。 */}
-      {!info.editable && (
-        <div className="adp-note warn">
-          <span className="adp-note-dot" aria-hidden="true" />
-          {t('artifacts.design.panel.noSource')}
-        </div>
-      )}
-
-      {multi ? (
-        // ——— S3 批量模式：只有能批量的字段，没有文案框（每条的文案不一样）———
-        <div className="adp-body">
-          <section className="adp-card adp-card-batch">
-            <header className="adp-card-head">
-              <span>{t('artifacts.design.panel.multiBatch')}</span>
-              <span className="adp-card-meta mono">{t('artifacts.design.panel.multi').replace('{n}', String(targets.length))}</span>
-            </header>
-            <div className="adp-batch-grid">
-              <label className="adp-field">
-                <span className="adp-label">{t(styleLabelKey('font-size'))}</span>
-                <div className="adp-stepper">
-                  <button type="button" className="adp-step" disabled={!canEdit} aria-label="−" onClick={() => stepFont(-1)}>−</button>
-                  <input
-                    className="adp-input mono"
-                    data-adp-field="font-size"
-                    value={draft.styles['font-size'] ?? ''}
-                    disabled={!canEdit}
-                    spellCheck={false}
-                    placeholder={info.styles['font-size'] ?? t('artifacts.design.panel.mixed')}
-                    title={`font-size: ${info.styles['font-size'] ?? t('artifacts.design.panel.mixed')}`}
-                    onChange={(e) => setStyle('font-size', e.target.value)}
-                    onBlur={() => void commit()}
-                    onKeyDown={onStyleKey}
-                  />
-                  <button type="button" className="adp-step" disabled={!canEdit} aria-label="+" onClick={() => stepFont(1)}>+</button>
-                </div>
-              </label>
-              <ColorField
-                prop="color"
-                label={t(styleLabelKey('color'))}
-                value={draft.styles.color ?? ''}
-                seed={info.styles.color ?? ''}
-                tokens={tokens}
-                disabled={!canEdit}
-                mixedLabel={t('artifacts.design.panel.mixed')}
-                tokenLabel={t('artifacts.design.panel.tokens')}
-                onChange={(v) => setStyle('color', v)}
-                onPickToken={(tk) => pickToken('color', tk)}
-                onCommit={() => void commit()}
-                onKeyDown={onStyleKey}
-              />
-              <ColorField
-                prop="background-color"
-                label={t(styleLabelKey('background-color'))}
-                value={draft.styles['background-color'] ?? ''}
-                seed={info.styles['background-color'] ?? ''}
-                tokens={tokens}
-                disabled={!canEdit}
-                mixedLabel={t('artifacts.design.panel.mixed')}
-                tokenLabel={t('artifacts.design.panel.tokens')}
-                onChange={(v) => setStyle('background-color', v)}
-                onPickToken={(tk) => pickToken('background-color', tk)}
-                onCommit={() => void commit()}
-                onKeyDown={onStyleKey}
-              />
-            </div>
-            <div className="adp-card-foot">
-              <span>{t('artifacts.design.panel.multiHint')}</span>
-              <span className="adp-card-meta mono">{t('artifacts.design.panel.multiNoText')}</span>
-            </div>
-          </section>
-
-          <section className="adp-card adp-card-targets">
-            <header className="adp-card-head">
-              <span>{t('artifacts.design.panel.multiTargets')}</span>
-              <span className="adp-card-meta mono">{targets.length}</span>
-            </header>
-            <ul className="adp-multi-list">
-              {targets.map((tg, i) => (
-                <li
-                  key={`${tg.selector}-${i}`}
-                  className={`adp-multi-chip${tg.editable ? '' : ' missing'}`}
-                  title={tg.selector}
-                >
-                  <span className="mono">{tg.tag}</span>
-                  <span className="adp-multi-chip-sel mono">{tg.selector}</span>
+      {/* ——— P1-9 冲突解决器：**就地**替换 body（临时面板，不新增常驻 dock）———
+          为什么整块替换而不是"再加一段提示"：冲突没解决之前，下面那些输入框的每一次
+          提交都会以同一个过期 base 再撞一次（用户会以为界面坏了）。这一态只有两个出口：
+          带勾选重试一次，或者放弃本地。 */}
+      {conflict ? (
+        <div
+          className="adp-conflict"
+          role="group"
+          aria-label={t('artifacts.design.conflict.title')}
+          data-adp-conflict={conflict.latestVersion}
+          data-adp-conflict-base={conflict.baseVersion}
+          data-adp-conflict-code={conflict.code}
+          data-adp-conflict-retried={conflict.rebaseTried ? '1' : '0'}
+        >
+          <div className="adp-conflict-head">
+            <span className="adp-conflict-badge">{t('artifacts.design.conflict.badge')}</span>
+            <span className="adp-conflict-ver mono" data-adp-conflict-version="1">
+              {conflict.latestVersion > conflict.baseVersion
+                ? t('artifacts.design.conflict.version')
+                  .replace('{base}', String(conflict.baseVersion))
+                  .replace('{latest}', String(conflict.latestVersion))
+                : t('artifacts.design.conflict.versionSame').replace('{base}', String(conflict.baseVersion))}
+            </span>
+            <span className="adp-conflict-count mono" data-adp-conflict-count="1" aria-live="polite">
+              {t('artifacts.design.conflict.selected')
+                .replace('{n}', String(conflictSel.selected))
+                .replace('{total}', String(conflictSel.total))}
+            </span>
+          </div>
+          {/* 服务端原话挂在 title 上：它有时比通用文案更具体（"源码已被改动…"），
+              但不该占用一行 —— 面板高度上限 320px，冲突态要留地方给行列表。 */}
+          <p className="adp-conflict-why" title={conflict.reason || undefined}>
+            {conflict.latestVersion > conflict.baseVersion
+              ? t('artifacts.design.conflict.why').replace('{latest}', String(conflict.latestVersion))
+              : t('artifacts.design.conflict.disk').replace('{latest}', String(conflict.latestVersion || conflict.baseVersion))}
+          </p>
+          <div className="adp-conflict-tools">
+            <button
+              type="button"
+              data-adp-conflict-all="1"
+              disabled={conflictSel.selected === conflictSel.total}
+              onClick={() => setAllConflictRows(srcPath, true)}
+            >
+              {t('artifacts.design.conflict.selectAll')}
+            </button>
+            <button
+              type="button"
+              data-adp-conflict-none="1"
+              disabled={conflictSel.selected === 0}
+              onClick={() => setAllConflictRows(srcPath, false)}
+            >
+              {t('artifacts.design.conflict.selectNone')}
+            </button>
+          </div>
+          <div className="adp-conflict-cols" aria-hidden="true">
+            <span />
+            <span>{t('artifacts.design.conflict.cols.element')}</span>
+            <span>{t('artifacts.design.conflict.cols.field')}</span>
+            <span>{t('artifacts.design.conflict.cols.local')}</span>
+            <span>{t('artifacts.design.conflict.cols.latest')}</span>
+          </div>
+          <ul className="adp-conflict-list" data-adp-conflict-list="1">
+            {conflict.rows.map((row) => {
+              const latest = conflictLatestOf(row)
+              const local = conflictLocalOf(row)
+              return (
+                <li key={row.key}>
+                  <label className={`adp-conflict-row${row.checked ? '' : ' off'}`} data-adp-conflict-row={row.key}>
+                    <input
+                      type="checkbox"
+                      data-adp-conflict-check={row.key}
+                      checked={row.checked}
+                      disabled={busy}
+                      aria-label={conflictRowAria(row)}
+                      onChange={(e) => toggleConflictRow(srcPath, row.key, e.target.checked)}
+                    />
+                    <span className="adp-conflict-el mono" title={[row.tag, row.selector].filter(Boolean).join(' ')}>
+                      {row.tag || row.selector || '—'}
+                    </span>
+                    <span className="adp-conflict-field">{conflictFieldOf(row)}</span>
+                    <span className="adp-conflict-val local mono" title={local}>{local}</span>
+                    <span
+                      className={`adp-conflict-val latest mono${row.latestFound ? '' : ' gone'}${row.latestFound && row.latest !== row.local ? ' differs' : ''}`}
+                      title={row.latestError || latest}
+                    >
+                      {latest}
+                    </span>
+                  </label>
                 </li>
-              ))}
-            </ul>
-          </section>
+              )
+            })}
+          </ul>
+          {conflict.error && (
+            <div className="adp-conflict-error" role="alert" data-adp-conflict-error="1">
+              {t('artifacts.design.conflict.retried')} {conflict.error}
+            </div>
+          )}
+          <div className="adp-conflict-foot">
+            <button
+              type="button"
+              className="adp-conflict-apply"
+              data-adp-conflict-apply="1"
+              disabled={busy || conflictSel.selected === 0 || conflict.rebaseTried}
+              title={t('artifacts.design.conflict.applyHint')
+                .replace('{n}', String(conflictSel.selected))
+                .replace('{latest}', String(conflict.latestVersion || conflict.baseVersion))}
+              onClick={() => void applySelected()}
+            >
+              {busy ? <span className="adp-spinner" aria-hidden="true" /> : null}
+              {busy ? t('artifacts.design.conflict.busy') : t('artifacts.design.conflict.apply')}
+            </button>
+            <button
+              type="button"
+              className="adp-conflict-discard"
+              data-adp-conflict-discard="1"
+              disabled={busy}
+              title={t('artifacts.design.conflict.discardHint')
+                .replace('{latest}', String(conflict.latestVersion || conflict.baseVersion))}
+              onClick={() => {
+                void discardLocal()
+                onClose?.()
+              }}
+            >
+              {t('artifacts.design.conflict.discard')}
+            </button>
+            <span
+              className={`adp-conflict-hint${escArmed ? ' armed' : ''}`}
+              data-adp-conflict-hint={escArmed ? 'armed' : 'idle'}
+              aria-live="polite"
+            >
+              {escArmed ? t('artifacts.design.conflict.escArmed') : t('artifacts.design.conflict.esc')}
+            </span>
+          </div>
         </div>
       ) : (
-        <div className="adp-body">
-          <section className="adp-card adp-card-content">
-            <header className="adp-card-head">
-              <span>{t('artifacts.design.panel.content')}</span>
-              <span className="adp-card-meta mono">{t('artifacts.design.panel.chars').replace('{n}', String(draft.text.length))}</span>
-            </header>
-            <textarea
-              className="adp-textarea mono"
-              data-adp-field="text"
-              rows={3}
-              value={draft.text}
-              disabled={!canEdit || !info.textEditable}
-              title={info.textEditable ? t('artifacts.design.panel.hint') : t('artifacts.design.panel.textLocked')}
-              onChange={(e) => setDraft((d) => ({ ...d, text: e.target.value }))}
-              onBlur={() => void commit()}
-              onKeyDown={onTextKey}
-            />
-          </section>
+        <>
+          {/* 只有"这一版改不了"才占一条说明（输入框为什么是灰的）。 */}
+          {!info.editable && (
+            <div className="adp-note warn">
+              <span className="adp-note-dot" aria-hidden="true" />
+              {t('artifacts.design.panel.noSource')}
+            </div>
+          )}
 
-          <section className="adp-card">
-            <header className="adp-card-head">
-              <span>{t('artifacts.design.panel.type')}</span>
-              <span className="adp-card-meta mono">type</span>
-            </header>
-            <label className="adp-field">
-              <span className="adp-label">{t(styleLabelKey('font-size'))}</span>
-              <div className="adp-stepper">
-                <button type="button" className="adp-step" disabled={!canEdit} aria-label="−" onClick={() => stepFont(-1)}>−</button>
-                <input
-                  className="adp-input mono"
-                  data-adp-field="font-size"
-                  value={draft.styles['font-size'] ?? ''}
-                  disabled={!canEdit}
-                  spellCheck={false}
-                  placeholder={info.styles['font-size'] ?? ''}
-                  title={`font-size: ${info.styles['font-size'] ?? ''}`}
-                  onChange={(e) => setStyle('font-size', e.target.value)}
+          {multi ? (
+            // ——— S3 批量模式：只有能批量的字段，没有文案框（每条的文案不一样）———
+            <div className="adp-body">
+              <section className="adp-card adp-card-batch">
+                <header className="adp-card-head">
+                  <span>{t('artifacts.design.panel.multiBatch')}</span>
+                  <span className="adp-card-meta mono">{t('artifacts.design.panel.multi').replace('{n}', String(targets.length))}</span>
+                </header>
+                <div className="adp-batch-grid">
+                  <label className="adp-field">
+                    <span className="adp-label">{t(styleLabelKey('font-size'))}</span>
+                    <div className="adp-stepper">
+                      <button type="button" className="adp-step" disabled={!canEdit} aria-label="−" onClick={() => stepFont(-1)}>−</button>
+                      <input
+                        className="adp-input mono"
+                        data-adp-field="font-size"
+                        value={draft.styles['font-size'] ?? ''}
+                        disabled={!canEdit}
+                        spellCheck={false}
+                        placeholder={info.styles['font-size'] ?? t('artifacts.design.panel.mixed')}
+                        title={`font-size: ${info.styles['font-size'] ?? t('artifacts.design.panel.mixed')}`}
+                        onChange={(e) => setStyle('font-size', e.target.value)}
+                        onBlur={() => void commit()}
+                        onKeyDown={onStyleKey}
+                      />
+                      <button type="button" className="adp-step" disabled={!canEdit} aria-label="+" onClick={() => stepFont(1)}>+</button>
+                    </div>
+                  </label>
+                  <ColorField
+                    prop="color"
+                    label={t(styleLabelKey('color'))}
+                    value={draft.styles.color ?? ''}
+                    seed={info.styles.color ?? ''}
+                    tokens={tokens}
+                    disabled={!canEdit}
+                    mixedLabel={t('artifacts.design.panel.mixed')}
+                    tokenLabel={t('artifacts.design.panel.tokens')}
+                    onChange={(v) => setStyle('color', v)}
+                    onPickToken={(tk) => pickToken('color', tk)}
+                    onCommit={() => void commit()}
+                    onKeyDown={onStyleKey}
+                  />
+                  <ColorField
+                    prop="background-color"
+                    label={t(styleLabelKey('background-color'))}
+                    value={draft.styles['background-color'] ?? ''}
+                    seed={info.styles['background-color'] ?? ''}
+                    tokens={tokens}
+                    disabled={!canEdit}
+                    mixedLabel={t('artifacts.design.panel.mixed')}
+                    tokenLabel={t('artifacts.design.panel.tokens')}
+                    onChange={(v) => setStyle('background-color', v)}
+                    onPickToken={(tk) => pickToken('background-color', tk)}
+                    onCommit={() => void commit()}
+                    onKeyDown={onStyleKey}
+                  />
+                </div>
+                <div className="adp-card-foot">
+                  <span>{t('artifacts.design.panel.multiHint')}</span>
+                  <span className="adp-card-meta mono">{t('artifacts.design.panel.multiNoText')}</span>
+                </div>
+              </section>
+
+              <section className="adp-card adp-card-targets">
+                <header className="adp-card-head">
+                  <span>{t('artifacts.design.panel.multiTargets')}</span>
+                  <span className="adp-card-meta mono">{targets.length}</span>
+                </header>
+                <ul className="adp-multi-list">
+                  {targets.map((tg, i) => (
+                    <li
+                      key={`${tg.selector}-${i}`}
+                      className={`adp-multi-chip${tg.editable ? '' : ' missing'}`}
+                      title={tg.selector}
+                    >
+                      <span className="mono">{tg.tag}</span>
+                      <span className="adp-multi-chip-sel mono">{tg.selector}</span>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            </div>
+          ) : (
+            <div className="adp-body">
+              <section className="adp-card adp-card-content">
+                <header className="adp-card-head">
+                  <span>{t('artifacts.design.panel.content')}</span>
+                  <span className="adp-card-meta mono">{t('artifacts.design.panel.chars').replace('{n}', String(draft.text.length))}</span>
+                </header>
+                <textarea
+                  className="adp-textarea mono"
+                  data-adp-field="text"
+                  rows={3}
+                  value={draft.text}
+                  disabled={!canEdit || !info.textEditable}
+                  title={info.textEditable ? t('artifacts.design.panel.hint') : t('artifacts.design.panel.textLocked')}
+                  onChange={(e) => setDraft((d) => ({ ...d, text: e.target.value }))}
                   onBlur={() => void commit()}
+                  onKeyDown={onTextKey}
+                />
+              </section>
+
+              <section className="adp-card">
+                <header className="adp-card-head">
+                  <span>{t('artifacts.design.panel.type')}</span>
+                  <span className="adp-card-meta mono">type</span>
+                </header>
+                <label className="adp-field">
+                  <span className="adp-label">{t(styleLabelKey('font-size'))}</span>
+                  <div className="adp-stepper">
+                    <button type="button" className="adp-step" disabled={!canEdit} aria-label="−" onClick={() => stepFont(-1)}>−</button>
+                    <input
+                      className="adp-input mono"
+                      data-adp-field="font-size"
+                      value={draft.styles['font-size'] ?? ''}
+                      disabled={!canEdit}
+                      spellCheck={false}
+                      placeholder={info.styles['font-size'] ?? ''}
+                      title={`font-size: ${info.styles['font-size'] ?? ''}`}
+                      onChange={(e) => setStyle('font-size', e.target.value)}
+                      onBlur={() => void commit()}
+                      onKeyDown={onStyleKey}
+                    />
+                    <button type="button" className="adp-step" disabled={!canEdit} aria-label="+" onClick={() => stepFont(1)}>+</button>
+                  </div>
+                </label>
+                <ColorField
+                  prop="color"
+                  label={t(styleLabelKey('color'))}
+                  value={draft.styles.color ?? ''}
+                  seed={info.styles.color ?? ''}
+                  tokens={tokens}
+                  disabled={!canEdit}
+                  mixedLabel=""
+                  tokenLabel={t('artifacts.design.panel.tokens')}
+                  onChange={(v) => setStyle('color', v)}
+                  onPickToken={(tk) => pickToken('color', tk)}
+                  onCommit={() => void commit()}
                   onKeyDown={onStyleKey}
                 />
-                <button type="button" className="adp-step" disabled={!canEdit} aria-label="+" onClick={() => stepFont(1)}>+</button>
-              </div>
-            </label>
-            <ColorField
-              prop="color"
-              label={t(styleLabelKey('color'))}
-              value={draft.styles.color ?? ''}
-              seed={info.styles.color ?? ''}
-              tokens={tokens}
-              disabled={!canEdit}
-              mixedLabel=""
-              tokenLabel={t('artifacts.design.panel.tokens')}
-              onChange={(v) => setStyle('color', v)}
-              onPickToken={(tk) => pickToken('color', tk)}
-              onCommit={() => void commit()}
-              onKeyDown={onStyleKey}
-            />
-          </section>
+              </section>
 
-          <section className="adp-card">
-            <header className="adp-card-head">
-              <span>{t('artifacts.design.panel.spacing')}</span>
-              <span className="adp-card-meta mono">box</span>
-            </header>
-            <ColorField
-              prop="background-color"
-              label={t(styleLabelKey('background-color'))}
-              value={draft.styles['background-color'] ?? ''}
-              seed={info.styles['background-color'] ?? ''}
-              tokens={tokens}
-              disabled={!canEdit}
-              mixedLabel=""
-              tokenLabel={t('artifacts.design.panel.tokens')}
-              onChange={(v) => setStyle('background-color', v)}
-              onPickToken={(tk) => pickToken('background-color', tk)}
-              onCommit={() => void commit()}
-              onKeyDown={onStyleKey}
-            />
-            <BoxField
-              prop="margin"
-              info={info}
-              draft={draft}
-              disabled={!canEdit}
-              labels={boxLabels}
-              onSides={(sides) => setBox('margin', sides)}
-              onRaw={(v) => setStyle('margin', v)}
-              onCommit={() => void commit()}
-              onKeyDown={onStyleKey}
-            />
-            <BoxField
-              prop="padding"
-              info={info}
-              draft={draft}
-              disabled={!canEdit}
-              labels={boxLabels}
-              onSides={(sides) => setBox('padding', sides)}
-              onRaw={(v) => setStyle('padding', v)}
-              onCommit={() => void commit()}
-              onKeyDown={onStyleKey}
-            />
-          </section>
-        </div>
+              <section className="adp-card">
+                <header className="adp-card-head">
+                  <span>{t('artifacts.design.panel.spacing')}</span>
+                  <span className="adp-card-meta mono">box</span>
+                </header>
+                <ColorField
+                  prop="background-color"
+                  label={t(styleLabelKey('background-color'))}
+                  value={draft.styles['background-color'] ?? ''}
+                  seed={info.styles['background-color'] ?? ''}
+                  tokens={tokens}
+                  disabled={!canEdit}
+                  mixedLabel=""
+                  tokenLabel={t('artifacts.design.panel.tokens')}
+                  onChange={(v) => setStyle('background-color', v)}
+                  onPickToken={(tk) => pickToken('background-color', tk)}
+                  onCommit={() => void commit()}
+                  onKeyDown={onStyleKey}
+                />
+                <BoxField
+                  prop="margin"
+                  info={info}
+                  draft={draft}
+                  disabled={!canEdit}
+                  labels={boxLabels}
+                  onSides={(sides) => setBox('margin', sides)}
+                  onRaw={(v) => setStyle('margin', v)}
+                  onCommit={() => void commit()}
+                  onKeyDown={onStyleKey}
+                />
+                <BoxField
+                  prop="padding"
+                  info={info}
+                  draft={draft}
+                  disabled={!canEdit}
+                  labels={boxLabels}
+                  onSides={(sides) => setBox('padding', sides)}
+                  onRaw={(v) => setStyle('padding', v)}
+                  onCommit={() => void commit()}
+                  onKeyDown={onStyleKey}
+                />
+              </section>
+            </div>
+          )}
+
+          <footer className="adp-foot">
+            <span className={`adp-status${dirty ? ' dirty' : ''}`}>
+              <span className="adp-status-dot" aria-hidden="true" />
+              {dirty ? t('artifacts.design.panel.dirty').replace('{n}', String(pendingFields)) : t('artifacts.design.panel.clean')}
+            </span>
+            <button type="button" className="adp-apply" disabled={!dirty || !canEdit} onClick={() => void commit()}>
+              {busy ? <span className="adp-spinner" aria-hidden="true" /> : null}
+              {t('artifacts.design.panel.apply')}
+            </button>
+          </footer>
+        </>
       )}
-
-      <footer className="adp-foot">
-        <span className={`adp-status${dirty ? ' dirty' : ''}`}>
-          <span className="adp-status-dot" aria-hidden="true" />
-          {dirty ? t('artifacts.design.panel.dirty').replace('{n}', String(pendingFields)) : t('artifacts.design.panel.clean')}
-        </span>
-        <button type="button" className="adp-apply" disabled={!dirty || !canEdit} onClick={() => void commit()}>
-          {busy ? <span className="adp-spinner" aria-hidden="true" /> : null}
-          {t('artifacts.design.panel.apply')}
-        </button>
-      </footer>
     </div>
   )
 }

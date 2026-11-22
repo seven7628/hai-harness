@@ -1,0 +1,227 @@
+/* artifact-design-conflict.css —— 改稿冲突解决器（P1-9）。
+ *
+ * 位置：**属性面板内部**（.art-design-panel 的 body 换成就地解决器），不是新 dock、
+ * 也不是浮层。原生预览视图恒合成在 DOM 之上，任何盖在页面上的浮层都会被画面吃掉 ——
+ * 冲突现场必须长在面板里，跟 D2-A 的临时面板同一条理由。
+ *
+ * 视觉纪律（黑曜石，与面板同一套；**不**引入褐色/聚光遮罩/大标题）：
+ *  · 底色 #121216 + 1px rgba(255,255,255,.10/.12) 描边，只有一条竖线做"本地→最新"的
+ *    方向感；
+ *  · 唯一强调色 #8aa0ff 只给"应用选中改动到最新版"（主操作）与勾选态；
+ *  · 行高 22px：多选批量一次能出 20 行，行高一松就要滚两层（面板高度上限 320px）。
+ *
+ * 为什么单独一个文件而不是写进 index.css：index.css 是全局样式热点，改它要全量回归；
+ * 冲突面板的样式是**这个组件独有**的，跟着组件走，删组件就删样式。
+ */
+
+.art-design-panel .adp-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px 9px;
+  color: var(--text);
+}
+
+/* 顶部一行：徽标 + 版本 + 计数。徽标是**文字**而不是图标：冲突不是一种"错误状态灯"，
+   它是一件事，需要一个能被读出来的名字。 */
+.art-design-panel .adp-conflict-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.art-design-panel .adp-conflict-badge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border: 1px solid rgba(138, 160, 255, 0.55);
+  border-radius: 5px;
+  background: rgba(138, 160, 255, 0.12);
+  color: #8aa0ff;
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.art-design-panel .adp-conflict-ver {
+  flex: 0 0 auto;
+  color: var(--text-2);
+  font-size: 11px;
+}
+
+.art-design-panel .adp-conflict-count {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 10.5px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.art-design-panel .adp-conflict-why {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+/* 全选/全不选：文字按钮，不做成胶囊 —— 两个按钮加起来只有 60px 宽，胶囊会抢走
+   行的注意力。 */
+.art-design-panel .adp-conflict-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.art-design-panel .adp-conflict-tools button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #8aa0ff;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.art-design-panel .adp-conflict-tools button:hover:not(:disabled) { text-decoration: underline; }
+.art-design-panel .adp-conflict-tools button:disabled { color: var(--text-3); cursor: default; text-decoration: none; }
+
+.art-design-panel .adp-conflict-cols,
+.art-design-panel .adp-conflict-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1.15fr) 56px minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.art-design-panel .adp-conflict-cols {
+  padding: 0 4px;
+  color: var(--text-3);
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.art-design-panel .adp-conflict-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 118px;
+  margin: 0;
+  padding: 2px;
+  overflow: auto;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  background: #121216;
+  list-style: none;
+}
+
+.art-design-panel .adp-conflict-row {
+  padding: 2px 4px;
+  border-radius: 5px;
+  cursor: pointer;
+  font-size: 10.5px;
+  line-height: 18px;
+}
+
+.art-design-panel .adp-conflict-row:hover { background: rgba(255, 255, 255, 0.04); }
+.art-design-panel .adp-conflict-row:focus-within { background: rgba(138, 160, 255, 0.1); }
+.art-design-panel .adp-conflict-row.off { opacity: 0.55; }
+
+/* 勾选框自己画：原生 input 的强调色跟随系统，在深色面板里会跳出来一个亮蓝方块。 */
+.art-design-panel .adp-conflict-row input[type='checkbox'] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: #8aa0ff;
+  cursor: pointer;
+}
+
+.art-design-panel .adp-conflict-row input[type='checkbox']:focus-visible {
+  outline: 2px solid #8aa0ff;
+  outline-offset: 1px;
+}
+
+.art-design-panel .adp-conflict-el,
+.art-design-panel .adp-conflict-val {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.art-design-panel .adp-conflict-el { color: var(--text); }
+.art-design-panel .adp-conflict-field { color: var(--text-2); }
+.art-design-panel .adp-conflict-val.local { color: var(--text); }
+/* 「最新」列默认压暗：它是**参照**，不是用户的操作对象；只有和本地不同才提亮。 */
+.art-design-panel .adp-conflict-val.latest { color: var(--text-3); }
+.art-design-panel .adp-conflict-val.latest.differs { color: var(--text-2); }
+.art-design-panel .adp-conflict-val.gone { color: #8aa0ff; }
+
+.art-design-panel .adp-conflict-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.art-design-panel .adp-conflict-apply {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid rgba(138, 160, 255, 0.5);
+  border-radius: 8px;
+  background: rgba(138, 160, 255, 0.14);
+  color: #8aa0ff;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.art-design-panel .adp-conflict-apply:hover:not(:disabled) { background: rgba(138, 160, 255, 0.22); }
+.art-design-panel .adp-conflict-apply:focus-visible { outline: 2px solid #8aa0ff; outline-offset: 1px; }
+.art-design-panel .adp-conflict-apply:disabled { border-color: rgba(255, 255, 255, 0.12); background: none; color: var(--text-3); cursor: default; }
+
+.art-design-panel .adp-conflict-discard {
+  flex: 0 0 auto;
+  padding: 5px 9px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.art-design-panel .adp-conflict-discard:hover:not(:disabled) { border-color: rgba(255, 255, 255, 0.22); color: var(--text); }
+.art-design-panel .adp-conflict-discard:focus-visible { outline: 2px solid #8aa0ff; outline-offset: 1px; }
+.art-design-panel .adp-conflict-discard:disabled { opacity: 0.4; cursor: default; }
+
+/* Esc 提示：armed 才变强调色 —— 它是"第二次按下就会真的丢掉改动"，必须看得出来。 */
+.art-design-panel .adp-conflict-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 10px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.art-design-panel .adp-conflict-hint.armed { color: #8aa0ff; }
+
+.art-design-panel .adp-conflict-error {
+  padding: 4px 7px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-2);
+  font-size: 10.5px;
+  line-height: 1.45;
+}

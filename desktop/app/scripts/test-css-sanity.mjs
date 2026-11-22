@@ -29,6 +29,8 @@ const FILES = [
   'src/mobile/mobile.css',
   // 组件级样式（随组件 import）：产物管理页 —— 网格/卡片/抽屉全在这一份里。
   'src/components/artifacts-page.css',
+  // Design Mode 冲突解决器（P1-9；临时面板，随 ArtifactDesignPanel import）。
+  'src/components/artifact-design-conflict.css',
 ]
 
 let bad = 0

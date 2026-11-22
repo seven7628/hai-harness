@@ -101,7 +101,7 @@ func (m *manager) artifactCmdDesignApply(c command) {
 	}
 	if art.Latest != base {
 		m.respCode(c, false, fmt.Sprintf("这一版已过期（当前 v%d）", art.Latest), codeArtifactVersionConflict,
-			map[string]any{"current_version": art.Latest})
+			designConflictPayload(st, id, art.Latest, ops))
 		return
 	}
 	man, merr := st.ReadManifest(id, base)
@@ -218,8 +218,13 @@ func (m *manager) artifactCmdDesignApply(c command) {
 		}
 		if !bytes.Equal(diskBase, source) {
 			// 纪律 2：磁盘已经不是用户看到的那一版。写回去会吃掉别人的改动。
+			//
+			// P1-9：这一支也带冲突详情 —— 但读的是**版本库里的这一版**（== base），
+			// 不是磁盘。磁盘是"别人的新源码"，坐标已经漂移（data-src 是 stamped blob
+			// 的坐标），拿它算"最新值"会指到别的元素上；版本库的字节与用户的坐标同源，
+			// 读出来的是"版本里的现值"，正好是用户该拿来对照的那一列。
 			m.respCode(c, false, "源码已被改动（磁盘与 v"+fmt.Sprint(base)+" 不一致），请刷新后重试",
-				codeArtifactVersionConflict, map[string]any{"current_version": art.Latest})
+				codeArtifactVersionConflict, designConflictPayload(st, id, art.Latest, ops))
 			return
 		}
 		out, res, aerr := artifacts.ApplyDesignOps(applyBase, rel, grouped[rel])
@@ -326,6 +331,98 @@ func (m *manager) artifactCmdDesignApply(c command) {
 		"inverse":     allInverse,
 		"files":       writtenRel,
 	})
+}
+
+// designConflictRow 冲突面板的一行：一条本地 op 在**最新版**里的现值（P1-9）。
+//
+// 只带展示要用的字段：前端已经把本地 op 原文留在自己手里，这里多回一份只会让
+// "本地值"和"最新值"在两个地方各有一份真相。
+type designConflictRow struct {
+	Index    int    `json:"index"`
+	Op       string `json:"op"`
+	Selector string `json:"selector,omitempty"`
+	Tag      string `json:"tag,omitempty"`
+	Prop     string `json:"prop,omitempty"`
+	// setStyle 的最新值；setText 用 LatestText（两个字段分开，前端不用按 op 猜）。
+	LatestValue  string `json:"latest_value,omitempty"`
+	LatestText   string `json:"latest_text,omitempty"`
+	LatestFound  bool   `json:"latest_found"`
+	LatestAbsent bool   `json:"latest_absent,omitempty"`
+	// 读不到/定位失败的原因。**不影响** latest_found 的语义：这里是"我们读不出来"，
+	// false 才是"这一版里没有这个元素"。
+	LatestError string `json:"latest_error,omitempty"`
+}
+
+// designConflictPayload VERSION_CONFLICT 的响应体：当前版本 + 逐条 op 的最新值。
+//
+// 为什么详情由 bridge 算而不是前端算：最新版的字节只在版本库里，前端手上的读模型是
+// **用户看的那一版**的活 DOM —— 拿它当"最新值"会把冲突说反（用户会以为自己改的
+// 正是最新值）。这里复用改稿本身的定位（ApplyDesignOps 的单 op 形态）：读出来的
+// old_text/old_value 就是最新版里这个字段的现值。
+//
+// 详情读不出来**不影响**冲突本身：响应体仍然带 current_version，前端据此显示
+// "最新值读不到"，而不是"元素被删了"。
+func designConflictPayload(st *artifacts.Store, id artifacts.ArtifactID, version int, ops []artifacts.DesignOp) map[string]any {
+	body := map[string]any{"current_version": version}
+	if st == nil || version < 1 || len(ops) == 0 {
+		return body
+	}
+	man, err := st.ReadManifest(id, version)
+	if err != nil {
+		return body
+	}
+	rows := designConflictRows(ops, man.Entry, func(rel string) ([]byte, error) {
+		return st.ReadVersionFile(id, version, rel)
+	})
+	if len(rows) == 0 {
+		return body
+	}
+	body["conflict"] = map[string]any{"latest_version": version, "rows": rows}
+	return body
+}
+
+// designConflictRows 逐条 op 读出"这一版里这个字段现在是什么"。
+//
+// 每条 op **独立**跑（而不是整批一次）：一条定位失败（元素被删/改了结构）不该让其余
+// 行的最新值一起丢掉 —— 多选批量时用户还要靠那些行判断保留哪几条。
+func designConflictRows(ops []artifacts.DesignOp, entry string, read func(rel string) ([]byte, error)) []designConflictRow {
+	rows := make([]designConflictRow, 0, len(ops))
+	for i, op := range ops {
+		row := designConflictRow{
+			Index:    i,
+			Op:       op.Op,
+			Selector: op.Selector,
+			Tag:      op.Tag,
+			Prop:     strings.ToLower(strings.TrimSpace(op.Prop)),
+		}
+		rel := entry
+		if r, _, _, ok := artifacts.ParseDataSrc(op.DataSrc); ok {
+			rel = r
+		}
+		src, err := read(rel)
+		if err != nil {
+			row.LatestError = "读不到这一版的文件: " + rel
+			rows = append(rows, row)
+			continue
+		}
+		_, res, aerr := artifacts.ApplyDesignOps(src, rel, []artifacts.DesignOp{op})
+		if aerr != nil {
+			row.LatestError = designErrMessage(aerr, rel)
+			rows = append(rows, row)
+			continue
+		}
+		row.LatestFound = true
+		if len(res.Applied) == 1 {
+			row.LatestText = res.Applied[0].OldText
+			row.LatestValue = res.Applied[0].OldValue
+			// 逆操作是"删掉这条声明" = 最新版里本来就没有它（新增 ≠ 改成空值）。
+			if len(res.Inverse) == 1 && res.Inverse[0].Remove {
+				row.LatestAbsent = true
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 // decodeDesignOps 解 payload.ops（[]any → []DesignOp），并做条数/字段的基本校验。
