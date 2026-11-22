@@ -508,7 +508,11 @@ export interface WhiteboardSave {
   updatedAt: number
 }
 
-/** 空骨架：artifact 场景到达前的占位。绝不能用上一块白板的 scene 顶替（会把 A 写进 B）。 */
+/**
+ * 空场景：**新白板的默认内容**，也是 artifact 场景到达前的占位。
+ * 绝不能用上一块白板的 scene 顶替（会把 A 写进 B）。
+ * 空板是合法场景（schema + 空 elements），所以新板能正常保存/发布。
+ */
 export function emptyWhiteboardScene(): WhiteboardScene {
   return { schema: WHITEBOARD_SCHEMA, title: '', elements: [], arrows: [] }
 }
@@ -606,7 +610,8 @@ export function serializeScene(scene: WhiteboardScene, viewport?: WhiteboardView
 // —— Seed：参考图 1「大模型训练知识地图」——
 
 /**
- * demo 场景（规格 §9.1：打开即是一块成品白板，不是空画布）。
+ * 示例模板「大模型训练知识地图」：**不是新板默认内容**，由用户主动插入
+ * （store 的 `insertExampleTemplate`）。新板默认空白见 `emptyWhiteboardScene`。
  * 版式对照参考图：标题/副标题 → 分组小标题 → 一排带箭头的卡片 → 一组小卡片。
  * 坐标全部由上面的布局常量算出来，改常量即可整体重排。
  */

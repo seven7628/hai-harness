@@ -62,6 +62,7 @@ writeFileSync(entry, [
   `export { useWhiteboardStore, syncWhiteboardSize } from ${JSON.stringify(join(src, 'store/useWhiteboardStore.ts'))}`,
   `export { notifyWhiteboardPublished } from ${JSON.stringify(join(src, 'lib/whiteboardBridge.ts'))}`,
   `export { useAppStore } from ${JSON.stringify(join(src, 'store/useAppStore.ts'))}`,
+  `export { seedWhiteboard, emptyWhiteboardScene } from ${JSON.stringify(join(src, 'lib/whiteboard.ts'))}`,
 ].join('\n'))
 const outfile = join(dir, 'wb-store.cjs')
 await build({
@@ -73,7 +74,10 @@ await build({
   logLevel: 'silent',
   plugins: [stubPlugin, assetPlugin],
 })
-const { useWhiteboardStore, notifyWhiteboardPublished, useAppStore } = require(outfile)
+const { useWhiteboardStore, notifyWhiteboardPublished, useAppStore, seedWhiteboard, emptyWhiteboardScene } = require(outfile)
+
+// 模块的**初始** state（任何 reset/用例之前）：新板默认必须是空板，不能是示例知识地图。
+const initialState = useWhiteboardStore.getState()
 
 // —— 可控 transport ——
 const calls = { get: [], save: [] }
@@ -129,8 +133,83 @@ async function openA() {
   assert.equal(st().scene.title, 'A')
 }
 
+// 本地 demo 的存档按工作区分桶：每个用例换一个干净 scope，避免上一个用例写下的存档串进来。
+const wbKey = (scope) => `go-code.whiteboard.v1.${scope}`
+function freshScope(scope) {
+  mem.delete(wbKey(scope))
+  useAppStore.setState({ workspace: scope })
+  return scope
+}
+
 const cases = []
 const test = (name, fn) => cases.push({ name, fn })
+
+// —— 新板默认空白 + 示例模板 ——
+// 用户报的 bug：新建白板总自动出现「大模型训练知识地图」。产品决定新板默认空白，
+// 知识地图保留为示例模板，由用户主动插入（store 动作 insertExampleTemplate）。
+test('store 初始 scene 是空板（不是知识地图）', async () => {
+  assert.equal(initialState.scene.schema, 1)
+  assert.equal(initialState.scene.title, '', '初始标题必须为空')
+  assert.equal(initialState.scene.elements.length, 0, '初始不能有元素')
+  assert.equal(initialState.scene.arrows.length, 0, '初始不能有箭头')
+  assert.equal(initialState.dirty, false, '空板不算未保存修改')
+  assert.equal(initialState.open, false)
+})
+
+test('没有存档时 openWhiteboard 打开空板，不是知识地图', async () => {
+  reset()
+  freshScope('/ws-blank')
+  st().openWhiteboard()
+  assert.equal(st().open, true)
+  assert.equal(st().ready, true, '本地 demo 打开即 ready')
+  assert.equal(st().scene.title, '', '无存档的新板标题必须为空')
+  assert.notEqual(st().scene.title, '大模型训练知识地图', '不许再自动塞示例知识地图')
+  assert.equal(st().scene.elements.length, 0, '新板没有元素')
+  assert.equal(st().scene.arrows.length, 0, '新板没有箭头')
+  assert.equal(st().past.length, 0, '空板打开不该产生历史')
+})
+
+test('insertExampleTemplate：插入知识地图，一步 undo 回到空板', async () => {
+  reset()
+  freshScope('/ws-template')
+  st().openWhiteboard()
+  assert.equal(st().scene.elements.length, 0, '起点是空板')
+
+  const tpl = seedWhiteboard()
+  st().insertExampleTemplate()
+  assert.equal(st().scene.title, '大模型训练知识地图', '插入后就是示例知识地图')
+  assert.equal(st().scene.elements.length, tpl.elements.length, '元素与 seed 一致')
+  assert.equal(st().scene.arrows.length, tpl.arrows.length, '箭头与 seed 一致')
+  assert.equal(st().dirty, true, '插入模板算未保存修改')
+  assert.equal(st().past.length, 1, '当前场景必须进 past（可撤销）')
+  assert.equal(st().future.length, 0, '插入后 future 清空')
+
+  st().undo()
+  assert.equal(st().scene.title, '', 'undo 必须回到空板')
+  assert.equal(st().scene.elements.length, 0, 'undo 后没有元素')
+  assert.equal(st().scene.arrows.length, 0, 'undo 后没有箭头')
+
+  st().redo()
+  assert.equal(st().scene.title, '大模型训练知识地图', 'redo 回到示例模板')
+
+  // 已经是示例再点一次：不制造「撤销后什么都没变」的历史
+  const pastBefore = st().past.length
+  st().insertExampleTemplate()
+  assert.equal(st().past.length, pastBefore, '重复插入示例不该再记一条历史')
+})
+
+test('insertExampleTemplate 不直接发布：只置 dirty，交给现有防抖保存链路', async () => {
+  reset()
+  await openA()
+  const savesBefore = calls.save.length
+  st().insertExampleTemplate()
+  assert.equal(calls.save.length, savesBefore, '插入模板不许同步发版本（只改本地文档）')
+  assert.equal(st().dirty, true, '要标脏，否则保存链路不会发')
+  await sleep(1300)
+  assert.equal(calls.save.length, savesBefore + 1, '防抖到期后走现有保存链路')
+  assert.equal(calls.save.at(-1).id, 'art_a', '保存目标仍是当前白板')
+  assert.equal(calls.save.at(-1).scene.title, '大模型训练知识地图', '发出去的是模板内容，不是空骨架')
+})
 
 // ————————————————————————————————————————————————————————————————
 test('open A → open B 挂起 → close：不发 save(B)', async () => {
