@@ -142,15 +142,19 @@ const offset = (rep) => (rep + 1) * 8
 const rows = []
 /**
  * 跑 REPS 轮，取通知数 / 耗时平均值。预热一轮不计时（JIT 与首次分配不进趋势）。
+ *
+ * `setup` 在计时/计通知**之外**跑：真实 flushGesture 的手柄矩形来自手势开始时的
+ * `origins`，不在热路径里现查。把它算进去会让两边同样变慢，反而看不出 store 侧的差别。
  */
-async function bench(label, fn, { history = 1 } = {}) {
+async function bench(label, fn, { history = 1, setup } = {}) {
   reset()
-  fn(0)
+  fn(0, setup ? setup() : undefined)
   let notif = 0
   const t0 = process.hrtime.bigint()
   for (let rep = 0; rep < REPS; rep++) {
     reset()
-    notif += fn(rep)
+    const ctx = setup ? setup() : undefined
+    notif += fn(rep, ctx)
     // 一次手势 / 一次连按只能进一条历史：多一条就是撤销栈被逐帧写穿。
     if (history > 0) assert.equal(st().past.length, history, `${label}：历史条数应为 ${history}，实际 ${st().past.length}`)
   }
@@ -158,35 +162,75 @@ async function bench(label, fn, { history = 1 } = {}) {
   rows.push({ label, notif: notif / REPS, map: (notif / REPS) * NODES, ms })
 }
 
+/** 选中节点的当前矩形：手势开始时抓一次，热路径只做加法（与 d.origins 同形）。 */
+const selRects = () => {
+  const s = st()
+  const m = new Map()
+  for (const id of s.selection) m.set(id, nodeRect(s.board.nodes.find((n) => n.id === id)))
+  return m
+}
+
 // —— ① 基线：逐节点写（flushGesture 改造前的形状）——
-const perNodeMove = (rep) => {
+const perNodeMove = (rep, rects) => {
   const d = offset(rep)
   return gesture(() => {
-    const s = st()
-    for (const id of s.selection) {
-      const n = s.board.nodes.find((x) => x.id === id)
-      const r = nodeRect(n)
-      st().moveNode(id, r.x + d, r.y + d)
-    }
+    for (const [id, r] of rects) st().moveNode(id, r.x + d, r.y + d)
   })
 }
 
-const perNodeFrame = (rep) => {
+const perNodeFrame = (rep, rects) => {
   const d = offset(rep)
   return gesture(() => {
-    const s = st()
-    for (const id of s.selection) {
-      const n = s.board.nodes.find((x) => x.id === id)
-      const r = nodeRect(n)
-      st().setNodeFrame(id, { x: r.x, y: r.y, w: r.w + d, h: r.h + d })
-    }
+    for (const [id, r] of rects) st().setNodeFrame(id, { x: r.x, y: r.y, w: r.w + d, h: r.h + d })
   })
 }
 
-await bench(`逐节点 moveNode ×${SELECTED}（基线）`, perNodeMove)
-await bench(`逐节点 setNodeFrame ×${SELECTED}（基线）`, perNodeFrame)
+// —— ② 批量：一次手势 = 一次通知（S2 之后 flushGesture 的形状）——
+const batchMove = (rep, rects) => {
+  const d = offset(rep)
+  return gesture(() => {
+    const updates = []
+    for (const [id, r] of rects) updates.push({ id, x: r.x + d, y: r.y + d })
+    st().moveNodes(updates)
+  })
+}
 
-// —— ② nudge 连按：10 次按键只合并成一条历史 ——
+const batchFrame = (rep, rects) => {
+  const d = offset(rep)
+  return gesture(() => {
+    const updates = []
+    for (const [id, r] of rects) updates.push({ id, frame: { x: r.x, y: r.y, w: r.w + d, h: r.h + d } })
+    st().setNodeFrames(updates)
+  })
+}
+
+assert.equal(typeof st().moveNodes, 'function', 'store 应提供批量动作 moveNodes')
+assert.equal(typeof st().setNodeFrames, 'function', 'store 应提供批量动作 setNodeFrames')
+
+await bench(`逐节点 moveNode ×${SELECTED}（基线）`, perNodeMove, { setup: selRects })
+await bench(`逐节点 setNodeFrame ×${SELECTED}（基线）`, perNodeFrame, { setup: selRects })
+await bench(`moveNodes(${SELECTED})（批量）`, batchMove, { setup: selRects })
+await bench(`setNodeFrames(${SELECTED})（批量）`, batchFrame, { setup: selRects })
+
+// 批量动作必须继承逐条调用的三条语义：早退、NaN/非正尺寸校验、未知 id 不写。
+{
+  reset()
+  const ids = st().selection
+  const rects = selRects()
+  const same = ids.map((id) => ({ id, x: rects.get(id).x, y: rects.get(id).y }))
+  assert.equal(countNotifications(() => st().moveNodes(same)), 0, '坐标没变的批量拖动不许通知')
+  const bad = ids.map((id) => ({ id, frame: { x: NaN, y: 0, w: 10, h: 10 } }))
+  assert.equal(countNotifications(() => st().setNodeFrames(bad)), 0, 'NaN 矩形必须被挡掉')
+  const tiny = ids.map((id) => ({ id, frame: { x: 0, y: 0, w: 0, h: 10 } }))
+  assert.equal(countNotifications(() => st().setNodeFrames(tiny)), 0, '非正尺寸必须被挡掉')
+  assert.equal(countNotifications(() => st().moveNodes([{ id: 'nope', x: 1, y: 2 }])), 0, '未知 id 不许写')
+  // 混在合法批次里的坏条目只丢自己，其余照常落地。
+  const mixed = [{ id: ids[0], x: 40, y: 40 }, { id: ids[1], x: NaN, y: 0 }]
+  assert.equal(countNotifications(() => st().moveNodes(mixed)), 1, '合法条目仍要落地（一次通知）')
+  assert.equal(nodeRect(st().board.nodes[0]).x, 40, '第一条应落到 (40,40)')
+}
+
+// —— ③ nudge 连按：10 次按键只合并成一条历史 ——
 reset()
 await sleep(650) // 模块级合并窗口（600ms）跨用例共享：先让它过期，本用例才有确定的起点
 {
@@ -214,7 +258,10 @@ for (const r of rows) {
 }
 console.log('')
 
-// 基线断言：改造前逐节点写 = 每个选中节点一条通知（这正是要消掉的 O(N×M)）。
-assert.ok(rows[0].notif === SELECTED, `逐节点 moveNode 的通知数应等于选中节点数 ${SELECTED}`)
-assert.ok(rows[1].notif === SELECTED, `逐节点 setNodeFrame 的通知数应等于选中节点数 ${SELECTED}`)
-console.log('✓ 基线口径成立（逐节点写 = 每个节点一次通知）\n')
+// 基线口径：逐节点写 = 每个选中节点一条通知（这正是要消掉的 O(N×M)）。
+assert.equal(rows[0].notif, SELECTED, `逐节点 moveNode 的通知数应等于选中节点数 ${SELECTED}`)
+assert.equal(rows[1].notif, SELECTED, `逐节点 setNodeFrame 的通知数应等于选中节点数 ${SELECTED}`)
+// 批量口径：整段手势只通知一次 —— 与选中节点数无关（500 个选中也一样）。
+assert.equal(rows[2].notif, 1, 'moveNodes 一次手势只该通知一次')
+assert.equal(rows[3].notif, 1, 'setNodeFrames 一次手势只该通知一次')
+console.log(`✓ 逐节点写 = ${SELECTED} 次通知；批量写 = 1 次通知（全量 nodes.map ${SELECTED} 次 → 1 次）\n`)

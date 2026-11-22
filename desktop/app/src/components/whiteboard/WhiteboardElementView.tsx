@@ -2,7 +2,7 @@
 //
 // 编辑态用 textarea 而不是 contentEditable：受控输入不会在父级重渲（选中变化、Agent
 // 应用 ops）时把光标顶到行首 —— 就地编辑最容易翻车的地方就是这里。
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import type { WhiteboardElement } from '../../lib/whiteboard'
 
 export type EditField = 'title' | 'body' | 'text' | 'label'
@@ -83,7 +83,13 @@ function InlineEditor({
   )
 }
 
-export default function WhiteboardElementView({
+/**
+ * `memo`：Board 拖一个元素时，其余元素不该跟着重渲。
+ *
+ * 白板页仍按 `onElementPointerDown(el)` 每帧新建闭包（那里没做 dispatcher 缓存），
+ * 所以白板侧的 memo 只是"不多做一件事"；Board 侧由稳定 dispatcher 真正吃到收益。
+ */
+function WhiteboardElementView({
   el,
   selected,
   pending,
@@ -218,3 +224,5 @@ export default function WhiteboardElementView({
     </div>
   )
 }
+
+export default memo(WhiteboardElementView)

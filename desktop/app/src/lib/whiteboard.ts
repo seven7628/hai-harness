@@ -126,6 +126,8 @@ export function whiteboardStorageKey(workspace?: string | null): string {
 // —— 布局常量（seed 与「新建元素」共用一套，改这里不会让两处漂移）——
 
 export const WB_HEAD_H = 88
+/** 板头最小宽度：标题再短也要留出「板名 + 工具」的位置。 */
+export const WB_HEAD_MIN_W = 560
 export const WB_CARD_W = 196
 export const WB_CARD_H = 104
 export const WB_CARD_GAP = 40
@@ -231,7 +233,7 @@ export function normalizeElement(el: WhiteboardElement): WhiteboardElement {
 /** 板头（标题 + 副标题）占据的世界矩形：fit 与空场景的兜底都靠它。 */
 export function boardHeadBounds(scene: WhiteboardScene): WhiteboardRect {
   const right = scene.elements.reduce((m, e) => Math.max(m, e.x + e.w), 0)
-  return { x: 0, y: 0, w: Math.max(560, right), h: WB_HEAD_H }
+  return { x: 0, y: 0, w: Math.max(WB_HEAD_MIN_W, right), h: WB_HEAD_H }
 }
 
 export function sceneBounds(scene: WhiteboardScene): WhiteboardRect {

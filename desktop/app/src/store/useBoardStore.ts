@@ -109,6 +109,19 @@ export interface BoardAskDraft {
   version?: number
 }
 
+/** 批量拖动的单条载荷（世界坐标，单位与世界层一致）。 */
+export interface BoardMoveUpdate {
+  id: string
+  x: number
+  y: number
+}
+
+/** 批量缩放的单条载荷（世界坐标下的整块矩形）。 */
+export interface BoardFrameUpdate {
+  id: string
+  frame: BoardFrame
+}
+
 export interface BoardState {
   open: boolean
   /** 打开来源：undefined = 还没有任何 Board（整页不渲染）。 */
@@ -202,10 +215,20 @@ export interface BoardState {
   /** 拖动热路径：不记历史、不落盘（pointerup 时由 endGesture 合并成一条）。 */
   moveNode: (id: string, x: number, y: number) => void
   /**
+   * 拖动热路径的**批量版**（P2-11）：一次 `set()` + 一次 `nodes.map`，通知数恒为 1。
+   *
+   * 逐节点调 `moveNode` 时每次都要扫一遍整块板找那个节点 —— N 个选中节点就是 N 次
+   * 全量扫描 + N 次重渲（500 节点拖 50 个 = 25000 次节点访问、50 帧的重渲量）。
+   * 语义与 moveNode 逐条相同（同样的早退：坐标没变就不写）。
+   */
+  moveNodes: (updates: readonly BoardMoveUpdate[]) => void
+  /**
    * 缩放热路径：与 moveNode 同一条纪律（不记历史、不落盘），只是整块 rect 一起改。
    * 尺寸合法性由调用方保证（手柄按节点类型夹最小值），这里只挡 NaN / 非正尺寸。
    */
   setNodeFrame: (id: string, frame: BoardFrame) => void
+  /** setNodeFrame 的批量版：校验/早退与逐条调用完全一致，但只写一次 store。 */
+  setNodeFrames: (updates: readonly BoardFrameUpdate[]) => void
   /** 方向键微移：同一次连按（600ms 内）合并成一条历史，松手不再额外落一条。 */
   nudge: (dx: number, dy: number) => void
   beginGesture: () => void
@@ -1164,6 +1187,59 @@ export const useBoardStore = create<BoardState>((set, get) => {
         next = { ...node, x, y, w, h }
       }
       set({ board: { ...s.board, nodes: s.board.nodes.map((n) => (n.id === id ? next : n)) } })
+    },
+
+    moveNodes: (updates) => {
+      if (!updates.length) return
+      const s = get()
+      // 一条 Map 查表 + 一次 nodes.map：顺序与 moveNode 逐条调用完全一致（都按 nodes 顺序）。
+      const want = new Map<string, { x: number; y: number }>()
+      for (const u of updates) want.set(u.id, u)
+      let changed = false
+      const nodes = s.board.nodes.map((n): BoardNode => {
+        const u = want.get(n.id)
+        if (!u) return n
+        if (isArtifactNode(n)) {
+          if (n.frame.x === u.x && n.frame.y === u.y) return n
+          changed = true
+          return { ...n, frame: { ...n.frame, x: u.x, y: u.y } }
+        }
+        if (n.x === u.x && n.y === u.y) return n
+        changed = true
+        return { ...n, x: u.x, y: u.y }
+      })
+      // 一条都没动：不写 store（与 moveNode 的早退同义，0 次通知）。
+      if (!changed) return
+      set({ board: { ...s.board, nodes } })
+    },
+
+    setNodeFrames: (updates) => {
+      if (!updates.length) return
+      const s = get()
+      // 校验先做：坏矩形直接丢掉，别让它进 nodes.map（逐条 setNodeFrame 也是这个顺序）。
+      const want = new Map<string, BoardFrame>()
+      for (const u of updates) {
+        const { x, y, w, h } = u.frame
+        if (![x, y, w, h].every((v) => Number.isFinite(v)) || w <= 0 || h <= 0) continue
+        want.set(u.id, { x, y, w, h })
+      }
+      if (!want.size) return
+      let changed = false
+      const nodes = s.board.nodes.map((n): BoardNode => {
+        const f = want.get(n.id)
+        if (!f) return n
+        if (isArtifactNode(n)) {
+          const cur = n.frame
+          if (cur.x === f.x && cur.y === f.y && cur.w === f.w && cur.h === f.h) return n
+          changed = true
+          return { ...n, frame: f }
+        }
+        if (n.x === f.x && n.y === f.y && n.w === f.w && n.h === f.h) return n
+        changed = true
+        return { ...n, x: f.x, y: f.y, w: f.w, h: f.h }
+      })
+      if (!changed) return
+      set({ board: { ...s.board, nodes } })
     },
 
     nudge: (dx, dy) => {

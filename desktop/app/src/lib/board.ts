@@ -24,7 +24,7 @@
 //   `boardToWire` / `boardFromWire` 是唯一的线上适配层：store 写盘前过 `boardToWire`，
 //   读回后过 `boardFromWire`。不要让组件自己拼 frame —— 那等于把两套形状散到全项目。
 
-import type { WhiteboardElement, WhiteboardScene, WhiteboardTone } from './whiteboard'
+import { WB_HEAD_MIN_W, type WhiteboardElement, type WhiteboardScene, type WhiteboardTone } from './whiteboard'
 
 export type BoardFrame = { x: number; y: number; w: number; h: number }
 
@@ -172,6 +172,21 @@ export function boardToWhiteboard(board: BoardDoc): WhiteboardScene {
     // 箭头补回 type='arrow'：旧渲染器与旧 store 都以它为判别键。
     arrows: board.edges.map((e) => ({ ...e, type: 'arrow' as const })),
   }
+}
+
+/**
+ * 板头宽度（世界坐标）：只统计**非 Artifact** 元素。
+ *
+ * 与 boardToWhiteboard 的 elements 同一口径（ArtifactNode 不进旧场景，也就不撑宽板头）。
+ * 画布每帧都要这个数：以前为了它把整块板转换一遍，500 节点 × 60fps 纯属白烧。
+ */
+export function boardHeadWidth(nodes: readonly BoardNode[]): number {
+  let right = 0
+  for (const n of nodes) {
+    if (isArtifactNode(n)) continue
+    right = Math.max(right, n.x + n.w)
+  }
+  return Math.max(WB_HEAD_MIN_W, right)
 }
 
 /**
