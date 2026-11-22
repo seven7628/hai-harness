@@ -1490,3 +1490,42 @@ interface AskContext {
 5. **产品名**：确认 UI 继续用 **Design / Whiteboard / Board** 三个词（不把 Board 叫“白板类型”）。
 
 > 这五项确认后，Phase 1 可以按本文派单；实现子智能体只改本文列出的文件/函数，Review 按 §12 不变量验收。
+---
+
+## 11. Phase 5：整体 UX / UI / Motion 收口（功能之后）
+
+> 功能链路跑通后必须做一轮“产品级”验收，而不是只验 API。
+
+### 11.1 交互骨架
+
+- [ ] 首次进入 Workbench 有明确空态：空白板 + “从 Artifacts 添加 / 新建卡片”两个入口。
+- [ ] 选中 ArtifactNode 后的上下文动作清晰：`打开 / 设计 / 固定版本 / Ask Agent`，不可用项说明原因。
+- [ ] Board 拖动、连线、便签、评论的手感一致：同一套 pointer capture / 合并历史 / Esc 取消。
+- [ ] FocusView 进入/返回不丢 Board 视口、选区、历史；返回按钮位置固定。
+- [ ] Ask Agent 的选区 chip、忙碌态、失败态、应用成功 toast 一致；不出现“按钮消失/卡死”。
+
+### 11.2 视觉
+
+- [ ] 全部使用 ink/paper 令牌；暗/亮主题截图验收。
+- [ ] ArtifactNode 与 BoardElement 的层级/边框/阴影有明确区分，不能看起来像同一种卡片。
+- [ ] Snapshot 占位、加载骨架、版本已回收、不可编辑原因，四种状态都有稳定视觉。
+- [ ] 底部工具条不遮挡内容；小地图/缩放/Ask 输入条不互相重叠。
+
+### 11.3 Motion
+
+- [ ] 画布 pan/zoom 跟手；缩放锚点不漂移；拖拽不触发 React 每帧重渲。
+- [ ] 选中框/手柄/悬浮工具条只做 90–140ms 的 opacity/transform 过渡，不做布局动画。
+- [ ] FocusView 进入/返回用 120–180ms 的淡入/位移；`prefers-reduced-motion` 下直接切换。
+- [ ] 保存/发布/Ask 忙碌态用低干扰脉冲，不阻塞画布操作。
+
+### 11.4 可访问性
+
+- [ ] 工具条按钮有 `aria-label`/`aria-pressed`；键盘可达。
+- [ ] 空格/回车不抢按钮激活；Esc 逐层退出（编辑 → 选中 → Ask → FocusView → Workbench）。
+- [ ] 画布有 `role="application"`/说明；卡片/节点有可读标签。
+
+### 11.5 Review 方式
+
+- 功能完成后派一个**只读 UX Review** 子智能体，按 §11.1–11.4 出 P0/P1/P2；
+- 主会话只合并/派修，不在功能未通时提前雕花；
+- 最终用 Electron 原生截图（暗/亮、空态/选中/FocusView/Ask）做验收证据。
