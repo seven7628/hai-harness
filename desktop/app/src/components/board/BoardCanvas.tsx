@@ -15,17 +15,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLang, useT } from '../../i18n'
 import { useAppStore } from '../../store/useAppStore'
-import { syncBoardSize, useBoardStore } from '../../store/useBoardStore'
 import {
-  boardToWhiteboard,
+  syncBoardSize,
+  useBoardStore,
+  type BoardFrameUpdate,
+  type BoardMoveUpdate,
+} from '../../store/useBoardStore'
+import {
+  boardHeadWidth,
   isArtifactNode,
   type BoardElement,
   type BoardFrame,
   type BoardNode,
+  type BoardViewport,
 } from '../../lib/board'
 import type { BoardOp } from '../../lib/boardOps'
 import { BOARD_ARTIFACT_MIME, boardDropPoint, parseBoardDrag } from '../../lib/boardDrag'
-import { arrowEndpoints, boardHeadBounds, rectEdgePoint, screenToWorld } from '../../lib/whiteboard'
+import { arrowEndpoints, rectEdgePoint, screenToWorld, zoomViewportAt } from '../../lib/whiteboard'
 import WhiteboardElementView, { type EditField } from '../whiteboard/WhiteboardElementView'
 import ArtifactNodeView from './ArtifactNodeView'
 import BoardEdges, { EdgeLabelEditor } from './BoardEdges'
@@ -287,6 +293,34 @@ function resizedRects(
   return rects
 }
 
+/**
+ * 按 key 缓存「每个节点一个」的回调（P2-11）。
+ *
+ * `onPointerDown={onNodePointerDown(node.id)}` 每帧都是新闭包：节点组件加了 `memo` 也
+ * 一样被打穿，拖一个节点会让其余 499 个跟着重渲 —— 比 store 通知本身还贵。
+ *
+ * 缓存里的壳子只做一件事：转发给**最新一次 render** 的 `build(key)`。所以命中缓存
+ * 不会拿到旧 state（闭包读的是 store / ref，不是 render 期快照）。
+ */
+function useKeyedCallback<K, A extends unknown[], R>(
+  build: (key: K) => (...args: A) => R,
+): (key: K) => (...args: A) => R {
+  const cache = useRef(new Map<K, (...args: A) => R>())
+  const buildRef = useRef(build)
+  buildRef.current = build
+  return useCallback((key: K) => {
+    // 键是节点 id（只增不减）：一块板开很久、Agent 反复加删节点时会攒壳子。
+    // 超过上限就整体丢弃 —— 代价只是那一帧多渲一次，不会影响正确性。
+    if (cache.current.size > 4096) cache.current.clear()
+    let fn = cache.current.get(key)
+    if (!fn) {
+      fn = (...args: A): R => buildRef.current(key)(...args)
+      cache.current.set(key, fn)
+    }
+    return fn
+  }, [])
+}
+
 export default function BoardCanvas() {
   const t = useT()
   const lang = useLang()
@@ -308,6 +342,14 @@ export default function BoardCanvas() {
   const pendingRef = useRef<{ dx: number; dy: number } | null>(null)
   const pendingResizeRef = useRef<Map<string, Rect> | null>(null)
   const spaceRef = useRef(false)
+  /**
+   * 视口写入的 rAF 合并（P2-11）：wheel / 中键平移每个事件都直接 setViewport 会让整块
+   * 画布（含网格背景）按事件频率重渲 —— trackpad 一秒能发几百个事件，而屏幕只有 60 帧。
+   * 这里把「下一帧要写的视口」攒在 ref 里，一帧只写一次；手势结束（pointerup）与卸载时
+   * 显式收尾，所以最终落点不依赖"最后一次事件刚好被渲染"。
+   */
+  const vpRef = useRef<BoardViewport | null>(null)
+  const vpRafRef = useRef(0)
 
   const [panning, setPanning] = useState(false)
   const [space, setSpace] = useState(false)
@@ -392,12 +434,41 @@ export default function BoardCanvas() {
     st.applyOps(ops)
   }
 
-  const openEdgeLabel = (id: string): void => {
+  // BoardEdges 是 memo 的：这个回调必须稳定，否则每帧都重算整层连线路径。
+  const openEdgeLabel = useCallback((id: string): void => {
     const edge = useBoardStore.getState().board.edges.find((e) => e.id === id)
     if (!edge) return
     selectEdge(id) // 先选中：提交后接着按 Delete 就是删这条
     setEdgeEdit({ id, value: edge.label ?? '' })
-  }
+  }, [selectEdge])
+
+  /**
+   * 把攒下的视口同步写进 store（手势结束 / 卸载前收尾，也供 rAF 回调）。
+   * 幂等：没有待写值时什么都不做，所以可以无脑在 pointerup 里调。
+   */
+  const flushViewport = useCallback((): void => {
+    if (vpRafRef.current) {
+      cancelAnimationFrame(vpRafRef.current)
+      vpRafRef.current = 0
+    }
+    const vp = vpRef.current
+    vpRef.current = null
+    if (vp) useBoardStore.getState().setViewport(vp)
+  }, [])
+
+  /** 排一帧：同一帧内多次调用只保留最后一个视口（后到的事件更接近用户的最终位置）。 */
+  const queueViewport = useCallback((vp: BoardViewport): void => {
+    vpRef.current = vp
+    if (!vpRafRef.current) vpRafRef.current = requestAnimationFrame(flushViewport)
+  }, [flushViewport])
+
+  // 卸载时**丢弃**待写视口而不是 flush：画布已经没了，写进去的只会是上一块板的视口
+  // （换板时 store 刚被重置，这一下会把新板推回旧位置）。
+  useEffect(() => () => {
+    if (vpRafRef.current) cancelAnimationFrame(vpRafRef.current)
+    vpRafRef.current = 0
+    vpRef.current = null
+  }, [])
 
   // —— 尺寸：fit 与「以中心缩放」都依赖它 ——
   useEffect(() => {
@@ -419,19 +490,21 @@ export default function BoardCanvas() {
     if (!el) return
     const onWheel = (e: WheelEvent): void => {
       e.preventDefault()
-      const st = useBoardStore.getState()
       const r = el.getBoundingClientRect()
       const anchor = { x: e.clientX - r.left, y: e.clientY - r.top }
+      // 基准取「还没写进 store 的那一帧」：连发事件若各自从同一个旧 k 算，整段捏合会被
+      // 缩成一次（滚 10 格只放大一格）。pending 优先，没有才读 store。
+      const base = vpRef.current ?? useBoardStore.getState().viewport
       if (e.ctrlKey || e.metaKey) {
         const factor = Math.exp(-e.deltaY * 0.0022)
-        st.zoomAtScreen(anchor, st.viewport.k * factor)
+        queueViewport(zoomViewportAt(base, anchor, base.k * factor))
       } else {
-        st.setViewport({ x: st.viewport.x - e.deltaX, y: st.viewport.y - e.deltaY, k: st.viewport.k })
+        queueViewport({ x: base.x - e.deltaX, y: base.y - e.deltaY, k: base.k })
       }
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => el.removeEventListener('wheel', onWheel)
-  }, [])
+  }, [queueViewport])
 
   // —— 键盘：空格临时抓手 / 方向键微移 / Cmd+A 全选 / Esc / Delete / Cmd+Z ——
   useEffect(() => {
@@ -560,30 +633,41 @@ export default function BoardCanvas() {
     if (edgeSelRef.current && selection.length) selectEdge(null)
   }, [selection, selectEdge])
 
-  /** 一帧一次的世界层写入：拖动与缩放共用（谁在手势里就写谁）。 */
+  /**
+   * 一帧一次的世界层写入：拖动与缩放共用（谁在手势里就写谁）。
+   *
+   * rAF 已经把帧合并掉了，但**每个节点**还是各自一次 set —— 一次拖 50 个节点就是 50 次
+   * 通知 + 50 次全量 nodes.map。批量动作（moveNodes / setNodeFrames）把它们收成一次，
+   * 语义不变：吸附与最小尺寸在上游算好，undo 仍由 endGesture 合并成一条。
+   */
   const flushGesture = useCallback((): void => {
     rafRef.current = 0
     const st = useBoardStore.getState()
     const rects = pendingResizeRef.current
     pendingResizeRef.current = null
     if (rects) {
-      // 每个节点一次 set：数量是「选中的节点数」，不是帧数（rAF 已把帧合并掉了）。
-      for (const [id, r] of rects) st.setNodeFrame(id, r)
+      const updates: BoardFrameUpdate[] = []
+      for (const [id, frame] of rects) updates.push({ id, frame })
+      st.setNodeFrames(updates)
       return
     }
     const d = dragRef.current
     const p = pendingRef.current
     pendingRef.current = null
     if (!d || !p) return
+    const updates: BoardMoveUpdate[] = []
     for (const id of d.ids) {
       const o = d.origins.get(id)
       if (!o) continue
-      st.moveNode(id, o.x + p.dx, o.y + p.dy)
+      updates.push({ id, x: o.x + p.dx, y: o.y + p.dy })
     }
+    st.moveNodes(updates)
   }, [])
 
   const startPan = (e: React.PointerEvent<HTMLDivElement>): void => {
     e.preventDefault()
+    // 先把攒着的那一帧落下来：平移的基准必须是用户眼前的位置，否则按下瞬间会跳一下。
+    flushViewport()
     const st = useBoardStore.getState()
     rootRef.current?.setPointerCapture(e.pointerId)
     panRef.current = { pointerId: e.pointerId, sx: e.clientX, sy: e.clientY, vx: st.viewport.x, vy: st.viewport.y }
@@ -615,7 +699,7 @@ export default function BoardCanvas() {
     rootRef.current?.setPointerCapture(e.pointerId)
   }
 
-  const onNodePointerDown = (id: string) => (e: React.PointerEvent<HTMLDivElement>): void => {
+  const onNodePointerDown = useKeyedCallback((id: string) => (e: React.PointerEvent<HTMLDivElement>): void => {
     e.stopPropagation()
     // 空格 / 中键在**节点上**也要能平移：节点 stopPropagation 了，根节点收不到。
     if (spaceRef.current || e.button === 1) {
@@ -655,7 +739,35 @@ export default function BoardCanvas() {
       // 多选里按下其中一个：先保持整组（要能一起拖），没拖动就在 pointerup 收拢成单选。
       collapse: !additive && already && ids.length > 1,
     }
-  }
+  })
+
+  // 节点上的其余回调同样按 id 缓存（见 useKeyedCallback）：节点组件是 memo 的，
+  // 每次 render 新建闭包等于把 memo 关掉。
+  const onNodeOpen = useKeyedCallback((id: string) => (): void => {
+    useBoardStore.getState().focusNode(id)
+  })
+
+  const onNodeEditStart = useKeyedCallback((id: string) => (field: EditField): void => {
+    setEditing({ id, field })
+  })
+
+  const onNodeEditCommit = useKeyedCallback(
+    (id: string) => (field: EditField, value: string): void => {
+      // Phase 3 的最小就地编辑：只走 BoardStore.applyOps（统一写入口），
+      // 不直接改 board 对象；提交后由 store 记历史 + 防抖保存。
+      const patch = field === 'title' ? { title: value }
+        : field === 'body' ? { body: value }
+          : field === 'text' ? { text: value }
+            : { label: value }
+      useBoardStore.getState().applyOps([{ op: 'update_element', id, patch }])
+      setEditing(null)
+    },
+  )
+
+  /** 取消是全员同一个动作（不读节点）：一个引用就够了。 */
+  const onNodeEditCancel = useCallback((): void => {
+    setEditing(null)
+  }, [])
 
   /**
    * 手柄按下：捕获指针 + 记下起始矩形。
@@ -741,8 +853,12 @@ export default function BoardCanvas() {
     }
     const pan = panRef.current
     if (pan && pan.pointerId === e.pointerId) {
-      const st = useBoardStore.getState()
-      st.setViewport({ x: pan.vx + (e.clientX - pan.sx), y: pan.vy + (e.clientY - pan.sy), k: st.viewport.k })
+      // 基准是按下那一刻的视口 + 累计位移：与帧率无关，合并多少帧都不会少走一段。
+      queueViewport({
+        x: pan.vx + (e.clientX - pan.sx),
+        y: pan.vy + (e.clientY - pan.sy),
+        k: useBoardStore.getState().viewport.k,
+      })
       return
     }
 
@@ -822,6 +938,9 @@ export default function BoardCanvas() {
 
     const pan = panRef.current
     if (pan && pan.pointerId === e.pointerId) {
+      // 手势结束前把最后一帧落下去：pointerup 之后不该再有一帧视口在飞（E2E 与用户
+      // 读到的位置必须是最终位置，而不是「差一帧」的位置）。
+      flushViewport()
       panRef.current = null
       setPanning(false)
     }
@@ -895,7 +1014,9 @@ export default function BoardCanvas() {
   }, [viewport])
 
   // 板头（标题/副标题）的宽度仍要按世界坐标量：它跟着世界层一起平移缩放。
-  const scene = useMemo(() => boardToWhiteboard(board), [board])
+  // 只统计非 Artifact 元素（与 boardToWhiteboard 的 elements 同一口径）；以前为了这一个
+  // 数字每帧把整块板转换一遍，500 节点时那是每帧 500 次对象展开 + 一次数组分配。
+  const headW = useMemo(() => boardHeadWidth(board.nodes), [board.nodes])
 
   // 选区包围盒：单选就是一个节点的矩形，多选是它们的并集（手柄只画一套）。
   const selBox = useMemo(() => {
@@ -908,6 +1029,9 @@ export default function BoardCanvas() {
     }
     return unionRect(rects)
   }, [board, selection])
+
+  // 选中集合：500 节点 × 50 选中，逐节点 `selection.includes` 是每帧 25000 次字符串比较。
+  const selectedIds = useMemo(() => new Set(selection), [selection])
 
   /** 所有节点的世界矩形：连线端点、落点命中、端口位置共用这一份读法。 */
   const nodeRects = useMemo(() => {
@@ -942,7 +1066,6 @@ export default function BoardCanvas() {
   }, [edgeEdit, board.edges, nodeRects])
 
   const cursorCls = panning ? 'is-panning' : space ? 'is-hand' : marquee ? 'is-selecting' : ''
-  const head = boardHeadBounds(scene)
   const worldStyle = {
     transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.k})`,
     ['--wb-k' as string]: viewport.k,
@@ -1019,7 +1142,7 @@ export default function BoardCanvas() {
       onDrop={onCanvasDrop}
     >
       <div className="wb-world board-world" style={worldStyle}>
-        <div className="wb-head" style={{ width: head.w }}>
+        <div className="wb-head" style={{ width: headW }}>
           <h1 className="wb-head-title">{board.title}</h1>
           {board.subtitle ? <div className="wb-head-sub">{board.subtitle}</div> : null}
         </div>
@@ -1043,29 +1166,20 @@ export default function BoardCanvas() {
           <ArtifactNodeView
             key={node.id}
             node={node}
-            selected={selection.includes(node.id)}
+            selected={selectedIds.has(node.id)}
             onPointerDown={onNodePointerDown(node.id)}
-            onOpen={() => useBoardStore.getState().focusNode(node.id)}
+            onOpen={onNodeOpen(node.id)}
           />
         ) : (
           <WhiteboardElementView
             key={node.id}
             el={node as BoardElement}
-            selected={selection.includes(node.id)}
+            selected={selectedIds.has(node.id)}
             editingField={editing?.id === node.id ? editing.field : null}
             onPointerDown={onNodePointerDown(node.id)}
-            onEditStart={(field) => setEditing({ id: node.id, field })}
-            onEditCommit={(field, value) => {
-              // Phase 3 的最小就地编辑：只走 BoardStore.applyOps（统一写入口），
-              // 不直接改 board 对象；提交后由 store 记历史 + 防抖保存。
-              const patch = field === 'title' ? { title: value }
-                : field === 'body' ? { body: value }
-                  : field === 'text' ? { text: value }
-                    : { label: value }
-              useBoardStore.getState().applyOps([{ op: 'update_element', id: node.id, patch }])
-              setEditing(null)
-            }}
-            onEditCancel={() => setEditing(null)}
+            onEditStart={onNodeEditStart(node.id)}
+            onEditCommit={onNodeEditCommit(node.id)}
+            onEditCancel={onNodeEditCancel}
           />
         )))}
 

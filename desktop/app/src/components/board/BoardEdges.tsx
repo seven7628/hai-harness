@@ -10,7 +10,7 @@
 //
 // 端点不存坐标：每次用 arrowEndpoints 从节点矩形**边缘**现算，所以拖动/缩放节点时线
 // 自己跟着走，与白板同一套纪律（见 lib/whiteboard.ts 的 arrowEndpoints）。
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { arrowEndpoints } from '../../lib/whiteboard'
 import type { BoardEdge } from '../../lib/board'
 
@@ -42,7 +42,13 @@ interface Props {
   onDelete: (id: string) => void
 }
 
-export default function BoardEdges({
+/**
+ * `memo`：连线层只在「边 / 端点矩形 / 选中 / 编辑中 / 语言」变了才重算。
+ *
+ * 拖动一个节点时 rects 必然变（线要跟着走），但平移、缩放、改选区、改标题都不碰它 ——
+ * 那些帧里整层 <g> 不重算路径。
+ */
+function BoardEdges({
   edges,
   rects,
   selectedId,
@@ -126,6 +132,8 @@ export default function BoardEdges({
     </svg>
   )
 }
+
+export default memo(BoardEdges)
 
 /**
  * 边标签的就地输入框：Enter/失焦提交、Esc 取消。

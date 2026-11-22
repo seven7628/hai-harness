@@ -10,7 +10,7 @@
 //   · 快照过期 → 给「刷新」（只重取封面/元数据，不改 board.json、不发布）。
 // 三个角标都来自 store 的 artifactNodeHealth（不在这里发请求）：渲染可能每帧发生，
 // 判定必须发生在"板加载 / 版本列表变化 / 发布 / 用户点刷新"这几个时刻。
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { useT } from '../../i18n'
 import { useBoardStore } from '../../store/useBoardStore'
 import { useAppStore } from '../../store/useAppStore'
@@ -33,7 +33,13 @@ interface Props {
   onOpen: () => void
 }
 
-export default function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
+/**
+ * `memo`：拖一个节点时画布每帧重渲，其余 499 张卡片不该跟着重算。
+ *
+ * 生效的前提是父级给的 props 稳定（node / selected 是值，onPointerDown / onOpen 由
+ * BoardCanvas 的按 id dispatcher 缓存）—— 每帧新建闭包会让 memo 直接失效。
+ */
+function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
   const t = useT()
   const { artifactId, version, entry } = node.artifact
   // follow latest（version=0）时，卡片上显示/取图的都是**解析后的**版本：
@@ -326,3 +332,5 @@ export default function ArtifactNodeView({ node, selected, onPointerDown, onOpen
     </div>
   )
 }
+
+export default memo(ArtifactNodeView)
