@@ -415,6 +415,216 @@ func TestApplyBoardOpsRemoveNodeRejects(t *testing.T) {
 	}
 }
 
+// ———————————————————————————— reorder_node ————————————————————————————
+
+// bdOpsBase3 三节点起点：nodes = [n1,n2,n3]。
+//
+// 重排要在三节点的板子上测：两节点的板子上"挪到开头"与"挪到末尾"是同一件事，
+// 顺序写错了也看不出来。
+func bdOpsBase3() string {
+	return `{"schema":1,"title":"画布","viewport":{"x":0,"y":0,"k":1},"nodes":[` +
+		bdCardNode("n1") + `,` + bdCardNode("n2") + `,` + bdCardNode("n3") + `],` +
+		`"edges":[{"id":"e1","from":"n1","to":"n2","label":"依赖"}]}`
+}
+
+// bdNodeIDs 文档里的节点顺序 = 层级顺序（末尾画在最上）。
+func bdNodeIDs(doc BoardDoc) []string {
+	ids := make([]string, 0, len(doc.Nodes))
+	for _, n := range doc.Nodes {
+		ids = append(ids, n.ID)
+	}
+	return ids
+}
+
+// bdWantIDs 断言节点顺序（失败时直接打印实际顺序，省一次重跑）。
+func bdWantIDs(t *testing.T, doc BoardDoc, want ...string) {
+	t.Helper()
+	if got := bdNodeIDs(doc); !reflect.DeepEqual(got, want) {
+		t.Fatalf("节点顺序 = %v，want %v", got, want)
+	}
+}
+
+// front → nodes 末尾（画在最上）；back → 开头（画在最下）。层级 = 数组顺序。
+func TestApplyBoardOpsReorderNodeFrontBack(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   BoardOp
+		want []string
+	}{
+		{"首个挪到最上", BoardOp{Op: "reorder_node", NodeID: "n1", To: "front"}, []string{"n2", "n3", "n1"}},
+		{"末尾挪到最下", BoardOp{Op: "reorder_node", NodeID: "n3", To: "back"}, []string{"n3", "n1", "n2"}},
+		{"中间挪到最上", BoardOp{Op: "reorder_node", NodeID: "n2", To: "front"}, []string{"n1", "n3", "n2"}},
+		{"中间挪到最下", BoardOp{Op: "reorder_node", NodeID: "n2", To: "back"}, []string{"n2", "n1", "n3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, skipped := bdApplyOK(t, bdOpsBase3(), tc.op)
+			if len(skipped) != 0 {
+				t.Fatalf("合法 op 不该被跳过: %v", skipped)
+			}
+			bdWantIDs(t, doc, tc.want...)
+		})
+	}
+}
+
+// 重排只动顺序：节点内容（frame/文案/tone/artifact 引用）、连线、标题、视口一个字段
+// 都不能变 —— 否则"调个层级"会变成一次内容改动，进历史后没法只撤层级。
+func TestApplyBoardOpsReorderNodeKeepsContent(t *testing.T) {
+	var before BoardDoc
+	if err := json.Unmarshal([]byte(bdOpsBase3()), &before); err != nil {
+		t.Fatal(err)
+	}
+	doc, _ := bdApplyOK(t, bdOpsBase3(), BoardOp{Op: "reorder_node", NodeID: "n1", To: "front"})
+	if got, want := bdNodeByID(doc, "n1"), bdNodeByID(before, "n1"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("节点内容被改了:\nbefore=%+v\nafter =%+v", want, got)
+	}
+	if !reflect.DeepEqual(doc.Edges, before.Edges) {
+		t.Fatalf("连线被改了: %+v", doc.Edges)
+	}
+	if doc.Title != before.Title || !reflect.DeepEqual(doc.Viewport, before.Viewport) {
+		t.Fatalf("标题/视口被改了: %+v", doc)
+	}
+}
+
+// 已经在端点 = noop（skipped，不算 applied）：不产出文档，原因说得出是哪一端。
+func TestApplyBoardOpsReorderNodeEndpointNoop(t *testing.T) {
+	one := `{"schema":1,"nodes":[` + bdCardNode("n1") + `]}`
+	for _, tc := range []struct {
+		name string
+		raw  string
+		op   BoardOp
+		want string
+	}{
+		{"front 已在最上", bdOpsBase3(), BoardOp{Op: "reorder_node", NodeID: "n3", To: "front"}, "已经在最上层"},
+		{"back 已在最下", bdOpsBase3(), BoardOp{Op: "reorder_node", NodeID: "n1", To: "back"}, "已经在最下层"},
+		// 单节点板子：既是开头也是末尾，两个方向都没得挪（下标 0 == len-1）。
+		{"单节点 front", one, BoardOp{Op: "reorder_node", NodeID: "n1", To: "front"}, "已经在最上层"},
+		{"单节点 back", one, BoardOp{Op: "reorder_node", NodeID: "n1", To: "back"}, "已经在最下层"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			why := bdApplySkipped(t, tc.raw, tc.op)
+			if !strings.Contains(why, tc.want) {
+				t.Fatalf("跳过原因应提到 %q: %q", tc.want, why)
+			}
+		})
+	}
+}
+
+// 端点判定看的是**当前**顺序（同一批里先 front 再 back 是两条都生效）。
+func TestApplyBoardOpsReorderNodeSequential(t *testing.T) {
+	doc, _ := bdApplyOK(t, bdOpsBase3(),
+		BoardOp{Op: "reorder_node", NodeID: "n1", To: "front"},
+		BoardOp{Op: "reorder_node", NodeID: "n1", To: "back"},
+	)
+	bdWantIDs(t, doc, "n1", "n2", "n3")
+}
+
+func TestApplyBoardOpsReorderNodeRejects(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   BoardOp
+		want string
+	}{
+		{"缺 node_id", BoardOp{Op: "reorder_node", To: "front"}, "缺少 node_id"},
+		{"缺 to", BoardOp{Op: "reorder_node", NodeID: "n1"}, "缺少 to"},
+		{"to 不认识", BoardOp{Op: "reorder_node", NodeID: "n1", To: "top"}, "不认识"},
+		// 大小写也拒：前端 applyBoardOps 认的是字面量 'front'|'back'，服务端放宽就成了
+		// "服务端 applied、UI 没动"这种只在特定输入下复现的差异。
+		{"to 大小写不匹配", BoardOp{Op: "reorder_node", NodeID: "n1", To: "Front"}, "不认识"},
+		{"节点不存在", BoardOp{Op: "reorder_node", NodeID: "zz", To: "front"}, "不存在"},
+		{"node_id 与 nodeId 冲突", BoardOp{Op: "reorder_node", NodeID: "n1", NodeIDCamel: "n2", To: "front"}, "不一致"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			why := bdApplySkipped(t, bdOpsBase3(), tc.op)
+			if !strings.Contains(why, tc.want) {
+				t.Fatalf("跳过原因应提到 %q: %q", tc.want, why)
+			}
+		})
+	}
+}
+
+// 前端发的是 nodeId（TS 对象直接序列化），别名必须能定位节点，否则 UI 的重排静默无效。
+func TestApplyBoardOpsReorderNodeCamelCase(t *testing.T) {
+	doc, _ := bdApplyOK(t, bdOpsBase3(), BoardOp{Op: "reorder_node", NodeIDCamel: "n1", To: "front"})
+	bdWantIDs(t, doc, "n2", "n3", "n1")
+}
+
+// 与其他 op 混在一批：按顺序应用，坏的那条只带走自己（带序号），出口仍然合法。
+func TestApplyBoardOpsReorderNodeMixedBatch(t *testing.T) {
+	out, applied, skipped, err := ApplyBoardOps([]byte(bdOpsBase3()), []BoardOp{
+		{Op: "move_node", NodeID: "n3", Frame: &BoardFramePatch{X: bdPtr(40), Y: bdPtr(50)}},
+		{Op: "reorder_node", NodeID: "n1", To: "front"},
+		{Op: "reorder_node", NodeID: "zz", To: "back"},
+		{Op: "set_board_title", Title: "排好了"},
+	})
+	if err != nil {
+		t.Fatalf("不该报 error: %v", err)
+	}
+	if applied != 3 {
+		t.Fatalf("applied = %d，want 3", applied)
+	}
+	if len(skipped) != 1 || !strings.HasPrefix(skipped[0], "ops[2] reorder_node:") {
+		t.Fatalf("skipped = %v", skipped)
+	}
+	if err := ValidateBoardDoc(out); err != nil {
+		t.Fatalf("输出必须合法: %v", err)
+	}
+	var doc BoardDoc
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatal(err)
+	}
+	bdWantIDs(t, doc, "n2", "n3", "n1")
+	if n := bdNodeByID(doc, "n3"); n == nil || n.Frame.X != 40 || n.Frame.Y != 50 {
+		t.Fatalf("同批的 move_node 没生效: %+v", n)
+	}
+	if doc.Title != "排好了" {
+		t.Fatalf("同批的 set_board_title 没生效: %q", doc.Title)
+	}
+	if bdEdgeByID(doc, "e1") == nil {
+		t.Fatal("重排不该动连线")
+	}
+}
+
+// 未知/空/元素级拒绝文案里的支持列表必须包含 reorder_node：模型靠这句话决定下一步，
+// 漏了它就会以为重排不受支持，转而用 move_node 去猜。
+func TestApplyBoardOpsHintListsReorderNode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		op   BoardOp
+	}{
+		{"未知 op", BoardOp{Op: "teleport_node"}},
+		{"空 op", BoardOp{}},
+		{"元素级 op", BoardOp{Op: "update_element", ID: "el-1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			why := bdApplySkipped(t, bdOpsBase3(), tc.op)
+			if !strings.Contains(why, "reorder_node") {
+				t.Fatalf("拒绝文案的支持列表应包含 reorder_node: %q", why)
+			}
+		})
+	}
+}
+
+// reorder_node 复用 to 字段（不新增字段）：DecodeBoardOps 必须原样解出来，并且解出来
+// 的 op 能直接喂给 ApplyBoardOps（bridge / board_apply 走的就是这两步）。
+func TestDecodeBoardOpsReorderNode(t *testing.T) {
+	ops, err := DecodeBoardOps(json.RawMessage(`[{"op":"reorder_node","nodeId":"n1","to":"front"}]`))
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+	if len(ops) != 1 || ops[0].To != "front" || ops[0].NodeIDCamel != "n1" {
+		t.Fatalf("to/nodeId 没解出来: %+v", ops)
+	}
+	out, applied, skipped, err := ApplyBoardOps([]byte(bdOpsBase3()), ops)
+	if err != nil || applied != 1 || len(skipped) != 0 {
+		t.Fatalf("解码后的 op 应用失败: err=%v applied=%d skipped=%v", err, applied, skipped)
+	}
+	var doc BoardDoc
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatal(err)
+	}
+	bdWantIDs(t, doc, "n2", "n3", "n1")
+}
+
 // ————————————————————————————— connect —————————————————————————————
 
 // edge id 缺省时服务端分配，且是确定性的（e1 已被占 → e2）。

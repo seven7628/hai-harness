@@ -46,7 +46,10 @@ var ErrBoardOpInvalid = errors.New("board ops invalid")
 //   - node 是 add_node 的完整节点（kind 必填，id/frame 可省，由 node_id/frame 补）；
 //   - node_id / edge_id 是定位键（snake_case 是 bridge 命令与 Agent 工具的协议）；
 //   - frame 是**部分** frame（BoardFramePatch）：move_node 只改给了的字段；
-//   - from/to/label 只给 connect 用；title 只给 set_board_title 用；
+//   - from/label 只给 connect 用；to 给 connect（对端 id）与 reorder_node（"front"|
+//     "back"）共用 —— 前端契约 §5.2 就是这么定的，为 reorder_node 另加一个字段等于
+//     两套协议，两边迟早各写一份解析；
+//   - title 只给 set_board_title 用；
 //   - element/id/patch 只为"明确拒绝元素级 op"而存在（见 boardApplyElementOp）。
 //
 // 为什么同时收 nodeId/edgeId：前端 TS 契约（§5.2）是 camelCase，Phase 3 的
@@ -192,6 +195,8 @@ func boardApplyOp(doc *BoardDoc, op BoardOp) string {
 		return boardMoveNode(doc, op)
 	case "remove_node":
 		return boardRemoveNode(doc, op)
+	case "reorder_node":
+		return boardReorderNode(doc, op)
 	case "connect":
 		return boardConnect(doc, op)
 	case "disconnect":
@@ -201,9 +206,9 @@ func boardApplyOp(doc *BoardDoc, op BoardOp) string {
 	case "add_element", "update_element", "remove_element":
 		return boardApplyElementOp(strings.TrimSpace(op.Op))
 	case "":
-		return "op 为空（支持 add_node/move_node/remove_node/connect/disconnect/set_board_title）"
+		return "op 为空（支持 add_node/move_node/remove_node/reorder_node/connect/disconnect/set_board_title）"
 	default:
-		return fmt.Sprintf("未知 op %q（支持 add_node/move_node/remove_node/connect/disconnect/set_board_title）",
+		return fmt.Sprintf("未知 op %q（支持 add_node/move_node/remove_node/reorder_node/connect/disconnect/set_board_title）",
 			strings.TrimSpace(op.Op))
 	}
 }
@@ -215,7 +220,7 @@ func boardApplyOp(doc *BoardDoc, op BoardOp) string {
 // artifact_design_apply。给一句能照做的话，比一句"未知 op"少一轮试错。
 func boardApplyElementOp(name string) string {
 	return name + " 未实现：Board 只支持布局/连线/标题（add_node/move_node/remove_node/" +
-		"connect/disconnect/set_board_title）；改卡片里的 HTML 元素（文案/样式）用 artifact_design_apply"
+		"reorder_node/connect/disconnect/set_board_title）；改卡片里的 HTML 元素（文案/样式）用 artifact_design_apply"
 }
 
 // boardAddNode 新增一个节点。
@@ -339,6 +344,55 @@ func boardRemoveNode(doc *BoardDoc, op BoardOp) string {
 		edges = append(edges, e)
 	}
 	doc.Edges = edges
+	return ""
+}
+
+// boardReorderNode 把节点挪到 nodes 末尾（front，画在最上）或开头（back，画在最下）。
+//
+// 层级 = 数组顺序（前端按顺序画，后面的盖住前面的），所以这是一条**顺序** op：只动
+// 位置，不碰 frame/artifact/文案。`to` 复用 connect 的字段（前端契约 §5.2），不给
+// reorder 另加一个字段。
+//
+// 已经在端点时返回原因（= skipped）而不是"成功但没变"：一条什么都没改的 applied 会
+// 让调用方写出一版字节相同的新版本 —— 历史里多一条假版本，undo 也多一步。
+func boardReorderNode(doc *BoardDoc, op BoardOp) string {
+	id, why := boardOpNodeID(op)
+	if why != "" {
+		return why
+	}
+	if id == "" {
+		return "缺少 node_id（reorder_node 必须给要重排的节点 id）"
+	}
+	// 只去空白、不折叠大小写：前端 applyBoardOps 认的也是字面量 'front'|'back'，
+	// 两边宽严不一，就会出现"服务端 applied、UI 上没动"这种只在某些输入下复现的差异。
+	to := strings.TrimSpace(op.To)
+	if to == "" {
+		return `缺少 to（reorder_node 需要 to="front" 或 "back"）`
+	}
+	if to != "front" && to != "back" {
+		return fmt.Sprintf("to = %q 不认识（只支持 front（画在最上）/back（画在最下））", to)
+	}
+	idx := boardNodeIndex(doc, id)
+	if idx < 0 {
+		return fmt.Sprintf("节点 %q 不存在", id)
+	}
+	if to == "front" && idx == len(doc.Nodes)-1 {
+		return fmt.Sprintf("节点 %q 已经在最上层（nodes 末尾，无需重排）", id)
+	}
+	if to == "back" && idx == 0 {
+		return fmt.Sprintf("节点 %q 已经在最下层（nodes 开头，无需重排）", id)
+	}
+	n := doc.Nodes[idx]
+	// 新切片而不是原地搬：rest 的容量足够，append 不会写回 doc.Nodes 的底层数组 ——
+	// 搬移过程中 idx 两侧的节点一个都不能被覆盖。
+	rest := make([]BoardNode, 0, len(doc.Nodes))
+	rest = append(rest, doc.Nodes[:idx]...)
+	rest = append(rest, doc.Nodes[idx+1:]...)
+	if to == "front" {
+		doc.Nodes = append(rest, n)
+	} else {
+		doc.Nodes = append([]BoardNode{n}, rest...)
+	}
 	return ""
 }
 
