@@ -1601,6 +1601,8 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | 白板/画布辨识 | 两页顶栏加 `data-doc-kind` 胶囊（白板/画布）；白板顶栏加可见「新建画布」；Board「从产物添加」改带文字；修 `boardFromWire` 对 bridge 默认空板（无 title）的误判，新建空白画布显式写 title | `ab79668`（merge `b88f88d`） |
 | Design Mode Ask / 工具条 | 工具条图标统一 16×16、按钮内居中；抓手改四向平移图标；Ask 星号对称；Ask 改为页面内悬浮 composer（工具条上方、chip、无选区可用），发送走隐藏 BoardAsk 提交，不再把宿主输入条拉到页面顶部 | `90424c4` + `7dee4fe`（merge `f6dbb5d`） |
 | 产物删除/改名 workspace | 渲染层 → 主进程 → bridge 全链补上**当前** workspace（缺省不再静默发空串/回落全局）；主进程校验非空 + 绝对路径；顺手修 `delete_files` → `deleteFiles`，勾「同时删除源码」开始真的删 | `ccd17de` |
+| 产物列表压住右栏预览 | 进全屏页（产物/技能/定时/设置）时统一 hide 右侧原生视图，并拦异步 show 竞态；`showNativeView` 收口 WebTab/PDF/插件宿主；退出后按原标签恢复，视图不销毁 | `f2135b5` + `1fe672a`（merge `1fe672a`） |
+| macOS ChangeWatch fd 爆炸 | darwin 默认不建递归 fsnotify（kqueue 为每目录内每个文件开 fd），收尾走全树快照；Linux 保留 watcher + `MaxEntries` 文件预算；`.go-code` 进忽略表；修「运行后新建 `.go-code` 被重新挂载」与「被拦时 WebTab 无视图可 attach」两个边界 | `2ee6a41` + `1fe672a` |
 
 > P2-12/13 + LiveView 的单测、tsc、eslint、构建全绿（a11y 33 / gesture 48 / live-view 19 / board-store 43）。
 
@@ -1671,6 +1673,26 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | 回归 | `e2e:artifacts-page` 35 项全绿：只读态三个导出项均可点，点 HTML 真的走到「已导出」toast；重命名/删除仍 disabled（真正需要写锁的动作不变） |
 | 构建 | `vite build` + `build:electron` + bridge 重建通过 |
 
+### 12.2.6 产物列表 / 右栏原生预览遮挡验收（2026-11-23 03:4x）
+
+| 门槛 | 结果 |
+|---|---|
+| 根因 | 产物页只隐藏 DOM（`.in-artifacts .main{display:none}`）；右侧预览是原生 `WebContentsView`，CSS 无效。`RightPanel` 可见性闸门只看「展开 + nativeHost」，`inArtifacts` 不在判据里；`WebTab`/`pdf`/插件宿主还会各自异步 `embedShow`，进页后 resolve 能把视图重新顶上来 |
+| 修复 | `uiOverlay` 统一 `uiModalOpenOf`（加入 `inArtifacts`）与 `nativeViewSuppressed`；`nativeViewGate` 拦 show，并在 show 在飞时 resolve 后补 hide；WebTab/PDF/插件宿主走同一入口；RightPanel 全局闸门也加 `uiModalOpen` |
+| 边界 | WebTab 建连需要视图给 debugger proxy/attach：被拦时 `ensureCreated` 走 `embedShow() → embedHide()` 创建隐藏视图，避免「没视图可 attach」被误报建连失败 |
+| 原生 E2E | `e2e:artifacts-overlay:native` 21 项全绿：基线可见 → 进列表页 `shown=false` 且真实下发 `setVisible(false)` → 6s 内无异步 show 顶回 → 退出/立刻再进仍隐藏 → 退出后恢复同一视图、同一标签、同一矩形 |
+| 单测/浏览器档 | `test:native-view-gate` 7、`test:webtab` 23、`test:overlay-hit` 6、`test:preview-registry` 13、`test:preview-renderers` 9；`e2e:artifacts-page` 35 全绿；`tsc` 双配置 0 |
+
+### 12.2.7 macOS ChangeWatch fd 预算 / Ask 报错验收（2026-11-23 03:4x）
+
+| 门槛 | 结果 |
+|---|---|
+| 现象 | Artifact Design Ask / 评论 / 子智能体运行时，session checkpoint 报 `too many open files`，被包装成 `session record corrupt` |
+| 根因 | ChangeWatch 递归 watch 最多 4096 目录；macOS kqueue 的 fsnotify 会为被 watch 目录内**每个文件**开 fd。主工作区含 `.go-code/worktrees`，并行 run 各建一份，进程 fd 达约 2.8 万，Session 再 open 记录失败 |
+| 修复 | darwin 默认禁用递归 watcher，直接 `Degraded` + 收尾全树快照（watcher 本就只是增量优化，不是正确性来源）；Linux 保留 watcher，新增 `WatchOpts.MaxEntries`（Add 前 `os.ReadDir` 统计直接子项，超预算即降级）；`.go-code` 进快照/监听共用忽略表；新建 `.go-code` 仍以 `cw.root` 判跳过；`WatchOpts.Disabled` 显式关闭 |
+| 验证 | `go test ./agents/...` 全绿；`go test ./desktop/bridge -run 'Agent|Ask|Session|Artifact'` 41.9s 全绿；`go build ./...` 通过；新增 darwin 策略 / Disabled / `.go-code` / 预算 / 后来新建 `.go-code` 用例 |
+| 残余 | darwin 每次 run 收尾做全树快照（忽略表控成本）；FSEvents 原生 helper 是后续正确方向（本轮不引 cgo）；当前用户进程已泄漏的 fd 必须完全退出重开才释放 |
+
 ### 12.3 后续（不在本次交付）
 
 | 任务 | 说明 |
@@ -1710,6 +1732,8 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-22 Design Mode Ask / 工具条：`e2e:artifact-design-toolbar:native` + `e2e:artifact-design-host:native` 全绿；Ask 改成页面内 toolbar 上方 composer，顶部 BoardAsk 不再出现；merge `f6dbb5d`。
 - 2026-11-22 产物删除/改名 workspace：`tsc`（renderer + electron）、`test:artifact-tab` 84、`test:store`、`e2e:artifacts-page` 34、`e2e:artifact-delete:native` 全绿；主树已重建 renderer/electron/bridge；merge `ccd17de`。
 - 2026-11-22 只读态导出残留：`e2e:artifacts-page` 35 项全绿（只读态三个导出项可点且真的「已导出」；重命名/删除仍 disabled）；`tsc` / `vite build` / `build:electron` / bridge 重建通过。
+- 2026-11-23 产物列表被右栏预览遮挡：`e2e:artifacts-overlay:native` 21 项全绿（进页隐藏、6s 无异步顶回、退出恢复同一视图）；`test:native-view-gate` 7 / `test:webtab` 23 / overlay-hit 6 / preview 22；`e2e:artifacts-page` 35；tsc 双配置 0；merge `1fe672a`。
+- 2026-11-23 macOS ChangeWatch fd 爆炸（Ask/评论共用链路）：`go test ./agents/...`、`go test ./desktop/bridge -run 'Agent|Ask|Session|Artifact'` 41.9s、`go build ./...` 全绿；darwin 禁用递归 watcher，收尾全树快照；Linux MaxEntries + `.go-code` 跳过；merge `1fe672a`。
 - 2026-11-22 toolbar：`tsc`、`test:css`、`test-board` 123 / `test-whiteboard` 119 / `test-whiteboard-store` 8 / `test-artifact-design` 145、Design Toolbar / Design / Board / Whiteboard / Board-Ask / Design-Host 原生 E2E 全通过；Board/Whiteboard/Design 三条高度与居中一致，Ask 与图标键同皮肤。
 - 2026-11-22 白板默认空白：`test:whiteboard` 126 / `test:whiteboard-store` 12、`tsc` 全通过；`insertExampleTemplate` 可撤销、不直接发布。
 - 2026-11-22 合并后主树重建（vite + electron + bridge）并复跑：Whiteboard / Board / Design Toolbar 三条 Electron 原生 E2E 全通过。
