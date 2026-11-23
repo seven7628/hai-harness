@@ -1712,7 +1712,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | P0-A | Board schema 2：artifact viewport/label、variant/groups、schema 1↔2、bridge get/save | 已合并 | task-69bfsett | **已合并** | `1c2920c` |
 | P0-B | 整页快照服务：CDP full-page、WebP/1x/≤8MB、缓存/LRU、batch、IPC/preload | `.go-code/worktrees/p0-snapshot` / `p0-snapshot` | task-enhw4bxa | **已合并** | `9f8f9e5`（子 `b4791d2`） |
 | P0-C | 前端接入：schema 2 读取/写入、node viewport、初始 frame 比例、整页快照、contain、缓存键 | 已合并 | task-k5z74heh | **C1 已合并** | `151d35d` |
-| P0-C2 | 设备预设/视口 UI、Fit/Responsive、`⌥` reflow、`schemaUpgraded` 转发 | `.go-code/worktrees/p0-device` / `p0-device` | task-mpyggk8u | 进行中 | 待回传 |
+| P0-C2 | 设备预设/视口 UI、Fit/Responsive、`⌥` reflow、`schemaUpgraded` 转发 | 已合并 | task-mpyggk8u | **已合并** | `70c8ec1` / `2c07972` |
 | P0-D | 原生 E2E + 验收：整页尺寸、桌面/手机并排、缩放 50/100/200、无自动撑满 | 已合并 | task-gxxddyuu | **已合并** | `3d2d479` / `4dc8f28` |
 
 **P0-B 验收（2026-11-23 06:21）**
@@ -1737,6 +1737,16 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - schema 1 可读、schema 2 可读；保存统一写 2；`board_get` 返回原样字节 + `schemaUpgraded`；schema 1 文档带 schema 2 字段被拒；`BOARD_SCHEMA_NEWER` 独立错误码。
 - 已与 P0-C1 同批合并（见合并纪律 5），未单独进 main。
 - 明确延后：groups 的 workspace 归属校验（纯函数没有 workspace 上下文）；工具层 `board_apply` 的 schema-newer 码仍映射为 `INVALID_ARG`；矩阵组重复坐标冲突留 P2。
+
+**P0-C2 验收（2026-11-23 07:30，已合并）**
+
+- 设备预设精确落在计划表：iPhone 16 / SE、Pixel 8、iPad mini / Pro 11、Laptop、Desktop；自定义 160–4096 × 120–8192，最近 5 个仅内存。
+- 新节点可在 BoardPicker 选设备；选中节点可用「设备」菜单切换（多选一次一个 undo）；`⌥` 拖拽在 pointer-up 改 `viewport.w` 并重截，普通拖拽只改 frame。
+- `responsive`/`fit` = contain，只有显式 `fill` = cover；`object-position: top center`。
+- `schemaUpgraded` 已从 bridge 经 Electron main/preload/transport 透传；只做信息，不在打开时自动保存。
+- 主树合并后：`test:board` 346、`test:board-store` 49、`test:board-ops` 25/113、`test:board-ask` 13/58；tsc 两套、vite、build:electron 通过；P0-D 72/72 重跑通过；既有 Board 原生 E2E 全绿。
+- 顶栏关闭按钮在 P0-D 重跑中 x≈1418、`hitSelf:true`（长副标题的真人检查仍归 P0-E）。
+- 已知边界：`⌥` 只在松手时应用，无拖动中实时预览；键盘缩放不改 viewport；窄节点头部视觉未做原生检查；Agent `update_node` 暂不能改设备。
 
 **P0-D 验收（2026-11-23 07:14，已合并）**
 
@@ -1763,6 +1773,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-23 06:56：P0-C2 派单（`p0-device` / task-mpyggk8u）；主树已重建并删除已合并 worktree。
 - 2026-11-23 06:58：P0-D 原生 E2E 派单（`p0-e2e` / task-gxxddyuu）；用 schema 2 双节点 seed 验证整页尺寸与缩放，不依赖 P0-C2 UI。
 - 2026-11-23 07:14：P0-D 72/72 通过并合并（`3d2d479`）；整页、底部像素、contain、50/100/200% 缩放、schema 2 重开均已锁定。
+- 2026-11-23 07:30：P0-C2 设备预设/视口 UI 合并（`70c8ec1`）；346 项 board 测试 + P0-D 72/72 + 既有 Board E2E 重跑全绿；顶栏关闭按钮回到窗口内。
 
 ### 12.3 后续（不在本次交付）
 
