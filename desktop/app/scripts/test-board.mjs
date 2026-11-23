@@ -232,6 +232,19 @@ function wireCases() {
     'version=0 过 boardToWire 必须原样保留（不能被 omitempty 吞掉）')
   assert(bd.boardFromWire({ schema: 1, title: '坏', nodes: [{ id: 'a', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'a', version: -1, entry: 'x' } }], edges: [] }) === null,
     'artifact.version < 0 → boardFromWire 返回 null')
+
+  // 空白画布：bridge 的默认空板就是 `{"schema":1,"nodes":[]}`（title/edges 可缺省）。
+  // 渲染侧若要求 title 必须是字符串，新建出来的画布会显示「board.json 不是合法的画板文档」
+  // —— 打不开的板比"没有新建入口"更糟，所以这条契约两边必须一致。
+  const bare = bd.boardFromWire({ schema: 1, nodes: [] })
+  assert(!!bare && bare.title === '' && bare.nodes.length === 0,
+    'bridge 默认空板（无 title/edges）能读成空 BoardDoc')
+  assert(bd.boardFromWire({ schema: 1, title: 123, nodes: [] }) === null,
+    'title 存在但不是字符串 → 仍然是坏文档（缺省才放行）')
+  const blankWire = bd.buildBlankCanvasDoc('未命名画布')
+  const blankBack = bd.boardFromWire(blankWire)
+  assert(!!blankBack && blankBack.title === '未命名画布' && blankBack.nodes.length === 0 && blankBack.edges.length === 0,
+    '新建画布的空白文档能闭环（title 保留、0 节点 0 连线）')
 }
 
 // —— P0-4：pin / follow latest 的解析（UI 与 store 共用的唯一判据）——

@@ -17,6 +17,7 @@ import { t as i18nT } from '../i18n'
 import { getTransport } from '../transport'
 import { useAppStore } from '../store/useAppStore'
 import { useBoardStore } from '../store/useBoardStore'
+import { buildBlankCanvasDoc } from './board'
 import type { BoardEdge, BoardWireDoc, BoardWireNode } from './board'
 import type { ArtifactListItem } from '../transport/types'
 
@@ -158,12 +159,12 @@ export async function createCanvas(opts: CreateCanvasOptions = {}): Promise<Crea
   await saveCurrentBoardIfDirty()
   const board = opts.node
     ? buildCanvasDoc({ ...opts.node, title })
-    : undefined
+    : buildBlankCanvasDoc(title)
   try {
     const r = await getTransport().artifactBoardCreate({
       workspace: ws,
       title,
-      ...(board ? { board: board as unknown as Record<string, unknown> } : {}),
+      board: board as unknown as Record<string, unknown>,
     })
     if (!r.ok || !r.id) {
       const msg = i18nT('bd.canvas.fail').replace('{err}', r.error ?? '')

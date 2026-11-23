@@ -342,9 +342,25 @@ function boardState(win) {
       box: box(el),
     }))
     const artifact = nodes.find((n) => n.artifactId)
+    const addArtifact = q('[data-board-add-artifact]')
+    const kind = q('.board-page [data-doc-kind], [data-board="1"] [data-doc-kind]')
     return {
       page: !!q('[data-board="1"]'),
       title: (q('[data-board-title]')?.textContent || '').trim(),
+      docKind: kind?.getAttribute('data-doc-kind') || '',
+      docKindText: (kind?.textContent || '').trim(),
+      // 「从产物添加」必须是一条**看得见文字**的顶栏入口（只有图标时用户找不到它）。
+      addArtifact: addArtifact
+        ? {
+          text: (addArtifact.innerText || addArtifact.textContent || '').trim(),
+          visible: (() => {
+            const r = addArtifact.getBoundingClientRect()
+            const st = getComputedStyle(addArtifact)
+            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none'
+          })(),
+          disabled: !!addArtifact.disabled,
+        }
+        : null,
       nodes,
       artifact,
       zoom: (q('.board-zoom')?.textContent || '').trim(),
@@ -436,6 +452,15 @@ async function main(win) {
   check('ArtifactNode 显示 seed 的固定版本', first.artifact?.version === seeded.page.version,
     JSON.stringify(first.artifact))
   check('普通卡片与 ArtifactNode 同屏', first.nodes.some((n) => !n.artifactId && /Board 卡片/.test(n.text)))
+  // 类型辨识 + 入口可见性（本次修复）：Board 页自己说清"我是画布"，
+  // 且「从产物添加」是一条带文字的按钮 —— 只有图标时用户根本找不到这个入口。
+  check('顶栏有类型标识且 data-doc-kind=board', first.docKind === 'board',
+    JSON.stringify({ kind: first.docKind, text: first.docKindText }))
+  check('类型标识写的是「画布」', /画布|canvas/i.test(first.docKindText), first.docKindText)
+  check('顶栏「从产物添加」可见且带文字',
+    !!first.addArtifact && first.addArtifact.visible
+      && /从产物添加|Add from artifacts/i.test(first.addArtifact.text),
+    JSON.stringify(first.addArtifact))
   await shot(win, 'board-open')
 
   console.log('\n[1.2/6] 从产物添加节点 → Delete 删除')

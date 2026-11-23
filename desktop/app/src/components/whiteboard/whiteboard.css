@@ -136,6 +136,26 @@
   white-space: nowrap;
 }
 
+/* 类型标识（白板 / 画布）。两者共用同一套顶栏外壳，标题本身不说明"这是哪一页" ——
+ * 用户在白板里找「从产物添加」、在画布里找白板工具，根源都是这一点。所以它必须：
+ *   · 紧挨标题（同一行、同一字号档位里最弱的一级）；
+ *   · 低对比、无 hover / 无 cursor —— 它是标签，不是按钮，别引导用户去点它。
+ * 用 <span> 而不是 button 也是这个意思：它不该进 Tab 序列。 */
+.wb-doc-kind {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 55%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  color: var(--ink-3);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 14px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  user-select: none;
+}
+
 .wb-ico-btn {
   display: grid;
   place-items: center;
@@ -157,6 +177,7 @@
 
 .wb-share-btn {
   display: flex;
+  flex: 0 0 auto;
   align-items: center;
   gap: 6px;
   height: 28px;
@@ -166,16 +187,36 @@
   background: color-mix(in srgb, var(--paper-2) 70%, transparent);
   color: var(--ink-2);
   font-size: 12px;
+  white-space: nowrap;
   cursor: pointer;
 }
 
-.wb-share-btn:hover { color: var(--ink); border-color: var(--ink-line-2); }
+.wb-share-btn:hover:not(:disabled) { color: var(--ink); border-color: var(--ink-line-2); }
+/* 「从产物添加」在 ready 之前是禁用的：形状与 .wb-ico-btn:disabled 同一档淡化，
+ * 但不改底色（它仍有描边，纯 opacity 已经足够"看起来点不动"）。 */
+.wb-share-btn:disabled { opacity: 0.4; cursor: default; }
+
+/* 带文字的动作按钮里的那截文字（图标 + 文字）。单独一层是为了窄窗能只收文字、
+ * 图标与 title/aria 全部保留 —— 见下面的 @media。 */
+.wb-btn-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .wb-vsep {
   width: 1px;
   height: 18px;
   margin: 0 2px;
   background: var(--ink-line);
+}
+
+/* 窄窗：顶栏先让**新增的**文字标签退场，保住标题与全部图标（title/aria 仍在，
+ * 键盘与读屏拿到的仍是同一个按钮）。桌面常规宽度不受影响 —— 「新建画布」
+ * 「从产物添加」默认必须是看得见文字的，这正是本次修复的要点。 */
+@media (max-width: 860px) {
+  .wb-topbar .wb-btn-label { display: none; }
+  .wb-topbar .wb-share-btn:has(.wb-btn-label) { padding: 0 8px; }
 }
 
 /* —— 画布 —— */

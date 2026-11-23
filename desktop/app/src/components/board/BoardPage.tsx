@@ -792,6 +792,9 @@ export default function BoardPage() {
             className="board-title-main"
             onCommit={(v) => useBoardStore.getState().setBoardTitle(v)}
           />
+          {/* 类型标识：白板与画布共用同一套顶栏，用户凭这一枚胶囊分清自己在哪一页
+              （白板不支持产物节点，误当成画布就找不到「从产物添加」）。 */}
+          <span className="wb-doc-kind" data-doc-kind="board">{t('bd.canvas.suffix')}</span>
           <InlineField
             value={board.subtitle ?? ''}
             placeholder={t('bd.subtitle.placeholder')}
@@ -842,14 +845,15 @@ export default function BoardPage() {
           </button>
           <button
             type="button"
-            className="wb-ico-btn"
+            className="wb-share-btn"
             data-board-add-artifact="1"
             title={t('bd.addArtifact')}
             aria-label={t('bd.addArtifact')}
             disabled={!ready}
             onClick={() => setPickerOpen(true)}
           >
-            <GridIcon size={15} />
+            <GridIcon size={14} />
+            <span className="wb-btn-label">{t('bd.addArtifact')}</span>
           </button>
           <button
             type="button"

@@ -5,6 +5,7 @@ import { useT } from '../../i18n'
 import { useAppStore } from '../../store/useAppStore'
 import { useWhiteboardStore } from '../../store/useWhiteboardStore'
 import { copyText } from '../../lib/clipboard'
+import { createCanvas } from '../../lib/boardCreate'
 import { screenToWorld, ZOOM_STEPS } from '../../lib/whiteboard'
 import WhiteboardCanvas from './WhiteboardCanvas'
 import WhiteboardToolbar from './WhiteboardToolbar'
@@ -103,6 +104,11 @@ export default function WhiteboardPage() {
   const [renaming, setRenaming] = useState(false)
   const [draft, setDraft] = useState('')
   const renameRef = useRef<HTMLInputElement>(null)
+  // 只读工作区里新建画布会被 bridge 拒（回包是明确的错误，不是崩溃），所以这里直接禁用。
+  // 状态与产物页共用一份；产物页没打开过时它是默认 false —— 那种情况下按钮可点，
+  // 真的只读时 createCanvas 会 toast 失败，用户不会以为"点了没反应"。
+  const readonly = useAppStore((s) => s.artifacts.readonly)
+  const [newCanvasBusy, setNewCanvasBusy] = useState(false)
 
   useEffect(() => {
     if (renaming) renameRef.current?.select()
@@ -134,6 +140,30 @@ export default function WhiteboardPage() {
     if (id) useWhiteboardStore.getState().beginEdit(id, 'title')
   }
 
+  // 「新建画布」= 空白 Board 产物（不是"把这块白板当节点塞进画布"，那是右键菜单的画布模式）。
+  //
+  // 顺序是这条入口的全部要点：先落盘，再新建。白板 store 只有一份文档状态，createCanvas
+  // 会打开新板并让白板让位（useBoardStore.openArtifact 里 closeWhiteboard），
+  // 不先保存就等于把用户眼前那块白板的未保存编辑静默丢掉 —— 与关闭白板同一条纪律。
+  // 保存失败就停在这里（error/conflict 都在 store 里，状态条已经报过），不新建：
+  // 带着没落盘的文档去开新板，用户连"刚才改的在哪"都答不上来。
+  const newCanvas = async (): Promise<void> => {
+    if (newCanvasBusy || readonly) return
+    setNewCanvasBusy(true)
+    try {
+      const st = useWhiteboardStore.getState()
+      if (st.source && st.dirty) {
+        await st.saveArtifactNow()
+        const after = useWhiteboardStore.getState()
+        // conflict 也会把 error 写上（saveArtifactNow 的冲突分支），所以这里一条就够。
+        if (after.error || after.conflict) return
+      }
+      await createCanvas()
+    } finally {
+      setNewCanvasBusy(false)
+    }
+  }
+
   return (
     <div className="wb-page" data-whiteboard="1">
       <header className="wb-topbar">
@@ -163,6 +193,9 @@ export default function WhiteboardPage() {
               <ChevronDownIcon size={12} />
             </button>
           )}
+          {/* 类型标识：白板与画布共用同一套顶栏，用户凭这一枚胶囊分清自己在哪一页
+              （白板不支持产物节点 —— 误当成画布就会到处找不到「从产物添加」）。 */}
+          <span className="wb-doc-kind" data-doc-kind="whiteboard">{t('wb.open')}</span>
           <span className="wb-only-you">
             <LockIcon size={10} />
             {t('wb.onlyYou')}
@@ -208,6 +241,22 @@ export default function WhiteboardPage() {
             onClick={() => useWhiteboardStore.getState().fitToView()}
           >
             <FitIcon size={15} />
+          </button>
+          <span className="wb-vsep" aria-hidden="true" />
+          {/* 白板没有画布切换器（它不是画布），所以"新建画布"必须是一条看得见的文字入口：
+              只有图标的话，用户根本不知道这里能开一块画布。 */}
+          <button
+            type="button"
+            className="wb-share-btn"
+            data-whiteboard-new-canvas="1"
+            title={t('bd.canvas.new')}
+            aria-label={t('bd.canvas.new')}
+            aria-busy={newCanvasBusy || undefined}
+            disabled={readonly || newCanvasBusy}
+            onClick={() => void newCanvas()}
+          >
+            <GridIcon size={14} />
+            <span className="wb-btn-label">{t('bd.canvas.new')}</span>
           </button>
           <button type="button" className="wb-share-btn" title={t('wb.share')} onClick={() => void share()}>
             <ShareIcon size={14} />
