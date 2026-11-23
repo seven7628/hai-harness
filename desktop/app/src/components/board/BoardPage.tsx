@@ -10,6 +10,7 @@ import { isLiveActive } from '../../lib/liveView'
 import { screenToWorld, ZOOM_STEPS } from '../../lib/whiteboard'
 import {
   countNodesNeedingRefresh,
+  effectiveArtifactViewport,
   isArtifactNode,
   isFollowLatest,
   latestVersionOf,
@@ -353,13 +354,20 @@ function SelectionBar() {
     setVerOpen(false)
   }
 
-  // 并排添加：新节点放在当前节点右侧 32px，中心坐标交给 addArtifactNode（它按 480×320 居中）。
+  // 并排添加：新节点放在当前节点右侧 32px，中心坐标交给 addArtifactNode（它按视口比例居中）。
+  // viewport 必须从源节点带过来：并排对照的意义是"同一宽度、不同版本"，默认桌面预设会让
+  // 一个手机页面渲染成 1440 宽，两张卡根本不可比。
   const addVersion = (version: number): void => {
     if (!single) return
     const f = single.frame
     const st = useBoardStore.getState()
     st.addArtifactNode(
-      { artifactId: single.artifact.artifactId, version, entry: single.artifact.entry },
+      {
+        artifactId: single.artifact.artifactId,
+        version,
+        entry: single.artifact.entry,
+        viewport: effectiveArtifactViewport(single.artifact.viewport, single.frame),
+      },
       { x: f.x + f.w + 32 + f.w / 2, y: f.y + f.h / 2 },
     )
     // 并排节点可能落在视口外：添加后适配一次，保证"两个版本都在眼前"（多版本同屏的目的）。

@@ -23,26 +23,39 @@ import {
   boardToWire,
   coverHealthOf,
   coverKeyFor,
+  DEFAULT_ARTIFACT_VIEWPORT,
+  defaultArtifactFrameSize,
+  effectiveArtifactViewport,
   effectiveVersionFor,
   emptyBoard,
   entryHealthOf,
+  initialFrameSizeFor,
   isArtifactNode,
+  isDefaultArtifactFrame,
   isFollowLatest,
   latestVersionOf,
+  mergeCoverHealth,
   normEntryPath,
+  normalizeArtifactViewport,
   resolvedArtifactVersion,
+  snapshotHealthOf,
+  snapshotKeyFor,
+  snapshotViewportOf,
   versionHealthOf,
   type ArtifactNode,
   type ArtifactNodeHealth,
   type ArtifactNodeMeta,
+  type ArtifactViewport,
   type BoardDoc,
   type BoardElement,
   type BoardFrame,
   type BoardNode,
+  type BoardSnapshot,
   type BoardViewport,
   type NodeEntryHealth,
   type NodeVersionHealth,
 } from '../lib/board'
+import { snapshotSchemeNow } from '../lib/boardSnapshotScheme'
 import { applyBoardOps, type BoardElementOp, type BoardOp, type BoardOpsResult } from '../lib/boardOps'
 import { applyBoardTemplate, isBoardTemplateId, type BoardTemplateId } from '../lib/boardTemplates'
 import {
@@ -174,6 +187,19 @@ export interface BoardState {
   versionId?: string
   /** ArtifactNode 封面：`${artifactId}@${version}` → dataUrl。取不到就留占位。 */
   covers: Record<string, string>
+  /**
+   * 节点整页快照（P0-C1）：`snapshotKeyFor(...)` → BoardSnapshot。
+   *
+   * 与 covers 的分工： covers 是 640×400 的首屏缩略图（产物管理页与快照失败时的兜底），
+   * snapshots 是节点真正的画面（整页、按 viewport.w 渲染）。键里带 effective version
+   * 与视口，所以换版本 / 换设备预设 / 换主题都会自然落到新键，旧图不会串到新节点上。
+   */
+  snapshots: Record<string, BoardSnapshot>
+  /**
+   * 快照失败的原因（键同 snapshots）。失败不重试（与 coverFailed 同一条纪律）：
+   * 页面本身坏掉时，重试只是烧 CPU；用户点刷新会清掉这一项再试一次。
+   */
+  snapshotErrors: Record<string, string>
   /**
    * 节点生命周期健康（P1-6）：版本是否还在 / 入口是否还在这一版 / 封面是不是当前版本。
    *
@@ -310,7 +336,10 @@ export interface BoardState {
    *     默认仍然是固定 latest，不然"加两张卡对照"会得到两张永远同步的卡。
    * 负版本 / 缺字段一律拒绝（返回空串），调用方按"没加上"处理。
    */
-  addArtifactNode: (ref: { artifactId: string; version: number; entry: string }, at: { x: number; y: number }) => string
+  addArtifactNode: (
+    ref: { artifactId: string; version: number; entry: string; viewport?: ArtifactViewport },
+    at: { x: number; y: number },
+  ) => string
   /**
    * 就地改标题 / 副标题（P1-10）。
    *
@@ -367,6 +396,34 @@ export interface BoardState {
   /** 取一个 ArtifactNode 的封面（缓存到 covers；失败保留占位，不重试）。 */
   loadCover: (artifactId: string, version: number) => Promise<void>
 
+  /**
+   * 取一个节点的整页快照（P0-C1）。
+   *
+   * `version` 必须是**解析后的** effective version（> 0）：0 = follow latest 由调用方
+   * 用 `effectiveVersionFor` / `resolvedArtifactVersion` 解析后传进来 —— store 不再解析
+   * 一遍，否则"缓存键里的版本"与"请求里的版本"会各算各的。workspace 取当前板；
+   * 没有板 / 旧 preload 没有 artifactSnapshot 时返回 null（调用方兜底到封面，不重试）。
+   *
+   * 返回 null 不区分"没开始（version<=0 / 没 workspace）"与"失败"；UI 想展示原因读
+   * `snapshotErrors[key]`（键由 `snapshotKeyFor` 算出，和缓存同一把）。
+   */
+  loadSnapshot: (req: {
+    artifactId: string
+    version: number
+    entry: string
+    viewport: ArtifactViewport
+    scheme?: 'light' | 'dark'
+  }) => Promise<BoardSnapshot | null>
+
+  /**
+   * 第一张整页快照回来后，把"仍是自动首帧"的节点调成整页宽高比（P0-C1）。
+   *
+   * 只在 frame 仍等于 `defaultArtifactFrameSize(viewport)` 时生效：用户手缩过之后
+   * 永远不再自动改。不持久化任何内部标记（比较尺寸就是判据），不进撤销栈、不弹视口
+   * —— 自动适配画布会让一块板上两个节点的大小不可比（计划 §5.2 验收）。
+   */
+  applyInitialSnapshotAspect: (nodeId: string, documentHeight: number) => boolean
+
   // —— 生命周期（P1-6）——
   //
   // 不自动删节点：版本被回收/入口失效都只是**状态**，由用户决定切到最新、换一块板还是
@@ -403,6 +460,12 @@ const NUDGE_MERGE_MS = 600
 /** 在途/失败的封面请求：同一个 (id,version) 不重复打 IPC，失败也不无限重试。 */
 const coverInflight = new Set<string>()
 const coverFailed = new Set<string>()
+
+/** 在途的快照请求：同一个缓存键只打一次 IPC（两个节点同图时共享同一个 Promise）。
+ *  记 docSeq：换板后旧请求的 Promise 不能被当成新板的（它拿的是旧板的回包）。 */
+const snapshotInflight = new Map<string, { seq: number; promise: Promise<BoardSnapshot | null> }>()
+/** 失败过的快照键：不自动重试；用户点刷新或换版本（新键）才会再发。 */
+const snapshotFailed = new Set<string>()
 
 // 封面键的唯一实现搬到 board.ts（coverKeyFor）：它必须用 **effective version**，
 // 而 effective 的解析（0 → latest）也在那边。这里只保留一个本地别名，免得调用点
@@ -635,7 +698,12 @@ function syncCoverHealth(): void {
     // 没有健康条目的节点交给下一轮对账，不在这里凭空造一条（checkedAt 会撒谎）。
     if (!prev) continue
     const effective = effectiveVersionFor(node.artifact, items, node.artifact.artifactId, s.artifactNodeMeta[node.id]?.latest)
-    const cover = coverHealthOf(node.artifact.artifactId, effective, s.covers)
+    // P0-C1：卡片显示的是整页快照，封面只是失败兜底。两个来源合成一条结论（fresh 优先），
+    // 否则正常节点会永远停在 unknown，而"发布后旧图"这种真问题没人报。
+    const cover = mergeCoverHealth(
+      coverHealthOf(node.artifact.artifactId, effective, s.covers),
+      snapshotHealthOf(node.artifact.artifactId, effective, s.snapshots),
+    )
     if (cover === prev.cover) continue
     next[node.id] = { ...prev, cover }
     changed = true
@@ -847,6 +915,37 @@ function pruneSelection(board: BoardDoc, ids: string[]): string[] {
 }
 
 /**
+ * 丢掉某个产物所有版本的快照（发布 / 版本推进 / 换入口后旧图不能再挂在新版本上）。
+ *
+ * 只有**成功**的快照会进 snapshots；失败集合也按同一个前缀清 —— 留着只会让
+ * snapshotFailed 随版本数无限增长（键不同本就不会互相拦住，但它是泄漏）。
+ */
+function dropSnapshots(artifactId: string): {
+  snapshots: Record<string, BoardSnapshot>
+  snapshotErrors: Record<string, string>
+} {
+  const prefix = `${String(artifactId ?? '').trim()}|`
+  const snapshots: Record<string, BoardSnapshot> = {}
+  for (const [k, v] of Object.entries(useBoardStore.getState().snapshots)) {
+    if (!k.startsWith(prefix)) snapshots[k] = v
+  }
+  const snapshotErrors: Record<string, string> = {}
+  for (const [k, v] of Object.entries(useBoardStore.getState().snapshotErrors)) {
+    if (!k.startsWith(prefix)) snapshotErrors[k] = v
+  }
+  for (const k of [...snapshotFailed]) {
+    if (k.startsWith(prefix)) snapshotFailed.delete(k)
+  }
+  return { snapshots, snapshotErrors }
+}
+
+/** 关板 / 换板：整张表一起丢（整页图是 MB 级，跨板攒着没有收益）。 */
+function clearSnapshots(): { snapshots: Record<string, BoardSnapshot>; snapshotErrors: Record<string, string> } {
+  snapshotFailed.clear()
+  return { snapshots: {}, snapshotErrors: {} }
+}
+
+/**
  * 排一次 artifact 保存。
  *
  * 只有 `artifact=true`（内容真的变了）才排：视口平移/缩放不发布新版本，否则拖一次
@@ -903,6 +1002,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
     conflict: false,
     note: '',
     covers: {},
+    snapshots: {},
+    snapshotErrors: {},
     artifactNodeHealth: {},
     artifactNodeMeta: {},
     healthBusy: {},
@@ -956,6 +1057,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
         artifactNodeMeta: {},
         healthBusy: {},
         healthAllBusy: false,
+        // 换板 = 旧快照作废（整页图是 MB 级；键里虽有 artifactId，跨板攒着只烧内存）。
+        ...clearSnapshots(),
       })
       useAppStore.getState().setRightMaximized(true)
 
@@ -1207,6 +1310,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
         artifactNodeMeta: {},
         healthBusy: {},
         healthAllBusy: false,
+        // 关板即释放整页图（重新打开会按新键重取；主进程落盘缓存仍然命中，不重截）。
+        ...clearSnapshots(),
       })
     },
 
@@ -1704,12 +1809,32 @@ export const useBoardStore = create<BoardState>((set, get) => {
       const version = Math.floor(Number(ref.version))
       if (!s.ready || !ref.artifactId || !ref.entry) return ''
       if (!Number.isFinite(version) || version < 0) return ''
+      // 视口：调用方给了就必须合法（非法预设静默变桌面 = 用户以为选了手机其实截了
+      // 1440 的图）；没给就用桌面预设。P0 不做设备选择 UI，入口是一句话的事。
+      const viewport = ref.viewport === undefined
+        ? { ...DEFAULT_ARTIFACT_VIEWPORT }
+        : normalizeArtifactViewport(ref.viewport)
+      if (!viewport) return ''
       const id = `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+      // 首帧尺寸按**视口比例**猜（截图回来之前先给一个可读的卡片），不是写死 480×320：
+      // 手机 393×852 与桌面 1440×900 摆在同一块板上，卡片高度必须一开始就能看出差别。
+      const size = defaultArtifactFrameSize(viewport)
       const node: ArtifactNode = {
         id,
         kind: 'artifact',
-        frame: { x: Math.round(at.x - 240), y: Math.round(at.y - 160), w: 480, h: 320 },
-        artifact: { artifactId: ref.artifactId, version, entry: ref.entry, display: 'snapshot' },
+        frame: {
+          x: Math.round(at.x - size.w / 2),
+          y: Math.round(at.y - size.h / 2),
+          w: size.w,
+          h: size.h,
+        },
+        artifact: {
+          artifactId: ref.artifactId,
+          version,
+          entry: ref.entry,
+          display: 'snapshot',
+          viewport,
+        },
       }
       commitBoard({ ...s.board, nodes: [...s.board.nodes, node] }, { selection: [id] })
       // 新节点没有健康条目 = unknown（不显示角标）。立刻对一次账，让"刚加进来就已被
@@ -1863,8 +1988,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
       )
       set({
         board: { ...s.board, nodes },
-        // 新版本的封面还没取：旧图不能继续挂在新版本号上（宁可先显示占位）。
+        // 新版本的封面/快照还没取：旧图不能继续挂在新版本号上（宁可先显示占位）。
         covers: dropCovers(node.artifact.artifactId),
+        ...dropSnapshots(node.artifact.artifactId),
         dirty: s.ready ? true : s.dirty,
       })
       // FocusView 的 srcPath 会从 @v2 切到 @v3；映射不跟着走，返回条就会消失。
@@ -1909,6 +2035,133 @@ export const useBoardStore = create<BoardState>((set, get) => {
       }
     },
 
+    loadSnapshot: async (req) => {
+      const artifactId = String(req.artifactId ?? '').trim()
+      const version = Math.floor(Number(req.version) || 0)
+      const entry = normEntryPath(req.entry)
+      // 0 = follow latest：解析是调用方的事（effectiveVersionFor）。这里不请求，
+      // 否则会把"跟随最新"的截图记到一个永远不存在的 v0 键上（计划 §4.6.3 校验）。
+      if (!artifactId || version <= 0 || !entry) return null
+      const viewport = normalizeArtifactViewport(req.viewport)
+      if (!viewport) return null
+      const scheme = req.scheme === 'dark' ? 'dark' : 'light'
+      const key = snapshotKeyFor({ artifactId, version, entry, viewport, scheme })
+      if (!key) return null
+      const cached = get().snapshots[key]
+      if (cached) return cached
+      // 失败不自动重试（页面本身坏掉时重试只烧 CPU）；用户点刷新会清掉这一项。
+      if (snapshotFailed.has(key)) return null
+      const seq = docSeq
+      const inFlight = snapshotInflight.get(key)
+      if (inFlight && inFlight.seq === seq) return inFlight.promise
+      // 没有 workspace 时请求必然 BAD_REQUEST：不发，留占位。
+      const workspace = get().source?.workspace ?? ''
+      if (!workspace) return null
+      const fail = (code: string, message: string): null => {
+        snapshotFailed.add(key)
+        if (seq === docSeq) {
+          set({ snapshotErrors: { ...get().snapshotErrors, [key]: message || code } })
+        }
+        return null
+      }
+      const task = (async (): Promise<BoardSnapshot | null> => {
+        const transport = getTransport()
+        // 旧主进程的 preload 没有这条通道：不是"截图失败"，而是这一版客户端还没能力。
+        // 两边都兜底到封面，用户至少看得到画面。
+        if (typeof transport.artifactSnapshot !== 'function') return fail('UNSUPPORTED', 'artifactSnapshot unavailable')
+        let r: Awaited<ReturnType<NonNullable<typeof transport.artifactSnapshot>>>
+        try {
+          r = await transport.artifactSnapshot({
+            workspace,
+            artifactId,
+            version,
+            entry,
+            // 整个屏幕只产出整页图：文档里的 capture 仍保留（live 用），请求一律 full。
+            viewport: snapshotViewportOf(viewport),
+            scheme,
+          })
+        } catch (e) {
+          return fail('IPC', errText(e))
+        }
+        if (seq !== docSeq) return null
+        if (!r?.ok) return fail(r?.code ?? 'SNAPSHOT_FAILED', r?.message ?? r?.code ?? '')
+        // 小图直接带 dataUrl；整页图（>1.2MB）只回落盘 path，由 fsReadImage 读成 data URL
+        //（≤8MB、webp）。两条路都给不出图才算失败 —— 不能静默留白。
+        let dataUrl = typeof r.dataUrl === 'string' ? r.dataUrl : ''
+        if (!dataUrl && r.path) {
+          if (typeof transport.fsReadImage !== 'function') return fail('UNSUPPORTED', 'fsReadImage unavailable')
+          try {
+            const img = await transport.fsReadImage({ path: r.path, workspace })
+            if (seq !== docSeq) return null
+            if (img?.ok && img.dataUrl) dataUrl = img.dataUrl
+          } catch (e) {
+            return fail('IPC', errText(e))
+          }
+        }
+        if (!dataUrl) return fail(r.code ?? 'SNAPSHOT_EMPTY', r.message ?? '')
+        const dpr = Number(r.dpr) > 0 ? Number(r.dpr) : viewport.dpr
+        const height = Number(r.height) > 0 ? Number(r.height) : 0
+        const documentHeight = Number(r.documentHeight) > 0
+          ? Number(r.documentHeight)
+          : height > 0 && dpr > 0 ? height / dpr : 0
+        const snap: BoardSnapshot = {
+          key,
+          dataUrl,
+          ...(r.path ? { path: r.path } : {}),
+          width: Number(r.width) > 0 ? Number(r.width) : 0,
+          height,
+          documentHeight,
+          dpr,
+          scaled: !!r.scaled,
+          cached: !!r.cached,
+          scheme,
+          at: Date.now(),
+        }
+        snapshotFailed.delete(key)
+        const errors = { ...get().snapshotErrors }
+        delete errors[key]
+        set({ snapshots: { ...get().snapshots, [key]: snap }, snapshotErrors: errors })
+        // 拿到图之后 cover 才算 fresh（fresh 优先于旧封面）：角标与画面同一次事实。
+        syncCoverHealth()
+        return snap
+      })()
+      snapshotInflight.set(key, { seq, promise: task })
+      try {
+        return await task
+      } finally {
+        // 只有"还是我这一条"才删：换板后同一个键可能已经有一条新请求。
+        if (snapshotInflight.get(key)?.promise === task) snapshotInflight.delete(key)
+      }
+    },
+
+    applyInitialSnapshotAspect: (nodeId, documentHeight) => {
+      const s = get()
+      const node = s.board.nodes.find((n) => n.id === nodeId)
+      if (!node || !isArtifactNode(node)) return false
+      const viewport = effectiveArtifactViewport(node.artifact.viewport, node.frame)
+      // 只碰"还是自动首帧"的节点：用户手缩过（w/h 不再等于默认）就永远不再改。
+      // 判据是纯函数，不持久化任何内部标记 —— 刷新页面后同一条规则仍然成立。
+      if (!isDefaultArtifactFrame(node.frame, viewport)) return false
+      const size = initialFrameSizeFor(viewport, documentHeight)
+      if (!size) return false
+      if (node.frame.w === size.w && node.frame.h === size.h) return false
+      // 保持中心：首帧是按落点居中建的，如果只改高，卡片会向下长而不是围着落点长。
+      const cx = node.frame.x + node.frame.w / 2
+      const cy = node.frame.y + node.frame.h / 2
+      const frame: BoardFrame = {
+        x: Math.round(cx - size.w / 2),
+        y: Math.round(cy - size.h / 2),
+        w: size.w,
+        h: size.h,
+      }
+      const nodes = s.board.nodes.map((n) => (n.id === nodeId && isArtifactNode(n) ? { ...n, frame } : n))
+      // 不进撤销栈：这是"图到了，换个比例"的展示修正，不是用户的一次编辑。
+      // 但必须标脏 + 走正常保存，否则关板后 frame 又回到首帧猜测。
+      set({ board: { ...s.board, nodes }, dirty: s.ready ? true : s.dirty })
+      if (s.open && s.ready) scheduleSave(true)
+      return true
+    },
+
     refreshNodeHealth: async () => {
       // 自动触发共享同一轮：产物列表一次变更会同时惊动很多订阅者，逐个开轮等于把
       // 同一份 manifest 读 N 遍。用户手动刷新走 refreshNode / refreshAllStale（强制新轮）。
@@ -1938,6 +2191,32 @@ export const useBoardStore = create<BoardState>((set, get) => {
           coverFailed.delete(key)
           await get().loadCover(node.artifact.artifactId, effective)
         }
+        // 快照失败也在这里重试：卡片上那条「快照失败」是纯文案（不是按钮），用户唯一
+        // 能点到重试的地方就是节点的刷新 / 顶部的「刷新全部过期」。清掉失败记录再发一次，
+        // 不 await（整页截图可能 20s，健康刷新的 spinner 不该跟着转那么久）。
+        const viewport = effectiveArtifactViewport(node.artifact.viewport, node.frame)
+        const snapKey = snapshotKeyFor({
+          artifactId: node.artifact.artifactId,
+          version: effective,
+          entry: node.artifact.entry,
+          viewport,
+          scheme: snapshotSchemeNow(),
+        })
+        if (snapKey && !failed) {
+          if (st.snapshotErrors[snapKey]) {
+            const errors = { ...get().snapshotErrors }
+            delete errors[snapKey]
+            snapshotFailed.delete(snapKey)
+            set({ snapshotErrors: errors })
+          }
+          void get().loadSnapshot({
+            artifactId: node.artifact.artifactId,
+            version: effective,
+            entry: node.artifact.entry,
+            viewport,
+            scheme: snapshotSchemeNow(),
+          })
+        }
         syncCoverHealth()
         // 失败**保留旧封面**（covers 不动），但必须 toast：静默的"点了没反应"比报错更糟。
         if (failed || (key && !get().covers[key])) {
@@ -1960,15 +2239,46 @@ export const useBoardStore = create<BoardState>((set, get) => {
         const items = useAppStore.getState().artifacts.items
         // 只重取"没有当前版封面"的节点：已经有图的不该因为一次刷新掉进骨架屏。
         const targets: { id: string; version: number }[] = []
+        const snapshotRetries: { artifactId: string; version: number; entry: string; viewport: ArtifactViewport; scheme: 'light' | 'dark' }[] = []
         for (const node of st.board.nodes) {
           if (!isArtifactNode(node)) continue
           const effective = effectiveVersionFor(node.artifact, items, node.artifact.artifactId, st.artifactNodeMeta[node.id]?.latest)
           const key = coverKeyFor(node.artifact.artifactId, effective)
-          if (!key || st.covers[key]) continue
-          coverFailed.delete(key)
-          targets.push({ id: node.artifact.artifactId, version: effective })
+          if (!key || st.covers[key]) {
+            // 封面已经在（或者版本未知）：跳过封面重取，但还要看快照有没有失败。
+          } else {
+            coverFailed.delete(key)
+            targets.push({ id: node.artifact.artifactId, version: effective })
+          }
+          // 快照：只重试**当前键失败**的那些。已经有图的版本不该因为一次刷新整板重截。
+          const viewport = effectiveArtifactViewport(node.artifact.viewport, node.frame)
+          const scheme = snapshotSchemeNow()
+          const snapKey = snapshotKeyFor({
+            artifactId: node.artifact.artifactId,
+            version: effective,
+            entry: node.artifact.entry,
+            viewport,
+            scheme,
+          })
+          if (snapKey && st.snapshotErrors[snapKey]) {
+            snapshotRetries.push({
+              artifactId: node.artifact.artifactId,
+              version: effective,
+              entry: node.artifact.entry,
+              viewport,
+              scheme,
+            })
+          }
         }
         await Promise.all(targets.map((t) => get().loadCover(t.id, t.version)))
+        for (const req of snapshotRetries) {
+          const key = snapshotKeyFor(req)
+          snapshotFailed.delete(key)
+          const errors = { ...get().snapshotErrors }
+          delete errors[key]
+          set({ snapshotErrors: errors })
+          void get().loadSnapshot(req)
+        }
         syncCoverHealth()
         // 批量刷新也要说清"有几项没成"：否则用户会以为全好了。
         const missed = targets.filter((t) => !get().covers[coverKeyFor(t.id, t.version)]).length
@@ -2084,7 +2394,7 @@ setBoardPublishedHandler((artifactId, version) => {
   // 有新版本 = 手上这版可能已经不是最新：旧封面不能继续挂在这个节点上。
   // dropCovers 按 artifactId 丢（同一产物的各版本封面一起失效），这样 follow latest
   // 的节点换 effective 版本时不会拿到上一版的图。
-  useBoardStore.setState({ covers: dropCovers(artifactId) })
+  useBoardStore.setState({ covers: dropCovers(artifactId), ...dropSnapshots(artifactId) })
   syncCoverHealth()
   void useBoardStore.getState().refreshNodeHealth()
   // pinned 节点在这里**不改 version、不标脏、不排保存**（G4 回归）。

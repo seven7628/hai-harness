@@ -13,6 +13,8 @@
 //   · 线上形状（frame + 无 type）由 boardToWire 负责，本文件不碰。
 
 import {
+  parseArtifactRef,
+  parseVariantRef,
   type ArtifactNode,
   type BoardArtifactRef,
   type BoardDoc,
@@ -172,22 +174,20 @@ function readNewNode(raw: unknown): BoardNode | null {
   if (!isRecord(raw) || !nonEmpty(raw.id)) return null
   const kind = raw.kind ?? raw.type
   if (kind === 'artifact') {
-    if (!isFrame(raw.frame) || !isRecord(raw.artifact)) return null
-    const art = raw.artifact
-    if (!nonEmpty(art.artifactId) || !nonEmpty(art.entry)) return null
-    // 0 合法（跟随最新）；负版本是坏数据。
-    if (!finite(art.version) || art.version < 0) return null
-    const display = isDisplay(art.display) ? art.display : undefined
+    if (!isFrame(raw.frame)) return null
+    // 引用的校验只有一份（board.ts 的 parseArtifactRef）：viewport / label 是 schema 2
+    // 的文档字段，Agent 的 add_node 带了就必须原样留下 —— 在这里另写一份闸，哪天
+    // 两边不一致就会出现"命令放行、保存后字段没了"。
+    const artifact = parseArtifactRef(raw.artifact)
+    if (!artifact) return null
+    const variant = raw.variant === undefined ? undefined : parseVariantRef(raw.variant)
+    if (raw.variant !== undefined && !variant) return null
     const node: ArtifactNode = {
       id: raw.id,
       kind: 'artifact',
       frame: { x: raw.frame.x, y: raw.frame.y, w: raw.frame.w, h: raw.frame.h },
-      artifact: {
-        artifactId: art.artifactId,
-        version: Math.floor(art.version),
-        entry: art.entry,
-        ...(display ? { display } : {}),
-      },
+      artifact,
+      ...(variant ? { variant } : {}),
     }
     return node
   }
@@ -198,7 +198,7 @@ function readNewNode(raw: unknown): BoardNode | null {
 /** 元素节点归一化：kind 与 type 都写成同一个值（渲染层读 type，Board 读 kind）。 */
 function readElementNode(raw: Record<string, unknown>, kind: BoardElement['kind']): BoardElement | null {
   if (!nonEmpty(raw.id)) return null
-  const { frame: _frame, artifact: _artifact, type: _type, ...rest } = raw
+  const { frame: _frame, artifact: _artifact, variant: _variant, type: _type, ...rest } = raw
   const { x, y, w, h } = rest
   if (!finite(x) || !finite(y) || !finite(w) || !finite(h) || w <= 0 || h <= 0) return null
   return { ...rest, id: raw.id, kind, type: kind, x, y, w, h } as BoardElement

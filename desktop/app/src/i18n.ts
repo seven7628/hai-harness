@@ -2264,6 +2264,7 @@ const zh: Record<string, string> = {
   'bd.node.openBtn': '打开产物',
   'bd.node.version': 'v{n}',
   'bd.node.coverFail': '封面不可用',
+  'bd.node.snapshotFail': '快照失败',
   // —— 键盘 / 屏幕阅读器（P2-12）——
   'bd.live.selected': '已选中 {n} 个',
   'bd.live.deleted': '已删除 {n} 个',
@@ -5181,6 +5182,7 @@ const en: Record<string, string> = {
   'bd.node.openBtn': 'Open artifact',
   'bd.node.version': 'v{n}',
   'bd.node.coverFail': 'No preview',
+  'bd.node.snapshotFail': 'Snapshot failed',
   // —— keyboard / screen reader (P2-12) ——
   'bd.live.selected': 'Selected {n}',
   'bd.live.deleted': 'Deleted {n}',
