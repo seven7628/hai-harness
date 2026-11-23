@@ -1714,7 +1714,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | P0-C | 前端接入：schema 2 读取/写入、node viewport、初始 frame 比例、整页快照、contain、缓存键 | 已合并 | task-k5z74heh | **C1 已合并** | `151d35d` |
 | P0-C2 | 设备预设/视口 UI、Fit/Responsive、`⌥` reflow、`schemaUpgraded` 转发 | 已合并 | task-mpyggk8u | **已合并** | `70c8ec1` / `2c07972` |
 | P0-D | 原生 E2E + 验收：整页尺寸、桌面/手机并排、缩放 50/100/200、无自动撑满 | 已合并 | task-gxxddyuu | **已合并** | `3d2d479` / `4dc8f28` |
-| P0-E | 设备 UI 原生 E2E：选择预设、切换设备、Alt 拖拽、Fit/Fill、长副标题、重开 | `.go-code/worktrees/p0-ui-e2e` / `p0-ui-e2e` | task-2m63q6rp | 进行中 | 待回传 |
+| P0-E | 设备 UI 原生 E2E：选择预设、切换设备、Alt 拖拽、Fit/Fill、长副标题、重开 | 已合并 | task-2m63q6rp | **已合并** | `4a427b7` / `99a67a8` |
 
 **P0-B 验收（2026-11-23 06:21）**
 
@@ -1738,6 +1738,13 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - schema 1 可读、schema 2 可读；保存统一写 2；`board_get` 返回原样字节 + `schemaUpgraded`；schema 1 文档带 schema 2 字段被拒；`BOARD_SCHEMA_NEWER` 独立错误码。
 - 已与 P0-C1 同批合并（见合并纪律 5），未单独进 main。
 - 明确延后：groups 的 workspace 归属校验（纯函数没有 workspace 上下文）；工具层 `board_apply` 的 schema-newer 码仍映射为 `INVALID_ARG`；矩阵组重复坐标冲突留 P2。
+
+**P0-E 验收（2026-11-23 07:35，已合并）**
+
+- 新增 `e2e:canvas-device-ui:native`，112/112 通过（连跑 5 次无 flake）；P0-D 72/72 回归通过。
+- 覆盖：picker 选 iPhone 16 → 快照 393×2600（frame 322×2130，整页比例）；换 Desktop → 1440×1400；一次撤销回手机；普通拖 frame 322→441 不改 viewport；`⌥` 拖 641 并重截宽档；Fill=cover / Responsive=contain；长副标题 1440/1100 下 close/export/Ask 全部 `hitSelf`；重开后 641×1400 + fit=fill + schema 2 幸存。
+- 观察（不阻塞）：节点自带的「设备」胶囊在世界层缩放，适配画布 k≈0.33 时只有约 4–5 屏幕像素、难直接点；当前设备入口用**选区工具条**（屏幕坐标）已验证可用。若要把节点胶囊也做成可点，需像手柄一样反缩放，留 P0-F/后续。
+- P0 状态轴（17 基态）与变体组最小闭环仍未实现；P0 核心“整页快照 + 设备并排 + 缩放 + 持久化”已闭环。
 
 **P0-C2 验收（2026-11-23 07:20，已合并）**
 
@@ -1776,6 +1783,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-23 07:14：P0-D 72/72 通过并合并（`3d2d479`）；整页、底部像素、contain、50/100/200% 缩放、schema 2 重开均已锁定。
 - 2026-11-23 07:20：P0-C2 设备预设/视口 UI 合并（`70c8ec1`）；346 项 board 测试 + P0-D 72/72 + 既有 Board E2E 重跑全绿；顶栏关闭按钮回到窗口内。
 - 2026-11-23 07:24：P0-E 设备 UI 原生 E2E 派单（`p0-ui-e2e` / task-2m63q6rp）；覆盖预设添加、切换、Alt 拖拽、Fit/Fill、长副标题与持久化。
+- 2026-11-23 07:35：P0-E 112/112 通过并合并（`4a427b7`）；P0 核心链路闭环，下一步待拍 P1 hot live 或 P0 状态轴/变体组。
 
 ### 12.3 后续（不在本次交付）
 
