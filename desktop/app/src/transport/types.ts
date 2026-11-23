@@ -665,6 +665,96 @@ export interface ArtifactWriteReply {
   code?: string
 }
 
+/**
+ * 画布整页快照（P0，docs/CANVAS_LIVE_ARTIFACTS_PLAN_2026-11-23.md §2.2 / §4.3.5 / §4.6.3）。
+ *
+ * 与 `artifactCover` 的分工：封面是管理页的 640×400 首屏缩略图；快照是**整页**图
+ *（高 = documentHeight，宽 = viewport.w），画布节点用它显示"这个宽度下的完整页面"。
+ *
+ * 三条必须记住的语义：
+ *   · `version` 必须 > 0（快照不允许 follow latest —— 解析是调用方的事，避免"截了
+ *     latest 却标成 v0"）；入口必须出现在该版本的 manifest 里（ENTRY_MISSING）；
+ *   · 放不下时**整页等比缩小**（长边 16320 / 总像素 16MP / 字节 8MB），回执里
+ *     `scaled`/`scale` 说明缩了多少；**永远不会**返回半页；
+ *   · 失败是 `{ok:false, code, message}`（§4.6.5 口径），按 code 分支而不是文案。
+ */
+export interface ArtifactSnapshotViewport {
+  /** 设计视口宽（CSS px），160..4096 */
+  w: number
+  /** 设计视口高（CSS px），120..8192；整页截图时是**最小高度** */
+  h: number
+  /** 栅格密度，缺省 1（整页默认 1x；2x/3x 只按需） */
+  dpr?: 1 | 2 | 3
+  /** 取景方式（当前只影响缓存键：像素永远是整页） */
+  fit?: 'responsive' | 'fit' | 'fill'
+  /** 只有 'full' 被接受；'viewport' 会回 UNSUPPORTED（本通道只产出整页） */
+  capture?: 'full' | 'viewport'
+  scrollY?: number
+}
+
+export interface ArtifactSnapshotRequest {
+  workspace: string
+  artifactId: string
+  /** 必须 > 0（不允许 0 = follow latest） */
+  version: number
+  /** 版本 manifest 里的工作区相对路径，例如 `artifacts/landing/index.html` */
+  entry: string
+  viewport: ArtifactSnapshotViewport
+  scheme?: 'light' | 'dark'
+}
+
+export interface ArtifactSnapshotReply {
+  ok: boolean
+  /** 落盘绝对路径：`<ws>/.artifacts/<id>/v<N>/snapshots/<hash>-<w>x<docH>@<dpr>.<ext>` */
+  path?: string
+  /** 仅小图（≤1.2MB）带：整页 8MB base64 过 IPC 会卡 */
+  dataUrl?: string
+  /** 输出像素宽（= viewport.w × scale） */
+  width?: number
+  /** 输出像素高（= documentHeight × scale）；整页的"整"就是这个数 */
+  height?: number
+  documentWidth?: number
+  documentHeight?: number
+  /** 实际栅格比例（1 = 1x；0.62 = 整页缩到 62%） */
+  scale?: number
+  /** true = 被等比缩过（长页/超字节），**不是**被裁切 */
+  scaled?: boolean
+  dpr?: number
+  bytes?: number
+  hash?: string
+  key?: string
+  mime?: string
+  cached?: boolean
+  elapsedMs?: number
+  artifactId?: string
+  version?: number
+  entry?: string
+  /** BAD_REQUEST / ENTRY_MISSING / ENTRY_OUTSIDE / VIEWPORT_UNSUPPORTED / SNAPSHOT_* … */
+  code?: string
+  message?: string
+}
+
+export interface ArtifactSnapshotBatchReply {
+  ok: boolean
+  /** 与请求一一对应、顺序一致；单条失败不影响其它条 */
+  results?: ArtifactSnapshotReply[]
+  elapsedMs?: number
+  code?: string
+  message?: string
+}
+
+export interface ArtifactSnapshotGcReply {
+  ok: boolean
+  removed?: number
+  freedBytes?: number
+  remainingBytes?: number
+  scanned?: number
+  droppedEntries?: number
+  elapsedMs?: number
+  code?: string
+  message?: string
+}
+
 // 导出结果（§16）：path 是**绝对路径**（前端要能在访达里定位），warnings 是 Markdown
 // 有损转换的说明（比如外链图片没有内联）。
 export interface ArtifactExportReply {
@@ -1207,6 +1297,19 @@ export interface Transport {
    */
   artifactLint?(req: { workspace: string; id: string; version?: number }): Promise<ArtifactLintReply>
   artifactCover(req: ArtifactCoverRequest): Promise<ArtifactCoverReply>
+  /**
+   * 画布整页快照（P0）。**可选**：老主进程/preload 没有这三条，调用方按 UNSUPPORTED
+   * 降级成占位（不是"截图失败"）。
+   *
+   * 回执给 path（+ 小图 dataUrl），**不给 URL**：`hai-media://` 的白名单是媒体容器
+   * （与 Go 的编解码矩阵逐字一致），图片要走它得两边一起扩，本期不做；临时可用
+   * `fs:read-image`（readImageAsDataUrl，≤8MB，含 .webp）把 path 变成 data URL。
+   */
+  artifactSnapshot?(req: ArtifactSnapshotRequest): Promise<ArtifactSnapshotReply>
+  /** 批量（≤24 项、并发 2、逐项结果）。workspace 可提到顶层，请求里没带时补齐。 */
+  artifactSnapshotBatch?(req: { workspace?: string; requests: ArtifactSnapshotRequest[]; concurrency?: number }): Promise<ArtifactSnapshotBatchReply>
+  /** 磁盘 GC：每产物 ≤200 张、全局 ≤budgetBytes（缺省 2GB），按最后访问 LRU。 */
+  artifactSnapshotGc?(req: { workspace: string; budgetBytes?: number }): Promise<ArtifactSnapshotGcReply>
   /**
    * 改名 / 删除：**workspace 必填**，与 list/get/cover/export 同一口径。
    *

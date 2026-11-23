@@ -135,6 +135,20 @@ export function electronTransport(): Transport {
       typeof d.artifactExport === 'function' ? d.artifactExport(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     artifactCover: (req) =>
       typeof d.artifactCover === 'function' ? d.artifactCover(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
+    // 画布整页快照（P0）：旧 preload 没有这三条 → UNSUPPORTED（画布显示占位，不是"截图失败"）。
+    // 失败字段是 message（§4.6.5 的新口径），原样透传，渲染层只按 code 分支。
+    artifactSnapshot: (req) =>
+      typeof d.artifactSnapshot === 'function'
+        ? d.artifactSnapshot(req)
+        : Promise.resolve({ ok: false, code: 'UNSUPPORTED', message: '当前主进程没有整页快照通道' }),
+    artifactSnapshotBatch: (req) =>
+      typeof d.artifactSnapshotBatch === 'function'
+        ? d.artifactSnapshotBatch(req)
+        : Promise.resolve({ ok: false, code: 'UNSUPPORTED', message: '当前主进程没有整页快照通道' }),
+    artifactSnapshotGc: (req) =>
+      typeof d.artifactSnapshotGc === 'function'
+        ? d.artifactSnapshotGc(req)
+        : Promise.resolve({ ok: false, code: 'UNSUPPORTED', message: '当前主进程没有整页快照通道' }),
     artifactRename: (req) =>
       typeof d.artifactRename === 'function' ? d.artifactRename(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     artifactDelete: (req) =>
