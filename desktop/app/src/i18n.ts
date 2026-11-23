@@ -2330,6 +2330,9 @@ const zh: Record<string, string> = {
   // 页面工具条「评论」自动提交时的 prompt 前缀（与手打 Ask 同一条管线）：
   // 模型看不到宿主面板，评论对象只能靠这几行说清。
   'bd.ask.comment.prefix': '针对选中区域的评论：',
+  // 页面内 Ask composer 的隐藏提交（不开顶部输入条）：目标在页面上，不在板里。
+  'bd.ask.page.prefix': '针对页面上这块区域的要求：',
+  'bd.ask.page.prefixAll': '针对整块页面的要求：',
   'bd.ask.comment.target': '目标',
   'bd.ask.comment.areaText': '区域文案',
   'bd.ask.comment.artifact': '产物',
@@ -5243,6 +5246,9 @@ const en: Record<string, string> = {
   // Prompt prefix for a toolbar comment (same submit path as a typed Ask): the model
   // cannot see the host panel, so the comment target has to be spelled out here.
   'bd.ask.comment.prefix': 'Comment on the selected area:',
+  // Hidden submit from the in-page Ask composer (no host panel): the target is the page.
+  'bd.ask.page.prefix': 'Change request for this area of the page:',
+  'bd.ask.page.prefixAll': 'Change request for the whole page:',
   'bd.ask.comment.target': 'Target',
   'bd.ask.comment.areaText': 'Area text',
   'bd.ask.comment.artifact': 'Artifact',

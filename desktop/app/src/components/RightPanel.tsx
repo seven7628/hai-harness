@@ -1130,10 +1130,11 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
             </>
           )}
         </div>
-        {/* Ask 输入条：FocusView 的常驻入口之外，产物标签里的页面工具条（design_action
-            ask/comment）也会把它叫出来 —— 那时没有"从哪块板来"的回路，但输入条本身
-            一样要能用（评论自动提交走同一条 submit 管线）。 */}
-        {(boardFocusVisible || boardAskOpen) && <BoardAsk dock />}
+        {/* Ask 输入条：**常驻挂载**（BoardAsk 在 !open 时自己返回 null，不占布局）。
+            页面工具条的 Ask / 评论走的是"隐藏提交"：草稿进 store，由这里这块**已挂载**的
+            组件消费 —— 它必须一直在树上，否则 `askDraft` 的 effect 根本不会跑，
+            页面里发的 Ask 会静默丢掉。 */}
+        <BoardAsk dock />
         <div className={`right-body ${activeTab?.kind === 'file' ? 'file-mode' : ''}${activeFullBleed ? ' full-mode' : ''}`}>
           {!activeTab && (
             <div className="empty rtabs-empty">

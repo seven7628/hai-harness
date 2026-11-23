@@ -103,8 +103,14 @@ export interface BoardSource {
  */
 export interface BoardAskDraft {
   text: string
-  /** true = 到点直接提交（评论）；false = 只把文字填进输入框，等人按发送。 */
+  /** true = 到点直接提交（评论 / 页面内 Ask）；false = 只把文字填进输入框，等人按发送。 */
   autoSubmit: boolean
+  /**
+   * 这条草稿从哪来：`comment` = 页面工具条的评论（默认，向后兼容），`ask` = 页面内
+   * Ask composer。两者的差别只在 prompt 前缀：Ask 是"要 Agent 改这块"的要求，
+   * 评论是"针对这块的一条评论"，模型对同一句话的理解并不相同。
+   */
+  kind?: 'ask' | 'comment'
   /** 去重键（毫秒时间戳）：同一条草稿只消费一次。 */
   at: number
   selection?: {

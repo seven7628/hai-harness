@@ -302,30 +302,14 @@ async function run(win) {
   check('切回选择工具 → 属性面板消失（不是靠 CSS 藏）', panelGone === true)
 
   // ————————————————————— [6/7] Ask / Comment —————————————————————
-  console.log('\n[6/7] Ask Agent / 评论：都走 Ask 输入条那一条链路')
-  const askBtn = btnAt(await snapNow(), 'ask-agent')
-  check('页面工具条有 Ask Agent', !!askBtn, JSON.stringify((await snapNow())?.buttons?.map((b) => b.id)))
-  await clickAt(pwc, askBtn.x + askBtn.width / 2, askBtn.y + askBtn.height / 2)
-  const askOpen = await waitFor(async () => {
-    const r = await hostDom(win)(`
-      const el = document.querySelector('.wb-ask[data-board-ask-panel="1"]')
-      if (!el) return null
-      return { chip: el.querySelector('[data-board-ask-chip]')?.textContent?.trim() || '', busy: !!el.querySelector('.wb-ask-busy') }
-    `)
-    return r
-  }, { label: 'Ask 输入条（.wb-ask）', timeout: 10000 })
-  console.log(`  · Ask ${JSON.stringify(askOpen)}`)
-  check('点 Ask Agent → 宿主 Ask 输入条出现', !!askOpen)
-  check('只是打开输入条，没有自己发请求', askOpen.busy === false, JSON.stringify(askOpen))
-  await shot(win, '03-ask-open')
-
-  // 关掉输入条：评论要重新走一遍"打开 + 自动提交"。
-  await hostDom(win)(`document.querySelector('[data-board-ask-close]')?.click(); return true`)
-  await waitFor(() => hostDom(win)(`return !document.querySelector('.wb-ask')`), { label: 'Ask 输入条收起', timeout: 8000 })
-  // Ask 收起会改变原生视图高度，页面里的 fixed 工具条随视口重新排版；
-  // 等一帧 ResizeObserver + embed bounds 落定，再取按钮坐标（否则点在空中）。
-  await sleep(350)
-  pwc.focus()
+  //
+  // 两条链路**故意不同**（改之前先读这一段）：
+  //   · Comment：页面内 composer → design_action comment → 宿主打开顶部 Ask 输入条并自动
+  //     提交（历史行为，输入条同时是"这条评论在跑"的可见回执）；
+  //   · Ask    ：页面内 composer → design_action ask(phase:composer) → 宿主**隐藏提交**
+  //     （写草稿 → 常驻挂载的 BoardAsk 消费 → 与手打 Ask 同一条 submitInstruction），
+  //     顶部 BoardAsk 一个像素都不出现 —— 用户报障正是"输入框跑到页面最上方"。
+  console.log('\n[6/7] 评论 / Ask Agent：页面内 composer → 隐藏提交')
 
   const commentBtn = btnAt(await snapNow(), 'comment')
   check('页面工具条有评论按钮且可用', !!commentBtn && commentBtn.disabled === false, JSON.stringify(commentBtn))
@@ -333,6 +317,8 @@ async function run(win) {
   const composer = await waitFor(() => evalIn(pwc, `return window.__HAI_INSPECTOR__?.popoverSnapshot?.() || null`), {
     label: '评论 composer', timeout: 5000,
   })
+  check('点评论 → 页面内 composer（kind=comment，不是 Ask 那张）',
+    composer.kind === 'comment' && composer.id === 'hai-design-comment', JSON.stringify({ k: composer.kind, id: composer.id }))
   await clickAt(pwc, composer.textarea.x + 24, composer.textarea.y + composer.textarea.height / 2)
   const draft = '把这个标题改短一点'
   const typed = await typeInto(pwc, draft, async () => {
@@ -353,7 +339,7 @@ async function run(win) {
       const el = document.querySelector('.wb-ask[data-board-ask-panel="1"]')
       const busy = !!el && !!el.querySelector('.wb-ask-busy')
       const users = [...document.querySelectorAll('.msg.user .rt-body')].map((x) => x.textContent || '')
-      const hit = users.some((t) => t.includes(${JSON.stringify(draft)}))
+      const hit = users.some((t) => t.includes(${JSON.stringify('把这个标题改短一点')}))
       const asks = [...document.querySelectorAll('.msg.user')].length
       return { open: !!el, busy, hit, asks }
     `)
@@ -366,6 +352,59 @@ async function run(win) {
   check('自动提交带着评论正文（不是空请求）', commentLanded.hit === true || commentLanded.busy === true,
     JSON.stringify(commentLanded))
   await shot(win, '04-comment-submitted')
+
+  // 收起顶部输入条（评论的可见回执用完了）：Ask 那一段要证明的是"它**不**会出现。
+  await hostDom(win)(`document.querySelector('[data-board-ask-close]')?.click(); return true`)
+  await waitFor(() => hostDom(win)(`return !document.querySelector('.wb-ask')`), { label: 'Ask 输入条收起', timeout: 8000 })
+  // 收起会改变原生视图高度，页面里的 fixed 工具条随视口重新排版：等一帧再取坐标。
+  await sleep(350)
+  pwc.focus()
+
+  // —— Ask Agent：页面内 composer → 隐藏提交（顶部 BoardAsk 不出现）——
+  const askBtn = btnAt(await snapNow(), 'ask-agent')
+  check('页面工具条有 Ask Agent', !!askBtn, JSON.stringify((await snapNow())?.buttons?.map((b) => b.id)))
+  await clickAt(pwc, askBtn.x + askBtn.width / 2, askBtn.y + askBtn.height / 2)
+  const askComposer = await waitFor(() => evalIn(pwc, `return window.__HAI_INSPECTOR__?.popoverSnapshot?.() || null`), {
+    label: '页面内 Ask composer', timeout: 8000,
+  })
+  check('点 Ask Agent → 页面内 .hai-ask 浮层（不再是宿主顶栏）',
+    askComposer.kind === 'ask' && askComposer.id === 'hai-design-ask', JSON.stringify({ k: askComposer.kind, id: askComposer.id }))
+  const askBar = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.toolbarSnapshot?.() || null`)
+  check('浮层贴在页面底部工具条上方（不是页面顶部）',
+    askComposer.y + askComposer.height <= askBar.y - 7 && askComposer.y > 0,
+    JSON.stringify({ bottom: askComposer.y + askComposer.height, barY: askBar.y }))
+  const panelOnOpen = await hostDom(win)(`return document.querySelectorAll('[data-board-ask-panel]').length`)
+  check('只是打开页面内 composer，宿主顶部没有弹出 BoardAsk', panelOnOpen === 0, String(panelOnOpen))
+  await shot(win, '03-ask-composer')
+
+  const askText = '把标题改成深色'
+  await clickAt(pwc, askComposer.textarea.x + 24, askComposer.textarea.y + askComposer.textarea.height / 2)
+  const askTyped = await typeInto(pwc, askText, async () => {
+    const snap = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.popoverSnapshot?.() || null`)
+    return !!(snap && snap.value === askText)
+  })
+  check('Ask 正文真的打进页面内 composer', askTyped !== 'none', askTyped)
+  const askSend = (await evalIn(pwc, `return window.__HAI_INSPECTOR__?.popoverSnapshot?.() || null`)).buttons.find((b) => b.id === 'send')
+  const askBefore = Date.now()
+  await clickAt(pwc, askSend.x + askSend.width / 2, askSend.y + askSend.height / 2)
+
+  // 隐藏提交的判据：请求真的进了会话（user 消息里有这段正文），而顶部 BoardAsk 始终没出现。
+  const askLanded = await waitFor(async () => {
+    const r = await hostDom(win)(`
+      const panel = document.querySelectorAll('[data-board-ask-panel]').length
+      const users = [...document.querySelectorAll('.msg.user .rt-body')].map((x) => x.textContent || '')
+      const hit = users.some((t) => t.includes(${JSON.stringify('把标题改成深色')}))
+      return { panel, hit }
+    `)
+    return r.hit ? { ...r, ms: Date.now() - askBefore } : null
+  }, { label: '页面内 Ask 隐藏提交（请求入会话）', timeout: 45000 })
+  check('发送后宿主顶部**仍然**没有 BoardAsk 顶栏（不把输入框拉到页面最上方）',
+    askLanded.panel === 0, JSON.stringify(askLanded))
+  check(' Ask 请求真的发出去了（会话里已有这条正文）', askLanded.hit === true,
+    JSON.stringify({ hit: askLanded.hit, ms: askLanded.ms }))
+  const askComposerAfter = await evalIn(pwc, `return window.__HAI_INSPECTOR__?.popoverSnapshot?.() || null`)
+  check('发送后页面内 composer 自己收起', askComposerAfter === null)
+  await shot(win, '05-ask-hidden-submit')
 
   // ————————————————————— [7/7] 退出设计 —————————————————————
   console.log('\n[7/7] 工具条「退出设计」→ design_action exit → 宿主退出')

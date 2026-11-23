@@ -440,7 +440,8 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   //
   //   text       → 展开属性面板 + 聚焦文案（工具切到 text，或 text 工具点了元素）
   //   select/hand/comment/ask → 收起属性面板（离开"改文案"这件事）
-  //   ask        → 打开 FocusView 的 Ask 输入条
+  //   ask        → 页面内 Ask composer 的正文：**隐藏提交**（不开顶部输入条）；
+  //                没有正文的老页面（phase:'button'）才回到"打开 FocusView 的 Ask 输入条"
   //   comment    → 打开 Ask 输入条 + 用评论正文自动提交一条（与手打 Ask 同一条管线）
   //   reload     → 按当前版本/入口重开预览（同一个标签，不新建）
   //   exit       → 退出设计模式（宿主是唯一能关掉注入的一方；工具条只发意图）
@@ -460,10 +461,38 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
         setDesignPanelOpen(true)
         focusDesignField(tab.srcPath, 'text')
         break
-      case 'ask':
+      case 'ask': {
+        // 页面内 Ask composer 提交（phase:'composer' + 非空 text）→ **不要**打开宿主顶部的
+        // BoardAsk：输入框已经在页面上、就贴在工具条上方，再把顶栏弹出来等于把用户的
+        // 注意力从"我要改的这块"拽到一屏之外（这就是用户报的那个 bug）。
+        //
+        // 改为"隐藏提交"：写一条草稿进 store，常驻挂载的 BoardAsk 消费它，走与手打 Ask
+        // **完全相同**的 submitInstruction 管线（prompt / run / toast 全复用）。
+        const text = str('text').trim()
         setDesignPanelOpen(false)
-        useBoardStore.getState().setAskOpen(true)
+        if (!text) {
+          // 兼容老页面（phase:'button'：只有「用户点了 Ask」这个意图，没有正文）：
+          // 没有页面内输入框可填，只能回到打开顶部输入条的老行为。
+          useBoardStore.getState().setAskOpen(true)
+          break
+        }
+        useBoardStore.getState().setBoardAskDraft({
+          kind: 'ask',
+          text,
+          autoSubmit: true,
+          at: designUiAction.at,
+          selection: {
+            selector: str('selector'),
+            tag: str('tag'),
+            dataSrc: str('dataSrc'),
+            count: num('count'),
+            elementText: str('elementText'),
+          },
+          artifactId: str('artifactId'),
+          version: num('version'),
+        })
         break
+      }
       case 'comment': {
         // 评论 = 一条带选区的 prompt，走与手打 Ask **同一条** submit 管线（见 BoardAsk）。
         // 页面只给正文 + 选区身份；正文为空时不发（空评论不是请求）。
@@ -473,6 +502,7 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
         const board = useBoardStore.getState()
         board.setAskOpen(true)
         board.setBoardAskDraft({
+          kind: 'comment',
           text,
           autoSubmit: true,
           at: designUiAction.at,

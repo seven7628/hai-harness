@@ -434,10 +434,43 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
     submitInstruction(instruction, { allowNoBoard: !!where })
   }
 
+  /**
+   * 页面工具条 Ask composer 的**隐藏提交**：正文 + 这次作用在哪个产物的哪一版 + 选区身份。
+   *
+   * 与评论同一条 submitInstruction 管线，但语义不同：这是"请你改这块"的要求，不是对某块
+   * 区域下的评论 —— 所以前缀单独一套文案（模型对两种话的理解不一样）。没有选区也允许
+   * （整块页面是合法目标）；带了目标就不要求先加载 Board 文档：产物标签里压根没有板。
+   *
+   * 这里**不**碰 askOpen：输入框是页面内那张浮层（已经关了），宿主的顶部输入条不出现。
+   */
+  const submitPageAsk = (text: string, draft?: BoardAskDraft): void => {
+    const body = text.trim()
+    if (!body) return
+    const sel = draft?.selection
+    const where = [
+      sel?.selector ? `selector: ${sel.selector}` : '',
+      sel?.tag ? `tag: ${sel.tag}` : '',
+      draft?.artifactId
+        ? `${i18nT('bd.ask.comment.artifact')}: ${draft.artifactId}${draft.version ? ` v${draft.version}` : ''}`
+        : '',
+      sel?.dataSrc ? `${i18nT('bd.ask.comment.source')}: ${sel.dataSrc}` : '',
+    ].filter(Boolean).join(' · ')
+    const areaText = String(sel?.elementText ?? '').replace(/\s+/g, ' ').trim().slice(0, 80)
+    const instruction = [
+      `${where ? i18nT('bd.ask.page.prefix') : i18nT('bd.ask.page.prefixAll')}${where ? `（${where}）` : ''}`,
+      areaText ? `${i18nT('bd.ask.comment.areaText')}: ${areaText}` : '',
+      body,
+    ].filter(Boolean).join('\n')
+    submitInstruction(instruction, { allowNoBoard: !!where })
+  }
+
   // 页面工具条「评论」→ 自动提交（Phase 5 收口）。草稿由 store 的 design_action handler
   // 写进 useBoardStore，这里消费一次就清空：`at` 是去重键（effect 重跑 / StrictMode
   // 双调用都不许发两条）。busy 时**排队**而不是丢弃 —— 上一轮没跑完就再发一条会把
   // 收尾信号搅在一起。
+  //
+  // `kind` 分流：comment = 评论（带"评论"前缀）；ask = 页面内 Ask composer 的要求。
+  // 两条都走 submitInstruction，所以 run / 提案 / 失败 toast 的行为完全一致。
   const askDraft = useBoardStore((s) => s.boardAskDraft)
   const draftAtRef = useRef(0)
   // 评论的目标（selector/tag）：产物标签里的 Ask 没有 Board 选区，chip 若退回"整块 Board"
@@ -453,8 +486,10 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
     if (sel && (sel.selector || sel.tag)) {
       setCommentTarget({ selector: sel.selector, tag: sel.tag, count: sel.count || 1 })
     }
-    if (askDraft.autoSubmit) submitText(askDraft.text, askDraft)
-    else setInput(askDraft.text)
+    if (askDraft.autoSubmit) {
+      if (askDraft.kind === 'ask') submitPageAsk(askDraft.text, askDraft)
+      else submitText(askDraft.text, askDraft)
+    } else setInput(askDraft.text)
     // submitText / submitInstruction 每帧都是新函数（读的是这一帧的 busy/refs）：
     // 去重靠 draftAtRef，不靠依赖数组的稳定性。
     // eslint-disable-next-line react-hooks/exhaustive-deps
