@@ -188,6 +188,8 @@ func (m *manager) dispatchArtifactCommands(c command) bool {
 		m.artifactCmdBoardApply(c)
 	case CmdArtifactBoardDuplicate:
 		m.artifactCmdBoardDuplicate(c)
+	case CmdArtifactBoardCreate:
+		m.artifactCmdBoardCreate(c)
 	case CmdArtifactPreviewEvalResult:
 		m.artifactCmdPreviewEvalResult(c)
 	case CmdArtifactPreviewShotResult:

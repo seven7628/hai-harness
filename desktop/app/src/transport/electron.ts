@@ -123,6 +123,8 @@ export function electronTransport(): Transport {
       typeof d.artifactBoardSave === 'function' ? d.artifactBoardSave(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     artifactBoardDuplicate: (req) =>
       typeof d.artifactBoardDuplicate === 'function' ? d.artifactBoardDuplicate(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
+    artifactBoardCreate: (req) =>
+      typeof d.artifactBoardCreate === 'function' ? d.artifactBoardCreate(req) : Promise.resolve({ ok: false, error: 'unsupported', code: 'UNSUPPORTED' }),
     // P1-8：Board 导出（json/png/pdf）。旧 preload 没有它时归成 unsupported —— 顶栏的
     // 「导出」菜单据此给一句人话，而不是抛 TypeError 把整页炸掉。
     boardExport: (req) =>

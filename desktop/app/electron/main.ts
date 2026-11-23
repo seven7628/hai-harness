@@ -2892,6 +2892,38 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     }
   })
 
+  // 新建画布（多画布 MVP）：创建一个新的 type=board 产物（空白或带节点）。
+  //
+  // 与 board-duplicate 的差别：不需要源产物，所以没有 id；`board` 缺省 = 空白画布
+  // （bridge 写合法空板），给了就原样交给 bridge 校验 + 落盘。入口由 bridge 选
+  // （artifacts/board、artifacts/board-2…），主进程只做形状校验与转发。
+  ipcMain.handle('artifact:board-create', async (e, req: {
+    workspace?: string; title?: string; board?: Record<string, unknown>
+  } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const workspace = String(req?.workspace ?? '').trim()
+    if (!workspace) return { ok: false, error: 'board_create: 缺少 workspace', code: 'BAD_REQUEST' }
+    if (req?.board !== undefined && (!req.board || typeof req.board !== 'object' || Array.isArray(req.board))) {
+      return { ok: false, error: 'board_create: board 不是对象', code: 'BAD_REQUEST' }
+    }
+    const title = typeof req?.title === 'string' ? req.title.trim() : ''
+    const r = await sendArtifactCommand('artifact_cmd_board_create', {
+      workspace,
+      ...(title ? { title } : {}),
+      ...(req?.board ? { board: req.board } : {}),
+    }, ARTIFACT_CMD_TIMEOUT_MS)
+    if (!r.ok) return { ok: false, error: r.error ?? '新建画布失败', ...(r.code ? { code: r.code } : {}) }
+    const d = r.data ?? {}
+    return {
+      ok: true,
+      ...(typeof d.id === 'string' && d.id ? { id: d.id } : {}),
+      ...(typeof d.entry === 'string' && d.entry ? { entry: d.entry } : {}),
+      ...(typeof d.title === 'string' && d.title ? { title: d.title } : {}),
+      ...(typeof d.version === 'number' && d.version > 0 ? { version: d.version } : {}),
+      ...(typeof d.versionId === 'string' && d.versionId ? { versionId: d.versionId } : {}),
+    }
+  })
+
   // Board 导出（P1-8）：json / png / pdf。**只读** —— 不发布版本、不改 board.json
   // （导出的 json 就是画布当前状态，含未发布的本地编辑；那正是用户想拿走的东西）。
   //

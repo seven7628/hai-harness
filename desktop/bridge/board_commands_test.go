@@ -18,6 +18,7 @@ package main
 // 的行为"分开，一处失败不会互相掩盖。
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -1025,6 +1026,7 @@ func TestBoardProposeRegisteredInBridgeToolset(t *testing.T) {
 		t.Fatal("同一个 Board 的提案必须串行")
 	}
 }
+
 // ——————————————————————————— duplicate（P1-10） ———————————————————————————
 
 // bdReadDiskDoc 读某个入口的磁盘文档（复制后要断言"新文件真的写在那"）。
@@ -1191,5 +1193,271 @@ func TestBoardCopyEntryCandidates(t *testing.T) {
 	root := boardCopyEntryCandidates("artifacts/board.json", 2)
 	if root[0] != "artifacts/board-copy/board.json" {
 		t.Fatalf("根层候选 = %v", root)
+	}
+}
+
+// ————————————————————————————— 新建画布（多画布 MVP） —————————————————————————————
+
+// bdCreateCall 发 board_create 并同时收下响应与 artifact_published 事件。
+//
+// 不走 artifactCall：它用 lastResp 读响应时会清空 buffer，事件就永远看不到了
+// （与 save/apply 的用例同一个理由）。
+func bdCreateCall(t *testing.T, m *manager, buf *syncBuf, id int, payload map[string]any) (map[string]any, map[string]any) {
+	t.Helper()
+	m.dispatch(cmd(id, "artifact_cmd_board_create", payload))
+	var resp, ev map[string]any
+	for _, l := range readLines(buf) {
+		switch l["event_type"] {
+		case "command_response":
+			resp = l
+		case "artifact_published":
+			ev = l
+		}
+	}
+	if resp == nil {
+		t.Fatal("board_create 没有响应")
+	}
+	return resp, ev
+}
+
+// bdCanon JSON 规范化（键序无关）：比较"读回来的是不是同一份文档"。
+func bdCanon(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("序列化失败: %v", err)
+	}
+	return b
+}
+
+// 空白画布：合法空板落盘（字节就是常量本身）、v1、标题缺省 Board、事件带 id 与 artifact_id。
+func TestBoardCreateBlank(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws := t.TempDir()
+
+	resp, ev := bdCreateCall(t, m, buf, 11, map[string]any{"workspace": ws, "session_id": "s-1"})
+	got := artifactRespData(t, resp)
+	id, _ := got["id"].(string)
+	if id == "" {
+		t.Fatalf("回执缺 id: %v", got)
+	}
+	if got["entry"] != "artifacts/board/board.json" {
+		t.Fatalf("空白画布入口 = %v, want artifacts/board/board.json", got["entry"])
+	}
+	if got["title"] != "Board" {
+		t.Fatalf("缺省标题 = %v, want Board", got["title"])
+	}
+	if n, _ := got["version"].(float64); int(n) != 1 {
+		t.Fatalf("新画布应是 v1: %v", got)
+	}
+	if vid, _ := got["versionId"].(string); vid == "" {
+		t.Fatalf("回执缺 versionId: %v", got)
+	}
+
+	// 磁盘字节 = 空板常量（不重编码、不加字段）。
+	disk, err := os.ReadFile(filepath.Join(ws, "artifacts", "board", "board.json"))
+	if err != nil {
+		t.Fatalf("读磁盘 board.json 失败: %v", err)
+	}
+	if string(disk) != `{"schema":1,"nodes":[]}` {
+		t.Fatalf("空白画布磁盘字节 = %s", disk)
+	}
+
+	// 事件：id 与 artifact_id 都要有（渲染层两条读法），版本与回执一致。
+	if ev == nil {
+		t.Fatal("新建画布没有发 artifact_published")
+	}
+	if ev["id"] != id || ev["artifact_id"] != id {
+		t.Fatalf("事件 id/artifact_id = %v/%v, want %s", ev["id"], ev["artifact_id"], id)
+	}
+	if ev["workspace"] != ws || ev["session_id"] != "s-1" {
+		t.Fatalf("事件 workspace/session_id 不对: %v", ev)
+	}
+	if n, _ := ev["version"].(float64); int(n) != 1 {
+		t.Fatalf("事件 version = %v", ev["version"])
+	}
+
+	// get 读回同一份文档（空 nodes 而不是 null —— 前端拿到 null 会崩在 nodes.map）。
+	g := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
+		"workspace": ws, "id": id,
+	}))
+	if g["entry"] != "artifacts/board/board.json" {
+		t.Fatalf("get 入口 = %v", g["entry"])
+	}
+	board, _ := g["board"].(map[string]any)
+	if !bytes.Equal(bdCanon(t, board), []byte(`{"nodes":[],"schema":1}`)) {
+		t.Fatalf("get 文档 = %s", bdCanon(t, board))
+	}
+}
+
+// 带 artifact 节点的画布（"画布模式"）：节点原样进版本库，get 读回逐字节一致。
+func TestBoardCreateWithArtifactNode(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws := t.TempDir()
+	doc := map[string]any{
+		"schema": 1,
+		"title":  "落地页 · 画布",
+		"nodes": []any{map[string]any{
+			"id":    "n_abc123_x1",
+			"kind":  "artifact",
+			"frame": map[string]any{"x": 80, "y": 80, "w": 520, "h": 360},
+			"artifact": map[string]any{
+				"artifactId": "art_0123456789abcdef",
+				"version":    3,
+				"entry":      "artifacts/landing/index.html",
+				"display":    "snapshot",
+			},
+		}},
+		"edges": []any{},
+	}
+
+	resp, _ := bdCreateCall(t, m, buf, 12, map[string]any{
+		"workspace": ws, "title": "落地页 · 画布", "board": doc,
+	})
+	got := artifactRespData(t, resp)
+	id, _ := got["id"].(string)
+	if id == "" || got["title"] != "落地页 · 画布" {
+		t.Fatalf("回执不对: %v", got)
+	}
+
+	// 磁盘 = 请求里那份字节（map 经 bridge 一次 Marshal，键序是 Go 的排序）。
+	disk, err := os.ReadFile(filepath.Join(ws, "artifacts", "board", "board.json"))
+	if err != nil {
+		t.Fatalf("读磁盘失败: %v", err)
+	}
+	if !bytes.Equal(disk, bdCanon(t, doc)) {
+		t.Fatalf("磁盘文档与请求不一致:\n%s\nvs\n%s", disk, bdCanon(t, doc))
+	}
+
+	g := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
+		"workspace": ws, "id": id,
+	}))
+	board, _ := g["board"].(map[string]any)
+	if !bytes.Equal(bdCanon(t, board), bdCanon(t, doc)) {
+		t.Fatalf("get 读回的文档与写入的不一致:\n%s\nvs\n%s", bdCanon(t, board), bdCanon(t, doc))
+	}
+}
+
+// 标题：给了就用它（产物列表里显示的是 artifact 标题，不是文档标题）。
+func TestBoardCreateTitle(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws := t.TempDir()
+	resp, _ := bdCreateCall(t, m, buf, 13, map[string]any{"workspace": ws, "title": "评审 · 画布"})
+	got := artifactRespData(t, resp)
+	if got["title"] != "评审 · 画布" {
+		t.Fatalf("标题 = %v", got["title"])
+	}
+	list := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_list", map[string]any{"workspace": ws}))
+	items, _ := list["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("列表条目数 = %d, want 1", len(items))
+	}
+	item, _ := items[0].(map[string]any)
+	if item["title"] != "评审 · 画布" || item["type"] != "board" {
+		t.Fatalf("列表条目不对: %v", item)
+	}
+}
+
+// 第二次新建必须换目录：board → board-2 → board-3；磁盘上已有的文件也算占用。
+func TestBoardCreateUniqueEntry(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws := t.TempDir()
+
+	first := artifactRespData(t, mustCreate(t, m, buf, 14, ws))
+	second := artifactRespData(t, mustCreate(t, m, buf, 15, ws))
+	if first["entry"] != "artifacts/board/board.json" || second["entry"] != "artifacts/board-2/board.json" {
+		t.Fatalf("入口序列 = %v / %v", first["entry"], second["entry"])
+	}
+	if first["id"] == second["id"] {
+		t.Fatalf("两次新建必须是两个产物: %v", first["id"])
+	}
+	if _, err := os.Stat(filepath.Join(ws, "artifacts", "board", "board.json")); err != nil {
+		t.Fatalf("第一块画布的 board.json 不见了: %v", err)
+	}
+
+	// 磁盘上有一个没发布过的 board.json（别人的本地草稿）：不许覆盖，退到 board-3。
+	ws2 := t.TempDir()
+	writeArtifactFile(t, ws2, "artifacts/board/board.json", bdDocJSON("别人的草稿"))
+	got := artifactRespData(t, mustCreate(t, m, buf, 16, ws2))
+	if got["entry"] != "artifacts/board-2/board.json" {
+		t.Fatalf("入口 = %v, want artifacts/board-2/board.json", got["entry"])
+	}
+	if disk := bdReadDiskDoc(t, ws2, "artifacts/board/board.json"); disk["title"] != "别人的草稿" {
+		t.Fatalf("既有草稿被覆盖了: %v", disk["title"])
+	}
+}
+
+// mustCreate 发一次空白画布新建并返回响应（成功与否由调用方断言）。
+func mustCreate(t *testing.T, m *manager, buf *syncBuf, id int, ws string) map[string]any {
+	t.Helper()
+	resp, _ := bdCreateCall(t, m, buf, id, map[string]any{"workspace": ws})
+	return resp
+}
+
+// 非法文档：BAD_REQUEST，且不写文件、不发布（列表里不能多出一张空卡片）。
+func TestBoardCreateRejectsInvalidBoard(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws := t.TempDir()
+
+	for name, doc := range map[string]any{
+		"nodes 不是数组": map[string]any{"schema": 1, "title": "坏", "nodes": "不是数组"},
+		"缺 schema":   map[string]any{"nodes": []any{}},
+		"坏节点": map[string]any{"schema": 1, "nodes": []any{map[string]any{
+			"id": "n1", "kind": "artifact", "frame": map[string]any{"x": 0, "y": 0, "w": 0, "h": 0},
+		}}},
+	} {
+		resp, ev := bdCreateCall(t, m, buf, 17, map[string]any{"workspace": ws, "board": doc})
+		if resp["ok"] == true {
+			t.Fatalf("%s: 坏文档不该成功: %v", name, resp)
+		}
+		if artifactCode(resp) != "BAD_REQUEST" {
+			t.Fatalf("%s: 错误码 = %v, want BAD_REQUEST", name, artifactCode(resp))
+		}
+		if ev != nil {
+			t.Fatalf("%s: 失败不许发 artifact_published", name)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(ws, "artifacts", "board")); !os.IsNotExist(err) {
+		t.Fatalf("失败不许留下画布目录（err=%v）", err)
+	}
+	list := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_list", map[string]any{"workspace": ws}))
+	if list["total"] != float64(0) {
+		t.Fatalf("失败不许发布版本: total=%v", list["total"])
+	}
+}
+
+// 50 个候选全被磁盘文件占用：ENTRY_CONFLICT（明确报错，不静默写到别处）。
+func TestBoardCreateEntryConflictWhenAllTaken(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws := t.TempDir()
+	for _, rel := range boardCreateEntryCandidates(50) {
+		writeArtifactFile(t, ws, rel, bdDocJSON("占用"))
+	}
+	resp, ev := bdCreateCall(t, m, buf, 18, map[string]any{"workspace": ws})
+	if artifactCode(resp) != "ENTRY_CONFLICT" {
+		t.Fatalf("全部占用应 ENTRY_CONFLICT: %v", resp)
+	}
+	if ev != nil {
+		t.Fatal("冲突失败不许发 artifact_published")
+	}
+	list := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_list", map[string]any{"workspace": ws}))
+	if list["total"] != float64(0) {
+		t.Fatalf("冲突不许发布版本: total=%v", list["total"])
+	}
+}
+
+// 候选顺序是纯函数：目录名稳定、递增。
+func TestBoardCreateEntryCandidates(t *testing.T) {
+	got := boardCreateEntryCandidates(3)
+	want := []string{
+		"artifacts/board/board.json",
+		"artifacts/board-2/board.json",
+		"artifacts/board-3/board.json",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("候选 = %v, want %v", got, want)
+	}
+	if n := len(boardCreateEntryCandidates(0)); n != 1 {
+		t.Fatalf("max<=0 时应至少一个候选，得到 %d", n)
 	}
 }

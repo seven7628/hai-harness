@@ -755,6 +755,25 @@ export interface ArtifactBoardDuplicateReply {
   code?: string
 }
 
+/**
+ * Board 新建（多画布 MVP）：创建一个新的 type=board 产物。
+ *
+ * 入参 `board` 缺省 = 空白画布（bridge 写 `{"schema":1,"nodes":[]}`）；给了就先过
+ * ValidateBoardDoc，再原样落盘（"画布模式"把当前产物作为唯一节点）。入口由 bridge
+ * 选一个空目录（`artifacts/board/board.json`、`artifacts/board-2/…`），冲突
+ * → code=ENTRY_CONFLICT。
+ */
+export interface ArtifactBoardCreateReply {
+  ok: boolean
+  id?: string
+  entry?: string
+  title?: string
+  version?: number
+  versionId?: string
+  error?: string
+  code?: string
+}
+
 /** Board 保存：落盘 + 发布新版本；baseVersion 用于 CAS（冲突时 UI 提示重载）。 */
 export interface ArtifactBoardSaveReply {
   ok: boolean
@@ -1123,6 +1142,13 @@ export interface Transport {
    * 用 save + 前端改 entry 会绕开"目标路径必须为空"的闸门（会覆盖别人的文件）。
    */
   artifactBoardDuplicate(req: { workspace: string; id: string; board?: Record<string, unknown>; title?: string; entry?: string }): Promise<ArtifactBoardDuplicateReply>
+  /**
+   * 新建画布（多画布 MVP）：创建一个新的 Board 产物并返回新身份。
+   *
+   * board 缺省 = 空白画布；给了就必须是合法 BoardDoc（bridge 会校验，坏文档 → BAD_REQUEST，
+   * 且不写文件、不发布版本）。
+   */
+  artifactBoardCreate(req: { workspace: string; title?: string; board?: Record<string, unknown> }): Promise<ArtifactBoardCreateReply>
   /**
    * 导出当前 Board（json / png / pdf）。**只读**：不发布版本、不改 board.json。
    *

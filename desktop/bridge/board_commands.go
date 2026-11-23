@@ -212,6 +212,7 @@ func boardApplySkippedMessage(skipped []string) string {
 	}
 	return msg
 }
+
 // ————————————————————————————— 复制画板（P1-10） —————————————————————————————
 
 // boardCopyEntryCandidates 复制画板时按源入口派生新入口（纯函数，测试直接钉）。
@@ -423,20 +424,7 @@ var errBoardEntryConflict = errors.New("board copy entry conflict")
 // 同 entry 的产物（否则复制会变成"往原产物再发一版"，把用户的副本写进原件历史）。
 func (m *manager) boardDuplicateEntry(ws, wsKey string, st *artifacts.Store, srcEntry, rawExplicit string) (string, error) {
 	taken := func(rel string) bool {
-		if rel == "" {
-			return true
-		}
-		if _, err := st.Get(artifacts.NewArtifactID(wsKey, rel)); err == nil {
-			return true
-		}
-		abs, jerr := artifactJoinWorkspace(ws, rel)
-		if jerr != nil {
-			return true
-		}
-		if _, serr := os.Stat(abs); serr == nil {
-			return true
-		}
-		return false
+		return boardEntryTaken(ws, wsKey, st, rel)
 	}
 	if rawExplicit != "" {
 		rel, err := m.artifactRelFromPayload(ws, rawExplicit)
@@ -457,4 +445,193 @@ func (m *manager) boardDuplicateEntry(ws, wsKey string, st *artifacts.Store, src
 		}
 	}
 	return "", fmt.Errorf("%w: 找不到可用的副本目录（已试 50 个 -copy 后缀）", errBoardEntryConflict)
+}
+
+// ————————————————————————————— 新建画布（多画布 MVP） —————————————————————————————
+
+// boardEntryTaken 入口是否已被占用：磁盘上有同名文件，或版本库里已有同 entry 的产物。
+//
+// 两处都要查：只看磁盘会"往已有产物再发一版"（用户的新画布被塞进别人的历史），
+// 只看版本库会覆盖一份没发布过的 board.json（别人的本地草稿直接没了）。
+func boardEntryTaken(ws, wsKey string, st *artifacts.Store, rel string) bool {
+	if rel == "" {
+		return true
+	}
+	if _, err := st.Get(artifacts.NewArtifactID(wsKey, rel)); err == nil {
+		return true
+	}
+	abs, jerr := artifactJoinWorkspace(ws, rel)
+	if jerr != nil {
+		return true
+	}
+	if _, serr := os.Stat(abs); serr == nil {
+		return true
+	}
+	return false
+}
+
+// boardCreateEntryCandidates 新建画布的候选入口（纯函数，测试直接钉）。
+//
+// 顺序固定：`artifacts/board/board.json`、`artifacts/board-2/board.json` … 名字里不带
+// 随机串 —— 用户在文件树里看到的目录名就是"第几块画布"，随机后缀等于一串无名目录；
+// 顺序稳定才可测、也才可复现。冲突由调用方按"磁盘 + 版本库"判。
+func boardCreateEntryCandidates(max int) []string {
+	if max <= 0 {
+		max = 1
+	}
+	out := make([]string, 0, max)
+	for i := 0; i < max; i++ {
+		name := "board"
+		if i > 0 {
+			name = fmt.Sprintf("board-%d", i+1)
+		}
+		out = append(out, path.Join(artifactSourceRoot, name, artifacts.BoardFile))
+	}
+	return out
+}
+
+// artifactCmdBoardCreate `artifact_cmd_board_create`：新建一块画布（新的 type=board 产物）。
+//
+// 入参 `{workspace, title?, board?, session_id?}`；回执
+// `{ok, id, entry, title, version, versionId}`。
+//
+// 文档从哪来（两种都给）：
+//   - payload.board：调用方拼好的完整文档（"画布模式"把当前产物作为唯一节点）；
+//     先 ValidateBoardDoc，通过后用它的**字节原样**落盘 —— 重编码会让用户拿到的
+//     文档与请求里那份不完全一致（键序/数字格式），出问题时无从对账；
+//   - 缺省：一份合法空板 `{"schema":1,"nodes":[]}`（title/edges 都可缺省）。
+//
+// 写序：校验文档 → 选不冲突的新入口（磁盘与版本库都要空）→ 原子写 → CollectClosure →
+// PublishCollected。失败回滚 = 删掉刚写的文件与本次新建的空目录 —— 不能留下一个
+// "没发布过但会被下一次 publish 带走"的 board.json（与 board_duplicate 同一条纪律）。
+//
+// 失败码：BAD_REQUEST（workspace 为空/文档不合法/入口都试完了）、ENTRY_CONFLICT（50 个
+// 候选都被占用）、READONLY（另一个实例持锁）、TOO_LARGE / ENTRY_MISSING（闭包）、
+// 其余经 artifactRespErr 归一。
+func (m *manager) artifactCmdBoardCreate(c command) {
+	ws, wsKey, ok := m.artifactWorkspace(c)
+	if !ok {
+		return
+	}
+	if err := m.artifactWriteGate(ws); err != nil {
+		artifactRespErr(c, m, err)
+		return
+	}
+	st, serr := m.artifactStore(ws)
+	if serr != nil {
+		m.respCode(c, false, "打开产物库失败: "+serr.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+
+	doc := []byte(`{"schema":1,"nodes":[]}`)
+	if raw, has := c.Payload["board"]; has && raw != nil {
+		b, derr := artifactDocBytes(raw, boardDocCommand)
+		if derr != nil {
+			m.respCode(c, false, derr.Error(), codeArtifactBadRequest, nil)
+			return
+		}
+		// 请求里带来的文档不合法 = BAD_REQUEST（改 JSON 再试），不是版本库里的既成事实。
+		if verr := artifacts.ValidateBoardDoc(b); verr != nil {
+			m.respCode(c, false, "Board 文档不合法: "+verr.Error(), codeArtifactBadRequest, nil)
+			return
+		}
+		doc = b
+	} else if verr := artifacts.ValidateBoardDoc(doc); verr != nil {
+		// 空板常量本身不合法 = 本进程的 bug。这里仍然校验一次：常量被改坏时要在
+		// 写盘之前就炸，而不是发布一份前端打不开的文档。
+		m.respCode(c, false, "空白画布文档不合法: "+verr.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+
+	entry := ""
+	for _, rel := range boardCreateEntryCandidates(50) {
+		if !boardEntryTaken(ws, wsKey, st, rel) {
+			entry = rel
+			break
+		}
+	}
+	if entry == "" {
+		m.respCode(c, false, fmt.Sprintf("%v: 找不到可用的画布目录（已试 50 个 board-N）", errBoardEntryConflict), codeArtifactEntryConflict, nil)
+		return
+	}
+	abs, jerr := artifactJoinWorkspace(ws, entry)
+	if jerr != nil {
+		m.respCode(c, false, jerr.Error(), codeArtifactEntryOutside, nil)
+		return
+	}
+	dir := filepath.Dir(abs)
+	created := false
+	if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
+		created = true // 目录是这次建的：回滚时只删空目录，不碰别人的文件
+	}
+	if merr := os.MkdirAll(dir, 0o755); merr != nil {
+		m.respCode(c, false, "创建画布目录失败: "+merr.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	if werr := artifactWriteFileAtomic(abs, doc); werr != nil {
+		if created {
+			_ = os.Remove(dir)
+		}
+		m.respCode(c, false, "写入新画布失败: "+werr.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	rollback := func() {
+		_ = os.Remove(abs)
+		if created {
+			_ = os.Remove(dir) // 只删空目录；目录里已有别的文件时 Remove 会失败，那正是想要的
+		}
+	}
+
+	files, closure, cerr := artifacts.CollectClosure(ws, entry, artifacts.TypeBoard)
+	if cerr != nil {
+		rollback()
+		switch {
+		case errors.Is(cerr, artifacts.ErrClosureTooLarge):
+			m.respCode(c, false, "产物超出上限: "+cerr.Error(), codeArtifactTooLarge, nil)
+		case errors.Is(cerr, artifacts.ErrEntryMissing):
+			m.respCode(c, false, "入口所在目录没有可发布的文件", codeArtifactEntryMissing, nil)
+		default:
+			m.respCode(c, false, "读取入口目录失败: "+cerr.Error(), codeArtifactBadRequest, nil)
+		}
+		return
+	}
+
+	title := strings.TrimSpace(str(c.Payload, "title"))
+	if title == "" {
+		title = "Board"
+	}
+	pubArt, ver, perr := st.PublishCollected(artifacts.PublishRequest{
+		WSKey:      wsKey,
+		Entry:      entry,
+		Type:       artifacts.TypeBoard,
+		Title:      title,
+		Files:      files,
+		DeclaredBy: artifacts.DeclaredByUser, // IPC 命令 = 用户点的「新建画布 / 画布模式」
+	}, closure.Root)
+	if perr != nil {
+		rollback()
+		artifactRespErr(c, m, perr)
+		return
+	}
+	sessionID := strings.TrimSpace(str(c.Payload, "session_id"))
+	m.rememberPublishedArtifact(ws, sessionID, pubArt.ID, pubArt.Latest)
+	// 与 save/publish/duplicate 同一条事件；`id` 与 `artifact_id` 两个都带（渲染层有两条
+	// 读法，只写一个会让另一条静默丢事件）。artifact_published 不会往产物列表插卡片，
+	// 所以调用方（lib/boardCreate.ts）成功后显式 refreshArtifacts()。
+	m.out.writeLine(map[string]any{
+		"event_type":  "artifact_published",
+		"workspace":   ws,
+		"session_id":  sessionID,
+		"id":          string(pubArt.ID),
+		"artifact_id": string(pubArt.ID),
+		"version":     pubArt.Latest,
+	})
+	m.resp(c, true, "", map[string]any{
+		"ok":        true,
+		"id":        string(pubArt.ID),
+		"entry":     pubArt.Entry,
+		"title":     pubArt.Title,
+		"version":   pubArt.Latest,
+		"versionId": ver.VersionID,
+	})
 }
