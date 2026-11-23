@@ -276,7 +276,7 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
         // 最上层挡住主页面」的竞态（此前建连无条件 show，可见性 effect 兜不住异步时序）。
         // 走 showNativeView（右侧原生视图的唯一显示入口）：全屏页/弹窗期间不下发 show，
         // 且这条 await 在飞的时候进了产物列表页也不会把视图留在最上层（见 lib/nativeViewGate.ts）。
-        const shown = await showNativeView(rect())
+        const shown = await showNativeView(rect(), { ensureCreated: true })
         if (!shown.ok) throw new Error(shown.error || t('rp.browser.embedCreateFailed'))
         if (!panelVisible) void bridge?.embedHide() // 右栏收起：建连不显示
         const proxy = await bridge?.embedDebuggerProxy()

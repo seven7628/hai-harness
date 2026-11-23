@@ -89,7 +89,10 @@ export function nativeViewSuppressed(): boolean {
  * 返回值与 `embedShow` 兼容：被拦下时回 `{ ok:true }`（对调用方而言「视图没问题，
  * 只是现在不该显示」，不该被当成建连失败）。
  */
-export async function showNativeView(rect?: EmbedRect): Promise<{ ok: boolean; error?: string }> {
+export async function showNativeView(
+  rect?: EmbedRect,
+  opts?: { ensureCreated?: boolean },
+): Promise<{ ok: boolean; error?: string }> {
   const d = bridge
   if (!d?.embedShow) return { ok: false }
   const g = await showNativeViewGuarded<{ ok?: boolean; error?: string }>(
@@ -97,7 +100,18 @@ export async function showNativeView(rect?: EmbedRect): Promise<{ ok: boolean; e
     nativeViewSuppressed,
     rect,
   )
-  if (g.outcome === 'blocked') return { ok: true }
+  if (g.outcome === 'blocked') {
+    // 被拦下 = 没下发 show，但**建连路径仍需要一个视图**（WebTab 的 debugger proxy、
+    // attach 都挂在 embed 视图上）。沿用 store 自举的同一口径：`embedShow()` 创建后
+    // 立刻 `embedHide()`。只有 WebTab 建连传 ensureCreated；它有一帧「先显示再隐藏」
+    // 的代价，但比「没创建视图、debugger proxy 直接失败」可接受。
+    if (opts?.ensureCreated) {
+      const created = await d.embedShow({})
+      await d.embedHide?.().catch(() => undefined)
+      return { ok: created.ok !== false, error: created.error }
+    }
+    return { ok: true }
+  }
   return { ok: g.result?.ok !== false, error: g.result?.error }
 }
 

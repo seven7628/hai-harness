@@ -233,7 +233,10 @@ func (cw *ChangeWatch) addTreeWalk(dir string, walk func(string, fs.WalkDirFunc)
 		if !d.IsDir() {
 			return nil
 		}
-		if skipWatchSubdir(dir, p, skipDirs) {
+		// 用 cw.root 而不是本次 addTree 的起点：运行中新出现的 `.go-code` 目录
+		// 是从根收到 create 事件后单独 addTree 的，若拿它自己当 root 就会把整个
+		// harness 运行态（内含 worktrees）重新挂上，等于绕过忽略表。
+		if skipWatchSubdir(cw.root, p, skipDirs) {
 			return fs.SkipDir
 		}
 		if !cw.watchDir(p) {

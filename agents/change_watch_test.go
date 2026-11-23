@@ -680,3 +680,35 @@ func TestWatchEntryBudgetZeroMeansUnlimited(t *testing.T) {
 		t.Fatalf("这么小的树不该降级：dirs=%d entries=%d", w.Dirs(), w.Entries())
 	}
 }
+
+// TestChangeWatchSkipsGoCodeCreatedLater 运行中新出现的 `.go-code` 目录由父目录事件触发
+// 单独 addTree；此时判定必须仍以**工作区根**为基准，不能把 `.go-code` 自己当根而绕过忽略表。
+// 否则一次 `mkdir .go-code` 就会把整个 harness 运行态重新挂上（fd 爆炸的回归口）。
+func TestChangeWatchSkipsGoCodeCreatedLater(t *testing.T) {
+	withChangeWatchSupported(t, true)
+	root := t.TempDir()
+	sub := filepath.Join(root, ".go-code", "worktrees", "wt")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cw := &ChangeWatch{
+		root:       root,
+		maxDirs:    10,
+		maxEvents:  10,
+		maxEntries: 100,
+		dirty:      map[string]bool{},
+		dirCand:    make(chan string, 1),
+		done:       make(chan struct{}),
+	}
+	// 等价于运行中收到 `.go-code` 的 create 事件后调用 addTree(.go-code)：
+	// 判定基准必须是 cw.root，不能是本次遍历的起点。
+	if !cw.addTree(filepath.Join(root, ".go-code")) {
+		t.Fatal("跳过 .go-code 不应算监听不完整")
+	}
+	if cw.Dirs() != 0 {
+		t.Fatalf("后来创建的 .go-code 不得挂 watch：dirs=%d", cw.Dirs())
+	}
+	if cw.Degraded() {
+		t.Fatalf("正常跳过忽略目录不应降级")
+	}
+}
