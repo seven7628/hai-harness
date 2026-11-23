@@ -1713,7 +1713,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | P0-B | 整页快照服务：CDP full-page、WebP/1x/≤8MB、缓存/LRU、batch、IPC/preload | `.go-code/worktrees/p0-snapshot` / `p0-snapshot` | task-enhw4bxa | **已合并** | `9f8f9e5`（子 `b4791d2`） |
 | P0-C | 前端接入：schema 2 读取/写入、node viewport、初始 frame 比例、整页快照、contain、缓存键 | 已合并 | task-k5z74heh | **C1 已合并** | `151d35d` |
 | P0-C2 | 设备预设/视口 UI、Fit/Responsive、`⌥` reflow、`schemaUpgraded` 转发 | `.go-code/worktrees/p0-device` / `p0-device` | task-mpyggk8u | 进行中 | 待回传 |
-| P0-D | 原生 E2E + 验收：整页尺寸、桌面/手机并排、缩放 50/100/200、无自动撑满 | 待 C2 | 待派 | 未开始 | — |
+| P0-D | 原生 E2E + 验收：整页尺寸、桌面/手机并排、缩放 50/100/200、无自动撑满 | `.go-code/worktrees/p0-e2e` / `p0-e2e` | task-gxxddyuu | 进行中 | 待回传 |
 
 **P0-B 验收（2026-11-23 06:21）**
 
@@ -1755,6 +1755,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-23 06:47：建立 `p0-integration`（`6464228`）并合入 P0-A；P0-C1 回传后把契约修补派回原 task；P0-D 待整批合并后派。
 - 2026-11-23 06:53：P0-A + P0-C1 整批合并进 main（`b95a278`）；Go/Board/snapshot/native board e2e 全绿；下一批 P0-C2 设备预设与视口 UI。
 - 2026-11-23 06:56：P0-C2 派单（`p0-device` / task-mpyggk8u）；主树已重建并删除已合并 worktree。
+- 2026-11-23 06:58：P0-D 原生 E2E 派单（`p0-e2e` / task-gxxddyuu）；用 schema 2 双节点 seed 验证整页尺寸与缩放，不依赖 P0-C2 UI。
 
 ### 12.3 后续（不在本次交付）
 
