@@ -1600,6 +1600,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | 产物锁 / 导出 / Toast | 死 pid LOCK 自动接管 + 退出释放（活的其他实例仍只读）；导出去掉写锁（只读快照 + 原子落盘）；Toast portal 到 body 并按「右栏左边界」夹居中，避开原生 WebContentsView | `8ab6a0e`（merge `cf4dd6e`） |
 | 白板/画布辨识 | 两页顶栏加 `data-doc-kind` 胶囊（白板/画布）；白板顶栏加可见「新建画布」；Board「从产物添加」改带文字；修 `boardFromWire` 对 bridge 默认空板（无 title）的误判，新建空白画布显式写 title | `ab79668`（merge `b88f88d`） |
 | Design Mode Ask / 工具条 | 工具条图标统一 16×16、按钮内居中；抓手改四向平移图标；Ask 星号对称；Ask 改为页面内悬浮 composer（工具条上方、chip、无选区可用），发送走隐藏 BoardAsk 提交，不再把宿主输入条拉到页面顶部 | `90424c4` + `7dee4fe`（merge `f6dbb5d`） |
+| 产物删除/改名 workspace | 渲染层 → 主进程 → bridge 全链补上**当前** workspace（缺省不再静默发空串/回落全局）；主进程校验非空 + 绝对路径；顺手修 `delete_files` → `deleteFiles`，勾「同时删除源码」开始真的删 | `ccd17de` |
 
 > P2-12/13 + LiveView 的单测、tsc、eslint、构建全绿（a11y 33 / gesture 48 / live-view 19 / board-store 43）。
 
@@ -1649,6 +1650,18 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | 类型/构建 | `npx tsc --noEmit` 0；主树 `vite build → build:electron → build:bridge` 退出 0 |
 | 回归 | `test:board-ask` 13 项 58 断言 / `test:board-store` 43 全绿；普通 Board 页手打 Ask 不变 |
 
+### 12.2.4 产物删除/改名 workspace 验收（2026-11-22 23:5x）
+
+| 门槛 | 结果 |
+|---|---|
+| 根因 | 不是产品要放开工作区：渲染层 `renameArtifact` / `deleteArtifact` 没传 workspace，主进程也没校验/下发，bridge 在 `artifactWorkspace(c)` 直接 BAD_REQUEST。版本库仍严格 per-workspace（`<ws>/.artifacts/`） |
+| 契约 | transport/preload/mock 同步 `{workspace,id,…}`；store 空工作区当场返回「没有工作区」不发请求；主进程校验非空 + 绝对路径后 `path.resolve` 下发，不猜、不回落 |
+| 附带修复 | bridge 读 `deleteFiles`（camelCase），旧 main 发 `delete_files` ⇒ 「同时删除源码」一直静默空转；已改键名并有原生 E2E 断言入口目录真的被删 |
+| 类型/单测 | `npx tsc --noEmit` 0；`tsc -p tsconfig.electron.json --noEmit` 0；`test:artifact-tab` PASS 84；`test:store` STORE_TEST_PASS |
+| 浏览器档 | `e2e:artifacts-page` 34 项全绿（含改名/删除局部更新 + 刷新仍在） |
+| 原生 E2E | `e2e:artifact-delete:native` 全绿：缺 workspace / 相对路径 → BAD_REQUEST 且不建库；UI 改名/删除卡片真的变；刷新不回来；源码按 §27-21 保留；`deleteFiles=true` 删入口目录；另一工作区不受影响 |
+| 反向验证 | 临时去掉 store 的 workspace → `e2e:artifacts-page` 红；临时去掉 main payload 的 workspace → 原生 E2E 红；均已还原 |
+
 ### 12.3 后续（不在本次交付）
 
 | 任务 | 说明 |
@@ -1686,6 +1699,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-22 产物锁/导出/Toast：`go test ./desktop/bridge` 198.9s、`e2e:toast-overlay:native` 全绿（陈旧死 pid 接管、活 pid READONLY、导出仍成功、toast 与原生视图不相交）；merge `cf4dd6e`。
 - 2026-11-22 白板/画布入口 + 空板契约：`test:board` 186 / `test:whiteboard` 126、`e2e:artifact-whiteboard:native`（含新建画布）与 Board 原生 E2E 全绿；merge `b88f88d`。
 - 2026-11-22 Design Mode Ask / 工具条：`e2e:artifact-design-toolbar:native` + `e2e:artifact-design-host:native` 全绿；Ask 改成页面内 toolbar 上方 composer，顶部 BoardAsk 不再出现；merge `f6dbb5d`。
+- 2026-11-22 产物删除/改名 workspace：`tsc`（renderer + electron）、`test:artifact-tab` 84、`test:store`、`e2e:artifacts-page` 34、`e2e:artifact-delete:native` 全绿；主树已重建 renderer/electron/bridge；merge `ccd17de`。
 - 2026-11-22 toolbar：`tsc`、`test:css`、`test-board` 123 / `test-whiteboard` 119 / `test-whiteboard-store` 8 / `test-artifact-design` 145、Design Toolbar / Design / Board / Whiteboard / Board-Ask / Design-Host 原生 E2E 全通过；Board/Whiteboard/Design 三条高度与居中一致，Ask 与图标键同皮肤。
 - 2026-11-22 白板默认空白：`test:whiteboard` 126 / `test:whiteboard-store` 12、`tsc` 全通过；`insertExampleTemplate` 可撤销、不直接发布。
 - 2026-11-22 合并后主树重建（vite + electron + bridge）并复跑：Whiteboard / Board / Design Toolbar 三条 Electron 原生 E2E 全通过。
