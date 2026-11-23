@@ -1720,6 +1720,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 2. 主会话先读 diff + 跑验收命令，再 rebase 到 `main` 合并；冲突由主会话处理，不把冲突丢回子智能体。
 3. 每次合并后重建 `vite build` + `build:electron` + `hai-bridge`，更新本表状态/commit/验证结果。
 4. P0-C 必须等 P0-A/P0-B 的 wire 契约稳定后再派，避免三路同时改 `src/lib/board.ts` / `ArtifactNodeView.tsx`。
+5. **P0-A 不能单独进 main**：schema 2 写盘后，旧前端 `lib/board.ts` 仍只认 schema 1，会整板拒载；P0-A 必须与 P0-C 的前端 schema 2 兼容读取同一批合并（P0-B 只加 IPC，可独立先合）。
 
 **更新日志**
 
