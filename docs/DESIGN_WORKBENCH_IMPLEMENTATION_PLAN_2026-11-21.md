@@ -1597,6 +1597,8 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | LiveView A2 | 广播不再写节点版本/不标 dirty（G4）；面板改稿成功显式 rebase（唯一写入口）；`onLivePublished` 只提示不自动跳（Q2） | `0a6184f`（同上） |
 | LiveView A3 | 宿主 Esc 分层（属性面板 → Ask → 退出 LiveView，菜单/弹窗优先）；inspector composer 几何抬升不盖胶囊；`escLayerOf` 3 项测试 | `f43c909`（同上） |
 | 多画布 MVP | 一块画布 = 一个 Board 产物；产物标签右键「画布模式」新建画布并钉当前版本/入口；Board 顶栏画布切换器（独立 Board 列表，不受产物页 q/type 筛选影响；当前画布优先文档标题）+ 新建空白画布；Artifacts 页新建画布（成功关页）；`artifact_cmd_board_create` 新产物（磁盘 + 版本库双冲突判据、失败回滚、双字段事件） | `1e6647c` + `47638e0` + `14c8d46` + `56225e5` + `7e5ff1a`（merge `70bfd98`） |
+| 产物锁 / 导出 / Toast | 死 pid LOCK 自动接管 + 退出释放（活的其他实例仍只读）；导出去掉写锁（只读快照 + 原子落盘）；Toast portal 到 body 并按「右栏左边界」夹居中，避开原生 WebContentsView | `8ab6a0e`（merge `cf4dd6e`） |
+| 白板/画布辨识 | 两页顶栏加 `data-doc-kind` 胶囊（白板/画布）；白板顶栏加可见「新建画布」；Board「从产物添加」改带文字；修 `boardFromWire` 对 bridge 默认空板（无 title）的误判，新建空白画布显式写 title | `ab79668`（merge `b88f88d`） |
 
 > P2-12/13 + LiveView 的单测、tsc、eslint、构建全绿（a11y 33 / gesture 48 / live-view 19 / board-store 43）。
 
@@ -1625,6 +1627,17 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | Artifacts E2E | `e2e:artifacts` 90 项全绿 |
 | 交互回归 | 当前画布改名后切换器显示文档标题；产物页筛选 HTML 不影响切换器列表；只读工作区两个「新建画布」均 disabled |
 
+### 12.2.2 产物锁 / 导出 / Toast / 白板入口验收（2026-11-22 21:4x）
+
+| 门槛 | 结果 |
+|---|---|
+| 陈旧锁 | 实测 `.artifacts/LOCK` pid 84156 已死；新逻辑自动接管并改写为 bridge pid；活的其他 pid 仍 READONLY；`shutdownAll` 释放自己的锁 |
+| 导出 | 活的其他实例持锁时仍可导出；三个格式 + 错误分支测试通过；输出仍原子 rename |
+| Toast | `e2e:toast-overlay:native` 全绿：1440×900 与 1000×820 下 toast 与右栏/原生视图矩形不相交，像素差证明左右两半都画出 |
+| 白板/画布 | `e2e:artifact-whiteboard:native` 全绿（含 [11]：白板类型 pill → 新建画布 → 空 Board → 带文字「从产物添加」）；Board E2E 全绿（含类型 pill/文字按钮） |
+| 构建/类型 | 主树 `vite build → build:electron → build:bridge` 退出 0；`npx tsc --noEmit` 0 |
+| 单测 | `go test ./desktop/bridge` 198.9s 全绿；`go vet ./desktop/bridge`；`test:board` 186 / `test:whiteboard` 126 全绿 |
+
 ### 12.3 后续（不在本次交付）
 
 | 任务 | 说明 |
@@ -1632,6 +1645,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | B1 画布内贴片 | 仍不做（Q1：A 上线 4 周后按数据决定） |
 | P2-5 端口/手柄命中区重叠 | fine pointer 下边中点端口 18px 与手柄 24px 有约 7px 重叠；不影响 E2E，记录待后续 |
 | 多画布「加入已有画布」下拉 | MVP 不做；右键「画布模式」= 新建画布，已有画布加产物继续用 Board 顶栏「添加产物」picker；文件夹/嵌套/跨工作区同样不做 |
+| 跨工作区全局产物库 | **未做**。当前版本库仍在 `<ws>/.artifacts`，产物 ID = hash(wsKey, entry)；要全局可见需迁库/全局索引 + 产物来源工作区 + 多窗口写序，属于下一项架构改动。本轮只修掉陈旧锁与导出的假限制 |
 | 工作区脏文件 | `free-stale-stack.mjs`、`.artifacts/` 未提交（按约定保留） |
 
 ### 12.4 Worktree / 合并规则
@@ -1658,6 +1672,8 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-22 P1-9：`test-artifact-design` 145 项、`go test ./desktop/bridge -run ArtifactDesign`、`tsc`、Design 原生 E2E 全通过。
 - 2026-11-22 P1-6：`test-board` 123 / `test-board-store` 22 / `test-board-ops` 25（113 断言）/ `test-board-ask` 13（58 断言）、`go test ./desktop/bridge -run 'ArtifactGet|ManifestKeys'`、`go test ./artifacts`、Board 原生 E2E 全通过；E2E 的框选/滚动探针改为等首帧，避免系统忙时假红。
 - 2026-11-22 多画布 MVP：`test:board-create` 51 项、`test:board` 183、`test:board-store` 43、`go test ./desktop/bridge` 193s、Board 原生 E2E 103 项、`e2e:artifacts` 90 项全绿；worktree `board-multi-canvas` 已合并并删除（merge `70bfd98`）。
+- 2026-11-22 产物锁/导出/Toast：`go test ./desktop/bridge` 198.9s、`e2e:toast-overlay:native` 全绿（陈旧死 pid 接管、活 pid READONLY、导出仍成功、toast 与原生视图不相交）；merge `cf4dd6e`。
+- 2026-11-22 白板/画布入口 + 空板契约：`test:board` 186 / `test:whiteboard` 126、`e2e:artifact-whiteboard:native`（含新建画布）与 Board 原生 E2E 全绿；merge `b88f88d`。
 - 2026-11-22 toolbar：`tsc`、`test:css`、`test-board` 123 / `test-whiteboard` 119 / `test-whiteboard-store` 8 / `test-artifact-design` 145、Design Toolbar / Design / Board / Whiteboard / Board-Ask / Design-Host 原生 E2E 全通过；Board/Whiteboard/Design 三条高度与居中一致，Ask 与图标键同皮肤。
 - 2026-11-22 白板默认空白：`test:whiteboard` 126 / `test:whiteboard-store` 12、`tsc` 全通过；`insertExampleTemplate` 可撤销、不直接发布。
 - 2026-11-22 合并后主树重建（vite + electron + bridge）并复跑：Whiteboard / Board / Design Toolbar 三条 Electron 原生 E2E 全通过。
