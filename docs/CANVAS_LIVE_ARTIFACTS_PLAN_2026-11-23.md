@@ -566,7 +566,7 @@ interface DesignSession {
 | I13 | 快照必须 `object-fit:contain` 等比例显示；frame 与 viewport 比例不同只 letterbox，不裁切/不拉伸 | CSS + 截图 E2E |
 | I14 | Design 选择集必须全部属于同一个 frame；跨 frame 选择在 UI 层拒绝（不是静默丢掉） | `ArtifactDesignPanel` 多选测试 |
 | I15 | 热切换前旧 hot 的未决文本编辑必须提交/取消；切换后新 hot 底下有快照，不出现空白帧 | 原生 E2E |
-| I16 | frame 尺寸独立于画布/viewport；任何节点不得自动撑满画布；初始 frame 宽高比 = viewport 宽高比 | 纯函数 + 几何 E2E |
+| I16 | frame 尺寸独立于画布/viewport；任何节点不得自动撑满画布；初始 frame 宽高比 = **整页图**（`viewport.w : documentHeight`），不是首屏 viewport 宽高比 | 纯函数 + 几何 E2E |
 
 ### 2.9 与版本 pin / follow、工作区的关系
 
