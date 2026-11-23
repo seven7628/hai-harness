@@ -16,6 +16,12 @@ import { useAppStore } from '../../store/useAppStore'
 import { useBoardStore } from '../../store/useBoardStore'
 import { screenToWorld } from '../../lib/whiteboard'
 import { BOARD_ARTIFACT_MIME, encodeBoardDrag, filterBoardArtifacts } from '../../lib/boardDrag'
+import {
+  DEFAULT_DEVICE_PRESET_ID,
+  DEVICE_PRESETS,
+  viewportForPreset,
+  type DevicePresetId,
+} from '../../lib/board'
 import { useOverlayOpen } from '../../lib/boardOverlay'
 import type { ArtifactListItem } from '../../transport/types'
 import { ChevronDownIcon } from '../whiteboard/icons'
@@ -41,6 +47,9 @@ export default function BoardPicker({ onClose }: { onClose: () => void }) {
   const items = useAppStore((s) => s.artifacts.items)
   const ready = useBoardStore((s) => s.ready)
   const [query, setQuery] = useState('')
+  // 新节点的设备（P0-C2）：默认桌面 —— 与拖入画布同一条缺省，也让"点添加"这个
+  // 最短路径保持原来的结果。选了手机就按手机的视口建节点（首帧比例也按它猜）。
+  const [device, setDevice] = useState<DevicePresetId>(DEFAULT_DEVICE_PRESET_ID)
   // artifactId → 选择的版本（0 = 跟随最新）。缺省 = latest（点击添加的老行为）。
   const [pins, setPins] = useState<Record<string, number>>({})
   /**
@@ -106,7 +115,13 @@ export default function BoardPicker({ onClose }: { onClose: () => void }) {
 
   const add = (a: ArtifactListItem): void => {
     const v = versionOf(a)
-    const id = useBoardStore.getState().addArtifactNode({ artifactId: a.id, version: v, entry: a.entry }, canvasCenter())
+    // 预设 → 视口（dpr/fit/capture 用缺省：整页 1x / responsive）。未知 id 返回 null，
+    // 这时不带 viewport（= 桌面），绝不把非法值写进文档。
+    const viewport = viewportForPreset(device) ?? undefined
+    const id = useBoardStore.getState().addArtifactNode(
+      { artifactId: a.id, version: v, entry: a.entry, ...(viewport ? { viewport } : {}) },
+      canvasCenter(),
+    )
     if (!id) {
       useAppStore.getState().showToast(t('bd.picker.addFail'), 'error')
       return
@@ -182,6 +197,24 @@ export default function BoardPicker({ onClose }: { onClose: () => void }) {
             }
           }}
         />
+      </div>
+      <div className="board-picker-device">
+        <label className="board-picker-device-label" htmlFor="board-picker-device">
+          {t('bd.device')}
+        </label>
+        <select
+          id="board-picker-device"
+          className="board-picker-device-select"
+          data-board-picker-device={device}
+          value={device}
+          aria-label={t('bd.device.presets')}
+          onChange={(e) => setDevice(e.target.value as DevicePresetId)}
+        >
+          {DEVICE_PRESETS.map((p) => (
+            <option key={p.id} value={p.id}>{p.label} · {p.w}×{p.h}</option>
+          ))}
+        </select>
+        <span className="board-picker-device-hint">{t('bd.picker.deviceHint')}</span>
       </div>
       {filtered.length ? (
         <div className="board-picker-list" role="list">

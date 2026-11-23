@@ -78,6 +78,202 @@ export const DEFAULT_ARTIFACT_VIEWPORT: Readonly<ArtifactViewport> = Object.free
   scrollY: 0,
 })
 
+// —— 设备预设（计划 §2.2）——
+//
+// 预设只是**视口模板**：它只提供 w/h。dpr / fit / capture 属于"这次怎么呈现"，
+// 换设备时必须原样保留 —— 用户选了 2x 或 Fill，换个宽度不该把这两项悄悄改回去。
+//
+// 为什么不把 label 也做成 i18n key：iPhone 16 / Pixel 8 是型号名，不是需要翻译的
+// 界面词；"自定义 / 整页"这类词才走 i18n。
+export type DevicePresetId =
+  | 'iphone-16'
+  | 'iphone-se'
+  | 'pixel-8'
+  | 'ipad-mini'
+  | 'ipad-pro-11'
+  | 'laptop'
+  | 'desktop'
+  | 'custom'
+
+export interface DevicePreset {
+  id: DevicePresetId
+  /** 型号名（不翻译）。 */
+  label: string
+  /** 设计视口宽（CSS px）。 */
+  w: number
+  /** 设计视口高（CSS px；整页截图里是最小视口高）。 */
+  h: number
+}
+
+/** 预设表与计划 §2.2 的表格逐行一致（顺序就是菜单顺序）。 */
+export const DEVICE_PRESETS: readonly DevicePreset[] = Object.freeze([
+  Object.freeze({ id: 'iphone-16', label: 'iPhone 16', w: 393, h: 852 }),
+  Object.freeze({ id: 'iphone-se', label: 'iPhone SE', w: 375, h: 667 }),
+  Object.freeze({ id: 'pixel-8', label: 'Pixel 8', w: 412, h: 915 }),
+  Object.freeze({ id: 'ipad-mini', label: 'iPad mini', w: 744, h: 1133 }),
+  Object.freeze({ id: 'ipad-pro-11', label: 'iPad Pro 11"', w: 834, h: 1194 }),
+  Object.freeze({ id: 'laptop', label: 'Laptop', w: 1280, h: 800 }),
+  Object.freeze({ id: 'desktop', label: 'Desktop', w: 1440, h: 900 }),
+] as DevicePreset[])
+
+/** 新建节点 / 拖入画布的缺省设备（计划 §2.2「默认桌面」）。 */
+export const DEFAULT_DEVICE_PRESET_ID: DevicePresetId = 'desktop'
+/** 「自定义」不是一个尺寸，而是一条入口：尺寸来自用户输入或上次的自定义值。 */
+export const DEVICE_CUSTOM_PRESET_ID: DevicePresetId = 'custom'
+/** 最近用过的自定义尺寸记住几个（内存，不落 schema）。 */
+export const DEVICE_RECENT_CUSTOM_MAX = 5
+
+/** 按 id 取预设；`custom` 与未知 id 都返回 undefined（尺寸得由调用方给）。 */
+export function devicePresetById(id: unknown): DevicePreset | undefined {
+  const key = String(id ?? '').trim()
+  if (!key) return undefined
+  return DEVICE_PRESETS.find((p) => p.id === key)
+}
+
+/** 视口当前对应哪个预设；不匹配任何预设 = `custom`。 */
+export function devicePresetOf(viewport: Pick<ArtifactViewport, 'w' | 'h'> | null | undefined): DevicePresetId {
+  if (!viewport) return DEVICE_CUSTOM_PRESET_ID
+  const hit = DEVICE_PRESETS.find((p) => p.w === viewport.w && p.h === viewport.h)
+  return hit ? hit.id : DEVICE_CUSTOM_PRESET_ID
+}
+
+/** 展示名：命中预设就是型号名，否则是 i18n 的「自定义」。 */
+export function deviceNameOf(viewport: Pick<ArtifactViewport, 'w' | 'h'> | null | undefined): string {
+  const preset = devicePresetById(devicePresetOf(viewport))
+  return preset ? preset.label : ''
+}
+
+/** 换设备时保留 dpr / fit / capture / scrollY；坏 current 一律退回缺省（不把坏值带进新文档）。 */
+function viewportBase(current?: ArtifactViewport | null): ArtifactViewport {
+  return normalizeArtifactViewport(current) ?? { ...DEFAULT_ARTIFACT_VIEWPORT }
+}
+
+/**
+ * 预设 → 新视口。**未知 preset 返回 null**：调用方据此什么都不做（文档保持不变）。
+ *
+ * `custom` 也不能凭空造尺寸，所以它保留 `current` 的 w/h（= 不改文档）。真正的新尺寸
+ * 走 `viewportForCustomSize`。
+ */
+export function viewportForPreset(
+  presetId: unknown,
+  current?: ArtifactViewport | null,
+): ArtifactViewport | null {
+  const base = viewportBase(current)
+  const key = String(presetId ?? '').trim()
+  if (key === DEVICE_CUSTOM_PRESET_ID) return base
+  const preset = devicePresetById(key)
+  if (!preset) return null
+  return { ...base, w: preset.w, h: preset.h }
+}
+
+/**
+ * 自定义尺寸 → 新视口。超出支持范围返回 null（**不夹**：把 5000 悄悄改成 4096 保存后
+ * 就再也回不去了，计划 §2.2 的 fail closed）。
+ */
+export function viewportForCustomSize(
+  w: unknown,
+  h: unknown,
+  current?: ArtifactViewport | null,
+): ArtifactViewport | null {
+  const width = Math.round(Number(w))
+  const height = Math.round(Number(h))
+  if (!Number.isInteger(width) || width < ARTIFACT_VIEWPORT_MIN_W || width > ARTIFACT_VIEWPORT_MAX_W) return null
+  if (!Number.isInteger(height) || height < ARTIFACT_VIEWPORT_MIN_H || height > ARTIFACT_VIEWPORT_MAX_H) return null
+  return { ...viewportBase(current), w: width, h: height }
+}
+
+/**
+ * 「最近的自定义尺寸」入栈：新的在前、按 w×h 去重、最多 `limit` 条。
+ *
+ * 纯内存（计划 §2.2：**不进 schema**）：这是菜单的便利项，不是文档内容 —— 写进
+ * board.json 会让同一份文档在不同的机器上打开时菜单不一样。
+ */
+export function pushRecentCustomSize(
+  list: readonly { w: number; h: number }[] | null | undefined,
+  size: { w: number; h: number },
+  limit = DEVICE_RECENT_CUSTOM_MAX,
+): { w: number; h: number }[] {
+  const w = Math.round(Number(size?.w))
+  const h = Math.round(Number(size?.h))
+  if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) return [...(list ?? [])]
+  const rest = (list ?? []).filter((it) => !(Math.round(it.w) === w && Math.round(it.h) === h))
+  return [{ w, h }, ...rest].slice(0, Math.max(1, limit))
+}
+
+/**
+ * 节点头部要显示的两个数：宽 = `viewport.w`，高 = **documentHeight**（不是 viewport.h）。
+ *
+ * 快照还没回来（或这一版没有图）时退回设计视口高并标 `fullPage:false`：宁可先说
+ * 「393×852」也不能编一个文档高度。frame 尺寸永远不参与（计划 §3.1.2：用户关心的是
+ * "页面多宽"，不是"框多大"）。
+ */
+export function viewportSizeInfo(
+  viewport: Pick<ArtifactViewport, 'w' | 'h'> | null | undefined,
+  documentHeight?: number | null,
+): { w: number; h: number; fullPage: boolean } {
+  const w = Math.round(Number(viewport?.w) || 0) || DEFAULT_ARTIFACT_VIEWPORT.w
+  const h = Math.round(Number(viewport?.h) || 0) || DEFAULT_ARTIFACT_VIEWPORT.h
+  const doc = Math.round(Number(documentHeight))
+  if (!Number.isFinite(doc) || doc <= 0) return { w, h, fullPage: false }
+  return { w, h: doc, fullPage: true }
+}
+
+/**
+ * 换设备预设后的 frame（计划 §3.1.3「换设备预设 → frame 变 = 预设」）。
+ *
+ * 只有在**宽度还是自动值**（`artifactFrameWidth(oldViewport.w)`）时才动 frame：
+ * 用户手缩过就只换视口、不动框（"我把卡片放大是为了看细节"，不是"我要改设计宽度"）。
+ * 判据只看宽度：整页快照回来后高度会变成整页比例（不再是 defaultArtifactFrameSize 的
+ * 猜测值），但宽度仍然是那个自动值 —— 用高度判会把每个已截图的节点都误判成"手缩过"。
+ */
+export function frameForPresetChange(
+  frame: Pick<BoardFrame, 'x' | 'y' | 'w' | 'h'>,
+  oldViewport: ArtifactViewport,
+  newViewport: ArtifactViewport,
+): { x: number; y: number; w: number; h: number } | null {
+  if (Math.round(frame.w) !== artifactFrameWidth(oldViewport.w)) return null
+  const size = defaultArtifactFrameSize(newViewport)
+  if (Math.round(frame.w) === size.w && Math.round(frame.h) === size.h) return null
+  // 围着中心换尺寸：设备菜单是在"这个落点"上换设备，卡片不该跳走。
+  const cx = frame.x + frame.w / 2
+  const cy = frame.y + frame.h / 2
+  return {
+    x: Math.round(cx - size.w / 2),
+    y: Math.round(cy - size.h / 2),
+    w: size.w,
+    h: size.h,
+  }
+}
+
+/**
+ * `⌥` + 拖手柄：画框宽度**就是**新的设计宽度（计划 §3.1.3 的 reflow）。
+ *
+ * 返回 null = 文档不变：默认拖手柄只缩快照，`⌥` 才改 viewport —— 这条判据必须共享，
+ * 否则两个入口迟早不一致。
+ *
+ * `fromFrameW` 是**这次拖动开始时**的 frame 宽（画布的手势起点）。只看"拖动有没有改
+ * 宽度"：只拉高/拉低时设计宽度没变，不该把 393 的页面按 322 的画框重排一遍。
+ * 缺省（没有手势上下文）时只看 `frame.w !== viewport.w`。
+ *
+ * `h` 保持不动：整页截图里 `h` 只是**最小视口高**，真正的高度来自 documentHeight。
+ * 跟着 frame 高度改 h 会让 `100vh` 的页面在"只是把卡片拉宽"时突然换一个首屏高度 ——
+ * 那是用户没要求的重排（计划里 "viewport.h 视情况" 的那条"情况"：不适用）。
+ */
+export function viewportAfterAltResize(
+  current: ArtifactViewport | null | undefined,
+  frame: Pick<BoardFrame, 'w' | 'h'>,
+  fromFrameW?: number | null,
+): ArtifactViewport | null {
+  const base = viewportBase(current)
+  const w = Number(frame?.w)
+  if (!Number.isFinite(w) || w <= 0) return null
+  const from = Number(fromFrameW)
+  if (Number.isFinite(from) && from > 0 && Math.abs(Math.round(w) - Math.round(from)) < 1) return null
+  const next = clampInt(w, ARTIFACT_VIEWPORT_MIN_W, ARTIFACT_VIEWPORT_MAX_W)
+  if (next === base.w) return null
+  return { ...base, w: next }
+}
+
 function clampInt(v: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, Math.round(v)))
 }
@@ -160,6 +356,10 @@ export function snapshotViewportOf(viewport: ArtifactViewport): ArtifactViewport
  * 与计划 §2.5 的 RenderKey 同口径：frame **不进键**（改节点大小只改显示，不重截）；
  * 版本必须是 effective（0 = follow latest 时由调用方先解析），否则所有跟随最新的
  * 节点会共用一个 `v0` 槽位。effective 为 0 / 缺字段时返回空串 = 不缓存、不请求。
+ *
+ * `fit` 也不进键：Responsive / Fit / Fill 是**纯 CSS 取景**（contain / cover），
+ * 同一张整页图换个取景方式不需要重新截一次（计划 §2.5 的 RenderKeyParts 里同样没有
+ * fit）。把 fit 写进键的后果是"点一下 Fill 就全画布重截一遍"。
  */
 export function snapshotKeyFor(parts: {
   artifactId: string
@@ -180,7 +380,6 @@ export function snapshotKeyFor(parts: {
     vp.w,
     vp.h,
     vp.dpr,
-    vp.fit,
     vp.capture,
     vp.scrollY,
     parts.scheme === 'dark' ? 'dark' : 'light',

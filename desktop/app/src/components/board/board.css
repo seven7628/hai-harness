@@ -37,8 +37,19 @@
 .board-title:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); }
 .board-title:focus-visible { outline: 1px solid var(--accent-border); outline-offset: -1px; }
 .board-title.is-empty { color: var(--ink-3); font-weight: 460; }
-/* 描述比标题小一档、弱一档：同一个顶栏里两级信息，不靠第二条结构栏。 */
-.board-subtitle-main { max-width: 26vw; color: var(--ink-3); font-size: 11.5px; font-weight: 460; }
+/* 描述比标题小一档、弱一档：同一个顶栏里两级信息，不靠第二条结构栏。
+   min-width:0 + ellipsis 是**硬要求**：长描述一旦不可收缩，右侧动作组（关闭/导出/Ask）
+   会被挤出窗口（P0-D 实测：1440 下 close 落到 x≈1474，点不到）。 */
+.board-subtitle-main {
+  min-width: 0;
+  max-width: 26vw;
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  font-weight: 460;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .board-title-input {
   box-sizing: border-box;
   min-width: 90px;
@@ -52,8 +63,20 @@
   font-size: 13px;
   font-weight: 560;
 }
-.board-title-input.board-subtitle-main { font-size: 11.5px; font-weight: 460; }
+.board-title-input.board-subtitle-main { min-width: 0; font-size: 11.5px; font-weight: 460; }
 .board-title-input:focus { outline: none; }
+
+/* —— 顶栏的宽度分配（P0-D 回归）——
+ *
+ * 症状：长描述把右侧动作组（关闭 / 导出 / Ask）挤出窗口。原因是动作组默认
+ * `flex: 0 1 auto`：被压到比自身内容还窄之后，按钮从组的右边溢出，越过窗口边界。
+ *
+ * 规则：**右组永不收缩**（它是整页的出口，必须在窗口里），宽度压力全部由左组承担 ——
+ * 左组里的标题/描述都是 min-width:0 + 省略号，真的挤不下时先丢的是文字而不是按钮。
+ * 这里**不加** overflow:hidden：画布切换器的下拉菜单挂在左组内部，裁掉就点不开了。
+ */
+.board-topbar-left { flex: 1 1 auto; min-width: 0; }
+.board-topbar-actions { flex: 0 0 auto; }
 
 /* 画布是 role=application 的键盘落点：focus 环画在边框内侧，不改变布局。 */
 .board-canvas:focus { outline: none; }
@@ -1465,4 +1488,202 @@
 
 .board-canvas-empty {
   padding: 7px 9px;
+}
+/* —— 设备 / 取景（P0-C2，计划 §3.1.1–3.1.3） ——
+ *
+ * 取景三档**只**改 object-fit：
+ *   responsive / fit → contain（默认：整页等比放进卡片，letterbox，不裁切）
+ *   fill             → cover（只有用户显式选了 Fill 才裁切）
+ * 永远 `object-position: top center`：裁切时保留页面顶部（标题、导航），而不是中间。
+ */
+.board-node-shot[data-fit='responsive'] img,
+.board-node-shot[data-fit='fit'] img {
+  object-fit: contain;
+}
+
+.board-node-shot[data-fit='fill'] img {
+  object-fit: cover;
+}
+
+/* 卡头的尺寸胶囊 = 设备菜单的入口：`iPhone 16 · 393×3000 · 整页`。
+   窄卡片上宁可省略号，也不把版本徽标挤出卡头（header 是 flex，标签先让位）。 */
+.board-node-device {
+  display: flex;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.board-node-size {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 190px;
+  padding: 1px 6px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.board-node-size:hover { border-color: var(--accent-border); color: var(--ink); }
+.board-node-size:focus-visible { outline: 1px solid var(--accent-border); outline-offset: 1px; }
+.board-node-size[aria-expanded='true'] { border-color: var(--accent-border); color: var(--ink); }
+
+/* 取景徽标（Responsive / Fit / Fill）：只读，点开设备菜单才能改。 */
+.board-node-fit {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  color: var(--ink-3);
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+.board-node-fit.is-fill {
+  background: color-mix(in srgb, #e0a34a 18%, transparent);
+  color: color-mix(in srgb, #e0a34a 78%, var(--ink));
+}
+
+/* 窄卡片（< 300px）由组件决定不渲染取景徽标（ArtifactNodeView 的 FIT_BADGE_MIN_W）：
+   尺寸胶囊优先保留 —— "页面多宽 / 多高"是计划 §3.1.2 要求始终可见的那条信息。
+   不用 @container：容器查询会给每个节点加一层 layout containment（整块画布几百个节点，
+   叠加顺序会跟着变），而这只是一个显隐判断。 */
+
+/* 设备菜单（portal，屏幕坐标，不吃画布缩放）。 */
+.board-device-menu {
+  z-index: 60;
+  box-sizing: border-box;
+  max-height: min(70vh, 460px);
+  overflow: auto;
+  padding: 5px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: 10px;
+  background: var(--paper-2);
+  box-shadow: 0 14px 36px color-mix(in srgb, #000 26%, transparent);
+  color: var(--ink);
+  font-size: 11.5px;
+}
+.board-device-group { display: flex; flex-direction: column; }
+.board-device-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.board-device-item:hover { background: color-mix(in srgb, var(--ink) 7%, transparent); }
+.board-device-item.on { background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--ink); }
+.board-device-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.board-device-dim {
+  flex: 0 0 auto;
+  color: var(--ink-3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.board-device-sep { height: 1px; margin: 5px 6px; background: var(--ink-line); }
+.board-device-custom { display: flex; flex-direction: column; gap: 6px; padding: 3px 7px 5px; }
+.board-device-custom-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.board-device-custom-row { display: flex; align-items: flex-end; gap: 6px; }
+.board-device-field { display: flex; flex-direction: column; gap: 2px; color: var(--ink-3); font-size: 10px; }
+.board-device-field input {
+  box-sizing: border-box;
+  width: 62px;
+  padding: 3px 5px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: 5px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.board-device-field input:focus { outline: 1px solid var(--accent-border); outline-offset: 0; }
+.board-device-apply {
+  padding: 4px 9px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: 6px;
+  background: var(--paper-3);
+  color: var(--ink);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.board-device-apply:hover { border-color: var(--accent-border); }
+.board-device-hint { margin: 0; color: var(--ink-3); font-size: 10px; }
+.board-device-hint.is-bad { color: #ff9b8a; }
+.board-device-recent { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.board-device-chip {
+  padding: 2px 6px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.board-device-chip:hover { border-color: var(--accent-border); color: var(--ink); }
+
+/* 选区工具条里的「设备」按钮：与其它工具栏按钮同高，但带一个下拉指示。 */
+.board-sel-device .board-device-trigger::after { content: '▾'; margin-left: 4px; font-size: 9px; opacity: 0.7; }
+
+/* ⌥ 缩放的即时提示：贴在缩放框左上角（世界坐标里，跟着卡片缩放）。 */
+/* 提示挂在世界层里（跟着卡片缩放），所以尺寸要除以 k 才能保持屏幕上的可读性 ——
+   与 `.board-resize-h` 用 calc(8px / var(--wb-k)) 同一个理由。 */
+.board-resize-alt {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform: translateY(-140%);
+  padding: calc(1px / var(--wb-k)) calc(6px / var(--wb-k));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 88%, transparent);
+  color: var(--paper);
+  font-size: calc(10px / var(--wb-k));
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/* 产物选择器里的设备下拉（新节点用）。 */
+.board-picker-device {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--ink-line);
+}
+.board-picker-device-label { flex: 0 0 auto; color: var(--ink-3); font-size: 10.5px; }
+.board-picker-device-select {
+  flex: 0 0 auto;
+  max-width: 190px;
+  padding: 3px 5px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: 6px;
+  background: var(--paper-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: 11px;
+}
+.board-picker-device-select:focus { outline: 1px solid var(--accent-border); outline-offset: 0; }
+.board-picker-device-hint {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

@@ -29,6 +29,7 @@ import {
   effectiveVersionFor,
   emptyBoard,
   entryHealthOf,
+  frameForPresetChange,
   initialFrameSizeFor,
   isArtifactNode,
   isDefaultArtifactFrame,
@@ -42,10 +43,12 @@ import {
   snapshotKeyFor,
   snapshotViewportOf,
   versionHealthOf,
+  viewportAfterAltResize,
   type ArtifactNode,
   type ArtifactNodeHealth,
   type ArtifactNodeMeta,
   type ArtifactViewport,
+  type ArtifactViewportFit,
   type BoardDoc,
   type BoardElement,
   type BoardFrame,
@@ -185,6 +188,14 @@ export interface BoardState {
   note: string
   version?: number
   versionId?: string
+  /**
+   * 读到的是 schema 1 的旧板（bridge `board_get` 的 `schemaUpgraded`）。
+   *
+   * **只做信息**：读兼容、写 2 是 bridge 与 boardToWire 的事，读到一个旧板不等于用户改了
+   * 它 —— 拿到这个标记就自动保存会让"打开一块板"直接产生一个新版本（计划 §4.6.4 只要求
+   * 前端知道这件事）。保存成功后清掉。
+   */
+  schemaUpgraded: boolean
   /** ArtifactNode 封面：`${artifactId}@${version}` → dataUrl。取不到就留占位。 */
   covers: Record<string, string>
   /**
@@ -444,6 +455,35 @@ export interface BoardState {
   pinNodeToLatest: (nodeId: string) => boolean
   /** 入口失效的恢复动作：把节点的 entry 换成一块还存在的板（进历史、标脏）。 */
   setNodeEntry: (nodeId: string, entry: string) => void
+
+  // —— 设置视口 / 取景（P0-C2，计划 §2.2 / §3.1.1–3.1.3）——
+
+  /**
+   * 换设备 / 改自定义尺寸：写 `artifact.viewport` 的 w/h，**其余字段原样保留**。
+   *
+   * 一次调用 = **一条**历史（多选也只有一个 undo）+ 一次正常保存；节点里的旧视口快照
+   * 随之失效（见实现里的 pruneSnapshotsOf，删掉"已经没有节点引用"的键）。尺寸非法
+   * （超范围 / 非整数）一律不动文档并返回 false —— 静默夹到边界会把用户输入的 5000
+   * 永久改成 4096。
+   *
+   * frame 只在"宽度还是自动值"时跟着换（frameForPresetChange）：手缩过的卡片只换
+   * 视口、不挪尺寸 —— 用户放大卡片是为了看细节，不是要改设计宽度。
+   */
+  setNodeViewport: (ids: readonly string[], size: { w: number; h: number }) => boolean
+
+  /** 取景方式（Responsive / Fit / Fill）：纯 CSS，一次历史，**不重截**（fit 不在快照键里）。 */
+  setNodeFit: (ids: readonly string[], fit: ArtifactViewportFit) => boolean
+
+  /**
+   * `⌥` + 拖手柄松手时调用：把被缩放的节点视口宽度改成新 frame 宽度（reflow）。
+   *
+   * `fromW` = 这次拖动开始时该节点的 frame 宽：只拉高/拉低（宽没变）时视口不动，
+   * 判据与鼠标无关（viewportAfterAltResize 是纯函数，Node 里可直接钉住）。
+   *
+   * 手势期间 frame 已经由 setNodeFrames 落好（且已经 beginGesture），所以这里**不再**
+   * 开一条历史：撤销一次要同时回到"原来的框 + 原来的视口"。
+   */
+  applyAltResizeViewports: (updates: readonly { id: string; fromW: number }[]) => boolean
 }
 
 // —— 文档令牌（不放进 state：它只决定回包能不能落地，不该触发重渲）——
@@ -946,6 +986,48 @@ function clearSnapshots(): { snapshots: Record<string, BoardSnapshot>; snapshotE
 }
 
 /**
+ * 丢掉某个产物**已经没有节点引用**的整页快照（P0-C2：换设备 / `⌥` reflow 之后的旧视口键）。
+ *
+ * 为什么不是"把这个产物的快照全删"：一块板上同一个产物常按两三个视口并排（手机 + 桌面），
+ * 换其中一个节点的设备时把另一个节点的图也扔掉，它就得重截一次 —— 那是纯浪费。
+ * 判据是"当前板上谁在用这把键"：两种配色都算在用（切主题不该多截一张）。
+ *
+ * 换视口本身就换了键，新键自然会重截；这里清的是再也用不到的旧键，避免旧图一直占内存。
+ */
+function pruneSnapshotsOf(artifactId: string): void {
+  const id = String(artifactId ?? '').trim()
+  if (!id) return
+  const s = useBoardStore.getState()
+  const items = useAppStore.getState().artifacts.items
+  const keep = new Set<string>()
+  for (const node of s.board.nodes) {
+    if (!isArtifactNode(node) || node.artifact.artifactId !== id) continue
+    const version = effectiveVersionFor(node.artifact, items, id, s.artifactNodeMeta[node.id]?.latest)
+    const viewport = effectiveArtifactViewport(node.artifact.viewport, node.frame)
+    for (const scheme of ['light', 'dark'] as const) {
+      const key = snapshotKeyFor({ artifactId: id, version, entry: node.artifact.entry, viewport, scheme })
+      if (key) keep.add(key)
+    }
+  }
+  const prefix = `${id}|`
+  let dropped = false
+  const snapshots: Record<string, BoardSnapshot> = {}
+  for (const [k, v] of Object.entries(s.snapshots)) {
+    if (k.startsWith(prefix) && !keep.has(k)) { dropped = true; continue }
+    snapshots[k] = v
+  }
+  const snapshotErrors: Record<string, string> = {}
+  for (const [k, v] of Object.entries(s.snapshotErrors)) {
+    if (k.startsWith(prefix) && !keep.has(k)) { dropped = true; continue }
+    snapshotErrors[k] = v
+  }
+  for (const k of [...snapshotFailed]) {
+    if (k.startsWith(prefix) && !keep.has(k)) { snapshotFailed.delete(k); dropped = true }
+  }
+  if (dropped) useBoardStore.setState({ snapshots, snapshotErrors })
+}
+
+/**
  * 排一次 artifact 保存。
  *
  * 只有 `artifact=true`（内容真的变了）才排：视口平移/缩放不发布新版本，否则拖一次
@@ -1001,6 +1083,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
     error: '',
     conflict: false,
     note: '',
+    schemaUpgraded: false,
     covers: {},
     snapshots: {},
     snapshotErrors: {},
@@ -1051,6 +1134,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
         needFit: false,
         version: req.version > 0 ? req.version : undefined,
         versionId: undefined,
+        schemaUpgraded: false,
         // 换板 = 旧健康表作废：nodeId 只在它自己那块板上唯一，留着会让顶部计数把
         // 上一块板的节点算进来（而且新板的节点还没检查过）。
         artifactNodeHealth: {},
@@ -1099,6 +1183,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
         conflictVersion: undefined,
         version: r.version ?? req.version,
         ...(r.versionId ? { versionId: r.versionId } : {}),
+        // 读到旧 schema = 只是信息（保存时会写 2）。**不**因为它是旧板就自动存盘：
+        // 那会让"打开看一眼"产生一个新版本（计划 §4.6.4）。
+        schemaUpgraded: r.schemaUpgraded === true,
         selection: [],
         needFit: !savedViewport,
       })
@@ -1146,6 +1233,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
         conflictVersion: undefined,
         version: r.version ?? prev.version,
         ...(r.versionId ? { versionId: r.versionId } : {}),
+        schemaUpgraded: r.schemaUpgraded === true,
         error: '',
         note: '',
       })
@@ -1264,6 +1352,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
           dirty: cur.board === boardAtSave && cur.viewport === viewportAtSave ? false : cur.dirty,
           ...(nextVersion ? { version: nextVersion } : {}),
           ...(r.versionId ? { versionId: r.versionId } : {}),
+          // 保存成功 = 磁盘上已经是 schema 2（写一律 2），"读到旧板"这条信息就过期了。
+          schemaUpgraded: false,
         })
         if (saveQueued) {
           saveQueued = false
@@ -2328,6 +2418,81 @@ export const useBoardStore = create<BoardState>((set, get) => {
       }
       commitBoard(board)
       void get().refreshNodeHealth()
+    },
+
+    setNodeViewport: (ids, size) => {
+      const s = get()
+      if (!s.ready || !ids.length) return false
+      const want = new Set(ids)
+      const touched = new Set<string>()
+      const nodes = s.board.nodes.map((n) => {
+        if (!want.has(n.id) || !isArtifactNode(n)) return n
+        // 旧视口按 effective 取：schema 1 的节点没有 viewport，它的设计视口就是 frame ——
+        // 拿 undefined 做基准会把 dpr/fit/capture 全丢掉（用户选的 Fill 会变回 Responsive）。
+        const cur = effectiveArtifactViewport(n.artifact.viewport, n.frame)
+        // normalize 是唯一的合法性闸：超范围 / 非整数 → null → **整条不动**（fail closed）。
+        const next = normalizeArtifactViewport({ ...cur, w: size?.w, h: size?.h })
+        if (!next || (next.w === cur.w && next.h === cur.h)) return n
+        touched.add(n.artifact.artifactId)
+        return {
+          ...n,
+          // 手缩过的卡片不挪：frameForPresetChange 只在宽度还是自动值时给新矩形。
+          frame: frameForPresetChange(n.frame, cur, next) ?? n.frame,
+          artifact: { ...n.artifact, viewport: next },
+        }
+      })
+      if (!touched.size) return false
+      // 一次点击 = 一条历史（多选也是），并走正常保存；不是"每个节点一条 undo"。
+      commitBoard({ ...s.board, nodes })
+      for (const id of touched) pruneSnapshotsOf(id)
+      return true
+    },
+
+    setNodeFit: (ids, fit) => {
+      const s = get()
+      if (!s.ready || !ids.length) return false
+      if (fit !== 'responsive' && fit !== 'fit' && fit !== 'fill') return false
+      const want = new Set(ids)
+      let changed = false
+      const nodes = s.board.nodes.map((n) => {
+        if (!want.has(n.id) || !isArtifactNode(n)) return n
+        const cur = effectiveArtifactViewport(n.artifact.viewport, n.frame)
+        if (cur.fit === fit) return n
+        changed = true
+        // 取景是纯 CSS：不碰 frame、不碰快照键（fit 不在键里）→ 不会触发重截。
+        return { ...n, artifact: { ...n.artifact, viewport: { ...cur, fit } } }
+      })
+      if (!changed) return false
+      commitBoard({ ...s.board, nodes })
+      return true
+    },
+
+    applyAltResizeViewports: (updates) => {
+      const s = get()
+      if (!s.ready || !updates.length) return false
+      const fromW = new Map(updates.map((u) => [u.id, u.fromW]))
+      const touched = new Set<string>()
+      const nodes = s.board.nodes.map((n) => {
+        if (!fromW.has(n.id) || !isArtifactNode(n)) return n
+        const cur = effectiveArtifactViewport(n.artifact.viewport, n.frame)
+        // 判据是纯函数（viewportAfterAltResize）：宽度没变 = 默认拖手柄 = 只缩快照。
+        const next = viewportAfterAltResize(cur, n.frame, fromW.get(n.id))
+        if (!next) return n
+        touched.add(n.artifact.artifactId)
+        return { ...n, artifact: { ...n.artifact, viewport: next } }
+      })
+      if (!touched.size) return false
+      const board: BoardDoc = { ...s.board, nodes }
+      if (gestureBase) {
+        // 手势里：frame 已经由 setNodeFrames 落好，endGesture 会用 gestureBase 记一条历史。
+        // 这里再 commitBoard 会变成"撤销两次才回到原样"。
+        set({ board, dirty: s.ready ? true : s.dirty })
+        if (s.open && s.ready) scheduleSave(true)
+      } else {
+        commitBoard(board)
+      }
+      for (const id of touched) pruneSnapshotsOf(id)
+      return true
     },
   }
 })

@@ -1086,6 +1086,146 @@ test('首帧比例：整页图回来才调；只改自动首帧；手缩过的�
   assert.equal(st().applyInitialSnapshotAspect('missing', 3000), false, '不存在的节点 → false')
 })
 
+test('setNodeViewport：换设备 = 一条历史 + 保留 dpr/fit + 旧快照失效 + 正常保存', async () => {
+  reset()
+  await openA()
+  const before = st().board.nodes.find((n) => n.id === 'n1')
+  assert.equal(before.artifact.viewport, undefined, '前提：schema 1 的节点没有 viewport')
+  // 先给这个节点一张"当前视口"的整页图（schema 1 的 effective 视口 = frame）。
+  const vp0 = { w: 240, h: 160, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 }
+  const snap = await st().loadSnapshot({ artifactId: 'art_x', version: 3, entry: 'index.html', viewport: vp0, scheme: 'dark' })
+  assert.ok(snap && Object.keys(st().snapshots).length === 1, '前提：有一张当前视口的整页图')
+
+  const pastBefore = st().past.length
+  calls.save.length = 0
+  // iPhone 16（393×852）：以 effective 视口为基准，dpr / fit / capture 原样保留。
+  assert.equal(st().setNodeViewport(['n1'], { w: 393, h: 852 }), true)
+  const after = st().board.nodes.find((n) => n.id === 'n1')
+  assert.deepEqual(after.artifact.viewport,
+    { w: 393, h: 852, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 },
+    'viewport 落成预设尺寸，其余字段不动')
+  assert.deepEqual({ w: after.frame.w, h: after.frame.h }, { w: 322, h: 698 },
+    '宽度还是自动值 → frame 跟到手机首帧比例')
+  assert.equal(st().past.length, pastBefore + 1, '一次换设备只进一条历史')
+  assert.equal(st().dirty, true, '换设备是文档编辑（会保存）')
+  assert.deepEqual(st().snapshots, {}, '旧视口的整页图被清掉（新视口要重截）')
+  await sleep(1300)
+  assert.equal(calls.save.length, 1, '走既有的防抖保存')
+  const wireNode = calls.save[0].board.nodes.find((n) => n.id === 'n1')
+  assert.deepEqual(wireNode.artifact.viewport, after.artifact.viewport, 'board.json 里带着新视口')
+
+  // 撤销：视口与 frame 一起回来（仍然只有一条历史）。
+  st().undo()
+  const undone = st().board.nodes.find((n) => n.id === 'n1')
+  assert.equal(undone.artifact.viewport, undefined, '撤销回到 schema 1 的"没有 viewport"')
+  assert.deepEqual(undone.frame, before.frame, 'frame 也一起回滚')
+})
+
+test('setNodeViewport：非法尺寸不动文档；手缩过的 frame 不挪；多选只有一条历史', async () => {
+  reset()
+  await openA()
+  const past = st().past.length
+  for (const bad of [{ w: 100, h: 500 }, { w: 5000, h: 900 }, { w: 393, h: 9000 }, { w: NaN, h: 900 }, { w: 393.5, h: 900 }]) {
+    assert.equal(st().setNodeViewport(['n1'], bad), false, `非法尺寸 ${JSON.stringify(bad)} → false`)
+  }
+  assert.equal(st().past.length, past, '一次都没进历史')
+  assert.equal(st().board.nodes.find((n) => n.id === 'n1').artifact.viewport, undefined, '文档一个字都没改')
+
+  // 用户手缩过宽度 → 只换视口，不挪卡片（"放大是为了看细节"，不是改设计宽度）。
+  st().setNodeFrame('n1', { x: 0, y: 0, w: 500, h: 400 })
+  assert.equal(st().setNodeViewport(['n1'], { w: 393, h: 852 }), true)
+  const manual = st().board.nodes.find((n) => n.id === 'n1')
+  assert.deepEqual(manual.frame, { x: 0, y: 0, w: 500, h: 400 }, '手缩过的 frame 原样保留')
+  assert.equal(manual.artifact.viewport.w, 393, '视口仍然改了')
+
+  // 多选：两个产物节点一起换设备（一个邀请，两条改动，一条历史）。
+  const id2 = st().addArtifactNode({ artifactId: 'art_y', version: 1, entry: 'index.html' }, { x: 0, y: 0 })
+  assert.ok(id2, '第二个产物节点加得进来')
+  const past2 = st().past.length
+  assert.equal(st().setNodeViewport([id2, 'n1'], { w: 412, h: 915 }), true)
+  const n1 = st().board.nodes.find((n) => n.id === 'n1')
+  const n2 = st().board.nodes.find((n) => n.id === id2)
+  assert.equal(n1.artifact.viewport.w, 412, '第一个节点也换了')
+  assert.equal(n2.artifact.viewport.w, 412, '第二个节点换了')
+  assert.equal(st().past.length, past2 + 1, '多选换设备仍然只有一条历史（撤销一次全回来）')
+
+  // 非产物 id / 空数组 / 不存在的 id：静默 no-op。
+  assert.equal(st().setNodeViewport([], { w: 393, h: 852 }), false, '空选区 → false')
+  assert.equal(st().setNodeViewport(['c1'], { w: 393, h: 852 }), false, '普通元素不是产物 → false')
+  assert.equal(st().setNodeViewport(['missing'], { w: 393, h: 852 }), false, '不存在的节点 → false')
+  assert.equal(st().setNodeViewport(['n1'], { w: 412, h: 915 }), false, '值没变 → false（不产生空历史）')
+})
+
+test('setNodeFit：fill 是文档编辑，但不重截（fit 不进快照键）', async () => {
+  reset()
+  await openA()
+  const reqs = calls.snapshot.length
+  assert.equal(st().setNodeFit(['n1'], 'fill'), true)
+  const n = st().board.nodes.find((x) => x.id === 'n1')
+  assert.equal(n.artifact.viewport.fit, 'fill', 'fill 写进文档')
+  assert.equal(n.artifact.viewport.w, 240, '取景不改视口尺寸')
+  assert.equal(st().dirty, true, '换取景要保存')
+  assert.equal(calls.snapshot.length, reqs, '换取景不发新截图（同一张整页图换 CSS）')
+  assert.equal(st().setNodeFit(['n1'], 'fill'), false, '重复设置 → false')
+  assert.equal(st().setNodeFit(['n1'], 'cover'), false, '非法取景 → false（只认 responsive/fit/fill）')
+
+  // 换设备保留 Fill（预设只带 w/h）。
+  st().setNodeViewport(['n1'], { w: 393, h: 852 })
+  assert.equal(st().board.nodes.find((x) => x.id === 'n1').artifact.viewport.fit, 'fill', '换设备保留 Fill')
+
+  // 撤销一次回到 fill 之前。
+  st().undo()
+  assert.equal(st().board.nodes.find((x) => x.id === 'n1').artifact.viewport.fit, 'fill', '撤销回滚到"换了设备但仍是 fill"')
+})
+
+test('⌥ 缩放：宽度变化才改视口；只拉高不改；与手势合成一条历史', async () => {
+  reset()
+  await openA()
+  // 先落一个显式视口（schema 1 的节点"design 宽度 = frame"，⌥ 缩放对它没有可写的东西：
+  // 老语义本来就是跟着 frame 走，这一点在末尾单独钉住）。
+  assert.equal(st().setNodeViewport(['n1'], { w: 393, h: 852 }), true)
+  const frameBefore = { ...st().board.nodes.find((x) => x.id === 'n1').frame }
+  const past = st().past.length
+  st().beginGesture()
+  st().setNodeFrame('n1', { x: 0, y: 0, w: 768, h: 700 })
+  assert.equal(st().applyAltResizeViewports([{ id: 'n1', fromW: 322 }]), true, '宽度变了 → 改视口')
+  st().endGesture()
+  const n = st().board.nodes.find((x) => x.id === 'n1')
+  assert.equal(n.artifact.viewport.w, 768, '⌥ 缩放：画框宽 = 新的设计宽度')
+  assert.equal(n.artifact.viewport.h, 852, 'h 不变（整页里只是最小视口高）')
+  assert.equal(n.artifact.viewport.dpr, 1, '其余字段保留')
+  assert.equal(st().past.length, past + 1, 'frame + viewport 合成一条历史')
+  st().undo()
+  const u = st().board.nodes.find((x) => x.id === 'n1')
+  assert.equal(u.artifact.viewport.w, 393, '撤销一次同时回滚视口宽')
+  assert.deepEqual(u.frame, frameBefore, '撤销一次同时回滚 frame')
+
+  // 只拉高（宽度没变）：视口不动 —— 否则把 393 的设计宽度按画框宽重排一遍。
+  st().beginGesture()
+  st().setNodeFrame('n1', { x: 100, y: 100, w: 322, h: 900 })
+  assert.equal(st().applyAltResizeViewports([{ id: 'n1', fromW: 322 }]), false, '宽度没变 → 不改视口')
+  st().endGesture()
+  assert.equal(st().board.nodes.find((x) => x.id === 'n1').artifact.viewport.w, 393, '设计宽度仍然是 393')
+
+  // 普通元素：⌥ 缩放与它无关。
+  assert.equal(st().applyAltResizeViewports([{ id: 'c1', fromW: 100 }]), false, '普通元素 → false')
+
+  // schema 1 的产物节点（没有显式视口）：它的设计宽度本来就等于 frame，
+  // ⌥ 缩放不需要写文档（新视口 = 新 frame，快照键自然会换）。
+  const legacy = st().addArtifactNode({ artifactId: 'art_z', version: 1, entry: 'index.html' }, { x: 0, y: 0 })
+  useBoardStore.setState({
+    board: {
+      ...st().board,
+      nodes: st().board.nodes.map((x) => (x.id === legacy && x.kind === 'artifact'
+        ? { ...x, artifact: { ...x.artifact, viewport: undefined } }
+        : x)),
+    },
+  })
+  st().setNodeFrame(legacy, { x: 0, y: 0, w: 700, h: 500 })
+  assert.equal(st().applyAltResizeViewports([{ id: legacy, fromW: 400 }]), false,
+    '没有显式视口的节点：effective 宽度已经跟 frame 走 → 不动文档')
+})
+
 /** 读 liveByBoard（测试辅助：键 = boardId）。 */
 function liveByBoardOf(boardId) {
   return st().liveByBoard[boardId]

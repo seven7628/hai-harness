@@ -824,6 +824,13 @@ export interface ArtifactBoardGetReply {
   versionId?: string
   entry?: string
   board?: Record<string, unknown>
+  /**
+   * 读到的是 schema 1 的旧板（bridge 读兼容、写 2；主进程只透传）。
+   *
+   * **只是信息**，不是"该保存了"：拿到它不自动发布新版本 —— 打开一块旧板是读，
+   * 不是一次编辑（计划 §4.6.4 的 `{doc, version, schemaUpgraded}` 语义）。
+   */
+  schemaUpgraded?: boolean
   error?: string
   code?: string
 }

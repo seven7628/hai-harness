@@ -28,6 +28,7 @@ import BoardLive from './BoardLive'
 import BoardPicker from './BoardPicker'
 import BoardTemplates from './BoardTemplates'
 import BoardCanvasSwitcher from './BoardCanvasSwitcher'
+import DeviceMenu from './DeviceMenu'
 import { useMenuKeys } from './useMenuKeys'
 import { useOverlayOpen } from '../../lib/boardOverlay'
 import { ChevronDownIcon, CloseIcon, CopyIcon, FitIcon, GridIcon, LockIcon, PlusIcon, RedoIcon, SparkleIcon, UndoIcon } from '../whiteboard/icons'
@@ -258,6 +259,7 @@ function SelectionBar() {
   const lang = useLang()
   const board = useBoardStore((s) => s.board)
   const selection = useBoardStore((s) => s.selection)
+  const ready = useBoardStore((s) => s.ready)
   const askOpen = useBoardStore((s) => s.askOpen)
   const items = useAppStore((s) => s.artifacts.items)
   const [verOpen, setVerOpen] = useState(false)
@@ -322,6 +324,8 @@ function SelectionBar() {
   const artifacts = picked.filter((n) => n && isArtifactNode(n))
   const onlyArtifacts = artifacts.length === picked.length
   const kind = onlyArtifacts ? 'artifact' : 'element'
+  // 设备菜单的目标：选区里的**全部**产物节点（多选 = 一起换设备，一条历史）。
+  const artifactIds = artifacts.map((n) => n!.id)
   // 版本文案的唯一实现（与 ArtifactNodeView 同一套）：follow latest 时显示解析后的
   // effective 版本，拿不到 latest 就说明"等待"，绝不显示成 v0。
   const versionLabel = (ref: { version: number }, artifactId: string): string => {
@@ -461,6 +465,17 @@ function SelectionBar() {
       onKeyDown={onToolbarKeyDown}
     >
       <span className="hai-toolbar-label" data-board-selection-label={kind}>{label}</span>
+      {/* 设备与取景（P0-C2）：产物选区才有意义。多选 = 应用到**所有**选中的产物节点
+          （store 一次调用 = 一条历史）；混选里的元素节点由 store 忽略。 */}
+      {artifacts.length ? (
+        <DeviceMenu
+          ids={artifactIds}
+          variant="bar"
+          className="board-sel-device"
+          disabled={!ready}
+          disabledHint={t('bd.loading')}
+        />
+      ) : null}
       {single ? (
         <>
           <button

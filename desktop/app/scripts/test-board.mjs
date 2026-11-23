@@ -16,7 +16,7 @@
 // 用法：cd desktop/app && npm run test:board
 // 退出码：全通过 0；任一断言失败非 0。
 import { build } from 'esbuild'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
@@ -673,15 +673,19 @@ function viewportCases() {
 function snapshotCases() {
   const base = { artifactId: 'art_a', version: 7, entry: './artifacts/landing/index.html', viewport: PHONE, scheme: 'light' }
   const key = bd.snapshotKeyFor(base)
-  assert(key === 'art_a|7|artifacts/landing/index.html|393|852|1|responsive|full|0|light',
-    '快照键 = artifact|effective version|入口|视口(含 dpr)|scheme（入口归一化）')
+  assert(key === 'art_a|7|artifacts/landing/index.html|393|852|1|full|0|light',
+    '快照键 = artifact|effective version|入口|视口(含 dpr)|capture|scrollY|scheme（入口归一化）')
   assert(key === bd.snapshotKeyFor({ ...base }), '同样的参数得到同一个键（缓存命中的前提）')
   assert(key !== bd.snapshotKeyFor({ ...base, version: 8 }), '版本进键（旧版本图不能挂到新版本）')
   assert(key !== bd.snapshotKeyFor({ ...base, entry: 'artifacts/other/index.html' }), '入口进键')
   assert(key !== bd.snapshotKeyFor({ ...base, scheme: 'dark' }), '配色进键（深浅主题是两张图）')
   assert(key !== bd.snapshotKeyFor({ ...base, viewport: { ...PHONE, dpr: 2 } }), 'dpr 进键')
   assert(key !== bd.snapshotKeyFor({ ...base, viewport: { ...PHONE, w: 394 } }), '视口宽进键')
-  assert(key !== bd.snapshotKeyFor({ ...base, viewport: { ...PHONE, fit: 'fit' } }), 'fit 进键')
+  // P0-C2：取景（Responsive/Fit/Fill）是纯 CSS，同一张整页图换个取景不需要重截。
+  for (const fit of ['fit', 'fill']) {
+    assert(key === bd.snapshotKeyFor({ ...base, viewport: { ...PHONE, fit } }),
+      `fit=${fit} 不进键（换取景不重截；计划 §2.5 的 RenderKeyParts 里没有 fit）`)
+  }
   assert(bd.snapshotKeyFor({ ...base, version: 0 }) === '', 'effective=0（未解析）时不造键、不请求')
   assert(bd.snapshotKeyFor({ ...base, artifactId: '' }) === '', '没有 artifactId 时不造键')
   assert(bd.snapshotKeyFor({ ...base, viewport: null }) === '', '没有视口时不造键')
@@ -733,6 +737,183 @@ function snapshotHealthCases() {
     bd.mergeCoverHealth('unknown', 'unknown') === 'unknown', '封面/快照合成：fresh > stale > unknown')
 }
 
+// ===== 13. 设备预设 / 换设备 / ⌥ reflow（P0-C2 的纯函数）=====
+function deviceCases() {
+  // ① 预设表与计划 §2.2 逐行一致（尺寸写错 = 手机页按桌面宽渲染，肉眼才发现）。
+  const table = bd.DEVICE_PRESETS.map((p) => `${p.id}:${p.w}x${p.h}`)
+  const want = [
+    'iphone-16:393x852',
+    'iphone-se:375x667',
+    'pixel-8:412x915',
+    'ipad-mini:744x1133',
+    'ipad-pro-11:834x1194',
+    'laptop:1280x800',
+    'desktop:1440x900',
+  ]
+  assert(JSON.stringify(table) === JSON.stringify(want),
+    `预设表 = 计划 §2.2 的 7 个（实际 ${table.join(' ')}）`)
+  assert(bd.DEVICE_PRESETS.every((p) => Number.isInteger(p.w) && Number.isInteger(p.h) && !!p.label),
+    '每个预设都有整数尺寸与型号名')
+  assert(bd.DEFAULT_DEVICE_PRESET_ID === 'desktop' && bd.DEVICE_RECENT_CUSTOM_MAX === 5,
+    '默认设备 = desktop；最近自定义记住 5 个')
+  assert(bd.devicePresetById('iphone-16').w === 393 && bd.devicePresetById('custom') === undefined &&
+    bd.devicePresetById('nope') === undefined, 'devicePresetById：只认 7 个真预设（custom 不是尺寸）')
+  assert(bd.devicePresetOf({ w: 412, h: 915 }) === 'pixel-8' &&
+    bd.devicePresetOf({ w: 500, h: 700 }) === 'custom' && bd.devicePresetOf(null) === 'custom',
+    'devicePresetOf：命中预设 / 不命中 = custom')
+  assert(bd.deviceNameOf({ w: 393, h: 852 }) === 'iPhone 16' && bd.deviceNameOf({ w: 500, h: 700 }) === '',
+    'deviceNameOf：命中给型号名，自定义给空串（由 UI 用 i18n 补）')
+
+  // ② viewportForPreset：只改 w/h，dpr/fit/capture/scrollY 原样保留。
+  const base = { w: 393, h: 852, dpr: 2, fit: 'fill', capture: 'full', scrollY: 120 }
+  const laptop = bd.viewportForPreset('laptop', base)
+  assert(canonStr(laptop) === canonStr({ w: 1280, h: 800, dpr: 2, fit: 'fill', capture: 'full', scrollY: 120 }),
+    '换预设保留 dpr / fit / capture / scrollY（换宽度不该把 Fill 改回 Responsive）')
+  assert(canonStr(bd.viewportForPreset('iphone-se')) === canonStr({ ...bd.DEFAULT_ARTIFACT_VIEWPORT, w: 375, h: 667 }),
+    '没有当前视口 → 用缺省（整页 1x / responsive）')
+  // 未知 / 空 / 非法 current：预设不认识 → null（调用方据此不动文档）。
+  for (const bad of ['', 'iphone-99', 'IPHONE-16', null, undefined, 42]) {
+    assert(bd.viewportForPreset(bad, base) === null, `未知预设 ${JSON.stringify(bad)} → null（不改文档）`)
+  }
+  assert(canonStr(bd.viewportForPreset('custom', base)) === canonStr({ ...base, w: 393, h: 852 }),
+    'custom 没有尺寸可造 → 保留当前 w/h（真正的新尺寸走 viewportForCustomSize）')
+  assert(canonStr(bd.viewportForPreset('desktop', { w: 393, h: 852, dpr: 9, fit: 'nope' })) ===
+    canonStr({ ...bd.DEFAULT_ARTIFACT_VIEWPORT }), '坏 current 不把坏值带进新视口（退回缺省）')
+
+  // ③ 自定义尺寸：整数 + 范围，越界 fail closed（不夹到边界）。
+  const custom = bd.viewportForCustomSize(500.4, 900.6, base)
+  assert(canonStr(custom) === canonStr({ ...base, w: 500, h: 901 }), '自定义尺寸四舍五入成整数')
+  assert(bd.viewportForCustomSize(159, 900, base) === null, '宽 < 160 → null')
+  assert(bd.viewportForCustomSize(4097, 900, base) === null, '宽 > 4096 → null')
+  assert(bd.viewportForCustomSize(500, 119, base) === null, '高 < 120 → null')
+  assert(bd.viewportForCustomSize(500, 8193, base) === null, '高 > 8192 → null')
+  assert(bd.viewportForCustomSize(NaN, 900, base) === null && bd.viewportForCustomSize(500, 'x', base) === null,
+    '非数字 → null')
+  assert(canonStr(bd.viewportForCustomSize(160, 120, base)) === canonStr({ ...base, w: 160, h: 120 }),
+    '边界值 160×120 合法')
+
+  // ④ 最近的自定义尺寸：新的在前、按尺寸去重、最多 5 条（内存，不落 schema）。
+  let recent = []
+  for (const [w, h] of [[500, 700], [600, 800], [500, 700], [700, 900], [800, 1000], [900, 1100], [1000, 1200]]) {
+    recent = bd.pushRecentCustomSize(recent, { w, h })
+  }
+  assert(recent.length === 5, '最多记 5 条')
+  assert(recent[0].w === 1000 && recent[1].w === 900 && recent[2].w === 800, '最新的在前')
+  assert(recent.filter((r) => r.w === 500 && r.h === 700).length === 1, '同一个尺寸只留一条（重新用到最前）')
+  assert(bd.pushRecentCustomSize(recent, { w: 0, h: 10 }).length === 5, '非法尺寸不入栈（原样返回）')
+
+  // ⑤ 头部尺寸信息：高来自 documentHeight，不知道就不写「整页」。
+  assert(canonStr(bd.viewportSizeInfo({ w: 393, h: 852 }, 3000)) === canonStr({ w: 393, h: 3000, fullPage: true }),
+    '快照已知 → 393×3000 · 整页')
+  assert(canonStr(bd.viewportSizeInfo({ w: 393, h: 852 }, 0)) === canonStr({ w: 393, h: 852, fullPage: false }),
+    '快照未知 → 退回设计视口高，且不标整页')
+  assert(canonStr(bd.viewportSizeInfo({ w: 393, h: 852 }, null)) === canonStr({ w: 393, h: 852, fullPage: false }),
+    'documentHeight 缺失 → 同上')
+
+  // ⑥ 换预设时的 frame：宽度还是自动值才动（手缩过的只换视口）。
+  const phoneVp = { ...bd.DEFAULT_ARTIFACT_VIEWPORT, w: 393, h: 852 }
+  const autoFrame = { x: 100, y: 100, w: 322, h: 698 }  // = artifactFrameWidth(393)
+  const grown = bd.frameForPresetChange(autoFrame, phoneVp, { ...phoneVp, w: 1440, h: 900 })
+  assert(canonStr(grown) === canonStr({ x: 61, y: 324, w: 400, h: 250 }),
+    '自动宽度的卡片换桌面 → 400×250，围着原来的中心')
+  assert(bd.frameForPresetChange({ ...autoFrame, w: 500 }, phoneVp, { ...phoneVp, w: 1440, h: 900 }) === null,
+    '用户手缩过宽度 → 返回 null（只换视口，不挪卡片）')
+  assert(bd.frameForPresetChange(autoFrame, phoneVp, phoneVp) === null, '目标尺寸与现在相同 → null（不进历史）')
+
+  // ⑦ ⌥ 缩放的判据：宽度变 = 改设计宽度；宽度没变 = 只缩快照（返回 null）。
+  const alt = bd.viewportAfterAltResize(phoneVp, { w: 768, h: 698 }, 322)
+  assert(alt && alt.w === 768 && alt.h === 852,
+    '⌥ 缩放：viewport.w 跟随画框宽；h 保持不变（整页里 h 只是最小视口高）')
+  assert(alt.dpr === 1 && alt.fit === 'responsive' && alt.capture === 'full', '⌥ 缩放保留其余字段')
+  assert(bd.viewportAfterAltResize(phoneVp, { w: 322, h: 900 }, 322) === null,
+    '只拉高/拉低（宽度没变）→ null：⌥ 不该把 393 的设计宽度改成 322 的画框宽')
+  assert(bd.viewportAfterAltResize(null, { w: 0, h: 10 }) === null, '非法 frame 宽 → null')
+  const clampW = bd.viewportAfterAltResize(phoneVp, { w: 9999, h: 800 }, 322)
+  assert(clampW && clampW.w === 4096, '⌥ 拖到超宽 → 夹到 4096（frame 可以有任意大小，视口必须有界）')
+  const fromLegacy = bd.viewportAfterAltResize(bd.effectiveArtifactViewport(undefined, { w: 480, h: 320 }), { w: 900, h: 320 }, 480)
+  assert(fromLegacy && fromLegacy.w === 900, 'schema 1 节点（无 viewport）⌥ 缩放 → 落成显式视口')
+  assert(bd.viewportAfterAltResize(phoneVp, { w: 393, h: 600 }, 322) === null,
+    '拖到刚好等于当前设计宽度 → null（没有实际变化就不进历史）')
+}
+
+// ===== 14. schemaUpgraded 的转发链（静态检查）=====
+// bridge 已经回 schemaUpgraded（Go 侧有单测），但它必须一路搬到渲染层：主进程丢字段
+// 是这类"只在旧板上发生"的静默 bug 最常见的断点。
+function schemaUpgradedCases() {
+  const main = readFileSync(join(__dirname, '../electron/main.ts'), 'utf8')
+  const preload = readFileSync(join(__dirname, '../electron/preload.ts'), 'utf8')
+  const types = readFileSync(join(__dirname, '../src/transport/types.ts'), 'utf8')
+  const mainBlock = main.slice(main.indexOf("ipcMain.handle('artifact:board-get'"), main.indexOf("ipcMain.handle('artifact:board-save'"))
+  assert(mainBlock.includes('schemaUpgraded: d.schemaUpgraded'),
+    'main.ts：artifact:board-get 转发 schemaUpgraded（不是丢掉）')
+  assert(mainBlock.includes("typeof d.schemaUpgraded === 'boolean'"),
+    'main.ts：只透传布尔值（bridge 没给就不写这个字段）')
+  assert(/interface ArtifactBoardGetReplyWire \{[^}]*schemaUpgraded\?: boolean/.test(preload),
+    'preload.ts：ArtifactBoardGetReplyWire 带 schemaUpgraded')
+  const typesBlock = types.slice(types.indexOf('export interface ArtifactBoardGetReply {'),
+    types.indexOf('export interface ArtifactBoardDuplicateReply'))
+  assert(typesBlock.includes('schemaUpgraded?: boolean'),
+    'transport/types.ts：ArtifactBoardGetReply 带 schemaUpgraded')
+}
+
+// ===== 15. 视口 UI 的接线（静态检查：默认不裁切 / 头部尺寸 / 入口都在）=====
+// 这些是"只有真浏览器才看得出来"的东西里最容易写错、也最贵的那几条：
+//   · 默认取景一旦变成 cover，手机页会被裁掉（计划 §3.1.1 的红线）；
+//   · 头部显示 frame 尺寸而不是 documentHeight（§3.1.2 明确禁止）；
+//   · 设备菜单只在一个入口出现（多选/单选各一个入口，漏一个用户就改不了）。
+function uiWiringCases() {
+  const css = readFileSync(join(__dirname, '../src/components/board/board.css'), 'utf8')
+  const nodeView = readFileSync(join(__dirname, '../src/components/board/ArtifactNodeView.tsx'), 'utf8')
+  const page = readFileSync(join(__dirname, '../src/components/board/BoardPage.tsx'), 'utf8')
+  const picker = readFileSync(join(__dirname, '../src/components/board/BoardPicker.tsx'), 'utf8')
+  const i18n = readFileSync(join(__dirname, '../src/i18n.ts'), 'utf8')
+
+  const baseAt = css.indexOf('.board-node-shot img {')
+  const baseRule = baseAt < 0 ? '' : css.slice(baseAt, css.indexOf('}', baseAt))
+  assert(/object-fit:\s*contain/.test(baseRule), 'base 规则（所有快照）= contain')
+  assert(!/object-fit:\s*cover/.test(baseRule), 'base 规则里没有 cover（默认永不裁切）')
+  assert(/object-position:\s*top center/.test(baseRule), 'object-position 仍是 top center')
+  assert(/\[data-fit='fill'\] img\s*\{[^}]*object-fit:\s*cover/.test(css),
+    'cover 只出现在 [data-fit=fill] 里（只有显式 Fill 才裁切）')
+  for (const fit of ['responsive', 'fit']) {
+    assert(new RegExp(`\\[data-fit='${fit}'\\] img[^{]*\\{[^}]*object-fit:\\s*contain`).test(css),
+      `${fit} 显式 contain（与 Fit/Fill 的语义一致）`)
+  }
+
+  assert(nodeView.includes('data-board-node-size='), '节点头部写 data-board-node-size（e2e 读它）')
+  assert(nodeView.includes('data-board-node-fit={viewport.fit}'), '节点写 data-board-node-fit（取景态）')
+  assert(nodeView.includes('viewportSizeInfo(viewport, snapshot?.documentHeight)'),
+    '头部的高来自 documentHeight（不是 frame.h / viewport.h）')
+  assert(nodeView.includes("data-board-node-fit-label={viewport.fit}") && nodeView.includes('board-node-fit'),
+    '取景徽标渲染在卡头（可见的 Responsive/Fit/Fill）')
+  assert(nodeView.includes('variant="chip"'), '节点头部有设备菜单入口（chip）')
+  assert(page.includes('variant="bar"'), '选区工具条有设备菜单入口（bar，多选一起改）')
+  assert(picker.includes('data-board-picker-device') && picker.includes('viewportForPreset(device)'),
+    '产物选择器能把设备带进 addArtifactNode')
+
+  // 顶栏宽度分配（P0-D 回归）：长描述不许把右侧动作组（关闭/导出/Ask）挤出窗口。
+  const ruleOf = (sel) => {
+    const at = css.indexOf(sel)
+    if (at < 0) return ''
+    const open = css.indexOf('{', at)
+    return css.slice(open + 1, css.indexOf('}', open))
+  }
+  assert(/flex:\s*0 0 auto/.test(ruleOf('.board-topbar-actions')),
+    '右组 flex-shrink:0（关闭/导出/Ask 永远留在窗口里）')
+  assert(/flex:\s*1 1 auto/.test(ruleOf('.board-topbar-left')), '左组承担全部收缩（flex: 1 1 auto）')
+  const subtitleRule = ruleOf('.board-subtitle-main {')
+  for (const decl of ['min-width: 0', 'overflow: hidden', 'text-overflow: ellipsis', 'white-space: nowrap']) {
+    assert(subtitleRule.includes(decl), `描述可收缩并可省略：${decl}`)
+  }
+  assert(/\.board-title-input\.board-subtitle-main\s*\{[^}]*min-width:\s*0/.test(css),
+    '描述在编辑态也不许撑开顶栏（input 的 min-width 90px 不适用于描述）')
+
+  for (const key of ['bd.fit.responsive', 'bd.fit.fit', 'bd.fit.fill', 'bd.device', 'bd.device.custom']) {
+    const hits = i18n.split(`'${key}'`).length - 1
+    assert(hits === 2, `${key} 中英两份都在（实际 ${hits}）`)
+  }
+}
+
 async function main() {
   console.log('Board 渲染侧模型（Phase 1）')
   emptyCases()
@@ -747,6 +928,9 @@ async function main() {
   viewportCases()
   snapshotCases()
   snapshotHealthCases()
+  deviceCases()
+  schemaUpgradedCases()
+  uiWiringCases()
   roundTripCases()
   console.log(`\n全部通过（${pass} 项）`)
 }
