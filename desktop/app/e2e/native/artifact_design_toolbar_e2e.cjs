@@ -484,6 +484,11 @@ async function run(win) {
   const snapNow = () => evalIn(pwc, `return window.__HAI_INSPECTOR__?.toolbarSnapshot?.() || null`)
 
   const handBtn = btnAt(tb, 'hand')
+  // 预热：页面里第一次 sendInputEvent 可能被窗口激活/焦点转移吞掉（不产生任何
+  // mousedown/click）。先点一次当前已激活的 select（幂等、无副作用），再点 hand；
+  // 否则 hand 会成为"第一次点击"而稳定失败，看起来像工具切换坏了。
+  const warmBtn = btnAt(tb, 'select')
+  await clickAt(pwc, warmBtn.x + warmBtn.width / 2, warmBtn.y + warmBtn.height / 2)
   await clickAt(pwc, handBtn.x + handBtn.width / 2, handBtn.y + handBtn.height / 2)
   const afterHand = await snapNow()
   let sent = await sentAll(pwc)
