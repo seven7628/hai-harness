@@ -22,7 +22,7 @@
 | # | 决策 | 现状 | 理由 | 阶段 |
 |---|---|---|---|---|
 | D1 | **节点是"页面窗口"，不是封面**：`ArtifactNode` 增加 `viewport{w,h}`，快照按该视口截取，尺寸不再固定 640×400 | 节点只显示 `artifact:cover`（640×400，`artifact-cover.ts:63-64`） | 手机页面在 640×400 里必然被裁成"什么都没有"，这是用户第一条抱怨的根因 | P0 |
-| D2 | **风格变体 = 独立产物 + 板上分组（VariantSet）**，不是"同产物多版本" | 版本保留策略为最近 10 个 snapshot + 3 个 stamp（`store.go:1071,2199`） | 3 风格 × 每轮 2-3 次迭代，一周就会把基础版本挤出保留窗口；变体需要独立演进、独立淘汰 | P1 |
+| D2 | **风格变体 = 独立产物 + 板上分组（VariantGroup）**，不是"同产物多版本" | 版本保留策略为最近 10 个 snapshot + 3 个 stamp（`store.go:1071,2199`） | 3 风格 × 每轮 2-3 次迭代，一周就会把基础版本挤出保留窗口；变体需要独立演进、独立淘汰 | P1 |
 | D3 | **同时最多 1 个 live 页面**，锚定在被选中节点上；画布缩放不在"1:1 视口"档位时自动降级为快照 | LiveView 已实现"1 会话 / 1 目标"，但画布贴片被显式延后（`docs/DESIGN_WORKBENCH_IMPLEMENTATION_PLAN_2026-11-21.md` §12.5 Q1） | 原生视图恒在 DOM 之上且不可 transform；1 个是唯一能保证 Design Mode 与遮挡仲裁都可推理的上限 | P1 |
 | D4 | **Design Mode 复用现有 Inspector + `ArtifactDesignPanel`**；Inspector dock 走右栏/底栏**占布局**，绝不浮在原生视图上 | Design Mode 已按 `srcPath` 打通：inject/选中/属性/撤销/重做 | 覆盖式 dock 会被原生视图盖住（`docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md` §13 已把它列为"确定"风险） | P1 |
 | D5 | 新增独立 **`render:*` IPC + `electron/liveLayer.ts`**，不复用 `embed:*` | `embed:*` 只有单一 `activeId`、`applyViewBounds` 一次改所有视图（`embed.ts:1009-1012`） | 复用会与浏览器 tab 抢 12 个视图池名额，并让"当前显示哪一页"语义分叉 | P1 |
@@ -44,6 +44,17 @@
 - 要写代码：读 §2（数据模型）、§4.3（推荐架构）、§4.6（协议）、§4.9（文件级清单）。
 - 要做设计/评审：读 §3（体验、状态机、交互矩阵、动效）。
 - 要评估风险：读 §4.2（路线比较）、§4.4（缩放问题）、§6.6（回归风险）。
+
+### 0.4 本版 Review 修订（2026-11-23）
+
+这一版不是只改措辞，专门做了一轮**前后一致性 + 隐式状态**审计：
+
+- 状态计数统一为 **17 个基态 + 3 个装饰态**（旧文里 15/16/4 轴混用）；补 `publishing`，把 `error` 放回 health 轴，明确 `idle/ok` 不是视觉基态。
+- `VariantSet` 统一为 **`VariantGroup`**；补成员必须带 `variant.groupId` 且坐标匹配 axis 的硬校验；`layout.mode=matrix` 只能配 `axis=matrix`。
+- 补 **§3.4.5 隐式状态账本**：Board 保存态、RenderSession、LiveSession 13 态、DesignSession 9 态、手势、生成、变体组选择、文本编辑、浮层、Inspector dock 的 owner/持久化/投影全部列出，并规定唯一派生公式。
+- 修两个交互矛盾：多选 resize 默认只改 frame（不再一次拖拽改掉整墙设计宽度）；变体组一键整理不再把 breakpoint 390 统一成 768。
+- 新增 **§1.7 与 Figma 的边界**：Frame/Constraints/Variants/多人协同逐项说明，明确"Figma 式浏览与就地小改，不是 Figma 编辑器替代品"。
+- Board 自动保存按现有 `ARTIFACT_SAVE_DEBOUNCE=1200ms` 写清；排期表补"2 人并行"口径。
 
 ---
 
@@ -107,7 +118,7 @@
 **P-6 状态不可读。**
 - 现状：只有 `is-selected / is-live / is-loading / is-pruned / is-error / has-health`（`ArtifactNodeView.tsx:166`），没有"生成中""有新版本""入口缺失""离线"。
 - 改为：正交状态轴 + 合成解析器（§3.4），每个合成态有 `data-state` 供 e2e 断言。
-- 理由：15 个状态如果做成一条线性状态机，转移数会爆炸；拆成 4 条正交轴后每条都能单测。
+- 理由：17 个基态如果做成一条线性状态机，转移数会爆炸；拆成 3 条基态轴（render/activity/health）+ 1 条 social 装饰轴后，每条都能单测。
 
 ### 1.4 目标 / 非目标
 
@@ -173,6 +184,22 @@
 | `docs/LIVEVIEW_TECH_PLAN_2026-11-21.md` | LiveView 13 状态机、G1–G12 缺口、A0/A1/A2 | 补齐 G9（逐视图 bounds）、把 G 系列映射到 §4.9 的文件清单 |
 | 本文 | — | 视口语义 / 变体分组 / 画布内 design / 缩放与遮挡仲裁 |
 
+### 1.7 与 Figma 心智模型的对应（避免过度承诺）
+
+用户说的"类似 Figma"是**产品心智**，不是实现方式。本文对齐的是"Frame + 变体墙 + 就地改稿"的工作流；明确不对齐 Figma 的矢量引擎、多人协同和组件库。
+
+| Figma 概念 | 本文对应 | 本期边界 |
+|---|---|---|
+| Frame | `ArtifactNode` + `ArtifactViewport` | 一个节点 = 一个文档 URL；不是任意嵌套 frame |
+| Constraints / Auto layout | `fit: responsive` + 拖手柄改 `viewport.w` | 只按宽度重排；不做 left/right/top/bottom 约束编辑器，不做自动布局引擎 |
+| Variants / Component set | `VariantGroup`（`axis: style｜breakpoint｜matrix`） | 组是**板级展示语义**，不是组件库；成员是独立产物或临时版本对比，不能跨板复用 |
+| 画布上多个 frame 同时 live | P1 只允许 **1 个 live**，其余快照；P2 才评估多 live | 不是"所有 frame 同时可交互"；这是原生视图不可裁切 + 内存预算的硬约束 |
+| 就地编辑 | P1 画布内 Design Mode（5 个属性 + 文本） | 不做矢量拖拽/自由布局；结构性大改用 FocusView + Agent |
+| Inspect / Dev Mode | 源码定位、`data_src`、属性面板 | 不做设计稿转代码的交付面板 |
+| 多人协同 | **非目标** | 同一时刻一个窗口一份 board.json，CAS 拒收；评论是 P2 的独立项目，不计入本文 P0/P1 |
+
+**一句话**：本期做的是"**Figma 式的画布浏览与就地小改**"，不是"Figma 的编辑器替代品"。把这句话写进 UI 文案与首次引导，避免用户按 Figma 的全能力预期来验收 P0/P1。
+
 ---
 
 ## 2. 核心概念与数据模型
@@ -188,9 +215,9 @@
 | `RenderKey` | 快照缓存的唯一键（含解析后版本、视口、DPR、配色方案） | 纯函数 | ❌ |
 | `LiveSession` | 可交互会话（13 状态机，已有） | `lib/liveView.ts` | ❌（内存） |
 | `Variant` | 一个节点在变体组里的身份（轴 + 值 + 来源） | board.json（节点内） | ✅ |
-| `VariantSet` | 板级的变体组（同一页面的 N 个风格或 N 个断点） | board.json（`groups`） | ✅ |
+| `VariantGroup` | 板级的变体组（同一页面的 N 个风格或 N 个断点） | board.json（`groups`） | ✅ |
 | `DesignSession` | 页内设计会话（9 状态，已有定义） | `useAppStore` 的 `artifactDesign[srcPath]` | ❌（内存） |
-| `NodeState` | 节点视觉状态 = 4 条正交轴合成的结果 | 纯函数派生 | ❌ |
+| `NodeState` | 节点视觉状态 = 3 条基态轴（render/activity/health）+ 1 条 social 装饰轴合成 | 纯函数派生 | ❌ |
 
 **为什么把"视口"放在节点上而不是产物上**：同一个产物在不同画布上可能要按不同尺寸看（评审板用 393，交付板用 1440）。视口是"这次怎么呈现"，属于引用而不属于产物。
 
@@ -310,10 +337,10 @@ interface ArtifactViewport {
 | `artifact.viewport` | object | 无（缺省 = 旧行为：等于 frame 尺寸，dpr=2，fit=responsive） | 见 §2.2 | 新 |
 | `artifact.label` | string ≤ 80 | `''` | trim 后可为空 | 新（变体名） |
 | `artifact.display` | `snapshot｜live｜design` | `snapshot` | 枚举 | 已有（`board.ts:57-59`），**以前只写不读**，本期开始生效 |
-| `node.variant` | `{groupId, style?, breakpoint?}` | 无 | `groupId` 必须存在于 `groups`；坐标必须与组的 `axis` 匹配（§2.6） | 新；**不冗余存标题** |
-| `groups[].axis` | `style｜breakpoint｜matrix` | `style` | 枚举；`matrix` 要求成员同时带 `style` 与 `breakpoint` | 决定一维/二维布局（§2.6） |
-| `groups[].layout` | `{mode,gap}` | `{row,24}` | `mode ∈ row｜column｜matrix｜free`，`gap ∈ [0,200]` | `free` = 用户手动摆放，不自动重排 |
-| `groups[].members` | string[] | `[]` | 每个必须是已存在节点 id，去重；节点反过来可选地有 `variant` | 双向一致性由校验器保证 |
+| `node.variant` | `{groupId, style?, breakpoint?}` | 无（= 未分组） | `groupId` 必须存在于 `groups`；坐标必须与组的 `axis` 匹配（§2.6）；`style` trim 后非空且 ≤40；`breakpoint` 必须是 >0 的整数；有 `variant` 的节点**必须**在对应 `members` 里 | 新；**不冗余存标题** |
+| `groups[].axis` | `style｜breakpoint｜matrix` | `style` | 枚举；`style` 只允许 `style`、`breakpoint` 只允许 `breakpoint`、`matrix` 要求两者都有；多余坐标即拒 | 决定一维/二维布局（§2.6） |
+| `groups[].layout` | `{mode,gap}` | `{row,24}` | `mode ∈ row｜column｜matrix｜free`，`gap ∈ [0,200]`；`matrix` 只允许配 `axis=matrix` | `free` = 用户手动摆放，不自动重排 |
+| `groups[].members` | string[] | `[]` | 每个必须是已存在节点 id 且位于本 group；去重；**每个成员必须有 `variant` 且坐标匹配 axis** | 双向一致性由校验器保证 |
 | `groups[].base` | ref | 无 | 同 `artifact` 但 `version ≥ 0` | 生成新变体时的"从哪来" |
 
 **一致性规则（Go 侧 `ValidateBoardDoc` 新增）**
@@ -322,7 +349,10 @@ interface ArtifactViewport {
 2. 同一节点出现在两个 group → `BOARD_INVALID`（一个节点最多属于一个变体组；要做"同一变体同时属于风格组和断点组"是二维矩阵，用 `layout.mode='matrix'` 在**一个组内**表达）。
 3. 节点有 `variant.groupId` 但组不存在 → `BOARD_INVALID`（fail closed，避免"幽灵分组"）。
 4. `frame.w/h` 与 `viewport.w/h` **不要求相等**（填充/裁切是合法表达）；但两者都为 0 或负数非法（沿用 `board.go:281-284`）。
-5. schema 2 允许 schema 1 的全部形状：`groups` 可缺省、`viewport` 可缺省、`variant` 可缺省。**写 2 的最小文档与写 1 等价**。
+5. schema 2 允许 schema 1 的全部形状：`groups` 可缺省、`viewport` 可缺省、`variant` 可缺省（= 未分组）。**写 2 的最小文档与写 1 等价**。
+6. `groups[].members` 里的节点必须带 `variant.groupId === group.id`；节点有 `variant` 但不在任何成员表 → `BOARD_INVALID`（不允许"幽灵变体"）。
+7. `groups[].members` 允许为空（刚建组、尚未落成员）；一旦非空，每个成员的坐标必须能按 axis 排序：`style` 组按 `style` 首现序，`breakpoint` 组按数值升序，`matrix` 组按 `(breakpoint 升序, style 首现序)`。
+8. `groups[].layout.mode='matrix'` 与 `axis!='matrix'` 同时出现 → `BOARD_INVALID`；一维组用 `row/column/free`。
 
 ### 2.4 TS 与 Go 的类型对应（新增部分）
 
@@ -476,7 +506,9 @@ sha1([
 - 额外维护 `snapshots/index.json`（仅本地缓存元数据：键 → 尺寸/字节/最后访问/命中次数），**不写 manifest、不进版本哈希**，删掉可重建。
 - LRU：每产物 ≤ 200 张、全局 ≤ 2GB；淘汰按"最后访问"倒序，跳过被当前板引用的键（引用集由渲染层每次 board 变更上报一次，节流 2s）。
 
-### 2.6 `Variant` / `VariantSet`：为什么是"分组"而不是"新产物类型"
+### 2.6 `Variant` / `VariantGroup`：为什么是"分组"而不是"新产物类型"
+
+> 术语统一：产品/文档一律用 **VariantGroup**；Go 类型名 `BoardVariantGroup`，wire 字段 `groups`。旧称 `VariantSet` 不再使用。
 
 | 方案 | 优点 | 缺点 | 结论 |
 |---|---|---|---|
@@ -488,7 +520,7 @@ sha1([
 
 - `Variant.style` 是**自由字符串**（`warm`/`cool`/`editorial`），不做枚举 —— 风格词是自然语言，枚举一定不够用。
 - `Variant.breakpoint` 是**数字**（CSS px），不是字符串：矩阵要按数值排序成列。
-- `VariantSet.base` 记录"从哪一版生成"，用于「重新生成同款」「对比基准」「淘汰后回退」。
+- `VariantGroup.base` 记录"从哪一版生成"，用于「重新生成同款」与「对比基准」；组被解散后 base 随组删除，不承担撤销职责。
 - **二维矩阵是"一个组"，不是"三个组"**（决策 §7 #2）。`axis:'matrix'` 的组里，每个成员的 `variant` 同时带 `style` 与 `breakpoint`；渲染规则**固定**为：**列 = 去重后的 `breakpoint` 升序，行 = 按首次出现顺序的 `style`**。于是"3 风格 × 4 断点"= 12 个节点、1 个组、1 次对齐、1 次对比。
 - 一维组（`axis:'style'` 或 `'breakpoint'`）是矩阵组的退化：成员只带一个坐标，布局按 `row`/`column` 排；`layout.mode:'matrix'` 只允许与 `axis:'matrix'` 同时出现。
 - **坐标与轴不匹配即拒**（`VARIANT_GROUP_INVALID`）：`axis:'style'` 的组里出现 `breakpoint`、`axis:'matrix'` 的组里缺任一坐标，都是坏文档 —— 这类错在 UI 上表现为"节点对不齐"，越早拒越好。
@@ -517,7 +549,7 @@ interface DesignSession {
 
 | # | 不变量 | 落在哪 |
 |---|---|---|
-| I1 | 一块板同时最多 1 个 `mode==='live'` 的 RenderSession（P2 帧流开启后放宽为 ≤4，且仅限对比模式） | `lib/renderSession.ts` 纯函数 + store 断言 |
+| I1 | 一块板同时最多 1 个 `mode==='live'` 的 RenderSession（P2 多 live 对比时放宽为 ≤4：iframe 优先、帧流备选） | `lib/renderSession.ts` 纯函数 + store 断言 |
 | I2 | 一块板同时最多 1 个活跃 DesignSession，且它必然属于当前 live 节点 | `useBoardStore` 的 `enterLive` 前置检查 |
 | I3 | RenderKey 必含 `resolvedVersion`；follow 解析结果变化 ⇒ key 变 | `test:board-snapshot` |
 | I4 | 快照永不写 manifest / 不进版本哈希 / 可删除重建 | Go 测试：publish 后 hash 不变 |
@@ -605,7 +637,7 @@ interface DesignSession {
 
 | 来源 | `axis` | 成员关系 | 典型操作 |
 |---|---|---|---|
-| **同产物多版本**（我改了两版想比较） | `style` | 同一 `artifactId`，不同 `version` | 选中节点 →「复制为新变体」→ 选版本 |
+| **同产物多版本（临时对比）** | `style` | 同一 `artifactId`，不同 `version` | 选中节点 →「复制节点」→ 选版本；**只适合短期对比**，长期风格请用独立产物（版本保留 10 个，会被挤掉） |
 | **不同产物**（Agent 生成了 3 个方向） | `style` | 不同 `artifactId`，同一 `base` | 「生成 3 个风格」→ 自动落位 |
 | **同产物多断点** | `breakpoint` | 同一 `artifactId` + 同一 `version`，不同 `viewport` | 「加断点矩阵」→ 一次建 4 个节点 |
 | **风格 × 断点矩阵** | `matrix` | 同一 `base`，N 个 style × M 个 breakpoint 的节点 | 「展开为矩阵」→ 把一维风格组一次性铺成 3×4 |
@@ -652,18 +684,19 @@ sequenceDiagram
 4. 对比条右侧有「设为基准」（写回 `groups.base`）、「淘汰」（删除节点，产物留档）；
 5. `Esc` 退出对比，恢复原缩放与位置。
 
-**对比模式下只允许 1 个 live**（I1），其余为快照；P2 的帧流可以让最多 4 个同时"活着"，但默认关闭。
+**对比模式下只允许 1 个 live**（I1），其余为快照；P2 的多 live 对比可让最多 4 个同时"活着"（iframe 优先、帧流备选），但默认关闭。
 
 #### 3.2.4 命名 / 复制 / 淘汰
 
 | 动作 | 入口 | 行为 | 落盘 |
 |---|---|---|---|
-| 命名 | 双击节点头部标题 / 右键「重命名」 | 内联输入，≤80 字，回车提交 | `artifact.label` |
-| 复制为新变体 | 右键 / `⌘D` | 复制节点（同 artifact/version/viewport），label 加 ` 副本`，插在原节点右侧 | 新节点 + 追加 members |
+| 节点命名 | 双击节点头部标题 / 右键「重命名」 | 内联输入，≤80 字，回车提交 | `artifact.label` |
+| 组命名 | 双击组头 | 内联输入，≤80 字，回车提交 | `groups[].title` |
+| 复制节点 | 右键 / `⌘D` | 复制节点（同 artifact/version/viewport），label 加 ` 副本`；**不产生新产物**，需要独立演进时走 Agent 生成/另存 | 新节点 + 追加 members |
 | 换来源版本 | 右键「版本」菜单（已有） | pin/follow 切换 | `artifact.version` |
-| 淘汰 | 右键「淘汰」 | 节点淡出 200ms 后删除；产物不删；提示「产物已保留，可在产物库找回」 | 删节点 + 从 members 移除 |
+| 淘汰 | 右键「淘汰」 | 节点淡出 200ms 后删除；产物不删；提示「产物已保留，可在产物库找回」 | 删节点 + 从 members 移除；**最后一个成员被移除时自动解散组**（不留空组） |
 | 设为基准 | 对比条 / 右键 | 写 `groups.base` | `groups[].base` |
-| 解散组 | 组头右键 | 删除 groups 条目、保留节点与 variant 字段？→ **同时清掉节点的 variant**（避免幽灵分组） | 双向清理 |
+| 解散组 | 组头右键 | 删除 groups 条目；节点保留为未分组；**同时清空每个成员的 node.variant**（避免幽灵分组）；不删除产物 | 双向清理 |
 
 #### 3.2.5 与 Board 版本语义的关系
 
@@ -794,6 +827,7 @@ sequenceDiagram
 | 冲突（`VERSION_CONFLICT`） | 显示冲突条（已有 `artifact-design-conflict.css`） | 「别处已更新到 v9，选择保留我的/用新的」 |
 | 目标丢失（`OLD_STR_NOT_FOUND`） | 选区清空，面板红标 | 「元素已变化，请重选」 |
 | 只读（产物被锁） | 「设计」按钮禁用 + tooltip | 「该产物正被另一个任务使用」 |
+| 网络/超时/5xx 失败 | 节点回 `editing`；页面保持旧版本；未提交 op 不写 board | 「保存失败，重试」 |
 
 #### 3.3.7 与 FocusView 的关系（不是替代，是分工）
 
@@ -814,18 +848,22 @@ sequenceDiagram
 
 ### 3.4 状态机
 
-#### 3.4.1 四条正交轴（不要做成一条线性状态机）
+#### 3.4.1 四条轴 = 3 条基态轴 + 1 条装饰轴（不要做成一条线性状态机）
 
 | 轴 | 取值 | 谁来定 |
 |---|---|---|
 | `render` | `empty` `placeholder` `loading` `snapshot` `live` `stream` | 渲染会话 |
-| `activity` | `idle` `generating` `complete` | 生成/发布事件 |
-| `health` | `ok` `stale` `newer` `version-gone` `entry-missing` `offline` `read-only` | 产物与网络探测 |
+| `activity` | `idle` `generating` `editing` `publishing` `complete` | 生成/设计/发布事件 |
+| `health` | `ok` `stale` `newer` `version-gone` `entry-missing` `offline` `read-only` `error` | 产物、网络与渲染会话 |
 | `social` | `none` `hover` `selected` `focused` `multi` | 画布交互 |
 
 **`NodeState = base(render, activity, health)` + `decoration(social)`**。选中是装饰，不是基态 —— 所以"live + selected"是合法的，而"live"和"selected"不该互斥。
 
-> 为什么不做成线性状态机：16 个基态两两之间最多 240 条有向边，其中绝大多数非法（"生成中"不可能同时是"版本已回收"）；拆成 3 条基态轴（6×3×7=126 种组合）后，**真正可达的合成态由一条 9 层优先级链裁决**，实现与测试都是线性的。
+> 计数口径：`idle` 与 `ok` 是"无活动/健康"的轴默认值，不单独成为视觉基态；可视觉化的基态 = render 6 + activity 4（generating/editing/publishing/complete）+ health 7（stale/newer/version-gone/entry-missing/offline/read-only/error）= **17**。
+
+> `social.multi` 不是第 4 个装饰态，而是 `selected` 的修饰位（`data-multi=1` + 计数徽标），避免节点同时挂 `selected` 与 `multi` 两套视觉；所以装饰态仍计 3 个。
+
+> 为什么不做成线性状态机：17 个基态两两之间最多 240 条有向边，其中绝大多数非法（"生成中"不可能同时是"版本已回收"）；拆成 3 条基态轴（6×5×8=240 种组合）后，**真正可达的合成态由一条 9 层优先级链裁决**，实现与测试都是线性的。
 
 #### 3.4.2 合成优先级
 
@@ -843,7 +881,7 @@ flowchart TD
 
 **取第一个命中的基态**；`social` 与 `activity=complete` 作为叠加层（边框加粗 / 一次性高亮），不改变基态。
 
-#### 3.4.3 状态表（16 个基态 + 3 个装饰态；视觉 / 动效 / 文案 / 动作 / a11y）
+#### 3.4.3 状态表（17 个基态 + 3 个装饰态；视觉 / 动效 / 文案 / 动作 / a11y）
 
 | 状态 | 进入 | 退出 | 视觉 | 动效 | 文案 | 可执行动作 | a11y / reduced-motion |
 |---|---|---|---|---|---|---|---|
@@ -856,15 +894,16 @@ flowchart TD
 | `hover` | 指针进入（快照态） | 离开 | 边框提亮到 accent 40% + 右上快捷条 | 90ms | — | 打开/设计/刷新 | 快捷键可达（Tab 到节点） |
 | `focused` | Tab / 键盘进入 | 失焦 | 双环（accent + 2px 白） | 无 | — | 方向键微移、回车进 live | `:focus-visible` 必现 |
 | `editing` | 进设计并选中元素 | 退设计 | 1px 虚线 accent + 页内胶囊 | 无 | 「设计模式 · 点击选择」 | 属性/文本/撤销 | 页内胶囊 `aria-live=polite` |
+| `publishing` | design apply 已发出、回包未到 | 成功/冲突/失败 | 2px accent 环 + 属性面板禁用 + 顶部 1.4s 进度发丝 | 1.4s linear；reduced-motion 静态 | 「保存中…」 | 等待（写已发出，不提供取消） | `aria-busy=true`；失败转 `error`/冲突条 |
 | `generating` | 生成意图已派发 | 快照就绪/失败 | 2px accent 环 + 18% 外光晕 + 骨架微光 | **呼吸 1.8s**（§3.5） | 「生成中 · 2/3」 | 取消、查看进度 | `aria-busy=true`；reduced-motion：静态环 + 文案 |
 | `stream`（P2） | 帧流会话就绪（`render=stream`） | 停止/降级 | 右下角 `◉ 实时` 小徽标 | 无（帧本身就是动效） | `◉ 实时 12fps` | 降为快照 | 同 live，另需播报一次"实时流已开启" |
 | `complete` | 快照/新版本就绪 | 3s 后 | 一次性 1px accent 外扩 | 600ms 一次 | 「已更新 v8」 | — | 用 `BoardLive` 播报一次 |
-| `stale` | 页面重载后重定位失败 | 重选/重载 | 节点右上 `⚠` 黄点（非红） | 无 | 「选区已失效」 | 重选、重载 | `role=status` |
+| `stale` | 当前帧与解析版本不一致（快照过期，或设计选区重定位失败） | 重截/重选/重载 | 节点右上 `⚠` 黄点（非红） | 无 | 「画面待更新」/「选区已失效」 | 刷新、重选 | `role=status` |
 | `newer` | 别处发布了新版本 | 刷新/跟随 | 右上 `↑ v9` 徽标（已有 `is-newer`） | 无 | 「有新版本」 | 刷新到新版 | 按钮 label 含版本号 |
 | `version-gone` | 版本被 GC | 换版本 | 灰底 + 「v3 已回收」 | 无 | 「版本已回收」 | 切到最新、换版本 | 禁用「设计」，说明原因 |
 | `entry-missing` | 入口文件不在 manifest | 换入口 | 灰底 + 文件名 + 「入口不存在」 | 无 | 「入口不存在」 | 换入口、打开产物 | 同上 |
 | `offline` | 快照缺失且网络不可用 | 网络恢复 | 云朵断线图标 + 重试 | 无 | 「离线，无法加载」 | 重试 | `role=alert` |
-| `read-only` | 产物被锁/只读 | 解锁 | 锁图标 + 设计按钮禁用 | 无 | 「只读」 | 打开、导出 | `aria-disabled=true` + 原因 |
+| `read-only` | 产物被锁 / 工作区只读 / 页面不可编辑（capability） | 解锁/能力恢复 | 锁或斜杠图标 + 设计按钮禁用 | 无 | 「只读」+ 具体原因 | 打开、导出 | `aria-disabled=true` + 原因；`blocked` 设计态归到这里 |
 | `error` | 视图崩溃 / 加载失败 | 重载 | 红色 1px 环 + 错误行（`role=alert`） | 无 | 「页面崩溃」/「加载失败」 | 重载、退出 live | 播报一次，不重复 |
 
 **颜色纪律**（沿用 `board.css:1169-1174` 的既有口径）：**live 与 generating 只用 `--accent`，不用绿/橙**；`version-gone`/`pruned` 不用红（不是错误）；只有 `error` 用 `--danger`。
@@ -874,16 +913,53 @@ flowchart TD
 ```html
 <div class="board-node"
      data-board-node-id="n_7f3a1c"
-     data-state="live"                 <!-- base：上表 16 个基态之一（selected/hover/focused 是装饰态，走单独属性） -->
-     data-activity="idle"              <!-- idle|generating|streaming|complete -->
-     data-health="ok"                  <!-- ok|stale|newer|version-gone|entry-missing|offline|read-only -->
-     data-selected="1" data-hover="0" data-focused="0"
+     data-state="live"                 <!-- base：上表 17 个基态之一（selected/hover/focused/multi 是装饰态，走单独属性） -->
+     data-activity="idle"              <!-- idle|generating|editing|publishing|complete -->
+     data-health="ok"                  <!-- ok|stale|newer|version-gone|entry-missing|offline|read-only|error -->
+     data-selected="1" data-hover="0" data-focused="0" data-multi="0"
      data-render-mode="live"           <!-- snapshot|live|stream -->
      data-live-state="live"            <!-- 既有：LiveState 原值，便于回查状态机 -->
      aria-busy="false"> ...
 ```
 
 保留既有属性（`data-board-node-live`、`data-board-node-health`、`data-board-node-newer`、`data-board-node-busy`），**只新增不重命名** —— 现有 e2e 与 CSS 都在用它们。
+
+#### 3.4.5 隐式状态账本（谁拥有、谁派生、不能重复存）
+
+状态表只列了"用户能看到的基态"，但实现里还有多套**有自己生命周期的状态机**。不把它们记账，最后一定会出现"两个 boolean 各说各话"（例如 `live=true` 但 `crashed=true`，或 `dirty` 被当成 `stale`）。
+
+**唯一派生公式**（组件不得各自拼状态）：
+
+```ts
+activity = deriveActivity(liveState, generationState, designState)
+health   = deriveHealth(artifactHealth, liveState, designState)
+render   = deriveRender(renderSession, liveState)
+social   = deriveSocial(selectionState, hover, focus, multi)
+nodeState = resolveNodeState({ render, activity, health, social })
+```
+
+| 状态机 | 值 | owner / 持久化 | 到 NodeState 的投影 | 禁止事项 |
+|---|---|---|---|---|
+| `BoardDoc` 保存态 | `clean` `dirty` `saving` `save-error` `conflict` | `useBoardStore`，`dirty` 与会话同寿命；其余内存 | **不进 NodeState**；板头 badge / 自动保存指示。编辑后 **1200ms** 自动保存（沿用 `ARTIFACT_SAVE_DEBOUNCE`）；CAS 冲突进 `conflict`，不静默覆盖 | 不得把 `dirty` 映射成节点的 `stale`；不得新增手动保存按钮 |
+| 页内文本编辑 | `closed` `contenteditable` `committing` `escape` | `ArtifactDesignPanel` 局部状态，内存 | `contenteditable/committing→editing`；不单独新增 NodeState | 不得把文本编辑态写进 board.json；Esc 先退文本再退设计 |
+| 画布浮层/菜单 | `none` `menu` `dialog` `ask` `comment` | `useBoardStore` 的 overlay 计数（已有） | **不进 NodeState**；浮层 > 0 时 hide live 视图（I8），不是缩小/移动 | 不得用 z-index 和原生视图抢层级 |
+| Inspector dock | `closed` `open` `resizing` | 右栏/底栏布局状态，内存 | **不进 NodeState**；节点保持 `editing` | 不得与节点相交；相交即被原生视图盖住 |
+| `RenderSession` | `idle` `measuring` `stale_wait` `capturing` `ready` `mounting` `live` `crashed` `evicted` | `lib/renderSession.ts`，内存 | `idle→empty/placeholder`；`measuring/capturing→loading`；`stale_wait→stale`；`ready→snapshot`；`mounting→loading`；`live→live`；`crashed→error`；`evicted→snapshot` | `RenderSession` 只管"这一帧怎么来"，不决定是否可编辑 |
+| `LiveSession`（既有 13 态） | `idle` `mounting` `loading` `ready` `activating` `live` `editing` `publishing` `reloading` `stale` `pruned` `crashed` `closed` | `lib/liveView.ts`，内存 | `live→live`；`editing→editing`；`publishing/reloading→publishing`；`mounting/loading/activating→loading`；`stale→stale`；`pruned→snapshot`（**不是** `version-gone`）；`crashed→error`；`ready/closed/idle→snapshot` | `pruned` 是"视图被 TTL 回收"，`version-gone` 才是"版本被 GC"；两者不得合并 |
+| `DesignSession`（既有 9 态） | `idle` `enabling` `picking` `selected` `sending` `sent` `reloading` `stale` `blocked` | `artifactDesign[srcPath]`，内存 | `enabling/picking/selected/sent→editing`；`sending/reloading→publishing`；`stale→stale`；`blocked→read-only`；`idle→无活动` | 设计态不得再写一套 `editing` boolean；LiveState 的 `editing/publishing` 优先 |
+| 画布手势 | `idle` `panning` `zooming` `dragging` `resizing` `marquee` `connecting` | `BoardCanvas` 本地 ref / store transient | **不进 NodeState**；`marquee > 80ms` 时隐藏 live 视图；拖动/缩放中的节点保留选中环 | 手势状态不写 board.json，不发 IPC |
+| 生成会话（P2） | `idle` `queued` `running` `cancelling` `complete` `failed` `cancelled` | 变体生成 store，内存 | `queued/running/cancelling→generating`；`complete→complete`（3s 瞬态）；`failed/cancelled→` 回 placeholder/snapshot + 一次性错误条（**不是** NodeState error） | 生成失败不能把已有快照删掉；失败不是页面崩溃 |
+| 变体组选择 | `none` `member` `group` `compare` `collapsed` | board 文档（`groups[].collapsed`）+ 渲染层选择 | `member→selected`；`group→多个 selected + 组框`；`compare` 是**板级模式**，节点只叠加 `data-dimmed` | 组选中不是新基态；不得新增 `data-state="group"`；compare 不写 NodeState |
+| 评论（P2） | `draft` `anchored` `resolved` | board schema 3，**P2 才落盘** | 不参与 NodeState | 本期不预留 schema 字段 |
+
+**互斥与优先级（必须写成 resolver 单测）**：
+
+1. `error` > `version-gone` > `entry-missing` > `offline` > `read-only` > `generating` > `publishing` > `editing` > `live` > `loading` > `snapshot` > `placeholder`。
+2. `publishing` 与 `generating` 不能同时是 true；若设计 apply 未回包时又收到生成事件，生成排队而不是叠加呼吸动画。
+3. `complete` 是 3s 瞬态，结束后回到当时的基态；它不是持久态。
+4. `selected/hover/focused/multi` 只做装饰，不能改变 render/activity/health 的裁决。
+5. `dirty`（board 未保存）与 `stale`（画面与版本不一致）是两个维度，不能互相推断。
+6. 每个异步状态必须有终态与超时；`loading/mounting/publishing/generating` 不允许永久停留（I11）。
 
 ### 3.5 生成态动效规范（"光晕呼吸"的明确方案）
 
@@ -936,7 +1012,7 @@ flowchart TD
 | `Space`（按住） | 画布 | 抓手平移 |
 | `⌘/Ctrl + E` | live 节点 | 切换设计模式（输入框聚焦时不劫持） |
 | `⌘/Ctrl + Z` / `⇧⌘Z` | design | 撤销/重做（走 inverse ops） |
-| `⌘/Ctrl + D` | 选中节点 | 复制为新变体 |
+| `⌘/Ctrl + D` | 选中节点 | 复制节点 |
 | `Delete` | 选中节点 | 删除（浮层打开时不生效，已有 `overlayCount`） |
 | `Esc` | 见 §3.6.3 | 逐层退出 |
 | `⌘/Ctrl + 0` | 画布 | 缩放到 100% |
@@ -960,7 +1036,7 @@ flowchart TD
 
 | 状态 | 菜单项 |
 |---|---|
-| `snapshot` | 打开 / 设计 / 进 live / 版本 / 复制为新变体 / 加断点矩阵 / 刷新快照 / 删除 |
+| `snapshot` | 打开 / 设计 / 进 live / 版本 / 复制节点 / 加断点矩阵 / 刷新快照 / 删除 |
 | `live` | 退出 live / 设计 / 固定版本 / 打开（FocusView） / 刷新 / 删除 |
 | `editing` | 退出设计 / 撤销 / 重做 / 打开（FocusView） / 保存状态 |
 | `version-gone` | 切到最新 / 换版本 / 打开产物 / 删除 |
@@ -989,11 +1065,11 @@ flowchart TD
 |---|---|
 | 框选 / `⇧` 单击多选 | 选中集合；节点显示 2px 环，但**只有最后点的一个**显示 8 手柄（避免 8×N 手柄糊成一片） |
 | 多选后拖动 | 整体移动，相对位置不变，8px 吸附 |
-| 多选后 resize | 按包围盒等比缩放所有节点（`frame` 与 `viewport.w` 同步缩放；`⌥` 只改 frame） |
+| 多选后 resize | 默认**只改 `frame`**（等比缩放展示，不改设计视口）；按住 `⌥` 才同步 `viewport.w`（重排并重截快照）。反过来会一次拖拽把整面变体墙的排版宽度全改掉 |
 | 对齐（新增） | 左/水平居中/右/上/垂直居中/下；基准 = 最后选中的节点（或包围盒） |
 | 分布（新增） | 水平/垂直等距；≥3 个节点才可用 |
-| 一键整理变体组 | 按 `layout.mode` 重排，`gap` 生效，组内节点统一视口 |
-| **生成中（`generating`）** | 允许：拖动、缩放、删除、取消生成；**禁止**：进 live、进设计、改版本、复制为新变体（没有可靠版本可引用） |
+| 一键整理变体组 | 按 `layout.mode` 重排，`gap` 生效；**style 组**统一到 base 的 viewport，**breakpoint/matrix 组**保留各成员自己的断点宽度（只统一 frame 高度/间距，绝不把 390 改成 768） |
+| **生成中（`generating`）** | 允许：拖动、缩放、删除、取消生成；**禁止**：进 live、进设计、改版本、复制节点（没有可靠版本可引用） |
 | 生成完成后 | 自动落入 `snapshot`，徽标从「生成中 · 2/3」变「已更新」，并播报一次 |
 
 > 为什么"生成中禁止进设计"：此时节点还没有 `resolvedVersion`（产物未发布），DesignSession 的 `base_version` 无值可填，进去只会得到一个必然冲突的会话。
@@ -1015,7 +1091,7 @@ flowchart TD
 | `cv.state.entryMissing` | 入口不存在 | Entry missing |
 | `cv.state.offline` | 离线，无法加载 | Offline |
 | `cv.state.readOnly` | 只读 | Read-only |
-| `cv.variant.group` | 变体组 | Variant set |
+| `cv.variant.group` | 变体组 | Variant group |
 | `cv.variant.compare` | 对比 | Compare |
 | `cv.variant.promote` | 设为基准 | Set as baseline |
 | `cv.variant.retire` | 淘汰 | Retire |
@@ -1190,7 +1266,7 @@ flowchart TB
 
 | 资源 | 上限 | 满了怎么办 |
 |---|---|---|
-| 同时 live 节点 | **1**（P1）/ 4（P2 帧流） | 新的请求踢掉旧的（切换语义），旧的回快照 |
+| 同时 live 节点 | **1**（P1）/ 4（P2 多 live：iframe 优先、帧流备选） | 新的请求踢掉旧的（切换语义），旧的回快照 |
 | live 视图池 | 1 个（常驻），切换时复用同一 `WebContentsView` | 换 URL（同源导航）比销毁重建快 3–5 倍 |
 | 快照并发 | 2（主进程 2 个离屏窗口） | 排队，队列按"可见优先级"排序 |
 | 每节点在途快照 | 1（inflight 去重，沿用计划 §4.3 的模式） | 复用同一个 Promise |
@@ -1667,7 +1743,7 @@ useEffect(() => {
 2. `artifact:snapshot` + `artifact:snapshot-batch` + 缓存/索引/LRU + 离屏窗口池。
 3. 设备预设与视口 UI（头部标签 + 右键菜单 + 预设下拉）。
 4. 三档取景（Responsive/Fit/Fill）在前端的实现（纯 CSS）。
-5. 节点状态轴 + 16 个基态视觉 + 3 个装饰态 + 生成态动效规范落地（先生成态先用"加载中"占位）。
+5. 节点状态轴 + 17 个基态视觉 + 3 个装饰态 + 生成态动效规范落地（先生成态先用"加载中"占位）。
 6. 交互：单击/双击/右键/拖/缩/框选/键盘/Esc 层级/上下文菜单；对齐与分布（新增）。
 7. 变体组的最小闭环：建组、加入、重排（row/column）、命名、复制、淘汰。
 8. i18n 与 a11y 全量。
@@ -1688,7 +1764,7 @@ useEffect(() => {
 - [ ] 新建板 → 加 9 个手机变体 → 全部首帧 < 6s（冷）、< 800ms（热）。
 - [ ] 每个节点 `img.naturalWidth === viewport.w * dpr`（E2E 断言）。
 - [ ] 拖手柄从 393 拉到 768：视口标签变 768，快照重截，媒体查询真的变了（页面里读 `matchMedia`）。
-- [ ] 16 个基态各有 `data-state`、3 个装饰态各有独立属性，且用固定 seed 可复现（E2E 逐态截图）。
+- [ ] 17 个基态各有 `data-state`、3 个装饰态各有独立属性，且用固定 seed 可复现（E2E 逐态截图）。
 - [ ] `⌘Z` 撤销一次分组操作，组与节点同时回滚。
 - [ ] 旧 schema 1 板打开无差异（渲染 diff 为空）。
 - [ ] a11y：`test:board-a11y` 全绿 + 新增 6 条断言。
@@ -1760,6 +1836,8 @@ useEffect(() => {
 | 测试（单测+原生 E2E） | 2d | 3d | 3d |
 | **合计** | **≈16 人日（2 周并行）** | **≈22 人日（3–4 周）** | **≈24 人日（4–6 周）** |
 
+> 排期口径：上表按 **2 人并行** 折算；单人顺序做约为 P0 3 周、P1 4–5 周、P2 5–6 周。不要把"人日"和"日历周"当成同一单位。
+
 ---
 
 ## 6. 测试计划
@@ -1783,7 +1861,7 @@ useEffect(() => {
 | 用例 | 断言 |
 |---|---|
 | `snapshotKey` | 同输入同 key；version/视口/dpr/scheme/entry 归一化各变一次 key；frame 变化不变 |
-| `resolveRenderMode` | 16 个基态输入 → 期望合成态；优先级链（error > version-gone > … > snapshot） |
+| `resolveRenderMode` | 17 个基态输入 → 期望合成态；优先级链（error > version-gone > … > snapshot） |
 | 预算 | 第 2 个 live 请求被拒（`LIVE_BUSY`）；快照队列按可见优先级排序 |
 | 组布局 | row/column/matrix 的坐标；matrix 的列=breakpoint 升序、行=style 首现序；gap 生效；重排幂等 |
 | 成员一致性 | 增删成员后 groups 与节点 `variant` 双向一致；坐标与 `axis` 不匹配 → `VARIANT_GROUP_INVALID` |
@@ -1832,7 +1910,7 @@ useEffect(() => {
 | 维度 | 取值 |
 |---|---|
 | 主题 | light / dark |
-| 状态 | 16 个基态 + selected/hover/focused 三个装饰态 |
+| 状态 | 17 个基态 + selected/hover/focused 三个装饰态 |
 | 密度 | 1 节点 / 9 节点 / 30 节点 |
 | 视口 | 393 / 768 / 1440 |
 | 动效 | 正常 / `prefers-reduced-motion` |
@@ -1869,14 +1947,14 @@ useEffect(() => {
 | 7 | dpr 是否给用户 | **默认隐藏，只给高级面板** | dpr 是清晰度成本，不是设计意图；用户要表达的是"393 宽"，不是"2x" | UI 多一个没人懂的开关；用户调成 1x 后抱怨糊，又得解释 | 低 |
 | 8 | 快照缓存放哪 | **版本目录 `v<N>/snapshots/`** | 与 `cover.png` 同位置（`store.go:493`）；版本被回收时快照自动消失，零额外 GC | 全局目录要自建"版本删除 → 快照失效"的反向索引，还会留孤儿文件 | 低 |
 | 9 | 变体组能否跨板复用 | **不做** | 跨板复用 = 模板系统（独立实体、生命周期、权限）。目前没有第二个使用场景 | 给一个还没出现的问题先写框架，之后还要兼容它 | 低 |
-| 10 | 本期做不做评论 | **不做评论，只做 Ask** | 评论要锚点、未读、解决态、通知，是一整个子系统；Ask 已覆盖"指着元素说话" | 半成品评论比没有更糟——用户会等一个永远不来的回复 | 低 |
+| 10 | A 范围内做不做评论 | **不做评论，只做 Ask；评论留到 P2 单独立项** | 评论要锚点、未读、解决态、通知，是一整个子系统；Ask 已覆盖"指着元素说话" | 半成品评论比没有更糟——用户会等一个永远不来的回复 | 低 |
 | 11 | 最大化板时 live 跟着变宽还是保持视口 | **保持视口宽度，居中留白** | 视口是设计事实（用户选的是 393），窗口大小不是。变宽等于替用户改了设计宽度 | 最大化一次，页面变成桌面版，用户以为产物被改了 | 低 |
 | 12 | 一个节点能否 = 多页 | **不能，一节点一 URL** | 多页会让快照键、会话、选区、版本回写全部翻倍；需要多页时用多个节点——这正是画布的强项 | 节点变成"微型浏览器"，与"页面窗口"的心智直接冲突 | 低 |
 
 ### 7.1 这 12 条背后的三条产品原则
 
-1. **画布是"看设计"的地方，不是"改设计参数"的地方**：缩放不改排版（#4）、最大化不改视口（#11）、拖手柄改的是设计宽度而不是拉伸图片（§3.1.3）。
-2. **一个会话只做一件事**：同时 1 个 live（#3）、同时 1 个 DesignSession（I2）、一个节点一个 URL（#12）。所有"要不要支持两个"的问题都由这条回答。
+1. **画布是"看设计"的地方，不是"改设计参数"的地方**：缩放不改排版（#4）、最大化不改视口（#11）、单选拖手柄改的是设计宽度而不是拉伸图片（§3.1.3）；多选默认只改 frame（§3.6.6）。
+2. **一个会话只做一件事**：P0/P1 同时 1 个 live（#3；P2 对比墙是显式例外，≤4 且独立开关）、同时 1 个 DesignSession（I2）、一个节点一个 URL（#12）。所有"要不要支持两个"的问题都由这条回答。
 3. **能用"删除/重来"解决的，就不引入新状态**：产物可删 → 不做草稿（#6）；快照可重建 → 放版本目录随 GC（#8）；变体可淘汰 → 不做归档态（§3.2.4）。
 
 ### 7.2 只剩一件事要你点头：范围
@@ -1909,7 +1987,7 @@ useEffect(() => {
 | 渲染会话 | render session | `RenderSession` |
 | 渲染键 | render key | `snapshotKey()` |
 | 变体 | variant | `BoardVariantRef` |
-| 变体组 | variant set | `BoardVariantGroup` |
+| 变体组 | variant group | `BoardVariantGroup` |
 | 断点 | breakpoint | `Breakpoint` 常量 |
 | 设计会话 | design session | `DesignSession` / `artifactDesign[srcPath]` |
 | 降级 | degrade | `RenderMode` + `degradeReason` |
