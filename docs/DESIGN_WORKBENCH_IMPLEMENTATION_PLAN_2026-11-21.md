@@ -1693,6 +1693,38 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | 验证 | `go test ./agents/...` 全绿；`go test ./desktop/bridge -run 'Agent|Ask|Session|Artifact'` 41.9s 全绿；`go build ./...` 通过；新增 darwin 策略 / Disabled / `.go-code` / 预算 / 后来新建 `.go-code` 用例 |
 | 残余 | darwin 每次 run 收尾做全树快照（忽略表控成本）；FSEvents 原生 helper 是后续正确方向（本轮不引 cgo）；当前用户进程已泄漏的 fd 必须完全退出重开才释放 |
 
+### 12.2.8 画布内嵌真实 Artifact 执行看板（2026-11-23 起）
+
+**单一进度来源**：本节；详细设计见 [`CANVAS_LIVE_ARTIFACTS_PLAN_2026-11-23.md`](CANVAS_LIVE_ARTIFACTS_PLAN_2026-11-23.md)（最新口径提交 `92ba677`）。主会话负责派单、验收、合并、更新本节；实现只在独立 worktree 进行，不直接改主树。
+
+**最终验收口径（不可回退）**
+
+- 画布展示的是**整页**（`capture=full`，宽 = `viewport.w`，高 = `documentHeight`），不是首屏局部、不是封面裁切。
+- 整页快照默认 1x、优先 WebP、单张 ≤8MB；超长页等比缩放，**绝不静默裁掉下半页**。
+- 节点内 `object-fit: contain`；frame 宽高比默认跟随整页图；桌面 1440×900 与手机 390×844 可并排且各自完整。
+- 节点 frame 不自动撑满画布；画布缩放沿用现有 pan/zoom，不重截、不改 viewport。
+- 多 frame 同时 live 不做；P0 只有快照，P1 才做单 hot live。
+
+**工作流**
+
+| ID | 范围 | worktree / branch | 子智能体 | 状态 | 交付 |
+|---|---|---|---|---|---|
+| P0-A | Board schema 2：artifact viewport/label、variant/groups、schema 1↔2、bridge get/save | `.go-code/worktrees/p0-schema2` / `p0-schema2` | task-69bfsett | 进行中 | 待回传 |
+| P0-B | 整页快照服务：CDP full-page、WebP/1x/≤8MB、缓存/LRU、batch、IPC/preload | `.go-code/worktrees/p0-snapshot` / `p0-snapshot` | task-enhw4bxa | 进行中 | 待回传 |
+| P0-C | 前端接入：node viewport、初始 frame 比例、设备预设、contain、状态轴、快照缓存键 | 待 A/B 合并后建 | 待派 | 未开始 | — |
+| P0-D | 原生 E2E + 验收：整页尺寸、桌面/手机并排、缩放 50/100/200、无自动撑满 | 待 C | 待派 | 未开始 | — |
+
+**合并纪律**
+
+1. 子智能体只在自己的 worktree 提交，不 push、不改主树、不碰 `.artifacts/` 与 `desktop/app/scripts/free-stale-stack.mjs`。
+2. 主会话先读 diff + 跑验收命令，再 rebase 到 `main` 合并；冲突由主会话处理，不把冲突丢回子智能体。
+3. 每次合并后重建 `vite build` + `build:electron` + `hai-bridge`，更新本表状态/commit/验证结果。
+4. P0-C 必须等 P0-A/P0-B 的 wire 契约稳定后再派，避免三路同时改 `src/lib/board.ts` / `ArtifactNodeView.tsx`。
+
+**更新日志**
+
+- 2026-11-23 06:04：P0-A、P0-B 派单并各建独立 worktree；P0-C/P0-D 等契约合并后派。
+
 ### 12.3 后续（不在本次交付）
 
 | 任务 | 说明 |
