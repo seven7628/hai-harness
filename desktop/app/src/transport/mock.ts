@@ -874,7 +874,19 @@ function mockArtifactCover(req: { id: string; version?: number; force?: boolean 
   return { ok: true, dataUrl, bytes: dataUrl.length, hash, version }
 }
 
-function mockArtifactRename(req: { id: string; title: string }): ArtifactWriteReply {
+// 产物写命令的 workspace 闸（mock 版，与 bridge 的 artifactWorkspace 同一口径）：
+// 缺 workspace 就 BAD_REQUEST，**不**退到某个"默认工作区"。这样"前端忘了带 workspace"
+// 在浏览器档 e2e 里也会现形（真机上表现为删除/改名永远失败 + 一句 toast）。
+function mockArtifactNeedWorkspace(req: { workspace?: string }, cmd: string): ArtifactWriteReply | null {
+  if (!String(req?.workspace ?? '').trim()) {
+    return { ok: false, error: `${cmd}: workspace 为空（产物命令必须绑定工作区）`, code: 'BAD_REQUEST' }
+  }
+  return null
+}
+
+function mockArtifactRename(req: { workspace: string; id: string; title: string }): ArtifactWriteReply {
+  const missing = mockArtifactNeedWorkspace(req, 'artifact_rename')
+  if (missing) return missing
   if (mockArtifactsReadonly()) return { ok: false, error: '当前工作区为只读（另一个窗口正在写入）', code: 'READONLY' }
   const rec = mockArtifactRecords().get(req.id)
   if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
@@ -884,7 +896,9 @@ function mockArtifactRename(req: { id: string; title: string }): ArtifactWriteRe
   return { ok: true }
 }
 
-function mockArtifactDelete(req: { id: string; deleteFiles?: boolean }): ArtifactWriteReply {
+function mockArtifactDelete(req: { workspace: string; id: string; deleteFiles?: boolean }): ArtifactWriteReply {
+  const missing = mockArtifactNeedWorkspace(req, 'artifact_delete')
+  if (missing) return missing
   if (mockArtifactsReadonly()) return { ok: false, error: '当前工作区为只读（另一个窗口正在写入）', code: 'READONLY' }
   const rec = mockArtifactRecords().get(req.id)
   if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
@@ -2886,10 +2900,10 @@ class MockTransport implements Transport {
   async artifactCover(req: { workspace: string; id: string; version?: number; force?: boolean }): Promise<ArtifactCoverReply> {
     return mockArtifactCover(req)
   }
-  async artifactRename(req: { id: string; title: string }): Promise<ArtifactWriteReply> {
+  async artifactRename(req: { workspace: string; id: string; title: string }): Promise<ArtifactWriteReply> {
     return mockArtifactRename(req)
   }
-  async artifactDelete(req: { id: string; deleteFiles?: boolean }): Promise<ArtifactWriteReply> {
+  async artifactDelete(req: { workspace: string; id: string; deleteFiles?: boolean }): Promise<ArtifactWriteReply> {
     return mockArtifactDelete(req)
   }
   // Design Mode 的求值/截图（§17.9）：浏览器档**没有**产物预览视图（预览是 Electron 的

@@ -15280,7 +15280,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     return promise
   },
   renameArtifact: async (id, title) => {
-    const r = await transport.artifactRename({ id, title: title.trim() })
+    // workspace 必填：产物版本库在工作区里（`<ws>/.artifacts/`），bridge 缺它直接 BAD_REQUEST。
+    // 空工作区在这里就短路，别把空串静默发下去（那会变成一句「workspace 为空」的失败 toast）。
+    const workspace = get().workspace ?? ''
+    if (!workspace) return { ok: false, error: '没有工作区' }
+    const r = await transport.artifactRename({ workspace, id, title: title.trim() })
     // 就地改标题，不重拉整页：重拉会把滚动位置与悬浮态打回原样（§14.15.6「局部更新」）。
     if (r.ok) {
       const clean = title.trim()
@@ -15289,7 +15293,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     return r
   },
   deleteArtifact: async (id, deleteFiles) => {
-    const r = await transport.artifactDelete({ id, deleteFiles: deleteFiles === true })
+    // 同上：只删**当前**工作区的这条产物，不跨工作区、不落到全局目录。
+    const workspace = get().workspace ?? ''
+    if (!workspace) return { ok: false, error: '没有工作区' }
+    const r = await transport.artifactDelete({ workspace, id, deleteFiles: deleteFiles === true })
     if (r.ok) {
       set((s) => ({
         artifacts: {

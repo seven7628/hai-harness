@@ -1207,8 +1207,17 @@ export interface Transport {
    */
   artifactLint?(req: { workspace: string; id: string; version?: number }): Promise<ArtifactLintReply>
   artifactCover(req: ArtifactCoverRequest): Promise<ArtifactCoverReply>
-  artifactRename(req: { id: string; title: string }): Promise<ArtifactWriteReply>
-  artifactDelete(req: { id: string; deleteFiles?: boolean }): Promise<ArtifactWriteReply>
+  /**
+   * 改名 / 删除：**workspace 必填**，与 list/get/cover/export 同一口径。
+   *
+   * 这两个动作改的是工作区里的版本库（`<ws>/.artifacts/`），bridge 的
+   * artifactCmdRename / artifactCmdDelete 都先过 artifactWorkspace(c)：缺 workspace
+   * 直接 BAD_REQUEST「workspace 为空（产物命令必须绑定工作区）」。
+   * 前端忘了带它就表现为「删除/改名永远失败」——而 UI 只弹一句 toast，看不出是漏参数。
+   * 仍只作用于**当前工作区**：这里传的是 get().workspace，不是"任意工作区"。
+   */
+  artifactRename(req: { workspace: string; id: string; title: string }): Promise<ArtifactWriteReply>
+  artifactDelete(req: { workspace: string; id: string; deleteFiles?: boolean }): Promise<ArtifactWriteReply>
   /**
    * docx 文档 / pptx 演示文稿预览：与 watchXlsx 是**同一条通路**（同形态入参、同样返回
    * HTML 产物路径、同样送内嵌浏览器 file://），桥接层只换命令名（docx_preview /

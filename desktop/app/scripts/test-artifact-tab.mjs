@@ -36,7 +36,7 @@ global.localStorage = {
 //    store 模块求值时按"有没有宿主桥"选 transport（有 → electronTransport）。
 //    这里刻意选 electron 档：U1 要验的正是 `artifactPreview` + `embedOpenTarget` 这两条
 //    IPC，不是浏览器 mock。
-const calls = { preview: [], open: [], openFile: [], rename: [] }
+const calls = { preview: [], open: [], openFile: [], rename: [], del: [] }
 let previewReply = null
 global.window = {
   desktop: {
@@ -54,6 +54,9 @@ global.window = {
     embedStatus: async () => ({ ready: true, visible: true, attached: true, targets: [], activeId: null }),
     // 改名（U1b 场景 ⑩）：标签标题要跟着改名走，这条链路从 IPC 回执开始验。
     artifactRename: async (req) => { calls.rename.push(req); return { ok: true } },
+    // 删除（§27-21）：本条请求也必须带当前 workspace —— 它是「删除永远失败」那个
+    // bug 的正身（bridge 的 artifact_cmd_delete 缺 workspace 直接 BAD_REQUEST）。
+    artifactDelete: async (req) => { calls.del.push(req); return { ok: true } },
   },
 }
 global.window.__haiClaimHostApi = () => global.window.desktop ?? null
@@ -96,6 +99,7 @@ function reset() {
   calls.open.length = 0
   calls.openFile.length = 0
   calls.rename.length = 0
+  calls.del.length = 0
   previewReply = null
   useAppStore.setState({
     workspace: WS,
@@ -199,13 +203,16 @@ async function main() {
   // ===== 场景 5b：标签标题（U1b）=====
   await titleCases(artifactTabTitle)
 
+  // ===== 场景 5c：删除（U1c，workspace 契约 + 局部更新）=====
+  await deleteCases()
+
   // ===== 场景 6：画板切换（D3-A Slice 6a）=====
   await boardTabCases()
 
   // ===== 场景 7：画板判定/浮层定位（纯函数）=====
   await boardPureCases(artifactBoards)
 
-  console.log(`PASS ${pass} 项断言（U1 产物预览标签 + E4 过期判定 + U1b 标签标题 + D3-A 画板切换）`)
+  console.log(`PASS ${pass} 项断言（U1 产物预览标签 + E4 过期判定 + U1b 标签标题 + U1c 删除 + D3-A 画板切换）`)
 }
 
 main().catch((e) => {
@@ -288,6 +295,11 @@ async function titleCases(tabTitleOf) {
   const renamed = await useAppStore.getState().renameArtifact(ID, 'Landing 2026')
   assert(renamed.ok && calls.rename[0]?.title === 'Landing 2026',
     `改名要真的发给 bridge：实际 ${JSON.stringify(calls.rename)}`)
+  // ⑩b 请求里必须带**当前工作区**：产物版本库在 `<ws>/.artifacts/`，bridge 的
+  //     artifact_cmd_rename 缺 workspace 直接 BAD_REQUEST —— 少这一个字段，用户看到的就是
+  //     「改名/删除失败：workspace 为空（产物命令必须绑定工作区）」。
+  assert(calls.rename[0]?.workspace === useAppStore.getState().workspace,
+    `改名请求必须带当前 workspace（缺了 bridge 必回 BAD_REQUEST）：实际 ${JSON.stringify(calls.rename[0])}`)
   assert(useAppStore.getState().artifacts.items !== itemsBefore,
     '改名必须换新的 items 引用（原地改字段的话订阅不触发，标签不会重渲）')
   // ⑪ 改名后**不重开**，标签就该显示新 title（meta 里还是旧名字，这是这条 bug 的正身）
@@ -298,6 +310,57 @@ async function titleCases(tabTitleOf) {
     fallback: FB,
   }) === 'Landing 2026 · v3', '改名后（不重开标签）直接显示新 title')
 }
+
+// —— U1c：删除（store 侧，§27-21）——
+//
+// 与改名同一条契约：**workspace 必填**。这条 bug 的现场是「卡片还在 + toast 一句
+// 『删除失败：workspace 为空（产物命令必须绑定工作区）』」—— 渲染层少传一个字段，
+// bridge 在 artifactWorkspace 就 return 了，磁盘上一条命令都没执行。
+//
+// 要钉住的三件事：① 请求带的是**当前**工作区；② 成功后只摘掉被删的那一张（total 同步）；
+// ③ 没有工作区时**不发请求**（静默发空串 = 把契约错误甩给用户去看 bridge 文案）。
+async function deleteCases() {
+  const other = 'art_1111aaaa'
+  reset()
+  useAppStore.setState({
+    artifacts: {
+      ...useAppStore.getState().artifacts,
+      items: [TITLE_ITEM('Landing'), { ...TITLE_ITEM('Studio'), id: other }],
+      total: 2,
+    },
+  })
+  const del = await useAppStore.getState().deleteArtifact(ID, true)
+  assert(del.ok === true, `删除要成功：实际 ${JSON.stringify(del)}`)
+  assert(calls.del[0]?.workspace === useAppStore.getState().workspace,
+    `删除请求必须带当前 workspace（缺了 bridge 必回 BAD_REQUEST）：实际 ${JSON.stringify(calls.del[0])}`)
+  assert(calls.del[0]?.id === ID && calls.del[0]?.deleteFiles === true,
+    `删除请求的 id / deleteFiles 要透传（用户勾了「同时删除源码」）：实际 ${JSON.stringify(calls.del[0])}`)
+  const afterDel = useAppStore.getState().artifacts
+  assert(afterDel.items.length === 1 && afterDel.items[0]?.id === other && afterDel.total === 1,
+    `删除后只摘掉这一张、total 同步减一：实际 ${JSON.stringify({ items: afterDel.items.map((i) => i.id), total: afterDel.total })}`)
+
+  // 默认不删源码：不勾选时请求里必须是显式 false（旧的 undefined 会被 bridge 当成 false，
+  // 但让「勾没勾」在请求里可见，才能在 mock/bridge 漂移时立刻发现）。
+  reset()
+  useAppStore.setState({ artifacts: { ...useAppStore.getState().artifacts, items: [TITLE_ITEM('Landing')], total: 1 } })
+  await useAppStore.getState().deleteArtifact(ID)
+  assert(calls.del[0]?.deleteFiles === false,
+    `没勾「同时删除源码」时请求必须显式 false：实际 ${JSON.stringify(calls.del[0])}`)
+
+  // 没有工作区 → 当场失败，**不**发请求（与 refreshArtifacts 的「未选择工作区」同一口径）
+  reset()
+  useAppStore.setState({ workspace: '' })
+  const noWsDel = await useAppStore.getState().deleteArtifact(ID)
+  const noWsRename = await useAppStore.getState().renameArtifact(ID, 'Landing 2027')
+  assert(noWsDel.ok === false && noWsDel.error === '没有工作区',
+    `没有工作区时删除要给一句人话，而不是空 workspace 请求：实际 ${JSON.stringify(noWsDel)}`)
+  assert(noWsRename.ok === false && noWsRename.error === '没有工作区',
+    `没有工作区时改名同样要短路：实际 ${JSON.stringify(noWsRename)}`)
+  assert(calls.del.length === 0 && calls.rename.length === 0,
+    `没有工作区时一条命令都不该发出去：实际 ${JSON.stringify({ del: calls.del, rename: calls.rename })}`)
+  reset()
+}
+
 // —— D3-A Slice 6a：画板切换（store 侧）——
 //
 // 这条链的失败模式同样全是"看起来没坏"：

@@ -3030,22 +3030,38 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     const version = typeof req?.version === 'number' && req.version > 0 ? Math.floor(req.version) : 0
     return loadArtifactCoverData(path.resolve(workspace), id, version, req?.force === true)
   })
-  ipcMain.handle('artifact:rename', async (e, req: { id?: string; title?: string } = {}) => {
+  // 改名 / 删除（§27-20 / §27-21）：都是**当前工作区**里的版本库写操作。
+  //
+  // workspace 必须由渲染层显式带上来（与 artifact:cover-data / artifact:list 同一口径），
+  // 主进程不再"猜一个工作区"：缺参数时旧实现的后果是 delete/rename 永远失败，而 UI 只把
+  // bridge 的「workspace 为空（产物命令必须绑定工作区）」原样塞进 toast —— 用户以为
+  // 磁盘坏了。这里把它变成一条明确的前端契约错误（BAD_REQUEST），且绝不回落到别的目录。
+  ipcMain.handle('artifact:rename', async (e, req: { workspace?: string; id?: string; title?: string } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const workspace = String(req?.workspace ?? '').trim()
     const id = String(req?.id ?? '')
     // 只改标题、不改目录名/入口路径（§27-20）：改路径 = 新 ArtifactID，预览标签与引用全断。
     const title = String(req?.title ?? '').trim()
+    if (!workspace) return { ok: false, error: 'artifact_rename: workspace 为空（产物命令必须绑定工作区）', code: 'BAD_REQUEST' }
+    if (!path.isAbsolute(workspace)) return { ok: false, error: 'artifact_rename: workspace 必须是绝对路径', code: 'BAD_REQUEST' }
     if (!id) return { ok: false, error: 'artifact_rename: 缺少 id' }
     if (!title) return { ok: false, error: '标题不能为空' }
-    const r = await sendArtifactCommand('artifact_cmd_rename', { id, title }, ARTIFACT_CMD_TIMEOUT_MS)
+    const r = await sendArtifactCommand('artifact_cmd_rename', { workspace: path.resolve(workspace), id, title }, ARTIFACT_CMD_TIMEOUT_MS)
     return { ok: r.ok, ...(r.error ? { error: r.error } : {}), ...(r.code ? { code: r.code } : {}) }
   })
-  ipcMain.handle('artifact:delete', async (e, req: { id?: string; deleteFiles?: boolean } = {}) => {
+  ipcMain.handle('artifact:delete', async (e, req: { workspace?: string; id?: string; deleteFiles?: boolean } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
+    const workspace = String(req?.workspace ?? '').trim()
     const id = String(req?.id ?? '')
+    if (!workspace) return { ok: false, error: 'artifact_delete: workspace 为空（产物命令必须绑定工作区）', code: 'BAD_REQUEST' }
+    if (!path.isAbsolute(workspace)) return { ok: false, error: 'artifact_delete: workspace 必须是绝对路径', code: 'BAD_REQUEST' }
     if (!id) return { ok: false, error: 'artifact_delete: 缺少 id' }
     // 默认只删版本库、不删源码（§27-21）；deleteFiles 只会由用户在确认弹窗里显式勾选。
-    const r = await sendArtifactCommand('artifact_cmd_delete', { id, delete_files: req?.deleteFiles === true }, ARTIFACT_CMD_TIMEOUT_MS)
+    //
+    // 键名是 **deleteFiles**（camelCase）：bridge 的 artifactCmdDelete 读的正是
+    // `c.Payload["deleteFiles"]`。旧实现发的是 `delete_files`，bridge 认不出来 —— 于是
+    // 「同时删除源码」这个勾选项静默失效（版本库删了、artifacts/<name>/ 还在）。
+    const r = await sendArtifactCommand('artifact_cmd_delete', { workspace: path.resolve(workspace), id, deleteFiles: req?.deleteFiles === true }, ARTIFACT_CMD_TIMEOUT_MS)
     return { ok: r.ok, ...(r.error ? { error: r.error } : {}), ...(r.code ? { code: r.code } : {}) }
   })
   // 封面**渲染**（§14.15.4）：离屏截图写盘。与 artifact:cover-data（**取**已有封面）分工不同，

@@ -180,8 +180,9 @@ export type DesktopApi = {
    * force=true 跳过读盘直接重拍（「重新生成封面」）。
    */
   artifactCover: (req: { workspace: string; id: string; version?: number; force?: boolean }) => Promise<ArtifactCoverReply>
-  artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReply>
-  artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReply>
+  /** 改名 / 删除：workspace 必填（产物命令一律绑定工作区，见 transport/types 同一段的说明）。 */
+  artifactRename: (req: { workspace: string; id: string; title: string }) => Promise<ArtifactWriteReply>
+  artifactDelete: (req: { workspace: string; id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReply>
   /**
    * 封面渲染（§14.15.4，主进程离屏 BrowserWindow 截图）——**手动/调试入口**。
    *

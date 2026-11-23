@@ -2777,10 +2777,18 @@ Agent 天然可以继续干活 —— 这也是它必须在 CodeMode 下降级�
 | `artifact_cmd_list` | `{ws, q?, type?, sort?, cursor?, limit?}` | `{items[], total, nextCursor}` | **只读 L1 索引**，不读 manifest、不扫目录（§5.6 禁令）；`items` 含卡片所需全部字段（含 `coverHash`） |
 | `artifact_cmd_get` | `{id, version?}` | `{artifact, versions[], files[], verify}` | 详情抽屉用；版本列表最多 10 条 |
 | `artifact_cmd_cover` | `{id, version?}` | `{ok, dataUrl?, bytes, hash}` | **data URL（≤256KB）**，不新开协议、不受签名 TTL 影响 |
-| `artifact_cmd_rename` | `{id, title}` | `{ok}` | 只改元数据 `Title`，**不改目录名/入口** |
-| `artifact_cmd_delete` | `{id, deleteFiles?}` | `{ok, deletedFiles?}` | 默认只删版本库 + 索引 + 封面；`deleteFiles=true` 时再删 `artifacts/<name>/`（二次确认） |
+| `artifact_cmd_rename` | `{ws, id, title}` | `{ok}` | 只改元数据 `Title`，**不改目录名/入口** |
+| `artifact_cmd_delete` | `{ws, id, deleteFiles?}` | `{ok, deletedFiles?}` | 默认只删版本库 + 索引 + 封面；`deleteFiles=true` 时再删 `artifacts/<name>/`（二次确认） |
 
 写类命令在**第二实例只读**时返回 `READONLY`（R13）；UI 置灰而不是点了报错。
+
+> `ws` 不是可选项：五条命令的第一件事都是 `artifactWorkspace(c)`，缺它直接
+> `BAD_REQUEST`「workspace 为空（产物命令必须绑定工作区）」。渲染层 → 主进程那一跳同样
+> 必填（`artifact:rename` / `artifact:delete` 的入参是 `{workspace, id, …}`，主进程校验
+> 绝对路径后原样下发给 bridge）——2026-11 修过一次「前端忘传 workspace，删除/改名
+> 永远失败」的 bug，回归用例见 `desktop/app/scripts/test-artifact-tab.mjs`（store 侧）与
+> `desktop/app/e2e/native/artifact_delete_e2e.cjs`（真 Electron）。注意 bridge 读的键名是
+> **`deleteFiles`**（camelCase），不是 `delete_files`。
 
 #### 14.15.3 卡片规格（像素级）
 

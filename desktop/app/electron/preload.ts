@@ -651,9 +651,10 @@ const api = {
   // 会用离屏截图**懒生成**一张再回 dataUrl。force=true 跳过读盘直接重拍。
   artifactCover: (req: { workspace: string; id: string; version?: number; force?: boolean }) =>
     ipcRenderer.invoke('artifact:cover-data', req) as Promise<ArtifactCoverReplyWire>,
-  artifactRename: (req: { id: string; title: string }) =>
+  // 改名 / 删除：workspace 必填（主进程据此定位 `<ws>/.artifacts/`，缺了直接 BAD_REQUEST）。
+  artifactRename: (req: { workspace: string; id: string; title: string }) =>
     ipcRenderer.invoke('artifact:rename', req) as Promise<ArtifactWriteReplyWire>,
-  artifactDelete: (req: { id: string; deleteFiles?: boolean }) =>
+  artifactDelete: (req: { workspace: string; id: string; deleteFiles?: boolean }) =>
     ipcRenderer.invoke('artifact:delete', req) as Promise<ArtifactWriteReplyWire>,
   // 封面**渲染**（离屏截图）——手动/调试入口：正常链路是 artifactCover 在主进程内部
   // 截图（NOT_FOUND 时懒生成），不经渲染层。outPath 由调用方给（`<ws>/.artifacts/<id>/v<N>/cover.png`），
@@ -788,8 +789,8 @@ export interface HostApi {
   /** Board 导出（P1-8）：json / png / pdf；路径由主进程决定。 */
   boardExport: (req: BoardExportRequestWire) => Promise<BoardExportReplyWire>
   artifactCover: (req: { workspace: string; id: string; version?: number; force?: boolean }) => Promise<ArtifactCoverReplyWire>
-  artifactRename: (req: { id: string; title: string }) => Promise<ArtifactWriteReplyWire>
-  artifactDelete: (req: { id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReplyWire>
+  artifactRename: (req: { workspace: string; id: string; title: string }) => Promise<ArtifactWriteReplyWire>
+  artifactDelete: (req: { workspace: string; id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReplyWire>
   artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) => Promise<{ ok: boolean; path?: string; bytes?: number; width?: number; height?: number; mime?: string; error?: string }>
   applyTheme: (theme: string) => Promise<{ ok: boolean }>
   embedShow: (p: { url?: string; rect?: { x: number; y: number; width: number; height: number } }) => Promise<{ ok: boolean; error?: string; state?: unknown }>
