@@ -1709,7 +1709,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 
 | ID | 范围 | worktree / branch | 子智能体 | 状态 | 交付 |
 |---|---|---|---|---|---|
-| P0-A | Board schema 2：artifact viewport/label、variant/groups、schema 1↔2、bridge get/save | `.go-code/worktrees/p0-schema2` / `p0-schema2` | task-69bfsett | 进行中 | 待回传 |
+| P0-A | Board schema 2：artifact viewport/label、variant/groups、schema 1↔2、bridge get/save | `.go-code/worktrees/p0-schema2` / `p0-schema2` | task-69bfsett | **已验收，待同批合并** | `1c2920c` |
 | P0-B | 整页快照服务：CDP full-page、WebP/1x/≤8MB、缓存/LRU、batch、IPC/preload | `.go-code/worktrees/p0-snapshot` / `p0-snapshot` | task-enhw4bxa | **已合并** | `9f8f9e5`（子 `b4791d2`） |
 | P0-C | 前端接入：schema 2 读取/写入、node viewport、初始 frame 比例、整页快照、contain、缓存键 | `.go-code/worktrees/p0-frontend` / `p0-frontend` | task-k5z74heh | 进行中（C1） | 待回传 |
 | P0-D | 原生 E2E + 验收：整页尺寸、桌面/手机并排、缩放 50/100/200、无自动撑满 | 待 C1/A 合并后建 | 待派 | 未开始 | — |
@@ -1721,6 +1721,13 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 实测：393×852 视口 / 5000px 文档 → `393×5000@1` WebP；dpr2 → `786×10000`；40000px 长页 → 高度 16320、宽高比不变、`scaled=true`（整页缩小，未裁切）；缓存/force/批量/在途去重/GC 均通过。
 - 当前**只提供通道，未接画布 UI**。P0-C 必须用 `artifactSnapshot(path)` → 小图 `dataUrl` 或 `fs:read-image`（≤8MB，含 WebP）；本期不给 `hai-media://` URL。
 - P0-B 已知边界（P0-C 集成时验证/记录）：① 渲染源是工作区源码树，不是 vN blob；② 横向溢出不加宽，输出宽固定 `viewport.w`；③ 页面跳转被拒绝；④ 多实例同工作区只靠进程内锁；⑤ 懒加载图片/字体是否已全部落定需真实页面验收。
+
+**P0-A 验收（2026-11-23 06:30，未单独合并）**
+
+- `go test ./artifacts` 通过；`go test ./desktop/bridge -run 'Board|Artifact' -count=1` 通过；`go vet ./artifacts ./desktop/bridge` 干净。
+- schema 1 可读、schema 2 可读；保存统一写 2；`board_get` 返回原样字节 + `schemaUpgraded`；schema 1 文档带 schema 2 字段被拒；`BOARD_SCHEMA_NEWER` 独立错误码。
+- **不单独进 main**：当前前端仍只认 schema 1；必须与 P0-C 同批合并（见合并纪律 5）。
+- 明确延后：groups 的 workspace 归属校验（纯函数没有 workspace 上下文）；工具层 `board_apply` 的 schema-newer 码仍映射为 `INVALID_ARG`；矩阵组重复坐标冲突留 P2。
 
 **合并纪律**
 
@@ -1735,6 +1742,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-23 06:04：P0-A、P0-B 派单并各建独立 worktree；P0-C/P0-D 等契约合并后派。
 - 2026-11-23 06:21：P0-B 验收并合并（`9f8f9e5`）；整页 393×5000、长页 16320 等比缩放、dpr2、batch/GC 全绿；主树重建 `build:electron` 已通过。
 - 2026-11-23 06:24：P0-C1 前端整页接入派单（`p0-frontend` / task-k5z74heh）；P0-A 仍待回传，P0-C1 不依赖 Go 改动但合并需与 A 同批。
+- 2026-11-23 06:30：P0-A 验收（`1c2920c`，未合并）；schema 1/2、统一写 2、`schemaUpgraded`、schema-newer 码全部通过；等 P0-C1 后建 integration 同批合并。
 
 ### 12.3 后续（不在本次交付）
 
