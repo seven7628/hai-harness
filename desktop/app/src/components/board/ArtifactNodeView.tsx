@@ -10,7 +10,7 @@
 //   · 快照过期 → 给「刷新」（只重取封面/元数据，不改 board.json、不发布）。
 // 三个角标都来自 store 的 artifactNodeHealth（不在这里发请求）：渲染可能每帧发生，
 // 判定必须发生在"板加载 / 版本列表变化 / 发布 / 用户点刷新"这几个时刻。
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { useT } from '../../i18n'
 import { useOverlayOpen } from '../../lib/boardOverlay'
 import { useMenuKeys } from './useMenuKeys'
@@ -19,14 +19,17 @@ import { liveBadgeOf } from '../../lib/liveView'
 import { useAppStore } from '../../store/useAppStore'
 import {
   coverKeyFor,
+  effectiveArtifactViewport,
   isFollowLatest,
   latestVersionOf,
   nodeHealthIssues,
   resolvedArtifactVersion,
+  snapshotKeyFor,
   UNKNOWN_NODE_HEALTH,
   type ArtifactNode,
   type NodeHealthIssue,
 } from '../../lib/board'
+import { useSnapshotScheme } from '../../lib/boardSnapshotScheme'
 
 interface Props {
   node: ArtifactNode
@@ -74,6 +77,25 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
   const newerVersion = live?.error?.code === 'NEW_VERSION' && !following
     ? Math.floor(Number(live.error.message) || 0)
     : 0
+  // —— 整页快照（P0-C1）——
+  //
+  // 节点显示的是**整页**图，不是 640×400 的封面：cover 只在快照失败时兜底。
+  //   · viewport 是页面按多宽渲染（显式视图；旧文档 = frame 尺寸），frame 只决定卡片多大；
+  //   · 键里带 effective version + 视口 + 配色：换版本/换预设/换主题都落新键，旧图不串；
+  //   · effective=0（follow latest 但还不知道 latest）时 snapshotKey=''，不发请求。
+  const scheme = useSnapshotScheme()
+  // frame 拖动时每帧都是新对象，只认尺寸；artifact.viewport 的引用在未编辑时稳定。
+  const { w: frameW, h: frameH } = node.frame
+  const viewport = useMemo(
+    () => effectiveArtifactViewport(node.artifact.viewport, { w: frameW, h: frameH }),
+    [node.artifact.viewport, frameW, frameH],
+  )
+  const snapshotKey = snapshotKeyFor({ artifactId, version: effective, entry, viewport, scheme })
+  const snapshot = useBoardStore((s) => (snapshotKey ? s.snapshots[snapshotKey] : undefined))
+  const snapshotError = useBoardStore((s) => (snapshotKey ? s.snapshotErrors[snapshotKey] : undefined))
+  const [snapshotState, setSnapshotState] = useState<'loading' | 'ok' | 'fail'>('loading')
+  // 渲染判据以"缓存里有图"为准：store 先落图、effect 再改 state，中间那一帧不该闪骨架。
+  const shotState = snapshot ? 'ok' : snapshotState
   // 封面按 (id, effective version) 缓存：同一产物不同版本是两张图，不能混用。
   const coverKey = coverKeyFor(artifactId, effective)
   const cover = useBoardStore((s) => (coverKey ? s.covers[coverKey] : undefined))
@@ -102,18 +124,60 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
     triggerRef: menuBtnRef,
   })
 
+  // 快照三态：loading 骨架 / ok 整页图 / fail（兜底封面 + 「快照失败」）。
+  // store 只缓存成功结果与失败原因；失败不自动重试，否则一个坏页面会每帧打一次 IPC。
   useEffect(() => {
-    // 版本已回收：不取图（那一版没有封面可读），直接进占位分支。
+    // 版本已回收：那一版没有图可读，直接进占位分支（不发任何请求）。
     if (pruned) {
-      setCoverState('fail')
+      setSnapshotState('fail')
       return
     }
+    if (snapshot) {
+      setSnapshotState('ok')
+      return
+    }
+    // effective 未知（follow latest 但还没拿到 latest）时不发请求：必然失败的那次请求
+    // 会把失败记到一个将来不会用到的键上，还会让用户看到假的「快照失败」。
+    if (!snapshotKey) {
+      setSnapshotState('loading')
+      return
+    }
+    // 失败过就不再自动重试（刷新按钮会清掉这一项）；避免失败/请求的无限循环。
+    if (snapshotError) {
+      setSnapshotState('fail')
+      return
+    }
+    let alive = true
+    setSnapshotState('loading')
+    void useBoardStore.getState().loadSnapshot({
+      artifactId,
+      version: effective,
+      entry,
+      viewport,
+      scheme,
+    }).then((snap) => {
+      if (!alive) return
+      setSnapshotState(snap ? 'ok' : 'fail')
+    })
+    return () => { alive = false }
+  }, [artifactId, effective, entry, snapshotKey, snapshot, snapshotError, pruned, viewport, scheme])
+
+  // 第一张整页图回来后把"仍是自动首帧"的节点调成整页比例（store 里判据 + 不改手缩过的）。
+  // 放在 effect 而不是 load 的回调里：命中缓存时也要生效（例如关板重开后）。
+  useEffect(() => {
+    if (!snapshot || !snapshot.documentHeight) return
+    useBoardStore.getState().applyInitialSnapshotAspect(node.id, snapshot.documentHeight)
+  }, [node.id, snapshot])
+
+  // 封面兜底：**只在快照失败后**才取。以前每个节点都取一张 640×400 缩略图，现在它只是
+  // 坏页面的证据（用户至少能看到"这条引用当时长什么样"），不能抢整页图的带宽。
+  useEffect(() => {
+    if (pruned || snapshotState !== 'fail') return
     if (cover) {
       setCoverState('ok')
       return
     }
-    // effective 未知（follow latest 但还没拿到 latest）时不发请求：那会打一次必然失败的
-    // IPC，还会把失败写进 coverFailed 让之后的真请求不再重试。
+    // effective 未知时没有封面可读：保持 loading，等 latest 到了这条 effect 会重跑。
     if (!coverKey) {
       setCoverState('loading')
       return
@@ -125,7 +189,7 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
       setCoverState(useBoardStore.getState().covers[coverKey] ? 'ok' : 'fail')
     })
     return () => { alive = false }
-  }, [artifactId, effective, coverKey, cover, pruned])
+  }, [artifactId, effective, coverKey, cover, pruned, snapshotState])
 
   // 「选择画板」是节点内的小浮层（不是新的大菜单）：点外面收起，Esc 收起。
   useEffect(() => {
@@ -174,6 +238,9 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
       // 测试钩子：`pruned` / `entry` / `stale`（空格分隔），健康时就是 `ok` ——
       // e2e 既要能断言"出了角标"，也要能断言"没有误报"。
       data-board-node-health={issues.length ? issues.join(' ') : 'ok'}
+      // 画面来源：e2e 用它断言"整页图 / 骨架 / 兜底封面 / 版本已回收"四态，
+      // 不用去猜 <img> 的 naturalWidth（那种断言在 Retina 下不稳）。
+      data-board-node-snapshot={pruned ? 'pruned' : shotState}
       data-board-node-busy={busy ? '1' : undefined}
       // A1：节点上的会话态（live / opening / stale / pruned / crashed）。e2e 的 L1/L5/L7
       // 直接读它；没有会话时不写（= 没进过 LiveView 的普通卡片）。
@@ -288,16 +355,39 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
             <span className="board-node-shot-entry">{entry || artifactId}</span>
             <span className="board-node-shot-note">{t('bd.health.prunedHint')}</span>
           </div>
+        ) : shotState === 'ok' && snapshot ? (
+          <img
+            src={snapshot.dataUrl}
+            alt=""
+            draggable={false}
+            data-board-node-snapshot-img="1"
+            {...(snapshot.scaled ? { 'data-board-node-snapshot-scaled': '1' } : {})}
+          />
+        ) : shotState === 'loading' ? (
+          <div className="board-node-shot-skeleton" aria-hidden="true">
+            <span /><span />
+          </div>
         ) : coverState === 'ok' && cover ? (
-          <img src={cover} alt="" draggable={false} />
+          // 快照失败：退回那张 640×400 的封面，并在角上明确说"这不是整页图"。
+          // 静默显示封面会让人以为页面只有这么长；空白卡片则是"这张卡坏了"。
+          <>
+            <img src={cover} alt="" draggable={false} data-board-node-cover-img="1" />
+            <span
+              className="board-node-shot-fail"
+              data-board-node-snapshot-fail="1"
+              title={snapshotError || ''}
+            >
+              {t('bd.node.snapshotFail')}
+            </span>
+          </>
         ) : coverState === 'loading' ? (
           <div className="board-node-shot-skeleton" aria-hidden="true">
             <span /><span />
           </div>
         ) : (
-          <div className="board-node-shot-empty">
+          <div className="board-node-shot-empty is-bad" data-board-node-placeholder="snapshot-fail">
             <span className="board-node-shot-entry">{entry || artifactId}</span>
-            <span className="board-node-shot-note">{t('bd.node.coverFail')}</span>
+            <span className="board-node-shot-note" title={snapshotError || ''}>{t('bd.node.snapshotFail')}</span>
           </div>
         )}
         {liveBadge === 'live' || liveBadge === 'opening' ? (

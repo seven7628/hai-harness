@@ -82,13 +82,16 @@ const NODE_REF = { artifactId: 'art_0123456789abcdef', version: 3, entry: 'artif
 
 function docCases() {
   const doc = app.buildCanvasDoc({ title: '落地页 · 画布', ...NODE_REF })
-  assert(doc.schema === 1, 'schema 必须是 1')
+  assert(doc.schema === 2, 'schema 必须是当前版（2）')
   assert(doc.title === '落地页 · 画布', '标题原样写进文档')
   assert(Array.isArray(doc.nodes) && doc.nodes.length === 1, '只含一个节点')
   assert(Array.isArray(doc.edges) && doc.edges.length === 0, 'edges 是空数组（不是缺字段）')
   const n = doc.nodes[0]
   assert(n.kind === 'artifact', '节点判别键是 kind=artifact')
-  assert(JSON.stringify(n.frame) === JSON.stringify({ x: 80, y: 80, w: 520, h: 360 }), 'frame = 80,80,520,360')
+  assert(JSON.stringify(n.frame) === JSON.stringify({ x: 80, y: 80, w: 400, h: 250 }),
+    'frame = 80,80,400,250（按缺省桌面视口比例，首张整页图回来后由 store 调成整页比例）')
+  assert(JSON.stringify(n.artifact.viewport) === JSON.stringify({ w: 1440, h: 900, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 }),
+    '新画布节点带缺省桌面视口（整页 1x）')
   assert(n.artifact.artifactId === NODE_REF.artifactId, 'artifactId 原样')
   assert(n.artifact.version === 3, 'version 钉在 3')
   assert(n.artifact.entry === NODE_REF.entry, 'entry 原样')
@@ -193,7 +196,7 @@ async function createCases() {
   const req = calls[0]
   assert(req.workspace === '/ws', 'workspace 来自 store')
   assert(req.title === '落地页 · 画布', '标题透传')
-  assert(req.board && req.board.schema === 1, 'board 是完整文档')
+  assert(req.board && req.board.schema === 2, 'board 是完整文档（schema 2）')
   assert(req.board.nodes.length === 1 && req.board.nodes[0].artifact.artifactId === NODE_REF.artifactId, 'board 里就是那个产物节点')
   assert(toasts.length >= 1 && toasts[toasts.length - 1].kind === 'error', '失败要 toast')
 

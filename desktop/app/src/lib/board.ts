@@ -24,7 +24,7 @@
 //   `boardToWire` / `boardFromWire` 是唯一的线上适配层：store 写盘前过 `boardToWire`，
 //   读回后过 `boardFromWire`。不要让组件自己拼 frame —— 那等于把两套形状散到全项目。
 
-import { WB_HEAD_MIN_W, type WhiteboardElement, type WhiteboardScene, type WhiteboardTone } from './whiteboard'
+import { WB_HEAD_MIN_W, WHITEBOARD_SCHEMA, type WhiteboardElement, type WhiteboardScene, type WhiteboardTone } from './whiteboard'
 
 export type BoardFrame = { x: number; y: number; w: number; h: number }
 
@@ -33,6 +33,205 @@ export type BoardViewport = { x: number; y: number; k: number }
 
 /** 色调与白板同一份枚举：同一个画布，不该有两套配色词表。 */
 export type BoardTone = WhiteboardTone
+
+// —— 节点视口（schema 2，计划 §2.2）——
+//
+// 「视口」是**页面按多宽渲染**，不是节点的显示尺寸：frame 决定卡片在世界坐标里多大，
+// viewport 决定截图时浏览器窗口多宽、要不要整页。两者解耦之后，拖动缩放手柄只缩图，
+// 不会触发重截（计划 §3.1.3：默认只缩快照，viewport 不变）。
+//
+// 缺省语义（与 Go 侧一致，fail closed）：
+//   · 整个 viewport 缺省 → 等于 frame 尺寸（旧文档的原样行为），dpr=1 / responsive / full；
+//   · 对象存在 → w/h 必须给且是范围内的整数；其余字段缺省时按下面的默认值补齐。
+export type ArtifactViewportFit = 'responsive' | 'fit' | 'fill'
+export type ArtifactViewportCapture = 'full' | 'viewport'
+
+export interface ArtifactViewport {
+  /** 设计视口宽（CSS px），160..4096 */
+  w: number
+  /** 设计视口高（CSS px），120..8192；capture='full' 时是**最小高度** */
+  h: number
+  /** 栅格密度。整页默认 1x：9 张 2x 整页的解码内存是数百 MB（计划 §2.2） */
+  dpr: 1 | 2 | 3
+  fit: ArtifactViewportFit
+  capture: ArtifactViewportCapture
+  /** 视口截图的滚动位置；整页永远是 0 */
+  scrollY: number
+}
+
+export const ARTIFACT_VIEWPORT_MIN_W = 160
+export const ARTIFACT_VIEWPORT_MAX_W = 4096
+export const ARTIFACT_VIEWPORT_MIN_H = 120
+export const ARTIFACT_VIEWPORT_MAX_H = 8192
+/** 新建节点首帧的基准宽度区间（计划 §3.1.5：约 240–400px）。 */
+export const ARTIFACT_FRAME_MIN_W = 240
+export const ARTIFACT_FRAME_MAX_W = 400
+export const ARTIFACT_FRAME_MIN_H = 120
+
+/** 桌面预设：没有设备信息时的缺省视口（与计划 §2.2 的 desktop 一致）。 */
+export const DEFAULT_ARTIFACT_VIEWPORT: Readonly<ArtifactViewport> = Object.freeze({
+  w: 1440,
+  h: 900,
+  dpr: 1,
+  fit: 'responsive',
+  capture: 'full',
+  scrollY: 0,
+})
+
+function clampInt(v: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, Math.round(v)))
+}
+
+function isViewportFit(v: unknown): v is ArtifactViewportFit {
+  return v === 'responsive' || v === 'fit' || v === 'fill'
+}
+
+function isViewportCapture(v: unknown): v is ArtifactViewportCapture {
+  return v === 'full' || v === 'viewport'
+}
+
+/**
+ * 校验并补全一个 viewport 对象。**整份**非法返回 null（调用方据此判坏文档），
+ * 不做"超范围就夹一下"——那会把用户写的 5000 悄悄变成 4096，保存后永远回不去。
+ *
+ * `capture` 的缺省决定 `dpr` 的缺省：整页 1x / 视口 2x（计划 §2.2）。顺序不能反，
+ * 否则 `{w,h,capture:'viewport'}` 会拿到整页的 1x。
+ *
+ * `dpr: 0` 与缺省等价：Go 侧的 `DPR int json:"dpr,omitempty"` 把 0 当作"没写"
+ * （P0-A 的契约）。0 不是"零倍图"，也不是坏数据 —— 按 capture 的缺省补 1 / 2。
+ */
+export function normalizeArtifactViewport(raw: unknown): ArtifactViewport | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const v = raw as Record<string, unknown>
+  if (!Number.isInteger(v.w) || (v.w as number) < ARTIFACT_VIEWPORT_MIN_W || (v.w as number) > ARTIFACT_VIEWPORT_MAX_W) return null
+  if (!Number.isInteger(v.h) || (v.h as number) < ARTIFACT_VIEWPORT_MIN_H || (v.h as number) > ARTIFACT_VIEWPORT_MAX_H) return null
+  const capture = v.capture === undefined ? 'full' : v.capture
+  if (!isViewportCapture(capture)) return null
+  const rawDpr = v.dpr === undefined || v.dpr === 0 ? undefined : v.dpr
+  const dpr = rawDpr === undefined ? (capture === 'viewport' ? 2 : 1) : rawDpr
+  if (dpr !== 1 && dpr !== 2 && dpr !== 3) return null
+  const fit = v.fit === undefined ? 'responsive' : v.fit
+  if (!isViewportFit(fit)) return null
+  const scrollY = v.scrollY === undefined ? 0 : v.scrollY
+  if (typeof scrollY !== 'number' || !Number.isFinite(scrollY) || scrollY < 0) return null
+  return { w: v.w as number, h: v.h as number, dpr, fit, capture, scrollY }
+}
+
+/**
+ * 节点**实际生效**的视口：显式 viewport 原样用；没有就用 frame 尺寸（旧文档语义）。
+ *
+ * frame 可能小于/大于合法区间（旧板、手写文档、用户把卡片缩到 200px）：这里夹到
+ * 快照服务接受的范围内，否则每一帧都发一次必然 VIEWPORT_UNSUPPORTED 的请求。
+ * 夹过之后仍以 frame 的宽高比为准 —— "旧文档 = 按卡片宽度渲染"这条语义不变。
+ */
+export function effectiveArtifactViewport(
+  viewport: ArtifactViewport | null | undefined,
+  frame: Pick<BoardFrame, 'w' | 'h'>,
+): ArtifactViewport {
+  if (viewport) return { ...viewport }
+  return {
+    w: clampInt(frame.w, ARTIFACT_VIEWPORT_MIN_W, ARTIFACT_VIEWPORT_MAX_W),
+    h: clampInt(frame.h, ARTIFACT_VIEWPORT_MIN_H, ARTIFACT_VIEWPORT_MAX_H),
+    dpr: 1,
+    fit: 'responsive',
+    capture: 'full',
+    scrollY: 0,
+  }
+}
+
+/**
+ * 发给快照服务的 viewport。**capture 一律写 full**：P0 的 `artifact:snapshot` 只产出
+ * 整页（视口截图回 UNSUPPORTED，见 electron/artifact-snapshot.ts）。文档里的
+ * capture='viewport' 仍然保留（live/降级用），只是画布卡片刻意展示整页。
+ */
+export function snapshotViewportOf(viewport: ArtifactViewport): ArtifactViewport {
+  // 整页通道只产出 full。document 的 capture='viewport' 是给 live/降级用的，卡片这里
+  // 把它降级成整页图；**dpr 必须同时回到整页缺省 1x** —— 否则"视口 2x"会被误当成
+  // "整页 2x"（9 张 1440×4000 的 2x 解码是数百 MB，正是计划 §2.2 要避免的）。
+  // 显式 capture='full' 的 dpr 原样保留（用户/预设真的选了 2x 就照做）。
+  return viewport.capture === 'viewport'
+    ? { ...viewport, capture: 'full', dpr: 1 }
+    : { ...viewport, capture: 'full' }
+}
+
+/**
+ * 快照的缓存键：artifact / **解析后的**版本 / 入口 / viewport（含 dpr）/ 配色。
+ *
+ * 与计划 §2.5 的 RenderKey 同口径：frame **不进键**（改节点大小只改显示，不重截）；
+ * 版本必须是 effective（0 = follow latest 时由调用方先解析），否则所有跟随最新的
+ * 节点会共用一个 `v0` 槽位。effective 为 0 / 缺字段时返回空串 = 不缓存、不请求。
+ */
+export function snapshotKeyFor(parts: {
+  artifactId: string
+  version: number
+  entry: string
+  viewport: ArtifactViewport | null | undefined
+  scheme: 'light' | 'dark'
+}): string {
+  const id = String(parts.artifactId ?? '').trim()
+  const version = Math.floor(Number(parts.version) || 0)
+  const entry = normEntryPath(parts.entry)
+  if (!id || version <= 0 || !entry || !parts.viewport) return ''
+  const vp = parts.viewport
+  return [
+    id,
+    version,
+    entry,
+    vp.w,
+    vp.h,
+    vp.dpr,
+    vp.fit,
+    vp.capture,
+    vp.scrollY,
+    parts.scheme === 'dark' ? 'dark' : 'light',
+  ].join('|')
+}
+
+/**
+ * 新节点的首帧宽度：按视口宽的 0.82 缩到一个可读的区间（手机 ~322、桌面夹到 400）。
+ * 不按画布尺寸算 —— "自动适配画布"会让一块板上两个节点大小完全不可比。
+ */
+export function artifactFrameWidth(viewportW: number): number {
+  const w = Number.isFinite(viewportW) ? viewportW : DEFAULT_ARTIFACT_VIEWPORT.w
+  return clampInt(w * 0.82, ARTIFACT_FRAME_MIN_W, ARTIFACT_FRAME_MAX_W)
+}
+
+/** 新节点的首帧尺寸：按 viewport 的宽高比给一个"还没截图时的合理猜测"。 */
+export function defaultArtifactFrameSize(viewport: ArtifactViewport): { w: number; h: number } {
+  const w = artifactFrameWidth(viewport.w)
+  const h = Math.max(ARTIFACT_FRAME_MIN_H, Math.round((w * viewport.h) / viewport.w))
+  return { w, h }
+}
+
+/**
+ * 第一张整页快照回来之后的 frame 尺寸：宽度不变，高度按 `viewport.w : documentHeight`
+ * 取整页比例（计划 §3.1.5 / §5.2：每个 frame 保持自己的宽高比、完整可见）。
+ *
+ * documentHeight 非法时返回 null —— 调用方保持首帧猜测，不做任何猜测性缩放。
+ */
+export function initialFrameSizeFor(
+  viewport: ArtifactViewport,
+  documentHeight: number,
+): { w: number; h: number } | null {
+  if (!Number.isFinite(documentHeight) || documentHeight <= 0) return null
+  const w = artifactFrameWidth(viewport.w)
+  const h = Math.max(ARTIFACT_FRAME_MIN_H, Math.round((w * documentHeight) / viewport.w))
+  return { w, h }
+}
+
+/**
+ * frame 是否还是"自动创建的那个"（没被用户手动缩过）。
+ *
+ * 不持久化"自动尺寸"标记（那会往 board.json 里塞渲染态字段）：首帧尺寸是视口的纯函数，
+ * 比较当前值即可。用户手缩过之后 w/h 不再等于它，后续快照永远不再自动改 frame。
+ */
+export function isDefaultArtifactFrame(
+  frame: Pick<BoardFrame, 'w' | 'h'>,
+  viewport: ArtifactViewport,
+): boolean {
+  const d = defaultArtifactFrameSize(viewport)
+  return Math.round(frame.w) === d.w && Math.round(frame.h) === d.h
+}
 
 /**
  * 对某个 Artifact 的引用（不复制内容字节）。
@@ -45,10 +244,12 @@ export type BoardTone = WhiteboardTone
  *     "跟随最新"之后才随最新漂，那是用户意图，不是实现偷偷漂移。
  *   · `< 0` 非法（Go 侧同样拒）：它不是"比最新更早"，只是坏数据。
  *
- * 线上形状不新增字段（schema 不升）：0 就是唯一表达 follow latest 的方式。
- * 兼容是单向的：旧 board 永远能读；没放宽校验的旧 bridge 读到 0 会按 BOARD_INVALID
- * 拒绝整份文档（fail closed，不会悄悄改成 v1）。0 只在用户显式选"跟随最新"时写盘，
- * 所以代价是"老客户端打不开显式跟随最新的板"，而不是"旧板被改写"。
+ * 0 就是唯一表达 follow latest 的方式（schema 1 时代不升版就靠它）。
+ * schema 2 的 viewport / label 是**另外的字段**，不参与版本语义：无论 pin 还是 follow，
+ * 节点都按同一个视口渲染。兼容仍然是单向的：旧 board 永远能读；没放宽校验的旧 bridge
+ * 读到 0 或 schema 2 会按 BOARD_INVALID 拒绝整份文档（fail closed，不会悄悄改成 v1）。
+ * 0 / 2 只在用户显式操作（选"跟随最新"）或保存时写盘，所以代价是"老客户端打不开比它
+ * 新的板"，而不是"旧板被改写"。
  */
 export interface BoardArtifactRef {
   artifactId: string
@@ -56,6 +257,24 @@ export interface BoardArtifactRef {
   entry: string
   /** 渲染提示：snapshot（默认）/ live / design。 */
   display?: 'snapshot' | 'live' | 'design'
+  /** 节点视口（schema 2，计划 §2.2）。缺省 = 等于 frame 尺寸的旧行为。 */
+  viewport?: ArtifactViewport
+  /** 变体名（schema 2，计划 §2.3）：≤ 80 字符，空串 = 没有名字。 */
+  label?: string
+}
+
+/**
+ * 变体组内的坐标（schema 2，计划 §2.3 / §2.6）。
+ *
+ * 不是自由文本：`groupId` 指向 BoardDoc.groups，`style` / `breakpoint` 的合法组合由
+ * 组的 `axis` 决定（一组最多一个轴）。P0-C1 只做**读写保留**，不做变体 UI。
+ */
+export interface ArtifactVariantRef {
+  groupId: string
+  /** axis=style | matrix */
+  style?: string
+  /** axis=breakpoint | matrix；>0 的整数 */
+  breakpoint?: number
 }
 
 /** 画布上的 Artifact 节点。 */
@@ -64,6 +283,32 @@ export interface ArtifactNode {
   kind: 'artifact'
   frame: BoardFrame
   artifact: BoardArtifactRef
+  /** 所属变体组（缺省 = 未分组）。 */
+  variant?: ArtifactVariantRef
+}
+
+export type VariantGroupAxis = 'style' | 'breakpoint' | 'matrix'
+
+export interface VariantGroupLayout {
+  mode: 'row' | 'column' | 'matrix' | 'free'
+  /** 间距（世界坐标 px），0..200 */
+  gap: number
+}
+
+/**
+ * 变体组（schema 2，计划 §2.3）。
+ *
+ * 为什么 P0-C1 就把它读进来：P0-A 的 `board_save` 会写 groups，而这里的每一处编辑
+ * 都会把整份 BoardDoc 写回去 —— 不认识就丢弃，等于用户改个标题就把变体组删了。
+ * 这里只保证**形状与往返**，一致性校验（成员/坐标轴）是 Go 侧 ValidateBoardDoc 的事。
+ */
+export interface VariantGroup {
+  id: string
+  title: string
+  axis: VariantGroupAxis
+  layout: VariantGroupLayout
+  base?: BoardArtifactRef
+  members: string[]
 }
 
 // BoardElement 复用现有元素形状，但补一个 kind（BoardNode 的判别键）。
@@ -88,12 +333,21 @@ export interface BoardEdge {
 }
 
 export interface BoardDoc {
-  schema: 1
+  /**
+   * 渲染侧永远是**当前** schema（2）。
+   *
+   * 读入时接受 1 / 2（`boardFromWire`），语义按同一套规则解释 —— 旧文档的节点没有
+   * viewport/groups，等价于"按 frame 尺寸整页截图"。写出时一律 2（计划 §2.3：
+   * 写 2 的最小文档与写 1 等价）。
+   */
+  schema: 2
   title: string
   /** 旧白板场景的副标题（画布头部在渲染）。Go 侧 BoardDoc 已保留该可选字段。 */
   subtitle?: string
   viewport?: BoardViewport
   nodes: BoardNode[]
+  /** 变体组（schema 2）。空数组在读写两侧都归一化为"缺省"。 */
+  groups?: VariantGroup[]
   edges: BoardEdge[]
 }
 
@@ -110,16 +364,26 @@ export type BoardWireNode =
   | Omit<BoardElement, 'x' | 'y' | 'w' | 'h' | 'type'> & { frame: BoardFrame }
 
 export interface BoardWireDoc {
-  schema: 1
+  schema: 2
   title: string
   subtitle?: string
   viewport?: BoardViewport
   nodes: BoardWireNode[]
+  groups?: VariantGroup[]
   edges: BoardEdge[]
 }
 
-/** 与 Go 的 boardSchema 是同一个数：两边不一致时，写盘的那一侧会被校验器拒绝。 */
-export const BOARD_SCHEMA = 1
+/**
+ * board.json 的 schema 版本：**写**永远是这一版。
+ *
+ * 读接受 1 / 2（旧板必须继续打开，渲染 diff 为空）；写 2 是为了 viewport / label /
+ * groups。与 Go 的 boardSchema 必须同时升级 —— 一侧先升，另一侧会按 BOARD_INVALID
+ * 拒绝整份文档（这正是 P0-A / P0-C 要一起合入的原因）。
+ */
+export const BOARD_SCHEMA = 2
+
+/** 能被当前构建读懂的 schema（读入后一律归一化成 BOARD_SCHEMA）。 */
+export const BOARD_READABLE_SCHEMAS: readonly number[] = Object.freeze([1, 2])
 
 /** 空白板：新建 Board 的起点（也是 store 在场景到达前的占位）。 */
 export function emptyBoard(): BoardDoc {
@@ -129,9 +393,8 @@ export function emptyBoard(): BoardDoc {
 /**
  * 一块**空白**画布的线上文档（新建画布发给 bridge 的那份）。
  *
- * 必须显式带 `title`：bridge 在请求里没有 `board` 时自己写的默认文档是
- * `{"schema":1,"nodes":[]}`，而渲染侧 `boardFromWire` 只把 `title` 是字符串的文档
- * 当成合法 —— 新建出来的画布会直接显示「board.json 不是合法的画板文档」。
+ * title 显式写空串而不是省略：缺省虽然也能读（= 空标题），但写盘形状要稳定 ——
+ * 同一块板在"新建"与"保存过一次"之后不该长得不一样（diff / 测试都靠这一点）。
  * 放进 board.ts（而不是 lib/boardCreate.ts）是为了它能在 Node 测试里与
  * `boardFromWire` 做闭环，不必把 store/transport 拖进测试包。
  */
@@ -168,7 +431,9 @@ export function boardFromWhiteboard(scene: WhiteboardScene): BoardDoc {
 /** BoardDoc → 旧 WhiteboardScene（Phase 2 复用现有 Canvas 渲染）。 */
 export function boardToWhiteboard(board: BoardDoc): WhiteboardScene {
   return {
-    schema: BOARD_SCHEMA,
+    // 白板场景有自己的 schema（1），与 Board 的 schema 2 无关：这层转换产出的是旧渲染器
+    // 认识的形状，混用会让两边的版本闸互相带偏。
+    schema: WHITEBOARD_SCHEMA,
     title: board.title,
     ...(board.subtitle !== undefined ? { subtitle: board.subtitle } : {}),
     ...(board.viewport ? { viewport: board.viewport } : {}),
@@ -210,7 +475,44 @@ export function boardHeadWidth(nodes: readonly BoardNode[]): number {
  */
 export function boardToWire(board: BoardDoc): BoardWireDoc {
   const nodes: BoardWireNode[] = board.nodes.map((n) => {
-    if (isArtifactNode(n)) return { ...n, frame: { ...n.frame } }
+    if (isArtifactNode(n)) {
+      // 显式拷贝：线上形状只认这些键（Go 侧 DisallowUnknownFields）。行内展开会把
+      // 将来加的渲染态字段（比如临时测量值）一并写进用户的文档。
+      const { artifactId, version, entry, display, viewport, label } = n.artifact
+      return {
+        id: n.id,
+        kind: 'artifact' as const,
+        frame: { ...n.frame },
+        artifact: {
+          artifactId,
+          version,
+          entry,
+          ...(display !== undefined ? { display } : {}),
+          ...(viewport !== undefined
+            ? {
+              viewport: {
+                w: viewport.w,
+                h: viewport.h,
+                dpr: viewport.dpr,
+                fit: viewport.fit,
+                capture: viewport.capture,
+                scrollY: viewport.scrollY,
+              },
+            }
+            : {}),
+          ...(label ? { label } : {}),
+        },
+        ...(n.variant
+          ? {
+            variant: {
+              groupId: n.variant.groupId,
+              ...(n.variant.style !== undefined ? { style: n.variant.style } : {}),
+              ...(n.variant.breakpoint !== undefined ? { breakpoint: n.variant.breakpoint } : {}),
+            },
+          }
+          : {}),
+      }
+    }
     const { type: _type, x, y, w, h, ...rest } = n
     return { ...rest, frame: { x, y, w, h } }
   })
@@ -220,6 +522,7 @@ export function boardToWire(board: BoardDoc): BoardWireDoc {
     ...(board.subtitle !== undefined ? { subtitle: board.subtitle } : {}),
     ...(board.viewport ? { viewport: { ...board.viewport } } : {}),
     nodes,
+    ...(board.groups && board.groups.length ? { groups: board.groups.map(writeGroup) } : {}),
     // edges 没有 type；显式拷贝，避免把未来加的渲染字段带进 Go 的 fail-closed 校验。
     edges: board.edges.map((e) => ({
       id: e.id,
@@ -231,6 +534,26 @@ export function boardToWire(board: BoardDoc): BoardWireDoc {
   }
 }
 
+/** 组的线上形状：显式拷贝，空 members 仍然写（Go 侧是必填数组）。 */
+function writeGroup(g: VariantGroup): VariantGroup {
+  return {
+    id: g.id,
+    title: g.title,
+    axis: g.axis,
+    layout: { mode: g.layout.mode, gap: g.layout.gap },
+    ...(g.base ? { base: writeArtifactRef(g.base) } : {}),
+    members: [...g.members],
+  }
+}
+
+function writeArtifactRef(ref: BoardArtifactRef): BoardArtifactRef {
+  const out: BoardArtifactRef = { artifactId: ref.artifactId, version: ref.version, entry: ref.entry }
+  if (ref.display !== undefined) out.display = ref.display
+  if (ref.viewport) out.viewport = { ...ref.viewport }
+  if (ref.label) out.label = ref.label
+  return out
+}
+
 /**
  * board.json 线上形状 → 渲染侧 BoardDoc。
  *
@@ -238,7 +561,16 @@ export function boardToWire(board: BoardDoc): BoardWireDoc {
  * 但坏到无法渲染的节点直接返回 null，让调用方显示"文档损坏"，而不是画半块板。
  */
 export function boardFromWire(raw: unknown): BoardDoc | null {
-  if (!isRecord(raw) || raw.schema !== BOARD_SCHEMA) return null
+  if (!isRecord(raw)) return null
+  // schema 1 = 旧文档（没有 viewport/groups），schema 2 = 本期。更高版本一律 fail closed：
+  // 画出半块板比"这块板需要更新版本"更糟（错误发生在用户点了保存之后）。
+  const legacy = raw.schema === 1
+  if (!legacy && raw.schema !== BOARD_SCHEMA) return null
+  // P0-A 的契约：schema 1 **不许**出现 schema 2 的专有字段（groups / artifact.viewport /
+  // artifact.label / node.variant）。旧客户端写的字段出现在旧 schema 里只可能是坏数据或
+  // 有人手改过 schema 号；按未知形状处理（整份拒绝）比"读进来再按 2 写回去"安全 ——
+  // 后者会把一份本来不属于任何版本的文档悄悄升格。
+  if (legacy && raw.groups !== undefined) return null
   // title 在存储契约里是**可缺省**的（Go 的 ValidateBoardDoc 只校验 schema/nodes，
   // 空板常量就是 `{"schema":1,"nodes":[]}`）。这里跟同一条契约：缺省 = 空标题，
   // 只有"给了但不是字符串"才是坏文档 —— 否则 bridge 自己写的空板会打不开。
@@ -250,16 +582,28 @@ export function boardFromWire(raw: unknown): BoardDoc | null {
     if (!isRecord(value) || typeof value.id !== 'string' || !value.id.trim()) return null
     const frame = readFrame(value.frame) ?? readFrame(value)
     if (!frame) return null
+    // variant 是节点字段（不属于 artifact 引用）：任何 kind 带它都是 schema 2 形状。
+    if (legacy && value.variant !== undefined) return null
     if (value.kind === 'artifact') {
-      const artifact = readArtifactRef(value.artifact)
+      if (legacy && isRecord(value.artifact) &&
+        (value.artifact.viewport !== undefined || value.artifact.label !== undefined)) return null
+      const artifact = parseArtifactRef(value.artifact)
       if (!artifact) return null
-      nodes.push({ id: value.id, kind: 'artifact', frame, artifact })
+      const variant = value.variant === undefined ? undefined : parseVariantRef(value.variant)
+      if (value.variant !== undefined && !variant) return null
+      nodes.push({
+        id: value.id,
+        kind: 'artifact',
+        frame,
+        artifact,
+        ...(variant ? { variant } : {}),
+      })
       continue
     }
     const kind = value.kind ?? value.type
     if (!isElementKind(kind)) return null
     // 去掉线上专有字段与旧 type，再补渲染侧平铺坐标与 type。
-    const { frame: _frame, type: _type, artifact: _artifact, ...rest } = value
+    const { frame: _frame, type: _type, artifact: _artifact, variant: _variant, ...rest } = value
     nodes.push({
       ...rest,
       id: value.id,
@@ -290,12 +634,17 @@ export function boardFromWire(raw: unknown): BoardDoc | null {
   }
 
   const viewport = readViewport(raw.viewport)
+  const groups = raw.groups === undefined ? undefined : readGroups(raw.groups)
+  if (raw.groups !== undefined && !groups) return null
+  // 空数组归一化成"缺省"：写出时省略空数组，读回再写才稳定（往返相等）。
+  const keptGroups = groups && groups.length ? groups : undefined
   return {
     schema: BOARD_SCHEMA,
     title: typeof raw.title === 'string' ? raw.title : '',
     ...(typeof raw.subtitle === 'string' ? { subtitle: raw.subtitle } : {}),
     ...(viewport ? { viewport } : {}),
     nodes,
+    ...(keptGroups ? { groups: keptGroups } : {}),
     edges,
   }
 }
@@ -326,18 +675,117 @@ function readViewport(v: unknown): BoardViewport | null {
   return { x, y, k }
 }
 
-function readArtifactRef(v: unknown): BoardArtifactRef | null {
+export function parseArtifactRef(v: unknown): BoardArtifactRef | null {
   if (!isRecord(v) || typeof v.artifactId !== 'string' || !v.artifactId.trim()) return null
   if (typeof v.entry !== 'string' || !v.entry.trim()) return null
   // 0 = follow latest（合法）；负版本是坏数据。**不能**把 <=0 一律拒：那会让"跟随最新"
   // 的节点在读取时整块板判成坏文档（boardFromWire 是 fail closed 的）。
-  if (!isFiniteNumber(v.version) || v.version < 0) return null
+  // Go 侧是 `int`：1.5 这种小数在编码时就该失败，**不** floor —— 把 1.5 读成 1 等于
+  // 悄悄换了一个版本，而且再保存回去时用户文档已经被改写。
+  if (!Number.isInteger(v.version) || (v.version as number) < 0) return null
+  // 新字段 fail closed：viewport 形状不对 / label 超长都拒绝整份文档（P0-A 的
+  // ValidateBoardDoc 同口径）。display 沿用旧行为（不认识就忽略）—— 它不是本期加的，
+  // 收紧会让已有的 schema 1 文档打不开。
+  let viewport: ArtifactViewport | undefined
+  if (v.viewport !== undefined) {
+    const vp = normalizeArtifactViewport(v.viewport)
+    if (!vp) return null
+    viewport = vp
+  }
+  let label: string | undefined
+  if (v.label !== undefined) {
+    if (typeof v.label !== 'string') return null
+    const text = v.label.trim()
+    if (text.length > 80) return null
+    if (text) label = text
+  }
   return {
     artifactId: v.artifactId,
-    version: Math.floor(v.version),
+    version: v.version as number,
     entry: v.entry,
     ...(v.display === 'snapshot' || v.display === 'live' || v.display === 'design' ? { display: v.display } : {}),
+    ...(viewport ? { viewport } : {}),
+    ...(label !== undefined ? { label } : {}),
   }
+}
+
+/** 变体坐标：形状不合法就拒绝整份文档（组的一致性校验留给 Go）。 */
+export function parseVariantRef(v: unknown): ArtifactVariantRef | null {
+  if (!isRecord(v) || typeof v.groupId !== 'string' || !v.groupId.trim()) return null
+  let style: string | undefined
+  if (v.style !== undefined) {
+    if (typeof v.style !== 'string') return null
+    const text = v.style.trim()
+    if (!text || text.length > 40) return null
+    style = text
+  }
+  let breakpoint: number | undefined
+  if (v.breakpoint !== undefined) {
+    if (!Number.isInteger(v.breakpoint) || (v.breakpoint as number) <= 0) return null
+    breakpoint = v.breakpoint as number
+  }
+  return {
+    groupId: v.groupId,
+    ...(style !== undefined ? { style } : {}),
+    ...(breakpoint !== undefined ? { breakpoint } : {}),
+  }
+}
+
+const GROUP_AXES: readonly VariantGroupAxis[] = ['style', 'breakpoint', 'matrix']
+const GROUP_MODES: readonly VariantGroupLayout['mode'][] = ['row', 'column', 'matrix', 'free']
+
+/**
+ * 变体组：只校验**字段形状**（类型/枚举/范围），不校验成员是否存在或坐标是否匹配轴。
+ *
+ * 后者是 Go 的 ValidateBoardDoc 的职责：前端也判一遍等于把同一套规则写两份，改一处
+ * 漏一处就会出现"bridge 放行、画布说坏文档"。这里的底线是"不认识的数据不许被静默
+ * 丢弃"—— 形状不对就整份失败，而不是读进来再写回去时把组弄丢。
+ */
+function readGroups(v: unknown): VariantGroup[] | null {
+  if (!Array.isArray(v)) return null
+  const out: VariantGroup[] = []
+  const ids = new Set<string>()
+  for (const value of v) {
+    if (!isRecord(value) || typeof value.id !== 'string' || !value.id.trim() || ids.has(value.id)) return null
+    ids.add(value.id)
+    if (value.title !== undefined && typeof value.title !== 'string') return null
+    const axis = value.axis === undefined ? 'style' : value.axis
+    if (!GROUP_AXES.includes(axis as VariantGroupAxis)) return null
+    let layout: VariantGroupLayout = { mode: 'row', gap: 24 }
+    if (value.layout !== undefined) {
+      if (!isRecord(value.layout)) return null
+      const mode = value.layout.mode === undefined ? 'row' : value.layout.mode
+      if (!GROUP_MODES.includes(mode as VariantGroupLayout['mode'])) return null
+      const gap = value.layout.gap === undefined ? 24 : value.layout.gap
+      if (typeof gap !== 'number' || !Number.isFinite(gap) || gap < 0 || gap > 200) return null
+      layout = { mode: mode as VariantGroupLayout['mode'], gap }
+    }
+    let base: BoardArtifactRef | undefined
+    if (value.base !== undefined) {
+      const ref = parseArtifactRef(value.base)
+      if (!ref) return null
+      base = ref
+    }
+    // Go 侧 `Members []string` 的 nil = 空组（刚建组、还没落成员，计划 §2.3 规则 7）。
+    // 缺省与 `[]` 等价；给了就必须是字符串数组（null / 字符串 / 对象都是坏文档）。
+    if (value.members !== undefined && !Array.isArray(value.members)) return null
+    const members: string[] = []
+    const seen = new Set<string>()
+    for (const member of Array.isArray(value.members) ? value.members : []) {
+      if (typeof member !== 'string' || !member.trim() || seen.has(member)) return null
+      seen.add(member)
+      members.push(member)
+    }
+    out.push({
+      id: value.id,
+      title: typeof value.title === 'string' ? value.title : '',
+      axis: axis as VariantGroupAxis,
+      layout,
+      ...(base ? { base } : {}),
+      members,
+    })
+  }
+  return out
 }
 
 // —— 版本语义（P0-4）：0 = follow latest，>0 = pin ——
@@ -532,6 +980,60 @@ export function coverHealthOf(
   for (const k of Object.keys(map)) {
     if (k.startsWith(prefix) && map[k]) return 'stale'
   }
+  return 'unknown'
+}
+
+/** 节点画面上的一张整页快照（store 缓存；也用于健康判定）。 */
+export interface BoardSnapshot {
+  /** snapshotKeyFor 的键（缓存/去重/失败都用它）。 */
+  key: string
+  /** 可直接给 <img src> 的 data URL（主进程给 dataUrl，或 fsReadImage 把落盘图读回来）。 */
+  dataUrl: string
+  /** 落盘路径（有的话；调试与将来走 hai-media:// 用）。 */
+  path?: string
+  /** 输出像素宽/高（= 视口宽 × scale / 整页高 × scale）。 */
+  width: number
+  height: number
+  /** 整页的 CSS 高度：首帧宽高比用 `viewport.w : documentHeight`。 */
+  documentHeight: number
+  dpr: number
+  /** true = 被等比缩过（长页/超字节），**不是**裁切。 */
+  scaled: boolean
+  /** 主进程缓存命中。 */
+  cached: boolean
+  scheme: 'light' | 'dark'
+  at: number
+}
+
+/**
+ * 快照健康：与封面健康同构（fresh / stale / unknown），按 artifactId + effective version。
+ *
+ * 为什么快照也参与：P0 起卡片显示的是整页快照而不是封面，如果健康表只认 covers，
+ * 正常节点会永远停在 "unknown"，而"发布后旧图"这种真问题反而没人报。fresh 优先。
+ */
+export function snapshotHealthOf(
+  artifactId: string,
+  effectiveVersion: number,
+  snapshots: Record<string, BoardSnapshot> | null | undefined,
+): NodeCoverHealth {
+  const id = String(artifactId ?? '').trim()
+  if (!id || !(effectiveVersion > 0)) return 'unknown'
+  const map = snapshots ?? {}
+  const exact = `${id}|${Math.floor(effectiveVersion)}|`
+  const prefix = `${id}|`
+  let any = false
+  for (const [k, v] of Object.entries(map)) {
+    if (!v?.dataUrl || !k.startsWith(prefix)) continue
+    if (k.startsWith(exact)) return 'fresh'
+    any = true
+  }
+  return any ? 'stale' : 'unknown'
+}
+
+/** 两个来源（封面 / 快照）合成一条结论：fresh > stale > unknown。 */
+export function mergeCoverHealth(a: NodeCoverHealth, b: NodeCoverHealth): NodeCoverHealth {
+  if (a === 'fresh' || b === 'fresh') return 'fresh'
+  if (a === 'stale' || b === 'stale') return 'stale'
   return 'unknown'
 }
 

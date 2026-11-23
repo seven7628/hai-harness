@@ -9,7 +9,9 @@
 //   ③ 反向转换要能喂回现有 Canvas：kind → type、ArtifactNode 不进 elements、箭头补回
 //      type='arrow'（旧渲染器以它为判别键）；
 //   ④ 往返（whiteboard → board → whiteboard）必须逐字段相等 —— 包括键序无关的比较，
-//      因为 bridge 重编码 JSON 时键序会变，但内容不能变。
+//      因为 bridge 重编码 JSON 时键序会变，但内容不能变；
+//   ⑤ schema 2（P0-C1）：schema 1 / 2 都能读、写一律 2；viewport/label/variant/groups
+//      的形状与缺省、非法值 fail closed、快照缓存键与首帧比例（纯函数）。
 //
 // 用法：cd desktop/app && npm run test:board
 // 退出码：全通过 0；任一断言失败非 0。
@@ -86,7 +88,9 @@ function richScene() {
 // ===== 1. emptyBoard：新建 Board 的起点 =====
 function emptyCases() {
   const b = bd.emptyBoard()
-  assert(b.schema === 1 && bd.BOARD_SCHEMA === 1, 'emptyBoard 是 schema 1（与 Go 的 boardSchema 同数）')
+  assert(b.schema === 2 && bd.BOARD_SCHEMA === 2, 'emptyBoard 是 schema 2（P0 的写入口径）')
+  assert(bd.BOARD_READABLE_SCHEMAS.includes(1) && bd.BOARD_READABLE_SCHEMAS.includes(2),
+    'schema 1 / 2 都可读（旧板必须继续打开）')
   assert(b.title === '', '空板标题是空串（不是 undefined：渲染层直接读它）')
   assert(Array.isArray(b.nodes) && b.nodes.length === 0, '空板 nodes 是空数组')
   assert(Array.isArray(b.edges) && b.edges.length === 0, '空板 edges 是空数组')
@@ -120,7 +124,7 @@ function fromWhiteboardCases() {
   const before = JSON.stringify(scene)
   const board = bd.boardFromWhiteboard(scene)
 
-  assert(board.schema === 1, '转换结果是 schema 1')
+  assert(board.schema === 2, '旧白板转出来的 BoardDoc 是当前 schema（2）')
   assert(board.title === '富场景', '标题原样带过来')
   assert(board.subtitle === '每个可选字段都出现', '副标题带过来（画布头部在渲染，丢了是可见回归）')
   assert(canonStr(board.viewport) === canonStr({ x: 12.5, y: -8, k: 0.75 }), 'viewport 原样带过来')
@@ -197,7 +201,7 @@ function toWhiteboardCases() {
 function wireCases() {
   const board = bd.boardFromWhiteboard(richScene())
   const wire = bd.boardToWire(board)
-  assert(wire.schema === 1 && wire.title === '富场景', 'wire 保留 schema/title')
+  assert(wire.schema === 2 && wire.title === '富场景', 'wire 写 schema 2，保留 title')
   assert(wire.subtitle === '每个可选字段都出现', 'wire 保留 subtitle')
   assert(wire.nodes.every((n) => !!n.frame && !('x' in n) && !('y' in n) && !('w' in n) && !('h' in n)),
     'wire 节点用 frame，不再有平铺 x/y/w/h')
@@ -224,6 +228,13 @@ function wireCases() {
   assert(bd.boardFromWire({ schema: 1, title: '坏', nodes: [{ id: 'x', kind: 'card', frame: { x: 0, y: 0, w: 'wide', h: 10 } }], edges: [] }) === null,
     'frame 非数字 → boardFromWire 返回 null')
   // P0-4：0 是 follow latest（合法），负版本才是坏数据。
+  // Go 的 version 是 int：小数不是"向下取整"，是坏数据（读成 1 会悄悄换一个版本）。
+  assert(bd.boardFromWire({ schema: 1, title: '坏', nodes: [{ id: 'a', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'a', version: 1.5, entry: 'x' } }], edges: [] }) === null,
+    'schema 1 的 artifact.version 小数 → boardFromWire 返回 null')
+  assert(bd.boardFromWire({ schema: 2, title: '坏', nodes: [{ id: 'a', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'a', version: 2.25, entry: 'x' } }], edges: [] }) === null,
+    'schema 2 的 artifact.version 小数 → boardFromWire 返回 null')
+  assert(bd.boardFromWire({ schema: 2, title: '好', nodes: [{ id: 'a', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'a', version: 2, entry: 'x' } }], edges: [] })?.nodes[0].artifact.version === 2,
+    '整数版本原样保留')
   const followWire = { schema: 1, title: '跟随', nodes: [{ id: 'a', kind: 'artifact', frame: { x: 0, y: 0, w: 10, h: 10 }, artifact: { artifactId: 'a', version: 0, entry: 'x' } }], edges: [] }
   const followBack = bd.boardFromWire(followWire)
   assert(!!followBack && followBack.nodes[0].artifact.version === 0,
@@ -492,6 +503,236 @@ function templateCases() {
   assert(JSON.stringify(copy.edges) === JSON.stringify(base.edges), '连线内容等价（id 不变）')
 }
 
+
+// ===== 10. schema 2：viewport / label / groups / 旧板兼容（P0-C1）=====
+function artifactWire(over = {}) {
+  return {
+    id: 'n1',
+    kind: 'artifact',
+    frame: { x: 0, y: 0, w: 480, h: 320 },
+    artifact: { artifactId: 'art_a', version: 7, entry: 'artifacts/landing/index.html', ...(over.artifact ?? {}) },
+    ...(over.variant !== undefined ? { variant: over.variant } : {}),
+  }
+}
+function boardWire(over = {}) {
+  return {
+    schema: 2,
+    title: '板',
+    nodes: [artifactWire(over)],
+    edges: [],
+    ...(over.groups !== undefined ? { groups: over.groups } : {}),
+  }
+}
+const PHONE = { w: 393, h: 852, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 }
+
+function viewportCases() {
+  // ① 旧 schema 1：语义不变（没有 viewport = 按 frame 尺寸整页），保存时升 2 但不凭空加字段。
+  const legacyBoard = bd.boardFromWire({
+    schema: 1,
+    title: '旧板',
+    nodes: [artifactWire()],
+    edges: [],
+  })
+  assert(!!legacyBoard && legacyBoard.schema === 2, 'schema 1 能读，读入后归一化成 schema 2')
+  const legacyNode = legacyBoard.nodes[0]
+  assert(legacyNode.artifact.viewport === undefined, 'schema 1 的节点读出来不带 viewport（不凭空改文档）')
+  assert(canonStr(bd.effectiveArtifactViewport(legacyNode.artifact.viewport, legacyNode.frame)) ===
+    canonStr({ w: 480, h: 320, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 }),
+    '缺省 viewport = frame 尺寸，dpr 1 / responsive / 整页')
+  const upgraded = bd.boardToWire(legacyBoard)
+  assert(upgraded.schema === 2, '旧板保存时写 schema 2')
+  assert(!('viewport' in upgraded.nodes[0].artifact), '旧板保存后仍不带 viewport（写 2 的最小文档与写 1 等价）')
+  assert(bd.boardFromWire(upgraded) !== null, '升版后的文档能被自己读回')
+
+  // ② schema 2：缺省字段按 capture 补（整页 1x / 视口 2x），给了就原样保留。
+  const partial = bd.boardFromWire(boardWire({ artifact: { viewport: { w: 393, h: 852 } } }))
+  assert(!!partial, '只有 w/h 的 viewport 合法')
+  assert(canonStr(partial.nodes[0].artifact.viewport) === canonStr(PHONE),
+    '缺省 capture=full、dpr=1、fit=responsive、scrollY=0')
+  const viewportDefault = bd.boardFromWire(boardWire({ artifact: { viewport: { w: 393, h: 852, capture: 'viewport' } } }))
+  assert(viewportDefault.nodes[0].artifact.viewport.dpr === 2,
+    'capture=viewport 时 dpr 缺省是 2（先定 capture 再定 dpr，顺序不能反）')
+  const zeroDprFull = bd.boardFromWire(boardWire({ artifact: { viewport: { w: 393, h: 852, dpr: 0 } } }))
+  assert(zeroDprFull.nodes[0].artifact.viewport.dpr === 1,
+    'dpr:0 在整页下等同缺省（Go 的 omitempty），补 1x —— 不是坏数据')
+  const zeroDprViewport = bd.boardFromWire(boardWire({
+    artifact: { viewport: { w: 393, h: 852, dpr: 0, capture: 'viewport' } },
+  }))
+  assert(zeroDprViewport.nodes[0].artifact.viewport.dpr === 2,
+    'dpr:0 在 viewport capture 下等同缺省，补 2x')
+  const explicit = { w: 834, h: 1194, dpr: 3, fit: 'fill', capture: 'viewport', scrollY: 120 }
+  const kept = bd.boardFromWire(boardWire({ artifact: { viewport: explicit } }))
+  assert(canonStr(kept.nodes[0].artifact.viewport) === canonStr(explicit), '显式 viewport 的六项原样保留')
+
+  // ③ fail closed：范围/类型/枚举任一不合法 → 整份文档拒绝（不夹、不猜、不丢字段）。
+  const badViewports = [
+    ['w 小于 160', { w: 159, h: 852 }],
+    ['w 大于 4096', { w: 4097, h: 852 }],
+    ['h 小于 120', { w: 393, h: 119 }],
+    ['h 大于 8192', { w: 393, h: 8193 }],
+    ['w 不是整数', { w: 393.5, h: 852 }],
+    ['w 是字符串', { w: '393', h: 852 }],
+    ['缺 h', { w: 393 }],
+    ['dpr=4', { w: 393, h: 852, dpr: 4 }],
+    ['fit 不认识', { w: 393, h: 852, fit: 'stretch' }],
+    ['capture 不认识', { w: 393, h: 852, capture: 'screen' }],
+    ['scrollY 是负数', { w: 393, h: 852, scrollY: -1 }],
+    ['scrollY 是字符串', { w: 393, h: 852, scrollY: '9' }],
+    ['viewport 是数组', [{ w: 393, h: 852 }]],
+  ]
+  for (const [name, viewport] of badViewports) {
+    assert(bd.boardFromWire(boardWire({ artifact: { viewport } })) === null,
+      `非法 viewport（${name}）→ boardFromWire 返回 null`)
+  }
+  assert(bd.normalizeArtifactViewport({ w: 5000, h: 500 }) === null, 'normalizeArtifactViewport 不夹范围（超范围返回 null）')
+
+  // ④ 旧 frame 可能落在合法区间外：生效视口夹进服务范围，但不凭空改文档。
+  const clamped = bd.effectiveArtifactViewport(undefined, { w: 100, h: 40 })
+  assert(canonStr(clamped) === canonStr({ w: 160, h: 120, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 }),
+    '旧 frame 小于视口下限时，生效视口夹到 160×120')
+
+  // ⑤ label：trim 后写、空串 = 没有名字、超过 80 拒绝。
+  const labeled = bd.boardFromWire(boardWire({ artifact: { label: '  暖色 · 卡片流  ' } }))
+  assert(labeled.nodes[0].artifact.label === '暖色 · 卡片流', 'label 读取时 trim')
+  assert(!('label' in bd.boardToWire(bd.boardFromWire(boardWire({ artifact: { label: '   ' } }))).nodes[0].artifact),
+    '空白 label 归一化成"没有名字"（写出时省略）')
+  assert(bd.boardFromWire(boardWire({ artifact: { label: 'x'.repeat(81) } })) === null,
+    'label 超过 80 字符 → fail closed')
+  assert(bd.boardFromWire(boardWire({ artifact: { label: 7 } })) === null, 'label 不是字符串 → fail closed')
+
+  // ⑥ groups / variant：形状对就原样保留，写回不丢（P0-A 会写这两块）。
+  const groups = [
+    { id: 'vg_home', title: '首页 · 风格', axis: 'style', layout: { mode: 'row', gap: 24 }, members: ['n1'] },
+  ]
+  const grouped = bd.boardFromWire(boardWire({ variant: { groupId: 'vg_home', style: 'warm' }, groups }))
+  assert(!!grouped && grouped.groups.length === 1 && grouped.groups[0].id === 'vg_home',
+    'groups 读入并保留')
+  assert(canonStr(grouped.nodes[0].variant) === canonStr({ groupId: 'vg_home', style: 'warm' }),
+    'node.variant 读入并保留')
+  const groupedBack = bd.boardToWire(grouped)
+  assert(groupedBack.groups[0].members[0] === 'n1' && groupedBack.nodes[0].variant.style === 'warm',
+    'groups / variant 写回不丢')
+  assert(canonStr(bd.boardFromWire(groupedBack)) === canonStr(grouped), 'schema 2 分组文档 wire 往返内容相等')
+  assert(bd.boardFromWire(boardWire({ groups: [] })).groups === undefined, '空 groups 归一化成缺省（写回时省略）')
+  const baseGroup = {
+    id: 'vg_x', title: '', axis: 'breakpoint', layout: { mode: 'column', gap: 0 }, members: [],
+    base: { artifactId: 'art_a', version: 7, entry: 'artifacts/landing/index.html', viewport: PHONE },
+  }
+  const withBase = bd.boardFromWire(boardWire({ groups: [baseGroup] }))
+  assert(!!withBase && canonStr(withBase.groups[0].base) === canonStr(baseGroup.base),
+    'group.base 的引用（含 viewport）原样保留')
+  assert(bd.boardFromWire(boardWire({ groups: [{ ...baseGroup, axis: 'nope' }] })) === null,
+    'group.axis 不认识 → fail closed')
+  assert(bd.boardFromWire(boardWire({ groups: [{ ...baseGroup, members: ['n1', 'n1'] }] })) === null,
+    'group.members 重复 → fail closed')
+  const noMembers = { id: 'vg_empty', title: '空组', axis: 'style', layout: { mode: 'row', gap: 24 } }
+  const emptyGroup = bd.boardFromWire(boardWire({ groups: [noMembers] }))
+  assert(!!emptyGroup && canonStr(emptyGroup.groups[0].members) === '[]',
+    '省略 members 等价于 []（Go 的 nil slice，刚建组、还没落成员）')
+  assert(canonStr(bd.boardToWire(emptyGroup).groups[0].members) === '[]',
+    '省略的 members 写回时补成 []（Go 侧是必填数组形状）')
+  for (const [name, members] of [['null', null], ['字符串', 'n1'], ['对象', { 0: 'n1' }]]) {
+    assert(bd.boardFromWire(boardWire({ groups: [{ ...noMembers, members }] })) === null,
+      `group.members 是 ${name}（非数组）→ fail closed`)
+  }
+  assert(bd.boardFromWire(boardWire({ variant: { groupId: '' } })) === null, 'variant.groupId 为空 → fail closed')
+  assert(bd.boardFromWire(boardWire({ variant: { groupId: 'vg', breakpoint: 0 } })) === null,
+    'variant.breakpoint 必须是 >0 的整数')
+  assert(bd.boardFromWire(boardWire({ variant: { groupId: 'vg', style: 'x'.repeat(41) } })) === null,
+    'variant.style 超过 40 字符 → fail closed')
+
+  // ⑦ P0-A 契约：schema 1 不许出现 schema 2 的专有字段（即使值合法 / 是空数组）。
+  const legacyArtifactNode = { id: 'n1', kind: 'artifact', frame: { x: 0, y: 0, w: 480, h: 320 } }
+  const legacyBad = [
+    ['groups', { schema: 1, nodes: [], edges: [], groups: [] }],
+    ['groups 非空', { schema: 1, nodes: [artifactWire()], edges: [], groups: [{ id: 'g', axis: 'style', layout: { mode: 'row', gap: 0 }, members: [] }] }],
+    ['artifact.viewport', { schema: 1, nodes: [{ ...legacyArtifactNode, artifact: { artifactId: 'a', version: 1, entry: 'e', viewport: PHONE } }], edges: [] }],
+    ['artifact.viewport 非法值', { schema: 1, nodes: [{ ...legacyArtifactNode, artifact: { artifactId: 'a', version: 1, entry: 'e', viewport: { w: 393 } } }], edges: [] }],
+    ['artifact.label', { schema: 1, nodes: [{ ...legacyArtifactNode, artifact: { artifactId: 'a', version: 1, entry: 'e', label: '暖色' } }], edges: [] }],
+    ['artifact.label 空串', { schema: 1, nodes: [{ ...legacyArtifactNode, artifact: { artifactId: 'a', version: 1, entry: 'e', label: '' } }], edges: [] }],
+    ['node.variant', { schema: 1, nodes: [{ ...legacyArtifactNode, artifact: { artifactId: 'a', version: 1, entry: 'e' }, variant: { groupId: 'g' } }], edges: [] }],
+  ]
+  for (const [name, raw] of legacyBad) {
+    assert(bd.boardFromWire(raw) === null, `schema 1 带 ${name} → boardFromWire 返回 null（不许静默升格）`)
+  }
+  const legacyClean = bd.boardFromWire({
+    schema: 1,
+    title: '干净的旧板',
+    nodes: [{ ...legacyArtifactNode, artifact: { artifactId: 'a', version: 1, entry: 'e', display: 'snapshot' } }],
+    edges: [],
+  })
+  assert(!!legacyClean && legacyClean.nodes[0].artifact.display === 'snapshot',
+    'schema 1 的合法字段（display）不受影响')
+
+  // ⑧ 未来 schema 仍然 fail closed（不能画半块板）。
+  assert(bd.boardFromWire({ schema: 3, nodes: [] }) === null, 'schema 3 未知 → 返回 null（等客户端升级）')
+  assert(bd.boardFromWire({ schema: 0, nodes: [] }) === null, 'schema 0 / 缺省 → 返回 null')
+}
+
+// ===== 11. 快照键 / 首帧比例（P0-C1 的纯函数）=====
+function snapshotCases() {
+  const base = { artifactId: 'art_a', version: 7, entry: './artifacts/landing/index.html', viewport: PHONE, scheme: 'light' }
+  const key = bd.snapshotKeyFor(base)
+  assert(key === 'art_a|7|artifacts/landing/index.html|393|852|1|responsive|full|0|light',
+    '快照键 = artifact|effective version|入口|视口(含 dpr)|scheme（入口归一化）')
+  assert(key === bd.snapshotKeyFor({ ...base }), '同样的参数得到同一个键（缓存命中的前提）')
+  assert(key !== bd.snapshotKeyFor({ ...base, version: 8 }), '版本进键（旧版本图不能挂到新版本）')
+  assert(key !== bd.snapshotKeyFor({ ...base, entry: 'artifacts/other/index.html' }), '入口进键')
+  assert(key !== bd.snapshotKeyFor({ ...base, scheme: 'dark' }), '配色进键（深浅主题是两张图）')
+  assert(key !== bd.snapshotKeyFor({ ...base, viewport: { ...PHONE, dpr: 2 } }), 'dpr 进键')
+  assert(key !== bd.snapshotKeyFor({ ...base, viewport: { ...PHONE, w: 394 } }), '视口宽进键')
+  assert(key !== bd.snapshotKeyFor({ ...base, viewport: { ...PHONE, fit: 'fit' } }), 'fit 进键')
+  assert(bd.snapshotKeyFor({ ...base, version: 0 }) === '', 'effective=0（未解析）时不造键、不请求')
+  assert(bd.snapshotKeyFor({ ...base, artifactId: '' }) === '', '没有 artifactId 时不造键')
+  assert(bd.snapshotKeyFor({ ...base, viewport: null }) === '', '没有视口时不造键')
+
+  const req = bd.snapshotViewportOf({ ...PHONE, capture: 'viewport' })
+  assert(req.capture === 'full' && req.w === 393 && req.dpr === 1,
+    '发给快照服务的 viewport 一律 capture=full（P0 只产出整页）')
+  const viewport2x = bd.snapshotViewportOf({ ...PHONE, capture: 'viewport', dpr: 2 })
+  assert(viewport2x.capture === 'full' && viewport2x.dpr === 1,
+    'capture=viewport + dpr 2 → 整页请求降回 1x（不能把视口 2x 当成整页 2x）')
+  const viewport3x = bd.snapshotViewportOf({ ...PHONE, capture: 'viewport', dpr: 3 })
+  assert(viewport3x.capture === 'full' && viewport3x.dpr === 1,
+    'capture=viewport + dpr 3 → 整页请求同样是 1x')
+  const full2x = bd.snapshotViewportOf({ ...PHONE, capture: 'full', dpr: 2 })
+  assert(full2x.capture === 'full' && full2x.dpr === 2,
+    '显式 capture=full 的 dpr 原样保留（用户真的选了 2x 就照做）')
+
+  // 首帧：基准宽度 240..400，高按视口比例猜；截图回来后按整页比例调。
+  assert(canonStr(bd.defaultArtifactFrameSize({ ...bd.DEFAULT_ARTIFACT_VIEWPORT })) === canonStr({ w: 400, h: 250 }),
+    '桌面 1440×900 的首帧 = 400×250（基准宽夹在 400）')
+  assert(canonStr(bd.defaultArtifactFrameSize(PHONE)) === canonStr({ w: 322, h: 698 }),
+    '手机 393×852 的首帧 = 322×698（按视口比例，不是写死 480×320）')
+  assert(canonStr(bd.initialFrameSizeFor(PHONE, 3000)) === canonStr({ w: 322, h: 2458 }),
+    '首张整页图（documentHeight=3000）→ 322×2458（viewport.w : documentHeight）')
+  assert(canonStr(bd.initialFrameSizeFor({ ...PHONE }, 1)) === canonStr({ w: 322, h: 120 }),
+    '整页极矮时高度夹到 120（frame 不能变成一条线）')
+  assert(bd.initialFrameSizeFor(PHONE, 0) === null && bd.initialFrameSizeFor(PHONE, NaN) === null,
+    'documentHeight 非法 → null（保持首帧猜测，不猜着缩放）')
+  assert(bd.isDefaultArtifactFrame({ w: 322, h: 698 }, PHONE) === true, '没被手缩过的首帧 = 自动首帧')
+  assert(bd.isDefaultArtifactFrame({ w: 322, h: 2458 }, PHONE) === false, '已按整页比例调过 → 不再是自动首帧')
+  assert(bd.isDefaultArtifactFrame({ w: 400, h: 698 }, PHONE) === false, '用户手改过宽度 → 不再自动改')
+  assert(bd.artifactFrameWidth(100) === 240 && bd.artifactFrameWidth(9000) === 400,
+    '基准宽度夹在 240..400（不按画布尺寸自动适配）')
+}
+
+// ===== 12. 快照健康（fresh 优先，stale 说明旧版本图）=====
+function snapshotHealthCases() {
+  const snap = (key) => ({
+    key, dataUrl: 'data:image/webp;base64,AAA', width: 393, height: 3000, documentHeight: 3000,
+    dpr: 1, scaled: false, cached: false, scheme: 'light', at: 0,
+  })
+  const k7 = bd.snapshotKeyFor({ artifactId: 'art_a', version: 7, entry: 'e', viewport: PHONE, scheme: 'light' })
+  const map = { [k7]: snap(k7) }
+  assert(bd.snapshotHealthOf('art_a', 7, map) === 'fresh', '当前版本有整页图 → fresh')
+  assert(bd.snapshotHealthOf('art_a', 8, map) === 'stale', '只有别的版本的图 → stale（画面上是旧版）')
+  assert(bd.snapshotHealthOf('art_a', 8, {}) === 'unknown', '一张都没有 → unknown（不是过期）')
+  assert(bd.snapshotHealthOf('art_a', 0, map) === 'unknown', 'effective 未知 → unknown')
+  assert(bd.mergeCoverHealth('stale', 'fresh') === 'fresh' && bd.mergeCoverHealth('unknown', 'stale') === 'stale' &&
+    bd.mergeCoverHealth('unknown', 'unknown') === 'unknown', '封面/快照合成：fresh > stale > unknown')
+}
+
 async function main() {
   console.log('Board 渲染侧模型（Phase 1）')
   emptyCases()
@@ -503,6 +744,9 @@ async function main() {
   healthCases()
   dragCases()
   templateCases()
+  viewportCases()
+  snapshotCases()
+  snapshotHealthCases()
   roundTripCases()
   console.log(`\n全部通过（${pass} 项）`)
 }
