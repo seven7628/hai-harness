@@ -5,6 +5,7 @@ import { useT, useLang } from '../i18n'
 import { bridge } from '../lib/bridge'
 import { copyText } from '../lib/clipboard'
 import { BOARD_ARTIFACT_MIME, encodeBoardDrag } from '../lib/boardDrag'
+import { createCanvas } from '../lib/boardCreate'
 import { fmtBytesShort } from '../lib/format'
 import PageHead from './PageHead'
 import ConfirmModal from './ConfirmModal'
@@ -22,6 +23,7 @@ import {
   FileIcon,
   ArchiveIcon,
   ChevronDown,
+  Plus,
 } from './icons'
 import './artifacts-page.css'
 
@@ -85,6 +87,8 @@ export default function ArtifactsPage() {
   // 键盘游标（j/k、↑↓ 移动；Enter 打开）。用 id 而不是下标：列表会在事件里插入/删除条目，
   // 下标会指向「另一条卡片」，用户按 Enter 打开的就成了别的东西。
   const [cursorId, setCursorId] = useState<string | null>(null)
+  // 新建画布（多画布 MVP）：一次点击 = 建产物 + 打开 Board，按钮自己防重入。
+  const [canvasBusy, setCanvasBusy] = useState(false)
 
   // 本次进页已请求过的封面（`${id}@${hash}@v${version}`）：见下面预取 effect 的"循环保险"。
   // 用 ref 而不是 state：它不该参与渲染；页面重新挂载（再次进页）时自然重置 = 允许重试一次。
@@ -102,6 +106,17 @@ export default function ArtifactsPage() {
   useEffect(() => {
     refreshArtifacts()
   }, [refreshArtifacts])
+
+  const newCanvas = async (): Promise<void> => {
+    if (canvasBusy) return
+    setCanvasBusy(true)
+    try {
+      // 成败都由 createCanvas 发 toast（失败带原因）；成功时它直接打开新画布。
+      await createCanvas()
+    } finally {
+      setCanvasBusy(false)
+    }
+  }
 
   // 搜索框 → store：250ms 去抖。逐字重拉在真实桥上是每条一次索引查询，打字时完全没有必要，
   // 且响应乱序会让列表闪回（store 侧另有序号丢弃，但去抖从源头减少了大半）。
@@ -338,6 +353,17 @@ export default function ArtifactsPage() {
         subtitle={t('artifacts.page.subtitle')}
         right={
           <>
+            <button
+              className="btn ap-new-canvas"
+              data-artifacts-new-canvas="1"
+              title={t('bd.canvas.blank')}
+              aria-busy={canvasBusy || undefined}
+              disabled={canvasBusy}
+              onClick={() => void newCanvas()}
+            >
+              <Plus size={13} />
+              {t('bd.canvas.new')}
+            </button>
             <label className="ap-search">
               <SearchIcon size={13} />
               <input

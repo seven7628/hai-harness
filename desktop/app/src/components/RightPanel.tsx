@@ -11,6 +11,7 @@ import { FilePreviewTab } from './FilePreview'
 import { EditorConfirm } from './EditorConfirm'
 import { fileUrlToPath } from '../lib/filePaths'
 import { artifactIdOfSrc } from '../lib/artifactTab'
+import { createCanvas } from '../lib/boardCreate'
 import { escLayerOf, isLiveActive, liveBadgeOf } from '../lib/liveView'
 import { activeTabOf, pluginEntrySpec } from '../lib/rightPanel'
 import { getSurface, subscribeSurfaces } from '../surfaces/registry'
@@ -498,18 +499,42 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   const ctxCopyPath = async () => { if (ctxPath) await copyText(ctxPath); setCtx(null) }
   const ctxReveal = async () => { if (ctxPath) await bridge?.showItemInFolder?.(ctxPath); setCtx(null) }
   const ctxOpenDefault = async () => { if (ctxPath) await bridge?.openPath?.(ctxPath); setCtx(null) }
-  const ctxArt = ctxTab?.kind === 'web' && ctxTab.srcPath ? artifactIdOfSrc(ctxTab.srcPath) : null
+  // 产物标签的身份（`artifact:<id>[@vN]`）：右键菜单的设计/导出/画布模式都从它出发。
+  const ctxArtRef = ctxTab?.kind === 'web' && ctxTab.srcPath ? artifactIdOfSrc(ctxTab.srcPath) : null
+  // 产物条目（标题 / 类型 / latest / 入口）：「画布模式」要拿它拼新画布的标题与钉住的版本。
+  // 只在有产物身份时订阅列表（与上面 hasArtifactTab 同一理由：管理页翻页会不停换 items
+  // 引用，没有产物右键菜单时不该跟着重渲）。找不到条目（筛选过 / 列表还没到）时菜单项
+  // 仍然可用 —— 标题回退到 artifactViewMeta，版本回退到打开时那一版。
+  const ctxArtId = ctxArtRef?.id ?? ''
+  const ctxArt = useAppStore((s) => (ctxArtId ? s.artifacts.items.find((a) => a.id === ctxArtId) ?? null : null))
   const ctxDesign = ctxTab?.kind === 'web' && ctxTab.srcPath ? artifactDesignMap[ctxTab.srcPath] : undefined
   const ctxDesignOn = !!ctxDesign && (ctxDesign.wanted || ctxDesign.enabled)
+  // 「画布模式」对画布本身不开放（不嵌套）。两处证据任一成立即可：产物列表里的 type，
+  // 或预览回执里的 capability.type —— 后者在列表没拉到/被筛掉时仍然可靠。
+  const ctxIsBoard = ctxArt?.type === 'board' || ctxDesign?.capability.type === 'board'
   const ctxToggleDesign = () => {
     if (ctxTab?.kind !== 'web' || !ctxTab.srcPath) return
     void useAppStore.getState().toggleArtifactDesign(ctxTab.srcPath)
     setCtx(null)
   }
   const ctxExport = (format: 'html' | 'markdown' | 'zip') => {
-    if (!ctxArt) return
-    void useAppStore.getState().exportArtifact(ctxArt.id, format, (ctxArt.version ?? 0) > 0 ? ctxArt.version : undefined)
+    if (!ctxArtRef) return
+    void useAppStore.getState().exportArtifact(ctxArtRef.id, format, (ctxArtRef.version ?? 0) > 0 ? ctxArtRef.version : undefined)
     setCtx(null)
+  }
+  // 「画布模式」（多画布 MVP）：把当前产物作为**唯一节点**放进一块新画布并打开它。
+  // 钉住的版本是用户**眼前**这一版：@vN → N，@latest → 列表里的 latest（没有列表就退到
+  // 打开时记下的 version）。入口取当前打开的板（artifactViewMeta），否则产物入口 ——
+  // 多板产物（design）里用户看的可能是第二块板，钉错入口会让新画布显示默认页。
+  const ctxCanvasMode = (): void => {
+    if (ctxTab?.kind !== 'web' || !ctxTab.srcPath || !ctxArtRef) return
+    const meta = useAppStore.getState().artifactViewMeta[ctxTab.srcPath]
+    const version = (ctxArtRef.version ?? 0) > 0 ? ctxArtRef.version! : (ctxArt?.latest ?? meta?.version ?? 0)
+    const entry = meta?.entry || ctxArt?.entry || ''
+    const baseTitle = ctxArt?.title?.trim() || meta?.title?.trim() || t('bd.canvas.untitled')
+    const title = `${baseTitle} · ${t('bd.canvas.suffix')}`
+    setCtx(null)
+    void createCanvas({ title, node: { artifactId: ctxArtRef.id, version, entry } })
   }
   useEffect(() => {
     if (!ctx) return
@@ -1051,7 +1076,7 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
                   <button className="ctx-item" role="menuitem" onClick={() => void ctxOpenDefault()}>{t('browser.menu.openDefault')}</button>
                 </>
               )}
-              {ctxTab.kind === 'web' && ctxArt && (
+              {ctxTab.kind === 'web' && ctxArtRef && (
                 <>
                   <div className="ctx-sep" />
                   <button
@@ -1063,6 +1088,18 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
                   >
                     {ctxDesignOn ? t('artifacts.design.exit') : t('artifacts.design.mode')}
                   </button>
+                  {/* 画布模式（多画布 MVP）：画布本身不进画布（不嵌套）；列表里查不到条目时
+                      仍然显示 —— 标题/版本有回退，用户点的意图是明确的。 */}
+                  {!ctxIsBoard && (
+                    <button
+                      className="ctx-item"
+                      role="menuitem"
+                      data-ctx-canvas="1"
+                      onClick={ctxCanvasMode}
+                    >
+                      {t('bd.canvasMode')}
+                    </button>
+                  )}
                   <div className="ctx-sep" />
                   <button className="ctx-item" role="menuitem" data-ctx-export="html" onClick={() => ctxExport('html')}>{t('artifacts.page.exportHtml')}</button>
                   <button className="ctx-item" role="menuitem" data-ctx-export="markdown" onClick={() => ctxExport('markdown')}>{t('artifacts.page.exportMarkdown')}</button>

@@ -650,3 +650,29 @@
 .ap-runtime-error { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-2); }
 .ap-runtime-kind { flex: none; font-size: 10px; padding: 0 4px; border-radius: 3px; background: var(--bg-3); color: var(--text-2); }
 .ap-runtime-msg { font-family: var(--mono, ui-monospace, monospace); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* —— 新建画布（多画布 MVP）——
+ * 页面级动作，放在页头筛选区最左：它不属于任何一张卡片，也不该随列表滚动。
+ * 形状与 `.ap-select`/`.ap-icon-btn` 对齐（26px 高、同一圆角），高度一致才不像"后来贴上去的"。
+ */
+.ap-new-canvas {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius, 6px);
+  background: var(--bg-2, transparent);
+  color: var(--text-2);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ap-new-canvas:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--accent);
+}
+.ap-new-canvas[aria-busy='true'] {
+  cursor: progress;
+  opacity: 0.7;
+}

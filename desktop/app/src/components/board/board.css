@@ -1385,3 +1385,62 @@
 .rtabs-return-dot.is-stale { background: color-mix(in srgb, var(--accent) 55%, transparent); }
 .rtabs-return-dot.is-pruned { background: color-mix(in srgb, var(--ink-3) 70%, transparent); }
 .rtabs-return-dot.is-crashed { background: var(--danger, #ff6b5e); }
+/* —— 画布切换器（多画布 MVP）——
+ *
+ * 按钮复用 `.wb-share-btn`（顶栏动作的统一形状），菜单复用 `.board-menu*`（boardExport.css
+ * 里的通用顶栏菜单配方）。这里只补两件它自己才有的东西：
+ *   ① 定位：它挂在顶栏**左侧**，菜单必须左对齐按钮（`.board-menu` 默认 right:0）；
+ *   ② 长标题：产物标题可能很长，按钮与菜单项都要省略号，不能把顶栏挤爆。
+ */
+.board-canvas-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.board-canvas-btn {
+  min-width: 0;
+  max-width: 240px;
+}
+
+.board-canvas-btn-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.board-canvas-menu {
+  left: 0;
+  right: auto;
+  width: 260px;
+  max-height: min(60vh, 420px);
+  overflow: auto;
+}
+
+.board-canvas-item {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.board-canvas-item-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.board-canvas-item.is-current {
+  color: var(--ink);
+  font-weight: 560;
+}
+
+.board-canvas-check {
+  margin-left: auto;
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.board-canvas-empty {
+  padding: 7px 9px;
+}
