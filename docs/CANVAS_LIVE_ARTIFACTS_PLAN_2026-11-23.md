@@ -23,20 +23,20 @@
 |---|---|---|---|---|
 | D1 | **节点是"页面窗口"，不是封面**：`ArtifactNode` 增加 `viewport{w,h}`，快照按该视口截取，尺寸不再固定 640×400 | 节点只显示 `artifact:cover`（640×400，`artifact-cover.ts:63-64`） | 手机页面在 640×400 里必然被裁成"什么都没有"，这是用户第一条抱怨的根因 | P0 |
 | D2 | **风格变体 = 独立产物 + 板上分组（VariantGroup）**，不是"同产物多版本" | 版本保留策略为最近 10 个 snapshot + 3 个 stamp（`store.go:1071,2199`） | 3 风格 × 每轮 2-3 次迭代，一周就会把基础版本挤出保留窗口；变体需要独立演进、独立淘汰 | P1 |
-| D3 | **同时最多 1 个 live 页面**，锚定在被选中节点上；画布缩放不在"1:1 视口"档位时自动降级为快照 | LiveView 已实现"1 会话 / 1 目标"，但画布贴片被显式延后（`docs/DESIGN_WORKBENCH_IMPLEMENTATION_PLAN_2026-11-21.md` §12.5 Q1） | 原生视图恒在 DOM 之上且不可 transform；1 个是唯一能保证 Design Mode 与遮挡仲裁都可推理的上限 | P1 |
+| D3 | **所有节点显示最新视口快照；同时最多 1 个 hot live**，锚定被选中节点；单 frame 内可多元素编辑；画布缩放不在"1:1 视口"档位时自动降级为快照 | LiveView 已实现"1 会话 / 1 目标"，但画布贴片被显式延后（`docs/DESIGN_WORKBENCH_IMPLEMENTATION_PLAN_2026-11-21.md` §12.5 Q1） | 原生视图恒在 DOM 之上且不可 transform；1 个是唯一能保证 Design Mode 与遮挡仲裁都可推理的上限 | P1 |
 | D4 | **Design Mode 复用现有 Inspector + `ArtifactDesignPanel`**；Inspector dock 走右栏/底栏**占布局**，绝不浮在原生视图上 | Design Mode 已按 `srcPath` 打通：inject/选中/属性/撤销/重做 | 覆盖式 dock 会被原生视图盖住（`docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md` §13 已把它列为"确定"风险） | P1 |
 | D5 | 新增独立 **`render:*` IPC + `electron/liveLayer.ts`**，不复用 `embed:*` | `embed:*` 只有单一 `activeId`、`applyViewBounds` 一次改所有视图（`embed.ts:1009-1012`） | 复用会与浏览器 tab 抢 12 个视图池名额，并让"当前显示哪一页"语义分叉 | P1 |
 | D6 | `board.json` 升 **schema 2**（读 1/2、写 2），新增 `viewport` / `variant` / `groups` | `boardSchema = 1` 严格相等，且 `DisallowUnknownFields`（`board.go:49-51,262-266,224-225`） | 不升 schema 就没法加字段；宽松解析会造成"旧客户端静默丢字段"，比拒收更危险 | P0 |
 | D7 | 生成态 = **光晕呼吸**（2px accent 环 + 18% 外光晕，1.8s），禁止旋转/闪烁/绿色 | 已有 live 呼吸点 2.4s、reduced-motion 关动画（`board.css:1205-1226`） | 沿用同一套令牌与节奏；1.8s 比 live 的 2.4s 更"忙"，用节奏区分"工作中的会话"与"就绪的会话" | P0 |
 | D8 | P0 **全部是 DOM**（快照 + 设备预设 + 变体墙），不引入任何原生视图 | 已有离屏 `artifact-cover` 截图管线可参数化复用 | P0 是"能立刻排期、能被现有 e2e 覆盖"的一档；风险全在 P1 | P0 |
 | D9 | 变体生成走 **BoardAsk + 结构化意图**，由 Agent 产出新产物；画布只负责落位 | `BoardAsk` 已能带选区上下文派发 | 生成逻辑属于 Agent，画布不该内置模板引擎 | P2 |
-| D10 | 多 live 同屏**推迟到 P2**，且**iframe 优先、帧流备选**（S2 spike 定） | 预览鉴权是 `SameSite=Strict` 视图 Cookie（`preview_host.go:1103`），iframe 跨站**必然**拿不到 | iframe 合成能力最好，但必须先补 URL token + `frame-ancestors`；帧流是退路，不是首选 | P2 |
+| D10 | **不做多 frame 同时 live**：用户已确认单 frame 多元素即可；画布用快照 + 热切换；iframe 多 live 仅作为未来非本期选项 | 单用户一次只有一个焦点；预览鉴权是 `SameSite=Strict` 视图 Cookie（`preview_host.go:1103`），iframe 跨站**必然**拿不到 | 多 live 要 URL token + `frame-ancestors` + 焦点栈，属于独立安全项目 | 未来 |
 
 ### 0.2 三阶段一句话
 
 - **P0（2 周）**：节点变页面窗口（视口快照、设备预设、Fit/Fill/Responsive、状态机、动效、全部交互与 a11y）。产物是"一块板上并排 6 个手机首页截图，每个都完整"。
-- **P1（3–4 周 + 1 周 spike）**：被选中节点变成**真页面**（原生视图锚定 + 缩放档位仲裁 + 遮挡仲裁），页内 Design Mode 直接改稿并升版。
-- **P2（4–6 周）**：变体矩阵（风格 × 断点）、生成态、对比模式、多 live（iframe 优先 / 帧流备选）、评论。
+- **P1（4–5 周 + 1 周 spike）**：被选中节点变成**真页面**（原生视图锚定 + 缩放档位仲裁 + 遮挡仲裁），所有节点快照 + 点击热切换；页内 Design Mode 直接改稿、单 frame 内多元素批量改并升版。
+- **P2（4–6 周）**：变体矩阵（风格 × 断点）、生成态、对比模式（快照 + 单 hot）、评论；**不做多 frame 同时 live**。
 
 ### 0.3 怎么读这份文档
 
@@ -55,6 +55,7 @@
 - 修两个交互矛盾：多选 resize 默认只改 frame（不再一次拖拽改掉整墙设计宽度）；变体组一键整理不再把 breakpoint 390 统一成 768。
 - 新增 **§1.7 与 Figma 的边界**：Frame/Constraints/Variants/多人协同逐项说明，明确"Figma 式浏览与就地小改，不是 Figma 编辑器替代品"。
 - Board 自动保存按现有 `ARTIFACT_SAVE_DEBOUNCE=1200ms` 写清；排期表补"2 人并行"口径。
+- 用户确认最终形态：**不做多 frame 同时 live**；所有节点显示最新视口快照，点击热切换为 **1 个 hot live**；快照 `object-fit:contain` 等比缩放；单 active frame 内允许多元素批量编辑。P1 增加约 1 周，A 调整为 6–7 周。
 
 ---
 
@@ -193,8 +194,8 @@
 | Frame | `ArtifactNode` + `ArtifactViewport` | 一个节点 = 一个文档 URL；不是任意嵌套 frame |
 | Constraints / Auto layout | `fit: responsive` + 拖手柄改 `viewport.w` | 只按宽度重排；不做 left/right/top/bottom 约束编辑器，不做自动布局引擎 |
 | Variants / Component set | `VariantGroup`（`axis: style｜breakpoint｜matrix`） | 组是**板级展示语义**，不是组件库；成员是独立产物或临时版本对比，不能跨板复用 |
-| 画布上多个 frame 同时 live | P1 只允许 **1 个 live**，其余快照；P2 才评估多 live | 不是"所有 frame 同时可交互"；这是原生视图不可裁切 + 内存预算的硬约束 |
-| 就地编辑 | P1 画布内 Design Mode（5 个属性 + 文本） | 不做矢量拖拽/自由布局；结构性大改用 FocusView + Agent |
+| 画布上多个 frame 同时 live | **所有 frame 显示最新快照；点击任意 frame 热切换为 1 个 hot live**；单 active frame 内可多元素编辑 | 不做 N 个 frame 同时可交互；原生视图不可裁切 + 内存预算，且单用户一次只有一个焦点 |
+| 就地编辑 | P1 画布内 Design Mode（5 个属性 + 文本 + Shift 多选批量） | 不做矢量拖拽/自由布局；单 active frame 内可改多个元素，跨 frame 不同时编辑 |
 | Inspect / Dev Mode | 源码定位、`data_src`、属性面板 | 不做设计稿转代码的交付面板 |
 | 多人协同 | **非目标** | 同一时刻一个窗口一份 board.json，CAS 拒收；评论是 P2 的独立项目，不计入本文 P0/P1 |
 
@@ -549,7 +550,7 @@ interface DesignSession {
 
 | # | 不变量 | 落在哪 |
 |---|---|---|
-| I1 | 一块板同时最多 1 个 `mode==='live'` 的 RenderSession（P2 多 live 对比时放宽为 ≤4：iframe 优先、帧流备选） | `lib/renderSession.ts` 纯函数 + store 断言 |
+| I1 | 一块板同时最多 1 个 `mode==='live'` 的 RenderSession（不做多 frame 同时 live；热切换） | `lib/renderSession.ts` 纯函数 + store 断言 |
 | I2 | 一块板同时最多 1 个活跃 DesignSession，且它必然属于当前 live 节点 | `useBoardStore` 的 `enterLive` 前置检查 |
 | I3 | RenderKey 必含 `resolvedVersion`；follow 解析结果变化 ⇒ key 变 | `test:board-snapshot` |
 | I4 | 快照永不写 manifest / 不进版本哈希 / 可删除重建 | Go 测试：publish 后 hash 不变 |
@@ -561,6 +562,9 @@ interface DesignSession {
 | I10 | 所有命令带 workspace，且 bridge 校验产物归属 | 已有模式，新增命令照抄 |
 | I11 | 失败必须有 `error.code`，不允许停在"看起来在加载" | 状态机收口（同 design doc 不变式 4） |
 | I12 | 删节点 / 关板 / 换板必须释放会话，无泄漏 | E2E + store 单测 |
+| I13 | 快照必须 `object-fit:contain` 等比例显示；frame 与 viewport 比例不同只 letterbox，不裁切/不拉伸 | CSS + 截图 E2E |
+| I14 | Design 选择集必须全部属于同一个 frame；跨 frame 选择在 UI 层拒绝（不是静默丢掉） | `ArtifactDesignPanel` 多选测试 |
+| I15 | 热切换前旧 hot 的未决文本编辑必须提交/取消；切换后新 hot 底下有快照，不出现空白帧 | 原生 E2E |
 
 ### 2.9 与版本 pin / follow、工作区的关系
 
@@ -595,11 +599,11 @@ interface DesignSession {
 
 | 取景 | 定义 | 画面关系 | 何时用 | P0（快照） | P1（live） |
 |---|---|---|---|---|---|
-| **Responsive**（默认） | 页面按 `viewport.w` 真排版 | frame 与视口同宽时 1:1；不同宽时裁切/留白 | 看"这个宽度下长什么样" | ✅ `object-fit: contain` + 视口截图 | ✅ 原生支持 |
+| **Responsive**（默认） | 页面按 `viewport.w` 真排版 | frame 与视口同宽时 1:1；不同宽时 contain letterbox（不裁切） | 看"这个宽度下长什么样" | ✅ `object-fit: contain` + 视口截图 | ✅ 原生支持 |
 | **Fit** | 整页等比缩进 frame | 不重排，纯缩放 | 变体墙缩略、一屏看全 | ✅ `object-fit: contain` | ⚠️ 需缩放原语（§4.4），否则降级 |
 | **Fill** | 铺满 frame，超出裁切 | 不重排，裁切 | 卡片式封面、局部细节 | ✅ `object-fit: cover` | ⚠️ 同 Fit，且裁切需 mask |
 
-**产品规则**：默认 `Responsive`。用户在节点上改大小时，**默认行为是改视口**（= 改"设计宽度"），不是缩放页面 —— 因为设计工具里"把手机框拉宽"几乎总是想看到平板布局。要"只改画框"用 `⌥`（Alt）拖拽。
+**产品规则**：快照**默认等比例 contain**，不裁切、不拉伸。拖节点手柄默认只改 `frame`（等比缩放展示），保持设计视口不变；要改"设计宽度"（reflow + 重截）用 `⌥`（Alt）拖拽，或直接换设备预设。这样手机页不会因为把框拉大就悄悄变成桌面布局。
 
 #### 3.1.2 节点上的尺寸信息
 
@@ -609,14 +613,14 @@ interface DesignSession {
 
 | 操作 | `frame.w/h` | `viewport.w/h` | 页面行为 | 副作用 |
 |---|---|---|---|---|
-| 拖右下/右中手柄 | 变 | **跟随变**（= 新的设计宽度） | **reflow** | 保存后重截快照（新 key） |
-| `⌥` + 拖手柄 | 变 | 不变 | 裁切/留白（fit 规则） | 只重截一次（若 dpr 档位变） |
-| `⇧` + 拖 | 按原比例 | 跟随 | reflow | 同上 |
-| 键盘 `⌥←/→` | 变 8px | 跟随 | reflow（节流 200ms） | 松手才重截 |
+| 拖右下/右中手柄 | 变 | **不变**（保持设计宽度） | **等比缩放快照**（contain，letterbox） | 不重截；只在 dpr 档位变化时换缓存 |
+| `⌥` + 拖手柄 | 变 | **跟随变**（= 新的设计宽度） | **reflow** | 保存后重截快照（新 key） |
+| `⇧` + 拖 | 按原比例 | 不变 | 等比缩放快照 | 同上 |
+| 键盘 `⌥←/→` | 变 8px | 不变 | 等比缩放快照 | 不重截 |
 | 换设备预设 | 变（= 预设） | = 预设 | reflow | 立即重截 |
 | 画布缩放 `k` | 不变 | 不变 | **不变** | ≥0.85 且 ≤1.15 时 live，否则快照 |
 
-> 这条表是产品与实现的合同：**"拖手柄 = 改设计宽度"**。如果实现成"缩放图片"，手机会永远显示桌面布局，正是用户抱怨的第一个问题。
+> 这条表是产品与实现的合同：**默认拖手柄 = 改画框并等比缩放快照**；**`⌥` = 改设计宽度并 reflow**。两者必须都有，否则要么裁掉手机页，要么把手机页拉成桌面布局。
 
 #### 3.1.4 缩放档位与 snapshot ↔ live 切换
 
@@ -630,6 +634,31 @@ interface DesignSession {
 **阈值取 0.85/1.15 的理由**：低于 0.85 时 CSS px 与屏幕像素的比例失真已经肉眼可见（1px 边框会变成半像素），高于 1.15 时文字先糊；且这个区间能容纳"100% ± 一次滚轮档位（≈10%）"的手感，避免用户轻轻一滚就掉出 live。
 
 **降级必须可见**：右上角 badge 从 `● LIVE` 变为 `◍ 快照`，点击 badge 直接 `zoom to fit node`（把 k 调到使 s=1）。不允许静默降级（I11）。
+
+#### 3.1.5 快照自适应与热切换（用户确认的最终形态）
+
+**快照显示合同**：
+
+- 快照按 `viewport.w × viewport.h` 截取（dpr 2/3 档），**不是**按 frame 尺寸截。
+- `<img>` 用 `width:100%; height:100%; object-fit:contain; object-position:top center`；**禁止 cover**。frame 与 viewport 比例不同时就 letterbox，绝不再裁掉页面。
+- 画布缩放 `k` 只通过父级 CSS `transform` 等比缩放，不重新截图、不改变页面排版。
+- 画布缩放跨 0.35 时只切 1x/2x/3x 缓存；跨 0.85/1.15 才切 live/快照（§3.1.4）。
+- `frame` 变化（默认拖拽）只缩放快照；`viewport` 变化（设备预设或 `⌥` 拖拽）才重截。
+
+**热切换**：所有节点先显示快照；用户点页面内部（不是头部/边框带）：
+
+1. 若指针移动 < 4px → 选中节点；若 `s ∈ [0.85,1.15]`，在 **120ms** 内把 hot live 从旧节点切到新节点；
+2. 若 `s ∉ [0.85,1.15]`：只选中，不挂 live；节点上显示「放大到 100% 可交互」提示，双击页面/点提示才把画布调到 `s=1` 并热切换（不在单击时偷偷改用户的缩放）；
+3. 旧节点在切换前**先提交** Design 的未决文本编辑（若有），然后回到最新快照；新节点底下已有快照，不闪白；
+4. 若指针移动 ≥ 4px → 按画布拖动节点处理，不触发 hot 切换；
+5. 头部/边框带始终是 DOM：拖动、选中、右键、双击 FocusView 都不和页面抢。
+
+**未决编辑**：同一时刻只有一个 hot live，因此只允许一个未提交文本草稿；切换 frame 时自动提交或明确提示，不允许两个 frame 同时挂着未提交 Design 草稿。
+
+**快照刷新**：`artifact_published` 到达 → 只清受影响 `(artifactId, version)` 的 snapshot 缓存 → 可见节点 200ms 去抖后重截；不可见节点标记 stale，滚动进视口再截。这样"所有 frame 看起来都是最新的"，但不会为 12 个节点持续跑渲染。
+
+
+**多元素**：hot live 内可 Shift/框选多个元素，批量改字号/文字色/背景色；一次提交 = 多个 DesignOp = **一个**新版本/一个撤销组。跨 frame 多选不成立（画布选择单位是 frame，页面选择单位是元素）。
 
 ### 3.2 多风格 / 多变体
 
@@ -684,7 +713,7 @@ sequenceDiagram
 4. 对比条右侧有「设为基准」（写回 `groups.base`）、「淘汰」（删除节点，产物留档）；
 5. `Esc` 退出对比，恢复原缩放与位置。
 
-**对比模式下只允许 1 个 live**（I1），其余为快照；P2 的多 live 对比可让最多 4 个同时"活着"（iframe 优先、帧流备选），但默认关闭。
+**对比模式只允许 1 个 hot live**（I1），其余为最新快照；对比墙本身是"多快照 + 点击热切换"，不追求 4 个同时交互。
 
 #### 3.2.4 命名 / 复制 / 淘汰
 
@@ -759,7 +788,8 @@ sequenceDiagram
 | 定位到源码 | ✅ `data_src` | 复用 | 面板里的 `文件:行` |
 | class / 规则级样式 | ❌ | ❌ | D2-B，独立项目 |
 | 拖拽移动元素 | ❌ | ❌ | 需要新 op + 布局引擎，明确不做 |
-| 多元素批量改 | 部分（`multiOpsOf`） | 复用 | 同属性同值 |
+| 多元素批量改 | 部分（`multiOpsOf`） | 复用 + 补齐 | **单 active frame 内** Shift/框选；字号/文字色/背景色 3 项；同属性同值；一次提交=一个版本/一个撤销组；多选不改文本 |
+| 跨 frame 同时编辑 | ❌ | ❌ | 明确不做；画布选择单位是 frame，页面选择单位是元素 |
 | 评论 / 批注 | ❌ | P2 | 见 §3.3.8 |
 
 #### 3.3.5 编辑时 pan / zoom / 拖拽如何互斥
@@ -896,7 +926,7 @@ flowchart TD
 | `editing` | 进设计并选中元素 | 退设计 | 1px 虚线 accent + 页内胶囊 | 无 | 「设计模式 · 点击选择」 | 属性/文本/撤销 | 页内胶囊 `aria-live=polite` |
 | `publishing` | design apply 已发出、回包未到 | 成功/冲突/失败 | 2px accent 环 + 属性面板禁用 + 顶部 1.4s 进度发丝 | 1.4s linear；reduced-motion 静态 | 「保存中…」 | 等待（写已发出，不提供取消） | `aria-busy=true`；失败转 `error`/冲突条 |
 | `generating` | 生成意图已派发 | 快照就绪/失败 | 2px accent 环 + 18% 外光晕 + 骨架微光 | **呼吸 1.8s**（§3.5） | 「生成中 · 2/3」 | 取消、查看进度 | `aria-busy=true`；reduced-motion：静态环 + 文案 |
-| `stream`（P2） | 帧流会话就绪（`render=stream`） | 停止/降级 | 右下角 `◉ 实时` 小徽标 | 无（帧本身就是动效） | `◉ 实时 12fps` | 降为快照 | 同 live，另需播报一次"实时流已开启" |
+| `stream`（未来） | 帧流会话就绪（`render=stream`） | 停止/降级 | 右下角 `◉ 实时` 小徽标 | 无（帧本身就是动效） | `◉ 实时 12fps` | 降为快照 | 同 live，另需播报一次"实时流已开启" |
 | `complete` | 快照/新版本就绪 | 3s 后 | 一次性 1px accent 外扩 | 600ms 一次 | 「已更新 v8」 | — | 用 `BoardLive` 播报一次 |
 | `stale` | 当前帧与解析版本不一致（快照过期，或设计选区重定位失败） | 重截/重选/重载 | 节点右上 `⚠` 黄点（非红） | 无 | 「画面待更新」/「选区已失效」 | 刷新、重选 | `role=status` |
 | `newer` | 别处发布了新版本 | 刷新/跟随 | 右上 `↑ v9` 徽标（已有 `is-newer`） | 无 | 「有新版本」 | 刷新到新版 | 按钮 label 含版本号 |
@@ -946,7 +976,7 @@ nodeState = resolveNodeState({ render, activity, health, social })
 | Inspector dock | `closed` `open` `resizing` | 右栏/底栏布局状态，内存 | **不进 NodeState**；节点保持 `editing` | 不得与节点相交；相交即被原生视图盖住 |
 | `RenderSession` | `idle` `measuring` `stale_wait` `capturing` `ready` `mounting` `live` `crashed` `evicted` | `lib/renderSession.ts`，内存 | `idle→empty/placeholder`；`measuring/capturing→loading`；`stale_wait→stale`；`ready→snapshot`；`mounting→loading`；`live→live`；`crashed→error`；`evicted→snapshot` | `RenderSession` 只管"这一帧怎么来"，不决定是否可编辑 |
 | `LiveSession`（既有 13 态） | `idle` `mounting` `loading` `ready` `activating` `live` `editing` `publishing` `reloading` `stale` `pruned` `crashed` `closed` | `lib/liveView.ts`，内存 | `live→live`；`editing→editing`；`publishing/reloading→publishing`；`mounting/loading/activating→loading`；`stale→stale`；`pruned→snapshot`（**不是** `version-gone`）；`crashed→error`；`ready/closed/idle→snapshot` | `pruned` 是"视图被 TTL 回收"，`version-gone` 才是"版本被 GC"；两者不得合并 |
-| `DesignSession`（既有 9 态） | `idle` `enabling` `picking` `selected` `sending` `sent` `reloading` `stale` `blocked` | `artifactDesign[srcPath]`，内存 | `enabling/picking/selected/sent→editing`；`sending/reloading→publishing`；`stale→stale`；`blocked→read-only`；`idle→无活动` | 设计态不得再写一套 `editing` boolean；LiveState 的 `editing/publishing` 优先 |
+| `DesignSession`（既有 9 态） | `idle` `enabling` `picking` `selected` `sending` `sent` `reloading` `stale` `blocked` | `artifactDesign[srcPath]`，内存；`selection.targets[]` 可多元素但必须同一 frame | `enabling/picking/selected/sent→editing`；`sending/reloading→publishing`；`stale→stale`；`blocked→read-only`；`idle→无活动` | 设计态不得再写一套 `editing` boolean；LiveState 的 `editing/publishing` 优先；跨 frame 多选拒绝 |
 | 画布手势 | `idle` `panning` `zooming` `dragging` `resizing` `marquee` `connecting` | `BoardCanvas` 本地 ref / store transient | **不进 NodeState**；`marquee > 80ms` 时隐藏 live 视图；拖动/缩放中的节点保留选中环 | 手势状态不写 board.json，不发 IPC |
 | 生成会话（P2） | `idle` `queued` `running` `cancelling` `complete` `failed` `cancelled` | 变体生成 store，内存 | `queued/running/cancelling→generating`；`complete→complete`（3s 瞬态）；`failed/cancelled→` 回 placeholder/snapshot + 一次性错误条（**不是** NodeState error） | 生成失败不能把已有快照删掉；失败不是页面崩溃 |
 | 变体组选择 | `none` `member` `group` `compare` `collapsed` | board 文档（`groups[].collapsed`）+ 渲染层选择 | `member→selected`；`group→多个 selected + 组框`；`compare` 是**板级模式**，节点只叠加 `data-dimmed` | 组选中不是新基态；不得新增 `data-state="group"`；compare 不写 NodeState |
@@ -987,17 +1017,18 @@ nodeState = resolveNodeState({ render, activity, health, social })
 | 手势 | 行为 | 备注 |
 |---|---|---|
 | 单击节点头部/边框带 | 选中（`⇧` 追加，`⌥` 减选） | 已有 |
-| 单击页面内部（快照） | 选中 | — |
+| 单击页面内部（快照） | 选中；`s∈[0.85,1.15]` 时热切换为 hot live（移动 < 4px） | 点击不转发给页面，避免误触；缩放越界只选中并提示「放大到 100% 可交互」 |
 | 单击页面内部（live，设计关） | 交给页面 | 页面自己处理 |
 | 单击页面内部（live，设计开） | 选中元素 | Inspector 接管 |
 | 双击头部 | 打开 FocusView | 已有 |
-| 双击页面内部（快照） | 进 live | 新 |
+| 双击页面内部（快照） | 缩放到 `s=1` 并热切换 | 与单击分工：单击不抢用户缩放；双击才主动进入交互 |
 | 双击页面内部（live） | 交给页面（`dblclick`） | 不劫持 |
 | 右键头部/边框带 | 画布上下文菜单 | 菜单项随状态变（§3.6.4） |
+| 右键页面内部（快照） | 画布上下文菜单 | 不触发热切换 |
 | 右键页面内部（live，设计关） | 页面菜单 | 不劫持 |
 | 右键页面内部（live，设计开） | Inspector 菜单 | 阻断页面菜单 |
 | 拖头部/边框带 | 移动节点（8px 吸附） | 已有 |
-| 拖页面内部（快照） | 移动节点 | 已有 |
+| 拖页面内部（快照） | 移动节点（移动 ≥ 4px） | 与热切换共用 pointerdown，按位移阈值分流 |
 | 拖页面内部（live） | 页面滚动/文字选择 | 不劫持 |
 | 中键拖 | 画布平移（任意位置） | 新（全局） |
 | 长按 500ms（触屏） | 上下文菜单 | 已有模式 |
@@ -1157,7 +1188,7 @@ nodeState = resolveNodeState({ render, activity, health, social })
   3. **Inspector 通信**：页内 Inspector 现在用 `fetch(POST)` 回宿主（同源），在 iframe 里仍然可用；但"宿主 → iframe 内元素定位/滚动到可见"需要新增 `postMessage` 通道（现在走 CDP，iframe 里没有 debugger 句柄）。
 - 性能/内存：每个 iframe 预估 80–150MB（跨源会 OOPIF，独立进程）；3–6 个可接受，12 个开始吃力。
 - 安全：**变差**——`file://` 父页面 + `http://127.0.0.1` 子框架，`sandbox` 属性可收紧但不能阻止产物页面加载外部资源；需要 `webRequest` 白名单。
-- **结论**：P2 做"对比墙"的最优解，但不是 P1 的首发方案（鉴权改造是独立项目）。
+- **结论**：**本期不做**。只有未来确实需要"多 frame 同时交互"时才值得；鉴权改造是独立安全项目。
 
 #### 4.2.3 路线 C：离屏渲染 + 帧流
 
@@ -1168,7 +1199,7 @@ nodeState = resolveNodeState({ render, activity, health, social })
 - 事件：`sendInputEvent` 是单向的（无 hover 语义、无 IME 组合、无右键菜单、无拖拽的 drag image），做"可点选元素"够用，做"完整网页交互"不够。
 - 复杂度：**高**（帧泵、背压、DPR、失效重绘、光标形状、焦点）。
 - 安全：中（离屏窗口同样要 sandbox）。
-- **结论**：只在"多 live 同屏"这个 P2 需求上才值得；单节点用它是杀鸡用牛刀。
+- **结论**：**本期不做**；只在未来"多 live 同屏"需求上才值得。
 
 #### 4.2.4 路线 D：混合（推荐）
 
@@ -1181,9 +1212,9 @@ nodeState = resolveNodeState({ render, activity, health, social })
 │  仅"被选中的那一个"节点 = 原生视图锚定（路线 A）           │
 │  其余节点 = 快照；缩放档位偏离 1:1 → 自动降级快照          │
 └──────────────────────────────────────────────────────────┘
-┌─────────────────────────── P2 ───────────────────────────┐
-│  对比墙（组内 2–4 个）= iframe（路线 B，需 URL token）      │
-│  或 = 离屏帧流（路线 C，若 B 的鉴权改造被否）               │
+┌──────────────────── 非本期（未来可选） ────────────────────┐
+│  对比墙 = 快照 + 单 hot（本期方案）；多 live 才走 iframe    │
+│  iframe 需 URL token + frame-ancestors，独立安全项目        │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -1191,8 +1222,8 @@ nodeState = resolveNodeState({ render, activity, health, social })
 
 | 维度 | A 原生叠层 | B iframe | C 离屏帧流 | D 混合（推荐） |
 |---|---|---|---|---|
-| 同屏 live 数 | 1–2（内存墙） | 6–12 | 4–6（CPU 墙） | 1（P1）/ 4（P2） |
-| 圆角 / 阴影 / 裁切 | ❌ | ✅ | ✅ | P1 ❌ / P2 ✅ |
+| 同屏 live 数 | 1–2（内存墙） | 6–12 | 4–6（CPU 墙） | **1（本期）** |
+| 圆角 / 阴影 / 裁切 | ❌ | ✅ | ✅ | 本期 ❌（单 hot） |
 | 任意缩放（不重排） | ❌（需原语） | ✅ | ✅ | 分档 |
 | 画布 zoom 跟手 | ❌ | ✅ | ✅（有帧延迟） | 分档降级 |
 | 滚动 / 点击 / 表单 | ✅ | ✅ | ⚠️ 合成事件 | ✅ |
@@ -1203,7 +1234,7 @@ nodeState = resolveNodeState({ render, activity, health, social })
 | 实现复杂度 | 中 | 中高 | 高 | 低→中→高 |
 | 对现有代码侵入 | 低 | 中（鉴权） | 低 | 低 |
 | 安全隔离 | 好 | 中（需 CSP/白名单） | 好 | 好 |
-| **结论** | P1 单选 | P2 对比墙 | P2 备选 | ✅ |
+| **结论** | P1 单选 | 未来多 live 才用 | 未来备选 | ✅ 本期单活 |
 
 > 表中内存/首帧/CPU 均为**工程预估**，不是实测。P1 的 S1 与 P2 的 S2 各测一轮后必须把真实数字回填本节；**预估不能作为验收依据**（验收门槛见 §6.4）。
 
@@ -1266,13 +1297,13 @@ flowchart TB
 
 | 资源 | 上限 | 满了怎么办 |
 |---|---|---|
-| 同时 live 节点 | **1**（P1）/ 4（P2 多 live：iframe 优先、帧流备选） | 新的请求踢掉旧的（切换语义），旧的回快照 |
+| 同时 live 节点 | **1**（P1/P2；热切换） | 新的请求踢掉旧的（切换语义），旧的回快照 |
 | live 视图池 | 1 个（常驻），切换时复用同一 `WebContentsView` | 换 URL（同源导航）比销毁重建快 3–5 倍 |
 | 快照并发 | 2（主进程 2 个离屏窗口） | 排队，队列按"可见优先级"排序 |
 | 每节点在途快照 | 1（inflight 去重，沿用计划 §4.3 的模式） | 复用同一个 Promise |
 | 内存快照条目 | 60（≈7MB） | LRU |
 | 磁盘快照 | 200/产物，2GB 全局 | LRU（跳过被当前板引用的键） |
-| 帧流（P2） | 4 节点 × 12fps | 超出降为快照 |
+| 帧流（未来，不在本期） | 4 节点 × 12fps | 超出降为快照 |
 
 **降级阶梯（永远从这里选，不许发明新的）**：
 
@@ -1732,8 +1763,8 @@ useEffect(() => {
 |---|---|---|---|---|
 | **S1** | 缩放原语 spike | 0.5–1 天 | 无 | 产出"原语 × 是否等比 × 是否重排"判定表（§4.4.2） |
 | **P0** | 页面窗口（快照） | 2 周 | schema 2 合入 | 一块板上 9 个手机变体，每个都完整、状态可读、可交互 |
-| **P1** | 就地 live + 画布内设计 | 3–4 周 | S1 结论 | 选中节点变真页面，页内改稿并升版，快照自动刷新 |
-| **P2** | 变体矩阵 / 生成 / 多 live | 4–6 周 | P0+P1 数据 | 3 风格 × 4 断点矩阵、生成工作流、对比墙 |
+| **P1** | 热切换 + 就地 live + 画布内设计 | 4–5 周 | S1 结论 | 所有节点最新快照；点击热切换；页内改稿、多元素批量、升版 |
+| **P2** | 变体矩阵 / 生成 / 对比（快照） | 4–6 周 | P0+P1 数据 | 3 风格 × 4 断点矩阵、生成工作流、对比墙（单 hot） |
 
 ### 5.2 P0：最小可用（页面窗口）
 
@@ -1763,7 +1794,8 @@ useEffect(() => {
 
 - [ ] 新建板 → 加 9 个手机变体 → 全部首帧 < 6s（冷）、< 800ms（热）。
 - [ ] 每个节点 `img.naturalWidth === viewport.w * dpr`（E2E 断言）。
-- [ ] 拖手柄从 393 拉到 768：视口标签变 768，快照重截，媒体查询真的变了（页面里读 `matchMedia`）。
+- [ ] 拖手柄从 393 拉到 768：**默认只缩快照**，`viewport` 仍 393；`⌥` 拖或换预设才 viewport=768、重截，且页面里 `matchMedia` 真的变了。
+- [ ] 快照 `object-fit:contain`：frame 与 viewport 比例不同时 letterbox，不裁切/不拉伸。
 - [ ] 17 个基态各有 `data-state`、3 个装饰态各有独立属性，且用固定 seed 可复现（E2E 逐态截图）。
 - [ ] `⌘Z` 撤销一次分组操作，组与节点同时回滚。
 - [ ] 旧 schema 1 板打开无差异（渲染 diff 为空）。
@@ -1781,6 +1813,9 @@ useEffect(() => {
 6. 画布内 Design：入口、唯一会话、右栏 dock、版本回写、冲突条、Esc 层级。
 7. Design ↔ FocusView 的会话连续性（同 `srcPath` 不重建）。
 8. `registerDebugTarget`：让 Go 的 `preview_locate/inspect/screenshot` 能寻址 live 视图。
+9. 热切换：点击 snapshot 选中 +（`s` 在 1:1 档）切 hot；旧 hot 先提交未决文本；120ms 内完成。
+10. 快照刷新：`artifact_published` → 可见节点 200ms 去抖重截，不可见标记 stale。
+11. 单 active frame 多元素：Shift/框选、`multiOpsOf` 批量、一个版本/撤销组；跨 frame 拒绝。
 
 **依赖**：S1 的判定表；P0 的 schema 2 与状态轴。
 
@@ -1796,33 +1831,36 @@ useEffect(() => {
 
 **验收标准**
 
+- [ ] 点任意快照（`s` 在 1:1 档）→ 120ms 内 hot 切换，底下快照不闪白；点第二张时第一张先提交。
 - [ ] 选中节点 → `⌘E` → 3s 内可点选元素（p95）。
 - [ ] 缩放画布到 60%：badge 变「快照」，live 视图隐藏；回到 100% 自动恢复且滚动位置不丢。
 - [ ] 打开 Ask 停靠条与节点相交：live 视图隐藏；关闭后 120ms 恢复。
 - [ ] 框选跨过 live 节点：框选矩形完整，节点不拦截（隐藏生效）。
 - [ ] 页内改文案 → 新版本 → 画布节点版本 +1、快照 160ms 内交叉淡入。
+- [ ] 选中同一 frame 内 2 个元素 → 批量改字号/文字色/背景色 → 一个版本、一个撤销组。
+- [ ] 跨 frame 多选：UI 明确拒绝并提示，不静默丢半个选择集。
 - [ ] `Esc` 严格按 §3.6.3 的 7 层退出（E2E 逐层断言）。
 - [ ] 崩溃注入（`webContents.forcefullyCrashRenderer()`）→ `crashed` + 可重载。
 - [ ] 关板/切板/删节点后主进程视图数为 0（E2E 读 `render:status`）。
 
-### 5.4 P2：矩阵 / 生成 / 多 live
+### 5.4 P2：矩阵 / 生成 / 对比
 
 **范围**
 
 1. 断点矩阵（`axis:'matrix'` + `layout.mode:'matrix'`）：一次建 4 个断点节点；已有风格组时「展开为矩阵」得到 3×4，行列对齐（列=breakpoint 升序，行=style 首现序）。
 2. 生成意图（BoardAsk + `variant.generate`）：占位 → 3 个产物 → 落位。
 3. 对比模式（缩放对齐、非成员降透明、对比条、设基准/淘汰）。
-4. 多 live：对比墙 2–4 个，走 iframe（需 URL token + frame-ancestors）或帧流（S2 spike 二选一）。
+4. 对比墙：**多快照 + 单 hot**；不做多 frame 同时 live（iframe 多 live 明确移出本期）。
 5. 评论/批注（页内钉点 + 板级 `comments`，schema 3 才加字段）。
 6. 对齐/分布/自动布局的补齐（矩阵吸附、一键整理）。
 
-**风险**：iframe 鉴权改造（CSP/token）与帧流的性能都在 P2 上半段用 spike 决定，不允许"先做再说"。
+**风险**：矩阵与生成的模型依赖 P0/P1；评论是独立子系统。**多 frame 同时 live 不在 P2**，需要时另立 iframe 安全项目。
 
 **验收标准**
 
 - [ ] 一键生成 3 风格：占位 < 300ms 出现，全部就绪 < 30s（受模型速度影响，超时给可重试）。
 - [ ] 3×4 矩阵：12 个节点自动排布，间距一致，缩放后仍对齐。
-- [ ] 对比墙 4 个 live：帧率 ≥ 10fps，内存增量 ≤ 600MB，关闭后归零。
+- [ ] 对比墙：4 个快照 + 1 个 hot，切换 < 120ms，无空白帧。
 - [ ] 淘汰一个变体：节点消失、组更新、产物仍在产物库可检索。
 
 ### 5.5 人力与排期建议
@@ -1834,7 +1872,7 @@ useEffect(() => {
 | 前端（store/组件/几何） | 5d | 8d | 10d |
 | 设计（状态/动效/视觉） | 2d | 2d | 3d |
 | 测试（单测+原生 E2E） | 2d | 3d | 3d |
-| **合计** | **≈16 人日（2 周并行）** | **≈22 人日（3–4 周）** | **≈24 人日（4–6 周）** |
+| **合计** | **≈16 人日（2 周并行）** | **≈26 人日（4–5 周）** | **≈24 人日（4–6 周）** |
 
 > 排期口径：上表按 **2 人并行** 折算；单人顺序做约为 P0 3 周、P1 4–5 周、P2 5–6 周。不要把"人日"和"日历周"当成同一单位。
 
@@ -1940,7 +1978,7 @@ useEffect(() => {
 |---|---|---|---|---|---|
 | 1 | 变体 = 独立产物 还是 同产物多版本 | **独立产物 + 板上分组** | 版本保留只有 10 个 snapshot（`store.go:1071`）；3 风格 × 2 轮迭代就会把基准版挤出保留窗口。平行方向本来就不是线性历史 | 基准版被 GC；无法表达"3 个平行方向"；淘汰一个风格只能删版本（连历史一起没） | 低（`groups` 可整体丢弃，节点退回独立） |
 | 2 | 3 风格 × 4 断点：3 个组 还是 1 个矩阵组 | **1 个 `axis:'matrix'` 组**（成员带 `style` + `breakpoint` 两个坐标） | 用户心智是"一整面墙"，不是"3 个互不相干的组"；只有矩阵组能整体对齐、整体对比、整体换基准。代价仅是 `variant` 多一个可选字段 | 3 个组要跨组对齐；对比模式得先"合并组"；最终一定要补一层矩阵——现在省 1 天，以后还 3 天 | 中（一维组→矩阵组只需补坐标；反向要丢坐标或拆节点） |
-| 3 | live 同时几个 | **P1 = 1；P2 对比模式 ≤ 4** | 原生视图不可裁切/不可 transform；1 个才能让遮挡、Esc 归属、焦点轮转可穷举。P2 的 4 个是"对比墙"，独立开关 | 要处理视图互叠、焦点轮转、Esc 双归属、内存翻倍，而收益只是"少点一次" | 低 |
+| 3 | live 同时几个 | **1 个 hot live；不做多 frame 同时 live** | 单用户一次只有一个焦点；原生视图不可裁切/不可 transform；多元素在 active frame 内批量改已覆盖"同时改多个对象"。多 live 要 iframe + 鉴权 + 焦点栈，收益不抵成本 | 处理视图互叠、焦点轮转、Esc 双归属、内存翻倍；用户实际仍只能操作一个 | 低 |
 | 4 | 缩放越界：降级快照 还是 允许页面重排 | **降级快照；画布缩放永不触发重排** | 设计工具的第一性原理：缩放是"看"，不是"改"。让 zoom 改媒体查询，等于"看一眼就把设计改了" | 用户缩放后看到的是另一个页面，快照与 live 对不上，评审时说不清"以哪个为准" | 低（一个常量） |
 | 5 | Inspector dock 放哪 | **右栏（复用 `ArtifactDesignPanel`）**，不做底部抽屉 | 原生视图恒在 DOM 之上（`embed.ts:1472`），与节点相交的浮层必被盖住；右栏永不相交，且零改动复用全部状态与撤销栈 | 抽屉要重排画布、挤压变体墙、再做一套尺寸动画与断点 | 低（抽屉是纯增量） |
 | 6 | 生成新风格是否自动发布 | **自动发布为独立产物** | 产物可删、可回滚；"草稿态产物"会引入第二套生命周期与 GC，收益只是省一次删除 | 多一套"未发布产物"的存储、清理、工具枚举、导出语义，且模型分叉 | 中（草稿要动 store 与工具） |
@@ -1953,19 +1991,19 @@ useEffect(() => {
 
 ### 7.1 这 12 条背后的三条产品原则
 
-1. **画布是"看设计"的地方，不是"改设计参数"的地方**：缩放不改排版（#4）、最大化不改视口（#11）、单选拖手柄改的是设计宽度而不是拉伸图片（§3.1.3）；多选默认只改 frame（§3.6.6）。
-2. **一个会话只做一件事**：P0/P1 同时 1 个 live（#3；P2 对比墙是显式例外，≤4 且独立开关）、同时 1 个 DesignSession（I2）、一个节点一个 URL（#12）。所有"要不要支持两个"的问题都由这条回答。
+1. **画布是"看设计"的地方，不是"改设计参数"的地方**：缩放不改排版（#4）、最大化不改视口（#11）、默认拖手柄只改画框、快照等比缩放；`⌥` 才改设计宽度并 reflow（§3.1.3）；多选默认同样只改 frame（§3.6.6）。
+2. **一个会话只做一件事**：同时 1 个 hot live、同时 1 个 DesignSession（I2）、一个节点一个 URL（#12）；但一个 active frame 内可以多元素批量编辑。所有"要不要支持两个 frame"的问题都由这条回答。
 3. **能用"删除/重来"解决的，就不引入新状态**：产物可删 → 不做草稿（#6）；快照可重建 → 放版本目录随 GC（#8）；变体可淘汰 → 不做归档态（§3.2.4）。
 
 ### 7.2 只剩一件事要你点头：范围
 
 | 选项 | 内容 | 工期 | 判断 |
 |---|---|---|---|
-| **A** | P0（页面窗口 + 变体墙）+ P1（就地 live + 画布内设计） | 5–6 周 | ✅ **推荐**：已完整回答你原话里的三件事（不同风格并排、不是封面、画布内 design） |
-| B | A + P2（矩阵/生成/多 live/评论） | 9–12 周 | 不建议一次做完：P2 的 iframe 鉴权改造（URL token + `frame-ancestors`）是独立安全项目，混进来会拖累 P0/P1 的节奏 |
+| **A** | P0（页面窗口 + 变体墙）+ P1（热切换 + 就地 live + 画布内多元素设计） | 6–7 周 | ✅ **推荐**：已完整回答你原话里的三件事（不同风格并排、不是封面、画布内 design） |
+| B | A + P2（矩阵/生成/对比快照/评论） | 10–13 周 | 不建议一次做完：P2 的矩阵与生成依赖 P0/P1 数据，评论是独立子系统；**多 frame 同时 live 不在 B 范围** |
 | C | 只做 P0 | 2 周 | 可以先验证"变体墙有没有用"，但"在画布里改"这个核心诉求没被满足 |
 
-**为什么 P2 必须单独立项**：矩阵与生成依赖 P0/P1 的数据（`groups`、`resolvedVersion`、快照键），提前做必返工；对比墙要先改预览鉴权，那是安全评审，不是 UI 排期。
+**为什么 P2 必须单独立项**：矩阵与生成依赖 P0/P1 的数据（`groups`、`resolvedVersion`、快照键），提前做必返工；评论是独立子系统。**多 frame 同时 live 需要 iframe 鉴权，明确不在本期**。
 
 ### 7.3 如果你不同意，改这三条最便宜
 
