@@ -1597,19 +1597,29 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | LiveView A2 | 广播不再写节点版本/不标 dirty（G4）；面板改稿成功显式 rebase（唯一写入口）；`onLivePublished` 只提示不自动跳（Q2） | `0a6184f`（同上） |
 | LiveView A3 | 宿主 Esc 分层（属性面板 → Ask → 退出 LiveView，菜单/弹窗优先）；inspector composer 几何抬升不盖胶囊；`escLayerOf` 3 项测试 | `f43c909`（同上） |
 
-> P2-12/13 + LiveView 的单测、tsc、eslint、构建全绿（a11y 33 / gesture 48 / live-view 19 / board-store 43）。**Electron 原生 E2E 因屏幕锁定尚未复跑**，解锁后作为最终验收门槛统一执行。
+> P2-12/13 + LiveView 的单测、tsc、eslint、构建全绿（a11y 33 / gesture 48 / live-view 19 / board-store 43）。
 
-### 12.2 进行中（worktree 隔离）
+### 12.2 最终验收（2026-11-22 16:5x，屏幕解锁后）
 
-| 任务 | worktree | 状态 | 主会话验收门槛 |
-|---|---|---|---|
-| 最终交付验收 | 无（全部已合并 main `bad3c78`） | 等屏幕解锁 | 重建 dist/bridge；全量单测 + 五条 Board / 白板 / Design 原生 E2E；更新 §12；清理 worktree |
+| 门槛 | 结果 |
+|---|---|
+| 构建顺序 | `npx vite build → build:electron → build:bridge` 全绿；`dist/hai-bridge` 33MB |
+| 类型 | `npx tsc --noEmit` 0 错误 |
+| JS 单测 | `test:live-view` 19 / `test:board` 183 / `test:board-store` 43 / `test:board-ops` 25（113 断言）/ `test:board-ask` 13（58）/ `test:board-perf` / `test:board-a11y` 33 / `test:board-gesture` 48 / `test:whiteboard` 126 / `test:whiteboard-store` / `test:artifact-tab` / `test:artifact-selection` / `test:artifact-export` / `test:artifact-lint` / `test:embed-v2` / `test:css` 全绿 |
+| Go | `go test ./desktop/bridge ./artifacts` 全绿（203s；工作区补 `.agents/skills` 办公技能后）；`go test ./agents ./subagent` 全绿 |
+| Board 原生 E2E | `e2e:workbench-board:native` 88 项全绿（含新增 LiveView `data-live-view/state` + 返回后 `data-live-state=ready` 断言） |
+| Board 其余 | `-edges` / `-ask` / `-export` / `artifact-board` / `artifact-whiteboard` 共 280 项全绿 |
+| Design | `artifact-design` 138 项全绿；`artifact-design-toolbar` 73 项全绿；`artifact-design-host` 24 项全绿 |
 
-### 12.3 排队（按顺序，避免热点冲突）
+> E2E 唯一一次红是 `artifact-design-toolbar` 的 hand 按钮：页面第一次 `sendInputEvent` 被窗口激活吞掉（无 mousedown/click），不是产品回归。已在 E2E 里用一次幂等的 select 预热点击修复（`5f37a92`），复跑全绿。
 
-| 顺序 | 任务 | 主要文件 | 说明 |
-|---|---|---|---|
-| 1 | 原生 E2E 复跑 + 交付 | 全仓 | 屏幕解锁后立即执行；失败项就地修复；B1 仍不做 |
+### 12.3 后续（不在本次交付）
+
+| 任务 | 说明 |
+|---|---|
+| B1 画布内贴片 | 仍不做（Q1：A 上线 4 周后按数据决定） |
+| P2-5 端口/手柄命中区重叠 | fine pointer 下边中点端口 18px 与手柄 24px 有约 7px 重叠；不影响 E2E，记录待后续 |
+| 工作区脏文件 | `free-stale-stack.mjs`、`.artifacts/` 未提交（按约定保留） |
 
 ### 12.4 Worktree / 合并规则
 
