@@ -188,3 +188,12 @@ tsc_out.txt
 /evals/
 # 竞品截图/设计调研是过程证据，不随发布版入库
 /design/**/research/
+# —— 产物版本库 / 本地产物 ——
+# 工作区的产物版本库（索引、blob、LOCK、exports）是纯本机运行态，绝不入库。
+/.artifacts/
+# artifacts/ 顶层是 Go 包与入库的 inspector/示例；其余子目录是发布或调试时
+# 生成的本地产物（如 artifacts/board/、artifacts/board-2/），随每次运行变化。
+/artifacts/*
+!/artifacts/*.go
+!/artifacts/*.js
+!/artifacts/hai-intro/
