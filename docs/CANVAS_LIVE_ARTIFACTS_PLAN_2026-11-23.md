@@ -21,7 +21,7 @@
 
 | # | 决策 | 现状 | 理由 | 阶段 |
 |---|---|---|---|---|
-| D1 | **节点是"页面窗口"，不是封面**：`ArtifactNode` 增加 `viewport{w,h}`，快照按该视口截取，尺寸不再固定 640×400 | 节点只显示 `artifact:cover`（640×400，`artifact-cover.ts:63-64`） | 手机页面在 640×400 里必然被裁成"什么都没有"，这是用户第一条抱怨的根因 | P0 |
+| D1 | **节点是"页面窗口"，不是封面**：`ArtifactNode` 增加 `viewport{w,h}`；快照默认**整页 full-page**（宽 = 视口宽，高 = 文档 scrollHeight），不是首屏局部；尺寸不再固定 640×400 | 节点只显示 `artifact:cover`（640×400，`artifact-cover.ts:63-64`） | 手机页面在 640×400 里必然被裁成"什么都没有"，这是用户第一条抱怨的根因 | P0 |
 | D2 | **风格变体 = 独立产物 + 板上分组（VariantGroup）**，不是"同产物多版本" | 版本保留策略为最近 10 个 snapshot + 3 个 stamp（`store.go:1071,2199`） | 3 风格 × 每轮 2-3 次迭代，一周就会把基础版本挤出保留窗口；变体需要独立演进、独立淘汰 | P1 |
 | D3 | **所有节点显示最新视口快照；同时最多 1 个 hot live**，锚定被选中节点；单 frame 内可多元素编辑；画布缩放不在"1:1 视口"档位时自动降级为快照 | LiveView 已实现"1 会话 / 1 目标"，但画布贴片被显式延后（`docs/DESIGN_WORKBENCH_IMPLEMENTATION_PLAN_2026-11-21.md` §12.5 Q1） | 原生视图恒在 DOM 之上且不可 transform；1 个是唯一能保证 Design Mode 与遮挡仲裁都可推理的上限 | P1 |
 | D4 | **Design Mode 复用现有 Inspector + `ArtifactDesignPanel`**；Inspector dock 走右栏/底栏**占布局**，绝不浮在原生视图上 | Design Mode 已按 `srcPath` 打通：inject/选中/属性/撤销/重做 | 覆盖式 dock 会被原生视图盖住（`docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md` §13 已把它列为"确定"风险） | P1 |
@@ -56,6 +56,7 @@
 - 新增 **§1.7 与 Figma 的边界**：Frame/Constraints/Variants/多人协同逐项说明，明确"Figma 式浏览与就地小改，不是 Figma 编辑器替代品"。
 - Board 自动保存按现有 `ARTIFACT_SAVE_DEBOUNCE=1200ms` 写清；排期表补"2 人并行"口径。
 - 用户确认最终形态：**不做多 frame 同时 live**；所有节点显示最新视口快照，点击热切换为 **1 个 hot live**；快照 `object-fit:contain` 等比缩放；单 active frame 内允许多元素批量编辑。P1 增加约 1 周，A 调整为 6–7 周。
+- 用户再次确认：画布展示**整页**而不是首屏局部；`capture` 默认改为 `full`，frame 宽高比按整页图，`object-fit:contain`；整页默认 1x 控制内存，hot live 仍只是设计视口。
 
 ---
 
@@ -93,7 +94,7 @@
 
 **P-1 封面不是页面。**
 - 现状：每个节点一张 640×400 封面，手机页面按桌面宽度截图。
-- 改为：快照按节点 `viewport`（默认 393×852 @2x）截取，节点内 `object-fit: contain`，多余留白用棋盘格底纹。
+- 改为：快照按节点 `viewport.w` 截**整页**（默认 393×documentHeight @1x；桌面 1440×documentHeight），节点内 `object-fit: contain`，多余留白用棋盘格底纹。
 - 理由：这是"不能只展示一个封面"的字面解法；且不改任何原生视图，风险最低。
 
 **P-2 一屏只有一个"真页面"。**
@@ -159,7 +160,7 @@
 |---|---|---|
 | 画布 pan/zoom 帧率 | 30 节点、快照已缓存时 ≥ 55fps，无 >50ms 长任务 | `test:board-perf` + rAF 采样 |
 | 节点首帧（缓存命中） | p95 ≤ 80ms | `performance.mark` → `img.onload` |
-| 节点首帧（冷快照，393×852@2x） | p95 ≤ 1200ms | 主进程 `artifact:snapshot` 计时 |
+| 节点首帧（冷快照，整页 393×5000@1x） | p95 ≤ 3000ms | 主进程 `artifact:snapshot` 计时 |
 | 9 节点变体墙冷启动 | ≤ 6s 全部可见 | e2e 断言 |
 | live 挂载（复用池）p95 | ≤ 350ms；冷挂载 ≤ 1200ms | `render:live-open` → `DOC_COMMITTED` |
 | 页内选中 → chip 出现 | ≤ 150ms | 已有指标（`ARTIFACTS_DESIGN_MODE` §11） |
@@ -236,7 +237,7 @@ interface ArtifactViewport {
   dpr: 1 | 2 | 3
   /** 取景：responsive=按 w 重排；fit=整页等比缩进 frame；fill=铺满并裁切 */
   fit: ViewportFit
-  /** 取景范围：viewport=只截视口；full=整页（P2） */
+  /** 取景范围：full=整页（默认）；viewport=只截首屏（live/降级用） */
   capture?: 'viewport' | 'full'
   /** 滚动位置（视口截图用），默认 0 */
   scrollY?: number
@@ -246,9 +247,9 @@ interface ArtifactViewport {
 **默认值与约束**（Go 与 TS 两侧都要校验，fail closed）：
 
 - `w/h` 必须是有限整数，`w ∈ [160, 4096]`、`h ∈ [120, 8192]`；超出不是"坏数据"而是"不支持"，返回 `VIEWPORT_UNSUPPORTED` 并保留旧值。
-- `dpr` 缺省 = 2，写盘的是**基准档**；渲染时可以临时降档（缩略图用 1x，§4.5.3），**降档不写盘**。不把 dpr 做成 UI 主选项，只有高级面板能改基准档。
+- `dpr` 缺省 = 2（**viewport 截图/live**）；**整页 full 截图默认 1x**，因为 9 张 1440×4000 的 2x 解码就是数百 MB。选中/高缩放需要清晰时才按需重截 2x，不改变基准档。不把 dpr 做成 UI 主选项。
 - `fit` 缺省 = `responsive`（这是用户 90% 的意图：我要看这个宽度的真排版）。
-- `capture` 缺省 = `viewport`。
+- `capture` 缺省 = **`full`**：画布上展示整页效果；`viewport` 只用于 live/极端长页降级。整页高度由离屏 `scrollHeight` 决定，`h` 是**最小视口高**，不是最终图高。
 
 **设备预设（在产品里叫"设备"）**
 
@@ -287,12 +288,12 @@ interface ArtifactViewport {
     {
       "id": "n_7f3a1c",
       "kind": "artifact",
-      "frame": { "x": 0, "y": 0, "w": 393, "h": 852 },
+      "frame": { "x": 0, "y": 0, "w": 236, "h": 3000 },
       "artifact": {
         "artifactId": "art_1a2b3c4d",
         "version": 7,
         "entry": "artifacts/landing/index.html",
-        "viewport": { "w": 393, "h": 852, "dpr": 2, "fit": "responsive" },
+        "viewport": { "w": 393, "h": 852, "dpr": 1, "fit": "responsive", "capture": "full" },
         "display": "snapshot",
         "label": "暖色 · 卡片流"
       },
@@ -301,12 +302,12 @@ interface ArtifactViewport {
     {
       "id": "n_9b2e04",
       "kind": "artifact",
-      "frame": { "x": 417, "y": 0, "w": 393, "h": 852 },
+      "frame": { "x": 260, "y": 0, "w": 236, "h": 3000 },
       "artifact": {
         "artifactId": "art_5c6d7e8f",
         "version": 0,
         "entry": "artifacts/landing-v2/index.html",
-        "viewport": { "w": 393, "h": 852, "dpr": 2, "fit": "responsive" },
+        "viewport": { "w": 393, "h": 852, "dpr": 1, "fit": "responsive", "capture": "full" },
         "label": "冷色 · 大图"
       },
       "variant": { "groupId": "vg_home", "style": "cool" }
@@ -322,7 +323,7 @@ interface ArtifactViewport {
         "artifactId": "art_1a2b3c4d",
         "version": 7,
         "entry": "artifacts/landing/index.html",
-        "viewport": { "w": 393, "h": 852, "dpr": 2, "fit": "responsive" }
+        "viewport": { "w": 393, "h": 852, "dpr": 1, "fit": "responsive", "capture": "full" }
       },
       "members": ["n_7f3a1c", "n_9b2e04"]
     }
@@ -335,7 +336,7 @@ interface ArtifactViewport {
 
 | 字段 | 类型 | 缺省 | 校验 | 说明 |
 |---|---|---|---|---|
-| `artifact.viewport` | object | 无（缺省 = 旧行为：等于 frame 尺寸，dpr=2，fit=responsive） | 见 §2.2 | 新 |
+| `artifact.viewport` | object | 无（缺省 = 旧行为：等于 frame 尺寸，dpr=1，fit=responsive，capture=full） | 见 §2.2 | 新 |
 | `artifact.label` | string ≤ 80 | `''` | trim 后可为空 | 新（变体名） |
 | `artifact.display` | `snapshot｜live｜design` | `snapshot` | 枚举 | 已有（`board.ts:57-59`），**以前只写不读**，本期开始生效 |
 | `node.variant` | `{groupId, style?, breakpoint?}` | 无（= 未分组） | `groupId` 必须存在于 `groups`；坐标必须与组的 `axis` 匹配（§2.6）；`style` trim 后非空且 ≤40；`breakpoint` 必须是 >0 的整数；有 `variant` 的节点**必须**在对应 `members` 里 | 新；**不冗余存标题** |
@@ -565,6 +566,7 @@ interface DesignSession {
 | I13 | 快照必须 `object-fit:contain` 等比例显示；frame 与 viewport 比例不同只 letterbox，不裁切/不拉伸 | CSS + 截图 E2E |
 | I14 | Design 选择集必须全部属于同一个 frame；跨 frame 选择在 UI 层拒绝（不是静默丢掉） | `ArtifactDesignPanel` 多选测试 |
 | I15 | 热切换前旧 hot 的未决文本编辑必须提交/取消；切换后新 hot 底下有快照，不出现空白帧 | 原生 E2E |
+| I16 | frame 尺寸独立于画布/viewport；任何节点不得自动撑满画布；初始 frame 宽高比 = viewport 宽高比 | 纯函数 + 几何 E2E |
 
 ### 2.9 与版本 pin / follow、工作区的关系
 
@@ -599,7 +601,7 @@ interface DesignSession {
 
 | 取景 | 定义 | 画面关系 | 何时用 | P0（快照） | P1（live） |
 |---|---|---|---|---|---|
-| **Responsive**（默认） | 页面按 `viewport.w` 真排版 | frame 与视口同宽时 1:1；不同宽时 contain letterbox（不裁切） | 看"这个宽度下长什么样" | ✅ `object-fit: contain` + 视口截图 | ✅ 原生支持 |
+| **Responsive**（默认） | 页面按 `viewport.w` 真排版 | 整页快照在 frame 内 contain；不同宽高比只 letterbox（不裁切） | 看"这个宽度下整页长什么样" | ✅ `object-fit: contain` + **整页截图** | ✅ 原生支持 |
 | **Fit** | 整页等比缩进 frame | 不重排，纯缩放 | 变体墙缩略、一屏看全 | ✅ `object-fit: contain` | ⚠️ 需缩放原语（§4.4），否则降级 |
 | **Fill** | 铺满 frame，超出裁切 | 不重排，裁切 | 卡片式封面、局部细节 | ✅ `object-fit: cover` | ⚠️ 同 Fit，且裁切需 mask |
 
@@ -607,7 +609,7 @@ interface DesignSession {
 
 #### 3.1.2 节点上的尺寸信息
 
-节点头部右侧显示 `393×852` （来自 `viewport`）与 `Fit/1:1` 状态；画布缩放 ≠ 1 时追加 `· 62%` 的显示比例（屏幕像素 / CSS 像素）。**不显示 frame 尺寸** —— 用户关心的是"页面多宽"，不是"框多大"。
+节点头部右侧显示 `393×5000 · 整页`（宽来自 `viewport.w`，高来自 documentHeight；不是 `viewport.h`）与 `Fit/1:1` 状态；hot live 时追加 `视口 393×852`。画布缩放 ≠ 1 时追加 `· 62%` 的显示比例（屏幕像素 / CSS 像素）。**不显示 frame 尺寸** —— 用户关心的是"页面多宽"，不是"框多大"。
 
 #### 3.1.3 拖手柄时：reflow 还是缩放（明确回答）
 
@@ -639,8 +641,31 @@ interface DesignSession {
 
 **快照显示合同**：
 
-- 快照按 `viewport.w × viewport.h` 截取（dpr 2/3 档），**不是**按 frame 尺寸截。
-- `<img>` 用 `width:100%; height:100%; object-fit:contain; object-position:top center`；**禁止 cover**。frame 与 viewport 比例不同时就 letterbox，绝不再裁掉页面。
+先分清三种缩放，它们不能混：
+
+| 缩放 | 作用对象 | 规则 |
+|---|---|---|
+| 页面排版宽度 | `viewport.w` | 由设备预设或 `⌥` 拖拽决定；改变它才 reflow + 重截 |
+| 节点显示尺寸 | `frame.w/h` | 由用户拖拽/预设决定；快照在 frame 内 `contain` 等比缩放，不改变页面排版 |
+| 画布缩放 | 整个 Board（已有能力） | 所有 frame 一起缩放；不重截、不改 viewport |
+
+所以桌面网站首页和手机 App 首页可以并排：
+
+| 产物 | design viewport | 整页快照（示例） | 默认 frame（示例） | 显示比例 |
+|---|---|---|---|---|
+| 桌面官网 | 1440×900 | 1440×4200（整页） | 360×1050 | 0.25 |
+| 手机 App | 390×844 | 390×5000（整页） | 195×2500 | 0.50 |
+
+两个 frame 各自保留**整页宽高比**，**不会有一个自动撑满画布**。用户再放大画布时，两个 frame 一起等比放大；要改某个页面的设计宽度，才用设备预设/`⌥` 改 `viewport`。
+
+**初始 frame 规则**：新增 ArtifactNode 时，先按 `viewport.w` 截整页，量出 `documentHeight`；`frame` 的宽高比默认等于**整页图**（`viewport.w : documentHeight`），展示宽度取一个约 240–400px 的基准，高度按比例自然变长。之后用户可自由改 frame；frame 与整页图比例不同时只 letterbox。
+
+**整页快照合同**：
+
+- 快照按 `viewport.w × documentHeight` 截取，**不是**按 frame 尺寸，也**不是**只截首屏。
+- 截图前等 `document.fonts.ready` + 两帧布局稳定；`scrollHeight` 是权威高度。
+- 长页预算：沿用 `captureEntryFullPage` 的 16384 边长 / 16M 像素上限；超出时优先**等比降 dpr/缩放整页图**，并在节点角标写「页面过长，已按 N% 缩放」；**绝不静默裁掉下半页**。极端长页才降级为首屏 + 「打开完整页面」入口，并在状态上明确标记。
+- `<img>` 用 `width:100%; height:100%; object-fit:contain; object-position:top center`；**禁止 cover**。frame 与整页图比例不同时就 letterbox，绝不再裁掉页面。
 - 画布缩放 `k` 只通过父级 CSS `transform` 等比缩放，不重新截图、不改变页面排版。
 - 画布缩放跨 0.35 时只切 1x/2x/3x 缓存；跨 0.85/1.15 才切 live/快照（§3.1.4）。
 - `frame` 变化（默认拖拽）只缩放快照；`viewport` 变化（设备预设或 `⌥` 拖拽）才重截。
@@ -654,6 +679,8 @@ interface DesignSession {
 5. 头部/边框带始终是 DOM：拖动、选中、右键、双击 FocusView 都不和页面抢。
 
 **未决编辑**：同一时刻只有一个 hot live，因此只允许一个未提交文本草稿；切换 frame 时自动提交或明确提示，不允许两个 frame 同时挂着未提交 Design 草稿。
+
+**整页快照 vs hot live**：hot live 是**设计视口**（例如 1440×900 / 390×844），不是把原生视图拉成 4000px 高——那会改变 `100vh`、媒体查询和页面布局。用户不进 live 时看整页快照；进 live 后在视口内滚动/编辑，退出或发布后重截整页快照。要"整页同时可交互"只能走 iframe，本期不做。
 
 **快照刷新**：`artifact_published` 到达 → 只清受影响 `(artifactId, version)` 的 snapshot 缓存 → 可见节点 200ms 去抖后重截；不可见节点标记 stale，滚动进视口再截。这样"所有 frame 看起来都是最新的"，但不会为 12 个节点持续跑渲染。
 
@@ -918,7 +945,7 @@ flowchart TD
 | `empty` | 新建空节点 | 有引用 | 1px 虚线边框 + 居中 `+` | 无 | 「选择产物」 | 点击打开选择器 | `role=button`，label「添加产物」 |
 | `placeholder` | 节点过小 / 未请求 | 尺寸恢复 | 标题条 + 斜纹底 | 无 | 节点标题 | 放大、打开 | 斜纹对读屏隐藏 |
 | `loading` | 已发快照请求 | 成功/失败 | 斜纹骨架 + 顶部 2px indeterminate 进度 | 1.4s 线性循环 | 「加载中」 | 取消等待（请求仍在后台完成并写缓存，只是不再占用 UI） | `aria-busy=true`；reduced-motion：静态骨架 |
-| `snapshot` | 拿到图 | 进 live / 换 key | 图片 `contain` + 细边框 | 首次淡入 120ms | `393×852` | 双击进 live、右键菜单 | 图片 `alt=""` + 节点 label |
+| `snapshot` | 拿到整页图 | 进 live / 换 key | 图片 `contain` + 细边框 | 首次淡入 120ms | `393×5000 · 整页` | 双击进 live、右键菜单 | 图片 `alt="整页预览"` + 节点 label |
 | `live` | 视图挂载且档位合格 | 降级/退出 | 无边框（页面自带）+ 左上 `● LIVE` 胶囊 | 呼吸点 2.4s（已有） | `● LIVE` | 滚动、点击、设计、退出 | 胶囊 `aria-live=polite` 只播一次 |
 | `selected` | 单击/框选 | 取消选中 | 2px accent 环 + 8 手柄 | 90ms opacity | — | 拖、缩、删、对齐 | `aria-selected=true` |
 | `hover` | 指针进入（快照态） | 离开 | 边框提亮到 accent 40% + 右上快捷条 | 90ms | — | 打开/设计/刷新 | 快捷键可达（Tab 到节点） |
@@ -1301,14 +1328,14 @@ flowchart TB
 | live 视图池 | 1 个（常驻），切换时复用同一 `WebContentsView` | 换 URL（同源导航）比销毁重建快 3–5 倍 |
 | 快照并发 | 2（主进程 2 个离屏窗口） | 排队，队列按"可见优先级"排序 |
 | 每节点在途快照 | 1（inflight 去重，沿用计划 §4.3 的模式） | 复用同一个 Promise |
-| 内存快照条目 | 60（≈7MB） | LRU |
-| 磁盘快照 | 200/产物，2GB 全局 | LRU（跳过被当前板引用的键） |
+| 内存快照 | 按**解码字节** LRU，预算 ≤ 400MB（full 默认 1x；裸条目数不再作为常量） | 淘汰最久未见；当前板可见节点 pin |
+| 磁盘快照 | 200/产物，2GB 全局；整页图用 JPEG/WebP | LRU（跳过被当前板引用的键） |
 | 帧流（未来，不在本期） | 4 节点 × 12fps | 超出降为快照 |
 
 **降级阶梯（永远从这里选，不许发明新的）**：
 
 ```
-live ──(档位越界/遮挡/超预算/崩溃)──► snapshot@2x ──(缺失)──► snapshot@1x ──(失败)──► skeleton ──(失败)──► placeholder + 错误行
+live ──(档位越界/遮挡/超预算/崩溃)──► snapshot@1x ──(缺失)──► snapshot@0.5x ──(失败)──► skeleton ──(失败)──► placeholder + 错误行
 ```
 
 每一级都要有 badge 或文案（I11）。
@@ -1386,7 +1413,7 @@ export function pruneSnapshots(workspace: string, budgetBytes: number): Promise<
 
 **复用而非重写**：`artifact-cover.ts` 的 `capturePageToFile` 已经支持任意 `width/height`、PNG→JPEG 兜底、字节上限（`:58-153`）。快照服务只需：① 传 `viewport` 而不是 640×400；② 把结果同时返回 `dataUrl`；③ 加 key/索引/LRU。**不新建截图管线**。
 
-**不要沿用 cover 的 120KB 上限**：现有 `COVER_MAX_BYTES = 120 * 1024`（`artifact-cover.ts:24`），而 393×852@2x 的手机截图 PNG 通常在 150–400KB。若直接复用同一上限，快照会被自动降级成 JPEG(q=80)，文字与 1px 边框先糊 —— 用户第一眼就会觉得"画质差"。**快照单独设 ≤1.2MB、优先 PNG**，超限先降 dpr 再考虑 JPEG（§4.6.8）。
+**不要沿用 cover 的 120KB 上限**：现有 `COVER_MAX_BYTES = 120 * 1024`（`artifact-cover.ts:24`），而整页 393×5000@1x 的 WebP 通常 ~0.6–2MB（PNG 更大）。若直接复用同一上限，快照会被自动降级成 JPEG(q=80)，文字与 1px 边框先糊 —— 用户第一眼就会觉得"画质差"。**整页快照单独设 ≤8MB、优先 WebP/JPEG**；超限先降 dpr/缩放整页，不裁下半页（§4.6.8）。
 
 **离屏窗口的复用**：现有 `artifact-cover` 每次新建一个 `BrowserWindow`。批量（9 节点墙）时改为**2 个常驻离屏窗口**轮转（loadURL → 等 `did-finish-load` + 一帧 rAF → `capturePage` → 复用）。这把 9 次冷启动从 ~9×600ms 压到 ~2.5s。
 
@@ -1554,11 +1581,11 @@ useEffect(() => {
   "artifactId": "art_1a2b3c4d",
   "version": 7,
   "entry": "artifacts/landing/index.html",
-  "viewport": { "w": 393, "h": 852, "dpr": 2, "fit": "responsive", "capture": "viewport", "scrollY": 0 }
+  "viewport": { "w": 393, "h": 852, "dpr": 1, "fit": "responsive", "capture": "full" }
 }
 // reply
-{ "ok": true, "dataUrl": "data:image/png;base64,...", "path": ".../snapshots/9f2c1a3b-393x852@2.png",
-  "width": 786, "height": 1704, "bytes": 184320, "hash": "9f2c1a3b", "cached": false, "elapsedMs": 812 }
+{ "ok": true, "path": ".../snapshots/9f2c1a3b-393x5000@1.webp", "url": "hai-media://...",
+  "width": 393, "height": 5000, "documentHeight": 5000, "bytes": 612000, "hash": "9f2c1a3b", "cached": false, "elapsedMs": 812 }
 { "ok": false, "code": "SNAPSHOT_TIMEOUT", "message": "截图超时（20s）" }
 
 // invoke  artifact:snapshot-batch
@@ -1589,7 +1616,7 @@ useEffect(() => {
 
 ```jsonc
 { "op": "setNodeViewport", "nodeId": "n_7f3a1c",
-  "viewport": { "w": 393, "h": 852, "dpr": 2, "fit": "responsive" } }
+  "viewport": { "w": 393, "h": 852, "dpr": 1, "fit": "responsive", "capture": "full" } }
 { "op": "setNodeLabel", "nodeId": "n_7f3a1c", "label": "暖色 · 卡片流" }
 { "op": "setVariantCoord", "nodeId": "n_7f3a1c", "style": "warm", "breakpoint": 390 }
 { "op": "addArtifactNode", "node": { "id": "n_...", "frame": {...}, "artifact": {...},
@@ -1646,11 +1673,11 @@ useEffect(() => {
 
 | 项 | 规格 | 理由 |
 |---|---|---|
-| 快照格式 | **PNG**（无损）；仅当 > 1.2MB 时先降 dpr 重截，仍超限才 JPEG(q=80) | UI 截图里的 1px 边框与文字在 JPEG 下会糊；沿用 cover 的 PNG→JPEG 兜底（`artifact-cover.ts:118-153`） |
-| 传输 | 主进程返回 `data:image/png;base64,...`（渲染层直接给 `<img>`）；同时落盘 | 避免渲染层再造一条 `app://` 协议；单张 ≤ 1.2MB，IPC 可承受 |
-| 尺寸 | `w*dpr × h*dpr`，长边上限 16384、总像素上限 16M（沿用 `embed.ts:247-253`） | 超限的产物是异常（巨幅长页），应降 dpr 而不是截断 |
-| 文件名 | `<sha1(key) 前 16 位>-<w>x<h>@<dpr>.png` | 可读、可去重、不含用户输入 |
-| 帧流（P2） | `webContents.on('paint')` 的 `NativeImage` → `toBitmap()` → 渲染层 `createImageBitmap` → `canvas.drawImage`；**不跨 IPC 传图**，用 `MessagePort` 传 `ArrayBuffer` | 60fps 下每帧 base64 过 IPC 必然掉帧；`ArrayBuffer` 可转移（零拷贝） |
+| 快照格式 | 视口快照：PNG；整页快照：**WebP(lossless) 优先**，> 8MB 才降 dpr/缩放，最后 JPEG(q=85) | 整页 PNG 可能几 MB；WebP 在文字/1px 边框上比 JPEG 好，体积可控 |
+| 传输 | 小图（≤1.2MB）可 `data:`；整页图返回**落盘 path + `hai-media://` URL**，`<img>` 直接引用 | 整页 8MB 再 base64 过 IPC 会卡顿；复用现有 media scheme，避免新协议 |
+| 尺寸 | `viewport.w*dpr × documentHeight*dpr`；长边上限 16384、总像素上限 16M。超限先缩放整页，不截断 | 整页高度是图高，不是视口高；截断=局部截图，违反产品要求 |
+| 文件名 | `<sha1(key) 前 16 位>-<w>x<documentHeight>@<dpr>.<ext>` | 可读、可去重、不含用户输入 |
+| 帧流（未来） | `webContents.on('paint')` 的 `NativeImage` → `toBitmap()` → 渲染层 `createImageBitmap` → `canvas.drawImage`；**不跨 IPC 传图**，用 `MessagePort` 传 `ArrayBuffer` | 60fps 下每帧 base64 过 IPC 必然掉帧；`ArrayBuffer` 可转移（零拷贝） |
 | 帧率 | 空闲 6fps、交互 15fps、静止 0fps（停帧） | 帧流是"看着像活的"，不是"视频" |
 | 背压 | 上一帧未消费则丢弃本帧（只保留最新） | 宁可掉帧，不可堆积 |
 
@@ -1786,14 +1813,15 @@ useEffect(() => {
 | 风险 | 概率 | 影响 | 对策 |
 |---|---|---|---|
 | schema 2 让旧构建打不开板 | 中 | 高 | 灰度 + `BOARD_SCHEMA_NEWER` 明确文案 + 回滚开关 |
-| 9 张 @2x 快照的内存峰值 | 中 | 中 | dpr 分档 + 内存 LRU 60 + 可见性懒加载 |
+| 9 张整页快照的解码内存 | 高 | 中 | full 默认 1x；按解码字节 LRU ≤400MB；2x 仅按需；可见性懒加载 |
 | 离屏截图在隐藏窗口拿到空图 | 中 | 高 | 已有先例注释（`main.ts:2989-2990`）：空图必须报错重试，`paintWhenInitiallyHidden:true`（`main.ts:1807-1808`） |
 | 拖手柄连续触发重截 | 高 | 中 | 200ms 节流 + 松手才请求 + inflight 去重 |
 
 **验收标准（可测）**
 
 - [ ] 新建板 → 加 9 个手机变体 → 全部首帧 < 6s（冷）、< 800ms（热）。
-- [ ] 每个节点 `img.naturalWidth === viewport.w * dpr`（E2E 断言）。
+- [ ] 每个节点 `img.naturalWidth === viewport.w * dpr`、`img.naturalHeight === documentHeight * dpr`（E2E 断言；整页不是首屏）。
+- [ ] 同一板放 1440×900 桌面页与 390×844 手机页：两个 frame 各自保持宽高比、完整可见，没有一个撑满画布；画布 50%/100%/200% 缩放后仍完整。
 - [ ] 拖手柄从 393 拉到 768：**默认只缩快照**，`viewport` 仍 393；`⌥` 拖或换预设才 viewport=768、重截，且页面里 `matchMedia` 真的变了。
 - [ ] 快照 `object-fit:contain`：frame 与 viewport 比例不同时 letterbox，不裁切/不拉伸。
 - [ ] 17 个基态各有 `data-state`、3 个装饰态各有独立属性，且用固定 seed 可复现（E2E 逐态截图）。
@@ -1914,8 +1942,8 @@ useEffect(() => {
 
 | # | 脚本 | 场景 |
 |---|---|---|
-| E2E-1 | `canvas_snapshot_e2e.cjs` | 建板 → 加 3 个手机变体 → 等首帧 → 断言 `img.naturalWidth/Height`、`data-state`、设备标签 |
-| E2E-2 | 同上 | 拖手柄 393→768：标签变、快照重截、页面 `matchMedia('(min-width:768px)')` 为真 |
+| E2E-1 | `canvas_snapshot_e2e.cjs` | 建板 → 加 3 个手机 + 1 个桌面首页 → 等首帧 → 断言 `img.naturalWidth/Height` 等于整页尺寸、桌面/手机 frame 宽高比各自保留、`data-state`/设备标签 |
+| E2E-2 | 同上 | 拖 frame 393→768：viewport 不变、快照只 contain 缩放；`⌥` 拖或换预设才 viewport=768、重截、`matchMedia('(min-width:768px)')` 为真 |
 | E2E-3 | 同上 | 断网（`session.setNetworkConditions`）→ `offline` 态 + 重试可恢复 |
 | E2E-4 | `canvas_live_e2e.cjs` | 双击进 live → 断言视图存在（`render:status`）、几何与节点矩形差 ≤ 1 DIP |
 | E2E-5 | 同上 | 缩放 60% → `data-render-mode=snapshot`，`render:status.visible=false`；回 100% 恢复 |
@@ -1936,7 +1964,7 @@ useEffect(() => {
 | 脚本 | 断言 |
 |---|---|
 | `test:board-perf`（已有，扩展） | 30 节点 pan/zoom：通知合并 ≤ 1 次/帧；无 >50ms 长任务 |
-| `scripts/perf-canvas-snapshot.mjs`（新） | 9 节点冷启动 ≤ 6s；热 ≤ 800ms；内存增量 ≤ 120MB |
+| `scripts/perf-canvas-snapshot.mjs`（新） | 9 个 393×5000 整页 1x：冷 ≤ 12s、热 ≤ 1.5s；解码内存 ≤ 300MB；混合桌面整页 ≤ 600MB；2x 仅按需且 ≤ +150MB |
 | `scripts/perf-canvas-live.mjs`（新） | 挂载 p95 ≤ 350ms（复用）/1200ms（冷）；RSS ≤ 220MB；100 次 rect 更新 ≤ 300ms |
 | `scripts/perf-design-apply.mjs`（新） | 往返 p95 ≤ 450ms（本地 bridge） |
 | 磁盘 | 200 张/产物、2GB 全局；GC 后 `du` 下降 |
