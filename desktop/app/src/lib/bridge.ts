@@ -16,7 +16,7 @@
  * `await import(...)` 之前注入，正是这个原因）。
  */
 
-import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactLintReply, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply } from '../transport/types'
+import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactLintReply, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactSnapshotRequest, ArtifactSnapshotReply, ArtifactSnapshotBatchReply, ArtifactSnapshotGcReply } from '../transport/types'
 
 export type DesktopApi = {
   startupMark: (phase: string) => Promise<boolean>
@@ -192,6 +192,16 @@ export type DesktopApi = {
    * `<ws>/.artifacts/<id>/v<N>/cover.(png|jpg)`（主进程只做路径闸，不猜 id/版本）。
    */
   artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) => Promise<{ ok: boolean; path?: string; bytes?: number; error?: string }>
+  /**
+   * 画布整页快照（P0）。**可选**：老主进程的 preload 没有这三条 —— 调用方先判
+   * `typeof api.artifactSnapshot === 'function'`，缺了就降级成占位（不是"截图失败"）。
+   *
+   * 语义见 src/transport/types.ts 的 ArtifactSnapshotRequest：version > 0、entry 必须在
+   * 那一版 manifest 里、整页永不裁切（放不下就等比缩小并在回执里 scaled/scale 说明）。
+   */
+  artifactSnapshot?: (req: ArtifactSnapshotRequest) => Promise<ArtifactSnapshotReply>
+  artifactSnapshotBatch?: (req: { workspace?: string; requests: ArtifactSnapshotRequest[]; concurrency?: number }) => Promise<ArtifactSnapshotBatchReply>
+  artifactSnapshotGc?: (req: { workspace: string; budgetBytes?: number }) => Promise<ArtifactSnapshotGcReply>
   // 右栏终端（PTY）控制面（docs/TERMINAL_DESIGN.md §5.1）：三条都是「主进程直发 bridge 命令
   // + 把 command_response 的 data 原样带回」，因为渲染层的 command 通道只结算 ok/error，
   // 拿不到 data（pty_create 的 pty_id、pty_ticket 的 url/ticket 都在 data 里）。

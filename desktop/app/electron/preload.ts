@@ -90,6 +90,79 @@ export interface ArtifactWriteReplyWire {
   error?: string
   code?: string
 }
+
+/**
+ * 画布整页快照（P0，计划 §4.3.5 / §4.6.3）。形状与 electron/artifact-snapshot.ts 的
+ * SnapshotRequest / SnapshotResult 一一对应 —— preload 只做透传与形状声明，不做判定
+ *（判定的唯一实现在主进程那个模块里，纯逻辑部分有单测）。
+ *
+ * 注意失败字段是 **message**（不是 error）：新增通道按 §4.6.5 的口径回 {code, message}，
+ * 上层只按 code 分支；error 只保留给老通道的形状。
+ */
+export interface ArtifactSnapshotViewportWire {
+  w: number
+  h: number
+  dpr?: 1 | 2 | 3
+  fit?: 'responsive' | 'fit' | 'fill'
+  capture?: 'full' | 'viewport'
+  scrollY?: number
+}
+export interface ArtifactSnapshotRequestWire {
+  workspace: string
+  artifactId: string
+  version: number
+  entry: string
+  viewport: ArtifactSnapshotViewportWire
+  scheme?: 'light' | 'dark'
+}
+export interface ArtifactSnapshotReplyWire {
+  ok: boolean
+  /** 落盘绝对路径：`<ws>/.artifacts/<id>/v<N>/snapshots/<hash>-<w>x<docH>@<dpr>.<ext>` */
+  path?: string
+  /** 仅 ≤1.2MB 的小图带（整页 8MB base64 过 IPC 会卡） */
+  dataUrl?: string
+  width?: number
+  height?: number
+  documentWidth?: number
+  documentHeight?: number
+  scale?: number
+  scaled?: boolean
+  dpr?: number
+  bytes?: number
+  hash?: string
+  key?: string
+  mime?: string
+  cached?: boolean
+  elapsedMs?: number
+  artifactId?: string
+  version?: number
+  entry?: string
+  code?: string
+  message?: string
+}
+export interface ArtifactSnapshotBatchRequestWire {
+  workspace?: string
+  requests: ArtifactSnapshotRequestWire[]
+  concurrency?: number
+}
+export interface ArtifactSnapshotBatchReplyWire {
+  ok: boolean
+  results?: ArtifactSnapshotReplyWire[]
+  elapsedMs?: number
+  code?: string
+  message?: string
+}
+export interface ArtifactSnapshotGcReplyWire {
+  ok: boolean
+  removed?: number
+  freedBytes?: number
+  remainingBytes?: number
+  scanned?: number
+  droppedEntries?: number
+  elapsedMs?: number
+  code?: string
+  message?: string
+}
 /** tokens lint（D3-A Slice 4/6b）：字段与 src/transport/types.ts 的 ArtifactLintReport 对齐。 */
 export interface ArtifactLintCountsWire { error: number; warn: number }
 export interface ArtifactLintIssueWire {
@@ -661,6 +734,17 @@ const api = {
   // 主进程只做路径闸 + 写盘 —— 产物 id/版本号的唯一事实源在 bridge 侧。
   artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) =>
     ipcRenderer.invoke('artifact:cover', req) as Promise<{ ok: boolean; path?: string; bytes?: number; width?: number; height?: number; mime?: string; error?: string }>,
+  // 画布整页快照（P0）：给定 workspace/artifactId/version/entry/viewport，回
+  // **整页**图（高 = documentHeight，不是首屏）。path 是落盘位置；小图另带 dataUrl。
+  // 目前**不给** URL：`hai-media://` 的扩展名白名单与 Go 的编解码矩阵逐字一致（见
+  // media-protocol.test.ts），加图片会让那条测试红；渲染层可先用 `fs:read-image`
+  // 把 path 变成 data URL（≤8MB，含 .webp），或等集成期把媒体白名单与 Go 一起扩。
+  artifactSnapshot: (req: ArtifactSnapshotRequestWire) =>
+    ipcRenderer.invoke('artifact:snapshot', req) as Promise<ArtifactSnapshotReplyWire>,
+  artifactSnapshotBatch: (req: ArtifactSnapshotBatchRequestWire) =>
+    ipcRenderer.invoke('artifact:snapshot-batch', req) as Promise<ArtifactSnapshotBatchReplyWire>,
+  artifactSnapshotGc: (req: { workspace: string; budgetBytes?: number }) =>
+    ipcRenderer.invoke('artifact:snapshot-gc', req) as Promise<ArtifactSnapshotGcReplyWire>,
   // 右栏终端（PTY）控制面（docs/TERMINAL_DESIGN.md §5.1）：三条都**主进程直发** bridge 命令
   // 并把 command_response 的 data 带回来（渲染层 command 通道只结算 ok/error，拿不到
   // pty_id / url / ticket）。WS 数据面不过 IPC —— 渲染层拿 url 自己开 WebSocket。
@@ -789,6 +873,10 @@ export interface HostApi {
   /** Board 导出（P1-8）：json / png / pdf；路径由主进程决定。 */
   boardExport: (req: BoardExportRequestWire) => Promise<BoardExportReplyWire>
   artifactCover: (req: { workspace: string; id: string; version?: number; force?: boolean }) => Promise<ArtifactCoverReplyWire>
+  /** 画布整页快照（见 ArtifactSnapshotRequestWire 的注释；失败是 {code, message}）。 */
+  artifactSnapshot: (req: ArtifactSnapshotRequestWire) => Promise<ArtifactSnapshotReplyWire>
+  artifactSnapshotBatch: (req: ArtifactSnapshotBatchRequestWire) => Promise<ArtifactSnapshotBatchReplyWire>
+  artifactSnapshotGc: (req: { workspace: string; budgetBytes?: number }) => Promise<ArtifactSnapshotGcReplyWire>
   artifactRename: (req: { workspace: string; id: string; title: string }) => Promise<ArtifactWriteReplyWire>
   artifactDelete: (req: { workspace: string; id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReplyWire>
   artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) => Promise<{ ok: boolean; path?: string; bytes?: number; width?: number; height?: number; mime?: string; error?: string }>

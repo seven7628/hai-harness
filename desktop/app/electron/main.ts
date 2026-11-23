@@ -20,6 +20,15 @@ import { isSensitiveFsPath } from './fs-guard'
 // Markdown 预览的本地图片：绝对路径 → data URL（README 里的 <img src="brand/x.svg">）
 import { readImageAsDataUrl } from './read-image'
 import { captureArtifactCover } from './artifact-cover'
+// 画布整页快照（P0）：离屏 CDP 截图 + 版本目录缓存 + LRU。纯逻辑（键/校验/淘汰）可单测。
+import {
+  SNAPSHOT_DEFAULT_BUDGET_BYTES,
+  captureSnapshot,
+  captureSnapshotBatch,
+  pruneSnapshots,
+  type SnapshotBatchInput,
+  type SnapshotRequest,
+} from './artifact-snapshot'
 // 文件树写操作（重命名/移动/新建/复制副本）：守卫与实现同源，见 fs-ops.ts
 import { copyEntry, createDir, createFile, duplicateEntry, guardTrash, importEntry, moveEntry, renameEntry } from './fs-ops'
 // 输入框历史本地文件（~/.go-code/input-history.json；与 renderer 的 localStorage 镜像配合）
@@ -3081,6 +3090,35 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       return { ok: false, error: 'artifact_cover: outPath 必须落在 <ws>/.artifacts/**/cover.(png|jpg)' }
     }
     return captureArtifactCover({ entryPath, outPath, ...(req?.width ? { width: req.width } : {}), ...(req?.height ? { height: req.height } : {}) })
+  })
+  // —— 画布整页快照（P0，计划 §4.3.5 / §4.6.3）——
+  //
+  // 与 artifact:cover 的分工：cover 是管理页的 640×400 首屏缩略图；这里是**整页**图，
+  // 画布节点用它显示"这个宽度下的完整页面"（§1.3 第 1 条：手机页在 cover 里什么都看不到）。
+  //
+  // 三条通道都**不接受**调用方给的落盘路径：缓存位置由 artifact-snapshot 自己算
+  //（`<ws>/.artifacts/<id>/v<N>/snapshots/`）并逐段校验，越界回 SNAPSHOT_CACHE_UNSAFE。
+  // 这是与 artifact:cover 的关键差别 —— 那条的 outPath 由调用方给（历史原因，靠字符串
+  // 闸兜着），新通道从一开始就不给这个自由度。
+  //
+  // 不受信任的来源回 `{code:'FORBIDDEN'}`：它属于 IPC 层的拒绝（不是 artifact-snapshot 的
+  // SnapshotErrorCode），与其它 artifact 通道的「不受信任的调用来源」同一口径。
+  ipcMain.handle('artifact:snapshot', async (e, req: unknown = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'FORBIDDEN', message: '不受信任的调用来源' }
+    return captureSnapshot(req as SnapshotRequest)
+  })
+  ipcMain.handle('artifact:snapshot-batch', async (e, req: unknown = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'FORBIDDEN', message: '不受信任的调用来源' }
+    return captureSnapshotBatch(req as SnapshotBatchInput)
+  })
+  // GC：budgetBytes 缺省 2GB（计划 §4.3.2）。上限 8GB —— 再大的预算等于"别删"，
+  // 而 prune 要遍历全部索引，不该被一个手滑的 1e18 拖住。
+  ipcMain.handle('artifact:snapshot-gc', async (e, req: { workspace?: string; budgetBytes?: number } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'FORBIDDEN', message: '不受信任的调用来源' }
+    const budget = typeof req?.budgetBytes === 'number' && Number.isFinite(req.budgetBytes)
+      ? Math.max(0, Math.min(req.budgetBytes, 8 * 1024 * 1024 * 1024))
+      : SNAPSHOT_DEFAULT_BUDGET_BYTES
+    return pruneSnapshots(String(req?.workspace ?? ''), budget)
   })
   // —— Design Mode：在**活着的预览视图**里求值 / 截图（docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md §17.9）——
   //
