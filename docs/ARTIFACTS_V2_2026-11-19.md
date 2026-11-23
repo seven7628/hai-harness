@@ -3692,7 +3692,7 @@ Wave 1（19 个任务）已按 `docs/artifacts-tasks.html` 全部合并进 `main
 | 2 | §5.6 写入路径 | **不做 fsync**（tmp+rename；journal 末尾 fsync、blob 有哈希校验） | 掉电可能丢"最近一次发布的可见性"，不丢正确性；1 万产物下 fsync 会吃掉写放大预算 |
 | 3 | §5.7 启动对账（全量同步） | **拆两段**：Open 只同步对账本次回放/收编触碰的条目，其余后台 `auditLoop`（200ms 预算）；需一致视图用 `Store.WaitAudit(ctx)` | 1 万产物全量同步实测 2.8s（超门槛 19 倍）；语义不变，只是"何时完成"需要显式等待 |
 | 4 | §5.6 blob 引用计数 | **不用常驻引用计数**，GC 每轮从保留版本的 manifest 重建标记集（剪枝→标记→清扫，可中断）+ mtime 护栏 | L1 内存预算（10k×20 文件会超 40MB）；代价是 GC 单轮有扫描成本 |
-| 5 | R13 跨实例写锁（`flock`） | **`<ws>/.artifacts/LOCK` 里的 pid 存在性判定**，无心跳 | 持有者被 `kill -9` 后 LOCK 残留会让后续实例一直 READONLY（可手删）。W2 补 flock+心跳 |
+| 5 | R13 跨实例写锁（`flock`） | **`<ws>/.artifacts/LOCK` 里的 pid 存活判定**，无心跳 | **2026-09 已修**：陈旧锁（持有者已死 / 内容坏 / 空）由下一个写者自动接管，正常退出 `releaseArtifactLocks` 删掉自己的 LOCK，不再需要手工删；导出改为读类（不受写锁阻塞）。仍未做 flock + 心跳 → W2 |
 | 6 | §14.15.4 封面 webp | **PNG**（超 120KB 先二分降比例，再 `toJPEG(80)`） | Electron `nativeImage` 无 webp 编码；元数据带 `mime`，读侧不按扩展名猜 |
 | 7 | §14.15.3 点卡片 = 开 artifact 标签 | **先 `openFile(entry)` 降级**（走既有 file/内嵌浏览器预览） | 预览宿主属 W2-1；代码注释已标 `openArtifactTab` 的替换点 |
 | 8 | §24.1 依赖门禁"`go mod tidy` 无 diff" | **当前不成立**：没有文件 import `x/net/html`（`resolve.go` 属 W2-1），tidy 会删掉它 | W2-1 落地后必须重新跑并纳入 CI |

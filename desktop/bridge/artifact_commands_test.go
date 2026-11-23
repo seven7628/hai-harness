@@ -2,16 +2,18 @@ package main
 
 // artifact_commands_test.go —— 产物命令面（A6，§6.6）的契约测试。
 //
-// 覆盖五条命令的**行为**，以及三条容易退化的边界：
-//   - 只读闸（第二实例 READONLY）不能让读命令也失效；
+// 覆盖五条命令的**行为**，以及四条容易退化的边界：
+//   - 只读闸（第二实例 READONLY）不能让读命令也失效，也不能让导出失效；
+//   - 陈旧锁（持有者已死 / 内容坏）必须被下一个写者自动接管；
 //   - delete 默认不删源码；
 //   - publish 的入口必须在产物区（artifacts/）且存在，错误码要准（ENTRY_OUTSIDE / ENTRY_MISSING）。
 
 import (
-	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/seven7628/hai-harness/artifacts"
@@ -362,7 +364,10 @@ func TestArtifactDeleteWithFiles(t *testing.T) {
 	}
 }
 
-// 只读闸（R13 简化）：LOCK 里是别人的 pid → 写命令 READONLY，读命令照常。
+// 只读闸（R13 简化）：LOCK 里是**活着的**别人的 pid → 写命令 READONLY，读命令照常。
+//
+// 用真实子进程当"另一个实例"（不是 Getpid()+N）：后者可能碰巧不存在（那测的是陈旧锁），
+// 也可能碰巧是别的进程 —— 结果随机。这条用例要的是确定的"活着但不是自己"。
 func TestArtifactWriteGateReadOnly(t *testing.T) {
 	m, buf := artifactTestManager(t)
 	ws := artifactWorkspaceFixture(t)
@@ -372,11 +377,7 @@ func TestArtifactWriteGateReadOnly(t *testing.T) {
 	id := pub["artifact_id"].(string)
 
 	// 模拟"另一个实例持有写锁"
-	lock := filepath.Join(ws, ".artifacts", artifactLockFile)
-	otherPid := os.Getpid() + 4242
-	if err := os.WriteFile(lock, []byte(strconv.Itoa(otherPid)+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeLock(t, ws, otherLivePid(t))
 	for _, tc := range []struct {
 		typ     string
 		payload map[string]any
@@ -384,8 +385,6 @@ func TestArtifactWriteGateReadOnly(t *testing.T) {
 		{"artifact_cmd_publish", map[string]any{"workspace": ws, "entry": "artifacts/landing/index.html"}},
 		{"artifact_cmd_rename", map[string]any{"workspace": ws, "id": id, "title": "x"}},
 		{"artifact_cmd_delete", map[string]any{"workspace": ws, "id": id}},
-		// 导出把文件写进版本库根下的 exports/（§6.6 归为写类），第二实例不得写。
-		{"artifact_cmd_export", map[string]any{"workspace": ws, "id": id, "format": "html"}},
 	} {
 		resp := artifactCall(t, m, buf, tc.typ, tc.payload)
 		if resp["ok"] == true || artifactCode(resp) != "READONLY" {
@@ -396,13 +395,169 @@ func TestArtifactWriteGateReadOnly(t *testing.T) {
 	if list := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_list", map[string]any{"workspace": ws})); list["total"] != float64(1) {
 		t.Fatalf("只读实例的 list 失效了: %v", list)
 	}
+	// 导出也是读类（只读版本快照 + exports/ 原子 rename）：**不该**被另一个实例挡住。
+	// 挡住它等于"另一个窗口开着就永远导不出"，而导出根本不碰版本库的写路径。
+	if exp := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_export", map[string]any{
+		"workspace": ws, "id": id, "format": "html",
+	})); exp["path"] == "" {
+		t.Fatalf("导出被写锁挡住了: %v", exp)
+	}
+	// 活着的写者也不能被抢：LOCK 内容必须原样。
+	if pid, ok := readArtifactLockPid(lockPathOf(ws)); !ok || pid == os.Getpid() {
+		t.Fatalf("只读实例改动了别人的锁: pid=%d ok=%v", pid, ok)
+	}
+}
 
-	// 本进程自己的 pid → 放行（同一个 bridge 内反复写）。
-	if err := os.WriteFile(lock, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600); err != nil {
+// 陈旧锁（持有者已死）必须被自动接管：这是用户实际踩到的那条 —— LOCK 里是一个
+// 已经不存在的 pid，之后每次「新建画布」都报「另一个窗口正在写入产物库」。
+func TestArtifactWriteGateTakesOverDeadLock(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws := artifactWorkspaceFixture(t)
+	dead := deadPid(t)
+	writeLock(t, ws, dead)
+
+	// 写命令要成功（而不是 READONLY），并且 LOCK 被改成**本进程** pid。
+	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
+		"workspace": ws, "entry": "artifacts/landing/index.html",
+	}))
+	if pid, ok := readArtifactLockPid(lockPathOf(ws)); !ok || pid != os.Getpid() {
+		t.Fatalf("陈旧锁没有被接管: pid=%d ok=%v（死 pid=%d）", pid, ok, dead)
+	}
+}
+
+// 内容坏 / 空（用户手改、写到一半被杀）同样按陈旧锁接管，而不是"永久只读"。
+func TestArtifactWriteGateTakesOverCorruptLock(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{"空文件", ""},
+		{"非数字", "not-a-pid\n"},
+		{"零", "0\n"},
+		{"负数", "-7\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, buf := artifactTestManager(t)
+			ws := artifactWorkspaceFixture(t)
+			if err := os.MkdirAll(filepath.Dir(lockPathOf(ws)), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(lockPathOf(ws), []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
+				"workspace": ws, "entry": "artifacts/landing/index.html",
+			}))
+			if pid, ok := readArtifactLockPid(lockPathOf(ws)); !ok || pid != os.Getpid() {
+				t.Fatalf("坏锁没有被接管: pid=%d ok=%v", pid, ok)
+			}
+		})
+	}
+}
+
+// 本进程 pid → 放行（同一个 bridge 内反复写），且不改动锁。
+func TestArtifactWriteGateOwnPidPasses(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws := artifactWorkspaceFixture(t)
+	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
+		"workspace": ws, "entry": "artifacts/landing/index.html",
+	}))
+	id := pub["artifact_id"].(string)
+	writeLock(t, ws, os.Getpid())
+	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_rename", map[string]any{
+		"workspace": ws, "id": id, "title": "again",
+	}))
+	if pid, ok := readArtifactLockPid(lockPathOf(ws)); !ok || pid != os.Getpid() {
+		t.Fatalf("放行路径改动了锁: pid=%d ok=%v", pid, ok)
+	}
+}
+
+// 正常退出（shutdownAll → releaseArtifactLocks）：只删**自己的**锁，别的活进程的锁
+// 绝不能碰 —— 那是它写索引的依据，删掉等于给第三个实例开门。
+func TestReleaseArtifactLocksOnlyRemovesOwn(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	own := artifactWorkspaceFixture(t)
+	other := artifactWorkspaceFixture(t)
+	// 两个工作区各发布一次：让版本库实例真的打开（releaseArtifactLocks 要遍历它们）。
+	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
+		"workspace": own, "entry": "artifacts/landing/index.html",
+	}))
+	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
+		"workspace": other, "entry": "artifacts/landing/index.html",
+	}))
+	writeLock(t, own, os.Getpid())
+	otherPid := otherLivePid(t)
+	writeLock(t, other, otherPid)
+
+	m.releaseArtifactLocks()
+
+	if _, err := os.Stat(lockPathOf(own)); !os.IsNotExist(err) {
+		t.Fatalf("退出时没删自己的锁: %v", err)
+	}
+	if pid, ok := readArtifactLockPid(lockPathOf(other)); !ok || pid != otherPid {
+		t.Fatalf("退出时删/改了别人的锁: pid=%d ok=%v（want %d）", pid, ok, otherPid)
+	}
+	m.artifactMu.Lock()
+	n := len(m.artifactStores)
+	m.artifactMu.Unlock()
+	if n != 0 {
+		t.Fatalf("退出后版本库实例还剩 %d 个", n)
+	}
+}
+
+// lockPathOf 写类命令用的锁文件路径（与 artifactWriteGate 同一口径）。
+func lockPathOf(ws string) string {
+	return filepath.Join(ws, ".artifacts", artifactLockFile)
+}
+
+// writeLock 造一把"别人持有"的锁。
+func writeLock(t *testing.T, ws string, pid int) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(lockPathOf(ws)), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_rename", map[string]any{"workspace": ws, "id": id, "title": "again"}))
+	if err := os.WriteFile(lockPathOf(ws), []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
+
+// otherLivePid 起一个真实的子进程当"另一个活着的实例"，测试结束 kill + wait（不留孤儿）。
+func otherLivePid(t *testing.T) int {
+	t.Helper()
+	pid, stop := spawnSleep(t)
+	t.Cleanup(stop)
+	return pid
+}
+
+// deadPid 造一个"确定已经不存在"的 pid：起 sleep → kill → wait，拿到刚被回收的 pid。
+func deadPid(t *testing.T) int {
+	t.Helper()
+	pid, stop := spawnSleep(t)
+	stop()
+	if artifactPidAlive(pid) {
+		t.Skipf("pid %d 回收后立刻被复用，本机无法构造确定的死 pid", pid)
+	}
+	return pid
+}
+
+// spawnSleep 起 `sleep 30` 并返回 pid 与（幂等的）收尾函数。
+func spawnSleep(t *testing.T) (int, func()) {
+	t.Helper()
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Skipf("起不了 sleep 子进程（%v）：本用例需要真实进程", err)
+	}
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		})
+	}
+	t.Cleanup(stop)
+	return cmd.Process.Pid, stop
+}
+
 
 // 两个工作区的同名产物互不可见（R1 的端到端回归：命令面这一层）。
 func TestArtifactCommandsAreWorkspaceScoped(t *testing.T) {

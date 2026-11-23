@@ -9509,6 +9509,10 @@ body.is-electron .cron-head {
 .mesh-ping-result.err { color: var(--danger); }
 }
 /* —— 全局 Toast（保存成功/失败轻提示）—— */
+/* 挂载点是 document.body（ToastView 里 createPortal）：祖先的 overflow / transform /
+   stacking context 都够不着它，z-index 才真的是"跟谁比都最高"。left / max-width 由组件
+   按「窗口左边 → 右栏左边界」的可用区域内联覆盖 —— 右栏里的预览是原生 WebContentsView，
+   恒在 DOM 之上，居中的 toast 伸进去就会被切掉一截。下面的 50% 只是首帧兜底。 */
 .toast-view {
   position: fixed;
   top: 54px;

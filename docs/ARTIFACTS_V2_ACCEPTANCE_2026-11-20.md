@@ -212,7 +212,7 @@
 |---|---|---|
 | P2-1 | `artifactStoreProvider` / `artifactRefsProvider` 是**包级变量**，测试隔离与装配顺序敏感（"必须在任何会话装配之前接上"靠注释约束） | `main.go:6432`、`:6438` |
 | P2-2 | 点卡片仍 `openFile`，`openArtifactTab` 只有注释 | `ArtifactsPage.tsx:170` |
-| P2-3 | 跨实例锁为 pid 存在性判定，持有者 `kill -9` 后 LOCK 残留 ⇒ 后续实例一直 READONLY | `store.go` LOCK |
+| P2-3 | 跨实例锁为 pid 判定，持有者 `kill -9` 后 LOCK 残留 ⇒ 后续实例一直 READONLY。**2026-09 已修**（存活判定 + 陈旧锁接管 + 退出释放） | `desktop/bridge/artifact_commands.go` LOCK |
 | P2-4 | `go mod tidy` 仍会删 `x/net`（无 import） | 依赖门禁 |
 | P2-5 | 封面 PNG ≠ 文档 webp；真机 `capturePage` 未验 | §28 #6 |
 | P2-6 | 仓库里残留 5 个 wave worktree（`.go-code/worktrees/w2-*`），污染全仓 grep | — |
