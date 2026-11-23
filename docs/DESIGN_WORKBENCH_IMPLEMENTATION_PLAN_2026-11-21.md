@@ -1711,8 +1711,8 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 |---|---|---|---|---|---|
 | P0-A | Board schema 2：artifact viewport/label、variant/groups、schema 1↔2、bridge get/save | `.go-code/worktrees/p0-schema2` / `p0-schema2` | task-69bfsett | 进行中 | 待回传 |
 | P0-B | 整页快照服务：CDP full-page、WebP/1x/≤8MB、缓存/LRU、batch、IPC/preload | `.go-code/worktrees/p0-snapshot` / `p0-snapshot` | task-enhw4bxa | **已合并** | `9f8f9e5`（子 `b4791d2`） |
-| P0-C | 前端接入：node viewport、初始 frame 比例、设备预设、contain、状态轴、快照缓存键 | 待 A/B 合并后建 | 待派 | 未开始 | — |
-| P0-D | 原生 E2E + 验收：整页尺寸、桌面/手机并排、缩放 50/100/200、无自动撑满 | 待 C | 待派 | 未开始 | — |
+| P0-C | 前端接入：schema 2 读取/写入、node viewport、初始 frame 比例、整页快照、contain、缓存键 | `.go-code/worktrees/p0-frontend` / `p0-frontend` | task-k5z74heh | 进行中（C1） | 待回传 |
+| P0-D | 原生 E2E + 验收：整页尺寸、桌面/手机并排、缩放 50/100/200、无自动撑满 | 待 C1/A 合并后建 | 待派 | 未开始 | — |
 
 **P0-B 验收（2026-11-23 06:21）**
 
@@ -1734,6 +1734,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 
 - 2026-11-23 06:04：P0-A、P0-B 派单并各建独立 worktree；P0-C/P0-D 等契约合并后派。
 - 2026-11-23 06:21：P0-B 验收并合并（`9f8f9e5`）；整页 393×5000、长页 16320 等比缩放、dpr2、batch/GC 全绿；主树重建 `build:electron` 已通过。
+- 2026-11-23 06:24：P0-C1 前端整页接入派单（`p0-frontend` / task-k5z74heh）；P0-A 仍待回传，P0-C1 不依赖 Go 改动但合并需与 A 同批。
 
 ### 12.3 后续（不在本次交付）
 
