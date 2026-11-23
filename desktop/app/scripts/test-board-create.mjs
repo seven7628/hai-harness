@@ -63,7 +63,7 @@ const assetPlugin = {
 const dir = mkdtempSync(join(tmpdir(), 'board-create-'))
 const entry = join(dir, 'entry.ts')
 writeFileSync(entry, [
-  `export { buildCanvasDoc, createCanvas, openCanvas } from ${JSON.stringify(join(src, 'lib/boardCreate.ts'))}`,
+  `export { buildCanvasDoc, createCanvas, openCanvas, resolveCanvasList, shouldCloseArtifactsAfterCreate, canvasLabel } from ${JSON.stringify(join(src, 'lib/boardCreate.ts'))}`,
   `export { useAppStore } from ${JSON.stringify(join(src, 'store/useAppStore.ts'))}`,
 ].join('\n'))
 const outfile = join(dir, 'board-create.cjs')
@@ -118,6 +118,57 @@ function versionCases() {
   assert(empty.nodes[0].artifact.artifactId === '', '空引用原样保留（校验交给 bridge）')
 }
 
+function artifactsPageCases() {
+  // 产物页「新建画布」的成败分支：成功关页（否则 Board 被全屏产物页盖住），失败留页。
+  assert(app.shouldCloseArtifactsAfterCreate({ ok: true }) === true, '新建画布成功 → 关闭产物页')
+  assert(app.shouldCloseArtifactsAfterCreate({ ok: false }) === false, '新建画布失败 → 留在产物页')
+  assert(app.shouldCloseArtifactsAfterCreate({ ok: false, error: 'boom' }) === false, '失败带 error 也不关页')
+}
+
+function labelCases() {
+  const untitled = '未命名画布'
+  const L = (o) => app.canvasLabel({ fallback: untitled, ...o })
+
+  // P1：当前画布改的是 Board 文档标题（顶栏就地编辑），产物标题不会跟着变。
+  assert(L({ current: true, docTitle: '产品评审', artifactTitle: '未命名画布' }) === '产品评审',
+    '当前画布优先显示文档标题（不是旧产物名）')
+  assert(L({ current: true, docTitle: '  Board E2E 标题  ', artifactTitle: 'Board' }) === 'Board E2E 标题',
+    '文档标题首尾空白被修剪')
+  assert(L({ current: true, docTitle: '', artifactTitle: '未命名画布' }) === '未命名画布',
+    '文档标题为空 → 回退产物标题')
+  assert(L({ current: true, docTitle: '   ', artifactTitle: '' }) === untitled,
+    '文档标题只有空白 → 回退「未命名画布」，不显示空白')
+  assert(L({ current: true }) === untitled, '两个标题都缺 → 未命名画布')
+
+  // 其它画布没有文档标题可读：仍用列表里的产物标题，当前板的文档标题不能串过去。
+  assert(L({ current: false, docTitle: '产品评审', artifactTitle: '另一块画布' }) === '另一块画布',
+    '其它画布仍显示产物标题（不串当前板的文档标题）')
+  assert(L({ current: false, docTitle: '产品评审', artifactTitle: '' }) === untitled,
+    '其它画布没有产物标题 → 未命名画布')
+}
+
+function listCases() {
+  const art = (id, type, title) => ({
+    id, type, title, entry: `artifacts/${id}/board.json`, latest: 1, fileCount: 1, totalBytes: 1,
+    coverVersion: 0, coverHash: '', updatedAt: '', entryMissing: false,
+  })
+  const boards = [art('art_board1', 'board', '画布一'), art('art_board2', 'board', '画布二')]
+  // 缺陷场景：产物页按类型筛成 HTML，artifacts.items 里一块 Board 都没有。
+  const pageItems = [art('art_page', 'html', '页面')]
+
+  const own = app.resolveCanvasList(boards, pageItems)
+  assert(own.length === 2 && own[0].id === 'art_board1', '切换器自己的 Board 列表不受产物页筛选影响')
+  assert(own === boards, '自己的列表原样返回（不在渲染期复制）')
+
+  // 拉取失败（null）才回退：仍然只取 Board，HTML 不会混进画布菜单。
+  const fallback = app.resolveCanvasList(null, [...pageItems, ...boards])
+  assert(fallback.length === 2 && fallback.every((b) => b.type === 'board'), '回退列表仍按 type=board 过滤')
+  assert(fallback.map((b) => b.id).join(',') === 'art_board1,art_board2', '回退列表保留 Board 顺序')
+
+  // 成功但空列表：不拿页面列表充数（空态显示「暂无画布」）。
+  assert(app.resolveCanvasList([], pageItems).length === 0, '空列表就是空（不回退）')
+}
+
 async function createCases() {
   const calls = []
   let reply = { ok: false, error: 'boom', code: 'BAD_REQUEST' }
@@ -160,6 +211,9 @@ async function main() {
   console.log('多画布 MVP（lib/boardCreate）')
   docCases()
   versionCases()
+  artifactsPageCases()
+  labelCases()
+  listCases()
   await createCases()
   console.log(`\n全部通过（${pass} 项）`)
 }
