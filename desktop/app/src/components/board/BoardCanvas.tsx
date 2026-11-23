@@ -93,6 +93,15 @@ interface ResizeState {
   minSx: number
   minSy: number
   moved: boolean
+  /**
+   * `⌥` 是否按下（按下时记一次，拖动中跟着 pointermove 更新）。
+   *
+   * 它决定这次缩放**怎么被解释**：默认只缩 frame（快照等比 contain，viewport 不变）；
+   * `⌥` = 把 frame 宽度当成新的设计宽度（reflow + 重截，计划 §3.1.3）。
+   * 判定在松手时做一次（viewportAfterAltResize），拖的过程中 viewport 不动 ——
+   * 否则每帧都是一次文档编辑。
+   */
+  alt: boolean
 }
 
 interface MarqueeState {
@@ -424,6 +433,8 @@ export default function BoardCanvas() {
 
   const [panning, setPanning] = useState(false)
   const [space, setSpace] = useState(false)
+  /** `⌥` 缩放的即时提示（松手就消失）：用户得看得出这次是"改设计宽度"而不是"放大卡片"。 */
+  const [altResize, setAltResize] = useState(false)
   const [marquee, setMarquee] = useState<Rect | null>(null)
   const [editing, setEditing] = useState<{ id: string; field: EditField } | null>(null)
   const [connect, setConnect] = useState<ConnectPreview | null>(null)
@@ -1232,7 +1243,10 @@ export default function BoardCanvas() {
       minSx,
       minSy,
       moved: false,
+      // ⌥ 必须在按下那一刻就记下来（用户常常先按住 ⌥ 再拖），拖动中还会跟着更新。
+      alt: e.altKey === true,
     }
+    if (e.altKey) setAltResize(true)
   }
 
   /** 指针的 client 坐标 → 世界坐标（先减画布左上角，再按 viewport 反变换）。 */
@@ -1337,6 +1351,11 @@ export default function BoardCanvas() {
       const k = st.viewport.k || 1
       if (!rs.moved && Math.abs(e.clientX - rs.sx) + Math.abs(e.clientY - rs.sy) < 2) return
       rs.moved = true
+      // ⌥ 可以在拖动中途按下/松开：以最后一次移动为准（松手时按这个值决定要不要 reflow）。
+      if (rs.alt !== (e.altKey === true)) {
+        rs.alt = e.altKey === true
+        setAltResize(rs.alt)
+      }
       const { xs, ys } = snapTargets(st.board.nodes, rs.ids)
       pendingResizeRef.current = resizedRects(
         rs,
@@ -1415,6 +1434,14 @@ export default function BoardCanvas() {
         flushGesture()
       }
       resizeRef.current = null
+      // ⌥ 缩放：画框宽度就是新的设计宽度（reflow + 重截）。必须在 endGesture 之前做 ——
+      // 这样 frame 与 viewport 的变化合成**一条**历史（撤销一次回到原样）。
+      // fromW 用按下时的矩形：只拉高/拉低（宽度没变）时不该把视口改成画框宽度。
+      if (rs.alt) {
+        const origins = [...rs.origins.entries()].map(([id, r]) => ({ id, fromW: r.w }))
+        useBoardStore.getState().applyAltResizeViewports(origins)
+      }
+      setAltResize(false)
       useBoardStore.getState().endGesture()
     }
 
@@ -1661,6 +1688,12 @@ export default function BoardCanvas() {
                 onPointerDown={onResizePointerDown(h)}
               />
             ))}
+            {/* ⌥ 缩放的即时提示：这次松手会把设计宽度改成画框宽度（reflow + 重截）。 */}
+            {altResize ? (
+              <span className="board-resize-alt" data-board-resize-alt="1" role="status">
+                {t('bd.resize.alt')}
+              </span>
+            ) : null}
           </div>
         )}
 

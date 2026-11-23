@@ -2827,6 +2827,9 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       ...(typeof d.versionId === 'string' && d.versionId ? { versionId: d.versionId } : {}),
       ...(typeof d.entry === 'string' && d.entry ? { entry: d.entry } : {}),
       ...(d.board && typeof d.board === 'object' ? { board: d.board as Record<string, unknown> } : {}),
+      // 旧 schema（1）→ true：bridge 读兼容、下次保存写 2。**只透传**：主进程不据此
+      // 改写文件，渲染层也不据此自动保存（打开一块板不该产生新版本）。
+      ...(typeof d.schemaUpgraded === 'boolean' ? { schemaUpgraded: d.schemaUpgraded } : {}),
     }
   })
 

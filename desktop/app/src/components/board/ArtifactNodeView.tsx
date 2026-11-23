@@ -19,6 +19,7 @@ import { liveBadgeOf } from '../../lib/liveView'
 import { useAppStore } from '../../store/useAppStore'
 import {
   coverKeyFor,
+  deviceNameOf,
   effectiveArtifactViewport,
   isFollowLatest,
   latestVersionOf,
@@ -26,10 +27,15 @@ import {
   resolvedArtifactVersion,
   snapshotKeyFor,
   UNKNOWN_NODE_HEALTH,
+  viewportSizeInfo,
   type ArtifactNode,
   type NodeHealthIssue,
 } from '../../lib/board'
 import { useSnapshotScheme } from '../../lib/boardSnapshotScheme'
+import DeviceMenu from './DeviceMenu'
+
+/** 卡头一行放得下「标题 + 版本 + 尺寸 + 取景」的最小宽度（世界 px）。 */
+const FIT_BADGE_MIN_W = 300
 
 interface Props {
   node: ArtifactNode
@@ -93,6 +99,15 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
   const snapshotKey = snapshotKeyFor({ artifactId, version: effective, entry, viewport, scheme })
   const snapshot = useBoardStore((s) => (snapshotKey ? s.snapshots[snapshotKey] : undefined))
   const snapshotError = useBoardStore((s) => (snapshotKey ? s.snapshotErrors[snapshotKey] : undefined))
+  // 头部尺寸信息（计划 §3.1.2）：宽 = viewport.w，高 = **documentHeight**（不是 frame.h、
+  // 也不是 viewport.h）；快照还没回来时退回设计视口高，且不写「整页」。
+  const sizeInfo = viewportSizeInfo(viewport, snapshot?.documentHeight)
+  const deviceName = deviceNameOf(viewport) || t('bd.device.custom')
+  // 例：`iPhone 16 · 393×3000 · 整页`（不含 frame 尺寸 —— 用户关心的是页面多宽）。
+  const sizeText = `${deviceName} · ${sizeInfo.w}×${sizeInfo.h}${sizeInfo.fullPage ? ` · ${t('bd.fit.fullPage')}` : ''}`
+  const fitText = t(`bd.fit.${viewport.fit}`)
+  // 给 DeviceMenu 的 ids 只在 id 变化时换引用（否则菜单里的 useMemo 每帧重算一遍）。
+  const deviceIds = useMemo(() => [node.id], [node.id])
   const [snapshotState, setSnapshotState] = useState<'loading' | 'ok' | 'fail'>('loading')
   // 渲染判据以"缓存里有图"为准：store 先落图、effect 再改 state，中间那一帧不该闪骨架。
   const shotState = snapshot ? 'ok' : snapshotState
@@ -248,6 +263,10 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
       data-board-node-live={liveActive ? '1' : undefined}
       data-board-node-newer={newerVersion > 0 ? newerVersion : undefined}
       data-node-kind="artifact"
+      // P0-C2：尺寸信息与取景方式（e2e / CSS 都读这两个）——
+      // size 是高 = documentHeight 的那两个数，不是 frame 尺寸。
+      data-board-node-size={`${sizeInfo.w}x${sizeInfo.h}`}
+      data-board-node-fit={viewport.fit}
       // P2-12 K3：根不再是 role=button —— 卡片里已经有「刷新 / 切到最新 / 移除 / 选择画板」
       // 这些真按钮，再套一层 button 是嵌套可交互元素（屏幕阅读器会把子按钮读成按钮里的
       // 文字）。根是 group（可聚焦、可整体朗读），「打开」交给卡头的真 <button>。
@@ -348,8 +367,25 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
         >
           {versionText}
         </span>
+        {/* 设备 / 尺寸 / 取景（P0-C2，计划 §3.1.2）：宽来自 viewport，高来自整页快照。 */}
+        <DeviceMenu
+          ids={deviceIds}
+          variant="chip"
+          sizeText={sizeText}
+          className="board-node-device"
+        />
+        {/* 取景徽标：窄卡片上放不下（版本徽标与尺寸胶囊优先），设备菜单里仍能看到当前值。 */}
+        {node.frame.w >= FIT_BADGE_MIN_W ? (
+          <span
+            className={`board-node-fit is-${viewport.fit}`}
+            data-board-node-fit-label={viewport.fit}
+            title={t(`bd.fit.hint.${viewport.fit}`)}
+          >
+            {fitText}
+          </span>
+        ) : null}
       </div>
-      <div className="board-node-shot">
+      <div className="board-node-shot" data-fit={viewport.fit}>
         {pruned ? (
           <div className="board-node-shot-empty is-bad" data-board-node-placeholder="pruned">
             <span className="board-node-shot-entry">{entry || artifactId}</span>

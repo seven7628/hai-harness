@@ -246,6 +246,8 @@ export interface ArtifactBoardGetReplyWire {
   versionId?: string
   entry?: string
   board?: Record<string, unknown>
+  /** 读到的是 schema 1 的旧板（bridge 读兼容、写 2）。**信息**：读它不等于改它。 */
+  schemaUpgraded?: boolean
   error?: string
   code?: string
 }
