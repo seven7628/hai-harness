@@ -5,7 +5,7 @@ package artifacts
 // 磁盘布局（产物根 = **入口所在目录**，与 whiteboard 同口径）：
 //
 //	artifacts/<name>/
-//	  board.json        画布文档（唯一入口，schema 1）
+//	  board.json        画布文档（唯一入口；**读 schema 1 与 2，写 schema 2**）
 //	  其它同目录文件     随闭包一起进版本（Phase 1 的 phase1-dir 口径）
 //
 // 为什么 Board 不复用 WhiteboardScene（whiteboard.go）：
@@ -46,9 +46,18 @@ import (
 const (
 	// BoardFile Board 文档的入口文件名（产物根下）。
 	BoardFile = "board.json"
-	// boardSchema 本进程读得懂的 BoardDoc 版本。加字段必须升它：静默接受未知形状会
-	// 让前端画出半块画布，而错误发生在用户点了保存之后（那时旧字节已经被覆盖）。
-	boardSchema = 1
+	// BoardSchemaLegacy 本进程仍能**读**的最老版本（schema 1）。
+	//
+	// 读旧写新：schema 1 文档原样能读（可见语义不变，缺省的视口/分组字段按计划 §2.3 的
+	// 缺省值补齐），下一次保存才升成 BoardSchema。计划 §2.10 把这条定成"统一写 2"：
+	// board.json 的读方只有本仓库两个实现，统一写比双写简单。代价写在同一节 —— 老客户端
+	// 读到 2 必须**明确报错**（BOARD_SCHEMA_NEWER），而不是画半块板。
+	BoardSchemaLegacy = 1
+	// BoardSchema 本进程写出的 BoardDoc 版本（schema 2：节点视口规格 / 变体组 / 节点标签）。
+	//
+	// 加字段必须继续升它：静默接受未知形状会让前端画出半块画布，而错误发生在用户点了
+	// 保存之后（那时旧字节已经被覆盖）。
+	BoardSchema = 2
 	// boardMaxBytes Board 文档字节上限（4 MiB）。
 	//
 	// 为什么比 whiteboard 的 2 MiB 宽：Board 的每个节点除了文案还有 frame 与 artifact
@@ -56,6 +65,49 @@ const (
 	// 文档是**整份重写**的（save 一次 = 一次发布 + 哈希 + 快照），不设上限等于把快照
 	// 成本交给用户。4 MiB 足够放下上千个节点，超了说明有人把二进制塞进了文档。
 	boardMaxBytes = 4 << 20
+
+	// ——— 节点视口规格（BoardViewportSpec）的范围与缺省值，计划 §2.2 ———
+	//
+	// 超范围不是"坏数据"而是"不支持"：库这一层**不收敛**（不 clamp），直接拒 —— 悄悄
+	// 改成 4096 会让用户以为自己选的是 5K 宽，而截图永远是错的（前端按 VIEWPORT_UNSUPPORTED
+	// 给用户选预设）。
+	boardViewportMinW = 160
+	boardViewportMaxW = 4096
+	boardViewportMinH = 120
+	boardViewportMaxH = 8192
+
+	// boardDPRFullCapture / boardDPRViewportCapture dpr 缺省值（按 capture 分档）。
+	//
+	// 整页截图默认 1x：9 张 1440×4000 的 2x 解码就是数百 MB（§5.2 风险表）。首屏/live
+	// 截图默认 2x：面积小、要 Retina 清晰度。用一个全局默认值做不到这件事 —— "整页"
+	// 与"首屏"的成本差一个数量级。
+	boardDPRFullCapture     = 1
+	boardDPRViewportCapture = 2
+
+	// boardFitResponsive / boardFit / boardFill 取景方式（§2.2）。
+	boardFitResponsive = "responsive"
+	boardFitFit        = "fit"
+	boardFitFill       = "fill"
+	// boardCaptureFull / boardCaptureViewport 取景范围（§2.2）。
+	boardCaptureFull     = "full"
+	boardCaptureViewport = "viewport"
+
+	// ——— 变体组（BoardVariantGroup）的枚举与上限，计划 §2.3 / §2.6 ———
+	boardAxisStyle      = "style"
+	boardAxisBreakpoint = "breakpoint"
+	boardAxisMatrix     = "matrix"
+
+	boardLayoutRow    = "row"
+	boardLayoutColumn = "column"
+	boardLayoutMatrix = "matrix"
+	boardLayoutFree   = "free"
+
+	// boardMaxLabelRunes artifact.label 上限：变体名是给画布头部显示的一行字，不是正文。
+	boardMaxLabelRunes = 80
+	// boardMaxStyleRunes variant.style 上限（style 是自由字符串，不做枚举，但要有界）。
+	boardMaxStyleRunes = 40
+	// boardMaxGroupGap groups[].layout.gap 上限（CSS px）。
+	boardMaxGroupGap = 200
 )
 
 // ErrBoardInvalid Board 文档不合法（形状 / schema / id / frame / 引用 / 体积）。
@@ -64,6 +116,13 @@ const (
 // 而不是按白板那条链路（可能带兼容降级）处理；错误串也要能带上是**哪一条**不合法
 // （模型据此改 JSON）。
 var ErrBoardInvalid = errors.New("board doc invalid")
+
+// ErrBoardSchemaNewer 文档的 schema 比本进程支持的更新（例如客户端已经升到 3）。
+//
+// 刻意**不**包 ErrBoardInvalid：两者的修法不同 —— 这个只能升级客户端（bridge 回
+// BOARD_SCHEMA_NEWER），那个改 JSON 就能重试（BAD_REQUEST / BOARD_INVALID）。混成一个
+// 码会让用户/模型去修一件修不好的事，也会让"降级写回"悄悄发生（计划 §4.10 明确禁止）。
+var ErrBoardSchemaNewer = errors.New("board schema newer")
 
 // IsBoardEntry 入口是不是 Board 文档（只看 basename，大小写不敏感）。
 //
@@ -112,6 +171,32 @@ type BoardViewport struct {
 	K float64 `json:"k"`
 }
 
+// BoardViewportSpec artifact 节点"页面窗口"的取景规格（schema 2，计划 §2.2）。
+//
+// 与上面的 BoardViewport 是**两件事**：那个是画布的平移/缩放（x/y/k），这个是节点里那块
+// 页面以多宽、多清晰、怎么取景渲染。名字刻意不同（Spec 后缀）：两者混用是 review 中最
+// 容易漏的一处。
+//
+// 字段几乎都能缺省，缺省值由 BoardViewportFor 补齐：
+//   - 整个 viewport 缺省 = 旧行为（等于 frame 尺寸）—— schema 1 板升级后视觉零变化；
+//   - capture 缺省 full（画布上看整页效果），fit 缺省 responsive（看这个宽度的真排版）；
+//   - dpr 缺省按 capture 分档：full → 1（整页面积大），viewport → 2（首屏要清晰）。
+type BoardViewportSpec struct {
+	// W/H 设计视口宽高（CSS px）：W ∈ [160,4096]、H ∈ [120,8192]，必须是整数。
+	// capture=full 时 H 是**最小**高度（整页高度由页面自己的 scrollHeight 决定）。
+	W float64 `json:"w"`
+	H float64 `json:"h"`
+	// DPR 截图/栅格密度：1|2|3。0 = 未填（按 capture 取缺省，见上；JSON 里 0 与缺省
+	// 不可区分，这是 omitempty 的既定语义，不是"静默收敛"）。
+	DPR int `json:"dpr,omitempty"`
+	// Fit 取景方式：responsive（按 w 重排）| fit（整页等比缩进 frame）| fill（铺满并裁切）。
+	Fit string `json:"fit,omitempty"`
+	// Capture 取景范围：full（整页，**缺省**）| viewport（只截首屏，live/极端长页降级用）。
+	Capture string `json:"capture,omitempty"`
+	// ScrollY 视口截图的滚动位置（CSS px，≥ 0），缺省 0。
+	ScrollY float64 `json:"scrollY,omitempty"`
+}
+
 // BoardArtifactRef 对某个 Artifact 的引用（不复制内容字节）。
 //
 // Version 的两种语义（P0-4）：
@@ -123,11 +208,12 @@ type BoardViewport struct {
 //
 // 负版本仍然非法：它不是"比最新更早"，只是坏数据。
 //
-// 为什么不用"缺省字段/多一个字段"表达 follow：schema 不升（boardSchema 仍是 1），
-// bridge 的 DisallowUnknownFields 也不加新字段 —— 旧字节原样能读。**反过来不成立**：
-// 没放宽 version 校验的旧构建读到 0 会按 BOARD_INVALID 拒绝整份文档（fail closed，
-// 不会悄悄改成 v1 或丢节点）。0 只在用户显式选择"跟随最新"时才写进文档，所以这条
-// 单向兼容的代价是"老客户端打不开显式跟随最新的板"，而不是"旧板被改写"。
+// 为什么不用"缺省字段/多一个字段"表达 follow：schema 1 时代这条语义就定下来了
+// （boardSchema 升到 2 是为了视口/变体组，不是为了它），bridge 的 DisallowUnknownFields
+// 也没为它加字段 —— 旧字节原样能读。**反过来不成立**：没放宽 version 校验的旧构建读到 0
+// 会按 BOARD_INVALID 拒绝整份文档（fail closed，不会悄悄改成 v1 或丢节点）。0 只在用户
+// 显式选择"跟随最新"时才写进文档，所以这条单向兼容的代价是"老客户端打不开显式跟随最新
+// 的板"，而不是"旧板被改写"。
 type BoardArtifactRef struct {
 	ArtifactID string `json:"artifactId"`
 	Version    int    `json:"version"`
@@ -137,6 +223,13 @@ type BoardArtifactRef struct {
 	// 刻意不校验取值：它是前端的显示策略（同一版可以用快照或 LiveView 呈现），
 	// 库这一层拒绝它只会让"先放节点、后挑显示方式"的正常编辑序列在保存时失败。
 	Display string `json:"display,omitempty"`
+	// Viewport 页面窗口的取景规格（schema 2，计划 §2.2）。缺省 = 旧行为（等于 frame
+	// 尺寸，dpr=1、fit=responsive、capture=full）：schema 1 板升级后视觉零变化。
+	Viewport *BoardViewportSpec `json:"viewport,omitempty"`
+	// Label 变体/节点标签（schema 2，≤ 80 字符）：画布头部那行"暖色 · 卡片流"。
+	// 放在 artifact 引用上而不是节点上：变体的名字属于"这个产物在这个宽度/风格下的这一版"，
+	// 节点被复制时它跟着引用一起走。
+	Label string `json:"label,omitempty"`
 }
 
 // BoardNode 画布上的一个节点：artifact 引用，或一个原生元素（card/text/note/shape）。
@@ -166,6 +259,59 @@ type BoardNode struct {
 	Label  string `json:"label,omitempty"`
 	Tone   string `json:"tone,omitempty"`
 	Shape  string `json:"shape,omitempty"`
+
+	// Variant 组内坐标（schema 2，计划 §2.3）：{groupId, style?, breakpoint?}。
+	//
+	// 只有 artifact 节点能带，且必须与 groups 表**双向一致**：groupId 必须存在于
+	// groups，节点 id 必须在该组的 members 里，坐标必须与组的 axis 匹配（§2.6
+	// "坐标与轴不匹配即拒"）。缺省 = 未分组。
+	Variant *BoardVariantRef `json:"variant,omitempty"`
+}
+
+// BoardVariantRef 一个节点在变体组里的坐标（schema 2，计划 §2.3）。
+//
+// 为什么坐标不冗余存标题：标题只在组上存一份（BoardVariantGroup.Title），节点重复存
+// 会在改名时立刻分叉 —— 而分叉的两份都"看起来是对的"。
+type BoardVariantRef struct {
+	// GroupID 所属组的 id（必填，且必须同时出现在该组的 members 里）。
+	GroupID string `json:"groupId"`
+	// Style 风格坐标（axis=style|matrix）：自由字符串（warm/cool/editorial），
+	// 刻意不做枚举 —— 风格词是自然语言，枚举一定不够用。
+	Style string `json:"style,omitempty"`
+	// Breakpoint 断点坐标（axis=breakpoint|matrix）：CSS px，必须是 > 0 的整数。
+	// 0 = 未设（一维 style 组里不该出现，校验器按 axis 拒）。
+	Breakpoint int `json:"breakpoint,omitempty"`
+}
+
+// BoardGroupLayout 变体组的排布方式（schema 2，计划 §2.3）。
+//
+// Mode 缺省 row；Gap ∈ [0,200]。free = 用户手动摆放，不自动重排。
+type BoardGroupLayout struct {
+	Mode string  `json:"mode,omitempty"`
+	Gap  float64 `json:"gap,omitempty"`
+}
+
+// BoardVariantGroup 一个变体组（schema 2，计划 §2.6）：术语统一为 VariantGroup，
+// wire 字段是 groups。
+//
+// 为什么是"分组"而不是"新产物类型"：每个变体有独立版本史与保留策略，分组只在板里，
+// 不污染产物系统；淘汰 = 删节点，产物可留档（§2.6 表 C）。
+//
+// **二维矩阵是"一个组"，不是"三个组"**：axis=matrix 的组里每个成员同时带 style 与
+// breakpoint，列 = breakpoint 升序、行 = style 首现序。
+type BoardVariantGroup struct {
+	ID string `json:"id"`
+	// Title 组标题（"首页 · 风格"）。可缺省：刚建组时用户还没想好叫什么。
+	Title string `json:"title,omitempty"`
+	// Axis 决定一维/二维布局：style（缺省）| breakpoint | matrix。
+	Axis string `json:"axis,omitempty"`
+	// Layout 排布方式（缺省 {row,24}）。matrix 只允许与 axis=matrix 同时出现。
+	Layout *BoardGroupLayout `json:"layout,omitempty"`
+	// Base "从哪一版生成"（重新生成同款 / 对比基准）。组解散后随组删除，不承担撤销职责。
+	Base *BoardArtifactRef `json:"base,omitempty"`
+	// Members 成员节点 id（去重；每个都必须存在、必须带匹配 axis 的 variant，
+	// 且一个节点最多出现在一个组里）。刚建组、还没落成员时允许为空。
+	Members []string `json:"members"`
 }
 
 // BoardEdge 两个节点之间的连线。
@@ -181,11 +327,15 @@ type BoardEdge struct {
 	Dashed bool   `json:"dashed,omitempty"`
 }
 
-// BoardDoc 一份 board.json（schema 1）。
+// BoardDoc 一份 board.json（读 schema 1 与 2，写 schema 2）。
 //
 // 必填只有 Schema 与 Nodes：title 可缺省（空白板先画再说），edges 可缺省（没有连线），
-// viewport 可缺省（首次打开由前端 fit）。必填项越少，"先建板、后填内容"的正常编辑
-// 序列越不会在保存时失败。
+// viewport 可缺省（首次打开由前端 fit），groups 可缺省（没有变体组）。必填项越少，
+// "先建板、后填内容"的正常编辑序列越不会在保存时失败。
+//
+// schema 1 与 2 的差别**只是新增可选字段**：schema 1 的形状是 schema 2 的子集，所以
+// 解码一份 schema 1 文档进这个结构 = 内存里的升级（groups 为空、节点视口缺省），
+// 视觉语义零变化（见 BoardDocToSchema2 / BoardViewportFor）。
 type BoardDoc struct {
 	Schema int    `json:"schema"`
 	Title  string `json:"title,omitempty"`
@@ -194,74 +344,334 @@ type BoardDoc struct {
 	Subtitle string         `json:"subtitle,omitempty"`
 	Viewport *BoardViewport `json:"viewport,omitempty"`
 	Nodes    []BoardNode    `json:"nodes"`
-	Edges    []BoardEdge    `json:"edges,omitempty"`
+	// Groups 变体组（schema 2）。nil 与空数组都合法，写盘时空数组按 omitempty 省掉 ——
+	// 空 groups 没有语义，少一个字段就少一处兼容坑（计划 §2.10）。
+	Groups []BoardVariantGroup `json:"groups,omitempty"`
+	Edges  []BoardEdge         `json:"edges,omitempty"`
 }
 
-// ValidateBoardDoc 校验一份 board.json 的原始字节（计划 §3.2）。
+// ValidateBoardDoc 校验一份 board.json 的原始字节（计划 §3.2 / §2.3）。
 //
 // 入参是**磁盘上/即将写盘的原始字节**（不是解析后的结构）：这样"校验的字节"与
 // "发布的字节"是同一份，中间没有一次序列化往返可以悄悄改掉用户的数字字面量。
 //
 // 规则（每条都有测试）：
 //   - 顶层必须是 JSON 对象，且**只有一个值**（尾随数据 = 坏文件）；
-//   - `schema` 必须存在且为 1（缺省不认：没有 schema 的 JSON 不是这个格式，猜一个
-//     版本等于把前端将来加的字段当成脏数据）；
+//   - `schema` 必须存在且是 1 或 2（缺省不认：没有 schema 的 JSON 不是这个格式，猜一个
+//     版本等于把前端将来加的字段当成脏数据）；比 2 新 → ErrBoardSchemaNewer（修法是升级
+//     客户端，不是改 JSON）；
 //   - `nodes` 必须是数组（空数组合法，即空白板）；
 //   - 每个 node：`id` 非空且全表唯一、`kind` ∈ artifact/card/text/note/shape、
 //     `frame` 四个数都有限且 w/h > 0；
-//   - artifact 节点必须有 `artifact.{artifactId, version>0, entry}`（悬空引用 =
-//     画布上一块永远打不开的方块）；
+//   - artifact 节点必须有 `artifact.{artifactId, version>=0, entry}`（悬空引用 =
+//     画布上一块永远打不开的方块）；`artifact.viewport` 给了就必须在 §2.2 的范围内，
+//     `artifact.label` ≤ 80 字符；
 //   - `edges` 可选，给了就每条 `id` 非空且全表唯一、`from`/`to` 引用**已存在的 node id**
 //     （悬空连线 = 拖动时找不到端点，前端只能画一条指向 (0,0) 的线）；
+//   - `groups` 可选，给了就必须与节点侧的 `variant` 双向一致（§2.3 一致性规则 1-8）；
 //   - 总字节 ≤ 4 MiB。
+//
+// **只读旧形状的字段**：schema 1 文档里出现任何 schema 2 字段（groups / artifact.viewport /
+// artifact.label / variant）一律按未知字段拒 —— 用 schema 1 的 v1 形状解码，
+// DisallowUnknownFields 就会替我们拦住"老客户端写新字段"这种最难查的坏文档。
 //
 // 刻意**不**校验坐标的具体范围、tone 枚举、shape 枚举、display 取值：它们只是渲染
 // 参数，前端有缺省值，库这一层拒绝它们只会让"先加节点、后调样式"的正常编辑序列在
 // 保存时失败。
 //
-// 未知字段一律拒绝（DisallowUnknownFields，Phase 1 fail closed）：此刻 schema 还没
-// 稳定，静默丢掉不认识的字段会让"用户以为保存了、其实少了一半"；等 schema 冻结后
-// 若要向前兼容，再放宽成忽略未知字段——**放宽必须与升 boardSchema 一起做**。
+// 未知字段一律拒绝（DisallowUnknownFields，fail closed）：静默丢掉不认识的字段会让
+// "用户以为保存了、其实少了一半"，而那种文档只有在别人打开时才会露馅。
 func ValidateBoardDoc(raw []byte) error {
+	_, err := DecodeBoardDoc(raw)
+	return err
+}
+
+// BoardDocSchema 这份字节的 schema 版本（1 或 2），只解顶层 schema。
+//
+// 给 bridge 的 board_get 用：回执要带 schemaUpgraded（读到的旧板要不要在前端内存里
+// 升级），而"是不是旧板"只有这里知道。失败语义与 ValidateBoardDoc 一致
+// （ErrBoardInvalid / ErrBoardSchemaNewer）。
+func BoardDocSchema(raw []byte) (int, error) {
+	trimmed, err := boardDocBody(raw)
+	if err != nil {
+		return 0, err
+	}
+	return boardDocSchemaOf(trimmed)
+}
+
+// DecodeBoardDoc 严格解码一份 board.json，返回**schema 2 形状**的文档。
+//
+// schema 1 在内存里升级：Groups 为空、节点的 Viewport/Label/Variant 缺省。这是一次
+// **无损**升级 —— schema 1 的形状是 schema 2 的子集（计划 §4.10"内容零变化"）。
+//
+// 与 ValidateBoardDoc 同源（同一个 decodeBoardDoc），所以"能解出来"与"校验通过"
+// 永远等价：board_ops 用它一次拿文档，不必"先校验一遍、再 json.Unmarshal 一遍"。
+func DecodeBoardDoc(raw []byte) (BoardDoc, error) {
+	doc, _, err := decodeBoardDoc(raw)
+	return doc, err
+}
+
+// BoardDocToSchema2 校验后返回**写盘用**的字节：一份 schema 2 文档。
+//
+//   - 入参已经是 schema 2：**原样返回**（不重编码）。保存一份没变的文档不该产生假 diff，
+//     get 的原样字节承诺与这里是一对：读进来什么样、写回去还是什么样。
+//   - 入参是 schema 1：按 schema 2 形状重编码（只有 schema 值变 2，字段内容不变）。
+//     重编码是必须的：直接把 schema 1 字节写进新版本，"读 1 写 2"的承诺就失效了，
+//     而 schema 1 的形状是 schema 2 的子集，升级不丢信息（计划 §2.10 统一写 2）。
+//
+// bridge 的 board_save 走它（prepareSave）：**编辑写入**是"统一写 2"的唯一落点。
+// 导入/复制（board_create / board_duplicate）刻意保持调用方字节原样 —— 那是"把这份文件
+// 放进来"，重编码会让用户拿到的文档与请求里那份不一致，出问题时无从对账。
+func BoardDocToSchema2(raw []byte) ([]byte, error) {
+	doc, schema, err := decodeBoardDoc(raw)
+	if err != nil {
+		return nil, err
+	}
+	if schema == BoardSchema {
+		return raw, nil
+	}
+	out, merr := json.Marshal(doc)
+	if merr != nil {
+		return nil, fmt.Errorf("%w: 升级 schema 2 失败（序列化）: %v", ErrBoardInvalid, merr)
+	}
+	// 出口再校验一次：升级是"重编码"，任何一步写错都必须在写盘之前炸，而不是发布一份
+	// 打不开的文档。
+	if verr := ValidateBoardDoc(out); verr != nil {
+		return nil, fmt.Errorf("%w: 升级后的 schema 2 文档不合法: %v", ErrBoardInvalid, verr)
+	}
+	return out, nil
+}
+
+// decodeBoardDoc 校验 + 解码的**唯一实现**（ValidateBoardDoc / DecodeBoardDoc /
+// BoardDocToSchema2 三条入口共用）。
+//
+// 返回的文档已经归一成 schema 2 形状，第二个返回值是**源字节**的版本（决定要不要重编码）。
+func decodeBoardDoc(raw []byte) (BoardDoc, int, error) {
+	trimmed, err := boardDocBody(raw)
+	if err != nil {
+		return BoardDoc{}, 0, err
+	}
+	schema, err := boardDocSchemaOf(trimmed)
+	if err != nil {
+		return BoardDoc{}, 0, err
+	}
+	doc, err := decodeBoardDocShape(trimmed, schema)
+	if err != nil {
+		return BoardDoc{}, 0, err
+	}
+	if err := validateBoardDocShape(doc); err != nil {
+		return BoardDoc{}, 0, err
+	}
+	return doc, schema, nil
+}
+
+// boardDocBody 体积/空白/对象判定（把"不是对象"与"不是 JSON"分成两句人话）。
+func boardDocBody(raw []byte) ([]byte, error) {
 	if len(raw) == 0 {
-		return fmt.Errorf("%w: board 为空", ErrBoardInvalid)
+		return nil, fmt.Errorf("%w: board 为空", ErrBoardInvalid)
 	}
 	if len(raw) > boardMaxBytes {
-		return fmt.Errorf("%w: board %d 字节，超过上限 %d", ErrBoardInvalid, len(raw), boardMaxBytes)
+		return nil, fmt.Errorf("%w: board %d 字节，超过上限 %d", ErrBoardInvalid, len(raw), boardMaxBytes)
 	}
 	// 先看首个非空白字节：只有这样才能把"不是对象"与"不是 JSON"分成两句人话
 	// （否则 encoding/json 的类型错误会原样抛给用户），同时不必为了判别多解一遍。
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		// 纯空白也是空文档：不能走到下面的 trimmed[0]（越界），也不该被当成"合法空板"。
-		return fmt.Errorf("%w: board 为空（只有空白字符）", ErrBoardInvalid)
+		return nil, fmt.Errorf("%w: board 为空（只有空白字符）", ErrBoardInvalid)
 	}
 	if trimmed[0] != '{' {
 		var probe any
 		if err := json.Unmarshal(trimmed, &probe); err != nil {
-			return fmt.Errorf("%w: board 不是合法 JSON: %v", ErrBoardInvalid, err)
+			return nil, fmt.Errorf("%w: board 不是合法 JSON: %v", ErrBoardInvalid, err)
 		}
-		return fmt.Errorf("%w: board 必须是 JSON 对象（收到 %s）", ErrBoardInvalid, jsonKindName(probe))
+		return nil, fmt.Errorf("%w: board 必须是 JSON 对象（收到 %s）", ErrBoardInvalid, jsonKindName(probe))
 	}
+	return trimmed, nil
+}
 
-	var doc BoardDoc
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&doc); err != nil {
-		return fmt.Errorf("%w: board 结构不合法: %v", ErrBoardInvalid, err)
+// boardDocSchemaOf 只看顶层 schema（决定按哪一版形状严格解码）。
+//
+// 用 *int 而不是 json.Number：Number 会把字符串 "1" 也收下（它只校验"像不像数字"），
+// 于是 schema:"1" 会被当成 1 悄悄放行。字符串 schema 必须是坏文档。
+//
+// 用 Decoder 而不是 json.Unmarshal：后者会把"第二个 JSON 值/尾随垃圾"报成
+// "invalid character … after top-level value"，而调用方需要的是"尾随数据"这句人话
+// （旧版本的行为，测试按它断言）。顺带在这里就把尾随数据拦住 —— 只解头部不等于可以
+// 忽略"这份文件里不止一个 JSON 值"。
+func boardDocSchemaOf(trimmed []byte) (int, error) {
+	var head struct {
+		Schema *int `json:"schema"`
 	}
-	// Decoder 只解第一个值：`{"schema":1,...}{"schema":1,...}` 会"成功"解出前一半，
-	// 把后一半当空气 —— 那种文件按第一个值发布，用户下次读到的是另一份内容。
-	// 所以必须再 Decode 一次，且只能得到 io.EOF。
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(&head); err != nil {
+		return 0, fmt.Errorf("%w: board 结构不合法: %v", ErrBoardInvalid, err)
+	}
+	if err := boardDocTail(dec); err != nil {
+		return 0, err
+	}
+	if head.Schema == nil {
+		return 0, fmt.Errorf("%w: board.schema = 0，want %d 或 %d（缺省也拒绝：没有 schema 的 JSON 不是这个格式）",
+			ErrBoardInvalid, BoardSchemaLegacy, BoardSchema)
+	}
+	switch schema := *head.Schema; schema {
+	case BoardSchemaLegacy, BoardSchema:
+		return schema, nil
+	case 0:
+		return 0, fmt.Errorf("%w: board.schema = 0，want %d 或 %d（缺省也拒绝：没有 schema 的 JSON 不是这个格式）",
+			ErrBoardInvalid, BoardSchemaLegacy, BoardSchema)
+	default:
+		if schema > BoardSchema {
+			// 比本进程新：**不猜、不降级**（计划 §4.10）。前端据此提示"这块板由更新版本
+			// 创建，请更新"，而不是画半块板或把它写成 schema 2。
+			return 0, fmt.Errorf("%w: board.schema = %d 比本进程支持的 %d 新（这块板由更新版本创建：升级客户端，本进程不会降级读写）",
+				ErrBoardSchemaNewer, schema, BoardSchema)
+		}
+		return 0, fmt.Errorf("%w: board.schema = %d，want %d 或 %d", ErrBoardInvalid, schema, BoardSchemaLegacy, BoardSchema)
+	}
+}
+
+// boardDocTail 第一个 JSON 值之后必须是 EOF。
+//
+// Decoder 只解第一个值：`{"schema":1,...}{"schema":1,...}` 会"成功"解出前一半，把后
+// 一半当空气 —— 那种文件按第一个值发布，用户下次读到的是另一份内容。所以必须再 Decode
+// 一次，且只能得到 io.EOF（第二个值是合法 JSON 时 Decode 返回 nil，不是 EOF —— 同样
+// 算尾随数据）。
+func boardDocTail(dec *json.Decoder) error {
 	var extra json.RawMessage
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return fmt.Errorf("%w: board 有尾随数据（一个文件只能有一个 JSON 值）", ErrBoardInvalid)
 	}
+	return nil
+}
 
-	if doc.Schema != boardSchema {
-		return fmt.Errorf("%w: board.schema = %d，want %d（缺省也拒绝：没有 schema 的 JSON 不是这个格式）",
-			ErrBoardInvalid, doc.Schema, boardSchema)
+// decodeBoardDocShape 按 schema 选形状严格解码，并把 schema 1 归一成 schema 2 结构。
+func decodeBoardDocShape(trimmed []byte, schema int) (BoardDoc, error) {
+	if schema == BoardSchemaLegacy {
+		var v1 boardDocV1
+		if err := decodeBoardStrict(trimmed, &v1); err != nil {
+			return BoardDoc{}, schema1FieldError(err)
+		}
+		return v1.toDoc(), nil
 	}
+	var doc BoardDoc
+	if err := decodeBoardStrict(trimmed, &doc); err != nil {
+		return BoardDoc{}, err
+	}
+	return doc, nil
+}
+
+// decodeBoardStrict 严格解码（未知字段即错）+ 尾随数据判定。
+func decodeBoardStrict(trimmed []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("%w: board 结构不合法: %v", ErrBoardInvalid, err)
+	}
+	return boardDocTail(dec)
+}
+
+// schema1FieldError 给 schema 1 文档里的未知字段补一句"为什么"。
+//
+// 只对 unknown field 加提示：那种情况 99% 是"新客户端把 schema 2 字段写进了 schema 1
+// 文档"，而 encoding/json 只会说 unknown field "viewport" —— 不补这一句，用户会以为
+// 是自己少写了个逗号。
+func schema1FieldError(err error) error {
+	if !strings.Contains(err.Error(), "unknown field") {
+		return err
+	}
+	return fmt.Errorf("%w（schema 1 文档不能带 schema 2 字段：groups / artifact.viewport / artifact.label / variant；要么删掉它们，要么把 schema 写成 %d）",
+		err, BoardSchema)
+}
+
+// boardDocV1 schema 1 的线上形状：除 schema 2 新增字段外与 BoardDoc 逐字段一致。
+//
+// 为什么不复用 BoardDoc + 事后检查"有没有用到新字段"：DisallowUnknownFields 是对
+// **结构体字段表**判的，新字段在 BoardDoc 里存在就查不出来 —— `"viewport": null` 这种
+// "写了但等于没写"的文档会静默通过，而它正是"老客户端写坏新文档"的形态。单独一份 v1
+// 形状让 schema 1 文档里的任何 schema 2 字段都变成 unknown field。
+//
+// 漂移方向是安全的：将来往 BoardNode 加字段时，忘了往这里加 = 该字段自动变成
+// "schema 2 专属"，而不是被 schema 1 文档悄悄使用。
+type boardDocV1 struct {
+	Schema   int            `json:"schema"`
+	Title    string         `json:"title,omitempty"`
+	Subtitle string         `json:"subtitle,omitempty"`
+	Viewport *BoardViewport `json:"viewport,omitempty"`
+	Nodes    []boardNodeV1  `json:"nodes"`
+	Edges    []BoardEdge    `json:"edges,omitempty"`
+}
+
+type boardNodeV1 struct {
+	ID    string     `json:"id"`
+	Kind  string     `json:"kind"`
+	Frame BoardFrame `json:"frame"`
+
+	Artifact *boardArtifactRefV1 `json:"artifact,omitempty"`
+
+	Title  string `json:"title,omitempty"`
+	Body   string `json:"body,omitempty"`
+	Text   string `json:"text,omitempty"`
+	Author string `json:"author,omitempty"`
+	Label  string `json:"label,omitempty"`
+	Tone   string `json:"tone,omitempty"`
+	Shape  string `json:"shape,omitempty"`
+}
+
+type boardArtifactRefV1 struct {
+	ArtifactID string `json:"artifactId"`
+	Version    int    `json:"version"`
+	Entry      string `json:"entry"`
+	Display    string `json:"display,omitempty"`
+}
+
+// toDoc schema 1 → schema 2 形状（内存升级：Groups 为空、节点视口/标签/坐标缺省）。
+func (d boardDocV1) toDoc() BoardDoc {
+	out := BoardDoc{
+		Schema:   BoardSchema,
+		Title:    d.Title,
+		Subtitle: d.Subtitle,
+		Viewport: d.Viewport,
+		Edges:    d.Edges,
+	}
+	if d.Nodes != nil {
+		out.Nodes = make([]BoardNode, len(d.Nodes))
+		for i, n := range d.Nodes {
+			out.Nodes[i] = n.toNode()
+		}
+	}
+	return out
+}
+
+func (n boardNodeV1) toNode() BoardNode {
+	out := BoardNode{
+		ID:     n.ID,
+		Kind:   n.Kind,
+		Frame:  n.Frame,
+		Title:  n.Title,
+		Body:   n.Body,
+		Text:   n.Text,
+		Author: n.Author,
+		Label:  n.Label,
+		Tone:   n.Tone,
+		Shape:  n.Shape,
+	}
+	if n.Artifact != nil {
+		out.Artifact = &BoardArtifactRef{
+			ArtifactID: n.Artifact.ArtifactID,
+			Version:    n.Artifact.Version,
+			Entry:      n.Artifact.Entry,
+			Display:    n.Artifact.Display,
+		}
+	}
+	return out
+}
+
+// validateBoardDocShape 语义校验（与形状无关的那一半：schema 1/2 共用）。
+//
+// 分开放的理由：解码是"形状"，这里是"文档自洽"。schema 1 升级出来的文档要过同一套
+// 自洽检查 —— 否则旧板里能夹带"悬空成员"之类只在 2 里才有意义的坏数据。
+func validateBoardDocShape(doc BoardDoc) error {
 	// nil 而不是空 slice：`"nodes": null` 与缺字段都落到这里。两者都不是数组，而前端
 	// 拿到 null 会崩在 `nodes.map`（与 whiteboard 的 elements 同一个坑）。
 	if doc.Nodes == nil {
@@ -284,22 +694,19 @@ func ValidateBoardDoc(raw []byte) error {
 			return fmt.Errorf("%w: board.nodes[%d].frame 非法（x/y/w/h 必须有限，w/h 必须 > 0）",
 				ErrBoardInvalid, i)
 		}
+		// 变体坐标只属于 artifact 节点（TS 侧 ArtifactNode.variant）：元素节点带它 =
+		// 一份说不清"这个坐标标的是哪个产物"的文档。
+		if n.Variant != nil && n.Kind != "artifact" {
+			return fmt.Errorf("%w: board.nodes[%d].variant 只能出现在 artifact 节点上（kind = %q）",
+				ErrBoardInvalid, i, n.Kind)
+		}
 		switch n.Kind {
 		case "artifact":
 			if n.Artifact == nil {
 				return fmt.Errorf("%w: board.nodes[%d] 是 artifact 节点但缺少 artifact 引用", ErrBoardInvalid, i)
 			}
-			if strings.TrimSpace(n.Artifact.ArtifactID) == "" {
-				return fmt.Errorf("%w: board.nodes[%d].artifact.artifactId 为空", ErrBoardInvalid, i)
-			}
-			if n.Artifact.Version < 0 {
-				// 0 是合法的 follow latest（见 BoardArtifactRef 的注释）：负版本不是"更早的版本"，
-				// 只可能是算错了/手写坏了。真值校验在 bridge 的读取侧（版本不存在 → VERSION_GONE）。
-				return fmt.Errorf("%w: board.nodes[%d].artifact.version = %d，不能为负（0 = 跟随最新，>0 = 固定版本）",
-					ErrBoardInvalid, i, n.Artifact.Version)
-			}
-			if strings.TrimSpace(n.Artifact.Entry) == "" {
-				return fmt.Errorf("%w: board.nodes[%d].artifact.entry 为空", ErrBoardInvalid, i)
+			if verr := checkBoardArtifactRef(fmt.Sprintf("board.nodes[%d].artifact", i), n.Artifact); verr != nil {
+				return verr
 			}
 		case "card", "text", "note", "shape":
 			// 文案 / 色调 / 形状都可缺省：元素刚加上、还没填内容也是合法文档。
@@ -332,7 +739,271 @@ func ValidateBoardDoc(raw []byte) error {
 			}
 		}
 	}
+
+	// groups 放在最后：它要同时看节点侧（variant）与组侧（members），两边都解析完才判得动。
+	return validateBoardGroups(doc.Nodes, doc.Groups, ids)
+}
+
+// checkBoardArtifactRef 引用本身的合法性（artifact 节点与 groups[].base 共用一份实现）。
+//
+// 共用是刻意的：base 与 artifact 是**同一种引用**（同结构体），两处规则各写一遍，
+// 早晚会出现"节点拒了、组基准放行"的分叉，而那种文档只有打开对比模式才会出事。
+func checkBoardArtifactRef(where string, ref *BoardArtifactRef) error {
+	if strings.TrimSpace(ref.ArtifactID) == "" {
+		return fmt.Errorf("%w: %s.artifactId 为空", ErrBoardInvalid, where)
+	}
+	if ref.Version < 0 {
+		// 0 是合法的 follow latest（见 BoardArtifactRef 的注释）：负版本不是"更早的版本"，
+		// 只可能是算错了/手写坏了。真值校验在 bridge 的读取侧（版本不存在 → VERSION_GONE）。
+		return fmt.Errorf("%w: %s.version = %d，不能为负（0 = 跟随最新，>0 = 固定版本）",
+			ErrBoardInvalid, where, ref.Version)
+	}
+	if strings.TrimSpace(ref.Entry) == "" {
+		return fmt.Errorf("%w: %s.entry 为空", ErrBoardInvalid, where)
+	}
+	if verr := checkBoardViewportSpec(where+".viewport", ref.Viewport); verr != nil {
+		return verr
+	}
+	if n := len([]rune(strings.TrimSpace(ref.Label))); n > boardMaxLabelRunes {
+		return fmt.Errorf("%w: %s.label %d 个字符，超过上限 %d", ErrBoardInvalid, where, n, boardMaxLabelRunes)
+	}
 	return nil
+}
+
+// checkBoardViewportSpec 节点视口规格的范围与枚举（计划 §2.2）。nil = 缺省，合法。
+//
+// **不 clamp**：越界值一律拒，错误串带上字段名与区间（BOARD_INVALID；前端翻成
+// VIEWPORT_UNSUPPORTED 提示换预设）。悄悄把 5000 改成 4096 会让"用户选 5K、截图 4K"
+// 永远对不上账，而那种 bug 只在对比截图时才会被发现。
+func checkBoardViewportSpec(where string, v *BoardViewportSpec) error {
+	if v == nil {
+		return nil
+	}
+	checkDim := func(name string, val float64, min, max int) error {
+		if !finite(val) || math.Trunc(val) != val || val < float64(min) || val > float64(max) {
+			return fmt.Errorf("%w: %s.%s = %v，必须是 %d..%d 的整数（超范围不支持，不会被收敛到边界）",
+				ErrBoardInvalid, where, name, val, min, max)
+		}
+		return nil
+	}
+	if err := checkDim("w", v.W, boardViewportMinW, boardViewportMaxW); err != nil {
+		return err
+	}
+	if err := checkDim("h", v.H, boardViewportMinH, boardViewportMaxH); err != nil {
+		return err
+	}
+	if v.DPR != 0 && (v.DPR < 1 || v.DPR > 3) {
+		return fmt.Errorf("%w: %s.dpr = %d，只支持 1|2|3（缺省：capture=full 用 %d，capture=viewport 用 %d）",
+			ErrBoardInvalid, where, v.DPR, boardDPRFullCapture, boardDPRViewportCapture)
+	}
+	switch v.Fit {
+	case "", boardFitResponsive, boardFitFit, boardFitFill:
+	default:
+		return fmt.Errorf("%w: %s.fit = %q 不认识（只支持 %s|%s|%s）",
+			ErrBoardInvalid, where, v.Fit, boardFitResponsive, boardFitFit, boardFitFill)
+	}
+	switch v.Capture {
+	case "", boardCaptureFull, boardCaptureViewport:
+	default:
+		return fmt.Errorf("%w: %s.capture = %q 不认识（只支持 %s|%s，缺省 %s）",
+			ErrBoardInvalid, where, v.Capture, boardCaptureFull, boardCaptureViewport, boardCaptureFull)
+	}
+	if !finite(v.ScrollY) || v.ScrollY < 0 {
+		return fmt.Errorf("%w: %s.scrollY = %v，必须是 ≥ 0 的有限数（CSS px）", ErrBoardInvalid, where, v.ScrollY)
+	}
+	return nil
+}
+
+// validateBoardGroups 变体组与节点 variant 的**双向一致性**（计划 §2.3 规则 1-8）。
+//
+// 每条规则都在拦一种"UI 上看起来只是没对齐、实际是坏文档"的形态：
+//  1. members 里的 id 必须存在（缺成员 = 组里少一个，对比墙会少一列，没人能解释）；
+//  2. 一个节点最多属于一个组（要二维矩阵用 axis=matrix 在**一个组内**表达）；
+//  3. variant.groupId 指向不存在的组 = 幽灵分组（删组时漏改节点）；
+//  4. 有 variant 却不在任何 members 里 = 幽灵变体（加节点时漏登记）；
+//  5. 坐标必须与 axis 匹配（style 组不该有 breakpoint，matrix 组两个都要有）——
+//     这类错在 UI 上表现为"节点对不齐"，越早拒越好；
+//  6. layout.mode=matrix 只允许与 axis=matrix 同时出现。
+func validateBoardGroups(nodes []BoardNode, groups []BoardVariantGroup, ids map[string]bool) error {
+	// 组索引：groupID → 组序号；memberOf：nodeID → 组序号（用于规则 2/4）。
+	byID := make(map[string]int, len(groups))
+	memberOf := make(map[string]int, len(nodes))
+	axes := make([]string, len(groups))
+
+	for gi := range groups {
+		g := &groups[gi]
+		id := strings.TrimSpace(g.ID)
+		if id == "" {
+			return fmt.Errorf("%w: board.groups[%d].id 为空", ErrBoardInvalid, gi)
+		}
+		if _, dup := byID[id]; dup {
+			return fmt.Errorf("%w: board.groups[%d].id %q 与前面的组重复（id 是节点 variant 的唯一指向）",
+				ErrBoardInvalid, gi, id)
+		}
+		byID[id] = gi
+
+		axis := strings.TrimSpace(g.Axis)
+		if axis == "" {
+			axis = boardAxisStyle // 缺省 style：一维风格组是 90% 的用法
+		}
+		switch axis {
+		case boardAxisStyle, boardAxisBreakpoint, boardAxisMatrix:
+		default:
+			return fmt.Errorf("%w: board.groups[%d].axis = %q 不认识（只支持 %s|%s|%s，缺省 %s）",
+				ErrBoardInvalid, gi, g.Axis, boardAxisStyle, boardAxisBreakpoint, boardAxisMatrix, boardAxisStyle)
+		}
+		axes[gi] = axis
+
+		mode := boardLayoutRow
+		gap := 0.0
+		if g.Layout != nil {
+			mode = strings.TrimSpace(g.Layout.Mode)
+			if mode == "" {
+				mode = boardLayoutRow
+			}
+			gap = g.Layout.Gap
+		}
+		switch mode {
+		case boardLayoutRow, boardLayoutColumn, boardLayoutMatrix, boardLayoutFree:
+		default:
+			return fmt.Errorf("%w: board.groups[%d].layout.mode = %q 不认识（只支持 %s|%s|%s|%s，缺省 %s）",
+				ErrBoardInvalid, gi, g.Layout.Mode, boardLayoutRow, boardLayoutColumn, boardLayoutMatrix, boardLayoutFree, boardLayoutRow)
+		}
+		if !finite(gap) || gap < 0 || gap > boardMaxGroupGap {
+			return fmt.Errorf("%w: board.groups[%d].layout.gap = %v，必须是 0..%d 的数",
+				ErrBoardInvalid, gi, gap, boardMaxGroupGap)
+		}
+		// 规则 6：matrix 只与 matrix 同时出现（两个方向都拒 —— 一个"axis=matrix 却按
+		// row 排"的组，前端要么忽略 layout、要么排成一维，两种都是静默丢失语义）。
+		if mode == boardLayoutMatrix && axis != boardAxisMatrix {
+			return fmt.Errorf("%w: board.groups[%d].layout.mode = matrix 只允许与 axis = matrix 同时出现（axis = %q）",
+				ErrBoardInvalid, gi, axis)
+		}
+		if axis == boardAxisMatrix && mode != boardLayoutMatrix {
+			return fmt.Errorf("%w: board.groups[%d].axis = matrix 的组 layout.mode 必须是 matrix（收到 %q）",
+				ErrBoardInvalid, gi, mode)
+		}
+
+		if g.Base != nil {
+			if verr := checkBoardArtifactRef(fmt.Sprintf("board.groups[%d].base", gi), g.Base); verr != nil {
+				return verr
+			}
+		}
+
+		for mi, mid := range g.Members {
+			if !ids[mid] {
+				return fmt.Errorf("%w: board.groups[%d].members[%d] = %q 不是已存在的节点 id（悬空成员）",
+					ErrBoardInvalid, gi, mi, mid)
+			}
+			if prev, dup := memberOf[mid]; dup {
+				if prev == gi {
+					return fmt.Errorf("%w: board.groups[%d].members 里 %q 重复（去重后每个成员只登记一次）",
+						ErrBoardInvalid, gi, mid)
+				}
+				return fmt.Errorf("%w: 节点 %q 同时属于 board.groups[%d] 与 board.groups[%d]（一个节点最多属于一个变体组；二维矩阵用 axis=matrix 在一个组内表达）",
+					ErrBoardInvalid, mid, prev, gi)
+			}
+			memberOf[mid] = gi
+		}
+	}
+
+	// 节点侧：规则 3/4/5。
+	for ni := range nodes {
+		n := &nodes[ni]
+		if n.Variant == nil {
+			continue
+		}
+		gid := strings.TrimSpace(n.Variant.GroupID)
+		if gid == "" {
+			return fmt.Errorf("%w: board.nodes[%d].variant.groupId 为空（不属于任何组就别写 variant）", ErrBoardInvalid, ni)
+		}
+		gi, known := byID[gid]
+		if !known {
+			return fmt.Errorf("%w: board.nodes[%d].variant.groupId = %q 对应的组不存在（幽灵分组）",
+				ErrBoardInvalid, ni, gid)
+		}
+		if m, listed := memberOf[n.ID]; !listed || m != gi {
+			return fmt.Errorf("%w: board.nodes[%d].variant 声称属于 %q，但节点 id %q 不在该组的 members 里（幽灵变体）",
+				ErrBoardInvalid, ni, gid, n.ID)
+		}
+		style := strings.TrimSpace(n.Variant.Style)
+		if cnt := len([]rune(style)); cnt > boardMaxStyleRunes {
+			return fmt.Errorf("%w: board.nodes[%d].variant.style %d 个字符，超过上限 %d",
+				ErrBoardInvalid, ni, cnt, boardMaxStyleRunes)
+		}
+		bp := n.Variant.Breakpoint
+		if bp < 0 {
+			return fmt.Errorf("%w: board.nodes[%d].variant.breakpoint = %d，不能为负（0 = 未设）",
+				ErrBoardInvalid, ni, bp)
+		}
+		switch axes[gi] {
+		case boardAxisStyle:
+			if style == "" {
+				return fmt.Errorf("%w: board.nodes[%d].variant.style 为空，但组 %q 的 axis = style（坐标与轴不匹配）",
+					ErrBoardInvalid, ni, gid)
+			}
+			if bp != 0 {
+				return fmt.Errorf("%w: board.nodes[%d].variant.breakpoint = %d，但组 %q 的 axis = style（坐标与轴不匹配）",
+					ErrBoardInvalid, ni, bp, gid)
+			}
+		case boardAxisBreakpoint:
+			if bp <= 0 {
+				return fmt.Errorf("%w: board.nodes[%d].variant.breakpoint = %d，但组 %q 的 axis = breakpoint（必须是 > 0 的整数）",
+					ErrBoardInvalid, ni, bp, gid)
+			}
+			if style != "" {
+				return fmt.Errorf("%w: board.nodes[%d].variant.style = %q，但组 %q 的 axis = breakpoint（坐标与轴不匹配）",
+					ErrBoardInvalid, ni, style, gid)
+			}
+		case boardAxisMatrix:
+			if style == "" || bp <= 0 {
+				return fmt.Errorf("%w: board.nodes[%d].variant 缺少坐标，但组 %q 的 axis = matrix（style 与 > 0 的 breakpoint 都要有）",
+					ErrBoardInvalid, ni, gid)
+			}
+		}
+	}
+	return nil
+}
+
+// BoardViewportFor 节点**生效**的视口规格：缺省字段按计划 §2.2 补齐。
+//
+// 缺省规则（Go 与 TS 两侧必须一致，两侧都要有测试）：
+//   - 整个 viewport 缺省 = 旧行为：等于 frame 尺寸、dpr=1、fit=responsive、capture=full。
+//     这是"schema 1 板升级后视觉零变化"的那一半（另一半是 Groups 为空）。
+//   - capture 缺省 full：画布上展示的是整页效果；viewport 只用于 live/极端长页降级。
+//   - fit 缺省 responsive：用户 90% 的意图是"看这个宽度的真排版"。
+//   - dpr 缺省按 capture 分档：full → 1（整页面积大，9 张 2x 解码就是数百 MB），
+//     viewport → 2（面积小、要 Retina 清晰度）。
+//
+// 注意：这里只做**缺省**，不做 clamp —— 越界值在 ValidateBoardDoc 就被拒了，走到这里
+// 的 v 一定是合法的（或来自调用方按契约构造的文档）。
+func BoardViewportFor(v *BoardViewportSpec, frame BoardFrame) BoardViewportSpec {
+	out := BoardViewportSpec{
+		W:       frame.W,
+		H:       frame.H,
+		Fit:     boardFitResponsive,
+		Capture: boardCaptureFull,
+	}
+	if v == nil {
+		out.DPR = boardDPRFullCapture
+		return out
+	}
+	out.W, out.H, out.ScrollY = v.W, v.H, v.ScrollY
+	if v.Fit != "" {
+		out.Fit = v.Fit
+	}
+	if v.Capture != "" {
+		out.Capture = v.Capture
+	}
+	switch {
+	case v.DPR != 0:
+		out.DPR = v.DPR
+	case out.Capture == boardCaptureViewport:
+		out.DPR = boardDPRViewportCapture
+	default:
+		out.DPR = boardDPRFullCapture
+	}
+	return out
 }
 
 // finite 排除 NaN / ±Inf。

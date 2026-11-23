@@ -134,6 +134,12 @@ const (
 	// 前端：Board 是结构化文档，缺节点/悬空边会让画布静默少东西，用户再保存就把坏
 	// 文档固化了（fail closed）。
 	codeBoardInvalid = "BOARD_INVALID"
+	// codeBoardSchemaNewer board.json 的 schema 比本进程新（例如客户端已经升到 3）。
+	//
+	// 与 BOARD_INVALID 分开：那个改 JSON 就能重试，这个只能升级客户端（计划 §4.6.5 /
+	// 不变式 I6）。混成一个码会让前端提示"文档损坏"、让模型去改一份它根本读不懂的
+	// 文档，最糟的情况是有人顺手把它降级写成 schema 2 —— 新版本的字段就静默没了。
+	codeBoardSchemaNewer = "BOARD_SCHEMA_NEWER"
 	// codeArtifactEntryConflict 复制板的目标入口已被占用（磁盘上有文件，或版本库里已有
 	// 同 entry 的产物）。
 	//
@@ -2564,6 +2570,33 @@ type artifactDocCommand struct {
 	// notFoundCode 这一版里没有 <file>；invalidCode 文件在但内容不合法（仅 get）。
 	notFoundCode string
 	invalidCode  string
+	// newerCode 文档 schema 比本进程新时的码（空 = 不区分，按 invalidCode/BAD_REQUEST）。
+	//
+	// Board 用 BOARD_SCHEMA_NEWER：修法是升级客户端，不是改 JSON（计划 §4.6.5）。
+	// 白板留空：它的 schema 只认 1，且场景语义由前端兜底，没有"更新版本"这条路。
+	newerCode string
+	// prepareSave save 路径的"校验 + 归一"（nil = 只做 validateSave）。
+	//
+	// Board 用它一趟解码完成两件事：校验 schema 1/2，并把 schema 1 升成 2（统一写 2，
+	// 计划 §2.10）。分成"先 validateSave 再归一"会把同一份 4 MiB 文档解两遍，更重要的是
+	// 校验的形状与写盘的形状会各自演进 —— 那种分叉只在某个边界文档上才暴露。
+	prepareSave func(raw []byte) ([]byte, error)
+	// getExtra get 回执里的额外字段（nil = 不加）。
+	//
+	// Board 用它带 schemaUpgraded：前端据此知道读到的旧板要不要在内存里升级
+	// （计划 §4.6.4 的 `{doc, version, schemaUpgraded}`）。
+	getExtra func(raw []byte) (map[string]any, error)
+}
+
+// docErrCode 文档校验错误 → 命令码。
+//
+// "schema 比本进程新"优先于一切：它是唯一一种**改请求修不好**的失败（只能升级客户端），
+// 所以不能落到 BAD_REQUEST/"改 JSON 再试"那一堆里（计划 §4.6.5）。
+func docErrCode(spec artifactDocCommand, err error, fallback string) string {
+	if spec.newerCode != "" && errors.Is(err, artifacts.ErrBoardSchemaNewer) {
+		return spec.newerCode
+	}
+	return fallback
 }
 
 // whiteboardDocCommand 旧白板（Whiteboard Slice 2，计划 §6）。
@@ -2664,7 +2697,7 @@ func (m *manager) artifactCmdDocGet(c command, spec artifactDocCommand) {
 	if !ok {
 		return
 	}
-	m.resp(c, true, "", map[string]any{
+	data := map[string]any{
 		"ok":        true,
 		"id":        string(id),
 		"version":   version,
@@ -2673,7 +2706,20 @@ func (m *manager) artifactCmdDocGet(c command, spec artifactDocCommand) {
 		// 原样字节：不重排、不缩进。前端把文档当真相源，任何重编码都会让"保存"
 		// 变成一次假 diff（用户改了一个字，整份文件都变了）。
 		spec.replyKey: json.RawMessage(b),
-	})
+	}
+	// 额外字段（Board 的 schemaUpgraded）在**校验通过之后**算：它们是对同一份字节的
+	// 另一次判读，失败说明前面那条校验与它不一致（fail closed，不把半份回执发出去）。
+	if spec.getExtra != nil {
+		extra, xerr := spec.getExtra(b)
+		if xerr != nil {
+			m.respCode(c, false, spec.file+" 不合法: "+xerr.Error(), docErrCode(spec, xerr, spec.invalidCode), nil)
+			return
+		}
+		for k, v := range extra {
+			data[k] = v
+		}
+	}
+	m.resp(c, true, "", data)
 }
 
 // artifactCmdDocSave 把前端编辑后的文档落盘 + 发布新版本。
@@ -2709,8 +2755,20 @@ func (m *manager) artifactCmdDocSave(c command, spec artifactDocCommand) {
 	}
 	// 文档不合法 = 请求形状错误（BAD_REQUEST），不是 ENTRY_OUTSIDE/TOO_LARGE：
 	// 前端/模型据 message 改 JSON 后重试，换一个码只会让它去查别的地方。
-	if verr := spec.validateSave(doc); verr != nil {
-		m.respCode(c, false, verr.Error(), codeArtifactBadRequest, nil)
+	//
+	// 唯一的例外是 schema 比本进程新（BOARD_SCHEMA_NEWER）：那不是这份文档写错了，
+	// 是**读它的程序**旧了（计划 §4.6.5）。
+	if spec.prepareSave != nil {
+		// prepareSave 同时做校验与归一（Board：schema 1 → 2），所以不再调 validateSave。
+		// 写盘的是它返回的字节而不是请求里的字节 —— 这是"统一写 2"的唯一实现处。
+		out, perr := spec.prepareSave(doc)
+		if perr != nil {
+			m.respCode(c, false, perr.Error(), docErrCode(spec, perr, codeArtifactBadRequest), nil)
+			return
+		}
+		doc = out
+	} else if verr := spec.validateSave(doc); verr != nil {
+		m.respCode(c, false, verr.Error(), docErrCode(spec, verr, codeArtifactBadRequest), nil)
 		return
 	}
 	st, a, ok := m.artifactDocTarget(c, spec, ws, wsKey, rawID)
@@ -2805,7 +2863,7 @@ func (m *manager) artifactDocVersionBytes(c command, spec artifactDocCommand, st
 		if verr := spec.validateGet(b); verr != nil {
 			// fail closed：字节读得出来不等于能用。前端拿到坏文档会按缺省值画出半块
 			// 板子，用户再保存一次就把坏文档固化了。
-			m.respCode(c, false, spec.file+" 不合法: "+verr.Error(), spec.invalidCode, nil)
+			m.respCode(c, false, spec.file+" 不合法: "+verr.Error(), docErrCode(spec, verr, spec.invalidCode), nil)
 			return nil, man, false
 		}
 	}

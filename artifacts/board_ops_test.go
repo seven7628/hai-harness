@@ -94,6 +94,66 @@ func bdEdgeByID(doc BoardDoc, id string) *BoardEdge {
 	return nil
 }
 
+// ————————————————————————— schema 2（写盘总是 2） —————————————————————————
+
+// TestApplyBoardOpsWritesSchema2 对一份 schema 1 板做一次相对编辑，输出**总是 schema 2**。
+//
+// 为什么必须钉住：apply 是"改一处、重编码整份"的路径。如果它把原文档的 schema 原样带
+// 回去，同一块板会"被 apply 过还是 1、被 save 过就是 2" —— 两种历史并存，前端要么两套
+// 分支、要么某天静默丢 groups（计划 §2.10 统一写 2）。
+func TestApplyBoardOpsWritesSchema2(t *testing.T) {
+	raw := `{"schema":1,"title":"旧板","nodes":[` + bdCardNode("n1") + `]}`
+	out, applied, skipped, err := ApplyBoardOps([]byte(raw), []BoardOp{
+		{Op: "move_node", NodeID: "n1", Frame: &BoardFramePatch{X: bdPtr(40)}},
+	})
+	if err != nil {
+		t.Fatalf("schema 1 板必须能 apply: %v", err)
+	}
+	if applied != 1 || len(skipped) != 0 {
+		t.Fatalf("applied=%d skipped=%v，want 1/[]", applied, skipped)
+	}
+	if schema, serr := BoardDocSchema(out); serr != nil || schema != BoardSchema {
+		t.Fatalf("apply 的输出 schema = %d, %v，want %d（统一写 2）:\n%s", schema, serr, BoardSchema, out)
+	}
+	doc, derr := DecodeBoardDoc(out)
+	if derr != nil {
+		t.Fatalf("输出不合法: %v", derr)
+	}
+	if n := bdNodeByID(doc, "n1"); n == nil || n.Frame.X != 40 {
+		t.Fatalf("op 没生效或内容丢了: %+v", doc.Nodes)
+	}
+	if doc.Title != "旧板" {
+		t.Fatalf("升级不改内容: title = %q", doc.Title)
+	}
+}
+
+// TestApplyBoardOpsKeepsSchema2Groups 一份带变体组的 schema 2 板做完全不相关的 op，
+// 组与 variant 必须原样保留（重编码不能把它们洗掉）。
+func TestApplyBoardOpsKeepsSchema2Groups(t *testing.T) {
+	raw := bdSchema2FullDoc()
+	out, applied, _, err := ApplyBoardOps([]byte(raw), []BoardOp{
+		{Op: "set_board_title", Title: "改个名"},
+	})
+	if err != nil || applied != 1 {
+		t.Fatalf("apply 失败: applied=%d err=%v", applied, err)
+	}
+	doc, derr := DecodeBoardDoc(out)
+	if derr != nil {
+		t.Fatalf("输出不合法: %v", derr)
+	}
+	if len(doc.Groups) != 1 || len(doc.Groups[0].Members) != 2 {
+		t.Fatalf("groups 被洗掉了: %+v", doc.Groups)
+	}
+	for _, n := range doc.Nodes {
+		if n.Variant == nil || n.Variant.GroupID != "vg_home" {
+			t.Fatalf("variant 被洗掉了: %+v", n)
+		}
+		if n.Artifact == nil || n.Artifact.Viewport == nil {
+			t.Fatalf("viewport 被洗掉了: %+v", n.Artifact)
+		}
+	}
+}
+
 // ————————————————————————————— add_node —————————————————————————————
 
 func TestApplyBoardOpsAddNode(t *testing.T) {
