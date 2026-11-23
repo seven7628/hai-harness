@@ -16,6 +16,7 @@
 import { fileUrlOf } from './localAsset'
 import type { EmbedRect } from './embedRect'
 import { bridge, type DesktopApi } from './bridge'
+import { showNativeView } from './uiOverlay'
 
 /** 一个池里目标的形状（只取这里用得到的字段，口径见 electron/embed.ts EmbedTargetInfo）。 */
 export interface EmbedTargetLike {
@@ -110,12 +111,18 @@ export async function attachPreviewView(opts: {
   return { ok: true, handle: retain({ id, created: createdByPanel.has(id), url }) }
 }
 
-/** 把视图显示在给定矩形上（激活 + 给 bounds）。rect 缺失 → 不下发（见文件头 ③）。 */
+/**
+ * 把视图显示在给定矩形上（激活 + 给 bounds）。rect 缺失 → 不下发（见文件头 ③）。
+ *
+ * 显示走 uiOverlay 的 showNativeView（右侧原生视图的唯一显示入口，与 WebTab 共用一道闸门）：
+ * 覆盖层/全屏页打开期间它不会下发 show，且这条 await 在飞时进了产物列表页也会补一次 hide ——
+ * 直接调 embedShow 的话，面板刚挂载就被用户切进列表页，视图会留在最上层盖住列表。
+ */
 export async function showPreviewView(handle: PreviewViewHandle, rect: EmbedRect | undefined): Promise<void> {
   const d = desktop()
   if (!d || !rect) return
   await d.embedActivate(handle.id).catch(() => undefined)
-  await d.embedShow({ rect }).catch(() => undefined)
+  await showNativeView(rect)
 }
 
 /** 只改 bounds（面板尺寸/位置变了）。 */

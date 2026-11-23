@@ -558,10 +558,16 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   // —— 同样的「能力耦合工具面」模式，且 embeddedPresentation 缺「无配置→默认内嵌」的 fallback。
   const embeddedPresentation = browserConfig?.presentation === 'embedded' || !browserConfig
 
-  // 全局可见性仲裁（本组件常驻挂载，折叠态也渲染）：面板未展开或不在 web tab →
-  // 原生视图必须隐藏。可见性判定权收归渲染层——此前 embed.ts 创建视图时强制显示，
-  // 后台会话触发 Browser Use 时白屏浮在无关界面上方。web tab 内的细粒度控制
-  // （hasPages/全屏弹窗）由 WebTab 的 effect 接管。
+  // 全局可见性仲裁（本组件常驻挂载，折叠态也渲染）：面板未展开、不在 web tab、
+  // 或**有全屏页/弹窗压在应用上** → 原生视图必须隐藏。可见性判定权收归渲染层——此前
+  // embed.ts 创建视图时强制显示，后台会话触发 Browser Use 时白屏浮在无关界面上方。
+  // web tab 内的细粒度控制（hasPages/弹窗）由 WebTab 的 effect 接管。
+  //
+  // 为什么这里也要看 uiModalOpen（2026-11 用户报障「进产物列表页后右栏预览盖住列表」）：
+  // 全屏子页（产物列表 / 技能 / 定时任务，见 .app-root.in-* 只隐藏 `.main`）不改变右栏的
+  // 「展开 + 原生宿主」状态，所以只判这两条时这条闸门**根本不会重算** —— 而原生视图恒在
+  // DOM 之上，CSS 隐藏对它无效。同一份判据（lib/uiOverlay 的 uiModalOpenOf）也喂给
+  // WebTab / pdf / 插件 app 宿主：那里负责恢复显示，这里负责「任何时刻都不许浮着」。
   // 只 hide 不 show：show 由 WebTab 的可见性 effect（hasPages/弹窗）负责——
   // 本层只管「右栏收起/非 web tab 时强制隐藏」（刷新竞态：建连 effect 已改为建连即
   // hide，不会在右栏收起时浮出；此处兜底任何状态下右栏收起都隐藏）。
@@ -582,8 +588,8 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
     const s = useAppStore.getState()
     const tab = activeTabOf(s)
     const nativeHost = !!tab && (getSurface(tab.kind)?.nativeHost?.(tab, s) ?? false)
-    if (!(rightExpanded && nativeHost)) void bridge?.embedHide()
-  }, [embeddedPresentation, rightExpanded, activeTab?.kind, previewEmbedActive])
+    if (!(rightExpanded && nativeHost) || uiModalOpen) void bridge?.embedHide()
+  }, [embeddedPresentation, rightExpanded, activeTab?.kind, previewEmbedActive, uiModalOpen])
 
   // 标签集收敛：这条 effect 现在只做两件事 —— 「该 scope 还没有标签集时建默认集」和「清恢复
   // 标记」，已一致时 store 侧不 set（防自激）。R11b 之前它还要把派生字段 rightTab 拉回激活

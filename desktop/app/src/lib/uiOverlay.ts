@@ -12,6 +12,9 @@
 import { useEffect, useState } from 'react'
 import type { RefObject } from 'react'
 import { useAppStore } from '../store/useAppStore'
+import { bridge } from './bridge'
+import type { EmbedRect } from './embedRect'
+import { showNativeViewGuarded } from './nativeViewGate'
 import { centerOf, overlayCoversRect, rectsIntersect } from './overlayHit'
 
 /**
@@ -24,15 +27,78 @@ import { centerOf, overlayCoversRect, rectsIntersect } from './overlayHit'
 export const OVERLAY_SELECTOR =
   '.modal-hint.open, .settings-overlay, .img-zoom, .rt-lb, .cy-lb, .ctx-menu, .sel-popup, .settings-pop'
 
-/** 弹窗打开中（store 侧名单；与 WebTab 历史行为逐字一致）。 */
+/**
+ * 判定输入（store 的真子集，结构类型）：不写 `AppState` 是为了让 lib 侧不反向依赖 store 的
+ * 全量类型 —— 这份判据还要给「读当帧 store」的 `nativeViewSuppressed()` 用（不经 hook）。
+ */
+export interface UiModalState {
+  inSettings: boolean
+  inSkills: boolean
+  inCron: boolean
+  inArtifacts: boolean
+  showNewWsModal: boolean
+  askQuestion: boolean
+  askRelease: boolean
+}
+
+/**
+ * 全屏页/弹窗判定：true = 有东西整屏压在应用上，原生视图必须让位。
+ *
+ * `inArtifacts` 是**全屏子页**那一类（与 inSkills / inCron 同构，见 App.tsx 的
+ * `.app-root.in-artifacts .main`）：它只把主区 `display:none`，而原生视图恒在 DOM 之上 ——
+ * 用户 2026-11 报障「进了产物列表，右栏预览还浮在列表上把右半边盖住」就是这一条漏了。
+ */
+export function uiModalOpenOf(s: UiModalState): boolean {
+  return s.inSettings || s.inSkills || s.inCron || s.inArtifacts
+    || s.showNewWsModal || s.askQuestion || s.askRelease
+}
+
+/** 弹窗/全屏页打开中（store 侧名单；与 WebTab 历史行为逐字一致）。 */
 export function useUiModalOpen(): boolean {
   const inSettings = useAppStore((s) => s.inSettings)
   const inSkills = useAppStore((s) => s.inSkills)
   const inCron = useAppStore((s) => s.inCron)
+  const inArtifacts = useAppStore((s) => s.inArtifacts)
   const showNewWsModal = useAppStore((s) => s.showNewWsModal)
   const askQuestion = useAppStore((s) => s.questions.length > 0)
   const askRelease = useAppStore((s) => s.release)
-  return inSettings || inSkills || inCron || showNewWsModal || askQuestion || !!askRelease
+  return uiModalOpenOf({
+    inSettings, inSkills, inCron, inArtifacts, showNewWsModal, askQuestion, askRelease: !!askRelease,
+  })
+}
+
+/** 当帧判定（给不经过 React 的异步路径用：show 的 Promise resolve 之后要再看一眼）。 */
+export function nativeViewSuppressed(): boolean {
+  const s = useAppStore.getState()
+  return uiModalOpenOf({
+    inSettings: s.inSettings,
+    inSkills: s.inSkills,
+    inCron: s.inCron,
+    inArtifacts: s.inArtifacts,
+    showNewWsModal: s.showNewWsModal,
+    askQuestion: s.questions.length > 0,
+    askRelease: !!s.release,
+  })
+}
+
+/**
+ * 显示右栏原生视图的**唯一入口**（web/file/pdf/artifact 预览都走这里）。
+ *
+ * 与直接 `bridge.embedShow` 的区别只有一条，但很关键：抑制生效时**不下发 show**，
+ * 且 show 的 Promise resolve 之后再判一次（见 lib/nativeViewGate.ts 的竞态说明）。
+ * 返回值与 `embedShow` 兼容：被拦下时回 `{ ok:true }`（对调用方而言「视图没问题，
+ * 只是现在不该显示」，不该被当成建连失败）。
+ */
+export async function showNativeView(rect?: EmbedRect): Promise<{ ok: boolean; error?: string }> {
+  const d = bridge
+  if (!d?.embedShow) return { ok: false }
+  const g = await showNativeViewGuarded<{ ok?: boolean; error?: string }>(
+    { show: (r) => d.embedShow({ rect: r }), hide: () => d.embedHide?.() },
+    nativeViewSuppressed,
+    rect,
+  )
+  if (g.outcome === 'blocked') return { ok: true }
+  return { ok: g.result?.ok !== false, error: g.result?.error }
 }
 
 /**

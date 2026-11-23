@@ -20,7 +20,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useT } from '../i18n'
 import { embedRectOf } from '../lib/embedRect'
 import { artifactStalenessOf, artifactIdOfSrc } from '../lib/artifactTab'
-import { useDomOverlayOpen, useUiModalOpen } from '../lib/uiOverlay'
+import { showNativeView, useDomOverlayOpen, useUiModalOpen } from '../lib/uiOverlay'
 import { useAppStore } from '../store/useAppStore'
 import { useBoardStore } from '../store/useBoardStore'
 import type { WebTabInstance } from '../store/useAppStore'
@@ -274,8 +274,10 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
         // 建连（创建 native 视图 + debugger 代理 + attach）；显示与否由 panelVisible
         // （右栏展开）决定——右栏收起时建连即 hide，杜绝「刷新后右栏收起、视图仍浮在
         // 最上层挡住主页面」的竞态（此前建连无条件 show，可见性 effect 兜不住异步时序）。
-        const shown = await bridge?.embedShow({ rect: rect() })
-        if (!shown?.ok) throw new Error(shown?.error || t('rp.browser.embedCreateFailed'))
+        // 走 showNativeView（右侧原生视图的唯一显示入口）：全屏页/弹窗期间不下发 show，
+        // 且这条 await 在飞的时候进了产物列表页也不会把视图留在最上层（见 lib/nativeViewGate.ts）。
+        const shown = await showNativeView(rect())
+        if (!shown.ok) throw new Error(shown.error || t('rp.browser.embedCreateFailed'))
         if (!panelVisible) void bridge?.embedHide() // 右栏收起：建连不显示
         const proxy = await bridge?.embedDebuggerProxy()
         if (!proxy?.ok || !proxy.endpoint) throw new Error(proxy?.error || t('rp.browser.proxyFailed'))
@@ -323,7 +325,7 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
     // 量不到 → 只有两条合法归宿：有覆盖层/无页面时本就该 hide；否则**不下发 show**
     //（把视图交给上一次的 bounds，绝不拿假的 80×80 去缩视图 —— 见 embedRectOf）。
     if (uiModalOpen || menuOpen || domOverlayOpen || !hasPages || !rect) void bridge?.embedHide()
-    else void bridge?.embedShow({ rect })
+    else void showNativeView(rect)
     // toolbarHidden 必须进依赖（§17.11）：折叠/展开标签栏会改变 `.browser-shot` 的
     // 上边界，而原生视图的 rect 是**外部**状态 —— 不重算就会盖住工具条或留一条空白。
     // eslint-disable-next-line react-hooks/exhaustive-deps
