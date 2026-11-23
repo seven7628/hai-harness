@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -23,7 +24,17 @@ import (
 //     一个 `npm install` 能产生几万个事件，逐个 stat 会把这个 goroutine 变成 CPU 热点，
 //     用户看到的是「首个 token 变慢」。需要 stat 的事（新目录要不要加 watch）一律
 //     丢给独立 worker，回调只做一次非阻塞 send。
-//   - **上限即降级**：目录 4096（超过停止递归）、事件 50000（超过置 dropped）。
+//   - **平台策略优先于预算**：macOS 上根本不建 watcher（见 changeWatchSupported）。
+//     fsnotify 在 darwin 是 kqueue backend，`Add(目录)` 会为该目录内**每个文件**各开一个
+//     fd（backend_kqueue.go:watchDirectoryFiles）——「挂 4096 个目录」在 inotify 里是内核
+//     watch 计数，在 kqueue 里是几十万个 fd。用同一套预算表达两种成本模型必然出事
+//     （2026-11 实测：主工作区含 .go-code/worktrees 时把进程 fd 打满，随后 session record
+//     的 os.Open 失败并被误报成「record corrupt」）。监听只是**增量优化**，权威结果永远是
+//     收尾那次 start↔end 快照 diff（agent_loop.go 的收尾分支），所以 darwin 直接走全树快照。
+//     若将来实测收尾快照成了瓶颈，正确方向是接 macOS 原生 FSEvents（一个进程一条流，
+//     fd 成本与条目数无关）—— 不是把 kqueue 的预算调小，更不是 cgo 到 fsnotify 里。
+//   - **上限即降级**：目录 4096（超过停止递归）、条目见 WatchOpts.MaxEntries、
+//     事件 50000（超过置 dropped）。
 //     降级不是失败：B3 的收尾逻辑看到 degraded/dropped 就直接全树 rescan（R22）。
 //   - **Close 幂等**：run 的 abort/error 路径与正常路径都会 defer 一次，重复关闭必须安全。
 //   - **不做 300ms 去抖**（与 §8.3.5 转载的 file_edit.go 经验不同，故意的）：那边去抖是因为
@@ -48,26 +59,64 @@ const (
 	watchDirCandBuffer = 1024
 )
 
+// changeWatchSupported 平台能力位：这个平台上「递归挂 fsnotify」是否是合理的默认。
+//
+// darwin = false（改用收尾全树快照），原因见文件头「平台策略优先于预算」：kqueue 的
+// Add(目录) 按目录内文件数开 fd，递归挂载在真实工作区（几十万条目）下必然打满进程额度，
+// 而这只是省一次收尾遍历 —— 拿 fd 换这点时间不划算。
+//
+// 用变量而不是 const：测试要能在**同一个平台**上验证「策略关闭」与「Linux 式递归 + 预算」
+// 两条分支（否则 darwin 上永远测不到预算逻辑，Linux 上永远测不到策略分支）。
+// 生产代码不写这个变量（只有 NewChangeWatch 读它）。
+var changeWatchSupported = runtime.GOOS != "darwin"
+
+// defaultWatchMaxEntries 已挂载目录的「直接子项」总量预算的默认值。
+//
+// 两种 backend 的成本模型不同，所以默认值不同：
+//   - kqueue（darwin）：每条 watch 之后按目录内文件数开 fd。若将来启用递归监听，
+//     必须按条目算得很紧（2048）—— 4096 目录 × 平均文件数会直接爆 fd。
+//   - inotify（linux）：watch 是 per-inode 的内核记账，条目本身不额外占 fd；这里给一个
+//     很宽的值只作「跑飞护栏」（比如误把某个巨型目录当工作区）。
+func defaultWatchMaxEntries() int {
+	if runtime.GOOS == "darwin" {
+		return 2048
+	}
+	return 200000
+}
+
 // WatchOpts 监听选项。零值 = 默认上限；测试用它注入小上限来验证降级路径。
 type WatchOpts struct {
 	// MaxDirs 监听目录数上限，0 = defaultWatchMaxDirs。
 	MaxDirs int
 	// MaxEvents 单 run 事件上限，0 = defaultWatchMaxEvents。
 	MaxEvents int
+	// MaxEntries 已挂载目录的**直接子项**总量预算，0 = defaultWatchMaxEntries()。
+	//
+	// 为什么目录数不够：fd 成本在 kqueue 上由「目录里有多少文件」决定，一个目录里
+	// 塞十万个文件与十万个空目录对 fsnotify 是两回事。统计口径是 `os.ReadDir` 的直接
+	// 子项数（目录 + 文件都算一条），在 `Add` **之前**判定 —— 事后再发现超预算，
+	// fd 已经花出去了。超预算 = degraded（收尾全树快照兜底），不是报错。
+	// 负数 = 不设条目预算（只有明确知道成本模型的地方才该这么用）。
+	MaxEntries int
+	// Disabled 显式关闭监听（纯快照模式：不建 fsnotify watcher、不起 goroutine）。
+	// 与平台策略叠加：darwin 默认就是关闭，这里给「调用方明确知道自己不需要增量」用。
+	Disabled bool
 }
 
 // ChangeWatch 工作区变更监听器。所有导出方法对 nil 接收者安全 —— 调用方不需要
 // 因为「创建失败」而到处判空（降级路径越短，越不容易在某条 return 上漏掉）。
 type ChangeWatch struct {
-	root      string
-	w         *fsnotify.Watcher
-	maxDirs   int
-	maxEvents int
+	root       string
+	w          *fsnotify.Watcher
+	maxDirs    int
+	maxEvents  int
+	maxEntries int
 
 	mu       sync.Mutex
 	dirty    map[string]bool
 	events   int
 	dirs     int
+	entries  int // 已挂载目录的直接子项累计（估算，见 WatchOpts.MaxEntries）
 	dropped  bool
 	degraded bool
 	closed   bool
@@ -85,18 +134,29 @@ type ChangeWatch struct {
 // 一律按降级处理（root 为空/不存在也只是纯快照，不会让 run 失败）。
 func NewChangeWatch(root string, opts WatchOpts) (*ChangeWatch, error) {
 	cw := &ChangeWatch{
-		root:      root,
-		maxDirs:   opts.MaxDirs,
-		maxEvents: opts.MaxEvents,
-		dirty:     make(map[string]bool, 8),
-		dirCand:   make(chan string, watchDirCandBuffer),
-		done:      make(chan struct{}),
+		root:       root,
+		maxDirs:    opts.MaxDirs,
+		maxEvents:  opts.MaxEvents,
+		maxEntries: opts.MaxEntries,
+		dirty:      make(map[string]bool, 8),
+		dirCand:    make(chan string, watchDirCandBuffer),
+		done:       make(chan struct{}),
 	}
 	if cw.maxDirs <= 0 {
 		cw.maxDirs = defaultWatchMaxDirs
 	}
 	if cw.maxEvents <= 0 {
 		cw.maxEvents = defaultWatchMaxEvents
+	}
+	if cw.maxEntries == 0 {
+		cw.maxEntries = defaultWatchMaxEntries()
+	}
+	// 平台策略 / 显式关闭：**在碰文件系统之前**返回纯快照模式。这里连 root 都不 stat ——
+	// darwin 上的工作区动辄几十万条目，为了「知道能不能监听」去遍历一遍毫无意义。
+	// Degraded=true 正是收尾分支要的信号（等同「监听不可用」），语义没有被放松。
+	if opts.Disabled || !changeWatchSupported {
+		cw.degraded = true
+		return cw, nil
 	}
 	if strings.TrimSpace(root) == "" {
 		cw.degraded = true // 未注入工作区（SDK 独立使用）：纯快照也不会漏，因为没东西可看
@@ -139,6 +199,19 @@ func NewChangeWatch(root string, opts WatchOpts) (*ChangeWatch, error) {
 // 返回值留着只作旁证（日志/测试）。
 func (cw *ChangeWatch) addTree(dir string) bool { return cw.addTreeWalk(dir, filepath.WalkDir) }
 
+// skipWatchSubdir 遍历到的目录 p 是否该整棵跳过（与快照同一张忽略表）。
+//
+// **根目录（p == root）永远不跳**：worktree 布局会让工作区**本身**就叫 `.go-code`
+// （或位于 `.go-code/worktrees/<name>` 里），把根也跳掉等于一个目录都不挂 —— 而那时
+// 「跳过」的理由（别去扫 harness 的运行态）恰恰不成立：用户要看的正是这棵树。
+// 与快照侧 walkSnapshot 的「范围根自身不判定」是同一条口径。
+func skipWatchSubdir(root, p string, skipDirs map[string]bool) bool {
+	if p == root {
+		return false
+	}
+	return skipDirs[strings.ToLower(filepath.Base(p))]
+}
+
 // addTreeWalk 同 addTree，遍历函数可注入。
 //
 // 为什么要留这个注入点：WalkDir 的「Lstat 成功、ReadDir 失败」错误分支在生产里只出现在
@@ -160,7 +233,7 @@ func (cw *ChangeWatch) addTreeWalk(dir string, walk func(string, fs.WalkDirFunc)
 		if !d.IsDir() {
 			return nil
 		}
-		if p != dir && skipDirs[strings.ToLower(d.Name())] {
+		if skipWatchSubdir(dir, p, skipDirs) {
 			return fs.SkipDir
 		}
 		if !cw.watchDir(p) {
@@ -198,12 +271,42 @@ func (cw *ChangeWatch) watchDir(dir string) bool {
 		cw.mu.Unlock()
 		return false
 	}
+	if cw.w == nil {
+		// 平台策略禁用 / 显式 Disabled：没有 watcher 可加。正常路径不会走到这里
+		// （NewChangeWatch 根本不调用 addTree），留着是为了让「对象还在、但已经
+		// 没有增量通道」这件事有个明确的失败面，而不是 nil 解引用。
+		cw.mu.Unlock()
+		return false
+	}
 	if cw.dirs >= cw.maxDirs {
 		cw.degraded = true
 		cw.mu.Unlock()
 		return false
 	}
 	cw.mu.Unlock()
+
+	// 条目预算必须在 Add **之前**判：kqueue 的 Add(目录) 会为目录内每个文件各开一个
+	// fd，事后再发现超预算时 fd 已经花掉了（见 WatchOpts.MaxEntries）。
+	// maxEntries <= 0 视为不设预算（测试里手工构造的最小对象就是这种情况）。
+	if cw.maxEntries > 0 {
+		ents, rerr := os.ReadDir(dir)
+		if rerr != nil {
+			cw.mu.Lock()
+			cw.degraded = true // 读不到就没法挂全这棵子树 ⇒ 收尾必须全树
+			cw.mu.Unlock()
+			return true // 继续挂兄弟目录（与 Add 失败同一条口径）
+		}
+		cw.mu.Lock()
+		cw.entries += len(ents)
+		over := cw.entries > cw.maxEntries
+		if over {
+			cw.degraded = true // 不是失败：收尾全树快照本来就能兜住
+		}
+		cw.mu.Unlock()
+		if over {
+			return false // 停止递归（调用方 fs.SkipAll）
+		}
+	}
 
 	if err := cw.w.Add(dir); err != nil {
 		cw.mu.Lock()
@@ -215,6 +318,26 @@ func (cw *ChangeWatch) watchDir(dir string) bool {
 	cw.dirs++
 	cw.mu.Unlock()
 	return true
+}
+
+// Entries 已挂载目录的直接子项累计（估算值，诊断/测试用：见 WatchOpts.MaxEntries）。
+func (cw *ChangeWatch) Entries() int {
+	if cw == nil {
+		return 0
+	}
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
+	return cw.entries
+}
+
+// Dirs 已挂载的目录数（诊断/测试用）。
+func (cw *ChangeWatch) Dirs() int {
+	if cw == nil {
+		return 0
+	}
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
+	return cw.dirs
 }
 
 // loop 消费 fsnotify 事件。任何一次 Events 通道关闭都视为结束（Close 的副作用）。

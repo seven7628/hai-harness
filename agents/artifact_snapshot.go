@@ -75,12 +75,17 @@ var snapshotHashExts = map[string]bool{
 // snapshotExtraNoiseDirs 在 artifactNoiseDirs 之外，快照另需跳过的目录（§8.3.4 固定表）。
 // 复用 artifactNoiseDirs 而不是另立第二份「噪声目录」清单：两份表迟早会漂移，
 // 而漂移的表现是「卡片里冒出 node_modules」这种用户可见的回归。
-// 这里多出来的四类是 V2 自己与语言工具链的产物区：
+// 这里多出来的几类是 V2 自己与语言工具链的产物区：
 //   - .artifacts/：版本库，否则会把自己的写入当成产物（自我激发）
 //   - .scratch/：草稿区，单独统计，不进变更清单
 //   - .venv/ target/ out/ coverage/：依赖与构建输出，与 dist/ build/ 同性质
+//   - .go-code/：harness 自己的运行态（worktrees / 会话日志 / 缓存）。主工作区根下常有它，
+//     而 `.go-code/worktrees` 里是**整棵主树的副本** —— 既不是产物，又会让快照与监听白扫
+//     几十万条目（2026-11：递归 watch 在里面按文件开 fd，把进程 fd 打满）。
+//     只跳**子目录**：扫描范围/监听的根设成 .go-code 自身时照常工作
+//     （见 walkSnapshot 的「范围根自身不判定」与 skipWatchSubdir 的「根不跳」）。
 var snapshotExtraNoiseDirs = []string{
-	".venv", "target", "out", "coverage", ".artifacts", ".scratch",
+	".venv", "target", "out", "coverage", ".artifacts", ".scratch", ".go-code",
 }
 
 // scopeIsNoise 判定扫描范围是否落在忽略表里（任一目录段命中即算）。

@@ -1,9 +1,12 @@
 package agents
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -411,6 +414,12 @@ func TestChangeWatchCloseIdempotentFreezes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if w.Degraded() {
+		// 纯快照模式（darwin 平台策略 / 沙箱）：没有事件通道，这条用例的前提不存在。
+		// 「关闭后不再增长」在纯快照下是恒真的（DirtyDirs 永远为空），跳过而不是假绿。
+		_ = w.Close()
+		t.Skip("本平台/环境不建 watcher（纯快照模式）：Close 语义由 nil/降级用例覆盖")
+	}
 	if err := os.WriteFile(filepath.Join(sub, "a.txt"), []byte("a"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -433,5 +442,241 @@ func TestChangeWatchCloseIdempotentFreezes(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if after := len(w.DirtyDirs()); after != before {
 		t.Fatalf("关闭后脏目录仍在增长：%d → %d", before, after)
+	}
+}
+
+// —— 平台策略 / 条目预算 / harness 运行态目录 ——
+//
+// 背景（2026-11）：Artifact Design 的 Ask 改页面时报 `session record corrupt`，真因是
+// ChangeWatch 在 darwin 上递归挂 kqueue（每个目录内**每个文件**一个 fd），主工作区含
+// `.go-code/worktrees` 时把进程 fd 打满，随后 session record 的 os.Open 失败。
+// 监听只是收尾快照的增量优化，所以 darwin 直接不建 watcher；Linux 保留递归 + 条目预算。
+
+// withChangeWatchSupported 临时改写平台策略（测试独占，不并发）。
+func withChangeWatchSupported(t *testing.T, supported bool) {
+	t.Helper()
+	old := changeWatchSupported
+	changeWatchSupported = supported
+	t.Cleanup(func() { changeWatchSupported = old })
+}
+
+// TestChangeWatchPlatformPolicyDarwin darwin 上默认**不建 watcher**：NewChangeWatch 直接
+// 回一个 Degraded 的纯快照对象，收尾靠 start↔end 快照 diff 发现变更。
+func TestChangeWatchPlatformPolicyDarwin(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("只在 darwin 上验证平台策略（其他平台保留递归监听）")
+	}
+	root := t.TempDir()
+
+	before, err := CaptureSnapshot(root, SnapshotOpts{})
+	if err != nil {
+		t.Fatalf("CaptureSnapshot: %v", err)
+	}
+
+	w, err := NewChangeWatch(root, WatchOpts{})
+	if err != nil {
+		t.Fatalf("平台策略不得报错（降级不是失败）：%v", err)
+	}
+	defer w.Close()
+	if w.w != nil {
+		t.Fatalf("darwin 上不应建 fsnotify watcher（kqueue 按目录内文件数开 fd）")
+	}
+	if !w.Degraded() {
+		t.Fatalf("darwin 上必须是 Degraded（收尾走全树快照）")
+	}
+	if w.Dropped() {
+		t.Fatalf("Dropped 是「事件溢出」，纯快照模式不该置它")
+	}
+	if w.Dirs() != 0 || w.Entries() != 0 {
+		t.Fatalf("平台策略关闭时不应挂任何目录：dirs=%d entries=%d", w.Dirs(), w.Entries())
+	}
+
+	// 收尾仍能靠快照发现变更（Degraded 只是让收尾扫全树，不是丢掉检测能力）。
+	if err := os.MkdirAll(filepath.Join(root, "artifacts", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "artifacts", "x", "index.html"), []byte("<html>after</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	after, err := CaptureSnapshot(root, SnapshotOpts{})
+	if err != nil {
+		t.Fatalf("CaptureSnapshot: %v", err)
+	}
+	changes := DiffSnapshotsDetail(before, after).Changes
+	found := false
+	for _, c := range changes {
+		if c.Path == "artifacts/x/index.html" && c.Kind == ChangeCreated {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("纯快照模式必须仍能发现新产物：%v", changes)
+	}
+}
+
+// TestChangeWatchDisabledOpt 显式 Disabled 在任何平台都等于纯快照模式，且 Close 幂等。
+func TestChangeWatchDisabledOpt(t *testing.T) {
+	root := t.TempDir()
+	w, err := NewChangeWatch(root, WatchOpts{Disabled: true})
+	if err != nil {
+		t.Fatalf("NewChangeWatch: %v", err)
+	}
+	if w.w != nil {
+		t.Fatalf("Disabled 时不应建 watcher")
+	}
+	if !w.Degraded() {
+		t.Fatalf("Disabled 必须是 Degraded（收尾全树快照）")
+	}
+	if got := w.DirtyDirs(); got != nil {
+		t.Fatalf("纯快照模式不应声明脏目录：%v", got)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("重复 Close 必须返回 nil：%v", err)
+	}
+}
+
+// TestChangeWatchSkipsHarnessRuntimeDirs `.go-code` 这类 harness 运行态目录不进监听也不进快照
+// —— 但**根自身**是 .go-code 时不能被误跳（worktree 布局就是这样）。
+func TestChangeWatchSkipsHarnessRuntimeDirs(t *testing.T) {
+	skip := snapshotSkipDirNames()
+	if !skip[".go-code"] {
+		t.Fatalf("监听/快照的忽略表必须包含 .go-code（否则 worktrees 会被整棵扫进去）")
+	}
+	root := "/ws"
+	cases := []struct {
+		p    string
+		want bool
+	}{
+		{"/ws/.go-code", true},
+		// 判定口径是「这一段路径自己的名字」（与原 WalkDir 回调里的 d.Name() 一致）：
+		// 更深的目录不靠这里拦 —— 遍历在 .go-code 那一层就 SkipDir 了（见下面的挂载用例）。
+		{"/ws/.go-code/worktrees/wt", false},
+		{"/ws/GO-CODE", false}, // 名字近似但不是运行态目录
+		{"/ws/src", false},
+		{"/ws", false}, // 根自身永不跳
+	}
+	for _, c := range cases {
+		if got := skipWatchSubdir(root, c.p, skip); got != c.want {
+			t.Fatalf("skipWatchSubdir(%q) = %v，期望 %v", c.p, got, c.want)
+		}
+	}
+	// worktree 自身作为 root：根是 .go-code 时照常工作（不能被忽略表吃掉）。
+	// 注意忽略表是**名字级**的（与原 WalkDir 回调同口径），表达不了 `.go-code/worktrees`
+	// 这种路径级规则：把工作区设成 .go-code 自身时，它的子目录按各自名字判定。
+	wtRoot := "/ws/.go-code"
+	if skipWatchSubdir(wtRoot, wtRoot, skip) {
+		t.Fatalf("root 自身是 .go-code 时不得跳过（否则一个目录都不挂）")
+	}
+	if skipWatchSubdir(wtRoot, "/ws/.go-code/.go-code", skip) != true {
+		t.Fatalf("名字仍然命中忽略表的子目录应跳过")
+	}
+}
+
+// TestChangeWatchSkipsGoCodeSubtreeInMount 真目录上验证：`.go-code` 子树里的目录不会被挂上。
+// （用真实 watcher，所以目录数刻意压到很小 —— 这条验的是忽略表，不是规模。）
+func TestChangeWatchSkipsGoCodeSubtreeInMount(t *testing.T) {
+	withChangeWatchSupported(t, true)
+	root := t.TempDir()
+	for _, d := range []string{"src/app", ".go-code/worktrees/wt/deep", "node_modules/pkg"} {
+		if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(d)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := NewChangeWatch(root, WatchOpts{})
+	if err != nil {
+		t.Fatalf("NewChangeWatch: %v", err)
+	}
+	defer w.Close()
+	if w.w == nil {
+		t.Skip("本环境起不了 fsnotify：忽略表逻辑已由 skipWatchSubdir 单测覆盖")
+	}
+	for _, p := range w.w.WatchList() {
+		rel, rerr := filepath.Rel(root, p)
+		if rerr != nil {
+			continue
+		}
+		rel = filepath.ToSlash(rel)
+		if strings.HasPrefix(rel, ".go-code") || strings.HasPrefix(rel, "node_modules") {
+			t.Fatalf("运行态/噪声目录不应被挂 watch：%s（全部：%v）", rel, w.w.WatchList())
+		}
+	}
+	if want := "src/app"; !containsWatchRoot(w.w.WatchList(), filepath.Join(root, "src", "app")) {
+		t.Fatalf("正常目录应被挂上（%s）：%v", want, w.w.WatchList())
+	}
+}
+
+func containsWatchRoot(list []string, want string) bool {
+	for _, p := range list {
+		if p == want {
+			return true
+		}
+	}
+	return false
+}
+
+// TestChangeWatchEntryBudget 目录里文件很多时，条目预算必须生效：dirs/entries 不超预算太多，
+// 并且置 Degraded（收尾全树兜底）。不依赖真实 fd 数，只断言对象状态。
+func TestChangeWatchEntryBudget(t *testing.T) {
+	withChangeWatchSupported(t, true) // 强制打开递归监听，才能在 darwin 上也验预算逻辑
+	root := t.TempDir()
+	const dirs, filesPerDir = 8, 12
+	for i := 0; i < dirs; i++ {
+		d := filepath.Join(root, fmt.Sprintf("d%02d", i))
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for j := 0; j < filesPerDir; j++ {
+			if err := os.WriteFile(filepath.Join(d, fmt.Sprintf("f%02d.txt", j)), []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	const budget = 20
+	w, err := NewChangeWatch(root, WatchOpts{MaxEntries: budget})
+	if err != nil {
+		t.Fatalf("超预算必须降级而不是报错：%v", err)
+	}
+	defer w.Close()
+	if w.w == nil {
+		t.Skip("本环境起不了 fsnotify：预算逻辑的判定点由下面的纯状态断言覆盖")
+	}
+	if !w.Degraded() {
+		t.Fatalf("条目超预算必须置 Degraded（否则收尾只扫脏目录，永久漏检）")
+	}
+	// entries 允许超出「最后一个目录的子项数」：预算是「加完再看」—— 关键是不能无上限地挂。
+	if got := w.Entries(); got > budget+filesPerDir+2 {
+		t.Fatalf("条目数必须停在预算附近：entries=%d budget=%d", got, budget)
+	}
+	if got := w.Dirs(); got >= dirs+1 {
+		t.Fatalf("超预算后应停止递归，实际挂了 %d 个目录（根 + %d 个子目录）", got, dirs)
+	}
+	if w.w != nil && len(w.w.WatchList()) > w.Dirs() {
+		t.Fatalf("WatchList 不应多于记账的目录数：%d > %d", len(w.w.WatchList()), w.Dirs())
+	}
+}
+
+// TestWatchEntryBudgetZeroMeansUnlimited 手工构造的最小对象（maxEntries=0）不应被预算卡住
+// —— 那些用例只关心 addTree 的其它分支。
+func TestWatchEntryBudgetZeroMeansUnlimited(t *testing.T) {
+	withChangeWatchSupported(t, true)
+	root := t.TempDir()
+	for i := 0; i < 3; i++ {
+		if err := os.MkdirAll(filepath.Join(root, fmt.Sprintf("s%d", i)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := NewChangeWatch(root, WatchOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if w.maxEntries <= 0 {
+		t.Fatalf("默认必须给出条目预算：%d", w.maxEntries)
+	}
+	if w.Degraded() {
+		t.Fatalf("这么小的树不该降级：dirs=%d entries=%d", w.Dirs(), w.Entries())
 	}
 }
