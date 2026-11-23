@@ -1,4 +1,4 @@
-import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult, ArtifactListItem, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactVersionItem, ArtifactVerify, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignApplyReply, BoardExportRequest, BoardExportReply } from './types'
+import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, OfficeKitStatus, PtyCreateResult, PtyTicketResult, PtyCloseResult, ArtifactListItem, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactVersionItem, ArtifactVerify, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignApplyReply, BoardExportRequest, BoardExportReply, ArtifactBoardCreateReply } from './types'
 import type { BridgeCommand } from '../store/events'
 import type { MCPProjectInfo, MCPProjectServer, HookSectionView } from '../store/useAppStore'
 import currentProjectReadmeZh from '../../../../README.zh-CN.md?raw'
@@ -733,6 +733,34 @@ function mockArtifactCoverDataUrl(item: ArtifactListItem): string {
 
 function escapeXml(s: string): string {
   return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c] ?? c))
+}
+
+// 新建画布（多画布 MVP，mock）：真的往 mock 产物库插一条 type=board 记录，所以
+// 「新建 → 列表里出现 → 打开 → 切换器里能选中」整条 UI 链路在浏览器档里都能跑。
+// 序号让连续新建拿到不同入口（board、board-2…），与真 bridge 的候选顺序同形。
+let mockBoardCreateSeq = 0
+
+function mockBoardCreate(req: { workspace: string; title?: string; board?: Record<string, unknown> }): ArtifactBoardCreateReply {
+  if (!req || !req.workspace) return { ok: false, error: '缺少工作区', code: 'BAD_REQUEST' }
+  mockBoardCreateSeq += 1
+  const n = mockBoardCreateSeq
+  const id = `art_mockboard${n}`
+  const entry = n === 1 ? 'artifacts/board/board.json' : `artifacts/board-${n}/board.json`
+  const title = (req.title ?? '').trim() || 'Board'
+  const createdAt = new Date().toISOString()
+  const bytes = JSON.stringify(req.board ?? { schema: 1, nodes: [] }).length
+  const versionId = `mock-${id}-v1`
+  mockArtifactRecords().set(id, {
+    item: {
+      id, title, entry, type: 'board', latest: 1, fileCount: 1, totalBytes: bytes,
+      // 画布没有"截图封面"这回事（与白板同口径）：coverHash 空 = 卡片用 DESIGN 占位。
+      coverVersion: 0, coverHash: '', updatedAt: createdAt, entryMissing: false,
+    },
+    versions: [{ version: 1, hash: versionId, createdAt, bytes, files: 1 }],
+    files: [{ path: 'board.json', size: bytes }],
+    verify: { status: 'pass', warnings: [] },
+  })
+  return { ok: true, id, entry, title, version: 1, versionId }
 }
 
 function mockArtifactList(req: ArtifactListRequest): ArtifactListReply {
@@ -2800,6 +2828,11 @@ class MockTransport implements Transport {
       version: 1,
       versionId: 'mock-board-copy',
     }
+  }
+  // 新建画布（多画布 MVP，mock）：与桌面档同形（新 id / 新 entry / v1）。序号让连续
+  // 新建拿到不同入口（board、board-2…），"画布切换器里出现第二块板"在浏览器里也能验。
+  async artifactBoardCreate(req: { workspace: string; title?: string; board?: Record<string, unknown> }) {
+    return mockBoardCreate(req)
   }
   // Board 导出（mock）：浏览器档不写盘，但**形状与桌面档一致**（path/bytes/code），
   // 所以顶栏「导出」的忙碌态、成功 toast、失败分支在浏览器里都能真跑一遍。

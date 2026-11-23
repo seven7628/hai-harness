@@ -26,6 +26,7 @@ import BoardHistory from './BoardHistory'
 import BoardLive from './BoardLive'
 import BoardPicker from './BoardPicker'
 import BoardTemplates from './BoardTemplates'
+import BoardCanvasSwitcher from './BoardCanvasSwitcher'
 import { useMenuKeys } from './useMenuKeys'
 import { useOverlayOpen } from '../../lib/boardOverlay'
 import { ChevronDownIcon, CloseIcon, CopyIcon, FitIcon, GridIcon, LockIcon, PlusIcon, RedoIcon, SparkleIcon, UndoIcon } from '../whiteboard/icons'
@@ -777,6 +778,10 @@ export default function BoardPage() {
     <div className="wb-page board-page" data-board="1">
       <header className="wb-topbar">
         <div className="wb-topbar-left">
+          {/* 多画布 MVP：当前画布 + 切换器。放在文档标题**之前** —— 它回答的是
+              "我在哪块画布上"，标题回答的是"这块画布叫什么"。 */}
+          <BoardCanvasSwitcher />
+          <span className="wb-vsep" aria-hidden="true" />
           <span className="wb-doc-glyph" aria-hidden="true"><GridIcon size={15} /></span>
           <InlineField
             value={board.title}

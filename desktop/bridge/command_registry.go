@@ -360,6 +360,20 @@ const (
 	// 眼前这份，含未保存的本地编辑。
 	CmdArtifactBoardDuplicate Command = "artifact_cmd_board_duplicate"
 
+	// CmdArtifactBoardCreate 新建一块画布 = 一个新的 type=board 产物（多画布 MVP）。
+	//
+	// 写类：入参 {workspace, title?, board?, session_id?}，回 {ok, id, entry, title,
+	// version, versionId}。
+	//
+	// 为什么不是"复制"的别名：复制需要一个**源**产物，而"新建空白画布"没有源；两条
+	// 命令的入参/入口候选/标题缺省都不同，合成一条只会让两边都长满分支。
+	//
+	// board 缺省时写一份合法空板 `{"schema":1,"nodes":[]}`；给了就先 ValidateBoardDoc，
+	// 通过后用它的字节原样落盘（"画布模式"把当前产物作为唯一节点塞进来走的就是这条）。
+	// 新入口按 `artifacts/board/board.json`、`artifacts/board-2/board.json`… 找空位，
+	// 磁盘与版本库两处都必须空（与 board_duplicate 同一条冲突纪律）。
+	CmdArtifactBoardCreate Command = "artifact_cmd_board_create"
+
 	// CmdArtifactPreviewEvalResult 预览视图内 JS 求值的**回包**（内部命令，仅渲染层用）。
 	//
 	// 为什么不进 UI 的 command 白名单：它没有用户语义，只有"把结果交回等待中的工具"。

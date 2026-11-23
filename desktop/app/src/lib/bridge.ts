@@ -144,6 +144,8 @@ export type DesktopApi = {
   artifactBoardSave: (req: { workspace: string; id: string; baseVersion?: number; board: Record<string, unknown> }) => Promise<import('../transport/types').ArtifactBoardSaveReply>
   /** 复制画板（P1-10）：当前文档 → 新产物（新 id/entry），原件不动。 */
   artifactBoardDuplicate: (req: { workspace: string; id: string; board?: Record<string, unknown>; title?: string; entry?: string }) => Promise<import('../transport/types').ArtifactBoardDuplicateReply>
+  /** 新建画布（多画布 MVP）：空白或带节点的新 Board 产物。 */
+  artifactBoardCreate: (req: { workspace: string; title?: string; board?: Record<string, unknown> }) => Promise<import('../transport/types').ArtifactBoardCreateReply>
   /**
    * 导出当前 Board（P1-8：json / png / pdf）。**只读**：不发布版本、不改 board.json。
    * 保存路径由主进程决定（showSaveDialog；HAI_E2E=1 时固定 `<ws>/exports/`）。

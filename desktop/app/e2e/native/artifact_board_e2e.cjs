@@ -1051,7 +1051,7 @@ async function main(win) {
   }
   await closeBoard(win)
 
-  console.log('\n[7/7] P1-10：标题编辑 / 模板 / 复制画板')
+  console.log('\n[7/8] P1-10：标题编辑 / 模板 / 复制画板')
   await gotoArtifacts(win)
   const cardsBefore = await hostDom(win)(`return document.querySelectorAll('.art-card[data-artifact-id]').length`)
   await openBoardCard(win, seeded.board.id)
@@ -1137,6 +1137,148 @@ async function main(win) {
     return st.page ? st : null
   }, { label: '重开原件', timeout: 30000 })
   check('复制画板：原件标题没有被副本覆盖', orig.title.includes('Board E2E 标题') && !orig.title.includes('副本'), orig.title)
+  await closeBoard(win)
+
+  console.log('\n[8/8] 多画布 MVP：切换器 / 产物页新建画布 / 画布模式')
+
+  // —— 8.1 顶栏画布切换器：列出当前板 + 新建空白画布 → 新板 → 切回原板 ——
+  await gotoArtifacts(win)
+  await openBoardCard(win, seeded.board.id)
+  // 等**文档标题**就绪再读切换器：board 页面先挂载、文档随后到，早读会拿到回退文案。
+  await waitFor(async () => {
+    const st = await boardState(win)
+    return st.page && st.title.includes('Board E2E 标题') ? st : null
+  }, { label: '重开 Board 且文档标题就绪（多画布段落）', timeout: 30000 })
+  const switcher = await waitFor(() => hostDom(win)(`
+    const b = document.querySelector('[data-board-canvas-switcher]')
+    if (!b) return null
+    const r = b.getBoundingClientRect()
+    return { label: (b.textContent || '').trim(), w: Math.round(r.width), h: Math.round(r.height) }
+  `), { label: '顶栏画布切换器', timeout: 15000 })
+  check('顶栏显示画布切换器（当前画布名）', switcher.label.length > 0 && switcher.w > 40 && switcher.h > 10,
+    JSON.stringify(switcher))
+  // P1 回归：7/8 把**文档标题**改成了「Board E2E 标题」（产物标题没变）。切换器按钮
+  // 必须显示文档标题 —— 否则用户改完名，切换器还显示旧产物名，看起来像没改成功。
+  check('切换器按钮显示 Board 文档标题（不是旧产物名）', switcher.label.includes('Board E2E 标题'),
+    switcher.label)
+
+  await clickEl(win, '[data-board-canvas-switcher]', '打开画布切换器')
+  const menu = await waitFor(() => hostDom(win)(`
+    const m = document.querySelector('[data-board-canvas-menu]')
+    if (!m) return null
+    const items = [...m.querySelectorAll('[data-board-canvas-item]')].map((x) => ({
+      id: x.getAttribute('data-board-canvas-item'),
+      checked: x.getAttribute('aria-checked') === 'true',
+      title: (x.textContent || '').trim(),
+    }))
+    const newBtn = m.querySelector('[data-board-canvas-new]')
+    return { items, hasNew: !!newBtn, newDisabled: !!newBtn && newBtn.disabled }
+  `), { label: '画布切换器菜单', timeout: 15000 })
+  check('切换器列出当前画布', menu.items.some((x) => x.id === seeded.board.id), JSON.stringify(menu.items))
+  check('当前画布在菜单里被标记为选中', menu.items.find((x) => x.id === seeded.board.id)?.checked === true,
+    JSON.stringify(menu.items))
+  check('切换器菜单的当前项也显示文档标题', (menu.items.find((x) => x.id === seeded.board.id)?.title || '').includes('Board E2E 标题'),
+    JSON.stringify(menu.items))
+  check('切换器有「新建空白画布」且可点（可写工作区）', menu.hasNew === true && menu.newDisabled === false,
+    JSON.stringify({ hasNew: menu.hasNew, disabled: menu.newDisabled }))
+  await shot(win, 'board-canvas-switcher')
+
+  await clickEl(win, '[data-board-canvas-new]', '新建空白画布')
+  const blank = await waitFor(async () => {
+    const st = await boardState(win)
+    return st.page && st.nodes.length === 0 ? st : null
+  }, { label: '新建空白画布后打开新板', timeout: 30000 })
+  check('新建空白画布：新板打开且没有节点', blank.page === true && blank.nodes.length === 0, String(blank.nodes.length))
+
+  await clickEl(win, '[data-board-canvas-switcher]', '重新打开画布切换器')
+  const afterNew = await waitFor(() => hostDom(win)(`
+    const items = [...document.querySelectorAll('[data-board-canvas-item]')].map((x) => ({
+      id: x.getAttribute('data-board-canvas-item'),
+      checked: x.getAttribute('aria-checked') === 'true',
+    }))
+    return items.length >= 2 ? { items } : null
+  `), { label: '切换器里出现第二块画布', timeout: 20000 })
+  const newId = afterNew.items.find((x) => x.checked)?.id || ''
+  check('新建画布后切换器列出第二块板', afterNew.items.length >= 2, JSON.stringify(afterNew.items))
+  check('当前项切到新画布（不再是原板）', !!newId && newId !== seeded.board.id, String(newId))
+  await shot(win, 'board-canvas-new')
+
+  await clickEl(win, `[data-board-canvas-item="${seeded.board.id}"]`, '切回原画布')
+  const switchedBack = await waitFor(async () => {
+    const st = await boardState(win)
+    return st.page && st.nodes.length >= 2 ? st : null
+  }, { label: '切回原画布（节点回来）', timeout: 30000 })
+  check('点击切换器列表项切回原画布', switchedBack.nodes.length >= 2, String(switchedBack.nodes.length))
+  check('切回后仍是原板的文档标题', switchedBack.title.includes('Board E2E 标题'), switchedBack.title)
+  await shot(win, 'board-canvas-switched-back')
+  await closeBoard(win)
+
+  // —— 8.2 产物页「新建画布」：成功后关闭产物页，Board 必须可见 ——
+  // 回归的正是验收缺陷：Board 在产物页**下面**打开，不关页就永远被盖住。
+  await gotoArtifacts(win)
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('.artifacts-page')`), {
+    label: '产物页', timeout: 20000,
+  })
+  await clickEl(win, '[data-artifacts-new-canvas]', '产物页「新建画布」')
+  const closed = await waitFor(async () => {
+    const v = await hostDom(win)(`
+      return {
+        artifacts: !!document.querySelector('.artifacts-page'),
+        board: !!document.querySelector('[data-board="1"]'),
+      }
+    `)
+    return v && !v.artifacts && v.board ? v : null
+  }, { label: '新建画布后产物页关闭且 Board 可见', timeout: 30000 })
+  check('产物页「新建画布」：页面关闭，Board 可见', closed.artifacts === false && closed.board === true,
+    JSON.stringify(closed))
+  await shot(win, 'artifacts-new-canvas')
+  await closeBoard(win)
+
+  // —— 8.3 产物标签右键「画布模式」：新画布包含该产物节点（版本 = 标签上那一版） ——
+  await gotoArtifacts(win)
+  await clickEl(win, `.art-card[data-artifact-id="${seeded.page.id}"]`, 'HTML 产物卡片')
+  const tabInfo = await waitFor(() => hostDom(win)(`
+    const el = document.querySelector('.rtab.on')
+    if (!el) return null
+    const text = (el.textContent || '').trim()
+    const m = /v([0-9]+)/.exec(text)
+    return { text, version: m ? Number(m[1]) : 0 }
+  `), { label: 'HTML 产物标签', timeout: 30000 })
+  const tab = await waitFor(() => rectOf(win, '.rtab.on'), { label: '激活标签的位置', timeout: 15000 })
+  await realRightClick(win, tab.x, tab.y)
+  await sleep(250)
+  if (!(await hostDom(win)(`return !!document.querySelector('[data-ctx-canvas]')`))) {
+    // 与 openDesign 同一个兜底：sendInputEvent 的右键在部分 macOS 组合下不合成 contextmenu。
+    await hostDom(win)(`
+      const el = document.querySelector('.rtab.on')
+      if (!el) return false
+      const r = el.getBoundingClientRect()
+      el.dispatchEvent(new MouseEvent('contextmenu', {
+        bubbles: true, cancelable: true, button: 2, buttons: 2,
+        clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+      }))
+      return true
+    `)
+  }
+  await waitFor(() => hostDom(win)(`
+    const b = document.querySelector('[data-ctx-canvas]')
+    return !!b && !b.disabled
+  `), { label: '标签菜单「画布模式」', timeout: 15000 })
+  await shot(win, 'board-ctx-canvas-menu')
+  await clickEl(win, '[data-ctx-canvas]', '画布模式')
+  const wrapped = await waitFor(async () => {
+    const st = await boardState(win)
+    const arts = st.nodes.filter((n) => n.artifactId)
+    return st.page && arts.length === 1 && arts[0].artifactId === seeded.page.id ? st : null
+  }, { label: '画布模式打开新板且包含该产物', timeout: 30000 })
+  const wrappedArt = wrapped.nodes.filter((n) => n.artifactId)
+  check('画布模式：新画布只包含被右键的那一个产物节点', wrappedArt.length === 1 && wrappedArt[0].artifactId === seeded.page.id,
+    JSON.stringify(wrappedArt.map((n) => n.artifactId)))
+  check('画布模式：节点钉住的是标签上那一版',
+    tabInfo.version > 0 ? wrappedArt[0]?.version === tabInfo.version : (wrappedArt[0]?.version || 0) > 0,
+    `tab=${tabInfo.text} node=v${wrappedArt[0]?.version}`)
+  check('画布模式：新板标题带「画布」后缀', wrapped.title.includes('画布'), wrapped.title)
+  await shot(win, 'board-canvas-mode')
   await closeBoard(win)
 
   console.log(`\n${fails.length ? '❌' : '✅'} Board e2e：${fails.length ? `${fails.length} 项失败` : '全部通过'}`)
