@@ -312,9 +312,21 @@ function wbState(win) {
       visible: visible(g.querySelector('path.wb-arrow')),
     }))
     const editor = q('.wb-page textarea')
+    const kind = q('.wb-page [data-doc-kind]')
+    const newCanvasBtn = q('[data-whiteboard-new-canvas]')
     return {
       hasPage: !!page,
       hasCanvas: !!q('.wb-canvas'),
+      docKind: kind?.getAttribute('data-doc-kind') || '',
+      docKindText: (kind?.textContent || '').trim(),
+      docKindVisible: visible(kind),
+      newCanvas: newCanvasBtn
+        ? {
+          text: (newCanvasBtn.innerText || newCanvasBtn.textContent || '').trim(),
+          visible: visible(newCanvasBtn),
+          disabled: !!newCanvasBtn.disabled,
+        }
+        : null,
       headTitle: (q('.wb-head-title')?.textContent || '').trim(),
       headSub: (q('.wb-head-sub')?.textContent || '').trim(),
       topbarTitle: (q('.wb-title-text')?.textContent || '').trim(),
@@ -570,6 +582,16 @@ async function run(win) {
   check('工具条 .wb-toolbar 可见', first.toolbarVisible === true)
   check('缩放 .wb-zoom 可见', first.zoomVisible === true, first.zoom)
   check('初始缩放是 100%（场景自带 viewport，打开不 fit）', pctOf(first.zoom) === 100, first.zoom)
+  // 类型辨识（本次修复的主线）：白板页必须自己说清"我是白板"，并在顶栏给出一条**看得见
+  // 文字**的「新建画布」入口 —— 用户此前把它当成画布，于是既找不到新建画布、也找不到
+  // 「从产物添加」（白板本来就不支持产物节点）。判据只读产品自己的 DOM 钩子。
+  check('顶栏有类型标识且 data-doc-kind=whiteboard',
+    first.docKind === 'whiteboard' && first.docKindVisible === true,
+    JSON.stringify({ kind: first.docKind, text: first.docKindText, visible: first.docKindVisible }))
+  check('类型标识写的是「白板」（不是画布）', /白板|Whiteboard/i.test(first.docKindText), first.docKindText)
+  check('顶栏有带文字的「新建画布」按钮',
+    !!first.newCanvas && first.newCanvas.visible && /新建画布|New canvas/i.test(first.newCanvas.text),
+    JSON.stringify(first.newCanvas))
   await shot(win, 'whiteboard-open')
 
   console.log('\n[4/10] 真鼠标拖动卡片')
@@ -870,6 +892,49 @@ async function run(win) {
     JSON.stringify(alphaBack.cards.map((c) => `${c.id}:${c.title}`)))
   check('A 的磁盘场景也含 P0 文案（写的是 wb-a 那个文件）', fileHas(fileA, 'A2 P0'), fileA)
   check('B 的磁盘场景没被污染（不含 Alpha/P0）', !fileHas(fileB, 'Alpha') && !fileHas(fileB, 'P0'), fileB)
+
+  // [11] 白板 →「新建画布」→ 一块空白 Board。放在**最后**跑：它会新建产物并离开白板页，
+  // 前面那些白板断言（场景 / 保存 / 串号）都不该被它影响。
+  //
+  // 判据同样是产品自己的 DOM：
+  //   · 离开白板页 = `.wb-page` 变成 `.board-page`（同一套外壳，靠 data-board 分辨）；
+  //   · 「新板是空的」= 板上没有任何节点钩子（data-board-node-id / data-el-id）；
+  //   · 就绪探针用顶栏「从产物添加」的 disabled —— 它等于 store 的 ready，
+  //     不读它就会在 loading 的第一帧里"空板"通过（假绿）。
+  console.log('\n[11] 白板顶栏「新建画布」→ 空白 Board（不把当前白板塞成节点）')
+  const canvasEntry = await wbState(win)
+  check('新建画布前仍在白板页', canvasEntry.hasPage === true && canvasEntry.docKind === 'whiteboard')
+  await clickEl(win, '[data-whiteboard-new-canvas]', { label: '白板顶栏「新建画布」' })
+  const freshBoard = await waitFor(() => hostDom(win)(`
+    const q = (s) => document.querySelector(s)
+    const page = q('.board-page')
+    if (!page) return null
+    const add = q('[data-board-add-artifact]')
+    // ready 之前 add-artifact 是 disabled：等它可用 = 文档真的加载完了。
+    if (!add || add.disabled) return null
+    const kind = q('.board-page [data-doc-kind]')
+    const nodes = [...document.querySelectorAll('.board-page [data-board-node-id], .board-page .wb-el[data-el-id]')]
+    return {
+      hasBoardPage: true,
+      docKind: kind?.getAttribute('data-doc-kind') || '',
+      docKindText: (kind?.textContent || '').trim(),
+      addArtifactText: (add.innerText || add.textContent || '').trim(),
+      nodes: nodes.length,
+      nodeIds: nodes.map((el) => el.getAttribute('data-board-node-id') || el.getAttribute('data-el-id') || ''),
+      whiteboardGone: !q('.wb-page:not(.board-page)'),
+      title: (q('.board-page .wb-title-text, .board-page [data-field="title"]')?.textContent || '').trim(),
+    }
+  `), { label: '新建画布后进入 Board 页且文档就绪', timeout: 30000 })
+  check('点「新建画布」后进入的是 Board 页（不是留在白板）',
+    freshBoard.hasBoardPage === true && freshBoard.whiteboardGone === true,
+    JSON.stringify({ board: freshBoard.hasBoardPage, wbGone: freshBoard.whiteboardGone }))
+  check('新板顶栏类型标识是 board', freshBoard.docKind === 'board',
+    JSON.stringify({ kind: freshBoard.docKind, text: freshBoard.docKindText }))
+  check('新画布是空白的（0 个节点，当前白板没有被塞成节点）',
+    freshBoard.nodes === 0, JSON.stringify({ nodes: freshBoard.nodes, ids: freshBoard.nodeIds }))
+  check('新板顶栏「从产物添加」是带文字的按钮',
+    /从产物添加|Add from artifacts/i.test(freshBoard.addArtifactText), freshBoard.addArtifactText)
+  await shot(win, 'whiteboard-new-canvas')
 
   console.log(`\n${fails.length ? '❌' : '✅'} 白板 e2e：${fails.length ? `${fails.length} 项失败` : '全部通过'}`)
   if (fails.length) console.log(fails.map((f) => `  · ${f}`).join('\n'))

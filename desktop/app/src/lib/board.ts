@@ -127,6 +127,19 @@ export function emptyBoard(): BoardDoc {
 }
 
 /**
+ * 一块**空白**画布的线上文档（新建画布发给 bridge 的那份）。
+ *
+ * 必须显式带 `title`：bridge 在请求里没有 `board` 时自己写的默认文档是
+ * `{"schema":1,"nodes":[]}`，而渲染侧 `boardFromWire` 只把 `title` 是字符串的文档
+ * 当成合法 —— 新建出来的画布会直接显示「board.json 不是合法的画板文档」。
+ * 放进 board.ts（而不是 lib/boardCreate.ts）是为了它能在 Node 测试里与
+ * `boardFromWire` 做闭环，不必把 store/transport 拖进测试包。
+ */
+export function buildBlankCanvasDoc(title: string): BoardWireDoc {
+  return { schema: BOARD_SCHEMA, title: String(title ?? ''), nodes: [], edges: [] }
+}
+
+/**
  * 判别一个节点是不是 Artifact 节点。
  *
  * 只认 kind 而不是"有没有 artifact 字段"：字段可以手写、可以来自旧数据，判别键不行。
@@ -226,7 +239,11 @@ export function boardToWire(board: BoardDoc): BoardWireDoc {
  */
 export function boardFromWire(raw: unknown): BoardDoc | null {
   if (!isRecord(raw) || raw.schema !== BOARD_SCHEMA) return null
-  if (typeof raw.title !== 'string' || !Array.isArray(raw.nodes)) return null
+  // title 在存储契约里是**可缺省**的（Go 的 ValidateBoardDoc 只校验 schema/nodes，
+  // 空板常量就是 `{"schema":1,"nodes":[]}`）。这里跟同一条契约：缺省 = 空标题，
+  // 只有"给了但不是字符串"才是坏文档 —— 否则 bridge 自己写的空板会打不开。
+  if (raw.title !== undefined && typeof raw.title !== 'string') return null
+  if (!Array.isArray(raw.nodes)) return null
 
   const nodes: BoardNode[] = []
   for (const value of raw.nodes) {
@@ -275,7 +292,7 @@ export function boardFromWire(raw: unknown): BoardDoc | null {
   const viewport = readViewport(raw.viewport)
   return {
     schema: BOARD_SCHEMA,
-    title: raw.title,
+    title: typeof raw.title === 'string' ? raw.title : '',
     ...(typeof raw.subtitle === 'string' ? { subtitle: raw.subtitle } : {}),
     ...(viewport ? { viewport } : {}),
     nodes,
