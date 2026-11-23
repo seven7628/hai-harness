@@ -5,7 +5,7 @@ import { useT, useLang } from '../i18n'
 import { bridge } from '../lib/bridge'
 import { copyText } from '../lib/clipboard'
 import { BOARD_ARTIFACT_MIME, encodeBoardDrag } from '../lib/boardDrag'
-import { createCanvas } from '../lib/boardCreate'
+import { createCanvas, shouldCloseArtifactsAfterCreate } from '../lib/boardCreate'
 import { fmtBytesShort } from '../lib/format'
 import PageHead from './PageHead'
 import ConfirmModal from './ConfirmModal'
@@ -108,11 +108,15 @@ export default function ArtifactsPage() {
   }, [refreshArtifacts])
 
   const newCanvas = async (): Promise<void> => {
-    if (canvasBusy) return
+    // 只读工作区：按钮已 disabled，这里再挡一次（键盘/脚本也不该发出必被拒的写命令）。
+    if (canvasBusy || artifacts.readonly) return
     setCanvasBusy(true)
     try {
-      // 成败都由 createCanvas 发 toast（失败带原因）；成功时它直接打开新画布。
-      await createCanvas()
+      const r = await createCanvas()
+      // 成功才关页：Board 是在产物页**下面**打开的（openArtifactTab），不关页就永远被
+      // 全屏的产物页盖住，用户以为"点了没反应"。失败留在原页 —— 用户还有上下文和重试入口。
+      // 判定在 lib/boardCreate（那条分支有 Node 测试钉着）。
+      if (shouldCloseArtifactsAfterCreate(r)) closeArtifacts()
     } finally {
       setCanvasBusy(false)
     }
@@ -358,7 +362,7 @@ export default function ArtifactsPage() {
               data-artifacts-new-canvas="1"
               title={t('bd.canvas.blank')}
               aria-busy={canvasBusy || undefined}
-              disabled={canvasBusy}
+              disabled={canvasBusy || artifacts.readonly}
               onClick={() => void newCanvas()}
             >
               <Plus size={13} />

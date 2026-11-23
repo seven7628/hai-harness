@@ -18,6 +18,7 @@ import { getTransport } from '../transport'
 import { useAppStore } from '../store/useAppStore'
 import { useBoardStore } from '../store/useBoardStore'
 import type { BoardEdge, BoardWireDoc, BoardWireNode } from './board'
+import type { ArtifactListItem } from '../transport/types'
 
 /** 画布上那个产物节点的引用（版本已解析成具体数字：0 = 跟随最新，>0 = 钉住）。 */
 export interface CanvasNodeRef {
@@ -42,6 +43,60 @@ export interface CreateCanvasResult {
   ok: boolean
   id?: string
   error?: string
+}
+
+/**
+ * 画布显示名（切换器按钮 / 菜单项共用）。
+ *
+ * 判定顺序是这条 P1 的核心：**当前**画布的真相是 Board **文档标题** —— 顶栏就地编辑改的
+ * 就是它，产物标题不会跟着变（产物标题只在产物页/产物卡片上改）。所以当前画布必须
+ * `docTitle → 产物标题 → 未命名画布`，否则用户把「未命名画布」改名成「产品评审」之后，
+ * 切换器还显示旧产物名，看起来像"没改成功"。
+ *
+ * 其它画布没有文档标题可读（store 里只有当前这块板），继续用列表里的产物标题；
+ * 任何情况下都不返回空串（空白按钮比旧名字更糟）。
+ */
+export function canvasLabel(opts: {
+  /** 是不是当前打开的那块画布。 */
+  current: boolean
+  /** 当前 Board 的文档标题（只有 current=true 时才有意义）。 */
+  docTitle?: string
+  /** 列表里的产物标题。 */
+  artifactTitle?: string
+  /** 最后兜底（i18n 的「未命名画布」）。 */
+  fallback: string
+}): string {
+  const doc = String(opts.docTitle ?? '').trim()
+  const artifact = String(opts.artifactTitle ?? '').trim()
+  const name = opts.current ? doc || artifact : artifact
+  return name || String(opts.fallback ?? '').trim()
+}
+
+/**
+ * 产物页「新建画布」成功后是否关闭产物页。
+ *
+ * 抽成一个函数只为一件事：这条分支要能进 Node 测试（组件级测试得拉 React/jsdom）。
+ * 成功 → 关页（Board 是在产物页**下面**打开的，不关页就永远被盖住）；失败 → 留在原页
+ * （用户还有上下文与重试入口，先关页等于把失败现场一起收走）。
+ */
+export function shouldCloseArtifactsAfterCreate(result: { ok: boolean }): boolean {
+  return result.ok === true
+}
+
+/**
+ * 画布切换器用的列表：优先用切换器**自己拉的** Board 列表（`type=board`，不受产物页
+ * q/type 筛选影响），拉取失败（null）时回退到产物页那份列表里过滤出的 Board。
+ *
+ * 为什么必须分开取：`artifacts.items` 是**服务端过滤后**的结果。用户在产物页把类型
+ * 筛成 HTML 之后，那份列表里一块 Board 都没有 —— 切换器跟着它读就会"当前画布也不见了"，
+ * 用户连切回去都做不到。列表来源是这里唯一需要判断的事，所以做成纯函数（可测）。
+ */
+export function resolveCanvasList(
+  own: readonly ArtifactListItem[] | null,
+  pageItems: readonly ArtifactListItem[],
+): readonly ArtifactListItem[] {
+  if (own) return own
+  return pageItems.filter((a) => a.type === 'board')
 }
 
 /** 画布节点的默认位置/尺寸（世界坐标）：与 store.addArtifact 的落点同一量级。 */
