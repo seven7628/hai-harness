@@ -1709,10 +1709,11 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 
 | ID | 范围 | worktree / branch | 子智能体 | 状态 | 交付 |
 |---|---|---|---|---|---|
-| P0-A | Board schema 2：artifact viewport/label、variant/groups、schema 1↔2、bridge get/save | `.go-code/worktrees/p0-schema2` / `p0-schema2` | task-69bfsett | **已验收，待同批合并** | `1c2920c` |
+| P0-A | Board schema 2：artifact viewport/label、variant/groups、schema 1↔2、bridge get/save | 已合并 | task-69bfsett | **已合并** | `1c2920c` |
 | P0-B | 整页快照服务：CDP full-page、WebP/1x/≤8MB、缓存/LRU、batch、IPC/preload | `.go-code/worktrees/p0-snapshot` / `p0-snapshot` | task-enhw4bxa | **已合并** | `9f8f9e5`（子 `b4791d2`） |
-| P0-C | 前端接入：schema 2 读取/写入、node viewport、初始 frame 比例、整页快照、contain、缓存键 | `.go-code/worktrees/p0-frontend` / `p0-frontend` | task-k5z74heh | **C1 已回传，契约修补中** | `b3a697f` |
-| P0-D | 原生 E2E + 验收：整页尺寸、桌面/手机并排、缩放 50/100/200、无自动撑满 | `.go-code/worktrees/p0-integration` / `p0-integration` | 待派 | 未开始 | — |
+| P0-C | 前端接入：schema 2 读取/写入、node viewport、初始 frame 比例、整页快照、contain、缓存键 | 已合并 | task-k5z74heh | **C1 已合并** | `151d35d` |
+| P0-C2 | 设备预设/视口 UI、Fit/Fit/Responsive、`schemaUpgraded` 转发 | 待建 | 待派 | 下一步 | — |
+| P0-D | 原生 E2E + 验收：整页尺寸、桌面/手机并排、缩放 50/100/200、无自动撑满 | 待 C2 | 待派 | 未开始 | — |
 
 **P0-B 验收（2026-11-23 06:21）**
 
@@ -1722,19 +1723,19 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 当前**只提供通道，未接画布 UI**。P0-C 必须用 `artifactSnapshot(path)` → 小图 `dataUrl` 或 `fs:read-image`（≤8MB，含 WebP）；本期不给 `hai-media://` URL。
 - P0-B 已知边界（P0-C 集成时验证/记录）：① 渲染源是工作区源码树，不是 vN blob；② 横向溢出不加宽，输出宽固定 `viewport.w`；③ 页面跳转被拒绝；④ 多实例同工作区只靠进程内锁；⑤ 懒加载图片/字体是否已全部落定需真实页面验收。
 
-**P0-C1 验收（2026-11-23 06:47，待契约修补后合并）**
+**P0-C1 验收（2026-11-23 06:49，已合并进 main `b95a278`）**
 
-- 分支 `p0-frontend` 提交 `b3a697f`；`test:board` 263、`test:board-store` 45、`test:board-ops` 25/113、`test:board-ask` 13/58、`test:board-a11y` 33、`test:board-gesture` 48；tsc 两套通过；`vite build` 通过。
+- 分支 `p0-frontend` 最终提交 `151d35d`；`test:board` 276、`test:board-store` 45、`test:board-ops` 25/113、`test:board-ask` 13/58、`test:board-a11y` 33、`test:board-gesture` 48；tsc 两套、`vite build` 通过。
 - 完整实现 schema 2 读取/写 2、整页快照 + `contain`、快照失败回退封面、初始 frame 按 documentHeight、快照缓存/去重。
 - Review 发现并已派回修：`dpr:0` 兼容、`version` 必须整数、group `members` 缺省、`capture=viewport` 转 full 时 dpr 归 1。
 - `test:board-create` 的 `空白画布不带 board` 是 main 上既有失败，不作为本批回归。
-- `schemaUpgraded` 在 Electron 转发层被丢掉（前端不依赖它，P0-D 若要断言需补）。
+- `schemaUpgraded` 在 Electron 转发层被丢掉（前端不依赖它，P0-D 若要断言需补；归 P0-C2）。
 
-**P0-A 验收（2026-11-23 06:30，未单独合并）**
+**P0-A 验收（2026-11-23 06:30，已随整合批合并进 main `b95a278`）**
 
 - `go test ./artifacts` 通过；`go test ./desktop/bridge -run 'Board|Artifact' -count=1` 通过；`go vet ./artifacts ./desktop/bridge` 干净。
 - schema 1 可读、schema 2 可读；保存统一写 2；`board_get` 返回原样字节 + `schemaUpgraded`；schema 1 文档带 schema 2 字段被拒；`BOARD_SCHEMA_NEWER` 独立错误码。
-- **不单独进 main**：当前前端仍只认 schema 1；必须与 P0-C 同批合并（见合并纪律 5）。
+- 已与 P0-C1 同批合并（见合并纪律 5），未单独进 main。
 - 明确延后：groups 的 workspace 归属校验（纯函数没有 workspace 上下文）；工具层 `board_apply` 的 schema-newer 码仍映射为 `INVALID_ARG`；矩阵组重复坐标冲突留 P2。
 
 **合并纪律**
@@ -1752,6 +1753,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-23 06:24：P0-C1 前端整页接入派单（`p0-frontend` / task-k5z74heh）；P0-A 仍待回传，P0-C1 不依赖 Go 改动但合并需与 A 同批。
 - 2026-11-23 06:30：P0-A 验收（`1c2920c`，未合并）；schema 1/2、统一写 2、`schemaUpgraded`、schema-newer 码全部通过；等 P0-C1 后建 integration 同批合并。
 - 2026-11-23 06:47：建立 `p0-integration`（`6464228`）并合入 P0-A；P0-C1 回传后把契约修补派回原 task；P0-D 待整批合并后派。
+- 2026-11-23 06:53：P0-A + P0-C1 整批合并进 main（`b95a278`）；Go/Board/snapshot/native board e2e 全绿；下一批 P0-C2 设备预设与视口 UI。
 
 ### 12.3 后续（不在本次交付）
 
