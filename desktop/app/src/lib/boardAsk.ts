@@ -20,7 +20,7 @@
 // `board_apply` 仍然保留给"用户明确要求直接应用"的场景 —— prompt 里必须写清楚这条
 // 边界，否则模型会两边都调，一次提案变成两次写盘。
 
-import { boardFromWire, isArtifactNode, type BoardDoc, type BoardNode } from './board'
+import { BOARD_SCHEMA, boardFromWire, isArtifactNode, type BoardDoc, type BoardNode } from './board'
 import type { BoardElementOp, BoardOp } from './boardOps'
 import type { SelectionRef } from './boardSelection'
 
@@ -252,7 +252,9 @@ function framePatch(v: unknown): { x?: number; y?: number; w?: number; h?: numbe
  * 同一种形状，各写一遍就会出现"存进去的能显示、提案加的不显示"。
  */
 function nodeFromWire(raw: Record<string, unknown>): BoardNode | null {
-  return boardFromWire({ schema: 1, title: '', nodes: [raw], edges: [] })?.nodes[0] ?? null
+  // 包一份**当前** schema 的最小文档：提案里的节点是 schema 2 形状（可能带 viewport /
+  // label / variant），套 schema 1 会被"旧文档不许出现新字段"那条闸拒掉。
+  return boardFromWire({ schema: BOARD_SCHEMA, title: '', nodes: [raw], edges: [] })?.nodes[0] ?? null
 }
 
 /**

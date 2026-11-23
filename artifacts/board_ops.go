@@ -126,8 +126,9 @@ func DecodeBoardOps(raw json.RawMessage) ([]BoardOp, error) {
 // ApplyBoardOps 把一组 BoardOp 应用到一份 Board 文档上（纯函数）。
 //
 // 契约：
-//   - raw 必须是一份合法的 BoardDoc（先过 ValidateBoardDoc；不合法 → error，fail
-//     closed，一条 op 都不试 —— 坏文档上做相对编辑只会得到另一份坏文档）；
+//   - raw 必须是一份合法的 BoardDoc（先过 DecodeBoardDoc：校验 + 归一成 schema 2；
+//     不合法 → error，fail closed，一条 op 都不试 —— 坏文档上做相对编辑只会得到
+//     另一份坏文档）；
 //   - 单条 op 的语义问题**不抛**，进 skipped（`ops[i] <op>: <原因>`），其余继续；
 //   - 一条都没应用上 → 返回 (nil, 0, skipped, nil)：调用方据此回 BAD_REQUEST，而不是
 //     把"什么都没变"当成成功写一版新文档；
@@ -135,19 +136,18 @@ func DecodeBoardOps(raw json.RawMessage) ([]BoardOp, error) {
 //     失败返回 error，绝不把坏文档交给调用方；
 //   - 不 mutate raw，也不 mutate ops（节点里的 artifact 指针会深拷贝一份）。
 func ApplyBoardOps(raw []byte, ops []BoardOp) (out []byte, applied int, skipped []string, err error) {
-	if verr := ValidateBoardDoc(raw); verr != nil {
-		return nil, 0, nil, fmt.Errorf("现有 Board 不合法: %w", verr)
+	// 解码一次同时完成两件事：校验 + 归一成 schema 2 形状（schema 1 板在内存里升级，
+	// 见 DecodeBoardDoc）。所以下面写出的新文档**总是 schema 2** —— 对一份旧板做一次
+	// 相对编辑就是一次升版，而内容不变（计划 §2.10 统一写 2）。
+	doc, derr := DecodeBoardDoc(raw)
+	if derr != nil {
+		return nil, 0, nil, fmt.Errorf("现有 Board 不合法: %w", derr)
 	}
 	if len(ops) == 0 {
 		return nil, 0, nil, fmt.Errorf("%w: ops 为空（至少一条）", ErrBoardOpInvalid)
 	}
 	if len(ops) > BoardMaxOps {
 		return nil, 0, nil, fmt.Errorf("%w: 一次最多 %d 条 op（收到 %d）", ErrBoardOpInvalid, BoardMaxOps, len(ops))
-	}
-	var doc BoardDoc
-	if uerr := json.Unmarshal(raw, &doc); uerr != nil {
-		// ValidateBoardDoc 已经解过一遍，走到这里说明 raw 在两次调用之间被改了。
-		return nil, 0, nil, fmt.Errorf("现有 Board 不合法: %w: %v", ErrBoardInvalid, uerr)
 	}
 
 	skipped = make([]string, 0)

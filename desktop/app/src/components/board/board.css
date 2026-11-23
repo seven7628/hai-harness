@@ -224,6 +224,26 @@
   opacity: 0.75;
 }
 
+/* 快照失败时（退回封面）右上角的那条说明：必须能看见，但不能盖住整个画面。
+   固定在右上、半透明纸底、单行省略；点它不拦手势（pointer-events:none）。 */
+.board-node-shot-fail {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  max-width: calc(100% - 12px);
+  padding: 2px 6px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, #ff8f7a 38%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--paper) 82%, transparent);
+  color: #ffb4a8;
+  font-size: 10.5px;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 /* —— 节点生命周期（P1-6）——
  *
  * 三件事只在卡片上做：角标（说清是什么状态）、动作（说清怎么修）、忙碌态（说清在跑）。

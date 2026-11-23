@@ -10,7 +10,9 @@
 //   7. published：**不写节点版本**（A2 / G4），只丢封面 + 提示；Board 自己且 dirty 时只提示不重载；
 //   8. close：ready+dirty 才保存；cover 按 (id,version) 缓存；
 //   9. P0-4 follow latest：focusNode 解析 latest 后才开标签（拿不到就留在板上报错）、
-//      发布回执不把 follow 节点钉住、restoreVersion 把旧版发布成新版本。
+//      发布回执不把 follow 节点钉住、restoreVersion 把旧版发布成新版本；
+//  10. P0-C1 整页快照：按 effective version + 视口缓存、path→fsReadImage、失败不重试、
+//      发布按 artifact 前缀失效、首帧比例只改"仍是自动首帧"的节点且不进撤销栈。
 //
 // 用法：node scripts/test-board-store.mjs
 // 注意：还没接进 package.json（本次不改 package），需要时加一条 `test:board-store` 即可。
@@ -72,13 +74,23 @@ await build({
 })
 const { useBoardStore, notifyBoardPublished, notifyBoardTabClosed, notifyBoardNodeRebase, useAppStore, tabScopeKey } = require(outfile)
 
-const calls = { get: [], save: [], cover: [], detail: [], dup: [] }
+const calls = { get: [], save: [], cover: [], detail: [], dup: [], snapshot: [], image: [] }
 let getImpl = async () => ({ ok: false, error: 'no get' })
 let saveImpl = async (req) => ({ ok: true, version: (req.baseVersion ?? 0) + 1, versionId: 'vid' })
 // 健康检查（P1-6）走的是 artifactGet：默认给一份"什么都正常"的回包，
 // 每个用例按需覆盖（按 (id, version) 分发）。
 let detailImpl = async (req) => detailOk(req.id, 3, { entries: ['index.html'], entry: 'index.html' })
 let coverImpl = async () => ({ ok: true, dataUrl: 'data:image/png;base64,AAA' })
+let snapshotImpl = async (req) => ({
+  ok: true,
+  dataUrl: 'data:image/webp;base64,SSS',
+  width: req.viewport.w,
+  height: 3000,
+  documentHeight: 3000,
+  dpr: req.viewport.dpr,
+  cached: false,
+})
+let imageImpl = async () => ({ ok: true, dataUrl: 'data:image/webp;base64,RRR', mime: 'image/webp' })
 let dupImpl = async (req) => ({ ok: true, id: 'art_copy', entry: 'artifacts/a-copy/board.json', title: req.title, version: 1, versionId: 'copy1' })
 globalThis.__BOARD_TRANSPORT__ = {
   artifactBoardGet: (req) => { calls.get.push(req); return getImpl(req) },
@@ -86,6 +98,8 @@ globalThis.__BOARD_TRANSPORT__ = {
   artifactBoardDuplicate: (req) => { calls.dup.push(req); return dupImpl(req) },
   artifactCover: (req) => { calls.cover.push(req); return coverImpl(req) },
   artifactGet: (req) => { calls.detail.push(req); return detailImpl(req) },
+  artifactSnapshot: (req) => { calls.snapshot.push(req); return snapshotImpl(req) },
+  fsReadImage: (req) => { calls.image.push(req); return imageImpl(req) },
 }
 
 /** 产物详情回包（形状与 electron main 搬过来的 ArtifactGetReply 一致）。 */
@@ -133,10 +147,22 @@ function reset() {
   calls.cover.length = 0
   calls.detail.length = 0
   calls.dup.length = 0
+  calls.snapshot.length = 0
+  calls.image.length = 0
   dupImpl = async (req) => ({ ok: true, id: 'art_copy', entry: 'artifacts/a-copy/board.json', title: req.title, version: 1, versionId: 'copy1' })
   // 每个用例默认回到"一切正常"：需要坏状态的用例自己覆盖 detailImpl / coverImpl。
   detailImpl = async (req) => detailOk(req.id, 3, { entries: ['index.html'], entry: 'index.html' })
   coverImpl = async () => ({ ok: true, dataUrl: 'data:image/png;base64,AAA' })
+  snapshotImpl = async (req) => ({
+    ok: true,
+    dataUrl: 'data:image/webp;base64,SSS',
+    width: req.viewport.w,
+    height: 3000,
+    documentHeight: 3000,
+    dpr: req.viewport.dpr,
+    cached: false,
+  })
+  imageImpl = async () => ({ ok: true, dataUrl: 'data:image/webp;base64,RRR', mime: 'image/webp' })
   openCalls = []
   maximized = []
   activated = []
@@ -627,13 +653,26 @@ test('添加节点：固定版本 / 跟随最新 / 非法版本（P1-5 的版本
   assert.ok(pinned, '固定版本应加成功')
   const n1 = st().board.nodes.find((n) => n.id === pinned)
   assert.equal(n1.artifact.version, 3, '固定版本原样写进文档')
-  assert.deepEqual(n1.frame, { x: 160, y: 140, w: 480, h: 320 }, '落点按中心 480×320 换算（不是固定中心）')
+  assert.deepEqual(n1.frame, { x: 200, y: 175, w: 400, h: 250 },
+    '落点按中心 + 缺省桌面视口比例换算（400×250，不是写死 480×320）')
+  assert.deepEqual(n1.artifact.viewport, { w: 1440, h: 900, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 },
+    '没给视口 → 缺省桌面预设 1440×900（整页 1x）')
+  const phone = { w: 393, h: 852, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 }
+  const phoneId = st().addArtifactNode({ artifactId: 'art_x', version: 2, entry: 'index.html', viewport: phone }, at)
+  const phoneNode = st().board.nodes.find((n) => n.id === phoneId)
+  assert.deepEqual(phoneNode.frame, { x: 239, y: -49, w: 322, h: 698 },
+    '给了手机视口 → 首帧按 393:852 比例（322×698）')
+  assert.deepEqual(phoneNode.artifact.viewport, phone, '视口原样写进文档')
+  const beforeBadViewport = st().board.nodes.length
+  assert.equal(st().addArtifactNode({ artifactId: 'art_x', version: 2, entry: 'index.html', viewport: { w: 9999, h: 900 } }, at), '',
+    '非法视口拒绝添加（不静默变成桌面预设）')
+  assert.equal(st().board.nodes.length, beforeBadViewport, '非法视口的添加不写文档')
 
   const follow = st().addArtifactNode({ artifactId: 'art_x', version: 0, entry: 'index.html' }, at)
   assert.ok(follow, '跟随最新（version=0）也是合法添加')
   const n2 = st().board.nodes.find((n) => n.id === follow)
   assert.equal(n2.artifact.version, 0, '0 = follow latest，不被悄悄改成具体版本')
-  assert.equal(st().board.nodes.length, 4, '两次添加都进了文档（seed 2 + 新 2）')
+  assert.equal(st().board.nodes.length, 5, '三次添加都进了文档（seed 2 + 固定 + 跟随 + 手机视口）')
 
   const before = st().board.nodes.length
   assert.equal(st().addArtifactNode({ artifactId: 'art_x', version: -1, entry: 'index.html' }, at), '',
@@ -943,6 +982,108 @@ test('onLivePublished：只提示有新版本，不自动跳（Q2）', async () 
   // 别的产物发布：与这个会话无关
   st().onLivePublished('art_other', 2)
   assert.equal(st().live.error?.message, '9')
+})
+
+test('快照：按 effective version + 视口缓存；path 回执走 fsReadImage；失败不自动重试', async () => {
+  reset()
+  await openA()
+  const viewport = { w: 393, h: 852, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 }
+  const first = await st().loadSnapshot({ artifactId: 'art_x', version: 3, entry: 'index.html', viewport, scheme: 'light' })
+  assert.ok(first && first.dataUrl.startsWith('data:image/webp'), '拿到可直接渲染的 data URL')
+  assert.equal(calls.snapshot.length, 1, '发了一次快照请求')
+  assert.equal(calls.snapshot[0].workspace, '/ws', 'workspace 来自当前板（不靠调用方传）')
+  assert.equal(calls.snapshot[0].version, 3, 'version 是解析后的 effective（不是 0）')
+  assert.equal(calls.snapshot[0].viewport.capture, 'full', '请求一律整页（P0 通道只产出 full）')
+  assert.equal(calls.snapshot[0].scheme, 'light', 'theme scheme 透传')
+
+  const again = await st().loadSnapshot({ artifactId: 'art_x', version: 3, entry: './index.html', viewport, scheme: 'light' })
+  assert.equal(again, first, '同键命中缓存（入口归一化后仍是同一把键）')
+  assert.equal(calls.snapshot.length, 1, '缓存命中不再打 IPC')
+
+  assert.equal(await st().loadSnapshot({ artifactId: 'art_x', version: 0, entry: 'index.html', viewport, scheme: 'light' }), null,
+    'version 0（未解析的 follow latest）不发请求')
+  assert.equal(calls.snapshot.length, 1, 'version 0 不产生 IPC')
+
+  // 产物发布 → 该产物的所有版本快照作废（旧图不能挂在新版本号上）
+  notifyBoardPublished('art_x', 4)
+  assert.equal(Object.keys(st().snapshots).length, 0, '产物发布后快照按 artifact 前缀清空')
+
+  // 只有 path 的回执：fsReadImage 把落盘图读成 data URL（整页图 >1.2MB 时不走 dataUrl）
+  snapshotImpl = async () => ({
+    ok: true,
+    path: '/ws/.artifacts/art_x/v4/snapshots/a.webp',
+    width: 393,
+    height: 3100,
+    documentHeight: 3100,
+    dpr: 1,
+  })
+  const v4 = await st().loadSnapshot({ artifactId: 'art_x', version: 4, entry: 'index.html', viewport, scheme: 'light' })
+  assert.equal(calls.image.length, 1, '没有 dataUrl 时用落盘 path 读图')
+  assert.equal(calls.image[0].workspace, '/ws', '读图也必须带 workspace（主进程按它做路径闸）')
+  assert.equal(calls.image[0].path, '/ws/.artifacts/art_x/v4/snapshots/a.webp')
+  assert.ok(v4 && v4.dataUrl === 'data:image/webp;base64,RRR', '读回来的图进缓存')
+  assert.equal(v4.documentHeight, 3100, '整页高度带回来（首帧比例要用）')
+
+  // 深色主题是另一个键（同一版本两张图）
+  snapshotImpl = async () => ({
+    ok: true,
+    dataUrl: 'data:image/webp;base64,DDD',
+    width: 393,
+    height: 3100,
+    documentHeight: 3100,
+    dpr: 1,
+  })
+  const dark = await st().loadSnapshot({ artifactId: 'art_x', version: 4, entry: 'index.html', viewport, scheme: 'dark' })
+  assert.ok(dark && calls.snapshot.filter((r) => r.version === 4).length === 2, '换 scheme = 新键 → 重新取图')
+  assert.equal(Object.keys(st().snapshots).length, 2, '浅色与深色两张图并存（切回主题不用重截）')
+
+  // 失败：记录原因、不自动重试、不删其它版本的缓存
+  snapshotImpl = async () => ({ ok: false, code: 'SNAPSHOT_TIMEOUT', message: '截图超时（20s）' })
+  const bad = await st().loadSnapshot({ artifactId: 'art_x', version: 5, entry: 'index.html', viewport, scheme: 'light' })
+  assert.equal(bad, null, '失败返回 null（UI 兜底封面 + 「快照失败」）')
+  const errKey = Object.keys(st().snapshotErrors)[0] ?? ''
+  assert.ok(errKey.startsWith('art_x|5|'), '失败按缓存键记账（同一把键）')
+  assert.equal(st().snapshotErrors[errKey], '截图超时（20s）', '失败原因保留（card 的 title 用）')
+  await st().loadSnapshot({ artifactId: 'art_x', version: 5, entry: 'index.html', viewport, scheme: 'light' })
+  assert.equal(calls.snapshot.filter((r) => r.version === 5).length, 1, '失败不自动重试')
+  assert.equal(Object.keys(st().snapshots).length, 2, '失败不影响其它版本的缓存')
+
+  // 关板释放整页图（重新打开按新键重取；主进程落盘缓存仍然命中，不重截）
+  st().closeBoard()
+  assert.deepEqual(st().snapshots, {}, '关板清空快照缓存')
+  assert.deepEqual(st().snapshotErrors, {}, '关板清空失败记录')
+})
+
+test('首帧比例：整页图回来才调；只改自动首帧；手缩过的永不动；不进撤销栈', async () => {
+  reset()
+  await openA()
+  const at = { x: 400, y: 300 }
+  const id = st().addArtifactNode({ artifactId: 'art_x', version: 3, entry: 'index.html' }, at)
+  const before = st().board.nodes.find((n) => n.id === id)
+  assert.deepEqual(before.frame, { x: 200, y: 175, w: 400, h: 250 }, '创建时按桌面视口比例给首帧')
+
+  const pastBefore = st().past.length
+  assert.equal(st().applyInitialSnapshotAspect(id, 0), false, 'documentHeight 非法 → 不动（不猜着缩放）')
+  assert.equal(st().applyInitialSnapshotAspect(id, 3000), true, '仍是自动首帧 → 按整页比例调整')
+  const after = st().board.nodes.find((n) => n.id === id)
+  assert.deepEqual({ w: after.frame.w, h: after.frame.h }, { w: 400, h: 833 },
+    '宽保持基准 400，高 = 400 × 3000 / 1440（viewport.w : documentHeight）')
+  assert.ok(Math.abs(after.frame.x + after.frame.w / 2 - 400) <= 0.5, 'x 中心不变（围着落点长）')
+  assert.ok(Math.abs(after.frame.y + after.frame.h / 2 - 300) <= 0.5, 'y 中心不变')
+  assert.equal(st().past.length, pastBefore, '自动比例不进撤销栈')
+  assert.equal(st().dirty, true, '比例改动标脏（走正常保存，不丢）')
+  assert.equal(st().applyInitialSnapshotAspect(id, 9000), false,
+    '已经不是自动首帧 → 后续快照不再改 frame（不来回跳）')
+
+  // 手缩过（哪怕尺寸巧合） → 永不再自动改
+  const id2 = st().addArtifactNode({ artifactId: 'art_y', version: 1, entry: 'index.html' }, at)
+  st().setNodeFrame(id2, { x: 0, y: 0, w: 333, h: 444 })
+  assert.equal(st().applyInitialSnapshotAspect(id2, 3000), false, '用户手缩过 → 不自动改')
+  const manual = st().board.nodes.find((n) => n.id === id2)
+  assert.deepEqual(manual.frame, { x: 0, y: 0, w: 333, h: 444 }, '手缩的尺寸原样保留')
+
+  // 非 Artifact 节点 / 不存在的 id 都是 no-op（不抛、不写文档）
+  assert.equal(st().applyInitialSnapshotAspect('missing', 3000), false, '不存在的节点 → false')
 })
 
 /** 读 liveByBoard（测试辅助：键 = boardId）。 */

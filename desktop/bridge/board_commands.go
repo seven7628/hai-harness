@@ -4,7 +4,7 @@ package main
 //
 // 三条命令是 Board 文档（board.json）与版本库的全部接触面：
 //
-//	artifact_cmd_board_get   {workspace,id,version?}                        → {ok,id,version,versionId,entry,board}
+//	artifact_cmd_board_get   {workspace,id,version?}                        → {ok,id,version,versionId,entry,board,schemaUpgraded}
 //	artifact_cmd_board_save  {workspace,id,base_version?,board,session_id?}  → {ok,version,versionId,entry}
 //	artifact_cmd_board_apply {workspace,id,base_version?,ops,session_id?}    → {ok,version,versionId,entry,applied,skipped}
 //
@@ -16,6 +16,13 @@ package main
 // get/save 是 Phase 1 的整份文档读写；apply 是 Phase 4 的结构化编辑（BoardOp 在
 // artifacts/board_ops.go，纯函数）。前端靠 artifact_cmd_preview 的 design.type=board
 // 分流到 Workbench。
+//
+// **schema 1 / 2**（计划 §2.3 / §2.10）：三条命令都**读** 1 与 2。写盘：
+//   - save 与 apply 一律写 schema 2（save 的 prepareSave = BoardDocToSchema2，apply 的
+//     出口在 ApplyBoardOps 里归一）—— 这是"统一写 2"的落点；
+//   - board_create 的空白板直接是 2；带 payload 的 create / board_duplicate 保留调用方
+//     字节原样（导入契约），下一次 save 才升 2。
+// 读到比 2 新的文档 → BOARD_SCHEMA_NEWER（升级客户端，绝不降级写回）。
 
 import (
 	"encoding/json"
@@ -35,11 +42,16 @@ import (
 // 前端按缺省值兜底 —— 节点/边的引用一旦缺失，画布会静默少东西，用户再保存就把坏
 // 文档固化了。所以 get 失败回 BOARD_INVALID，前端应提示"这一版 Board 坏了"。
 var boardDocCommand = artifactDocCommand{
-	typ:          artifacts.TypeBoard,
-	file:         artifacts.BoardFile,
-	rootFor:      artifacts.BoardRootFor,
-	validateGet:  artifacts.ValidateBoardDoc,
-	validateSave: artifacts.ValidateBoardDoc,
+	typ:         artifacts.TypeBoard,
+	file:        artifacts.BoardFile,
+	rootFor:     artifacts.BoardRootFor,
+	validateGet: artifacts.ValidateBoardDoc,
+	// save 走 prepareSave（BoardDocToSchema2）：它一趟解码完成校验 + 把 schema 1 升成 2。
+	// 不设 validateSave 是刻意的 —— 两个钩子同时存在时，很容易出现"校验的是 A 字节、
+	// 写盘的是 B 字节"（这里 A/B 就差 schema 一个数字，但那正是本轮要统一的东西）。
+	prepareSave:  artifacts.BoardDocToSchema2,
+	getExtra:     boardGetExtra,
+	newerCode:    codeBoardSchemaNewer,
 	entryOK:      artifacts.IsBoardEntry,
 	label:        " Board", // 前导空格是排版：中文文案里"不是Board"要写成"不是 Board"
 	getNoun:      " Board 文档",
@@ -52,11 +64,31 @@ var boardDocCommand = artifactDocCommand{
 	invalidCode:  codeBoardInvalid,
 }
 
+// boardGetExtra board_get 回执里的 schemaUpgraded（计划 §4.6.4）。
+//
+// 语义只有一个：**回来的这份字节是 schema 1**，也就是这块板还没升到 2。读是兼容的
+// （前端 boardFromWire 接受 1 与 2，读到 1 就在内存里升），下一次 save 会写 2（bridge
+// 的 prepareSave 负责）。为什么不在 get 里就把字节改成 2 再回给前端：get 的承诺是
+// "版本里是什么就回什么"（不重编码，否则保存时会出现用户没改过的整份 diff），而"要不要
+// 升级"是前端的决定 —— 它也可能只是想只读展示。
+//
+// 字段名 camelCase，与前端 ArtifactBoardGetReply.schemaUpgraded 对齐。
+func boardGetExtra(raw []byte) (map[string]any, error) {
+	schema, err := artifacts.BoardDocSchema(raw)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"schemaUpgraded": schema == artifacts.BoardSchemaLegacy}, nil
+}
+
 // artifactCmdBoardGet `artifact_cmd_board_get`：读一个 Board 版本的文档（只读）。
 //
 // 失败码：NOT_FOUND（产物不在/不属于工作区）、BAD_REQUEST（不是 board 类型）、
 // VERSION_GONE（版本被回收）、BOARD_NOT_FOUND（这一版没有 board.json）、
-// BOARD_INVALID（文件在但不是合法 BoardDoc）。
+// BOARD_INVALID（文件在但不是合法 BoardDoc）、BOARD_SCHEMA_NEWER（schema 比本进程新）。
+//
+// 回执多一个 schemaUpgraded：true = 这份字节是 schema 1（读兼容，下次保存写 2），
+// false = 已经是 schema 2。见 boardGetExtra。
 //
 // 回执里的 board 是版本快照里的**原样字节**（json.RawMessage）：不重排、不缩进，
 // 前端保存时才不会出现"整份文件都变了"的假 diff。
@@ -66,9 +98,14 @@ func (m *manager) artifactCmdBoardGet(c command) {
 
 // artifactCmdBoardSave `artifact_cmd_board_save`：文档落盘 + 发布新版本。
 //
-// 失败码：BAD_REQUEST（board 缺失/不合法、不是 board 产物）、READONLY（另一实例持锁）、
-// NOT_FOUND、VERSION_CONFLICT（base_version 过期，带 current_version）、ENTRY_OUTSIDE
-// （入口推导出的路径逃出工作区）、TOO_LARGE / ENTRY_MISSING（闭包）。
+// 失败码：BAD_REQUEST（board 缺失/不合法、不是 board 产物）、BOARD_SCHEMA_NEWER、
+// READONLY（另一实例持锁）、NOT_FOUND、VERSION_CONFLICT（base_version 过期，带
+// current_version）、ENTRY_OUTSIDE（入口推导出的路径逃出工作区）、TOO_LARGE /
+// ENTRY_MISSING（闭包）。
+//
+// **写盘一律 schema 2**（prepareSave = BoardDocToSchema2）：请求里是 schema 1 时先升级
+// （只改 schema 这个数字，内容不变），是 schema 2 时字节原样落盘，比 2 新时回
+// BOARD_SCHEMA_NEWER。CAS（base_version）判定在归一之后，语义不变。
 //
 // 任何失败都不产生新版本，且把磁盘上的旧字节恢复原样（本来没有 board.json 就删掉）。
 func (m *manager) artifactCmdBoardSave(c command) {
@@ -148,7 +185,7 @@ func (m *manager) artifactCmdBoardApply(c command) {
 			// 这一版的 board.json 本身坏了：改请求修不好，得重新发布这一版。
 			code = codeBoardInvalid
 		}
-		m.respCode(c, false, aerr.Error(), code, nil)
+		m.respCode(c, false, aerr.Error(), docErrCode(boardDocCommand, aerr, code), nil)
 		return
 	}
 	if applied == 0 {
@@ -312,7 +349,7 @@ func (m *manager) artifactCmdBoardDuplicate(c command) {
 		if !fromPayload && errors.Is(verr, artifacts.ErrBoardInvalid) {
 			code = codeBoardInvalid
 		}
-		m.respCode(c, false, "Board 文档不合法: "+verr.Error(), code, nil)
+		m.respCode(c, false, "Board 文档不合法: "+verr.Error(), docErrCode(boardDocCommand, verr, code), nil)
 		return
 	}
 
@@ -498,8 +535,11 @@ func boardCreateEntryCandidates(max int) []string {
 // 文档从哪来（两种都给）：
 //   - payload.board：调用方拼好的完整文档（"画布模式"把当前产物作为唯一节点）；
 //     先 ValidateBoardDoc，通过后用它的**字节原样**落盘 —— 重编码会让用户拿到的
-//     文档与请求里那份不完全一致（键序/数字格式），出问题时无从对账；
-//   - 缺省：一份合法空板 `{"schema":1,"nodes":[]}`（title/edges 都可缺省）。
+//     文档与请求里那份不完全一致（键序/数字格式），出问题时无从对账。这是导入/复制
+//     路径的既定契约：进来的 schema 1 就写 1，下一次 save 才升 2（board_save 的
+//     prepareSave 是"统一写 2"的唯一实现处）；
+//   - 缺省：一份合法空板 `{"schema":2,"nodes":[]}`（title/edges 都可缺省）。新建的板
+//     出生就是 schema 2（统一写 2，计划 §2.10）。
 //
 // 写序：校验文档 → 选不冲突的新入口（磁盘与版本库都要空）→ 原子写 → CollectClosure →
 // PublishCollected。失败回滚 = 删掉刚写的文件与本次新建的空目录 —— 不能留下一个
@@ -523,16 +563,19 @@ func (m *manager) artifactCmdBoardCreate(c command) {
 		return
 	}
 
-	doc := []byte(`{"schema":1,"nodes":[]}`)
+	// 空白画布直接写成 schema 2（统一写 2，计划 §2.10）：新建的板不该一出生就是"旧板"。
+	doc := []byte(`{"schema":2,"nodes":[]}`)
 	if raw, has := c.Payload["board"]; has && raw != nil {
 		b, derr := artifactDocBytes(raw, boardDocCommand)
 		if derr != nil {
 			m.respCode(c, false, derr.Error(), codeArtifactBadRequest, nil)
 			return
 		}
-		// 请求里带来的文档不合法 = BAD_REQUEST（改 JSON 再试），不是版本库里的既成事实。
+		// 请求里带来的文档不合法 = BAD_REQUEST（改 JSON 再试），不是版本库里的既成事实；
+		// schema 比本进程新 → BOARD_SCHEMA_NEWER（这份字节我们没能力安全改写）。
 		if verr := artifacts.ValidateBoardDoc(b); verr != nil {
-			m.respCode(c, false, "Board 文档不合法: "+verr.Error(), codeArtifactBadRequest, nil)
+			m.respCode(c, false, "Board 文档不合法: "+verr.Error(),
+				docErrCode(boardDocCommand, verr, codeArtifactBadRequest), nil)
 			return
 		}
 		doc = b

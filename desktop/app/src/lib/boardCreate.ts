@@ -17,7 +17,7 @@ import { t as i18nT } from '../i18n'
 import { getTransport } from '../transport'
 import { useAppStore } from '../store/useAppStore'
 import { useBoardStore } from '../store/useBoardStore'
-import { buildBlankCanvasDoc } from './board'
+import { BOARD_SCHEMA, DEFAULT_ARTIFACT_VIEWPORT, buildBlankCanvasDoc, defaultArtifactFrameSize } from './board'
 import type { BoardEdge, BoardWireDoc, BoardWireNode } from './board'
 import type { ArtifactListItem } from '../transport/types'
 
@@ -100,8 +100,8 @@ export function resolveCanvasList(
   return pageItems.filter((a) => a.type === 'board')
 }
 
-/** 画布节点的默认位置/尺寸（世界坐标）：与 store.addArtifact 的落点同一量级。 */
-const CANVAS_NODE_FRAME = { x: 80, y: 80, w: 520, h: 360 } as const
+/** 画布节点的默认左上角（世界坐标）：与 store.addArtifact 的落点同一量级。 */
+const CANVAS_NODE_AT = { x: 80, y: 80 } as const
 
 /**
  * 造一份只含一个产物节点的 BoardDoc（线上形状）。
@@ -120,15 +120,22 @@ export function buildCanvasDoc(opts: BuildCanvasDocOptions): BoardWireDoc {
   // 0 是合法语义，坏输入至少不会让整份文档被 BAD_REQUEST 打回。
   const raw = Number(opts.version)
   const version = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0
+  // 与 store.addArtifactNode 同一条首帧规则：视口是桌面预设，frame 按视口比例给基准
+  // 尺寸（400×250）。第一张整页快照回来后，store 会把这个"仍是自动首帧"的 frame 调成
+  // 整页比例；写死 520×360 会让这条规则在"画布模式"新建的节点上失效。
+  const viewport = { ...DEFAULT_ARTIFACT_VIEWPORT }
+  const size = defaultArtifactFrameSize(viewport)
   const node: BoardWireNode = {
     id: `n_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     kind: 'artifact',
-    frame: { ...CANVAS_NODE_FRAME },
-    artifact: { artifactId, version, entry, display: 'snapshot' },
+    frame: { x: CANVAS_NODE_AT.x, y: CANVAS_NODE_AT.y, w: size.w, h: size.h },
+    artifact: { artifactId, version, entry, display: 'snapshot', viewport },
   }
   const edges: BoardEdge[] = []
   return {
-    schema: 1,
+    // 写当前 schema（2）：groups 等结构性字段缺省，版本号必须是 Go 侧 boardSchema
+    // 认的那个（计划 §2.3）。
+    schema: BOARD_SCHEMA,
     title: String(opts.title ?? ''),
     nodes: [node],
     edges,
