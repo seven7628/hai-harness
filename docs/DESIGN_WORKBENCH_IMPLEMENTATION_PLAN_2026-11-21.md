@@ -1710,9 +1710,17 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | ID | 范围 | worktree / branch | 子智能体 | 状态 | 交付 |
 |---|---|---|---|---|---|
 | P0-A | Board schema 2：artifact viewport/label、variant/groups、schema 1↔2、bridge get/save | `.go-code/worktrees/p0-schema2` / `p0-schema2` | task-69bfsett | 进行中 | 待回传 |
-| P0-B | 整页快照服务：CDP full-page、WebP/1x/≤8MB、缓存/LRU、batch、IPC/preload | `.go-code/worktrees/p0-snapshot` / `p0-snapshot` | task-enhw4bxa | 进行中 | 待回传 |
+| P0-B | 整页快照服务：CDP full-page、WebP/1x/≤8MB、缓存/LRU、batch、IPC/preload | `.go-code/worktrees/p0-snapshot` / `p0-snapshot` | task-enhw4bxa | **已合并** | `9f8f9e5`（子 `b4791d2`） |
 | P0-C | 前端接入：node viewport、初始 frame 比例、设备预设、contain、状态轴、快照缓存键 | 待 A/B 合并后建 | 待派 | 未开始 | — |
 | P0-D | 原生 E2E + 验收：整页尺寸、桌面/手机并排、缩放 50/100/200、无自动撑满 | 待 C | 待派 | 未开始 | — |
+
+**P0-B 验收（2026-11-23 06:21）**
+
+- 主树已合并 `9f8f9e5`（分支 `p0-snapshot`，子提交 `b4791d2`）；`desktop/app/electron/artifact-snapshot.ts` 新增 1576 行。
+- `npm run test:artifact-snapshot`：**29/29 pass**；`npm run e2e:artifact-snapshot:native`：**49 条断言 PASS**；`tsc` 两套配置 + `build:electron` exit 0。
+- 实测：393×852 视口 / 5000px 文档 → `393×5000@1` WebP；dpr2 → `786×10000`；40000px 长页 → 高度 16320、宽高比不变、`scaled=true`（整页缩小，未裁切）；缓存/force/批量/在途去重/GC 均通过。
+- 当前**只提供通道，未接画布 UI**。P0-C 必须用 `artifactSnapshot(path)` → 小图 `dataUrl` 或 `fs:read-image`（≤8MB，含 WebP）；本期不给 `hai-media://` URL。
+- P0-B 已知边界（P0-C 集成时验证/记录）：① 渲染源是工作区源码树，不是 vN blob；② 横向溢出不加宽，输出宽固定 `viewport.w`；③ 页面跳转被拒绝；④ 多实例同工作区只靠进程内锁；⑤ 懒加载图片/字体是否已全部落定需真实页面验收。
 
 **合并纪律**
 
@@ -1725,6 +1733,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 **更新日志**
 
 - 2026-11-23 06:04：P0-A、P0-B 派单并各建独立 worktree；P0-C/P0-D 等契约合并后派。
+- 2026-11-23 06:21：P0-B 验收并合并（`9f8f9e5`）；整页 393×5000、长页 16320 等比缩放、dpr2、batch/GC 全绿；主树重建 `build:electron` 已通过。
 
 ### 12.3 后续（不在本次交付）
 
