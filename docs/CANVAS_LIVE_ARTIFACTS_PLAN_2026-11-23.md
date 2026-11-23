@@ -1,8 +1,9 @@
 # 画布内嵌真实 Artifact · 页内 Design Mode · 多风格 / 多断点变体
 
 > 产品与架构实施方案 · 2026-11-23
-> 基线：`main@5b76783`，工作分支 `canvas-live-artifacts-plan`
-> 状态：**待评审**（§7 有 12 个需要产品/技术拍板的决策；§5 的 P1 依赖 §4.4 的 spike S1 结论）
+> 基线：`main@785414d`（初版基于 `5b76783`）
+> 修订（同日晚）：§7 由"12 个待拍板"改为"12 条已定决策"；变体坐标由 `axis/value` 改为 `style/breakpoint` 双坐标，新增 `axis:'matrix'` 矩阵组（见 §7 #2）
+> 状态：**待评审**（§7 是 12 条已定决策的论证 + 1 个范围选择；§5 的 P1 依赖 §4.4 的 spike S1 结论）
 >
 > 阅读约定：
 > - **「现状 → 改为 → 理由」** 三列出现在 §1.3（六个问题）与 §4.2.6（为什么不能直接搬）——这是本方案的核心论证方式。
@@ -16,12 +17,12 @@
 
 ### 0.1 十条核心决策
 
-> 其中 **D2（变体模型）**、**D3 的缩放阈值**、**D4 的 dock 位置** 是**建议值**，分别对应 §7 的 Q1 / Q4 / Q5；Q2（3 个组 vs 1 个矩阵组）影响 D6 的落地形状。其余为已可执行的技术决策。
+> 这 10 条**没有待定项**：每条都能由现有代码约束或产品原则推出，论证（含"反着做会付什么代价"）集中在 §7。唯一与资源有关的是"本期做到哪一阶段"，见 §7.2。
 
 | # | 决策 | 现状 | 理由 | 阶段 |
 |---|---|---|---|---|
 | D1 | **节点是"页面窗口"，不是封面**：`ArtifactNode` 增加 `viewport{w,h}`，快照按该视口截取，尺寸不再固定 640×400 | 节点只显示 `artifact:cover`（640×400，`artifact-cover.ts:63-64`） | 手机页面在 640×400 里必然被裁成"什么都没有"，这是用户第一条抱怨的根因 | P0 |
-| D2 | **风格变体 = 独立产物 + 板上分组（VariantSet）**，不是"同产物多版本"（建议，Q1 待确认） | 版本保留策略为最近 10 个 snapshot + 3 个 stamp（`store.go:1071,2199`） | 3 风格 × 每轮 2-3 次迭代，一周就会把基础版本挤出保留窗口；变体需要独立演进、独立淘汰 | P1 |
+| D2 | **风格变体 = 独立产物 + 板上分组（VariantSet）**，不是"同产物多版本" | 版本保留策略为最近 10 个 snapshot + 3 个 stamp（`store.go:1071,2199`） | 3 风格 × 每轮 2-3 次迭代，一周就会把基础版本挤出保留窗口；变体需要独立演进、独立淘汰 | P1 |
 | D3 | **同时最多 1 个 live 页面**，锚定在被选中节点上；画布缩放不在"1:1 视口"档位时自动降级为快照 | LiveView 已实现"1 会话 / 1 目标"，但画布贴片被显式延后（`docs/DESIGN_WORKBENCH_IMPLEMENTATION_PLAN_2026-11-21.md` §12.5 Q1） | 原生视图恒在 DOM 之上且不可 transform；1 个是唯一能保证 Design Mode 与遮挡仲裁都可推理的上限 | P1 |
 | D4 | **Design Mode 复用现有 Inspector + `ArtifactDesignPanel`**；Inspector dock 走右栏/底栏**占布局**，绝不浮在原生视图上 | Design Mode 已按 `srcPath` 打通：inject/选中/属性/撤销/重做 | 覆盖式 dock 会被原生视图盖住（`docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md` §13 已把它列为"确定"风险） | P1 |
 | D5 | 新增独立 **`render:*` IPC + `electron/liveLayer.ts`**，不复用 `embed:*` | `embed:*` 只有单一 `activeId`、`applyViewBounds` 一次改所有视图（`embed.ts:1009-1012`） | 复用会与浏览器 tab 抢 12 个视图池名额，并让"当前显示哪一页"语义分叉 | P1 |
@@ -39,7 +40,7 @@
 
 ### 0.3 怎么读这份文档
 
-- 只想排期：读 §0、§5.1（P0/P1/P2 的验收标准）、§7（待拍板）。
+- 只想排期：读 §0、§5.1（P0/P1/P2 的验收标准）、§7.2（只剩一个范围选择）。
 - 要写代码：读 §2（数据模型）、§4.3（推荐架构）、§4.6（协议）、§4.9（文件级清单）。
 - 要做设计/评审：读 §3（体验、状态机、交互矩阵、动效）。
 - 要评估风险：读 §4.2（路线比较）、§4.4（缩放问题）、§6.6（回归风险）。
@@ -267,7 +268,7 @@ interface ArtifactViewport {
         "display": "snapshot",
         "label": "暖色 · 卡片流"
       },
-      "variant": { "groupId": "vg_home", "axis": "style", "value": "warm" }
+      "variant": { "groupId": "vg_home", "style": "warm" }
     },
     {
       "id": "n_9b2e04",
@@ -280,7 +281,7 @@ interface ArtifactViewport {
         "viewport": { "w": 393, "h": 852, "dpr": 2, "fit": "responsive" },
         "label": "冷色 · 大图"
       },
-      "variant": { "groupId": "vg_home", "axis": "style", "value": "cool" }
+      "variant": { "groupId": "vg_home", "style": "cool" }
     }
   ],
   "groups": [
@@ -309,8 +310,8 @@ interface ArtifactViewport {
 | `artifact.viewport` | object | 无（缺省 = 旧行为：等于 frame 尺寸，dpr=2，fit=responsive） | 见 §2.2 | 新 |
 | `artifact.label` | string ≤ 80 | `''` | trim 后可为空 | 新（变体名） |
 | `artifact.display` | `snapshot｜live｜design` | `snapshot` | 枚举 | 已有（`board.ts:57-59`），**以前只写不读**，本期开始生效 |
-| `node.variant` | object | 无 | `groupId` 必须存在于 `groups` | 新；**不冗余存标题** |
-| `groups[].axis` | `style｜breakpoint` | `style` | 枚举 | 决定矩阵方向 |
+| `node.variant` | `{groupId, style?, breakpoint?}` | 无 | `groupId` 必须存在于 `groups`；坐标必须与组的 `axis` 匹配（§2.6） | 新；**不冗余存标题** |
+| `groups[].axis` | `style｜breakpoint｜matrix` | `style` | 枚举；`matrix` 要求成员同时带 `style` 与 `breakpoint` | 决定一维/二维布局（§2.6） |
 | `groups[].layout` | `{mode,gap}` | `{row,24}` | `mode ∈ row｜column｜matrix｜free`，`gap ∈ [0,200]` | `free` = 用户手动摆放，不自动重排 |
 | `groups[].members` | string[] | `[]` | 每个必须是已存在节点 id，去重；节点反过来可选地有 `variant` | 双向一致性由校验器保证 |
 | `groups[].base` | ref | 无 | 同 `artifact` 但 `version ≥ 0` | 生成新变体时的"从哪来" |
@@ -341,13 +342,17 @@ export interface ArtifactNode {
   kind: 'artifact'
   frame: BoardFrame
   artifact: BoardArtifactRef
-  variant?: { groupId: string; axis: 'style' | 'breakpoint'; value: string }  // 新
+  variant?: {                                    // 新：组内坐标（不是自由文本）
+    groupId: string
+    style?: string                                // axis=style | matrix
+    breakpoint?: number                           // axis=breakpoint | matrix
+  }
 }
 
 export interface VariantGroup {
   id: string
   title: string
-  axis: 'style' | 'breakpoint'
+  axis: 'style' | 'breakpoint' | 'matrix'
   layout: { mode: 'row' | 'column' | 'matrix' | 'free'; gap: number }
   base?: BoardArtifactRef
   members: string[]
@@ -387,9 +392,9 @@ type BoardArtifactRef struct {
 }
 
 type BoardVariantRef struct {
-	GroupID string `json:"groupId"`
-	Axis    string `json:"axis"`   // style | breakpoint
-	Value   string `json:"value"`
+	GroupID    string `json:"groupId"`
+	Style      string `json:"style,omitempty"`      // axis=style | matrix
+	Breakpoint int    `json:"breakpoint,omitempty"` // axis=breakpoint | matrix（0 = 未设）
 }
 
 type BoardGroupLayout struct {
@@ -400,7 +405,7 @@ type BoardGroupLayout struct {
 type BoardVariantGroup struct {
 	ID      string            `json:"id"`
 	Title   string            `json:"title,omitempty"`
-	Axis    string            `json:"axis,omitempty"`
+	Axis    string            `json:"axis,omitempty"` // style | breakpoint | matrix
 	Layout  *BoardGroupLayout `json:"layout,omitempty"`
 	Base    *BoardArtifactRef `json:"base,omitempty"`
 	Members []string          `json:"members"`
@@ -481,11 +486,12 @@ sha1([
 
 **关键推论**：
 
-- `Variant.value` 是**自由字符串**（`warm`/`cool`/`editorial`），不做枚举 —— 风格词是自然语言，枚举一定不够用。
+- `Variant.style` 是**自由字符串**（`warm`/`cool`/`editorial`），不做枚举 —— 风格词是自然语言，枚举一定不够用。
+- `Variant.breakpoint` 是**数字**（CSS px），不是字符串：矩阵要按数值排序成列。
 - `VariantSet.base` 记录"从哪一版生成"，用于「重新生成同款」「对比基准」「淘汰后回退」。
-- **断点矩阵不是嵌套组**：一个 group 用 `axis:'breakpoint'` + `layout.mode:'matrix'` 表达"同一风格 × 4 个宽度"，成员仍是节点；二维矩阵用 `nodes` 的 `variant.value` 形如 `warm@768` 之类的复合值不合规 —— 因此 matrix 模式下每个节点的 `variant.value` 存的是**断点标签**（`390`/`768`/`1440`），风格维度由组标题承载。这是本期的一个**简化**，代价是"3 风格 × 4 断点"要建 3 个组（每组 4 个断点节点），收益是模型只有一层，校验与 UI 都简单。
-
-> 这条简化写进开放问题 Q4，请产品确认是否接受"3 个组"而不是"1 个 3×4 矩阵组"。
+- **二维矩阵是"一个组"，不是"三个组"**（决策 §7 #2）。`axis:'matrix'` 的组里，每个成员的 `variant` 同时带 `style` 与 `breakpoint`；渲染规则**固定**为：**列 = 去重后的 `breakpoint` 升序，行 = 按首次出现顺序的 `style`**。于是"3 风格 × 4 断点"= 12 个节点、1 个组、1 次对齐、1 次对比。
+- 一维组（`axis:'style'` 或 `'breakpoint'`）是矩阵组的退化：成员只带一个坐标，布局按 `row`/`column` 排；`layout.mode:'matrix'` 只允许与 `axis:'matrix'` 同时出现。
+- **坐标与轴不匹配即拒**（`VARIANT_GROUP_INVALID`）：`axis:'style'` 的组里出现 `breakpoint`、`axis:'matrix'` 的组里缺任一坐标，都是坏文档 —— 这类错在 UI 上表现为"节点对不齐"，越早拒越好。
 
 ### 2.7 `DesignSession`：不新增状态值
 
@@ -531,8 +537,8 @@ interface DesignSession {
 | 时机 | pinned (`>0`) | follow (`0`) |
 |---|---|---|
 | 节点首次可见 | 直接用 `version` 作 resolvedVersion | 调 `artifact_cmd_get` 取 `latest`，成功后才发快照 |
-| 板上别处发布 | 不跟随；节点显示 `is-newer` 徽标（已有 `ArtifactNodeView.tsx:320-324`） | 不自动跳（Q2 已定，`LIVEVIEW` §12.5）；只提示 + 一键刷新 |
-| 本节点发布（design apply） | rebase 到新版本（Q5 已定） | rebase（因为就是它自己改的） |
+| 板上别处发布 | 不跟随；节点显示 `is-newer` 徽标（已有 `ArtifactNodeView.tsx:320-324`） | 不自动跳（LiveView 计划 Q2 已定，`LIVEVIEW` §12.5）；只提示 + 一键刷新 |
+| 本节点发布（design apply） | rebase 到新版本（LiveView 计划 Q5 已定） | rebase（因为就是它自己改的） |
 | 版本被 GC | 显示 `version-gone` 占位 | 重新解析 latest |
 
 **工作区边界**：Board 属于某工作区；节点引用的产物必须同工作区。现有命令都带 `workspace` 参数（`artifact:design-apply` 等），新增命令照抄。**新增一条**：`groups[].base` 与所有成员的 `artifactId` 必须属于同一个 workspace，跨工作区引用在**写入时**拒（`WORKSPACE_MISMATCH`），不在读取时容错 —— 否则板一打开就有一半节点是黑洞。
@@ -602,6 +608,7 @@ interface DesignSession {
 | **同产物多版本**（我改了两版想比较） | `style` | 同一 `artifactId`，不同 `version` | 选中节点 →「复制为新变体」→ 选版本 |
 | **不同产物**（Agent 生成了 3 个方向） | `style` | 不同 `artifactId`，同一 `base` | 「生成 3 个风格」→ 自动落位 |
 | **同产物多断点** | `breakpoint` | 同一 `artifactId` + 同一 `version`，不同 `viewport` | 「加断点矩阵」→ 一次建 4 个节点 |
+| **风格 × 断点矩阵** | `matrix` | 同一 `base`，N 个 style × M 个 breakpoint 的节点 | 「展开为矩阵」→ 把一维风格组一次性铺成 3×4 |
 
 #### 3.2.2 「生成新风格」工作流（P2，但 P0 就要留出入口）
 
@@ -776,7 +783,7 @@ sequenceDiagram
   G-->>M: {changed, applied, inverse, version: v8}
   M-->>H: ok + version
   H->>S: artifact_published {artifactId, version:8}
-  S->>S: 节点 rebase v7→v8（Q5）；清快照 key；重新截
+  S->>S: 节点 rebase v7→v8（LiveView 计划 Q5）；清快照 key；重新截
   H->>M: 预览重载（新 URL）→ inspector_ready
 ```
 
@@ -1477,8 +1484,9 @@ useEffect(() => {
 { "op": "setNodeViewport", "nodeId": "n_7f3a1c",
   "viewport": { "w": 393, "h": 852, "dpr": 2, "fit": "responsive" } }
 { "op": "setNodeLabel", "nodeId": "n_7f3a1c", "label": "暖色 · 卡片流" }
+{ "op": "setVariantCoord", "nodeId": "n_7f3a1c", "style": "warm", "breakpoint": 390 }
 { "op": "addArtifactNode", "node": { "id": "n_...", "frame": {...}, "artifact": {...},
-  "variant": { "groupId": "vg_home", "axis": "style", "value": "warm" } } }
+  "variant": { "groupId": "vg_home", "style": "warm" } } }
 { "op": "createVariantGroup", "group": { "id": "vg_home", "title": "首页 · 风格",
   "axis": "style", "layout": { "mode": "row", "gap": 24 }, "base": {...}, "members": [] } }
 { "op": "addGroupMember", "groupId": "vg_home", "nodeId": "n_..." }
@@ -1573,7 +1581,7 @@ useEffect(() => {
 | 文件 | 改动 | 责任 |
 |---|---|---|
 | `artifacts/board.go` | `boardSchema=2`；新增 `BoardViewportSpec` / `BoardVariantRef` / `BoardVariantGroup`；`ValidateBoardDoc` 加 groups 一致性；接受旧 schema | 数据模型 owner |
-| `artifacts/board_ops.go` | 新增 7 个 op 的解析与应用；op 级错误码 | 同上 |
+| `artifacts/board_ops.go` | 新增 8 个 op 的解析与应用；op 级错误码 | 同上 |
 | `artifacts/board_test.go` `board_ops_test.go` | schema 1↔2、groups 校验、每个 op 的正反例 | 同上 |
 | `artifacts/store.go` | 无需改（可考虑快照目录的自检忽略规则，避免 `reconcile` 把 `snapshots/` 当异常） | 需确认 |
 
@@ -1725,7 +1733,7 @@ useEffect(() => {
 
 **范围**
 
-1. 断点矩阵（`layout.mode='matrix'`）：一次建 4 个断点节点，行列对齐。
+1. 断点矩阵（`axis:'matrix'` + `layout.mode:'matrix'`）：一次建 4 个断点节点；已有风格组时「展开为矩阵」得到 3×4，行列对齐（列=breakpoint 升序，行=style 首现序）。
 2. 生成意图（BoardAsk + `variant.generate`）：占位 → 3 个产物 → 落位。
 3. 对比模式（缩放对齐、非成员降透明、对比条、设基准/淘汰）。
 4. 多 live：对比墙 2–4 个，走 iframe（需 URL token + frame-ancestors）或帧流（S2 spike 二选一）。
@@ -1764,7 +1772,7 @@ useEffect(() => {
 | schema 2 拒收 | 未知字段 / 版本负数 / groups 悬空成员 → `BOARD_INVALID` |
 | `BOARD_SCHEMA_NEWER` | schema 3 → 特定错误码（不是 BOARD_INVALID） |
 | groups 一致性 | 成员重复、跨组、group 不存在 → 各自错误 |
-| 7 个新 op | 每个 op 的正例 + 3 个反例（缺字段/类型错/引用不存在） |
+| 8 个新 op | 每个 op 的正例 + 3 个反例（缺字段/类型错/引用不存在/坐标与轴不匹配） |
 | op 幂等 | 同一 op 应用两次结果一致（setNodeViewport / setNodeLabel） |
 | CAS | `base_version` 过期 → `VERSION_CONFLICT` + `current_version` |
 | 快照不影响版本 | 在版本目录写 `snapshots/*.png` 后，publish 的 hash 与文件集合不变 |
@@ -1777,8 +1785,8 @@ useEffect(() => {
 | `snapshotKey` | 同输入同 key；version/视口/dpr/scheme/entry 归一化各变一次 key；frame 变化不变 |
 | `resolveRenderMode` | 16 个基态输入 → 期望合成态；优先级链（error > version-gone > … > snapshot） |
 | 预算 | 第 2 个 live 请求被拒（`LIVE_BUSY`）；快照队列按可见优先级排序 |
-| 组布局 | row/column/matrix 的坐标；gap 生效；重排幂等 |
-| 成员一致性 | 增删成员后 groups 与节点 `variant` 双向一致 |
+| 组布局 | row/column/matrix 的坐标；matrix 的列=breakpoint 升序、行=style 首现序；gap 生效；重排幂等 |
+| 成员一致性 | 增删成员后 groups 与节点 `variant` 双向一致；坐标与 `axis` 不匹配 → `VARIANT_GROUP_INVALID` |
 | 手势归属 | 给定 (状态, 指针位置) → 期望处理者（节点/页面/画布） |
 | Esc 层级 | 7 层逐层退出，不跳层 |
 | liveView 转移表 | 新增 `DEGRADE` / `SCALE_OUT` 两条边；非法事件返回 null |
@@ -1845,24 +1853,49 @@ useEffect(() => {
 
 ---
 
-## 7. 开放问题（需要拍板，不替用户决定）
+## 7. 决策记录（12 条已定）
 
-| # | 问题 | 选项 | 我的建议 | 影响 |
-|---|---|---|---|---|
-| Q1 | 变体是"独立产物 + 分组"还是"同产物多版本"？ | A 独立产物（§2.6 方案 C）/ B 多版本 | **A** | 决定 §2.6 与 schema；B 会让保留策略吃掉基础版 |
-| Q2 | 3 风格 × 4 断点用"3 个组"还是"1 个矩阵组"？ | A 3 组（本期简化）/ B 二维矩阵组 | **A**（先简单），P2 若真痛再升 schema 3 | 决定 §2.6 的简化是否可接受 |
-| Q3 | live 只允许 1 个，是否可接受？ | A 1 个 / B 2 个（分屏对照） | **A**；B 留到 P2 帧流 | 决定内存预算与遮挡复杂度 |
-| Q4 | 缩放不在 1:1 时降级快照，还是允许"缩放时页面重排"？ | A 降级 / B 允许重排 | **A**；B 会让设计失真（P-3） | 决定 §4.4 的产品承诺 |
-| Q5 | Inspector dock 放右栏（复用）还是画布底部抽屉？ | A 右栏 / B 底栏 / C 都做 | **A**，B 作为 <1280 宽的兜底 | 决定 P1 的工作量（B 要重排画布） |
-| Q6 | 生成新风格要不要"自动发布产物"？ | A 自动发布 / B 先草稿再确认 | **A**（产物可删，草稿更复杂） | 决定 P2 生成流程 |
-| Q7 | `dpr` 要不要暴露给用户？ | A 隐藏（自动）/ B 高级面板可调 | **A** + B 的"高级"入口 | 决定 UI 复杂度 |
-| Q8 | 快照缓存放版本目录（随版本 GC）还是全局目录（独立 GC）？ | A 版本目录 / B 全局 | **A**（免费 GC，符合"派生文件"语义） | 决定 Go 侧是否需要改 reconcile |
-| Q9 | 板内变体组是否要能跨板复用？ | A 不做 / B 做成"变体模板" | **A** | B 会引入新的实体与生命周期 |
-| Q10 | 评论/批注本期做不做？ | A 不做 / B 只做 Ask 不做评论 | **B** | 评论要 schema 3，成本高 |
-| Q11 | 全屏/最大化板时，live 视图是否跟着变宽（reflow）还是保持视口居中？ | A 保持视口（居中留白）/ B 跟着变宽 | **A**（设计宽度是用户的意图） | 决定最大化时的视觉 |
-| Q12 | 是否允许"一个节点 = 多页（多 tab 路由）"？ | A 不允许 / B 允许（多 URL 轮播） | **A** | B 会让快照/会话模型翻倍 |
+> 上一版这里列了 12 个"待拍板"，那是判断失误：**这 12 条全部能由既有代码约束或产品原则推出**，没有一条是"口味问题"，更不该交回给你。本节改为决策日志，每条给「决定 / 为什么不需要再问 / 反着做要付什么 / 反悔成本」。
+> 真正需要你点头的只剩一件——**本期做到哪一阶段**（§7.2），那是资源分配，不是产品歧义。
 
-> **Q1/Q2/Q4 是排期前必须定的三个**：它们分别决定 schema、组模型、以及 P1 是否成立。
+| # | 议题 | 决定 | 为什么能直接定 | 反着做的代价 | 反悔成本 |
+|---|---|---|---|---|---|
+| 1 | 变体 = 独立产物 还是 同产物多版本 | **独立产物 + 板上分组** | 版本保留只有 10 个 snapshot（`store.go:1071`）；3 风格 × 2 轮迭代就会把基准版挤出保留窗口。平行方向本来就不是线性历史 | 基准版被 GC；无法表达"3 个平行方向"；淘汰一个风格只能删版本（连历史一起没） | 低（`groups` 可整体丢弃，节点退回独立） |
+| 2 | 3 风格 × 4 断点：3 个组 还是 1 个矩阵组 | **1 个 `axis:'matrix'` 组**（成员带 `style` + `breakpoint` 两个坐标） | 用户心智是"一整面墙"，不是"3 个互不相干的组"；只有矩阵组能整体对齐、整体对比、整体换基准。代价仅是 `variant` 多一个可选字段 | 3 个组要跨组对齐；对比模式得先"合并组"；最终一定要补一层矩阵——现在省 1 天，以后还 3 天 | 中（一维组→矩阵组只需补坐标；反向要丢坐标或拆节点） |
+| 3 | live 同时几个 | **P1 = 1；P2 对比模式 ≤ 4** | 原生视图不可裁切/不可 transform；1 个才能让遮挡、Esc 归属、焦点轮转可穷举。P2 的 4 个是"对比墙"，独立开关 | 要处理视图互叠、焦点轮转、Esc 双归属、内存翻倍，而收益只是"少点一次" | 低 |
+| 4 | 缩放越界：降级快照 还是 允许页面重排 | **降级快照；画布缩放永不触发重排** | 设计工具的第一性原理：缩放是"看"，不是"改"。让 zoom 改媒体查询，等于"看一眼就把设计改了" | 用户缩放后看到的是另一个页面，快照与 live 对不上，评审时说不清"以哪个为准" | 低（一个常量） |
+| 5 | Inspector dock 放哪 | **右栏（复用 `ArtifactDesignPanel`）**，不做底部抽屉 | 原生视图恒在 DOM 之上（`embed.ts:1472`），与节点相交的浮层必被盖住；右栏永不相交，且零改动复用全部状态与撤销栈 | 抽屉要重排画布、挤压变体墙、再做一套尺寸动画与断点 | 低（抽屉是纯增量） |
+| 6 | 生成新风格是否自动发布 | **自动发布为独立产物** | 产物可删、可回滚；"草稿态产物"会引入第二套生命周期与 GC，收益只是省一次删除 | 多一套"未发布产物"的存储、清理、工具枚举、导出语义，且模型分叉 | 中（草稿要动 store 与工具） |
+| 7 | dpr 是否给用户 | **默认隐藏，只给高级面板** | dpr 是清晰度成本，不是设计意图；用户要表达的是"393 宽"，不是"2x" | UI 多一个没人懂的开关；用户调成 1x 后抱怨糊，又得解释 | 低 |
+| 8 | 快照缓存放哪 | **版本目录 `v<N>/snapshots/`** | 与 `cover.png` 同位置（`store.go:493`）；版本被回收时快照自动消失，零额外 GC | 全局目录要自建"版本删除 → 快照失效"的反向索引，还会留孤儿文件 | 低 |
+| 9 | 变体组能否跨板复用 | **不做** | 跨板复用 = 模板系统（独立实体、生命周期、权限）。目前没有第二个使用场景 | 给一个还没出现的问题先写框架，之后还要兼容它 | 低 |
+| 10 | 本期做不做评论 | **不做评论，只做 Ask** | 评论要锚点、未读、解决态、通知，是一整个子系统；Ask 已覆盖"指着元素说话" | 半成品评论比没有更糟——用户会等一个永远不来的回复 | 低 |
+| 11 | 最大化板时 live 跟着变宽还是保持视口 | **保持视口宽度，居中留白** | 视口是设计事实（用户选的是 393），窗口大小不是。变宽等于替用户改了设计宽度 | 最大化一次，页面变成桌面版，用户以为产物被改了 | 低 |
+| 12 | 一个节点能否 = 多页 | **不能，一节点一 URL** | 多页会让快照键、会话、选区、版本回写全部翻倍；需要多页时用多个节点——这正是画布的强项 | 节点变成"微型浏览器"，与"页面窗口"的心智直接冲突 | 低 |
+
+### 7.1 这 12 条背后的三条产品原则
+
+1. **画布是"看设计"的地方，不是"改设计参数"的地方**：缩放不改排版（#4）、最大化不改视口（#11）、拖手柄改的是设计宽度而不是拉伸图片（§3.1.3）。
+2. **一个会话只做一件事**：同时 1 个 live（#3）、同时 1 个 DesignSession（I2）、一个节点一个 URL（#12）。所有"要不要支持两个"的问题都由这条回答。
+3. **能用"删除/重来"解决的，就不引入新状态**：产物可删 → 不做草稿（#6）；快照可重建 → 放版本目录随 GC（#8）；变体可淘汰 → 不做归档态（§3.2.4）。
+
+### 7.2 只剩一件事要你点头：范围
+
+| 选项 | 内容 | 工期 | 判断 |
+|---|---|---|---|
+| **A** | P0（页面窗口 + 变体墙）+ P1（就地 live + 画布内设计） | 5–6 周 | ✅ **推荐**：已完整回答你原话里的三件事（不同风格并排、不是封面、画布内 design） |
+| B | A + P2（矩阵/生成/多 live/评论） | 9–12 周 | 不建议一次做完：P2 的 iframe 鉴权改造（URL token + `frame-ancestors`）是独立安全项目，混进来会拖累 P0/P1 的节奏 |
+| C | 只做 P0 | 2 周 | 可以先验证"变体墙有没有用"，但"在画布里改"这个核心诉求没被满足 |
+
+**为什么 P2 必须单独立项**：矩阵与生成依赖 P0/P1 的数据（`groups`、`resolvedVersion`、快照键），提前做必返工；对比墙要先改预览鉴权，那是安全评审，不是 UI 排期。
+
+### 7.3 如果你不同意，改这三条最便宜
+
+按"改一句话 + 1–2 天"排序：
+
+1. **缩放阈值**（#4）：`0.85/1.15` 换成别的区间；S1 成功后放宽到 `0.2/5`。
+2. **dock 位置**（#5）：右栏 → 底部抽屉，纯增量组件。
+3. **变体组是否要跨板复用**（#9）：以后加一个"模板"实体即可，不动现有数据。
 
 ---
 
