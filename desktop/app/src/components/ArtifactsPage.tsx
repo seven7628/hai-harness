@@ -631,26 +631,23 @@ export default function ArtifactsPage() {
                           <ImageIcon size={12} /> {t('artifacts.page.regenerateCover')}
                         </button>
                       )}
-                      {/* 导出（§16）：三种格式分开列，不做一个"导出…"再弹二级选择 ——
-                          少一次点击，且用户要的通常就是"给我一个能直接发出去的 html"。
-                          只读态下禁用：导出会写 <ws>/.artifacts/exports/（按 §6.6 属写类）。 */}
+                      {/* 导出（§6.6 / §27-21）：只读版本快照 + 写独立 exports 目录 + 原子 rename，
+                          不写版本库索引 ⇒ **不随 artifacts.readonly 禁用**。另一个窗口持锁时
+                          用户仍然要能把产物拿出去（§12.2.2 的导出口径）。 */}
                       <button
                         role="menuitem"
-                        disabled={artifacts.readonly}
                         onClick={() => { setMenuId(null); void exportArtifact(item.id, 'html', item.latest) }}
                       >
                         <LayersIcon size={12} /> {t('artifacts.page.exportHtml')}
                       </button>
                       <button
                         role="menuitem"
-                        disabled={artifacts.readonly}
                         onClick={() => { setMenuId(null); void exportArtifact(item.id, 'markdown', item.latest) }}
                       >
                         <FileIcon size={12} /> {t('artifacts.page.exportMarkdown')}
                       </button>
                       <button
                         role="menuitem"
-                        disabled={artifacts.readonly}
                         onClick={() => { setMenuId(null); void exportArtifact(item.id, 'zip', item.latest) }}
                       >
                         <ArchiveIcon size={12} /> {t('artifacts.page.exportZip')}

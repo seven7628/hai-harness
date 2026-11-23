@@ -1634,7 +1634,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | 门槛 | 结果 |
 |---|---|
 | 陈旧锁 | 实测 `.artifacts/LOCK` pid 84156 已死；新逻辑自动接管并改写为 bridge pid；活的其他 pid 仍 READONLY；`shutdownAll` 释放自己的锁 |
-| 导出 | 活的其他实例持锁时仍可导出；三个格式 + 错误分支测试通过；输出仍原子 rename |
+| 导出 | 活的其他实例持锁时仍可导出；三个格式 + 错误分支测试通过；输出仍原子 rename。产物页卡片菜单曾残留 `disabled={artifacts.readonly}`，见 §12.2.5 |
 | Toast | `e2e:toast-overlay:native` 全绿：1440×900 与 1000×820 下 toast 与右栏/原生视图矩形不相交，像素差证明左右两半都画出 |
 | 白板/画布 | `e2e:artifact-whiteboard:native` 全绿（含 [11]：白板类型 pill → 新建画布 → 空 Board → 带文字「从产物添加」）；Board E2E 全绿（含类型 pill/文字按钮） |
 | 构建/类型 | 主树 `vite build → build:electron → build:bridge` 退出 0；`npx tsc --noEmit` 0 |
@@ -1661,6 +1661,15 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | 浏览器档 | `e2e:artifacts-page` 34 项全绿（含改名/删除局部更新 + 刷新仍在） |
 | 原生 E2E | `e2e:artifact-delete:native` 全绿：缺 workspace / 相对路径 → BAD_REQUEST 且不建库；UI 改名/删除卡片真的变；刷新不回来；源码按 §27-21 保留；`deleteFiles=true` 删入口目录；另一工作区不受影响 |
 | 反向验证 | 临时去掉 store 的 workspace → `e2e:artifacts-page` 红；临时去掉 main payload 的 workspace → 原生 E2E 红；均已还原 |
+
+### 12.2.5 只读态导出残留（2026-11-22 23:4x）
+
+| 门槛 | 结果 |
+|---|---|
+| 现象 | bridge 已去掉导出写锁，但产物页卡片菜单的三个导出项仍 `disabled={artifacts.readonly}`：另一个窗口持锁时用户看不到 READONLY 报错，却根本点不到导出。只读细条文案本来只写「重命名、删除、重新生成封面已禁用」，与按钮状态自相矛盾 |
+| 修复 | 去掉三个导出项的 `disabled`；注释改为「导出 = 只读版本快照 + 独立 `exports/` 目录 + 原子 rename，不写版本库索引，因此不随只读禁用」；只读细条中英文补一句「导出仍可用」 |
+| 回归 | `e2e:artifacts-page` 35 项全绿：只读态三个导出项均可点，点 HTML 真的走到「已导出」toast；重命名/删除仍 disabled（真正需要写锁的动作不变） |
+| 构建 | `vite build` + `build:electron` + bridge 重建通过 |
 
 ### 12.3 后续（不在本次交付）
 
@@ -1700,6 +1709,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-22 白板/画布入口 + 空板契约：`test:board` 186 / `test:whiteboard` 126、`e2e:artifact-whiteboard:native`（含新建画布）与 Board 原生 E2E 全绿；merge `b88f88d`。
 - 2026-11-22 Design Mode Ask / 工具条：`e2e:artifact-design-toolbar:native` + `e2e:artifact-design-host:native` 全绿；Ask 改成页面内 toolbar 上方 composer，顶部 BoardAsk 不再出现；merge `f6dbb5d`。
 - 2026-11-22 产物删除/改名 workspace：`tsc`（renderer + electron）、`test:artifact-tab` 84、`test:store`、`e2e:artifacts-page` 34、`e2e:artifact-delete:native` 全绿；主树已重建 renderer/electron/bridge；merge `ccd17de`。
+- 2026-11-22 只读态导出残留：`e2e:artifacts-page` 35 项全绿（只读态三个导出项可点且真的「已导出」；重命名/删除仍 disabled）；`tsc` / `vite build` / `build:electron` / bridge 重建通过。
 - 2026-11-22 toolbar：`tsc`、`test:css`、`test-board` 123 / `test-whiteboard` 119 / `test-whiteboard-store` 8 / `test-artifact-design` 145、Design Toolbar / Design / Board / Whiteboard / Board-Ask / Design-Host 原生 E2E 全通过；Board/Whiteboard/Design 三条高度与居中一致，Ask 与图标键同皮肤。
 - 2026-11-22 白板默认空白：`test:whiteboard` 126 / `test:whiteboard-store` 12、`tsc` 全通过；`insertExampleTemplate` 可撤销、不直接发布。
 - 2026-11-22 合并后主树重建（vite + electron + bridge）并复跑：Whiteboard / Board / Design Toolbar 三条 Electron 原生 E2E 全通过。

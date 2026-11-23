@@ -14,7 +14,7 @@
 //   ⑤ `/` 聚焦搜索，输入后列表被过滤（不是本地隐藏：走的是 store.refreshArtifacts）
 //   ⑥ 重命名后**重新拉列表仍是新标题**（写动作落到了数据源，不是只改了内存里的标题）
 //   ⑦ 删除后卡片消失，重新拉列表也不再回来
-//   ⑧ 只读态：细条出现 + 重命名/删除菜单项 disabled
+//   ⑧ 只读态：细条出现 + 重命名/删除禁用，但导出仍可点且真的成功（导出不写版本库）
 //
 // 用法：cd desktop/app && npm run e2e:artifacts-page
 // 退出码：全通过 0；断言失败 1；前置不满足（探针服务起不来）2；缺浏览器/环境 → 打印
@@ -300,12 +300,20 @@ async function main() {
   const deleteBtn = page.locator('.art-menu button', { hasText: '删除' })
   assert(await renameBtn.isDisabled(), '只读态：重命名菜单项 disabled')
   assert(await deleteBtn.isDisabled(), '只读态：删除菜单项 disabled')
-  // 导出写 <ws>/.artifacts/exports/（§6.6 归为写类）⇒ 只读实例必须置灰。
+  // 导出写 <ws>/.artifacts/exports/，但只读版本快照 + 原子 rename，不写版本库索引 ⇒
+  // 只读实例也必须能导出（§12.2.2 的导出口径；bridge 已无 artifactWriteGate）。
   const exportBtns = page.locator('.art-menu button', { hasText: '导出' })
   assert((await exportBtns.count()) === 3, '只读态：导出项仍在（不是消失）')
   for (let i = 0; i < 3; i++) {
-    assert(await exportBtns.nth(i).isDisabled(), `只读态：导出项 ${i + 1} disabled`)
+    assert(!(await exportBtns.nth(i).isDisabled()), `只读态：导出项 ${i + 1} 仍可点`)
   }
+  await exportBtns.first().click()
+  await page.waitForFunction(
+    () => /已导出/.test(globalThis.__store.getState().toast?.msg ?? ''),
+    undefined,
+    { timeout: 5_000 },
+  )
+  ok('只读态：导出 HTML 真的走到导出成功（不是 disabled 假按钮）')
 
   // ── ⑨ 点卡片 = 打开**产物预览**，不再退回 openFile（U1）──
   //
