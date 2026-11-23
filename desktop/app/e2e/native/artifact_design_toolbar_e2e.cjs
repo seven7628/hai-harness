@@ -19,14 +19,19 @@
 //   4. select ↔ hand ↔ text 真鼠标切换（状态 + design_action phase:tool）；
 //   5. hand 真的"把页面还给用户"：不 preventDefault、不选元素；切回 select 立刻恢复；
 //   6. text 点元素 → design_action text（phase:element）且仍然选中；
-//   7. Ask Agent → design_action ask；状态胶囊 → design_action properties；
-//      评论 → 打开 composer（textarea + 发送/取消）→ design_action comment（text + 选区）；
+//   7. 状态胶囊 → design_action properties；评论 → 打开 composer（textarea + 发送/取消）
+//      → design_action comment（text + 选区）；
 //   8. 右键菜单用应用的黑曜石令牌（computed style 判据，不是暖棕）、分组分隔线、
 //      图标 + 文案 + 快捷键；
 //   9. 菜单键盘：首项聚焦、↑↓ 移动、Enter 激活、Esc 关闭、右下角右键夹在视口内；
 //  10. 「更多…」只放全局项（重新加载 / 清空选区）：不重复元素级动作，也没有退出设计
 //      （退出只有宿主 dock 状态条一个出口）；
-//  11. 既有契约没被破坏：selectBySelector / designTokens / selfTest / context_action。
+//  11. 图标盒：所有按钮（含 Ask Agent 的星号）都是 16×16、在按钮内上下居中，
+//      星号与文字垂直中心差 ≤1px（截图报障的"图标一大一小 / 没对齐"）；
+//  12. Ask Agent 打开的是**页面内** composer（贴在工具条上方、不压胶囊），
+//      chip 有选区/无选区两种文案、⌘↵ 发送 design_action ask（phase:composer + 选区身份）、
+//      Esc / 再点一次收起、空内容发送键 disabled；
+//  13. 既有契约没被破坏：selectBySelector / designTokens / selfTest / context_action。
 //
 // 用法：cd desktop/app && npm run e2e:artifact-design-toolbar:native
 // 退出码：0 通过 / 1 断言失败 / 2 前置不满足（缺 dist / 桥起不来 / 种子失败）。
@@ -230,6 +235,16 @@ async function sendKey(wc, keyCode) {
   wc.sendInputEvent({ type: 'keyDown', keyCode })
   wc.sendInputEvent({ type: 'keyUp', keyCode })
   await sleep(160)
+}
+
+// ⌘/Ctrl+Enter：composer 的发送快捷键。modifiers 走 Chromium 的输入管线，
+// 与用户按住修饰键不是两条路。
+async function sendCmdEnter(wc) {
+  const mods = process.platform === 'darwin' ? ['meta'] : ['control']
+  wc.focus()
+  wc.sendInputEvent({ type: 'keyDown', keyCode: 'Return', modifiers: mods })
+  wc.sendInputEvent({ type: 'keyUp', keyCode: 'Return', modifiers: mods })
+  await sleep(220)
 }
 
 // —— 上行消息的观察窗 ——
@@ -462,6 +477,29 @@ async function run(win) {
     JSON.stringify({ exit: exitBtn && exitBtn.x, ask: askBtn && askBtn.x }))
   check('没有 note/frame/arrow 这类画布工具（不渲染假入口）',
     !ids.some((id) => /^(note|frame|arrow|pen|shape)$/.test(id)), JSON.stringify(ids))
+
+  // —— 图标盒（截图报障：图标一大一小、没上下居中、星号跟文字不齐）——
+  // 判据全部是几何：CSS 16×16 的 SVG 盒 + 盒中心与按钮中心同轴 + 星号盒中心与文字盒中心
+  // 同轴。三个都用渲染后的 getBoundingClientRect，不读 CSS 声明（声明对了也可能被别处覆盖）。
+  const withIcon = tb.buttons.filter((b) => !!b.svg)
+  check('每个按钮都带 SVG 图标', withIcon.length === tb.buttons.length,
+    JSON.stringify(tb.buttons.map((b) => [b.id, !!b.svg])))
+  const offSize = withIcon.filter((b) => Math.abs(b.svg.width - 16) > 0.51 || Math.abs(b.svg.height - 16) > 0.51)
+  check('所有工具栏 SVG 都是 16×16（同一图标盒，没有 14/16 混用）', offSize.length === 0,
+    JSON.stringify(offSize.map((b) => [b.id, b.svg.width, b.svg.height])))
+  const offCenter = withIcon.filter((b) =>
+    Math.abs((b.svg.y + b.svg.height / 2) - (b.y + b.height / 2)) > 1)
+  check('每个 SVG 在按钮内上下居中（中心差 ≤1px）', offCenter.length === 0,
+    JSON.stringify(offCenter.map((b) => [b.id, b.svg.y + b.svg.height / 2, b.y + b.height / 2])))
+  const outOfBox = withIcon.filter((b) =>
+    b.svg.y < b.y - 0.5 || b.svg.y + b.svg.height > b.y + b.height + 0.5)
+  check('SVG 不越出按钮盒', outOfBox.length === 0,
+    JSON.stringify(outOfBox.map((b) => [b.id, b.svg.y, b.y, b.height])))
+  const askStarGap = askBtn && askBtn.svg && askBtn.text
+    ? Math.abs((askBtn.svg.y + askBtn.svg.height / 2) - (askBtn.text.y + askBtn.text.height / 2))
+    : 99
+  check('Ask Agent 的星号与文字垂直中心差 ≤1px', askStarGap <= 1,
+    JSON.stringify(askBtn && { gap: askStarGap, svg: askBtn.svg, text: askBtn.text }))
   check('状态胶囊显示「设计模式 · …」', /设计模式/.test(tb.pill.text) && tb.pill.visible === true, tb.pill.text)
   // 常驻 chrome 只允许"底部工具条 + 状态胶囊"：页面内面包屑已删除（截图红线的那条）。
   const chrome = await evalIn(pwc, `
@@ -782,6 +820,97 @@ async function run(win) {
   check('selectBySelector / selectBySelectors 仍在', legacy.selectBySelector === 'function' && legacy.selectBySelectors === 'function', JSON.stringify(legacy))
   check('designTokens 仍能读到页面定义的 --color-*', legacy.brand === true, JSON.stringify(legacy))
   check('selfTest 通过（同一 task 内读回令牌）', legacy.selfTest === true, JSON.stringify(legacy.selfTest))
+
+  // ——————————— [8/8] Ask Agent 的页面内 composer ———————————
+  //
+  // 报障：点 Ask Agent 后输入框跑到宿主右栏**最上方**（BoardAsk dock），而工具条在页面最
+  // 底部 —— 输入框和"要改的那块"隔了一整屏。现在 Ask 是页面内的浮层，贴在工具条上方，
+  // 与评论 composer 同一套几何；这里钉住"在哪儿出现、说什么、发什么"。
+  console.log('\n[8/8] Ask Agent 的页面内 composer')
+  // 放到最后：这条会真的发出去一条 ask（宿主会去起一轮），前面那些几何/菜单断言不该
+  // 被它带出来的 toast/总线状态干扰。
+  await evalIn(pwc, `window.__HAI_INSPECTOR__.selectBySelector('h1')`)
+  await sleep(180)
+  const popNow = () => evalIn(pwc, `return window.__HAI_INSPECTOR__?.popoverSnapshot?.() || null`)
+  const askBarBtn = async () => {
+    const b = btnAt(await snapNow(), 'ask-agent')
+    if (!b) throw new Error('工具条上没有 Ask Agent 按钮')
+    return b
+  }
+  const openAsk = async () => {
+    const b = await askBarBtn()
+    await clickAt(pwc, b.x + b.width / 2, b.y + b.height / 2)
+    return waitFor(async () => {
+      const p = await popNow()
+      return p && p.kind === 'ask' ? p : null
+    }, { label: '页面内 Ask composer', timeout: 5000 })
+  }
+
+  const askPop = await openAsk()
+  const barNow = await snapNow()
+  await shotWC(pwc, '04-ask-composer')
+  console.log(`  · ask composer ${JSON.stringify({ x: askPop.x, y: askPop.y, w: askPop.width, h: askPop.height, head: askPop.head, ph: askPop.placeholder })}`)
+  check('点 Ask Agent 打开的是页面内 .hai-ask 浮层（不是宿主顶栏）',
+    askPop.kind === 'ask' && askPop.id === 'hai-design-ask', JSON.stringify({ k: askPop.kind, id: askPop.id }))
+  check('浮层贴在工具条上方（底边不超过工具条顶边 - 7）',
+    askPop.y + askPop.height <= barNow.y - 7,
+    JSON.stringify({ bottom: askPop.y + askPop.height, barY: barNow.y }))
+  check('浮层完整在视口内（不出屏、不在页面顶部）',
+    askPop.x >= 0 && askPop.y >= 0 &&
+    askPop.x + askPop.width <= barNow.clientWidth + 1 && askPop.y + askPop.height <= barNow.clientHeight + 1,
+    JSON.stringify({ x: askPop.x, y: askPop.y, w: askPop.width, h: askPop.height, vp: [barNow.clientWidth, barNow.clientHeight] }))
+  check('浮层不压状态胶囊', askPop.y + askPop.height <= barNow.pill.y + 1,
+    JSON.stringify({ bottom: askPop.y + askPop.height, pillTop: barNow.pill.y }))
+  check('有选区时 chip =「已选 N 个 · 标签/选择器」',
+    /已选 1 个/.test(askPop.head) && /h1/.test(askPop.head), askPop.head)
+  check('placeholder 说清这是给 Agent 的、怎么发',
+    /Agent/.test(askPop.placeholder) && /⌘↵/.test(askPop.placeholder), askPop.placeholder)
+  const sendEmpty = (askPop.buttons.find((b) => b.id === 'send') || {})
+  check('空内容时发送键 disabled', sendEmpty.disabled === true, JSON.stringify(sendEmpty))
+
+  // 打字 → 发送键变可用；⌘↵ 发送 → design_action ask（正文 + 选区身份 + phase）。
+  const typed = 'make the title darker'
+  const typedVia = await typeInto(pwc, typed, async () => {
+    const p = await popNow()
+    return !!p && p.value === typed
+  })
+  const askFilled = await popNow()
+  check('输入后 Send 可用、正文进了 textarea',
+    !!askFilled && (askFilled.buttons.find((b) => b.id === 'send') || {}).disabled === false && askFilled.value === typed,
+    JSON.stringify({ via: typedVia, v: askFilled && askFilled.value }))
+  const beforeAsk = await sentCount(pwc)
+  await sendCmdEnter(pwc)
+  const askSent = pickDesignAction((await sentAll(pwc)).slice(beforeAsk), 'ask', { phase: 'composer' })
+  const askMsg = askSent.pop()
+  console.log(`  · ask 上行 ${JSON.stringify(askMsg && { phase: askMsg.payload.phase, t: askMsg.payload.tag, c: askMsg.payload.count, v: askMsg.payload.version, s: askMsg.payload.selector })}`)
+  check('⌘↵ 发送 → design_action ask（phase:composer + 正文）',
+    !!askMsg && askMsg.payload.text === typed && askMsg.payload.phase === 'composer',
+    JSON.stringify(askMsg && { text: askMsg.payload.text, phase: askMsg.payload.phase }))
+  check('ask payload 带选区身份（selector/tag/count/dataSrc/artifactId/version）',
+    !!askMsg && (askMsg.payload.selector === '#hero' || /(^|[ >])h1(:nth-of-type\(\d+\))?$/.test(askMsg.payload.selector || '')) &&
+    askMsg.payload.tag === 'h1' && askMsg.payload.count >= 1 &&
+    typeof askMsg.payload.dataSrc === 'string' &&
+    !!askMsg.payload.artifactId && askMsg.payload.version > 0,
+    JSON.stringify(askMsg && {
+      s: askMsg.payload.selector, t: askMsg.payload.tag, c: askMsg.payload.count,
+      d: askMsg.payload.dataSrc, a: askMsg.payload.artifactId, v: askMsg.payload.version,
+    }))
+  check('发送后浮层自己收起', (await popNow()) === null)
+
+  // Esc 关闭 + 再点 Ask 收起（开关）+ 无选区时 chip =「未选中 · 整块页面」。
+  await openAsk()
+  await sendKey(pwc, 'Escape')
+  check('Esc 关闭 Ask composer', (await popNow()) === null)
+  await openAsk()
+  const toggleBtn = await askBarBtn()
+  await clickAt(pwc, toggleBtn.x + toggleBtn.width / 2, toggleBtn.y + toggleBtn.height / 2)
+  check('再点一次 Ask Agent 收起（开关语义）', (await popNow()) === null)
+  await evalIn(pwc, `window.__HAI_INSPECTOR__.clear()`)
+  await sleep(160)
+  const askAll = await openAsk()
+  check('无选区时 chip =「未选中 · 整块页面」', /未选中/.test(askAll.head) && /整块页面/.test(askAll.head), askAll.head)
+  await sendKey(pwc, 'Escape')
+  check('无选区时也能正常关闭（不会卡住一张浮层）', (await popNow()) === null)
 
   console.log(`\n${fails.length ? '❌' : '✅'} 设计模式工具条 e2e：${fails.length ? `${fails.length} 项失败` : '全部通过'}`)
   if (fails.length) console.log(fails.map((f) => `  · ${f}`).join('\n'))

@@ -193,18 +193,20 @@
   // 菜单项的可读文案因此保持干净（menuSnapshot 的 label 就是纯文案）。
   var ICONS = {
     pointer: 'M4.4 2.6l7.2 5.4-3.3.4 1.7 3.3-1.5.8-1.7-3.4-2.4 2.1z',
-    hand: 'M5.2 8.2V5a1.05 1.05 0 012.1 0v3M7.3 8V4a1.05 1.05 0 012.1 0v4M9.4 8.2V5a1.05 1.05 0 012.1 0v4.6',
+    // 抓手/平移：四向箭头比"三根手指"更能让人一眼读出"拖动页面"（16px 下手指细节会糊）。
+    hand: 'M8 2.8v10.4M2.8 8h10.4M6.4 4.4L8 2.8l1.6 1.6M6.4 11.6L8 13.2l1.6-1.6M4.4 6.4L2.8 8l1.6 1.6M11.6 6.4L13.2 8l-1.6 1.6',
     text: 'M4.2 3.9h7.6M8 3.9v8.2M6.3 12.1h3.4',
     comment: 'M3.6 3.8h8.8v6H7.9L5.2 12v-2.2H3.6z',
     more: 'M3.6 8h.01M8 8h.01M12.4 8h.01',
-    spark: 'M8 2.6l1.2 3.2 3.2 1.2-3.2 1.2L8 11.4 6.8 8.2 3.6 7l3.2-1.2z',
+    // 星形以 viewBox 中心 8,8 对称；旧路径中心在 y=7，视觉上会"浮"在文字上方。
+    spark: 'M8 2.4l1.3 4.3 4.3 1.3-4.3 1.3L8 13.6l-1.3-4.3L2.4 8l4.3-1.3z',
     reference: 'M4.6 11.4L11.4 4.6M6 4.6h5.4V10',
     color: 'M8 3.2l3.1 3.5a3.1 3.1 0 11-6.2 0z',
     parent: 'M8 12.6V4.2M4.6 7.6L8 4.2l3.4 3.4',
     copy: 'M5.8 5.8h6.4v6.4H5.8zM4 10.2V4.4a1 1 0 011-1h5.8',
     source: 'M5.8 5.2L3 8l2.8 2.8M10.2 5.2L13 8l-2.8 2.8',
     reload: 'M12.4 8a4.4 4.4 0 11-1.6-3.4M12.6 3.2v3h-3',
-    exit: 'M4.6 4.6l6.8 6.8M11.4 4.6l-6.8 6.8'
+    exit: 'M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4'
   };
 
   function iconSvg(name) {
@@ -340,8 +342,11 @@
         'transition:background .12s ease,border-color .12s ease,color .12s ease;}',
         '.hai-tb-text:hover{background:var(--hx-hover);border-color:var(--hx-accent-line);}',
         '.hai-tb-text:focus-visible{outline:none;box-shadow:inset 0 0 0 1px var(--hx-accent);color:var(--hx-fg);}',
-        '.hai-tb-text svg{width:14px;height:14px;flex:0 0 14px;display:block;}',
-        '.hai-tb-text span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}',
+        // 图标盒统一 16×16（含带文字的 Ask Agent 的星号）：14 vs 16 混用会让一排图标
+        // 看起来"一个大一个小" —— 用户最早报的就是"图标视觉大小不一致"。
+        '.hai-tb-text svg{width:16px;height:16px;flex:0 0 16px;display:block;}',
+        // line-height:1 + flex 居中：文字**盒**与 16px 图标盒同轴，星号与文字中心差 ≤1px。
+        '.hai-tb-text span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;line-height:1;}',
         // 状态胶囊（工具条上方）：工具条左侧/上方显示「设计模式 · 已选 N 个 (tag#id)」。
         // 它同时是"打开属性面板"的入口（点一下 = design_action properties）。
         '.hai-pill{position:fixed;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:7px;',
@@ -387,11 +392,13 @@
         '.hai-ctx-key{margin-left:auto;color:var(--hx-muted);font:9.5px var(--hx-mono);letter-spacing:.02em;}',
         '.hai-ctx-sep{height:1px;margin:5px 7px;background:var(--hx-line-2);opacity:.9;}',
         '.hai-more{width:196px;}',
-        // 评论 composer（design4 的 comment 模式）：一个小卡片，贴在工具条上方。
+        // 评论 / Ask composer：一个小卡片，贴在工具条上方（两个入口共用一个几何，见 placePageComposer）。
         '.hai-pop{position:fixed;width:300px;padding:8px;box-sizing:border-box;background:var(--hx-bg);',
         'color:var(--hx-fg);border:1px solid var(--hx-line-2);border-radius:14px;box-shadow:var(--hx-shadow);',
         'font:12px/1.45 var(--hx-sans);pointer-events:auto;z-index:2147483646;',
         'animation:hai-ctx-in .12s cubic-bezier(.2,.8,.2,1);}',
+        // Ask 的正文通常比一条评论长（"把三张卡片排成一行，标题改成…"），给宽一点。
+        '.hai-ask{width:320px;}',
         '.hai-pop-head{padding:2px 4px 8px;color:var(--hx-muted);font:10px/1.4 var(--hx-mono);',
         'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
         '.hai-pop-head b{color:var(--hx-fg);font:600 11px/1.4 var(--hx-mono);}',
@@ -1670,7 +1677,7 @@
 
   function hideToolbar() {
     hideMoreMenu();
-    hideCommentComposer();
+    hidePageComposer();
     var tb = currentToolbar();
     if (tb) {
       tb.style.display = 'none';
@@ -1721,7 +1728,7 @@
     state.tool = t;
     applyCursor();
     hideMoreMenu();
-    hideCommentComposer();
+    hidePageComposer();
     var tb = currentToolbar();
     if (tb) {
       applyToolState(tb);
@@ -1770,25 +1777,30 @@
       return;
     }
     ev.preventDefault();
-    if (act === 'comment') {
-      // 再点一次 = 收起（和 more 一样是开关），不另造"关闭评论"的入口。
-      if (currentPopover()) {
-        hideCommentComposer();
-      } else {
-        openCommentComposer();
+    // 评论 / Ask Agent 都是"页面内 composer"：再点一次 = 收起（和 more 一样是开关）；
+    // 另一个 composer 开着时切过来 —— 同一块屏幕、同一个底部锚点，一次只开一张。
+    // 两者都不在**打开**时发消息：打开是纯页面侧的事，点了「发送」才上行一条
+    // design_action（comment / ask），宿主那条链路不需要区分"打开"和"输入"。
+    if (act === 'comment' || act === 'ask-agent') {
+      var want = act === 'comment' ? 'comment' : 'ask';
+      var open = currentPopover();
+      var wasOpen = !!open && composerKind(open) === want;
+      hidePageComposer();
+      if (!wasOpen) {
+        if (want === 'comment') {
+          openCommentComposer();
+        } else {
+          openAskComposer();
+        }
       }
       return;
     }
-    hideCommentComposer();
+    hidePageComposer();
     if (act === 'more') {
       toggleMoreMenu();
       return;
     }
     hideMoreMenu();
-    if (act === 'ask-agent') {
-      sendDesignAction('ask', { intent: 'agent', phase: 'button' });
-      return;
-    }
     if (act === 'exit') {
       // 不在这里 setDesign(false)：退出是宿主的决定（它要清 wanted/关面板/可能还要
       // 处理未落盘草稿）。页面擅自退出会让宿主状态与页面分叉。
@@ -1842,7 +1854,7 @@
 
   function showMoreMenu() {
     hideMoreMenu();
-    hideCommentComposer();
+    hidePageComposer();
     var tb = currentToolbar();
     if (!tb) {
       return;
@@ -1880,23 +1892,57 @@
     }
   }
 
-  // —— 评论 composer（design4 的 comment 模式）——
+// —— 页面内 composer（评论 / Ask Agent）——
   //
-  // 「选中一个区域 → 写一条 comment → 按 comment 改对应区域」：页面只负责收文字、
-  // 把"文字 + 当前选区"一起发出去。真正的对话/改稿在宿主，走与 Ask Agent 同一条链路
-  // （design_action comment 的 payload 就是一条带选区的 prompt）。
+  // 两个入口共用**同一张浮层与同一套几何**，只差文案与上行 action：
+  //   · 评论    → design_action comment（正文 + 选区身份），宿主自动提交一条带选区的请求；
+  //   · Ask     → design_action ask（phase:composer），宿主把它交给 Ask 管线**隐藏提交**
+  //               （不再把宿主的 BoardAsk 顶栏拉到页面顶部 —— 输入框和选区必须贴在一起）。
+  // 为什么 Ask 也在页面里打字：用户的眼睛（和选区）都在这个浮层旁边；输入框跑到宿主右栏的
+  // 顶部，等于"在屏幕另一头打字改这一块"。
   //
-  // 为什么是页面内浮层：它必须贴着被评论的元素出现（预览是 WebContentsView，宿主 DOM
-  // 盖不上去）；也因为输入框要在页面这一侧拿到焦点，用户才不会"点评论 → 焦点跑到别处"。
+  // 浮层的定位规则只有一条：**贴在触发按钮正上方**，不压工具条、不压状态胶囊，
+  // 夹在视口内 —— 工具条在页面底部，往下弹一定出屏。
+  var COMPOSERS = {
+    comment: {
+      id: 'hai-design-comment',
+      cls: 'hai-comment',
+      action: 'comment',
+      anchor: 'comment',
+      aria: '评论',
+      label: '评论内容',
+      placeholder: '说这条评论：要改什么？（⌘↵ 发送）',
+      needsTarget: true
+    },
+    ask: {
+      id: 'hai-design-ask',
+      cls: 'hai-ask',
+      action: 'ask',
+      anchor: 'ask-agent',
+      aria: '让 Agent 改这块页面',
+      label: '给 Agent 的要求',
+      placeholder: '让 Agent 改这块页面…（⌘↵ 发送）',
+      needsTarget: false // 没选区提问是合法用法：整块页面
+    }
+  };
+
+  function composerConfig(kind) {
+    return COMPOSERS[kind === 'ask' ? 'ask' : 'comment'];
+  }
+
   function currentPopover() {
     if (!overlay) {
       return null;
     }
     var root = overlay.root || overlay.host;
-    return root.querySelector ? root.querySelector('#hai-design-comment') : null;
+    return root.querySelector ? root.querySelector('#hai-design-comment, #hai-design-ask') : null;
   }
 
-  function hideCommentComposer() {
+  function composerKind(pop) {
+    return pop && pop.id === 'hai-design-ask' ? 'ask' : 'comment';
+  }
+
+  function hidePageComposer() {
     var pop = currentPopover();
     if (!pop) {
       return false;
@@ -1907,17 +1953,37 @@
     return true;
   }
 
-  function openCommentComposer() {
-    if (!state.selected.length) {
+  // 顶部那一行就是"这次改动作用在哪儿"：有选区 = 已选 N 个 · 标签/选择器，
+  // 没有 = 未选中 · 整块页面。它与胶囊同一套措辞（N 个），用户不用学第二种说法。
+  function composerHead(kind) {
+    var n = state.selected.length;
+    var head = document.createElement('div');
+    head.className = 'hai-pop-head';
+    var strong = document.createElement('b');
+    strong.textContent = kind === 'ask' ? (n ? '已选 ' + n + ' 个' : '未选中') : '评论';
+    var where = document.createElement('span');
+    var crumb = n ? crumbOf(state.selected[0]) : '整块页面';
+    where.textContent = ' · ' + crumb;
+    head.appendChild(strong);
+    head.appendChild(where);
+    return head;
+  }
+
+  function openPageComposer(kind) {
+    var cc = composerConfig(kind);
+    if (cc.needsTarget && !state.selected.length) {
       return false; // 没有选区就没有评论对象（按钮此时也是 disabled）
     }
     var existing = currentPopover();
     if (existing) {
-      var ta0 = existing.querySelector ? existing.querySelector('.hai-pop-ta') : null;
-      if (ta0) {
-        ta0.focus();
+      if (composerKind(existing) === kind) {
+        var ta0 = existing.querySelector ? existing.querySelector('.hai-pop-ta') : null;
+        if (ta0) {
+          ta0.focus();
+        }
+        return true;
       }
-      return true;
+      hidePageComposer(); // 另一个 composer 开着：一次只开一张（同一块屏幕，同一个底部锚点）
     }
     var tb = currentToolbar();
     if (!tb) {
@@ -1927,23 +1993,17 @@
     var root = ov.root || ov.host;
     hideMoreMenu();
     var pop = document.createElement('div');
-    pop.id = 'hai-design-comment';
-    pop.className = 'hai-pop hai-comment';
+    pop.id = cc.id;
+    pop.className = 'hai-pop ' + cc.cls;
     pop.setAttribute('role', 'dialog');
-    pop.setAttribute('aria-label', '评论');
+    pop.setAttribute('aria-label', cc.aria);
     applyPalette(pop, themeOf() === 'dark');
-
-    var head = document.createElement('div');
-    head.className = 'hai-pop-head';
-    var strong = document.createElement('b');
-    strong.textContent = '评论 · ' + crumbOf(state.selected[0]);
-    head.appendChild(strong);
-    pop.appendChild(head);
+    pop.appendChild(composerHead(kind));
 
     var ta = document.createElement('textarea');
     ta.className = 'hai-pop-ta';
-    ta.setAttribute('aria-label', '评论内容');
-    ta.setAttribute('placeholder', '说这条评论：要改什么？（⌘↵ 发送）');
+    ta.setAttribute('aria-label', cc.label);
+    ta.setAttribute('placeholder', cc.placeholder);
     pop.appendChild(ta);
 
     var foot = document.createElement('div');
@@ -1961,7 +2021,7 @@
     sendBtn.className = 'hai-btn primary';
     sendBtn.setAttribute('data-hai-pop', 'send');
     sendBtn.textContent = '发送';
-    sendBtn.disabled = true; // 空评论不发：发送键从"不可用"开始，输入后才亮
+    sendBtn.disabled = true; // 空内容不发：发送键从"不可用"开始，输入后才亮
     foot.appendChild(hint);
     foot.appendChild(cancel);
     foot.appendChild(sendBtn);
@@ -1975,10 +2035,27 @@
       if (!text) {
         return;
       }
-      // payload 就是宿主需要的那条 prompt：comment 文本 + 当前选区身份。
-      // elementText 单独带上（不覆盖 text）：宿主拼 prompt 时两边都可能要用。
-      sendDesignAction('comment', { text: text, elementText: designTargetInfo().text, phase: 'composer' });
-      hideCommentComposer();
+      var info = designTargetInfo();
+      if (kind === 'ask') {
+        // Ask 的 payload 就是一条 prompt：正文 + 这次作用在哪个产物的哪一版 + 选区身份。
+        // selector/tag/count/dataSrc 显式带上（sendDesignAction 也会填，但这两个入口共用
+        // 一份契约，测试直接读 payload 就知道"宿主拿到了什么"）。
+        sendDesignAction('ask', {
+          text: text,
+          phase: 'composer',
+          elementText: info.text,
+          selector: info.selector,
+          tag: info.tag,
+          count: info.count,
+          dataSrc: info.dataSrc,
+          artifactId: cfg.artifactId || '',
+          version: cfg.version || 0
+        });
+      } else {
+        // 评论：正文 + 当前选区身份。elementText 单独带上（不覆盖 text）。
+        sendDesignAction('comment', { text: text, elementText: info.text, phase: 'composer' });
+      }
+      hidePageComposer();
     }
     ta.addEventListener('input', sync);
     ta.addEventListener('keydown', function (ev) {
@@ -1991,13 +2068,13 @@
       }
       if (ev.key === 'Escape') {
         ev.preventDefault();
-        hideCommentComposer();
+        hidePageComposer();
       }
     });
     cancel.addEventListener('click', function (ev) {
       ev.preventDefault();
       ev.stopPropagation();
-      hideCommentComposer();
+      hidePageComposer();
     });
     sendBtn.addEventListener('click', function (ev) {
       ev.preventDefault();
@@ -2008,43 +2085,54 @@
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
-        hideCommentComposer();
+        hidePageComposer();
       }
     });
 
     root.appendChild(pop);
-    // 位置：贴在评论按钮正上方（工具条在底部，往下弹一定出屏）。
-    var btn = tb.querySelector ? tb.querySelector('[data-hai-act="comment"]') : null;
-    var anchorRect = (btn || tb).getBoundingClientRect();
+    var btn = tb.querySelector ? tb.querySelector('[data-hai-act="' + cc.anchor + '"]') : null;
+    placePageComposer(pop, (btn || tb).getBoundingClientRect(), root);
+    ta.focus();
+    return true;
+  }
+
+  // composer 的几何（两个入口共用，行为与评论 composer 原先的内联版本一致）：
+  //   ① 水平以触发按钮中心对齐，再夹进视口；
+  //   ② 垂直贴在按钮**上方**（工具条在底部，往下弹一定出屏）；
+  //   ③ 不许压住状态胶囊：胶囊是"当前选了什么"的唯一回显，而 .hai-pop 的
+  //      z-index(2147483646) > 胶囊(2147483001) —— 不抬就必然盖住。抬到胶囊之上，
+  //      空间不够时内部滚动，而不是顶出屏幕。
+  function placePageComposer(pop, anchorRect, root) {
     var r = pop.getBoundingClientRect();
     var vp = viewportSize();
     var left = anchorRect.left + anchorRect.width / 2 - r.width / 2;
     left = Math.max(8, Math.min(left, vp.w - r.width - 8));
-    // —— 遮挡修正（计划 §10.2 / §16.1-6）——
-    // 现状：composer 的底边约 vh-68，而胶囊占 vh-96…vh-70，且 .hai-pop 的
-    // z-index(2147483646) > 胶囊(2147483001) → **必然**盖住胶囊（那是"有没有选中
-    // 元素"的唯一回显）。这里按几何抬升，不动 z-index 体系：
-    //   ① 底边不许越过胶囊顶边 - 8；
-    //   ② 空间不够时内部滚动（max-height = 胶囊上方可用高度），而不是顶出屏幕。
     var pill = root.querySelector ? root.querySelector('#hai-design-pill') : null;
     var pillTop = pill && pill.style.display !== 'none' ? pill.getBoundingClientRect().top : vp.h;
     var top = anchorRect.top - r.height - 8;
     if (top + r.height > pillTop - 8) {
       top = pillTop - 8 - r.height; // 抬到胶囊之上
     }
-    var maxH = Math.max(120, pillTop - 16 - 8);
-    pop.style.maxHeight = Math.round(maxH) + 'px';
+    pop.style.maxHeight = Math.round(Math.max(120, pillTop - 16 - 8)) + 'px';
     pop.style.overflowY = 'auto';
     if (top < 8) {
-      // 抬升后仍然出屏（面板很矮 / 胶囊很高）：退回原来的"贴按钮下方"分支，
-      // 但要再夹一次胶囊，避免又盖回去。
+      // 抬升后仍然出屏（面板很矮 / 胶囊很高）：退回"贴按钮下方"，但要再夹一次胶囊。
       top = Math.min(vp.h - r.height - 8, anchorRect.bottom + 8);
-      if (top + r.height > pillTop - 8) top = pillTop - 8 - r.height;
+      if (top + r.height > pillTop - 8) {
+        top = pillTop - 8 - r.height;
+      }
     }
     pop.style.left = Math.round(left) + 'px';
     pop.style.top = Math.round(Math.max(8, top)) + 'px';
-    ta.focus();
-    return true;
+    return { x: pop.getBoundingClientRect().left, y: pop.getBoundingClientRect().top };
+  }
+
+  function openCommentComposer() {
+    return openPageComposer('comment');
+  }
+
+  function openAskComposer() {
+    return openPageComposer('ask');
   }
 
   // showPill 每次都重写文案：胶囊是"当前选区"的回显，不是一条只播报一次的通知。
@@ -3249,7 +3337,7 @@
       var popInBar = (popTr && ev.clientX >= popTr.left && ev.clientX <= popTr.right &&
         ev.clientY >= popTr.top && ev.clientY <= popTr.bottom) || (popTb && ppath.indexOf(popTb) >= 0);
       if (!insidePop && !popInBar) {
-        hideCommentComposer();
+        hidePageComposer();
       }
     }
     var menu = currentMenu();
@@ -3409,6 +3497,27 @@
         // 文案实际渲染宽度：带文字的按钮被压成 26px 时这里会是 0（只剩图标），
         // 比"看截图"更早发现"Ask Agent 只剩 As"这类回归。
         labelWidth: sp ? sp.getBoundingClientRect().width : 0,
+        // 图标几何（e2e 用来钉"所有 SVG 都是 16×16、在按钮里上下居中、星号与文字同轴"）：
+        //   svg  = SVG 元素盒（CSS 16×16，落在 26×24 的按钮盒里应上下各余 4px）
+        //   text = 文字 span 盒（line-height:1 → 盒中心 == 文字中心）
+        svg: (function () {
+          var ic = nodes[i].querySelector ? nodes[i].querySelector('svg') : null;
+          if (!ic) return null;
+          var ir = ic.getBoundingClientRect();
+          return {
+            x: ir.left,
+            y: ir.top,
+            width: ir.width,
+            height: ir.height,
+            box: ic.getAttribute('viewBox') || '',
+            fill: ic.getAttribute('fill') || ''
+          };
+        })(),
+        text: (function () {
+          if (!sp) return null;
+          var sr = sp.getBoundingClientRect();
+          return { x: sr.left, y: sr.top, width: sr.width, height: sr.height };
+        })(),
         x: b.left,
         y: b.top,
         width: b.width,
@@ -3484,7 +3593,8 @@
     }
     var head = pop.querySelector ? pop.querySelector('.hai-pop-head') : null;
     return {
-      kind: 'comment',
+      kind: composerKind(pop),
+      id: pop.id || '',
       x: r.left,
       y: r.top,
       width: r.width,
