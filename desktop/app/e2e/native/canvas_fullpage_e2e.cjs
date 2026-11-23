@@ -69,6 +69,11 @@ async function shot(win, name) {
   if (!SHOT_DIR) return
   try {
     fs.mkdirSync(SHOT_DIR, { recursive: true })
+    // 窗口被遮挡时 capturePage 可能拿到上一帧合成结果（实测：刚点完「适配画布」拍到的
+    // 还是菜单打开、缩放胶囊写着 100% 的旧帧）。DOM 断言不受影响，但既然要留证据，
+    // 就先请求一次重绘再等一帧 —— 截图里显示的必须是断言看到的那个状态。
+    try { win.webContents.invalidate() } catch { /* 老 Electron 没有这个方法 */ }
+    await sleep(180)
     const img = await win.webContents.capturePage()
     if (!img.isEmpty()) fs.writeFileSync(path.join(SHOT_DIR, name + '.png'), img.toPNG())
   } catch (e) {
@@ -701,7 +706,7 @@ async function main(win) {
     return all.every((f) => f > 0.999) ? g : null
   }, { label: '适配画布后两个节点都完整可见', timeout: 12000 })
   const fitFrac = fit.nodes.map((n) => Number(overlapFraction(n.box, fit.canvas).toFixed(4)))
-  info('适配画布', `k=${fit.k.toFixed(3)}，可见比例 ${JSON.stringify(fitFrac)}`)
+  info('适配画布', `k=${fit.k.toFixed(3)}（胶囊 ${fit.zoomText}），可见比例 ${JSON.stringify(fitFrac)}`)
   check(`适配画布后两个节点都完整落在可视区（${JSON.stringify(fitFrac)}）`, fitFrac.every((f) => f > 0.999), JSON.stringify(fitFrac))
   check('适配画布没有改 frame（只改 viewport）',
     NODE_IDS.every((id) => {
@@ -778,7 +783,7 @@ async function main(win) {
     desktop: { viewport: '1440×900', document: `${dims['n-desktop'].naturalHeight}px`, frame: '360×1050' },
     phone: { viewport: '390×844', document: `${dims['n-phone'].naturalHeight}px`, frame: '195×2500' },
   })
-  info('画布缩放', zoomRows.map((r) => `${r.pct}→k=${r.k.toFixed(2)}，${r.nodes.map((n) => `${n.id}:${n.onScreen}`).join(' / ')}`))
+  info('画布缩放', zoomRows.map((r) => `${r.pct}（胶囊 ${r.zoomText}）→k=${r.k.toFixed(2)}，${r.nodes.map((n) => `${n.id}:${n.onScreen}`).join(' / ')}`))
   info('像素证据', {
     desktop: `顶部色带 ${px['n-desktop']?.topRows} 行 / 底部色带 ${px['n-desktop']?.bottomRows} 行（期望 20 / 24）`,
     phone: `顶部色带 ${px['n-phone']?.topRows} 行 / 底部色带 ${px['n-phone']?.bottomRows} 行（期望 16 / 20）`,
