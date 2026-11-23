@@ -5136,6 +5136,10 @@ func (m *manager) shutdownAll() {
 	if pm != nil {
 		pm.shutdown()
 	}
+	// 产物库收尾（放最后：前面的清理可能还要读库）：关掉本进程打开的版本库，并删掉
+	// **内容等于本进程 pid** 的 .artifacts/LOCK。不做这件事，正常退出也会留下锁文件，
+	// 下一个实例看到一个死 pid，用户每次写都被告知"另一个窗口正在写入产物库"。
+	m.releaseArtifactLocks()
 }
 
 // deleteSession 删除一个会话：停进程内会话（不泄漏 goroutine）+ 删磁盘 sessions/events 日志

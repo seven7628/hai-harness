@@ -18,8 +18,9 @@ package main
 //   - publish 的依赖闭包是"入口所在目录下的常规文件（跳过隐藏文件）"，不是真正的
 //     tokenizer 闭包。Phase 1 的产物区约定是 `artifacts/<name>/` 自包含，目录即闭包；
 //     跨目录依赖（`../shared/site.css`）属于 W2-1（artifacts/resolve.go）。
-//   - 跨实例互斥用 LOCK 文件的 pid 存在性判定，不是 flock（见 artifactWriteGate 的
-//     限制说明）。
+//   - 跨实例互斥用 LOCK 文件的 pid 存活判定，不是 flock（见 artifactWriteGate 的
+//     限制说明）。陈旧锁（持有者已死 / 内容坏）由下一个写者自动接管，正常退出时
+//     releaseArtifactLocks 删掉自己的 LOCK —— 用户不再需要手工删文件。
 
 import (
 	"context"
@@ -36,6 +37,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -263,42 +265,115 @@ func (m *manager) artifactStore(ws string) (*artifacts.Store, error) {
 // 机制：`<ws>/.artifacts/LOCK` 里存持有者 pid。
 //   - 文件不存在 → 以 O_EXCL 建它并写入本进程 pid（本实例就是唯一写者）；
 //   - pid == 本进程 → 放行（同一 bridge 反复调用）；
-//   - pid 是别人的 → 返回 READONLY（§6.7：另一个窗口正在写入）；
-//   - 内容坏/空（用户手改、写到一半被杀）→ 视为陈旧并接管。
+//   - pid 是**活着的**其他进程 → 返回 READONLY（§6.7：另一个窗口正在写入）；
+//   - pid 已死 / 内容坏 / 空 → **陈旧锁**，删掉后重新抢锁（见下面的陈旧锁接管）。
+//
+// 为什么必须判 pid 存活（2026-09 的实际事故）：持有者被 kill -9 / 崩溃 / 升级重启后
+// LOCK 会留在磁盘上，里面是一个已经不存在的 pid。只比"pid != 自己"的话，之后**每一次**
+// 新建画布都会报"另一个窗口正在写入产物" —— 用户看到的是永久损坏的工作区，唯一出路是
+// 手工 `rm .artifacts/LOCK`。而"另一个窗口"根本不存在。
 //
 // **限制（不假装它是锁）**：
 //   - 不是 flock：没有内核级的排他保证，两个实例同时创建时靠 O_EXCL 分出胜负，
 //     抢输的一方下一次调用才会看到对方的 pid；
-//   - 没有心跳：持有者被 kill -9 后 LOCK 会留在磁盘上，后续实例会一直看到"别人的
-//     pid"。这是已知的、可手工修复（删 LOCK）的状态，比"静默允许两边同时写坏索引"
-//     安全得多；
+//   - pid 复用没有防护：死掉的 pid 被系统分配给别的进程时会被当成"活着的写者"。
+//     这个窗口极小（要恰好复用同一个 pid 且那个进程还活着），代价也只是回到旧行为
+//     （READONLY，用户重开窗口即恢复）—— 反过来把活写者误判成死锁才是真的写坏索引；
 //   - 只在**写类命令**入口检查：读命令不需要（L1 是内存快照，读到旧数据无害）。
+//     导出同样不查（见 artifactCmdExport）。
 //
 // 完整实现（flock + 心跳 + 主实例接管）属于 R13 的正式版本，不在这批。
 func (m *manager) artifactWriteGate(ws string) error {
 	lockPath := filepath.Join(ws, ".artifacts", artifactLockFile)
-	if b, err := os.ReadFile(lockPath); err == nil {
-		pid, perr := strconv.Atoi(strings.TrimSpace(string(b)))
-		if perr == nil && pid > 0 && pid != os.Getpid() {
-			return errArtifactStoreReadOnly
+	// 最多三轮：抢输（O_EXCL 撞上别人）或陈旧锁在回读比对时被别人接管，都要回到顶部
+	// 按**当下的** pid 重新判定 —— 而不是盲信第一轮的结论。
+	for attempt := 0; attempt < 3; attempt++ {
+		pid, hasPid := readArtifactLockPid(lockPath)
+		if hasPid {
+			if pid == os.Getpid() {
+				return nil // 本进程持有
+			}
+			if artifactPidAlive(pid) {
+				return errArtifactStoreReadOnly
+			}
+			// 陈旧锁（持有者已死）：回读比对后再删 —— 两个实例同时接管同一个死锁时，
+			// 不带比对地 Remove 会把对方**刚写进去**的新锁删掉，于是两边同时成为写者。
+			if !removeArtifactLockIfPid(lockPath, pid) {
+				continue // 这中间别人抢先接管了：重新判定
+			}
+		} else if _, err := os.Stat(lockPath); err == nil {
+			// 文件在，但内容坏/空（用户手改、写到一半被杀）：没有可比的 pid，只能接管。
+			_ = os.Remove(lockPath)
 		}
-		return nil // 本进程持有，或内容已坏（陈旧锁）→ 接管
+		if err := createArtifactLock(lockPath); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue // 竞争输了：回读对方的 pid 重新判定（而不是盲信"我刚输"）
+			}
+			return nil // 目录/权限问题：让随后的 store.Open 报真正的错
+		}
+		return nil
 	}
+	// 连续三轮都被人抢先：确实有活跃写者，保守按只读处理。
+	return errArtifactStoreReadOnly
+}
+
+// artifactPidAlive 判断 pid 是否还活着（陈旧锁判定的唯一依据）。
+//
+// 信号 0 是内核的"存在性探测"：不投递任何信号，只回答"这个 pid 还能不能收信号"。
+//   - nil   → 进程存在；
+//   - EPERM → 进程存在，但属于别的用户（macOS/Linux 同一语义）→ **算活着**。把它当死
+//     锁会让两个用户共用一个工作区时互相抢锁，正是这条闸门要防的事；
+//   - ESRCH → 没有这个进程 → 陈旧锁。
+func artifactPidAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	err = p.Signal(syscall.Signal(0))
+	if err == nil {
+		return true
+	}
+	return errors.Is(err, syscall.EPERM)
+}
+
+// readArtifactLockPid 读 LOCK 里的 pid：只有"文件存在且内容是正整数"才算有 pid。
+// 不存在 / 空 / 被手改成别的文本一律 ok=false，由调用方按陈旧锁处理。
+func readArtifactLockPid(lockPath string) (int, bool) {
+	b, err := os.ReadFile(lockPath)
+	if err != nil {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+// removeArtifactLockIfPid 删掉"内容仍然是 deadPid"的锁，返回是否真的删了。
+//
+// 回读比对是必须的：见 artifactWriteGate 里"两个实例同时接管同一个死锁"的注释。
+func removeArtifactLockIfPid(lockPath string, deadPid int) bool {
+	if pid, ok := readArtifactLockPid(lockPath); !ok || pid != deadPid {
+		return false
+	}
+	return os.Remove(lockPath) == nil
+}
+
+// createArtifactLock 以 O_EXCL 抢锁并写入本进程 pid。
+//
+// 返回 os.ErrExist = 抢输了（别人先建了），调用方据此重新判定；其余错误（目录建不出来、
+// 只读盘）由调用方吞掉，让随后的 store.Open 报真正的错。
+func createArtifactLock(lockPath string) error {
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return nil // 目录都建不出来时让随后的 store.Open 报真正的错
+		return err
 	}
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			// 竞争输了：回读一次，按 pid 判定（而不是盲信"我刚输"）。
-			if b, rerr := os.ReadFile(lockPath); rerr == nil {
-				if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); perr == nil && pid > 0 && pid != os.Getpid() {
-					return errArtifactStoreReadOnly
-				}
-			}
-			return nil
-		}
-		return nil
+		return err
 	}
 	_, werr := fmt.Fprintf(f, "%d\n", os.Getpid())
 	cerr := f.Close()
@@ -306,6 +381,37 @@ func (m *manager) artifactWriteGate(ws string) error {
 		return fmt.Errorf("写入产物库锁失败: %v", firstErr(werr, cerr))
 	}
 	return nil
+}
+
+// releaseArtifactLocks 进程正常退出时释放本进程持有的写锁（shutdownAll 收尾调用一次）。
+//
+// 两件事：关掉本进程打开的版本库（停后台刷盘/GC goroutine，冲一次 journal），然后删掉
+// **内容等于本进程 pid** 的 LOCK。只删自己的：另一个活着的实例的 LOCK 是它写索引的
+// 依据，删掉等于给第三个实例开门；内容坏/空也不动（可能是别人正在建）。
+//
+// 不做这件事的代价就是本文件开头那条事故：正常退出也留下 LOCK，下次启动的实例看到一个
+// 死 pid，用户每次写都被告知"另一个窗口正在写入"。
+func (m *manager) releaseArtifactLocks() {
+	m.artifactMu.Lock()
+	stores := make(map[string]*artifacts.Store, len(m.artifactStores))
+	for ws, s := range m.artifactStores {
+		stores[ws] = s
+	}
+	m.artifactStores = map[string]*artifacts.Store{}
+	m.artifactMu.Unlock()
+
+	for ws, s := range stores {
+		lockPath := filepath.Join(ws, ".artifacts", artifactLockFile)
+		if pid, ok := readArtifactLockPid(lockPath); ok && pid == os.Getpid() {
+			if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				// 删不掉不是致命错误（下次启动会按陈旧锁接管），但要留痕。
+				fmt.Fprintf(os.Stderr, "[ARTIFACTS] 释放产物库锁失败: %v\n", err)
+			}
+		}
+		if s != nil {
+			_ = s.Close()
+		}
+	}
 }
 
 func firstErr(errs ...error) error {
@@ -1023,9 +1129,12 @@ func (m *manager) artifactRelFromPayload(ws, raw string) (string, error) {
 // （前端要能在访达里直接定位）。version 缺省 = latest；指定的版本被保留策略回收 →
 // VERSION_GONE（不是 NOT_FOUND：产物还在，只是这一版没了）。
 //
-// 为什么过 artifactWriteGate：虽然导出只**读**版本快照（§16.2 约束 1），它却要把结果
-// 写进版本库根下的 exports/ —— §6.6 因此把它列为写类，第二实例必须 READONLY，而不是
-// 两个实例往同一个输出目录里各写一份同名文件。
+// 为什么**不**过 artifactWriteGate（2026-09 修正）：导出只**读**版本快照（§16.2 约束 1），
+// 输出写进 exports/ 且是"临时文件 + 原子 rename"（artifacts.ExportSnapshot），两个实例
+// 往同一个输出目录各写一份同名文件也只会有一个赢，不会写坏索引。而把它归为写类会让
+// 用户在最常见的场景里寸步难行：另一个窗口（或上一个崩溃后残留的 LOCK）只要还在，
+// "导出"就被拒，哪怕导出根本没有碰版本库的写路径。§6.6 的"写类"清单因此按实际写点收敛：
+// 导出是读类。
 func (m *manager) artifactCmdExport(c command) {
 	ws, _, ok := m.artifactWorkspace(c)
 	if !ok {
@@ -1045,10 +1154,6 @@ func (m *manager) artifactCmdExport(c command) {
 	if !ok {
 		m.respCode(c, false, fmt.Sprintf("不支持的导出格式 %q（支持 html / markdown / zip）", rawFormat),
 			codeArtifactUnsupported, nil)
-		return
-	}
-	if err := m.artifactWriteGate(ws); err != nil {
-		artifactRespErr(c, m, err)
 		return
 	}
 	st, err := m.artifactStore(ws)

@@ -106,7 +106,7 @@ E2E 覆盖的关键断言：入口顺序（产物在技能之前）、卡片数�
 2. **封面用 PNG 而非 webp**：Electron `nativeImage` 无 webp 编码；超 120KB 先降比例再 JPEG。
 3. **启动对账异步**：全量同步在 1 万产物上 2.8s，改为"同步触碰集 + 后台审计"，一致视图用 `Store.WaitAudit(ctx)`。
 4. **`x/net` 目前无 import**：`resolve.go` 属 W2-1，所以 `go mod tidy` 会删掉它；"tidy 无 diff"门禁从 W2-1 起生效。
-5. **R13 写锁是 pid 文件**而非 flock：持有者被 `kill -9` 会留下 LOCK（可手删），W2 补心跳。
+5. **R13 写锁是 pid 文件**而非 flock：2026-09 起按 pid **存活**判定（死 pid / 坏内容 / 空文件一律视为陈旧锁并被下一个写者接管），正常退出也会删掉自己的 LOCK —— 不再需要手工删；W2 仍要补 flock + 心跳。
 
 ---
 
