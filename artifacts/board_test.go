@@ -49,6 +49,48 @@ func bdCardNode(id string) string {
 	return `{"id":"` + id + `","kind":"card","frame":{"x":0,"y":0,"w":196,"h":104},"title":"卡片","body":"正文","tone":"blue"}`
 }
 
+// bdSchema2Doc 一份 schema 2 文档：nodes / groups 传的是**数组元素**（逗号连起来的
+// 对象），空串 = 该字段缺省。
+func bdSchema2Doc(nodes, groups string) string {
+	s := `{"schema":2,"title":"画布","nodes":[` + nodes + `]`
+	if groups != "" {
+		s += `,"groups":[` + groups + `]`
+	}
+	return s + `}`
+}
+
+// bdArtifactNode2 artifact 节点，extraRef 拼进 artifact 对象（viewport / label），
+// extraNode 拼进节点对象（variant）。
+func bdArtifactNode2(id, extraRef, extraNode string) string {
+	fields := []string{`"artifactId":"art_0123abcd"`, `"version":3`,
+		`"entry":"artifacts/landing/index.html"`, `"display":"snapshot"`}
+	if extraRef != "" {
+		fields = append(fields, extraRef)
+	}
+	ref := "{" + strings.Join(fields, ",") + "}"
+	node := `{"id":"` + id + `","kind":"artifact","frame":` + bdFrameOK + `,"artifact":` + ref
+	if extraNode != "" {
+		node += "," + extraNode
+	}
+	return node + "}"
+}
+
+// bdVariantNode 属于 vg1 的 artifact 节点，coords 是除 groupId 外的坐标
+// （`"style":"warm"` / `"breakpoint":390` / 两者都给）；空串 = 只有 groupId（用来钉
+// "坐标与轴不匹配"）。
+func bdVariantNode(id, coords string) string {
+	inner := `"groupId":"vg1"`
+	if coords != "" {
+		inner += "," + coords
+	}
+	return bdArtifactNode2(id, "", `"variant":{`+inner+`}`)
+}
+
+// bdGroupDoc 带 groups 的 schema 2 文档（groups / nodes 都是数组元素，空串 = 缺省）。
+func bdGroupDoc(groups, nodes string) string {
+	return bdSchema2Doc(nodes, groups)
+}
+
 func TestValidateBoardDoc(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -91,7 +133,10 @@ func TestValidateBoardDoc(t *testing.T) {
 
 		// —— schema ——
 		{name: "schema 缺失", raw: `{"nodes":[]}`, wantErr: true, wantMsg: "board.schema = 0"},
-		{name: "schema 是 2", raw: `{"schema":2,"nodes":[]}`, wantErr: true, wantMsg: "board.schema = 2"},
+		{name: "schema 是 1（旧板照读）", raw: `{"schema":1,"nodes":[]}`},
+		{name: "schema 是 2", raw: `{"schema":2,"nodes":[]}`},
+		{name: "schema 是 0", raw: `{"schema":0,"nodes":[]}`, wantErr: true, wantMsg: "board.schema = 0"},
+		{name: "schema 是负数", raw: `{"schema":-2,"nodes":[]}`, wantErr: true, wantMsg: "board.schema = -2"},
 		{name: "schema 是字符串", raw: `{"schema":"1","nodes":[]}`, wantErr: true, wantMsg: "结构不合法"},
 
 		// —— nodes 形状 ——
@@ -138,6 +183,84 @@ func TestValidateBoardDoc(t *testing.T) {
 		{name: "顶层未知字段", raw: `{"schema":1,"nodes":[],"frames":[]}`, wantErr: true, wantMsg: `unknown field "frames"`},
 		{name: "node 未知字段", raw: bdDoc(`{"id":"n1","kind":"card","frame":`+bdFrameOK+`,"radius":8}`, ""), wantErr: true, wantMsg: `unknown field "radius"`},
 		{name: "edge 带旧白板的 type=arrow", raw: bdDoc(bdCardNode("n1"), `{"id":"e1","from":"n1","to":"n1","type":"arrow"}`), wantErr: true, wantMsg: `unknown field "type"`},
+		// schema 1 文档不许带 schema 2 字段：新客户端把 2 的字段写进 1 的文档，正是
+		// "旧构建读新板"的坏形态 —— 用 v1 形状严格解码就会变成未知字段（fail closed）。
+		{name: "schema 1 带 groups", raw: `{"schema":1,"nodes":[],"groups":[]}`, wantErr: true, wantMsg: `unknown field "groups"`},
+		{name: "schema 1 节点带 artifact.viewport", raw: bdDoc(`{"id":"n1","kind":"artifact","frame":`+bdFrameOK+`,"artifact":{"artifactId":"art_1","version":1,"entry":"index.html","viewport":{"w":393,"h":852}}}`, ""), wantErr: true, wantMsg: `unknown field "viewport"`},
+		{name: "schema 1 节点带 artifact.label", raw: bdDoc(`{"id":"n1","kind":"artifact","frame":`+bdFrameOK+`,"artifact":{"artifactId":"art_1","version":1,"entry":"index.html","label":"暖色"}}`, ""), wantErr: true, wantMsg: `unknown field "label"`},
+		{name: "schema 1 节点带 variant", raw: bdDoc(`{"id":"n1","kind":"artifact","frame":`+bdFrameOK+`,"artifact":{"artifactId":"art_1","version":1,"entry":"index.html"},"variant":{"groupId":"vg"}}`, ""), wantErr: true, wantMsg: `unknown field "variant"`},
+		{name: "schema 1 带 artifact.viewport = null（写了就不行）", raw: bdDoc(`{"id":"n1","kind":"artifact","frame":`+bdFrameOK+`,"artifact":{"artifactId":"art_1","version":1,"entry":"index.html","viewport":null}}`, ""), wantErr: true, wantMsg: `unknown field "viewport"`},
+
+		// —— schema 2：节点视口规格（§2.2）——
+		{name: "viewport 只有 w/h", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":393,"h":852}`, ""), "")},
+		{name: "viewport 全字段（手机整页）", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":393,"h":852,"dpr":1,"fit":"responsive","capture":"full","scrollY":0}`, ""), "")},
+		{name: "viewport dpr = 0 视为未填（按 capture 取缺省）", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":393,"h":852,"dpr":0,"capture":"viewport"}`, ""), "")},
+		{name: "viewport 桌面整页", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":1440,"h":900,"capture":"full","fit":"fit"}`, ""), "")},
+		{name: "viewport w 小于下限", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":159,"h":852}`, ""), ""), wantErr: true, wantMsg: "必须是 160..4096"},
+		{name: "viewport w 超过上限", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":4097,"h":852}`, ""), ""), wantErr: true, wantMsg: "必须是 160..4096"},
+		{name: "viewport h 小于下限", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":393,"h":119}`, ""), ""), wantErr: true, wantMsg: "必须是 120..8192"},
+		{name: "viewport h 超过上限", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":393,"h":8193}`, ""), ""), wantErr: true, wantMsg: "必须是 120..8192"},
+		{name: "viewport w 不是整数（不裁剪，直接拒）", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":393.5,"h":852}`, ""), ""), wantErr: true, wantMsg: "必须是 160..4096 的整数"},
+		{name: "viewport 缺 w", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"h":852}`, ""), ""), wantErr: true, wantMsg: "必须是 160..4096"},
+		{name: "viewport 是空对象（w/h 无法缺省）", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{}`, ""), ""), wantErr: true, wantMsg: "必须是 160..4096"},
+		{name: "viewport dpr 超范围", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":393,"h":852,"dpr":4}`, ""), ""), wantErr: true, wantMsg: "只支持 1|2|3"},
+		{name: "viewport dpr 是小数", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":393,"h":852,"dpr":1.5}`, ""), ""), wantErr: true, wantMsg: "结构不合法"},
+		{name: "viewport fit 未知", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":393,"h":852,"fit":"cover"}`, ""), ""), wantErr: true, wantMsg: "只支持 responsive|fit|fill"},
+		{name: "viewport capture 未知", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":393,"h":852,"capture":"screen"}`, ""), ""), wantErr: true, wantMsg: "只支持 full|viewport"},
+		{name: "viewport scrollY 是负数", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":393,"h":852,"scrollY":-1}`, ""), ""), wantErr: true, wantMsg: "scrollY"},
+		{name: "viewport 里有未知字段", raw: bdSchema2Doc(bdArtifactNode2("n1", `"viewport":{"w":393,"h":852,"zoom":2}`, ""), ""), wantErr: true, wantMsg: `unknown field "zoom"`},
+
+		// —— schema 2：artifact.label（§2.3）——
+		{name: "label 是空串", raw: bdSchema2Doc(bdArtifactNode2("n1", `"label":""`, ""), "")},
+		{name: "label 80 个字符", raw: bdSchema2Doc(bdArtifactNode2("n1", `"label":"`+strings.Repeat("暖", boardMaxLabelRunes)+`"`, ""), "")},
+		{name: "label 81 个字符", raw: bdSchema2Doc(bdArtifactNode2("n1", `"label":"`+strings.Repeat("暖", boardMaxLabelRunes+1)+`"`, ""), ""), wantErr: true, wantMsg: "超过上限 80"},
+
+		// —— schema 2：groups 一致性（§2.3 规则 1-8）——
+		{name: "一个空的风格组（刚建组，还没落成员）", raw: bdSchema2Doc("", `{"id":"vg1","title":"首页 · 风格","axis":"style","members":[]}`)},
+		{name: "风格组 + 两个成员", raw: bdGroupDoc(`{"id":"vg1","axis":"style","members":["n1","n2"]}`,
+			bdVariantNode("n1", `"style":"warm"`)+","+bdVariantNode("n2", `"style":"cool"`))},
+		{name: "断点组", raw: bdGroupDoc(`{"id":"vg1","axis":"breakpoint","members":["n1","n2"]}`,
+			bdVariantNode("n1", `"breakpoint":390`)+","+bdVariantNode("n2", `"breakpoint":768`))},
+		{name: "矩阵组（一个组两个坐标）", raw: bdGroupDoc(`{"id":"vg1","axis":"matrix","layout":{"mode":"matrix","gap":24},"members":["n1","n2"]}`,
+			bdVariantNode("n1", `"style":"warm","breakpoint":390`)+","+bdVariantNode("n2", `"style":"cool","breakpoint":768`))},
+		{name: "组带 base 引用", raw: bdGroupDoc(`{"id":"vg1","axis":"style","base":{"artifactId":"art_1","version":7,"entry":"index.html","viewport":{"w":393,"h":852}},"members":["n1"]}`,
+			bdVariantNode("n1", `"style":"warm"`))},
+		{name: "members 里是悬空 id", raw: bdGroupDoc(`{"id":"vg1","axis":"style","members":["n1","ghost"]}`,
+			bdVariantNode("n1", `"style":"warm"`)), wantErr: true, wantMsg: "悬空成员"},
+		{name: "组 id 重复", raw: bdGroupDoc(`{"id":"vg1","axis":"style","members":[]},{"id":"vg1","axis":"style","members":[]}`, ""), wantErr: true, wantMsg: "与前面的组重复"},
+		{name: "组 id 为空", raw: bdGroupDoc(`{"id":"  ","axis":"style","members":[]}`, ""), wantErr: true, wantMsg: "groups[0].id 为空"},
+		{name: "组成员重复登记", raw: bdGroupDoc(`{"id":"vg1","axis":"style","members":["n1","n1"]}`,
+			bdVariantNode("n1", `"style":"warm"`)), wantErr: true, wantMsg: "重复"},
+		{name: "同一节点属于两个组", raw: bdGroupDoc(`{"id":"vg1","axis":"style","members":["n1"]},{"id":"vg2","axis":"style","members":["n1"]}`,
+			bdVariantNode("n1", `"style":"warm"`)), wantErr: true, wantMsg: "同时属于"},
+		{name: "幽灵分组（variant 指向不存在的组）", raw: bdSchema2Doc(bdArtifactNode2("n1", "", `"variant":{"groupId":"vg_ghost","style":"warm"}`), ""), wantErr: true, wantMsg: "幽灵分组"},
+		{name: "幽灵变体（有 variant 但不在 members 里）", raw: bdGroupDoc(`{"id":"vg1","axis":"style","members":[]}`,
+			bdVariantNode("n1", `"style":"warm"`)), wantErr: true, wantMsg: "幽灵变体"},
+		{name: "variant.groupId 为空", raw: bdSchema2Doc(bdArtifactNode2("n1", "", `"variant":{"style":"warm"}`), ""), wantErr: true, wantMsg: "variant.groupId 为空"},
+		{name: "组里成员缺坐标（axis=style）", raw: bdGroupDoc(`{"id":"vg1","axis":"style","members":["n1"]}`,
+			bdVariantNode("n1", "")), wantErr: true, wantMsg: "坐标与轴不匹配"},
+		{name: "style 组里出现 breakpoint", raw: bdGroupDoc(`{"id":"vg1","axis":"style","members":["n1"]}`,
+			bdVariantNode("n1", `"style":"warm","breakpoint":390`)), wantErr: true, wantMsg: "坐标与轴不匹配"},
+		{name: "breakpoint 组里出现 style", raw: bdGroupDoc(`{"id":"vg1","axis":"breakpoint","members":["n1"]}`,
+			bdVariantNode("n1", `"style":"warm","breakpoint":390`)), wantErr: true, wantMsg: "坐标与轴不匹配"},
+		{name: "breakpoint 组的成员缺断点", raw: bdGroupDoc(`{"id":"vg1","axis":"breakpoint","members":["n1"]}`,
+			bdVariantNode("n1", "")), wantErr: true, wantMsg: "必须是 > 0 的整数"},
+		{name: "matrix 组成员缺一个坐标", raw: bdGroupDoc(`{"id":"vg1","axis":"matrix","layout":{"mode":"matrix"},"members":["n1"]}`,
+			bdVariantNode("n1", `"style":"warm"`)), wantErr: true, wantMsg: "style 与 > 0 的 breakpoint 都要有"},
+		{name: "breakpoint 是负数", raw: bdGroupDoc(`{"id":"vg1","axis":"breakpoint","members":["n1"]}`,
+			bdVariantNode("n1", `"breakpoint":-1`)), wantErr: true, wantMsg: "不能为负"},
+		{name: "style 超 40 字符", raw: bdGroupDoc(`{"id":"vg1","axis":"style","members":["n1"]}`,
+			bdVariantNode("n1", `"style":"`+strings.Repeat("w", boardMaxStyleRunes+1)+`"`)), wantErr: true, wantMsg: "超过上限 40"},
+		{name: "axis 未知", raw: bdGroupDoc(`{"id":"vg1","axis":"density","members":[]}`, ""), wantErr: true, wantMsg: "axis = \"density\" 不认识"},
+		{name: "axis=style 但 layout.mode=matrix", raw: bdGroupDoc(`{"id":"vg1","axis":"style","layout":{"mode":"matrix"},"members":[]}`, ""), wantErr: true, wantMsg: "只允许与 axis = matrix 同时出现"},
+		{name: "axis=matrix 但 layout.mode=row", raw: bdGroupDoc(`{"id":"vg1","axis":"matrix","layout":{"mode":"row"},"members":[]}`, ""), wantErr: true, wantMsg: "layout.mode 必须是 matrix"},
+		{name: "layout.gap 超上限", raw: bdGroupDoc(`{"id":"vg1","axis":"style","layout":{"mode":"row","gap":201},"members":[]}`, ""), wantErr: true, wantMsg: "0..200"},
+		{name: "layout.mode 未知", raw: bdGroupDoc(`{"id":"vg1","axis":"style","layout":{"mode":"grid"},"members":[]}`, ""), wantErr: true, wantMsg: "layout.mode = \"grid\" 不认识"},
+		{name: "组的 base 非法（负版本）", raw: bdGroupDoc(`{"id":"vg1","axis":"style","base":{"artifactId":"art_1","version":-1,"entry":"index.html"},"members":[]}`, ""), wantErr: true, wantMsg: "不能为负"},
+		{name: "组的 base 视口超范围", raw: bdGroupDoc(`{"id":"vg1","axis":"style","base":{"artifactId":"art_1","version":1,"entry":"index.html","viewport":{"w":9000,"h":852}},"members":[]}`, ""), wantErr: true, wantMsg: "base.viewport.w"},
+		{name: "groups 是对象", raw: `{"schema":2,"nodes":[],"groups":{}}`, wantErr: true, wantMsg: "结构不合法"},
+		{name: "element 节点带 variant", raw: bdGroupDoc(`{"id":"vg1","axis":"style","members":["n1"]}`,
+			`{"id":"n1","kind":"card","frame":`+bdFrameOK+`,"variant":{"groupId":"vg1","style":"warm"}}`), wantErr: true, wantMsg: "只能出现在 artifact 节点上"},
 
 		// —— 尾随数据 ——
 		{name: "两个 JSON 值", raw: bdDoc("", "") + `{"schema":1,"nodes":[]}`, wantErr: true, wantMsg: "尾随数据"},
@@ -322,5 +445,259 @@ func TestBoardRootFor(t *testing.T) {
 		if got := BoardRootFor(tc.entry); got != tc.want {
 			t.Fatalf("BoardRootFor(%q) = %q，want %q", tc.entry, got, tc.want)
 		}
+	}
+}
+
+// ——————————————————— schema 1 ↔ 2（计划 §2.10 / §4.10） ———————————————————
+
+// bdSchema2FullDoc 一份"用到了 schema 2 全部新字段"的文档（视口 + 标签 + 变体组）。
+//
+// 这份样例同时是 TS 侧 lib/board.ts 的 wire 样例（字段名一字不差）：两边任何一边把
+// 字段名改了，另一边的测试就该红。
+// bdDocJSON 文档的规范字节：比较"语义相同"用它而不是 reflect.DeepEqual ——
+// 空数组与缺省在 JSON 里是两种写法、同一种语义（omitempty 会把 [] 省掉）。
+func bdDocJSON(t *testing.T, doc BoardDoc) []byte {
+	t.Helper()
+	b, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("序列化失败: %v", err)
+	}
+	return b
+}
+
+func bdSchema2FullDoc() string {
+	return `{"schema":2,"title":"首页风格探索","subtitle":"2026-11-23 · 3 风格 × 手机",` +
+		`"viewport":{"x":120,"y":80,"k":1},"nodes":[` +
+		`{"id":"n_7f3a1c","kind":"artifact","frame":{"x":0,"y":0,"w":236,"h":3000},` +
+		`"artifact":{"artifactId":"art_1a2b3c4d","version":7,"entry":"artifacts/landing/index.html",` +
+		`"viewport":{"w":393,"h":852,"dpr":1,"fit":"responsive","capture":"full"},` +
+		`"display":"snapshot","label":"暖色 · 卡片流"},` +
+		`"variant":{"groupId":"vg_home","style":"warm"}},` +
+		`{"id":"n_9b2e04","kind":"artifact","frame":{"x":260,"y":0,"w":236,"h":3000},` +
+		`"artifact":{"artifactId":"art_5c6d7e8f","version":0,"entry":"artifacts/landing-v2/index.html",` +
+		`"viewport":{"w":393,"h":852,"dpr":1,"fit":"responsive","capture":"full"},` +
+		`"label":"冷色 · 大图"},"variant":{"groupId":"vg_home","style":"cool"}}],` +
+		`"groups":[{"id":"vg_home","title":"首页 · 风格","axis":"style",` +
+		`"layout":{"mode":"row","gap":24},` +
+		`"base":{"artifactId":"art_1a2b3c4d","version":7,"entry":"artifacts/landing/index.html",` +
+		`"viewport":{"w":393,"h":852,"dpr":1,"fit":"responsive","capture":"full"}},` +
+		`"members":["n_7f3a1c","n_9b2e04"]}],"edges":[]}`
+}
+
+// TestBoardSchema1RoundTrip schema 1 板：能读、能升、内容零变化，写出去是 schema 2。
+//
+// 这条钉的是"旧板打开无差异"（P0 验收标准里的渲染 diff 为空）在数据层的等价物：
+// 升级只能动 schema 这个数字，任何节点/边/画布视口的内容都必须一模一样。
+func TestBoardSchema1RoundTrip(t *testing.T) {
+	raw := []byte(bdDoc(bdArtifactNode("n-art")+","+bdCardNode("n-card"),
+		`{"id":"e1","from":"n-art","to":"n-card","label":"说明","dashed":true}`))
+
+	if err := ValidateBoardDoc(raw); err != nil {
+		t.Fatalf("schema 1 必须仍然合法（旧板照读）: %v", err)
+	}
+	if schema, err := BoardDocSchema(raw); err != nil || schema != BoardSchemaLegacy {
+		t.Fatalf("BoardDocSchema = %d, %v，want 1", schema, err)
+	}
+
+	doc, err := DecodeBoardDoc(raw)
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+	// 内存里已经升级成 schema 2：groups 为空、节点视口/标签/坐标缺省。
+	if doc.Schema != BoardSchema {
+		t.Fatalf("解码后 schema = %d，want %d（内存升级）", doc.Schema, BoardSchema)
+	}
+	if doc.Groups != nil {
+		t.Fatalf("schema 1 升级后 Groups 必须是 nil: %+v", doc.Groups)
+	}
+	if ref := doc.Nodes[0].Artifact; ref == nil || ref.Viewport != nil || ref.Label != "" {
+		t.Fatalf("schema 1 的引用不该凭空长出 viewport/label: %+v", ref)
+	}
+
+	// 写盘字节：schema 2，且内容与原文档逐字段相同。
+	out, err := BoardDocToSchema2(raw)
+	if err != nil {
+		t.Fatalf("升级失败: %v", err)
+	}
+	if schema, err := BoardDocSchema(out); err != nil || schema != BoardSchema {
+		t.Fatalf("升级后 schema = %d, %v，want %d", schema, err, BoardSchema)
+	}
+	upgraded, err := DecodeBoardDoc(out)
+	if err != nil {
+		t.Fatalf("升级后的文档必须合法: %v", err)
+	}
+	if !bytes.Equal(bdDocJSON(t, doc), bdDocJSON(t, upgraded)) {
+		t.Fatalf("升级只能改 schema 这一个值\nschema1: %s\nschema2: %s",
+			bdDocJSON(t, doc), bdDocJSON(t, upgraded))
+	}
+
+	// schema 2 输入**原样返回**：保存一份没变的文档不该产生假 diff。
+	again, err := BoardDocToSchema2(out)
+	if err != nil {
+		t.Fatalf("二次升级失败: %v", err)
+	}
+	if !bytes.Equal(again, out) {
+		t.Fatalf("schema 2 输入必须原样返回（不重编码）:\n%s\nvs\n%s", again, out)
+	}
+}
+
+// TestBoardSchema2RoundTrip schema 2 全字段：解码 → 重编码 → 再解码，语义不丢。
+func TestBoardSchema2RoundTrip(t *testing.T) {
+	raw := []byte(bdSchema2FullDoc())
+	if err := ValidateBoardDoc(raw); err != nil {
+		t.Fatalf("样例应当合法: %v", err)
+	}
+	if schema, err := BoardDocSchema(raw); err != nil || schema != BoardSchema {
+		t.Fatalf("BoardDocSchema = %d, %v，want %d", schema, err, BoardSchema)
+	}
+	doc, err := DecodeBoardDoc(raw)
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+	ref := doc.Nodes[0].Artifact
+	if ref == nil || ref.Viewport == nil || ref.Label != "暖色 · 卡片流" {
+		t.Fatalf("viewport/label 没有解出来: %+v", ref)
+	}
+	if ref.Viewport.W != 393 || ref.Viewport.H != 852 || ref.Viewport.DPR != 1 ||
+		ref.Viewport.Fit != "responsive" || ref.Viewport.Capture != "full" {
+		t.Fatalf("viewport 字段解错: %+v", ref.Viewport)
+	}
+	if doc.Nodes[0].Variant == nil || doc.Nodes[0].Variant.GroupID != "vg_home" ||
+		doc.Nodes[0].Variant.Style != "warm" || doc.Nodes[0].Variant.Breakpoint != 0 {
+		t.Fatalf("variant 解错: %+v", doc.Nodes[0].Variant)
+	}
+	if len(doc.Groups) != 1 || doc.Groups[0].Axis != "style" || doc.Groups[0].Layout == nil ||
+		doc.Groups[0].Layout.Mode != "row" || doc.Groups[0].Layout.Gap != 24 ||
+		doc.Groups[0].Base == nil || doc.Groups[0].Base.Version != 7 {
+		t.Fatalf("groups 解错: %+v", doc.Groups)
+	}
+	if len(doc.Groups[0].Members) != 2 {
+		t.Fatalf("members 解错: %+v", doc.Groups[0].Members)
+	}
+
+	// 重编码（board_apply / 存盘都会走到）必须仍然合法，且再解一次语义相同。
+	b, merr := json.Marshal(doc)
+	if merr != nil {
+		t.Fatalf("重编码失败: %v", merr)
+	}
+	if err := ValidateBoardDoc(b); err != nil {
+		t.Fatalf("重编码后必须仍然合法: %v\n%s", err, b)
+	}
+	doc2, err := DecodeBoardDoc(b)
+	if err != nil {
+		t.Fatalf("再解码失败: %v", err)
+	}
+	if !bytes.Equal(bdDocJSON(t, doc), bdDocJSON(t, doc2)) {
+		t.Fatalf("重编码往返丢语义\nbefore: %s\nafter:  %s", bdDocJSON(t, doc), bdDocJSON(t, doc2))
+	}
+}
+
+// TestBoardSchema2DoesNotWriteEmptyGroups 空 groups 不写进字节（§2.10：少一个字段少一处
+// 兼容坑）。空数组与缺省在语义上必须等价。
+func TestBoardSchema2DoesNotWriteEmptyGroups(t *testing.T) {
+	var doc BoardDoc
+	if err := json.Unmarshal([]byte(`{"schema":2,"nodes":[],"groups":[]}`), &doc); err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("序列化失败: %v", err)
+	}
+	if bytes.Contains(out, []byte(`"groups"`)) {
+		t.Fatalf("空 groups 不该写进字节: %s", out)
+	}
+	if err := ValidateBoardDoc(out); err != nil {
+		t.Fatalf("写出的字节必须合法: %v", err)
+	}
+}
+
+// TestBoardSchemaNewer 比本进程新的 schema 必须**单独**报错（计划 §4.6.5 / I6）。
+//
+// 两条都要钉：
+//  1. 可区分（ErrBoardSchemaNewer，不是 ErrBoardInvalid）：修法是升级客户端，不是改
+//     JSON —— bridge 据此回 BOARD_SCHEMA_NEWER，前端提示"这块板由更新版本创建"；
+//  2. **不降级**：三条入口（校验/解码/升级写盘）都拒绝，绝不能把它写成 schema 2
+//     （那会把新版本的字段静默删掉）。
+func TestBoardSchemaNewer(t *testing.T) {
+	for _, raw := range []string{
+		`{"schema":3,"nodes":[]}`,
+		`{"schema":99,"nodes":[],"whatever":true}`,
+	} {
+		err := ValidateBoardDoc([]byte(raw))
+		if err == nil {
+			t.Fatalf("schema 比本进程新必须拒绝: %s", raw)
+		}
+		if !errors.Is(err, ErrBoardSchemaNewer) {
+			t.Fatalf("必须包住 ErrBoardSchemaNewer（bridge 按它回 BOARD_SCHEMA_NEWER）: %v", err)
+		}
+		if errors.Is(err, ErrBoardInvalid) {
+			t.Fatalf("不能同时算 ErrBoardInvalid（两者修法不同）: %v", err)
+		}
+		if !strings.Contains(err.Error(), "board.schema = ") || !strings.Contains(err.Error(), "更新版本") {
+			t.Fatalf("错误串要说清版本与修法: %v", err)
+		}
+		if _, derr := DecodeBoardDoc([]byte(raw)); !errors.Is(derr, ErrBoardSchemaNewer) {
+			t.Fatalf("DecodeBoardDoc 也要报 schema newer: %v", derr)
+		}
+		if _, serr := BoardDocSchema([]byte(raw)); !errors.Is(serr, ErrBoardSchemaNewer) {
+			t.Fatalf("BoardDocSchema 也要报 schema newer: %v", serr)
+		}
+		if out, uerr := BoardDocToSchema2([]byte(raw)); uerr == nil || out != nil {
+			t.Fatalf("升级写盘绝不能收下更新的 schema（会静默丢字段）: %q, %v", out, uerr)
+		}
+	}
+}
+
+// TestBoardViewportFor 视口缺省值（计划 §2.2）：缺省是**约定**，不是实现细节。
+//
+// 尤其是 dpr 按 capture 分档这一条：整页默认 1x（9 张 1440×4000 的 2x 解码就是数百
+// MB），首屏/live 默认 2x（要 Retina 清晰度）。用一个全局默认值做不到这件事。
+func TestBoardViewportFor(t *testing.T) {
+	frame := BoardFrame{X: 0, Y: 0, W: 236, H: 3000}
+	ptr := func(v BoardViewportSpec) *BoardViewportSpec { return &v }
+
+	cases := []struct {
+		name string
+		in   *BoardViewportSpec
+		want BoardViewportSpec
+	}{
+		{
+			// 旧板升级后的样子：等于 frame 尺寸、1x、responsive、整页。
+			name: "viewport 缺省 = 等于 frame 尺寸",
+			in:   nil,
+			want: BoardViewportSpec{W: 236, H: 3000, DPR: 1, Fit: "responsive", Capture: "full"},
+		},
+		{
+			name: "capture=full 时 dpr 缺省 1",
+			in:   ptr(BoardViewportSpec{W: 393, H: 852}),
+			want: BoardViewportSpec{W: 393, H: 852, DPR: 1, Fit: "responsive", Capture: "full"},
+		},
+		{
+			name: "capture=viewport 时 dpr 缺省 2（首屏要清晰度）",
+			in:   ptr(BoardViewportSpec{W: 393, H: 852, Capture: "viewport"}),
+			want: BoardViewportSpec{W: 393, H: 852, DPR: 2, Fit: "responsive", Capture: "viewport"},
+		},
+		{
+			name: "显式 dpr 不被档位默认值覆盖",
+			in:   ptr(BoardViewportSpec{W: 393, H: 852, DPR: 3, Capture: "viewport"}),
+			want: BoardViewportSpec{W: 393, H: 852, DPR: 3, Fit: "responsive", Capture: "viewport"},
+		},
+		{
+			name: "fit 缺省 responsive",
+			in:   ptr(BoardViewportSpec{W: 1440, H: 900, Capture: "full"}),
+			want: BoardViewportSpec{W: 1440, H: 900, DPR: 1, Fit: "responsive", Capture: "full"},
+		},
+		{
+			name: "显式 fit/capture/scrollY 原样保留",
+			in:   ptr(BoardViewportSpec{W: 1440, H: 900, DPR: 2, Fit: "fill", Capture: "viewport", ScrollY: 480}),
+			want: BoardViewportSpec{W: 1440, H: 900, DPR: 2, Fit: "fill", Capture: "viewport", ScrollY: 480},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := BoardViewportFor(tc.in, frame); got != tc.want {
+				t.Fatalf("BoardViewportFor = %+v，want %+v", got, tc.want)
+			}
+		})
 	}
 }
