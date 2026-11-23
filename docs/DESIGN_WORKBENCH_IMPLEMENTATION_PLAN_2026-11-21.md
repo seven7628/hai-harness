@@ -1713,7 +1713,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | P0-B | 整页快照服务：CDP full-page、WebP/1x/≤8MB、缓存/LRU、batch、IPC/preload | `.go-code/worktrees/p0-snapshot` / `p0-snapshot` | task-enhw4bxa | **已合并** | `9f8f9e5`（子 `b4791d2`） |
 | P0-C | 前端接入：schema 2 读取/写入、node viewport、初始 frame 比例、整页快照、contain、缓存键 | 已合并 | task-k5z74heh | **C1 已合并** | `151d35d` |
 | P0-C2 | 设备预设/视口 UI、Fit/Responsive、`⌥` reflow、`schemaUpgraded` 转发 | `.go-code/worktrees/p0-device` / `p0-device` | task-mpyggk8u | 进行中 | 待回传 |
-| P0-D | 原生 E2E + 验收：整页尺寸、桌面/手机并排、缩放 50/100/200、无自动撑满 | `.go-code/worktrees/p0-e2e` / `p0-e2e` | task-gxxddyuu | 进行中 | 待回传 |
+| P0-D | 原生 E2E + 验收：整页尺寸、桌面/手机并排、缩放 50/100/200、无自动撑满 | 已合并 | task-gxxddyuu | **已合并** | `3d2d479` / `4dc8f28` |
 
 **P0-B 验收（2026-11-23 06:21）**
 
@@ -1738,6 +1738,12 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 已与 P0-C1 同批合并（见合并纪律 5），未单独进 main。
 - 明确延后：groups 的 workspace 归属校验（纯函数没有 workspace 上下文）；工具层 `board_apply` 的 schema-newer 码仍映射为 `INVALID_ARG`；矩阵组重复坐标冲突留 P2。
 
+**P0-D 验收（2026-11-23 07:14，已合并）**
+
+- 新增 `e2e:canvas-fullpage:native`（真实 Electron，无 Playwright），fixture：桌面 1440×900 / 文档 4200px / frame 360×1050；手机 390×844 / 文档 5000px / frame 195×2500；同一 schema-2 板并排。
+- **72/72 通过**：`naturalWidth/Height` = 1440×4200 / 390×5000（不是首屏）；像素底部标记在最后一行、中段是填充色（不是拉伸）；`object-fit:contain`；frame 比例与整页图一致；画布 50/100/200% 保持 frame/图不变；关板重开后仍是 schema 2、viewport 不退回 frame 尺寸。
+- 附带发现（不在 P0-D 范围，未改产品）：Board 顶栏副标题较长时，右侧关闭/导出/Ask 组被挤出窗口（1440 宽时 close 右缘 1489 > 1440）；测试 fixture 用短副标题，真实点击成功。归入 P0-C3/顶栏响应式修复。
+
 **合并纪律**
 
 1. 子智能体只在自己的 worktree 提交，不 push、不改主树、不碰 `.artifacts/` 与 `desktop/app/scripts/free-stale-stack.mjs`。
@@ -1756,6 +1762,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-23 06:53：P0-A + P0-C1 整批合并进 main（`b95a278`）；Go/Board/snapshot/native board e2e 全绿；下一批 P0-C2 设备预设与视口 UI。
 - 2026-11-23 06:56：P0-C2 派单（`p0-device` / task-mpyggk8u）；主树已重建并删除已合并 worktree。
 - 2026-11-23 06:58：P0-D 原生 E2E 派单（`p0-e2e` / task-gxxddyuu）；用 schema 2 双节点 seed 验证整页尺寸与缩放，不依赖 P0-C2 UI。
+- 2026-11-23 07:14：P0-D 72/72 通过并合并（`3d2d479`）；整页、底部像素、contain、50/100/200% 缩放、schema 2 重开均已锁定。
 
 ### 12.3 后续（不在本次交付）
 
