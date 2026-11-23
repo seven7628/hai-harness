@@ -158,7 +158,9 @@
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  /* 快照按设计视口截取；node 与快照比例不同时只 letterbox，绝不裁掉页面。
+     需要“铺满裁切”时由上层显式加 .fit-fill，不改变默认语义。 */
+  object-fit: contain;
   object-position: top center;
   /* 图片不是拖动目标：浏览器原生 image drag 会抢走 pointer 手势。 */
   pointer-events: none;
