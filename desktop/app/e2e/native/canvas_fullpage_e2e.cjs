@@ -1378,7 +1378,9 @@ async function main(win) {
   // 撤销：回到 2 个节点的风格组（整理若是空操作，一条 Cmd+Z 就够；多按几次兜住"整理
   // 真的动过坐标"的情况，最多 3 次）。
   let matrixUndone = null
+  let undoPresses = 0
   for (let i = 0; i < 3 && !matrixUndone; i++) {
+    undoPresses += 1
     await hostDom(win)(`document.querySelector('[data-board-canvas]')?.focus(); return true`)
     await realCombo(win, 'z', ['meta'])
     matrixUndone = await waitSoft(async () => {
@@ -1387,6 +1389,7 @@ async function main(win) {
       return g.heads.length === 1 && g.heads[0].axis === 'style' && arts.length === 2 ? g : null
     }, { timeout: 6000 })
   }
+  info('撤销次数', undoPresses)
   check('Cmd+Z 撤销展开：group.axis 回到 style、members=2、板上 2 个节点',
     !!matrixUndone,
     matrixUndone ? JSON.stringify(matrixUndone.heads[0]) : '3 次撤销后仍不是 2 成员的风格组')
