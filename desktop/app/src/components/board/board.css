@@ -755,6 +755,224 @@
   box-shadow: 0 2px 6px color-mix(in srgb, #000 14%, transparent);
 }
 
+/* —— 状态轴（P0-F1）：17 个基态 + 3 个装饰 ——
+ *
+ * 纪律（与 lib/nodeState.ts 的分工一致）：
+ *   · 组件决定**画什么**（整页图 / 骨架 / 占位面板 / 角标 / 徽标），CSS 只决定"这一张卡
+ *     现在是什么状态"的最小差异 —— 边框、底色、一条进度线、一枚胶囊。不改布局、不改结构，
+ *     所以任何状态都不许让卡片尺寸或点击热区变化；
+ *   · 颜色只取令牌：live / generating / 建议态用 --accent，**只有 error 用 --danger**；
+ *     version-gone（版本已回收）与 entry-missing（入口没了）是"引用坏了"而不是"出错了"，
+ *     保持中性 —— 红框会让用户以为点一下就能修，实际只能换引用或删卡；
+ *   · 环宽一律 `calc(Npx / var(--wb-k))`：画布缩到 50% 时环仍是 1–2 **屏幕**像素，
+ *     不会跟着世界层变成一条粗带（与 .is-selected 同口径）；
+ *   · 所有动效都有 prefers-reduced-motion 的静态替代（§3.5）：动的部分只是"还在跑"的提示，
+ *     去掉它状态依然可读（边框 + 胶囊文案 + aria-busy 都还在）。
+ *
+ * 为什么用 `[data-state="x"]` 而不是新的 `.is-x`：属性是**契约**（§3.4.4；e2e 逐态截图
+ * 与样式读同一份）。旧的 `.is-*` / `.has-health` 规则全部保留（既有 JS 与原生 e2e 还在用）；
+ * 本块写在文件后面，同特异度下覆盖它们的颜色 —— 这正是 version-gone/entry-missing 去红的
+ * 实现方式，不必回头删旧规则。
+ */
+/* P0-F1 state-axis begin */
+
+/* 环宽基准：三个"环"共用，避免 2px/3px/4px 各写一遍。 */
+.board-node[data-state] { --bn-ring: calc(2px / var(--wb-k)); }
+
+/* empty —— 没有引用：虚线框 + 更暗的纸底（组件目前不产出，见测试里的"缺口"清单）。 */
+.board-node[data-state="empty"] {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--ink-3) 42%, transparent);
+  background: var(--paper);
+}
+
+/* placeholder —— 有引用但没有画面（快照失败退封面 / 版本已回收 / 还没请求）：
+   斜纹底说明"这里本来该有东西"，但只在画面后面，不跟内容抢注意力。 */
+.board-node[data-state="placeholder"] .board-node-shot {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--ink) 5%, transparent) 0 6px,
+    transparent 6px 12px
+  );
+}
+
+/* loading / publishing —— 顶部一条不确定进度线（"在跑"的统一直觉）；
+   loading 另有一条淡 accent 边，publishing 用 2px 环表示"这一版正在落盘"。 */
+.board-node[data-state="loading"] { border-color: color-mix(in srgb, var(--accent) 26%, transparent); }
+/* publishing 用 outline 而不是 box-shadow 画环：box-shadow 会把卡片自带的落影顶掉，
+   而"保存中"不该让卡片看起来突然浮起来/塌下去。 */
+.board-node[data-state="publishing"] {
+  border-color: color-mix(in srgb, var(--accent) 58%, transparent);
+  outline: var(--bn-ring) solid var(--accent-border);
+  outline-offset: 0;
+}
+.board-node[data-state="loading"]::before,
+.board-node[data-state="publishing"]::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 3;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size: 40% 100%;
+  background-repeat: no-repeat;
+  pointer-events: none;
+  animation: board-state-sweep 1.4s linear infinite;
+}
+@keyframes board-state-sweep {
+  from { background-position: -40% 0; }
+  to { background-position: 140% 0; }
+}
+
+/* snapshot —— 默认态：整页图 + contain 就是它的全部语义，不加装饰。 */
+.board-node[data-state="snapshot"] { border-color: color-mix(in srgb, var(--ink-line-2) 92%, transparent); }
+
+/* live —— 真实页面在跑：accent 细边（与 .is-canvas-live 同一视觉；这里是契约兜底）。 */
+.board-node[data-state="live"] { border-color: color-mix(in srgb, var(--accent) 46%, transparent); }
+
+/* stream —— P2 帧流：右下角一枚静态点。帧流本身在动，这里不再加动效。 */
+.board-node[data-state="stream"]::after {
+  content: '◉';
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  z-index: 3;
+  color: var(--accent);
+  font-size: 10px;
+  line-height: 1;
+  pointer-events: none;
+}
+
+/* generating —— 生成意图已派发、快照还没来：2px accent 环 + 外光晕，1.8s 呼吸（§3.5）。 */
+.board-node[data-state="generating"] {
+  border-color: transparent;
+  animation: board-state-breathe 1.8s ease-in-out infinite;
+}
+@keyframes board-state-breathe {
+  0%, 100% {
+    box-shadow:
+      0 0 0 var(--bn-ring) color-mix(in srgb, var(--accent) 62%, transparent),
+      0 0 calc(6px / var(--wb-k)) color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+  50% {
+    box-shadow:
+      0 0 0 var(--bn-ring) color-mix(in srgb, var(--accent) 48%, transparent),
+      0 0 calc(16px / var(--wb-k)) color-mix(in srgb, var(--accent) 24%, transparent);
+  }
+}
+
+/* editing —— 设计会话开着：1px 虚线 accent 边（"可以改"，不是"正在跑"）。 */
+.board-node[data-state="editing"] {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--accent) 62%, transparent);
+}
+
+/* complete —— 瞬态"已更新"：一圈只播一次的 accent 扩散（600ms，随后自己消失）。 */
+.board-node[data-state="complete"] {
+  border-color: color-mix(in srgb, var(--accent) 70%, transparent);
+  animation: board-state-complete 600ms ease-out 1;
+}
+@keyframes board-state-complete {
+  from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 55%, transparent); }
+  to { box-shadow: 0 0 0 calc(10px / var(--wb-k)) transparent; }
+}
+
+/* stale / newer —— 建议态：accent 边（非红）。`[data-health]` 那一支保证 live 卡片
+   （基态是 live）也能带出"这张图待刷新 / 有新版本"的边色。 */
+.board-node[data-state="stale"],
+.board-node[data-health="stale"] { border-color: color-mix(in srgb, var(--accent) 38%, transparent); }
+.board-node[data-state="newer"],
+.board-node[data-health="newer"] { border-color: color-mix(in srgb, var(--accent) 44%, transparent); }
+
+/* version-gone / entry-missing —— 引用坏了，不是出错了：中性边 + 更暗纸底，绝不用红。 */
+.board-node[data-state="version-gone"],
+.board-node[data-state="entry-missing"] {
+  border-color: color-mix(in srgb, var(--ink-line-2) 92%, transparent);
+  background: var(--paper-3);
+}
+.board-node[data-state="version-gone"] .board-node-shot,
+.board-node[data-state="entry-missing"] .board-node-shot { background: var(--paper-3); }
+
+/* offline —— 取不到图：虚线的"断线"感，颜色保持提示字级别，不用红。 */
+.board-node[data-state="offline"] {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--ink-3) 58%, transparent);
+  background: var(--paper);
+}
+
+/* read-only —— 能看不能改：边略提亮一档（比默认 ink-line-2 更暖），底色不动；
+   真正的语义在左下角的「只读」胶囊与 title 里，不改任何交互。 */
+.board-node[data-state="read-only"] {
+  border-color: color-mix(in srgb, var(--ink-3) 50%, transparent);
+  background: var(--paper-2);
+}
+
+/* error —— 唯一允许用 --danger 的基态：1px 红边 + 组件里的错误行（role=alert）。 */
+.board-node[data-state="error"] { border-color: var(--danger); }
+
+/* —— 装饰轴：hover / selected / focused（+ multi 修饰位）——
+   与 `:hover` / .is-selected / :focus-visible 同一套视觉；这里只补三处 class 表达不了的
+   差异：悬停提亮到 accent、焦点双环、多选的虚线外环。 */
+.board-node[data-decoration="hover"] { border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+/* 选中/聚焦时状态边让位给选择环（与 .is-selected 的 `border-color: transparent` 同一条
+   视觉纪律：选中只画一圈 accent）。状态信息仍在 data-state / 角标 / 胶囊里，不会丢。 */
+.board-node[data-decoration="selected"] { border-color: transparent; }
+.board-node[data-decoration="focused"] {
+  border-color: transparent;
+  outline: none;
+  box-shadow:
+    0 0 0 var(--bn-ring) var(--accent-border),
+    0 0 0 calc(3px / var(--wb-k)) color-mix(in srgb, var(--paper) 88%, transparent),
+    0 0 0 calc(4px / var(--wb-k)) var(--accent-border);
+}
+/* 多选修饰位：selected 之外再套一圈虚线 —— 单选用实环，多选用实环 + 虚环，
+   不只靠"另一张卡也被选中"来猜（缩到 40% 时根本看不见别的卡）。 */
+.board-node[data-decoration="selected"][data-multi="1"] {
+  outline: calc(1px / var(--wb-k)) dashed color-mix(in srgb, var(--accent) 58%, transparent);
+  outline-offset: calc(3px / var(--wb-k));
+}
+
+/* 状态胶囊：贴左下、小、半透明纸底，**不吃指针**（拖动与双击必须照旧落到页面区）。 */
+.board-node-state-chip {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  z-index: 2;
+  max-width: calc(100% - 12px);
+  padding: 1px 6px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 86%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--paper-3) 92%, transparent);
+  color: var(--ink-2);
+  font-size: 9.5px;
+  font-weight: 560;
+  letter-spacing: 0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.board-node-state-chip[role="alert"] {
+  border-color: color-mix(in srgb, var(--danger) 52%, transparent);
+  color: var(--danger);
+}
+
+/* §3.5：reduced-motion 下所有状态动效退化成静态 —— 状态仍然可读（边/环/文案都在）。
+   generating 在这里显式补一圈静态环：它的常态边是 transparent（环靠动画画）。 */
+@media (prefers-reduced-motion: reduce) {
+  .board-node[data-state="loading"]::before,
+  .board-node[data-state="publishing"]::before,
+  .board-node[data-state="complete"],
+  .board-node[data-state="generating"] { animation: none; }
+  .board-node[data-state="generating"] {
+    border-color: color-mix(in srgb, var(--accent) 62%, transparent);
+    box-shadow: 0 0 0 var(--bn-ring) color-mix(in srgb, var(--accent) 36%, transparent);
+  }
+}
+/* P0-F1 state-axis end */
+
 /* —— Board 历史（P0-4）——
    底/边/accent 是这一块的**规格值**（黑曜石明度阶梯：底 #121216、边
    rgba(255,255,255,.10/.12)、accent #8aa0ff），不跟随暖色主题变量 —— 历史是

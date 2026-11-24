@@ -2316,6 +2316,15 @@ const zh: Record<string, string> = {
   'bd.live.cancel': '取消',
   'bd.live.prunedBlocked': '这一版已被回收，已拦下避免打开空白页：用节点上的「切到最新」或「改为跟随最新」。',
   'bd.live.tabClosed': '产物标签已关闭，已回到画板',
+  // —— 节点状态轴（P0-F1）：胶囊文案。只给"现有骨架/角标/徽标说不清"的基态出胶囊，
+  //    所以这里只有 7 条 —— 其余的态靠画面 + 角标表达（见 lib/nodeState.nodeStateChipKey）。
+  'bd.state.generating': '生成中',
+  'bd.state.editing': '设计中',
+  'bd.state.publishing': '保存中…',
+  'bd.state.complete': '已更新',
+  'bd.state.offline': '离线',
+  'bd.state.readOnly': '只读',
+  'bd.state.stream': '实时',
   'bd.ask': 'Ask Agent',
   'bd.ask.selectedArtifact': '已选 {n} 个产物 · {version}',
   // —— 画布内单 hot live（P1-C1）：四态角标 + 原因 ——
@@ -5320,6 +5329,15 @@ const en: Record<string, string> = {
   'bd.live.cancel': 'Cancel',
   'bd.live.prunedBlocked': 'This version was recycled, so it was not opened (that would be a blank page). Use “Use latest” or “Follow latest” on the node.',
   'bd.live.tabClosed': 'The artifact tab was closed — back on the board',
+  // —— Node state axis (P0-F1): chip copy. Only the base states that the existing
+  //    skeleton/badges cannot express get a chip, hence 7 keys (see lib/nodeState.nodeStateChipKey).
+  'bd.state.generating': 'Generating',
+  'bd.state.editing': 'Designing',
+  'bd.state.publishing': 'Saving…',
+  'bd.state.complete': 'Updated',
+  'bd.state.offline': 'Offline',
+  'bd.state.readOnly': 'Read-only',
+  'bd.state.stream': 'Live stream',
   'bd.ask': 'Ask Agent',
   'bd.ask.selectedArtifact': '{n} artifact(s) selected · {version}',
   // —— Canvas hot live (P1-C1): four-state badge + reasons ——
