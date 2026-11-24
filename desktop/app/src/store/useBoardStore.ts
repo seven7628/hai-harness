@@ -12,7 +12,8 @@
 //   ③ Board 是右栏里的一个「整页形态」，不是新标签（标签持久化一行都不碰）。
 import { create } from 'zustand'
 import { t as i18nT } from '../i18n'
-import { useAppStore } from './useAppStore'
+import { useAppStore, type CanvasDesignResult } from './useAppStore'
+import { parseCanvasDesignSrc } from '../lib/designSource'
 import { useWhiteboardStore } from './useWhiteboardStore'
 import { getTransport } from '../transport'
 import { bridge } from '../lib/bridge'
@@ -333,6 +334,22 @@ export interface BoardState {
    */
   resolveCanvasLiveTarget: (nodeId: string) => Promise<CanvasLiveResolveResult>
   /**
+   * 在当前 live 目标上开画布内 Design Mode（P1-D1；选区条 / 卡头的「设计」入口）。
+   *
+   * 这个 action 是**唯一**的 UI 入口：它先把"这个节点此刻真的是 live 目标、版本已解析"
+   * 校验完，再把画布事实（boardId/nodeId/version）递给 `useAppStore.enterCanvasDesign`。
+   * 为什么校验放在这里：Board store 才知道 live 切片与节点版本；App store 不能反向 import。
+   */
+  requestCanvasDesign: (nodeId: string) => Promise<CanvasDesignResult>
+  /**
+   * 设计改稿成功后推进**画布节点**的版本引用，并丢掉该产物的旧快照（P1-D1）。
+   *
+   * 与 `updateArtifactNodeVersion` 的差别：follow-latest 的节点不写 `artifact.version`
+   * （那会偷偷把 follow 改成 pin），但要把"最新版记忆"前移并失效旧快照 —— 否则画布上
+   * 那张图会一直停在新版本之前，用户以为改稿没生效。
+   */
+  rebaseCanvasDesignNode: (nodeId: string, version: number) => void
+  /**
    * 回到**已经在跑**的 LiveView（画板选区条上的「回到 LiveView」）。
    *
    * 与 `enterLive` 的区别是这里不新建会话、不推进 epoch、不重新解析版本：视图还在池里、
@@ -615,6 +632,9 @@ function nextCanvasLiveEpoch(): number {
 /** 关板/换板/换工作区/删节点共用：推进世代并清空（不保留 sessionId —— 调用方先 close）。 */
 function resetCanvasLive(reason: CanvasLiveReason, extra: Partial<BoardState> = {}): void {
   const cur = useBoardStore.getState().canvasLive
+  // 关板/换板 = 画布设计会话作废（I2/I12）：先把设计侧拆干净（关 Inspector、清合成读模型、
+  // 清这次选出来的 chips），再清 live 切片 —— 顺序反了，设计会话会留着一个已死的 nodeId。
+  useAppStore.getState().exitCanvasDesign(reason)
   useBoardStore.setState({
     canvasLive: applyCanvasLive(cur, { type: 'cleanup', epoch: nextCanvasLiveEpoch(), reason }),
     ...extra,
@@ -1686,6 +1706,10 @@ export const useBoardStore = create<BoardState>((set, get) => {
       const cur = s.canvasLive
       // 同节点重复点击：幂等（除非调用方明确要按新 key 重挂）。
       if (!opts?.force && cur.nodeId === id && cur.state !== 'closed' && cur.state !== 'idle') return
+      // 换 live 目标 = 旧节点的设计会话必须收（I2：设计会话必然属于当前 live 节点）。
+      // 这里不做"静默切换"：会话收掉，用户会看到 dock 消失；下一次点「设计」才在新节点上开。
+      const cd = useAppStore.getState().canvasDesign
+      if (cd.nodeId && cd.nodeId !== id) useAppStore.getState().exitCanvasDesign('live-switch')
       // 换目标 = 旧会话立刻作废：先推进世代（迟到的回包全部丢弃），旧视图由控制器
       // 按 `closed` 收尾；快照一直在下面，所以中间不会出现空白帧（I15）。
       //
@@ -1696,6 +1720,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
 
     exitCanvasLive: (reason = 'escape') => {
       const cur = get().canvasLive
+      // 退出 live = 设计会话必然结束（页内 Inspector 随视图一起消失）。
+      const cd = useAppStore.getState().canvasDesign
+      if (cd.nodeId && (!cur.nodeId || cd.nodeId === cur.nodeId)) useAppStore.getState().exitCanvasDesign(reason)
       if (!cur.nodeId && !cur.sessionId) {
         if (cur.state !== 'idle' || cur.reason !== reason) {
           set({ canvasLive: { ...cur, state: 'idle', reason } })
@@ -1766,6 +1793,62 @@ export const useBoardStore = create<BoardState>((set, get) => {
           viewport: { w: viewport.w, h: viewport.h },
         },
       }
+    },
+
+    // —— 画布内 Design Mode（P1-D1） ——
+    requestCanvasDesign: async (nodeId) => {
+      const s = get()
+      const id = String(nodeId ?? '')
+      const app = useAppStore.getState()
+      const deny = (code: string, key: string): CanvasDesignResult => {
+        const reason = i18nT(key)
+        app.showToast(i18nT('bd.canvasDesign.blocked').replace('{reason}', reason), 'error')
+        return { ok: false, code, error: reason }
+      }
+      const node = s.board.nodes.find((n) => n.id === id)
+      if (!node || !isArtifactNode(node)) return deny('NO_NODE', 'bd.canvasDesign.code.noNode')
+      // 单一 active frame（I2）：设计只允许发生在**当前 live 目标**上。别的节点即便在
+      // 画布选区里也不许进入 —— 跨 frame 设计会让"一块板一个 DesignSession"当场破掉。
+      const live = s.canvasLive
+      if (live.nodeId !== id || live.state !== 'live' || !live.sessionId) {
+        return deny('NOT_LIVE', 'bd.canvasDesign.code.notLive')
+      }
+      const version = s.canvasLiveVersionOf(id)
+      if (version <= 0) return deny('NO_VERSION', 'bd.canvasDesign.code.noVersion')
+      const boardId = s.source?.artifactId ?? ''
+      if (!boardId) return deny('NO_NODE', 'bd.canvasDesign.code.noWorkspace')
+      return await app.enterCanvasDesign({
+        boardId,
+        nodeId: id,
+        artifactId: node.artifact.artifactId,
+        version,
+        entry: node.artifact.entry,
+        title: String(node.artifact.label ?? '').trim() || node.artifact.artifactId,
+      })
+    },
+
+    rebaseCanvasDesignNode: (nodeId, version) => {
+      const s = get()
+      const v = Math.floor(Number(version) || 0)
+      const id = String(nodeId ?? '')
+      if (!id || v <= 0) return
+      const node = s.board.nodes.find((n) => n.id === id)
+      if (!node || !isArtifactNode(node)) return
+      const artifactId = node.artifact.artifactId
+      if (!isFollowLatest(node.artifact)) {
+        // pinned：推进引用（进历史 + 保存 + 丢旧快照 + 健康重算都在既有 action 里）。
+        get().updateArtifactNodeVersion(id, v)
+        return
+      }
+      // follow latest：**不写** artifact.version（G4：那等于把 follow 偷偷改成 pin）。
+      // 只把"最新版记忆"前移并失效旧快照 —— 有效版本 = latest，节点下一帧就按新图决策。
+      set((st) => ({
+        artifactNodeMeta: { ...st.artifactNodeMeta, [id]: { ...(st.artifactNodeMeta[id] ?? {}), latest: v } },
+        covers: dropCovers(artifactId),
+        ...dropSnapshots(artifactId),
+      }))
+      syncCoverHealth()
+      void get().refreshNodeHealth()
     },
 
     resumeLive: () => {
@@ -2027,6 +2110,14 @@ export const useBoardStore = create<BoardState>((set, get) => {
         return
       }
       const cur = get().selection
+      // 跨 frame 选择显式拒绝（I14）：设计选择集必须全部属于同一个 frame，而画布的
+      // 选择单位是 frame。用户在画布上 ⇧/⌥ 点到另一个节点 = 离开当前设计上下文 ——
+      // 收掉会话并**明说**（不是静默把面板留在原地，让用户以为还在编辑原来那一页）。
+      const cd = useAppStore.getState().canvasDesign
+      if (cd.nodeId && cd.nodeId !== id) {
+        useAppStore.getState().exitCanvasDesign('cross-frame')
+        set({ note: i18nT('bd.canvasDesign.exitedCrossFrame') })
+      }
       if (additive) {
         set({ selection: cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id] })
       } else {
@@ -2239,6 +2330,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
       // 删掉正在 live 的节点 = 目标不存在了：必须收会话（I12 无泄漏），不能留一个
       // 指向已删除节点的原生视图浮在画布上。
       const liveGone = !!s.canvasLive.nodeId && drop.has(s.canvasLive.nodeId)
+      // 删掉正在设计的节点 = 会话目标不存在：先收设计（关 Inspector、清读模型），再收视图。
+      const designNode = useAppStore.getState().canvasDesign.nodeId
+      if (designNode && drop.has(designNode)) useAppStore.getState().exitCanvasDesign('node-gone')
       commitBoard(
         { ...s.board, nodes, edges },
         liveGone
@@ -2793,7 +2887,16 @@ setBoardPublishedHandler((artifactId, version) => {
   // pinned 节点在这里**不改 version、不标脏、不排保存**（G4 回归）。
   // 只给一条软提示：别处有新版本，想要的话用节点上的版本菜单切过去。
   // follow latest 的节点不需要提示（它本来就跟着最新，effective 已经变了）。
-  if (!isFollowLatest(hit.artifact) && v > hit.artifact.version) {
+  // 自己刚在画布上改出来的这一版不提示「别处有新版本」：回执会立刻把节点 rebase 到 v，
+  // 这条提示只会让用户以为有人抢了他的稿。
+  const ownCanvasEdit = (() => {
+    const cd = useAppStore.getState().canvasDesign
+    if (!cd.nodeId || cd.nodeId !== hit.id || cd.artifactId !== artifactId) return false
+    if (cd.state !== 'enabled' && cd.state !== 'reloading') return false
+    // 自己那次改稿的版本：回执前 v = base+1，回执后 v = version。
+    return v === cd.version || v === cd.baseVersion + 1
+  })()
+  if (!ownCanvasEdit && !isFollowLatest(hit.artifact) && v > hit.artifact.version) {
     useBoardStore.setState({ note: i18nT('bd.publishedNewVersion').replace('{v}', String(v)) })
   }
 })
@@ -2832,6 +2935,14 @@ setBoardTabClosedHandler((srcPath) => {
 // 反查 nodeId，Ask 路径已有 updateArtifactNodeVersion 的直接调用。
 setBoardNodeRebaseHandler((srcPath, version) => {
   const st = useBoardStore.getState()
+  // 画布设计源键（P1-D1）：身份在键里，不需要反查 boardFocusBySrcPath（那是标签路径的映射）。
+  const canvasKey = parseCanvasDesignSrc(srcPath)
+  if (canvasKey) {
+    const s = useBoardStore.getState()
+    if (s.source?.artifactId !== canvasKey.boardId) return
+    st.rebaseCanvasDesignNode(canvasKey.nodeId, version)
+    return
+  }
   const focus = useAppStore.getState().boardFocusBySrcPath[srcPath]
   if (!focus) return
   // 先 rebase 文档（写 board.json 的引用），再让 live 会话跟着换 srcPath。

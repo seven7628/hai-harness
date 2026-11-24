@@ -26,6 +26,7 @@ import {
   createElectronLiveViewFactory,
   createLiveLayer,
   createPreviewUrlRegistry,
+  isLiveDesignSrcPath,
   type LiveLayer,
 } from './live-layer'
 import { PREVIEW_PARTITION } from './preview-session'
@@ -3282,13 +3283,20 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   ipcMain.handle('artifact:evaluate', async (e, req: { srcPath?: string; sid?: string; expr?: string; timeoutMs?: number } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
     const srcPath = String(req?.srcPath ?? '')
+    // 上限 30s：超时只是放弃等待，挂太久会把 inspector 的 loading 一直转下去。
+    const asked = Number(req?.timeoutMs)
+    const timeoutMs = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 30_000) : 3000
+    // 画布内 Design Mode（P1-D1）：合成键 `board:<boardId>:<nodeId>` → live 视图。
+    // 同一条 IPC、同一个返回口径，渲染层因此复用 `evalInPreview`（不 fork 第二个 inspector）。
+    // 白名单比 artifact: 更窄：live 层只认**当前会话**的那把键（evaluateDesign 里逐字比对）。
+    if (isLiveDesignSrcPath(srcPath)) {
+      if (!liveLayer) return { ok: false, error: 'live view unavailable', code: 'NO_WINDOW' }
+      return liveLayer.evaluateDesign(srcPath, String(req?.expr ?? ''), timeoutMs)
+    }
     if (!srcPath.startsWith('artifact:')) return { ok: false, error: 'bad srcPath' }
     // sid 一起传（§6.8）：同一 srcPath 在两个会话里各有一块视图，只按 srcPath 取会串台。
     const entry = findEntryBySrcPath(srcPath, String(req?.sid ?? ''))
     if (!entry) return { ok: false, error: 'no matching preview view' }
-    // 上限 30s：超时只是放弃等待，挂太久会把 inspector 的 loading 一直转下去。
-    const asked = Number(req?.timeoutMs)
-    const timeoutMs = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 30_000) : 3000
     return evaluateInEntry(entry, String(req?.expr ?? ''), timeoutMs)
   })
   // 截图（§17.9）：rect 缺省 = 整个视图；fullPage=true = 整页（CDP captureBeyondViewport）。
