@@ -1794,6 +1794,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-23 19:20：P1-D 派单（`p1-design` / task-huh24qmg）；复用 ArtifactDesignPanel + live target，不做多 frame live。
 - 2026-11-23 19:40：P1-D1 验收：74 canvas-design、28/28 原生设计 E2E、106 Board、artifact-design 全绿；main 合并被 `i18n.ts`/`useAppStore.ts` 的并行未提交改动阻塞，未强行动用户工作区。
 - 2026-11-23 20:10：P1-D 已在 clean integration（`38ebf21`）重跑 74/182/346 + 28/28；未动 main dirty；P1-E 全量原生 sweep 派单。
+- 2026-11-23 20:40：P1-E 合入 integration（`de321f5`）；10/10 套件、592 断言全绿；P1 代码已齐，main 合并仅等 i18n/useAppStore 的未提交改动处理。
 
 ### 12.2.9 P1 单 hot live 执行看板（2026-11-23 起）
 
@@ -1806,8 +1807,16 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | P1-A | Electron 单原生视图：open/rect/hide/close、预览 URL 白名单、DIP 几何/clamp、状态事件、几何单测 | 已合并 | task-yr2232n7 | **已合并** | `bcaebcf` / `4e76175` |
 | P1-B | 纯 renderSession：displayScale、0.85/1.15 阈值、dpr 档、遮挡、epoch、状态转移、纯测试 | 已合并 | task-g78kafps | **已合并** | `04c1f0f` / `8f2e8e3` |
 | P1-C | 前端接线：点击/双击热切换、快照回退、badge、遮挡仲裁、焦点/Esc | 已合并 | task-dana2kkp | **已合并**（Design Mode 留给 P1-D） | `fb64097` / `e757ffd` / `d527aac` |
-| P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | `.go-code/worktrees/p1-design` / `p1-design` | task-huh24qmg | **已验收，main 合并被未提交改动阻塞** | `b0d2375` |
-| P1-E | 原生 E2E 全量 sweep + 修 stale schema 断言 + 一键脚本 | `.go-code/worktrees/p1-e2e` / `p1-e2e` | task-ke6r4gpk | 进行中 | 待回传 |
+| P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | 已合入 `p1-integration` | task-huh24qmg | **已验收**（main 待解阻塞） | `b0d2375` / `38ebf21` |
+| P1-E | 原生 E2E 全量 sweep + 修 stale schema 断言 + 一键脚本 | 已合入 `p1-integration` | task-ke6r4gpk | **已完成**（main 待解阻塞） | `2639e4f` / `de321f5` |
+
+**P1-E 验收（2026-11-23 20:40，已合入 integration）**
+
+- `e2e:canvas-p1:native`：10/10 suites、**592 条断言**、~110s 全绿（live-layer 48、live-switch 26、canvas-design 28、fullpage 72、device 112、board 105、edges 38、export 44、artifact-design 70、artifact-snapshot 49）。
+- 修复唯一 stale 断言：export e2e 由 `schema=1` 改为导出 `schema=2`，并新增「源 board 仍是 schema 1（导出只读不原地升级）」断言；没有弱化其它断言。
+- 纯套件：canvas-live 182、canvas-design 74、render-session 307、live-layer 32、board 346、board-store 57；tsc 两套、test:css、build 全通过。
+- 覆盖缺口：`test:creator-mode` 仍未包含 live-layer/live-switch/canvas-design/artifact-snapshot 四条 P1 主力，常规 `npm test` 跑不到 P1 核心；一键 sweep 脚本可独立跑。是否并入 `test:creator-mode` 待拍。
+- main 合并仍被 `desktop/app/src/i18n.ts` / `store/useAppStore.ts` 的未提交并行改动阻塞；integration 未强行动 main。
 
 **P1-C1 验收（2026-11-23，`.go-code/worktrees/p1-hotswitch`）**
 
