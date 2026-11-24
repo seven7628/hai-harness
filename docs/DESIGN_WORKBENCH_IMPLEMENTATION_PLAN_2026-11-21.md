@@ -1932,6 +1932,16 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 已知缺口：`⌥+点击第二个节点` 进对比、右键「设为基准/对比」未做；进入视口无 180ms 动画；chip 无左右方向键导航；矩阵/生成/评论未做。
 - 2026-11-24 07:30：P2-B 矩阵派单（`p2-matrix` / task-9senh2pq）：style 组展开为 4 列断点 × N 行风格、行列重排、schema 2 matrix 持久化、原生 e2e；生成/评论留 C/D。
 
+### 12.2.12 P2-B 断点矩阵验收（2026-11-24）
+
+- 纯模型 `lib/variantMatrix.ts`（689 行）：`matrixBreakpoints`（现有宽度优先 → 390/744/1280/1440 补齐 → 高度取同宽度成员 / 最近设备预设 / 900 → 去重升序）、`expandStyleGroupToMatrix`（行 = 风格、列 = 断点；已存在同 (style,width) 复用，缺失格复制该行的 artifact 引用只换视口宽高；`members` 行优先；新节点 0/0 占位后统一 `arrangeMatrixGroup`；输入不变）、`arrangeMatrixGroup`（列 = 断点升序、行 = 风格首现序，列宽/行高取该列/行最大值，gap 来自 `layout.gap`，**只改 x/y**）、`matrixGrid`、`matrixCellOf`、`matrixIssue`（与 Go `ValidateBoardDoc` 的 matrix 规则对齐，另加 `duplicate-cell`/`grid-hole` 两条更严/提示码）。**177 项纯测**。
+- store：`expandGroupToMatrix`（一次 `commitBoard` = 一条历史 + 一次保存，成功后把**整面矩阵** fit 进视口 —— 不只把节点建在右边；失败只返回码不动文档）、`arrangeGroup` 分流到二维整理、`setGroupLayout` 对 matrix 组只接受 `mode:'matrix'`；`applyInitialSnapshotAspect` 在矩阵成员高度变化后顺手重排行（不进撤销栈，否则整页快照一落地行就飞了）。store 67 → **72 项**。
+- `variantGroupIssues` 支持 `axis=matrix`：双坐标必须同时存在、重复按 (style, breakpoint) 判，与 Go 一致。
+- UI：选区条「矩阵」（仅 style 组）+ 失败 toast `cv.matrix.err.*` + 成功 toast；matrix 组隐藏横排/纵排；组头 `N 列 × M 行`（`data-board-group-grid="4x2"`）；`cv.matrix.*` 中英双份；CSS 只加 `.board-group-grid`，无新动画。
+- 原生 `canvas_fullpage_e2e` 105 → **124/124**：[9/9] 展开 2 成员风格组 → 8 个 artifact、组头 `axis=matrix`/`4x2`、k 变小且 8 格全在可视区、整理后 4 个不同 x / 2 个不同 y 且列行 gap 都是 24、board.json 落盘 `axis=matrix`+`layout.mode=matrix`+8 members+每格双坐标+每行同一份产物、Cmd+Z **一次**回到 2 成员 style 组、再展开后关板重开矩阵仍在。
+- 其他验收：variant-compare 77、variant-group 193、board 346、board-ops 25/113、node-state 319、css、两套 tsc、vite、build:electron、`go build ./desktop/bridge` 全绿；`npm run lint` 仅 2 条既有错误（`lab/*.ts` 不在 tsconfig，与本次无关）。
+- 已知偏差：① 已有宽度 > 4 时**保留全部列**（不丢成员），此时矩阵会多于 4 列；② `grid-hole`（缺格）Go 允许，`matrixIssue` 只作提示，`arrange` 照常归位；③ 行的"首帧 → 整页比例"会让组向下生长（锚点取当前包围盒左上角）；④ 生成意图 / 评论 / 跨板复用按计划留 C/D。
+
 ### 12.3 后续（不在本次交付）
 
 | 任务 | 说明 |
