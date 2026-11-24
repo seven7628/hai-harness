@@ -352,6 +352,59 @@ function groupGeo(win) {
   `)
 }
 
+/** P2-A：对比模式的 DOM 契约（视口 / 条 / 成员 / 降透明 / chip 状态）。 */
+function compareGeo(win) {
+  return hostDom(win)(`
+    const box = (el) => {
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), bottom: Math.round(r.bottom) }
+    }
+    const canvasEl = document.querySelector('[data-board-canvas]')
+    const world = document.querySelector('.wb-world')
+    const tf = world ? getComputedStyle(world).transform : 'none'
+    let tx = NaN, ty = NaN, kMatrix = NaN
+    if (tf && tf.startsWith('matrix(')) {
+      const p = tf.slice(7).split(',')
+      kMatrix = parseFloat(p[0]); tx = parseFloat(p[4]); ty = parseFloat(p[5])
+    }
+    const kVar = world ? parseFloat(getComputedStyle(world).getPropertyValue('--wb-k')) : NaN
+    const nodes = [...document.querySelectorAll('[data-board-node-id]')].map((el) => ({
+      id: el.getAttribute('data-board-node-id') || '',
+      member: el.getAttribute('data-board-compare-member') || '',
+      hover: el.getAttribute('data-board-compare-hover') || '',
+      opacity: Number(getComputedStyle(el).opacity),
+      selected: el.classList.contains('is-selected'),
+    }))
+    const card = document.querySelector('.wb-el')
+    const bar = document.querySelector('[data-board-compare-bar]')
+    const chips = [...document.querySelectorAll('.board-compare-chip[data-board-compare-member]')].map((el) => ({
+      id: el.getAttribute('data-board-compare-member') || '',
+      text: (el.querySelector('.board-compare-chip-text')?.textContent || '').trim(),
+      pressed: el.getAttribute('aria-pressed') === 'true',
+      current: el.getAttribute('aria-current') === 'true',
+      base: el.classList.contains('is-base'),
+      hovered: el.classList.contains('is-hover'),
+      baseMark: (el.querySelector('.board-compare-base-mark')?.textContent || '').trim(),
+      box: box(el),
+    }))
+    return {
+      active: !!document.querySelector('[data-board-canvas][data-board-compare-active="1"]'),
+      k: Number.isFinite(kVar) ? kVar : kMatrix,
+      kMatrix, tx, ty,
+      canvas: box(canvasEl),
+      bar: box(bar),
+      barAria: bar ? bar.getAttribute('aria-label') : '',
+      nodes,
+      chips,
+      cardOpacity: card ? Number(getComputedStyle(card).opacity) : null,
+      exitBtn: !!document.querySelector('[data-board-compare-exit]'),
+      baseDisabled: document.querySelector('[data-board-compare-base]')?.disabled ?? null,
+      eliminateDisabled: document.querySelector('[data-board-compare-eliminate]')?.disabled ?? null,
+    }
+  `)
+}
+
 async function waitBothSnapshots(win, label, timeout = 90000) {
   return await waitFor(async () => {
     const g = await boardGeo(win)
@@ -1000,6 +1053,193 @@ async function main(win) {
     undone.heads[0].title === 'Hero variants' && undone.heads[0].members === 2,
     JSON.stringify(undone.heads[0]))
   await shot(win, 'canvas-group-undone')
+
+  console.log('\n[8/8] P2-A 对比模式：进对比 → chip / 基准 / 淘汰 → 撤销 → Esc 恢复视口')
+  // 对比的"非成员降 30%"必须对着一个**真实非成员**断言：先加一张卡片。
+  await clickEl(win, '.wb-topbar [aria-label="新增卡片"]', '新增卡片')
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('.wb-el')`), {
+    label: '非成员卡片出现', timeout: 8000,
+  })
+  // 进对比前先缩到 50%：退出后的"恢复视口"断言才有区分度（对比墙恒为 100%）。
+  await pickZoom(win, '50%')
+  const beforeCompare = await waitFor(async () => {
+    const g = await compareGeo(win)
+    return Math.abs(g.k - 0.5) <= 0.02 ? g : null
+  }, { label: '画布 50%（进对比前的视口）', timeout: 8000 })
+  info('进对比前的视口', { k: beforeCompare.k, tx: beforeCompare.tx, ty: beforeCompare.ty })
+
+  await clickEl(win, '.board-group-head .board-group-title', '组头（选中整组）')
+  await waitFor(async () => (await groupGeo(win)).selected.length === 2, {
+    label: '点组头选中整组', timeout: 8000,
+  })
+  const enterBtn = await hostDom(win)(`return !!document.querySelector('.board-selbar [data-board-compare-enter]')`)
+  check('选中变体组后工具条出现「对比」', enterBtn === true)
+  await clickEl(win, '.board-selbar [data-board-compare-enter]', '工具条「对比」')
+
+  const compared = await waitFor(async () => {
+    const g = await compareGeo(win)
+    return g.active && g.bar && g.bar.w > 0 && Math.abs(g.k - 1) <= 0.02 ? g : null
+  }, { label: '进入对比（active + 对比条 + k=1）', timeout: 12000 })
+  check('画布根标 data-board-compare-active=1，对比条可见',
+    compared.active && compared.bar.w > 0 && compared.bar.h > 0, JSON.stringify(compared.bar))
+  check('对比条贴在画布顶部（不挡组头/节点区域的下半屏）',
+    compared.bar.y - compared.canvas.y >= 0 && compared.bar.bottom < compared.canvas.y + 120,
+    JSON.stringify({ bar: compared.bar, canvas: compared.canvas }))
+  check('对比墙统一到 k=1（对比前是 50%）',
+    Math.abs(compared.k - 1) <= 0.02 && Math.abs(compared.kMatrix - compared.k) <= 0.02,
+    `${compared.k} / ${beforeCompare.k}`)
+  const memberNodes = compared.nodes.filter((n) => n.member === '1')
+  check('两个组内成员都标了 data-board-compare-member=1、不透明度 1',
+    memberNodes.length === 2 && memberNodes.every((n) => Math.abs(n.opacity - 1) < 0.02),
+    JSON.stringify(memberNodes))
+  // 降透明带 120ms 过渡：等它落定再读（读第一帧只会读到 1）。
+  const dimmed = await waitFor(async () => {
+    const g = await compareGeo(win)
+    return g.cardOpacity !== null && Math.abs(g.cardOpacity - 0.3) < 0.06 ? g : null
+  }, { label: '非成员卡片降到 30%', timeout: 4000 })
+  check('非成员卡片降到 ~30%（不隐身、保留空间感）',
+    Math.abs(dimmed.cardOpacity - 0.3) < 0.06, String(dimmed.cardOpacity))
+  check('对比条有 2 个成员 chip，顺序 = 组的规范顺序（desktop → phone），文案非空',
+    compared.chips.length === 2
+      && compared.chips[0].id === 'n-desktop' && compared.chips[1].id === 'n-phone'
+      && compared.chips.every((c) => c.text.length > 0),
+    JSON.stringify(compared.chips.map((c) => ({ id: c.id, text: c.text }))))
+  check('当前基准 chip 带「基准」标记（aria-current，组内唯一）',
+    compared.chips.filter((c) => c.current && c.base).length === 1
+      && compared.chips.find((c) => c.current)?.baseMark.length > 0,
+    JSON.stringify(compared.chips.map((c) => ({ id: c.id, current: c.current, mark: c.baseMark }))))
+
+  // hover chip → 对应节点高亮（data-board-compare-hover），离开即消失。
+  // 现查 chip 的实时矩形（进对比后画布/工具条可能变过，快照里的坐标不能当锚点）。
+  const chipProbe = await waitFor(() => hostDom(win)(`
+    const all = [...document.querySelectorAll('.board-compare-bar .board-compare-chip[data-board-compare-member="n-phone"]')]
+    const el = all[0]
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    if (!r.width || !r.height) return null
+    return {
+      x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
+      bars: document.querySelectorAll('[data-board-compare-bar]').length,
+      canvases: document.querySelectorAll('[data-board-canvas]').length,
+      chips: all.length,
+    }
+  `), { label: '实时 chip 矩形', timeout: 8000 })
+  info('chip 探针', chipProbe)
+  // 真鼠标移动：先移到条外再进来，浏览器才会派发 mouseover/mouseenter（边界事件）。
+  win.webContents.sendInputEvent({ type: 'mouseMove', x: chipProbe.x, y: chipProbe.y + 120 })
+  await sleep(80)
+  win.webContents.sendInputEvent({ type: 'mouseMove', x: chipProbe.x, y: chipProbe.y })
+  await sleep(80)
+  const hitProbe = await hostDom(win)(`
+    const el = document.elementFromPoint(${chipProbe.x}, ${chipProbe.y})
+    return {
+      tag: el ? el.tagName : '',
+      cls: el ? String(el.className || '').slice(0, 80) : '',
+      chip: !!(el && el.closest && el.closest('.board-compare-chip[data-board-compare-member="n-phone"]')),
+      chipHover: !!document.querySelector('.board-compare-chip[data-board-compare-member="n-phone"].is-hover'),
+    }
+  `)
+  info('hover 探针', hitProbe)
+  const phoneChip = { box: { x: chipProbe.x, y: chipProbe.y } }
+  const hovered = await waitFor(async () => {
+    const g = await compareGeo(win)
+    const n = g.nodes.find((x) => x.id === 'n-phone')
+    return n && n.hover === '1' ? g : null
+  }, { label: 'hover chip → 节点高亮', timeout: 8000 })
+  check('hover 命中 chip 元素（elementFromPoint）', hitProbe.chip === true, JSON.stringify(hitProbe))
+  check('hover 成员 chip 高亮对应节点（且只高亮它）',
+    hovered.nodes.filter((n) => n.hover === '1').length === 1
+      && hovered.nodes.find((n) => n.id === 'n-phone').hover === '1',
+    JSON.stringify(hovered.nodes.map((n) => ({ id: n.id, hover: n.hover }))))
+
+  await realClick(win, phoneChip.box.x, phoneChip.box.y)
+  const chipSelected = await waitFor(async () => {
+    const g = await compareGeo(win)
+    const sel = g.nodes.filter((n) => n.selected).map((n) => n.id)
+    return sel.length === 1 && sel[0] === 'n-phone' ? g : null
+  }, { label: '点 chip 选中该节点', timeout: 8000 })
+  check('点成员 chip 选中该节点；chip 的 aria-pressed 只对它为 true',
+    chipSelected.chips.find((c) => c.id === 'n-phone').pressed
+      && !chipSelected.chips.find((c) => c.id === 'n-desktop').pressed,
+    JSON.stringify(chipSelected.chips.map((c) => ({ id: c.id, pressed: c.pressed }))))
+
+  // 设为基准：写回 groups[0].base（bridge → 真版本库），并转移「基准」标记。
+  await clickEl(win, '[data-board-compare-base]', '「设为基准」')
+  const baseSaved = await waitFor(async () => {
+    const doc = await waitSoft(async () => runSeed(seedBin, ['read', ws, seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
+    const base = doc && doc.groups && doc.groups[0] && doc.groups[0].base
+    return base && base.artifactId === seeded.phone.id && base.version === seeded.phone.version ? doc : null
+  }, { label: 'groups[0].base 写回 phone 的产物版本', timeout: 45000, interval: 500 })
+  info('读回的 base', baseSaved.groups[0].base)
+  check('设基准写回 board.json（artifactId + version 指向 phone）',
+    baseSaved.groups[0].base.artifactId === seeded.phone.id
+      && baseSaved.groups[0].base.version === seeded.phone.version,
+    JSON.stringify(baseSaved.groups[0].base))
+  const baseMoved = await waitFor(async () => {
+    const g = await compareGeo(win)
+    const chip = g.chips.find((c) => c.id === 'n-phone')
+    return chip && chip.current ? g : null
+  }, { label: '「基准」标记转移到 phone', timeout: 8000 })
+  check('「基准」标记从 desktop 转移到 phone',
+    !baseMoved.chips.find((c) => c.id === 'n-desktop').current
+      && baseMoved.chips.find((c) => c.id === 'n-phone').current,
+    JSON.stringify(baseMoved.chips.map((c) => ({ id: c.id, current: c.current }))))
+
+  // 淘汰：删节点、产物留档、组 prune；撤销一起回来。
+  // 产物版本库在 <ws>/.artifacts/<artifactId>/v<N>/manifest.json（与 readBack 同一口径）。
+  const artifactDir = path.join(ws, '.artifacts', seeded.phone.id)
+  const artifactBefore = fs.existsSync(path.join(artifactDir, `v${seeded.phone.version}`, 'manifest.json'))
+  await clickEl(win, '[data-board-compare-eliminate]', '「淘汰」')
+  const eliminated = await waitFor(async () => {
+    const g = await compareGeo(win)
+    const rest = g.nodes.map((n) => n.id)
+    return g.active && rest.length === 1 && rest[0] === 'n-desktop' ? g : null
+  }, { label: '淘汰后只剩 desktop 节点（对比仍在）', timeout: 10000 })
+  check('淘汰只删节点：画布剩 1 个成员，对比条还在',
+    eliminated.active && eliminated.nodes.length === 1 && eliminated.chips.length === 1,
+    JSON.stringify({ nodes: eliminated.nodes.map((n) => n.id), chips: eliminated.chips.map((c) => c.id) }))
+  const afterEliminate = await waitFor(async () => {
+    const doc = await waitSoft(async () => runSeed(seedBin, ['read', ws, seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
+    // 注意：板上还有一张对比用的非成员卡片，所以数的是 artifact 节点（不是 nodes 总数）。
+    const arts = (doc && Array.isArray(doc.nodes) ? doc.nodes : []).filter((n) => n.kind === 'artifact')
+    return doc && arts.length === 1 && arts[0].id === 'n-desktop'
+      && doc.groups && doc.groups[0] && doc.groups[0].members.length === 1
+      && doc.groups[0].members[0] === 'n-desktop' ? doc : null
+  }, { label: '淘汰后 board.json 只剩 1 个 artifact / 1 个成员', timeout: 45000, interval: 500 })
+  info('淘汰后读回的 board', { nodes: afterEliminate.nodes.map((n) => n.id), members: afterEliminate.groups[0].members })
+  const artifactsLeft = afterEliminate.nodes.filter((n) => n.kind === 'artifact')
+  check('淘汰后 board.json：artifact 节点 1 个、组 members 1 个（不是整个组被删）',
+    artifactsLeft.length === 1 && artifactsLeft[0].id === 'n-desktop'
+      && afterEliminate.groups[0].members.length === 1,
+    JSON.stringify({ nodes: afterEliminate.nodes.map((n) => n.id), members: afterEliminate.groups[0].members }))
+  check('淘汰不删产物：版本库里的 v' + seeded.phone.version + ' manifest 仍在',
+    artifactBefore && fs.existsSync(path.join(artifactDir, `v${seeded.phone.version}`, 'manifest.json')),
+    artifactDir)
+  await shot(win, 'canvas-compare-eliminated')
+
+  await hostDom(win)(`document.querySelector('[data-board-canvas]')?.focus(); return true`)
+  await realCombo(win, 'z', ['meta'])
+  const restored = await waitFor(async () => {
+    const g = await compareGeo(win)
+    return g.active && g.nodes.length === 2 && g.chips.length === 2 ? g : null
+  }, { label: 'Cmd+Z 撤销淘汰（节点与成员一起回来）', timeout: 10000 })
+  check('撤销淘汰：节点与 chips 都回到 2 个，对比仍在',
+    restored.nodes.length === 2 && restored.chips.length === 2,
+    JSON.stringify(restored.chips.map((c) => c.id)))
+
+  // Esc：退出对比并**原样恢复**进入前的视口（50% + 相同的平移）。
+  await realKey(win, 'Escape')
+  const exited = await waitFor(async () => {
+    const g = await compareGeo(win)
+    return !g.active && !g.bar ? g : null
+  }, { label: 'Esc 退出对比（条消失、active 清掉）', timeout: 8000 })
+  check('Esc 退出对比：对比条消失、data-board-compare-active 清掉', !exited.active && exited.bar === null)
+  check('Esc 退出后视口原样恢复（k=0.5，平移与进入前一致）',
+    Math.abs(exited.k - beforeCompare.k) <= 0.02
+      && Math.abs(exited.tx - beforeCompare.tx) <= 1.5
+      && Math.abs(exited.ty - beforeCompare.ty) <= 1.5,
+    JSON.stringify({ before: { k: beforeCompare.k, tx: beforeCompare.tx, ty: beforeCompare.ty }, after: { k: exited.k, tx: exited.tx, ty: exited.ty } }))
+  await shot(win, 'canvas-compare-exit')
 
   console.log('\n—— 关键数字 ——')
   info('fixture（期望 = 实测）', {

@@ -88,11 +88,14 @@ export default function GroupHead({
   group,
   left,
   top,
+  compareActive = false,
 }: {
   group: VariantGroup
   /** 世界坐标（组框左上角）。组头自己靠 translateY(-100%) 贴到框上方。 */
   left: number
   top: number
+  /** 对比模式下当前组：非当前组的组头由 CSS 降到 30%（P2-A）。 */
+  compareActive?: boolean
 }) {
   const t = useT()
   const [editing, setEditing] = useState(false)
@@ -109,6 +112,7 @@ export default function GroupHead({
       data-board-group-id={group.id}
       data-board-group-axis={group.axis}
       data-board-group-mode={group.layout.mode}
+      {...(compareActive ? { 'data-board-group-active': '1' } : {})}
       // 与 live 视图相交时让它让位（I8）；组头永远有内容，量不出矩形的情况不该出现。
       data-board-occluder="1"
       style={{ left, top }}

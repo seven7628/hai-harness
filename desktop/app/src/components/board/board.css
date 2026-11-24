@@ -2236,3 +2236,188 @@
 @media (prefers-reduced-motion: reduce) {
   .board-node-variant { transition: none; }
 }
+/* ===== 对比模式（P2-A，计划 §3.2.3）=====
+ *
+ * 三条规则：
+ *   ① 非成员降 30%：不隐身（保留空间感），但"比较"的注意力只在成员上；
+ *   ② 对比条在**画布根**里（屏幕坐标），顶部居中；不随平移/缩放移动；
+ *   ③ 颜色只取 accent / ink / paper / ink-line 令牌 —— 深色浅色都可用；
+ *      淘汰按钮走 danger 语义但**不用红色**（board.css 的纪律：红只给 error）。
+ * 动效只有 120ms 的 opacity 过渡；prefers-reduced-motion 下直接没有过渡。
+ */
+.board-canvas[data-board-compare-active="1"] .board-node:not([data-board-compare-member="1"]) {
+  opacity: 0.3;
+}
+/* 白板元素（卡片/文本/便签/形状）同一条规则。 */
+.board-canvas[data-board-compare-active="1"] .wb-el:not([data-board-compare-member="1"]) {
+  opacity: 0.3;
+}
+/* 组框 / 组头：非当前组也降透明（否则两条虚线框在对比时会打架）。 */
+.board-canvas[data-board-compare-active="1"] .board-group-outline:not([data-board-group-active="1"]) {
+  opacity: 0.3;
+}
+.board-canvas[data-board-compare-active="1"] .board-group-head:not([data-board-group-active="1"]) {
+  opacity: 0.3;
+}
+
+.board-node,
+.wb-el,
+.board-group-outline,
+.board-group-head {
+  transition: opacity 120ms ease;
+}
+
+/* hover 到对比条上的 chip：对应节点亮一下（环而不是位移，避免和选中态抢）。 */
+.board-canvas[data-board-compare-active="1"] .board-node[data-board-compare-hover="1"] {
+  box-shadow:
+    0 0 0 calc(2px / var(--wb-k)) var(--accent-border),
+    0 0 calc(18px / var(--wb-k)) color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+.board-compare-bar {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  z-index: 16;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
+  padding: 7px 10px;
+  transform: translateX(-50%);
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, transparent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--paper-2) 96%, transparent);
+  box-shadow: 0 6px 22px color-mix(in srgb, #000 26%, transparent);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.1;
+  /* 条本身可点；条里的空隙不拦画布（gap 区域仍然穿透，用户能拖后面的节点）。 */
+  pointer-events: none;
+}
+.board-compare-bar > * { pointer-events: auto; }
+
+.board-compare-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex: 0 0 auto;
+  max-width: 220px;
+  overflow: hidden;
+  color: var(--ink);
+  font-weight: 560;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.board-compare-count { color: var(--ink-2); font-weight: 480; font-size: 10.5px; }
+
+.board-compare-chips {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.board-compare-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  padding: 3px 9px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+  border-radius: 999px;
+  background: var(--paper-3);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.board-compare-chip:hover,
+.board-compare-chip.is-hover {
+  border-color: var(--accent-border);
+  color: var(--ink);
+}
+
+.board-compare-chip:focus-visible { outline: 1px solid var(--accent-border); outline-offset: 1px; }
+
+/* 选中（aria-pressed）：底色 accent 弱化 + 文字 accent，与画布选中环同一套色。 */
+.board-compare-chip.is-selected {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--accent) 16%, var(--paper-3));
+  color: var(--ink);
+}
+
+/* 基准（aria-current）：左侧实心点 + 浅底，组内唯一。 */
+.board-compare-chip.is-base {
+  border-color: color-mix(in srgb, var(--accent) 62%, transparent);
+}
+
+.board-compare-chip.is-base::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.board-compare-base-mark {
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: color-mix(in srgb, var(--accent) 88%, var(--ink));
+  font-size: 9.5px;
+  font-weight: 560;
+}
+
+.board-compare-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding-left: 8px;
+  border-left: 1px solid color-mix(in srgb, var(--ink-line) 80%, transparent);
+}
+
+.board-compare-btn {
+  padding: 3px 9px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+  border-radius: 8px;
+  background: var(--paper-2);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.board-compare-btn:hover:not(:disabled) { border-color: var(--accent-border); color: var(--ink); }
+.board-compare-btn:focus-visible { outline: 1px solid var(--accent-border); outline-offset: 1px; }
+.board-compare-btn:disabled { cursor: default; opacity: 0.4; }
+
+/* 淘汰：危险语义靠文案与 title 说清，颜色只比普通按钮"重"一点（不加红）。 */
+.board-compare-btn.is-danger {
+  border-color: color-mix(in srgb, var(--ink) 34%, transparent);
+  color: var(--ink);
+  font-weight: 540;
+}
+.board-compare-btn.is-danger:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--ink) 58%, transparent);
+  background: color-mix(in srgb, var(--ink) 8%, var(--paper-2));
+}
+
+.board-compare-btn.is-exit { border-style: dashed; }
+
+@media (prefers-reduced-motion: reduce) {
+  .board-node,
+  .wb-el,
+  .board-group-outline,
+  .board-group-head {
+    transition: none;
+  }
+}

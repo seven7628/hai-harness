@@ -378,6 +378,16 @@ function SelectionBar() {
     useAppStore.getState().showToast(variantErr(res.error), 'error')
   }
 
+  // 对比模式的失败码只有四个（lib/variantCompare.ts 的 CompareIssueCode + not-ready）；
+  // 其余一律说"进不了对比"，不要把内部码漏到界面上。
+  const runCompare = (res: { ok: boolean; error?: string }): void => {
+    if (res.ok) return
+    const code = res.error && ['group-missing', 'too-few', 'member-missing', 'not-ready'].includes(res.error)
+      ? res.error
+      : 'unknown'
+    useAppStore.getState().showToast(t(`cv.compare.err.${code}`), 'error')
+  }
+
   const toggleVersions = async (): Promise<void> => {
     const next = !verOpen
     setVerOpen(next)
@@ -703,6 +713,20 @@ function SelectionBar() {
             {' · '}
             {t('cv.variant.members').replace('{n}', String(selGroup.members.length))}
           </span>
+          <button
+            type="button"
+            className="hai-toolbar-btn"
+            data-board-compare-enter={selGroup.id}
+            title={t('cv.compare.enterHint')}
+            onClick={() => {
+              // 画布尺寸由 store 提供（BoardCanvas 每帧量）；还没量好时 enterCompare 返回
+              // not-ready，这里如实 toast，不拿 0 尺寸去设一个 NaN 视口。
+              const st = useBoardStore.getState()
+              runCompare(st.enterCompare(selGroup.id, st.size))
+            }}
+          >
+            {t('cv.compare.enter')}
+          </button>
           <button
             type="button"
             className="hai-toolbar-btn"
