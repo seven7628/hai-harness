@@ -1818,6 +1818,25 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 覆盖缺口：`test:creator-mode` 仍未包含 live-layer/live-switch/canvas-design/artifact-snapshot 四条 P1 主力，常规 `npm test` 跑不到 P1 核心；一键 sweep 脚本可独立跑。是否并入 `test:creator-mode` 待拍。
 - main 合并仍被 `desktop/app/src/i18n.ts` / `store/useAppStore.ts` 的未提交并行改动阻塞；integration 未强行动 main。
 
+**P1-D1 验收（画布内 Design Mode，`.go-code/worktrees/p1-design`，`b0d2375`）**
+
+范围：**单 active frame**（当前唯一 live 节点）。画布上不进第二块 live、不做多 frame 设计、不做变体/评论。
+
+- **设计源键**：画布会话用合成键 `board:<boardId>:<nodeId>`（`src/lib/designSource.ts`）。理由：`artifactDesign / artifactSelectionInfo / 撤销栈 / artifactViewMeta` 全部按 `srcPath` 存，而那块 `artifact:<id>[@vN]` 同时属于右栏的 FocusView 标签 —— 复用会把选区/撤销栈/面板互相覆盖。`ArtifactDesignPanel` 零改动复用（计划 §4.9 的「只加 boardNodeId」以合成键实现）。
+- **live 视图可寻址**：`artifact:evaluate` 增加一条 `board:` 白名单（`electron/live-layer.ts` 的 `evaluateDesign`）：只对**当前会话**的 `(boardId,nodeId)` 求值，逐字比对；不开 debugger、不扩 §4.8 的 CDP 白名单。渲染层仍走同一个 `evalInPreview`（不 fork 第二个 inspector）。
+- **握手**：进入顺序是「读 live 文档的 Inspector nonce → `setDesign(true)` → 等 `inspector_enabled`（1.5s 超时 → `blocked`）」。`enabled` 仍只认事件（§5.1 不变式 1）。
+- **事件归属**：`artifact_inspector` 先问画布会话（nonce 逐字相等；握手窗口里 `inspector_ready/inspector_enabled` 可按 artifact+version 认领），命中就走合成键；`design_action/context_action/disabled` 必须 nonce 一致才归画布 —— 否则 FocusView 标签的事件会被吞。
+- **UI**：`BoardPage` 把 `.wb-stage` 与 `BoardDesignDock` 并排放在一行 flex（**不是浮层**，I8）；dock 里是既有 `ArtifactDesignPanel`；失败态显示 code + 人话原因 + 重试。入口两处：live 卡头 `[data-board-node-design]`、选区条 `[data-board-design-canvas]`。打开 dock 时按实测页面区把 live 首屏平移到剩余区域（也避开底部选区工具条，否则 I8 会把视图藏起来）。
+- **一次提交 = 一个版本**：`applyArtifactDesignOps` 对合成键走 canvas 分支 —— 一次 `artifact_cmd_design_apply`（多元素批量 = 多个 op、一个撤销组）→ 节点引用回写（pinned 推进；follow 只前移 latest 记忆，不改 pin）→ 旧快照按 artifact 前缀失效 → `canvasDesign.reload+1` → 控制器用**同一个** `WebContentsView` 以 `replace:true` 导航到新版本 URL（URL 仍只来自 `artifact:preview`）→ 新文档 `inspector_ready` 自动重新注入设计 → dock 回到 enabled（8s 超时 → `RELOAD_TIMEOUT`）。整页快照按新版本重截。
+- **单一会话（I2）与跨 frame（I14）**：同一时刻只有一条画布会话；同一节点的 FocusView 设计会话在进入时**搬到画布**（不拒绝），别的节点/别的板 → `DESIGN_BUSY`。画布上 ⇧ 点到另一个节点 = 显式退出设计 + 状态条说明。live 退出/关板/换板/删节点/进 FocusView 都收会话（I12）。
+- **Esc 层级（§3.6.3）**：页内有焦点时由 Inspector 处理（清选区 → 退设计）；宿主有焦点时由 `BoardCanvas` 的 window 监听补同一条顺序（先清页内选区，再退设计，最后才退 live）。
+- 验收：`test:canvas-design` **74**、`test:canvas-live` 182、`test:board-store` 57、`test:board` 346、`test:render-session` 307、`test:live-layer` 32、`test:artifact-design` 145、`test:artifact-design-panel` 37；tsc（渲染层 + electron）、`build:electron`、`vite build` 全通过。
+- 原生 E2E：新增 `e2e/native/canvas_design_e2e.cjs`（`e2e:canvas-design:native`）**28/28**：设备预设 375 宽 → 双击/单击/⌘0 进 live（恰好 1 个视图）→ 卡头「设计」→ dock enabled → 页内真鼠标点一个元素 + ⇧ 点第二个（count=2）→ 批量改字号 → 一次提交发布 v2（源码真的写入）→ **同一个 WebContentsView 导航到 v2** → 新文档重新接上 Inspector、仍可 ⇧ 多选 → 新版本整页快照重截 → dock 与视图矩形不相交 → 两下 Esc（宿主焦点）先清选区再退设计、live 会话仍在 → 全程仅 1 个视图。
+- 已知边界（P1-D1 如实记录）：
+  1. 页内工具条的 **Ask / 评论**在画布内设计里不支持（需要 BoardAsk 的节点投影）；点了给明确 toast，引导去 FocusView。
+  2. `⌘E` 切换设计、右键「退出设计」菜单项、多 frame 设计、变体 —— 未做（属 P1-D2/D3）。
+  3. 设计会话的**未决文本草稿**在 live 退出时不会自动提交（FocusView 的 I15 语义已有；画布侧本期只保证退出即收会话，草稿丢弃有面板自己的提示）。
+
 **P1-C1 验收（2026-11-23，`.go-code/worktrees/p1-hotswitch`）**
 
 - 新增纯层 `src/lib/canvasLive.ts`：页面区矩形（世界 → 窗口 client px，排除卡头）、I7 的 100% 闸（±2 CSS px，判据是**卡片分给页面的外框宽度** `frame.w × k`）、会话切片与世代、`preview → render:open` 编排（URL 只来自 `artifact:preview`）；阈值全部 import 自 P1-B，未复制 0.85/1.15、4px、120ms。

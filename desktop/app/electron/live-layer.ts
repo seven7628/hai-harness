@@ -35,8 +35,10 @@
 // 不做什么（P1-A 明确范围）：
 //   · 不做 metrics 覆盖 / 缩放原语（那是 S1）；只把 `viewportMatch` 如实报给渲染层，
 //     让 `s ∉ [0.85,1.15]` 的降级决定留在渲染层（§3.1.4 / I7）。
-//   · 不做 renderSession / 热切换 UI / Design Mode / 快照服务 / schema 变更。
+//   · 不做 renderSession / 热切换 UI / 快照服务 / schema 变更。
 //   · 不接 debugger（§4.8 的 CDP 白名单只有 3 条命令，等有 metrics 需求再加）。
+//   · P1-D1 只加了一条**求值**出口（`evaluateDesign` → `webContents.executeJavaScript`），
+//     给画布 Design Mode 复用现有 inspector；它不是 debugger 通道，也没有扩大 §4.8 的白名单。
 //
 // 运行：本文件**不**在顶层 import electron（只用 `import type`，编译后被擦掉），
 // 所以 `live-layer.test.ts` 能在纯 Node 里跑几何/状态机；Electron 只出现在
@@ -61,6 +63,36 @@ export const LIVE_VIEWPORT_MIN_W = 160
 export const LIVE_VIEWPORT_MAX_W = 4096
 export const LIVE_VIEWPORT_MIN_H = 120
 export const LIVE_VIEWPORT_MAX_H = 8192
+
+/**
+ * 画布内 Design Mode 的**设计源键**（P1-D1）。
+ *
+ * 形状 `board:<boardId>:<nodeId>` 与渲染层 `src/lib/designSource.ts` 是**同一份合同**
+ * 的两半（那边生成/解析、这边只做白名单与路由）。为什么要一把合成键：`artifact:evaluate`
+ * 原来只认视图池里的 `artifact:<id>@vN`，而画布 hot live 是**另一块**视图 —— 复用同一个
+ * srcPath 会让求值落到右栏的 FocusView 上，设计模式就会改错页面。
+ *
+ * 为什么主进程要自己再拼一遍而不是信渲染层递来的任意字符串：这条通道等于"对一块视图
+ * 执行任意 JS"。绑死 `(session.boardId, session.nodeId)` 之后，只有当前 live 会话的
+ * 那个节点能求值，别的键（哪怕形状对）一律 SESSION_MISMATCH。
+ */
+export const LIVE_DESIGN_SRC_PREFIX = 'board:'
+
+/** 会话 → 设计源键（id 含冒号/为空时返回空串：拆不开的键不许生成）。 */
+export function liveDesignSrcPath(boardId: string, nodeId: string): string {
+  const b = String(boardId ?? '').trim()
+  const n = String(nodeId ?? '').trim()
+  if (!b || !n || b.includes(':') || n.includes(':')) return ''
+  return `${LIVE_DESIGN_SRC_PREFIX}${b}:${n}`
+}
+
+/** 形状闸：只认 `board:<a>:<b>`（两段 id，都不为空）。 */
+export function isLiveDesignSrcPath(srcPath: string): boolean {
+  const s = String(srcPath ?? '')
+  if (!s.startsWith(LIVE_DESIGN_SRC_PREFIX)) return false
+  const parts = s.slice(LIVE_DESIGN_SRC_PREFIX.length).split(':')
+  return parts.length === 2 && !!parts[0] && !!parts[1]
+}
 
 /** 产物 id 形状（与 Go 的 ArtifactID 前缀一致）。 */
 const ARTIFACT_ID_RE = /^art_[A-Za-z0-9]{1,64}$/
@@ -479,6 +511,11 @@ export type RenderHideReply = { ok: true; state: LiveState } | RenderFailure
 
 export type RenderCloseReply = { ok: true; closed: boolean } | RenderFailure
 
+/** 在 live 视图里求值的回包（与渲染层 `ArtifactEvalReply` 同形：调用方复用同一条通道）。 */
+export type LiveDesignEvalReply =
+  | { ok: true; value: unknown }
+  | { ok: false; error: string; code?: string }
+
 export interface RenderStatus {
   ok: true
   viewId: string
@@ -497,6 +534,8 @@ export interface RenderStatus {
   loaded: boolean
   visible: boolean
   webContentsId: number | null
+  /** 画布设计源键（当前会话可求值的那个 `board:<boardId>:<nodeId>`；无会话 = null）。 */
+  designSrcPath: string | null
 }
 
 // ————————————————————————— 视图适配层 —————————————————————————
@@ -528,6 +567,14 @@ export interface LiveViewHandle {
   isDestroyed(): boolean
   currentUrl(): string
   onEvent(cb: (ev: LiveViewEvent) => void): () => void
+  /**
+   * 在页面里求值（画布 Design Mode 用：setDesign / selectionInfo / 乐观预览）。
+   *
+   * 可选：测试用的假视图不必实现；真实实现是 `webContents.executeJavaScript`。
+   * **不**开 debugger/CDP 通道 —— §4.8 的 CDP 白名单仍然只有那 3 条，设计模式复用
+   * 的正是现有 focus 预览那条 `artifact:evaluate` 的能力面。
+   */
+  evaluate?(code: string): Promise<unknown>
 }
 
 export type LiveViewFactory = () => LiveViewHandle
@@ -937,6 +984,50 @@ export class LiveLayer {
       loaded: !!s?.loaded,
       visible: !!s && !!s.bounds && s.wantVisible,
       webContentsId: this.view?.webContentsId ?? null,
+      designSrcPath: s ? liveDesignSrcPath(s.boardId, s.nodeId) || null : null,
+    }
+  }
+
+  /**
+   * 在当前 live 视图里求值（画布 Design Mode 的唯一入口）。
+   *
+   * 五道闸（缺一不可）：
+   *   ① 层没 dispose；② 有会话；③ srcPath 形状对；④ srcPath **逐字等于**本会话的
+   *   `board:<boardId>:<nodeId>`（不许对别的节点求值）；⑤ 视图在、进程没崩。
+   *
+   * 返回口径与 `artifact:evaluate` 完全一致（`{ok,value}` / `{ok:false,error,code}`），
+   * 渲染层因此可以复用同一个 `evalInPreview`：它只需要一条"能求值"的通道，不该知道
+   * 画布视图与右栏视图的区别。
+   */
+  async evaluateDesign(srcPath: string, expr: string, timeoutMs = 3_000): Promise<LiveDesignEvalReply> {
+    if (this.disposed) return { ok: false, error: 'live layer disposed', code: 'DISPOSED' }
+    const s = this.session
+    if (!s) return { ok: false, error: 'no matching preview view', code: 'NO_SESSION' }
+    if (!isLiveDesignSrcPath(srcPath)) return { ok: false, error: 'bad srcPath', code: 'BAD_REQUEST' }
+    const expected = liveDesignSrcPath(s.boardId, s.nodeId)
+    if (!expected || srcPath !== expected) {
+      return { ok: false, error: 'no matching preview view', code: 'SESSION_MISMATCH' }
+    }
+    if (s.crashed) return { ok: false, error: s.error || 'live view crashed', code: 'CRASHED' }
+    const view = this.view
+    if (!view || view.isDestroyed() || typeof view.evaluate !== 'function') {
+      return { ok: false, error: 'live view unavailable', code: 'NO_VIEW' }
+    }
+    const asked = Number(timeoutMs)
+    const ms = Number.isFinite(asked) && asked > 0 ? Math.min(asked, 30_000) : 3_000
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      const value = await Promise.race([
+        Promise.resolve(view.evaluate(String(expr ?? ''))),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`evaluate timeout ${ms}ms`)), ms)
+        }),
+      ])
+      return { ok: true, value }
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err), code: 'EVAL_FAILED' }
+    } finally {
+      if (timer) clearTimeout(timer)
     }
   }
 
@@ -1363,6 +1454,11 @@ export function createElectronLiveViewFactory(bits: ElectronBits, opts: { partit
       },
       currentUrl() {
         return wc.isDestroyed() ? '' : wc.getURL()
+      },
+      evaluate(code: string) {
+        // userGesture=true：设计模式的 setDesign/selectionInfo 是宿主代用户点的，
+        // 不让 Chromium 把它当成"没有用户手势的后台脚本"（剪贴板/焦点相关 API 会因此被拒）。
+        return wc.executeJavaScript(String(code ?? ''), true) as Promise<unknown>
       },
       onEvent(cb) {
         listeners.add(cb)

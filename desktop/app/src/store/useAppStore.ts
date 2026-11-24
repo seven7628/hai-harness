@@ -16,6 +16,18 @@ import { parseQuestionOptions, type QuestionOption } from '../lib/questionOption
 import { looksSubRun } from '../lib/sessionScope'
 import { visualKindOf, isVisualPath, BROWSER_EXTS, extOf } from '../lib/visualFile'
 import { artifactIdOfSrc, artifactSrcPath } from '../lib/artifactTab'
+// 画布内 Design Mode（P1-D1）：合成设计源键 + 纯会话模型。
+// 键的形状必须与主进程 `electron/live-layer.ts` 的 liveDesignSrcPath 逐字一致。
+import { canvasDesignSrcPath, isCanvasDesignSrc, parseCanvasDesignSrc } from '../lib/designSource'
+import {
+  applyCanvasDesignEvent,
+  canvasDesignAcceptsInspectorEvent,
+  canvasDesignActive,
+  canvasDesignCodeKey,
+  initialCanvasDesign,
+  type CanvasDesignCode,
+  type CanvasDesignSession,
+} from '../lib/canvasDesign'
 import { boardLabel, boardOfEntry, entryLabel } from '../lib/artifactBoards'
 import { lintReplyLooksLikeReport, lintTargetOf, normalizeLintReply, type ArtifactLintEntry } from '../lib/artifactLint'
 import { copyText } from '../lib/clipboard'
@@ -183,6 +195,29 @@ export interface ArtifactDesignState {
   busy: boolean
 }
 
+/**
+ * 画布内 Design Mode 的进入请求（P1-D1）：由 Board store 校验完「这个节点正在 live」后递进来。
+ *
+ * 为什么不在这里读 Board store：`useAppStore` 是 `useBoardStore` 的**上游**（反向 import 会成环）。
+ * 画布事实（boardId / nodeId / 解析后的版本）由调用方在递进来之前解析一次，这里只负责设计侧。
+ */
+export interface CanvasDesignEnterRequest {
+  boardId: string
+  nodeId: string
+  artifactId: string
+  /** 解析后的真实版本（>0）。0 = follow latest 还没解析出来 → 拒绝（NO_VERSION）。 */
+  version: number
+  title?: string
+  entry?: string
+}
+
+export interface CanvasDesignResult {
+  ok: boolean
+  code?: string
+  error?: string
+  srcPath?: string
+}
+
 /** 主进程在"这个 srcPath 在视图池里没有活条目"时回的错误（休眠/已回收的标签）。 */
 const NO_PREVIEW_VIEW = 'no matching preview view'
 
@@ -295,6 +330,180 @@ async function evalInPreview(srcPath: string, expr: string, timeoutMs?: number):
 const INSPECTOR_ENABLE_EXPR = 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.setDesign && window.__HAI_INSPECTOR__.setDesign(true)'
 const INSPECTOR_DISABLE_EXPR = 'window.__HAI_INSPECTOR__ && window.__HAI_INSPECTOR__.setDesign && window.__HAI_INSPECTOR__.setDesign(false)'
 
+/**
+ * 读**这一份文档**的 Inspector nonce（P1-D1）。
+ *
+ * 为什么画布上必须知道它：`artifact_inspector` 事件只带 (artifact, version)，而同一产物
+ * 的 FocusView 标签与画布 live 是两块视图 —— 只用 artifact+version 分不清是谁发的。
+ * nonce 由预览宿主按响应注入（`<script src="/__inspector.js?nonce=…">`），是**文档级**身份：
+ * 用它可以精确认领"画布这块视图"的事件。
+ *
+ * 读不到（老宿主 / 注入被拦）返回空串：此时握手类事件仍可按 (artifact, version) 认领，
+ * 但其它事件一律不认 —— 宁可漏一条 hover，也不把标签上的动作搬到画布会话里。
+ */
+const INSPECTOR_NONCE_EXPR = `(function(){try{var s=document.querySelector('script[src*="__inspector.js"]');if(!s)return '';var u=new URL(s.src,location.href);return u.searchParams.get('nonce')||''}catch(e){return ''}})()`
+
+/** 画布设计等 `inspector_enabled` 的上限：比 FocusView 的 500ms 宽一点（视图可能刚换版本）。 */
+const CANVAS_DESIGN_ACK_TIMEOUT_MS = 1500
+/** 改稿后换版本、等新文档重新接上 Inspector 的上限（含一次页面加载）。 */
+const CANVAS_DESIGN_RELOAD_TIMEOUT_MS = 8000
+
+/** 画布设计会话的模块级定时器（只用于 reload 兜底）。到期时按 srcPath+state 判归属，过期的一次不写。 */
+const canvasDesignTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+function clearCanvasDesignTimer(srcPath: string): void {
+  const t = canvasDesignTimers.get(srcPath)
+  if (t) clearTimeout(t)
+  canvasDesignTimers.delete(srcPath)
+}
+
+/**
+ * 换版本/重载视图之后的兜底：新文档若在窗口内没把 Inspector 接回来，必须落到 blocked。
+ *
+ * 为什么必须有超时（I11）：reloading 是一个"正在发生"的态，页面加载失败/预览 URL 失效/
+ * 主进程没重开视图，任何一种都可能让它永远停在那里 —— 用户看到的是一个永远转圈的面板。
+ */
+function armCanvasDesignReloadTimeout(srcPath: string): void {
+  clearCanvasDesignTimer(srcPath)
+  const timer = setTimeout(() => {
+    canvasDesignTimers.delete(srcPath)
+    const live = useAppStore.getState().canvasDesign
+    if (live.srcPath === srcPath && live.state === 'reloading') {
+      blockCanvasDesign('RELOAD_TIMEOUT', i18nT('bd.canvasDesign.code.reloadTimeout'))
+    }
+  }, CANVAS_DESIGN_RELOAD_TIMEOUT_MS)
+  canvasDesignTimers.set(srcPath, timer)
+}
+
+/**
+ * 画布设计失败的唯一落点：`blocked` + code + 原因 + toast（I11）。
+ *
+ * 为什么所有失败路径都走这里：任何一条自己 `set({canvasDesign:{...}})` 的分支迟早会漏掉
+ * toast 或漏掉 `artifactDesign` 的 busy/wanted 收尾 —— 那正是"看起来还在开"的来源。
+ */
+function blockCanvasDesign(code: CanvasDesignCode, reason: string): void {
+  const st = useAppStore.getState()
+  const s = st.canvasDesign
+  if (!s || !canvasDesignActive(s)) return
+  clearCanvasDesignTimer(s.srcPath)
+  const next = applyCanvasDesignEvent(s, { type: 'blocked', epoch: s.epoch, code, reason })
+  const slot = st.artifactDesign[s.srcPath]
+  const blocked = code === 'INSPECTOR_BLOCKED' || code === 'INSPECTOR_TIMEOUT'
+  useAppStore.setState({
+    canvasDesign: next,
+    ...(slot
+      ? {
+          artifactDesign: {
+            ...st.artifactDesign,
+            [s.srcPath]: { ...slot, wanted: false, enabled: false, busy: false, ...(blocked ? { inspector: 'blocked' as const } : {}) },
+          },
+        }
+      : {}),
+  })
+  st.showToast(
+    i18nT('bd.canvasDesign.blocked').replace('{reason}', reason || i18nT(`bd.canvasDesign.code.${canvasDesignCodeKey(code)}`)),
+    'error',
+  )
+}
+
+/** 轮询等 `inspector_enabled`（事件到达时由 applyCanvasDesignInspectorEvent 置 enabled）。 */
+async function waitCanvasDesignEnabled(srcPath: string, epoch: number, timeoutMs: number): Promise<boolean> {
+  const end = Date.now() + timeoutMs
+  while (Date.now() < end) {
+    const s = useAppStore.getState().canvasDesign
+    if (!s || s.srcPath !== srcPath || s.epoch !== epoch) return false
+    if (s.state === 'enabled') return true
+    if (s.state === 'blocked') return false
+    await new Promise((resolve) => setTimeout(resolve, 40))
+  }
+  const s = useAppStore.getState().canvasDesign
+  if (s && s.srcPath === srcPath && s.epoch === epoch && s.state !== 'enabled') {
+    blockCanvasDesign('INSPECTOR_TIMEOUT', i18nT('bd.canvasDesign.code.inspectorTimeout'))
+  }
+  return false
+}
+
+/**
+ * 在 live 视图里打开 Inspector 的设计模式（首次进入 / 重试 / 换版本后重新接上共用）。
+ *
+ * 顺序是刻意的：**先读 nonce 再发命令**。事件走 HTTP → bridge → 渲染层，比 evaluate 的
+ * 回包可能早到；没有 nonce 就只能靠 (artifact, version) 认领，那会把同产物的 FocusView
+ * 事件也算进来。读到 nonce 之后，后续每一条事件都能精确归属。
+ */
+async function enableCanvasDesignInspector(srcPath: string): Promise<boolean> {
+  const st = useAppStore.getState()
+  const s = st.canvasDesign
+  if (!s || s.srcPath !== srcPath || !canvasDesignActive(s)) return false
+  const epoch = s.epoch
+  const slot = st.artifactDesign[srcPath]
+  useAppStore.setState({
+    ...(slot
+      ? { artifactDesign: { ...st.artifactDesign, [srcPath]: { ...slot, wanted: true, busy: true, enabled: false, inspector: 'unknown' } } }
+      : {}),
+    canvasDesign: { ...s, state: s.state === 'reloading' ? 'reloading' : 'enabling', code: '', reason: '' },
+  })
+  const nonce = await evalInPreview(srcPath, INSPECTOR_NONCE_EXPR)
+  const afterNonce = useAppStore.getState().canvasDesign
+  if (nonce.ok && typeof nonce.value === 'string' && nonce.value && afterNonce.epoch === epoch && afterNonce.srcPath === srcPath) {
+    useAppStore.setState({ canvasDesign: applyCanvasDesignEvent(afterNonce, { type: 'nonce', epoch, nonce: nonce.value }) })
+  }
+  const r = await evalInPreview(srcPath, INSPECTOR_ENABLE_EXPR)
+  if (!r.ok) {
+    blockCanvasDesign('INSPECTOR_BLOCKED', i18nT('bd.canvasDesign.code.inspectorBlocked'))
+    return false
+  }
+  // 不变式 1：命令回 ok **不算启用** —— 只有 inspector_enabled 才置 enabled（§5.1）。
+  return await waitCanvasDesignEnabled(srcPath, epoch, CANVAS_DESIGN_ACK_TIMEOUT_MS)
+}
+
+/**
+ * 画布设计的 inspector 事件落点（路由判据在 lib/canvasDesign.canvasDesignAcceptsInspectorEvent）。
+ *
+ * 与 FocusView 的两处刻意差异：
+ *  · `inspector_disabled` 在**已启用**时 = 用户在页面里退出了设计（Esc 第二下 / 页内工具条），
+ *    宿主必须把会话收掉（否则面板还挂着一个页面已经不在设计模式的会话）；
+ *  · `reloading` 期间旧文档的迟到事件一律忽略 —— 那条 disabled 不是用户意图，是换版本。
+ */
+function applyCanvasDesignInspectorEvent(
+  srcPath: string,
+  type: string,
+  p: Record<string, unknown>,
+  eventVersion: number,
+): void {
+  const st = useAppStore.getState()
+  const s = st.canvasDesign
+  if (!s || s.srcPath !== srcPath || !canvasDesignActive(s)) return
+  const epoch = s.epoch
+  const nonce = String(p.nonce ?? '')
+  if (type === 'inspector_ready') {
+    useAppStore.setState({ canvasDesign: applyCanvasDesignEvent(s, { type: 'ready', epoch, nonce }) })
+    return
+  }
+  if (type === 'inspector_enabled') {
+    clearCanvasDesignTimer(srcPath)
+    useAppStore.setState({
+      canvasDesign: applyCanvasDesignEvent(s, {
+        type: 'enabled',
+        epoch,
+        nonce,
+        ...(eventVersion > 0 ? { version: eventVersion } : {}),
+      }),
+    })
+    return
+  }
+  if (type === 'inspector_disabled' || type === 'design_disabled') {
+    if (s.state !== 'enabled') return
+    if (nonce && s.nonce && nonce !== s.nonce) return
+    // 下一拍再收：现在还在事件处理栈里，直接 exit 会在同一个栈里反复 set/求值。
+    setTimeout(() => {
+      const cur = useAppStore.getState().canvasDesign
+      if (cur.srcPath === srcPath && cur.state === 'enabled') useAppStore.getState().exitCanvasDesign('page-exit')
+    }, 0)
+  }
+}
+
+/**
+ * 页面工具条里**宿主有副作用**的那些 `design_action`（Phase 5 收口）。
 /**
  * 页面工具条里**宿主有副作用**的那些 `design_action`（Phase 5 收口）。
  *
@@ -3838,6 +4047,18 @@ export interface AppState {
    */
   artifactDesign: Record<string, ArtifactDesignState>
   /**
+   * 画布内 Design Mode 的会话（P1-D1）。
+   *
+   * 与 `artifactDesign` 的分工（别合并）：`artifactDesign` 是**页面侧 Inspector 的真相**
+   * （wanted/enabled/inspector/busy，键仍是 srcPath —— 画布用的是合成键
+   * `board:<boardId>:<nodeId>`）；本字段回答画布多出来的三件事：**哪个板/哪个节点**、
+   * **哪一版**（base_version 与改稿后的 version）、以及**这块文档的身份**（nonce）。
+   *
+   * 同一时刻最多一条（I2）；没有它就等于"画布上没有设计会话"。退出/关板/换板都必须回
+   * `initialCanvasDesign()` —— 留一个 stale 会话会让下一次进入复用旧的 nonce/版本。
+   */
+  canvasDesign: CanvasDesignSession
+  /**
    * tokens lint 的缓存（D3-A Slice 6b），key = srcPath（与 artifactDesign 同一把钥匙）。
    *
    * 三条纪律（都由 lib/artifactLint.ts 的纯函数钉住，见 scripts/test-artifact-lint.mjs）：
@@ -4478,6 +4699,42 @@ export interface AppState {
   rebaseArtifactChips(artifactId: string, version: number, versionId?: string): Promise<void>
   /** 设计模式开关（用户点「设计」）：enable 后**不立即算成功**，等 `inspector_enabled`（§5.1）。 */
   toggleArtifactDesign(srcPath: string): Promise<void>
+  /**
+   * 在**当前 live 画布节点**上开设计模式（P1-D1）。
+   *
+   * 调用方（Board store）已经校验过"这个节点就是当前 live 目标、版本已解析"；这里只做
+   * 设计侧的全部校验与副作用：单一 DesignSession（I2）、注册合成 srcPath 的读模型、
+   * 取 nonce、发 setDesign(true)、等 inspector_enabled（I11：失败必须带 code）。
+   */
+  enterCanvasDesign(req: CanvasDesignEnterRequest): Promise<CanvasDesignResult>
+  /** 退出画布设计：关 Inspector、拆掉合成 srcPath 的全部读模型（幂等）。 */
+  exitCanvasDesign(reason?: string): void
+  /**
+   * 失败后重试：在同一份 live 文档上重新走一遍 nonce + setDesign(true)。
+   *
+   * 不重开视图、不换版本 —— 重试的语义是"再注入一次"，不是"重来一遍"。
+   */
+  retryCanvasDesign(): Promise<CanvasDesignResult>
+  /**
+   * 让控制器按**当前版本**重开一次 live 视图（页内工具条的「重载」）。
+   *
+   * 只推进 `reload`（BoardCanvasLive 的唯一换 URL 信号）并进入 reloading：新文档的
+   * inspector_ready → 自动重新注入设计模式；超时则落 blocked（RELOAD_TIMEOUT）。
+   */
+  reloadCanvasDesignView(): void
+  /**
+   * 清空 live 页内的元素选区（Esc 层级 1 的宿主侧实现）。
+   *
+   * 为什么宿主也要能清：焦点在右侧 dock 里时按键不会进页面，而 Esc 的语义是"一次退一层"。
+   * 有选区先清选区、没有才退设计（§3.6.3），否则用户在面板里按 Esc 会直接退出设计。
+   */
+  clearCanvasDesignSelection(): void
+  /** 控制器已按新版本重开 live 视图：reloading → enabling（等新文档的 inspector_ready）。 */
+  canvasDesignViewReloaded(): void
+  /** 控制器报告 live 视图没了（几何越界/崩溃/被收）：设计会话必须显式失败（I11）。 */
+  canvasDesignLiveLost(): void
+  /** 控制器报告换版本失败（preview / render:open 回错）：把主进程原因带进失败态。 */
+  canvasDesignReloadFailed(reason: string): void
   /**
    * 重新读一次当前单元素选区（`selectionInfo()`，D2-A）。
    *
@@ -6350,7 +6607,19 @@ export function dispatchEvent(raw: AnyEvent): void {
         }
         const eventArtifact = String(raw.artifact ?? p.artifactId ?? '')
         const eventVersion = Number(raw.version ?? p.version ?? 0) || 0
-        const srcPath = srcPathForArtifact(getState(), eventArtifact, eventVersion)
+        // 画布内设计（P1-D1）：画布 live 与 FocusView 标签是**两块视图**，事件只带
+        // (artifact, version)。先问"这条是不是画布会话的"（nonce 优先，握手窗口按
+        // artifact+version 认领），命中就走合成 srcPath，绝不落到标签的槽位上。
+        const canvasSrc = canvasDesignAcceptsInspectorEvent({
+          session: getState().canvasDesign,
+          type,
+          eventArtifact,
+          eventVersion,
+          nonce: String(p.nonce ?? ''),
+        })
+          ? getState().canvasDesign.srcPath
+          : ''
+        const srcPath = canvasSrc || srcPathForArtifact(getState(), eventArtifact, eventVersion)
         const d = srcPath ? getState().artifactDesign[srcPath] : undefined
         // 设计态也必须属于当前会话：别的会话留下的 enabled 不能被这一条事件点亮。
         if (!srcPath || !d || d.sid !== (getState().activeSessionId ?? '')) break
@@ -6431,10 +6700,18 @@ export function dispatchEvent(raw: AnyEvent): void {
           // 两个关闭事件都要把 `wanted` 一起清掉：页面侧关掉设计模式是**事实**，前端
           // 还留着 wanted=true 会让按钮显示"已开启"、再点一次却是"开启"（意图与事实分叉）。
           // `inspector` 不回 blocked：关闭是正常状态，页面没坏。
-          setState((s) => ({
-            artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, wanted: false, enabled: false, busy: false } },
-          }))
+          // 画布会话正在换版本（reloading）时，旧文档的迟到 disabled **不是**用户意图：
+          // 清了 wanted，新文档的 inspector_ready 就不会自动重新注入设计模式了。
+          const reloadingCanvas = !!canvasSrc && getState().canvasDesign.state === 'reloading'
+          if (!reloadingCanvas) {
+            setState((s) => ({
+              artifactDesign: { ...s.artifactDesign, [srcPath]: { ...d, wanted: false, enabled: false, busy: false } },
+            }))
+          }
         }
+        // 画布会话的镜像（enabled/ready/nonce/disabled→退出）：放在通用分支之后，
+        // 保证 artifactDesign 与 canvasDesign 两个槽位在**同一条事件**里一起推进。
+        if (canvasSrc) applyCanvasDesignInspectorEvent(canvasSrc, type, p, eventVersion)
         break
       }
       // bridge 让预览页做一次求值/截图（工具侧 preview_eval / preview_shot）：渲染层只转发。
@@ -11451,6 +11728,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   artifactUnread: {},
   artifactChipGone: {},
   artifactDesign: {},
+  canvasDesign: initialCanvasDesign(),
   artifactLint: {},
   artifactSelectionInfo: {},
   artifactDesignPatches: {},
@@ -14491,6 +14769,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
   toggleArtifactDesign: async (srcPath) => {
+    // 画布设计源键（P1-D1）走自己的开关：它的生命周期与 live 视图绑定，退出要拆 dock/清
+    // 合成读模型、重开要重新注入 —— 通用的标签开关只认 `artifact:` 那套视图池。
+    if (isCanvasDesignSrc(srcPath)) {
+      const cd = get().canvasDesign
+      if (cd.srcPath !== srcPath) return
+      if (cd.state === 'enabled' || cd.state === 'enabling' || cd.state === 'reloading') {
+        get().exitCanvasDesign('toggle')
+      } else {
+        await get().retryCanvasDesign()
+      }
+      return
+    }
     const d = get().artifactDesign[srcPath]
     // 能力 `none`（或根本不知道能力）→ 没有可开的东西。别把按钮点成"按下了但没反应"。
     if (!d || d.capability.mode === 'none' || d.busy) return
@@ -14533,6 +14823,227 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     }, DESIGN_ACK_TIMEOUT_MS)
   },
+  // —— 画布内 Design Mode（P1-D1）——
+  //
+  // 三条纪律（与 FocusView 的设计态刻意不同，别互相抄）：
+  //   ① 设计源键是合成键 `board:<boardId>:<nodeId>`，与标签的 `artifact:<id>@vN` 永不相交；
+  //   ② 状态只在这里写：`canvasDesign` 一个字段 + 合成 srcPath 的 `artifactDesign` 槽；
+  //   ③ 失败必须落到 `blocked` + code + 人话原因（I11），绝不停在 enabling。
+  enterCanvasDesign: async (req) => {
+    const st = get()
+    const sid = st.activeSessionId ?? ''
+    const boardId = String(req?.boardId ?? '').trim()
+    const nodeId = String(req?.nodeId ?? '').trim()
+    const artifactId = String(req?.artifactId ?? '').trim()
+    const version = Math.floor(Number(req?.version) || 0)
+    const srcPath = canvasDesignSrcPath(boardId, nodeId)
+    const deny = (code: CanvasDesignCode, reason: string): CanvasDesignResult => {
+      st.showToast(i18nT('bd.canvasDesign.blocked').replace('{reason}', reason), 'error')
+      return { ok: false, code, error: reason }
+    }
+    if (!srcPath || !artifactId || !nodeId) return deny('NO_NODE', i18nT('bd.canvasDesign.code.noNode'))
+    if (!st.workspace) return deny('NO_NODE', i18nT('bd.canvasDesign.code.noWorkspace'))
+    // 版本必须是**解析后的**真值：0 = follow latest 还没解析出来，改稿没有 base_version 可填。
+    if (version <= 0) return deny('NO_VERSION', i18nT('bd.canvasDesign.code.noVersion'))
+    const cur = st.canvasDesign
+    if (canvasDesignActive(cur)) {
+      // 同一条会话重复点「设计」= 幂等：不要重开视图、不要重发命令。
+      if (cur.srcPath === srcPath) return { ok: true, srcPath }
+      return deny('DESIGN_BUSY', i18nT('bd.canvasDesign.code.designBusy'))
+    }
+    // 一块板同时最多一个活跃 DesignSession（I2）。FocusView 标签上开着的设计也算 ——
+    // 两条会话同时活着会让 chips / 撤销栈 / 选区互相串（画布与标签是两个视口、一个全局选区）。
+    const other = Object.entries(st.artifactDesign).find(([, d]) => d.sid === sid && (d.wanted || d.enabled))
+    if (other) {
+      // 例外：同一个节点的 FocusView 设计会话。用户从标签回到画布、再点「设计」时，
+      // 该把这条会话**搬到画布上**（同一个板+节点、同一份设计意图），而不是甩一句"已有设计会话"
+      // 把用户挡在门外。退出是同步改意图的（toggle 先写 wanted=false 再发命令）。
+      const focus = st.boardFocusBySrcPath[other[0]]
+      const sameNode = !!focus && focus.boardId === boardId && focus.nodeId === nodeId
+      if (!sameNode) return deny('DESIGN_BUSY', i18nT('bd.canvasDesign.code.designBusy'))
+      await st.toggleArtifactDesign(other[0])
+    }
+    const entry = String(req?.entry ?? '').replace(/^\.?\//, '')
+    const title = String(req?.title ?? '').trim() || artifactId
+    const epoch = Date.now()
+    set((s2) => ({
+      // 读模型：面板读 version（base_version）与 entry（画板/源码位置），必须与真实视图一致。
+      artifactViewMeta: { ...s2.artifactViewMeta, [srcPath]: { title, version, entry } },
+      artifactDesign: {
+        ...s2.artifactDesign,
+        [srcPath]: {
+          sid,
+          wanted: false,
+          enabled: false,
+          busy: true,
+          inspector: 'unknown',
+          // 能力对象是**面板/开关的前置闸**（mode='none' 会直接拒绝开）。画布 live 只承载
+          // HTML 页面，能改稿就是 'full'；`entry` 让面板的源码行/画板文案有落点。
+          capability: { mode: 'full', reason: '', editable: true, entry, type: 'page', partial: false, max_elements: 0 },
+        },
+      },
+      artifactDesignHistory: { ...s2.artifactDesignHistory, [srcPath]: { undo: [], redo: [] } },
+      artifactDesignPatches: { ...s2.artifactDesignPatches, [srcPath]: [] },
+      artifactDesignConflict: { ...s2.artifactDesignConflict, [srcPath]: undefined },
+      artifactDesignUiAction: { ...s2.artifactDesignUiAction, [srcPath]: undefined },
+      canvasDesign: {
+        ...initialCanvasDesign(),
+        srcPath,
+        boardId,
+        nodeId,
+        artifactId,
+        baseVersion: version,
+        version,
+        sid,
+        state: 'enabling',
+        epoch,
+      },
+    }))
+    const ok = await enableCanvasDesignInspector(srcPath)
+    if (!ok) {
+      const b = get().canvasDesign
+      return { ok: false, code: b.code || 'INSPECTOR_BLOCKED', error: b.reason, srcPath }
+    }
+    return { ok: true, srcPath }
+  },
+
+  exitCanvasDesign: (reason = 'exit') => {
+    const st = get()
+    const s = st.canvasDesign
+    if (!canvasDesignActive(s)) {
+      // 半开的会话（srcPath 有、state 已回 idle）也要收干净：留着会让下一次进入复用旧 nonce。
+      if (s.state !== 'idle' || s.srcPath) {
+        set({ canvasDesign: applyCanvasDesignEvent(s, { type: 'close', epoch: s.epoch + 1, reason }) })
+      }
+      return
+    }
+    const srcPath = s.srcPath
+    clearCanvasDesignTimer(srcPath)
+    const d = st.artifactDesign[srcPath]
+    if (d) {
+      // 先改意图再发命令：命令失败也不回滚（用户已经明确"不要了"；页面下次重载自然回到未启用）。
+      set((s2) => ({
+        artifactDesign: { ...s2.artifactDesign, [srcPath]: { ...d, wanted: false, enabled: false, busy: false, inspector: 'unknown' } },
+        artifactDesignUiAction: { ...s2.artifactDesignUiAction, [srcPath]: undefined },
+      }))
+      void evalInPreview(srcPath, INSPECTOR_DISABLE_EXPR)
+    }
+    const drop = <T,>(m: Record<string, T>): Record<string, T> => {
+      if (!(srcPath in m)) return m
+      const next = { ...m }
+      delete next[srcPath]
+      return next
+    }
+    // 这次设计选出来的 chips 随页面一起作废：留着会被下一条消息当成"用户还选着它"
+    // （与服务端引用表同一口径：退出设计 = 清空这次会话的选区）。
+    const chips = st.artifactChips.filter((c) => !(c.artifactId === s.artifactId && (c.version ?? 0) === s.version))
+    const chipsChanged = chips.length !== st.artifactChips.length
+    set((s2) => ({
+      // close 一定回 idle：`reload` 归零，新会话不会继承旧的换版本信号。
+      canvasDesign: applyCanvasDesignEvent(s2.canvasDesign, { type: 'close', epoch: s2.canvasDesign.epoch + 1, reason }),
+      artifactDesign: drop(s2.artifactDesign),
+      artifactSelectionInfo: drop(s2.artifactSelectionInfo),
+      artifactDesignPatches: drop(s2.artifactDesignPatches),
+      artifactDesignHistory: drop(s2.artifactDesignHistory),
+      artifactDesignConflict: drop(s2.artifactDesignConflict),
+      artifactDesignUiAction: drop(s2.artifactDesignUiAction),
+      artifactDesignFocus: drop(s2.artifactDesignFocus),
+      artifactDesignDirty: drop(s2.artifactDesignDirty),
+      artifactViewMeta: drop(s2.artifactViewMeta),
+      artifactDesignRestoreSelection: drop(s2.artifactDesignRestoreSelection),
+      ...(chipsChanged ? { artifactChips: chips, boardSelectionRefs: [] } : {}),
+    }))
+    if (chipsChanged) void get().syncArtifactChips()
+  },
+
+  canvasDesignViewReloaded: () => {
+    const s = get().canvasDesign
+    if (!canvasDesignActive(s) || s.state !== 'reloading') return
+    const slot = get().artifactDesign[s.srcPath]
+    set((s2) => ({
+      ...(slot ? { artifactDesign: { ...s2.artifactDesign, [s.srcPath]: { ...slot, wanted: true, busy: false, enabled: false, inspector: 'unknown' as const } } } : {}),
+      canvasDesign: applyCanvasDesignEvent(s2.canvasDesign, { type: 'reloaded', epoch: s2.canvasDesign.epoch }),
+    }))
+  },
+
+  canvasDesignLiveLost: () => {
+    const s = get().canvasDesign
+    if (!canvasDesignActive(s) || s.state === 'blocked') return
+    blockCanvasDesign('LIVE_GONE', i18nT('bd.canvasDesign.code.liveGone'))
+  },
+
+  canvasDesignReloadFailed: (reason) => {
+    const s = get().canvasDesign
+    if (!canvasDesignActive(s) || s.state === 'blocked') return
+    blockCanvasDesign('RELOAD_FAILED', String(reason ?? '') || i18nT('bd.canvasDesign.code.reloadFailed'))
+  },
+
+  clearCanvasDesignSelection: () => {
+    const s = get().canvasDesign
+    if (!canvasDesignActive(s)) return
+    // 页面侧的 `clear()` 是 Inspector 自己的选区出口（会同步高亮 + 上报 kind:none）。
+    void evalInPreview(s.srcPath, '(function(){var i=window.__HAI_INSPECTOR__;if(i&&typeof i.clear===\'function\'){i.clear();return true}return false})()')
+    // 读模型立刻清空（面板据此收起），不等页面那条 kind:none 事件回来。
+    set((s2) => ({ artifactSelectionInfo: { ...s2.artifactSelectionInfo, [s.srcPath]: undefined } }))
+  },
+
+  reloadCanvasDesignView: () => {
+    const st = get()
+    const s = st.canvasDesign
+    if (!canvasDesignActive(s)) return
+    const srcPath = s.srcPath
+    const slot = st.artifactDesign[srcPath]
+    armCanvasDesignReloadTimeout(srcPath)
+    set((s2) => ({
+      ...(slot
+        ? {
+            artifactDesign: {
+              ...s2.artifactDesign,
+              [srcPath]: { ...slot, wanted: true, enabled: false, busy: false, inspector: 'unknown' as const },
+            },
+          }
+        : {}),
+      canvasDesign: {
+        ...s2.canvasDesign,
+        state: 'reloading',
+        code: '',
+        reason: '',
+        epoch: s2.canvasDesign.epoch + 1,
+        reload: s2.canvasDesign.reload + 1,
+      },
+    }))
+  },
+
+  retryCanvasDesign: async () => {
+    const s = get().canvasDesign
+    if (!canvasDesignActive(s)) return { ok: false, code: 'STALE', error: i18nT('bd.canvasDesign.code.stale') }
+    const st = get()
+    const prev = st.artifactDesign[s.srcPath]
+    // 上一次失败可能已经被 FocusView 的 500ms 兜底清掉 wanted（同一条 toggle 路径）：
+    // 重试要把槽位补回来，否则 enable 成功也没有面板可挂。
+    const epoch = s.epoch + 1
+    set((s2) => ({
+      artifactDesign: {
+        ...s2.artifactDesign,
+        [s.srcPath]: {
+          ...(prev ?? {
+            sid: s.sid,
+            capability: { mode: 'full', reason: '', editable: true, entry: '', type: 'page', partial: false, max_elements: 0 },
+          }),
+          wanted: false,
+          enabled: false,
+          busy: false,
+          inspector: 'unknown',
+        },
+      },
+      canvasDesign: { ...s2.canvasDesign, state: 'enabling', code: '', reason: '', epoch },
+    }))
+    const ok = await enableCanvasDesignInspector(s.srcPath)
+    const after = get().canvasDesign
+    if (!ok) return { ok: false, code: after.code || 'INSPECTOR_BLOCKED', error: after.reason, srcPath: s.srcPath }
+    return { ok: true, srcPath: s.srcPath }
+  },
+
   refreshDesignSelection: async (srcPath) => {
     const d = get().artifactDesign[srcPath]
     // 设计模式没开就没有面板，也就没有要读的东西 —— 别为一次无意义的 IPC 唤醒视图。
@@ -14694,7 +15205,16 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   applyArtifactDesignOps: async (srcPath, ops, opts) => {
     const st = get()
-    const art = artifactIdOfSrc(srcPath)
+    // 画布设计源键（`board:<boardId>:<nodeId>`）没有 artifact id 可以拆 —— 身份来自会话。
+    // 这里**只认当前会话的那一条**：同形状的键若不属于会话（退出后迟到的面板提交），
+    // 直接 BAD_REQUEST，而不是拿一个猜出来的产物去改别人的稿。
+    const canvasKey = parseCanvasDesignSrc(srcPath)
+    const canvas = st.canvasDesign
+    const art = canvasKey
+      ? (canvas.srcPath === srcPath && canvas.artifactId
+          ? { id: canvas.artifactId, version: canvas.baseVersion || canvas.version }
+          : undefined)
+      : artifactIdOfSrc(srcPath)
     const ws = st.workspace ?? ''
     if (!art) return { ok: false, error: 'not an artifact tab', code: 'BAD_REQUEST' }
     if (!ws) return { ok: false, error: 'workspace is empty', code: 'BAD_REQUEST' }
@@ -14703,7 +15223,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 把标签切到新版本：这条标签的 URL 永远指向 vN，不切就看不到结果（用户会以为没生效）。
     // 版本是否真的还是最新由 bridge 判（base_version != Latest → VERSION_CONFLICT），
     // 前端不替它猜 —— 点开卡片时钉住的 vN 通常就是 latest。
-    const pinnedVersion = art.version && art.version > 0 ? art.version : 0
+    // 画布节点不走这条分支：它的"切版本"是把节点引用推进 + 重开原生视图（见下方 canvas 分支）。
+    const pinnedVersion = canvasKey ? 0 : art.version && art.version > 0 ? art.version : 0
     if (st.artifactDesignBusy[srcPath]) return { ok: false, error: 'busy', code: 'BUSY' }
     // 冲突面板的"应用选中改动到最新版"要发 latest 而不是 viewMeta 里的版本（那正是
     // 已经过期的那个）：调用方显式给 baseVersion 时才覆盖。
@@ -14829,6 +15350,45 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 必须在下面 closeTabNow(oldTabId) **之前**：关闭旧标签会触发「标签被关」通知，
     // 那时 live 会话的 srcPath 若还停在旧版本，会被误判成"用户关掉了 FocusView"。
     notifyBoardNodeRebase(srcPath, version)
+
+    if (canvasKey) {
+      // —— 画布节点：一次提交 = 一个新版本 + 一次节点回写 + 一次视图重载（P1-D1）——
+      //
+      // 与标签路径的三处不同（顺序很重要）：
+      //   ① 先让 Board store 回写节点版本并丢掉旧快照（notifyBoardNodeRebase 上一行）；
+      //   ② 再把会话推到 reloading：`reload` +1 是 BoardCanvasLive 换 URL 的唯一信号，
+      //      放在 ① 之后，控制器解析出来的才是**新**版本；
+      //   ③ 不开/不关任何标签 —— 画布路径不碰右栏标签，也就不会把用户从画布带走。
+      //
+      // 新文档接上 Inspector 之前不再接收旧文档的 enabled/disabled（状态机 reloading 分支），
+      // 所以这里把 `artifactDesign` 的握手位一起打回 unknown + enabled=false。
+      const cur = get()
+      const prev = cur.artifactDesign[srcPath]
+      armCanvasDesignReloadTimeout(srcPath)
+      set((s2) => ({
+        ...(prev
+          ? {
+              artifactDesign: {
+                ...s2.artifactDesign,
+                [srcPath]: { ...prev, wanted: true, enabled: false, busy: false, inspector: 'unknown' as const },
+              },
+            }
+          : {}),
+        // follow-latest 节点的"有效版本"来自产物列表：列表不跟着前移，节点下一帧还会按
+        // 旧 latest 算 key（画布会一直停在新版本之前）。这里按**回执**写一份本地真值，
+        // 不额外发 IPC（列表页下次刷新会自然对齐）。
+        artifacts: {
+          ...s2.artifacts,
+          items: s2.artifacts.items.map((it) => (it.id === art.id && (it.latest ?? 0) < version ? { ...it, latest: version } : it)),
+        },
+        canvasDesign: applyCanvasDesignEvent(s2.canvasDesign, {
+          type: 'applied',
+          epoch: s2.canvasDesign.epoch,
+          version,
+        }),
+      }))
+      return { ok: true, version, changed: true, inverse }
+    }
 
     if (pinnedVersion > 0) {
       // 发布前把"用户正在编辑谁"留一份：新标签的页面选区可能还没恢复，
