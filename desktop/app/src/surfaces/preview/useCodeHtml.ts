@@ -5,7 +5,7 @@
 // （实测过的代价：右侧栏预览曾经在「外观 → 代码主题」切换时纹丝不动，就是因为依赖数组里
 // 只有亮/暗、没有具体主题名，见下面 codeTheme 的注释）。
 import { useEffect, useState } from 'react'
-import { codeToHtml } from '../../components/highlight'
+import { codeToHtml, plainCodeHtml } from '../../components/highlight'
 import { useResolvedTheme } from '../../lib/useTheme'
 import { useAppearance } from '../../lib/appearance'
 
@@ -37,7 +37,12 @@ export function useCodeHtml(content: string | undefined, path: string | undefine
     let alive = true
     if (!enabled || content == null) { setHtml(''); return }
     setHtml('')
-    void codeToHtml(content, langFromPath(path ?? ''), resolved, true).then((h) => { if (alive) setHtml(h) })
+    void codeToHtml(content, langFromPath(path ?? ''), resolved, true)
+      .then((h) => { if (alive) setHtml(h) })
+      // 高亮失败（shiki 初始化/主题载入失败）→ 退成**无高亮原文**。
+      // 空白是不可接受的失败态：文件内容明明已经读到（行数都显示了），面板却一个字都没有，
+      // 用户只会认为「预览坏了」。降级后至少能读、能搜、能复制（见 plainCodeHtml 的注释）。
+      .catch(() => { if (alive) setHtml(plainCodeHtml(content)) })
     return () => { alive = false }
   }, [enabled, content, path, resolved, codeTheme])
   return html

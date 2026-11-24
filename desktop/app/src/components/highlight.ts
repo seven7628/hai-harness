@@ -31,7 +31,19 @@ const LANGS = [
 let p: Promise<Highlighter> | null = null
 
 function get(): Promise<Highlighter> {
-  if (!p) p = import('shiki').then((m) => m.createHighlighter({ langs: LANGS, themes: [...DEFAULT_THEMES] }))
+  // 初始化失败 **不缓存**（与 surfaces/preview/loader.ts 的「失败不缓存」同一口径）。
+  // 2026-11 用户报障「点预览右侧看不到内容」：这条 promise 一旦被缓存成 rejected，
+  // 本场会话里**每一次**高亮都会走 catch 外的静默路径（调用方只挂 then），
+  // 表现就是所有代码面（右栏文件预览、对话里的代码块）永久空白、且没有任何提示。
+  // 一次 chunk 加载失败（dev 重建后旧的 hash 404）不该让整场会话失去代码渲染。
+  if (!p) {
+    p = import('shiki')
+      .then((m) => m.createHighlighter({ langs: LANGS, themes: [...DEFAULT_THEMES] }))
+      .catch((e: unknown) => {
+        p = null // 下次调用重新 import + 初始化
+        throw e
+      })
+  }
   return p
 }
 
@@ -71,6 +83,24 @@ export async function codeToHtml(
     theme,
     transformers: lineNumbers ? [lineNumbersTransformer] : [],
   })
+}
+
+/**
+ * 无高亮的兜底 HTML：原文按行包成 `<pre class="shiki fp-plain">`，逐行转义。
+ *
+ * 为什么要它（2026-11 用户报障「点预览右侧看不到内容！」）：shiki 是懒加载的，初始化/高亮
+ * 失败时 `codeToHtml` 只会 reject —— 调用方若只挂 `then`，`.fp-code` 就是一个**什么都没有、
+ * 也没有一句说明**的空盒子（04 §4.3「不许白屏」的反面）。高亮是锦上添花，读文件才是主功能，
+ * 所以失败时退回「有字可读的原文」，而不是空面。
+ *
+ * 代价如实说：没有语法配色、也没有 `.fp-ln` 行号（那是 shiki transformer 的产物），
+ * 因此「定位到第 N 行」的滚动会失效 —— 但内容可读、可搜索、可复制。
+ */
+export function plainCodeHtml(code: string): string {
+  const esc = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+  // 空行给一个不换行空格：pre 里空 span 不占行高，整行会塌陷成 0（与 lineNumbersTransformer 同处理）
+  const body = code.split('\n').map((l) => `<span class="line">${l ? esc(l) : '\u00A0'}</span>`).join('\n')
+  return `<pre class="shiki fp-plain"><code>${body}</code></pre>`
 }
 
 // 行号 transformer：给每个 <span class="line"> 前插一个行号 gutter span。
