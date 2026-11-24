@@ -113,7 +113,7 @@ test('高亮失败降级：plainCodeHtml 仍给出可读的原文（逐行 + 转
 })
 
 test('空串 html 视为「上游没给」→ 渲染器自己算（旧判据 html == null 会让面板空白）', async () => {
-  const { hasProvidedHtml } = await import('./renderers/text')
+  const { hasProvidedHtml } = await import('./useCodeHtml')
   assert.equal(hasProvidedHtml(undefined), false, '没给 → 自算')
   assert.equal(hasProvidedHtml(''), false, '空串（还没算好 / 算失败）→ 必须自算，这是本次缺陷的判据')
   assert.equal(hasProvidedHtml('<pre>x</pre>'), true, '有内容 → 用上游那份（文件面板要拿它当定位锚）')

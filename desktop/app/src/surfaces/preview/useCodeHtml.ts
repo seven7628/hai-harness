@@ -22,6 +22,18 @@ export function langFromPath(p: string): string {
 }
 
 /**
+ * 调用方给的 html 是否**真的可用**（text 渲染器的判据，见该文件的使用点）。
+ *
+ * 必须是「非空字符串」而不是「!= null」（2026-11 用户报障「点预览右侧看不到内容！」）：
+ * 上游 useCodeHtml 在「还没来得及算」与「算失败了」两种情况下给的都是**空串**。
+ * 按 `!= null` 判会把空串当成「已提供」→ 渲染器既不用它（空）也不再自己算 → `.fp-code`
+ * 是一块彻底空白、连一句说明都没有的盒子。空串一律当「没给」，让下游自算（失败还会降级）。
+ */
+export function hasProvidedHtml(html?: string): boolean {
+  return typeof html === 'string' && html.length > 0
+}
+
+/**
  * content → 高亮 HTML（'' = 还没好 / 不需要）。
  *
  * `enabled=false` 时不启动高亮（渲染器已从调用方拿到现成 html，或该文件是二进制）。
