@@ -1915,6 +1915,12 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 原生 e2e：`canvas_fullpage_e2e.cjs` 新增 [7/7]，72 → **86/86**；验证建组、组框/组头/胶囊、整理 gap=24、改名、board.json `groups`+`variant` 落盘、关板重开仍在、解散与 Cmd+Z 撤销。
 - 已知边界：style 去重比 Go 严（UI 可区分）；建组不自动整理；`style` 组统一 base viewport 未做；矩阵 UI、对比模式、生成意图、评论留 P2；组头与 live 真实相交只登记 occluder，未做专项原生视觉。
 
+### 12.2.11 P2 启动（2026-11-24）
+
+- 先把用户工作区的未提交代码按语义提交：终端 PTY 重连 + 右栏文件刷新（`a22ef67`）、free-stale-stack 修正（`cd64f81`）、shiki 失败降级与预览空串修复（`f3ff842` / `0656fb7` / `3d51c9c` / `5b8f32f`）、预览刷新 e2e（`e05d3be`）。
+- P2 顺序：**A 对比模式**（进行中）→ B 矩阵（风格 × 断点）→ C 生成意图（BoardAsk/Agent）→ D 评论（独立 schema 3 子系统）。多 frame 同时 live 仍不做。
+- P2-A 派单：`p2-compare` / task-rs2xm5zq；对比墙快照模式、单 hot live 不在对比中新增；范围见 `docs/CANVAS_LIVE_ARTIFACTS_PLAN_2026-11-23.md` §3.2.3。
+
 ### 12.3 后续（不在本次交付）
 
 | 任务 | 说明 |
