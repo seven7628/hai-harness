@@ -784,11 +784,19 @@ async function main(win) {
   // 各自重新取一次（别在这里改写 first.artifact.box —— 那个形状没有 cx/cy）。
   await shot(win, 'board-geometry')
 
-  console.log('\n[2/6] 真鼠标双击 ArtifactNode → FocusView')
-  // 坐标**现取**：几何编辑段（缩放/对齐/微移/改视口）动过位置，第 1 步抓的 box 已经过期，
-  // 而且 box 的 x/y 是左上角（resize 手柄所在），双击必须用 cx/cy。
-  const nodeAt = await waitFor(() => nodeCenter(win, 'n-page'), { label: 'ArtifactNode 最新位置', timeout: 15000 })
-  await realDoubleClick(win, nodeAt.cx, nodeAt.cy)
+  console.log('\n[2/6] 真鼠标双击**卡头** → FocusView')
+  // P1-C1 起双击的语义按 §3.6.1 分工：**双击卡头** = 打开焦点视图（FocusView），
+  // 双击页面区 = 回到 100% 并热切换成画布内 live。这条用例验的是 FocusView 回路，
+  // 所以点卡头（靠左的留白，不落在「打开」按钮上）。
+  // 坐标**现取**：几何编辑段动过位置，第 1 步抓的 box 已经过期。
+  const headBox = await waitFor(() => hostDom(win)(`
+    const el = document.querySelector('[data-board-node-id="n-page"] .board-node-head')
+    if (!el) return null
+    const r = el.getBoundingClientRect()
+    if (!r.width || !r.height) return null
+    return { x: r.left + 4, y: r.top + r.height / 2 }
+  `), { label: 'ArtifactNode 卡头位置', timeout: 15000 })
+  await realDoubleClick(win, headBox.x, headBox.y)
   await waitFor(() => hostDom(win)(`return !document.querySelector('[data-board="1"]') && !!document.querySelector('.rtab.on')`), {
     label: 'FocusView（Artifact 标签）',
     timeout: 30000,

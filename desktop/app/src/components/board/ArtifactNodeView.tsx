@@ -16,6 +16,7 @@ import { useOverlayOpen } from '../../lib/boardOverlay'
 import { useMenuKeys } from './useMenuKeys'
 import { useBoardStore } from '../../store/useBoardStore'
 import { liveBadgeOf } from '../../lib/liveView'
+import { canvasLiveHintsZoom, canvasLiveReasonKey, type CanvasLiveBadge } from '../../lib/canvasLive'
 import { useAppStore } from '../../store/useAppStore'
 import {
   coverKeyFor,
@@ -41,8 +42,10 @@ interface Props {
   node: ArtifactNode
   selected: boolean
   onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => void
-  /** 双击 = 进产物标签（Phase 2A 的 FocusView）。 */
+  /** 双击卡头 = 进产物标签（Phase 2A 的 FocusView）。 */
   onOpen: () => void
+  /** 双击页面区 = 回到 100% 并热切换（P1-C1，§3.1.5 第 2 条）。 */
+  onLive: () => void
 }
 
 /**
@@ -51,7 +54,7 @@ interface Props {
  * 生效的前提是父级给的 props 稳定（node / selected 是值，onPointerDown / onOpen 由
  * BoardCanvas 的按 id dispatcher 缓存）—— 每帧新建闭包会让 memo 直接失效。
  */
-function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
+function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Props) {
   const t = useT()
   const { artifactId, version, entry } = node.artifact
   // follow latest（version=0）时，卡片上显示/取图的都是**解析后的**版本：
@@ -75,6 +78,26 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
   // 会话只认「当前 live 目标的这个节点」：同一块板上别的节点不该跟着亮 LIVE。
   const live = useBoardStore((s) => (s.live && s.live.target.nodeId === node.id ? s.live : undefined))
   const liveBadge = liveBadgeOf(live?.state)
+  // —— P1-C1：画布内 hot live 的节点态 ——
+  //
+  // 两个 selector 都只返回**字符串**：`canvasLive.rect` 是 30Hz 的诊断字段，把它带进
+  // 组件会让 500 张卡片在每次平移时全部重渲（与 moveNode 的纪律同一条）。
+  // 注意：本层的 ready/live 与 `liveView.ts` 的 LiveView 会话（上面那三个）是**两套**，
+  // 徽标只认本层（P1-B 验收里的注意事项）。
+  const canvasLiveState = useBoardStore((s) => (s.canvasLive.nodeId === node.id ? s.canvasLive.state : 'idle'))
+  const canvasLiveReason = useBoardStore((s) => (s.canvasLive.nodeId === node.id ? s.canvasLive.reason : 'idle'))
+  const canvasLiveTarget = canvasLiveState !== 'idle'
+  // 四态角标（计划 §3.4.3）：hidden 也算"已降级"（视图还在，但此刻看不见）。
+  const canvasBadge: CanvasLiveBadge = canvasLiveState === 'live'
+    ? 'live'
+    : canvasLiveState === 'mounting'
+      ? 'mounting'
+      : canvasLiveState === 'degraded' || canvasLiveState === 'hidden' || canvasLiveState === 'closed'
+        ? 'degraded'
+        : 'snapshot'
+  const canvasHintZoom = canvasBadge === 'snapshot' && canvasLiveHintsZoom(canvasLiveReason)
+  const canvasBadgeText = t(`bd.canvasLive.badge.${canvasBadge}`)
+  const canvasReasonText = t(`bd.canvasLive.reason.${canvasLiveReasonKey(canvasLiveReason)}`)
   // 「打开中」：mounting/loading/reloading —— 双击要去抖，不许再发一次 enterLive。
   const liveOpening = liveBadge === 'opening'
   const liveActive = liveBadge === 'live'
@@ -242,7 +265,7 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
 
   return (
     <div
-      className={`board-node${selected ? ' is-selected' : ''}${following ? ' is-following' : ''}${issues.length ? ' has-health' : ''}${pruned ? ' is-pruned' : ''}${liveActive ? ' is-live' : ''}${liveOpening ? ' is-loading' : ''}${liveBadge === 'crashed' ? ' is-error' : ''}`}
+      className={`board-node${selected ? ' is-selected' : ''}${following ? ' is-following' : ''}${issues.length ? ' has-health' : ''}${pruned ? ' is-pruned' : ''}${liveActive ? ' is-live' : ''}${liveOpening ? ' is-loading' : ''}${liveBadge === 'crashed' ? ' is-error' : ''}${canvasBadge === 'live' ? ' is-canvas-live' : ''}`}
       style={{ left: node.frame.x, top: node.frame.y, width: node.frame.w, height: node.frame.h }}
       data-board-node-id={node.id}
       data-artifact-id={artifactId}
@@ -260,6 +283,11 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
       // A1：节点上的会话态（live / opening / stale / pruned / crashed）。e2e 的 L1/L5/L7
       // 直接读它；没有会话时不写（= 没进过 LiveView 的普通卡片）。
       data-live-state={live?.state}
+      // P1-C1：画布内 live 的可见状态（快照 / 挂载中 / LIVE / 已降级）+ 原因。
+      // 非目标节点写 `snapshot`（它本来就该是快照，不是降级）。
+      data-canvas-live={canvasBadge}
+      data-canvas-live-reason={canvasLiveReason}
+      data-canvas-live-target={canvasLiveTarget ? '1' : undefined}
       data-board-node-live={liveActive ? '1' : undefined}
       data-board-node-newer={newerVersion > 0 ? newerVersion : undefined}
       data-node-kind="artifact"
@@ -295,7 +323,11 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
       }}
       onDoubleClick={(e) => {
         e.stopPropagation()
-        onOpen()
+        // §3.6.1：双击**页面区**= 回到 100% 并热切换；双击卡头仍是打开产物（FocusView）。
+        // 判据用事件目标而不是坐标：卡头/描边/手柄都是 DOM，天然分得开。
+        const el = e.target as HTMLElement | null
+        if (el?.closest?.('.board-node-shot')) onLive()
+        else onOpen()
       }}
       onKeyDown={(e) => {
         // K3：卡片里的按钮（打开 / 刷新 / 切到最新 / 移除 / 选择画板）自己就是键盘目标 ——
@@ -361,6 +393,18 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
           </button>
         ) : null}
         {liveOpening ? <span className="board-node-spin" aria-hidden="true" data-board-node-spin="1" /> : null}
+        {/* P1-C1 角标：只有**当前 live 目标**才显示（其它卡片一律快照，全都标一遍是噪音）。
+            四态：快照 / 挂载中… / LIVE / 已降级；`title` 永远带原因（I11）。 */}
+        {canvasLiveTarget ? (
+          <span
+            className={`board-node-canvas-live is-${canvasBadge}`}
+            data-canvas-live-badge={canvasBadge}
+            title={canvasReasonText}
+            role="status"
+          >
+            {canvasBadgeText}
+          </span>
+        ) : null}
         <span
           className={`board-node-ver${following ? ' is-follow' : ''}`}
           data-board-node-version-label={versionText}
@@ -386,6 +430,14 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
         ) : null}
       </div>
       <div className="board-node-shot" data-fit={viewport.fit}>
+        {/* 「放大到 100% 可交互」：几何不达标时**必须**给出口（§3.1.4 / I11），
+            否则用户只知道"点不动"。双击页面区就是那条出口；这里只是提示。
+            pointer-events:none —— 提示不能吃掉拖动手势。 */}
+        {canvasHintZoom ? (
+          <span className="board-node-live-hint" data-canvas-live-hint="zoom" title={canvasReasonText}>
+            {t('bd.canvasLive.hintZoom')}
+          </span>
+        ) : null}
         {pruned ? (
           <div className="board-node-shot-empty is-bad" data-board-node-placeholder="pruned">
             <span className="board-node-shot-entry">{entry || artifactId}</span>
@@ -502,7 +554,7 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen }: Props) {
               >
                 {t('bd.health.openDefault')}
               </button>
-              <div className="board-node-boardpick" ref={menuRef}>
+              <div className="board-node-boardpick" ref={menuRef} data-board-occluder="1">
                 <button
                   ref={menuBtnRef}
                   type="button"

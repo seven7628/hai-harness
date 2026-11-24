@@ -87,7 +87,7 @@ function ZoomControl() {
         <ChevronDownIcon size={12} />
       </button>
       {open && (
-        <div ref={menuRef} className="wb-zoom-menu" role="menu" aria-label={t('bd.zoom')} onKeyDown={keys.onKeyDown}>
+        <div ref={menuRef} className="wb-zoom-menu" role="menu" data-board-occluder="1" aria-label={t('bd.zoom')} onKeyDown={keys.onKeyDown}>
           <button
             type="button"
             className="wb-zoom-item"
@@ -459,6 +459,7 @@ function SelectionBar() {
   return (
     <div
       className={`board-selbar hai-toolbar${askOpen ? ' is-ask-open' : ''}`}
+      data-board-occluder="1"
       data-board-selection={kind}
       role="toolbar"
       aria-label={t('bd.sel')}
@@ -538,6 +539,7 @@ function SelectionBar() {
               <div
                 ref={verMenuRef}
                 className="board-ver-pop"
+                data-board-occluder="1"
                 role="menu"
                 aria-label={t('bd.sel.versions')}
                 onKeyDown={verKeys.onKeyDown}

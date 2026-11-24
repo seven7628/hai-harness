@@ -693,6 +693,68 @@
   color: var(--accent);
 }
 
+/* —— 画布内单 hot live 的角标（P1-C1）——
+   四态：快照 / 挂载中… / LIVE / 已降级。颜色只做**辅助**：文案里永远有状态与原因
+   （I11），所以色盲用户不会因为分不清绿/黄而不知道发生了什么。
+   live 用 accent，degraded 用琥珀（"能用但降级了"），mounting 脉冲（不动的转圈会让
+   用户以为卡死）；prefers-reduced-motion 下不脉冲。 */
+.board-node-canvas-live {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 90%, transparent);
+  border-radius: 999px;
+  color: var(--ink-3);
+  font-size: 9.5px;
+  font-weight: 560;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.board-node-canvas-live.is-live {
+  border-color: color-mix(in srgb, var(--accent) 62%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.board-node-canvas-live.is-mounting {
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  color: color-mix(in srgb, var(--accent) 72%, var(--ink-3));
+  animation: board-live-breathe 1.4s ease-in-out infinite;
+}
+.board-node-canvas-live.is-degraded {
+  border-color: color-mix(in srgb, #e0a34a 52%, transparent);
+  background: color-mix(in srgb, #e0a34a 12%, transparent);
+  color: color-mix(in srgb, #e0a34a 82%, var(--ink));
+}
+@keyframes board-live-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .board-node-canvas-live.is-mounting { animation: none; }
+}
+
+/* LIVE 的卡片：底部加一条细的 accent 线，扫一眼就知道"这一页能点"（不是靠颜色大面积铺）。 */
+.board-node.is-canvas-live {
+  border-color: color-mix(in srgb, var(--accent) 46%, transparent);
+}
+
+/* 「放大到 100% 可交互」：贴在页面区左上角，**不吃指针**（它不能抢拖动手势）。 */
+.board-node-live-hint {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 2;
+  max-width: calc(100% - 12px);
+  padding: 2px 7px;
+  border: 1px solid color-mix(in srgb, var(--ink-line-2) 86%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--paper-3) 92%, transparent);
+  color: var(--ink-2);
+  font-size: 10px;
+  line-height: 1.4;
+  pointer-events: none;
+  box-shadow: 0 2px 6px color-mix(in srgb, #000 14%, transparent);
+}
+
 /* —— Board 历史（P0-4）——
    底/边/accent 是这一块的**规格值**（黑曜石明度阶梯：底 #121216、边
    rgba(255,255,255,.10/.12)、accent #8aa0ff），不跟随暖色主题变量 —— 历史是

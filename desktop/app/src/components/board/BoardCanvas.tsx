@@ -45,6 +45,7 @@ import {
   type PointerKind,
 } from '../../lib/boardGesture'
 import { overlayCount, useOverlayOpen } from '../../lib/boardOverlay'
+import { isSelectionTap } from '../../lib/renderSession'
 import {
   arrowEndpoints,
   newElementId,
@@ -54,6 +55,7 @@ import {
 } from '../../lib/whiteboard'
 import WhiteboardElementView, { type EditField } from '../whiteboard/WhiteboardElementView'
 import ArtifactNodeView from './ArtifactNodeView'
+import BoardCanvasLive from './BoardCanvasLive'
 import BoardEdges, { EdgeLabelEditor } from './BoardEdges'
 import { useMenuKeys } from './useMenuKeys'
 import './boardEdges.css'
@@ -78,6 +80,11 @@ interface DragState {
    * 等 pointerup 发现没拖动再收拢成单选。
    */
   collapse: boolean
+  /**
+   * 按下的是**页面区**（快照）而不是卡头/描边：位移 < 4px 时按 §3.6.1 的口径
+   * "选中 + 热切换（几何允许时）"，≥ 4px 仍是普通拖动。
+   */
+  pageArea: boolean
 }
 
 interface ResizeState {
@@ -644,6 +651,16 @@ export default function BoardCanvas() {
         else st.undo()
         return
       }
+      if (mod && e.key === '0') {
+        // ⌘0 = 回到 100%（§3.1.4 / §3.6.2）。选了产物节点就围绕它缩放并热切换；
+        // 否则只把画布缩到 k=1（不偷偷改用户的缩放是单击的纪律，⌘0 是显式命令）。
+        e.preventDefault()
+        const single = st.selection.length === 1 ? st.board.nodes.find((n) => n.id === st.selection[0]) : undefined
+        const target = single && single.kind === 'artifact' ? single.id : st.canvasLive.nodeId
+        st.zoomToActualSize(target)
+        if (target) st.enterCanvasLive(target, { force: st.canvasLive.nodeId !== target })
+        return
+      }
       if (mod && (e.key === 'a' || e.key === 'A')) {
         // 全选只在板上有节点时接管：空板按 Cmd+A 应该是「选页面文字」的默认行为。
         if (!st.board.nodes.length) return
@@ -652,6 +669,14 @@ export default function BoardCanvas() {
         return
       }
       if (e.key === 'Escape') {
+        // P1-C1 / §3.6.3 层级 3：live 中 Esc = 退出 live，回快照。
+        // 放在拉线/框选/选区之前：正在 live 的那一页是用户此刻的"当前位置"，
+        // 一次 Esc 只退一层。浮层开着时上面已经 return（层级 4 由浮层自己处理）。
+        if (st.canvasLive.nodeId || st.canvasLive.sessionId) {
+          e.preventDefault()
+          st.exitCanvasLive('escape')
+          return
+        }
         // 拉线途中 Esc = 放弃这条线：预览消失，松手也不会建边。
         if (connectRef.current) {
           e.preventDefault()
@@ -1153,6 +1178,8 @@ export default function BoardCanvas() {
       additive,
       // 多选里按下其中一个：先保持整组（要能一起拖），没拖动就在 pointerup 收拢成单选。
       collapse: !additive && already && ids.length > 1,
+      // 页面区 = 快照那块（卡头/描边/端口/手柄都不算）：双击卡头仍是"打开产物"。
+      pageArea: !!((e.target as HTMLElement | null)?.closest?.('.board-node-shot')),
     }
   })
 
@@ -1160,6 +1187,18 @@ export default function BoardCanvas() {
   // 每次 render 新建闭包等于把 memo 关掉。
   const onNodeOpen = useKeyedCallback((id: string) => (): void => {
     useBoardStore.getState().focusNode(id)
+  })
+
+  /**
+   * 双击页面区 = 先回到 100% 再热切换（§3.1.5 第 2 条）。
+   *
+   * 与单击的分工：单击**不**改用户的缩放（能挂就挂、不能挂只提示）；双击是显式命令，
+   * 所以允许改缩放。缩放围绕节点中心，然后由控制器在下一帧按新几何挂载。
+   */
+  const onNodeLive = useKeyedCallback((id: string) => (): void => {
+    const st = useBoardStore.getState()
+    st.zoomToActualSize(id)
+    st.enterCanvasLive(id, { force: st.canvasLive.nodeId !== id })
   })
 
   const onNodeEditStart = useKeyedCallback((id: string) => (field: EditField): void => {
@@ -1457,6 +1496,12 @@ export default function BoardCanvas() {
       // 非 Shift、且按下时确实是多选的情况下做，拖动仍然整组移动（见 collapse 注释）。
       // 只改选区：不进历史、不落盘（board 没变）。
       if (!d.moved && !cancelled && !d.additive && d.collapse) st.select(d.pressedId)
+      // P1-C1：页面区上"按下→抬起"位移 < 4px = 点选 + 热切换（§3.1.5 第 1 条）。
+      // 阈值来自 P1-B 的 isSelectionTap（不在这里另写一个 4）；能不能真的挂由控制器
+      // 量完页面区再判（I7），判不过就只选中 + 角标提示「放大到 100% 可交互」。
+      if (d.pageArea && !cancelled && isSelectionTap(e.clientX - d.sx, e.clientY - d.sy)) {
+        st.enterCanvasLive(d.pressedId)
+      }
       // 一次拖动 = 一条历史（beginGesture 的快照 vs 现在的板）。
       st.endGesture()
     }
@@ -1621,6 +1666,8 @@ export default function BoardCanvas() {
       onDragLeave={onCanvasDragLeave}
       onDrop={onCanvasDrop}
     >
+      {/* 画布内单 hot live 的控制器（P1-C1）：不渲染 DOM，只把"谁在 live"接到 IPC/几何上。 */}
+      <BoardCanvasLive canvasRef={rootRef} />
       <div className="wb-world board-world" style={worldStyle}>
         <div className="wb-head" style={{ width: headW }}>
           <h1 className="wb-head-title">{board.title}</h1>
@@ -1649,6 +1696,7 @@ export default function BoardCanvas() {
             selected={selectedIds.has(node.id)}
             onPointerDown={onNodePointerDown(node.id)}
             onOpen={onNodeOpen(node.id)}
+            onLive={onNodeLive(node.id)}
           />
         ) : (
           <WhiteboardElementView
@@ -1762,6 +1810,7 @@ export default function BoardCanvas() {
         <div
           ref={ctxRef}
           className="board-ctx"
+          data-board-occluder="1"
           role="menu"
           aria-label={t('bd.menu')}
           data-board-ctx-menu="1"

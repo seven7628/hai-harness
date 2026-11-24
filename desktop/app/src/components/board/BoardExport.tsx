@@ -548,6 +548,7 @@ export default function BoardExport({ onBeforeCapture }: BoardExportProps) {
           className="board-menu"
           role="menu"
           data-board-export-menu="1"
+          data-board-occluder="1"
           aria-label={label}
           onPointerDown={(e) => e.stopPropagation()}
           onKeyDown={menuKeys.onKeyDown}
