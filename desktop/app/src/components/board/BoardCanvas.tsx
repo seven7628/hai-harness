@@ -56,6 +56,7 @@ import {
 import WhiteboardElementView, { type EditField } from '../whiteboard/WhiteboardElementView'
 import ArtifactNodeView from './ArtifactNodeView'
 import { groupBounds } from '../../lib/variantGroup'
+import { matrixGrid } from '../../lib/variantMatrix'
 import GroupHead from './GroupHead'
 import BoardCompareBar from './BoardCompareBar'
 import BoardCanvasLive from './BoardCanvasLive'
@@ -1778,7 +1779,23 @@ export default function BoardCanvas() {
         {(board.groups ?? []).map((g) => {
           const b = groupBounds(board, g.id)
           if (!b) return null
-          return <GroupHead key={`gh_${g.id}`} group={g} left={b.x} top={b.y} compareActive={!!compare && compare.groupId === g.id} />
+          // 矩阵组的网格标签（P2-B）：只给 matrix 算（matrixGrid 会遍历 members，一维组没必要）。
+          const grid = g.axis === 'matrix'
+            ? (() => {
+              const m = matrixGrid(board, g.id)
+              return m ? { cols: m.columns.length, rows: m.rows.length } : null
+            })()
+            : null
+          return (
+            <GroupHead
+              key={`gh_${g.id}`}
+              group={g}
+              left={b.x}
+              top={b.y}
+              compareActive={!!compare && compare.groupId === g.id}
+              grid={grid}
+            />
+          )
         })}
 
         {/* 缩放手柄层：盖在节点之上，只有 8 个手柄吃指针（框体本身 pointer-events:none）。 */}

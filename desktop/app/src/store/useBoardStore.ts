@@ -70,6 +70,7 @@ import {
   dissolveVariantGroup,
   duplicateArtifactNode,
   findGroup,
+  groupBounds,
   groupOfNode,
   pruneVariantGroups,
   removeVariantMember,
@@ -79,6 +80,7 @@ import {
   variantGroupIssues,
   type VariantGroupErrorCode,
 } from '../lib/variantGroup'
+import { arrangeMatrixGroup, expandStyleGroupToMatrix, matrixIssue, type MatrixErrorCode } from '../lib/variantMatrix'
 import type { VariantGroupLayout } from '../lib/board'
 import {
   compareBounds,
@@ -206,6 +208,17 @@ export interface BoardFrameUpdate {
  * UI 用 `cv.variant.err.<code>` 翻译，缺翻译时回落到 `cv.variant.err.unknown`。
  */
 export type BoardVariantError = VariantGroupErrorCode | 'not-ready' | 'selection-invalid' | 'inconsistent'
+
+/**
+ * 矩阵动作（P2-B）的错误码：模型码原样透出 + store 层的两个前置条件。
+ *
+ *   · `not-ready` —— 板还没落地；
+ *   · `inconsistent` —— 展开后没过 `matrixIssue`（防御，正常路径不可达）；
+ *   · `invalid-layout` —— 试图把矩阵组改成 row/column（只允许 mode:'matrix'）。
+ *
+ * UI 用 `cv.matrix.err.<code>` 翻译，缺翻译时回落到 `cv.matrix.err.unknown`。
+ */
+export type BoardMatrixError = MatrixErrorCode | 'not-ready' | 'inconsistent' | 'invalid-layout'
 
 /**
  * 对比模式（P2-A，计划 §3.2.3）：**内存状态，不是文档状态**。
@@ -525,8 +538,18 @@ export interface BoardState {
   dissolveGroup: (groupId: string) => boolean
   renameGroup: (groupId: string, title: string) => boolean
   setGroupLayout: (groupId: string, layout: Partial<VariantGroupLayout>) => boolean
-  /** 按 layout.mode 重排成员 frame（不改 viewport、不重截）。 */
+  /** 按 layout.mode 重排成员 frame（不改 viewport、不重截）。matrix 组走二维整理。 */
   arrangeGroup: (groupId: string) => boolean
+  /**
+   * 把风格组一键展开成断点矩阵（P2-B，计划 §5.4-1）。
+   *
+   * 一次 commitBoard（一条历史 + 一次保存）；**成功后把整面矩阵放进视口** —— 4 列 × N
+   * 行的宽度是原来的数倍，只把节点建在右边等于用户点一下什么都没看见。失败只返回码，
+   * 不动文档、不动视口。
+   */
+  expandGroupToMatrix: (groupId: string) =>
+    | { ok: true; added: number; columns: number[] }
+    | { ok: false; error: BoardMatrixError }
   /** 把节点移出它所在的组（最后一个成员自动解散）。 */
   removeFromGroup: (nodeId: string) => boolean
   /**
@@ -1261,6 +1284,26 @@ export const useBoardStore = create<BoardState>((set, get) => {
       ...extra,
     })
     scheduleSave(true)
+  }
+
+  /**
+   * 把某个组的包围盒完整放进视口（P2-B 展开矩阵之后）。
+   *
+   * 为什么不用 `fitToView()`（整板包围盒）：展开后用户要看的是**这一面矩阵**，板上
+   * 若还有一张被拖远的卡片，整板 fit 会把 8 个格子缩成邮票。`fitViewport` 已经把
+   * k 夹到 ≤1 并留 64px 边距，所以"矩阵比画布小"时也不会被放大成马赛克。
+   *
+   * 尺寸还没量好（size < 40）时置 `needFit`：BoardCanvas 量到尺寸后会自己 fit 一次，
+   * 绝不用 0 尺寸算出一个 NaN 视口。
+   */
+  const fitGroupInView = (board: BoardDoc, groupId: string): void => {
+    const bounds = groupBounds(board, groupId)
+    const size = get().size
+    if (!bounds || size.w < 40 || size.h < 40) {
+      set({ needFit: true })
+      return
+    }
+    set({ viewport: fitViewport(bounds, size), needFit: false })
   }
 
   return {
@@ -2564,6 +2607,10 @@ export const useBoardStore = create<BoardState>((set, get) => {
     setGroupLayout: (groupId, layout) => {
       const s = get()
       if (!s.ready) return false
+      // matrix 组只有一种排布（mode:'matrix'）。模型层已经会拒（invalid-layout），这里
+      // 提前一行是为了让"横排/纵排"这类调用得到一个明确的 false，而不是靠副作用解释。
+      const group = findGroup(s.board, groupId)
+      if (group?.axis === 'matrix' && layout.mode !== undefined && layout.mode !== 'matrix') return false
       const r = setVariantGroupLayout(s.board, groupId, layout)
       if (!r.ok) return false
       if (r.changed) commitBoard(r.board)
@@ -2573,10 +2620,29 @@ export const useBoardStore = create<BoardState>((set, get) => {
     arrangeGroup: (groupId) => {
       const s = get()
       if (!s.ready) return false
-      const r = arrangeVariantGroup(s.board, groupId)
+      const group = findGroup(s.board, groupId)
+      // 二维组走二维整理：一维的 arrangeVariantGroup 对 matrix 明确拒绝（axis-unsupported），
+      // 在这里分流而不是放宽它，是为了让"一维整理"那条路径保持只有一维语义。
+      const r = group?.axis === 'matrix'
+        ? arrangeMatrixGroup(s.board, groupId)
+        : arrangeVariantGroup(s.board, groupId)
       if (!r.ok) return false
       if (r.changed) commitBoard(r.board)
       return true
+    },
+
+    expandGroupToMatrix: (groupId) => {
+      const s = get()
+      if (!s.ready) return { ok: false, error: 'not-ready' }
+      const r = expandStyleGroupToMatrix(s.board, groupId)
+      if (!r.ok) return { ok: false, error: r.error }
+      // 落盘前的一致性闸：矩阵组的硬要求是"axis=matrix + mode=matrix + 每格双坐标"。
+      // 正常路径不可能不过；过了才写历史，绝不把一份存不下的文档交给用户。
+      if (matrixIssue(r.board, r.groupId)) return { ok: false, error: 'inconsistent' }
+      commitBoard(r.board)
+      // 先 commit（一条历史 + 一次保存），再动视口：视口不是文档编辑，不该进历史。
+      fitGroupInView(r.board, r.groupId)
+      return { ok: true, added: r.added, columns: r.columns }
     },
 
     removeFromGroup: (nodeId) => {
