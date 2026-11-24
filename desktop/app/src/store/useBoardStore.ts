@@ -46,6 +46,7 @@ import {
   versionHealthOf,
   viewportAfterAltResize,
   type ArtifactNode,
+  type BoardArtifactRef,
   type ArtifactNodeHealth,
   type ArtifactNodeMeta,
   type ArtifactViewport,
@@ -79,6 +80,14 @@ import {
   type VariantGroupErrorCode,
 } from '../lib/variantGroup'
 import type { VariantGroupLayout } from '../lib/board'
+import {
+  compareBounds,
+  compareIssue,
+  compareMembers,
+  compareViewportFor,
+  compareViewportRestore,
+  type CompareEnterResult,
+} from '../lib/variantCompare'
 import {
   isLiveActive,
   liveKeyOf,
@@ -198,6 +207,18 @@ export interface BoardFrameUpdate {
  */
 export type BoardVariantError = VariantGroupErrorCode | 'not-ready' | 'selection-invalid' | 'inconsistent'
 
+/**
+ * 对比模式（P2-A，计划 §3.2.3）：**内存状态，不是文档状态**。
+ *
+ * 不写 board、不落盘、不进历史 —— 对比只是"换个看法"，退出必须原样还回去。
+ * `savedViewport` 是进入前的视口快照；`hoverNodeId` 只影响高亮，不进文档。
+ */
+export interface BoardCompareState {
+  groupId: string
+  savedViewport: BoardViewport
+  hoverNodeId?: string
+}
+
 export interface BoardState {
   open: boolean
   /** 打开来源：undefined = 还没有任何 Board（整页不渲染）。 */
@@ -228,6 +249,8 @@ export interface BoardState {
    * 30Hz 的诊断字段，读它会让每个节点每帧重渲）。
    */
   canvasLive: CanvasLiveSession
+  /** 对比模式（P2-A）：null = 不在对比；进入时保存视口，退出时恢复。 */
+  compare: BoardCompareState | null
   /** 文档真的从 board.json 落地过。保存闸门只认它 —— 加载中的空骨架不是用户的板。 */
   ready: boolean
   loading: boolean
@@ -512,6 +535,21 @@ export interface BoardState {
    * 返回新节点 id；失败返回空串。
    */
   duplicateNode: (nodeId?: string) => string
+  // —— P2-A 对比模式（计划 §3.2.3 / §3.6.3 / §5.4-3）——
+  //
+  // 这三个动作里只有 `setCompareBase` / `eliminateCompareMember` 写文档（各一次
+  // commitBoard = 一条历史 + 一次保存）；`enterCompare` / `exitCompare` 只动视口与
+  // 内存里的 `compare` 切片 —— 退出对比绝不能给用户留一条"撤销回到对比中"的历史。
+  /** 进入对比：组存在 + ≥2 可用成员；先退 live/设计；保存当前视口并按组包围盒设 k=1。 */
+  enterCompare: (groupId: string, size?: { w: number; h: number }) => CompareEnterResult
+  /** 退出对比：默认恢复进入前的视口（restore:false 用于组已消失等"回不去"的场景）。 */
+  exitCompare: (opts?: { restore?: boolean }) => void
+  /** 只更新对比条的 hover 高亮；节点不在组内 → 忽略。 */
+  setCompareHover: (nodeId: string | null) => void
+  /** 把组基准设为该成员（一次 commitBoard；已是同一 ref 则无变化）。 */
+  setCompareBase: (nodeId: string) => boolean
+  /** 淘汰成员：删节点（产物不动），走 removeNodes 的组 prune；组没了则退出对比。 */
+  eliminateCompareMember: (nodeId: string) => boolean
   /**
    * 设计改稿发布新版本后，把 ArtifactNode 钉住的版本前移（计划 §5.3）。
    *
@@ -1255,6 +1293,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
     liveByBoard: {},
     live: undefined,
     canvasLive: initialCanvasLive(),
+    compare: null,
 
     openArtifact: async (req) => {
       const seq = beginDoc()
@@ -1270,6 +1309,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
       resetCanvasLive('board-switched')
       clearAgentBusy()
       set({
+        // 换板 = 对比作废（旧 groupId 在新板上没有意义，旧视口也不该被恢复）。
+        compare: null,
         open: true,
         source: { ...req },
         liveByBoard: {},
@@ -1544,6 +1585,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
       resetCanvasLive('board-closed')
       clearAgentBusy()
       set({
+        compare: null,
         open: false,
         saving: false,
         conflict: false,
@@ -2576,6 +2618,101 @@ export const useBoardStore = create<BoardState>((set, get) => {
       }
       commitBoard({ ...s.board, nodes: [...s.board.nodes, copy] }, { selection: [copy.id] })
       return copy.id
+    },
+
+    // —— P2-A 对比模式 ——
+    // 纪律：进入/退出**不碰文档**（不 commitBoard、不标脏、不排保存）。只有"设基准"
+    // 和"淘汰"是文档动作，各走一次 commitBoard（一条历史 + 一次保存）。
+    enterCompare: (groupId, size) => {
+      const s = get()
+      if (!s.ready) return { ok: false, error: 'not-ready' }
+      const issue = compareIssue(s.board, groupId)
+      if (issue) return { ok: false, error: issue }
+      const vp = compareViewportFor(compareBounds(s.board, groupId), size ?? s.size)
+      // 尺寸还没量好（首帧）→ 让调用方稍后重试，不要拿一个 NaN 视口把画布搞丢。
+      if (!vp) return { ok: false, error: 'not-ready' }
+      // 对比墙是**快照模式**：进入时先收 live 与设计会话，否则原生视图会盖在
+      // 对比条/成员上（DOM 永远在 WebContentsView 下面），退出对比也还得再收一次。
+      const live = get().canvasLive
+      if (live.nodeId || live.sessionId) get().exitCanvasLive('compare')
+      if (useAppStore.getState().canvasDesign.nodeId) useAppStore.getState().exitCanvasDesign('compare')
+      const saved = compareViewportRestore(s.viewport) ?? { ...DEFAULT_VIEWPORT }
+      set({
+        compare: { groupId, savedViewport: { ...saved } },
+        viewport: vp,
+        // 对比视口是显式设的：不能让"首次自动 fit"在下一帧覆盖它。
+        needFit: false,
+      })
+      return { ok: true, groupId }
+    },
+
+    exitCompare: (opts) => {
+      const s = get()
+      if (!s.compare) return
+      const patch: Partial<BoardState> = { compare: null }
+      if (opts?.restore !== false) {
+        const saved = compareViewportRestore(s.compare.savedViewport)
+        // saved 不合法时**保留当前视口**：把画布重置到默认位置比"没恢复"更糟。
+        if (saved) {
+          patch.viewport = saved
+          patch.needFit = false
+        }
+      }
+      set(patch)
+    },
+
+    setCompareHover: (nodeId) => {
+      const s = get()
+      if (!s.compare) return
+      const id = nodeId && compareMembers(s.board, s.compare.groupId).some((n) => n.id === nodeId) ? nodeId : undefined
+      if (s.compare.hoverNodeId === id) return
+      set({ compare: { ...s.compare, hoverNodeId: id } })
+    },
+
+    setCompareBase: (nodeId) => {
+      const s = get()
+      if (!s.ready || !s.compare) return false
+      const group = findGroup(s.board, s.compare.groupId)
+      if (!group || !group.members.includes(nodeId)) return false
+      const node = s.board.nodes.find((n) => n.id === nodeId)
+      if (!node || !isArtifactNode(node)) return false
+      const ref = node.artifact
+      const same = !!group.base && group.base.artifactId === ref.artifactId && Number(group.base.version) === Number(ref.version) && group.base.entry === ref.entry
+      // 已经是同一 ref：无变化（不记空历史 —— 空快照只会把撤销栈挤掉）。
+      if (same) return true
+      const base: BoardArtifactRef = {
+        artifactId: ref.artifactId,
+        version: ref.version,
+        entry: ref.entry,
+        ...(ref.display !== undefined ? { display: ref.display } : {}),
+        ...(ref.viewport ? { viewport: { ...ref.viewport } } : {}),
+        ...(ref.label !== undefined ? { label: ref.label } : {}),
+      }
+      const groups = (s.board.groups ?? []).map((g) => (g.id === group.id ? { ...g, base } : g))
+      const next = { ...s.board, groups }
+      if (variantGroupIssues(next, { groupIds: [group.id] }).length) return false
+      commitBoard(next)
+      return true
+    },
+
+    eliminateCompareMember: (nodeId) => {
+      const s = get()
+      if (!s.ready || !s.compare) return false
+      const group = findGroup(s.board, s.compare.groupId)
+      if (!group || !group.members.includes(nodeId)) return false
+      // 删节点走既有入口：一条历史、连线一起删、组 prune、最后一个成员自动解散。
+      // 产物（版本目录）不受影响 —— 节点只是引用。
+      if (!get().removeNodes([nodeId])) return false
+      const after = findGroup(get().board, s.compare.groupId)
+      if (!after) {
+        // 组被解散 = 没有"对比"这个语境了：退出并恢复视口（不需要 restore:false，
+        // 用户看到的是他进入对比前的画布）。
+        get().exitCompare()
+        return true
+      }
+      // 组还在：保留对比，只清掉悬空的 hover。
+      if (s.compare.hoverNodeId === nodeId) set({ compare: { ...s.compare, hoverNodeId: undefined } })
+      return true
     },
 
     updateArtifactNodeVersion: (nodeId, version) => {

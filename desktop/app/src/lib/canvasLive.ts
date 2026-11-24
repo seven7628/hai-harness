@@ -224,6 +224,8 @@ export type CanvasLiveReason =
   | 'replaced'
   /** FocusView（产物标签）接手：画布上的原生视图必须让位，否则两个视图抢同一块屏幕。 */
   | 'focus-view'
+  /** 进入对比模式（P2-A）：对比墙是快照模式，原生视图必须先让位。 */
+  | 'compare'
   /** 还没选目标。 */
   | 'idle'
 

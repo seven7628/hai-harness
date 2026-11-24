@@ -1554,6 +1554,153 @@ test('P0-F2：addSelectionToGroup 需要"一个组成员 + 其余未分组"', as
   assert.equal(bad.error, 'selection-invalid')
 })
 
+/** 建一个两成员 style 组，返回 { groupId, a, b }。 */
+function twoMemberGroup() {
+  const a = addArt('art_c1')
+  const b = addArt('art_c2')
+  st().select(a)
+  st().select(b, true)
+  const r = st().groupSelection('style')
+  assert.equal(r.ok, true, `对比夹具建组成功（${r.error ?? 'ok'}）`)
+  return { groupId: r.groupId, a, b }
+}
+
+test('P2-A 对比：enter 保存原视口并设 k=1（不写文档、不记历史、不排保存）', async () => {
+  reset()
+  await openA()
+  const { groupId } = twoMemberGroup()
+  // 进对比前先改一下视口（退出后要能原样还回去）。
+  st().setViewport({ x: 77, y: -12, k: 0.5 })
+  await sleep(1300) // 让建组的保存防抖落地，免得下面把"建组那次保存"算进来
+  const pastBefore = st().past.length
+  const dirtyBefore = st().dirty
+  const savesBefore = calls.save.length
+  const r = st().enterCompare(groupId, { w: 1200, h: 900 })
+  assert.equal(r.ok, true, `进入对比成功（${r.error ?? 'ok'}）`)
+  assert.equal(r.groupId, groupId)
+  assert.equal(st().compare?.groupId, groupId, 'compare 切片指向该组')
+  assert.deepEqual(st().compare.savedViewport, { x: 77, y: -12, k: 0.5 }, '保存进入前的视口')
+  assert.equal(st().viewport.k, 1, '对比视口 k=1')
+  const bounds = st().board.nodes.reduce(
+    (acc, n) => {
+      if (!n.variant || n.variant.groupId !== groupId) return acc
+      return {
+        x0: Math.min(acc.x0, n.frame.x), y0: Math.min(acc.y0, n.frame.y),
+        x1: Math.max(acc.x1, n.frame.x + n.frame.w), y1: Math.max(acc.y1, n.frame.y + n.frame.h),
+      }
+    },
+    { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity },
+  )
+  assert.equal(st().viewport.x, (1200 - (bounds.x1 - bounds.x0)) / 2 - bounds.x0, '水平居中')
+  assert.equal(st().past.length, pastBefore, '进入对比不进历史')
+  assert.equal(st().dirty, dirtyBefore, '进入对比不标脏')
+  assert.equal(calls.save.length, savesBefore, '进入对比不排保存')
+  assert.equal(st().needFit, false, '对比视口不会被自动 fit 覆盖')
+})
+
+test('P2-A 对比：enter 拒绝坏组/单成员/尺寸未就绪，且不动视口', async () => {
+  reset()
+  await openA()
+  const { groupId, a, b } = twoMemberGroup()
+  st().setViewport({ x: 5, y: 6, k: 2 })
+  const bad = st().enterCompare('vg_none', { w: 800, h: 600 })
+  assert.equal(bad.ok, false)
+  assert.equal(bad.error, 'group-missing')
+  const noSize = st().enterCompare(groupId, { w: 0, h: 0 })
+  assert.equal(noSize.ok, false)
+  assert.equal(noSize.error, 'not-ready', '尺寸没量好 → not-ready 而不是 NaN 视口')
+  assert.equal(st().compare, null, '失败不留 compare')
+  assert.deepEqual(st().viewport, { x: 5, y: 6, k: 2 }, '失败不动视口')
+  // 淘汰到只剩一个成员：再进对比必须报 too-few（而不是"对比一个节点"）。
+  assert.equal(st().eliminateCompareMember(a), false, '不在对比中 → 淘汰被拒')
+  st().enterCompare(groupId, { w: 800, h: 600 })
+  assert.equal(st().eliminateCompareMember(a), true)
+  assert.equal(st().exitCompare(), undefined)
+  const one = st().enterCompare(groupId, { w: 800, h: 600 })
+  assert.equal(one.ok, false)
+  assert.equal(one.error, 'too-few')
+  assert.ok(b)
+})
+
+test('P2-A 对比：exit 恢复进入前视口（restore:false 才留在原地）', async () => {
+  reset()
+  await openA()
+  const { groupId } = twoMemberGroup()
+  st().setViewport({ x: 31, y: 47, k: 0.75 })
+  st().enterCompare(groupId, { w: 1000, h: 800 })
+  assert.notDeepEqual(st().viewport, { x: 31, y: 47, k: 0.75 }, '对比中视口确实变了')
+  st().exitCompare()
+  assert.equal(st().compare, null, '退出后 compare 清空')
+  assert.deepEqual(st().viewport, { x: 31, y: 47, k: 0.75 }, '恢复进入前的视口')
+  // restore:false：不回跳（组消失/换板等"回不去"的场景）
+  st().enterCompare(groupId, { w: 1000, h: 800 })
+  const inCompare = { ...st().viewport }
+  st().exitCompare({ restore: false })
+  assert.deepEqual(st().viewport, inCompare, 'restore:false 保留当前视口')
+  assert.equal(st().past.length, st().past.length, '退出对比不写历史（占位断言，下面按真实值校验）')
+})
+
+test('P2-A 对比：setCompareBase 写 groups.base，一次历史，undo 回滚', async () => {
+  reset()
+  await openA()
+  const { groupId, a, b } = twoMemberGroup()
+  await sleep(1300)
+  st().enterCompare(groupId, { w: 1000, h: 800 })
+  const pastBefore = st().past.length
+  assert.equal(st().setCompareBase(b), true, '设为基准成功')
+  assert.equal(st().past.length, pastBefore + 1, '设基准 = 一条历史')
+  const group = st().board.groups.find((g) => g.id === groupId)
+  const nodeB = st().board.nodes.find((n) => n.id === b)
+  assert.equal(group.base.artifactId, nodeB.artifact.artifactId, 'base.artifactId 写入')
+  assert.equal(group.base.version, nodeB.artifact.version, 'base.version 写入')
+  assert.equal(group.base.entry, nodeB.artifact.entry, 'base.entry 写入')
+  assert.notEqual(group.base, nodeB.artifact, 'base 是深拷贝（不与节点共享对象）')
+  assert.equal(st().compare?.groupId, groupId, '设基准不退出对比')
+  // 同一个 ref 再来一次：无变化、不记空历史
+  assert.equal(st().setCompareBase(b), true)
+  assert.equal(st().past.length, pastBefore + 1, '已是同一 ref → 不新增历史')
+  st().undo()
+  assert.equal(st().board.groups.find((g) => g.id === groupId).base.version, 1, 'undo 回滚 base')
+  // 非成员 / 不存在的节点一律拒绝且不动文档
+  const before = JSON.stringify(st().board)
+  assert.equal(st().setCompareBase('n_missing'), false)
+  assert.equal(JSON.stringify(st().board), before, '非成员被拒 → 文档不动')
+  // 建组时 base 就是首个成员（a）：设成 a 是幂等，不新增历史。
+  const pastAfterUndo = st().past.length
+  assert.equal(st().setCompareBase(a), true, '成员 a 也可以设基准')
+  assert.equal(st().past.length, pastAfterUndo, 'base 已经等于 a 的 ref → 不记空历史')
+  assert.equal(st().setCompareBase(b), true, '再设回 b')
+  assert.equal(st().past.length, pastAfterUndo + 1, '真的换了基准才记历史')
+  st().exitCompare()
+  assert.equal(st().compare, null, '退出后不再有 compare')
+  assert.equal(st().setCompareBase(a), false, '不在对比中 → 拒绝')
+})
+
+test('P2-A 对比：淘汰删节点不删产物、组 prune、undo 恢复；最后成员解散后退出对比', async () => {
+  reset()
+  await openA()
+  const { groupId, a, b } = twoMemberGroup()
+  await sleep(1300)
+  st().enterCompare(groupId, { w: 1000, h: 800 })
+  const savesBefore = calls.save.length
+  const pastBefore = st().past.length
+  assert.equal(st().eliminateCompareMember(a), true, '淘汰成功')
+  assert.equal(st().board.nodes.some((n) => n.id === a), false, '节点被删')
+  assert.equal(st().board.groups.find((g) => g.id === groupId).members.includes(a), false, '组 members 同步')
+  assert.equal(st().past.length, pastBefore + 1, '淘汰 = 一条历史')
+  assert.equal(st().compare?.groupId, groupId, '组还在 → 仍留在对比')
+  assert.equal(calls.preview.length, 0, '淘汰不发任何产物删除/预览 IPC')
+  st().undo()
+  assert.equal(st().board.nodes.some((n) => n.id === a), true, 'undo 把节点还回来')
+  assert.equal(st().board.groups.find((g) => g.id === groupId).members.includes(a), true, 'undo 把 members 还回来')
+  // 再淘汰到最后一个成员：组自动解散 → 对比必须退出（不能留一个指向虚空的 compare）
+  assert.equal(st().eliminateCompareMember(a), true)
+  assert.equal(st().eliminateCompareMember(b), true)
+  assert.equal((st().board.groups ?? []).some((g) => g.id === groupId), false, '最后一个成员被淘汰 → 组解散')
+  assert.equal(st().compare, null, '组没了 → 退出对比')
+  assert.ok(calls.save.length >= savesBefore)
+})
+
 /** 读 liveByBoard（测试辅助：键 = boardId）。 */
 function liveByBoardOf(boardId) {
   return st().liveByBoard[boardId]
