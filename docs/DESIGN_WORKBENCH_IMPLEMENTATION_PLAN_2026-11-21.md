@@ -1793,6 +1793,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-23 19:10：已知既有测试债务：`e2e:workbench-board-export:native` 断言 schema=1，与当前 schema 2 不符（P1-C 未触碰）；未改测试，留 P1-E 一并修。
 - 2026-11-23 19:20：P1-D 派单（`p1-design` / task-huh24qmg）；复用 ArtifactDesignPanel + live target，不做多 frame live。
 - 2026-11-23 19:40：P1-D1 验收：74 canvas-design、28/28 原生设计 E2E、106 Board、artifact-design 全绿；main 合并被 `i18n.ts`/`useAppStore.ts` 的并行未提交改动阻塞，未强行动用户工作区。
+- 2026-11-23 20:10：P1-D 已在 clean integration（`38ebf21`）重跑 74/182/346 + 28/28；未动 main dirty；P1-E 全量原生 sweep 派单。
 
 ### 12.2.9 P1 单 hot live 执行看板（2026-11-23 起）
 
@@ -1806,7 +1807,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | P1-B | 纯 renderSession：displayScale、0.85/1.15 阈值、dpr 档、遮挡、epoch、状态转移、纯测试 | 已合并 | task-g78kafps | **已合并** | `04c1f0f` / `8f2e8e3` |
 | P1-C | 前端接线：点击/双击热切换、快照回退、badge、遮挡仲裁、焦点/Esc | 已合并 | task-dana2kkp | **已合并**（Design Mode 留给 P1-D） | `fb64097` / `e757ffd` / `d527aac` |
 | P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | `.go-code/worktrees/p1-design` / `p1-design` | task-huh24qmg | **已验收，main 合并被未提交改动阻塞** | `b0d2375` |
-| P1-E | 原生 E2E：锚定几何、热切换、遮挡、降级、Design 发布 | 待 C/D | 待派 | 未开始 | — |
+| P1-E | 原生 E2E 全量 sweep + 修 stale schema 断言 + 一键脚本 | `.go-code/worktrees/p1-e2e` / `p1-e2e` | task-ke6r4gpk | 进行中 | 待回传 |
 
 **P1-C1 验收（2026-11-23，`.go-code/worktrees/p1-hotswitch`）**
 
