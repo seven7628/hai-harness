@@ -353,11 +353,10 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Pro
       // P0-F1 a11y：正在取画面 / 生成 / 发布 = busy（§3.4.3 的 a11y 列）。
       // 原有的 busy（健康刷新在途）与 liveOpening 继续叠加，语义一致。
       aria-busy={busy || liveOpening || nodeStateBusy(nodeState) || undefined}
-      // §9：live-active 读成「当前」；pruned 读成「不可用但仍可聚焦读原因」。
-      {...(liveActive ? { 'aria-current': true as const } : {})}
-      // 选中态：`aria-selected` 跟真实的选中（不是装饰轴）—— 一张多选里被聚焦的卡片
-      // 装饰是 focused，但它仍然"选中着"，读屏不该听到"未选中"。
-      {...(selected ? { 'aria-selected': true as const } : {})}
+      // §9：live-active 或选中都读成「当前」；pruned 读成「不可用但仍可聚焦读原因」。
+      // 不用 aria-selected：根节点是 role=group，ARIA 不允许 group 带 aria-selected
+      // （axe aria-allowed-attr）；aria-current 是全局属性，且与「画布上的当前对象」语义一致。
+      {...(liveActive || selected ? { 'aria-current': true as const } : {})}
       {...(pruned || nodeState.health === 'read-only' ? { 'aria-disabled': true as const } : {})}
       title={`${entry || artifactId}\n${t('bd.node.open')}`}
       onPointerDown={onPointerDown}
