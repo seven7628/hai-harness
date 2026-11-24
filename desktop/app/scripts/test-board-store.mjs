@@ -1413,6 +1413,147 @@ test('canvasLive：⌘0（zoomToActualSize）把 s 调回 1，并把页面左上
   assert.equal(st().viewport.k, k, '视口只用一条写入（不经过防抖保存）')
 })
 
+// —— P0-F2 变体组（store 层：一条历史 + 一次保存 + 无幽灵分组）——
+
+/** 往当前板加一个 artifact，返回节点 id（viewport 给不同宽度才能建断点组）。 */
+function addArt(id, viewport) {
+  return st().addArtifactNode(
+    { artifactId: id, version: 1, entry: 'index.html', ...(viewport ? { viewport } : {}) },
+    { x: 0, y: 0 },
+  )
+}
+
+test('P0-F2：groupSelection 建组（选区保持、一条历史），undo 同时回滚组与 variant', async () => {
+  reset()
+  await openA()
+  const a = addArt('art_a1')
+  const b = addArt('art_a2')
+  assert.ok(a && b, '两个 artifact 都加上了')
+  st().select(a)
+  st().select(b, true)
+  const pastBefore = st().past.length
+  const r = st().groupSelection('style')
+  assert.equal(r.ok, true, `建组成功（${r.error ?? 'ok'}）`)
+  assert.ok(r.groupId, '返回 groupId')
+  assert.equal(st().past.length, pastBefore + 1, '一次建组 = 一条历史')
+  assert.deepEqual([...st().selection].sort(), [a, b].sort(), '成功后选区保持')
+  const group = st().board.groups.find((g) => g.id === r.groupId)
+  assert.ok(group && group.members.length === 2, 'members 两个')
+  assert.equal(st().board.nodes.find((n) => n.id === a).variant.groupId, r.groupId, '节点 variant 指向组')
+  assert.equal(st().dirty, true, '建组标脏（会正常保存）')
+
+  const pastArrange = st().past.length
+  assert.equal(st().arrangeGroup(r.groupId), true, '整理成功')
+  assert.equal(st().past.length, pastArrange + 1, '整理 = 一条历史')
+  st().undo()
+  assert.equal((st().board.groups ?? []).length, 1, '撤销整理不动组')
+  st().undo()
+  assert.equal((st().board.groups ?? []).length, 0, '撤销建组 → groups 消失')
+  assert.equal(st().board.nodes.find((n) => n.id === a).variant, undefined, '撤销建组 → variant 同时回滚')
+})
+
+test('P0-F2：applyOps 拒绝带 variant 的 add_node（整批不动、返回 invalid）', async () => {
+  reset()
+  await openA()
+  const before = st().board
+  const pastBefore = st().past.length
+  const res = st().applyOps([{
+    op: 'add_node',
+    node: {
+      id: 'ghost', kind: 'artifact', frame: { x: 0, y: 0, w: 240, h: 160 },
+      artifact: { artifactId: 'art_z', version: 1, entry: 'index.html' },
+      variant: { groupId: 'vg_missing', style: 'warm' },
+    },
+  }])
+  assert.equal(res.applied, 0, '一条都没生效')
+  assert.equal(res.skipped.length, 1, '拒绝原因回给调用方')
+  assert.equal(res.skipped[0].reason, 'invalid')
+  assert.equal(st().board, before, '文档引用不变（不产生幽灵分组）')
+  assert.equal(st().past.length, pastBefore, '不记历史')
+  // 不带 variant 的 add_node 照常放行
+  const ok = st().applyOps([{
+    op: 'add_node',
+    node: {
+      id: 'plain', kind: 'artifact', frame: { x: 0, y: 0, w: 240, h: 160 },
+      artifact: { artifactId: 'art_z', version: 1, entry: 'index.html' },
+    },
+  }])
+  assert.equal(ok.applied, 1, '普通 add_node 不受影响')
+})
+
+test('P0-F2：removeNodes 同步 members；最后一个成员被删 → 自动解散（不留空组）', async () => {
+  reset()
+  await openA()
+  const a = addArt('art_r1')
+  const b = addArt('art_r2')
+  st().select(a)
+  st().select(b, true)
+  const r = st().groupSelection('style')
+  assert.equal(r.ok, true)
+  st().removeNodes([a])
+  let group = st().board.groups.find((g) => g.id === r.groupId)
+  assert.deepEqual(group.members, [b], '删一个成员 → members 同步')
+  assert.equal(st().board.nodes.find((n) => n.id === b).variant.groupId, r.groupId, '存活成员 variant 保留')
+  st().removeNodes([b])
+  assert.equal((st().board.groups ?? []).length, 0, '最后一个成员删掉 → 组自动解散')
+  st().undo()
+  assert.equal((st().board.groups ?? []).length, 1, '撤销删除 → 组与成员一起回来')
+  assert.equal(st().board.nodes.find((n) => n.id === b).variant.groupId, r.groupId, '撤销删除 → variant 一起回来')
+})
+
+test('P0-F2：duplicateNode 组内副本同步 members；断点组副本留在组外（无幽灵 variant）', async () => {
+  reset()
+  await openA()
+  const a = addArt('art_d1')
+  const b = addArt('art_d2')
+  st().select(a)
+  st().select(b, true)
+  const r = st().groupSelection('style')
+  const copyId = st().duplicateNode(a)
+  assert.ok(copyId && copyId !== a, '复制返回新节点 id')
+  const group = st().board.groups.find((g) => g.id === r.groupId)
+  assert.ok(group.members.includes(copyId), '副本进了同一个组（members 同步）')
+  assert.equal(st().board.nodes.find((n) => n.id === copyId).variant.groupId, r.groupId, '副本带组坐标')
+  assert.deepEqual(st().selection, [copyId], '复制后选中副本')
+
+  // 断点组：副本宽度与源相同 → 留在组外，且不写 variant
+  reset()
+  await openA()
+  const p = addArt('art_p', { w: 390, h: 844, dpr: 1, fit: 'responsive', capture: 'full' })
+  const t = addArt('art_t', { w: 768, h: 1024, dpr: 1, fit: 'responsive', capture: 'full' })
+  st().select(p)
+  st().select(t, true)
+  const rb = st().groupSelection('breakpoint')
+  assert.equal(rb.ok, true, `断点组建组成功（${rb.error ?? 'ok'}）`)
+  const bpCopy = st().duplicateNode(p)
+  const bpGroup = st().board.groups.find((g) => g.id === rb.groupId)
+  assert.equal(bpGroup.members.length, 2, '断点组复制后成员数不变')
+  assert.equal(st().board.nodes.find((n) => n.id === bpCopy).variant, undefined, '留在组外的副本没有幽灵 variant')
+})
+
+test('P0-F2：addSelectionToGroup 需要"一个组成员 + 其余未分组"', async () => {
+  reset()
+  await openA()
+  const a = addArt('art_g1')
+  const b = addArt('art_g2')
+  const c = addArt('art_g3')
+  st().select(a)
+  st().select(b, true)
+  const r = st().groupSelection('style')
+  st().select(a)
+  st().select(c, true)
+  const added = st().addSelectionToGroup(r.groupId)
+  assert.equal(added.ok, true, `加入成功（${added.error ?? 'ok'}）`)
+  assert.equal(st().board.groups.find((g) => g.id === r.groupId).members.length, 3, 'members 变三个')
+  assert.equal(st().board.nodes.find((n) => n.id === c).variant.groupId, r.groupId, '新成员带组坐标')
+  // 两个都是本组成员 → 没有"加进哪"的语义，拒绝
+  st().select(a)
+  st().select(b, true)
+  const bad = st().addSelectionToGroup(r.groupId)
+  assert.equal(bad.ok, false)
+  assert.equal(bad.error, 'selection-invalid')
+})
+
 /** 读 liveByBoard（测试辅助：键 = boardId）。 */
 function liveByBoardOf(boardId) {
   return st().liveByBoard[boardId]

@@ -49,7 +49,6 @@ import { isSelectionTap } from '../../lib/renderSession'
 import { canvasLiveBlocksEscape } from '../../lib/canvasLive'
 import {
   arrowEndpoints,
-  newElementId,
   rectEdgePoint,
   screenToWorld,
   zoomViewportAt,
@@ -161,7 +160,6 @@ const LONG_PRESS_MS = 500
 /** 长按期间允许的抖动：超过就当成拖动/框选，不再弹菜单。 */
 const LONG_PRESS_SLOP = 8
 /** 复制节点的偏移（世界坐标）：完全重叠的副本用户看不见也点不中。 */
-const COPY_OFFSET = 24
 
 /**
  * 指针捕获的防御（P2-13 T7）。
@@ -849,13 +847,14 @@ export default function BoardCanvas() {
       st.removeNodes([node.id])
       return
     }
-    // 复制：同一份内容偏移 24px（世界坐标），新 id —— 完全重叠的副本看不见也点不中。
-    // 走 applyOps（唯一写入口）：一条 op = 一条历史 + 一次落盘。
-    const copy: BoardNode = isArtifactNode(node)
-      ? { ...node, id: newElementId('n'), frame: { ...node.frame, x: node.frame.x + COPY_OFFSET, y: node.frame.y + COPY_OFFSET } }
-      : { ...node, id: newElementId('el'), x: node.x + COPY_OFFSET, y: node.y + COPY_OFFSET }
-    const res = st.applyOps([{ op: 'add_node', node: copy }])
-    if (res.applied) st.select(copy.id)
+    // 复制：P0-F2 起**统一**走 store.duplicateNode。
+    //
+    // 旧实现直接 `applyOps(add_node)` 拿源节点浅拷贝一份：artifact 的 `variant` 会被
+    // 原样带过去，而 members 里没有它 —— 那就是幽灵变体，保存时整块板被 Go 判
+    // BOARD_INVALID。duplicateNode 走 lib/variantGroup.duplicateArtifactNode：组内副本
+    // 同步 members（style 组）或在冲突时明确留在组外（breakpoint 组）。
+    // 元素节点也走它（内部仍是偏移 24px 的副本），一条历史 + 一次落盘。
+    st.duplicateNode(node.id)
   }
 
   // 菜单的键盘模式（K5）：↑↓ 循环 / Home / End / Esc 关闭并把焦点还给画布。
