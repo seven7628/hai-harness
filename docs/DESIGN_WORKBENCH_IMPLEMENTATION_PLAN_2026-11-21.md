@@ -1785,6 +1785,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-23 07:24：P0-E 设备 UI 原生 E2E 派单（`p0-ui-e2e` / task-2m63q6rp）；覆盖预设添加、切换、Alt 拖拽、Fit/Fill、长副标题与持久化。
 - 2026-11-23 07:35：P0-E 112/112 通过并合并（`4a427b7`）；P0 核心链路闭环，下一步 P1 hot live。
 - 2026-11-23 18:02：P1-A（原生单视图层）与 P1-B（纯 renderSession）分别派单到 `p1-native` / `p1-state`，独立 worktree。
+- 2026-11-23 18:16：P1-B 307 项通过并合并（`04c1f0f`）；P1-A 仍在跑。
 
 ### 12.2.9 P1 单 hot live 执行看板（2026-11-23 起）
 
@@ -1795,10 +1796,18 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | ID | 范围 | worktree / branch | 子智能体 | 状态 | 交付 |
 |---|---|---|---|---|---|
 | P1-A | Electron 单原生视图：open/rect/hide/close、预览 URL 白名单、DIP 几何/clamp、状态事件、几何单测 | `.go-code/worktrees/p1-native` / `p1-native` | task-yr2232n7 | 进行中 | 待回传 |
-| P1-B | 纯 renderSession：displayScale、0.85/1.15 阈值、dpr 档、遮挡、epoch、状态转移、纯测试 | `.go-code/worktrees/p1-state` / `p1-state` | task-g78kafps | 进行中 | 待回传 |
+| P1-B | 纯 renderSession：displayScale、0.85/1.15 阈值、dpr 档、遮挡、epoch、状态转移、纯测试 | 已合并 | task-g78kafps | **已合并** | `04c1f0f` / `8f2e8e3` |
 | P1-C | 前端接线：点击/双击热切换、快照回退、badge、遮挡仲裁、焦点/Esc | 待 A/B 合并后建 | 待派 | 未开始 | — |
 | P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | 待 C | 待派 | 未开始 | — |
 | P1-E | 原生 E2E：锚定几何、热切换、遮挡、降级、Design 发布 | 待 C/D | 待派 | 未开始 | — |
+
+**P1-B 验收（2026-11-23 18:16，已合并）**
+
+- 新增 `src/lib/renderSession.ts` + `scripts/test-render-session.mjs`（307 项），未改 `liveView.ts`。
+- 边界：`s` 0.8499 → snapshot / 0.8500–1.1500 → mounting / 1.1501 → snapshot；面积按宽高各自 ≥120；dpr `<0.35→1`、`0.35–1.2→2`、`≥1.2→3`；遮挡相交 hide、不缩不挪。
+- 9 态转移与 epoch 规则已测试；`MOUNT_FAILED → degraded`（I11 可见失败），`liveAlive` 区分 hide 与 release。
+- `test:render-session` 307、`test:board` 346 通过；tsc 两套、vite 通过。
+- P1-C 注意：本层 `ready` ≠ liveView `ready`；徽标以本层 `mode/reason` 为准，别与 liveView badge 混用。
 
 **约束**
 
