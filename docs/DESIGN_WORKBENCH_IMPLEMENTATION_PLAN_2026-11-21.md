@@ -1795,6 +1795,8 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-23 19:40：P1-D1 验收：74 canvas-design、28/28 原生设计 E2E、106 Board、artifact-design 全绿；main 合并被 `i18n.ts`/`useAppStore.ts` 的并行未提交改动阻塞，未强行动用户工作区。
 - 2026-11-23 20:10：P1-D 已在 clean integration（`38ebf21`）重跑 74/182/346 + 28/28；未动 main dirty；P1-E 全量原生 sweep 派单。
 - 2026-11-23 20:40：P1-E 合入 integration（`de321f5`）；10/10 套件、592 断言全绿；P1 代码已齐。
+- 2026-11-24 00:52：main 合并 P1（`39fdae8`）；用户 refresh/right-panel 改动备份→stash→合并→pop 恢复，diff 内容一致。
+- 2026-11-24 00:55：P1 全量 sweep 首跑 8/10（live-switch 的 overlay 恢复、canvas-design 的 live 挂载超时），单跑与第二次 sweep 均 10/10；记录为聚焦/启动时序 flake，产品单跑通过。
 - 2026-11-24 00:52：main 合并 P1（`39fdae8`）；用户 refresh/right-panel 改动已先备份、stash、合并后自动 pop 恢复（diff 内容一致，仅行号偏移）；主树 P1 完整。
 
 ### 12.2.9 P1 单 hot live 执行看板（2026-11-23 起）
