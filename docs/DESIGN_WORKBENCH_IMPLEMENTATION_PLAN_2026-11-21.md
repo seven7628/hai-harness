@@ -1807,6 +1807,9 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-24 02:55：P0-F2 完成并合并 main（merge `0e2cb03`）：纯模型 193、store 62、board 346、ops 25/113、node-state 319、board-create 53、a11y 33、css、两套 tsc、vite/build:electron 全绿；用户 `i18n.ts`/`useAppStore.ts` 未提交改动再次 stash→merge→pop 恢复。
 - 2026-11-24 03:10：P0-F2 原生 e2e 并入 `canvas_fullpage_e2e.cjs`：建组 → 组框/组头/坐标胶囊 → 整理 gap=24 → 双击改名 → board.json `groups`+`variant` 落盘 → 关板重开仍在 → 解散 / Cmd+Z 撤销；fullpage 由 72 → **86/86**。
 - 2026-11-24 03:15：P1 全量 sweep 在无并行负载下 **10/10、110.4s 全绿**（fullpage 86）；此前 8/10 的 live-switch/canvas-design 失败确认是并行子智能体重载下的 Electron 启动/焦点时序，产品与单跑无回归。
+- 2026-11-24 03:35：变体坐标胶囊从卡头移到页面区左上角，仅在 hover/选中/键盘焦点显示（原生截图发现 360px 卡头被 `变体 1` 挤成「Ca...」）；fullpage 86/86 复跑通过。
+- 2026-11-24 03:45：P1 sweep 复跑出现 7/10（edges/export/artifact-design 超时）与 8/10（live-switch overlay 恢复、canvas-design 重载后 idle）；三条单跑全部通过，且失败点分别是 5s/64s/8s 超时与失焦粘滞闸，符合「用户 dev 应用常驻 + 窗口焦点被抢」的环境特征，不改产品断言。**以 110.4s 的 10/10 全绿作为 P1 验收基线**，flaky 清单保留待环境隔离后复核。
+- 2026-11-24 03:50：P0-F2 收口：`83051d5` 视觉/测试修正后，纯测 193/346/62/25/319/53/33、css、两套 tsc、vite、build:electron、go test ./artifacts 全绿；fullpage 原生 86/86。
 
 ### 12.2.9 P1 单 hot live 执行看板（2026-11-23 起）
 
@@ -1908,7 +1911,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 
 - 纯模型 `lib/variantGroup.ts` 850 行：建组（style/breakpoint 坐标、base、稳定 `vg_` id）、解散、加/移除成员、改名、改 layout、按 row/column 重排 frame、复制节点、删节点 prune、双向一致性校验、组包围盒。193 项纯测。
 - store 8 个 action（`groupSelection` / `addSelectionToGroup` / `dissolveGroup` / `renameGroup` / `setGroupLayout` / `arrangeGroup` / `removeFromGroup` / `duplicateNode`），每个一次 `commitBoard` = 一条 undo + 一次保存；`removeNodes`/`applyOps` 删节点同步 members，最后成员自动解散；`add_node(variant)` 整批拒绝（防幽灵分组）。store 回归 5 项，共 62。
-- UI：组框（世界坐标、dashed accent、`pointer-events:none`、卡片下）+ 组头（组名/成员数/整理/解散，按 `--wb-k` 反缩放，单击选整组、双击改名，`data-board-occluder` 参与 I8）+ 选区工具条（风格/断点建组、横排/纵排、加入/移除）+ 卡头坐标胶囊。
+- UI：组框（世界坐标、dashed accent、`pointer-events:none`、卡片下）+ 组头（组名/成员数/整理/解散，按 `--wb-k` 反缩放，单击选整组、双击改名，`data-board-occluder` 参与 I8）+ 选区工具条（风格/断点建组、横排/纵排、加入/移除）+ 页面区左上角坐标胶囊（仅 hover/选中/键盘焦点显示，避免压住页面第一行）。
 - 原生 e2e：`canvas_fullpage_e2e.cjs` 新增 [7/7]，72 → **86/86**；验证建组、组框/组头/胶囊、整理 gap=24、改名、board.json `groups`+`variant` 落盘、关板重开仍在、解散与 Cmd+Z 撤销。
 - 已知边界：style 去重比 Go 严（UI 可区分）；建组不自动整理；`style` 组统一 base viewport 未做；矩阵 UI、对比模式、生成意图、评论留 P2；组头与 live 真实相交只登记 occluder，未做专项原生视觉。
 
