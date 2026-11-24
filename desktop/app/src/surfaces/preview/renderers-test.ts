@@ -92,3 +92,29 @@ test('每个 load() 都解出组件（default 导出接错时这里当场红，�
     assert.equal(typeof C, 'function', `${r.id}.load() 没给出组件`)
   }
 })
+// —— 「高亮失败/还没好不许变成一块空白代码面」（2026-11 用户报障：点预览右侧看不到内容）——
+//
+// 症状的成因有两处，都是「空串被当成有效内容」：
+//   ① components/highlight.ts 把**失败**的 shiki 初始化缓存进了模块级 promise → 本场会话之后
+//      每次 highlighter 都 reject，调用方只挂 then → 一个字都不渲染（且没有提示）；
+//   ② text 渲染器用 `html == null` 判断「上游给没给高亮」，而上游在「还没算好/算失败」时给的
+//      是**空串** → 既不用上游的（空），也不自己算（enabled=false）→ 空白。
+//
+// 这里钉住降级产物本身（纯函数，不用起浏览器）：有字可读、HTML 被转义、按行分。
+test('高亮失败降级：plainCodeHtml 仍给出可读的原文（逐行 + 转义 + 非空）', async () => {
+  const { plainCodeHtml } = await import('../../components/highlight')
+  const html = plainCodeHtml('package auth\n\nif a < b && c > d {}\n')
+  assert.ok(html.length > 0, '降级产物不能是空串（空串 = 面板空白）')
+  assert.ok(html.includes('package auth'), '原文必须出现（高亮失败不等于内容丢失）')
+  assert.ok(html.includes('&lt;') && html.includes('&amp;'), '尖括号与 & 必须转义（否则 innerHTML 会吞掉/误解析）')
+  assert.ok(!html.includes('a < b'), '原始 < 不得原样出现')
+  assert.equal((html.match(/class="line"/g) ?? []).length, 4, '按行分包（空行也在内，行数不变形）')
+  assert.ok(plainCodeHtml('').length > 0, '空文件也给一个盒子，而不是 undefined/空串')
+})
+
+test('空串 html 视为「上游没给」→ 渲染器自己算（旧判据 html == null 会让面板空白）', async () => {
+  const { hasProvidedHtml } = await import('./renderers/text')
+  assert.equal(hasProvidedHtml(undefined), false, '没给 → 自算')
+  assert.equal(hasProvidedHtml(''), false, '空串（还没算好 / 算失败）→ 必须自算，这是本次缺陷的判据')
+  assert.equal(hasProvidedHtml('<pre>x</pre>'), true, '有内容 → 用上游那份（文件面板要拿它当定位锚）')
+})

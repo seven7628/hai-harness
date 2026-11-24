@@ -2720,6 +2720,7 @@ const zh: Record<string, string> = {
   // 编辑标签有未保存修改时**不重载**（重载 = 丢缓冲区），改成一句话让用户先处理。
   'rp.file.refreshFailed': '刷新失败：{err}',
   'rp.file.refreshDirty': '有未保存的修改：先保存或放弃后再刷新',
+  'rp.file.refreshHint': '刷新：重新从磁盘读取这个文件',
   // —— 预览渲染器注册表（R08a：file{mode:'preview'} 与 .file-source 的渲染器分支共用）——
   // 落点是 data-renderer="unavailable" 的占位：**必须写明原因**，绝不白屏（00 §4.3）。
   'rp.preview.unavailable': '预览不可用',
@@ -5761,6 +5762,7 @@ const en: Record<string, string> = {
   'rp.file.reading': 'Reading file…',
   'rp.file.refreshFailed': 'Refresh failed: {err}',
   'rp.file.refreshDirty': 'Unsaved changes — save or discard them before refreshing',
+  'rp.file.refreshHint': 'Refresh: re-read this file from disk',
   // Preview renderer registry (R08a). Unavailable is a *stated* placeholder, never a blank panel.
   'rp.preview.unavailable': 'Preview unavailable',
   'rp.preview.noRenderer': 'No renderer for {ext} yet (this format has no in-app preview)',

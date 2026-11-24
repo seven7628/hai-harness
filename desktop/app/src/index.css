@@ -11543,6 +11543,16 @@ button.file-operation:hover { background: color-mix(in srgb, var(--surface) 65%,
 .file-detail-tabs button { border: 0; border-radius: 4px; padding: 3px 7px; background: transparent; color: var(--text-3); font-size: 10px; cursor: pointer; }
 .file-detail-tabs button:hover { color: var(--text-2); }
 .file-detail-tabs button.on { background: var(--surface-2); color: var(--text); }
+/* 头部 ↻（重读磁盘）：与相邻的「最终文件/编辑」同尺寸，但字形更大一号（↻ 是小字符，
+   10px 下几乎看不见）。刷新中禁用 + 变淡：内容没变时用户会连点，堆请求没有意义。 */
+.file-detail-tabs button.file-refresh { font-size: 13px; line-height: 1; padding: 1px 6px 2px; }
+.file-detail-tabs button.file-refresh[data-busy='1'],
+.file-detail-tabs button.file-refresh:disabled { opacity: 0.45; cursor: progress; }
+.file-detail-tabs button.file-refresh[data-busy='1'] { animation: file-refresh-spin 0.9s linear infinite; }
+@keyframes file-refresh-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .file-detail-tabs button.file-refresh[data-busy='1'] { animation: none; }
+}
 /* Markdown「最终文件」模式切换（预览 / 纯文本）：与相邻的「最终文件」标签同尺寸，
    但用左边的细分隔线把它和标签组区分开（前者切换内容形态，后者是固定标签）。 */
 .md-view-switch { display: flex; gap: 2px; margin-right: 4px; padding-right: 6px; border-right: 1px solid var(--border); }
