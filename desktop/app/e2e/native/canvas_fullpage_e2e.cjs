@@ -139,11 +139,53 @@ async function realClick(win, x, y) {
   return { x: px, y: py }
 }
 
+async function realDoubleClick(win, x, y) {
+  const px = Math.round(x)
+  const py = Math.round(y)
+  const wc = win.webContents
+  wc.sendInputEvent({ type: 'mouseMove', x: px, y: py })
+  await sleep(60)
+  wc.sendInputEvent({ type: 'mouseDown', x: px, y: py, button: 'left', clickCount: 1 })
+  wc.sendInputEvent({ type: 'mouseUp', x: px, y: py, button: 'left', clickCount: 1 })
+  await sleep(40)
+  wc.sendInputEvent({ type: 'mouseDown', x: px, y: py, button: 'left', clickCount: 2 })
+  wc.sendInputEvent({ type: 'mouseUp', x: px, y: py, button: 'left', clickCount: 2 })
+  await sleep(100)
+}
+
 async function realKey(win, keyCode) {
   const wc = win.webContents
   wc.sendInputEvent({ type: 'keyDown', keyCode })
   wc.sendInputEvent({ type: 'keyUp', keyCode })
   await sleep(80)
+}
+
+/** 真组合键（Cmd/Ctrl 由平台决定；Electron 的 modifiers 用 meta）。 */
+async function realCombo(win, keyCode, modifiers = []) {
+  const wc = win.webContents
+  wc.sendInputEvent({ type: 'keyDown', keyCode, modifiers })
+  wc.sendInputEvent({ type: 'keyUp', keyCode, modifiers })
+  await sleep(100)
+}
+
+/** ⇧ 点：选中第二个节点而不替换选区。 */
+async function realShiftClick(win, x, y) {
+  const px = Math.round(x)
+  const py = Math.round(y)
+  const wc = win.webContents
+  wc.sendInputEvent({ type: 'mouseMove', x: px, y: py, modifiers: ['shift'] })
+  await sleep(60)
+  wc.sendInputEvent({ type: 'mouseDown', x: px, y: py, button: 'left', clickCount: 1, modifiers: ['shift'] })
+  wc.sendInputEvent({ type: 'mouseUp', x: px, y: py, button: 'left', clickCount: 1, modifiers: ['shift'] })
+  await sleep(80)
+  return { x: px, y: py }
+}
+
+async function typeText(win, text) {
+  for (const ch of text) {
+    win.webContents.sendInputEvent({ type: 'char', keyCode: ch })
+    await sleep(12)
+  }
 }
 
 async function hostBox(win, selector) {
@@ -256,6 +298,56 @@ function boardGeo(win) {
       kMatrix,
       canvas: canvas ? box(canvas) : null,
       nodes,
+    }
+  `)
+}
+
+/** P0-F2：变体组 DOM 契约（组框 / 组头 / 节点坐标胶囊 / 工具条入口）。 */
+function groupGeo(win) {
+  return hostDom(win)(`
+    const box = (el) => {
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), right: Math.round(r.right), bottom: Math.round(r.bottom) }
+    }
+    const heads = [...document.querySelectorAll('.board-group-head[data-board-group-id]')].map((el) => ({
+      id: el.getAttribute('data-board-group-id') || '',
+      axis: el.getAttribute('data-board-group-axis') || '',
+      mode: el.getAttribute('data-board-group-mode') || '',
+      title: (el.querySelector('.board-group-title')?.textContent || '').trim(),
+      members: Number(el.querySelector('.board-group-count')?.getAttribute('data-board-group-count') || 0) || 0,
+      box: box(el),
+    }))
+    const outlines = [...document.querySelectorAll('[data-board-group-outline]')].map((el) => ({
+      id: el.getAttribute('data-board-group-outline') || '',
+      box: box(el),
+    }))
+    const chips = [...document.querySelectorAll('[data-board-node-id]')].map((el) => {
+      const chip = el.querySelector('[data-board-node-variant]')
+      return {
+      id: el.getAttribute('data-board-node-id') || '',
+      variant: chip?.getAttribute('data-board-node-variant') || '',
+      group: chip?.getAttribute('data-board-node-group') || '',
+      selected: el.classList.contains('is-selected'),
+      worldFrame: {
+        x: parseFloat(el.style.left) || 0,
+        y: parseFloat(el.style.top) || 0,
+        w: parseFloat(el.style.width) || 0,
+        h: parseFloat(el.style.height) || 0,
+      },
+      }
+    })
+    const createStyle = document.querySelector('[data-board-group-create="1"]')
+    const createBreakpoint = document.querySelector('[data-board-group-create="breakpoint"]')
+    const toolbarArrange = document.querySelector('.board-selbar [data-board-group-arrange="1"]')
+    return {
+      heads,
+      outlines,
+      chips,
+      createStyle: !!createStyle,
+      createBreakpoint: !!createBreakpoint,
+      toolbarArrange: toolbarArrange ? box(toolbarArrange) : null,
+      selected: chips.filter((c) => c.selected).map((c) => c.id),
     }
   `)
 }
@@ -777,6 +869,131 @@ async function main(win) {
     check(`${e.name}：重开后仍是 contain`, !!(n && n.img && n.img.objectFit === 'contain'), n && n.img ? n.img.objectFit : '')
   }
   await shot(win, 'canvas-reopened')
+
+  console.log('\n[7/7] P0-F2 变体组：建组 → 整理 → 改名 → 落盘 → 重开 → 解散 / 撤销')
+  // 选择两个节点的**版本胶囊**（不是页面区）：点击卡头按钮只选中节点，不会进入 live。
+  const vp1 = await hostBox(win, '[data-board-node-id="n-desktop"] .board-node-ver')
+  if (!vp1) throw new Error('找不到 desktop 节点的版本胶囊')
+  await realClick(win, vp1.x, vp1.y)
+  await waitFor(async () => (await groupGeo(win)).selected.length === 1, {
+    label: '选中 desktop 节点', timeout: 8000,
+  })
+  const vp2 = await hostBox(win, '[data-board-node-id="n-phone"] .board-node-ver')
+  if (!vp2) throw new Error('找不到 phone 节点的版本胶囊')
+  await realShiftClick(win, vp2.x, vp2.y)
+  const picked = await waitFor(async () => {
+    const g = await groupGeo(win)
+    return g.selected.length === 2 ? g : null
+  }, { label: '⇧ 点选中两个产物节点', timeout: 8000 })
+  check('两个产物节点都被选中，工具条出现「建组」',
+    picked.createStyle && picked.createBreakpoint, JSON.stringify(picked))
+  check('未分组时没有组框 / 组头 / 坐标胶囊',
+    picked.heads.length === 0 && picked.outlines.length === 0
+      && picked.chips.every((c) => !c.variant), JSON.stringify(picked))
+
+  await clickEl(win, '[data-board-group-create="1"]', '建组（风格组）')
+  const grouped = await waitFor(async () => {
+    const g = await groupGeo(win)
+    return g.heads.length === 1 && g.outlines.length === 1
+      && g.chips.filter((c) => c.variant).length === 2 ? g : null
+  }, { label: '组框 + 组头 + 两个坐标胶囊', timeout: 10000 })
+  const g0 = grouped.heads[0]
+  const o0 = grouped.outlines[0]
+  info('建组后的组头', g0)
+  check('组头显示 2 个成员（与 members 一致）', g0.members === 2, String(g0.members))
+  check('组头 axis=style，默认 title 为空（渲染层回落「风格组」）',
+    g0.axis === 'style' && g0.title === '风格组', JSON.stringify({ axis: g0.axis, title: g0.title }))
+  check('两个节点的坐标胶囊都在，且指向同一个组',
+    grouped.chips.filter((c) => c.variant && c.group === g0.id).length === 2,
+    JSON.stringify(grouped.chips))
+  check('组框覆盖两个节点（不是只框住第一个）',
+    o0.box && o0.box.w > 0 && o0.box.h > 0
+      && o0.box.w >= Math.max(...grouped.chips.map((c) => c.worldFrame.w)) - 1,
+    JSON.stringify(o0))
+  await shot(win, 'canvas-group-created')
+
+  // 整理：row、gap=24，保持每个成员自己的 frame 宽高（绝不动 viewport / 不重截）。
+  const beforeArrange = new Map(grouped.chips.map((c) => [c.id, { ...c.worldFrame }]))
+  await clickEl(win, '.board-group-head [data-board-group-arrange="1"]', '组头「整理」')
+  const arranged = await waitFor(async () => {
+    const g = await groupGeo(win)
+    const ws = g.chips.filter((c) => c.variant).map((c) => c.worldFrame)
+    if (ws.length !== 2) return null
+    const byX = [...ws].sort((a, b) => a.x - b.x)
+    return Math.abs((byX[1].x - (byX[0].x + byX[0].w)) - 24) < 1.5 ? g : null
+  }, { label: '整理后水平间距 = 24', timeout: 10000 })
+  const byX = [...arranged.chips].filter((c) => c.variant).sort((a, b) => a.worldFrame.x - b.worldFrame.x)
+  info('整理后的世界坐标', byX.map((c) => ({ id: c.id, ...c.worldFrame })))
+  check('整理后同一 y、水平间距 24、宽高不变',
+    Math.abs(byX[0].worldFrame.y - byX[1].worldFrame.y) < 0.5
+      && Math.abs(byX[0].worldFrame.w - beforeArrange.get(byX[0].id).w) < 0.5
+      && Math.abs(byX[1].worldFrame.h - beforeArrange.get(byX[1].id).h) < 0.5,
+    JSON.stringify(byX.map((c) => c.worldFrame)))
+  await shot(win, 'canvas-group-arranged')
+
+  // 改名：双击组名 → 输入 → Enter。标题只存一份在 group 上，节点不重复存。
+  const headTitle = await hostBox(win, '.board-group-head .board-group-title')
+  if (!headTitle) throw new Error('找不到组名')
+  await realDoubleClick(win, headTitle.x, headTitle.y)
+  await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-board-group-name-input]')`), {
+    label: '双击组名后出现输入框', timeout: 5000,
+  })
+  await typeText(win, 'Hero variants')
+  await realKey(win, 'Return')
+  const renamed = await waitFor(async () => {
+    const g = await groupGeo(win)
+    return g.heads[0]?.title === 'Hero variants' ? g : null
+  }, { label: '组名提交后显示 Hero variants', timeout: 8000 })
+  check('组名改名成功且没有解散/丢成员', renamed.heads[0].members === 2, JSON.stringify(renamed.heads[0]))
+
+  // 落盘：等自动保存出版本库新版本，再按 board_get 的读序读回 groups / variant。
+  const groupSaved = await waitFor(async () => {
+    const doc = await waitSoft(async () => runSeed(seedBin, ['read', ws, seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
+    return doc && Array.isArray(doc.groups) && doc.groups.length === 1
+      && doc.groups[0].title === 'Hero variants' && doc.groups[0].members.length === 2 ? doc : null
+  }, { label: '变体组落盘并可读回', timeout: 45000, interval: 500 })
+  info('读回的 groups', groupSaved.groups)
+  check('board.json schema 仍是 2', groupSaved.schema === 2, String(groupSaved.schema))
+  check('读回的组 axis=style、两个 members',
+    groupSaved.groups[0].axis === 'style' && groupSaved.groups[0].members.length === 2,
+    JSON.stringify(groupSaved.groups[0]))
+  check('两个节点的 variant.groupId 与组一致、style 非空',
+    groupSaved.nodes.filter((n) => n.variant && n.variant.groupId === groupSaved.groups[0].id && n.variant.style).length === 2,
+    JSON.stringify(groupSaved.nodes.map((n) => ({ id: n.id, variant: n.variant }))))
+  await shot(win, 'canvas-group-saved')
+
+  // 关板重开：组头/组框/胶囊必须从 bridge 读回的文档重建（内存态无法冒充）。
+  await closeBoard(win)
+  await gotoArtifacts(win)
+  await openBoardCard(win, seeded.board.id)
+  await waitBothSnapshots(win, '重开后两个节点的快照图')
+  const regroups = await waitFor(async () => {
+    const g = await groupGeo(win)
+    return g.heads.length === 1 && g.heads[0].title === 'Hero variants' && g.chips.filter((c) => c.variant).length === 2 ? g : null
+  }, { label: '重开后变体组仍在', timeout: 15000 })
+  check('重开后组头 / 组框 / 两个坐标胶囊都在（组随板持久化）',
+    regroups.heads.length === 1 && regroups.outlines.length === 1
+      && regroups.chips.filter((c) => c.variant).length === 2,
+    JSON.stringify({ heads: regroups.heads, outlines: regroups.outlines.length, chips: regroups.chips.map((c) => c.variant) }))
+  await shot(win, 'canvas-group-reopened')
+
+  // 解散 → 组框/组头/胶囊同时消失；Cmd+Z 一起回来。
+  await clickEl(win, '.board-group-head [data-board-group-dissolve="1"]', '组头「解散」')
+  const dissolved = await waitFor(async () => {
+    const g = await groupGeo(win)
+    return g.heads.length === 0 && g.outlines.length === 0 && g.chips.every((c) => !c.variant) ? g : null
+  }, { label: '解散后组与坐标胶囊都消失', timeout: 8000 })
+  check('解散只删组，不删节点', dissolved.chips.length === 2, JSON.stringify(dissolved.chips.map((c) => c.id)))
+  await hostDom(win)(`document.querySelector('[data-board-canvas]')?.focus(); return true`)
+  await realCombo(win, 'z', ['meta'])
+  const undone = await waitFor(async () => {
+    const g = await groupGeo(win)
+    return g.heads.length === 1 && g.chips.filter((c) => c.variant).length === 2 ? g : null
+  }, { label: 'Cmd+Z 撤销解散，组与胶囊一起回来', timeout: 8000 })
+  check('撤销解散后组名仍是 Hero variants、成员仍是 2',
+    undone.heads[0].title === 'Hero variants' && undone.heads[0].members === 2,
+    JSON.stringify(undone.heads[0]))
+  await shot(win, 'canvas-group-undone')
 
   console.log('\n—— 关键数字 ——')
   info('fixture（期望 = 实测）', {

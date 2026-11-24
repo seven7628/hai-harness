@@ -528,15 +528,30 @@ func readBack(wsArg, boardID, entry string) {
 		Entry      string        `json:"entry"`
 		Viewport   *viewportWire `json:"viewport"`
 	}
+	type variantWire struct {
+		GroupID    string `json:"groupId"`
+		Style      string `json:"style"`
+		Breakpoint int    `json:"breakpoint"`
+	}
 	type nodeWire struct {
 		ID       string         `json:"id"`
 		Kind     string         `json:"kind"`
 		Frame    map[string]any `json:"frame"`
 		Artifact *artifactWire  `json:"artifact"`
+		Variant  *variantWire   `json:"variant"`
+	}
+	type groupWire struct {
+		ID      string         `json:"id"`
+		Title   string         `json:"title"`
+		Axis    string         `json:"axis"`
+		Layout  map[string]any `json:"layout"`
+		Members []string       `json:"members"`
+		Base    map[string]any `json:"base"`
 	}
 	type docWire struct {
-		Schema int        `json:"schema"`
-		Nodes  []nodeWire `json:"nodes"`
+		Schema int         `json:"schema"`
+		Nodes  []nodeWire  `json:"nodes"`
+		Groups []groupWire `json:"groups"`
 	}
 	var doc docWire
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -561,12 +576,20 @@ func readBack(wsArg, boardID, entry string) {
 				"viewport":   vp,
 			}
 		}
-		ns = append(ns, map[string]any{"id": n.ID, "kind": n.Kind, "frame": n.Frame, "artifact": artOut})
+		var variantOut any
+		if n.Variant != nil {
+			variantOut = map[string]any{
+				"groupId": n.Variant.GroupID, "style": n.Variant.Style,
+				"breakpoint": n.Variant.Breakpoint,
+			}
+		}
+		ns = append(ns, map[string]any{"id": n.ID, "kind": n.Kind, "frame": n.Frame, "artifact": artOut, "variant": variantOut})
 	}
 	out := map[string]any{
 		"version": meta.Latest,
 		"schema":  doc.Schema,
 		"nodes":   ns,
+		"groups":  doc.Groups,
 	}
 	// 源码树那份（产品保存时写的就是它）：schema 也是 2 才算没降级。
 	if srcRaw, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(entry))); err == nil {
