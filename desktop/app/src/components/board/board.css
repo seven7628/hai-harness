@@ -1749,3 +1749,141 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* —— 画布内 Design Mode（P1-D1）——
+ *
+ * 布局合同：`.wb-body-row` 是 `.wb-stage` 与 `.board-design-dock` 的**并排**容器。
+ * dock 绝不浮在画布上：原生 live 视图恒定合成在 DOM 之上（I8），浮层会被页面盖住、
+ * 点击也点不到。唯一的正确形态是「让出宽度」。
+ *
+ * 宽度取 340px：面板（ArtifactDesignPanel）在右栏的实测舒适宽度是 320–360；
+ * 再宽会把 390 宽的手机 live 节点挤出剩余区域（那时遮挡仲裁会把它藏起来）。
+ */
+.wb-body-row {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+.wb-body-row > .wb-stage {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.board-design-dock {
+  display: flex;
+  /* 0 1 340：右栏已经很窄时（非最大化、小窗口）允许收缩，画布仍要有可操作宽度。 */
+  flex: 0 1 340px;
+  min-width: 260px;
+  flex-direction: column;
+  min-height: 0;
+  border-left: 1px solid var(--ink-line-2);
+  background: var(--paper-2);
+  color: var(--ink);
+  overflow: hidden;
+}
+
+.board-design-dock-head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px 9px 12px;
+  border-bottom: 1px solid var(--ink-line-2);
+}
+.board-design-dock-title {
+  font-size: 12px;
+  font-weight: 560;
+  letter-spacing: -0.01em;
+}
+.board-design-dock-ver {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--ink-2);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+.board-design-dock-state {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.board-design-dock-state.is-enabled { color: var(--accent-border); }
+.board-design-dock-state.is-blocked { color: var(--danger, #e5484d); }
+.board-design-dock-close {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.board-design-dock-close:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
+
+.board-design-dock-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+.board-design-dock-body.is-waiting {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 12px;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+.board-design-dock-body.is-blocked { gap: 6px; padding: 14px 12px; }
+.board-design-dock-error {
+  margin: 0;
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.board-design-dock-code { margin: 0; color: var(--ink-3); font-size: 10.5px; }
+.board-design-dock-actions { display: flex; gap: 8px; margin-top: 6px; }
+.board-design-dock-hint {
+  margin: 0;
+  padding: 9px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--ink-line-2) 60%, transparent);
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 1.45;
+}
+/* 面板在 dock 里长高：它自己按内容排，滚动交给 dock body。 */
+.board-design-dock .art-design-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+/* 卡头的「设计」小按钮：只在节点已经 live（或设计会话正开着）时出现。 */
+.board-node-design {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--accent-border) 45%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-border) 10%, transparent);
+  color: var(--accent-border);
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1.6;
+  cursor: pointer;
+}
+.board-node-design:hover { background: color-mix(in srgb, var(--accent-border) 18%, transparent); }
+.board-node-design.on {
+  background: var(--accent-border);
+  color: var(--paper);
+}

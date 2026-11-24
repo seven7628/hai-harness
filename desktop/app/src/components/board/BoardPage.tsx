@@ -22,6 +22,7 @@ import type { BoardOp } from '../../lib/boardOps'
 import type { ArtifactVersionItem } from '../../transport/types'
 import BoardCanvas from './BoardCanvas'
 import BoardAsk from './BoardAsk'
+import BoardDesignDock from './BoardDesignDock'
 import BoardExport from './BoardExport'
 import BoardHistory from './BoardHistory'
 import BoardLive from './BoardLive'
@@ -282,6 +283,15 @@ function SelectionBar() {
   const liveSession = useBoardStore((s) => s.live)
   const liveOfNode = liveSession && single && liveSession.target.nodeId === single.id ? liveSession : undefined
   const canReturnLive = !!liveOfNode && isLiveActive(liveOfNode.state)
+  // —— P1-D1：画布内设计（只在**这个节点就是当前 live 目标**时出现）——
+  // 只订阅三个字符串：`canvasLive.rect` 是 30Hz 的，别把它带进工具条的重渲染。
+  const canvasLiveNode = useBoardStore((s) => s.canvasLive.nodeId)
+  const canvasLiveState = useBoardStore((s) => s.canvasLive.state)
+  const canvasDesignNode = useAppStore((s) => s.canvasDesign.nodeId)
+  const canvasDesignState = useAppStore((s) => s.canvasDesign.state)
+  const canvasLiveHere = !!single && canvasLiveNode === single.id && canvasLiveState === 'live'
+  const canvasDesignHere = !!single && canvasDesignNode === single.id
+  const canvasDesignOn = canvasDesignHere && (canvasDesignState === 'enabled' || canvasDesignState === 'enabling' || canvasDesignState === 'reloading')
   // 版本被回收的节点不能切版本（那一版已经不在版本库里，切过去只会再撞一次 pruned）。
   // 订阅而不是 getState()：健康表会在「发布 / 刷新」后异步更新，读一次快照会让按钮
   // 停在旧状态（用户点了没反应）。
@@ -507,6 +517,29 @@ function SelectionBar() {
               onClick={() => useBoardStore.getState().focusNode(single.id, { design: true })}
             >
               {t('bd.sel.design')}
+            </button>
+          ) : null}
+          {/* 画布内设计（P1-D1）：入口只在最前置条件满足时出现 —— 这个节点已经是 live，
+              且 Inspector 仍可注入。不可用时**不隐藏原因**：按钮保留，title 说明要先 live。 */}
+          {canDesign ? (
+            <button
+              type="button"
+              className={`hai-toolbar-btn${canvasDesignOn ? ' on' : ''}`}
+              data-board-design-canvas="1"
+              data-canvas-design-state={canvasDesignHere ? canvasDesignState : undefined}
+              aria-pressed={canvasDesignOn}
+              disabled={!canvasLiveHere && !canvasDesignOn}
+              title={canvasDesignOn
+                ? t('bd.sel.designCanvas.exit')
+                : canvasLiveHere
+                  ? t('bd.sel.designCanvas.hint')
+                  : t('bd.canvasDesign.code.notLive')}
+              onClick={() => {
+                if (canvasDesignOn) useAppStore.getState().exitCanvasDesign('toolbar')
+                else void useBoardStore.getState().requestCanvasDesign(single.id)
+              }}
+            >
+              {t('bd.sel.designCanvas')}
             </button>
           ) : null}
           <div className="board-ver-wrap" ref={verRef}>
@@ -956,32 +989,38 @@ export default function BoardPage() {
         </div>
       </header>
 
-      <div className="wb-stage">
-        <BoardCanvas />
-        <SelectionBar />
-        {pickerOpen && <BoardPicker onClose={() => setPickerOpen(false)} />}
-        <BoardAsk />
-        {loading && <div className="wb-status" role="status">{t('bd.loading')}</div>}
-        {conflict ? (
-          // 冲突不自动重载（那会静默丢编辑）：给一个显式出口，点之前本地修改一直在。
-          <div className="wb-status is-error" role="alert">
-            <span>{error || t('bd.conflictUnknown')}</span>
-            <button
-              type="button"
-              className="wb-status-act"
-              onClick={() => void useBoardStore.getState().resolveConflict()}
-            >
-              {t('bd.conflictReload')}
-            </button>
-          </div>
-        ) : error ? (
-          <div className="wb-status is-error" role="alert">{error}</div>
-        ) : note ? (
-          <div className="wb-status" role="status">{note}</div>
-        ) : null}
-        <ZoomControl />
-        {/* K7：屏幕阅读器的播报通道（视觉隐藏，只念「选中 N 个 / 删除 N 个 / 连线 / 已保存」）。 */}
-        <BoardLive />
+      {/* 画布与设计 dock 是**并排**的 flex 兄弟（不是浮层）：原生 live 视图恒合成在 DOM
+          之上，任何叠在它上面的面板都会被页面盖住（I8）。dock 占自己的宽度，画布让窄 ——
+          live 视图的矩形由控制器按 DOM 重量，所以它会跟着变窄后的页面区一起挪。 */}
+      <div className="wb-body-row">
+        <div className="wb-stage">
+          <BoardCanvas />
+          <SelectionBar />
+          {pickerOpen && <BoardPicker onClose={() => setPickerOpen(false)} />}
+          <BoardAsk />
+          {loading && <div className="wb-status" role="status">{t('bd.loading')}</div>}
+          {conflict ? (
+            // 冲突不自动重载（那会静默丢编辑）：给一个显式出口，点之前本地修改一直在。
+            <div className="wb-status is-error" role="alert">
+              <span>{error || t('bd.conflictUnknown')}</span>
+              <button
+                type="button"
+                className="wb-status-act"
+                onClick={() => void useBoardStore.getState().resolveConflict()}
+              >
+                {t('bd.conflictReload')}
+              </button>
+            </div>
+          ) : error ? (
+            <div className="wb-status is-error" role="alert">{error}</div>
+          ) : note ? (
+            <div className="wb-status" role="status">{note}</div>
+          ) : null}
+          <ZoomControl />
+          {/* K7：屏幕阅读器的播报通道（视觉隐藏，只念「选中 N 个 / 删除 N 个 / 连线 / 已保存」）。 */}
+          <BoardLive />
+        </div>
+        <BoardDesignDock />
       </div>
     </div>
   )

@@ -670,6 +670,17 @@ export default function BoardCanvas() {
         return
       }
       if (e.key === 'Escape') {
+        // P1-D1 / §3.6.3 层级 1-2：画布设计开着时，Esc 先清页内选区、再退设计。
+        // 页面自己有焦点时这两层由 Inspector 处理（宿主的 window 监听收不到键）；
+        // 焦点在右侧 dock / 面板输入框以外的地方时，由宿主补齐同一顺序。
+        const cd = useAppStore.getState().canvasDesign
+        if (cd.nodeId && cd.state !== 'idle' && st.canvasLive.nodeId === cd.nodeId) {
+          e.preventDefault()
+          const info = useAppStore.getState().artifactSelectionInfo[cd.srcPath]
+          if ((info?.count ?? 0) > 0) useAppStore.getState().clearCanvasDesignSelection()
+          else useAppStore.getState().exitCanvasDesign('escape')
+          return
+        }
         // P1-C1 / §3.6.3 层级 3：live 中 Esc = 退出 live，回快照。
         // 放在拉线/框选/选区之前：正在 live 的那一页是用户此刻的"当前位置"，
         // 一次 Esc 只退一层。浮层开着时上面已经 return（层级 4 由浮层自己处理）。

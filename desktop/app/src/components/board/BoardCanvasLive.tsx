@@ -61,6 +61,9 @@ export default function BoardCanvasLive({ canvasRef }: Props): null {
   const nodeId = useBoardStore((s) => s.canvasLive.nodeId)
   const sessionId = useBoardStore((s) => s.canvasLive.sessionId)
   const epoch = useBoardStore((s) => s.canvasLive.epoch)
+  const liveState = useBoardStore((s) => s.canvasLive.state)
+  // 画布设计会话（P1-D1）：只读，不在这里改；它决定 ①版本推进后要不要换 URL ②视图没了怎么报。
+  const designSession = useAppStore((s) => s.canvasDesign)
 
   /** 粘滞闸：窗口失焦/最小化之后**不许**自动恢复，必须等用户动作（P1-A 的纪律）。 */
   const holdRef = useRef<CanvasLiveReason | null>(null)
@@ -450,6 +453,79 @@ export default function BoardCanvasLive({ canvasRef }: Props): null {
     }
     // decide/closeSession 都是 useCallback（依赖 canvasRef）；nodeId 变了就重开循环。
   }, [nodeId, sessionId, decide, closeSession])
+
+  // —— 画布内 Design Mode 的两个联动（P1-D1）——
+
+  /** 已经处理过的 `canvasDesign.reload`（一次改稿只换一次 URL）。 */
+  const designReloadRef = useRef(0)
+
+  // ① 改稿成功 = 节点版本已前移：把**同一块** WebContentsView 就近导航到新版本 URL。
+  //
+  // 三个刻意选择：
+  //   · `openCanvasLive` 的 `replace:true` —— 单视图、就地换 URL（§4.3.2，I1）。绝不
+  //     exit + enter：那会先关视图再重开，中间是一次白屏 + 一次池操作。
+  //   · URL 仍只来自 `artifact:preview`（主进程的签发登记表是唯一的 URL 真相）。
+  //   · 开好之后立刻报 `canvasDesignViewReloaded`（reloading → enabling）：设计会话
+  //     仍在，等新文档的 `inspector_ready` 自动重新注入。
+  useEffect(() => {
+    if (!designSession.nodeId || designSession.nodeId !== nodeId) return
+    if (designSession.reload <= 0 || designSession.reload === designReloadRef.current) return
+    designReloadRef.current = designSession.reload
+    const cur = useBoardStore.getState().canvasLive
+    if (!cur.sessionId || cur.nodeId !== nodeId) return
+    const { view } = decide(nodeId)
+    const t = getTransport()
+    if (!view || !view.rect || typeof t.renderOpen !== 'function') {
+      useAppStore.getState().canvasDesignReloadFailed(
+        !view || !view.rect ? `geometry:${view ? view.reason : 'unknown'}` : 'render channel unavailable',
+      )
+      return
+    }
+    const rect = view.rect
+    void (async () => {
+      const res = await openCanvasLive({
+        resolve: () => useBoardStore.getState().resolveCanvasLiveTarget(nodeId),
+        preview: async (target) => {
+          const r = await t.artifactPreview({
+            workspace: target.workspace,
+            id: target.artifactId,
+            version: target.version,
+            ...(target.entry ? { entry: target.entry } : {}),
+            session_id: useAppStore.getState().activeSessionId,
+          })
+          return { ok: r.ok, url: r.url, version: r.version, code: r.code, error: r.error }
+        },
+        open: (req) => t.renderOpen!(req as RenderOpenRequest),
+      }, { rect })
+      const latest = useBoardStore.getState().canvasLive
+      if (latest.nodeId !== nodeId || latest.epoch !== cur.epoch) {
+        if (res.ok) void t.renderClose?.({ sessionId: res.sessionId }).catch(() => undefined)
+        return
+      }
+      if (!res.ok) {
+        useAppStore.getState().canvasDesignReloadFailed(String(res.code || '') || 'render:open failed')
+        return
+      }
+      sentRef.current = { rect, visible: true }
+      useBoardStore.getState().canvasLiveEvent({ type: 'opened', epoch: cur.epoch, sessionId: res.sessionId })
+      useBoardStore.getState().canvasLiveEvent({ type: 'rect', epoch: cur.epoch, rect })
+      useAppStore.getState().canvasDesignViewReloaded()
+    })()
+    // decide / nodeId 变化才需要重算；会话对象本身不参与依赖（它每次都换引用）。
+  }, [designSession.reload, designSession.nodeId, nodeId, decide])
+
+  // ② live 视图没了（几何越界 / 崩溃 / 被收）：设计会话**必须显式失败**（I11）。
+  //    否则 dock 会挂着一个"已启用"的面板，而它指向的页面早就不在屏幕上了。
+  useEffect(() => {
+    if (!designSession.nodeId || designSession.nodeId !== nodeId) return
+    if (designSession.state === 'idle' || designSession.state === 'blocked') return
+    // reloading 期间视图**会**短暂没有 sessionId（replace:true 先关旧会话再记新会话）：
+    // 那不是"live 没了"，是换版本本身。这一段的失败由换 URL 的回包 + reload 超时负责。
+    if (designSession.state === 'reloading') return
+    const cur = useBoardStore.getState().canvasLive
+    const alive = !!cur.sessionId && cur.state !== 'degraded' && cur.state !== 'closed' && cur.state !== 'idle'
+    if (!alive) useAppStore.getState().canvasDesignLiveLost()
+  }, [designSession.nodeId, designSession.state, nodeId, sessionId, liveState])
 
   // —— 卸载/关板：会话必须释放（I12 无泄漏）——
   useEffect(() => {

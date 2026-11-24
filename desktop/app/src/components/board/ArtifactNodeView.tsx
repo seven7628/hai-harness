@@ -95,6 +95,10 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Pro
       : canvasLiveState === 'degraded' || canvasLiveState === 'hidden' || canvasLiveState === 'closed'
         ? 'degraded'
         : 'snapshot'
+  // 画布设计会话（P1-D1）：只读两个原始值（订阅对象会让 500 张卡片跟着改稿重渲）。
+  const canvasDesignNode = useAppStore((s) => s.canvasDesign.nodeId)
+  const canvasDesignState = useAppStore((s) => s.canvasDesign.state)
+  const canvasDesignHere = canvasDesignNode === node.id && canvasDesignState !== 'idle'
   const canvasHintZoom = canvasBadge === 'snapshot' && canvasLiveHintsZoom(canvasLiveReason)
   const canvasBadgeText = t(`bd.canvasLive.badge.${canvasBadge}`)
   const canvasReasonText = t(`bd.canvasLive.reason.${canvasLiveReasonKey(canvasLiveReason)}`)
@@ -404,6 +408,29 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Pro
           >
             {canvasBadgeText}
           </span>
+        ) : null}
+        {/* 画布内设计入口（P1-D1）：只在**这个节点已经 live** 时出现 —— 设计模式要往
+            原生视图里注入 Inspector，没有视图就没有可设计的东西（不是"先开面板再挂视图"）。
+            设计会话开着时按钮变成"退出设计"（再点一次 = 收起），与选区条同一个动作。 */}
+        {canvasBadge === 'live' || canvasDesignHere ? (
+          <button
+            type="button"
+            className={`board-node-design${canvasDesignHere ? ' on' : ''}`}
+            data-board-node-design="1"
+            data-canvas-design-state={canvasDesignHere ? canvasDesignState : undefined}
+            aria-pressed={canvasDesignHere}
+            aria-label={canvasDesignHere ? t('bd.sel.designCanvas.exit') : t('bd.sel.designCanvas')}
+            title={canvasDesignHere ? t('bd.sel.designCanvas.exit') : t('bd.sel.designCanvas.hint')}
+            onPointerDown={swallow}
+            onDoubleClick={swallow}
+            onClick={(e) => {
+              e.stopPropagation()
+              if (canvasDesignHere) useAppStore.getState().exitCanvasDesign('node-chip')
+              else void useBoardStore.getState().requestCanvasDesign(node.id)
+            }}
+          >
+            {canvasDesignHere ? t('bd.sel.designCanvas.exitShort') : t('bd.sel.designCanvas')}
+          </button>
         ) : null}
         <span
           className={`board-node-ver${following ? ' is-follow' : ''}`}

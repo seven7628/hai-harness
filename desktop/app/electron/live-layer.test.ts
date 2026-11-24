@@ -19,6 +19,8 @@ import {
   LIVE_VIEWPORT_MIN_W,
   createLiveLayer,
   computeBounds,
+  isLiveDesignSrcPath,
+  liveDesignSrcPath,
   createPreviewUrlRegistry,
   displayScale,
   matchesViewport,
@@ -80,6 +82,13 @@ class FakeView implements LiveViewHandle {
   }
   currentUrl(): string {
     return this.loads.at(-1) ?? ''
+  }
+  /** 设计模式求值（P1-D1）：记录表达式，默认回一个可断言的对象。 */
+  evalCalls: string[] = []
+  evalImpl: (code: string) => unknown = () => ({ ok: true })
+  async evaluate(code: string): Promise<unknown> {
+    this.evalCalls.push(code)
+    return this.evalImpl(code)
   }
   onEvent(cb: (ev: LiveViewEvent) => void): () => void {
     this.listeners.add(cb)
@@ -670,5 +679,67 @@ test('status：idle → 无视图；事件带 sessionId/viewId/epoch/at', () => 
   assert.equal(ev?.at, NOW)
   assert.equal(ev?.sessionId, r.ok ? r.sessionId : '')
   assert.equal(ev?.epoch, r.ok ? r.epoch : -1)
+  h.layer.dispose()
+})
+// ——————————————————— ⑦ 画布设计求值（P1-D1） ———————————————————
+//
+// 这条通道把「一块视图」变成「可执行宿主表达式」。五道闸只要漏一道，渲染层就能对
+// 别人的视图求值（或对已关闭的会话执行任意 JS）—— 所以逐条钉住。
+
+test('designSrcPath：形状与拆分（含冒号/空段一律拒绝）', () => {
+  assert.equal(liveDesignSrcPath('art_board01', 'n7'), 'board:art_board01:n7')
+  assert.equal(liveDesignSrcPath('', 'n7'), '')
+  assert.equal(liveDesignSrcPath('art_board01', ''), '')
+  assert.equal(liveDesignSrcPath('a:b', 'n7'), '')
+  assert.equal(isLiveDesignSrcPath('board:art_board01:n7'), true)
+  assert.equal(isLiveDesignSrcPath('board:art_board01'), false)
+  assert.equal(isLiveDesignSrcPath('board:a:b:c'), false)
+  assert.equal(isLiveDesignSrcPath('board::n7'), false)
+  assert.equal(isLiveDesignSrcPath(`artifact:${ART}@v3`), false)
+})
+
+test('evaluateDesign：只对当前会话的 board:<boardId>:<nodeId> 求值', async () => {
+  const h = makeHarness()
+  h.layer.open(req())
+  h.view.emit({ type: 'document-committed', url: V3 })
+  const key = liveDesignSrcPath('art_board0000000000', 'n1')
+  h.view.evalImpl = (code) => ({ echoed: code })
+
+  const ok = await h.layer.evaluateDesign(key, 'window.__HAI_INSPECTOR__.setDesign(true)')
+  assert.equal(ok.ok, true)
+  assert.deepEqual(ok.ok ? ok.value : null, { echoed: 'window.__HAI_INSPECTOR__.setDesign(true)' })
+  assert.deepEqual(h.view.evalCalls, ['window.__HAI_INSPECTOR__.setDesign(true)'])
+
+  // 别的节点 / 别的板 / 不是这把键 → 一律 SESSION_MISMATCH 或 BAD_REQUEST，且**不求值**
+  const wrongNode = await h.layer.evaluateDesign(liveDesignSrcPath('art_board0000000000', 'n2'), '1+1')
+  assert.equal(wrongNode.ok, false)
+  assert.equal(wrongNode.ok ? '' : wrongNode.code, 'SESSION_MISMATCH')
+  const wrongBoard = await h.layer.evaluateDesign(liveDesignSrcPath('art_board0000000001', 'n1'), '1+1')
+  assert.equal(wrongBoard.ok ? '' : wrongBoard.code, 'SESSION_MISMATCH')
+  const badShape = await h.layer.evaluateDesign('artifact:art_x@v3', '1+1')
+  assert.equal(badShape.ok ? '' : badShape.code, 'BAD_REQUEST')
+  assert.equal(h.view.evalCalls.length, 1)
+
+  // 页面抛错 → 原样回错误（调用方据此显示"注入被拦"，不静默）
+  h.view.evalImpl = () => { throw new Error('blocked by CSP') }
+  const failed = await h.layer.evaluateDesign(key, 'boom')
+  assert.equal(failed.ok, false)
+  assert.match(failed.ok ? '' : failed.error, /blocked by CSP/)
+
+  // 会话关掉后：没有视图可求值（NO_VIEW/NULL 都要显式）
+  h.layer.close('closed')
+  const after = await h.layer.evaluateDesign(key, '1+1')
+  assert.equal(after.ok, false)
+  h.layer.dispose()
+})
+
+test('evaluateDesign：崩溃的会话拒绝求值（CRASHED），status 暴露设计源键', async () => {
+  const h = makeHarness()
+  h.layer.open(req())
+  assert.equal(h.layer.status().designSrcPath, liveDesignSrcPath('art_board0000000000', 'n1'))
+  h.view.emit({ type: 'process-gone', reason: 'oom' })
+  const r = await h.layer.evaluateDesign(liveDesignSrcPath('art_board0000000000', 'n1'), '1')
+  assert.equal(r.ok, false)
+  assert.equal(r.ok ? '' : r.code, 'CRASHED')
   h.layer.dispose()
 })
