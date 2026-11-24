@@ -1920,6 +1920,16 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 先把用户工作区的未提交代码按语义提交：终端 PTY 重连 + 右栏文件刷新（`a22ef67`）、free-stale-stack 修正（`cd64f81`）、shiki 失败降级与预览空串修复（`f3ff842` / `0656fb7` / `3d51c9c` / `5b8f32f`）、预览刷新 e2e（`e05d3be`）。
 - P2 顺序：**A 对比模式**（进行中）→ B 矩阵（风格 × 断点）→ C 生成意图（BoardAsk/Agent）→ D 评论（独立 schema 3 子系统）。多 frame 同时 live 仍不做。
 - P2-A 派单：`p2-compare` / task-rs2xm5zq；对比墙快照模式、单 hot live 不在对比中新增；范围见 `docs/CANVAS_LIVE_ARTIFACTS_PLAN_2026-11-23.md` §3.2.3。
+- 2026-11-24 07:20：P2-A 完成并合并 main（`6a661d3` / `d0192d3` / `4278f2e` / merge `a7b9169`）。
+
+**P2-A 对比模式验收**
+
+- 纯模型 `lib/variantCompare.ts` 172 行（视口对齐/成员顺序/基准解析/`restore` 校验/进入条件），77 项纯测。
+- store `compare` 切片：`enterCompare`（保存视口、退出 live/设计、k=1 水平居中）、`exitCompare`（原样恢复）、`setCompareHover`、`setCompareBase`（写 `groups[].base`，一条历史）、`eliminateCompareMember`（删节点不删产物，组 prune，最后成员解散后退出）；store 62 → 67。
+- UI：选区条「对比」、`BoardCompareBar`（成员 chip、基准标记、设为基准、淘汰、退出）、非成员降 30%、组框/组头 active、hover 高亮、Esc 层级、双击成员先退对比再进 live。
+- 原生 `canvas_fullpage_e2e` 86 → **105/105**：对比前 50% → k=1、条在顶部、成员 opacity 1、真实非成员卡片 0.3、chip 顺序/基准/hover/选中、设基准写回 board.json、淘汰只删节点且 artifact 保留、Cmd+Z 恢复、Esc 恢复 k=0.5 与平移。
+- 其他验收：board 346、ops 25/113、node-state 319、css、两套 tsc、vite、build:electron、Board e2e、edges e2e 全绿。
+- 已知缺口：`⌥+点击第二个节点` 进对比、右键「设为基准/对比」未做；进入视口无 180ms 动画；chip 无左右方向键导航；矩阵/生成/评论未做。
 
 ### 12.3 后续（不在本次交付）
 
