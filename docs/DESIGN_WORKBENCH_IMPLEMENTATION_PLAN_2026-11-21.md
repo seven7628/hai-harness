@@ -1803,10 +1803,10 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | P1-A | Electron 单原生视图：open/rect/hide/close、预览 URL 白名单、DIP 几何/clamp、状态事件、几何单测 | 已合并 | task-yr2232n7 | **已合并** | `bcaebcf` / `4e76175` |
 | P1-B | 纯 renderSession：displayScale、0.85/1.15 阈值、dpr 档、遮挡、epoch、状态转移、纯测试 | 已合并 | task-g78kafps | **已合并** | `04c1f0f` / `8f2e8e3` |
 | P1-C | 前端接线：点击/双击热切换、快照回退、badge、遮挡仲裁、焦点/Esc | 已合并 | task-dana2kkp | **已合并**（Design Mode 留给 P1-D） | `fb64097` / `e757ffd` / `d527aac` |
-| P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | `p1-design` | 本切片 | **P1-D1 已交付**（多帧/变体留给后续） | 见下方「P1-D1 验收」 |
+| P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | `p1-design` | 本切片 | **P1-D1 已交付**（多帧/变体留给后续） | `b0d2375` / 见下方「P1-D1 验收」 |
 | P1-E | 原生 E2E：锚定几何、热切换、遮挡、降级、Design 发布 | 待 C/D | 待派 | 未开始 | — |
 
-**P1-D1 验收（画布内 Design Mode，`.go-code/worktrees/p1-design`）**
+**P1-D1 验收（画布内 Design Mode，`.go-code/worktrees/p1-design`，`b0d2375`）**
 
 范围：**单 active frame**（当前唯一 live 节点）。画布上不进第二块 live、不做多 frame 设计、不做变体/评论。
 
