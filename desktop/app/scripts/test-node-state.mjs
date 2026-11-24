@@ -321,7 +321,7 @@ console.log('\n[11] 组件接线（属性只有一处拼，旧属性一个不少
 {
   assert(view.includes('{...nodeStateAttributes(nodeState)}'), '根节点展开 nodeStateAttributes（属性名不散落）')
   assert(/aria-busy=\{[^}]*nodeStateBusy\(nodeState\)/.test(view), 'aria-busy 接上 nodeStateBusy')
-  assert(/\{\.\.\.\(selected \? \{ 'aria-selected': true as const \} : \{\}\)\}/.test(view), 'aria-selected 跟真实选中')
+  assert(/\{\.\.\.\(liveActive \|\| selected \? \{ 'aria-current': true as const \} : \{\}\)\}/.test(view), 'aria-current 跟真实选中/live（group 上不用 aria-selected）')
   assert(view.includes('data-board-node-state-chip'), '状态胶囊有 e2e 钩子')
   for (const legacy of [
     'data-board-node-health', 'data-board-node-snapshot', 'data-canvas-live', 'data-canvas-live-reason',
