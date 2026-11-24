@@ -1930,6 +1930,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 原生 `canvas_fullpage_e2e` 86 → **105/105**：对比前 50% → k=1、条在顶部、成员 opacity 1、真实非成员卡片 0.3、chip 顺序/基准/hover/选中、设基准写回 board.json、淘汰只删节点且 artifact 保留、Cmd+Z 恢复、Esc 恢复 k=0.5 与平移。
 - 其他验收：board 346、ops 25/113、node-state 319、css、两套 tsc、vite、build:electron、Board e2e、edges e2e 全绿。
 - 已知缺口：`⌥+点击第二个节点` 进对比、右键「设为基准/对比」未做；进入视口无 180ms 动画；chip 无左右方向键导航；矩阵/生成/评论未做。
+- 2026-11-24 07:30：P2-B 矩阵派单（`p2-matrix` / task-9senh2pq）：style 组展开为 4 列断点 × N 行风格、行列重排、schema 2 matrix 持久化、原生 e2e；生成/评论留 C/D。
 
 ### 12.3 后续（不在本次交付）
 
