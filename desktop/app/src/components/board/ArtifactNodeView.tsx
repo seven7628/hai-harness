@@ -33,6 +33,7 @@ import {
   type NodeHealthIssue,
 } from '../../lib/board'
 import { useSnapshotScheme } from '../../lib/boardSnapshotScheme'
+import { boardNodeState, nodeStateAlert, nodeStateAttributes, nodeStateBusy, nodeStateChipKey } from '../../lib/nodeState'
 import DeviceMenu from './DeviceMenu'
 
 /** 卡头一行放得下「标题 + 版本 + 尺寸 + 取景」的最小宽度（世界 px）。 */
@@ -155,6 +156,12 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Pro
   // 这里等一次 loadCover 的 Promise 再判，避免把「还没回来」误报成「不可用」。
   const [coverState, setCoverState] = useState<'loading' | 'ok' | 'fail'>('loading')
   const [boardMenuOpen, setBoardMenuOpen] = useState(false)
+  // —— P0-F1 装饰轴的两个**本地**事实 ——
+  // 悬停不进 store（那是每帧都可能变的一次性事实）；焦点也不进文档历史（只影响这一张卡）。
+  // 只订阅 `selection.length` 这一个数字：多选修饰位要它，订阅整个数组会让每次框选重渲 500 张卡。
+  const [hovered, setHovered] = useState(false)
+  const [focused, setFocused] = useState(false)
+  const selectionLength = useBoardStore((s) => s.selection.length)
   const menuRef = useRef<HTMLDivElement>(null)
   const menuBtnRef = useRef<HTMLButtonElement>(null)
   // K4/K5：选画板菜单是 role=menu —— 打开时画布不接管键盘，↑↓/Home/End/Esc 一套语义。
@@ -267,9 +274,47 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Pro
   const boards = meta?.boards ?? []
   const canSwitchLatest = pruned && (meta?.latest ?? 0) > 0 && (meta?.latest ?? 0) !== version
 
+  // —— 状态轴（P0-F1）——
+  //
+  // 17 个基态 / 3 个装饰的裁决全在 `lib/nodeState.ts`（纯函数，逐格有测试）；这里只负责
+  // 把**当前已有的数据源**喂进去，再把结论展开成 data-* 与 a11y 属性。组件里不再有第二份
+  // "什么算坏 / 什么该红"的判断，否则样式与 e2e 迟早各说一套。
+  //
+  // 两个映射值得单独说：
+  //   · 快照失败算不算 error 看**有没有兜底封面**：封面还在 = 占位画面（placeholder），
+  //     封面也没了 = 真错误（error）。`coverState==='loading'` 时按"可能有"处理，
+  //     否则每次快照失败都会先红一下再变回来。
+  //   · `pruned` 的版本已回收：既没有画面也不该去取图，一律按 fail 喂给判定层
+  //     （health=pruned 本身就会压过任何渲染态 → version-gone）。
+  const nodeState = boardNodeState({
+    version: health.version,
+    entry: health.entry,
+    cover: health.cover,
+    newerVersion,
+    snapshot: pruned ? 'fail' : shotState,
+    hasFallback: !pruned && coverState !== 'fail',
+    liveState: live?.state ?? null,
+    canvasLiveState,
+    canvasDesignState: canvasDesignHere ? canvasDesignState : null,
+    selected,
+    hover: hovered,
+    focused,
+    multi: selected && selectionLength > 1,
+  })
+  // 状态胶囊：只有"现有骨架/角标/徽标说不清"的基态才出（见 nodeStateChipKey）。
+  // 文案同时进 aria-label：屏幕阅读器聚焦卡片时就能听到状态，不必去旁边找徽标。
+  const stateChipKey = nodeStateChipKey(nodeState.state)
+  const stateChipText = stateChipKey ? t(stateChipKey) : ''
+  const nodeAriaLabel = `${label} · ${versionText}${issues.length ? ` · ${issues.map((i) => badge[i].text).join(' / ')}` : ''}${stateChipText ? ` · ${stateChipText}` : ''}`
+
   return (
     <div
       className={`board-node${selected ? ' is-selected' : ''}${following ? ' is-following' : ''}${issues.length ? ' has-health' : ''}${pruned ? ' is-pruned' : ''}${liveActive ? ' is-live' : ''}${liveOpening ? ' is-loading' : ''}${liveBadge === 'crashed' ? ' is-error' : ''}${canvasBadge === 'live' ? ' is-canvas-live' : ''}`}
+      // P0-F1：状态轴契约（data-state / data-render-mode / data-activity / data-health /
+      // data-decoration / data-multi）。只由 lib/nodeState 拼，组件与 e2e 共用一份。
+      // 旧的 class（is-selected / is-pruned / has-health …）与 data-board-* 全部保留：
+      // 既有样式与原生 e2e 断言靠它们，删掉等于把所有回归都变成"选择器找不到"。
+      {...nodeStateAttributes(nodeState)}
       style={{ left: node.frame.x, top: node.frame.y, width: node.frame.w, height: node.frame.h }}
       data-board-node-id={node.id}
       data-artifact-id={artifactId}
@@ -304,13 +349,22 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Pro
       // 文字）。根是 group（可聚焦、可整体朗读），「打开」交给卡头的真 <button>。
       role="group"
       tabIndex={0}
-      aria-label={`${label} · ${versionText}${issues.length ? ` · ${issues.map((i) => badge[i].text).join(' / ')}` : ''}`}
-      aria-busy={busy || liveOpening || undefined}
+      aria-label={nodeAriaLabel}
+      // P0-F1 a11y：正在取画面 / 生成 / 发布 = busy（§3.4.3 的 a11y 列）。
+      // 原有的 busy（健康刷新在途）与 liveOpening 继续叠加，语义一致。
+      aria-busy={busy || liveOpening || nodeStateBusy(nodeState) || undefined}
       // §9：live-active 读成「当前」；pruned 读成「不可用但仍可聚焦读原因」。
       {...(liveActive ? { 'aria-current': true as const } : {})}
-      {...(pruned ? { 'aria-disabled': true as const } : {})}
+      // 选中态：`aria-selected` 跟真实的选中（不是装饰轴）—— 一张多选里被聚焦的卡片
+      // 装饰是 focused，但它仍然"选中着"，读屏不该听到"未选中"。
+      {...(selected ? { 'aria-selected': true as const } : {})}
+      {...(pruned || nodeState.health === 'read-only' ? { 'aria-disabled': true as const } : {})}
       title={`${entry || artifactId}\n${t('bd.node.open')}`}
       onPointerDown={onPointerDown}
+      // 装饰轴：hover / focus 只改这一张卡的属性，不进 store、不进历史。
+      // 用 enter/leave 而不是 over/out：指针捕获期间（拖动中）不该在几百张卡之间来回抖。
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
       // 焦点即选中（K1）：Tab 到卡片 = 告诉屏幕阅读器「当前对象是它」，也让随后的
       // Delete / 方向键有明确目标。只读选区，不进历史。
       //
@@ -321,9 +375,16 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Pro
       // 任务，React 还没重渲，prop 可能是旧的（Shift 刚追加的那个 id 会读不到）。
       onFocus={(e) => {
         if (e.target !== e.currentTarget) return
+        // 装饰轴 focused：只认**键盘可见**焦点（`:focus-visible`），鼠标点进来不画焦点环
+        // —— 与 CSS 的 `:focus-visible` 同一判据，否则鼠标点一下会同时出现选中环与焦点环。
+        setFocused((e.currentTarget as HTMLElement).matches?.(':focus-visible') ?? true)
         const st = useBoardStore.getState()
         if (st.selection.includes(node.id)) return
         st.select(node.id)
+      }}
+      onBlur={(e) => {
+        if (e.target !== e.currentTarget) return
+        setFocused(false)
       }}
       onDoubleClick={(e) => {
         e.stopPropagation()
@@ -535,6 +596,19 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Pro
               </span>
             ))}
           </div>
+        ) : null}
+        {/* 状态胶囊（P0-F1）：只给"现有骨架/角标/徽标说不清"的基态（生成中 / 设计 / 发布 /
+            已更新 / 离线 / 只读 / 帧流）。贴左下、不吃指针：拖动手势与双击照旧落到页面区。 */}
+        {stateChipText ? (
+          <span
+            className="board-node-state-chip"
+            data-board-node-state-chip={nodeState.state}
+            role={nodeStateAlert(nodeState) ? 'alert' : undefined}
+            aria-hidden={nodeStateAlert(nodeState) ? undefined : true}
+            title={stateChipText}
+          >
+            {stateChipText}
+          </span>
         ) : null}
       </div>
       {issues.length ? (
