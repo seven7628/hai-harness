@@ -48,6 +48,10 @@ interface Props {
   onOpen: () => void
   /** 双击页面区 = 回到 100% 并热切换（P1-C1，§3.1.5 第 2 条）。 */
   onLive: () => void
+  /** 对比模式（P2-A）：这个节点属于正在对比的组（保留原样，其余降 30%）。 */
+  compareMember?: boolean
+  /** 对比条 hover 到的高亮目标。 */
+  compareHover?: boolean
 }
 
 /**
@@ -56,7 +60,7 @@ interface Props {
  * 生效的前提是父级给的 props 稳定（node / selected 是值，onPointerDown / onOpen 由
  * BoardCanvas 的按 id dispatcher 缓存）—— 每帧新建闭包会让 memo 直接失效。
  */
-function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Props) {
+function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive, compareMember = false, compareHover = false }: Props) {
   const t = useT()
   const { artifactId, version, entry } = node.artifact
   // follow latest（version=0）时，卡片上显示/取图的都是**解析后的**版本：
@@ -318,6 +322,8 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Pro
       {...nodeStateAttributes(nodeState)}
       style={{ left: node.frame.x, top: node.frame.y, width: node.frame.w, height: node.frame.h }}
       data-board-node-id={node.id}
+      data-board-compare-member={compareMember ? '1' : undefined}
+      data-board-compare-hover={compareHover ? '1' : undefined}
       data-artifact-id={artifactId}
       // 线上/文档里的原始引用（0 = follow latest）：既有 e2e 断言的是这个值。
       data-artifact-version={version}

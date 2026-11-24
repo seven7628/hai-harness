@@ -57,6 +57,7 @@ import WhiteboardElementView, { type EditField } from '../whiteboard/WhiteboardE
 import ArtifactNodeView from './ArtifactNodeView'
 import { groupBounds } from '../../lib/variantGroup'
 import GroupHead from './GroupHead'
+import BoardCompareBar from './BoardCompareBar'
 import BoardCanvasLive from './BoardCanvasLive'
 import BoardEdges, { EdgeLabelEditor } from './BoardEdges'
 import { useMenuKeys } from './useMenuKeys'
@@ -399,6 +400,8 @@ export default function BoardCanvas() {
   const viewport = useBoardStore((s) => s.viewport)
   const selection = useBoardStore((s) => s.selection)
   const ready = useBoardStore((s) => s.ready)
+  // P2-A 对比模式：只订阅切片引用（hover 变化会换对象 → 只有成员的 data-* 会变）。
+  const compare = useBoardStore((s) => s.compare)
 
   const rootRef = useRef<HTMLDivElement>(null)
   const panRef = useRef<PanState | null>(null)
@@ -692,6 +695,14 @@ export default function BoardCanvas() {
         if (canvasLiveBlocksEscape(st.canvasLive)) {
           e.preventDefault()
           st.exitCanvasLive('escape')
+          return
+        }
+        // P2-A / §3.6.3 层级 6：对比模式 Esc = 退出对比并恢复进入前的视口。
+        // 放在 live 之后是因为"对比中不挂 live"（enterCompare 已收会话），两者不会同时
+        // 存在；但顺序仍按计划写，一次 Esc 只退一层。
+        if (st.compare) {
+          e.preventDefault()
+          st.exitCompare()
           return
         }
         // 拉线途中 Esc = 放弃这条线：预览消失，松手也不会建边。
@@ -1215,6 +1226,10 @@ export default function BoardCanvas() {
    */
   const onNodeLive = useKeyedCallback((id: string) => (): void => {
     const st = useBoardStore.getState()
+    // P2-A：对比墙是快照模式 —— 双击成员 = 先退出对比（恢复原视口），再按原逻辑进 live。
+    // 不这么做会留下"live 视图挂在对比条下面"的状态：Esc 第一层退 live、第二层才退对比，
+    // 用户看到的是一次 Esc 只关掉一半。
+    if (st.compare) st.exitCompare()
     st.zoomToActualSize(id)
     st.enterCanvasLive(id, { force: st.canvasLive.nodeId !== id })
   })
@@ -1671,6 +1686,7 @@ export default function BoardCanvas() {
       style={gridStyle}
       data-board-canvas="1"
       {...(dropActive ? { 'data-board-drop-active': '1' } : {})}
+      {...(compare ? { 'data-board-compare-active': '1' } : {})}
       role="application"
       aria-label={t('bd.canvas')}
       tabIndex={0}
@@ -1686,6 +1702,9 @@ export default function BoardCanvas() {
     >
       {/* 画布内单 hot live 的控制器（P1-C1）：不渲染 DOM，只把"谁在 live"接到 IPC/几何上。 */}
       <BoardCanvasLive canvasRef={rootRef} />
+      {/* 对比条（P2-A）：屏幕坐标、绝对定位顶部居中；不登记 overlay（Esc 由画布按
+          §3.6.3 的层级处理），只声明 data-board-occluder 让原生视图让位。 */}
+      <BoardCompareBar />
       <div className="wb-world board-world" style={worldStyle}>
         <div className="wb-head" style={{ width: headW }}>
           <h1 className="wb-head-title">{board.title}</h1>
@@ -1717,6 +1736,7 @@ export default function BoardCanvas() {
               className="board-group-outline"
               data-board-group-outline={g.id}
               data-board-group-axis={g.axis}
+              {...(compare && compare.groupId === g.id ? { 'data-board-group-active': '1' } : {})}
               style={{ left: b.x, top: b.y, width: b.w, height: b.h }}
               aria-hidden="true"
             />
@@ -1733,6 +1753,8 @@ export default function BoardCanvas() {
             onPointerDown={onNodePointerDown(node.id)}
             onOpen={onNodeOpen(node.id)}
             onLive={onNodeLive(node.id)}
+            compareMember={!!compare && node.variant?.groupId === compare.groupId}
+            compareHover={!!compare && compare.hoverNodeId === node.id}
           />
         ) : (
           <WhiteboardElementView
@@ -1756,7 +1778,7 @@ export default function BoardCanvas() {
         {(board.groups ?? []).map((g) => {
           const b = groupBounds(board, g.id)
           if (!b) return null
-          return <GroupHead key={`gh_${g.id}`} group={g} left={b.x} top={b.y} />
+          return <GroupHead key={`gh_${g.id}`} group={g} left={b.x} top={b.y} compareActive={!!compare && compare.groupId === g.id} />
         })}
 
         {/* 缩放手柄层：盖在节点之上，只有 8 个手柄吃指针（框体本身 pointer-events:none）。 */}
