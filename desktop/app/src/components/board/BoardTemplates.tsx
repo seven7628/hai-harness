@@ -108,6 +108,7 @@ export default function BoardTemplates() {
           role="menu"
           aria-label={label}
           data-board-template-menu="1"
+          data-board-occluder="1"
           onKeyDown={menuKeys.onKeyDown}
         >
           {BOARD_TEMPLATES.map((tpl) => (

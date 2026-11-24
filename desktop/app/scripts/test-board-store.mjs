@@ -74,7 +74,7 @@ await build({
 })
 const { useBoardStore, notifyBoardPublished, notifyBoardTabClosed, notifyBoardNodeRebase, useAppStore, tabScopeKey } = require(outfile)
 
-const calls = { get: [], save: [], cover: [], detail: [], dup: [], snapshot: [], image: [] }
+const calls = { get: [], save: [], cover: [], detail: [], dup: [], snapshot: [], image: [], preview: [], renderOpen: [], renderClose: [] }
 let getImpl = async () => ({ ok: false, error: 'no get' })
 let saveImpl = async (req) => ({ ok: true, version: (req.baseVersion ?? 0) + 1, versionId: 'vid' })
 // 健康检查（P1-6）走的是 artifactGet：默认给一份"什么都正常"的回包，
@@ -100,6 +100,13 @@ globalThis.__BOARD_TRANSPORT__ = {
   artifactGet: (req) => { calls.detail.push(req); return detailImpl(req) },
   artifactSnapshot: (req) => { calls.snapshot.push(req); return snapshotImpl(req) },
   fsReadImage: (req) => { calls.image.push(req); return imageImpl(req) },
+  // P1-C1：画布 live 的 IPC 只该由控制器发 —— store 侧留计数，用来断言"它一次都没发"。
+  artifactPreview: (req) => {
+    calls.preview.push(req)
+    return Promise.resolve({ ok: true, url: 'http://127.0.0.1:1/ws/art_x/3/sig/artifacts/a/index.html?e=1', version: 3 })
+  },
+  renderOpen: (req) => { calls.renderOpen.push(req); return Promise.resolve({ ok: true, sessionId: 's1', state: 'mounting' }) },
+  renderClose: (req) => { calls.renderClose.push(req); return Promise.resolve({ ok: true, closed: true }) },
 }
 
 /** 产物详情回包（形状与 electron main 搬过来的 ArtifactGetReply 一致）。 */
@@ -149,6 +156,9 @@ function reset() {
   calls.dup.length = 0
   calls.snapshot.length = 0
   calls.image.length = 0
+  calls.preview.length = 0
+  calls.renderOpen.length = 0
+  calls.renderClose.length = 0
   dupImpl = async (req) => ({ ok: true, id: 'art_copy', entry: 'artifacts/a-copy/board.json', title: req.title, version: 1, versionId: 'copy1' })
   // 每个用例默认回到"一切正常"：需要坏状态的用例自己覆盖 detailImpl / coverImpl。
   detailImpl = async (req) => detailOk(req.id, 3, { entries: ['index.html'], entry: 'index.html' })
@@ -1224,6 +1234,183 @@ test('⌥ 缩放：宽度变化才改视口；只拉高不改；与手势合成�
   st().setNodeFrame(legacy, { x: 0, y: 0, w: 700, h: 500 })
   assert.equal(st().applyAltResizeViewports([{ id: legacy, fromW: 400 }]), false,
     '没有显式视口的节点：effective 宽度已经跟 frame 走 → 不动文档')
+})
+
+// —— P1-C1：画布内单 hot live 的切片 ——
+//
+// 这一层的纪律：**只写意图与世代**，一次 IPC 都不发（几何要 DOM、挂载要 rAF，都在
+// BoardCanvasLive 里）。所以这些用例断言的是"谁在 live / 世代 / 清理"，而
+// preview→open 的编排与"URL 只能来自 preview"在 scripts/test-canvas-live.mjs 里。
+
+test('canvasLive：点击只是意图（mounting），store 不发任何 live IPC', async () => {
+  reset()
+  await openA()
+  st().select('n1')
+  st().enterCanvasLive('n1')
+  assert.equal(st().canvasLive.nodeId, 'n1', '目标 = n1')
+  assert.equal(st().canvasLive.state, 'mounting', '状态 = mounting（等控制器量几何）')
+  assert.deepEqual(st().selection, ['n1'], '选中由 pointerdown 负责（这里不改）')
+  // ⇧ 追加的多选不许被 live 目标收拢成单选。
+  st().select('c1', true)
+  st().enterCanvasLive('c1')
+  assert.deepEqual(st().selection, ['n1', 'c1'], 'live 目标不动选区（多选保持）')
+  assert.equal(st().canvasLive.sessionId, undefined, '还没有会话 id')
+  assert.equal(calls.renderOpen.length, 0, 'store 不许自己 render:open（无 DOM、无 rAF）')
+  assert.equal(calls.preview.length, 0, 'store 不许自己取签名 URL')
+  assert.equal(calls.renderClose.length, 0, '还没有会话可关')
+})
+
+test('canvasLive：同节点重复点击幂等；切节点换世代、清会话（I1 只有一个目标）', async () => {
+  reset()
+  await openA()
+  st().enterCanvasLive('n1')
+  const e1 = st().canvasLive.epoch
+  st().canvasLiveEvent({ type: 'opened', epoch: e1, sessionId: 's1' })
+  st().enterCanvasLive('n1')
+  assert.equal(st().canvasLive.epoch, e1, '同节点重复点击 → 不推进世代、不重开')
+  assert.equal(st().canvasLive.sessionId, 's1', '会话保留')
+
+  const art2 = st().addArtifactNode({ artifactId: 'art_y', version: 1, entry: 'index.html' }, { x: 0, y: 0 })
+  st().enterCanvasLive(art2)
+  assert.equal(st().canvasLive.nodeId, art2, '目标切到新节点')
+  assert.ok(st().canvasLive.epoch > e1, '切目标 → 推进世代（迟到的回包作废）')
+  assert.equal(st().canvasLive.sessionId, undefined, '旧会话 id 立刻作废（同时最多一个 live）')
+  assert.equal(st().canvasLive.state, 'mounting')
+})
+
+test('canvasLive：迟到世代 / 旧会话事件被丢弃，当前世代生效', async () => {
+  reset()
+  await openA()
+  st().enterCanvasLive('n1')
+  const e1 = st().canvasLive.epoch
+  st().canvasLiveEvent({ type: 'opened', epoch: e1, sessionId: 's1' })
+  st().canvasLiveEvent({ type: 'native', epoch: e1 - 1, sessionId: 's1', state: 'degraded', reason: 'process-gone' })
+  assert.equal(st().canvasLive.state, 'mounting', '旧世代的事件不改状态')
+  st().canvasLiveEvent({ type: 'native', epoch: e1, sessionId: 'sOLD', state: 'degraded', reason: 'process-gone' })
+  assert.equal(st().canvasLive.state, 'mounting', '会话 id 对不上也不改（replace 时旧会话的 closed）')
+  st().canvasLiveEvent({ type: 'native', epoch: e1, sessionId: 's1', state: 'live', reason: 'live' })
+  assert.equal(st().canvasLive.state, 'live', '当前世代 + 当前会话 → 生效')
+})
+
+test('canvasLive：Esc 退出 → 目标清空；几何类退出保留目标（可自动重挂）', async () => {
+  reset()
+  await openA()
+  st().enterCanvasLive('n1')
+  const e1 = st().canvasLive.epoch
+  st().canvasLiveEvent({ type: 'opened', epoch: e1, sessionId: 's1' })
+  st().exitCanvasLive('escape')
+  assert.equal(st().canvasLive.state, 'closed', 'exit → closed（sessionId 留给控制器 render:close）')
+  assert.equal(st().canvasLive.sessionId, 's1')
+  const e2 = st().canvasLive.epoch
+  st().canvasLiveEvent({ type: 'released', epoch: e2, reason: 'escape' })
+  assert.equal(st().canvasLive.nodeId, undefined, 'Esc 之后目标也清掉（绝不允许自己亮回来）')
+  assert.equal(st().canvasLive.state, 'idle')
+
+  st().enterCanvasLive('n1')
+  const e3 = st().canvasLive.epoch
+  st().canvasLiveEvent({ type: 'opened', epoch: e3, sessionId: 's3' })
+  st().canvasLiveEvent({ type: 'gate', epoch: e3, ok: false, reason: 'scale-out' })
+  assert.equal(st().canvasLive.state, 'closed', '几何不达标 → 收会话')
+  assert.equal(st().canvasLive.sessionId, 's3', 'sessionId 留着等 close')
+  st().canvasLiveEvent({ type: 'released', epoch: e3, reason: 'scale-out' })
+  assert.equal(st().canvasLive.nodeId, 'n1', '几何类退出保留目标（放大回 100% 可自动重挂）')
+  assert.equal(st().canvasLive.state, 'degraded')
+  assert.equal(st().canvasLive.reason, 'scale-out')
+})
+
+test('canvasLive：关板/换板清空目标并推进世代（会话 id 留给控制器 close）', async () => {
+  reset()
+  await openA()
+  st().enterCanvasLive('n1')
+  const e0 = st().canvasLive.epoch
+  st().canvasLiveEvent({ type: 'opened', epoch: e0, sessionId: 's1' })
+  st().closeBoard()
+  assert.equal(st().canvasLive.nodeId, undefined, '关板 → 目标清空')
+  // 会话 id **必须**留着：原生视图还在屏幕上，控制器要靠它发最后一条 render:close（I12）。
+  assert.equal(st().canvasLive.sessionId, 's1', '关板不丢 sessionId（否则视图没人关）')
+  assert.equal(st().canvasLive.state, 'closed', '状态 = closed：控制器看到就 close')
+  assert.equal(st().canvasLive.reason, 'board-closed', '原因要能上屏（I11）')
+  assert.ok(st().canvasLive.epoch > e0, '世代推进：在途的 preview/open 回包全部作废')
+  const e1 = st().canvasLive.epoch
+  st().canvasLiveEvent({ type: 'released', epoch: e1, reason: 'board-closed' })
+  assert.equal(st().canvasLive.sessionId, undefined, 'released 之后才真正清空')
+  assert.equal(st().canvasLive.state, 'idle')
+
+  await openA()
+  st().enterCanvasLive('n1')
+  const e2 = st().canvasLive.epoch
+  getImpl = async () => ({ ok: true, id: 'art_b', version: 1, versionId: 'b1', entry: reqB.entry, board: wireB })
+  await st().openArtifact(reqB)
+  assert.equal(st().canvasLive.nodeId, undefined, '换板 → 目标作废')
+  assert.equal(st().canvasLive.reason, 'board-switched')
+  assert.ok(st().canvasLive.epoch > e2)
+})
+
+test('canvasLive：删掉正在 live 的节点 → 立刻退出（I12 无泄漏）', async () => {
+  reset()
+  await openA()
+  st().enterCanvasLive('n1')
+  const e1 = st().canvasLive.epoch
+  st().canvasLiveEvent({ type: 'opened', epoch: e1, sessionId: 's1' })
+  st().removeNodes(['n1'])
+  assert.equal(st().canvasLive.nodeId, 'n1', '目标还在（等控制器 close 后再清）')
+  assert.equal(st().canvasLive.state, 'closed', '但已经要求退出')
+  assert.equal(st().canvasLive.reason, 'node-gone')
+  // 与节点共存的普通卡片不受影响。
+  assert.equal(st().board.nodes.some((x) => x.id === 'c1'), true)
+})
+
+test('canvasLive：resolveCanvasLiveTarget 解析版本/入口/视口（follow latest 会写回 meta）', async () => {
+  reset()
+  await openA()
+  // pin：直接用文档里的版本，不查列表。
+  const pinned = await st().resolveCanvasLiveTarget('n1')
+  assert.ok(pinned.ok, `resolve 失败：${JSON.stringify(pinned)}（health=${JSON.stringify(st().artifactNodeHealth.n1)}）`)
+  assert.equal(pinned.target.version, 3, 'pin 的版本原样')
+  assert.equal(pinned.target.artifactId, 'art_x')
+  assert.equal(pinned.target.entry, 'index.html')
+  assert.equal(pinned.target.workspace, '/ws', '工作区取自板来源（不是"任意工作区"）')
+  assert.deepEqual(pinned.target.viewport, { w: 240, h: 160 }, '没有显式视口时 = frame（effectiveArtifactViewport）')
+  assert.equal(pinned.target.nodeId, 'n1')
+
+  // follow latest 且列表里没有 latest：走 getArtifact 解析，并把结果写进健康表。
+  useBoardStore.setState((s) => ({
+    board: {
+      ...s.board,
+      nodes: s.board.nodes.map((x) => (x.id === 'n1' ? { ...x, artifact: { ...x.artifact, version: 0 } } : x)),
+    },
+  }))
+  // 产物列表里有 latest 就不必再发 IPC（与 enterLive 的解析次序一致：先列表后 bridge）。
+  useAppStore.setState((s) => ({ ...s, artifacts: { ...s.artifacts, items: [{ id: 'art_x', latest: 7 }] } }))
+  const followed = await st().resolveCanvasLiveTarget('n1')
+  assert.ok(followed.ok, `follow 解析失败：${JSON.stringify(followed)}`)
+  assert.equal(followed.target.version, 7, 'follow latest → 解析出 7')
+  assert.equal(st().artifactNodeMeta.n1?.latest, 7, '解析结果写回健康表（下一帧的同步决策要它，I3）')
+  assert.equal(st().canvasLiveVersionOf('n1'), 7, 'canvasLiveVersionOf 立即可读')
+
+  // 没有 viewport 的节点用 frame 兜底；卡片（非 artifact）直接拒。
+  assert.equal((await st().resolveCanvasLiveTarget('c1')).ok, false, '普通卡片没有页面可交互')
+  assert.equal((await st().resolveCanvasLiveTarget('c1')).reason, 'node-gone')
+})
+
+test('canvasLive：⌘0（zoomToActualSize）把 s 调回 1，并把页面左上角贴回可视区', async () => {
+  reset()
+  await openA()
+  // 显式设计视口 393（与 frame 240 不同）：s 需要 k=393/frame.w 才是 100%。
+  st().setNodeViewport(['n1'], { w: 393, h: 852 })
+  const node = st().board.nodes.find((x) => x.id === 'n1')
+  const dirtyBefore = st().dirty
+  const okZoom = st().zoomToActualSize('n1')
+  assert.equal(okZoom, true)
+  const k = st().viewport.k
+  // setNodeViewport 会按设备比例改 frame（frameForPresetChange），所以用**改完**的 frame 算期望值。
+  assert.ok(Math.abs(k - 393 / node.frame.w) < 1e-9, `k = viewport.w / frame.w（实际 ${k}，frame.w=${node.frame.w}）`)
+  // 贴左上角（24px 留白）：整页卡片比可视区高几倍，围绕中心缩放会把页面顶部推到窗口外，
+  // 而原生视图必须整块落在窗口里（否则被裁 → 重排，I7）。
+  assert.ok(Math.abs(node.frame.x * k + st().viewport.x - 24) < 1e-6, `节点左边缘在画布 x=24（实际 ${node.frame.x * k + st().viewport.x}）`)
+  assert.ok(Math.abs(node.frame.y * k + st().viewport.y - 24) < 1e-6, `节点上边缘在画布 y=24（实际 ${node.frame.y * k + st().viewport.y}）`)
+  assert.equal(st().dirty, dirtyBefore, '调缩放不标脏（只是视口，不是文档）')
+  assert.equal(st().viewport.k, k, '视口只用一条写入（不经过防抖保存）')
 })
 
 /** 读 liveByBoard（测试辅助：键 = boardId）。 */

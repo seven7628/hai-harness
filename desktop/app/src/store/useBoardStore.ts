@@ -70,6 +70,15 @@ import {
   type LiveState,
   type LiveTarget,
 } from '../lib/liveView'
+import {
+  applyCanvasLive,
+  initialCanvasLive,
+  isCanvasLiveStale,
+  type CanvasLiveEvent,
+  type CanvasLiveReason,
+  type CanvasLiveResolveResult,
+  type CanvasLiveSession,
+} from '../lib/canvasLive'
 import { artifactSrcPath } from '../lib/artifactTab'
 import { tabScopeKey } from '../lib/rightPanel'
 import {
@@ -81,7 +90,10 @@ import {
   WB_HEAD_H,
   zoomViewportAt,
 } from '../lib/whiteboard'
+import { zoomToFitScale } from '../lib/renderSession'
 
+/** ⌘0 / 双击页面区时，节点左上角离画布左上角的留白（屏幕 px）。 */
+const CANVAS_ACTUAL_MARGIN = 24
 /** 历史深度：BoardDoc 是纯数据快照（上限 4 MiB，实际几十 KB），60 步足够。 */
 const HISTORY_MAX = 60
 /** artifact 发布比本地写盘重得多：合并 1.2s 内的连续编辑，避免一次拖动发几十版。 */
@@ -174,6 +186,17 @@ export interface BoardState {
    */
   liveByBoard: Record<string, LiveSession>
   live?: LiveSession
+  /**
+   * 画布内的单 hot live（P1-C1）：`nodeId` 就是"此刻唯一可交互的那个节点"（I1）。
+   *
+   * 与 `liveByBoard`/`live`（FocusView 的产物标签）是**两回事**：那个是右栏整页的
+   * WebContentsView，这个是把同一个产物挂在画布某张卡片的**页面区**上。两者互斥
+   * （进 FocusView 时画布上的必须先让位），但各有各的会话与世代。
+   *
+   * 只有 `canvasLiveEvent` 一个写入口；组件订阅时只读 `nodeId/state/reason`（`rect` 是
+   * 30Hz 的诊断字段，读它会让每个节点每帧重渲）。
+   */
+  canvasLive: CanvasLiveSession
   /** 文档真的从 board.json 落地过。保存闸门只认它 —— 加载中的空骨架不是用户的板。 */
   ready: boolean
   loading: boolean
@@ -282,6 +305,34 @@ export interface BoardState {
    */
   exitLive: (opts?: { toBoard?: boolean; reason?: 'user' | 'tab-closed' | 'board-closed' }) => void
   /**
+   * 把画布上的 live 目标指向这个节点（单击/双击/键盘的唯一入口）。
+   *
+   * 同节点重复调用是幂等的（不重开、不重载）：点一下已经 live 的节点不该让它白屏一次。
+   * `force` 用于"版本/视口变了要按新 key 重挂"（stale-key）。
+   *
+   * 只写**意图**：能不能挂由控制器量完几何决定（I7 的 2px 闸需要 DOM），失败原因回写
+   * 到同一个切片的 `reason` 上（I11：不许静默）。
+   */
+  enterCanvasLive: (nodeId: string, opts?: { force?: boolean }) => void
+  /** 退出画布 live（Esc/点别的节点/进 FocusView）。推进世代，控制器负责 render:close。 */
+  exitCanvasLive: (reason?: CanvasLiveReason) => void
+  /** 画布 live 切片的唯一写入口（控制器回填几何/状态用，epoch 不匹配的事件原样丢弃）。 */
+  canvasLiveEvent: (ev: CanvasLiveEvent) => void
+  /**
+   * 同步读"这个节点此刻的解析版本"（follow latest 时来自产物列表/健康表，**不**发 IPC）。
+   *
+   * 0 = 还没解析出来。决策层要拿它判 `version-unresolved`（I3：RenderKey 必含解析后的版本，
+   * 用文档里的 0 去算键会让所有跟随最新的节点共用一个 v0 槽位）。
+   */
+  canvasLiveVersionOf: (nodeId: string) => number
+  /**
+   * 解析画布 live 的目标（工作区/产物/版本/入口/设计视口）。
+   *
+   * 版本解析与 `enterLive` 同一条规则（pin 直接用、follow 先列表后 bridge）；解析出
+   * latest 时顺手写进 `artifactNodeMeta`，否则下一帧同步决策又会退回 version-unresolved。
+   */
+  resolveCanvasLiveTarget: (nodeId: string) => Promise<CanvasLiveResolveResult>
+  /**
    * 回到**已经在跑**的 LiveView（画板选区条上的「回到 LiveView」）。
    *
    * 与 `enterLive` 的区别是这里不新建会话、不推进 epoch、不重新解析版本：视图还在池里、
@@ -336,6 +387,15 @@ export interface BoardState {
   zoomAtScreen: (anchor: { x: number; y: number }, k: number) => void
   zoomTo: (k: number) => void
   fitToView: () => void
+  /**
+   * 回到 100%（计划 §3.1.4 的 badge 点击 / §3.1.5 的双击与 ⌘0）。
+   *
+   * `s = 1` 的判据是**宽度**（`k = viewport.w / frame.w`，来自 P1-B 的 `zoomToFitScale`）。
+   * 有节点时把它的**左上角**贴到画布留白处（不是围绕中心缩放）：整页卡片比可视区高几倍，
+   * 围绕中心缩放会把页面顶部推到窗口外，而原生视图必须整块落在窗口里（I7）。
+   * 这是**独立命令**，决策层永远不改缩放（decideRender 的返回里没有任何 k）。
+   */
+  zoomToActualSize: (nodeId?: string) => boolean
   /** 空态入口：在当前视口中心建一张卡片（内容编辑留给 Phase 3）。 */
   addCard: (at: { x: number; y: number }) => string
   /**
@@ -538,6 +598,28 @@ const liveHandles = new Map<string, LiveHandles>() // key = boardId
  * 计数器在 await **之前**取值，后来者必然更大，前者自然作废。
  */
 let liveEpochSeq = 0
+
+/**
+ * 画布 live 的世代（单调递增，不进 state 的派生计算）。
+ *
+ * 与 `liveEpochSeq` 同一条理由：控制器/关闭流程都在 `await` 之后才回写，只有**在 await
+ * 之前**取值、之后比对，才能保证"切到 B 之后 A 的回包不算数"。
+ */
+let canvasLiveEpochSeq = 1
+
+function nextCanvasLiveEpoch(): number {
+  canvasLiveEpochSeq += 1
+  return canvasLiveEpochSeq
+}
+
+/** 关板/换板/换工作区/删节点共用：推进世代并清空（不保留 sessionId —— 调用方先 close）。 */
+function resetCanvasLive(reason: CanvasLiveReason, extra: Partial<BoardState> = {}): void {
+  const cur = useBoardStore.getState().canvasLive
+  useBoardStore.setState({
+    canvasLive: applyCanvasLive(cur, { type: 'cleanup', epoch: nextCanvasLiveEpoch(), reason }),
+    ...extra,
+  })
+}
 
 function liveHandlesFor(boardId: string): LiveHandles {
   const key = boardId || ''
@@ -1100,6 +1182,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
     agentNote: '',
     liveByBoard: {},
     live: undefined,
+    canvasLive: initialCanvasLive(),
 
     openArtifact: async (req) => {
       const seq = beginDoc()
@@ -1110,6 +1193,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
       // 换板 = 旧 LiveView 会话作废：句柄先收（回调不许再落到新板上），再丢掉旧会话。
       // 视图本身按池规则留着（它属于旧板，用户可能回去）；休眠由 embed.ts 的 TTL 扫描管。
       for (const boardId of Object.keys(get().liveByBoard)) releaseLiveHandles(boardId)
+      // 换板 = 画布 live 目标作废（nodeId 只在它自己那块板上唯一）。控制器在 open 变成
+      // false / nodeId 清空时会 render:close，所以这里只清状态与世代。
+      resetCanvasLive('board-switched')
       clearAgentBusy()
       set({
         open: true,
@@ -1381,6 +1467,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
       // 会话收尾：先把句柄清掉再写 closed（顺序反了，回调会在会话关掉之后仍改 store）。
       if (s.live && s.live.state !== 'closed') liveEvent({ type: 'BOARD_CLOSED' })
       if (s.source) releaseLiveHandles(s.source.artifactId)
+      // 画布 live 同一条纪律：推进世代（在途的 preview/open 回包作废）+ 清空切片。
+      // 原生视图的 render:close 由控制器的卸载清理发（它才知道 sessionId）。
+      resetCanvasLive('board-closed')
       clearAgentBusy()
       set({
         open: false,
@@ -1430,6 +1519,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
       const ref = node.artifact
       const boardId = s.source?.artifactId ?? ''
       if (!boardId) return
+      // 进 FocusView = 画布上的原生视图必须让位：两个 WebContentsView 同时可见时，
+      // 后建的那个不保证在上面（C1），用户会看到两块页面叠在一起。
+      if (s.canvasLive.nodeId || s.canvasLive.sessionId) get().exitCanvasLive('focus-view')
       const seq = docSeq
       const entry = normEntryPath(opts?.entry) || ref.entry
       const health = s.artifactNodeHealth[node.id]
@@ -1577,6 +1669,103 @@ export const useBoardStore = create<BoardState>((set, get) => {
         ...(reason === 'tab-closed' ? { note: i18nT('bd.live.tabClosed') } : {}),
       })
       if (toBoard) useAppStore.getState().setRightMaximized(true)
+    },
+
+    // —— 画布内单 hot live（P1-C1）——
+    //
+    // 这里只做**意图与写入口**：几何要 DOM（页面区矩形）、挂载要 IPC（preview/open）、
+    // rect 同步要 rAF —— 三件都在 `BoardCanvasLive` 里。store 持有会话与世代，
+    // 好处是"谁在 live"对所有组件是一个可订阅的事实（徽标/角标/键盘/Esc 都只读它）。
+    enterCanvasLive: (nodeId, opts) => {
+      const s = get()
+      const id = String(nodeId ?? '')
+      if (!id) return
+      const node = s.board.nodes.find((n) => n.id === id)
+      // 只有产物节点能 live：卡片/白板元素没有页面可交互。
+      if (!node || !isArtifactNode(node)) return
+      const cur = s.canvasLive
+      // 同节点重复点击：幂等（除非调用方明确要按新 key 重挂）。
+      if (!opts?.force && cur.nodeId === id && cur.state !== 'closed' && cur.state !== 'idle') return
+      // 换目标 = 旧会话立刻作废：先推进世代（迟到的回包全部丢弃），旧视图由控制器
+      // 按 `closed` 收尾；快照一直在下面，所以中间不会出现空白帧（I15）。
+      //
+      // **不动 selection**：选择语义属于 pointerdown（含 ⇧ 追加 / ⌥ 减选）。这里再写一次
+      // 会把 ⇧ 追加的多选收拢成单选，而且"点空白清选区"之后 live 目标也不该跟着消失。
+      set({ canvasLive: applyCanvasLive(cur, { type: 'target', epoch: nextCanvasLiveEpoch(), nodeId: id }) })
+    },
+
+    exitCanvasLive: (reason = 'escape') => {
+      const cur = get().canvasLive
+      if (!cur.nodeId && !cur.sessionId) {
+        if (cur.state !== 'idle' || cur.reason !== reason) {
+          set({ canvasLive: { ...cur, state: 'idle', reason } })
+        }
+        return
+      }
+      set({ canvasLive: applyCanvasLive(cur, { type: 'exit', epoch: nextCanvasLiveEpoch(), reason }) })
+    },
+
+    canvasLiveEvent: (ev) => {
+      const cur = get().canvasLive
+      // 世代/会话守卫统一在纯层做：这里只负责"读-算-写"。
+      if (isCanvasLiveStale(cur, 'epoch' in ev ? ev.epoch : undefined)) return
+      const next = applyCanvasLive(cur, ev)
+      if (next === cur) return
+      set({ canvasLive: next })
+    },
+
+    canvasLiveVersionOf: (nodeId) => {
+      const s = get()
+      const node = s.board.nodes.find((n) => n.id === nodeId)
+      if (!node || !isArtifactNode(node)) return 0
+      return effectiveVersionFor(
+        node.artifact,
+        useAppStore.getState().artifacts.items,
+        node.artifact.artifactId,
+        s.artifactNodeMeta[nodeId]?.latest,
+      )
+    },
+
+    resolveCanvasLiveTarget: async (nodeId) => {
+      const s = get()
+      const node = s.board.nodes.find((n) => n.id === nodeId)
+      if (!node || !isArtifactNode(node)) return { ok: false, reason: 'node-gone' }
+      const workspace = s.source?.workspace ?? useAppStore.getState().workspace ?? ''
+      if (!workspace) return { ok: false, reason: 'mount-failed', code: 'NO_WORKSPACE' }
+      if (s.artifactNodeHealth[nodeId]?.entry === 'missing') {
+        return { ok: false, reason: 'mount-failed', code: 'ENTRY_MISSING' }
+      }
+      const ref = node.artifact
+      if (!ref.artifactId) return { ok: false, reason: 'mount-failed', code: 'BAD_REF' }
+      const known = get().canvasLiveVersionOf(nodeId)
+      const resolved = known > 0
+        ? ({ ok: true, version: known } as const)
+        : await resolveLiveVersion(ref)
+      if (!resolved.ok) return { ok: false, reason: 'version-unresolved', code: resolved.error }
+      // 解析出来的 latest 落进健康表：下一帧的同步决策就能算出 RenderKey（I3）。
+      if (isFollowLatest(ref) && resolved.version > 0) {
+        set((st) => ({
+          artifactNodeMeta: {
+            ...st.artifactNodeMeta,
+            [nodeId]: { ...(st.artifactNodeMeta[nodeId] ?? {}), latest: resolved.version },
+          },
+        }))
+      }
+      const viewport = effectiveArtifactViewport(ref.viewport, node.frame)
+      const entry = normEntryPath(ref.entry)
+      if (!entry) return { ok: false, reason: 'mount-failed', code: 'ENTRY_MISSING' }
+      return {
+        ok: true,
+        target: {
+          workspace,
+          boardId: s.source?.artifactId ?? '',
+          nodeId,
+          artifactId: ref.artifactId,
+          version: resolved.version,
+          entry,
+          viewport: { w: viewport.w, h: viewport.h },
+        },
+      }
     },
 
     resumeLive: () => {
@@ -1869,6 +2058,37 @@ export const useBoardStore = create<BoardState>((set, get) => {
       set({ viewport: fitViewport(boardBounds(board), size), needFit: false })
     },
 
+    zoomToActualSize: (nodeId) => {
+      const s = get()
+      const id = nodeId ?? (s.selection.length === 1 ? s.selection[0] : '')
+      const node = id ? s.board.nodes.find((n) => n.id === id) : undefined
+      const artifact = node && isArtifactNode(node) ? node : null
+      const k = artifact ? zoomToFitScale(artifact.frame, artifact.artifact.viewport) : 1
+      if (!(k > 0) || !Number.isFinite(k)) return false
+      if (!artifact) {
+        // 没有目标节点：只把画布缩到 100%，围绕可视区中心（不改用户的平移）。
+        const anchor = { x: (s.size.w || 0) / 2, y: (s.size.h || 0) / 2 }
+        set({ viewport: clampVp(zoomViewportAt(s.viewport, anchor, k)), needFit: false })
+        return true
+      }
+      // 有节点：**把它的左上角贴到画布留白处**（而不是围绕中心缩放）。
+      //
+      // 为什么不是围绕节点中心：整页卡片通常比可视区高好几倍（390×5000 的页面在 100%
+      // 是 390×5000 屏幕 px），围绕中心缩放会把**页面顶部**推到窗口上方 —— 而原生视图
+      // 必须整块落在窗口内容区里（越界就会被主进程裁 → 页面重排，I7）。贴顶是最稳的：
+      // 用户要看的第一个首屏一定在，下半页本来也只显示快照。
+      const margin = CANVAS_ACTUAL_MARGIN
+      set({
+        viewport: clampVp({
+          x: margin - artifact.frame.x * k,
+          y: margin - artifact.frame.y * k,
+          k,
+        }),
+        needFit: false,
+      })
+      return true
+    },
+
     addCard: (at) => {
       const s = get()
       // 只有落地过的板才能加内容：加载中的空骨架加进去，保存会把整块板覆盖掉。
@@ -2016,7 +2236,15 @@ export const useBoardStore = create<BoardState>((set, get) => {
       const removed = s.board.nodes.length - nodes.length
       if (!removed) return 0
       const edges = s.board.edges.filter((e) => !drop.has(e.from) && !drop.has(e.to))
-      commitBoard({ ...s.board, nodes, edges }, { selection: [] })
+      // 删掉正在 live 的节点 = 目标不存在了：必须收会话（I12 无泄漏），不能留一个
+      // 指向已删除节点的原生视图浮在画布上。
+      const liveGone = !!s.canvasLive.nodeId && drop.has(s.canvasLive.nodeId)
+      commitBoard(
+        { ...s.board, nodes, edges },
+        liveGone
+          ? { selection: [], canvasLive: applyCanvasLive(s.canvasLive, { type: 'exit', epoch: nextCanvasLiveEpoch(), reason: 'node-gone' }) }
+          : { selection: [] },
+      )
       return removed
     },
 

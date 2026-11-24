@@ -1800,9 +1800,27 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 |---|---|---|---|---|---|
 | P1-A | Electron 单原生视图：open/rect/hide/close、预览 URL 白名单、DIP 几何/clamp、状态事件、几何单测 | 已合并 | task-yr2232n7 | **已合并** | `bcaebcf` / `4e76175` |
 | P1-B | 纯 renderSession：displayScale、0.85/1.15 阈值、dpr 档、遮挡、epoch、状态转移、纯测试 | 已合并 | task-g78kafps | **已合并** | `04c1f0f` / `8f2e8e3` |
-| P1-C | 前端接线：点击/双击热切换、快照回退、badge、遮挡仲裁、焦点/Esc | `.go-code/worktrees/p1-hotswitch` / `p1-hotswitch` | task-dana2kkp | **回传后验收；Esc 回归修复中** | `d527aac` |
+| P1-C | 前端接线：点击/双击热切换、快照回退、badge、遮挡仲裁、焦点/Esc | 已合并 | task-dana2kkp | **已合并**（Design Mode 留给 P1-D） | `e757ffd` / `d527aac` |
 | P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | 待 C | 待派 | 未开始 | — |
 | P1-E | 原生 E2E：锚定几何、热切换、遮挡、降级、Design 发布 | 待 C/D | 待派 | 未开始 | — |
+
+**P1-C1 验收（2026-11-23，`.go-code/worktrees/p1-hotswitch`）**
+
+- 新增纯层 `src/lib/canvasLive.ts`：页面区矩形（世界 → 窗口 client px，排除卡头）、I7 的 100% 闸（±2 CSS px，判据是**卡片分给页面的外框宽度** `frame.w × k`）、会话切片与世代、`preview → render:open` 编排（URL 只来自 `artifact:preview`）；阈值全部 import 自 P1-B，未复制 0.85/1.15、4px、120ms。
+- 新增控制器 `src/components/board/BoardCanvasLive.tsx`：rAF ≤30Hz（变化 >1px 才发）、`onRenderState` 单订阅、遮罩/失焦/可见性/裁切/卡头护栏、切目标就地 `replace:true`、卸载即 `render:close`。
+- store：`canvasLive` 切片 + `enterCanvasLive/exitCanvasLive/canvasLiveEvent/canvasLiveVersionOf/resolveCanvasLiveTarget/zoomToActualSize`；关板/换板/换工作区/删节点清理（**先留 sessionId 让控制器 close，再 released**）。
+- UI：四态角标（快照/挂载中…/LIVE/已降级 + 原因，`data-canvas-live[-reason]`）、`放大到 100% 可交互` 提示、单击（<4px）选中+热切换、双击页面区 = 回 100% 再挂、双击卡头仍是 FocusView、⌘0、Esc（宿主有焦点时）。
+- 遮挡仲裁不另起注册表：`lib/boardOverlay.ts` 增量 `data-board-occluder` 标注 + `scanOccluders()`（含框选手势），P1-B 的 `shouldHideLive/rectsIntersect` 直接吃；`useOverlayOpen` 仍只管键盘。
+- 验收：`test:canvas-live` 182、`test:board-store` 57（新增 8 条）、`test:board` 346、`test:render-session` 307、`test:live-layer` 29；tsc 两套、`build:electron`、`vite build`、`test:css`、eslint 全通过。
+- **Esc 仲裁（回归修复）**：§3.6.3 的层级 3 只在"屏幕上真有东西可退"时生效（`canvasLiveBlocksEscape`：有 sessionId，或 state ∈ live/mounting/hidden）。点一下卡片但几何不达标只留下一个**意图**（快照 + 角标），此时 Esc 必须继续往下一层走 —— 否则"Esc 清空选区"在点过卡片之后失效（`artifact_board_e2e` [1.8] 实测回归）。修复后 `e2e:workbench-board:native` 106 项全通过、`e2e:workbench-board-edges:native` 39 项全通过、`e2e:canvas-live-switch:native` 26 项全通过。
+- 原生 E2E：新增 `e2e/native/canvas_live_switch_e2e.cjs`（`e2e:canvas-live-switch:native`）**26/26 通过**：双击页面区挂载（bounds 267,122 375×667 = 页面区左上角 + 设计视口）、不盖卡头、快照在底下、设备菜单遮挡 → `setVisible(false)` 且 bounds 不变 → 撤走原地恢复、Esc 回快照、全程仅 1 个视图。
+- 已知边界（P1-C1 交付时如实记录）：
+  1. **窗口必须放得下整块设计视口**。900 高的屏幕装不下 844 高的手机首屏（页面区 y=122 + 844 > 895），此时正确行为是**不挂**（`已降级 · clipped`），这也意味着 laptop 上手机页面只有换更矮的设备预设（如 iPhone SE 375×667）才可交互；根治需要 P1 计划 §4.4 的 scale 原语（P1-A 没有）。
+  2. **Esc 只在宿主有焦点时生效**。原生视图 `document-committed` 后会 `focus()` 自己，此时宿主收不到键盘事件；计划 §3.6.3 把这条指派给主进程 `before-input-event` 转发 —— P1-A 未实现，属 P1-A 范围（本次未改）。
+  3. 外观设置里的**原生窗口 zoom ≠ 1** 时，主进程算出的 bounds ≠ 设计视口（`viewportMatch:false`），本层按 I7 关会话退快照（`viewport-mismatch`）；未做换算（缺 zoomFactor 读取通路）。
+  4. 整页快照与原生视图在接缝处有 <1% 的比例差（`.board-node-shot` 的 `object-fit: contain` 与卡片/页面长宽比略有出入），只影响接缝观感，不影响点击。
+  5. 原生 E2E 之外的既有画布套件（`artifact_board_e2e` 等）里「单击节点中心」现在可能真的挂上 live（当 s 恰好 = 1）；`artifact_board_e2e` 的 FocusView 用例已按 §3.6.1 改成双击卡头，其余套件留给 P1-E 统一回归。
+  6. `e2e:workbench-board-export:native` 有 **1 项与本次无关的既有失败**：它断言导出 JSON 的 `schema === 1`，而 `lib/board.ts:582` 的 `BOARD_SCHEMA` 在本文基线 `056c5d9` 上就已经是 2（`git show 056c5d9:desktop/app/src/lib/board.ts`）。P1-C1 不碰导出与 schema，未顺手改这条断言。
 
 **P1-B 验收（2026-11-23 18:16，已合并）**
 

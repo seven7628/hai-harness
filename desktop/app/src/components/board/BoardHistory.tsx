@@ -160,6 +160,7 @@ export default function BoardHistory() {
       {open ? (
         <div
           className="board-history-pop"
+          data-board-occluder="1"
           ref={popRef}
           role="dialog"
           // K5：历史是模态的（打开后只该在面板里操作），显式声明给屏幕阅读器。

@@ -179,6 +179,7 @@ function DeviceMenu({ ids, variant, sizeText, disabled, disabledHint, className 
           <div
             ref={menuRef}
             className="board-device-menu"
+            data-board-occluder="1"
             role="menu"
             aria-label={t('bd.device.menu')}
             data-board-device-menu="1"

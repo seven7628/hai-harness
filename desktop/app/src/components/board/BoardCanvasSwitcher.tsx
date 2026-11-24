@@ -181,6 +181,7 @@ export default function BoardCanvasSwitcher() {
         <div
           ref={menuRef}
           className="board-menu board-canvas-menu"
+          data-board-occluder="1"
           role="menu"
           aria-label={t('bd.canvas.switch')}
           data-board-canvas-menu="1"

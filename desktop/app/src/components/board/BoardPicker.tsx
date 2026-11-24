@@ -174,7 +174,7 @@ export default function BoardPicker({ onClose }: { onClose: () => void }) {
   const menuItem = menu ? list.find((x) => x.id === menu.id) ?? null : null
 
   return (
-    <div className="board-picker" data-board-picker="1" role="dialog" aria-label={t('bd.addArtifact')} ref={rootRef}>
+    <div className="board-picker" data-board-picker="1" data-board-occluder="1" role="dialog" aria-label={t('bd.addArtifact')} ref={rootRef}>
       <div className="board-picker-head">
         <span>{t('bd.addArtifact')}</span>
         <button type="button" className="board-picker-close" onClick={onClose} aria-label={t('bd.close')}>✕</button>

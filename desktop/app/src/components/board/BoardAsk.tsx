@@ -541,6 +541,7 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
         ? 'element'
         : 'board'
 
+  // P1-C1：Ask 条非模态（不抢键），但它压住原生视图时就点不动了 —— 几何上算遮挡。
   return (
     <div
       ref={panelRef}
@@ -548,6 +549,7 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
       role="dialog"
       aria-label={t('bd.ask')}
       data-board-ask-panel="1"
+      data-board-occluder="1"
       style={dock ? { position: 'static', width: 'auto', margin: '8px 12px', transform: 'none', flex: '0 0 auto' } : undefined}
     >
       <div className="wb-ask-top">
