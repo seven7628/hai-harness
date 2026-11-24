@@ -23,6 +23,69 @@ export interface PluginHostRequestWire {
   payload?: unknown
 }
 
+// —— 画布单 hot live（P1-A）的 IPC 线格式 ——
+// 与 src/transport/types.ts 的同名类型逐字段对齐（preload 编译单元不引 src，只能各一份）。
+// 回执一律**不抛**：错误码（URL_NOT_ISSUED / LIVE_BUSY / …）要原样到渲染层才好降级。
+export type RenderStateWire = 'mounting' | 'live' | 'hidden' | 'closed' | 'crashed'
+export interface RenderRectWire {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+export interface RenderOpenRequestWire {
+  boardId?: string
+  nodeId?: string
+  workspace: string
+  artifactId: string
+  /** 解析后的真实版本，必须 > 0（0 = follow latest 由渲染层先解析）。 */
+  version: number
+  entry: string
+  srcPath?: string
+  /** 必须来自 artifactPreview 的返回值（主进程有「已签发」登记表）。 */
+  url: string
+  viewport: { w: number; h: number }
+  /** CSS px（视口内）。缺省 = 先不显示，等 renderRect。 */
+  rect?: RenderRectWire
+  visible?: boolean
+  /** 已有别的 live 目标时：true = 就地切换；false/缺省 = 回 LIVE_BUSY。 */
+  replace?: boolean
+}
+export interface RenderOpenReplyWire {
+  ok: boolean
+  sessionId?: string
+  viewId?: string
+  state?: RenderStateWire
+  epoch?: number
+  bounds?: RenderRectWire | null
+  reused?: boolean
+  code?: string
+  message?: string
+}
+export interface RenderRectReplyWire {
+  ok: boolean
+  visible?: boolean
+  bounds?: RenderRectWire | null
+  clipped?: boolean
+  stale?: boolean
+  code?: string
+  message?: string
+}
+export interface RenderStateEventWire {
+  type: 'render:state'
+  sessionId: string
+  viewId: string
+  state: RenderStateWire
+  /** 永远有值：open / document-committed / rect / caller / occluded / window-blur / … */
+  reason: string
+  epoch: number
+  bounds: RenderRectWire | null
+  viewport: { w: number; h: number } | null
+  scale: number | null
+  viewportMatch: boolean
+  at: number
+}
+
 // —— 产物管理页（Artifacts，§14.15）的 IPC 线格式 ——
 // 与 src/transport/types.ts 的同名类型逐字段对齐（preload 编译单元不引 src，只能各一份；
 // 漏一个字段的后果只是那一格空着，不会静默错位 —— 所以宁可显式列全）。
@@ -747,6 +810,22 @@ const api = {
     ipcRenderer.invoke('artifact:snapshot-batch', req) as Promise<ArtifactSnapshotBatchReplyWire>,
   artifactSnapshotGc: (req: { workspace: string; budgetBytes?: number }) =>
     ipcRenderer.invoke('artifact:snapshot-gc', req) as Promise<ArtifactSnapshotGcReplyWire>,
+  // —— 画布单 hot live（P1-A，计划 §4.6.2 / §4.6.7）——
+  // URL 必须是 artifactPreview 刚签发的那一条；主进程有两道闸（形状白名单 + 已签发登记表）。
+  // 状态不进 invoke 回执（挂载是异步的）：订阅 onRenderState 收 mounting/live/hidden/closed/crashed。
+  renderOpen: (req: RenderOpenRequestWire) => ipcRenderer.invoke('render:open', req) as Promise<RenderOpenReplyWire>,
+  renderRect: (req: { sessionId: string; rect: RenderRectWire; seq?: number; visible?: boolean }) =>
+    ipcRenderer.invoke('render:rect', req) as Promise<RenderRectReplyWire>,
+  renderHide: (req: { sessionId: string; reason?: string }) =>
+    ipcRenderer.invoke('render:hide', req) as Promise<{ ok: boolean; state?: RenderStateWire; code?: string; message?: string }>,
+  renderClose: (req: { sessionId: string }) =>
+    ipcRenderer.invoke('render:close', req) as Promise<{ ok: boolean; closed?: boolean; code?: string; message?: string }>,
+  renderStatus: () => ipcRenderer.invoke('render:status') as Promise<Record<string, unknown>>,
+  onRenderState: (cb: (ev: RenderStateEventWire) => void) => {
+    const listener = (_e: unknown, ev: RenderStateEventWire) => cb(ev)
+    ipcRenderer.on('render:state', listener)
+    return () => ipcRenderer.removeListener('render:state', listener)
+  },
   // 右栏终端（PTY）控制面（docs/TERMINAL_DESIGN.md §5.1）：三条都**主进程直发** bridge 命令
   // 并把 command_response 的 data 带回来（渲染层 command 通道只结算 ok/error，拿不到
   // pty_id / url / ticket）。WS 数据面不过 IPC —— 渲染层拿 url 自己开 WebSocket。
@@ -879,6 +958,13 @@ export interface HostApi {
   artifactSnapshot: (req: ArtifactSnapshotRequestWire) => Promise<ArtifactSnapshotReplyWire>
   artifactSnapshotBatch: (req: ArtifactSnapshotBatchRequestWire) => Promise<ArtifactSnapshotBatchReplyWire>
   artifactSnapshotGc: (req: { workspace: string; budgetBytes?: number }) => Promise<ArtifactSnapshotGcReplyWire>
+  // 画布单 hot live（P1-A）：四条命令 + 一条只读诊断 + 一条事件订阅。
+  renderOpen: (req: RenderOpenRequestWire) => Promise<RenderOpenReplyWire>
+  renderRect: (req: { sessionId: string; rect: RenderRectWire; seq?: number; visible?: boolean }) => Promise<RenderRectReplyWire>
+  renderHide: (req: { sessionId: string; reason?: string }) => Promise<{ ok: boolean; state?: RenderStateWire; code?: string; message?: string }>
+  renderClose: (req: { sessionId: string }) => Promise<{ ok: boolean; closed?: boolean; code?: string; message?: string }>
+  renderStatus: () => Promise<Record<string, unknown>>
+  onRenderState: (cb: (ev: RenderStateEventWire) => void) => () => void
   artifactRename: (req: { workspace: string; id: string; title: string }) => Promise<ArtifactWriteReplyWire>
   artifactDelete: (req: { workspace: string; id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReplyWire>
   artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) => Promise<{ ok: boolean; path?: string; bytes?: number; width?: number; height?: number; mime?: string; error?: string }>
