@@ -18,6 +18,7 @@ import type { FileActivity, FileOperation } from '../lib/fileActivity'
 // R08a：纯文本与 CSV 两条分支已迁到渲染器注册表（text / csv），这里只留宿主。
 // markdown 预览那条**没动**（本轮三个渲染器不含 markdown）。
 import { PreviewHost } from '../surfaces/preview/PreviewHost'
+import { useFileRefresh } from './useFileRefresh'
 import { useCodeHtml } from '../surfaces/preview/useCodeHtml'
 import { fileRefOf } from '../surfaces/preview/registry'
 import { preloadRenderers } from '../surfaces/preview/loader'
@@ -159,8 +160,6 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
   // 转换在途的文件路径（xlsx/docx/pptx 任一）——驱动按钮「转换中…」与禁用，见 renderBinaryActions。
   const officeBusy = useAppStore((s) => s.officeBusy)
   const showToast = useAppStore((s) => s.showToast)
-  // 头部 ↻（2026-11 用户要求）：与标签右键「刷新」同一个 store 动作，只是从面板头部也能点到。
-  const refreshFilePreview = useAppStore((s) => s.refreshFilePreview)
   // 高亮 HTML（text 渲染器的输入）：抽到 surfaces/preview/useCodeHtml，与独立预览面板
   // 共用同一实现 —— 包括「外观 → 代码主题」换到同侧另一个主题时必须重算这一条
   //（高亮结果是字符串，不像 CSS 变量会自动跟着走；此前踩过的缺陷见该文件顶部注释）。
@@ -217,29 +216,8 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
   // 依赖里带 filePreviews：响应写回缓存后 effect 重跑一次（此时已有内容 → 直接返回）。
   useEffect(() => { if (tabPath && !filePreview) ensureFilePreview(tabPath) }, [tabPath, filePreview, filePreviews, ensureFilePreview])
 
-  // —— 头部 ↻：重读磁盘（标题 rp.file.refreshHint）——
-  //
-  // 为什么需要「刷新中」这个局部态：右键菜单点完就关了，用户靠内容变化判断结果；而头部按钮
-  // 是个常驻控件 —— 文件没变（或读盘失败）时若一点反馈都没有，看起来就像按钮坏了。
-  // 结束判据是「缓存条目换了引用」（响应回来，成功失败都不写缓存的那两条路见下面的超时），
-  // 超时是兜底：响应根本没回来时按钮不能永远灰着。
-  const [refreshing, setRefreshing] = useState(false)
-  const prevPreview = useRef(filePreview)
-  useEffect(() => {
-    if (prevPreview.current === filePreview) return
-    prevPreview.current = filePreview
-    setRefreshing(false)
-  }, [filePreview])
-  useEffect(() => {
-    if (!refreshing) return
-    const timer = window.setTimeout(() => setRefreshing(false), 2500)
-    return () => window.clearTimeout(timer)
-  }, [refreshing])
-  const refreshNow = () => {
-    if (!tabPath) return
-    refreshFilePreview(tabPath)
-    setRefreshing(true)
-  }
+  // —— 头部 ↻：重读磁盘（实现与「刷新中」判断见 useFileRefresh，与 PreviewPanel 共用）——
+  const { refreshing, refresh: refreshNow } = useFileRefresh(tabPath)
 
   // 每次打开文件 → Markdown 模式回到默认（预览）。用户决策「不记住」：语义是
   // **每次打开**都回默认，不只是「换到另一个文件」时。（openSeq 每次命中该标签自增，

@@ -16,6 +16,7 @@ import { fileKeyOf, useAppStore } from '../../store/useAppStore'
 import { useT } from '../../i18n'
 import { displayPath } from '../../lib/localAsset'
 import { PreviewHost } from './PreviewHost'
+import { useFileRefresh } from '../../components/useFileRefresh'
 import { fileRefOf } from './registry'
 
 export function PreviewPanel({ path, tabId }: { path?: string; tabId?: string }) {
@@ -27,6 +28,9 @@ export function PreviewPanel({ path, tabId }: { path?: string; tabId?: string })
     () => (path ? filePreviews[fileKeyOf(path, workspace)] : undefined),
     [filePreviews, path, workspace],
   )
+  // 头部 ↻（与 FilePreviewTab 同一个 hook / 同一个 store 动作）：预览标签没有工具条，
+  // 内容又是打开时那一份快照 —— agent 或外部编辑器改盘后只能靠它重读。
+  const { refreshing, refresh } = useFileRefresh(path)
   // 缓存缺失 → 补拉（切工作区清空 / 被上限淘汰 / 重启恢复出来的标签都会走到）
   useEffect(() => {
     if (path && !filePreview) ensureFilePreview(path)
@@ -46,10 +50,20 @@ export function PreviewPanel({ path, tabId }: { path?: string; tabId?: string })
         : (
           <div className="file-source" data-preview-mode="preview">
             <div className="file-source-meta mono">
-              {displayPath(path, workspace)}
-              {filePreview && !filePreview.binary
-                ? ` · ${t('rp.file.lines').replace('{n}', String(filePreview.lines))}${filePreview.truncated ? t('rp.file.truncated') : ''}`
-                : ''}
+              <span className="file-source-meta-t">
+                {displayPath(path, workspace)}
+                {filePreview && !filePreview.binary
+                  ? ` · ${t('rp.file.lines').replace('{n}', String(filePreview.lines))}${filePreview.truncated ? t('rp.file.truncated') : ''}`
+                  : ''}
+              </span>
+              <button
+                className="file-refresh"
+                data-busy={refreshing ? '1' : undefined}
+                disabled={refreshing}
+                onClick={refresh}
+                title={t('rp.file.refreshHint')}
+                aria-label={t('rp.file.refreshHint')}
+              >↻</button>
             </div>
             {filePreview
               ? <PreviewHost file={file} tabId={tabId} content={filePreview.content} truncated={filePreview.truncated} />
