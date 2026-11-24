@@ -46,6 +46,7 @@ import {
 } from '../../lib/boardGesture'
 import { overlayCount, useOverlayOpen } from '../../lib/boardOverlay'
 import { isSelectionTap } from '../../lib/renderSession'
+import { canvasLiveBlocksEscape } from '../../lib/canvasLive'
 import {
   arrowEndpoints,
   newElementId,
@@ -672,7 +673,12 @@ export default function BoardCanvas() {
         // P1-C1 / §3.6.3 层级 3：live 中 Esc = 退出 live，回快照。
         // 放在拉线/框选/选区之前：正在 live 的那一页是用户此刻的"当前位置"，
         // 一次 Esc 只退一层。浮层开着时上面已经 return（层级 4 由浮层自己处理）。
-        if (st.canvasLive.nodeId || st.canvasLive.sessionId) {
+        //
+        // 判据是"屏幕上真的有东西可退"（有会话 / live / mounting / hidden），**不是**
+        // "有没有 live 目标"：点一下卡片但几何不达标时只会留下一个**意图**（快照 +
+        // 角标），那种状态必须让 Esc 继续往下走 —— 否则"Esc 清空选区"会失效
+        //（artifact_board_e2e 的 [1.8] 就是这条）。
+        if (canvasLiveBlocksEscape(st.canvasLive)) {
           e.preventDefault()
           st.exitCanvasLive('escape')
           return

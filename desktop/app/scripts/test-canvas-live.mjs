@@ -71,6 +71,7 @@ const {
   initialCanvasLive,
   applyCanvasLive,
   isCanvasLiveStale,
+  canvasLiveBlocksEscape,
   canvasLiveNativeEvent,
   openCanvasLive,
   acquireOverlay,
@@ -368,6 +369,41 @@ function sessionCases() {
 }
 
 // ——————————————————————————————————————————————
+function escCases() {
+  console.log('\n[5.5] Esc 仲裁（层级 3 只在"真有东西可退"时生效）')
+  const target = (state, extra = {}) => ({
+    nodeId: 'n1',
+    epoch: 2,
+    state,
+    reason: 'idle',
+    ...extra,
+  })
+  // 有会话（视图已建：可见 / 挂首帧 / 被遮挡藏起来）→ 吃。
+  for (const state of ['live', 'mounting', 'hidden']) {
+    assert(canvasLiveBlocksEscape(target(state, { sessionId: 's1' })), `${state} + 会话 → Esc 先退 live`)
+    assert(canvasLiveBlocksEscape(target(state)), `${state}（会话 id 还没回填）也算有东西可退`)
+  }
+  // 「意图」而不是「层」：点了卡片但几何不达标 / 已经关掉 → 不许多吃一次 Esc。
+  for (const state of ['idle', 'degraded', 'closed']) {
+    assert(!canvasLiveBlocksEscape(target(state)), `${state} 且没有会话 → Esc 必须落到下游（清选区/关浮层）`)
+  }
+  assert(!canvasLiveBlocksEscape(initialCanvasLive()), '初始切片不吞 Esc')
+  assert(!canvasLiveBlocksEscape(null), '没有切片也不吞')
+  // 复现 artifact_board_e2e [1.8] 的那条：点过卡片（留下降级目标）之后 Esc 仍要清选区。
+  let st = applyCanvasLive(initialCanvasLive(), { type: 'target', epoch: 2, nodeId: 'n1' })
+  st = applyCanvasLive(st, { type: 'gate', epoch: 2, ok: false, reason: 'scale-out' })
+  eq([st.state, st.nodeId], ['degraded', 'n1'], '点击后留下的是降级目标（快照 + 角标）')
+  assert(!canvasLiveBlocksEscape(st), '这种状态 Esc 不吞（选区照常清空）')
+  // 真 live 起来之后 Esc 仍然先退 live（P1-C 行为不退化）。
+  let live = applyCanvasLive(initialCanvasLive(), { type: 'target', epoch: 2, nodeId: 'n1' })
+  live = applyCanvasLive(live, { type: 'opened', epoch: 2, sessionId: 's1' })
+  assert(canvasLiveBlocksEscape(live), '挂上会话之后 Esc = 退出 live')
+  // 关板把目标清空但会话还在 → 仍然要吃（否则视图没人关）。
+  const closing = applyCanvasLive(live, { type: 'cleanup', epoch: 3, reason: 'board-closed' })
+  assert(canvasLiveBlocksEscape(closing), 'cleanup 之后会话还在 → 仍算有东西可退')
+}
+
+// ——————————————————————————————————————————————
 async function openCases() {
   console.log('\n[6] 挂载编排（preview → render:open；URL 只来自 preview）')
   const rect = { x: 261, y: 308, w: 390, h: 844 }
@@ -479,6 +515,7 @@ async function main() {
   wireCases()
   decisionCases()
   sessionCases()
+  escCases()
   await openCases()
   occluderCases()
   console.log(`\n全部通过（${pass} 项）`)

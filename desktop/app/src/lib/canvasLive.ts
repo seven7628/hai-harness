@@ -522,6 +522,25 @@ export function isCanvasLiveStale(cur: CanvasLiveSession | null | undefined, epo
 }
 
 /**
+ * Esc 该不该被本层"吃掉"（§3.6.3 的层级 3：live 中 → 退出 live）。
+ *
+ * 判据是**屏幕上真的有东西可退**，而不是"有没有目标"：
+ *   · `sessionId` 存在 = 原生视图已建（可见 / 挂着首帧 / 被遮挡藏起来）→ 吃；
+ *   · `state` ∈ live / mounting / hidden → 同上（会话 id 还没回填的那几百毫秒也算）；
+ *   · `degraded` / `closed` / `idle` 且没有会话 → 画布上**只有快照与角标**，本层没有
+ *     任何层可退。这时必须让 Esc 落到下游（清选区 / 关浮层），否则"点过卡片之后
+ *     Esc 就再也清不掉选区"—— 这是把 live 目标（一次点击的**意图**）当成了"打开的层"。
+ *
+ * 为什么不顺带把降级目标清掉：那是"意图"不是"层"，它会在几何恢复后自动重挂；Esc 的
+ * 语义是一次只退一层，退不到意图这一层（与 §3.6.3 的严格顺序一致）。
+ */
+export function canvasLiveBlocksEscape(sess: CanvasLiveSession | null | undefined): boolean {
+  if (!sess) return false
+  if (sess.sessionId) return true
+  return sess.state === 'live' || sess.state === 'mounting' || sess.state === 'hidden'
+}
+
+/**
  * 会话转移（**纯函数**）。所有异步路径都必须过它 —— 这是"恰好一个 live 目标"（I1）与
  * "迟到回包不许改状态"（P1-B 的 epoch 纪律）的唯一落点。
  */
