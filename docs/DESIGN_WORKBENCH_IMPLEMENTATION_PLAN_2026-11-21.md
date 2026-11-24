@@ -1783,7 +1783,32 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-23 07:14：P0-D 72/72 通过并合并（`3d2d479`）；整页、底部像素、contain、50/100/200% 缩放、schema 2 重开均已锁定。
 - 2026-11-23 07:20：P0-C2 设备预设/视口 UI 合并（`70c8ec1`）；346 项 board 测试 + P0-D 72/72 + 既有 Board E2E 重跑全绿；顶栏关闭按钮回到窗口内。
 - 2026-11-23 07:24：P0-E 设备 UI 原生 E2E 派单（`p0-ui-e2e` / task-2m63q6rp）；覆盖预设添加、切换、Alt 拖拽、Fit/Fill、长副标题与持久化。
-- 2026-11-23 07:35：P0-E 112/112 通过并合并（`4a427b7`）；P0 核心链路闭环，下一步待拍 P1 hot live 或 P0 状态轴/变体组。
+- 2026-11-23 07:35：P0-E 112/112 通过并合并（`4a427b7`）；P0 核心链路闭环，下一步 P1 hot live。
+- 2026-11-23 18:02：P1-A（原生单视图层）与 P1-B（纯 renderSession）分别派单到 `p1-native` / `p1-state`，独立 worktree。
+
+### 12.2.9 P1 单 hot live 执行看板（2026-11-23 起）
+
+**目标**：所有节点继续显示整页快照；点击（或双击）active node 热切换为**唯一**一个原生 live 视图；单 active frame 内多元素编辑。多 frame 同时 live 仍明确不做。
+
+**拆分**
+
+| ID | 范围 | worktree / branch | 子智能体 | 状态 | 交付 |
+|---|---|---|---|---|---|
+| P1-A | Electron 单原生视图：open/rect/hide/close、预览 URL 白名单、DIP 几何/clamp、状态事件、几何单测 | `.go-code/worktrees/p1-native` / `p1-native` | task-yr2232n7 | 进行中 | 待回传 |
+| P1-B | 纯 renderSession：displayScale、0.85/1.15 阈值、dpr 档、遮挡、epoch、状态转移、纯测试 | `.go-code/worktrees/p1-state` / `p1-state` | task-g78kafps | 进行中 | 待回传 |
+| P1-C | 前端接线：点击/双击热切换、快照回退、badge、遮挡仲裁、焦点/Esc | 待 A/B 合并后建 | 待派 | 未开始 | — |
+| P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | 待 C | 待派 | 未开始 | — |
+| P1-E | 原生 E2E：锚定几何、热切换、遮挡、降级、Design 发布 | 待 C/D | 待派 | 未开始 | — |
+
+**约束**
+
+1. 同时最多 1 个 live；切换时旧 live 先回快照，120ms 内完成；未决文本先提交/取消。
+2. 画布 `s ∉ [0.85,1.15]` 只显示快照 + 「放大到 100% 可交互」；点击不偷偷改缩放，双击/⌘0 才回 100%。
+3. 原生视图不可 transform/clip；只接受轴对齐矩形；与 DOM 浮层相交时 **hide**，不缩不挪（I8）。
+4. live 只是设计视口（1440×900 / 393×844），不是整页可交互；整页仍看快照。
+5. 任何降级必须有 badge/文案（I11），不允许静默空白。
+
+**合并顺序**：A + B 一起进 integration → C 前端接线 → D Design Mode → E E2E；C 之前不改 `ArtifactNodeView`/`useBoardStore` 的 live 状态。
 
 ### 12.3 后续（不在本次交付）
 
