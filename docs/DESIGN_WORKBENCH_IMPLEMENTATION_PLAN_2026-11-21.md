@@ -1798,6 +1798,8 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-24 00:52：main 合并 P1（`39fdae8`）；用户 refresh/right-panel 改动备份→stash→合并→pop 恢复，diff 内容一致。
 - 2026-11-24 00:55：P1 全量 sweep 首跑 8/10（live-switch 的 overlay 恢复、canvas-design 的 live 挂载超时），单跑与第二次 sweep 均 10/10；记录为聚焦/启动时序 flake，产品单跑通过。
 - 2026-11-24 01:00：P1 合并 main（`39fdae8`），用户 refresh/right-panel 改动已恢复；开始 P0-F1 状态轴（`p0-state` / task-j7tnkevn）。
+- 2026-11-24 01:35：P0-F1 验收并合并 main（`27be743` + aria 修复 `1a0995d`，merge `0d39b90`）。`test:node-state` 319、board 346、board-store 57、canvas-live 182、canvas-design 74、board-a11y 33、css、两套 tsc、build:electron、vite 全绿。已知缺口：`empty/generating/stream/complete/offline` 当前 store 无可达事实（留 P2 意图/网络层）；`newer` 只接 LiveView `NEW_VERSION`；17 态逐态视觉截图（§5.2）未做原生 E2E，留 P0-F1b。
+- 2026-11-24 01:40：P1 sweep 复跑：首跑 8/10（live-switch、canvas-design 各 1 次 flake），两条单跑均全绿（26/26、28/28）；归因聚焦/启动时序，非产品回归。
 - 2026-11-24 00:52：main 合并 P1（`39fdae8`）；用户 refresh/right-panel 改动已先备份、stash、合并后自动 pop 恢复（diff 内容一致，仅行号偏移）；主树 P1 完整。
 
 ### 12.2.9 P1 单 hot live 执行看板（2026-11-23 起）
@@ -1813,7 +1815,8 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | P1-C | 前端接线：点击/双击热切换、快照回退、badge、遮挡仲裁、焦点/Esc | 已合并 | task-dana2kkp | **已合并**（Design Mode 留给 P1-D） | `fb64097` / `e757ffd` / `d527aac` |
 | P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | 已合并 main | task-huh24qmg | **已合并** | `b0d2375` / `38ebf21` |
 | P1-E | 原生 E2E 全量 sweep + 修 stale schema 断言 + 一键脚本 | 已合并 main | task-ke6r4gpk | **已合并** | `2639e4f` / `de321f5` |
-| P0-F1 | 17 基态 + 3 装饰态状态轴：pure resolver、data-state、CSS、a11y、测试 | `.go-code/worktrees/p0-state` / `p0-state` | task-j7tnkevn | 进行中 | 待回传 |
+| P0-F1 | 17 基态 + 3 装饰态状态轴：pure resolver、data-state、CSS、a11y、测试 | 已合并 main | task-j7tnkevn | **已合并**（`27be743` / merge `0d39b90`） | `nodeState.ts` 319 项 |
+| P0-F2 | 变体组最小闭环：建组/加入/重排 row·column/命名/复制/淘汰 + 持久化 | `.go-code/worktrees/p0-variant` / `p0-variant` | 待派 | 待派 | — |
 
 **P1-E 验收（2026-11-23 20:40，已合入 integration）**
 
