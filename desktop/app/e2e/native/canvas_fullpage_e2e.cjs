@@ -938,7 +938,13 @@ async function main(win) {
   await waitFor(() => hostDom(win)(`return !!document.querySelector('[data-board-group-name-input]')`), {
     label: '双击组名后出现输入框', timeout: 5000,
   })
-  await typeText(win, 'Hero variants')
+  // 真键盘逐字符输入在宿主繁忙时会丢字符（本机实测丢了 "iants"）。改用 Chromium 的
+  // insertText（仍进入真实输入框 + 触发 React onChange），并在 Enter 前钉住输入值。
+  await hostDom(win)(`document.querySelector('[data-board-group-name-input]')?.select(); return true`)
+  await win.webContents.insertText('Hero variants')
+  await waitFor(() => hostDom(win)(`return document.querySelector('[data-board-group-name-input]')?.value === 'Hero variants'`), {
+    label: '组名输入框收到完整文本', timeout: 5000,
+  })
   await realKey(win, 'Return')
   const renamed = await waitFor(async () => {
     const g = await groupGeo(win)

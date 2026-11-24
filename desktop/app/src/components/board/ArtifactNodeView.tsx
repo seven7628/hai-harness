@@ -439,19 +439,6 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Pro
         >
           {label}
         </button>
-        {/* 变体坐标（P0-F2，计划 §3.2.4）：`style` 或 `@390`。
-            只在节点属于变体组时出现；尺寸与其它卡头胶囊一致（世界像素，不反缩放 ——
-            卡头高度固定 26px，反缩放会让胶囊比卡头还高）。 */}
-        {node.variant ? (
-          <span
-            className="board-node-variant"
-            data-board-node-variant={variantChipText(node.variant)}
-            data-board-node-group={node.variant.groupId}
-            title={t('cv.variant.chipHint')}
-          >
-            {variantChipText(node.variant)}
-          </span>
-        ) : null}
         {issues.length ? (
           <button
             type="button"
@@ -531,6 +518,20 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Pro
         ) : null}
       </div>
       <div className="board-node-shot" data-fit={viewport.fit}>
+        {/* 变体坐标（P0-F2，计划 §3.2.4）：style 或 @390。
+            放在页面区左上角而不是卡头：卡头已有标题 + 版本 + 设备 + 取景四组信息，
+            再塞一个胶囊会把 360px 卡片的标题压成「Ca...」（P0-F2 原生截图发现）。
+            pointer-events:none，不吃页面/拖拽手势；live 时被原生视图盖住是预期的。 */}
+        {node.variant ? (
+          <span
+            className="board-node-variant"
+            data-board-node-variant={variantChipText(node.variant)}
+            data-board-node-group={node.variant.groupId}
+            title={t('cv.variant.chipHint')}
+          >
+            {variantChipText(node.variant)}
+          </span>
+        ) : null}
         {/* 「放大到 100% 可交互」：几何不达标时**必须**给出口（§3.1.4 / I11），
             否则用户只知道"点不动"。双击页面区就是那条出口；这里只是提示。
             pointer-events:none —— 提示不能吃掉拖动手势。 */}

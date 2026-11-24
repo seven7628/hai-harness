@@ -2208,17 +2208,31 @@
 /* 节点卡头上的变体坐标胶囊（`暖色` / `@390`）：与版本/设备胶囊同一档尺寸，
    放在 label 之后、角标之前 —— 先读"这是谁"，再读"它在组里的坐标"。 */
 .board-node-variant {
-  flex: 0 0 auto;
-  max-width: 40%;
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  z-index: 2;
+  max-width: calc(100% - 10px);
   overflow: hidden;
   padding: 1px 6px;
   border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
   border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  background: color-mix(in srgb, var(--paper-2) 88%, transparent);
   color: color-mix(in srgb, var(--accent) 82%, var(--ink));
   font-size: 9.5px;
   font-weight: 560;
   line-height: 1.6;
   text-overflow: ellipsis;
   white-space: nowrap;
+  pointer-events: none;
+  /* 页面区是内容本身：坐标胶囊只在「正在操作这张卡」时出现（hover / 选中 / 键盘焦点），
+     否则它会在每张快照左上角压住页面自己的第一行。data-* 仍在 DOM 里，e2e 照读。 */
+  opacity: 0;
+  transition: opacity 90ms ease;
+}
+.board-node:hover .board-node-variant,
+.board-node.is-selected .board-node-variant,
+.board-node:focus-within .board-node-variant { opacity: 1; }
+@media (prefers-reduced-motion: reduce) {
+  .board-node-variant { transition: none; }
 }
