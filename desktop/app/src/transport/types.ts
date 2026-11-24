@@ -755,6 +755,79 @@ export interface ArtifactSnapshotGcReply {
   message?: string
 }
 
+// —— 画布单 hot live（P1-A）——
+// 与 electron/preload.ts 的 Render*Wire **逐字段一致**（那两个编译单元不互相 import）。
+
+export type RenderState = 'mounting' | 'live' | 'hidden' | 'closed' | 'crashed'
+
+export interface RenderRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface RenderOpenRequest {
+  boardId?: string
+  nodeId?: string
+  /** 工作区绝对路径（必须与 artifactPreview 用的那一个一致）。 */
+  workspace: string
+  artifactId: string
+  /** 解析后的真实版本，必须 > 0。 */
+  version: number
+  /** 工作区相对的入口路径。 */
+  entry: string
+  /** 标签身份 `artifact:<id>[@vN]`。 */
+  srcPath?: string
+  /** artifactPreview 返回的带签名 URL。 */
+  url: string
+  /** 设计视口（= 页面排版宽高）。bounds ≡ viewport 才是"100%"可交互态（I7）。 */
+  viewport: { w: number; h: number }
+  /** 初始矩形（CSS px）。 */
+  rect?: RenderRect
+  visible?: boolean
+  /** 已有别的 live 目标时就地切换（复用同一个视图）；false/缺省 = LIVE_BUSY。 */
+  replace?: boolean
+}
+
+export interface RenderOpenReply {
+  ok: boolean
+  sessionId?: string
+  viewId?: string
+  state?: RenderState
+  epoch?: number
+  bounds?: RenderRect | null
+  reused?: boolean
+  code?: string
+  message?: string
+}
+
+export interface RenderRectReply {
+  ok: boolean
+  visible?: boolean
+  bounds?: RenderRect | null
+  clipped?: boolean
+  stale?: boolean
+  code?: string
+  message?: string
+}
+
+export interface RenderStateEvent {
+  type: 'render:state'
+  sessionId: string
+  viewId: string
+  state: RenderState
+  /** 永远有值（I11）：open / document-committed / rect / caller / occluded / window-blur / … */
+  reason: string
+  epoch: number
+  bounds: RenderRect | null
+  viewport: { w: number; h: number } | null
+  /** bounds.width / viewport.w：渲染层判 s ∈ [0.85,1.15] 的输入（§3.1.4）。 */
+  scale: number | null
+  viewportMatch: boolean
+  at: number
+}
+
 // 导出结果（§16）：path 是**绝对路径**（前端要能在访达里定位），warnings 是 Markdown
 // 有损转换的说明（比如外链图片没有内联）。
 export interface ArtifactExportReply {
@@ -1317,6 +1390,19 @@ export interface Transport {
   artifactSnapshotBatch?(req: { workspace?: string; requests: ArtifactSnapshotRequest[]; concurrency?: number }): Promise<ArtifactSnapshotBatchReply>
   /** 磁盘 GC：每产物 ≤200 张、全局 ≤budgetBytes（缺省 2GB），按最后访问 LRU。 */
   artifactSnapshotGc?(req: { workspace: string; budgetBytes?: number }): Promise<ArtifactSnapshotGcReply>
+  // —— 画布单 hot live（P1-A，docs/CANVAS_LIVE_ARTIFACTS_PLAN_2026-11-23.md §4.6.2）——
+  //
+  // 全部**可选**：老主进程/preload 没有这几条时，画布留在快照档（不是"坏了"）。
+  // 语义要点：
+  //   · open 的 url 必须来自 artifactPreview 的返回值（主进程有「已签发」登记表）；
+  //   · rect 是**视口内 CSS px**，主进程自己取窗口 zoom 换算成整数 DIP 并夹进窗口内容区；
+  //   · 挂载是异步的，状态走 onRenderState（mounting → live / crashed），不挂在 invoke 回执上。
+  renderOpen?(req: RenderOpenRequest): Promise<RenderOpenReply>
+  renderRect?(req: { sessionId: string; rect: RenderRect; seq?: number; visible?: boolean }): Promise<RenderRectReply>
+  renderHide?(req: { sessionId: string; reason?: string }): Promise<{ ok: boolean; state?: RenderState; code?: string; message?: string }>
+  renderClose?(req: { sessionId: string }): Promise<{ ok: boolean; closed?: boolean; code?: string; message?: string }>
+  renderStatus?(): Promise<Record<string, unknown>>
+  onRenderState?(cb: (ev: RenderStateEvent) => void): () => void
   /**
    * 改名 / 删除：**workspace 必填**，与 list/get/cover/export 同一口径。
    *

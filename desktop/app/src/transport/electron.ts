@@ -145,6 +145,19 @@ export function electronTransport(): Transport {
       typeof d.artifactSnapshotBatch === 'function'
         ? d.artifactSnapshotBatch(req)
         : Promise.resolve({ ok: false, code: 'UNSUPPORTED', message: '当前主进程没有整页快照通道' }),
+    // 画布单 hot live（P1-A）：老 preload 没有这几条时回 UNSUPPORTED，渲染层据此留在快照档。
+    renderOpen: (req) =>
+      typeof d.renderOpen === 'function'
+        ? d.renderOpen(req)
+        : Promise.resolve({ ok: false, code: 'UNSUPPORTED', message: '当前主进程没有 live 视图通道' }),
+    renderRect: (req) =>
+      typeof d.renderRect === 'function' ? d.renderRect(req) : Promise.resolve({ ok: false, code: 'UNSUPPORTED', message: '当前主进程没有 live 视图通道' }),
+    renderHide: (req) =>
+      typeof d.renderHide === 'function' ? d.renderHide(req) : Promise.resolve({ ok: false, code: 'UNSUPPORTED', message: '当前主进程没有 live 视图通道' }),
+    renderClose: (req) =>
+      typeof d.renderClose === 'function' ? d.renderClose(req) : Promise.resolve({ ok: false, code: 'UNSUPPORTED', message: '当前主进程没有 live 视图通道' }),
+    renderStatus: () => (typeof d.renderStatus === 'function' ? d.renderStatus() : Promise.resolve({ ok: false, code: 'UNSUPPORTED' })),
+    onRenderState: (cb) => (typeof d.onRenderState === 'function' ? d.onRenderState(cb) : () => undefined),
     artifactSnapshotGc: (req) =>
       typeof d.artifactSnapshotGc === 'function'
         ? d.artifactSnapshotGc(req)

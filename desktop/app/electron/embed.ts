@@ -24,6 +24,7 @@ import * as net from 'node:net'
 import { createInterface } from 'node:readline'
 import { SemanticAdapter } from './embed_v2'
 import { createRendererSender } from './renderer-send'
+import { PREVIEW_PARTITION } from './preview-session'
 
 // browserTrace 已停用（Browser Use 已稳定，不再写 ~/.go-code/browser_trace.log，
 // 避免占用磁盘）。保留 API 兼容调用点；函数体 no-op。
@@ -64,7 +65,9 @@ export interface EmbedState {
 }
 
 // 独立 session（partition），隔离 go-code 自身上下文；持久登录 profile 后续映射到此 partition。
-const PARTITION = 'persist:gocode-browser'
+// 常量与画布 live 视图共用（见 preview-session.ts）：预览内容的鉴权是视图 cookie，
+// 两个 partition 就是两套 cookie，画布那边会一直 403。
+const PARTITION = PREVIEW_PARTITION
 // 右侧栏区域默认宽；渲染进程可在布局确定后经 embed:resize 覆盖。
 const DEFAULT_SIDEBAR_WIDTH = 380
 const DEFAULT_TOP = 40

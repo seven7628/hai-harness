@@ -16,7 +16,7 @@
  * `await import(...)` 之前注入，正是这个原因）。
  */
 
-import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactLintReply, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactSnapshotRequest, ArtifactSnapshotReply, ArtifactSnapshotBatchReply, ArtifactSnapshotGcReply } from '../transport/types'
+import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactLintReply, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactSnapshotRequest, ArtifactSnapshotReply, ArtifactSnapshotBatchReply, ArtifactSnapshotGcReply, RenderOpenRequest, RenderOpenReply, RenderRectReply, RenderState, RenderStateEvent } from '../transport/types'
 
 export type DesktopApi = {
   startupMark: (phase: string) => Promise<boolean>
@@ -192,6 +192,16 @@ export type DesktopApi = {
    * `<ws>/.artifacts/<id>/v<N>/cover.(png|jpg)`（主进程只做路径闸，不猜 id/版本）。
    */
   artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) => Promise<{ ok: boolean; path?: string; bytes?: number; error?: string }>
+  // —— 画布单 hot live（P1-A，计划 §4.6.2 / §4.6.7）——
+  // 可选：老 preload 没有这几条时，渲染层留在快照档（transport/electron.ts 回 UNSUPPORTED）。
+  // renderOpen 的 url 必须来自 artifactPreview —— 主进程有「已签发」登记表，随手编的地址
+  // 只会拿到 URL_NOT_ISSUED。
+  renderOpen?: (req: RenderOpenRequest) => Promise<RenderOpenReply>
+  renderRect?: (req: { sessionId: string; rect: { x: number; y: number; width: number; height: number }; seq?: number; visible?: boolean }) => Promise<RenderRectReply>
+  renderHide?: (req: { sessionId: string; reason?: string }) => Promise<{ ok: boolean; state?: RenderState; code?: string; message?: string }>
+  renderClose?: (req: { sessionId: string }) => Promise<{ ok: boolean; closed?: boolean; code?: string; message?: string }>
+  renderStatus?: () => Promise<Record<string, unknown>>
+  onRenderState?: (cb: (ev: RenderStateEvent) => void) => () => void
   /**
    * 画布整页快照（P0）。**可选**：老主进程的 preload 没有这三条 —— 调用方先判
    * `typeof api.artifactSnapshot === 'function'`，缺了就降级成占位（不是"截图失败"）。

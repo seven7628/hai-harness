@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, safeStorage, session, shell, net, clipboard, protocol, nativeTheme } from 'electron'
+import { app, BrowserWindow, WebContentsView, ipcMain, dialog, safeStorage, session, shell, net, clipboard, protocol, nativeTheme } from 'electron'
 import { spawn, spawnSync, execFile, ChildProcessWithoutNullStreams } from 'child_process'
 import * as readline from 'readline'
 import * as path from 'path'
@@ -20,6 +20,15 @@ import { isSensitiveFsPath } from './fs-guard'
 // Markdown 预览的本地图片：绝对路径 → data URL（README 里的 <img src="brand/x.svg">）
 import { readImageAsDataUrl } from './read-image'
 import { captureArtifactCover } from './artifact-cover'
+// 画布单 hot live（P1-A）：整个应用一个 WebContentsView（见 live-layer.ts 的头注释）。
+// 这个模块顶层不 import electron（只 import type），几何/状态机的单测才能跑在纯 Node 里。
+import {
+  createElectronLiveViewFactory,
+  createLiveLayer,
+  createPreviewUrlRegistry,
+  type LiveLayer,
+} from './live-layer'
+import { PREVIEW_PARTITION } from './preview-session'
 // 画布整页快照（P0）：离屏 CDP 截图 + 版本目录缓存 + LRU。纯逻辑（键/校验/淘汰）可单测。
 import {
   SNAPSHOT_DEFAULT_BUDGET_BYTES,
@@ -85,6 +94,11 @@ import {
 protocol.registerSchemesAsPrivileged([MEDIA_SCHEME_PRIVILEGES, SURFACE_SCHEME_PRIVILEGES])
 
 let mainWindow: BrowserWindow | null = null
+// 画布 live 层：**每个主窗口一个实例**（P1 上限 = 1 个 hot live，见 live-layer.ts）。
+let liveLayer: LiveLayer | null = null
+// 已签发预览 URL 的登记表：artifact:preview 记、render:open 查。这是「不让渲染层递任意 URL」
+// 的第二道闸（第一道是形状白名单，见 live-layer.ts 的 parsePreviewUrl）。
+const previewUrls = createPreviewUrlRegistry()
 
 // sendToRenderer：所有 webContents.send 的唯一出口（见 renderer-send.ts 的取舍说明）。
 // 传 getter 而不是实例：主窗口会在关闭/重开时重建。
@@ -964,6 +978,63 @@ function devUrl(): string | undefined {
   return process.env.VITE_DEV_SERVER_URL
 }
 
+/**
+ * 把 live 层挂到主窗口上（P1-A）。
+ *
+ * 关掉的自动行为（都是刻意的，别「修」回来）：
+ *   · 失焦/最小化只**隐藏**，不自动恢复 —— 原生视图压在 DOM 之上（C1），自动冒出来会盖住
+ *     用户此刻打开的浮层/菜单；恢复必须由渲染层再发一次 render:rect/render:show。
+ *   · 渲染层 reload 时隐藏 —— 否则旧页面会浮在正在重建的空白 UI 上。
+ *   · 窗口尺寸变化只重算夹取 —— 不在 resize 里重新打开任何东西（§4.5.4 的节流在渲染层）。
+ */
+function wireLiveLayer(win: BrowserWindow): void {
+  // 窗口重建（macOS 点 Dock 图标）时先拆旧的：一个窗口只该有一个 live 层。
+  liveLayer?.dispose()
+  liveLayer = null
+  const layer = createLiveLayer({
+    host: {
+      contentBounds: () => {
+        if (win.isDestroyed()) return { width: 0, height: 0 }
+        const b = win.getContentBounds()
+        return { width: b.width, height: b.height }
+      },
+      // 外观设置「字体大小」走原生 zoom（1 CSS px = z DIP），与 embed.ts 的 toDip 同一口径。
+      zoomFactor: () => (win.isDestroyed() ? 1 : win.webContents.getZoomFactor()),
+      attach: (view) => {
+        if (!win.isDestroyed()) win.contentView.addChildView(view.native as Electron.View)
+      },
+      detach: (view) => {
+        if (!win.isDestroyed()) win.contentView.removeChildView(view.native as Electron.View)
+      },
+    },
+    // 安全配置（sandbox/contextIsolation/nodeIntegration/导航白名单）只在工厂里，见 live-layer.ts。
+    factory: createElectronLiveViewFactory({ WebContentsView, session }, { partition: PREVIEW_PARTITION }),
+    trustedUrls: previewUrls,
+  })
+  layer.onEvent((ev) => {
+    sendToRenderer('render:state', ev)
+  })
+  liveLayer = layer
+  win.on('blur', () => layer.hide('window-blur'))
+  win.on('minimize', () => layer.hide('window-minimize'))
+  win.on('resize', () => layer.reflow())
+  win.webContents.on('did-start-loading', () => layer.hide('renderer-reload'))
+
+  // —— e2e 钩子（仅 HAI_E2E=1）——
+  //
+  // 为什么必须有一个：P1-A 的 live 层**还没有 UI**，而渲染层拿不到 preload 的私有 api
+  // （bridge 是模块私有常量，生产构建没有 __haiTestBridge —— 那是刻意的边界，见
+  // e2e/verify_host_boundary.mjs）。所以原生 e2e 只能在主进程里驱动**同一个** layer 实例。
+  // 钩子只暴露两件事：取一条真预览 URL（走 previewArtifact，与 IPC 同一条实现）与这个
+  // 窗口的 layer。它不改变任何安全开关，也不进生产构建的调用路径（只在环境变量下挂）。
+  if (process.env.HAI_E2E === '1') {
+    ;(globalThis as unknown as Record<string, unknown>).__haiLiveE2E = {
+      layer: () => liveLayer,
+      mintPreview: (req: ArtifactPreviewRequest) => previewArtifact(req),
+    }
+  }
+}
+
 function createWindow(): void {
   startupMark('createWindow')
   rendererReady = false
@@ -989,6 +1060,7 @@ function createWindow(): void {
   // 只有一片空白 + 目标网页，关掉还要手动找窗口），实测 windowsAfterExternalLink 1→2。
   // 现在：deny 新窗口 + shell.openExternal 交给系统浏览器（与 OAuth 链接同一约定）。
   setPluginAppWindow(mainWindow)
+  wireLiveLayer(mainWindow)
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
     return { action: 'deny' }
@@ -1113,6 +1185,9 @@ function createWindow(): void {
     }
   })
   mainWindow.on('closed', () => {
+    // 先拆 live 层：视图挂在 contentView 上，窗口销毁后再 detach 会找不到父。
+    liveLayer?.dispose()
+    liveLayer = null
     destroyEmbed()
     closeAllPluginApps()
     setPluginAppWindow(null)
@@ -2217,6 +2292,68 @@ function isTrustedIpcSender(e: Electron.IpcMainInvokeEvent): boolean {
   return e.sender === wc && e.senderFrame === wc.mainFrame
 }
 
+/**
+ * render:hide 的 reason 只用于状态事件（诊断/i18n 文案），来自渲染层 ⇒ 限制成一小段
+ * 安全的标识符形状：它会被写进事件、可能进日志，不该成为任意长文本的注入口。
+ */
+function sanitizeRenderReason(raw: unknown, fallback: string): string {
+  const v = typeof raw === 'string' ? raw.trim() : ''
+  if (!v) return fallback
+  return /^[a-zA-Z0-9:_-]{1,48}$/.test(v) ? v : fallback
+}
+
+interface ArtifactPreviewRequest {
+  workspace?: string
+  id?: string
+  version?: number
+  entry?: string
+  session_id?: string
+}
+
+/**
+ * `artifact:preview` 的实现（IPC 与 HAI_E2E 钩子共用同一条路径，避免两份实现漂移）。
+ *
+ * 除了原有的「回一条签名 URL」，这里多一步：**把这条 URL 登记进 previewUrls**。
+ * 画布 live 层的 `render:open` 只接受登记过的地址 —— 否则渲染层等于拿到了一个任意 URL
+ * 加载器（形状闸只能证明「长得像预览宿主」，证明不了「这条是给这个产物这一版签发的」）。
+ */
+async function previewArtifact(req: ArtifactPreviewRequest = {}): Promise<Record<string, unknown>> {
+  const workspace = String(req?.workspace ?? '')
+  const id = String(req?.id ?? '')
+  if (!workspace) return { ok: false, error: 'artifact_preview: 缺少 workspace' }
+  if (!id) return { ok: false, error: 'artifact_preview: 缺少 id' }
+  // 版本不传 = latest（bridge 侧解析）；传 0 等于没传，别把 0 写进 payload 让它当成非法版本。
+  const version = typeof req?.version === 'number' && req.version > 0 ? req.version : 0
+  const r = await sendArtifactCommand('artifact_cmd_preview', {
+    workspace,
+    id,
+    ...(version ? { version } : {}),
+    ...(req?.entry ? { entry: String(req.entry) } : {}),
+    // §6.8（B10）：会话随预览下传，预览宿主据此把选区事件标上归属；缺省空串 = 不绑会话
+    //（老渲染层/后台打开）。老 bridge 忽略这个键，所以这条可以先生效。
+    ...(req?.session_id ? { session_id: String(req.session_id) } : {}),
+  }, ARTIFACT_CMD_TIMEOUT_MS)
+  if (!r.ok) return { ok: false, error: r.error ?? '打开预览失败', ...(r.code ? { code: r.code } : {}) }
+  const data = r.data ?? {}
+  const url = typeof data.url === 'string' ? data.url : ''
+  if (!url) return { ok: false, error: '预览地址为空（bridge 未返回 url）' }
+  const expiresAt = artifactExpiresAtOf(data.expiresAt)
+  const design = artifactDesignOf(data.design)
+  const resolved = typeof data.version === 'number' && data.version > 0 ? data.version : version
+  // 登记（只有身份齐全才记）：live 层的 render:open 会拿它比对 workspace/artifactId/version。
+  if (resolved > 0) previewUrls.remember(url, { workspace, artifactId: id, version: resolved })
+  return {
+    ok: true,
+    url,
+    ...(typeof data.viewToken === 'string' ? { viewToken: data.viewToken } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+    // §17.6.1：钉住版本的事实（版本号 + 内容哈希）与设计能力都从 bridge 来，前端不推断。
+    ...(typeof data.version === 'number' && data.version > 0 ? { version: data.version } : {}),
+    ...(typeof data.versionId === 'string' && data.versionId ? { versionId: data.versionId } : {}),
+    ...(design ? { design } : {}),
+  }
+}
+
 function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：黑屏定位）
   ipcMain.handle('startup-mark', (_e, phase: string) => {
     startupMark(`renderer:${phase}`)
@@ -2713,39 +2850,9 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   // 产物预览（§10.1）：只回"首跳地址 + 视图令牌"，**不**在这里建视图 ——
   // 承载是渲染层的 embedOpenTarget（WebContentsView），主进程不该替它决定标签/
   // 激活/去重（那套身份规则只有一份，见 store 的 openInBrowserTab）。
-  ipcMain.handle('artifact:preview', async (e, req: { workspace?: string; id?: string; version?: number; entry?: string; session_id?: string } = {}) => {
+  ipcMain.handle('artifact:preview', async (e, req: ArtifactPreviewRequest = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
-    const workspace = String(req?.workspace ?? '')
-    const id = String(req?.id ?? '')
-    if (!workspace) return { ok: false, error: 'artifact_preview: 缺少 workspace' }
-    if (!id) return { ok: false, error: 'artifact_preview: 缺少 id' }
-    // 版本不传 = latest（bridge 侧解析）；传 0 等于没传，别把 0 写进 payload 让它当成非法版本。
-    const version = typeof req?.version === 'number' && req.version > 0 ? req.version : 0
-    const r = await sendArtifactCommand('artifact_cmd_preview', {
-      workspace,
-      id,
-      ...(version ? { version } : {}),
-      ...(req?.entry ? { entry: String(req.entry) } : {}),
-      // §6.8（B10）：会话随预览下传，预览宿主据此把选区事件标上归属；缺省空串 = 不绑会话
-      //（老渲染层/后台打开）。老 bridge 忽略这个键，所以这条可以先生效。
-      ...(req?.session_id ? { session_id: String(req.session_id) } : {}),
-    }, ARTIFACT_CMD_TIMEOUT_MS)
-    if (!r.ok) return { ok: false, error: r.error ?? '打开预览失败', ...(r.code ? { code: r.code } : {}) }
-    const data = r.data ?? {}
-    const url = typeof data.url === 'string' ? data.url : ''
-    if (!url) return { ok: false, error: '预览地址为空（bridge 未返回 url）' }
-    const expiresAt = artifactExpiresAtOf(data.expiresAt)
-    const design = artifactDesignOf(data.design)
-    return {
-      ok: true,
-      url,
-      ...(typeof data.viewToken === 'string' ? { viewToken: data.viewToken } : {}),
-      ...(expiresAt ? { expiresAt } : {}),
-      // §17.6.1：钉住版本的事实（版本号 + 内容哈希）与设计能力都从 bridge 来，前端不推断。
-      ...(typeof data.version === 'number' && data.version > 0 ? { version: data.version } : {}),
-      ...(typeof data.versionId === 'string' && data.versionId ? { versionId: data.versionId } : {}),
-      ...(design ? { design } : {}),
-    }
+    return previewArtifact(req)
   })
   // 结构化白板（D3-B）：whiteboard.json 的读写。bridge 负责版本/路径/场景校验；
   // 主进程只做形状转发与错误码透传（与 artifact:preview 同一条通道）。
@@ -3122,6 +3229,47 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       ? Math.max(0, Math.min(req.budgetBytes, 8 * 1024 * 1024 * 1024))
       : SNAPSHOT_DEFAULT_BUDGET_BYTES
     return pruneSnapshots(String(req?.workspace ?? ''), budget)
+  })
+  // —— 画布单 hot live（P1-A，计划 §4.6.2 / §4.6.7）——
+  //
+  // 四条命令都只允许主窗口主 frame（isTrustedIpcSender），且 render:open 的 URL **必须**
+  // 是本进程 artifact:preview 刚签发、并登记在 previewUrls 里的那一条：
+  //   · 形状闸（live-layer.parsePreviewUrl）：只认 http://127.0.0.1:<port>/ws_…/art_…/v/… 的形状；
+  //   · 登记闸（previewUrls.lookup）：还必须是「给这个 workspace/artifact/version 签发的」。
+  // 缺了这两道，渲染层就拿到了一个任意 URL 加载器（`file://` 读本机 / 外网 / 本地其它服务）。
+  //
+  // 缩放系数由**主进程**取（webContents.getZoomFactor），渲染层传什么都不采信 ——
+  // 它是「1 CSS px = 几个 DIP」的唯一事实源（§4.5.1 与 embed.ts 的 toDip 同一口径）。
+  ipcMain.handle('render:open', (e, req: unknown) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'FORBIDDEN', message: '不受信任的调用来源' }
+    if (!liveLayer) return { ok: false, code: 'NO_WINDOW', message: '主窗口不可用' }
+    return liveLayer.open(req)
+  })
+  ipcMain.handle('render:rect', (e, req: { sessionId?: string; rect?: unknown; seq?: number; visible?: boolean } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'FORBIDDEN', message: '不受信任的调用来源' }
+    if (!liveLayer) return { ok: false, code: 'NO_WINDOW', message: '主窗口不可用' }
+    // sessionId 必填：迟到的旧矩形绝不能改到新会话的视图上（那是「点了 B 却回到 A 的位置」）。
+    if (!req?.sessionId) return { ok: false, code: 'BAD_REQUEST', message: 'render:rect 缺少 sessionId' }
+    const zoom = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.getZoomFactor() : 1
+    return liveLayer.setRect(req.rect, zoom, { seq: req.seq, visible: req.visible, sessionId: req.sessionId })
+  })
+  ipcMain.handle('render:hide', (e, req: { sessionId?: string; reason?: string } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'FORBIDDEN', message: '不受信任的调用来源' }
+    if (!liveLayer) return { ok: false, code: 'NO_WINDOW', message: '主窗口不可用' }
+    if (!req?.sessionId) return { ok: false, code: 'BAD_REQUEST', message: 'render:hide 缺少 sessionId' }
+    return liveLayer.hide(sanitizeRenderReason(req.reason, 'caller'), req.sessionId)
+  })
+  ipcMain.handle('render:close', (e, req: { sessionId?: string } = {}) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'FORBIDDEN', message: '不受信任的调用来源' }
+    if (!liveLayer) return { ok: false, code: 'NO_WINDOW', message: '主窗口不可用' }
+    if (!req?.sessionId) return { ok: false, code: 'BAD_REQUEST', message: 'render:close 缺少 sessionId' }
+    return liveLayer.close('closed', req.sessionId)
+  })
+  // 只读诊断：渲染层与 e2e 用它确认「此刻到底有没有视图、在哪、什么态」。
+  ipcMain.handle('render:status', (e) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'FORBIDDEN', message: '不受信任的调用来源' }
+    if (!liveLayer) return { ok: true, state: 'idle', viewCreated: false, sessionId: null }
+    return liveLayer.status()
   })
   // —— Design Mode：在**活着的预览视图**里求值 / 截图（docs/ARTIFACTS_DESIGN_MODE_2026-11-20.md §17.9）——
   //
