@@ -21,7 +21,15 @@ const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const VITE_PORT = Number(process.env.VITE_PORT || 5173)
 
 // vite 判定：本项目 node_modules 下的 vite，且正在监听 VITE_PORT
-const VITE_MARK = path.join(APP, 'node_modules', 'vite')
+//
+// 要认**两个**入口：dev 跑起来的实际命令行是
+//   `node <APP>/node_modules/.bin/vite`（bin 下是符号链接）
+// 只认 `node_modules/vite`（包目录）会漏掉它 —— 2026-11-21 实测就是这个坑：
+// 旧 vite 没被清掉 → 新 vite 撞 5173 退出 → dev 只起来一半（Electron 在、vite 死）。
+const VITE_MARKS = [
+  path.join(APP, 'node_modules', 'vite'),
+  path.join(APP, 'node_modules', '.bin', 'vite'),
+]
 // Electron 判定：本项目 node_modules 下的 Electron 二进制
 const ELECTRON_MARK = path.join(APP, 'node_modules', 'electron', 'dist')
 
@@ -66,14 +74,31 @@ function stop(pid, label) {
   }
 }
 
+// 命令行里出现标记就算本项目进程，但得看标记后面的字符：
+// `node_modules/vite` 会顺带命中 `node_modules/vitest`。
+function isProjectVite(cmd) {
+  return VITE_MARKS.some(mark => {
+    const i = cmd.indexOf(mark)
+    if (i < 0) return false
+    const next = cmd[i + mark.length] ?? ''
+    return next === '' || /[\s/]/.test(next)
+  })
+}
+
 // 1) 占着 vite 端口的、且是本项目的 vite
 const listeners = run('lsof', ['-nP', `-iTCP:${VITE_PORT}`, '-sTCP:LISTEN', '-t'])
-const vitePids = new Set()
+const listenerPids = []
 for (const line of listeners.split('\n')) {
   const pid = Number(line.trim())
   if (!Number.isInteger(pid) || pid <= 0) continue
+  listenerPids.push(pid)
+}
+const vitePids = new Set()
+let foreign = 0
+for (const pid of listenerPids) {
   const cmd = run('ps', ['-o', 'command=', '-p', String(pid)])
-  if (!cmd.includes(VITE_MARK)) {
+  if (!isProjectVite(cmd)) {
+    foreign++
     console.log(`[free-stale-stack] 端口 ${VITE_PORT} 被其它程序占用（pid=${pid}，非本项目 vite），跳过`)
     continue
   }
@@ -94,6 +119,19 @@ for (const line of psAll.split('\n')) {
   stop(pid, '遗留 Electron')
 }
 
-if (vitePids.size === 0) {
+// 3) 收尾报告：端口到底空没空 —— 说准，别在别人占着端口时报「空闲」。
+//    残留监听通常来自刚被 SIGTERM 的 vite 还在收尾，给它 2s。
+if (vitePids.size > 0) {
+  for (let i = 0; i < 20; i++) {
+    const still = run('lsof', ['-nP', `-iTCP:${VITE_PORT}`, '-sTCP:LISTEN', '-t'])
+    if (!still) break
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
+  }
+}
+const left = run('lsof', ['-nP', `-iTCP:${VITE_PORT}`, '-sTCP:LISTEN', '-t'])
+if (!left) {
   console.log(`[free-stale-stack] 端口 ${VITE_PORT} 空闲，无遗留进程`)
+} else {
+  const leftPids = left.split('\n').filter(Boolean).length
+  console.log(`[free-stale-stack] 端口 ${VITE_PORT} 仍被占用（${leftPids} 个监听者，其中非本项目 vite ${foreign} 个），新 vite 会起不来`)
 }
