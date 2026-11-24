@@ -2,7 +2,7 @@
 // 多画布 MVP 的纯函数验收（Node 直接跑，不需要浏览器/Electron）：lib/boardCreate.ts。
 //
 // 钉三件事：
-//   ① `buildCanvasDoc` 造出来的**就是** Go 的 BoardDoc 线上形状：schema 1、一个 kind=artifact
+//   ① `buildCanvasDoc` 造出来的**就是** Go 的 BoardDoc 线上形状：schema 2、一个 kind=artifact
 //      节点、frame 收在对象里、artifact 引用四个字段齐全、display=snapshot、没有渲染侧的
 //      type/x/y 平铺字段（Go 的 ValidateBoardDoc 是 DisallowUnknownFields，多一个就 BAD_REQUEST）；
 //   ② 版本归一化：>0 钉住、0 = 跟随最新、负数/NaN 归 0（负版本会被 Go 拒，NaN 会序列化成 null）；
@@ -200,10 +200,11 @@ async function createCases() {
   assert(req.board.nodes.length === 1 && req.board.nodes[0].artifact.artifactId === NODE_REF.artifactId, 'board 里就是那个产物节点')
   assert(toasts.length >= 1 && toasts[toasts.length - 1].kind === 'error', '失败要 toast')
 
-  // 空白画布：不带 board（bridge 写合法空板），标题缺省「未命名画布」。
+  // 空白画布：显式写一份带 title 的 schema 2 空板（P0-A 起不再依赖 bridge 默认空板），标题缺省「未命名画布」。
   calls.length = 0
   await app.createCanvas()
-  assert(calls.length === 1 && calls[0].board === undefined, '空白画布不带 board')
+  assert(calls.length === 1 && calls[0].board && calls[0].board.schema === 2, '空白画布带合法 schema 2 空板')
+  assert(Array.isArray(calls[0].board.nodes) && calls[0].board.nodes.length === 0, '空白画布的 nodes 为空')
   assert(calls[0].title === '未命名画布', `缺省标题（收到 ${calls[0].title}）`)
 
   // openCanvas 是动作（真正的打开链路依赖宿主 bridge，不在 Node 里跑）。
