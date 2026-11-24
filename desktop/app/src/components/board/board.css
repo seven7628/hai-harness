@@ -2174,6 +2174,14 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* 矩阵组头多一段 `4 列 × 2 行`（P2-B）：与成员数同一档字号，靠 tabular-nums 对齐；
+ * 颜色再降一级 —— 它是"怎么看"（几列断点、几行风格），不是"有多少"。 */
+.board-group-grid {
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+  opacity: 0.82;
+}
+
 .board-group-btn {
   padding: calc(1px / var(--wb-k)) calc(6px / var(--wb-k));
   border: calc(1px / var(--wb-k)) solid color-mix(in srgb, var(--ink-line-2) 88%, transparent);

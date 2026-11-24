@@ -756,6 +756,8 @@ export type VariantGroupIssueCode =
   | 'variant-axis-mismatch'
   | 'duplicate-breakpoint'
   | 'duplicate-style'
+  /** P2-B：矩阵组里同一 (style, breakpoint) 出现两次（两格叠放 = 有一个成员看不见）。 */
+  | 'duplicate-cell'
   | 'layout-axis-mismatch'
   | 'title-too-long'
 
@@ -792,6 +794,8 @@ export function variantGroupIssues(board: BoardDoc, opts: { groupIds?: readonly 
     if (!layout) issues.push({ code: 'layout-axis-mismatch', groupId: g.id })
     const styles = new Set<string>()
     const widths = new Set<number>()
+    /** matrix 组的已占用单元格（style ⨯ breakpoint）。 */
+    const cells = new Set<string>()
     for (const id of g.members) {
       const node = byId.get(id)
       if (!node) {
@@ -822,6 +826,19 @@ export function variantGroupIssues(board: BoardDoc, opts: { groupIds?: readonly 
           if (styles.has(v.style)) issues.push({ code: 'duplicate-style', groupId: g.id, nodeId: id })
           styles.add(v.style)
         }
+        continue
+      }
+      if (g.axis === 'matrix') {
+        // P2-B：Go 的 matrix 规则是"style 与 >0 的 breakpoint **同时**存在"（多一个都不算
+        // 少，少一个就是坐标与轴不匹配）。重复只按 (style, breakpoint) 判 —— 同一行不同
+        // 宽度、同一列不同风格都是合法的，重复的只有"同一格"。
+        if (!v.style || !v.breakpoint || v.breakpoint <= 0 || !Number.isInteger(v.breakpoint)) {
+          issues.push({ code: 'variant-axis-mismatch', groupId: g.id, nodeId: id })
+          continue
+        }
+        const key = `${v.style}\u0000${v.breakpoint}`
+        if (cells.has(key)) issues.push({ code: 'duplicate-cell', groupId: g.id, nodeId: id })
+        cells.add(key)
         continue
       }
       if (!v.breakpoint || v.breakpoint <= 0 || !Number.isInteger(v.breakpoint) || v.style !== undefined) {

@@ -89,6 +89,7 @@ export default function GroupHead({
   left,
   top,
   compareActive = false,
+  grid = null,
 }: {
   group: VariantGroup
   /** 世界坐标（组框左上角）。组头自己靠 translateY(-100%) 贴到框上方。 */
@@ -96,6 +97,13 @@ export default function GroupHead({
   top: number
   /** 对比模式下当前组：非当前组的组头由 CSS 降到 30%（P2-A）。 */
   compareActive?: boolean
+  /**
+   * matrix 组的网格（列 × 行，P2-B）。非矩阵组或坏数据传 null = 不显示。
+   *
+   * 由 BoardCanvas 算（它已经有 board + matrixGrid），组头自己不订阅 store：
+   * 组头是画布上最常重渲染的组件之一，多一条订阅只是多一次无意义的整树通知。
+   */
+  grid?: { cols: number; rows: number } | null
 }) {
   const t = useT()
   const [editing, setEditing] = useState(false)
@@ -153,6 +161,17 @@ export default function GroupHead({
       <span className="board-group-count" data-board-group-count={members}>
         {t('cv.variant.members').replace('{n}', String(members))}
       </span>
+      {/* 矩阵组多一个网格标签（`4 列 × 2 行`）：一眼能看出"几列断点、几个风格"，
+          不必数卡片。`data-board-group-grid="4x2"` 是 e2e 的稳定钩子。 */}
+      {grid ? (
+        <span
+          className="board-group-grid"
+          data-board-group-grid={`${grid.cols}x${grid.rows}`}
+          title={t('cv.matrix.grid').replace('{c}', String(grid.cols)).replace('{r}', String(grid.rows))}
+        >
+          {t('cv.matrix.grid').replace('{c}', String(grid.cols)).replace('{r}', String(grid.rows))}
+        </span>
+      ) : null}
       <button
         type="button"
         className="board-group-btn"

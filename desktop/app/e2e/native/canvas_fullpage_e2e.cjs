@@ -22,7 +22,11 @@
 //   ⑤ 画布 50% / 100% / 200%：两张图都还在、宽高比不变、世界坐标 frame 不动；
 //      「适配画布」后两个节点都完整落在画布可视区内；
 //   ⑥ 方向键微移 → 自动保存 → 按 board_get 的读序读回：schema 仍是 2、两个节点的
-//      artifact.viewport 原样；关板重开：两张快照仍是整页尺寸（没有退回 frame 尺寸）。
+//      artifact.viewport 原样；关板重开：两张快照仍是整页尺寸（没有退回 frame 尺寸）；
+//   ⑦ P2-B 断点矩阵：一个 2 成员的风格组点「矩阵」→ 4 列 × 2 行 = 8 个 artifact 节点，
+//      组头 axis=matrix / 网格 4x2，视口自动 fit（k 变小、8 格全在可视区内）；整理后
+//      4 个不同 x / 2 个不同 y、列行 gap 都是 24；board.json 落盘为 matrix + 8 members +
+//      每格双坐标；Cmd+Z 回到 2 成员的风格组；再展开后关板重开，矩阵仍然活着。
 //
 // 为什么不用 Playwright：与 artifact_board_e2e / artifact_snapshot_e2e 同一口径 —— 这里
 // 要的是 Electron 主进程的 artifact:snapshot IPC 与渲染进程的真实布局，换一套运行时看到
@@ -316,6 +320,8 @@ function groupGeo(win) {
       mode: el.getAttribute('data-board-group-mode') || '',
       title: (el.querySelector('.board-group-title')?.textContent || '').trim(),
       members: Number(el.querySelector('.board-group-count')?.getAttribute('data-board-group-count') || 0) || 0,
+      // P2-B：矩阵组头的 4x2 网格钩子（一维组没有这个属性）。
+      grid: el.querySelector('[data-board-group-grid]')?.getAttribute('data-board-group-grid') || '',
       box: box(el),
     }))
     const outlines = [...document.querySelectorAll('[data-board-group-outline]')].map((el) => ({
@@ -329,6 +335,9 @@ function groupGeo(win) {
       variant: chip?.getAttribute('data-board-node-variant') || '',
       group: chip?.getAttribute('data-board-node-group') || '',
       selected: el.classList.contains('is-selected'),
+      // P2-B：快照是否就绪（等 8 张图落定再整理，几何才稳定）。
+      snapshot: el.getAttribute('data-board-node-snapshot') || '',
+      box: box(el),
       worldFrame: {
         x: parseFloat(el.style.left) || 0,
         y: parseFloat(el.style.top) || 0,
@@ -340,10 +349,14 @@ function groupGeo(win) {
     const createStyle = document.querySelector('[data-board-group-create="1"]')
     const createBreakpoint = document.querySelector('[data-board-group-create="breakpoint"]')
     const toolbarArrange = document.querySelector('.board-selbar [data-board-group-arrange="1"]')
+    const world = document.querySelector('.wb-world')
+    const kVar = world ? parseFloat(getComputedStyle(world).getPropertyValue('--wb-k')) : NaN
     return {
       heads,
       outlines,
       chips,
+      canvas: box(document.querySelector('[data-board-canvas]')),
+      k: Number.isFinite(kVar) ? kVar : NaN,
       createStyle: !!createStyle,
       createBreakpoint: !!createBreakpoint,
       toolbarArrange: toolbarArrange ? box(toolbarArrange) : null,
@@ -1240,6 +1253,167 @@ async function main(win) {
       && Math.abs(exited.ty - beforeCompare.ty) <= 1.5,
     JSON.stringify({ before: { k: beforeCompare.k, tx: beforeCompare.tx, ty: beforeCompare.ty }, after: { k: exited.k, tx: exited.tx, ty: exited.ty } }))
   await shot(win, 'canvas-compare-exit')
+
+  console.log('\n[9/9] P2-B 矩阵：风格组 → 4 列 × 2 行矩阵 → 整理 → 落盘 → 撤销 → 重开')
+  // 对比已退出、视口回到 50%；此时板上是一个 2 成员的风格组 + 一张非成员卡片。
+  await clickEl(win, '.board-group-head .board-group-title', '组头（选中整组）')
+  const beforeMatrix = await waitFor(async () => {
+    const g = await groupGeo(win)
+    return g.selected.length === 2 && g.heads[0]?.axis === 'style' ? g : null
+  }, { label: '选中 2 成员的风格组', timeout: 8000 })
+  check('展开前：组头 axis=style、2 个成员、没有网格标签',
+    beforeMatrix.heads[0].axis === 'style' && beforeMatrix.heads[0].members === 2 && beforeMatrix.heads[0].grid === '',
+    JSON.stringify(beforeMatrix.heads[0]))
+  const toolbarMatrixBtn = await hostDom(win)(`return !!document.querySelector('.board-selbar [data-board-group-expand-matrix]')`)
+  const toolbarRowToggle = await hostDom(win)(`return !!document.querySelector('.board-selbar [data-board-group-mode]')`)
+  check('选中风格组：工具条出现「矩阵」，横排/纵排也还在（F2 行为不变）',
+    toolbarMatrixBtn === true && toolbarRowToggle === true,
+    JSON.stringify({ matrixBtn: toolbarMatrixBtn, rowToggle: toolbarRowToggle }))
+  await shot(win, 'canvas-matrix-before')
+
+  const kBeforeMatrix = beforeMatrix.k
+  await clickEl(win, '.board-selbar [data-board-group-expand-matrix]', '工具条「矩阵」')
+  // 展开 = 2 行 × 4 列 = 8 个 artifact 节点；新列在旧视口之外，store 会顺手 fit 一次。
+  const expanded = await waitFor(async () => {
+    const g = await groupGeo(win)
+    const arts = g.chips.filter((c) => c.variant)
+    return g.heads.length === 1 && g.heads[0].axis === 'matrix' && arts.length === 8 ? g : null
+  }, { label: '展开成矩阵（8 个 artifact + axis=matrix）', timeout: 60000 })
+  const expandedArts = expanded.chips.filter((c) => c.variant)
+  info('展开后的组头', expanded.heads[0])
+  check('展开后：组头 data-board-group-axis=matrix、mode=matrix',
+    expanded.heads[0].axis === 'matrix' && expanded.heads[0].mode === 'matrix',
+    JSON.stringify({ axis: expanded.heads[0].axis, mode: expanded.heads[0].mode }))
+  check('展开后：8 个成员、组头网格文案 = 4x2（data-board-group-grid）',
+    expanded.heads[0].members === 8 && expanded.heads[0].grid === '4x2',
+    JSON.stringify({ members: expanded.heads[0].members, grid: expanded.heads[0].grid }))
+  check('展开后：8 个节点的坐标胶囊都是「风格 @ 断点」（双坐标）',
+    expandedArts.every((c) => /@\d+/.test(c.variant)) && expandedArts.every((c) => c.variant.includes(' · ')),
+    JSON.stringify(expandedArts.map((c) => c.variant)))
+  check('展开后：画布 k 变小（整面矩阵进视口，不是把节点建在右边看不见）',
+    Number.isFinite(expanded.k) && expanded.k < kBeforeMatrix - 0.02,
+    JSON.stringify({ before: kBeforeMatrix, after: expanded.k }))
+  const outsideCanvas = expandedArts.filter((c) => !c.box
+    || c.box.x < expanded.canvas.x - 2 || c.box.y < expanded.canvas.y - 2
+    || c.box.right > expanded.canvas.right + 2 || c.box.bottom > expanded.canvas.bottom + 2)
+  check('展开后：8 个节点都落在画布可视区内（fit 生效）',
+    outsideCanvas.length === 0,
+    JSON.stringify({ canvas: expanded.canvas, outside: outsideCanvas.map((c) => ({ id: c.id, box: c.box })) }))
+  const stillRowToggle = await hostDom(win)(`return !!document.querySelector('.board-selbar [data-board-group-mode]')`)
+  const stillMatrixBtn = await hostDom(win)(`return !!document.querySelector('.board-selbar [data-board-group-expand-matrix]')`)
+  check('矩阵组：工具条不再显示横排/纵排与「矩阵」（不能改 row/column、不能再展开）',
+    stillRowToggle === false && stillMatrixBtn === false,
+    JSON.stringify({ rowToggle: stillRowToggle, matrixBtn: stillMatrixBtn }))
+  await shot(win, 'canvas-matrix-expanded')
+
+  // 8 张快照落定后再整理：applyInitialSnapshotAspect 会把"仍是自动首帧"的卡片按整页比例
+  // 调高，图没落定就整理，读到的行高会变（几何断言就变成和快照赛跑）。
+  const settled = await waitSoft(async () => {
+    const g = await groupGeo(win)
+    const arts = g.chips.filter((c) => c.variant)
+    return arts.length === 8 && arts.every((c) => c.snapshot === 'ok') ? g : null
+  }, { label: '8 个矩阵格子的快照都就绪', timeout: 60000, interval: 400 })
+  info('矩阵快照就绪', settled ? '8/8' : '部分（继续断言几何）')
+  await clickEl(win, '.board-selbar [data-board-group-arrange="1"]', '工具条「整理」')
+  const arrangedMatrix = await waitFor(async () => {
+    const g = await groupGeo(win)
+    const arts = g.chips.filter((c) => c.variant)
+    if (arts.length !== 8) return null
+    const xs = [...new Set(arts.map((c) => Math.round(c.worldFrame.x)))].sort((a, b) => a - b)
+    const ys = [...new Set(arts.map((c) => Math.round(c.worldFrame.y)))].sort((a, b) => a - b)
+    return xs.length === 4 && ys.length === 2 ? g : null
+  }, { label: '整理后 4 个不同 x / 2 个不同 y', timeout: 12000 })
+  const gridArts = arrangedMatrix.chips.filter((c) => c.variant)
+  const xs = [...new Set(gridArts.map((c) => Math.round(c.worldFrame.x)))].sort((a, b) => a - b)
+  const ys = [...new Set(gridArts.map((c) => Math.round(c.worldFrame.y)))].sort((a, b) => a - b)
+  // 列宽 = 该列成员的最大 w；行高 = 该行成员的最大 h（与 lib/variantMatrix 同一口径）。
+  const colW = xs.map((x) => Math.max(...gridArts.filter((c) => Math.round(c.worldFrame.x) === x).map((c) => c.worldFrame.w)))
+  const rowH = ys.map((y) => Math.max(...gridArts.filter((c) => Math.round(c.worldFrame.y) === y).map((c) => c.worldFrame.h)))
+  const colGaps = xs.slice(1).map((x, i) => Math.round(x - (xs[i] + colW[i])))
+  const rowGaps = ys.slice(1).map((y, i) => Math.round(y - (ys[i] + rowH[i])))
+  info('矩阵几何', { xs, ys, colW: colW.map(Math.round), rowH: rowH.map(Math.round), colGaps, rowGaps })
+  check('整理后：4 列 × 2 行（4 个不同 x、2 个不同 y）', xs.length === 4 && ys.length === 2, JSON.stringify({ xs, ys }))
+  check('整理后：列间距 = 24、行间距 = 24', colGaps.every((g) => g === 24) && rowGaps.every((g) => g === 24),
+    JSON.stringify({ colGaps, rowGaps }))
+  check('整理后：同一列 4 个成员 x 相同（两行对齐）',
+    xs.every((x) => gridArts.filter((c) => Math.round(c.worldFrame.x) === x).length === 2),
+    JSON.stringify(xs.map((x) => gridArts.filter((c) => Math.round(c.worldFrame.x) === x).length)))
+  check('整理后：同一行 2 个成员 y 相同、每行 4 格',
+    ys.every((y) => gridArts.filter((c) => Math.round(c.worldFrame.y) === y).length === 4),
+    JSON.stringify(ys.map((y) => gridArts.filter((c) => Math.round(c.worldFrame.y) === y).length)))
+  await shot(win, 'canvas-matrix-arranged')
+
+  // 落盘：groups[0].axis=matrix + 8 members + 每格双坐标（Go 的 ValidateBoardDoc 真跑过）。
+  const matrixSaved = await waitFor(async () => {
+    const doc = await waitSoft(async () => runSeed(seedBin, ['read', ws, seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
+    const g = doc && doc.groups && doc.groups[0]
+    if (!g || g.axis !== 'matrix' || !Array.isArray(g.members) || g.members.length !== 8) return null
+    const arts = (doc.nodes || []).filter((n) => n.kind === 'artifact')
+    const ok = arts.length === 8 && arts.every((n) => n.variant && String(n.variant.style || '').trim() && n.variant.breakpoint > 0)
+    return ok ? doc : null
+  }, { label: 'board.json 落盘为 matrix / 8 members / 双坐标', timeout: 45000, interval: 500 })
+  const savedGroup = matrixSaved.groups[0]
+  const savedArts = matrixSaved.nodes.filter((n) => n.kind === 'artifact')
+  info('落盘的矩阵组', { axis: savedGroup.axis, layout: savedGroup.layout, members: savedGroup.members.length })
+  check('board.json：groups[0].axis=matrix、layout.mode=matrix、gap=24',
+    savedGroup.axis === 'matrix' && savedGroup.layout.mode === 'matrix' && savedGroup.layout.gap === 24,
+    JSON.stringify({ axis: savedGroup.axis, layout: savedGroup.layout }))
+  check('board.json：8 个成员、每个 variant 的 style 与 breakpoint 都非空',
+    savedGroup.members.length === 8
+      && savedArts.every((n) => n.variant && String(n.variant.style || '').trim() !== '' && Number.isInteger(n.variant.breakpoint) && n.variant.breakpoint > 0),
+    JSON.stringify(savedArts.map((n) => n.variant)))
+  check('board.json：4 个断点列（390/744/1280/1440）',
+    JSON.stringify([...new Set(savedArts.map((n) => n.variant.breakpoint))].sort((a, b) => a - b)) === JSON.stringify([390, 744, 1280, 1440]),
+    JSON.stringify([...new Set(savedArts.map((n) => n.variant.breakpoint))]))
+  const byStyle = new Map()
+  for (const n of savedArts) {
+    const key = n.variant.style
+    if (!byStyle.has(key)) byStyle.set(key, new Set())
+    byStyle.get(key).add(n.artifact.artifactId)
+  }
+  check('board.json：每一行复用同一份产物（2 行 × 每行 1 个 artifactId）',
+    byStyle.size === 2 && [...byStyle.values()].every((v) => v.size === 1),
+    JSON.stringify([...byStyle.entries()].map(([k, v]) => [k, [...v]])))
+
+  // 撤销：回到 2 个节点的风格组（整理若是空操作，一条 Cmd+Z 就够；多按几次兜住"整理
+  // 真的动过坐标"的情况，最多 3 次）。
+  let matrixUndone = null
+  for (let i = 0; i < 3 && !matrixUndone; i++) {
+    await hostDom(win)(`document.querySelector('[data-board-canvas]')?.focus(); return true`)
+    await realCombo(win, 'z', ['meta'])
+    matrixUndone = await waitSoft(async () => {
+      const g = await groupGeo(win)
+      const arts = g.chips.filter((c) => c.variant)
+      return g.heads.length === 1 && g.heads[0].axis === 'style' && arts.length === 2 ? g : null
+    }, { timeout: 6000 })
+  }
+  check('Cmd+Z 撤销展开：group.axis 回到 style、members=2、板上 2 个节点',
+    !!matrixUndone,
+    matrixUndone ? JSON.stringify(matrixUndone.heads[0]) : '3 次撤销后仍不是 2 成员的风格组')
+  if (matrixUndone) {
+    check('撤销后组头网格标签消失（不再是 4x2）', matrixUndone.heads[0].grid === '', JSON.stringify(matrixUndone.heads[0]))
+    await shot(win, 'canvas-matrix-undone')
+  }
+
+  // 再展开一次（不是一次性动作），然后关板重开：矩阵必须从 board.json 活着回来。
+  await clickEl(win, '.board-group-head .board-group-title', '组头（选中整组）')
+  await waitFor(async () => (await groupGeo(win)).selected.length === 2, { label: '撤销后重新选中整组', timeout: 8000 })
+  await clickEl(win, '.board-selbar [data-board-group-expand-matrix]', '工具条「矩阵」（第二次）')
+  await waitFor(async () => {
+    const g = await groupGeo(win)
+    return g.heads[0]?.axis === 'matrix' && g.chips.filter((c) => c.variant).length === 8 ? g : null
+  }, { label: '第二次展开仍得到 8 个格子', timeout: 30000 })
+  await closeBoard(win)
+  await gotoArtifacts(win)
+  await openBoardCard(win, seeded.board.id)
+  const reopenedMatrix = await waitFor(async () => {
+    const g = await groupGeo(win)
+    return g.heads.length === 1 && g.heads[0].axis === 'matrix' && g.chips.filter((c) => c.variant).length === 8 ? g : null
+  }, { label: '重开后矩阵组还在（8 个格子）', timeout: 30000 })
+  check('关板重开：矩阵组仍在（axis=matrix、8 个成员、网格 4x2）',
+    reopenedMatrix.heads[0].axis === 'matrix' && reopenedMatrix.heads[0].members === 8 && reopenedMatrix.heads[0].grid === '4x2',
+    JSON.stringify(reopenedMatrix.heads[0]))
+  await shot(win, 'canvas-matrix-reopened')
 
   console.log('\n—— 关键数字 ——')
   info('fixture（期望 = 实测）', {

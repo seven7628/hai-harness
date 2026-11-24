@@ -1701,6 +1701,167 @@ test('P2-A 对比：淘汰删节点不删产物、组 prune、undo 恢复；最�
   assert.ok(calls.save.length >= savesBefore)
 })
 
+// —— P2-B 断点矩阵（展开 / 整理 / prune / 对比）——
+
+/** 两个**不同宽度**的 artifact → 风格组（矩阵夹具：列已有 390/1440，行有 2 个）。 */
+function matrixFixture() {
+  const a = addArt('art_m1', { w: 390, h: 844, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 })
+  const b = addArt('art_m2', { w: 1440, h: 900, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 })
+  st().select(a)
+  st().select(b, true)
+  const r = st().groupSelection('style')
+  assert.equal(r.ok, true, `矩阵夹具建组成功（${r.error ?? 'ok'}）`)
+  return { groupId: r.groupId, a, b }
+}
+
+const artifactsOf = (doc) => doc.nodes.filter((n) => n.kind === 'artifact')
+
+test('P2-B 矩阵：expandGroupToMatrix = 一条历史 + 8 节点 + 整面矩阵进视口，undo 回风格组', async () => {
+  reset()
+  await openA()
+  const { groupId, a, b } = matrixFixture()
+  st().setSize({ w: 1200, h: 800 })
+  st().setViewport({ x: 0, y: 0, k: 1 })
+  await sleep(1300) // 让建组的保存防抖落地：下面的计数只算展开那一次
+  const pastBefore = st().past.length
+  const savesBefore = calls.save.length
+  const r = st().expandGroupToMatrix(groupId)
+  assert.equal(r.ok, true, `展开成功（${r.error ?? 'ok'}）`)
+  assert.equal(r.added, 6, '新增 6 个节点（4 列 × 2 行 - 2 个复用）')
+  assert.deepEqual(r.columns, [390, 744, 1280, 1440], '4 列 = 现有 390/1440 + 补齐 744/1280')
+  assert.equal(st().past.length, pastBefore + 1, '展开 = 一条历史')
+  assert.ok(calls.save.length >= savesBefore, '展开走正常保存链路')
+  const doc = st().board
+  // wireA 本来就有一个未分组的 n1：8 个格子 + n1 = 9。
+  assert.equal(artifactsOf(doc).length, 9, '8 个矩阵格 + 原有的 n1 = 9 个 artifact 节点')
+  const group = doc.groups.find((g) => g.id === groupId)
+  assert.equal(group.axis, 'matrix', 'group.axis → matrix')
+  assert.deepEqual(group.layout, { mode: 'matrix', gap: 24 }, 'layout → matrix/24')
+  assert.equal(group.members.length, 8, 'members 8 个')
+  assert.deepEqual(st().selection, [a, b], '成功后保持组选中（选区没被展开改掉）')
+  const cells = group.members.map((id) => doc.nodes.find((n) => n.id === id))
+  assert.ok(cells.every((n) => n.variant && n.variant.style && n.variant.breakpoint > 0), '每格都有 style + breakpoint')
+  assert.deepEqual([...new Set(cells.map((n) => n.variant.breakpoint))].sort((x, y) => x - y), [390, 744, 1280, 1440], '列 = 4 个断点')
+  assert.ok(cells.slice(0, 4).every((n) => n.artifact.artifactId === 'art_m1'), '第 1 行四格同一份产物')
+  assert.ok(cells.slice(4).every((n) => n.artifact.artifactId === 'art_m2'), '第 2 行四格同一份产物')
+  // 展开后整面矩阵必须落在可视区内：用户点一下要看见 8 张，不是"右边多了几个看不见的节点"。
+  const vp = st().viewport
+  const outside = cells.filter((n) => {
+    const x0 = n.frame.x * vp.k + vp.x
+    const y0 = n.frame.y * vp.k + vp.y
+    const x1 = (n.frame.x + n.frame.w) * vp.k + vp.x
+    const y1 = (n.frame.y + n.frame.h) * vp.k + vp.y
+    return x0 < -1 || y0 < -1 || x1 > 1201 || y1 > 801
+  })
+  assert.deepEqual(outside.map((n) => n.id), [], '8 个节点全部落在可视区内')
+  assert.ok(vp.k < 1, `矩阵比画布宽 → k 变小（k=${vp.k.toFixed(3)}）`)
+  // undo：回到 2 个节点的风格组
+  st().undo()
+  const back = st().board.groups.find((g) => g.id === groupId)
+  assert.equal(back.axis, 'style', '撤销后 group.axis 回到 style')
+  assert.equal(back.members.length, 2, '撤销后 members 回到 2')
+  assert.equal(artifactsOf(st().board).length, 3, '撤销后回到 2 个夹具节点（+原有的 n1）')
+  // 不是一次性动作：撤销后可以再展开
+  const again = st().expandGroupToMatrix(groupId)
+  assert.equal(again.ok, true, '撤销后可以再展开')
+  assert.equal(again.added, 6, '再展开仍然新建 6 个')
+  assert.equal(st().board.groups.find((g) => g.id === groupId).members.length, 8, '再展开仍是 8 个成员')
+  // 已是矩阵 → 拒绝且不动文档、不记历史
+  const before = JSON.stringify(st().board)
+  const pastNow = st().past.length
+  const twice = st().expandGroupToMatrix(groupId)
+  assert.equal(twice.ok, false)
+  assert.equal(twice.error, 'already-matrix', '矩阵组再展开 → already-matrix')
+  assert.equal(st().past.length, pastNow, '被拒时不记历史')
+  assert.equal(JSON.stringify(st().board), before, '被拒时文档不动')
+  const missing = st().expandGroupToMatrix('vg_none')
+  assert.equal(missing.error, 'group-missing', '组不存在 → group-missing')
+})
+
+test('P2-B 矩阵：arrangeGroup 走二维整理（列/行 gap），setGroupLayout 拒绝 row/column', async () => {
+  reset()
+  await openA()
+  const { groupId } = matrixFixture()
+  st().expandGroupToMatrix(groupId)
+  const cells = () => {
+    const doc = st().board
+    const group = doc.groups.find((g) => g.id === groupId)
+    return group.members.map((id) => doc.nodes.find((n) => n.id === id))
+  }
+  const target = cells()[3]
+  st().moveNode(target.id, 5000, 5000) // 拖动是热路径：不记历史
+  const pastBefore = st().past.length
+  assert.equal(st().arrangeGroup(groupId), true, '矩阵组整理成功')
+  assert.equal(st().past.length, pastBefore + 1, '整理 = 一条历史')
+  const after = cells()
+  const moved = after.find((n) => n.id === target.id)
+  assert.notEqual(moved.frame.x, 5000, '被拖走的成员回到矩阵网格')
+  const row0 = after.slice(0, 4)
+  const row1 = after.slice(4)
+  assert.ok(row0.every((n) => n.frame.y === row0[0].frame.y), '同一行 y 相同')
+  assert.ok(row1.every((n) => n.frame.y === row1[0].frame.y), '第 2 行 y 也一致')
+  assert.equal(row0[1].frame.x - (row0[0].frame.x + row0[0].frame.w), 24, '列 gap = 24')
+  assert.equal(row1[0].frame.y - row0[0].frame.y, Math.max(...row0.map((n) => n.frame.h)) + 24, '行 gap = 24（按该行最高成员算）')
+  assert.equal(after[1].frame.w, 400, '整理只改 x/y：744 列的宽度仍是自己的 400')
+  // setGroupLayout：matrix 组只允许 mode:'matrix'，绝不被"横排/纵排"静默改掉
+  const beforeLayout = JSON.stringify(st().board)
+  const pastLayout = st().past.length
+  assert.equal(st().setGroupLayout(groupId, { mode: 'row' }), false, 'matrix 组改 row → 拒绝')
+  assert.equal(st().setGroupLayout(groupId, { mode: 'column' }), false, 'matrix 组改 column → 拒绝')
+  assert.equal(JSON.stringify(st().board), beforeLayout, '被拒时文档不动')
+  assert.equal(st().past.length, pastLayout, '被拒时不记历史')
+  assert.equal(st().setGroupLayout(groupId, { mode: 'matrix', gap: 40 }), true, '只改 gap 允许')
+  assert.deepEqual(st().board.groups.find((g) => g.id === groupId).layout, { mode: 'matrix', gap: 40 }, 'layout.gap → 40')
+  st().arrangeGroup(groupId)
+  const g40 = cells()
+  assert.equal(g40[1].frame.x - (g40[0].frame.x + g40[0].frame.w), 40, '整理按新的 gap 40 生效')
+})
+
+test('P2-B 矩阵：对比模式直接可用（enter / 设基准 / 淘汰），基准不因淘汰漂移', async () => {
+  reset()
+  await openA()
+  const { groupId } = matrixFixture()
+  st().expandGroupToMatrix(groupId)
+  const cellIds = st().board.groups.find((g) => g.id === groupId).members
+  await sleep(1300)
+  const pastBefore = st().past.length
+  const r = st().enterCompare(groupId, { w: 1200, h: 800 })
+  assert.equal(r.ok, true, `matrix 组能直接进对比（${r.error ?? 'ok'}）`)
+  assert.equal(st().compare?.groupId, groupId, 'compare 指向矩阵组')
+  assert.equal(st().past.length, pastBefore, '进对比不写历史')
+  assert.equal(st().viewport.k, 1, '对比视口 k=1')
+  assert.equal(st().setCompareBase(cellIds[5]), true, '在矩阵格子上设基准成功')
+  const baseNode = st().board.nodes.find((n) => n.id === cellIds[5])
+  const base = st().board.groups.find((g) => g.id === groupId).base
+  assert.equal(base.artifactId, baseNode.artifact.artifactId, 'base.artifactId 写入')
+  assert.equal(base.version, baseNode.artifact.version, 'base.version 写入')
+  assert.equal(st().eliminateCompareMember(cellIds[0]), true, '淘汰一个格子')
+  assert.equal(st().board.nodes.some((n) => n.id === cellIds[0]), false, '节点被删')
+  assert.equal(st().board.groups.find((g) => g.id === groupId).members.length, 7, '组剩 7 个成员')
+  assert.equal(st().compare?.groupId, groupId, '组还在 → 仍在对比')
+  assert.equal(st().board.groups.find((g) => g.id === groupId).base.version, baseNode.artifact.version, '淘汰不改变基准')
+  assert.equal(st().arrangeGroup(groupId), true, '缺一格的矩阵仍能整理（缺格是用户删的，不是坏数据）')
+  st().exitCompare()
+  assert.equal(st().compare, null, '退出对比')
+})
+
+test('P2-B 矩阵：removeNodes 删光成员 → 组解散、无幽灵 variant；undo 全回来', async () => {
+  reset()
+  await openA()
+  const { groupId } = matrixFixture()
+  st().expandGroupToMatrix(groupId)
+  const ids = st().board.groups.find((g) => g.id === groupId).members
+  assert.equal(ids.length, 8, '夹具前提：8 个成员')
+  assert.equal(st().removeNodes(ids), 8, '删掉 8 个成员')
+  assert.equal((st().board.groups ?? []).length, 0, '最后一个成员被删 → 组自动解散')
+  assert.equal(artifactsOf(st().board).length, 1, '只剩原有的 n1（矩阵格全删了）')
+  assert.equal(st().board.nodes.some((n) => n.variant), false, '没有幽灵 variant 残留')
+  st().undo()
+  assert.equal(artifactsOf(st().board).length, 9, 'undo 把 8 个节点还回来')
+  assert.equal(st().board.groups.find((g) => g.id === groupId).axis, 'matrix', 'undo 后组仍是 matrix')
+  assert.equal(st().board.groups.find((g) => g.id === groupId).members.length, 8, 'undo 后 members 回到 8')
+})
+
 /** 读 liveByBoard（测试辅助：键 = boardId）。 */
 function liveByBoardOf(boardId) {
   return st().liveByBoard[boardId]

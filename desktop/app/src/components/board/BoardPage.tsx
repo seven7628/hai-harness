@@ -378,6 +378,22 @@ function SelectionBar() {
     useAppStore.getState().showToast(variantErr(res.error), 'error')
   }
 
+  // 矩阵展开的失败码 = 模型的六个 + store 的四个前置条件；其余一律说"没生效"，
+  // 不把内部码漏到界面上（与 runCompare 同一条纪律）。
+  const MATRIX_ERR = [
+    'group-missing', 'already-matrix', 'axis-unsupported', 'no-style',
+    'duplicate-cell', 'invalid-width', 'member-missing', 'invalid-layout',
+    'not-ready', 'inconsistent',
+  ]
+  const runMatrix = (res: { ok: boolean; error?: string; added?: number }): void => {
+    if (res.ok) {
+      useAppStore.getState().showToast(t('cv.matrix.expanded').replace('{n}', String(res.added ?? 0)), 'ok')
+      return
+    }
+    const code = res.error && MATRIX_ERR.includes(res.error) ? res.error : 'unknown'
+    useAppStore.getState().showToast(t(`cv.matrix.err.${code}`), 'error')
+  }
+
   // 对比模式的失败码只有四个（lib/variantCompare.ts 的 CompareIssueCode + not-ready）；
   // 其余一律说"进不了对比"，不要把内部码漏到界面上。
   const runCompare = (res: { ok: boolean; error?: string }): void => {
@@ -727,20 +743,37 @@ function SelectionBar() {
           >
             {t('cv.compare.enter')}
           </button>
-          <button
-            type="button"
-            className="hai-toolbar-btn"
-            data-board-group-mode={selGroup.layout.mode === 'column' ? 'row' : 'column'}
-            title={t('cv.variant.arrangeHint')}
-            onClick={() => {
-              const st = useBoardStore.getState()
-              const next = selGroup.layout.mode === 'column' ? 'row' : 'column'
-              st.setGroupLayout(selGroup.id, { ...selGroup.layout, mode: next })
-              st.arrangeGroup(selGroup.id)
-            }}
-          >
-            {selGroup.layout.mode === 'column' ? t('cv.variant.row') : t('cv.variant.column')}
-          </button>
+          {/* 矩阵（P2-B）：只有**风格组**能展开 —— 断点组的列已经有了、行没有。
+              展开后组仍是选中状态，视口自动 fit 到整面矩阵（store 里做，见 expandGroupToMatrix）。 */}
+          {selGroup.axis === 'style' ? (
+            <button
+              type="button"
+              className="hai-toolbar-btn"
+              data-board-group-expand-matrix={selGroup.id}
+              title={t('cv.matrix.expandHint')}
+              onClick={() => runMatrix(useBoardStore.getState().expandGroupToMatrix(selGroup.id))}
+            >
+              {t('cv.matrix.expand')}
+            </button>
+          ) : null}
+          {/* 横排/纵排只对一维组有意义：matrix 组只有 mode:'matrix'（改了会被模型拒），
+              所以这里**不显示**这两个按钮，而不是显示一个点下去没反应的开关。 */}
+          {selGroup.axis !== 'matrix' ? (
+            <button
+              type="button"
+              className="hai-toolbar-btn"
+              data-board-group-mode={selGroup.layout.mode === 'column' ? 'row' : 'column'}
+              title={t('cv.variant.arrangeHint')}
+              onClick={() => {
+                const st = useBoardStore.getState()
+                const next = selGroup.layout.mode === 'column' ? 'row' : 'column'
+                st.setGroupLayout(selGroup.id, { ...selGroup.layout, mode: next })
+                st.arrangeGroup(selGroup.id)
+              }}
+            >
+              {selGroup.layout.mode === 'column' ? t('cv.variant.row') : t('cv.variant.column')}
+            </button>
+          ) : null}
           <button
             type="button"
             className="hai-toolbar-btn"

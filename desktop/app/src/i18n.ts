@@ -3142,6 +3142,22 @@ const zh: Record<string, string> = {
   'cv.compare.err.member-missing': '有成员已经不在画板上',
   'cv.compare.err.not-ready': '画板还没准备好',
   'cv.compare.err.unknown': '进不了对比模式',
+  // ===== Canvas breakpoint matrix (P2-B, plan §5.4-1 `cv.matrix.*`) =====
+  'cv.matrix.expand': '矩阵',
+  'cv.matrix.expandHint': '展开为 4 列断点矩阵：现有宽度 + 390/744/1280/1440 补齐，每行复用同一份产物',
+  'cv.matrix.grid': '{c} 列 × {r} 行',
+  'cv.matrix.expanded': '已展开为矩阵 · 新增 {n} 个节点',
+  'cv.matrix.err.group-missing': '这个变体组已经不在了',
+  'cv.matrix.err.already-matrix': '这已经是矩阵组了',
+  'cv.matrix.err.axis-unsupported': '只有风格组能展开成矩阵（断点组的列已经有了）',
+  'cv.matrix.err.no-style': '组里没有可展开的风格行',
+  'cv.matrix.err.duplicate-cell': '有两格落在同一个风格 + 宽度上',
+  'cv.matrix.err.invalid-width': '断点宽度必须是大于 0 的整数',
+  'cv.matrix.err.member-missing': '有成员已经不在画板上',
+  'cv.matrix.err.invalid-layout': '矩阵组只能保持矩阵排布（不能改横排/纵排）',
+  'cv.matrix.err.not-ready': '画板还没准备好',
+  'cv.matrix.err.inconsistent': '矩阵数据不一致，操作已取消',
+  'cv.matrix.err.unknown': '矩阵操作没有生效',
 }
 
 const en: Record<string, string> = {
@@ -6192,6 +6208,22 @@ const en: Record<string, string> = {
   'cv.compare.err.member-missing': 'A member is no longer on the board',
   'cv.compare.err.not-ready': 'The board is not ready',
   'cv.compare.err.unknown': 'Could not enter compare mode',
+  // ===== Canvas breakpoint matrix (P2-B, plan §5.4-1 `cv.matrix.*`) =====
+  'cv.matrix.expand': 'Matrix',
+  'cv.matrix.expandHint': 'Expand into a 4-column breakpoint matrix: existing widths plus 390/744/1280/1440; each row reuses the same artifact',
+  'cv.matrix.grid': '{c} cols × {r} rows',
+  'cv.matrix.expanded': 'Expanded into a matrix · {n} new nodes',
+  'cv.matrix.err.group-missing': 'That variant group no longer exists',
+  'cv.matrix.err.already-matrix': 'This is already a matrix group',
+  'cv.matrix.err.axis-unsupported': 'Only style groups can become a matrix (breakpoint groups already have columns)',
+  'cv.matrix.err.no-style': 'The group has no style rows to expand',
+  'cv.matrix.err.duplicate-cell': 'Two cells land on the same style + width',
+  'cv.matrix.err.invalid-width': 'Breakpoint width must be a positive integer',
+  'cv.matrix.err.member-missing': 'A member is no longer on the board',
+  'cv.matrix.err.invalid-layout': 'A matrix group must keep its matrix layout (no row/column)',
+  'cv.matrix.err.not-ready': 'The board is not ready',
+  'cv.matrix.err.inconsistent': 'Matrix data was inconsistent — the action was cancelled',
+  'cv.matrix.err.unknown': 'The matrix action did not take effect',
 }
 
 export function useT(): (key: string) => string {
