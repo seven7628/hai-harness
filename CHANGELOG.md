@@ -23,7 +23,8 @@ All notable changes to this project are documented here. The format follows
   tabs: it re-reads the file from disk (the content cache is keyed by path and never polls,
   so an agent or external editor changing a file left the panel on the copy it opened).
   Edit tabs reload their document instead, and refuse (with a toast) while they hold
-  unsaved changes. Web tabs keep the existing page reload on the same item.
+  unsaved changes. Web tabs keep the existing page reload on the same item. The file panel
+  header carries the same action as a ↻ button (next to 最终文件 / the preview meta row).
 
 ### Changed
 
@@ -40,6 +41,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **Blank code panel in the right sidebar** — a file preview could show its path and line
+  count with an entirely empty body (no text, no message). Two chained causes: the shiki
+  highlighter cached a *failed* initialisation forever (one chunk-load error left every code
+  surface blank for the rest of the session), and the text renderer treated the resulting
+  empty string as "upstream already highlighted it", so it neither used it nor computed its
+  own. Failed initialisation is no longer cached, and highlighting now degrades to readable
+  plain text (escaped, line-per-line) instead of an empty box.
 - Plugin icons stored as a relative path (`icon.svg`) render as an image in the left
   sidebar instead of the literal text `icon.svg`; emoji icons keep rendering as text and a
   broken asset falls back to the kind icon.
