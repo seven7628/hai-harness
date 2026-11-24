@@ -1791,6 +1791,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-23 18:55：P1-C 26/26 live E2E、167 canvas-live 单测通过，但既有 Board 原生 E2E 在 `Esc 清空选区` 回归；已派回原 task 修 Esc 仲裁，未合并。
 - 2026-11-23 19:10：P1-C Esc 修复（`e757ffd`）后 182 canvas-live、106 Board、39 edges、26 live-switch 全绿；合并进 main（`fb64097`）；P0-D/E 回归 72/72、112/112 通过。
 - 2026-11-23 19:10：已知既有测试债务：`e2e:workbench-board-export:native` 断言 schema=1，与当前 schema 2 不符（P1-C 未触碰）；未改测试，留 P1-E 一并修。
+- 2026-11-23 19:20：P1-D 派单（`p1-design` / task-huh24qmg）；复用 ArtifactDesignPanel + live target，不做多 frame live。
 
 ### 12.2.9 P1 单 hot live 执行看板（2026-11-23 起）
 
@@ -1803,7 +1804,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | P1-A | Electron 单原生视图：open/rect/hide/close、预览 URL 白名单、DIP 几何/clamp、状态事件、几何单测 | 已合并 | task-yr2232n7 | **已合并** | `bcaebcf` / `4e76175` |
 | P1-B | 纯 renderSession：displayScale、0.85/1.15 阈值、dpr 档、遮挡、epoch、状态转移、纯测试 | 已合并 | task-g78kafps | **已合并** | `04c1f0f` / `8f2e8e3` |
 | P1-C | 前端接线：点击/双击热切换、快照回退、badge、遮挡仲裁、焦点/Esc | 已合并 | task-dana2kkp | **已合并**（Design Mode 留给 P1-D） | `fb64097` / `e757ffd` / `d527aac` |
-| P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | 待建 | 待派 | 下一步 | — |
+| P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | `.go-code/worktrees/p1-design` / `p1-design` | task-huh24qmg | 进行中 | 待回传 |
 | P1-E | 原生 E2E：锚定几何、热切换、遮挡、降级、Design 发布 | 待 C/D | 待派 | 未开始 | — |
 
 **P1-C1 验收（2026-11-23，`.go-code/worktrees/p1-hotswitch`）**
