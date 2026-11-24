@@ -19,6 +19,11 @@ All notable changes to this project are documented here. The format follows
 - **Right panel maximize** — the panel can cover the session area (left sidebar stays),
   keeping the whole tab strip and every open page; restore with the corner button or `Esc`,
   or close it back to the session.
+- **File tab refresh** — the right-panel tab context menu now has 刷新 / Refresh for file
+  tabs: it re-reads the file from disk (the content cache is keyed by path and never polls,
+  so an agent or external editor changing a file left the panel on the copy it opened).
+  Edit tabs reload their document instead, and refuse (with a toast) while they hold
+  unsaved changes. Web tabs keep the existing page reload on the same item.
 
 ### Changed
 
@@ -42,6 +47,13 @@ All notable changes to this project are documented here. The format follows
   `already_installed` with the old bytes.
 - Walking a plugin directory given through a symlink now works (`filepath.WalkDir` does not
   follow a symlink root), which was also why dev hash/links initially looked empty.
+- Right-panel terminal keeps its shell alive across panel unmounts (switching session or
+  tab). A WebSocket disconnect only detaches the subscriber now, so a long-running command
+  is no longer killed by SIGHUP and switching back reattaches to the same shell.
+- Reattaching a terminal replays the last 256 KiB of output (`hello → reset → (gap)? →
+  history → live`), so the pane leaves its 「恢复中…」 overlay instead of staying stuck when
+  the shell is idle; an empty replay also settles to live after 800 ms. PTYs are reclaimed
+  when the tab, its session, or its workspace is deleted.
 
 ## [0.2.0] - 2026-11-15
 

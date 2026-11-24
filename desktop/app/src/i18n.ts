@@ -1586,6 +1586,8 @@ const zh: Record<string, string> = {
   'browser.menu.closeRight': '关闭右侧所有标签',
   'browser.menu.closeAll': '关闭全部标签',
   'browser.menu.reopen': '重开',
+  // 「刷新」= 重读磁盘（网页标签 reload 页面 / 文件标签重读文件内容）。两类标签共用一条文案。
+  'browser.menu.refresh': '刷新',
   'browser.menu.copyPath': '复制文件路径',
   'browser.menu.reveal': '在访达中显示',
   'browser.menu.openDefault': '用默认程序打开',
@@ -2713,6 +2715,11 @@ const zh: Record<string, string> = {
   'rp.file.csvEmpty': '文件为空',
   'rp.file.csvMoreRows': '还有 {n} 行未显示',
   'rp.file.reading': '正在读取文件…',
+  // 右键「刷新」（2026-11）：文件内容由 file_preview 缓存，agent/外部编辑器改盘后不会自己更新，
+  // 用户显式刷新才重读。两条反馈：读失败要出声（否则停在旧内容上，用户以为已刷新）；
+  // 编辑标签有未保存修改时**不重载**（重载 = 丢缓冲区），改成一句话让用户先处理。
+  'rp.file.refreshFailed': '刷新失败：{err}',
+  'rp.file.refreshDirty': '有未保存的修改：先保存或放弃后再刷新',
   // —— 预览渲染器注册表（R08a：file{mode:'preview'} 与 .file-source 的渲染器分支共用）——
   // 落点是 data-renderer="unavailable" 的占位：**必须写明原因**，绝不白屏（00 §4.3）。
   'rp.preview.unavailable': '预览不可用',
@@ -4728,6 +4735,7 @@ const en: Record<string, string> = {
   'browser.menu.closeRight': 'Close tabs to the right',
   'browser.menu.closeAll': 'Close all tabs',
   'browser.menu.reopen': 'Reopen tab',
+  'browser.menu.refresh': 'Refresh',
   'browser.menu.copyPath': 'Copy file path',
   'browser.menu.reveal': 'Reveal in Finder',
   'browser.menu.openDefault': 'Open with default app',
@@ -5751,6 +5759,8 @@ const en: Record<string, string> = {
   'rp.file.csvEmpty': 'File is empty',
   'rp.file.csvMoreRows': '{n} more rows not shown',
   'rp.file.reading': 'Reading file…',
+  'rp.file.refreshFailed': 'Refresh failed: {err}',
+  'rp.file.refreshDirty': 'Unsaved changes — save or discard them before refreshing',
   // Preview renderer registry (R08a). Unavailable is a *stated* placeholder, never a blank panel.
   'rp.preview.unavailable': 'Preview unavailable',
   'rp.preview.noRenderer': 'No renderer for {ext} yet (this format has no in-app preview)',

@@ -44,6 +44,14 @@ const (
 	ptyTicketTTL = 30 * time.Second
 	// ptyMaxWriteChunk 单次从 master 读到内存的上限（避免超大帧一次性占满内存）。
 	ptyMaxWriteChunk = 32 * 1024
+	// ptyHistoryMaxBytes 每个会话保留的回放缓冲上限（滚动窗口的尾部）。
+	//
+	// 为什么必须有回放：重新接入（切会话 / 切标签再切回）时，前端离开 replaying 的
+	// **唯一**路径是收到一条数据帧。空闲 shell 不会再吐字节，所以桥必须把历史重放一遍，
+	// 否则面板永久停在「恢复中…」（2026-11-23 现场）。上限保证长会话不会吃满内存。
+	ptyHistoryMaxBytes = 256 * 1024
+	// ptySubQueue 每个订阅者的待发帧上限（帧 ≤ 32KB，够吸收渲染进程的抖动）。
+	ptySubQueue = 256
 )
 
 // ptySession 一个存活/已退出的 PTY 会话。master 关闭即视为会话结束。
@@ -64,6 +72,179 @@ type ptySession struct {
 	exitCode int
 	exited   bool
 	closed   bool
+
+	// wmu 串行化对 master 的写入（多个接入方 / 多帧输入）。
+	wmu sync.Mutex
+
+	// —— 回放与订阅 ——
+	// master 只允许**一个**读者：多个连接各自 Read 会把输出随机瓜分（谁都看不全）。
+	// 因此由会话自己的 pump 协程独占读取，写入 hist 供后接入者回放，并广播给所有订阅者。
+	hist      []byte
+	histLost  bool // 更早的输出已被裁掉 ⇒ 接入时先发 gap
+	histLimit int  // 0 = ptyHistoryMaxBytes
+	subs      map[*ptySub]struct{}
+	ended     bool // 会话已结束：不再接受订阅，已有订阅者的通道被关闭
+}
+
+// ptySub 一个接入方（一条 WS 连接）的待发队列。
+type ptySub struct {
+	ch       chan []byte // 关闭 = 会话结束 / 已摘除
+	overflow bool        // 队列满丢过帧：下次写 WS 前补一条 gap（guarded by ptySession.mu）
+	closed   bool        // guarded by ptySession.mu
+}
+
+// setHistoryLimit 调整回放缓冲上限（仅测试用：把窗口调小以覆盖 gap 分支）。
+func (s *ptySession) setHistoryLimit(n int) {
+	s.mu.Lock()
+	s.histLimit = n
+	s.mu.Unlock()
+}
+
+// attach 订阅会话：同一把锁里「登记订阅者 + 拷贝历史快照」，
+// 于是历史与实时之间**不漏帧、不重复**（登记之前产出的都在 hist 里）。
+// ended=true 表示会话已结束：sub 为 nil，调用方回放完补一条 exit 即可。
+func (s *ptySession) attach() (sub *ptySub, hist []byte, lost, ended bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	hist = append([]byte(nil), s.hist...)
+	lost = s.histLost
+	if s.ended {
+		return nil, hist, lost, true
+	}
+	sub = &ptySub{ch: make(chan []byte, ptySubQueue)}
+	if s.subs == nil {
+		s.subs = map[*ptySub]struct{}{}
+	}
+	s.subs[sub] = struct{}{}
+	return sub, hist, lost, false
+}
+
+// detach 摘除订阅者并关闭它的队列（写协程据此收尾，不会泄漏）。
+// 会话已经结束时 subs 已被清空，delete/close 都是安全的重复操作。
+func (s *ptySession) detach(sub *ptySub) {
+	if sub == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sub.closed {
+		return
+	}
+	sub.closed = true
+	delete(s.subs, sub)
+	close(sub.ch)
+}
+
+// broadcast 把 master 读到的一段输出写进回放缓冲并广播给所有订阅者。
+//
+// 队列满 = 这个接入方已经跟不上（渲染进程卡死/后台冻结）：丢掉这一帧并记 overflow，
+// 写协程下次能写时补一条 gap（前端显示 term.truncated）。宁可丢提示，也不能阻塞
+// 其他接入方或 PTY 的读取。
+func (s *ptySession) broadcast(b []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	limit := s.histLimit
+	if limit <= 0 {
+		limit = ptyHistoryMaxBytes
+	}
+	s.hist = append(s.hist, b...)
+	if len(s.hist) > limit {
+		drop := len(s.hist) - limit
+		// 复制一份再切：否则底层数组一直留着被裁掉的那段（长会话泄漏）。
+		s.hist = append([]byte(nil), s.hist[drop:]...)
+		s.histLost = true
+	}
+	for sub := range s.subs {
+		select {
+		case sub.ch <- b:
+		default:
+			sub.overflow = true
+		}
+	}
+}
+
+// finish 标记会话结束并唤醒所有订阅者。幂等。
+func (s *ptySession) finish() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return
+	}
+	s.ended = true
+	for sub := range s.subs {
+		sub.closed = true
+		close(sub.ch)
+	}
+	s.subs = nil
+}
+
+// takeOverflow 取走并清除「丢过帧」标记。
+func (s *ptySession) takeOverflow(sub *ptySub) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := sub.overflow
+	sub.overflow = false
+	return v
+}
+
+// endState 会话结束后给出退出码；结束与 Wait 返回之间有窗口，最多等 2s。
+func (s *ptySession) endState(ctx context.Context) (code int, ended bool) {
+	s.mu.Lock()
+	ended, code = s.ended, s.exitCode
+	s.mu.Unlock()
+	if !ended {
+		return 0, false
+	}
+	select {
+	case <-s.done:
+		s.mu.Lock()
+		code = s.exitCode
+		s.mu.Unlock()
+	case <-time.After(2 * time.Second):
+	case <-ctx.Done():
+	}
+	return code, true
+}
+
+// writeInput 客户端输入 → master（多接入方共用一把写锁）。
+func (s *ptySession) writeInput(b []byte) error {
+	if len(b) == 0 {
+		return nil
+	}
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_, err := s.mf.Write(b)
+	return err
+}
+
+// resize 记录新尺寸并下发 TIOCSWINSZ。
+func (s *ptySession) resize(cols, rows uint16) {
+	if cols == 0 || rows == 0 {
+		return
+	}
+	s.mu.Lock()
+	s.cols, s.rows = cols, rows
+	s.mu.Unlock()
+	s.wmu.Lock()
+	_ = pty.Setsize(s.mf, &pty.Winsize{Cols: cols, Rows: rows})
+	s.wmu.Unlock()
+}
+
+// pump 是会话生命周期内**唯一**的 master 读者：写回放缓冲、广播给订阅者，EOF 即收尾。
+func (s *ptySession) pump() {
+	buf := make([]byte, ptyMaxWriteChunk)
+	for {
+		n, err := s.mf.Read(buf)
+		if n > 0 {
+			chunk := make([]byte, n)
+			copy(chunk, buf[:n])
+			s.broadcast(chunk)
+		}
+		if err != nil {
+			break
+		}
+	}
+	s.finish()
 }
 
 // ptyTicket 一次性连接票据（短 TTL，用完即删）。
@@ -317,11 +498,16 @@ func (pm *ptyManager) create(workspace, sessionID string, cols, rows uint16) (*p
 	s := &ptySession{
 		id: id, workspace: workspace, sessionID: sessionID,
 		shell: shell, cols: cols, rows: rows, cmd: cmd, mf: mf,
-		done: make(chan struct{}),
+		done:      make(chan struct{}),
+		histLimit: ptyHistoryMaxBytes,
+		subs:      map[*ptySub]struct{}{},
 	}
 	pm.mu.Lock()
 	pm.sessions[id] = s
 	pm.mu.Unlock()
+
+	// 会话自己的读者：master 只允许一个读协程（见 ptySession.hist 注释）。
+	go s.pump()
 
 	go func() {
 		err := cmd.Wait()
@@ -336,7 +522,10 @@ func (pm *ptyManager) create(workspace, sessionID string, cols, rows uint16) (*p
 		s.exited = true
 		s.mu.Unlock()
 		close(s.done)
-		// master 侧读到 EOF 后由连接协程收尾；这里保证 master 最终关闭。
+		// 唤醒所有接入方（pump 的 EOF 分支通常已经做过一次，finish 幂等）；
+		// 这里保证「进程没了但 master 还没读到 EOF」时也不会有人干等。
+		s.finish()
+		// 这里只保证 master 最终关闭 —— 会话已结束，不再有订阅者。
 		_ = mf.Close()
 		pm.remove(s.id)
 		pm.emitChanged(s.id, "exited", code, "")
@@ -390,6 +579,48 @@ func (pm *ptyManager) emitChanged(ptyID, status string, exitCode int, errMsg str
 		line["error"] = errMsg
 	}
 	pm.out.writeLine(line)
+}
+
+// closeBySession 回收某个会话名下的全部 PTY（delete_session 的兜底）。
+//
+// 为什么不依赖前端逐标签 pty_close：PTY 的生命周期**不跟面板卸载**（切会话只断 WS，
+// 见 handlePty 尾部的注释），所以「会话被删」必须由桥自己把进程收干净，
+// 否则异常路径（别的端删、渲染进程崩）会留下孤儿 shell。
+func (pm *ptyManager) closeBySession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	pm.closeWhere(func(s *ptySession) bool { return s.sessionID == sessionID })
+}
+
+// closeByWorkspace 回收某个工作区名下的全部 PTY（delete_workspace 的兜底）。
+func (pm *ptyManager) closeByWorkspace(wsPath string) {
+	if wsPath == "" {
+		return
+	}
+	key := workspaceKey(wsPath)
+	pm.closeWhere(func(s *ptySession) bool { return workspaceKey(s.workspace) == key })
+}
+
+func (pm *ptyManager) closeWhere(pred func(*ptySession) bool) {
+	pm.mu.Lock()
+	ids := make([]string, 0, 4)
+	for id, s := range pm.sessions {
+		if pred(s) {
+			ids = append(ids, id)
+		}
+	}
+	pm.mu.Unlock()
+	for _, id := range ids {
+		pm.closeSession(id, "close")
+	}
+}
+
+// ptyManagerIfAny 取已存在的 manager（不 lazy 建：删除路径不该顺手起一个 WS 服务器）。
+func (m *manager) ptyManagerIfAny() *ptyManager {
+	m.ptyMu.Lock()
+	defer m.ptyMu.Unlock()
+	return m.pty
 }
 
 func (pm *ptyManager) issueTicket(ptyID string) (string, error) {
@@ -505,34 +736,12 @@ func (s *ptyServer) handlePty(w http.ResponseWriter, r *http.Request) {
 	defer c.Close(websocket.StatusNormalClosure, "")
 	ctx := r.Context()
 
-	// 握手：hello 不改变前端状态、无副作用（paneMachine.ts case "hello"）。
-	_ = c.Write(ctx, websocket.MessageBinary, encodeCtrl(map[string]any{"t": "hello"}))
+	// 先订阅、再拿历史快照（同一把锁内完成）：
+	// 这样「快照里的字节」与「队列里的字节」既不会漏也不会重复。
+	sub, hist, lost, ended := sess.attach()
+	defer sess.detach(sub)
 
-	// reset **必须发**，且必须在第一个数据帧之前（TERMINAL_BRIDGE_SPEC §4：
-	// `hello → (gap)? → reset → 历史输出… → 实时输出`）。
-	//
-	// 2026-11-20 修：此前只发了 hello，漏了 reset。前端的 paneMachine 里
-	// `connecting --reset--> replaying --output--> live` 是唯一通往 live 的路径，
-	// 所以缺这一帧的后果是：PTY 建好了、shell 起来了、字节也在回流，面板却**永远**
-	// 停在「正在启动 shell…」（state 卡在 connecting）。这条链路后端无法自证，
-	// 是用户报「一直启动中」后才反查出来的。
-	//
-	// 本实现没有环形回放缓冲（不带历史），reset 对用户是无可感知的清屏空操作；
-	// 将来加 pty_history 时，它正好就是「回放前清屏」的原位插入点。
-	_ = c.Write(ctx, websocket.MessageBinary, encodeCtrl(map[string]any{"t": "reset"}))
-
-	// 已退出的会话：补一条 exit 控制帧再关。顺序同样在 reset 之后 —— 前端只有在
-	// replaying/live 才认 exit，先 reset 才能让它进入可接收状态。
-	sess.mu.Lock()
-	exited, code := sess.exited, sess.exitCode
-	sess.mu.Unlock()
-	if exited {
-		_ = c.Write(ctx, websocket.MessageBinary, encodeCtrl(map[string]any{"t": "exit", "code": code}))
-		return
-	}
-
-	// 单写者：master→WS 的协程与客户端→master 的循环都往 c.Write；
-	// nhooyr 允许并发写，但为保持帧序这里用一把写锁。
+	// 单写者：慢速客户端不该拖住其他订阅者，帧序也必须稳定。
 	var writeMu sync.Mutex
 	writeWS := func(b []byte) error {
 		writeMu.Lock()
@@ -542,21 +751,59 @@ func (s *ptyServer) handlePty(w http.ResponseWriter, r *http.Request) {
 		return c.Write(wctx, websocket.MessageBinary, b)
 	}
 
-	// master → WS 协程。
-	readDone := make(chan struct{})
+	// 握手（契约顺序：hello → reset → (gap)? → 历史输出 → 实时输出）：
+	//
+	//   · hello 不改变前端状态、无副作用（paneMachine.ts case "hello"）；
+	//   · reset 必须在第一个数据帧之前 —— 前端 `connecting --reset--> replaying
+	//     --output--> live` 是通往 live 的唯一路径（2026-11-20 漏发 reset，面板卡在
+	//     「正在启动 shell…」）；
+	//   · gap 放在 reset **之后**：前端收到 reset 会 term.reset() 清屏，提示行若先写
+	//     就会被这次清屏抹掉，用户永远看不到「更早的输出丢了」（TERMINAL_BRIDGE_SPEC
+	//     §2.1 的 hello → gap → reset 顺序把提示写成了不可见，本文档同步订正）。
+	_ = writeWS(encodeCtrl(map[string]any{"t": "hello"}))
+	_ = writeWS(encodeCtrl(map[string]any{"t": "reset"}))
+	if lost {
+		_ = writeWS(encodeCtrl(map[string]any{"t": "gap"}))
+	}
+	// 历史按 32KB 切片下发：单帧不超 ptyMaxWriteChunk（浏览器 WS 无限制，但 Go/nhooyr
+	// 客户端默认读上限 32KB，超了会被判成消息过大）。
+	for off := 0; off < len(hist); off += ptyMaxWriteChunk {
+		end := off + ptyMaxWriteChunk
+		if end > len(hist) {
+			end = len(hist)
+		}
+		if werr := writeWS(hist[off:end]); werr != nil {
+			return
+		}
+	}
+
+	// 已结束的会话：回放完补一条 exit 再关（前端只在 replaying/live 认 exit，
+	// 所以它必须排在 reset 之后）。
+	if ended {
+		if code, yes := sess.endState(ctx); yes {
+			_ = writeWS(encodeCtrl(map[string]any{"t": "exit", "code": code}))
+		}
+		return
+	}
+
+	// 会话 → WS：从订阅队列取帧写出去；队列关闭 = 会话结束（补 exit）或本端被摘除。
+	writerDone := make(chan struct{})
 	go func() {
-		defer close(readDone)
-		buf := make([]byte, ptyMaxWriteChunk)
+		defer close(writerDone)
 		for {
-			n, rerr := sess.mf.Read(buf)
-			if n > 0 {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
-				if werr := writeWS(chunk); werr != nil {
-					return
+			chunk, ok := <-sub.ch
+			if !ok {
+				if code, yes := sess.endState(ctx); yes {
+					_ = writeWS(encodeCtrl(map[string]any{"t": "exit", "code": code}))
 				}
+				// 会话结束：主动关掉本端，读循环随之退出。
+				_ = c.Close(websocket.StatusNormalClosure, "")
+				return
 			}
-			if rerr != nil {
+			if sess.takeOverflow(sub) {
+				_ = writeWS(encodeCtrl(map[string]any{"t": "gap"}))
+			}
+			if werr := writeWS(chunk); werr != nil {
 				return
 			}
 		}
@@ -575,33 +822,25 @@ func (s *ptyServer) handlePty(w http.ResponseWriter, r *http.Request) {
 		if ctrl != nil {
 			switch asString(ctrl["t"]) {
 			case "resize":
-				cols := uint16(asInt(ctrl["cols"]))
-				rows := uint16(asInt(ctrl["rows"]))
-				if cols > 0 && rows > 0 {
-					sess.mu.Lock()
-					sess.cols, sess.rows = cols, rows
-					sess.mu.Unlock()
-					_ = pty.Setsize(sess.mf, &pty.Winsize{Cols: cols, Rows: rows})
-				}
+				sess.resize(uint16(asInt(ctrl["cols"])), uint16(asInt(ctrl["rows"])))
 			}
 			continue
 		}
-		if len(payload) > 0 {
-			if _, werr := sess.mf.Write(payload); werr != nil {
-				break
-			}
+		if werr := sess.writeInput(payload); werr != nil {
+			break
 		}
 	}
 
-	// 客户端断开或 master EOF：收尾。会话本身由 pty_close / 进程退出关闭。
-	sess.mu.Lock()
-	exited, code = sess.exited, sess.exitCode
-	sess.mu.Unlock()
-	if exited {
-		_ = writeWS(encodeCtrl(map[string]any{"t": "exit", "code": code}))
+	// 客户端断开（= 前端卸载面板 / 切换会话）：**只摘订阅，绝不动会话**。
+	//
+	// 旧实现在这里 `sess.mf.Close()`：master 一关，shell 就收到 SIGHUP 死掉，
+	// 用户切回会话时 PTY 早就没了 —— 这就是 2026-11-23「切走再切回终端回不来」的根因。
+	// 会话的生命周期只归 pty_close 与进程退出管。
+	sess.detach(sub)
+	select {
+	case <-writerDone:
+	case <-time.After(2 * time.Second):
 	}
-	_ = sess.mf.Close()
-	<-readDone
 }
 
 // encodeCtrl 控制帧 = 0x00 + UTF-8 JSON（frame.ts encodeCtrl 同构）。

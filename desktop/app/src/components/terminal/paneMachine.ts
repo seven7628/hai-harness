@@ -37,6 +37,8 @@ export type PaneEvent =
   | { t: 'hello' }
   | { t: 'reset' }
   | { t: 'output' }
+  // settle：回放静默兜底。由组件在进入 replaying 后计时触发（见 REPLAY_SETTLE_MS）。
+  | { t: 'settle' }
   | { t: 'exit'; code?: number }
   | { t: 'timeout'; phase: 'create' | 'connect' }
   | { t: 'error'; error: string }
@@ -94,6 +96,16 @@ export function next(state: PaneState, ev: PaneEvent): { state: PaneState; fx: P
       if (state.s === 'connecting') return { state: { s: 'replaying', ptyId: state.ptyId }, fx: [{ k: 'reset-term' }] }
       break
     case 'output':
+      if (state.s === 'replaying') return { state: { s: 'live', ptyId: state.ptyId }, fx: [{ k: 'show' }] }
+      break
+    // 回放兜底：**replaying 不能是终态**。
+    //
+    // 2026-11-23 现场：切走会话再切回，面板永久停在「恢复中…」。桥重新接入时只发
+    // hello/reset、一个字节历史都没有（旧实现根本没有回放缓冲），而空闲 shell 不会自己
+    // 吐字节 ⇒ `replaying --output--> live` 这一跳永远等不到。桥侧已补历史回放，但
+    // 「空历史」仍然是合法的（刚建的 PTY 还没打印提示符），所以前端也要有出口：
+    // 静默一段时间后认定「已接上」，把终端显示出来 —— 它确实已经能收发了。
+    case 'settle':
       if (state.s === 'replaying') return { state: { s: 'live', ptyId: state.ptyId }, fx: [{ k: 'show' }] }
       break
     case 'exit':

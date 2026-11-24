@@ -125,8 +125,11 @@ live ──exit(code)──▶ exited  fx: close-socket
 
 1. **`hello` 必须先于 `reset`**：前端收到 `hello` 不做事，但 `reset` 会触发 `term.reset()`。
    若后端先发 `reset` 再发 `hello` 也合法（两者互不依赖），但 `reset` 必须在**第一个数据帧之前**。
-2. **回放顺序固定**：`hello → (gap)? → reset → 历史输出… → 实时输出`
+2. **回放顺序固定**：`hello → reset → (gap)? → 历史输出… → 实时输出`
    - `gap` 表示更早的输出被丢弃（滚动缓冲上限），前端据此显示 `term.truncated`
+   - **2026-11-23 订正**：`gap` 排在 `reset` **之后**。前端在 `reset` 时执行
+     `term.reset()` 清屏，早于 reset 写下的提示行会被这次清屏一起抹掉，用户永远看不到
+     「更早的输出丢了」。`reset` 仍必须早于**第一个数据帧**（这条没变）。
 3. **`exited` 后不再发 `pty_changed`**，前端收到 `exit` 即关 socket 并停止
 4. **超时只在其阶段有效**（测试逐条断言）：
    - `phase=create` 只在 `creating` 生效
@@ -233,9 +236,10 @@ type ptyProc struct {
 // 2) 升级为 WS，设置 read limit（数据帧可大，故限 1MB），
 //    写超时、ping/pong（30s 空闲保活）
 // 3) 发 hello
-// 4) 若回放缓冲有内容：若被截断先发 gap，再发 reset，然后按序发送历史字节
-// 5) 进入实时：PTY → WS 直通；WS → PTY 直通
-// 6) PTY EOF：发 exit{code}，关闭 WS
+// 3) 发 hello，再发 reset（reset 必须早于第一个数据帧）
+// 4) 回放缓冲被截断 → 发 gap；然后把历史按 ≤32KB 分片依次下发
+// 5) 进入实时：会话广播 → WS；WS → PTY 写入
+// 6) PTY EOF：发 exit{code}，关闭 WS；**客户端断开只摘订阅，不关 PTY**
 ```
 
 **`reset` 的确切语义**：前端收到后执行 `term.reset()`（清屏 + 清滚动缓冲）。
@@ -243,17 +247,31 @@ type ptyProc struct {
 
 ### 4.5 回放缓冲
 
-| 项 | 建议值 | 依据 |
+| 项 | 落地实现（2026-11-23） | 依据 |
 |---|---|---|
-| 保留量 | 与前端 `scrollback: 5000` 同量级（按字节设上限，如 2MB） | `TerminalPane.tsx` 的 xterm 配置 |
-| 截断时 | 置 `truncated` 标志，连接时**先发 `gap`** | `case "gap"` → `term.truncated` |
+| 保留量 | 每会话尾部 **256 KiB**（`ptyHistoryMaxBytes`），按字节裁 | `TerminalPane.tsx` 的 xterm `scrollback: 5000` |
+| 写入者 | **会话自己的 pump 协程独占读 master**，写 hist + 广播给订阅者 | 多个连接各自 `Read(master)` 会把输出随机瓜分 |
+| 分片 | 回放按 ≤32KB 分片下发 | nhooyr 客户端默认读上限 32KB |
+| 截断时 | 置 `histLost`，接入时 `reset` 之后发 `gap` | `case "gap"` → `term.truncated` |
 | 落盘 | **不落盘** | `// 不进 checkpoint、不落盘` |
+
+**为什么必须有回放**（2026-11-23 用户报「切会话回来终端卡在恢复中…」）：前端
+`connecting --reset--> replaying --output--> live` 是通往 live 的**唯一**路径。重新接入时
+若不带历史，空闲 shell 不会自己吐字节 ⇒ `replaying` 成了终态，那块「恢复中…」遮罩
+永远不会消失。空历史仍是合法情形（刚建的 PTY 还没打印提示符），所以前端另有一条
+`replaying --settle--> live` 的静默兜底（`REPLAY_SETTLE_MS = 800`）。
 
 ### 4.6 多端接入
 
 `pty_changed` 的注释说"一个 PTY 只属于一条标签"，但**未限制单端连接**。
-手机端明确不支持（无 `pty_*` 命令、无 `/pty` 端点）。建议：**桌面允许多端**（标签重挂载时
-旧 socket 可能尚未关闭），但 `pty_close` 是终态。
+手机端明确不支持（无 `pty_*` 命令、无 `/pty` 端点）。实现结论：**桌面允许多端**（标签重挂载
+时旧 socket 可能尚未关闭），每个接入方一条有界队列，输出广播给所有订阅者；队列满则丢帧并
+补一条 `gap`。`pty_close` 是终态。
+
+**断开不等于结束**（2026-11-23 修正）：WS 断开可能是「前端卸载面板」（切会话、切标签、
+窗口最小化后重建视图）。旧实现在收尾时 `master.Close()`，shell 直接收 SIGHUP ——
+正在跑的长耗时命令被一起打断，切回来也接不上。会话的生死只归 `pty_close` 与进程退出，
+断连只摘订阅并把历史留在回放缓冲里。
 
 ### 4.7 安全
 

@@ -25,6 +25,8 @@ import PluginEntryIcon from '../surfaces/PluginEntryIcon'
 import type { SurfaceKind } from '../surfaces/types'
 import type {} from '../lib/fileStatus'
 import { copyText } from '../lib/clipboard'
+import { editorDocs } from '../lib/editorRuntime'
+import { isEditorEnabled } from '../lib/editorState'
 import { useLang, useT } from '../i18n'
 import { bridge } from '../lib/bridge'
 import { OVERLAY_SELECTOR, useUiModalOpen } from '../lib/uiOverlay'
@@ -230,6 +232,8 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   const embedNav = useAppStore((s) => s.embedNav)
   const unreadViews = useAppStore((s) => s.unreadViews)
   const fetchBrowserShot = useAppStore((s) => s.fetchBrowserShot)
+  const refreshFilePreview = useAppStore((s) => s.refreshFilePreview)
+  const showToast = useAppStore((s) => s.showToast)
   const scope = activeSessionId || workspace || ''
   const tabSet = tabsByScope[scope]
   const tabs = tabSet?.tabs ?? []
@@ -479,10 +483,28 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   const ctxClose = (id: string) => { closeTab(id); setCtx(null) }
   // 预览没有工具条（见 WebTab 的注释）→ 刷新收进右键菜单；用 embedReloadTarget 只刷**这个**
   // 标签的页面（不是激活视图：右键的标签可能不是当前激活的那个）。
+  //
+  // 文件标签（2026-11 用户报障）：内容来自 file_previews 缓存，agent / 外部编辑器改盘后
+  // 没有任何东西会再来读一遍（预览/纯文本两种形态都吃这份缓存）。两条分支按 mode 分：
+  //   · edit —— 编辑器自己的会话状态（lib/editorDocs），刷新 = 重读磁盘；有未保存修改时
+  //     **绝不静默重载**（那等于丢缓冲区），改成一句话让用户先处理；
+  //   · 其余（diff / source / preview）—— 无本地状态，直接强制重读缓存即可。
   const ctxRefresh = () => {
-    if (ctxTab?.kind === 'web') {
-      if (ctxTab.viewId) void bridge?.embedReloadTarget?.(ctxTab.viewId)
-      else if (ctxTab.pageId != null) fetchBrowserShot(ctxTab.pageId)
+    const tab = ctxTab
+    if (tab?.kind === 'web') {
+      if (tab.viewId) void bridge?.embedReloadTarget?.(tab.viewId)
+      else if (tab.pageId != null) fetchBrowserShot(tab.pageId)
+    } else if (tab?.kind === 'file' && tab.path) {
+      // 开关关掉时 edit 标签退回文件预览（见 Editor 的早返回），面板读的就是 filePreviews ——
+      // 这时「刷新」得走缓存那条路，不然点了没有任何东西会发生。判据与 Editor 同一份。
+      if (tab.mode === 'edit' && isEditorEnabled(useAppStore.getState().settings)) {
+        const doc = editorDocs.get(tab.id)
+        // 还没有文档 = 编辑器从未读过这个文件（标签没激活过），挂载时本来就会读最新内容。
+        if (doc?.dirty) showToast(t('rp.file.refreshDirty'), 'error')
+        else if (doc) void editorDocs.reload(tab.id)
+      } else {
+        refreshFilePreview(tab.path)
+      }
     }
     setCtx(null)
   }
@@ -1060,9 +1082,6 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
           {ctx && ctxTab && (
             <div className="ctx-menu" style={{ left: ctx.x, top: ctx.y }} role="menu">
               <button className="ctx-item" role="menuitem" onClick={() => ctxClose(ctxTab.id)}>{t('browser.menu.close')}</button>
-              {ctxTab.kind === 'web' && (
-                <button className="ctx-item" role="menuitem" onClick={ctxRefresh}>{t('rp.git.refresh')}</button>
-              )}
               <button className="ctx-item" role="menuitem" disabled={tabs.length < 2} onClick={ctxCloseOthers}>{t('browser.menu.closeOthers')}</button>
               <button
                 className="ctx-item"
@@ -1074,6 +1093,11 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
               </button>
               <button className="ctx-item" role="menuitem" onClick={ctxCloseAll}>{t('browser.menu.closeAll')}</button>
               <button className="ctx-item" role="menuitem" disabled={closedTabs.length === 0} onClick={ctxReopen}>{t('browser.menu.reopen')}</button>
+              {/* 刷新：网页标签 = 重载该页；文件标签 = 重读磁盘（见 ctxRefresh）。
+                  没有 path 的 file 标签（缺省面板）没有「内容」可刷，就不给这一项。 */}
+              {(ctxTab.kind === 'web' || (ctxTab.kind === 'file' && !!ctxTab.path)) && (
+                <button className="ctx-item" role="menuitem" data-ctx-refresh="1" onClick={ctxRefresh}>{t('browser.menu.refresh')}</button>
+              )}
               {ctxPath && (
                 <>
                   <div className="ctx-sep" />

@@ -74,8 +74,16 @@
 | 14 | 未列出的组合原样返回，fx 为空 | 非法转移忽略 | state 引用不变，fx=[] |
 | 15 | 超时落在错误的阶段时不算数（迟到的 timeout 不该毁掉一个已连上的终端） | 阶段校验 | 非对应阶段忽略 |
 | 16 | 纯函数：任何转移都不改入参 | 不可变性 | 入参 state 不被修改 |
+| 17 | replaying + settle → live（静默兜底，不再卡「恢复中…」） | 回放无字节时也要有出口 | fx=`show` |
+| 18 | settle 只在 replaying 生效；其它状态原样返回、无动作 | 阶段校验 | state 引用不变，fx=[] |
 
 **后端要求**：控制帧 `hello`（无副作用）、`reset`（回放前）、`gap`（截断提示）、`exit{code}`；建连超时由前端计时，后端只需在 ticket 有效期内尽快 accept。
+
+**settle 是前端的兜底，不是后端的替代**（2026-11-23）：`connecting --reset--> replaying --output--> live`
+是通往 live 的主动路径，但空闲 shell 在重新接入时不会自己吐字节 —— 桥必须回放历史（见
+`TERMINAL_BRIDGE_SPEC.md` §4.5）。`settle` 覆盖「历史本来就为空」这种合法情形：进入
+`replaying` 后静默 800ms（`REPLAY_SETTLE_MS`）就认定已接上。没有它，`replaying` 会成为
+终态，面板永久停在「恢复中…」。
 
 ---
 
@@ -97,6 +105,7 @@
 | 10 | 同一个 done 被回调两次不会让两个 write 同时在飞 | 幂等 | 第二次 done 不推进；`peak===1` |
 
 **后端要求**：无。但「先 `reset` 再回放、首帧再转 live」的顺序依赖后端把 `reset` 发在历史回放**之前**。
+`gap` 必须排在 `reset` **之后**：`reset` 会清屏，先写的提示行会被一起抹掉（2026-11-23 订正）。
 
 ---
 

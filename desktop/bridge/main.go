@@ -4951,6 +4951,11 @@ func (m *manager) dispatch(c command) {
 			return
 		}
 		m.deleteSession(ws, sid)
+		// 会话没了，它名下的终端进程也收掉：PTY 不随面板卸载结束（切会话只断 WS），
+		// 删会话是桥侧唯一能兜住孤儿 shell 的地方。
+		if pm := m.ptyManagerIfAny(); pm != nil {
+			pm.closeBySession(sid)
+		}
 		m.selections.ClearSession(sid) // 会话删除 = 无条件全清（§12.2 M11 第 3 处）
 		// 守卫同样要清：sid 是可复用的（同一 sid 重新打开会话时应当是"未激活"），
 		// 而 Guard 的 scopes 是按 sid 分表的常驻 map —— 不清就是跨会话泄漏写范围。
@@ -5005,6 +5010,9 @@ func (m *manager) dispatch(c command) {
 			return
 		}
 		m.deleteWorkspace(ws)
+		if pm := m.ptyManagerIfAny(); pm != nil {
+			pm.closeByWorkspace(ws) // 工作区没了：名下所有终端进程一并回收
+		}
 		if m.wsReg != nil {
 			m.wsReg.remove(ws)
 		}

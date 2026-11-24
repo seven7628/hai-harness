@@ -126,25 +126,33 @@ func TestPtyLiveEcho(t *testing.T) {
 	}
 	defer pm.closeSession(sess.id, "close")
 
-	if _, err := sess.mf.Write([]byte("echo __PTY_MARK__\n")); err != nil {
+	// 输出由会话自己的 pump 独占读取（master 不能被测试直接读），
+	// 所以这里走真实接入路径：订阅 → 写输入 → 从订阅队列收输出。
+	sub, hist, _, ended := sess.attach()
+	if sub == nil || ended {
+		t.Fatalf("新建会话应可订阅: sub=%v ended=%v", sub, ended)
+	}
+	defer sess.detach(sub)
+	if len(hist) > 0 {
+		t.Fatalf("新会话的历史应为空，实得 %q", string(hist))
+	}
+
+	if err := sess.writeInput([]byte("echo __PTY_MARK__\n")); err != nil {
 		t.Fatalf("写 master: %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	buf := make([]byte, 4096)
+	deadline := time.After(10 * time.Second)
 	var seen []byte
-	for time.Now().Before(deadline) {
-		n, rerr := sess.mf.Read(buf)
-		if n > 0 {
-			seen = append(seen, buf[:n]...)
+	for {
+		select {
+		case chunk := <-sub.ch:
+			seen = append(seen, chunk...)
 			if bytes.Contains(seen, []byte("__PTY_MARK__")) {
 				return
 			}
-		}
-		if rerr != nil {
-			break
+		case <-deadline:
+			t.Fatalf("未在 PTY 输出中看到回显标记，已收 %d 字节: %q", len(seen), string(seen))
 		}
 	}
-	t.Fatalf("未在 PTY 输出中看到回显标记，已收 %d 字节: %q", len(seen), string(seen))
 }
 
 // TestPtyHandshakeFrameOrder 钉住 WS 建连后的**控制帧顺序**：

@@ -106,7 +106,7 @@ await build({
     '.gif': 'dataurl',
   },
 })
-const { useAppStore, putFilePreview, selectRightTab } = require(outfile)
+const { useAppStore, putFilePreview, selectRightTab, dispatchEvent } = require(outfile)
 
 const WS = '/mock/ws'
 const OTHER = '/mock/other'
@@ -604,6 +604,29 @@ async function main() {
     eq(reqPaths().length, before + 1, 'K44 缺缓存 → ensure 补拉一次')
     st().ensureFilePreview('src/missing.ts')
     eq(reqPaths().length, before + 1, 'K45 同一路径在途 → 不重复发（去重）')
+
+    // K45b-d：右键「刷新」（refreshFilePreview）——**有缓存也要重读**。
+    // 这是本功能的全部意义：ensure 的快路是「有缓存就返回」，而用户点刷新时缓存恰恰是
+    // 打开时那份旧内容。所以两条快路（缓存 / 在途节流）都必须绕过，否则症状就是「点了没反应」。
+    const beforeRefresh = reqPaths().length
+    st().refreshFilePreview('src/a.ts')
+    eq(reqPaths().length, beforeRefresh + 1, 'K45b refresh：已有缓存仍强制重发 file_preview')
+    eq(reqPaths()[reqPaths().length - 1], 'src/a.ts', 'K45c 且请求的就是这个文件')
+    st().refreshFilePreview('src/a.ts')
+    eq(reqPaths().length, beforeRefresh + 2, 'K45d 连点刷新不被 5s 在途节流吞掉（每次点击都真的重读）')
+
+    // K45e：显式刷新失败要出声（内容还是旧的，静默 = 让用户以为已刷新）。
+    // 走真实的 command_response 分发路径：refresh 发出去的命令 id + 一条 ok:false 的响应。
+    const refreshCmd = sent.filter((c) => c?.type === 'file_preview' && c.payload?.path === 'src/a.ts').at(-1)
+    dispatchEvent({ event_type: 'command_response', id: refreshCmd.id, ok: false, error: 'not_found', workspace: WS })
+    eq(st().toast?.kind, 'error', 'K45e 刷新失败 → 弹错误 toast（而不是静默停在旧内容上）')
+    assert(String(st().toast?.msg ?? '').includes('not_found'), 'K45f toast 里带上失败原因（否则用户不知道为什么要重试）')
+    // 兜底：ensure（静默补拉）失败仍然不出声 —— 用户没要求过这次读盘。
+    const toastAfterRefresh = st().toast
+    st().ensureFilePreview('src/quiet-fail.ts')
+    const quietCmd = sent.filter((c) => c?.type === 'file_preview' && c.payload?.path === 'src/quiet-fail.ts').at(-1)
+    dispatchEvent({ event_type: 'command_response', id: quietCmd.id, ok: false, error: 'not_found', workspace: WS })
+    eq(st().toast?.id, toastAfterRefresh?.id, 'K45g ensure 失败不弹新 toast（静默兜底的口径不变）')
 
     // K46：缓存上限（内容最大 1 MiB，不能随「开过的文件数」无界增长）。
     // 走**真实写入函数**（putFilePreview）而不是 setState 直写 —— 上限与淘汰序就实现在它里面，

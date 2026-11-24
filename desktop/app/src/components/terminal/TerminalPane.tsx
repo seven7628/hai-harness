@@ -24,6 +24,10 @@ import { formatSelection } from './formatSelection'
 import { readTermTheme, watchTheme } from './theme'
 
 const RESIZE_DEBOUNCE_MS = 100
+// replaying 的静默兜底：reset 之后桥会先回放历史，但历史可能一个字节都没有
+//（刚建的 PTY 还没打印提示符）。等这么久还没输出就认定「已接上」，把终端显示出来 ——
+// 否则 panel 会永久停在「恢复中…」（2026-11-23 用户报的那个状态）。
+const REPLAY_SETTLE_MS = 800
 
 type MenuPos = { x: number; y: number }
 
@@ -43,6 +47,16 @@ export function TerminalPane({ tabId, ptyId }: { tabId: string; ptyId: string })
   const [inserted, setInserted] = useState(false)
   const [menu, setMenu] = useState<MenuPos | null>(null)
 
+  // 回放兜底计时器（进入 replaying 时起，离开即清）。用 ref 而已，不必触发渲染。
+  const settleRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const applyRef = useRef<(ev: PaneEvent) => void>(() => {})
+  const stopSettle = useCallback(() => {
+    if (settleRef.current) {
+      clearTimeout(settleRef.current)
+      settleRef.current = null
+    }
+  }, [])
+
   const apply = useCallback((ev: PaneEvent) => {
     const { state: ns, fx } = next(stateRef.current, ev)
     // 埋点：状态机每次转移都留一行。终端「不动了」时，只看这一串就能知道卡在哪一跳
@@ -57,7 +71,19 @@ export function TerminalPane({ tabId, ptyId }: { tabId: string; ptyId: string })
       }
     }
     setState(ns)
-  }, [])
+    // replaying 不能是终态：静默超时后补一条 settle（见 paneMachine 的 case 'settle'）。
+    if (ns.s === 'replaying') {
+      if (!settleRef.current) {
+        settleRef.current = setTimeout(() => {
+          settleRef.current = null
+          applyRef.current({ t: 'settle' })
+        }, REPLAY_SETTLE_MS)
+      }
+    } else {
+      stopSettle()
+    }
+  }, [stopSettle])
+  applyRef.current = apply
 
   const quote = useCallback(
     (raw: string) => {
@@ -300,6 +326,7 @@ export function TerminalPane({ tabId, ptyId }: { tabId: string; ptyId: string })
     return () => {
       disposed = true
       if (timer) clearTimeout(timer)
+      stopSettle()
       ro.disconnect()
       offTheme()
       host.removeEventListener('keydown', onKeyDown)
@@ -310,7 +337,7 @@ export function TerminalPane({ tabId, ptyId }: { tabId: string; ptyId: string })
       term.dispose()
       termRef.current = null
     }
-  }, [ptyId, apply, quoteSmart])
+  }, [ptyId, apply, quoteSmart, stopSettle])
 
   const reopen = useCallback(() => {
     useAppStore.getState().termClose(tabId)

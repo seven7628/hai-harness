@@ -2922,6 +2922,12 @@ export const FILE_PREVIEWS_MAX = 8
 //   · 自愈（响应因任何原因没回来时，超过 FILE_PREVIEW_RETRY_MS 允许重发）。
 const filePreviewInFlight = new Map<string, number>()
 const FILE_PREVIEW_RETRY_MS = 5000
+// 用户**显式**点了右键「刷新」的路径（键 = 归一化路径，见 refreshFilePreview）。
+// 为什么需要它：ensureFilePreview 的那些请求是静默兜底，失败不吭声是对的（用户没要求过）；
+// 而「刷新」失败却停在一屏旧内容上，用户会以为**已经刷新了** —— 这类显式动作失败必须出声。
+// 响应回来（成功或失败）就消费掉，所以残留只可能是「响应永远没回来」的那几条，故封顶。
+const filePreviewManual = new Set<string>()
+const FILE_PREVIEW_MANUAL_MAX = 16
 // office 转换结果的短期缓存（键 = kind + 路径）：
 //   · 为什么要缓存：一次转换要起受管 Python（0.5~3s），而 preview 标签在切标签时会**卸载重挂**
 //     （RightPanel 只挂激活标签）—— 不缓存的话「看一眼 A、切走、切回」就再转一次。
@@ -4470,6 +4476,7 @@ export interface AppState {
   openFile(path: string, toolId?: string, mode?: 'source', startLine?: number): void
   locateFile(path: string, toolId?: string, mode?: 'source', startLine?: number): void // R3：只定位（fileFocus + file_preview），**不切 tab、不展开右栏**
   ensureFilePreview(path: string): void // 阶段 2：内容缓存缺失时按需补拉（切回标签 / 缓存被淘汰 / 切工作区后）
+  refreshFilePreview(path: string): void // 右键「刷新」：强制重读磁盘（不看缓存/在途去重；失败弹 toast）
   // 左栏文件树的写操作改的是**磁盘上的文件**，右栏按路径存了三处身份（内容缓存 / file 标签 /
   // fileFocus）→ 这两个动作把它们一次性收敛（实现见 applyFsPathChange）。
   filePathMoved(fromPath: string, toPath: string, opts?: { isDir?: boolean }): void // 移动/重命名：路径跟着走
@@ -6857,7 +6864,14 @@ export function dispatchEvent(raw: AnyEvent): void {
       if (t === 'file_preview') {
         // respWs 在这个 case 里要到很后面才算出来（这里要覆盖成功/失败两条分支，必须更早）→ 就地取
         const fpWs = typeof r.workspace === 'string' ? r.workspace : ''
-        filePreviewInFlight.delete(fileKeyOf(String(meta?.path ?? ''), fpWs || getState().workspace))
+        const fpKey = fileKeyOf(String(meta?.path ?? ''), fpWs || getState().workspace)
+        filePreviewInFlight.delete(fpKey)
+        // 用户显式「刷新」失败必须出声（见 refreshFilePreview）：内容还是旧的，静默等于让用户
+        // 以为已刷新。成功不提示 —— 内容变了就是反馈；没变也不该为一次成功的读盘弹提示。
+        if (r.ok) filePreviewManual.delete(fpKey)
+        else if (filePreviewManual.delete(fpKey)) {
+          getState().showToast(i18nT('rp.file.refreshFailed').replace('{err}', r.error || ''), 'error')
+        }
       }
       // interrupt_task 在途请求收敛：成功清登记；失败按 id 回滚乐观 interrupting 态
       //（任务恢复 running；若事件已把任务收敛为终态则不受影响）
@@ -12333,7 +12347,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     delete views[sid]
     // 标签集随会话一起回收（否则重开同名会话会捡到旧标签；也防 tabsByScope 无界增长）
     // 回收前先通知插件关原生视图：视图在 main 里，不会随 React 树卸载自动消失。
-    for (const t of s.tabsByScope[sid]?.tabs ?? []) notifyPluginTabClosed(t)
+    for (const t of s.tabsByScope[sid]?.tabs ?? []) {
+      notifyPluginTabClosed(t)
+      // 终端进程**不跟面板卸载**（切会话只断 WS，长耗时命令要继续跑 —— 见 bridge/pty.go），
+      // 所以「标签集被删」是这里唯一的收尾点，漏了就留下孤儿 shell。
+      if (t.kind === 'term') get().termClose(t.id)
+    }
     const tabsByScope = { ...s.tabsByScope }
     delete tabsByScope[sid]
     // 输入历史随会话回收（含它的子智能体作用域）；localStorage 镜像 + 本地文件都要清
@@ -12389,9 +12408,15 @@ export const useAppStore = create<AppState>((set, get) => ({
       const views = { ...cur.views }
       const tabsByScope = { ...cur.tabsByScope }
       for (const sid of sids) {
+        for (const t of cur.tabsByScope[sid]?.tabs ?? []) {
+          if (t.kind === 'term') get().termClose(t.id) // PTY 不随面板卸载，见 deleteSession 注释
+        }
         delete views[sid]
         delete tabsByScope[sid]
         forgetSessionOwnerPath(sid)
+      }
+      for (const t of cur.tabsByScope[path]?.tabs ?? []) {
+        if (t.kind === 'term') get().termClose(t.id)
       }
       delete tabsByScope[path]
       forgetSessionOwnerPathsOf(path)
@@ -12422,6 +12447,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       for (const t of s.tabsByScope[scope]?.tabs ?? []) {
         if (t.kind === 'file') disposeMediaElementsForPath((t as FileTabInstance).path ?? '')
         else notifyPluginTabClosed(t)
+        // PTY 不随面板卸载（切会话只断 WS）：标签集被删是唯一收进程的地方。
+        if (t.kind === 'term') get().termClose(t.id)
       }
     }
     // 主进程的「媒体根」清单同步删除（评审裁决 1 的「关闭时删除」）：
@@ -13115,6 +13142,27 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (s.filePreviews[key]) return
     const at = filePreviewInFlight.get(key)
     if (at !== undefined && Date.now() - at < FILE_PREVIEW_RETRY_MS) return
+    requestFilePreview(path)
+  },
+  // refreshFilePreview：右键菜单「刷新」——用户**显式**要求的重读（2026-11 用户报障：
+  // agent/外部编辑器改了盘，右栏文件标签一直显示打开时的旧内容，只能关掉重开）。
+  // 与 ensureFilePreview 的分工是「缺了才补」vs「用户说磁盘变了，再读一次」，故两条快路都**不能**走：
+  //   · 不看缓存：ensure 的快路正是「有缓存就返回」，对一个「我要看最新内容」的点击等于没反应；
+  //   · 不看 filePreviewInFlight：那条 5s 节流会让连点/紧跟自动补拉的刷新被吞掉，
+  //     症状同样是「点了没反应」。多发一次没有副作用 —— 内容本来就是 path 的函数，
+  //     后到的响应覆盖先到的（写缓存仍是 dispatchEvent 的唯一职责）。
+  // 不新开命令、不改 file_preview 语义（bridge 每次都从磁盘读，没有自己的缓存）。
+  refreshFilePreview: (path) => {
+    if (!path) return
+    const key = fileKeyOf(path, get().workspace)
+    // 同一路径连点只留一条待提示记录（先删再插 = 按最近一次算）
+    filePreviewManual.delete(key)
+    filePreviewManual.add(key)
+    while (filePreviewManual.size > FILE_PREVIEW_MANUAL_MAX) {
+      const oldest = filePreviewManual.values().next().value
+      if (oldest === undefined) break
+      filePreviewManual.delete(oldest)
+    }
     requestFilePreview(path)
   },
 

@@ -67,6 +67,23 @@ test('replaying + output → live，且 show 只出现一次', () => {
   assert.deepEqual(again.fx, [])
 })
 
+// 2026-11-23：切走会话再切回，面板永久停在「恢复中…」。
+// 桥侧原因（无回放、断连即杀会话）已单独修；这里钉住前端的**兜底出口** ——
+// 一个字节的回放都没有时，replaying 也不能成为终态。
+test('replaying + settle → live（静默兜底，不再卡「恢复中…」）', () => {
+  const r = next(replaying, { t: 'settle' })
+  assert.deepEqual(r.state, { s: 'live', ptyId: 'p1' })
+  assert.deepEqual(r.fx, [{ k: 'show' }])
+})
+
+test('settle 只在 replaying 生效；其它状态原样返回、无动作', () => {
+  for (const s of [idle, creating, connecting, live, exited, failed]) {
+    const r = next(s, { t: 'settle' })
+    assert.equal(r.state, s, `settle 不该改动 ${s.s}`)
+    assert.deepEqual(r.fx, [], `${s.s} 不该有副作用`)
+  }
+})
+
 test('connecting + timeout(connect) → failed，关 socket 并 toast', () => {
   const r = next(connecting, { t: 'timeout', phase: 'connect' })
   assert.equal(r.state.s, 'failed')

@@ -15,6 +15,7 @@
 //      20 标签只渲染 5 个槽（结构性「不卡」，不做时间断言）。
 //   B  右键菜单补 `关闭全部标签` / `重开`：前者对 dirty 走确认框（不静默丢内容），后者栈空时
 //      disabled、非空时真重开并激活；两项都遵守「点完关闭菜单」。
+//      B4：文件标签的 `刷新` —— 外部改动后重读磁盘（面板换成新内容、标签不重开）。
 //   C  ⌃⇥ / ⌃⇧⇥ 在 tabs 数组里前后移动 activeId 并**回绕**；preventDefault；⌃⌘⇥ 不接管；
 //      输入框聚焦时同样生效（全局切换，不是文本编辑）。
 //   D  空态能力面板：保留原标题/提示，列出 ADDABLE_KINDS 每一项，点击 = openTab。
@@ -456,6 +457,88 @@ try {
     check('B3 点重开 → 标签回来了且成为激活标签', s.ids.join(',') === 'd1,d2' && s.activeId === 'd2', JSON.stringify({ ids: s.ids, active: s.activeId }))
     check('B3 重开后标签条渲染 2 个', b.rtabCount === 2, `实得 ${b.rtabCount}`)
     check('B3 点菜单项后菜单关闭', b.ctx.length === 0, b.ctx.map((x) => x.text).join('|'))
+  })
+
+  await section('B4 文件标签右键「刷新」：外部改动后重读磁盘（不重开标签）', async () => {
+    // 背景（2026-11 用户报障）：文件标签的内容是打开时读的那一份（store.filePreviews），
+    // agent / 外部编辑器改盘后没有任何东西会再来读 —— 只能关掉重开。本节的判据就是
+    // 「外部改动 → 面板仍是旧内容 → 点刷新 → 面板变成新内容，且标签还是那一个」。
+    await seed([tab.file('r1', 'auth.go')], 'r1')
+    await settle()
+    const code = () => page.evaluate(() => document.querySelector('.file-source .fp-code')?.textContent ?? '')
+    // 首次内容由 mock 的 file_preview 应答（真组件 + 真 store + 真传输，不是测试里塞的假数据）
+    let first = ''
+    for (let i = 0; i < 40 && !first.includes('package auth'); i++) { await page.waitForTimeout(100); first = await code() }
+    check('B4 打开文件标签后内容到达（mock 的 auth.go）', first.includes('package auth'), first.slice(0, 80))
+
+    // 浏览器里没有第二个进程能改文件 → mock 的显式一枪（真 bridge 由目录监听触发）。
+    // 路径必须与标签的 path 逐字一致：缓存与 mock overlay 都按原串索引。
+    const hash = await page.evaluate(() => {
+      const fn = window.__haiMockExternalChange
+      return fn ? fn('/mock/proj-auth/auth.go', { content: 'package auth\n\n// ← 外部改动：刷新后应看到这一行\n' }) : null
+    })
+    check('B4 探针能制造一次外部改动（__haiMockExternalChange 存在，否则下面验的是空场景）',
+      typeof hash === 'string' && hash.length > 0, String(hash))
+    await settle()
+    let stale = await code()
+    check('B4 外部改动后面板仍是旧内容（没有自动刷新 —— 这正是「刷新」要解决的场景）',
+      stale.includes('package auth') && !stale.includes('外部改动'), stale.slice(0, 100))
+
+    await page.locator('.rtabs .rtab').first().click({ button: 'right' })
+    let b = await bar()
+    const order = b.ctx.map((x) => x.text).join('|')
+    check('B4 文件标签右键菜单含「刷新」，排在「重开」之后、文件动作之前',
+      order === '关闭|关闭其他标签|关闭右侧所有标签|关闭全部标签|重开|刷新|复制文件路径|在访达中显示|用默认程序打开', order)
+    check('B4 刷新项可用（不是 disabled 的摆设）', ctxItem(b, '刷新')?.disabled === false, JSON.stringify(ctxItem(b, '刷新')))
+    await clickCtxItem('刷新')
+    await settle()
+    let fresh = ''
+    for (let i = 0; i < 40 && !fresh.includes('外部改动'); i++) { await page.waitForTimeout(100); fresh = await code() }
+    check('B4 点「刷新」→ 面板显示磁盘上的最新内容', fresh.includes('外部改动'), fresh.slice(0, 120))
+    const s = await state()
+    check('B4 刷新不重开标签（还是同一个标签、同一个激活项）',
+      s.ids.join(',') === 'r1' && s.activeId === 'r1', JSON.stringify({ ids: s.ids, active: s.activeId }))
+    b = await bar()
+    check('B4 点完菜单关闭', b.ctx.length === 0, b.ctx.map((x) => x.text).join('|'))
+  })
+
+  await section('B5 编辑标签的「刷新」：有未保存修改时不重载（不丢缓冲区）', async () => {
+    // 刷新在 edit 标签上的语义是「重读磁盘」= 丢弃编辑器里的内容。脏文档上静默这么做
+    // 就是静默丢用户输入 —— 本节的判据是「内容还在 + 有一句话说明为什么没刷」。
+    await seed([tab.file('e1', 'auth.go', 'edit')], 'e1')
+    await settle()
+    const loaded = await page.waitForFunction(
+      () => (document.querySelector('.editor-area')?.value ?? '').includes('package auth'),
+      null, { timeout: 15000 },
+    ).then(() => true).catch(() => false)
+    check('B5 编辑标签打开后内容到达（file_open 走真 mock 通道）', loaded)
+
+    await page.locator('.editor-area').click()
+    await page.keyboard.type('// dirty ')
+    await settle()
+    const dirty = await page.evaluate(() => !!document.querySelector('.editor-dirty'))
+    check('B5 输入后变成脏文档（圆点出现）', dirty)
+
+    // 外部改动（脏文档只挂黄条，不覆盖内容）→ 再点「刷新」必须仍然不动内容
+    await page.evaluate(() => window.__haiMockExternalChange('/mock/proj-auth/auth.go', { content: 'package auth\n\n// 外部版本\n' }))
+    await settle()
+    const beforeToastId = await page.evaluate(() => window.__store.getState().toast?.id ?? 0)
+    await page.locator('.rtabs .rtab').first().click({ button: 'right' })
+    await clickCtxItem('刷新')
+    await settle()
+    const after = await page.evaluate(() => {
+      const s = window.__store.getState()
+      return {
+        value: document.querySelector('.editor-area')?.value ?? '',
+        dirty: !!document.querySelector('.editor-dirty'),
+        toast: s.toast ? { id: s.toast.id, msg: s.toast.msg, kind: s.toast.kind } : null,
+      }
+    })
+    check('B5 脏文档点刷新 → 内容不被丢弃（用户输入还在）', after.dirty && after.value.includes('// dirty '), after.value.slice(0, 80))
+    check('B5 且没有把「外部版本」读进来（说明真的没重载）', !after.value.includes('外部版本'), after.value.slice(0, 80))
+    check('B5 弹一条「先保存或放弃」的提示（显式动作不能静默失败）',
+      !!after.toast && after.toast.id !== beforeToastId && after.toast.msg.includes('未保存') && after.toast.kind === 'error',
+      JSON.stringify(after.toast))
   })
 
   await section('C ⌃⇥ / ⌃⇧⇥：数组内前后移动并回绕', async () => {
