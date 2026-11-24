@@ -60,8 +60,25 @@ import {
   type NodeVersionHealth,
 } from '../lib/board'
 import { snapshotSchemeNow } from '../lib/boardSnapshotScheme'
-import { applyBoardOps, type BoardElementOp, type BoardOp, type BoardOpsResult } from '../lib/boardOps'
+import { applyBoardOps, type BoardElementOp, type BoardOp, type BoardOpsResult, type BoardOpSkipped } from '../lib/boardOps'
 import { applyBoardTemplate, isBoardTemplateId, type BoardTemplateId } from '../lib/boardTemplates'
+import {
+  addVariantMembers,
+  arrangeVariantGroup,
+  createVariantGroup,
+  dissolveVariantGroup,
+  duplicateArtifactNode,
+  findGroup,
+  groupOfNode,
+  pruneVariantGroups,
+  removeVariantMember,
+  VARIANT_COPY_OFFSET,
+  renameVariantGroup,
+  setVariantGroupLayout,
+  variantGroupIssues,
+  type VariantGroupErrorCode,
+} from '../lib/variantGroup'
+import type { VariantGroupLayout } from '../lib/board'
 import {
   isLiveActive,
   liveKeyOf,
@@ -167,6 +184,19 @@ export interface BoardFrameUpdate {
   id: string
   frame: BoardFrame
 }
+
+/**
+ * P0-F2 的变体动作错误码。
+ *
+ * 模型（lib/variantGroup.ts）的码原样透出；另外三个是 store 层自己的前置条件：
+ *
+ *   · `not-ready` —— 板还没落地（空骨架上的分组会在真实文档到达时整块被覆盖）；
+ *   · `selection-invalid` —— 选区没有"一个组成员 + 若干未分组"的形状（加入组）；
+ *   · `inconsistent` —— 落盘前的双向一致性校验没过（防御，正常路径不可达）。
+ *
+ * UI 用 `cv.variant.err.<code>` 翻译，缺翻译时回落到 `cv.variant.err.unknown`。
+ */
+export type BoardVariantError = VariantGroupErrorCode | 'not-ready' | 'selection-invalid' | 'inconsistent'
 
 export interface BoardState {
   open: boolean
@@ -460,6 +490,28 @@ export interface BoardState {
    * `applyEditOps` —— 那个入口在 design 成功后会回调 `updateArtifactNodeVersion`。
    */
   applyOps: (ops: (BoardOp | BoardElementOp)[]) => BoardOpsResult
+  // —— P0-F2 变体组（计划 §2.6 / §3.2）——
+  //
+  // 每个 action = **一次 commitBoard** = 一条 undo + 一次正常保存；非法输入不动文档，
+  // 只把错误码还给调用方（UI 翻 `cv.variant.err.*`）。纯模型在 lib/variantGroup.ts。
+  /** 把当前选区建成一个变体组（style 默认 / breakpoint）。 */
+  groupSelection: (axis?: 'style' | 'breakpoint') => { ok: boolean; error?: BoardVariantError; groupId?: string }
+  /** 把选区里**未分组**的成员加入 groupId（选区里必须恰有一个该组成员）。 */
+  addSelectionToGroup: (groupId: string) => { ok: boolean; error?: BoardVariantError; groupId?: string }
+  /** 解散组：删 groups 条目 + 清成员 variant（节点保留为未分组）。 */
+  dissolveGroup: (groupId: string) => boolean
+  renameGroup: (groupId: string, title: string) => boolean
+  setGroupLayout: (groupId: string, layout: Partial<VariantGroupLayout>) => boolean
+  /** 按 layout.mode 重排成员 frame（不改 viewport、不重截）。 */
+  arrangeGroup: (groupId: string) => boolean
+  /** 把节点移出它所在的组（最后一个成员自动解散）。 */
+  removeFromGroup: (nodeId: string) => boolean
+  /**
+   * 复制节点（右键 / ⌘D）。artifact 走 lib/variantGroup 的 duplicateArtifactNode：
+   * 分组节点的副本必须同步 members，绝不能像旧路径那样把 variant 原样带过去。
+   * 返回新节点 id；失败返回空串。
+   */
+  duplicateNode: (nodeId?: string) => string
   /**
    * 设计改稿发布新版本后，把 ArtifactNode 钉住的版本前移（计划 §5.3）。
    *
@@ -2327,6 +2379,10 @@ export const useBoardStore = create<BoardState>((set, get) => {
       const removed = s.board.nodes.length - nodes.length
       if (!removed) return 0
       const edges = s.board.edges.filter((e) => !drop.has(e.from) && !drop.has(e.to))
+      // P0-F2：删节点必须同步变体组（members 悬空 / 空组）。
+      // `prune` 同时负责"最后一个成员被删 → 自动解散"（计划 §3.2.4：不留空组）。
+      const pruned = pruneVariantGroups({ ...s.board, nodes, edges }, [...drop])
+      const nextBoard = pruned.ok ? pruned.board : { ...s.board, nodes, edges }
       // 删掉正在 live 的节点 = 目标不存在了：必须收会话（I12 无泄漏），不能留一个
       // 指向已删除节点的原生视图浮在画布上。
       const liveGone = !!s.canvasLive.nodeId && drop.has(s.canvasLive.nodeId)
@@ -2334,7 +2390,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
       const designNode = useAppStore.getState().canvasDesign.nodeId
       if (designNode && drop.has(designNode)) useAppStore.getState().exitCanvasDesign('node-gone')
       commitBoard(
-        { ...s.board, nodes, edges },
+        nextBoard,
         liveGone
           ? { selection: [], canvasLive: applyCanvasLive(s.canvasLive, { type: 'exit', epoch: nextCanvasLiveEpoch(), reason: 'node-gone' }) }
           : { selection: [] },
@@ -2375,11 +2431,151 @@ export const useBoardStore = create<BoardState>((set, get) => {
       // 没落地的空骨架不接受编辑：那等于把"加载中的占位"当成用户的板去改，
       // 之后真实文档一到就整块覆盖，用户看到的是"我刚改的东西消失了"。
       if (!s.ready) return { board: s.board, applied: 0, skipped: [] }
+      // —— P0-F2：带 variant 的 add_node 一律拒绝（整批不动）——
+      //
+      // 为什么不自动补 members（看起来更"顺手"）：
+      //   · variant 指向哪个组、style/breakpoint 是什么，都是调用方编的；自动补一条
+      //     members 等于替用户决定分组（Agent 的 add_node 尤其如此）；
+      //   · 不补就是幽灵变体，保存时被 Go 的 validateBoardGroups 判 BOARD_INVALID ——
+      //     整块板存不下，比"这次添加没生效"严重得多。
+      // 所以拒绝是唯一不产生坏数据的行为。调用方要分组请走 groupSelection /
+      // addSelectionToGroup（它们会同时写 documents 的两侧）。
+      const variantAdds: BoardOpSkipped[] = []
+      ops.forEach((op, index) => {
+        if (!op || typeof op !== 'object') return
+        const rec = op as { op?: unknown; node?: unknown }
+        if (rec.op !== 'add_node') return
+        if (!rec.node || typeof rec.node !== 'object' || !('variant' in rec.node)) return
+        if ((rec.node as { variant?: unknown }).variant === undefined) return
+        variantAdds.push({ index, op, reason: 'invalid' })
+      })
+      if (variantAdds.length) return { board: s.board, applied: 0, skipped: variantAdds }
       const res = applyBoardOps(s.board, ops)
       // 一条都没生效：不记历史、不标脏、不排保存（空快照会把撤销栈挤掉）。
       if (!res.applied) return res
-      commitBoard(res.board)
-      return res
+      // 删节点的 op 连带组清理：`applyBoardOps` 只认 nodes/edges，不动 groups —— 留着
+      // 悬空成员会让下一次保存整块被拒。按前后差异算被删的 id（与 removeNodes 同一条闸）。
+      const after = new Set(res.board.nodes.map((n) => n.id))
+      const removed: string[] = []
+      for (const n of s.board.nodes) if (!after.has(n.id)) removed.push(n.id)
+      const pruned = removed.length ? pruneVariantGroups(res.board, removed) : null
+      const next = pruned && pruned.ok ? pruned.board : res.board
+      commitBoard(next)
+      return { ...res, board: next }
+    },
+
+    // —— P0-F2 变体组动作 ——
+    // 每个动作都只做三件事：前置检查 → 调纯模型 → 一次 commitBoard。
+    // 校验用 `groupIds` 限定在受影响的组上：用户手上已有的历史坏数据不该挡住新操作。
+
+    groupSelection: (axis) => {
+      const s = get()
+      if (!s.ready) return { ok: false, error: 'not-ready' }
+      const r = createVariantGroup(s.board, s.selection, { axis: axis ?? 'style' })
+      if (!r.ok) return { ok: false, error: r.error }
+      if (variantGroupIssues(r.board, { groupIds: r.groupId ? [r.groupId] : [] }).length) {
+        return { ok: false, error: 'inconsistent' }
+      }
+      // 不传 selection：commitBoard 自己会 prune 选区（节点没变，所以选区原样保持）。
+      commitBoard(r.board)
+      return { ok: true, groupId: r.groupId }
+    },
+
+    addSelectionToGroup: (groupId) => {
+      const s = get()
+      if (!s.ready) return { ok: false, error: 'not-ready' }
+      const group = findGroup(s.board, groupId)
+      if (!group) return { ok: false, error: 'group-missing' }
+      const inside = s.selection.filter((id) => group.members.includes(id))
+      const outside = s.selection.filter((id) => !group.members.includes(id))
+      // "恰有一个本组成员"是这条动作的语义锚点：一个都没有就没有"加进哪个组"的上下文；
+      // 多于一个是误操作（用户想要的是合并组，P2 才有），两种都拒而不是猜。
+      if (inside.length !== 1 || !outside.length) return { ok: false, error: 'selection-invalid' }
+      const r = addVariantMembers(s.board, groupId, outside)
+      if (!r.ok) return { ok: false, error: r.error }
+      if (variantGroupIssues(r.board, { groupIds: [groupId] }).length) {
+        return { ok: false, error: 'inconsistent' }
+      }
+      if (r.changed) commitBoard(r.board)
+      return { ok: true, groupId }
+    },
+
+    dissolveGroup: (groupId) => {
+      const s = get()
+      if (!s.ready) return false
+      const r = dissolveVariantGroup(s.board, groupId)
+      if (!r.ok) return false
+      // 解散的定义就是"清两侧"：组条目删掉、成员 variant 清掉，不可能造出不一致。
+      commitBoard(r.board)
+      return true
+    },
+
+    renameGroup: (groupId, title) => {
+      const s = get()
+      if (!s.ready) return false
+      const r = renameVariantGroup(s.board, groupId, title)
+      if (!r.ok) return false
+      if (r.changed) commitBoard(r.board)
+      return true
+    },
+
+    setGroupLayout: (groupId, layout) => {
+      const s = get()
+      if (!s.ready) return false
+      const r = setVariantGroupLayout(s.board, groupId, layout)
+      if (!r.ok) return false
+      if (r.changed) commitBoard(r.board)
+      return true
+    },
+
+    arrangeGroup: (groupId) => {
+      const s = get()
+      if (!s.ready) return false
+      const r = arrangeVariantGroup(s.board, groupId)
+      if (!r.ok) return false
+      if (r.changed) commitBoard(r.board)
+      return true
+    },
+
+    removeFromGroup: (nodeId) => {
+      const s = get()
+      if (!s.ready) return false
+      const group = groupOfNode(s.board, nodeId)
+      if (!group) return false
+      const r = removeVariantMember(s.board, group.id, nodeId)
+      if (!r.ok) return false
+      if (variantGroupIssues(r.board, { groupIds: [group.id] }).length) return false
+      commitBoard(r.board)
+      return true
+    },
+
+    duplicateNode: (nodeId) => {
+      const s = get()
+      if (!s.ready) return ''
+      const id = nodeId || (s.selection.length === 1 ? s.selection[0] : '')
+      const node = id ? s.board.nodes.find((n) => n.id === id) : undefined
+      if (!node) return ''
+      if (isArtifactNode(node)) {
+        const r = duplicateArtifactNode(s.board, node.id, { suffix: i18nT('cv.variant.copySuffix') })
+        if (!r.ok || !r.nodeId) return ''
+        if (variantGroupIssues(r.board, r.groupId ? { groupIds: [r.groupId] } : {}).length) return ''
+        commitBoard(r.board, { selection: [r.nodeId] })
+        if (r.joined === false && r.reason === 'breakpoint-conflict') {
+          // 副本照常创建，但必须说明"它没进组"：静默留一个未分组节点，用户会以为
+          // 复制进了组、之后对不齐时找不到原因（断点组不接受重复宽度）。
+          useAppStore.getState().showToast(i18nT('cv.variant.copyOutside'), 'ok')
+        }
+        return r.nodeId
+      }
+      // 元素节点保持旧语义（偏移 24px 的新 id 副本），仍走 commitBoard = 一条历史。
+      const copy: BoardElement = {
+        ...node,
+        id: newElementId('el'),
+        x: node.x + VARIANT_COPY_OFFSET,
+        y: node.y + VARIANT_COPY_OFFSET,
+      }
+      commitBoard({ ...s.board, nodes: [...s.board.nodes, copy] }, { selection: [copy.id] })
+      return copy.id
     },
 
     updateArtifactNodeVersion: (nodeId, version) => {

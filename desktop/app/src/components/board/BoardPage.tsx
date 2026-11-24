@@ -19,6 +19,7 @@ import {
   type BoardNode,
 } from '../../lib/board'
 import type { BoardOp } from '../../lib/boardOps'
+import { groupTitleText } from '../../lib/variantGroup'
 import type { ArtifactVersionItem } from '../../transport/types'
 import BoardCanvas from './BoardCanvas'
 import BoardAsk from './BoardAsk'
@@ -347,6 +348,36 @@ function SelectionBar() {
     ? `${t('bd.sel.artifact')} · ${artifacts.map((n) => (isArtifactNode(n!) ? versionLabel(n.artifact, n.artifact.artifactId) : '')).join(' / ')}`
     : t('bd.sel.element').replace('{n}', String(picked.length))
 
+  // —— 变体组（P0-F2，计划 §3.2）——
+  // 一个节点最多属于一个组（schema 2 硬约束），所以"选区涉及几个组"就是几个 groupId；
+  // 不需要在读的时候再校验成员关系 —— 那是 lib/variantGroup 的 variantGroupIssues。
+  const selGroupIds = new Set<string>()
+  for (const n of artifacts) if (isArtifactNode(n) && n.variant) selGroupIds.add(n.variant.groupId)
+  const selGroups = [...selGroupIds]
+    .map((id) => (board.groups ?? []).find((g) => g.id === id))
+    .filter((g): g is NonNullable<typeof g> => !!g)
+  const ungrouped = artifacts.filter((n) => isArtifactNode(n) && !n.variant)
+  /** 全是未分组 artifact 且 ≥2：可以建组。 */
+  const canCreateGroup = onlyArtifacts && picked.length >= 2 && ungrouped.length === picked.length
+  /** 选区全部落在同一个组里：显示组名 + 成员数 + 整理/解散。 */
+  const sameGroup = onlyArtifacts && selGroups.length === 1 && ungrouped.length === 0 && picked.length > 0
+  const selGroup = sameGroup ? selGroups[0] : undefined
+  /** 恰有一个本组成员 + 至少一个未分组 artifact：可以「加入组」。 */
+  const addTarget = !onlyArtifacts || selGroups.length !== 1 || ungrouped.length === 0
+    ? undefined
+    : picked.length - ungrouped.length === 1
+      ? selGroups[0]
+      : undefined
+  /** 单选一个组员：可以「从组移除」。 */
+  const singleMemberGroup = single && isArtifactNode(single) && single.variant
+    ? (board.groups ?? []).find((g) => g.id === single.variant!.groupId)
+    : undefined
+  const variantErr = (code?: string): string => t(`cv.variant.err.${code || 'unknown'}`)
+  const runVariant = (res: { ok: boolean; error?: string }): void => {
+    if (res.ok) return
+    useAppStore.getState().showToast(variantErr(res.error), 'error')
+  }
+
   const toggleVersions = async (): Promise<void> => {
     const next = !verOpen
     setVerOpen(next)
@@ -640,6 +671,95 @@ function SelectionBar() {
             ) : null}
           </div>
         </>
+      ) : null}
+      {/* 变体组（P0-F2）：建组 / 组信息 / 整理 / 解散 / 加入组 / 从组移除。
+          全部只调 store action（一次点击 = 一条 undo + 一次保存），组件里不写文档。 */}
+      {canCreateGroup ? (
+        <div className="hai-toolbar-group" role="group" aria-label={t('cv.variant.group')}>
+          <button
+            type="button"
+            className="hai-toolbar-btn"
+            data-board-group-create="1"
+            title={t('cv.variant.createHint')}
+            onClick={() => runVariant(useBoardStore.getState().groupSelection('style'))}
+          >
+            {t('cv.variant.create')}
+          </button>
+          <button
+            type="button"
+            className="hai-toolbar-btn"
+            data-board-group-create="breakpoint"
+            title={t('cv.variant.createBreakpointHint')}
+            onClick={() => runVariant(useBoardStore.getState().groupSelection('breakpoint'))}
+          >
+            {t('cv.variant.createBreakpoint')}
+          </button>
+        </div>
+      ) : null}
+      {selGroup ? (
+        <div className="hai-toolbar-group" role="group" aria-label={t('cv.variant.group')}>
+          <span className="hai-toolbar-label" data-board-group-label={selGroup.id}>
+            {groupTitleText(selGroup, t(`cv.variant.title.${selGroup.axis}`))}
+            {' · '}
+            {t('cv.variant.members').replace('{n}', String(selGroup.members.length))}
+          </span>
+          <button
+            type="button"
+            className="hai-toolbar-btn"
+            data-board-group-mode={selGroup.layout.mode === 'column' ? 'row' : 'column'}
+            title={t('cv.variant.arrangeHint')}
+            onClick={() => {
+              const st = useBoardStore.getState()
+              const next = selGroup.layout.mode === 'column' ? 'row' : 'column'
+              st.setGroupLayout(selGroup.id, { ...selGroup.layout, mode: next })
+              st.arrangeGroup(selGroup.id)
+            }}
+          >
+            {selGroup.layout.mode === 'column' ? t('cv.variant.row') : t('cv.variant.column')}
+          </button>
+          <button
+            type="button"
+            className="hai-toolbar-btn"
+            data-board-group-arrange="1"
+            title={t('cv.variant.arrangeHint')}
+            onClick={() => useBoardStore.getState().arrangeGroup(selGroup.id)}
+          >
+            {t('cv.variant.arrange')}
+          </button>
+          <button
+            type="button"
+            className="hai-toolbar-btn"
+            data-board-group-dissolve="1"
+            title={t('cv.variant.dissolveHint')}
+            onClick={() => useBoardStore.getState().dissolveGroup(selGroup.id)}
+          >
+            {t('cv.variant.dissolve')}
+          </button>
+        </div>
+      ) : null}
+      {addTarget ? (
+        <button
+          type="button"
+          className="hai-toolbar-btn"
+          data-board-group-add={addTarget.id}
+          onClick={() => runVariant(useBoardStore.getState().addSelectionToGroup(addTarget.id))}
+        >
+          {t('cv.variant.add')}
+        </button>
+      ) : null}
+      {singleMemberGroup ? (
+        <button
+          type="button"
+          className="hai-toolbar-btn"
+          data-board-group-remove="1"
+          title={t('cv.variant.removeHint')}
+          onClick={() => {
+            // singleMemberGroup 的存在就说明 single 是带 variant 的 artifact（见上面的计算）。
+            if (single) useBoardStore.getState().removeFromGroup(single.id)
+          }}
+        >
+          {t('cv.variant.remove')}
+        </button>
       ) : null}
       {picked.length >= 2 ? (
         <div className="hai-toolbar-group" role="group" aria-label={GROUP_LABEL.align[lang]}>

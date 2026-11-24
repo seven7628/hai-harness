@@ -33,6 +33,7 @@ import {
   type NodeHealthIssue,
 } from '../../lib/board'
 import { useSnapshotScheme } from '../../lib/boardSnapshotScheme'
+import { variantChipText } from '../../lib/variantGroup'
 import { boardNodeState, nodeStateAlert, nodeStateAttributes, nodeStateBusy, nodeStateChipKey } from '../../lib/nodeState'
 import DeviceMenu from './DeviceMenu'
 
@@ -438,6 +439,19 @@ function ArtifactNodeView({ node, selected, onPointerDown, onOpen, onLive }: Pro
         >
           {label}
         </button>
+        {/* 变体坐标（P0-F2，计划 §3.2.4）：`style` 或 `@390`。
+            只在节点属于变体组时出现；尺寸与其它卡头胶囊一致（世界像素，不反缩放 ——
+            卡头高度固定 26px，反缩放会让胶囊比卡头还高）。 */}
+        {node.variant ? (
+          <span
+            className="board-node-variant"
+            data-board-node-variant={variantChipText(node.variant)}
+            data-board-node-group={node.variant.groupId}
+            title={t('cv.variant.chipHint')}
+          >
+            {variantChipText(node.variant)}
+          </span>
+        ) : null}
         {issues.length ? (
           <button
             type="button"

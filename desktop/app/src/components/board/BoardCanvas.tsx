@@ -49,13 +49,14 @@ import { isSelectionTap } from '../../lib/renderSession'
 import { canvasLiveBlocksEscape } from '../../lib/canvasLive'
 import {
   arrowEndpoints,
-  newElementId,
   rectEdgePoint,
   screenToWorld,
   zoomViewportAt,
 } from '../../lib/whiteboard'
 import WhiteboardElementView, { type EditField } from '../whiteboard/WhiteboardElementView'
 import ArtifactNodeView from './ArtifactNodeView'
+import { groupBounds } from '../../lib/variantGroup'
+import GroupHead from './GroupHead'
 import BoardCanvasLive from './BoardCanvasLive'
 import BoardEdges, { EdgeLabelEditor } from './BoardEdges'
 import { useMenuKeys } from './useMenuKeys'
@@ -161,7 +162,6 @@ const LONG_PRESS_MS = 500
 /** 长按期间允许的抖动：超过就当成拖动/框选，不再弹菜单。 */
 const LONG_PRESS_SLOP = 8
 /** 复制节点的偏移（世界坐标）：完全重叠的副本用户看不见也点不中。 */
-const COPY_OFFSET = 24
 
 /**
  * 指针捕获的防御（P2-13 T7）。
@@ -849,13 +849,14 @@ export default function BoardCanvas() {
       st.removeNodes([node.id])
       return
     }
-    // 复制：同一份内容偏移 24px（世界坐标），新 id —— 完全重叠的副本看不见也点不中。
-    // 走 applyOps（唯一写入口）：一条 op = 一条历史 + 一次落盘。
-    const copy: BoardNode = isArtifactNode(node)
-      ? { ...node, id: newElementId('n'), frame: { ...node.frame, x: node.frame.x + COPY_OFFSET, y: node.frame.y + COPY_OFFSET } }
-      : { ...node, id: newElementId('el'), x: node.x + COPY_OFFSET, y: node.y + COPY_OFFSET }
-    const res = st.applyOps([{ op: 'add_node', node: copy }])
-    if (res.applied) st.select(copy.id)
+    // 复制：P0-F2 起**统一**走 store.duplicateNode。
+    //
+    // 旧实现直接 `applyOps(add_node)` 拿源节点浅拷贝一份：artifact 的 `variant` 会被
+    // 原样带过去，而 members 里没有它 —— 那就是幽灵变体，保存时整块板被 Go 判
+    // BOARD_INVALID。duplicateNode 走 lib/variantGroup.duplicateArtifactNode：组内副本
+    // 同步 members（style 组）或在冲突时明确留在组外（breakpoint 组）。
+    // 元素节点也走它（内部仍是偏移 24px 的副本），一条历史 + 一次落盘。
+    st.duplicateNode(node.id)
   }
 
   // 菜单的键盘模式（K5）：↑↓ 循环 / Home / End / Esc 关闭并把焦点还给画布。
@@ -1704,6 +1705,24 @@ export default function BoardCanvas() {
           onDelete={deleteEdge}
         />
 
+        {/* 变体组框（P0-F2，计划 §3.2）：世界坐标、虚线 accent、pointer-events:none。
+            **只画框，不吃指针** —— 节点点击 / 拖拽 / 框选必须原样穿透（组头单独可点）。
+            放在节点之前渲染 = 框永远在卡片下面，不会挡住卡头或手柄。 */}
+        {(board.groups ?? []).map((g) => {
+          const b = groupBounds(board, g.id)
+          if (!b) return null
+          return (
+            <div
+              key={`go_${g.id}`}
+              className="board-group-outline"
+              data-board-group-outline={g.id}
+              data-board-group-axis={g.axis}
+              style={{ left: b.x, top: b.y, width: b.w, height: b.h }}
+              aria-hidden="true"
+            />
+          )
+        })}
+
         {/* 按 board.nodes 顺序渲染：数组顺序就是层级（置顶/置底重排它）。
             元素与产物卡片混排在同一层，不再分两段渲染，否则层级按钮点下去没反应。 */}
         {board.nodes.map((node) => (isArtifactNode(node) ? (
@@ -1731,6 +1750,14 @@ export default function BoardCanvas() {
             typeLabel={t(`bd.el.${(node as BoardElement).type}`)}
           />
         )))}
+
+        {/* 组头（P0-F2）：贴在组框上方，**唯一可点的组元素**。点组名 = 选中整组，
+            双击 = 改名；整理/解散也在这里（计划 §3.2.4）。 */}
+        {(board.groups ?? []).map((g) => {
+          const b = groupBounds(board, g.id)
+          if (!b) return null
+          return <GroupHead key={`gh_${g.id}`} group={g} left={b.x} top={b.y} />
+        })}
 
         {/* 缩放手柄层：盖在节点之上，只有 8 个手柄吃指针（框体本身 pointer-events:none）。 */}
         {selBox && (
