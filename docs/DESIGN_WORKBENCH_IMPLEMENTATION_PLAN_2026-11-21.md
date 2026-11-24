@@ -1803,6 +1803,10 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-24 01:50：`test:board-create` 修掉陈旧断言（空白画布自 P0-A 起显式发 schema 2 空板，不再 `board=undefined`），53 项全绿；该测试债务不再阻塞 `test:creator-mode`。
 - 2026-11-24 01:52：P1 sweep 与 Board 原生 E2E 的间歇失败均出现在并行子智能体重载构建/测试时；单跑稳定全绿。归因为宿主负载下的 Electron 首帧/焦点时序，不是 F1 状态轴回归（F1 前后 Board E2E 各有一次单跑全绿）。
 - 2026-11-24 01:55：P0-F2 变体组派单（`p0-variant` / task-wxum3rxt）：纯模型 + store + 选区/组头 UI + 持久化，矩阵/对比/生成留 P2。
+- 2026-11-24 02:05：P0-F1 收口：`test-node-state` 的组件断言从非法的 `aria-selected` 改为 `aria-current`（group 不允许 aria-selected，axe 会报 aria-allowed-attr）；319 项重新全绿（`8fa4b01`）。
+- 2026-11-24 02:55：P0-F2 完成并合并 main（merge `0e2cb03`）：纯模型 193、store 62、board 346、ops 25/113、node-state 319、board-create 53、a11y 33、css、两套 tsc、vite/build:electron 全绿；用户 `i18n.ts`/`useAppStore.ts` 未提交改动再次 stash→merge→pop 恢复。
+- 2026-11-24 03:10：P0-F2 原生 e2e 并入 `canvas_fullpage_e2e.cjs`：建组 → 组框/组头/坐标胶囊 → 整理 gap=24 → 双击改名 → board.json `groups`+`variant` 落盘 → 关板重开仍在 → 解散 / Cmd+Z 撤销；fullpage 由 72 → **86/86**。
+- 2026-11-24 03:15：P1 全量 sweep 在无并行负载下 **10/10、110.4s 全绿**（fullpage 86）；此前 8/10 的 live-switch/canvas-design 失败确认是并行子智能体重载下的 Electron 启动/焦点时序，产品与单跑无回归。
 
 ### 12.2.9 P1 单 hot live 执行看板（2026-11-23 起）
 
@@ -1818,7 +1822,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | 已合并 main | task-huh24qmg | **已合并** | `b0d2375` / `38ebf21` |
 | P1-E | 原生 E2E 全量 sweep + 修 stale schema 断言 + 一键脚本 | 已合并 main | task-ke6r4gpk | **已合并** | `2639e4f` / `de321f5` |
 | P0-F1 | 17 基态 + 3 装饰态状态轴：pure resolver、data-state、CSS、a11y、测试 | 已合并 main | task-j7tnkevn | **已合并**（`27be743` / merge `0d39b90`） | `nodeState.ts` 319 项 |
-| P0-F2 | 变体组最小闭环：建组/加入/重排 row·column/命名/复制/淘汰 + 持久化 | `.go-code/worktrees/p0-variant` / `p0-variant` | task-wxum3rxt | 进行中 | — |
+| P0-F2 | 变体组最小闭环：建组/加入/重排 row·column/命名/复制/淘汰 + 持久化 | 已合并 main | task-wxum3rxt | **已合并**（`4fbe34e` / `b826e2f` / `7992588` / merge `0e2cb03`） | `variantGroup.ts` 193 项 + 原生 86/86 |
 
 **P1-E 验收（2026-11-23 20:40，已合入 integration）**
 
@@ -1890,6 +1894,23 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 5. 任何降级必须有 badge/文案（I11），不允许静默空白。
 
 **合并顺序**：A + B 一起进 integration → C 前端接线 → D Design Mode → E E2E；C 之前不改 `ArtifactNodeView`/`useBoardStore` 的 live 状态。
+
+### 12.2.10 P0-F1/F2 验收（状态轴 + 变体组，2026-11-24）
+
+**P0-F1 状态轴（已合并 `0d39b90`）**
+
+- `lib/nodeState.ts` 377 行纯解析器：3 条基态轴（render/activity/health）+ 1 条装饰轴（social），9 层优先级链；17 基态计数（render 6 + activity 4 + health 7）、3 装饰、`multi` 是 `selected` 修饰位。
+- `ArtifactNodeView` 展开 `data-state`/`data-render-mode`/`data-activity`/`data-health`/`data-decoration`/`data-multi`，保留全部旧 `data-board-*`；状态胶囊与 `aria-busy`/`aria-current` 接好，`role=group` 不用非法的 `aria-selected`。
+- 319 项纯测；CSS 17 态 + reduced-motion 静态断言；无原生逐态截图（§5.2 的「17 态截图」仍是缺口，列为 P0-F1b）。
+- 不可达态：`empty`/`generating`/`stream`/`complete`/`offline` 当前 store 无事实源（P2 意图/网络层再接）；`newer` 目前只接 LiveView `NEW_VERSION`。
+
+**P0-F2 变体组（已合并 `0e2cb03`）**
+
+- 纯模型 `lib/variantGroup.ts` 850 行：建组（style/breakpoint 坐标、base、稳定 `vg_` id）、解散、加/移除成员、改名、改 layout、按 row/column 重排 frame、复制节点、删节点 prune、双向一致性校验、组包围盒。193 项纯测。
+- store 8 个 action（`groupSelection` / `addSelectionToGroup` / `dissolveGroup` / `renameGroup` / `setGroupLayout` / `arrangeGroup` / `removeFromGroup` / `duplicateNode`），每个一次 `commitBoard` = 一条 undo + 一次保存；`removeNodes`/`applyOps` 删节点同步 members，最后成员自动解散；`add_node(variant)` 整批拒绝（防幽灵分组）。store 回归 5 项，共 62。
+- UI：组框（世界坐标、dashed accent、`pointer-events:none`、卡片下）+ 组头（组名/成员数/整理/解散，按 `--wb-k` 反缩放，单击选整组、双击改名，`data-board-occluder` 参与 I8）+ 选区工具条（风格/断点建组、横排/纵排、加入/移除）+ 卡头坐标胶囊。
+- 原生 e2e：`canvas_fullpage_e2e.cjs` 新增 [7/7]，72 → **86/86**；验证建组、组框/组头/胶囊、整理 gap=24、改名、board.json `groups`+`variant` 落盘、关板重开仍在、解散与 Cmd+Z 撤销。
+- 已知边界：style 去重比 Go 严（UI 可区分）；建组不自动整理；`style` 组统一 base viewport 未做；矩阵 UI、对比模式、生成意图、评论留 P2；组头与 live 真实相交只登记 occluder，未做专项原生视觉。
 
 ### 12.3 后续（不在本次交付）
 
