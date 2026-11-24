@@ -500,6 +500,31 @@ try {
       s.ids.join(',') === 'r1' && s.activeId === 'r1', JSON.stringify({ ids: s.ids, active: s.activeId }))
     b = await bar()
     check('B4 点完菜单关闭', b.ctx.length === 0, b.ctx.map((x) => x.text).join('|'))
+
+    // —— 高亮产物必须真的存在（2026-11「点预览右侧看不到内容」的正面判据）——
+    // 只看 textContent 不够：文本可能是渲染器降级出来的纯文本。这里要的是 shiki 的高亮结构；
+    // 空白面板（.fp-code 里 innerHTML 为空）在两条断言里都会红。
+    const hl = await page.evaluate(() => {
+      const el = document.querySelector('.file-source .fp-code')
+      return { children: el ? el.children.length : -1, shiki: !!el?.querySelector('.shiki'), lines: el?.querySelectorAll('.line').length ?? 0 }
+    })
+    check('B4 代码面有实际内容（.fp-code 里挂着 shiki 结构 + 逐行 span，不是一块空盒子）',
+      hl.children > 0 && hl.shiki && hl.lines > 3, JSON.stringify(hl))
+
+    // —— 头部 ↻：与右键「刷新」同一个动作，从面板头部也能点到 ——
+    await page.evaluate(() => window.__haiMockExternalChange('/mock/proj-auth/auth.go', { content: 'package auth\n\n// ← 第二次外部改动：点头部 ↻ 后应看到\n' }))
+    await settle()
+    let beforeBtn = await code()
+    check('B4 第二次外部改动后仍是旧内容（头部 ↻ 之前的对照）', !beforeBtn.includes('第二次外部改动'), beforeBtn.slice(0, 80))
+    const btn = page.locator('.file-detail-tabs .file-refresh').first()
+    const hasBtn = (await btn.count()) > 0
+    check('B4 文件面板头部有 ↻ 按钮', hasBtn)
+    if (hasBtn) {
+      await btn.click()
+      let afterBtn = ''
+      for (let i = 0; i < 40 && !afterBtn.includes('第二次外部改动'); i++) { await page.waitForTimeout(100); afterBtn = await code() }
+      check('B4 点头部 ↻ → 面板换成磁盘上的最新内容', afterBtn.includes('第二次外部改动'), afterBtn.slice(0, 120))
+    }
   })
 
   await section('B5 编辑标签的「刷新」：有未保存修改时不重载（不丢缓冲区）', async () => {
