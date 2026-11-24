@@ -1786,6 +1786,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-23 07:35：P0-E 112/112 通过并合并（`4a427b7`）；P0 核心链路闭环，下一步 P1 hot live。
 - 2026-11-23 18:02：P1-A（原生单视图层）与 P1-B（纯 renderSession）分别派单到 `p1-native` / `p1-state`，独立 worktree。
 - 2026-11-23 18:16：P1-B 307 项通过并合并（`04c1f0f`）；P1-A 仍在跑。
+- 2026-11-23 18:30：P1-A 29 单测 + 48 原生 E2E 通过并合并（`bcaebcf`）；A+B 已同树，P1-C 可接线。
 
 ### 12.2.9 P1 单 hot live 执行看板（2026-11-23 起）
 
@@ -1795,9 +1796,9 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 
 | ID | 范围 | worktree / branch | 子智能体 | 状态 | 交付 |
 |---|---|---|---|---|---|
-| P1-A | Electron 单原生视图：open/rect/hide/close、预览 URL 白名单、DIP 几何/clamp、状态事件、几何单测 | `.go-code/worktrees/p1-native` / `p1-native` | task-yr2232n7 | 进行中 | 待回传 |
+| P1-A | Electron 单原生视图：open/rect/hide/close、预览 URL 白名单、DIP 几何/clamp、状态事件、几何单测 | 已合并 | task-yr2232n7 | **已合并** | `bcaebcf` / `4e76175` |
 | P1-B | 纯 renderSession：displayScale、0.85/1.15 阈值、dpr 档、遮挡、epoch、状态转移、纯测试 | 已合并 | task-g78kafps | **已合并** | `04c1f0f` / `8f2e8e3` |
-| P1-C | 前端接线：点击/双击热切换、快照回退、badge、遮挡仲裁、焦点/Esc | 待 A/B 合并后建 | 待派 | 未开始 | — |
+| P1-C | 前端接线：点击/双击热切换、快照回退、badge、遮挡仲裁、焦点/Esc | `.go-code/worktrees/p1-hotswitch` / `p1-hotswitch` | task 待派 | 下一步 | — |
 | P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | 待 C | 待派 | 未开始 | — |
 | P1-E | 原生 E2E：锚定几何、热切换、遮挡、降级、Design 发布 | 待 C/D | 待派 | 未开始 | — |
 
@@ -1808,6 +1809,14 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 9 态转移与 epoch 规则已测试；`MOUNT_FAILED → degraded`（I11 可见失败），`liveAlive` 区分 hide 与 release。
 - `test:render-session` 307、`test:board` 346 通过；tsc 两套、vite 通过。
 - P1-C 注意：本层 `ready` ≠ liveView `ready`；徽标以本层 `mode/reason` 为准，别与 liveView badge 混用。
+
+**P1-A 验收（2026-11-23 18:30，已合并）**
+
+- 新增 `electron/live-layer.ts`（1375 行）+ 29 项 Node 单测 + 48 项原生 E2E；`preview-session.ts` 统一预览 partition。
+- 双层 URL 闸：预览 URL 形状（http/127.0.0.1/签名/有效期）+ 本进程签发登记（TTL 15min/64 条）；未签发、file://、跨 workspace/版本均拒。
+- 单视图：`render:open/rect/hide/close/status`；CSS rect→DIP→窗口交集，空交集 hide；setBounds 在 setVisible 前；seq 丢乱序；8s 挂载超时 → crashed；blur/minimize 只隐藏不自动恢复。
+- 原生验收：唯一视图、真实 cookie、bounds 精确、越界裁剪、close 复用同一 webContents、第二窗口 IPC → FORBIDDEN。
+- 已知边界：无 metrics/scale 原语（P1 只在 `[0.85,1.15]` 档 live）；无正路 renderer→IPC 测试（P1-C UI 接线后补）；分区与计划 §4.8 不同（复用预览 cookie）。
 
 **约束**
 
