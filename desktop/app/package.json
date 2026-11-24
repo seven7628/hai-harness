@@ -38,6 +38,7 @@
     "e2e:canvas-live-layer:native": "electron e2e/native/canvas_live_layer_e2e.cjs",
     "e2e:canvas-live-switch:native": "electron e2e/native/canvas_live_switch_e2e.cjs",
     "e2e:canvas-design:native": "electron e2e/native/canvas_design_e2e.cjs",
+    "e2e:canvas-p1:native": "node scripts/run-canvas-p1-e2e.mjs",
     "e2e:left-nav": "node e2e/verify_left_bottom_nav.mjs",
     "test:e2e-safety": "node --test e2e/safe_cleanup.test.mjs",
     "test:builtin-surfaces": "esbuild src/surfaces/builtin/index-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/builtin-surfaces.test.cjs --loader:.svg=text --loader:.png=dataurl --loader:.md=text --loader:.css=text --loader:.ttf=dataurl --loader:.woff=dataurl --loader:.woff2=dataurl --loader:.jpg=dataurl --loader:.jpeg=dataurl --loader:.gif=dataurl && node --test /tmp/builtin-surfaces.test.cjs",
