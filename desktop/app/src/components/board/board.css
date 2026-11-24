@@ -2105,3 +2105,120 @@
   background: var(--accent-border);
   color: var(--paper);
 }
+/* —— 变体组（P0-F2，计划 §2.6 / §3.2）——
+ *
+ * 两层，职责分开：
+ *   · `.board-group-outline` —— **纯视觉**。世界坐标、虚线 accent、pointer-events:none，
+ *     不给任何交互：节点点击/拖拽/框选必须原样穿透它（否则整块组框变成一个巨大的
+ *     拖拽热区，用户点组里的空白就拖不动画布了）。
+ *   · `.board-group-head` —— 唯一可点的组元素（组名/成员数/整理/解散）。尺寸一律
+ *     `calc(Npx / var(--wb-k))` 反缩放：画布缩到 33% 时组名与按钮仍是 11px 屏幕像素，
+ *     而不是 4px 世界像素（与缩放手柄同一条纪律）。
+ *
+ * 颜色只取 accent / ink / paper 令牌，不引入裸色值。
+ */
+
+.board-group-outline {
+  position: absolute;
+  z-index: 0;
+  border: calc(1.5px / var(--wb-k)) dashed color-mix(in srgb, var(--accent) 52%, transparent);
+  border-radius: calc(10px / var(--wb-k));
+  background: color-mix(in srgb, var(--accent) 3%, transparent);
+  pointer-events: none;
+}
+
+.board-group-head {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: calc(6px / var(--wb-k));
+  /* 贴在组框上方：translateY(-100%) 是自己高度（已经按 k 反缩放），再留 8px 屏幕间距。 */
+  transform: translateY(calc(-100% - calc(8px / var(--wb-k))));
+  padding: calc(2px / var(--wb-k)) calc(8px / var(--wb-k));
+  height: calc(22px / var(--wb-k));
+  box-sizing: border-box;
+  border: calc(1px / var(--wb-k)) solid color-mix(in srgb, var(--accent) 42%, transparent);
+  border-radius: calc(999px / var(--wb-k));
+  background: color-mix(in srgb, var(--paper-2) 96%, transparent);
+  box-shadow: 0 calc(2px / var(--wb-k)) calc(8px / var(--wb-k)) color-mix(in srgb, #000 18%, transparent);
+  color: var(--ink-2);
+  font-size: calc(11px / var(--wb-k));
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.board-group-title {
+  max-width: calc(220px / var(--wb-k));
+  overflow: hidden;
+  padding: 0;
+  border: 0;
+  border-radius: calc(4px / var(--wb-k));
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 560;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: text;
+}
+.board-group-title:hover { color: var(--accent); }
+.board-group-title:focus-visible {
+  outline: calc(1.5px / var(--wb-k)) solid var(--accent-border);
+  outline-offset: calc(1px / var(--wb-k));
+}
+
+.board-group-count {
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.board-group-btn {
+  padding: calc(1px / var(--wb-k)) calc(6px / var(--wb-k));
+  border: calc(1px / var(--wb-k)) solid color-mix(in srgb, var(--ink-line-2) 88%, transparent);
+  border-radius: calc(999px / var(--wb-k));
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  cursor: pointer;
+}
+.board-group-btn:hover {
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  color: var(--accent);
+}
+.board-group-btn:focus-visible {
+  outline: calc(1.5px / var(--wb-k)) solid var(--accent-border);
+  outline-offset: calc(1px / var(--wb-k));
+}
+
+/* 组名就地输入：与组头同高同字号（反缩放），否则双击后输入框会突然变大/变小。 */
+.board-group-name-input {
+  width: calc(160px / var(--wb-k));
+  min-width: 0;
+  padding: 0 calc(4px / var(--wb-k));
+  border: calc(1px / var(--wb-k)) solid var(--accent-border);
+  border-radius: calc(4px / var(--wb-k));
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  outline: none;
+}
+
+/* 节点卡头上的变体坐标胶囊（`暖色` / `@390`）：与版本/设备胶囊同一档尺寸，
+   放在 label 之后、角标之前 —— 先读"这是谁"，再读"它在组里的坐标"。 */
+.board-node-variant {
+  flex: 0 0 auto;
+  max-width: 40%;
+  overflow: hidden;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: color-mix(in srgb, var(--accent) 82%, var(--ink));
+  font-size: 9.5px;
+  font-weight: 560;
+  line-height: 1.6;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

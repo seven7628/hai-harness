@@ -55,6 +55,8 @@ import {
 } from '../../lib/whiteboard'
 import WhiteboardElementView, { type EditField } from '../whiteboard/WhiteboardElementView'
 import ArtifactNodeView from './ArtifactNodeView'
+import { groupBounds } from '../../lib/variantGroup'
+import GroupHead from './GroupHead'
 import BoardCanvasLive from './BoardCanvasLive'
 import BoardEdges, { EdgeLabelEditor } from './BoardEdges'
 import { useMenuKeys } from './useMenuKeys'
@@ -1703,6 +1705,24 @@ export default function BoardCanvas() {
           onDelete={deleteEdge}
         />
 
+        {/* 变体组框（P0-F2，计划 §3.2）：世界坐标、虚线 accent、pointer-events:none。
+            **只画框，不吃指针** —— 节点点击 / 拖拽 / 框选必须原样穿透（组头单独可点）。
+            放在节点之前渲染 = 框永远在卡片下面，不会挡住卡头或手柄。 */}
+        {(board.groups ?? []).map((g) => {
+          const b = groupBounds(board, g.id)
+          if (!b) return null
+          return (
+            <div
+              key={`go_${g.id}`}
+              className="board-group-outline"
+              data-board-group-outline={g.id}
+              data-board-group-axis={g.axis}
+              style={{ left: b.x, top: b.y, width: b.w, height: b.h }}
+              aria-hidden="true"
+            />
+          )
+        })}
+
         {/* 按 board.nodes 顺序渲染：数组顺序就是层级（置顶/置底重排它）。
             元素与产物卡片混排在同一层，不再分两段渲染，否则层级按钮点下去没反应。 */}
         {board.nodes.map((node) => (isArtifactNode(node) ? (
@@ -1730,6 +1750,14 @@ export default function BoardCanvas() {
             typeLabel={t(`bd.el.${(node as BoardElement).type}`)}
           />
         )))}
+
+        {/* 组头（P0-F2）：贴在组框上方，**唯一可点的组元素**。点组名 = 选中整组，
+            双击 = 改名；整理/解散也在这里（计划 §3.2.4）。 */}
+        {(board.groups ?? []).map((g) => {
+          const b = groupBounds(board, g.id)
+          if (!b) return null
+          return <GroupHead key={`gh_${g.id}`} group={g} left={b.x} top={b.y} />
+        })}
 
         {/* 缩放手柄层：盖在节点之上，只有 8 个手柄吃指针（框体本身 pointer-events:none）。 */}
         {selBox && (
