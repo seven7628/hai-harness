@@ -39,7 +39,6 @@ import {
   type VariantGroup,
 } from './board'
 import {
-  VARIANT_DEFAULT_GAP,
   VARIANT_GAP_MAX,
   VARIANT_STYLE_MAX,
   VARIANT_STYLE_TEMPLATE,

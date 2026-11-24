@@ -2966,9 +2966,22 @@ export const useBoardStore = create<BoardState>((set, get) => {
         h: size.h,
       }
       const nodes = s.board.nodes.map((n) => (n.id === nodeId && isArtifactNode(n) ? { ...n, frame } : n))
+      let next: BoardDoc = { ...s.board, nodes }
+      // P2-B：矩阵组的行高 = 该行成员 h 的最大值。一张整页快照落地就把这一行撑高，
+      // 而"保持中心"会把这张卡片上下各推一半 —— 别的行不动，两张卡片就错开了。首帧修正
+      // 不是用户编辑，但"展开后行飞了"必须在这里兜住：矩阵成员一改高度就顺手重排一次
+      // （`arrangeMatrixGroup` 只改 x/y，与这里一样不进撤销栈）。
+      const gid = node.variant?.groupId
+      if (gid) {
+        const group = findGroup(next, gid)
+        if (group?.axis === 'matrix') {
+          const arranged = arrangeMatrixGroup(next, gid)
+          if (arranged.ok && arranged.changed) next = arranged.board
+        }
+      }
       // 不进撤销栈：这是"图到了，换个比例"的展示修正，不是用户的一次编辑。
       // 但必须标脏 + 走正常保存，否则关板后 frame 又回到首帧猜测。
-      set({ board: { ...s.board, nodes }, dirty: s.ready ? true : s.dirty })
+      set({ board: next, dirty: s.ready ? true : s.dirty })
       if (s.open && s.ready) scheduleSave(true)
       return true
     },

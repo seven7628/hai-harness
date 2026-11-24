@@ -1862,6 +1862,34 @@ test('P2-B 矩阵：removeNodes 删光成员 → 组解散、无幽灵 variant�
   assert.equal(st().board.groups.find((g) => g.id === groupId).members.length, 8, 'undo 后 members 回到 8')
 })
 
+test('P2-B 矩阵：首帧快照改高度后行仍对齐（applyInitialSnapshotAspect 顺手重排，不进历史）', async () => {
+  reset()
+  await openA()
+  const { groupId } = matrixFixture()
+  st().expandGroupToMatrix(groupId)
+  const rowOf = (y) => st().board.nodes.filter((n) => n.kind === 'artifact' && n.variant && n.frame.y === y)
+  const firstCell = st().board.groups.find((g) => g.id === groupId).members[0]
+  const before = st().past.length
+  const frameBefore = st().board.nodes.find((n) => n.id === firstCell).frame
+  // 整页快照回来（整页比首帧猜测高得多）：只调这一格的高度，行高随之变大。
+  assert.equal(st().applyInitialSnapshotAspect(firstCell, 4200), true, '首帧修正生效')
+  assert.equal(st().past.length, before, '首帧修正不进撤销栈（矩阵重排也一样）')
+  const after = st().board.nodes.find((n) => n.id === firstCell).frame
+  assert.ok(after.h > frameBefore.h, '这一格被整页比例拉高')
+  const members = st().board.groups.find((g) => g.id === groupId).members.map((id) => st().board.nodes.find((n) => n.id === id))
+  const ys = [...new Set(members.map((n) => n.frame.y))].sort((a, b) => a - b)
+  assert.equal(ys.length, 2, '仍然只有 2 行')
+  const row0 = members.filter((n) => n.frame.y === ys[0])
+  const row1 = members.filter((n) => n.frame.y === ys[1])
+  assert.equal(row0.length, 4, '第 1 行仍 4 格')
+  assert.equal(row1.length, 4, '第 2 行仍 4 格')
+  assert.ok(row0.every((n) => n.frame.y === row0[0].frame.y), '同一行 y 完全相同（没被高度变化带歪）')
+  assert.ok(row1.every((n) => n.frame.y === row1[0].frame.y), '第 2 行 y 也一致')
+  assert.ok(ys[1] > row0[0].frame.y + Math.max(...row0.map((n) => n.frame.h)), '第 2 行在第 1 行最高成员之下（行间距 ≥ 24）')
+  assert.equal(ys[1] - (row0[0].frame.y + Math.max(...row0.map((n) => n.frame.h))), 24, '行间距仍是 24')
+  assert.ok(rowOf(ys[0]).length === row0.length, '按 y 聚合的行数一致（辅助函数自检）')
+})
+
 /** 读 liveByBoard（测试辅助：键 = boardId）。 */
 function liveByBoardOf(boardId) {
   return st().liveByBoard[boardId]
