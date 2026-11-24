@@ -319,6 +319,21 @@ function snapshotStore(ws, boardId, boardEntry) {
   }
 }
 
+/**
+ * 版本库里那份 board.json 的 schema。
+ *
+ * seed 故意写成 **schema 1**（旧板，见 seed_board/main.go）：断言导出结果是 2 时，
+ * 只有源那份仍是 1 才说明走的是「旧板 → 读入归一化 → 写出 2」这条升级路径，
+ * 而不是"常量刚好等于 2"。
+ */
+function sourceSchema(ws, boardEntry) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(ws, boardEntry), 'utf8')).schema
+  } catch {
+    return null
+  }
+}
+
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 
 async function main(win) {
@@ -423,7 +438,11 @@ async function main(win) {
   }
   if (doc) {
     check('JSON 可解析', true)
-    check('JSON schema=1', doc.schema === 1, String(doc.schema))
+    // 修复陈旧断言：BOARD_SCHEMA 自 P0 起就是 2（lib/board.ts:582），导出走 boardToWire 写 2。
+    // 旧断言 schema === 1 是 P0 之前留下的，与产品行为矛盾（见 DESIGN_WORKBENCH §12.2.9 已知边界 6）。
+    const srcSchema = sourceSchema(ws, seeded.board.entry)
+    check('JSON schema=2（BOARD_SCHEMA，旧断言 schema=1 已过期）', doc.schema === 2, String(doc.schema))
+    check('源 board.json 仍是 schema 1（导出只读，不原地升级旧板）', srcSchema === 1, String(srcSchema))
     check('JSON 标题正确', doc.title === 'Board 演示', String(doc.title))
     check('JSON 节点数正确（2）', Array.isArray(doc.nodes) && doc.nodes.length === 2, JSON.stringify(doc.nodes?.length))
     check('JSON 连线数正确（1）', Array.isArray(doc.edges) && doc.edges.length === 1, JSON.stringify(doc.edges?.length))
@@ -433,7 +452,10 @@ async function main(win) {
     check('JSON 节点没有渲染侧的 type 字段', (doc.nodes || []).every((n) => !('type' in n)), JSON.stringify((doc.nodes || []).map((n) => Object.keys(n))))
     const art = (doc.nodes || []).find((n) => n.kind === 'artifact')
     check('JSON 里 ArtifactNode 钉住 seed 的版本', art?.artifact?.version === seeded.page.version, JSON.stringify(art?.artifact))
-    check('JSON 带 viewport（与画布同一视角）', !!doc.viewport && typeof doc.viewport.k === 'number', JSON.stringify(doc.viewport))
+    check('JSON 里 ArtifactNode 保留 display（渲染提示不丢）', art?.artifact?.display === 'snapshot', JSON.stringify(art?.artifact))
+    check('JSON 带 viewport（与画布同一视角，x/y/k 都是有限数）',
+      !!doc.viewport && ['x', 'y', 'k'].every((k) => typeof doc.viewport[k] === 'number' && Number.isFinite(doc.viewport[k])),
+      JSON.stringify(doc.viewport))
   }
 
   console.log('\n[4/6] 导出 PNG（先选中一个节点，验证导出后选区恢复）')
