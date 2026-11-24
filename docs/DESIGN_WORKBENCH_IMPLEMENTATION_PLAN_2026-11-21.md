@@ -1800,7 +1800,9 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-24 01:00：P1 合并 main（`39fdae8`），用户 refresh/right-panel 改动已恢复；开始 P0-F1 状态轴（`p0-state` / task-j7tnkevn）。
 - 2026-11-24 01:35：P0-F1 验收并合并 main（`27be743` + aria 修复 `1a0995d`，merge `0d39b90`）。`test:node-state` 319、board 346、board-store 57、canvas-live 182、canvas-design 74、board-a11y 33、css、两套 tsc、build:electron、vite 全绿。已知缺口：`empty/generating/stream/complete/offline` 当前 store 无可达事实（留 P2 意图/网络层）；`newer` 只接 LiveView `NEW_VERSION`；17 态逐态视觉截图（§5.2）未做原生 E2E，留 P0-F1b。
 - 2026-11-24 01:40：P1 sweep 复跑：首跑 8/10（live-switch、canvas-design 各 1 次 flake），两条单跑均全绿（26/26、28/28）；归因聚焦/启动时序，非产品回归。
-- 2026-11-24 00:52：main 合并 P1（`39fdae8`）；用户 refresh/right-panel 改动已先备份、stash、合并后自动 pop 恢复（diff 内容一致，仅行号偏移）；主树 P1 完整。
+- 2026-11-24 01:50：`test:board-create` 修掉陈旧断言（空白画布自 P0-A 起显式发 schema 2 空板，不再 `board=undefined`），53 项全绿；该测试债务不再阻塞 `test:creator-mode`。
+- 2026-11-24 01:52：P1 sweep 与 Board 原生 E2E 的间歇失败均出现在并行子智能体重载构建/测试时；单跑稳定全绿。归因为宿主负载下的 Electron 首帧/焦点时序，不是 F1 状态轴回归（F1 前后 Board E2E 各有一次单跑全绿）。
+- 2026-11-24 01:55：P0-F2 变体组派单（`p0-variant` / task-wxum3rxt）：纯模型 + store + 选区/组头 UI + 持久化，矩阵/对比/生成留 P2。
 
 ### 12.2.9 P1 单 hot live 执行看板（2026-11-23 起）
 
@@ -1816,7 +1818,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 | P1-D | Design Mode in canvas / 单 frame 多元素编辑 / 升版 | 已合并 main | task-huh24qmg | **已合并** | `b0d2375` / `38ebf21` |
 | P1-E | 原生 E2E 全量 sweep + 修 stale schema 断言 + 一键脚本 | 已合并 main | task-ke6r4gpk | **已合并** | `2639e4f` / `de321f5` |
 | P0-F1 | 17 基态 + 3 装饰态状态轴：pure resolver、data-state、CSS、a11y、测试 | 已合并 main | task-j7tnkevn | **已合并**（`27be743` / merge `0d39b90`） | `nodeState.ts` 319 项 |
-| P0-F2 | 变体组最小闭环：建组/加入/重排 row·column/命名/复制/淘汰 + 持久化 | `.go-code/worktrees/p0-variant` / `p0-variant` | 待派 | 待派 | — |
+| P0-F2 | 变体组最小闭环：建组/加入/重排 row·column/命名/复制/淘汰 + 持久化 | `.go-code/worktrees/p0-variant` / `p0-variant` | task-wxum3rxt | 进行中 | — |
 
 **P1-E 验收（2026-11-23 20:40，已合入 integration）**
 
