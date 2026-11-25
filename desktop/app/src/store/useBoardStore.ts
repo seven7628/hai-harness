@@ -61,6 +61,20 @@ import {
   type NodeVersionHealth,
 } from '../lib/board'
 import { snapshotSchemeNow } from '../lib/boardSnapshotScheme'
+import {
+  buildGeneratedNode,
+  clampGenCount,
+  GEN_COUNT_MAX,
+  GEN_GROUP_GAP,
+  GEN_TIMEOUT_MS,
+  generationStyleLabel,
+  landedNodeIds,
+  nextGenerationSlot,
+  planGenerationSlots,
+  type GenerationErrorCode,
+  type GenerationFinishReason,
+  type GenerationIntent,
+} from '../lib/boardGenerate'
 import { applyBoardOps, type BoardElementOp, type BoardOp, type BoardOpsResult, type BoardOpSkipped } from '../lib/boardOps'
 import { applyBoardTemplate, isBoardTemplateId, type BoardTemplateId } from '../lib/boardTemplates'
 import {
@@ -134,12 +148,86 @@ const ARTIFACT_SAVE_DEBOUNCE = 1200
 const AGENT_BUSY_TIMEOUT = 120_000
 let agentBusyTimer: ReturnType<typeof setTimeout> | undefined
 
+/**
+ * P2-C 生成意图的硬超时（模块级：与 busy 兜底同理 —— 定时器必须活得比任何一次 render 久）。
+ */
+let genTimer: ReturnType<typeof setTimeout> | undefined
+
+/**
+ * 收尾进行中的重入闸。
+ *
+ * `clearAgentBusy` 会触发「Ask 结束 → 生成收尾」，而收尾路径自己也可能调 `clearAgentBusy`
+ * （超时/取消要把 busy 一起收掉）。没有这个闸，两条路会互相递归。
+ */
+let finishingGeneration = false
+
+function clearGenTimer(): void {
+  if (!genTimer) return
+  clearTimeout(genTimer)
+  genTimer = undefined
+}
+
+/**
+ * 只丢临时态：不建组、不 fit、不提示、不排保存。
+ *
+ * 用在"这块板已经不是那块板"的场景（换板/关板）：已落位的节点各自早已 commit 过
+ * （也就各自排过保存），临时态没有内容需要落盘。
+ */
+function dropGeneration(): void {
+  clearGenTimer()
+  if (!useBoardStore.getState().generation) return
+  useBoardStore.setState({ generation: null })
+}
+
+/** 意图 id 的自增后缀：同一毫秒内连开两次也不会撞（节点 id 前缀必须唯一）。 */
+let genIntentSeq = 0
+
+/**
+ * 一个新的意图 id（节点 id 就是 `gen_<意图 id>_<i>`）。
+ *
+ * 为什么先查一遍现有节点 id：生成节点的 id 由意图 id 决定，撞上就意味着会**覆盖**
+ * 用户板上的一个节点。撞了就换一个，比落位时才发现要简单得多。
+ */
+function freshGenerationId(board: BoardDoc): string {
+  const taken = new Set(board.nodes.map((n) => n.id))
+  for (let i = 0; i < 64; i++) {
+    genIntentSeq += 1
+    const id = `${Date.now().toString(36)}${genIntentSeq.toString(36)}`
+    let clash = false
+    for (let s = 0; s < GEN_COUNT_MAX; s++) {
+      if (taken.has(`gen_${id}_${s}`)) {
+        clash = true
+        break
+      }
+    }
+    if (!clash) return id
+  }
+  return `x${Date.now().toString(36)}${genIntentSeq.toString(36)}`
+}
+
+/**
+ * Ask 结束 = 生成意图收尾（契约 §1.2：Ask 结束只清临时态，已落位保留）。
+ *
+ * 板没加载好/已换板时只丢临时态：往一块正在关闭的板上建组、写历史、排保存都是错。
+ */
+function endGenerationForAskEnd(): void {
+  const st = useBoardStore.getState()
+  if (!st.generation || finishingGeneration) return
+  if (!st.open || !st.ready || st.loading || !st.source) {
+    dropGeneration()
+    return
+  }
+  st.finishGeneration('ask-end')
+}
+
 /** 解除 busy 并清掉兜底定时器（published / 收尾 / 关闭都走它，避免定时器泄漏）。 */
 function clearAgentBusy(extra: Partial<BoardState> = {}): void {
   if (agentBusyTimer) {
     clearTimeout(agentBusyTimer)
     agentBusyTimer = undefined
   }
+  // P2-C：busy 结束 = 这次 Ask 结束了 —— 生成意图必须跟着收尾，否则占位格会一直挂着。
+  endGenerationForAskEnd()
   useBoardStore.setState({ agentBusy: false, ...extra })
 }
 
@@ -195,6 +283,18 @@ export interface BoardFrameUpdate {
   id: string
   frame: BoardFrame
 }
+
+/** 「生成 N 个风格」的入参（BoardAsk 的紧凑控件传 count + 输入框里的 brief）。 */
+export interface GenerationStartInput {
+  count?: number
+  brief?: string
+  /** 硬超时覆盖（只给测试用；缺省 = GEN_TIMEOUT_MS）。 */
+  timeoutMs?: number
+}
+
+export type GenerationStartResult =
+  | { ok: true; intent: GenerationIntent }
+  | { ok: false; error: GenerationErrorCode }
 
 /**
  * P0-F2 的变体动作错误码。
@@ -331,6 +431,14 @@ export interface BoardState {
   /** Ask 的收尾提示（没有发布/没有可应用修改/失败原因）：不许静默。 */
   agentNote: string
   /**
+   * 生成意图（P2-C）：源节点右侧的 N 个临时占位格 + 已落位的版本账本。
+   *
+   * **临时态**：不写盘、不进撤销栈、不参与框选/连线/删除 —— 它由画布画成一层覆盖，
+   * 不在这份文档里。全部到齐 / 取消 / 90s 超时 / Ask 结束都会清掉；已落位的节点是
+   * 真文档节点，各自 commit 过（整次意图共用一条撤销历史）。
+   */
+  generation: GenerationIntent | null
+  /**
    * 待自动提交的一条 Ask（页面工具条的「评论」入口写、BoardAsk 读）。
    *
    * 为什么要过 store 而不是直接调 BoardAsk：评论是**预览页**发起的（design_action
@@ -439,6 +547,26 @@ export interface BoardState {
   /** 置 busy 会同时装一个硬兜底定时器（见 AGENT_BUSY_TIMEOUT）。 */
   setAgentBusy: (busy: boolean) => void
   setAgentNote: (note: string) => void
+
+  // —— P2-C 生成意图（Ask 的「生成 N 个风格」）——
+  //
+  // 三条纪律（与契约 §1 一一对应）：
+  //   ① 入口只从 Ask 来，必须**恰好选中一个** artifact 节点（源节点）；
+  //   ② 占位格是临时态：不 commit、不标脏、不排保存；落位才是文档动作；
+  //   ③ 整次意图（N 次落位 + 最后建组）只占**一条**撤销历史。
+  /** 发起一次生成意图（校验源节点/版本）；不动文档、不进历史。 */
+  startGeneration: (input?: GenerationStartInput) => GenerationStartResult
+  /** 用户点「取消生成」：清剩余占位，已落位保留（≥2 建组），迟到的发布不再落位。 */
+  cancelGeneration: () => void
+  /** 收尾（幂等）：complete / timeout / ask-end / cancel / source-gone / board-closed。 */
+  finishGeneration: (reason: GenerationFinishReason) => void
+  /**
+   * 发布事件消费入口：只有"本意图的下一个新版本"才落位。
+   *
+   * 返回 true = 这条发布被生成消费了（调用方不该再把它当成普通 Ask 的收尾信号，
+   * 否则第一个落位就会把 busy 收掉、剩下的占位被清空）。
+   */
+  consumeGenerationPublish: (artifactId: string, version: number) => boolean
 
   /** 拖动热路径：不记历史、不落盘（pointerup 时由 endGesture 合并成一条）。 */
   moveNode: (id: string, x: number, y: number) => void
@@ -1271,12 +1399,22 @@ export const useBoardStore = create<BoardState>((set, get) => {
   /**
    * 唯一的「写入板 + 记历史」入口（内部用）。
    * 拖动热路径不走这里（moveNode），否则一次拖动会进 60 条历史。
+   *
+   * `opts.history === false` = **沿用上一条撤销入口**（P2-C 生成意图）：只换文档、标脏、
+   * 排保存，不往 past 里再塞一份。这样 N 次落位 + 最后建组只占一条历史，Cmd+Z 一次
+   * 回到生成前（契约 §1.4）。public action 的语义一个都没变 —— 这个参数只在内部用。
    */
-  const commitBoard = (board: BoardDoc, extra: Partial<BoardState> = {}): void => {
+  const commitBoard = (
+    board: BoardDoc,
+    extra: Partial<BoardState> = {},
+    opts: { history?: boolean } = {},
+  ): void => {
     const s = get()
+    const push = opts.history !== false
     set({
       board,
-      past: [...s.past, s.board].slice(-HISTORY_MAX),
+      ...(push ? { past: [...s.past, s.board].slice(-HISTORY_MAX) } : {}),
+      // 任何一次新编辑都让 redo 作废：沿用历史入口时也一样（future 不是文档内容）。
       future: [],
       selection: pruneSelection(board, s.selection),
       dirty: true,
@@ -1287,7 +1425,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
   }
 
   /**
-   * 把某个组的包围盒完整放进视口（P2-B 展开矩阵之后）。
+   * 把一块世界坐标矩形完整放进视口。
    *
    * 为什么不用 `fitToView()`（整板包围盒）：展开后用户要看的是**这一面矩阵**，板上
    * 若还有一张被拖远的卡片，整板 fit 会把 8 个格子缩成邮票。`fitViewport` 已经把
@@ -1296,14 +1434,43 @@ export const useBoardStore = create<BoardState>((set, get) => {
    * 尺寸还没量好（size < 40）时置 `needFit`：BoardCanvas 量到尺寸后会自己 fit 一次，
    * 绝不用 0 尺寸算出一个 NaN 视口。
    */
-  const fitGroupInView = (board: BoardDoc, groupId: string): void => {
-    const bounds = groupBounds(board, groupId)
+  const fitFrameInView = (bounds: BoardFrame | null): void => {
     const size = get().size
     if (!bounds || size.w < 40 || size.h < 40) {
       set({ needFit: true })
       return
     }
     set({ viewport: fitViewport(bounds, size), needFit: false })
+  }
+
+  const fitGroupInView = (board: BoardDoc, groupId: string): void => {
+    fitFrameInView(groupBounds(board, groupId))
+  }
+
+  /** 单节点的包围盒（生成意图只落位了 1 个时用它 fit）。 */
+  const frameOfNode = (board: BoardDoc, nodeId: string): BoardFrame | null => {
+    const node = board.nodes.find((n) => n.id === nodeId)
+    if (!node) return null
+    return isArtifactNode(node)
+      ? node.frame
+      : { x: node.x, y: node.y, w: node.w, h: node.h }
+  }
+
+  /**
+   * 落位后**立刻**落盘（契约 §1.4：用户关掉应用不许丢结果）。
+   *
+   * 为什么不直接等 `scheduleSave` 的 1.2s 防抖：生成是"Agent 正在往外发版本"的窗口，
+   * 用户很可能在这几秒里切走/关窗。先取消防抖、再走既有的 saveArtifactNow（它自带
+   * saving 排队、CAS、文档令牌），比另开一条写盘路径安全。
+   */
+  const flushSave = (): void => {
+    if (saveTimer) {
+      clearTimeout(saveTimer)
+      saveTimer = undefined
+    }
+    const cur = get()
+    if (!cur.open || !cur.ready || cur.loading || cur.error || cur.conflict) return
+    void cur.saveArtifactNow()
   }
 
   return {
@@ -1333,6 +1500,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
     askOpen: false,
     agentBusy: false,
     agentNote: '',
+    generation: null,
     liveByBoard: {},
     live: undefined,
     canvasLive: initialCanvasLive(),
@@ -1340,6 +1508,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
 
     openArtifact: async (req) => {
       const seq = beginDoc()
+      // 换板 = 生成意图作废（契约 §1.2）：占位格属于**上一块板**，nodeId 在新板上没有意义。
+      // 已落位的节点早已各自 commit + 落盘，这里只丢临时态。
+      dropGeneration()
       // Board 与白板都是右栏整页：打开一个，另一个必须让位（否则两块页面抢同一块画布）。
       useWhiteboardStore.getState().closeWhiteboard()
       // 换板 = 旧映射作废（nodeId 只在它自己那块板上唯一）。
@@ -1354,6 +1525,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
       set({
         // 换板 = 对比作废（旧 groupId 在新板上没有意义，旧视口也不该被恢复）。
         compare: null,
+        // 换板 = 生成意图作废（上面 dropGeneration 已经清过；这里再写一次是给
+        // 并发路径兜底：意图必须与它那块板同生共死）。
+        generation: null,
         open: true,
         source: { ...req },
         liveByBoard: {},
@@ -1616,6 +1790,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
       // 只有真加载成功、有改动、且没有未解决错误才保存：get 失败时 ready=false，
       // 这里必须什么都不做 —— 那正是「空板写进新产物」的入口。
       if (s.source && s.ready && s.dirty && !s.error && !s.loading) void get().saveArtifactNow()
+      // 生成意图随板作废：**先**只丢临时态，再走下面的 clearAgentBusy —— 否则
+      // clearAgentBusy 的「Ask 结束」钩子会往一块正在关闭的板上建组、写历史。
+      dropGeneration()
       // 关页即作废：在途 get/save 回包与定时器都不许再改 store。
       beginDoc()
       // FocusView 映射随板作废：留着会让旧标签的 DOM 选区继续被当成「这块板上的节点」。
@@ -1636,6 +1813,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
         focusedNodeId: undefined,
         askOpen: false,
         boardAskDraft: undefined,
+        generation: null,
         agentNote: '',
         note: '',
         live: undefined,
@@ -2115,6 +2293,172 @@ export const useBoardStore = create<BoardState>((set, get) => {
 
     setAgentNote: (note) => set({ agentNote: note }),
 
+    // —— P2-C 生成意图 ——
+    //
+    // 全部实现都在这里，画布与输入条只调 action：占位格是临时态，落位/建组是文档动作，
+    // 两者的分界必须在 store 里只有一处（否则"占位进历史""落位不进历史"迟早各说一套）。
+
+    startGeneration: (input = {}) => {
+      const s = get()
+      if (!s.ready || !s.source) return { ok: false, error: 'not-ready' }
+      // 一次只跑一条意图；busy 时也不许开新的（两条意图会抢同一串发布事件）。
+      if (s.agentBusy || s.generation) return { ok: false, error: 'busy' }
+      // 入口纪律（契约 §1.2）：必须**恰好**选中一个 artifact 节点。
+      if (s.selection.length !== 1) return { ok: false, error: 'need-source' }
+      const node = s.board.nodes.find((n) => n.id === s.selection[0])
+      if (!node || !isArtifactNode(node)) return { ok: false, error: 'need-source' }
+      const artifactId = node.artifact.artifactId
+      if (!artifactId) return { ok: false, error: 'need-source' }
+      // 源节点引用的是**这块板自己**：board.json 每次保存都会发 artifact_published，
+      // 那会被当成"新版本到了"。这种意图永远分不清生成结果与保存回声，直接拒绝。
+      if (artifactId === s.source.artifactId) return { ok: false, error: 'self-reference' }
+      const items = useAppStore.getState().artifacts.items
+      const baseVersion = resolvedArtifactVersion(node.artifact, latestVersionOf(items, artifactId))
+      // 没有基线版本就分不出"哪个是新的"：宁可不开，也不许把历史版本当成生成结果。
+      if (!(baseVersion > 0)) return { ok: false, error: 'no-version' }
+      const count = clampGenCount(input.count)
+      const intent: GenerationIntent = {
+        id: freshGenerationId(s.board),
+        boardId: s.source.artifactId,
+        sourceNodeId: node.id,
+        artifactId,
+        baseVersion,
+        entry: node.artifact.entry,
+        ...(node.artifact.display ? { display: node.artifact.display } : {}),
+        ...(node.artifact.viewport ? { viewport: { ...node.artifact.viewport } } : {}),
+        count,
+        // 风格名走 i18n（en 侧 `Style i`）：label 同时是变体组的 style 坐标，两侧必须一致。
+        slots: planGenerationSlots(node.frame, count, (i) => generationStyleLabel(i, i18nT('bd.gen.style'))),
+        landed: [],
+        brief: String(input.brief ?? '').replace(/\s+/g, ' ').trim().slice(0, 500),
+        startedAt: Date.now(),
+      }
+      clearGenTimer()
+      const ms = typeof input.timeoutMs === 'number' && input.timeoutMs > 0 ? input.timeoutMs : GEN_TIMEOUT_MS
+      genTimer = setTimeout(() => {
+        genTimer = undefined
+        const cur = useBoardStore.getState()
+        // 只收自己这一条：用户可能已经取消并又发起了一次（id 不同 = 不是我的闹钟）。
+        if (cur.generation?.id !== intent.id) return
+        cur.finishGeneration('timeout')
+        // 到点还在 busy = 这次 Ask 没有任何收尾信号：一起解除，别让输入条永远转圈。
+        clearAgentBusy()
+      }, ms)
+      // 只动临时态：不 commit、不标脏、不排保存。
+      set({ generation: intent, note: '' })
+      return { ok: true, intent }
+    },
+
+    cancelGeneration: () => {
+      const s = get()
+      if (!s.generation) return
+      // 取消 = 清剩余占位；已落位保留（≥2 时建组）。显式动作不弹错误提示。
+      get().finishGeneration('cancel')
+      // Ask 那边可能还在跑，但这次意图已经结束：busy 留着只会让输入条一直转圈。
+      clearAgentBusy()
+    },
+
+    finishGeneration: (reason) => {
+      const s = get()
+      const g = s.generation
+      if (!g) return
+      if (finishingGeneration) return
+      finishingGeneration = true
+      clearGenTimer()
+      try {
+        // board-closed：板已经不是那块板了，只丢临时态（已落位的节点各自 commit 过，
+        // 也各自排过保存；这里再写一次就是往别人的板上写）。
+        const ids = reason === 'board-closed' ? [] : landedNodeIds(g, s.board)
+        let board = s.board
+        let groupId = ''
+        if (ids.length >= 2) {
+          const r = createVariantGroup(board, ids, {
+            axis: 'style',
+            layout: { mode: 'row', gap: GEN_GROUP_GAP },
+          })
+          // 组必须自洽（成员/坐标轴/重复 style）；不自洽就只留节点 —— 坏组会挡住下一次保存。
+          if (r.ok && r.groupId && !variantGroupIssues(r.board, { groupIds: [r.groupId] }).length) {
+            groupId = r.groupId
+            board = r.board
+            // 建组沿用同一条撤销入口：整次生成只占一条历史（契约 §1.4）。
+            commitBoard(board, { generation: null }, { history: false })
+          }
+        }
+        if (!groupId) set({ generation: null })
+        // 到齐（或取消/超时后仍有落位）时把结果放进视口：用户要看到的是这一排风格。
+        if (groupId) fitGroupInView(board, groupId)
+        else if (ids.length === 1) fitFrameInView(frameOfNode(board, ids[0]))
+
+        const done = ids.length
+        const note = reason === 'timeout' || reason === 'ask-end'
+          ? (done > 0
+            ? i18nT('bd.gen.partial').replace('{done}', String(done)).replace('{total}', String(g.count))
+            : i18nT('bd.gen.none'))
+          : reason === 'source-gone'
+            ? i18nT('bd.gen.sourceGone')
+            : ''
+        if (note) {
+          set({ note })
+          // 不许静默：Ask 面板可能已经被用户收起来，这条结果必须在画布上说得清。
+          useAppStore.getState().showToast(note, reason === 'source-gone' || done === 0 ? 'error' : 'ok')
+        }
+        // 意图收尾 = 这次 Ask 也结束了：busy 必须在这里落下。
+        // 为什么不能只靠 published handler：最后一个落位会立刻排一次 board 保存，
+        // handler 的 `saving` 早退会把这条收尾信号吞掉 —— 之后 BoardAsk 的失败兜底
+        // 会拿「没有发布新版本」去收一条**成功**的生成（错误的文案比不提示更糟）。
+        // finishingGeneration 置着，所以 clearAgentBusy 的「Ask 结束」钩子不会递归回来。
+        if (reason !== 'board-closed') clearAgentBusy()
+      } finally {
+        finishingGeneration = false
+      }
+    },
+
+    consumeGenerationPublish: (artifactId, version) => {
+      const s = get()
+      const g = s.generation
+      if (!g) return false
+      // 板没准备好 / 已经换板 / 已经关了：临时态作废，绝不把节点落到别的板上。
+      if (!s.open || !s.ready || s.loading || !s.source || g.boardId !== s.source.artifactId) {
+        dropGeneration()
+        return false
+      }
+      // 自己保存 board.json 的回声（saving 早退之前就要排掉，见 published handler）。
+      if (artifactId === s.source.artifactId) return false
+      if (artifactId !== g.artifactId) return false
+      const src = s.board.nodes.find((n) => n.id === g.sourceNodeId)
+      if (!src || !isArtifactNode(src)) {
+        // 源节点被删了：这条意图没有意义，收尾（已落位的保留）。
+        get().finishGeneration('source-gone')
+        return false
+      }
+      const slot = nextGenerationSlot(g, version)
+      if (!slot) return false
+      const v = Math.floor(version)
+      const node = buildGeneratedNode(g, slot, v, {
+        label: generationStyleLabel(slot.index, i18nT('bd.gen.style')),
+      })
+      // 节点 id 撞上（只可能来自手改文档）：跳过这一格，绝不覆盖已有节点。
+      if (s.board.nodes.some((n) => n.id === node.id)) return false
+      const landed = [...g.landed, { index: slot.index, nodeId: node.id, version: v }]
+      const nextGen: GenerationIntent = { ...g, landed }
+      // 第一个落位 = 这次意图的历史入口；后续落位沿用（history:false），
+      // 于是 Cmd+Z 一次就回到生成前。
+      //
+      // 「链断了」的例外：用户在生成期间撤销/删掉了先前的落位节点 —— 那时 past 里
+      // 已经不含"生成前"，继续沿用会让这一格撤不回去。链一断就重新压一条历史。
+      const chainAlive = g.landed.length > 0
+        && g.landed.every((l) => s.board.nodes.some((n) => n.id === l.nodeId))
+      commitBoard(
+        { ...s.board, nodes: [...s.board.nodes, node] },
+        { generation: nextGen },
+        { history: !chainAlive },
+      )
+      // 立刻落盘：用户在这几秒里关窗也不许丢已生成的结果。
+      flushSave()
+      if (landed.length >= g.count) get().finishGeneration('complete')
+      return true
+    },
+
     moveNode: (id, x, y) => {
       const s = get()
       const node = s.board.nodes.find((n) => n.id === id)
@@ -2480,6 +2824,10 @@ export const useBoardStore = create<BoardState>((set, get) => {
           ? { selection: [], canvasLive: applyCanvasLive(s.canvasLive, { type: 'exit', epoch: nextCanvasLiveEpoch(), reason: 'node-gone' }) }
           : { selection: [] },
       )
+      // P2-C：删掉生成意图的源节点 = 这条意图没有对象了（契约 §1.2）。
+      // 已落位的节点保留并照常建组（≥2 时），剩余占位清掉并提示 sourceGone。
+      const gen = get().generation
+      if (gen && drop.has(gen.sourceNodeId)) get().finishGeneration('source-gone')
       return removed
     },
 
@@ -3262,9 +3610,14 @@ setBoardOpenHandler((req) => {
 // 自己保存也会发 artifact_published，而且通常比 save 回执先到：saving 期间一律跳过
 // （回执负责对齐版本号），否则每存一次都先 reload 一次、撤销历史当场消失。
 setBoardPublishedHandler((artifactId, version) => {
-  const st = useBoardStore.getState()
+  const before = useBoardStore.getState()
   const v = Number(version) || 0
   if (!artifactId || v <= 0) return
+  // P2-C：生成意图**先**消费这条发布 —— 必须早于下面 `saving` 的早退。
+  // 落位自己也会排一次 board.json 保存，那条回声（artifactId = 板自己）与"Agent 发布了
+  // 新版本"是两件事；store 内部按 artifactId 排掉它，不会把一次保存当成生成结果。
+  before.consumeGenerationPublish(artifactId, v)
+  const st = useBoardStore.getState()
   if (!st.source || st.saving) return
 
   // Ask 的闭环（Phase 4）：Agent 发布了**与这块板相关**的产物（板自己，或板上引用的
@@ -3272,7 +3625,9 @@ setBoardPublishedHandler((artifactId, version) => {
   // saving 期间不清（那是自己保存的回声，不是 Agent 的答复）。
   const touchesBoard = st.source.artifactId === artifactId
     || st.board.nodes.some((n) => isArtifactNode(n) && n.artifact.artifactId === artifactId)
-  if (touchesBoard) clearAgentBusy({ agentNote: '' })
+  // 生成意图还在跑时**不清** busy：第一个落位就清的话，BoardAsk 的收尾会把还没落位的
+  // 占位一起收掉（契约 §1.2）。最后一份落位会先 finishGeneration，再走到这里。
+  if (touchesBoard && !st.generation) clearAgentBusy({ agentNote: '' })
   // LiveView：新版本到达但**不自动跳**（Q2）。只记一条"有新版本"的提示，用户点重载才换。
   st.onLivePublished(artifactId, v)
 

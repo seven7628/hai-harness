@@ -34,6 +34,15 @@ import {
   type BoardAskArtifactMeta,
   type BoardProposal,
 } from '../../lib/boardAsk'
+import {
+  buildGenerationPrompt,
+  clampGenCount,
+  GEN_COUNT_DEFAULT,
+  GEN_COUNT_MAX,
+  GEN_COUNT_MIN,
+  type GenerationErrorCode,
+  type GenerationIntent,
+} from '../../lib/boardGenerate'
 import { selectionRefsForBoard, type SelectionRef } from '../../lib/boardSelection'
 import { artifactIdOfSrc } from '../../lib/artifactTab'
 import { isArtifactNode, latestVersionOf, type BoardDoc } from '../../lib/board'
@@ -80,6 +89,9 @@ function findProposalReceipt(
   }
   return hit
 }
+
+/** 可选的生成数量（2/3/4）：控件是三个小按钮，不引入新的输入形态。 */
+const GEN_COUNTS = Array.from({ length: GEN_COUNT_MAX - GEN_COUNT_MIN + 1 }, (_, i) => GEN_COUNT_MIN + i)
 
 /** 起跑宽限：ask() 之后主 run 还没置位，太早判失败会把「刚发出」误判成「没返回」。 */
 const FAIL_GRACE_MS = 1400
@@ -164,6 +176,9 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
   const htmlRefs = useAppStore((s) => s.boardSelectionRefs)
 
   const [input, setInput] = useState('')
+  // P2-C：生成数量（2/3/4，默认 3）。只影响下一次发起，不是文档状态。
+  const [genCount, setGenCount] = useState(GEN_COUNT_DEFAULT)
+  const generation = useBoardStore((s) => s.generation)
   // 提案（等用户确认）与「已应用，可撤销」是两种互斥的收尾状态：同时只显示一个。
   const [proposal, setProposal] = useState<BoardProposal | null>(null)
   const [undoable, setUndoable] = useState<{ applied: number } | null>(null)
@@ -224,6 +239,13 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
         if (watch.sid && mainRunActive(app.views[watch.sid])) return
         watchRef.current = null
         clearTimer(hardRef)
+        // P2-C：生成意图有自己的收尾口径（bd.gen.none / bd.gen.partial），
+        // 「没有发布新版本」这句话会把"已落位 N 个"说成什么都没发生。
+        if (cur.generation) {
+          cur.finishGeneration('ask-end')
+          cur.setAgentBusy(false)
+          return
+        }
         cur.setAgentBusy(false)
         cur.setAgentNote(i18nT('bd.ask.noPublish'))
         app.showToast(i18nT('bd.ask.noPublish'), 'error')
@@ -351,9 +373,14 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
    * 为什么评论不另起一条发送路径：Ask 的收尾信号（published / 提案回执 / 硬超时）、
    * 提案基线、busy 与 note 全部挂在这一段上；复制一份 = 两条会分叉的收尾逻辑。
    */
-  const submitInstruction = (instruction: string, opts?: { allowNoBoard?: boolean }): void => {
+  const submitInstruction = (
+    instruction: string,
+    opts?: { allowNoBoard?: boolean; generation?: GenerationIntent },
+  ): void => {
     const text = instruction.trim()
-    if (!text || busy) return
+    // 生成模式允许空 brief（用户没写风格要求也合法：模型自己给方向）。
+    if (busy) return
+    if (!text && !opts?.generation) return
     const app = useAppStore.getState()
     if (!app.workspace) {
       app.showToast(t('bd.ask.noWorkspace'), 'error')
@@ -370,13 +397,25 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
       app.showToast(t('bd.notLoaded'), 'error')
       return
     }
-    const prompt = buildBoardAskPrompt({
-      board: b.board,
-      boardId: src?.artifactId ?? '',
-      selection: refs,
-      artifacts: artifactMetaOf(),
-      instruction: ctx ? `${ctx}\n${text}` : text,
-    })
+    const ctxInstruction = ctx ? `${ctx}\n${text}` : text
+    // 生成模式 = 普通 Ask prompt + 追加一段「生成 N 个风格」的说明（契约 §1.3）：
+    // 普通 Ask 的 prompt 一个字都没改，回归测试仍然只钉原来那份文本。
+    const prompt = opts?.generation
+      ? buildGenerationPrompt({
+        board: b.board,
+        boardId: src?.artifactId ?? '',
+        selection: refs,
+        artifacts: artifactMetaOf(),
+        instruction: ctxInstruction,
+        intent: opts.generation,
+      })
+      : buildBoardAskPrompt({
+        board: b.board,
+        boardId: src?.artifactId ?? '',
+        selection: refs,
+        artifacts: artifactMetaOf(),
+        instruction: ctxInstruction,
+      })
     const sid = app.activeSessionId ?? null
     const watch = { sid, baseline: sid ? lastAssistantId(app.views[sid]) : -1, at: Date.now() }
     watchRef.current = watch
@@ -398,6 +437,13 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
       const cur = useBoardStore.getState()
       if (!cur.agentBusy || watchRef.current !== watch) return
       watchRef.current = null
+      // P2-C：生成意图的硬超时由 store 的同一口径收尾（提示 bd.gen.partial / bd.gen.none），
+      // 这里只负责解除 busy —— 两句话都说一遍等于把同一个失败报两次。
+      if (cur.generation) {
+        cur.finishGeneration('timeout')
+        cur.setAgentBusy(false)
+        return
+      }
       cur.setAgentBusy(false)
       cur.setAgentNote(i18nT('bd.ask.noPublish'))
       useAppStore.getState().showToast(i18nT('bd.ask.noPublish'), 'error')
@@ -405,6 +451,34 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
   }
 
   const submit = (): void => submitInstruction(input)
+
+  /** 生成意图的失败码 → 用户能看懂的一句话（不许静默，也不许只说"失败了"）。 */
+  const genErrorText = (code: GenerationErrorCode): string => {
+    switch (code) {
+      case 'need-source': return t('bd.gen.needSource')
+      case 'no-version': return t('bd.gen.noVersion')
+      case 'self-reference': return t('bd.gen.selfRef')
+      case 'busy': return t('bd.ask.busy')
+      default: return t('bd.notLoaded')
+    }
+  }
+
+  /**
+   * 「生成 N 个风格」的唯一入口（契约 §1.2）。
+   *
+   * 顺序很重要：**先** startGeneration（校验源节点/基线版本、排好占位格），**再**提交
+   * prompt。反过来的话，prompt 已经发出去、意图却被拒（没选中/没版本），模型会照样
+   * 发布版本，而画布上没有任何东西接住它们。
+   */
+  const runGeneration = (): void => {
+    const b = useBoardStore.getState()
+    const r = b.startGeneration({ count: genCount, brief: input })
+    if (!r.ok) {
+      useAppStore.getState().showToast(genErrorText(r.error), 'error')
+      return
+    }
+    submitInstruction(input, { generation: r.intent })
+  }
 
   /**
    * 页面工具条「评论」的自动提交：评论正文 + 当前选区 → 与手打 Ask 同一条管线。
@@ -502,6 +576,8 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
   const byId = new Map(board.nodes.map((n) => [n.id, n]))
   const picked = selection.map((id) => byId.get(id)).filter((n) => !!n)
   const artifactNodes = picked.filter((n) => n && isArtifactNode(n))
+  // 生成意图的源节点：**恰好**一个 artifact 节点（契约 §1.2）。多选/混选一律不给入口。
+  const genSource = picked.length === 1 && picked[0] && isArtifactNode(picked[0]) ? picked[0] : null
   const commentChip = commentTarget
     ? `${t('bd.ask.selectedHtml').replace('{n}', String(commentTarget.count || 1))}${
       commentTarget.selector || commentTarget.tag ? ` · ${commentTarget.selector || commentTarget.tag}` : ''
@@ -558,7 +634,31 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
           {chip}
         </span>
         <span className="wb-ask-spacer" />
-        {busy ? (
+        {generation ? (
+          // 生成意图跑着的时候，状态条说的是**进度**（已落位 N/M），并给「取消生成」。
+          // 取消只清临时态：已落位的节点是文档内容，一条都不回收。
+          <span
+            className="wb-ask-busy is-gen"
+            data-board-gen-state="1"
+            data-board-gen-done={generation.landed.length}
+            data-board-gen-count={generation.count}
+          >
+            <span className="wb-pulse" aria-hidden="true" />
+            {t('bd.gen.pending')
+              .replace('{done}', String(generation.landed.length))
+              .replace('{total}', String(generation.count))}
+            <button
+              type="button"
+              className="wb-ask-gen-cancel"
+              data-board-gen-cancel="1"
+              title={t('bd.gen.cancel')}
+              aria-label={t('bd.gen.cancel')}
+              onClick={() => useBoardStore.getState().cancelGeneration()}
+            >
+              {t('bd.gen.cancel')}
+            </button>
+          </span>
+        ) : busy ? (
           <span className="wb-ask-busy">
             <span className="wb-pulse" aria-hidden="true" />
             {t('bd.ask.busy')}
@@ -597,6 +697,36 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
             }
           }}
         />
+        {/* 生成 N 个风格（P2-C）：紧凑控件，默认 3。入口只有这里 —— 画布上没有第二个。 */}
+        <div className="wb-ask-gen" data-board-gen-control="1">
+          <button
+            type="button"
+            className="wb-ask-gen-run"
+            data-board-gen-run="1"
+            title={genSource ? t('bd.gen.hint') : t('bd.gen.needSource')}
+            aria-label={t('bd.gen.run').replace('{n}', String(genCount))}
+            disabled={!genSource || busy || !!generation}
+            onClick={runGeneration}
+          >
+            <SparkleIcon size={13} />
+            {t('bd.gen.run').replace('{n}', String(genCount))}
+          </button>
+          <span className="wb-ask-gen-counts" role="group" aria-label={t('bd.gen.count')}>
+            {GEN_COUNTS.map((n) => (
+              <button
+                key={n}
+                type="button"
+                className={`wb-ask-gen-count${n === genCount ? ' on' : ''}`}
+                data-board-gen-count={n}
+                aria-pressed={n === genCount}
+                disabled={busy || !!generation}
+                onClick={() => setGenCount(clampGenCount(n))}
+              >
+                {n}
+              </button>
+            ))}
+          </span>
+        </div>
         <button
           type="button"
           className="wb-ask-send"
