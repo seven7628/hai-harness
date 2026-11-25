@@ -40,6 +40,9 @@
 //     node e2e/native/artifact_board_ask_e2e.cjs          # 或 npx electron e2e/native/…cjs
 // 退出码：0 通过 / 1 断言失败 / 2 前置不满足（缺 dist / 缺桥 / 种子失败 / 模型没命中）。
 const path = require('node:path')
+
+const art = require('./_artifacts_root.cjs')
+const seed = require('./_seed.cjs')
 const { spawnSync } = require('node:child_process')
 
 // `node e2e/native/…cjs` 与 `electron e2e/native/…cjs` 两种跑法都支持：普通 Node 下
@@ -61,10 +64,9 @@ const os = require('node:os')
 
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
-const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-// 应用自己要把 HOME 指到临时数据根（bridge 读写 <HOME>/.go-code）；`go` 不该跟着丢模块缓存。
-const goEnv = { ...process.env, HOME: ORIG_HOME }
+// `go run`/`go build` 只出现在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用
+// 临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。e2e 自己不再拼 goEnv。
 
 /** 假上游只配这一个模型：settings.json 里只有它 ⇒ 默认选择必然命中（不靠 UI 切模型）。 */
 const MODEL = 'fake-board-ask'
@@ -403,38 +405,29 @@ function startFakeProvider() {
 
 function seedBoard(ws) {
   try {
-    const out = execFileSync('go', ['run', './desktop/app/e2e/native/seed_board', ws], {
-      cwd: REPO,
-      encoding: 'utf8',
-      env: goEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    const parsed = JSON.parse(line)
-    if (!parsed.board?.id || !parsed.page?.id) throw new Error(`种子没有回 board/page：${line}`)
+    const parsed = seed.run('seed_board', [ws])
+    if (!parsed.board?.id || !parsed.page?.id) throw new Error(`种子没有回 board/page：${JSON.stringify(parsed)}`)
     return parsed
   } catch (e) {
     throw new Precondition(`种 Board 产物失败：${e.message}`)
   }
 }
 
-function readDiskBoard(ws, entry) {
+/** 读全局根里的产物源码（`<root>/<slug>/…`）：它不是工作区里的文件了。 */
+function readDiskBoard(root, entry) {
   try {
-    const raw = fs.readFileSync(path.join(ws, entry), 'utf8')
+    const raw = fs.readFileSync(art.sourcePath(root, entry), 'utf8')
     return { raw, doc: JSON.parse(raw) }
   } catch {
     return null
   }
 }
 
-/** 版本推进的磁盘判据：meta.json 的 latest + vN/manifest.json 真的存在。 */
-function readDiskVersion(ws, boardId) {
-  const dir = path.join(ws, '.artifacts', boardId)
-  let meta = null
-  try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')) } catch { /* 还没写 */ }
+/** 版本推进的磁盘判据：meta.json 的 latest + vN/manifest.json 真的存在（全局库根）。 */
+function readDiskVersion(root, boardId) {
+  const meta = art.readMeta(root, boardId)
   const latest = Number(meta?.latest) || 0
-  const manifestAt = latest > 0 ? path.join(dir, `v${latest}`, 'manifest.json') : ''
-  return { latest, meta, manifestExists: !!manifestAt && fs.existsSync(manifestAt) }
+  return { latest, meta, manifestExists: latest > 0 && !!art.readManifest(root, boardId, latest) }
 }
 
 // ———————————————————————————— 页面探针 ————————————————————————————
@@ -679,10 +672,10 @@ async function dump(win) {
     try { out.push('--- Ask DOM ---\n' + JSON.stringify(await askState(win), null, 2)) } catch (e) { out.push(`Ask DOM 读不到：${e.message}`) }
   }
   out.push('--- 磁盘 board.json ---')
-  const disk = seeded ? readDiskBoard(ws, seeded.board.entry) : null
+  const disk = seeded ? readDiskBoard(art.root(), seeded.board.entry) : null
   out.push(disk ? disk.raw : '(读不到)')
   out.push('--- 磁盘版本 ---')
-  out.push(JSON.stringify(seeded ? readDiskVersion(ws, seeded.board.id) : null, null, 2))
+  out.push(JSON.stringify(seeded ? readDiskVersion(art.root(), seeded.board.id) : null, null, 2))
   console.log(out.join('\n'))
 }
 
@@ -819,7 +812,7 @@ async function main(win) {
   const toolOut = toolTexts(req2.parsed).join('\n')
   check('第二轮带回了 board_propose 的工具回执', toolOut.includes('"ok":true'), toolOut.slice(0, 300))
   check('工具回执 applied=1', /"applied":1\b/.test(toolOut), toolOut.slice(0, 300))
-  check('工具回执带 entry（board.json）', toolOut.includes('artifacts/board-demo/board.json'))
+  check('工具回执带 entry（board.json，全局相对：没有 artifacts/ 前缀）', toolOut.includes('board-demo/board.json'))
   check('工具回执带 preview board（提案算出来的文档）', toolOut.includes('"preview"'), toolOut.slice(0, 300))
   check('工具回执基于 v1（based_on_version）', /"based_on_version":1\b/.test(toolOut), toolOut.slice(0, 300))
   // 提案不是一次发布：回执里不能出现 published 版本三件套（version_id / version）。
@@ -855,11 +848,11 @@ async function main(win) {
   // 应用之前：画布、磁盘、版本库都必须一个字节没变。
   const beforeApply = await nodeBox(win, NODE_ID)
   check('提案未应用：画布 top 仍是 140', Math.abs(parseFloat(beforeApply.styleTop) - START_Y) <= 1, beforeApply.styleTop)
-  const diskBefore = readDiskBoard(ws, seeded.board.entry)
+  const diskBefore = readDiskBoard(art.root(), seeded.board.entry)
   const yBefore = Math.round(Number((diskBefore?.doc?.nodes || []).find((n) => n.id === NODE_ID)?.frame?.y))
   check('提案未应用：磁盘 frame.y 仍是 140', yBefore === START_Y, String(yBefore))
-  check('提案未应用：版本仍是 v1', readDiskVersion(ws, seeded.board.id).latest === seeded.board.version,
-    String(readDiskVersion(ws, seeded.board.id).latest))
+  check('提案未应用：版本仍是 v1', readDiskVersion(art.root(), seeded.board.id).latest === seeded.board.version,
+    String(readDiskVersion(art.root(), seeded.board.id).latest))
 
   // busy 的闭环：提案到达就是这一轮的收尾信号（不发布也不该报「没有发布新版本」）。
   const settled = await waitFor(async () => {
@@ -880,11 +873,11 @@ async function main(win) {
   check('点「取消」后提案条消失（含「应用」按钮）', canceled.present === false && canceled.hasApply === false)
   const afterCancel = await nodeBox(win, NODE_ID)
   check('取消后画布 top 仍是 140', Math.abs(parseFloat(afterCancel.styleTop) - START_Y) <= 1, afterCancel.styleTop)
-  const diskCancel = readDiskBoard(ws, seeded.board.entry)
+  const diskCancel = readDiskBoard(art.root(), seeded.board.entry)
   const yCancel = Math.round(Number((diskCancel?.doc?.nodes || []).find((n) => n.id === NODE_ID)?.frame?.y))
   check('取消后磁盘 frame.y 仍是 140', yCancel === START_Y, String(yCancel))
-  check('取消后版本仍是 v1（没有产生任何版本）', readDiskVersion(ws, seeded.board.id).latest === seeded.board.version,
-    String(readDiskVersion(ws, seeded.board.id).latest))
+  check('取消后版本仍是 v1（没有产生任何版本）', readDiskVersion(art.root(), seeded.board.id).latest === seeded.board.version,
+    String(readDiskVersion(art.root(), seeded.board.id).latest))
 
   // 取消之后输入条仍可用：发送键只被「输入为空」禁用，不被上一轮锁住。
   const taRect = await rectOf(win, '.wb-ask-input')
@@ -921,7 +914,7 @@ async function main(win) {
   }, { label: '第二个提案条', timeout: 60000 })
   check('第二个提案条出现且可应用', prop2.present === true && prop2.hasApply === true, JSON.stringify(prop2))
   // 应用之前再确认一次磁盘没变（这一次马上就要落地）。
-  const diskBefore2 = readDiskBoard(ws, seeded.board.entry)
+  const diskBefore2 = readDiskBoard(art.root(), seeded.board.entry)
   const yBefore2 = Math.round(Number((diskBefore2?.doc?.nodes || []).find((n) => n.id === NODE_ID)?.frame?.y))
   check('应用前磁盘 frame.y 仍是 140', yBefore2 === START_Y, String(yBefore2))
 
@@ -945,12 +938,12 @@ async function main(win) {
     `${beforeApply.styleLeft}/${beforeApply.w}x${beforeApply.h} → ${moved.styleLeft}/${moved.w}x${moved.h}`)
 
   const disk = await waitFor(() => {
-    const d = readDiskBoard(ws, seeded.board.entry)
+    const d = readDiskBoard(art.root(), seeded.board.entry)
     if (!d) return null
     const node = (d.doc.nodes || []).find((n) => n.id === NODE_ID)
     return node && Math.round(Number(node.frame?.y)) === TARGET_Y ? { ...d, node } : null
   }, { label: '磁盘 board.json frame.y=240', timeout: 20000 })
-  check('磁盘 artifacts/board-demo/board.json 的 frame.y=240', Math.round(disk.node.frame.y) === TARGET_Y,
+  check('磁盘 board-demo/board.json 的 frame.y=240（源码在全局根下）', Math.round(disk.node.frame.y) === TARGET_Y,
     JSON.stringify(disk.node.frame))
   check('磁盘上 x/w/h 与 seed 一致', disk.node.frame.x === 120 && disk.node.frame.w === 480 && disk.node.frame.h === 320,
     JSON.stringify(disk.node.frame))
@@ -958,9 +951,9 @@ async function main(win) {
     Array.isArray(disk.doc.nodes) && disk.doc.nodes.length === 2 && Array.isArray(disk.doc.edges) && disk.doc.edges.length === 1)
 
   const ver2 = await waitFor(() => {
-    const v = readDiskVersion(ws, seeded.board.id)
+    const v = readDiskVersion(art.root(), seeded.board.id)
     return v.latest >= seeded.board.version + 1 ? v : null
-  }, { label: '版本推进（.artifacts/<id>/meta.json）', timeout: 20000 })
+  }, { label: '版本推进（<root>/<id>/meta.json）', timeout: 20000 })
   check('应用后磁盘版本推进：latest=2', ver2.latest === 2, String(ver2.latest))
   check('v2 版本快照落盘（v2/manifest.json）', ver2.manifestExists === true)
 
@@ -990,14 +983,14 @@ async function main(win) {
   }, { label: '撤销后 top=140', timeout: 30000 })
   check('撤销后画布 top 回到 140', Math.abs(parseFloat(back.styleTop) - START_Y) <= 1, back.styleTop)
   const diskBack = await waitFor(() => {
-    const d = readDiskBoard(ws, seeded.board.entry)
+    const d = readDiskBoard(art.root(), seeded.board.entry)
     if (!d) return null
     const node = (d.doc.nodes || []).find((n) => n.id === NODE_ID)
     return node && Math.round(Number(node.frame?.y)) === START_Y ? { ...d, node } : null
   }, { label: '撤销后磁盘 frame.y=140', timeout: 20000 })
   check('撤销后磁盘 frame.y 回到 140', Math.round(diskBack.node.frame.y) === START_Y, JSON.stringify(diskBack.node.frame))
   const ver3 = await waitFor(() => {
-    const v = readDiskVersion(ws, seeded.board.id)
+    const v = readDiskVersion(art.root(), seeded.board.id)
     return v.latest >= seeded.board.version + 2 ? v : null
   }, { label: '撤销也发布新版本（v3）', timeout: 20000 })
   check('撤销也是一次保存/发布：版本推进到 v3', ver3.latest === 3, String(ver3.latest))

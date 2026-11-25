@@ -25,11 +25,14 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const art = require('./_artifacts_root.cjs')
+const seed = require('./_seed.cjs')
+
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
-const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const goEnv = { ...process.env, HOME: ORIG_HOME }
+// `go run`/`go build` 只出现在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用
+// 临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。e2e 自己不再拼 goEnv。
 
 class Precondition extends Error {}
 
@@ -232,19 +235,11 @@ async function openBoardCard(win, id) {
 }
 
 // —— 临时工作区 + 真实发布链路（seed_canvas 是 test-only 的 Go 助手）——
-function seedTool() {
-  const bin = path.join(makeTemp('hai-canvas-design-e2e-bin-'), 'seed_canvas')
-  execFileSync('go', ['build', '-o', bin, './desktop/app/e2e/native/seed_canvas'], {
-    cwd: REPO, env: goEnv, stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  return bin
-}
-
-function runSeed(bin, args, label) {
+// 构建/运行都在 _seed.cjs：
+// 构建用真实 HOME（Go 模块缓存），运行用临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。
+function runSeed(args, label) {
   try {
-    const out = execFileSync(bin, args, { cwd: REPO, encoding: 'utf8', env: goEnv })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    return JSON.parse(line)
+    return seed.run('seed_canvas', args)
   } catch (e) {
     throw new Precondition(`${label}失败：${e.message}`)
   }
@@ -303,8 +298,7 @@ function liveGeo(win) {
 }
 
 async function main(win, ws) {
-  const seedBin = seedTool()
-  const seeded = runSeed(seedBin, [ws], '种画布产物')
+  const seeded = runSeed([ws], '种画布产物')
   console.log(`  · 工作区 ${ws}`)
   info('seeded', { board: seeded.board.id, phone: seeded.phone.id })
 
@@ -535,7 +529,7 @@ async function main(win, ws) {
   info('视图导航', navLog)
   const sourceHas = (() => {
     try {
-      const src = fs.readFileSync(path.join(ws, seeded.phone.entry), 'utf8')
+      const src = fs.readFileSync(art.sourcePath(art.root(), seeded.phone.entry), 'utf8')
       return /font-size:\s*20px/.test(src)
     } catch {
       return false

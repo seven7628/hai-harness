@@ -45,12 +45,15 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const art = require('./_artifacts_root.cjs')
+const seed = require('./_seed.cjs')
+
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
-const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // Go 工具链要用真实的 HOME（模块缓存/GOCACHE）：应用那边才换成临时 HOME。
-const goEnv = { ...process.env, HOME: ORIG_HOME }
+// `go run`/`go build` 只出现在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用
+// 临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。e2e 自己不再拼 goEnv。
 
 class Precondition extends Error {}
 
@@ -626,27 +629,18 @@ async function closeBoard(win) {
 
 // —— 临时工作区 + 真实发布链路（seed_canvas 是 test-only 的 Go 助手）——
 
-function seedTool() {
-  const bin = path.join(makeTemp('hai-canvas-e2e-bin-'), 'seed_canvas')
-  execFileSync('go', ['build', '-o', bin, './desktop/app/e2e/native/seed_canvas'], {
-    cwd: REPO, env: goEnv, stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  return bin
-}
-
-function runSeed(bin, args, label) {
+// 构建/运行都在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用临时 HOME
+// （全局库根 = <dataDir>/.go-code/artifacts）。
+function runSeed(args, label) {
   try {
-    const out = execFileSync(bin, args, { cwd: REPO, encoding: 'utf8', env: goEnv })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    return JSON.parse(line)
+    return seed.run('seed_canvas', args)
   } catch (e) {
     throw new Precondition(`${label}失败：${e.message}`)
   }
 }
 
 async function main(win) {
-  const seedBin = seedTool()
-  const seeded = runSeed(seedBin, [ws], '种画布产物')
+    const seeded = runSeed([ws], '种画布产物')
   console.log(`  · 工作区 ${ws}`)
   info('seeded', seeded)
 
@@ -830,7 +824,7 @@ async function main(win) {
     String(nudged.nodes.find((n) => n.id === 'n-desktop').worldFrame.x))
 
   const saved = await waitFor(async () => {
-    const doc = await waitSoft(async () => runSeed(seedBin, ['read', ws, seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
+    const doc = await waitSoft(async () => runSeed(['read', seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
     return doc && doc.version > seeded.board.version ? doc : null
   }, { label: '自动保存出版本库新版本', timeout: 45000, interval: 500 })
   info('读回的 board.json', { version: saved.version, schema: saved.schema, sourceSchema: saved.sourceSchema })
@@ -1022,7 +1016,7 @@ async function main(win) {
 
   // 落盘：等自动保存出版本库新版本，再按 board_get 的读序读回 groups / variant。
   const groupSaved = await waitFor(async () => {
-    const doc = await waitSoft(async () => runSeed(seedBin, ['read', ws, seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
+    const doc = await waitSoft(async () => runSeed(['read', seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
     return doc && Array.isArray(doc.groups) && doc.groups.length === 1
       && doc.groups[0].title === 'Hero variants' && doc.groups[0].members.length === 2 ? doc : null
   }, { label: '变体组落盘并可读回', timeout: 45000, interval: 500 })
@@ -1183,7 +1177,7 @@ async function main(win) {
   // 设为基准：写回 groups[0].base（bridge → 真版本库），并转移「基准」标记。
   await clickEl(win, '[data-board-compare-base]', '「设为基准」')
   const baseSaved = await waitFor(async () => {
-    const doc = await waitSoft(async () => runSeed(seedBin, ['read', ws, seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
+    const doc = await waitSoft(async () => runSeed(['read', seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
     const base = doc && doc.groups && doc.groups[0] && doc.groups[0].base
     return base && base.artifactId === seeded.phone.id && base.version === seeded.phone.version ? doc : null
   }, { label: 'groups[0].base 写回 phone 的产物版本', timeout: 45000, interval: 500 })
@@ -1203,8 +1197,8 @@ async function main(win) {
     JSON.stringify(baseMoved.chips.map((c) => ({ id: c.id, current: c.current }))))
 
   // 淘汰：删节点、产物留档、组 prune；撤销一起回来。
-  // 产物版本库在 <ws>/.artifacts/<artifactId>/v<N>/manifest.json（与 readBack 同一口径）。
-  const artifactDir = path.join(ws, '.artifacts', seeded.phone.id)
+  // 产物版本库在 <root>/<artifactId>/v<N>/manifest.json（与 readBack 同一口径）。
+  const artifactDir = art.artifactDir(art.root(), seeded.phone.id)
   const artifactBefore = fs.existsSync(path.join(artifactDir, `v${seeded.phone.version}`, 'manifest.json'))
   await clickEl(win, '[data-board-compare-eliminate]', '「淘汰」')
   const eliminated = await waitFor(async () => {
@@ -1216,7 +1210,7 @@ async function main(win) {
     eliminated.active && eliminated.nodes.length === 1 && eliminated.chips.length === 1,
     JSON.stringify({ nodes: eliminated.nodes.map((n) => n.id), chips: eliminated.chips.map((c) => c.id) }))
   const afterEliminate = await waitFor(async () => {
-    const doc = await waitSoft(async () => runSeed(seedBin, ['read', ws, seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
+    const doc = await waitSoft(async () => runSeed(['read', seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
     // 注意：板上还有一张对比用的非成员卡片，所以数的是 artifact 节点（不是 nodes 总数）。
     const arts = (doc && Array.isArray(doc.nodes) ? doc.nodes : []).filter((n) => n.kind === 'artifact')
     return doc && arts.length === 1 && arts[0].id === 'n-desktop'
@@ -1349,7 +1343,7 @@ async function main(win) {
 
   // 落盘：groups[0].axis=matrix + 8 members + 每格双坐标（Go 的 ValidateBoardDoc 真跑过）。
   const matrixSaved = await waitFor(async () => {
-    const doc = await waitSoft(async () => runSeed(seedBin, ['read', ws, seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
+    const doc = await waitSoft(async () => runSeed(['read', seeded.board.id], '读回 board.json'), { timeout: 15000, interval: 400 })
     const g = doc && doc.groups && doc.groups[0]
     if (!g || g.axis !== 'matrix' || !Array.isArray(g.members) || g.members.length !== 8) return null
     const arts = (doc.nodes || []).filter((n) => n.kind === 'artifact')

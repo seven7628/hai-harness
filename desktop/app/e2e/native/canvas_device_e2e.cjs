@@ -45,12 +45,14 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const seed = require('./_seed.cjs')
+
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
-const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // Go 工具链要用真实的 HOME（模块缓存/GOCACHE）：应用那边才换成临时 HOME。
-const goEnv = { ...process.env, HOME: ORIG_HOME }
+// `go run`/`go build` 只出现在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用
+// 临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。e2e 自己不再拼 goEnv。
 
 class Precondition extends Error {}
 
@@ -466,31 +468,19 @@ function decodeBands(win, tops) {
 
 // —— 临时工作区 + 真实发布链路（seed_canvas 是 test-only 的 Go 助手）——
 
-function seedTool() {
-  const bin = path.join(makeTemp('hai-device-e2e-bin-'), 'seed_canvas')
+// 构建/运行都在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用临时 HOME
+// （全局库根 = <dataDir>/.go-code/artifacts）。
+function runSeed(args, label) {
   try {
-    execFileSync('go', ['build', '-o', bin, './desktop/app/e2e/native/seed_canvas'], {
-      cwd: REPO, env: goEnv, stdio: ['ignore', 'pipe', 'pipe'],
-    })
-  } catch (e) {
-    throw new Precondition(`构建 seed_canvas 失败：${e.message}`)
-  }
-  return bin
-}
-
-function runSeed(bin, args, label) {
-  try {
-    const out = execFileSync(bin, args, { cwd: REPO, encoding: 'utf8', env: goEnv })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    return JSON.parse(line)
+    return seed.run('seed_canvas', args)
   } catch (e) {
     throw new Precondition(`${label}失败：${e.message}`)
   }
 }
 
 /** 按 board_get 的读序读回版本库里最新那份 board.json（schema / viewport / frame）。 */
-function readBoard(bin, wsDir, boardId, entry) {
-  const doc = runSeed(bin, ['read', wsDir, boardId, entry], '读回 board.json')
+function readBoard(boardId, entry) {
+  const doc = runSeed(['read', boardId, entry], '读回 board.json')
   const node = (doc.nodes ?? [])[0] ?? null
   return {
     version: doc.version,
@@ -510,9 +500,9 @@ function readBoard(bin, wsDir, boardId, entry) {
 }
 
 /** 等版本库里出现期望的视口（保存是 1200ms 去抖 + bridge 往返，只能轮询）。 */
-async function waitSavedViewport(bin, wsDir, boardId, entry, want, label, timeout = 30000) {
+async function waitSavedViewport(boardId, entry, want, label, timeout = 30000) {
   return await waitFor(() => {
-    const doc = readBoard(bin, wsDir, boardId, entry)
+    const doc = readBoard(boardId, entry)
     const vp = doc.node?.viewport
     if (!vp) return null
     if (Number(vp.w) !== want.w || Number(vp.h) !== want.h) return null
@@ -623,11 +613,10 @@ const DESKTOP = { preset: 'desktop', label: 'Desktop', w: 1440, h: 900 }
 const frameWidth = (viewportW) => Math.min(400, Math.max(240, Math.round(viewportW * 0.82)))
 
 async function main(win) {
-  const seedBin = seedTool()
-  const seeded = runSeed(seedBin, ['device', ws], '种设备视口产物')
+  const seeded = runSeed(['device', ws], '种设备视口产物')
   const boardId = seeded.board.id
   const boardEntry = seeded.board.entry
-  const read = () => readBoard(seedBin, ws, boardId, boardEntry)
+  const read = () => readBoard(boardId, boardEntry)
   const docH = seeded.docHeight
 
   console.log(`  · 工作区 ${ws}`)
@@ -714,7 +703,7 @@ async function main(win) {
 
   const node = await waitShot(win, { width: PHONE.w, height: docH.narrow }, '手机整页快照（393 × 2600）')
   const n1 = node.nodes[0]
-  const savedPhone = await waitSavedViewport(seedBin, ws, boardId, boardEntry, { w: PHONE.w, h: PHONE.h }, '手机视口落盘')
+  const savedPhone = await waitSavedViewport(boardId, boardEntry, { w: PHONE.w, h: PHONE.h }, '手机视口落盘')
   info('手机快照', `${n1.img.naturalWidth}×${n1.img.naturalHeight}`)
   info('落盘的手机视口', savedPhone.node.viewport)
   info('frame（世界坐标）', n1.worldFrame)
@@ -788,7 +777,7 @@ async function main(win) {
   const vBefore = read()
   info('换预设前版本库', { version: vBefore.version, viewport: vBefore.node.viewport, frame: vBefore.node.frame })
   await applyDevicePreset(win, DESKTOP.preset)
-  const savedDesktop = await waitSavedViewport(seedBin, ws, boardId, boardEntry, { w: DESKTOP.w, h: DESKTOP.h }, '桌面视口落盘')
+  const savedDesktop = await waitSavedViewport(boardId, boardEntry, { w: DESKTOP.w, h: DESKTOP.h }, '桌面视口落盘')
   info('换预设后版本库', {
     version: savedDesktop.version,
     viewport: savedDesktop.node.viewport,
@@ -837,7 +826,7 @@ async function main(win) {
   // 一次 ⌘Z：frame 与 viewport 一起回滚（换预设 = 一条历史）。
   await fitToView(win)
   await realKey(win, 'z', ['meta'])
-  const undone = await waitSavedViewport(seedBin, ws, boardId, boardEntry, { w: PHONE.w, h: PHONE.h }, '一次撤销后回到手机视口')
+  const undone = await waitSavedViewport(boardId, boardEntry, { w: PHONE.w, h: PHONE.h }, '一次撤销后回到手机视口')
   info('一次 ⌘Z 后版本库', { version: undone.version, viewport: undone.node.viewport, frame: undone.node.frame })
   check('一次 ⌘Z 就把视口还原成 393×852（换预设 = 一条历史 / 一次保存单元）',
     undone.node.viewport.w === PHONE.w && undone.node.viewport.h === PHONE.h,
@@ -945,13 +934,13 @@ async function main(win) {
 
   // ⌥ 拖是**一条**历史：一次 ⌘Z 同时回滚画框与视口 → 一次 ⌘⇧Z 再回来。
   await realKey(win, 'z', ['meta'])
-  const altUndone = await waitSavedViewport(seedBin, ws, boardId, boardEntry, { w: PHONE.w, h: PHONE.h }, '⌥ 拖后一次撤销回到 393')
+  const altUndone = await waitSavedViewport(boardId, boardEntry, { w: PHONE.w, h: PHONE.h }, '⌥ 拖后一次撤销回到 393')
   info('⌥ 拖后一次 ⌘Z', { viewport: altUndone.node.viewport, frame: altUndone.node.frame })
   check('一次 ⌘Z 同时回滚 ⌥ 拖的画框与视口（手势 = 一条历史）',
     Math.abs(Number(altUndone.node.frame.w) - Math.round(plainFrame.w)) <= 2,
     JSON.stringify(altUndone.node.frame))
   await realKey(win, 'Z', ['meta', 'shift'])
-  const altRedone = await waitSavedViewport(seedBin, ws, boardId, boardEntry, { w: newW, h: PHONE.h }, '⌘⇧Z 回到 ⌥ 拖的结果')
+  const altRedone = await waitSavedViewport(boardId, boardEntry, { w: newW, h: PHONE.h }, '⌘⇧Z 回到 ⌥ 拖的结果')
   info('⌘⇧Z 之后', { viewport: altRedone.node.viewport, frame: altRedone.node.frame })
   check('⌘⇧Z 回到 ⌥ 拖的结果（重做也是一条历史）',
     Number(altRedone.node.viewport.w) === newW && Math.abs(Number(altRedone.node.frame.w) - newW) <= 2,
@@ -992,7 +981,7 @@ async function main(win) {
     nResp.img.box.w <= nResp.shotBox.w + 0.5 && nResp.img.box.h <= nResp.shotBox.h + 0.5 && nResp.shotOverflowY <= 1,
     JSON.stringify({ img: nResp.img.box, shot: nResp.shotBox, overflowY: nResp.shotOverflowY }))
   check('Responsive：改取景不重截（src 仍没变）', nResp.img.src === srcFit)
-  const vpAfterFit = await waitSavedViewport(seedBin, ws, boardId, boardEntry, { w: newW, h: PHONE.h }, '取景改动后视口不变')
+  const vpAfterFit = await waitSavedViewport(boardId, boardEntry, { w: newW, h: PHONE.h }, '取景改动后视口不变')
   check('改取景不改视口（版本库里仍是 ⌥ 拖出来的宽度）',
     Number(vpAfterFit.node.viewport.w) === newW && Number(vpAfterFit.node.viewport.h) === PHONE.h,
     JSON.stringify(vpAfterFit.node.viewport))
@@ -1000,7 +989,7 @@ async function main(win) {
     vpAfterFit.node.viewport.fit)
   // 显式钉住 Fill：它不是缺省值，重开之后还能读回 Fill 才说明"取景真的进了 schema 2"。
   await applyFit(win, 'fill')
-  const fillSaved = await waitSavedViewport(seedBin, ws, boardId, boardEntry, { w: newW, h: PHONE.h, fit: 'fill' }, 'Fill 落盘')
+  const fillSaved = await waitSavedViewport(boardId, boardEntry, { w: newW, h: PHONE.h, fit: 'fill' }, 'Fill 落盘')
   info('Fill 落盘', fillSaved.node.viewport)
   check('显式 Fill 写进了版本库（fit=fill）', fillSaved.node.viewport.fit === 'fill', fillSaved.node.viewport.fit)
   await shot(win, 'device-fit-fill')

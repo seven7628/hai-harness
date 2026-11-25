@@ -9,24 +9,27 @@
 //
 // 用法：
 //
-//	go run ./desktop/app/e2e/native/seed_compare <workspace>
+//	seed_compare <workspace> [--root DIR]
 //
-// 输出一行 JSON：{board:{id,version,entry}, a:{id,version,entry}, b:{...}}。
+// 落点（全局产物库，Phase 2 口径）：源码 `<root>/<slug>/...`、版本库同根；工作区只作为
+// **来源**（Artifact.WSKey），它自己不再有 `artifacts/` 或 `.artifacts/`。
+//
+// 输出一行 JSON：{root, workspace, board:{id,version,entry}, a:{id,version,entry}, b:{...}}。
 package main
 
 import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/seven7628/hai-harness/artifacts"
+	"github.com/seven7628/hai-harness/desktop/app/e2e/native/internal/seedkit"
 )
 
 const (
-	aEntry     = "artifacts/compare-a/index.html"
-	bEntry     = "artifacts/compare-b/index.html"
-	boardEntry = "artifacts/compare-board/board.json"
+	aEntry     = "compare-a/index.html"
+	bEntry     = "compare-b/index.html"
+	boardEntry = "compare-board/board.json"
 
 	// 页面几何（CSS px）。两个页面尺寸相同、配色不同 —— 对比墙把成员摊到同一条基线上时，
 	// "看起来不一样"必须来自内容，而不是尺寸。
@@ -41,9 +44,11 @@ type seeded struct {
 }
 
 type output struct {
-	Board seeded `json:"board"`
-	A     seeded `json:"a"`
-	B     seeded `json:"b"`
+	Root      string `json:"root"`
+	Workspace string `json:"workspace"`
+	Board     seeded `json:"board"`
+	A         seeded `json:"a"`
+	B         seeded `json:"b"`
 }
 
 func page(title, color, foot string) string {
@@ -59,28 +64,25 @@ func page(title, color, foot string) string {
 `, title, color, pageH-100, color, title, foot)
 }
 
-func openStore(ws string) (*artifacts.Store, string) {
-	wsKey := ws
-	if real, err := filepath.EvalSymlinks(ws); err == nil {
-		wsKey = real
-	}
-	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+// openStore 打开**全局**库根（不再有 `<ws>/.artifacts`）。
+func openStore(root string) *artifacts.Store {
+	st, err := artifacts.Open(root)
 	if err != nil {
 		fail(err)
 	}
-	return st, wsKey
+	return st
 }
 
-func publish(st *artifacts.Store, ws, wsKey, entry, title, html string) seeded {
-	if err := writeFile(ws, entry, []byte(html)); err != nil {
+func publish(st *artifacts.Store, root, wsKey, entry, title, html string) seeded {
+	if err := seedkit.WriteSource(root, entry, []byte(html)); err != nil {
 		fail(err)
 	}
-	files, info, err := artifacts.CollectClosure(ws, entry, artifacts.TypeHTML)
+	files, info, err := artifacts.CollectClosure(root, entry, artifacts.TypeHTML)
 	if err != nil {
 		fail(err)
 	}
 	art, ver, err := st.PublishCollected(artifacts.PublishRequest{
-		WSKey: wsKey, Entry: entry, Type: artifacts.TypeHTML,
+		WSKey: wsKey, Scope: artifacts.ScopeGlobal, Entry: entry, Type: artifacts.TypeHTML,
 		Title: title, Files: files, DeclaredBy: "e2e",
 	}, info.Root)
 	if err != nil {
@@ -90,19 +92,23 @@ func publish(st *artifacts.Store, ws, wsKey, entry, title, html string) seeded {
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: seed_compare <workspace>")
-		os.Exit(2)
-	}
-	ws, err := filepath.Abs(os.Args[1])
+	args, err := seedkit.Parse(os.Args[1:])
 	if err != nil {
 		fail(err)
 	}
-	st, wsKey := openStore(ws)
+	if err := args.Need(1, "seed_compare <workspace> [--root DIR]"); err != nil {
+		fail(err)
+	}
+	wsKey, err := seedkit.Workspace(args.Positional[0])
+	if err != nil {
+		fail(err)
+	}
+	root := args.Root
+	st := openStore(root)
 	defer st.Close()
 
-	a := publish(st, ws, wsKey, aEntry, "Compare Fixture A", page("对比 A", "#1d4ed8", "A"))
-	b := publish(st, ws, wsKey, bEntry, "Compare Fixture B", page("对比 B", "#0f766e", "B"))
+	a := publish(st, root, wsKey, aEntry, "Compare Fixture A", page("对比 A", "#1d4ed8", "A"))
+	b := publish(st, root, wsKey, bEntry, "Compare Fixture B", page("对比 B", "#0f766e", "B"))
 
 	// 两个节点并排、320×240、k=1、无平移：底边中点在屏幕里（P2-5 的探针与拖动都靠它）。
 	// artifact 不带 label：两个未命名节点在 style 轴上会拿到不同的默认风格名，
@@ -140,15 +146,15 @@ func main() {
 	if err := artifacts.ValidateBoardDoc(raw); err != nil {
 		fail(err)
 	}
-	if err := writeFile(ws, boardEntry, raw); err != nil {
+	if err := seedkit.WriteSource(root, boardEntry, raw); err != nil {
 		fail(err)
 	}
-	boardFiles, boardInfo, err := artifacts.CollectClosure(ws, boardEntry, artifacts.TypeBoard)
+	boardFiles, boardInfo, err := artifacts.CollectClosure(root, boardEntry, artifacts.TypeBoard)
 	if err != nil {
 		fail(err)
 	}
 	boardArt, boardVer, err := st.PublishCollected(artifacts.PublishRequest{
-		WSKey: wsKey, Entry: boardEntry, Type: artifacts.TypeBoard,
+		WSKey: wsKey, Scope: artifacts.ScopeGlobal, Entry: boardEntry, Type: artifacts.TypeBoard,
 		Title: "对比交互", Files: boardFiles, DeclaredBy: "e2e",
 	}, boardInfo.Root)
 	if err != nil {
@@ -156,23 +162,17 @@ func main() {
 	}
 
 	out := output{
-		Board: seeded{ID: string(boardArt.ID), Version: boardVer.Version, Entry: boardEntry},
-		A:     a,
-		B:     b,
+		Root:      root,
+		Workspace: wsKey,
+		Board:     seeded{ID: string(boardArt.ID), Version: boardVer.Version, Entry: boardEntry},
+		A:         a,
+		B:         b,
 	}
 	line, err := json.Marshal(out)
 	if err != nil {
 		fail(err)
 	}
 	fmt.Println(string(line))
-}
-
-func writeFile(ws, rel string, raw []byte) error {
-	p := filepath.Join(ws, rel)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(p, raw, 0o644)
 }
 
 func fail(err error) {

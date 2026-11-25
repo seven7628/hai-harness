@@ -32,12 +32,14 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const seed = require('./_seed.cjs')
+
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
-const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // 应用把 HOME 指到临时数据根，但 `go` 不该跟着丢模块缓存（离线机器会卡在下载）。
-const goEnv = { ...process.env, HOME: ORIG_HOME }
+// `go run`/`go build` 只出现在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用
+// 临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。e2e 自己不再拼 goEnv。
 
 class Precondition extends Error {}
 const fails = []
@@ -82,15 +84,8 @@ async function waitFor(fn, { timeout = 30000, label = '条件', interval = 120 }
 
 function seedArtifact(ws) {
   try {
-    const out = execFileSync('go', ['run', './desktop/app/e2e/native/seed', ws], {
-      cwd: REPO,
-      encoding: 'utf8',
-      env: goEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    const parsed = JSON.parse(line)
-    if (!parsed.id || !parsed.version) throw new Error(`种子没有回 id/version：${line}`)
+    const parsed = seed.run('seed', [ws])
+    if (!parsed.id || !parsed.version) throw new Error(`种子没有回 id/version：${JSON.stringify(parsed)}`)
     return parsed
   } catch (e) {
     throw new Precondition(`种产物失败：${e.message}`)

@@ -23,6 +23,9 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const art = require('./_artifacts_root.cjs')
+const seed = require('./_seed.cjs')
+
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
 const ORIG_HOME = process.env.HOME || os.homedir()
@@ -90,15 +93,8 @@ async function waitFor(fn, { timeout = 30000, label = '条件', interval = 150 }
 
 function seedArtifact(ws) {
   try {
-    const out = execFileSync('go', ['run', './desktop/app/e2e/native/seed', ws], {
-      cwd: REPO,
-      encoding: 'utf8',
-      env: goEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    const parsed = JSON.parse(line)
-    if (!parsed.id || !parsed.version) throw new Error(`种子没有回 id/version：${line}`)
+    const parsed = seed.run('seed', [ws])
+    if (!parsed.id || !parsed.version) throw new Error(`种子没有回 id/version：${JSON.stringify(parsed)}`)
     return parsed
   } catch (e) {
     throw new Precondition(`种产物失败：${e.message}`)
@@ -638,14 +634,14 @@ async function run(win) {
   `)
   console.log(`  · 诊断 ${JSON.stringify(diag)}`)
   const verNow = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
-  const diskNow = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
+  const diskNow = fs.readFileSync(art.sourcePath(art.root(), 'e2e/index.html'), 'utf8')
   console.log(`  · toast ${JSON.stringify(toastText)}；版本 ${verNow}；源码含新文案=${diskNow.includes('Hello D2-A')}`)
 
   // 成功判据不靠 UI 自说自话：版本号前移 + **磁盘源码真的变了** + 新版本 blob 一致。
   const afterEdit = await waitFor(async () => {
     const ver = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
     if (!/v2/.test(ver)) return null
-    const disk = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
+    const disk = fs.readFileSync(art.sourcePath(art.root(), 'e2e/index.html'), 'utf8')
     if (!disk.includes('>Hello D2-A<')) return null
     return { ver, disk }
   }, { label: '改稿落盘（v2 + 源码含新文案）', timeout: 20000 })
@@ -675,7 +671,7 @@ async function run(win) {
   const afterUndo = await waitFor(async () => {
     const ver = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
     if (!/v3/.test(ver)) return null
-    const disk = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
+    const disk = fs.readFileSync(art.sourcePath(art.root(), 'e2e/index.html'), 'utf8')
     if (!disk.includes('>Hello Design<')) return null
     return { ver, disk }
   }, { label: '撤销落盘（v3 + 源码回到原文案）', timeout: 20000 })
@@ -727,7 +723,7 @@ async function run(win) {
   const afterBox = await waitFor(async () => {
     const ver = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
     if (!/v4/.test(ver)) return null
-    const disk = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
+    const disk = fs.readFileSync(art.sourcePath(art.root(), 'e2e/index.html'), 'utf8')
     if (!/padding:\s*12px 0px 0px/.test(disk)) return null
     return { ver, disk }
   }, { label: '四边改稿落盘（v4 + padding 简写）', timeout: 20000 })
@@ -820,7 +816,7 @@ async function run(win) {
   const afterToken = await waitFor(async () => {
     const ver = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
     if (!/v5/.test(ver)) return null
-    const disk = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
+    const disk = fs.readFileSync(art.sourcePath(art.root(), 'e2e/index.html'), 'utf8')
     if (!/color:\s*var\(--color-brand\)/.test(disk)) return null
     return { ver, disk }
   }, { label: '令牌写稿落盘（v5 + var(--color-brand)）', timeout: 20000 })
@@ -938,7 +934,7 @@ async function run(win) {
   const afterBatch = await waitFor(async () => {
     const ver = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
     if (!/v6/.test(ver)) return null
-    const disk = fs.readFileSync(path.join(ws, 'artifacts', 'e2e', 'index.html'), 'utf8')
+    const disk = fs.readFileSync(art.sourcePath(art.root(), 'e2e/index.html'), 'utf8')
     const hits = (disk.match(/color:\s*#00ff00/g) || []).length
     return hits === 2 ? { ver, disk, hits } : null
   }, { label: '批量改色落盘（v6 + h1 与 p 都写了 color）', timeout: 20000 })

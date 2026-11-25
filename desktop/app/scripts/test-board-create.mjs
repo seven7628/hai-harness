@@ -78,7 +78,7 @@ await build({
 })
 const app = require(outfile)
 
-const NODE_REF = { artifactId: 'art_0123456789abcdef', version: 3, entry: 'artifacts/landing/index.html' }
+const NODE_REF = { artifactId: 'art_0123456789abcdef', version: 3, entry: 'landing/index.html' }
 
 function docCases() {
   const doc = app.buildCanvasDoc({ title: '落地页 · 画布', ...NODE_REF })
@@ -152,7 +152,7 @@ function labelCases() {
 
 function listCases() {
   const art = (id, type, title) => ({
-    id, type, title, entry: `artifacts/${id}/board.json`, latest: 1, fileCount: 1, totalBytes: 1,
+    id, type, title, entry: `${id}/board.json`, latest: 1, fileCount: 1, totalBytes: 1,
     coverVersion: 0, coverHash: '', updatedAt: '', entryMissing: false,
   })
   const boards = [art('art_board1', 'board', '画布一'), art('art_board2', 'board', '画布二')]

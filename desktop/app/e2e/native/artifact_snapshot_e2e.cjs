@@ -9,7 +9,8 @@
 // 覆盖（每条都对应一个"实现错了就静默退化"的点）：
 //   1. 整页尺寸：393 宽的 5000px 页 → 输出 393×5000（**不是** 393×852 的首屏）；
 //      并且底部的品红标记真的出现在最后一行像素里（真的截到了下半页，不是拉长了一张首屏）；
-//   2. 落盘位置：<ws>/.artifacts/<id>/v<N>/snapshots/<hash>-393x5000@1.webp，字节头与 mime 一致；
+//   2. 落盘位置：<root>/<id>/v<N>/snapshots/<hash>-393x5000@1.webp（root = 全局产物库），
+//      字节头与 mime 一致；源码入口在 <root>/<slug>/index.html；
 //   3. 缓存：第二次 cached:true、同一路径、不新增文件；force 重拍后 cached:false；
 //   4. dpr 2：输出 786×10000（2 倍像素，不是 2 倍视口）；
 //   5. 超长页：40000px → 长边 16384、宽高比不变、scaled:true、**不裁切**；
@@ -25,6 +26,8 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const art = require('./_artifacts_root.cjs')
+
 const APP = path.resolve(__dirname, '..', '..')
 const MODULE = path.join(APP, 'dist-electron', 'artifact-snapshot.js')
 
@@ -33,9 +36,18 @@ const MODULE = path.join(APP, 'dist-electron', 'artifact-snapshot.js')
 // （窗口销毁）就会触发 Electron 的默认行为 —— 整个进程 quit，脚本静默"成功"退出 0。
 app.on('window-all-closed', () => { /* 采集用的一次性窗口，不许把 e2e 进程带走 */ })
 
-// userData 指到临时目录：这条 e2e 不起 bridge、不碰用户 ~/.go-code。
+// 这条 e2e 不起 bridge，所以它必须自己把「全局产物库根」按住：服务读的是
+// `$HOME/.go-code/artifacts`（或 HAI_ARTIFACTS_DIR），不设 HOME 就会往用户真实的
+// `~/.go-code/artifacts` 里写测试快照 —— 既是污染，也会让断言命中上一轮留下的文件。
+const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'snap-e2e-data-'))
+process.env.HOME = DATA_DIR
+process.env.HAI_DATA_DIR = DATA_DIR
 const USERDATA = fs.mkdtempSync(path.join(os.tmpdir(), 'snap-e2e-userdata-'))
 app.setPath('userData', USERDATA)
+try {
+  // Electron 的 home 来自 OS，而不是 process.env；两条都按住才是同一个根。
+  app.setPath('home', DATA_DIR)
+} catch { /* 老 Electron 不允许改 home：process.env.HOME 已经换了 */ }
 
 const fails = []
 function check(label, cond, detail = '') {
@@ -58,13 +70,14 @@ html,body{margin:0;padding:0;background:#ffffff}
 </body></html>`
 }
 
-function seed(ws, artifactId, version, entry, html) {
-  const entryAbs = path.join(ws, entry)
+/** 造一份源码 + 一个版本库条目（源码在 <root>/<slug>/，manifest 在 <root>/<id>/v<N>/）。 */
+function seed(root, artifactId, version, entry, html) {
+  const entryAbs = art.sourcePath(root, entry)
   fs.mkdirSync(path.dirname(entryAbs), { recursive: true })
   fs.writeFileSync(entryAbs, html)
-  const dir = path.join(ws, '.artifacts', artifactId, `v${version}`)
+  const dir = art.versionDir(root, artifactId, version)
   fs.mkdirSync(dir, { recursive: true })
-  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+  fs.writeFileSync(art.manifestPath(root, artifactId, version), JSON.stringify({
     artifact_id: artifactId, version, version_id: 'e2e', entry, files: { [entry]: 'deadbeef' }, total_bytes: html.length, kind: 'snapshot',
   }))
   return entryAbs
@@ -115,14 +128,17 @@ app.whenReady().then(async () => {
     return
   }
   const snap = require(MODULE)
+  // 工作区仍然要传（bridge 用它记 provenance），但产物库/源码树只认全局根。
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'snap-e2e-'))
+  const ROOT = art.root()
   const ID = 'art_0123456789abcdef'
-  const ENTRY = 'artifacts/landing/index.html'
+  const ENTRY = 'landing/index.html'
+  check('全局库根在临时 HOME 下', ROOT.startsWith(DATA_DIR + path.sep), `${ROOT} vs ${DATA_DIR}`)
 
   try {
     // —— 1/2. 整页 + 落盘 ——
     console.log('\n[1] 整页尺寸与落盘')
-    seed(ws, ID, 1, ENTRY, longPage(4600)) // 400 + 4600 = 5000
+    seed(ROOT, ID, 1, ENTRY, longPage(4600)) // 400 + 4600 = 5000
     const base = { workspace: ws, artifactId: ID, version: 1, entry: ENTRY, viewport: { w: 393, h: 852 } }
     const first = await snap.captureSnapshot(base)
     if (!first.ok) {
@@ -135,8 +151,9 @@ app.whenReady().then(async () => {
       check('scale = 1、scaled = false', first.scale === 1 && first.scaled === false, `${first.scale}/${first.scaled}`)
       check('mime 是 webp（优先格式）', first.mime === 'image/webp', first.mime)
       check('cached = false（首次）', first.cached === false)
-      check('路径在 <ws>/.artifacts/<id>/v1/snapshots 下',
-        first.path.startsWith(path.join(ws, '.artifacts', ID, 'v1', 'snapshots') + path.sep), first.path)
+      check('路径在 <root>/<id>/v1/snapshots 下',
+        first.path.startsWith(art.snapshotsDir(ROOT, ID, 1) + path.sep), first.path)
+      check('路径不在工作区里', !first.path.startsWith(ws + path.sep), first.path)
       check('文件名是 <hash>-393x5000@1.<ext>', /[0-9a-f]{16}-393x5000@1\.(webp|png|jpg)$/.test(path.basename(first.path)), path.basename(first.path))
       const bytes = fs.readFileSync(first.path)
       check('磁盘字节数 = 回执 bytes', bytes.length === first.bytes, `${bytes.length} vs ${first.bytes}`)
@@ -186,7 +203,7 @@ app.whenReady().then(async () => {
 
     // —— 5. 超长页 ——
     console.log('\n[4] 超长页：长边封顶 16320（16384 会撞 GPU 纹理上限截出空图），宽高比不变，不裁切')
-    seed(ws, ID, 2, ENTRY, longPage(39600)) // 40000
+    seed(ROOT, ID, 2, ENTRY, longPage(39600)) // 40000
     const long = await snap.captureSnapshot({ ...base, version: 2 })
     check('超长页 ok', long.ok === true, long.ok ? '' : `${long.code}: ${long.message}`)
     if (long.ok) {
@@ -203,7 +220,7 @@ app.whenReady().then(async () => {
     const cases = [
       ['version 0', { ...base, version: 0 }, 'BAD_REQUEST'],
       ['entry ..', { ...base, entry: '../evil.html' }, 'ENTRY_OUTSIDE'],
-      ['entry 不在这一版', { ...base, entry: 'artifacts/other.html' }, 'ENTRY_MISSING'],
+      ['entry 不在这一版', { ...base, entry: 'other/index.html' }, 'ENTRY_MISSING'],
       ['视口过窄', { ...base, viewport: { w: 100, h: 852 } }, 'VIEWPORT_UNSUPPORTED'],
       ['capture=viewport', { ...base, viewport: { w: 393, h: 852, capture: 'viewport' } }, 'UNSUPPORTED'],
     ]
@@ -219,7 +236,7 @@ app.whenReady().then(async () => {
       requests: [
         { artifactId: ID, version: 1, entry: ENTRY, viewport: { w: 393, h: 852 } },
         { artifactId: ID, version: 1, entry: ENTRY, viewport: { w: 393, h: 852, dpr: 1, fit: 'fit' } },
-        { artifactId: ID, version: 1, entry: 'artifacts/missing.html', viewport: { w: 393, h: 852 } },
+        { artifactId: ID, version: 1, entry: 'missing/index.html', viewport: { w: 393, h: 852 } },
       ],
     })
     check('批量 ok', batch.ok === true, batch.ok ? '' : batch.message)
@@ -235,7 +252,7 @@ app.whenReady().then(async () => {
 
     // —— 8. prune ——
     console.log('\n[7] prune 只删本服务写的文件')
-    const snapDir = path.join(ws, '.artifacts', ID, 'v1', 'snapshots')
+    const snapDir = art.snapshotsDir(ROOT, ID, 1)
     const foreign = path.join(snapDir, 'notes.txt')
     fs.writeFileSync(foreign, 'keep me')
     const pruned = await snap.pruneSnapshots(ws, 1, { keepKeys: [] })

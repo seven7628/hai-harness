@@ -64,7 +64,7 @@ function artNode(id, opts = {}) {
     artifact: {
       artifactId: opts.artifactId ?? `art_${id}`,
       version: opts.version ?? 1,
-      entry: opts.entry ?? `artifacts/${id}/index.html`,
+      entry: opts.entry ?? `${id}/index.html`,
       display: 'snapshot',
       ...(vp ? { viewport: vp } : {}),
       ...(opts.label !== undefined ? { label: opts.label } : {}),
@@ -171,7 +171,7 @@ try {
     const b = artNode('n_b', {
       x: 468, y: 200, label: '冷色', variant: { groupId: 'vg_a', style: '冷色' }, viewport: { w: 390, h: 844 },
     })
-    const g = styleGroup(['n_a', 'n_b'], { base: { artifactId: 'art_n_a', version: 1, entry: 'artifacts/n_a/index.html' } })
+    const g = styleGroup(['n_a', 'n_b'], { base: { artifactId: 'art_n_a', version: 1, entry: 'n_a/index.html' } })
     const doc = makeBoard([a, b, elNode('card1')], [g])
     const before = clone(doc)
     const r = vm.expandStyleGroupToMatrix(doc, 'vg_a')
@@ -211,7 +211,7 @@ try {
     assert(rowWarm.every((n) => n.artifact.artifactId === 'art_n_a'), '第 1 行 4 格都是同一个 artifactId')
     assert(rowCool.every((n) => n.artifact.artifactId === 'art_n_b'), '第 2 行 4 格都是同一个 artifactId')
     assert(rowWarm.every((n) => n.artifact.version === 1), '第 1 行 4 格版本相同（pinned v1）')
-    assert(rowWarm.every((n) => n.artifact.entry === 'artifacts/n_a/index.html'), '第 1 行 4 格 entry 相同')
+    assert(rowWarm.every((n) => n.artifact.entry === 'n_a/index.html'), '第 1 行 4 格 entry 相同')
     assert(rowWarm.every((n) => n.artifact.label === '暖色'), '第 1 行 4 格 label 相同')
     assert(rowWarm.every((n) => n.artifact.display === 'snapshot'), '第 1 行 4 格 display 相同')
     eq(rowWarm.map(w), [390, 744, 1280, 1440], '第 1 行视口宽 = 四列宽')

@@ -347,7 +347,7 @@ function askCases() {
     scene,
     selection: ['el-pretrain'],
     instruction: '把标题改成蓝色',
-    artifact: { artifactId: 'art_1', entry: 'artifacts/wb/whiteboard.json' },
+    artifact: { artifactId: 'art_1', entry: 'wb/whiteboard.json' },
   })
   assert(!artifactPrompt.includes('{"op":'), 'artifact prompt 不得包含 ops DSL')
   assert(!artifactPrompt.includes('add 必须带完整元素'), 'artifact prompt 不得教 add 元素语法')

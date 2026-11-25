@@ -23,6 +23,7 @@
     "e2e:toast-overlay:native": "electron e2e/native/toast_overlay_e2e.cjs",
     "e2e:artifacts-overlay:native": "electron e2e/native/artifacts_page_overlay_e2e.cjs",
     "e2e:artifact-delete:native": "electron e2e/native/artifact_delete_e2e.cjs",
+    "e2e:global-artifacts:native": "electron e2e/native/global_artifacts_e2e.cjs",
     "e2e:artifact-snapshot:native": "electron e2e/native/artifact_snapshot_e2e.cjs",
     "e2e:artifact-design:native": "electron e2e/native/artifact_design_e2e.cjs",
     "e2e:artifact-design-toolbar:native": "electron e2e/native/artifact_design_toolbar_e2e.cjs",

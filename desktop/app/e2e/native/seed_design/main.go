@@ -13,7 +13,10 @@
 //  3. PublishStamped 走版本库唯一的写序（stamp → 注册表 → blob → manifest → nidmap）；
 //  4. 输出 {id, version, entry, boards}，e2e 拿它当断言的期望值（而不是自己再猜一遍）。
 //
-// 用法：go run ./desktop/app/e2e/native/seed_design <workspace>
+// 落点（全局产物库，Phase 2 口径）：源码 `<root>/studio/...`、版本库同根；工作区只作为
+// **来源**（Artifact.WSKey），它自己不再有 `artifacts/` 或 `.artifacts/`。
+//
+// 用法：seed_design <workspace> [--root DIR]
 // 输出：一行 JSON 到 stdout（失败走 stderr + 非 0 退出码）。
 package main
 
@@ -21,12 +24,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/seven7628/hai-harness/artifacts"
+	"github.com/seven7628/hai-harness/desktop/app/e2e/native/internal/seedkit"
 )
 
-// 产物布局（工作区相对 posix，与 manifest 键同一坐标系）。
+// 产物布局（**全局根相对** posix，与 manifest 键同一坐标系：`<slug>/...`，无 artifacts/ 前缀）。
 const (
 	designEntry = "studio/boards/home.html"
 	designTitle = "Studio E2E"
@@ -98,35 +101,21 @@ var seedFiles = map[string]string{
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: seed_design <workspace>")
-		os.Exit(2)
-	}
-	ws, err := filepath.Abs(os.Args[1])
+	args, err := seedkit.Parse(os.Args[1:])
 	if err != nil {
 		fail(err)
 	}
-	wsKey := ws
-	if real, err := filepath.EvalSymlinks(ws); err == nil {
-		wsKey = real
+	if err := args.Need(1, "seed_design <workspace> [--root DIR]"); err != nil {
+		fail(err)
 	}
-	// 全局产物库（e2e 的 HOME 是临时的，天然隔离到 $TMP/.go-code/artifacts）。
-	root, err := artifacts.DefaultGlobalRoot()
+	wsKey, err := seedkit.Workspace(args.Positional[0])
 	if err != nil {
 		fail(err)
 	}
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		fail(err)
-	}
+	root := args.Root
 	// ① 源码落盘（顺序不重要：闭包收集读的是磁盘）。
-	for rel, body := range seedFiles {
-		abs := filepath.Join(root, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			fail(err)
-		}
-		if err := os.WriteFile(abs, []byte(body), 0o644); err != nil {
-			fail(err)
-		}
+	if err := seedkit.WriteSourceTree(root, seedFiles); err != nil {
+		fail(err)
 	}
 	// ② 递归闭包（design = 产物根下递归；boards/assets/ 与两个 json 必须在同一版里）。
 	files, info, err := artifacts.CollectClosure(root, designEntry, artifacts.TypeDesign)
@@ -164,10 +153,12 @@ func main() {
 		fail(err)
 	}
 	out, _ := json.Marshal(map[string]any{
-		"id":      string(art.ID),
-		"version": ver.Version,
-		"entry":   designEntry,
-		"boards":  boards,
+		"root":      root,
+		"workspace": wsKey,
+		"id":        string(art.ID),
+		"version":   ver.Version,
+		"entry":     designEntry,
+		"boards":    boards,
 	})
 	fmt.Println(string(out))
 }

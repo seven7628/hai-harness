@@ -94,11 +94,11 @@ const st = () => useWhiteboardStore.getState()
 
 const reqA = {
   workspace: '/ws', artifactId: 'art_a', version: 1,
-  entry: 'artifacts/a/whiteboard.json', srcPath: 'artifact:art_a',
+  entry: 'a/whiteboard.json', srcPath: 'artifact:art_a',
 }
 const reqB = {
   workspace: '/ws', artifactId: 'art_b', version: 1,
-  entry: 'artifacts/b/whiteboard.json', srcPath: 'artifact:art_b',
+  entry: 'b/whiteboard.json', srcPath: 'artifact:art_b',
 }
 const sceneA = {
   schema: 1, title: 'A',

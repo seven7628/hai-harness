@@ -63,7 +63,7 @@ let dispatchEvent = () => {}
 let nonce = 'nX'
 let selectionInfo = {
   selector: 'h1',
-  dataSrc: 'artifacts/page/index.html:4:3',
+  dataSrc: 'page/index.html:4:3',
   tag: 'h1',
   text: 'Hello',
   textEditable: true,
@@ -253,7 +253,7 @@ function reset() {
   useBoardStore.setState({
     open: true,
     ready: true,
-    source: { workspace: '/ws', artifactId: 'art_board', version: 1, entry: 'artifacts/b.json', srcPath: 'artifact:art_board' },
+    source: { workspace: '/ws', artifactId: 'art_board', version: 1, entry: 'b/board.json', srcPath: 'artifact:art_board' },
     board: {
       schema: 2,
       title: 'B',
@@ -262,7 +262,7 @@ function reset() {
         id: 'n1',
         kind: 'artifact',
         frame: { x: 100, y: 100, w: 390, h: 844 },
-        artifact: { artifactId: 'art_x', version: 1, entry: 'artifacts/page/index.html', viewport: { w: 390, h: 844, dpr: 1, fit: 'responsive', capture: 'full' } },
+        artifact: { artifactId: 'art_x', version: 1, entry: 'page/index.html', viewport: { w: 390, h: 844, dpr: 1, fit: 'responsive', capture: 'full' } },
       }],
       edges: [],
     },
@@ -359,7 +359,7 @@ reset()
 {
   await enterDesign()
   // 旧版本的快照（版本回写后必须失效，不能让旧图冒充新版本）
-  useBoardStore.setState({ snapshots: { 'art_x|artifacts/page/index.html|390x844|light': { dataUrl: 'data:old', width: 390, height: 844, documentHeight: 844, dpr: 1, at: 1 } } })
+  useBoardStore.setState({ snapshots: { 'art_x|page/index.html|390x844|light': { dataUrl: 'data:old', width: 390, height: 844, documentHeight: 844, dpr: 1, at: 1 } } })
   const ops = [{ op: 'setStyle', selector: 'h1', prop: 'font-size', value: '32px' }]
   const apply = await useAppStore.getState().applyArtifactDesignOps(SRC, ops)
   eq({ ok: apply.ok, version: apply.version }, { ok: true, version: 2 }, '提交成功并回到新版本号')
@@ -468,7 +468,7 @@ reset()
   useBoardStore.setState((s) => ({
     board: { ...s.board, nodes: s.board.nodes.map((n) => ({ ...n, artifact: { ...n.artifact, version: 0 } })) },
     artifactNodeMeta: { n1: { latest: 1 } },
-    snapshots: { 'art_x|artifacts/page/index.html|390x844|light': { dataUrl: 'data:old', width: 390, height: 844, documentHeight: 844, dpr: 1, at: 1 } },
+    snapshots: { 'art_x|page/index.html|390x844|light': { dataUrl: 'data:old', width: 390, height: 844, documentHeight: 844, dpr: 1, at: 1 } },
   }))
   await enterDesign()
   const r = await useAppStore.getState().applyArtifactDesignOps(SRC, [{ op: 'setStyle', selector: 'h1', prop: 'color', value: 'blue' }])

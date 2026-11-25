@@ -215,7 +215,7 @@ function wireCases() {
 const keyOf = (version = 3) => ({
   artifactId: 'art_a',
   version,
-  entry: 'artifacts/a/index.html',
+  entry: 'a/index.html',
   viewport: { w: 390, h: 844, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 },
   scheme: 'light',
 })
@@ -413,10 +413,10 @@ async function openCases() {
     nodeId: 'n1',
     artifactId: 'art_a',
     version: 3,
-    entry: 'artifacts/a/index.html',
+    entry: 'a/index.html',
     viewport: { w: 390, h: 844 },
   }
-  const SIGNED = 'http://127.0.0.1:54321/ws/art_a/3/<sig>/artifacts/a/index.html?e=1732'
+  const SIGNED = 'http://127.0.0.1:54321/ws/art_a/3/<sig>/a/index.html?e=1732'
   const calls = []
   const deps = (over = {}) => ({
     resolve: async () => { calls.push('resolve'); return over.resolve ?? { ok: true, target } },
@@ -432,7 +432,7 @@ async function openCases() {
   eq(good.request.replace, true, 'replace: true（单视图就地切换，I1）')
   eq(good.request.viewport, { w: 390, h: 844 }, 'viewport 用设计视口（I7 的排版宽高）')
   eq(good.request.rect, { x: 261, y: 308, width: 390, height: 844 }, 'rect 取整成 {x,y,width,height}')
-  eq([good.request.workspace, good.request.artifactId, good.request.version, good.request.entry], ['/ws', 'art_a', 3, 'artifacts/a/index.html'], '归属字段逐字透传')
+  eq([good.request.workspace, good.request.artifactId, good.request.version, good.request.entry], ['/ws', 'art_a', 3, 'a/index.html'], '归属字段逐字透传')
   eq(good.request.nodeId, 'n1', 'nodeId 带上（主进程的事件/日志用）')
   eq(good.request.srcPath, 'artifact:art_a@v3', 'srcPath 与 Design Mode 同一口径')
   assert(!JSON.stringify(good.request).includes('file://'), '不会出现 file:// 之类的自造地址')

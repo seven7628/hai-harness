@@ -8,20 +8,22 @@
 // 假数据，e2e 会在 FocusView 那一步浪费大量时间。这里与 seed_whiteboard 同一套：
 // 源码落盘 → CollectClosure → PublishCollected。
 //
-// 输出一行 JSON：{board:{id,version,entry}, page:{id,version,entry}}。
+// 落点（全局产物库，Phase 2 口径）：源码 `<root>/<slug>/...`，版本库同根；工作区只作为
+// **来源**（Artifact.WSKey），它自己不再有 `artifacts/` 或 `.artifacts/`。
+//
+// 输出一行 JSON：{root, workspace, board:{id,version,entry}, page:{id,version,entry}}。
 package main
 
 import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/seven7628/hai-harness/artifacts"
+	"github.com/seven7628/hai-harness/desktop/app/e2e/native/internal/seedkit"
 )
 
 const (
-	// 全局相对 entry（源码在 <globalRoot>/<slug>/，不再有 artifacts/ 前缀）。
 	pageEntry  = "board-page/index.html"
 	boardEntry = "board-demo/board.json"
 )
@@ -33,31 +35,25 @@ type seeded struct {
 }
 
 type output struct {
-	Board seeded `json:"board"`
-	Page  seeded `json:"page"`
+	Root      string `json:"root"`
+	Workspace string `json:"workspace"`
+	Board     seeded `json:"board"`
+	Page      seeded `json:"page"`
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: seed_board <workspace>")
-		os.Exit(2)
-	}
-	ws, err := filepath.Abs(os.Args[1])
+	args, err := seedkit.Parse(os.Args[1:])
 	if err != nil {
 		fail(err)
 	}
-	wsKey := ws
-	if real, err := filepath.EvalSymlinks(ws); err == nil {
-		wsKey = real
+	if err := args.Need(1, "seed_board <workspace> [--root DIR]"); err != nil {
+		fail(err)
 	}
-	// 全局产物库（e2e 的 HOME 是临时的，天然隔离到 $TMP/.go-code/artifacts）。
-	root, err := artifacts.DefaultGlobalRoot()
+	wsKey, err := seedkit.Workspace(args.Positional[0])
 	if err != nil {
 		fail(err)
 	}
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		fail(err)
-	}
+	root := args.Root
 	st, err := artifacts.Open(root)
 	if err != nil {
 		fail(err)
@@ -72,7 +68,7 @@ func main() {
 </head>
 <body><h1 id="hero">Board Page v1</h1><p>FocusView 从这里进入 Design Mode。</p></body></html>
 `)
-	if err := writeFile(root, pageEntry, page); err != nil {
+	if err := seedkit.WriteSource(root, pageEntry, page); err != nil {
 		fail(err)
 	}
 	pageFiles, pageInfo, err := artifacts.CollectClosure(root, pageEntry, artifacts.TypeHTML)
@@ -127,7 +123,7 @@ func main() {
 	if err := artifacts.ValidateBoardDoc(raw); err != nil {
 		fail(fmt.Errorf("%s: %w", boardEntry, err))
 	}
-	if err := writeFile(root, boardEntry, raw); err != nil {
+	if err := seedkit.WriteSource(root, boardEntry, raw); err != nil {
 		fail(err)
 	}
 	boardFiles, boardInfo, err := artifacts.CollectClosure(root, boardEntry, artifacts.TypeBoard)
@@ -143,21 +139,15 @@ func main() {
 	}
 
 	line, err := json.Marshal(output{
-		Board: seeded{ID: string(boardArt.ID), Version: boardVer.Version, Entry: boardEntry},
-		Page:  seeded{ID: string(pageArt.ID), Version: pageVer.Version, Entry: pageEntry},
+		Root:      root,
+		Workspace: wsKey,
+		Board:     seeded{ID: string(boardArt.ID), Version: boardVer.Version, Entry: boardEntry},
+		Page:      seeded{ID: string(pageArt.ID), Version: pageVer.Version, Entry: pageEntry},
 	})
 	if err != nil {
 		fail(err)
 	}
 	fmt.Println(string(line))
-}
-
-func writeFile(root, rel string, raw []byte) error {
-	abs := filepath.Join(root, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(abs, raw, 0o644)
 }
 
 func fail(err error) {

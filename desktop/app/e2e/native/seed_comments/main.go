@@ -4,12 +4,15 @@
 //     为什么刻意用 schema 2：e2e 要证明两件事 —— 旧板能打开、且**打开不改写**；第一次
 //     保存才升成 schema 3。
 //  2. `read` 子命令按 board_get 的同一读序把 board.json 读回来，输出
-//     {version, schema, comments, hasComments, sourceSchema}。
+//     {root, version, schema, comments, hasComments, sourceSchema}。
 //     `hasComments` 是"键存在"的判据（不是"数组非空"）：契约要求空 comments 在写盘时被
 //     省略，所以"删光评论之后"必须是**没有这个键**，而不是 `"comments":[]`。
 //
 // 与 seed_board / seed_canvas 同一套：源码落盘 → CollectClosure → PublishCollected
-// （走真实发布链路，不手写 .artifacts 的 meta）。
+// （走真实发布链路，不手写 meta.json）。
+//
+// 落点（全局产物库，Phase 2 口径）：源码 `<root>/<slug>/...`、版本库同根；工作区只作为
+// **来源**（Artifact.WSKey）。`read` 不再需要工作区：版本库与源码树都在全局根下。
 //
 // 输出一行 JSON。
 package main
@@ -21,6 +24,7 @@ import (
 	"path/filepath"
 
 	"github.com/seven7628/hai-harness/artifacts"
+	"github.com/seven7628/hai-harness/desktop/app/e2e/native/internal/seedkit"
 )
 
 const boardEntry = "board-comments/board.json"
@@ -32,42 +36,34 @@ type seeded struct {
 }
 
 func main() {
-	if len(os.Args) >= 2 && os.Args[1] == "read" {
-		if len(os.Args) < 4 {
-			fmt.Fprintln(os.Stderr, "usage: seed_comments read <workspace> <boardId> [entry]")
-			os.Exit(2)
+	args, err := seedkit.Parse(os.Args[1:])
+	if err != nil {
+		fail(err)
+	}
+	rest := args.Positional
+	if len(rest) > 0 && rest[0] == "read" {
+		rest = rest[1:]
+		if len(rest) < 1 || len(rest) > 2 {
+			fail(fmt.Errorf("usage: seed_comments read <boardId> [entry]"))
 		}
 		entry := boardEntry
-		if len(os.Args) >= 5 {
-			entry = os.Args[4]
+		if len(rest) == 2 {
+			entry = rest[1]
 		}
-		readBack(os.Args[2], os.Args[3], entry)
+		readBack(args.Root, rest[0], entry)
 		return
 	}
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: seed_comments <workspace> | seed_comments read <workspace> <boardId> [entry]")
-		os.Exit(2)
+	if len(rest) != 1 {
+		fail(fmt.Errorf("usage: seed_comments <workspace> | seed_comments read <boardId> [entry]"))
 	}
-	seed(os.Args[1])
+	wsKey, err := seedkit.Workspace(rest[0])
+	if err != nil {
+		fail(err)
+	}
+	seed(args.Root, wsKey)
 }
 
-func seed(wsArg string) {
-	ws, err := filepath.Abs(wsArg)
-	if err != nil {
-		fail(err)
-	}
-	wsKey := ws
-	if real, err := filepath.EvalSymlinks(ws); err == nil {
-		wsKey = real
-	}
-	// 全局产物库（e2e 的 HOME 是临时的，天然隔离到 $TMP/.go-code/artifacts）。
-	root, err := artifacts.DefaultGlobalRoot()
-	if err != nil {
-		fail(err)
-	}
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		fail(err)
-	}
+func seed(root, wsKey string) {
 	st, err := artifacts.Open(root)
 	if err != nil {
 		fail(err)
@@ -101,7 +97,7 @@ func seed(wsArg string) {
 	if err := artifacts.ValidateBoardDoc(raw); err != nil {
 		fail(fmt.Errorf("%s: %w", boardEntry, err))
 	}
-	if err := writeFile(root, boardEntry, raw); err != nil {
+	if err := seedkit.WriteSource(root, boardEntry, raw); err != nil {
 		fail(err)
 	}
 	files, info, err := artifacts.CollectClosure(root, boardEntry, artifacts.TypeBoard)
@@ -109,14 +105,16 @@ func seed(wsArg string) {
 		fail(err)
 	}
 	art, ver, err := st.PublishCollected(artifacts.PublishRequest{
-		WSKey: wsKey, Entry: boardEntry, Type: artifacts.TypeBoard,
+		WSKey: wsKey, Scope: artifacts.ScopeGlobal, Entry: boardEntry, Type: artifacts.TypeBoard,
 		Title: "评论验收板", Files: files, DeclaredBy: "e2e",
 	}, info.Root)
 	if err != nil {
 		fail(err)
 	}
 	line, err := json.Marshal(map[string]any{
-		"board": seeded{ID: string(art.ID), Version: ver.Version, Entry: boardEntry},
+		"root":      root,
+		"workspace": wsKey,
+		"board":     seeded{ID: string(art.ID), Version: ver.Version, Entry: boardEntry},
 	})
 	if err != nil {
 		fail(err)
@@ -127,12 +125,8 @@ func seed(wsArg string) {
 // readBack 按 board_get 的**同一读序**把文档读回来：meta.json 的 latest → v<N>/manifest.json
 // 的 files 表 → blobs/<hash>。刻意不 artifacts.Open：e2e 运行时 bridge 正开着同一个版本库，
 // Open 会重放 journal（那是写路径的一部分），只读验收工具不该参与别人的日志重放。
-func readBack(_ string, boardID, entry string) {
-	artRoot, err := artifacts.DefaultGlobalRoot()
-	if err != nil {
-		fail(err)
-	}
-	root := filepath.Join(artRoot, boardID)
+func readBack(globalRoot, boardID, entry string) {
+	root := filepath.Join(globalRoot, boardID)
 	var meta struct {
 		Latest int `json:"latest"`
 	}
@@ -152,7 +146,7 @@ func readBack(_ string, boardID, entry string) {
 	if !ok || len(hash) < 2 {
 		fail(fmt.Errorf("v%d 里没有 %s", meta.Latest, entry))
 	}
-	raw, err := os.ReadFile(filepath.Join(artRoot, "blobs", hash[:2], hash))
+	raw, err := os.ReadFile(filepath.Join(globalRoot, "blobs", hash[:2], hash))
 	if err != nil {
 		fail(err)
 	}
@@ -195,18 +189,14 @@ func readBack(_ string, boardID, entry string) {
 		})
 	}
 	out := map[string]any{
+		"root":        globalRoot,
 		"version":     meta.Latest,
 		"schema":      doc.Schema,
 		"hasComments": hasComments,
 		"comments":    comments,
 	}
 	// 源码树那份（产品保存时写的就是它）：schema 也是 3 才算没降级。
-	// 源码在全局根下（entry 全局相对）。
-	srcRoot, rerr := artifacts.DefaultGlobalRoot()
-	if rerr != nil {
-		fail(rerr)
-	}
-	if srcRaw, err := os.ReadFile(filepath.Join(srcRoot, filepath.FromSlash(entry))); err == nil {
+	if srcRaw, err := os.ReadFile(filepath.Join(globalRoot, filepath.FromSlash(entry))); err == nil {
 		var src struct {
 			Schema int `json:"schema"`
 		}
@@ -232,14 +222,6 @@ func readJSON(p string, dst any) error {
 		return err
 	}
 	return json.Unmarshal(raw, dst)
-}
-
-func writeFile(root, rel string, raw []byte) error {
-	abs := filepath.Join(root, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(abs, raw, 0o644)
 }
 
 func fail(err error) {

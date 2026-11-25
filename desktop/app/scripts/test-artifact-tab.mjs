@@ -92,6 +92,8 @@ await build({
 const artifactBoards = require(boardFile)
 
 const WS = '/mock/ws'
+// 全局产物库根（Phase 2）：`$HOME/.go-code/artifacts`。列表/回执里的 root 就是它。
+const ROOT = '/mock/home/.go-code/artifacts'
 const ID = 'art_3f9a2c1b'
 
 function reset() {
@@ -239,7 +241,13 @@ async function stalenessCases(stalenessOf) {
 //   · 只认打开时写下的 meta → 用户改名后标签永远叫旧名字；
 //   · meta 里压根没写 title（从卡片/画板点进来时不带 title）→ 退化成 i18n 的「产物」；
 //   · 反过来只认列表 → 列表还没拉到（重启恢复 / 别的会话）时连上次的名字都丢了。
-const TITLE_ITEM = (title) => ({ id: ID, title, entry: 'index.html', type: 'html', latest: 3, fileCount: 1, totalBytes: 0, coverVersion: 0, coverHash: '' })
+// 条目形状按 Phase 2（全局库）：entry 是全局相对 `<slug>/…`，`workspace` 是**来源**工作区
+// （第一次发布时记录，跨工作区发布不覆盖），`root` 是全局库根 —— 卡片上的来源 badge 用它。
+const TITLE_ITEM = (title) => ({
+  id: ID, title, entry: 'landing/index.html', type: 'html', latest: 3,
+  fileCount: 1, totalBytes: 0, coverVersion: 0, coverHash: '',
+  workspace: WS, root: ROOT,
+})
 
 async function titleCases(tabTitleOf) {
   const FB = '产物'
@@ -295,9 +303,9 @@ async function titleCases(tabTitleOf) {
   const renamed = await useAppStore.getState().renameArtifact(ID, 'Landing 2026')
   assert(renamed.ok && calls.rename[0]?.title === 'Landing 2026',
     `改名要真的发给 bridge：实际 ${JSON.stringify(calls.rename)}`)
-  // ⑩b 请求里必须带**当前工作区**：产物版本库在 `<ws>/.artifacts/`，bridge 的
-  //     artifact_cmd_rename 缺 workspace 直接 BAD_REQUEST —— 少这一个字段，用户看到的就是
-  //     「改名/删除失败：workspace 为空（产物命令必须绑定工作区）」。
+  // ⑩b 请求里必须带**当前工作区**：产物库已经是全局的（`<root>/<slug>/…`），但写类命令仍要
+  //     workspace 做审计/预览会话；artifact_cmd_rename 缺 workspace 直接 BAD_REQUEST ——
+  //     少这一个字段，用户看到的就是「改名/删除失败：workspace 为空（产物命令必须绑定工作区）」。
   assert(calls.rename[0]?.workspace === useAppStore.getState().workspace,
     `改名请求必须带当前 workspace（缺了 bridge 必回 BAD_REQUEST）：实际 ${JSON.stringify(calls.rename[0])}`)
   assert(useAppStore.getState().artifacts.items !== itemsBefore,
@@ -368,8 +376,8 @@ async function deleteCases() {
 //   · 切板改变了 srcPath → 同一产物多出一条标签（撞上视图池上限才发现）；
 //   · 重开（刷新/唤醒/改稿）不沿用 entry → 用户切到 pricing 后一改稿又跳回首页；
 //   · 画板被删后停在宿主 404 文本 → "预览坏了"，没有任何线索指向"这块板没了"。
-const BOARD_A = 'artifacts/studio/boards/home.html'
-const BOARD_B = 'artifacts/studio/boards/pricing.html'
+const BOARD_A = 'studio/boards/home.html'
+const BOARD_B = 'studio/boards/pricing.html'
 const BOARDS = [
   { id: 'home', title: '首页', order: 0, entry: BOARD_A },
   { id: 'pricing', title: '定价', order: 1, entry: BOARD_B },
@@ -463,17 +471,17 @@ async function boardPureCases(lib) {
   // 标签：title 优先，缺省回 id（design.json 是标注，缺了也要能显示）
   assert(boardLabel(B[0]) === '首页' && boardLabel(B[1]) === 'pricing' && boardLabel(undefined) === '',
     '画板名 = 标题 || id（缺标题不能显示空按钮）')
-  assert(entryLabel('artifacts/studio/boards/pricing.html') === 'pricing', '入口兜底名 = 文件名去扩展名')
+  assert(entryLabel('studio/boards/pricing.html') === 'pricing', '入口兜底名 = 文件名去扩展名')
   // 选中：entry（意图）优先于 bridge 的 boardId；入口不在清单 → missing
   assert(boardSelectionOf(B, BOARD_B, 'home').active?.id === 'pricing',
     'entry 是用户意图，优先于上一次打开留下的 boardId')
   assert(boardSelectionOf(B, '', 'home').active?.id === 'home', '没有 entry 时按 boardId 认当前板')
-  assert(boardSelectionOf(B, 'artifacts/studio/boards/gone.html', '').missing === true,
+  assert(boardSelectionOf(B, 'studio/boards/gone.html', '').missing === true,
     '入口不在清单 → missing（UI 说明原因，而不是让勾无处可落）')
-  assert(boardSelectionOf([], 'artifacts/studio/boards/gone.html', '').missing === false,
+  assert(boardSelectionOf([], 'studio/boards/gone.html', '').missing === false,
     '没有画板清单时不说"板没了"（老 bridge 的 boards 为空，那是未知不是消失）')
   // 路径归一化：两种写法指向同一个文件
-  assert(sameEntry('./artifacts/x/boards/a.html', 'artifacts/x//boards/a.html'),
+  assert(sameEntry('./x/boards/a.html', 'x//boards/a.html'),
     '入口比较要归一化（bridge 两种写法都认，前端别把同一块板当成两块）')
   // 浮层定位
   const vp = { width: 1400, height: 900 }

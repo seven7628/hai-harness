@@ -72,7 +72,7 @@ function artNode(id, opts = {}) {
     artifact: {
       artifactId: opts.artifactId ?? `art_${id}`,
       version: opts.version ?? 1,
-      entry: opts.entry ?? `artifacts/${id}/index.html`,
+      entry: opts.entry ?? `${id}/index.html`,
       display: 'snapshot',
       ...(opts.viewport !== undefined ? { viewport: opts.viewport } : {}),
       ...(opts.label !== undefined ? { label: opts.label } : {}),

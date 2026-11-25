@@ -70,7 +70,7 @@ const { boxSidesOf, boxShorthand, opsOf, multiOpsOf, opsFor } = require(outfile)
 /** 单元素读模型的最小形状（字段与 inspector.js 的 selectionInfo 一致）。 */
 const info = (styles = {}, extra = {}) => ({
   selector: '#hero',
-  dataSrc: 'artifacts/e2e/index.html:34:3',
+  dataSrc: 'e2e/index.html:34:3',
   tag: 'h1',
   text: 'Hello',
   textEditable: true,
@@ -121,10 +121,10 @@ console.log('\n[2] S1 box model：ops')
 // 未改动的四边草稿 = 现有值 → 不发 op（面板一出现就刷版本是最坏的回归）
 eq(opsOf(info({ padding: '0px 0px 16px' }), draft({}, { margin: ['', '', '', ''], padding: ['0px', '0px', '16px', '0px'] })), [], '四边没改 → 不产生 op')
 const padOp = opsOf(info({ padding: '0px' }), draft({}, { margin: ['', '', '', ''], padding: ['12px', '0px', '0px', '0px'] }))
-eq(padOp, [{ op: 'setStyle', selector: '#hero', data_src: 'artifacts/e2e/index.html:34:3', tag: 'h1', prop: 'padding', value: '12px 0px 0px' }], '改上边 → 一条 padding 简写 op（服务端白名单内）')
+eq(padOp, [{ op: 'setStyle', selector: '#hero', data_src: 'e2e/index.html:34:3', tag: 'h1', prop: 'padding', value: '12px 0px 0px' }], '改上边 → 一条 padding 简写 op（服务端白名单内）')
 assert(padOp.every((o) => !/[;{}<>]/.test(String(o.value))), 'op 的值不含服务端禁止的分隔符')
 const rawOp = opsOf(info({ padding: 'calc(4px + 1em)' }), draft({ padding: 'calc(8px + 1em)' }, { margin: ['', '', '', ''], padding: ['', '', '', ''] }))
-eq(rawOp, [{ op: 'setStyle', selector: '#hero', data_src: 'artifacts/e2e/index.html:34:3', tag: 'h1', prop: 'padding', value: 'calc(8px + 1em)' }], '拆不开的值走原始模式：整串比较、整串写回')
+eq(rawOp, [{ op: 'setStyle', selector: '#hero', data_src: 'e2e/index.html:34:3', tag: 'h1', prop: 'padding', value: 'calc(8px + 1em)' }], '拆不开的值走原始模式：整串比较、整串写回')
 eq(opsOf(info({ padding: '0px' }), draft({}, { margin: ['', '', '', ''], padding: ['(', '', '', ''] })), [], '非法单边 → 这条属性不发（而不是写坏页面）')
 
 console.log('\n[3] 单元素原有字段不受影响')
@@ -132,7 +132,7 @@ eq(opsOf(info({ 'font-size': '24px' }), draft({ 'font-size': '28px' })).length, 
 eq(opsOf(info({ 'font-size': '24px' }), draft({ 'font-size': '24px' })), [], '字号没改 → 无 op')
 eq(opsOf(info({}, { textEditable: false }), draft({}, undefined, 'Other')), [], '含子元素不能改文案（textEditable=false）')
 const textOp = opsOf(info({}), draft({}, undefined, 'Hi'))
-eq(textOp, [{ op: 'setText', selector: '#hero', data_src: 'artifacts/e2e/index.html:34:3', tag: 'h1', text: 'Hi' }], '改文案 → setText')
+eq(textOp, [{ op: 'setText', selector: '#hero', data_src: 'e2e/index.html:34:3', tag: 'h1', text: 'Hi' }], '改文案 → setText')
 
 console.log('\n[4] S3 多选批量：字段 × 目标')
 const multi = (targets, styles = {}) => ({

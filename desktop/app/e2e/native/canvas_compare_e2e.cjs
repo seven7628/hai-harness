@@ -41,11 +41,14 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const art = require('./_artifacts_root.cjs')
+const seed = require('./_seed.cjs')
+
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
-const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const goEnv = { ...process.env, HOME: ORIG_HOME }
+// `go run`/`go build` 只出现在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用
+// 临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。e2e 自己不再拼 goEnv。
 
 class Precondition extends Error {}
 
@@ -267,15 +270,8 @@ async function emulateCoarse(win, on) {
 
 function seedCompare(ws) {
   try {
-    const out = execFileSync('go', ['run', './desktop/app/e2e/native/seed_compare', ws], {
-      cwd: REPO,
-      encoding: 'utf8',
-      env: goEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    const parsed = JSON.parse(line)
-    if (!parsed.board?.id || !parsed.a?.id || !parsed.b?.id) throw new Error(`种子没有回 board/a/b：${line}`)
+    const parsed = seed.run('seed_compare', [ws])
+    if (!parsed.board?.id || !parsed.a?.id || !parsed.b?.id) throw new Error(`种子没有回 board/a/b：${JSON.stringify(parsed)}`)
     return parsed
   } catch (e) {
     throw new Precondition(`种对比板失败：${e.message}`)
@@ -434,7 +430,7 @@ async function main(win) {
   const seeded = seedCompare(ws)
   console.log(`  · 工作区 ${ws}`)
   console.log(`  · Board ${seeded.board.id} v${seeded.board.version}；产物 ${seeded.a.id} / ${seeded.b.id}`)
-  const boardFile = path.join(ws, seeded.board.entry)
+  const boardFile = art.sourcePath(art.root(), seeded.board.entry)
   const readBoard = () => {
     try {
       return JSON.parse(fs.readFileSync(boardFile, 'utf8'))

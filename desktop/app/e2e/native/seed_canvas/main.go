@@ -1,7 +1,8 @@
 // seed_canvas 给「全页快照画布」与「设备/视口 UI」的原生 e2e 造真实 Workspace
 // （P0-D / E2E-1、P0-E / E2E-2）。
 //
-// 三个子命令：
+// 三个子命令（全局产物库，Phase 2 口径：源码 `<root>/<slug>/...`、版本库同根；
+// 工作区只作为**来源** Artifact.WSKey，它自己不再有 `artifacts/` 或 `.artifacts/`）：
 //
 //	seed_canvas <ws>
 //	    发布两个真实 HTML 产物（桌面 1440 宽 / 手机 390 宽，页面高度差一倍多），
@@ -15,14 +16,15 @@
 //	    页面高度按断点分档（< 600 → 2600，>= 600 → 1400），所以「换预设 / ⌥ 拖」之后
 //	    整页图的高度会变：那张图是**重新排版**过的证据，而不是把旧图拉宽。
 //
-//	seed_canvas read <ws> <boardId> [entry]
+//	seed_canvas read <boardId> [entry]
 //	    按 **board_get 的读序**（版本库最新版的 board.json）读回文档，输出一行 JSON：
-//	    {version, schema, nodes:[{id,artifact:{...viewport}}], sourceSchema}。
-//	    sourceSchema 读的是工作区源码树里那份 board.json —— 产品保存时写的就是它。
+//	    {root, version, schema, nodes:[{id,artifact:{...viewport}}], sourceSchema}。
+//	    sourceSchema 读的是全局根源码树里那份 board.json —— 产品保存时写的就是它。
 //	    entry 缺省是 seed 模式那块板；device 模式传它自己的入口。
+//	    读的一侧不再需要工作区：版本库与源码树都在全局根下，传 ws 只会暗示"还有一份工作区库"。
 //
 // 为什么必须走真实发布链路（与 seed_board 同一口径）：ArtifactNode 的引用要指向
-// 版本库里真实存在的 id/version/entry；手写 .artifacts/meta 会造出「画得出来但快照
+// 版本库里真实存在的 id/version/entry；手写 meta.json 会造出「画得出来但快照
 // 服务拒绝」的假数据（artifact:snapshot 先查 manifest 再查源码入口）。
 //
 // 为什么页面里要有**上下两个色带**：整页截图最容易出的错是「只截首屏然后拉长」。
@@ -37,6 +39,7 @@ import (
 	"path/filepath"
 
 	"github.com/seven7628/hai-harness/artifacts"
+	"github.com/seven7628/hai-harness/desktop/app/e2e/native/internal/seedkit"
 )
 
 const (
@@ -109,10 +112,12 @@ type nodeOut struct {
 }
 
 type output struct {
-	Board   seeded    `json:"board"`
-	Desktop seeded    `json:"desktop"`
-	Phone   seeded    `json:"phone"`
-	Nodes   []nodeOut `json:"nodes"`
+	Root      string    `json:"root"`
+	Workspace string    `json:"workspace"`
+	Board     seeded    `json:"board"`
+	Desktop   seeded    `json:"desktop"`
+	Phone     seeded    `json:"phone"`
+	Nodes     []nodeOut `json:"nodes"`
 }
 
 func desktopFixture() fixture {
@@ -247,6 +252,8 @@ func deviceBottomColor() string { return "#ff00ff" }
 
 // deviceOut 是 device 模式的输出：e2e 的期望值全从这里来（不复制一份魔数到 JS 里）。
 type deviceOut struct {
+	Root        string            `json:"root"`
+	Workspace   string            `json:"workspace"`
 	Board       seeded            `json:"board"`
 	Page        seeded            `json:"page"`
 	PageEntry   string            `json:"pageEntry"`
@@ -261,46 +268,27 @@ type deviceOut struct {
 	BottomColor string            `json:"bottomColor"`
 }
 
-// globalRoot 全局产物库根（e2e 的 HOME 是临时的，天然隔离）。
-func globalRoot() string {
-	root, err := artifacts.DefaultGlobalRoot()
+// openStore 打开**全局**库根（不再有 `<ws>/.artifacts`）。
+func openStore(root string) *artifacts.Store {
+	st, err := artifacts.Open(root)
 	if err != nil {
 		fail(err)
 	}
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		fail(err)
-	}
-	return root
-}
-
-func openStore(ws string) (*artifacts.Store, string) {
-	wsKey := ws
-	if real, err := filepath.EvalSymlinks(ws); err == nil {
-		wsKey = real
-	}
-	st, err := artifacts.Open(globalRoot())
-	if err != nil {
-		fail(err)
-	}
-	return st, wsKey
+	return st
 }
 
 // seedDevice 发布「一个响应式页面 + 一块空板」，板带一条超长副标题。
 //
 // 空板是刻意的：节点必须由 e2e 走**真实**的「添加产物」选择器加进来（并在这里选设备预设），
 // 否则「选预设 → 节点视口」这条链路就没被真跑过。
-func seedDevice(wsArg string) {
-	ws, err := filepath.Abs(wsArg)
-	if err != nil {
-		fail(err)
-	}
-	st, wsKey := openStore(ws)
+func seedDevice(root, wsKey string) {
+	st := openStore(root)
 	defer st.Close()
 
-	if err := writeFile(globalRoot(), deviceEntry, []byte(devicePage())); err != nil {
+	if err := seedkit.WriteSource(root, deviceEntry, []byte(devicePage())); err != nil {
 		fail(err)
 	}
-	files, info, err := artifacts.CollectClosure(globalRoot(), deviceEntry, artifacts.TypeHTML)
+	files, info, err := artifacts.CollectClosure(root, deviceEntry, artifacts.TypeHTML)
 	if err != nil {
 		fail(err)
 	}
@@ -329,10 +317,10 @@ func seedDevice(wsArg string) {
 	if err := artifacts.ValidateBoardDoc(raw); err != nil {
 		fail(fmt.Errorf("%s: %w", deviceBoardEntry, err))
 	}
-	if err := writeFile(globalRoot(), deviceBoardEntry, raw); err != nil {
+	if err := seedkit.WriteSource(root, deviceBoardEntry, raw); err != nil {
 		fail(err)
 	}
-	boardFiles, boardInfo, err := artifacts.CollectClosure(globalRoot(), deviceBoardEntry, artifacts.TypeBoard)
+	boardFiles, boardInfo, err := artifacts.CollectClosure(root, deviceBoardEntry, artifacts.TypeBoard)
 	if err != nil {
 		fail(err)
 	}
@@ -345,6 +333,8 @@ func seedDevice(wsArg string) {
 	}
 
 	out := deviceOut{
+		Root:        root,
+		Workspace:   wsKey,
 		Board:       seeded{ID: string(boardArt.ID), Version: boardVer.Version, Entry: deviceBoardEntry},
 		Page:        seeded{ID: string(page.ID), Version: pageVer.Version, Entry: deviceEntry},
 		PageEntry:   deviceEntry,
@@ -366,44 +356,54 @@ func seedDevice(wsArg string) {
 }
 
 func main() {
-	if len(os.Args) >= 2 && os.Args[1] == "read" {
-		if len(os.Args) != 4 && len(os.Args) != 5 {
-			fmt.Fprintln(os.Stderr, "usage: seed_canvas read <workspace> <boardId> [entry]")
-			os.Exit(2)
-		}
-		entry := boardEntry
-		if len(os.Args) == 5 {
-			entry = os.Args[4]
-		}
-		readBack(os.Args[2], os.Args[3], entry)
-		return
-	}
-	if len(os.Args) == 3 && os.Args[1] == "device" {
-		seedDevice(os.Args[2])
-		return
-	}
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: seed_canvas <workspace> | seed_canvas device <workspace> | seed_canvas read <workspace> <boardId> [entry]")
-		os.Exit(2)
-	}
-	seed(os.Args[1])
-}
-
-func seed(wsArg string) {
-	ws, err := filepath.Abs(wsArg)
+	args, err := seedkit.Parse(os.Args[1:])
 	if err != nil {
 		fail(err)
 	}
-	st, wsKey := openStore(ws)
+	mode := "seed"
+	rest := args.Positional
+	if len(rest) > 0 && (rest[0] == "read" || rest[0] == "device") {
+		mode, rest = rest[0], rest[1:]
+	}
+	if mode == "read" {
+		// read 不需要工作区：版本库与源码树都在全局根下。
+		if len(rest) < 1 || len(rest) > 2 {
+			fail(errUsage("seed_canvas read <boardId> [entry]"))
+		}
+		entry := boardEntry
+		if len(rest) == 2 {
+			entry = rest[1]
+		}
+		readBack(args.Root, rest[0], entry)
+		return
+	}
+	if len(rest) != 1 {
+		fail(errUsage("seed_canvas <workspace> | seed_canvas device <workspace> | seed_canvas read <boardId> [entry]"))
+	}
+	wsKey, err := seedkit.Workspace(rest[0])
+	if err != nil {
+		fail(err)
+	}
+	if mode == "device" {
+		seedDevice(args.Root, wsKey)
+		return
+	}
+	seed(args.Root, wsKey)
+}
+
+func errUsage(usage string) error { return fmt.Errorf("usage: %s", usage) }
+
+func seed(root, wsKey string) {
+	st := openStore(root)
 	defer st.Close()
 
 	pages := []fixture{desktopFixture(), phoneFixture()}
 	published := make(map[string]seeded, len(pages))
 	for _, f := range pages {
-		if err := writeFile(globalRoot(), f.entry, []byte(f.page())); err != nil {
+		if err := seedkit.WriteSource(root, f.entry, []byte(f.page())); err != nil {
 			fail(err)
 		}
-		files, info, err := artifacts.CollectClosure(globalRoot(), f.entry, artifacts.TypeHTML)
+		files, info, err := artifacts.CollectClosure(root, f.entry, artifacts.TypeHTML)
 		if err != nil {
 			fail(err)
 		}
@@ -454,10 +454,10 @@ func seed(wsArg string) {
 	if err := artifacts.ValidateBoardDoc(raw); err != nil {
 		fail(fmt.Errorf("%s: %w", boardEntry, err))
 	}
-	if err := writeFile(globalRoot(), boardEntry, raw); err != nil {
+	if err := seedkit.WriteSource(root, boardEntry, raw); err != nil {
 		fail(err)
 	}
-	boardFiles, boardInfo, err := artifacts.CollectClosure(globalRoot(), boardEntry, artifacts.TypeBoard)
+	boardFiles, boardInfo, err := artifacts.CollectClosure(root, boardEntry, artifacts.TypeBoard)
 	if err != nil {
 		fail(err)
 	}
@@ -470,9 +470,11 @@ func seed(wsArg string) {
 	}
 
 	out := output{
-		Board:   seeded{ID: string(boardArt.ID), Version: boardVer.Version, Entry: boardEntry},
-		Desktop: published["desktop"],
-		Phone:   published["phone"],
+		Root:      root,
+		Workspace: wsKey,
+		Board:     seeded{ID: string(boardArt.ID), Version: boardVer.Version, Entry: boardEntry},
+		Desktop:   published["desktop"],
+		Phone:     published["phone"],
 	}
 	for _, f := range pages {
 		out.Nodes = append(out.Nodes, nodeOut{
@@ -497,9 +499,8 @@ func seed(wsArg string) {
 //
 // 输出里同时带 sourceSchema（工作区源码树那份 board.json 的 schema）：bridge 保存时写的是
 // 它，e2e 用它证明「没有降级写回 schema 1」。
-func readBack(_ string, boardID, entry string) {
-	artRoot := globalRoot()
-	root := filepath.Join(artRoot, boardID)
+func readBack(globalRoot, boardID, entry string) {
+	root := filepath.Join(globalRoot, boardID)
 	var meta struct {
 		Latest int `json:"latest"`
 	}
@@ -519,7 +520,7 @@ func readBack(_ string, boardID, entry string) {
 	if !ok || len(hash) < 2 {
 		fail(fmt.Errorf("v%d 里没有 %s", meta.Latest, entry))
 	}
-	raw, err := os.ReadFile(filepath.Join(artRoot, "blobs", hash[:2], hash))
+	raw, err := os.ReadFile(filepath.Join(globalRoot, "blobs", hash[:2], hash))
 	if err != nil {
 		fail(err)
 	}
@@ -595,13 +596,14 @@ func readBack(_ string, boardID, entry string) {
 		ns = append(ns, map[string]any{"id": n.ID, "kind": n.Kind, "frame": n.Frame, "artifact": artOut, "variant": variantOut})
 	}
 	out := map[string]any{
+		"root":    globalRoot,
 		"version": meta.Latest,
 		"schema":  doc.Schema,
 		"nodes":   ns,
 		"groups":  doc.Groups,
 	}
-	// 全局源码树那份（产品保存时写的就是它）：schema 也是 2 才算没降级。
-	if srcRaw, err := os.ReadFile(filepath.Join(artRoot, filepath.FromSlash(entry))); err == nil {
+	// 源码树那份（产品保存时写的就是它）：schema 也是 2 才算没降级。
+	if srcRaw, err := os.ReadFile(filepath.Join(globalRoot, filepath.FromSlash(entry))); err == nil {
 		var src docWire
 		if json.Unmarshal(srcRaw, &src) == nil {
 			out["sourceSchema"] = src.Schema
@@ -625,13 +627,7 @@ func readJSON(p string, dst any) error {
 	return nil
 }
 
-func writeFile(root, rel string, raw []byte) error {
-	abs := filepath.Join(root, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(abs, raw, 0o644)
-}
+// writeFile 已并入 seedkit.WriteSource（0700/0600，与库根权限一致）。
 
 func fail(err error) {
 	fmt.Fprintln(os.Stderr, "seed_canvas:", err)

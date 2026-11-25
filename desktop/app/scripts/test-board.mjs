@@ -106,7 +106,7 @@ function emptyCases() {
 
 // ===== 2. isArtifactNode：只认 kind =====
 function isArtifactCases() {
-  const artifact = { id: 'n-art', kind: 'artifact', frame: { x: 0, y: 0, w: 480, h: 320 }, artifact: { artifactId: 'art_1', version: 3, entry: 'artifacts/landing/index.html' } }
+  const artifact = { id: 'n-art', kind: 'artifact', frame: { x: 0, y: 0, w: 480, h: 320 }, artifact: { artifactId: 'art_1', version: 3, entry: 'landing/index.html' } }
   assert(bd.isArtifactNode(artifact) === true, 'kind=artifact 是 ArtifactNode')
 
   for (const kind of ['card', 'text', 'note', 'shape']) {
@@ -185,7 +185,7 @@ function toWhiteboardCases() {
   const mixed = bd.emptyBoard()
   mixed.title = '混排'
   mixed.nodes = [
-    { id: 'n-art', kind: 'artifact', frame: { x: 0, y: 0, w: 480, h: 320 }, artifact: { artifactId: 'art_1', version: 2, entry: 'artifacts/landing/index.html', display: 'snapshot' } },
+    { id: 'n-art', kind: 'artifact', frame: { x: 0, y: 0, w: 480, h: 320 }, artifact: { artifactId: 'art_1', version: 2, entry: 'landing/index.html', display: 'snapshot' } },
     { id: 'c1', kind: 'card', frame: { x: 500, y: 0, w: 196, h: 104 }, title: '卡片', type: 'card' },
   ]
   mixed.edges = [{ id: 'e1', from: 'n-art', to: 'c1' }]
@@ -216,7 +216,7 @@ function wireCases() {
   const mixed = bd.emptyBoard()
   mixed.title = '混排'
   mixed.nodes = [
-    { id: 'n-art', kind: 'artifact', frame: { x: 10, y: 20, w: 480, h: 320 }, artifact: { artifactId: 'art_1', version: 3, entry: 'artifacts/landing/index.html', display: 'snapshot' } },
+    { id: 'n-art', kind: 'artifact', frame: { x: 10, y: 20, w: 480, h: 320 }, artifact: { artifactId: 'art_1', version: 3, entry: 'landing/index.html', display: 'snapshot' } },
     { id: 'c1', kind: 'card', type: 'card', x: 500, y: 20, w: 196, h: 104, title: '卡片' },
   ]
   mixed.edges = [{ id: 'e1', from: 'n-art', to: 'c1', label: '引用' }]
@@ -329,15 +329,15 @@ function healthCases() {
   assert(bd.versionHealthOf({ version: -1 }, versions, 3) === 'unknown', '负版本是坏数据 → unknown（不谎报回收）')
 
   // ② 入口：必须在**这一版**的 manifest 键里。
-  const entries = ['artifacts/land/a.html', 'artifacts/land/app.css']
-  assert(bd.entryHealthOf('artifacts/land/a.html', entries) === 'ok', 'entry 在清单里 → ok')
-  assert(bd.entryHealthOf('artifacts/land/gone.html', entries) === 'missing', 'entry 不在清单里 → missing')
-  assert(bd.entryHealthOf('artifacts/land/a.html', undefined) === 'unknown',
+  const entries = ['land/a.html', 'land/app.css']
+  assert(bd.entryHealthOf('land/a.html', entries) === 'ok', 'entry 在清单里 → ok')
+  assert(bd.entryHealthOf('land/gone.html', entries) === 'missing', 'entry 不在清单里 → missing')
+  assert(bd.entryHealthOf('land/a.html', undefined) === 'unknown',
     '没有清单（老 bridge / 没查到）→ unknown，绝不能按"空清单"判 missing')
   assert(bd.entryHealthOf('', entries) === 'unknown', '节点没写 entry → unknown（不是"失效"）')
-  assert(bd.entryHealthOf('./artifacts/land/a.html', entries) === 'ok', './ 前缀不该造成误报')
-  assert(bd.entryHealthOf('artifacts\\land\\a.html', entries) === 'ok', '反斜杠路径归一后相等')
-  assert(bd.entryHealthOf('artifacts/land/a.html/', entries) === 'ok', '尾斜杠归一后相等')
+  assert(bd.entryHealthOf('./land/a.html', entries) === 'ok', './ 前缀不该造成误报')
+  assert(bd.entryHealthOf('land\\a.html', entries) === 'ok', '反斜杠路径归一后相等')
+  assert(bd.entryHealthOf('land/a.html/', entries) === 'ok', '尾斜杠归一后相等')
   assert(bd.normEntryPath(' ./a//b/ ') === 'a/b', 'normEntryPath 去 ./、折叠重复斜杠、去尾斜杠')
 
   // ③ 封面：当前版本有没有图；只有旧版本的图 = 过期。
@@ -393,9 +393,9 @@ function healthCases() {
 // 坏载荷的拒绝都必须在 Node 里逐条钉住，否则改一行数学就悄悄歪掉。
 function dragCases() {
   // ① 载荷：只认自定义 MIME 里的 JSON，字段不全/负数一律拒绝。
-  const raw = drag.encodeBoardDrag({ artifactId: 'art_x', version: 3, entry: 'artifacts/x/index.html', title: '页面' })
+  const raw = drag.encodeBoardDrag({ artifactId: 'art_x', version: 3, entry: 'x/index.html', title: '页面' })
   const back = drag.parseBoardDrag(raw)
-  assert(back.artifactId === 'art_x' && back.version === 3 && back.entry === 'artifacts/x/index.html' && back.title === '页面',
+  assert(back.artifactId === 'art_x' && back.version === 3 && back.entry === 'x/index.html' && back.title === '页面',
     'encode → parse 往返：四个字段都在')
   assert(drag.encodeBoardDrag({ artifactId: 'a', version: 0, entry: 'e' }) === '{"artifactId":"a","version":0,"entry":"e"}',
     'version=0（跟随最新）是合法载荷，且不带空 title')
@@ -427,9 +427,9 @@ function dragCases() {
 
   // ③ 搜索：标题/入口/类型/id，大小写不敏感，多关键词 AND，空查询原样返回。
   const items = [
-    { id: 'art_a', title: '设计评审', entry: 'artifacts/review/index.html', type: 'html' },
-    { id: 'art_b', title: 'API Docs', entry: 'artifacts/docs/index.md', type: 'markdown' },
-    { id: 'art_c', title: '数据看板', entry: 'artifacts/dash/index.html', type: 'data' },
+    { id: 'art_a', title: '设计评审', entry: 'review/index.html', type: 'html' },
+    { id: 'art_b', title: 'API Docs', entry: 'docs/index.md', type: 'markdown' },
+    { id: 'art_c', title: '数据看板', entry: 'dash/index.html', type: 'data' },
   ]
   assert(drag.filterBoardArtifacts(items, '') === items, '空查询返回原数组（引用相等，调用方可跳过重排）')
   assert(drag.filterBoardArtifacts(items, '   ') === items, '只有空白也算空查询')
@@ -511,7 +511,7 @@ function artifactWire(over = {}) {
     id: 'n1',
     kind: 'artifact',
     frame: { x: 0, y: 0, w: 480, h: 320 },
-    artifact: { artifactId: 'art_a', version: 7, entry: 'artifacts/landing/index.html', ...(over.artifact ?? {}) },
+    artifact: { artifactId: 'art_a', version: 7, entry: 'landing/index.html', ...(over.artifact ?? {}) },
     ...(over.variant !== undefined ? { variant: over.variant } : {}),
   }
 }
@@ -617,7 +617,7 @@ function viewportCases() {
   assert(bd.boardFromWire(boardWire({ groups: [] })).groups === undefined, '空 groups 归一化成缺省（写回时省略）')
   const baseGroup = {
     id: 'vg_x', title: '', axis: 'breakpoint', layout: { mode: 'column', gap: 0 }, members: [],
-    base: { artifactId: 'art_a', version: 7, entry: 'artifacts/landing/index.html', viewport: PHONE },
+    base: { artifactId: 'art_a', version: 7, entry: 'landing/index.html', viewport: PHONE },
   }
   const withBase = bd.boardFromWire(boardWire({ groups: [baseGroup] }))
   assert(!!withBase && canonStr(withBase.groups[0].base) === canonStr(baseGroup.base),
@@ -675,13 +675,13 @@ function viewportCases() {
 
 // ===== 11. 快照键 / 首帧比例（P0-C1 的纯函数）=====
 function snapshotCases() {
-  const base = { artifactId: 'art_a', version: 7, entry: './artifacts/landing/index.html', viewport: PHONE, scheme: 'light' }
+  const base = { artifactId: 'art_a', version: 7, entry: './landing/index.html', viewport: PHONE, scheme: 'light' }
   const key = bd.snapshotKeyFor(base)
-  assert(key === 'art_a|7|artifacts/landing/index.html|393|852|1|full|0|light',
+  assert(key === 'art_a|7|landing/index.html|393|852|1|full|0|light',
     '快照键 = artifact|effective version|入口|视口(含 dpr)|capture|scrollY|scheme（入口归一化）')
   assert(key === bd.snapshotKeyFor({ ...base }), '同样的参数得到同一个键（缓存命中的前提）')
   assert(key !== bd.snapshotKeyFor({ ...base, version: 8 }), '版本进键（旧版本图不能挂到新版本）')
-  assert(key !== bd.snapshotKeyFor({ ...base, entry: 'artifacts/other/index.html' }), '入口进键')
+  assert(key !== bd.snapshotKeyFor({ ...base, entry: 'other/index.html' }), '入口进键')
   assert(key !== bd.snapshotKeyFor({ ...base, scheme: 'dark' }), '配色进键（深浅主题是两张图）')
   assert(key !== bd.snapshotKeyFor({ ...base, viewport: { ...PHONE, dpr: 2 } }), 'dpr 进键')
   assert(key !== bd.snapshotKeyFor({ ...base, viewport: { ...PHONE, w: 394 } }), '视口宽进键')
