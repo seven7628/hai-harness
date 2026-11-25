@@ -1,8 +1,8 @@
 // Package todo 会话级待办清单：长时运行的任务状态锚点。
 //
 // 设计（方案 B：独立于对话上下文）：
-//   - todo 挂在 Session 状态上（State.Todo），随快照持久化 ——
-//     压缩/摘要不涉及，崩溃恢复后精确还原（压缩边界引擎注入真实清单，模型无需读工具）；
+//   - todo 挂在 Session 状态上（State.Todo），随快照持久化 —— 崩溃恢复后精确还原；
+//     压缩边界只**裁剪已完成条目**（PruneDone），未完成项原样保留，模型无需读工具；
 //   - 工具实例无状态：每次执行从 context 动态获取会话 Store（WithStore 注入，
 //     AgentLoop 在工具轮注入 ac.Todo），因此 todo 工具可跨 Session 共享注册；
 //   - 依赖（blocked_by）为信息性提示：模型声明依赖关系，列表展示阻塞状态，
@@ -63,9 +63,10 @@ func (s *Store) Restore(items []Item) {
 	}
 }
 
-// Clear 清空全部待办（压缩边界用：压缩后 todo 状态不跨压缩持久，改为把压缩前的
-// 清单快照以 system-reminder 注入上下文，需要新待办由模型调用 todo_add/todo_update
-// 重建——见 agents/prompt/reminder.go CompactTodoReminder）。
+// Clear 清空全部待办（兼容路径用：只有 Session 显式开启 TodoResetOnCompact 时才在
+// 压缩边界清空，并把压缩前的清单快照以 system-reminder 注入上下文——见
+// agents/prompt/reminder.go CompactTodoReminder。默认语义是 PruneDone：只裁掉
+// 已完成项，未完成项跨压缩保留）。
 func (s *Store) Clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -78,6 +79,54 @@ func (s *Store) Items() []Item {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]Item{}, s.items...)
+}
+
+// PruneDone 移除已完成的待办，返回被移除的条目（按原顺序；无已完成项时返回 nil）。
+//
+// 压缩边界调用（agent_loop.maybeCompact）：todo 是会话级独立状态、压缩不清空它
+// （S1-F），但 **done 条目在压缩后没有任何信息量**——它们已经被摘要覆盖，留在
+// 清单里只会随会话线性上涨（实测一条长会话压到 60+ 条，UI 面板与注入的
+// [TodoSnapshot] 都从"当前计划"退化成一整份档案）。未完成条目是压缩后继续推进的
+// 锚点，一律保留。
+//
+// id 不复用、不重排：blocked_by 与历史事件都按 id 引用，重排会让旧引用漂移。
+// 依赖里指向被删条目的 id 一并摘掉——那些依赖已经完成，保留会让未完成项永远显示
+// 成阻塞，且下一次 todo_update 会因"blocked_by 不存在"被拒。
+func (s *Store) PruneDone() []Item {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	gone := make(map[string]bool, len(s.items))
+	removed := make([]Item, 0, len(s.items))
+	kept := make([]Item, 0, len(s.items))
+	for _, it := range s.items {
+		if it.Done {
+			removed = append(removed, it)
+			gone[it.Id] = true
+			continue
+		}
+		kept = append(kept, it)
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+	for i := range kept {
+		if len(kept[i].BlockedBy) == 0 {
+			continue
+		}
+		deps := make([]string, 0, len(kept[i].BlockedBy))
+		for _, id := range kept[i].BlockedBy {
+			if !gone[id] {
+				deps = append(deps, id)
+			}
+		}
+		kept[i].BlockedBy = nil
+		if len(deps) > 0 {
+			kept[i].BlockedBy = deps
+		}
+	}
+	s.items = kept
+	return removed
 }
 
 // Add 添加待办；blockedBy 引用不存在的 id 时报错（模型可见可修正）。
@@ -206,10 +255,9 @@ func (t *todoTool) Call(ctx context.Context, _, arguments string) (string, error
 }
 
 // Tools 返回待办工具集（todo_add / todo_update），注册进引擎后生效。
-// todo 刻意不设读工具：变更工具每次返回完整清单；压缩边界引擎清空 Store 并把压缩前
-// 的清单快照以 system-reminder 注入（agent_loop.maybeCompact，见
-// agents/prompt/reminder.go CompactTodoReminder）——模型任何时刻无需 todo_list，
-// 需要新待办由模型决策调用本工具集重建。
+// todo 刻意不设读工具：变更工具每次返回完整清单；压缩边界引擎把裁剪后的清单
+// （只留未完成项）注入交接提醒的 [TodoSnapshot]（agent_loop.maybeCompact）——
+// 模型任何时刻无需 todo_list。
 func Tools() []tools.Tool {
 	return []tools.Tool{
 		&todoTool{

@@ -55,8 +55,8 @@ const TaskAnchorReminder = `<system-reminder>This session's original task goal �
 
 // CompactTodoReminder 压缩后待办快照注入（事件边界一次性,不常驻 base）:
 // 仅在 Config.TodoResetOnCompact=true（WithTodoResetOnCompact,默认 false）时使用——
-// 默认语义下压缩不清空会话 todo(todo 是会话级独立状态,压缩只替换 Messages,见
-// agent_loop.maybeCompact),无需重建。老产品依赖"压缩即清空"时显式开启。
+// 默认语义下压缩只裁掉**已完成**条目(todo.Store.PruneDone),未完成项保留,无需重建
+// (见 agent_loop.maybeCompact)。老产品依赖"压缩即清空"时显式开启。
 // %s 替换为清单快照文本(todo.Store.List 输出)。
 // 用法:agent_loop.maybeCompact 压缩成功后,先取快照 → Store.Clear → 注入本常量。
 //
@@ -82,7 +82,7 @@ const CompactTodoReminder = `<system-reminder>Session todos were cleared on comp
 const CompactHandoffReminderV2 = `<system-reminder>Handoff after compaction:
 - Continue with the single next action from "Continuation State" in the summary above; do not restart, do not redo completed work, and do not bulk re-read.
 - The original task goal, if present, was preserved verbatim by the engine in the TaskAnchorReminder message above — treat it as authoritative.
-- The todo snapshot below, if present, is the authoritative session task list — advance it with todo_update; do not rebuild it with todo_add.
+- The todo snapshot below, if present, is the authoritative session task list — completed items were removed at compaction; advance the remaining items with todo_update; do not rebuild it with todo_add.
 - Files read earlier are no longer in context. The [FileLedger] below is a map, not a reading list: re-read just-in-time, only the files the current next action needs (prefer targeted read_file ranges or grep).%s
 </system-reminder>`
 

@@ -176,9 +176,9 @@ type Config struct {
 	Compressor Compressor
 
 	// TodoResetOnCompact 压缩时清空会话 todo 的兼容选项（S1-F，默认 false）：
-	// 默认语义——压缩只是替换 Messages，todo 是会话级独立状态（Session.State.Todo
-	// 持久化、UI 面板数据源），压缩不清空、不需要模型重建；true = 恢复旧语义
-	//（快照注入 + Clear + CompactTodoReminder，见 maybeCompact）。
+	// 默认语义——压缩只替换 Messages 并**裁掉已完成条目**（todo.Store.PruneDone），
+	// 未完成项是压缩后继续推进的锚点，跨压缩保留、不需要模型重建；true = 恢复旧语义
+	//（整份快照注入 + Clear + CompactTodoReminder，见 maybeCompact）。
 	TodoResetOnCompact bool
 
 	// Slim 工具结果瘦身配置（C：去重替换/占位替换/spill 溢出写文件；零 LLM 成本）。
@@ -400,7 +400,8 @@ func WithCompressMargin(m float64) Option {
 
 // WithTodoResetOnCompact 恢复"压缩即清空会话 todo"的旧语义（S1-F 兼容选项）：
 // 压缩成功后快照注入 + Store.Clear + prompt.CompactTodoReminder，模型用
-// todo_add/todo_update 重建。默认 false：压缩不清空 todo（todo 是会话级独立状态）。
+// todo_add/todo_update 重建。默认 false：压缩只裁掉已完成条目（PruneDone），
+// 未完成项保留。
 func WithTodoResetOnCompact(b bool) Option {
 	return func(c *Config) { c.TodoResetOnCompact = b }
 }
@@ -2319,9 +2320,9 @@ func hasUserBody(msgs []core.Message) bool {
 // 压缩结果替换上下文；压缩调用的用量计入运行结算（Usage/Cost），失败降级为不压缩。
 // forced = 强制压缩（命令框架：compact 命令），跳过 ShouldCompact 预估直接压缩；
 // 空历史语义复用（无可压缩 → CompressEnd 带说明，不报错、不中断运行）。
-// 压缩成功后：todo 默认不清空（S1-F，会话级独立状态；WithTodoResetOnCompact=true
-// 时恢复旧语义：快照注入 + Clear + CompactTodoReminder）+ 注入统一交接提醒
-// （CompactHandoffReminder，含文件账本/任务状态段）。
+// 压缩成功后：todo 默认只裁掉已完成条目（PruneDone；未完成项是压缩后的推进锚点，
+// WithTodoResetOnCompact=true 时恢复旧语义：整份快照注入 + Clear + CompactTodoReminder）
+// + 注入统一交接提醒（CompactHandoffReminder，含文件账本/任务状态/裁剪后的 todo 段）。
 func (a *AgentLoop) maybeCompact(ac *AgentContext, opts *RunOptions, forced bool) {
 	if a.cfg.Compressor == nil {
 		return
@@ -2449,6 +2450,15 @@ func (a *AgentLoop) maybeCompact(ac *AgentContext, opts *RunOptions, forced bool
 	// 也必须是合法的，否则每次请求都靠翻译层救火、UI 还会显示悬空回执。
 	ac.Messages = core.NormalizeToolBatches(result.Messages)
 	ac.inputMark = len(ac.Messages) // 压缩替换 Messages：@展开边界重置（摘要无待展开原文）
+	// 压缩边界裁剪已完成待办（2026-11）：todo 是会话级独立状态、压缩不清空它（S1-F），
+	// 但 done 条目压缩后没有信息量——它们已被摘要覆盖，留在清单里只会随会话线性上涨
+	// （实测长会话 60+ 条，UI 面板与 [TodoSnapshot] 都从"当前计划"变成"档案"）。
+	// 未完成条目一律保留；依赖已完成条目的 blocked_by 由 PruneDone 摘掉。
+	// 必须在 renderCompactHandoff 之前：交接提醒里的 [TodoSnapshot] 要反映裁剪后的清单，
+	// CompressEnd.Todos 也据此刷新宿主面板（checkpoint 同一快照落盘）。
+	if ac.Todo != nil && !a.cfg.TodoResetOnCompact {
+		ac.Todo.PruneDone()
+	}
 	// 压缩后统一交接提醒（S1-B/S1-E，替代单句 CompactContinueReminder 的注入定位）：
 	// 模型看到 [system, 摘要, TaskAnchorReminder?, 近窗?, 最新输入]，提醒它从摘要继续、
 	// 不重启重做；原始任务目标以 TaskAnchorReminder 为权威；文件账本/在途任务状态/
@@ -2458,10 +2468,10 @@ func (a *AgentLoop) maybeCompact(ac *AgentContext, opts *RunOptions, forced bool
 		handoff = core.NewUserMessage(core.Content{Type: "text", Content: a.renderCompactHandoff(ac, opts)})
 	}
 	ac.Messages = append(ac.Messages, handoff)
-	// 会话 todo 压缩时不清空（S1-F）：todo 是会话级独立状态（Session.State.Todo
-	// 持久化、UI 面板数据源），压缩只是替换 Messages，清空没有技术必要性——
-	// 默认不清空、不注入快照。向后兼容：WithTodoResetOnCompact(true) 恢复旧语义
-	//（快照注入 + Clear + CompactTodoReminder，模型用 todo_add/todo_update 重建）。
+	// 会话 todo 的默认语义已在上面执行：只裁掉已完成条目（PruneDone），未完成项跨压缩
+	// 保留——todo 是会话级独立状态（Session.State.Todo 持久化、UI 面板数据源），
+	// 压缩没有清空它的技术必要性。向后兼容：WithTodoResetOnCompact(true) 恢复旧语义
+	//（整份快照注入 + Clear + CompactTodoReminder，模型用 todo_add/todo_update 重建）。
 	if ac.Todo != nil && a.cfg.TodoResetOnCompact {
 		if items := ac.Todo.Items(); len(items) > 0 {
 			snapshot := ac.Todo.List()

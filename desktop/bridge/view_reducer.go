@@ -877,7 +877,7 @@ func (r *ViewReducer) IsDegraded() bool {
 }
 
 // Clear 处理 clear 语义：视图代际 +1，重置当前 generation 的 blocks/run/turn/
-// 展示 usage/cost/diffs/错误摘要，保留 todos（会话待办不随上下文清空）与
+// 展示 usage/cost/diffs/错误摘要，保留 todos（会话待办只被压缩裁掉已完成项）与
 // lifetime 对账值。
 func (r *ViewReducer) Clear() {
 	r.mu.Lock()

@@ -785,7 +785,7 @@ I should check whether my current work still serves the user's requested outcome
 <system-reminder>Handoff after compaction:
 - Continue with the single next action from "Continuation State" in the summary above; do not restart, do not redo completed work, and do not bulk re-read.
 - The original task goal, if present, was preserved verbatim by the engine in the TaskAnchorReminder message above — treat it as authoritative.
-- The todo snapshot below, if present, is the authoritative session task list — advance it with todo_update; do not rebuild it with todo_add.
+- The todo snapshot below, if present, is the authoritative session task list — completed items were removed at compaction; advance the remaining items with todo_update; do not rebuild it with todo_add.
 - Files read earlier are no longer in context. The [FileLedger] below is a map, not a reading list: re-read just-in-time, only the files the current next action needs (prefer targeted read_file ranges or grep).%s
 </system-reminder>
 ```
@@ -798,7 +798,7 @@ I should check whether my current work still serves the user's requested outcome
 <system-reminder>压缩后的交接：
 - 从上方摘要的"Continuation State"单一下一步继续；不要重启、不要重做已完成的工作、不要批量重读。
 - 原始任务目标（如存在）已由引擎逐字保留在上方 TaskAnchorReminder 消息中——视为权威。
-- 下方待办快照（如存在）是会话任务清单的权威版本——用 todo_update 推进它，不要用 todo_add 重建。
+- 下方待办快照（如存在）是会话任务清单的权威版本——已完成条目已在压缩时移除；用 todo_update 推进剩余条目，不要用 todo_add 重建。
 - 此前读取的文件内容已不在上下文。下方 [FileLedger] 是查询地图而非阅读清单：即用即读，只为当前下一步动作读取所需文件（优先用 read_file 的行区间或 grep 定位）。%s
 </system-reminder>
 ```
@@ -852,11 +852,23 @@ S1-F 语义（默认 `TodoResetOnCompact=false`）下 todo 是会话级独立状
 ### 渲染格式（建议）
 
 ```text
-[TodoSnapshot] (authoritative session task list; advance with todo_update, do not rebuild)
-[todo: 2 open, 1 done]
-- t1 [ ] 核对并修正 SubAgent-only HITL 右栏自动展开语义
-- t2 [x] 梳理事件流实现 (blocked by t1)
+[TodoSnapshot] (authoritative session task list)
+[todo: 1 open, 0 done]
+- t2 [ ] 梳理事件流实现
 ```
+
+（压缩输出侧只会有未完成项：done 条目在压缩成功后被 `PruneDone` 移除；压缩**输入侧**的
+快照仍含 done，供摘要器在 Task List 节里折叠成一行，见下节。）
+
+### 压缩边界裁剪已完成项（2026-11）
+
+`[TodoSnapshot]` 解决了"模型看不见清单"，但没解决清单本身只增不减：一条长会话反复压缩后，done 条目仍全量留存（实测面板 61 条），注入快照与 UI 面板都从"当前计划"退化成"档案"。
+
+- 压缩成功后调用 `todo.Store.PruneDone()`（`agents/agent_loop.maybeCompact`，在 `renderCompactHandoff` 之前）：只删 `done=true` 的条目；未完成项是压缩后的推进锚点，原样保留；
+- 依赖被裁条目的 `blocked_by` 一并摘掉——依赖已满足，保留会让未完成项永远显示阻塞，且下一次 `todo_update` 会因"blocked_by 不存在"被拒；
+- id 不复用、不重排：`blocked_by` 与历史事件都按 id 引用；
+- `CompressEnd.Todos` 携带裁剪后的快照 → 宿主 reducer 刷新面板，checkpoint 在同一提交边界落盘；
+- 普通轮次（未压缩）不动清单；`WithTodoResetOnCompact=true` 兼容路径仍是整份清空 + CompactTodoReminder。
 
 ### 边界
 

@@ -1514,3 +1514,37 @@ func TestReducerUserInputsSkipsHubGroupWake(t *testing.T) {
 		}
 	}
 }
+
+// 压缩裁掉已完成待办后，宿主面板必须跟着变短：CompressEnd.Todos 是唯一通路。
+//
+// 裁剪发生在引擎（agent_loop.maybeCompact → todo.Store.PruneDone），宿主只负责照单
+// 刷新——事件带什么就显示什么，不在展示层二次判断。checkpoint 在同一提交边界落盘。
+func TestReducerCompressEndAppliesPrunedTodos(t *testing.T) {
+	r := NewViewReducer()
+	ts := time.Now().Add(-time.Minute)
+	mustApply(t, r, evAgentStart(t, "root-1", "", "主会话", "", ts))
+
+	compress := func(at time.Time, before int, todos []TodoItem) {
+		t.Helper()
+		if err := r.Apply(&events.CompressEnd{
+			Before: before, After: 20, Reason: "automatic", Model: "m1",
+			Timestamp: at, EventType: events.CompressEndType,
+		}, EventMeta{Provider: "deepseek", Todos: todos}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 压缩前：3 条（2 条已完成）——面板先显示全量。
+	compress(ts, 100, []TodoItem{
+		{ID: "t1", Title: "已完成 A", Done: true},
+		{ID: "t2", Title: "待办 B"},
+		{ID: "t3", Title: "已完成 C", Done: true},
+	})
+	// 引擎裁剪后：事件只带未完成项，面板随之变短。
+	// （Before 必须不同：reducer 按 run+尺寸+摘要去重，重放/重复投递的事件不再生效。）
+	compress(ts.Add(time.Second), 150, []TodoItem{{ID: "t2", Title: "待办 B"}})
+
+	cp := r.Snapshot()
+	if len(cp.Todos) != 1 || cp.Todos[0].ID != "t2" {
+		t.Fatalf("压缩后面板清单 = %+v, want 只剩 t2", cp.Todos)
+	}
+}

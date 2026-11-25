@@ -34,7 +34,7 @@ type State struct {
 	Usage     core.Usage     `json:"usage"`
 	Cost      core.Cost      `json:"cost"`
 	Pending   []core.Message `json:"pending,omitempty"` // 队列积压（崩溃恢复时用户输入不丢）
-	Todo      []todo.Item    `json:"todo,omitempty"`    // 待办清单（独立于对话上下文，压缩不涉及）
+	Todo      []todo.Item    `json:"todo,omitempty"`    // 待办清单（独立于对话上下文；压缩只裁已完成项）
 	UpdatedAt time.Time      `json:"updated_at"`
 }
 
@@ -325,7 +325,7 @@ func NewSession(id string, loop *agents.AgentLoop, store Store, opts ...Option) 
 					s.messages = data.State.Messages
 					s.usage = data.State.Usage
 					s.usage.Cost = data.State.Cost  // 成本以 State.Cost 为权威（兼容 Usage.Cost 未填充的旧快照）
-					s.todo.Restore(data.State.Todo) // 待办随快照精确还原（压缩不涉及）
+					s.todo.Restore(data.State.Todo) // 待办随快照精确还原（压缩只裁已完成项）
 					s.enqueuePending(data.State.Pending)
 				}
 			case errors.Is(err, ErrNotFound):

@@ -923,7 +923,7 @@ const zh: Record<string, string> = {
   // 压缩确认
   'compact.title': '压缩上下文？',
   'compact.descPre': '当前占用 ',
-  'compact.descMid': '。压缩把历史精简为摘要，执行链路与待办保留，',
+  'compact.descMid': '。压缩把历史精简为摘要，执行链路保留，已完成待办会被移除，',
   'compact.irreversible': '不可撤销',
   'compact.near95': '强烈建议（接近上限）',
   'compact.near90': '建议（接近阈值）',
@@ -4131,7 +4131,7 @@ const en: Record<string, string> = {
   'nwf.errFail': 'Create failed',
   'compact.title': 'Compact context?',
   'compact.descPre': 'Currently using ',
-  'compact.descMid': '. Compaction summarizes history; run chain & todos are kept, ',
+  'compact.descMid': '. Compaction summarizes history; the run chain is kept and completed todos are removed, ',
   'compact.irreversible': 'irreversible',
   'compact.near95': 'strongly recommended (near limit)',
   'compact.near90': 'recommended (near threshold)',
