@@ -51,6 +51,7 @@ import {
   type ArtifactNodeMeta,
   type ArtifactViewport,
   type ArtifactViewportFit,
+  type BoardComment,
   type BoardDoc,
   type BoardElement,
   type BoardFrame,
@@ -60,6 +61,17 @@ import {
   type NodeEntryHealth,
   type NodeVersionHealth,
 } from '../lib/board'
+import {
+  addComment,
+  commentCoordOK,
+  commentFocusViewport,
+  commentListIssue,
+  removeComment,
+  reopenComment,
+  resolveComment,
+  roundCommentCoord,
+  updateCommentBody,
+} from '../lib/boardComments'
 import { snapshotSchemeNow } from '../lib/boardSnapshotScheme'
 import { applyBoardOps, type BoardElementOp, type BoardOp, type BoardOpsResult, type BoardOpSkipped } from '../lib/boardOps'
 import { applyBoardTemplate, isBoardTemplateId, type BoardTemplateId } from '../lib/boardTemplates'
@@ -264,6 +276,26 @@ export interface BoardState {
   canvasLive: CanvasLiveSession
   /** 对比模式（P2-A）：null = 不在对比；进入时保存视口，退出时恢复。 */
   compare: BoardCompareState | null
+  /**
+   * 评论模式（P2-D，契约 §2.3）：点画布空白 = 在该处新建一条评论。
+   *
+   * 只影响**指针语义**（空白点击不再框选、长按不再弹菜单），不碰文档 —— 进出模式
+   * 不该产生历史，也不该排一次保存。Esc / 工具条按钮 / 快捷键 c 都能进能出。
+   */
+  commentMode: boolean
+  /**
+   * 正在写的评论草稿（世界坐标钉点 + 正文）。null = 没有草稿。
+   *
+   * 草稿是**临时态**（不进撤销栈、不落盘）：用户在输入框里打的字不该每敲一下进一次历史。
+   * 只有"保存"才走一次 commitBoard（一条历史 + 一次保存）。
+   */
+  commentDraft: { x: number; y: number; nodeId?: string; body: string } | null
+  /** 打开着评论卡的那条评论 id（点钉点 / 点面板条目）。 */
+  activeCommentId?: string
+  /** 评论面板是否展开（工具条按钮控制；关板即收起）。 */
+  commentsPanelOpen: boolean
+  /** 面板是否显示已解决（默认隐藏：画布上的钉点也一样，见契约 §2.3）。 */
+  showResolvedComments: boolean
   /** 文档真的从 board.json 落地过。保存闸门只认它 —— 加载中的空骨架不是用户的板。 */
   ready: boolean
   loading: boolean
@@ -432,6 +464,39 @@ export interface BoardState {
   onLiveCrash: (reason: string) => void
   /** 产物发布了新版本：Q2 口径 —— **不自动跳**，只提示有新版本（pinned 与 follow 一致）。 */
   onLivePublished: (artifactId: string, version: number) => void
+
+  // —— P2-D 板级评论：每个**文档动作**各一次 commitBoard（一条历史 + 一次保存）——
+  /** 进/出评论模式（不碰文档）。 */
+  setCommentMode: (on: boolean) => void
+  toggleCommentMode: () => void
+  /** 在某个世界坐标开一份草稿（评论模式下点空白）。返回是否真的开了。 */
+  openCommentDraft: (at: { x: number; y: number }, nodeId?: string) => boolean
+  /** 改草稿正文（纯临时态，不 commit）。 */
+  setCommentDraftBody: (body: string) => void
+  cancelCommentDraft: () => void
+  /**
+   * 保存草稿 = 一条评论落地（一次 commitBoard）。
+   *
+   * 返回 false 时 `commentError` 是原因码（空正文/超长/超条数…），由组件翻成文案 ——
+   * 静默失败会让用户以为"点了没反应"。
+   */
+  saveCommentDraft: (author?: string) => boolean
+  /** 打开/收起某条评论的评论卡（undefined = 收起）。 */
+  setActiveComment: (id: string | undefined) => void
+  setCommentsPanelOpen: (open: boolean) => void
+  setShowResolvedComments: (on: boolean) => void
+  /** 解决（一次 commitBoard）。已解决 = 无变化（不记空历史）。 */
+  resolveBoardComment: (id: string) => boolean
+  /** 重开（一次 commitBoard）。未解决 = 无变化。 */
+  reopenBoardComment: (id: string) => boolean
+  /** 删除（一次 commitBoard）。二次确认在 UI 侧。 */
+  deleteBoardComment: (id: string) => boolean
+  /** 改正文（一次 commitBoard）。 */
+  updateBoardComment: (id: string, body: string) => boolean
+  /** 把某个钉点居中（只改视口，不碰文档、不进历史）。 */
+  focusBoardComment: (id: string) => void
+  /** 最近一次评论操作的错误码（空串 = 没有错误）。 */
+  commentError: string
 
   setAskOpen: (open: boolean) => void
   /** 排一条待自动提交的 Ask（评论）；BoardAsk 消费后必须调 `setBoardAskDraft(undefined)` 清空。 */
@@ -1149,7 +1214,21 @@ function contentKey(board: BoardDoc): string {
     subtitle: board.subtitle ?? '',
     nodes: boardToWire(board).nodes,
     edges: board.edges,
+    // 评论是**文档内容**（P2-D）：不把它算进指纹，reload 会把"服务端刚解决的一条评论"
+    // 判成"内容一样"从而保留旧文档 —— 用户看到的还是未解决。
+    comments: board.comments ?? [],
   })
+}
+
+/**
+ * 把评论数组写回文档：空数组归一化成**缺省**（契约 §2.2）。
+ *
+ * 与 groups 同一条纪律：删掉最后一条评论后，文档要与"从来没有评论"逐字节相同 ——
+ * 否则每次"加一条再删掉"都会在历史里留下一个 `"comments":[]` 的假 diff。
+ */
+function withComments(board: BoardDoc, comments: readonly BoardComment[]): BoardDoc {
+  const { comments: _drop, ...rest } = board
+  return comments.length ? { ...rest, comments: [...comments] } : rest
 }
 
 /** 丢掉某个产物所有版本的封面缓存（发布后旧图不能再挂在新版本上）。 */
@@ -1274,11 +1353,17 @@ export const useBoardStore = create<BoardState>((set, get) => {
    */
   const commitBoard = (board: BoardDoc, extra: Partial<BoardState> = {}): void => {
     const s = get()
+    // 撤销/删除可能让"打开着的那条评论"消失：评论卡不能指向一条已经不存在的评论
+    //（它会渲染成一个空壳，而且按钮全部无效）。与 selection 同一个纪律：写入时就 prune。
+    const active = s.activeCommentId && board.comments?.some((c) => c.id === s.activeCommentId)
+      ? s.activeCommentId
+      : undefined
     set({
       board,
       past: [...s.past, s.board].slice(-HISTORY_MAX),
       future: [],
       selection: pruneSelection(board, s.selection),
+      activeCommentId: active,
       dirty: true,
       note: '',
       ...extra,
@@ -1337,6 +1422,12 @@ export const useBoardStore = create<BoardState>((set, get) => {
     live: undefined,
     canvasLive: initialCanvasLive(),
     compare: null,
+    commentMode: false,
+    commentDraft: null,
+    activeCommentId: undefined,
+    commentsPanelOpen: false,
+    showResolvedComments: false,
+    commentError: '',
 
     openArtifact: async (req) => {
       const seq = beginDoc()
@@ -1354,6 +1445,17 @@ export const useBoardStore = create<BoardState>((set, get) => {
       set({
         // 换板 = 对比作废（旧 groupId 在新板上没有意义，旧视口也不该被恢复）。
         compare: null,
+        // 换板 = 评论的临时态作废（草稿的钉点是旧板的世界坐标；打开着的卡片指向旧板的
+        // 评论 id）。评论本身是文档内容，随 board 一起换掉。
+        commentMode: false,
+        commentDraft: null,
+        activeCommentId: undefined,
+        commentsPanelOpen: false,
+        // 换板 = 回到默认筛选（"显示已解决"关掉）。它是**看这块板**的临时视角，不是
+        // 用户偏好：留着上一次的勾选，新板一打开就会冒出几条已解决的钉点，
+        // 与"已解决默认隐藏"（契约 §2.3）给人的预期相反。
+        showResolvedComments: false,
+        commentError: '',
         open: true,
         source: { ...req },
         liveByBoard: {},
@@ -1648,6 +1750,13 @@ export const useBoardStore = create<BoardState>((set, get) => {
         healthAllBusy: false,
         // 关板即释放整页图（重新打开会按新键重取；主进程落盘缓存仍然命中，不重截）。
         ...clearSnapshots(),
+        // 关板 = 评论的临时态一起收（草稿/卡片/面板都是"看着这块板"才有意义的东西）。
+        commentMode: false,
+        commentDraft: null,
+        activeCommentId: undefined,
+        commentsPanelOpen: false,
+        showResolvedComments: false,
+        commentError: '',
       })
     },
 
@@ -2779,6 +2888,162 @@ export const useBoardStore = create<BoardState>((set, get) => {
       // 组还在：保留对比，只清掉悬空的 hover。
       if (s.compare.hoverNodeId === nodeId) set({ compare: { ...s.compare, hoverNodeId: undefined } })
       return true
+    },
+
+    // —— P2-D 板级评论（schema 3，契约 §2.3）——
+    //
+    // 纪律：只有**文档动作**（保存草稿 / 解决 / 重开 / 改正文 / 删除）各走一次
+    // commitBoard = 一条历史 + 一次保存。进模式、开草稿、切卡片、居中视口都只动 UI 状态
+    //（草稿是临时态，绝不因为"打了几个字"就往撤销栈里塞东西）。
+
+    setCommentMode: (on) => {
+      const s = get()
+      if (s.commentMode === on) return
+      set({
+        commentMode: on,
+        // 退出评论模式 = 放弃没保存的草稿：它只是"正在写的一条"，留在画布上会变成一个
+        // 谁都点不掉的气泡（下次进模式才又出现）。
+        commentDraft: on ? s.commentDraft : null,
+        commentError: '',
+        // 进模式时展开面板（契约 §2.3）：用户在评论语境里，第一条就是"这板上有什么"。
+        ...(on ? { commentsPanelOpen: true } : {}),
+      })
+    },
+
+    toggleCommentMode: () => {
+      get().setCommentMode(!get().commentMode)
+    },
+
+    openCommentDraft: (at, nodeId) => {
+      const s = get()
+      if (!s.ready) return false
+      if (!commentCoordOK(at.x) || !commentCoordOK(at.y)) return false
+      // 锚点只在"恰好选中 1 个节点"时记（契约 §2.2）：多选说不清这条评论指的是哪张卡片。
+      const anchor = nodeId || (s.selection.length === 1 ? s.selection[0] : undefined)
+      set({
+        // 已经开着草稿时换位置：正文保留（用户点错地方不该丢掉刚打的字）。
+        commentDraft: {
+          x: roundCommentCoord(at.x),
+          y: roundCommentCoord(at.y),
+          ...(anchor ? { nodeId: anchor } : {}),
+          body: s.commentDraft?.body ?? '',
+        },
+        activeCommentId: undefined,
+        commentError: '',
+      })
+      return true
+    },
+
+    setCommentDraftBody: (body) => {
+      const s = get()
+      if (!s.commentDraft) return
+      if (s.commentDraft.body === body && !s.commentError) return
+      set({ commentDraft: { ...s.commentDraft, body }, commentError: '' })
+    },
+
+    cancelCommentDraft: () => set({ commentDraft: null, commentError: '' }),
+
+    saveCommentDraft: (author) => {
+      const s = get()
+      const draft = s.commentDraft
+      if (!s.ready || !draft) return false
+      const r = addComment(s.board.comments ?? [], { x: draft.x, y: draft.y, nodeId: draft.nodeId }, {
+        body: draft.body,
+        ...(author ? { author } : {}),
+      })
+      if (!r.ok) {
+        set({ commentError: r.error })
+        return false
+      }
+      // 整表再校验一次：历史数据（别的客户端写的、手改的）可能已经不合规，那种板不该被
+      // 本进程再存一次（bridge 会整份拒，用户只会看到一句"保存失败"）。
+      const issue = commentListIssue(r.comments)
+      if (issue) {
+        set({ commentError: issue })
+        return false
+      }
+      const newest = r.comments[r.comments.length - 1]
+      commitBoard(withComments(s.board, r.comments), {
+        commentDraft: null,
+        commentError: '',
+        ...(newest ? { activeCommentId: newest.id } : {}),
+        commentsPanelOpen: true,
+      })
+      return true
+    },
+
+    setActiveComment: (id) => {
+      const s = get()
+      if (id && !s.board.comments?.some((c) => c.id === id)) return
+      if (s.activeCommentId === id) return
+      set({ activeCommentId: id })
+    },
+
+    setCommentsPanelOpen: (open) => set({ commentsPanelOpen: open }),
+
+    setShowResolvedComments: (on) => {
+      if (get().showResolvedComments === on) return
+      set({ showResolvedComments: on })
+    },
+
+    resolveBoardComment: (id) => {
+      const s = get()
+      if (!s.ready) return false
+      const r = resolveComment(s.board.comments ?? [], id)
+      if (!r.ok) {
+        set({ commentError: r.error })
+        return false
+      }
+      // 已经解决 = 无变化：不 commit（否则一次点击变成一条空历史 + 一次假保存）。
+      if (r.changed) commitBoard(withComments(s.board, r.comments))
+      return true
+    },
+
+    reopenBoardComment: (id) => {
+      const s = get()
+      if (!s.ready) return false
+      const r = reopenComment(s.board.comments ?? [], id)
+      if (!r.ok) {
+        set({ commentError: r.error })
+        return false
+      }
+      if (r.changed) commitBoard(withComments(s.board, r.comments))
+      return true
+    },
+
+    updateBoardComment: (id, body) => {
+      const s = get()
+      if (!s.ready) return false
+      const r = updateCommentBody(s.board.comments ?? [], id, body)
+      if (!r.ok) {
+        set({ commentError: r.error })
+        return false
+      }
+      if (r.changed) commitBoard(withComments(s.board, r.comments))
+      return true
+    },
+
+    deleteBoardComment: (id) => {
+      const s = get()
+      if (!s.ready) return false
+      const r = removeComment(s.board.comments ?? [], id)
+      if (!r.ok) {
+        set({ commentError: r.error })
+        return false
+      }
+      if (!r.changed) return true
+      commitBoard(withComments(s.board, r.comments))
+      return true
+    },
+
+    focusBoardComment: (id) => {
+      const s = get()
+      const c = s.board.comments?.find((x) => x.id === id)
+      if (!c) return
+      const vp = commentFocusViewport({ x: c.x, y: c.y }, s.size, s.viewport.k)
+      // 尺寸还没量好（首帧 / 面板在折叠的右栏里）：保持原视口，绝不用 0 尺寸算 NaN。
+      if (!vp) return
+      set({ viewport: clampVp(vp), needFit: false })
     },
 
     updateArtifactNodeVersion: (nodeId, version) => {
