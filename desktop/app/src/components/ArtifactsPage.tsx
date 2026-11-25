@@ -7,6 +7,7 @@ import { copyText } from '../lib/clipboard'
 import { BOARD_ARTIFACT_MIME, encodeBoardDrag } from '../lib/boardDrag'
 import { createCanvas, shouldCloseArtifactsAfterCreate } from '../lib/boardCreate'
 import { fmtBytesShort } from '../lib/format'
+import { artifactAbsPath, artifactSourceName } from '../lib/artifactPath'
 import PageHead from './PageHead'
 import ConfirmModal from './ConfirmModal'
 import {
@@ -61,7 +62,6 @@ export default function ArtifactsPage() {
   const lang = useLang()
   const artifacts = useAppStore((s) => s.artifacts)
   const covers = useAppStore((s) => s.artifactCovers)
-  const workspace = useAppStore((s) => s.workspace)
   const refreshArtifacts = useAppStore((s) => s.refreshArtifacts)
   const setArtifactsQuery = useAppStore((s) => s.setArtifactsQuery)
   const loadArtifactCover = useAppStore((s) => s.loadArtifactCover)
@@ -205,10 +205,11 @@ export default function ArtifactsPage() {
     }
   }, [detailId, getArtifact])
 
-  const absOf = useCallback(
-    (entry: string) => (entry.startsWith('/') || !workspace ? entry : `${workspace.replace(/\/+$/, '')}/${entry}`),
-    [workspace],
-  )
+  // 绝对源码路径 = **全局根** + entry（entry 是全局根相对的 `<slug>/...`，迁移后不再带
+  // `artifacts/` 前缀）。拼接与"root 缺失怎么办"的口径都在 lib/artifactPath（纯测钉住）：
+  // 缺 root 时返回 entry 本身，**绝不**拿当前 workspace 拼一条假路径。
+  const rootDir = artifacts.root
+  const absOf = useCallback((entry: string) => artifactAbsPath(rootDir, entry), [rootDir])
 
   /**
    * 打开卡片（§27-17：退出管理页 + 在右栏打开这一版）。
@@ -602,8 +603,20 @@ export default function ArtifactsPage() {
                         {item.title}
                       </h3>
                     )}
-                    <p className="art-card-entry" title={item.entry}>
+                    <p className="art-card-entry" title={absOf(item.entry)}>
                       {midEllipsis(item.entry, 38)}
+                    </p>
+                    {/* 来源工作区（Phase 3）：列表是跨工作区的，卡片必须说清"这条是谁做的"。
+                        空 workspace = 老库里的产物（没有来源记录）→ 显示「全局库」而不是猜一个。 */}
+                    <p
+                      className={`art-src${item.workspace ? '' : ' unknown'}`}
+                      data-artifact-source={item.workspace ?? ''}
+                      title={item.workspace
+                        ? `${t('artifacts.sourceWorkspace')}: ${item.workspace}`
+                        : t('artifacts.sourceUnknown')}
+                    >
+                      <LayersIcon size={10} />
+                      <span className="art-src-name">{artifactSourceName(item.workspace) || t('artifacts.global')}</span>
                     </p>
                     <p className="art-card-meta">
                       {t('artifacts.page.meta').replace('{files}', String(item.fileCount)).replace('{size}', fmtBytesShort(item.totalBytes))}
@@ -682,7 +695,21 @@ export default function ArtifactsPage() {
       {detailId && (
         <aside className="ap-drawer" role="dialog" aria-label={t('artifacts.page.drawerTitle')}>
           <header className="ap-drawer-head">
-            <h2>{detailItem?.title ?? t('artifacts.page.drawerTitle')}</h2>
+            <div className="ap-drawer-title">
+              <h2>{detailItem?.title ?? t('artifacts.page.drawerTitle')}</h2>
+              {/* 来源工作区（Phase 3）：抽屉里同样要能看出"这条产物不是本项目做的" ——
+                  用户在这里点「重拍封面 / 删除」，越界动作的后果比他以为的大。 */}
+              <span
+                className={`art-src${detailItem?.workspace ? '' : ' unknown'}`}
+                data-artifact-source={detailItem?.workspace ?? ''}
+                title={detailItem?.workspace
+                  ? `${t('artifacts.sourceWorkspace')}: ${detailItem.workspace}`
+                  : t('artifacts.sourceUnknown')}
+              >
+                <LayersIcon size={10} />
+                <span className="art-src-name">{artifactSourceName(detailItem?.workspace) || t('artifacts.global')}</span>
+              </span>
+            </div>
             <button className="ap-icon-btn" aria-label={t('artifacts.page.drawerClose')} onClick={() => setDetailId(null)}>
               ✕
             </button>
