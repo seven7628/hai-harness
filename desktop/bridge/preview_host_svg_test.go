@@ -24,7 +24,8 @@ const svgHostSource = `<svg xmlns="http://www.w3.org/2000/svg" width="120" heigh
 
 func TestPreviewHostSVGShell(t *testing.T) {
 	ws := t.TempDir()
-	rel := "artifacts/logo.svg"
+	root := artifactTestRoot(t)
+	rel := "logo.svg"
 	abs := filepath.Join(ws, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		t.Fatal(err)
@@ -32,7 +33,7 @@ func TestPreviewHostSVGShell(t *testing.T) {
 	if err := os.WriteFile(abs, []byte(svgHostSource), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	st, err := artifacts.Open(root)
 	if err != nil {
 		t.Fatalf("打开版本库: %v", err)
 	}

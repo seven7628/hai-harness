@@ -141,7 +141,10 @@ func WithPreviewInspectorSink(fn func(PreviewInspector)) PreviewOption {
 	}
 }
 
-// ErrPreviewCrossWorkspace 产物属于别的工作区（跨 wsKey）。
+// ErrPreviewCrossWorkspace 保留的哨兵（Phase 2 之后不再返回）。
+//
+// 全局库把"产物属于哪个工作区"降级成来源记录，跨工作区预览是正常路径，不是错误。
+// 变量留着是为了不改变既有导出面（外部仍可 errors.Is），但没有任何调用点。
 //
 // 单独一个错误：命令面要把它翻成 FORBIDDEN 而不是 NOT_FOUND —— "不属于你"和
 // "不存在"对排查完全不是一件事。
@@ -424,9 +427,8 @@ func (h *PreviewHost) Open(id artifacts.ArtifactID, version int, entry, sid stri
 	if err != nil {
 		return PreviewOpen{}, err
 	}
-	if a.WSKey != h.wsKey {
-		return PreviewOpen{}, fmt.Errorf("%w: %s", ErrPreviewCrossWorkspace, id)
-	}
+	// 全局库：**不按来源工作区拒绝**。wsKey 只是宿主身份（签名/Cookie 的域），
+	// 不是产物归属键 —— 跨工作区打开的产物必须能在当前宿主里预览（§3 表 preview 行）。
 	if version <= 0 {
 		version = a.Latest
 	}
@@ -871,16 +873,12 @@ func (h *PreviewHost) serveArtifact(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	a, err := h.store.Get(id)
-	if err != nil {
+	if _, err := h.store.Get(id); err != nil {
 		h.deny(w, r, http.StatusNotFound, "artifact not found")
 		return
 	}
-	if a.WSKey != h.wsKey {
-		h.deny(w, r, http.StatusForbidden, "cross-workspace")
-		return
-	}
-	// 选区上报：走到这里说明凭据（Cookie 或路径签名）与工作区归属都已通过。
+	// 来源工作区不参与鉴权（见 Open 的同一条注释）：签名/Cookie 已经证明"这个人能看这一版"。
+	// 选区上报：走到这里说明凭据（Cookie 或路径签名）已通过。
 	// 放在读 manifest 之前：上报不需要文件清单，版本被 GC 时也该能报（模型会收到
 	// VERSION_GONE，比"点了没反应"好）。
 	if r.Method == http.MethodPost {

@@ -39,8 +39,9 @@ const designSystemStudioJSON = `{
 // designSystemStudioFixture designStudioFixture + 一份设计系统文件。
 func designSystemStudioFixture(t *testing.T) string {
 	t.Helper()
+	root := artifactTestRoot(t)
 	ws := designStudioFixture(t)
-	writeArtifactFile(t, ws, "artifacts/studio/design-system.json", designSystemStudioJSON)
+	writeArtifactFile(t, root, "studio/design-system.json", designSystemStudioJSON)
 	return ws
 }
 
@@ -64,7 +65,7 @@ func TestArtifactDesignGetFull(t *testing.T) {
 	if data["artifact_id"] != id || data["schema"] != float64(1) {
 		t.Fatalf("信封字段不对: %v", data)
 	}
-	if data["path"] != "artifacts/studio/design-system.json" {
+	if data["path"] != "studio/design-system.json" {
 		t.Fatalf("path = %v", data["path"])
 	}
 	if data["token_count"] != float64(9) || data["component_count"] != float64(1) {
@@ -160,26 +161,28 @@ func TestArtifactDesignGetErrors(t *testing.T) {
 		t.Fatalf("未知产物应 NOT_FOUND: %v", r)
 	}
 	// 产物在、但根下没有 design-system.json → NOT_FOUND（§17.4）。
+	// 全局库：同一个根下 "studio" 可能已被上一个 fixture 写过设计系统文件，先清掉。
+	_ = os.Remove(filepath.Join(artifactTestRoot(t), "studio", "design-system.json"))
 	plain := designStudioFixture(t)
 	pid, _ := publishDesignStudio(t, m, buf, plain, designStudioEntry)
 	if r := designGet(t, m, buf, plain, pid, nil); artifactCode(r) != "NOT_FOUND" {
 		t.Fatalf("没有设计系统应 NOT_FOUND: %v", r)
 	}
 	// 非 design 产物（html）→ NOT_FOUND。
-	htmlWS := artifactWorkspaceFixture(t)
+	htmlWS, root := artifactWorkspaceFixture(t)
 	hpub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": htmlWS, "entry": "artifacts/landing/index.html",
+		"workspace": htmlWS, "entry": "landing/index.html",
 	}))
 	if r := designGet(t, m, buf, htmlWS, hpub["artifact_id"].(string), nil); artifactCode(r) != "NOT_FOUND" {
 		t.Fatalf("html 产物应 NOT_FOUND: %v", r)
 	}
 	// 文件在但坏了 → DESIGN_SYSTEM_INVALID（**不**回退到镜像：坏文件是事实）。
-	writeArtifactFile(t, ws, "artifacts/studio/design-system.json", `{"schema":1,"tokens":{"color":{"bg":["#fff"]}}}`)
+	writeArtifactFile(t, root, "studio/design-system.json", `{"schema":1,"tokens":{"color":{"bg":["#fff"]}}}`)
 	r := designGet(t, m, buf, ws, id, nil)
 	if artifactCode(r) != "DESIGN_SYSTEM_INVALID" {
 		t.Fatalf("坏文件应 DESIGN_SYSTEM_INVALID: %v", r)
 	}
-	if msg, _ := r["error"].(string); !strings.Contains(msg, "artifacts/studio/design-system.json") {
+	if msg, _ := r["error"].(string); !strings.Contains(msg, "studio/design-system.json") {
 		t.Fatalf("错误里要带路径: %v", r)
 	}
 }
@@ -189,7 +192,7 @@ func TestArtifactDesignGetFallsBackToMirror(t *testing.T) {
 	m, buf := artifactTestManager(t)
 	ws := designSystemStudioFixture(t)
 	id, _ := publishDesignStudio(t, m, buf, ws, designStudioEntry)
-	if err := os.Remove(filepath.Join(ws, filepath.FromSlash("artifacts/studio/design-system.json"))); err != nil {
+	if err := os.Remove(filepath.Join(artifactTestRoot(t), filepath.FromSlash("studio/design-system.json"))); err != nil {
 		t.Fatal(err)
 	}
 	data := artifactRespData(t, designGet(t, m, buf, ws, id, nil))
@@ -201,8 +204,9 @@ func TestArtifactDesignGetFallsBackToMirror(t *testing.T) {
 // 发布 fail closed：坏文件 → publish 回 DESIGN_SYSTEM_INVALID，且不落版本。
 func TestArtifactPublishDesignSystemInvalidFailsClosed(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := designStudioFixture(t)
-	writeArtifactFile(t, ws, "artifacts/studio/design-system.json", `{"schema":2,"tokens":{}}`)
+	writeArtifactFile(t, root, "studio/design-system.json", `{"schema":2,"tokens":{}}`)
 	resp := artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
 		"workspace": ws, "entry": designStudioEntry, "type": artifacts.TypeDesign,
 	})
@@ -226,7 +230,7 @@ func TestArtifactGetIncludesDesignSystemSummary(t *testing.T) {
 		t.Fatalf("design_system 摘要缺失: %v", get)
 	}
 	if ref["schema"] != float64(1) || ref["tokens"] != float64(9) || ref["components"] != float64(1) ||
-		ref["path"] != "artifacts/studio/design-system.json" || ref["hash"] == "" {
+		ref["path"] != "studio/design-system.json" || ref["hash"] == "" {
 		t.Fatalf("摘要字段不对: %v", ref)
 	}
 	counts, _ := ref["token_counts"].(map[string]any)
@@ -239,9 +243,9 @@ func TestArtifactGetIncludesDesignSystemSummary(t *testing.T) {
 	}
 
 	// 非 design：design_system 为 null，不凭空出现摘要。
-	htmlWS := artifactWorkspaceFixture(t)
+	htmlWS, _ := artifactWorkspaceFixture(t)
 	hpub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": htmlWS, "entry": "artifacts/landing/index.html",
+		"workspace": htmlWS, "entry": "landing/index.html",
 	}))
 	hget := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_get", map[string]any{
 		"workspace": htmlWS, "id": hpub["artifact_id"].(string),
@@ -263,7 +267,7 @@ func TestArtifactDesignSystemMirror(t *testing.T) {
 	m, buf := artifactTestManager(t)
 	ws := designSystemStudioFixture(t)
 	id, _ := publishDesignStudio(t, m, buf, ws, designStudioEntry)
-	st := m.artifactStores[ws]
+	st := artifactOnlyStore(t, m)
 	if st == nil {
 		t.Fatalf("版本库没有打开")
 	}
@@ -275,11 +279,11 @@ func TestArtifactDesignSystemMirror(t *testing.T) {
 		t.Fatalf("镜像字节与规范文件不一致")
 	}
 	// 非 design 产物：镜像不存在。
-	htmlWS := artifactWorkspaceFixture(t)
+	htmlWS, _ := artifactWorkspaceFixture(t)
 	hpub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": htmlWS, "entry": "artifacts/landing/index.html",
+		"workspace": htmlWS, "entry": "landing/index.html",
 	}))
-	hst := m.artifactStores[htmlWS]
+	hst := artifactOnlyStore(t, m)
 	if _, err := hst.ReadDesignSystemMirror(artifacts.ArtifactID(hpub["artifact_id"].(string))); !errors.Is(err, artifacts.ErrDesignSystemNotFound) {
 		t.Fatalf("非 design 不该有镜像，得到 %v", err)
 	}
@@ -290,10 +294,11 @@ func TestArtifactDesignSystemMirror(t *testing.T) {
 // a.DesignSystem 是 Latest 的派生缓存；回看 v1 时拿它会把 v2 的 tokens 冒充成 v1 的。
 func TestArtifactGetDesignSystemSummaryFollowsSelectedVersion(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := designSystemStudioFixture(t)
 	id, v1 := publishDesignStudio(t, m, buf, ws, designStudioEntry)
 	v2JSON := `{"schema":1,"tokens":{"color":{"bg":"#ffffff"},"z":{"modal":5}}}`
-	writeArtifactFile(t, ws, "artifacts/studio/design-system.json", v2JSON)
+	writeArtifactFile(t, root, "studio/design-system.json", v2JSON)
 	_, v2 := publishDesignStudio(t, m, buf, ws, designStudioEntry)
 	if v2 <= v1 {
 		t.Fatalf("夹具前提不成立: v1=%d v2=%d", v1, v2)

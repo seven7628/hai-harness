@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -77,6 +78,14 @@ func NewSeatbelt(workspace string, opts ...SeatbeltOption) (*Seatbelt, error) {
 	}
 	s.OpenSubpaths = filterExplicitDenied(s.OpenSubpaths, explicitSensitive)
 	s.explicitSensitive = explicitSensitive
+	// 全局产物根（WithArtifactsRoot）：先当 open subpath 重开（源码要可读写），
+	// 库内部的写 deny 在 buildPolicy 末尾逐条发（后规则胜）。
+	for _, p := range s.artifactsExtra {
+		s.artifactsRoots = append(s.artifactsRoots, resolveRealPath(resolveHome(s.Home, p)))
+	}
+	for _, p := range s.artifactsRoots {
+		s.OpenSubpaths = append(s.OpenSubpaths, p)
+	}
 	// 只读放行子树（默认 ~/.go-code/previews）：同样归一化；与 OpenSubpaths 不相交，
 	// 但用户显式 deny 命中它时同样剔除（显式 deny 意图优先于默认 carve-out）。
 	for _, p := range defaultReadOnlyOpenSubpaths {
@@ -250,6 +259,16 @@ func (s *Seatbelt) buildPolicy() string {
 	for _, p := range s.explicitSensitive {
 		fmt.Fprintf(&b, "(deny file-read* (subpath %q))\n", p)
 		fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", p)
+	}
+	// 全局产物库的**内部文件**写拒绝（WithArtifactsRoot）：源码 `<root>/<slug>/...`
+	// 可读写，但版本库私有写序（index/journal/LOCK/idx/blobs/scratch/exports 与
+	// art_<id> 版本目录）不能让 shell 直接改。放在所有 allow 之后（SBPL 后规则胜）。
+	for _, root := range s.artifactsRoots {
+		for _, name := range []string{"index.json", "index.journal", "LOCK", "idx", "blobs", "scratch", "exports"} {
+			fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", filepath.Join(root, name))
+		}
+		// art_<id>/：id 是 8 位小写十六进制，用 regex 一次盖住（无法用 subpath 列举）。
+		fmt.Fprintf(&b, "(deny file-write* (regex #%q))\n", "^"+regexp.QuoteMeta(filepath.Join(root, "art_"))+"[0-9a-f]+(/|$)")
 	}
 	return b.String()
 }

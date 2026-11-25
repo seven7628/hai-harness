@@ -267,14 +267,12 @@ func boardCopyEntryCandidates(srcEntry string, max int) []string {
 	if max <= 0 {
 		max = 1
 	}
-	root := artifacts.BoardRootFor(srcEntry)
-	parent := path.Dir(root)
-	base := path.Base(root)
-	if root == artifactSourceRoot || parent == "." || parent == "/" {
-		// 源入口直接在 artifacts/ 下（root = "artifacts"）：这一层本身不能当名字用，
-		// 否则会得到 artifacts/artifacts-copy。副本仍放这一层，名字退回文档名 "board"。
-		parent = artifactSourceRoot
-		base = strings.TrimSuffix(artifacts.BoardFile, path.Ext(artifacts.BoardFile))
+	root := artifacts.BoardRootFor(srcEntry) // 全局相对：`<slug>`（或 `<slug>/sub`）
+	parent, base := "", strings.TrimSuffix(artifacts.BoardFile, path.Ext(artifacts.BoardFile))
+	if root != "" {
+		// 顶层 slug（`bd/board.json`）的 parent 是 "."，path.Join 会把它折叠掉；
+		// 不能在这里把 base 退回 "board"，否则每个副本都想叫 board-copy。
+		parent, base = path.Dir(root), path.Base(root)
 	}
 	out := make([]string, 0, max)
 	for i := 0; i < max; i++ {
@@ -358,7 +356,12 @@ func (m *manager) artifactCmdBoardDuplicate(c command) {
 		return
 	}
 
-	entry, eerr := m.boardDuplicateEntry(ws, wsKey, st, a.Entry, strings.TrimSpace(str(c.Payload, "entry")))
+	root, rerr := ensureArtifactGlobalRoot()
+	if rerr != nil {
+		m.respCode(c, false, "全局产物根不可用: "+rerr.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	entry, eerr := m.boardDuplicateEntry(root, st, a.Entry, strings.TrimSpace(str(c.Payload, "entry")))
 	if eerr != nil {
 		code := codeArtifactBadRequest
 		if errors.Is(eerr, errBoardEntryConflict) {
@@ -367,7 +370,7 @@ func (m *manager) artifactCmdBoardDuplicate(c command) {
 		m.respCode(c, false, eerr.Error(), code, nil)
 		return
 	}
-	abs, jerr := artifactJoinWorkspace(ws, entry)
+	abs, jerr := artifactJoinRoot(root, entry)
 	if jerr != nil {
 		m.respCode(c, false, jerr.Error(), codeArtifactEntryOutside, nil)
 		return
@@ -395,7 +398,7 @@ func (m *manager) artifactCmdBoardDuplicate(c command) {
 		}
 	}
 
-	files, closure, cerr := artifacts.CollectClosure(ws, entry, artifacts.TypeBoard)
+	files, closure, cerr := artifacts.CollectClosure(root, entry, artifacts.TypeBoard)
 	if cerr != nil {
 		rollback()
 		switch {
@@ -417,6 +420,7 @@ func (m *manager) artifactCmdBoardDuplicate(c command) {
 	}
 	pubArt, ver, perr := st.PublishCollected(artifacts.PublishRequest{
 		WSKey:      wsKey,
+		Scope:      artifacts.ScopeGlobal,
 		Entry:      entry,
 		Type:       artifacts.TypeBoard,
 		Title:      title,
@@ -464,17 +468,18 @@ var errBoardEntryConflict = errors.New("board copy entry conflict")
 //
 // 冲突判据是**两处都空**：磁盘上没有同名文件（否则会覆盖别人的源码），版本库里也没有
 // 同 entry 的产物（否则复制会变成"往原产物再发一版"，把用户的副本写进原件历史）。
-func (m *manager) boardDuplicateEntry(ws, wsKey string, st *artifacts.Store, srcEntry, rawExplicit string) (string, error) {
+func (m *manager) boardDuplicateEntry(root string, st *artifacts.Store, srcEntry, rawExplicit string) (string, error) {
 	taken := func(rel string) bool {
-		return boardEntryTaken(ws, wsKey, st, rel)
+		return boardEntryTaken(root, st, rel)
 	}
 	if rawExplicit != "" {
-		rel, err := m.artifactRelFromPayload(ws, rawExplicit)
+		rel, err := m.artifactRelFromPayload(root, rawExplicit)
 		if err != nil {
 			return "", fmt.Errorf("目标入口不合法: %w", err)
 		}
-		if !strings.HasPrefix(rel, artifactSourcePrefix) || !artifacts.IsBoardEntry(rel) {
-			return "", fmt.Errorf("目标入口必须是 %s 下的 %s（收到 %s）", artifactSourcePrefix, artifacts.BoardFile, rel)
+		// 全局相对入口：不再要求 `artifacts/` 前缀，只要求它是 board.json 的产物根。
+		if !artifacts.IsBoardEntry(rel) {
+			return "", fmt.Errorf("目标入口必须是 %s（收到 %s）", artifacts.BoardFile, rel)
 		}
 		if taken(rel) {
 			return "", fmt.Errorf("%w: %s 已被占用（换一个目录名，或先删掉那个画板）", errBoardEntryConflict, rel)
@@ -495,14 +500,18 @@ func (m *manager) boardDuplicateEntry(ws, wsKey string, st *artifacts.Store, src
 //
 // 两处都要查：只看磁盘会"往已有产物再发一版"（用户的新画布被塞进别人的历史），
 // 只看版本库会覆盖一份没发布过的 board.json（别人的本地草稿直接没了）。
-func boardEntryTaken(ws, wsKey string, st *artifacts.Store, rel string) bool {
+func boardEntryTaken(root string, st *artifacts.Store, rel string) bool {
 	if rel == "" {
 		return true
 	}
-	if _, err := st.Get(artifacts.NewArtifactID(wsKey, rel)); err == nil {
+	// 全局坐标系：同一个 entry 在所有工作区是同一个产物（LookupEntry 的键不含 wsKey）。
+	if _, ok := st.LookupEntry(rel); ok {
 		return true
 	}
-	abs, jerr := artifactJoinWorkspace(ws, rel)
+	if _, err := st.Get(artifacts.NewArtifactIDForEntry(rel)); err == nil {
+		return true
+	}
+	abs, jerr := artifactJoinRoot(root, rel)
 	if jerr != nil {
 		return true
 	}
@@ -514,9 +523,10 @@ func boardEntryTaken(ws, wsKey string, st *artifacts.Store, rel string) bool {
 
 // boardCreateEntryCandidates 新建画布的候选入口（纯函数，测试直接钉）。
 //
-// 顺序固定：`artifacts/board/board.json`、`artifacts/board-2/board.json` … 名字里不带
-// 随机串 —— 用户在文件树里看到的目录名就是"第几块画布"，随机后缀等于一串无名目录；
-// 顺序稳定才可测、也才可复现。冲突由调用方按"磁盘 + 版本库"判。
+// 顺序固定：`board/board.json`、`board-2/board.json` … （**全局相对**，不再有
+// `artifacts/` 前缀）名字里不带随机串 —— 用户在文件树里看到的目录名就是"第几块画布"，
+// 随机后缀等于一串无名目录；顺序稳定才可测、也才可复现。冲突由调用方按
+// "磁盘 + 版本库"判（全局唯一）。
 func boardCreateEntryCandidates(max int) []string {
 	if max <= 0 {
 		max = 1
@@ -527,7 +537,7 @@ func boardCreateEntryCandidates(max int) []string {
 		if i > 0 {
 			name = fmt.Sprintf("board-%d", i+1)
 		}
-		out = append(out, path.Join(artifactSourceRoot, name, artifacts.BoardFile))
+		out = append(out, path.Join(name, artifacts.BoardFile))
 	}
 	return out
 }
@@ -567,6 +577,11 @@ func (m *manager) artifactCmdBoardCreate(c command) {
 		m.respCode(c, false, "打开产物库失败: "+serr.Error(), codeArtifactBadRequest, nil)
 		return
 	}
+	root, rerr := ensureArtifactGlobalRoot()
+	if rerr != nil {
+		m.respCode(c, false, "全局产物根不可用: "+rerr.Error(), codeArtifactBadRequest, nil)
+		return
+	}
 
 	// 空白画布直接写成当前 schema（统一写最新，计划 §2.10）：新建的板不该一出生就是"旧板"。
 	doc := []byte(`{"schema":3,"nodes":[]}`)
@@ -593,7 +608,7 @@ func (m *manager) artifactCmdBoardCreate(c command) {
 
 	entry := ""
 	for _, rel := range boardCreateEntryCandidates(50) {
-		if !boardEntryTaken(ws, wsKey, st, rel) {
+		if !boardEntryTaken(root, st, rel) {
 			entry = rel
 			break
 		}
@@ -602,7 +617,7 @@ func (m *manager) artifactCmdBoardCreate(c command) {
 		m.respCode(c, false, fmt.Sprintf("%v: 找不到可用的画布目录（已试 50 个 board-N）", errBoardEntryConflict), codeArtifactEntryConflict, nil)
 		return
 	}
-	abs, jerr := artifactJoinWorkspace(ws, entry)
+	abs, jerr := artifactJoinRoot(root, entry)
 	if jerr != nil {
 		m.respCode(c, false, jerr.Error(), codeArtifactEntryOutside, nil)
 		return
@@ -630,7 +645,7 @@ func (m *manager) artifactCmdBoardCreate(c command) {
 		}
 	}
 
-	files, closure, cerr := artifacts.CollectClosure(ws, entry, artifacts.TypeBoard)
+	files, closure, cerr := artifacts.CollectClosure(root, entry, artifacts.TypeBoard)
 	if cerr != nil {
 		rollback()
 		switch {
@@ -650,6 +665,7 @@ func (m *manager) artifactCmdBoardCreate(c command) {
 	}
 	pubArt, ver, perr := st.PublishCollected(artifacts.PublishRequest{
 		WSKey:      wsKey,
+		Scope:      artifacts.ScopeGlobal,
 		Entry:      entry,
 		Type:       artifacts.TypeBoard,
 		Title:      title,

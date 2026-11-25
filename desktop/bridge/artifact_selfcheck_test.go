@@ -62,7 +62,7 @@ func TestSelfCheckCollectsAndDedupes(t *testing.T) {
 // TestSelfCheckFeedbackLoop 自检回灌（§15 第二半）：有报错才回灌、最多两轮、正文含事实。
 func TestSelfCheckFeedbackLoop(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, _ := artifactWorkspaceFixture(t)
 	sid := newSessionID(t, m, buf, ws)
 	_, _, _ = publishLanding(t, m, buf, ws)
 
@@ -73,7 +73,7 @@ func TestSelfCheckFeedbackLoop(t *testing.T) {
 
 	// 带 session_id 发布一次 → 登记观察；没有报错 → 仍不回灌。
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html", "session_id": sid,
+		"workspace": ws, "entry": "landing/index.html", "session_id": sid,
 	}))
 	pubID, _ := pub["artifact_id"].(string)
 	pubVer := intVal(pub, "version", 0)

@@ -18,7 +18,7 @@ func artifactVersionsEvent(runID string, refs ...events.ArtifactVersionRef) *eve
 	return &events.AgentEnd{
 		RunId: runID, Content: "done", FinishReason: core.FinishReasonStop,
 		Artifacts: []core.Artifact{{
-			Name: "index.html", Path: "artifacts/report/index.html", Kind: core.ArtifactKindModified, Size: 10, Lines: 3, SHA256: "h",
+			Name: "index.html", Path: "report/index.html", Kind: core.ArtifactKindModified, Size: 10, Lines: 3, SHA256: "h",
 		}},
 		ArtifactVersions: refs,
 		Timestamp:        time.Now(), EventType: events.AgentEndType,
@@ -29,7 +29,7 @@ func artifactVersionsEvent(runID string, refs ...events.ArtifactVersionRef) *eve
 func TestReducerPassesArtifactVersions(t *testing.T) {
 	r := NewViewReducer()
 	r.Apply(artifactVersionsEvent("run-v1",
-		events.ArtifactVersionRef{Path: "artifacts/report/index.html", ArtifactID: "art_1", Version: 3, VersionID: "vid-3"},
+		events.ArtifactVersionRef{Path: "report/index.html", ArtifactID: "art_1", Version: 3, VersionID: "vid-3"},
 	), EventMeta{})
 
 	blk := artifactsOf(t, r)
@@ -40,7 +40,7 @@ func TestReducerPassesArtifactVersions(t *testing.T) {
 		t.Fatalf("ArtifactVersions = %v", blk.ArtifactVersions)
 	}
 	got := blk.ArtifactVersions[0]
-	if got.Path != "artifacts/report/index.html" || got.ArtifactID != "art_1" || got.Version != 3 || got.VersionID != "vid-3" {
+	if got.Path != "report/index.html" || got.ArtifactID != "art_1" || got.Version != 3 || got.VersionID != "vid-3" {
 		t.Fatalf("version projection mismatch: %+v", got)
 	}
 	// Artifacts（文件级）与 ArtifactVersions（产物级）必须并存，互不覆盖。
@@ -54,7 +54,7 @@ func TestReducerPassesArtifactVersions(t *testing.T) {
 func TestSnapshotDeepCopiesArtifactVersions(t *testing.T) {
 	r := NewViewReducer()
 	r.Apply(artifactVersionsEvent("run-v2",
-		events.ArtifactVersionRef{Path: "artifacts/a/index.html", ArtifactID: "art_a", Version: 1, VersionID: "h1"},
+		events.ArtifactVersionRef{Path: "a/index.html", ArtifactID: "art_a", Version: 1, VersionID: "h1"},
 	), EventMeta{})
 
 	cp := r.Snapshot()
@@ -91,7 +91,7 @@ func TestOldCheckpointWithoutArtifactVersionsLoads(t *testing.T) {
 		"schema": 1, "seq": 7,
 		"blocks": [{
 			"kind": "artifacts", "id": 1, "run_id": "run-old", "ts": 1700000000000,
-			"artifacts": [{"name": "index.html", "path": "artifacts/x/index.html", "kind": "created"}]
+			"artifacts": [{"name": "index.html", "path": "x/index.html", "kind": "created"}]
 		}]
 	}`
 	var snap Checkpoint

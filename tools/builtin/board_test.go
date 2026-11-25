@@ -37,8 +37,8 @@ func bdToolDoc(title string) string {
 // bdToolFixture 落一份 board.json 并发布（返回 artifact id）。
 func bdToolFixture(t *testing.T, h *artifactHarness) string {
 	t.Helper()
-	h.write(t, "artifacts/bd/board.json", bdToolDoc("v1"))
-	res := h.publishOK(t, "artifacts/bd/board.json")
+	h.write(t, "bd/board.json", bdToolDoc("v1"))
+	res := h.publishOK(t, "bd/board.json")
 	id, _ := res["artifact_id"].(string)
 	if id == "" {
 		t.Fatalf("publish 没回 artifact_id: %v", res)
@@ -49,7 +49,7 @@ func bdToolFixture(t *testing.T, h *artifactHarness) string {
 // bdToolDisk 读磁盘上的 board.json（结构断言用）。
 func bdToolDisk(t *testing.T, h *artifactHarness) artifacts.BoardDoc {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(h.root, "artifacts", "bd", "board.json"))
+	b, err := os.ReadFile(filepath.Join(h.root, "bd", "board.json"))
 	if err != nil {
 		t.Fatalf("读磁盘 board.json 失败: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestBoardApplyToolHappyPath(t *testing.T) {
 	if s, _ := res["version_id"].(string); s == "" {
 		t.Fatalf("必须回 version_id: %v", res)
 	}
-	if res["entry"] != "artifacts/bd/board.json" {
+	if res["entry"] != "bd/board.json" {
 		t.Fatalf("entry = %v", res["entry"])
 	}
 	if n, _ := res["applied"].(float64); int(n) != 3 {
@@ -230,8 +230,8 @@ func TestBoardApplyToolRejectsNonBoardOps(t *testing.T) {
 // 不是 Board 的产物：拒绝（不能往一个 html 产物目录里塞 board.json）。
 func TestBoardApplyToolRejectsNonBoardArtifact(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/landing/index.html", "<h1>hi</h1>")
-	pub := h.publishOK(t, "artifacts/landing/index.html")
+	h.write(t, "landing/index.html", "<h1>hi</h1>")
+	pub := h.publishOK(t, "landing/index.html")
 	id, _ := pub["artifact_id"].(string)
 
 	res := h.call(t, "board_apply", map[string]any{
@@ -244,7 +244,7 @@ func TestBoardApplyToolRejectsNonBoardArtifact(t *testing.T) {
 	if res["code"] != codeInvalidArg {
 		t.Fatalf("code = %v, want %s", res["code"], codeInvalidArg)
 	}
-	if _, err := os.Stat(filepath.Join(h.root, "artifacts", "landing", "board.json")); err == nil {
+	if _, err := os.Stat(filepath.Join(h.root, "landing", "board.json")); err == nil {
 		t.Fatal("拒绝之后不许留下 board.json")
 	}
 }
@@ -253,14 +253,14 @@ func TestBoardApplyToolRejectsNonBoardArtifact(t *testing.T) {
 // 写盘位置无从推导 → 拒绝，且不猜一个位置写进去。
 func TestBoardApplyToolRejectsWrongEntry(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/mis/index.html", "<h1>不是 Board</h1>")
-	files, closure, err := artifacts.CollectClosure(h.root, "artifacts/mis/index.html", artifacts.TypeBoard)
+	h.write(t, "mis/index.html", "<h1>不是 Board</h1>")
+	files, closure, err := artifacts.CollectClosure(h.root, "mis/index.html", artifacts.TypeBoard)
 	if err != nil {
 		t.Fatal(err)
 	}
 	art, _, err := h.store.PublishCollected(artifacts.PublishRequest{
 		WSKey:      h.root,
-		Entry:      "artifacts/mis/index.html",
+		Entry:      "mis/index.html",
 		Type:       artifacts.TypeBoard,
 		Files:      files,
 		DeclaredBy: artifacts.DeclaredByUser,
@@ -280,7 +280,7 @@ func TestBoardApplyToolRejectsWrongEntry(t *testing.T) {
 	if !strings.Contains(msg, "expected board.json") {
 		t.Fatalf("message 应指出入口名要求: %q", msg)
 	}
-	if _, err := os.Stat(filepath.Join(h.root, "artifacts", "mis", "board.json")); err == nil {
+	if _, err := os.Stat(filepath.Join(h.root, "mis", "board.json")); err == nil {
 		t.Fatal("入口名不对时不许写 board.json")
 	}
 }
@@ -326,9 +326,9 @@ func TestBoardApplyToolRejectsCorruptSource(t *testing.T) {
 	id := bdToolFixture(t, h)
 
 	// 手改坏源码（悬空 edge）：版本库里还是好的，磁盘上的不是。
-	h.write(t, "artifacts/bd/board.json",
+	h.write(t, "bd/board.json",
 		`{"schema":1,"nodes":[{"id":"n1","kind":"card","frame":{"x":0,"y":0,"w":1,"h":1}}],"edges":[{"id":"e1","from":"n1","to":"zz"}]}`)
-	before, err := os.ReadFile(filepath.Join(h.root, "artifacts", "bd", "board.json"))
+	before, err := os.ReadFile(filepath.Join(h.root, "bd", "board.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +343,7 @@ func TestBoardApplyToolRejectsCorruptSource(t *testing.T) {
 	if res["code"] != codeBoardInvalid {
 		t.Fatalf("code = %v, want %s", res["code"], codeBoardInvalid)
 	}
-	after, err := os.ReadFile(filepath.Join(h.root, "artifacts", "bd", "board.json"))
+	after, err := os.ReadFile(filepath.Join(h.root, "bd", "board.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +360,7 @@ func TestBoardApplyToolRollsBackWhenPublishFails(t *testing.T) {
 	h := newArtifactHarness(t)
 	id := bdToolFixture(t, h)
 
-	dir := filepath.Join(h.root, "artifacts", "bd")
+	dir := filepath.Join(h.root, "bd")
 	for i := 0; i < 210; i++ {
 		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%03d.txt", i)), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
@@ -440,7 +440,7 @@ func bdToolProposeOps() []any {
 func TestBoardProposeToolDoesNotTouchDisk(t *testing.T) {
 	h := newArtifactHarness(t)
 	id := bdToolFixture(t, h)
-	before, err := os.ReadFile(filepath.Join(h.root, "artifacts", "bd", "board.json"))
+	before, err := os.ReadFile(filepath.Join(h.root, "bd", "board.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,7 +459,7 @@ func TestBoardProposeToolDoesNotTouchDisk(t *testing.T) {
 	if skipped, _ := res["skipped"].([]any); len(skipped) != 0 {
 		t.Fatalf("合法 op 不该被跳过: %v", res["skipped"])
 	}
-	if res["entry"] != "artifacts/bd/board.json" {
+	if res["entry"] != "bd/board.json" {
 		t.Fatalf("entry = %v", res["entry"])
 	}
 	if n, _ := res["based_on_version"].(float64); int(n) != 1 {
@@ -500,7 +500,7 @@ func TestBoardProposeToolDoesNotTouchDisk(t *testing.T) {
 	}
 
 	// —— 磁盘与版本库：一个字节都不能变 ——
-	after, err := os.ReadFile(filepath.Join(h.root, "artifacts", "bd", "board.json"))
+	after, err := os.ReadFile(filepath.Join(h.root, "bd", "board.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,7 +651,7 @@ func TestBoardProposeToolPermissions(t *testing.T) {
 // 反证同一条通道是活的（apply 发了一条），否则"没发"可能只是没接上。
 func TestBoardProposeToolEmitsNoPublishedEvent(t *testing.T) {
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "artifacts"), 0o755); err != nil {
+	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	st, err := artifacts.Open(filepath.Join(root, ".artifacts"))
@@ -662,7 +662,7 @@ func TestBoardProposeToolEmitsNoPublishedEvent(t *testing.T) {
 
 	var published []string
 	ts := NewArtifactTools(ArtifactDeps{
-		Root: root, WSKey: root, Store: st,
+		Root: root, ArtifactsRoot: root, WSKey: root, Store: st,
 		Session:     func() string { return "s-1" },
 		OnPublished: func(_, id string, v int) { published = append(published, fmt.Sprintf("%s@v%d", id, v)) },
 	})
@@ -686,13 +686,13 @@ func TestBoardProposeToolEmitsNoPublishedEvent(t *testing.T) {
 		}
 		return v
 	}
-	if err := os.MkdirAll(filepath.Join(root, "artifacts", "bd"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "bd"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "artifacts", "bd", "board.json"), []byte(bdToolDoc("v1")), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "bd", "board.json"), []byte(bdToolDoc("v1")), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	pub := call("artifact_publish", `{"entry":"artifacts/bd/board.json"}`)
+	pub := call("artifact_publish", `{"entry":"bd/board.json"}`)
 	if pub["ok"] != true {
 		t.Fatalf("发布布景失败: %v", pub)
 	}

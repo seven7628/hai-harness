@@ -41,11 +41,10 @@ import (
 	"github.com/seven7628/hai-harness/tools"
 )
 
-// 产物区与草稿区的目录名前缀（§5.3 / §13.5）。相对路径一律「工作区根相对 + posix」。
-const (
-	artifactDirPrefix  = "artifacts"
-	artifactScratchDir = ".scratch"
-)
+// 草稿区目录名（§13.5）。产物**源码**不再在工作区里：全局根 `<root>/<slug>/...`
+// 由 ArtifactDeps.ArtifactsRoot 给，entry 是全局根相对 posix
+// （docs/GLOBAL_ARTIFACTS_MIGRATION_2026-11-24.md §1/§5）。
+const artifactScratchDir = ".scratch"
 
 // 工具级硬限制。全部是**模型可控输入**的上限（内存放大与轮次浪费的口子）。
 const (
@@ -114,17 +113,20 @@ type SelectionRef struct {
 
 // ArtifactDeps 产物工具的注入依赖（避免 tools/builtin ←→ artifacts 包循环）。
 //
-//   - Root   工作区根（绝对路径）。产物区源码一律从它下面读，见文件头注释。
-//   - WSKey  版本库的稳定工作区键（§5.6 / R1：所有键都必须带它，否则两个工作区串读）。
-//   - Store  版本库实例（宿主按工作区缓存，见 desktop/bridge 的 artifactStore）。
-//   - Refs   本会话**未发送**的选区引用（宿主提供）；nil = 没有选区（返回空列表）。
-//   - Session 当前会话 id（Refs 的入参）；nil = 无会话。
+//   - Root         工作区根（绝对路径）：**只**用于 `.scratch`（promote 的来源）。
+//   - ArtifactsRoot 全局产物根（绝对路径，`$HOME/.go-code/artifacts` 或
+//     `$HAI_ARTIFACTS_DIR`）：产物源码与版本库都在它下面，entry 是全局根相对。
+//   - WSKey        来源工作区键（publish 时写进 Artifact.WSKey 做审计/badge；不再参与 id）。
+//   - Store        版本库实例（进程内**全局唯一**，见 desktop/bridge 的 artifactStore）。
+//   - Refs         本会话**未发送**的选区引用（宿主提供）；nil = 没有选区（返回空列表）。
+//   - Session      当前会话 id（Refs 的入参）；nil = 无会话。
 type ArtifactDeps struct {
-	Root    string
-	WSKey   string
-	Store   *artifacts.Store
-	Refs    func(sid string) []SelectionRef
-	Session func() string
+	Root          string
+	ArtifactsRoot string
+	WSKey         string
+	Store         *artifacts.Store
+	Refs          func(sid string) []SelectionRef
+	Session       func() string
 	// OnPublished 发布成功后的宿主回调（可选）：bridge 用它推 artifact_published 事件，
 	// 前端据此在**别的会话**发布时只出未读点、不抢视线（§20.3 会话作用域）。
 	// 参数：sessionID、artifactID、version。nil = 不通知（SDK/测试装配）。
@@ -235,45 +237,88 @@ func (s *artifactTools) rel(raw string) (string, error) {
 	return artifacts.NormalizeRel(p)
 }
 
-// abs 工作区相对路径 → 绝对路径。
+// abs 工作区相对路径 → 绝对路径（只用于 `.scratch`；产物源码走 entryAbs）。
 func (s *artifactTools) abs(rel string) string {
 	return filepath.Join(s.root(), filepath.FromSlash(rel))
 }
 
-// resolveArtifactFile 把 artifact_edit 的 file 参数解析成工作区相对路径。
+// artifactsRoot 全局产物根（绝对路径）；空 = 宿主没接线。
+func (s *artifactTools) artifactsRoot() string { return strings.TrimSpace(s.d.ArtifactsRoot) }
+
+// entryRel 把入参归一化成「**全局根相对** + posix」的产物 entry（`<slug>/...`）。
 //
-// 三种写法都收：工作区相对（"artifacts/report/index.html"）、**入口目录相对**
-// （"index.html"）与**产物根相对**（design 的 "boards/home.html"）。后两种是模型最
-// 自然的写法（它刚看过 source_get 的 path 或 refs 的 selector），只支持第一种会让它
-// 每次都写长前缀、写错一次就浪费一轮。
+// 两种写法都收（迁移契约 §5）：绝对路径（必须在全局根下）与全局相对。出口一律过
+// artifacts.ValidateArtifactEntry —— 至少两段、slug 合规、不占用 index.json / idx /
+// blobs / scratch / exports / LOCK / art_* 这些库内部名字。这是所有写入口的唯一闸门。
+func (s *artifactTools) entryRel(raw string) (string, error) {
+	root := s.artifactsRoot()
+	if root == "" {
+		return "", artifacts.ErrInvalidEntry
+	}
+	p := strings.TrimSpace(strings.ReplaceAll(raw, `\`, "/"))
+	if p == "" {
+		return "", artifacts.ErrInvalidEntry
+	}
+	if filepath.IsAbs(filepath.FromSlash(p)) {
+		base := filepath.Clean(root)
+		abs := filepath.Clean(filepath.FromSlash(p))
+		realBase, realAbs := resolveRealTarget(base), resolveRealTarget(abs)
+		if realAbs != realBase && !strings.HasPrefix(realAbs, realBase+string(os.PathSeparator)) {
+			return "", fmt.Errorf("%w: %q is outside the artifacts root %s", artifacts.ErrInvalidEntry, raw, root)
+		}
+		rel, err := filepath.Rel(base, abs)
+		if err != nil {
+			return "", fmt.Errorf("%w: %w", artifacts.ErrInvalidEntry, err)
+		}
+		p = filepath.ToSlash(rel)
+	}
+	if err := artifacts.ValidateArtifactEntry(p); err != nil {
+		return "", err
+	}
+	return artifacts.NormalizeRel(p)
+}
+
+// entryAbs 全局相对 entry → 绝对路径。
+func (s *artifactTools) entryAbs(rel string) string {
+	return filepath.Join(s.artifactsRoot(), filepath.FromSlash(rel))
+}
+
+// resolveArtifactFile 把 artifact_edit 的 file 参数解析成**全局相对** entry。
+//
+// 三种写法都收：全局相对（"landing/index.html"）、**入口目录相对**（"index.html"）
+// 与**产物根相对**（design 的 "boards/home.html"）。后两种是模型最自然的写法
+// （它刚看过 source_get 的 path 或 refs 的 selector），只支持第一种会让它每次都写
+// 长前缀、写错一次就浪费一轮。
 //
 // 入口目录优先、产物根兜底：非 design 时两者相同（零变化）；design 时入口目录是
 // `boards/`，模型写 "home.html" 与 "boards/home.html" 都该落到同一块板上。
 func (s *artifactTools) resolveArtifactFile(raw, entryDir, artifactRoot string) (string, error) {
-	if rel, err := s.rel(raw); err == nil && underArtifacts(rel) {
-		return rel, nil
+	// ① 先按**全局相对**解释：`landing/index.html` 这种写法在磁盘上真的存在时优先。
+	if rel, err := s.entryRel(raw); err == nil {
+		if _, statErr := os.Stat(s.entryAbs(rel)); statErr == nil {
+			return rel, nil
+		}
 	}
-	first, err := s.rel(path.Join(entryDir, strings.TrimSpace(raw)))
-	if err != nil || artifactRoot == "" || artifactRoot == entryDir {
-		return first, err
+	// ② 再按入口目录 / 产物根相对解释：`boards/home.html` 与 `home.html` 都是模型
+	// 最自然的写法（它刚看过 source_get 的 path 或 selector）。
+	raw = strings.TrimSpace(raw)
+	first, ferr := s.entryRel(path.Join(entryDir, raw))
+	if ferr != nil {
+		// 入口目录相对也非法：退回全局解释的结果（错误信息里能看到真实原因）。
+		return s.entryRel(raw)
 	}
-	if _, statErr := os.Stat(s.abs(first)); statErr == nil {
-		return first, nil
-	}
-	second, err2 := s.rel(path.Join(artifactRoot, strings.TrimSpace(raw)))
-	if err2 != nil {
-		return first, nil
-	}
-	if _, statErr := os.Stat(s.abs(second)); statErr == nil {
-		return second, nil
+	if artifactRoot != "" && artifactRoot != entryDir {
+		if second, serr := s.entryRel(path.Join(artifactRoot, raw)); serr == nil {
+			if _, statErr := os.Stat(s.entryAbs(second)); statErr == nil {
+				return second, nil
+			}
+		}
 	}
 	return first, nil
 }
 
-// underArtifacts 是否在产物区（`artifacts/...`）。
-func underArtifacts(rel string) bool {
-	return strings.HasPrefix(rel, artifactDirPrefix+"/")
-}
+// isArtifactEntry 是否是一条合法的全局产物 entry（`<slug>/...`）。
+func isArtifactEntry(rel string) bool { return artifacts.ValidateArtifactEntry(rel) == nil }
 
 // fail 失败结果（§6.2：永不抛异常 —— 返回对象，不返回 error）。
 func fail(code, message string) string {
@@ -322,7 +367,7 @@ func artifactNoiseFile(name string) bool { return artifacts.IsClosureNoiseFile(n
 // 目录、200 文件/50MB/200MB 上限）现在同时被 Agent 工具与 bridge 命令使用。两处各写
 // 一份的话，"工具发布的产物少一个文件"这种差异只会在用户点发布时暴露。
 func (s *artifactTools) collectClosure(entryRel, typ string) (map[string][]byte, artifacts.ClosureInfo, error) {
-	return artifacts.CollectClosure(s.root(), entryRel, typ)
+	return artifacts.CollectClosure(s.artifactsRoot(), entryRel, typ)
 }
 
 // publishFiles 调版本库发布（三个写工具共用：publish / promote / edit 最后一步都是它）。
@@ -335,6 +380,7 @@ func (s *artifactTools) publishFiles(entry string, files map[string][]byte, clos
 	// PublishCollected 按 type 选写路径：design 先 stamping（补 data-nid），其余快照。
 	art, ver, err := s.d.Store.PublishCollected(artifacts.PublishRequest{
 		WSKey:      s.d.WSKey,
+		Scope:      artifacts.ScopeGlobal,
 		Entry:      entry,
 		Type:       typ,
 		Title:      title,
@@ -346,7 +392,7 @@ func (s *artifactTools) publishFiles(entry string, files map[string][]byte, clos
 		case errors.Is(err, artifacts.ErrEntryMissing):
 			return fail(codeEntryMissing, "entry "+entry+" is not in the published file set"), false
 		case errors.Is(err, artifacts.ErrInvalidPath):
-			return fail(codeEntryOutside, "path is outside the workspace: "+err.Error()), false
+			return fail(codeEntryOutside, "path is outside the artifacts root: "+err.Error()), false
 		case errors.Is(err, artifacts.ErrDesignSystemInvalid):
 			// D3-A Slice 3：design-system.json 坏了就整次发布失败（fail closed）。模型
 			// 需要稳定码才能分流（"去修文件"），而不是把 PUBLISH_FAILED 当成磁盘问题重试。
@@ -389,8 +435,8 @@ type artifactPublishTool struct {
 func (s *artifactTools) publishBase() tools.BaseTool {
 	return tools.BaseTool{
 		Name_: "artifact_publish",
-		Description_: "Publish a file in the artifacts/ folder as an artifact version (snapshot of its directory). " +
-			"entry must be a path inside artifacts/ (e.g. artifacts/report/index.html) that exists on disk. " +
+		Description_: "Publish a file under the GLOBAL artifacts root as an artifact version (snapshot of its directory). " +
+			"entry is globally relative (`<slug>/...`, e.g. landing/index.html) or an absolute path under the artifacts root; it must exist on disk. " +
 			"The published file set is, for Phase 1, every regular file in the entry's own directory (hidden/temp/node_modules noise is skipped; cross-directory dependencies are not followed) — the response reports closure:\"phase1-dir\" so callers can tell. " +
 			"For type=design the closure is the whole artifact root (the directory containing boards/), recursively: boards/, boards/assets/ and design.json must land in the same version; the response reports closure:\"design-recursive\". " +
 			"Design versions are stamped (each board element gets a stable data-nid) and the response reports kind:\"stamp\" when new ids were allocated, \"snapshot\" when only existing ids were reused. " +
@@ -399,7 +445,7 @@ func (s *artifactTools) publishBase() tools.BaseTool {
 			"Publishing identical content again is a no-op and does NOT create a new version (idempotent, so scripts can call it freely). " +
 			"Returns {ok, artifact_id, version, version_id, files, total_bytes, closure, kind}. Failures return {ok:false, code, message} with code ENTRY_MISSING / ENTRY_OUTSIDE / TOO_LARGE.",
 		Params_: tools.Obj(map[string]any{
-			"entry": tools.Str("Entry file path, relative to the workspace root and inside artifacts/ (e.g. \"artifacts/report/index.html\"). Absolute paths under the workspace are accepted too."),
+			"entry": tools.Str("Entry file path, globally relative to the artifacts root (e.g. \"landing/index.html\") or absolute under that root."),
 			"title": tools.Str("Optional human title for the artifact card. Omitted on later publishes keeps the existing title."),
 			"type": tools.Map{
 				"type":        "string",
@@ -421,11 +467,11 @@ func (t *artifactPublishTool) Call(_ context.Context, _ string, arguments string
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 		return fail(codeInvalidArg, "invalid arguments: "+err.Error()), nil
 	}
-	rel, err := t.s.rel(args.Entry)
-	if err != nil || !underArtifacts(rel) {
-		return fail(codeEntryOutside, "entry must live under artifacts/ inside the workspace"), nil
+	rel, err := t.s.entryRel(args.Entry)
+	if err != nil {
+		return fail(codeEntryOutside, "entry must be <slug>/... under the global artifacts root: "+args.Entry), nil
 	}
-	entryAbs := t.s.abs(rel)
+	entryAbs := t.s.entryAbs(rel)
 	info, serr := os.Stat(entryAbs)
 	if serr != nil || !info.Mode().IsRegular() {
 		return fail(codeEntryMissing, "entry file not found: "+rel), nil
@@ -437,7 +483,7 @@ func (t *artifactPublishTool) Call(_ context.Context, _ string, arguments string
 	// 把 design 的闭包退回入口目录，其他画板直接从新版本里消失（store 侧同一条兜底）。
 	typ := strings.TrimSpace(args.Type)
 	if typ == "" && t.s.d.Store != nil {
-		if cur, gerr := t.s.d.Store.Get(artifacts.NewArtifactID(t.s.d.WSKey, rel)); gerr == nil {
+		if cur, gerr := t.s.d.Store.Get(artifacts.NewArtifactIDForEntry(rel)); gerr == nil {
 			typ = cur.Type
 		}
 	}
@@ -513,9 +559,9 @@ type artifactPromoteTool struct {
 func (s *artifactTools) promoteBase() tools.BaseTool {
 	return tools.BaseTool{
 		Name_: "artifact_promote",
-		Description_: "Promote a draft under .scratch/ into a real artifact: copies .scratch/<name>/ to artifacts/<name>/ and publishes it. " +
-			"from must be inside .scratch/ (drafts are scratch work, not artifacts yet). " +
-			"Fails with TARGET_EXISTS when artifacts/<name>/ already exists — promotion never overwrites an existing artifact (delete or rename first). " +
+		Description_: "Promote a draft under the workspace's .scratch/ into a real artifact: copies .scratch/<name>/ to `<artifacts root>/<slug>/` (globally unique) and publishes it. " +
+			"from must be inside the workspace's .scratch/ (drafts are scratch work, not artifacts yet). " +
+			"Fails with TARGET_EXISTS when `<artifacts root>/<slug>` already exists — promotion never overwrites an existing artifact (delete or rename first). " +
 			"Returns the same shape as artifact_publish: {ok, artifact_id, version, version_id, files, total_bytes}.",
 		Params_: tools.Obj(map[string]any{
 			"from":  tools.Str("Draft path inside .scratch/ (a directory such as \".scratch/landing\" or a single file such as \".scratch/draft.html\")."),
@@ -556,8 +602,17 @@ func (t *artifactPromoteTool) Call(_ context.Context, _ string, arguments string
 	if name == "" || name == "." || name == "/" {
 		return fail(codeInvalidArg, "cannot derive an artifact name from "+fromRel), nil
 	}
-	targetRel := artifactDirPrefix + "/" + name
-	targetAbs := t.s.abs(targetRel)
+	if t.s.artifactsRoot() == "" {
+		return fail(codeStoreUnavailable, "artifacts root is not wired in this host"), nil
+	}
+	// 目标 slug 必须满足全局根的命名规则（保留名/art_ 前缀/大小写都不能占）：
+	// 草稿目录名是模型随手起的，`My Report`、`index.json` 这类名字到这里就要拒绝，
+	// 而不是事后发现"发布成功但写文件时被拒"。
+	if err := artifacts.ValidateArtifactEntry(name + "/x"); err != nil {
+		return fail(codeInvalidArg, "cannot promote "+fromRel+" to slug "+name+": "+err.Error()), nil
+	}
+	targetRel := name
+	targetAbs := t.s.entryAbs(targetRel)
 	if _, err := os.Stat(targetAbs); err == nil {
 		return fail(codeTargetExists, targetRel+" already exists; promotion never overwrites"), nil
 	}
@@ -807,8 +862,8 @@ func (t *artifactEditTool) Call(_ context.Context, _ string, arguments string) (
 	var order []string
 	for i, op := range args.Edits {
 		fileRel, rerr := t.s.resolveArtifactFile(op.File, entryDir, editRoot)
-		if rerr != nil || !underArtifacts(fileRel) {
-			return fail(codeEntryOutside, fmt.Sprintf("edits[%d].file must be inside artifacts/", i)), nil
+		if rerr != nil || !isArtifactEntry(fileRel) {
+			return fail(codeEntryOutside, fmt.Sprintf("edits[%d].file must be <slug>/... under the global artifacts root", i)), nil
 		}
 		if !artifacts.RelUnderRoot(fileRel, editRoot) {
 			return fail(codeEntryOutside, fmt.Sprintf("edits[%d].file %s is outside the artifact root %s", i, fileRel, editRoot)), nil
@@ -821,7 +876,7 @@ func (t *artifactEditTool) Call(_ context.Context, _ string, arguments string) (
 		}
 		cur, seen := pending[fileRel]
 		if !seen {
-			data, rerr2 := os.ReadFile(t.s.abs(fileRel))
+			data, rerr2 := os.ReadFile(t.s.entryAbs(fileRel))
 			if rerr2 != nil {
 				return fail(codeEntryMissing, "cannot read "+fileRel+": "+rerr2.Error()), nil
 			}
@@ -845,7 +900,7 @@ func (t *artifactEditTool) Call(_ context.Context, _ string, arguments string) (
 	}
 	// §5.7 写序：先源码、后版本库。全部 edit 已校验通过才落盘（校验阶段纯内存）。
 	for _, fileRel := range order {
-		if werr := writeFileAtomic(t.s.abs(fileRel), pending[fileRel]); werr != nil {
+		if werr := writeFileAtomic(t.s.entryAbs(fileRel), pending[fileRel]); werr != nil {
 			return fail(codePublishFailed, "write "+fileRel+": "+werr.Error()), nil
 		}
 	}
@@ -984,7 +1039,10 @@ func (t *artifactExportTool) Call(_ context.Context, _ string, arguments string)
 			return fail(codeExportFailed, "read version "+fmt.Sprint(version)+": "+err.Error()), nil
 		}
 	}
-	res, err := artifacts.ExportSnapshot(st, art, ver, format, st.ExportDir())
+	// 与 bridge 的 artifact_cmd_export 同一落点：`exports/<id>-v<N>/`（全局库之后标题
+	// 不再带工作区前缀，同名产物会撞文件名）。
+	res, err := artifacts.ExportSnapshot(st, art, ver, format,
+		filepath.Join(st.ExportDir(), fmt.Sprintf("%s-v%d", art.ID, ver.Version)))
 	if err != nil {
 		switch {
 		case errors.Is(err, artifacts.ErrUnsupported):
@@ -1055,11 +1113,11 @@ type sourceGetTool struct {
 func (s *artifactTools) sourceGetBase() tools.BaseTool {
 	return tools.BaseTool{
 		Name_: "source_get",
-		Description_: "Read a snippet of an artifact's SOURCE file (inside artifacts/) around a line — the source on disk, not a stored version. " +
+		Description_: "Read a snippet of an artifact's SOURCE file (under the global artifacts root) around a line — the source on disk, not a stored version. " +
 			"Line numbers are 1-based; context_lines is capped at 20 (default 3). A line outside the file returns OUT_OF_RANGE. " +
 			"Returns {ok, path, line, start_line, end_line, total_lines, snippet}.",
 		Params_: tools.Obj(map[string]any{
-			"path": tools.Str("Source file path, workspace-relative and inside artifacts/ (e.g. \"artifacts/report/index.html\")."),
+			"path": tools.Str("Source file path, globally relative to the artifacts root (e.g. \"landing/index.html\") or absolute under that root."),
 			"line": tools.Map{
 				"type":        "integer",
 				"minimum":     1,
@@ -1087,11 +1145,11 @@ func (t *sourceGetTool) Call(_ context.Context, _ string, arguments string) (str
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
 		return fail(codeInvalidArg, "invalid arguments: "+err.Error()), nil
 	}
-	rel, err := t.s.rel(args.Path)
-	if err != nil || !underArtifacts(rel) {
-		return fail(codeEntryOutside, "path must be inside artifacts/"), nil
+	rel, err := t.s.entryRel(args.Path)
+	if err != nil {
+		return fail(codeEntryOutside, "path must be <slug>/... under the global artifacts root"), nil
 	}
-	abs := t.s.abs(rel)
+	abs := t.s.entryAbs(rel)
 	info, serr := os.Stat(abs)
 	if serr != nil || !info.Mode().IsRegular() {
 		return fail(codeEntryMissing, "source file not found: "+rel), nil
@@ -1155,7 +1213,7 @@ type sourceFindTool struct {
 func (s *artifactTools) sourceFindBase() tools.BaseTool {
 	return tools.BaseTool{
 		Name_: "source_find",
-		Description_: "Case-insensitive text search across the artifact SOURCE files (artifacts/ only), returning at most 5 candidates. " +
+		Description_: "Case-insensitive text search across the artifact SOURCE files (under the global artifacts root), returning at most 5 candidates. " +
 			"Use it to locate where something lives before source_get/artifact_edit — it answers \"which artifact file contains this text\" without scanning the whole workspace. " +
 			"Returns {ok, candidates:[{path, line, text}], truncated}; an empty candidate list means no match.",
 		Params_: tools.Obj(map[string]any{
@@ -1178,7 +1236,10 @@ func (t *sourceFindTool) Call(_ context.Context, _ string, arguments string) (st
 		return fail(codeInvalidArg, "query is required"), nil
 	}
 	needle := strings.ToLower(query)
-	root := t.s.abs(artifactDirPrefix)
+	root := t.s.artifactsRoot()
+	if root == "" {
+		return fail(codeStoreUnavailable, "artifacts root is not wired in this host"), nil
+	}
 	if info, err := os.Stat(root); err != nil || !info.IsDir() {
 		return ok(map[string]any{"candidates": []map[string]any{}, "truncated": false}), nil
 	}
@@ -1198,8 +1259,15 @@ func (t *sourceFindTool) Call(_ context.Context, _ string, arguments string) (st
 			return nil
 		}
 		if d.IsDir() {
-			if p != root && artifactNoiseDir(d.Name()) {
-				return fs.SkipDir
+			if p != root {
+				// 全局根的第一层是**产物源码**目录；版本库内部（index.json / idx /
+				// blobs / scratch / exports / art_*）不是产物，也不该被扫。
+				if filepath.Dir(p) == root && !isArtifactEntry(d.Name()+"/x") {
+					return fs.SkipDir
+				}
+				if artifactNoiseDir(d.Name()) {
+					return fs.SkipDir
+				}
 			}
 			return nil
 		}
@@ -1216,7 +1284,10 @@ func (t *sourceFindTool) Call(_ context.Context, _ string, arguments string) (st
 		if !utf8.Valid(data) {
 			return nil // 二进制不参与文本搜索
 		}
-		rel, rerr := artifacts.RelFromRoot(t.s.root(), p)
+		rel, rerr := artifacts.RelFromRoot(t.s.artifactsRoot(), p)
+		if rerr != nil || !isArtifactEntry(rel) {
+			return nil
+		}
 		if rerr != nil {
 			return nil
 		}

@@ -45,9 +45,15 @@ func designPublish(t *testing.T, m *manager, buf *syncBuf, ws, entry string) (st
 	return id, ver
 }
 
-func readSource(t *testing.T, ws, rel string) string {
+// readSource 读**全局根**下的产物源码（签名保留 ws：调用点的第一参仍是活动工作区，
+// 它只决定"用哪个用例的根"这件事已经由 HAI_ARTIFACTS_DIR 隔离承担）。
+func readSource(t *testing.T, _ string, rel string) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(rel)))
+	root, rerr := artifactGlobalRoot()
+	if rerr != nil {
+		t.Fatalf("artifactGlobalRoot: %v", rerr)
+	}
+	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
 	if err != nil {
 		t.Fatalf("读源码失败: %v", err)
 	}
@@ -57,28 +63,28 @@ func readSource(t *testing.T, ws, rel string) string {
 // 文案 + 样式：一条命令产生一个新版本，源码与版本快照同时更新。
 func TestArtifactDesignApplyTextAndStyle(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
-	id, base := designPublish(t, m, buf, ws, "artifacts/landing/index.html")
+	ws, _ := artifactWorkspaceFixture(t)
+	id, base := designPublish(t, m, buf, ws, "landing/index.html")
 
 	data := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_design_apply",
 		designApplyPayload(ws, id, base, []map[string]any{
-			{"op": "setText", "data_src": "artifacts/landing/index.html:1:1", "tag": "h1", "text": "Hello v2"},
-			{"op": "setStyle", "data_src": "artifacts/landing/index.html:1:1", "tag": "h1", "prop": "font-size", "value": "32px"},
+			{"op": "setText", "data_src": "landing/index.html:1:1", "tag": "h1", "text": "Hello v2"},
+			{"op": "setStyle", "data_src": "landing/index.html:1:1", "tag": "h1", "prop": "font-size", "value": "32px"},
 		})))
 	if data["changed"] != true || data["version"] != float64(base+1) || data["version_id"] == "" {
 		t.Fatalf("改稿应产生新版本: %v", data)
 	}
 	// 源码落盘：文案与 inline 样式都在，且只改了这一处。
-	src := readSource(t, ws, "artifacts/landing/index.html")
+	src := readSource(t, ws, "landing/index.html")
 	if !strings.Contains(src, `<h1 style="font-size: 32px">Hello v2</h1>`) {
 		t.Fatalf("源码没有落盘:\n%s", src)
 	}
 	// 版本快照：新版本读出来的就是新源码（证明走的是 Store.Publish，不是手写版本库）。
-	st := m.artifactStores[ws]
+	st := artifactOnlyStore(t, m)
 	if st == nil {
 		t.Fatalf("版本库没有打开")
 	}
-	blob, err := st.ReadVersionFile(artifacts.ArtifactID(id), base+1, "artifacts/landing/index.html")
+	blob, err := st.ReadVersionFile(artifacts.ArtifactID(id), base+1, "landing/index.html")
 	if err != nil {
 		t.Fatalf("读新版本失败: %v", err)
 	}
@@ -105,14 +111,14 @@ func TestArtifactDesignApplyTextAndStyle(t *testing.T) {
 // （版本号只增不减，§17.6）。
 func TestArtifactDesignApplyInverseRestoresSource(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
-	id, base := designPublish(t, m, buf, ws, "artifacts/landing/index.html")
-	before := readSource(t, ws, "artifacts/landing/index.html")
+	ws, _ := artifactWorkspaceFixture(t)
+	id, base := designPublish(t, m, buf, ws, "landing/index.html")
+	before := readSource(t, ws, "landing/index.html")
 
 	applied := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_design_apply",
 		designApplyPayload(ws, id, base, []map[string]any{
-			{"op": "setText", "data_src": "artifacts/landing/index.html:1:1", "text": "undo me"},
-			{"op": "setStyle", "data_src": "artifacts/landing/index.html:1:1", "prop": "color", "value": "red"},
+			{"op": "setText", "data_src": "landing/index.html:1:1", "text": "undo me"},
+			{"op": "setStyle", "data_src": "landing/index.html:1:1", "prop": "color", "value": "red"},
 		})))
 	next := int(applied["version"].(float64))
 	invRaw, _ := applied["inverse"].([]any)
@@ -126,7 +132,7 @@ func TestArtifactDesignApplyInverseRestoresSource(t *testing.T) {
 	if back["version"] != float64(next+1) {
 		t.Fatalf("撤销必须产生新版本（不回退版本号）: %v", back)
 	}
-	if got := readSource(t, ws, "artifacts/landing/index.html"); got != before {
+	if got := readSource(t, ws, "landing/index.html"); got != before {
 		t.Fatalf("撤销后源码应回到原样:\n%q\n%q", got, before)
 	}
 }
@@ -134,20 +140,20 @@ func TestArtifactDesignApplyInverseRestoresSource(t *testing.T) {
 // 定位失败：OLD_STR_NOT_FOUND，且**一个字节都不写**、版本不变（事务性）。
 func TestArtifactDesignApplyMissingTargetNoWrite(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
-	id, base := designPublish(t, m, buf, ws, "artifacts/landing/index.html")
-	before := readSource(t, ws, "artifacts/landing/index.html")
+	ws, _ := artifactWorkspaceFixture(t)
+	id, base := designPublish(t, m, buf, ws, "landing/index.html")
+	before := readSource(t, ws, "landing/index.html")
 
 	resp := artifactCall(t, m, buf, "artifact_cmd_design_apply",
 		designApplyPayload(ws, id, base, []map[string]any{
 			// 第一条能改，第二条定位失败：整批必须失败，第一条也不能落盘。
-			{"op": "setText", "data_src": "artifacts/landing/index.html:1:1", "text": "x"},
-			{"op": "setStyle", "data_src": "artifacts/landing/index.html:9:9", "prop": "color", "value": "red"},
+			{"op": "setText", "data_src": "landing/index.html:1:1", "text": "x"},
+			{"op": "setStyle", "data_src": "landing/index.html:9:9", "prop": "color", "value": "red"},
 		}))
 	if resp["ok"] == true || artifactCode(resp) != "OLD_STR_NOT_FOUND" {
 		t.Fatalf("定位失败应 OLD_STR_NOT_FOUND: %v", resp)
 	}
-	if got := readSource(t, ws, "artifacts/landing/index.html"); got != before {
+	if got := readSource(t, ws, "landing/index.html"); got != before {
 		t.Fatalf("失败时不能有半份写入:\n%q", got)
 	}
 	get := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_get", map[string]any{"workspace": ws, "id": id}))
@@ -160,15 +166,15 @@ func TestArtifactDesignApplyMissingTargetNoWrite(t *testing.T) {
 // base_version 冲突：过期版本 → VERSION_CONFLICT + current_version；缺 base_version → BAD_REQUEST。
 func TestArtifactDesignApplyVersionConflict(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
-	id, base := designPublish(t, m, buf, ws, "artifacts/landing/index.html")
+	ws, root := artifactWorkspaceFixture(t)
+	id, base := designPublish(t, m, buf, ws, "landing/index.html")
 	// 再发布一次（内容变了）→ latest 前进。
-	writeArtifactFile(t, ws, "artifacts/landing/app.js", "console.log(2)")
-	designPublish(t, m, buf, ws, "artifacts/landing/index.html")
+	writeArtifactFile(t, root, "landing/app.js", "console.log(2)")
+	designPublish(t, m, buf, ws, "landing/index.html")
 
 	resp := artifactCall(t, m, buf, "artifact_cmd_design_apply",
 		designApplyPayload(ws, id, base, []map[string]any{
-			{"op": "setText", "data_src": "artifacts/landing/index.html:1:1", "text": "late"},
+			{"op": "setText", "data_src": "landing/index.html:1:1", "text": "late"},
 		}))
 	if resp["ok"] == true || artifactCode(resp) != "VERSION_CONFLICT" {
 		t.Fatalf("过期 base_version 应 VERSION_CONFLICT: %v", resp)
@@ -179,7 +185,7 @@ func TestArtifactDesignApplyVersionConflict(t *testing.T) {
 	}
 	// 缺 base_version / 空 ops / 未知 op 都是请求形状错误。
 	if r := artifactCall(t, m, buf, "artifact_cmd_design_apply", map[string]any{
-		"workspace": ws, "id": id, "ops": []any{map[string]any{"op": "setText", "data_src": "artifacts/landing/index.html:1:1"}},
+		"workspace": ws, "id": id, "ops": []any{map[string]any{"op": "setText", "data_src": "landing/index.html:1:1"}},
 	}); artifactCode(r) != "BAD_REQUEST" {
 		t.Fatalf("缺 base_version 应 BAD_REQUEST: %v", r)
 	}
@@ -189,7 +195,7 @@ func TestArtifactDesignApplyVersionConflict(t *testing.T) {
 		t.Fatalf("空 ops 应 BAD_REQUEST: %v", r)
 	}
 	if r := artifactCall(t, m, buf, "artifact_cmd_design_apply", designApplyPayload(ws, id, cur, []map[string]any{
-		{"op": "setClass", "data_src": "artifacts/landing/index.html:1:1"},
+		{"op": "setClass", "data_src": "landing/index.html:1:1"},
 	})); artifactCode(r) != "BAD_REQUEST" {
 		t.Fatalf("未知 op 应 BAD_REQUEST: %v", r)
 	}
@@ -198,18 +204,18 @@ func TestArtifactDesignApplyVersionConflict(t *testing.T) {
 // 磁盘领先（Agent 又改了源码）→ VERSION_CONFLICT，且**不覆盖**磁盘上的新内容。
 func TestArtifactDesignApplyDiskDiverged(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
-	id, base := designPublish(t, m, buf, ws, "artifacts/landing/index.html")
+	ws, root := artifactWorkspaceFixture(t)
+	id, base := designPublish(t, m, buf, ws, "landing/index.html")
 	// 模拟 Agent 的 write_file：磁盘变了，版本库还没跟上。
-	writeArtifactFile(t, ws, "artifacts/landing/index.html", "<h1>agent edit</h1>")
+	writeArtifactFile(t, root, "landing/index.html", "<h1>agent edit</h1>")
 	resp := artifactCall(t, m, buf, "artifact_cmd_design_apply",
 		designApplyPayload(ws, id, base, []map[string]any{
-			{"op": "setText", "data_src": "artifacts/landing/index.html:1:1", "text": "mine"},
+			{"op": "setText", "data_src": "landing/index.html:1:1", "text": "mine"},
 		}))
 	if resp["ok"] == true || artifactCode(resp) != "VERSION_CONFLICT" {
 		t.Fatalf("磁盘与版本不一致应 VERSION_CONFLICT: %v", resp)
 	}
-	if got := readSource(t, ws, "artifacts/landing/index.html"); got != "<h1>agent edit</h1>" {
+	if got := readSource(t, ws, "landing/index.html"); got != "<h1>agent edit</h1>" {
 		t.Fatalf("不能覆盖别处写进来的改动: %q", got)
 	}
 }
@@ -217,17 +223,18 @@ func TestArtifactDesignApplyDiskDiverged(t *testing.T) {
 // 结构上做不了的元素（含子元素 / void）→ UNSUPPORTED，不产生新版本。
 func TestArtifactDesignApplyUnsupportedElement(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := t.TempDir()
-	writeArtifactFile(t, ws, "artifacts/card/index.html", "<div id=\"card\"><span>x</span></div>")
-	id, base := designPublish(t, m, buf, ws, "artifacts/card/index.html")
+	writeArtifactFile(t, root, "card/index.html", "<div id=\"card\"><span>x</span></div>")
+	id, base := designPublish(t, m, buf, ws, "card/index.html")
 	resp := artifactCall(t, m, buf, "artifact_cmd_design_apply",
 		designApplyPayload(ws, id, base, []map[string]any{
-			{"op": "setText", "data_src": "artifacts/card/index.html:1:1", "text": "flat"},
+			{"op": "setText", "data_src": "card/index.html:1:1", "text": "flat"},
 		}))
 	if resp["ok"] == true || artifactCode(resp) != "UNSUPPORTED" {
 		t.Fatalf("含子元素的 setText 应 UNSUPPORTED: %v", resp)
 	}
-	if got := readSource(t, ws, "artifacts/card/index.html"); !strings.Contains(got, "<span>x</span>") {
+	if got := readSource(t, ws, "card/index.html"); !strings.Contains(got, "<span>x</span>") {
 		t.Fatalf("失败不能改动源码: %q", got)
 	}
 }
@@ -235,11 +242,11 @@ func TestArtifactDesignApplyUnsupportedElement(t *testing.T) {
 // 改成原样：不产生空版本（§5.5 幂等短路），回 changed=false。
 func TestArtifactDesignApplyNoChange(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
-	id, base := designPublish(t, m, buf, ws, "artifacts/landing/index.html")
+	ws, _ := artifactWorkspaceFixture(t)
+	id, base := designPublish(t, m, buf, ws, "landing/index.html")
 	data := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_design_apply",
 		designApplyPayload(ws, id, base, []map[string]any{
-			{"op": "setText", "data_src": "artifacts/landing/index.html:1:1", "text": "hello"},
+			{"op": "setText", "data_src": "landing/index.html:1:1", "text": "hello"},
 		})))
 	if data["changed"] != false || data["version"] != float64(base) {
 		t.Fatalf("无改动不该产生新版本: %v", data)

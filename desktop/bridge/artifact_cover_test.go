@@ -32,13 +32,13 @@ func writeCoverFile(t *testing.T, p string, data []byte) {
 
 func TestArtifactCoverPutWritesCoverAndHash(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, root := artifactWorkspaceFixture(t)
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 	id := artifacts.ArtifactID(pub["artifact_id"].(string))
 	png := append([]byte("\x89PNG\r\n\x1a\n"), []byte("lazy-cover-body")...)
-	coverPath := filepath.Join(ws, ".artifacts", string(id), "v1", "cover.png")
+	coverPath := filepath.Join(root, string(id), "v1", "cover.png")
 	writeCoverFile(t, coverPath, png)
 
 	// 手工 dispatch（而不是 artifactCall）：事件与 command_response 在同一个 Take 里，
@@ -105,14 +105,14 @@ func TestArtifactCoverPutWritesCoverAndHash(t *testing.T) {
 
 func TestArtifactCoverPutRejectsBadPaths(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, artRoot := artifactWorkspaceFixture(t)
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 	id := pub["artifact_id"].(string)
 	png := append([]byte("\x89PNG\r\n\x1a\n"), []byte("body")...)
 
-	// 工作区根（封面位之外）：拒绝。
+	// 封面位之外（工作区根）：拒绝。
 	root := filepath.Join(ws, "cover.png")
 	writeCoverFile(t, root, png)
 	if resp := artifactCall(t, m, buf, "artifact_cmd_cover_put", map[string]any{
@@ -122,7 +122,7 @@ func TestArtifactCoverPutRejectsBadPaths(t *testing.T) {
 	}
 
 	// 另一个 id 的封面位：未知 id → NOT_FOUND（先判 id 再判路径，避免"存在性探测"）。
-	other := filepath.Join(ws, ".artifacts", "art_deadbeef", "v1", "cover.png")
+	other := filepath.Join(artRoot, "art_deadbeef", "v1", "cover.png")
 	writeCoverFile(t, other, png)
 	if resp := artifactCall(t, m, buf, "artifact_cmd_cover_put", map[string]any{
 		"workspace": ws, "id": "art_deadbeef", "version": 1, "path": other,
@@ -131,7 +131,7 @@ func TestArtifactCoverPutRejectsBadPaths(t *testing.T) {
 	}
 
 	// 不存在的版本：NOT_FOUND（版本号会写回 meta，指向不存在版本等于造一张永远待更新的封面）。
-	ghost := filepath.Join(ws, ".artifacts", id, "v9", "cover.png")
+	ghost := filepath.Join(artRoot, id, "v9", "cover.png")
 	writeCoverFile(t, ghost, png)
 	if resp := artifactCall(t, m, buf, "artifact_cmd_cover_put", map[string]any{
 		"workspace": ws, "id": id, "version": 9, "path": ghost,
@@ -140,7 +140,7 @@ func TestArtifactCoverPutRejectsBadPaths(t *testing.T) {
 	}
 
 	// 扩展名不在白名单：BAD_REQUEST（读侧只认图片，写侧不该先收下再让读侧报错）。
-	gif := filepath.Join(ws, ".artifacts", id, "v1", "cover.gif")
+	gif := filepath.Join(artRoot, id, "v1", "cover.gif")
 	writeCoverFile(t, gif, png)
 	if resp := artifactCall(t, m, buf, "artifact_cmd_cover_put", map[string]any{
 		"workspace": ws, "id": id, "version": 1, "path": gif,
@@ -156,7 +156,7 @@ func TestArtifactCoverPutRejectsBadPaths(t *testing.T) {
 	}
 
 	// 空文件：BAD_REQUEST（PutCover 自己也会拒，但错误码应该是"这次参数不对"）。
-	empty := filepath.Join(ws, ".artifacts", id, "v1", "cover.jpg")
+	empty := filepath.Join(artRoot, id, "v1", "cover.jpg")
 	writeCoverFile(t, empty, nil)
 	if resp := artifactCall(t, m, buf, "artifact_cmd_cover_put", map[string]any{
 		"workspace": ws, "id": id, "version": 1, "path": empty,
@@ -167,22 +167,21 @@ func TestArtifactCoverPutRejectsBadPaths(t *testing.T) {
 
 func TestArtifactCoverPutRequiresWorkspace(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, root := artifactWorkspaceFixture(t)
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 	id := pub["artifact_id"].(string)
 	png := append([]byte("\x89PNG\r\n\x1a\n"), []byte("body")...)
-	coverPath := filepath.Join(ws, ".artifacts", id, "v1", "cover.png")
+	coverPath := filepath.Join(root, id, "v1", "cover.png")
 	writeCoverFile(t, coverPath, png)
 
-	// 缺 workspace：读/写两条都必须明确 BAD_REQUEST。
-	// 这是本次故障的根因形状 —— 少了 workspace，命令在 bridge 侧直接失败，而前端
-	// 只是"卡片一直没封面"，看不出是参数漏了。
+	// 读类（cover）：workspace 已可选（全局库），不带也能读到同一张封面 —— 前端在
+	// "没打开项目"时也要能显示卡片封面。
 	if resp := artifactCall(t, m, buf, "artifact_cmd_cover", map[string]any{
 		"id": id, "version": 1,
-	}); artifactCode(resp) != "BAD_REQUEST" {
-		t.Fatalf("cover 缺 workspace 应该 BAD_REQUEST: %v", resp)
+	}); resp["ok"] != true {
+		t.Fatalf("cover 不带 workspace 应读到全局封面: %v", resp)
 	}
 	if resp := artifactCall(t, m, buf, "artifact_cmd_cover_put", map[string]any{
 		"id": id, "version": 1, "path": coverPath,
@@ -195,13 +194,13 @@ func TestArtifactCoverPutRequiresWorkspace(t *testing.T) {
 // 读的时候只会得到 TOO_LARGE —— 在写入点拒绝，错误留在真正做错的那一步。
 func TestArtifactCoverPutTooLarge(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, root := artifactWorkspaceFixture(t)
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 	id := pub["artifact_id"].(string)
 	big := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, artifactCoverMaxBytes)...)
-	coverPath := filepath.Join(ws, ".artifacts", id, "v1", "cover.png")
+	coverPath := filepath.Join(root, id, "v1", "cover.png")
 	writeCoverFile(t, coverPath, big)
 	if resp := artifactCall(t, m, buf, "artifact_cmd_cover_put", map[string]any{
 		"workspace": ws, "id": id, "version": 1, "path": coverPath,

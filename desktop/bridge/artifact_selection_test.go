@@ -330,7 +330,7 @@ func newSelectionRefForTest(selector string, at time.Time) artifacts.SelectionRe
 // 模型于是改了一个"用户已经取消"的元素。replace=true 让"本次上报 = 现在是这些"。
 func TestArtifactSelectionReplaceIsFullState(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, _ := artifactWorkspaceFixture(t)
 	sid := newSessionID(t, m, buf, ws)
 	id, ver, vid := publishLanding(t, m, buf, ws)
 

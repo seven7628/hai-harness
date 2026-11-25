@@ -20,9 +20,9 @@ import (
 
 func TestArtifactPreviewCommand(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, _ := artifactWorkspaceFixture(t)
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 	id := pub["artifact_id"].(string)
 
@@ -72,10 +72,10 @@ func TestArtifactPreviewCommand(t *testing.T) {
 
 func TestArtifactPreviewCommandErrors(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	wsA := artifactWorkspaceFixture(t)
-	wsB := artifactWorkspaceFixture(t)
+	wsA, _ := artifactWorkspaceFixture(t)
+	wsB, _ := artifactWorkspaceFixture(t)
 	pubA := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": wsA, "entry": "artifacts/landing/index.html",
+		"workspace": wsA, "entry": "landing/index.html",
 	}))
 
 	// 不存在的产物 → NOT_FOUND
@@ -84,11 +84,11 @@ func TestArtifactPreviewCommandErrors(t *testing.T) {
 	}); artifactCode(resp) != "NOT_FOUND" {
 		t.Fatalf("不存在的产物应该 NOT_FOUND: %v", resp)
 	}
-	// 跨工作区读别人的 id → NOT_FOUND（版本库按工作区分棵）
+	// 跨工作区预览：全局库之后是正常路径（宿主仍按活动工作区隔离运行时）。
 	if resp := artifactCall(t, m, buf, "artifact_cmd_preview", map[string]any{
 		"workspace": wsB, "id": pubA["artifact_id"],
-	}); artifactCode(resp) != "NOT_FOUND" {
-		t.Fatalf("跨工作区应该 NOT_FOUND: %v", resp)
+	}); resp["ok"] != true {
+		t.Fatalf("跨工作区预览应该成功: %v", resp)
 	}
 	// 不存在的版本 → NOT_FOUND
 	if resp := artifactCall(t, m, buf, "artifact_cmd_preview", map[string]any{
@@ -106,9 +106,9 @@ func TestArtifactPreviewCommandErrors(t *testing.T) {
 
 func TestArtifactCoverCommand(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, _ := artifactWorkspaceFixture(t)
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 	id := artifacts.ArtifactID(pub["artifact_id"].(string))
 
@@ -155,9 +155,9 @@ func TestArtifactCoverCommand(t *testing.T) {
 
 func TestArtifactPublishReloadsPreview(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, root := artifactWorkspaceFixture(t)
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 	id := pub["artifact_id"].(string)
 	pv := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_preview", map[string]any{
@@ -200,9 +200,9 @@ func TestArtifactPublishReloadsPreview(t *testing.T) {
 	}
 
 	// 改源码再发布：必须真的产生新版本（否则 publish 走幂等短路，测不出闭环）。
-	writeArtifactFile(t, ws, "artifacts/landing/index.html", "<h1>hello v2</h1>")
+	writeArtifactFile(t, root, "landing/index.html", "<h1>hello v2</h1>")
 	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 
 	deadline := time.After(3 * time.Second)

@@ -91,7 +91,7 @@ func (t *designSystemGetTool) Call(_ context.Context, _ string, arguments string
 	}
 	// 源码优先、镜像兜底（唯一实现在 artifacts.LoadDesignSystem）：工具的语义是对
 	// **当前产物区**读，磁盘领先是正常状态。
-	ds, src, lerr := artifacts.LoadDesignSystem(t.s.d.Root, t.s.d.Store, a)
+	ds, src, lerr := artifacts.LoadDesignSystem(t.s.d.ArtifactsRoot, t.s.d.Store, a)
 	if lerr != nil {
 		switch {
 		case errors.Is(lerr, artifacts.ErrDesignSystemInvalid):

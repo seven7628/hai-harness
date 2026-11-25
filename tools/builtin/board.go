@@ -259,11 +259,11 @@ func (s *artifactTools) planBoardOps(arguments string) (*boardOpPlan, string) {
 				"hint":            "re-read the board (source_get " + art.Entry + "), then retry with base_version=" + fmt.Sprint(art.Latest),
 			})
 	}
-	rel, rerr := s.rel(art.Entry)
-	if rerr != nil || !underArtifacts(rel) {
-		return nil, fail(codeEntryOutside, "board entry must live inside artifacts/: "+art.Entry)
+	rel, rerr := s.entryRel(art.Entry)
+	if rerr != nil {
+		return nil, fail(codeEntryOutside, "board entry must be <slug>/... under the global artifacts root: "+art.Entry)
 	}
-	abs := s.abs(rel)
+	abs := s.entryAbs(rel)
 	old, rerr := os.ReadFile(abs)
 	if rerr != nil {
 		// 源码不见了：apply 无从下手。这不是"冲突"，是产物区被删了。

@@ -39,7 +39,7 @@ const (
 	// previewShotMaxBytes 落盘前的字节上限：超过 1MB 说明这不是"看一眼"，是原图。
 	// 上限的意义是别让模型的一次调用把上下文与磁盘一起撑大。
 	previewShotMaxBytes = 1 << 20
-	// previewShotTTL 截图文件在 <ws>/.artifacts/shots/ 里活多久（1 小时）。
+	// previewShotTTL 截图文件在 <globalRoot>/scratch/preview-shots/ 里活多久（1 小时）。
 	previewShotTTL = time.Hour
 )
 
@@ -107,7 +107,7 @@ func (h *previewShotHub) forget(id string) {
 // 而落盘字节的 IHDR 是**图本身**的事实；两者不一致时以图为准（工具结果要能解释
 // "为什么这张图这么大"）。解析失败只回 0（不因此判整次截图失败）。
 //
-// ws 是工作区根（落盘位置由它决定，见下）；srcPath 用产物标签的 srcPath
+// ws 是工作区根（只做事件归因；落盘位置跟全局产物根走，见下）；srcPath 用产物标签的 srcPath
 // （`artifact:<id>[@vN]`），渲染层据此找到唯一视图；空 = 当前激活的预览视图。
 func (m *manager) shotInPreview(ctx context.Context, ws, srcPath, selector string, fullPage bool) (string, int, int, error) {
 	id, ch := m.previewShot.newRequest()
@@ -140,7 +140,13 @@ func (m *manager) shotInPreview(ctx context.Context, ws, srcPath, selector strin
 	if len(raw) > previewShotMaxBytes {
 		return "", 0, 0, fmt.Errorf("screenshot too large: %d bytes (limit %d)", len(raw), previewShotMaxBytes)
 	}
-	dir := filepath.Join(ws, ".artifacts", "shots")
+	// 落点跟全局根走（工作区不再有 `.artifacts/`）：scratch/ 是库里唯一的临时区，
+	// 截图与产物源码/版本库分开，1 小时清扫（见 previewShotTTL）。
+	root, rerr := ensureArtifactGlobalRoot()
+	if rerr != nil {
+		return "", 0, 0, rerr
+	}
+	dir := filepath.Join(root, "scratch", "preview-shots")
 	// 0700/0600：截图里可能有用户私有页面内容，只给本进程读。
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", 0, 0, err

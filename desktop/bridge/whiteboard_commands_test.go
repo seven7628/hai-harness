@@ -55,12 +55,14 @@ func wbPublish(t *testing.T, m *manager, ws, entry, title string) (artifacts.Art
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, closure, cerr := artifacts.CollectClosure(ws, entry, artifacts.TypeWhiteboard)
+	root := artifactTestRoot(t)
+	files, closure, cerr := artifacts.CollectClosure(root, entry, artifacts.TypeWhiteboard)
 	if cerr != nil {
 		t.Fatalf("收集闭包失败: %v", cerr)
 	}
 	a, v, perr := st.PublishCollected(artifacts.PublishRequest{
 		WSKey:      wsKey,
+		Scope:      artifacts.ScopeGlobal,
 		Entry:      entry,
 		Type:       artifacts.TypeWhiteboard,
 		Title:      title,
@@ -76,16 +78,18 @@ func wbPublish(t *testing.T, m *manager, ws, entry, title string) (artifacts.Art
 // wbFixture 造一个白板产物（artifacts/wb/whiteboard.json）并发布 v1。
 func wbFixture(t *testing.T, m *manager) (ws string, a artifacts.Artifact, v artifacts.ArtifactVersion) {
 	t.Helper()
+	root := artifactTestRoot(t)
 	ws = t.TempDir()
-	writeArtifactFile(t, ws, "artifacts/wb/whiteboard.json", wbSceneJSON("v1"))
-	a, v = wbPublish(t, m, ws, "artifacts/wb/whiteboard.json", "白板")
+	writeArtifactFile(t, root, "wb/whiteboard.json", wbSceneJSON("v1"))
+	a, v = wbPublish(t, m, ws, "wb/whiteboard.json", "白板")
 	return ws, a, v
 }
 
 // wbDiskScene 读磁盘上的场景标题（断言"写没写进去/回滚没回滚"）。
 func wbDiskScene(t *testing.T, ws string) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(ws, "artifacts", "wb", "whiteboard.json"))
+	root := artifactTestRoot(t)
+	b, err := os.ReadFile(filepath.Join(root, "wb", "whiteboard.json"))
 	if err != nil {
 		t.Fatalf("读磁盘场景失败: %v", err)
 	}
@@ -115,7 +119,7 @@ func TestWhiteboardGetReturnsScene(t *testing.T) {
 	if got["versionId"] != v.VersionID {
 		t.Fatalf("versionId = %v, want %s（前端靠它做引用失效判定）", got["versionId"], v.VersionID)
 	}
-	if got["entry"] != "artifacts/wb/whiteboard.json" {
+	if got["entry"] != "wb/whiteboard.json" {
 		t.Fatalf("entry = %v", got["entry"])
 	}
 	scene, ok := got["scene"].(map[string]any)
@@ -145,9 +149,9 @@ func TestWhiteboardGetReturnsScene(t *testing.T) {
 // 非白板产物：BAD_REQUEST（产物在，只是不是白板；NOT_FOUND 会让 UI 以为卡片被删了）。
 func TestWhiteboardGetRejectsNonWhiteboard(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t) // artifacts/landing/index.html
+	ws, _ := artifactWorkspaceFixture(t) // artifacts/landing/index.html
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 	resp := artifactCall(t, m, buf, "artifact_cmd_whiteboard_get", map[string]any{
 		"workspace": ws, "id": pub["artifact_id"],
@@ -169,6 +173,7 @@ func TestWhiteboardGetRejectsNonWhiteboard(t *testing.T) {
 // 版本没了（VERSION_GONE）与"这一版没有 whiteboard.json"（WHITEBOARD_NOT_FOUND）分开。
 func TestWhiteboardGetVersionGoneAndMissingFile(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a, _ := wbFixture(t, m)
 
 	if r := artifactCall(t, m, buf, "artifact_cmd_whiteboard_get", map[string]any{
@@ -178,8 +183,8 @@ func TestWhiteboardGetVersionGoneAndMissingFile(t *testing.T) {
 	}
 
 	// 一个 type=whiteboard 但入口是 index.html 的产物：它的版本里没有 whiteboard.json。
-	writeArtifactFile(t, ws, "artifacts/other/index.html", "<h1>不是白板</h1>")
-	other, _ := wbPublish(t, m, ws, "artifacts/other/index.html", "错标的白板")
+	writeArtifactFile(t, root, "other/index.html", "<h1>不是白板</h1>")
+	other, _ := wbPublish(t, m, ws, "other/index.html", "错标的白板")
 	r := artifactCall(t, m, buf, "artifact_cmd_whiteboard_get", map[string]any{
 		"workspace": ws, "id": string(other.ID),
 	})
@@ -219,7 +224,7 @@ func TestWhiteboardSavePublishesNewVersion(t *testing.T) {
 	if id, _ := saved["versionId"].(string); id == "" {
 		t.Fatalf("保存必须回 versionId: %v", saved)
 	}
-	if saved["entry"] != "artifacts/wb/whiteboard.json" {
+	if saved["entry"] != "wb/whiteboard.json" {
 		t.Fatalf("entry = %v", saved["entry"])
 	}
 
@@ -328,9 +333,9 @@ func TestWhiteboardSaveRejectsBadInput(t *testing.T) {
 	}
 
 	// 非白板产物：即便场景合法也拒绝（否则会往一个 html 产物目录里塞 whiteboard.json）。
-	ws2 := artifactWorkspaceFixture(t)
+	ws2, _ := artifactWorkspaceFixture(t)
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws2, "entry": "artifacts/landing/index.html",
+		"workspace": ws2, "entry": "landing/index.html",
 	}))
 	r := artifactCall(t, m, buf, "artifact_cmd_whiteboard_save", map[string]any{
 		"workspace": ws2, "id": pub["artifact_id"], "scene": wbSceneMap(t, "v2"),
@@ -349,13 +354,14 @@ func TestWhiteboardSaveRejectsPathEscape(t *testing.T) {
 		t.Skip("软链接语义不同")
 	}
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a, _ := wbFixture(t, m)
 
 	outside := t.TempDir()
-	if err := os.Rename(filepath.Join(ws, "artifacts", "wb"), filepath.Join(outside, "wb")); err != nil {
+	if err := os.Rename(filepath.Join(root, "wb"), filepath.Join(outside, "wb")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(outside, "wb"), filepath.Join(ws, "artifacts", "wb")); err != nil {
+	if err := os.Symlink(filepath.Join(outside, "wb"), filepath.Join(root, "wb")); err != nil {
 		t.Fatal(err)
 	}
 	r := artifactCall(t, m, buf, "artifact_cmd_whiteboard_save", map[string]any{
@@ -379,10 +385,11 @@ func TestWhiteboardSaveRejectsPathEscape(t *testing.T) {
 // 否则用户会得到一份"改了但没进版本"的文件，而 UI 显示保存失败。
 func TestWhiteboardSaveRollsBackWhenPublishFails(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a, _ := wbFixture(t, m)
 
 	// 闭包上限 200 个文件（artifacts/closure.go）：塞满之后发布必然失败。
-	dir := filepath.Join(ws, "artifacts", "wb")
+	dir := filepath.Join(root, "wb")
 	for i := 0; i < 210; i++ {
 		name := filepath.Join(dir, fmt.Sprintf("f%03d.txt", i))
 		if err := os.WriteFile(name, []byte("x"), 0o600); err != nil {

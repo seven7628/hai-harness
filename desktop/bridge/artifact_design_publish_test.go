@@ -20,21 +20,22 @@ import (
 	"github.com/seven7628/hai-harness/artifacts"
 )
 
-const designStudioEntry = "artifacts/studio/boards/home.html"
+const designStudioEntry = "studio/boards/home.html"
 
 // designStudioFixture 一份两块板的 design 产物（入口页 + design.json + boards/）。
 func designStudioFixture(t *testing.T) string {
 	t.Helper()
+	root := artifactTestRoot(t)
 	ws := t.TempDir()
-	writeArtifactFile(t, ws, "artifacts/studio/index.html",
+	writeArtifactFile(t, root, "studio/index.html",
 		"<!DOCTYPE html><html><body><div id=\"cover\">studio</div></body></html>")
-	writeArtifactFile(t, ws, "artifacts/studio/design.json",
+	writeArtifactFile(t, root, "studio/design.json",
 		`{"schema":1,"default_board":"home","boards":[{"id":"home","title":"Home"},{"id":"pricing","title":"Pricing"}]}`)
-	writeArtifactFile(t, ws, "artifacts/studio/boards/home.html",
+	writeArtifactFile(t, root, "studio/boards/home.html",
 		"<!DOCTYPE html>\n<html><body>\n<h1 class=\"hero\">Hello</h1><p class=\"after\">Tail</p>\n</body></html>\n")
-	writeArtifactFile(t, ws, "artifacts/studio/boards/pricing.html",
+	writeArtifactFile(t, root, "studio/boards/pricing.html",
 		"<!DOCTYPE html>\n<html><body>\n<p class=\"price\">9</p>\n</body></html>\n")
-	writeArtifactFile(t, ws, "artifacts/studio/boards/assets/app.css", "body{margin:0}")
+	writeArtifactFile(t, root, "studio/boards/assets/app.css", "body{margin:0}")
 	return ws
 }
 
@@ -81,7 +82,7 @@ func TestArtifactPublishDesignClosureAndStamp(t *testing.T) {
 	if got := pub["file_count"]; got != float64(5) {
 		t.Fatalf("file_count = %v，want 5（递归产物根）", got)
 	}
-	st := m.artifactStores[ws]
+	st := artifactOnlyStore(t, m)
 	if st == nil {
 		t.Fatal("版本库没有打开")
 	}
@@ -95,7 +96,7 @@ func TestArtifactPublishDesignClosureAndStamp(t *testing.T) {
 		t.Fatalf("版本 blob 里没有 data-nid:\n%s", blob)
 	}
 	// 磁盘源码必须**不带** data-nid：stamp 只改入库字节。
-	src, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(designStudioEntry)))
+	src, err := os.ReadFile(filepath.Join(artifactTestRoot(t), filepath.FromSlash(designStudioEntry)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,13 +154,13 @@ func TestArtifactPreviewDesignCapability(t *testing.T) {
 
 	// 同一版里点开**另一块**板：能力判定看那块板，不是 manifest 的入口。
 	other := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_preview", map[string]any{
-		"workspace": ws, "id": id, "entry": "artifacts/studio/boards/pricing.html",
+		"workspace": ws, "id": id, "entry": "studio/boards/pricing.html",
 	}))
 	otherDesign, _ := other["design"].(map[string]any)
 	if otherDesign["mode"] != "full" || otherDesign["board"] != "pricing" {
 		t.Fatalf("第二块板的能力判定错了: %v", otherDesign)
 	}
-	if otherDesign["entry"] != "artifacts/studio/boards/pricing.html" {
+	if otherDesign["entry"] != "studio/boards/pricing.html" {
 		t.Fatalf("design.entry 必须是工作区相对路径: %v", otherDesign["entry"])
 	}
 
@@ -184,9 +185,9 @@ func TestArtifactPreviewDesignCapability(t *testing.T) {
 func TestArtifactDesignApplyOnStampedVersion(t *testing.T) {
 	m, buf := artifactTestManager(t)
 	ws := designStudioFixture(t)
-	id, base := publishDesignStudio(t, m, buf, ws, "artifacts/studio/index.html")
+	id, base := publishDesignStudio(t, m, buf, ws, "studio/index.html")
 
-	st := m.artifactStores[ws]
+	st := artifactOnlyStore(t, m)
 	blob, err := st.ReadVersionFile(artifacts.ArtifactID(id), base, designStudioEntry)
 	if err != nil {
 		t.Fatal(err)
@@ -241,8 +242,8 @@ func TestArtifactDesignApplyOnStampedVersion(t *testing.T) {
 func TestArtifactDesignApplyAfterStampedSibling(t *testing.T) {
 	m, buf := artifactTestManager(t)
 	ws := designStudioFixture(t)
-	id, base := publishDesignStudio(t, m, buf, ws, "artifacts/studio/index.html")
-	st := m.artifactStores[ws]
+	id, base := publishDesignStudio(t, m, buf, ws, "studio/index.html")
+	st := artifactOnlyStore(t, m)
 	blob, err := st.ReadVersionFile(artifacts.ArtifactID(id), base, designStudioEntry)
 	if err != nil {
 		t.Fatal(err)
@@ -267,6 +268,7 @@ func TestArtifactDesignApplyAfterStampedSibling(t *testing.T) {
 // TestSourceWindowForDestampsStampedVersion <source> 必须去掉 data-nid，并在协议里说明。
 func TestSourceWindowForDestampsStampedVersion(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := designStudioFixture(t)
 	id, ver := publishDesignStudio(t, m, buf, ws, designStudioEntry)
 	vid := ""
@@ -275,7 +277,7 @@ func TestSourceWindowForDestampsStampedVersion(t *testing.T) {
 	})); get["version_id"] != nil {
 		vid, _ = get["version_id"].(string)
 	}
-	st := m.artifactStores[ws]
+	st := artifactOnlyStore(t, m)
 	blob, err := st.ReadVersionFile(artifacts.ArtifactID(id), ver, designStudioEntry)
 	if err != nil {
 		t.Fatal(err)
@@ -319,9 +321,9 @@ func TestSourceWindowForDestampsStampedVersion(t *testing.T) {
 	}
 
 	// 非 stamp 版本（snapshot）不 destamp：不该无中生有地声明剥掉了什么。
-	writeArtifactFile(t, ws, "artifacts/plain/index.html", "<p>plain</p>")
+	writeArtifactFile(t, root, "plain/index.html", "<p>plain</p>")
 	plain := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/plain/index.html",
+		"workspace": ws, "entry": "plain/index.html",
 	}))
 	plainRef := artifacts.SelectionRef{
 		WSKey:     workspaceKey(ws),
@@ -329,7 +331,7 @@ func TestSourceWindowForDestampsStampedVersion(t *testing.T) {
 		Version:   intVal(plain, "version", 1),
 		VersionID: plain["version_id"].(string),
 		Kind:      "element",
-		Payload:   []byte(`{"page":"artifacts/plain/index.html","data_src":"artifacts/plain/index.html:1:1"}`),
+		Payload:   []byte(`{"page":"plain/index.html","data_src":"plain/index.html:1:1"}`),
 	}
 	if got := m.sourceWindowFor(plainRef); got.Destamped != "" {
 		t.Fatalf("snapshot 版本不该 destamp，得到 %q", got.Destamped)

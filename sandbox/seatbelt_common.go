@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -129,6 +130,13 @@ type Seatbelt struct {
 	explicitSensitive []string
 	openExtra         []string // WithOpenSubpaths 注入的额外放行子树（绝对路径；构造期归一）
 	readOnlyExtra     []string // WithReadOnlyPaths 注入的只读子树（读放行、写不放行）
+	// artifactsExtra 全局产物根（WithArtifactsRoot）。它不是普通 open subpath：
+	// `<root>/<slug>/...` 是模型的正经写面，而库内部（index.json/idx/blobs/scratch/
+	// exports/LOCK/art_*）必须写拒绝（读放行，模型排障时看得到事实）。所以策略里
+	// 先重开整棵子树，再按名字逐条 deny-write（SBPL 后规则胜）。
+	artifactsExtra []string
+	// artifactsRoots 归一化后的全局产物根（构造期填；buildPolicy 用它们发逐条 deny-write）。
+	artifactsRoots []string
 }
 
 // SeatbeltOption 构造选项。
@@ -182,6 +190,41 @@ func WithReadOnlyPaths(paths ...string) SeatbeltOption {
 			if p != "" {
 				s.readOnlyExtra = append(s.readOnlyExtra, p)
 			}
+		}
+	}
+}
+
+// DefaultArtifactsRoot 全局产物库根（与 artifacts.DefaultGlobalRoot 同一口径）。
+//
+// 不 import artifacts 包：sandbox 是最底层（artifacts 依赖它没有必要），路径规则
+// 写在这里是**故意重复**的一行常量 —— 两处不一致时以 artifacts 包为准，并由
+// bridge 显式传入（WithArtifactsRoot 的参数就是调用方解析出的根）。
+func DefaultArtifactsRoot() string {
+	if v := strings.TrimSpace(os.Getenv("HAI_ARTIFACTS_DIR")); v != "" {
+		if abs, err := filepath.Abs(v); err == nil {
+			return abs
+		}
+		return filepath.Clean(v)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".go-code", "artifacts")
+}
+
+// WithArtifactsRoot 开放**全局产物根**：`<root>/<slug>/...` 可读写，库内部只读。
+//
+// 与 WithOpenSubpaths 的差别就是那几条 deny-write：产物源码要能被 write_file/bash
+// 改写（它住在 ~/.go-code 下，被默认 deny 罩住），但 index.json / idx / blobs /
+// scratch / exports / LOCK / art_* 是版本库的私有写序 —— 让 shell 直接改它们等于
+// 绕开唯一写入者（同 M18 对 `<ws>/.artifacts` 的立场）。
+//
+// 只加在**项目会话**的沙箱装配点：Hub / 插件 / 只读转换沙箱不该拿到全局写面。
+func WithArtifactsRoot(root string) SeatbeltOption {
+	return func(s *Seatbelt) {
+		if strings.TrimSpace(root) != "" {
+			s.artifactsExtra = append(s.artifactsExtra, root)
 		}
 	}
 }
