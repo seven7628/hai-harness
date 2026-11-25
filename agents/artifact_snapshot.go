@@ -32,6 +32,10 @@ import (
 //	   只对**文本小文件**算 hash —— 那是「同大小同 mtime 的快速改写」唯一能被检出的途径（R11）。
 //	③ **超限即降级**：条目数超过 snapshotMaxEntries 后只扫 `artifacts/` 前缀并标 partial。
 //	   宁可在巨型仓库里少看见几条，也不能让 AgentEnd 卡住（R23）。
+//	   `artifacts/` 是**旧工作区内布局**（迁移前）。全局产物库（迁移 §1：
+//	   `$HAI_ARTIFACTS_DIR` / `$HOME/.go-code/artifacts`）在工作区之外，本快照的键是
+//	   工作区相对路径，天然覆盖不到它 —— 产物源码的改动归因走工具钩子/产物命令，
+//	   不靠这棵树。旧工作区里残留的 `artifacts/` 仍按原样降级扫描（兼容）。
 const (
 	// snapshotSmallFileBytes 计算内容 hash 的体积上限：只有小于它的**文本**文件算
 	// sha256。同大小同 mtime 的改写（编辑器快速保存、脚本原地重写）靠它检出（R11）。
@@ -53,7 +57,8 @@ const (
 	defaultSnapshotHashBudget = 10 * time.Millisecond
 
 	// snapshotMaxEntries 条目数上限（默认值见变量声明）。
-	// 超过 → 只扫 artifacts/ 前缀，Partial=true（§8.3.3）。20k 条 ≈ 单次收尾 80ms 预算。
+	// 超过 → 只扫 `artifacts/` 前缀（旧工作区内布局；全局库在工作区外，见文件头 ③），
+	// Partial=true（§8.3.3）。20k 条 ≈ 单次收尾 80ms 预算。
 	// 是变量而非常量：测试要用极小的上限验证降级路径，不该为此真的铺 2 万个文件。
 	defaultSnapshotMaxEntries = 20000
 )
@@ -76,7 +81,9 @@ var snapshotHashExts = map[string]bool{
 // 复用 artifactNoiseDirs 而不是另立第二份「噪声目录」清单：两份表迟早会漂移，
 // 而漂移的表现是「卡片里冒出 node_modules」这种用户可见的回归。
 // 这里多出来的几类是 V2 自己与语言工具链的产物区：
-//   - .artifacts/：版本库，否则会把自己的写入当成产物（自我激发）
+//   - .artifacts/：**迁移前**的工作区版本库目录（迁移 §1 后版本库在全局根，工作区不再
+//     写入它）。仍保留在跳过表里：老工作区的残留目录若被当成产物，会在卡片里冒出
+//     索引/blob 之类的内部文件；而且它与全局根无关，扫描它纯属浪费预算。
 //   - .scratch/：草稿区，单独统计，不进变更清单
 //   - .venv/ target/ out/ coverage/：依赖与构建输出，与 dist/ build/ 同性质
 //   - .go-code/：harness 自己的运行态（worktrees / 会话日志 / 缓存）。主工作区根下常有它，
@@ -173,7 +180,7 @@ type Change struct {
 	hash string
 }
 
-// errSnapshotOverflow 内部哨兵：条目数超限，需要降级为「只扫 artifacts/」。
+// errSnapshotOverflow 内部哨兵：条目数超限，需要降级为「只扫 artifacts/」（旧布局兼容）。
 var errSnapshotOverflow = errors.New("snapshot: entry limit exceeded")
 
 // CaptureSnapshot 遍历工作区产出 path → SnapEntry 快照（§8.3.3）。
@@ -217,6 +224,11 @@ func CaptureSnapshot(root string, opts SnapshotOpts) (Snapshot, error) {
 
 // captureArtifactsOnly 条目超限的降级路径：只扫 artifacts/ 前缀，标 Partial。
 // 不报错——超限是**预期**的大工作区情形，不是故障（§8.3.3）。
+//
+// 这里扫的是**旧工作区内布局**（`<ws>/artifacts/`），迁移后新产物不在这里；保留它是
+// 为了老工作区仍能降级出有意义的结果。全局根（`$HOME/.go-code/artifacts`）不进这条
+// 路径：快照的键是工作区相对路径，混进工作区外的绝对路径会让 diff/归因的消费方
+// （agents/artifacts.go、文件监听）把「库里的文件」当成「工作区里的文件」。
 func captureArtifactsOnly(absRoot string) Snapshot {
 	snap := Snapshot{
 		Entries: make(map[string]SnapEntry, 64),
