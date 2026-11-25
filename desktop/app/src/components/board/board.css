@@ -1342,21 +1342,63 @@
  * scale，手柄要在屏幕上恒为 8px，否则 40% 缩放下点不中、200% 下糊成一片。
  */
 
+/* —— P2-5：手柄与端口的命中区（P2-13 T4 的 24/18 之后，两个命中区曾重叠 7px）——
+ *
+ * 症状：边中点既是缩放手柄（视觉 8 / 命中 24）又是连接端口（视觉 10 / 命中 18，
+ * 中心在边框外 14）的家。两套命中区重叠 7px，重叠区归谁只看 DOM 顺序（端口在上）——
+ * 粗指针更糟：端口中心 18、命中 ±14，连手柄自己那 12px 视觉框的下半都落进了端口。
+ *
+ * 口径（下面所有数字都是**屏幕像素**，用的时候一律 /var(--wb-k)；e2e 用真 DOM 几何钉住）：
+ *   · 一个位置**只有一个**归属：手柄命中区朝端口那一侧收在 --bd-port-cross，
+ *     端口命中区正好从这里开始 —— 不重叠，也不留缝。
+ *   · 不留缝是硬要求：缝里点下去会掉到空白上（= 取消选中），比命中错对象更糟。
+ *   · 相接的那一条线归**手柄**（`.board-resize` 的 z-index 高于 `.board-ports`），
+ *     所以优先级是「手柄优先、端口避让」，与两层的 DOM 顺序无关。
+ *   · 手柄只交出自己的**外侧**外扩：内侧（朝卡片里）那 8px/6px 一点没少点。
+ *   · 粗指针把端口中心从 18 推到 20，让 28px 的命中区内边(+6)刚好等于手柄视觉的下沿。
+ */
+.board-canvas {
+  --bd-rs-v: 8px;      /* 手柄视觉边长（细指针）→ 命中 8 + 2×8 = 24px */
+  --bd-rs-hit: 8px;    /* 手柄命中区外扩 */
+  --bd-port-out: 14px; /* 端口中心到卡片边框 */
+  --bd-port-v: 10px;   /* 端口视觉直径 → 命中 10 + 2×4 = 18px */
+  --bd-port-hit: 4px;  /* 端口命中区外扩 */
+  /* 端口命中区的内边 = 手柄命中区的外边：14 − 10/2 − 4 = 5px。 */
+  --bd-port-cross: calc(var(--bd-port-out) - var(--bd-port-v) / 2 - var(--bd-port-hit));
+}
+
+@media (pointer: coarse) {
+  .board-canvas {
+    --bd-rs-v: 12px;
+    --bd-rs-hit: 6px;
+    --bd-port-out: 20px;
+    --bd-port-v: 14px;
+    --bd-port-hit: 7px;
+    /* 20 − 14/2 − 7 = 6px：正好是手柄视觉的下沿（12/2），手指点手柄不会掉进端口。 */
+  }
+}
+
 .board-canvas.is-selecting { cursor: crosshair; }
 
 .board-resize {
   position: absolute;
   /* 框体只是几何基准：只有 8 个手柄吃指针，节点本身仍可直接拖动。 */
   pointer-events: none;
+  /* P2-5：端口层(2) 之上 —— 两套命中区首尾相接，相接的那一条线归手柄。 */
+  z-index: 3;
 }
 
 .board-resize-h {
   position: absolute;
   box-sizing: border-box;
-  width: calc(8px / var(--wb-k));
-  height: calc(8px / var(--wb-k));
+  width: calc(var(--bd-rs-v) / var(--wb-k));
+  height: calc(var(--bd-rs-v) / var(--wb-k));
   padding: 0;
-  border: calc(1.5px / var(--wb-k)) solid var(--accent-border);
+  /* 描边用 inset box-shadow，**不用 border**：::after 的 inset 是相对 padding box 算的，
+     1.5px 的 border 会把 8 + 2×8 = 24px 的命中区悄悄缩成 21px 并整体偏 1.5px
+     （P2-5 实测：声明 24px，elementFromPoint 只量到 21px）。视觉一模一样。 */
+  border: 0;
+  box-shadow: inset 0 0 0 calc(1.5px / var(--wb-k)) var(--accent-border);
   border-radius: calc(2px / var(--wb-k));
   background: var(--paper-2);
   pointer-events: auto;
@@ -1368,7 +1410,7 @@
 .board-resize-h::after {
   content: '';
   position: absolute;
-  inset: calc(-8px / var(--wb-k));
+  inset: calc(-1 * var(--bd-rs-hit) / var(--wb-k));
 }
 
 .board-resize-h:hover { background: var(--accent-border); }
@@ -1385,6 +1427,20 @@
 .board-resize-h.h-s { left: 50%; top: 100%; transform: translate(-50%, -50%); cursor: ns-resize; }
 .board-resize-h.h-sw { left: 0; top: 100%; transform: translate(-50%, -50%); cursor: nesw-resize; }
 .board-resize-h.h-w { left: 0; top: 50%; transform: translate(-50%, -50%); cursor: ew-resize; }
+
+/* P2-5：四个**边中点**手柄的命中区朝端口那一侧收到 --bd-port-cross（端口命中区从这里开始）。
+ * 四角手柄不参与：角的 45° 方向上没有端口。
+ *
+ * 算式（V = 手柄视觉边长，两侧都按 k 反缩放，所以结论与 k 无关）：
+ *   命中区外沿（屏幕）= V/2 + 外扩 → 我们要的外沿 = --bd-port-cross
+ *   ⇒ 朝端口那一侧的 inset = (V/2 − cross) / k   （内侧写负号就是往外扩）
+ * 细指针：V/2 = 4、cross = 5 → inset = −1px/k，即命中区比视觉多伸 1px；
+ * 粗指针：V/2 = 6、cross = 6 → inset = 0，命中区正好齐平视觉下沿。
+ */
+.board-resize-h.h-s::after { bottom: calc((var(--bd-rs-v) / 2 - var(--bd-port-cross)) / var(--wb-k)); }
+.board-resize-h.h-e::after { right: calc((var(--bd-rs-v) / 2 - var(--bd-port-cross)) / var(--wb-k)); }
+.board-resize-h.h-n::after { top: calc((var(--bd-port-cross) - var(--bd-rs-v) / 2) / var(--wb-k)); }
+.board-resize-h.h-w::after { left: calc((var(--bd-port-cross) - var(--bd-rs-v) / 2) / var(--wb-k)); }
 
 /* 框选矩形：屏幕坐标，不吃世界层缩放（否则线宽随 k 变粗变细）。 */
 .board-marquee {
@@ -1474,17 +1530,15 @@
  *
  * 手指没有 1px 精度，也没有 hover 预告：所有"能点"的东西在 coarse 下都要 ≥28px 命中。
  * 视觉尺寸只放大一档（不把画布塞满），放大的是 ::after 那层透明命中区。
- * 端口同时往外推 4px：手柄视觉 12px（±6）+ 端口中心 18px，两者中心都还点得中。
+ * 手柄/端口的尺寸与命中区数值集中在 `.board-canvas` 的那组 --bd-* 变量里（P2-5），
+ * 这里只留别的控件。
  */
 
 @media (pointer: coarse) {
   .board-resize-h {
-    width: calc(12px / var(--wb-k));
-    height: calc(12px / var(--wb-k));
+    /* 12px 视觉 + 6px 外扩 = 24px 命中；朝端口那一侧的收边在 .h-s/.h-n/.h-e/.h-w 里统一算。 */
     border-radius: calc(3px / var(--wb-k));
   }
-  /* 12 + 2×6 = 24 屏幕像素。 */
-  .board-resize-h::after { inset: calc(-6px / var(--wb-k)); }
 
   .board-node-refresh { width: 24px; height: 24px; }
   .board-node-act { min-height: 28px; padding: 4px 9px; }
