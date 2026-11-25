@@ -378,8 +378,8 @@ try {
   check('四个内置 provider 都注册了',
     ['activity', 'git', 'file', 'web'].every((k) => baseKinds.includes(k)), JSON.stringify(baseKinds))
   await openMenu()
-  check('＋ 菜单内置项仍是 3 个（ADDABLE_KINDS 语义不变）',
-    (await page.locator('.rtabs-menu.rtabs-menu-right > .rtabs-mi[data-kind]:not([data-plugin-entry])').count()) === 3,
+  check('＋ 菜单内置项仍是 4 个（ADDABLE_KINDS 含终端）',
+    (await page.locator('.rtabs-menu.rtabs-menu-right > .rtabs-mi[data-kind]:not([data-plugin-entry])').count()) === 4,
     String(await page.locator('.rtabs-menu.rtabs-menu-right > .rtabs-mi[data-kind]:not([data-plugin-entry])').count()))
   check('没装插件时没有「面板」分组', (await page.locator('[data-plugin-entries]').count()) === 0)
   await closeMenu()
@@ -442,20 +442,20 @@ try {
   // 多标签 + 最大化：标签条保留、两个标签都在、restore 回原形态（用户 2026-11 的要求）
   await page.evaluate((kind) => window.__probe.openSpec({ kind, params: { entry: 'schedule' } }), TPL_KIND)
   await page.waitForSelector(`.rtab[data-kind="${TPL_KIND}"][data-entry="schedule"]`)
-  await page.locator('.rtabs-actions .tab-collapse').first().click()
+  await page.locator('.rtabs-actions .tab-collapse[aria-pressed]').first().click()
   await page.waitForSelector('.right.maximized')
   const maxState = await page.evaluate((kind) => ({
     tabs: document.querySelectorAll('.rtabs .rtab').length,
     overview: !!document.querySelector(`.rtab[data-kind="${kind}"][data-entry="overview"]`),
     schedule: !!document.querySelector(`.rtab[data-kind="${kind}"][data-entry="schedule"]`),
     pos: getComputedStyle(document.querySelector('.right')).position,
-    btn: document.querySelector('.rtabs-actions .tab-collapse')?.getAttribute('aria-pressed'),
+    btn: document.querySelector('.rtabs-actions .tab-collapse[aria-pressed]')?.getAttribute('aria-pressed'),
   }), TPL_KIND)
   check('最大化：多标签都还在（overview + schedule 不被覆盖层吞掉）',
     maxState.tabs >= 2 && maxState.overview && maxState.schedule, JSON.stringify(maxState))
   check('最大化：右栏是 absolute 覆盖层', maxState.pos === 'absolute', maxState.pos)
   check('最大化：按钮切到「还原」态', maxState.btn === 'true', String(maxState.btn))
-  await page.locator('.rtabs-actions .tab-collapse').first().click()
+  await page.locator('.rtabs-actions .tab-collapse[aria-pressed]').first().click()
   await page.waitForSelector('.right.maximized', { state: 'detached' })
   check('还原：回到正常展开态', (await page.locator('.right.maximized').count()) === 0)
 

@@ -36,7 +36,7 @@ $HOME/.go-code/artifacts/          # 全局根（0700）
   idx/bypath/...
   blobs/...
   scratch/                         # 草稿区
-  exports/                         # 导出（用户可见）
+  exports/                         # 导出（用户可见；artifact 导出按 <id>-v<N>/ 分目录，Board 导出平铺）
   art_<8hex>/                      # 版本库产物目录（保留前缀）
     meta.json
     v1/manifest.json ...
@@ -50,7 +50,8 @@ $HOME/.go-code/artifacts/          # 全局根（0700）
 - Board/白板/Design 的入口仍是 `board.json` / `whiteboard.json` / design 入口，但路径相对全局根：
   `<slug>/board.json`、`<slug>/index.html`；**不再有 `artifacts/` 前缀**。
 - 新建画布默认 slug `board`、`board-2`…（全局找空位）；复制板 `<源 slug>-copy`、`-copy-2`。
-- 导出落点 `$HOME/.go-code/artifacts/exports/`。
+- 导出落点 `$HOME/.go-code/artifacts/exports/`；artifact 导出按 `exports/<id>-v<N>/` 分目录，
+  Board 导出（json/png/pdf）平铺为 `exports/board-<id>-v<N>.<ext>`（文件名自带 id/版本，不会撞名）。
 
 ## 2. 身份与元数据
 
@@ -93,8 +94,9 @@ $HOME/.go-code/artifacts/          # 全局根（0700）
 - `artifact_promote`：从工作区 `.scratch/<name>` 复制到全局根 `<slug>`；目标已存在 → `TARGET_EXISTS`。
 - `artifact_export` 从全局 `exports/` 输出。
 - 守卫 `Activate(sid, globalRoot, version.Files)`；`allowedPaths` 全局相对；校验时绝对路径按 globalRoot 归一。
-- 沙箱：项目会话 `WithHomeWrite` 已覆盖 HOME；再显式 `WithOpenSubpaths(globalRoot)`，
-  不开放其他工作区路径；Hub 智能体不获得全局写权限（沿用既有 hub 边界）。
+- 沙箱：项目会话 `WithArtifactsRoot(globalRoot)` —— 整根 read/write 放行（源码可写），
+  `index.json`/`index.journal`/`LOCK`/`idx`/`blobs`/`scratch`/`exports`/`art_*` 写拒绝、读放行；
+  不开放其他工作区路径；Hub/插件/只读转换不获得全局写权限（沿用既有 hub 边界）。
 
 ## 6. E2E / 测试
 
@@ -121,3 +123,23 @@ $HOME/.go-code/artifacts/          # 全局根（0700）
 - 不允许 slug 越出全局根、`..`、绝对路径逃逸、保留名/`art_` 前缀。
 - 不让 `artifact_cmd_*` 再按 `WSKey` 拒绝跨工作区操作。
 - 不提交 `.artifacts/`、`dist/`、`dist-electron/`、`free-stale-stack.mjs`。
+
+
+## 9. 实施状态（2026-11-25）
+
+四个阶段均已落地并合并到 main（未 push；GitHub 不可达）：
+
+| 阶段 | 合并提交 | 内容 |
+|---|---|---|
+| Phase 1 | `b0fb4ae` | artifacts 包全局 ID/路径/ListAll/LookupEntry（additive） |
+| Phase 2 | `ec5cd21` | bridge 全局单库/单锁、全局源码根、命令归属、tools/guard/prompt、沙箱写面 |
+| Phase 3a | `9f2de96` / `f652496` | Electron 全局根/IPC 透传 + 前端跨工作区列表/来源 badge |
+| Phase 3b | `0750cd7` / `26e8701` | seed/E2E/脚本全量全局根 + 跨工作区原生用例 |
+
+验收（详见 `docs/GLOBAL_ARTIFACTS_ACCEPTANCE_2026-11-25.md`）：
+
+- `go build ./...`、`go vet ./...`、`go test ./artifacts ./tools/builtin ./sandbox`、`go test ./desktop/bridge` 全绿。
+- `npx tsc --noEmit`、`npx tsc -p tsconfig.electron.json --noEmit`、`npx vite build`、`npm run build:electron` 全绿。
+- 新增 `e2e:global-artifacts:native`：A 发布 → 切 B 可见/可读/可改 → 切回 A 看到 v2，两个工作区无旧产物库。
+- 全部受影响的原生 e2e（snapshot/delete/board/design/whiteboard/canvas/export/toast/overlay/live）通过；
+  `test:creator-mode` 已接入新用例。

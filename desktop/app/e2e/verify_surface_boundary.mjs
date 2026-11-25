@@ -517,20 +517,20 @@ try {
     const empty = await view()
     // 严格相等（不是「不含 git」）：红阶段这些按钮上还没有被过滤，用 includes 会得到一个
     // 假的绿 —— 判据要能同时证明「顺序仍是 ADDABLE_KINDS」。
-    check('T3c 空态能力面板 = activity,web（git 被剔除）',
-      empty.emptyAdds.join(',') === 'activity,web', JSON.stringify(empty.emptyAdds))
+    check('T3c 空态能力面板 = activity,web,term（git 被剔除）',
+      empty.emptyAdds.join(',') === 'activity,web,term', JSON.stringify(empty.emptyAdds))
     await click('.rtabs-add', '＋ 新建标签')
     const menu = await view()
-    check('T3c ＋ 菜单 = activity,web（git 被剔除，且菜单项带 data-kind）',
-      menu.addMenuKinds.join(',') === 'activity,web', JSON.stringify(menu.addMenuKinds))
+    check('T3c ＋ 菜单 = activity,web,term（git 被剔除，且菜单项带 data-kind）',
+      menu.addMenuKinds.join(',') === 'activity,web,term', JSON.stringify(menu.addMenuKinds))
     await page.keyboard.press('Escape')
     await settle()
     await page.evaluate(() => window.__health.enable('git'))
     await settle()
     await click('.rtabs-add', '＋ 新建标签（重新启用后）')
     const back = await view()
-    check('T3c 重新启用 git → ＋ 菜单 = activity,git,web',
-      back.addMenuKinds.join(',') === 'activity,git,web', JSON.stringify(back.addMenuKinds))
+    check('T3c 重新启用 git → ＋ 菜单 = activity,git,web,term',
+      back.addMenuKinds.join(',') === 'activity,git,web,term', JSON.stringify(back.addMenuKinds))
     await page.keyboard.press('Escape')
     await settle()
     check('T3c 重新启用后 listSurfaces() 里又有它', ((await view()).listKinds || []).includes('git'))
@@ -546,7 +546,7 @@ try {
     await click('.rtabs-add', '＋ 新建标签（注销后）')
     const afterUnreg = await view()
     check('T3c **注销** git 之后 ＋ 菜单里仍然有它（菜单不按注册表过滤）',
-      afterUnreg.addMenuKinds.join(',') === 'activity,git,web', JSON.stringify(afterUnreg.addMenuKinds))
+      afterUnreg.addMenuKinds.join(',') === 'activity,git,web,term', JSON.stringify(afterUnreg.addMenuKinds))
     await page.keyboard.press('Escape')
     await settle()
   })
