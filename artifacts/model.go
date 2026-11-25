@@ -1,18 +1,29 @@
-// Package artifacts 是 V2 产物体系的**版本库**（`<ws>/.artifacts/`）。
+// Package artifacts 是 V2 产物体系的**版本库**。
 //
 // 职责边界（docs/ARTIFACTS_V2_2026-11-19.md §5.3）：
-//   - 产物区 `<ws>/artifacts/<name>/` 是**源码**，由 Agent 用 write_file 写，路径即意图；
-//   - 版本库 `<ws>/.artifacts/` 是**快照**，内容寻址（blob），只有本包写；
+//   - 产物区（源码）由 Agent 用 write_file 写，路径即意图；
+//   - 版本库根是**快照**，内容寻址（blob），只有本包写；
 //   - 两者会分叉，且「磁盘领先」是正常状态（§5.7），版本库**不监听** fsnotify。
 //
+// 版本库根由调用方给（Open(root)），本包不猜位置，因此两套布局并存于同一份代码：
+//   - 现状：bridge 传 `<ws>/.artifacts`，源码在 `<ws>/artifacts/<name>/`；
+//   - 迁移目标（docs/GLOBAL_ARTIFACTS_MIGRATION_2026-11-24.md §1）：**全局单库**
+//     `$HOME/.go-code/artifacts`（DefaultGlobalRoot），源码在 `<root>/<slug>/`，
+//     不再有 `artifacts/` 前缀。Phase 1 只把这条路需要的能力（全局 id / ListAll /
+//     LookupEntry / 坐标校验）加成新 API，一个现有调用点都不切。
+//
 // 为什么 ArtifactID 与 VersionID 都必须可复现（而不是随机 id）：
-//   - ArtifactID 由 `wsKey + 入口相对路径` 派生 → 同一个产物在任意会话/重启/不同实例上
-//     都是同一个 id，前端标签、引用、IPC 参数才有稳定的身份；
+//   - ArtifactID 由入口路径派生 → 同一个产物在任意会话/重启/不同实例上都是同一个 id，
+//     前端标签、引用、IPC 参数才有稳定的身份。派生有两种坐标系：旧的
+//     `NewArtifactID(wsKey, entry)`（含工作区，仍是 Phase 1 的默认）与全局的
+//     `NewArtifactIDForEntry(entry)`（不含工作区，迁移后唯一）；
 //   - VersionID 由「排序后的 path→hash」派生 → 内容没变就是同一个版本（幂等短路，§5.5），
 //     不会因为「又 publish 了一次」凭空多出版本。
 //
-// 为什么 wsKey 必须进所有键（§5.6 / §22 R1）：`artifacts/index.html` 在所有工作区里
-// 都叫这个名字。凡是「只按 relPath 找产物」的索引，都会让两个工作区串读。
+// 为什么 wsKey 必须进**旧**坐标系的每个键（§5.6 / §22 R1）：`artifacts/index.html` 在
+// 所有工作区里都叫这个名字。凡是「只按 relPath 找产物」的索引，都会让两个工作区串读。
+// 全局坐标系换掉了这个前提（entry 本身全局唯一，见 NewArtifactIDForEntry），隔离由
+// 坐标而不是 wsKey 承担 —— 过渡期两套索引必须同时维护，这不是冗余。
 package artifacts
 
 import (
@@ -42,6 +53,24 @@ func NewArtifactID(wsKey, entry string) ArtifactID {
 	return ArtifactID(artifactIDPrefix + hex.EncodeToString(sum[:])[:8])
 }
 
+// NewArtifactIDForEntry 全局坐标系里的产物 id：`art_` + sha256(entry)[:8]
+// （GLOBAL_ARTIFACTS_MIGRATION_2026-11-24 §2）。
+//
+// 与 NewArtifactID 的唯一差别是**不含工作区**：迁移后一个 entry 在所有窗口/工作区里
+// 是同一个产物，切换工作区不该让身份变化（Artifact.WSKey 降级为来源记录）。
+//
+// entry 先按 NormalizeRel 归一化再哈希：`landing/./index.html` 与 `landing/index.html`
+// 是同一个坐标，各得一个 id 会让 publish 与「按路径找产物」互相看不见。归一化失败
+// （空/绝对路径/`..`）时按原样哈希 —— 本函数只负责身份，坐标合不合法由
+// ValidateArtifactEntry 在写入口上把关，读路径不该因为一条脏路径就把 id 变成另一种算法。
+func NewArtifactIDForEntry(entry string) ArtifactID {
+	if rel, err := NormalizeRel(entry); err == nil {
+		entry = rel
+	}
+	sum := sha256.Sum256([]byte(entry))
+	return ArtifactID(artifactIDPrefix + hex.EncodeToString(sum[:])[:8])
+}
+
 // Artifact 产物元信息（§5.2 逐字段对齐；聚合字段由 Latest 版本推导并缓存）。
 //
 // 为什么要缓存 FileCount/TotalBytes 而不是每次读 manifest：管理页每屏 60 张卡片，
@@ -51,18 +80,21 @@ func NewArtifactID(wsKey, entry string) ArtifactID {
 // CoverVersion < Latest 是正常状态（管理页显示"封面待更新"），而不是把封面删掉重来
 // ——用户看到的是"内容变了但封面还是旧的"，比空封面诚实。
 type Artifact struct {
-	ID           ArtifactID `json:"id"`
-	WSKey        string     `json:"ws_key"`
-	Title        string     `json:"title"`
-	Entry        string     `json:"entry"`
-	Type         string     `json:"type"`
-	Latest       int        `json:"latest"`
-	DeclaredBy   string     `json:"declared_by"`
-	FileCount    int        `json:"file_count"`
-	TotalBytes   int64      `json:"total_bytes"`
-	CoverVersion int        `json:"cover_version,omitempty"`
-	CoverHash    string     `json:"cover_hash,omitempty"`
-	EntryMissing bool       `json:"entry_missing,omitempty"`
+	ID ArtifactID `json:"id"`
+	// WSKey 旧的「归属工作区」。§5.2 时它是隔离键（id 由它派生）；全局库之后降级为
+	// **来源工作区**（provenance）：第一次 publish 时记录，后续跨工作区发布不覆盖，
+	// UI 用它显示来源标记。隔离不再靠它，而靠 entry 坐标本身。
+	WSKey        string `json:"ws_key"`
+	Title        string `json:"title"`
+	Entry        string `json:"entry"`
+	Type         string `json:"type"`
+	Latest       int    `json:"latest"`
+	DeclaredBy   string `json:"declared_by"`
+	FileCount    int    `json:"file_count"`
+	TotalBytes   int64  `json:"total_bytes"`
+	CoverVersion int    `json:"cover_version,omitempty"`
+	CoverHash    string `json:"cover_hash,omitempty"`
+	EntryMissing bool   `json:"entry_missing,omitempty"`
 	// SourceVersionID 是 Latest 版本的**源码**哈希（stamp 之前）。Design 的幂等判据
 	// 用它而不是 VersionID：stamp 会改字节，拿"戳过的字节"比"磁盘源码"永远不相等，
 	// 于是每次存盘都会凭空多出版本（§17.5 幂等）。非 Design 类型两者恒相等。
@@ -230,6 +262,10 @@ func VersionID(files map[string]string) string {
 }
 
 // NormalizeRel 把路径归一化成「工作区相对 posix 路径」，非法时返回 ErrInvalidPath。
+//
+// 全局库之后它归一化的是「全局根相对 posix 路径」：规则一模一样（不许绝对路径 / `..` /
+// NUL / 空串，统一分隔符），变的只是坐标系。entry 的额外约束（首段 slug、保留名、
+// 至少两层）在 ValidateArtifactEntry 里，只对新写入口生效 —— 旧产物仍要能读能写。
 //
 // 为什么版本库**自己**再校验一遍（调用方已经校验过）：Files 的键就是版本哈希的输入，
 // 一个 `../x` 或绝对路径进到键里，会让同一个文件在不同调用方下产生不同版本哈希

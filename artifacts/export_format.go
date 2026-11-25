@@ -25,17 +25,18 @@ const (
 	ExportFormatZip      ExportFormat = "zip"
 )
 
-// exportsDir 导出落点（`<ws>/.artifacts/exports/`，§16.2 约束 8）。
+// exportsDir 导出落点（库根下的 `exports/`，§16.2 约束 8）：现状是 `<ws>/.artifacts/exports/`，
+// 全局库之后是 `$HOME/.go-code/artifacts/exports/`。
 //
 // 放在版本库根之下是规格的明确要求，也不会被 GC 误扫：后台清理只遍历 `blobs/` 与
 // `<artifactID>/v<N>/`，启动对账也只认 `art_` 前缀的目录（见 store.go 的 runGC /
 // reconcile）。所以这里不需要额外的白名单。
 const exportsDir = "exports"
 
-// ExportDir 导出输出目录的绝对路径（`<ws>/.artifacts/exports`）。
+// ExportDir 导出输出目录的绝对路径（`<root>/exports`）。
 //
-// 由 Store 给出而不是调用方自己拼 `<ws>/.artifacts`：库根是 Store 构造时
-// filepath.Abs 过的，宿主侧再拼一次就可能与真正的根分叉（软链接/相对路径）。
+// 由 Store 给出而不是调用方自己拼库根：库根是 Store 构造时 filepath.Abs 过的，
+// 宿主侧再拼一次就可能与真正的根分叉（软链接/相对路径）。
 func (s *Store) ExportDir() string {
 	if s == nil {
 		return ""
