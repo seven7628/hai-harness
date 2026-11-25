@@ -1918,7 +1918,7 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 ### 12.2.11 P2 启动（2026-11-24）
 
 - 先把用户工作区的未提交代码按语义提交：终端 PTY 重连 + 右栏文件刷新（`a22ef67`）、free-stale-stack 修正（`cd64f81`）、shiki 失败降级与预览空串修复（`f3ff842` / `0656fb7` / `3d51c9c` / `5b8f32f`）、预览刷新 e2e（`e05d3be`）。
-- P2 顺序：**A 对比模式**（进行中）→ B 矩阵（风格 × 断点）→ C 生成意图（BoardAsk/Agent）→ D 评论（独立 schema 3 子系统）。多 frame 同时 live 仍不做。
+- P2 顺序：A 对比模式 → B 矩阵（风格 × 断点）→ C 生成意图（BoardAsk/Agent）→ D 评论（独立 schema 3 子系统）。A/B/C/D 均已合并 main（合并点 `a7b9169` / `60e49f3` / `120ec46` / `3113df3`）；多 frame 同时 live 仍不做。
 - P2-A 派单：`p2-compare` / task-rs2xm5zq；对比墙快照模式、单 hot live 不在对比中新增；范围见 `docs/CANVAS_LIVE_ARTIFACTS_PLAN_2026-11-23.md` §3.2.3。
 - 2026-11-24 07:20：P2-A 完成并合并 main（`6a661d3` / `d0192d3` / `4278f2e` / merge `a7b9169`）。
 
@@ -1941,6 +1941,23 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 原生 `canvas_fullpage_e2e` 105 → **124/124**：[9/9] 展开 2 成员风格组 → 8 个 artifact、组头 `axis=matrix`/`4x2`、k 变小且 8 格全在可视区、整理后 4 个不同 x / 2 个不同 y 且列行 gap 都是 24、board.json 落盘 `axis=matrix`+`layout.mode=matrix`+8 members+每格双坐标+每行同一份产物、Cmd+Z **一次**回到 2 成员 style 组、再展开后关板重开矩阵仍在。
 - 其他验收：variant-compare 77、variant-group 193、board 346、board-ops 25/113、node-state 319、css、两套 tsc、vite、build:electron、`go build ./desktop/bridge` 全绿；`npm run lint` 仅 2 条既有错误（`lab/*.ts` 不在 tsconfig，与本次无关）。
 - 已知偏差：① 已有宽度 > 4 时**保留全部列**（不丢成员），此时矩阵会多于 4 列；② `grid-hole`（缺格）Go 允许，`matrixIssue` 只作提示，`arrange` 照常归位；③ 行的"首帧 → 整页比例"会让组向下生长（锚点取当前包围盒左上角）；④ 生成意图 / 评论 / 跨板复用按计划留 C/D。
+
+### 12.2.13 P2-C 生成意图验收（2026-11-24）
+
+- 纯模型 `lib/boardGenerate.ts`：`planGenerationSlots`（源 frame 右侧 24px、等尺寸）、`nextGenerationSlot`（只吃同 artifactId、> 基线、未消费的版本）、`buildGeneratedNode`（pin 发布版本、复制 entry/display/viewport、label/style=`风格 i`）、`buildGenerationPrompt`（生成模式硬指令；普通 Ask prompt 一字未改）。
+- store：`generation` 临时态（不落盘/不进撤销/不参与框选）；`startGeneration` 要求恰好 1 个 artifact 节点且有版本；`artifact_published` 先于 `saving` 早退消费、排除板自身保存回声；一次意图 N 次落位 + 建组只占**一条历史**（`commitBoard` 内部 `history:false`，链断时重新压一条）；到齐建 `axis=style`/row/gap24 组并 `fitGroupInView`；90s 超时、Ask 结束、取消、源节点删除、换板/关板各自收尾且幂等；落位后 `flushSave` 立刻落盘。
+- BoardAsk：输入条「生成 2/3/4 个风格」控件（默认 3），无/多选源时禁用；用户输入作为风格 brief；占位覆盖层 `data-board-gen-slot` 世界坐标、`pointer-events:none`。
+- 验收：`test:board-generate` 25 项/198 断言；`test:board-ask` 13/58 零回归；`test:board-store` 72；`variant-group` 193；原生 `canvas_generate_e2e` **74/74**（3 个占位 → 3 次真工具发布 → 3 个真实节点 + style 组 → Cmd+Z 一次回到生成前；取消不产生版本；迟到发布不落位）。
+- 已知偏差：90s 超时只在纯测里用短超时验证；卡片标题仍显示产物标题，`风格 i` 在页面区左上角 chip；生成期间用户手动编辑不阻断，但历史按「一条意图」合并。
+
+### 12.2.14 P2-D 板级评论 / schema 3 验收（2026-11-24）
+
+- `board.json` schema 3：`comments: BoardComment[]`（id/x/y/nodeId?/body/author?/createdAt/resolvedAt?），200 条/板、body 1..2000、author ≤80；读 1/2/3、写 3；schema 1/2 出现 `comments`（含 `[]`/`null`）→ `BOARD_INVALID`；4+ → `BOARD_SCHEMA_NEWER`；空数组读写归一化为缺省。
+- Go：`artifacts.BoardSchema=3`、`BoardSchemaLegacy=1`；`BoardDocToCurrentSchema`（1/2 重编码前设 3、3 原样返回）；`ApplyBoardOps` 显式写 3；`boardGetExtra.schemaUpgraded = schema < 3`（schema 2 旧板也提示）。TS：`BOARD_SCHEMA=3`、`BOARD_READABLE_SCHEMAS=[1,2,3]`、`lib/boardComments.ts` 纯模型。
+- store：comments 文档动作（add/update/resolve/reopen/remove）各一次 `commitBoard`（一条历史 + 一次保存）；`commentMode`/`commentDraft`/`activeCommentId`/`commentsPanelOpen`/`showResolvedComments` 临时态进 open/close 复位；`commitBoard` 顺带 prune 已消失的 activeComment。
+- UI：工具条评论开关（`c` / Esc 分层）、世界坐标编号钉点（已解决默认隐藏）、新建气泡（Cmd/Ctrl+Enter）、评论卡（解决/重开/删除二次确认）、两段面板 + 「显示已解决」；`<BoardComments />` 放在节点/组头之后、缩放手柄之前（DOM 顺序即绘制顺序，e2e 有遮挡回归）。
+- 验收：`test:board-comments` 126 项；Go `./artifacts` 249 顶层/570 子测、`./desktop/bridge` 1519 顶层全绿；`test:board` 347、create 53、ops 25/113、store 72、css 全绿；原生 `canvas_comments_e2e` **80/80**（schema 2 旧板打开不改写 → v1 schema 2；新建评论 → schema 3 + 世界坐标落盘；解决/重开/删除；关板重开；最终 comments 键省略）。
+- 已知偏差：编号按 createdAt、删除后前移；评论模式半模态（画布键盘让位，Esc 分层退出）；作者字段模型支持但 UI 暂不填写；手写 `comments: []` 经 `board_save` 原样字节保留，前端读一次再保存即省略。
 
 ### 12.3 后续（不在本次交付）
 
