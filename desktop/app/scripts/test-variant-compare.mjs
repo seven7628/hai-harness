@@ -261,6 +261,68 @@ try {
     eq(vp.y, 96 - 100, '组合：y = -4')
     assert(vc.compareBounds(board, 'vg_none') === null, 'compareBounds 不存在的组 → null')
   }
+  // —— 9. planComparePair：⌥+点击 / 右键「与当前对比」的计划（P2-5） ——
+  {
+    const plain = [artNode('a'), artNode('b')]
+    eq(vc.planComparePair(makeBoard(plain), ['a'], 'b'), { kind: 'group', ids: ['a', 'b'] },
+      '两个未分组 artifact → 先建 style 组（对手在前、被点的在后）')
+  }
+  {
+    // 顺序契约：对手在前、被点的在后（风格首现序 = 用户的选中序）。
+    const nodes = [artNode('a'), artNode('b')]
+    const plan = vc.planComparePair(makeBoard(nodes), ['b'], 'a')
+    eq(plan, { kind: 'group', ids: ['b', 'a'] }, '对手(b) 在前、被点的(a) 在后')
+  }
+  {
+    // 点到的节点已经有组 → 直接进那个组（不管选区是谁）。
+    const nodes = [
+      artNode('a', { variant: { groupId: 'vg_a', style: '暖色' } }),
+      artNode('b', { variant: { groupId: 'vg_a', style: '冷色' } }),
+      artNode('c'),
+    ]
+    const board = makeBoard(nodes, [styleGroup(['a', 'b'])])
+    eq(vc.planComparePair(board, [], 'b'), { kind: 'enter', groupId: 'vg_a' }, '点到的节点有组 → 进它的组')
+    eq(vc.planComparePair(board, ['c'], 'b'), { kind: 'enter', groupId: 'vg_a' }, '有组时忽略"另一个选中"')
+    // 悬空的 groupId（半坏文档）→ 明确报错，别进不存在的语境。
+    const stale = makeBoard([artNode('a', { variant: { groupId: 'vg_gone', style: 'x' } })])
+    eq(vc.planComparePair(stale, [], 'a'), { kind: 'blocked', reason: 'group-missing' }, '组 id 悬空 → group-missing')
+  }
+  {
+    const nodes = [
+      artNode('a', { variant: { groupId: 'vg_a', style: '暖色' } }),
+      artNode('b', { variant: { groupId: 'vg_a', style: '冷色' } }),
+      artNode('c'),
+    ]
+    const board = makeBoard(nodes, [styleGroup(['a', 'b'])])
+    // 对手已经在别的组里：不偷偷并组（会破坏那个组的不变量）。
+    eq(vc.planComparePair(board, ['a'], 'c'), { kind: 'blocked', reason: 'already-grouped' }, '对手已在别的组 → already-grouped')
+    // 凑不成一对：没有对手 / 对手不止一个 / 点的是普通元素 → select（静默退回普通点击）。
+    eq(vc.planComparePair(board, [], 'c'), { kind: 'select' }, '没有对手 → select')
+    eq(vc.planComparePair(board, ['a', 'b'], 'c'), { kind: 'select' }, '多个对手 → select（不替用户挑）')
+    const withCard = makeBoard([...nodes, { id: 'el1', kind: 'card', type: 'card', x: 0, y: 0, w: 10, h: 10, tone: 'neutral', title: '', body: '' }])
+    eq(vc.planComparePair(withCard, ['c'], 'el1'), { kind: 'select' }, '点普通元素 → select（不替用户多选）')
+    eq(vc.planComparePair(withCard, ['el1'], 'c'), { kind: 'select' }, '对手是普通元素 → select')
+    eq(vc.planComparePair(makeBoard([artNode('a', { artifactId: '' }), artNode('b')]), ['a'], 'b'), { kind: 'select' },
+      '坏产物引用（artifactId 空）不算一对')
+  }
+  {
+    // 两个同名风格：建组会被拒（duplicate-style），计划阶段就报出来（不写半个组）。
+    const nodes = [artNode('a', { label: '主视觉' }), artNode('b', { label: '主视觉' })]
+    eq(vc.planComparePair(makeBoard(nodes), ['a'], 'b'), { kind: 'blocked', reason: 'duplicate-style' },
+      '同名风格 → 计划阶段就 duplicate-style')
+    const okPair = [artNode('a', { label: '主视觉' }), artNode('b', { label: '暗色' })]
+    eq(vc.planComparePair(makeBoard(okPair), ['a'], 'b'), { kind: 'group', ids: ['a', 'b'] }, '不同名 → 可建组')
+  }
+
+  // —— 10. compareFailKey：失败码 → 翻译键（两族共用一条出口） ——
+  eq(vc.compareFailKey('duplicate-style'), 'cv.compare.err.duplicate-style', 'duplicate-style 走对比族的说法')
+  eq(vc.compareFailKey('already-grouped'), 'cv.compare.err.already-grouped', 'already-grouped 走对比族的说法')
+  eq(vc.compareFailKey('group-missing'), 'cv.compare.err.group-missing', 'group-missing 走对比族')
+  eq(vc.compareFailKey('too-few'), 'cv.compare.err.too-few', 'too-few 走对比族')
+  eq(vc.compareFailKey('member-missing'), 'cv.compare.err.member-missing', 'member-missing 走对比族')
+  eq(vc.compareFailKey('not-ready'), 'cv.compare.err.not-ready', 'not-ready 走对比族')
+  eq(vc.compareFailKey('inconsistent'), 'cv.variant.err.inconsistent', '其余建组码走变体组族')
+  eq(vc.compareFailKey('invalid-width'), 'cv.variant.err.invalid-width', '断点宽度码原样走变体组族')
 } catch (e) {
   console.error(`\n❌ ${e.message}`)
   process.exit(1)

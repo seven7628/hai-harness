@@ -55,15 +55,21 @@
   position: absolute;
   /* 框体只是几何基准：只有 4 个端口吃指针，节点本身仍可直接拖动。 */
   pointer-events: none;
+  /* P2-5：在手柄层(3) 之下 —— 两套命中区首尾相接，相接的那条线归手柄（手柄优先）。 */
+  z-index: 2;
 }
 
 .board-port {
   position: absolute;
   box-sizing: border-box;
-  width: calc(10px / var(--wb-k));
-  height: calc(10px / var(--wb-k));
+  /* 尺寸/命中区/外推距离都在 board.css 的 --bd-* 里（P2-5 把端口与手柄的命中区拆开）。 */
+  width: calc(var(--bd-port-v) / var(--wb-k));
+  height: calc(var(--bd-port-v) / var(--wb-k));
   padding: 0;
-  border: calc(1.5px / var(--wb-k)) solid var(--accent-border);
+  /* 与手柄同一条纪律：描边用 inset box-shadow 而不是 border —— 否则 ::after 的 inset
+     相对 padding box，18px 的命中区会缩成 15px 并整体偏移（P2-5 实测：15px）。 */
+  border: 0;
+  box-shadow: inset 0 0 0 calc(1.5px / var(--wb-k)) var(--accent-border);
   border-radius: 999px;
   background: var(--paper-2);
   cursor: crosshair;
@@ -76,7 +82,7 @@
 .board-port::after {
   content: '';
   position: absolute;
-  inset: calc(-4px / var(--wb-k));
+  inset: calc(-1 * var(--bd-port-hit) / var(--wb-k));
   border-radius: 999px;
 }
 
@@ -86,13 +92,16 @@
   outline-offset: calc(2px / var(--wb-k));
 }
 
-/* 端口浮在边框**外侧** 14px：边中点那 4 个位置已经被 P0-1 的缩放手柄占了
-   （h-e / h-w / h-n / h-s 就骑在边中点上）。14px 让手柄 8px 的视觉框（±4px）
-   完全落在端口命中区之外 —— 端口 z 序在上，压住手柄就等于删了那条边的缩放能力。 */
-.board-port.p-top { left: 50%; top: calc(-14px / var(--wb-k)); transform: translate(-50%, -50%); }
-.board-port.p-right { left: calc(100% + 14px / var(--wb-k)); top: 50%; transform: translate(-50%, -50%); }
-.board-port.p-bottom { left: 50%; top: calc(100% + 14px / var(--wb-k)); transform: translate(-50%, -50%); }
-.board-port.p-left { left: calc(-14px / var(--wb-k)); top: 50%; transform: translate(-50%, -50%); }
+/* 端口浮在边框**外侧** --bd-port-out（细指针 14px / 粗指针 20px）：边中点那 4 个位置
+   已经被 P0-1 的缩放手柄占了（h-e / h-w / h-n / h-s 就骑在边中点上）。
+
+   P2-5 之前这里靠"端口 z 序在上"来仲裁，代价是端口那圈看不见的命中区把手柄的外侧
+   吃掉了 7px（粗指针连手柄视觉框的下半都吃）。现在改为几何分离：端口命中区的内边
+   （--bd-port-cross）就是手柄命中区的外沿，谁都不多占一格；相接的那条线归手柄。 */
+.board-port.p-top { left: 50%; top: calc(-1 * var(--bd-port-out) / var(--wb-k)); transform: translate(-50%, -50%); }
+.board-port.p-right { left: calc(100% + var(--bd-port-out) / var(--wb-k)); top: 50%; transform: translate(-50%, -50%); }
+.board-port.p-bottom { left: 50%; top: calc(100% + var(--bd-port-out) / var(--wb-k)); transform: translate(-50%, -50%); }
+.board-port.p-left { left: calc(-1 * var(--bd-port-out) / var(--wb-k)); top: 50%; transform: translate(-50%, -50%); }
 
 @media (prefers-reduced-motion: reduce) {
   .board-port { transition: none; }
@@ -167,20 +176,5 @@
   box-shadow: 0 8px 22px color-mix(in srgb, #000 18%, transparent);
   pointer-events: none;
 }
-/* —— P2-13 T4：粗指针（触屏）的端口命中区 ——
- *
- * 视觉 10 → 14、命中 18 → 28 屏幕像素（14 + 2×7），并整体外推到 18px：
- * 缩放手柄在 coarse 下视觉 12px（±6），端口中心落在 18px 处，两个中心点都还点得中。
- * 端口 z 序在手柄之上（DOM 顺序），重叠的只是边缘那几像素，不影响各自的中心。
- */
-@media (pointer: coarse) {
-  .board-port {
-    width: calc(14px / var(--wb-k));
-    height: calc(14px / var(--wb-k));
-  }
-  .board-port::after { inset: calc(-7px / var(--wb-k)); }
-  .board-port.p-top { top: calc(-18px / var(--wb-k)); }
-  .board-port.p-right { left: calc(100% + 18px / var(--wb-k)); }
-  .board-port.p-bottom { top: calc(100% + 18px / var(--wb-k)); }
-  .board-port.p-left { left: calc(-18px / var(--wb-k)); }
-}
+/* 粗指针的端口（视觉 14 / 命中 28 / 外推 20）完全由 board.css 的 --bd-* 变量接管，
+   这里不再重复一遍数值 —— 两处各写一份正是 P2-5 那个 7px 重叠的来源。 */

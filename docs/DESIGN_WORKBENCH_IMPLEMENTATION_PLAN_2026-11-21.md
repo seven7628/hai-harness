@@ -1959,12 +1959,54 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 验收：`test:board-comments` 126 项；Go `./artifacts` 249 顶层/570 子测、`./desktop/bridge` 1519 顶层全绿；`test:board` 347、create 53、ops 25/113、store 72、css 全绿；原生 `canvas_comments_e2e` **80/80**（schema 2 旧板打开不改写 → v1 schema 2；新建评论 → schema 3 + 世界坐标落盘；解决/重开/删除；关板重开；最终 comments 键省略）。
 - 已知偏差：编号按 createdAt、删除后前移；评论模式半模态（画布键盘让位，Esc 分层退出）；作者字段模型支持但 UI 暂不填写；手写 `comments: []` 经 `board_save` 原样字节保留，前端读一次再保存即省略。
 
+### 12.2.15 P2-5 端口/手柄命中区 + 对比交互补全验收（2026-11-24）
+
+详细版：`docs/P2_5_HIT_AND_COMPARE_2026-11-24.md`。
+
+**A. 端口 / 手柄命中区（P2-5）**
+
+- 根因不止"重叠 7px"：`::after` 的 `inset` 是相对 **padding box** 算的，手柄/端口那 1.5px 的
+  `border` 让声明值一路缩水 —— 手柄"24px"实测 21px、端口"18px"实测 15px，而且整体偏 1.5px。
+  改成 `border: 0` + `inset` box-shadow 描边后，命中区与声明值逐像素一致（视觉零变化）。
+- 口径：**手柄优先、端口避让**。手柄命中区（24 × 17 细 / 24 × 18 粗）只在**朝端口那一侧**
+  收到 `--bd-port-cross`（细 5 / 粗 6），端口命中区正好从这条线开始（18 @ 中心 14 /
+  28 @ 中心 20）；相接的那一条线归手柄（`.board-resize` z-index 3 > `.board-ports` 2）。
+  既然几何上首尾相接，就不再有"重叠区命中错对象"，也没有"缝里点到空白 = 取消选中"。
+- 数字（屏幕像素，`calc(px / var(--wb-k))` 反缩放，与 k 无关）：细指针 手柄视觉 8 / 命中 24×17、
+  端口视觉 10 / 命中 18 @ +14、接缝 +5；粗指针 手柄视觉 12 / 命中 24×18、端口视觉 14 /
+  命中 28 @ +20、接缝 +6（原 18 → 20，为的是让 28px 命中区的内边(+6)等于手柄视觉下沿）。
+- 验收：新增原生 `canvas_compare_e2e.cjs`（`e2e:canvas-compare:native`）用 `elementFromPoint`
+  逐 0.5px 扫底边中点，真鼠标验证 +4px = 缩放、+6px = 拉线、两者互斥、四角手柄照旧可拖；
+  粗指针用 CDP
+  `setTouchEmulationEnabled`（`Emulation.setEmulatedMedia` 不认 `pointer`，实测）再扫一遍。
+
+**B. 对比模式交互**
+
+- `⌥+点击` 第二个 artifact 节点 = 进对比（不再是多选）：`lib/variantCompare.planComparePair`
+  给出计划（`enter` 已有组 / `group` 先建 style 组 / `select` 凑不成一对就退回普通点击 /
+  `blocked` 说明原因），store 的 `compareWithSelection` 执行 —— 建组一次 `commitBoard`
+  （一条历史），进对比不写文档。计划阶段先用 `createVariantGroup` 真校验，失败不留半个组，
+  toast 走 `compareFailKey` 映射（`duplicate-style` / `already-grouped` 换成贴对比的说法）。
+- 节点右键菜单（仅 artifact）：「设为基准」（`setCompareBase`，一条历史）与「与当前对比」
+  （同一条 `⌥+点击` 链路）。禁用不静默：title 分别说明"先进入对比模式""不在当前对比组里"
+  "已经是基准""先选中另一个产物节点""已在对比中""对手在别的组"。菜单在**右键那一刻**算计划
+  （右键会先换选区，算晚了就没有对手了）。
+- 对比条 chip 键盘：`←/→` 移动焦点 + 选中（`Home/End` 跳首尾），`Enter` = **设为基准**
+  （本项目选定；"聚焦对应节点"由 ←/→ 的选中承担）。必须 `stopPropagation`：画布的 window
+  keydown 把方向键当"微移选中节点"，否则按一下 chip 会悄悄把卡片挪 1px。
+- 进入对比的视口过渡：180ms CSS 动画（`bd-vp-settle`），**只写 `from` 帧**，终点由世界层
+  自己的 inline transform 补齐，所以"有动画"和"没动画"的最终几何逐位相同；
+  `prefers-reduced-motion: reduce` 下整条 animation 不存在（`animationName: none`）。
+- 既有行为不变：对比不新开 live（成员无 `is-canvas-live`）、双击成员先 `exitCompare` 再进 live、
+  非成员 30% 降透明、`Cmd+Z` 撤销基准、`Esc` 层级（live → 对比 → 拉线/框选 → 选区）。
+  `enterCompare` 在"已在对比中"时**沿用**原视口快照（换组不会把对比墙自己的视口存成"进入前"）。
+
 ### 12.3 后续（不在本次交付）
 
 | 任务 | 说明 |
 |---|---|
 | B1 画布内贴片 | 仍不做（Q1：A 上线 4 周后按数据决定） |
-| P2-5 端口/手柄命中区重叠 | fine pointer 下边中点端口 18px 与手柄 24px 有约 7px 重叠；不影响 E2E，记录待后续 |
+| P2-5 端口/手柄命中区重叠 | **已修（2026-11-24）**：命中区改为"手柄优先、端口避让"的几何分离，接缝细指针 +5 / 粗指针 +6；见 §12.2.15 |
 | 多画布「加入已有画布」下拉 | MVP 不做；右键「画布模式」= 新建画布，已有画布加产物继续用 Board 顶栏「添加产物」picker；文件夹/嵌套/跨工作区同样不做 |
 | 跨工作区全局产物库 | **未做**。当前版本库仍在 `<ws>/.artifacts`，产物 ID = hash(wsKey, entry)；要全局可见需迁库/全局索引 + 产物来源工作区 + 多窗口写序，属于下一项架构改动。本轮只修掉陈旧锁与导出的假限制 |
 | 工作区脏文件 | `free-stale-stack.mjs`、`.artifacts/` 未提交（按约定保留） |
@@ -2006,4 +2048,5 @@ GO_CODE_DESKTOP_BIN="$PWD/dist/hai-bridge" npx electron e2e/native/artifact_desi
 - 2026-11-22 P1-5 + P1-10：`test:board` 183 / `test:board-store` 25 / `test:board-ops` 25 / `test:board-ask` 13、`go test ./desktop/bridge ./artifacts`（192s）全绿；主树 Board 原生 E2E 全通过（含 picker、标题、模板、复制板）。
 - 2026-11-22 P2-11：`test:board-perf` 硬断言 50 次通知 → 1 次、全量 map 25000 → 500；`test:board` 183 / `test:board-store` 25 / `test:board-ops` 25 / `test:board-ask` 13 全绿；Edges/Ask/Export 原生 E2E 绿；Board E2E 仅滚动 overlay 一项因**屏幕锁定 rAF 挂起**假红，解锁后复跑。
 - 单测：`test:board` / `test:board-store` / `test:board-ops` / `test:board-ask` / `test:artifact-design` / `test:artifact-tab` / `test:artifact-selection` / `test:whiteboard*`。
+- 2026-11-24 P2-5（命中区 + 对比交互）：`test:variant-compare` 77 → **98**、`board` 347、`gesture` 48、`a11y` 33、`board-store` 72、`board-ops` 25/113、`variant-group` 193、`variant-matrix` 177、`whiteboard` 126、`node-state` 319、`css` 全绿；两套 tsc 0 error、`vite build` 通过；原生 `canvas_compare_e2e` **73/73**（新）、`canvas_fullpage_e2e` **124/124**（不退）、`artifact_board_edges_e2e` 全绿。
 - `npx tsc --noEmit` 0 error；Go `Board|PreviewHostDesignAction` 测试通过。

@@ -1093,8 +1093,10 @@ async function main(win) {
 
   const compared = await waitFor(async () => {
     const g = await compareGeo(win)
-    return g.active && g.bar && g.bar.w > 0 && Math.abs(g.k - 1) <= 0.02 ? g : null
-  }, { label: '进入对比（active + 对比条 + k=1）', timeout: 12000 })
+    // P2-5 起进入对比有一次 180ms 的视口过渡：`--wb-k` 立刻是 1，而**矩阵**要到动画
+    // 结束才等于 1。等两者对上，才是"对比墙真的统一到 100%"（下面那条断言说的就是它）。
+    return g.active && g.bar && g.bar.w > 0 && Math.abs(g.k - 1) <= 0.02 && Math.abs(g.kMatrix - 1) <= 0.02 ? g : null
+  }, { label: '进入对比（active + 对比条 + k=1，视口过渡落定）', timeout: 12000 })
   check('画布根标 data-board-compare-active=1，对比条可见',
     compared.active && compared.bar.w > 0 && compared.bar.h > 0, JSON.stringify(compared.bar))
   check('对比条贴在画布顶部（不挡组头/节点区域的下半屏）',
