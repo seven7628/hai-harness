@@ -152,6 +152,7 @@
     "test:read-image": "esbuild electron/read-image.test.ts --bundle --platform=node --format=cjs --outfile=/tmp/read-image.test.cjs && node --test /tmp/read-image.test.cjs",
     "test:artifact-snapshot": "esbuild electron/artifact-snapshot.test.ts --bundle --platform=node --format=cjs --outfile=/tmp/artifact-snapshot.test.cjs && node --test /tmp/artifact-snapshot.test.cjs",
     "test:artifact-paths": "esbuild electron/artifact-paths.test.ts --bundle --platform=node --format=cjs --outfile=/tmp/artifact-paths.test.cjs && node --test /tmp/artifact-paths.test.cjs",
+    "test:artifact-list": "esbuild electron/artifact-list.test.ts --bundle --platform=node --format=cjs --outfile=/tmp/artifact-list.test.cjs && node --test /tmp/artifact-list.test.cjs",
     "test:live-layer": "esbuild electron/live-layer.test.ts --bundle --platform=node --format=cjs --outfile=/tmp/live-layer.test.cjs && node --test /tmp/live-layer.test.cjs",
     "test:media-protocol": "esbuild electron/media-protocol.test.ts --bundle --loader:.go=text --platform=node --format=cjs --outfile=/tmp/media-protocol.test.cjs && node --test /tmp/media-protocol.test.cjs",
     "test:surface-protocol": "esbuild electron/surface-protocol.test.ts --bundle --platform=node --format=cjs --outfile=/tmp/surface-protocol.test.cjs && node --test /tmp/surface-protocol.test.cjs",

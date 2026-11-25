@@ -23,6 +23,8 @@ import { captureArtifactCover } from './artifact-cover'
 // 全局产物库路径（迁移 §1）：源码、版本库、封面落点都在同一个跨工作区根下。
 // 与 bridge 的 artifacts.DefaultGlobalRoot() 同源（HAI_ARTIFACTS_DIR → $HOME/.go-code/artifacts）。
 import { artifactsRoot, artifactsVersionDir, assertRealPathInside, isInsideDir } from './artifact-paths'
+// 产物列表/详情的请求与回执映射（纯函数）：workspace 可选、root/items[].workspace 原样透传。
+import { artifactGetPayload, artifactItemOf, artifactListPayload, artifactListReply, artifactRootOf } from './artifact-list'
 // 画布单 hot live（P1-A）：整个应用一个 WebContentsView（见 live-layer.ts 的头注释）。
 // 这个模块顶层不 import electron（只 import type），几何/状态机的单测才能跑在纯 Node 里。
 import {
@@ -1607,49 +1609,11 @@ function sendBridgeRequest(type: string, payload: Record<string, unknown> = {}, 
 // Go 侧字段一律 snake_case（仓库通用），渲染层要 camelCase；**映射只在这一处做**。
 // 前端拿到的对象与 src/transport/types.ts 的 ArtifactListItem 同形，组件与 store 不需要
 // 知道 wire 长什么样。缺字段按零值兜（表现是那一格空着），不静默错位、也不抛。
-type ArtifactItemWire = {
-  id: string
-  title: string
-  entry: string
-  type: string
-  latest: number
-  fileCount: number
-  totalBytes: number
-  coverVersion: number
-  coverHash: string
-  updatedAt: string
-  entryMissing: boolean
-}
 type ArtifactVersionWire = { version: number; hash: string; createdAt: string; bytes: number; files: number }
 type ArtifactVerifyWire = { status: string; warnings: string[] }
 
 const wireStr = (v: unknown): string => (typeof v === 'string' ? v : '')
 const wireNum = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
-
-function artifactItemOf(v: unknown): ArtifactItemWire | null {
-  if (!v || typeof v !== 'object') return null
-  const o = v as Record<string, unknown>
-  const id = wireStr(o.id)
-  if (!id) return null // 没有 id 的条目一律丢：三个用户面靠 id 认同一件产物（§3.1）
-  return {
-    id,
-    title: wireStr(o.title),
-    entry: wireStr(o.entry),
-    type: wireStr(o.type),
-    latest: wireNum(o.latest),
-    fileCount: wireNum(o.file_count),
-    totalBytes: wireNum(o.total_bytes),
-    coverVersion: wireNum(o.cover_version),
-    coverHash: wireStr(o.cover_hash),
-    updatedAt: wireStr(o.updated_at),
-    entryMissing: o.entry_missing === true,
-  }
-}
-
-function artifactItemsOf(v: unknown): ArtifactItemWire[] {
-  if (!Array.isArray(v)) return []
-  return v.map(artifactItemOf).filter((x): x is ArtifactItemWire => x !== null)
-}
 
 function artifactVersionsOf(v: unknown): ArtifactVersionWire[] {
   if (!Array.isArray(v)) return []
@@ -2671,42 +2635,21 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   //   ② 一问一答自带超时，不该进事件流广播给所有窗口。
   // 形状校验放在这里（**唯一闸口**）：bridge 字段漂移时表现是「某一格空着」，而不是页面
   // 白屏；错误码（§6.7）原样带回，UI 只按 code 分支、不靠文案匹配。
+  // workspace **不再必填**（迁移 §1）：全局库的列表不绑定工作区，带了就原样透传
+  // （按工作区过滤/审计）。旧实现缺 workspace 直接 BAD_REQUEST，那是"版本库在工作区里"
+  // 时代的约束 —— 迁移后它会让桌面档产物页整页报「artifact_list: 缺少 workspace」。
   ipcMain.handle('artifact:list', async (e, req: { workspace?: string; q?: string; type?: string; sort?: string; cursor?: string; limit?: number } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
-    const workspace = String(req?.workspace ?? '')
-    if (!workspace) return { ok: false, error: 'artifact_list: 缺少 workspace' }
-    const r = await sendArtifactCommand('artifact_cmd_list', {
-      workspace,
-      ...(req?.q ? { q: String(req.q) } : {}),
-      ...(req?.type ? { type: String(req.type) } : {}),
-      ...(req?.sort ? { sort: String(req.sort) } : {}),
-      ...(req?.cursor ? { cursor: String(req.cursor) } : {}),
-      // 每页上限对齐 §27-22（60）：前端不传时也不该让 bridge 回无穷多。
-      limit: typeof req?.limit === 'number' && req.limit > 0 ? Math.min(req.limit, 60) : 60,
-    }, ARTIFACT_CMD_TIMEOUT_MS)
+    const r = await sendArtifactCommand('artifact_cmd_list', artifactListPayload(req), ARTIFACT_CMD_TIMEOUT_MS)
     if (!r.ok) return { ok: false, error: r.error ?? '读取产物列表失败', ...(r.code ? { code: r.code } : {}) }
-    const data = r.data ?? {}
-    const items = artifactItemsOf(data.items)
-    return {
-      ok: true,
-      items,
-      total: typeof data.total === 'number' ? data.total : items.length,
-      ...(typeof data.next_cursor === 'string' && data.next_cursor ? { nextCursor: data.next_cursor } : {}),
-      // 只读 = 工作区不可写（只读挂载 / 另一个实例持锁）。缺省按可写处理：
-      // 真写失败有 READONLY 错误码兜底，不会出现「按钮亮着却写不进去还静默」。
-      readonly: data.readonly === true,
-    }
+    // root / items[].workspace 都原样回：管理页的「来源」badge 只认这两个字段。
+    return artifactListReply(r.data ?? {})
   })
   ipcMain.handle('artifact:get', async (e, req: { workspace?: string; id?: string; version?: number } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
     const id = String(req?.id ?? '')
     if (!id) return { ok: false, error: 'artifact_get: 缺少 id' }
-    const workspace = String(req?.workspace ?? '')
-    const r = await sendArtifactCommand('artifact_cmd_get', {
-      ...(workspace ? { workspace } : {}),
-      id,
-      ...(typeof req?.version === 'number' && req.version > 0 ? { version: req.version } : {}),
-    }, ARTIFACT_CMD_TIMEOUT_MS)
+    const r = await sendArtifactCommand('artifact_cmd_get', artifactGetPayload(req), ARTIFACT_CMD_TIMEOUT_MS)
     if (!r.ok) return { ok: false, error: r.error ?? '读取产物详情失败', ...(r.code ? { code: r.code } : {}) }
     const data = r.data ?? {}
     const versions = artifactVersionsOf(data.versions)
@@ -2732,11 +2675,13 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
         }))
         .filter((x) => x.message !== '')
       : undefined
+    const root = artifactRootOf(data)
     return {
       ok: true,
       ...(artifact ? { artifact } : {}),
       versions,
       files,
+      ...(root ? { root } : {}),
       ...(boards ? { boards } : {}),
       ...(versionEntry ? { entry: versionEntry } : {}),
       ...(entries ? { entries } : {}),

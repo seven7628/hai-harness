@@ -102,6 +102,8 @@ export interface ArtifactListItemWire {
   coverHash: string
   updatedAt: string
   entryMissing: boolean
+  /** 来源工作区（全局库下同一件产物可能被多个工作区引用）；缺省 = 老 bridge 没给。 */
+  workspace?: string
 }
 export interface ArtifactVersionItemWire {
   version: number
@@ -120,12 +122,16 @@ export interface ArtifactListReplyWire {
   total?: number
   nextCursor?: string
   readonly?: boolean
+  /** 全局产物库根（迁移 §1）；缺省 = 老 bridge 没给。 */
+  root?: string
   error?: string
   code?: string
 }
 export interface ArtifactGetReplyWire {
   ok: boolean
   artifact?: ArtifactListItemWire
+  /** 全局产物库根（迁移 §1）；缺省 = 老 bridge 没给。 */
+  root?: string
   versions?: ArtifactVersionItemWire[]
   files?: { path: string; size: number }[]
   /** 所选版本里的画板（design 才有）与 manifest 键：Board 节点判「入口已失效」用。 */
@@ -735,7 +741,8 @@ const api = {
   watchPptx: (req: { path: string; workspace: string; approximate?: boolean }) => ipcRenderer.invoke('pptx:preview', req) as Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>,
   // 产物管理页（§14.15）：五条命令都转发到主进程 → bridge artifact_cmd_*。
   // 为什么不在渲染层走 command 通道：那条只结算 ok/error，items/versions/dataUrl 全在 data 里。
-  artifactList: (req: { workspace: string; q?: string; type?: string; sort?: ArtifactSortWire; cursor?: string; limit?: number }) =>
+  // workspace 可选（迁移 §1）：空 = 全局列表；有值原样透传（按工作区过滤/审计）。
+  artifactList: (req: { workspace?: string; q?: string; type?: string; sort?: ArtifactSortWire; cursor?: string; limit?: number }) =>
     ipcRenderer.invoke('artifact:list', req) as Promise<ArtifactListReplyWire>,
   artifactGet: (req: { workspace?: string; id: string; version?: number }) =>
     ipcRenderer.invoke('artifact:get', req) as Promise<ArtifactGetReplyWire>,
@@ -937,7 +944,7 @@ export interface HostApi {
   getPathForFile: (file: File) => string
   watchXlsx: (req: { path: string; workspace: string; approximate?: boolean }) => Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>
   // —— 产物管理页（§14.15，线格式见文件顶部 Artifact*Wire）——
-  artifactList: (req: { workspace: string; q?: string; type?: string; sort?: ArtifactSortWire; cursor?: string; limit?: number }) => Promise<ArtifactListReplyWire>
+  artifactList: (req: { workspace?: string; q?: string; type?: string; sort?: ArtifactSortWire; cursor?: string; limit?: number }) => Promise<ArtifactListReplyWire>
   artifactGet: (req: { workspace?: string; id: string; version?: number }) => Promise<ArtifactGetReplyWire>
   artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }) => Promise<ArtifactPreviewReplyWire>
   artifactWhiteboardGet: (req: { workspace: string; id: string; version?: number }) => Promise<ArtifactWhiteboardGetReplyWire>

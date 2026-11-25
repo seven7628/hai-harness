@@ -565,6 +565,11 @@ export interface ArtifactListItem {
   updatedAt: string
   /** 入口文件在磁盘上不见了（源码被删/改名）——只读告警，不影响列表。 */
   entryMissing: boolean
+  /**
+   * 来源工作区（全局产物库：同一件产物可能被多个工作区引用，管理页「来源」badge 用它）。
+   * 缺省（老 bridge）= 未知，UI 按「全局库」显示。
+   */
+  workspace?: string
 }
 
 export interface ArtifactVersionItem {
@@ -582,7 +587,8 @@ export interface ArtifactVerify {
 }
 
 export interface ArtifactListRequest {
-  workspace: string
+  /** 可选（迁移 §1）：空 = 全局列表；有值 = 按工作区过滤/审计。 */
+  workspace?: string
   q?: string
   type?: string
   sort?: ArtifactSort
@@ -597,6 +603,8 @@ export interface ArtifactListReply {
   nextCursor?: string
   /** 当前工作区不可写（只读挂载 / 非本地工作区）：管理页显示只读细条，写动作按钮禁用。 */
   readonly?: boolean
+  /** 全局产物库根（迁移 §1）：管理页据此显示"库在哪"；缺省（老 bridge）= 未知。 */
+  root?: string
   error?: string
   code?: string
 }
@@ -604,6 +612,8 @@ export interface ArtifactListReply {
 export interface ArtifactGetReply {
   ok: boolean
   artifact?: ArtifactListItem
+  /** 全局产物库根（迁移 §1）；缺省（老 bridge）= 未知。 */
+  root?: string
   versions?: ArtifactVersionItem[]
   files?: { path: string; size: number }[]
   /** design 版本里的画板（D3-A Slice 1；非 design 为空数组）。 */
