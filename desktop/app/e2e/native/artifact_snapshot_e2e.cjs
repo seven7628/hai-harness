@@ -255,7 +255,7 @@ app.whenReady().then(async () => {
     const snapDir = art.snapshotsDir(ROOT, ID, 1)
     const foreign = path.join(snapDir, 'notes.txt')
     fs.writeFileSync(foreign, 'keep me')
-    const pruned = await snap.pruneSnapshots(ws, 1, { keepKeys: [] })
+    const pruned = await snap.pruneSnapshots(ROOT, 1, { keepKeys: [] })
     check('prune ok', pruned.ok === true, pruned.ok ? '' : pruned.message)
     if (pruned.ok) {
       check('确实删了快照', pruned.removed >= 1, String(pruned.removed))

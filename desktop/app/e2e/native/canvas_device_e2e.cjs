@@ -29,8 +29,8 @@
 //   ④ 取景三档是纯 CSS：Fill → object-fit: cover；Responsive → contain 且顶对齐；
 //      改取景不动 frame / viewport，也不重截；
 //   ⑤ 超长副标题：1440 与 1100 两个宽度下 close / export / Ask 都 hitSelf 且在窗口内；
-//   ⑥ 关板重开：⌥ 拖出来的自定义视口（≈640×852）、fit=fill、schema 2 全部活着
-//      （版本库那份与源码树那份都是 2）。
+//   ⑥ 关板重开：⌥ 拖出来的自定义视口（≈640×852）、fit=fill、schema 3 全部活着
+//      （版本库那份与源码树那份都是 3；P2-D 起 BOARD_SCHEMA=3）。
 //
 // 用法（先构建三个产物）：
 //   cd desktop/app
@@ -987,7 +987,7 @@ async function main(win) {
     JSON.stringify(vpAfterFit.node.viewport))
   check('先前的 fit 是落在文档里的（此时是 responsive）', vpAfterFit.node.viewport.fit === 'responsive',
     vpAfterFit.node.viewport.fit)
-  // 显式钉住 Fill：它不是缺省值，重开之后还能读回 Fill 才说明"取景真的进了 schema 2"。
+  // 显式钉住 Fill：它不是缺省值，重开之后还能读回 Fill 才说明"取景真的进了 schema 3"。
   await applyFit(win, 'fill')
   const fillSaved = await waitSavedViewport(boardId, boardEntry, { w: newW, h: PHONE.h, fit: 'fill' }, 'Fill 落盘')
   info('Fill 落盘', fillSaved.node.viewport)
@@ -1048,11 +1048,11 @@ async function main(win) {
   await sleep(400)
 
   // ——————————————————————— [7/7] 关板重开 ———————————————————————
-  console.log('\n[7/7] 关板重开：自定义视口 + 取景 + schema 2 全部幸存')
+  console.log('\n[7/7] 关板重开：自定义视口 + 取景 + schema 3 全部幸存')
   const beforeClose = read()
   info('关板前版本库', { version: beforeClose.version, schema: beforeClose.schema, node: beforeClose.node })
-  check('关板前 schema = 2（版本库）', beforeClose.schema === 2, String(beforeClose.schema))
-  check('关板前源码树那份也是 schema 2（保存没降级）', beforeClose.sourceSchema === 2, String(beforeClose.sourceSchema))
+  check('关板前 schema = 3（版本库，P2-D BOARD_SCHEMA）', beforeClose.schema === 3, String(beforeClose.schema))
+  check('关板前源码树那份也是 schema 3（保存没降级）', beforeClose.sourceSchema === 3, String(beforeClose.sourceSchema))
 
   await closeBoard(win)
   // 关掉画板 = 关掉那个 Artifact 标签，落回会话页 —— 必须重新导航回产物库再点卡片。
@@ -1072,7 +1072,7 @@ async function main(win) {
   check('重开后型号显示为「自定义」（不是退回 iPhone 16 / Desktop）',
     /自定义|Custom/.test(n5.chipText) && !n5.chipText.startsWith(PHONE.label) && !n5.chipText.startsWith(DESKTOP.label),
     n5.chipText)
-  check('重开后取景仍是 Fill（显式值穿过 schema 2）', n5.fit === 'fill', n5.fit)
+  check('重开后取景仍是 Fill（显式值穿过 schema 3）', n5.fit === 'fill', n5.fit)
   check('重开后 object-fit 仍是 cover', n5.img.objectFit === 'cover', n5.img.objectFit)
   check(`重开后快照仍是 ${newW}×${docH.wide}（没有退回 frame 尺寸）`,
     n5.img.naturalWidth === newW && n5.img.naturalHeight === docH.wide,
@@ -1084,8 +1084,8 @@ async function main(win) {
     return d.node && Number(d.node.viewport.w) === newW && d.node.viewport.fit === 'fill' ? d : null
   }, { label: '重开后版本库读数', timeout: 20000, interval: 250 })
   info('重开后版本库', { version: afterReopen.version, schema: afterReopen.schema, viewport: afterReopen.node.viewport })
-  check('重开后 schema 仍是 2（版本库）', afterReopen.schema === 2, String(afterReopen.schema))
-  check('重开后源码树那份仍是 schema 2', afterReopen.sourceSchema === 2, String(afterReopen.sourceSchema))
+  check('重开后 schema 仍是 3（版本库）', afterReopen.schema === 3, String(afterReopen.schema))
+  check('重开后源码树那份仍是 schema 3', afterReopen.sourceSchema === 3, String(afterReopen.sourceSchema))
   check('重开后 viewport 原样：宽 = 自定义宽度 / 高 = 852 / dpr 1 / capture full',
     Number(afterReopen.node.viewport.w) === newW && Number(afterReopen.node.viewport.h) === PHONE.h
       && Number(afterReopen.node.viewport.dpr) === 1 && afterReopen.node.viewport.capture === 'full',

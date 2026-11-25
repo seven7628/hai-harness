@@ -338,6 +338,7 @@ async function main(win) {
   const seeded = seedBoard(ws)
   const boardId = seeded.board.id
   const boardVersion = seeded.board.version
+  // Board 导出是独立通道（不是 artifact:export）：文件名自带 id/版本，平铺在 `<root>/exports/`。
   const exportsDir = art.exportsDir(ROOT)
   check('全局库根在临时 HOME 下', ROOT === path.join(dataDir, '.go-code', 'artifacts'), ROOT)
   check('工作区里没有旧导出目录', !fs.existsSync(path.join(ws, 'exports')) && !fs.existsSync(path.join(ws, '.artifacts')), ws)
@@ -438,10 +439,10 @@ async function main(win) {
   }
   if (doc) {
     check('JSON 可解析', true)
-    // 修复陈旧断言：BOARD_SCHEMA 自 P0 起就是 2（lib/board.ts:582），导出走 boardToWire 写 2。
+    // P2-D 起 BOARD_SCHEMA = 3（comments 子系统）；导出走 boardToWire 写 3。
     // 旧断言 schema === 1 是 P0 之前留下的，与产品行为矛盾（见 DESIGN_WORKBENCH §12.2.9 已知边界 6）。
     const srcSchema = sourceSchema(ROOT, seeded.board.entry)
-    check('JSON schema=2（BOARD_SCHEMA，旧断言 schema=1 已过期）', doc.schema === 2, String(doc.schema))
+    check('JSON schema=3（BOARD_SCHEMA，P2-D 起）', doc.schema === 3, String(doc.schema))
     check('源 board.json 仍是 schema 1（导出只读，不原地升级旧板）', srcSchema === 1, String(srcSchema))
     check('JSON 标题正确', doc.title === 'Board 演示', String(doc.title))
     check('JSON 节点数正确（2）', Array.isArray(doc.nodes) && doc.nodes.length === 2, JSON.stringify(doc.nodes?.length))

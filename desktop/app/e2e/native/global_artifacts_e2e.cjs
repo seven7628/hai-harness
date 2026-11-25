@@ -8,7 +8,7 @@
 //   2. 用 seed_board 在**全局根**造两个已发布产物（`board-page/index.html`、`board-demo/board.json`），
 //      来源工作区 = A；断言两个工作区里都没有 `artifacts/` 也没有 `.artifacts/`；
 //   3. 打开应用（A 活跃）→ 产物页看到两张卡，来源 badge 指向 A，卡片入口是**全局相对**路径；
-//   4. 真鼠标点卡片 → 右栏原生预览加载成功，URL 里的入口是 `<slug>/…`（没有 artifacts/ 前缀）；
+//   4. 真鼠标点卡片 → 右栏原生预览加载成功，页面内容来自全局 `<slug>/…` 源码（URL 是签名路由，不暴露 entry；不得出现旧 artifacts/ 前缀）；
 //   5. **真鼠标点左栏 B 的工作区头**切到 B（不重启 app）→ 产物页仍是那两张卡、badge 仍是 A，
 //      并且能在 B 里打开 A 发布的产物（跨工作区读）；
 //   6. 在 B 里经真实 IPC（artifact:board-save，与 UI 保存同一条命令）发布 v2 —— 版本推进，
@@ -314,8 +314,8 @@ async function run(win) {
   const previewWC = await waitFor(findPreviewWC, { label: '产物预览 WebContentsView', timeout: 40000 })
   const urlA = previewWC.getURL()
   info('预览 URL', urlA)
-  check('预览 URL 用的是全局相对 entry（含 <slug>，没有 artifacts/ 前缀）',
-    urlA.includes(seeded.page.entry) && !urlA.includes('/artifacts/'), urlA)
+  check('预览 URL 是签名路由且不含旧 artifacts/ 前缀（内容来自全局 <slug>/…）',
+    !urlA.includes('/artifacts/') && !urlA.includes('.artifacts/'), urlA)
   const bodyA = await previewWC.executeJavaScript('document.body.innerText').catch(() => '')
   check('预览真的渲染出了页面内容（不是空白/错误页）', /Board Page/i.test(String(bodyA)), String(bodyA).slice(0, 120))
   await shot(win, '02-preview-ws-a')

@@ -1796,7 +1796,11 @@ async function boardExportTargetPath(req: {
   format: BoardExportFormat
 }): Promise<{ ok: true; path: string } | { ok: false; canceled?: boolean; error?: string }> {
   if (process.env.HAI_E2E === '1') {
-    const dir = path.join(req.workspace, 'exports')
+    // 全局产物库之后导出也落在库根下（Phase 2 契约 §1）：`<root>/exports/`。
+    // 不再写 `<ws>/exports` —— 工作区里除了源码不该再有库的派生物。
+    const root = artifactsRoot()
+    if (!root) return { ok: false, error: '无法确定全局产物库根（HOME 未知且未设 HAI_ARTIFACTS_DIR）' }
+    const dir = path.join(root, 'exports')
     try {
       await fs.promises.mkdir(dir, { recursive: true })
     } catch (err) {

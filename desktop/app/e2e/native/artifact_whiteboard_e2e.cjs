@@ -520,8 +520,8 @@ async function run(win) {
   console.log(`  · A ${A.id} v${A.version} entry=${A.entry}`)
   console.log(`  · B ${B.id} v${B.version} entry=${B.entry}`)
   check('种子回了两块不同的产物（id 不同）', A.id !== B.id, JSON.stringify([A.id, B.id]))
-  check('A 入口是 wb-a/whiteboard.json', /\/wb-a\/whiteboard\.json$/.test(A.entry), A.entry)
-  check('B 入口是 wb-b/whiteboard.json', /\/wb-b\/whiteboard\.json$/.test(B.entry), B.entry)
+  check('A 入口是 wb-a/whiteboard.json（全局相对，无 artifacts/ 前缀）', A.entry === 'wb-a/whiteboard.json', A.entry)
+  check('B 入口是 wb-b/whiteboard.json（全局相对，无 artifacts/ 前缀）', B.entry === 'wb-b/whiteboard.json', B.entry)
   check('A 场景文件里有 Alpha 文案', fileHas(fileA, 'Alpha 白板') && fileHas(fileA, 'A1'), fileA)
   check('B 场景文件里有 Beta 文案', fileHas(fileB, 'Beta 白板') && fileHas(fileB, 'B1'), fileB)
 
