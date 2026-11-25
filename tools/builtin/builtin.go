@@ -304,10 +304,11 @@ func (f *FileTools) resolveFor(ctx context.Context, raw string, op PathOp) (stri
 	if base != "" && f.root != "" && p != f.root && !strings.HasPrefix(p, f.root+string(os.PathSeparator)) {
 		return "", fmt.Errorf("path %q escapes workspace root %q", raw, f.root)
 	}
-	if f.isArtifactSourcePath(p) {
-		// 全局产物源码（`<artifactsRoot>/<slug>/...`）是**模型的正经写面**：它住在
-		// ~/.go-code 之下，必须先绕过"配置目录保护"，再交给下面的库内部闸判定。
-		// 硬链接桥仍然否决（源码子树里的名字不能与受保护配置文件共享 inode）。
+	if f.withinArtifactsRoot(p) {
+		// 全局产物库（`<artifactsRoot>` 整棵子树）住在 ~/.go-code 之下：先绕过"配置目录
+		// 保护"，再交给下面的库内部闸判定（源码放行 / index.json 等拒绝）。顺序不能反：
+		// 反过来库内部文件会先撞上"受保护配置目录"，错误码就变成另一档了。
+		// 硬链接桥仍然否决（子树里的名字不能与受保护配置文件共享 inode）。
 		if home, herr := os.UserHomeDir(); herr == nil {
 			if isHardlinkToProtected(p, filepath.Join(home, ".go-code")) {
 				return "", fmt.Errorf("path %q is a hard link to a protected go-code config file", p)
@@ -367,19 +368,20 @@ func (e *ArtifactStoreReadOnlyError) Is(target error) bool { return target == Er
 // ErrArtifactStoreReadOnly 版本库闸的哨兵（errors.Is 判类用）。
 var ErrArtifactStoreReadOnly = errors.New("ARTIFACT_STORE_READONLY")
 
-// isArtifactSourcePath 目标是否是一条合法的全局产物**源码**路径（`<root>/<slug>/...`）。
+// withinArtifactsRoot 目标是否在全局产物根里（**库内部与源码都算**）。
 //
-// 判据只看"在不在全局根下 + 是不是合法 entry"，不看库内部名字 —— 后者由
-// denyArtifactStorePath 单独判：两件事分开，错误文案与放行理由才不会互相污染。
-func (f *FileTools) isArtifactSourcePath(abs string) bool {
+// 这一档只决定"要不要跳过 ~/.go-code 的配置保护"：跳过之后由 denyArtifactStorePath
+// 区分源码（放行）与库内部（拒绝）。两档分开，错误码才不会互相污染。
+func (f *FileTools) withinArtifactsRoot(abs string) bool {
 	if f.artifactsRoot == "" || abs == "" {
 		return false
 	}
-	rel, ok := relUnderArtifactsRoot(f.artifactsRoot, abs)
-	if !ok {
-		return false
+	cleanRoot, cleanAbs := filepath.Clean(f.artifactsRoot), filepath.Clean(abs)
+	if cleanAbs == cleanRoot || resolveRealTarget(cleanAbs) == resolveRealTarget(cleanRoot) {
+		return true
 	}
-	return artifacts.ValidateArtifactEntry(rel) == nil
+	_, ok := relUnderArtifactsRoot(f.artifactsRoot, abs)
+	return ok
 }
 
 // relUnderArtifactsRoot 目标相对全局根的 posix 路径（词法 + 真实路径两侧都判）。

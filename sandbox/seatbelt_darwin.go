@@ -260,6 +260,13 @@ func (s *Seatbelt) buildPolicy() string {
 		fmt.Fprintf(&b, "(deny file-read* (subpath %q))\n", p)
 		fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", p)
 	}
+	// 全局产物根的源码写面（WithArtifactsRoot）：重开整棵子树（read+write）。
+	// 构造期也会把它并进 OpenSubpaths（这样用户显式 deny 能剔除它）；这里再发一次
+	// 是为了让 buildPolicy 自身闭合（策略纯函数可单测），不会改变语义。
+	for _, root := range s.artifactsRoots {
+		fmt.Fprintf(&b, "(allow file-read* (subpath %q))\n", root)
+		fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", root)
+	}
 	// 全局产物库的**内部文件**写拒绝（WithArtifactsRoot）：源码 `<root>/<slug>/...`
 	// 可读写，但版本库私有写序（index/journal/LOCK/idx/blobs/scratch/exports 与
 	// art_<id> 版本目录）不能让 shell 直接改。放在所有 allow 之后（SBPL 后规则胜）。

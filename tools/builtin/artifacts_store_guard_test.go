@@ -127,3 +127,49 @@ func TestDenyArtifactStorePath(t *testing.T) {
 		t.Fatalf("空 root 不该触发版本库闸: %v", err)
 	}
 }
+
+// 生产形态：全局根在 `~/.go-code/artifacts`（受保护配置目录之下）。
+//
+// 这条用例钉的是"两档判定不能互相覆盖"：<root>/<slug>/... 必须绕过 ~/.go-code 的
+// 配置保护（否则模型写不了产物源码），而库内部仍要被 ARTIFACT_STORE_READONLY 拦住
+// （否则 write_file 可以改坏 index.json / blob）。
+func TestArtifactSourceWritableUnderHomeConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := filepath.Join(home, ".go-code", "artifacts")
+	ws := t.TempDir()
+	ft := NewFileTools(ws).WithArtifactsRoot(root)
+	ctx := context.Background()
+
+	write := func(rel string) error {
+		_, err := toolByName(t, ft, "write_file").Call(ctx, "write_file",
+			`{"path":`+jsonStr(filepath.Join(root, rel))+`,"content":"x"}`)
+		return err
+	}
+
+	// 产物源码：可写（含新目录，write_file 自己建父目录）。
+	if err := write(filepath.Join("landing", "index.html")); err != nil {
+		t.Fatalf("产物源码写不了（~/.go-code 保护误伤）: %v", err)
+	}
+	// 库内部：全部拒绝。
+	for _, rel := range []string{
+		"index.json", "index.journal", "LOCK",
+		filepath.Join("idx", "bypath", "x.json"),
+		filepath.Join("blobs", "ab", "abcd"),
+		filepath.Join("scratch", "draft", "a.txt"),
+		filepath.Join("exports", "a.html"),
+		filepath.Join("art_01234567", "v1", "manifest.json"),
+	} {
+		err := write(rel)
+		if err == nil || !strings.HasPrefix(err.Error(), ArtifactStoreReadOnlyCode) {
+			t.Fatalf("库内部 %s 应被 ARTIFACT_STORE_READONLY 拒绝，得到 %v", rel, err)
+		}
+	}
+	// 没有 ArtifactsRoot 的装配（Hub）仍然整段保护 ~/.go-code：源码也写不了。
+	plain := NewFileTools(ws)
+	if _, err := toolByName(t, plain, "write_file").Call(ctx, "write_file",
+		`{"path":`+jsonStr(filepath.Join(root, "landing", "hub.html"))+`,"content":"x"}`); err == nil {
+		t.Fatal("未注入 ArtifactsRoot 的装配不该能写 ~/.go-code/artifacts")
+	}
+}
