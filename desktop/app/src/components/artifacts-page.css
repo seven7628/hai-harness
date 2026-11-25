@@ -337,6 +337,29 @@
   font-size: 11px;
   color: var(--text-3);
 }
+
+/* 来源工作区（Phase 3 全局库）：卡片正文与抽屉头共用。
+   空来源（老库）走 .unknown：同样的位置、同样的字号，只是颜色淡一点 + 斜体 ——
+   它要看起来像"一类答案"，而不是像"这一格没加载出来"。 */
+.art-src {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 10px;
+  color: color-mix(in srgb, var(--text-3) 88%, transparent);
+}
+.art-src.unknown {
+  font-style: italic;
+  opacity: 0.75;
+}
+.art-src-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .art-card-ago {
   color: color-mix(in srgb, var(--text-3) 80%, transparent);
 }
@@ -479,8 +502,15 @@
   padding: 10px 12px;
   border-bottom: 1px solid var(--border);
 }
-.ap-drawer-head h2 {
+.ap-drawer-title {
   flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.ap-drawer-head h2 {
+  flex: 0 1 auto;
   min-width: 0;
   margin: 0;
   font-size: 13px;

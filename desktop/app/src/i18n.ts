@@ -2880,7 +2880,14 @@ const zh: Record<string, string> = {
   // 与「本轮产出」卡片（artifacts.*）刻意分开命名：那一套是会话里的**变更清单**，
   // 这一套是工作区的**产物版本库**（§3.4 的四个「产物」辨析，混了就会互相顶替文案）。
   'artifacts.page.title': '产物',
-  'artifacts.page.subtitle': '每次运行落盘的成果：入口、版本与封面。',
+  'artifacts.page.subtitle': '所有工作区落盘的成果：入口、版本与封面。',
+  // 全局库（Phase 3）：列表跨工作区，卡片/抽屉上的来源 badge 用这一组。
+  //   · sourceWorkspace = badge 的 title 前缀（"来源工作区：proj-x"），badge 本身只显示 basename；
+  //   · global = 来源未知时 badge 的文字（老库里的产物没有 workspace 记录）；
+  //   · sourceUnknown = 同一格的 title（说清"为什么没有名字"，别让它看起来像加载失败）。
+  'artifacts.sourceWorkspace': '来源工作区',
+  'artifacts.global': '全局库',
+  'artifacts.sourceUnknown': '来源未知（旧库里的产物没有来源记录）',
   'artifacts.page.close': '关闭',
   'artifacts.page.search': '搜索产物',
   'artifacts.page.searchPlaceholder': '搜索标题或路径（/ 聚焦）',
@@ -2892,7 +2899,7 @@ const zh: Record<string, string> = {
   'artifacts.page.type': '类型',
   'artifacts.page.type.all': '全部类型',
   'artifacts.page.loading': '正在加载产物…',
-  'artifacts.page.empty': '这个工作区还没有产物。',
+  'artifacts.page.empty': '还没有任何产物。',
   'artifacts.page.emptyHint': '让 Agent 发布一个产物（artifact_publish），卡片就会出现在这里。',
   'artifacts.page.noResults': '没有匹配的产物',
   'artifacts.page.noResultsHint': '试试清空搜索，或换一个类型筛选。',
@@ -6016,7 +6023,12 @@ const en: Record<string, string> = {
   'agent.loadOlderFailed': 'Failed to load — click to retry',
   // ===== Artifacts management page (§14.15) =====
   'artifacts.page.title': 'Artifacts',
-  'artifacts.page.subtitle': 'Everything each run published: entry, versions and cover.',
+  'artifacts.page.subtitle': 'Everything published from any workspace: entry, versions and cover.',
+  // Global library (Phase 3): the list spans workspaces; these feed the source badge.
+  'artifacts.sourceWorkspace': 'Source workspace',
+  'artifacts.global': 'Global library',
+  'artifacts.sourceUnknown': 'Source unknown (artifacts from the old library have no source)',
+
   'artifacts.page.close': 'Close',
   'artifacts.page.search': 'Search artifacts',
   'artifacts.page.searchPlaceholder': 'Search title or path (/ to focus)',
@@ -6028,7 +6040,7 @@ const en: Record<string, string> = {
   'artifacts.page.type': 'Type',
   'artifacts.page.type.all': 'All types',
   'artifacts.page.loading': 'Loading artifacts…',
-  'artifacts.page.empty': 'No artifacts in this workspace yet.',
+  'artifacts.page.empty': 'No artifacts yet.',
   'artifacts.page.emptyHint': 'Ask the agent to publish one (artifact_publish) and its card shows up here.',
   'artifacts.page.noResults': 'No matching artifacts',
   'artifacts.page.noResultsHint': 'Clear the search or pick another type.',

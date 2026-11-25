@@ -648,10 +648,21 @@ type MockArtifactRecord = {
 
 const mockArtifactStore = new Map<string, MockArtifactRecord>()
 
+// 全局产物根（mock）：真 bridge 的根在 `~/.go-code/artifacts`，浏览器档没有磁盘，
+// 但**必须**照样给一条绝对路径 —— 前端的 `absOf` 是 `root + '/' + entry`，
+// 少了 root 就只能在卡片上显示 entry（e2e 也就验不到"绝对路径"这条）。
+const MOCK_ARTIFACT_ROOT = '/mock/.go-code/artifacts'
+// 两个"来源工作区"：列表跨工作区之后，卡片上的 badge 要能看出"这条是别的项目里做的"。
+const MOCK_ARTIFACT_WS_LOCAL = '/mock/workspace'
+const MOCK_ARTIFACT_WS_OTHER = '/mock/proj-billing'
+
 // mockArtifactSeed 首次访问时铺三条，覆盖三种卡片形态：
-//   ① 封面齐全（coverVersion === latest），最普通的卡；
+//   ① 封面齐全（coverVersion === latest），最普通的卡（来源 = 当前工作区）；
 //   ② 封面落后一版（coverVersion < latest）→ 卡片右下角「封面待更新」点；
 //   ③ 入口文件已丢（entryMissing）→ 卡片上的告警点 + 详情抽屉里的警示。
+//
+// entry 是**全局根相对**（`<slug>/...`，迁移后不再带 `artifacts/` 前缀）；
+// 第三条刻意**不带** workspace：老库里的产物没有来源记录，badge 要显示"未知"。
 function mockArtifactRecords(): Map<string, MockArtifactRecord> {
   if (mockArtifactStore.size > 0) return mockArtifactStore
   const now = Date.now()
@@ -659,7 +670,8 @@ function mockArtifactRecords(): Map<string, MockArtifactRecord> {
   const seed: MockArtifactRecord[] = [
     {
       item: {
-        id: 'art_flappy', title: '打砖块小游戏', entry: 'artifacts/flappy-bird/index.html',
+        id: 'art_flappy', title: '打砖块小游戏', entry: 'flappy-bird/index.html',
+        workspace: MOCK_ARTIFACT_WS_LOCAL,
         type: 'html', latest: 3, fileCount: 4, totalBytes: 61_233,
         coverVersion: 3, coverHash: 'c9f1a2', updatedAt: iso(12 * 60_000), entryMissing: false,
       },
@@ -678,7 +690,8 @@ function mockArtifactRecords(): Map<string, MockArtifactRecord> {
     },
     {
       item: {
-        id: 'art_pricing', title: '定价分析报告', entry: 'artifacts/pricing/report.html',
+        id: 'art_pricing', title: '定价分析报告', entry: 'pricing/report.html',
+        workspace: MOCK_ARTIFACT_WS_OTHER,
         type: 'html', latest: 5, fileCount: 2, totalBytes: 118_904,
         coverVersion: 4, coverHash: 'b7d30e', updatedAt: iso(2 * 3_600_000), entryMissing: false,
       },
@@ -694,13 +707,14 @@ function mockArtifactRecords(): Map<string, MockArtifactRecord> {
     },
     {
       item: {
-        id: 'art_quarter', title: 'Q4 渠道预算表', entry: 'artifacts/quarter/budget.pdf',
+        id: 'art_quarter', title: 'Q4 渠道预算表', entry: 'quarter/budget.pdf',
+        // 来源未知：老库里的产物没有 workspace 记录（badge 显示「未知」）。
         type: 'pdf', latest: 1, fileCount: 1, totalBytes: 240_128,
         coverVersion: 0, coverHash: '', updatedAt: iso(4 * 86_400_000), entryMissing: true,
       },
       versions: [{ version: 1, hash: 'h1f9', createdAt: iso(4 * 86_400_000), bytes: 240_128, files: 1 }],
       files: [{ path: 'budget.pdf', size: 240_128 }],
-      verify: { status: 'fail', warnings: ['入口文件不存在：artifacts/quarter/budget.pdf'] },
+      verify: { status: 'fail', warnings: ['入口文件不存在：quarter/budget.pdf'] },
     },
   ]
   for (const r of seed) mockArtifactStore.set(r.item.id, r)
@@ -745,14 +759,16 @@ function mockBoardCreate(req: { workspace: string; title?: string; board?: Recor
   mockBoardCreateSeq += 1
   const n = mockBoardCreateSeq
   const id = `art_mockboard${n}`
-  const entry = n === 1 ? 'artifacts/board/board.json' : `artifacts/board-${n}/board.json`
+  // entry 是全局根相对（`<slug>/board.json`）：迁移后源码就在全局根下，不再有
+  // `<ws>/artifacts/` 这一层 —— 拼绝对路径靠回执里的 root。
+  const entry = n === 1 ? 'board/board.json' : `board-${n}/board.json`
   const title = (req.title ?? '').trim() || 'Board'
   const createdAt = new Date().toISOString()
   const bytes = JSON.stringify(req.board ?? { schema: 1, nodes: [] }).length
   const versionId = `mock-${id}-v1`
   mockArtifactRecords().set(id, {
     item: {
-      id, title, entry, type: 'board', latest: 1, fileCount: 1, totalBytes: bytes,
+      id, title, entry, workspace: req.workspace, type: 'board', latest: 1, fileCount: 1, totalBytes: bytes,
       // 画布没有"截图封面"这回事（与白板同口径）：coverHash 空 = 卡片用 DESIGN 占位。
       coverVersion: 0, coverHash: '', updatedAt: createdAt, entryMissing: false,
     },
@@ -767,7 +783,11 @@ function mockArtifactList(req: ArtifactListRequest): ArtifactListReply {
   const all = [...mockArtifactRecords().values()].map((r) => r.item)
   const q = (req.q ?? '').trim().toLowerCase()
   const type = (req.type ?? '').trim().toLowerCase()
+  // workspace = **来源筛选**（不是"当前工作区"）：给了只看这个工作区首次发布的产物，
+  // 不给就是全量 —— 与 bridge 的 artifact_cmd_list 同一语义。前端列表默认不带它。
+  const origin = (req.workspace ?? '').trim()
   let items = all.filter((it) => {
+    if (origin && (it.workspace ?? '') !== origin) return false
     if (q && !`${it.title} ${it.entry} ${it.id}`.toLowerCase().includes(q)) return false
     if (type && it.type.toLowerCase() !== type) return false
     return true
@@ -785,7 +805,15 @@ function mockArtifactList(req: ArtifactListRequest): ArtifactListReply {
   const limit = req.limit && req.limit > 0 ? req.limit : 60
   const page = items.slice(start, start + limit)
   const next = start + limit < total ? String(start + limit) : undefined
-  return { ok: true, items: page, total, ...(next ? { nextCursor: next } : {}), readonly: mockArtifactsReadonly() }
+  return {
+    ok: true,
+    items: page,
+    total,
+    ...(next ? { nextCursor: next } : {}),
+    // 全局根：items[].entry 相对它，前端拼绝对路径只认这个字段。
+    root: MOCK_ARTIFACT_ROOT,
+    readonly: mockArtifactsReadonly(),
+  }
 }
 
 function mockArtifactGet(req: { id: string; version?: number }): ArtifactGetReply {
@@ -802,11 +830,13 @@ function mockArtifactGet(req: { id: string; version?: number }): ArtifactGetRepl
   return {
     ok: true,
     artifact: rec.item,
+    // 全局根（与 list 同一契约）：详情抽屉显示源码绝对路径时只认它。
+    root: MOCK_ARTIFACT_ROOT,
     versions: rec.versions,
     files: rec.files,
     // 这一版的入口与 manifest 键（P1-6）：浏览器档也要给，否则 Board 节点的
     // 「入口已失效」在 mock 下永远判成"不知道"，e2e 就验不到这条角标。
-    // 真 bridge 的键是**工作区相对**（artifacts/x/index.html），mock 的 files 是产物内
+    // 真 bridge 的键是**全局根相对**（`<slug>/index.html`），mock 的 files 是产物内
     // 相对路径，所以这里按入口目录拼一次 —— 形状必须一致，否则前端要分两套比较。
     entry: rec.item.entry,
     entries: mockManifestKeys(rec),
@@ -902,16 +932,13 @@ function mockArtifactDelete(req: { workspace: string; id: string; deleteFiles?: 
   if (mockArtifactsReadonly()) return { ok: false, error: '当前工作区为只读（另一个窗口正在写入）', code: 'READONLY' }
   const rec = mockArtifactRecords().get(req.id)
   if (!rec) return { ok: false, error: `产物不存在：${req.id}`, code: 'NOT_FOUND' }
-  // deleteFiles 的语义（§14.15.7）：默认只删版本库，源码留在 artifacts/ 里；
-  // 勾选才连源码一起删。mock 里「源码」就是虚拟文件树，两半都按真实面处理。
+  // deleteFiles 的语义（§14.15.7）：默认只删版本库，源码留在全局根下；
+  // 勾选才连源码一起删。
+  //
+  // 全局库之后源码在 `<root>/<entry>`，**不在**当前工作区的文件树里（mockTree 是工作区
+  // 树）：这里没有可删的虚拟文件，只有版本库记录。旧实现按 `<entry>` 去删 mockTree
+  // 只是在旧路径口径下碰巧成立，搬进全局根后那条匹配永远打不中。
   mockArtifactStore.delete(req.id)
-  if (req.deleteFiles) {
-    for (const k of [...mockTree.keys()]) {
-      if (k === mockNorm(rec.item.entry) || k.startsWith(mockNorm(rec.item.entry).split('/').slice(0, -1).join('/') + '/')) {
-        mockTree.delete(k)
-      }
-    }
-  }
   return { ok: true }
 }
 
@@ -2886,7 +2913,9 @@ class MockTransport implements Transport {
     const version = req.version && req.version > 0 ? req.version : rec.item.latest
     return {
       ok: true,
-      path: `${req.workspace.replace(/\/+$/, '')}/.artifacts/exports/${rec.item.title}-v${version}.${ext}`,
+      // 导出落在全局根的 exports/（不再是 `<ws>/.artifacts/exports`）：产物源码与版本库
+      // 都在全局库，导出物跟着走，跨工作区的条目才有同一个落点。
+      path: `${MOCK_ARTIFACT_ROOT}/exports/${rec.item.title}-v${version}.${ext}`,
       bytes: 1024,
       warnings: req.format === 'markdown' ? ['外链图片未内联（有损转换）'] : [],
     }

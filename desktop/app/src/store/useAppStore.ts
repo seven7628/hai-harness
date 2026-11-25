@@ -2051,6 +2051,10 @@ function loadViewToTop(s: AppState, sid: string): Partial<AppState> {
 }
 
 // 切项目/切会话时重置当前会话视图镜像（顶层字段）
+//
+// **只**动 SessionView 镜像（viewFields）+ rightMaximized：产物列表（artifacts）等
+// 「跨会话/跨工作区共享」的全局切片不在这里清 —— 全局产物库的列表与当前工作区无关，
+// 清掉它等于"切个工作区产物页就空了，还得手动重进才重拉"。
 function resetView(): Partial<AppState> {
   // 最大化不是会话状态（不进 SessionView），但任何「换一屏」的动作都该回到正常三栏：
   // 否则删会话/切项目后会停在一个没有会话的满屏右栏上。
@@ -3730,6 +3734,13 @@ export interface ArtifactsState {
   highlightId?: string
   /** 分页游标（§27-22：每页 60；undefined = 没有下一页）。 */
   nextCursor?: string
+  /**
+   * 全局产物根（绝对路径，来自列表回执的 `root`）：`items[].entry` 相对它。
+   *
+   * undefined = 老 bridge（工作区库时代）或还没拉到列表 —— 这时**没有**可靠的
+   * 绝对路径可拼，UI 显示 entry 本身，不拿当前 workspace 编一条假路径出来。
+   */
+  root?: string
   /** 当前工作区不可写（只读挂载 / 另一个实例持锁）：只读细条 + 写动作按钮禁用。 */
   readonly: boolean
 }
@@ -12069,6 +12080,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     firstAsks.length = 0
     const existing = s.projects.find((p) => p.path === path)
     set({
+      // resetView() 只重置**会话视图镜像**（viewFields）：artifacts.items 不在里面，
+      // 切工作区**故意不清**产物列表 —— 全局库的列表与当前工作区无关，清了就会出现
+      // "切完工作区产物页空着、要手动再进一次才重拉"的未定义态。
       ...resetView(),
       ...clearBrowser(), // 浏览器按工作区隔离：切走清空上一个工作区的页列表/截图/loading
       activeSessionId: undefined,
@@ -14402,18 +14416,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 列表由页面挂载时的刷新负责（与 SkillsPage 一致）：这里重拉会让「打开 → 立刻又拉一次」。
   },
   closeArtifacts: () => set({ inArtifacts: false }),
+  // refreshArtifacts：拉产物列表。
+  //
+  // **不带 workspace**（全局库，§3 表第一行）：bridge 默认返回**全部**产物，`workspace`
+  // 只是来源筛选。以前这里"没有 workspace 就不发"，在全局库时代等于「没打开项目就永远
+  // 看不到产物页」；带上当前 workspace 又会把别的项目发布的产物藏起来。
   refreshArtifacts: () => {
-    const ws = get().workspace
     const { q, sort, type } = get().artifacts
-    if (!ws) {
-      set((s) => ({ artifacts: { ...s.artifacts, loading: false, error: '未选择工作区' } }))
-      return
-    }
     // 请求序号：搜索框逐字重拉时，先发后到的响应必须被丢弃，否则列表会「跳回上一次查询」。
     const seq = ++artifactListSeq
     set((s) => ({ artifacts: { ...s.artifacts, loading: true, error: '' } }))
     void transport
-      .artifactList({ workspace: ws, q: q || undefined, type: type || undefined, sort, limit: ARTIFACT_PAGE_SIZE })
+      .artifactList({ q: q || undefined, type: type || undefined, sort, limit: ARTIFACT_PAGE_SIZE })
       .then((r) => {
         if (seq !== artifactListSeq) return
         if (!r.ok) {
@@ -14426,6 +14440,8 @@ export const useAppStore = create<AppState>((set, get) => ({
             items: r.items ?? [],
             total: typeof r.total === 'number' ? r.total : (r.items ?? []).length,
             nextCursor: r.nextCursor,
+            // 全局根跟着列表一起换（同一份快照）：换工作区不重拉也不会拼错路径。
+            root: r.root,
             readonly: r.readonly === true,
             loading: false,
             error: '',
@@ -14536,6 +14552,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       const ws = st.workspace ?? ''
       // 预览宿主按工作区隔离（R1）：没有工作区就没有版本库，别把空串发下去换一个
       // "产物不存在"的误导性错误。
+      //
+      // 全局库（Phase 2）：workspace 在这里只决定**预览宿主/会话归属**，不是"这条产物
+      // 必须属于这个工作区"。列表里来自别的项目的条目照样用当前 workspace 打开 ——
+      // bridge 按全局 id 查找，不按来源拒绝；也不要拿列表项的 `item.workspace` 覆盖
+      // 当前 host（那会让预览宿主去开一个本机没加载的工作区）。
       if (!ws) return fail(i18nT('artifacts.page.previewFail').replace('{err}', 'workspace is empty'))
       // session_id 随 URL 绑定（§6.8）：预览页 POST 选区时宿主据此填 sid → 事件带 session_id。
       // 没有它，跨会话的选区就只能靠"当前激活会话"猜，后台会话的产物永远选不中。
