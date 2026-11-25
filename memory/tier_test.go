@@ -394,20 +394,28 @@ func TestHotTierRespectsDisabledSwitch(t *testing.T) {
 	}
 }
 
-// 条目装得下时说明段不能说"挑出的 K 条"：那会让模型去找若干条不存在的东西。
-func TestGuidanceDoesNotClaimPartialWhenNothingOmitted(t *testing.T) {
+// 说明段不陈述加载限额、也不陈述"这是第 K 条之前的子集"（2026-11 删掉尾段）。
+//
+// 两处都说会给出两份互相矛盾的口径：说明段说"first 200 lines / 25000 bytes"，
+// 而 hot 档实际连整份索引都没注入。子集事实只由热点清单的页脚陈述（宿主唯一
+// 必须补的那句话，见 hotlist.go），说明段只管"怎么写"。
+func TestGuidanceLeavesLoadNoticeToInjection(t *testing.T) {
 	d := memDir(t)
 	writeIndex(t, d, "# Memory Index\n- a.md\n- b.md\n")
 
-	inj, err := (Config{}).BuildInjection(d)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(inj.Text, "not all of them") {
-		t.Fatalf("没有省略时不该声称是子集：\n%s", inj.Text)
-	}
-	if !strings.Contains(inj.Text, "first 200 lines") {
-		t.Fatalf("此时应按全量形态陈述限额：\n%s", inj.Text)
+	for _, tier := range []string{InjectionFull, InjectionHot} {
+		inj, err := (Config{Injection: tier}).BuildInjection(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{
+			"not all of them", "highest read count", // 子集口径
+			"first 200 lines", "25000 bytes", // 限额口径
+		} {
+			if strings.Contains(inj.Text, bad) {
+				t.Fatalf("%s 档说明段不该陈述 %q（由注入正文与页脚负责）：\n%s", tier, bad, inj.Text)
+			}
+		}
 	}
 }
 

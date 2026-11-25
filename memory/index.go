@@ -182,7 +182,7 @@ func (c Config) buildInjection(d Dir) (Injection, error) {
 			// 能把记忆目录告诉模型的机会（没有 MEMORY.md 就永远没有"第一条"）。
 			// 见 guidance.go 顶部的闭环分析。
 			return Injection{
-				Text:    composeInjection(guidance(d, c.injectionTier(), 0), noMemoryYet),
+				Text:    composeInjection(guidance(d, c.injectionTier()), noMemoryYet),
 				Enabled: true, Dir: &d, Reason: "no-index", Tier: c.injectionTier(),
 			}, nil
 		}
@@ -194,7 +194,7 @@ func (c Config) buildInjection(d Dir) (Injection, error) {
 		// 「无索引」与「空索引」在模型看来是同一件事——都还没有记忆——所以给同一
 		// 段文本，不因为文件碰巧存在就说"你的索引是空的"（那会像是丢了东西）。
 		return Injection{
-			Text:    composeInjection(guidance(d, c.injectionTier(), 0), noMemoryYet),
+			Text:    composeInjection(guidance(d, c.injectionTier()), noMemoryYet),
 			Enabled: true, Dir: &d, Reason: "empty-index", Tier: c.injectionTier(),
 		}, nil
 	}
@@ -210,12 +210,8 @@ func (c Config) buildInjection(d Dir) (Injection, error) {
 	if load.TruncatedBy != "" {
 		text += truncationNotice(load.TruncatedBy)
 	}
-	omitted := 0
-	if hot != nil {
-		omitted = hot.Omitted
-	}
 	return Injection{
-		Text:    composeInjection(guidance(d, tier, omitted), text),
+		Text:    composeInjection(guidance(d, tier), text),
 		Enabled: true,
 		Dir:     &d,
 		Load:    load,

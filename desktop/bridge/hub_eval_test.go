@@ -25,6 +25,16 @@ import (
 	"github.com/seven7628/hai-harness/provider"
 )
 
+// isSummaryRequest 判断这次请求是不是压缩器的摘要轮。
+//
+// 判据用压缩指令的首句（`agentprompt.SummaryPrompt` V1/V2/V3 都以它开头），
+// **不能用 "summar" 这个词**：记忆说明段里本来就会写 "summary"（索引行摘要的
+// 口径，见 memory/guidance.go），旧判据会把普通 agent 轮误判成压缩轮——群里
+// 每个 agent 都回 "SUMMARY: 前文要点"，对话链原地不动，测试只能等到超时。
+func isSummaryRequest(req *provider.StreamRequest) bool {
+	return strings.Contains(strings.ToLower(systemTextOf(req)), "conversation summarization expert")
+}
+
 type evalProvider struct {
 	mu    sync.Mutex
 	reply string
@@ -36,8 +46,7 @@ func (p *evalProvider) Stream(_ context.Context, req *provider.StreamRequest, h 
 	p.mu.Lock()
 	p.calls = append(p.calls, cp)
 	p.mu.Unlock()
-	system := strings.ToLower(systemTextOf(req))
-	if strings.Contains(system, "summar") || strings.Contains(system, "压缩") {
+	if isSummaryRequest(req) {
 		return h(provider.LLMEndEvent{FinishReason: core.FinishReasonStop, Content: "SUMMARY: 前文要点", Model: req.Model})
 	}
 	return h(provider.LLMEndEvent{
@@ -165,7 +174,7 @@ func TestEval1DMSingleSessionCompressKeepsMemory(t *testing.T) {
 	}
 	var sawSummaryRequest bool
 	for _, req := range mock.calls {
-		if strings.Contains(strings.ToLower(systemTextOf(&req)), "summar") {
+		if isSummaryRequest(&req) {
 			sawSummaryRequest = true
 			break
 		}

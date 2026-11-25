@@ -368,9 +368,9 @@ func (r p0Run) precision() bool {
 //
 // 三臂交错执行（A→B→C 一轮算一次配对），漂移在三臂间均摊：
 //
-//	A 现状注入（目录 + frontmatter 格式，无行为判据）
+//	A 现状注入（目录 + frontmatter 格式；2026-11 起含官方 Memory 提示词派生的判据）
 //	B 完全不注入（模型压根不知道有记忆这回事）
-//	C A + 官方 §2.2 的行为判据（**P1 的候选**）
+//	C A + 官方 §2.2 判据的中文直译（**A 已含同源判据，C 只留作措辞对照**）
 //
 // C 臂的判据文本逐句照抄官方，不自创：
 //
@@ -382,7 +382,9 @@ func (r p0Run) precision() bool {
 //	 conversation."
 //
 // 上一版自创 6 条行为规则是 12%~62% 采纳率的来源；这次的区别是**有原文可依**。
-// 但"照抄"不等于"该加"——C 是否真的更好仍要由本装置测出来，故它先是实验臂。
+// 2026-11 起同一批判据已按用户口径写进生产（memory/guidance.go 顶部记了五处宿主差异），
+// 所以 C 臂现在的意义变了：它测的是"同一判据换一种措辞还有没有增量"，不再是
+// "要不要有判据"。
 func TestP0GuidanceCausesModelToWriteMemory(t *testing.T) {
 	if os.Getenv("HAI_EVAL_NETWORK") == "" {
 		t.Skip("需要可用网关，设 HAI_EVAL_NETWORK=1 运行")
@@ -598,13 +600,13 @@ func TestP0GuidanceCausesModelToWriteMemory(t *testing.T) {
 	// 只看召回也不够——A 臂那种"什么都记"召回很高但全是垃圾。两个都要，且
 	// 第二个必须是**硬门槛**。
 	//
-	// 仍然只打日志、不改断言：C 更好不是把判据搬进生产包的充分条件，那要在
-	// 读完数据之后单独决定（判据文本至今留在测试文件里）。
+	// 仍然只打日志、不改断言：C 与 A 用的是同源判据，C 更好最多说明这个措辞有增量，
+	// 不再作为"要不要把判据搬进生产"的依据（生产已按官方提示词落地，见 guidance.go 顶部）。
 	switch {
 	case c.prec > a.prec && c.recall >= a.recall-2:
 		if cPOK && cP < 0.05 {
 			t.Logf("判据的效果：C 精确率 %d/%d vs A %d/%d（p=%.3f，显著）、召回未塌"+
-				"（%d vs %d）——方向与统计都支持，可以考虑搬进 guidance.go。",
+				"（%d vs %d）——方向与统计都支持，说明该措辞比生产版更有增量。",
 				c.prec, reps, a.prec, reps, cP, c.recall, a.recall)
 		} else {
 			t.Logf("判据的效果：C 精确率 %d/%d vs A %d/%d，召回未塌（%d vs %d）——"+
@@ -641,10 +643,11 @@ func TestP0ArmsDifferOnlyByInjection(t *testing.T) {
 	if b := newMemoryHost(memory.Config{Enabled: memory.Bool(false)}).injection(context.Background(), ws); b != "" {
 		t.Fatalf("B 臂应完全不注入，得到：%q", b)
 	}
-	// 说明段不得含行为判据（P1 尚未做实验，见 memory/guidance_test.go 的守卫）。
+	// 说明段不得含**自创**行为判据（官方原文派生的 2026-11 起已进生产，见
+	// memory/guidance.go 顶部；自创仍然禁止，守卫在 memory/guidance_test.go）。
 	for _, bad := range []string{"请记录", "务必", "应该写", "不要每次", "CLAUDE.md"} {
 		if strings.Contains(inj, bad) {
-			t.Fatalf("注入混入行为判据 %q，P1 未做实验前不得出现：\n%s", bad, inj)
+			t.Fatalf("注入混入自创行为判据 %q，官方原文之外的判据不得出现：\n%s", bad, inj)
 		}
 	}
 	// 提问措辞本身也不得暗示记忆（否则"模型写不写"测的是被暗示的程度，不是注入）。
@@ -704,11 +707,11 @@ func truncForLog(s string) string {
 //	 remembering based on whether the information would be useful in a future
 //	 conversation."
 //
-// # 它为什么在**测试文件**里而不在 memory 包里
+// # 它为什么仍在**测试文件**里
 //
-// 这是**待验证的候选**，不是已发布的行为。放进生产包就等于把结论提前写进代码——
-// 而本轮的全部教训恰恰是"我们判断该有的东西"与"官方有的东西"要分开。装置测出
-// 结论之后再决定放不放进 guidance.go，届时把判据和它的实测数据一起提交。
+// 2026-11 起，同一批官方判据已按用户口径写进 guidance.go（措辞按我们的存储形态改写）。
+// 这份中文直译留在这里当对照臂：它测的是"同一判据换一种措辞"还有没有增量，而不是
+// "要不要有判据"。
 //
 // # 与上一版那 6 条协议的区别
 //
