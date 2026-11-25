@@ -82,19 +82,18 @@ func NewSeatbelt(workspace string, opts ...SeatbeltOption) (*Seatbelt, error) {
 	for _, p := range defaultReadOnlyOpenSubpaths {
 		s.ReadOnlySubpaths = append(s.ReadOnlySubpaths, resolveRealPath(resolveHome(s.Home, p)))
 	}
-	// 产物版本库只读（M18）：`<ws>/.artifacts` 是 V2 的唯一事实源，模型既不能用文件
-	// 工具改它（tools/builtin 的 ARTIFACT_STORE_READONLY 闸），也不能用 bash/python
-	// 绕过 —— 后者跑在沙箱里，只有内核级 deny 拦得住。
-	//
-	// 复用现成的 ReadOnlySubpaths 机制（读 allow + 策略**末尾**的 deny file-write*）：
-	// 位置必须在 workspace 的 `(allow file-write* (subpath ws))` 之后，否则那一条
-	// 宽放行会覆盖掉 deny（SBPL 后规则胜）。buildPolicy 里这段就是末尾语义，
-	// 往它后面追加规则时要注意别把 deny 挤出末尾。
-	//
+	// 全局产物库（迁移 §1）：旧实现把 `<ws>/.artifacts` 加进 ReadOnlySubpaths，
+	// 迁移后版本库在全局根，那条规则已失效（工作区里不再有 .artifacts）。
+	// 新口径由 WithArtifactsRoot 接入：整根读写 + 版本库内部 deny-write，
+	// 只给项目会话传（Hub/插件沿用既有边界）。
 	// Windows/Linux 没有 Seatbelt：那边只有文件工具闸，bash 侧不设防（§12.2 M18
 	// 明确列为"文档化的已知限制"，不假装拦住了）。
-	if s.Workspace != "" {
-		s.ReadOnlySubpaths = append(s.ReadOnlySubpaths, filepath.Join(s.Workspace, ".artifacts"))
+	if s.artifactRootIn != "" {
+		root := resolveRealPath(resolveHome(s.Home, s.artifactRootIn))
+		// 用户显式 deny 命中整根时不加任何放行（显式意图优先）。
+		if len(filterExplicitDenied([]string{root}, explicitSensitive)) > 0 {
+			s.ArtifactsRoot = root
+		}
 	}
 	s.ReadOnlySubpaths = filterExplicitDenied(s.ReadOnlySubpaths, explicitSensitive)
 	s.Policy = s.buildPolicy()
@@ -241,6 +240,27 @@ func (s *Seatbelt) buildPolicy() string {
 	}
 	for _, p := range s.ReadOnlySubpaths {
 		fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", p)
+	}
+	// 全局产物库（迁移 §1）：<root> 整棵读写放行（它通常在 ~/.go-code 的敏感 deny
+	// 之下，必须后置重开），随后把版本库内部按名 deny-write。
+	//
+	// 三段顺序不能换：allow 在前、deny 在后（SBPL 后规则胜）。deny 用三类过滤器：
+	//   · literal —— index.json / index.journal / LOCK（store 的记账文件）；
+	//   · subpath —— idx / blobs / scratch / exports（内部目录，含未来子目录）；
+	//   · regex   —— art_<id> 版本目录 + index.*/LOCK.* 的临时变体（会话开始后才创建，
+	//                枚举必然过期；seatbelt 的 regex **不支持** {m,n} 量词，见
+	//                artifactStoreWriteDenyRegex 的注释）。
+	// 读一律放行：管理页/预览宿主/快照都要读 blobs 与 manifest（与旧口径"读开写关"一致）。
+	if s.ArtifactsRoot != "" {
+		fmt.Fprintf(&b, "(allow file-read* (subpath %q))\n", s.ArtifactsRoot)
+		fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", s.ArtifactsRoot)
+		for _, name := range artifactStoreDenyFiles {
+			fmt.Fprintf(&b, "(deny file-write* (literal %q))\n", filepath.Join(s.ArtifactsRoot, name))
+		}
+		for _, name := range artifactStoreDenyDirs {
+			fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", filepath.Join(s.ArtifactsRoot, name))
+		}
+		fmt.Fprintf(&b, "(deny file-write* (regex %q))\n", artifactStoreWriteDenyRegex(s.ArtifactsRoot))
 	}
 	// 用户**显式** deny 最后再发一次：OpenSubpaths 可能把整棵子树重开（智能体 home
 	// 就在 ~/.go-code 下），若显式敏感路径恰是它的子目录，前面那条 deny 会被后置
