@@ -1,21 +1,24 @@
 // seed 给 Electron 原生 e2e 造一个已发布的 HTML 产物。
 //
 // 为什么不走 UI 发布：产物发布需要一次真实的 Agent 轮次（模型 + 工具），
-// e2e 不该为此花 token；而版本库本身是磁盘契约，直接 Publish 造出来的
-// `.artifacts` 与工具发布出来的是同一份数据。入口文件同时写回工作区，
-// 让「入口存在」这条前提与真实项目一致。
+// e2e 不该为此花 token；而版本库本身是磁盘契约，直接 Publish 造出来的数据与工具
+// 发布出来的是同一份。
+//
+// 落点（全局产物库，Phase 2 口径）：源码 `<root>/<slug>/index.html`，版本库同根。
+// 工作区只作为**来源**（Artifact.WSKey）——它不再有自己的 `artifacts/` 或 `.artifacts/`。
 package main
 
 import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/seven7628/hai-harness/artifacts"
+	"github.com/seven7628/hai-harness/desktop/app/e2e/native/internal/seedkit"
 )
 
-const entry = "artifacts/e2e/index.html"
+// entry 是**全局根相对**的入口（`<slug>/index.html`，没有 `artifacts/` 前缀）。
+const entry = "e2e/index.html"
 
 const html = `<!doctype html>
 <html lang="en">
@@ -42,45 +45,46 @@ const html = `<!doctype html>
 `
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: seed <workspace>")
-		os.Exit(2)
-	}
-	ws, err := filepath.Abs(os.Args[1])
+	args, err := seedkit.Parse(os.Args[1:])
 	if err != nil {
 		fail(err)
 	}
-	wsKey := ws
-	if real, err := filepath.EvalSymlinks(ws); err == nil {
-		wsKey = real
+	if err := args.Need(1, "seed <workspace> [--root DIR]"); err != nil {
+		fail(err)
 	}
-	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	wsKey, err := seedkit.Workspace(args.Positional[0])
+	if err != nil {
+		fail(err)
+	}
+	// ① 源码落盘：与工具发布后的目录形态一致（`<root>/<slug>/`），也是 UI 打开时读的那份。
+	if err := seedkit.WriteSource(args.Root, entry, []byte(html)); err != nil {
+		fail(err)
+	}
+	st, err := artifacts.Open(args.Root)
 	if err != nil {
 		fail(err)
 	}
 	defer st.Close()
 
-	files := map[string][]byte{entry: []byte(html)}
 	art, ver, err := st.Publish(artifacts.PublishRequest{
 		WSKey:      wsKey,
+		Scope:      artifacts.ScopeGlobal,
 		Entry:      entry,
 		Type:       artifacts.TypeHTML,
 		Title:      "Design E2E",
-		Files:      files,
+		Files:      map[string][]byte{entry: []byte(html)},
 		DeclaredBy: "e2e",
 	})
 	if err != nil {
 		fail(err)
 	}
-	// 工作区里的入口文件：与工具发布后的目录形态一致（产物库仍以版本 blob 为准）。
-	absEntry := filepath.Join(ws, filepath.FromSlash(entry))
-	if err := os.MkdirAll(filepath.Dir(absEntry), 0o755); err != nil {
-		fail(err)
-	}
-	if err := os.WriteFile(absEntry, []byte(html), 0o644); err != nil {
-		fail(err)
-	}
-	out, _ := json.Marshal(map[string]any{"id": string(art.ID), "version": ver.Version, "entry": entry})
+	out, _ := json.Marshal(map[string]any{
+		"root":      args.Root,
+		"workspace": wsKey,
+		"id":        string(art.ID),
+		"version":   ver.Version,
+		"entry":     entry,
+	})
 	fmt.Println(string(out))
 }
 

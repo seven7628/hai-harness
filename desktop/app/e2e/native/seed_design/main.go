@@ -13,7 +13,10 @@
 //  3. PublishStamped 走版本库唯一的写序（stamp → 注册表 → blob → manifest → nidmap）；
 //  4. 输出 {id, version, entry, boards}，e2e 拿它当断言的期望值（而不是自己再猜一遍）。
 //
-// 用法：go run ./desktop/app/e2e/native/seed_design <workspace>
+// 落点（全局产物库，Phase 2 口径）：源码 `<root>/studio/...`、版本库同根；工作区只作为
+// **来源**（Artifact.WSKey），它自己不再有 `artifacts/` 或 `.artifacts/`。
+//
+// 用法：seed_design <workspace> [--root DIR]
 // 输出：一行 JSON 到 stdout（失败走 stderr + 非 0 退出码）。
 package main
 
@@ -21,14 +24,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/seven7628/hai-harness/artifacts"
+	"github.com/seven7628/hai-harness/desktop/app/e2e/native/internal/seedkit"
 )
 
-// 产物布局（工作区相对 posix，与 manifest 键同一坐标系）。
+// 产物布局（**全局根相对** posix，与 manifest 键同一坐标系：`<slug>/...`，无 artifacts/ 前缀）。
 const (
-	designEntry = "artifacts/studio/boards/home.html"
+	designEntry = "studio/boards/home.html"
 	designTitle = "Studio E2E"
 )
 
@@ -40,7 +43,7 @@ const (
 // body 上的 data-board 是给 e2e 的页面标记：切板后从**页面自己**读它，
 // 证明屏幕上真的是那块板，而不是只看 URL。
 var seedFiles = map[string]string{
-	"artifacts/studio/index.html": `<!doctype html>
+	"studio/index.html": `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -55,11 +58,11 @@ var seedFiles = map[string]string{
 </body>
 </html>
 `,
-	"artifacts/studio/design.json": `{"schema":1,"default_board":"home","boards":[{"id":"home","title":"Home"},{"id":"pricing","title":"Pricing"}]}
+	"studio/design.json": `{"schema":1,"default_board":"home","boards":[{"id":"home","title":"Home"},{"id":"pricing","title":"Pricing"}]}
 `,
-	"artifacts/studio/design-system.json": `{"schema":1,"tokens":{"color":{"bg":"#0d1117","fg":"#e6edf3","accent":"#7aa2f7","danger":"#f85149"},"spacing":{"sm":"8px","md":"16px"},"radius":{"md":"8px"},"font":{"body":"14px/1.6 -apple-system, sans-serif"}}}
+	"studio/design-system.json": `{"schema":1,"tokens":{"color":{"bg":"#0d1117","fg":"#e6edf3","accent":"#7aa2f7","danger":"#f85149"},"spacing":{"sm":"8px","md":"16px"},"radius":{"md":"8px"},"font":{"body":"14px/1.6 -apple-system, sans-serif"}}}
 `,
-	"artifacts/studio/boards/home.html": `<!doctype html>
+	"studio/boards/home.html": `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -75,7 +78,7 @@ var seedFiles = map[string]string{
 </body>
 </html>
 `,
-	"artifacts/studio/boards/pricing.html": `<!doctype html>
+	"studio/boards/pricing.html": `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -91,41 +94,35 @@ var seedFiles = map[string]string{
 </body>
 </html>
 `,
-	"artifacts/studio/boards/assets/app.css": `body { margin: 0; font-family: var(--font-body); background: var(--color-bg); color: var(--color-fg); }
+	"studio/boards/assets/app.css": `body { margin: 0; font-family: var(--font-body); background: var(--color-bg); color: var(--color-fg); }
 .board { padding: var(--spacing-md); }
 .hero { color: var(--color-accent); }
 `,
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: seed_design <workspace>")
-		os.Exit(2)
-	}
-	ws, err := filepath.Abs(os.Args[1])
+	args, err := seedkit.Parse(os.Args[1:])
 	if err != nil {
 		fail(err)
 	}
-	wsKey := ws
-	if real, err := filepath.EvalSymlinks(ws); err == nil {
-		wsKey = real
+	if err := args.Need(1, "seed_design <workspace> [--root DIR]"); err != nil {
+		fail(err)
 	}
+	wsKey, err := seedkit.Workspace(args.Positional[0])
+	if err != nil {
+		fail(err)
+	}
+	root := args.Root
 	// ① 源码落盘（顺序不重要：闭包收集读的是磁盘）。
-	for rel, body := range seedFiles {
-		abs := filepath.Join(ws, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			fail(err)
-		}
-		if err := os.WriteFile(abs, []byte(body), 0o644); err != nil {
-			fail(err)
-		}
+	if err := seedkit.WriteSourceTree(root, seedFiles); err != nil {
+		fail(err)
 	}
 	// ② 递归闭包（design = 产物根下递归；boards/assets/ 与两个 json 必须在同一版里）。
-	files, info, err := artifacts.CollectClosure(ws, designEntry, artifacts.TypeDesign)
+	files, info, err := artifacts.CollectClosure(root, designEntry, artifacts.TypeDesign)
 	if err != nil {
 		fail(err)
 	}
-	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	st, err := artifacts.Open(root)
 	if err != nil {
 		fail(err)
 	}
@@ -133,6 +130,7 @@ func main() {
 	// ③ 唯一写序：stamping 在版本号确定之后、任何 blob 之前（PublishStamped 内部）。
 	art, ver, err := st.PublishStamped(artifacts.PublishRequest{
 		WSKey:      wsKey,
+		Scope:      artifacts.ScopeGlobal,
 		Entry:      designEntry,
 		Type:       artifacts.TypeDesign,
 		Title:      designTitle,
@@ -149,16 +147,18 @@ func main() {
 		fileSet[p] = ""
 	}
 	boards := artifacts.BoardsFromFiles(fileSet)
-	if m, err := artifacts.ParseDesignManifest([]byte(seedFiles["artifacts/studio/design.json"])); err == nil {
+	if m, err := artifacts.ParseDesignManifest([]byte(seedFiles["studio/design.json"])); err == nil {
 		boards = artifacts.MergeDesignManifest(boards, m)
 	} else {
 		fail(err)
 	}
 	out, _ := json.Marshal(map[string]any{
-		"id":      string(art.ID),
-		"version": ver.Version,
-		"entry":   designEntry,
-		"boards":  boards,
+		"root":      root,
+		"workspace": wsKey,
+		"id":        string(art.ID),
+		"version":   ver.Version,
+		"entry":     designEntry,
+		"boards":    boards,
 	})
 	fmt.Println(string(out))
 }

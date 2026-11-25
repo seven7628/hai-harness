@@ -3,26 +3,29 @@
 //  1. 一个已发布的 HTML 产物（page），Board 的 ArtifactNode 引用它的 v1；
 //  2. 一个已发布的 Board（board.json），节点是 ArtifactNode + 一张普通卡片 + 一条连线。
 //
-// 为什么走真实发布链路而不是直接写 .artifacts 的 meta：Board 的 artifact 引用必须
+// 为什么走真实发布链路而不是直接写版本库 meta：Board 的 artifact 引用必须
 // 指向版本库里真实存在的 id/version/entry；手写 meta 很容易造出“画得出来但打不开”的
 // 假数据，e2e 会在 FocusView 那一步浪费大量时间。这里与 seed_whiteboard 同一套：
 // 源码落盘 → CollectClosure → PublishCollected。
 //
-// 输出一行 JSON：{board:{id,version,entry}, page:{id,version,entry}}。
+// 落点（全局产物库，Phase 2 口径）：源码 `<root>/<slug>/...`，版本库同根；工作区只作为
+// **来源**（Artifact.WSKey），它自己不再有 `artifacts/` 或 `.artifacts/`。
+//
+// 输出一行 JSON：{root, workspace, board:{id,version,entry}, page:{id,version,entry}}。
 package main
 
 import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/seven7628/hai-harness/artifacts"
+	"github.com/seven7628/hai-harness/desktop/app/e2e/native/internal/seedkit"
 )
 
 const (
-	pageEntry  = "artifacts/board-page/index.html"
-	boardEntry = "artifacts/board-demo/board.json"
+	pageEntry  = "board-page/index.html"
+	boardEntry = "board-demo/board.json"
 )
 
 type seeded struct {
@@ -32,24 +35,26 @@ type seeded struct {
 }
 
 type output struct {
-	Board seeded `json:"board"`
-	Page  seeded `json:"page"`
+	Root      string `json:"root"`
+	Workspace string `json:"workspace"`
+	Board     seeded `json:"board"`
+	Page      seeded `json:"page"`
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: seed_board <workspace>")
-		os.Exit(2)
-	}
-	ws, err := filepath.Abs(os.Args[1])
+	args, err := seedkit.Parse(os.Args[1:])
 	if err != nil {
 		fail(err)
 	}
-	wsKey := ws
-	if real, err := filepath.EvalSymlinks(ws); err == nil {
-		wsKey = real
+	if err := args.Need(1, "seed_board <workspace> [--root DIR]"); err != nil {
+		fail(err)
 	}
-	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	wsKey, err := seedkit.Workspace(args.Positional[0])
+	if err != nil {
+		fail(err)
+	}
+	root := args.Root
+	st, err := artifacts.Open(root)
 	if err != nil {
 		fail(err)
 	}
@@ -63,15 +68,15 @@ func main() {
 </head>
 <body><h1 id="hero">Board Page v1</h1><p>FocusView 从这里进入 Design Mode。</p></body></html>
 `)
-	if err := writeFile(ws, pageEntry, page); err != nil {
+	if err := seedkit.WriteSource(root, pageEntry, page); err != nil {
 		fail(err)
 	}
-	pageFiles, pageInfo, err := artifacts.CollectClosure(ws, pageEntry, artifacts.TypeHTML)
+	pageFiles, pageInfo, err := artifacts.CollectClosure(root, pageEntry, artifacts.TypeHTML)
 	if err != nil {
 		fail(err)
 	}
 	pageArt, pageVer, err := st.PublishCollected(artifacts.PublishRequest{
-		WSKey: wsKey, Entry: pageEntry, Type: artifacts.TypeHTML,
+		WSKey: wsKey, Scope: artifacts.ScopeGlobal, Entry: pageEntry, Type: artifacts.TypeHTML,
 		Title: "Board Page", Files: pageFiles, DeclaredBy: "e2e",
 	}, pageInfo.Root)
 	if err != nil {
@@ -118,15 +123,15 @@ func main() {
 	if err := artifacts.ValidateBoardDoc(raw); err != nil {
 		fail(fmt.Errorf("%s: %w", boardEntry, err))
 	}
-	if err := writeFile(ws, boardEntry, raw); err != nil {
+	if err := seedkit.WriteSource(root, boardEntry, raw); err != nil {
 		fail(err)
 	}
-	boardFiles, boardInfo, err := artifacts.CollectClosure(ws, boardEntry, artifacts.TypeBoard)
+	boardFiles, boardInfo, err := artifacts.CollectClosure(root, boardEntry, artifacts.TypeBoard)
 	if err != nil {
 		fail(err)
 	}
 	boardArt, boardVer, err := st.PublishCollected(artifacts.PublishRequest{
-		WSKey: wsKey, Entry: boardEntry, Type: artifacts.TypeBoard,
+		WSKey: wsKey, Scope: artifacts.ScopeGlobal, Entry: boardEntry, Type: artifacts.TypeBoard,
 		Title: "Board 演示", Files: boardFiles, DeclaredBy: "e2e",
 	}, boardInfo.Root)
 	if err != nil {
@@ -134,21 +139,15 @@ func main() {
 	}
 
 	line, err := json.Marshal(output{
-		Board: seeded{ID: string(boardArt.ID), Version: boardVer.Version, Entry: boardEntry},
-		Page:  seeded{ID: string(pageArt.ID), Version: pageVer.Version, Entry: pageEntry},
+		Root:      root,
+		Workspace: wsKey,
+		Board:     seeded{ID: string(boardArt.ID), Version: boardVer.Version, Entry: boardEntry},
+		Page:      seeded{ID: string(pageArt.ID), Version: pageVer.Version, Entry: pageEntry},
 	})
 	if err != nil {
 		fail(err)
 	}
 	fmt.Println(string(line))
-}
-
-func writeFile(ws, rel string, raw []byte) error {
-	abs := filepath.Join(ws, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(abs, raw, 0o644)
 }
 
 func fail(err error) {
