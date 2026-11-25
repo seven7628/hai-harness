@@ -37,6 +37,7 @@
     "e2e:canvas-device-ui:native": "electron e2e/native/canvas_device_e2e.cjs",
     "e2e:canvas-live-layer:native": "electron e2e/native/canvas_live_layer_e2e.cjs",
     "e2e:canvas-live-switch:native": "electron e2e/native/canvas_live_switch_e2e.cjs",
+    "e2e:canvas-generate:native": "electron e2e/native/canvas_generate_e2e.cjs",
     "e2e:canvas-design:native": "electron e2e/native/canvas_design_e2e.cjs",
     "e2e:canvas-p1:native": "node scripts/run-canvas-p1-e2e.mjs",
     "e2e:left-nav": "node e2e/verify_left_bottom_nav.mjs",
