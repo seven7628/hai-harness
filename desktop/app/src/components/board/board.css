@@ -2329,6 +2329,26 @@
   transition: opacity 120ms ease;
 }
 
+/* —— 进入对比的视口过渡（P2-5）——
+ *
+ * 起点 = 进入前的视口（compare.savedViewport，由 BoardCanvas 写成 --vp-f*），
+ * 终点 = 世界层自己的 inline transform。**只写 from 帧**：100% 由浏览器用隐式
+ * keyframe 补成"元素当前的计算值"，所以"动画结束"与"根本不做动画"是同一个几何 ——
+ * e2e 断言最终 k/x/y 与即时切换逐位相同，动画只是让人看清"画面被重新摆过了"。
+ *
+ * 口径：180ms、cubic-bezier(0.2,0.8,0.2,1)，只过渡 transform（不碰 --wb-k，
+ * 所以动画期间节点内部的反缩放尺寸不会再抖一层）。
+ * prefers-reduced-motion: reduce 下整条 animation 不存在 —— 直接落到终点。
+ */
+@media (prefers-reduced-motion: no-preference) {
+  .wb-world[data-board-vp-enter="1"] {
+    animation: bd-vp-settle 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+}
+@keyframes bd-vp-settle {
+  from { transform: translate(var(--vp-fx), var(--vp-fy)) scale(var(--vp-fk)); }
+}
+
 /* hover 到对比条上的 chip：对应节点亮一下（环而不是位移，避免和选中态抢）。 */
 .board-canvas[data-board-compare-active="1"] .board-node[data-board-compare-hover="1"] {
   box-shadow:

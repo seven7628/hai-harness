@@ -114,7 +114,9 @@ import {
   compareMembers,
   compareViewportFor,
   compareViewportRestore,
+  planComparePair,
   type CompareEnterResult,
+  type ComparePairError,
 } from '../lib/variantCompare'
 import {
   isLiveActive,
@@ -343,6 +345,16 @@ export interface BoardCompareState {
   savedViewport: BoardViewport
   hoverNodeId?: string
 }
+
+/**
+ * 一对节点进对比的结果（`compareWithSelection`）。
+ *
+ * `no-pair` 特意不算错误：⌥+点击落在一个非产物节点、或者选区里没有唯一对手时，
+ * 退回"普通点击选中"才是用户期待的（见 lib/variantCompare.planComparePair）。
+ */
+export type ComparePairResult =
+  | { ok: true; groupId: string; created: boolean }
+  | { ok: false; error: ComparePairError }
 
 export interface BoardState {
   open: boolean
@@ -762,6 +774,16 @@ export interface BoardState {
   exitCompare: (opts?: { restore?: boolean }) => void
   /** 只更新对比条的 hover 高亮；节点不在组内 → 忽略。 */
   setCompareHover: (nodeId: string | null) => void
+  /**
+   * ⌥+点击卡片 / 右键「与当前对比」的唯一入口（P2-5）：拿选中的那一个和 nodeId 进对比。
+   *
+   * 计划由 `planComparePair` 给出（纯函数）：
+   *   · 点到的节点已有组 → 进它的组（不重复保存视口）；
+   *   · 两个都没组 → 先建一个 style 组（**一次** commitBoard = 一条历史），再进对比；
+   *   · 凑不成一对（`no-pair`）→ 不改文档、不 toast，调用方按普通点击处理；
+   *   · 建组/进对比被拒 → 返回确切错误码，UI 翻成人话 toast。
+   */
+  compareWithSelection: (nodeId: string) => ComparePairResult
   /** 把组基准设为该成员（一次 commitBoard；已是同一 ref 则无变化）。 */
   setCompareBase: (nodeId: string) => boolean
   /** 淘汰成员：删节点（产物不动），走 removeNodes 的组 prune；组没了则退出对比。 */
@@ -3159,7 +3181,12 @@ export const useBoardStore = create<BoardState>((set, get) => {
       const live = get().canvasLive
       if (live.nodeId || live.sessionId) get().exitCanvasLive('compare')
       if (useAppStore.getState().canvasDesign.nodeId) useAppStore.getState().exitCanvasDesign('compare')
-      const saved = compareViewportRestore(s.viewport) ?? { ...DEFAULT_VIEWPORT }
+      // 已经在对比中（换组 / 重复进）时**沿用**那份视口快照：把对比墙自己的视口存成
+      // "进入前的视口"，退出对比就会跳到 k=1 而不是用户原来的位置。
+      const kept = s.compare ? compareViewportRestore(s.compare.savedViewport) : null
+      const saved = s.compare
+        ? { ...(kept ?? s.compare.savedViewport) }
+        : (compareViewportRestore(s.viewport) ?? { ...DEFAULT_VIEWPORT })
       set({
         compare: { groupId, savedViewport: { ...saved } },
         viewport: vp,
@@ -3190,6 +3217,35 @@ export const useBoardStore = create<BoardState>((set, get) => {
       const id = nodeId && compareMembers(s.board, s.compare.groupId).some((n) => n.id === nodeId) ? nodeId : undefined
       if (s.compare.hoverNodeId === id) return
       set({ compare: { ...s.compare, hoverNodeId: id } })
+    },
+
+    compareWithSelection: (nodeId) => {
+      const s = get()
+      if (!s.ready) return { ok: false, error: 'not-ready' }
+      const plan = planComparePair(s.board, s.selection, nodeId)
+      // 凑不成一对：不写文档、不 toast —— 调用方把这次点击当成普通点击。
+      if (plan.kind === 'select') return { ok: false, error: 'no-pair' }
+      if (plan.kind === 'blocked') return { ok: false, error: plan.reason }
+      let groupId = plan.kind === 'enter' ? plan.groupId : ''
+      let created = false
+      if (plan.kind === 'group') {
+        // 建组 = **一次** commitBoard（一条历史 + 一次保存）。先建组再进对比：
+        // 进对比不写文档，所以建组失败时用户看到的就是"什么都没发生 + 一句原因"。
+        const r = createVariantGroup(s.board, plan.ids, { axis: 'style' })
+        if (!r.ok) return { ok: false, error: r.error }
+        if (!r.groupId || variantGroupIssues(r.board, { groupIds: [r.groupId] }).length) {
+          return { ok: false, error: 'inconsistent' }
+        }
+        commitBoard(r.board)
+        groupId = r.groupId
+        created = true
+      }
+      // 已经在同一个组里：不重进。enterCompare 会再存一次视口，那会把"对比前的视口"
+      // 覆盖成对比墙自己的视口 —— 退出时就跳不回用户原来的位置了。
+      if (get().compare?.groupId === groupId) return { ok: true, groupId, created }
+      const res = get().enterCompare(groupId)
+      if (!res.ok) return { ok: false, error: res.error }
+      return { ok: true, groupId, created }
     },
 
     setCompareBase: (nodeId) => {

@@ -55,7 +55,8 @@ import {
 } from '../../lib/whiteboard'
 import WhiteboardElementView, { type EditField } from '../whiteboard/WhiteboardElementView'
 import ArtifactNodeView from './ArtifactNodeView'
-import { groupBounds } from '../../lib/variantGroup'
+import { findGroup, groupBounds } from '../../lib/variantGroup'
+import { compareBaseMember, compareFailKey, planComparePair, type ComparePairPlan } from '../../lib/variantCompare'
 import { pendingSlots } from '../../lib/boardGenerate'
 import { matrixGrid } from '../../lib/variantMatrix'
 import GroupHead from './GroupHead'
@@ -225,8 +226,22 @@ const EDGE_COPY = {
   dup: { zh: '这两个节点之间已有连线', en: 'These nodes are already connected' },
 }
 
-/** 上下文菜单的条目顺序（与 `bd.ctx.*` 一一对应）。 */
+/** 上下文菜单的固定条目顺序（与 `bd.ctx.*` 一一对应）。 */
 const CTX_ACTIONS = ['open', 'select', 'delete', 'copy'] as const
+
+/**
+ * 菜单项（P2-5 起不再是"一个常量数组"）：产物节点在「打开」之后多两项对比动作，
+ * 禁用时**文案或 title 说清为什么**，而不是灰一个没解释的按钮。
+ */
+type CtxAction = (typeof CTX_ACTIONS)[number] | 'setBase' | 'compare'
+
+interface CtxItem {
+  action: CtxAction
+  label: string
+  hint: string
+  disabled: boolean
+  danger?: boolean
+}
 
 /** 节点在世界层的矩形：ArtifactNode 用 frame，普通元素是平铺的 x/y/w/h。 */
 function nodeRect(n: BoardNode): Rect {
@@ -405,6 +420,30 @@ export default function BoardCanvas() {
   const ready = useBoardStore((s) => s.ready)
   // P2-A 对比模式：只订阅切片引用（hover 变化会换对象 → 只有成员的 data-* 会变）。
   const compare = useBoardStore((s) => s.compare)
+  /**
+   * P2-5：进对比的那一次视口过渡（180ms，CSS 动画，见 board.css 的 bd-vp-settle）。
+   *
+   * 只在 `compare.groupId` **变化**时换一份起点：进入 → 记下"进入前的视口"；
+   * 退出 → 清空（下一次进入会重新记）。用 render 期的条件 setState（React 的
+   * "props 变了就调整 state"）而不是 useEffect：世界层必须与新的 transform 在
+   * **同一帧**拿到起点变量，否则会先闪一帧终点再跳回起点。
+   */
+  const [vpEnter, setVpEnter] = useState<{ groupId: string | null; from: BoardViewport | null }>({
+    groupId: null,
+    from: null,
+  })
+  const compareGroupId = compare?.groupId ?? null
+  if (vpEnter.groupId !== compareGroupId) {
+    setVpEnter({ groupId: compareGroupId, from: compareGroupId && compare ? compare.savedViewport : null })
+  }
+  const vpFrom = vpEnter.from
+  const vpEnterVars = vpFrom
+    ? ({
+        '--vp-fx': `${vpFrom.x}px`,
+        '--vp-fy': `${vpFrom.y}px`,
+        '--vp-fk': vpFrom.k,
+      } as React.CSSProperties)
+    : null
   // P2-C 生成意图：**临时态**，只用来画一层占位覆盖（不是 BoardNode）。
   const generation = useBoardStore((s) => s.generation)
 
@@ -460,7 +499,9 @@ export default function BoardCanvas() {
   /** 正在把产物拖到画布上（P1-5）：只做视觉提示，不写文档。 */
   const [dropActive, setDropActive] = useState(false)
   /** 上下文菜单（T3）：右键与触屏长按共用；坐标是画布相对屏幕 px。 */
-  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; id: string } | null>(null)
+  // `pair` 在**右键那一刻**算好（见 openCtxMenuAt）：右键会先把选区换成被点的节点，
+  // 换完再算 "与当前对比" 就永远只有一个节点了（P2-5）。
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; id: string; pair: ComparePairPlan } | null>(null)
   // 菜单打开时画布不接管键盘（K4）：否则 Esc 先清选区、↑↓ 会微移节点。
   useOverlayOpen(!!ctxMenu)
 
@@ -840,18 +881,27 @@ export default function BoardCanvas() {
       setCtxMenu(null)
       return
     }
-    // 右键也先选中：菜单里的删除/复制作用于"当前对象"，不该悄悄作用在别的节点上。
-    useBoardStore.getState().select(id)
     openCtxMenuAt(e.clientX, e.clientY, id)
   }
 
-  const ctxAction = (action: 'open' | 'select' | 'delete' | 'copy'): void => {
+  const ctxAction = (action: CtxAction): void => {
     const menu = ctxMenu
     if (!menu) return
     setCtxMenu(null)
     const st = useBoardStore.getState()
     const node = st.board.nodes.find((n) => n.id === menu.id)
     if (!node) return
+    // P2-5：两个对比项。设基准 = 一次 commitBoard（一条历史，⌘Z 可撤销）；
+    // 与当前对比 = 走和 ⌥+点击同一条链路（可能顺带建一个 style 组）。
+    if (action === 'setBase') {
+      if (!st.setCompareBase(node.id)) useAppStore.getState().showToast(t('cv.compare.err.unknown'), 'error')
+      return
+    }
+    if (action === 'compare') {
+      const r = st.compareWithSelection(node.id)
+      if (!r.ok && r.error !== 'no-pair') useAppStore.getState().showToast(t(compareFailKey(r.error)), 'error')
+      return
+    }
     if (action === 'open') {
       if (isArtifactNode(node)) st.focusNode(node.id)
       else setEditing({ id: node.id, field: node.type === 'card' ? 'title' : node.type === 'shape' ? 'label' : 'text' })
@@ -911,6 +961,60 @@ export default function BoardCanvas() {
     window.addEventListener('pointerdown', onDown, true)
     return () => window.removeEventListener('pointerdown', onDown, true)
   }, [ctxMenu])
+
+  /**
+   * 菜单项（P2-5）：固定四项，产物节点在「打开」之后多两项对比动作。
+   *
+   * 纪律：**禁用必须说明理由** —— 每一项的 title 都写清"为什么现在点不了"
+   *（没进对比 / 不在这个组里 / 已经是基准 / 缺对手 / 对手在别的组），
+   * 只灰一个不解释的按钮等于把问题丢回给用户。
+   */
+  const buildCtxItems = (menu: NonNullable<typeof ctxMenu>): CtxItem[] => {
+    const node = board.nodes.find((n) => n.id === menu.id)
+    const group = compare ? findGroup(board, compare.groupId) : undefined
+    const member = !!node && !!group && group.members.includes(node.id)
+    const isBase = compareBaseMember(board, group)?.id === menu.id
+    const pair = menu.pair
+    const sameGroup = pair.kind === 'enter' && pair.groupId === compare?.groupId
+    let pairLabel = t('cv.compare.menu.compare')
+    let pairHint = t('cv.compare.menu.compareHint')
+    let pairOff = false
+    if (sameGroup) {
+      pairLabel = t('cv.compare.menu.inCompare')
+      pairHint = t('cv.compare.menu.inCompare')
+      pairOff = true
+    } else if (pair.kind === 'enter') {
+      pairHint = t('cv.compare.menu.enterGroup')
+    } else if (pair.kind === 'select') {
+      pairHint = t('cv.compare.menu.needPartner')
+      pairOff = true
+    } else if (pair.kind === 'blocked') {
+      pairHint = t(compareFailKey(pair.reason))
+      pairOff = true
+    }
+    const baseOffHint = !compare
+      ? t('cv.compare.menu.baseOff')
+      : !member
+        ? t('cv.compare.menu.baseNotMember')
+        : t('cv.compare.menu.baseIsBase')
+
+    const items: CtxItem[] = []
+    for (const action of CTX_ACTIONS) {
+      items.push({ action, label: t(`bd.ctx.${action}`), hint: '', disabled: false, danger: action === 'delete' })
+      if (action !== 'open' || !node || !isArtifactNode(node)) continue
+      // 禁用的那一项用**原因**当 title（"先进入对比"/"不在这个组里"/"已经是基准"），
+      // 能点的才用操作说明 —— 灰按钮配一句"这是什么"等于没解释。
+      const baseOff = !compare || !member || isBase
+      items.push({
+        action: 'setBase',
+        label: t('cv.compare.menu.setBase'),
+        hint: baseOff ? baseOffHint : t('cv.compare.menu.setBaseHint'),
+        disabled: baseOff,
+      })
+      items.push({ action: 'compare', label: pairLabel, hint: pairHint, disabled: pairOff })
+    }
+    return items
+  }
 
   /**
    * 一帧一次的世界层写入：拖动与缩放共用（谁在手势里就写谁）。
@@ -1081,7 +1185,12 @@ export default function BoardCanvas() {
     // P2-4：画布 overflow:hidden，菜单贴着右/下边缘会有一半被裁掉、点不中「删除」。
     // 夹取规则在 lib/boardMenu.ts（纯函数，Node 里钉住边界）。
     const at = ctxMenuPoint(rootRef.current?.getBoundingClientRect(), { x: clientX, y: clientY })
-    setCtxMenu({ x: at.x, y: at.y, id })
+    const st = useBoardStore.getState()
+    // P2-5：先算「与当前对比」的计划，再改选区 —— 反过来的话计划里的对手已经没了。
+    const pair = planComparePair(st.board, st.selection, id)
+    // 右键也先选中：菜单里的删除/复制作用于"当前对象"，不该悄悄作用在别的节点上。
+    st.select(id)
+    setCtxMenu({ x: at.x, y: at.y, id, pair })
   }
 
   /**
@@ -1103,7 +1212,6 @@ export default function BoardCanvas() {
         longPressRef.current = null
         // 长按这 500ms 里可能已经起了拖动：先收干净再弹菜单，否则菜单一关节点还在跟着手指跑。
         cancelGestures()
-        useBoardStore.getState().select(id)
         openCtxMenuAt(e.clientX, e.clientY, id)
       }, LONG_PRESS_MS),
     }
@@ -1196,6 +1304,18 @@ export default function BoardCanvas() {
       return
     }
     if (e.button !== 0) return
+    // P2-5：⌥+点击产物节点 = 「和当前选中的那一个进对比」，**不是**多选。
+    // 放在选中/拖动之前：进了对比就没有"这次按下要拖谁"可言（对比墙是快照模式）。
+    if (e.altKey) {
+      const r = useBoardStore.getState().compareWithSelection(id)
+      // 进了对比：这次按下到此为止（不拖、不改选区 —— 对比条负责选成员）。
+      if (r.ok) return
+      // 凑不成一对（只选了一个 / 点的不是产物…）：静默退回下面的普通点击（选中 + 可拖）。
+      if (r.error !== 'no-pair') {
+        useAppStore.getState().showToast(t(compareFailKey(r.error)), 'error')
+        return
+      }
+    }
     // 选中节点 = 放弃边选中（两者互斥，永远只有一个「当前对象」）。
     if (edgeSelRef.current) selectEdge(null)
     const st = useBoardStore.getState()
@@ -1646,6 +1766,8 @@ export default function BoardCanvas() {
   const worldStyle = {
     transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.k})`,
     ['--wb-k' as string]: viewport.k,
+    // 进对比的那个 180ms：起点变量（终点就是上面这行 transform，见 board.css 的 keyframes）。
+    ...vpEnterVars,
   } as React.CSSProperties
 
   const addCardAtCenter = (): void => {
@@ -1725,7 +1847,7 @@ export default function BoardCanvas() {
       {/* 对比条（P2-A）：屏幕坐标、绝对定位顶部居中；不登记 overlay（Esc 由画布按
           §3.6.3 的层级处理），只声明 data-board-occluder 让原生视图让位。 */}
       <BoardCompareBar />
-      <div className="wb-world board-world" style={worldStyle}>
+      <div className="wb-world board-world" style={worldStyle} data-board-vp-enter={vpFrom ? '1' : undefined}>
         <div className="wb-head" style={{ width: headW }}>
           <h1 className="wb-head-title">{board.title}</h1>
           {board.subtitle ? <div className="wb-head-sub">{board.subtitle}</div> : null}
@@ -1959,16 +2081,19 @@ export default function BoardCanvas() {
           onContextMenu={(e) => e.preventDefault()}
           onKeyDown={onCtxKeyDown}
         >
-          {CTX_ACTIONS.map((action) => (
+          {buildCtxItems(ctxMenu).map((item) => (
             <button
-              key={action}
+              key={item.action}
               type="button"
               role="menuitem"
-              className={`board-ctx-item${action === 'delete' ? ' is-danger' : ''}`}
-              data-board-ctx={action}
-              onClick={() => ctxAction(action)}
+              className={`board-ctx-item${item.danger ? ' is-danger' : ''}`}
+              data-board-ctx={item.action}
+              disabled={item.disabled}
+              aria-disabled={item.disabled || undefined}
+              title={item.hint || undefined}
+              onClick={() => ctxAction(item.action)}
             >
-              {t(`bd.ctx.${action}`)}
+              {item.label}
             </button>
           ))}
         </div>
