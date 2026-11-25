@@ -26,6 +26,9 @@
 //   HAI_E2E_SHOTS=/tmp/hai-canvas-generate npm run e2e:canvas-generate:native
 // 退出码：0 通过 / 1 断言失败 / 2 前置不满足（缺 dist / 缺桥 / 种子失败 / 模型没命中）。
 const path = require('node:path')
+
+const art = require('./_artifacts_root.cjs')
+const seed = require('./_seed.cjs')
 const { spawnSync } = require('node:child_process')
 
 // `node e2e/native/…cjs` 与 `electron e2e/native/…cjs` 两种跑法都支持。
@@ -47,16 +50,18 @@ const os = require('node:os')
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
 const BRIDGE = process.env.GO_CODE_DESKTOP_BIN || path.join(APP, 'dist', 'hai-bridge')
-const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-// 应用自己要把 HOME 指到临时数据根；`go` 不该跟着丢模块缓存。
-const goEnv = { ...process.env, HOME: ORIG_HOME }
+// `go run`/`go build` 只出现在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用
+// 临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。e2e 自己不再拼 goEnv。
 
 const MODEL = 'fake-canvas-generate'
 const CHAT_PATH = '/v1/chat/completions'
 /** seed_board 的固定身份（见 desktop/app/e2e/native/seed_board/main.go）。 */
 const NODE_ID = 'n-page'
-const PAGE_ENTRY = 'artifacts/board-page/index.html'
+// entry 是**全局根相对**的（没有 artifacts/ 前缀）；write_file 写的是绝对源码路径，
+// 两者由 art.sourcePath 换算 —— Phase 2 之后源码在 `<root>/<slug>/`，不在工作区里。
+const PAGE_ENTRY = 'board-page/index.html'
+const pagePath = () => art.sourcePath(art.root(), PAGE_ENTRY)
 const SRC = { x: 120, y: 140, w: 480, h: 320 }
 const SLOT_GAP = 24
 /** 取消用例里发起几条：2 条就够证明"N 由控件决定"，且跑得快。 */
@@ -405,7 +410,7 @@ function startFakeProvider() {
           if (!last) {
             rec.reply = `write_file#1`
             provider.replyLog.push('gen#1: write_file 1')
-            callTool('write_file', { path: PAGE_ENTRY, content: pageHTML(STYLES[0]) })
+            callTool('write_file', { path: pagePath(), content: pageHTML(STYLES[0]) })
             return
           }
           if (last.name === 'write_file') {
@@ -419,7 +424,7 @@ function startFakeProvider() {
             if (publishes < STYLES.length) {
               rec.reply = `write_file#${publishes + 1}`
               provider.replyLog.push(`gen#1: write_file ${publishes + 1}`)
-              callTool('write_file', { path: PAGE_ENTRY, content: pageHTML(STYLES[publishes]) })
+              callTool('write_file', { path: pagePath(), content: pageHTML(STYLES[publishes]) })
               return
             }
             rec.reply = 'text(done)'
@@ -437,7 +442,7 @@ function startFakeProvider() {
           if (!last) {
             rec.reply = 'late:write_file'
             provider.replyLog.push('late: write_file')
-            callTool('write_file', { path: PAGE_ENTRY, content: pageHTML(STYLES[0]).replace('#fff7ed', '#fef3c7') })
+            callTool('write_file', { path: pagePath(), content: pageHTML(STYLES[0]).replace('#fff7ed', '#fef3c7') })
             return
           }
           if (last.name === 'write_file') {
@@ -478,37 +483,27 @@ function startFakeProvider() {
 
 function seedBoard(ws) {
   try {
-    const out = execFileSync('go', ['run', './desktop/app/e2e/native/seed_board', ws], {
-      cwd: REPO,
-      encoding: 'utf8',
-      env: goEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    const parsed = JSON.parse(line)
-    if (!parsed.board?.id || !parsed.page?.id) throw new Error(`种子没有回 board/page：${line}`)
+    const parsed = seed.run('seed_board', [ws])
+    if (!parsed.board?.id || !parsed.page?.id) throw new Error(`种子没有回 board/page：${JSON.stringify(parsed)}`)
     return parsed
   } catch (e) {
     throw new Precondition(`种 Board 产物失败：${e.message}`)
   }
 }
 
-function readDiskBoard(ws, entry) {
+function readDiskBoard(root, entry) {
   try {
-    const raw = fs.readFileSync(path.join(ws, entry), 'utf8')
+    const raw = fs.readFileSync(art.sourcePath(root, entry), 'utf8')
     return { raw, doc: JSON.parse(raw) }
   } catch {
     return null
   }
 }
 
-function readDiskVersion(ws, artifactId) {
-  const dir = path.join(ws, '.artifacts', artifactId)
-  let meta = null
-  try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')) } catch { /* 还没写 */ }
+function readDiskVersion(root, artifactId) {
+  const meta = art.readMeta(root, artifactId)
   const latest = Number(meta?.latest) || 0
-  const manifestAt = latest > 0 ? path.join(dir, `v${latest}`, 'manifest.json') : ''
-  return { latest, manifestExists: !!manifestAt && fs.existsSync(manifestAt) }
+  return { latest, manifestExists: latest > 0 && !!art.readManifest(root, artifactId, latest) }
 }
 
 // ———————————————————————————— 页面探针 ————————————————————————————
@@ -713,12 +708,12 @@ async function dump(win) {
     try { out.push('--- 生成控件 ---\n' + JSON.stringify(await genUi(win), null, 2)) } catch (e) { out.push(`控件读不到：${e.message}`) }
   }
   out.push('--- 磁盘 board.json ---')
-  out.push(seeded ? (readDiskBoard(ws, seeded.board.entry)?.raw ?? '(读不到)') : '(没种)')
+  out.push(seeded ? (readDiskBoard(art.root(), seeded.board.entry)?.raw ?? '(读不到)') : '(没种)')
   if (seeded) {
     out.push('--- 磁盘版本 ---')
     out.push(JSON.stringify({
-      board: readDiskVersion(ws, seeded.board.id),
-      page: readDiskVersion(ws, seeded.page.id),
+      board: readDiskVersion(art.root(), seeded.board.id),
+      page: readDiskVersion(art.root(), seeded.page.id),
     }, null, 2))
   }
   console.log(out.join('\n'))
@@ -871,7 +866,7 @@ async function main(win) {
   await shot(win, 'canvas-generate-landed')
 
   const disk = await waitFor(() => {
-    const d = readDiskBoard(ws, seeded.board.entry)
+    const d = readDiskBoard(art.root(), seeded.board.entry)
     if (!d) return null
     const gen = (d.doc.nodes || []).filter((n) => String(n.id).startsWith('gen_'))
     return gen.length === 3 && Array.isArray(d.doc.groups) && d.doc.groups.length ? { ...d, gen } : null
@@ -897,7 +892,7 @@ async function main(win) {
       && (disk.doc.nodes || []).some((n) => n.id === NODE_ID)
       && (disk.doc.nodes || []).some((n) => n.id === 'c1'),
     String(disk.doc.schema))
-  const pageVer = readDiskVersion(ws, seeded.page.id)
+  const pageVer = readDiskVersion(art.root(), seeded.page.id)
   check('版本库真的前进了 3 版（page latest = v4）', pageVer.latest === seeded.page.version + 3,
     String(pageVer.latest))
   await shot(win, 'canvas-generate-disk')
@@ -917,7 +912,7 @@ async function main(win) {
   check('撤销后原卡片 c1 还在', (undone.elements || []).includes('c1'), (undone.elements || []).join(','))
   check('一次 Cmd+Z 把 style 组框也撤掉（没有空组）', undone.groups.length === 0, JSON.stringify(undone.groups))
   const diskUndo = await waitFor(() => {
-    const d = readDiskBoard(ws, seeded.board.entry)
+    const d = readDiskBoard(art.root(), seeded.board.entry)
     if (!d) return null
     const gen = (d.doc.nodes || []).filter((n) => String(n.id).startsWith('gen_'))
     return gen.length === 0 && (d.doc.groups ?? []).length === 0 ? d : null
@@ -928,8 +923,8 @@ async function main(win) {
   await shot(win, 'canvas-generate-undone')
 
   console.log('\n[6/8] 再发起一次（2 个）→ 点「取消生成」：占位清空、不产生版本')
-  const beforeCancelBoard = readDiskVersion(ws, seeded.board.id).latest
-  const beforeCancelPage = readDiskVersion(ws, seeded.page.id).latest
+  const beforeCancelBoard = readDiskVersion(art.root(), seeded.board.id).latest
+  const beforeCancelPage = readDiskVersion(art.root(), seeded.page.id).latest
   await clickEl(win, '[data-board-gen-count="2"]', '数量 2')
   const ui3 = await genUi(win)
   check('数量选择生效（文案 = 生成 2 个风格）', ui3.runLabel.includes('生成 2 个风格'), ui3.runLabel)
@@ -951,10 +946,10 @@ async function main(win) {
   check('取消后进度态消失', ui4.pending === null, JSON.stringify(ui4.pending))
   check('取消后「生成」按钮恢复可用', ui4.runDisabled === false, String(ui4.runDisabled))
   check('取消不弹 error toast', ui4.errToasts.length === 0, ui4.errToasts.join(' | '))
-  check('取消不产生 Board 版本', readDiskVersion(ws, seeded.board.id).latest === beforeCancelBoard,
-    `${readDiskVersion(ws, seeded.board.id).latest} vs ${beforeCancelBoard}`)
-  check('取消不产生 Page 版本', readDiskVersion(ws, seeded.page.id).latest === beforeCancelPage,
-    `${readDiskVersion(ws, seeded.page.id).latest} vs ${beforeCancelPage}`)
+  check('取消不产生 Board 版本', readDiskVersion(art.root(), seeded.board.id).latest === beforeCancelBoard,
+    `${readDiskVersion(art.root(), seeded.board.id).latest} vs ${beforeCancelBoard}`)
+  check('取消不产生 Page 版本', readDiskVersion(art.root(), seeded.page.id).latest === beforeCancelPage,
+    `${readDiskVersion(art.root(), seeded.page.id).latest} vs ${beforeCancelPage}`)
   await shot(win, 'canvas-generate-canceled')
 
   console.log('\n[7/8] 迟到的发布不再落位（意图已经取消）')
@@ -968,7 +963,7 @@ async function main(win) {
   await clickEl(win, '[data-board-ask-send]', '发送（迟到发布）')
   await waitFor(() => provider.lateAsks >= 1, { label: '暗号触发假发布', timeout: 40000 })
   const lateVer = await waitFor(() => {
-    const v = readDiskVersion(ws, seeded.page.id)
+    const v = readDiskVersion(art.root(), seeded.page.id)
     return v.latest > beforeCancelPage ? v : null
   }, { label: '迟到的那一版真的发布了', timeout: 40000 })
   check('迟到的发布真的产生了新版本', lateVer.latest === beforeCancelPage + 1, String(lateVer.latest))

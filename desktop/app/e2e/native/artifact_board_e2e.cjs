@@ -24,11 +24,14 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const art = require('./_artifacts_root.cjs')
+const seed = require('./_seed.cjs')
+
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
-const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const goEnv = { ...process.env, HOME: ORIG_HOME }
+// `go run`/`go build` 只出现在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用
+// 临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。e2e 自己不再拼 goEnv。
 
 class Precondition extends Error {}
 const fails = []
@@ -271,15 +274,8 @@ async function clickMatch(win, selector, re, label) {
 
 function seedBoard(ws) {
   try {
-    const out = execFileSync('go', ['run', './desktop/app/e2e/native/seed_board', ws], {
-      cwd: REPO,
-      encoding: 'utf8',
-      env: goEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    const parsed = JSON.parse(line)
-    if (!parsed.board?.id || !parsed.page?.id) throw new Error(`种子没有回 board/page：${line}`)
+    const parsed = seed.run('seed_board', [ws])
+    if (!parsed.board?.id || !parsed.page?.id) throw new Error(`种子没有回 board/page：${JSON.stringify(parsed)}`)
     return parsed
   } catch (e) {
     throw new Precondition(`种 Board 产物失败：${e.message}`)
@@ -900,11 +896,11 @@ async function main(win) {
   const v2 = await waitFor(async () => {
     const ver = await hostDom(win)(`return document.querySelector('.rtab.on .rtab-t')?.textContent?.trim() || ''`)
     if (!/v2/.test(ver)) return null
-    const disk = fs.readFileSync(path.join(ws, seeded.page.entry), 'utf8')
+    const disk = fs.readFileSync(art.sourcePath(art.root(), seeded.page.entry), 'utf8')
     return disk.includes('Board Page v2') ? ver : null
   }, { label: '设计修改发布 v2 并落盘', timeout: 30000 })
   check('Design Mode 修改产生 v2', /v2/.test(v2), v2)
-  check('页面源码真的写入新文案', fs.readFileSync(path.join(ws, seeded.page.entry), 'utf8').includes('Board Page v2'))
+  check('页面源码真的写入新文案（全局根下）', fs.readFileSync(art.sourcePath(art.root(), seeded.page.entry), 'utf8').includes('Board Page v2'))
   await shot(win, 'board-focus-design')
 
   console.log('\n[4.5/6] 标签右键菜单：Design / 三种导出格式')
@@ -979,7 +975,7 @@ async function main(win) {
     check('普通卡片有可拖动 box', false)
   }
   const boardDisk = await waitFor(() => {
-    const raw = fs.readFileSync(path.join(ws, seeded.board.entry), 'utf8')
+    const raw = fs.readFileSync(art.sourcePath(art.root(), seeded.board.entry), 'utf8')
     return /"version":\s*2/.test(raw) ? raw : null
   }, { label: 'board.json 保存节点 version=2', timeout: 20000 })
   check('board.json 落盘后引用 version=2', true, boardDisk.slice(0, 500))

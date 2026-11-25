@@ -35,14 +35,17 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const art = require('./_artifacts_root.cjs')
+const seed = require('./_seed.cjs')
+
 const APP = path.resolve(__dirname, '..', '..')
 // 仓库根：seed 是 `go run ./desktop/app/e2e/native/seed`。
 const REPO = path.resolve(APP, '..', '..')
-const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // 应用自己把 HOME 指到临时数据根（bridge 读写 <HOME>/.go-code）；但 `go` 不该跟着丢
 // 模块缓存 —— 否则离线机器上 `go run` 会卡在 downloading。
-const goEnv = { ...process.env, HOME: ORIG_HOME }
+// `go run`/`go build` 只出现在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用
+// 临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。e2e 自己不再拼 goEnv。
 
 class Precondition extends Error {}
 const fails = []
@@ -98,17 +101,10 @@ async function waitForWindow() {
 
 // seed 直接往版本库 Publish 一条 html 产物（与工具发布出来的磁盘数据同形），
 // id/version 从回执回读 —— 断言的期望值来自"版本库里真的有什么"。
-function seedArtifact(ws) {
+function seedArtifact(ws, slug) {
   try {
-    const out = execFileSync('go', ['run', './desktop/app/e2e/native/seed', ws], {
-      cwd: REPO,
-      encoding: 'utf8',
-      env: goEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    const parsed = JSON.parse(line)
-    if (!parsed.id || !parsed.version) throw new Error(`种子没有回 id/version：${line}`)
+    const parsed = seed.run('seed', [ws, '--slug', slug])
+    if (!parsed.id || !parsed.version) throw new Error(`种子没有回 id/version：${JSON.stringify(parsed)}`)
     return parsed
   } catch (e) {
     throw new Precondition(`种产物失败：${e.message}`)
@@ -194,7 +190,17 @@ async function callIpc(win, channel, req) {
 }
 
 async function run(win) {
+  const ROOT = art.root()
+  const SRC_E2E = art.sourcePath(ROOT, 'e2e/index.html')
+  const SRC_OTHER = path.join(ROOT, 'e2e-other')
   console.log('\n[1/6] 种产物 + 启动真应用')
+  console.log(`  · 全局库根 ${art.describe(ROOT)}`)
+  check('全局库根在临时 HOME 下', ROOT === path.join(dataDir, '.go-code', 'artifacts'), ROOT)
+  check('源码在全局根里（<root>/<slug>/index.html）', fs.existsSync(SRC_E2E), SRC_E2E)
+  check('两个工作区都没有旧产物库（artifacts/ 与 .artifacts/ 都不许出现）',
+    !fs.existsSync(path.join(ws, 'artifacts')) && !fs.existsSync(path.join(ws, '.artifacts'))
+    && !fs.existsSync(path.join(otherWs, 'artifacts')) && !fs.existsSync(path.join(otherWs, '.artifacts')),
+    `${ws} / ${otherWs}`)
   console.log(`  · 工作区 ${ws}`)
   console.log(`  · 产物 ${seeded.id} v${seeded.version}`)
   console.log(`  · 第二个工作区 ${otherWs}（产物 ${otherSeeded.id} v${otherSeeded.version}，只给 deleteFiles 段用）`)
@@ -230,14 +236,16 @@ async function run(win) {
     const relDel = await callIpc(win, 'artifact:delete', { workspace: 'relative/ws', id: seeded.id })
     console.log(`  · 相对路径 ${JSON.stringify(relDel)}`)
     check('相对路径 workspace 被拒（必须是绝对路径）', relDel.ok === false && /绝对路径/.test(String(relDel.error || '')), JSON.stringify(relDel))
-    check('缺 workspace 的请求不会在 HOME 下建出版本库',
-      fs.existsSync(path.join(dataDir, '.artifacts')) === false, path.join(dataDir, '.artifacts'))
-    check('真正的工作区版本库还在（上面几条一条都没删成）',
-      fs.existsSync(path.join(ws, '.artifacts')) === true && fs.existsSync(path.join(ws, 'artifacts', 'e2e', 'index.html')) === true)
+    check('缺 workspace 的请求没有删掉任何产物（两条 meta 都还在）',
+      fs.existsSync(art.metaPath(ROOT, seeded.id)) && fs.existsSync(art.metaPath(ROOT, otherSeeded.id)),
+      `${art.metaPath(ROOT, seeded.id)}`)
+    check('真正的工作区源码还在（上面几条一条都没删成）', fs.existsSync(SRC_E2E), SRC_E2E)
   }
 
   console.log('\n[3/6] 用户面·改名：回车后卡片标题更新，且没有「workspace 为空」')
-  await gotoArtifacts(win, { expectCards: 1 })
+  // 全局产物库里现在有两条（e2e 与 e2e-other 是两个 slug）：产物页看到的是**整库**，
+  // 不再是"当前工作区那一条"。
+  await gotoArtifacts(win, { expectCards: 2 })
   await waitToastGone(win) // 封面懒生成之类的 toast 别混进下面的断言
   await shot(win, 'delete-01-page')
   await clickCardMenu(win, seeded.id, '重命名')
@@ -288,10 +296,15 @@ async function run(win) {
     const b = m && m.querySelector('.btn.primary')
     if (b) b.click(); return !!b
   `)
-  await waitFor(() => hostDom(win)(`return document.querySelectorAll('.art-card[data-artifact-id]').length === 0`), {
-    label: '删除后卡片消失', timeout: 30000,
-  })
+  await waitFor(() => hostDom(win)(`
+    return !document.querySelector(${JSON.stringify(`.art-card[data-artifact-id="${seeded.id}"]`)})
+  `), { label: '删除后卡片消失', timeout: 30000 })
   check('确认后卡片真的消失（不是"点了没反应"）', true)
+  const cardsLeft = await hostDom(win)(`
+    return [...document.querySelectorAll('.art-card[data-artifact-id]')].map((x) => x.getAttribute('data-artifact-id'))
+  `)
+  check('另一条产物还在（删的是这一条，不是整个库）',
+    cardsLeft.length === 1 && cardsLeft[0] === otherSeeded.id, JSON.stringify(cardsLeft))
   const delToast = await toastText(win)
   console.log(`  · toast ${JSON.stringify(delToast)}`)
   check('删除过程没有「workspace 为空」的 toast', !/workspace 为空/.test(delToast), delToast)
@@ -303,28 +316,28 @@ async function run(win) {
   `)
   await sleep(900)
   const afterRefresh = await hostDom(win)(`
-    return document.querySelectorAll('.art-card[data-artifact-id]').length
+    return [...document.querySelectorAll('.art-card[data-artifact-id]')].map((x) => x.getAttribute('data-artifact-id'))
   `)
-  check('刷新列表后仍然是 0 张（版本库真的删了，不是只从内存里摘掉）', afterRefresh === 0, String(afterRefresh))
-  check('默认只删版本记录：源码目录按 §27-21 留着',
-    fs.existsSync(path.join(ws, 'artifacts', 'e2e', 'index.html')) === true)
+  check('刷新列表后被删那条仍然不在（版本库真的删了，不是只从内存里摘掉）',
+    !afterRefresh.includes(seeded.id), JSON.stringify(afterRefresh))
+  check('默认只删版本记录：全局根里的源码按 §27-21 留着', fs.existsSync(SRC_E2E), SRC_E2E)
+  check('版本记录真的没了（<root>/<id> 不存在）', !fs.existsSync(art.artifactDir(ROOT, seeded.id)))
 
   console.log('\n[5/6] deleteFiles=true：入口目录真的被删（键名是 deleteFiles，不是 delete_files）')
-  // 换一个**bridge 还没打开过**的工作区：版本库按 ws 缓存 index，外部 seed 写进去的
-  // 新版本对已经缓存过的 Store 不可见 —— 那是缓存语义，不是本用例的被测行为。
+  // 用另一条产物（不同 slug）验 deleteFiles：全局库只有一份 Store，两条都在 bridge 启动前
+  // 种好，所以它们对页面同样可见 —— 这里验的是"勾了删源码"这条分支，不是可见性。
   const withFiles = await callIpc(win, 'artifact:delete', { workspace: otherWs, id: otherSeeded.id, deleteFiles: true })
   console.log(`  · ${JSON.stringify(withFiles)}`)
   check('deleteFiles=true 的删除回执成功', !!withFiles && withFiles.ok === true, JSON.stringify(withFiles))
   check('勾了「同时删除源码」后入口目录真的没了（旧实现发 delete_files，这一勾是空转）',
-    fs.existsSync(path.join(otherWs, 'artifacts', 'e2e')) === false, path.join(otherWs, 'artifacts', 'e2e'))
-  check('产物区根目录还在（删除以入口父目录为界，不许连带删 artifacts/）',
-    fs.existsSync(path.join(otherWs, 'artifacts')) === true)
+    fs.existsSync(SRC_OTHER) === false, SRC_OTHER)
+  check('库根还在（删除以入口父目录为界，不许连带删库根）', fs.existsSync(ROOT) === true, ROOT)
+  check('另一个 slug 的源码没被连带删掉', fs.existsSync(SRC_E2E), SRC_E2E)
 
   console.log('\n[6/6] 收尾：这一串写操作都只落在被点到的工作区里')
-  check('另一个工作区的源码没被误删（deny-by-default，不跨工作区）',
-    fs.existsSync(path.join(ws, 'artifacts', 'e2e', 'index.html')) === true)
-  check('本工作区的版本库仍可读（上面的删除没有把库弄坏）',
-    fs.existsSync(path.join(ws, '.artifacts')) === true)
+  check('另一个工作区的那条产物没被误删（deny-by-default）', fs.existsSync(SRC_OTHER) === false && fs.existsSync(SRC_E2E) === true,
+    `${SRC_OTHER} / ${SRC_E2E}`)
+  check('版本库仍可读（上面的删除没有把库弄坏）', fs.existsSync(path.join(ROOT, 'index.json')) === true)
 
   console.log(`\n${fails.length ? '❌' : '✅'} 产物 改名/删除 workspace e2e：${fails.length ? `${fails.length} 项失败` : '全部通过'}`)
   if (fails.length) console.log(fails.map((f) => `  · ${f}`).join('\n'))
@@ -349,10 +362,15 @@ for (const f of [path.join(APP, 'dist-electron', 'main.js'), path.join(APP, 'dis
   }
 }
 
-/** 种子失败是前置问题（缺 go / 缺模块缓存），不是断言失败 —— 直接以 2 退出。 */
-function mustSeed(target) {
+/**
+ * 种子失败是前置问题（缺 go / 缺模块缓存），不是断言失败 —— 直接以 2 退出。
+ *
+ * slug 必须两个工作区不同：全局坐标系里 id 只由 entry 派生，同 slug 的第二次发布是
+ * **同一份产物的 v2**（不是第二个产物），deleteFiles 段就会误删用户面那条的源码。
+ */
+function mustSeed(target, slug) {
   try {
-    return seedArtifact(target)
+    return seedArtifact(target, slug)
   } catch (e) {
     console.error(`E2E-PRECONDITION: ${e instanceof Error ? e.message : e}`)
     process.exit(2)
@@ -361,8 +379,8 @@ function mustSeed(target) {
 
 // **先种再启桥**：bridge 按 workspace 缓存版本库 index（artifactStores），外部进程后来
 // 写进 .artifacts 的新版本它看不见 —— 那会让"列表里没有这张卡"变成一个假失败。
-const seeded = mustSeed(ws)
-const otherSeeded = mustSeed(otherWs)
+const seeded = mustSeed(ws, 'e2e')
+const otherSeeded = mustSeed(otherWs, 'e2e-other')
 
 const winPromise = waitForWindow()
 require(path.join(APP, 'dist-electron', 'main.js'))

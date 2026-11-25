@@ -30,13 +30,14 @@ import (
 )
 
 func main() {
-	// --title/--body 是本工具私有的选项，seedkit 只认 --root：先摘出来，再把剩下的交给
-	// 公共解析（公共解析对未知选项报错，正是为了不让拼错的 --root 静默落到真实 HOME）。
-	rest, title, body := takeOwnFlags(os.Args[1:])
-	args, err := seedkit.Parse(rest)
+	// --title/--body 是本工具私有的选项；未知选项由 seedkit 统一报错（拼错的 --root 不许
+	// 静默落到真实 HOME）。
+	args, err := seedkit.Parse(os.Args[1:], "--title", "--body")
 	if err != nil {
 		fail(err)
 	}
+	title := args.LocalOr("--title", "Global Artifacts E2E")
+	body := args.Local["--body"]
 	positional := args.Positional
 	if len(positional) != 2 {
 		fail(fmt.Errorf("usage: seed_global <workspace> <slug> [--title T] [--body HTML] [--root DIR]"))
@@ -103,29 +104,6 @@ h1{font-size:32px;margin:0 0 12px}p{color:#555}</style>
 <body><h1 id="hero">Global Artifact · %s</h1><p>seed_global fixture</p></body>
 </html>
 `, slug, slug)
-}
-
-// takeOwnFlags 摘掉 --title/--body（支持 `--x V` 与 `--x=V`），其余原样返回。
-func takeOwnFlags(argv []string) (rest []string, title, body string) {
-	title = "Global Artifacts E2E"
-	for i := 0; i < len(argv); i++ {
-		arg := argv[i]
-		switch {
-		case arg == "--title" && i+1 < len(argv):
-			i++
-			title = argv[i]
-		case strings.HasPrefix(arg, "--title="):
-			title = strings.TrimPrefix(arg, "--title=")
-		case arg == "--body" && i+1 < len(argv):
-			i++
-			body = argv[i]
-		case strings.HasPrefix(arg, "--body="):
-			body = strings.TrimPrefix(arg, "--body=")
-		default:
-			rest = append(rest, arg)
-		}
-	}
-	return rest, title, body
 }
 
 func fail(err error) {

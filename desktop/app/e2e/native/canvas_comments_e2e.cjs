@@ -35,12 +35,14 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const seed = require('./_seed.cjs')
+
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
-const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // Go 工具链要用真实的 HOME（模块缓存/GOCACHE）：应用那边才换成临时 HOME。
-const goEnv = { ...process.env, HOME: ORIG_HOME }
+// `go run`/`go build` 只出现在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用
+// 临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。e2e 自己不再拼 goEnv。
 
 class Precondition extends Error {}
 
@@ -364,36 +366,24 @@ function commentGeo(win) {
 
 // —— 临时工作区 + 真实发布链路（seed_comments 是 test-only 的 Go 助手）——
 
-function seedTool() {
-  const bin = path.join(makeTemp('hai-comments-e2e-bin-'), 'seed_comments')
+// 构建/运行都在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用临时 HOME
+// （全局库根 = <dataDir>/.go-code/artifacts）。read 不再需要工作区。
+function runSeed(args, label) {
   try {
-    execFileSync('go', ['build', '-o', bin, './desktop/app/e2e/native/seed_comments'], {
-      cwd: REPO, env: goEnv, stdio: ['ignore', 'pipe', 'pipe'],
-    })
-  } catch (e) {
-    throw new Precondition(`构建 seed_comments 失败：${e.message}`)
-  }
-  return bin
-}
-
-function runSeed(bin, args, label) {
-  try {
-    const out = execFileSync(bin, args, { cwd: REPO, encoding: 'utf8', env: goEnv })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    return JSON.parse(line)
+    return seed.run('seed_comments', args)
   } catch (e) {
     throw new Precondition(`${label}失败：${e.message}`)
   }
 }
 
-/** 按 board_get 的同一读序读回版本库里最新那份 board.json。 */
-function readBoard(bin, wsDir, boardId, entry) {
-  return runSeed(bin, ['read', wsDir, boardId, entry], '读回 board.json')
+/** 按 board_get 的同一读序读回版本库里最新那份 board.json（全局根，不需要工作区）。 */
+function readBoard(boardId, entry) {
+  return runSeed(['read', boardId, entry], '读回 board.json')
 }
 
-async function waitSaved(bin, wsDir, boardId, entry, pred, label, timeout = 30000) {
+async function waitSaved(boardId, entry, pred, label, timeout = 30000) {
   return await waitFor(() => {
-    const doc = readBoard(bin, wsDir, boardId, entry)
+    const doc = readBoard(boardId, entry)
     return pred(doc) ? doc : null
   }, { label, timeout, interval: 250 })
 }
@@ -419,11 +409,10 @@ process.env.HAI_DATA_DIR = dataDir
 process.env.HAI_E2E = '1'
 
 async function main(win) {
-  const seedBin = seedTool()
-  const seeded = runSeed(seedBin, [ws], '种 schema 2 板')
+  const seeded = runSeed([ws], '种 schema 2 板')
   const boardId = seeded.board.id
   const boardEntry = seeded.board.entry
-  const read = () => readBoard(seedBin, ws, boardId, boardEntry)
+  const read = () => readBoard(boardId, boardEntry)
   const before = read()
 
   console.log(`  · 工作区 ${ws}`)
@@ -524,7 +513,7 @@ async function main(win) {
 
   // ————————————————— [3/6] 落盘：schema 3 + comments —————————————————
   console.log('\n[3/6] 钉点 × 面板 × 磁盘：schema 3 + comments 落盘（第一次保存就升版）')
-  const saved = await waitSaved(seedBin, ws, boardId, boardEntry,
+  const saved = await waitSaved(boardId, boardEntry,
     (d) => d.schema === 3 && d.hasComments === true && d.comments.length === 1, '评论落盘')
   const cm0 = saved.comments[0]
   info('落盘评论', cm0)
@@ -626,7 +615,7 @@ async function main(win) {
   const deleteHit = await hitSelf(win, '[data-board-comment-delete]')
   check('面板「删除」命中自己', deleteHit === true, JSON.stringify(deleteHit))
   await clickEl(win, '[data-board-comment-resolve]', '面板「解决」')
-  const resolved = await waitSaved(seedBin, ws, boardId, boardEntry,
+  const resolved = await waitSaved(boardId, boardEntry,
     (d) => d.comments.length === 1 && d.comments[0].resolvedAt > 0, '解决落盘')
   check('解决落盘（resolvedAt > 0）', resolved.comments[0].resolvedAt > 0, String(resolved.comments[0].resolvedAt))
   const hidden = await waitFor(async () => {
@@ -667,7 +656,7 @@ async function main(win) {
 
   // 重开（评论）：resolvedAt 清掉、钉点回到未解决样式。
   await clickEl(win, '[data-board-comment-reopen]', '面板「重开」')
-  const reopened = await waitSaved(seedBin, ws, boardId, boardEntry,
+  const reopened = await waitSaved(boardId, boardEntry,
     (d) => d.comments.length === 1 && (d.comments[0].resolvedAt === null || d.comments[0].resolvedAt === undefined), '重开落盘')
   check('重开落盘（resolvedAt 被清掉）',
     reopened.comments[0].resolvedAt === null || reopened.comments[0].resolvedAt === undefined,
@@ -678,7 +667,7 @@ async function main(win) {
 
   // 再解决一次，然后关板重开：状态必须活着（穿透 board_get）。
   await clickEl(win, '[data-board-comment-resolve]', '面板「解决」（第二次）')
-  await waitSaved(seedBin, ws, boardId, boardEntry, (d) => d.comments[0]?.resolvedAt > 0, '再解决落盘')
+  await waitSaved(boardId, boardEntry, (d) => d.comments[0]?.resolvedAt > 0, '再解决落盘')
   await closeBoard(win)
   await gotoArtifacts(win)
   await openBoardCard(win, boardId)
@@ -707,7 +696,7 @@ async function main(win) {
   // 真删：删除 → 确认删除。
   await clickEl(win, '[data-board-comment-delete]', '面板「删除」')
   await clickEl(win, '[data-board-comment-delete-confirm]', '面板「确认删除」')
-  const deleted = await waitSaved(seedBin, ws, boardId, boardEntry,
+  const deleted = await waitSaved(boardId, boardEntry,
     (d) => d.hasComments === false, '删评论落盘（comments 键消失）')
   check('删光评论：磁盘上 comments 键消失（空数组省略）', deleted.hasComments === false, String(deleted.hasComments))
   check('删光评论：评论数组为空', deleted.comments.length === 0, String(deleted.comments.length))

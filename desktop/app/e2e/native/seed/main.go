@@ -17,8 +17,10 @@ import (
 	"github.com/seven7628/hai-harness/desktop/app/e2e/native/internal/seedkit"
 )
 
-// entry 是**全局根相对**的入口（`<slug>/index.html`，没有 `artifacts/` 前缀）。
-const entry = "e2e/index.html"
+// defaultSlug 是**全局根相对**的目录名：入口 = `<slug>/index.html`（没有 `artifacts/` 前缀）。
+// 一个 e2e 里要造两个互不相干的产物时用 --slug 区分（同一个 slug 在全局坐标系里是同一份
+// 产物，第二次发布只会推进它的版本号）。
+const defaultSlug = "e2e"
 
 const html = `<!doctype html>
 <html lang="en">
@@ -45,17 +47,23 @@ const html = `<!doctype html>
 `
 
 func main() {
-	args, err := seedkit.Parse(os.Args[1:])
+	args, err := seedkit.Parse(os.Args[1:], "--slug", "--title")
 	if err != nil {
 		fail(err)
 	}
-	if err := args.Need(1, "seed <workspace> [--root DIR]"); err != nil {
+	if err := args.Need(1, "seed <workspace> [--slug S] [--title T] [--root DIR]"); err != nil {
 		fail(err)
 	}
 	wsKey, err := seedkit.Workspace(args.Positional[0])
 	if err != nil {
 		fail(err)
 	}
+	slug := args.LocalOr("--slug", defaultSlug)
+	entry := slug + "/index.html"
+	if err := artifacts.ValidateArtifactEntry(entry); err != nil {
+		fail(err)
+	}
+	title := args.LocalOr("--title", "Design E2E")
 	// ① 源码落盘：与工具发布后的目录形态一致（`<root>/<slug>/`），也是 UI 打开时读的那份。
 	if err := seedkit.WriteSource(args.Root, entry, []byte(html)); err != nil {
 		fail(err)
@@ -71,7 +79,7 @@ func main() {
 		Scope:      artifacts.ScopeGlobal,
 		Entry:      entry,
 		Type:       artifacts.TypeHTML,
-		Title:      "Design E2E",
+		Title:      title,
 		Files:      map[string][]byte{entry: []byte(html)},
 		DeclaredBy: "e2e",
 	})

@@ -6,11 +6,12 @@
 //   3. JSON：落盘 → 可解析 → **线上形状**（节点带 frame、没有渲染侧的 type）→ 节点数/标题/版本对；
 //   4. PNG：落盘 → PNG 魔数 → nativeImage 能解码（不是空图）→ 导出前选中的节点导出后仍选中；
 //   5. PDF：落盘 → %PDF 头 → %%EOF 收尾 → 字节数合理；
-//   6. 三种导出都**不发布新版本**：`.artifacts/<id>/v*` 目录集合与源 board.json 字节都没变。
+//   6. 三种导出都**不发布新版本**：`<root>/<id>/v*` 目录集合与源 board.json 字节都没变。
 //
 // 为什么不用 Playwright：与其它 Board/白板 e2e 同一口径（见 artifact_board_e2e.cjs 文件头）。
-// 保存路径由主进程在 HAI_E2E=1 时固定成 `<ws>/exports/board-<id>-v<N>.<ext>` —— 系统「另存为」
-// 在无头环境里点不动，也测不出「文件真的写出来了吗」；渲染层拿不到路径，只能由主进程拼。
+// 保存路径由主进程在 HAI_E2E=1 时固定成 `<root>/exports/board-<id>-v<N>.<ext>`（全局库根的
+// exports/）—— 系统「另存为」在无头环境里点不动，也测不出「文件真的写出来了吗」；渲染层拿不到
+// 路径，只能由主进程拼。
 //
 // 用法：
 //   cd desktop/app
@@ -26,11 +27,14 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const art = require('./_artifacts_root.cjs')
+const seed = require('./_seed.cjs')
+
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
-const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-const goEnv = { ...process.env, HOME: ORIG_HOME }
+// `go run`/`go build` 只出现在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用
+// 临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。e2e 自己不再拼 goEnv。
 
 class Precondition extends Error {}
 const fails = []
@@ -165,15 +169,8 @@ async function clickMatch(win, selector, re, label) {
 
 function seedBoard(ws) {
   try {
-    const out = execFileSync('go', ['run', './desktop/app/e2e/native/seed_board', ws], {
-      cwd: REPO,
-      encoding: 'utf8',
-      env: goEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    const parsed = JSON.parse(line)
-    if (!parsed.board?.id || !parsed.page?.id) throw new Error(`种子没有回 board/page：${line}`)
+    const parsed = seed.run('seed_board', [ws])
+    if (!parsed.board?.id || !parsed.page?.id) throw new Error(`种子没有回 board/page：${JSON.stringify(parsed)}`)
     return parsed
   } catch (e) {
     throw new Precondition(`种 Board 产物失败：${e.message}`)
@@ -303,13 +300,13 @@ async function exportFormat(win, format, filePath) {
 }
 
 /** 版本目录集合 + 源 board.json 指纹：导出**不许**改动它们（不发布、不写 board.json）。 */
-function snapshotStore(ws, boardId, boardEntry) {
-  const dir = path.join(ws, '.artifacts', String(boardId))
+function snapshotStore(root, boardId, boardEntry) {
+  const dir = art.artifactDir(root, String(boardId))
   let versions = []
   try {
     versions = fs.readdirSync(dir).filter((n) => /^v\d+$/.test(n)).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)))
   } catch { /* 还没有目录 */ }
-  const entryAbs = path.join(ws, boardEntry)
+  const entryAbs = art.sourcePath(root, boardEntry)
   const raw = fs.existsSync(entryAbs) ? fs.readFileSync(entryAbs) : Buffer.alloc(0)
   return {
     versions,
@@ -326,9 +323,9 @@ function snapshotStore(ws, boardId, boardEntry) {
  * 只有源那份仍是 1 才说明走的是「旧板 → 读入归一化 → 写出 2」这条升级路径，
  * 而不是"常量刚好等于 2"。
  */
-function sourceSchema(ws, boardEntry) {
+function sourceSchema(root, boardEntry) {
   try {
-    return JSON.parse(fs.readFileSync(path.join(ws, boardEntry), 'utf8')).schema
+    return JSON.parse(fs.readFileSync(art.sourcePath(root, boardEntry), 'utf8')).schema
   } catch {
     return null
   }
@@ -337,10 +334,13 @@ function sourceSchema(ws, boardEntry) {
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 
 async function main(win) {
+  const ROOT = art.root()
   const seeded = seedBoard(ws)
   const boardId = seeded.board.id
   const boardVersion = seeded.board.version
-  const exportsDir = path.join(ws, 'exports')
+  const exportsDir = art.exportsDir(ROOT)
+  check('全局库根在临时 HOME 下', ROOT === path.join(dataDir, '.go-code', 'artifacts'), ROOT)
+  check('工作区里没有旧导出目录', !fs.existsSync(path.join(ws, 'exports')) && !fs.existsSync(path.join(ws, '.artifacts')), ws)
   const fileOf = (ext) => path.join(exportsDir, `board-${boardId}-v${boardVersion}.${ext}`)
   console.log(`  · 工作区 ${ws}`)
   console.log(`  · Board ${boardId} v${boardVersion}；Page ${seeded.page.id} v${seeded.page.version}`)
@@ -373,7 +373,7 @@ async function main(win) {
   check('空闲时导出按钮可用且 aria-busy=false', first.exportBtn.disabled === false && first.exportBtn.busy === 'false', JSON.stringify(first.exportBtn))
   await installRecorders(win)
   // 基线：之后的每一次导出都不许改动版本库与 board.json。
-  const before = snapshotStore(ws, boardId, seeded.board.entry)
+  const before = snapshotStore(ROOT, boardId, seeded.board.entry)
   console.log(`  · 导出前版本：${before.versions.join(',') || '(空)'}`)
   await shot(win, 'board-export-idle')
 
@@ -440,7 +440,7 @@ async function main(win) {
     check('JSON 可解析', true)
     // 修复陈旧断言：BOARD_SCHEMA 自 P0 起就是 2（lib/board.ts:582），导出走 boardToWire 写 2。
     // 旧断言 schema === 1 是 P0 之前留下的，与产品行为矛盾（见 DESIGN_WORKBENCH §12.2.9 已知边界 6）。
-    const srcSchema = sourceSchema(ws, seeded.board.entry)
+    const srcSchema = sourceSchema(ROOT, seeded.board.entry)
     check('JSON schema=2（BOARD_SCHEMA，旧断言 schema=1 已过期）', doc.schema === 2, String(doc.schema))
     check('源 board.json 仍是 schema 1（导出只读，不原地升级旧板）', srcSchema === 1, String(srcSchema))
     check('JSON 标题正确', doc.title === 'Board 演示', String(doc.title))
@@ -499,7 +499,7 @@ async function main(win) {
   check('PDF 以 %%EOF 收尾', pdfBuf.subarray(Math.max(0, pdfBuf.length - 2048)).includes('%%EOF'))
 
   console.log('\n[6/6] 导出是只读的：没有发布新版本、没有改 board.json')
-  const after = snapshotStore(ws, boardId, seeded.board.entry)
+  const after = snapshotStore(ROOT, boardId, seeded.board.entry)
   check('版本目录集合未变', after.versions.join(',') === before.versions.join(','), `${before.versions.join(',')} → ${after.versions.join(',')}`)
   check('latest 版本未变', after.latest === before.latest, `v${before.latest} → v${after.latest}`)
   check('latest 就是 seed 的版本', after.latest === boardVersion, `v${after.latest} vs v${boardVersion}`)
@@ -511,8 +511,8 @@ async function main(win) {
   // toast 与忙碌态：都是「不许假装成功」的一半。
   const rec = (await readRecorders(win)) || { toasts: [], busy: [] }
   check('导出期间按钮进过忙碌态（aria-busy=true）', rec.busy.includes('true'), JSON.stringify(rec.busy))
-  check('完成后有带路径的成功 toast',
-    rec.toasts.some((t) => /exports\/board-/.test(t) && /json|png|pdf/i.test(t)),
+  check('完成后有带路径的成功 toast（路径是全局根的 exports/）',
+    rec.toasts.some((t) => t.includes(exportsDir) && /board-/.test(t) && /json|png|pdf/i.test(t)),
     JSON.stringify(rec.toasts))
 
   await shot(win, 'board-export-final')

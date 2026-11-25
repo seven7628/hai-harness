@@ -30,12 +30,15 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const art = require('./_artifacts_root.cjs')
+const seed = require('./_seed.cjs')
+
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
-const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // 应用把 HOME 指到临时数据根（bridge 读写 <HOME>/.go-code）；但 `go` 不该跟着丢模块缓存。
-const goEnv = { ...process.env, HOME: ORIG_HOME }
+// `go run`/`go build` 只出现在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用
+// 临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。e2e 自己不再拼 goEnv。
 
 class Precondition extends Error {}
 const fails = []
@@ -107,15 +110,8 @@ function findPreviewWC() {
 
 function seedArtifact(ws) {
   try {
-    const out = execFileSync('go', ['run', './desktop/app/e2e/native/seed', ws], {
-      cwd: REPO,
-      encoding: 'utf8',
-      env: goEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    const parsed = JSON.parse(line)
-    if (!parsed.id || !parsed.version) throw new Error(`种子没有回 id/version：${line}`)
+    const parsed = seed.run('seed', [ws])
+    if (!parsed.id || !parsed.version) throw new Error(`种子没有回 id/version：${JSON.stringify(parsed)}`)
     return parsed
   } catch (e) {
     throw new Precondition(`种产物失败：${e.message}`)
@@ -405,8 +401,9 @@ async function run(win) {
   const live = spawnLive()
   try {
     await waitToastGone(win)
-    fs.mkdirSync(path.join(ws, '.artifacts'), { recursive: true })
-    fs.writeFileSync(path.join(ws, '.artifacts', 'LOCK'), `${live.pid}\n`)
+    // 写锁在**库级**（`<root>/LOCK`）：全局产物库只有一个，锁也不再属于某个工作区。
+    fs.mkdirSync(art.root(), { recursive: true })
+    fs.writeFileSync(art.lockPath(art.root()), `${live.pid}\n`)
     console.log(`  · LOCK = ${live.pid}（活着的子进程，模拟另一个窗口）`)
     const before2 = await win.webContents.capturePage()
     await openTabMenu(win)
@@ -434,7 +431,7 @@ async function run(win) {
 
   console.log('\n[8/8] 陈旧 LOCK 端到端：死 pid 不挡「新建画布」')
   const deadPid = await spawnAndKill()
-  fs.writeFileSync(path.join(ws, '.artifacts', 'LOCK'), `${deadPid}\n`)
+  fs.writeFileSync(art.lockPath(art.root()), `${deadPid}\n`)
   console.log(`  · LOCK = ${deadPid}（刚被回收的子进程 pid，确定已不存在）`)
   await hostDom(win)(`
     const b = [...document.querySelectorAll('button')].find((x) => /产物|Artifacts/.test(x.getAttribute('aria-label') || ''))
@@ -462,7 +459,7 @@ async function run(win) {
   check('陈旧 LOCK 不挡新建画布（没有 READONLY 错误 toast）',
     !/另一个窗口正在写入|another window/i.test(afterCreate.toast), afterCreate.toast)
   check('陈旧 LOCK 被接管后画布真的建出来了', afterCreate.board === true, JSON.stringify(afterCreate))
-  const lockAfter = fs.readFileSync(path.join(ws, '.artifacts', 'LOCK'), 'utf8').trim()
+  const lockAfter = fs.readFileSync(art.lockPath(art.root()), 'utf8').trim()
   check('LOCK 已被改写成当前 bridge 的 pid（接管生效）',
     /^\d+$/.test(lockAfter) && lockAfter !== String(deadPid), lockAfter)
   await shot(win, '04-board-after-stale-lock')

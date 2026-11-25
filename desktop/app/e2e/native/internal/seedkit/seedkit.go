@@ -26,16 +26,27 @@ import (
 type Args struct {
 	// Root 全局库根（绝对路径）。--root > $HAI_ARTIFACTS_DIR > $HOME/.go-code/artifacts。
 	Root string
-	// Positional 去掉 --root 之后的位置参数（各 seed 自己解释：workspace / 子命令 / boardId）。
+	// Positional 去掉选项之后的位置参数（各 seed 自己解释：workspace / 子命令 / boardId）。
 	Positional []string
+	// Local 本工具私有的选项（Parse 的 local 参数），如 --slug / --title / --body。
+	Local map[string]string
 }
 
-// Parse 解析 `[--root DIR] <positional...>`。
+// Parse 解析 `[--root DIR] [<local> V]... <positional...>`。
 //
+// local 是本工具私有的选项名（`--slug` 等）；给了名字才会被消费，否则一律按未知选项报错。
 // 未知的 `-x` 直接报错：拼错一个选项就静默 fallback 到默认库根，会让 seed 把数据写进
 // 真实 HOME，而 e2e 只看到"列表里没有这张卡"。
-func Parse(argv []string) (Args, error) {
-	a := Args{}
+func Parse(argv []string, local ...string) (Args, error) {
+	a := Args{Local: map[string]string{}}
+	owns := func(name string) bool {
+		for _, l := range local {
+			if l == name {
+				return true
+			}
+		}
+		return false
+	}
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		switch {
@@ -47,6 +58,21 @@ func Parse(argv []string) (Args, error) {
 			a.Root = argv[i]
 		case strings.HasPrefix(arg, "--root="):
 			a.Root = strings.TrimPrefix(arg, "--root=")
+		case strings.HasPrefix(arg, "--") && strings.Contains(arg, "="):
+			name, value, _ := strings.Cut(arg, "=")
+			if !owns(name) {
+				return Args{}, fmt.Errorf("unknown flag %q (accepted: %s)", name, strings.Join(local, ", "))
+			}
+			a.Local[name] = value
+		case strings.HasPrefix(arg, "--"):
+			if !owns(arg) {
+				return Args{}, fmt.Errorf("unknown flag %q (accepted: %s)", arg, strings.Join(local, ", "))
+			}
+			if i+1 >= len(argv) {
+				return Args{}, fmt.Errorf("%s needs a value", arg)
+			}
+			i++
+			a.Local[arg] = argv[i]
 		case strings.HasPrefix(arg, "-") && arg != "-":
 			return Args{}, fmt.Errorf("unknown flag %q (only --root is supported)", arg)
 		default:
@@ -127,4 +153,12 @@ func WriteSourceTree(root string, files map[string]string) error {
 func Fail(err error) {
 	fmt.Fprintln(os.Stderr, err)
 	os.Exit(1)
+}
+
+// LocalOr 取本工具私有选项的值（缺省返回 def）。
+func (a Args) LocalOr(name, def string) string {
+	if v, ok := a.Local[name]; ok && strings.TrimSpace(v) != "" {
+		return v
+	}
+	return def
 }

@@ -10,7 +10,7 @@
 // 那测不到 pointer capture、滚轮缩放锚点、双击进入编辑这些"只有真事件才会发生"的行为。
 //
 // 断言判据全部来自**产品自己的 DOM**（类名 / data-el-id / 内联 style / aria）与**磁盘**
-// （artifacts/wb-*/whiteboard.json），不额外注入测试钩子：
+// （<root>/wb-*/whiteboard.json，全局根下），不额外注入测试钩子：
 //   · 白板身份：`.wb-page` / `.wb-canvas` 存在，且 embed 视图池里没有这个 srcPath
 //     （whiteboard 分支必须走 DOM 编辑器，绝不能悄悄退回 WebContentsView）；
 //   · 拖动：卡片 `.wb-el[data-el-id]` 的 inline `style.left/top` 真的变了，
@@ -43,13 +43,16 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+const art = require('./_artifacts_root.cjs')
+const seed = require('./_seed.cjs')
+
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
-const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // 应用自己要把 HOME 指到临时数据根（bridge 读写 <HOME>/.go-code）；但 `go` 不该跟着丢
 // 模块缓存 —— 否则 e2e 会在离线/弱网机器上卡在 `go: downloading ...`。
-const goEnv = { ...process.env, HOME: ORIG_HOME }
+// `go run`/`go build` 只出现在 _seed.cjs：构建用真实 HOME（Go 模块缓存），运行用
+// 临时 HOME（全局库根 = <dataDir>/.go-code/artifacts）。e2e 自己不再拼 goEnv。
 
 class Precondition extends Error {}
 const fails = []
@@ -107,16 +110,9 @@ async function waitSoft(fn, { timeout = 8000, interval = 120 } = {}) {
 // "版本库里真的有什么"，而不是脚本里再抄一遍。
 function seedWhiteboard(ws) {
   try {
-    const out = execFileSync('go', ['run', './desktop/app/e2e/native/seed_whiteboard', ws], {
-      cwd: REPO,
-      encoding: 'utf8',
-      env: goEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-    const line = out.trim().split('\n').filter(Boolean).pop() ?? ''
-    const parsed = JSON.parse(line)
-    if (!parsed.a || !parsed.a.id || !parsed.b || !parsed.b.id) throw new Error(`种子没有回两块板：${line}`)
-    if (!parsed.a.version || !parsed.b.version) throw new Error(`种子没有回版本号：${line}`)
+    const parsed = seed.run('seed_whiteboard', [ws])
+    if (!parsed.a || !parsed.a.id || !parsed.b || !parsed.b.id) throw new Error(`种子没有回两块板：${JSON.stringify(parsed)}`)
+    if (!parsed.a.version || !parsed.b.version) throw new Error(`种子没有回版本号：${JSON.stringify(parsed)}`)
     return parsed
   } catch (e) {
     throw new Precondition(`种 whiteboard 产物失败：${e.message}`)
@@ -481,9 +477,10 @@ async function commitEdit(win) {
   throw new Error('提交编辑失败：⌘Enter / Ctrl+Enter / 失焦都没退出编辑态')
 }
 
-// 磁盘上的场景文件（自动保存的落点，与 bridge 的 WhiteboardRootFor 同一路径口径）。
-function sceneFile(ws, dir) {
-  return path.join(ws, 'artifacts', dir, 'whiteboard.json')
+// 磁盘上的场景文件（自动保存的落点）：源码在全局根下，`<root>/<slug>/whiteboard.json`。
+// 工作区里既没有 `artifacts/` 也没有 `.artifacts/`，这里也就没有 ws 参数可传。
+function sceneFile(root, entry) {
+  return art.sourcePath(root, entry)
 }
 function fileHas(p, needle) {
   try {
@@ -507,11 +504,17 @@ function assertPrereqs() {
 
 async function run(win) {
   assertPrereqs()
+  const ROOT = art.root()
+  check('全局库根在临时 HOME 下', ROOT === path.join(dataDir, '.go-code', 'artifacts'), ROOT)
   const seeded = seedWhiteboard(ws)
   const A = seeded.a
   const B = seeded.b
-  const fileA = sceneFile(ws, 'wb-a')
-  const fileB = sceneFile(ws, 'wb-b')
+  const fileA = sceneFile(ROOT, A.entry)
+  const fileB = sceneFile(ROOT, B.entry)
+  check('两个白板源码都在全局根下、工作区里没有旧产物库',
+    fs.existsSync(fileA) && fs.existsSync(fileB)
+    && !fs.existsSync(path.join(ws, 'artifacts')) && !fs.existsSync(path.join(ws, '.artifacts')),
+    `${fileA} / ${ws}`)
   console.log('\n[1/10] 种两块 whiteboard 产物 + 启动真应用')
   console.log(`  · 工作区 ${ws}`)
   console.log(`  · A ${A.id} v${A.version} entry=${A.entry}`)
@@ -789,7 +792,7 @@ async function run(win) {
     savedInDom.cards.find((c) => c.id === 'a3').title)
   // 自动保存（1200ms 去抖 + 桥写盘）：等**磁盘**上的 whiteboard.json 真的变了。
   const wrote = await waitSoft(() => fileHas(fileA, 'A3 SAVED'), { timeout: 20000, interval: 250 })
-  check('自动保存把新文案写进了 artifacts/wb-a/whiteboard.json', wrote === true, fileA)
+  check('自动保存把新文案写进了 <root>/wb-a/whiteboard.json', wrote === true, fileA)
   await closeWhiteboard(win)
   const vA = await waitCardVersion(win, A.id, 2, { label: 'A 卡片版本 >= v2（保存产生了新版本）' })
   console.log(`  · A 现在 v${vA}`)
