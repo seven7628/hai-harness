@@ -19,16 +19,18 @@
 //      为了不受宿主屏幕 DPR 影响，一律用 Emulation.setDeviceMetricsOverride 把页面的
 //      devicePixelRatio 钉成请求的 dpr —— 否则 Retina 机器上 1x 快照会悄悄变成 2x
 //      （实测：不钉 DPR 时 393 宽的页在 2x 屏上截出 786 宽，画的又是同一版式）。
-//   ③ **路径不许逃**：缓存只写 <ws>/.artifacts/<id>/v<N>/snapshots/（计划 §2.5 / §4.3.5，
-//      与 cover.png 同级）。artifactId / version / entry 全部先校验，落盘前再 realpath
-//      复核一次，越界一律拒绝（不「就近找个地方写」）。
+//   ③ **路径不许逃**：缓存只写 <globalRoot>/<id>/v<N>/snapshots/（计划 §2.5 / §4.3.5，
+//      与 cover.png 同级；迁移 §1 把版本库从 <ws>/.artifacts 挪到了全局根）。
+//      artifactId / version / entry 全部先校验，落盘前再 realpath 复核一次，
+//      越界一律拒绝（不「就近找个地方写」）。
 //   ④ **失败是回执，不是异常**：快照是画布的显示层，一次失败只该降级成 skeleton，
 //      不能把主进程的 IPC 打崩（与 artifact-cover 同一口径）。
 //
 // 版本口径（必须说清楚，否则下一个人会以为这里是 bug）：
 //   · 请求的 version 必须 > 0，并且**入口必须出现在该版本的 manifest.json 里**
 //     （ENTRY_MISSING）—— 这条保证「拍的是用户钉住的那一版」，而不是 latest 漂移后的内容；
-//   · 但**渲染源是工作区源码树**（<ws>/<entry>），不是版本 blob。理由与 cover 完全相同：
+//   · 但**渲染源是全局源码树**（<globalRoot>/<entry>，entry 是全局根相对的
+//     `<slug>/index.html`），不是版本 blob。理由与 cover 完全相同：
 //     版本库里每个文件是独立 blob（内容寻址、没有目录结构），`boards/home.html` 里的
 //     `<link href="assets/app.css">` 在那里解析不到，截出来是一张没有样式的白页。
 //     要让快照严格等于 vN 的字节，需要一个能按目录服务的 URL（计划里的 resolveUrl）：
@@ -49,6 +51,8 @@ import * as fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
 import { pathToFileURL } from 'node:url'
+// 全局产物库（迁移 §1）：版本目录 / 快照缓存 / 渲染源都在同一个跨工作区根下。
+import { artifactsRoot, artifactsSnapshotsDir, artifactsVersionDir, isInsideDir } from './artifact-paths'
 
 // —— 常量（全部是「产品合同」的一部分，改这里要同步计划 §2.2 / §4.3.2 / §4.6.8）——
 
@@ -150,7 +154,7 @@ export interface SnapshotRequest {
   workspace: string
   artifactId: string
   version: number
-  /** 版本 manifest 里的工作区相对路径（posix），例如 `artifacts/landing/index.html` */
+  /** 版本 manifest 里的**全局根相对**路径（posix），例如 `landing/index.html` */
   entry: string
   viewport: SnapshotViewport
   /** 配色方案（进缓存键；缺省 light） */
@@ -185,7 +189,7 @@ export type SnapshotErrorCode =
 
 export interface SnapshotOk {
   ok: true
-  /** 落盘的绝对路径：`<ws>/.artifacts/<id>/v<N>/snapshots/<hash>-<w>x<docH>@<dpr>.<ext>` */
+  /** 落盘的绝对路径：`<globalRoot>/<id>/v<N>/snapshots/<hash>-<w>x<docH>@<dpr>.<ext>` */
   path: string
   /** 仅 ≤1.2MB 的小图带；整页 8MB base64 过 IPC 会卡（§4.6.8） */
   dataUrl?: string
@@ -248,8 +252,7 @@ function fail(code: SnapshotErrorCode, message: string, key?: string, elapsedMs?
 
 /** target 是否在 base 之内（含 base 本身）。与 main.ts 的 isInsideDir 同一条判据。 */
 export function isInsideSnapshotDir(base: string, target: string): boolean {
-  const rel = path.relative(path.resolve(base), path.resolve(target))
-  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel))
+  return isInsideDir(base, target)
 }
 
 function mimeExt(mime: SnapshotMime): 'webp' | 'png' | 'jpg' {
@@ -319,18 +322,22 @@ export function snapshotHash(key: string): string {
 }
 
 /**
- * 缓存目录：`<ws>/.artifacts/<id>/v<N>/snapshots/`（计划 §4.3.5 / 决策 §8 #8）。
+ * 缓存目录：`<globalRoot>/<id>/v<N>/snapshots/`（计划 §4.3.5 / 决策 §8 #8；迁移 §1）。
  *
  * 为什么可以放版本目录里：版本目录早就承载派生文件（`cover.png`、`verify/*.png`），
  * 而 store 的文件表来自 manifest，不来自目录遍历 —— 多一个 `snapshots/` 不改版本哈希、
  * 不进 manifest；版本被回收时整个 `v<N>/` 被删，快照自动消失，不需要反向索引。
+ *
+ * 参数里**没有 workspace**：产物是跨工作区的（同一个 id 可以从任何工作区打开），
+ * 快照缓存跟着产物走。带 workspace 的签名会让下一个人以为"换工作区 = 换缓存目录"。
  */
-export function snapshotCacheDir(workspace: string, artifactId: string, version: number): string {
-  const ws = String(workspace ?? '')
-  if (!path.isAbsolute(ws)) throw new Error(`workspace 必须是绝对路径：${ws || '(空)'}`)
-  if (!ARTIFACT_ID_RE.test(String(artifactId ?? ''))) throw new Error(`artifactId 非法：${String(artifactId ?? '')}`)
+export function snapshotCacheDir(artifactId: string, version: number): string {
+  const id = String(artifactId ?? '')
+  if (!ARTIFACT_ID_RE.test(id)) throw new Error(`artifactId 非法：${id}`)
   if (!Number.isInteger(version) || version <= 0) throw new Error(`version 必须是正整数：${String(version)}`)
-  return path.join(path.resolve(ws), '.artifacts', String(artifactId), `v${version}`, SNAPSHOTS_DIR)
+  const root = artifactsRoot()
+  if (!root) throw new Error('无法确定全局产物库根（HOME 未知且未设 HAI_ARTIFACTS_DIR）')
+  return artifactsSnapshotsDir(root, id, version)
 }
 
 /** 可读的文件名主干：`<sha1 前 16>-<w>x<documentHeight>@<dpr>`（计划 §4.6.8 的文件名规格）。 */
@@ -1073,19 +1080,20 @@ function checkVersionEntry(versionDir: string, entry: string): ManifestCheck | S
   return { ok: true, manifest: { entry: typeof parsed.entry === 'string' ? parsed.entry : undefined, files } }
 }
 
-/** 缓存落点必须是真目录、且 realpath 仍在 `<ws>/.artifacts` 里（软链不许把它带出去）。 */
-async function assertSafeCacheDir(workspace: string, dir: string): Promise<void> {
-  const storeRoot = path.join(path.resolve(workspace), '.artifacts')
+/** 缓存落点必须是真目录、且 realpath 仍在**全局产物库根**里（软链不许把它带出去）。 */
+async function assertSafeCacheDir(dir: string): Promise<void> {
+  const storeRoot = artifactsRoot()
+  if (!storeRoot) throw new SnapshotError('SNAPSHOT_CACHE_UNSAFE', '无法确定全局产物库根（HOME 未知且未设 HAI_ARTIFACTS_DIR）')
   let rootReal: string
   try {
     rootReal = await fsp.realpath(storeRoot)
   } catch {
-    throw new SnapshotError('SNAPSHOT_CACHE_UNSAFE', `版本库目录不可用：${storeRoot}`)
+    throw new SnapshotError('SNAPSHOT_CACHE_UNSAFE', `全局产物库根不可用：${storeRoot}`)
   }
   await fsp.mkdir(dir, { recursive: true })
   const dirReal = await fsp.realpath(dir)
   if (!isInsideSnapshotDir(rootReal, dirReal)) {
-    throw new SnapshotError('SNAPSHOT_CACHE_UNSAFE', `快照目录越出工作区版本库：${dirReal}`)
+    throw new SnapshotError('SNAPSHOT_CACHE_UNSAFE', `快照目录越出全局产物库：${dirReal}`)
   }
 }
 
@@ -1276,30 +1284,47 @@ export async function captureSnapshot(
   const value = validated.value
   const key = snapshotKey(value, value.scheme)
   const hash = snapshotHash(key)
-  const ws = path.resolve(value.workspace)
 
+  // 版本库与源码都在**全局根**下（迁移 §1）。workspace 仍是请求契约的一部分
+  // （bridge 命令/归属审计要它），但它不决定任何落盘位置：产物是跨工作区的。
+  const root = artifactsRoot()
+  if (!root) return fail('NOT_FOUND', '无法确定全局产物库根（HOME 未知且未设 HAI_ARTIFACTS_DIR）', key, now() - started)
+  const rootAbs = path.resolve(root)
+  let rootReal: string
   try {
-    const stat = fs.statSync(ws)
-    if (!stat.isDirectory()) return fail('NOT_FOUND', `工作区不是目录：${ws}`, key, now() - started)
+    rootReal = await fsp.realpath(rootAbs)
   } catch {
-    return fail('NOT_FOUND', `工作区不存在：${ws}`, key, now() - started)
+    return fail('NOT_FOUND', `全局产物库根不存在：${rootAbs}`, key, now() - started)
   }
 
-  const versionDir = path.join(ws, '.artifacts', value.artifactId, `v${value.version}`)
+  const versionDir = artifactsVersionDir(rootAbs, value.artifactId, value.version)
   const manifest = checkVersionEntry(versionDir, value.entry)
   if (!manifest.ok) return { ...manifest, key, elapsedMs: now() - started }
 
-  // 渲染源：工作区源码树里的同一入口（见文件头「版本口径」）。
-  const entryAbs = path.resolve(ws, value.entry)
-  if (!isInsideSnapshotDir(ws, entryAbs)) return fail('ENTRY_OUTSIDE', `入口越出工作区：${value.entry}`, key, now() - started)
+  // 渲染源：全局源码树里的同一入口（见文件头「版本口径」）。
+  const entryAbs = path.resolve(rootAbs, value.entry)
+  if (!isInsideSnapshotDir(rootAbs, entryAbs) && !isInsideSnapshotDir(rootReal, entryAbs)) {
+    return fail('ENTRY_OUTSIDE', `入口越出全局产物库：${value.entry}`, key, now() - started)
+  }
+  // 字面在根内不等于真实在根内：入口可以是软链。截图会按真实路径加载页面，
+  // 所以先 realpath 再判一次（这里要求文件存在，否则就是 ENTRY_MISSING）。
+  let entryReal: string
   try {
-    const st = fs.statSync(entryAbs)
-    if (!st.isFile()) return fail('ENTRY_MISSING', `入口不是普通文件：${entryAbs}`, key, now() - started)
+    entryReal = await fsp.realpath(entryAbs)
+  } catch {
+    return fail('ENTRY_MISSING', `入口源码不存在：${entryAbs}`, key, now() - started)
+  }
+  if (!isInsideSnapshotDir(rootReal, entryReal)) {
+    return fail('ENTRY_OUTSIDE', `入口经软链越出全局产物库：${value.entry}`, key, now() - started)
+  }
+  try {
+    const st = fs.statSync(entryReal)
+    if (!st.isFile()) return fail('ENTRY_MISSING', `入口不是普通文件：${entryReal}`, key, now() - started)
   } catch {
     return fail('ENTRY_MISSING', `入口源码不存在：${entryAbs}`, key, now() - started)
   }
 
-  const dir = snapshotCacheDir(ws, value.artifactId, value.version)
+  const dir = snapshotCacheDir(value.artifactId, value.version)
 
   // 在途去重覆盖「读缓存 + 采集」整段：同一 key 的第二次调用直接拿同一张图的 Promise。
   // force 单独成键（force 要跳过缓存读，不能和普通调用共享结果）。
@@ -1309,14 +1334,14 @@ export async function captureSnapshot(
 
   const job = (async (): Promise<SnapshotResult> => {
     try {
-      await assertSafeCacheDir(ws, dir)
+      await assertSafeCacheDir(dir)
       if (!opts.force) {
         const cached = await readCached(value, dir, key, hash, now).catch(() => null)
         if (cached) return withDataUrl({ ...cached, elapsedMs: now() - started })
       }
       const url = resolveUrl
         ? await resolveUrl(value)
-        : pathToFileURL(entryAbs).toString()
+        : pathToFileURL(entryReal).toString()
       const captured = await captureLimiter(() => captureFullPage({ url, viewport: value.viewport, scheme: value.scheme }))
       const written = await writeCaptured(value, dir, key, hash, captured, now)
       const elapsed = now() - started
@@ -1416,11 +1441,10 @@ interface IndexLocation {
   dir: string
 }
 
-/** 列出工作区里所有存在 `snapshots/` 的版本目录（只扫两层，不递归整棵版本库）。 */
-export function listSnapshotIndexes(workspace: string): IndexLocation[] {
-  const ws = String(workspace ?? '')
-  if (!path.isAbsolute(ws)) throw new Error(`workspace 必须是绝对路径：${ws || '(空)'}`)
-  const root = path.join(path.resolve(ws), '.artifacts')
+/** 列出全局产物库里所有存在 `snapshots/` 的版本目录（只扫两层，不递归整棵版本库）。 */
+export function listSnapshotIndexes(): IndexLocation[] {
+  const root = artifactsRoot()
+  if (!root) throw new Error('无法确定全局产物库根（HOME 未知且未设 HAI_ARTIFACTS_DIR）')
   let ids: fs.Dirent[]
   try {
     ids = fs.readdirSync(root, { withFileTypes: true })
@@ -1465,15 +1489,19 @@ export async function pruneSnapshots(
   opts: { keepKeys?: Iterable<string>; perArtifactMax?: number; now?: () => number } = {},
 ): Promise<SnapshotPruneResult> {
   const started = (opts.now ?? Date.now)()
+  // workspace 仍是 IPC 契约（渲染层必带），但它不再指向库：快照缓存挂在全局根下。
+  // 只拒绝"明显写错"的相对路径 —— 空串放行（读类命令允许不带 workspace）。
   const ws = String(workspace ?? '')
-  if (!path.isAbsolute(ws)) return fail('BAD_REQUEST', `workspace 必须是绝对路径：${ws || '(空)'}`, undefined, 0)
+  if (ws && !path.isAbsolute(ws)) return fail('BAD_REQUEST', `workspace 必须是绝对路径：${ws}`, undefined, 0)
+  const root = artifactsRoot()
+  if (!root) return fail('NOT_FOUND', '无法确定全局产物库根（HOME 未知且未设 HAI_ARTIFACTS_DIR）', undefined, 0)
   try {
-    if (!fs.statSync(ws).isDirectory()) return fail('NOT_FOUND', `工作区不是目录：${ws}`, undefined, 0)
+    if (!fs.statSync(root).isDirectory()) return fail('NOT_FOUND', `全局产物库根不是目录：${root}`, undefined, 0)
   } catch {
-    return fail('NOT_FOUND', `工作区不存在：${ws}`, undefined, 0)
+    return fail('NOT_FOUND', `全局产物库根不存在：${root}`, undefined, 0)
   }
   const budget = Number.isFinite(budgetBytes) ? Math.max(0, budgetBytes) : SNAPSHOT_DEFAULT_BUDGET_BYTES
-  const locations = listSnapshotIndexes(ws)
+  const locations = listSnapshotIndexes()
   const nowMs = (opts.now ?? Date.now)()
   const candidates: PruneCandidate[] = []
   let droppedEntries = 0

@@ -49,8 +49,9 @@ async function exists(p: string): Promise<boolean> {
 /**
  * captureArtifactCover 把一个产物的入口页面截成封面写进 outPath。
  *
- * outPath 必须由调用方给（`<ws>/.artifacts/<id>/v<N>/cover.png`）：主进程**不猜**产物 id 与
- * 版本号，那双份事实源迟早会漂（§5.3 的目录语义只认 Go 侧的版本库）。
+ * outPath 必须由调用方给（`<globalRoot>/<id>/v<N>/cover.png`，见 artifact-paths.ts）：
+ * 主进程**不猜**产物 id 与版本号，那双份事实源迟早会漂（§5.3 的目录语义只认 Go 侧的
+ * 版本库）。迁移 §1 后版本库在全局根，不在工作区里 —— outPath 的落点也跟着走。
  */
 export async function captureArtifactCover(req: {
   entryPath: string

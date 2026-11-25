@@ -43,17 +43,28 @@ import {
 } from './artifact-snapshot.ts'
 
 const tmpRoots: string[] = []
+const ORIGINAL_ARTIFACTS_DIR = process.env.HAI_ARTIFACTS_DIR
 function tmpWorkspace(tag: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `snap-${tag}-`))
   tmpRoots.push(dir)
   return dir
 }
+// 全局产物库根（迁移 §1）：每个用例自己给一个临时根，绝不读真实 ~/.go-code/artifacts。
+// node:test 在同一个文件里顺序执行顶层用例，所以 process.env 的临时改法不会互相串。
+function tmpRoot(tag: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `snap-root-${tag}-`))
+  process.env.HAI_ARTIFACTS_DIR = dir
+  tmpRoots.push(dir)
+  return dir
+}
 after(() => {
   for (const dir of tmpRoots) fs.rmSync(dir, { recursive: true, force: true })
+  if (ORIGINAL_ARTIFACTS_DIR === undefined) delete process.env.HAI_ARTIFACTS_DIR
+  else process.env.HAI_ARTIFACTS_DIR = ORIGINAL_ARTIFACTS_DIR
 })
 
 const ID = 'art_0123456789abcdef'
-const ENTRY = 'artifacts/landing/index.html'
+const ENTRY = 'landing/index.html'
 
 function req(over: Partial<SnapshotRequest> = {}): SnapshotRequest {
   return {
@@ -303,17 +314,28 @@ test('readImageInfo：png / webp(VP8X) / jpeg 都能读出真实尺寸，垃圾�
 
 // ——————————————————————— ⑤ 缓存目录与索引 ———————————————————————
 
-test('snapshotCacheDir：<ws>/.artifacts/<id>/v<N>/snapshots，非法 id/version 直接抛', () => {
-  assert.equal(snapshotCacheDir('/tmp/ws', ID, 3), '/tmp/ws/.artifacts/art_0123456789abcdef/v3/snapshots')
-  assert.throws(() => snapshotCacheDir('rel/ws', ID, 3))
-  assert.throws(() => snapshotCacheDir('/tmp/ws', 'art_../x', 3))
-  assert.throws(() => snapshotCacheDir('/tmp/ws', ID, 0))
-  assert.throws(() => snapshotCacheDir('/tmp/ws', ID, 1.5))
+test('snapshotCacheDir：<globalRoot>/<id>/v<N>/snapshots，非法 id/version 直接抛', () => {
+  const root = tmpRoot('dir')
+  assert.equal(snapshotCacheDir(ID, 3), path.join(root, ID, 'v3', 'snapshots'))
+  assert.throws(() => snapshotCacheDir('art_../x', 3))
+  assert.throws(() => snapshotCacheDir(ID, 0))
+  assert.throws(() => snapshotCacheDir(ID, 1.5))
+  // 根不可用（空 HOME 且未设 HAI_ARTIFACTS_DIR）时也必须抛，而不是拼出一个相对路径。
+  delete process.env.HAI_ARTIFACTS_DIR
+  const origHome = process.env.HOME
+  process.env.HOME = ''
+  try {
+    assert.throws(() => snapshotCacheDir(ID, 3))
+  } finally {
+    if (origHome === undefined) delete process.env.HOME
+    else process.env.HOME = origHome
+    process.env.HAI_ARTIFACTS_DIR = root
+  }
 })
 
 test('readSnapshotIndex：缺失 / 坏 JSON / 坏条目都不抛，坏条目被丢掉（防止 file 字段越界）', async () => {
-  const ws = tmpWorkspace('index')
-  const dir = snapshotCacheDir(ws, ID, 1)
+  tmpRoot('index')
+  const dir = snapshotCacheDir(ID, 1)
   fs.mkdirSync(dir, { recursive: true })
   assert.deepEqual(readSnapshotIndex(dir), { schema: 1, entries: {} })
 
@@ -346,7 +368,7 @@ function candidate(key: string, bytes: number, lastAccessAt: number, artifactId 
   return {
     key,
     file: `${key.padEnd(16, '0').slice(0, 16)}-393x5000@1.webp`,
-    absPath: `/tmp/ws/.artifacts/${artifactId}/v${version}/snapshots/${key}.webp`,
+    absPath: `/tmp/global-artifacts/${artifactId}/v${version}/snapshots/${key}.webp`,
     bytes,
     lastAccessAt,
     artifactId,
@@ -386,8 +408,8 @@ test('selectOverflowVictims：每产物 200 条，多余的按最旧先删（与
 
 // ——————————————————————— ⑦ prune 落盘（临时目录） ———————————————————————
 
-function seedSnapshot(ws: string, artifactId: string, version: number, key: string, bytes: number, lastAccessAt: number): string {
-  const dir = snapshotCacheDir(ws, artifactId, version)
+function seedSnapshot(artifactId: string, version: number, key: string, bytes: number, lastAccessAt: number): string {
+  const dir = snapshotCacheDir(artifactId, version)
   fs.mkdirSync(dir, { recursive: true })
   const hash = snapshotHash(key)
   const file = snapshotFileName(hash, 393, 5000, 1, 'image/webp')
@@ -402,24 +424,27 @@ function seedSnapshot(ws: string, artifactId: string, version: number, key: stri
   return path.join(dir, file)
 }
 
-test('listSnapshotIndexes：只认 <art_*>/v<N>/snapshots（不扫 blobs / 非版本目录）', () => {
-  const ws = tmpWorkspace('list')
-  seedSnapshot(ws, ID, 1, 'k1', 10, 1)
-  seedSnapshot(ws, ID, 2, 'k2', 10, 2)
-  fs.mkdirSync(path.join(ws, '.artifacts', 'blobs', 'ab'), { recursive: true })
-  fs.mkdirSync(path.join(ws, '.artifacts', 'not-an-artifact', 'v1', 'snapshots'), { recursive: true })
-  const found = listSnapshotIndexes(ws).map((x) => `${x.artifactId}@v${x.version}`).sort()
+test('listSnapshotIndexes：只认全局根下的 <art_*>/v<N>/snapshots（不扫 blobs / 非版本目录）', () => {
+  const root = tmpRoot('list')
+  seedSnapshot(ID, 1, 'k1', 10, 1)
+  seedSnapshot(ID, 2, 'k2', 10, 2)
+  fs.mkdirSync(path.join(root, 'blobs', 'ab'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'not-an-artifact', 'v1', 'snapshots'), { recursive: true })
+  const found = listSnapshotIndexes().map((x) => `${x.artifactId}@v${x.version}`).sort()
   assert.deepEqual(found, [`${ID}@v1`, `${ID}@v2`])
-  assert.deepEqual(listSnapshotIndexes(path.join(ws, 'nowhere')), [])
+  // 根不存在时回空表（不抛）：GC 在没有产物库的机器上也要能跑。
+  process.env.HAI_ARTIFACTS_DIR = path.join(root, 'nowhere')
+  assert.deepEqual(listSnapshotIndexes(), [])
+  process.env.HAI_ARTIFACTS_DIR = root
 })
 
 test('pruneSnapshots：超预算删最旧的、保留 keepKeys、清掉"文件已不在"的索引条目', async () => {
-  const ws = tmpWorkspace('prune')
-  const f1 = seedSnapshot(ws, ID, 1, 'oldest', 400, 100)
-  const f2 = seedSnapshot(ws, ID, 1, 'middle', 400, 200)
-  const f3 = seedSnapshot(ws, ID, 2, 'newest', 400, 300)
+  const root = tmpRoot('prune')
+  const f1 = seedSnapshot(ID, 1, 'oldest', 400, 100)
+  const f2 = seedSnapshot(ID, 1, 'middle', 400, 200)
+  const f3 = seedSnapshot(ID, 2, 'newest', 400, 300)
   // 索引里塞一条文件已经不存在的条目
-  const dir1 = snapshotCacheDir(ws, ID, 1)
+  const dir1 = snapshotCacheDir(ID, 1)
   const index = readSnapshotIndex(dir1)
   index.entries.ghost = { ...index.entries.middle, file: snapshotFileName(snapshotHash('ghost'), 393, 5000, 1, 'image/webp') }
   fs.writeFileSync(path.join(dir1, 'index.json'), JSON.stringify(index))
@@ -427,7 +452,7 @@ test('pruneSnapshots：超预算删最旧的、保留 keepKeys、清掉"文件�
   const foreign = path.join(dir1, 'notes.txt')
   fs.writeFileSync(foreign, 'keep me')
 
-  const kept = await pruneSnapshots(ws, 800, { keepKeys: ['newest'] })
+  const kept = await pruneSnapshots(root, 800, { keepKeys: ['newest'] })
   assert.equal(kept.ok, true)
   if (!kept.ok) return
   // 总 1200，预算 800 → 只需释放 400；最久未访问的 oldest 一条就够（不多删）。
@@ -441,17 +466,23 @@ test('pruneSnapshots：超预算删最旧的、保留 keepKeys、清掉"文件�
   assert.equal(fs.existsSync(foreign), true, '非本服务文件不能删')
   const after = readSnapshotIndex(dir1)
   assert.deepEqual(Object.keys(after.entries).sort(), ['middle'])
-  const afterV2 = readSnapshotIndex(snapshotCacheDir(ws, ID, 2))
+  const afterV2 = readSnapshotIndex(snapshotCacheDir(ID, 2))
   assert.deepEqual(Object.keys(afterV2.entries).sort(), ['newest'])
 })
 
-test('pruneSnapshots：坏 workspace 回 BAD_REQUEST / NOT_FOUND，不抛', async () => {
+test('pruneSnapshots：坏 workspace 回 BAD_REQUEST；全局根不存在回 NOT_FOUND（都不抛）', async () => {
+  const root = tmpRoot('prune-bad')
   const bad = await pruneSnapshots('rel/ws', 1000)
   assert.equal(bad.ok, false)
   if (!bad.ok) assert.equal(bad.code, 'BAD_REQUEST')
-  const missing = await pruneSnapshots('/tmp/definitely-not-here-snapshot-test', 1000)
+  // 空 workspace 放行（读类命令可以不带 workspace）——库位置与 workspace 无关。
+  const emptyWs = await pruneSnapshots('', 1000)
+  assert.equal(emptyWs.ok, true)
+  process.env.HAI_ARTIFACTS_DIR = path.join(root, 'definitely-not-here')
+  const missing = await pruneSnapshots(root, 1000)
   assert.equal(missing.ok, false)
   if (!missing.ok) assert.equal(missing.code, 'NOT_FOUND')
+  process.env.HAI_ARTIFACTS_DIR = root
 })
 
 // ——————————————————————— ⑧ captureSnapshot 的前置拒绝（到这里之前不碰 Electron） ———————————————————————
@@ -462,31 +493,44 @@ test('captureSnapshot：请求非法 → 直接回错误码，不建窗口', asy
   if (!bad.ok) assert.equal(bad.code, 'BAD_REQUEST')
 })
 
-test('captureSnapshot：工作区 / 版本 manifest / 入口源码三种缺失各自给对的码', async () => {
+test('captureSnapshot：全局根 / 版本 manifest / 入口源码三种缺失各自给对的码', async () => {
   const ws = tmpWorkspace('capture')
-  const missingWs = await captureSnapshot(req({ workspace: path.join(ws, 'nope') }))
-  assert.equal(missingWs.ok, false)
-  if (!missingWs.ok) assert.equal(missingWs.code, 'NOT_FOUND')
+  const root = tmpRoot('capture')
+  // 全局根不存在 → NOT_FOUND（workspace 在不在都不影响：库不在工作区里了）。
+  process.env.HAI_ARTIFACTS_DIR = path.join(root, 'nope')
+  const noRoot = await captureSnapshot(req({ workspace: ws }))
+  assert.equal(noRoot.ok, false)
+  if (!noRoot.ok) assert.equal(noRoot.code, 'NOT_FOUND')
+  process.env.HAI_ARTIFACTS_DIR = root
 
-  // 工作区在、版本不在
-  fs.mkdirSync(path.join(ws, '.artifacts', ID, 'v3'), { recursive: true })
+  // 根在、版本不在
+  fs.mkdirSync(path.join(root, ID, 'v3'), { recursive: true })
   const noManifest = await captureSnapshot(req({ workspace: ws }))
   assert.equal(noManifest.ok, false)
   if (!noManifest.ok) assert.equal(noManifest.code, 'NOT_FOUND')
 
   // manifest 在、入口不在这一版
-  fs.writeFileSync(path.join(ws, '.artifacts', ID, 'v3', 'manifest.json'), JSON.stringify({ entry: ENTRY, files: { 'other.html': 'h' } }))
+  fs.writeFileSync(path.join(root, ID, 'v3', 'manifest.json'), JSON.stringify({ entry: ENTRY, files: { 'other.html': 'h' } }))
   const notInVersion = await captureSnapshot(req({ workspace: ws }))
   assert.equal(notInVersion.ok, false)
   if (!notInVersion.ok) assert.equal(notInVersion.code, 'ENTRY_MISSING')
 
   // 入口在这一版、但源码树里没有（钉住的版本还在，源码漂了）→ 也是 ENTRY_MISSING，
   // 但**不建窗口**（不能拿一个 404 页面去截一张"成功"的图）。
-  fs.writeFileSync(path.join(ws, '.artifacts', ID, 'v3', 'manifest.json'), JSON.stringify({ entry: ENTRY, files: { [ENTRY]: 'h' } }))
+  fs.writeFileSync(path.join(root, ID, 'v3', 'manifest.json'), JSON.stringify({ entry: ENTRY, files: { [ENTRY]: 'h' } }))
   const noSource = await captureSnapshot(req({ workspace: ws }))
   assert.equal(noSource.ok, false)
   if (!noSource.ok) assert.equal(noSource.code, 'ENTRY_MISSING')
-  assert.equal(fs.existsSync(snapshotCacheDir(ws, ID, 3)), false, '前置校验失败时不该建缓存目录')
+  assert.equal(fs.existsSync(snapshotCacheDir(ID, 3)), false, '前置校验失败时不该建缓存目录')
+
+  // 源码是软链、真实目标在根外 → ENTRY_OUTSIDE（不让截图去读根外文件）。
+  const outside = tmpWorkspace('outside')
+  fs.writeFileSync(path.join(outside, 'secret.html'), '<html></html>')
+  fs.mkdirSync(path.join(root, ENTRY, '..'), { recursive: true })
+  fs.symlinkSync(path.join(outside, 'secret.html'), path.join(root, ENTRY))
+  const escape = await captureSnapshot(req({ workspace: ws }))
+  assert.equal(escape.ok, false)
+  if (!escape.ok) assert.equal(escape.code, 'ENTRY_OUTSIDE')
 })
 
 // ——————————————————————— ⑨ 通道名不许漂（main.ts ⇄ preload.ts） ———————————————————————

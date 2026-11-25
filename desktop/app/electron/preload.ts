@@ -180,7 +180,7 @@ export interface ArtifactSnapshotRequestWire {
 }
 export interface ArtifactSnapshotReplyWire {
   ok: boolean
-  /** 落盘绝对路径：`<ws>/.artifacts/<id>/v<N>/snapshots/<hash>-<w>x<docH>@<dpr>.<ext>` */
+  /** 落盘绝对路径：`<globalRoot>/<id>/v<N>/snapshots/<hash>-<w>x<docH>@<dpr>.<ext>` */
   path?: string
   /** 仅 ≤1.2MB 的小图带（整页 8MB base64 过 IPC 会卡） */
   dataUrl?: string
@@ -778,7 +778,7 @@ const api = {
   artifactSelectionSet: (req: { session_id: string; workspace?: string; refs: Record<string, unknown>[]; replace?: boolean }) =>
     ipcRenderer.invoke('artifact:selection-set', req) as Promise<ArtifactWriteReplyWire>,
   // 导出（§16）：把某个版本快照写成文件（html / markdown / zip），落在
-  // `<ws>/.artifacts/exports/`。返回绝对路径，前端据此在访达里定位。
+  // `<globalRoot>/exports/`。返回绝对路径，前端据此在访达里定位。
   artifactExport: (req: { workspace: string; id: string; version?: number; format: string }) =>
     ipcRenderer.invoke('artifact:export', req) as Promise<ArtifactExportReplyWire>,
     // Board 导出（P1-8）：与产物导出走不同的 IPC —— 它导的是**画布当前状态**，
@@ -789,13 +789,13 @@ const api = {
   // 会用离屏截图**懒生成**一张再回 dataUrl。force=true 跳过读盘直接重拍。
   artifactCover: (req: { workspace: string; id: string; version?: number; force?: boolean }) =>
     ipcRenderer.invoke('artifact:cover-data', req) as Promise<ArtifactCoverReplyWire>,
-  // 改名 / 删除：workspace 必填（主进程据此定位 `<ws>/.artifacts/`，缺了直接 BAD_REQUEST）。
+  // 改名 / 删除：workspace 必填（bridge 的归属/审计口径；版本库在全局根 `<globalRoot>/`）。
   artifactRename: (req: { workspace: string; id: string; title: string }) =>
     ipcRenderer.invoke('artifact:rename', req) as Promise<ArtifactWriteReplyWire>,
   artifactDelete: (req: { workspace: string; id: string; deleteFiles?: boolean }) =>
     ipcRenderer.invoke('artifact:delete', req) as Promise<ArtifactWriteReplyWire>,
   // 封面**渲染**（离屏截图）——手动/调试入口：正常链路是 artifactCover 在主进程内部
-  // 截图（NOT_FOUND 时懒生成），不经渲染层。outPath 由调用方给（`<ws>/.artifacts/<id>/v<N>/cover.png`），
+  // 截图（NOT_FOUND 时懒生成），不经渲染层。outPath 由调用方给（`<globalRoot>/<id>/v<N>/cover.png`），
   // 主进程只做路径闸 + 写盘 —— 产物 id/版本号的唯一事实源在 bridge 侧。
   artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) =>
     ipcRenderer.invoke('artifact:cover', req) as Promise<{ ok: boolean; path?: string; bytes?: number; width?: number; height?: number; mime?: string; error?: string }>,

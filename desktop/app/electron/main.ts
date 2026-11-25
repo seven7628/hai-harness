@@ -20,6 +20,9 @@ import { isSensitiveFsPath } from './fs-guard'
 // Markdown 预览的本地图片：绝对路径 → data URL（README 里的 <img src="brand/x.svg">）
 import { readImageAsDataUrl } from './read-image'
 import { captureArtifactCover } from './artifact-cover'
+// 全局产物库路径（迁移 §1）：源码、版本库、封面落点都在同一个跨工作区根下。
+// 与 bridge 的 artifacts.DefaultGlobalRoot() 同源（HAI_ARTIFACTS_DIR → $HOME/.go-code/artifacts）。
+import { artifactsRoot, artifactsVersionDir, assertRealPathInside, isInsideDir } from './artifact-paths'
 // 画布单 hot live（P1-A）：整个应用一个 WebContentsView（见 live-layer.ts 的头注释）。
 // 这个模块顶层不 import electron（只 import type），几何/状态机的单测才能跑在纯 Node 里。
 import {
@@ -1996,9 +1999,13 @@ type ArtifactCoverReplyIpc = {
 }
 
 // 产物 id 的形状闸：`art_` + 小写十六进制（artifacts/model.go 的 NewArtifactID）。
-// 主进程会用 id 拼出封面落盘路径（`<ws>/.artifacts/<id>/v<N>/cover.png`），所以必须先
+// 主进程会用 id 拼出封面落盘路径（`<globalRoot>/<id>/v<N>/cover.png`），所以必须先
 // 把 id 限死成"不含路径分隔符"的形状 —— 否则 `id=../../x` 就是一次任意位置写文件。
 // bridge 的 cover_put 也会拒（未知 id → NOT_FOUND），但那时图已经写到盘上了。
+//
+// 与 Phase 1 的全局 id 兼容：新 id = `art_` + sha256(entry) 前 8 位小写十六进制
+// （artifacts/model.go 的 NewGlobalArtifactID），落在 `[a-z0-9]{1,64}` 里；上限 64 位
+// 也给旧 id 留了余量。**不要**放宽成允许 `_`/`-`/`.`：那会让 `..` 与分隔符混进来。
 const ARTIFACT_ID_RE = /^art_[a-z0-9]{1,64}$/
 
 // 封面懒生成队列：**并发 1**（§14.15.8）。
@@ -2017,12 +2024,6 @@ function enqueueArtifactCover<T>(job: () => Promise<T>): Promise<T> {
 // 渲染层也有一张 in-flight 表，但它只挡得住**同一个窗口** —— 两个窗口同时进管理页时，
 // 这里是唯一能避免"同一张图截两遍"的地方。
 const artifactCoverInflight = new Map<string, Promise<ArtifactCoverReplyIpc>>()
-
-// isInsideDir target 是否在 base 之内（含 base 本身）。与 readFsRef 的 containment 同一条判据。
-function isInsideDir(base: string, target: string): boolean {
-  const rel = path.relative(path.resolve(base), path.resolve(target))
-  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel))
-}
 
 // artifactCoverSourceEntry 封面该拍哪个文件。
 //
@@ -2066,13 +2067,16 @@ async function artifactCoverFromStore(workspace: string, id: string, version: nu
 //
 // 四步，每一步的失败都**只影响这一张卡**（调用方拿 ok:false 留占位，列表照常）：
 //   ① artifact_cmd_get 拿入口/类型/版本（主进程不猜产物结构，§5.3）；
-//   ② 离屏截图写进 `<ws>/.artifacts/<id>/v<N>/cover.png`；
+//   ② 离屏截图写进 `<globalRoot>/<id>/v<N>/cover.png`；
 //   ③ artifact_cmd_cover_put 交给版本库记账（CoverVersion/CoverHash 只有 Store 会写）；
 //   ④ 回读一次拿 dataUrl（mime/哈希只该有一份实现：bridge 嗅探字节，不按扩展名猜）。
 //
 // 为什么拍**源码**入口而不是版本 blob：版本库里每个文件是独立 blob（内容寻址、没有目录
 // 结构），`boards/home.html` 里的 `<link href="assets/app.css">` 在那里解析不到 —— 截出来
-// 是一张没有样式的白页。源码目录是唯一能"相对路径都成立"的渲染源。
+// 是一张没有样式的白页。源码目录（`<globalRoot>/<slug>/`）是唯一能"相对路径都成立"的渲染源。
+//
+// 迁移口径（§1）：entry 是**全局根相对**的 posix 路径（`landing/index.html`），源码与
+// 版本库都在 `<globalRoot>` 下 —— 这里不再用 workspace 拼路径（旧 `<ws>/artifacts/` 已废）。
 async function generateArtifactCover(workspace: string, id: string, version: number): Promise<ArtifactCoverReplyIpc> {
   const got = await sendArtifactCommand('artifact_cmd_get', {
     workspace, id, ...(version > 0 ? { version } : {}),
@@ -2086,11 +2090,24 @@ async function generateArtifactCover(workspace: string, id: string, version: num
   const v = typeof d.version === 'number' && d.version > 0 ? d.version : latest > 0 ? latest : version
   if (!entry) return { ok: false, error: '产物没有入口文件，无法生成封面', code: 'ENTRY_MISSING' }
   if (v <= 0) return { ok: false, error: '无法确定产物版本，跳过封面生成', code: 'BAD_REQUEST' }
-  const wsAbs = path.resolve(workspace)
-  const shotAbs = path.resolve(wsAbs, artifactCoverSourceEntry(entry, type, d.boards))
-  if (!isInsideDir(wsAbs, shotAbs)) return { ok: false, error: '入口路径越出工作区', code: 'ENTRY_OUTSIDE' }
-  // 落点必须是 bridge 的 cover_put 认的那个位置（它逐字比对 `<ws>/.artifacts/<id>/v<N>/cover.*`）。
-  const outPath = path.join(wsAbs, '.artifacts', id, `v${v}`, 'cover.png')
+  const rootAbs = artifactsRoot()
+  if (!rootAbs) return { ok: false, error: '无法确定全局产物库根（HOME 未知且未设 HAI_ARTIFACTS_DIR）', code: 'ARTIFACTS_ROOT_UNKNOWN' }
+  const shotAbs = path.resolve(rootAbs, artifactCoverSourceEntry(entry, type, d.boards))
+  if (!isInsideDir(rootAbs, shotAbs)) return { ok: false, error: '入口路径越出全局产物库', code: 'ENTRY_OUTSIDE' }
+  // 字面在根内不等于真实在根内：`<root>/landing/index.html` 可以是软链。截图会真的按
+  // 这个路径读文件，所以交给 Chromium 之前先 realpath 复核（目标不存在时上溯父目录）。
+  try {
+    await assertRealPathInside(rootAbs, shotAbs)
+  } catch {
+    return { ok: false, error: '入口路径经软链越出全局产物库', code: 'ENTRY_OUTSIDE' }
+  }
+  // 落点必须是 bridge 的 cover_put 认的那个位置（Phase 2 逐字比对 `<globalRoot>/<id>/v<N>/cover.*`）。
+  const outPath = path.join(artifactsVersionDir(rootAbs, id, v), 'cover.png')
+  try {
+    await assertRealPathInside(rootAbs, outPath)
+  } catch {
+    return { ok: false, error: '封面落点越出全局产物库', code: 'COVER_UNSAFE' }
+  }
   const shot = await enqueueArtifactCover(() => captureArtifactCover({ entryPath: shotAbs, outPath }))
   if (!shot.ok) return { ok: false, error: `封面生成失败：${shot.error}`, code: 'COVER_FAILED' }
   const put = await sendArtifactCommand('artifact_cmd_cover_put', {
@@ -2819,7 +2836,7 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       files: Array.isArray(data.files) ? data.files.map((x) => String(x)) : [],
     }
   })
-  // 导出（§16）：命令面把文件写到 `<ws>/.artifacts/exports/`，这里只做形状校验与转发。
+  // 导出（§16）：命令面把文件写到 `<globalRoot>/exports/`，这里只做形状校验与转发。
   // format 不在闭集里就**不**发请求（bridge 会回 UNSUPPORTED，但一个本地可判的错不该
   // 白跑一次 IPC + 一条 bridge 往返）。
   ipcMain.handle('artifact:export', async (e, req: { workspace?: string; id?: string; version?: number; format?: string } = {}) => {
@@ -3134,9 +3151,11 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   // 取封面（读盘回 dataUrl；没有就**懒生成**一张）。超时放宽到 60s：旧产物首次进管理页
   // 会截一张图（§14.15.4，并发 1），冷启 chromium 那一下不属于「请求失败」。
   //
-  // workspace 必填：产物命令一律绑定工作区（版本库在 `<ws>/.artifacts/`），缺了它 bridge
-  // 直接 BAD_REQUEST —— 这正是"卡片永远只有 DESIGN 占位"的根因（旧实现没带 workspace，
-  // 于是每次请求都失败，而 UI 只表现为"没封面"）。
+  // workspace 必填：产物命令一律绑定工作区（**审计/归属**用），缺了它 bridge 直接
+  // BAD_REQUEST —— 这正是"卡片永远只有 DESIGN 占位"的根因（旧实现没带 workspace，
+  // 于是每次请求都失败，而 UI 只表现为"没封面"）。注意版本库**不再**在工作区里：
+  // 路径一律由 artifact-paths 的全局根算出，workspace 只透传给 bridge。
+  // 归属信息仍会写进产物 meta（PublishScope），所以这条参数不能省。
   //
   // force=true：跳过读盘直接重拍（「重新生成封面」）。默认 false = 有就返回、没有才生成。
   ipcMain.handle('artifact:cover-data', async (e, req: { workspace?: string; id?: string; version?: number; force?: boolean } = {}) => {
@@ -3188,7 +3207,7 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   // 两条通道刻意分开命名 —— 一个读一个写，混成一个名字迟早有人把写当成读来调。
   //
   // 路径闸（与 §6.7 的 ARTIFACT_STORE_READONLY 同一意图）：渲染结果只许落在
-  // `<ws>/.artifacts/**/cover.*`。缺了这道闸，渲染层的任意一条 IPC 就能往工作区任意位置写
+  // `<globalRoot>/**/cover.*`。缺了这道闸，渲染层的任意一条 IPC 就能往任意位置写
   // 二进制文件 —— 那是把「截图」变成「文件写入原语」。
   ipcMain.handle('artifact:cover', async (e, req: { entryPath?: string; outPath?: string; width?: number; height?: number } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
@@ -3197,8 +3216,9 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     if (!entryPath || !outPath) return { ok: false, error: 'artifact_cover: entryPath / outPath 不能为空' }
     if (!path.isAbsolute(entryPath) || !path.isAbsolute(outPath)) return { ok: false, error: 'artifact_cover: 必须是绝对路径' }
     const normalized = outPath.replaceAll('\\', '/')
-    if (!normalized.includes('/.artifacts/') || !/\.(png|jpg|jpeg)$/i.test(normalized)) {
-      return { ok: false, error: 'artifact_cover: outPath 必须落在 <ws>/.artifacts/**/cover.(png|jpg)' }
+    const root = artifactsRoot()
+    if (!root || !isInsideDir(root, outPath) || !/\.(png|jpg|jpeg)$/i.test(normalized)) {
+      return { ok: false, error: 'artifact_cover: outPath 必须落在全局产物库内的 cover.(png|jpg)' }
     }
     return captureArtifactCover({ entryPath, outPath, ...(req?.width ? { width: req.width } : {}), ...(req?.height ? { height: req.height } : {}) })
   })
@@ -3208,7 +3228,7 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   // 画布节点用它显示"这个宽度下的完整页面"（§1.3 第 1 条：手机页在 cover 里什么都看不到）。
   //
   // 三条通道都**不接受**调用方给的落盘路径：缓存位置由 artifact-snapshot 自己算
-  //（`<ws>/.artifacts/<id>/v<N>/snapshots/`）并逐段校验，越界回 SNAPSHOT_CACHE_UNSAFE。
+  //（`<globalRoot>/<id>/v<N>/snapshots/`）并逐段校验，越界回 SNAPSHOT_CACHE_UNSAFE。
   // 这是与 artifact:cover 的关键差别 —— 那条的 outPath 由调用方给（历史原因，靠字符串
   // 闸兜着），新通道从一开始就不给这个自由度。
   //
