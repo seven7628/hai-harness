@@ -183,6 +183,7 @@
     "test:board-a11y": "node scripts/test-board-a11y.mjs",
     "test:board-gesture": "node scripts/test-board-gesture.mjs",
     "test:board-create": "node scripts/test-board-create.mjs",
+    "test:board-comments": "node scripts/test-board-comments.mjs",
     "test:variant-group": "node scripts/test-variant-group.mjs",
     "test:variant-compare": "node scripts/test-variant-compare.mjs",
     "test:variant-matrix": "node scripts/test-variant-matrix.mjs",

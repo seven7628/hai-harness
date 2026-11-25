@@ -533,13 +533,13 @@ export interface BoardEdge {
 
 export interface BoardDoc {
   /**
-   * 渲染侧永远是**当前** schema（2）。
+   * 渲染侧永远是**当前** schema（3）。
    *
-   * 读入时接受 1 / 2（`boardFromWire`），语义按同一套规则解释 —— 旧文档的节点没有
-   * viewport/groups，等价于"按 frame 尺寸整页截图"。写出时一律 2（计划 §2.3：
-   * 写 2 的最小文档与写 1 等价）。
+   * 读入时接受 1 / 2 / 3（`boardFromWire`），语义按同一套规则解释 —— 旧文档的节点没有
+   * viewport/groups/comments，等价于"按 frame 尺寸整页截图、没有评论"。写出时一律 3
+   * （计划 §2.3 / P2-D 契约 §2：写当前版本的最小文档与写旧版等价）。
    */
-  schema: 2
+  schema: 3
   title: string
   /** 旧白板场景的副标题（画布头部在渲染）。Go 侧 BoardDoc 已保留该可选字段。 */
   subtitle?: string
@@ -547,8 +547,55 @@ export interface BoardDoc {
   nodes: BoardNode[]
   /** 变体组（schema 2）。空数组在读写两侧都归一化为"缺省"。 */
   groups?: VariantGroup[]
+  /** 板级评论（schema 3）。空数组在读写两侧都归一化为"缺省"。 */
+  comments?: BoardComment[]
   edges: BoardEdge[]
 }
+
+/**
+ * 一条板级评论（schema 3，P2-D 契约 §2.2）。
+ *
+ * 钉点用**世界坐标**（x/y）而不是挂在节点上：节点可以删、可以移动，而评论指的是"画布上
+ * 的这个位置"。nodeId 只是添加时的关联信息（恰好选中一个节点才记），不承担定位 ——
+ * 节点被删掉后评论仍然有效，钉点不动。
+ *
+ * createdAt / resolvedAt 是 epoch 毫秒整数；resolvedAt 缺省 = 未解决（不另设 bool，
+ * 两份真值会漂移）。钉点编号按 createdAt 升序。
+ */
+export interface BoardComment {
+  /** 1..64 个 [A-Za-z0-9_-]，同一块板内唯一。 */
+  id: string
+  /** 钉点左上角的世界坐标（有限，|v| ≤ 1e7）。 */
+  x: number
+  y: number
+  /** 可选锚点：添加时恰好选中 1 个节点才记。节点删了也不影响这条评论。 */
+  nodeId?: string
+  /** 正文 1..2000 字符（trim 后非空）。 */
+  body: string
+  /** 作者名 ≤ 80 字符；空串归一化为缺省。 */
+  author?: string
+  /** 创建时间（epoch ms 整数 > 0）。 */
+  createdAt: number
+  /** 解决时间（epoch ms 整数 > 0）；缺省 = 未解决。 */
+  resolvedAt?: number
+}
+
+// —— 评论的上限（与 Go 侧 artifacts/board.go 的 boardMaxComment* 一一对应）——
+//
+// 两边必须同时改：一侧放宽、另一侧没改 = 前端认为能存、bridge 回 BOARD_INVALID，
+// 用户写的东西在保存那一刻才失败（最糟的失败时机）。
+/** 一块板最多几条评论（契约 §2.2）。 */
+export const BOARD_MAX_COMMENTS = 200
+/** 正文上限（按字符计）。 */
+export const BOARD_COMMENT_BODY_MAX = 2000
+/** 作者名上限。 */
+export const BOARD_COMMENT_AUTHOR_MAX = 80
+/** 评论 id 长度上限。 */
+export const BOARD_COMMENT_ID_MAX = 64
+/** 钉点坐标绝对值上限（1e7）。 */
+export const BOARD_COMMENT_COORD_MAX = 1e7
+/** 评论 id 的字符集：进 DOM 的 data 属性与选择器，所以限制成这套（同 Go 侧）。 */
+export const BOARD_COMMENT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
 
 /**
  * board.json 的节点形状（线上形状）。
@@ -563,26 +610,43 @@ export type BoardWireNode =
   | Omit<BoardElement, 'x' | 'y' | 'w' | 'h' | 'type'> & { frame: BoardFrame }
 
 export interface BoardWireDoc {
-  schema: 2
+  schema: 3
   title: string
   subtitle?: string
   viewport?: BoardViewport
   nodes: BoardWireNode[]
   groups?: VariantGroup[]
+  comments?: BoardComment[]
   edges: BoardEdge[]
 }
 
 /**
  * board.json 的 schema 版本：**写**永远是这一版。
  *
- * 读接受 1 / 2（旧板必须继续打开，渲染 diff 为空）；写 2 是为了 viewport / label /
- * groups。与 Go 的 boardSchema 必须同时升级 —— 一侧先升，另一侧会按 BOARD_INVALID
- * 拒绝整份文档（这正是 P0-A / P0-C 要一起合入的原因）。
+ * 读接受 1 / 2 / 3（旧板必须继续打开，渲染 diff 为空）；写 3 是为了 viewport / label /
+ * groups / comments。与 Go 的 BoardSchema 必须同时升级 —— 一侧先升，另一侧会按
+ * BOARD_INVALID 拒绝整份文档（这正是 P0-A / P0-C / P2-D 要一起合入的原因）。
  */
-export const BOARD_SCHEMA = 2
+export const BOARD_SCHEMA = 3
+
+/** 最老的、仍能读的 schema（schema 1）：没有 viewport / groups / comments。 */
+export const BOARD_SCHEMA_LEGACY = 1
+
+/** 变体组 / 节点视口进入 schema 的版本（schema 2）。 */
+export const BOARD_SCHEMA_GROUPS = 2
+
+/**
+ * 评论进入 schema 的版本（schema 3）。
+ *
+ * 单独一个常量，而不是拿 `BOARD_SCHEMA` 当阈值：schema < 3 的文档里出现 comments 必须
+ * **拒**（契约 §2：旧 schema 带新字段 = 坏文档，fail closed）。判断写成
+ * `schema < BOARD_SCHEMA_COMMENTS` 之后，将来升到 4 时这条闸口不会跟着抬高 —— 那时
+ * "schema 3 带 comments" 是合法文档，只有 1/2 才是"不该有评论的旧板"。
+ */
+export const BOARD_SCHEMA_COMMENTS = 3
 
 /** 能被当前构建读懂的 schema（读入后一律归一化成 BOARD_SCHEMA）。 */
-export const BOARD_READABLE_SCHEMAS: readonly number[] = Object.freeze([1, 2])
+export const BOARD_READABLE_SCHEMAS: readonly number[] = Object.freeze([1, 2, 3])
 
 /** 空白板：新建 Board 的起点（也是 store 在场景到达前的占位）。 */
 export function emptyBoard(): BoardDoc {
@@ -722,6 +786,9 @@ export function boardToWire(board: BoardDoc): BoardWireDoc {
     ...(board.viewport ? { viewport: { ...board.viewport } } : {}),
     nodes,
     ...(board.groups && board.groups.length ? { groups: board.groups.map(writeGroup) } : {}),
+    // 空 comments 按缺省省略（契约 §2.2）：删掉最后一条评论后，文档要与"从来没有评论"
+    // 逐字节相同，否则每次"加一条再删掉"都会在历史里留下一个空字段的假 diff。
+    ...(board.comments && board.comments.length ? { comments: board.comments.map(writeComment) } : {}),
     // edges 没有 type；显式拷贝，避免把未来加的渲染字段带进 Go 的 fail-closed 校验。
     edges: board.edges.map((e) => ({
       id: e.id,
@@ -730,6 +797,25 @@ export function boardToWire(board: BoardDoc): BoardWireDoc {
       ...(e.label !== undefined ? { label: e.label } : {}),
       ...(e.dashed !== undefined ? { dashed: e.dashed } : {}),
     })),
+  }
+}
+
+/**
+ * 评论的线上形状：显式拷贝。
+ *
+ * 行内展开会把将来加的渲染态字段（比如"正在编辑"）写进用户的文档，而 Go 侧
+ * DisallowUnknownFields 会把那份文档判成坏文档 —— 所以这里逐个字段列。
+ */
+function writeComment(c: BoardComment): BoardComment {
+  return {
+    id: c.id,
+    x: c.x,
+    y: c.y,
+    ...(c.nodeId ? { nodeId: c.nodeId } : {}),
+    body: c.body,
+    ...(c.author ? { author: c.author } : {}),
+    createdAt: c.createdAt,
+    ...(c.resolvedAt !== undefined ? { resolvedAt: c.resolvedAt } : {}),
   }
 }
 
@@ -761,10 +847,17 @@ function writeArtifactRef(ref: BoardArtifactRef): BoardArtifactRef {
  */
 export function boardFromWire(raw: unknown): BoardDoc | null {
   if (!isRecord(raw)) return null
-  // schema 1 = 旧文档（没有 viewport/groups），schema 2 = 本期。更高版本一律 fail closed：
-  // 画出半块板比"这块板需要更新版本"更糟（错误发生在用户点了保存之后）。
-  const legacy = raw.schema === 1
-  if (!legacy && raw.schema !== BOARD_SCHEMA) return null
+  // 读 1 / 2 / 3，写 3。更高版本一律 fail closed：画出半块板比"这块板需要更新版本"更糟
+  // （错误发生在用户点了保存之后）。三档的差别只是**多了哪些可选字段**：
+  //   · 1：没有 viewport / groups / comments；
+  //   · 2：有 viewport / groups，没有 comments；
+  //   · 3：当前形状。
+  const schema = raw.schema
+  if (typeof schema !== 'number' || !BOARD_READABLE_SCHEMAS.includes(schema)) return null
+  const legacy = schema === BOARD_SCHEMA_LEGACY
+  // schema < 3 的文档里出现 comments 必须拒（Go 侧同一口径）：它声明自己是旧版本、内容
+  // 却是新版本，只可能是坏数据或有人手改过 schema 号。空数组一样拒 —— 判据是"字段存在"。
+  if (schema < BOARD_SCHEMA_COMMENTS && raw.comments !== undefined) return null
   // P0-A 的契约：schema 1 **不许**出现 schema 2 的专有字段（groups / artifact.viewport /
   // artifact.label / node.variant）。旧客户端写的字段出现在旧 schema 里只可能是坏数据或
   // 有人手改过 schema 号；按未知形状处理（整份拒绝）比"读进来再按 2 写回去"安全 ——
@@ -837,6 +930,9 @@ export function boardFromWire(raw: unknown): BoardDoc | null {
   if (raw.groups !== undefined && !groups) return null
   // 空数组归一化成"缺省"：写出时省略空数组，读回再写才稳定（往返相等）。
   const keptGroups = groups && groups.length ? groups : undefined
+  const comments = raw.comments === undefined ? undefined : readComments(raw.comments)
+  if (raw.comments !== undefined && !comments) return null
+  const keptComments = comments && comments.length ? comments : undefined
   return {
     schema: BOARD_SCHEMA,
     title: typeof raw.title === 'string' ? raw.title : '',
@@ -844,7 +940,61 @@ export function boardFromWire(raw: unknown): BoardDoc | null {
     ...(viewport ? { viewport } : {}),
     nodes,
     ...(keptGroups ? { groups: keptGroups } : {}),
+    ...(keptComments ? { comments: keptComments } : {}),
     edges,
+  }
+}
+
+/**
+ * 评论数组的线上 → 渲染侧（null = 这份文档坏了）。
+ *
+ * 与 Go 的 validateBoardComments 逐条对齐：任何一条不合规就整份拒绝（fail closed）——
+ * 悄悄丢掉一条坏评论等于让用户以为"我写的东西没了"，而它其实是文档坏了。
+ */
+function readComments(v: unknown): BoardComment[] | null {
+  if (!Array.isArray(v)) return null
+  if (v.length > BOARD_MAX_COMMENTS) return null
+  const out: BoardComment[] = []
+  const ids = new Set<string>()
+  for (const item of v) {
+    const c = parseBoardComment(item)
+    if (!c || ids.has(c.id)) return null
+    ids.add(c.id)
+    out.push(c)
+  }
+  return out
+}
+
+/** 单条评论的线上 → 渲染侧（null = 这条不合规）。 */
+export function parseBoardComment(v: unknown): BoardComment | null {
+  if (!isRecord(v)) return null
+  const { id, x, y, body, createdAt } = v
+  if (typeof id !== 'string' || !BOARD_COMMENT_ID_RE.test(id)) return null
+  if (!isFiniteNumber(x) || !isFiniteNumber(y)) return null
+  if (Math.abs(x) > BOARD_COMMENT_COORD_MAX || Math.abs(y) > BOARD_COMMENT_COORD_MAX) return null
+  if (typeof body !== 'string') return null
+  const text = body.trim()
+  if (!text || [...text].length > BOARD_COMMENT_BODY_MAX) return null
+  if (!isFiniteNumber(createdAt) || !Number.isInteger(createdAt) || createdAt <= 0) return null
+  if (v.nodeId !== undefined && typeof v.nodeId !== 'string') return null
+  if (v.author !== undefined && typeof v.author !== 'string') return null
+  const author = typeof v.author === 'string' ? v.author.trim() : ''
+  if ([...author].length > BOARD_COMMENT_AUTHOR_MAX) return null
+  let resolvedAt: number | undefined
+  if (v.resolvedAt !== undefined) {
+    if (!isFiniteNumber(v.resolvedAt) || !Number.isInteger(v.resolvedAt) || v.resolvedAt <= 0) return null
+    resolvedAt = v.resolvedAt
+  }
+  const nodeId = typeof v.nodeId === 'string' ? v.nodeId.trim() : ''
+  return {
+    id,
+    x,
+    y,
+    ...(nodeId ? { nodeId } : {}),
+    body: text,
+    ...(author ? { author } : {}),
+    createdAt,
+    ...(resolvedAt !== undefined ? { resolvedAt } : {}),
   }
 }
 
