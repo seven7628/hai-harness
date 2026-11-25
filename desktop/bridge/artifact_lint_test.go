@@ -15,8 +15,9 @@ import (
 // lintDesignFixture 两块板的 design 产物，home 板带一处硬编码颜色。
 func lintDesignFixture(t *testing.T) string {
 	t.Helper()
+	root := artifactTestRoot(t)
 	ws := designStudioFixture(t)
-	writeArtifactFile(t, ws, "artifacts/studio/boards/home.html",
+	writeArtifactFile(t, root, "studio/boards/home.html",
 		"<!DOCTYPE html>\n<html><body>\n<h1 style=\"color: #ff0000\">Hello</h1>\n</body></html>\n")
 	return ws
 }
@@ -58,7 +59,7 @@ func TestArtifactLintCommand(t *testing.T) {
 	for _, raw := range issues {
 		is, _ := raw.(map[string]any)
 		rules[is["rule"].(string)] = true
-		if is["file"] != "artifacts/studio/boards/home.html" || is["line"] == nil || is["snippet"] == nil {
+		if is["file"] != "studio/boards/home.html" || is["line"] == nil || is["snippet"] == nil {
 			t.Fatalf("issue 字段不全: %v", is)
 		}
 	}
@@ -84,10 +85,11 @@ func TestArtifactLintCommand(t *testing.T) {
 // TestArtifactLintTokens 版本里的 design-system.json 会豁免 token 值（不报 L1/L2/L6）。
 func TestArtifactLintTokens(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := designStudioFixture(t)
-	writeArtifactFile(t, ws, "artifacts/studio/boards/home.html",
+	writeArtifactFile(t, root, "studio/boards/home.html",
 		"<!DOCTYPE html>\n<html><body>\n<h1 style=\"color: var(--color-bg); padding: 16px\">Hello</h1>\n</body></html>\n")
-	writeArtifactFile(t, ws, "artifacts/studio/design-system.json",
+	writeArtifactFile(t, root, "studio/design-system.json",
 		`{"schema":1,"tokens":{"color":{"bg":"#0f1115"},"spacing":{"md":"16px"}}}`)
 	id, _ := publishDesignStudio(t, m, buf, ws, designStudioEntry)
 
@@ -108,9 +110,9 @@ func TestArtifactLintTokens(t *testing.T) {
 // TestArtifactLintErrors 非 design / 缺产物 / 缺版本 / 缺 id 各自的稳定码。
 func TestArtifactLintErrors(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, _ := artifactWorkspaceFixture(t)
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 	docID, _ := pub["artifact_id"].(string)
 
@@ -161,9 +163,9 @@ func TestArtifactPublishAndGetCarryLint(t *testing.T) {
 	}
 
 	// 非 design 发布不带 lint（前端不渲染这一块）。
-	plain := artifactWorkspaceFixture(t)
+	plain, _ := artifactWorkspaceFixture(t)
 	ppub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": plain, "entry": "artifacts/landing/index.html",
+		"workspace": plain, "entry": "landing/index.html",
 	}))
 	if _, has := ppub["lint"]; has {
 		t.Fatalf("非 design 发布不该带 lint: %v", ppub)

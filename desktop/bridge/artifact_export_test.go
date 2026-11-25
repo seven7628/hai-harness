@@ -22,7 +22,8 @@ import (
 // exportFixture 写一个"被预览宿主注入过"的产物目录并发布它。
 func exportFixture(t *testing.T, m *manager, buf *syncBuf, ws string) string {
 	t.Helper()
-	writeArtifactFile(t, ws, "artifacts/landing/index.html", `<!doctype html>
+	root := artifactTestRoot(t)
+	writeArtifactFile(t, root, "landing/index.html", `<!doctype html>
 <html><head>
 <base href="/preview/">
 <link rel="stylesheet" href="style.css">
@@ -30,15 +31,15 @@ func exportFixture(t *testing.T, m *manager, buf *syncBuf, ws string) string {
 <script src="app.js"></script>
 </head>
 <body><h1>Landing</h1>
-<div data-src="artifacts/landing/index.html" data-nid="n_ab12cd">
+<div data-src="landing/index.html" data-nid="n_ab12cd">
 <img src="logo.png" data-nid="n_zz99zz" alt="logo">
 </div>
 </body></html>`)
-	writeArtifactFile(t, ws, "artifacts/landing/style.css", "h1{color:#333}")
-	writeArtifactFile(t, ws, "artifacts/landing/app.js", `console.log("ok");`)
-	writeArtifactFile(t, ws, "artifacts/landing/logo.png", "PNG-LOGO")
+	writeArtifactFile(t, root, "landing/style.css", "h1{color:#333}")
+	writeArtifactFile(t, root, "landing/app.js", `console.log("ok");`)
+	writeArtifactFile(t, root, "landing/logo.png", "PNG-LOGO")
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 	id, _ := pub["artifact_id"].(string)
 	if id == "" {
@@ -51,20 +52,23 @@ func exportFixture(t *testing.T, m *manager, buf *syncBuf, ws string) string {
 // 内容符合各自格式的契约。
 func TestArtifactCmdExportFormats(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := t.TempDir()
 	id := exportFixture(t, m, buf, ws)
-	exportsDir := filepath.Join(ws, ".artifacts", "exports")
+	exportsDir := filepath.Join(root, "exports")
+	// 全局库：每个产物版本一个子目录（跨工作区同名标题不互相覆盖）。
+	versionDir := filepath.Join(exportsDir, id+"-v1")
 
 	// §16.2 约束 1：导出只读版本快照 —— 发布后改源码，导出内容不变。
-	writeArtifactFile(t, ws, "artifacts/landing/index.html", "<h1>CHANGED-AFTER-PUBLISH</h1>")
+	writeArtifactFile(t, root, "landing/index.html", "<h1>CHANGED-AFTER-PUBLISH</h1>")
 
 	t.Run("html", func(t *testing.T) {
 		data := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_export", map[string]any{
 			"workspace": ws, "id": id, "format": "html",
 		}))
 		path, _ := data["path"].(string)
-		if !filepath.IsAbs(path) || filepath.Dir(path) != exportsDir {
-			t.Fatalf("path = %q, want absolute path under %q", path, exportsDir)
+		if !filepath.IsAbs(path) || filepath.Dir(path) != versionDir {
+			t.Fatalf("path = %q, want absolute path under %q", path, versionDir)
 		}
 		if base := filepath.Base(path); !strings.HasPrefix(base, "landing-") || filepath.Ext(base) != ".html" {
 			t.Fatalf("文件名不符 <title>-<versionShort>.html: %q", base)
@@ -101,7 +105,7 @@ func TestArtifactCmdExportFormats(t *testing.T) {
 			"workspace": ws, "id": id, "format": "markdown",
 		}))
 		path, _ := data["path"].(string)
-		if filepath.Ext(path) != ".md" || filepath.Dir(path) != exportsDir {
+		if filepath.Ext(path) != ".md" || filepath.Dir(path) != versionDir {
 			t.Fatalf("markdown 落点不对: %q", path)
 		}
 		// 约束 3：HTML 入口转 Markdown 是有损的，warnings 必须非空（且是数组，不是 null）。
@@ -126,7 +130,7 @@ func TestArtifactCmdExportFormats(t *testing.T) {
 			"workspace": ws, "id": id, "format": "zip",
 		}))
 		path, _ := data["path"].(string)
-		if filepath.Ext(path) != ".zip" || filepath.Dir(path) != exportsDir {
+		if filepath.Ext(path) != ".zip" || filepath.Dir(path) != versionDir {
 			t.Fatalf("zip 落点不对: %q", path)
 		}
 		zr, err := zip.OpenReader(path)
@@ -165,6 +169,7 @@ func TestArtifactCmdExportFormats(t *testing.T) {
 // TestArtifactCmdExportErrors 三条错误分支的 code 必须稳定（前端只按 code 分支）。
 func TestArtifactCmdExportErrors(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := t.TempDir()
 	id := exportFixture(t, m, buf, ws)
 
@@ -201,7 +206,7 @@ func TestArtifactCmdExportErrors(t *testing.T) {
 		})
 	}
 	// 失败路径不得留下半成品：exports/ 在成功导出前不该有任何文件。
-	entries, err := os.ReadDir(filepath.Join(ws, ".artifacts", "exports"))
+	entries, err := os.ReadDir(filepath.Join(root, "exports"))
 	if err == nil && len(entries) != 0 {
 		t.Fatalf("失败分支留下了文件: %v", entries)
 	}

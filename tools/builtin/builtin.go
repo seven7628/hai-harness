@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/seven7628/hai-harness/artifacts"
 	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/sandbox"
 	"github.com/seven7628/hai-harness/tools"
@@ -39,6 +40,12 @@ type FileTools struct {
 	// nil 保留（NewFileTools）：库默认行为一字不变 —— 不接状态就没有"会话级 cwd"
 	// 这件事，既有调用方（测试、独立使用）行为完全一致。
 	wd *workdir.State
+
+	// artifactsRoot 全局产物根（绝对路径；空 = 未接线）。产物**源码**在
+	// `<artifactsRoot>/<slug>/...`，库内部状态（index.json/idx/blobs/scratch/exports/
+	// LOCK/art_*）由 denyArtifactStorePath 拒绝 —— 两件事必须分开判：源码是模型的
+	// 正经写面（迁移契约 §5），库内部私有格式不是。
+	artifactsRoot string
 
 	// binaryHint 可选钩子：read_file 判出「二进制、不可解码为文本/图片」时，产出错误
 	// 提示末尾的「下一步怎么办」句（参数 = 文件路径，宿主可按扩展名细分格式）。宿主按
@@ -102,6 +109,15 @@ func (f *FileTools) WithPostRead(fn func(context.Context, string) (string, error
 // 而模型毫不知情。
 func (f *FileTools) WithPostWrite(fn func(context.Context, string) (string, error)) *FileTools {
 	f.postWrite = fn
+	return f
+}
+
+// WithArtifactsRoot 注入全局产物根（`$HOME/.go-code/artifacts` 或 `$HAI_ARTIFACTS_DIR`）。
+//
+// 只有注入了它，文件工具才把 `<root>/<slug>/...` 当作可读写面；不注入时
+// `~/.go-code` 的整段保护照旧生效（Hub 等没有全局写权限的装配不该拿到它）。
+func (f *FileTools) WithArtifactsRoot(root string) *FileTools {
+	f.artifactsRoot = strings.TrimSpace(root)
 	return f
 }
 
@@ -288,10 +304,21 @@ func (f *FileTools) resolveFor(ctx context.Context, raw string, op PathOp) (stri
 	if base != "" && f.root != "" && p != f.root && !strings.HasPrefix(p, f.root+string(os.PathSeparator)) {
 		return "", fmt.Errorf("path %q escapes workspace root %q", raw, f.root)
 	}
-	if err := denyHarnessConfigPath(p, op); err != nil {
+	if f.withinArtifactsRoot(p) {
+		// 全局产物库（`<artifactsRoot>` 整棵子树）住在 ~/.go-code 之下：先绕过"配置目录
+		// 保护"，再交给下面的库内部闸判定（源码放行 / index.json 等拒绝）。顺序不能反：
+		// 反过来库内部文件会先撞上"受保护配置目录"，错误码就变成另一档了。
+		// 硬链接桥仍然否决（子树里的名字不能与受保护配置文件共享 inode）。
+		if home, herr := os.UserHomeDir(); herr == nil {
+			if isHardlinkToProtected(p, filepath.Join(home, ".go-code")) {
+				return "", fmt.Errorf("path %q is a hard link to a protected go-code config file", p)
+			}
+		}
+	} else if err := denyHarnessConfigPath(p, op); err != nil {
 		return "", err
 	}
-	// 版本库闸（M18）：<root>/.artifacts/ 对**读写都**拒绝。
+	// 版本库闸（M18）：库内部文件（index.json / idx / blobs / scratch / exports /
+	// LOCK / art_*）对**读写都**拒绝；产物源码照常放行。
 	//
 	// 为什么读也拒绝：blobs/<hash> 是二进制、manifest.json 是我们自己的私有格式，
 	// 模型读它们只能培养出"自己解析宿主私有格式"的耦合；需要的信息一律由
@@ -299,7 +326,7 @@ func (f *FileTools) resolveFor(ctx context.Context, raw string, op PathOp) (stri
 	//
 	// 放在 resolveFor（而不是 evaluate 两个分支各写一次）是刻意的：读/写两条路
 	// 唯一的区别就是 op，判定必须共用同一份实现 —— 与 denyHarnessConfigPath 同因。
-	if err := denyArtifactStorePath(f.root, p, op); err != nil {
+	if err := denyArtifactStorePath(f.artifactsRoot, p, op); err != nil {
 		return "", err
 	}
 	return p, nil
@@ -311,7 +338,7 @@ func (f *FileTools) resolveFor(ctx context.Context, raw string, op PathOp) (stri
 // 界面/日志/测试只该按 code 分支，不该解析文案。
 const ArtifactStoreReadOnlyCode = "ARTIFACT_STORE_READONLY"
 
-// ArtifactStoreReadOnlyError 目标落在 `<ws>/.artifacts/` 时的错误。
+// ArtifactStoreReadOnlyError 目标落在全局产物库**内部**时的错误。
 //
 // 独立类型（而不是 fmt.Errorf 一个字符串）是为了让上层能 errors.As 出"这是版本库闸"
 // —— 它和"越界""受保护配置目录"是三种不同的用户可见语义（403 各有各的说法）。
@@ -326,9 +353,10 @@ func (e *ArtifactStoreReadOnlyError) Error() string {
 	if e.Op == PathWrite {
 		action = "modify"
 	}
-	return fmt.Sprintf("ARTIFACT_STORE_READONLY: refusing to %s %q: the artifact version store (.artifacts/) "+
-		"is managed by the harness and cannot be read or written directly — use the artifact_* tools "+
-		"(artifact_publish / artifact_versions_get / artifact_source_get) instead", action, e.Path)
+	return fmt.Sprintf("ARTIFACT_STORE_READONLY: refusing to %s %q: the artifact store's internal files "+
+		"(index.json / idx / blobs / scratch / exports / LOCK / art_*) are managed by the harness and cannot be "+
+		"read or written directly — write artifact SOURCE under <artifacts root>/<slug>/... and use the "+
+		"artifact_* tools (artifact_publish / source_get / artifact_edit) instead", action, e.Path)
 }
 
 // Code 供上层直接取错误码（空实现会让调用方重新 parse 文案）。
@@ -340,39 +368,88 @@ func (e *ArtifactStoreReadOnlyError) Is(target error) bool { return target == Er
 // ErrArtifactStoreReadOnly 版本库闸的哨兵（errors.Is 判类用）。
 var ErrArtifactStoreReadOnly = errors.New("ARTIFACT_STORE_READONLY")
 
-// denyArtifactStorePath 判定「目标是否落在工作区的版本库 <root>/.artifacts/ 内」。
+// withinArtifactsRoot 目标是否在全局产物根里（**库内部与源码都算**）。
 //
-// 为什么独立于 denyHarnessConfigPath：那一条保护的是 **home 下**的 ~/.go-code（宿主
-// 自身配置/密钥），本条保护的是**工作区内**的 `.artifacts/`。两者的放行子树、错误码、
-// 文案全不同，混在一个函数里迟早有一档被另一档的放行名单覆盖。
-//
-// 两个判据都要用（只做词法会被软链接桥绕过）：
-//   - 词法：Clean 后的绝对路径是否在 store 下（挡住 ../ 与拼写形态）；
-//   - 真实路径：对最深的已存在祖先 EvalSymlinks 后再判（挡住 `ln -s .artifacts x`）。
-//
-// root 与目标本身可能都在软链接世界里（macOS 上 /tmp → /private/tmp），所以两侧
-// 都要按"原样 + 真实"各算一份 store 根。
-func denyArtifactStorePath(root, abs string, op PathOp) error {
-	if root == "" || abs == "" {
-		return nil
+// 这一档只决定"要不要跳过 ~/.go-code 的配置保护"：跳过之后由 denyArtifactStorePath
+// 区分源码（放行）与库内部（拒绝）。两档分开，错误码才不会互相污染。
+func (f *FileTools) withinArtifactsRoot(abs string) bool {
+	if f.artifactsRoot == "" || abs == "" {
+		return false
 	}
+	cleanRoot, cleanAbs := filepath.Clean(f.artifactsRoot), filepath.Clean(abs)
+	if cleanAbs == cleanRoot || resolveRealTarget(cleanAbs) == resolveRealTarget(cleanRoot) {
+		return true
+	}
+	_, ok := relUnderArtifactsRoot(f.artifactsRoot, abs)
+	return ok
+}
+
+// relUnderArtifactsRoot 目标相对全局根的 posix 路径（词法 + 真实路径两侧都判）。
+//
+// 与 denyArtifactStorePath 共用：只做词法会被软链接桥绕过（`ln -s ~/.go-code/artifacts x`
+// 之后写 `x/landing/index.html` 是同一个文件），所以两边的基准都要按"原样 + 真实"各算一份。
+func relUnderArtifactsRoot(root, abs string) (string, bool) {
 	cleanRoot := filepath.Clean(root)
-	candidates := []string{filepath.Join(cleanRoot, ".artifacts")}
+	candidates := []string{cleanRoot}
 	if realRoot := resolveRealTarget(cleanRoot); realRoot != cleanRoot {
-		candidates = append(candidates, filepath.Join(realRoot, ".artifacts"))
+		candidates = append(candidates, realRoot)
 	}
 	targets := []string{filepath.Clean(abs)}
 	if real := resolveRealTarget(abs); real != targets[0] {
 		targets = append(targets, real)
 	}
-	for _, store := range candidates {
+	for _, base := range candidates {
 		for _, t := range targets {
-			if t == store || strings.HasPrefix(t, store+string(filepath.Separator)) {
-				return &ArtifactStoreReadOnlyError{Path: abs, Op: op}
+			if t == base {
+				return "", false // 全局根本身不是产物
 			}
+			if !strings.HasPrefix(t, base+string(filepath.Separator)) {
+				continue
+			}
+			rel, err := filepath.Rel(base, t)
+			if err != nil {
+				continue
+			}
+			slashed := filepath.ToSlash(rel)
+			if slashed == ".." || strings.HasPrefix(slashed, "../") {
+				continue
+			}
+			return slashed, true
 		}
 	}
-	return nil
+	return "", false
+}
+
+// denyArtifactStorePath 判定「目标是否落在全局产物库的**内部**」。
+//
+// Phase 2 之后库根是全局的（`$HOME/.go-code/artifacts`），根下同时住着两类东西：
+//   - 产物源码 `<root>/<slug>/...`：模型用 write_file/edit_file 读写（迁移契约 §5）；
+//   - 库内部：index.json / index.journal / idx/ / blobs/ / scratch/ / exports/ /
+//     LOCK / art_<id>/ —— 私有格式与写序，直接读写只会绕开版本库的唯一写入者。
+//
+// 所以判据是"在根下但**不是**合法 entry"：保留名、单层文件、`art_` 前缀、`.` 开头都被
+// artifacts.ValidateArtifactEntry 拒绝（它是 slug/保留名的唯一实现，这里不再抄一份）。
+//
+// 两个判据都要用（只做词法会被软链接桥绕过）：
+//   - 词法：Clean 后的绝对路径是否在根下；
+//   - 真实路径：对最深的已存在祖先 EvalSymlinks 后再判。
+func denyArtifactStorePath(root, abs string, op PathOp) error {
+	if root == "" || abs == "" {
+		return nil
+	}
+	// 库根本身（列目录/直接写同名文件）也属于内部：它下面是 index.json 与 blobs。
+	cleanRoot, cleanAbs := filepath.Clean(root), filepath.Clean(abs)
+	if cleanAbs == cleanRoot || resolveRealTarget(cleanAbs) == resolveRealTarget(cleanRoot) {
+		return &ArtifactStoreReadOnlyError{Path: abs, Op: op}
+	}
+	rel, ok := relUnderArtifactsRoot(root, abs)
+	if !ok {
+		return nil // 不在全局根下：这条闸不管（工作区/别处另有边界）
+	}
+	if artifacts.ValidateArtifactEntry(rel) == nil {
+		return nil // 产物源码：放行
+	}
+	return &ArtifactStoreReadOnlyError{Path: abs, Op: op}
 }
 
 // WorkdirState 暴露本工具集使用的会话级 cwd 状态（tools.WorkdirAware）。

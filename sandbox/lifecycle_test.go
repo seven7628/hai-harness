@@ -118,7 +118,7 @@ func TestBackgroundProcessSurvivesCommandReap(t *testing.T) {
 	logFile := filepath.Join(dir, "bg.log")
 
 	proc, err := NoSandbox{}.StartBackground(context.Background(), ExecSpec{
-		Command:      "echo $$ > " + pidFile + "; sleep 30",
+		Command:       "echo $$ > " + pidFile + "; sleep 30",
 		BackgroundLog: logFile,
 	})
 	if err != nil {
@@ -151,7 +151,7 @@ func TestShutdownKillsBackgroundsAndLiveGroups(t *testing.T) {
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "bg.pid")
 	proc, err := NoSandbox{}.StartBackground(context.Background(), ExecSpec{
-		Command:      "echo $$ > " + pidFile + "; sleep 30",
+		Command:       "echo $$ > " + pidFile + "; sleep 30",
 		BackgroundLog: filepath.Join(dir, "bg.log"),
 	})
 	if err != nil {

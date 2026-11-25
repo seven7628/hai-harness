@@ -53,11 +53,13 @@ after(() => {
 })
 
 const ID = 'art_0123456789abcdef'
-const ENTRY = 'artifacts/landing/index.html'
+const ENTRY = 'landing/index.html'
+const ROOT = '/tmp/ws-root'
 
 function req(over: Partial<SnapshotRequest> = {}): SnapshotRequest {
   return {
     workspace: '/tmp/ws',
+    artifactsRoot: ROOT,
     artifactId: ID,
     version: 3,
     entry: ENTRY,
@@ -303,8 +305,8 @@ test('readImageInfo：png / webp(VP8X) / jpeg 都能读出真实尺寸，垃圾�
 
 // ——————————————————————— ⑤ 缓存目录与索引 ———————————————————————
 
-test('snapshotCacheDir：<ws>/.artifacts/<id>/v<N>/snapshots，非法 id/version 直接抛', () => {
-  assert.equal(snapshotCacheDir('/tmp/ws', ID, 3), '/tmp/ws/.artifacts/art_0123456789abcdef/v3/snapshots')
+test('snapshotCacheDir：<artifactsRoot>/<id>/v<N>/snapshots，非法 id/version 直接抛', () => {
+  assert.equal(snapshotCacheDir('/tmp/ws', ID, 3), '/tmp/ws/art_0123456789abcdef/v3/snapshots')
   assert.throws(() => snapshotCacheDir('rel/ws', ID, 3))
   assert.throws(() => snapshotCacheDir('/tmp/ws', 'art_../x', 3))
   assert.throws(() => snapshotCacheDir('/tmp/ws', ID, 0))
@@ -346,7 +348,7 @@ function candidate(key: string, bytes: number, lastAccessAt: number, artifactId 
   return {
     key,
     file: `${key.padEnd(16, '0').slice(0, 16)}-393x5000@1.webp`,
-    absPath: `/tmp/ws/.artifacts/${artifactId}/v${version}/snapshots/${key}.webp`,
+    absPath: `/tmp/ws/${artifactId}/v${version}/snapshots/${key}.webp`,
     bytes,
     lastAccessAt,
     artifactId,
@@ -406,8 +408,8 @@ test('listSnapshotIndexes：只认 <art_*>/v<N>/snapshots（不扫 blobs / 非�
   const ws = tmpWorkspace('list')
   seedSnapshot(ws, ID, 1, 'k1', 10, 1)
   seedSnapshot(ws, ID, 2, 'k2', 10, 2)
-  fs.mkdirSync(path.join(ws, '.artifacts', 'blobs', 'ab'), { recursive: true })
-  fs.mkdirSync(path.join(ws, '.artifacts', 'not-an-artifact', 'v1', 'snapshots'), { recursive: true })
+  fs.mkdirSync(path.join(ws, 'blobs', 'ab'), { recursive: true })
+  fs.mkdirSync(path.join(ws, 'not-an-artifact', 'v1', 'snapshots'), { recursive: true })
   const found = listSnapshotIndexes(ws).map((x) => `${x.artifactId}@v${x.version}`).sort()
   assert.deepEqual(found, [`${ID}@v1`, `${ID}@v2`])
   assert.deepEqual(listSnapshotIndexes(path.join(ws, 'nowhere')), [])
@@ -464,26 +466,26 @@ test('captureSnapshot：请求非法 → 直接回错误码，不建窗口', asy
 
 test('captureSnapshot：工作区 / 版本 manifest / 入口源码三种缺失各自给对的码', async () => {
   const ws = tmpWorkspace('capture')
-  const missingWs = await captureSnapshot(req({ workspace: path.join(ws, 'nope') }))
+  const missingWs = await captureSnapshot(req({ artifactsRoot: path.join(ws, 'nope') }))
   assert.equal(missingWs.ok, false)
   if (!missingWs.ok) assert.equal(missingWs.code, 'NOT_FOUND')
 
   // 工作区在、版本不在
-  fs.mkdirSync(path.join(ws, '.artifacts', ID, 'v3'), { recursive: true })
-  const noManifest = await captureSnapshot(req({ workspace: ws }))
+  fs.mkdirSync(path.join(ws, ID, 'v3'), { recursive: true })
+  const noManifest = await captureSnapshot(req({ artifactsRoot: ws }))
   assert.equal(noManifest.ok, false)
   if (!noManifest.ok) assert.equal(noManifest.code, 'NOT_FOUND')
 
   // manifest 在、入口不在这一版
-  fs.writeFileSync(path.join(ws, '.artifacts', ID, 'v3', 'manifest.json'), JSON.stringify({ entry: ENTRY, files: { 'other.html': 'h' } }))
-  const notInVersion = await captureSnapshot(req({ workspace: ws }))
+  fs.writeFileSync(path.join(ws, ID, 'v3', 'manifest.json'), JSON.stringify({ entry: ENTRY, files: { 'other.html': 'h' } }))
+  const notInVersion = await captureSnapshot(req({ artifactsRoot: ws }))
   assert.equal(notInVersion.ok, false)
   if (!notInVersion.ok) assert.equal(notInVersion.code, 'ENTRY_MISSING')
 
   // 入口在这一版、但源码树里没有（钉住的版本还在，源码漂了）→ 也是 ENTRY_MISSING，
   // 但**不建窗口**（不能拿一个 404 页面去截一张"成功"的图）。
-  fs.writeFileSync(path.join(ws, '.artifacts', ID, 'v3', 'manifest.json'), JSON.stringify({ entry: ENTRY, files: { [ENTRY]: 'h' } }))
-  const noSource = await captureSnapshot(req({ workspace: ws }))
+  fs.writeFileSync(path.join(ws, ID, 'v3', 'manifest.json'), JSON.stringify({ entry: ENTRY, files: { [ENTRY]: 'h' } }))
+  const noSource = await captureSnapshot(req({ artifactsRoot: ws }))
   assert.equal(noSource.ok, false)
   if (!noSource.ok) assert.equal(noSource.code, 'ENTRY_MISSING')
   assert.equal(fs.existsSync(snapshotCacheDir(ws, ID, 3)), false, '前置校验失败时不该建缓存目录')

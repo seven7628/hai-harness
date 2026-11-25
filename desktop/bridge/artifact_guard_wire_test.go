@@ -32,7 +32,7 @@ import (
 func publishLanding(t *testing.T, m *manager, buf *syncBuf, ws string) (string, int, string) {
 	t.Helper()
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 	id, _ := pub["artifact_id"].(string)
 	ver := intVal(pub, "version", 0)
@@ -46,7 +46,7 @@ func publishLanding(t *testing.T, m *manager, buf *syncBuf, ws string) (string, 
 // TestSelectionSubmitActivatesWriteGuard 选区提交 = 守卫的唯一 activator。
 func TestSelectionSubmitActivatesWriteGuard(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, _ := artifactWorkspaceFixture(t)
 	sid := newSessionID(t, m, buf, ws)
 	id, ver, vid := publishLanding(t, m, buf, ws)
 
@@ -81,7 +81,7 @@ func TestSelectionSubmitActivatesWriteGuard(t *testing.T) {
 	}
 
 	// 选区内放行 / 选区外拒绝 / bash 整体拒绝（§8.2 规则 2/4）。
-	if blocked, reason := g.Check(sid, "write_file", []byte(`{"path":"artifacts/landing/index.html"}`)); blocked {
+	if blocked, reason := g.Check(sid, "write_file", []byte(`{"path":"landing/index.html"}`)); blocked {
 		t.Fatalf("选区内写入被误拒: %s", reason)
 	}
 	if blocked, _ := g.Check(sid, "write_file", []byte(`{"path":"src/app.ts"}`)); !blocked {
@@ -99,7 +99,7 @@ func TestSelectionSubmitActivatesWriteGuard(t *testing.T) {
 // TestEngineWriteGuardActuallyBlocks 引擎侧的闸：装上之后越界写入不落盘。
 func TestEngineWriteGuardActuallyBlocks(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, root := artifactWorkspaceFixture(t)
 	sid := newSessionID(t, m, buf, ws)
 	id, ver, vid := publishLanding(t, m, buf, ws)
 	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_selection", map[string]any{
@@ -126,13 +126,15 @@ func TestEngineWriteGuardActuallyBlocks(t *testing.T) {
 		t.Fatal("被拒的调用不得落盘（闸在真正执行之前）")
 	}
 
-	inside := `{"path":"artifacts/landing/index.html","content":"<html>v2</html>"}`
+	// 守卫的 root 是全局产物根（allowedPaths = version.Files，全局相对）：文件工具
+	// 用绝对路径写源码，归一化后必须命中同一条 entry。
+	inside := `{"path":` + jsonString(filepath.Join(root, "landing", "index.html")) + `,"content":"<html>v2</html>"}`
 	if r := eng.ExecuteOne(context.Background(),
 		core.ToolCall{Id: "c2", Name: "write_file", Arguments: inside},
 		tools.ExecuteOpts{}); r.IsError {
 		t.Fatalf("选区内写入应放行，得到 %+v", r)
 	}
-	if b, err := os.ReadFile(filepath.Join(ws, "artifacts", "landing", "index.html")); err != nil || string(b) != "<html>v2</html>" {
+	if b, err := os.ReadFile(filepath.Join(root, "landing", "index.html")); err != nil || string(b) != "<html>v2</html>" {
 		t.Fatalf("选区内写入应真的落盘（err=%v body=%q）", err, string(b))
 	}
 }
@@ -140,7 +142,7 @@ func TestEngineWriteGuardActuallyBlocks(t *testing.T) {
 // TestAgentEndAndDeleteSessionReleaseGuard 收尾两条路径都要解除守卫。
 func TestAgentEndAndDeleteSessionReleaseGuard(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, _ := artifactWorkspaceFixture(t)
 	sid := newSessionID(t, m, buf, ws)
 	id, ver, vid := publishLanding(t, m, buf, ws)
 
@@ -190,7 +192,7 @@ func TestAgentEndAndDeleteSessionReleaseGuard(t *testing.T) {
 // （artifactRefsProvider = m.artifactSelectionRefs，理由同 artifactStoreProvider）。
 func TestArtifactSelectionRefsProjectsPending(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, _ := artifactWorkspaceFixture(t)
 	sid := newSessionID(t, m, buf, ws)
 	id, ver, vid := publishLanding(t, m, buf, ws)
 
@@ -231,7 +233,7 @@ func TestArtifactSelectionRefsProjectsPending(t *testing.T) {
 // 的 ClearSent 会把它们清掉，用户看到 chip 消失、下一条消息不带选区，且无任何提示。
 func TestSelectionNotMarkedWhenSendFails(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, _ := artifactWorkspaceFixture(t)
 	sid := newSessionID(t, m, buf, ws)
 	id, ver, vid := publishLanding(t, m, buf, ws)
 
@@ -278,7 +280,7 @@ func TestSelectionNotMarkedWhenSendFails(t *testing.T) {
 // 但全仓没有调用点 —— 这条测试钉的就是"接上了没有"。
 func TestSelectionPinsAndReleasesVersion(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, _ := artifactWorkspaceFixture(t)
 	sid := newSessionID(t, m, buf, ws)
 	id, ver, vid := publishLanding(t, m, buf, ws)
 

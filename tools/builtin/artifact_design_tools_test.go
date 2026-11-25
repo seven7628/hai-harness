@@ -29,12 +29,12 @@ const toolDesignSystemJSON = `{
 func designHarness(t *testing.T) (*artifactHarness, string) {
 	t.Helper()
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/studio/index.html", "<!DOCTYPE html><html><body>cover</body></html>")
-	h.write(t, "artifacts/studio/design.json", `{"schema":1,"default_board":"home"}`)
-	h.write(t, "artifacts/studio/boards/home.html", "<!DOCTYPE html>\n<html><body>\n<h1>Hello</h1>\n</body></html>\n")
-	h.write(t, "artifacts/studio/design-system.json", toolDesignSystemJSON)
+	h.write(t, "studio/index.html", "<!DOCTYPE html><html><body>cover</body></html>")
+	h.write(t, "studio/design.json", `{"schema":1,"default_board":"home"}`)
+	h.write(t, "studio/boards/home.html", "<!DOCTYPE html>\n<html><body>\n<h1>Hello</h1>\n</body></html>\n")
+	h.write(t, "studio/design-system.json", toolDesignSystemJSON)
 	res := h.call(t, "artifact_publish", map[string]any{
-		"entry": "artifacts/studio/boards/home.html", "type": artifacts.TypeDesign,
+		"entry": "studio/boards/home.html", "type": artifacts.TypeDesign,
 	})
 	if res["ok"] != true {
 		t.Fatalf("publish design failed: %v", res)
@@ -73,7 +73,7 @@ func TestDesignSystemGetFull(t *testing.T) {
 	if res["artifact_id"] != id || res["schema"] != float64(1) {
 		t.Fatalf("信封不对: %v", res)
 	}
-	if res["path"] != "artifacts/studio/design-system.json" {
+	if res["path"] != "studio/design-system.json" {
 		t.Fatalf("path = %v", res["path"])
 	}
 	if res["token_count"] != float64(5) || res["component_count"] != float64(1) {
@@ -151,8 +151,8 @@ func TestDesignSystemGetErrors(t *testing.T) {
 		t.Fatalf("未知产物应 NOT_FOUND: %v", r)
 	}
 	// 产物在、没有设计系统 → NOT_FOUND（文案要说清是"没有文件"）。
-	h.write(t, "artifacts/plain/index.html", "<h1>hi</h1>")
-	pub := h.call(t, "artifact_publish", map[string]any{"entry": "artifacts/plain/index.html"})
+	h.write(t, "plain/index.html", "<h1>hi</h1>")
+	pub := h.call(t, "artifact_publish", map[string]any{"entry": "plain/index.html"})
 	plainID, _ := pub["artifact_id"].(string)
 	r := h.call(t, "designsystem_get", map[string]any{"artifact_id": plainID})
 	if r["code"] != codeNotFound {
@@ -162,12 +162,12 @@ func TestDesignSystemGetErrors(t *testing.T) {
 		t.Fatalf("文案要说清原因: %v", msg)
 	}
 	// 文件坏了 → DESIGN_SYSTEM_INVALID（读路径同样 fail closed）。
-	h.write(t, "artifacts/studio/design-system.json", `{"schema":1,"tokens":{"color":{"bg":["#fff"]}}}`)
+	h.write(t, "studio/design-system.json", `{"schema":1,"tokens":{"color":{"bg":["#fff"]}}}`)
 	bad := h.call(t, "designsystem_get", map[string]any{"artifact_id": id})
 	if bad["code"] != codeDesignSystemInvalid {
 		t.Fatalf("坏文件应 DESIGN_SYSTEM_INVALID: %v", bad)
 	}
-	if msg, _ := bad["message"].(string); !strings.Contains(msg, "artifacts/studio/design-system.json") {
+	if msg, _ := bad["message"].(string); !strings.Contains(msg, "studio/design-system.json") {
 		t.Fatalf("错误里要带路径: %v", msg)
 	}
 }
@@ -175,12 +175,12 @@ func TestDesignSystemGetErrors(t *testing.T) {
 // 工具发布路径同样 fail closed：坏设计系统让 artifact_publish 回 DESIGN_SYSTEM_INVALID。
 func TestDesignSystemPublishFailsClosedFromTool(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/studio/index.html", "<!DOCTYPE html><html><body>cover</body></html>")
-	h.write(t, "artifacts/studio/design.json", `{"schema":1}`)
-	h.write(t, "artifacts/studio/boards/home.html", "<!DOCTYPE html>\n<html><body>\n<h1>x</h1>\n</body></html>\n")
-	h.write(t, "artifacts/studio/design-system.json", `{"schema":9,"tokens":{}}`)
+	h.write(t, "studio/index.html", "<!DOCTYPE html><html><body>cover</body></html>")
+	h.write(t, "studio/design.json", `{"schema":1}`)
+	h.write(t, "studio/boards/home.html", "<!DOCTYPE html>\n<html><body>\n<h1>x</h1>\n</body></html>\n")
+	h.write(t, "studio/design-system.json", `{"schema":9,"tokens":{}}`)
 	res := h.call(t, "artifact_publish", map[string]any{
-		"entry": "artifacts/studio/boards/home.html", "type": artifacts.TypeDesign,
+		"entry": "studio/boards/home.html", "type": artifacts.TypeDesign,
 	})
 	if res["ok"] != false || res["code"] != codeDesignSystemInvalid {
 		t.Fatalf("坏设计系统应让 publish 失败（DESIGN_SYSTEM_INVALID）: %v", res)

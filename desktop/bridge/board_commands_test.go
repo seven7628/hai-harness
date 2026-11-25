@@ -63,12 +63,14 @@ func bdPublish(t *testing.T, m *manager, ws, entry, title string) (artifacts.Art
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, closure, cerr := artifacts.CollectClosure(ws, entry, artifacts.TypeBoard)
+	root := artifactTestRoot(t)
+	files, closure, cerr := artifacts.CollectClosure(root, entry, artifacts.TypeBoard)
 	if cerr != nil {
 		t.Fatalf("收集闭包失败: %v", cerr)
 	}
 	a, v, perr := st.PublishCollected(artifacts.PublishRequest{
 		WSKey:      wsKey,
+		Scope:      artifacts.ScopeGlobal,
 		Entry:      entry,
 		Type:       artifacts.TypeBoard,
 		Title:      title,
@@ -84,16 +86,18 @@ func bdPublish(t *testing.T, m *manager, ws, entry, title string) (artifacts.Art
 // bdFixture 造一个 Board 产物（artifacts/bd/board.json）并发布 v1。
 func bdFixture(t *testing.T, m *manager) (ws string, a artifacts.Artifact, v artifacts.ArtifactVersion) {
 	t.Helper()
+	root := artifactTestRoot(t)
 	ws = t.TempDir()
-	writeArtifactFile(t, ws, "artifacts/bd/board.json", bdDocJSON("v1"))
-	a, v = bdPublish(t, m, ws, "artifacts/bd/board.json", "Board")
+	writeArtifactFile(t, root, "bd/board.json", bdDocJSON("v1"))
+	a, v = bdPublish(t, m, ws, "bd/board.json", "Board")
 	return ws, a, v
 }
 
 // bdDiskTitle 读磁盘上的 board.json 标题（断言"写没写进去/回滚没回滚"）。
 func bdDiskTitle(t *testing.T, ws string) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(ws, "artifacts", "bd", "board.json"))
+	root := artifactTestRoot(t)
+	b, err := os.ReadFile(filepath.Join(root, "bd", "board.json"))
 	if err != nil {
 		t.Fatalf("读磁盘 board.json 失败: %v", err)
 	}
@@ -123,7 +127,7 @@ func TestBoardGetReturnsDoc(t *testing.T) {
 	if got["versionId"] != v.VersionID {
 		t.Fatalf("versionId = %v, want %s（前端靠它做引用失效判定）", got["versionId"], v.VersionID)
 	}
-	if got["entry"] != "artifacts/bd/board.json" {
+	if got["entry"] != "bd/board.json" {
 		t.Fatalf("entry = %v", got["entry"])
 	}
 	doc, ok := got["board"].(map[string]any)
@@ -153,9 +157,9 @@ func TestBoardGetReturnsDoc(t *testing.T) {
 // 非 Board 产物：BAD_REQUEST（产物在，只是不是 Board；NOT_FOUND 会让 UI 以为卡片被删了）。
 func TestBoardGetRejectsNonBoard(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t) // artifacts/landing/index.html
+	ws, _ := artifactWorkspaceFixture(t) // artifacts/landing/index.html
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 	resp := artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
 		"workspace": ws, "id": pub["artifact_id"],
@@ -193,6 +197,7 @@ func TestBoardGetRejectsWhiteboardArtifact(t *testing.T) {
 // 版本没了（VERSION_GONE）与"这一版没有 board.json"（BOARD_NOT_FOUND）分开。
 func TestBoardGetVersionGoneAndMissingFile(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a, _ := bdFixture(t, m)
 
 	if r := artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
@@ -202,8 +207,8 @@ func TestBoardGetVersionGoneAndMissingFile(t *testing.T) {
 	}
 
 	// 一个 type=board 但入口是 index.html 的产物：它的版本里没有 board.json。
-	writeArtifactFile(t, ws, "artifacts/other/index.html", "<h1>不是 Board</h1>")
-	other, _ := bdPublish(t, m, ws, "artifacts/other/index.html", "错标的 Board")
+	writeArtifactFile(t, root, "other/index.html", "<h1>不是 Board</h1>")
+	other, _ := bdPublish(t, m, ws, "other/index.html", "错标的 Board")
 	r := artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
 		"workspace": ws, "id": string(other.ID),
 	})
@@ -221,12 +226,13 @@ func TestBoardGetVersionGoneAndMissingFile(t *testing.T) {
 // 按缺省值画出半块板子，用户再保存一次就把坏文档固化了。
 func TestBoardGetRejectsInvalidStoredDoc(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := t.TempDir()
 	// 重复 id：ValidateBoardDoc 必拒，但版本库本身不校验文档语义。
-	writeArtifactFile(t, ws, "artifacts/bad/board.json",
+	writeArtifactFile(t, root, "bad/board.json",
 		`{"schema":1,"nodes":[{"id":"n1","kind":"card","frame":{"x":0,"y":0,"w":1,"h":1}},`+
 			`{"id":"n1","kind":"card","frame":{"x":0,"y":0,"w":1,"h":1}}]}`)
-	a, _ := bdPublish(t, m, ws, "artifacts/bad/board.json", "坏 Board")
+	a, _ := bdPublish(t, m, ws, "bad/board.json", "坏 Board")
 
 	r := artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
 		"workspace": ws, "id": string(a.ID),
@@ -246,8 +252,8 @@ func TestBoardGetRejectsInvalidStoredDoc(t *testing.T) {
 
 	// 连 JSON 都不是：与白板同一口径（BOARD_NOT_FOUND），且不能把坏字节塞进回包
 	// （writeLine 的 json.Marshal 会失败，响应会静默消失）。
-	writeArtifactFile(t, ws, "artifacts/notjson/board.json", `{not json`)
-	bad, _ := bdPublish(t, m, ws, "artifacts/notjson/board.json", "不是 JSON")
+	writeArtifactFile(t, root, "notjson/board.json", `{not json`)
+	bad, _ := bdPublish(t, m, ws, "notjson/board.json", "不是 JSON")
 	r = artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
 		"workspace": ws, "id": string(bad.ID),
 	})
@@ -264,6 +270,7 @@ func TestBoardGetRejectsInvalidStoredDoc(t *testing.T) {
 // 保存 = 新版本；旧版本仍然可读；写的是 board.json（不是 whiteboard.json）。
 func TestBoardSavePublishesNewVersion(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a, _ := bdFixture(t, m)
 
 	// 手工 dispatch：事件与 command_response 在同一个 Take 里，artifactCall 会把整段
@@ -287,7 +294,7 @@ func TestBoardSavePublishesNewVersion(t *testing.T) {
 	if id, _ := saved["versionId"].(string); id == "" {
 		t.Fatalf("保存必须回 versionId: %v", saved)
 	}
-	if saved["entry"] != "artifacts/bd/board.json" {
+	if saved["entry"] != "bd/board.json" {
 		t.Fatalf("entry = %v", saved["entry"])
 	}
 
@@ -306,7 +313,7 @@ func TestBoardSavePublishesNewVersion(t *testing.T) {
 	if title := bdDiskTitle(t, ws); title != "v2" {
 		t.Fatalf("磁盘 board.json title = %q, want v2", title)
 	}
-	if _, err := os.Stat(filepath.Join(ws, "artifacts", "bd", "whiteboard.json")); err == nil {
+	if _, err := os.Stat(filepath.Join(root, "bd", "whiteboard.json")); err == nil {
 		t.Fatal("Board 保存不许创建 whiteboard.json（入口名写错了）")
 	}
 	// 读回 latest = v2，读回 v1 仍是 v1（不是磁盘的现在时）。
@@ -483,9 +490,9 @@ func TestBoardSaveRejectsBadInput(t *testing.T) {
 	}
 
 	// 非 Board 产物：即便文档合法也拒绝（否则会往一个 html 产物目录里塞 board.json）。
-	ws2 := artifactWorkspaceFixture(t)
+	ws2, root := artifactWorkspaceFixture(t)
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws2, "entry": "artifacts/landing/index.html",
+		"workspace": ws2, "entry": "landing/index.html",
 	}))
 	r := artifactCall(t, m, buf, "artifact_cmd_board_save", map[string]any{
 		"workspace": ws2, "id": pub["artifact_id"], "board": bdDocMap(t, "v2"),
@@ -500,8 +507,8 @@ func TestBoardSaveRejectsBadInput(t *testing.T) {
 	// 入口名不是 board.json 的 type=board 产物：保存也必须拒绝。写盘位置由
 	// BoardRootFor(entry) 推导，放行会得到"声明入口 index.html、文档入口 board.json"
 	// 的坏数据；这种产物只能重新发布。
-	writeArtifactFile(t, ws, "artifacts/misentry/index.html", "<h1>不是 Board</h1>")
-	mis, _ := bdPublish(t, m, ws, "artifacts/misentry/index.html", "错入口")
+	writeArtifactFile(t, root, "misentry/index.html", "<h1>不是 Board</h1>")
+	mis, _ := bdPublish(t, m, ws, "misentry/index.html", "错入口")
 	r = artifactCall(t, m, buf, "artifact_cmd_board_save", map[string]any{
 		"workspace": ws, "id": string(mis.ID), "board": bdDocMap(t, "v2"),
 	})
@@ -511,7 +518,7 @@ func TestBoardSaveRejectsBadInput(t *testing.T) {
 	if msg, _ := r["error"].(string); !strings.Contains(msg, "入口不是 board.json") {
 		t.Fatalf("错误串应指出入口名: %v", r["error"])
 	}
-	if _, err := os.Stat(filepath.Join(ws, "artifacts", "misentry", "board.json")); err == nil {
+	if _, err := os.Stat(filepath.Join(root, "misentry", "board.json")); err == nil {
 		t.Fatal("入口名不对时不许写 board.json")
 	}
 }
@@ -522,13 +529,14 @@ func TestBoardSaveRejectsPathEscape(t *testing.T) {
 		t.Skip("软链接语义不同")
 	}
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a, _ := bdFixture(t, m)
 
 	outside := t.TempDir()
-	if err := os.Rename(filepath.Join(ws, "artifacts", "bd"), filepath.Join(outside, "bd")); err != nil {
+	if err := os.Rename(filepath.Join(root, "bd"), filepath.Join(outside, "bd")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(outside, "bd"), filepath.Join(ws, "artifacts", "bd")); err != nil {
+	if err := os.Symlink(filepath.Join(outside, "bd"), filepath.Join(root, "bd")); err != nil {
 		t.Fatal(err)
 	}
 	r := artifactCall(t, m, buf, "artifact_cmd_board_save", map[string]any{
@@ -552,10 +560,11 @@ func TestBoardSaveRejectsPathEscape(t *testing.T) {
 // 否则用户会得到一份"改了但没进版本"的文件，而 UI 显示保存失败。
 func TestBoardSaveRollsBackWhenPublishFails(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a, _ := bdFixture(t, m)
 
 	// 闭包上限 200 个文件（artifacts/closure.go）：塞满之后发布必然失败。
-	dir := filepath.Join(ws, "artifacts", "bd")
+	dir := filepath.Join(root, "bd")
 	for i := 0; i < 210; i++ {
 		name := filepath.Join(dir, fmt.Sprintf("f%03d.txt", i))
 		if err := os.WriteFile(name, []byte("x"), 0o600); err != nil {
@@ -638,9 +647,10 @@ func bdApplyDocJSON(title string) string {
 // bdApplyFixture 发布一份 v1（两个节点 + 一条连线）。
 func bdApplyFixture(t *testing.T, m *manager) (string, artifacts.Artifact) {
 	t.Helper()
+	root := artifactTestRoot(t)
 	ws := t.TempDir()
-	writeArtifactFile(t, ws, "artifacts/bd/board.json", bdApplyDocJSON("v1"))
-	a, _ := bdPublish(t, m, ws, "artifacts/bd/board.json", "Board")
+	writeArtifactFile(t, root, "bd/board.json", bdApplyDocJSON("v1"))
+	a, _ := bdPublish(t, m, ws, "bd/board.json", "Board")
 	return ws, a
 }
 
@@ -661,7 +671,8 @@ func bdLatest(t *testing.T, m *manager, ws string, id artifacts.ArtifactID) int 
 // bdDiskDoc 读磁盘上的 board.json（结构断言用；标题断言走 bdDiskTitle）。
 func bdDiskDoc(t *testing.T, ws string) artifacts.BoardDoc {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(ws, "artifacts", "bd", "board.json"))
+	root := artifactTestRoot(t)
+	b, err := os.ReadFile(filepath.Join(root, "bd", "board.json"))
 	if err != nil {
 		t.Fatalf("读磁盘 board.json 失败: %v", err)
 	}
@@ -707,7 +718,7 @@ func TestBoardApplyPublishesNewVersion(t *testing.T) {
 	if id, _ := data["versionId"].(string); id == "" {
 		t.Fatalf("apply 必须回 versionId: %v", data)
 	}
-	if data["entry"] != "artifacts/bd/board.json" {
+	if data["entry"] != "bd/board.json" {
 		t.Fatalf("entry = %v", data["entry"])
 	}
 	if n, _ := data["applied"].(float64); int(n) != 3 {
@@ -860,10 +871,11 @@ func TestBoardApplySkipsBadOpKeepsGood(t *testing.T) {
 // 发布失败（闭包超限）→ 回滚旧字节、不产生新版本（与 save 同一条 rollback）。
 func TestBoardApplyRollsBackWhenPublishFails(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a := bdApplyFixture(t, m)
 
 	// 闭包上限 200 个文件：塞满之后发布必然失败。
-	dir := filepath.Join(ws, "artifacts", "bd")
+	dir := filepath.Join(root, "bd")
 	for i := 0; i < 210; i++ {
 		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%03d.txt", i)), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
@@ -930,9 +942,9 @@ func TestBoardApplyRejectsWrongTarget(t *testing.T) {
 	m, buf := artifactTestManager(t)
 
 	// ① html 产物：文档合法也不能往它目录里塞 board.json。
-	ws := artifactWorkspaceFixture(t)
+	ws, root := artifactWorkspaceFixture(t)
 	pub := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_publish", map[string]any{
-		"workspace": ws, "entry": "artifacts/landing/index.html",
+		"workspace": ws, "entry": "landing/index.html",
 	}))
 	r := artifactCall(t, m, buf, "artifact_cmd_board_apply", map[string]any{
 		"workspace": ws, "id": pub["artifact_id"],
@@ -941,14 +953,15 @@ func TestBoardApplyRejectsWrongTarget(t *testing.T) {
 	if artifactCode(r) != "BAD_REQUEST" {
 		t.Fatalf("非 Board 产物应 BAD_REQUEST: %v", r)
 	}
-	if _, err := os.Stat(filepath.Join(ws, "artifacts", "landing", "board.json")); err == nil {
+	if _, err := os.Stat(filepath.Join(root, "landing", "board.json")); err == nil {
 		t.Fatal("拒绝之后不许留下 board.json")
 	}
 
 	// ② type=board 但入口不是 board.json（声明入口 ≠ 文档入口，只能重新发布）。
 	ws2, _ := bdApplyFixture(t, m)
-	writeArtifactFile(t, ws2, "artifacts/misentry/index.html", "<h1>不是 Board</h1>")
-	mis, _ := bdPublish(t, m, ws2, "artifacts/misentry/index.html", "错入口")
+	root2 := artifactTestRoot(t)
+	writeArtifactFile(t, root2, "misentry/index.html", "<h1>不是 Board</h1>")
+	mis, _ := bdPublish(t, m, ws2, "misentry/index.html", "错入口")
 	r = artifactCall(t, m, buf, "artifact_cmd_board_apply", map[string]any{
 		"workspace": ws2, "id": string(mis.ID),
 		"ops": []any{map[string]any{"op": "set_board_title", "title": "x"}},
@@ -963,9 +976,9 @@ func TestBoardApplyRejectsWrongTarget(t *testing.T) {
 	// ③ 版本库里的 board.json 本身不合法（bdPublish 不做校验，模拟手改坏的文件）：
 	//    坏文档不参与 apply（fail closed），返回 BOARD_INVALID 而不是"改了一半"。
 	ws3 := t.TempDir()
-	writeArtifactFile(t, ws3, "artifacts/bd/board.json",
+	writeArtifactFile(t, artifactTestRoot(t), "bd/board.json",
 		`{"schema":1,"nodes":[{"id":"n1","kind":"card","frame":{"x":0,"y":0,"w":1,"h":1}}],"edges":[{"id":"e1","from":"n1","to":"zz"}]}`)
-	bad, _ := bdPublish(t, m, ws3, "artifacts/bd/board.json", "坏板")
+	bad, _ := bdPublish(t, m, ws3, "bd/board.json", "坏板")
 	r = artifactCall(t, m, buf, "artifact_cmd_board_apply", map[string]any{
 		"workspace": ws3, "id": string(bad.ID),
 		"ops": []any{map[string]any{"op": "set_board_title", "title": "x"}},
@@ -973,8 +986,9 @@ func TestBoardApplyRejectsWrongTarget(t *testing.T) {
 	if artifactCode(r) != "BOARD_INVALID" {
 		t.Fatalf("坏 BoardDoc 应 BOARD_INVALID: %v", r)
 	}
-	if latest := bdLatest(t, m, ws3, bad.ID); latest != 1 {
-		t.Fatalf("坏文档不许产生新版本：latest = %d", latest)
+	// 坏文档本身是 v2（就是这一次 bdPublish 写进去的）；apply 不许在它上面再造一版。
+	if latest := bdLatest(t, m, ws3, bad.ID); latest != bad.Latest {
+		t.Fatalf("坏文档不许产生新版本：latest = %d, want %d", latest, bad.Latest)
 	}
 }
 
@@ -1030,9 +1044,10 @@ func TestBoardProposeRegisteredInBridgeToolset(t *testing.T) {
 // ——————————————————————————— duplicate（P1-10） ———————————————————————————
 
 // bdReadDiskDoc 读某个入口的磁盘文档（复制后要断言"新文件真的写在那"）。
-func bdReadDiskDoc(t *testing.T, ws, entry string) map[string]any {
+func bdReadDiskDoc(t *testing.T, _, entry string) map[string]any {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(entry)))
+	root := artifactTestRoot(t)
+	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(entry)))
 	if err != nil {
 		t.Fatalf("读磁盘 %s 失败: %v", entry, err)
 	}
@@ -1059,8 +1074,8 @@ func TestBoardDuplicateCreatesNewArtifact(t *testing.T) {
 	if newID == "" || newID == string(a.ID) {
 		t.Fatalf("复制必须产生新 artifact id: %v", got)
 	}
-	if entry != "artifacts/bd-copy/board.json" {
-		t.Fatalf("新入口 = %q, want artifacts/bd-copy/board.json", entry)
+	if entry != "bd-copy/board.json" {
+		t.Fatalf("新入口 = %q, want bd-copy/board.json", entry)
 	}
 	if n, _ := got["version"].(float64); int(n) != 1 {
 		t.Fatalf("新产物应是 v1: %v", got)
@@ -1124,6 +1139,7 @@ func TestBoardDuplicateFromLatestSnapshot(t *testing.T) {
 // 非法文档：BAD_REQUEST，且不留下"没发布过的 board.json"。
 func TestBoardDuplicateRejectsInvalidDoc(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a, _ := bdFixture(t, m)
 	r := artifactCall(t, m, buf, "artifact_cmd_board_duplicate", map[string]any{
 		"workspace": ws,
@@ -1133,7 +1149,7 @@ func TestBoardDuplicateRejectsInvalidDoc(t *testing.T) {
 	if artifactCode(r) != "BAD_REQUEST" {
 		t.Fatalf("非法文档应 BAD_REQUEST: %v", r)
 	}
-	if _, err := os.Stat(filepath.Join(ws, "artifacts", "bd-copy")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(root, "bd-copy")); !os.IsNotExist(err) {
 		t.Fatalf("失败不许留下新目录（err=%v）", err)
 	}
 }
@@ -1141,15 +1157,16 @@ func TestBoardDuplicateRejectsInvalidDoc(t *testing.T) {
 // 自动改名：目标目录已被磁盘文件占用 → 退到 -copy-2，不覆盖、不报错。
 func TestBoardDuplicateAutoSuffixOnDiskConflict(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a, _ := bdFixture(t, m)
-	writeArtifactFile(t, ws, "artifacts/bd-copy/board.json", bdDocJSON("别人的文件"))
+	writeArtifactFile(t, root, "bd-copy/board.json", bdDocJSON("别人的文件"))
 	got := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_duplicate", map[string]any{
 		"workspace": ws, "id": string(a.ID),
 	}))
-	if entry, _ := got["entry"].(string); entry != "artifacts/bd-copy-2/board.json" {
-		t.Fatalf("入口 = %q, want artifacts/bd-copy-2/board.json", entry)
+	if entry, _ := got["entry"].(string); entry != "bd-copy-2/board.json" {
+		t.Fatalf("入口 = %q, want bd-copy-2/board.json", entry)
 	}
-	if disk := bdReadDiskDoc(t, ws, "artifacts/bd-copy/board.json"); disk["title"] != "别人的文件" {
+	if disk := bdReadDiskDoc(t, ws, "bd-copy/board.json"); disk["title"] != "别人的文件" {
 		t.Fatalf("既有文件被覆盖了: %v", disk["title"])
 	}
 }
@@ -1157,41 +1174,42 @@ func TestBoardDuplicateAutoSuffixOnDiskConflict(t *testing.T) {
 // 显式 entry 冲突：ENTRY_CONFLICT（明确错误，不静默改名 —— 用户点名了位置）。
 func TestBoardDuplicateExplicitEntryConflict(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a, _ := bdFixture(t, m)
-	writeArtifactFile(t, ws, "artifacts/taken/board.json", bdDocJSON("占用"))
+	writeArtifactFile(t, root, "taken/board.json", bdDocJSON("占用"))
 	r := artifactCall(t, m, buf, "artifact_cmd_board_duplicate", map[string]any{
-		"workspace": ws, "id": string(a.ID), "entry": "artifacts/taken/board.json",
+		"workspace": ws, "id": string(a.ID), "entry": "taken/board.json",
 	})
 	if artifactCode(r) != "ENTRY_CONFLICT" {
 		t.Fatalf("显式入口冲突应 ENTRY_CONFLICT: %v", r)
 	}
-	if disk := bdReadDiskDoc(t, ws, "artifacts/taken/board.json"); disk["title"] != "占用" {
+	if disk := bdReadDiskDoc(t, ws, "taken/board.json"); disk["title"] != "占用" {
 		t.Fatalf("冲突时不许覆盖: %v", disk["title"])
 	}
 
-	// 入口不在 artifacts/ 下或不是 board.json：BAD_REQUEST。
+	// 入口不是 board.json（或不是合法全局 entry）：BAD_REQUEST。
 	bad := artifactCall(t, m, buf, "artifact_cmd_board_duplicate", map[string]any{
-		"workspace": ws, "id": string(a.ID), "entry": "reports/board.json",
+		"workspace": ws, "id": string(a.ID), "entry": "reports/other.json",
 	})
 	if artifactCode(bad) != "BAD_REQUEST" {
-		t.Fatalf("artifacts/ 之外的入口应 BAD_REQUEST: %v", bad)
+		t.Fatalf("非 board.json 的入口应 BAD_REQUEST: %v", bad)
 	}
 }
 
 // 候选顺序是纯函数：目录名稳定、递增，测试与用户预期一致。
 func TestBoardCopyEntryCandidates(t *testing.T) {
-	got := boardCopyEntryCandidates("artifacts/demo/board.json", 3)
+	got := boardCopyEntryCandidates("demo/board.json", 3)
 	want := []string{
-		"artifacts/demo-copy/board.json",
-		"artifacts/demo-copy-2/board.json",
-		"artifacts/demo-copy-3/board.json",
+		"demo-copy/board.json",
+		"demo-copy-2/board.json",
+		"demo-copy-3/board.json",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("候选 = %v, want %v", got, want)
 	}
-	// 源入口直接在 artifacts/ 根下：副本也放在这一层。
-	root := boardCopyEntryCandidates("artifacts/board.json", 2)
-	if root[0] != "artifacts/board-copy/board.json" {
+	// 源入口直接在全局根下（旧数据的单层 board.json）：副本也放在这一层。
+	root := boardCopyEntryCandidates("board.json", 2)
+	if root[0] != "board-copy/board.json" {
 		t.Fatalf("根层候选 = %v", root)
 	}
 }
@@ -1233,6 +1251,7 @@ func bdCanon(t *testing.T, v any) []byte {
 // 空白画布：合法空板落盘（字节就是常量本身）、v1、标题缺省 Board、事件带 id 与 artifact_id。
 func TestBoardCreateBlank(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := t.TempDir()
 
 	resp, ev := bdCreateCall(t, m, buf, 11, map[string]any{"workspace": ws, "session_id": "s-1"})
@@ -1241,8 +1260,8 @@ func TestBoardCreateBlank(t *testing.T) {
 	if id == "" {
 		t.Fatalf("回执缺 id: %v", got)
 	}
-	if got["entry"] != "artifacts/board/board.json" {
-		t.Fatalf("空白画布入口 = %v, want artifacts/board/board.json", got["entry"])
+	if got["entry"] != "board/board.json" {
+		t.Fatalf("空白画布入口 = %v, want board/board.json", got["entry"])
 	}
 	if got["title"] != "Board" {
 		t.Fatalf("缺省标题 = %v, want Board", got["title"])
@@ -1255,7 +1274,7 @@ func TestBoardCreateBlank(t *testing.T) {
 	}
 
 	// 磁盘字节 = 空板常量（不重编码、不加字段）。
-	disk, err := os.ReadFile(filepath.Join(ws, "artifacts", "board", "board.json"))
+	disk, err := os.ReadFile(filepath.Join(root, "board", "board.json"))
 	if err != nil {
 		t.Fatalf("读磁盘 board.json 失败: %v", err)
 	}
@@ -1283,7 +1302,7 @@ func TestBoardCreateBlank(t *testing.T) {
 	g := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
 		"workspace": ws, "id": id,
 	}))
-	if g["entry"] != "artifacts/board/board.json" {
+	if g["entry"] != "board/board.json" {
 		t.Fatalf("get 入口 = %v", g["entry"])
 	}
 	board, _ := g["board"].(map[string]any)
@@ -1298,6 +1317,7 @@ func TestBoardCreateBlank(t *testing.T) {
 // 带 artifact 节点的画布（"画布模式"）：节点原样进版本库，get 读回逐字节一致。
 func TestBoardCreateWithArtifactNode(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := t.TempDir()
 	doc := map[string]any{
 		"schema": 1,
@@ -1309,7 +1329,7 @@ func TestBoardCreateWithArtifactNode(t *testing.T) {
 			"artifact": map[string]any{
 				"artifactId": "art_0123456789abcdef",
 				"version":    3,
-				"entry":      "artifacts/landing/index.html",
+				"entry":      "landing/index.html",
 				"display":    "snapshot",
 			},
 		}},
@@ -1326,7 +1346,7 @@ func TestBoardCreateWithArtifactNode(t *testing.T) {
 	}
 
 	// 磁盘 = 请求里那份字节（map 经 bridge 一次 Marshal，键序是 Go 的排序）。
-	disk, err := os.ReadFile(filepath.Join(ws, "artifacts", "board", "board.json"))
+	disk, err := os.ReadFile(filepath.Join(root, "board", "board.json"))
 	if err != nil {
 		t.Fatalf("读磁盘失败: %v", err)
 	}
@@ -1366,28 +1386,29 @@ func TestBoardCreateTitle(t *testing.T) {
 // 第二次新建必须换目录：board → board-2 → board-3；磁盘上已有的文件也算占用。
 func TestBoardCreateUniqueEntry(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := t.TempDir()
 
 	first := artifactRespData(t, mustCreate(t, m, buf, 14, ws))
 	second := artifactRespData(t, mustCreate(t, m, buf, 15, ws))
-	if first["entry"] != "artifacts/board/board.json" || second["entry"] != "artifacts/board-2/board.json" {
+	if first["entry"] != "board/board.json" || second["entry"] != "board-2/board.json" {
 		t.Fatalf("入口序列 = %v / %v", first["entry"], second["entry"])
 	}
 	if first["id"] == second["id"] {
 		t.Fatalf("两次新建必须是两个产物: %v", first["id"])
 	}
-	if _, err := os.Stat(filepath.Join(ws, "artifacts", "board", "board.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(root, "board", "board.json")); err != nil {
 		t.Fatalf("第一块画布的 board.json 不见了: %v", err)
 	}
 
 	// 磁盘上有一个没发布过的 board.json（别人的本地草稿）：不许覆盖，退到 board-3。
+	writeArtifactFile(t, root, "board-3/board.json", bdDocJSON("别人的草稿"))
 	ws2 := t.TempDir()
-	writeArtifactFile(t, ws2, "artifacts/board/board.json", bdDocJSON("别人的草稿"))
 	got := artifactRespData(t, mustCreate(t, m, buf, 16, ws2))
-	if got["entry"] != "artifacts/board-2/board.json" {
-		t.Fatalf("入口 = %v, want artifacts/board-2/board.json", got["entry"])
+	if got["entry"] != "board-4/board.json" {
+		t.Fatalf("入口 = %v, want board-4/board.json（board / board-2 已发布，board-3 是别人的草稿）", got["entry"])
 	}
-	if disk := bdReadDiskDoc(t, ws2, "artifacts/board/board.json"); disk["title"] != "别人的草稿" {
+	if disk := bdReadDiskDoc(t, ws2, "board-3/board.json"); disk["title"] != "别人的草稿" {
 		t.Fatalf("既有草稿被覆盖了: %v", disk["title"])
 	}
 }
@@ -1402,6 +1423,7 @@ func mustCreate(t *testing.T, m *manager, buf *syncBuf, id int, ws string) map[s
 // 非法文档：BAD_REQUEST，且不写文件、不发布（列表里不能多出一张空卡片）。
 func TestBoardCreateRejectsInvalidBoard(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := t.TempDir()
 
 	for name, doc := range map[string]any{
@@ -1422,7 +1444,7 @@ func TestBoardCreateRejectsInvalidBoard(t *testing.T) {
 			t.Fatalf("%s: 失败不许发 artifact_published", name)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(ws, "artifacts", "board")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(root, "board")); !os.IsNotExist(err) {
 		t.Fatalf("失败不许留下画布目录（err=%v）", err)
 	}
 	list := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_list", map[string]any{"workspace": ws}))
@@ -1434,9 +1456,10 @@ func TestBoardCreateRejectsInvalidBoard(t *testing.T) {
 // 50 个候选全被磁盘文件占用：ENTRY_CONFLICT（明确报错，不静默写到别处）。
 func TestBoardCreateEntryConflictWhenAllTaken(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := t.TempDir()
 	for _, rel := range boardCreateEntryCandidates(50) {
-		writeArtifactFile(t, ws, rel, bdDocJSON("占用"))
+		writeArtifactFile(t, root, rel, bdDocJSON("占用"))
 	}
 	resp, ev := bdCreateCall(t, m, buf, 18, map[string]any{"workspace": ws})
 	if artifactCode(resp) != "ENTRY_CONFLICT" {
@@ -1455,9 +1478,9 @@ func TestBoardCreateEntryConflictWhenAllTaken(t *testing.T) {
 func TestBoardCreateEntryCandidates(t *testing.T) {
 	got := boardCreateEntryCandidates(3)
 	want := []string{
-		"artifacts/board/board.json",
-		"artifacts/board-2/board.json",
-		"artifacts/board-3/board.json",
+		"board/board.json",
+		"board-2/board.json",
+		"board-3/board.json",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("候选 = %v, want %v", got, want)
@@ -1477,7 +1500,7 @@ func bdSchema2Payload(t *testing.T) map[string]any {
 	t.Helper()
 	const raw = `{"schema":2,"title":"schema2 板","nodes":[` +
 		`{"id":"n1","kind":"artifact","frame":{"x":0,"y":0,"w":236,"h":3000},` +
-		`"artifact":{"artifactId":"art_0123abcd","version":0,"entry":"artifacts/landing/index.html",` +
+		`"artifact":{"artifactId":"art_0123abcd","version":0,"entry":"landing/index.html",` +
 		`"viewport":{"w":393,"h":852,"dpr":1,"fit":"responsive","capture":"full"},` +
 		`"display":"snapshot","label":"暖色 · 卡片流"},` +
 		`"variant":{"groupId":"vg1","style":"warm"}}],` +
@@ -1508,7 +1531,7 @@ func bdVersionSchema(t *testing.T, m *manager, ws string, id artifacts.ArtifactI
 	if err != nil {
 		t.Fatalf("打开版本库失败: %v", err)
 	}
-	b, rerr := st.ReadVersionFile(id, version, "artifacts/bd/board.json")
+	b, rerr := st.ReadVersionFile(id, version, "bd/board.json")
 	if rerr != nil {
 		t.Fatalf("读版本快照失败: %v", rerr)
 	}
@@ -1559,8 +1582,8 @@ func TestBoardGetSchemaUpgraded(t *testing.T) {
 
 	// 版本库里直接躺着一份 schema 2（没经过 save）：get 原样回 2，但 schemaUpgraded=true。
 	ws2 := t.TempDir()
-	writeArtifactFile(t, ws2, "artifacts/bd2/board.json", `{"schema":2,"nodes":[]}`)
-	a2, _ := bdPublish(t, m, ws2, "artifacts/bd2/board.json", "schema2 板")
+	writeArtifactFile(t, artifactTestRoot(t), "bd2/board.json", `{"schema":2,"nodes":[]}`)
+	a2, _ := bdPublish(t, m, ws2, "bd2/board.json", "schema2 板")
 	g3 := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
 		"workspace": ws2, "id": string(a2.ID),
 	}))
@@ -1580,12 +1603,13 @@ func TestBoardGetSchemaUpgraded(t *testing.T) {
 // 数字升到当前版本 —— 否则每份旧板都会在下一次保存后继续是 1，"统一写最新"永远到不了。
 func TestBoardSaveWritesSchema2(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a, _ := bdFixture(t, m)
 
 	// schema 1 + version:0（跟随最新）一起保存：升级不能把 0 变成别的数字。
 	const schema1 = `{"schema":1,"title":"升级板","nodes":[{"id":"n1","kind":"artifact",` +
 		`"frame":{"x":0,"y":0,"w":200,"h":120},` +
-		`"artifact":{"artifactId":"art_0123abcd","version":0,"entry":"artifacts/landing/index.html"}}],"edges":[]}`
+		`"artifact":{"artifactId":"art_0123abcd","version":0,"entry":"landing/index.html"}}],"edges":[]}`
 	var payload map[string]any
 	if err := json.Unmarshal([]byte(schema1), &payload); err != nil {
 		t.Fatal(err)
@@ -1598,7 +1622,7 @@ func TestBoardSaveWritesSchema2(t *testing.T) {
 	}
 
 	// 磁盘：当前 schema，内容不变。
-	disk, err := os.ReadFile(filepath.Join(ws, "artifacts", "bd", "board.json"))
+	disk, err := os.ReadFile(filepath.Join(root, "bd", "board.json"))
 	if err != nil {
 		t.Fatalf("读磁盘失败: %v", err)
 	}
@@ -1610,7 +1634,7 @@ func TestBoardSaveWritesSchema2(t *testing.T) {
 		t.Fatalf("升级不许改内容: title = %q", doc.Title)
 	}
 	ref := doc.Nodes[0].Artifact
-	if ref == nil || ref.Version != 0 || ref.Entry != "artifacts/landing/index.html" {
+	if ref == nil || ref.Version != 0 || ref.Entry != "landing/index.html" {
 		t.Fatalf("升级不许改引用: %+v", ref)
 	}
 
@@ -1627,6 +1651,7 @@ func TestBoardSaveWritesSchema2(t *testing.T) {
 // 一次小改动就会变成"整份文件都变了"的 diff，历史里再也看不出改了什么。
 func TestBoardSaveKeepsCurrentSchemaBytes(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a, _ := bdFixture(t, m)
 
 	payload := bdSchema3Payload(t)
@@ -1637,7 +1662,7 @@ func TestBoardSaveKeepsCurrentSchemaBytes(t *testing.T) {
 	if artifactCode(r) != "" {
 		t.Fatalf("当前 schema 保存应当成功: %v", r)
 	}
-	disk, err := os.ReadFile(filepath.Join(ws, "artifacts", "bd", "board.json"))
+	disk, err := os.ReadFile(filepath.Join(root, "bd", "board.json"))
 	if err != nil {
 		t.Fatalf("读磁盘失败: %v", err)
 	}
@@ -1652,6 +1677,7 @@ func TestBoardSaveKeepsCurrentSchemaBytes(t *testing.T) {
 // 那种改法（升级分支把 doc.Schema=2 原样写回）会让这条测试红。
 func TestBoardSaveUpgradesSchema2(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws, a, _ := bdFixture(t, m)
 
 	payload := bdSchema2Payload(t)
@@ -1661,7 +1687,7 @@ func TestBoardSaveUpgradesSchema2(t *testing.T) {
 	if artifactCode(r) != "" {
 		t.Fatalf("schema 2 保存应当成功（旧板照存）: %v", r)
 	}
-	disk, err := os.ReadFile(filepath.Join(ws, "artifacts", "bd", "board.json"))
+	disk, err := os.ReadFile(filepath.Join(root, "bd", "board.json"))
 	if err != nil {
 		t.Fatalf("读磁盘失败: %v", err)
 	}
@@ -1723,11 +1749,12 @@ func TestBoardSaveRejectsSchemaNewer(t *testing.T) {
 // 半截评论"），这里会被误报成坏文档 —— 用户要做的动作是升级客户端，不是改 JSON。
 func TestBoardGetRejectsSchemaNewer(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := t.TempDir()
 	// 手改过的 / 新客户端写的文档：schema 4 里有本进程不认识的字段。
-	writeArtifactFile(t, ws, "artifacts/bd/board.json",
+	writeArtifactFile(t, root, "bd/board.json",
 		`{"schema":4,"nodes":[],"comments":[{"id":"c1","x":0,"y":0,"body":"新版本才有的字段","createdAt":1}]}`)
-	a, _ := bdPublish(t, m, ws, "artifacts/bd/board.json", "新板")
+	a, _ := bdPublish(t, m, ws, "bd/board.json", "新板")
 
 	r := artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
 		"workspace": ws, "id": string(a.ID),

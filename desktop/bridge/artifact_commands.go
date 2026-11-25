@@ -54,11 +54,6 @@ const (
 	artifactListMaxLimit = 500
 	// artifactLockFile 第二实例只读的标记文件（见 artifactWriteGate）。
 	artifactLockFile = "LOCK"
-	// artifactSourceRoot/artifactSourcePrefix 产物区：只有它下面的文件才是"可发布
-	// 入口"（§5.3）。别处的产出（.scratch/、reports/）要先"提升"成产物区入口，
-	// 那是 promote 工具的事。
-	artifactSourceRoot   = "artifacts"
-	artifactSourcePrefix = artifactSourceRoot + "/"
 	// 单文件 50MB / 单产物 200MB 的上限在 artifacts/closure.go（闭包的唯一实现）：
 	// bridge 与 Agent 工具共用同一份，避免"工具放行、用户点发布被拒"这种分叉。
 	//
@@ -240,21 +235,78 @@ func (m *manager) artifactWorkspace(c command) (ws, wsKey string, ok bool) {
 	return abs, wsKey, true
 }
 
-// artifactStore 取（必要时打开）某个工作区的版本库。
+// artifactGlobalRoot 全局产物库根（绝对路径，0700）。
 //
-// 为什么按工作区缓存实例、且**不**随工作区关闭而 Close：版本库的后台 goroutine
-// 只做 fsync 批处理与 GC，代价极低；而重建实例要回放 journal（切项目来回切就会
-// 反复付这笔启动费）。journal 是追加日志，进程硬停也能靠下次启动的回放恢复。
-func (m *manager) artifactStore(ws string) (*artifacts.Store, error) {
+// 口径（docs/GLOBAL_ARTIFACTS_MIGRATION_2026-11-24.md §1）：`$HAI_ARTIFACTS_DIR` 优先，
+// 否则 `<appDataDir>/artifacts`（生产 = `$HOME/.go-code/artifacts`，与
+// artifacts.DefaultGlobalRoot 同一路径；测试里 appDataDirOverride 把整棵子树隔离到
+// 临时目录，不会碰真实 ~/.go-code）。
+//
+// 与 artifacts.DefaultGlobalRoot 的差别只有一处：这里走 appDataDir() 而不是
+// os.UserHomeDir()，因为 bridge 的 APP 级存储已经统一走 appDataDir（测试注入点也只有一个）。
+// artifactOptionalWorkspace 解析**可选**的 workspace（读类命令：list/get/export/cover/
+// 文档读）。空 = 全局读（不绑定任何工作区）；给了就只用于运行时错误归因/来源筛选。
+func (m *manager) artifactOptionalWorkspace(c command) (ws, wsKey string, ok bool) {
+	raw := strings.TrimSpace(str(c.Payload, "workspace"))
+	if raw == "" {
+		return "", "", true
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		m.respCode(c, false, "workspace 解析失败: "+err.Error(), codeArtifactBadRequest, nil)
+		return "", "", false
+	}
+	abs = filepath.Clean(abs)
+	return abs, artifactWSKey(abs), true
+}
+
+func artifactGlobalRoot() (string, error) {
+	if v := strings.TrimSpace(os.Getenv(artifacts.EnvArtifactsDir)); v != "" {
+		abs, err := filepath.Abs(v)
+		if err != nil {
+			return "", fmt.Errorf("artifacts: resolve %s=%q: %w", artifacts.EnvArtifactsDir, v, err)
+		}
+		return abs, nil
+	}
+	dir := appDataDir()
+	if strings.TrimSpace(dir) == "" {
+		return "", artifacts.ErrNoHome
+	}
+	return filepath.Join(dir, "artifacts"), nil
+}
+
+// ensureArtifactGlobalRoot 取全局根并 MkdirAll(0700)。
+func ensureArtifactGlobalRoot() (string, error) {
+	root, err := artifactGlobalRoot()
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", fmt.Errorf("artifacts: create %s: %w", root, err)
+	}
+	return root, nil
+}
+
+// artifactStore 取（必要时打开）**全局唯一**的版本库。
+//
+// ws 参数只为调用点兼容保留（日志/错误归因用）：Phase 2 之后一个进程只有一个库，
+// 按工作区各开一个 Store 会让两个实例各自持有 journal 与 L1 索引（同目录双写 =
+// 版本号互相覆盖、GC 互删对方正在写的 blob）。map 的键是**全局根**，于是"换工作区"
+// 不再产生第二个实例；不随工作区关闭而 Close（后台只做 fsync/GC，重建要回放 journal）。
+func (m *manager) artifactStore(_ string) (*artifacts.Store, error) {
+	root, err := ensureArtifactGlobalRoot()
+	if err != nil {
+		return nil, err
+	}
 	m.artifactMu.Lock()
 	defer m.artifactMu.Unlock()
-	if s := m.artifactStores[ws]; s != nil {
+	if s := m.artifactStores[root]; s != nil {
 		return s, nil
 	}
 	if m.artifactStores == nil {
 		m.artifactStores = make(map[string]*artifacts.Store)
 	}
-	s, err := artifacts.Open(filepath.Join(ws, ".artifacts"), artifacts.WithLogger(func(format string, args ...any) {
+	s, err := artifacts.Open(root, artifacts.WithLogger(func(format string, args ...any) {
 		// 版本库的日志是"磁盘上出现了异常"（journal 残行、对账回退、blob 损坏），
 		// 属于排障信息：走 stderr，不进事件流（前端不为它渲染任何东西）。
 		fmt.Fprintf(os.Stderr, "[ARTIFACTS] "+format+"\n", args...)
@@ -262,13 +314,13 @@ func (m *manager) artifactStore(ws string) (*artifacts.Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	m.artifactStores[ws] = s
+	m.artifactStores[root] = s
 	return s, nil
 }
 
 // artifactWriteGate 写类命令的只读闸（R13 的**简化**实现）。
 //
-// 机制：`<ws>/.artifacts/LOCK` 里存持有者 pid。
+// 机制：`<globalRoot>/LOCK` 里存持有者 pid（**全局单锁**：一个用户一份产物库）。
 //   - 文件不存在 → 以 O_EXCL 建它并写入本进程 pid（本实例就是唯一写者）；
 //   - pid == 本进程 → 放行（同一 bridge 反复调用）；
 //   - pid 是**活着的**其他进程 → 返回 READONLY（§6.7：另一个窗口正在写入）；
@@ -289,8 +341,12 @@ func (m *manager) artifactStore(ws string) (*artifacts.Store, error) {
 //     导出同样不查（见 artifactCmdExport）。
 //
 // 完整实现（flock + 心跳 + 主实例接管）属于 R13 的正式版本，不在这批。
-func (m *manager) artifactWriteGate(ws string) error {
-	lockPath := filepath.Join(ws, ".artifacts", artifactLockFile)
+func (m *manager) artifactWriteGate(_ string) error {
+	root, err := ensureArtifactGlobalRoot()
+	if err != nil {
+		return err
+	}
+	lockPath := filepath.Join(root, artifactLockFile)
 	// 最多三轮：抢输（O_EXCL 撞上别人）或陈旧锁在回读比对时被别人接管，都要回到顶部
 	// 按**当下的** pid 重新判定 —— 而不是盲信第一轮的结论。
 	for attempt := 0; attempt < 3; attempt++ {
@@ -406,8 +462,8 @@ func (m *manager) releaseArtifactLocks() {
 	m.artifactStores = map[string]*artifacts.Store{}
 	m.artifactMu.Unlock()
 
-	for ws, s := range stores {
-		lockPath := filepath.Join(ws, ".artifacts", artifactLockFile)
+	for _, s := range stores {
+		lockPath := filepath.Join(s.Root(), artifactLockFile)
 		if pid, ok := readArtifactLockPid(lockPath); ok && pid == os.Getpid() {
 			if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				// 删不掉不是致命错误（下次启动会按陈旧锁接管），但要留痕。
@@ -458,6 +514,24 @@ func artifactRespErr(c command, m *manager, err error) {
 
 // ——————————————————————————— list ———————————————————————————
 
+// artifactListItem 列表/详情里的产物视图：Artifact 原样 + `workspace` 别名。
+//
+// 前端契约（Phase 3）读的是 `workspace`（来源工作区绝对路径，可空），而磁盘上的
+// JSON 字段叫 `ws_key`。两个都给：`ws_key` 是版本库的持久字段，`workspace` 是 IPC
+// 契约字段 —— 让前端去读 `ws_key` 等于把"来源工作区"这个产品概念绑死在库的内部命名上。
+type artifactListItem struct {
+	artifacts.Artifact
+	Workspace string `json:"workspace"`
+}
+
+func artifactListItems(in []artifacts.Artifact) []artifactListItem {
+	out := make([]artifactListItem, 0, len(in))
+	for _, a := range in {
+		out = append(out, artifactListItem{Artifact: a, Workspace: a.WSKey})
+	}
+	return out
+}
+
 // artifactSortEntry 排序与游标的共同键。
 //
 // 分页用 keyset（primary, id）而不是 offset：管理页会同时有新产物发布与删除，
@@ -474,16 +548,24 @@ type artifactSortEntry struct {
 // `{items, total, nextCursor}`。total 是**过滤后**的总数（前端要显示"共 N 个"），
 // 不是本页条数。
 func (m *manager) artifactCmdList(c command) {
-	ws, wsKey, ok := m.artifactWorkspace(c)
-	if !ok {
-		return
+	// 读类命令**不要求** workspace：全局库里的产物跨工作区可见（§3 表第一行）。
+	// 给了 workspace 只当作**来源筛选**（Artifact.WSKey 是第一次发布它的工作区），
+	// 不给就是全量 —— 否则"没打开项目"的用户会看到一个空产物页。
+	originKey := ""
+	if raw := strings.TrimSpace(str(c.Payload, "workspace")); raw != "" {
+		abs, err := filepath.Abs(raw)
+		if err != nil {
+			m.respCode(c, false, "workspace 解析失败: "+err.Error(), codeArtifactBadRequest, nil)
+			return
+		}
+		originKey = artifactWSKey(filepath.Clean(abs))
 	}
-	st, err := m.artifactStore(ws)
+	st, err := m.artifactStore("")
 	if err != nil {
 		m.respCode(c, false, "打开产物库失败: "+err.Error(), codeArtifactBadRequest, nil)
 		return
 	}
-	all, err := st.List(wsKey)
+	all, err := st.ListAll()
 	if err != nil {
 		artifactRespErr(c, m, err)
 		return
@@ -492,6 +574,9 @@ func (m *manager) artifactCmdList(c command) {
 	typeFilter := strings.TrimSpace(str(c.Payload, "type"))
 	entries := make([]artifactSortEntry, 0, len(all))
 	for _, a := range all {
+		if originKey != "" && a.WSKey != originKey {
+			continue
+		}
 		if typeFilter != "" && a.Type != typeFilter {
 			continue
 		}
@@ -555,10 +640,11 @@ func (m *manager) artifactCmdList(c command) {
 	if start > len(entries) {
 		start = len(entries)
 	}
-	items := make([]artifacts.Artifact, 0, end-start)
+	page := make([]artifacts.Artifact, 0, end-start)
 	for _, e := range entries[start:end] {
-		items = append(items, e.art)
+		page = append(page, e.art)
 	}
+	items := artifactListItems(page)
 	next := ""
 	if end < len(entries) && end > start {
 		last := entries[end-1]
@@ -568,6 +654,9 @@ func (m *manager) artifactCmdList(c command) {
 		"items":      items,
 		"total":      len(entries),
 		"nextCursor": next,
+		// root 是**全局产物根**（绝对路径）：前端要展示/复制"这份产物的绝对路径"，
+		// 而 entry 是全局相对，不能再拿 `<当前 workspace>/<entry>` 拼（源码已全局）。
+		"root": st.Root(),
 	})
 }
 
@@ -644,7 +733,7 @@ func decodeArtifactCursor(cur string) (primary, id string, err error) {
 // path → blob hash；verify 是该版本 `verify/` 下的自检截图名（缺失 = 空数组，
 // 不是错误：Phase 1 可能还没跑过自检，报错会让抽屉每次都红字）。
 func (m *manager) artifactCmdGet(c command) {
-	ws, _, ok := m.artifactWorkspace(c)
+	ws, _, ok := m.artifactOptionalWorkspace(c)
 	if !ok {
 		return
 	}
@@ -749,7 +838,9 @@ func (m *manager) artifactCmdGet(c command) {
 		}
 	}
 	m.resp(c, true, "", map[string]any{
-		"artifact":   a,
+		"artifact": artifactListItem{Artifact: a, Workspace: a.WSKey},
+		// 全局产物根（绝对路径）：与 list 同一契约，前端拼绝对源码路径只认它。
+		"root":       st.Root(),
 		"versions":   views,
 		"version":    want,
 		"version_id": versionID,
@@ -805,7 +896,7 @@ func artifactDesignSystemSummaryAt(st *artifacts.Store, id artifacts.ArtifactID,
 // 为什么非 design 回 UNSUPPORTED 而不是空报告：空报告（ok:true, issues:[]）会被读成
 // "检查过了，没问题"，而真相是"这份产物没有可检查的画板"。
 func (m *manager) artifactCmdLint(c command) {
-	ws, _, ok := m.artifactWorkspace(c)
+	ws, _, ok := m.artifactOptionalWorkspace(c)
 	if !ok {
 		return
 	}
@@ -854,7 +945,7 @@ func artifactReportMap(v any) map[string]any {
 // 空标题在命令面就拒绝（BAD_REQUEST），不落到 store 的通用错误里：前端要的是
 // "没填名字"，而不是一句从库里冒出来的英文。
 func (m *manager) artifactCmdRename(c command) {
-	ws, _, ok := m.artifactWorkspace(c)
+	ws, _, ok := m.artifactWorkspace(c) // 写类：workspace 只做审计/事件归因
 	if !ok {
 		return
 	}
@@ -921,7 +1012,12 @@ func (m *manager) artifactCmdDelete(c command) {
 	deleteFiles := boolVal(c.Payload["deleteFiles"])
 	var removeSource func(rel string) error
 	if deleteFiles {
-		removeSource = func(rel string) error { return artifactRemoveSource(ws, a.Entry, rel) }
+		root, rerr := artifactGlobalRoot()
+		if rerr != nil {
+			artifactRespErr(c, m, rerr)
+			return
+		}
+		removeSource = func(rel string) error { return artifactRemoveSource(root, a.Entry, rel) }
 	}
 	if err := st.Delete(id, deleteFiles, removeSource); err != nil {
 		artifactRespErr(c, m, err)
@@ -930,34 +1026,40 @@ func (m *manager) artifactCmdDelete(c command) {
 	m.resp(c, true, "", map[string]any{"ok": true, "deletedFiles": deleteFiles})
 }
 
-// artifactRemoveSource 删源码时的路径闸：只许删**入口父目录**（且必须是
-// `artifacts/<name>/`），并且要确认真实路径仍在工作区内。
+// artifactRemoveSource 删源码时的路径闸：只许删**全局根下入口的父目录**
+// （`<root>/<slug>/`），并且要确认真实路径仍在全局根内。
 //
-// 为什么按目录删而不是按文件删：产物区约定"入口所在目录 = 这个产物的全部源码"，
+// 为什么按目录删而不是按文件删：产物源码的约定是"入口所在目录 = 这个产物的全部源码"，
 // 只删入口会留下半份产物（css/js 还在），用户下次重新发布又冒出来。
 //
-// 为什么在 `artifacts/` 本身或工作区根就退化成按文件删：`artifacts/index.html`
-// 的父目录是 `artifacts/` —— 删它会连带清掉**所有**产物，那不是用户点"删除"的
-// 意思。边界就是"入口的父目录"，但父目录是产物区根时不能用。
-func artifactRemoveSource(ws, entryRel, rel string) error {
+// 为什么**绝不**回退到"工作区同名目录"：迁移后 `<ws>/artifacts` 不读不迁移，用户
+// 磁盘上可能还有一份旧目录 —— 按 entry 同名去删它会删掉与这个产物无关的旧数据。
+// 入口只有一层（`<slug>/<file>`）或入口就是全局根时只删那一个文件：删 `<root>/` 会
+// 连带清掉整个库，那不是用户点"删除"的意思。
+func artifactRemoveSource(root, entryRel, rel string) error {
 	cleanRel, err := artifacts.NormalizeRel(rel)
 	if err != nil {
 		return err
 	}
-	abs, err := artifactJoinWorkspace(ws, cleanRel)
+	abs, err := artifactJoinRoot(root, cleanRel)
 	if err != nil {
 		return err
 	}
 	dirRel := path.Dir(entryRel)
-	if dirRel != "." && dirRel != artifactSourceRoot && strings.HasPrefix(dirRel+"/", artifactSourcePrefix) {
-		dirAbs, derr := artifactJoinWorkspace(ws, dirRel)
-		if derr != nil {
-			return derr
+	// 只有 `<slug>/...` 形态的父目录才是"这个产物的目录"：全局根本身不能删（里面是
+	// index.json / blobs / 其他产物），保留名也不能被当成产物目录 —— 两者都交给
+	// ValidateArtifactEntry 判定（slug + 保留名 + art_ 前缀的唯一实现）。
+	if dirRel != "." && dirRel != "/" {
+		if _, serr := artifacts.ArtifactSlug(dirRel + "/x"); serr == nil {
+			dirAbs, derr := artifactJoinRoot(root, dirRel)
+			if derr != nil {
+				return derr
+			}
+			if err := os.RemoveAll(dirAbs); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("删除产物目录失败: %w", err)
+			}
+			return nil
 		}
-		if err := os.RemoveAll(dirAbs); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("删除产物目录失败: %w", err)
-		}
-		return nil
 	}
 	if err := os.Remove(abs); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("删除文件失败: %w", err)
@@ -965,22 +1067,33 @@ func artifactRemoveSource(ws, entryRel, rel string) error {
 	return nil
 }
 
-// artifactJoinWorkspace 把工作区相对路径拼成绝对路径，并确认真实目标没跑出工作区
+// artifactJoinRoot 把**全局根相对**路径拼成绝对路径，并确认真实目标没跑出全局根
 // （软链接桥是真实存在的手法，只做词法判定不够）。
-func artifactJoinWorkspace(ws, rel string) (string, error) {
-	base := filepath.Clean(ws)
+func artifactJoinRoot(root, rel string) (string, error) {
+	base := filepath.Clean(root)
 	abs := filepath.Clean(filepath.Join(base, filepath.FromSlash(rel)))
 	if abs != base && !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
-		return "", fmt.Errorf("路径逃出工作区: %s", rel)
+		return "", fmt.Errorf("路径逃出全局产物根: %s", rel)
 	}
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		realBase := base
-		if rb, err := filepath.EvalSymlinks(base); err == nil {
-			realBase = rb
+	// 只解析已存在的部分：写新文件时目标还不存在（EvalSymlinks 会 ENOENT），
+	// 但父目录的软链接必须照样挡住。
+	realBase := base
+	if rb, err := filepath.EvalSymlinks(base); err == nil {
+		realBase = rb
+	}
+	probe := abs
+	for {
+		if real, err := filepath.EvalSymlinks(probe); err == nil {
+			if real != realBase && !strings.HasPrefix(real, realBase+string(os.PathSeparator)) {
+				return "", fmt.Errorf("路径经软链接逃出全局产物根: %s", rel)
+			}
+			break
 		}
-		if real != realBase && !strings.HasPrefix(real, realBase+string(os.PathSeparator)) {
-			return "", fmt.Errorf("路径经软链接逃出工作区: %s", rel)
+		parent := filepath.Dir(probe)
+		if parent == probe || len(parent) < len(base) {
+			break
 		}
+		probe = parent
 	}
 	return abs, nil
 }
@@ -1002,17 +1115,19 @@ func (m *manager) artifactCmdPublish(c command) {
 		m.respCode(c, false, "entry 为空", codeArtifactBadRequest, nil)
 		return
 	}
-	entryRel, err := m.artifactRelFromPayload(ws, raw)
+	root, rerr := ensureArtifactGlobalRoot()
+	if rerr != nil {
+		m.respCode(c, false, "全局产物根不可用: "+rerr.Error(), codeArtifactBadRequest, nil)
+		return
+	}
+	// entry 接受绝对路径（必须在全局根下）或全局相对 `<slug>/...`，出口统一过
+	// ValidateArtifactEntry（slug / 保留名 / 逃逸的唯一闸门）。
+	entryRel, err := m.artifactRelFromPayload(root, raw)
 	if err != nil {
-		m.respCode(c, false, "只能发布工作区内的文件: "+err.Error(), codeArtifactEntryOutside, nil)
+		m.respCode(c, false, "只能发布全局产物根内的文件: "+err.Error(), codeArtifactEntryOutside, nil)
 		return
 	}
-	if !strings.HasPrefix(entryRel, artifactSourcePrefix) {
-		m.respCode(c, false, "只能发布 "+artifactSourcePrefix+" 下的文件（先提升为产物区入口）: "+entryRel,
-			codeArtifactEntryOutside, nil)
-		return
-	}
-	abs, err := artifactJoinWorkspace(ws, entryRel)
+	abs, err := artifactJoinRoot(root, entryRel)
 	if err != nil {
 		m.respCode(c, false, err.Error(), codeArtifactEntryOutside, nil)
 		return
@@ -1038,11 +1153,11 @@ func (m *manager) artifactCmdPublish(c command) {
 	// design 的闭包退回入口目录，其他画板直接从新版本里消失（store 侧同一条兜底）。
 	typ := strings.TrimSpace(str(c.Payload, "type"))
 	if typ == "" {
-		if cur, gerr := st.Get(artifacts.NewArtifactID(wsKey, entryRel)); gerr == nil {
+		if cur, gerr := st.Get(artifacts.NewArtifactIDForEntry(entryRel)); gerr == nil {
 			typ = cur.Type
 		}
 	}
-	files, closure, cerr := artifacts.CollectClosure(ws, entryRel, typ)
+	files, closure, cerr := artifacts.CollectClosure(root, entryRel, typ)
 	if cerr != nil {
 		switch {
 		case errors.Is(cerr, artifacts.ErrClosureTooLarge):
@@ -1056,8 +1171,11 @@ func (m *manager) artifactCmdPublish(c command) {
 	}
 
 	// PublishCollected 按 type 选写路径：design 先 stamping（补 data-nid），其余快照。
+	// ScopeGlobal：id = sha256(entry)，WSKey 降级为**来源工作区**（第一次发布者保留）。
+	// 跨工作区发布同一个 entry = 同一个产物的新版本，不是另一张卡片。
 	a, v, perr := st.PublishCollected(artifacts.PublishRequest{
 		WSKey:      wsKey,
+		Scope:      artifacts.ScopeGlobal,
 		Entry:      entryRel,
 		Type:       typ,
 		Title:      strings.TrimSpace(str(c.Payload, "title")),
@@ -1107,22 +1225,31 @@ func (m *manager) artifactCmdPublish(c command) {
 	m.resp(c, true, "", resp)
 }
 
-// artifactRelFromPayload 把 entry 归一化成"工作区相对 posix 路径"。
+// artifactRelFromPayload 把 entry 归一化成"**全局根相对** posix 路径"（`<slug>/...`）。
 //
-// 绝对路径允许（用户可能从文件树拖一个绝对路径进来），但必须在工作区内 ——
-// 否则「发布」就是把工作区外的文件复制进版本库，那是另一条产品路径（promote）。
-func (m *manager) artifactRelFromPayload(ws, raw string) (string, error) {
+// 绝对路径允许（用户可能从文件树拖一个绝对路径进来），但必须在全局产物根下 ——
+// 否则「发布」就是把库外的文件复制进版本库，那是另一条产品路径（promote）。
+// 相对路径按全局根解析，且必须过 ValidateArtifactEntry（至少两段、slug 合规、
+// 不占用 index.json/idx/blobs/scratch/exports/LOCK/art_ 这些库内部名字）。
+func (m *manager) artifactRelFromPayload(root, raw string) (string, error) {
 	p := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
-	if filepath.IsAbs(p) || strings.HasPrefix(p, "/") {
-		rel, err := filepath.Rel(filepath.Clean(ws), filepath.Clean(filepath.FromSlash(p)))
+	if p == "" {
+		return "", artifacts.ErrInvalidEntry
+	}
+	if filepath.IsAbs(filepath.FromSlash(p)) {
+		base := filepath.Clean(root)
+		abs := filepath.Clean(filepath.FromSlash(p))
+		if abs == base || !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
+			return "", fmt.Errorf("%s 不在全局产物根 %s 内", raw, root)
+		}
+		rel, err := filepath.Rel(base, abs)
 		if err != nil {
 			return "", err
 		}
-		slashed := filepath.ToSlash(rel)
-		if slashed == ".." || strings.HasPrefix(slashed, "../") {
-			return "", fmt.Errorf("%s 不在工作区 %s 内", raw, ws)
-		}
-		p = slashed
+		p = filepath.ToSlash(rel)
+	}
+	if err := artifacts.ValidateArtifactEntry(p); err != nil {
+		return "", err
 	}
 	return artifacts.NormalizeRel(p)
 }
@@ -1142,7 +1269,7 @@ func (m *manager) artifactRelFromPayload(ws, raw string) (string, error) {
 // "导出"就被拒，哪怕导出根本没有碰版本库的写路径。§6.6 的"写类"清单因此按实际写点收敛：
 // 导出是读类。
 func (m *manager) artifactCmdExport(c command) {
-	ws, _, ok := m.artifactWorkspace(c)
+	ws, _, ok := m.artifactOptionalWorkspace(c)
 	if !ok {
 		return
 	}
@@ -1181,7 +1308,10 @@ func (m *manager) artifactCmdExport(c command) {
 		artifactRespErr(c, m, err)
 		return
 	}
-	res, err := artifacts.ExportSnapshot(st, art, ver, format, st.ExportDir())
+	// 每个产物版本一个子目录（`exports/<id>-v<N>/`）：全局库之后标题不再带工作区前缀，
+	// 两个工作区里的同名产物（"周报"）会撞同一个文件名，后导出的静默覆盖前一个。
+	res, err := artifacts.ExportSnapshot(st, art, ver, format,
+		filepath.Join(st.ExportDir(), fmt.Sprintf("%s-v%d", art.ID, ver.Version)))
 	if err != nil {
 		switch {
 		case errors.Is(err, artifacts.ErrUnsupported):
@@ -1464,12 +1594,19 @@ func (m *manager) activateSelectionGuard(sid, wsRoot string) error {
 		// 激活一个空集合等于"任何写都拒"，会把用户困在无法修改的状态里。
 		return errors.New("选区引用的版本文件清单为空（版本可能已被回收）")
 	}
+	// 守卫的 root 是**全局产物根**（allowedPaths = version.Files，键是全局相对）：
+	// 源码已经不在工作区里，拿工作区根做归一化基准会让每一条绝对路径都被判成"越界"。
+	root, rerr := artifactGlobalRoot()
+	if rerr != nil {
+		return rerr
+	}
+	_ = wsRoot // 参数保留：调用方仍按活动工作区触发激活（审计/身份），但基准是全局根
 	g := m.writeGuard()
 	if g.Active(sid) {
 		g.Extend(sid, allowed)
 		return nil
 	}
-	g.Activate(sid, wsRoot, allowed)
+	g.Activate(sid, root, allowed)
 	return nil
 }
 
@@ -2323,7 +2460,7 @@ func (m *manager) artifactCmdPreview(c command) {
 // 而封面本来就是几十 KB 的缩略图 —— 一次内联比"给路径 + 再开一个协议处理器"简单得多。
 // 超过 256KB 说明封面不是缩略图，回 TOO_LARGE 让前端走截图队列重建。
 func (m *manager) artifactCmdCover(c command) {
-	ws, _, ok := m.artifactWorkspace(c)
+	ws, _, ok := m.artifactOptionalWorkspace(c)
 	if !ok {
 		return
 	}
@@ -2653,7 +2790,8 @@ func (m *manager) artifactCmdWhiteboardSave(c command) {
 // 读的是版本快照而不是磁盘（§16.2 约束 1）：用户回看 v3 时必须看到 v3 的字节，否则
 // "看旧版本"和"看当前文件"会给出同一个结果，版本库就成了摆设。
 func (m *manager) artifactCmdDocGet(c command, spec artifactDocCommand) {
-	ws, wsKey, ok := m.artifactWorkspace(c)
+	// 读类：workspace 可选（全局库），给了也不按来源工作区拒绝。
+	ws, _, ok := m.artifactOptionalWorkspace(c)
 	if !ok {
 		return
 	}
@@ -2675,10 +2813,6 @@ func (m *manager) artifactCmdDocGet(c command, spec artifactDocCommand) {
 	a, gerr := st.Get(id)
 	if gerr != nil {
 		artifactRespErr(c, m, gerr)
-		return
-	}
-	if a.WSKey != wsKey {
-		m.respCode(c, false, "产物不存在: "+rawID, codeArtifactNotFound, nil)
 		return
 	}
 	if a.Type != spec.typ {
@@ -2808,10 +2942,6 @@ func (m *manager) artifactDocTarget(c command, spec artifactDocCommand, ws, wsKe
 		artifactRespErr(c, m, gerr)
 		return nil, artifacts.Artifact{}, false
 	}
-	if a.WSKey != wsKey {
-		m.respCode(c, false, "产物不存在: "+rawID, codeArtifactNotFound, nil)
-		return nil, artifacts.Artifact{}, false
-	}
 	if a.Type != spec.typ {
 		m.respCode(c, false, "这个产物不是"+spec.label+"（type="+a.Type+"），不能写入"+spec.writeTarget, codeArtifactBadRequest, nil)
 		return nil, artifacts.Artifact{}, false
@@ -2881,8 +3011,13 @@ func (m *manager) artifactDocVersionBytes(c command, spec artifactDocCommand, st
 func (m *manager) artifactDocCommit(c command, spec artifactDocCommand, ws, wsKey string, st *artifacts.Store, a artifacts.Artifact, doc []byte, extra map[string]any) {
 	// 写盘位置由入口推导（rootFor 是唯一实现），再过一次工作区包含校验：
 	// 产物 entry 来自版本库的 meta.json，而 meta 在磁盘上（用户可改），不能默认它干净。
+	root, rerr := ensureArtifactGlobalRoot()
+	if rerr != nil {
+		m.respCode(c, false, "全局产物根不可用: "+rerr.Error(), codeArtifactBadRequest, nil)
+		return
+	}
 	rel := path.Join(spec.rootFor(a.Entry), spec.file)
-	abs, jerr := artifactJoinWorkspace(ws, rel)
+	abs, jerr := artifactJoinRoot(root, rel)
 	if jerr != nil {
 		m.respCode(c, false, jerr.Error(), codeArtifactEntryOutside, nil)
 		return
@@ -2909,7 +3044,7 @@ func (m *manager) artifactDocCommit(c command, spec artifactDocCommand, ws, wsKe
 
 	// 闭包与 artifact_cmd_publish 同一实现：非 design 只收入口所在目录（文档的根就是
 	// 入口的父目录，文档与同目录的静态资源一起进这一版）。
-	files, closure, cerr := artifacts.CollectClosure(ws, a.Entry, a.Type)
+	files, closure, cerr := artifacts.CollectClosure(root, a.Entry, a.Type)
 	if cerr != nil {
 		rollback()
 		switch {
@@ -2926,6 +3061,7 @@ func (m *manager) artifactDocCommit(c command, spec artifactDocCommand, ws, wsKe
 	// 会让管理页的卡片变回文件名。
 	pubArt, ver, perr := st.PublishCollected(artifacts.PublishRequest{
 		WSKey:      wsKey,
+		Scope:      artifacts.ScopeGlobal,
 		Entry:      a.Entry,
 		Type:       a.Type,
 		Title:      a.Title,

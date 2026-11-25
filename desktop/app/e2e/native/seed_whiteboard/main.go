@@ -63,7 +63,7 @@ var boards = []board{
 		bodies:   [3]string{"Alpha card one", "Alpha card two", "Alpha card three"},
 		tones:    [3]string{"blue", "green", "orange"},
 		arrow:    "A1 → A2",
-		dir:      "artifacts/wb-a",
+		dir:      "wb-a",
 	},
 	{
 		key:      "b",
@@ -74,7 +74,7 @@ var boards = []board{
 		bodies:   [3]string{"Beta card one", "Beta card two", "Beta card three"},
 		tones:    [3]string{"violet", "red", "neutral"},
 		arrow:    "B1 → B2",
-		dir:      "artifacts/wb-b",
+		dir:      "wb-b",
 	},
 }
 
@@ -149,7 +149,15 @@ func main() {
 	if real, err := filepath.EvalSymlinks(ws); err == nil {
 		wsKey = real
 	}
-	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	// 全局产物库（e2e 的 HOME 是临时的，天然隔离到 $TMP/.go-code/artifacts）。
+	root, err := artifacts.DefaultGlobalRoot()
+	if err != nil {
+		fail(err)
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		fail(err)
+	}
+	st, err := artifacts.Open(root)
 	if err != nil {
 		fail(err)
 	}
@@ -173,13 +181,14 @@ func main() {
 			fail(err)
 		}
 		// ② 闭包（白板根 = 入口父目录）。
-		files, info, cerr := artifacts.CollectClosure(ws, entry, artifacts.TypeWhiteboard)
+		files, info, cerr := artifacts.CollectClosure(root, entry, artifacts.TypeWhiteboard)
 		if cerr != nil {
 			fail(cerr)
 		}
 		// ③ 唯一写序（非 design 走快照发布，与 bridge 的 artifact_cmd_publish 同一条）。
 		art, ver, perr := st.PublishCollected(artifacts.PublishRequest{
 			WSKey:      wsKey,
+			Scope:      artifacts.ScopeGlobal,
 			Entry:      entry,
 			Type:       artifacts.TypeWhiteboard,
 			Title:      b.title,

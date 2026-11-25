@@ -17,9 +17,9 @@ import (
 
 func TestArtifactPublishBoardValid(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/bd/board.json",
+	h.write(t, "bd/board.json",
 		`{"schema":1,"title":"画布","nodes":[{"id":"n1","kind":"card","frame":{"x":0,"y":0,"w":200,"h":120},"title":"卡片"}],"edges":[]}`)
-	res := h.call(t, "artifact_publish", map[string]any{"entry": "artifacts/bd/board.json"})
+	res := h.call(t, "artifact_publish", map[string]any{"entry": "bd/board.json"})
 	if res["ok"] != true {
 		t.Fatalf("合法 Board 应发布成功: %v", res)
 	}
@@ -35,16 +35,16 @@ func TestArtifactPublishBoardValid(t *testing.T) {
 	if a.Type != artifacts.TypeBoard {
 		t.Fatalf("type = %q，want %q（InferType 必须认 board.json）", a.Type, artifacts.TypeBoard)
 	}
-	if a.Entry != "artifacts/bd/board.json" {
+	if a.Entry != "bd/board.json" {
 		t.Fatalf("entry = %q", a.Entry)
 	}
 }
 
 func TestArtifactPublishBoardExplicitType(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/bd/board.json", `{"schema":1,"nodes":[]}`)
+	h.write(t, "bd/board.json", `{"schema":1,"nodes":[]}`)
 	res := h.call(t, "artifact_publish", map[string]any{
-		"entry": "artifacts/bd/board.json", "type": artifacts.TypeBoard,
+		"entry": "bd/board.json", "type": artifacts.TypeBoard,
 	})
 	if res["ok"] != true {
 		t.Fatalf("显式 type=board 应发布成功: %v", res)
@@ -77,8 +77,8 @@ func TestArtifactPublishBoardRejectsInvalidDoc(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newArtifactHarness(t)
-			h.write(t, "artifacts/bd/board.json", tc.doc)
-			res := h.call(t, "artifact_publish", map[string]any{"entry": "artifacts/bd/board.json"})
+			h.write(t, "bd/board.json", tc.doc)
+			res := h.call(t, "artifact_publish", map[string]any{"entry": "bd/board.json"})
 			if res["ok"] == true {
 				t.Fatalf("坏 Board 不应发布成功: %v", res)
 			}
@@ -106,14 +106,14 @@ func TestArtifactPublishBoardRejectsTypeMismatch(t *testing.T) {
 		typ   string
 		want  string
 	}{
-		{"board.json 传 html", "artifacts/bd/board.json", "html", "must be published with type=board"},
-		{"type=board 传 index.html", "artifacts/bd/index.html", "board", "requires the entry to be named board.json"},
+		{"board.json 传 html", "bd/board.json", "html", "must be published with type=board"},
+		{"type=board 传 index.html", "bd/index.html", "board", "requires the entry to be named board.json"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newArtifactHarness(t)
-			h.write(t, "artifacts/bd/board.json", `{"schema":1,"nodes":[]}`)
-			h.write(t, "artifacts/bd/index.html", "<html><body>hi</body></html>")
+			h.write(t, "bd/board.json", `{"schema":1,"nodes":[]}`)
+			h.write(t, "bd/index.html", "<html><body>hi</body></html>")
 			res := h.call(t, "artifact_publish", map[string]any{"entry": tc.entry, "type": tc.typ})
 			if res["ok"] == true {
 				t.Fatalf("类型与入口不匹配不应发布成功: %v", res)
@@ -133,9 +133,9 @@ func TestArtifactPublishBoardRejectsTypeMismatch(t *testing.T) {
 // 且 type=board 不能借用 whiteboard.json 的入口名。
 func TestArtifactPublishBoardDoesNotRelaxWhiteboardGate(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/wb/whiteboard.json", `{"schema":1,"elements":[],"arrows":[]}`)
+	h.write(t, "wb/whiteboard.json", `{"schema":1,"elements":[],"arrows":[]}`)
 	res := h.call(t, "artifact_publish", map[string]any{
-		"entry": "artifacts/wb/whiteboard.json", "type": artifacts.TypeBoard,
+		"entry": "wb/whiteboard.json", "type": artifacts.TypeBoard,
 	})
 	if res["ok"] == true {
 		t.Fatalf("whiteboard.json 不许以 type=board 发布: %v", res)

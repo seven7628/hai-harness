@@ -2096,6 +2096,14 @@ func (m *manager) execSandbox(workspace, sid string, profile personaProfile, gat
 	if ss.WriteHome == nil || *ss.WriteHome {
 		opts = append(opts, sandbox.WithHomeWrite())
 	}
+	// 全局产物根：源码在 ~/.go-code/artifacts（被 .go-code 的 deny 罩住），必须显式
+	// 重开这一棵子树，否则 bash/run_python 读不到产物源码、也写不进新文件。
+	// WithArtifactsRoot 只重开**源码**写面：库内部（index.json/idx/blobs/scratch/
+	// exports/LOCK/art_*）仍然写拒绝（读放行）。只加项目会话：Hub / 插件 / 只读转换
+	// 沙箱不该拿到全局写面。
+	if root := artifactsRootOrEmpty(); root != "" {
+		opts = append(opts, sandbox.WithArtifactsRoot(root))
+	}
 	// TEMP-STARTUP A7：NewSeatbelt（含 /usr/bin/true 子进程探测）
 	seatStart := time.Now()
 	sb, err := sandbox.NewSeatbelt(workspace, opts...)
@@ -6198,10 +6206,11 @@ func buildPersonaLoop(eng *tools.Engine, workspace, sid string, pc *providerConf
 		agents.WithLLMTimeout(0),
 		agents.WithMaxRetries(11),
 		agents.WithRetryBackoff(agents.FixedBackoff(time.Second)),
-		agents.WithAgentMDDir(workspace),              // 子任务共享工作区 AGENTS.md/CLAUDE.md
-		agents.WithUserAgentMDDir(globalAgentMDDir()), // 用户级 ~/.agents/AGENTS.md（优先级低于工作区层）
-		agents.WithWorkingDir(workspace),              // Current Workspace 环境层：声明子任务文件操作根目录
-		agents.WithSkills(sk),                         // 技能发现清单注入 system（渐进披露；与主会话同实例，启用过滤一致）
+		agents.WithAgentMDDir(workspace),                 // 子任务共享工作区 AGENTS.md/CLAUDE.md
+		agents.WithUserAgentMDDir(globalAgentMDDir()),    // 用户级 ~/.agents/AGENTS.md（优先级低于工作区层）
+		agents.WithWorkingDir(workspace),                 // Current Workspace 环境层：声明子任务文件操作根目录
+		agents.WithArtifactsRoot(artifactsRootOrEmpty()), // Artifacts root：产物源码的全局根（entry 全局相对）
+		agents.WithSkills(sk),                            // 技能发现清单注入 system（渐进披露；与主会话同实例，启用过滤一致）
 		// 能力面按**共享引擎的实际工具集**算（子 agent 继承主 Agent 全部工具，所以与主
 		// 会话通常同结果；但 keep it computed —— 引擎是可变的，凭"应该一样"写死会在
 		// 将来给子 agent 裁工具时静默错位）。模型同为父会话选中的那个。
@@ -6317,11 +6326,12 @@ func buildExploreLoop(workspace string, wd *workdir.State, sid string, pc *provi
 		agents.WithMaxRetries(11),
 		agents.WithRetryBackoff(agents.FixedBackoff(time.Second)),
 		agents.WithSystemPrompt(prompt.DesktopExploreV2),
-		agents.WithAgentMDDir(workspace),               // 共享工作区 AGENTS.md/CLAUDE.md
-		agents.WithUserAgentMDDir(globalAgentMDDir()),  // 用户级 ~/.agents/AGENTS.md（优先级低于工作区层）
-		agents.WithWorkingDir(workspace),               // Current Workspace 环境层
-		agents.WithSkills(sk),                          // 技能发现清单注入 system（渐进披露；与主会话同实例）
-		agents.WithSkillCapabilities(exploreSkillCaps), // 与 load_skill 同一份能力面（窄工具集 + 本会话模型）
+		agents.WithAgentMDDir(workspace),                 // 共享工作区 AGENTS.md/CLAUDE.md
+		agents.WithUserAgentMDDir(globalAgentMDDir()),    // 用户级 ~/.agents/AGENTS.md（优先级低于工作区层）
+		agents.WithWorkingDir(workspace),                 // Current Workspace 环境层
+		agents.WithArtifactsRoot(artifactsRootOrEmpty()), // Artifacts root：产物源码的全局根
+		agents.WithSkills(sk),                            // 技能发现清单注入 system（渐进披露；与主会话同实例）
+		agents.WithSkillCapabilities(exploreSkillCaps),   // 与 load_skill 同一份能力面（窄工具集 + 本会话模型）
 		// 2026-08-22：拷贝主 Agent 的上下文窗口与压缩配置（**拷贝而非共享**）——
 		// 此前 Explore 子 loop 缺省（无窗口/无压缩器），长分析（大 grep/多文件）上下文
 		// 无限增长、必然撞模型窗口。独立 NewLLMCompressor 实例：与主 loop 互不影响。
@@ -6527,6 +6537,18 @@ var artifactEvalHook func(ctx context.Context, srcPath, expr string) (json.RawMe
 // 而工具只知道自己的 Root；把 ws 留在 bridge 侧，工具就不必知道临时文件的布局。
 var artifactShotHook func(ctx context.Context, ws, srcPath, selector string, fullPage bool) (string, int, int, error)
 
+// artifactsRootOrEmpty 装配期取全局产物根（失败给空串）。
+//
+// 失败时不注册产物工具（见 newSessionEngineAt 的 provider 判定）：注册一个"必然
+// 写到错位置"的工具只会让模型白耗轮次，而空串会让工具明确回 STORE_UNAVAILABLE。
+func artifactsRootOrEmpty() string {
+	root, err := artifactGlobalRoot()
+	if err != nil {
+		return ""
+	}
+	return root
+}
+
 // artifactWSKey 版本库的稳定工作区键（= 工作区真实路径）。
 //
 // 与 artifactWorkspace 同口径（EvalSymlinks）：同一个项目经软链接打开时必须落进同一份
@@ -6579,6 +6601,12 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 		wd = workdir.New(workspace)
 	}
 	ft := builtin.NewFileToolsWithWorkdir(wd)
+	// 全局产物源码在 ~/.go-code/artifacts 下（受保护配置目录的子集）：只对**源码**
+	// (`<root>/<slug>/...`) 放行读写，库内部文件（index.json/idx/blobs/scratch/
+	// exports/LOCK/art_*）仍由 denyArtifactStorePath 拒绝。
+	if root := artifactsRootOrEmpty(); root != "" {
+		ft = ft.WithArtifactsRoot(root)
+	}
 	// Project Memory 的 Step 4 钩子：记忆文件由模型用标准 write_file / edit_file
 	// 写入，官方规定写入时补 `modified`，没有别的入口。宿主钩子在**写成功之后**触发。
 	// 闸门（开关 / 路径是否记忆 / 目录解析）全在宿主侧，工具层不认识"记忆"这个概念。
@@ -6635,10 +6663,13 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	if artifactStoreProvider != nil {
 		if st, aerr := artifactStoreProvider(workspace); aerr == nil && st != nil {
 			for _, t := range builtin.NewArtifactTools(builtin.ArtifactDeps{
-				Root:    workspace,
-				WSKey:   artifactWSKey(workspace),
-				Store:   st,
-				Session: func() string { return sid },
+				// Root 只用于 `.scratch`（promote 的来源）；产物源码/版本库都在
+				// ArtifactsRoot 下（entry 是全局相对，见迁移契约 §5）。
+				Root:          workspace,
+				ArtifactsRoot: st.Root(),
+				WSKey:         artifactWSKey(workspace),
+				Store:         st,
+				Session:       func() string { return sid },
 				// 选区引用（§6.1 artifact_refs_get）：把会话引用表投影给工具。
 				// 不接这一条时工具恒返回空列表 —— 模型看不到用户刚选的元素，
 				// "选中→引用→编辑"这条链就断在最后一跳（此前 Refs 为 nil）。
@@ -6924,12 +6955,13 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 	// 保证「面板显示可用的」== 「loop 实际注入清单的」。
 	skillCaps := skillCapabilitiesFor(m.provCfg, prov, model, eng)
 	opts = append(opts,
-		agents.WithSkills(sk),                         // 技能发现清单注入 system（渐进披露）+ /skills 命令
-		agents.WithSkillCapabilities(skillCaps),       // 清单/命令/load_skill 三处同源过滤（按选中模型）
-		agents.WithSubagents(ws.subagents),            // 自定义 subagent 清单注入 system（渐进披露）+ spawn_agent
-		agents.WithAgentMDDir(workspace),              // 工作区 AGENTS.md/CLAUDE.md 递归发现（工作记忆层）
-		agents.WithUserAgentMDDir(globalAgentMDDir()), // 用户级 ~/.agents/AGENTS.md（跨工作区，优先级最低）
-		agents.WithWorkingDir(workspace),              // Current Workspace 环境层：声明本会话文件操作根目录
+		agents.WithSkills(sk),                            // 技能发现清单注入 system（渐进披露）+ /skills 命令
+		agents.WithSkillCapabilities(skillCaps),          // 清单/命令/load_skill 三处同源过滤（按选中模型）
+		agents.WithSubagents(ws.subagents),               // 自定义 subagent 清单注入 system（渐进披露）+ spawn_agent
+		agents.WithAgentMDDir(workspace),                 // 工作区 AGENTS.md/CLAUDE.md 递归发现（工作记忆层）
+		agents.WithUserAgentMDDir(globalAgentMDDir()),    // 用户级 ~/.agents/AGENTS.md（跨工作区，优先级最低）
+		agents.WithWorkingDir(workspace),                 // Current Workspace 环境层：声明本会话文件操作根目录
+		agents.WithArtifactsRoot(artifactsRootOrEmpty()), // Artifacts root：产物源码的全局根（entry 全局相对）
 		// @引用 PDF 文本抽取（2026-09）：PDF 结构层是纯 ASCII，agents 侧的二进制判定
 		// 读不出正文（压缩流 → 报「二进制不读内容」；未压缩 → 把 PDF 源码当正文注入）。
 		// 抽取要 pypdf + 受管运行时 + 沙箱，属宿主能力面 → 经钩子注入（agents 包不

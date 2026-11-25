@@ -17,14 +17,14 @@ import (
 func lintHarness(t *testing.T, board, ds string) (*artifactHarness, string) {
 	t.Helper()
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/studio/index.html", "<!DOCTYPE html><html><body>cover</body></html>")
-	h.write(t, "artifacts/studio/design.json", `{"schema":1,"default_board":"home"}`)
-	h.write(t, "artifacts/studio/boards/home.html", board)
+	h.write(t, "studio/index.html", "<!DOCTYPE html><html><body>cover</body></html>")
+	h.write(t, "studio/design.json", `{"schema":1,"default_board":"home"}`)
+	h.write(t, "studio/boards/home.html", board)
 	if ds != "" {
-		h.write(t, "artifacts/studio/design-system.json", ds)
+		h.write(t, "studio/design-system.json", ds)
 	}
 	res := h.call(t, "artifact_publish", map[string]any{
-		"entry": "artifacts/studio/boards/home.html", "type": artifacts.TypeDesign,
+		"entry": "studio/boards/home.html", "type": artifacts.TypeDesign,
 	})
 	if res["ok"] != true {
 		t.Fatalf("publish design failed: %v", res)
@@ -120,8 +120,8 @@ func TestArtifactLintToolErrors(t *testing.T) {
 	}
 
 	plain := newArtifactHarness(t)
-	plain.write(t, "artifacts/landing/index.html", "<h1>hello</h1>")
-	pub := plain.call(t, "artifact_publish", map[string]any{"entry": "artifacts/landing/index.html"})
+	plain.write(t, "landing/index.html", "<h1>hello</h1>")
+	pub := plain.call(t, "artifact_publish", map[string]any{"entry": "landing/index.html"})
 	if pub["ok"] != true {
 		t.Fatalf("publish html failed: %v", pub)
 	}
@@ -134,12 +134,12 @@ func TestArtifactLintToolErrors(t *testing.T) {
 // 发布响应带 lint 摘要（advisory：发布本身仍然 ok=true）。
 func TestArtifactPublishCarriesLint(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/studio/index.html", "<!DOCTYPE html><html><body>cover</body></html>")
-	h.write(t, "artifacts/studio/design.json", `{"schema":1,"default_board":"home"}`)
-	h.write(t, "artifacts/studio/boards/home.html",
+	h.write(t, "studio/index.html", "<!DOCTYPE html><html><body>cover</body></html>")
+	h.write(t, "studio/design.json", `{"schema":1,"default_board":"home"}`)
+	h.write(t, "studio/boards/home.html",
 		"<!DOCTYPE html>\n<html><body>\n<h1 style=\"margin: 8px\">Hi</h1>\n</body></html>\n")
 	res := h.call(t, "artifact_publish", map[string]any{
-		"entry": "artifacts/studio/boards/home.html", "type": artifacts.TypeDesign,
+		"entry": "studio/boards/home.html", "type": artifacts.TypeDesign,
 	})
 	if res["ok"] != true {
 		t.Fatalf("lint 有问题也不能让发布失败: %v", res)

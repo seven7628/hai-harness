@@ -23,7 +23,7 @@ import (
 
 func TestSelectionE2EFromPreviewToInjection(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, _ := artifactWorkspaceFixture(t)
 	sid := newSessionID(t, m, buf, ws)
 	id, ver, vid := publishLanding(t, m, buf, ws)
 
@@ -129,7 +129,7 @@ func TestSelectionE2EFromPreviewToInjection(t *testing.T) {
 // 不存在的属性做 old_str，最后只会得到 OLD_STR_NOT_FOUND。
 func TestSelectionInjectionCarriesSource(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, _ := artifactWorkspaceFixture(t)
 	sid := newSessionID(t, m, buf, ws)
 	id, ver, vid := publishLanding(t, m, buf, ws)
 
@@ -137,10 +137,10 @@ func TestSelectionInjectionCarriesSource(t *testing.T) {
 		"workspace": ws, "sid": sid, "replace": true,
 		"refs": []any{map[string]any{
 			"ref_id": "ref_e2e_source", "artifactId": id, "version": ver, "versionId": vid,
-			"kind": "element", "page": "artifacts/landing/index.html",
+			"kind": "element", "page": "landing/index.html",
 			"selector": "#hero", "label": "Hero",
-			"dataSrc":   "artifacts/landing/index.html:1:1",
-			"outerHtml": `<h1 id="hero" data-src="artifacts/landing/index.html:1:1">标题</h1>`,
+			"dataSrc":   "landing/index.html:1:1",
+			"outerHtml": `<h1 id="hero" data-src="landing/index.html:1:1">标题</h1>`,
 			"styles":    map[string]any{"font-size": "32px", "color": "rgb(0, 0, 0)"},
 			"text":      "标题",
 		}},
@@ -153,9 +153,9 @@ func TestSelectionInjectionCarriesSource(t *testing.T) {
 	for _, want := range []string{
 		`<selection `,
 		`version_id="` + vid + `"`,
-		`data_src="artifacts/landing/index.html:1:1"`,
-		`page="artifacts/landing/index.html"`,
-		`<source path="artifacts/landing/index.html" line="1"`,
+		`data_src="landing/index.html:1:1"`,
+		`page="landing/index.html"`,
+		`<source path="landing/index.html" line="1"`,
 		`<styles>`,
 		`<dom injected_removed="data-src">`,
 	} {

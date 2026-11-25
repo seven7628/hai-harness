@@ -10,8 +10,8 @@ import (
 
 func TestArtifactPublishWhiteboardValidatesScene(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/wb/whiteboard.json", `{"schema":1,"title":"ok","elements":[{"id":"c1","type":"card","x":0,"y":0,"w":200,"h":120,"title":"卡片"}],"arrows":[]}`)
-	res := h.call(t, "artifact_publish", map[string]any{"entry": "artifacts/wb/whiteboard.json"})
+	h.write(t, "wb/whiteboard.json", `{"schema":1,"title":"ok","elements":[{"id":"c1","type":"card","x":0,"y":0,"w":200,"h":120,"title":"卡片"}],"arrows":[]}`)
+	res := h.call(t, "artifact_publish", map[string]any{"entry": "wb/whiteboard.json"})
 	if res["ok"] != true {
 		t.Fatalf("合法白板应发布成功: %v", res)
 	}
@@ -33,8 +33,8 @@ func TestArtifactPublishWhiteboardRejectsInvalidScene(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newArtifactHarness(t)
-			h.write(t, "artifacts/wb/whiteboard.json", tc.scene)
-			res := h.call(t, "artifact_publish", map[string]any{"entry": "artifacts/wb/whiteboard.json"})
+			h.write(t, "wb/whiteboard.json", tc.scene)
+			res := h.call(t, "artifact_publish", map[string]any{"entry": "wb/whiteboard.json"})
 			if res["ok"] == true {
 				t.Fatalf("坏场景不应发布成功: %v", res)
 			}
@@ -59,14 +59,14 @@ func TestArtifactPublishWhiteboardRejectsTypeMismatch(t *testing.T) {
 		typ   string
 		want  string
 	}{
-		{"whiteboard.json 传 html", "artifacts/wb/whiteboard.json", "html", "must be published with type=whiteboard"},
-		{"type=whiteboard 传 index.html", "artifacts/wb/index.html", "whiteboard", "requires the entry to be named whiteboard.json"},
+		{"whiteboard.json 传 html", "wb/whiteboard.json", "html", "must be published with type=whiteboard"},
+		{"type=whiteboard 传 index.html", "wb/index.html", "whiteboard", "requires the entry to be named whiteboard.json"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newArtifactHarness(t)
-			h.write(t, "artifacts/wb/whiteboard.json", `{"schema":1,"title":"ok","elements":[],"arrows":[]}`)
-			h.write(t, "artifacts/wb/index.html", "<html><body>hi</body></html>")
+			h.write(t, "wb/whiteboard.json", `{"schema":1,"title":"ok","elements":[],"arrows":[]}`)
+			h.write(t, "wb/index.html", "<html><body>hi</body></html>")
 			res := h.call(t, "artifact_publish", map[string]any{"entry": tc.entry, "type": tc.typ})
 			if res["ok"] == true {
 				t.Fatalf("类型与入口不匹配不应发布成功: %v", res)

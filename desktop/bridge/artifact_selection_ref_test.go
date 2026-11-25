@@ -22,12 +22,13 @@ import (
 
 func TestSourceWindowForLineWindowAndVersionMismatch(t *testing.T) {
 	m, buf := artifactTestManager(t)
+	root := artifactTestRoot(t)
 	ws := t.TempDir()
 	lines := make([]string, 0, 12)
 	for i := 1; i <= 12; i++ {
 		lines = append(lines, fmt.Sprintf("<p>line %d</p>", i))
 	}
-	writeArtifactFile(t, ws, "artifacts/landing/index.html", strings.Join(lines, "\n"))
+	writeArtifactFile(t, root, "landing/index.html", strings.Join(lines, "\n"))
 	id, ver, vid := publishLanding(t, m, buf, ws)
 
 	ref := artifacts.SelectionRef{
@@ -35,7 +36,7 @@ func TestSourceWindowForLineWindowAndVersionMismatch(t *testing.T) {
 		Artifact:  artifacts.ArtifactID(id),
 		Version:   ver,
 		VersionID: vid,
-		Payload:   json.RawMessage(`{"page":"artifacts/landing/index.html","data_src":"artifacts/landing/index.html:5:1"}`),
+		Payload:   json.RawMessage(`{"page":"landing/index.html","data_src":"landing/index.html:5:1"}`),
 	}
 	src := m.sourceWindowFor(ref)
 	if src.Error != "" {
@@ -50,7 +51,7 @@ func TestSourceWindowForLineWindowAndVersionMismatch(t *testing.T) {
 	if strings.Contains(src.Context, "1: ") || strings.Contains(src.Context, "9: ") {
 		t.Fatalf("源码窗口越界（应只有 line±3）：\n%s", src.Context)
 	}
-	if src.Path != "artifacts/landing/index.html" || src.Line != 5 {
+	if src.Path != "landing/index.html" || src.Line != 5 {
 		t.Fatalf("窗口定位字段不对: %+v", src)
 	}
 
@@ -69,21 +70,21 @@ func TestRenderSelectionRefIncludesSourceAndStripsDataSrc(t *testing.T) {
 		VersionID: "sha256:abc",
 		Label:     "h1 #hero",
 		Payload: json.RawMessage(`{
-			"page": "artifacts/landing/index.html",
-			"data_src": "artifacts/landing/index.html:5:1",
+			"page": "landing/index.html",
+			"data_src": "landing/index.html:5:1",
 			"selector": "#hero",
-			"outer_html": "<h1 id=\"hero\" data-src=\"artifacts/landing/index.html:5:1\">hello</h1>",
+			"outer_html": "<h1 id=\"hero\" data-src=\"landing/index.html:5:1\">hello</h1>",
 			"styles": {"font-size": "18px"},
 			"viewport": {"w": 1280, "h": 800, "dpr": 2},
 			"theme": "dark"
 		}`),
 	}
-	src := &selectionSource{Path: "artifacts/landing/index.html", Line: 5, Col: 1, Context: "5: <h1 id=\"hero\" data-src=\"artifacts/landing/index.html:5:1\">hello</h1>\n"}
+	src := &selectionSource{Path: "landing/index.html", Line: 5, Col: 1, Context: "5: <h1 id=\"hero\" data-src=\"landing/index.html:5:1\">hello</h1>\n"}
 	out := renderSelectionRef(ref, src)
 
 	for _, want := range []string{
-		`data_src="artifacts/landing/index.html:5:1"`, // 属性上的定位（模型据此回写 old_str）
-		`<source path=`,                              // 唯一可信的源码窗口
+		`data_src="landing/index.html:5:1"`, // 属性上的定位（模型据此回写 old_str）
+		`<source path=`,                     // 唯一可信的源码窗口
 		`line="5"`, `col="1"`,
 		`<styles>`, `"font-size":"18px"`,
 		`viewport="1280x800"`, `theme="dark"`,
@@ -99,7 +100,7 @@ func TestRenderSelectionRefIncludesSourceAndStripsDataSrc(t *testing.T) {
 		t.Fatalf("缺 <dom> 块：\n%s", out)
 	}
 	// 只检查标签**内容**：开标签上的 `injected_removed="data-src"` 是给模型的说明，
-		// 允许出现；元素属性里出现才说明 StripInjectedAttrs 失效。
+	// 允许出现；元素属性里出现才说明 StripInjectedAttrs 失效。
 	body := out[strings.Index(out[open:], ">")+open+1 : closeTag]
 	if strings.Contains(body, "data-src") {
 		t.Fatalf("<dom> 里残留了 data-src（会让 old_str 匹配失败）：\n%s", body)
@@ -108,7 +109,7 @@ func TestRenderSelectionRefIncludesSourceAndStripsDataSrc(t *testing.T) {
 
 func TestEmptyReplaceKeepsSentRefsAndEchoesFrontendKey(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
+	ws, _ := artifactWorkspaceFixture(t)
 	sid := newSessionID(t, m, buf, ws)
 	id, ver, vid := publishLanding(t, m, buf, ws)
 

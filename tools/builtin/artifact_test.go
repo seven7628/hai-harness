@@ -9,6 +9,7 @@ package builtin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,7 +22,10 @@ import (
 
 // artifactHarness 一个工作区 + 已打开的版本库 + 六个工具。
 type artifactHarness struct {
+	// root 是**全局产物根**（源码与版本库都在这下面，entry 全局相对）。
+	// ws 是工作区根（只给 `.scratch`：promote 的来源）。
 	root  string
+	ws    string
 	store *artifacts.Store
 	tools map[string]tools.Tool
 	deps  ArtifactDeps
@@ -37,24 +41,24 @@ func newArtifactHarness(t *testing.T) *artifactHarness {
 func newArtifactHarnessWithEval(t *testing.T, eval func(ctx context.Context, srcPath, expr string) (json.RawMessage, error)) *artifactHarness {
 	t.Helper()
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "artifacts"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	st, err := artifacts.Open(filepath.Join(root, ".artifacts"))
+	ws := t.TempDir()
+	st, err := artifacts.Open(root)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	h := &artifactHarness{
 		root:  root,
+		ws:    ws,
 		store: st,
 		tools: map[string]tools.Tool{},
 		deps: ArtifactDeps{
-			Root:    root,
-			WSKey:   root,
-			Store:   st,
-			Session: func() string { return "s-1" },
-			Eval:    eval,
+			Root:          ws,
+			ArtifactsRoot: root,
+			WSKey:         ws,
+			Store:         st,
+			Session:       func() string { return "s-1" },
+			Eval:          eval,
 		},
 	}
 	for _, tl := range NewArtifactTools(h.deps) {
@@ -67,6 +71,18 @@ func newArtifactHarnessWithEval(t *testing.T, eval func(ctx context.Context, src
 func (h *artifactHarness) write(t *testing.T, rel, content string) {
 	t.Helper()
 	abs := filepath.Join(h.root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeScratch 在工作区（不是全局根）里落一个草稿文件（promote 的来源）。
+func (h *artifactHarness) writeScratch(t *testing.T, rel, content string) {
+	t.Helper()
+	abs := filepath.Join(h.ws, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -110,15 +126,15 @@ func (h *artifactHarness) publishOK(t *testing.T, entry string) map[string]any {
 // 响应必须带 closure:"phase1-dir" 与版本三件套。
 func TestArtifactPublishClosureAndResult(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/report/index.html", "<h1>hi</h1>")
-	h.write(t, "artifacts/report/style.css", "body{}")
-	h.write(t, "artifacts/report/app.js", "1")
-	h.write(t, "artifacts/report/.DS_Store", "junk")
-	h.write(t, "artifacts/report/index.html.bak", "junk")
-	h.write(t, "artifacts/report/shared/util.css", "nested") // 子目录：Phase 1 不收
-	h.write(t, "artifacts/other/x.html", "other")            // 别的产物：不收
+	h.write(t, "report/index.html", "<h1>hi</h1>")
+	h.write(t, "report/style.css", "body{}")
+	h.write(t, "report/app.js", "1")
+	h.write(t, "report/.DS_Store", "junk")
+	h.write(t, "report/index.html.bak", "junk")
+	h.write(t, "report/shared/util.css", "nested") // 子目录：Phase 1 不收
+	h.write(t, "other/x.html", "other")            // 别的产物：不收
 
-	res := h.publishOK(t, "artifacts/report/index.html")
+	res := h.publishOK(t, "report/index.html")
 	if res["closure"] != "phase1-dir" {
 		t.Fatalf("closure = %v, want phase1-dir", res["closure"])
 	}
@@ -136,9 +152,9 @@ func TestArtifactPublishClosureAndResult(t *testing.T) {
 // TestArtifactPublishIdempotent §6.3 步骤 3.5：同内容重复 publish 不新建版本。
 func TestArtifactPublishIdempotent(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/p/index.html", "same")
-	first := h.publishOK(t, "artifacts/p/index.html")
-	second := h.publishOK(t, "artifacts/p/index.html")
+	h.write(t, "p/index.html", "same")
+	first := h.publishOK(t, "p/index.html")
+	second := h.publishOK(t, "p/index.html")
 	if first["version_id"] != second["version_id"] {
 		t.Fatalf("version_id changed on identical republish: %v vs %v", first["version_id"], second["version_id"])
 	}
@@ -146,8 +162,8 @@ func TestArtifactPublishIdempotent(t *testing.T) {
 		t.Fatalf("version bumped on identical republish: %v -> %v", first["version"], second["version"])
 	}
 	// 内容变了才允许新版本。
-	h.write(t, "artifacts/p/index.html", "changed")
-	third := h.publishOK(t, "artifacts/p/index.html")
+	h.write(t, "p/index.html", "changed")
+	third := h.publishOK(t, "p/index.html")
 	if third["version"] != float64(2) {
 		t.Fatalf("content change must create v2, got %v", third["version"])
 	}
@@ -156,16 +172,16 @@ func TestArtifactPublishIdempotent(t *testing.T) {
 // TestArtifactPublishEntryGuards ENTRY_MISSING / ENTRY_OUTSIDE 两条输入闸门。
 func TestArtifactPublishEntryGuards(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/p/index.html", "x")
+	h.write(t, "p/index.html", "x")
 
 	cases := []struct {
 		name  string
 		entry string
 		code  string
 	}{
-		{"不存在的入口", "artifacts/p/nope.html", codeEntryMissing},
+		{"不存在的入口", "p/nope.html", codeEntryMissing},
 		{"不在产物区", "index.html", codeEntryOutside},
-		{"点头逃出产物区", "artifacts/../secret.html", codeEntryOutside},
+		{"点头逃出产物区", "../secret.html", codeEntryOutside},
 		{"绝对路径越界", "/etc/hosts", codeEntryOutside},
 	}
 	for _, c := range cases {
@@ -187,10 +203,10 @@ func TestArtifactPublishEntryGuards(t *testing.T) {
 // TestArtifactPromoteNeverOverwrites NOT_IN_SCRATCH / TARGET_EXISTS。
 func TestArtifactPromoteNeverOverwrites(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, ".scratch/draft/index.html", "<p>draft</p>")
-	h.write(t, ".scratch/draft/a.css", "x")
+	h.writeScratch(t, ".scratch/draft/index.html", "<p>draft</p>")
+	h.writeScratch(t, ".scratch/draft/a.css", "x")
 
-	out := h.call(t, "artifact_promote", map[string]any{"from": "artifacts/p/index.html"})
+	out := h.call(t, "artifact_promote", map[string]any{"from": "p/index.html"})
 	if out["code"] != codeNotInScratch {
 		t.Fatalf("from outside .scratch/ → %v, want NOT_IN_SCRATCH", out["code"])
 	}
@@ -199,7 +215,7 @@ func TestArtifactPromoteNeverOverwrites(t *testing.T) {
 	if res["ok"] != true {
 		t.Fatalf("promote failed: %v", res)
 	}
-	if _, err := os.Stat(filepath.Join(h.root, "artifacts", "draft", "index.html")); err != nil {
+	if _, err := os.Stat(filepath.Join(h.root, "draft", "index.html")); err != nil {
 		t.Fatalf("promoted file missing: %v", err)
 	}
 
@@ -212,8 +228,8 @@ func TestArtifactPromoteNeverOverwrites(t *testing.T) {
 // TestArtifactEditRules §6.4：唯一匹配 + 三种错误码 + edits 上限 + 成功即新版本。
 func TestArtifactEditRules(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/doc/index.html", "<h1>Hello</h1>\n<p>Hello</p>\n<p>World</p>")
-	pub := h.publishOK(t, "artifacts/doc/index.html")
+	h.write(t, "doc/index.html", "<h1>Hello</h1>\n<p>Hello</p>\n<p>World</p>")
+	pub := h.publishOK(t, "doc/index.html")
 	id := pub["artifact_id"].(string)
 	base := int(pub["version"].(float64))
 
@@ -256,7 +272,7 @@ func TestArtifactEditRules(t *testing.T) {
 	if res["version"] != float64(base+1) {
 		t.Fatalf("version = %v, want %d", res["version"], base+1)
 	}
-	src, err := os.ReadFile(filepath.Join(h.root, "artifacts", "doc", "index.html"))
+	src, err := os.ReadFile(filepath.Join(h.root, "doc", "index.html"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,8 +296,8 @@ func TestArtifactEditRules(t *testing.T) {
 // TestArtifactEditUnsupportedForReact §6.4 例外：*.tsx/*.jsx 不走字符串替换。
 func TestArtifactEditUnsupportedForReact(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/app/index.tsx", "export default () => null")
-	pub := h.publishOK(t, "artifacts/app/index.tsx")
+	h.write(t, "app/index.tsx", "export default () => null")
+	pub := h.publishOK(t, "app/index.tsx")
 	res := h.call(t, "artifact_edit", map[string]any{
 		"artifact_id": pub["artifact_id"], "base_version": pub["version"],
 		"edits": []map[string]any{{"file": "index.tsx", "old_str": "null", "new_str": "1"}},
@@ -332,9 +348,9 @@ func TestArtifactRefsGetPassesSessionRefs(t *testing.T) {
 // TestSourceGetRanges source_get：正常片段 + 越界 OUT_OF_RANGE + 产物区外拒绝。
 func TestSourceGetRanges(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/s/index.html", "l1\nl2\nl3\nl4")
+	h.write(t, "s/index.html", "l1\nl2\nl3\nl4")
 
-	res := h.call(t, "source_get", map[string]any{"path": "artifacts/s/index.html", "line": 2, "context_lines": 1})
+	res := h.call(t, "source_get", map[string]any{"path": "s/index.html", "line": 2, "context_lines": 1})
 	if res["ok"] != true {
 		t.Fatalf("source_get failed: %v", res)
 	}
@@ -345,7 +361,7 @@ func TestSourceGetRanges(t *testing.T) {
 		t.Fatalf("total_lines = %v", res["total_lines"])
 	}
 
-	res = h.call(t, "source_get", map[string]any{"path": "artifacts/s/index.html", "line": 99})
+	res = h.call(t, "source_get", map[string]any{"path": "s/index.html", "line": 99})
 	if res["code"] != codeOutOfRange {
 		t.Fatalf("line 99 → %v, want OUT_OF_RANGE", res["code"])
 	}
@@ -360,7 +376,7 @@ func TestSourceGetRanges(t *testing.T) {
 func TestSourceFindCandidates(t *testing.T) {
 	h := newArtifactHarness(t)
 	for i := 0; i < 8; i++ {
-		h.write(t, filepath.ToSlash(filepath.Join("artifacts", "many", namespaced(i))), "needle here\n")
+		h.write(t, filepath.ToSlash(filepath.Join("many", namespaced(i))), "needle here\n")
 	}
 	res := h.call(t, "source_find", map[string]any{"query": "needle"})
 	if res["ok"] != true {
@@ -444,26 +460,27 @@ func TestArtifactToolsCallableFromScript(t *testing.T) {
 // <ws>/.artifacts/exports/，且 HTML 已剥离预览宿主的注入痕迹。
 func TestArtifactExportHTML(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/report/index.html", `<!doctype html>
+	h.write(t, "report/index.html", `<!doctype html>
 <html><head><link rel="stylesheet" href="style.css"></head>
 <body><h1>Report</h1>
-<div data-src="artifacts/report/index.html" data-nid="n_ab12cd"></div>
+<div data-src="report/index.html" data-nid="n_ab12cd"></div>
 <script src="/__inspector.js"></script></body></html>`)
-	h.write(t, "artifacts/report/style.css", "h1{color:#333}")
-	pub := h.publishOK(t, "artifacts/report/index.html")
+	h.write(t, "report/style.css", "h1{color:#333}")
+	pub := h.publishOK(t, "report/index.html")
 	id, _ := pub["artifact_id"].(string)
 	if id == "" {
 		t.Fatalf("publish 没有返回 artifact_id: %v", pub)
 	}
 	// 发布后改源码：导出必须仍取快照（§16.2 约束 1）。
-	h.write(t, "artifacts/report/index.html", "<h1>CHANGED</h1>")
+	h.write(t, "report/index.html", "<h1>CHANGED</h1>")
 
 	res := h.call(t, "artifact_export", map[string]any{"artifact_id": id, "format": "html"})
 	if res["ok"] != true {
 		t.Fatalf("export failed: %v", res)
 	}
 	path, _ := res["path"].(string)
-	wantDir := filepath.Join(h.root, ".artifacts", "exports")
+	// 全局库：exports 在全局根下，且按 `<id>-v<N>/` 分子目录（跨工作区同名标题不互相覆盖）。
+	wantDir := filepath.Join(h.root, "exports", fmt.Sprintf("%s-v1", id))
 	if !filepath.IsAbs(path) || filepath.Dir(path) != wantDir {
 		t.Fatalf("path = %q, want absolute path under %q", path, wantDir)
 	}
@@ -499,8 +516,8 @@ func TestArtifactExportHTML(t *testing.T) {
 // 三个协议码必须是 UNSUPPORTED / VERSION_GONE / ARTIFACT_NOT_FOUND。
 func TestArtifactExportErrors(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/report/index.html", "<h1>hi</h1>")
-	pub := h.publishOK(t, "artifacts/report/index.html")
+	h.write(t, "report/index.html", "<h1>hi</h1>")
+	pub := h.publishOK(t, "report/index.html")
 	id, _ := pub["artifact_id"].(string)
 
 	cases := []struct {
@@ -554,14 +571,14 @@ func indexOf(haystack, needle string) int {
 // "Agent 发布的画板打不开 CSS、用户点发布的正常"——单看任何一侧都测不出来。
 func TestArtifactPublishDesignRecursiveAndStamped(t *testing.T) {
 	h := newArtifactHarness(t)
-	h.write(t, "artifacts/studio/index.html", "<!DOCTYPE html><html><body><div id=\"cover\">c</div></body></html>")
-	h.write(t, "artifacts/studio/design.json", `{"schema":1,"default_board":"home"}`)
-	h.write(t, "artifacts/studio/boards/home.html", "<!DOCTYPE html><html><body><h1 class=\"hero\">Hi</h1></body></html>")
-	h.write(t, "artifacts/studio/boards/assets/app.css", "body{}")
-	h.write(t, "artifacts/studio/node_modules/x.js", "junk")
+	h.write(t, "studio/index.html", "<!DOCTYPE html><html><body><div id=\"cover\">c</div></body></html>")
+	h.write(t, "studio/design.json", `{"schema":1,"default_board":"home"}`)
+	h.write(t, "studio/boards/home.html", "<!DOCTYPE html><html><body><h1 class=\"hero\">Hi</h1></body></html>")
+	h.write(t, "studio/boards/assets/app.css", "body{}")
+	h.write(t, "studio/node_modules/x.js", "junk")
 
 	res := h.call(t, "artifact_publish", map[string]any{
-		"entry": "artifacts/studio/boards/home.html", "type": artifacts.TypeDesign,
+		"entry": "studio/boards/home.html", "type": artifacts.TypeDesign,
 	})
 	if res["ok"] != true {
 		t.Fatalf("design publish failed: %v", res)
@@ -579,14 +596,14 @@ func TestArtifactPublishDesignRecursiveAndStamped(t *testing.T) {
 	// 版本 blob 带 data-nid，磁盘不带。
 	id := artifacts.ArtifactID(res["artifact_id"].(string))
 	ver := int(res["version"].(float64))
-	blob, err := h.store.ReadVersionFile(id, ver, "artifacts/studio/boards/home.html")
+	blob, err := h.store.ReadVersionFile(id, ver, "studio/boards/home.html")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(blob), "data-nid=") {
 		t.Fatalf("版本 blob 里没有 data-nid:\n%s", blob)
 	}
-	disk, err := os.ReadFile(filepath.Join(h.root, "artifacts", "studio", "boards", "home.html"))
+	disk, err := os.ReadFile(filepath.Join(h.root, "studio", "boards", "home.html"))
 	if err != nil {
 		t.Fatal(err)
 	}

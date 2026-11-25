@@ -40,22 +40,22 @@ func conflictRows(t *testing.T, resp map[string]any) (map[string]any, []map[stri
 // ① 版本冲突：最新版里的现值逐条回；② 定位不到时 latest_found=false + 原因。
 func TestArtifactDesignConflictDetail(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
-	id, base := designPublish(t, m, buf, ws, "artifacts/landing/index.html")
+	ws, _ := artifactWorkspaceFixture(t)
+	id, base := designPublish(t, m, buf, ws, "landing/index.html")
 
 	// v2：把 h1 的文案改掉，并给它一条 inline 字号 —— 这就是"最新版"的现值。
 	artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_design_apply",
 		designApplyPayload(ws, id, base, []map[string]any{
-			{"op": "setText", "data_src": "artifacts/landing/index.html:1:1", "tag": "h1", "text": "latest text"},
-			{"op": "setStyle", "data_src": "artifacts/landing/index.html:1:1", "tag": "h1", "prop": "font-size", "value": "40px"},
+			{"op": "setText", "data_src": "landing/index.html:1:1", "tag": "h1", "text": "latest text"},
+			{"op": "setStyle", "data_src": "landing/index.html:1:1", "tag": "h1", "prop": "font-size", "value": "40px"},
 		})))
 
 	// 用户还在 v1 上改：三条 op 分别覆盖"改文案 / 改已有声明 / 新增声明"。
 	resp := artifactCall(t, m, buf, "artifact_cmd_design_apply",
 		designApplyPayload(ws, id, base, []map[string]any{
-			{"op": "setText", "data_src": "artifacts/landing/index.html:1:1", "tag": "h1", "text": "local text"},
-			{"op": "setStyle", "data_src": "artifacts/landing/index.html:1:1", "tag": "h1", "prop": "font-size", "value": "12px"},
-			{"op": "setStyle", "data_src": "artifacts/landing/index.html:1:1", "tag": "h1", "prop": "color", "value": "#fff"},
+			{"op": "setText", "data_src": "landing/index.html:1:1", "tag": "h1", "text": "local text"},
+			{"op": "setStyle", "data_src": "landing/index.html:1:1", "tag": "h1", "prop": "font-size", "value": "12px"},
+			{"op": "setStyle", "data_src": "landing/index.html:1:1", "tag": "h1", "prop": "color", "value": "#fff"},
 		}))
 	if artifactCode(resp) != "VERSION_CONFLICT" {
 		t.Fatalf("过期 base_version 应 VERSION_CONFLICT: %v", resp)
@@ -89,7 +89,7 @@ func TestArtifactDesignConflictDetail(t *testing.T) {
 	// 定位不到（列越界）：latest_found=false + 原因，且**不**污染其它行的语义。
 	bad := artifactCall(t, m, buf, "artifact_cmd_design_apply",
 		designApplyPayload(ws, id, base, []map[string]any{
-			{"op": "setText", "data_src": "artifacts/landing/index.html:1:99", "tag": "h1", "text": "x"},
+			{"op": "setText", "data_src": "landing/index.html:1:99", "tag": "h1", "text": "x"},
 		}))
 	_, badRows := conflictRows(t, bad)
 	if len(badRows) != 1 || badRows[0]["latest_found"] == true {
@@ -103,14 +103,14 @@ func TestArtifactDesignConflictDetail(t *testing.T) {
 // ③ 磁盘领先：base == Latest，详情读的是版本库里的这一版（坐标与用户同源）。
 func TestArtifactDesignConflictDiskDivergedDetail(t *testing.T) {
 	m, buf := artifactTestManager(t)
-	ws := artifactWorkspaceFixture(t)
-	id, base := designPublish(t, m, buf, ws, "artifacts/landing/index.html")
+	ws, root := artifactWorkspaceFixture(t)
+	id, base := designPublish(t, m, buf, ws, "landing/index.html")
 	// Agent 又改了源码：磁盘与 v1 的 blob 不一致（但 latest 仍是 v1）。
-	writeArtifactFile(t, ws, "artifacts/landing/index.html", "<h1>agent wrote this</h1>")
+	writeArtifactFile(t, root, "landing/index.html", "<h1>agent wrote this</h1>")
 
 	resp := artifactCall(t, m, buf, "artifact_cmd_design_apply",
 		designApplyPayload(ws, id, base, []map[string]any{
-			{"op": "setText", "data_src": "artifacts/landing/index.html:1:1", "tag": "h1", "text": "local"},
+			{"op": "setText", "data_src": "landing/index.html:1:1", "tag": "h1", "text": "local"},
 		}))
 	if artifactCode(resp) != "VERSION_CONFLICT" {
 		t.Fatalf("磁盘领先应 VERSION_CONFLICT: %v", resp)
@@ -124,7 +124,7 @@ func TestArtifactDesignConflictDiskDivergedDetail(t *testing.T) {
 		t.Fatalf("详情要读版本库里的现值（不是磁盘、不是空）: %v", rows)
 	}
 	// 磁盘一个字节都没被改回去（详情是只读的）。
-	if src := readSource(t, ws, "artifacts/landing/index.html"); !strings.Contains(src, "agent wrote this") {
+	if src := readSource(t, ws, "landing/index.html"); !strings.Contains(src, "agent wrote this") {
 		t.Fatalf("冲突详情不能写盘:\n%s", src)
 	}
 }

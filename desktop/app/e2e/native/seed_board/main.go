@@ -3,7 +3,7 @@
 //  1. 一个已发布的 HTML 产物（page），Board 的 ArtifactNode 引用它的 v1；
 //  2. 一个已发布的 Board（board.json），节点是 ArtifactNode + 一张普通卡片 + 一条连线。
 //
-// 为什么走真实发布链路而不是直接写 .artifacts 的 meta：Board 的 artifact 引用必须
+// 为什么走真实发布链路而不是直接写版本库 meta：Board 的 artifact 引用必须
 // 指向版本库里真实存在的 id/version/entry；手写 meta 很容易造出“画得出来但打不开”的
 // 假数据，e2e 会在 FocusView 那一步浪费大量时间。这里与 seed_whiteboard 同一套：
 // 源码落盘 → CollectClosure → PublishCollected。
@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	pageEntry  = "artifacts/board-page/index.html"
-	boardEntry = "artifacts/board-demo/board.json"
+	// 全局相对 entry（源码在 <globalRoot>/<slug>/，不再有 artifacts/ 前缀）。
+	pageEntry  = "board-page/index.html"
+	boardEntry = "board-demo/board.json"
 )
 
 type seeded struct {
@@ -49,7 +50,15 @@ func main() {
 	if real, err := filepath.EvalSymlinks(ws); err == nil {
 		wsKey = real
 	}
-	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	// 全局产物库（e2e 的 HOME 是临时的，天然隔离到 $TMP/.go-code/artifacts）。
+	root, err := artifacts.DefaultGlobalRoot()
+	if err != nil {
+		fail(err)
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		fail(err)
+	}
+	st, err := artifacts.Open(root)
 	if err != nil {
 		fail(err)
 	}
@@ -63,15 +72,15 @@ func main() {
 </head>
 <body><h1 id="hero">Board Page v1</h1><p>FocusView 从这里进入 Design Mode。</p></body></html>
 `)
-	if err := writeFile(ws, pageEntry, page); err != nil {
+	if err := writeFile(root, pageEntry, page); err != nil {
 		fail(err)
 	}
-	pageFiles, pageInfo, err := artifacts.CollectClosure(ws, pageEntry, artifacts.TypeHTML)
+	pageFiles, pageInfo, err := artifacts.CollectClosure(root, pageEntry, artifacts.TypeHTML)
 	if err != nil {
 		fail(err)
 	}
 	pageArt, pageVer, err := st.PublishCollected(artifacts.PublishRequest{
-		WSKey: wsKey, Entry: pageEntry, Type: artifacts.TypeHTML,
+		WSKey: wsKey, Scope: artifacts.ScopeGlobal, Entry: pageEntry, Type: artifacts.TypeHTML,
 		Title: "Board Page", Files: pageFiles, DeclaredBy: "e2e",
 	}, pageInfo.Root)
 	if err != nil {
@@ -118,15 +127,15 @@ func main() {
 	if err := artifacts.ValidateBoardDoc(raw); err != nil {
 		fail(fmt.Errorf("%s: %w", boardEntry, err))
 	}
-	if err := writeFile(ws, boardEntry, raw); err != nil {
+	if err := writeFile(root, boardEntry, raw); err != nil {
 		fail(err)
 	}
-	boardFiles, boardInfo, err := artifacts.CollectClosure(ws, boardEntry, artifacts.TypeBoard)
+	boardFiles, boardInfo, err := artifacts.CollectClosure(root, boardEntry, artifacts.TypeBoard)
 	if err != nil {
 		fail(err)
 	}
 	boardArt, boardVer, err := st.PublishCollected(artifacts.PublishRequest{
-		WSKey: wsKey, Entry: boardEntry, Type: artifacts.TypeBoard,
+		WSKey: wsKey, Scope: artifacts.ScopeGlobal, Entry: boardEntry, Type: artifacts.TypeBoard,
 		Title: "Board 演示", Files: boardFiles, DeclaredBy: "e2e",
 	}, boardInfo.Root)
 	if err != nil {
@@ -143,8 +152,8 @@ func main() {
 	fmt.Println(string(line))
 }
 
-func writeFile(ws, rel string, raw []byte) error {
-	abs := filepath.Join(ws, filepath.FromSlash(rel))
+func writeFile(root, rel string, raw []byte) error {
+	abs := filepath.Join(root, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}

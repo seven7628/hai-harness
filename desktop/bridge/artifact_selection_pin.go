@@ -8,22 +8,23 @@ package main
 // 本次把它接在唯一该接的地方：选区提交（pin）与 run 收尾（unpin）。
 //
 // 为什么用 wsKey 反查 store 而不是直接把 store 塞进 ref：ref 会进 JSON、进事件、进日志，
-// 塞指针进去等于让"引用"这个纯数据带上生命周期；而 wsKey 本来就是 ref 的字段（R1 隔离键）。
-// 打开过的工作区数量是个位数，线性找一次可接受。
+// 塞指针进去等于让"引用"这个纯数据带上生命周期。Phase 2 之后一个进程只有一个全局库，
+// 所以"按 wsKey 反查"退化成"取唯一的那个实例"——但语义必须显式写清楚：wsKey 是**来源
+// 工作区**，不是隔离键，找不到它也不该让 pin 静默失效（旧实现按 workspaceKey(path) 比
+// 一个已经变成来源路径的键，必然 no-op，版本就被 GC 回收了）。
 
 import "github.com/seven7628/hai-harness/artifacts"
 
-// artifactStoreByWSKey 按版本库键（= 工作区真实路径）找到已打开的 store；没开过返回 nil。
+// artifactStoreByWSKey 取**全局唯一**的版本库实例（已打开才返回；没打开返回 nil）。
+//
+// wsKey 只用于日志/审计，不参与查找：全局库不按工作区分实例（同根两个 Store 会互踩
+// journal/GC）。调用方（pin/unpin）关心的是"这一版属于哪个库"，答案永远是同一个。
 func (m *manager) artifactStoreByWSKey(wsKey string) *artifacts.Store {
-	if wsKey == "" {
-		return nil
-	}
+	_ = wsKey
 	m.artifactMu.Lock()
 	defer m.artifactMu.Unlock()
-	for path, st := range m.artifactStores {
-		if workspaceKey(path) == wsKey {
-			return st
-		}
+	for _, st := range m.artifactStores {
+		return st
 	}
 	return nil
 }

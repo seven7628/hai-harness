@@ -1996,10 +1996,22 @@ type ArtifactCoverReplyIpc = {
 }
 
 // 产物 id 的形状闸：`art_` + 小写十六进制（artifacts/model.go 的 NewArtifactID）。
-// 主进程会用 id 拼出封面落盘路径（`<ws>/.artifacts/<id>/v<N>/cover.png`），所以必须先
+// 主进程会用 id 拼出封面落盘路径（`<globalRoot>/<id>/v<N>/cover.png`），所以必须先
 // 把 id 限死成"不含路径分隔符"的形状 —— 否则 `id=../../x` 就是一次任意位置写文件。
 // bridge 的 cover_put 也会拒（未知 id → NOT_FOUND），但那时图已经写到盘上了。
 const ARTIFACT_ID_RE = /^art_[a-z0-9]{1,64}$/
+
+/**
+ * 全局产物根（与 Go 侧 artifacts.DefaultGlobalRoot 同一口径）。
+ *
+ * 主进程是唯一解析点：绝对源码路径、封面落点、快照缓存都由它拼出来，再交给 bridge
+ * （bridge 的 store.Root() 必须与它一致 —— 生产两者都是 `~/.go-code/artifacts`）。
+ */
+function artifactsRootDir(): string {
+  const override = String(process.env.HAI_ARTIFACTS_DIR ?? '').trim()
+  if (override) return path.resolve(override)
+  return path.join(app.getPath('home'), '.go-code', 'artifacts')
+}
 
 // 封面懒生成队列：**并发 1**（§14.15.8）。
 //
@@ -2066,7 +2078,7 @@ async function artifactCoverFromStore(workspace: string, id: string, version: nu
 //
 // 四步，每一步的失败都**只影响这一张卡**（调用方拿 ok:false 留占位，列表照常）：
 //   ① artifact_cmd_get 拿入口/类型/版本（主进程不猜产物结构，§5.3）；
-//   ② 离屏截图写进 `<ws>/.artifacts/<id>/v<N>/cover.png`；
+//   ② 离屏截图写进 `<globalRoot>/<id>/v<N>/cover.png`；
 //   ③ artifact_cmd_cover_put 交给版本库记账（CoverVersion/CoverHash 只有 Store 会写）；
 //   ④ 回读一次拿 dataUrl（mime/哈希只该有一份实现：bridge 嗅探字节，不按扩展名猜）。
 //
@@ -2086,11 +2098,11 @@ async function generateArtifactCover(workspace: string, id: string, version: num
   const v = typeof d.version === 'number' && d.version > 0 ? d.version : latest > 0 ? latest : version
   if (!entry) return { ok: false, error: '产物没有入口文件，无法生成封面', code: 'ENTRY_MISSING' }
   if (v <= 0) return { ok: false, error: '无法确定产物版本，跳过封面生成', code: 'BAD_REQUEST' }
-  const wsAbs = path.resolve(workspace)
-  const shotAbs = path.resolve(wsAbs, artifactCoverSourceEntry(entry, type, d.boards))
-  if (!isInsideDir(wsAbs, shotAbs)) return { ok: false, error: '入口路径越出工作区', code: 'ENTRY_OUTSIDE' }
-  // 落点必须是 bridge 的 cover_put 认的那个位置（它逐字比对 `<ws>/.artifacts/<id>/v<N>/cover.*`）。
-  const outPath = path.join(wsAbs, '.artifacts', id, `v${v}`, 'cover.png')
+  const rootAbs = artifactsRootDir()
+  const shotAbs = path.resolve(rootAbs, artifactCoverSourceEntry(entry, type, d.boards))
+  if (!isInsideDir(rootAbs, shotAbs)) return { ok: false, error: '入口路径越出全局产物根', code: 'ENTRY_OUTSIDE' }
+  // 落点必须是 bridge 的 cover_put 认的那个位置（它逐字比对 `<store.Root()>/<id>/v<N>/cover.*`）。
+  const outPath = path.join(rootAbs, id, `v${v}`, 'cover.png')
   const shot = await enqueueArtifactCover(() => captureArtifactCover({ entryPath: shotAbs, outPath }))
   if (!shot.ok) return { ok: false, error: `封面生成失败：${shot.error}`, code: 'COVER_FAILED' }
   const put = await sendArtifactCommand('artifact_cmd_cover_put', {
@@ -2819,7 +2831,7 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       files: Array.isArray(data.files) ? data.files.map((x) => String(x)) : [],
     }
   })
-  // 导出（§16）：命令面把文件写到 `<ws>/.artifacts/exports/`，这里只做形状校验与转发。
+  // 导出（§16）：命令面把文件写到 `<globalRoot>/exports/<id>-v<N>/`，这里只做形状校验与转发。
   // format 不在闭集里就**不**发请求（bridge 会回 UNSUPPORTED，但一个本地可判的错不该
   // 白跑一次 IPC + 一条 bridge 往返）。
   ipcMain.handle('artifact:export', async (e, req: { workspace?: string; id?: string; version?: number; format?: string } = {}) => {
@@ -3134,7 +3146,7 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   // 取封面（读盘回 dataUrl；没有就**懒生成**一张）。超时放宽到 60s：旧产物首次进管理页
   // 会截一张图（§14.15.4，并发 1），冷启 chromium 那一下不属于「请求失败」。
   //
-  // workspace 必填：产物命令一律绑定工作区（版本库在 `<ws>/.artifacts/`），缺了它 bridge
+  // workspace 必填：产物命令一律绑定工作区（审计/session/preview；版本库在全局根），缺了它 bridge
   // 直接 BAD_REQUEST —— 这正是"卡片永远只有 DESIGN 占位"的根因（旧实现没带 workspace，
   // 于是每次请求都失败，而 UI 只表现为"没封面"）。
   //
@@ -3188,7 +3200,7 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   // 两条通道刻意分开命名 —— 一个读一个写，混成一个名字迟早有人把写当成读来调。
   //
   // 路径闸（与 §6.7 的 ARTIFACT_STORE_READONLY 同一意图）：渲染结果只许落在
-  // `<ws>/.artifacts/**/cover.*`。缺了这道闸，渲染层的任意一条 IPC 就能往工作区任意位置写
+  // `<globalRoot>/art_<id>/v<N>/cover.*`。缺了这道闸，渲染层的任意一条 IPC 就能往任意位置写
   // 二进制文件 —— 那是把「截图」变成「文件写入原语」。
   ipcMain.handle('artifact:cover', async (e, req: { entryPath?: string; outPath?: string; width?: number; height?: number } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, error: '不受信任的调用来源' }
@@ -3196,9 +3208,11 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     const outPath = String(req?.outPath ?? '')
     if (!entryPath || !outPath) return { ok: false, error: 'artifact_cover: entryPath / outPath 不能为空' }
     if (!path.isAbsolute(entryPath) || !path.isAbsolute(outPath)) return { ok: false, error: 'artifact_cover: 必须是绝对路径' }
-    const normalized = outPath.replaceAll('\\', '/')
-    if (!normalized.includes('/.artifacts/') || !/\.(png|jpg|jpeg)$/i.test(normalized)) {
-      return { ok: false, error: 'artifact_cover: outPath 必须落在 <ws>/.artifacts/**/cover.(png|jpg)' }
+    // 逐段校验（不是"包含 /.artifacts/"的字符串判断）：全局根 + art_<id>/v<N>/cover.<ext>。
+    const rootAbs = artifactsRootDir()
+    const rel = path.relative(rootAbs, path.resolve(outPath)).replaceAll('\\', '/')
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || !/^art_[a-z0-9]+\/v\d+\/cover\.(png|jpg|jpeg)$/i.test(rel)) {
+      return { ok: false, error: `artifact_cover: outPath 必须落在 ${path.join(rootAbs, 'art_<id>', 'v<N>', 'cover.png')}` }
     }
     return captureArtifactCover({ entryPath, outPath, ...(req?.width ? { width: req.width } : {}), ...(req?.height ? { height: req.height } : {}) })
   })
@@ -3208,7 +3222,7 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   // 画布节点用它显示"这个宽度下的完整页面"（§1.3 第 1 条：手机页在 cover 里什么都看不到）。
   //
   // 三条通道都**不接受**调用方给的落盘路径：缓存位置由 artifact-snapshot 自己算
-  //（`<ws>/.artifacts/<id>/v<N>/snapshots/`）并逐段校验，越界回 SNAPSHOT_CACHE_UNSAFE。
+  //（`<globalRoot>/<id>/v<N>/snapshots/`）并逐段校验，越界回 SNAPSHOT_CACHE_UNSAFE。
   // 这是与 artifact:cover 的关键差别 —— 那条的 outPath 由调用方给（历史原因，靠字符串
   // 闸兜着），新通道从一开始就不给这个自由度。
   //
@@ -3216,20 +3230,22 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   // SnapshotErrorCode），与其它 artifact 通道的「不受信任的调用来源」同一口径。
   ipcMain.handle('artifact:snapshot', async (e, req: unknown = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, code: 'FORBIDDEN', message: '不受信任的调用来源' }
-    return captureSnapshot(req as SnapshotRequest)
+    // 全局根由主进程注入（渲染层不需要、也不该自己算 ~/.go-code）。
+    return captureSnapshot({ ...(req as Record<string, unknown>), artifactsRoot: artifactsRootDir() } as unknown as SnapshotRequest)
   })
   ipcMain.handle('artifact:snapshot-batch', async (e, req: unknown = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, code: 'FORBIDDEN', message: '不受信任的调用来源' }
-    return captureSnapshotBatch(req as SnapshotBatchInput)
+    return captureSnapshotBatch({ ...(req as Record<string, unknown>), artifactsRoot: artifactsRootDir() } as unknown as SnapshotBatchInput)
   })
   // GC：budgetBytes 缺省 2GB（计划 §4.3.2）。上限 8GB —— 再大的预算等于"别删"，
   // 而 prune 要遍历全部索引，不该被一个手滑的 1e18 拖住。
-  ipcMain.handle('artifact:snapshot-gc', async (e, req: { workspace?: string; budgetBytes?: number } = {}) => {
+  ipcMain.handle('artifact:snapshot-gc', async (e, req: { budgetBytes?: number } = {}) => {
     if (!isTrustedIpcSender(e)) return { ok: false, code: 'FORBIDDEN', message: '不受信任的调用来源' }
     const budget = typeof req?.budgetBytes === 'number' && Number.isFinite(req.budgetBytes)
       ? Math.max(0, Math.min(req.budgetBytes, 8 * 1024 * 1024 * 1024))
       : SNAPSHOT_DEFAULT_BUDGET_BYTES
-    return pruneSnapshots(String(req?.workspace ?? ''), budget)
+    // 全局库只有一个根：workspace 不再是 GC 的扫描单位。
+    return pruneSnapshots(artifactsRootDir(), budget)
   })
   // —— 画布单 hot live（P1-A，计划 §4.6.2 / §4.6.7）——
   //

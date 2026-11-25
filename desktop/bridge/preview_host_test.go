@@ -43,23 +43,24 @@ const previewTestHTML = `<!DOCTYPE html>
 func previewFixture(t *testing.T, opts ...PreviewOption) (*PreviewHost, artifacts.ArtifactID, *artifacts.Store, string) {
 	t.Helper()
 	ws := t.TempDir()
-	writeArtifactFile(t, ws, "artifacts/landing/index.html", previewTestHTML)
-	writeArtifactFile(t, ws, "artifacts/landing/app.js", "console.log(1)")
-	writeArtifactFile(t, ws, "artifacts/landing/app.css", "h1{color:red}")
+	root := artifactTestRoot(t)
+	writeArtifactFile(t, root, "landing/index.html", previewTestHTML)
+	writeArtifactFile(t, root, "landing/app.js", "console.log(1)")
+	writeArtifactFile(t, root, "landing/app.css", "h1{color:red}")
 
-	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	st, err := artifacts.Open(root)
 	if err != nil {
 		t.Fatalf("打开版本库: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
 	files := map[string][]byte{
-		"artifacts/landing/index.html": []byte(previewTestHTML),
-		"artifacts/landing/app.js":     []byte("console.log(1)"),
-		"artifacts/landing/app.css":    []byte("h1{color:red}"),
+		"landing/index.html": []byte(previewTestHTML),
+		"landing/app.js":     []byte("console.log(1)"),
+		"landing/app.css":    []byte("h1{color:red}"),
 	}
 	a, _, err := st.Publish(artifacts.PublishRequest{
-		WSKey: ws, Entry: "artifacts/landing/index.html", Files: files,
+		WSKey: ws, Entry: "landing/index.html", Files: files,
 	})
 	if err != nil {
 		t.Fatalf("发布: %v", err)
@@ -98,6 +99,7 @@ func previewGet(t *testing.T, c *http.Client, rawURL string, mut func(*http.Requ
 }
 
 func TestPreviewHostServesInjectedHTML(t *testing.T) {
+	root := artifactTestRoot(t)
 	h, id, _, ws := previewFixture(t)
 	u, token, exp, err := h.URL(id, 0, "")
 	if err != nil {
@@ -130,7 +132,7 @@ func TestPreviewHostServesInjectedHTML(t *testing.T) {
 		t.Fatalf("X-Artifact-Injected = %q", got)
 	}
 	// 注入的三样东西必须都在：base、Inspector、data-src。
-	for _, want := range []string{`<base href="/ws_`, `/__inspector.js?nonce=`, `data-artifact="` + string(id) + `"`, `data-src="artifacts/landing/index.html:5:3"`} {
+	for _, want := range []string{`<base href="/ws_`, `/__inspector.js?nonce=`, `data-artifact="` + string(id) + `"`, `data-src="landing/index.html:5:3"`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("响应缺 %s\n%s", want, body)
 		}
@@ -147,7 +149,7 @@ func TestPreviewHostServesInjectedHTML(t *testing.T) {
 	}
 
 	// 磁盘源文件永不改动（§20.2：注入只发生在响应里）。
-	raw, err := os.ReadFile(filepath.Join(ws, "artifacts", "landing", "index.html"))
+	raw, err := os.ReadFile(filepath.Join(root, "landing", "index.html"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,15 +300,16 @@ func TestPreviewHostTooLargeIs413(t *testing.T) {
 func TestPreviewHostNoHeadStillInjects(t *testing.T) {
 	// 无 <head> 的产物：补最小 head（预览的最常见失败是"注入片段没进去"）。
 	ws := t.TempDir()
-	writeArtifactFile(t, ws, "artifacts/bare/index.html", "<div>x</div>")
-	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	root := artifactTestRoot(t)
+	writeArtifactFile(t, root, "bare/index.html", "<div>x</div>")
+	st, err := artifacts.Open(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	a, _, err := st.Publish(artifacts.PublishRequest{
-		WSKey: ws, Entry: "artifacts/bare/index.html",
-		Files: map[string][]byte{"artifacts/bare/index.html": []byte("<div>x</div>")},
+		WSKey: ws, Entry: "bare/index.html",
+		Files: map[string][]byte{"bare/index.html": []byte("<div>x</div>")},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -326,19 +329,31 @@ func TestPreviewHostNoHeadStillInjects(t *testing.T) {
 	}
 }
 
-func TestPreviewHostCrossWorkspaceURL(t *testing.T) {
+// 全局库：同一个产物可以在**另一个工作区**的宿主里打开（§3 表 preview 行）。
+//
+// wsKey 仍是宿主身份（签名/Cookie 的域），但不是产物归属校验：两个宿主共用同一份
+// 全局版本库时，B 宿主打开 A 发布的产物必须成功，并且真的把字节发出去。
+func TestPreviewHostCrossWorkspaceAllowed(t *testing.T) {
 	hA, idA, st, wsA := previewFixture(t)
-	if _, _, _, err := hA.URL(idA, 0, ""); err != nil {
+	uA, _, _, err := hA.URL(idA, 0, "")
+	if err != nil {
 		t.Fatalf("本工作区 URL 应该成功: %v", err)
 	}
-	// 用同一份版本库、但声称是另一个工作区的宿主：必须拒绝（不许靠改 wsKey 读别人的产物）。
+	if resp, _ := previewGet(t, nil, uA, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("本工作区预览状态 %d", resp.StatusCode)
+	}
+	// 同一份版本库、另一个 wsKey 的宿主：URL 与内容都必须可用。
 	hB, err := NewPreviewHost(st, wsA+"-other")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = hB.Close() })
-	if _, _, _, err := hB.URL(idA, 0, ""); err == nil {
-		t.Fatal("跨工作区 URL 应该失败")
+	uB, _, _, err := hB.URL(idA, 0, "")
+	if err != nil {
+		t.Fatalf("跨工作区 URL 应成功（wsKey 不是归属键）: %v", err)
+	}
+	if resp, body := previewGet(t, nil, uB, nil); resp.StatusCode != http.StatusOK || !strings.Contains(body, "hello") {
+		t.Fatalf("跨工作区预览状态 %d: %.200s", resp.StatusCode, body)
 	}
 	// 404：根本不存在的产物
 	if _, _, _, err := hA.URL("art_doesnotexist", 0, ""); err == nil {
@@ -637,21 +652,22 @@ func TestPreviewHostNonHTMLEntrySetsViewCookie(t *testing.T) {
 	const svgEntry = `<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><image href="logo.svg"/></svg>`
 	const svgLogo = `<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>`
 	ws := t.TempDir()
-	writeArtifactFile(t, ws, "artifacts/plot/chart.svg", svgEntry)
-	writeArtifactFile(t, ws, "artifacts/plot/logo.svg", svgLogo)
-	writeArtifactFile(t, ws, "artifacts/plot/theme.css", "svg{}")
+	root := artifactTestRoot(t)
+	writeArtifactFile(t, root, "plot/chart.svg", svgEntry)
+	writeArtifactFile(t, root, "plot/logo.svg", svgLogo)
+	writeArtifactFile(t, root, "plot/theme.css", "svg{}")
 
-	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	st, err := artifacts.Open(root)
 	if err != nil {
 		t.Fatalf("打开版本库: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	a, _, err := st.Publish(artifacts.PublishRequest{
-		WSKey: ws, Entry: "artifacts/plot/theme.css",
+		WSKey: ws, Entry: "plot/theme.css",
 		Files: map[string][]byte{
-			"artifacts/plot/chart.svg": []byte(svgEntry),
-			"artifacts/plot/logo.svg":  []byte(svgLogo),
-			"artifacts/plot/theme.css": []byte("svg{}"),
+			"plot/chart.svg": []byte(svgEntry),
+			"plot/logo.svg":  []byte(svgLogo),
+			"plot/theme.css": []byte("svg{}"),
 		},
 	})
 	if err != nil {

@@ -94,11 +94,6 @@ func (m *manager) artifactCmdDesignApply(c command) {
 		artifactRespErr(c, m, gerr)
 		return
 	}
-	if art.WSKey != wsKey {
-		// 产物 id 是 wsKey+entry 派生的，跨工作区撞 id 说明调用方给错了 workspace。
-		m.respCode(c, false, "产物不属于这个工作区", codeArtifactNotFound, nil)
-		return
-	}
 	if art.Latest != base {
 		m.respCode(c, false, fmt.Sprintf("这一版已过期（当前 v%d）", art.Latest), codeArtifactVersionConflict,
 			designConflictPayload(st, id, art.Latest, ops))
@@ -136,6 +131,13 @@ func (m *manager) artifactCmdDesignApply(c command) {
 	// 用闭包同一个根（ArtifactRootFor）而不是自己再拼一遍路径，避免"能改但发布时
 	// 被闭包丢掉"这种半截语义。
 	artifactRoot := artifacts.ArtifactRootFor(man.Entry, art.Type)
+	// 源码在**全局根**下（`<root>/<slug>/...`）：写盘位置与闭包都必须以它为基准，
+	// 不能用调用方活动工作区（跨工作区改稿时那条路径根本不存在）。
+	root, rerr := ensureArtifactGlobalRoot()
+	if rerr != nil {
+		m.respCode(c, false, "全局产物根不可用: "+rerr.Error(), codeArtifactBadRequest, nil)
+		return
+	}
 
 	// ① 按文件分组（一次面板交互通常只碰一个文件；多页产物可能碰多个）。
 	order := make([]string, 0, 2)
@@ -199,7 +201,7 @@ func (m *manager) artifactCmdDesignApply(c command) {
 		} else {
 			applyBase = source
 		}
-		abs, jerr := artifactJoinWorkspace(ws, rel)
+		abs, jerr := artifactJoinRoot(root, rel)
 		if jerr != nil {
 			m.respCode(c, false, jerr.Error(), codeArtifactEntryOutside, nil)
 			return
@@ -284,7 +286,7 @@ func (m *manager) artifactCmdDesignApply(c command) {
 
 	// ④ 发布新版本（唯一写序，§5.7）：闭包与 artifact_cmd_publish 同一实现
 	// （design 递归产物根，其余入口目录）。Design 走 PublishStamped 补 data-nid。
-	files, closure, cerr := artifacts.CollectClosure(ws, man.Entry, art.Type)
+	files, closure, cerr := artifacts.CollectClosure(root, man.Entry, art.Type)
 	if cerr != nil {
 		rollback()
 		if errors.Is(cerr, artifacts.ErrClosureTooLarge) {
@@ -296,6 +298,7 @@ func (m *manager) artifactCmdDesignApply(c command) {
 	}
 	pubArt, ver, perr := st.PublishCollected(artifacts.PublishRequest{
 		WSKey:      wsKey,
+		Scope:      artifacts.ScopeGlobal,
 		Entry:      man.Entry,
 		Type:       art.Type,
 		Files:      files,
@@ -540,7 +543,7 @@ func artifactWriteFileAtomic(abs string, data []byte) error {
 //
 // 只读：不过 artifactWriteGate，也不碰任何文件。
 func (m *manager) artifactCmdDesignGet(c command) {
-	ws, wsKey, ok := m.artifactWorkspace(c)
+	ws, _, ok := m.artifactOptionalWorkspace(c)
 	if !ok {
 		return
 	}
@@ -570,13 +573,14 @@ func (m *manager) artifactCmdDesignGet(c command) {
 		artifactRespErr(c, m, err)
 		return
 	}
-	if a.WSKey != wsKey {
-		// 跨工作区读是 NOT_FOUND 而不是 FORBIDDEN：id 只在本工作区有意义，另一个工作区
-		// 的产物对这里就是不存在（与 artifact_cmd_get 同一条）。
-		m.respCode(c, false, "产物不存在: "+rawID, codeArtifactNotFound, nil)
+	// 全局库：不按来源工作区拒绝（WSKey 只是 badge/审计）。源码根是**全局根**，
+	// 不是调用方活动工作区 —— 否则跨工作区打开时"源码优先"这一路永远读不到文件。
+	globalRoot, rerr := artifactGlobalRoot()
+	if rerr != nil {
+		m.respCode(c, false, "全局产物根不可用: "+rerr.Error(), codeArtifactBadRequest, nil)
 		return
 	}
-	ds, src, lerr := artifacts.LoadDesignSystem(ws, st, a)
+	ds, src, lerr := artifacts.LoadDesignSystem(globalRoot, st, a)
 	if lerr != nil {
 		switch {
 		case errors.Is(lerr, artifacts.ErrDesignSystemInvalid):

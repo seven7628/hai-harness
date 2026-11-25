@@ -136,7 +136,7 @@ func (s *artifactTools) boardApplyBase() tools.BaseTool {
 									"properties": map[string]any{
 										"artifactId": tools.Str("Artifact id (\"art_…\")."),
 										"version":    tools.Map{"type": "integer", "minimum": 1, "description": "Artifact version this node pins (must be > 0)."},
-										"entry":      tools.Str("Entry path inside the artifact (e.g. \"artifacts/landing/index.html\")."),
+										"entry":      tools.Str("Entry path inside the artifact, globally relative to the artifacts root (e.g. \"landing/index.html\")."),
 										"display":    tools.Str("Optional render hint: snapshot (default) | live | design."),
 									},
 								},
@@ -259,11 +259,11 @@ func (s *artifactTools) planBoardOps(arguments string) (*boardOpPlan, string) {
 				"hint":            "re-read the board (source_get " + art.Entry + "), then retry with base_version=" + fmt.Sprint(art.Latest),
 			})
 	}
-	rel, rerr := s.rel(art.Entry)
-	if rerr != nil || !underArtifacts(rel) {
-		return nil, fail(codeEntryOutside, "board entry must live inside artifacts/: "+art.Entry)
+	rel, rerr := s.entryRel(art.Entry)
+	if rerr != nil {
+		return nil, fail(codeEntryOutside, "board entry must be <slug>/... under the global artifacts root: "+art.Entry)
 	}
-	abs := s.abs(rel)
+	abs := s.entryAbs(rel)
 	old, rerr := os.ReadFile(abs)
 	if rerr != nil {
 		// 源码不见了：apply 无从下手。这不是"冲突"，是产物区被删了。
