@@ -2405,6 +2405,20 @@ const zh: Record<string, string> = {
   'bd.ask.busy': 'Agent 正在修改…',
   'bd.ask.noPublish': 'Agent 没有发布新的版本（修改未落地）',
   'bd.ask.noWorkspace': '先打开一个工作区，再让 Agent 改画板',
+  // P2-C「生成 N 个风格」：Ask 输入条上的紧凑控件 + 占位格 + 收尾提示。
+  'bd.gen.run': '生成 {n} 个风格',
+  'bd.gen.hint': '从选中的产物发布 N 个风格版本，逐个落到右侧的占位格',
+  'bd.gen.count': '风格数量',
+  'bd.gen.needSource': '先选中一个产物卡片',
+  'bd.gen.noVersion': '这个产物还没有可用的版本，无法生成',
+  'bd.gen.selfRef': '源卡片引用的是画布自身，无法生成',
+  'bd.gen.style': '风格 {n}',
+  'bd.gen.slotAria': '正在生成风格 {n}',
+  'bd.gen.cancel': '取消生成',
+  'bd.gen.pending': '生成中 {done}/{total}',
+  'bd.gen.none': '没有收到新的发布，未生成任何风格',
+  'bd.gen.partial': '生成结束：已落位 {done}/{total} 个风格',
+  'bd.gen.sourceGone': '源卡片已被删除，生成已取消',
   // 页面工具条「评论」自动提交时的 prompt 前缀（与手打 Ask 同一条管线）：
   // 模型看不到宿主面板，评论对象只能靠这几行说清。
   'bd.ask.comment.prefix': '针对选中区域的评论：',
@@ -5473,6 +5487,20 @@ const en: Record<string, string> = {
   'bd.ask.busy': 'Agent is editing…',
   'bd.ask.noPublish': 'The Agent did not publish a new version (nothing was applied)',
   'bd.ask.noWorkspace': 'Open a workspace before asking the Agent to change the board',
+  // P2-C "generate N styles": compact control in the Ask bar, slots, and wrap-up notes.
+  'bd.gen.run': 'Generate {n} styles',
+  'bd.gen.hint': 'Publish N style versions of the selected artifact; each lands in a slot on the right',
+  'bd.gen.count': 'Number of styles',
+  'bd.gen.needSource': 'Select one artifact card first',
+  'bd.gen.noVersion': 'This artifact has no version yet — cannot generate',
+  'bd.gen.selfRef': 'The source card references the board itself — cannot generate',
+  'bd.gen.style': 'Style {n}',
+  'bd.gen.slotAria': 'Generating style {n}',
+  'bd.gen.cancel': 'Cancel generation',
+  'bd.gen.pending': 'Generating {done}/{total}',
+  'bd.gen.none': 'No new version was published — no styles were generated',
+  'bd.gen.partial': 'Generation ended: {done}/{total} styles landed',
+  'bd.gen.sourceGone': 'The source card was deleted — generation cancelled',
   // Prompt prefix for a toolbar comment (same submit path as a typed Ask): the model
   // cannot see the host panel, so the comment target has to be spelled out here.
   'bd.ask.comment.prefix': 'Comment on the selected area:',

@@ -2429,3 +2429,174 @@
     transition: none;
   }
 }
+/* —— P2-C「生成 N 个风格」—————————————————————————————————————————
+   两个东西共用这一块：
+     · 画布上的占位格（.board-gen-slot）：临时态，世界坐标、随缩放；
+     · Ask 输入条上的紧凑控件（.wb-ask-gen-*）：入口 + 进度 + 取消。
+   占位格**绝不**吃指针：它盖在画布上，但框选/平移/拖拽必须原样穿透（契约 §1.2）。 */
+
+.board-gen-slot {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px dashed color-mix(in srgb, var(--accent-border) 78%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent-border) 6%, var(--paper-2));
+  color: var(--ink-3);
+  /* 关键：不挡画布手势（框选、平移、拖入产物）。 */
+  pointer-events: none;
+  /* 与真节点同一档视觉重量，但一眼看得出"还没到位"：虚线 + 半透明 + 脉冲。 */
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-border) 12%, transparent);
+}
+
+.board-gen-slot-head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  padding: 0 9px;
+  border-bottom: 1px dashed color-mix(in srgb, var(--accent-border) 42%, transparent);
+  background: color-mix(in srgb, var(--accent-border) 8%, var(--paper-3));
+  font-size: 11px;
+}
+
+.board-gen-slot-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-border);
+  animation: board-gen-pulse 1.1s ease-in-out infinite;
+}
+
+.board-gen-slot-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 540;
+  color: var(--ink-2);
+}
+
+.board-gen-slot-body {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+  background:
+    repeating-linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--ink-line) 45%, transparent) 0 8px,
+      transparent 8px 16px
+    );
+}
+
+/* 一条扫光：占位格的"正在生成"靠动效说，不靠文案堆。 */
+.board-gen-slot-shimmer {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    transparent 30%,
+    color-mix(in srgb, var(--accent-border) 16%, transparent) 50%,
+    transparent 70%
+  );
+  transform: translateX(-100%);
+  animation: board-gen-sweep 1.8s ease-in-out infinite;
+}
+
+@keyframes board-gen-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+
+@keyframes board-gen-sweep {
+  0% { transform: translateX(-100%); }
+  60%, 100% { transform: translateX(100%); }
+}
+
+/* Ask 输入条里的「生成 N 个风格」：一行里最窄的一列（按钮 + 2/3/4）。 */
+.wb-ask-gen {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 4px;
+  width: 118px;
+}
+
+.wb-ask-gen-run {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px dashed color-mix(in srgb, var(--accent-border) 72%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent-border) 6%, var(--paper));
+  color: var(--ink);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.wb-ask-gen-run:hover:not(:disabled) {
+  border-style: solid;
+  background: color-mix(in srgb, var(--accent-border) 12%, var(--paper));
+}
+.wb-ask-gen-run:disabled { cursor: default; opacity: 0.42; }
+.wb-ask-gen-run:focus-visible { outline: 1px solid var(--accent-border); outline-offset: 1px; }
+
+.wb-ask-gen-counts {
+  display: flex;
+  gap: 3px;
+}
+
+.wb-ask-gen-count {
+  flex: 1;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--ink-line);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-3);
+  font: inherit;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.wb-ask-gen-count.on {
+  border-color: var(--accent-border);
+  color: var(--ink);
+  font-weight: 600;
+}
+.wb-ask-gen-count:disabled { cursor: default; opacity: 0.42; }
+.wb-ask-gen-count:focus-visible { outline: 1px solid var(--accent-border); outline-offset: 1px; }
+
+/* 进度条里的「取消生成」：与状态同一行，强调"这是可撤回的临时态"。 */
+.wb-ask-busy.is-gen { gap: 8px; }
+
+.wb-ask-gen-cancel {
+  padding: 1px 7px;
+  border: 1px solid var(--ink-line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.wb-ask-gen-cancel:hover { border-color: var(--accent-border); color: var(--ink); }
+.wb-ask-gen-cancel:focus-visible { outline: 1px solid var(--accent-border); outline-offset: 1px; }
+
+@media (prefers-reduced-motion: reduce) {
+  /* 占位格靠虚线 + 文案也认得出；动效只是锦上添花（§3.4.3）。 */
+  .board-gen-slot-dot,
+  .board-gen-slot-shimmer {
+    animation: none;
+  }
+  .board-gen-slot-shimmer { display: none; }
+}

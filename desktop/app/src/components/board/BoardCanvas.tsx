@@ -56,6 +56,7 @@ import {
 import WhiteboardElementView, { type EditField } from '../whiteboard/WhiteboardElementView'
 import ArtifactNodeView from './ArtifactNodeView'
 import { groupBounds } from '../../lib/variantGroup'
+import { pendingSlots } from '../../lib/boardGenerate'
 import { matrixGrid } from '../../lib/variantMatrix'
 import GroupHead from './GroupHead'
 import BoardCompareBar from './BoardCompareBar'
@@ -403,6 +404,8 @@ export default function BoardCanvas() {
   const ready = useBoardStore((s) => s.ready)
   // P2-A 对比模式：只订阅切片引用（hover 变化会换对象 → 只有成员的 data-* 会变）。
   const compare = useBoardStore((s) => s.compare)
+  // P2-C 生成意图：**临时态**，只用来画一层占位覆盖（不是 BoardNode）。
+  const generation = useBoardStore((s) => s.generation)
 
   const rootRef = useRef<HTMLDivElement>(null)
   const panRef = useRef<PanState | null>(null)
@@ -1743,6 +1746,35 @@ export default function BoardCanvas() {
             />
           )
         })}
+
+        {/* 生成意图的占位格（P2-C）：世界坐标、随缩放，**不吃指针** —— 它盖在画布上，
+            但不能挡住框选/平移/拖拽（pointer-events:none 写在 board.css 里）。
+            不是节点 = 不进文档、不进撤销、不参与框选/连线/删除；落位后由真节点接管
+            同一块位置（frame 完全相同，用户看不到跳变）。 */}
+        {generation
+          ? pendingSlots(generation).map((slot) => (
+            <div
+              key={`gen_${generation.id}_${slot.index}`}
+              className="board-gen-slot"
+              data-board-gen-slot={slot.index}
+              data-board-gen-intent={generation.id}
+              data-index={slot.index}
+              data-state="generating"
+              data-board-gen-label={slot.label}
+              style={{ left: slot.frame.x, top: slot.frame.y, width: slot.frame.w, height: slot.frame.h }}
+              role="img"
+              aria-label={t('bd.gen.slotAria').replace('{n}', String(slot.index + 1))}
+            >
+              <div className="board-gen-slot-head">
+                <span className="board-gen-slot-dot" aria-hidden="true" />
+                <span className="board-gen-slot-label">{slot.label}</span>
+              </div>
+              <div className="board-gen-slot-body" aria-hidden="true">
+                <span className="board-gen-slot-shimmer" />
+              </div>
+            </div>
+          ))
+          : null}
 
         {/* 按 board.nodes 顺序渲染：数组顺序就是层级（置顶/置底重排它）。
             元素与产物卡片混排在同一层，不再分两段渲染，否则层级按钮点下去没反应。 */}
