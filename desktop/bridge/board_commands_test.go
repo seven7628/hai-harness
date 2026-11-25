@@ -1259,9 +1259,9 @@ func TestBoardCreateBlank(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读磁盘 board.json 失败: %v", err)
 	}
-	// 空白板直接写 schema 2（统一写 2，计划 §2.10）：新建的板不该一出生就是"旧板"。
-	// 带 payload 的 create/duplicate 仍按调用方字节原样落盘（导入契约），下一次 save 升 2。
-	if string(disk) != `{"schema":2,"nodes":[]}` {
+	// 空白板直接写当前 schema（统一写最新，计划 §2.10）：新建的板不该一出生就是"旧板"。
+	// 带 payload 的 create/duplicate 仍按调用方字节原样落盘（导入契约），下一次 save 升 3。
+	if string(disk) != `{"schema":3,"nodes":[]}` {
 		t.Fatalf("空白画布磁盘字节 = %s", disk)
 	}
 
@@ -1287,11 +1287,11 @@ func TestBoardCreateBlank(t *testing.T) {
 		t.Fatalf("get 入口 = %v", g["entry"])
 	}
 	board, _ := g["board"].(map[string]any)
-	if !bytes.Equal(bdCanon(t, board), []byte(`{"nodes":[],"schema":2}`)) {
+	if !bytes.Equal(bdCanon(t, board), []byte(`{"nodes":[],"schema":3}`)) {
 		t.Fatalf("get 文档 = %s", bdCanon(t, board))
 	}
 	if up, _ := g["schemaUpgraded"].(bool); up {
-		t.Fatalf("刚写出的 schema 2 板不该报 schemaUpgraded: %v", g)
+		t.Fatalf("刚写出的当前 schema 板不该报 schemaUpgraded: %v", g)
 	}
 }
 
@@ -1490,6 +1490,17 @@ func bdSchema2Payload(t *testing.T) map[string]any {
 	return v
 }
 
+// bdSchema3Payload 与 bdSchema2Payload 逐字段相同、只把 schema 改成 3（当前版本）。
+//
+// 为什么需要两份：schema 2 那份用来验"旧板保存时升级"，这份用来验"当前版本原样落盘"。
+// 两者只差一个数字 —— 正是"统一写最新"要区分的两条路径。
+func bdSchema3Payload(t *testing.T) map[string]any {
+	t.Helper()
+	v := bdSchema2Payload(t)
+	v["schema"] = 3
+	return v
+}
+
 // bdVersionSchema 读一个版本快照里 board.json 的 schema（断言"发布进去的是第几版形状"）。
 func bdVersionSchema(t *testing.T, m *manager, ws string, id artifacts.ArtifactID, version int) int {
 	t.Helper()
@@ -1508,8 +1519,12 @@ func bdVersionSchema(t *testing.T, m *manager, ws string, id artifacts.ArtifactI
 	return schema
 }
 
-// TestBoardGetSchemaUpgraded get 回执带 schemaUpgraded：schema 1 = true（读兼容，下次保存
-// 写 2），schema 2 = false。而且**读到的字节原样回给前端**（不偷偷升级再返回）。
+// TestBoardGetSchemaUpgraded get 回执带 schemaUpgraded：**比当前 schema 旧就是 true**
+// （schema 1 与 2 都算旧板，下次保存升 3），当前版本 = false。而且**读到的字节原样回给
+// 前端**（不偷偷升级再返回）。
+//
+// 判据刻意用 `< BoardSchema` 而不是 `== 1`：schema 2 板同样是"旧板，下次保存升 3"，
+// 前端那条提示（bd.schemaUpgraded）对 2 沉默会让界面自相矛盾（1 提示、2 不提示）。
 func TestBoardGetSchemaUpgraded(t *testing.T) {
 	m, buf := artifactTestManager(t)
 	ws, a, _ := bdFixture(t, m) // v1 是 schema 1
@@ -1525,7 +1540,7 @@ func TestBoardGetSchemaUpgraded(t *testing.T) {
 		t.Fatalf("get 必须回版本里的原样字节（schema=1），实际 %v", doc1["schema"])
 	}
 
-	// 存一份 schema 2 → 下一次 get 就是 schema 2、schemaUpgraded=false。
+	// 存一份 schema 2 → 落盘被升成 3，下一次 get 是 3、schemaUpgraded=false。
 	if saved := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_save", map[string]any{
 		"workspace": ws, "id": string(a.ID), "base_version": 1, "board": bdSchema2Payload(t),
 	})); saved["version"] == nil {
@@ -1535,19 +1550,34 @@ func TestBoardGetSchemaUpgraded(t *testing.T) {
 		"workspace": ws, "id": string(a.ID),
 	}))
 	if up, _ := g2["schemaUpgraded"].(bool); up {
-		t.Fatalf("schema 2 板不该回 schemaUpgraded=true: %v", g2)
+		t.Fatalf("已经是当前 schema 的板不该回 schemaUpgraded=true: %v", g2)
 	}
 	doc2, _ := g2["board"].(map[string]any)
-	if n, _ := doc2["schema"].(float64); int(n) != 2 {
-		t.Fatalf("board.schema = %v，want 2", doc2["schema"])
+	if n, _ := doc2["schema"].(float64); int(n) != artifacts.BoardSchema {
+		t.Fatalf("board.schema = %v，want %d（保存时升级）", doc2["schema"], artifacts.BoardSchema)
+	}
+
+	// 版本库里直接躺着一份 schema 2（没经过 save）：get 原样回 2，但 schemaUpgraded=true。
+	ws2 := t.TempDir()
+	writeArtifactFile(t, ws2, "artifacts/bd2/board.json", `{"schema":2,"nodes":[]}`)
+	a2, _ := bdPublish(t, m, ws2, "artifacts/bd2/board.json", "schema2 板")
+	g3 := artifactRespData(t, artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
+		"workspace": ws2, "id": string(a2.ID),
+	}))
+	if up, _ := g3["schemaUpgraded"].(bool); !up {
+		t.Fatalf("schema 2 板必须回 schemaUpgraded=true（旧板，下次保存升 3）: %v", g3)
+	}
+	doc3, _ := g3["board"].(map[string]any)
+	if n, _ := doc3["schema"].(float64); int(n) != 2 {
+		t.Fatalf("get 必须回原样字节（schema=2），实际 %v", doc3["schema"])
 	}
 }
 
-// TestBoardSaveWritesSchema2 schema 1 请求保存后：磁盘与**版本快照**都是 schema 2，内容不变
-// （title / 节点 / version:0 全部原样），base_version CAS 语义不变。
+// TestBoardSaveWritesSchema2 schema 1 请求保存后：磁盘与**版本快照**都是当前 schema（3），
+// 内容不变（title / 节点 / version:0 全部原样），base_version CAS 语义不变。
 //
-// 这是"读 1 写 2"的落点：前端（或老客户端）交 schema 1 也能保存，我们只把 schema 这个
-// 数字升到 2 —— 否则每份旧板都会在下一次保存后继续是 1，"统一写 2"永远到不了。
+// 这是"读旧写新"的落点：前端（或老客户端）交 schema 1 也能保存，我们只把 schema 这个
+// 数字升到当前版本 —— 否则每份旧板都会在下一次保存后继续是 1，"统一写最新"永远到不了。
 func TestBoardSaveWritesSchema2(t *testing.T) {
 	m, buf := artifactTestManager(t)
 	ws, a, _ := bdFixture(t, m)
@@ -1567,13 +1597,13 @@ func TestBoardSaveWritesSchema2(t *testing.T) {
 		t.Fatalf("保存应当成功并发布 v2（CAS 不受升级影响）: %v", saved)
 	}
 
-	// 磁盘：schema 2，内容不变。
+	// 磁盘：当前 schema，内容不变。
 	disk, err := os.ReadFile(filepath.Join(ws, "artifacts", "bd", "board.json"))
 	if err != nil {
 		t.Fatalf("读磁盘失败: %v", err)
 	}
 	if schema, serr := artifacts.BoardDocSchema(disk); serr != nil || schema != artifacts.BoardSchema {
-		t.Fatalf("磁盘 schema = %d, %v，want %d（统一写 2）:\n%s", schema, serr, artifacts.BoardSchema, disk)
+		t.Fatalf("磁盘 schema = %d, %v，want %d（统一写最新）:\n%s", schema, serr, artifacts.BoardSchema, disk)
 	}
 	doc := bdDiskDoc(t, ws)
 	if doc.Title != "升级板" {
@@ -1584,34 +1614,78 @@ func TestBoardSaveWritesSchema2(t *testing.T) {
 		t.Fatalf("升级不许改引用: %+v", ref)
 	}
 
-	// 版本快照：同样必须是 schema 2（否则"回看 v2"会拿到另一种形状）。
+	// 版本快照：同样必须是当前 schema（否则"回看 v2"会拿到另一种形状）。
 	if schema := bdVersionSchema(t, m, ws, a.ID, 2); schema != artifacts.BoardSchema {
 		t.Fatalf("v2 快照 schema = %d，want %d", schema, artifacts.BoardSchema)
 	}
 }
 
-// TestBoardSaveKeepsSchema2Bytes schema 2 请求：落盘字节与请求**逐字节相同**（不重编码）。
+// TestBoardSaveKeepsCurrentSchemaBytes 当前 schema（3）请求：落盘字节与请求**逐字节相同**
+// （不重编码）。
 //
 // 为什么单独钉：get 的原样字节承诺只有在 save 也不重编码时才成立。重编码一次，用户的
 // 一次小改动就会变成"整份文件都变了"的 diff，历史里再也看不出改了什么。
-func TestBoardSaveKeepsSchema2Bytes(t *testing.T) {
+func TestBoardSaveKeepsCurrentSchemaBytes(t *testing.T) {
 	m, buf := artifactTestManager(t)
 	ws, a, _ := bdFixture(t, m)
 
-	payload := bdSchema2Payload(t)
+	payload := bdSchema3Payload(t)
 	want := bdCanon(t, payload) // bridge 的 artifactDocBytes 也是 json.Marshal(map)
 	r := artifactCall(t, m, buf, "artifact_cmd_board_save", map[string]any{
 		"workspace": ws, "id": string(a.ID), "base_version": 1, "board": payload,
 	})
 	if artifactCode(r) != "" {
-		t.Fatalf("schema 2 保存应当成功: %v", r)
+		t.Fatalf("当前 schema 保存应当成功: %v", r)
 	}
 	disk, err := os.ReadFile(filepath.Join(ws, "artifacts", "bd", "board.json"))
 	if err != nil {
 		t.Fatalf("读磁盘失败: %v", err)
 	}
 	if !bytes.Equal(disk, want) {
-		t.Fatalf("schema 2 文档必须原样落盘（不重编码）:\n%s\nvs\n%s", disk, want)
+		t.Fatalf("当前 schema 文档必须原样落盘（不重编码）:\n%s\nvs\n%s", disk, want)
+	}
+}
+
+// TestBoardSaveUpgradesSchema2 schema 2 请求：落盘升成 3，**内容一字不差**。
+//
+// 与上面那条是一对：当前版本原样返回、旧版本重编码升级。少了这一条，"只把常量改成 3"
+// 那种改法（升级分支把 doc.Schema=2 原样写回）会让这条测试红。
+func TestBoardSaveUpgradesSchema2(t *testing.T) {
+	m, buf := artifactTestManager(t)
+	ws, a, _ := bdFixture(t, m)
+
+	payload := bdSchema2Payload(t)
+	r := artifactCall(t, m, buf, "artifact_cmd_board_save", map[string]any{
+		"workspace": ws, "id": string(a.ID), "base_version": 1, "board": payload,
+	})
+	if artifactCode(r) != "" {
+		t.Fatalf("schema 2 保存应当成功（旧板照存）: %v", r)
+	}
+	disk, err := os.ReadFile(filepath.Join(ws, "artifacts", "bd", "board.json"))
+	if err != nil {
+		t.Fatalf("读磁盘失败: %v", err)
+	}
+	if schema, serr := artifacts.BoardDocSchema(disk); serr != nil || schema != artifacts.BoardSchema {
+		t.Fatalf("磁盘 schema = %d, %v，want %d（旧板保存要升级）:\n%s",
+			schema, serr, artifacts.BoardSchema, disk)
+	}
+	// 内容零变化：升级只改 schema 这一个数字。
+	//
+	// 比较的是**解码后的文档**（bdDocJSON），不是原始字节：空数组与缺省在 JSON 里是两种
+	// 写法、同一种语义（omitempty 会把 "edges":[] 省掉），逐字节比会误报。
+	before, derr := artifacts.DecodeBoardDoc([]byte(bdCanon(t, payload)))
+	if derr != nil {
+		t.Fatalf("载荷解码失败: %v", derr)
+	}
+	after, derr := artifacts.DecodeBoardDoc(disk)
+	if derr != nil {
+		t.Fatalf("磁盘解码失败: %v", derr)
+	}
+	before.Schema, after.Schema = 0, 0
+	bb, _ := json.Marshal(before)
+	ab, _ := json.Marshal(after)
+	if !bytes.Equal(bb, ab) {
+		t.Fatalf("升级只能改 schema 这一个值\nbefore: %s\nafter:  %s", bb, ab)
 	}
 }
 
@@ -1622,14 +1696,14 @@ func TestBoardSaveRejectsSchemaNewer(t *testing.T) {
 	ws, a, _ := bdFixture(t, m)
 
 	var payload map[string]any
-	if err := json.Unmarshal([]byte(`{"schema":3,"nodes":[],"groups":[{"id":"vg1","members":[]}]}`), &payload); err != nil {
+	if err := json.Unmarshal([]byte(`{"schema":4,"nodes":[],"groups":[{"id":"vg1","members":[]}]}`), &payload); err != nil {
 		t.Fatal(err)
 	}
 	r := artifactCall(t, m, buf, "artifact_cmd_board_save", map[string]any{
 		"workspace": ws, "id": string(a.ID), "base_version": 1, "board": payload,
 	})
 	if artifactCode(r) != "BOARD_SCHEMA_NEWER" {
-		t.Fatalf("schema 3 应回 BOARD_SCHEMA_NEWER: %v", r)
+		t.Fatalf("schema 4 应回 BOARD_SCHEMA_NEWER: %v", r)
 	}
 	if msg, _ := r["error"].(string); !strings.Contains(msg, "更新版本") {
 		t.Fatalf("错误串应说明修法（升级客户端）: %v", r["error"])
@@ -1642,23 +1716,26 @@ func TestBoardSaveRejectsSchemaNewer(t *testing.T) {
 	}
 }
 
-// TestBoardGetRejectsSchemaNewer 版本库里躺着一份 schema 3 文档：get 回 BOARD_SCHEMA_NEWER
+// TestBoardGetRejectsSchemaNewer 版本库里躺着一份 schema 4 文档：get 回 BOARD_SCHEMA_NEWER
 // （不是 BOARD_INVALID —— 前端据此提示"这块板由更新版本创建，请更新"）。
+//
+// 样例里带一条**合法**评论：如果先按 BOARD_INVALID 判（比如 schema 3 时代那份"只有 id 的
+// 半截评论"），这里会被误报成坏文档 —— 用户要做的动作是升级客户端，不是改 JSON。
 func TestBoardGetRejectsSchemaNewer(t *testing.T) {
 	m, buf := artifactTestManager(t)
 	ws := t.TempDir()
-	// 手改过的 / 新客户端写的文档：schema 3 里有本进程不认识的字段。
+	// 手改过的 / 新客户端写的文档：schema 4 里有本进程不认识的字段。
 	writeArtifactFile(t, ws, "artifacts/bd/board.json",
-		`{"schema":3,"nodes":[],"comments":[{"id":"c1"}]}`)
+		`{"schema":4,"nodes":[],"comments":[{"id":"c1","x":0,"y":0,"body":"新版本才有的字段","createdAt":1}]}`)
 	a, _ := bdPublish(t, m, ws, "artifacts/bd/board.json", "新板")
 
 	r := artifactCall(t, m, buf, "artifact_cmd_board_get", map[string]any{
 		"workspace": ws, "id": string(a.ID),
 	})
 	if artifactCode(r) != "BOARD_SCHEMA_NEWER" {
-		t.Fatalf("schema 3 应回 BOARD_SCHEMA_NEWER: %v", r)
+		t.Fatalf("schema 4 应回 BOARD_SCHEMA_NEWER: %v", r)
 	}
-	if msg, _ := r["error"].(string); !strings.Contains(msg, "board.schema = 3") {
+	if msg, _ := r["error"].(string); !strings.Contains(msg, "board.schema = 4") {
 		t.Fatalf("错误串应带上是第几版: %v", r["error"])
 	}
 }
