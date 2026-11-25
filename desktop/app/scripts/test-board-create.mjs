@@ -82,7 +82,7 @@ const NODE_REF = { artifactId: 'art_0123456789abcdef', version: 3, entry: 'artif
 
 function docCases() {
   const doc = app.buildCanvasDoc({ title: '落地页 · 画布', ...NODE_REF })
-  assert(doc.schema === 2, 'schema 必须是当前版（2）')
+  assert(doc.schema === 3, 'schema 必须是当前版（3）')
   assert(doc.title === '落地页 · 画布', '标题原样写进文档')
   assert(Array.isArray(doc.nodes) && doc.nodes.length === 1, '只含一个节点')
   assert(Array.isArray(doc.edges) && doc.edges.length === 0, 'edges 是空数组（不是缺字段）')
@@ -196,14 +196,14 @@ async function createCases() {
   const req = calls[0]
   assert(req.workspace === '/ws', 'workspace 来自 store')
   assert(req.title === '落地页 · 画布', '标题透传')
-  assert(req.board && req.board.schema === 2, 'board 是完整文档（schema 2）')
+  assert(req.board && req.board.schema === 3, 'board 是完整文档（schema 3）')
   assert(req.board.nodes.length === 1 && req.board.nodes[0].artifact.artifactId === NODE_REF.artifactId, 'board 里就是那个产物节点')
   assert(toasts.length >= 1 && toasts[toasts.length - 1].kind === 'error', '失败要 toast')
 
   // 空白画布：显式写一份带 title 的 schema 2 空板（P0-A 起不再依赖 bridge 默认空板），标题缺省「未命名画布」。
   calls.length = 0
   await app.createCanvas()
-  assert(calls.length === 1 && calls[0].board && calls[0].board.schema === 2, '空白画布带合法 schema 2 空板')
+  assert(calls.length === 1 && calls[0].board && calls[0].board.schema === 3, '空白画布带合法 schema 3 空板')
   assert(Array.isArray(calls[0].board.nodes) && calls[0].board.nodes.length === 0, '空白画布的 nodes 为空')
   assert(calls[0].title === '未命名画布', `缺省标题（收到 ${calls[0].title}）`)
 

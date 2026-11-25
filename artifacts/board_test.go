@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -448,7 +449,7 @@ func TestBoardRootFor(t *testing.T) {
 	}
 }
 
-// ——————————————————— schema 1 ↔ 2（计划 §2.10 / §4.10） ———————————————————
+// ——————————————————— schema 1 / 2 → 3（计划 §2.10 / §4.10，契约 §2） ———————————————————
 
 // bdSchema2FullDoc 一份"用到了 schema 2 全部新字段"的文档（视口 + 标签 + 变体组）。
 //
@@ -484,7 +485,7 @@ func bdSchema2FullDoc() string {
 		`"members":["n_7f3a1c","n_9b2e04"]}],"edges":[]}`
 }
 
-// TestBoardSchema1RoundTrip schema 1 板：能读、能升、内容零变化，写出去是 schema 2。
+// TestBoardSchema1RoundTrip schema 1 板：能读、能升、内容零变化，写出去是当前 schema（3）。
 //
 // 这条钉的是"旧板打开无差异"（P0 验收标准里的渲染 diff 为空）在数据层的等价物：
 // 升级只能动 schema 这个数字，任何节点/边/画布视口的内容都必须一模一样。
@@ -503,19 +504,22 @@ func TestBoardSchema1RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
 	}
-	// 内存里已经升级成 schema 2：groups 为空、节点视口/标签/坐标缺省。
+	// 内存里已经升级成当前 schema：groups/comments 为空、节点视口/标签/坐标缺省。
 	if doc.Schema != BoardSchema {
 		t.Fatalf("解码后 schema = %d，want %d（内存升级）", doc.Schema, BoardSchema)
 	}
 	if doc.Groups != nil {
 		t.Fatalf("schema 1 升级后 Groups 必须是 nil: %+v", doc.Groups)
 	}
+	if doc.Comments != nil {
+		t.Fatalf("schema 1 升级后 Comments 必须是 nil: %+v", doc.Comments)
+	}
 	if ref := doc.Nodes[0].Artifact; ref == nil || ref.Viewport != nil || ref.Label != "" {
 		t.Fatalf("schema 1 的引用不该凭空长出 viewport/label: %+v", ref)
 	}
 
-	// 写盘字节：schema 2，且内容与原文档逐字段相同。
-	out, err := BoardDocToSchema2(raw)
+	// 写盘字节：当前 schema，且内容与原文档逐字段相同。
+	out, err := BoardDocToCurrentSchema(raw)
 	if err != nil {
 		t.Fatalf("升级失败: %v", err)
 	}
@@ -527,32 +531,39 @@ func TestBoardSchema1RoundTrip(t *testing.T) {
 		t.Fatalf("升级后的文档必须合法: %v", err)
 	}
 	if !bytes.Equal(bdDocJSON(t, doc), bdDocJSON(t, upgraded)) {
-		t.Fatalf("升级只能改 schema 这一个值\nschema1: %s\nschema2: %s",
+		t.Fatalf("升级只能改 schema 这一个值\nschema1: %s\n升级后: %s",
 			bdDocJSON(t, doc), bdDocJSON(t, upgraded))
 	}
 
-	// schema 2 输入**原样返回**：保存一份没变的文档不该产生假 diff。
-	again, err := BoardDocToSchema2(out)
+	// 已是当前 schema 的输入**原样返回**：保存一份没变的文档不该产生假 diff。
+	again, err := BoardDocToCurrentSchema(out)
 	if err != nil {
 		t.Fatalf("二次升级失败: %v", err)
 	}
 	if !bytes.Equal(again, out) {
-		t.Fatalf("schema 2 输入必须原样返回（不重编码）:\n%s\nvs\n%s", again, out)
+		t.Fatalf("当前 schema 输入必须原样返回（不重编码）:\n%s\nvs\n%s", again, out)
 	}
 }
 
-// TestBoardSchema2RoundTrip schema 2 全字段：解码 → 重编码 → 再解码，语义不丢。
+// TestBoardSchema2RoundTrip schema 2 全字段（旧板）：能读、内存升到 3、重编码不丢语义。
 func TestBoardSchema2RoundTrip(t *testing.T) {
 	raw := []byte(bdSchema2FullDoc())
 	if err := ValidateBoardDoc(raw); err != nil {
-		t.Fatalf("样例应当合法: %v", err)
+		t.Fatalf("样例应当合法（schema 2 是旧板，仍要能读）: %v", err)
 	}
-	if schema, err := BoardDocSchema(raw); err != nil || schema != BoardSchema {
-		t.Fatalf("BoardDocSchema = %d, %v，want %d", schema, err, BoardSchema)
+	// BoardDocSchema 报的是**源字节**的版本（2），不是内存归一后的版本。
+	if schema, err := BoardDocSchema(raw); err != nil || schema != boardSchemaGroups {
+		t.Fatalf("BoardDocSchema = %d, %v，want %d（源字节版本）", schema, err, boardSchemaGroups)
 	}
 	doc, err := DecodeBoardDoc(raw)
 	if err != nil {
 		t.Fatalf("解码失败: %v", err)
+	}
+	if doc.Schema != BoardSchema {
+		t.Fatalf("解码后 schema = %d，want %d（内存归一）", doc.Schema, BoardSchema)
+	}
+	if doc.Comments != nil {
+		t.Fatalf("schema 2 板不该凭空长出 comments: %+v", doc.Comments)
 	}
 	ref := doc.Nodes[0].Artifact
 	if ref == nil || ref.Viewport == nil || ref.Label != "暖色 · 卡片流" {
@@ -592,6 +603,203 @@ func TestBoardSchema2RoundTrip(t *testing.T) {
 	}
 }
 
+// TestBoardSchema2UpgradesToSchema3 schema 2 → 3 的写盘升级：只改 schema 这个数字。
+//
+// 这条钉的是「升级路径必须显式设置 doc.Schema」那个坑：如果只把常量改成 3，而升级
+// 分支把解码出来的 doc（Schema 仍是 2）重编码出去，保存一次旧板还是 schema 2 ——
+// 界面上"已升级"的提示与磁盘上的字节就对不上了。
+func TestBoardSchema2UpgradesToSchema3(t *testing.T) {
+	raw := []byte(bdSchema2FullDoc())
+	out, err := BoardDocToCurrentSchema(raw)
+	if err != nil {
+		t.Fatalf("schema 2 升级失败: %v", err)
+	}
+	if schema, serr := BoardDocSchema(out); serr != nil || schema != BoardSchema {
+		t.Fatalf("升级后 schema = %d, %v，want %d", schema, serr, BoardSchema)
+	}
+	before, err := DecodeBoardDoc(raw)
+	if err != nil {
+		t.Fatalf("解码原文档失败: %v", err)
+	}
+	after, err := DecodeBoardDoc(out)
+	if err != nil {
+		t.Fatalf("解码升级文档失败: %v", err)
+	}
+	if !bytes.Equal(bdDocJSON(t, before), bdDocJSON(t, after)) {
+		t.Fatalf("schema 2 → 3 只能改 schema 这一个值\nbefore: %s\nafter:  %s",
+			bdDocJSON(t, before), bdDocJSON(t, after))
+	}
+	// 幂等：升级后的字节再走一次必须原样返回。
+	again, err := BoardDocToCurrentSchema(out)
+	if err != nil {
+		t.Fatalf("二次升级失败: %v", err)
+	}
+	if !bytes.Equal(again, out) {
+		t.Fatalf("已是当前 schema 必须原样返回:\n%s\nvs\n%s", again, out)
+	}
+}
+
+// TestBoardSchema2RejectsComments schema < 3 的文档里出现 comments 必须拒绝。
+//
+// schema 2 与 schema 3 共用 BoardDoc 解码，comments 是**已知**字段 —— 不单独探头部
+// 字段的话，一份"声明自己是 2、内容却是 3"的文档会静默通过（正是最该拦下的形态）。
+// 空数组与 null 一样要拒：判据是"键存在"，不是"值非空"。
+func TestBoardSchema2RejectsComments(t *testing.T) {
+	comment := `{"id":"c1","x":10,"y":20,"body":"这里再紧一点","createdAt":1700000000000}`
+	for _, tc := range []struct{ name, raw string }{
+		{name: "schema 2 带一条评论", raw: `{"schema":2,"nodes":[],"comments":[` + comment + `]}`},
+		{name: "schema 2 带空 comments 数组", raw: `{"schema":2,"nodes":[],"comments":[]}`},
+		{name: "schema 2 带 comments = null", raw: `{"schema":2,"nodes":[],"comments":null}`},
+		{name: "schema 1 带 comments（未知字段）", raw: `{"schema":1,"nodes":[],"comments":[]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateBoardDoc([]byte(tc.raw))
+			if err == nil {
+				t.Fatalf("必须拒绝: %s", tc.raw)
+			}
+			if !errors.Is(err, ErrBoardInvalid) {
+				t.Fatalf("必须是 ErrBoardInvalid（不是 schema newer）: %v", err)
+			}
+			if _, derr := DecodeBoardDoc([]byte(tc.raw)); !errors.Is(derr, ErrBoardInvalid) {
+				t.Fatalf("DecodeBoardDoc 也要拒: %v", derr)
+			}
+			if out, uerr := BoardDocToCurrentSchema([]byte(tc.raw)); uerr == nil || out != nil {
+				t.Fatalf("升级写盘绝不能收下: %q, %v", out, uerr)
+			}
+		})
+	}
+}
+
+// TestBoardSchema3Comments schema 3 评论：读 → 写 → 再读，字段一字不差。
+func TestBoardSchema3Comments(t *testing.T) {
+	raw := []byte(`{"schema":3,"title":"评审","nodes":[],"comments":[` +
+		`{"id":"c_1","x":120.5,"y":-40,"body":"这里留白太多","author":"阿珂","createdAt":1700000000000},` +
+		`{"id":"c_2","x":0,"y":0,"body":"已改","createdAt":1700000000001,"resolvedAt":1700000000002}]}`)
+	if err := ValidateBoardDoc(raw); err != nil {
+		t.Fatalf("样例应当合法: %v", err)
+	}
+	doc, err := DecodeBoardDoc(raw)
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+	if doc.Schema != BoardSchema || len(doc.Comments) != 2 {
+		t.Fatalf("解码结果不对: schema=%d comments=%+v", doc.Schema, doc.Comments)
+	}
+	c := doc.Comments[0]
+	if c.ID != "c_1" || c.X != 120.5 || c.Y != -40 || c.Body != "这里留白太多" ||
+		c.Author != "阿珂" || c.CreatedAt != 1700000000000 || c.ResolvedAt != nil {
+		t.Fatalf("第一条评论解错: %+v", c)
+	}
+	if doc.Comments[1].ResolvedAt == nil || *doc.Comments[1].ResolvedAt != 1700000000002 {
+		t.Fatalf("resolvedAt 解错: %+v", doc.Comments[1].ResolvedAt)
+	}
+	// 当前 schema 输入原样返回（不重编码）：评论不会被重排/丢字段。
+	if out, uerr := BoardDocToCurrentSchema(raw); uerr != nil || !bytes.Equal(out, raw) {
+		t.Fatalf("schema 3 输入必须原样返回: %v\n%s", uerr, out)
+	}
+}
+
+// TestBoardSchema3OmitsEmptyComments 空 comments 不写进字节：删掉最后一条评论后，
+// 文档必须与"从来没有评论"逐字节相同（契约 §2.2 空数组归一化）。
+func TestBoardSchema3OmitsEmptyComments(t *testing.T) {
+	raw := []byte(`{"schema":3,"nodes":[],"comments":[]}`)
+	if err := ValidateBoardDoc(raw); err != nil {
+		t.Fatalf("空 comments 数组是合法的: %v", err)
+	}
+	doc, err := DecodeBoardDoc(raw)
+	if err != nil {
+		t.Fatalf("解码失败: %v", err)
+	}
+	if doc.Comments != nil {
+		t.Fatalf("空数组必须归一化成 nil: %#v", doc.Comments)
+	}
+	out, merr := json.Marshal(doc)
+	if merr != nil {
+		t.Fatalf("序列化失败: %v", merr)
+	}
+	if bytes.Contains(out, []byte(`"comments"`)) {
+		t.Fatalf("空 comments 不该写进字节: %s", out)
+	}
+}
+
+// TestBoardCommentsValidation 评论字段的每一条限制都要能单独触发（契约 §2.2）。
+//
+// 判据是"错在哪一条"而不是"有没有报错"：模型/前端要根据错误串知道该改哪个字段，
+// 所以每条都断言 wantMsg。
+func TestBoardCommentsValidation(t *testing.T) {
+	// bdCommentDoc 用给定的 comments 数组元素拼一份 schema 3 文档。
+	bdCommentDoc := func(items string) string {
+		return `{"schema":3,"nodes":[],"comments":[` + items + `]}`
+	}
+	// okComment 一条合法评论，字段用参数覆盖（空串 = 用缺省）。
+	okComment := func(id, body string, extra string) string {
+		out := `{"id":"` + id + `","x":12,"y":34,"body":"` + body + `","createdAt":1700000000000`
+		if extra != "" {
+			out += "," + extra
+		}
+		return out + `}`
+	}
+	many := make([]string, 0, boardMaxComments+1)
+	for i := 0; i <= boardMaxComments; i++ {
+		many = append(many, okComment(fmt.Sprintf("c_%d", i), "正文", ""))
+	}
+
+	cases := []struct {
+		name    string
+		raw     string
+		wantErr bool
+		wantMsg string
+	}{
+		{name: "合法：一条最小评论", raw: bdCommentDoc(okComment("c1", "这里再紧一点", ""))},
+		{name: "合法：带作者与解决时间", raw: bdCommentDoc(okComment("c_1", "已改", `"author":"阿珂","resolvedAt":1700000000001`))},
+		{name: "合法：body 恰好 2000 字符", raw: bdCommentDoc(okComment("c1", strings.Repeat("字", boardMaxCommentBodyRunes), ""))},
+		{name: "合法：author 恰好 80 字符", raw: bdCommentDoc(okComment("c1", "正文", `"author":"`+strings.Repeat("a", boardMaxCommentAuthorRunes)+`"`))},
+		{name: "合法：id 恰好 64 字符", raw: bdCommentDoc(okComment(strings.Repeat("a", boardMaxCommentIDLen), "正文", ""))},
+		{name: "合法：坐标取上界 1e7", raw: bdCommentDoc(`{"id":"c1","x":1e7,"y":-1e7,"body":"正文","createdAt":1}`)},
+		{name: "合法：恰好 200 条", raw: bdCommentDoc(strings.Join(many[:boardMaxComments], ","))},
+		{name: "合法：nodeId 指向已删除的节点（悬空锚点不拦）", raw: bdCommentDoc(okComment("c1", "正文", `"nodeId":"n_gone"`))},
+
+		{name: "id 为空", raw: bdCommentDoc(okComment("", "正文", "")), wantErr: true, wantMsg: "不合法（1..64"},
+		{name: "id 65 字符", raw: bdCommentDoc(okComment(strings.Repeat("a", boardMaxCommentIDLen+1), "正文", "")), wantErr: true, wantMsg: "不合法（1..64"},
+		{name: "id 带空格", raw: bdCommentDoc(okComment("c 1", "正文", "")), wantErr: true, wantMsg: "不合法（1..64"},
+		{name: "id 带中文", raw: bdCommentDoc(okComment("评论1", "正文", "")), wantErr: true, wantMsg: "不合法（1..64"},
+		{name: "id 重复", raw: bdCommentDoc(okComment("c1", "正文", "") + "," + okComment("c1", "另一条", "")), wantErr: true, wantMsg: "重复"},
+		{name: "坐标超上限", raw: bdCommentDoc(`{"id":"c1","x":10000001,"y":0,"body":"正文","createdAt":1}`), wantErr: true, wantMsg: "钉点坐标非法"},
+		{name: "坐标缺省（0 也是合法值，但缺 x 是 0 —— 这里测的是 NaN 不可能出现在 JSON 里，改测 y 越界）", raw: bdCommentDoc(`{"id":"c1","x":0,"y":-10000001,"body":"正文","createdAt":1}`), wantErr: true, wantMsg: "钉点坐标非法"},
+		{name: "body 为空", raw: bdCommentDoc(okComment("c1", "", "")), wantErr: true, wantMsg: "body 为空"},
+		{name: "body 全是空白", raw: bdCommentDoc(okComment("c1", "   ", "")), wantErr: true, wantMsg: "body 为空"},
+		{name: "body 2001 字符", raw: bdCommentDoc(okComment("c1", strings.Repeat("字", boardMaxCommentBodyRunes+1), "")), wantErr: true, wantMsg: "超过上限 2000"},
+		{name: "author 81 字符", raw: bdCommentDoc(okComment("c1", "正文", `"author":"`+strings.Repeat("a", boardMaxCommentAuthorRunes+1)+`"`)), wantErr: true, wantMsg: "超过上限 80"},
+		{name: "createdAt 缺省", raw: bdCommentDoc(`{"id":"c1","x":0,"y":0,"body":"正文"}`), wantErr: true, wantMsg: "createdAt = 0"},
+		{name: "createdAt 负数", raw: bdCommentDoc(`{"id":"c1","x":0,"y":0,"body":"正文","createdAt":-1}`), wantErr: true, wantMsg: "createdAt = -1"},
+		{name: "createdAt 不是整数", raw: bdCommentDoc(`{"id":"c1","x":0,"y":0,"body":"正文","createdAt":1.5}`), wantErr: true, wantMsg: "结构不合法"},
+		{name: "resolvedAt 为 0", raw: bdCommentDoc(okComment("c1", "正文", `"resolvedAt":0`)), wantErr: true, wantMsg: "resolvedAt = 0"},
+		{name: "comments 是对象", raw: `{"schema":3,"nodes":[],"comments":{}}`, wantErr: true, wantMsg: "结构不合法"},
+		{name: "comments 里有 null", raw: `{"schema":3,"nodes":[],"comments":[null]}`, wantErr: true, wantMsg: "不合法（1..64"},
+		{name: "201 条超上限", raw: bdCommentDoc(strings.Join(many, ",")), wantErr: true, wantMsg: "超过上限 200"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateBoardDoc([]byte(tc.raw))
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("应当合法: %v\n%s", err, tc.raw)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("必须拒绝: %s", tc.raw)
+			}
+			if !errors.Is(err, ErrBoardInvalid) {
+				t.Fatalf("必须是 ErrBoardInvalid: %v", err)
+			}
+			if tc.wantMsg != "" && !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("错误串要提到 %q: %v", tc.wantMsg, err)
+			}
+		})
+	}
+}
+
 // TestBoardSchema2DoesNotWriteEmptyGroups 空 groups 不写进字节（§2.10：少一个字段少一处
 // 兼容坑）。空数组与缺省在语义上必须等价。
 func TestBoardSchema2DoesNotWriteEmptyGroups(t *testing.T) {
@@ -616,12 +824,15 @@ func TestBoardSchema2DoesNotWriteEmptyGroups(t *testing.T) {
 // 两条都要钉：
 //  1. 可区分（ErrBoardSchemaNewer，不是 ErrBoardInvalid）：修法是升级客户端，不是改
 //     JSON —— bridge 据此回 BOARD_SCHEMA_NEWER，前端提示"这块板由更新版本创建"；
-//  2. **不降级**：三条入口（校验/解码/升级写盘）都拒绝，绝不能把它写成 schema 2
+//  2. **不降级**：三条入口（校验/解码/升级写盘）都拒绝，绝不能把它写成当前 schema
 //     （那会把新版本的字段静默删掉）。
 func TestBoardSchemaNewer(t *testing.T) {
 	for _, raw := range []string{
-		`{"schema":3,"nodes":[]}`,
+		`{"schema":4,"nodes":[]}`,
 		`{"schema":99,"nodes":[],"whatever":true}`,
+		// schema 4 带 comments：新版本字段我们完全不认识，必须按"太新"拒，而不是
+		// 按"坏文档"拒 —— 用户要做的动作是升级客户端，不是改 JSON。
+		`{"schema":4,"nodes":[],"comments":[{"id":"c1"}]}`,
 	} {
 		err := ValidateBoardDoc([]byte(raw))
 		if err == nil {
@@ -642,7 +853,7 @@ func TestBoardSchemaNewer(t *testing.T) {
 		if _, serr := BoardDocSchema([]byte(raw)); !errors.Is(serr, ErrBoardSchemaNewer) {
 			t.Fatalf("BoardDocSchema 也要报 schema newer: %v", serr)
 		}
-		if out, uerr := BoardDocToSchema2([]byte(raw)); uerr == nil || out != nil {
+		if out, uerr := BoardDocToCurrentSchema([]byte(raw)); uerr == nil || out != nil {
 			t.Fatalf("升级写盘绝不能收下更新的 schema（会静默丢字段）: %q, %v", out, uerr)
 		}
 	}

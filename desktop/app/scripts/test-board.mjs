@@ -88,9 +88,10 @@ function richScene() {
 // ===== 1. emptyBoard：新建 Board 的起点 =====
 function emptyCases() {
   const b = bd.emptyBoard()
-  assert(b.schema === 2 && bd.BOARD_SCHEMA === 2, 'emptyBoard 是 schema 2（P0 的写入口径）')
-  assert(bd.BOARD_READABLE_SCHEMAS.includes(1) && bd.BOARD_READABLE_SCHEMAS.includes(2),
-    'schema 1 / 2 都可读（旧板必须继续打开）')
+  assert(b.schema === 3 && bd.BOARD_SCHEMA === 3, 'emptyBoard 是 schema 3（P2-D 的写入口径）')
+  assert(bd.BOARD_READABLE_SCHEMAS.includes(1) && bd.BOARD_READABLE_SCHEMAS.includes(2) &&
+    bd.BOARD_READABLE_SCHEMAS.includes(3),
+    'schema 1 / 2 / 3 都可读（旧板必须继续打开）')
   assert(b.title === '', '空板标题是空串（不是 undefined：渲染层直接读它）')
   assert(Array.isArray(b.nodes) && b.nodes.length === 0, '空板 nodes 是空数组')
   assert(Array.isArray(b.edges) && b.edges.length === 0, '空板 edges 是空数组')
@@ -124,7 +125,7 @@ function fromWhiteboardCases() {
   const before = JSON.stringify(scene)
   const board = bd.boardFromWhiteboard(scene)
 
-  assert(board.schema === 2, '旧白板转出来的 BoardDoc 是当前 schema（2）')
+  assert(board.schema === 3, '旧白板转出来的 BoardDoc 是当前 schema（3）')
   assert(board.title === '富场景', '标题原样带过来')
   assert(board.subtitle === '每个可选字段都出现', '副标题带过来（画布头部在渲染，丢了是可见回归）')
   assert(canonStr(board.viewport) === canonStr({ x: 12.5, y: -8, k: 0.75 }), 'viewport 原样带过来')
@@ -201,7 +202,7 @@ function toWhiteboardCases() {
 function wireCases() {
   const board = bd.boardFromWhiteboard(richScene())
   const wire = bd.boardToWire(board)
-  assert(wire.schema === 2 && wire.title === '富场景', 'wire 写 schema 2，保留 title')
+  assert(wire.schema === 3 && wire.title === '富场景', 'wire 写 schema 3，保留 title')
   assert(wire.subtitle === '每个可选字段都出现', 'wire 保留 subtitle')
   assert(wire.nodes.every((n) => !!n.frame && !('x' in n) && !('y' in n) && !('w' in n) && !('h' in n)),
     'wire 节点用 frame，不再有平铺 x/y/w/h')
@@ -504,7 +505,7 @@ function templateCases() {
 }
 
 
-// ===== 10. schema 2：viewport / label / groups / 旧板兼容（P0-C1）=====
+// ===== 10. schema 2 / 3：viewport / label / groups / comments / 旧板兼容（P0-C1, P2-D）=====
 function artifactWire(over = {}) {
   return {
     id: 'n1',
@@ -533,15 +534,15 @@ function viewportCases() {
     nodes: [artifactWire()],
     edges: [],
   })
-  assert(!!legacyBoard && legacyBoard.schema === 2, 'schema 1 能读，读入后归一化成 schema 2')
+  assert(!!legacyBoard && legacyBoard.schema === 3, 'schema 1 能读，读入后归一化成 schema 3')
   const legacyNode = legacyBoard.nodes[0]
   assert(legacyNode.artifact.viewport === undefined, 'schema 1 的节点读出来不带 viewport（不凭空改文档）')
   assert(canonStr(bd.effectiveArtifactViewport(legacyNode.artifact.viewport, legacyNode.frame)) ===
     canonStr({ w: 480, h: 320, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 }),
     '缺省 viewport = frame 尺寸，dpr 1 / responsive / 整页')
   const upgraded = bd.boardToWire(legacyBoard)
-  assert(upgraded.schema === 2, '旧板保存时写 schema 2')
-  assert(!('viewport' in upgraded.nodes[0].artifact), '旧板保存后仍不带 viewport（写 2 的最小文档与写 1 等价）')
+  assert(upgraded.schema === 3, '旧板保存时写 schema 3')
+  assert(!('viewport' in upgraded.nodes[0].artifact), '旧板保存后仍不带 viewport（写当前版本的最小文档与写 1 等价）')
   assert(bd.boardFromWire(upgraded) !== null, '升版后的文档能被自己读回')
 
   // ② schema 2：缺省字段按 capture 补（整页 1x / 视口 2x），给了就原样保留。
@@ -665,7 +666,10 @@ function viewportCases() {
     'schema 1 的合法字段（display）不受影响')
 
   // ⑧ 未来 schema 仍然 fail closed（不能画半块板）。
-  assert(bd.boardFromWire({ schema: 3, nodes: [] }) === null, 'schema 3 未知 → 返回 null（等客户端升级）')
+  assert(bd.boardFromWire({ schema: 4, nodes: [] }) === null, 'schema 4 未知 → 返回 null（等客户端升级）')
+  // 旧 schema 带新字段同样 fail closed：声明自己是 2、内容却是 3 只可能是坏数据。
+  assert(bd.boardFromWire({ schema: 2, nodes: [], comments: [] }) === null,
+    'schema 2 带 comments（哪怕空数组）→ null（fail closed）')
   assert(bd.boardFromWire({ schema: 0, nodes: [] }) === null, 'schema 0 / 缺省 → 返回 null')
 }
 

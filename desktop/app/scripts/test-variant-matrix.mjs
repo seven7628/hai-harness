@@ -506,7 +506,7 @@ try {
   {
     const { r } = expanded
     const wire = board.boardToWire(r.board)
-    eq(wire.schema, 2, '线上 schema = 2')
+    eq(wire.schema, board.BOARD_SCHEMA, '线上 schema = 当前版本')
     eq(wire.groups.length, 1, '线上 groups 1 个')
     eq(wire.groups[0].axis, 'matrix', "groups[0].axis = 'matrix'")
     eq(wire.groups[0].layout, { mode: 'matrix', gap: 24 }, "groups[0].layout.mode = 'matrix'")

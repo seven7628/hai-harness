@@ -38,6 +38,32 @@ import '../toolbar.css'
 import '../whiteboard/whiteboard.css'
 import './board.css'
 
+/**
+ * 评论图标（P2-D）：气泡 + 一条文字线，与白板图标同一视口/描边重量。
+ *
+ * 放在本文件里而不是 icons.tsx：那两份图标文件是白板/画布共用的，P2-D 的并行边界是
+ * "只加不改"，为一个按钮往共享文件里插一份图标不划算（图标只服务这个按钮）。
+ */
+function CommentIcon({ size = 16 }: { size?: number }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.4}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M2.6 7.2c0-2.2 2.2-3.9 5.4-3.9s5.4 1.7 5.4 3.9-2.2 3.9-5.4 3.9c-.5 0-1-.04-1.5-.12L3.9 12.6l.5-2.1c-1.1-.7-1.8-1.8-1.8-3.3z" />
+      <path d="M5.6 7.1h4.8" />
+    </svg>
+  )
+}
+
 function ZoomControl() {
   const t = useT()
   const k = useBoardStore((s) => s.viewport.k)
@@ -974,6 +1000,12 @@ export default function BoardPage() {
   const note = useBoardStore((s) => s.note)
   const ready = useBoardStore((s) => s.ready)
   const askOpen = useBoardStore((s) => s.askOpen)
+  // 评论（P2-D）：工具条按钮 = 模式开关 + 未解决条数角标。只订阅这两个数 —— 订阅整份
+  // board 会让顶栏跟着每一次拖动重渲。
+  const commentMode = useBoardStore((s) => s.commentMode)
+  const commentsOpen = useBoardStore((s) => (s.board.comments ?? []).reduce(
+    (n, c) => (c.resolvedAt === undefined ? n + 1 : n), 0,
+  ))
   // 顶部「刷新全部过期」：只数**当前板上**需要处理的节点（版本回收/入口失效/快照过期）。
   // 计数从健康表读，不在这里发请求 —— 刷新是用户动作，不是渲染副作用。
   const staleCount = useBoardStore((s) => countNodesNeedingRefresh(s.board.nodes, s.artifactNodeHealth))
@@ -1135,6 +1167,31 @@ export default function BoardPage() {
           >
             <CopyIcon size={14} />
             {t('bd.dup')}
+          </button>
+          <span className="wb-vsep" aria-hidden="true" />
+          {/* 评论（P2-D）：一个按钮两件事 —— 开/关评论模式 + 开/关评论面板。
+              模式开着时 aria-pressed=true（画布上的空白点击变成"新建评论"），角标是
+              未解决条数（用户一眼知道还有几条没处理）。快捷键 c 由 BoardComments 处理
+              （它只在画布挂载时存在，不会在别的页面上抢键）。 */}
+          <button
+            type="button"
+            className={`wb-ico-btn board-cm-toggle${commentMode ? ' on' : ''}`}
+            title={`${t('bd.cm.mode')} · ${t('bd.cm.modeHint')}`}
+            aria-label={t('bd.cm.mode')}
+            aria-pressed={commentMode}
+            data-board-comment-mode="1"
+            disabled={!ready}
+            onClick={() => {
+              // 只切模式；面板的展开/收起由 store 与面板自己的 × 负责（进模式时自动
+              // 展开，退出模式不强行收起 —— 面板里还有「新建评论」这个入口，
+              // Esc 退模式后它仍可用，两条退出路径的行为必须一致）。
+              useBoardStore.getState().toggleCommentMode()
+            }}
+          >
+            <CommentIcon size={15} />
+            {commentsOpen > 0 ? (
+              <span className="board-cm-count" data-board-comment-count={commentsOpen} aria-hidden="true">{commentsOpen}</span>
+            ) : null}
           </button>
           <span className="wb-vsep" aria-hidden="true" />
           <button

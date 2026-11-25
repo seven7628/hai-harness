@@ -33,6 +33,8 @@ const FILES = [
   'src/components/artifact-design-conflict.css',
   // 悬浮工具条的唯一配方（Board 选区条 / 白板工具条 / 白板选区条共用）。
   'src/components/toolbar.css',
+  // 板级评论层（P2-D）：踩过 "-paper-*/" 提前闭合注释 → 钉点宽度整块被丢弃的坑。
+  'src/components/board/boardComments.css',
 ]
 
 let bad = 0

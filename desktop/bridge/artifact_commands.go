@@ -134,7 +134,7 @@ const (
 	// 前端：Board 是结构化文档，缺节点/悬空边会让画布静默少东西，用户再保存就把坏
 	// 文档固化了（fail closed）。
 	codeBoardInvalid = "BOARD_INVALID"
-	// codeBoardSchemaNewer board.json 的 schema 比本进程新（例如客户端已经升到 3）。
+	// codeBoardSchemaNewer board.json 的 schema 比本进程新（例如客户端已经升到 4）。
 	//
 	// 与 BOARD_INVALID 分开：那个改 JSON 就能重试，这个只能升级客户端（计划 §4.6.5 /
 	// 不变式 I6）。混成一个码会让前端提示"文档损坏"、让模型去改一份它根本读不懂的
@@ -2759,7 +2759,7 @@ func (m *manager) artifactCmdDocSave(c command, spec artifactDocCommand) {
 	// 唯一的例外是 schema 比本进程新（BOARD_SCHEMA_NEWER）：那不是这份文档写错了，
 	// 是**读它的程序**旧了（计划 §4.6.5）。
 	if spec.prepareSave != nil {
-		// prepareSave 同时做校验与归一（Board：schema 1 → 2），所以不再调 validateSave。
+		// prepareSave 同时做校验与归一（Board：schema 1/2 → 3），所以不再调 validateSave。
 		// 写盘的是它返回的字节而不是请求里的字节 —— 这是"统一写 2"的唯一实现处。
 		out, perr := spec.prepareSave(doc)
 		if perr != nil {

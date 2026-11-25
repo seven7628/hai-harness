@@ -17,12 +17,13 @@ package main
 // artifacts/board_ops.go，纯函数）。前端靠 artifact_cmd_preview 的 design.type=board
 // 分流到 Workbench。
 //
-// **schema 1 / 2**（计划 §2.3 / §2.10）：三条命令都**读** 1 与 2。写盘：
-//   - save 与 apply 一律写 schema 2（save 的 prepareSave = BoardDocToSchema2，apply 的
-//     出口在 ApplyBoardOps 里归一）—— 这是"统一写 2"的落点；
-//   - board_create 的空白板直接是 2；带 payload 的 create / board_duplicate 保留调用方
-//     字节原样（导入契约），下一次 save 才升 2。
-// 读到比 2 新的文档 → BOARD_SCHEMA_NEWER（升级客户端，绝不降级写回）。
+// **schema 1 / 2 / 3**（计划 §2.3 / §2.10，P2-D 契约 §2）：三条命令都**读** 1、2、3。
+// 写盘：
+//   - save 与 apply 一律写 schema 3（save 的 prepareSave = BoardDocToCurrentSchema，apply
+//     的出口在 ApplyBoardOps 里归一）—— 这是"统一写最新"的落点；
+//   - board_create 的空白板直接是 3；带 payload 的 create / board_duplicate 保留调用方
+//     字节原样（导入契约），下一次 save 才升 3。
+// 读到比 3 新的文档 → BOARD_SCHEMA_NEWER（升级客户端，绝不降级写回）。
 
 import (
 	"encoding/json"
@@ -46,10 +47,10 @@ var boardDocCommand = artifactDocCommand{
 	file:        artifacts.BoardFile,
 	rootFor:     artifacts.BoardRootFor,
 	validateGet: artifacts.ValidateBoardDoc,
-	// save 走 prepareSave（BoardDocToSchema2）：它一趟解码完成校验 + 把 schema 1 升成 2。
+	// save 走 prepareSave（BoardDocToCurrentSchema）：它一趟解码完成校验 + 把 schema 1/2 升成 3。
 	// 不设 validateSave 是刻意的 —— 两个钩子同时存在时，很容易出现"校验的是 A 字节、
 	// 写盘的是 B 字节"（这里 A/B 就差 schema 一个数字，但那正是本轮要统一的东西）。
-	prepareSave:  artifacts.BoardDocToSchema2,
+	prepareSave:  artifacts.BoardDocToCurrentSchema,
 	getExtra:     boardGetExtra,
 	newerCode:    codeBoardSchemaNewer,
 	entryOK:      artifacts.IsBoardEntry,
@@ -66,11 +67,15 @@ var boardDocCommand = artifactDocCommand{
 
 // boardGetExtra board_get 回执里的 schemaUpgraded（计划 §4.6.4）。
 //
-// 语义只有一个：**回来的这份字节是 schema 1**，也就是这块板还没升到 2。读是兼容的
-// （前端 boardFromWire 接受 1 与 2，读到 1 就在内存里升），下一次 save 会写 2（bridge
-// 的 prepareSave 负责）。为什么不在 get 里就把字节改成 2 再回给前端：get 的承诺是
-// "版本里是什么就回什么"（不重编码，否则保存时会出现用户没改过的整份 diff），而"要不要
-// 升级"是前端的决定 —— 它也可能只是想只读展示。
+// 语义只有一个：**回来的这份字节比当前 schema 旧**（`schema < BoardSchema`，即 1 或 2），
+// 也就是这块板还没升到 3。读是兼容的（前端 boardFromWire 接受 1/2/3，读到旧板就在内存里
+// 升），下一次 save 会写 3（bridge 的 prepareSave 负责）。为什么不在 get 里就把字节改成 3
+// 再回给前端：get 的承诺是"版本里是什么就回什么"（不重编码，否则保存时会出现用户没改过的
+// 整份 diff），而"要不要升级"是前端的决定 —— 它也可能只是想只读展示。
+//
+// 判据用 `<` 而不是 `== BoardSchemaLegacy`：schema 2 板同样是"旧板，下次保存升 3"，前端
+// 的提示（bd.schemaUpgraded）不该因为它是 2 就沉默 —— 否则同一句文案对 1 说、对 2 不说，
+// 用户看到的界面自相矛盾。
 //
 // 字段名 camelCase，与前端 ArtifactBoardGetReply.schemaUpgraded 对齐。
 func boardGetExtra(raw []byte) (map[string]any, error) {
@@ -78,7 +83,7 @@ func boardGetExtra(raw []byte) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"schemaUpgraded": schema == artifacts.BoardSchemaLegacy}, nil
+	return map[string]any{"schemaUpgraded": schema < artifacts.BoardSchema}, nil
 }
 
 // artifactCmdBoardGet `artifact_cmd_board_get`：读一个 Board 版本的文档（只读）。
@@ -87,8 +92,8 @@ func boardGetExtra(raw []byte) (map[string]any, error) {
 // VERSION_GONE（版本被回收）、BOARD_NOT_FOUND（这一版没有 board.json）、
 // BOARD_INVALID（文件在但不是合法 BoardDoc）、BOARD_SCHEMA_NEWER（schema 比本进程新）。
 //
-// 回执多一个 schemaUpgraded：true = 这份字节是 schema 1（读兼容，下次保存写 2），
-// false = 已经是 schema 2。见 boardGetExtra。
+// 回执多一个 schemaUpgraded：true = 这份字节比当前 schema 旧（1 或 2；读兼容，下次保存
+// 写 3），false = 已经是 schema 3。见 boardGetExtra。
 //
 // 回执里的 board 是版本快照里的**原样字节**（json.RawMessage）：不重排、不缩进，
 // 前端保存时才不会出现"整份文件都变了"的假 diff。
@@ -103,8 +108,8 @@ func (m *manager) artifactCmdBoardGet(c command) {
 // current_version）、ENTRY_OUTSIDE（入口推导出的路径逃出工作区）、TOO_LARGE /
 // ENTRY_MISSING（闭包）。
 //
-// **写盘一律 schema 2**（prepareSave = BoardDocToSchema2）：请求里是 schema 1 时先升级
-// （只改 schema 这个数字，内容不变），是 schema 2 时字节原样落盘，比 2 新时回
+// **写盘一律 schema 3**（prepareSave = BoardDocToCurrentSchema）：请求里是 schema 1 / 2 时
+// 先升级（只改 schema 这个数字，内容不变），是 schema 3 时字节原样落盘，比 3 新时回
 // BOARD_SCHEMA_NEWER。CAS（base_version）判定在归一之后，语义不变。
 //
 // 任何失败都不产生新版本，且把磁盘上的旧字节恢复原样（本来没有 board.json 就删掉）。
@@ -536,10 +541,10 @@ func boardCreateEntryCandidates(max int) []string {
 //   - payload.board：调用方拼好的完整文档（"画布模式"把当前产物作为唯一节点）；
 //     先 ValidateBoardDoc，通过后用它的**字节原样**落盘 —— 重编码会让用户拿到的
 //     文档与请求里那份不完全一致（键序/数字格式），出问题时无从对账。这是导入/复制
-//     路径的既定契约：进来的 schema 1 就写 1，下一次 save 才升 2（board_save 的
-//     prepareSave 是"统一写 2"的唯一实现处）；
-//   - 缺省：一份合法空板 `{"schema":2,"nodes":[]}`（title/edges 都可缺省）。新建的板
-//     出生就是 schema 2（统一写 2，计划 §2.10）。
+//     路径的既定契约：进来的 schema 1 就写 1，下一次 save 才升 3（board_save 的
+//     prepareSave 是"统一写最新"的唯一实现处）；
+//   - 缺省：一份合法空板 `{"schema":3,"nodes":[]}`（title/edges 都可缺省）。新建的板
+//     出生就是 schema 3（统一写最新，计划 §2.10）。
 //
 // 写序：校验文档 → 选不冲突的新入口（磁盘与版本库都要空）→ 原子写 → CollectClosure →
 // PublishCollected。失败回滚 = 删掉刚写的文件与本次新建的空目录 —— 不能留下一个
@@ -563,8 +568,8 @@ func (m *manager) artifactCmdBoardCreate(c command) {
 		return
 	}
 
-	// 空白画布直接写成 schema 2（统一写 2，计划 §2.10）：新建的板不该一出生就是"旧板"。
-	doc := []byte(`{"schema":2,"nodes":[]}`)
+	// 空白画布直接写成当前 schema（统一写最新，计划 §2.10）：新建的板不该一出生就是"旧板"。
+	doc := []byte(`{"schema":3,"nodes":[]}`)
 	if raw, has := c.Payload["board"]; has && raw != nil {
 		b, derr := artifactDocBytes(raw, boardDocCommand)
 		if derr != nil {

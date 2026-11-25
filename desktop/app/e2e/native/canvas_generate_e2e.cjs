@@ -46,6 +46,7 @@ const os = require('node:os')
 
 const APP = path.resolve(__dirname, '..', '..')
 const REPO = path.resolve(APP, '..', '..')
+const BRIDGE = process.env.GO_CODE_DESKTOP_BIN || path.join(APP, 'dist', 'hai-bridge')
 const ORIG_HOME = process.env.HOME || os.homedir()
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // 应用自己要把 HOME 指到临时数据根；`go` 不该跟着丢模块缓存。
@@ -692,7 +693,7 @@ function preflight() {
   const missing = []
   if (!fs.existsSync(path.join(APP, 'dist-electron', 'main.js'))) missing.push('dist-electron/main.js（先 npm run build:electron）')
   if (!fs.existsSync(path.join(APP, 'dist', 'index.html'))) missing.push('dist/index.html（先 npx vite build）')
-  const bin = process.env.GO_CODE_DESKTOP_BIN || path.join(APP, 'dist', 'hai-bridge')
+  const bin = BRIDGE
   if (!fs.existsSync(bin)) missing.push(`桥二进制 ${bin}（先 npm run build:bridge，或设 GO_CODE_DESKTOP_BIN）`)
   if (!missing.length) return null
   return `前置不满足：\n  · ${missing.join('\n  · ')}`
@@ -1012,6 +1013,9 @@ providerReady.then(() => {
 
 process.env.HOME = dataDir
 process.env.HAI_DATA_DIR = dataDir
+// 钉住桥二进制：不设的话主进程会按源码 mtime 走 `go build`，在并发单测/CI 下既慢又
+// 可能抢不到缓存，session 创建会超时。e2e 要验证的是**已构建**的那一份。
+process.env.GO_CODE_DESKTOP_BIN = BRIDGE
 process.env.HAI_E2E = '1'
 const winPromise = waitForWindow()
 require(path.join(APP, 'dist-electron', 'main.js'))

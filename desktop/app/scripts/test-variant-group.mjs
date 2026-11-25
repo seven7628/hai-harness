@@ -85,7 +85,7 @@ function elementNode(id, opts = {}) {
   return { id, kind: 'card', type: 'card', x: opts.x ?? 0, y: opts.y ?? 0, w: 180, h: 100, title: id, body: '' }
 }
 function makeBoard(nodes, extra = {}) {
-  return { schema: 2, title: '板', nodes, edges: [], ...extra }
+  return { schema: bd.BOARD_SCHEMA, title: '板', nodes, edges: [], ...extra }
 }
 const ids = (res) => (res.ok ? res.board.groups?.flatMap((g) => g.members) ?? [] : [])
 
@@ -625,7 +625,7 @@ try {
     const b = artNode('b', { label: '冷色', x: 400, viewport: { w: 390, h: 844, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 } })
     const created = vg.createVariantGroup(makeBoard([a, b]), ['a', 'b'], { title: '首页 · 风格' })
     const wire = bd.boardToWire(created.board)
-    eq(wire.schema, 2, '写盘 schema = 2')
+    eq(wire.schema, bd.BOARD_SCHEMA, '写盘 schema = 当前版本')
     assert(!!wire.groups && wire.groups.length === 1, 'wire 里有 groups')
     eq(wire.groups[0].members, ['a', 'b'], 'wire 保留 members')
     eq(wire.groups[0].base, a.artifact, 'wire 保留 base')

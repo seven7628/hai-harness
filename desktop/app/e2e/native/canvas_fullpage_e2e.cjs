@@ -223,6 +223,8 @@ async function clickMatch(win, selector, re, label) {
 // —— 期望值（独立于 seed：fixture 的尺寸是 e2e 的合同，改了就两边一起红）——
 
 const DPR = 1
+/** 与 `artifacts.BoardSchema` / `lib/board.ts` 的 BOARD_SCHEMA 同步（P2-D 起为 3）。 */
+const BOARD_SCHEMA = 3
 const EXPECT = {
   'n-desktop': {
     name: 'desktop',
@@ -807,7 +809,7 @@ async function main(win) {
   await sleep(500)
   await waitBothSnapshots(win, '窗口复原后快照仍在', 30000)
 
-  console.log('\n[5/6] 断言 5（上）：微移一次 → 自动保存 → 按 board_get 的读序读回，schema 2 原样')
+  console.log('\n[5/6] 断言 5（上）：微移一次 → 自动保存 → 按 board_get 的读序读回，schema 原样')
   // 此刻画布还是 seed 的视口（k=1，节点就在可视区里），所以版本胶囊点得到。
   // 选桌面节点按一次 →（+1px）：这是最小的"用户编辑"，会触发自动保存（不需要测试钩子）。
   const pill = await hostBox(win, '[data-board-node-id="n-desktop"] .board-node-ver')
@@ -833,8 +835,8 @@ async function main(win) {
   }, { label: '自动保存出版本库新版本', timeout: 45000, interval: 500 })
   info('读回的 board.json', { version: saved.version, schema: saved.schema, sourceSchema: saved.sourceSchema })
   check(`保存确实产生了新版本（v${seeded.board.version} → v${saved.version}）`, saved.version > seeded.board.version)
-  check('读回的文档 schema === 2（没有降级成 1）', saved.schema === 2, String(saved.schema))
-  check('源码树的 board.json 也是 schema 2', saved.sourceSchema === 2, String(saved.sourceSchema))
+  check(`读回的文档 schema === ${BOARD_SCHEMA}（没有降级成 1）`, saved.schema === BOARD_SCHEMA, String(saved.schema))
+  check(`源码树的 board.json 也是 schema ${BOARD_SCHEMA}`, saved.sourceSchema === BOARD_SCHEMA, String(saved.sourceSchema))
   check('读回后仍是两个节点（没有丢节点）', Array.isArray(saved.nodes) && saved.nodes.length === 2,
     JSON.stringify((saved.nodes || []).map((n) => n.id)))
   for (const id of NODE_IDS) {
@@ -1025,7 +1027,7 @@ async function main(win) {
       && doc.groups[0].title === 'Hero variants' && doc.groups[0].members.length === 2 ? doc : null
   }, { label: '变体组落盘并可读回', timeout: 45000, interval: 500 })
   info('读回的 groups', groupSaved.groups)
-  check('board.json schema 仍是 2', groupSaved.schema === 2, String(groupSaved.schema))
+  check(`board.json schema 仍是 ${BOARD_SCHEMA}`, groupSaved.schema === BOARD_SCHEMA, String(groupSaved.schema))
   check('读回的组 axis=style、两个 members',
     groupSaved.groups[0].axis === 'style' && groupSaved.groups[0].members.length === 2,
     JSON.stringify(groupSaved.groups[0]))

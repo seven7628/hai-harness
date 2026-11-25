@@ -60,6 +60,7 @@ import { pendingSlots } from '../../lib/boardGenerate'
 import { matrixGrid } from '../../lib/variantMatrix'
 import GroupHead from './GroupHead'
 import BoardCompareBar from './BoardCompareBar'
+import BoardComments from './BoardComments'
 import BoardCanvasLive from './BoardCanvasLive'
 import BoardEdges, { EdgeLabelEditor } from './BoardEdges'
 import { useMenuKeys } from './useMenuKeys'
@@ -1141,6 +1142,9 @@ export default function BoardCanvas() {
       }
       return
     }
+    // 评论模式（P2-D）：长按 = 上下文菜单，而评论模式下点空白是"在这里新建一条评论"。
+    // 两者抢同一个手势时，弹出菜单是最容易被误触的那一个，所以这里直接不登记长按。
+    if (useBoardStore.getState().commentMode) return
     startLongPress(e)
   }
 
@@ -1156,10 +1160,22 @@ export default function BoardCanvas() {
     // 重定向到画布根节点，按钮就永远点不动了。
     const target = e.target as HTMLElement | null
     if (target?.closest('button, a, input, textarea, select, [contenteditable="true"]')) return
+    // 评论模式（P2-D）：空白点击 = 在该处新建一条评论（世界坐标钉点）。
+    // 早退是必须的 —— 不然后面那段会把这次按下当成"开始框选"，松手时还会清掉选区。
+    // 节点点击不走这里（节点自己的 handler 会 stopPropagation），所以"点节点 = 选中"
+    // 在评论模式下照旧（契约 §2.3）。
+    const st = useBoardStore.getState()
+    if (st.commentMode) {
+      const box = rootRef.current?.getBoundingClientRect()
+      st.openCommentDraft(screenToWorld(st.viewport, {
+        x: e.clientX - (box?.left ?? 0),
+        y: e.clientY - (box?.top ?? 0),
+      }))
+      return
+    }
     // 空白拖拽 = 框选。**不在这里清选中**：单击（没拖动）在 pointerup 时清，
     // 否则框选刚开始就把用户原有选区抹掉，Shift 追加也没得追加。
     const r = rootRef.current?.getBoundingClientRect()
-    const st = useBoardStore.getState()
     marqueeRef.current = {
       pointerId: e.pointerId,
       sx: e.clientX - (r?.left ?? 0),
@@ -1829,6 +1845,15 @@ export default function BoardCanvas() {
             />
           )
         })}
+
+        {/* 板级评论（P2-D）：钉点/气泡/评论卡在世界层（世界坐标），面板反解成屏幕坐标。
+            契约 §0 的并行边界只允许插这一个入口，所以四块 UI 都在这一个组件里。
+
+            **位置很关键**：放在节点与组头之后、缩放手柄层之前。DOM 顺序就是绘制顺序 ——
+            插在 head 之前（世界层第一个孩子）时，后画的节点卡片会盖住钉点/评论卡/面板，
+            面板上的按钮就成了"看得见点不到"。z-index 只是第二道保险，不能替代顺序：
+            节点的 z-index 一旦被将来某次重排抬高，单一 z-index 就守不住了。 */}
+        <BoardComments />
 
         {/* 缩放手柄层：盖在节点之上，只有 8 个手柄吃指针（框体本身 pointer-events:none）。 */}
         {selBox && (
