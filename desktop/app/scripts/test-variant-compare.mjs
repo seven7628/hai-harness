@@ -53,7 +53,7 @@ function artNode(id, opts = {}) {
     artifact: {
       artifactId: opts.artifactId ?? `art_${id}`,
       version: opts.version ?? 1,
-      entry: opts.entry ?? `artifacts/${id}/index.html`,
+      entry: opts.entry ?? `${id}/index.html`,
       display: 'snapshot',
       ...(opts.label !== undefined ? { label: opts.label } : {}),
     },
@@ -179,10 +179,10 @@ try {
   // —— 5. compareBaseMember ——
   {
     const nodes = [
-      artNode('a', { artifactId: 'art_x', version: 1, entry: 'artifacts/x/index.html', variant: { groupId: 'vg_a', style: '暖色' } }),
-      artNode('b', { artifactId: 'art_x', version: 2, entry: 'artifacts/x/index.html', variant: { groupId: 'vg_a', style: '冷色' } }),
+      artNode('a', { artifactId: 'art_x', version: 1, entry: 'x/index.html', variant: { groupId: 'vg_a', style: '暖色' } }),
+      artNode('b', { artifactId: 'art_x', version: 2, entry: 'x/index.html', variant: { groupId: 'vg_a', style: '冷色' } }),
     ]
-    const base = { artifactId: 'art_x', version: 2, entry: 'artifacts/x/index.html', display: 'snapshot' }
+    const base = { artifactId: 'art_x', version: 2, entry: 'x/index.html', display: 'snapshot' }
     const board = makeBoard(nodes, [styleGroup(['a', 'b'], { base })])
     const group = board.groups[0]
     eq(vc.compareBaseMember(board, group)?.id, 'b', 'base 按三元组命中（version 2）')
@@ -194,14 +194,14 @@ try {
     assert(vc.compareBaseMember(board, { ...group, base: { ...base, artifactId: '' } }) === null, '空 artifactId → null')
     // base 指向组外节点：不算基准（基准必须是成员）。
     const outsider = makeBoard(
-      [...nodes, artNode('out', { artifactId: 'art_y', version: 1, entry: 'artifacts/y/index.html' })],
-      [styleGroup(['a', 'b'], { base: { artifactId: 'art_y', version: 1, entry: 'artifacts/y/index.html' } })],
+      [...nodes, artNode('out', { artifactId: 'art_y', version: 1, entry: 'y/index.html' })],
+      [styleGroup(['a', 'b'], { base: { artifactId: 'art_y', version: 1, entry: 'y/index.html' } })],
     )
     assert(vc.compareBaseMember(outsider, outsider.groups[0]) === null, 'base 指向非成员 → null')
     // 跟随最新（version 0）：base 与节点都是 0 时仍要认得出。
     const follow = makeBoard(
-      [artNode('f', { artifactId: 'art_z', version: 0, entry: 'artifacts/z/index.html', variant: { groupId: 'vg_f', style: 'x' } })],
-      [styleGroup(['f'], { id: 'vg_f', base: { artifactId: 'art_z', version: 0, entry: 'artifacts/z/index.html' } })],
+      [artNode('f', { artifactId: 'art_z', version: 0, entry: 'z/index.html', variant: { groupId: 'vg_f', style: 'x' } })],
+      [styleGroup(['f'], { id: 'vg_f', base: { artifactId: 'art_z', version: 0, entry: 'z/index.html' } })],
     )
     eq(vc.compareBaseMember(follow, follow.groups[0])?.id, 'f', 'version 0（跟随最新）也能认出基准')
   }

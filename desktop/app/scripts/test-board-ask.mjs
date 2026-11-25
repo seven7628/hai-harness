@@ -91,7 +91,7 @@ const board = {
       id: 'n_home',
       kind: 'artifact',
       frame: { x: 120, y: 80, w: 480, h: 320 },
-      artifact: { artifactId: 'art_home', version: 3, entry: 'artifacts/home/index.html' },
+      artifact: { artifactId: 'art_home', version: 3, entry: 'home/index.html' },
     },
     {
       id: 'el_note',
@@ -104,7 +104,7 @@ const board = {
   edges: [{ id: 'e1', from: 'n_home', to: 'el_note', label: '待改' }],
 }
 
-const artifactRef = { kind: 'artifact', boardId: 'art_board', nodeId: 'n_home', artifactId: 'art_home', version: 3, entry: 'artifacts/home/index.html' }
+const artifactRef = { kind: 'artifact', boardId: 'art_board', nodeId: 'n_home', artifactId: 'art_home', version: 3, entry: 'home/index.html' }
 const htmlRef = { kind: 'html_element', boardId: 'art_board', nodeId: 'n_home', artifactId: 'art_home', version: 3, selector: '#hero > h1', nid: 'nid_7' }
 
 const cases = []
@@ -122,7 +122,7 @@ test('buildBoardAskPrompt：含坐标 / nodeId / 工具名', () => {
   assert(p.includes('el_note'), 'BoardElement id 进 prompt')
   assert(p.includes('art_home'), 'artifactId 进 prompt')
   assert(p.includes('v3'), '引用版本进 prompt')
-  assert(p.includes('artifacts/home/index.html'), 'entry 进 prompt')
+  assert(p.includes('home/index.html'), 'entry 进 prompt')
   assert(p.includes('board_apply'), 'Board 层写入口写成 board_apply')
   assert(p.includes('artifact_design_apply'), '产物内部写入口写成 artifact_design_apply')
   assert(p.includes('`board_apply`'), '工具名带反引号（模型更容易照抄）')

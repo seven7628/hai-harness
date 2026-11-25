@@ -273,7 +273,7 @@ const sleep = (ms) => new Promise((r) => realSetTimeout(r, ms))
 // 保存是防抖的（ARTIFACT_SAVE_DEBOUNCE = 1200ms）：等它落地，否则断言看的是"还没保存"。
 const SAVE_DEBOUNCE = 1300
 const st = () => useBoardStore.getState()
-const req = { workspace: '/ws', artifactId: 'art_a', version: 1, entry: 'artifacts/a/board.json', srcPath: 'artifact:art_a' }
+const req = { workspace: '/ws', artifactId: 'art_a', version: 1, entry: 'a/board.json', srcPath: 'artifact:art_a' }
 // seed 一块 **schema 2** 板（没有 comments）：e2e 与这条纯测都从这里出发。
 const wire2 = {
   schema: 2,

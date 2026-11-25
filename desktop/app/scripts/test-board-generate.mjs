@@ -87,7 +87,7 @@ const SOURCE = {
   artifact: {
     artifactId: 'art_home',
     version: 3,
-    entry: 'artifacts/home/index.html',
+    entry: 'home/index.html',
     display: 'snapshot',
     viewport: { w: 1440, h: 900, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 },
   },
@@ -101,7 +101,7 @@ const wireBoard = {
   nodes: [SOURCE, NOTE],
   edges: [{ id: 'e1', from: 'n_src', to: 'el_note' }],
 }
-const req = { workspace: '/ws', artifactId: 'art_board', version: 1, entry: 'artifacts/b/board.json', srcPath: 'artifact:art_board' }
+const req = { workspace: '/ws', artifactId: 'art_board', version: 1, entry: 'b/board.json', srcPath: 'artifact:art_board' }
 
 const cases = []
 const test = (name, fn) => cases.push({ name, fn })
@@ -141,7 +141,7 @@ function makeIntent(over = {}) {
     sourceNodeId: 'n_src',
     artifactId: 'art_home',
     baseVersion: 3,
-    entry: 'artifacts/home/index.html',
+    entry: 'home/index.html',
     display: 'snapshot',
     viewport: { w: 1440, h: 900, dpr: 1, fit: 'responsive', capture: 'full', scrollY: 0 },
     count: 3,
@@ -224,8 +224,8 @@ test('buildGenerationPrompt：普通 Ask 段一字不改 + 追加生成模式', 
   const base = {
     board: wireBoard,
     boardId: 'art_board',
-    selection: [{ kind: 'artifact', boardId: 'art_board', nodeId: 'n_src', artifactId: 'art_home', version: 3, entry: 'artifacts/home/index.html' }],
-    artifacts: [{ artifactId: 'art_home', version: 3, type: 'html', editable: true, entry: 'artifacts/home/index.html' }],
+    selection: [{ kind: 'artifact', boardId: 'art_board', nodeId: 'n_src', artifactId: 'art_home', version: 3, entry: 'home/index.html' }],
+    artifacts: [{ artifactId: 'art_home', version: 3, type: 'html', editable: true, entry: 'home/index.html' }],
     instruction: '暖色 / 冷色 / 极简',
   }
   const plain = ask.buildBoardAskPrompt(base)

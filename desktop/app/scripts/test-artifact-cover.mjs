@@ -77,13 +77,18 @@ await build({
 const { useAppStore } = require(outfile)
 
 const WS = '/mock/ws'
+// 全局产物库根与**来源**工作区：Phase 2 的列表项带这两个字段（卡片上的来源 badge 用
+// workspace，封面/预览的落点用 root）。这里刻意让来源 ≠ 当前工作区 —— 全局库的要点就是
+// "别的工区发布的产物，在当前工区照样能取封面"。
+const ROOT = '/mock/home/.go-code/artifacts'
+const SRC_WS = '/mock/ws-b'
 
 /** item 造一条列表项（字段与 bridge 的 artifact_cmd_list 对齐）。 */
 function item(patch) {
   return {
     id: 'art_00000001',
     title: 'Demo',
-    entry: 'artifacts/demo/boards/home.html',
+    entry: 'demo/boards/home.html',
     type: 'design',
     latest: 1,
     fileCount: 3,
@@ -92,6 +97,8 @@ function item(patch) {
     coverHash: '',
     updatedAt: '2026-11-20T00:00:00Z',
     entryMissing: false,
+    workspace: SRC_WS,
+    root: ROOT,
     ...patch,
   }
 }
@@ -117,6 +124,8 @@ async function main() {
   reset([item({ id: A, latest: 2 })])
   await state().loadArtifactCover(A)
   assert(calls.cover.length === 1, `没有封面也必须请求（实际 ${calls.cover.length} 次）`)
+  assert(itemOf(A).workspace === SRC_WS && itemOf(A).workspace !== WS,
+    '列表项的来源工作区可以不是当前工作区（全局库：别的工区发布的产物照样能取封面）')
   const r1 = calls.cover[0]
   assert(r1.workspace === WS, `请求必须带 workspace（漏了 bridge 直接 BAD_REQUEST）：${JSON.stringify(r1)}`)
   assert(r1.id === A, `请求必须带产物 id：${JSON.stringify(r1)}`)

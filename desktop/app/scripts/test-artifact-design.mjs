@@ -35,7 +35,7 @@ global.localStorage = {
 const calls = { preview: [], open: [], evaluate: [], capture: [], selectionSet: [], designApply: [] }
 const DESIGN_OK = {
   mode: 'html', reason: 'HTML_OK', editable: true,
-  entry: 'artifacts/landing/index.html', type: 'html', partial: false, max_elements: 8,
+  entry: 'landing/index.html', type: 'html', partial: false, max_elements: 8,
 }
 let previewReply = null
 // D2-A：previewLatest 跟着 design_apply 的新版本走 —— 应用成功后再 openArtifactTab 时
@@ -43,7 +43,7 @@ let previewReply = null
 let previewLatest = 3
 // 属性面板的读模型（模拟 inspector 的 selectionInfo()）。
 let selectionInfoReply = {
-  selector: '#hero', dataSrc: 'artifacts/landing/index.html:4:3', tag: 'h1',
+  selector: '#hero', dataSrc: 'landing/index.html:4:3', tag: 'h1',
   text: 'Hello', textEditable: true,
   styles: { 'font-size': '24px', color: 'rgb(0, 0, 0)', 'background-color': 'rgba(0, 0, 0, 0)', margin: '0px', padding: '0px' },
   inline: '', editable: true, patched: 0, artifactId: 'art_1', version: 3,
@@ -88,7 +88,7 @@ global.window = {
         applied: req.ops, inverse: req.ops.map((op) => (op.op === 'setText'
           ? { op: 'setText', selector: op.selector, data_src: op.data_src, tag: op.tag, text: 'Hello' }
           : { op: 'setStyle', selector: op.selector, data_src: op.data_src, tag: op.tag, prop: op.prop, remove: true })),
-        files: ['artifacts/landing/index.html'],
+        files: ['landing/index.html'],
       }
     },
     artifactCapture: async (req) => {
@@ -151,7 +151,7 @@ function reset() {
   previewLatest = 3
   designApplyReply = null
   selectionInfoReply = {
-    selector: '#hero', dataSrc: 'artifacts/landing/index.html:4:3', tag: 'h1',
+    selector: '#hero', dataSrc: 'landing/index.html:4:3', tag: 'h1',
     text: 'Hello', textEditable: true,
     styles: { 'font-size': '24px', color: 'rgb(0, 0, 0)', 'background-color': 'rgba(0, 0, 0, 0)', margin: '0px', padding: '0px' },
     inline: '', editable: true, patched: 0, artifactId: 'art_1', version: 3,
@@ -294,13 +294,13 @@ async function main() {
   })
   calls.evaluate.length = 0
   const info = await useAppStore.getState().refreshDesignSelection(srcOf('art_1'))
-  assert(info?.selector === '#hero' && info?.dataSrc === 'artifacts/landing/index.html:4:3',
+  assert(info?.selector === '#hero' && info?.dataSrc === 'landing/index.html:4:3',
     `selectionInfo 必须原样落到 store（面板的读模型只有这一个来源）：${JSON.stringify(info)}`)
   assert((calls.evaluate.at(-1)?.expr ?? '').includes('selectionInfo'),
     `读属性必须走页面的 selectionInfo()：${calls.evaluate.at(-1)?.expr}`)
   calls.evaluate.length = 0
   calls.designApply.length = 0
-  const ops = [{ op: 'setText', selector: '#hero', data_src: 'artifacts/landing/index.html:4:3', tag: 'h1', text: 'Hi there' }]
+  const ops = [{ op: 'setText', selector: '#hero', data_src: 'landing/index.html:4:3', tag: 'h1', text: 'Hi there' }]
   const res = await useAppStore.getState().applyArtifactDesignOps(srcOf('art_1'), ops)
   assert(res.ok && res.version === 4, `改稿应成功并回新版本：${JSON.stringify(res)}`)
   const exprs = calls.evaluate.map((c) => c.expr)
@@ -418,7 +418,7 @@ async function main() {
   inspect({ type: 'inspector_enabled', payload: {} })
   for (let i = 0; i < 25; i++) {
     const r = await useAppStore.getState().applyArtifactDesignOps(srcOf('art_1'), [
-      { op: 'setStyle', selector: '#hero', data_src: 'artifacts/landing/index.html:4:3', prop: 'color', value: `rgb(0, 0, ${i})` },
+      { op: 'setStyle', selector: '#hero', data_src: 'landing/index.html:4:3', prop: 'color', value: `rgb(0, 0, ${i})` },
     ])
     assert(r.ok, `第 ${i + 1} 次改稿应成功`)
   }
@@ -447,9 +447,9 @@ async function main() {
   // 冲突的核心不是"报错"，而是**不丢用户已经打的字**：每一条 op 都要有一行、默认勾上、
   // 能单独取消，重试只发勾中的那些。纯函数部分先单独钉（不经过 store）。
   const conflictOps = [
-    { op: 'setText', selector: '#hero', data_src: 'artifacts/landing/index.html:4:3', tag: 'h1', text: 'Hi' },
-    { op: 'setStyle', selector: '#hero', data_src: 'artifacts/landing/index.html:4:3', tag: 'h1', prop: 'font-size', value: '32px' },
-    { op: 'setStyle', selector: '#hero', data_src: 'artifacts/landing/index.html:4:3', tag: 'h1', prop: 'color', value: '#fff' },
+    { op: 'setText', selector: '#hero', data_src: 'landing/index.html:4:3', tag: 'h1', text: 'Hi' },
+    { op: 'setStyle', selector: '#hero', data_src: 'landing/index.html:4:3', tag: 'h1', prop: 'font-size', value: '32px' },
+    { op: 'setStyle', selector: '#hero', data_src: 'landing/index.html:4:3', tag: 'h1', prop: 'color', value: '#fff' },
   ]
   const detail3 = [
     { index: 0, latest_text: 'Hello', latest_found: true },

@@ -345,7 +345,7 @@ const st = () => useBoardStore.getState()
 const tick = () => new Promise((r) => realSetTimeout(r, 0))
 
 const calls = { get: [], save: [], cover: [] }
-const req = { workspace: '/ws', artifactId: 'art_a', version: 1, entry: 'artifacts/a/board.json', srcPath: 'artifact:art_a' }
+const req = { workspace: '/ws', artifactId: 'art_a', version: 1, entry: 'a/board.json', srcPath: 'artifact:art_a' }
 const wire = {
   schema: 1,
   title: 'A',

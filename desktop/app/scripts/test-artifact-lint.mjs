@@ -101,12 +101,12 @@ const ID = 'art_3f9a2c1b'
 const SRC = `artifact:${ID}`
 
 const ISSUE = {
-  rule: 'L1_COLOR_LITERAL', severity: 'error', file: 'artifacts/landing/boards/home.html',
+  rule: 'L1_COLOR_LITERAL', severity: 'error', file: 'landing/boards/home.html',
   line: 12, col: 3, message: 'inline colour literal', snippet: '  color: #ff0000;\n  margin: 0;',
 }
 
 function designInfo(type = 'design') {
-  return { mode: 'full', reason: 'DESIGN_OK', editable: true, entry: 'artifacts/landing/boards/home.html', type, partial: false, max_elements: 8, boards: [{ id: 'home', title: '首页', entry: 'artifacts/landing/boards/home.html' }] }
+  return { mode: 'full', reason: 'DESIGN_OK', editable: true, entry: 'landing/boards/home.html', type, partial: false, max_elements: 8, boards: [{ id: 'home', title: '首页', entry: 'landing/boards/home.html' }] }
 }
 
 function reset(patch = {}) {
@@ -172,7 +172,7 @@ function helperCases() {
   assert(bridgeCut.truncated === true && bridgeCut.hidden === 0, 'bridge 的 truncated 与"我们没列完"是两件事，都要保留')
 
   // ⑥ 位置/片段/规则文案
-  assert(L.lintIssueLocation(ISSUE) === 'artifacts/landing/boards/home.html:12:3', '完整位置 file:line:col')
+  assert(L.lintIssueLocation(ISSUE) === 'landing/boards/home.html:12:3', '完整位置 file:line:col')
   assert(L.lintIssueWhere(ISSUE) === 'home.html:12', '行内短位置只留文件名（浮层只有 ~348px）')
   assert(L.lintSnippetText(ISSUE.snippet) === 'color: #ff0000; margin: 0;', 'snippet 折成一行并去空白')
   assert(L.lintSnippetText('x'.repeat(200), 10).length === 10, 'snippet 限长含省略号')
@@ -502,7 +502,7 @@ function popoverCases() {
   html = renderBodySafe(propsOf(truncated))
   assert(/颜色字面量/.test(html), '规则 id 翻成文案（不把 L1_COLOR_LITERAL 直接摆给用户）')
   assert(/home.html:12/.test(html), '行内短位置是 文件:行')
-  assert(/title="artifacts\/landing\/boards\/home.html:12:3/.test(html), '完整位置在 title 里（含列）')
+  assert(/title="landing\/boards\/home.html:12:3/.test(html), '完整位置在 title 里（含列）')
   assert(/inline colour literal/.test(html), '消息正文要显示')
   assert(/color: #ff0000; margin: 0;/.test(html), 'snippet 折成一行显示')
   assert(/aria-label="错误：颜色字面量，位置 home.html:12。inline colour literal"/.test(html), `行的 aria 要读得懂（实际 ${html.match(/aria-label="错误[^"]*"/)?.[0]}）`)

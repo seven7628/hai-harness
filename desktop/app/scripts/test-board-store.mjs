@@ -91,7 +91,7 @@ let snapshotImpl = async (req) => ({
   cached: false,
 })
 let imageImpl = async () => ({ ok: true, dataUrl: 'data:image/webp;base64,RRR', mime: 'image/webp' })
-let dupImpl = async (req) => ({ ok: true, id: 'art_copy', entry: 'artifacts/a-copy/board.json', title: req.title, version: 1, versionId: 'copy1' })
+let dupImpl = async (req) => ({ ok: true, id: 'art_copy', entry: 'a-copy/board.json', title: req.title, version: 1, versionId: 'copy1' })
 globalThis.__BOARD_TRANSPORT__ = {
   artifactBoardGet: (req) => { calls.get.push(req); return getImpl(req) },
   artifactBoardSave: (req) => { calls.save.push(req); return saveImpl(req) },
@@ -103,7 +103,7 @@ globalThis.__BOARD_TRANSPORT__ = {
   // P1-C1：画布 live 的 IPC 只该由控制器发 —— store 侧留计数，用来断言"它一次都没发"。
   artifactPreview: (req) => {
     calls.preview.push(req)
-    return Promise.resolve({ ok: true, url: 'http://127.0.0.1:1/ws/art_x/3/sig/artifacts/a/index.html?e=1', version: 3 })
+    return Promise.resolve({ ok: true, url: 'http://127.0.0.1:1/ws/art_x/3/sig/a/index.html?e=1', version: 3 })
   },
   renderOpen: (req) => { calls.renderOpen.push(req); return Promise.resolve({ ok: true, sessionId: 's1', state: 'mounting' }) },
   renderClose: (req) => { calls.renderClose.push(req); return Promise.resolve({ ok: true, closed: true }) },
@@ -123,8 +123,8 @@ const tick = () => new Promise((r) => realSetTimeout(r, 0))
 const sleep = (ms) => new Promise((r) => realSetTimeout(r, ms))
 const st = () => useBoardStore.getState()
 
-const reqA = { workspace: '/ws', artifactId: 'art_a', version: 1, entry: 'artifacts/a/board.json', srcPath: 'artifact:art_a' }
-const reqB = { workspace: '/ws', artifactId: 'art_b', version: 1, entry: 'artifacts/b/board.json', srcPath: 'artifact:art_b' }
+const reqA = { workspace: '/ws', artifactId: 'art_a', version: 1, entry: 'a/board.json', srcPath: 'artifact:art_a' }
+const reqB = { workspace: '/ws', artifactId: 'art_b', version: 1, entry: 'b/board.json', srcPath: 'artifact:art_b' }
 const wireA = {
   schema: 1,
   title: 'A',
@@ -159,7 +159,7 @@ function reset() {
   calls.preview.length = 0
   calls.renderOpen.length = 0
   calls.renderClose.length = 0
-  dupImpl = async (req) => ({ ok: true, id: 'art_copy', entry: 'artifacts/a-copy/board.json', title: req.title, version: 1, versionId: 'copy1' })
+  dupImpl = async (req) => ({ ok: true, id: 'art_copy', entry: 'a-copy/board.json', title: req.title, version: 1, versionId: 'copy1' })
   // 每个用例默认回到"一切正常"：需要坏状态的用例自己覆盖 detailImpl / coverImpl。
   detailImpl = async (req) => detailOk(req.id, 3, { entries: ['index.html'], entry: 'index.html' })
   coverImpl = async () => ({ ok: true, dataUrl: 'data:image/png;base64,AAA' })
@@ -533,15 +533,15 @@ test('健康：板加载后自动对账，ok / pruned / entry missing / stale �
   // ③ 入口丢失：这一版的 manifest 里没有 index.html（画板被改名/删掉）。
   reset()
   detailImpl = async (req) => detailOk(req.id, 3, {
-    entries: ['artifacts/x/boards/home.html'],
-    entry: 'artifacts/x/boards/home.html',
-    boards: [{ id: 'home', entry: 'artifacts/x/boards/home.html', title: '首页' }],
+    entries: ['x/boards/home.html'],
+    entry: 'x/boards/home.html',
+    boards: [{ id: 'home', entry: 'x/boards/home.html', title: '首页' }],
   })
   await openA()
   await settleHealth()
   assert.equal(st().artifactNodeHealth.n1.version, 'ok', '版本还在')
   assert.equal(st().artifactNodeHealth.n1.entry, 'missing', '入口不在这份 manifest 里 → missing')
-  assert.equal(st().artifactNodeMeta.n1.defaultEntry, 'artifacts/x/boards/home.html', '默认入口取**那一版**的入口')
+  assert.equal(st().artifactNodeMeta.n1.defaultEntry, 'x/boards/home.html', '默认入口取**那一版**的入口')
   assert.equal(st().artifactNodeMeta.n1.boards.length, 1, '画板清单原样带回（「选择画板」用它）')
 
   // ④ 快照过期：只有更旧版本的图。
@@ -620,8 +620,8 @@ test('健康：版本被回收 → 切到最新走正常保存；入口失效 �
   assert.equal(st().board.nodes[0].artifact.version, 5, '版本改写成具体 latest（不是 follow 的 0）')
   assert.equal(st().dirty, true, '改引用 = 改文档 → 标脏，走正常保存')
 
-  st().setNodeEntry('n1', './artifacts/x/boards/home.html')
-  assert.equal(st().board.nodes[0].artifact.entry, 'artifacts/x/boards/home.html', 'entry 归一后写回文档')
+  st().setNodeEntry('n1', './x/boards/home.html')
+  assert.equal(st().board.nodes[0].artifact.entry, 'x/boards/home.html', 'entry 归一后写回文档')
 
   // 不知道 latest 时不许动：猜一个版本比留一条"版本已回收"更糟。
   reset()
@@ -636,8 +636,8 @@ test('健康：版本被回收 → 切到最新走正常保存；入口失效 �
 test('健康：入口失效时 focusNode 明确提示、不开空白页；带 entry 覆盖才打开', async () => {
   reset()
   detailImpl = async (req) => detailOk(req.id, 3, {
-    entries: ['artifacts/x/boards/other.html'],
-    entry: 'artifacts/x/boards/other.html',
+    entries: ['x/boards/other.html'],
+    entry: 'x/boards/other.html',
   })
   await openA()
   await settleHealth()
@@ -651,7 +651,7 @@ test('健康：入口失效时 focusNode 明确提示、不开空白页；带 en
   st().focusNode('n1', { entry: st().artifactNodeMeta.n1.defaultEntry })
   await tick()
   assert.equal(openCalls.length, 1, '「打开默认入口」走同一条 FocusView 路径')
-  assert.equal(openCalls[0].opts.entry, 'artifacts/x/boards/other.html', '打开的是那一版 manifest 的入口')
+  assert.equal(openCalls[0].opts.entry, 'x/boards/other.html', '打开的是那一版 manifest 的入口')
 })
 
 test('添加节点：固定版本 / 跟随最新 / 非法版本（P1-5 的版本选择）', async () => {
@@ -754,7 +754,7 @@ test('复制画板：新产物 + 打开新板；失败给 toast 且留在原件�
   // 失败：ENTRY_CONFLICT → 返回错误 + 错误 toast，不换板。
   reset()
   await openA()
-  dupImpl = async () => ({ ok: false, error: 'ENTRY_CONFLICT: artifacts/a-copy/board.json 已被占用', code: 'ENTRY_CONFLICT' })
+  dupImpl = async () => ({ ok: false, error: 'ENTRY_CONFLICT: a-copy/board.json 已被占用', code: 'ENTRY_CONFLICT' })
   const bad = await st().duplicateBoard()
   assert.equal(bad.ok, false, '复制失败要返回错误')
   assert.equal(st().source.artifactId, 'art_a', '失败不换板')
@@ -1021,7 +1021,7 @@ test('快照：按 effective version + 视口缓存；path 回执走 fsReadImage
   // 只有 path 的回执：fsReadImage 把落盘图读成 data URL（整页图 >1.2MB 时不走 dataUrl）
   snapshotImpl = async () => ({
     ok: true,
-    path: '/ws/.artifacts/art_x/v4/snapshots/a.webp',
+    path: '/home/e2e/.go-code/artifacts/art_x/v4/snapshots/a.webp',
     width: 393,
     height: 3100,
     documentHeight: 3100,
@@ -1030,7 +1030,7 @@ test('快照：按 effective version + 视口缓存；path 回执走 fsReadImage
   const v4 = await st().loadSnapshot({ artifactId: 'art_x', version: 4, entry: 'index.html', viewport, scheme: 'light' })
   assert.equal(calls.image.length, 1, '没有 dataUrl 时用落盘 path 读图')
   assert.equal(calls.image[0].workspace, '/ws', '读图也必须带 workspace（主进程按它做路径闸）')
-  assert.equal(calls.image[0].path, '/ws/.artifacts/art_x/v4/snapshots/a.webp')
+  assert.equal(calls.image[0].path, '/home/e2e/.go-code/artifacts/art_x/v4/snapshots/a.webp')
   assert.ok(v4 && v4.dataUrl === 'data:image/webp;base64,RRR', '读回来的图进缓存')
   assert.equal(v4.documentHeight, 3100, '整页高度带回来（首帧比例要用）')
 

@@ -249,9 +249,13 @@ async function main() {
   assert((await exportItems.count()) === 3, '卡片菜单有 3 个导出项（HTML / Markdown / ZIP）')
   await page.evaluate(() => { globalThis.__store.setState({ toast: null }) })
   await page.locator('.art-menu button', { hasText: '导出 HTML' }).click()
-  await page.waitForFunction(() => String(globalThis.__store.getState().toast?.msg ?? '').includes('.artifacts/exports/'), null, { timeout: 10_000 })
+  // 落点是全局库的 `exports/`（Phase 2）：这里只认 `exports/` 这一段 —— 具体前缀由
+  // 主进程的全局根决定，前端不该把 `<ws>/.artifacts` 这样的旧前缀写进断言。
+  await page.waitForFunction(() => /exports\//.test(String(globalThis.__store.getState().toast?.msg ?? '')), null, { timeout: 10_000 })
   const exportToast = await page.evaluate(() => String(globalThis.__store.getState().toast?.msg ?? ''))
-  assert(/\.artifacts\/exports\//.test(exportToast), `导出成功要给出落点（实际 "${exportToast}"）`)
+  assert(/exports\//.test(exportToast), `导出成功要给出落点（实际 "${exportToast}"）`)
+  // 这里不断言"不含 .artifacts/"：本探针的 mock 是 src/transport/mock.ts（生产侧 fixture），
+  // 旧前缀在 Phase 2 分支里一起改；测试只认 exports/ 这一段落点。
 
   // ── ⑥c 详情抽屉 + 自检运行时报错（§15 采集端）──
   await first.hover()
@@ -300,7 +304,7 @@ async function main() {
   const deleteBtn = page.locator('.art-menu button', { hasText: '删除' })
   assert(await renameBtn.isDisabled(), '只读态：重命名菜单项 disabled')
   assert(await deleteBtn.isDisabled(), '只读态：删除菜单项 disabled')
-  // 导出写 <ws>/.artifacts/exports/，但只读版本快照 + 原子 rename，不写版本库索引 ⇒
+  // 导出写全局库的 <root>/exports/，但只读版本快照 + 原子 rename，不写版本库索引 ⇒
   // 只读实例也必须能导出（§12.2.2 的导出口径；bridge 已无 artifactWriteGate）。
   const exportBtns = page.locator('.art-menu button', { hasText: '导出' })
   assert((await exportBtns.count()) === 3, '只读态：导出项仍在（不是消失）')

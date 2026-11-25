@@ -37,7 +37,8 @@ global.window = {
     command: async () => ({ ok: true }),
     artifactExport: async (req) => {
       calls.export.push(req)
-      return exportReply ?? { ok: true, path: `${req.workspace}/.artifacts/exports/t-v1.html`, bytes: 10, warnings: [] }
+      // 回执形状与 Phase 2 的主进程一致：root = 全局库根，path 落在 <root>/exports/ 下。
+      return exportReply ?? { ok: true, root: ROOT, path: `${ROOT}/exports/t-v1.html`, bytes: 10, warnings: [] }
     },
     showItemInFolder: async (p) => {
       calls.reveal.push(p)
@@ -62,6 +63,8 @@ await build({
 const { useAppStore } = require(outfile)
 
 const WS = '/mock/ws'
+// 全局产物库根（Phase 2）：导出落点是 `<root>/exports/`，不在工作区的 `.artifacts/exports/`。
+const ROOT = '/mock/home/.go-code/artifacts'
 const ID = 'art_3f9a2c1b'
 
 function reset() {
@@ -81,6 +84,7 @@ async function main() {
     assert(r.ok, `${format} 导出应成功（实际 ${JSON.stringify(r)}）`)
     assert(calls.export.length === 1, `${format}：应恰好发一次导出请求（实际 ${calls.export.length}）`)
     const req = calls.export[0]
+    // workspace 仍要带（审计/预览会话用它），但它不再是"产物归属"——跨工作区改稿是允许的。
     assert(req.workspace === WS && req.id === ID && req.format === format && req.version === 3,
       `${format}：请求字段不对 ${JSON.stringify(req)}`)
   }
@@ -89,14 +93,16 @@ async function main() {
   reset()
   await useAppStore.getState().exportArtifact(ID, 'html', 1)
   const toast = useAppStore.getState().toast
-  assert(!!toast && String(toast.msg ?? '').includes('.artifacts/exports/'),
-    `成功 toast 必须给出落点（否则用户不知道文件在哪）：${JSON.stringify(toast)}`)
-  assert(calls.reveal.length === 1 && calls.reveal[0].includes('.artifacts/exports/'),
+  assert(!!toast && String(toast.msg ?? '').includes(`${ROOT}/exports/`),
+    `成功 toast 必须给出全局库的落点（否则用户不知道文件在哪）：${JSON.stringify(toast)}`)
+  assert(calls.reveal.length === 1 && calls.reveal[0].includes(`${ROOT}/exports/`),
     `成功后必须在访达/资源管理器里定位导出文件：${JSON.stringify(calls.reveal)}`)
+  assert(!String(toast.msg ?? '').includes('.artifacts/'),
+    `toast 里不许再出现工作区内的旧落点 .artifacts/：${JSON.stringify(toast)}`)
 
   // ===== Markdown 有损：warnings 要进 toast =====
   reset()
-  exportReply = { ok: true, path: `${WS}/.artifacts/exports/t-v1.md`, bytes: 10, warnings: ['外链图片未内联（有损转换）'] }
+  exportReply = { ok: true, root: ROOT, path: `${ROOT}/exports/t-v1.md`, bytes: 10, warnings: ['外链图片未内联（有损转换）'] }
   await useAppStore.getState().exportArtifact(ID, 'markdown', 1)
   const warnToast = String(useAppStore.getState().toast?.msg ?? '')
   assert(warnToast.includes('外链图片未内联'),
