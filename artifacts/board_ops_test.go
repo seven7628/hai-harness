@@ -94,13 +94,13 @@ func bdEdgeByID(doc BoardDoc, id string) *BoardEdge {
 	return nil
 }
 
-// ————————————————————————— schema 2（写盘总是 2） —————————————————————————
+// ——————————————————— schema（写盘总是当前版本 3） ———————————————————
 
-// TestApplyBoardOpsWritesSchema2 对一份 schema 1 板做一次相对编辑，输出**总是 schema 2**。
+// TestApplyBoardOpsWritesSchema2 对一份 schema 1 板做一次相对编辑，输出**总是当前 schema**。
 //
 // 为什么必须钉住：apply 是"改一处、重编码整份"的路径。如果它把原文档的 schema 原样带
-// 回去，同一块板会"被 apply 过还是 1、被 save 过就是 2" —— 两种历史并存，前端要么两套
-// 分支、要么某天静默丢 groups（计划 §2.10 统一写 2）。
+// 回去，同一块板会"被 apply 过还是 1、被 save 过就是 3" —— 两种历史并存，前端要么两套
+// 分支、要么某天静默丢 groups（计划 §2.10 统一写最新）。
 func TestApplyBoardOpsWritesSchema2(t *testing.T) {
 	raw := `{"schema":1,"title":"旧板","nodes":[` + bdCardNode("n1") + `]}`
 	out, applied, skipped, err := ApplyBoardOps([]byte(raw), []BoardOp{
@@ -113,7 +113,7 @@ func TestApplyBoardOpsWritesSchema2(t *testing.T) {
 		t.Fatalf("applied=%d skipped=%v，want 1/[]", applied, skipped)
 	}
 	if schema, serr := BoardDocSchema(out); serr != nil || schema != BoardSchema {
-		t.Fatalf("apply 的输出 schema = %d, %v，want %d（统一写 2）:\n%s", schema, serr, BoardSchema, out)
+		t.Fatalf("apply 的输出 schema = %d, %v，want %d（统一写最新）:\n%s", schema, serr, BoardSchema, out)
 	}
 	doc, derr := DecodeBoardDoc(out)
 	if derr != nil {
@@ -124,6 +124,54 @@ func TestApplyBoardOpsWritesSchema2(t *testing.T) {
 	}
 	if doc.Title != "旧板" {
 		t.Fatalf("升级不改内容: title = %q", doc.Title)
+	}
+}
+
+// TestApplyBoardOpsUpgradesSchema2 对一份 schema 2 板做一次相对编辑，输出必须是 schema 3。
+//
+// 这条钉的是"只改常量就以为升完级"的坑：schema 2 板解码后 doc.Schema 仍是 2，apply 直接
+// marshal 就会把 2 原样写回去（前端显示已升级、磁盘还是 2）。
+func TestApplyBoardOpsUpgradesSchema2(t *testing.T) {
+	out, applied, _, err := ApplyBoardOps([]byte(bdSchema2FullDoc()), []BoardOp{
+		{Op: "set_board_title", Title: "升级后的板"},
+	})
+	if err != nil || applied != 1 {
+		t.Fatalf("apply 失败: applied=%d err=%v", applied, err)
+	}
+	if schema, serr := BoardDocSchema(out); serr != nil || schema != BoardSchema {
+		t.Fatalf("schema 2 板 apply 后 schema = %d, %v，want %d（apply 必须写当前版本）:\n%s",
+			schema, serr, BoardSchema, out)
+	}
+	doc, derr := DecodeBoardDoc(out)
+	if derr != nil {
+		t.Fatalf("输出不合法: %v", derr)
+	}
+	if doc.Title != "升级后的板" || len(doc.Groups) != 1 {
+		t.Fatalf("op 与旧字段都要保留: title=%q groups=%d", doc.Title, len(doc.Groups))
+	}
+}
+
+// TestApplyBoardOpsKeepsComments 评论不是 BoardOp 的编辑对象，但重编码不能把它们洗掉。
+func TestApplyBoardOpsKeepsComments(t *testing.T) {
+	raw := `{"schema":3,"title":"评审","nodes":[` + bdCardNode("n1") + `],"comments":[` +
+		`{"id":"c1","x":10,"y":20,"body":"这里再紧一点","author":"阿珂","createdAt":1700000000000},` +
+		`{"id":"c2","x":30,"y":40,"body":"已改","createdAt":1700000000001,"resolvedAt":1700000000002}]}`
+	out, applied, _, err := ApplyBoardOps([]byte(raw), []BoardOp{
+		{Op: "move_node", NodeID: "n1", Frame: &BoardFramePatch{X: bdPtr(40)}},
+	})
+	if err != nil || applied != 1 {
+		t.Fatalf("apply 失败: applied=%d err=%v", applied, err)
+	}
+	doc, derr := DecodeBoardDoc(out)
+	if derr != nil {
+		t.Fatalf("输出不合法: %v", derr)
+	}
+	if len(doc.Comments) != 2 {
+		t.Fatalf("comments 被洗掉了: %+v", doc.Comments)
+	}
+	if doc.Comments[0].Body != "这里再紧一点" || doc.Comments[0].Author != "阿珂" ||
+		doc.Comments[1].ResolvedAt == nil || *doc.Comments[1].ResolvedAt != 1700000000002 {
+		t.Fatalf("评论内容被改了: %+v", doc.Comments)
 	}
 }
 

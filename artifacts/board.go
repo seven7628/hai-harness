@@ -5,7 +5,7 @@ package artifacts
 // 磁盘布局（产物根 = **入口所在目录**，与 whiteboard 同口径）：
 //
 //	artifacts/<name>/
-//	  board.json        画布文档（唯一入口；**读 schema 1 与 2，写 schema 2**）
+//	  board.json        画布文档（唯一入口；**读 schema 1/2/3，写 schema 3**）
 //	  其它同目录文件     随闭包一起进版本（Phase 1 的 phase1-dir 口径）
 //
 // 为什么 Board 不复用 WhiteboardScene（whiteboard.go）：
@@ -49,15 +49,20 @@ const (
 	// BoardSchemaLegacy 本进程仍能**读**的最老版本（schema 1）。
 	//
 	// 读旧写新：schema 1 文档原样能读（可见语义不变，缺省的视口/分组字段按计划 §2.3 的
-	// 缺省值补齐），下一次保存才升成 BoardSchema。计划 §2.10 把这条定成"统一写 2"：
+	// 缺省值补齐），下一次保存才升成 BoardSchema。计划 §2.10 把这条定成"统一写最新"：
 	// board.json 的读方只有本仓库两个实现，统一写比双写简单。代价写在同一节 —— 老客户端
-	// 读到 2 必须**明确报错**（BOARD_SCHEMA_NEWER），而不是画半块板。
+	// 读到更新的版本必须**明确报错**（BOARD_SCHEMA_NEWER），而不是画半块板。
 	BoardSchemaLegacy = 1
-	// BoardSchema 本进程写出的 BoardDoc 版本（schema 2：节点视口规格 / 变体组 / 节点标签）。
+	// boardSchemaGroups schema 2：节点视口规格 / 变体组 / 节点标签。
+	//
+	// 单独一个常量（而不是"比 Legacy 大"）：解码时按**确切**的版本选形状 —— schema 2
+	// 文档里出现 comments 必须被拒（那是 schema 3 的字段），这个判断需要一个名字。
+	boardSchemaGroups = 2
+	// BoardSchema 本进程写出的 BoardDoc 版本（schema 3：板级评论 comments）。
 	//
 	// 加字段必须继续升它：静默接受未知形状会让前端画出半块画布，而错误发生在用户点了
 	// 保存之后（那时旧字节已经被覆盖）。
-	BoardSchema = 2
+	BoardSchema = 3
 	// boardMaxBytes Board 文档字节上限（4 MiB）。
 	//
 	// 为什么比 whiteboard 的 2 MiB 宽：Board 的每个节点除了文案还有 frame 与 artifact
@@ -108,6 +113,26 @@ const (
 	boardMaxStyleRunes = 40
 	// boardMaxGroupGap groups[].layout.gap 上限（CSS px）。
 	boardMaxGroupGap = 200
+
+	// ——— 板级评论（BoardComment）的上限，契约 §2.2 ———
+	//
+	// 上限都是"拒"而不是"截断"：截断会在保存时静默丢掉用户刚写的东西（而且丢的是
+	// 正文尾巴，最难发现）。超限的写操作由前端在**提交之前**报错，模型层只是最后一道闸。
+	//
+	// boardMaxComments 一块板最多几条评论。为什么卡：comments 会跟着每一次保存重写整份
+	// 文档，无上限等于把发布成本交给用户；200 条足够一次设计评审的批注量。
+	boardMaxComments = 200
+	// boardMaxCommentBodyRunes 正文上限（按 rune 计，前后 trim 后必须非空）。
+	boardMaxCommentBodyRunes = 2000
+	// boardMaxCommentAuthorRunes 作者名上限：一行字，不是正文。
+	boardMaxCommentAuthorRunes = 80
+	// boardMaxCommentIDLen 评论 id 长度上限（1..64）。
+	boardMaxCommentIDLen = 64
+	// boardMaxCommentCoord 钉点世界坐标的绝对值上限（1e7）。
+	//
+	// 有限数还不够：1e300 也是有限的，但乘上缩放后所有几何都会变成 Inf/NaN，
+	// 画布直接白屏。1e7 远大于任何真实画板（1000 万 CSS px）。
+	boardMaxCommentCoord = 1e7
 )
 
 // ErrBoardInvalid Board 文档不合法（形状 / schema / id / frame / 引用 / 体积）。
@@ -117,7 +142,7 @@ const (
 // （模型据此改 JSON）。
 var ErrBoardInvalid = errors.New("board doc invalid")
 
-// ErrBoardSchemaNewer 文档的 schema 比本进程支持的更新（例如客户端已经升到 3）。
+// ErrBoardSchemaNewer 文档的 schema 比本进程支持的更新（例如客户端已经升到 4）。
 //
 // 刻意**不**包 ErrBoardInvalid：两者的修法不同 —— 这个只能升级客户端（bridge 回
 // BOARD_SCHEMA_NEWER），那个改 JSON 就能重试（BAD_REQUEST / BOARD_INVALID）。混成一个
@@ -327,15 +352,45 @@ type BoardEdge struct {
 	Dashed bool   `json:"dashed,omitempty"`
 }
 
-// BoardDoc 一份 board.json（读 schema 1 与 2，写 schema 2）。
+// BoardComment 一条板级评论（schema 3，契约 §2.2）。
+//
+// 评论是**文档内容**，不是 UI 临时态：它跟节点一样进撤销栈、跟着保存进版本库。钉点用
+// 世界坐标（x/y）而不是"挂在节点上"—— 节点可以删、可以移动，评论指的是"这块画布的
+// 这个位置"，所以 NodeID 只是**关联信息**（添加时恰好选中一个节点才记），不承担定位。
+//
+// 字段类型的选择都是为了让坏文档在**解码**这一步就炸：
+//   - CreatedAt / ResolvedAt 是 int64：epoch ms 的整数，JSON 里写 1.5 会直接解码失败，
+//     不必事后再判断"是不是整数"；
+//   - ResolvedAt 是 *int64：nil = 未解决，这是评论唯一的"状态"字段（不另设 bool，
+//     两份真值会漂移）。
+type BoardComment struct {
+	// ID 1..64 个 [A-Za-z0-9_-]，同一份文档内唯一（前端按它定位/删除）。
+	ID string `json:"id"`
+	// X/Y 钉点左上角的世界坐标（有限，|v| ≤ 1e7）。
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+	// NodeID 可选锚点：添加时恰好选中 1 个节点就记下。节点被删后评论仍然有效
+	// （钉点不动，也不做悬空引用校验 —— 那会让"删掉一个节点"变成"保存整块板被拒"）。
+	NodeID string `json:"nodeId,omitempty"`
+	// Body 正文 1..2000 字符（按 rune 计，前后 trim 后非空）。
+	Body string `json:"body"`
+	// Author 作者名 ≤ 80 字符；空串归一化为缺省（omitempty）。
+	Author string `json:"author,omitempty"`
+	// CreatedAt 创建时间（epoch ms 整数 > 0）。钉点编号按它升序，所以它必须存在且稳定。
+	CreatedAt int64 `json:"createdAt"`
+	// ResolvedAt 解决时间（epoch ms 整数 > 0）；缺省 = 未解决。
+	ResolvedAt *int64 `json:"resolvedAt,omitempty"`
+}
+
+// BoardDoc 一份 board.json（读 schema 1 / 2 / 3，写 schema 3）。
 //
 // 必填只有 Schema 与 Nodes：title 可缺省（空白板先画再说），edges 可缺省（没有连线），
-// viewport 可缺省（首次打开由前端 fit），groups 可缺省（没有变体组）。必填项越少，
-// "先建板、后填内容"的正常编辑序列越不会在保存时失败。
+// viewport 可缺省（首次打开由前端 fit），groups 可缺省（没有变体组），comments 可缺省
+// （没有评论）。必填项越少，"先建板、后填内容"的正常编辑序列越不会在保存时失败。
 //
-// schema 1 与 2 的差别**只是新增可选字段**：schema 1 的形状是 schema 2 的子集，所以
-// 解码一份 schema 1 文档进这个结构 = 内存里的升级（groups 为空、节点视口缺省），
-// 视觉语义零变化（见 BoardDocToSchema2 / BoardViewportFor）。
+// 三个版本之间**只是新增可选字段**：schema 1 的形状是 schema 2 的子集、schema 2 是
+// schema 3 的子集，所以解码一份旧文档进这个结构 = 内存里的升级（groups 为空、节点视口
+// 缺省、comments 缺省），视觉语义零变化（见 BoardDocToCurrentSchema / BoardViewportFor）。
 type BoardDoc struct {
 	Schema int    `json:"schema"`
 	Title  string `json:"title,omitempty"`
@@ -347,7 +402,11 @@ type BoardDoc struct {
 	// Groups 变体组（schema 2）。nil 与空数组都合法，写盘时空数组按 omitempty 省掉 ——
 	// 空 groups 没有语义，少一个字段就少一处兼容坑（计划 §2.10）。
 	Groups []BoardVariantGroup `json:"groups,omitempty"`
-	Edges  []BoardEdge         `json:"edges,omitempty"`
+	// Comments 板级评论（schema 3）。nil 与空数组都合法，写盘时空数组按 omitempty 省掉
+	// （契约 §2.2「空数组在读写两侧归一化为缺省」）—— 否则"删掉最后一条评论"会留下一个
+	// 空的 comments:[]，与"从来没有评论"变成两种形状。
+	Comments []BoardComment `json:"comments,omitempty"`
+	Edges    []BoardEdge    `json:"edges,omitempty"`
 }
 
 // ValidateBoardDoc 校验一份 board.json 的原始字节（计划 §3.2 / §2.3）。
@@ -357,8 +416,8 @@ type BoardDoc struct {
 //
 // 规则（每条都有测试）：
 //   - 顶层必须是 JSON 对象，且**只有一个值**（尾随数据 = 坏文件）；
-//   - `schema` 必须存在且是 1 或 2（缺省不认：没有 schema 的 JSON 不是这个格式，猜一个
-//     版本等于把前端将来加的字段当成脏数据）；比 2 新 → ErrBoardSchemaNewer（修法是升级
+//   - `schema` 必须存在且是 1 / 2 / 3（缺省不认：没有 schema 的 JSON 不是这个格式，猜一个
+//     版本等于把前端将来加的字段当成脏数据）；比 3 新 → ErrBoardSchemaNewer（修法是升级
 //     客户端，不是改 JSON）；
 //   - `nodes` 必须是数组（空数组合法，即空白板）；
 //   - 每个 node：`id` 非空且全表唯一、`kind` ∈ artifact/card/text/note/shape、
@@ -369,11 +428,16 @@ type BoardDoc struct {
 //   - `edges` 可选，给了就每条 `id` 非空且全表唯一、`from`/`to` 引用**已存在的 node id**
 //     （悬空连线 = 拖动时找不到端点，前端只能画一条指向 (0,0) 的线）；
 //   - `groups` 可选，给了就必须与节点侧的 `variant` 双向一致（§2.3 一致性规则 1-8）；
+//   - `comments` 可选（schema 3 起），给了就每条 `id` 1..64 个 [A-Za-z0-9_-] 且全表唯一、
+//     `x`/`y` 有限且 |v| ≤ 1e7、`body` 1..2000 字符、`author` ≤ 80、`createdAt` > 0、
+//     `resolvedAt` 缺省或 > 0；最多 200 条（契约 §2.2）；
 //   - 总字节 ≤ 4 MiB。
 //
-// **只读旧形状的字段**：schema 1 文档里出现任何 schema 2 字段（groups / artifact.viewport /
-// artifact.label / variant）一律按未知字段拒 —— 用 schema 1 的 v1 形状解码，
-// DisallowUnknownFields 就会替我们拦住"老客户端写新字段"这种最难查的坏文档。
+// **只读旧形状的字段**：schema 1 文档里出现任何 schema 2/3 字段（groups / artifact.viewport /
+// artifact.label / variant / comments）一律按未知字段拒 —— 用 schema 1 的 v1 形状解码，
+// DisallowUnknownFields 就会替我们拦住"老客户端写新字段"这种最难查的坏文档。schema 2
+// 复用 BoardDoc 解码（多出的 comments 不再是未知字段），所以那一档单独探一次头部字段，
+// 见 rejectLegacyComments。
 //
 // 刻意**不**校验坐标的具体范围、tone 枚举、shape 枚举、display 取值：它们只是渲染
 // 参数，前端有缺省值，库这一层拒绝它们只会让"先加节点、后调样式"的正常编辑序列在
@@ -386,7 +450,7 @@ func ValidateBoardDoc(raw []byte) error {
 	return err
 }
 
-// BoardDocSchema 这份字节的 schema 版本（1 或 2），只解顶层 schema。
+// BoardDocSchema 这份字节的 schema 版本（1 / 2 / 3），只解顶层 schema。
 //
 // 给 bridge 的 board_get 用：回执要带 schemaUpgraded（读到的旧板要不要在前端内存里
 // 升级），而"是不是旧板"只有这里知道。失败语义与 ValidateBoardDoc 一致
@@ -399,10 +463,11 @@ func BoardDocSchema(raw []byte) (int, error) {
 	return boardDocSchemaOf(trimmed)
 }
 
-// DecodeBoardDoc 严格解码一份 board.json，返回**schema 2 形状**的文档。
+// DecodeBoardDoc 严格解码一份 board.json，返回**当前 schema（3）形状**的文档。
 //
-// schema 1 在内存里升级：Groups 为空、节点的 Viewport/Label/Variant 缺省。这是一次
-// **无损**升级 —— schema 1 的形状是 schema 2 的子集（计划 §4.10"内容零变化"）。
+// schema 1 / 2 在内存里升级：Groups 为空、节点的 Viewport/Label/Variant 缺省、Comments
+// 缺省，并且 `Schema` 归一成 BoardSchema。这是一次**无损**升级 —— 旧形状是新形状的子集
+// （计划 §4.10"内容零变化"）。
 //
 // 与 ValidateBoardDoc 同源（同一个 decodeBoardDoc），所以"能解出来"与"校验通过"
 // 永远等价：board_ops 用它一次拿文档，不必"先校验一遍、再 json.Unmarshal 一遍"。
@@ -411,18 +476,21 @@ func DecodeBoardDoc(raw []byte) (BoardDoc, error) {
 	return doc, err
 }
 
-// BoardDocToSchema2 校验后返回**写盘用**的字节：一份 schema 2 文档。
+// BoardDocToCurrentSchema 校验后返回**写盘用**的字节：一份当前 schema（3）文档。
 //
-//   - 入参已经是 schema 2：**原样返回**（不重编码）。保存一份没变的文档不该产生假 diff，
+//   - 入参已经是当前版本：**原样返回**（不重编码）。保存一份没变的文档不该产生假 diff，
 //     get 的原样字节承诺与这里是一对：读进来什么样、写回去还是什么样。
-//   - 入参是 schema 1：按 schema 2 形状重编码（只有 schema 值变 2，字段内容不变）。
-//     重编码是必须的：直接把 schema 1 字节写进新版本，"读 1 写 2"的承诺就失效了，
-//     而 schema 1 的形状是 schema 2 的子集，升级不丢信息（计划 §2.10 统一写 2）。
+//   - 入参是 schema 1 / 2：按当前形状重编码（只有 schema 值变 3，字段内容不变）。
+//     重编码是必须的：直接把旧字节写进新版本，"读旧写新"的承诺就失效了，而旧形状是
+//     新形状的子集，升级不丢信息（计划 §2.10 统一写最新）。
+//     ⚠️ 重编码前必须显式 `doc.Schema = BoardSchema`：decodeBoardDoc 返回的文档虽然已经
+//     归一，但这一行是升级路径的**唯一语义**（曾经写成"只依赖 decode 归一"，schema 2
+//     入参就带着 2 被重新编码出去，等于没升）。
 //
-// bridge 的 board_save 走它（prepareSave）：**编辑写入**是"统一写 2"的唯一落点。
+// bridge 的 board_save 走它（prepareSave）：**编辑写入**是"统一写最新"的唯一落点。
 // 导入/复制（board_create / board_duplicate）刻意保持调用方字节原样 —— 那是"把这份文件
 // 放进来"，重编码会让用户拿到的文档与请求里那份不一致，出问题时无从对账。
-func BoardDocToSchema2(raw []byte) ([]byte, error) {
+func BoardDocToCurrentSchema(raw []byte) ([]byte, error) {
 	doc, schema, err := decodeBoardDoc(raw)
 	if err != nil {
 		return nil, err
@@ -430,22 +498,32 @@ func BoardDocToSchema2(raw []byte) ([]byte, error) {
 	if schema == BoardSchema {
 		return raw, nil
 	}
+	doc.Schema = BoardSchema
 	out, merr := json.Marshal(doc)
 	if merr != nil {
-		return nil, fmt.Errorf("%w: 升级 schema 2 失败（序列化）: %v", ErrBoardInvalid, merr)
+		return nil, fmt.Errorf("%w: 升级 schema %d 失败（序列化）: %v", ErrBoardInvalid, BoardSchema, merr)
 	}
 	// 出口再校验一次：升级是"重编码"，任何一步写错都必须在写盘之前炸，而不是发布一份
 	// 打不开的文档。
 	if verr := ValidateBoardDoc(out); verr != nil {
-		return nil, fmt.Errorf("%w: 升级后的 schema 2 文档不合法: %v", ErrBoardInvalid, verr)
+		return nil, fmt.Errorf("%w: 升级后的 schema %d 文档不合法: %v", ErrBoardInvalid, BoardSchema, verr)
 	}
 	return out, nil
 }
 
-// decodeBoardDoc 校验 + 解码的**唯一实现**（ValidateBoardDoc / DecodeBoardDoc /
-// BoardDocToSchema2 三条入口共用）。
+// BoardDocToSchema2 旧名字（schema 2 时代的入口）。保留它只是为了让外部调用点不必
+// 一次性全改 —— 语义已经变成"升级到当前 schema（3）"，新代码请用
+// BoardDocToCurrentSchema。
 //
-// 返回的文档已经归一成 schema 2 形状，第二个返回值是**源字节**的版本（决定要不要重编码）。
+// Deprecated: 用 BoardDocToCurrentSchema。
+func BoardDocToSchema2(raw []byte) ([]byte, error) {
+	return BoardDocToCurrentSchema(raw)
+}
+
+// decodeBoardDoc 校验 + 解码的**唯一实现**（ValidateBoardDoc / DecodeBoardDoc /
+// BoardDocToCurrentSchema 三条入口共用）。
+//
+// 返回的文档已经归一成当前 schema 形状，第二个返回值是**源字节**的版本（决定要不要重编码）。
 func decodeBoardDoc(raw []byte) (BoardDoc, int, error) {
 	trimmed, err := boardDocBody(raw)
 	if err != nil {
@@ -511,23 +589,24 @@ func boardDocSchemaOf(trimmed []byte) (int, error) {
 		return 0, err
 	}
 	if head.Schema == nil {
-		return 0, fmt.Errorf("%w: board.schema = 0，want %d 或 %d（缺省也拒绝：没有 schema 的 JSON 不是这个格式）",
-			ErrBoardInvalid, BoardSchemaLegacy, BoardSchema)
+		return 0, fmt.Errorf("%w: board.schema = 0，want %d / %d / %d（缺省也拒绝：没有 schema 的 JSON 不是这个格式）",
+			ErrBoardInvalid, BoardSchemaLegacy, boardSchemaGroups, BoardSchema)
 	}
 	switch schema := *head.Schema; schema {
-	case BoardSchemaLegacy, BoardSchema:
+	case BoardSchemaLegacy, boardSchemaGroups, BoardSchema:
 		return schema, nil
 	case 0:
-		return 0, fmt.Errorf("%w: board.schema = 0，want %d 或 %d（缺省也拒绝：没有 schema 的 JSON 不是这个格式）",
-			ErrBoardInvalid, BoardSchemaLegacy, BoardSchema)
+		return 0, fmt.Errorf("%w: board.schema = 0，want %d / %d / %d（缺省也拒绝：没有 schema 的 JSON 不是这个格式）",
+			ErrBoardInvalid, BoardSchemaLegacy, boardSchemaGroups, BoardSchema)
 	default:
 		if schema > BoardSchema {
 			// 比本进程新：**不猜、不降级**（计划 §4.10）。前端据此提示"这块板由更新版本
-			// 创建，请更新"，而不是画半块板或把它写成 schema 2。
+			// 创建，请更新"，而不是画半块板或把它写成当前版本。
 			return 0, fmt.Errorf("%w: board.schema = %d 比本进程支持的 %d 新（这块板由更新版本创建：升级客户端，本进程不会降级读写）",
 				ErrBoardSchemaNewer, schema, BoardSchema)
 		}
-		return 0, fmt.Errorf("%w: board.schema = %d，want %d 或 %d", ErrBoardInvalid, schema, BoardSchemaLegacy, BoardSchema)
+		return 0, fmt.Errorf("%w: board.schema = %d，want %d / %d / %d",
+			ErrBoardInvalid, schema, BoardSchemaLegacy, boardSchemaGroups, BoardSchema)
 	}
 }
 
@@ -545,7 +624,13 @@ func boardDocTail(dec *json.Decoder) error {
 	return nil
 }
 
-// decodeBoardDocShape 按 schema 选形状严格解码，并把 schema 1 归一成 schema 2 结构。
+// decodeBoardDocShape 按 schema 选形状严格解码，并把旧 schema 归一成当前结构。
+//
+// 三档各有各的闸：
+//   - schema 1：v1 形状（DisallowUnknownFields 天然拒掉 comments / groups / viewport…）；
+//   - schema 2：复用 BoardDoc，所以 comments 不再是"未知字段"——先探一次头部字段，
+//     出现即拒（见 rejectLegacyComments）；
+//   - schema 3：当前形状，全部字段都认。
 func decodeBoardDocShape(trimmed []byte, schema int) (BoardDoc, error) {
 	if schema == BoardSchemaLegacy {
 		var v1 boardDocV1
@@ -554,11 +639,45 @@ func decodeBoardDocShape(trimmed []byte, schema int) (BoardDoc, error) {
 		}
 		return v1.toDoc(), nil
 	}
+	if schema < BoardSchema {
+		if err := rejectLegacyComments(trimmed, schema); err != nil {
+			return BoardDoc{}, err
+		}
+	}
 	var doc BoardDoc
 	if err := decodeBoardStrict(trimmed, &doc); err != nil {
 		return BoardDoc{}, err
 	}
+	// 内存归一：解码出来的 Schema 是**源字节**的版本，而下游（board_ops 的 marshal、
+	// 前端 store）只认"当前版本"。不归一的话，一次 apply 会把 2 原样写回去。
+	doc.Schema = BoardSchema
+	if len(doc.Comments) == 0 {
+		// 空数组归一化成缺省：`"comments":[]` 与"没有 comments"必须是同一份文档，
+		// 否则"删掉最后一条评论"会留下一个空字段（契约 §2.2）。
+		doc.Comments = nil
+	}
 	return doc, nil
+}
+
+// rejectLegacyComments schema < 3 的文档里出现 `comments` 键 → 坏文档。
+//
+// 为什么必须单独探一次：schema 2 与 schema 3 共用 BoardDoc 解码，`comments` 是**已知**
+// 字段，DisallowUnknownFields 查不出来 —— 于是"老客户端/手写文档把 schema 3 字段塞进
+// schema 2"会静默通过，而那正是最该被拦下的形态（它声明自己是 2，内容却是 3）。
+//
+// 判据是**键存在**，不是"值非空"：`"comments": []`、`"comments": null` 一样拒。空数组
+// 尤其危险 —— 它看起来"什么都没写"，但一份 schema 2 文档根本不该有这个概念。
+func rejectLegacyComments(trimmed []byte, schema int) error {
+	var head map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &head); err != nil {
+		// 形状错误交给下面的严格解码报（这里的错会被它重复一遍，没必要自己编一句）。
+		return nil
+	}
+	if _, ok := head["comments"]; !ok {
+		return nil
+	}
+	return fmt.Errorf("%w: board.schema = %d 的文档不能带 comments（schema %d 才有；要么删掉它，要么把 schema 写成 %d）",
+		ErrBoardInvalid, schema, BoardSchema, BoardSchema)
 }
 
 // decodeBoardStrict 严格解码（未知字段即错）+ 尾随数据判定。
@@ -573,26 +692,26 @@ func decodeBoardStrict(trimmed []byte, v any) error {
 
 // schema1FieldError 给 schema 1 文档里的未知字段补一句"为什么"。
 //
-// 只对 unknown field 加提示：那种情况 99% 是"新客户端把 schema 2 字段写进了 schema 1
-// 文档"，而 encoding/json 只会说 unknown field "viewport" —— 不补这一句，用户会以为
+// 只对 unknown field 加提示：那种情况 99% 是"新客户端把旧 schema 没有的字段写进了
+// schema 1 文档"，而 encoding/json 只会说 unknown field "viewport" —— 不补这一句，用户会以为
 // 是自己少写了个逗号。
 func schema1FieldError(err error) error {
 	if !strings.Contains(err.Error(), "unknown field") {
 		return err
 	}
-	return fmt.Errorf("%w（schema 1 文档不能带 schema 2 字段：groups / artifact.viewport / artifact.label / variant；要么删掉它们，要么把 schema 写成 %d）",
+	return fmt.Errorf("%w（schema 1 文档不能带更新的字段：groups / comments / artifact.viewport / artifact.label / variant；要么删掉它们，要么把 schema 写成 %d）",
 		err, BoardSchema)
 }
 
-// boardDocV1 schema 1 的线上形状：除 schema 2 新增字段外与 BoardDoc 逐字段一致。
+// boardDocV1 schema 1 的线上形状：除 schema 2/3 新增字段外与 BoardDoc 逐字段一致。
 //
 // 为什么不复用 BoardDoc + 事后检查"有没有用到新字段"：DisallowUnknownFields 是对
 // **结构体字段表**判的，新字段在 BoardDoc 里存在就查不出来 —— `"viewport": null` 这种
 // "写了但等于没写"的文档会静默通过，而它正是"老客户端写坏新文档"的形态。单独一份 v1
-// 形状让 schema 1 文档里的任何 schema 2 字段都变成 unknown field。
+// 形状让 schema 1 文档里的任何新字段都变成 unknown field。
 //
-// 漂移方向是安全的：将来往 BoardNode 加字段时，忘了往这里加 = 该字段自动变成
-// "schema 2 专属"，而不是被 schema 1 文档悄悄使用。
+// 漂移方向是安全的：将来往 BoardNode / BoardDoc 加字段时，忘了往这里加 = 该字段自动
+// 变成"新版本专属"，而不是被 schema 1 文档悄悄使用。
 type boardDocV1 struct {
 	Schema   int            `json:"schema"`
 	Title    string         `json:"title,omitempty"`
@@ -625,7 +744,7 @@ type boardArtifactRefV1 struct {
 	Display    string `json:"display,omitempty"`
 }
 
-// toDoc schema 1 → schema 2 形状（内存升级：Groups 为空、节点视口/标签/坐标缺省）。
+// toDoc schema 1 → 当前 schema 形状（内存升级：Groups/Comments 为空、节点视口/标签/坐标缺省）。
 func (d boardDocV1) toDoc() BoardDoc {
 	out := BoardDoc{
 		Schema:   BoardSchema,
@@ -667,10 +786,10 @@ func (n boardNodeV1) toNode() BoardNode {
 	return out
 }
 
-// validateBoardDocShape 语义校验（与形状无关的那一半：schema 1/2 共用）。
+// validateBoardDocShape 语义校验（与形状无关的那一半：schema 1/2/3 共用）。
 //
-// 分开放的理由：解码是"形状"，这里是"文档自洽"。schema 1 升级出来的文档要过同一套
-// 自洽检查 —— 否则旧板里能夹带"悬空成员"之类只在 2 里才有意义的坏数据。
+// 分开放的理由：解码是"形状"，这里是"文档自洽"。旧 schema 升级出来的文档要过同一套
+// 自洽检查 —— 否则旧板里能夹带"悬空成员"之类只在新版本里才有意义的坏数据。
 func validateBoardDocShape(doc BoardDoc) error {
 	// nil 而不是空 slice：`"nodes": null` 与缺字段都落到这里。两者都不是数组，而前端
 	// 拿到 null 会崩在 `nodes.map`（与 whiteboard 的 elements 同一个坑）。
@@ -740,8 +859,81 @@ func validateBoardDocShape(doc BoardDoc) error {
 		}
 	}
 
+	// comments（schema 3）：只依赖自身，放在 groups 之前。
+	if err := validateBoardComments(doc.Comments); err != nil {
+		return err
+	}
+
 	// groups 放在最后：它要同时看节点侧（variant）与组侧（members），两边都解析完才判得动。
 	return validateBoardGroups(doc.Nodes, doc.Groups, ids)
+}
+
+// validateBoardComments 评论表的自洽（schema 3，契约 §2.2）。
+//
+// 只校验"这份文档说不说得清"，不校验业务偏好：NodeID 允许指向已删除的节点（评论记的是
+// 画布上的一个位置，删掉卡片不该让整块板保存失败），正文只 trim 前后空白，不做长度
+// 之外的改写（用户写的换行与缩进是他的排版）。
+func validateBoardComments(comments []BoardComment) error {
+	if len(comments) > boardMaxComments {
+		return fmt.Errorf("%w: board.comments %d 条，超过上限 %d",
+			ErrBoardInvalid, len(comments), boardMaxComments)
+	}
+	seen := make(map[string]bool, len(comments))
+	for i, c := range comments {
+		if !validBoardCommentID(c.ID) {
+			return fmt.Errorf("%w: board.comments[%d].id = %q 不合法（1..%d 个 [A-Za-z0-9_-]）",
+				ErrBoardInvalid, i, c.ID, boardMaxCommentIDLen)
+		}
+		if seen[c.ID] {
+			return fmt.Errorf("%w: board.comments[%d].id %q 与前面的评论重复（id 是编辑定位的唯一键）",
+				ErrBoardInvalid, i, c.ID)
+		}
+		seen[c.ID] = true
+		if !finite(c.X) || !finite(c.Y) ||
+			math.Abs(c.X) > boardMaxCommentCoord || math.Abs(c.Y) > boardMaxCommentCoord {
+			return fmt.Errorf("%w: board.comments[%d] 的钉点坐标非法（x/y 必须有限且 |v| ≤ %g，收到 %v/%v）",
+				ErrBoardInvalid, i, boardMaxCommentCoord, c.X, c.Y)
+		}
+		body := strings.TrimSpace(c.Body)
+		if body == "" {
+			return fmt.Errorf("%w: board.comments[%d].body 为空（评论必须有正文）", ErrBoardInvalid, i)
+		}
+		if n := len([]rune(body)); n > boardMaxCommentBodyRunes {
+			return fmt.Errorf("%w: board.comments[%d].body %d 个字符，超过上限 %d",
+				ErrBoardInvalid, i, n, boardMaxCommentBodyRunes)
+		}
+		if n := len([]rune(strings.TrimSpace(c.Author))); n > boardMaxCommentAuthorRunes {
+			return fmt.Errorf("%w: board.comments[%d].author %d 个字符，超过上限 %d",
+				ErrBoardInvalid, i, n, boardMaxCommentAuthorRunes)
+		}
+		if c.CreatedAt <= 0 {
+			return fmt.Errorf("%w: board.comments[%d].createdAt = %d，必须是 > 0 的 epoch 毫秒",
+				ErrBoardInvalid, i, c.CreatedAt)
+		}
+		if c.ResolvedAt != nil && *c.ResolvedAt <= 0 {
+			return fmt.Errorf("%w: board.comments[%d].resolvedAt = %d，必须是 > 0 的 epoch 毫秒（未解决就省掉这个字段）",
+				ErrBoardInvalid, i, *c.ResolvedAt)
+		}
+	}
+	return nil
+}
+
+// validBoardCommentID 评论 id 的形状：1..64 个 [A-Za-z0-9_-]。
+//
+// 为什么不用"非空即可"：id 会进 DOM 的 data 属性与 e2e 选择器（`[data-comment-id="…"]`），
+// 引号/空格/中文会让选择器直接失效；限制成这套字符集，前端拼选择器才是安全的。
+func validBoardCommentID(id string) bool {
+	if id == "" || len(id) > boardMaxCommentIDLen {
+		return false
+	}
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // checkBoardArtifactRef 引用本身的合法性（artifact 节点与 groups[].base 共用一份实现）。

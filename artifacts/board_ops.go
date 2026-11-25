@@ -126,7 +126,7 @@ func DecodeBoardOps(raw json.RawMessage) ([]BoardOp, error) {
 // ApplyBoardOps 把一组 BoardOp 应用到一份 Board 文档上（纯函数）。
 //
 // 契约：
-//   - raw 必须是一份合法的 BoardDoc（先过 DecodeBoardDoc：校验 + 归一成 schema 2；
+//   - raw 必须是一份合法的 BoardDoc（先过 DecodeBoardDoc：校验 + 归一成当前 schema；
 //     不合法 → error，fail closed，一条 op 都不试 —— 坏文档上做相对编辑只会得到
 //     另一份坏文档）；
 //   - 单条 op 的语义问题**不抛**，进 skipped（`ops[i] <op>: <原因>`），其余继续；
@@ -136,9 +136,9 @@ func DecodeBoardOps(raw json.RawMessage) ([]BoardOp, error) {
 //     失败返回 error，绝不把坏文档交给调用方；
 //   - 不 mutate raw，也不 mutate ops（节点里的 artifact 指针会深拷贝一份）。
 func ApplyBoardOps(raw []byte, ops []BoardOp) (out []byte, applied int, skipped []string, err error) {
-	// 解码一次同时完成两件事：校验 + 归一成 schema 2 形状（schema 1 板在内存里升级，
-	// 见 DecodeBoardDoc）。所以下面写出的新文档**总是 schema 2** —— 对一份旧板做一次
-	// 相对编辑就是一次升版，而内容不变（计划 §2.10 统一写 2）。
+	// 解码一次同时完成两件事：校验 + 归一成当前 schema 形状（schema 1 / 2 板在内存里
+	// 升级，见 DecodeBoardDoc）。所以下面写出的新文档**总是当前 schema** —— 对一份旧板
+	// 做一次相对编辑就是一次升版，而内容不变（计划 §2.10 统一写最新）。
 	doc, derr := DecodeBoardDoc(raw)
 	if derr != nil {
 		return nil, 0, nil, fmt.Errorf("现有 Board 不合法: %w", derr)
@@ -166,6 +166,10 @@ func ApplyBoardOps(raw []byte, ops []BoardOp) (out []byte, applied int, skipped 
 	if doc.Nodes == nil {
 		doc.Nodes = []BoardNode{}
 	}
+	// 显式写当前 schema：DecodeBoardDoc 已经归一过，但"apply 的输出一定是当前版本"是
+	// 这条路径的**契约**（bridge 的 apply 不走 prepareSave，出口只在这里）。少这一行，
+	// 哪天 decode 的归一被改动，apply 就会把旧版本号原样写回版本库。
+	doc.Schema = BoardSchema
 	out, merr := json.Marshal(doc)
 	if merr != nil {
 		return nil, 0, skipped, fmt.Errorf("%w: 序列化失败: %v", ErrBoardOpInvalid, merr)
