@@ -2,7 +2,8 @@ package artifacts
 
 // design_manifest.go —— Design type 的结构约定（§17.2 / 实施计划 §2）。
 //
-// 磁盘布局（产物根 = `boards/` 的父目录）：
+// 磁盘布局（产物根 = `boards/` 的父目录）：现状是 `<ws>/artifacts/<name>/`，
+// 全局库之后是 `<全局根>/<slug>/`（少一层 `artifacts/`，§1）。
 //
 //	artifacts/<name>/
 //	  design.json          画板清单（默认板、顺序、标题）

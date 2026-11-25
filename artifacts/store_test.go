@@ -144,6 +144,245 @@ func TestArtifactIDDerivesFromWSKeyAndEntry(t *testing.T) {
 	}
 }
 
+// 全局坐标系（GLOBAL_ARTIFACTS_MIGRATION_2026-11-24 §2）：id 只由 entry 派生，
+// **与工作区无关**；同一个 entry 在所有工作区/窗口里是同一个产物。
+func TestNewArtifactIDForEntry(t *testing.T) {
+	entry := "landing/index.html"
+	id := NewArtifactIDForEntry(entry)
+	if !strings.HasPrefix(string(id), "art_") || len(id) != len("art_")+8 {
+		t.Fatalf("全局 ArtifactID 形如 art_<8hex>，实际 %q", id)
+	}
+	// 归一化后同一个坐标必须同一个 id（`.//`、尾随空格都是"看起来没变"的写法差异）。
+	for _, same := range []string{"landing/./index.html", "landing//index.html", " landing/index.html ", `landing\index.html`} {
+		if got := NewArtifactIDForEntry(same); got != id {
+			t.Fatalf("NewArtifactIDForEntry(%q) = %q，应与 %q 的 %q 相同", same, got, entry, id)
+		}
+	}
+	if NewArtifactIDForEntry("landing/main.html") == id {
+		t.Fatal("不同 entry 拿到了同一个全局 id")
+	}
+	// 它必须与旧派生**不同**：否则一个 entry 上两份坐标系的记录会互相当成对方。
+	if NewArtifactIDForEntry(entry) == NewArtifactID("ws-a", entry) {
+		t.Fatal("全局派生与工作区派生撞了（坐标系必须是两套键）")
+	}
+}
+
+// ——————————————————— 全局坐标系（Phase 1，§2） ———————————————————
+
+// globalScope 把一次测试发布标成全局坐标系（id 只由 entry 派生）。
+func globalScope(req *PublishRequest) { req.Scope = ScopeGlobal }
+
+// 同一个 entry 从两个工作区发布：同一个 id、来源工作区保留第一位发布者、版本递增。
+func TestGlobalScopeSharesIDAcrossWorkspaces(t *testing.T) {
+	s := newStore(t)
+	entry := "landing/index.html"
+	aA, vA := publish(t, s, "ws-a", entry, map[string]string{entry: "<h1>A</h1>"}, globalScope)
+	if aA.ID != NewArtifactIDForEntry(entry) {
+		t.Fatalf("ScopeGlobal 的 id 应由 entry 派生: got %q want %q", aA.ID, NewArtifactIDForEntry(entry))
+	}
+	if aA.WSKey != "ws-a" || vA.Version != 1 {
+		t.Fatalf("首次全局发布: ws=%q v=%d want ws-a v1", aA.WSKey, vA.Version)
+	}
+	// 第二个工作区发同一个 entry：同一个产物、新版本、来源不覆盖（§2）。
+	aB, vB := publish(t, s, "ws-b", entry, map[string]string{entry: "<h1>B</h1>"}, globalScope)
+	if aB.ID != aA.ID {
+		t.Fatalf("跨工作区发布同一个 entry 得到了不同 id: %q vs %q", aB.ID, aA.ID)
+	}
+	if vB.Version != 2 || aB.Latest != 2 {
+		t.Fatalf("跨工作区发布应落在同一个产物的新版本上: v=%d latest=%d", vB.Version, aB.Latest)
+	}
+	if aB.WSKey != "ws-a" {
+		t.Fatalf("来源工作区应保留第一位的发布者，实际 %q", aB.WSKey)
+	}
+	// 旧坐标系逐字不变：同 entry 不同 wsKey → 不同 id（Phase 1 不切换任何调用点）。
+	wA, _ := publish(t, s, "ws-a", "legacy/index.html", map[string]string{"legacy/index.html": "x"})
+	if wA.ID != NewArtifactID("ws-a", "legacy/index.html") {
+		t.Fatalf("ScopeWorkspace（零值）的 id 必须还是旧的派生: %q", wA.ID)
+	}
+	wB, _ := publish(t, s, "ws-b", "legacy/index.html", map[string]string{"legacy/index.html": "x"})
+	if wB.ID == wA.ID {
+		t.Fatal("旧坐标系里两个工作区的同名产物共用了 id（wsKey 隔离被破坏）")
+	}
+}
+
+// ListAll 跨来源工作区；List(wsKey) 保留为"按来源工作区筛选"（§3）。
+func TestListAllSpansWorkspaces(t *testing.T) {
+	s := newStore(t)
+	aA, _ := publish(t, s, "ws-a", "landing/index.html", map[string]string{"landing/index.html": "<h1/>"}, globalScope)
+	aB, _ := publish(t, s, "ws-b", "notes/index.md", map[string]string{"notes/index.md": "# n"})
+
+	all, err := s.ListAll()
+	if err != nil {
+		t.Fatalf("ListAll: %v", err)
+	}
+	ids := map[ArtifactID]bool{}
+	for _, a := range all {
+		ids[a.ID] = true
+	}
+	if len(all) != 2 || !ids[aA.ID] || !ids[aB.ID] {
+		t.Fatalf("ListAll 应跨工作区列出两条，实际 %+v", all)
+	}
+	// 排序口径与 List 一致：updated desc、id asc。
+	for i := 1; i < len(all); i++ {
+		if all[i-1].UpdatedAt.Before(all[i].UpdatedAt) {
+			t.Fatalf("ListAll 未按 updated desc 排序: %v", all)
+		}
+		if all[i-1].UpdatedAt.Equal(all[i].UpdatedAt) && all[i-1].ID > all[i].ID {
+			t.Fatalf("ListAll 同时间戳未按 id asc 排序: %v", all)
+		}
+	}
+	// 旧 List 仍按**来源**过滤：全局产物只出现在第一位发布者的桶里（§3 的已知口径）。
+	listA, err := s.List("ws-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listA) != 1 || listA[0].ID != aA.ID {
+		t.Fatalf("List(ws-a) 应只有来源是 ws-a 的那条，实际 %+v", listA)
+	}
+	listB, err := s.List("ws-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listB) != 1 || listB[0].ID != aB.ID {
+		t.Fatalf("List(ws-b) 应只有来源是 ws-b 的那条，实际 %+v", listB)
+	}
+	// 从 ws-b 再发 ws-a 的全局产物：来源不覆盖，桶也不变。
+	publish(t, s, "ws-b", "landing/index.html", map[string]string{"landing/index.html": "<h1>2</h1>"}, globalScope)
+	if got, err := s.List("ws-b"); err != nil || len(got) != 1 || got[0].ID != aB.ID {
+		t.Fatalf("跨工作区发布会污染来源分桶: %+v (err %v)", got, err)
+	}
+}
+
+// LookupEntry：全局 entry 反查，热路径靠 L1、冷启动靠 L2 分片，删除后必须消失。
+func TestLookupEntryAcrossColdStart(t *testing.T) {
+	root := filepath.Join(t.TempDir(), ".artifacts")
+	s, err := Open(root, WithGCInterval(0))
+	if err != nil {
+		t.Fatalf("Open(%s): %v", root, err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	entry := "landing/index.html"
+	a, _ := publish(t, s, "ws-a", entry, map[string]string{entry: "<h1/>"}, globalScope)
+	if id, ok := s.LookupEntry(entry); !ok || id != a.ID {
+		t.Fatalf("L1 LookupEntry = %q,%v want %q", id, ok, a.ID)
+	}
+	if _, ok := s.LookupEntry("landing/missing.html"); ok {
+		t.Fatal("不存在的 entry 不应命中")
+	}
+	// 归一化后同一坐标：调用方多写一层 `./` 不该查不到。
+	if id, ok := s.LookupEntry("./landing/index.html"); !ok || id != a.ID {
+		t.Fatalf("LookupEntry 应归一化 entry: %q,%v want %q", id, ok, a.ID)
+	}
+
+	// 冷路径：清掉 L1 的 byEntry，只剩 L2 分片（模拟"另一实例刚 publish"）。
+	s.mu.Lock()
+	s.byEntry = map[string]ArtifactID{}
+	s.mu.Unlock()
+	if id, ok := s.LookupEntry(entry); !ok || id != a.ID {
+		t.Fatalf("L2 分片 LookupEntry = %q,%v want %q", id, ok, a.ID)
+	}
+
+	// 冷启动（新建实例）：index.json + journal 回放后照样命中（byEntry 必须被 load 维护）。
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := Open(root, WithGCInterval(0))
+	if err != nil {
+		t.Fatalf("重新 Open: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	if id, ok := reopened.LookupEntry(entry); !ok || id != a.ID {
+		t.Fatalf("冷启动 LookupEntry = %q,%v want %q", id, ok, a.ID)
+	}
+	// 旧入口在同一个实例上不受影响（两套坐标并存）。
+	if id, ok3 := reopened.LookupPath("ws-a", entry); !ok3 || id != a.ID {
+		t.Fatalf("LookupPath 仍应可用: %q,%v want %q", id, ok3, a.ID)
+	}
+	// 删除后 L1 与 L2 都要失效，否则管理页会点开一个已经不存在的产物。
+	if err := reopened.Delete(a.ID, false, nil); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, ok := reopened.LookupEntry(entry); ok {
+		t.Fatal("删除后 LookupEntry 仍命中")
+	}
+}
+
+// 分片文件被写成 `null`（合法 JSON → nil map）时不能让下一次 publish 崩掉进程：
+// 分片是磁盘上的派生数据，用户/脚本改坏它是可预期的。
+func TestNullShardDoesNotPanicOnPublish(t *testing.T) {
+	s := newStore(t)
+	entry := "landing/index.html"
+	// 两套分片都写成 null：旧坐标系的 bypath + 全局的 byentry。
+	publish(t, s, "ws-a", entry, map[string]string{entry: "<h1>1</h1>"}, globalScope)
+	for _, p := range []string{
+		s.shardPath("ws-a", entry),
+		s.entryShardPath(entry),
+	} {
+		if err := os.WriteFile(p, []byte("null"), 0o600); err != nil {
+			t.Fatalf("写坏分片 %s: %v", p, err)
+		}
+	}
+	// 不 panic 且确实写回了：两套分片都能再读出一个键。
+	publish(t, s, "ws-a", entry, map[string]string{entry: "<h1>2</h1>"}, globalScope)
+	if shard, err := s.readShard("ws-a", entry); err != nil || len(shard) != 1 {
+		t.Fatalf("bypath 分片没被重写: %v %v", shard, err)
+	}
+	if shard, err := s.readEntryShard(entry); err != nil || len(shard) != 1 {
+		t.Fatalf("byentry 分片没被重写: %v %v", shard, err)
+	}
+}
+
+// 全局 entry 分片只由全局发布写：ScopeWorkspace 的发布不新增任何文件（Phase 1 的
+// 加性保证），因此另一个实例的 LookupEntry 冷路径看不到旧坐标系的产物。
+func TestLookupEntrySkipsWorkspaceScopeColdPath(t *testing.T) {
+	s := newStore(t)
+	entry := "legacy/index.html"
+	a, _ := publish(t, s, "ws-a", entry, map[string]string{entry: "x"}) // 不带 Scope
+	s.mu.Lock()
+	s.byEntry = map[string]ArtifactID{}
+	s.mu.Unlock()
+	if id, ok := s.LookupEntry(entry); ok {
+		t.Fatalf("旧坐标系的产物不该出现在全局 entry 分片里，实际命中 %q（%q）", id, a.ID)
+	}
+}
+
+// 启动对账（reconcile）从磁盘收编的产物也必须进 byEntry：索引丢了靠 meta.json 收编，
+// 这条路径不经过 publish —— 漏一处维护就是"重启后按路径找不到产物"。
+func TestLookupEntryAfterReconcileAdoption(t *testing.T) {
+	root := filepath.Join(t.TempDir(), ".artifacts")
+	s, err := Open(root, WithGCInterval(0))
+	if err != nil {
+		t.Fatalf("Open(%s): %v", root, err)
+	}
+	entry := "landing/index.html"
+	a, _ := publish(t, s, "ws-a", entry, map[string]string{entry: "<h1/>"}, globalScope)
+	// 模拟"索引丢了、磁盘还在"：不写快照就关，再把 index / journal / L2 分片都删掉。
+	crashStore(t, s)
+	for _, p := range []string{filepath.Join(root, indexFile), filepath.Join(root, journalFile), filepath.Join(root, byEntryDir)} {
+		if err := os.RemoveAll(p); err != nil {
+			t.Fatalf("删 %s: %v", p, err)
+		}
+	}
+	reopened, err := Open(root, WithGCInterval(0))
+	if err != nil {
+		t.Fatalf("重新 Open: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	waitAudit(t, reopened)
+
+	// 只剩 <id>/meta.json：L1 与 L2 都空，必须是由 reconcile 收编后建起来的索引。
+	reopened.mu.RLock()
+	got, ok := reopened.byEntry[entry]
+	reopened.mu.RUnlock()
+	if !ok || got != a.ID {
+		t.Fatalf("收编后 byEntry[%q] = %q,%v want %q", entry, got, ok, a.ID)
+	}
+	if id, ok := reopened.LookupEntry(entry); !ok || id != a.ID {
+		t.Fatalf("收编后 LookupEntry = %q,%v want %q", id, ok, a.ID)
+	}
+}
+
 // ——————————————————————————— 隔离与去重 ———————————————————————————
 
 // wsKey 隔离：两个工作区里同名同内容的两份产物必须**互不可见**（§20.1「wsKey 隔离」）。

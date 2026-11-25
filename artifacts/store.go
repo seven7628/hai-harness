@@ -2,11 +2,13 @@ package artifacts
 
 // store.go 版本库的磁盘形态（§5.3）与唯一写序（§5.7）。
 //
-// 目录（root = `<ws>/.artifacts`）：
+// 目录（root = 调用方给的版本库根：现状是 `<ws>/.artifacts`，迁移后是全局根
+// `$HOME/.go-code/artifacts`，见 paths.go）：
 //
 //	index.json                    # 快照，journal 超过阈值时压缩生成
 //	index.journal                 # 追加日志，每行一条 JSON，启动时回放
 //	idx/bypath/<sha1%256>.json    # L2 反向索引分片（冷启动只读一个分片）
+//	idx/byentry/<sha1%256>.json   # L2 全局 entry 分片（键不含 wsKey，只有全局发布写）
 //	<id>/meta.json                # 产物元信息
 //	<id>/v<N>/manifest.json       # 版本清单
 //	<id>/v<N>/cover.webp          # 管理页封面（不进版本哈希）
@@ -51,7 +53,8 @@ const (
 	metaFile     = "meta.json"
 	manifestFile = "manifest.json"
 	blobsDir     = "blobs"
-	byPathDir    = "idx/bypath" // 只用 / 拼：它是磁盘契约，不跟平台分隔符走
+	byPathDir    = "idx/bypath"  // 只用 / 拼：它是磁盘契约，不跟平台分隔符走
+	byEntryDir   = "idx/byentry" // 全局坐标系的 L2 分片（键不含 wsKey）
 	scratchDir   = "scratch"
 )
 
@@ -77,13 +80,33 @@ const (
 	gcBudget          = 200 * time.Millisecond
 )
 
+// PublishScope 一次发布的**坐标系**，决定产物 id 由什么派生。
+//
+// 零值是 ScopeWorkspace：Phase 1 只多这一个开关，既有调用点不传 Scope，行为逐字不变。
+// 迁移后（Phase 2）bridge 统一传 ScopeGlobal，那时一个 entry 全局只有一个产物。
+type PublishScope int
+
+const (
+	// ScopeWorkspace 旧坐标系：id = sha256(wsKey\0entry)，产物按工作区归属（§5.2）。
+	ScopeWorkspace PublishScope = iota
+	// ScopeGlobal 全局坐标系：id = sha256(entry)，WSKey 降级为**来源工作区**。
+	//
+	// 跨工作区发布同一个 entry 得到同一个 id：第一次发布者的 WSKey 被保留（provenance
+	// 不覆盖），版本号在同一个产物上递增。
+	ScopeGlobal
+)
+
 // PublishRequest 一次发布：把"产物区当前内容"落成一个版本。
 //
-// Files 的键是**工作区相对 posix 路径**（与 entry 同一坐标系），值直接是文件字节 ——
-// 版本库自己做哈希与去重，调用方不需要（也不应该）先算哈希，否则两处哈希实现迟早漂移。
+// Files 的键与 Entry 同一坐标系（现状：工作区相对 posix 路径；迁移后：全局根相对），
+// 值直接是文件字节 —— 版本库自己做哈希与去重，调用方不需要（也不应该）先算哈希，
+// 否则两处哈希实现迟早漂移。
 type PublishRequest struct {
-	WSKey      string
-	Entry      string
+	WSKey string
+	Entry string
+	// Scope 坐标系（零值 ScopeWorkspace）。ScopeGlobal 时 WSKey 只作为**来源工作区**
+	// 记录，不参与 id 派生、也不再是归属判定。
+	Scope      PublishScope
 	Type       string
 	Title      string
 	Files      map[string][]byte
@@ -147,7 +170,10 @@ func WithGCInterval(d time.Duration) Option {
 	}
 }
 
-// Store 一个版本库实例（一个 `<ws>/.artifacts` 一个）。
+// Store 一个版本库实例（一个版本库根一个：现状 `<ws>/.artifacts`，迁移后全局根）。
+//
+// 同一个根被两个进程/两个实例同时打开时，各自的 L1 只反映"自己写过的 + 启动时读到的"
+// —— 反向查找因此必须有 L2 分片兜底（见 LookupPath / LookupEntry）。
 //
 // 并发模型：
 //   - s.mu（RWMutex）保护 L1 内存索引；读路径只用 RLock，写路径末尾才取 Lock；
@@ -172,6 +198,13 @@ type Store struct {
 	byID   map[ArtifactID]*Artifact
 	byWS   map[string]map[ArtifactID]struct{}
 	byPath map[string]ArtifactID // wsKey + "\x00" + entry
+	// byEntry 全局坐标系的 L1 反向索引：entry → id（不含 wsKey，§2）。
+	//
+	// 维护点与 byPath 完全一致（indexPut/indexDelete，于是 load/journal/reconcile/publish/
+	// delete 全覆盖）：只改 LookupEntry 而不维护它，冷启动（index.json + journal 回放）
+	// 与热路径就会给出两个答案。同一个 entry 上有多个工作区派生的记录时按
+	// preferEntryID 的规则选，与插入顺序无关。
+	byEntry map[string]ArtifactID
 	// touched 本次启动里"回放/收编"触碰到的产物 id：这些的磁盘状态**确定变过**，
 	// 是后台对账的第一优先级（它们才可能"磁盘领先于索引"）。
 	touched   map[ArtifactID]struct{}
@@ -242,6 +275,7 @@ func Open(root string, opts ...Option) (*Store, error) {
 		byID:         map[ArtifactID]*Artifact{},
 		byWS:         map[string]map[ArtifactID]struct{}{},
 		byPath:       map[string]ArtifactID{},
+		byEntry:      map[string]ArtifactID{},
 		corrupt:      map[string]bool{},
 		locks:        map[ArtifactID]*sync.Mutex{},
 		inflight:     map[ArtifactID]int{},
@@ -253,7 +287,7 @@ func Open(root string, opts ...Option) (*Store, error) {
 	for _, o := range opts {
 		o(s)
 	}
-	for _, d := range []string{abs, filepath.Join(abs, blobsDir), filepath.Join(abs, byPathDir), filepath.Join(abs, scratchDir)} {
+	for _, d := range []string{abs, filepath.Join(abs, blobsDir), filepath.Join(abs, byPathDir), filepath.Join(abs, byEntryDir), filepath.Join(abs, scratchDir)} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return nil, fmt.Errorf("artifacts: create %s: %w", d, err)
 		}
@@ -333,6 +367,10 @@ func (s *Store) Root() string { return s.root }
 //
 // 排序口径固定为 updated desc、id asc：管理页默认就是"最近改过的在上面"，
 // 把排序放在库里（而不是只由命令面做）保证不同调用方看到同一个顺序。
+//
+// 全局库之后它只承担"按**来源工作区**筛选"这一个职责（§3）：产物不再归属于某个
+// 工作区，跨工作区的列表请用 ListAll —— 同一个全局产物只会出现在第一次发布它的
+// 工作区桶里。
 func (s *Store) List(wsKey string) ([]Artifact, error) {
 	if strings.TrimSpace(wsKey) == "" {
 		return nil, errors.New("artifacts: wsKey is empty")
@@ -346,13 +384,36 @@ func (s *Store) List(wsKey string) ([]Artifact, error) {
 		}
 	}
 	s.mu.RUnlock()
+	sortArtifacts(out)
+	return out, nil
+}
+
+// ListAll 列**所有**产物（跨来源工作区），排序口径与 List 完全一致。
+//
+// 这是全局库里管理页/工具面的主路径：一个用户只有一份产物库，列表不再按工作区分桶。
+// 返回的 Artifact.WSKey 是来源工作区，UI 用它显示来源标记（§2/§4）。
+func (s *Store) ListAll() ([]Artifact, error) {
+	s.mu.RLock()
+	out := make([]Artifact, 0, len(s.byID))
+	for _, a := range s.byID {
+		out = append(out, *a)
+	}
+	s.mu.RUnlock()
+	sortArtifacts(out)
+	return out, nil
+}
+
+// sortArtifacts 管理页的固定排序：updated desc、id asc。
+//
+// 放在库里而不是命令面：list 有多个入口（命令面/工具面/管理页），各排各的迟早不一致，
+// 而"顺序不同"在 UI 上就是"同一个列表看起来变了"。
+func sortArtifacts(out []Artifact) {
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
 			return out[i].UpdatedAt.After(out[j].UpdatedAt)
 		}
 		return out[i].ID < out[j].ID
 	})
-	return out, nil
 }
 
 // Get 取单个产物元信息（不存在返回 ErrArtifactNotFound，调用方据此给 NOT_FOUND 而不是空对象）。
@@ -370,6 +431,9 @@ func (s *Store) Get(id ArtifactID) (Artifact, error) {
 //
 // 为什么要 L2：跨进程/冷启动时 L1 可能还没载到这条记录（例如另一实例刚 publish），
 // 而"这个路径是哪个产物"是管理页与文件卡片的第一个问题，不能靠扫目录回答。
+//
+// 全局库之后这个入口属于**旧坐标系**（键含 wsKey）：它仍然只回答"这个工作区里的这个
+// 路径"，跨工作区/全局的身份问题走 LookupEntry。
 func (s *Store) LookupPath(wsKey, relPath string) (ArtifactID, bool) {
 	rel, err := NormalizeRel(relPath)
 	if err != nil {
@@ -387,6 +451,42 @@ func (s *Store) LookupPath(wsKey, relPath string) (ArtifactID, bool) {
 		return "", false
 	}
 	id, ok := shard[key]
+	if !ok || id == "" {
+		return "", false
+	}
+	return id, true
+}
+
+// LookupEntry 按**全局根相对** entry 找产物 id：先 L1（byEntry），未命中再读 L2 分片。
+//
+// 与 LookupPath 的分工（迁移期两套坐标并存，这不是冗余）：
+//   - LookupPath(wsKey, rel) 是旧坐标系，键含工作区，工作区派生的产物都能查；
+//   - LookupEntry(rel) 是全局坐标系，键不含工作区 —— Phase 2 的"这个路径是哪个产物"
+//     一律走它，因为全局库里同一个 entry 在任意工作区都必须是同一个 id（§2）。
+//
+// 为什么 L1 未命中还要读 L2：同一份库可能被两个实例打开（两个窗口），对方刚 publish
+// 时本实例的 L1 还没这条记录，而"按路径找产物"不能靠扫目录回答（§5.6）。
+//
+// 已知边界（Phase 1）：entry 分片只由**全局发布**写（见 publishWith）。工作区派生的
+// 产物在同一个 entry 上可能有多条（不同 wsKey 不同 id），写进全局分片只会互相覆盖，
+// 还会把 LookupEntry 指向一条不属于全局坐标系的记录。所以"另一个实例刚做过
+// ScopeWorkspace 发布"时这里读不到它 —— Phase 2 全量 ScopeGlobal 之后不存在这种数据。
+func (s *Store) LookupEntry(entry string) (ArtifactID, bool) {
+	rel, err := NormalizeRel(entry)
+	if err != nil {
+		return "", false
+	}
+	s.mu.RLock()
+	if id, ok := s.byEntry[rel]; ok && id != "" {
+		s.mu.RUnlock()
+		return id, true
+	}
+	s.mu.RUnlock()
+	shard, err := s.readEntryShard(rel)
+	if err != nil {
+		return "", false
+	}
+	id, ok := shard[rel]
 	if !ok || id == "" {
 		return "", false
 	}
@@ -566,13 +666,27 @@ func kindForStamp(info *StampInfo) string {
 	return KindSnapshot
 }
 
+// artifactIDFor 一次发布的产物 id：坐标系是唯一分歧点。
+//
+// 单独一个函数而不是在 publishWith 里写 if/else：按 id 反查"这次发布会落在哪个产物"
+// 的地方不止一处（PublishCollected 的 type 兜底、Phase 2 的宿主侧预检），两处各写一遍
+// 就会有一处忘记看 Scope，表现为"发布成功但更新的是另一个产物"。
+func artifactIDFor(scope PublishScope, wsKey, entry string) ArtifactID {
+	if scope == ScopeGlobal {
+		return NewArtifactIDForEntry(entry)
+	}
+	return NewArtifactID(wsKey, entry)
+}
+
 func (s *Store) publishWith(req PublishRequest, pre *publishPre) (Artifact, ArtifactVersion, error) {
 	if s.isClosed() {
 		return Artifact{}, ArtifactVersion{}, ErrStoreClosed
 	}
 	wsKey := strings.TrimSpace(req.WSKey)
 	if wsKey == "" {
-		return Artifact{}, ArtifactVersion{}, errors.New("artifacts: publish requires wsKey (every artifact must be workspace-scoped)")
+		// 两种坐标系都需要它，但含义不同：ScopeWorkspace 是**归属键**（进 id），
+		// ScopeGlobal 是**来源工作区**（只做 provenance/审计，不进 id）。
+		return Artifact{}, ArtifactVersion{}, errors.New("artifacts: publish requires wsKey (ownership key, or source workspace for global scope)")
 	}
 	entry, err := NormalizeRel(req.Entry)
 	if err != nil {
@@ -603,7 +717,9 @@ func (s *Store) publishWith(req PublishRequest, pre *publishPre) (Artifact, Arti
 	if declaredBy == "" {
 		declaredBy = DeclaredByTool
 	}
-	id := NewArtifactID(wsKey, entry)
+	// 坐标系决定 id（§2 的唯一分歧点）：ScopeGlobal 之后一个 entry 全局只有一个产物，
+	// WSKey 只记来源工作区；ScopeWorkspace 逐字保持旧的 sha256(wsKey\0entry) 派生。
+	id := artifactIDFor(req.Scope, wsKey, entry)
 
 	unlock := s.lockID(id)
 	defer unlock()
@@ -826,7 +942,16 @@ func (s *Store) publishWith(req PublishRequest, pre *publishPre) (Artifact, Arti
 	s.indexPut(&art)
 	s.mu.Unlock()
 
-	s.writeShard(wsKey, entry, id)
+	// 分片键用 art.WSKey 而不是调用方传的 wsKey：ScopeGlobal 里两者可能不同
+	// （第二次以后发布的是别的工作区），而 L1 的 byPath 也是按 art.WSKey 建的 ——
+	// 两边不一致，冷启动就会查不到热路径能查到的 id。旧坐标系下两者恒等。
+	s.writeShard(art.WSKey, entry, id)
+	// 全局 entry 分片只在"id 由 entry 派生"时写（见 LookupEntry 的已知边界）：
+	// 工作区派生的产物写进去只会覆盖别人的键，还会让全局入口指向旧坐标系的记录。
+	// 副作用是**好消息**：ScopeWorkspace 的发布不新增任何文件，磁盘形态逐字不变。
+	if id == NewArtifactIDForEntry(entry) {
+		s.writeEntryShard(entry, id)
+	}
 	s.clearCorrupt(id, art.Latest)
 
 	// ⑧ 版本已可见之后的收尾（墓碑落盘）。失败只记日志：版本已经提交，把一次成功的
@@ -976,6 +1101,7 @@ func (s *Store) Delete(id ArtifactID, deleteFiles bool, removeSource func(rel st
 	s.mu.Unlock()
 
 	s.dropShard(art.WSKey, art.Entry)
+	s.dropEntryShard(art.Entry, id)
 	// blob 回收走统一的 mark-sweep（引用计数为 0 才删）；预算内跑不完就留给后台。
 	// 先退掉自己的在途写登记，否则这轮 GC 会被我们自己挡住（sweep 见到在途写就整轮放弃）。
 	endWrite()
@@ -1314,10 +1440,13 @@ func pathKey(wsKey, rel string) string { return wsKey + "\x00" + rel }
 func corruptKey(id ArtifactID, v int) string { return string(id) + "\x00" + fmt.Sprint(v) }
 
 func (s *Store) indexPut(a *Artifact) {
-	if old := s.byID[a.ID]; old != nil && old.Entry != a.Entry {
-		delete(s.byPath, pathKey(old.WSKey, old.Entry))
-	}
+	old := s.byID[a.ID]
 	s.byID[a.ID] = a
+	if old != nil && old.Entry != a.Entry {
+		delete(s.byPath, pathKey(old.WSKey, old.Entry))
+		// entry 变了（防御性分支）：旧 entry 的代表 id 可能就指着这条记录，必须重算。
+		s.reindexEntry(old.Entry)
+	}
 	bucket := s.byWS[a.WSKey]
 	if bucket == nil {
 		bucket = map[ArtifactID]struct{}{}
@@ -1325,6 +1454,7 @@ func (s *Store) indexPut(a *Artifact) {
 	}
 	bucket[a.ID] = struct{}{}
 	s.byPath[pathKey(a.WSKey, a.Entry)] = a.ID
+	s.indexEntry(a)
 }
 
 func (s *Store) indexDelete(id ArtifactID) {
@@ -1340,6 +1470,61 @@ func (s *Store) indexDelete(id ArtifactID) {
 		}
 	}
 	delete(s.byPath, pathKey(a.WSKey, a.Entry))
+	if s.byEntry[a.Entry] == id {
+		// 同一个 entry 上可能还挂着另一条记录（Phase 1 里两个工作区各自的产物）：
+		// 直接删掉 byEntry 会让它在热路径上凭空消失，所以重算而不是删。
+		s.reindexEntry(a.Entry)
+	}
+}
+
+// indexEntry 把一条记录挂进 byEntry（全局 entry → id）。
+//
+// 同一个 entry 上可能有多条记录（Phase 1 的工作区派生 id 之间会撞 entry）。选谁必须
+// **与插入顺序无关** —— 否则热路径（按 publish 顺序）与冷启动（按 journal/meta 顺序）
+// 会给出不同的答案，表现为"重启前后按路径找到的产物变了"：
+//  1. id 由 entry 派生（全局坐标系）的记录优先：那才是全局库里的正统身份；
+//  2. 其余按 id 字典序取最小：稳定、可复现。
+func (s *Store) indexEntry(a *Artifact) {
+	if cur, ok := s.byEntry[a.Entry]; ok && !preferEntryID(a.ID, cur, a.Entry) {
+		return
+	}
+	s.byEntry[a.Entry] = a.ID
+}
+
+// preferEntryID next 是否比 cur 更应该代表这个 entry（规则见 indexEntry）。
+func preferEntryID(next, cur ArtifactID, entry string) bool {
+	if next == cur {
+		return false
+	}
+	global := NewArtifactIDForEntry(entry)
+	if cur == global {
+		return false
+	}
+	if next == global {
+		return true
+	}
+	return next < cur
+}
+
+// reindexEntry 重算一个 entry 的代表 id（删除/改 entry 之后必须重算，O(制品数)）。
+//
+// 只在删除这类低频路径上走全表：publish 走 indexEntry 的增量判定，不能让每条
+// journal 回放都变成 O(n²)。
+func (s *Store) reindexEntry(entry string) {
+	best := ArtifactID("")
+	for _, a := range s.byID {
+		if a.Entry != entry {
+			continue
+		}
+		if best == "" || preferEntryID(a.ID, best, entry) {
+			best = a.ID
+		}
+	}
+	if best == "" {
+		delete(s.byEntry, entry)
+		return
+	}
+	s.byEntry[entry] = best
 }
 
 func (s *Store) markCorrupt(id ArtifactID, v int) {
@@ -1455,6 +1640,11 @@ func (s *Store) readShard(wsKey, rel string) (map[string]ArtifactID, error) {
 		s.logf("artifacts: shard %s is corrupt (%v), treating as empty", s.shardPath(wsKey, rel), err)
 		return map[string]ArtifactID{}, nil
 	}
+	if out == nil {
+		// `null` 是合法 JSON，反序列化后 map 是 nil —— 下一个 shard[key] = id 就是
+		// 赋值给 nil map 的 panic。坏文件不该让 publish 崩掉进程。
+		out = map[string]ArtifactID{}
+	}
 	return out, nil
 }
 
@@ -1493,6 +1683,85 @@ func (s *Store) dropShard(wsKey, entry string) {
 	}
 	if err := s.writeAtomic(s.shardPath(wsKey, entry), b); err != nil {
 		s.logf("artifacts: drop shard entry %s: %v", entry, err)
+	}
+}
+
+// ——————————————— L2 全局 entry 分片（键不含 wsKey，§2） ———————————————
+
+// entryShardIndex 分片号 = sha1(entry)[0]（与 bypath 同一手法：冷启动只读一个分片）。
+func entryShardIndex(entry string) int {
+	sum := sha1.Sum([]byte(entry))
+	return int(sum[0])
+}
+
+// entryShardPath 分片文件：`idx/byentry/<n>.json`，内容是 {entry: id}。
+//
+// 为什么不复用 idx/bypath 换个空 wsKey：两套分片的键空间不同（一个含 `\x00` 分隔的
+// wsKey，一个只有 entry），混在同一批文件里，后续的清理/迁移脚本没法从文件名判断
+// 里面装的是哪一套坐标。
+func (s *Store) entryShardPath(entry string) string {
+	return filepath.Join(s.root, byEntryDir, fmt.Sprintf("%d.json", entryShardIndex(entry)))
+}
+
+func (s *Store) readEntryShard(entry string) (map[string]ArtifactID, error) {
+	out := map[string]ArtifactID{}
+	b, err := os.ReadFile(s.entryShardPath(entry))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return nil, err
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		// 派生数据：坏了就当空，下次全局 publish 重写（与 readShard 同一取舍）。
+		s.logf("artifacts: entry shard %s is corrupt (%v), treating as empty", s.entryShardPath(entry), err)
+		return map[string]ArtifactID{}, nil
+	}
+	if out == nil {
+		// `null` 是合法 JSON：反序列化会把 map 置成 nil，而"往 nil map 写"是 panic。
+		// 分片是磁盘上的派生数据，谁手改坏了都不该让 publish 崩掉进程。
+		out = map[string]ArtifactID{}
+	}
+	return out, nil
+}
+
+// writeEntryShard 更新 entry 分片。失败只记日志：L1 是权威，L2 只是冷启动加速。
+func (s *Store) writeEntryShard(entry string, id ArtifactID) {
+	shard, err := s.readEntryShard(entry)
+	if err != nil {
+		s.logf("artifacts: read entry shard for %s: %v", entry, err)
+		return
+	}
+	shard[entry] = id
+	b, err := json.Marshal(shard)
+	if err != nil {
+		s.logf("artifacts: marshal entry shard for %s: %v", entry, err)
+		return
+	}
+	if err := s.writeAtomic(s.entryShardPath(entry), b); err != nil {
+		s.logf("artifacts: write entry shard for %s: %v", entry, err)
+	}
+}
+
+// dropEntryShard 删掉一个 entry（只在这个分片确实指向 id 时才动它）。
+//
+// 为什么先比对 id：同一个 entry 上可能有另一条记录（旧坐标系）在用这个键，
+// 删 A 时顺手把 B 的键删掉，会让 B 在冷启动路径上凭空消失。
+func (s *Store) dropEntryShard(entry string, id ArtifactID) {
+	shard, err := s.readEntryShard(entry)
+	if err != nil {
+		return
+	}
+	if cur, ok := shard[entry]; !ok || cur != id {
+		return
+	}
+	delete(shard, entry)
+	b, err := json.Marshal(shard)
+	if err != nil {
+		return
+	}
+	if err := s.writeAtomic(s.entryShardPath(entry), b); err != nil {
+		s.logf("artifacts: drop entry shard %s: %v", entry, err)
 	}
 }
 

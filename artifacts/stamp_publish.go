@@ -118,7 +118,7 @@ func (s *Store) PublishCollected(req PublishRequest, closureRoot string) (Artifa
 	// 扩展名推断。否则重发布一个 design 产物会在这里走 Publish（非 stamp）分支，
 	// 闭包虽已递归，但新版本没有 data-nid，画板身份直接断掉。
 	if typ == "" && req.WSKey != "" && req.Entry != "" {
-		if cur, err := s.Get(NewArtifactID(req.WSKey, req.Entry)); err == nil {
+		if cur, err := s.Get(artifactIDFor(req.Scope, req.WSKey, req.Entry)); err == nil {
 			typ = cur.Type
 		}
 	}
