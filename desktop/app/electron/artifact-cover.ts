@@ -49,7 +49,7 @@ async function exists(p: string): Promise<boolean> {
 /**
  * captureArtifactCover 把一个产物的入口页面截成封面写进 outPath。
  *
- * outPath 必须由调用方给（`<ws>/.artifacts/<id>/v<N>/cover.png`）：主进程**不猜**产物 id 与
+ * outPath 必须由调用方给（`<globalRoot>/<id>/v<N>/cover.png`）：主进程**不猜**产物 id 与
  * 版本号，那双份事实源迟早会漂（§5.3 的目录语义只认 Go 侧的版本库）。
  */
 export async function captureArtifactCover(req: {

@@ -40,9 +40,9 @@ import (
 )
 
 const (
-	desktopEntry = "artifacts/canvas-desktop/index.html"
-	phoneEntry   = "artifacts/canvas-phone/index.html"
-	boardEntry   = "artifacts/canvas-fullpage/board.json"
+	desktopEntry = "canvas-desktop/index.html"
+	phoneEntry   = "canvas-phone/index.html"
+	boardEntry   = "canvas-fullpage/board.json"
 
 	// 页面几何（CSS px）。三块定高相加 = 文档高度，页面里没有任何依赖字体的行高，
 	// 所以 scrollHeight 是精确值 —— e2e 才能断言 naturalHeight === documentHeight × dpr。
@@ -54,8 +54,8 @@ const (
 	// 页面高度**按断点分档**：同一份源码在 393 宽下是 2600，在 >= 600 宽下是 1400。
 	// 因此「换预设 / ⌥ 拖宽」之后整页图的高度必然变 —— 这是"重新排版过"的硬证据，
 	// 拉伸旧图是造不出另一种高度的。
-	deviceEntry      = "artifacts/canvas-device/index.html"
-	deviceBoardEntry = "artifacts/canvas-device/board.json"
+	deviceEntry      = "canvas-device/index.html"
+	deviceBoardEntry = "canvas-device/board.json"
 
 	deviceTopStrip    = 16
 	deviceHeadCap     = 84
@@ -261,12 +261,24 @@ type deviceOut struct {
 	BottomColor string            `json:"bottomColor"`
 }
 
+// globalRoot 全局产物库根（e2e 的 HOME 是临时的，天然隔离）。
+func globalRoot() string {
+	root, err := artifacts.DefaultGlobalRoot()
+	if err != nil {
+		fail(err)
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		fail(err)
+	}
+	return root
+}
+
 func openStore(ws string) (*artifacts.Store, string) {
 	wsKey := ws
 	if real, err := filepath.EvalSymlinks(ws); err == nil {
 		wsKey = real
 	}
-	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	st, err := artifacts.Open(globalRoot())
 	if err != nil {
 		fail(err)
 	}
@@ -285,15 +297,15 @@ func seedDevice(wsArg string) {
 	st, wsKey := openStore(ws)
 	defer st.Close()
 
-	if err := writeFile(ws, deviceEntry, []byte(devicePage())); err != nil {
+	if err := writeFile(globalRoot(), deviceEntry, []byte(devicePage())); err != nil {
 		fail(err)
 	}
-	files, info, err := artifacts.CollectClosure(ws, deviceEntry, artifacts.TypeHTML)
+	files, info, err := artifacts.CollectClosure(globalRoot(), deviceEntry, artifacts.TypeHTML)
 	if err != nil {
 		fail(err)
 	}
 	page, pageVer, err := st.PublishCollected(artifacts.PublishRequest{
-		WSKey: wsKey, Entry: deviceEntry, Type: artifacts.TypeHTML,
+		WSKey: wsKey, Scope: artifacts.ScopeGlobal, Entry: deviceEntry, Type: artifacts.TypeHTML,
 		Title: "Device Fixture · 响应式页面", Files: files, DeclaredBy: "e2e",
 	}, info.Root)
 	if err != nil {
@@ -317,15 +329,15 @@ func seedDevice(wsArg string) {
 	if err := artifacts.ValidateBoardDoc(raw); err != nil {
 		fail(fmt.Errorf("%s: %w", deviceBoardEntry, err))
 	}
-	if err := writeFile(ws, deviceBoardEntry, raw); err != nil {
+	if err := writeFile(globalRoot(), deviceBoardEntry, raw); err != nil {
 		fail(err)
 	}
-	boardFiles, boardInfo, err := artifacts.CollectClosure(ws, deviceBoardEntry, artifacts.TypeBoard)
+	boardFiles, boardInfo, err := artifacts.CollectClosure(globalRoot(), deviceBoardEntry, artifacts.TypeBoard)
 	if err != nil {
 		fail(err)
 	}
 	boardArt, boardVer, err := st.PublishCollected(artifacts.PublishRequest{
-		WSKey: wsKey, Entry: deviceBoardEntry, Type: artifacts.TypeBoard,
+		WSKey: wsKey, Scope: artifacts.ScopeGlobal, Entry: deviceBoardEntry, Type: artifacts.TypeBoard,
 		Title: "设备视口", Files: boardFiles, DeclaredBy: "e2e",
 	}, boardInfo.Root)
 	if err != nil {
@@ -388,15 +400,15 @@ func seed(wsArg string) {
 	pages := []fixture{desktopFixture(), phoneFixture()}
 	published := make(map[string]seeded, len(pages))
 	for _, f := range pages {
-		if err := writeFile(ws, f.entry, []byte(f.page())); err != nil {
+		if err := writeFile(globalRoot(), f.entry, []byte(f.page())); err != nil {
 			fail(err)
 		}
-		files, info, err := artifacts.CollectClosure(ws, f.entry, artifacts.TypeHTML)
+		files, info, err := artifacts.CollectClosure(globalRoot(), f.entry, artifacts.TypeHTML)
 		if err != nil {
 			fail(err)
 		}
 		art, ver, err := st.PublishCollected(artifacts.PublishRequest{
-			WSKey: wsKey, Entry: f.entry, Type: artifacts.TypeHTML,
+			WSKey: wsKey, Scope: artifacts.ScopeGlobal, Entry: f.entry, Type: artifacts.TypeHTML,
 			Title: f.title, Files: files, DeclaredBy: "e2e",
 		}, info.Root)
 		if err != nil {
@@ -442,15 +454,15 @@ func seed(wsArg string) {
 	if err := artifacts.ValidateBoardDoc(raw); err != nil {
 		fail(fmt.Errorf("%s: %w", boardEntry, err))
 	}
-	if err := writeFile(ws, boardEntry, raw); err != nil {
+	if err := writeFile(globalRoot(), boardEntry, raw); err != nil {
 		fail(err)
 	}
-	boardFiles, boardInfo, err := artifacts.CollectClosure(ws, boardEntry, artifacts.TypeBoard)
+	boardFiles, boardInfo, err := artifacts.CollectClosure(globalRoot(), boardEntry, artifacts.TypeBoard)
 	if err != nil {
 		fail(err)
 	}
 	boardArt, boardVer, err := st.PublishCollected(artifacts.PublishRequest{
-		WSKey: wsKey, Entry: boardEntry, Type: artifacts.TypeBoard,
+		WSKey: wsKey, Scope: artifacts.ScopeGlobal, Entry: boardEntry, Type: artifacts.TypeBoard,
 		Title: "全页快照画布", Files: boardFiles, DeclaredBy: "e2e",
 	}, boardInfo.Root)
 	if err != nil {
@@ -485,12 +497,9 @@ func seed(wsArg string) {
 //
 // 输出里同时带 sourceSchema（工作区源码树那份 board.json 的 schema）：bridge 保存时写的是
 // 它，e2e 用它证明「没有降级写回 schema 1」。
-func readBack(wsArg, boardID, entry string) {
-	ws, err := filepath.Abs(wsArg)
-	if err != nil {
-		fail(err)
-	}
-	root := filepath.Join(ws, ".artifacts", boardID)
+func readBack(_ string, boardID, entry string) {
+	artRoot := globalRoot()
+	root := filepath.Join(artRoot, boardID)
 	var meta struct {
 		Latest int `json:"latest"`
 	}
@@ -510,7 +519,7 @@ func readBack(wsArg, boardID, entry string) {
 	if !ok || len(hash) < 2 {
 		fail(fmt.Errorf("v%d 里没有 %s", meta.Latest, entry))
 	}
-	raw, err := os.ReadFile(filepath.Join(ws, ".artifacts", "blobs", hash[:2], hash))
+	raw, err := os.ReadFile(filepath.Join(artRoot, "blobs", hash[:2], hash))
 	if err != nil {
 		fail(err)
 	}
@@ -591,8 +600,8 @@ func readBack(wsArg, boardID, entry string) {
 		"nodes":   ns,
 		"groups":  doc.Groups,
 	}
-	// 源码树那份（产品保存时写的就是它）：schema 也是 2 才算没降级。
-	if srcRaw, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(entry))); err == nil {
+	// 全局源码树那份（产品保存时写的就是它）：schema 也是 2 才算没降级。
+	if srcRaw, err := os.ReadFile(filepath.Join(artRoot, filepath.FromSlash(entry))); err == nil {
 		var src docWire
 		if json.Unmarshal(srcRaw, &src) == nil {
 			out["sourceSchema"] = src.Schema
@@ -616,8 +625,8 @@ func readJSON(p string, dst any) error {
 	return nil
 }
 
-func writeFile(ws, rel string, raw []byte) error {
-	abs := filepath.Join(ws, filepath.FromSlash(rel))
+func writeFile(root, rel string, raw []byte) error {
+	abs := filepath.Join(root, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}

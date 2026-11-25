@@ -28,7 +28,7 @@ import (
 
 // 产物布局（工作区相对 posix，与 manifest 键同一坐标系）。
 const (
-	designEntry = "artifacts/studio/boards/home.html"
+	designEntry = "studio/boards/home.html"
 	designTitle = "Studio E2E"
 )
 
@@ -40,7 +40,7 @@ const (
 // body 上的 data-board 是给 e2e 的页面标记：切板后从**页面自己**读它，
 // 证明屏幕上真的是那块板，而不是只看 URL。
 var seedFiles = map[string]string{
-	"artifacts/studio/index.html": `<!doctype html>
+	"studio/index.html": `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -55,11 +55,11 @@ var seedFiles = map[string]string{
 </body>
 </html>
 `,
-	"artifacts/studio/design.json": `{"schema":1,"default_board":"home","boards":[{"id":"home","title":"Home"},{"id":"pricing","title":"Pricing"}]}
+	"studio/design.json": `{"schema":1,"default_board":"home","boards":[{"id":"home","title":"Home"},{"id":"pricing","title":"Pricing"}]}
 `,
-	"artifacts/studio/design-system.json": `{"schema":1,"tokens":{"color":{"bg":"#0d1117","fg":"#e6edf3","accent":"#7aa2f7","danger":"#f85149"},"spacing":{"sm":"8px","md":"16px"},"radius":{"md":"8px"},"font":{"body":"14px/1.6 -apple-system, sans-serif"}}}
+	"studio/design-system.json": `{"schema":1,"tokens":{"color":{"bg":"#0d1117","fg":"#e6edf3","accent":"#7aa2f7","danger":"#f85149"},"spacing":{"sm":"8px","md":"16px"},"radius":{"md":"8px"},"font":{"body":"14px/1.6 -apple-system, sans-serif"}}}
 `,
-	"artifacts/studio/boards/home.html": `<!doctype html>
+	"studio/boards/home.html": `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -75,7 +75,7 @@ var seedFiles = map[string]string{
 </body>
 </html>
 `,
-	"artifacts/studio/boards/pricing.html": `<!doctype html>
+	"studio/boards/pricing.html": `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -91,7 +91,7 @@ var seedFiles = map[string]string{
 </body>
 </html>
 `,
-	"artifacts/studio/boards/assets/app.css": `body { margin: 0; font-family: var(--font-body); background: var(--color-bg); color: var(--color-fg); }
+	"studio/boards/assets/app.css": `body { margin: 0; font-family: var(--font-body); background: var(--color-bg); color: var(--color-fg); }
 .board { padding: var(--spacing-md); }
 .hero { color: var(--color-accent); }
 `,
@@ -110,9 +110,17 @@ func main() {
 	if real, err := filepath.EvalSymlinks(ws); err == nil {
 		wsKey = real
 	}
+	// 全局产物库（e2e 的 HOME 是临时的，天然隔离到 $TMP/.go-code/artifacts）。
+	root, err := artifacts.DefaultGlobalRoot()
+	if err != nil {
+		fail(err)
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		fail(err)
+	}
 	// ① 源码落盘（顺序不重要：闭包收集读的是磁盘）。
 	for rel, body := range seedFiles {
-		abs := filepath.Join(ws, filepath.FromSlash(rel))
+		abs := filepath.Join(root, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 			fail(err)
 		}
@@ -121,11 +129,11 @@ func main() {
 		}
 	}
 	// ② 递归闭包（design = 产物根下递归；boards/assets/ 与两个 json 必须在同一版里）。
-	files, info, err := artifacts.CollectClosure(ws, designEntry, artifacts.TypeDesign)
+	files, info, err := artifacts.CollectClosure(root, designEntry, artifacts.TypeDesign)
 	if err != nil {
 		fail(err)
 	}
-	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	st, err := artifacts.Open(root)
 	if err != nil {
 		fail(err)
 	}
@@ -133,6 +141,7 @@ func main() {
 	// ③ 唯一写序：stamping 在版本号确定之后、任何 blob 之前（PublishStamped 内部）。
 	art, ver, err := st.PublishStamped(artifacts.PublishRequest{
 		WSKey:      wsKey,
+		Scope:      artifacts.ScopeGlobal,
 		Entry:      designEntry,
 		Type:       artifacts.TypeDesign,
 		Title:      designTitle,
@@ -149,7 +158,7 @@ func main() {
 		fileSet[p] = ""
 	}
 	boards := artifacts.BoardsFromFiles(fileSet)
-	if m, err := artifacts.ParseDesignManifest([]byte(seedFiles["artifacts/studio/design.json"])); err == nil {
+	if m, err := artifacts.ParseDesignManifest([]byte(seedFiles["studio/design.json"])); err == nil {
 		boards = artifacts.MergeDesignManifest(boards, m)
 	} else {
 		fail(err)

@@ -136,7 +136,7 @@ func (s *artifactTools) boardApplyBase() tools.BaseTool {
 									"properties": map[string]any{
 										"artifactId": tools.Str("Artifact id (\"art_…\")."),
 										"version":    tools.Map{"type": "integer", "minimum": 1, "description": "Artifact version this node pins (must be > 0)."},
-										"entry":      tools.Str("Entry path inside the artifact (e.g. \"artifacts/landing/index.html\")."),
+										"entry":      tools.Str("Entry path inside the artifact, globally relative to the artifacts root (e.g. \"landing/index.html\")."),
 										"display":    tools.Str("Optional render hint: snapshot (default) | live | design."),
 									},
 								},

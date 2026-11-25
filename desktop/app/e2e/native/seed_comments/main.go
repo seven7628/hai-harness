@@ -23,7 +23,7 @@ import (
 	"github.com/seven7628/hai-harness/artifacts"
 )
 
-const boardEntry = "artifacts/board-comments/board.json"
+const boardEntry = "board-comments/board.json"
 
 type seeded struct {
 	ID      string `json:"id"`
@@ -60,7 +60,15 @@ func seed(wsArg string) {
 	if real, err := filepath.EvalSymlinks(ws); err == nil {
 		wsKey = real
 	}
-	st, err := artifacts.Open(filepath.Join(ws, ".artifacts"))
+	// 全局产物库（e2e 的 HOME 是临时的，天然隔离到 $TMP/.go-code/artifacts）。
+	root, err := artifacts.DefaultGlobalRoot()
+	if err != nil {
+		fail(err)
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		fail(err)
+	}
+	st, err := artifacts.Open(root)
 	if err != nil {
 		fail(err)
 	}
@@ -93,10 +101,10 @@ func seed(wsArg string) {
 	if err := artifacts.ValidateBoardDoc(raw); err != nil {
 		fail(fmt.Errorf("%s: %w", boardEntry, err))
 	}
-	if err := writeFile(ws, boardEntry, raw); err != nil {
+	if err := writeFile(root, boardEntry, raw); err != nil {
 		fail(err)
 	}
-	files, info, err := artifacts.CollectClosure(ws, boardEntry, artifacts.TypeBoard)
+	files, info, err := artifacts.CollectClosure(root, boardEntry, artifacts.TypeBoard)
 	if err != nil {
 		fail(err)
 	}
@@ -119,12 +127,12 @@ func seed(wsArg string) {
 // readBack 按 board_get 的**同一读序**把文档读回来：meta.json 的 latest → v<N>/manifest.json
 // 的 files 表 → blobs/<hash>。刻意不 artifacts.Open：e2e 运行时 bridge 正开着同一个版本库，
 // Open 会重放 journal（那是写路径的一部分），只读验收工具不该参与别人的日志重放。
-func readBack(wsArg, boardID, entry string) {
-	ws, err := filepath.Abs(wsArg)
+func readBack(_ string, boardID, entry string) {
+	artRoot, err := artifacts.DefaultGlobalRoot()
 	if err != nil {
 		fail(err)
 	}
-	root := filepath.Join(ws, ".artifacts", boardID)
+	root := filepath.Join(artRoot, boardID)
 	var meta struct {
 		Latest int `json:"latest"`
 	}
@@ -144,7 +152,7 @@ func readBack(wsArg, boardID, entry string) {
 	if !ok || len(hash) < 2 {
 		fail(fmt.Errorf("v%d 里没有 %s", meta.Latest, entry))
 	}
-	raw, err := os.ReadFile(filepath.Join(ws, ".artifacts", "blobs", hash[:2], hash))
+	raw, err := os.ReadFile(filepath.Join(artRoot, "blobs", hash[:2], hash))
 	if err != nil {
 		fail(err)
 	}
@@ -193,7 +201,12 @@ func readBack(wsArg, boardID, entry string) {
 		"comments":    comments,
 	}
 	// 源码树那份（产品保存时写的就是它）：schema 也是 3 才算没降级。
-	if srcRaw, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(entry))); err == nil {
+	// 源码在全局根下（entry 全局相对）。
+	srcRoot, rerr := artifacts.DefaultGlobalRoot()
+	if rerr != nil {
+		fail(rerr)
+	}
+	if srcRaw, err := os.ReadFile(filepath.Join(srcRoot, filepath.FromSlash(entry))); err == nil {
 		var src struct {
 			Schema int `json:"schema"`
 		}
@@ -221,8 +234,8 @@ func readJSON(p string, dst any) error {
 	return json.Unmarshal(raw, dst)
 }
 
-func writeFile(ws, rel string, raw []byte) error {
-	abs := filepath.Join(ws, filepath.FromSlash(rel))
+func writeFile(root, rel string, raw []byte) error {
+	abs := filepath.Join(root, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}

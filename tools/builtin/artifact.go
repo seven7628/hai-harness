@@ -789,7 +789,7 @@ func (s *artifactTools) editBase() tools.BaseTool {
 				"items": tools.Map{
 					"type": "object",
 					"properties": map[string]any{
-						"file":    tools.Str("File to edit: workspace-relative (\"artifacts/report/index.html\"), relative to the entry directory (\"index.html\"), or relative to the artifact root (\"boards/home.html\" for design artifacts)."),
+						"file":    tools.Str("File to edit: globally relative to the artifacts root (\"landing/index.html\"), relative to the entry directory (\"index.html\"), or relative to the artifact root (\"boards/home.html\" for design artifacts). Absolute paths under the artifacts root are accepted too."),
 						"old_str": tools.Str("Exact text to replace; must appear exactly once in the file."),
 						"new_str": tools.Str("Replacement text (may be empty to delete old_str)."),
 					},
@@ -976,7 +976,7 @@ type artifactExportTool struct {
 func (s *artifactTools) exportBase() tools.BaseTool {
 	return tools.BaseTool{
 		Name_: "artifact_export",
-		Description_: "Export a stored artifact VERSION to a file under .artifacts/exports/ and return its absolute path. " +
+		Description_: "Export a stored artifact VERSION to a file under the global artifacts root's exports/ directory and return its absolute path. " +
 			"Read-only: it works from the version snapshot, never from the workspace source (edits on disk after publish do not appear). " +
 			"format=html gives one self-contained file with local assets inlined; format=markdown is lossy for non-Markdown entries and reports why in warnings; " +
 			"format=zip packs exactly the snapshot files (no verify screenshots or cover). " +
