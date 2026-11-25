@@ -549,8 +549,21 @@ export type ArtifactSort = 'updated' | 'created' | 'title' | 'version'
 export interface ArtifactListItem {
   id: string
   title: string
-  /** 入口文件，**相对工作区**（§13.3 入口优先级选出来的那一个）。 */
+  /**
+   * 入口文件，**相对全局产物根**（`<slug>/...`，§13.3 入口优先级选出来的那一个）。
+   *
+   * 迁移前这里是"相对工作区"（`artifacts/<slug>/...`）。拼绝对路径只认回执里的
+   * `root`（`root + '/' + entry`），**不要**再拿当前 workspace 拼 —— 全局库里的产物
+   * 可能来自另一个工作区，拼出来是一条不存在的路径。
+   */
   entry: string
+  /**
+   * 来源工作区（绝对路径）：第一次发布这条产物的工作区。
+   *
+   * 可空：老 bridge 不回这个字段，或产物是在"没打开项目"的全局上下文里发布的 ——
+   * 两种都是"来源未知"，UI 显示为未知而不是编一个当前工作区出来。
+   */
+  workspace?: string
   /** 类型枚举（§6.8 能力矩阵：html/pdf/image/markdown/data/text/react…）。 */
   type: string
   /** 最新版本号；与 versions[].version 对齐。 */
@@ -582,7 +595,13 @@ export interface ArtifactVerify {
 }
 
 export interface ArtifactListRequest {
-  workspace: string
+  /**
+   * **来源筛选**（可选）：给了只看"第一次发布者是这个工作区"的产物，不给 = 全量。
+   *
+   * 全局库之后列表**默认不带** workspace —— 带上就等于"只看当前项目"，用户会以为
+   * 别的项目里发布的产物丢了。Phase 2 的 bridge 按此语义实现（不再要求 workspace）。
+   */
+  workspace?: string
   q?: string
   type?: string
   sort?: ArtifactSort
@@ -595,6 +614,13 @@ export interface ArtifactListReply {
   items?: ArtifactListItem[]
   total?: number
   nextCursor?: string
+  /**
+   * 全局产物根（绝对路径）。`items[].entry` 是**相对它**的路径。
+   *
+   * 缺省 = 老 bridge（工作区库时代）：这时没有可靠的绝对路径可拼，UI 显示 entry
+   * 本身，**不要**退回"当前 workspace + entry"。
+   */
+  root?: string
   /** 当前工作区不可写（只读挂载 / 非本地工作区）：管理页显示只读细条，写动作按钮禁用。 */
   readonly?: boolean
   error?: string
@@ -604,6 +630,11 @@ export interface ArtifactListReply {
 export interface ArtifactGetReply {
   ok: boolean
   artifact?: ArtifactListItem
+  /**
+   * 全局产物根（绝对路径）：与 `ArtifactListReply.root` 同一契约。详情抽屉要显示
+   * 源码路径时只认它（`artifact.entry` 是全局相对）。
+   */
+  root?: string
   versions?: ArtifactVersionItem[]
   files?: { path: string; size: number }[]
   /** design 版本里的画板（D3-A Slice 1；非 design 为空数组）。 */
