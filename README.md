@@ -51,8 +51,14 @@ Electron/React desktop client — as a reference for what an embedding host look
 
 Both screenshots are the bundled desktop client running against its built-in **mock event stream** — no
 API key, no real session data. The client ships an English/Chinese UI (screenshots show the Chinese
-locale); the layout is left rail (workspaces, sessions, skills, cron, settings), narrative + tool
-cards in the middle, and a right panel that hosts trace, todos, tasks and file previews.
+locale); the layout is a left rail, narrative + tool cards in the middle, and a right panel that hosts
+trace, todos, tasks and file previews.
+
+The left rail carries seven object types, not just chats: **agents & groups · workspaces · sessions ·
+canvas sessions · background tasks · plugin projects · artifacts/skills/cron/settings**. They are laid
+out as collapsible groups inside **one** scroll owner (a sticky workspace header, one `overflow-y`), so
+adding a new object type never means "one more block stacking up". Visual rules — design tokens, the
+single-scroll rule, collapse persistence, state encoding — are in [`AGENTS.md`](AGENTS.md).
 
 ## Why HAI Harness
 
@@ -435,6 +441,10 @@ Issues and pull requests are welcome. A few ground rules that keep this codebase
    the harness has a wide blast radius.
 5. **Do not commit secrets or machine-specific paths.** Provider keys, session logs and absolute home
    paths must not appear in code, tests or docs.
+6. **UI changes follow the design system, not local taste.** New surfaces use the tokens in
+   `desktop/app/src/index.css` (`--paper-*`, `--ink-*`, `--cinnabar*`, `--radius`, `--ease`) instead of
+   the legacy `--bg/--surface/--text-*` aliases; the left rail keeps **one** scroll owner; collapse
+   state is persisted. The details (and the verification scripts to run) live in [`AGENTS.md`](AGENTS.md).
 
 ## Contact
 

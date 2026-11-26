@@ -4,7 +4,7 @@ import { useAppStore, titleKey, MAX_WORKSPACE_PINS, MAX_SESSION_PINS } from '../
 import ConfirmModal from './ConfirmModal'
 import WorkspaceFiles from './WorkspaceFiles'
 import HaiLogo from './HaiLogo'
-import { ChevronDown, Plus, FolderPlus, FolderIcon, FolderOpenIcon, SessionPlus, PinIcon, Sparkles, Gear, SessionIcon, PanelLeft, Clock, MoreIcon, PluginIcon, LayersIcon } from './icons'
+import { ChevronDown, Plus, FolderPlus, FolderIcon, FolderOpenIcon, SessionPlus, PinIcon, Sparkles, Gear, SessionIcon, PanelLeft, Clock, MoreIcon, PluginIcon, LayersIcon, CanvasIcon } from './icons'
 // 虚拟 Project（插件）的判据/分组：与 store、插件分组渲染共用同一份纯函数
 // （virtual 标记 + 插件 home 路径特征），左栏不再各写一次 p.virtual。
 import { isVirtualProject, pluginProjectLabel, realProjects, splitPluginProjects } from '../lib/pluginProjects'
@@ -16,6 +16,8 @@ import { AgentTree } from './AgentTree'
 import { Bot } from './icons'
 import { useHubStore } from '../hub/useHubStore'
 import HubSidebar from '../hub/HubSidebar'
+import RailGroup from './RailGroup'
+import { byRecentDesc, loadLeftPanelState, saveLeftPanelState, singleOpenGroup, toggleGroupAccordion } from '../lib/leftPanelState'
 import { accentOfAgent, accentOfGroup } from '../hub/agentAccent'
 
 // 工作区行内操作（查看文件/置顶/新建/删除）需要的最小面板宽度：低于它就收成一个「⋯」溢出菜单。
@@ -56,6 +58,15 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
   // 真实项目保持原顺序、原折叠状态；插件组排在它们之后，空则整组隐藏。
   const realList = realProjects(projects)
   const pluginGroups = splitPluginProjects(projects)
+  // 插件总数（分组头计数）与**产物会话**（跨工作区的画布会话，按最近活跃排序）。
+  //
+  // 产物会话属于文档（一个产物 = 一个会话），入口本该在画布上；这里给一个"全部产物会话"
+  // 的抽屉，是因为用户也可能想直接从左栏回到某块画的对话。它**不**参与普通会话的 5 条
+  // 名额，也不塞进工作区树里 —— 两者归属不同（见 AGENTS.md §4 第 6 条）。
+  const pluginCount = pluginGroups.installed.length + pluginGroups.uninstalled.length
+  const canvasRows = byRecentDesc(
+    projects.flatMap((p) => (p.sessions ?? []).filter((x) => x.canvasArtifact).map((x) => ({ ...x, path: p.path }))),
+  )
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const titleOverrides = useAppStore((s) => s.titleOverrides)
   const newSession = useAppStore((s) => s.newSession)
@@ -95,10 +106,23 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
   // 左栏运行点据此点亮。busySids 只在这些转移点变更 → 流式 chunk 不重渲左栏。
   const busySids = useAppStore((s) => s.busySids)
   const pinnedWorkspaceCount = projects.filter((p) => p.pinned).length
-  // 每个项目的展开状态（默认：活跃项目/有会话的项目展开）
-  const [open, setOpen] = useState<Record<string, boolean>>({})
-  // 每个工作区是否「展示更多」（默认收起：只显示 pinned + 最近补足共 5 条）
-  const [more, setMore] = useState<Record<string, boolean>>({})
+  // 每个项目的展开状态（默认：活跃工作区展开）+ 每个工作区的「展示更多」。
+  //
+  // 两张表都从 localStorage 水合、变更即回写（lib/leftPanelState）：以前是纯组件 state，
+  // 刷新/重启就丢，而且折叠再展开会把「展开更多」重置回 5 条。两者**正交**，所以分表存。
+  const [open, setOpen] = useState<Record<string, boolean>>(() => loadLeftPanelState().open)
+  const [more, setMore] = useState<Record<string, boolean>>(() => loadLeftPanelState().more)
+  useEffect(() => { saveLeftPanelState({ open }) }, [open])
+  useEffect(() => { saveLeftPanelState({ more }) }, [more])
+  // 上区抽屉（插件 / 产物会话）：**手风琴**，同一时间只开一个。
+  //
+  // 这是"工作区不被顶没"的硬保证：两个抽屉各自可以塞几十行会话，同时展开就会把
+  // 工作区树压到一个会话行。单开一个 + 内容区内部滚动（CSS 限高），最坏情况也只吃掉
+  // 一个抽屉的高度。
+  // 加载时收敛成"最多一个展开"：手风琴只在点击时生效，历史数据里可能是两个都 true。
+  const [groups, setGroups] = useState<Record<string, boolean>>(() => singleOpenGroup(loadLeftPanelState().groups))
+  useEffect(() => { saveLeftPanelState({ groups }) }, [groups])
+  const toggleGroup = (id: string): void => setGroups((g) => toggleGroupAccordion(g, id))
   const toggleSessionPin = useAppStore((s) => s.toggleSessionPin)
   // 「添加工作区」下拉展开
   const [addOpen, setAddOpen] = useState(false)
@@ -234,6 +258,164 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
           {/* Hub 左侧段：智能体/群组列表 + 全历史搜索，始终位于「工作区」之上；
               限高 38vh 内部滚动，工作区树仍占据下方剩余空间。 */}
           <HubSidebar />
+          {/* 上区（默认折叠）：插件 / 产物会话。
+              两行分组头 ≈ 60px，把高度还给下面的工作区树；点开才展开（内容区限高 30vh）。
+              这是 AGENTS.md §4 第 5 条的落地：新增对象类型 = 一个分组头，不是新版块。 */}
+          {pluginCount > 0 && (
+            <RailGroup
+              title={t('left.plugins')}
+              count={pluginCount}
+              open={groups.plugins === true}
+              onToggle={() => toggleGroup('plugins')}
+            >
+            {/* —— 插件分组（虚拟 Project）——
+                插件 = 一个虚拟 Project：图标 + 「插件」徽标，会话行与真实项目完全同构。
+                只提供「新建会话 / 删除会话」：pin/files/git/删除工作区对插件 home 都没有
+                意义（§4.6 第 6 条）。已卸载（installed:false）单独一个子组，只读 —— 可打开、
+                可删会话，不给新建。空则整组隐藏。 */}
+            {pluginGroups.installed.length + pluginGroups.uninstalled.length > 0 && (
+              <div className="plugin-projects">
+                {([
+                  { key: 'installed', title: pluginGroups.uninstalled.length ? t('left.pluginsInstalled') : '', list: pluginGroups.installed },
+                  { key: 'uninstalled', title: pluginGroups.uninstalled.length ? t('left.pluginsUninstalled') : '', list: pluginGroups.uninstalled },
+                ] as const).map((group) => group.list.length === 0 ? null : (
+                  <div key={group.key} className="plugin-sub">
+                    {group.title && <div className="left-sub-title sub">{group.title}</div>}
+                    {group.list.map((p) => {
+                      const pathOpen = isOpen(p.path)
+                      const activeProject = p.path === workspace
+                      const readonly = p.installed === false
+                      const label = pluginProjectLabel(p)
+                      const firstId = p.sessions[0]?.id
+                      const openProject = () => {
+                        exitHub()
+                        setOpen((o) => ({ ...o, [p.path]: true }))
+                        // 行点击 = 打开该插件的第一个会话；还没有会话 = 直接新建（已卸载只读，不建）。
+                        if (firstId) setActiveSession(firstId, p.path)
+                        else if (!readonly) createSessionIn(p.path)
+                      }
+                      return (
+                        <div key={p.path} className={`ws-group plugin-group ${pathOpen ? 'open' : ''}`}>
+                          <div
+                            className={`ws-head plugin ${activeProject ? 'active' : ''} ${narrow ? 'narrow' : ''}`}
+                            title={p.path}
+                            onClick={openProject}
+                          >
+                            <button
+                              className="ws-chev"
+                              aria-label={pathOpen ? t('left.collapse') : t('left.expand')}
+                              aria-expanded={pathOpen}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setOpen((o) => ({ ...o, [p.path]: !pathOpen }))
+                              }}
+                            >
+                              <ChevronDown className="chev" />
+                            </button>
+                            <span className="ws-ic">
+                              {/* manifest 的 icon 是**目录内相对路径**（icon.svg），不是 emoji：
+                                  直接当文本画就是用户看到的「icon.svg」四个字。emoji（老回执）
+                                  仍走文本分支，读不到图时退回 PluginIcon。 */}
+                              {p.icon && !isPluginAssetPath(p.icon) ? (
+                                <span className="plugin-icon" aria-hidden="true">{p.icon}</span>
+                              ) : (
+                                <PluginAssetIcon pluginId={p.pluginId} icon={p.icon} fallback={<PluginIcon size={13} />} />
+                              )}
+                            </span>
+                            <span className="wname">{label}</span>
+                            <span className="plugin-badge">{t('left.pluginBadge')}</span>
+                            <span className="ws-count">{p.sessions.length}</span>
+                            {!readonly && (
+                              <button
+                                className="ws-new"
+                                title={t('left.newSessionIn')}
+                                aria-label={t('left.newSessionIn')}
+                                onClick={(e) => { e.stopPropagation(); exitHub(); createSessionIn(p.path) }}
+                              >
+                                <Plus size={12} />
+                              </button>
+                            )}
+                          </div>
+                          {pathOpen && (
+                            <div className="ws-body">
+                              {p.sessions.length === 0 && (
+                                <div className="session-item" style={{ color: 'var(--text-3)', cursor: 'default' }}>{t('left.noSessions')}</div>
+                              )}
+                              {p.sessions.map((s) => {
+                                const title = titleOverrides[titleKey(p.path, s.id)] ?? s.title
+                                return (
+                                  <Fragment key={s.id}>
+                                    <div
+                                      className={`session-item ${s.id === activeSessionId ? 'active' : ''}`}
+                                      title={title}
+                                      onClick={() => {
+                                        if (s.id === activeSessionId) {
+                                          if (focusedAgent) focusAgent(undefined)
+                                          return
+                                        }
+                                        setActiveSession(s.id, p.path)
+                                      }}
+                                    >
+                                      <span className={`dot ${s.id === activeSessionId ? 'active' : busySids.has(s.id) ? 'running' : 'done'}`} />
+                                      {s.canvasArtifact ? (
+                                        <span className="session-canvas-badge" title={t('left.canvasSession')} aria-label={t('left.canvasSession')}>
+                                          <CanvasIcon size={11} />
+                                        </span>
+                                      ) : null}
+                                      <span className="session-title">{title}</span>
+                                      <button
+                                        className="session-del"
+                                        title={t('left.deleteSession')}
+                                        aria-label={t('left.deleteSession')}
+                                        onClick={(e) => {
+                                          e.stopPropagation()
+                                          setConfirm({ kind: 'session', path: p.path, sid: s.id, name: title })
+                                        }}
+                                      >
+                                        ✕
+                                      </button>
+                                    </div>
+                                    {s.id === activeSessionId && <AgentTree />}
+                                  </Fragment>
+                                )
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                ))}
+              </div>
+            )}
+            </RailGroup>
+          )}
+          {canvasRows.length > 0 && (
+            <RailGroup
+              title={t('left.artifactSessions')}
+              count={canvasRows.length}
+              open={groups.artifactSessions === true}
+              onToggle={() => toggleGroup('artifactSessions')}
+              accent
+            >
+              {canvasRows.map((c) => {
+                const title = titleOverrides[titleKey(c.path, c.id)] ?? c.title
+                return (
+                  <div
+                    key={`${c.path}\u0000${c.id}`}
+                    className={`session-item ${c.id === activeSessionId ? 'active' : ''}`}
+                    title={`${title} · ${c.path}`}
+                    onClick={() => { exitHub(); setActiveSession(c.id, c.path) }}
+                  >
+                    <CanvasIcon size={11} />
+                    <span className="session-title">{title}</span>
+                    {/* 会话属于某个工作区：切换会话要带对归属，这里把归属名字露出来 */}
+                    <span className="session-ws">{c.path.split('/').pop() || c.path}</span>
+                  </div>
+                )
+              })}
+            </RailGroup>
+          )}
           <div className="left-head">
             <span className="left-title">{t('left.workspaces')}</span>
             <button
@@ -287,13 +469,6 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
                     title={activeProject ? undefined : t('left.switchHint')}
                     onClick={() => {
                       exitHub()
-                      // 展开/收起重置「展示更多」状态（每次收起再展开回到 5 条视图）
-                      setMore((m) => {
-                        if (p.path !== workspace) return m // 切换工作区不重置（保持用户偏好）
-                        const n = { ...m }
-                        delete n[p.path]
-                        return n
-                      })
                       if (p.path !== workspace) {
                         // 非活跃工作区：切换为活跃并展开（切换到空工作区的唯一入口）
                         setActiveWorkspace(p.path)
@@ -423,6 +598,11 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
                                 >
                                   {/* 圆点：当前查看=accent 高亮；后台在跑=脉冲；空闲=绿 */}
                                   <span className={`dot ${s.id === activeSessionId ? 'active' : busySids.has(s.id) ? 'running' : 'done'}`} />
+                                  {s.canvasArtifact ? (
+                                    <span className="session-canvas-badge" title={t('left.canvasSession')} aria-label={t('left.canvasSession')}>
+                                      <CanvasIcon size={11} />
+                                    </span>
+                                  ) : null}
                                   {isEditing ? (
                                     <input
                                       className="rename-input"
@@ -499,122 +679,7 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
               )
             })}
 
-            {/* —— 插件分组（虚拟 Project）——
-                插件 = 一个虚拟 Project：图标 + 「插件」徽标，会话行与真实项目完全同构。
-                只提供「新建会话 / 删除会话」：pin/files/git/删除工作区对插件 home 都没有
-                意义（§4.6 第 6 条）。已卸载（installed:false）单独一个子组，只读 —— 可打开、
-                可删会话，不给新建。空则整组隐藏。 */}
-            {pluginGroups.installed.length + pluginGroups.uninstalled.length > 0 && (
-              <div className="plugin-projects">
-                <div className="left-sub-title">{t('left.plugins')}</div>
-                {([
-                  { key: 'installed', title: pluginGroups.uninstalled.length ? t('left.pluginsInstalled') : '', list: pluginGroups.installed },
-                  { key: 'uninstalled', title: pluginGroups.uninstalled.length ? t('left.pluginsUninstalled') : '', list: pluginGroups.uninstalled },
-                ] as const).map((group) => group.list.length === 0 ? null : (
-                  <div key={group.key} className="plugin-sub">
-                    {group.title && <div className="left-sub-title sub">{group.title}</div>}
-                    {group.list.map((p) => {
-                      const pathOpen = isOpen(p.path)
-                      const activeProject = p.path === workspace
-                      const readonly = p.installed === false
-                      const label = pluginProjectLabel(p)
-                      const firstId = p.sessions[0]?.id
-                      const openProject = () => {
-                        exitHub()
-                        setOpen((o) => ({ ...o, [p.path]: true }))
-                        // 行点击 = 打开该插件的第一个会话；还没有会话 = 直接新建（已卸载只读，不建）。
-                        if (firstId) setActiveSession(firstId, p.path)
-                        else if (!readonly) createSessionIn(p.path)
-                      }
-                      return (
-                        <div key={p.path} className={`ws-group plugin-group ${pathOpen ? 'open' : ''}`}>
-                          <div
-                            className={`ws-head plugin ${activeProject ? 'active' : ''} ${narrow ? 'narrow' : ''}`}
-                            title={p.path}
-                            onClick={openProject}
-                          >
-                            <button
-                              className="ws-chev"
-                              aria-label={pathOpen ? t('left.collapse') : t('left.expand')}
-                              aria-expanded={pathOpen}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setOpen((o) => ({ ...o, [p.path]: !pathOpen }))
-                              }}
-                            >
-                              <ChevronDown className="chev" />
-                            </button>
-                            <span className="ws-ic">
-                              {/* manifest 的 icon 是**目录内相对路径**（icon.svg），不是 emoji：
-                                  直接当文本画就是用户看到的「icon.svg」四个字。emoji（老回执）
-                                  仍走文本分支，读不到图时退回 PluginIcon。 */}
-                              {p.icon && !isPluginAssetPath(p.icon) ? (
-                                <span className="plugin-icon" aria-hidden="true">{p.icon}</span>
-                              ) : (
-                                <PluginAssetIcon pluginId={p.pluginId} icon={p.icon} fallback={<PluginIcon size={13} />} />
-                              )}
-                            </span>
-                            <span className="wname">{label}</span>
-                            <span className="plugin-badge">{t('left.pluginBadge')}</span>
-                            <span className="ws-count">{p.sessions.length}</span>
-                            {!readonly && (
-                              <button
-                                className="ws-new"
-                                title={t('left.newSessionIn')}
-                                aria-label={t('left.newSessionIn')}
-                                onClick={(e) => { e.stopPropagation(); exitHub(); createSessionIn(p.path) }}
-                              >
-                                <Plus size={12} />
-                              </button>
-                            )}
-                          </div>
-                          {pathOpen && (
-                            <div className="ws-body">
-                              {p.sessions.length === 0 && (
-                                <div className="session-item" style={{ color: 'var(--text-3)', cursor: 'default' }}>{t('left.noSessions')}</div>
-                              )}
-                              {p.sessions.map((s) => {
-                                const title = titleOverrides[titleKey(p.path, s.id)] ?? s.title
-                                return (
-                                  <Fragment key={s.id}>
-                                    <div
-                                      className={`session-item ${s.id === activeSessionId ? 'active' : ''}`}
-                                      title={title}
-                                      onClick={() => {
-                                        if (s.id === activeSessionId) {
-                                          if (focusedAgent) focusAgent(undefined)
-                                          return
-                                        }
-                                        setActiveSession(s.id, p.path)
-                                      }}
-                                    >
-                                      <span className={`dot ${s.id === activeSessionId ? 'active' : busySids.has(s.id) ? 'running' : 'done'}`} />
-                                      <span className="session-title">{title}</span>
-                                      <button
-                                        className="session-del"
-                                        title={t('left.deleteSession')}
-                                        aria-label={t('left.deleteSession')}
-                                        onClick={(e) => {
-                                          e.stopPropagation()
-                                          setConfirm({ kind: 'session', path: p.path, sid: s.id, name: title })
-                                        }}
-                                      >
-                                        ✕
-                                      </button>
-                                    </div>
-                                    {s.id === activeSessionId && <AgentTree />}
-                                  </Fragment>
-                                )
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      )
-                    })}
-                  </div>
-                ))}
-              </div>
-            )}
+
           </div>
           </>
           )}
