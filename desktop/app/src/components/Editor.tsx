@@ -61,6 +61,7 @@ export function Editor({ tab }: { tab: FileTabInstance }) {
   // 否则中文/日文输入的过程字会被 color:transparent 一起藏掉。
   const [composing, setComposing] = useState(false)
   const [askMenu, setAskMenu] = useState<{ x: number; y: number } | null>(null)
+  const askMenuRef = useRef<HTMLDivElement>(null)
 
   // 语法高亮层（shiki，与应用 → 代码主题同一套配色）。禁用条件：
   //   · 编辑器开关关闭 / 文档还没 ready（空白或加载中）；
@@ -79,8 +80,11 @@ export function Editor({ tab }: { tab: FileTabInstance }) {
   useEffect(() => { bindQuitRequest() }, [])
   useEffect(() => {
     if (!askMenu) return
-    const close = () => setAskMenu(null)
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close() }
+    const close = (e?: MouseEvent) => {
+      if (e && askMenuRef.current && askMenuRef.current.contains(e.target as Node)) return
+      setAskMenu(null)
+    }
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setAskMenu(null) }
     document.addEventListener('mousedown', close)
     window.addEventListener('keydown', onKey)
     return () => {
@@ -271,8 +275,19 @@ export function Editor({ tab }: { tab: FileTabInstance }) {
       </div>
       {askMenu && (
         <div
+          ref={askMenuRef}
           className="editor-ask-menu"
-          style={{ position: 'fixed', left: askMenu.x, top: askMenu.y, zIndex: 9999 }}
+          style={{
+            position: 'fixed',
+            left: askMenu.x,
+            top: askMenu.y,
+            zIndex: 9999,
+            background: 'var(--paper-2, #1f1f23)',
+            border: '1px solid var(--ink-line, #333)',
+            borderRadius: 8,
+            padding: 4,
+            boxShadow: '0 8px 24px rgba(0,0,0,.35)',
+          }}
           role="menu"
         >
           <button type="button" className="editor-btn primary" onClick={askAgentSelection}>Ask Agent</button>

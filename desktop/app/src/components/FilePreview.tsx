@@ -182,6 +182,8 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
   const [masterW, setMasterW] = useState<number | null>(null)
   const masterWStart = useRef<{ startX: number; startW: number; maxW: number } | null>(null)
   const panelRef = useRef<HTMLDivElement>(null)
+  const [askMenu, setAskMenu] = useState<{ x: number; y: number } | null>(null)
+  const askMenuRef = useRef<HTMLDivElement>(null)
   const rowRefs = useRef(new Map<string, HTMLDivElement>())
   const highlightTimer = useRef<number | undefined>(undefined)
   // 子智能体的工具调用同样要进文件活动（用户 2026-10 报障：子会话里点 write/edit 的路径
@@ -211,6 +213,20 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
 
   // —— 头部 ↻：重读磁盘（实现与「刷新中」判断见 useFileRefresh，与 PreviewPanel 共用）——
   const { refreshing, refresh: refreshNow } = useFileRefresh(tabPath)
+  useEffect(() => {
+    if (!askMenu) return
+    const close = (e?: MouseEvent) => {
+      if (e && askMenuRef.current && askMenuRef.current.contains(e.target as Node)) return
+      setAskMenu(null)
+    }
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setAskMenu(null) }
+    document.addEventListener('mousedown', close)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', close)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [askMenu])
 
   // 每次打开文件 → Markdown 模式回到默认（预览）。用户决策「不记住」：语义是
   // **每次打开**都回默认，不只是「换到另一个文件」时。（openSeq 每次命中该标签自增，
@@ -614,10 +630,25 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
   }
   const endSplit = () => { masterWStart.current = null }
 
+  const askAgentSelection = () => {
+    const selected = (window.getSelection()?.toString() || '').trim()
+    const filePath = standalonePath || selectedPath || tabPath || ''
+    if (!selected) { setAskMenu(null); return }
+    const prompt = `文件：${filePath}\n选中片段：\n\`\`\`\n${selected}\n\`\`\`\n请基于以上选中内容给出设计/修改建议。`
+    setAskMenu(null)
+    useAppStore.getState().ask(prompt)
+  }
+
   return <div
     className={`file-activity-panel ${splitVisible ? 'has-selection' : ''} ${wholeFile ? 'whole-file' : ''}`}
     style={panelStyle}
     ref={panelRef}
+    onContextMenu={(e) => {
+      const selected = (window.getSelection()?.toString() || '').trim()
+      if (!selected) return
+      e.preventDefault()
+      setAskMenu({ x: e.clientX, y: e.clientY })
+    }}
   >
     {/* 整文件态整块不渲染（不只是隐藏）：工具条/筛选/空态都在里面，留着只会白占宽度 */}
     {!wholeFile && <div className="file-activity-master">
@@ -699,6 +730,25 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
     )}
     {selectedActivity && !standalone && <div className="file-side-detail">{renderDetail(selectedActivity)}</div>}
   </div>
+  {askMenu && (
+    <div
+      ref={askMenuRef}
+      style={{
+        position: 'fixed',
+        left: askMenu!.x,
+        top: askMenu!.y,
+        zIndex: 9999,
+        background: 'var(--paper-2, #1f1f23)',
+        border: '1px solid var(--ink-line, #333)',
+        borderRadius: 8,
+        padding: 4,
+        boxShadow: '0 8px 24px rgba(0,0,0,.35)',
+      }}
+      role="menu"
+    >
+      <button type="button" className="editor-btn primary" onClick={askAgentSelection}>Ask Agent</button>
+    </div>
+  )}
 }
 // M5/M6：内嵌视图状态类型与 AI 动作描述已上移至 store（全局订阅，tab 未开也更新）
 // 浏览器面板（右栏 web tab）：插件私有浏览器连接的状态 + 页列表 + 当前页截图。// 浏览器面板（右栏 web tab）：插件私有浏览器连接的状态 + 页列表 + 当前页截图。
