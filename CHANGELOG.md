@@ -6,8 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-26
+
 ### Added
 
+- **Canvas sessions — one artifact/board = one session.** The canvas Ask no longer
+  borrows whatever project chat is selected: an `artifactId → session` binding
+  (`~/.go-code/canvas_sessions.json`, bridge command `canvas_session`) creates or reuses a
+  dedicated, fully-featured session (global settings, tools, skills, MCP) without taking
+  over window focus, survives restarts and project switches, and self-heals when the
+  session or workspace is gone. The rail marks those sessions and lists them after the
+  ordinary ones.
+- **Left rail: plugin and artifact sessions became collapsible drawers.** Both groups sit
+  above the workspace tree, start collapsed, scroll inside themselves and open one at a
+  time (accordion), so the workspace tree keeps a hard floor instead of being squeezed out
+  as new object types arrive. Collapse state and "show more" now persist across reloads.
 - **Office previews render in the app** — docx/docm (docx-preview), pptx/pptm
   (pptxviewjs) and xlsx/xlsm/xls (SheetJS) are parsed in the renderer from bytes read by
   the new `fs:read-binary` IPC (32 MiB cap, office-extension allowlist, same path policy
@@ -69,6 +82,17 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **Canvas Ask landed in the wrong session and changed nothing.** The board prompt was
+  written into the selected project chat; the agent's element-level edits pointed at
+  `artifact_design_apply`, a tool that does not exist (the real entry is `artifact_edit`);
+  and a publish aimed at a pinned node only dropped its cover, so the canvas looked
+  untouched. Ask now runs in the canvas session, pinned nodes are rebased when the publish
+  comes from that Ask (G4 still protects every other publish), and proposals live in the
+  board store so closing the input panel no longer hides the result.
+- **Board Ask prompts were bloated and repetitive** — the board id was repeated on every
+  selection line, artifact capability was stated three times, and the rules section
+  restated the constraints. The prompt is now compact, with regression tests pinning a size
+  budget and "constants appear once".
 - **「本轮产出」把别人的落盘算成自己的** — the artifact card is now attributed by
   session and AgentRun. Tool diffs are only accepted for the run that produced them
   (child-run events flow through the parent handler), and snapshot-detected writes are
