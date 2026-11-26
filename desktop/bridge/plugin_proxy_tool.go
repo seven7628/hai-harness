@@ -231,17 +231,27 @@ func (h *surfaceAgentHub) claimOutcome(callID string, ch chan surfaceToolCallOut
 // 不需要模型侧传参 —— 它只能落在本会话当前的活动 run 上。
 type pluginProxyTool struct {
 	m         *manager
-	home      string // 插件虚拟 Project 的 home（m.get 的第一段）
+	home      string // 插件虚拟 Project 的 home（m.get 的第一段）；global 工具可为空，运行时解析
 	sid       string // 本会话 id（═ run 的 session_id）
 	surfaceID string
 	decl      surfaceToolDecl
 	name      string
+	global    bool
 }
 
 func newPluginProxyTool(m *manager, home, sid, surfaceID string, decl surfaceToolDecl) *pluginProxyTool {
 	return &pluginProxyTool{
 		m: m, home: home, sid: sid, surfaceID: surfaceID, decl: decl,
 		name: pluginToolName(surfaceID, decl.Name),
+	}
+}
+
+
+func newGlobalSurfaceTool(m *manager, surfaceID, sid string, decl surfaceToolDecl) *pluginProxyTool {
+	return &pluginProxyTool{
+		m: m, home: "", sid: sid, surfaceID: surfaceID, decl: decl,
+		name: pluginToolName(surfaceID, decl.Name),
+		global: true,
 	}
 }
 
@@ -329,7 +339,14 @@ func (t *pluginProxyTool) Call(ctx context.Context, _ string, arguments string) 
 	if err != nil {
 		return "", err
 	}
-	bs := t.m.get(t.home, t.sid)
+	home := t.home
+	if home == "" && t.global {
+		ws := t.m.pluginRuntime(t.surfaceID)
+		if ws != nil {
+			home = ws.path
+		}
+	}
+	bs := t.m.get(home, t.sid)
 	if bs == nil {
 		return "", fmt.Errorf("插件工具 %s 不可用：会话不在运行态", t.name)
 	}

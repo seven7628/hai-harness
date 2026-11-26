@@ -238,6 +238,13 @@ type surfaceToolDecl struct {
 	ReadOnly      bool            `json:"read_only"`
 	RequiresPanel bool            `json:"requires_panel"`
 	TimeoutMS     int             `json:"timeout_ms"`
+	// Scope: "plugin"(default) = 仅注册在插件自己的虚拟 Project 会话；
+	// "global" = 同时注册到所有会话（project/hub/plugin），执行时按 surface runtime 路由。
+	Scope string `json:"scope"`
+}
+
+func (d surfaceToolDecl) IsGlobal() bool {
+	return strings.EqualFold(strings.TrimSpace(d.Scope), "global")
 }
 
 // timeout 生效时限：0 = 默认 10s（§6.4）。安装期已把非法的非零值判死，

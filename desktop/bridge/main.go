@@ -6785,6 +6785,8 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		//（缺省 **false**，见 surface_settings.go —— 常驻 schema 的成本纪律）。
 		// 开关判定在注册函数内部：调用点只有这一处，摆在外面就成了两处各自解释同一个开关。
 		m.registerSurfaceTools(eng)
+		// 全局 surface 工具：scope=global 的插件工具注册到所有项目会话（发现不启动 runtime）。
+		m.registerGlobalSurfaceTools(eng, sid)
 	}
 	// 写守卫的**唯一装配点**（V2 §8.2 / M16）：闸的判定闭包本会话 sid，闸本身挂在
 	// 引擎 execute() 前，所以 direct / nested（CodeMode 脚本）/ 子 agent（共享本引擎）
