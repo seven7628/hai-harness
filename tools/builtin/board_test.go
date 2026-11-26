@@ -195,7 +195,7 @@ func TestBoardApplyToolRejectsNonBoardOps(t *testing.T) {
 		{"ops 缺失", nil, "ops 为空"},
 		{"ops 不是数组", "画布", "必须是 BoardOp 数组"},
 		{"字段名拼错", []any{map[string]any{"op": "move_node", "node_id": "n1", "fram": map[string]any{"x": 1}}}, "形状不合法"},
-		{"元素级 op", []any{map[string]any{"op": "update_element", "id": "el-1"}}, "artifact_design_apply"},
+		{"元素级 op", []any{map[string]any{"op": "update_element", "id": "el-1"}}, "artifact_edit"},
 		{"未知 op", []any{map[string]any{"op": "rewrite_html"}}, "未知 op"},
 	}
 	for _, tc := range cases {

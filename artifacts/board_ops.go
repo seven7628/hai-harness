@@ -221,10 +221,10 @@ func boardApplyOp(doc *BoardDoc, op BoardOp) string {
 //
 // 为什么要"认得但拒绝"而不是当成未知 op：模型的直觉是"改这个卡片上的文字" →
 // add_element/update_element，而卡片上的文字其实是 HTML 元素的文案，该走
-// artifact_design_apply。给一句能照做的话，比一句"未知 op"少一轮试错。
+// artifact_edit。给一句能照做的话，比一句"未知 op"少一轮试错。
 func boardApplyElementOp(name string) string {
 	return name + " 未实现：Board 只支持布局/连线/标题（add_node/move_node/remove_node/" +
-		"reorder_node/connect/disconnect/set_board_title）；改卡片里的 HTML 元素（文案/样式）用 artifact_design_apply"
+		"reorder_node/connect/disconnect/set_board_title）；改卡片里的 HTML 元素（文案/样式）用 artifact_edit"
 }
 
 // boardAddNode 新增一个节点。

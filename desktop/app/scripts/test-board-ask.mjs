@@ -124,7 +124,8 @@ test('buildBoardAskPrompt：含坐标 / nodeId / 工具名', () => {
   assert(p.includes('v3'), '引用版本进 prompt')
   assert(p.includes('home/index.html'), 'entry 进 prompt')
   assert(p.includes('board_apply'), 'Board 层写入口写成 board_apply')
-  assert(p.includes('artifact_design_apply'), '产物内部写入口写成 artifact_design_apply')
+  assert(p.includes('artifact_edit'), '产物内部写入口写成 artifact_edit（真实存在的 Agent 工具）')
+  assert(!p.includes('artifact_design_apply'), '不再指向不存在的 artifact_design_apply（悬空工具 = 画布不动）')
   assert(p.includes('`board_apply`'), '工具名带反引号（模型更容易照抄）')
   assert(p.includes('#hero > h1'), 'html_element 的 selector 进 prompt')
   assert(p.includes('nid_7'), 'html_element 的 nid 进 prompt')
@@ -137,8 +138,27 @@ test('buildBoardAskPrompt：不含旧的「只输出 JSON 代码块」指令', (
   assert(!p.includes('只输出一个'), '没有旧的「只输出一个 …」指令')
   assert(!p.includes('```json'), '没有 json 代码块模板')
   assert(!p.includes('"ops"'), '没有本地 ops DSL 的示例')
-  assert(p.includes('不要回复 JSON 代码块'), '改为明确禁止回 JSON 代码块')
-  assert(p.includes('不要重写整份 board.json'), '明确禁止整份重写')
+  assert(p.includes('JSON 代码块'), '明确禁止回 JSON 代码块')
+  assert(p.includes('不要整份重写 board.json'), '明确禁止整份重写')
+})
+
+test('buildBoardAskPrompt：常量只写一次 / 选区行不重复 boardId', () => {
+  const p = ask.buildBoardAskPrompt({
+    board, boardId: 'art_board', selection: [artifactRef, htmlRef], instruction: 'x',
+  })
+  const boardMentions = p.split('board=art_board').length - 1
+  assert(boardMentions === 1, `boardId 只应出现一次（实际 ${boardMentions} 次）—— 每行重复既费 token 又会误导模型`)
+  assert(!p.includes('board=art_board | node='), '选区行里不再抄 boardId')
+  // 同一份产物能力只写一遍：Type/editable 只在能力段出现
+  const editableMentions = p.split('editable=').length - 1
+  assert(editableMentions === 1, `editable 只出现在能力清单一次（实际 ${editableMentions} 次）`)
+})
+
+test('buildBoardAskPrompt：体积预算（信息多 = 模型漏要点）', () => {
+  const p = ask.buildBoardAskPrompt({
+    board, boardId: 'art_board', selection: [artifactRef, htmlRef], instruction: '把标题改短',
+  })
+  assert(p.length < 1400, `prompt 过长（${p.length} 字符）：精简前同夹具约 1600+`)
 })
 
 test('buildBoardAskPrompt：空选区仍含 Board 摘要', () => {
@@ -278,6 +298,37 @@ test('useBoardStore：ask 字段默认关闭；setAgentBusy(true) 后 published 
   eq(useBoardStore.getState().agentBusy, true, '无关产物发布不清 busy')
   b.setAgentBusy(false)
   b.setAskOpen(false)
+})
+
+test('published 在 Ask 期间推进 pinned 节点（谁发起谁 rebase）', () => {
+  const b = useBoardStore.getState()
+  const fixture = () => ({
+    source: { workspace: '/w', artifactId: 'art_board', version: 1, entry: 'board.json', srcPath: 'artifact:art_board' },
+    ready: true, open: true, dirty: false, version: 1,
+    board: { ...board, title: 'B' },
+    saving: false,
+  })
+  const versionOf = () => {
+    const n = useBoardStore.getState().board.nodes.find((x) => x.id === 'n_home')
+    return n?.artifact?.version
+  }
+  useBoardStore.setState({ ...fixture(), note: '', agentBusy: false })
+  useBoardStore.getState().setAgentBusy(false)
+
+  // ① 不在 Ask 期间（别处/别的会话发布）：G4 必须守住 —— 用户钉住 v3 做对照，
+  //    别人发一版不该把它偷偷推到 v5。
+  bridge.notifyBoardPublished('art_home', 5)
+  eq(versionOf(), 3, '别处发布：pinned 节点保持原版本（G4 回归）')
+
+  // ② Ask 期间（用户当轮明确要求）：新版本必须落到画布上，否则就是
+  //    「Agent 说改好了、画布一个像素没动」——用户报障的那条。
+  useBoardStore.setState(fixture())
+  useBoardStore.getState().setAgentBusy(true)
+  bridge.notifyBoardPublished('art_home', 6)
+  eq(versionOf(), 6, 'Ask 期间的发布 → 节点 rebase 到新版本')
+  assert(useBoardStore.getState().note.includes('v6'), 'note 说明改动已落到画布')
+  useBoardStore.getState().setAgentBusy(false)
+  useBoardStore.setState(fixture())
 })
 
 let failed = 0

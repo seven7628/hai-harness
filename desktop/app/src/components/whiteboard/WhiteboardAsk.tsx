@@ -12,6 +12,7 @@ import { t as i18nT, useT } from '../../i18n'
 import { mainRunActive, useAppStore, type MsgBlock, type SessionView } from '../../store/useAppStore'
 import { useWhiteboardStore } from '../../store/useWhiteboardStore'
 import { buildAskPrompt, parseOpsFromText, type WhiteboardElement } from '../../lib/whiteboard'
+import { canvasSessionTitle } from '../../lib/canvasSession'
 import { SparkleIcon } from './icons'
 
 type AssistantBlock = Extract<MsgBlock, { kind: 'assistant' }>
@@ -173,13 +174,43 @@ export default function WhiteboardAsk() {
       instruction,
       ...(src ? { artifact: { artifactId: src.artifactId, entry: src.entry } } : {}),
     })
-    const sid = app.activeSessionId ?? null
-    const watch = { sid, baseline: sid ? lastAssistantId(app.views[sid]) : -1, at: Date.now(), artifact: !!src }
+    // —— 会话归属与 Board 同一条纪律：**有产物就归产物** ——
+    //
+    // 旧实现 `app.ask(prompt)` 把白板请求写进用户当前选中的项目会话（会话历史被污染，
+    // 白板自己的改稿历史却散在别处）。artifact 模式（有 source）一律走该产物的
+    // 画布会话；只有本地 demo 模式（没有产物、ops 靠聊天文本回传）才退回主会话 ——
+    // 那种模式本来就没有"文档"可归属。
+    const watch = { sid: null as string | null, baseline: -1, at: Date.now(), artifact: !!src }
     watchRef.current = watch
-    app.ask(prompt)
     w.setAgentBusy(true)
     w.setAgentNote('')
     setInput('')
+    if (src) {
+      void (async () => {
+        const sess = await useAppStore.getState().canvasSessionFor(src.artifactId, {
+          workspace: app.workspace ?? '',
+          title: canvasSessionTitle(src.title, src.artifactId),
+        })
+        if (watchRef.current !== watch) return
+        if (!sess) {
+          watchRef.current = null
+          clearTimer(hardRef)
+          const cur = useWhiteboardStore.getState()
+          cur.setAgentBusy(false)
+          cur.setAgentNote(i18nT('wb.ask.noSession'))
+          useAppStore.getState().showToast(i18nT('wb.ask.noSession'), 'error')
+          return
+        }
+        watch.sid = sess.sid
+        watch.baseline = lastAssistantId(useAppStore.getState().views[sess.sid])
+        useAppStore.getState().askTo(sess.sid, prompt)
+      })()
+    } else {
+      const sid = app.activeSessionId ?? null
+      watch.sid = sid
+      watch.baseline = sid ? lastAssistantId(app.views[sid]) : -1
+      app.ask(prompt)
+    }
     // 绝对上限：无论监听是否收到收尾信号，busy 都会在 90s 后解除。
     clearTimer(hardRef)
     hardRef.current = setTimeout(() => {

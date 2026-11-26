@@ -8,11 +8,11 @@
 //   ② 只给 id + 摘要，不给整份 board.json。整份文档进上下文会让模型倾向于"重写一遍"
 //      而不是发 op，而重写会顺手改掉用户没提到的节点；
 //   ③ 明确工具分层（规格 §16.5）：Board 层用 `board_propose`（提案，用户确认后才落地），
-//      产物内部 HTML 元素用 `artifact_design_apply`。两层混用是 Phase 4 最可能的错，
+//      产物内部 HTML 元素用 `artifact_edit`。两层混用是 Phase 4 最可能的错，
 //      所以在 prompt 里写成判断规则，而不是让模型自己猜。
 //
 // 为什么不再要 JSON 代码块：Board/Design 的写入口都是 bridge 工具（`board_propose` /
-// `board_apply` / `artifact_design_apply`），前端**不解析**回复里的 ops（那会和 Agent
+// `board_apply` / `artifact_edit`），前端**不解析**回复里的 ops（那会和 Agent
 // 抢同一个文件）。让模型回 JSON 只会诱导它把结果写在聊天里、而不真正落盘。
 //
 // P0-3 起 prompt 指向的是 board_propose：它只算不写，回执里有 preview board + ops；
@@ -80,44 +80,60 @@ function elementLabel(node: BoardNode): string {
   }
 }
 
-/** 节点清单：id / kind / 坐标 / 产物引用。这是 Agent 能引用的**全部** id。 */
+/**
+ * 节点清单：id / kind / 坐标 / 产物引用（`art_id@vN`）。
+ *
+ * 格式刻意窄：`id | kind | x y w h | 内容或引用`。一行一个节点、字段用 ` | ` 分隔，
+ * 模型照抄 id 与坐标不会串行；不加二级键名（`artifact=`）是因为它在每一行都重复，
+ * 而 Agent 真正需要的只是"这条引用指向谁、哪一版"。
+ */
 function nodeLines(board: BoardDoc): string[] {
   if (!board.nodes.length) return ['（空板，还没有任何节点）']
   return board.nodes.map((node) => {
     const r = box(rectOf(node))
     if (isArtifactNode(node)) {
       const a = node.artifact
-      return `- ${node.id} | artifact | ${r} | artifact=${a.artifactId} v${a.version} entry=${a.entry || '(默认入口)'}`
+      return `${node.id} | artifact | ${r} | ${a.artifactId}@v${a.version} entry=${a.entry || '(默认入口)'}`
     }
     const label = elementLabel(node)
-    return `- ${node.id} | ${node.type} | ${r}${label ? ` | "${label}"` : ''}`
+    return `${node.id} | ${node.type} | ${r}${label ? ` | "${label}"` : ''}`
   })
 }
 
-/** 选区清单：每个 ref 都摊平成一行，字段名与 SelectionRef 一致（Agent 可直接引用）。 */
+/**
+ * 选区清单：每个 ref 一行，只写"指向谁"。
+ *
+ * 旧实现每行都重复 `board=<boardId>`：boardId 是**整条 prompt 的常量**，抄 N 遍既
+ * 占 token 又让模型误以为一块板上有多个 board 身份。现在提在开头一次，行内只留
+ * 定位必需的三样：节点 / 产物版本 /（元素级才有的）selector 与 nid。
+ */
 function selectionLines(selection: readonly SelectionRef[]): string[] {
   if (!selection.length) return ['（无选区 = 用户指的是整块 Board）']
   return selection.map((ref) => {
     switch (ref.kind) {
       case 'board_node':
-        return `- board_node | board=${ref.boardId} | node=${ref.nodeId}`
+        return `board_node | node=${ref.nodeId}`
       case 'artifact':
-        return `- artifact | board=${ref.boardId} | node=${ref.nodeId} | artifact=${ref.artifactId} v${ref.version} entry=${ref.entry}`
+        return `artifact | node=${ref.nodeId} | ${ref.artifactId}@v${ref.version}${ref.entry ? ` entry=${ref.entry}` : ''}`
       case 'html_element':
-        return `- html_element | board=${ref.boardId} | node=${ref.nodeId} | artifact=${ref.artifactId} v${ref.version}`
+        return `html_element | node=${ref.nodeId} | ${ref.artifactId}@v${ref.version}`
           + ` | selector=${ref.selector}${ref.nid ? ` | nid=${ref.nid}` : ''}`
       case 'board_element':
-        return `- board_element | board=${ref.boardId} | element=${ref.elementId}`
+        return `board_element | element=${ref.elementId}`
     }
   })
 }
 
-/** 产物元数据清单：type/editable 决定"能不能用 artifact_design_apply"。 */
+/**
+ * 产物能力清单：type / latest / editable / entry。
+ *
+ * 只写"能力"，不重复节点清单里已经有的引用版本 —— 两者用途不同：节点清单回答
+ * "这块板上摆了哪一版"，这里回答"能不能改内部元素、最新是第几版"。
+ */
 function artifactLines(artifacts: readonly BoardAskArtifactMeta[]): string[] {
   if (!artifacts.length) return ['（本板没有引用任何产物）']
   return artifacts.map((a) => {
-    const parts = [`- ${a.artifactId}`]
-    if (a.title) parts.push(`"${clip(a.title, 60)}"`)
+    const parts = [a.title ? `${a.artifactId} "${clip(a.title, 40)}"` : a.artifactId]
     parts.push(`type=${a.type || 'unknown'}`)
     parts.push(`editable=${a.editable === true ? 'true' : 'false'}`)
     if (a.version && a.version > 0) parts.push(`latest=v${a.version}`)
@@ -129,41 +145,42 @@ function artifactLines(artifacts: readonly BoardAskArtifactMeta[]): string[] {
 /**
  * 拼一条 Board 的 Ask prompt。
  *
- * 空选区也**必须**带 Board 摘要：用户没选东西时说"把三个页面排成一行"，Agent 得先知道
- * 这块板上有什么。所以 nodeLines/artifactLines 永远渲染（空板/无产物时给一句说明），
- * 而不是把整段省略掉 —— 省略会让模型以为"没有上下文"。
+ * 三条约束（都是被"信息太多、重复太多"的实际 prompt 逼出来的）：
+ *  ① **常量只写一次**：boardId 在开头出现一次，不在每行重复；
+ *  ② **同一事实不写两遍**：产物版本进节点清单，能力（editable/latest）进能力清单；
+ *     规则段只讲"用哪个工具"，不再复述约束段的内容；
+ *  ③ **空选区也要有板摘要**：用户没选东西时说"把三个页面排成一行"，Agent 得先知道
+ *     板上有什么 —— 所以节点/产物永远渲染，空板/无产物给一句说明而不是空段落。
+ *
+ * 工具分层里 `artifact_edit` 是**唯一**的元素级写入口（bridge 的 artifact_cmd_design_apply
+ * 是面板/Inspector 的命令，不是 Agent 工具）。旧 prompt 指向一个不存在的
+ * `artifact_design_apply`，模型照抄只会拿到 unknown tool —— 画布因此一动不动。
  */
 export function buildBoardAskPrompt(input: BoardAskPromptInput): string {
   const { board, boardId, selection, artifacts, instruction } = input
   const title = board.title.trim() || '(未命名)'
   const lines = [
-    `你在编辑一块 Board（画板）文档：${title}（board=${boardId || '(未知)'}）。`,
+    `你在编辑画布「${title}」（board=${boardId || '(未知)'}）。`,
     '',
-    '这块板上的节点（id 是唯一可引用身份，坐标是世界坐标）：',
+    '节点（id 唯一可引用；坐标是世界坐标，顺序 x y w h）：',
     ...nodeLines(board),
     '',
-    '用户当前选区（SelectionRef，跨 Board 不共享）：',
+    '选区（用户当前指向）：',
     ...selectionLines(selection),
     '',
-    '被引用的产物（元数据；内容不在上下文里）：',
+    '引用产物（只看能力，内容不在上下文里）：',
     ...artifactLines(artifacts ?? []),
     '',
-    '落盘方式（按层级选工具，不要越层）：',
-    '- 布局 / 移动 / 缩放 / 连线 / 板标题 / 便签与卡片（Board 层）→ 调用工具 `board_propose`，发 BoardOp：'
-      + 'move_node / add_node / remove_node / connect / disconnect / set_board_title。'
-      + '提案只算不写：用户会在输入条上看到摘要并点「应用」，点了之后才产生新版本。',
-    '- 只有用户**明确要求直接改、不用确认**时才用 `board_apply`（同一组 BoardOp，立刻落盘并发布）；'
-      + '其余情况一律先提案，不要替用户点「应用」。',
-    '- 产物内部的 HTML / SVG 元素（改文案、颜色、字号、样式）→ 调用工具 `artifact_design_apply`，'
-      + '用上面的 node → artifact/version/selector 定位；baseVersion 用 Board 上引用的那个版本。',
-    '- 不要重写整份 board.json，也不要自己拼文件路径：Board 的写入口只有 `board_propose` / `board_apply`。',
-    '- 不要回复 JSON 代码块；用一两句话说明这次提案会改哪些节点/元素、以及没能改的原因。',
+    '写入口（按层选工具，不要越层）：',
+    '- 布局 / 移动 / 缩放 / 连线 / 标题 / 便签与卡片 → `board_propose`：发 BoardOp（move_node / add_node / '
+      + 'remove_node / connect / disconnect / set_board_title）。它只算不写，用户点「应用」才落盘；'
+      + '只有用户明确说"直接改、不用确认"时才改用 `board_apply`。',
+    '- 卡片内部的文案 / 颜色 / 字号 / 样式 → `artifact_edit`：先 `source_get` 读源码，再用 old_str→new_str '
+      + '精确替换，baseVersion 用上面那个引用版本。',
+    '- 不要整份重写 board.json，不要在回复里给 JSON 代码块；改完用一两句话说明动了哪些节点/元素。',
     '',
-    '约束：',
-    '- 只改用户提到的节点/元素，未提及的一律保持原样（尤其 id、坐标、产物版本）。',
-    '- id 只能用上面清单里已有的；新增节点用 n_ / el_ 前缀，并说明新增了什么。',
-    '- 产物类型 editable=false（图片/PDF/React/白板）时不要尝试元素级修改，直接说明原因。',
-    '- 工具失败就如实报告失败原因，不要声称已经改好。',
+    '约束：只动用户点到的对象（其余 id、坐标、产物版本一律不动）；id 只能用上面清单里的，新增用 n_ / el_ 前缀；'
+      + 'editable=false（图片/PDF/React/白板）时不要尝试元素级修改，直接说明原因；工具报错就如实转述，不要声称已经改好。',
     '',
     `用户要求：${instruction.trim()}`,
   ]

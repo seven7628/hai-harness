@@ -197,3 +197,7 @@ tsc_out.txt
 !/artifacts/*.go
 !/artifacts/*.js
 !/artifacts/hai-intro/
+# —— 产物草稿区 ——
+# artifact_promote 的来源目录（.scratch/<name>/ → 全局产物库）。是设计草稿，不是发布物；
+# 草稿一旦 promote 成 artifact 才有稳定路径，留在工作区里只会被误提交。
+/.scratch/

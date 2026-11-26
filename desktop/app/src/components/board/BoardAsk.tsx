@@ -32,7 +32,6 @@ import {
   buildBoardAskPrompt,
   parseBoardProposal,
   type BoardAskArtifactMeta,
-  type BoardProposal,
 } from '../../lib/boardAsk'
 import {
   buildGenerationPrompt,
@@ -45,6 +44,7 @@ import {
 } from '../../lib/boardGenerate'
 import { selectionRefsForBoard, type SelectionRef } from '../../lib/boardSelection'
 import { artifactIdOfSrc } from '../../lib/artifactTab'
+import { canvasSessionTitle } from '../../lib/canvasSession'
 import { isArtifactNode, latestVersionOf, type BoardDoc } from '../../lib/board'
 import { SparkleIcon } from '../whiteboard/icons'
 import './boardProposal.css'
@@ -133,6 +133,23 @@ function artifactAskContext(): string {
   return where.length ? `${i18nT('bd.ask.comment.target')}：${where.join(' · ')}` : ''
 }
 
+/**
+ * 这次 Ask 归属哪个产物（= 哪个画布会话）。
+ *
+ * 三档，顺序不能换：
+ *   ① 有 Board 文档 → 就是这块画布（最常见）；
+ *   ② 页面工具条带来的草稿里有产物 id → 用它（产物标签里的 Ask/评论没有板文档）；
+ *   ③ 兜底用"用户眼前那个预览标签"解析出来的产物 id（与 artifactAskContext 同一判据）。
+ * 都拿不到 → 空串：调用方拒绝发送并给出可行动提示，绝不悄悄落到项目会话上。
+ */
+function canvasAskArtifactId(boardId: string, draftArtifactId?: string): string {
+  if (boardId) return boardId
+  if (draftArtifactId) return draftArtifactId
+  const app = useAppStore.getState()
+  const srcPath = app.lastPreviewSrcPath[app.activeSessionId ?? ''] ?? ''
+  return artifactIdOfSrc(srcPath)?.id ?? ''
+}
+
 /** 板上引用到的产物元数据（type/editable 决定 Agent 能不能走元素级改稿）。 */
 function artifactMetaOf(): BoardAskArtifactMeta[] {
   const board = useBoardStore.getState().board
@@ -180,7 +197,12 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
   const [genCount, setGenCount] = useState(GEN_COUNT_DEFAULT)
   const generation = useBoardStore((s) => s.generation)
   // 提案（等用户确认）与「已应用，可撤销」是两种互斥的收尾状态：同时只显示一个。
-  const [proposal, setProposal] = useState<BoardProposal | null>(null)
+  //
+  // 提案取自 **store**（不是组件 state）：输入条收起/组件重挂载之后，"还有一个提案在等
+  // 你点应用"仍然是文档级事实 —— 放本地 state 会让它随面板一起消失，用户对着没变的
+  // 画布以为 Agent 没干活。「可撤销」只在刚应用完的那一小段时间成立，留在本地即可。
+  const proposal = useBoardStore((s) => s.proposal)
+  const setProposal = useBoardStore((s) => s.setProposal)
   const [undoable, setUndoable] = useState<{ applied: number } | null>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -217,13 +239,11 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
       }
       const watch = watchRef.current
       if (!watch) return
-      let sid = watch.sid
-      if (!sid) {
-        sid = state.activeSessionId ?? null
-        if (!sid) return
-        watch.sid = sid
-        watch.baseline = -1
-      }
+      // 只认这一轮解析出的**画布会话**。绝不能回退到 activeSessionId：会话解析是异步的
+      // （要先向 bridge 取/建），这个窗口里用户的项目会话恰好就是 activeSessionId ——
+      // 拿它判"Agent 有没有回答"，等于又回到旧实现那条错误的路。
+      const sid = watch.sid
+      if (!sid) return
       const view = state.views[sid]
       if (mainRunActive(view)) return
       const fresh = (view?.blocks ?? []).filter(
@@ -266,7 +286,9 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
   useEffect(() => {
     const unsub = useAppStore.subscribe((state) => {
       if (!proposalArmedRef.current) return
-      const sid = watchRef.current?.sid ?? state.activeSessionId ?? null
+      // 只认这次 Ask 解析出的**画布会话**：没有 sid 说明会话还没建出来（或已放弃），
+      // 这时回退到 activeSessionId 会去读用户的项目会话 —— 正是我们要切断的那条路。
+      const sid = watchRef.current?.sid ?? null
       if (!sid) return
       const hit = findProposalReceipt(state.views[sid], proposalBaseRef.current, proposalSeenRef.current)
       if (!hit) return
@@ -282,9 +304,14 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
       const b = useBoardStore.getState()
       b.setAgentBusy(false)
       b.setAgentNote('')
+      // 提案是**结果**，不是输入条的附属物：用户中途把面板收起来了，也要把结果摆到
+      // 他眼前（否则画布没变、面板也空的，用户只能以为 Agent 没干活）。
+      b.setAskOpen(true)
     })
     return unsub
-  }, [])
+    // setProposal 是 store 的稳定 setter（不是每帧新函数），放进来只为满足 lint 的
+    // exhaustive-deps；不会造成重复订阅。
+  }, [setProposal])
 
   // 面板高度 → CSS 变量（P0-3 布局回归）。提案条/撤销条是条件渲染的，高度变化发生在
   // 提交之后好几秒（Agent 跑完才有回执）—— 渲染后量一次必然量到旧高度，所以用
@@ -375,7 +402,7 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
    */
   const submitInstruction = (
     instruction: string,
-    opts?: { allowNoBoard?: boolean; generation?: GenerationIntent },
+    opts?: { allowNoBoard?: boolean; generation?: GenerationIntent; artifactId?: string },
   ): void => {
     const text = instruction.trim()
     // 生成模式允许空 brief（用户没写风格要求也合法：模型自己给方向）。
@@ -392,7 +419,10 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
     // 那时选区来自预览页的 DOM refs，prompt 里没有板级上下文可用，改用"产物 + 当前选区"
     // 这一段补上定位。只有"既没有板、也没有 DOM 选区、连产物都定位不到"才拒绝 ——
     // 那才是真正的"什么都没加载好"。
-    const ctx = src ? '' : artifactAskContext()
+    // 页面工具条带来草稿时**不再补 ctx**：那条草稿的 instruction 里已经写了
+    // 产物 id / version / selector / dataSrc（见 submitText / submitPageAsk）。
+    // 两段都拼进去 = 同一份定位信息在 prompt 里出现两遍（用户反馈"信息太多、重复"）。
+    const ctx = src || opts?.artifactId ? '' : artifactAskContext()
     if (!src && !htmlRefs.length && !ctx && !opts?.allowNoBoard) {
       app.showToast(t('bd.notLoaded'), 'error')
       return
@@ -416,26 +446,64 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
         artifacts: artifactMetaOf(),
         instruction: ctxInstruction,
       })
-    const sid = app.activeSessionId ?? null
-    const watch = { sid, baseline: sid ? lastAssistantId(app.views[sid]) : -1, at: Date.now() }
-    watchRef.current = watch
+    // —— 会话归属：**这块画布/产物自己的会话**，不是用户眼前选中的项目会话 ——
+    //
+    // 旧实现直接 `app.ask(prompt)`：整段板级 prompt 作为用户气泡写进当前选中会话，
+    // 项目会话被画布请求污染，而画布真正想要的"改稿历史"却散落在别的对话里。
+    // 现在归属跟着文档走（artifactId → 专属会话，bridge 侧绑定表跨重启/跨项目有效）。
+    //
+    // 顺序：先置 busy（挡住连点）→ 再解析会话 → 最后发消息。解析失败要能干净退回未 busy。
+    const busyWatch = { sid: null as string | null, baseline: -1, at: Date.now() }
+    watchRef.current = busyWatch
     // 新一轮提问 = 旧提案作废：提案是"这一轮的结果"，留着会让用户把上一轮的 op
     // 应用到已经变过的板上（applyOps 会跳过，但摘要数字会骗人）。
-    proposalBaseRef.current = sid ? lastBlockId(app.views[sid]) : 0
+    proposalBaseRef.current = 0
     proposalSeenRef.current = 0
     proposalArmedRef.current = true
     appliedBoardRef.current = null
     setProposal(null)
     setUndoable(null)
-    app.ask(prompt)
     b.setAgentBusy(true)
     b.setAgentNote('')
     setInput('')
+    const askArtifactId = canvasAskArtifactId(src?.artifactId ?? '', opts?.artifactId)
+    const askWorkspace = src?.workspace ?? app.workspace
+    void (async () => {
+      const sess = askArtifactId
+        ? await useAppStore.getState().canvasSessionFor(askArtifactId, {
+          ...(askWorkspace ? { workspace: askWorkspace } : {}),
+          title: canvasSessionTitle(src?.title ?? '', askArtifactId),
+        })
+        : null
+      // 这一轮可能已经被用户取消/新的一轮顶掉：迟到的解析结果不许再发。
+      if (watchRef.current !== busyWatch) return
+      if (!sess) {
+        proposalArmedRef.current = false
+        watchRef.current = null
+        clearTimer(hardRef)
+        const cur = useBoardStore.getState()
+        // 生成意图必须先收尾：它已经排好了占位格，只把 busy 关掉会留下一排永远不落位的
+        // 空骨架（用户点不动、也撤不掉）。'ask-end' 用的是同一句 partial/none 文案。
+        if (cur.generation) cur.finishGeneration('ask-end')
+        cur.setAgentBusy(false)
+        cur.setAgentNote(i18nT('bd.ask.noSession'))
+        cur.setAskOpen(true)
+        useAppStore.getState().showToast(i18nT('bd.ask.noSession'), 'error')
+        return
+      }
+      const appNow = useAppStore.getState()
+      busyWatch.sid = sess.sid
+      busyWatch.baseline = lastAssistantId(appNow.views[sess.sid])
+      // 提案基线按**画布会话**的 block id 记：旧提案来自同一个会话，基线错了会让上一轮
+      // 的回执"诈尸"成这一轮的提案。
+      proposalBaseRef.current = lastBlockId(appNow.views[sess.sid])
+      appNow.askTo(sess.sid, prompt)
+    })()
     clearTimer(hardRef)
     hardRef.current = setTimeout(() => {
       hardRef.current = undefined
       const cur = useBoardStore.getState()
-      if (!cur.agentBusy || watchRef.current !== watch) return
+      if (!cur.agentBusy || watchRef.current !== busyWatch) return
       watchRef.current = null
       // P2-C：生成意图的硬超时由 store 的同一口径收尾（提示 bd.gen.partial / bd.gen.none），
       // 这里只负责解除 busy —— 两句话都说一遍等于把同一个失败报两次。
@@ -446,6 +514,7 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
       }
       cur.setAgentBusy(false)
       cur.setAgentNote(i18nT('bd.ask.noPublish'))
+      cur.setAskOpen(true)
       useAppStore.getState().showToast(i18nT('bd.ask.noPublish'), 'error')
     }, ASK_HARD_TIMEOUT_MS)
   }
@@ -505,7 +574,7 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
       body,
     ].filter(Boolean).join('\n')
     // 带了目标（selector/tag/源码）就是一条有对象的请求：没有 Board 文档也照发。
-    submitInstruction(instruction, { allowNoBoard: !!where })
+    submitInstruction(instruction, { allowNoBoard: !!where, ...(draft?.artifactId ? { artifactId: draft.artifactId } : {}) })
   }
 
   /**
@@ -535,7 +604,7 @@ export default function BoardAsk({ dock = false }: { dock?: boolean } = {}) {
       areaText ? `${i18nT('bd.ask.comment.areaText')}: ${areaText}` : '',
       body,
     ].filter(Boolean).join('\n')
-    submitInstruction(instruction, { allowNoBoard: !!where })
+    submitInstruction(instruction, { allowNoBoard: !!where, ...(draft?.artifactId ? { artifactId: draft.artifactId } : {}) })
   }
 
   // 页面工具条「评论」→ 自动提交（Phase 5 收口）。草稿由 store 的 design_action handler

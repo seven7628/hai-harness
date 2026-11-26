@@ -85,7 +85,7 @@ func (s *artifactTools) boardApplyBase() tools.BaseTool {
 	return tools.BaseTool{
 		Name_: "board_apply",
 		Description_: "Apply structured BoardOps to a Board artifact (type=board, entry board.json) and publish a new version. " +
-			"Use this to change LAYOUT, CONNECTIONS and the board TITLE. To change HTML elements inside a card (text, styles, attributes) keep using artifact_design_apply — this tool never accepts arbitrary JSON or HTML. " +
+			"Use this to change LAYOUT, CONNECTIONS and the board TITLE. To change HTML elements inside a card (text, styles, attributes) keep using artifact_edit — this tool never accepts arbitrary JSON or HTML. " +
 			"Ops (all applied in order; a bad op is skipped with a reason instead of failing the batch): " +
 			"add_node {node:{id?,kind,frame:{x,y,w,h},...}, node_id?, frame?} (kind is artifact|card|text|note|shape; artifact nodes need artifact:{artifactId,version>0,entry}; id must be unique); " +
 			"move_node {node_id, frame:{x?,y?,w?,h?}} (frame only — the artifact reference and text are untouched); " +
@@ -93,7 +93,7 @@ func (s *artifactTools) boardApplyBase() tools.BaseTool {
 			"connect {from, to, edge_id?, label?} (both ends must exist, no self-loops, edge ids are unique; edge_id is allocated when omitted); " +
 			"disconnect {edge_id}; " +
 			"set_board_title {title} (non-empty). " +
-			"Element-level ops (add_element/update_element/remove_element) are not implemented and are skipped with a pointer to artifact_design_apply. " +
+			"Element-level ops (add_element/update_element/remove_element) are not implemented and are skipped with a pointer to artifact_edit. " +
 			"base_version is optional: when given it must equal the current latest version, otherwise VERSION_CONFLICT (with current_version) and nothing is written. " +
 			"Failures: INVALID_ARG (ops shape/all ops skipped), BOARD_INVALID (the board source is not a valid BoardDoc), ENTRY_MISSING, ARTIFACT_NOT_FOUND, PUBLISH_FAILED, TOO_LARGE. " +
 			"Returns {ok, artifact_id, version, version_id, entry, applied, skipped} on success; skipped lists \"ops[i] <op>: <reason>\" for the ops that did not apply.",
@@ -118,7 +118,7 @@ func (s *artifactTools) boardApplyBase() tools.BaseTool {
 							"type": "string",
 							"enum": []string{"add_node", "move_node", "remove_node", "connect", "disconnect", "set_board_title"},
 							"description": "add_node | move_node | remove_node | connect | disconnect | set_board_title. " +
-								"(add_element/update_element/remove_element are rejected: use artifact_design_apply for HTML elements.)",
+								"(add_element/update_element/remove_element are rejected: use artifact_edit for HTML elements.)",
 						},
 						"node": tools.Map{
 							"type":                 "object",
@@ -175,7 +175,7 @@ func (s *artifactTools) boardProposeBase() tools.BaseTool {
 	base.Description_ = "Validate a set of structured BoardOps and return the RESULTING board as a proposal — " +
 		"nothing is written, no new version is published, and the board on disk stays byte-identical. " +
 		"The user sees a proposal bar in the Board Ask panel and decides whether to apply it. " +
-		"Use this for LAYOUT, CONNECTIONS and the board TITLE. To change HTML elements inside a card (text, styles, attributes) keep using artifact_design_apply — this tool never accepts arbitrary JSON or HTML. " +
+		"Use this for LAYOUT, CONNECTIONS and the board TITLE. To change HTML elements inside a card (text, styles, attributes) keep using artifact_edit — this tool never accepts arbitrary JSON or HTML. " +
 		"Ops (same shape and same semantics as board_apply; a bad op is skipped with a reason instead of failing the batch): " +
 		"add_node {node:{id?,kind,frame:{x,y,w,h},...}, node_id?, frame?} (kind is artifact|card|text|note|shape; artifact nodes need artifact:{artifactId,version>0,entry}; id must be unique); " +
 		"move_node {node_id, frame:{x?,y?,w?,h?}} (frame only — the artifact reference and text are untouched); " +
@@ -183,7 +183,7 @@ func (s *artifactTools) boardProposeBase() tools.BaseTool {
 		"connect {from, to, edge_id?, label?} (both ends must exist, no self-loops, edge ids are unique; edge_id is allocated when omitted); " +
 		"disconnect {edge_id}; " +
 		"set_board_title {title} (non-empty). " +
-		"Element-level ops (add_element/update_element/remove_element) are not implemented and are skipped with a pointer to artifact_design_apply. " +
+		"Element-level ops (add_element/update_element/remove_element) are not implemented and are skipped with a pointer to artifact_edit. " +
 		"base_version is optional: when given it must equal the current latest version, otherwise VERSION_CONFLICT (with current_version) and nothing is computed. " +
 		"Failures: INVALID_ARG (ops shape/all ops skipped), BOARD_INVALID (the board source is not a valid BoardDoc), ENTRY_MISSING, ARTIFACT_NOT_FOUND. " +
 		"Returns {ok, artifact_id, entry, based_on_version, applied, skipped, ops, preview} — preview is the board document you would get; ops is the normalized list to apply. " +

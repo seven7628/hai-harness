@@ -4829,6 +4829,9 @@ func (m *manager) dispatch(c command) {
 	case "cron_clean": // 手动触发一次派生会话清理（返回清理数）
 		m.resp(c, true, "", map[string]any{"cleaned": m.cronClean(time.Now())})
 
+	case CmdCanvasSession: // 产物/画布会话：artifactId → session 绑定（取或建，不激活）
+		m.canvasSessionCommand(c)
+
 	case CmdDeleteSession: // 删除单个会话：停进程内会话 + 删磁盘 sessions/events 日志
 		if ws == "" || sid == "" {
 			m.resp(c, false, "workspace/session_id 为空", nil)
@@ -4841,6 +4844,9 @@ func (m *manager) dispatch(c command) {
 			return
 		}
 		m.deleteSession(ws, sid)
+		// 画布会话被删 = 绑定作废：下次画布 Ask 会自愈建一个新的（canvas_sessions.go），
+		// 不在这里解绑的话，那块画布会永远指向一个已经不存在的会话。
+		canvasSessions.unbindSession(sid)
 		// 会话没了，它名下的终端进程也收掉：PTY 不随面板卸载结束（切会话只断 WS），
 		// 删会话是桥侧唯一能兜住孤儿 shell 的地方。
 		if pm := m.ptyManagerIfAny(); pm != nil {
@@ -5322,6 +5328,8 @@ func (m *manager) listSessions(wsPath string) []map[string]any {
 			"updated_at": sessionUpdatedAt(storeDir, eventsDir, id, bs.lastActive.Load()),
 			"pinned":     sessionPins.isPinned(wsKey, id),
 			"running":    bs.running.Load() || bs.hubDispatchPending.Load(),
+			// 画布会话（canvas_sessions.go）：前端据此把左栏分组/打标，普通会话为空串。
+			"canvas_artifact": canvasSessions.artifactOf(id),
 		})
 	}
 
@@ -5357,10 +5365,11 @@ func (m *manager) listSessions(wsPath string) []map[string]any {
 				modNs, size = fi.ModTime().UnixNano(), fi.Size()
 			}
 			out = append(out, map[string]any{
-				"id":         id,
-				"title":      defaultSessionTitle,                          // 先占位；下方并行解析后原地填
-				"updated_at": sessionUpdatedAt(storeDir, eventsDir, id, 0), // 冷磁盘会话：lastActive 无 → 文件 mtime 回退
-				"pinned":     sessionPins.isPinned(wsKey, id),
+				"id":              id,
+				"title":           defaultSessionTitle,                          // 先占位；下方并行解析后原地填
+				"updated_at":      sessionUpdatedAt(storeDir, eventsDir, id, 0), // 冷磁盘会话：lastActive 无 → 文件 mtime 回退
+				"pinned":          sessionPins.isPinned(wsKey, id),
+				"canvas_artifact": canvasSessions.artifactOf(id),
 			})
 			jobs = append(jobs, diskTitleJob{idx: len(out) - 1, path: path, id: id, modNs: modNs, size: size})
 		}

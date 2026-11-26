@@ -184,6 +184,8 @@
     "test:board-store": "node scripts/test-board-store.mjs",
     "test:board-ops": "node scripts/test-board-ops.mjs",
     "test:board-ask": "node scripts/test-board-ask.mjs",
+    "test:canvas-session": "node scripts/test-canvas-session.mjs",
+    "test:left-panel-state": "node scripts/test-left-panel-state.mjs",
     "test:board-generate": "node scripts/test-board-generate.mjs",
     "test:board-perf": "node scripts/test-board-perf.mjs",
     "test:board-a11y": "node scripts/test-board-a11y.mjs",

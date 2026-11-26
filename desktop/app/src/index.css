@@ -967,6 +967,14 @@ body.is-electron .left-brand {
   background: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-border);
 }
+/* 画布会话标（左侧栏）：一眼看出这条会话属于某块画布，而不是项目里的普通对话。 */
+.session-canvas-badge {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  color: var(--accent);
+  opacity: 0.9;
+}
 .session-title {
   flex: 1;
   overflow: hidden;
@@ -17061,3 +17069,59 @@ body.is-electron .page-head {
    宿主只在用户选了「文本」工具（或右键「改文案/改颜色/改字号」）时挂一块临时属性面板
    （见上面 `.art-design-panel` 的注释），收起时连 DOM 都不存在。所以这里不再有
    `.design-dock` 这一层，也没有"常驻状态条"要占掉预览的高度。 */
+/* ═══════════════ 左栏 · 分组头（RailGroup）═══════════════
+ * 新增对象类型 = 一个可折叠分组头（AGENTS.md §4 第 5 条）。收起时一行（~30px），
+ * 展开后内容区**限高 30vh 自带滚动** —— 分组是抽屉，不是第二张列表。
+ * 视觉全用新令牌：12.5px/600 sentence-case 标题、等宽数字计数 pill、点+计数双编码。 */
+.rail-group { flex: 0 0 auto; padding: 1px 0; }
+.rail-group-head {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%; padding: 7px 12px;
+  border: none; border-radius: var(--radius); background: none;
+  color: var(--ink-2); font: inherit; text-align: left; cursor: pointer;
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+.rail-group-head:hover { background: color-mix(in srgb, var(--paper-3) 60%, transparent); color: var(--ink); }
+.rail-group-head .chev { flex: 0 0 auto; color: var(--ink-3); transform: rotate(-90deg); transition: transform 160ms var(--ease); }
+.rail-group.open .rail-group-head .chev { transform: rotate(0deg); }
+.rail-group-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; }
+.rail-pill {
+  flex: 0 0 auto; font-family: var(--font-mono); font-size: 10.5px; line-height: 1;
+  font-variant-numeric: tabular-nums; color: var(--ink-2);
+  background: var(--paper-3); border: 1px solid var(--ink-line-2); border-radius: 999px; padding: 2px 6px;
+}
+.rail-pill.accent {
+  color: var(--cinnabar);
+  border-color: color-mix(in srgb, var(--cinnabar-2) 42%, transparent);
+  background: color-mix(in srgb, var(--cinnabar-2) 12%, transparent);
+}
+.rail-dot {
+  flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--bamboo); box-shadow: 0 0 0 3px color-mix(in srgb, var(--bamboo) 18%, transparent);
+}
+.rail-group-body {
+  /* 抽屉内容区**自己滚**：限高 + 内部滚动，开一个抽屉不会把下面的工作区推走。
+     overscroll-behavior: contain = 滚到底不再把滚轮事件传给外层（外层本来也没有滚动，
+     否则会出现"滚到抽屉底部、整栏突然跳一下"的错觉）。 */
+  max-height: min(24vh, 200px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 2px 0 6px;
+}
+/* 产物会话行：右端带工作区名（切换会话必须带对归属，露出来才敢点） */
+.session-ws {
+  flex: 0 0 auto; max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 10.5px; color: var(--ink-3);
+}
+
+/* ═══════════════ 左栏 · 高度优先级（2026-11-26）═══════════════
+ * 工作区树是左栏的**根内容**，上区抽屉（插件 / 产物会话）必须让位。三道防线：
+ *   ① 抽屉内容区内部滚动（上面 .rail-group-body 的 max-height + overflow-y）；
+ *   ② 抽屉**同一时间只开一个**（LeftPanel 的 toggleGroup 手风琴）——两个抽屉同时展开
+ *      是"工作区被顶没"的结构性成因，只靠 CSS 限高压不住；
+ *   ③ 工作区树的硬下限从 96px 抬到 min(160px, 30vh)（≈ 工作区行 + 2 个会话行）。
+ * 短窗口（< 700px）时先让 Hub 段收缩（它 flex:0 1 auto + min-height:0），树的底线不动；
+ * 底部图标条 flex:0 0 auto，永远在可视区内。
+ */
+.proj-list { min-height: min(160px, 30vh); }

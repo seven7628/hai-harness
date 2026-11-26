@@ -87,6 +87,7 @@ import {
   type GenerationFinishReason,
   type GenerationIntent,
 } from '../lib/boardGenerate'
+import type { BoardProposal } from '../lib/boardAsk'
 import { applyBoardOps, type BoardElementOp, type BoardOp, type BoardOpsResult, type BoardOpSkipped } from '../lib/boardOps'
 import { applyBoardTemplate, isBoardTemplateId, type BoardTemplateId } from '../lib/boardTemplates'
 import {
@@ -471,6 +472,17 @@ export interface BoardState {
   /** Ask 输入条是否展开（Board 整页里的一个浮层，不是新标签）。 */
   askOpen: boolean
   /** Agent 正在按这次 Ask 修改：输入条显示 busy、发送按钮置灰。 */
+  /**
+   * Ask 的提案（board_propose 的只算不写回执 → 等用户点「应用」）。
+   *
+   * 为什么在 store 而不是 BoardAsk 的组件 state（P0-3 的旧实现）：提案是"这一轮 Agent
+   * 干了什么"的结果，不是输入条的局部 UI。放组件里会有两个真实后果 ——
+   *   ① 面板一收起（组件返回 null）提案就看不见了，画布却仍是旧的 → 用户以为 Agent 没干活；
+   *   ② 切到产物标签/FocusView 再回来，组件重挂载 = 提案丢失，用户永远点不到「应用」。
+   * 落 store 之后，"提案还在等确认"是文档级事实，与谁在渲染无关。
+   */
+  proposal: BoardProposal | null
+  setProposal: (p: BoardProposal | null) => void
   agentBusy: boolean
   /** Ask 的收尾提示（没有发布/没有可应用修改/失败原因）：不许静默。 */
   agentNote: string
@@ -1605,6 +1617,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
     size: { w: 0, h: 0 },
     needFit: false,
     askOpen: false,
+    proposal: null,
     agentBusy: false,
     agentNote: '',
     generation: null,
@@ -1669,6 +1682,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
         conflict: false,
         conflictVersion: undefined,
         note: '',
+        // 换板 = 上一块板的提案作废（同 closeBoard 的理由：ops 是相对旧板算的）。
+        proposal: null,
         past: [],
         future: [],
         needFit: false,
@@ -1938,6 +1953,9 @@ export const useBoardStore = create<BoardState>((set, get) => {
         askOpen: false,
         boardAskDraft: undefined,
         generation: null,
+        // 提案随板作废：它的 ops 是相对**这块板**算的，留着下一块板打开时会显示一个
+        // 点不动的「应用」（applyOps 会全跳过），比没有提案更糟。
+        proposal: null,
         agentNote: '',
         note: '',
         live: undefined,
@@ -2408,6 +2426,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
     }),
 
     setBoardAskDraft: (draft) => set({ boardAskDraft: draft }),
+
+    setProposal: (p) => set({ proposal: p }),
 
     setAgentBusy: (busy) => {
       if (agentBusyTimer) { clearTimeout(agentBusyTimer); agentBusyTimer = undefined }
@@ -3937,9 +3957,17 @@ setBoardPublishedHandler((artifactId, version) => {
   // P2-C：生成意图**先**消费这条发布 —— 必须早于下面 `saving` 的早退。
   // 落位自己也会排一次 board.json 保存，那条回声（artifactId = 板自己）与"Agent 发布了
   // 新版本"是两件事；store 内部按 artifactId 排掉它，不会把一次保存当成生成结果。
-  before.consumeGenerationPublish(artifactId, v)
+  // 生成意图消费掉的发布：那是"这一轮的第 N 个风格版本"，不是对某个节点的修改。
+  // 后面 Ask-rebase 必须知道这一点，否则会把源节点一路推到最新生成版（源节点应留在 base）。
+  const consumedByGeneration = before.consumeGenerationPublish(artifactId, v)
   const st = useBoardStore.getState()
   if (!st.source || st.saving) return
+  // 这条发布是不是"用户刚在这块画布上要求的那次修改"的结果。
+  //
+  // 必须在这里取值：下面 clearAgentBusy 会先把 agentBusy 清掉，之后再判就永远是 false。
+  // 语义边界很清楚 —— agentBusy 只由画布 Ask 期间的 submitInstruction 置位，
+  // 别的会话/别处发布时它是 false（那正是 G4 要保护的情形）。
+  const askOriginated = st.agentBusy
 
   // Ask 的闭环（Phase 4）：Agent 发布了**与这块板相关**的产物（板自己，或板上引用的
   // 某个产物）就解除 busy —— 与下文的「要不要重载」无关：不重载不等于没结果。
@@ -3984,9 +4012,23 @@ setBoardPublishedHandler((artifactId, version) => {
     // 自己那次改稿的版本：回执前 v = base+1，回执后 v = version。
     return v === cd.version || v === cd.baseVersion + 1
   })()
-  if (!ownCanvasEdit && !isFollowLatest(hit.artifact) && v > hit.artifact.version) {
-    useBoardStore.setState({ note: i18nT('bd.publishedNewVersion').replace('{v}', String(v)) })
+  if (ownCanvasEdit) return
+  if (isFollowLatest(hit.artifact) || v <= hit.artifact.version) return
+
+  // 「谁发起谁 rebase」：Ask 期间的发布 = 用户当轮**明确要求**的改动，结果必须落到画布上。
+  //
+  // 这不解开 G4 的保护，而是给它补上唯一的例外：G4 挡的是「广播分不清用户自己的改稿与
+  // 别处发布，按广播写版本会偷走用户钉住的对照版」。而 askOriginated 不是广播 —— 它是
+  // 「这块画布的输入条刚刚发出去、还没收到答复」这段明确的时间窗。反过来，这条路径
+  // 缺失时的真实后果就是我们这次修的 bug：Agent 改成功了、画布一个像素都没动。
+  if (askOriginated && !consumedByGeneration) {
+    useBoardStore.getState().updateArtifactNodeVersion(hit.id, v)
+    useBoardStore.setState({ note: i18nT('bd.agentRebased').replace('{v}', String(v)) })
+    return
   }
+
+  // 别处/别的会话的发布：仍然一个字节都不动，只给一条软提示（G4 回归）。
+  useBoardStore.setState({ note: i18nT('bd.publishedNewVersion').replace('{v}', String(v)) })
 })
 // 产物列表变化（别的会话发布 / 产物页刷新 / 工作区切换）→ 板上引用可能整体变了：
 // follow latest 的节点会换 effective version，pinned 节点的版本可能被回收。

@@ -98,6 +98,8 @@ const MOCK_CRON_RUNS = MOCK_CRON.flatMap((j) =>
 interface MockSess {
   id: string
   title: string
+  /** 画布会话归属（与 bridge 的 canvas_artifact 同名字段）：非空 = 这块产物/画布的专属会话。 */
+  canvas_artifact?: string
 }
 
 // normalizeMockSessions mock 注入的会话条目（localStorage 配置）→ MockSess[]；非对象/缺 id 丢弃。
@@ -2971,6 +2973,9 @@ class MockTransport implements Transport {
     return { ok: false, error: '终端仅在桌面端可用' }
   }
 
+  /** 画布会话绑定（artifactId → sid）：与 bridge 的 canvas_sessions.json 同语义，mock 进内存。 */
+  private canvasBindings = new Map<string, string>()
+
   private genSid(wsPath: string, n: number): string {
     return `mock-${wsPath.split('/').pop() || 'ws'}-${n}`
   }
@@ -3055,6 +3060,41 @@ class MockTransport implements Transport {
         this.respond(cmd, { projects })
         break
       }
+      case 'canvas_session': {
+        // 画布/产物会话（与 bridge 的 canvas_session 同形）：一个产物 = 一个会话。
+        // 浏览器 mock 里也必须有这条，否则 dev 下画布 Ask 永远拿不到会话，
+        // 而"会话归属"恰恰是最容易悄悄退回项目会话的一处。
+        const wsPath = this.ws
+        const artifactId = String((cmd.payload?.artifact_id as string) ?? '')
+        if (!artifactId) {
+          this.respondCode(cmd, 'artifact_id 为空（画布会话必须绑定产物）', 'BAD_REQUEST')
+          break
+        }
+        const title = String((cmd.payload?.title as string) ?? '') || '画布会话'
+        const list = this.sessions.get(wsPath) ?? []
+        let sid = this.canvasBindings.get(artifactId) ?? ''
+        let sess = sid ? list.find((x) => x.id === sid) : undefined
+        let created = false
+        if (!sess) {
+          sid = this.genSid(wsPath, list.length + 1)
+          sess = { id: sid, title, canvas_artifact: artifactId }
+          this.sessions.set(wsPath, [...list, sess])
+          this.canvasBindings.set(artifactId, sid)
+          created = true
+        } else {
+          sess.title = title
+          sess.canvas_artifact = artifactId
+        }
+        this.respond(cmd, {
+          session_id: sid,
+          workspace: wsPath,
+          title,
+          created,
+          replaced: false,
+          sessions: this.sessions.get(wsPath) ?? [],
+        })
+        break
+      }
       case 'new_session': {
         const wsPath = this.ws
         const list = this.sessions.get(wsPath) ?? []
@@ -3117,6 +3157,10 @@ class MockTransport implements Transport {
         const list = this.sessions.get(wsPath) ?? []
         this.sessions.set(wsPath, list.filter((s) => s.id !== sid))
         this.states.delete(sid) // 摘除运行态（脚本推进/队列一并丢弃）
+        // 画布会话被删 = 绑定作废（与 bridge 的 delete_session 同一语义）。
+        for (const [artifactId, boundSid] of this.canvasBindings) {
+          if (boundSid === sid) this.canvasBindings.delete(artifactId)
+        }
         if (sid) this.emit({ event_type: 'session_closed', session_id: sid, timestamp: ts() })
         this.respond(cmd, { sessions: this.sessions.get(wsPath) ?? [] })
         break

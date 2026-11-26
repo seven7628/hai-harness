@@ -43,6 +43,14 @@ const (
 	CmdDeleteSession Command = "delete_session"
 	CmdSessionPin    Command = "session_pin"
 
+	// CmdCanvasSession 取/建某产物（画布）的专属会话（artifactId → session 绑定）。
+	//
+	// 入参 {artifact_id, workspace, title?}；回 {session_id, workspace, title, created,
+	// replaced, sessions}。为什么是一条独立命令而不是 new_session 的选项：new_session 的
+	// 语义是「激活这个会话」（前端会切 activeSessionId、抢用户的焦点），而画布 Ask 恰恰
+	// 不能把用户从画布带走 —— 取/建都必须是后台动作。见 canvas_sessions.go。
+	CmdCanvasSession Command = "canvas_session"
+
 	// —— 会话配置热切换 ——
 	CmdSwitchMode     Command = "switch_mode"
 	CmdSwitchEffort   Command = "switch_effort"

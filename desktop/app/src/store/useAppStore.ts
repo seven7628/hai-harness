@@ -1521,6 +1521,11 @@ export interface SessionMeta {
   title: string
   updatedAt?: number // 最近活跃时刻（unix ms；bridge 返回 updated_at，用于「最新在最上」排序）
   pinned?: boolean // 会话置顶（bridge 从 ~/.go-code/sessions/<wsKey>/sessions.json 读）
+  // 画布会话（Canvas Session）：非空 = 这个会话属于哪个产物（artifactId）。
+  //
+  // 归属跟**文档**走：一块画布/一个产物 = 一个会话（bridge 侧绑定表见 canvas_sessions.go）。
+  // 左栏据此分组/打标；空串 = 普通项目会话，行为与引入本字段之前逐字一致。
+  canvasArtifact?: string
 }
 
 // 项目管理：项目 = 一个工作区目录，内含多个会话；pinned 只表示左栏工作区置顶状态。
@@ -4410,6 +4415,23 @@ export interface AppState {
   deleteSession(path: string, sid: string): void // 删除会话：桥停进程+删磁盘 + 本地状态移除
   deleteWorkspace(path: string): void // 删除工作区：桥删 .go-code 元数据 + 本地项目移除（保留用户文件）
   ask(text: string, contents?: QueuedContent[]): void
+  /**
+   * 往**指定会话**发一条消息（不切换 activeSessionId、不动右栏）。
+   *
+   * 画布 Ask 的唯一发送口：它要写进「这块画布的会话」，而那个会话可能属于另一个
+   * 工作区、也可能根本不是用户当前打开的那个 —— 用 ask() 会把消息投进用户眼前的
+   * 项目会话（这是旧实现的 bug）。与 ask 共用同一条暂存队列 + ask_batch 通道，
+   * 所以推送、排队、编辑、中断的行为完全一致。
+   */
+  askTo(sid: string, text: string): void
+  /**
+   * 取/建某产物（画布）的专属会话，返回它的 sid（失败 null）。
+   *
+   * 幂等：同一个 artifactId 永远回同一个 sid（桥侧绑定表 + 自愈，见 canvas_sessions.go）。
+   * `workspace` 仅在**首次创建**时决定会话落在哪个项目；已有绑定时以绑定为准 ——
+   * 用户切到别的项目再回来，接的还是同一个会话（历史不丢）。
+   */
+  canvasSessionFor(artifactId: string, opts?: { workspace?: string; title?: string }): Promise<{ sid: string; workspace: string } | null>
   updatePending(id: number, text: string): void // 编辑暂存队列某条（推送前；确认后生效）
   removePending(id: number): void // 从暂存队列移除某条（推送前）
   flushPending(sid?: string): void // 把暂存队列整队一次性推送（ask_batch）；幂等（仅推送未推送项）
@@ -5519,13 +5541,28 @@ function normalizeSessions(list: SessionMeta[]): SessionMeta[] {
       title: String(o.title ?? o.id ?? ''),
       updatedAt: typeof o.updated_at === 'number' ? Number(o.updated_at) : (typeof o.updatedAt === 'number' ? Number(o.updatedAt) : undefined),
       pinned: o.pinned === true,
+      // 幂等：bridge 回 snake_case（canvas_artifact），已归一化的对象是 camelCase。
+      // 只认前者会在"回执 → 归一化 → applySessions 再归一化一次"时把标丢掉
+      //（实测表现：左栏画布标时有时无）。两个都认，重复归一化就无害了。
+      ...(() => {
+        const art = typeof o.canvas_artifact === 'string' ? o.canvas_artifact : (typeof o.canvasArtifact === 'string' ? o.canvasArtifact : '')
+        return art ? { canvasArtifact: art } : {}
+      })(),
     }
   })
 }
 
-// 会话排序：bridge 已排好则幂等；缺失 updatedAt 的旧数据按 id 降序（genID 单调 ≈ 创建逆序）。
+// 会话排序：**画布会话一律排在普通项目会话之后**，其余按最近活跃倒序。
+//
+// 为什么画布会话要让位：它们是"某块画布/某个产物的对话"，不是用户在项目里开的对话。
+// 混在一起按时间排，用户一天问几次画布就会把项目会话挤出左栏的 compact 名额
+// （MAX_SESSION_PINS = 5），而画布会话本身又随时能从画布上找到入口。
 function sortSessions(list: SessionMeta[]): SessionMeta[] {
+  const rank = (x: SessionMeta): number => (x.canvasArtifact ? 1 : 0)
   return [...list].sort((a, b) => {
+    const ra = rank(a)
+    const rb = rank(b)
+    if (ra !== rb) return ra - rb
     const ta = a.updatedAt ?? 0
     const tb = b.updatedAt ?? 0
     if (ta !== tb) return tb - ta
@@ -12536,6 +12573,57 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   // 编辑暂存队列某条（推送前，逐条独立编辑）：只改文本内容。纯文本消息 → 整条替换为单个
   // text 块；带附件（图片等）的消息 → 原地更新首个 text 块、保留附件；已推送项不可编辑。
+  // —— 画布/产物会话：targeted send 与取建（见 AppState 的 askTo / canvasSessionFor） ——
+  //
+  // 为什么不复用 ask(text) 加个 sid 参数：`ask` 里塞满了"没有会话时自动建会话"的分支
+  // （firstAsks 缓冲、hydrating 门控、sessionPending 竞态），而画布会话一定是**已知 sid**，
+  // 走那条路只会把自动建会话的补丁再抄一遍。这里只做「入队 + flush」两件事。
+  askTo: (sid, text) => {
+    const trimmed = text.trim()
+    const target = String(sid ?? '')
+    if (!target || !trimmed) return
+    if ((get().views[target]?.pendingQueue.length ?? 0) >= QUEUE_CAP) return
+    const contents = [{ type: 'text' as const, content: trimmed }]
+    set((s) => {
+      const v = s.views[target] ?? emptyView()
+      return setView(s, target, {
+        ...v,
+        pendingQueue: [...v.pendingQueue, { id: blockSeq++, contents, pushed: false }],
+      })
+    })
+    // 与 Composer 同一条闸门：主 run 在跑就排队（llm_end 会代推），空闲就立刻起一轮。
+    if (!mainRunActive(get().views[target])) get().flushPending(target)
+  },
+  canvasSessionFor: async (artifactId, opts) => {
+    const artifactID = String(artifactId ?? '').trim()
+    if (!artifactID) return null
+    const ws = String(opts?.workspace ?? get().workspace ?? '').trim()
+    if (!ws) return null
+    const r = await sendData({
+      type: 'canvas_session',
+      payload: {
+        workspace: ws,
+        artifact_id: artifactID,
+        ...(opts?.title ? { title: opts.title } : {}),
+      },
+    })
+    if (!r.ok || !r.data) return null
+    const sid = String(r.data.session_id ?? '')
+    if (!sid) return null
+    // 会话一定属于**绑定记录上的那个工作区**（不是调用方传的那个）：用户切到别的项目
+    // 再回来时，画布 Ask 要接回原会话，所以路由必须以回执为准。
+    const boundWS = String(r.data.workspace ?? '') || ws
+    setSessionOwnerPath(sid, boundWS)
+    // 交给 applySessions 归一化（它内部调 normalizeSessions）：这里再归一化一次曾经
+    // 把 canvas_artifact 标洗掉过 —— 单一入口，别在调用方预加工。
+    const list = Array.isArray(r.data.sessions) ? (r.data.sessions as SessionMeta[]) : []
+    if (list.length) {
+      // 并入项目树：左栏可见 + sessionWorkspaceOf 能解析到工作区（flushPending 靠它把
+      // ask_batch 的 workspace 带对；解析不到会按"当前活跃工作区"发，可能发错项目）。
+      set((s) => applySessions(s, boundWS, list))
+    }
+    return { sid, workspace: boundWS }
+  },
   updatePending: (id, text) => {
     const trimmed = text.trim()
     if (!trimmed) return

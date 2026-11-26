@@ -383,6 +383,7 @@ const zh: Record<string, string> = {
   'left.noSessions': '暂无会话',
   // 插件分组（虚拟 Project，docs/creator-mode-v0.1/09-agent-bridge.md §9）：
   // 两个子组只在「同时存在已安装与已卸载」时才带标题（只有一组时分组头已够）。
+  'left.artifactSessions': '产物会话',
   'left.plugins': '插件',
   'left.pluginsInstalled': '已安装',
   'left.pluginsUninstalled': '未安装',
@@ -611,6 +612,7 @@ const zh: Record<string, string> = {
   'left.switchHint': '点击切换为当前工作区',
   'left.more': '更多操作',
   'left.newSessionIn': '在该工作区新建会话',
+  'left.canvasSession': '画布会话（属于某块画布/产物）',
   'left.pinSession': '置顶会话',
   'left.unpinSession': '取消置顶会话',
   'left.pinSessionLimit': '每工作区最多置顶 5 个会话',
@@ -2180,6 +2182,7 @@ const zh: Record<string, string> = {
   'wb.ask.noOps': 'Agent 没有返回可应用的操作',
   'wb.ask.noPublish': 'Agent 没有发布新的白板版本',
   'wb.ask.nothingApplied': '返回的操作没有一处能应用到当前场景',
+  'wb.ask.noSession': '没能为这块白板建立会话，请重试或检查产物是否还在',
   'wb.ask.noWorkspace': '先打开一个工作区，再让 Agent 改白板',
   // —— Board（Design Workbench Phase 2A：board.json 画布；与白板是两种文档）——
   'bd.aria': '画板',
@@ -2331,6 +2334,8 @@ const zh: Record<string, string> = {
   'bd.health.entryBlocked': '这个节点的入口已失效（{entry}），已拦下避免打开空白页：先「打开默认入口」或「选择画板」。',
   'bd.health.refreshFail': '刷新失败，已保留旧封面（可以再试一次）',
   'bd.health.refreshFailCount': '{n} 个节点没能刷新（已保留旧封面）',
+  // Ask（画布发起）期间的发布：节点必须跟着走，否则「Agent 改好了、画布没动」。
+  'bd.agentRebased': 'Agent 的修改已落到画布：节点升级到 v{v}',
   'bd.publishedNewVersion': '别处发布了 v{v}；你的引用仍钉在原来那一版（点节点上的版本菜单可切到最新）',
   // —— LiveView（A0–A3）：会话状态 / 徽标 / 崩溃面 / 关闭回路 ——
   'bd.live.badge': 'LIVE',
@@ -2434,6 +2439,8 @@ const zh: Record<string, string> = {
   'bd.ask.busy': 'Agent 正在修改…',
   'bd.ask.noPublish': 'Agent 没有发布新的版本（修改未落地）',
   'bd.ask.noWorkspace': '先打开一个工作区，再让 Agent 改画板',
+  // 画布/产物会话解析失败（桥没回 sid）：不许静默失败，更不许退回用户的当前会话。
+  'bd.ask.noSession': '没能为这块画布建立会话，请重试或检查产物是否还在',
   // P2-C「生成 N 个风格」：Ask 输入条上的紧凑控件 + 占位格 + 收尾提示。
   'bd.gen.run': '生成 {n} 个风格',
   'bd.gen.hint': '从选中的产物发布 N 个风格版本，逐个落到右侧的占位格',
@@ -3609,6 +3616,7 @@ const en: Record<string, string> = {
   'left.newFolder': 'New Folder…',
   'left.noProjects': 'No workspaces',
   'left.noSessions': 'No sessions',
+  'left.artifactSessions': 'Artifact sessions',
   'left.plugins': 'Plugins',
   'left.pluginsInstalled': 'Installed',
   'left.pluginsUninstalled': 'Not installed',
@@ -3836,6 +3844,7 @@ const en: Record<string, string> = {
   'left.switchHint': 'Click to make this the active workspace',
   'left.more': 'More actions',
   'left.newSessionIn': 'New session in this workspace',
+  'left.canvasSession': 'Canvas session (belongs to a canvas/artifact)',
   'left.pinSession': 'Pin session',
   'left.unpinSession': 'Unpin session',
   'left.pinSessionLimit': 'Up to 5 sessions can be pinned per workspace',
@@ -5363,6 +5372,7 @@ const en: Record<string, string> = {
   'wb.ask.noOps': 'The Agent returned no applicable operations',
   'wb.ask.noPublish': 'The Agent did not publish a new whiteboard version',
   'wb.ask.nothingApplied': 'None of the returned operations could be applied',
+  'wb.ask.noSession': 'Could not create a session for this whiteboard — retry, or check the artifact still exists',
   'wb.ask.noWorkspace': 'Open a workspace before asking the Agent to edit the board',
   // Board (Design Workbench Phase 2A: board.json canvas; a different document from the whiteboard)
   'bd.aria': 'Board',
@@ -5513,6 +5523,8 @@ const en: Record<string, string> = {
   'bd.health.entryBlocked': 'This node\'s entry is gone ({entry}); not opening a blank page — use "Open default entry" or "Choose board" first.',
   'bd.health.refreshFail': 'Refresh failed — the previous preview was kept (try again)',
   'bd.health.refreshFailCount': '{n} node(s) could not be refreshed (previous previews kept)',
+  // Ask（画布发起）期间的发布：节点必须跟着走，否则「Agent 改好了、画布没动」。
+  'bd.agentRebased': 'The Agent\'s change landed on the canvas: node upgraded to v{v}',
   'bd.publishedNewVersion': 'v{v} was published elsewhere; your reference stays pinned (use the node version menu to switch to latest)',
   // —— LiveView (A0–A3): session state / badge / crash surface / close loop ——
   'bd.live.badge': 'LIVE',
@@ -5584,6 +5596,7 @@ const en: Record<string, string> = {
   'bd.ask.busy': 'Agent is editing…',
   'bd.ask.noPublish': 'The Agent did not publish a new version (nothing was applied)',
   'bd.ask.noWorkspace': 'Open a workspace before asking the Agent to change the board',
+  'bd.ask.noSession': 'Could not create a session for this canvas — retry, or check the artifact still exists',
   // P2-C "generate N styles": compact control in the Ask bar, slots, and wrap-up notes.
   'bd.gen.run': 'Generate {n} styles',
   'bd.gen.hint': 'Publish N style versions of the selected artifact; each lands in a slot on the right',

@@ -885,8 +885,8 @@ func TestApplyBoardOpsElementOpsRejectedWithHint(t *testing.T) {
 	for _, name := range []string{"add_element", "update_element", "remove_element"} {
 		t.Run(name, func(t *testing.T) {
 			why := bdApplySkipped(t, bdOpsBase(), BoardOp{Op: name, ID: "el-1"})
-			if !strings.Contains(why, "未实现") || !strings.Contains(why, "artifact_design_apply") {
-				t.Fatalf("拒绝原因应说明未实现并指向 artifact_design_apply: %q", why)
+			if !strings.Contains(why, "未实现") || !strings.Contains(why, "artifact_edit") {
+				t.Fatalf("拒绝原因应说明未实现并指向 artifact_edit: %q", why)
 			}
 		})
 	}
