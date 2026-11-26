@@ -11581,7 +11581,15 @@ button.file-operation:hover { background: color-mix(in srgb, var(--surface) 65%,
 /* ===== 内嵌编辑器（PR-05b：零依赖受控 textarea + 行号栏）=====
    颜色**一律走变量**（--warning/--danger/--elevated/--code-bg），深色与亮色两套主题下
    都能读；不自带色值，避免"深色模式看不见黄条"这类只在一种主题下暴露的缺陷。 */
-.editor-root { height: 100%; min-height: 0; display: flex; flex-direction: column; }
+.editor-root {
+  /* 右栏宿主 .right-body.file-mode 是 flex row：内容必须自己声明「吃满」，否则按
+     **内容固有宽度**收缩 —— textarea 的固有宽度只有默认 20 列（~150px）+ 行号栏，
+     编辑器就成了一条窄缝：长行在窄缝右边缘被硬切、右栏右侧留一条死白
+     （2026-11 用户报障「编辑文件时长行看不全」；前几轮都在调字体/内边距/滚动同步，
+     根源是宽度契约，不是对齐）。.file-activity-panel 早有这条，编辑器漏了。 */
+  flex: 1 1 auto; min-width: 0;
+  height: 100%; min-height: 0; display: flex; flex-direction: column;
+}
 .editor-head {
   flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
   padding: 5px 10px; border-bottom: 1px solid var(--border);

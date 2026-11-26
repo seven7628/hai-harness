@@ -45,6 +45,7 @@ import '../../src/runtime-tokens.css'
 
 const GO_SAMPLE = [
   'package auth', '', 'import "errors"', '', '// 解析 Bearer header',
+  '// 长行样例（宽度契约用）：这一行必须比编辑器容器宽得多，才能验出「长行被窄容器硬切」—— 所以这里继续把注释写长，长到 12px 等宽 + 中文字宽下也一定超过 700px，否则断言会在「刚好装得下」时假绿。',
   'func Parse(h string) (string, error) {', '\\tif h == "" {',
   '\\t\\treturn "", errors.New("unauthorized")', '\\t}', '\\treturn h, nil', '}', '',
 ].join('\\n')
@@ -53,11 +54,16 @@ void useAppStore.getState().start('/mock/workspace')
 useAppStore.setState({ workspace: '/mock/workspace', rightExpanded: true, settings: { editor: true } as never })
 const tab = { id: 't1', kind: 'file', path: '/mock/workspace/auth.go', mode: 'edit' } as never
 createRoot(document.getElementById('root')!).render(
-  <div style={{ height: '100vh', display: 'flex' }}>
-    <div style={{ width: 760, height: 560, margin: 12, border: '1px solid #555', display: 'flex', flexDirection: 'column' }}>
+  // 纵向排：两块各 760px。早期版本是横向两块 760 塞进 820 视口 —— 两块一起被挤成
+  // 几十像素，几何断言于是在「全都 0」上假绿（宽度契约必须能真的量到 740）。
+  <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', padding: 12, gap: 12 }}>
+    {/* 真实宿主形状：RightPanel 给编辑标签的就是 .right-body.file-mode（flex row）。
+        以前这里是个手写的 column 容器，于是「编辑器在 flex row 里按内容收缩」这个
+        宽度契约缺陷在 e2e 里永远不可见（见 ⑦ 的断言）。 */}
+    <div data-pane="real" className="right-body file-mode" style={{ width: 760, height: 520, flex: '0 0 auto', border: '1px solid #555', boxSizing: 'border-box' }}>
       <Editor tab={tab} />
     </div>
-    <div data-pane="preview" style={{ width: 760, height: 360, margin: 12, border: '1px solid #555', display: 'flex', flexDirection: 'column' }}>
+    <div data-pane="preview" style={{ width: 760, height: 360, flex: '0 0 auto', border: '1px solid #555', boxSizing: 'border-box', display: 'flex', flexDirection: 'column' }}>
       <PreviewHost file={fileRefOf('/mock/workspace/auth.go', GO_SAMPLE.length)} content={GO_SAMPLE} />
     </div>
   </div>,
@@ -133,6 +139,53 @@ async function main() {
       // ③ 代码主题跟随设置：深色主题下是高亮的 foreground，不是浏览器默认色
       const shikiColor = await page.$eval('.editor-hl .shiki', (e) => getComputedStyle(e).color)
       assert(shikiColor !== 'rgb(0, 0, 0)' && shikiColor !== 'rgb(240, 233, 228)', `高亮层前景来自代码主题（${shikiColor}）`)
+
+      // ⑦ 宽度契约（2026-11 用户报障「编辑文件时长行看不全」的根因）：
+      //    .right-body.file-mode 是 flex row，编辑器若不声明 flex 就会按**内容固有宽度**
+      //    收缩成一条窄缝（textarea 默认 20 列 ≈ 150px）：长行在窄缝右边缘被硬切，
+      //    右栏右侧留一条死白。这里量真几何，不看类名。
+      // 先把一条**超长行**灌进编辑器（走真实输入路径：受控 textarea 的 onChange →
+      // editorDocs.change → 高亮层重算）。样例里的 line 只在 PreviewHost 那侧，编辑器
+      // 的内容来自 mock 的 file_open，不灌一条就量不到「长行」。
+      const longLine = '// ' + 'long-line-width-contract-'.repeat(8) + 'END'
+      await page.evaluate(async (text) => {
+        const ta = document.querySelector('.editor-area')
+        ta.focus()
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+        setter.call(ta, text)
+        ta.dispatchEvent(new Event('input', { bubbles: true }))
+      }, ['package auth', '', '// 贴进来的长行用于几何断言', longLine,
+        ...Array.from({ length: 60 }, (_, i) => `// filler ${i + 1}`)].join('\n'))
+      await page.waitForFunction(
+        (needle) => (document.querySelector('.editor-hl')?.textContent || '').includes(needle),
+        longLine.slice(0, 40),
+        { timeout: 15_000 },
+      )
+
+      const layout = await page.evaluate(() => {
+        const body = document.querySelector('[data-pane="real"]')
+        const root = body.querySelector('.editor-root')
+        const area = body.querySelector('.editor-area')
+        const pre = body.querySelector('.editor-hl pre')
+        const cs = getComputedStyle(body)
+        const inner = body.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)
+        return {
+          inner: Math.round(inner),
+          root: Math.round(root.getBoundingClientRect().width),
+          area: area.clientWidth,
+          pre: pre.scrollWidth,
+          areaScroll: area.scrollWidth,
+          gutter: body.querySelector('.editor-gutter').getBoundingClientRect().width,
+        }
+      })
+      // 先证明「这块面板真的宽」——否则 760/20 一起塌成 0 时，下面的相等断言会假绿。
+      assert(layout.inner >= 700, `探针面板真的有宽度（右栏内容宽=${layout.inner}px）`)
+      assert(Math.abs(layout.root - layout.inner) <= 1, `编辑器吃满右栏（root=${layout.root}px / 右栏内容宽=${layout.inner}px）`)
+      assert(layout.area > 600, `正文区跟着吃满（area=${layout.area}px，行号栏=${Math.round(layout.gutter)}px）`)
+      // 「长行看不全」的真正反面不是「一定要换行」，而是**能滚到**：textarea 自己
+      // 有横向溢出（scrollWidth > clientWidth），高亮层按同一宽度铺开（pre 不窄于正文区）。
+      assert(layout.areaScroll > layout.area + 200, `长行在正文区里是横向溢出可滚（scrollW=${layout.areaScroll} > clientW=${layout.area}）`)
+      assert(layout.pre >= layout.areaScroll - 20, `高亮层跟着铺到同一宽度（pre=${layout.pre} / areaScroll=${layout.areaScroll}）`)
 
       if (SHOT_DIR) {
         fs.mkdirSync(SHOT_DIR, { recursive: true })
