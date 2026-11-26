@@ -95,3 +95,26 @@ func registerLoadSkill(ctx context.Context, eng *tools.Engine, sk *skills.Regist
 	}
 	eng.RegisterTool(ctx, tool)
 }
+
+// refreshLoadSkillCapabilities 把**最终**工具集算出的能力面回写到已注册的 load_skill。
+//
+// 为什么需要这一步（用户实测：「skill create-mode is unavailable … requires tool:
+// ui_inspect, surface_install」但是开关已经打开）：
+// registerLoadSkill 在 newSessionEngineAt 的末尾就绑定了能力面，而 ui_inspect /
+// surface_* / office_* 是在**它之后**、由 buildLoop（或 buildPluginEngine / Hub 的
+// 工作区工具）补注册的 —— 那份能力面是残缺的，requires.tools 里点名这些工具的技能
+// 会被判成"本会话没有"，与模型实际能用的工具不一致。
+//
+// 幂等：caps 为 nil 或引擎里没有 load_skill（无技能注册表）时是 no-op。
+func refreshLoadSkillCapabilities(eng *tools.Engine, caps *skills.Capabilities) {
+	if eng == nil || caps == nil {
+		return
+	}
+	t, err := eng.GetTool(context.Background(), "load_skill")
+	if err != nil {
+		return
+	}
+	if ls, ok := t.(*skills.LoadSkillTool); ok {
+		ls.WithCapabilities(caps)
+	}
+}

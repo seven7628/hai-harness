@@ -272,6 +272,10 @@ func (m *manager) hubLoopOptions(ws *workspaceRuntime, sid string, spec *hubSess
 	threshold = math.Min(agenthub.MaxCompressThreshold, math.Max(agenthub.MinCompressThreshold, threshold))
 	systemPrompt := agenthub.RenderSystem(agenthub.PromptSpec{Agent: &spec.Agent, Group: spec.Group, Members: spec.Members})
 	sameProvider := m.provCfg.newProvider(p.Provider)
+	// 能力面按**最终**工具集算，并回写已注册的 load_skill：Hub 的工作区/任务板工具是在
+	// buildHubEngine 里 newSessionEngine **之后**补注册的（见 refreshLoadSkillCapabilities）。
+	hubCaps := skillCapabilitiesFor(m.provCfg, p.Provider, p.Model, eng)
+	refreshLoadSkillCapabilities(eng, hubCaps)
 	opts := []agents.Option{
 		agents.WithProvider(sameProvider),
 		agents.WithProviderName(p.Provider),
@@ -297,7 +301,7 @@ func (m *manager) hubLoopOptions(ws *workspaceRuntime, sid string, spec *hubSess
 		agents.WithRetryBackoff(agents.FixedBackoff(time.Second)),
 		agents.WithCompactBackoff(3 * time.Minute),
 		agents.WithSkills(ws.skills), // L5：全局层技能清单
-		agents.WithSkillCapabilities(skillCapabilitiesFor(m.provCfg, p.Provider, p.Model, eng)),
+		agents.WithSkillCapabilities(hubCaps),
 		agents.WithSubagents(ws.subagents),
 	}
 	if spec.MemoryInjection != "" {

@@ -6839,6 +6839,10 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 	// 返回值交给 rebuildLoop 存进 bridgeSession.skillCaps —— 宿主 UI 的 skills 命令读同一份，
 	// 保证「面板显示可用的」== 「loop 实际注入清单的」。
 	skillCaps := skillCapabilitiesFor(m.provCfg, prov, model, eng)
+	// 上面这一份是**最终**工具集（含 buildLoop 补注册的 ui_inspect / surface_* / office_*）。
+	// load_skill 在 newSessionEngineAt 末尾绑的是残缺版 —— 不回写，requires.tools 点名
+	// 这些工具的技能（create-mode）会被误判成"本会话没有该工具"。
+	refreshLoadSkillCapabilities(eng, skillCaps)
 	opts = append(opts,
 		agents.WithSkills(sk),                            // 技能发现清单注入 system（渐进披露）+ /skills 命令
 		agents.WithSkillCapabilities(skillCaps),          // 清单/命令/load_skill 三处同源过滤（按选中模型）
