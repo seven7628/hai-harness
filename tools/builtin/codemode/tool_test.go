@@ -238,9 +238,11 @@ func TestPrepareLoadoutAppendsOnlyToCallableTools(t *testing.T) {
 	}
 }
 
-// TestPrepareLoadoutModeOnlyAppendsNothing mode:"only" 下模型只拿 codemode，
-// 已声明工具（即将被隐藏）不该再被追加片段。
-func TestPrepareLoadoutModeOnlyAppendsNothing(t *testing.T) {
+// TestPrepareLoadoutModeOnlyFiltersDeclared mode:"only" 下声明集被裁成「外侧工具 + 自己」。
+//
+// 外侧名单为空时结果是一个**空但非 nil** 的切片：nil 会被引擎当成「不改写」，
+// 等于悄悄退回 mode:"on"（那正是「我明明开了 only 却全都还在」的形态）。
+func TestPrepareLoadoutModeOnlyFiltersDeclared(t *testing.T) {
 	t.Parallel()
 	direct := &tierStub{BaseTool: tools.BaseTool{Name_: "read_file", Description_: "read", Params_: map[string]any{}},
 		exp: tools.ExposureDirect}
@@ -248,8 +250,15 @@ func TestPrepareLoadoutModeOnlyAppendsNothing(t *testing.T) {
 		Tools: func() []tools.Tool { return []tools.Tool{direct} },
 		Mode:  func() Mode { return ModeOnly },
 	})
-	if out := tool.PrepareLoadout(context.Background(), []core.ToolSchema{{Name: "read_file", Description: "read"}}); out != nil {
-		t.Fatalf("mode:only 不该改写任何描述: %+v", out)
+	out := tool.PrepareLoadout(context.Background(), []core.ToolSchema{
+		{Name: "read_file", Description: "read"},
+		{Name: ToolName, Description: "self"},
+	})
+	if out == nil {
+		t.Fatal("mode:only 必须返回过滤后的声明集（nil = 引擎不改写 = 退回 on）")
+	}
+	if len(out) != 1 || out[0].Name != ToolName {
+		t.Fatalf("外侧名单为空时只剩 codemode 自己: %+v", out)
 	}
 	// 而且 only 模式下 direct 工具要进描述（模型看不到它们了，目录是唯一入口）。
 	cat, err := tool.catalog()
@@ -611,4 +620,140 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// ---- mode:"only"：外侧工具「声明给模型」与「脚本可达」互斥 ----
+
+// TestOnlyModeLoadoutKeepsOuterToolsOnly PrepareLoadout 在 only 模式下把声明集裁成
+// 「外侧工具 + 自己」，其余（含 deferred/model-only）裁掉；自己不追加任何推销片段。
+//
+// 这是「其余全部经脚本触达」的唯一落地点：引擎侧没有 hiddenDeclarations，
+// 而 LoadoutProvider 的返回值就是模型最终看到的工具表。
+func TestOnlyModeLoadoutKeepsOuterToolsOnly(t *testing.T) {
+	t.Parallel()
+	tool := New(Options{
+		Tools: func() []tools.Tool {
+			return []tools.Tool{
+				newTierStub("read_file", tools.ExposureDirect),
+				newTierStub("artifact_publish", tools.ExposureDirect),
+				newTierStub("artifact_edit", tools.ExposureDirect),
+			}
+		},
+		Mode:       func() Mode { return ModeOnly },
+		OuterTools: []string{"read_file"},
+	})
+	// codemode 刻意排在中间：only 模式同样要把它挪到最前（顺序是模型所见的一部分）。
+	declared := []core.ToolSchema{
+		{Name: "artifact_edit", Description: "edit"},
+		{Name: ToolName, Description: "codemode self"},
+		{Name: "artifact_publish", Description: "publish"},
+		{Name: "read_file", Description: "read"},
+	}
+	out := tool.PrepareLoadout(context.Background(), declared)
+	got := make([]string, 0, len(out))
+	for _, s := range out {
+		got = append(got, s.Name)
+	}
+	if strings.Join(got, ",") != ToolName+",read_file" {
+		t.Fatalf("only 模式声明集 = %v, want [%s read_file]（自己排最前）", got, ToolName)
+	}
+	if d := descOf(out, "read_file"); d != "read" {
+		t.Fatalf("外侧工具描述被改写了（%q）—— only 模式下不该追加「也能从脚本调」", d)
+	}
+}
+
+// TestOnlyModeCatalogExcludesOuterTools 外侧工具既不进目录、也**不可编排**：
+// Names/RawNames 里没有它们（于是 searchTools / describeTool / 直呼三条路都不通），
+// 但会记进 DirectOnly —— 桥据它给一条「直接调，别包进脚本」的指路错误。
+func TestOnlyModeCatalogExcludesOuterTools(t *testing.T) {
+	t.Parallel()
+	tool := New(Options{
+		Tools: func() []tools.Tool {
+			return []tools.Tool{
+				newTierStub("read_file", tools.ExposureDirect),
+				newTierStub("TaskList", tools.ExposureDirect),
+				newTierStub("artifact_publish", tools.ExposureDirect),
+			}
+		},
+		Mode:       func() Mode { return ModeOnly },
+		OuterTools: []string{"read_file", "TaskList"},
+	})
+	snap := tool.snapshot()
+	cat, err := tool.catalog()
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	for _, gone := range []string{"read_file", "TaskList"} {
+		if _, ok := cat.Names[gone]; ok {
+			t.Fatalf("%s 不得进 Names（脚本会调到外侧工具）", gone)
+		}
+		if _, ok := cat.RawNames[gone]; ok {
+			t.Fatalf("%s 不得进 RawNames（双键调用会调到外侧工具）", gone)
+		}
+	}
+	if strings.Join(cat.DirectOnly, ",") != "TaskList,read_file" {
+		t.Fatalf("DirectOnly = %v, want [TaskList read_file]（排序保证诊断稳定）", cat.DirectOnly)
+	}
+	if _, ok := cat.Names["artifact_publish"]; !ok {
+		t.Fatal("非外侧的 direct 工具必须可编排（only 模式的定义）")
+	}
+
+	b := &bridge{cat: cat, byRaw: snap.byRaw, ns: snap.ns}
+	if hits := b.search("read_file", defaultSearchLimit, "", false); len(hits) != 0 {
+		t.Fatalf("searchTools 不得搜到外侧工具: %+v", hits)
+	}
+	// raw 名与归一后的脚本名都要给同一条指路错误（normalize 只替换非法标识符字符，
+	// 不改大小写：TaskList 的脚本名就是 TaskList）。
+	for _, name := range []string{"read_file", "TaskList"} {
+		_, err := b.resolve(name)
+		if err == nil || !strings.Contains(err.Error(), "declared directly") {
+			t.Fatalf("resolve(%q) = %v, want 「declared directly」指路错误", name, err)
+		}
+	}
+}
+
+// TestOnModeCatalogKeepsOuterToolsCallable 反向钉子：同样的 OuterTools 在 mode:"on"
+// 下必须**不生效**（direct 工具照旧可编排）—— 否则升级会把现有 codemode 用法打断。
+func TestOnModeCatalogKeepsOuterToolsCallable(t *testing.T) {
+	t.Parallel()
+	tool := New(Options{
+		Tools:      func() []tools.Tool { return []tools.Tool{newTierStub("read_file", tools.ExposureDirect)} },
+		Mode:       func() Mode { return ModeOn },
+		OuterTools: []string{"read_file"},
+	})
+	cat, err := tool.catalog()
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	if _, ok := cat.Names["read_file"]; !ok {
+		t.Fatal("mode:\"on\" 下 read_file 必须仍可编排（OuterTools 只在 only 生效）")
+	}
+	if len(cat.DirectOnly) != 0 {
+		t.Fatalf("mode:\"on\" 不该有 DirectOnly: %v", cat.DirectOnly)
+	}
+}
+
+// TestOnlyModeExcludeIgnoresNonDeclared Exclude 只对「声明给模型」的工具生效。
+//
+// 反例形态：outer_tools 里写了一个 deferred 的 MCP 工具名。若按名字硬删，那条工具会从
+// 「可编排 + searchTools 可检索」里静默消失 —— 有配置、没通道，正是 §7.11 反复强调的坑。
+func TestOnlyModeExcludeIgnoresNonDeclared(t *testing.T) {
+	t.Parallel()
+	tool := New(Options{
+		Tools: func() []tools.Tool {
+			return []tools.Tool{newTierStub("mcp__x__y", tools.ExposureDeferred)}
+		},
+		Mode:       func() Mode { return ModeOnly },
+		OuterTools: []string{"mcp__x__y"},
+	})
+	cat, err := tool.catalog()
+	if err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	if _, ok := cat.Names["mcp__x__y"]; !ok {
+		t.Fatal("deferred 工具被 outer_tools 误删：配置写错不该让 MCP 工具静默不可达")
+	}
+	if len(cat.DirectOnly) != 0 {
+		t.Fatalf("非声明档不进 DirectOnly: %v", cat.DirectOnly)
+	}
 }

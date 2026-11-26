@@ -48,11 +48,16 @@ type Mode string
 const (
 	// ModeOn 已声明工具保持声明（进模型工具表），其描述追加「也可从脚本调用」片段。
 	ModeOn Mode = "on"
-	// ModeOnly 已声明工具**对模型隐藏**，全部经脚本触达；描述改列全部可编排名。
+	// ModeOnly 只把 Options.OuterTools 里的工具**声明给模型**，其余全部对模型隐藏、
+	// 只能经脚本触达；描述改列全部可编排工具（外侧那批除外 —— 它们已经在模型工具表里，
+	// 再列一遍就是同一份 schema 注入两次）。
 	//
-	// Wave 2 只兑现「描述改列全部」这一半；「对模型隐藏」需要 ToolParams 侧的
-	// hiddenDeclarations 语义（pi prepareLoadout 的第二个返回值），本仓尚未接
-	// —— 见 P2-d。装配方现在**不要**用 ModeOnly。
+	// 「对模型隐藏」由本工具的 LoadoutProvider 兑现（PrepareLoadout 返回过滤后的声明集）：
+	// 引擎没有 hiddenDeclarations，装配方也不该为此多一条专用通道。
+	//
+	// 外侧工具在脚本里**不可达**（不进 Names/RawNames ⇒ searchTools / describeTool 也
+	// 找不到）。这是 only 与 on 的关键差别：不是「只是不列出来」，而是两侧互斥 ——
+	// 声明给模型的，脚本里就调不到；脚本里调得到的，模型工具表里就没有。
 	ModeOnly Mode = "only"
 )
 
@@ -89,6 +94,18 @@ type Options struct {
 
 	// Mode 当前模式（nil 或返回空串 = ModeOn）。
 	Mode func() Mode
+
+	// OuterTools 「外侧工具」（raw 名，大小写敏感）：mode:"only" 时仍然声明给模型的工具。
+	//
+	// 三个语义同时成立（改任何一条都要同步改 PrepareLoadout 与 catalog()）：
+	//   - 声明给模型（PrepareLoadout 只保留它们 + 本工具）；
+	//   - 不进目录（catalog 的 Exclude）—— 否则同一份 schema 在提示里出现两遍；
+	//   - 脚本里调不到（BuildCatalog 的 Exclude 同时把它们挡在 Names/RawNames 外，
+	//     searchTools / describeTool 因此也找不到）。
+	//
+	// mode:"on" 时整条配置不生效（direct 工具照旧可编排）。未注册的名字静默忽略：
+	// 同一份名单要能喂给 Work（无 bash）/Hub/插件等不同工具面。
+	OuterTools []string
 
 	// InlineBudget 目录描述的估算 token 上限（nil = DefaultInlineBudget；
 	// 返回 <0 = 不限）。装配方读 codemode.inline_budget 配置。
@@ -127,6 +144,12 @@ type Tool struct {
 	*tools.BaseTool
 	opts Options
 
+	// outer 外侧工具名集合（Options.OuterTools 的索引形态）。
+	// 构造时算一次：Options 是值语义、构造后不再变；而 PrepareLoadout 与 catalog()
+	// 每次 ToolParams 都会读它（两处必须看到**同一份**集合，否则「声明」与「不列举」
+	// 会漂移成两个名单）。
+	outer map[string]bool
+
 	mu     sync.Mutex
 	exec   *execproc.Executor // 惰性建（Options.Exec 未给时）
 	store  *Store             // 惰性建（Options.Store 未给时 = 进程内内存 store）
@@ -147,7 +170,12 @@ var (
 
 // New 构造工具。opts 全零也合法（见 Options 注释）。
 func New(opts Options) *Tool {
-	t := &Tool{opts: opts}
+	t := &Tool{opts: opts, outer: map[string]bool{}}
+	for _, name := range opts.OuterTools {
+		if name != "" {
+			t.outer[name] = true
+		}
+	}
 	t.BaseTool = &tools.BaseTool{
 		Name_: ToolName,
 		// Description 由 Description() 现算（目录随工具集变化）—— 这里填的只是
@@ -238,10 +266,14 @@ func (t *Tool) Description() string {
 	return cat.Description
 }
 
-// PrepareLoadout 实现 tools.LoadoutProvider：mode:"on" 时给**已声明**工具的描述追加
-// 「本工具也可从脚本调用」片段。
+// PrepareLoadout 实现 tools.LoadoutProvider，两种模式做的是两件不同的事：
 //
-// 四条纪律：
+//   - mode:"on"：给**已声明**工具的描述追加「本工具也可从脚本调用」片段（四条纪律见下）；
+//   - mode:"only"：把声明集**裁成**外侧工具 + 自己（onlyLoadout）。这是 only 模式
+//     「其余全部经脚本触达」的唯一落地点 —— 引擎侧没有 hiddenDeclarations，装配方也
+//     不该为此另开通道。
+//
+// mode:"on" 的四条纪律：
 //   - 只给**脚本里真能调到**的工具追加（tools.CallableFromScript 是唯一真源）：
 //     给 model-only / hidden 的条目写「也能从脚本调」是纯谎话，而 codemode 自己就是
 //     model-only —— 于是它天然不会被追加（不需要特判名字）；
@@ -252,11 +284,13 @@ func (t *Tool) Description() string {
 //     内置工具现在保持描述逐字节不变（默认 false = 零迁移成本），MCP 适配器显式 opt-in；
 //   - 片段只依赖**该条自己**的 raw 名（字节稳定，见 codemodeDeclarationFormat）；
 //   - 不改 Name / Parameters，也不新增/删除条目（只改 Description）。
-//
-// mode 不是 "on" 时返回 nil（= 不改写）。
 func (t *Tool) PrepareLoadout(_ context.Context, declared []core.ToolSchema) []core.ToolSchema {
-	if t.mode() != ModeOn {
-		return nil
+	switch t.mode() {
+	case ModeOnly:
+		return t.onlyLoadout(declared)
+	case ModeOn:
+	default:
+		return nil // 空串/未知 → 不改写（mode() 已归一，这里只做防御）
 	}
 	snap := t.snapshot()
 	out := make([]core.ToolSchema, 0, len(declared))
@@ -292,6 +326,33 @@ func (t *Tool) PrepareLoadout(_ context.Context, declared []core.ToolSchema) []c
 	}
 	if !changed {
 		return nil
+	}
+	return out
+}
+
+// onlyLoadout mode:"only" 的声明集：外侧工具 + 自己（自己排最前）。
+//
+// 三条边界：
+//   - 只保留**配置里点名**的外侧工具：没点名的一律裁掉（这就是「其余全部进脚本」）；
+//   - 不追加任何描述片段：only 模式下「也能从脚本调用」对外侧工具是**假话**（它们
+//     脚本里不可达），而 MCP 是 deferred、本来就不在声明集里；
+//   - 返回**非 nil**：空集合也是有效结果（外侧工具一个都没注册时只剩 codemode）——
+//     返回 nil 会被引擎当成「不改写」，等于退回 on 模式。
+func (t *Tool) onlyLoadout(declared []core.ToolSchema) []core.ToolSchema {
+	out := make([]core.ToolSchema, 0, len(t.outer)+1)
+	var self *core.ToolSchema
+	for i := range declared {
+		s := declared[i]
+		if s.Name == ToolName {
+			self = &s
+			continue
+		}
+		if t.outer[s.Name] {
+			out = append(out, s)
+		}
+	}
+	if self != nil {
+		return append([]core.ToolSchema{*self}, out...)
 	}
 	return out
 }
@@ -366,14 +427,42 @@ func (t *Tool) snapshot() toolSnapshot {
 // catalog 生成描述与命名映射（描述生成 + Call 的目录表共用同一份调用）。
 func (t *Tool) catalog() (*Catalog, error) {
 	snap := t.snapshot()
-	return BuildCatalog(DescribeOptions{
+	opts := DescribeOptions{
 		Tools:      snap.catalog,
 		Namespaces: snap.ns,
-		// mode:"only" = 已声明工具对模型隐藏，故描述里要把 direct 档也列出来；
+		// mode:"only" = 其余工具对模型隐藏，故描述里要把 direct 档也列出来；
 		// mode:"on"（默认）= 它们已经在模型工具表里，再列一遍纯烧 3000 token 预算。
 		ListDirect:   t.mode() == ModeOnly,
 		InlineBudget: t.budget(),
-	})
+	}
+	if t.mode() == ModeOnly {
+		// 外侧工具：声明给模型 + 不进目录 + 脚本里调不到（三件事同一份名单）。
+		// 只在 only 模式传：on 模式下这几个名字仍然必须可编排（现有 codemode 用法）。
+		opts.Exclude = t.excludeForMode()
+	}
+	return BuildCatalog(opts)
+}
+
+// excludeForMode 本模式下「脚本里不可达」的工具名（只有 only 模式非空）。
+//
+// Call 与 Description 两条生成路径都从**这里**取，避免两处各判一次 mode —— 那正是
+// 「描述里不列、脚本里却调得到」这类不一致的来源。
+func (t *Tool) excludeForMode() []string {
+	if t.mode() != ModeOnly {
+		return nil
+	}
+	return t.outerNames()
+}
+
+// outerNames 外侧工具的 raw 名（排序：BuildCatalog 的输入集合必须有序，否则
+// 同一份配置两次生成的描述字节可能不同 —— 前缀缓存按字节匹配）。
+func (t *Tool) outerNames() []string {
+	out := make([]string, 0, len(t.outer))
+	for name := range t.outer {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // mode 当前模式（未配置/空串 = ModeOn，对齐 pi 的 `mode ?? "on"`）。

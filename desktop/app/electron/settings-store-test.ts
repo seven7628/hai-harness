@@ -346,6 +346,40 @@ test('settings:set 放行 features.surfaceTools（默认不写；开关只写用
   if (!unknown.ok) assert.match(unknown.error, /unknown settings key features\.other/)
 })
 
+test('settings:set 放行 codemode.mode="only" 与 outer_tools（否则开关写盘失败 → reload 不发）', () => {
+  // 失败形态（本用例存在的理由）：setCodemodeEnabled 发的是 {...当前 codemode 段, enabled}，
+  // 用户手写的 mode:"only"/outer_tools 会被原样带回 patch。写侧白名单不认识它们 →
+  // applySettingsPatch 拒绝整次写入 → 渲染层 r.ok=false → 不触发 reload_settings →
+  // 用户看到的是「开关点了没反应」。
+  const patch = { codemode: { enabled: true, mode: 'only', outer_tools: ['read_file', 'TaskList'] } }
+  const r = applySettingsPatch(v2(), patch)
+  assert.ok(r.ok)
+  if (r.ok) assert.deepEqual(r.raw.codemode, patch.codemode)
+
+  // 回带场景：磁盘里已经有 only + outer_tools，UI 只改 enabled —— 其余字段必须原样保留。
+  const disk: JsonObject = {
+    schema_version: 2,
+    codemode: { enabled: true, mode: 'only', outer_tools: ['bash'] },
+  }
+  const toggled = applySettingsPatch(disk, {
+    codemode: { ...(disk.codemode as JsonObject), enabled: false },
+  })
+  assert.ok(toggled.ok)
+  if (toggled.ok) {
+    assert.deepEqual(toggled.raw.codemode, { enabled: false, mode: 'only', outer_tools: ['bash'] })
+  }
+
+  // 拼错的档位仍然拒绝（白名单只放行 on/only/off；'sometimes' 不许被静默写成脏值）。
+  const badMode = applySettingsPatch(v2(), { codemode: { mode: 'sometimes' } })
+  assert.equal(badMode.ok, false)
+  if (!badMode.ok) assert.match(badMode.error, /codemode\.mode/)
+
+  // outer_tools 必须是字符串数组。
+  const badOuter = applySettingsPatch(v2(), { codemode: { outer_tools: 'bash' } })
+  assert.equal(badOuter.ok, false)
+  if (!badOuter.ok) assert.match(badOuter.error, /codemode\.outer_tools/)
+})
+
 test('一次 theme patch 的 diff 只有 theme + explicit（已迁移 v2）；未迁移 v1 由写路径先迁移', () => {
   // v2 已迁移文件：schema_version 已在 → diff = theme + explicit
   const v2Before = v2()

@@ -733,6 +733,15 @@ type DescribeOptions struct {
 	// 注意这只影响**列举**：两种取值下 direct 工具都在 Names 映射表里（可编排性由
 	// tools.CallableFromScript 决定，与列举无关 —— exposure 表里 callable ≠ declared）。
 	ListDirect bool
+	// Exclude 既不列举、也**不可编排**的 raw 名（mode:"only" 的外侧工具）。
+	//
+	// 与 ListDirect=false 的区别是本质的：后者只是「不写进描述」（脚本仍可调用），
+	// 本字段是「脚本里不可达」—— 不进 Names/RawNames ⇒ searchTools / describeTool /
+	// 直呼三条路都找不到它。解耦两件事的原因：only 模式下外侧工具既要「声明给模型」
+	// （所以不能靠 exposure 改档），又要「脚本不可达」（所以不能只靠不列举）。
+	//
+	// 空 = 不过滤（mode:"on" 恒为空）。
+	Exclude []string
 	// InlineBudget 目录描述的估算 token：nil = DefaultInlineBudget；
 	// <0 = 不限（全部列出）；0 = 只列组标题。
 	InlineBudget *int
@@ -840,6 +849,9 @@ type Catalog struct {
 	RawNames map[string]string
 	// Deferred deferred 档 raw 名（排序；决定是否追加 DEFERRED_TOOLS_GUIDANCE）。
 	Deferred []string
+	// DirectOnly 被 Exclude 挡在脚本外的 raw 名（排序）。唯一的消费者是桥的错误文案：
+	// 模型在脚本里直呼一个外侧工具时，回「直接调它，别包进脚本」而不是含糊的 unknown tool。
+	DirectOnly []string
 
 	Budget     int // 生效预算（估算 token；-1 = 不限）
 	UsedTokens int // 整段描述的估算 token
@@ -903,6 +915,15 @@ func BuildCatalog(opts DescribeOptions) (*Catalog, error) {
 	}
 
 	// 3) 分层：可编排（进映射表）与列举（进目录）是两件事，见 tools/exposure.go 表。
+	//    Exclude（only 模式的外侧工具）在**分层之前**判：它们既不可编排也不列举，
+	//    与 model-only/hidden 的结果相同，区别只在于它们是**声明给模型**的（由宿主
+	//    的 loadout 决定），所以原因不同、错误文案也不同（见 Catalog.DirectOnly）。
+	excluded := make(map[string]bool, len(opts.Exclude))
+	for _, name := range opts.Exclude {
+		if name != "" {
+			excluded[name] = true
+		}
+	}
 	cat := &Catalog{
 		Names:      map[string]string{},
 		RawNames:   map[string]string{},
@@ -913,6 +934,16 @@ func BuildCatalog(opts DescribeOptions) (*Catalog, error) {
 	listed := make([]CatalogTool, 0, len(sorted))   // 进目录（direct[可选]/codemode）
 	for _, t := range sorted {
 		st := t.asTool()
+		if excluded[t.Name] && tools.DeclaredToModel(st) {
+			// 外侧工具（mode:"only"）：声明给模型，脚本内不可达。sorted 已按名字序，
+			// 于是 DirectOnly 天然有序（错误文案与诊断都要求稳定顺序）。
+			cat.DirectOnly = append(cat.DirectOnly, t.Name)
+			continue
+		}
+		// 注：Exclude 命中但**不是声明档**（deferred/codemode/hidden）时忽略这条排除。
+		// 语义上 Exclude 表达的是「它已经声明在别处」，对未声明的工具无意义；而按名字
+		// 硬删会把一条写错名字的 outer_tools 变成「MCP 工具静默不可达」（pi #7.11 的
+		// 同一类坑：有配置、没通道）。
 		if !tools.CallableFromScript(st) {
 			continue // model-only（codemode 自己）/ hidden：既不可编排也不列举
 		}

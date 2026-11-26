@@ -151,6 +151,7 @@ func (t *Tool) Call(ctx context.Context, _ string, args string) (string, error) 
 		Tools:        snap.catalog,
 		Namespaces:   snap.ns,
 		ListDirect:   t.mode() == ModeOnly,
+		Exclude:      t.excludeForMode(),
 		InlineBudget: t.budget(),
 	})
 	if err != nil {
@@ -344,6 +345,14 @@ func (b *bridge) resolve(name string) (string, error) {
 	if _, ok := b.cat.RawNames[name]; ok {
 		return name, nil
 	}
+	// 外侧工具（mode:"only"）：模型知道它、但脚本里调不到。给一条**指路**的错误，
+	// 而不是让它去翻目录再猜（unknown tool 会诱发 2~3 次无效试探，这在 2026-10-24
+	// 的评测记录里是「脚本去找一个明明在工具表里的工具」的主因）。
+	if b.isDirectOnly(name) {
+		return "", fmt.Errorf("%q is declared directly in this session (codemode mode \"only\"): "+
+			"call it as a normal tool, not from inside a script - scripts can only reach the tools "+
+			"listed in the codemode description", name)
+	}
 	msg := fmt.Sprintf("unknown tool %q: it is not in this call's codemode tool table "+
 		"(hidden, model-only and otherwise non-callable tools are not listed) - use "+
 		"searchTools(query) or read the tool list in the codemode description", name)
@@ -355,7 +364,20 @@ func (b *bridge) resolve(name string) (string, error) {
 	return "", errors.New(msg)
 }
 
-// runTool 派发一次子调用。
+// isDirectOnly name 是否命中 mode:"only" 的外侧工具（raw 名与脚本名都认）。
+//
+// 为什么两种都认：模型可能照抄工具表里的 raw 名（`mcp__srv__tool`），也可能按脚本
+// 命名规则写归一后的名字（`-`/`.`/`:` 变 `_`；normalize 不改大小写）—— 两条都该拿到
+// 同一条指路错误，而不是一个 unknown tool。
+func (b *bridge) isDirectOnly(name string) bool {
+	for _, raw := range b.cat.DirectOnly {
+		if name == raw || name == normalize(raw) {
+			return true
+		}
+	}
+	return false
+}
+
 // runTool 派发一次子调用。seq 是**写类保序**的票号（F3，见 scriptSeq）—— 0 表示拿不到
 // 票号（直接构造 ScriptCall 的调用面），此时不排队、行为退回到达序。
 func (b *bridge) runTool(ctx context.Context, raw string, args json.RawMessage, seq int64) execproc.ScriptResult {

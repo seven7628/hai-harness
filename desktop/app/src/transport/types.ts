@@ -120,9 +120,17 @@ export interface CronSettings {
 export interface CodemodeSettings {
   // 是否注册 codemode 工具（默认 false = 完全不注册）。
   enabled: boolean
-  // 模式："on"（默认，已声明工具保持声明 + 描述追加「也可从脚本调用」）| "off"（不激活）。
-  // "only"（已声明工具对模型隐藏）在 Wave 2 只做了一半，bridge 会**拒绝**它并按关闭处理。
-  mode?: 'on' | 'off'
+  // 模式：
+  //   "on"   默认 —— 已声明工具保持声明，其描述追加「也可从脚本调用」；脚本可调所有 direct 工具。
+  //   "only" 只把 outer_tools 声明给模型，其余全部经脚本触达；外侧工具反过来脚本不可达
+  //          （不进目录、searchTools / describeTool 也搜不到）。仅**项目会话**生效，
+  //          Hub 智能体与插件虚拟项目保持 "on"。
+  //   "off"  不激活（与 enabled=false 同义）。
+  mode?: 'on' | 'only' | 'off'
+  // mode:"only" 的外侧工具（raw 名，大小写敏感）。缺省 = bridge 的
+  // defaultCodemodeOuterTools()（21 个：文件/命令/子智能体/视觉/会话状态）。
+  // 未注册的名字静默忽略；空数组 = 只留 codemode（极端档）。
+  outer_tools?: string[]
   // 目录描述的估算 token 上限：>0 覆盖，<0 = 不限，0/缺省 = 工具内建默认（3000）。
   inline_budget?: number
   // 脚本未在首行 // @options 声明 timeout_ms 时的默认墙钟上限（秒，>0，≤ 3600）。

@@ -16,9 +16,19 @@ package main
 //
 // # 配置形状（settings.json 顶层，自由 JSON 加顶层字段的先例：browser_engine/cron/mesh）
 //
-//	{"codemode": {"enabled": true, "mode": "on", "inline_budget": 3000, "budget_seconds": 60}}
+//	{"codemode": {"enabled": true, "mode": "only", "outer_tools": ["bash","read_file"],
+//	              "inline_budget": 3000, "budget_seconds": 60}}
 //
 // 字段语义见 codemodeSettings 的注释与 §7.17 的配置表；缺失 → 默认（不报错）。
+//
+// # mode:"only"（2026-11）：只把 outer_tools 里的工具声明给模型
+//
+// 其余工具**全部**对模型隐藏、只能经脚本触达；外侧工具反过来也**脚本不可达**（不进目录、
+// searchTools / describeTool 也找不到）—— 两侧互斥，同一份 schema 不会被注入两遍。
+// 出厂外层名单见 defaultCodemodeOuterTools()（21 个：文件/命令/子智能体/视觉/会话状态）。
+//
+// 只对**项目会话**生效（registerCodemode 的 onlyApplies）：Hub 智能体与插件虚拟项目保持
+// mode:"on"，它们的工具面由 AgentProfile.tools / denylist 归属，且存在同名不同义的工具。
 //
 // # 热读的边界（诚实交代）
 //
@@ -61,10 +71,13 @@ const (
 
 // codemodeSettings settings.json 的 codemode 段（**已校验、已补齐默认**的形态）。
 //
-// 字段与默认值（三条都由 loadCodemodeSettings 保证不会出现第三种值）：
+// 字段与默认值（都由 loadCodemodeSettings 保证不会出现第三种值）：
 //
 //	Enabled      默认 false（出厂关闭）
-//	Mode         只会是 codemode.ModeOn（"only" 被拒绝：Wave 2 只做了一半，见 §7.16）
+//	Mode         "on"（默认：已声明工具保持声明）| "only"（只保留 OuterTools 声明给模型，
+//	             其余全部经脚本触达）| "off"（与 enabled=false 同义）
+//	OuterTools   mode:"only" 时仍声明给模型的工具（raw 名）；默认见
+//	             defaultCodemodeOuterTools()。mode:"on" 时整条不生效
 //	InlineBudget 估算 token：0 = 用 codemode 的 DefaultInlineBudget（**装配时必须翻成
 //	             Options 的 nil**，不能给 0 —— 在 codemode 的契约里 0 是「一条都不列」）；
 //	             <0 = 不限；>0 覆盖
@@ -72,21 +85,91 @@ const (
 type codemodeSettings struct {
 	Enabled       bool
 	Mode          codemode.Mode
+	OuterTools    []string
 	InlineBudget  int
 	ScriptTimeout time.Duration
 }
 
-// defaultCodemodeSettings 出厂默认：关闭 + ModeOn + 目录用默认预算 + 墙钟 30s。
+// defaultCodemodeOuterTools mode:"only" 的出厂外侧名单（21 个）。
 //
-// 为什么 Mode 仍然给 "on"：enabled=false 时它不被使用（工具根本不注册）；而一旦用户
-// 打开开关，默认模式照 pi 的 `mode ?? "on"` 就是 on —— "only" 是半成品，装配不得使用。
+// 判据（改动前先读，它决定了「哪些工具不该被包进脚本」）：
+//
+//	A. 硬约束：① 返回图片块（脚本通道只回文本，得靠 image(path) 绕）；② HITL/宿主交互；
+//	   ③ 改会话状态且顺序敏感（cwd）；④ 系统提示词/协议里点名要直接调；⑤ 异步长任务。
+//	B. 收益规则：单步高频的「手」留外侧；价值来自多步/循环/聚合/筛选的进脚本。
+//
+// 逐族理由：
+//   - 文件/命令 6 + run_python：B（单步高频）；bash 自己的描述就写着「别把单条命令包进
+//     codemode 脚本」；read_file 另有 A①（读图）。
+//   - ask_user / todo_* / load_skill：A②④（HITL；base.go 与技能清单直接点名；todo 快照
+//     按轮注入）。agent_* + TaskList/TaskOutput + subagent_explore：A④⑤（异步、结果回传、
+//     Prompt 点名）。
+//   - preview_screenshot / computer_screenshot：A①（图片块）。computer 的语义操作
+//     （snapshot/press/type/…）是 act 循环，进内侧。
+//   - git_worktree：A③（切会话 cwd，后续每条命令都受影响）。
+//
+// 刻意**不在**名单里的（即 only 模式下进脚本的那批）：产物 13（含 board_apply/propose）、
+// ui_inspect、surface_*、memory_dream、office_*、Cron*、session_*（mesh）、computer 语义
+// 工具、browser_*、MCP（deferred，靠 searchTools 现查）。
+//
+// 未注册的名字静默忽略：同一份名单要能喂给 Work（无 bash）/code 两种 profile。
+//
+// 改这份名单时注意 DESCRIPTION_INTRO 里点名了 bash/read_file/grep/todo_*（"are called
+// directly, never through a script"）：出厂名单与那句教学正文是**成对**的。用户自定义
+// 把其中某个挪进脚本不会坏，但正文就不再准确 —— 另一条纪律是那句正文属于前缀缓存，
+// 不做「按配置改写描述」的动态拼接。
+func defaultCodemodeOuterTools() []string {
+	return []string{
+		// 手：文件/命令/执行通道
+		"read_file", "write_file", "edit_file", "grep", "glob", "bash", "run_python",
+		// 交互与协议（提示词点名 / HITL / 按轮快照）
+		"ask_user", "todo_add", "todo_update", "load_skill",
+		// 异步子智能体（结果回传、Prompt 点名）
+		"agent_spawn", "agent_send", "agent_interrupt", "agent_resume",
+		"TaskList", "TaskOutput", "subagent_explore",
+		// 视觉（图片块）
+		"preview_screenshot", "computer_screenshot",
+		// 会话状态（cwd）
+		"git_worktree",
+	}
+}
+
+// maxCodemodeOuterTools outer_tools 的条数上限（防手写配置把整张表塞回来）。
+// 超限不是「更好」而是配错了 —— 与 inline_budget 同一条纪律：退默认 + 可读警告。
+const maxCodemodeOuterTools = 64
+
+// defaultCodemodeSettings 出厂默认：关闭 + ModeOn + 默认外侧名单 + 目录用默认预算 + 墙钟 30s。
+//
+// 为什么 Mode 默认仍是 "on"：enabled=false 时它不被使用（工具根本不注册）；而一旦用户
+// 打开开关，默认行为必须与既有 codemode 完全一致（所有 direct 工具照旧可编排）——
+// "only" 是**显式选择**，不是升级后的默认（否则现有用户会静默丢掉脚本编排能力）。
 func defaultCodemodeSettings() codemodeSettings {
 	return codemodeSettings{
 		Enabled:       false,
 		Mode:          codemode.ModeOn,
+		OuterTools:    defaultCodemodeOuterTools(),
 		InlineBudget:  0,
 		ScriptTimeout: codemode.DefaultScriptTimeoutMs * time.Millisecond,
 	}
+}
+
+// normalizeOuterTools 外侧名单的归一：去空白、去空串、去重（保序）。
+//
+// 为什么去重而不是报错：这份名单常被从旧配置/文档整段复制（"bash" 出现两次），重复对
+// 语义无影响（工具名是集合），为此拒绝整条配置只会制造「我明明配了却不生效」。
+// 顺序保持用户写法：它只影响诊断输出，不影响行为（工具侧用 map 索引）。
+func normalizeOuterTools(names []string) []string {
+	out := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
 }
 
 // loadCodemodeSettings 读 settings.json 的 codemode 段。
@@ -130,32 +213,49 @@ func loadCodemodeSettings() (codemodeSettings, []string) {
 		}
 	}
 
-	// mode：只认 "on"/"off"。"only" 是**半成品**（只兑现了「描述改列全部 direct 工具」，
-	// 「对模型隐藏已声明工具」需要 ToolParams 的 hiddenDeclarations 语义，见 §7.16 边界 2）
-	// —— 接受它 = 静默把用户要的「工具对模型隐藏」降级成「工具照旧可见」，故整段关闭
-	// 并明确说出原因（用户想用 only 就不会得到一个假装成功的 on）。
+	// mode：认 "on"/"only"/"off"。
+	//
+	// "only" = 只把 outer_tools 声明给模型、其余全部经脚本触达（工具侧见
+	// codemode.Options.OuterTools）。它只对**项目会话**生效（见 registerCodemode 的
+	// onlyApplies）—— Hub 智能体 / 插件虚拟项目的工具面另有归属，且存在同名不同义的
+	// 工具（session_list/session_send），一张静态名单无法同时服务三种引擎。
 	if v, ok := fields["mode"]; ok {
 		var s string
 		if err := json.Unmarshal(v, &s); err != nil {
 			warn("codemode.mode 不是字符串（%s），按默认 %q 处理", strings.TrimSpace(string(v)), codemode.ModeOn)
 		} else {
 			// 大小写不敏感（"ON"/"Only" 与 "on"/"only" 同一语义）：配置是人手写的，
-			// 大小写不该改变「开 / 关 / 拒绝」的判定（MCP exposure 同一口径）。
+			// 大小写不该改变「开 / 关 / 档位」的判定（MCP exposure 同一口径）。
 			switch strings.ToLower(strings.TrimSpace(s)) {
 			case string(codemode.ModeOn):
 				out.Mode = codemode.ModeOn
+			case string(codemode.ModeOnly):
+				out.Mode = codemode.ModeOnly
 			case "off":
 				out.Enabled = false // 显式关：与 enabled=false 同义（两个开关都关才算关）
-			case string(codemode.ModeOnly):
-				out.Enabled = false
-				warn("codemode.mode=\"only\" 尚未实现（已声明工具不会对模型隐藏），" +
-					"本次按**关闭**处理；请用 \"on\" 或 \"off\"")
 			case "":
 				out.Mode = codemode.ModeOn // 空串 = 没写 → 默认
 			default:
-				warn("codemode.mode=%q 无法识别（只接受 \"on\"/\"off\"），按默认 %q 处理",
+				warn("codemode.mode=%q 无法识别（只接受 \"on\"/\"only\"/\"off\"），按默认 %q 处理",
 					strings.TrimSpace(s), codemode.ModeOn)
 			}
+		}
+	}
+
+	// outer_tools：mode:"only" 时仍声明给模型的工具（raw 名，大小写敏感 ——
+	// TaskList/TaskOutput 是大写的）。空数组是合法配置（= 只留 codemode），
+	// 但那是极端档：写错一个字段就会让模型看不到任何文件工具，故只做结构性校验，
+	// 不做「看起来像 typo 就改」的猜测。
+	if v, ok := fields["outer_tools"]; ok {
+		var names []string
+		if err := json.Unmarshal(v, &names); err != nil {
+			warn("codemode.outer_tools 不是字符串数组（%s），用默认外侧名单",
+				strings.TrimSpace(string(v)))
+		} else if len(names) > maxCodemodeOuterTools {
+			warn("codemode.outer_tools 条数 %d 越界（上限 %d），用默认外侧名单",
+				len(names), maxCodemodeOuterTools)
+		} else {
+			out.OuterTools = normalizeOuterTools(names)
 		}
 	}
 
@@ -304,9 +404,15 @@ func inlineBudgetFunc(v int) func() int {
 	return func() int { return v }
 }
 
-// registerCodemode 注册 codemode 工具本体（在 newSessionEngine 里调用，Wave 3 装配）。
+// registerCodemode 注册 codemode 工具本体（在 newSessionEngineAt 里调用，Wave 3 装配）。
 //
 // enabled=false → **完全不注册**（不注册成 hidden，见文件头）；返回 false。
+//
+// onlyApplies 决定 settings 里的 mode:"only" 是否在这个引擎上生效：项目会话传 true，
+// Hub 智能体 / 插件虚拟项目传 false（它们保持 mode:"on"）。为什么是作用域而不是一张
+// 全引擎通用名单：两族里存在**同名不同义**的工具（Hub/插件把 session_list/session_send
+// 换成自己的实现），一张静态 outer 名单无法同时服务三种引擎；而这两族的工具面本来
+// 由 AgentProfile.tools 与 denylist 管（藏进脚本会让面板显示与实际不一致）。
 //
 // 装配的四个必需项（Options 的注释是契约）：
 //   - Engine：正在装配的引擎（嵌套调用走完整管线：审批 → 校验 → 时限 → 记录 → 用量）；
@@ -318,12 +424,16 @@ func inlineBudgetFunc(v int) func() int {
 //
 // 只在这里注册一次：profile 不参与门控（与 run_python 同款口径 —— 它是执行通道而不是
 // shell，Work 档也要能编排）；真正的门是用户显式打开的 codemode.enabled。
-func registerCodemode(eng *tools.Engine, workspace, sessionsRoot, sid string, sbx sandbox.Sandbox, wd *workdir.State, cfg codemodeSettings) bool {
+func registerCodemode(eng *tools.Engine, workspace, sessionsRoot, sid string, sbx sandbox.Sandbox, wd *workdir.State, cfg codemodeSettings, onlyApplies bool) bool {
 	if eng == nil || !cfg.Enabled {
 		return false
 	}
 	if sessionsRoot == "" {
 		sessionsRoot = wsSessionsDir(workspace)
+	}
+	mode := cfg.Mode
+	if !onlyApplies {
+		mode = codemode.ModeOn // Hub/插件：无视 only（见上）
 	}
 	st, note := codemodeStore(sessionsRoot, sid)
 	if note != "" {
@@ -334,7 +444,8 @@ func registerCodemode(eng *tools.Engine, workspace, sessionsRoot, sid string, sb
 		Tools:  func() []tools.Tool { return eng.VisibleTools() },
 		// Mode/InlineBudget/ScriptTimeout 都接装配时读到的设置值：本工具实例随 loop
 		// 重建而重建（reload_settings → rebuildAll），故捕获值不会比设置旧。
-		Mode:          func() codemode.Mode { return cfg.Mode },
+		Mode:          func() codemode.Mode { return mode },
+		OuterTools:    cfg.OuterTools,
 		InlineBudget:  inlineBudgetFunc(cfg.InlineBudget),
 		ScriptTimeout: func() time.Duration { return cfg.ScriptTimeout },
 		// Namespaces 传 nil：分组标题与 describeTool 的 instructions 由**工具自己**的

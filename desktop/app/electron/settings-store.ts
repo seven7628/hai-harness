@@ -323,7 +323,12 @@ export const SETTINGS_SCHEMA: Record<string, FieldKind> = {
     t: 'object',
     fields: {
       enabled: { t: 'bool' },
-      mode: { t: 'enum', values: ['on', 'off'] },
+      // "only"：只把 outer_tools 里的工具声明给模型，其余全部经脚本触达（脚本也调不到
+      // 外侧工具）。白名单必须认识它 —— 未知枚举会让整次 settings:set 被拒，于是开关
+      // 看起来「点了没反应」（写盘失败 → 不触发 reload_settings）。
+      mode: { t: 'enum', values: ['on', 'only', 'off'] },
+      // mode:"only" 的外侧工具（raw 名，大小写敏感：TaskList/TaskOutput 是大写的）。
+      outer_tools: { t: 'stringArray' },
       inline_budget: { t: 'int' },
       budget_seconds: { t: 'number', min: 0, max: 3600, exclusiveMin: true },
     },

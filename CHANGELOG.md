@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **codemode `mode: "only"`.** `settings.json` now accepts `codemode.mode: "only"`: only
+  the tools named in `codemode.outer_tools` (default: the 21 file/command, `run_python`,
+  `ask_user`/`todo_*`/`load_skill`, subagent-family, screenshot and `git_worktree` tools)
+  stay declared to the model; everything else is reachable only from a script. The outer
+  tools are the mirror image — unreachable from scripts (not listed, not searchable via
+  `searchTools`/`describeTool`), so the same schema is never injected twice. Scoped to
+  project sessions: Hub agents and plugin virtual projects keep `"on"` (their tool surface
+  is owned by `AgentProfile.tools` / the plugin denylist, and some names mean different
+  things there). Toggling it rebuilds live sessions through the existing
+  `reload_settings` path.
+- The Electron settings write-side allowlist now accepts `codemode.mode: "only"` and
+  `codemode.outer_tools`. Without that, hand-writing either field made every later
+  settings toggle fail to persist — and a failed write never emitted `reload_settings`, so
+  the switch appeared to do nothing.
+
 ## [0.3.0] - 2026-11-26
 
 ### Added
