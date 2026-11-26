@@ -2,7 +2,7 @@ import { memo, useCallback, useMemo, useState } from 'react'
 import { useAppStore, type ArtifactItem } from '../store/useAppStore'
 import { copyText } from '../lib/clipboard'
 import { isCsvPath } from '../lib/csv'
-import { BROWSER_EXTS, PDF_EXTS, XLSX_EXTS, DOCX_EXTS, PPTX_EXTS, extOf } from '../lib/visualFile'
+import { BROWSER_EXTS, PDF_EXTS, extOf } from '../lib/visualFile'
 import { fileTypeOf } from '../lib/palette'
 import { useT } from '../i18n'
 import { bridge } from '../lib/bridge'
@@ -14,7 +14,7 @@ import { bridge } from '../lib/bridge'
 //   + 底部汇总（总数 / 目录数 / 批量「全部在 Finder 中显示」）
 //
 // 数据边界：Artifact 只带路径与统计（name/path/kind/±/size/lines/sha256），
-// **不含文件内容**——预览/打开都经既有能力（file_preview 命令 / 内嵌浏览器 /
+// **不含文件内容**——预览/打开都经既有能力（openFile / openPreviewTab / 内嵌浏览器 /
 // 系统默认程序），不在卡片里渲染文件正文。
 //
 // 与工具行的分工：工具行展示「这一调用改了什么」（含 unified diff）；
@@ -22,7 +22,7 @@ import { bridge } from '../lib/bridge'
 
 const MAX_ROWS = 4 // 紧凑列表默认显示条数（其余折叠）
 
-// 可预览类型（点击「预览」走 openFile → 右侧栏 FilePreviewTab）。
+// 文本类可预览类型（点击「预览」走 openFile → 右侧栏 FilePreviewTab / Editor）。
 const TEXT_EXTS = new Set([
   'md', 'markdown', 'txt', 'json', 'jsonc', 'yaml', 'yml', 'toml', 'csv', 'tsv', 'log',
   'go', 'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'py', 'rb', 'rs', 'java', 'kt', 'swift',
@@ -114,13 +114,9 @@ function TypeGlyph({ ext, size = 15 }: { ext: string; size?: number }) {
 function ArtifactActions({ a, abs, compact = false }: { a: ArtifactItem; abs: string; compact?: boolean }) {
   const t = useT()
   const openFile = useAppStore((s) => s.openFile)
+  const openPreviewTab = useAppStore((s) => s.openPreviewTab)
   const openHtmlInBrowser = useAppStore((s) => s.openHtmlInBrowser)
   const showToast = useAppStore((s) => s.showToast)
-  // 转换在途（store.previewOfficeFile 置位；首次调用可能先 bootstrap 受管运行时，
-  // 分钟级）→ 主按钮改为「转换中…」并禁用，给用户一个「点到了，在算」的可见反馈。
-  // 三种格式共用这一个槽位（store 侧的理由见 officeBusy 注释）；只在**这一个文件**在途时置位，
-  // 其他卡片的按钮照常可用。
-  const officeBusy = useAppStore((s) => s.officeBusy)
   const ext = extOf(a.name)
 
   // 「用默认程序打开」：默认类型的主按钮 + PDF 的次按钮共用同一实现（useCallback
@@ -137,14 +133,10 @@ function ArtifactActions({ a, abs, compact = false }: { a: ArtifactItem; abs: st
     if (!r?.ok) showToast(t('art.openFail').replace('{err}', r?.error || ''), 'error')
   }, [abs, showToast, t])
 
-  // 需要经 bridge 转换的三种格式 → 各自的 store 动作（都是 previewOfficeFile 的薄包装）。
-  // 表放在这里（而不是在 useMemo 里逐层 if）：下面主按钮分支与在途态判定都要用同一份映射，
-  // 写两处必然漂移 —— 那正是「按钮说预览表格、实际走 docx 转换」这类静默错配的来源。
-  const previewByExt = useMemo(() => new Map<string, () => void>([
-    ...[...XLSX_EXTS].map((e) => [e, () => void useAppStore.getState().previewXlsx(a.path)] as [string, () => void]),
-    ...[...DOCX_EXTS].map((e) => [e, () => void useAppStore.getState().previewDocx(a.path)] as [string, () => void]),
-    ...[...PPTX_EXTS].map((e) => [e, () => void useAppStore.getState().previewPptx(a.path)] as [string, () => void]),
-  ]), [a.path])
+  // 需要纯前端渲染的三种办公格式 → 统一的 file{mode:'preview'} 入口。
+  // 判据与主按钮分支、次按钮、store 的 autoOpenVisualFile 共用同一份 OFFICE_PREVIEW_LABELS，
+  // 避免「按钮说预览表格、实际走 docx 通道」这类静默错配。
+  const isOffice = !!OFFICE_PREVIEW_LABELS[ext]
 
   const primary = useMemo(() => {
     if (BROWSER_EXTS.has(ext)) {
@@ -168,23 +160,19 @@ function ArtifactActions({ a, abs, compact = false }: { a: ArtifactItem; abs: st
         run: () => void openHtmlInBrowser(a.path),
       }
     }
-    if (previewByExt.has(ext) && OFFICE_PREVIEW_LABELS[ext]) {
+    if (isOffice) {
       // Office 三种格式（xlsx/docx/pptx）：**不**走 openFile（那是文本预览，二进制只会显示
-      // 乱码），而是「bridge 转 HTML → 内嵌浏览器」（store.previewOfficeFile，见其注释）。
+      // 乱码），也不再把 HTML 转进内嵌浏览器 —— 统一建 file{mode:'preview'} 标签，由注册表
+      // 里的 docx/pptx/xlsx 渲染器在渲染进程内解析（字节走 fs:read-binary）。
       // 与 PDF 的分工一致：主按钮 = 预览，次按钮仍保留「用默认程序打开」（下方按钮区按
-      // OFFICE_EXTS 补一个）—— 内嵌预览看不了图表/条件格式/修订/动画，Excel/Word/PPT 仍是
-      // 必要出口；且预览转换失败时（如 .xls/.doc/.ppt 老格式不支持、运行时未就绪）用户有别的路。
+      // isOffice 补一个）—— 内嵌预览看不了图表动画/宏/修订，桌面应用仍是必要出口。
       //
-      // 传 a.path（相对/绝对原样，与 CSV/文本分支同约定），由 store 连同 workspace
-      // 一起交给 bridge —— 路径解析（工作区锚定 + ~/.go-code 保护）在 bridge 侧统一做，
-      // 卡片不自己拼绝对路径（拼了反而会绕过越界校验）。
-      //
+      // 传 a.path（相对/绝对原样，与 CSV/文本分支同约定），路径解析仍在桥侧统一做。
       // 文案按格式分开：用户在点之前就该知道「点了看到的是表格/文档/幻灯片」。
-      // pptx 的文案额外点明「近似」—— 那是对这条通路保真度的如实交代（做不到渲染，
-      // 见 builtin.PptxPreviewer），藏在页面里不如写在按钮上。
+      // pptx 的文案额外点明「近似」—— pptxviewjs 保真度有限，藏在页面里不如写在按钮上。
       return {
         label: t(OFFICE_PREVIEW_LABELS[ext]),
-        run: previewByExt.get(ext)!,
+        run: () => openPreviewTab(a.path),
       }
     }
     if (isCsvPath(a.name)) {
@@ -219,7 +207,7 @@ function ArtifactActions({ a, abs, compact = false }: { a: ArtifactItem; abs: st
       label: t('art.openDefault'),
       run: openDefault,
     }
-  }, [ext, a.name, a.path, openFile, openHtmlInBrowser, openDefault, previewByExt, t])
+  }, [ext, a.name, a.path, openFile, openPreviewTab, openHtmlInBrowser, openDefault, isOffice, t])
 
   const reveal = async () => {
     const d = bridge
@@ -231,27 +219,23 @@ function ArtifactActions({ a, abs, compact = false }: { a: ArtifactItem; abs: st
     if (!r?.ok) showToast(t('art.revealFail').replace('{err}', r?.error || ''), 'error')
   }
 
-  // 主按钮的在途态：只标「正在转换的这个文件」，其余卡片按钮不受影响。
-  const thisBusy = previewByExt.has(ext) && officeBusy === a.path
-
   return (
     <div className="art-acts">
       <button
         className={`btn ${compact ? '' : 'primary'}`}
         onClick={primary.run}
         title={primary.label}
-        {...(thisBusy ? { disabled: true } : {})}
-      >{thisBusy ? t('art.converting') : primary.label}</button>
+      >{primary.label}</button>
       {/* PDF：主按钮已是「预览 PDF」（内嵌 viewer），用默认程序打开降为次按钮但仍可达 ——
           内嵌 viewer 看不了批注/导出。文案沿用 PDF 专用 key，与 html/svg 的
           「在浏览器打开」区分开。 */}
       {PDF_EXTS.has(ext) && (
         <button className="btn" onClick={() => void openDefault()} title={t('art.openDefault')}>{t('art.openDefault')}</button>
       )}
-      {/* Office 三种格式同理（理由见主按钮分支）：内嵌预览看不了图表/条件格式/修订/动画，
-          对应的桌面应用仍是必要出口；转换失败时（.xls/.doc/.ppt 老格式、运行时未就绪）
-          也靠它兜底。判据与主按钮同源（previewByExt），不会出现「有主按钮却没有次出口」。 */}
-      {previewByExt.has(ext) && (
+      {/* Office 三种格式同理（理由见主按钮分支）：内嵌预览看不了图表动画/宏/修订，
+          对应的桌面应用仍是必要出口；.xls/.doc/.ppt 老格式由渲染器给出明确失败原因，
+          也靠它兜底。判据与主按钮同源（isOffice），不会出现「有主按钮却没有次出口」。 */}
+      {isOffice && (
         <button className="btn" onClick={() => void openDefault()} title={t('art.openDefault')}>{t('art.openDefault')}</button>
       )}
       {/* 浏览器类已有主按钮=浏览器打开；文本类给「预览」为主 → 其余动作按需补 */}

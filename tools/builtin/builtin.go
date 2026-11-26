@@ -590,7 +590,7 @@ func denyHarnessConfigPath(abs string, op PathOp) error {
 // DenyHarnessConfigPath 是 denyHarnessConfigPath 的导出门面。
 //
 // 存在的理由：desktop/bridge 另有**一份拷贝**（main_helpers.go）服务于预览通路
-// （file_preview / xlsx_preview 等）。那份拷贝是纯词法的——不解析软链接、放行名单
+// （file_preview / file_open 等）。那份拷贝是纯词法的——不解析软链接、放行名单
 // 还漏了 memory，于是同一条链路在预览通路里畅通无阻。把它改为委托本函数，让
 // "~/.go-code 保护"只有一份实现（否则每修一次都要记得同步两处，而已经漂移过一次）。
 func DenyHarnessConfigPath(abs string) error { return denyHarnessConfigPath(abs, PathRead) }

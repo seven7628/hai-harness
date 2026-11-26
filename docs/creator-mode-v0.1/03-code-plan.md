@@ -742,10 +742,15 @@ export function pickRenderer(f: FileRef): PreviewRenderer | undefined
 | `image` | `<img>` + transform 缩放/平移 | 前端 |
 | `csv` | `CsvPreview`（GFM 表格）+ 文本视图切换 | 前端 |
 | `pdf` | 内嵌浏览器 Chromium viewer | 前端 + 现有通道 |
-| `docx` / `pptx` / `xls` / `xlsx` | **kit 可用：`soffice→PDF`**；否则现有 previewer 的 HTML（横幅提示） | **转换服务** + `internal/officekit`（§2.13） |
+| `docx` / `pptx` / `xls` / `xlsx` | **2026-11 改**：`docx-preview` / `pptxviewjs` / `SheetJS` 在渲染进程内解析（`fs:read-binary` 读字节）；旧版 .doc/.ppt 明确提示用完整应用打开 | 前端渲染器（`renderers/{docx,pptx,xlsx}.tsx`）；`internal/officekit` 只留给旧入口 |
 | `media` | `<video>`/`<audio>` + `hai-media://` | Electron 协议 + `ffprobe` |
 
 转换服务（`desktop/bridge/conversion/service.go`）的硬约束见 `01-design.md` §4.7；**失败不缓存、输出不落工作区、并发 2、60s 超时**。媒体协议的 Range 实现见 `05-preview-media-research.md` §4 D-L（含路径校验）。
+
+> **2026-11 实施偏移**：办公三件套不再是「转换服务」的消费方。`fs:read-binary`（主进程，白名单
+> docx/docm/pptx/pptm/xlsx/xlsm/xls，上限 32 MiB）把原始字节交给渲染进程；注册表 `requires`
+> 从 `conversion` 换成 `files`；旧版 .doc/.ppt 在**读字节之前**给出原因。详见
+> `01-design.md` §4.7 的实施偏移块与 `e2e/verify_office_renderers.mjs`。
 
 ### 2.12 M0 测试矩阵
 

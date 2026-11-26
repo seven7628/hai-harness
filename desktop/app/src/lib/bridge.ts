@@ -79,6 +79,8 @@ export type DesktopApi = {
   fsReadRef: (req: { path: string; workspace: string }) => Promise<{ ok: boolean; content?: string; error?: string }>
   // 与 fsReadRef 同类（渲染进程给路径、主进程读盘），但只读图片、回 data URL 给 <img> 用。
   fsReadImage: (req: { path: string; workspace: string }) => Promise<{ ok: boolean; dataUrl?: string; mime?: string; error?: string }>
+  // 办公文档字节通道（docx/pptx/xlsx）。旧主进程没有该方法 → 渲染层报「缺通道」。
+  fsReadBinary?: (req: { path: string; workspace: string }) => Promise<{ ok: boolean; dataUrl?: string; mime?: string; error?: string }>
   fsStat: (p: string) => Promise<{ ok: boolean; size?: number; isFile?: boolean; error?: string }>
   // 文件树写操作（左栏「工作区文件」）：与 Transport 同名方法一一对应，见 transport/types.ts。
   fsRename: (p: { workspace: string; path: string; name: string }) => Promise<FsOpReply>
@@ -119,16 +121,6 @@ export type DesktopApi = {
   // 安全：主进程侧只接受绝对路径且拒绝 ~/.go-code（含 settings.json/api_key）。
   openPath: (p: string) => Promise<{ ok: boolean; error?: string }>
   showItemInFolder: (p: string) => Promise<{ ok: boolean; error?: string }>
-  // xlsx 工作簿预览（Artifacts/文件栏「表格预览」）：bridge 侧用受管 Python
-  // （openpyxl）把工作簿转成自带样式的 HTML，返回产物路径 → 前端送内嵌浏览器 file://。
-  // 主进程侧用负 id 直发 bridge 并等待响应（同 externalSkillsStatus 的通道形态；
-  // 转换要跑 Python，可能秒级，首次还会先 bootstrap 运行时）。
-  watchXlsx: (req: { path: string; workspace: string }) => Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>
-  // docx 文档 / pptx 演示文稿预览：与 watchXlsx 同一条通路（主进程直发 bridge + 产物路径
-  // 给内嵌浏览器），仅 bridge 命令不同。pptx 那条的产物是**近似版式重建**（Python 侧
-  // python-pptx 不能渲染），故文档/UI 措辞都要带「近似」，别在前端许诺保真。
-  watchDocx: (req: { path: string; workspace: string }) => Promise<{ ok: boolean; html_path?: string; error?: string }>
-  watchPptx: (req: { path: string; workspace: string }) => Promise<{ ok: boolean; html_path?: string; error?: string }>
   // —— 产物管理页（§14.15）——
   // 五条命令 + 一条封面渲染。命令的正文在 bridge 的 data 里，所以都走主进程直发
   // （renderer 的 command 通道只结算 ok/error）。失败不抛，错误码原样带回 UI。

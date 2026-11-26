@@ -395,6 +395,17 @@ try {
   const x2 = await fire('out/sales.xlsx')
   check('首次打开（opened=true）', x1.opened === true, JSON.stringify(x1))
   check('第二次同文件不再打开（opened=false，不把用户拽回）', x2.opened === false, JSON.stringify(x2))
+  const x1tabs = await page.evaluate(() => {
+    const s = window.__store.getState()
+    const scope = s.activeSessionId || s.workspace || ''
+    const tabs = (s.tabsByScope[scope] || {}).tabs || []
+    return {
+      preview: tabs.filter((t) => t.kind === 'file' && t.mode === 'preview').map((t) => t.path),
+      web: tabs.filter((t) => t.kind === 'web').length,
+    }
+  })
+  check('xlsx 后台产出建 file{mode:\'preview\'} 标签（不是 web 标签）',
+    x1tabs.preview.includes('out/sales.xlsx') && x1tabs.web === 0, JSON.stringify(x1tabs))
   const x3 = await fire('out/sales.xlsx') // 复位后同文件仍应被去重挡住
   check('复位视图后同文件仍去重（去重锚是「文件」不是「视图」）', x3.opened === false, JSON.stringify(x3))
 

@@ -1,4 +1,4 @@
-import type { Transport, ExternalSkillsStatus, ExternalSkillsImportResult, FsImageResult, OAuthStatus, OfficeKitStatus, PtyInfo } from './types'
+import type { Transport, ExternalSkillsStatus, ExternalSkillsImportResult, FsBinaryResult, FsImageResult, OAuthStatus, OfficeKitStatus, PtyInfo } from './types'
 import { bridge } from '../lib/bridge'
 
 // [recovered] 依据 docs/TERMINAL_MODULE_SWEEP.md §3.1（bundle `src/transport/electron.ts` 切片）
@@ -78,6 +78,14 @@ export function electronTransport(): Transport {
     fsList: (dir) => d.fsList(dir) as Promise<{ ok: boolean; path: string; entries: { name: string; path: string; isDir: boolean; size?: number }[]; error?: string }>,
     fsReadRef: (req) => d.fsReadRef(req) as Promise<{ ok: boolean; content?: string; error?: string }>,
     fsReadImage: (req) => d.fsReadImage(req) as Promise<FsImageResult>,
+    fsReadBinary: (req) => {
+      // 兼容「renderer 已更新、主进程还是旧版」：缺方法时如实回 unsupported，让预览
+      // 落到「这个桌面端版本没有字节通道」的占位，而不是抛异常炸掉整个标签。
+      if (typeof d.fsReadBinary !== 'function') {
+        return Promise.resolve({ ok: false, error: 'unsupported：当前桌面端没有 fs:read-binary 通道' })
+      }
+      return d.fsReadBinary(req) as Promise<FsBinaryResult>
+    },
     fsStat: (p) => d.fsStat(p),
     // 文件树写操作：workspace 随 payload 注入（主进程据此限定作用域）。
     fsRename: (req) => d.fsRename(req),
@@ -99,11 +107,6 @@ export function electronTransport(): Transport {
     },
     pickFsDir: () => d.pickFsDir(),
     getPathForFile: (file) => d.getPathForFile(file),
-    // xlsx 工作簿预览：主进程转发 bridge xlsx_preview（受管 Python 转 HTML）。
-    watchXlsx: (req) => d.watchXlsx(req),
-    // docx/pptx 预览：与 watchXlsx 同一条通路（主进程转发 bridge docx_preview / pptx_preview）。
-    watchDocx: (req) => d.watchDocx(req),
-    watchPptx: (req) => d.watchPptx(req),
     // 产物管理页（§14.15）：五条命令都是「主进程直发 bridge artifact_cmd_* + data 平铺带回」。
     // 旧主进程（preload 未更新）没有这些方法时归成 unsupported（与其它可选能力同一口径）：
     // 页面显示错误 + 重试，而不是抛 TypeError 让整棵 React 树白屏。

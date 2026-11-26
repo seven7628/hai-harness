@@ -421,18 +421,6 @@ export interface OfficeKitStatus {
 }
 
 /**
- * 办公预览请求（xlsx / docx / pptx 三条命令同形）。
- *
- * approximate=true：**只要近似 HTML**，跳过 LibreOffice kit。右侧栏的面板渲染器
- *（store 的 loadOfficePreview）必须传它 —— 它把产物当文本读回来塞进 iframe，读不了 PDF；
- * 不传则 kit 可用时 html_path 是 PDF（给内嵌浏览器看的，见 previewOfficeFile）。
- */
-export interface OfficePreviewRequest {
-  path: string
-  workspace: string
-  approximate?: boolean
-}
-
 // ─── 右栏终端（PTY，docs/TERMINAL_DESIGN.md §5.1 / docs/TERMINAL_BRIDGE_SPEC.md §1.3–1.5）───
 //
 // 控制面三条命令（pty_create / pty_ticket / pty_close）走既有 NDJSON 命令通道；
@@ -538,6 +526,9 @@ export interface FsImageResult {
   mime?: string
   error?: string
 }
+// 办公文档字节（docx/pptx/xlsx）→ data URL：纯前端渲染器（docx-preview / pptxviewjs / SheetJS）
+// 必须拿到原始字节；形状与 FsImageResult 相同，分开命名是为了让「哪条通道」在类型上可见。
+export type FsBinaryResult = FsImageResult
 // —— 产物管理页（Artifacts，§14.15）——
 //
 // 六个用户面（左栏入口 / 管理页卡片 / 右栏预览标签 / 卡片动作 / 详情抽屉 / 命令行）共用
@@ -1273,6 +1264,8 @@ export interface Transport {
   fsReadRef(req: { path: string; workspace: string }): Promise<FsRefResult>
   /** 本地图片 → data URL（Markdown 预览用；绝对路径不受 workspace 约束，见 electron/read-image.ts）。 */
   fsReadImage(req: { path: string; workspace: string }): Promise<FsImageResult>
+  /** 办公文档字节 → data URL（右栏 docx/pptx/xlsx 纯前端预览；白名单/上限见 electron/read-binary.ts）。 */
+  fsReadBinary(req: { path: string; workspace: string }): Promise<FsBinaryResult>
   /** 单路径元信息（引用附件条展示文件名 + 大小；不读内容）。 */
   fsStat(p: string): Promise<{ ok: boolean; size?: number; isFile?: boolean; error?: string }>
   // —— 文件树写操作（左栏「工作区文件」的文件夹管理）——
@@ -1312,9 +1305,6 @@ export interface Transport {
    * 浏览器 mock 返回 '/mock/...' 假路径（无真实磁盘）。
    */
   getPathForFile(file: File): string
-  // xlsx 工作簿预览：bridge 用受管 Python（openpyxl）转 HTML → 返回产物路径 →
-  // 前端送内嵌浏览器 file://（与 PDF 预览同一条通路；见 store 的 previewXlsx）。
-  watchXlsx(req: OfficePreviewRequest): Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>
   // —— 产物管理页（§14.15）——
   // 五条都走「主进程直发 bridge artifact_cmd_*」：命令的正文在 data 里，renderer 的
   // command 通道只结算 ok/error（拿不到 data），见 src/transport/electron.ts 的同名映射。
@@ -1445,14 +1435,6 @@ export interface Transport {
    */
   artifactRename(req: { workspace: string; id: string; title: string }): Promise<ArtifactWriteReply>
   artifactDelete(req: { workspace: string; id: string; deleteFiles?: boolean }): Promise<ArtifactWriteReply>
-  /**
-   * docx 文档 / pptx 演示文稿预览：与 watchXlsx 是**同一条通路**（同形态入参、同样返回
-   * HTML 产物路径、同样送内嵌浏览器 file://），桥接层只换命令名（docx_preview /
-   * pptx_preview）。拆成三个方法而不是一个带 kind 的方法，是为了与 store 的三个动作
-   * （previewXlsx/previewDocx/previewPptx）一一对应；浏览器 mock 三个都返回失败。
-   */
-  watchDocx(req: OfficePreviewRequest): Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>
-  watchPptx(req: OfficePreviewRequest): Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>
   // 语音转写：把录音音频（wav 字节）发到 OpenAI 兼容 /audio/transcriptions，返回文本。
   // 由主进程转发（net.fetch）——避开渲染层 CORS 限制、API key 不进网页层。
   sttTranscribe(audio: ArrayBuffer, mimeType: string): Promise<{ ok: boolean; text?: string; error?: string }>

@@ -154,20 +154,11 @@ const (
 	CmdFileOpen  Command = "file_open"
 	CmdFileSave  Command = "file_save"
 	CmdFileClose Command = "file_close"
-	// CmdXlsxPreview 工作簿（.xlsx/.xlsm）→ HTML 预览：受管 Python + openpyxl 转换，
-	// 产物是临时文件的绝对路径，前端拿它走内嵌浏览器 file://（与 PDF 同一条渲染通道）。
-	CmdXlsxPreview Command = "xlsx_preview"
-	// CmdDocxPreview 文档（.docx/.docm）→ HTML 预览：受管 Python + mammoth 转换
-	//（语义 HTML：标题/粗斜体/列表/表格/内嵌图片），产物与通道同 CmdXlsxPreview。
-	CmdDocxPreview Command = "docx_preview"
-	// CmdPptxPreview 演示文稿（.pptx/.pptm）→ HTML 预览：受管 Python + python-pptx
-	// 按真实 EMU 几何做**近似**版式重建（LibreOffice 不可用，做不到渲染 —— 页面顶部有
-	// 明确标注，见 builtin.PptxPreviewer）。产物与通道同上。
-	CmdPptxPreview Command = "pptx_preview"
 	// CmdOfficeKitStatus 办公组件（LibreOffice kit）状态（R08d，实现见 office.go）。
 	// payload {refresh?: bool} → {kit:{available,state,source,bin,root,version,platform,
 	// sizeBytes,license,licenseUrl,sourceUrl,reason,errors,platforms,pinnedVersion}}。
-	// 不可用**不是错误**（ok:true + available:false）：它正是「走近似渲染 + 横幅」的依据。
+	// 不可用**不是错误**（ok:true + available:false）：设置页据此展示安装方式，
+	// 且 office tools 不会注册（不给模型一个必然失败的工具）。
 	CmdOfficeKitStatus Command = "office_kit_status"
 	// CmdMediaProbe 音视频元信息 + 直放判断（R08c，实现见 media_probe.go / media_matrix.go）。
 	// payload {path, workspace?} → {path, size, modified_ms, available, state, duration_ms,

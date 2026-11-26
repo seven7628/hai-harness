@@ -12,7 +12,7 @@
 // 既有产品决策一致：那是应用自身配置目录，密钥靠 0600 文件权限保护）。
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { isSensitiveFsPath } from './fs-guard'
+import { resolveLocalReadTarget } from './read-local'
 
 // 单图上限 8MiB：base64 膨胀 4/3 → 约 10.7MiB 的行内 data URL，已接近渲染进程舒服
 // 携带的上限；再大的图该走别的通路（缩略图 / 内嵌浏览器），而不是把 IPC 和主进程
@@ -44,36 +44,13 @@ export function readImageAsDataUrl(
   req: { path: string; workspace?: string },
   opts?: { maxBytes?: number },
 ): { ok: true; dataUrl: string; mime: string; bytes: number } | { ok: false; error: string } {
-  const raw = String(req?.path ?? '')
-  if (!raw) return { ok: false, error: 'path 为空' }
-  const ws = String(req?.workspace ?? '')
-  let target: string
-  if (path.isAbsolute(raw)) {
-    target = path.resolve(raw) // 绝对路径不依赖 workspace（工作区外统一 open-file）
-  } else {
-    // 相对路径没有锚点就无从判断指向哪里 —— 与 bridge 预览通路同样的拒绝理由。
-    if (!ws || !path.isAbsolute(ws)) return { ok: false, error: 'workspace 为空' }
-    const base = path.resolve(ws)
-    target = path.resolve(base, raw)
-    const rel = path.relative(base, target)
-    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
-      return { ok: false, error: `图片路径在工作区外: ${raw}` }
-    }
-  }
-  // 敏感目录先于存在性判定（与 readFsRef 同序）：受保护路径连「在不在」都不该由这里回答。
-  if (isSensitiveFsPath(target)) return { ok: false, error: '该路径受保护（含敏感凭据）' }
-  let st
-  try {
-    st = fs.statSync(target)
-  } catch {
-    return { ok: false, error: `图片文件不存在: ${target}` }
-  }
-  if (st.isDirectory()) return { ok: false, error: `图片路径是目录，不是文件: ${target}` }
-  if (!st.isFile()) return { ok: false, error: `不是普通文件: ${target}` }
+  const resolved = resolveLocalReadTarget(req?.path, req?.workspace, '图片')
+  if (!resolved.ok) return resolved
+  const { target, size } = resolved
   const mime = imageMimeFor(target)
   if (!mime) return { ok: false, error: `不是图片文件: ${target}` }
   const maxBytes = opts?.maxBytes ?? MAX_IMAGE_BYTES
-  if (st.size > maxBytes) return { ok: false, error: `图片过大: ${st.size} 字节（上限 ${maxBytes} 字节）` }
+  if (size > maxBytes) return { ok: false, error: `图片过大: ${size} 字节（上限 ${maxBytes} 字节）` }
   let buf: Buffer
   try {
     buf = fs.readFileSync(target)

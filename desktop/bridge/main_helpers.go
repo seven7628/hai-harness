@@ -262,7 +262,7 @@ func denyHarnessConfigPath(abs string) error {
 //   - 绝对路径 → 原样采用（支持工作区外，与 builtin resolve 同语义；go-code 自身
 //     配置/密钥目录 ~/.go-code 拒绝——同 denyHarnessConfigPath 保护对象）。
 //
-// 抽出来给 file_preview 与 xlsx_preview 共用：两条通路对「路径合法性」的口径必须一致
+// 抽出来给 file_preview / file_open / @引用等预览类通路共用：路径合法性口径必须一致
 // （否则同一路径一个能预览一个不能，用户只会看到「有时能看有时不能」），各自写一份
 // 迟早漂移 —— file_preview 的读取逻辑（大小上限/截断）仍留在 readFilePreview。
 func resolveWorkspacePath(workspace, raw string) (string, error) {
@@ -279,42 +279,6 @@ func resolveWorkspacePath(workspace, raw string) (string, error) {
 		return "", fmt.Errorf("path %q escapes workspace", raw)
 	}
 	return p, nil
-}
-
-// previewInputPath 三条预览通路（xlsx_preview / docx_preview / pptx_preview）共用的
-// 输入路径校验：返回绝对的、可读的**普通文件**路径；不通过时已回错误响应（ok=false）。
-//
-// 为什么必须共用一份（而不是每条通路各写一遍）：越界路径、受保护目录（~/.go-code）、
-// 目录、不存在的文件，这四种拒绝的**理由与措辞**是用户可见的产品行为 —— 「看的是 Word」
-// 不该得到比「看的是表格」更松或更严的判定，也不该冒出第二种说法。三条通路唯一的差别
-// 是 kind 这个词本身（"path 是目录，不是 docx 文件"）。
-func (m *manager) previewInputPath(c command, ws, path, kind string) (string, bool) {
-	if path == "" {
-		m.resp(c, false, "path 为空", nil)
-		return "", false
-	}
-	// 绝对路径不依赖 workspace（工作区外统一 open-file）；仅相对路径需要锚定。
-	if ws == "" && !filepath.IsAbs(path) {
-		m.resp(c, false, "workspace 为空", nil)
-		return "", false
-	}
-	// 路径口径与 file_preview 完全一致（同一个 resolveWorkspacePath）：越界/受保护目录
-	// 的拒绝理由不应因为「看的是文档」而变。
-	abs, err := resolveWorkspacePath(ws, path)
-	if err != nil {
-		m.resp(c, false, err.Error(), nil)
-		return "", false
-	}
-	info, err := os.Stat(abs)
-	if err != nil {
-		m.resp(c, false, "无法读取文件: "+err.Error(), nil)
-		return "", false
-	}
-	if info.IsDir() {
-		m.resp(c, false, "path 是目录，不是 "+kind+" 文件: "+abs, nil)
-		return "", false
-	}
-	return abs, true
 }
 
 // readFilePreview 读文件供预览（统一 open-file 能力，2026-09）：路径解析见

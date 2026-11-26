@@ -8,6 +8,21 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Office previews render in the app** — docx/docm (docx-preview), pptx/pptm
+  (pptxviewjs) and xlsx/xlsm/xls (SheetJS) are parsed in the renderer from bytes read by
+  the new `fs:read-binary` IPC (32 MiB cap, office-extension allowlist, same path policy
+  as `fs:read-image`). No managed Python or LibreOffice kit is needed for the right panel.
+  Legacy `.doc`/`.ppt` say why they cannot be rendered and offer "open in the full
+  application"; failures show the reason with retry. Opening an office file from the file
+  tree now creates a `file{mode:'preview'}` tab instead of a converted HTML web tab, and
+  the panel refresh button re-reads the bytes.
+- **Syntax highlighting while editing** — the embedded editor keeps its controlled
+  textarea, but a shiki layer underneath now highlights code with the light/dark code
+  theme chosen in Appearance. Font metrics and padding are shared with the textarea,
+  scrolling is synced both ways, and IME composition temporarily hides the highlight layer
+  so composition text stays visible. Language detection covers common code, config and
+  script files (including filename-based cases like `Dockerfile`, `Makefile`, `.env`) and
+  loads shiki grammars on demand.
 - **CreateMode hot reload** — `surface_install` now defaults to `dev: true`: the installed
   id is a symlink to the source folder and the bridge watches the files the panel loads
   (`panel.js`, `surface.json`, `icon.svg`, imported js/css/images). Saving a file updates
@@ -28,6 +43,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **One office preview path** — artifact cards, background auto-open and the file-panel
+  binary entry now open the same `file{mode:'preview'}` renderers as the file tree. The
+  legacy `previewOfficeFile` store action, its `watchXlsx/watchDocx/watchPptx`
+  transport/IPC, the `officeBusy` button state, the `conversion` preview dependency and
+  the conversion-only i18n keys are removed. The Go bridge `xlsx_preview` /
+  `docx_preview` / `pptx_preview` commands and their `tools/builtin` HTML converters +
+  worker pool are gone too; the preview cache is now a cache-only store shared by the
+  LibreOffice kit tools.
+- **Code surfaces use the theme surface** — the right-panel editor, final-file preview,
+  terminal tail and HTML source view now use `--code-block-bg` (`--paper-3`) instead of
+  the inline-code tint `--code-bg`. Under the runtime skin the latter is a translucent
+  orange wash; spread over a large area it read as a brown block in light mode and a
+  near-black block in dark mode.
 - **TODO moved above the session** — the todo list is no longer pinned at the top of the
   right panel; it renders just above the conversation and still follows the focused
   sub-agent (a sub-agent never falls back to the parent's list). The rail todo badge moved
@@ -50,6 +78,14 @@ All notable changes to this project are documented here. The format follows
   therefore produces no artifacts even while other sessions (or the user's own git
   commands) change the workspace, and a turn with several runs shows one card per
   AgentRun instead of merging the earlier run's files into the later run's card.
+- **Desktop syntax highlighting never ran on Electron 33** — shiki's inlined Oniguruma
+  wasm entry calls `Response.prototype.bytes()` at module top level; Electron 33
+  (Chromium 130) does not implement it, so `import('shiki')` rejected and every code
+  surface silently fell back to uncoloured text. A `Response.bytes` polyfill is installed
+  before the import, with a unit test that deletes the method and re-checks the fallback.
+- **Right-panel editor turned black/brown** — regression where large code surfaces
+  inherited the inline-code token; guarded by `test:code-surface` and
+  `e2e:editor-highlight`.
 - **Blank code panel in the right sidebar** — a file preview could show its path and line
   count with an entirely empty body (no text, no message). Two chained causes: the shiki
   highlighter cached a *failed* initialisation forever (one chunk-load error left every code

@@ -31,7 +31,7 @@ import (
 
 // officeSkillVersionBaseline 随包四个技能当前发布的 (version, SKILL.md 内容 sha256)。
 var officeSkillVersionBaseline = map[string]struct{ Version, SHA256 string }{
-	"docx": {"1.0.0", "583e3039d1d39163ef92ae8701b3897c7f311d736f963ed59e7a3dd9a905c740"},
+	"docx": {"1.0.1", "8a272380051eb65c6102c1ceecc754db773fcda43e0b0f632b150d1cf06f798e"},
 	"pdf":  {"1.0.0", "413adc4beb03fa7b52ce47127a6fe76c85525f9795a185099188abbca68a87b5"},
 	"pptx": {"1.0.0", "c46f7b35ac4b39f7bb4ec9ce737d377cbcc8fb4bacee4c39deaa7b6fdfb699a6"},
 	"xlsx": {"1.0.0", "acd3c5f8f601d3eb9965193c7e5506b05b58dd3cf0d747f2df01a7a111843ea3"},

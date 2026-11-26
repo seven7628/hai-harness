@@ -1,11 +1,10 @@
 // office.go —— LibreOffice kit 的宿主侧（R08d）：探测缓存、设置页状态、PDF 产物缓存、
 // 逐页栅格 + 缓存。转换本体在 internal/officekit（那是**只做转换**的环境层）。
 //
-// 三条降级纪律（05-preview-media-research §8.5）：
-//   - kit 不可用 → 预览继续走既有近似渲染（docx=mammoth / xlsx=openpyxl / pptx=python-pptx），
-//     响应里如实带 renderer="approximate"（前端据此出横幅）；
-//   - kit 可用但这一份文件转不动 → 同样落回近似路径，并把 kit 的失败原因记进日志 ——
-//     「kit 坏了」不该让用户连近似预览都看不到；
+// 三条纪律：
+//   - kit 不可用 → office_convert / office_render 工具不注册（不给模型必然失败的工具），
+//     设置页如实展示安装方式；右栏的 docx/pptx/xlsx 预览不受影响（渲染进程内解析）；
+//   - kit 可用但这一份文件转不动 → 报错并把原因交给工具/调用方，不静默伪造产物；
 //   - 任何情况下都不自动下载 kit（分发是 PR-13）。
 package main
 
@@ -26,8 +25,8 @@ import (
 )
 
 const (
-	// officeConvertConcurrency 同时跑的 soffice 数。与 conversion 的并发 2 同口径：
-	// soffice 单实例就要几百 MB 常驻，再多只会让每个都变慢并触发 60s 误伤。
+	// officeConvertConcurrency 同时跑的 soffice 数：
+	// soffice 单实例就要几百 MB 常驻，2 是「来回切两个文档」的上限，再多只会互相拖慢。
 	officeConvertConcurrency = 2
 	// officePDFName / officeManifestName 缓存条目里的产物名（见 conversion.Cache.PutFile）。
 	officePDFName      = "preview.pdf"
@@ -148,27 +147,24 @@ func officeCode(err error) string {
 
 // convertOfficePDF 把一份办公文档转成 PDF 并写进预览缓存，返回缓存内的 PDF 路径。
 //
-// 缓存键与 HTML 预览同源（conversion.CacheKey：口径版本 | 脚本指纹 | kind | 文件名 |
-// 参数 | 文件字节），参数位带上 kit 版本 —— 换了 kit 就该重转（PDF 导出行为会变）。
+// 缓存键与 office kit 其他产物同源（conversion.CacheKey：口径版本 | 规则指纹 | kind |
+// 文件名 | 参数 | 文件字节），参数位带上 kit 版本 —— 换了 kit 就该重转（PDF 导出行为会变）。
 func (m *manager) convertOfficePDF(ctx context.Context, abs, kind string) (string, error) {
 	st := m.officeKitState()
 	kit := st.prober.Kit()
 	if kit == nil {
 		return "", fmt.Errorf("%w: 未安装 LibreOffice kit", officekit.ErrUnavailable)
 	}
-	svc, err := m.previewService(m.pythonRuntime())
-	if err != nil {
-		return "", err
-	}
+	store := m.previewStore()
 	// ContentKey：两级键（命中备忘时不读文件）—— 键与 conversion.CacheKey 逐字相同。
-	key, err := svc.ContentKey(kind, filepath.Base(abs), map[string]string{
+	key, err := store.ContentKey(kind, filepath.Base(abs), map[string]string{
 		"renderer": "libreoffice",
 		"kit":      kit.Version,
 	}, abs)
 	if err != nil {
 		return "", err
 	}
-	if p, ok := svc.Cache().FileAt(key, officePDFName); ok {
+	if p, ok := store.Cache().FileAt(key, officePDFName); ok {
 		return p, nil
 	}
 
@@ -178,7 +174,7 @@ func (m *manager) convertOfficePDF(ctx context.Context, abs, kind string) (strin
 	}
 	defer release()
 	// 再查一次：排队期间别的会话可能已经转好了同一份文件。
-	if p, ok := svc.Cache().FileAt(key, officePDFName); ok {
+	if p, ok := store.Cache().FileAt(key, officePDFName); ok {
 		return p, nil
 	}
 	jobDir, err := os.MkdirTemp("", "office-kit-*")
@@ -202,7 +198,7 @@ func (m *manager) convertOfficePDF(ctx context.Context, abs, kind string) (strin
 		return "", err
 	}
 	defer f.Close()
-	return svc.Cache().PutFile(key, officePDFName, f, conversion.Meta{
+	return store.Cache().PutFile(key, officePDFName, f, conversion.Meta{
 		Kind: kind, Name: filepath.Base(abs), Created: time.Now(),
 	})
 }
@@ -241,19 +237,16 @@ func (m *manager) renderOfficePages(ctx context.Context, src string, pages []int
 		}
 		pdf = p
 	}
-	svc, err := m.previewService(m.pythonRuntime())
-	if err != nil {
-		return officeRenderOutput{}, err
-	}
+	store := m.previewStore()
 	// ContentKey：两级键（命中备忘时不读文件）—— 键与 conversion.CacheKey 逐字相同。
-	key, err := svc.ContentKey("render", filepath.Base(pdf), map[string]string{
+	key, err := store.ContentKey("render", filepath.Base(pdf), map[string]string{
 		"dpi": strconv.Itoa(dpi), "pages": pageList(pages), "limit": strconv.Itoa(limit),
 		"kit": st.prober.Kit().Version,
 	}, pdf)
 	if err != nil {
 		return officeRenderOutput{}, err
 	}
-	if out, ok := readCachedRender(svc.Cache(), key, dpi, pdf); ok {
+	if out, ok := readCachedRender(store.Cache(), key, dpi, pdf); ok {
 		return out, nil
 	}
 
@@ -262,7 +255,7 @@ func (m *manager) renderOfficePages(ctx context.Context, src string, pages []int
 		return officeRenderOutput{}, err
 	}
 	defer release()
-	if out, ok := readCachedRender(svc.Cache(), key, dpi, pdf); ok {
+	if out, ok := readCachedRender(store.Cache(), key, dpi, pdf); ok {
 		return out, nil
 	}
 	jobDir, err := os.MkdirTemp("", "office-render-*")
@@ -282,7 +275,7 @@ func (m *manager) renderOfficePages(ctx context.Context, src string, pages []int
 		if rerr != nil {
 			return officeRenderOutput{}, rerr
 		}
-		cached, werr := svc.Cache().PutFile(key, filepath.Base(p.Path), bytes.NewReader(b), conversion.Meta{
+		cached, werr := store.Cache().PutFile(key, filepath.Base(p.Path), bytes.NewReader(b), conversion.Meta{
 			Kind: "render", Name: filepath.Base(pdf), Created: time.Now(),
 		})
 		if werr != nil {
@@ -294,7 +287,7 @@ func (m *manager) renderOfficePages(ctx context.Context, src string, pages []int
 	}
 	out := officeRenderOutput{Pages: rendered, Total: res.TotalPages, DPI: dpi}
 	manifest, _ := json.Marshal(out)
-	if _, err := svc.Cache().PutFile(key, officeManifestName, bytes.NewReader(manifest), conversion.Meta{
+	if _, err := store.Cache().PutFile(key, officeManifestName, bytes.NewReader(manifest), conversion.Meta{
 		Kind: "render", Name: filepath.Base(pdf), Created: time.Now(),
 	}); err != nil {
 		return officeRenderOutput{}, err

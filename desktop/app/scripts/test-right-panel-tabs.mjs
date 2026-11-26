@@ -541,15 +541,41 @@ async function main() {
     const setOf = () => st().tabsByScope[scopeOf()]
     const fileTabs = () => setOf().tabs.filter((t) => t.kind === 'file')
 
-    // K26：可视类（pdf/图片/html/office）**不建 file 标签**。这类内容只有内嵌浏览器能渲染，
+    // K26：可视类（pdf/图片/html）**不建 file 标签**。这类内容只有内嵌浏览器能渲染，
     // file 标签里只剩一行状态（「内容已在右侧预览中打开」），与自动开的预览标签同名 ——
     // 同一个文件占两个标签，用户看到的就是重复。
+    // 办公三件套是例外（2026-11 纯前端化）：它们有自己的 file{mode:'preview'} 渲染器，
+    // 见 K29b —— 不再是「只有内嵌浏览器能渲染」。
     reset({ activeSessionId: S1 })
     st().openFile('out/report.png')
     eq(fileTabs().length, 0, 'K26 可视类文件不建 file 标签')
     eq(st().fileFocus?.path, 'out/report.png', 'K27 fileFocus 仍指向该文件（之后手动开「文件」标签看得到它）')
     eq(panel(), 'web', 'K28 可视类文件 → 落在自动预览标签（而不是文件标签）')
     eq(st().rightExpanded, true, 'K29 仍展开右栏')
+
+    // K29b：办公三件套（docx/pptx/xlsx）→ file{mode:'preview'}，由渲染器在面板里解析。
+    // 这是 2026-11 的行为变更：此前它们也走「受管 Python 转 HTML → web 标签」，与
+    // 「右栏里直接看文档」不是同一个东西。一个文件仍然只占一个标签（mode 参与身份键）。
+    reset({ activeSessionId: S1 })
+    st().openFile('out/report.docx')
+    eq(fileTabs().length, 1, 'K29b 办公文档建 file 标签（不再落 web 预览标签）')
+    eq(fileTabs()[0]?.path, 'out/report.docx', 'K29c 标签指向该文件')
+    eq(fileTabs()[0]?.mode, 'preview', 'K29d mode=preview → 走渲染器注册表')
+    eq(panel(), 'file', 'K29e 右栏切到该文件标签')
+    eq(st().fileFocus?.path, 'out/report.docx', 'K29f fileFocus 照旧（内容请求已发出）')
+    st().openFile('out/deck.pptx')
+    eq(fileTabs().length, 2, 'K29g 另一个办公文档 → 新增一个标签')
+    eq(fileTabs()[1]?.mode, 'preview', 'K29h 同样走 preview')
+
+    // K29i：后台自动打开（autoOpenVisualFile）用 activate:false + locate:false：
+    // 只把标签准备好，不切激活标签、不展开右栏；fileFocus 已由调用方写过，不重复请求。
+    reset({ activeSessionId: S1 })
+    st().openPreviewTab('out/sales.xlsx', { activate: false, quiet: true, locate: false })
+    eq(fileTabs().length, 1, 'K29i 后台预览仍建 preview 标签')
+    eq(panel(), 'activity', 'K29j 后台预览不抢激活标签')
+    eq(st().rightExpanded, false, 'K29k 后台预览不展开右栏')
+    eq(st().fileFocus?.path, undefined, 'K29l locate:false 不重复写 fileFocus')
+    reset({ activeSessionId: S1 }) // 下面 K30 从空标签集重新计数（办公标签不参与）
 
     // K30：文本类**行为完全不变** —— 这条是上面那批断言的护栏：不能为了「不重复」把 file 标签整体关掉
     st().openFile('src/c.ts')

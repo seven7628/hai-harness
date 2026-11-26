@@ -1,6 +1,7 @@
 # 文档与媒体预览 —— DSH 实现拆解 + 我们的补齐方案
 
 > 日期：2026-11-11　状态：调研 + 设计决策（待并入 `01-design.md` 的 §4.7 与 `02-pr-plan.md` 的 PR-08 系列）
+> 2026-11 更新：办公三件套（docx/pptx/xlsx）已改为渲染进程内纯前端解析（docx-preview / pptxviewjs / SheetJS）；本文提到的 HTML 转换器与 `xlsx_preview/docx_preview/pptx_preview` 命令已删除，相关段落仅作历史调研保留。
 > 结论先行：**DSH 的文档预览是"一个预览子系统 + 可插拔渲染器 + Host 侧 LibreOffice 转换服务"；它没有音视频预览。**
 > 我们的改法：把 `office` 从"一种 kind"降级成"一种渲染器"，照抄它的**限额与缓存**，音视频自己设计。
 

@@ -2757,6 +2757,12 @@ class MockTransport implements Transport {
     return { ok: true, dataUrl: `data:${mime};base64,${b64}`, mime }
   }
 
+  // 办公文档字节通道（docx/pptx/xlsx）：浏览器 mock 没有主进程读盘能力，也**不伪造**
+  // 一份假文档（假数据会让 e2e 误以为渲染成功）。办公预览的真实验收在 Electron 原生 e2e。
+  async fsReadBinary(req: { path: string; workspace: string }): Promise<{ ok: boolean; dataUrl?: string; mime?: string; error?: string }> {
+    return { ok: false, error: `浏览器预览模式没有办公文件字节通道（fs:read-binary）：${String(req?.path ?? '')}` }
+  }
+
   async pickFsFile(): Promise<string | null> {
     return '/mock/workspace/auth.go'
   }
@@ -2948,24 +2954,6 @@ class MockTransport implements Transport {
   // 的能力 —— 与上面两条同一口径，如实回 UNSUPPORTED，绝不假装改成功。
   async artifactDesignApply(): Promise<ArtifactDesignApplyReply> {
     return { ok: false, error: '浏览器预览模式不支持直接改稿（需桌面端）', code: 'UNSUPPORTED' }
-  }
-
-  // xlsx 工作簿预览（mock）：不真转（无 Python/浏览器渲染），直接给一个失败结果并说明
-  // 原因 —— 比「假成功 + 打不开的白面板」更诚实；e2e 需要成功路径时注入 fake 的 watchXlsx。
-  async watchXlsx(): Promise<{ ok: boolean; html_path?: string; error?: string }> {
-    return { ok: false, error: '浏览器预览模式不支持 xlsx 转换（需桌面端受管运行时）' }
-  }
-
-  // docx 文档预览（mock）：同上 —— 不真转，直接给失败结果并说明原因，比「假成功 +
-  // 打不开的白面板」更诚实；e2e 需要成功路径时注入 fake 的 watchDocx。
-  async watchDocx(): Promise<{ ok: boolean; html_path?: string; error?: string }> {
-    return { ok: false, error: '浏览器预览模式不支持 docx 转换（需桌面端受管运行时）' }
-  }
-
-  // pptx 演示文稿预览（mock）：同上 —— 不真转，直接给失败结果并说明原因；e2e 需要成功
-  // 路径时注入 fake 的 watchPptx。
-  async watchPptx(): Promise<{ ok: boolean; html_path?: string; error?: string }> {
-    return { ok: false, error: '浏览器预览模式不支持 pptx 转换（需桌面端受管运行时）' }
   }
 
   // 右栏终端（mock）：浏览器探针里既没有 PTY 也没有桥的 WS 端点 —— 三条一律给失败结果并

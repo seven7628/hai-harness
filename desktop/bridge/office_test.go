@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/seven7628/hai-harness/desktop/bridge/conversion"
 	"github.com/seven7628/hai-harness/internal/officekit"
 	"github.com/seven7628/hai-harness/tools"
 )
@@ -91,6 +90,26 @@ b=${b%.*}
 printf '%%PDF-1.4\n%% fake\n' > "$OUT/$b.pdf"
 `
 
+// waitResponse 轮询 stdout 直到出现指定 id 的 command_response。
+// （原定义在已删除的 preview_convert_test.go；office_kit_status 测试仍需要它。）
+func waitResponse(t *testing.T, buf *syncBuf, id int) map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, l := range readLines(buf) {
+			if l["event_type"] != "command_response" {
+				continue
+			}
+			if n, ok := l["id"].(float64); ok && int(n) == id {
+				return l
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting command_response id=%d", id)
+	return nil
+}
+
 // 状态命令：kit 缺失是 **ok:true + available:false**，并带上平台矩阵（设置页要展示
 // 「怎么装、多大、什么许可」）。不可用绝不能变成命令错误 —— 前端据此走降级。
 func TestOfficeKitStatusCommand(t *testing.T) {
@@ -115,119 +134,15 @@ func TestOfficeKitStatusCommand(t *testing.T) {
 	}
 }
 
-// 预览装配：kit 可用 → soffice→PDF，响应带 renderer=libreoffice 且 html_path 就是 PDF。
-func TestPreviewConvertUsesKitPDFWhenAvailable(t *testing.T) {
-	ws := t.TempDir()
-	src := filepath.Join(ws, "report.docx")
-	if err := os.WriteFile(src, []byte("fake docx"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	m, buf := testManager(t)
-	m.runtime(ws)
-	installOfficeState(m, fakeOfficeKit(t, pdfScript), officekit.RenderImages)
-
-	m.dispatch(cmd(4, "docx_preview", map[string]any{"workspace": ws, "path": "report.docx"}))
-	resp := waitResponse(t, buf, 4)
-	if resp["ok"] != true {
-		t.Fatalf("kit 路径失败: %+v", resp)
-	}
-	data, _ := resp["data"].(map[string]any)
-	if data["renderer"] != "libreoffice" {
-		t.Fatalf("renderer = %v，期望 libreoffice", data["renderer"])
-	}
-	pdf, _ := data["pdf_path"].(string)
-	if pdf == "" || !strings.HasSuffix(pdf, ".pdf") {
-		t.Fatalf("pdf_path = %q", pdf)
-	}
-	if data["html_path"] != pdf {
-		t.Fatalf("html_path(%v) 应是交给浏览器打开的同一个 PDF(%v)", data["html_path"], pdf)
-	}
-	if st, err := os.Stat(pdf); err != nil || st.Size() == 0 {
-		t.Fatalf("PDF 没落进缓存: %v", err)
-	}
-	// 第二次同一份文件：命中缓存（不再起 soffice —— 用产物 mtime 证明没重写）。
-	before, _ := os.Stat(pdf)
-	m.dispatch(cmd(5, "docx_preview", map[string]any{"workspace": ws, "path": "report.docx"}))
-	resp2 := waitResponse(t, buf, 5)
-	d2, _ := resp2["data"].(map[string]any)
-	if d2["pdf_path"] != pdf {
-		t.Fatalf("第二次路径不同（没命中缓存）: %v vs %v", d2["pdf_path"], pdf)
-	}
-	after, _ := os.Stat(pdf)
-	if !after.ModTime().Equal(before.ModTime()) {
-		t.Fatal("第二次重写了产物 mtime：缓存没命中")
-	}
-}
-
-// kit 转不动这份文件 → 落回近似路径，响应 renderer=approximate（横幅依据），
-// 而且**必须仍然成功**（用户至少还能看到内容）。
-func TestPreviewConvertFallsBackWhenKitFails(t *testing.T) {
-	ws := t.TempDir()
-	if err := os.WriteFile(filepath.Join(ws, "broken.docx"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	m, buf := testManager(t)
-	m.runtime(ws)
-	// 假 soffice 不产出 PDF 且退出码 0 → 走 officekit 的「0 退出 ≠ 有产物」判据。
-	installOfficeState(m, fakeOfficeKit(t, "exit 0\n"), officekit.RenderImages)
-	// 近似路径的转换器换成假实现（不依赖受管 Python），但要证明它真的被调到了。
-	fake := &stubConverter{html: "<html>approximate</html>"}
-	m.conv = convertSvc(t, fake)
-
-	m.dispatch(cmd(6, "docx_preview", map[string]any{"workspace": ws, "path": "broken.docx"}))
-	resp := waitResponse(t, buf, 6)
-	if resp["ok"] != true {
-		t.Fatalf("降级后应成功: %+v", resp)
-	}
-	data, _ := resp["data"].(map[string]any)
-	if data["renderer"] != "approximate" {
-		t.Fatalf("renderer = %v，期望 approximate", data["renderer"])
-	}
-	if fake.calls.Load() == 0 {
-		t.Fatal("没有落回近似路径")
-	}
-}
-
-// 面板渲染器（store 的 loadOfficePreview）只要**近似 HTML**：approximate=true 时必须
-// 跳过 kit。否则 html_path 是 PDF，前端用 file_preview 把它当文本读回 → iframe 空白
-// （R08d 回归；e2e:preview-native 的 docx 一条抓到）。原生视图不传这个标志，照旧拿 PDF。
-func TestPreviewConvertApproximateFlagSkipsKit(t *testing.T) {
-	ws := t.TempDir()
-	if err := os.WriteFile(filepath.Join(ws, "panel.docx"), []byte("fake docx"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	m, buf := testManager(t)
-	m.runtime(ws)
-	installOfficeState(m, fakeOfficeKit(t, pdfScript), officekit.RenderImages)
-	fake := &stubConverter{html: "<html>approximate</html>"}
-	m.conv = convertSvc(t, fake)
-
-	m.dispatch(cmd(8, "docx_preview", map[string]any{"workspace": ws, "path": "panel.docx", "approximate": true}))
-	resp := waitResponse(t, buf, 8)
-	if resp["ok"] != true {
-		t.Fatalf("近似预览失败: %+v", resp)
-	}
-	data, _ := resp["data"].(map[string]any)
-	if data["renderer"] != "approximate" {
-		t.Fatalf("renderer = %v，期望 approximate（面板读不了 PDF）", data["renderer"])
-	}
-	if html, _ := data["html_path"].(string); !strings.HasSuffix(html, ".html") {
-		t.Fatalf("html_path = %q，面板要的是 HTML 产物", html)
-	}
-	if fake.calls.Load() == 0 {
-		t.Fatal("近似转换器没被调用（说明还是走了 kit）")
-	}
-}
-
-// kit 卸载（bin 被删）后状态必须**自己**失效（R08d 复评 P1）：转换回落近似路径，
+// kit 卸载（bin 被删）后状态必须**自己**失效（R08d 复评 P1）：转换报错，
 // **并且** bridge 推一条 office_kit_status(state=missing) —— 前端横幅据此消失。
 //
 // 为什么这条必须有：Prober 的 Kit() 是进程级缓存，文件被删不会让它变 nil。修之前
-// 这里只打一行 stderr 就回落，横幅会一直写着「可用」，直到用户自己去点「重新探测」
-// —— 用户卸载后看到的应该是「已缺失 + 怎么装」。
-func TestOfficeKitUninstallInvalidatesStatusAndFallsBack(t *testing.T) {
+// 这里只打一行 stderr，横幅会一直写着「可用」，直到用户自己去点「重新探测」。
+func TestOfficeKitUninstallInvalidatesStatus(t *testing.T) {
 	ws := t.TempDir()
-	if err := os.WriteFile(filepath.Join(ws, "gone.docx"), []byte("fake docx"), 0o644); err != nil {
+	src := filepath.Join(ws, "gone.docx")
+	if err := os.WriteFile(src, []byte("fake docx"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	m, buf := testManager(t)
@@ -238,25 +153,15 @@ func TestOfficeKitUninstallInvalidatesStatusAndFallsBack(t *testing.T) {
 	if st := m.officeKitStatus(false); !st.Available {
 		t.Fatalf("前置条件不成立：kit 应可用，得到 %+v", st)
 	}
-	fake := &stubConverter{html: "<html>approximate</html>"}
-	m.conv = convertSvc(t, fake)
 
 	// 卸载：kit 目录整块删掉（bin 跟着消失，KIT.json 也没了 → 重探结论是 missing 而不是 invalid）。
 	if err := os.RemoveAll(opts.KitRoot); err != nil {
 		t.Fatal(err)
 	}
 
-	m.dispatch(cmd(7, "docx_preview", map[string]any{"workspace": ws, "path": "gone.docx"}))
-	resp := waitResponse(t, buf, 7)
-	if resp["ok"] != true {
-		t.Fatalf("kit 没了应回落成功（用户至少还能看近似版），得到 %+v", resp)
-	}
-	data, _ := resp["data"].(map[string]any)
-	if data["renderer"] != "approximate" {
-		t.Fatalf("renderer = %v，期望 approximate", data["renderer"])
-	}
-	if fake.calls.Load() == 0 {
-		t.Fatal("没有落回近似路径")
+	// office_convert / office_render 共用的 PDF 转换：kit 没了必须报错，不再有近似 HTML 回落。
+	if _, err := m.convertOfficePDF(context.Background(), src, "docx"); err == nil {
+		t.Fatal("kit 已卸载，convertOfficePDF 应报错")
 	}
 
 	// 状态推送：事件本身，而不是「下次被问到时才重新算」。
@@ -442,21 +347,6 @@ func TestOfficeToolsCodeModeContract(t *testing.T) {
 			t.Fatalf("%s 对不存在的文件应返回 error", tc.name)
 		}
 	}
-}
-
-// stubConverter 假近似转换器（counts 调用次数；不走 Python）。
-type stubConverter struct {
-	html  string
-	calls atomic.Int32
-}
-
-func (c *stubConverter) Convert(_ context.Context, src, _ string) (conversion.Output, error) {
-	c.calls.Add(1)
-	p := filepath.Join(filepath.Dir(src), "approximate.html")
-	if err := os.WriteFile(p, []byte(c.html), 0o600); err != nil {
-		return conversion.Output{}, err
-	}
-	return conversion.Output{HTMLPath: p}, nil
 }
 
 // stubOfficeHost 假宿主（工具契约测试用；不碰 kit/Python）。

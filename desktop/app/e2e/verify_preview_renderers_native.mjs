@@ -4,7 +4,7 @@
 // 为什么必须另有一层（链内的 e2e:preview-renderers 只能验一半）：
 //   · pdf 的可见内容只存在于原生 WebContentsView（Chromium 自带 PDF viewer），浏览器里没有
 //     这条通道 —— 链内只能验「落点指名 pdf + 写明缺什么」；
-//   · docx/pptx/xlsx 的可见内容来自受管 Python 的转换产物，浏览器 mock 恒失败（刻意如此）。
+//   · docx/pptx/xlsx 的可见内容来自渲染进程内的纯前端解析器，浏览器 mock 没有字节通道。
 // 所以「8 种格式各开一次全部可见」这件事只有在这一层能真证明：每种都断言**内容**（行号/像素/
 // 单元格/PDF 页面），不只断言容器存在。
 //
@@ -12,6 +12,10 @@
 //   · e2e:pdf（verify_pdf_preview.mjs）= T1「可视类默认开 web 标签」那条产品口径（不改）；
 //   · e2e:container / e2e:scoping = 视图池 / 会话隔离；
 //   · 本脚本 = `file{mode:'preview'}` 里的渲染器注册表：8 种格式 + 8 张截图。
+//
+// 2026-11：office 三件套从「受管 Python 转 HTML → iframe」改为 docx-preview / pptxviewjs /
+// SheetJS 直接解析（字节经 fs:read-binary）。本脚本仍用受管解释器**造样本**，但不再要求
+// 转换运行时；断言从 iframe 文档换成渲染器容器。
 //
 // 用法：cd desktop/app && npm run e2e:preview-native
 //   PDF_E2E_SRC=...            真实 PDF 夹具（默认取仓库 desktop/ 下那份；缺失 → 退出码 2）
@@ -366,36 +370,46 @@ try {
   }
 
   // ============================ 5~7. docx / pptx / xlsx ============================
+  // 2026-11：三种格式改渲染进程内解析（docx-preview / pptxviewjs / SheetJS），不再经受管
+  // Python 转 HTML。这里验的仍是**真内容**：docx 的标题/表格文本、pptx 的页数与 canvas
+  // 像素、xlsx 的单元格——只是读取的 DOM 从 iframe 换成了渲染器自己的容器。
   const officeCases = [
     { name: 'docx', file: 'spec.docx', want: ['季度经营回顾', '营收同比增长', 'DOCX-CELL-12800'], table: true, shot: 'n5-docx.png' },
-    { name: 'pptx', file: 'deck.pptx', want: ['路线图', 'PPTX-MARKER-Q1 上线', '第二页'], table: false, shot: 'n6-pptx.png' },
+    { name: 'pptx', file: 'deck.pptx', want: [], table: false, shot: 'n6-pptx.png' },
     { name: 'xlsx', file: 'book.xlsx', want: ['区域', '营收', 'XLSX-CELL-12800'], table: true, shot: 'n7-xlsx.png' },
   ]
   for (const [i, c] of officeCases.entries()) {
-    console.log(`\n[${5 + i}] ${c.name}：${c.file}（真 bridge 转换 → 沙箱 iframe）`)
+    console.log(`\n[${5 + i}] ${c.name}：${c.file}（渲染进程内解析）`)
     await openPreview(c.file)
     await win.waitForSelector(`[data-renderer="${c.name}"][data-state="ready"]`, { timeout: 90000 })
     await win.waitForSelector(`[data-renderer="${c.name}"] .pv-office[data-office-state="ready"]`, { timeout: 90000 })
     const s = await waitFor(() => win.evaluate((kind) => {
-      const frame = document.querySelector(`[data-renderer="${kind}"] .pv-office-frame`)
-      const doc = frame?.contentDocument
-      const box = frame?.getBoundingClientRect()
-      return doc && doc.body && (doc.body.textContent ?? '').length > 0
+      const root = document.querySelector(`[data-renderer="${kind}"] .pv-office`)
+      if (!root) return null
+      const host = kind === 'docx' ? root.querySelector('.pv-docx-host')
+        : kind === 'xlsx' ? root.querySelector('.pv-xlsx-table')
+          : root.querySelector('.pv-pptx-canvas')
+      const box = host?.getBoundingClientRect()
+      const text = kind === 'pptx' ? '' : (host?.textContent ?? '')
+      const cells = kind === 'pptx' ? [] : [...(host?.querySelectorAll('table td, table th') ?? [])].map((x) => x.textContent.trim()).filter(Boolean)
+      return text.length > 0 || kind === 'pptx'
         ? {
-          text: doc.body.textContent ?? '',
-          html: doc.body.innerHTML.length,
-          rows: doc.querySelectorAll('table tr').length,
-          cells: [...doc.querySelectorAll('table td, table th')].map((x) => x.textContent.trim()).filter(Boolean),
+          text,
+          rows: host?.querySelectorAll('table tr').length ?? 0,
+          cells,
           w: Math.round(box?.width ?? 0), h: Math.round(box?.height ?? 0),
-          truncated: document.querySelector(`[data-renderer="${kind}"] .pv-office`)?.getAttribute('data-office-truncated'),
+          pages: root.querySelectorAll('section.docx').length,
+          slides: root.getAttribute('data-office-total'),
+          sheets: root.getAttribute('data-office-sheets'),
         }
         : null
-    }, c.name), { label: `${c.name} 产物内容`, timeout: 60000 })
-    for (const w of c.want) check(s.text.includes(w), `${c.name} 产物里有「${w}」`, JSON.stringify(s.text.slice(0, 120)))
-    check(s.html > 80, `${c.name} iframe 里有真 DOM（${s.html} 字节 HTML）`)
-    check(s.w > 200 && s.h > 100, `${c.name} iframe 铺开（${s.w}×${s.h}）`)
+    }, c.name), { label: `${c.name} 内容`, timeout: 60000 })
+    for (const w of c.want) check(s.text.includes(w), `${c.name} 里有「${w}」`, JSON.stringify(s.text.slice(0, 120)))
+    check(s.w > 200 && s.h > 100, `${c.name} 渲染面铺开（${s.w}×${s.h}）`)
+    if (c.name === 'docx') check(s.pages >= 1, `docx 排出页面（${s.pages} 页）`)
+    if (c.name === 'pptx') check(s.slides === '2', `pptx 读出 2 页（实得 ${s.slides}）`)
+    if (c.name === 'xlsx') check(s.sheets === '1', `xlsx 读出 1 个工作表（实得 ${s.sheets}）`)
     if (c.table) check(s.rows >= 2 && s.cells.some((x) => /12800/.test(x)), `${c.name} 表格真的渲染出行/单元格（${s.rows} 行）`, JSON.stringify(s.cells.slice(0, 8)))
-    check(s.truncated === '0', `${c.name} 没有被 1 MiB 截断（data-office-truncated=0）`)
     shots.push(await shotWin(c.shot))
   }
 

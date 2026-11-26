@@ -152,13 +152,6 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
   // 按钮**不出现**而不是禁用 —— 回滚开关的意义就是界面上看不到这条能力。
   const editorOn = useAppStore((s) => isEditorEnabled(s.settings))
   const openFileForEdit = useAppStore((s) => s.openFileForEdit)
-  // 二进制预览入口（见 renderBinaryActions）：与产出卡走**同一条**通道 ——
-  // pdf/图片/html/svg 用内嵌浏览器，xlsx/docx/pptx 先经 bridge 转 HTML 再进同一条浏览器。
-  // 复用 store 动作而非在文件栏新写渲染，是为了「卡片能看 → 文件栏也能看」不会各自演化。
-  const openHtmlInBrowser = useAppStore((s) => s.openHtmlInBrowser)
-  const previewOfficeFile = useAppStore((s) => s.previewOfficeFile)
-  // 转换在途的文件路径（xlsx/docx/pptx 任一）——驱动按钮「转换中…」与禁用，见 renderBinaryActions。
-  const officeBusy = useAppStore((s) => s.officeBusy)
   const showToast = useAppStore((s) => s.showToast)
   // 高亮 HTML（text 渲染器的输入）：抽到 surfaces/preview/useCodeHtml，与独立预览面板
   // 共用同一实现 —— 包括「外观 → 代码主题」换到同侧另一个主题时必须重算这一条
@@ -251,41 +244,6 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
   // 同上，CSV 版：判定也按「正在渲染的那个路径」，供两条渲染路径共用。
   const isCsvFile = (p: string) => isCsvPath(p) && Boolean(filePreview && sameFilePath(filePreview.path, p, workspace))
 
-  // 二进制文件的类型化预览入口（见 renderFinalFile ⓪）。
-  // 为什么需要它：bridge 对二进制只回 binary=true + 空 content（xlsx/docx/pdf/图片），
-  // 文件栏此前只给一句「不适用文本预览」，**没有任何出口** —— 用户点开 .pdf/.xlsx 只能
-  // 看到一句话，而产出卡那条路早就有预览按钮。同一个文件，从卡片进能看、从文件栏进看不了。
-  // 这里按类型分派到**既有**通道（不新增读文件/渲染机制），与产出卡主按钮同一口径：
-  //   pdf/图片/html/svg → openHtmlInBrowser（内嵌浏览器 file://，Chromium 原生渲染）
-  //   xlsx/xls/xlsm     → previewOfficeFile(p,'xlsx')（受管 Python + openpyxl 转 HTML）
-  //   docx/docm/doc     → previewOfficeFile(p,'docx')（受管 Python + mammoth 转 HTML）
-  //   pptx/pptm/ppt     → previewOfficeFile(p,'pptx')（受管 Python + python-pptx 近似版式）
-  // 后三条拿到产物路径后走的都是 openHtmlInBrowser —— 与 PDF 同一条内嵌浏览器。
-  // 其余二进制（zip/音视频等）**确实没有**应用内预览：只给「用默认程序打开」这条真实出口。
-  const renderBinaryActions = (p: string) => {
-    const kind = visualKindOf(p)
-    // 需要经 bridge 转换的三种格式 → 主按钮文案与动作。表在这里（而不是嵌套三元）：
-    // 下面的按钮文案/动作/次按钮判定都要问「这是不是转换类」，一份表比三处条件可靠。
-    const convertLabel = kind === 'xlsx' ? 'art.previewXlsx'
-      : kind === 'docx' ? 'art.previewDocx'
-        : kind === 'pptx' ? 'art.previewPptx' : ''
-    // 转换在途反馈（与 ArtifactCard 同一口径）：首次转换可能先 bootstrap 受管运行时，
-    // 分钟级 —— 按钮没有可见反馈时，用户会以为没点到而反复点。只标**这一个文件**在途，
-    // 同栏其他文件的按钮照常可用（store 侧 busy 是单路径槽，见 previewOfficeFile 注释）。
-    const thisBusy = !!kind && officeBusy === p
-    return <div className="file-binary-actions">
-      {kind && <button className="btn primary" disabled={thisBusy} onClick={() => {
-        if (kind === 'xlsx' || kind === 'docx' || kind === 'pptx') void previewOfficeFile(p, kind)
-        else void openHtmlInBrowser(p)
-      }}>
-        {thisBusy ? t('art.converting') : convertLabel ? t(convertLabel) : kind === 'pdf' ? t('art.previewPdf') : t('art.openBrowser')}
-      </button>}
-      {/* 次按钮保留「用默认程序打开」：内嵌预览看不了批注/图表/条件格式/修订/动画，系统应用是
-          必要出口；转换失败（.xls/.doc/.ppt 老格式不支持 / 运行时未就绪）也靠它兜底。
-          与产出卡（ArtifactCard.openDefault）同一实现口径 —— openPath 由 electron 侧做路径校验。 */}
-      <button className="btn" onClick={() => void openDefault(p)}>{t('art.openDefault')}</button>
-    </div>
-  }
   // 「用默认程序打开」：与 ArtifactCard.openDefault 同实现（绝对化由 electron 侧兜底校验）。
   const openDefault = async (p: string) => {
     const d = bridge
@@ -294,6 +252,12 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
     const r = await d.openPath(abs)
     if (!r?.ok) showToast(t('art.openFail').replace('{err}', r?.error || ''), 'error')
   }
+  // 无应用内预览的二进制（zip/音视频等）：只给「用默认程序打开」这条真实出口。
+  // 可视类（pdf/图片/html/svg/xlsx/docx/pptx）根本走不到这里 —— 它们在 openFile 里就被分流到
+  // 内嵌浏览器或 file{mode:'preview'} 标签，见文件末尾 ⓪ 的解释。
+  const renderDefaultOpen = (p: string) => <div className="file-binary-actions">
+    <button className="btn" onClick={() => void openDefault(p)}>{t('art.openDefault')}</button>
+  </div>
 
   // read_file start_line → 「最终文件」渲染完成后定位滚动到对应行：
   // html 刚更新时 DOM 未提交，用 rAF 双帧等 shiki 结构稳定后再滚。
@@ -466,13 +430,13 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
       </div>
       {/* 四条渲染路径（择一），都复用既有能力，不新增读文件通道：
           ⓪ binary（bridge 判定：xlsx/docx/pdf/图片等，content 为空）→ 类型化预览入口。
-             为什么必须单独挡：这条入口是**文件树/工具行**的 open-file，产出卡那条路有 xlsx/pdf
-             专门分支，而这里此前没有——二进制会被当字符串喂给 shiki，结果是大段乱码 + 白耗
+             为什么必须单独挡：这条入口是**文件树/工具行**的 open-file，产出卡那条路有专门
+             分支，而这里此前没有——二进制会被当字符串喂给 shiki，结果是大段乱码 + 白耗
              渲染（渲染成本随内容线性增长）。
-             binary=true 时**没有文本内容可展示**，故此处给的是「用哪条既有通道能真的看到内容」
-             （pdf/图片/html/svg → 内嵌浏览器；xlsx/docx/pptx → bridge 转 HTML 后同一条浏览器；
-             见 renderBinaryActions），而不是一句指不到按钮的提示。zip 等确实无应用内预览的
-             格式 → 只留「用默认程序打开」这条真实出口，文案如实说明（rp.file.binaryNoPreview）。
+             binary=true 时**没有文本内容可展示**，故此处给的是「用哪条通道能真的看到内容」：
+             pdf/图片/html/svg → 在 openFile 里进内嵌浏览器；xlsx/docx/pptx → 同一处进
+             file{mode:'preview'} 标签（见 store.openPreviewTab）。因此本分支只会看到
+             「可视类已由别处接管」的状态行，或 zip 这类确实无应用内预览的格式。
           ① CSV/TSV 且表格模式 → csv 渲染器（R08a 起经注册表挂载；渲染仍是 CsvPreview：
              内容 → lib/csv.ts 转 GFM 表格 → 同一套 Markdown 管线）；内容来自上面这条
              file_preview 流程，**不在前端另读文件**（读文件的 workspace 越界校验与
@@ -490,13 +454,13 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
           // 在访达中显示）移到预览标签的右键菜单里（见 BrowserTab），需要时才出现。
           ? <div className="file-binary-status">
             <span className="file-binary-ok" aria-hidden="true">✓</span>
-            {officeBusy === matchPath ? t('art.converting') : t('rp.file.previewOpened')}
+            {t('rp.file.previewOpened')}
           </div>
           // 无应用内预览（zip/音视频等）：保留「用默认程序打开」这条真实出口，文案如实说明
           //（不把「预览」写进没有预览的格式里 —— 那正是当初要修的旧文案缺陷）。
           : <div className="file-binary-hint">
             <div className="file-activity-empty">{t('rp.file.binaryNoPreview')}</div>
-            {renderBinaryActions(matchPath)}
+            {renderDefaultOpen(matchPath)}
           </div>)
         : isCsvFile(matchPath) && csvMode === 'table'
           ? <PreviewHost file={fileRefOf(filePreview.path, filePreview.content.length)} content={filePreview.content} only={['csv']} />

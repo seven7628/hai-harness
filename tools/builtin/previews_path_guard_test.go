@@ -10,12 +10,12 @@ import (
 
 // 预览产物缓存子树（~/.go-code/previews，R08a）的放行口径：**读开、写关**。
 //
-// 为什么会有一个新的放行子树：office 预览面板要把转换产物 HTML 读回前端
-// （store.loadOfficePreview → file_preview），而 file_preview 与所有文件工具共用
+// 为什么会有这个放行子树：office_convert / office_render 的产物（PDF/PNG）落在
+// ~/.go-code/previews，模型随后要用 read_file 读回，而 read_file 与所有文件工具共用
 // denyHarnessConfigPath。不加这一档，表现是「转换成功但读不回」。
 //
 // 为什么还必须**只读**：缓存条目 = 「这份文档的预览」。能写 = 模型可以把 index.html
-// 换成任意 HTML，用户看到的是**看起来属于这份文档**的伪造内容。缓存键是内容哈希、
+// 换成任意 PDF/PNG，用户看到的是**看起来属于这份文档**的伪造内容。缓存键是内容哈希、
 // 模型算得出来 —— 所以「难猜」不是防线，只读才是。
 //
 // 本文件钉四件事：读得动（功能成立）、写被拒（安全）、软链接与硬链接都逃不出去

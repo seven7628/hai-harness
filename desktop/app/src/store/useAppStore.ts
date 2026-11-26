@@ -752,16 +752,6 @@ export interface FilePreview {
   binary?: boolean
 }
 
-// office 预览的「读回来的产物」（R08b，见 loadOfficePreview）。
-//
-// 三种格式共用一套：bridge 的 xlsx_preview / docx_preview / pptx_preview 都回一个 HTML 产物
-// 路径（不落工作区），前端再经 file_preview 把内容读回来（上限 1 MiB → truncated）。
-// truncated 不是「小瑕疵」而是**必须告知**的事实：截断的 HTML 在 iframe 里会缺尾（丢表格行/
-// 丢页面），所以渲染器据此给「在内嵌浏览器打开完整版」的出口。
-export type OfficePreviewResult =
-  | { ok: true; html: string; truncated: boolean; htmlPath: string }
-  | { ok: false; error: string }
-
 export interface FileFocus {
   path: string
   toolId?: string
@@ -2765,7 +2755,7 @@ export function rebuildWebTab(tab: WebTabInstance): void {
 // 2026-09 语义修正（用户口径）：命中这个锚**不再什么都不做**，而是**刷新已存在的标签** ——
 // Agent 反复写同一个产出文件时，用户已经打开过的那个标签必须跟到最新内容，否则他看到的是
 // 过期结果。新建/刷新的判定不在这里（这里没有池快照，只有「开过没有」的记账），而由
-// openInBrowserTab / previewOfficeFile 按**主进程真实视图池**（srcPath → URL）决定：
+// openInBrowserTab / openPreviewTab 按**主进程真实视图池**（srcPath → URL）或标签幂等键决定：
 // 命中 → 刷新/导航；没有 → 新建。故这里两条路径合并成「照常走预览通道」。
 const autoOpenedVisual = new Map<string, string>() // sid → 本会话最后自动打开的可视文件路径
 let autoOpenSeq = 0 // 供 e2e 断言「真的打开过」的自增序号（不影响生产逻辑）
@@ -2932,16 +2922,6 @@ const FILE_PREVIEW_RETRY_MS = 5000
 // 响应回来（成功或失败）就消费掉，所以残留只可能是「响应永远没回来」的那几条，故封顶。
 const filePreviewManual = new Set<string>()
 const FILE_PREVIEW_MANUAL_MAX = 16
-// office 转换结果的短期缓存（键 = kind + 路径）：
-//   · 为什么要缓存：一次转换要起受管 Python（0.5~3s），而 preview 标签在切标签时会**卸载重挂**
-//     （RightPanel 只挂激活标签）—— 不缓存的话「看一眼 A、切走、切回」就再转一次。
-//   · 为什么带 TTL：产物是文件内容的函数，源文件可能被 agent/编辑器改掉；60s 足够挡住
-//     「切来切去」的重复转换，又不会让用户对着改完的文件看旧预览（重开标签即刷新）。
-//   · 为什么不按 mtime：fs_stat 契约里没有 mtime（transport 只回 size/isFile），
-//     为此改 IPC 面不值当 —— TTL 的口径足够诚实（超时即重转）。
-const officePreviewCache = new Map<string, { at: number; result: OfficePreviewResult }>()
-const OFFICE_PREVIEW_TTL_MS = 60_000
-const OFFICE_PREVIEW_CACHE_MAX = 8
 // requestFilePreview：发一次 file_preview 并登记在途（键按**发起时**的工作区归一化）。
 // 顺序很重要：**先登记再 send** —— mock transport 的响应是**同步**发出的（见 send 的
 // im_chat_list 注释），后登记会留下一条永远没人释放的在途记录（那条 path 从此不再补拉）。
@@ -2993,20 +2973,24 @@ export async function autoOpenVisualFile(rawPath: string, sid: string): Promise<
   autoOpenedVisual.set(sid, rel)
   autoOpenSeq++
   // 阶段 4：**不再** setRightExpanded(true)。展开与否由用户决定 —— 后台产出只把内容准备好
-  //（标签 + 未读点），用户下次进右栏/点标签就能看到；旧行为（§6.10 二次修正的「产出即展示」）
-  // 会把正在看别的会话/别的标签的用户切走（用户 2026-09-20 明确口径）。
+  //（标签就位；web 预览额外带未读点），用户下次进右栏/点标签就能看到；旧行为
+  //（§6.10 二次修正的「产出即展示」）会把正在看别的会话/别的标签的用户切走（用户 2026-09-20 明确口径）。
   // 规则 3：定位到该文件（文件栏选中/滚动 + 内容请求）——locateFile **不切 tab**（切 tab 会
   // 换掉用户正在看的那一页，正是 ADR-2 要修的失败模式）。
   st.locateFile(rel)
-  // 规则 2（阶段 4 =「后台加标签 + 未读点」）：再按类型走既有预览通道，一律 activate:false +
-  // quiet:true —— 新建/刷新**后台**标签、不激活、不碰面板（activate:false 分支的语义由
-  // e2e:container 的 T3b/T13 钉住），失败也不因背景条件弹错（口径见上面 §6.10 第 4 条）。
-  // 为什么 pdf/xlsx/html/svg 都进内嵌浏览器：本仓库对它们的**唯一**渲染机制就是它
-  //（file:// + Chromium；xlsx 经 bridge 转 HTML 后同一条路）。
-  // 图片同理走 file://（Chromium 原生渲染图片）。
-  // 两个通道的 Promise 都要 await：未读点是在 IPC 响应之后写进 unreadViews 的（见上 doc）。
+  // 规则 2（阶段 4 =「后台加标签」；web 预览另带未读点）：再按类型走既有预览通道，一律
+  // activate:false + quiet:true —— 新建/刷新**后台**标签、不激活、不碰面板（activate:false
+  // 分支的语义由 e2e:container 的 T3b/T13 钉住），失败也不因背景条件弹错（口径见上面 §6.10 第 4 条）。
+  // 为什么 pdf/html/svg 进内嵌浏览器：本仓库对它们的**唯一**渲染机制就是它
+  //（file:// + Chromium）；图片同理走 file://（Chromium 原生渲染图片）。
+  // 办公三件套走 file{mode:'preview'} 渲染器（见下），不进内嵌浏览器。
+  // web 通道的 Promise 要 await：未读点是在 IPC 响应之后写进 unreadViews 的（见上 doc）；
+  // 办公预览标签是同步建的，await 只是保持两条通道同形。
+  // 办公三件套（2026-11 纯前端化）：不再转 HTML 再开 web 标签，而是和用户手动点开一样
+  // 建 file{mode:'preview'} 标签 —— 同一份渲染器、同一个刷新语义。locate:false 是因为上面
+  // 已经 locateFile 过一次，避免重复发 file_preview；activate:false 保持「后台不抢视线」。
   const visual = kind === 'xlsx' || kind === 'docx' || kind === 'pptx'
-    ? st.previewOfficeFile(rel, kind as 'xlsx' | 'docx' | 'pptx', { activate: false, quiet: true })
+    ? (st.openPreviewTab(rel, { activate: false, quiet: true, locate: false }), Promise.resolve())
     : kind === 'pdf' || kind === 'image' || kind === 'browser'
       ? st.openInBrowserTab(rel, { activate: false, quiet: true })
       : Promise.resolve()
@@ -4205,12 +4189,6 @@ export interface AppState {
   // 处理完一个再问下一个 —— 单槽会让后一个覆盖前一个，用户以为只丢了一个文件。
   closeConfirm?: { reason: 'close'; tabIds: string[] } | { reason: 'quit' }
   fileFocus?: FileFocus // 对话文件点击 → 文件 Tab 精确定位（seq 允许重复点击同一路径）
-  // officeBusy 正在转换的文件路径（xlsx/docx/pptx 任一在途；驱动按钮禁用与「转换中…」）。
-  // 三种格式共用一个槽位而不是各一个：同一时刻用户点的是**一个**文件，多槽位只会让
-  // 按钮态多出「A 格式在转、B 格式的按钮该不该亮」这类无意义的组合判定。
-  //
-  // 为什么字段名不叫 xlsxBusy：它从 2026-09 起覆盖三种格式，旧名会让后来者以为只跟 xlsx 相关。
-  officeBusy?: string
   questions: PendingQuestion[] // 模型→用户提问（ask_user；活跃会话镜像，按 run 归属）
   // agentSendError 最近一次「发给子智能体」的失败原因（undefined = 没有未读错误）。
   // 放在顶层而不是子会话视图里：失败发生在哪一层都要能被看到，且要能跨视图提示
@@ -4589,14 +4567,6 @@ export interface AppState {
   setPanelMenuOpen(open: boolean): void
   // R08b：预览面板里的原生视图显隐（pdf 渲染器的 ready/卸载两个调用点）。
   setPreviewEmbedActive(on: boolean): void
-  /**
-   * R08b：office 预览 = 「转换 → 读回产物 HTML」。返回可直接进沙箱 iframe 的字符串。
-   *
-   * 为什么要把这条放进 store（而不是渲染器自己开通道）：`file_preview` 是一次性命令，
-   * 它的响应由 store 的命令分发统一结算（sendData）；渲染器拿不到那条 Promise 通道。
-   * 副作用与既有预览一致：产物绝对路径也会进 filePreviews 缓存（同一份缓存，多一条临时路径）。
-   */
-  loadOfficePreview(path: string, kind: 'xlsx' | 'docx' | 'pptx'): Promise<OfficePreviewResult>
   // focusAgent：左栏树点选一个子智能体 → 叙述区改为展示它的转录（同一次运行的两处视图）。
   // 传 undefined = 回到主会话。焦点决定 Composer 的投递目标：子会话走 agent_send/子队列，
   // 主会话走 ask/ask_batch —— 两套队列不混。
@@ -4605,7 +4575,9 @@ export interface AppState {
   // —— 右侧栏标签（阶段 1，docs/RIGHT_PANEL_TABS_PLAN.md）——
   openTab(spec: TabSpec, opts?: { activate?: boolean }): string // 打开或激活（阶段 1 幂等键 = kind）；返回标签 id
   // R08b：「预览」显式入口（文件树右键）——建 preview 标签 + 展开右栏 + 拉内容，三件事一起做。
-  openPreviewTab(path: string): void
+  // opts 只给后台路径用（autoOpenVisualFile）：activate:false 不切标签/不展开，
+  // quiet:true 环境不支持时不弹错，locate:false 表示调用方已经写过 fileFocus。
+  openPreviewTab(path: string, opts?: { activate?: boolean; quiet?: boolean; locate?: boolean }): void
   activateTab(id: string): void // 激活指定标签（切 scope 内的显示）
   closeTab(id: string): void // 关闭（激活项顺延到右邻居，无则左邻居）；**dirty 编辑标签先弹确认**
   closeTabNow(id: string): void // 真关（确认框/批量关闭用；跳过 dirty 守卫）
@@ -4636,10 +4608,6 @@ export interface AppState {
   openInBrowserTab(path: string, opts?: { activate?: boolean; srcPath?: string; quiet?: boolean }): Promise<void>
   openHtmlInBrowser(path: string): void // write_file 落盘 .html → 右侧内嵌浏览器 file:// 打开（= openInBrowserTab activate:true）
   openHtmlContentInBrowser(rawHtml: string): void // 纯展示 ```html（未落盘）→ 右侧内嵌浏览器 data URL 展示
-  previewXlsx(path: string): void // xlsx/xls → bridge 转 HTML（受管 Python + openpyxl）→ 内嵌浏览器 file:// 预览
-  previewDocx(path: string): void // docx/docm → bridge 转 HTML（受管 Python + mammoth）→ 同一条内嵌浏览器
-  previewPptx(path: string): void // pptx/pptm → bridge 转 HTML（受管 Python + python-pptx 近似版式）→ 同上
-  previewOfficeFile(path: string, kind: 'xlsx' | 'docx' | 'pptx', opts?: { activate?: boolean; quiet?: boolean }): Promise<void> // 三者共用的实现（见其长注释）；opts.activate 默认 true；Agent 自动产出传 activate:false + quiet:true（阶段 4：后台加标签 + 未读点，不激活不弹错）
   openSkills(): void
   closeSkills(): void
   openCron(): void // 定时任务管理页（左栏入口；进入时拉取 cron_list）
@@ -13071,12 +13039,22 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 支持工作区外绝对路径（bridge file_preview 已放宽）。
   // startLine：read_file 已读区间的起始行 → 「最终文件」渲染后定位滚动到该行。
   openFile: (path, toolId, mode, startLine) => {
-    // 可视类文件**不建 file 标签**（2026-09 用户口径「一个文件一个标签」）：这类内容只有内嵌
-    // 浏览器能渲染，file 标签里只剩一行状态（「内容已在右侧预览中打开」），与下面自动开的预览
-    // 标签**同名** —— 同一个文件占两个标签，用户看到的就是重复。判据与自动预览用**同一事实源**
-    // （visualKindOf），两处各判一次迟早漂移：那会出现「有 file 标签但没内容」或反之。
+    // 可视类文件（pdf/图片/html）**不建 file 标签**（2026-09 用户口径「一个文件一个标签」）：
+    // 这类内容只有内嵌浏览器能渲染，file 标签里只剩一行状态（「内容已在右侧预览中打开」），
+    // 与下面自动开的预览标签**同名** —— 同一个文件占两个标签，用户看到的就是重复。判据与
+    // 自动预览用**同一事实源**（visualKindOf），两处各判一次迟早漂移：那会出现「有 file
+    // 标签但没内容」或反之。
+    // 办公三件套是例外（2026-11 纯前端化）：它们有自己的 file{mode:'preview'} 渲染器，
+    // 不再是「只有内嵌浏览器能渲染」，所以走 openPreviewTab 建一个可视化标签。
     // 文本类**行为完全不变**（仍建 file 标签，diff / source 两种 mode）。
     const kind = visualKindOf(path)
+    // 办公三件套：直接落 file{mode:'preview'} 标签（见下方「打开即见内容」注释）。
+    // 放在最前面是为了**只发一次** locateFile / 只建一个标签 —— 先走通用分支再掉头，
+    // 会重复请求一次 file_preview（5s 节流能挡住，但语义上不该有两条入口）。
+    if (kind === 'xlsx' || kind === 'docx' || kind === 'pptx') {
+      get().openPreviewTab(path)
+      return
+    }
     if (!kind) {
       // 标签 payload 在**打开时**写入，而不是等 locateFile 之后的 fileFocus：
       //   ① 标签条要显示文件名（阶段 1），而 fileFocus 是随后的动作才写的；
@@ -13096,10 +13074,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().locateFile(path, toolId, mode, startLine)
     // —— 「打开即见内容」（R4，2026-09-18 用户口径）——
     //
-    // 可视类文件（pdf/图片/html/svg/xlsx/docx/pptx）的内容**只有内嵌浏览器能渲染**，文件栏本体
-    // 没有承载面。此前用户点开后停在「这是二进制文件……」+「预览 / 用默认程序打开」两个按钮的
-    // 中间态；用户的原话是「完全没必要，我期望的就是打开就能看到文件内容」。故在**用户点击**的
-    // 入口处直接替他按下那次预览（activate:true = 展开右栏 + 切到预览）。
+    // 可视类文件的内容**只有预览面能渲染**，文件栏本体没有承载面。此前用户点开后停在
+    // 「这是二进制文件……」+「预览 / 用默认程序打开」两个按钮的中间态；用户的原话是
+    // 「完全没必要，我期望的就是打开就能看到文件内容」。故在**用户点击**的入口处直接替他按下
+    // 那次预览（activate:true = 展开右栏 + 切到预览）。
+    //
+    // 2026-11 办公三件套纯前端化后：xlsx/docx/pptx 不再走「受管 Python 转 HTML → 内嵌浏览器
+    // web 标签」，而是建一个 file{mode:'preview'} 标签，由渲染器注册表在面板里直接解析
+    //（docx-preview / pptxviewjs / SheetJS）。openPreviewTab 已经包含「建标签 + 展开右栏 +
+    // locateFile」三件事，这里直接复用 —— 不要在这里再 openTab 一次，那会与它重复建两个标签。
     //
     // 为什么放在 openFile（动作）而不是文件栏组件里（第一版就是那样，被自己的 e2e 抓出缺陷）：
     // 组件在切走时**卸载**，组件内的去重 ref 随之清空 → 用户每次切回文件栏都会被再"自动打开"
@@ -13110,16 +13093,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 后台路径（locateFile）**不**走这里 —— ADR-2 的「不抢视线」保持不变。
     //（kind 在函数开头已经算好：同一判据还要决定建不建 file 标签，见上方注释。）
     if (!kind) return
-    if (kind === 'xlsx' || kind === 'docx' || kind === 'pptx') void get().previewOfficeFile(path, kind)
-    else void get().openInBrowserTab(path, { activate: true })
+    void get().openInBrowserTab(path, { activate: true })
   },
   // openPreviewTab：「预览」显式入口（R08b / 文件树右键菜单）。
   //
   // 为什么单独一个动作而不是让调用方自己 openTab：这条入口有**三件**必须一起发生的事 ——
   // 建/激活 preview 标签、展开右栏、把 fileFocus 与内容请求接上（面板的内容来自
   // store.filePreviews，缺了会停在「正在读取文件…」且没有任何东西会再来拉）。
-  // 与 openFile 的关系：openFile 是「打开」的默认通道（可视类落内嵌浏览器 web 标签，D-I 口径
-  // 不变）；本动作是**同一个文件的另一种看法** —— 两者身份不同（tabKeyOf 带 mode），可以并存。
+  // 与 openFile 的关系：openFile 是「打开」的默认通道（pdf/图片/html 落内嵌浏览器 web 标签，
+  // 办公三件套直接调本动作）；本动作也是**同一个文件的另一种看法** —— 两者身份不同
+  //（tabKeyOf 带 mode），可以并存。
+  //
+  // opts 供后台路径（autoOpenVisualFile）使用：activate:false 不激活/不展开，
+  // locate:false 表示调用方已写过 fileFocus，quiet 透传给内嵌浏览器通道。
   //
   // 例外（2026-11，用户报的回归）：「html 类文件默认用浏览器展示，能直接看到效果」。
   // 此前这条入口对任何路径都建 preview 标签，而预览注册表里没有 html 渲染器（R08b 只落了
@@ -13128,20 +13114,22 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 的「预览」就是**在内嵌浏览器里看**，与「打开」落点一致（脚本/交互/字体都是效果的一部分，
   // srcdoc 静态快照给不了）。preview 标签那条路仍然由 renderers/html.tsx 兜住（旧版本
   // 持久化恢复出来、或调用方直接 openTab{mode:'preview'} 的），并留了「在内嵌浏览器打开」的出口。
-  openPreviewTab: (path) => {
+  openPreviewTab: (path, opts) => {
     if (!path) return
+    const activate = opts?.activate !== false
+    const locate = opts?.locate !== false
     if (BROWSER_EXTS.has(extOf(path))) {
       // 与 openFile 的可视类分支同序：先让文件面板的上下文与内容缓存就位（locateFile 只写
       // fileFocus + 发一次 file_preview，不切标签、不抢视线），再落内嵌浏览器。
-      get().locateFile(path)
-      void get().openInBrowserTab(path, { activate: true })
+      if (locate) get().locateFile(path)
+      void get().openInBrowserTab(path, { activate, quiet: opts?.quiet })
       return
     }
-    get().openTab({ kind: 'file', path, mode: 'preview' })
-    get().setRightExpanded(true)
+    get().openTab({ kind: 'file', path, mode: 'preview' }, { activate })
+    if (activate) get().setRightExpanded(true)
     // locateFile 只写 fileFocus + 发一次 file_preview（不改右栏标签、不抢视线），与 openFile
     // 里那一步同一条：背景路径不靠它切面板，前台路径不靠它进入——它只负责「内容已就位」。
-    get().locateFile(path)
+    if (locate) get().locateFile(path)
   },
   // ensureFilePreview：内容缓存缺失时按需补拉（阶段 2）。
   // 调用方是文件面板：激活一个 file 标签时若该路径没有缓存（切工作区清空过 / 被
@@ -13704,48 +13692,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 所有订阅者白跑一轮通知（WebTab 的可见性 effect 也挂在同一个值上）。
   setPanelMenuOpen: (open) => set((s) => (s.panelMenuOpen === open ? {} : { panelMenuOpen: open })),
   setPreviewEmbedActive: (on) => set((s) => (s.previewEmbedActive === on ? {} : { previewEmbedActive: on })),
-  loadOfficePreview: async (path, kind) => {
-    const key = `${kind}\u0000${path}`
-    const hit = officePreviewCache.get(key)
-    if (hit && Date.now() - hit.at < OFFICE_PREVIEW_TTL_MS) return hit.result
-    const ws = get().workspace ?? ''
-    const call = kind === 'xlsx' ? transport.watchXlsx : kind === 'docx' ? transport.watchDocx : transport.watchPptx
-    let htmlPath: string
-    try {
-      // 与 previewOfficeFile 同一条 bridge 命令、同一份入参口径（相对路径由 bridge 锚定 workspace）。
-      // 但**产物形态不同**：这里要把 HTML 读回前端（iframe），所以显式要近似路径
-      //（approximate:true 跳过 kit）—— 否则 kit 可用时 html_path 是 PDF，读回二进制 →
-      // iframe 空白（R08d 回归，e2e:preview-native 抓到）。想看得保真，走 previewOfficeFile。
-      const conv = await call.call(transport, { path, workspace: ws, approximate: true })
-      if (!conv?.ok || !conv.html_path) {
-        return { ok: false, error: conv?.error || i18nT('common.officeConvertFailed') }
-      }
-      htmlPath = conv.html_path
-    } catch (e) {
-      return { ok: false, error: e instanceof Error ? e.message : String(e) }
-    }
-    // 产物是临时目录里的**绝对路径**（不落工作区）→ 用 file_preview 的绝对路径分支读回。
-    // 上限就是 file_preview 的那条 1 MiB：超了 truncated=true，界面必须如实说「已截断」并给
-    // 「在内嵌浏览器打开完整版」的出口（那条路不经过这里，见 previewOfficeFile 的注释）。
-    const r = await sendData({ type: 'file_preview', payload: { path: htmlPath, workspace: ws } })
-    if (!r.ok) return { ok: false, error: r.error || `读不回转换产物：${htmlPath}` }
-    const d = r.data ?? {}
-    const html = String(d.content ?? '')
-    const result: OfficePreviewResult = {
-      ok: true,
-      html,
-      truncated: !!d.truncated || !!d.binary,
-      htmlPath,
-    }
-    officePreviewCache.set(key, { at: Date.now(), result })
-    // 上限只是防内存长跑：8 份产物 HTML 已经远超「同时看着的面板数」。
-    while (officePreviewCache.size > OFFICE_PREVIEW_CACHE_MAX) {
-      const oldest = officePreviewCache.keys().next().value
-      if (oldest == null) break
-      officePreviewCache.delete(oldest)
-    }
-    return result
-  },
   // openTab：打开或激活一个标签。幂等键（阶段 2，见 tabKeyOf）：
   //   · file → kind + path + mode：**多实例**。同一文件可以同时有 diff 与 source 两个标签
   //     （D5），同一 (path, mode) 命中已有实例（更新 payload + openSeq，不新增）。
@@ -14249,8 +14195,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 6 处**全部**是用户显式点击（产出卡主按钮 html/svg/pdf、文件栏 renderBinaryActions、
   // 消息里的「在浏览器打开」、子 agent 产物块），故一律 activate:true（响亮失败也归它）。
   // 2026-09 三次修正后**没有** activate:true 的自动调用方了（Agent 自动打开改走 activate:false +
-  // quiet:true，见 §6.10）；xlsx/docx/pptx 也**不**再经这里（previewOfficeFile 现在直接调
-  // openInBrowserTab 以透传 activate）。
+  // quiet:true，见 §6.10）；xlsx/docx/pptx 也**不**再经这里（走 openPreviewTab 的
+  // file{mode:'preview'} 渲染器，不建 web 标签）。
   openHtmlInBrowser: async (path) => {
     await get().openInBrowserTab(path, { activate: true })
   },
@@ -14280,73 +14226,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       st.showToast(i18nT('common.htmlOpenFail').replace('{err}', e instanceof Error ? e.message : String(e)), 'error')
     }
   },
-  // 经 bridge 转换的文件预览（xlsx/docx/pptx 共用一个实现；产出卡与右栏文件栏共用）：
-  //   ① bridge 侧用受管 Python 把文件转成**自带样式的 HTML**
-  //      （xlsx_preview / docx_preview / pptx_preview；路径口径与 file_preview 完全一致）；
-  //   ② 拿到产物路径后走 openInBrowserTab —— 与 PDF／html 产物**同一条**内嵌浏览器
-  //      通路（file:// + Chromium 渲染），不为这三种格式另起一套渲染机制。
-  //      activate 由 opts 透传：默认 true（用户点击产出卡/文件栏）；Agent 自动产出传 false
-  //      （阶段 4：后台加标签 + 未读点，不激活不展开，见 §6.10 三次修正），只额外多带 quiet:true。
-  //      **不能**直接调 openHtmlInBrowser —— 那个的语义被固定成 activate:true（6 处用户点击
-  //      调用方），后台路径会因此抢视线。
-  //
-  // 为什么三种格式合并成一个 helper（而不是三份几乎一样的 async 函数）：
-  // 它们的前端逻辑**逐字相同** —— 都是「校验能力 → 置 busy → 等 bridge → 导航 → 复位」，
-  // 唯一差别是调用哪个 IPC 与哪个文案 key。写三份的话，「同路径去重」「先复位再导航」
-  // 「失败必须 toast 真实原因」这些细节会各自演化（修一处漏两处）。
-  //
-  // 为什么不把 HTML 内容拉回前端自己渲染：产物可达数百 KB～数 MB，且 bridge stdin 单条
-  // 命令上限 4 MiB（把内容塞进响应等于给预览加一个会静默失效的天花板）；走文件路径
-  // 还能让浏览器的滚动/选中/查找等原生能力直接可用。
-  //
-  // 转换中要有可见反馈：首次调用可能先 bootstrap 受管运行时（建 venv + 装约 42MB），
-  // 分钟级。用 officeBusy 驱动按钮态（禁用 + 「转换中…」），失败则 toast 出真实原因 ——
-  // 用户点了没反应是最糟的形态。
-  previewOfficeFile: async (path, kind, opts) => {
-    const st = get()
-    const ws = st.workspace ?? ''
-    const activate = opts?.activate !== false // 默认 true：三个 previewXxx 与文件栏都是用户点击
-    const quiet = opts?.quiet === true // 自动产出（产出即展示）：环境不支持时不弹；转换失败仍弹（见末尾 catch）
-    const d = bridge
-    // 能力面按 kind 取（三种格式各有一个 IPC；undefined = 该环境不支持，如浏览器 mock）
-    const call = kind === 'xlsx' ? d?.watchXlsx : kind === 'docx' ? d?.watchDocx : d?.watchPptx
-    if (!call) {
-      if (activate && !quiet) st.showToast(i18nT('common.browserUnsupported'), 'error')
-      return
-    }
-    // 同一个文件已在转换：忽略重复点击（避免排队等同一个文件）。**不同**文件必须放行 ——
-    // 用户完全可能在等 A 的时候去点 B；一并挡掉会让 B 的按钮看着没反应（静默）。
-    // 并发安全由后端保证（每次转换独立临时目录，按年龄回收），前端只挡同路径。
-    // 注意 busy 是**单个**路径槽：与「不同文件放行」并不矛盾 —— 置位会被后来的覆盖，
-    // 复位判定用 `=== path` 保证先完成的那个不会把后来者的 busy 清掉（见下方两处）。
-    const busy = get().officeBusy
-    if (busy === path) return
-    set({ officeBusy: path })
-    try {
-      // 传相对路径/绝对路径都给 bridge（bridge 用与 file_preview 同一函数解析）；
-      // workspace 供相对路径锚定（工作区外绝对路径不依赖它）。
-      const r = await call({ path, workspace: ws })
-      if (!r?.ok || !r.html_path) throw new Error(r?.error || i18nT('common.officeConvertFailed'))
-      // 产物是临时文件的**绝对路径** → 直接进内嵌浏览器（openInBrowserTab 对绝对路径原样使用）。
-      // srcPath 传**源文件**（office 文件本身，绝对化）：转换产物每次换临时目录，只有源文件
-      // 能认出「这是同一个文件」→ 同一份工作簿重复预览 = 同一个标签导航到新产物，不再堆标签。
-      // 先落 busy=false 再导航：导航本身会立刻 focusBrowserForPreview + 展示，转换态该结束了。
-      if (get().officeBusy === path) set({ officeBusy: undefined })
-      await get().openInBrowserTab(r.html_path, { activate, srcPath: path.startsWith('/') ? path : ws ? `${ws}/${path}` : path })
-    } catch (e) {
-      if (get().officeBusy === path) set({ officeBusy: undefined })
-      st.showToast(i18nT('common.officeConvertFail').replace('{path}', path).replace('{err}', e instanceof Error ? e.message : String(e)), 'error')
-    }
-  },
-  // 三个对外动作（保留各自名字，调用方按格式选；都只是转发到上面的 helper）。
-  // 为什么不让调用方直接调 previewOfficeFile(path, 'xlsx')：产出卡/文件栏的两处分派
-  // 已经在按扩展名分支了，动作名能把「这条分支走的是哪条通路」写进代码可读性里，
-  // 也让将来某一种格式要加专属行为（如 pptx 的「已知近似」提示）时有落点。
-  // ⚠️ 这三个是**用户点击**入口（产出卡主按钮 / 文件栏 renderBinaryActions）→ 不带 opts，
-  // activate 必须保持 true；Agent 自动产出现走 activate:false（只多带 quiet:true，见 §6.10）。
-  previewXlsx: (path) => get().previewOfficeFile(path, 'xlsx'),
-  previewDocx: (path) => get().previewOfficeFile(path, 'docx'),
-  previewPptx: (path) => get().previewOfficeFile(path, 'pptx'),
   openSkills: () => set({ inSkills: true }),
   closeSkills: () => set({ inSkills: false }),
   openNewFolder: () => set({ showNewWsModal: true }),

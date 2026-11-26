@@ -16,7 +16,7 @@
 //
 //	switch_mode / switch_effort / switch_persona / switch_model / set_provider /
 //
-//	set_goal_alignment_rounds / set_max_subagents / set_compress_threshold / set_first_chunk_timeout / list_models / reload_settings / file_preview / xlsx_preview / media_probe / skills / skill_toggle / skill_get / load_skill /
+//	set_goal_alignment_rounds / set_max_subagents / set_compress_threshold / set_first_chunk_timeout / list_models / reload_settings / file_preview / media_probe / skills / skill_toggle / skill_get / load_skill /
 //	skill_install / skill_browse / skill_update / skill_uninstall /
 //	market_add / market_remove / market_list / skill_update_market /
 //	mcp_list / mcp_set / mcp_refresh / plugin_list / plugin_install / plugin_uninstall /
@@ -1716,13 +1716,6 @@ type manager struct {
 	// 不做 I/O，建 venv 是首次调用时 Ensure 的职责）。全局单例：运行时根在 home
 	// （~/.go-code/runtime/python），与工作区无关；Ensure 自身按 Root 串行 + flock 去重。
 	pyRT *goruntime.Runtime
-	// previewSlots 预览转换器的**工作区槽位**（BR-21）：key = 工作区绝对路径，
-	// 值里含该工作区的 xlsx/docx/pptx 三个转换器。owner 是工作区而不是进程 —— 因为三者
-	// 的 Seatbelt 读写根按工作区构造，进程级单例只能靠调用点自觉传对 workspace
-	//（错传不会报错，只会静默越权）。锁独立于 m.mu：建槽会用到 pyRT，独立锁避免与
-	// m.mu 形成锁序环；回收路径见 releasePreviewSlot / releaseAllPreviewSlots。
-	previewMu    sync.Mutex
-	previewSlots map[string]*previewSlot
 	// hookTrust hooks 信任库 —— **实例 = 进程级一份**（一个文件、即刻生效），
 	// **条目 = 按归属（owner）隔离**：workspace:<path> / agent:<id> / group:<id>。
 	//
@@ -1735,16 +1728,10 @@ type manager struct {
 	//     项目会话按 workspace 归属；Hub DM 按 agent；Hub 群聊按 group。
 	// 迁移：旧版全局条目落在 legacy 名下，只对 workspace 维兼容生效（见 hooks/trust.go）。
 	// 归属派生：bridge/owner_wire.go 的 ownerFromPayload / ownerOfSession（唯一入口）。
-	// xlsxPV docxPV pptxPV 三个预览转换器（进程级单例，懒创建；单例理由同 pyRT：
-	// 运行时不按工作区隔离，新建只是构造结构体，重活在首次 Convert 的 Ensure 里）。
-	// R08a 起命令分支不再直接调它们 —— 统一经 conv 排队/缓存/限额，见 previewService。
-	xlsxPV *builtin.XlsxPreviewer
-	docxPV *builtin.DocxPreviewer
-	pptxPV *builtin.PptxPreviewer
-	// conv 转换服务（R08a）：并发 2 / 单次 60s / 内容寻址缓存 / 启动清扫。
-	// **必须是进程级单例**：并发闸门和缓存条目的 LRU 都建立在「同一份状态」上，
-	// 每次命令新建一个等于没有限额。懒建（见 previewService）。
-	conv *conversion.Service
+	// conv 预览产物缓存（内容寻址 + 512 MiB / 24h 回收，见 conversion.Store）。
+	// **必须是进程级单例**：Cache.mu 是实例级锁，启动清扫与写入必须共用同一实例；
+	// 懒建（见 previewStore）。
+	conv *conversion.Store
 	// previewSweeper 预览缓存的**运行期**周期清扫器（2026-11-18 资源有界化第 3 步）。
 	// 零值可用（manager 由多处字面量构造）—— nil = 没起周期清扫。
 	previewSweeper *previewCacheSweeper
@@ -1761,9 +1748,6 @@ type manager struct {
 	// fileEdMu 只保护这一个指针 —— 不用 m.mu（watcher 的 emit 路径也会碰 m.mu）。
 	fileEdMu sync.Mutex
 	fileEd   *fileEditor
-	// previewCancels 在飞预览转换的取消表（R08a）：工作区关闭/退出时取消，见 preview_cancels.go。
-	// 零值可用（不占启动成本）—— manager 由多处字面量构造，不能要求显式初始化。
-	previewCancels previewCancels
 	// office 办公组件（R08d）的进程级状态：kit 探测缓存 + soffice 信号量 + 渲染函数。
 	// 零值可用（懒建，见 officeKitState）；officeMu 只保护这一个指针。
 	officeMu sync.Mutex
@@ -1817,72 +1801,23 @@ type manager struct {
 	previewShot previewShotHub
 }
 
-// previewService 取（或懒创建）转换服务单例（R08a）。
+// previewStoreLocked 取（或懒创建）预览产物缓存单例（调用方须持 m.mu）。
 //
-// 为什么三个 previewer 在这里一次建好：conversion.Service 的 Converters 是构造期固定的
-// 映射；previewer 构造零 I/O（Ensure 在 Convert 内），一次建三个没有启动成本。
-// pyRT 为空时照样构造 —— 每个 previewer.Convert 会回「运行时未装配」的明确错误（不 panic）。
-// 调用方须持 m.mu（三个 *Locked 取用函数的前提）。
-func (m *manager) previewServiceLocked(pyRT *goruntime.Runtime) (*conversion.Service, error) {
+// 产物落 appdata（~/.go-code/previews），**不落工作区**：预览产物不是用户资产。
+// 缓存实例必须进程内唯一：Cache.mu 是实例级锁，启动清扫与写入共用它，
+// 另建一份同目录的 Cache 会让「Sweep 与 Put 互斥」失效（见 conversion.Cache 注释）。
+func (m *manager) previewStoreLocked() *conversion.Store {
 	if m.conv == nil {
-		svc, err := conversion.New(conversion.Options{
-			Converters: conversion.PreviewerConverters(
-				m.xlsxPreviewerLocked(pyRT), m.docxPreviewerLocked(pyRT), m.pptxPreviewerLocked(pyRT)),
-			// 产物落 appdata（~/.go-code/previews），**不落工作区**：预览产物不是用户资产。
-			CacheDir: conversion.DefaultCacheDir(appDataDir()),
-		})
-		if err != nil {
-			return nil, err
-		}
-		m.conv = svc
+		m.conv = conversion.NewStore(conversion.DefaultCacheDir(appDataDir()))
 	}
-	return m.conv, nil
+	return m.conv
 }
 
-// previewService 加锁取服务（命令分支用）。
-func (m *manager) previewService(pyRT *goruntime.Runtime) (*conversion.Service, error) {
+// previewStore 加锁取缓存单例（命令分支用）。
+func (m *manager) previewStore() *conversion.Store {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.previewServiceLocked(pyRT)
-}
-
-// xlsxPreviewerLocked 取（或懒创建）工作簿预览转换器单例（调用方须持 m.mu）。
-// pyRT 为空（SDK 层未装配运行时）时仍可构造 —— Convert 会给出「运行时不可用」的明确
-// 错误（bridge 侧在调用前已判定并回错误，这里只是兜底，不 panic）。
-func (m *manager) xlsxPreviewerLocked(pyRT *goruntime.Runtime) *builtin.XlsxPreviewer {
-	if m.xlsxPV == nil {
-		var py builtin.PythonRuntime
-		if pyRT != nil {
-			py = pyRT
-		}
-		// 沙箱按工作区构造（Seatbelt 的读写根在构造时注入，而本转换器是进程级单例）。
-		m.xlsxPV = builtin.NewXlsxPreviewer(py, m.xlsxPreviewSandbox)
-	}
-	return m.xlsxPV
-}
-
-// docxPreviewerLocked 取（或懒创建）文档预览转换器单例（理由同 xlsxPreviewerLocked）。
-func (m *manager) docxPreviewerLocked(pyRT *goruntime.Runtime) *builtin.DocxPreviewer {
-	if m.docxPV == nil {
-		var py builtin.PythonRuntime
-		if pyRT != nil {
-			py = pyRT
-		}
-		m.docxPV = builtin.NewDocxPreviewer(py, m.officePreviewSandbox)
-	}
-	return m.docxPV
-}
-
-// pptxPreviewerLocked 取（或懒创建）演示文稿预览转换器单例（理由同 xlsxPreviewerLocked）。
-func (m *manager) pptxPreviewerLocked(pyRT *goruntime.Runtime) *builtin.PptxPreviewer {
-	if m.pptxPV == nil {
-		var py builtin.PythonRuntime
-		if pyRT != nil {
-			py = pyRT
-		}
-		m.pptxPV = builtin.NewPptxPreviewer(py, m.officePreviewSandbox)
-	}
-	return m.pptxPV
+	return m.previewStoreLocked()
 }
 
 // workspaceRuntime：单个工作区的会话集合 + 持久化目录 + 技能注册表 + 自定义 subagent 注册表 + MCP 管理器（按工作区隔离）
@@ -2125,38 +2060,8 @@ func (m *manager) execSandbox(workspace, sid string, profile personaProfile, gat
 	})
 }
 
-// xlsxPreviewSandbox 工作簿预览转换用的沙箱后端（xlsx_preview 命令）。
-//
-// 与 execSandbox 的差别是**故意的**，两条边界必须分开看：
-//   - execSandbox 是「会话级执行通道」（bash/run_python）：随会话权限模式在
-//     沙箱/直通之间切换，且带 WithRelease 放行门（拦住了就弹确认框）。
-//   - 本函数是「命令级只读转换」：进程是**我们自己的固定脚本**（无模型/用户输入），
-//     且输入文件在转换前已由 bridge 侧校验为工作区内或绝对路径（~/.go-code 拒绝），
-//     故不受会话权限模式影响、也没有放行门 —— 但**仍然进沙箱**：脚本执行的毕竟是
-//     第三方解析库（openpyxl + lxml 读用户文件），文件边界照旧由内核兜底，
-//     不该因为「是我们的脚本」就把整条命令放出去。
-//
-// 代价：一条命令一个 Seatbelt 实例（构造含 /usr/bin/true 探测，实测毫秒级）；
-// 预视图是用户点击触发的低频动作，不值得为它维护沙箱池。
-//
-// 失败降级：sandbox-exec 不可用/策略探测失败 → nil（= NoSandbox 直通）——
-// 与 execSandbox 的降级语义一致，预览不能因为沙箱不可用就完全打不开。
-func (m *manager) xlsxPreviewSandbox(workspace string) sandbox.Sandbox {
-	return m.readOnlyConvertSandbox(workspace, "xlsx_preview")
-}
-
-// officePreviewSandbox 文档/演示文稿预览转换用的沙箱后端（docx_preview / pptx_preview）。
-//
-// 为什么与 xlsxPreviewSandbox 是两个函数而不是合一个（两者现在都指向同一条边界）：
-// 前者的 scope 会进 sandbox_status 事件（用于排查「是哪条通路降级了」），而 scope 是
-// 事件里唯一能区分格式的信息 —— 合成一个会让三条通路在诊断输出里长得一模一样。
-// 边界本身共用一条（readOnlyConvertSandbox）：三者性质完全相同，见其注释。
-func (m *manager) officePreviewSandbox(workspace string) sandbox.Sandbox {
-	return m.readOnlyConvertSandbox(workspace, "office_preview")
-}
-
-// readOnlyConvertSandbox 「命令级只读转换」共用的沙箱后端（xlsx_preview 与 @引用
-// PDF 文本抽取）。scope 只用于 sandbox_status 事件标注，便于区分是哪条通路降级的。
+// readOnlyConvertSandbox 「命令级只读转换」共用的沙箱后端（@引用与 PDF 文本抽取）。
+// scope 只用于 sandbox_status 事件标注，便于区分是哪条通路降级的。
 //
 // 为什么两者共用一条边界：它们的性质完全相同 —— 进程是我们自己的固定脚本（无模型/
 // 用户输入）、输入是用户明确的单个文件、需要读工作区外的位置（预览/引用的文件常在
@@ -4293,29 +4198,6 @@ func (m *manager) dispatch(c command) {
 	case CmdFileClose: // 内嵌编辑器：只退订（关标签），无写副作用
 		m.handleFileClose(c, ws)
 
-	case CmdXlsxPreview: // .xlsx 工作簿 → HTML（受管运行时跑固定 openpyxl 脚本）→ 前端送内嵌浏览器 file://
-		// 为什么在 bridge 而不是前端做：xlsx 是二进制容器（zip + XML），前端解析要引新依赖
-		// （SheetJS 等），而不加依赖是硬约束；受管运行时里 openpyxl 已就位，且转换跑在
-		// 沙箱内（见 xlsxPreviewSandbox）。前端只拿产物路径 → 复用内嵌浏览器的 file:// 通道
-		// （与 PDF 预览同一条，实测可渲染）。
-		//
-		// 产物在 appdata 的预览缓存（~/.go-code/previews/<内容键>/index.html，R08a），
-		// 不是用户资产：不落工作区、不进产出卡片、不写 metrics。同一份内容二次打开直接命中。
-		m.handlePreviewConvert(c, ws, "xlsx")
-
-	case CmdDocxPreview: // .docx 文档 → HTML（受管运行时跑固定 mammoth 脚本）→ 内嵌浏览器 file://
-		// 与 xlsx_preview 逐字同构：为什么在 bridge 做、为什么产物落缓存目录、路径口径，
-		// 全部同 CmdXlsxPreview 的长注释（三条预览通路是一条通路，不该各自演化）。
-		//
-		// 与 xlsx 的唯一差别是转换器：Word 文档要的是**语义结构**（标题层级/列表/表格/
-		// 内嵌图片），mammoth 正是这个定位（builtin.DocxPreviewer 有详细取舍）。
-		m.handlePreviewConvert(c, ws, "docx")
-
-	case CmdPptxPreview: // .pptx 演示文稿 → HTML（受管运行时跑固定 python-pptx 脚本）→ 内嵌浏览器 file://
-		// 同上。注意这条通路的产物是**近似版式重建**而不是渲染（本机没有 LibreOffice，
-		// python-pptx 不能渲染）—— 做不到的几件事印在页面顶部，见 builtin.PptxPreviewer。
-		m.handlePreviewConvert(c, ws, "pptx")
-
 	case CmdOfficeKitStatus: // 办公组件状态（R08d）：设置页展示 + 重新探测
 		m.handleOfficeKitStatus(c)
 
@@ -5048,9 +4930,6 @@ func (m *manager) dispatch(c command) {
 // shutdown 命令 + stdin EOF 兜底（shutdownAll）会重复调用，不重复 Shutdown
 // （SDK Shutdown 幂等但会再次发 SessionClosed 事件）。
 func (m *manager) shutdownWorkspace(wsPath string) {
-	// 预览转换先取消（R08a）：它不依赖 workspace runtime 是否还在，且取消会立刻
-	// kill 转换子进程；放在最前面也能避免后面的清理等它（转换本身不持有 ws.mu）。
-	m.previewCancels.cancelWorkspace(wsPath)
 	// 已从 manager 摘除的 workspace（deleteWorkspace 后）不重建 runtime——
 	// m.runtime 会新建空 workspace（nil mcp/plugins），cleanup 调用时 panic。
 	m.mu.Lock()
@@ -5095,7 +4974,6 @@ func (m *manager) shutdownWorkspace(wsPath string) {
 	ws.mcp.Close()                         // 关闭工作区 MCP 服务器连接（子进程清理；会话复用按需重连）
 	ws.plugins.Close(context.Background()) // 关闭插件私有连接（Browser Use 子进程清理）
 	// 预览槽位随会话一起收尾（下次预览按需重建；见 workspace_slots.go）
-	m.releasePreviewSlot(wsPath)
 	// 工作区关闭 ⇒ 会话作用域的落盘资源也清一次（见 sweepSpillResources）。
 	sweepSpillResources()
 }
@@ -5128,8 +5006,6 @@ func (m *manager) shutdownAll() {
 	// 插件虚拟 Project 同样单独收尾（09 §4.3 第 5 点）：停 run goroutine、关 MCP 与
 	// 插件私有连接；home/sessions/events 不删（卸载不删，进程退出更不删）。
 	m.closePluginRuntimes()
-	// 预览转换器槽位回收（进程退出：不留任何工作区登记）
-	m.releaseAllPreviewSlots()
 	// 沙箱作用域收尾（进程退出）：在飞的执行组 + 后台常驻进程（run_in_background
 	// 起的那些）⇒ 我们起的进程由我们负责，不留孤儿（PPID=1、继续烧 CPU）。
 	sandbox.Shutdown()
@@ -5335,10 +5211,6 @@ func (m *manager) deleteWorkspace(wsPath string) {
 		delete(m.workspaces, wsPath) // 先摘除运行态，阻止新命令路由到该工作区
 	}
 	m.mu.Unlock()
-	// 预览转换取消（R08a）：必须在这里也做一次 —— 上面刚把 workspace 摘掉了，
-	// shutdownWorkspace 会因「未注册」提前返回，而「用户删了这个工作区」正是最该
-	// 取消在飞转换的入口（他不会再看到那些产物）。不持 m.mu 调用（取消表有自己的锁）。
-	m.previewCancels.cancelWorkspace(wsPath)
 	if ok {
 		ws.mu.Lock()
 		items := make([]*bridgeSession, 0, len(ws.sessions))
@@ -5367,7 +5239,6 @@ func (m *manager) deleteWorkspace(wsPath string) {
 		ws.stopMCPHealth()                     // 停止 MCP 低频探活（同上）
 	}
 	// 预览槽位随工作区一起回收（BR-21 的回收路径之一：登记表不能只增不减）
-	m.releasePreviewSlot(wsPath)
 	// 只删 harness 自有元数据（工作区 .go-code 下的 skills.json），**保留**用户文件：
 	// 项目级配置 {ws}/.go-code/settings.json（手写的 MCP 等）、skills/ 项目技能、
 	// worktrees/ 都是用户数据。目录仅在清空后为空时移除（原实现 RemoveAll 整目录会把
@@ -8351,17 +8222,10 @@ func (m *manager) sweepPreviewCache() {
 			fmt.Fprintln(os.Stderr, "preview cache sweep: panic:", r)
 		}
 	}()
-	// **必须**走 Service 自己的那个 Cache 实例（不是 NewCache 另建一份）：
+	// **必须**走 Store 自己的那个 Cache 实例（不是 NewCache 另建一份）：
 	// Cache.mu 是**实例级**锁，另建一份同目录的 Cache = 两把锁 = 「Sweep 与 Put 互斥」
 	// 在生产里是空操作（评审抓到的正是这处）。窗口只能收窄到 Chtimes 之前，不能归零。
-	// pyRT 用真的（pythonRuntime 恒非 nil）：previewer 是单例，若这里拿 nil 建出来，
-	// 单例就被钉死成「没有运行时」，之后的预览全部报 unavailable。
-	svc, err := m.previewService(m.pythonRuntime())
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "preview cache sweep: %v\n", err)
-		return
-	}
-	st, err := svc.Sweep()
+	st, err := m.previewStore().Sweep()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "preview cache sweep: %v\n", err)
 		return

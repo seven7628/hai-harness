@@ -35,6 +35,12 @@ export interface PreviewProps {
    * 其余渲染器用不到（可选，不传也能工作）。
    */
   tabId?: string
+  /**
+   * 「用户点了刷新」的单调计数。文本类渲染器靠 content 换引用即可感知；office 的字节
+   * 是渲染器自己读的（不经过 file_preview），没有这个信号的话头部 ↻ 只会刷新元信息，
+   * 文档内容仍停在旧字节上 —— 用户会认为刷新按钮坏了。
+   */
+  reloadKey?: number
   /** 文本内容；二进制渲染器（image/pdf/office）不使用，为 ''。 */
   content: string
   /**
@@ -67,13 +73,14 @@ export interface PreviewProps {
 }
 
 /**
- * 渲染器依赖（如「转换服务」「媒体协议」「内嵌浏览器视图」）。R08a 立名册；
- * R08b 起有真值：docx/pptx/xlsx → conversion、pdf → embed（探测见 deps.ts），R08c 的 media 待接。
+ * 渲染器依赖（如「文件字节通道」「媒体协议」「内嵌浏览器视图」）。R08a 立名册；
+ * 2026-11 现状：docx/pptx/xlsx → files（fs:read-binary 字节通道）、pdf → embed、
+ * media → media（探测见 deps.ts）。旧「转换服务」依赖已随旧办公预览通道删除。
  *
  * 为什么注册表要认识它：未安装时的落点必须是**写明原因的占位**（`data-renderer="unavailable"`），
  * 而不是白屏。把「依赖名」当自由字符串会出现拼错的 requires 永远静默不可用 —— 故注册即校验。
  */
-export type PreviewDependency = 'conversion' | 'media' | 'embed'
+export type PreviewDependency = 'media' | 'embed' | 'files'
 
 /** 依赖可用性。不可用时 reason 是给用户看的原因（诊断文案，与 bridge 的 error 同口径，不走 i18n）。 */
 export type DependencyStatus = { ok: true } | { ok: false; reason: string }

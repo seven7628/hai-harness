@@ -8,9 +8,8 @@ package main
 //  2. **扫描件**（图片页、无文本层）真的落到「无文本层」这一路 —— 而不是静默空串，
 //     也不是被误判成「脚本失败 → 回退二进制占位」。
 //
-// 与 tools/builtin/xlsx_preview_real_test.go 同风格（同样 -short 跳过、同样在无就绪
-// 运行时时跳而非失败）。PDF 用无依赖的手写生成器造（requirements 里没有 reportlab/
-// fpdf，不能为一个测试引入新依赖）。
+// 与其它需要受管运行时的慢测试同风格（-short 跳过、运行时时跳而非失败）。PDF 用
+// 无依赖的手写生成器造（requirements 里没有 reportlab/fpdf，不能为一个测试引入新依赖）。
 
 import (
 	"bytes"

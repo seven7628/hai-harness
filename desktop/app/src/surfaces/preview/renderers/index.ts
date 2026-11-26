@@ -6,6 +6,8 @@
 // 的坑在源头堵掉。
 //
 // R08a 注册 text/image/csv；R08b 补齐 pdf/docx/pptx/xlsx（weight 100 = 专用格式）；
+// 2026-11 办公三件套从「受管 Python 转换 → iframe」改为渲染进程内纯前端解析
+//（docx-preview / pptxviewjs / SheetJS），依赖从 conversion 换成 files（前者已删除）；
 // R08c 补 media（音视频：原生 <video>/<audio> + hai-media:// 的 Range 通道）；
 // 2026-11 补 html（html/htm/svg → srcDoc 静态快照，补的是 01-design §4.7 里本来就有的 id）。
 import { isCsvPath } from '../../../lib/csv'
@@ -48,7 +50,8 @@ registerRenderer({
 //
 // requires 让「没装运行时」走到**挂载前**的 unavailable 占位（写明缺什么）：
 //   · pdf → embed（原生内嵌视图，Chromium 的 PDF viewer 只在那里）
-//   · docx/pptx/xlsx → conversion（受管 Python 的转换通道）
+//   · docx/pptx/xlsx → files（主进程 fs:read-binary：渲染进程内的解析器要原始字节）
+//   · media → media（hai-media:// Range 通道）
 registerRenderer({
   id: 'pdf',
   weight: 100,
@@ -61,24 +64,24 @@ registerRenderer({
   id: 'docx',
   weight: 100,
   match: (f) => (DOCX_EXTS.has(f.ext) ? 1 : 0),
-  requires: ['conversion'],
-  load: async () => (await import('./office')).default,
+  requires: ['files'],
+  load: async () => (await import('./docx')).default,
 })
 
 registerRenderer({
   id: 'pptx',
   weight: 100,
   match: (f) => (PPTX_EXTS.has(f.ext) ? 1 : 0),
-  requires: ['conversion'],
-  load: async () => (await import('./office')).default,
+  requires: ['files'],
+  load: async () => (await import('./pptx')).default,
 })
 
 registerRenderer({
   id: 'xlsx',
   weight: 100,
   match: (f) => (XLSX_EXTS.has(f.ext) ? 1 : 0),
-  requires: ['conversion'],
-  load: async () => (await import('./office')).default,
+  requires: ['files'],
+  load: async () => (await import('./xlsx')).default,
 })
 
 // —— R08c：音视频 ——

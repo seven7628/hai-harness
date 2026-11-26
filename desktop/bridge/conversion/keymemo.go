@@ -11,7 +11,7 @@ import (
 
 // 内容键的**两级化**（第 4 轮爬山）。
 //
-// 现状：CacheKey 是纯内容寻址（sha256(口径版本 | 脚本指纹 | kind | 文件名 | 参数 | 文件字节)），
+// 现状：CacheKey 是纯内容寻址（sha256(口径版本 | 规则指纹 | kind | 文件名 | 参数 | 文件字节)），
 // 算它要**把整个源文件读一遍**（100 MiB ≈ 0.2 s CPU + 全量读盘）。而预览请求
 // **每次**都要算键 —— 哪怕命中缓存（键是查表的前提）⇒ 命中一次缓存也要付一次
 // 全文件读盘 + 哈希，还占着哈希闸门（并发 2）把别的请求堵在后面。
@@ -52,7 +52,7 @@ func l1Key(kind, name string, params map[string]string, src string) (string, err
 		return "", err
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "%s|%s|%s|%s|%s|", cacheKeyVersion, keyScriptFingerprint, kind, name, paramsFingerprint(params))
+	fmt.Fprintf(h, "%s|%s|%s|%s|%s|", cacheKeyVersion, keyFingerprint, kind, name, paramsFingerprint(params))
 	io.WriteString(h, sk)
 	return hex.EncodeToString(h.Sum(nil))[:16], nil
 }

@@ -30,6 +30,28 @@ const LANGS = [
 
 let p: Promise<Highlighter> | null = null
 
+/**
+ * Response.prototype.bytes 的兼容垫片（**必须在 import('shiki') 之前安装**）。
+ *
+ * shiki 的 Oniguruma wasm 入口在**模块顶层**执行
+ * `new Response(new Blob([...]).stream().pipeThrough(new DecompressionStream('gzip'))).bytes()`。
+ * Electron 33（Chromium 130）还没有 `Response.prototype.bytes` —— 实测其为 undefined，
+ * 顶层调用直接抛 `TypeError: (intermediate value).bytes is not a function`，`import('shiki')`
+ * 被拒；调用方的 catch 把每一块代码都降级成 `plainCodeHtml`，表现就是「语法高亮从来没有生效」。
+ * 浏览器（新版 Chromium）自带这个方法，所以浏览器探针全绿、只有桌面端是坏的 —— 这正是
+ * 2026-11 用户报障「没有对代码文件进行有效的渲染」的根因之一。
+ *
+ * 垫片只做一件事：arrayBuffer → Uint8Array（与标准语义一致）。幂等，不改已有实现。
+ */
+export function ensureResponseBytes(): void {
+  if (typeof Response === 'undefined') return
+  const proto = Response.prototype as unknown as { bytes?: () => Promise<Uint8Array> }
+  if (typeof proto.bytes === 'function') return
+  proto.bytes = function bytes(this: Response): Promise<Uint8Array> {
+    return this.arrayBuffer().then((b) => new Uint8Array(b))
+  }
+}
+
 function get(): Promise<Highlighter> {
   // 初始化失败 **不缓存**（与 surfaces/preview/loader.ts 的「失败不缓存」同一口径）。
   // 2026-11 用户报障「点预览右侧看不到内容」：这条 promise 一旦被缓存成 rejected，
@@ -37,6 +59,8 @@ function get(): Promise<Highlighter> {
   // 表现就是所有代码面（右栏文件预览、对话里的代码块）永久空白、且没有任何提示。
   // 一次 chunk 加载失败（dev 重建后旧的 hash 404）不该让整场会话失去代码渲染。
   if (!p) {
+    // 先垫，后 import：wasm-inlined 的顶层调用发生在 import 求值那一刻。
+    ensureResponseBytes()
     p = import('shiki')
       .then((m) => m.createHighlighter({ langs: LANGS, themes: [...DEFAULT_THEMES] }))
       .catch((e: unknown) => {
@@ -49,6 +73,21 @@ function get(): Promise<Highlighter> {
 
 // 主题名可能来自 localStorage（形状校验已做，但名字不一定被当前 shiki 版本认识）：
 // 未知名字退回该主题的默认，避免 codeToHtml 直接抛错把代码块打回无高亮。
+// 语言同理：LANGS 只是**首屏常用集**。codeLang.ts 能识别几十种扩展名，逐种塞进
+// createHighlighter 会让首次高亮把整本语法书都载进来；这里按需 loadLanguage，
+// 未知 id（shiki 没收录）回退 text —— 有等宽样式与主题前景色，只是没有语法色。
+async function ensureLang(h: Highlighter, lang: string): Promise<string> {
+  if (!lang || lang === 'text') return 'text'
+  const loaded = h.getLoadedLanguages() as string[]
+  if (loaded.includes(lang)) return lang
+  try {
+    await h.loadLanguage(lang as never)
+    return lang
+  } catch {
+    return 'text'
+  }
+}
+
 async function ensureTheme(h: Highlighter, name: string, fallback: string): Promise<string> {
   const loaded = h.getLoadedThemes() as string[]
   if (loaded.includes(name)) return name
@@ -73,14 +112,18 @@ export async function codeToHtml(
   resolved: ResolvedTheme = 'ink',
   lineNumbers = false,
   themeOverride?: string,
+  tabindex: number | false = 0,
 ): Promise<string> {
   const h = await get()
-  const safe = h.getLoadedLanguages().includes(lang) ? lang : 'text'
+  const safe = await ensureLang(h, lang)
   const fallback = resolved === 'paper' ? 'one-light' : 'github-dark'
   const theme = await ensureTheme(h, themeOverride ?? codeThemeOf(resolved), fallback)
   return h.codeToHtml(code, {
     lang: safe,
     theme,
+    // 编辑器高亮层传 false：它 aria-hidden 且不可交互，不能进 Tab 序列（否则焦点会停在
+    // 一层看不见的 <pre> 上）；预览/对话代码块保留 0，让键盘能聚焦后滚动。
+    tabindex,
     transformers: lineNumbers ? [lineNumbersTransformer] : [],
   })
 }

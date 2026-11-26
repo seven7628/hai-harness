@@ -11,7 +11,7 @@
 //
 // 内容来源与既有预览**完全同一条**：store.filePreviews（file_preview 命令的响应，按
 // 归一化路径缓存，缺了经 ensureFilePreview 补拉）。不新开命令、不改 file_preview 语义（F33-F36）。
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { fileKeyOf, useAppStore } from '../../store/useAppStore'
 import { useT } from '../../i18n'
 import { displayPath } from '../../lib/localAsset'
@@ -31,6 +31,9 @@ export function PreviewPanel({ path, tabId }: { path?: string; tabId?: string })
   // 头部 ↻（与 FilePreviewTab 同一个 hook / 同一个 store 动作）：预览标签没有工具条，
   // 内容又是打开时那一份快照 —— agent 或外部编辑器改盘后只能靠它重读。
   const { refreshing, refresh } = useFileRefresh(path)
+  // office 渲染器自己读字节：↻ 必须同时把「重读」信号传下去（见 PreviewProps.reloadKey）。
+  // 文本类渲染器不吃这个值 —— 它们的 content 会随 file_preview 响应换引用。
+  const [reloadKey, setReloadKey] = useState(0)
   // 缓存缺失 → 补拉（切工作区清空 / 被上限淘汰 / 重启恢复出来的标签都会走到）
   useEffect(() => {
     if (path && !filePreview) ensureFilePreview(path)
@@ -60,13 +63,13 @@ export function PreviewPanel({ path, tabId }: { path?: string; tabId?: string })
                 className="file-refresh"
                 data-busy={refreshing ? '1' : undefined}
                 disabled={refreshing}
-                onClick={refresh}
+                onClick={() => { setReloadKey((n) => n + 1); refresh() }}
                 title={t('rp.file.refreshHint')}
                 aria-label={t('rp.file.refreshHint')}
               >↻</button>
             </div>
             {filePreview
-              ? <PreviewHost file={file} tabId={tabId} content={filePreview.content} truncated={filePreview.truncated} />
+              ? <PreviewHost file={file} tabId={tabId} reloadKey={reloadKey} content={filePreview.content} truncated={filePreview.truncated} />
               : <div className="file-activity-empty">{t('rp.file.reading')}</div>}
           </div>
         )}

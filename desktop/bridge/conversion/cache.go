@@ -16,29 +16,23 @@ import (
 	"time"
 
 	"github.com/seven7628/hai-harness/internal/atomicfile"
-	"github.com/seven7628/hai-harness/tools/builtin"
 )
 
-// cacheKeyVersion 产物口径版本。**改转换脚本/产物结构时必须 bump 它**（R08a 注释）。
+// cacheKeyVersion 产物口径版本。**产物生成规则变了必须 bump 它**。
 //
-// 为什么必须有这一位：三个转换脚本是编译期常量，随 app 版本一起变；缓存键里若不体现
-// 「是哪一版脚本产出的」，升级后用户仍会命中上一版脚本的 HTML —— 表现为「更新了却什么都没变」，
-// 且没有任何报错（最坏的一种故障）。bump 的代价只是升级后一次性重转。
-const cacheKeyVersion = "r08a-v1"
+// 为什么必须有这一位：缓存键里若不体现「是哪一版规则产出的」，升级后用户仍会命中
+// 旧产物 —— 表现为「更新了却什么都没变」，且没有任何报错（最坏的一种故障）。
+// bump 的代价只是升级后一次性重转。
+//
+// 2026-11：HTML 预览转换删除后，这里只服务 office kit 的 PDF/PNG 产物；
+// 版本号换到 office-v1，旧 HTML 缓存条目自然失配，随 24h 清扫回收。
+const cacheKeyVersion = "office-v1"
 
-// keyScriptFingerprint 三个转换脚本（编译期常量）的内容指纹，是缓存键里
-// 「转换器版本」这一位。
+// keyFingerprint 产物生成规则的指纹（缓存键里的「转换器版本」位）。
 //
-// 为什么是**脚本内容哈希**而不是构建标识（vcs revision / 版本号）：后者既过度又不足。
-//   - 不足：`go run` / `buildvcs=false` / 改了脚本还没提交时 revision 不变 —— 正好漏掉
-//     它声称要防的场景（改了脚本、静默命中旧产物，用户只看到「更新没生效」）；
-//   - 过度：改一行无关的 Go 代码就让整份缓存作废。
-//
-// 脚本是常量，算一次 sha256 成本为零，语义精确：**产物生成规则变了才换键**。
-var keyScriptFingerprint = builtin.PreviewScriptFingerprint()
-
-// indexName 条目里的产物文件名。它存在 = 条目可用（写入顺序见 Cache.Put）。
-const indexName = "index.html"
+// 以前是三个 HTML 转换脚本的内容哈希；脚本删除后由固定版本号承担同一职责 ——
+// 换 LibreOffice kit 版本另有 params["kit"] 参与键，不需要在这里重复。
+const keyFingerprint = "office-kit-v1"
 
 // metaName 条目的元信息（诊断/LRU 排查用，读缓存时不依赖它）。
 const metaName = "meta.json"
@@ -106,60 +100,10 @@ func (c *Cache) Dir() string { return c.dir }
 func (c *Cache) entryDir(key string) string { return filepath.Join(c.dir, key) }
 
 // index 条目产物路径。
-func (c *Cache) indexPath(key string) string { return filepath.Join(c.entryDir(key), indexName) }
-
-// Lookup 命中则返回产物绝对路径，并把条目按「最近使用」刷新（LRU 依据是目录 mtime）。
-//
-// 判据是 index.html 可读：它是 Put 的**最后一步**（原子替换），故「文件在」与
-// 「内容完整」是同一件事 —— 半成品条目（进程在转换中途被杀）永远不会被当成命中。
-func (c *Cache) Lookup(key string) (string, bool) {
-	p := c.indexPath(key)
-	if st, err := os.Stat(p); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
-		return "", false
-	}
-	now := c.now()
-	if err := os.Chtimes(c.entryDir(key), now, now); err != nil {
-		// 刷 mtime 失败 = LRU 会把这个条目当成更旧的（极端情况下刚命中就被回收）。
-		// 不影响本次命中（产物还在），故只记一行诊断，不失败。
-		// 只打 key（十六进制哈希），不打路径 —— 路径里有用户名段（日志口径 §1.8）。
-		fmt.Fprintf(os.Stderr, "[conversion] touch cache entry failed key=%s err=%v\n", key, err)
-	}
-	return p, true
-}
-
-// Put 把 r（转换产物）写进条目并返回产物路径。失败不留下可用条目。
-func (c *Cache) Put(key string, r io.Reader, meta Meta) (string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	dir := c.entryDir(key)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
-	// 先刷 mtime 再写内容：写完（可能几十 ms）之前若被并发 Sweep 看到旧 mtime，
-	// 整个目录会被当成过期条目删掉。见 Cache.mu 的注释。
-	now := c.now()
-	_ = os.Chtimes(dir, now, now)
-	// 顺序有意义：meta 是诊断信息（可缺），index.html 的落地 = 条目可用（不可缺）。
-	// meta 同样 0600：它记的是**源文件名**（用户文档名字本身就是信息）。
-	if b, err := json.Marshal(meta); err == nil {
-		_ = atomicfile.ReplaceReader(filepath.Join(dir, metaName), bytes.NewReader(b), cacheFileMode)
-	}
-	p := filepath.Join(dir, indexName)
-	if err := atomicfile.ReplaceReader(p, r, cacheFileMode); err != nil {
-		return "", err
-	}
-	_ = os.Chtimes(dir, c.now(), c.now())
-	return p, nil
-}
-
-// EntryDir 条目目录（诊断/测试用）。
-func (c *Cache) EntryDir(key string) string { return c.entryDir(key) }
-
 // FileAt 条目里的某个具名产物的绝对路径（存在且非空才算有）。
 //
-// 与 Lookup 的分工：Lookup 只认 index.html（HTML 预览的「条目可用」判据）；
-// PDF/PNG 这类**非 HTML 产物**用 FileAt 逐名查（R08d：office_convert 的 PDF、
-// office_render 的逐页 PNG 都写在同一套内容寻址目录里，共享 LRU 与限额）。
+// PDF/PNG 都按名字查（R08d：office_convert 的 PDF、office_render 的逐页 PNG
+// 写在同一套内容寻址目录里，共享 LRU 与限额）。
 func (c *Cache) FileAt(key, name string) (string, bool) {
 	if !validArtifactName(name) {
 		return "", false
@@ -177,9 +121,8 @@ func (c *Cache) FileAt(key, name string) (string, bool) {
 
 // PutFile 把 r 写成条目里的具名产物（<key>/<name>），返回绝对路径。
 //
-// 为什么需要「具名」（而不是复用 Put）：Put 固定写 index.html —— 对 HTML 预览是对的
-// （浏览器按扩展名决定渲染器），对 PDF 却是致命的：一份 PDF 字节被命名成 index.html，
-// Chromium 会**按 HTML 解析**，用户看到的是白屏或半页乱码。故产物名必须由调用方给定。
+// 产物名必须由调用方给定：PDF 被命名成 .html 会被 Chromium 按 HTML 解析，
+// 用户看到的是白屏或半页乱码；逐页 PNG 也要能按页名找回（manifest 里记的就是它）。
 func (c *Cache) PutFile(key, name string, r io.Reader, meta Meta) (string, error) {
 	if !validArtifactName(name) {
 		return "", fmt.Errorf("conversion: 非法的产物名 %q（只接受单层文件名）", name)
@@ -319,7 +262,7 @@ func CacheKey(kind, name string, params map[string]string, src string) (string, 
 	defer f.Close()
 	h := sha256.New()
 	fmt.Fprintf(h, "%s|script=%s|kind=%s|name=%s|params=%s|",
-		cacheKeyVersion, keyScriptFingerprint, kind, name, paramsFingerprint(params))
+		cacheKeyVersion, keyFingerprint, kind, name, paramsFingerprint(params))
 	// 1 MiB 缓冲：100 MiB 的输入约 100 次 syscall，不让哈希成为新的瓶颈。
 	buf := make([]byte, 1<<20)
 	if _, err := io.CopyBuffer(h, f, buf); err != nil {

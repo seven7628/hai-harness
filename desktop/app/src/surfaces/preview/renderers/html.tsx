@@ -16,13 +16,12 @@
 // 安全（硬约束，不是取舍）：sandbox **既不开 allow-scripts 也不开 allow-same-origin**。
 //   · 不开 allow-scripts → <script>、onerror=、onload=、javascript: URL 全都不执行；
 //   · 不开 allow-same-origin → 唯一源：读不到父文档 / localStorage / cookie，发不出带凭证的
-//     请求。两者同时开会被判「同源」从而自解沙箱 —— 那是本项目明确禁止的组合（见 office.tsx
-//     的反面：那支只开 allow-same-origin，因为它要读产物 DOM 且产物是数据）。
+//     请求。两者同时开会被判「同源」从而自解沙箱 —— 那是本项目明确禁止的组合。
 // 代价：相对路径资源（./style.css、同级图片）取不到（沙箱里是唯一源 + 无 base）。这是静态
 // 快照的固有边界，所以顶部那条出口必须显眼 —— 要完整效果就走内嵌浏览器。
 //
 // truncated：bridge 的 1 MiB 闸截断后，页面尾部（常常正是最想看的图表）会缺 —— 如实说，
-// 不静默（延续 pptx_preview.go 的「诚实比假装像更重要」）。
+// 不静默（延续旧近似预览器「诚实比假装像更重要」的口径）。
 import { useT } from '../../../i18n'
 import { displayPath } from '../../../lib/localAsset'
 import { useAppStore } from '../../../store/useAppStore'

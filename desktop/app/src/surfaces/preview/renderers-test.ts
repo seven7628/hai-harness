@@ -25,12 +25,12 @@ test('weight 口径：专用格式(100) > media(90) > image(80) > html(70) > csv
   assert.deepEqual(w, { csv: 60, image: 80, text: 10, pdf: 100, docx: 100, pptx: 100, xlsx: 100, media: 90, html: 70 })
 })
 
-test('requires：pdf→embed，docx/pptx/xlsx→conversion，media→media（挂载前拦截，写明缺什么）', () => {
+test('requires：pdf→embed，docx/pptx/xlsx→files，media→media（挂载前拦截，写明缺什么）', () => {
   const req = Object.fromEntries(listRenderers().map((r) => [r.id, r.requires]))
   assert.deepEqual(req.pdf, ['embed'])
-  assert.deepEqual(req.docx, ['conversion'])
-  assert.deepEqual(req.pptx, ['conversion'])
-  assert.deepEqual(req.xlsx, ['conversion'])
+  assert.deepEqual(req.docx, ['files'], 'docx 走渲染进程内 docx-preview，需要字节通道')
+  assert.deepEqual(req.pptx, ['files'], 'pptx 走渲染进程内 pptxviewjs，需要字节通道')
+  assert.deepEqual(req.xlsx, ['files'], 'xlsx 走渲染进程内 SheetJS，需要字节通道')
   assert.deepEqual(req.media, ['media'], '音视频要 hai-media:// 通道（Range），缺了不该渲染黑着的 <video>')
   assert.equal(req.text, undefined, '文本兜底无依赖')
 })
@@ -41,7 +41,7 @@ test('按扩展名命中正确的渲染器（大小写不敏感 / .tsv 也是表
   assert.equal(pickRenderer(fileRefOf('REPORT.PDF', 0, true))?.id, 'pdf')
   assert.equal(pickRenderer(fileRefOf('a/spec.docx', 0, true))?.id, 'docx')
   assert.equal(pickRenderer(fileRefOf('a/spec.docm', 0, true))?.id, 'docx')
-  assert.equal(pickRenderer(fileRefOf('a/spec.doc', 0, true))?.id, 'docx', '老格式也交给转换通道（由 bridge 给出失败原因）')
+  assert.equal(pickRenderer(fileRefOf('a/spec.doc', 0, true))?.id, 'docx', '老格式仍归 docx，由渲染器在读字节前给出「纯前端读不了」的明确原因')
   assert.equal(pickRenderer(fileRefOf('a/deck.pptx', 0, true))?.id, 'pptx')
   assert.equal(pickRenderer(fileRefOf('a/book.xlsx', 0, true))?.id, 'xlsx')
   assert.equal(pickRenderer(fileRefOf('a/book.xls', 0, true))?.id, 'xlsx')
@@ -117,4 +117,108 @@ test('空串 html 视为「上游没给」→ 渲染器自己算（旧判据 htm
   assert.equal(hasProvidedHtml(undefined), false, '没给 → 自算')
   assert.equal(hasProvidedHtml(''), false, '空串（还没算好 / 算失败）→ 必须自算，这是本次缺陷的判据')
   assert.equal(hasProvidedHtml('<pre>x</pre>'), true, '有内容 → 用上游那份（文件面板要拿它当定位锚）')
+})
+// —— 文件类型 → 高亮语言：右栏编辑器/最终文件/独立预览共用同一判据 ——
+//
+// 用户报障「没有对代码文件能够进行一个有效的渲染」：预览的扩展名表只认 15 种，
+// .c/.java/.toml/.env 这类全落 text（无语法色）。这张表扩大后必须有单测钉住，
+// 否则新增扩展名时又是「某一种文件在编辑器里有色、在预览里没色」。
+test('codeLang：文件名特例优先于扩展名', async () => {
+  const { langFromPath } = await import('../../lib/codeLang')
+  assert.equal(langFromPath('/w/Dockerfile'), 'dockerfile')
+  assert.equal(langFromPath('/w/Dockerfile.dev'), 'dockerfile')
+  assert.equal(langFromPath('/w/Makefile'), 'makefile')
+  assert.equal(langFromPath('/w/CMakeLists.txt'), 'cmake')
+  assert.equal(langFromPath('/w/Rakefile'), 'ruby')
+  assert.equal(langFromPath('/w/.env'), 'dotenv')
+  assert.equal(langFromPath('/w/.env.local'), 'dotenv')
+  assert.equal(langFromPath('/w/tsconfig.json'), 'jsonc', 'tsconfig 允许注释，不能按严格 JSON 高亮')
+  assert.equal(langFromPath('/w/.bashrc'), 'shellscript')
+  assert.equal(langFromPath('/w/.zshrc'), 'shellscript')
+})
+
+test('codeLang：扩展名覆盖常见代码/配置类型（大小写不敏感）', async () => {
+  const { langFromPath } = await import('../../lib/codeLang')
+  const cases: Array<[string, string]> = [
+    ['main.go', 'go'], ['App.TSX', 'tsx'], ['a.py', 'python'], ['a.rs', 'rust'],
+    ['a.c', 'c'], ['a.cpp', 'cpp'], ['a.cs', 'csharp'], ['A.JAVA', 'java'],
+    ['a.rb', 'ruby'], ['a.php', 'php'], ['a.swift', 'swift'], ['a.kt', 'kotlin'],
+    ['a.toml', 'toml'], ['a.ini', 'ini'], ['a.xml', 'xml'], ['a.sh', 'shellscript'],
+    ['a.ps1', 'powershell'], ['a.sql', 'sql'], ['a.proto', 'protobuf'],
+    ['a.graphql', 'graphql'], ['a.md', 'markdown'], ['a.scss', 'scss'],
+    ['a.vue', 'vue'], ['a.svelte', 'svelte'], ['a.diff', 'diff'],
+  ]
+  for (const [p, want] of cases) assert.equal(langFromPath(p), want, `${p} 应识别为 ${want}`)
+})
+
+test('codeLang：未知/无扩展名回退 text，路径边界不抛', async () => {
+  const { langFromPath } = await import('../../lib/codeLang')
+  for (const p of ['', 'LICENSE', 'a.unknownext', 'a.html.bak']) {
+    assert.equal(langFromPath(p), 'text', `${p || '(空)'} 必须回退 text`)
+  }
+})
+// —— SheetJS 工作表 → <table>：数据边界（合并 / 空 / 超大截断） ——
+//
+// 浏览器 e2e 只能证明「一份正常样本能画」；这三条边界必须用纯函数钉住：
+// 空表不许渲染成空白（要有 empty 让 UI 说清楚）、合并单元格要保留 colspan、
+// 超大表必须截到 MAX_ROWS×MAX_COLS 并置 truncated（否则 10 万行直接进 DOM）。
+test('xlsxTable：合并单元格 / 空表 / 超大截断', async () => {
+  const XLSX = await import('xlsx')
+  const { sheetTable, MAX_ROWS, MAX_COLS } = await import('./xlsxTable')
+
+  const merged = XLSX.utils.aoa_to_sheet([['合并表头', '', 'C'], ['a', 'b', 'c']])
+  merged['!merges'] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 1 } }]
+  const m = sheetTable(XLSX, merged)
+  assert.equal(m.empty, undefined)
+  assert.ok(!m.empty && m.html.includes('colspan="2"'), '合并单元格保留 colspan')
+  assert.ok(!m.empty && m.html.startsWith('<table'), '只输出 <table> 片段（不带 <html><head>）')
+
+  assert.deepEqual(sheetTable(XLSX, XLSX.utils.aoa_to_sheet([])), { empty: true }, '空表 → empty（UI 才能说「这个工作表是空的」）')
+  assert.deepEqual(sheetTable(XLSX, undefined), { empty: true }, '无工作表 → empty')
+
+  const big = XLSX.utils.aoa_to_sheet(Array.from({ length: MAX_ROWS + 20 }, (_, r) => Array.from({ length: MAX_COLS + 10 }, (_, c) => `${r}:${c}`)))
+  const t = sheetTable(XLSX, big)
+  assert.ok(!t.empty && t.truncated, '超过 MAX_ROWS×MAX_COLS → truncated=true')
+  assert.equal(!t.empty && t.rows, MAX_ROWS)
+  assert.equal(!t.empty && t.cols, MAX_COLS)
+  const rowCount = !t.empty ? (t.html.match(/<tr>/g) || []).length : 0
+  assert.equal(rowCount, MAX_ROWS, `截断后只渲染 ${MAX_ROWS} 行`)
+})
+// —— shiki：LANGS 之外的语言按需加载，未知语言回退 text ——
+//
+// codeLang.ts 能识别几十种扩展名，但 createHighlighter 只预载 17 种。按需 loadLanguage
+// 这条路径如果坏了，表现是「打开 .toml/.java 没有语法色」，而文件本身仍能读 —— 用户只会
+// 觉得「有些文件类型没渲染」。未知 id 必须回退 text 而不是抛错（否则整个预览空白）。
+test('codeToHtml：按需语言加载 / 未知语言回退', async () => {
+  const { codeToHtml } = await import('../../components/highlight')
+  const toml = await codeToHtml('title = "x"\n[owner]\nname = "y"', 'toml', 'ink', false)
+  assert.match(toml, /class="shiki/, 'TOML 被 shiki 渲染（不是异常）')
+  assert.match(toml, /<span style="color:/, 'TOML 有语法色（说明语言真的载入了）')
+  const unknown = await codeToHtml('plain text', 'not-a-real-language', 'ink', false)
+  assert.match(unknown, /class="shiki/, '未知语言回退 text（仍有代码面样式）')
+  assert.doesNotMatch(unknown, /<span style="color:[^"]*">plain text<\/span>\s*<\/code>/, '未知语言不假装有语法色')
+})
+// —— Electron 33 兼容：Response.prototype.bytes 垫片 ——
+//
+// shiki 的 wasm-inlined 在模块顶层调用 Response.bytes()。Electron 33 / Chromium 130 没有
+// 这个方法，没有垫片时 import('shiki') 直接 reject —— 所有代码面静默降级成无高亮原文。
+// 浏览器探针（更新版 Chromium）自带 bytes，所以只有桌面端会坏；这条单测把垫片本身钉住。
+test('ensureResponseBytes：缺失时补上，语义与标准一致，幂等', async () => {
+  const { ensureResponseBytes } = await import('../../components/highlight')
+  const proto = Response.prototype as unknown as { bytes?: () => Promise<Uint8Array> }
+  const orig = proto.bytes
+  try {
+    delete proto.bytes
+    ensureResponseBytes()
+    assert.equal(typeof proto.bytes, 'function', '缺失时补上 bytes()')
+    const bytes = await (new Response('x') as Response & { bytes: () => Promise<Uint8Array> }).bytes()
+    assert.equal(bytes.length, 1)
+    assert.equal(bytes[0], 120, '语义 = arrayBuffer → Uint8Array（"x" = 120）')
+    const fn = proto.bytes
+    ensureResponseBytes()
+    assert.equal(proto.bytes, fn, '幂等：不覆盖已有实现')
+  } finally {
+    if (orig) proto.bytes = orig
+    else delete proto.bytes
+  }
 })

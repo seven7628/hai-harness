@@ -1,6 +1,6 @@
 ---
 name: docx
-version: 1.0.0
+version: 1.0.1
 description: Create, read and edit Word documents (.docx) with python-docx — heading/outline structure, body-order traversal, tables vs paragraphs, run splitting and CJK font selection. Use this when the user asks for a Word document (report, letter, contract, memo), or asks to extract headings, text, tables or structure out of an existing .docx.
 ---
 
@@ -28,7 +28,7 @@ description: Create, read and edit Word documents (.docx) with python-docx — h
 
 ## Rule 1 — read structure from `paragraph.style.name`
 
-> **Alternative worth knowing when the goal is *reading* rather than structure** (added 2026-09): `mammoth` is installed (`mammoth.convert_to_html(open(path,"rb")).value`) and maps semantics to HTML — `Heading` → `<h1>/<h2>`, `List Bullet` → `<ul><li>`, tables → `<table>`, and embedded images → `data:` URLs. It is a **one-call** way to get the document's shape, and it is what the app's own docx preview uses. Two caveats: it is a *lossy render*, not an editing API (never write back through it), and Word's `Title` style needs care. A **bare** `mammoth.convert_to_html(...)` call renders `Title` as a plain `<p>` plus a warning (verified: `<p>季度经营回顾</p>` + `Unrecognised paragraph style: Title (Style ID: Title)`), whereas **the app's own docx preview pipeline promotes `Title` to `<h1 class="doc-title">`** through an explicit style map (`desktop/app/e2e/verify_docx_pptx_preview.mjs:167`; map at `tools/builtin/docx_preview.go:252`). So do not tell the user "Title is lost" — say which pipeline you mean: in the app's preview it renders as the document title, in a bare mammoth call it does not. For precise paragraph/run/table control, use python-docx as below.
+> **Alternative worth knowing when the goal is *reading* rather than structure** (added 2026-09): `mammoth` is installed (`mammoth.convert_to_html(open(path,"rb")).value`) and maps semantics to HTML — `Heading` → `<h1>/<h2>`, `List Bullet` → `<ul><li>`, tables → `<table>`, and embedded images → `data:` URLs. It is a **one-call** way to get the document's shape. Two caveats: it is a *lossy render*, not an editing API (never write back through it), and Word's `Title` style needs care. A **bare** `mammoth.convert_to_html(...)` call renders `Title` as a plain `<p>` plus a warning (verified: `<p>季度经营回顾</p>` + `Unrecognised paragraph style: Title (Style ID: Title)`). The app's own docx preview no longer uses mammoth: it parses `.docx` in the renderer with `docx-preview` (2026-11). For precise paragraph/run/table control, use python-docx as below.
 
 The style name is the reliable signal for document outline, and it is what the user sees in Word's navigation pane:
 

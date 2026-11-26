@@ -6,13 +6,13 @@ package main
 // 沙箱执行），都是宿主能力面。agents 包只定义钩子协议（agents/refextract.go），
 // 不 import tools/runtime/sandbox。装配点见 buildLoop 的 agents.WithRefExtractor。
 //
-// 与 xlsx 预览（tools/builtin/xlsx_preview.go）同范式，刻意保持一致的几点：
+// 与 run_python 同范式，刻意保持一致的几点：
 //   - 固定脚本（编译期常量）+ 固定解释器，命令行里没有任何来自模型/用户的自由文本
 //     （路径经 builtin.ShQuote 单引号转义），故不存在「把用户输入拼进 shell」的面；
 //   - 经沙箱执行（Seatbelt），产物与脚本都落受管临时目录，**不落工作区**；
 //   - 运行时未装配 → 返回明确 error，不 panic（调用方据此回退既有行为）。
 //
-// 与 xlsx 预览不同的两点（故意的）：
+// 两点有意的差异：
 //   - **文本**抽取不落产物文件：结果走 stdout 回传。文本引用天然有上限（调用方
 //     maxRefFileChars=64K 截断），不是「产物得给浏览器 file:// 读」的场景。
 //     唯一的产物例外是「无文本层 → 渲染成图片」那一路（见 renderScannedPDF）：
@@ -286,8 +286,8 @@ func newPDFExtractor(py *goruntime.Runtime, sbxFor func(ws string) sandbox.Sandb
 		if err != nil {
 			return "", false, fmt.Errorf("受管 Python 运行时不可用: %w", err)
 		}
-		// 临时目录选在受管运行时子树（沙箱一定可读，且不污染工作区）：与 run_python /
-		// xlsx_preview 共用 writeTempFile 的选址策略。
+		// 临时目录选在受管运行时子树（沙箱一定可读，且不污染工作区）：与 run_python
+		// 共用 writeTempFile 的选址策略。
 		scriptPath, cleanup, err := builtin.WriteTempFile(pyh, "pdf-extract-", "extract_pdf.py", []byte(pdfExtractScript))
 		if err != nil {
 			return "", false, err
@@ -350,7 +350,7 @@ func newPDFExtractor(py *goruntime.Runtime, sbxFor func(ws string) sandbox.Sandb
 // **本函数不返回 error**：它的全部失败模式都是「没渲染出来」这一件事，且都该降级而不是
 // 升级成环境错误（理由见调用点注释）。
 //
-// 产物生命周期是本函数最关键的取舍（与 xlsx 预览同范式，见 tools/builtin/xlsx_preview.go）：
+// 产物生命周期是本函数最关键的取舍：
 // 图片写在**独立于脚本临时目录**的长期保留目录里，**不能**用 builtin.WriteTempFile 的
 // cleanup —— 那个 cleanup 在函数返回时删掉整个目录，而图片必须活到模型稍后的 read_file
 // （可能隔着若干轮对话，甚至别的会话），故残留改由「下一次渲染时按年龄清扫」回收

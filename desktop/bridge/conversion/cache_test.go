@@ -7,14 +7,14 @@ import (
 	"time"
 )
 
-// makeEntry 造一个缓存条目（index.html 大小用 Truncate 造稀疏文件，不真占磁盘）。
+// makeEntry 造一个缓存条目（产物大小用 Truncate 造稀疏文件，不真占磁盘）。
 func makeEntry(t *testing.T, dir, key string, size int64, mod time.Time) string {
 	t.Helper()
 	d := filepath.Join(dir, key)
 	if err := os.MkdirAll(d, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.Create(filepath.Join(d, indexName))
+	f, err := os.Create(filepath.Join(d, "preview.pdf"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,8 +72,8 @@ func TestSweepMissingDirIsFine(t *testing.T) {
 	}
 }
 
-// 半成品条目不算命中：index.html 是写入的最后一步，它不在 = 上次转换没跑完。
-func TestLookupRejectsPartialEntry(t *testing.T) {
+// 半成品条目不算命中：产物文件不在 = 上次转换没跑完。
+func TestFileAtRejectsPartialEntry(t *testing.T) {
 	dir := t.TempDir()
 	key := "abc"
 	d := filepath.Join(dir, key)
@@ -85,7 +85,7 @@ func TestLookupRejectsPartialEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := NewCache(dir, DefaultMaxCacheBytes, DefaultMaxCacheAge)
-	if p, ok := c.Lookup(key); ok {
+	if p, ok := c.FileAt(key, "preview.pdf"); ok {
 		t.Fatalf("半成品条目被当成命中: %s", p)
 	}
 }

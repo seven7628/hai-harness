@@ -340,7 +340,28 @@ export interface PreviewRenderer {
 |---|---|---|
 | text / markdown / code / image / csv / html / pdf | 直接渲染或复用内嵌浏览器 | pdf 继续用 Chromium viewer（不自研 pdf.js，避免引依赖） |
 | docx / pptx / xls / xlsx / ppt | **转换服务**：kit 可用 → `soffice→PDF`；否则受管 Python 近似（沙箱 + 临时目录） | 统一收进 `desktop/bridge/conversion/` + `internal/officekit`，照抄 DSH 的限额 |
-| media（音视频） | **自定义协议 + Range** | DSH 没有这块，自研；详见 05 文档 |
+> **2026-11 实施偏移 —— 办公三件套纯前端化（覆盖上表 docx/pptx/xls 的「转换服务」一栏）**
+>
+> 用户报障「转换链路不可用 / 包体积与外置运行时成本不可接受」后重新选型：docx / pptx / xlsx
+> 改为**渲染进程内**解析，不再依赖受管 Python 或 LibreOffice kit：
+>
+> | 格式 | 渲染器 | 取舍 |
+> |---|---|---|
+> | docx / docm | `docx-preview`（Apache-2.0，懒加载约 76 KB + jszip 95 KB） | 语义版式近似；不支持旧版 .doc（OLE2），面板里明确说「用完整应用打开」 |
+> | pptx / pptm | `pptxviewjs`（MIT，懒加载约 800 KB，含 chart.js） | 逐页 canvas；3D 图表 / SmartArt 有差异（库能力上限，已裁决接受）；不支持旧版 .ppt |
+> | xlsx / xlsm / xls | `SheetJS`（Apache-2.0，懒加载约 420 KB） | 值 + 合并单元格 + 数字格式；图表 / 条件格式不还原；超过 200×40 只渲染左上角并告知 |
+>
+> 字节由主进程新 IPC `fs:read-binary` 读回（白名单只含上述扩展名，上限 32 MiB；路径口径与
+> `fs:read-image` 共用 `read-local.ts`）。渲染器注册表 `requires` 从 `conversion` 换成 `files`；
+> 失败/旧格式/超大都在面板内给出原因与「重试 / 用完整应用打开」，不白屏。
+>
+> **行为变化**：`openFile` 打开办公文档不再落「转换 HTML → web 标签」，而是建
+> `file{mode:'preview'}` 标签（`openPreviewTab`），因此一个文件仍然只占一个标签。
+> 产物卡、后台自动打开、文件面板 binary 入口也已统一到同一条渲染器路径；旧的
+> `previewOfficeFile` 转换通道与 `watchXlsx/watchDocx/watchPptx` IPC 已删除。
+>
+> 回归：`e2e:office-renderers`（真实 docx/pptx/xlsx 夹具，15 项）+ `test:read-binary`（7 项）
+> + 渲染器注册表/依赖探测单测；`test:right-tabs` 增加 office → preview 标签的行为断言。
 
 **转换服务的限额（照抄 DSH，不照抄依赖）**
 
@@ -362,9 +383,9 @@ export interface PreviewRenderer {
 | kit 缺失 | 现有 mammoth / python-pptx 近似 / openpyxl + 顶部「轻量预览」横幅 | 中 |
 | 失败/超时 | 稳定错误码 + 「用系统程序打开」 | — |
 
-**kit 的形态**：不内置（安装包 +700 MB 不可接受），按平台下载、sha256 + 版本 pin、`-env:UserInstallation` 每 job 独立（否则撞 profile 锁）。它与转换服务共用限额与缓存。完整落地设计见 `05-preview-media-research.md` §8。
+**kit 的形态**：不内置（安装包 +700 MB 不可接受），按平台下载、sha256 + 版本 pin、`-env:UserInstallation` 每 job 独立（否则撞 profile 锁）。它与 PDF 抽取共用内容寻址缓存与回收预算（soffice 并发由 officekit 的信号量控制）。完整落地设计见 `05-preview-media-research.md` §8。
 
-pptx/docx 渲染器顶部固定一条能力提示（"当前为本机近似预览"），延续 `pptx_preview.go` 既有的"诚实比假装像更重要"。
+pptx/docx 渲染器顶部固定一条能力提示（"当前为本机近似预览"），延续旧 HTML 转换器（2026-11 已删除）的"诚实比假装像更重要"口径。
 
 **媒体（自研）**：Electron 自定义协议 `hai-media://` 支持 `Range`（206）——没有 Range 就不能拖进度条；`media_probe` 走 `ffprobe` 拿时长/码率/编码；按编解码矩阵判断能否直放，不能则给「系统播放器打开」或（有 ffmpeg 时）「转码为 MP4」。详见 05 文档 §4 D-L。
 

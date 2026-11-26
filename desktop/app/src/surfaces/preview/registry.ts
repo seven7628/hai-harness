@@ -22,11 +22,11 @@ import type {
  * 启动时用真环境覆盖（`detectPreviewDeps`）。这个方向与「依赖没探测到就当成有」相比只错一次：
  * 漏探测 = 显示写明原因的占位；反过来的错是**白屏**。
  */
-const KNOWN_DEPS: PreviewDependency[] = ['conversion', 'media', 'embed']
+const KNOWN_DEPS: PreviewDependency[] = ['media', 'embed', 'files']
 const DEFAULT_DEPS: Array<[PreviewDependency, DependencyStatus]> = [
-  ['conversion', { ok: false, reason: '转换服务状态未知（docx/pptx/xlsx 预览不可用）' }],
   ['media', { ok: false, reason: '媒体协议未接（音视频预览不可用）' }],
   ['embed', { ok: false, reason: '内嵌浏览器视图状态未知（pdf 预览不可用）' }],
+  ['files', { ok: false, reason: '文件字节通道状态未知（docx/pptx/xlsx 预览不可用）' }],
 ]
 
 /** 注册顺序 = 候选顺序：数组而不是 Map，同 weight 的先后**显式**可读（不依赖实现细节）。 */

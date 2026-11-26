@@ -191,12 +191,12 @@ async function main() {
   assert(JSON.stringify(boot?.renderers) === JSON.stringify(['csv', 'image', 'text', 'pdf', 'docx', 'pptx', 'xlsx', 'media', 'html']),
     `九个渲染器在册（实得 ${JSON.stringify(boot?.renderers)}）`)
   const deps0 = await page.evaluate(() => ({
-    conversion: window.__preview.registry.dependencyStatus('conversion'),
+    files: window.__preview.registry.dependencyStatus('files'),
     embed: window.__preview.registry.dependencyStatus('embed'),
     media: window.__preview.registry.dependencyStatus('media'),
   }))
-  assert(deps0.conversion?.ok === false && deps0.embed?.ok === false && deps0.media?.ok === false,
-    `本环境（浏览器 mock）三条依赖都不可用且已探测（conversion=${JSON.stringify(deps0.conversion)} media=${JSON.stringify(deps0.media)}）`)
+  assert(deps0.files?.ok === false && deps0.embed?.ok === false && deps0.media?.ok === false,
+    `本环境（浏览器 mock）三条依赖都不可用且已探测（files=${JSON.stringify(deps0.files)} media=${JSON.stringify(deps0.media)}）`)
   ok('依赖探测真的跑过（不是注册表里的默认值）')
 
   // —— [1] text ——
@@ -280,9 +280,9 @@ async function main() {
   console.log('\n[5] pdf/docx/pptx/xlsx：缺通道时 data-renderer="unavailable" + 指名是谁 + 写清缺什么')
   const heavy = [
     ['report.pdf', 'pdf', /内嵌浏览器视图|WebContentsView/],
-    ['docs/spec.docx', 'docx', /转换通道|watchDocx/],
-    ['docs/deck.pptx', 'pptx', /转换通道|watchDocx/],
-    ['out/book.xlsx', 'xlsx', /转换通道|watchDocx/],
+    ['docs/spec.docx', 'docx', /字节通道|fs:read-binary/],
+    ['docs/deck.pptx', 'pptx', /字节通道|fs:read-binary/],
+    ['out/book.xlsx', 'xlsx', /字节通道|fs:read-binary/],
   ]
   const reasons = {}
   for (const [p, id, re] of heavy) {
@@ -297,7 +297,7 @@ async function main() {
     reasons[id] = now.reason
   }
   assert(reasons.pdf !== reasons.docx, 'pdf 与 office 的缺失理由不能是同一句笼统文案')
-  assert(reasons.docx === reasons.pptx && reasons.pptx === reasons.xlsx, 'office 三种格式共用同一条转换通道理由（同一根因别写成三句）')
+  assert(reasons.docx === reasons.pptx && reasons.pptx === reasons.xlsx, 'office 三种格式共用同一条字节通道理由（同一根因别写成三句）')
   const shotHeavy = await shot(page, '05-heavy-unavailable.png')
 
   // —— [6] 变异 A：weight 调小 → 被同一个文件的另一个渲染器抢走 ——
@@ -386,33 +386,45 @@ async function main() {
   console.log('\n[7] 变异 B（unavailable 分支）：依赖假装可用 → 渲染器真挂上了、真拿不到通道')
   await page.evaluate(() => {
     const R = window.__preview.registry
-    R.setDependencyStatus('conversion', { ok: true })
+    // 2026-11 办公三件套的依赖是 files（fs:read-binary）—— 旧 conversion 依赖已删除。
+    R.setDependencyStatus('files', { ok: true })
     R.setDependencyStatus('embed', { ok: true })
   })
   const forged = await page.evaluate(() => ({
-    conversion: window.__preview.registry.dependencyStatus('conversion'),
+    files: window.__preview.registry.dependencyStatus('files'),
     embed: window.__preview.registry.dependencyStatus('embed'),
   }))
-  assert(forged.conversion?.ok === true && forged.embed?.ok === true, '依赖被伪造成 ok（等价于删掉挂载前那道拦截）')
-  const forgedCases = [
-    ['docs/spec.docx', 'docx', /不支持 docx 转换|需桌面端受管运行时/],
-    ['report.pdf', 'pdf', /embedOpenTarget|内嵌浏览器视图/],
-  ]
-  for (const [p, id, re] of forgedCases) {
-    await openTab(page, p, 'preview')
-    await waitRenderer(page, 'unavailable')
-    await page.evaluate(() => new Promise((r) => setTimeout(r, 300)))
-    const now = await landingOf(page)
-    assert(now.byId === id, `${p}: 渲染器真的挂上了又失败了，落点仍指名 ${id}（实得 ${JSON.stringify(now.byId)}）`)
-    assert(re.test(now.reason), `${p}: 原因是渲染器自己上报的真实失败 —— ${now.reason}`)
-    assert(now.ids.every((x) => x === 'unavailable'), `${p}: 同屏没有残留的 data-renderer="docx" 容器（实得 ${JSON.stringify(now.ids)}）`)
-    assert(now.body > 0, `${p}: 面板不是白屏`)
-  }
+  assert(forged.files?.ok === true && forged.embed?.ok === true, '依赖被伪造成 ok（等价于删掉挂载前那道拦截）')
+
+  // docx：渲染器真的挂上了，字节通道由浏览器 mock 如实拒绝。办公渲染器的失败**在面板内**
+  // 呈现（data-office-state="failed" + 原因 + 重试），不是把宿主整块换成 unavailable ——
+  // 这样用户还能看到文件路径与「用完整应用打开」的出口。
+  await openTab(page, 'docs/spec.docx', 'preview')
+  await waitFor(page, '[data-renderer="docx"] .pv-office[data-office-state="failed"]', 'docx 面板内失败态')
+  const forgedDocx = await page.evaluate(() => ({
+    ids: [...document.querySelectorAll('[data-renderer]')].map((x) => x.getAttribute('data-renderer')),
+    text: (document.querySelector('[data-renderer="docx"] .pv-office')?.textContent ?? '').trim(),
+    body: (document.querySelector('.right-body')?.textContent ?? '').trim().length,
+  }))
+  assert(/字节通道|fs:read-binary/.test(forgedDocx.text), `docx 原因是渲染器自己上报的真实失败 —— ${forgedDocx.text.slice(0, 160)}`)
+  assert(forgedDocx.ids.includes('docx') && !forgedDocx.ids.includes('unavailable'), `docx 保持自己的 data-renderer（实得 ${JSON.stringify(forgedDocx.ids)}）`)
+  assert(forgedDocx.body > 0, 'docx 面板不是白屏')
+
+  // pdf：原生视图通道缺失仍是**宿主级** unavailable（由渲染器 onUnavailable 上报）。
+  await openTab(page, 'report.pdf', 'preview')
+  await waitRenderer(page, 'unavailable')
+  await page.evaluate(() => new Promise((r) => setTimeout(r, 300)))
+  const now = await landingOf(page)
+  assert(now.byId === 'pdf', `report.pdf: 落点指名 pdf（实得 ${JSON.stringify(now.byId)}）`)
+  assert(/embedOpenTarget|内嵌浏览器视图/.test(now.reason), `report.pdf: 原因是渲染器自己上报的真实失败 —— ${now.reason}`)
+  assert(now.ids.every((x) => x === 'unavailable'), `report.pdf: 同屏没有残留的 data-renderer 容器（实得 ${JSON.stringify(now.ids)}）`)
+  assert(now.body > 0, 'report.pdf: 面板不是白屏')
+
   const shotUnavailable = await shot(page, '07-mutation-forced-deps.png')
   // 还原依赖状态
   await page.evaluate(() => window.__preview.deps.detectPreviewDeps())
-  const restoredDeps = await page.evaluate(() => window.__preview.registry.dependencyStatus('conversion'))
-  assert(restoredDeps?.ok === false, `依赖状态还原（实得 ${JSON.stringify(restoredDeps)}）`)
+  const restoredDeps = await page.evaluate(() => window.__preview.registry.dependencyStatus('files'))
+  assert(restoredDeps?.ok === false, `依赖状态还原：files 回到不可用（实得 ${JSON.stringify(restoredDeps)}）`)
 
   // —— [8] 旧路径（FilePreview）也被注册表接管 ——
   console.log('\n[8] 旧路径保留但已走注册表：mode=\'source\' 的 FilePreview 分支')

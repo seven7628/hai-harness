@@ -15,7 +15,7 @@
 //   ⑧ 同内容去重标注（同 sha256 的第二个产出标「与 X 内容相同」）
 //   ⑨ 截断提示（artifacts_truncated）
 //   ⑩ 空清单不渲染任何内容（不产生空卡片）
-//   ⑩b xlsx/xls：主按钮「预览表格」走 bridge 转 HTML → 内嵌浏览器（**不**走文本预览），
+//   ⑩b xlsx/xls：主按钮「预览表格」建 file{mode:'preview'} 标签（**不**走文本预览、也不开 web 标签），
 //       且次按钮「用默认程序打开」保留（内嵌预览看不了图表；转换失败也靠它兜底）——
 //       与 PDF 那条同形（⑥b）
 //
@@ -146,8 +146,8 @@ const PDF = {
     { name: 'brief.pdf', path: 'out/brief.pdf', kind: 'modified', size: 90000, sha256: 'hQ' },
   ],
 }
-// xlsx：主按钮 = 预览表格（bridge 转 HTML → 内嵌浏览器 file://），次按钮必须保留
-// 「用默认程序打开」（内嵌预览看不了图表/条件格式；.xls 转换失败也靠它兜底）。
+// xlsx：主按钮 = 预览表格（file{mode:'preview'} 标签 + 纯前端渲染器），次按钮必须保留
+// 「用默认程序打开」（内嵌预览看不了图表/条件格式；.xls 解析失败也靠它兜底）。
 // 与 PDF case 同形、单独一个（理由同上：不混进 MULTI 的计数断言）。
 const XLSX = {
   items: [
@@ -514,11 +514,12 @@ async function main() {
     assert(await card.count() === 0, '空清单不渲染卡片')
   }
 
-  // ── ⑩b xlsx/xls 分派：主按钮=预览表格（转 HTML → 内嵌浏览器），次按钮保留 ──
+  // ── ⑩b 办公三件套分派：主按钮 = file{mode:'preview'} 标签（纯前端渲染器）──
   //
-  // 为什么单独锁：xlsx 是二进制容器，**不能**走 openFile 的文本预览（会显示乱码），
-  // 必须走 store.previewXlsx（bridge 受管 Python 转 HTML → openHtmlInBrowser）。
-  // 与 PDF 同理，「用默认程序打开」不得因为主按钮变成预览而消失。
+  // 为什么单独锁：xlsx/docx/pptx 是二进制容器，**不能**走 openFile 的文本预览（会显示乱码）；
+  // 2026-11 起也不再「bridge 转 HTML → 内嵌浏览器」，而是统一建 preview 标签，由注册表里的
+  // docx/pptx/xlsx 渲染器在渲染进程内解析（字节走 fs:read-binary）。与 PDF 同理，
+  // 「用默认程序打开」不得因为主按钮变成预览而消失。
   {
     const hero = page.locator('[data-case="xlsx"] .art-hero')
     const textBtns = hero.locator('.art-acts .btn:not(.icon)')
@@ -533,108 +534,51 @@ async function main() {
     assert((await secondBtn.textContent())?.trim() === '用默认程序打开', `xlsx 次按钮 = 用默认程序打开：${(await secondBtn.textContent())?.trim()}`)
     assert((await secondBtn.getAttribute('class'))?.includes('primary') === false, 'xlsx 次按钮不带 primary 样式')
 
-    // .xls（OLE2 老格式，openpyxl 读不了）也走同一支：文案如实指向预览，
-    // 失败时由 bridge 给出明确原因（比「用默认程序打开」更符合点击预期）。
-    const legacyBtns = page.locator('[data-case="xlsx"] .art-rest .art', { hasText: 'legacy.xls' }).locator('.art-acts .btn:not(.icon)')
-    assert(await legacyBtns.count() === 2, `xls 也是 2 个按钮（count=${await legacyBtns.count()}）`)
-    assert((await legacyBtns.first().textContent())?.trim() === '预览表格', 'xls 主按钮 = 预览表格')
+    // .xls（OLE2 老格式）也走同一支 preview 标签：渲染器给出明确失败原因与「用完整应用打开」，
+    // 比在文件活动里显示乱码更符合点击预期。
+    const legacyMain = page.locator('[data-case="xlsx"] .art-rest .art', { hasText: 'legacy.xls' }).locator('.art-acts .btn').first()
+    assert((await legacyMain.textContent())?.trim() === '预览表格', 'xls 主按钮 = 预览表格')
 
-    // 点击主按钮 → 走 bridge 转换 + 内嵌浏览器通道，**不是** openFile 文本预览。
-    // 探针跑在普通 Chrome（没有宿主桥）：注入假 watchXlsx + 假 embed API，
-    // 只替掉最外层 IPC 边界，store.previewXlsx 的逻辑全真跑。
+    // 点击主按钮 → 建 file{mode:'preview'} 标签，**不是** openFile 文本预览、也不开 web 标签。
+    // 探针跑在普通 Chrome：文件字节通道如实返回失败（面板内呈现），这里只锁分派/标签语义。
+    const previewTabs = () => page.evaluate(() => {
+      const s = window.__store.getState()
+      return Object.values(s.tabsByScope || {})
+        .flatMap((v) => (v.tabs || []))
+        .filter((t) => t.kind === 'file' && t.mode === 'preview')
+        .map((t) => t.path)
+    })
     await page.evaluate(() => {
       window.__calls = []
       Object.assign(window.__fake, {
-        watchXlsx: async (req) => {
-          window.__calls.push('watchXlsx:' + JSON.stringify(req))
-          // bridge 侧产物是临时文件的**绝对路径**（受管运行时 tmp 下）
-          return { ok: true, html_path: '/tmp/xlsx-preview-abc/preview.html' }
-        },
-        // R2 之后预览走 openInBrowserTab（embedStatus 去重 + embedOpenTarget 新建标签）；
-        // 旧路径保留桩，见上方 PDF 用例的同款说明。
-        embedStatus: async () => ({ ok: true, targets: [] }),
-        // 面板（RightPanel）现在**总是**尝试挂载原生内嵌视图（本地预览不依赖浏览器插件），
-        // 于是它会调用 embedHide/embedResize/embedDebuggerProxy/embedCommand —— 部分桩会让
-        // effect 抛 "is not a function" 并把整棵 React 树卸载（实测过）。真实 Electron 里这些
-        // API 恒在；探针渲染的是真组件，桩就得够真实。
-        embedHide: async () => ({ ok: true }),
-        embedResize: async () => ({ ok: true }),
-        embedDebuggerProxy: async () => ({ ok: true, endpoint: '127.0.0.1:1' }),
-        embedCommand: async () => ({ ok: true }),
-        embedOpenTarget: async (u) => { window.__calls.push('embedOpenTarget:' + u); return { ok: true, state: {} } },
-        embedActivate: async () => ({ ok: true, state: {} }),
-        embedShow: async () => ({ ok: true }),
-        embedNavigate: async (u) => { window.__calls.push('embedNavigate:' + u); return { ok: true } },
+        fsReadBinary: async () => ({ ok: false, error: 'e2e: 不读真实字节（只验标签分派）' }),
       })
       const st = window.__store
       const origOpen = st.getState().openFile
       st.setState({ openFile: (...a) => { window.__calls.push('openFile'); return origOpen(...a) } })
     })
+    const before = await previewTabs()
     await mainBtn.click()
-    await page.waitForTimeout(500)
+    await page.waitForTimeout(300)
+    const after = await previewTabs()
+    assert(after.includes('out/sales.xlsx'), `xlsx 预览建了 preview 标签（tabs=${JSON.stringify(after)}）`)
+    assert(after.length === before.length + 1, `只多一个标签（${before.length} → ${after.length}）`)
     const calls = await page.evaluate(() => window.__calls)
-    assert(
-      calls.some((c) => c.startsWith('watchXlsx:') && c.includes('"path":"out/sales.xlsx"')),
-      `xlsx 预览调用 bridge 转换并传相对路径（calls=${JSON.stringify(calls)}）`,
-    )
-    assert(calls.some((c) => c.startsWith('embedOpenTarget:file://') && c.includes('xlsx-preview-abc/preview.html')), `xlsx 预览走内嵌浏览器（calls=${JSON.stringify(calls)}）`)
-    const navUrl = calls.find((c) => c.startsWith('embedOpenTarget:'))?.slice('embedOpenTarget:'.length)
-    assert(navUrl === 'file:///tmp/xlsx-preview-abc/preview.html', `产物按 file:// 绝对路径打开：${navUrl}`)
     assert(!calls.includes('openFile'), `xlsx 预览不走文本预览通道（calls=${JSON.stringify(calls)}）`)
-    // 转换在途态已复位（按钮文案回到「预览表格」，不是停在「转换中…」）
-    assert((await mainBtn.textContent())?.trim() === '预览表格', '转换结束后按钮回到「预览表格」')
 
-    // 失败：bridge 报错 → 必须 toast 出原因（不静默）。
-    await page.evaluate(() => {
-      window.__calls = []
-      window.__fake.watchXlsx = async () => ({ ok: false, error: 'managed Python runtime unavailable: pip 断网' })
-      window.__store.setState({ toast: null })
-    })
+    // 同一个文件再点一次：标签幂等（不堆第二个 preview 标签）。
     await mainBtn.click()
-    await page.waitForTimeout(400)
-    const failed = await page.evaluate(() => ({ toast: window.__store.getState().toast, busy: window.__store.getState().xlsxBusy ?? null }))
-    assert(failed.toast !== null && failed.toast !== undefined, 'xlsx 转换失败时弹出 toast（不静默）')
-    assert(/sales\.xlsx/.test(String(failed.toast?.msg ?? '')), `toast 指明是哪个文件失败：${failed.toast?.msg}`)
-    assert(/pip 断网/.test(String(failed.toast?.msg ?? '')), `toast 带上 bridge 的真实原因：${failed.toast?.msg}`)
-    assert((failed.toast?.kind ?? '') === 'error', '失败 toast 为 error 类型')
-    assert(failed.busy === null, '失败后转换态复位（按钮不永久禁用）')
-
-    // 并发：A 的表还在转（bridge 未回），点 B 的按钮**不得**被静默吞掉。
-    // 这条对应一次设计返工：最初写成「有在途转换就 return」，用户在等 A 时点 B
-    // 表现为完全没反应（按钮文案也不变）—— 只有同路径才该挡。
-    await page.evaluate(() => {
-      window.__calls = []
-      window.__pending = []
-      window.__store.setState({ toast: null, xlsxBusy: undefined })
-      window.__fake.watchXlsx = (req) => new Promise((resolve) => {
-        window.__calls.push('watchXlsx:' + req.path)
-        window.__pending.push({ req, resolve })
-      })
-      window.__fake.embedOpenTarget = async (u) => { window.__calls.push('embedOpenTarget:' + u); return { ok: true, state: {} } }
-    })
-    await mainBtn.click() // A（out/sales.xlsx）挂起
     await page.waitForTimeout(150)
-    const secondCard = page.locator('[data-case="xlsx"] .art-rest .art', { hasText: 'sales.xlsx' }).locator('.art-acts .btn').first()
-    assert(await mainBtn.count() === 1, 'hero 主按钮仍在')
-    // 用紧凑列表里另一张（legacy.xls）表按钮：点它必须也发起请求
-    const legacyMain = page.locator('[data-case="xlsx"] .art-rest .art', { hasText: 'legacy.xls' }).locator('.art-acts .btn').first()
+    assert((await previewTabs()).length === after.length, '重复点击同一文件不新增标签')
+
+    // 不同文件（legacy.xls）各自成标签，互不覆盖。
     await legacyMain.click()
     await page.waitForTimeout(200)
-    const inflight = await page.evaluate(() => window.__calls)
-    assert(
-      inflight.filter((c) => c.startsWith('watchXlsx:')).length === 2,
-      `A 在途时点 B 也必须发起转换（不被静默吞掉）：${JSON.stringify(inflight)}`,
-    )
-    // 放行两个请求：都必须真的导航到各自的产物（不互相踩）
-    await page.evaluate(() => {
-      const pend = window.__pending.splice(0)
-      pend.forEach(({ req, resolve }, i) => resolve({ ok: true, html_path: `/tmp/xlsx-preview-p${i}/preview.html` }))
-      window.__store.setState({ xlsxBusy: undefined })
-    })
-    await page.waitForTimeout(500)
-    const done = await page.evaluate(() => window.__calls.filter((c) => c.startsWith('embedOpenTarget:')))
-    assert(done.length === 2, `两次转换都完成打开（不互相取消）：${JSON.stringify(done)}`)
-    assert(new Set(done).size === 2, `两个产物各自打开自己的文件：${JSON.stringify(done)}`)
+    const both = await previewTabs()
+    assert(both.includes('out/legacy.xls'), `xls 预览建了 preview 标签（tabs=${JSON.stringify(both)}）`)
+    assert(both.length === after.length + 1, `不同文件各一个标签（${after.length} → ${both.length}）`)
+    // 按钮没有「转换中…」这种中间态（标签是同步建的，不存在长任务）。
+    assert((await mainBtn.textContent())?.trim() === '预览表格', '按钮保持「预览表格」（不经转换态）')
   }
 
   // ── ⑪ 点「预览」→ 右侧栏真的渲染文件内容（不是停在「正在读取文件…」） ──

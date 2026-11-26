@@ -1890,11 +1890,9 @@ const zh: Record<string, string> = {
   // docx 文档：与 xlsx 同一条通路（bridge 转 HTML → 内嵌浏览器），文案同样说明看到的是
   // 「文档」本身而不是源码 —— 与旁边「表格预览」并列，用户一眼能按格式选对按钮。
   'art.previewDocx': '预览文档',
-  // pptx 幻灯片：产物是**近似版式重建**而不是渲染（Python 侧 python-pptx 只读写 OOXML，
-  // 本机无 LibreOffice，做不到像素级还原；见 builtin.PptxPreviewer）。文案必须带「近似」：
-  // 保真度是用户对「预览」的核心预期，做不到就该在按钮上先讲清楚，不该等人打开再失望。
+  // pptx 幻灯片：pptxviewjs 是**近似版式重建**而不是像素级渲染（复杂图表/SmartArt 做不到）。
+  // 文案必须带「近似」：保真度是用户对「预览」的核心预期，做不到就该在按钮上先讲清楚。
   'art.previewPptx': '预览幻灯片（近似）',
-  'art.converting': '转换中…',
   'art.reveal': '在 Finder 中显示',
   'art.copyPath': '复制路径',
   'art.copied': '已复制',
@@ -2075,14 +2073,6 @@ const zh: Record<string, string> = {
   'common.browserOpenFail': '无法打开 {path}：{err}',
   'common.copyFail': '复制失败',
   'common.htmlOpenFail': '无法展示 HTML：{err}',
-  // xlsx 工作簿预览（受管 Python + openpyxl 转 HTML → 内嵌浏览器）：
-  // 两条文案分开 —— 「转换失败」要能一眼区分「表格算不出来」与「算出来了但浏览器打不开」。
-  'common.xlsxConvertFail': '无法转换 {path}：{err}',
-  'common.xlsxConvertFailed': '工作簿转换失败',
-  // 三种格式共用一套转换文案（store 的 previewOfficeFile 一个 helper 覆盖 xlsx/docx/pptx）：
-  // 措辞故意不含具体格式名，否则 docx 出错时会显示「工作簿转换失败」，误导用户以为是表格。
-  'common.officeConvertFail': '无法转换 {path}：{err}',
-  'common.officeConvertFailed': '文件转换失败',
   'common.scrollLeft': '向左滚动',
   'common.scrollRight': '向右滚动',
   'common.imageInput': '支持图片输入',
@@ -2790,15 +2780,29 @@ const zh: Record<string, string> = {
   // pdf 的可见内容由原生内嵌视图给（Chromium 自带 PDF viewer），面板这层只交代来源与状态。
   'rp.preview.pdfNative': 'Chromium 内嵌视图 · PDF',
   'rp.preview.pdfAttaching': '正在建内嵌视图…',
-  // docx/pptx/xlsx：转换产物读回前端渲染。能力提示固定一条（保真度如实交代，见 office.tsx）。
-  'rp.preview.officeApprox.docx': 'Word 文档 · 轻量预览（语义版式，非 LibreOffice 保真）',
-  'rp.preview.officeApprox.pptx': '幻灯片 · 轻量预览（近似版式，动画与母版不还原）',
-  'rp.preview.officeApprox.xlsx': '表格 · 轻量预览（值 + 基本样式；图表/条件格式不还原）',
-  'rp.preview.officeConverting': '正在转换…',
-  'rp.preview.officeRuntime': '首次转换会启动受管 Python 运行时（可能要一会儿）',
-  'rp.preview.officeFailed': '转换失败',
-  'rp.preview.officeNoKind': '这个扩展名没有对应的转换通道',
-  'rp.preview.officeTruncated': '内容超过 1 MiB，已截断',
+  // docx/pptx/xlsx：渲染进程内纯前端解析（docx-preview / pptxviewjs / SheetJS）。
+  // 能力提示固定一条（保真度如实交代，见 renderers/docx.tsx 等头注释）。
+  'rp.preview.officeApprox.docx': 'Word 文档 · 纯前端预览（docx-preview，语义版式近似）',
+  'rp.preview.officeApprox.pptx': '幻灯片 · 纯前端预览（pptxviewjs，近似版式）',
+  'rp.preview.officeApprox.xlsx': '表格 · 纯前端预览（SheetJS，值 + 基本样式）',
+  'rp.preview.officeUnsupported': '这个格式不支持纯前端预览',
+  // —— 2026-11：办公三件套纯前端化（docx-preview / pptxviewjs / SheetJS）——
+  // 字节由主进程 fs:read-binary 读回，渲染进程内解析；不再依赖受管 Python。
+  'rp.preview.officeReading': '正在读取文件…',
+  'rp.preview.officeRendering': '正在排版…',
+  'rp.preview.officeReadFailed': '文件读取失败',
+  'rp.preview.officeParseFailed': '渲染失败',
+  'rp.preview.officeRetry': '重试',
+  'rp.preview.officeOpenFull': '用完整应用打开',
+  'rp.preview.docxLegacy': '.doc 是旧版 OLE2 格式，纯前端 Word 渲染器（docx-preview）读不了 —— 请用完整应用打开',
+  'rp.preview.pptxLegacy': '.ppt 是旧版 OLE2 格式，纯前端幻灯片渲染器（pptxviewjs）读不了 —— 请用完整应用打开',
+  'rp.preview.pptxPage': '第 {n} / {total} 页',
+  'rp.preview.pptxPrev': '上一页',
+  'rp.preview.pptxNext': '下一页',
+  'rp.preview.pptxLimit': '3D 图表 / SmartArt 为纯前端渲染器的能力上限',
+  'rp.preview.xlsxSheetCount': '{n} 个工作表',
+  'rp.preview.xlsxTruncated': '工作表过大，仅显示前 {rows} 行 × {cols} 列',
+  'rp.preview.xlsxEmpty': '这个工作表是空的',
   // —— 2026-11：html（静态快照；默认通道仍是内嵌浏览器，见 useAppStore.openPreviewTab）——
   // 文案必须让「这里不跑脚本」是**用户可读的事实**，否则一个带交互的页面看起来像坏了。
   'rp.preview.htmlStatic': 'HTML · 静态预览（脚本已禁用）',
@@ -5086,7 +5090,6 @@ const en: Record<string, string> = {
   // reads/writes OOXML and there is no LibreOffice here), so the label must say "approximate".
   // Fidelity is what users expect from "preview" — if we cannot deliver it, say so up front.
   'art.previewPptx': 'Preview slides (approximate)',
-  'art.converting': 'Converting…',
   'art.reveal': 'Reveal in Finder',
   'art.copyPath': 'Copy path',
   'art.copied': 'Copied',
@@ -5253,13 +5256,6 @@ const en: Record<string, string> = {
   'common.browserOpenFail': 'Cannot open {path}: {err}',
   'common.copyFail': 'Copy failed',
   'common.htmlOpenFail': 'Cannot display HTML: {err}',
-  'common.xlsxConvertFail': 'Cannot convert {path}: {err}',
-  'common.xlsxConvertFailed': 'Workbook conversion failed',
-  // Shared by all three formats (one previewOfficeFile helper covers xlsx/docx/pptx): the
-  // wording deliberately omits the format name, else a docx failure would read "Workbook
-  // conversion failed" and send users looking for a spreadsheet problem.
-  'common.officeConvertFail': 'Cannot convert {path}: {err}',
-  'common.officeConvertFailed': 'File conversion failed',
   'common.scrollLeft': 'Scroll left',
   'common.scrollRight': 'Scroll right',
   'common.imageInput': 'Supports image input',
@@ -5940,14 +5936,26 @@ const en: Record<string, string> = {
   'rp.preview.imageBroken': 'Image data was read but could not be decoded (corrupt file, or extension does not match content)',
   'rp.preview.pdfNative': 'Chromium embedded view · PDF',
   'rp.preview.pdfAttaching': 'Creating the embedded view…',
-  'rp.preview.officeApprox.docx': 'Word document · lightweight preview (semantic layout, not LibreOffice fidelity)',
-  'rp.preview.officeApprox.pptx': 'Slides · lightweight preview (approximate layout; animations and masters are not reproduced)',
-  'rp.preview.officeApprox.xlsx': 'Spreadsheet · lightweight preview (values + basic styles; charts and conditional formats are not reproduced)',
-  'rp.preview.officeConverting': 'Converting…',
-  'rp.preview.officeRuntime': 'The first conversion starts the managed Python runtime (this can take a while)',
-  'rp.preview.officeFailed': 'Conversion failed',
-  'rp.preview.officeNoKind': 'No conversion channel for this extension',
-  'rp.preview.officeTruncated': 'Content exceeds 1 MiB — truncated',
+  'rp.preview.officeApprox.docx': 'Word document · in-renderer preview (docx-preview; semantic layout, approximate)',
+  'rp.preview.officeApprox.pptx': 'Slides · in-renderer preview (pptxviewjs; approximate layout)',
+  'rp.preview.officeApprox.xlsx': 'Spreadsheet · in-renderer preview (SheetJS; values + basic styles)',
+  'rp.preview.officeUnsupported': 'This format is not supported by the in-renderer preview',
+  // 2026-11: office files render in the renderer (docx-preview / pptxviewjs / SheetJS).
+  'rp.preview.officeReading': 'Reading file…',
+  'rp.preview.officeRendering': 'Laying out…',
+  'rp.preview.officeReadFailed': 'Could not read the file',
+  'rp.preview.officeParseFailed': 'Could not render',
+  'rp.preview.officeRetry': 'Retry',
+  'rp.preview.officeOpenFull': 'Open in full application',
+  'rp.preview.docxLegacy': '.doc is legacy OLE2; the in-renderer Word renderer (docx-preview) cannot read it — open it in the full application',
+  'rp.preview.pptxLegacy': '.ppt is legacy OLE2; the in-renderer slides renderer (pptxviewjs) cannot read it — open it in the full application',
+  'rp.preview.pptxPage': 'Slide {n} / {total}',
+  'rp.preview.pptxPrev': 'Previous slide',
+  'rp.preview.pptxNext': 'Next slide',
+  'rp.preview.pptxLimit': '3D charts / SmartArt are beyond the in-renderer library',
+  'rp.preview.xlsxSheetCount': '{n} worksheets',
+  'rp.preview.xlsxTruncated': 'Sheet is large — showing the first {rows} rows × {cols} columns',
+  'rp.preview.xlsxEmpty': 'This worksheet is empty',
   // R08e: html (static snapshot; the default channel is still the embedded browser)
   'rp.preview.htmlStatic': 'HTML · static preview (scripts disabled)',
   'rp.preview.htmlOpen': 'Open in the embedded browser (interactive)',

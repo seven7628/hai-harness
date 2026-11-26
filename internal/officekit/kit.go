@@ -2,7 +2,7 @@
 //
 // 定位（00-conventions §1.4）：本包**只做转换** —— 探测哪个 soffice 可用、跑一次
 // `--convert-to pdf`、把 PDF 逐页栅格成 PNG。排队/超时口径/缓存/分发/UI 都在宿主
-// （desktop/bridge）。kit 是**可选组件**：缺失时宿主继续走既有近似渲染路径，
+// （desktop/bridge）。kit 是**可选组件**：缺失时 office_convert / office_render 不注册，
 // 本包只负责如实回「不可用」及其原因，绝不静默挑一个来路不明的二进制。
 //
 // 为什么不内置 LibreOffice：安装包 +400MB 量级（见 Platforms 的体积口径），
@@ -29,8 +29,8 @@ import (
 
 // ErrUnavailable kit 不可用（未安装 / 校验失败 / 平台不支持）。
 //
-// 调用方据此走降级路径（近似渲染 + 横幅），**不是**致命错误：所有返回它的地方
-// 都已把「为什么」写进 Status.Reason / Errors。
+// 调用方据此不注册 office 工具 / 在设置页展示安装方式，**不是**致命错误：所有返回它
+// 的地方都已把「为什么」写进 Status.Reason / Errors。
 var ErrUnavailable = errors.New("officekit: LibreOffice kit 不可用")
 
 // manifestName kit 自描述文件名（DSH 同款；PR-13 分发时由打包脚本写入）。

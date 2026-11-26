@@ -73,7 +73,7 @@ vite typescript eslint playwright electron electron-builder  ← 工具链
 3. PR 里单独一个 commit 只做 `package.json` + lock，便于 revert；
 4. 该依赖必须能在一个 PR 内整体摘除（不散落在业务代码里）。
 
-> **已结案（F32）**：V0.1 不引入 CodeMirror，编辑器走零依赖受控 `textarea` + 行号 + 只读 shiki 高亮。CodeMirror 只作 V1 可选增强，届时按本节四步走例外。
+> **已结案（F32）**：V0.1 不引入 CodeMirror，编辑器走零依赖受控 `textarea` + 行号 + shiki 高亮叠加层（2026-11 起 shiki 也覆盖**编辑态**：textarea 仍是唯一输入面，文字透明、只留光标/选区；输入法组合态临时让位）。CodeMirror 只作 V1 可选增强，届时按本节四步走例外。
 
 ### 1.2 目录与命名 [MUST]
 

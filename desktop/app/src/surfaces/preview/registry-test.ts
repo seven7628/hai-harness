@@ -55,13 +55,13 @@ test('字段缺失/非法：id / match / load / weight 一律注册即抛', () =
   assert.equal(listRenderers().length, 0, '校验失败不能留下半注册的条目')
 })
 
-test('依赖名册：已知依赖可注册（conversion / media / embed），拼错的依赖名注册即抛', () => {
-  registerRenderer(make({ id: 'docx', requires: ['conversion'] }))
-  assert.deepEqual(getRenderer('docx')?.requires, ['conversion'])
+test('依赖名册：已知依赖可注册（media / embed / files），拼错的依赖名注册即抛', () => {
+  registerRenderer(make({ id: 'docx', requires: ['files'] }))
+  assert.deepEqual(getRenderer('docx')?.requires, ['files'])
   registerRenderer(make({ id: 'pdf', requires: ['embed'] }))
   assert.deepEqual(getRenderer('pdf')?.requires, ['embed'])
   assert.throws(() => registerRenderer(make({ id: 'docx2', requires: ['conversoin' as never] })), /未知依赖：conversoin/)
-  assert.throws(() => registerRenderer(make({ id: 'x', requires: 'conversion' as never })), /必须是数组/)
+  assert.throws(() => registerRenderer(make({ id: 'x', requires: 'files' as never })), /必须是数组/)
 })
 
 test('选择规则：weight 降序取第一个，match=0 不参与', () => {
@@ -107,18 +107,18 @@ test('无人接 → undefined（调用方的 unavailable 落点，不许白屏�
 })
 
 test('依赖不可用：missingDependencyReason 给出**写明原因**的落点；置为 ok 后消失', () => {
-  registerRenderer(make({ id: 'docx', weight: 100, match: (f) => (f.ext === 'docx' ? 1 : 0), requires: ['conversion'] }))
+  registerRenderer(make({ id: 'docx', weight: 100, match: (f) => (f.ext === 'docx' ? 1 : 0), requires: ['files'] }))
   const picked = pickRenderer(fx('a.docx'))
   assert.ok(picked, '依赖不可用 ≠ 选不到：选得到，落点是 unavailable 占位')
   const reason = missingDependencyReason(picked!)
   assert.ok(reason && /状态未知/.test(reason), `原因要写清楚，实际：${reason}`)
   // 默认状态：探测还没跑之前，三个依赖一律「不可用」（漏探测 = 写明原因的占位，而不是白屏）
-  assert.equal(dependencyStatus('conversion')?.ok, false)
   assert.equal(dependencyStatus('media')?.ok, false)
   assert.equal(dependencyStatus('embed')?.ok, false)
-  setDependencyStatus('conversion', { ok: true })
+  assert.equal(dependencyStatus('files')?.ok, false)
+  setDependencyStatus('files', { ok: true })
   assert.equal(missingDependencyReason(picked!), undefined)
-  setDependencyStatus('conversion', { ok: false, reason: '这次真的没装' })
+  setDependencyStatus('files', { ok: false, reason: '这次真的没装' })
   assert.equal(missingDependencyReason(picked!), '这次真的没装')
   assert.throws(() => setDependencyStatus('nope' as never, { ok: true }), /未知依赖/)
 })
@@ -142,28 +142,41 @@ test('fileRefOf：ext 与 lib/visualFile.extOf 同口径（唯一扩展名事实
 test('detectPreviewDeps：能力面齐全 → ok；缺一个方法 → 不可用且原因点到具体缺什么', async () => {
   const { detectPreviewDeps, dependencyReason } = await import('./deps')
   const full = {
-    watchDocx: () => undefined, watchPptx: () => undefined, watchXlsx: () => undefined,
     embedOpenTarget: () => undefined, embedShow: () => undefined,
+    mediaUrl: () => undefined, mediaProbe: () => undefined,
+    fsReadBinary: () => undefined,
   }
   detectPreviewDeps(full)
-  assert.equal(dependencyStatus('conversion')?.ok, true)
+  assert.equal(dependencyStatus('media')?.ok, true)
   assert.equal(dependencyStatus('embed')?.ok, true)
+  assert.equal(dependencyStatus('files')?.ok, true)
 
-  // 浏览器预览模式（没有宿主桥）：两条依赖都不可用，理由必须**分别**点到通道
+  // 浏览器预览模式（没有宿主桥）：三条依赖都不可用，理由必须**分别**点到通道
   detectPreviewDeps(undefined)
-  const conv = dependencyStatus('conversion')
+  const media = dependencyStatus('media')
   const embed = dependencyStatus('embed')
-  assert.equal(conv?.ok, false)
+  const files = dependencyStatus('files')
+  assert.equal(media?.ok, false)
   assert.equal(embed?.ok, false)
-  const convReason = conv && !conv.ok ? conv.reason : ''
+  assert.equal(files?.ok, false)
+  const mediaReason = media && !media.ok ? media.reason : ''
   const embedReason = embed && !embed.ok ? embed.reason : ''
-  assert.match(convReason, /watchDocx|转换通道/, '转换缺失要说清缺哪条 IPC')
+  const filesReason = files && !files.ok ? files.reason : ''
+  assert.match(mediaReason, /hai-media|媒体协议/, '媒体缺失要说清缺哪条协议')
   assert.match(embedReason, /WebContentsView|内嵌浏览器视图/, 'pdf 缺失要说清 Chromium viewer 在哪')
-  assert.notEqual(convReason, embedReason, '两种缺失不能共用一句笼统文案')
-  assert.equal(convReason, dependencyReason('conversion'), '理由只有一个来源（deps.ts）')
+  assert.match(filesReason, /fs:read-binary|字节通道/, '办公文件缺失要说清缺哪条 IPC')
+  assert.notEqual(mediaReason, embedReason, '两种缺失不能共用一句笼统文案')
+  assert.notEqual(filesReason, embedReason, '办公字节通道与内嵌视图是两条不同的缺失')
+  assert.equal(filesReason, dependencyReason('files'), '理由只有一个来源（deps.ts）')
 
-  // 老桌面端：有 embed 但没转换 IPC → 只缺转换
+  // 老桌面端：有 embed 但没文件字节 IPC → 办公三件套落占位
   detectPreviewDeps({ embedOpenTarget: () => undefined, embedShow: () => undefined })
-  assert.equal(dependencyStatus('conversion')?.ok, false)
   assert.equal(dependencyStatus('embed')?.ok, true)
+  assert.equal(dependencyStatus('files')?.ok, false, '老桌面端缺 fs:read-binary → 办公三件套落占位')
+
+  // 只有字节通道：办公三件套可用，媒体/内嵌视图各自不可用（不再有「转换服务」这一维）
+  detectPreviewDeps({ fsReadBinary: () => undefined })
+  assert.equal(dependencyStatus('files')?.ok, true)
+  assert.equal(dependencyStatus('media')?.ok, false)
+  assert.equal(dependencyStatus('embed')?.ok, false)
 })

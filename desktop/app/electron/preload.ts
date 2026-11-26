@@ -676,6 +676,8 @@ const api = {
   fsReadRef: (req: { path: string; workspace: string }) => ipcRenderer.invoke('fs:read-ref', req),
   // 与 fsReadRef 同类（渲染进程给路径、主进程读盘），但只读图片、回 data URL 给 <img> 用。
   fsReadImage: (req: { path: string; workspace: string }) => ipcRenderer.invoke('fs:read-image', req) as Promise<{ ok: boolean; dataUrl?: string; mime?: string; error?: string }>,
+  // 办公文档字节通道（docx/pptx/xlsx）：与 fsReadImage 同一路径口径，白名单/上限见 read-binary.ts。
+  fsReadBinary: (req: { path: string; workspace: string }) => ipcRenderer.invoke('fs:read-binary', req) as Promise<{ ok: boolean; dataUrl?: string; mime?: string; error?: string }>,
   fsStat: (p: string) => ipcRenderer.invoke('fs:stat', p) as Promise<{ ok: boolean; size?: number; isFile?: boolean; error?: string }>,
   // 文件树写操作（左栏「工作区文件」的文件夹管理）。workspace 随 payload 注入 → 主进程
   // 据此把作用域限死在当前工作区内（见 electron/fs-ops.ts）；path = 结果绝对路径。
@@ -731,14 +733,6 @@ const api = {
   clipboardWrite: (text: string) => ipcRenderer.invoke('clipboard:write', text) as Promise<{ ok: boolean; error?: string }>,
   openPath: (p: string) => ipcRenderer.invoke('shell:open-path', p) as Promise<{ ok: boolean; error?: string }>,
   showItemInFolder: (p: string) => ipcRenderer.invoke('shell:show-item', p) as Promise<{ ok: boolean; error?: string }>,
-  // xlsx 工作簿预览：bridge 侧转 HTML（受管 Python + openpyxl），返回产物路径。
-  // renderer：libreoffice = 走了 kit 的 soffice→PDF；approximate = 既有近似渲染（kit 缺失
-  // 或这份文件转不动）。前端据此在面板顶部出横幅（R08d）。
-  watchXlsx: (req: { path: string; workspace: string; approximate?: boolean }) => ipcRenderer.invoke('xlsx:preview', req) as Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>,
-  // docx 文档 / pptx 演示文稿预览：与 watchXlsx 是同一条通路（同样的 invoke 形态与返回），
-  // 只是主进程侧换 bridge 命令（mammoth / python-pptx）。调用方见 store 的 previewOfficeFile。
-  watchDocx: (req: { path: string; workspace: string; approximate?: boolean }) => ipcRenderer.invoke('docx:preview', req) as Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>,
-  watchPptx: (req: { path: string; workspace: string; approximate?: boolean }) => ipcRenderer.invoke('pptx:preview', req) as Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>,
   // 产物管理页（§14.15）：五条命令都转发到主进程 → bridge artifact_cmd_*。
   // 为什么不在渲染层走 command 通道：那条只结算 ok/error，items/versions/dataUrl 全在 data 里。
   // workspace 可选（迁移 §1）：空 = 全局列表；有值原样透传（按工作区过滤/审计）。
@@ -937,12 +931,12 @@ export interface HostApi {
   fsList: (dir: string) => Promise<{ ok: boolean; path: string; entries: { name: string; path: string; isDir: boolean; size?: number }[]; error?: string }>
   fsReadRef: (req: { path: string; workspace: string }) => Promise<{ ok: boolean; content?: string; error?: string }>
   fsReadImage: (req: { path: string; workspace: string }) => Promise<{ ok: boolean; dataUrl?: string; mime?: string; error?: string }>
+  fsReadBinary: (req: { path: string; workspace: string }) => Promise<{ ok: boolean; dataUrl?: string; mime?: string; error?: string }>
   fsStat: (p: string) => Promise<{ ok: boolean; size?: number; isFile?: boolean; error?: string }>
   pickFsFile: (opts?: { multi?: boolean; filters?: { name: string; extensions: string[] }[] }) => Promise<string | null | string[]>
   pickFsDir: () => Promise<string | null>
   // 拖拽/选择得到的 File → 磁盘路径（JS 构造的 File 返回空串）
   getPathForFile: (file: File) => string
-  watchXlsx: (req: { path: string; workspace: string; approximate?: boolean }) => Promise<{ ok: boolean; html_path?: string; error?: string; renderer?: 'libreoffice' | 'approximate' }>
   // —— 产物管理页（§14.15，线格式见文件顶部 Artifact*Wire）——
   artifactList: (req: { workspace?: string; q?: string; type?: string; sort?: ArtifactSortWire; cursor?: string; limit?: number }) => Promise<ArtifactListReplyWire>
   artifactGet: (req: { workspace?: string; id: string; version?: number }) => Promise<ArtifactGetReplyWire>
