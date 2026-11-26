@@ -1432,7 +1432,7 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 	var execStatus *core.ExecStatus
 	isErr := false
 	if cmdText, code, timedOut, canceled, ok := execSink.Exit(); ok {
-		execStatus = &core.ExecStatus{ExitCode: code, TimedOut: timedOut, Canceled: canceled}
+		execStatus = &core.ExecStatus{ExitCode: code, TimedOut: timedOut, Canceled: canceled, Cwd: execSink.Cwd()}
 		switch {
 		case timedOut || canceled:
 			isErr = true // 超时/取消：输出为部分，必须判失败

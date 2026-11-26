@@ -41,6 +41,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **「本轮产出」把别人的落盘算成自己的** — the artifact card is now attributed by
+  session and AgentRun. Tool diffs are only accepted for the run that produced them
+  (child-run events flow through the parent handler), and snapshot-detected writes are
+  only absorbed when their mtime falls inside one of this run's write-tool windows, the
+  path was not claimed by another session/run, and (for bash / run_python) it lies under
+  the command's actual working directory or is named in its arguments. A read-only turn
+  therefore produces no artifacts even while other sessions (or the user's own git
+  commands) change the workspace, and a turn with several runs shows one card per
+  AgentRun instead of merging the earlier run's files into the later run's card.
 - **Blank code panel in the right sidebar** — a file preview could show its path and line
   count with an entirely empty body (no text, no message). Two chained causes: the shiki
   highlighter cached a *failed* initialisation forever (one chunk-load error left every code

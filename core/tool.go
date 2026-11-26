@@ -60,6 +60,11 @@ type ToolError struct {
 type ExecStatus struct {
 	ExitCode int  `json:"exit_code"`
 	TimedOut bool `json:"timed_out,omitempty"`
+	// Cwd 命令的**实际工作目录**（bash 的 cd 解析之后）。产出归属用它判断
+	// 「这次调用能写到哪棵树」：工作目录之外的落盘只有在命令文本里点名时才算
+	// 本 run 的（见 agents/artifacts.go 的 attributable）。空 = 未上报（非 bash /
+	// 旧事件）→ 归属退回纯时间窗口。
+	Cwd string `json:"cwd,omitempty"`
 	// Canceled = 命令被中断（父 ctx 取消：用户中断 / 会话关闭 / 后台任务中断）而非
 	// 时限到点。与 TimedOut 互斥；语义不同（取消不是命令的问题，也不该建议调大 timeout）。
 	Canceled bool `json:"canceled,omitempty"`

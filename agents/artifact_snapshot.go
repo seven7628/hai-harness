@@ -172,12 +172,16 @@ type Change struct {
 	OldPath string
 	Kind    ChangeKind
 
-	// size / hash 是**新快照里的盘上值**，随变更一起带出（DiffSnapshots 填）。
-	// 为什么不让 absorbChanges 再去 stat：快照里本来就有这两个值，重读一次文件
+	// size / hash / mtime 是**新快照里的盘上值**，随变更一起带出（DiffSnapshots 填）。
+	// 为什么不让 absorbChanges 再去 stat：快照里本来就有这三个值，重读一次文件
 	// 只为拿一个 size 是纯浪费；而 hash 重算会把 20k 预算又付一遍。
 	// 手工构造的 Change（测试用）留零值 → absorbChanges 兜底 stat。
-	size int64
-	hash string
+	//
+	// mtime 是「这次变更发生在什么时候」的唯一证据：产出卡的归属靠它判断落盘是否
+	// 落在本 run 自己的写工具窗口内（见 artifacts.go 的 attributable）。
+	size  int64
+	hash  string
+	mtime int64 // UnixNano；0 = 未知（手工构造 / 删除）
 }
 
 // errSnapshotOverflow 内部哨兵：条目数超限，需要降级为「只扫 artifacts/」（旧布局兼容）。
@@ -456,11 +460,11 @@ func DiffSnapshotsDetail(old, new Snapshot) SnapshotDiff {
 			if !old.coversCreated(p) {
 				continue // 起始快照没扫过这里：「old 里没有」不是「这一轮新写的」
 			}
-			changes = append(changes, Change{Path: p, Kind: ChangeCreated, size: ne.Size, hash: ne.Hash})
+			changes = append(changes, Change{Path: p, Kind: ChangeCreated, size: ne.Size, hash: ne.Hash, mtime: ne.MTime})
 			continue
 		}
 		if !snapEntryEqual(oe, ne) {
-			changes = append(changes, Change{Path: p, Kind: ChangeModified, size: ne.Size, hash: ne.Hash})
+			changes = append(changes, Change{Path: p, Kind: ChangeModified, size: ne.Size, hash: ne.Hash, mtime: ne.MTime})
 		}
 	}
 
@@ -582,7 +586,7 @@ func foldMoves(old, new Snapshot, changes []Change) []Change {
 		switch ch.Kind {
 		case ChangeCreated:
 			if oldPath, ok := movedNew[ch.Path]; ok {
-				out = append(out, Change{Path: ch.Path, OldPath: oldPath, Kind: ChangeMoved, size: ch.size, hash: ch.hash})
+				out = append(out, Change{Path: ch.Path, OldPath: oldPath, Kind: ChangeMoved, size: ch.size, hash: ch.hash, mtime: ch.mtime})
 				continue
 			}
 		case ChangeDeleted:

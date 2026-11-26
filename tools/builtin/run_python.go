@@ -458,6 +458,9 @@ func (t *RunPythonTool) Call(ctx context.Context, _, arguments string) (string, 
 	// 模型把失败的脚本当成功结果继续推理，且失败账本不记 ⇒
 	// 「重复失败调用守卫」对 run_python 完全失效（模型可以无限重跑同一个必失败脚本）。
 	if sink := tools.ExecSinkFrom(ctx); sink != nil {
+		// 产出归属：脚本工作目录（相对路径的 open() 写在这里）。目录之外的声明产物
+		// 由 arguments 里的 outputs 路径兜底（见 agents/artifacts.go 的 commandMentionsPath）。
+		sink.SetCwd(t.cwd(ctx))
 		sink.SetExit(cmdline, exitCode, timedOut, canceled)
 	}
 	if err != nil {
@@ -699,8 +702,8 @@ func writeTempFile(py runtime.Python, prefix, name string, data []byte) (string,
 
 // makeTempDir 在受管临时目录下建一个目录（产物放里面；脚本另写）。
 //
-// 为什么单独拆出来：预览转换有两条执行路径 —— 常驻 worker（脚本只写一次，在池里）
-// 与一次性执行（脚本写进本次目录）。后者只要**目录**，不要「目录 + 文件」。
+// 为什么单独拆出来：调用方有时只要**目录**（产物放里面），有时还要「目录 + 文件」
+// （脚本写进去）—— 后者见 writeTempFile。
 func makeTempDir(py runtime.Python, prefix string) (string, func(), error) {
 	var lastErr error
 	for _, base := range tempDirBases(py) {

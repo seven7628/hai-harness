@@ -336,7 +336,8 @@ await hydrate(true, cpBlocks) // 复原，后面的用例沿用 F 的夹具
 //   ② 产出卡与轮尾账（calls/tokens/cache/turn）是否都按 AgentEnd 与 session 归属；
 //   ③ 自动压缩 / 异步任务结果回推 / working 未收尾·已收尾 交叉时还对不对。
 // 判据：ledger 与产出卡都是**结算**，只在 AgentEnd 之后出现；一轮多次运行（任务回推后续跑）
-// 各有一个 AgentEnd，但卡片合并成一张（按 path 去重）。
+// 各有一个 AgentEnd → 每张卡只装**那一次 AgentRun** 的产出（用户 2026-11 修正：
+// 前一轮的结果不许汇总到后一轮的 AgentRun 上）。
 const gSid = 's-matrix'
 const reset = () => page.eval((sid) => {
   window.__store.setState({ activeSessionId: sid, sessions: [{ id: sid, title: 'm' }] })
@@ -407,7 +408,8 @@ const g2 = await facts()
 check('G2 压缩 + AgentEnd：仍然一行账、一张卡（压缩不产生第二张）',
   g2.foot === 1 && g2.cards === 1, JSON.stringify(g2))
 
-// G3 一轮两次运行（后台任务结果回推 → 续跑），两个 AgentEnd 各带产出 → 只画**一张**卡
+// G3 一轮两次运行（后台任务结果回推 → 续跑），两个 AgentEnd 各带产出 → 两张卡，
+// 每张只列自己那个 AgentRun 的文件（不按 path 跨 run 合并）
 await reset()
 await fire([
   ['agent_start', { run_id: 'g3a', timestamp: new Date(Date.now() - 9000).toISOString() }],
@@ -436,9 +438,12 @@ await fire([
 ])
 const g3 = await facts()
 check('G3 一轮两次运行：仍然只有一行轮尾账', g3.foot === 1, JSON.stringify(g3))
-check('G3 一轮两次运行：产出卡合并成一张（不是两张「本轮产出 1 个文件」）',
-  g3.cards === 1, JSON.stringify({ cards: g3.cards, text: g3.cardText.map((t) => t.slice(0, 60)) }))
-check('G3 合并后的卡列出两个文件', g3.cardText.length === 1 && /a\.md/.test(g3.cardText[0]) && /b\.md/.test(g3.cardText[0]),
+check('G3 一轮两次运行：两张卡，按 AgentRunID 各装各的产出（不跨 run 合并）',
+  g3.cards === 2, JSON.stringify({ cards: g3.cards, text: g3.cardText.map((t) => t.slice(0, 60)) }))
+check('G3 每张卡只列自己那个 run 的文件（a.md 不出现 b.md，反之亦然）',
+  g3.cardText.length === 2 &&
+    /a\.md/.test(g3.cardText[0]) && !/b\.md/.test(g3.cardText[0]) &&
+    /b\.md/.test(g3.cardText[1]) && !/a\.md/.test(g3.cardText[1]),
   JSON.stringify(g3.cardText.map((t) => t.slice(0, 80))))
 /* 用户 2026-11 的两个形态（简洁档）：
    情况一 = 一次运行 → 一个盒子，运行中到达的信号在盒内；

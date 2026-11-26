@@ -458,7 +458,7 @@ type fakeBashTool struct {
 	body string
 }
 
-func (t fakeBashTool) Name() string                                      { return "fake_bash" }
+func (t fakeBashTool) Name() string                                      { return "bash" } // 与生产同名：写工具窗口按工具名登记
 func (t fakeBashTool) Description() string                               { return "write a file directly, like a shell redirect" }
 func (t fakeBashTool) Parameters() any                                   { return map[string]any{"type": "object"} }
 func (t fakeBashTool) CanParallel() bool                                 { return false }
@@ -488,7 +488,7 @@ func TestDetectWiringEndToEnd(t *testing.T) {
 		func(handler func(e provider.StreamEvent) error) error {
 			return handler(provider.LLMEndEvent{
 				FinishReason: core.FinishReasonToolCall,
-				ToolCalls:    []core.ToolCall{{Id: "c1", Name: "fake_bash", Arguments: `{}`}},
+				ToolCalls:    []core.ToolCall{{Id: "c1", Name: "bash", Arguments: `{}`}},
 			})
 		},
 		func(handler func(e provider.StreamEvent) error) error {
@@ -573,7 +573,7 @@ func TestDetectPartialSnapshotLogged(t *testing.T) {
 		func(handler func(e provider.StreamEvent) error) error {
 			return handler(provider.LLMEndEvent{
 				FinishReason: core.FinishReasonToolCall,
-				ToolCalls:    []core.ToolCall{{Id: "c1", Name: "fake_bash", Arguments: `{}`}},
+				ToolCalls:    []core.ToolCall{{Id: "c1", Name: "bash", Arguments: `{}`}},
 			})
 		},
 		func(handler func(e provider.StreamEvent) error) error {
@@ -624,3 +624,17 @@ func TestDetectPartialSnapshotLogged(t *testing.T) {
 		t.Fatalf("快照覆盖不完整没有任何痕迹（上层只能看到一份「干净」清单）：%q", logOut)
 	}
 }
+
+// fakeReadTool 只读工具：不落盘。用来复现「只读 run + 外部写入」的归属场景。
+type fakeReadTool struct{}
+
+func (fakeReadTool) Name() string                                      { return "fake_read" }
+func (fakeReadTool) Description() string                               { return "read only, no filesystem writes" }
+func (fakeReadTool) Parameters() any                                   { return map[string]any{"type": "object"} }
+func (fakeReadTool) CanParallel() bool                                 { return false }
+func (fakeReadTool) ValidParams(context.Context, string, string) error { return nil }
+func (fakeReadTool) BeforeCall(context.Context, core.ToolCall) tools.BeforeToolCallResponse {
+	return tools.BeforeToolCallResponse{}
+}
+func (fakeReadTool) Call(context.Context, string, string) (string, error) { return "read ok", nil }
+func (fakeReadTool) AfterCall(context.Context, core.ToolCall)             {}

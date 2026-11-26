@@ -446,16 +446,19 @@ export function answerOf(items: MsgBlock[]): MsgBlock | undefined {
   return undefined
 }
 
-/* 一轮里可能有**多次运行**（后台任务结果回推后主 run 自动续跑 / agent_resume 原地续跑），
-   而产出清单是**每次运行**的 AgentEnd 各带一份 —— 同一轮于是会有多个 artifacts 块
-   （store 与 Go 的 view_reducer 都按 runId 去重，所以「一个 AgentEnd 一块」是对的）。
-   卡片问的是「这一轮产出了什么」：两张卡都写「本轮产出 N 个文件」，是同一份事实报两遍
-   （用户 2026-11 截图：连续两张「本轮产出 1 个文件」）。
+/* 同一 **AgentRun** 的重复 AgentEnd（重连补发 / checkpoint 重放）会落成多块 artifacts
+   —— store 与 Go 的 view_reducer 都按 runId 去重，正常只会剩一块；这里兜的是
+   「同一 run 的清单被拆成两块」的异常形态。
+
+   **不跨 run 合并**（用户 2026-11 修正）：一轮多次运行（后台任务回推后续跑 /
+   agent_resume 原地续跑）时，每张卡只回答「**那一次 AgentRun** 产出了什么」。
+   把前一轮的文件并进后一轮，用户看到的就是「后一轮的结果里有前一轮的东西」。
+   调用方（Narrative）只在同一 run 内用它兜重，跨 run 的卡按 run 各自渲染。
 
    合并口径（纯展示层，store 里的块保持每 run 一份，续跑/对账都还要它）：
-   · 按 path 去重，**后出现的覆盖先出现的**（同一文件在两个 run 里都改过 → 取最终那次）；
+   · 按 path 去重，**后出现的覆盖先出现的**（同一文件在同一 run 里改过 → 取最终那次）；
    · 顺序按首次出现（读起来还是时间顺序）；
-   · truncated 取或（任一 run 的清单被截断，卡片就要说）。
+   · truncated 取或（任一清单被截断，卡片就要说）。
    id 用第一块的（React key 稳定，合并前后不会重挂）。 */
 export function mergeArtifacts(blocks: Extract<MsgBlock, { kind: 'artifacts' }>[]): Extract<MsgBlock, { kind: 'artifacts' }> {
   const first = blocks[0]
@@ -463,6 +466,25 @@ export function mergeArtifacts(blocks: Extract<MsgBlock, { kind: 'artifacts' }>[
   const byPath = new Map<string, ArtifactItem>()
   for (const b of blocks) for (const it of b.items) byPath.set(it.path, it)
   return { ...first, items: [...byPath.values()], ...(blocks.some((b) => b.truncated) ? { truncated: true } : {}) }
+}
+
+/* splitArtifactCards 按 **AgentRunID** 分派产出卡（用户 2026-11：前一轮的结果不许
+   汇总到后一轮的 AgentRun 上）：
+   · tail   = 最后一段运行（轮尾账之后的那张卡；没有 runId 的旧 record 也归这里，
+              否则老日志的卡会掉到段中间）；
+   · inline = 更早各段自己的卡，跟随自己的盒子落位（见 Narrative 的 plan）。
+   纯函数，Narrative 只负责画 —— 判据放这里才测得动（浏览器验收脚本依赖外部 CDP）。 */
+export function splitArtifactCards(
+  blocks: Extract<MsgBlock, { kind: 'artifacts' }>[],
+  lastRunId?: string,
+): { inline: Extract<MsgBlock, { kind: 'artifacts' }>[]; tail: Extract<MsgBlock, { kind: 'artifacts' }>[] } {
+  const inline: Extract<MsgBlock, { kind: 'artifacts' }>[] = []
+  const tail: Extract<MsgBlock, { kind: 'artifacts' }>[] = []
+  for (const b of blocks) {
+    if (!b.runId || !lastRunId || b.runId === lastRunId) tail.push(b)
+    else inline.push(b)
+  }
+  return { inline, tail }
 }
 
 /* —— 一轮里的**多次运行**（用户 2026-11 的口径，两个形态）——

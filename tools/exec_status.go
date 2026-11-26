@@ -13,6 +13,7 @@ type ExecSink struct {
 	mu       sync.Mutex
 	set      bool
 	cmd      string
+	cwd      string
 	exitCode int
 	timedOut bool
 	canceled bool
@@ -28,6 +29,28 @@ func (s *ExecSink) SetExit(cmd string, exitCode int, timedOut, canceled bool) {
 	s.mu.Lock()
 	s.set, s.cmd, s.exitCode, s.timedOut, s.canceled = true, cmd, exitCode, timedOut, canceled
 	s.mu.Unlock()
+}
+
+// SetCwd 上报命令的实际工作目录（bash 的 cd 解析之后；其他工具可不上报）。
+// 与 SetExit 分开而不是加参数：cwd 是**归属增强**，缺失时归属退回纯时间窗口，
+// 不能让非 bash 工具被迫传一个它们没有的值。
+func (s *ExecSink) SetCwd(cwd string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.cwd = cwd
+	s.mu.Unlock()
+}
+
+// Cwd 读取命令的实际工作目录（未上报 = 空）。
+func (s *ExecSink) Cwd() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cwd
 }
 
 // Exit 读取（engine 在 Call 返回后读取）。ok=false 表示该工具未上报（非命令类）。

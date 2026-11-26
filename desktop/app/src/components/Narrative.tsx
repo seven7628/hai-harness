@@ -10,7 +10,7 @@ import { decideFollow, GESTURE_WINDOW_MS, isExternalMoveUp,
 import type { MsgBlock } from '../store/useAppStore'
 import type { TurnStats, TurnUsage } from './runtime/turn/selectTurns'
 import { Markdown } from './markdown'
-import { answerIndex, answerOf, defersToTurnEnd, foldedBody, hasWork, mergeArtifacts, noticeBlocks, outsideOf, rememberSettleMark, runningBody, runWorkBody, segmentUsage, selectTurns, settleIndexOf, settleMarkValid, statsOfItems, turnHead, turnRuns, turnStats, turnUsage, workBody } from './runtime/turn/selectTurns'
+import { answerIndex, answerOf, defersToTurnEnd, foldedBody, hasWork, mergeArtifacts, noticeBlocks, outsideOf, rememberSettleMark, runningBody, runWorkBody, segmentUsage, selectTurns, settleIndexOf, settleMarkValid, splitArtifactCards, statsOfItems, turnHead, turnRuns, turnStats, turnUsage, workBody } from './runtime/turn/selectTurns'
 import { roundsOf } from './runtime/turn/rounds'
 
 import { batchLine, isDispatchTool } from './runtime/turn/batch'
@@ -1465,13 +1465,21 @@ export default function Narrative({ viewSid, source, header, footer, density: de
       // 一旦被当成 postRecord 就会延后到轮尾账/产出卡之后 —— 读起来是「先结算、再压缩」，
       // 与事实相反（用户 2026-11：两个压缩通知要被拆到结算两侧）。
       !notice.has(b) && (b.kind === 'signal' || b.kind === 'task_delivery') && outside(b, i)
-    /* 一轮可能跨多次运行（后台任务回推后续跑），每 run 一个产出块 —— 卡片只画一张，
-       按 path 合并（见 mergeArtifacts）。store 里仍是每 run 一块。
+    /* 一轮可能跨多次运行（后台任务回推后续跑），每 run 一个产出块 —— **不跨 run 合并**
+       （用户 2026-11：前一轮的结果被汇总到后一轮的 AgentRun 上）。每块只含它自己那个
+       AgentEnd 的清单；卡片按 run 跟随自己的段（见下面 plan 的 artifacts 分支）。
        闸门是 `!live`（AgentEnd 已到）而**不是** ledgerShown：产出是 AgentEnd 的事实，
        与「这一轮有没有拿到 usage 指标」无关（没有 llm_end 的轮次也该看到产出清单）。 */
     const artRaw = !live ? bodySource.filter((b) => b.kind === 'artifacts') : []
-    const artBlocks = artRaw.length > 1 ? [mergeArtifacts(artRaw)] : artRaw
-    const noArt = artBlocks.length ? bodySource.filter((b) => b.kind !== 'artifacts') : bodySource
+    /* 最后一段的卡留在轮尾（账之后，用户 2026-10 的轮尾顺序）；更早的段各自跟随自己的
+       盒子（见 plan）。没有 runId 的旧 record 认作最后一段 —— 否则老日志的卡会掉到段中间。 */
+    const lastRunId = runs.length ? runs[runs.length - 1].runId : undefined
+    const artSplit = multiRun
+      ? splitArtifactCards(artRaw, lastRunId)
+      : { inline: [] as typeof artRaw, tail: artRaw }
+    const artInline = new Set<MsgBlock>(artSplit.inline)
+    const artTail = artSplit.tail
+    const noArt = artRaw.length ? bodySource.filter((b) => b.kind !== 'artifacts') : bodySource
     /* 交卷之后到达的记录（见 postRecord）一律排在**结算之后**：账与产出卡是这一轮的交付，
        通知不属于交付序列（用户 2026-11 口径）。但「结算」是**分段**的：一轮可能跨多次运行
        （后台任务回推 → 续跑），只有**最后一段**的记录才该延后到轮尾（合并且只有一份的账/卡）；
@@ -1494,8 +1502,8 @@ export default function Narrative({ viewSid, source, header, footer, density: de
        上一段已经交付的东西就整块消失（用户 2026-11 截图：`Worked for 41m10s` 之后来了
        `Task … completed`，上一段的 llm_content 被收回盒子、产出卡与 tokens 都不见了）。
        所以：**已交卷的段**在盒外自己结算（正文对自己的最后一块、账按自己的 run、卡按自己的
-       AgentEnd），**还在跑的段**照旧正文留在盒子里长。整轮都交卷时仍走老路径（合并成一张
-       卡 + 一行账，见下面的 artBlocks/ledgerShown）。 */
+       AgentEnd），**还在跑的段**照旧正文留在盒子里长。整轮都交卷时仍走老路径（一行轮尾账 +
+       最后一段自己的卡；更早段的卡各自跟随自己的盒子，见 artTail/artInline）。 */
     const segs = multiRun
       ? runs.map((r, i) => {
           const segLive = i === runs.length - 1 && live
@@ -1536,6 +1544,13 @@ export default function Narrative({ viewSid, source, header, footer, density: de
         if (s.usage.matched || hasArt) settles.set(settleIndexOf(turn, s.run, s.answer), i)
       })
     }
+    /* 已交卷段由 settle 渲染自己的产出卡（见下面的 settle 分支）——plan 里不能再画一遍。 */
+    const settleArts = new Set<MsgBlock>()
+    settles.forEach((si) => {
+      const s = segs[si]
+      if (!s) return
+      s.run.items.forEach((it) => { if (it.kind === 'artifacts') settleArts.add(it) })
+    })
     const plan: ({ box: number } | { b: PlanBlock } | { settle: number })[] = []
     if (multiRun) {
       const boxAt = new Map<number, number>()
@@ -1546,8 +1561,12 @@ export default function Narrative({ viewSid, source, header, footer, density: de
         const bi = boxAt.get(i)
         if (bi != null) plan.push({ box: bi })
         const b = turn.items[i]
-        // 工具行永远在工作过程里；产出卡不进时间线（轮尾合并渲染，或跟随已交卷段的结算）
-        if (b.kind !== 'tool' && b.kind !== 'artifacts') {
+        // 工具行永远在工作过程里。产出卡按 **AgentRunID** 跟随自己的段：最后一段留在
+        // 轮尾（账之后），更早的段就地落在这里（用户 2026-11：不跨 run 汇总）。
+        // 已交卷段由 settle 渲染（settleArts），plan 跳过避免重复。
+        if (b.kind === 'artifacts') {
+          if (artInline.has(b) && !settleArts.has(b)) plan.push({ b })
+        } else if (b.kind !== 'tool') {
           // 交卷之后到达的记录：只有**最后一段**的统一延后到轮尾结算后面（见 postBlocks），
           // 这里跳过；前几段的记录与自己那段的盒子一起落在两个盒子之间。
           const deferred = postBlocks.includes(b)
@@ -1579,7 +1598,7 @@ export default function Narrative({ viewSid, source, header, footer, density: de
       </div>
     )
     const hasArtifacts = turn.items.some((b) => b.kind === 'artifacts')
-    if (!body.length && !artBlocks.length && !workItems.length && !work) { remember(); continue }
+    if (!body.length && !artRaw.length && !workItems.length && !work) { remember(); continue }
     items.push(
       <div
         className="rt-turn"
@@ -1611,6 +1630,9 @@ export default function Narrative({ viewSid, source, header, footer, density: de
                    与 working 盒同级。结论正文保留「交代」的 16px 节奏，其余按记录自己走。 */
                 const el = renderBlock(p.b)
                 if (!el) return null
+                // 产出卡跟随自己的段，但仍用轮尾卡片的间距（.rt-turn-artifacts）：
+                // 记录不借用结论的 16px「交代」节奏，也不该贴着上一段正文。
+                if (p.b.kind === 'artifacts') return <div className="rt-turn-artifacts" key={`pl-${pi}`}>{el}</div>
                 return p.b === turn.answer || segAnswerSet.has(p.b)
                   ? <div className="rt-turn-ans" key={`pl-${pi}`}>{el}</div>
                   : <div className="rt-turn-line" key={`pl-${pi}`}>{el}</div>
@@ -1726,8 +1748,8 @@ export default function Narrative({ viewSid, source, header, footer, density: de
         {ledgerShown ? ledgerEl(stats, usage) : null}
         {/* 产出卡排在轮尾账之后（用户 2026-10 的轮尾顺序）：账说「这一轮花了多少」，
             卡说「这一轮产出了什么」；卡仍是最后一块，轮间距由它承担（见 turn.css）。 */}
-        {artBlocks.length ? (
-          <div className="rt-turn-artifacts">{groupRounds(artBlocks)}</div>
+        {artTail.length ? (
+          <div className="rt-turn-artifacts">{groupRounds(artTail)}</div>
         ) : null}
         {/* 结算之后到达的记录（见 postRecord）：账和卡是这一轮的交付，通知排在它们**后面** */}
         {postBlocks.map((b, pi) => {

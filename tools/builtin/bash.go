@@ -433,6 +433,7 @@ func (t *BashTool) Call(ctx context.Context, _, arguments string) (string, error
 	wall := time.Since(started)
 	// 上报结构化结局（旁路：Call 必须返回 nil error，否则引擎会丢弃 out，见非目标 1）
 	if sink := tools.ExecSinkFrom(ctx); sink != nil {
+		sink.SetCwd(cwd) // 产出归属：这次调用实际能写到哪棵树（见 core.ExecStatus.Cwd）
 		sink.SetExit(cmd, exitCode, timedOut, canceled)
 	}
 	if err != nil {

@@ -1029,7 +1029,12 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 	// 供 AgentEnd.Artifacts 携带（宿主的「本次产出」卡片）。在此处包装而非工具调用点
 	// 埋点：一个点覆盖主/子 agent（子 agent 经 agent_spawn 走自己的 RunStream），
 	// 且不侵入 runTools/engine（不改工具执行链路）。
-	collector := newArtifactCollector(a.cfg.WorkingDir)
+	//
+	// runID 先于采集器生成：采集器要按 RunId 过滤 —— 子 run 的事件会经
+	// subagent.runSync 原样流进父 handler，不判 RunId 就会把子 run 的产出
+	// 重复记到父 run 的清单里（用户 2026-11「前一轮的结果汇总到后一轮」）。
+	runID := newRunID()
+	collector := newArtifactCollectorForRun(a.cfg.WorkingDir, a.cfg.SessionID, runID)
 	handler = collector.wrap(handler)
 
 	// 变更检测通道（设计文档 §8.3，D13「文件系统是唯一事实源」）：
@@ -1061,7 +1066,7 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 		todoStore = todo.New()
 	}
 	ac := &AgentContext{
-		RunId:       newRunID(),
+		RunId:       runID,
 		Handler:     handler,
 		ctx:         runCtx,
 		cancel:      cancel,
@@ -1549,6 +1554,8 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 		} else {
 			// bash/构建/脚本/rm/mv 的写入只可能出现在这里；与 hook delta 的合并
 			// 规则见 absorbChanges（路径并集、created 取并集、size/hash 以盘为准）。
+			// 快照是**工作区级**的：absorbChanges 会再按 mtime/窗口/他人认领过滤掉
+			// 别的会话、别的 run、外部进程的落盘（2026-11 归属修正）。
 			// 用 Detail 版本而不是 DiffSnapshots：快照没看全（条目上限截断）这件事
 			// 必须留下痕迹 —— 否则「没变」和「没看全」在清单上长得一模一样（§6.3-3）。
 			diff := DiffSnapshotsDetail(startSnap, rescan)

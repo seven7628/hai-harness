@@ -8,19 +8,27 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/events"
 )
 
-// 产出文件采集器（Artifacts，2026-09-15）：per-Run 收集**回传结构化 Diff 的工具**落盘的文件
-// （write_file/edit_file 写入的文件，run_python 声明的 outputs），供 AgentEnd.Artifacts
-// 携带给宿主渲染「本次产出」卡片（本地客户端：路径可直接打开）。
+// 产出文件采集器（Artifacts，2026-09-15）：per-Run 收集**本 run 自己写下的文件**，
+// 供 AgentEnd.Artifacts 携带给宿主渲染「本次产出」卡片（本地客户端：路径可直接打开）。
 //
-// 采集判据是**结构化 Diff**（tools.ToolDiffProvider → engine 填入 events.ToolResponse.Diff，
-// 见 tools/types.go），而不是工具名本身：Diff.Path 由工具在自己写盘/执行后算出，是唯一可靠
-// 的来源（工具 args 可能是脚本源码、result 可能是 stdout，字符串解析必然误报）。下面的白名单
-// 是第二道闸门 —— 未来某个工具若无意中带上 Diff，不会悄悄混进产出卡；新工具接入时在此登记。
+// 两条来源，归属判据相同（只认本 AgentRun）：
+//   - **归因**：write_file/edit_file/run_python 回传的结构化 Diff（tools.ToolDiffProvider
+//     → engine 填入 events.ToolResponse.Diff，见 tools/types.go）。Diff.Path 由工具在自己
+//     写盘/执行后算出，是唯一可靠的路径来源（工具 args 可能是脚本源码、result 可能是
+//     stdout，字符串解析必然误报）；白名单是第二道闸门 —— 未来某个工具若无意中带上
+//     Diff，不会悄悄混进产出卡；新工具接入时在此登记。
+//   - **发现**：开始快照 ↔ 收尾快照的 diff（bash / 构建 / 脚本 / 外部写入都只在这里
+//     可见）。快照是工作区级的，**没有写入者身份**，所以只吸收 mtime 落在本 run 写工具
+//     执行窗口内、且未被别的 session/run 认领的路径（见 attributable）。
+//
+// 只读操作（read_file / grep / 只读 bash）不产生产出：没有写工具窗口，快照里的一切
+// 都被 attributable 挡掉 —— 用户 2026-11 报障「只读 run 的产出卡里冒出 50 个 .go」。
 //
 // 为什么必须**运行中捕获**而不是结束后盘点：
 //
@@ -28,9 +36,10 @@ import (
 //	events.ToolResponse（engine 经 ToolDiffProvider 填入）。AgentEnd 组装时无法
 //	从 ac 的任何既有状态反推 ± 行数，故必须在 ToolResponse 经过时截获。
 //
-// 零额外 IO：size/lines/指纹已由**工具侧**算好（write/edit 在写入时从内存内容算，
-// tools/builtin/diff.go finalizeDiff；run_python 在执行后按声明的 outputs 读回文件算），
-// 本采集器只做内存聚合，不碰文件系统。因此不存在「IO 阻塞事件流」或「大文件拖慢收尾」。
+// 归因通道零额外 IO：size/lines/指纹已由**工具侧**算好（write/edit 在写入时从内存
+// 内容算，tools/builtin/diff.go finalizeDiff；run_python 在执行后按声明的 outputs 读回
+// 文件算），事件回调里只做内存聚合。发现通道的收尾 stat 是单次 lstat（mtime/size），
+// 不在 watcher 回调里，也不会读文件内容 —— 不存在「IO 阻塞事件流」或「大文件拖慢收尾」。
 const maxArtifacts = 50 // 单轮产出上限（超出置 ArtifactsTruncated）
 
 // artifactDelta 一次工具调用对某文件的变更记录（原始累积项，未合并）。
@@ -49,36 +58,127 @@ type artifactDelta struct {
 // 并发：并行工具批会由各自 goroutine 并发调用事件 handler（tools/engine.go 每个
 // 调用一个 goroutine，handler 在 execute 内被调用），故累积必须加锁。锁只保护
 // 累积；最终顺序在 collect 时统一重排（不依赖 goroutine 调度，保证确定性）。
+//
+// 归属（2026-11 用户报障「跨 Session / 跨 AgentRun 串台」）：
+//
+//	采集器只认**本 run 自己的写工具窗口**。三条判据缺一不可：
+//	  ① 事件自带的 RunId 必须等于本 run（子 run 的 ToolResponse 会经 subagent
+//	     把 tc.Handler 原样流进父 handler —— 不判 RunId，子 run 的 write_file
+//	     会同时记进父 run 的清单，用户看到的就是「前一轮的结果汇总到后一轮」）；
+//	  ② 快照 diff 发现的落盘，其 mtime 必须落在本 run 的某个写工具窗口内
+//	     （bash / run_python / write_file / edit_file 的执行区间）。快照是工作区
+//	     级的：别的会话、后台任务、用户自己的 git checkout 都会出现在 diff 里，
+//	     没有窗口判据就会被算成本轮产出（用户 2026-11 截图：只读 run 出现 50 个 .go）；
+//	  ③ bash 窗口再按**实际工作目录**（core.ExecStatus.Cwd）收紧：目录之外的
+//	     落盘必须在命令文本里精确点名（`pandoc -o ../out.html`）才算数。
+//	     只读命令（`cd worktree && rg ...`）即使窗口恰好罩住别的进程的写盘，
+//	     工作目录判据也能把它挡掉。
 type artifactCollector struct {
-	root string // 工作区根（显示路径归一化用；空 = SDK 独立使用，不做相对化）
+	root      string // 工作区根（显示路径归一化用；空 = SDK 独立使用，不做相对化）
+	sessionID string // 会话 id（跨会话归属；空 = 未注入，只按 run 归属）
+	runID     string // 本 run id（空 = 旧/测试路径，不做归属过滤）
+	startAt   time.Time
 
-	mu  sync.Mutex
-	acc []artifactDelta
+	mu      sync.Mutex
+	acc     []artifactDelta
+	windows []toolWindow         // 本 run 的写工具执行区间（start → end）
+	open    map[string]time.Time // 已 Start 未 Response 的写工具调用：call id → start
 }
 
-// newArtifactCollector 创建采集器；root 为工作区根目录（可为空）。
+// toolWindow 一次写工具调用的执行区间。落盘 mtime 落在这个区间内 = 本 run 干的。
+//
+// cwd/cmd 只对 bash 有值（core.ExecStatus.Cwd + 命令文本）：时间窗口单独用太粗
+// —— 一个 100ms 的 `echo && grep` 窗口也能罩住别的进程恰好在写的那两个文件。
+// 有了实际工作目录，归属收紧到「这次调用能写到的那棵树」：目录之外的落盘必须
+// 在命令文本里点名（`pandoc -o ../out.html`）才算数。cwd 为空（旧事件 / 非 bash）
+// 时退回纯时间窗口，行为与 2026-09 版本一致。
+type toolWindow struct {
+	start time.Time
+	end   time.Time
+	cwd   string // 命令实际工作目录（空 = 未上报）
+	cmd   string // bash 命令文本（空 = 非 bash / 未上报）
+}
+
+// artifactWriteTools 会产生工作区落盘的工具。只有这些工具的**执行窗口**能让快照
+// diff 的变更获得归因；窗口外的变更一律视为「别人改的」，不进产出卡。
+//
+// 为什么 bash 在表里：`pandoc -o out.html` / 构建 / 脚本写入没有结构化 Diff，
+// 只能靠快照发现（§8.3.1）。窗口把「发现」收紧到「本 run 正在执行命令的那段时间」，
+// 这是没有 OS 级写入者归属时能做到的最强判据。
+var artifactWriteTools = map[string]bool{
+	"write_file": true,
+	"edit_file":  true,
+	"run_python": true,
+	"bash":       true,
+}
+
+// newArtifactCollector 创建不带 run 身份的采集器（测试 / 旧调用兼容）。
+// runID 为空 ⇒ 不做 RunId / 窗口归属过滤（行为与 2026-09 版本一致）。
 func newArtifactCollector(root string) *artifactCollector {
-	return &artifactCollector{root: root}
+	return &artifactCollector{root: root, startAt: time.Now(), open: make(map[string]time.Time, 4)}
 }
 
-// wrap 包装事件 handler：旁路观测 ToolResponse（只累积，不修改、不拦截、不阻塞）。
-// 返回的 handler 语义与入参完全一致——调用方无感。
+// newArtifactCollectorForRun 创建生产采集器：sessionID/runID 用于归属过滤。
+func newArtifactCollectorForRun(root, sessionID, runID string) *artifactCollector {
+	c := newArtifactCollector(root)
+	c.sessionID, c.runID = sessionID, runID
+	return c
+}
+
+// wrap 包装事件 handler：旁路观测 ToolStart / ToolResponse（只累积，不修改、不拦截、
+// 不阻塞）。返回的 handler 语义与入参完全一致——调用方无感。
 func (c *artifactCollector) wrap(next events.EventHandler) events.EventHandler {
 	if c == nil {
 		return next
 	}
 	return func(ctx context.Context, e events.Event) {
-		if tr, ok := e.(*events.ToolResponse); ok {
-			c.observe(tr)
+		switch ev := e.(type) {
+		case *events.ToolStart:
+			c.observeStart(ev)
+		case *events.ToolResponse:
+			c.observe(ev)
 		}
 		next(ctx, e)
 	}
 }
 
+// ownsRun 判定事件是否属于本 run。空 runID（旧调用/测试）按「属于」处理：
+// 归属过滤只在宿主注入了身份时生效，不能让未接线的 SDK 调用丢掉产出。
+func (c *artifactCollector) ownsRun(runID string) bool {
+	return c.runID == "" || runID == "" || runID == c.runID
+}
+
+// observeStart 记下一次写工具调用的开始时刻（窗口左端）。
+func (c *artifactCollector) observeStart(ts *events.ToolStart) {
+	if c == nil || ts == nil || !artifactWriteTools[ts.Name] || !c.ownsRun(ts.RunId) {
+		return
+	}
+	at := ts.Timestamp
+	if at.IsZero() {
+		at = time.Now()
+	}
+	c.mu.Lock()
+	if c.open == nil {
+		c.open = make(map[string]time.Time, 4)
+	}
+	c.open[ts.Id] = at
+	c.mu.Unlock()
+}
+
 // observe 记录一次成功且带回结构化 Diff 的工具调用（无 IO，仅内存累积）。
 func (c *artifactCollector) observe(tr *events.ToolResponse) {
-	if c == nil || tr == nil || tr.IsError || tr.Diff == nil || tr.Diff.Path == "" {
+	if c == nil || tr == nil {
+		return
+	}
+	c.closeWindow(tr)
+	if tr.IsError || tr.Diff == nil || tr.Diff.Path == "" {
 		return // 失败调用 / 未回传 Diff 的工具 → 不产生产出
+	}
+	// 先登记归属（任何 run 的 diff 都登记）：别的 run 收尾时靠这张表认出
+	// 「这个文件是它的，不是我的」。
+	claimArtifactPath(c.absArtifactPath(tr.Diff.Path), c.sessionID, runIDOr(tr.RunId, c.runID), time.Now())
+	if !c.ownsRun(tr.RunId) {
+		return // 子 run 的产出归它自己的卡片（见 AgentSessionView / TaskCard）
 	}
 	switch tr.Name {
 	case "write_file", "edit_file", "run_python":
@@ -98,6 +198,91 @@ func (c *artifactCollector) observe(tr *events.ToolResponse) {
 	})
 }
 
+// closeWindow 把一次工具调用从「进行中」移进已完成的窗口表（右端 = 回执时刻）。
+func (c *artifactCollector) closeWindow(tr *events.ToolResponse) {
+	if c == nil || tr == nil || !c.ownsRun(tr.RunId) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	start, ok := c.open[tr.Id]
+	if !ok {
+		return
+	}
+	delete(c.open, tr.Id)
+	end := tr.Timestamp
+	if end.IsZero() {
+		end = time.Now()
+	}
+	w := toolWindow{start: start, end: end}
+	if tr.Exec != nil {
+		w.cwd = tr.Exec.Cwd
+	}
+	if tr.Name == "bash" || tr.Name == "run_python" {
+		// 用完整 arguments 而不是只取 command：run_python 的**声明产物**在
+		// outputs 里（不在命令行里），它们同样可能落在工作目录之外；归属判断
+		// 需要能看到这些路径（commandMentionsPath 只做精确路径匹配）。
+		w.cmd = capArtifactWindowCmd(tr.Arguments)
+	}
+	c.windows = append(c.windows, w)
+}
+
+// maxArtifactWindowCmd 窗口里保存的命令/参数上限（头尾各一半）。
+// 一次 run 可能有几百次 bash/run_python 调用；heredoc / 脚本源码动辄几十 KB，
+// 全量留在窗口表里是纯浪费。头尾各留 8KB：命令头（cd / 工具名 / 重定向）和
+// 尾部（run_python 的 outputs 常在 JSON 末尾）都能覆盖，中间正文对路径匹配无意义。
+const maxArtifactWindowCmd = 16 << 10
+
+func capArtifactWindowCmd(s string) string {
+	if len(s) <= maxArtifactWindowCmd {
+		return s
+	}
+	half := maxArtifactWindowCmd / 2
+	return s[:half] + "\n...\n" + s[len(s)-half:]
+}
+
+// runIDOr 返回事件自带 run id；缺省（旧事件）用采集器自己的。
+func runIDOr(eventRunID, own string) string {
+	if eventRunID != "" {
+		return eventRunID
+	}
+	return own
+}
+
+// absArtifactPath 把工具给出的路径归一成绝对路径（归属表键）。
+func (c *artifactCollector) absArtifactPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	clean := filepath.Clean(p)
+	if !filepath.IsAbs(clean) && c.root != "" {
+		clean = filepath.Join(c.root, clean)
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		return abs
+	}
+	return clean
+}
+
+// absChangePath 把快照变更的根相对路径拼成绝对路径。
+func (c *artifactCollector) absChangePath(p string, root string) string {
+	if p == "" {
+		return ""
+	}
+	if filepath.IsAbs(p) {
+		return c.absArtifactPath(p)
+	}
+	base := root
+	if base == "" {
+		base = c.root
+	}
+	if base == "" {
+		return c.absArtifactPath(p)
+	}
+	return c.absArtifactPath(filepath.Join(base, filepath.FromSlash(p)))
+}
+
 // absorbChanges 把「快照 diff」发现的变更吸收进累积表（§8.3.2 的合并规则）。
 //
 // 这是**发现**通道与**归因**通道唯一的汇合点：
@@ -115,10 +300,28 @@ func (c *artifactCollector) observe(tr *events.ToolResponse) {
 //
 // path 口径：快照键与写成相对路径（posix）对齐 —— 只有相对与相对才能和 hook delta
 // 命中同一行（见 canonArtifactPath）。root 只用于「手工构造的 Change 缺 size」时兜底 stat。
+//
+// 归属过滤（2026-11）：快照 diff 只提供「变了什么」，不提供「谁改的」。本函数用两条
+// 判据把别人的落盘剔掉（判据与理由见 attributable）：
+//   - hook 已认领的路径 → 一定是本 run 的；
+//   - 其余路径 → mtime 必须落在本 run 的写工具窗口内，且未被别的 session/run 认领。
 func (c *artifactCollector) absorbChanges(changes []Change, root string) {
 	if c == nil || len(changes) == 0 {
 		return
 	}
+	// 快照一份归属上下文：窗口 + 已认领路径。收尾路径不再进锁区做 IO。
+	c.mu.Lock()
+	windows := append([]toolWindow(nil), c.windows...)
+	now := time.Now()
+	for _, start := range c.open {
+		windows = append(windows, toolWindow{start: start, end: now}) // 未收尾的调用按到现在为止
+	}
+	claimed := make(map[string]bool, len(c.acc))
+	for _, d := range c.acc {
+		claimed[d.path] = true
+	}
+	c.mu.Unlock()
+
 	deltas := make([]artifactDelta, 0, len(changes))
 	for _, ch := range changes {
 		if ch.Kind == ChangeDeleted {
@@ -127,6 +330,9 @@ func (c *artifactCollector) absorbChanges(changes []Change, root string) {
 		p := c.canonArtifactPath(ch.Path)
 		if p == "" {
 			continue
+		}
+		if !claimed[p] && !c.attributable(p, ch, root, windows) {
+			continue // 别的会话 / 别的 run / 外部进程的落盘：不是本轮的产出
 		}
 		size, hash := ch.size, ch.hash
 		if size == 0 && hash == "" && root != "" {
@@ -150,6 +356,101 @@ func (c *artifactCollector) absorbChanges(changes []Change, root string) {
 	c.mu.Lock()
 	c.acc = append(c.acc, deltas...)
 	c.mu.Unlock()
+}
+
+// attributable 判定一条快照变更是否属于本 run（无归属身份的旧路径一律放行）。
+//
+// 三条判据，按代价从低到高：
+//  1. **无窗口**：本 run 一次写工具都没跑 → 快照里的一切都是别人的，直接排除
+//     （只读 run 的常见形态；用户 2026-11 截图：4 次 bash cat 却出现 50 个 .go）。
+//  2. **他人认领**：归属表里该路径已被别的 session/run 在本次 run 开始后登记
+//     （别的会话的 write_file/edit_file 与自己的 bash 窗口重叠时，这是唯一证据）。
+//  3. **窗口**：文件 mtime 落在本 run 某个写工具调用的 [start,end] 内。窗口是
+//     「本 run 正在执行写命令」的时间证据 —— 窗口外的落盘进不来。
+//
+// 为什么用 mtime 而不是「快照里变了」：快照只说两个时刻之间变了，两个时刻之间
+// 可能有几十次别的会话写入；mtime 把范围收紧到「这次写入发生的瞬间」。
+func (c *artifactCollector) attributable(p string, ch Change, root string, windows []toolWindow) bool {
+	if c.runID == "" {
+		return true // 旧调用 / 测试：没有 run 身份，保持 2026-09 的全量行为
+	}
+	if len(windows) == 0 {
+		return false
+	}
+	abs := c.absChangePath(p, root)
+	if abs == "" {
+		return false
+	}
+	if artifactClaimedByOther(abs, c.sessionID, c.runID, c.startAt) {
+		return false
+	}
+	mtime := ch.mtime
+	if mtime == 0 {
+		info, err := os.Stat(abs)
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+		mtime = info.ModTime().UnixNano()
+	}
+	at := time.Unix(0, mtime)
+	for _, w := range windows {
+		if at.Before(w.start) || at.After(w.end) {
+			continue
+		}
+		// 有工作目录：目录之外的落盘只有在命令文本里点名才算本 run 的。
+		if w.cwd != "" && !pathWithinDir(w.cwd, abs) && !commandMentionsPath(w.cmd, w.cwd, abs) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// pathWithinDir 判定 p 是否在 dir 之内（含 dir 自身；不解析软链接）。
+func pathWithinDir(dir, p string) bool {
+	dir, p = filepath.Clean(dir), filepath.Clean(p)
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// commandMentionsPath 判定命令文本是否点名了 abs（相对路径按 cwd 解析后比较）。
+//
+// 为什么需要它：bash 的工作目录之外也可能是本 run 的合法产物 ——
+// `pandoc a.md -o ../dist/out.html`、`cp x /abs/y`、`git -C other checkout`。
+// 这些路径会以参数形式出现在命令里；反过来，别的进程在主树里新建的 50 个 .go
+// 文件不会出现在一条 `cd worktree && rg ...` 的命令里（用户 2026-11 截图）。
+//
+// 只做**精确路径匹配**（解析后与 abs 全等），不做子串猜测：`out` 这种子串会
+// 命中 `stdout` / `about`，误报比漏报更糟（方向：宁可少报，不可把别人的算进来）。
+func commandMentionsPath(cmd, cwd, abs string) bool {
+	if cmd == "" || abs == "" {
+		return false
+	}
+	if strings.Contains(cmd, abs) {
+		return true // 绝对路径直接点名
+	}
+	// 把 shell 分隔符/引号/重定向符换成空格后按词取候选路径。
+	repl := strings.NewReplacer(
+		";", " ", "|", " ", "&", " ", "(", " ", ")", " ", "{", " ", "}", " ",
+		"\"", " ", "'", " ", "`", " ", ",", " ", "=", " ", ">", " ", "<", " ",
+	)
+	for _, tok := range strings.Fields(repl.Replace(cmd)) {
+		tok = strings.Trim(tok, "\"'`:;,()[]{}")
+		if tok == "" || strings.HasPrefix(tok, "-") {
+			continue // 选项不是路径
+		}
+		cand := tok
+		if !filepath.IsAbs(cand) {
+			if cwd == "" {
+				continue
+			}
+			cand = filepath.Join(cwd, cand)
+		}
+		if filepath.Clean(cand) == filepath.Clean(abs) {
+			return true
+		}
+	}
+	return false
 }
 
 // canonArtifactPath 归并键：工作区**内** → 工作区根相对 posix；工作区外 → 绝对 posix。

@@ -7,7 +7,7 @@
 //   3. 盒子存在 = workBody 非空（不是「有工具」）；没有盒子的轮（纯对话）正文回到时间线。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { ALWAYS_SHOWN, FOLDED_KINDS, defersToTurnEnd, foldedBody, hasWork, mergeArtifacts, noticeBlocks, outsideOf, rememberSettleMark, runningBody, runWorkBody, segmentUsage, selectTurns, settleMarkValid, statsOfItems, turnRuns, turnUsage, workBody } from './selectTurns'
+import { ALWAYS_SHOWN, FOLDED_KINDS, defersToTurnEnd, foldedBody, hasWork, mergeArtifacts, noticeBlocks, outsideOf, rememberSettleMark, runningBody, runWorkBody, segmentUsage, selectTurns, settleMarkValid, splitArtifactCards, statsOfItems, turnRuns, turnUsage, workBody } from './selectTurns'
 import { LIVE_BOX_PAGE, liveWindow } from './liveWindow'
 import type { MsgBlock, TurnMetric } from '../../../store/useAppStore'
 
@@ -261,19 +261,20 @@ test('总览：一轮工作里只有第一条 user 在外面（插话不画第�
   assert.equal(foldedBody(turn).some((b) => b.id === 3), false, '插话不在时间线上')
 })
 
-// —— 产出卡：一轮里的多次运行合并成一张 ——
+// —— 产出卡：同一 run 的重复块兜重（**不跨 run 合并**，见 mergeArtifacts 注释）——
 type ArtifactsBlock = Extract<MsgBlock, { kind: 'artifacts' }>
 const art = (id: number, runId: string, items: Array<[string, number, number]>, truncated = false): ArtifactsBlock => ({
   kind: 'artifacts', id, runId, truncated,
   items: items.map(([path, added, removed]) => ({ name: path.split('/').pop() ?? path, path, kind: 'modified' as const, added, removed })),
 })
 
-test('同一轮两次运行的产出合并成一张卡：按 path 去重，后一次覆盖前一次', () => {
-  // 用户 2026-11 截图：同一轮连续两张「本轮产出 1 个文件」（后台任务结果回推 → 续跑 →
-  // 第二个 AgentEnd 又带一份清单）。一个 AgentEnd 一块是对的，卡片只该画一张。
+test('同一 run 的重复产出块：按 path 去重，后一次覆盖前一次', () => {
+  // 正常只会有一块（store / Go reducer 按 runId 去重）；这条守的是同一 run 被拆成
+  // 两块的异常形态。跨 run 的卡在 Narrative 里各画各的 —— 用户 2026-11 修正：
+  // 前一轮的结果不许汇总到后一轮的 AgentRun 上。
   const merged = mergeArtifacts([
     art(1, 'r1', [['a.md', 75, 0], ['same.md', 10, 2]]),
-    art(2, 'r2', [['b.md', 60, 0], ['same.md', 12, 3]]),
+    art(2, 'r1', [['b.md', 60, 0], ['same.md', 12, 3]]),
   ])
   assert.deepEqual(merged.items.map((i) => i.path), ['a.md', 'same.md', 'b.md'], '按首次出现排序')
   assert.deepEqual(merged.items.find((i) => i.path === 'same.md'), {
@@ -285,8 +286,25 @@ test('同一轮两次运行的产出合并成一张卡：按 path 去重，后�
 test('产出合并：只有一块时原样返回；truncated 取或', () => {
   const one = art(1, 'r1', [['a.md', 1, 0]])
   assert.equal(mergeArtifacts([one]), one)
-  const merged = mergeArtifacts([art(1, 'r1', [['a.md', 1, 0]]), art(2, 'r2', [['b.md', 2, 0]], true)])
+  const merged = mergeArtifacts([art(1, 'r1', [['a.md', 1, 0]]), art(2, 'r1', [['b.md', 2, 0]], true)])
   assert.equal(merged.truncated, true)
+})
+
+// —— 产出卡按 AgentRunID 分派（用户 2026-11：不跨 run 汇总）——
+test('splitArtifactCards：最后一段的卡留轮尾，更早各段跟随自己的段', () => {
+  const a = art(1, 'r1', [['a.md', 1, 0]])
+  const b = art(2, 'r2', [['b.md', 2, 0]])
+  const split = splitArtifactCards([a, b], 'r2')
+  assert.deepEqual(split.inline, [a], '前一轮的卡不进后一轮的轮尾')
+  assert.deepEqual(split.tail, [b], '轮尾只装最后一段自己的产出')
+})
+
+test('splitArtifactCards：没有 runId 的旧块 / 缺 lastRunId 时全部落轮尾', () => {
+  const old = art(1, '', [['a.md', 1, 0]])
+  const b = art(2, 'r2', [['b.md', 2, 0]])
+  assert.deepEqual(splitArtifactCards([old, b], 'r2'), { inline: [], tail: [old, b] }, '旧块无法归属 → 留在轮尾')
+  assert.deepEqual(splitArtifactCards([b], undefined), { inline: [], tail: [b] }, '缺 lastRunId → 不分段')
+  assert.deepEqual(splitArtifactCards([b], 'r2'), { inline: [], tail: [b] }, '单 run → 全部轮尾')
 })
 
 // —— 一轮多次运行（用户 2026-11 的两个形态）——
