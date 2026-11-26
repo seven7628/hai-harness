@@ -147,11 +147,9 @@ export function Editor({ tab }: { tab: FileTabInstance }) {
     if (!el) { setAskMenu(null); return }
     const selected = content.slice(el.selectionStart, el.selectionEnd)
     if (!selected.trim()) { setAskMenu(null); return }
-    const instruction = window.prompt('Ask Agent：请输入修改要求（可留空）', '')
-    if (instruction === null) { setAskMenu(null); return }
-    const prompt = `文件：${path}\n选中片段：\n\`\`\`\n${selected}\n\`\`\`\n请直接编辑修改上述选中内容。${instruction.trim() ? '\n用户要求：' + instruction.trim() : ''}`
+    const prompt = `文件：${path}\n选中片段：\n\`\`\`\n${selected}\n\`\`\`\n请直接编辑修改上述选中内容。`
     setAskMenu(null)
-    useAppStore.getState().ask(prompt)
+    useAppStore.getState().receiveWidgetReply(prompt, `ask-${Date.now()}`)
   }, [content, path])
 
   const save = useCallback(async (overwrite = false) => {
