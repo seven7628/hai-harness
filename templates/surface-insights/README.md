@@ -1,0 +1,101 @@
+# 上下文洞察（context-insights）
+
+一个 **CreateMode 网页插件**：把 go-code 的 Token 用量、模型/工具/命令/技能排行榜、
+活跃热力图、耗时构成和会话明细放在一页里。
+
+截图对应的区块：
+
+| 区块 | 回答的问题 |
+|---|---|
+| KPI | 时间范围内有多少会话、花了多少 Token/多少钱、缓存命中率、调用次数、活跃时长 |
+| 7 天用量 | 每天的计费 Token（按模型堆叠）与单日花费折线 |
+| 活跃热力图 | 最近 13 周哪几天在用；点某天只看当天 |
+| 技能加载 | 加载了哪些技能、各多少次、最近一次 |
+| 工具调用 | 每个工具调用多少次、失败多少次、最近一次 |
+| 命令执行 | bash 调用的主程序分布（git / python3 / grep…） |
+| Token 统计 | usage 口径的 Token 构成环 |
+| 耗时统计 | 模型等待 vs 工具执行的累计时长、输出 tok/s |
+| 模型排行榜 | 按 Token 排序，附调用数、命中率、花费；可点选筛选 |
+| Context Composition | 所选范围的计费 Token 去了哪里 |
+| 会话卡片 | 每个会话的 Token/花费/调用/时长/模型/工具；搜索、排序、按工作区分组、看详情 |
+
+第二个入口「排行榜」（`/#/leaderboards`）是同一份数据的四张完整榜单。
+
+## 为什么是 web 插件而不是 panel.js
+
+看板需要读 `~/.go-code/metrics.jsonl` 与 `~/.go-code/events/**.jsonl`。ESM 面板插件只有
+`host.command`，D11 之后没有读取指标/项目数据的命令；`web.start` 拉起的子进程是用户态
+Node 程序，可以只读这些本机文件。manifest 里**没有声明任何宿主命令**（只用 `ui.toast`
+做导出/复制提示），能力面就是「本机只读 + 一个 127.0.0.1 端口」。
+
+## 数据口径
+
+- **Token / 成本 / 模型**：`~/.go-code/metrics.jsonl`，bridge 每次 LLM 调用落一行。
+  - `Input` 是否含缓存读写由 `InputSemantics` 判定：inclusive（OpenAI）直接用；exclusive
+    （Anthropic，`protocol:anthropic` / `annotation:exclusive`）总输入 = Input + CacheRead +
+    CacheWrite。计费 Token = 总输入 + Output。
+  - 成本优先用上游自报的 `Usage.Cost.Total`（µUSD）；没有时按内置价表 + `settings.json`
+    的 `provider[].prices` 现算。上游报 0 就是 0（订阅/免费额度），界面写「上游未计费」。
+  - 推理（Reasoning）是 Output 的拆分，**不重复加总**。
+- **工具 / 命令 / 技能 / 耗时**：`~/.go-code/events/<wsKey>/<sid>.jsonl`
+  - `tool_run_start` / `tool_run_end` → 工具次数、失败、时长；
+  - bash 的 `arguments.command` → 按「派发」取第一段主程序（`cd x && git status` = git），
+    heredoc 结束符（PY/EOF）与 shell 内建不算；
+  - `load_skill` 的 `name` → 技能加载；
+  - `llm_start` / `llm_end` → 模型等待时长与输出 tok/s；
+  - 首次扫描 400MB 级事件日志约 2s，之后按文件 size/mtime 增量索引到
+    `~/.go-code/cache/context-insights/events-index-v1.json`（版本化，口径变了会重扫）。
+- **活跃时长**：同一会话相邻两次调用间隔 ≤5 分钟算作活动，并**合并所有会话的重叠区间**
+  —— 不是 Σ(last-first)（并行子 agent 会重复计时）。
+- **会话标题**：`titles_manual.json` > `titles.json` > 首条用户文本截断 > `会话 <id 后缀>`。
+- 不估算「工具定义/技能正文占多少 token」这类没有落盘的数据；构成环只展示 usage 自报的量。
+
+## 本地运行
+
+```bash
+cd templates/surface-insights
+node server.mjs                 # http://127.0.0.1:5391
+node --test server.test.mjs     # 纯函数回归（口径/命令解析/聚合/标题优先级）
+```
+
+零依赖，Node >= 18。普通浏览器打开时没有 `window.haiHost`，除 toast 外功能一致。
+
+## 安装 / 验证（CreateMode）
+
+```bash
+# 1. 静态预检
+node desktop/vendor/create-mode-skills/create-mode/scripts/validate-plugin.mjs "$PWD/templates/surface-insights"
+
+# 2. 真安装器（临时 HOME，权威的 applied/rejected）
+bash desktop/vendor/create-mode-skills/create-mode/scripts/install-smoke.sh "$PWD/templates/surface-insights"
+
+# 3. 数据服务回归
+cd templates/surface-insights && node --test server.test.mjs
+```
+
+在应用里安装：CreateMode 的 `surface_install({ target: "<本目录绝对路径>" })`，或
+设置 → 面板插件。入口在右栏 `＋ → 面板插件` → 「上下文洞察 / 排行榜」。
+**不需要**先手动起 server：第一次打开标签时宿主会探活，没起才 spawn；关标签不杀服务。
+
+> 从 Finder 启动应用时 `PATH` 里可能没有 `node`；把 `surface.json` 的
+> `web.start.command` 改成 `which node` 的绝对路径（例如 `/opt/homebrew/bin/node`）。
+
+## 设置
+
+页面右上角「插件设置」：
+
+- 默认时间范围（今天 / 7 / 30 / 全部）
+- 货币 USD / CNY（默认 USD；CNY 仅展示换算，不改数据）
+- 榜单条数（8 / 12 / 20）
+- 自动刷新（关 / 15 / 30 / 60 秒）
+- 重建事件索引（删缓存后重扫，约 2s）
+
+设置只存 `localStorage`（插件自己的命名空间），不写宿主配置。
+
+## 边界
+
+- 只读；服务只监听 `127.0.0.1`；不提供任何写接口。
+- 端口固定 `5391`（manifest 的 `web.url` 与 `start.env.PORT` 同源）。端口被占用时
+  宿主显示错误态，改两处端口即可。
+- 「点击会话卡片打开会话」目前只能打开插件内详情抽屉：插件命令白名单里没有
+  「按 id 打开宿主会话」的受保护跳转；详情抽屉提供复制会话 ID。

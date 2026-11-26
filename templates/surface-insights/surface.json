@@ -1,0 +1,47 @@
+{
+  "id": "context-insights",
+  "name": {
+    "zh": "上下文洞察",
+    "en": "Context insights"
+  },
+  "version": "0.1.0",
+  "kind": "plugin:context-insights",
+  "icon": "icon.svg",
+  "web": {
+    "url": "http://127.0.0.1:5391",
+    "start": {
+      "command": "node",
+      "args": ["server.mjs"],
+      "cwd": ".",
+      "health": "/health",
+      "timeout_ms": 30000,
+      "env": {
+        "PORT": "5391"
+      }
+    }
+  },
+  "commands": [
+    "ui.toast"
+  ],
+  "data": [],
+  "entries": [
+    {
+      "id": "overview",
+      "title": {
+        "zh": "上下文洞察",
+        "en": "Context insights"
+      },
+      "path": "/",
+      "order": 10
+    },
+    {
+      "id": "leaderboards",
+      "title": {
+        "zh": "排行榜",
+        "en": "Leaderboards"
+      },
+      "path": "/#/leaderboards",
+      "order": 20
+    }
+  ]
+}

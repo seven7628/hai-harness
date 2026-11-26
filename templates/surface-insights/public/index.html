@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>上下文洞察</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body data-route="overview">
+  <div class="app">
+    <header class="top">
+      <div class="title-row">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18"><path d="M4 20V12M9 20V6M14 20V10M19 20V4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" fill="none"/></svg>
+          </span>
+          <h1>上下文洞察</h1>
+          <span class="badge">PLUGIN</span>
+          <span class="host-dot" id="host-dot" title="插件宿主"></span>
+        </div>
+        <div class="head-actions">
+          <button class="ghost-btn" id="export-btn" title="导出会话 CSV">导出</button>
+          <button class="ghost-btn" id="settings-btn">
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z" stroke="currentColor" stroke-width="1.6" fill="none"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 8.96 4.6 1.7 1.7 0 0 0 10 3.05V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.28.62.89 1.02 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z" stroke="currentColor" stroke-width="1.3" fill="none"/></svg>
+            插件设置
+          </button>
+        </div>
+      </div>
+
+      <div class="filters">
+        <div class="segmented" id="range-seg" role="tablist" aria-label="时间范围">
+          <button data-range="today" role="tab">今天</button>
+          <button data-range="7" role="tab" class="active">近 7 天</button>
+          <button data-range="30" role="tab">近 30 天</button>
+          <button data-range="all" role="tab">全部</button>
+        </div>
+        <div class="filter-sep"></div>
+        <label class="select-wrap">
+          <span class="sr-only">工作区</span>
+          <select id="workspace-select"><option value="">全部工作区</option></select>
+        </label>
+        <button class="icon-btn" id="refresh-btn" title="刷新（重建增量索引）">
+          <svg viewBox="0 0 24 24" width="15" height="15"><path d="M20 11a8 8 0 1 0-2.34 5.66M20 5v6h-6" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <span class="updated" id="updated">—</span>
+        <span class="spacer"></span>
+        <div class="active-filters" id="active-filters"></div>
+      </div>
+    </header>
+
+    <div class="error-banner" id="error-banner" hidden>
+      <strong>数据读取失败</strong>
+      <span id="error-detail"></span>
+      <button class="ghost-btn sm" id="error-retry">重试</button>
+    </div>
+
+    <main id="main">
+      <!-- ═══════════ 总览 ═══════════ -->
+      <section class="overview-only">
+        <div class="kpi-grid">
+          <article class="card kpi-card">
+            <div class="kpi-head"><span class="kpi-label">全都会话</span><span class="kpi-glyph">◍</span></div>
+            <div class="kpi-value" id="kpi-sessions">—</div>
+            <div class="kpi-sub" id="kpi-sessions-sub">其中活跃 — 个</div>
+          </article>
+          <article class="card kpi-card">
+            <div class="kpi-head"><span class="kpi-label">Token 消耗</span><span class="kpi-glyph teal">∿</span></div>
+            <div class="kpi-value" id="kpi-tokens">—</div>
+            <div class="kpi-sub" id="kpi-tokens-sub">输入 — · 输出 —</div>
+          </article>
+          <article class="card kpi-card">
+            <div class="kpi-head"><span class="kpi-label">预估花费</span><span class="kpi-glyph amber">$</span></div>
+            <div class="kpi-value" id="kpi-cost">—</div>
+            <div class="kpi-sub" id="kpi-cost-sub">— 次调用</div>
+          </article>
+
+          <article class="card chart-card">
+            <div class="card-head">
+              <div>
+                <h2 id="chart-title">近 7 天用量</h2>
+                <div class="card-sub" id="chart-sub">按模型堆叠 · 折线为单日花费</div>
+              </div>
+              <div class="legend" id="chart-legend"></div>
+            </div>
+            <div class="chart-body">
+              <div class="chart-y" id="chart-y"></div>
+              <div class="bars" id="chart-bars"></div>
+              <svg class="cost-line" id="cost-line" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"></svg>
+            </div>
+            <div class="chart-x" id="chart-x"></div>
+          </article>
+
+          <article class="card kpi-card compact">
+            <div class="kpi-head"><span class="kpi-label">缓存命中</span><span class="kpi-glyph teal">◔</span></div>
+            <div class="kpi-value small" id="kpi-hit">—</div>
+            <div class="kpi-sub" id="kpi-hit-sub">缓存读取 —</div>
+          </article>
+          <article class="card kpi-card compact">
+            <div class="kpi-head"><span class="kpi-label">工程调用</span><span class="kpi-glyph blue">⇄</span></div>
+            <div class="kpi-value small" id="kpi-calls">—</div>
+            <div class="kpi-sub" id="kpi-calls-sub">平均 — / 次</div>
+          </article>
+          <article class="card kpi-card compact">
+            <div class="kpi-head"><span class="kpi-label">活跃时长</span><span class="kpi-glyph purple">◷</span></div>
+            <div class="kpi-value small" id="kpi-active">—</div>
+            <div class="kpi-sub" id="kpi-active-sub">模型等待 —</div>
+          </article>
+        </div>
+
+        <div class="grid grid-3">
+          <article class="card donut-card">
+            <div class="card-head">
+              <div><h2>Token 统计</h2><div class="card-sub">按 usage 自报口径拆分</div></div>
+              <span class="head-total mono" id="donut-total">—</span>
+            </div>
+            <div class="donut-body">
+              <div class="donut-wrap">
+                <svg id="donut" viewBox="0 0 160 160" role="img" aria-label="Token 构成"></svg>
+                <div class="donut-center">
+                  <strong id="donut-center-val">—</strong>
+                  <span>计费 Token</span>
+                </div>
+              </div>
+              <div class="donut-legend" id="donut-legend"></div>
+            </div>
+          </article>
+
+          <article class="card duration-card">
+            <div class="card-head">
+              <div><h2>耗时统计</h2><div class="card-sub" id="duration-sub">模型等待 / 工具执行 / 其他</div></div>
+              <span class="head-total mono" id="tps">—</span>
+            </div>
+            <div class="duration-hero">
+              <div class="duration-value" id="duration-active">—</div>
+              <div class="duration-label">累计执行时长（并行计）</div>
+            </div>
+            <div class="stack-bar" id="duration-bar"></div>
+            <div class="duration-legend" id="duration-legend"></div>
+          </article>
+
+          <article class="card board-card model-board">
+            <div class="card-head">
+              <div><h2>模型排行榜</h2><div class="card-sub">按计费 Token 排序</div></div>
+              <span class="head-total mono" id="model-count">—</span>
+            </div>
+            <div class="board-list" id="model-list"></div>
+          </article>
+        </div>
+
+        <div class="grid grid-4">
+          <article class="card heat-card">
+            <div class="card-head">
+              <div><h2>活跃热力图</h2><div class="card-sub" id="heat-sub">近 13 周 · 点击某天筛选</div></div>
+              <span class="head-total mono" id="heat-streak">—</span>
+            </div>
+            <div class="heat-months" id="heat-months"></div>
+            <div class="heat-wrap">
+              <div class="heat-weekdays"><span>一</span><span>三</span><span>五</span><span>日</span></div>
+              <div class="heat-grid" id="heat-grid"></div>
+            </div>
+            <div class="heat-foot">
+              <span class="heat-tip" id="heat-tip">点击任意格子查看当天</span>
+              <span class="heat-scale"><i>少</i><b class="l0"></b><b class="l1"></b><b class="l2"></b><b class="l3"></b><b class="l4"></b><i>多</i></span>
+            </div>
+          </article>
+
+          <article class="card board-card">
+            <div class="card-head">
+              <div><h2>技能加载</h2><div class="card-sub" id="skills-sub">按 load_skill 计数</div></div>
+              <span class="head-total mono" id="skills-count">—</span>
+            </div>
+            <div class="board-list compact" id="skills-list"></div>
+          </article>
+
+          <article class="card board-card">
+            <div class="card-head">
+              <div><h2>工具调用</h2><div class="card-sub" id="tools-sub">按工具汇总</div></div>
+              <span class="head-total mono" id="tools-count">—</span>
+            </div>
+            <div class="board-list compact" id="tools-list"></div>
+          </article>
+
+          <article class="card board-card">
+            <div class="card-head">
+              <div><h2>命令执行</h2><div class="card-sub" id="cmds-sub">按 bash 程序汇总</div></div>
+              <span class="head-total mono" id="cmds-count">—</span>
+            </div>
+            <div class="board-list compact" id="cmds-list"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- ═══════════ 排行榜页 ═══════════ -->
+      <section class="boards-page" id="boards-page">
+        <div class="boards-hero">
+          <div>
+            <h2>排行榜</h2>
+            <p>同一时间窗口内的模型、工具、命令与技能分布。点任意一行可筛选会话。</p>
+          </div>
+          <div class="boards-totals" id="boards-totals"></div>
+        </div>
+        <div class="grid grid-2">
+          <article class="card board-card tall">
+            <div class="card-head"><div><h2>模型排行榜</h2><div class="card-sub">Token / 花费 / 缓存命中</div></div><span class="head-total mono" id="board-model-total">—</span></div>
+            <div class="board-list large" id="board-model-list"></div>
+          </article>
+          <article class="card board-card tall">
+            <div class="card-head"><div><h2>工具排行榜</h2><div class="card-sub">调用次数 / 失败 / 最近使用</div></div><span class="head-total mono" id="board-tool-total">—</span></div>
+            <div class="board-list large" id="board-tool-list"></div>
+          </article>
+          <article class="card board-card tall">
+            <div class="card-head"><div><h2>命令排行榜</h2><div class="card-sub">bash 程序调用次数</div></div><span class="head-total mono" id="board-cmd-total">—</span></div>
+            <div class="board-list large" id="board-cmd-list"></div>
+          </article>
+          <article class="card board-card tall">
+            <div class="card-head"><div><h2>技能排行榜</h2><div class="card-sub">load_skill 加载次数</div></div><span class="head-total mono" id="board-skill-total">—</span></div>
+            <div class="board-list large" id="board-skill-list"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- ═══════════ 构成 + 会话 ═══════════ -->
+      <section class="overview-only">
+        <div class="grid grid-context">
+          <article class="card composition-card">
+            <div class="card-head">
+              <div><h2>Context Composition</h2><div class="card-sub">所选范围内计费 Token 去了哪里</div></div>
+            </div>
+            <div class="comp-bar" id="comp-bar"></div>
+            <div class="comp-list" id="comp-list"></div>
+            <div class="comp-ws" id="comp-ws"></div>
+            <p class="foot-note">口径：usage 自报的 Input / CacheRead / CacheWrite / Reasoning / Output。<br/>工具定义、技能正文等「提示词内部构成」没有落盘，不做估算。</p>
+          </article>
+
+          <article class="card sessions-card">
+            <div class="card-head sessions-head">
+              <div><h2>会话</h2><div class="card-sub" id="sessions-sub">按最近活动排序</div></div>
+              <div class="sessions-tools">
+                <input class="search" id="session-search" type="search" placeholder="搜索会话 / 工作区" />
+                <select id="session-sort" class="select-inline">
+                  <option value="recent">最近活动</option>
+                  <option value="tokens">Token 大小</option>
+                  <option value="context">上下文大小</option>
+                  <option value="cost">花费</option>
+                  <option value="duration">时长</option>
+                  <option value="workspace">按工作区分组</option>
+                </select>
+              </div>
+            </div>
+            <div class="session-grid" id="session-grid"></div>
+            <button class="more-btn" id="session-more" hidden>显示更多</button>
+          </article>
+        </div>
+      </section>
+
+      <footer class="page-foot">
+        <span>数据源：<code>~/.go-code/metrics.jsonl</code> · <code>~/.go-code/events/**.jsonl</code></span>
+        <span id="foot-index">事件索引 —</span>
+      </footer>
+    </main>
+  </div>
+
+  <!-- 会话详情抽屉 -->
+  <div class="drawer-scrim" id="drawer-scrim" hidden></div>
+  <aside class="drawer" id="drawer" hidden aria-label="会话详情">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-kicker">SESSION</div>
+        <h3 id="drawer-title">—</h3>
+        <div class="drawer-path mono" id="drawer-path">—</div>
+      </div>
+      <button class="icon-btn" id="drawer-close" title="关闭">✕</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <!-- 设置 -->
+  <div class="modal-scrim" id="settings-scrim" hidden></div>
+  <div class="modal" id="settings-modal" hidden role="dialog" aria-label="插件设置">
+    <div class="modal-head">
+      <h3>插件设置</h3>
+      <button class="icon-btn" id="settings-close" title="关闭">✕</button>
+    </div>
+    <div class="modal-body">
+      <label class="field">
+        <span>默认时间范围</span>
+        <select id="set-range">
+          <option value="today">今天</option>
+          <option value="7">近 7 天</option>
+          <option value="30">近 30 天</option>
+          <option value="all">全部</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>货币</span>
+        <div class="field-row">
+          <select id="set-currency">
+            <option value="USD">USD ($)</option>
+            <option value="CNY">CNY (¥)</option>
+          </select>
+          <input id="set-rate" type="number" min="0.01" step="0.01" value="7.2" title="USD → CNY 汇率" />
+        </div>
+      </label>
+      <label class="field">
+        <span>榜单条数</span>
+        <select id="set-board">
+          <option value="8">8 条</option>
+          <option value="12" selected>12 条</option>
+          <option value="20">20 条</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>自动刷新</span>
+        <select id="set-refresh">
+          <option value="0">关闭</option>
+          <option value="15">15 秒</option>
+          <option value="30" selected>30 秒</option>
+          <option value="60">60 秒</option>
+        </select>
+      </label>
+      <div class="field">
+        <span>事件索引</span>
+        <button class="ghost-btn" id="clear-cache">重建索引（约 2s）</button>
+        <p class="hint" id="cache-hint">首次打开会扫描事件日志；之后只追加增量。</p>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="ghost-btn" id="settings-cancel">取消</button>
+      <button class="primary-btn" id="settings-save">保存</button>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
