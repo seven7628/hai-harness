@@ -12,6 +12,8 @@ import {
   primaryProgram,
   rangeOf,
   aggregateEvents,
+  usageTotalsOf,
+  isSubagentStart,
 } from './server.mjs'
 
 function metric({ ts = '2026-11-25T10:00:00-08:00', input = 1000, output = 100, cacheRead = 0, cacheWrite = 0, reasoning = 0, sem = 'protocol:openai', provider = 'p', model = 'm', sid = 's1', ws = '/w', kind = 'call', cost = null } = {}) {
@@ -48,6 +50,15 @@ test('exclusive 语义：总输入 = input + cacheRead + cacheWrite', () => {
   assert.equal(e.total, 1150)
 })
 
+test('SubAgent usage 汇总遵守 inclusive/exclusive 与推理拆分', () => {
+  const inc = usageTotalsOf({ Input: 1000, Output: 100, CacheRead: 800, CacheWrite: 50, Reasoning: 40, InputSemantics: 'protocol:openai' })
+  assert.equal(inc.tokens, 1100)
+  assert.equal(inc.uncachedInput, 150)
+  const exc = usageTotalsOf({ Input: 200, Output: 100, CacheRead: 800, CacheWrite: 50, Reasoning: 40, InputSemantics: 'protocol:anthropic' })
+  assert.equal(exc.tokens, 1150)
+  assert.equal(exc.uncachedInput, 200)
+})
+
 test('推理是 Output 的拆分，不重复加总', () => {
   const e = metric({ output: 100, reasoning: 40 })
   assert.equal(e.total, 1100)
@@ -66,6 +77,14 @@ test('无价行标记 unpriced（成本 0 不等于免费）', () => {
   const e = metric({ provider: 'unknown', model: 'nope', cost: { Total: 0, Priced: false, Source: 'none' } })
   assert.equal(e.priced, false)
   assert.equal(e.costUsd, 0)
+})
+
+test('SubAgent 判据：tooltask 是后台工具任务，不是子智能体', () => {
+  assert.equal(isSubagentStart({ depth: 0, task_id: 'tooltask-abc' }), false)
+  assert.equal(isSubagentStart({ depth: 0, task_id: 'task-abc' }), true)
+  assert.equal(isSubagentStart({ depth: 1 }), true)
+  assert.equal(isSubagentStart({ depth: 0, parent_run_id: 'r1' }), true)
+  assert.equal(isSubagentStart({ depth: 0 }), false)
 })
 
 test('命令按派发取主程序：管道/&&/cd 前缀不重复计数', () => {
@@ -110,8 +129,43 @@ function fixtureIndex() {
         workspace: '/w',
         title: '测试会话',
         days: { [day]: bucket },
-        firstTs: Date.parse('2026-11-25T10:00:00-08:00'),
-        lastTs: Date.parse('2026-11-25T10:10:00-08:00'),
+        agents: {
+          'task-demo': {
+            key: 'task-demo',
+            taskId: 'task-demo',
+            name: '勘探子任务',
+            tool: 'agent_spawn',
+            depth: 1,
+            parentTaskId: '',
+            firstTs: Date.parse('2026-11-25T10:01:00-08:00'),
+            lastTs: Date.parse('2026-11-25T10:03:00-08:00'),
+            status: 'completed',
+            models: { m: 1 },
+            runs: {
+              'r-demo': {
+                runId: 'r-demo',
+                startTs: Date.parse('2026-11-25T10:01:00-08:00'),
+                endTs: Date.parse('2026-11-25T10:03:00-08:00'),
+                durationMs: 120000,
+                finish: 'stop',
+                status: 'completed',
+                model: 'm',
+                llmCalls: 2,
+                tokens: 1100,
+                input: 1000,
+                output: 100,
+                reasoning: 40,
+                cacheRead: 800,
+                cacheWrite: 0,
+                uncachedInput: 200,
+                costUsd: 0,
+              },
+            },
+            tools: { bash: { calls: 2, errors: 1, ms: 1000, last: Date.parse('2026-11-25T10:02:00-08:00') } },
+            llmCalls: 2,
+          },
+        },
+        runAgent: { 'r-demo': 'task-demo' },
         pendingTools: {},
         pendingLLM: {},
       },
@@ -136,6 +190,16 @@ test('buildReport：KPI / 构成 / 工具筛选 / 会话标题', () => {
   assert.equal(report.kpi.tokens, 1100 + 550 + 330)
   assert.equal(report.kpi.cacheHit, 900 / 1800)
   assert.equal(report.kpi.activeMs, 6 * 60_000) // s1 5m + 末尾 30s，s2 30s，中间隔 30s
+  assert.equal(report.kpi.subagentCount, 1)
+  assert.equal(report.kpi.subagentRuns, 1)
+  assert.equal(report.kpi.subagentTokens, 1100)
+  assert.equal(report.kpi.subagentShare, 1100 / 1980)
+  assert.equal(report.subagents[0].name, '勘探子任务')
+  assert.equal(report.subagents[0].toolCalls, 2)
+  assert.equal(report.subagents[0].errors, 1)
+  assert.equal(report.subagents[0].sessionTitle, 'AI 标题')
+  assert.equal(report.sessions.find((s) => s.id === 's1').subagentCount, 1)
+  assert.equal(report.sessions.find((s) => s.id === 's1').subagents[0].status, 'completed')
   assert.equal(report.models[0].calls, 2)
   assert.equal(report.sessions.find((s) => s.id === 's1').title, 'AI 标题')
   assert.equal(report.tools.find((t) => t.name === 'bash').calls, 3)
@@ -154,6 +218,28 @@ test('buildReport：KPI / 构成 / 工具筛选 / 会话标题', () => {
   // s1 用过 read_file；s2 没有 → 只剩 s1 的两次调用
   assert.equal(filtered.kpi.sessions, 1)
   assert.equal(filtered.kpi.calls, 2)
+
+  const byAgent = buildReport({
+    entries,
+    index: fixtureIndex(),
+    titles: {},
+    range: '7',
+    agent: 'task-demo',
+    now: new Date(2026, 10, 25, 12, 0, 0),
+  })
+  assert.equal(byAgent.kpi.sessions, 1)
+  assert.equal(byAgent.sessions[0].id, 's1')
+  assert.equal(byAgent.kpi.subagentCount, 1)
+
+  const byMissingAgent = buildReport({
+    entries,
+    index: fixtureIndex(),
+    titles: {},
+    range: '7',
+    agent: 'task-nope',
+    now: new Date(2026, 10, 25, 12, 0, 0),
+  })
+  assert.equal(byMissingAgent.kpi.sessions, 0)
 })
 
 test('今天：KPI 只算今天，图表仍给近 7 天上下文', () => {

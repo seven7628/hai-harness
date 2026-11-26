@@ -189,6 +189,17 @@
             <div class="board-list compact" id="cmds-list"></div>
           </article>
         </div>
+
+        <article class="card subagent-card">
+          <div class="card-head">
+            <div>
+              <h2>SubAgent</h2>
+              <div class="card-sub" id="subagent-sub">子智能体运行（agent_spawn / subagent_explore）</div>
+            </div>
+            <div class="subagent-summary" id="subagent-summary">—</div>
+          </div>
+          <div class="subagent-grid" id="subagent-list"></div>
+        </article>
       </section>
 
       <!-- ═══════════ 排行榜页 ═══════════ -->
@@ -216,6 +227,10 @@
           <article class="card board-card tall">
             <div class="card-head"><div><h2>技能排行榜</h2><div class="card-sub">load_skill 加载次数</div></div><span class="head-total mono" id="board-skill-total">—</span></div>
             <div class="board-list large" id="board-skill-list"></div>
+          </article>
+          <article class="card board-card tall" style="grid-column: 1 / -1">
+            <div class="card-head"><div><h2>SubAgent 排行榜</h2><div class="card-sub">按 Token · 运行次数 · 工具调用 · 状态</div></div><span class="head-total mono" id="board-agent-total">—</span></div>
+            <div class="board-list large" id="board-agent-list"></div>
           </article>
         </div>
       </section>

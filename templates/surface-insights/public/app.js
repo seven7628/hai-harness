@@ -35,6 +35,7 @@ const state = {
   tool: '',
   cmd: '',
   skill: '',
+  agent: '',
   report: null,
   loading: false,
   error: '',
@@ -148,6 +149,7 @@ function query() {
   if (state.tool) p.set('tool', state.tool)
   if (state.cmd) p.set('cmd', state.cmd)
   if (state.skill) p.set('skill', state.skill)
+  if (state.agent) p.set('agent', state.agent)
   return p
 }
 
@@ -197,6 +199,7 @@ function render() {
   renderBoardCard('skills-list', r.skills, 'skill', state.settings.board)
   renderBoardCard('tools-list', r.tools, 'tool', state.settings.board)
   renderBoardCard('cmds-list', r.commands, 'cmd', state.settings.board)
+  renderSubagents(r)
   renderHeat(r)
   renderComposition(r)
   renderSessions(r)
@@ -236,7 +239,7 @@ function renderKpis(r) {
   $('kpi-hit').textContent = k.input > 0 ? fmtPct(k.cacheHit, 1) : '—'
   $('kpi-hit-sub').textContent = `缓存读取 ${fmtTokens(k.cacheRead)}`
   $('kpi-calls').textContent = String(k.calls)
-  $('kpi-calls-sub').textContent = `平均 ${fmtTokens(k.avgTokensPerCall)} Token / 次`
+  $('kpi-calls-sub').textContent = `平均 ${fmtTokens(k.avgTokensPerCall)} Token / 次${k.subagentCount ? ` · 子代理 ${k.subagentCount} 个` : ''}`
   $('kpi-active').textContent = fmtDur(k.activeMs)
   $('kpi-active-sub').textContent = k.hasEvents ? '并行会话已合并 · 间隔 ≤5 分钟' : '事件索引尚未覆盖'
 }
@@ -420,6 +423,62 @@ function boardRowHtml(kind, item, index, max, large) {
   </button>`
 }
 
+function agentStatusLabel(status) {
+  return status === 'running' ? '运行中' : status === 'completed' ? '已完成' : status === 'failed' ? '失败' : status === 'aborted' ? '已中断' : status || '未知'
+}
+
+function agentRowHtml(item, index, max, large) {
+  const active = state.agent === item.key
+  const st = item.status || 'running'
+  const name = item.name || item.taskId || item.key
+  return `<button class="board-row agent-row${active ? ' active' : ''}" data-kind="agent" data-name="${escAttr(item.key)}" title="${escAttr(`${name} · ${item.taskId || item.key} · ${item.sessionTitle || ''}`)}">
+    <span class="rank">${String(index + 1).padStart(2, '0')}</span>
+    <span class="b-main">
+      <span class="b-name"><i class="st-dot st-${escAttr(st)}"></i><code>${esc(name)}</code><span class="prov">${esc(item.tool || 'subagent')}</span></span>
+      <span class="b-sub">${agentStatusLabel(st)} · ${esc(item.sessionTitle || '未知会话')} · ${item.runs} 次运行 · ${item.toolCalls} 工具${item.errors ? ` · ${item.errors} 失败` : ''}</span>
+      <span class="b-row-bar"><i style="width:${Math.max(2, (item.tokens / max) * 100)}%"></i></span>
+    </span>
+    <span class="b-val"><b>${fmtTokens(item.tokens)}</b><span>${fmtDur(item.durationMs)}</span></span>
+  </button>`
+}
+
+function renderSubagents(r) {
+  const list = r.subagents || []
+  const k = r.kpi
+  const el = $('subagent-list')
+  const max = Math.max(1, ...list.map((x) => x.tokens))
+  if (!list.length) {
+    el.innerHTML = '<div class="empty-mini" style="grid-column:1/-1">这个范围没有 SubAgent 运行记录</div>'
+  } else {
+    el.innerHTML = list.slice(0, Math.max(6, state.settings.board)).map((x, i) => agentRowHtml(x, i, max, false)).join('')
+  }
+  const totalRuns = list.reduce((n, x) => n + x.runs, 0)
+  const totalTokens = list.reduce((n, x) => n + x.tokens, 0)
+  const countText = state.agent ? `筛选 <b>${k.subagentCount}</b> / 共 ${list.length}` : `共 <b>${list.length}</b>`
+  $('subagent-summary').innerHTML =
+    `<span>${countText} 个</span>` +
+    `<span><b>${k.subagentRuns}</b> 次运行</span>` +
+    `<span><b>${fmtTokens(k.subagentTokens)}</b> tokens</span>` +
+    (k.tokens > 0 ? `<span>占 <b>${fmtPct(k.subagentShare)}</b></span>` : '') +
+    `<span>完成 <b>${k.subagentCompleted}</b> · 中断 <b>${k.subagentFailed}</b></span>`
+  $('subagent-sub').textContent = `子智能体运行 · 全窗口 ${list.length} 个 / ${totalRuns} 次运行 · 合计 ${fmtTokens(totalTokens)} tokens`
+  $('subagent-sub').title = 'Token 取 agent_end.usage（运行自报）；它是总量里的切片，不与主会话相加。'
+}
+
+function renderAgentsBoard(r) {
+  const el = $('board-agent-list')
+  if (!el) return
+  const list = r.subagents || []
+  if (!list.length) {
+    el.innerHTML = '<div class="empty-mini">这个范围没有 SubAgent 记录</div>'
+  } else {
+    const max = Math.max(1, ...list.map((x) => x.tokens))
+    el.innerHTML = list.slice(0, 50).map((x, i) => agentRowHtml(x, i, max, true)).join('')
+  }
+  const total = list.reduce((n, x) => n + x.tokens, 0)
+  $('board-agent-total').textContent = `${list.length} 个 · ${fmtTokens(total)}`
+}
+
 function renderBoardCard(id, list, kind, limit) {
   const el = $(id)
   if (!el) return
@@ -447,6 +506,7 @@ function renderBoardsPage(r) {
   board('board-tool-list', r.tools, 'tool')
   board('board-cmd-list', r.commands, 'cmd')
   board('board-skill-list', r.skills, 'skill')
+  renderAgentsBoard(r)
   $('board-model-total').textContent = `${r.models.length} 个模型`
   $('board-tool-total').textContent = `${r.tools.length} 个工具`
   $('board-cmd-total').textContent = `${r.commands.length} 个程序`
@@ -456,7 +516,8 @@ function renderBoardsPage(r) {
     <div><b>${fmtTokens(k.tokens)}</b>Tokens</div>
     <div><b>${fmtMoney(k.costUsd)}</b>花费</div>
     <div><b>${k.calls}</b>调用</div>
-    <div><b>${k.sessions}</b>会话</div>`
+    <div><b>${k.sessions}</b>会话</div>
+    <div><b>${fmtTokens(k.subagentTokens)}</b>SubAgent</div>`
 }
 
 // ── 热力图 ───────────────────────────────────────────────────────────────────
@@ -570,6 +631,7 @@ function sessionCardHtml(s, max) {
       ${s.modelMain ? `<span class="chip">${esc(shortModel(s.modelMain))}</span>` : ''}
       ${s.topTools[0] ? `<span class="chip">${esc(s.topTools[0].name)} ×${s.topTools[0].calls}</span>` : ''}
       ${s.topSkills[0] ? `<span class="chip">${esc(s.topSkills[0].name)}</span>` : ''}
+      ${s.subagentCount ? `<span class="chip">子代理 ×${s.subagentCount}</span>` : ''}
     </span>
     <span class="session-bar"><i style="width:${Math.max(2, (s.tokens / max) * 100)}%"></i></span>
     <span class="session-foot"><span>${fmtDur(s.durationMs)}</span><span>${fmtRelative(s.lastTs)}</span></span>
@@ -606,9 +668,11 @@ function renderSessions(r) {
       ? `含命令 ${state.cmd} · ${all.length} 个会话`
       : state.skill
         ? `含技能 ${state.skill} · ${all.length} 个会话`
-        : state.model
-          ? `模型 ${shortModel(state.model)} · ${all.length} 个会话`
-          : state.sort === 'workspace'
+        : state.agent
+          ? `含子代理 ${(state.report?.subagents || []).find((x) => x.key === state.agent)?.name || state.agent} · ${all.length} 个会话`
+          : state.model
+            ? `模型 ${shortModel(state.model)} · ${all.length} 个会话`
+            : state.sort === 'workspace'
             ? `按工作区分组 · ${all.length} 个会话`
             : `${all.length} 个会话 · 点击卡片看详情`
   $('sessions-sub').textContent = sub
@@ -647,6 +711,8 @@ function renderSelected() {
   const total = comps.reduce((a, x) => a + x.tokens, 0) || 1
   const topTools = s.topTools || []
   const maxTool = Math.max(1, ...topTools.map((t) => t.calls))
+  const subs = s.subagents || []
+  const shownSubs = subs.slice(0, 8)
   $('drawer-body').innerHTML = `
     <div class="drawer-stats">
       <div class="drawer-stat"><span>TOKENS</span><b>${fmtTokens(s.tokens)}</b></div>
@@ -680,6 +746,22 @@ function renderSelected() {
       }
     </div>
     <div class="drawer-section">
+      <h4>SUBAGENT（${subs.length}）</h4>
+      ${
+        subs.length
+          ? shownSubs
+              .map(
+                (a) => `<button class="drawer-bar-row agent-drawer-row" data-agent="${escAttr(a.key)}" title="点击按这个 SubAgent 筛选">
+                <span><i class="st-dot st-${escAttr(a.status || 'running')}" style="margin-right:5px"></i>${esc(a.name)}</span>
+                <span>${agentStatusLabel(a.status)} · ${fmtTokens(a.tokens)} · ${fmtDur(a.durationMs)}</span>
+              </button>`,
+              )
+              .join('')
+          : '<div class="empty-mini">没有 SubAgent 事件</div>'
+      }
+      ${subs.length > shownSubs.length ? `<button class="more-btn" id="drawer-more-subagents">还有 ${subs.length - shownSubs.length} 个 · 查看排行榜</button>` : ''}
+    </div>
+    <div class="drawer-section">
       <h4>命令 / 技能</h4>
       ${
         s.topCmds?.length || s.topSkills?.length
@@ -701,6 +783,15 @@ function renderSelected() {
       <button class="ghost-btn" id="copy-session">复制会话 ID</button>
       <button class="ghost-btn" id="copy-summary">复制摘要</button>
     </div>`
+  $('drawer-body').querySelectorAll('[data-agent]').forEach((b) => {
+    b.onclick = () => {
+      const key = b.dataset.agent
+      closeSession()
+      setFilter('agent', key)
+    }
+  })
+  const moreSubs = $('drawer-more-subagents')
+  if (moreSubs) moreSubs.onclick = () => { closeSession(); location.hash = '#/leaderboards' }
   $('copy-session').onclick = () => copyText(s.id)
   $('copy-summary').onclick = () =>
     copyText(
@@ -725,6 +816,10 @@ function renderActiveFilters() {
   if (state.tool) chips.push({ key: 'tool', label: `工具 · ${state.tool}` })
   if (state.cmd) chips.push({ key: 'cmd', label: `命令 · ${state.cmd}` })
   if (state.skill) chips.push({ key: 'skill', label: `技能 · ${state.skill}` })
+  if (state.agent) {
+    const a = (state.report?.subagents || []).find((x) => x.key === state.agent)
+    chips.push({ key: 'agent', label: `SubAgent · ${a?.name || state.agent}` })
+  }
   $('active-filters').innerHTML = chips
     .map((c) => `<span class="chip-filter">${esc(c.label)}<button data-clear="${c.key}" title="清除">×</button></span>`)
     .join('')
@@ -863,7 +958,7 @@ function bind() {
     void load()
   })
 
-  for (const id of ['model-list', 'skills-list', 'tools-list', 'cmds-list', 'board-model-list', 'board-tool-list', 'board-cmd-list', 'board-skill-list']) {
+  for (const id of ['model-list', 'skills-list', 'tools-list', 'cmds-list', 'subagent-list', 'board-model-list', 'board-tool-list', 'board-cmd-list', 'board-skill-list', 'board-agent-list']) {
     $(id)?.addEventListener('click', (e) => {
       const row = e.target.closest('[data-kind]')
       if (!row) return

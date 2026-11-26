@@ -16,6 +16,7 @@
 | Token 统计 | usage 口径的 Token 构成环 |
 | 耗时统计 | 模型等待 vs 工具执行的累计时长、输出 tok/s |
 | 模型排行榜 | 按 Token 排序，附调用数、命中率、花费；可点选筛选 |
+| SubAgent | 子智能体（agent_spawn / subagent_explore）按 Token/运行/工具/状态排序；可点选筛选；会话详情列出该会话的子代理 |
 | Context Composition | 所选范围的计费 Token 去了哪里 |
 | 会话卡片 | 每个会话的 Token/花费/调用/时长/模型/工具；搜索、排序、按工作区分组、看详情 |
 
@@ -47,6 +48,11 @@ Node 程序，可以只读这些本机文件。manifest 里**没有声明任何�
     `~/.go-code/cache/context-insights/events-index-v1.json`（版本化，口径变了会重扫）。
 - **活跃时长**：同一会话相邻两次调用间隔 ≤5 分钟算作活动，并**合并所有会话的重叠区间**
   —— 不是 Σ(last-first)（并行子 agent 会重复计时）。
+- **SubAgent**：同一条事件流里 `agent_start.depth>0 / task_id=task-* / parent_run_id`
+  的运行为子智能体；按 `task_id` 聚合、按 run 明细求和（多次 resume 不丢）。
+  Token/成本取 `agent_end.usage`（运行自报），工具按 `agent_task_id`/`run_id` 归属。
+  `tooltask-*` 是后台工具任务，**不是** SubAgent，已排除。
+  注意：SubAgent 的 Token 已经包含在总量里，卡片上的占比是「切片」不是可加的第五段。
 - **会话标题**：`titles_manual.json` > `titles.json` > 首条用户文本截断 > `会话 <id 后缀>`。
 - 不估算「工具定义/技能正文占多少 token」这类没有落盘的数据；构成环只展示 usage 自报的量。
 

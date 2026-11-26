@@ -231,6 +231,20 @@ button.board-row:hover { background: rgba(255, 255, 255, 0.025); }
 .board-row.slim { grid-template-columns: 16px minmax(0, 1fr) auto auto; }
 .empty-mini { padding: 18px 4px; color: var(--dim); font-size: 11px; text-align: center; }
 
+/* ── SubAgent ─────────────────────────────────────────── */
+.subagent-card { margin-top: 10px; }
+.subagent-summary { display: flex; align-items: baseline; justify-content: flex-end; gap: 12px; flex-wrap: wrap; font: 10px/1.4 var(--mono); color: var(--dim); }
+.subagent-summary b { color: var(--fg); font-weight: 600; }
+.subagent-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 20px; margin-top: 5px; }
+.subagent-grid .board-row { padding: 5px 0; }
+.st-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); flex: none; display: inline-block; }
+.st-running { background: var(--amber); box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.12); }
+.st-completed { background: var(--green); }
+.st-failed { background: var(--red); }
+.st-aborted { background: #6b7280; }
+.agent-row .b-name code { font-size: 11px; }
+.agent-row .b-name .prov { max-width: 80px; overflow: hidden; text-overflow: ellipsis; }
+
 /* ── heatmap ──────────────────────────────────────────── */
 .heat-card { display: flex; flex-direction: column; }
 .heat-months { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 3px; margin: 12px 0 4px 19px; font: 8.5px/1 var(--mono); color: var(--dim); }
@@ -334,6 +348,9 @@ body[data-route="leaderboards"] .boards-page { display: block; }
 .drawer-bar-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .drawer-bar-row .mini-track { grid-column: 1 / -1; height: 3px; background: #1b1f23; border-radius: 2px; overflow: hidden; min-width: 0; }
 .drawer-bar-row .mini-track i { display: block; height: 100%; background: var(--teal); }
+.agent-drawer-row { border: 0; background: transparent; padding: 3px 0; width: 100%; text-align: left; cursor: pointer; }
+.agent-drawer-row:hover { color: var(--fg); }
+.agent-drawer-row .st-dot { vertical-align: middle; }
 .drawer-id { display: flex; gap: 6px; align-items: center; margin-top: 14px; font: 9.5px/1 var(--mono); color: var(--dim); }
 .drawer-id code { color: var(--muted); font-size: 9.5px; background: #0f1114; border: 1px solid var(--line-soft); border-radius: 5px; padding: 4px 6px; }
 .drawer-actions { display: flex; gap: 7px; margin-top: 16px; }
@@ -382,6 +399,7 @@ body[data-route="leaderboards"] .boards-page { display: block; }
   .kpi-card { min-height: 92px; }
   .kpi-value { font-size: 23px; }
   .grid-2, .grid-4 { grid-template-columns: 1fr; }
+  .subagent-grid { grid-template-columns: 1fr; }
   .session-grid { grid-template-columns: 1fr; max-height: 520px; }
   .legend { max-width: 100%; justify-content: flex-start; }
   .boards-hero { flex-direction: column; align-items: flex-start; }

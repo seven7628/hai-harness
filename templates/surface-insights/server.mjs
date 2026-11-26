@@ -306,7 +306,7 @@ export function loadTitles(dataDir = goCodeDir()) {
 // ── 事件索引 ────────────────────────────────────────────────────────────────
 // 每个事件文件一条记录：offset 之后的增量只解析一次；days 是按自然日的可加聚合。
 // 目标：首次 400MB 扫描 ~2s，之后打开页面 <100ms（只 merge 内存索引）。
-const INDEX_VERSION = 2
+const INDEX_VERSION = 4
 const SHELL_BUILTINS = new Set([
   'cd', 'echo', 'printf', 'export', 'unset', 'set', 'source', '.', 'true', 'false', 'test', '[', ']',
   'if', 'then', 'else', 'elif', 'fi', 'for', 'do', 'done', 'while', 'until', 'case', 'esac', 'return',
@@ -332,9 +332,159 @@ function emptyFileEntry(fp, sessionId, workspaceKey) {
     firstTs: 0,
     lastTs: 0,
     days: {},
+    agents: {},
+    runAgent: {},
     pendingTools: {},
     pendingLLM: {},
   }
+}
+
+// ── SubAgent 运行（run）索引 ────────────────────────────────────────────────
+// 事件日志里子智能体与主会话共用同一个 session 文件：靠 agent_start 的 depth / task_id /
+// parent_run_id 区分。一个 task 可以有多次 run（resume/重试），所以按「task 聚合、run 明细」存。
+//
+// 口径：token/成本取 agent_end.usage（该次运行的自报聚合）；工具/LLM 轮次按
+// agent_task_id / run_id 归属。指标看板的总量仍以 metrics.jsonl 为准，SubAgent 只做拆分。
+function emptyAgent(key, patch = {}) {
+  return {
+    key,
+    taskId: patch.taskId || (String(key).startsWith('task-') ? key : ''),
+    name: patch.name || '',
+    tool: patch.tool || '',
+    depth: Number(patch.depth) || 0,
+    parentTaskId: patch.parentTaskId || '',
+    firstTs: 0,
+    lastTs: 0,
+    status: 'running',
+    models: {},
+    runs: {},
+    tools: {},
+    llmCalls: 0,
+  }
+}
+
+function ensureAgent(ent, key, patch = {}) {
+  if (!key) return null
+  let a = ent.agents[key]
+  if (!a) a = ent.agents[key] = emptyAgent(key, patch)
+  if (patch.name && !a.name) a.name = patch.name
+  if (patch.tool && !a.tool) a.tool = patch.tool
+  if (patch.depth && !a.depth) a.depth = patch.depth
+  if (patch.parentTaskId && !a.parentTaskId) a.parentTaskId = patch.parentTaskId
+  if (patch.firstTs && (!a.firstTs || patch.firstTs < a.firstTs)) a.firstTs = patch.firstTs
+  if (patch.lastTs && patch.lastTs > a.lastTs) a.lastTs = patch.lastTs
+  return a
+}
+
+export function usageTotalsOf(u) {
+  if (!u) return { tokens: 0, input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, uncachedInput: 0, costUsd: 0, priced: false }
+  const input = Number(u.Input || 0)
+  const output = Number(u.Output || 0)
+  const cacheRead = Number(u.CacheRead || 0)
+  const cacheWrite = Number(u.CacheWrite || 0)
+  const reasoning = Math.min(Number(u.Reasoning || 0), output)
+  const inclusive = isInclusive(u.InputSemantics)
+  const billedInput = inclusive ? input : input + cacheRead + cacheWrite
+  const uncachedInput = inclusive ? Math.max(0, input - cacheRead - cacheWrite) : input
+  const c = u.Cost || {}
+  return {
+    tokens: billedInput + output,
+    input: billedInput,
+    output,
+    reasoning,
+    cacheRead,
+    cacheWrite,
+    uncachedInput,
+    costUsd: Number(c.Total || 0) / 1e6,
+    priced: c.Priced !== false,
+  }
+}
+
+function finishStatus(reason) {
+  if (reason === 'error') return 'failed'
+  if (reason === 'abort') return 'aborted'
+  return 'completed'
+}
+
+function taskStatus(s) {
+  if (s === 'completed') return 'completed'
+  if (s === 'interrupted' || s === 'aborted') return 'aborted'
+  if (s === 'failed' || s === 'error') return 'failed'
+  return s || 'running'
+}
+
+/** 一次 agent_start 是否属于子智能体（深度 >0、有 task_id 或 parent_run_id）。 */
+export function isSubagentStart(d) {
+  const taskId = String(d.task_id || '')
+  // tooltask-* 是「后台工具任务」不是 SubAgent；混进来会把 bash 后台化也算成子智能体。
+  if (taskId.startsWith('tooltask-')) return false
+  return Number(d.depth || 0) > 0 || taskId.startsWith('task-') || !!String(d.parent_run_id || '').trim()
+}
+
+/** run 与窗口有交集（长任务跨窗口时不能因为 startTs 在窗口前就整条消失）。 */
+function overlapsRange(start, end, from, to) {
+  if (!start) return false
+  const e = end || start
+  if (from && e < from.getTime()) return false
+  if (to && start >= to.getTime()) return false
+  return true
+}
+
+/** 把一次 run 的用量/工具聚合成看板行；窗口按 run 与 [from,to) 的交集过滤。 */
+function summarizeAgent(a, from, to) {
+  const allRuns = Object.values(a.runs || {})
+  const runs = allRuns.filter((r) => Number.isFinite(r.startTs) && overlapsRange(r.startTs, r.endTs || a.lastTs, from, to))
+  const seedTs = Number.isFinite(a.firstTs) ? a.firstTs : 0
+  if (!runs.length && !(seedTs && overlapsRange(seedTs, a.lastTs, from, to))) return null
+  const out = {
+    key: a.key,
+    taskId: a.taskId || '',
+    name: a.name || a.taskId || a.key,
+    tool: a.tool || '',
+    status: a.status || 'running',
+    depth: a.depth || 0,
+    parentTaskId: a.parentTaskId || '',
+    runs: runs.length,
+    tokens: 0,
+    input: 0,
+    output: 0,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    uncachedInput: 0,
+    costUsd: 0,
+    llmCalls: runs.length ? 0 : a.llmCalls || 0,
+    durationMs: 0,
+    firstTs: 0,
+    lastTs: 0,
+    models: {},
+    tools: [],
+    toolCalls: 0,
+    errors: 0,
+  }
+  for (const r of runs) {
+    for (const k of ['tokens', 'input', 'output', 'reasoning', 'cacheRead', 'cacheWrite', 'uncachedInput', 'costUsd']) {
+      out[k] += Number(r[k] || 0)
+    }
+    out.llmCalls += Number(r.llmCalls || 0)
+    out.durationMs += Number(r.durationMs || 0)
+    if (!out.firstTs || r.startTs < out.firstTs) out.firstTs = r.startTs
+    const end = r.endTs || r.startTs
+    if (end > out.lastTs) out.lastTs = end
+    if (r.model) out.models[r.model] = (out.models[r.model] || 0) + 1
+  }
+  // 任务级工具：工具事件只带 last，不按 run 拆；有 run 落在窗口内就并入。
+  if (runs.length) {
+    out.tools = Object.entries(a.tools || {})
+      .map(([name, v]) => ({ name, calls: v.calls || 0, errors: v.errors || 0, ms: v.ms || 0, last: v.last || 0 }))
+      .sort((x, y) => y.calls - x.calls || y.last - x.last)
+    out.toolCalls = out.tools.reduce((n, t) => n + t.calls, 0)
+    out.errors = out.tools.reduce((n, t) => n + t.errors, 0)
+  }
+  if (!out.firstTs) out.firstTs = seedTs
+  if (!out.lastTs) out.lastTs = a.lastTs || seedTs
+  if (!out.durationMs && out.firstTs && out.lastTs) out.durationMs = Math.max(0, out.lastTs - out.firstTs)
+  return out
 }
 
 function bump(obj, name, patch) {
@@ -399,6 +549,9 @@ function handleEventLine(line, ent) {
   else if (line.includes('"event_type":"llm_end"')) kind = 'llm_end'
   else if (line.includes('"event_type":"user_inputs_consumed"')) kind = 'user'
   else if (line.includes('"event_type":"agent_start"')) kind = 'agent_start'
+  else if (line.includes('"event_type":"agent_end"')) kind = 'agent_end'
+  else if (line.includes('"event_type":"task_started"')) kind = 'task_started'
+  else if (line.includes('"event_type":"task_end"')) kind = 'task_end'
   if (!kind) return
 
   let d
@@ -409,13 +562,15 @@ function handleEventLine(line, ent) {
   }
   const ts = Date.parse(d.timestamp)
   if (!Number.isFinite(ts)) return
+  if (!ent.agents) ent.agents = {}
+  if (!ent.runAgent) ent.runAgent = {}
   if (d.workspace && !ent.workspace) ent.workspace = String(d.workspace)
   if (!ent.firstTs || ts < ent.firstTs) ent.firstTs = ts
   if (ts > ent.lastTs) ent.lastTs = ts
   if (kind === 'user' && !ent.title && Array.isArray(d.user_texts) && d.user_texts[0]) {
     ent.title = String(d.user_texts[0]).replace(/\s+/g, ' ').trim().slice(0, 80)
   }
-  if (kind === 'agent_start' && !ent.title && d.content) {
+  if (kind === 'agent_start' && !ent.title && d.content && !isSubagentStart(d)) {
     ent.title = String(d.content).replace(/\s+/g, ' ').trim().slice(0, 80)
   }
   const day = dayKey(ts)
@@ -425,7 +580,20 @@ function handleEventLine(line, ent) {
     const name = String(d.name || 'unknown')
     bucket.toolCalls += 1
     bump(bucket.tools, name, { ts })
-    if (d.id) ent.pendingTools[d.id] = { name, ts, day }
+    // SubAgent 归属：agent_task_id 是子任务 id；没有它时用 run_id 查（同步子运行）。
+    let agentKey = ''
+    if (d.agent_task_id && String(d.agent_task_id).startsWith('task-')) {
+      ensureAgent(ent, String(d.agent_task_id), { taskId: String(d.agent_task_id), firstTs: ts, lastTs: ts })
+      agentKey = String(d.agent_task_id)
+    } else if (d.run_id && ent.runAgent[d.run_id]) {
+      agentKey = ent.runAgent[d.run_id]
+    }
+    if (agentKey && ent.agents[agentKey]) {
+      const a = ent.agents[agentKey]
+      bump(a.tools, name, { ts })
+      a.lastTs = Math.max(a.lastTs || 0, ts)
+    }
+    if (d.id) ent.pendingTools[d.id] = { name, ts, day, agentKey }
     const args = parseArgs(d.arguments)
     if (name === 'bash') {
       const cmd = typeof args.command === 'string' ? args.command : typeof args.cmd === 'string' ? args.cmd : ''
@@ -439,6 +607,9 @@ function handleEventLine(line, ent) {
   }
   if (kind === 'tool_end') {
     const p = d.id ? ent.pendingTools[d.id] : null
+    const agentKey = p?.agentKey
+      || (d.agent_task_id && String(d.agent_task_id).startsWith('task-') && ent.agents[d.agent_task_id] ? String(d.agent_task_id) : '')
+      || (d.run_id ? ent.runAgent[d.run_id] || '' : '')
     if (p) {
       const ms = Math.max(0, ts - p.ts)
       const b = ent.days[p.day] || bucket
@@ -453,12 +624,30 @@ function handleEventLine(line, ent) {
       const t = bucket.tools[d.name]
       if (t) t.errors += 1
     }
+    if (agentKey && ent.agents[agentKey]) {
+      const a = ent.agents[agentKey]
+      const t = a.tools[String(d.name || (p && p.name) || 'unknown')]
+      if (t) {
+        if (p) t.ms += Math.max(0, ts - p.ts)
+        if (d.is_error) t.errors += 1
+      }
+      a.lastTs = Math.max(a.lastTs || 0, ts)
+    }
     return
   }
   if (kind === 'llm_start') {
     bucket.llmCalls += 1
     const rid = d.request_id || d.run_id || ''
     if (rid) ent.pendingLLM[rid] = { ts, day }
+    // 记在 run 上：SubAgent 的 LLM 轮次不跟主会话混在一起。
+    const agentKey = d.run_id ? ent.runAgent[d.run_id] : ''
+    if (agentKey && ent.agents[agentKey]) {
+      const a = ent.agents[agentKey]
+      const run = a.runs[d.run_id]
+      if (run) run.llmCalls = (run.llmCalls || 0) + 1
+      a.llmCalls = (a.llmCalls || 0) + 1
+      a.lastTs = Math.max(a.lastTs || 0, ts)
+    }
     return
   }
   if (kind === 'llm_end') {
@@ -469,6 +658,113 @@ function handleEventLine(line, ent) {
       b.llmMs += Math.max(0, ts - p.ts)
       delete ent.pendingLLM[rid]
     }
+    return
+  }
+
+  // ── SubAgent：agent_start / agent_end / task_started / task_end ──────────
+  if (kind === 'agent_start') {
+    if (!isSubagentStart(d)) return
+    const taskId = String(d.task_id || '')
+    const key = taskId || `run:${d.run_id}`
+    const a = ensureAgent(ent, key, {
+      taskId,
+      name: String(d.name || ''),
+      depth: d.depth,
+      parentTaskId: d.parent_task_id,
+      firstTs: ts,
+      lastTs: ts,
+    })
+    if (d.name && !a.name) a.name = String(d.name)
+    if (d.depth && !a.depth) a.depth = Number(d.depth)
+    if (d.parent_task_id && !a.parentTaskId) a.parentTaskId = String(d.parent_task_id)
+    a.lastTs = Math.max(a.lastTs || 0, ts)
+    const runId = String(d.run_id || key)
+    const run = a.runs[runId] || (a.runs[runId] = {
+      runId,
+      startTs: ts,
+      endTs: 0,
+      durationMs: 0,
+      finish: '',
+      status: 'running',
+      model: '',
+      llmCalls: 0,
+      tokens: 0,
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      uncachedInput: 0,
+      costUsd: 0,
+    })
+    if (!run.startTs) run.startTs = ts
+    if (d.model) {
+      run.model = String(d.model)
+      a.models[run.model] = (a.models[run.model] || 0) + 1
+    }
+    ent.runAgent[runId] = key
+    return
+  }
+  if (kind === 'agent_end') {
+    const taskId = String(d.task_id || '')
+    const key = taskId && !taskId.startsWith('tooltask-') ? taskId : d.run_id ? ent.runAgent[d.run_id] : ''
+    if (!key) return // 根运行 / 后台工具任务的 agent_end 不是 SubAgent
+    const a = ensureAgent(ent, key, { taskId, firstTs: ts, lastTs: ts })
+    const runId = String(d.run_id || key)
+    const run = a.runs[runId] || (a.runs[runId] = {
+      runId,
+      startTs: ts,
+      endTs: 0,
+      durationMs: 0,
+      finish: '',
+      status: 'running',
+      model: String(d.model || ''),
+      llmCalls: 0,
+      tokens: 0,
+      input: 0,
+      output: 0,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      uncachedInput: 0,
+      costUsd: 0,
+    })
+    run.endTs = ts
+    run.durationMs = Number(d.duration_ms) || Math.max(0, ts - (run.startTs || ts))
+    run.finish = String(d.finish_reason || '')
+    run.status = finishStatus(d.finish_reason)
+    const u = usageTotalsOf(d.usage)
+    for (const k of ['tokens', 'input', 'output', 'reasoning', 'cacheRead', 'cacheWrite', 'uncachedInput', 'costUsd']) {
+      run[k] = Number(u[k] || 0)
+    }
+    if (d.model) run.model = String(d.model)
+    a.status = run.status
+    a.lastTs = Math.max(a.lastTs || 0, ts)
+    if (!a.name) a.name = taskId || runId
+    return
+  }
+  if (kind === 'task_started') {
+    const taskId = String(d.task_id || '')
+    if (!taskId || taskId.startsWith('tooltask-')) return
+    const a = ensureAgent(ent, taskId, {
+      taskId,
+      name: String(d.name || ''),
+      tool: String(d.tool_name || ''),
+      firstTs: ts,
+      lastTs: ts,
+    })
+    if (d.name && !a.name) a.name = String(d.name)
+    if (d.tool_name) a.tool = String(d.tool_name)
+    a.status = 'running'
+    a.lastTs = Math.max(a.lastTs || 0, ts)
+    return
+  }
+  if (kind === 'task_end') {
+    const taskId = String(d.task_id || '')
+    if (!taskId || taskId.startsWith('tooltask-')) return
+    const a = ensureAgent(ent, taskId, { taskId, firstTs: ts, lastTs: ts })
+    a.status = taskStatus(d.status)
+    a.lastTs = Math.max(a.lastTs || 0, ts)
   }
 }
 
@@ -636,15 +932,38 @@ function mergeDay(target, day) {
  * 只 merge 已经索引的文件；workspace 过滤用 metrics 的 session→workspace 映射兜底。
  */
 export function aggregateEvents(index, from, to, { sessionWorkspace = new Map(), workspace = '' } = {}) {
-  const total = { llmMs: 0, llmCalls: 0, toolMs: 0, toolCalls: 0, tools: {}, cmds: {}, skills: {} }
+  const total = { llmMs: 0, llmCalls: 0, toolMs: 0, toolCalls: 0, tools: {}, cmds: {}, skills: {}, agents: new Map() }
   const sessions = new Map()
   const sessOf = (sid) => {
     let s = sessions.get(sid)
     if (!s) {
-      s = { sid, llmMs: 0, llmCalls: 0, toolMs: 0, toolCalls: 0, tools: {}, cmds: {}, skills: {}, firstTs: 0, lastTs: 0 }
+      s = { sid, llmMs: 0, llmCalls: 0, toolMs: 0, toolCalls: 0, tools: {}, cmds: {}, skills: {}, agents: new Map(), firstTs: 0, lastTs: 0 }
       sessions.set(sid, s)
     }
     return s
+  }
+  const mergeAgent = (dst, src) => {
+    if (!dst) return src
+    for (const k of ['runs', 'tokens', 'input', 'output', 'reasoning', 'cacheRead', 'cacheWrite', 'uncachedInput', 'costUsd', 'llmCalls', 'durationMs', 'toolCalls', 'errors']) {
+      dst[k] += Number(src[k] || 0)
+    }
+    if (!dst.firstTs || (src.firstTs && src.firstTs < dst.firstTs)) dst.firstTs = src.firstTs
+    if (src.lastTs > dst.lastTs) dst.lastTs = src.lastTs
+    for (const [model, n] of Object.entries(src.models || {})) dst.models[model] = (dst.models[model] || 0) + n
+    const tools = new Map((dst.tools || []).map((t) => [t.name, t]))
+    for (const t of src.tools || []) {
+      const cur = tools.get(t.name)
+      if (!cur) tools.set(t.name, { ...t })
+      else {
+        cur.calls += t.calls
+        cur.errors += t.errors
+        cur.ms += t.ms
+        if (t.last > cur.last) cur.last = t.last
+      }
+    }
+    dst.tools = [...tools.values()].sort((a, b) => b.calls - a.calls || b.last - a.last)
+    if (src.status && src.status !== 'running') dst.status = src.status
+    return dst
   }
   for (const ent of Object.values(index.files || {})) {
     if (!ent?.days) continue
@@ -664,10 +983,30 @@ export function aggregateEvents(index, from, to, { sessionWorkspace = new Map(),
       if (ent.lastTs > s.lastTs) s.lastTs = ent.lastTs
       if (ent.title && !s.title) s.title = ent.title
     }
-    const s = sessions.get(sid)
+    const hasAgents = Object.keys(ent.agents || {}).length > 0
+    let s = sessions.get(sid)
+    if (ent.title || hasAgents) s = sessOf(sid)
     if (s) {
       if (ent.title && !s.title) s.title = ent.title
       if (!s.workspace) s.workspace = ws
+    }
+    // SubAgent：一个 task 可跨多个 run，按 task 汇总（窗口按 run.startTs 过滤）。
+    for (const raw of Object.values(ent.agents || {})) {
+      const sum = summarizeAgent(raw, from, to)
+      if (!sum) continue
+      sum.sessionId = sid
+      sum.workspace = ws
+      const prev = total.agents.get(sum.key)
+      total.agents.set(sum.key, mergeAgent(prev, sum))
+      const sess = sessOf(sid)
+      const prevS = sess.agents.get(sum.key)
+      // 克隆一份：total 与 session 不能共享同一个可变对象（重复 key 合并时会互相污染）。
+      const copy = { ...sum, models: { ...sum.models }, tools: (sum.tools || []).map((t) => ({ ...t })) }
+      sess.agents.set(sum.key, mergeAgent(prevS, copy))
+      if (!sess.workspace) sess.workspace = ws
+      if (ent.title && !sess.title) sess.title = ent.title
+      if (!sess.firstTs || (sum.firstTs && sum.firstTs < sess.firstTs)) sess.firstTs = sum.firstTs
+      if (sum.lastTs > sess.lastTs) sess.lastTs = sum.lastTs
     }
   }
   for (const s of sessions.values()) {
@@ -745,6 +1084,7 @@ export function buildReport({
   tool = '',
   cmd = '',
   skill = '',
+  agent = '',
   now = new Date(),
 }) {
   const win = rangeOf(range, now)
@@ -763,13 +1103,14 @@ export function buildReport({
   const boardEntries = model ? rangeEntries.filter((e) => e.modelKey === model) : rangeEntries
 
   const filterSet = (() => {
-    if (!tool && !cmd && !skill) return null
+    if (!tool && !cmd && !skill && !agent) return null
     const set = new Set()
     for (const s of events.sessions.values()) {
       if (workspace && s.workspace && s.workspace !== workspace) continue
       if (tool && !s.tools[tool]) continue
       if (cmd && !s.cmds[cmd]) continue
       if (skill && !s.skills[skill]) continue
+      if (agent && !s.agents?.has(agent)) continue
       set.add(s.sid)
     }
     return set
@@ -821,10 +1162,12 @@ export function buildReport({
     s.evTools = ev.tools
     s.evCmds = ev.cmds
     s.evSkills = ev.skills
+    s.evAgents = ev.agents
     if (ev.title && !titles[s.id]) titles[s.id] = ev.title
     if (!s.workspace && ev.workspace) s.workspace = ev.workspace
   }
 
+  const subagentsOf = (s) => [...(s.evAgents?.values?.() || [])].sort((a, b) => b.tokens - a.tokens)
   const sessionRows = [...sessions.values()]
     .map((s) => {
       const models = [...s.models.entries()].sort((a, b) => b[1] - a[1])
@@ -863,9 +1206,75 @@ export function buildReport({
         llmMs: s.llmMs || 0,
         toolMs: s.toolMs || 0,
         toolCalls: s.toolCalls || 0,
+        subagentCount: subagentsOf(s).length,
+        subagentTokens: subagentsOf(s).reduce((n, a) => n + a.tokens, 0),
+        subagents: subagentsOf(s).map((a) => ({
+          key: a.key,
+          name: a.name,
+          status: a.status,
+          tokens: a.tokens,
+          runs: a.runs,
+          durationMs: a.durationMs,
+          toolCalls: a.toolCalls,
+          errors: a.errors,
+          modelMain: Object.entries(a.models || {}).sort((x, y) => y[1] - x[1])[0]?.[0] || '',
+        })),
       }
     })
     .sort((a, b) => b.lastTs - a.lastTs)
+
+  // ── SubAgent 汇总 / 榜单 ──
+  // 排行榜用全窗口（与工具/命令榜单同一条纪律：点一行能再换一行）；KPI 用筛选后的会话。
+  const subagents = [...events.total.agents.values()]
+    .map((a) => ({
+      key: a.key,
+      taskId: a.taskId,
+      name: a.name,
+      tool: a.tool,
+      status: a.status,
+      depth: a.depth,
+      parentTaskId: a.parentTaskId,
+      runs: a.runs,
+      llmCalls: a.llmCalls,
+      tokens: a.tokens,
+      input: a.input,
+      output: a.output,
+      reasoning: a.reasoning,
+      cacheRead: a.cacheRead,
+      cacheWrite: a.cacheWrite,
+      costUsd: a.costUsd,
+      durationMs: a.durationMs,
+      toolCalls: a.toolCalls,
+      errors: a.errors,
+      firstTs: a.firstTs,
+      lastTs: a.lastTs,
+      sessionId: a.sessionId,
+      sessionTitle: titles[a.sessionId] || events.sessions.get(a.sessionId)?.title || sessionTitleOf(a.sessionId),
+      workspace: a.workspace,
+      workspaceName: path.basename(a.workspace || '') || a.workspace,
+      models: a.models,
+      modelMain: Object.entries(a.models || {}).sort((x, y) => y[1] - x[1])[0]?.[0] || '',
+      topTools: (a.tools || []).slice(0, 3),
+    }))
+    .sort((a, b) => b.tokens - a.tokens || b.lastTs - a.lastTs)
+
+  const selectedAgentKeys = new Set()
+  let subagentTokens = 0
+  let subagentRuns = 0
+  for (const s of sessionRows) {
+    for (const a of s.subagents) {
+      // 按 SubAgent 筛选时，KPI 只算这一个；否则算筛选后会话里的全部子代理。
+      if (agent && a.key !== agent) continue
+      selectedAgentKeys.add(a.key)
+      subagentTokens += a.tokens
+      subagentRuns += a.runs
+    }
+  }
+  const selectedAgents = subagents.filter((a) => selectedAgentKeys.has(a.key))
+  const subagentStatus = { running: 0, completed: 0, failed: 0, aborted: 0 }
+  for (const a of selectedAgents) {
+    if (a.status in subagentStatus) subagentStatus[a.status] += 1
+  }
 
   // ── 每日序列（图表） ──
   const chartDays = (() => {
@@ -1042,7 +1451,7 @@ export function buildReport({
     meta: {
       generatedAt: Date.now(),
       range: { key: win.key, label: win.label, from: from ? from.toISOString() : null, to: to ? to.toISOString() : null },
-      filters: { workspace, model, tool, cmd, skill },
+      filters: { workspace, model, tool, cmd, skill, agent },
       dataDir: goCodeDir(),
       eventIndex: {
         files: Object.keys(index.files || {}).length,
@@ -1072,6 +1481,13 @@ export function buildReport({
       pricedCalls: priced,
       unpricedCalls: unpriced,
       avgTokensPerCall: totals.calls > 0 ? Math.round(totals.tokens / totals.calls) : 0,
+      subagentCount: selectedAgentKeys.size,
+      subagentRuns,
+      subagentTokens,
+      subagentShare: pct(subagentTokens, totals.tokens),
+      subagentRunning: subagentStatus.running,
+      subagentCompleted: subagentStatus.completed,
+      subagentFailed: subagentStatus.failed + subagentStatus.aborted,
     },
     series,
     chartModels: topModels,
@@ -1080,6 +1496,7 @@ export function buildReport({
     tools,
     commands,
     skills,
+    subagents,
     sessions: sessionRows,
     heat,
     workspaces,
@@ -1179,6 +1596,7 @@ export function createHandler({ dataDir = goCodeDir(), index: initialIndex, warm
           tool: u.searchParams.get('tool') || '',
           cmd: u.searchParams.get('cmd') || '',
           skill: u.searchParams.get('skill') || '',
+          agent: u.searchParams.get('agent') || '',
         })
         return json(res, 200, { ok: true, ...report })
       } catch (e) {
@@ -1232,9 +1650,10 @@ export function createHandler({ dataDir = goCodeDir(), index: initialIndex, warm
           tool: u.searchParams.get('tool') || '',
           cmd: u.searchParams.get('cmd') || '',
           skill: u.searchParams.get('skill') || '',
+          agent: u.searchParams.get('agent') || '',
         })
         const rows = [
-          ['session', 'title', 'workspace', 'tokens', 'input', 'output', 'reasoning', 'cache_read', 'cost_usd', 'calls', 'first', 'last', 'duration_ms', 'models', 'tools'],
+          ['session', 'title', 'workspace', 'tokens', 'input', 'output', 'reasoning', 'cache_read', 'cost_usd', 'calls', 'first', 'last', 'duration_ms', 'models', 'tools', 'subagents'],
           ...report.sessions.map((s) => [
             s.id,
             s.title,
@@ -1251,6 +1670,7 @@ export function createHandler({ dataDir = goCodeDir(), index: initialIndex, warm
             s.durationMs,
             s.models.map((m) => m.key).join(' '),
             s.topTools.map((t) => `${t.name}:${t.calls}`).join(' '),
+            s.subagents.map((a) => `${a.name}:${a.tokens}`).join(' '),
           ]),
         ]
         const csvCell = (v) => {

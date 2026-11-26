@@ -22,6 +22,7 @@
 | 技能 | `load_skill` 的 `name` | 加载次数、最近一次、涉及会话 |
 | 模型等待 / tok/s | `llm_start/llm_end` | 按 `request_id` 配对；输出 tok/s = Output / llm 秒 |
 | 活跃时长 | metrics 时间戳 | 相邻调用间隔 ≤5 分钟成段，**合并所有会话重叠**；不是 Σ(last-first) |
+| SubAgent | `agent_start/end`、`task_started/end`、`agent_task_id` | 按 task_id 聚合、run 明细求和；`tooltask-*` 排除；token 取 `agent_end.usage`，总量里是切片 |
 | 标题 | `titles_manual.json` > `titles.json` > 首条用户文本 | 与 bridge 的优先级一致 |
 
 - 事件索引落在 `~/.go-code/cache/context-insights/events-index-v1.json`，按文件
@@ -40,6 +41,8 @@
   技能（加载次数/最近）。点任意行按该维度筛选会话；再点同一行取消。
 - 构成 + 耗时 + 会话：Token 构成环、模型等待/工具执行分段、输出 tok/s；
   会话卡片支持搜索、最近/Token/上下文/花费/时长排序、按工作区分组、详情抽屉。
+- SubAgent：总览的独立卡片（状态/会话/运行/工具/Token/时长，点行筛选）、
+  排行榜页第五张榜单、会话卡片「子代理 ×N」与详情抽屉（Top 8 + 查看全部）。
 - 设置：默认范围、货币（USD/CNY 换算）、榜单条数、自动刷新、重建索引；
   只写 `localStorage`。
 - 路由：第二个入口 `/#/leaderboards` 复用同一份报告渲染四张完整榜单。
