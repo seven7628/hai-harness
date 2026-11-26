@@ -294,3 +294,60 @@ func itoa(n int) string {
 	}
 	return string(buf[i:])
 }
+
+// TestTaskOutputSurfaceDoesNotInviteWaiting 工具面不得再教模型「再调一次去等」。
+//
+// 用户裁定（2026-11-25）：「这里有暗示再次调用 wait_seconds；与『完成时结果会自动送达
+// 主会话』这部分冲突」。冲突不是措辞问题而是事实问题：结果本来就会自动回来，任何
+// 「需要再等就再调一次」的提示都会让模型拿等待当进展，把一次委派读成一条轮询链。
+//
+// wait_seconds 的**机制**保留（显式传参仍生效，用于确有必要的一次阻塞），但工具面
+// 三处（description / 参数 schema / 提示语）都不许再描述它。要恢复就要三处一起恢复，
+// 别只改一处 —— 只改一处正是这次报障的由来。
+func TestTaskOutputSurfaceDoesNotInviteWaiting(t *testing.T) {
+	tool := &taskOutputTool{}
+
+	// 1) 工具描述：只描述「结果会自动送达」，不描述等待。
+	desc := tool.Description()
+	if strings.Contains(desc, "wait_seconds") {
+		t.Errorf("工具描述不许再邀请 wait_seconds，got %q", desc)
+	}
+	if !strings.Contains(desc, "pushed back automatically") {
+		t.Errorf("工具描述要保留「结果自动送达」这条事实，got %q", desc)
+	}
+
+	// 2) 参数 schema：wait_seconds 仍可传，但不再带 description（不引导模型去用）。
+	raw, err := json.Marshal(tool.Parameters())
+	if err != nil {
+		t.Fatalf("schema 序列化失败：%v", err)
+	}
+	var schema struct {
+		Properties map[string]map[string]any `json:"properties"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatalf("schema 非 JSON：%v", err)
+	}
+	w, ok := schema.Properties["wait_seconds"]
+	if !ok {
+		t.Fatal("wait_seconds 机制要保留（显式传参仍生效），schema 里不能删掉这个参数")
+	}
+	if _, has := w["description"]; has {
+		t.Errorf("wait_seconds 不该再有 description（与「自动送达」冲突），got %v", w)
+	}
+
+	// 3) 提示语：运行中/进度唤醒两条都只能说「继续做别的，结果会自己回来」。
+	running := hintFor(TaskRunning, 3)
+	if strings.Contains(running, "wait_seconds") {
+		t.Errorf("运行中提示不许建议阻塞等待，got %q", running)
+	}
+	if !strings.Contains(running, "自动送达") {
+		t.Errorf("运行中提示要说明结果会自动送达，got %q", running)
+	}
+	view := progressView(TaskInfo{ID: "task-1", Status: TaskRunning}, JournalProgress{}, 1200, "progress")
+	if strings.Contains(view.Hint, "wait_seconds") {
+		t.Errorf("进度唤醒提示不许建议再调一次等待，got %q", view.Hint)
+	}
+	if !strings.Contains(view.Hint, "自动送达") {
+		t.Errorf("进度唤醒提示要说明结果会自动送达，got %q", view.Hint)
+	}
+}

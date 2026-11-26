@@ -13,7 +13,12 @@ import (
 
 // TaskOutput 后台任务进度拉取工具：子 agent 任务读 journal 最新记录 + Registry 权威状态，
 // 让主 Agent 在自己合适的时机感知子 Agent 进度（pull-based monitoring）。
-// wait_seconds > 0 时在任务未收尾前阻塞等待（机制上替代紧循环轮询）。
+//
+// wait_seconds 机制仍保留（调用方显式传参才生效），但**工具面不再描述它**：结果是
+// 自动送达主会话的（见 progressView/hintFor 的提示），任何「再调一次去等」的文案都会
+// 和这条事实打架 —— 实测表现是模型反复拿等待换「以为的进展」。要恢复阻塞语义就恢复
+// 参数描述，别只改一处提示（TestTaskOutputSurfaceDoesNotInviteWaiting 钉住这一点）。
+//
 // 接受的 id 与 TaskList 列出的一致：agent_spawn / subagent_explore 派生的 task-* 走
 // journal + Registry；promoted 工具任务（tooltask-*）没有 journal、结果自动送达主会话，
 // 只返回宿主枚举闭包提供的在途快照（Call 内短路，不走 Snapshot/Done）。
@@ -60,7 +65,6 @@ func (t *taskOutputTool) Description() string {
 		"Token/cost accounting is intentionally NOT part of this tool's output. " +
 		"For promoted tool tasks (tooltask-XXXXXXXX, listed by TaskList) it returns a state snapshot only: there is no journal and no pullable intermediate output, and their final result is delivered to the main session automatically — do not poll them. " +
 		"The final result of a subagent task is ALSO pushed back automatically when the task completes; this tool is for checking progress while it runs (and for verifying the delivered result). " +
-		"If you need to wait for a subagent task, pass wait_seconds to block instead of polling repeatedly: it returns as soon as the task finishes OR its session file gains a new record (i.e. a new round of progress), whichever comes first. " +
 		"(task_id is the identifier returned by agent_spawn)"
 }
 
@@ -96,11 +100,10 @@ func (t *taskOutputTool) Parameters() any {
 			"description": "mode=lines only: truncate each line to this many characters (default 400); raise it when you need one long record in full",
 		},
 		"wait_seconds": tools.Map{
-			"type":        "integer",
-			"minimum":     0,
-			"maximum":     taskOutputMaxWaitSeconds,
-			"default":     0,
-			"description": "0 = return a snapshot immediately (default); >0 = if the task is still running, block for at most this many seconds and return as soon as the task finishes or its journal gains a new record (progress), else when the wait times out. Use this instead of polling. Only applies to subagent tasks (task-*); promoted tool tasks (tooltask-*) are snapshot-only.",
+			"type":    "integer",
+			"minimum": 0,
+			"maximum": taskOutputMaxWaitSeconds,
+			"default": 0,
 		},
 	}, "task_id")
 }
@@ -191,7 +194,7 @@ func hintFor(status TaskStatus, records int) string {
 	}
 	switch status {
 	case TaskRunning, TaskInterrupting:
-		return "仍在运行：可先用 wait_seconds 阻塞等待，或继续做其他独立步骤——结果完成时会自动送达主会话，无需轮询"
+		return "仍在运行：继续做其他独立步骤即可——结果完成时会自动送达主会话，无需轮询"
 	case TaskCompleted:
 		return "已完成：完整结果已自动送达主会话，此处仅供核对"
 	case TaskInterrupted:
@@ -376,7 +379,7 @@ func progressView(info TaskInfo, pg JournalProgress, waited int, wake string) ta
 	view.Hint = hintFor(info.Status, pg.Records)
 	if wake == "progress" && (info.Status == TaskRunning || info.Status == TaskInterrupting) {
 		view.Hint = "已因 journal 新记录返回（任务仍在运行）：拿到的是最新一轮进展；继续其他工作即可，" +
-			"完成时结果会自动送达主会话，需要再等就再调用一次 wait_seconds"
+			"完成时结果会自动送达主会话"
 	}
 	if view.Lines != nil && view.Lines.Total > 0 {
 		view.Hint += linesHint(view.Lines)
