@@ -6,11 +6,40 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **`codemode.mode` now defaults to `"only"`.** Turning the codemode switch on no longer
+  leaves every direct tool in the model's tool table (the reported symptom: codemode
+  enabled, yet the model still called `artifact_edit` directly). `"on"` remains available
+  as an explicit opt-out. The whole artifact family — `artifact_*`, `source_*`,
+  `designsystem_get`, `preview_locate`, `preview_inspect`, `preview_screenshot`,
+  `board_apply`, `board_propose` — is script-only; scripts can still attach screenshots
+  with `image(path)`.
+
+### Fixed
+
+- **Artifact preview tabs follow the published version.** A publish refreshes every
+  *follow-latest* `artifact:<id>` tab in place (re-mints the version-signed preview URL,
+  without expanding the panel or stealing the active tab). Pinned `artifact:<id>@vN` tabs
+  keep their banner — the version the user pinned is never swapped out from under them.
+- **Board/whiteboard publishes are no longer dropped while a save is in flight.** A publish
+  that arrived during `saving` used to return early and never reload, leaving the canvas on
+  the old version until the user clicked reload. It is now queued and applied when the save
+  settles.
+- **Board/whiteboard covers are rendered from the document, not from the JSON file.**
+  Capturing `board.json` produced a Chromium JSON-viewer screenshot (white page with a
+  "Pretty-print" toolbar) — the reported "board has no cover". Covers now render a 640×400
+  schematic of the board's nodes (frames + labels) in the same offscreen window.
+
 ### Added
 
 - **codemode `mode: "only"`.** `settings.json` now accepts `codemode.mode: "only"`: only
-  the tools named in `codemode.outer_tools` (default: the 21 file/command, `run_python`,
-  `ask_user`/`todo_*`/`load_skill`, subagent-family, screenshot and `git_worktree` tools)
+  the tools named in `codemode.outer_tools` (default: the 20 file/command, `run_python`,
+  `ask_user`/`todo_*`/`load_skill`, subagent-family, desktop-screenshot and `git_worktree`
+  tools). The whole artifact family — `artifact_*`, `source_*`, `designsystem_get`,
+  `preview_locate`, `preview_inspect`, `preview_screenshot`, `board_apply`, `board_propose`
+  — stays inside codemode: the surface was too large to keep exposing directly (scripts can
+  still attach screenshots with `image(path)`).
   stay declared to the model; everything else is reachable only from a script. The outer
   tools are the mirror image — unreachable from scripts (not listed, not searchable via
   `searchTools`/`describeTool`), so the same schema is never injected twice. Scoped to

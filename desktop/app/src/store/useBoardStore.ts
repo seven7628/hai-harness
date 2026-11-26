@@ -17,7 +17,7 @@ import { parseCanvasDesignSrc } from '../lib/designSource'
 import { useWhiteboardStore } from './useWhiteboardStore'
 import { getTransport } from '../transport'
 import { bridge } from '../lib/bridge'
-import { setBoardNodeRebaseHandler, setBoardOpenHandler, setBoardPublishedHandler, setBoardTabClosedHandler, type BoardOpenRequest } from '../lib/boardBridge'
+import { notifyBoardPublished, setBoardNodeRebaseHandler, setBoardOpenHandler, setBoardPublishedHandler, setBoardTabClosedHandler, type BoardOpenRequest } from '../lib/boardBridge'
 import type { ArtifactBoard, ArtifactBoardGetReply, ArtifactGetReply } from '../transport/types'
 import {
   boardFromWire,
@@ -908,6 +908,23 @@ let docSeq = 0
 /** 已落地文档的身份（`artifactId@seq`）：定时器捕获它，fire 时对不上就丢弃。 */
 let docToken = ''
 let saveTimer: ReturnType<typeof setTimeout> | undefined
+
+/**
+ * 保存期间到达的「本板自己」的发布。
+ *
+ * 为什么需要：`saving` 时不能重载（会把正在进行的保存与本地内容打断），但**也不能丢** ——
+ * 丢了就是「Agent 改完稿、画布停在旧版、用户以为没生效，只能自己点重载」。保存结束后补做一次。
+ */
+let pendingPublish: { artifactId: string; version: number } | null = null
+
+/** 保存结束后补做保存期间到达的发布（见 pendingPublish 的注释）。 */
+function drainPendingPublish(): void {
+  const p = pendingPublish
+  pendingPublish = null
+  if (!p) return
+  if (p.version <= (useBoardStore.getState().version ?? 0)) return
+  notifyBoardPublished(p.artifactId, p.version)
+}
 let saveQueued = false
 let gestureBase: BoardDoc | null = null
 /** 方向键微移的合并窗口：连按（长按重复）合并成一条历史，与白板同一条手感。 */
@@ -1888,6 +1905,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
             return
           }
           set({ saving: false, error: i18nT('bd.saveFail').replace('{err}', r.error ?? '') })
+          drainPendingPublish()
           if (saveQueued) {
             saveQueued = false
             void get().saveArtifactNow()
@@ -1910,6 +1928,8 @@ export const useBoardStore = create<BoardState>((set, get) => {
           // 保存成功 = 磁盘上已经是 schema 2（写一律 2），"读到旧板"这条信息就过期了。
           schemaUpgraded: false,
         })
+        // 保存期间到达的 Agent 发布：现在补做（否则画布永远停在旧版，只能手动重载）。
+        drainPendingPublish()
         if (saveQueued) {
           saveQueued = false
           void get().saveArtifactNow()
@@ -1917,6 +1937,7 @@ export const useBoardStore = create<BoardState>((set, get) => {
       } catch (e) {
         if (seq !== docSeq || docToken !== token) return
         set({ saving: false, error: errText(e) })
+        drainPendingPublish()
         if (saveQueued) {
           saveQueued = false
           void get().saveArtifactNow()
@@ -3961,7 +3982,12 @@ setBoardPublishedHandler((artifactId, version) => {
   // 后面 Ask-rebase 必须知道这一点，否则会把源节点一路推到最新生成版（源节点应留在 base）。
   const consumedByGeneration = before.consumeGenerationPublish(artifactId, v)
   const st = useBoardStore.getState()
-  if (!st.source || st.saving) return
+  if (!st.source) return
+  if (st.saving) {
+    // 只记本板自己的发布（节点引用类发布在 saving 后重算健康表即可，不必排队）。
+    if (st.source.artifactId === artifactId) pendingPublish = { artifactId, version: v }
+    return
+  }
   // 这条发布是不是"用户刚在这块画布上要求的那次修改"的结果。
   //
   // 必须在这里取值：下面 clearAgentBusy 会先把 agentBusy 清掉，之后再判就永远是 false。

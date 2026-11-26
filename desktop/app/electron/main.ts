@@ -20,7 +20,7 @@ import { isSensitiveFsPath } from './fs-guard'
 // Markdown 预览的本地图片：绝对路径 → data URL（README 里的 <img src="brand/x.svg">）
 import { readImageAsDataUrl } from './read-image'
 import { readBinaryAsDataUrl } from './read-binary'
-import { captureArtifactCover } from './artifact-cover'
+import { boardCoverHtml, captureArtifactCover } from './artifact-cover'
 // 全局产物库路径（迁移 §1）：源码、版本库、封面落点都在同一个跨工作区根下。
 // 与 bridge 的 artifacts.DefaultGlobalRoot() 同源（HAI_ARTIFACTS_DIR → $HOME/.go-code/artifacts）。
 import { artifactsRoot, artifactsVersionDir, assertRealPathInside, isInsideDir } from './artifact-paths'
@@ -2039,7 +2039,29 @@ async function generateArtifactCover(workspace: string, id: string, version: num
   } catch {
     return { ok: false, error: '封面落点越出全局产物库', code: 'COVER_UNSAFE' }
   }
-  const shot = await enqueueArtifactCover(() => captureArtifactCover({ entryPath: shotAbs, outPath }))
+  // 结构化文档（board / whiteboard）：入口是 .json，拍出来只会是一张 JSON 查看器页
+  //（用户反馈的「Board 没有封面」）。改拍按 frame 生成的示意封面 —— 同一个离屏窗口、
+  // 同一套沙箱约束，只是把加载源从入口文件换成这份 HTML。
+  let coverHtml = ''
+  if (type === 'board' || type === 'whiteboard') {
+    const docR = await sendArtifactCommand(
+      type === 'board' ? 'artifact_cmd_board_get' : 'artifact_cmd_whiteboard_get',
+      { workspace, id, ...(v > 0 ? { version: v } : {}) },
+      ARTIFACT_CMD_TIMEOUT_MS,
+    )
+    const data = (docR.data ?? {}) as Record<string, unknown>
+    const doc = type === 'board' ? data.board : data.scene
+    if (!docR.ok || !doc) {
+      // 不再退回拍 JSON：那是「有一张假封面」比「没有封面」更糟的形态。
+      return { ok: false, error: docR.error ?? '读取画布文档失败，跳过封面', ...(docR.code ? { code: docR.code } : {}) }
+    }
+    coverHtml = boardCoverHtml(doc, { title: String(art.title ?? '') })
+  }
+  const shot = await enqueueArtifactCover(() => captureArtifactCover({
+    entryPath: shotAbs,
+    outPath,
+    ...(coverHtml ? { html: coverHtml } : {}),
+  }))
   if (!shot.ok) return { ok: false, error: `封面生成失败：${shot.error}`, code: 'COVER_FAILED' }
   const put = await sendArtifactCommand('artifact_cmd_cover_put', {
     workspace, id, version: v, path: outPath,

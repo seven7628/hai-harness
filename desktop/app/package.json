@@ -62,6 +62,7 @@
     "test:store:scoping": "node scripts/test-store-scoping.mjs",
     "test:artifact-tab": "node scripts/test-artifact-tab.mjs",
     "test:artifact-cover": "node scripts/test-artifact-cover.mjs",
+    "test:board-cover": "node scripts/test-board-cover.mjs",
     "test:artifact-path": "node scripts/test-artifact-path.mjs",
     "test:artifact-lint": "node scripts/test-artifact-lint.mjs",
     "test:artifact-design": "node scripts/test-artifact-design.mjs",

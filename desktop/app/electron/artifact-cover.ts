@@ -2,6 +2,10 @@ import { BrowserWindow, nativeImage } from 'electron'
 import { mkdir, stat, writeFile } from 'fs/promises'
 import path from 'path'
 import { pathToFileURL } from 'url'
+// 结构化文档（board / whiteboard）的示意封面：纯函数放 lib（不 import electron，
+// 可以直接在 Node 单测里跑）。captureArtifactCover 只负责把它当 HTML 加载截图。
+import { boardCoverHtml } from './boardCover'
+export { boardCoverHtml, coverShapesOf } from './boardCover'
 
 // 产物封面渲染（§14.15.4 / §27-18）：离屏 BrowserWindow 打开入口文件 → 冻结动画 → 截图。
 //
@@ -58,14 +62,27 @@ export async function captureArtifactCover(req: {
   outPath: string
   width?: number
   height?: number
+  /**
+   * 直接渲染这份 HTML（data URL）而不是入口文件。
+   *
+   * 结构化文档（board / whiteboard）走这条：入口是 .json，交给 Chromium 只会得到一张
+   * JSON 查看器页（用户反馈的「Board 没有封面」）。HTML 由 boardCoverHtml 生成，
+   * 仍然在同一个离屏窗口里截图 —— 沙箱/冻结动画/字节预算三条约束一个字都不变。
+   */
+  html?: string
 }): Promise<CoverResult> {
   const entryPath = String(req?.entryPath ?? '')
   const outPath = String(req?.outPath ?? '')
+  const html = String(req?.html ?? '')
   const width = Math.max(160, Math.round(req?.width ?? COVER_DEFAULT_WIDTH))
   const height = Math.max(100, Math.round(req?.height ?? COVER_DEFAULT_HEIGHT))
-  if (!entryPath || !outPath) return { ok: false, error: 'entryPath / outPath 不能为空' }
-  if (!path.isAbsolute(entryPath) || !path.isAbsolute(outPath)) return { ok: false, error: 'entryPath / outPath 必须是绝对路径' }
-  if (!(await exists(entryPath))) return { ok: false, error: `入口文件不存在：${entryPath}` }
+  if (!outPath) return { ok: false, error: 'outPath 不能为空' }
+  if (!path.isAbsolute(outPath)) return { ok: false, error: 'outPath 必须是绝对路径' }
+  if (!html) {
+    if (!entryPath) return { ok: false, error: 'entryPath / outPath 不能为空' }
+    if (!path.isAbsolute(entryPath)) return { ok: false, error: 'entryPath / outPath 必须是绝对路径' }
+    if (!(await exists(entryPath))) return { ok: false, error: `入口文件不存在：${entryPath}` }
+  }
 
   let win: BrowserWindow | null = null
   try {
@@ -89,9 +106,12 @@ export async function captureArtifactCover(req: {
       },
     })
     // 页面里的 window.open / 导航一律拦掉：封面只应加载它自己的入口（§10.4 的 deny 口径）。
+    const targetUrl = html
+      ? `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
+      : pathToFileURL(entryPath).toString()
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     win.webContents.on('will-navigate', (e, url) => {
-      if (url !== pathToFileURL(entryPath).toString()) e.preventDefault()
+      if (url !== targetUrl) e.preventDefault()
     })
 
     const loaded = new Promise<void>((resolve, reject) => {
@@ -105,7 +125,7 @@ export async function captureArtifactCover(req: {
         reject(new Error(`页面加载失败（${code} ${desc}）`))
       })
     })
-    void win.loadURL(pathToFileURL(entryPath).toString())
+    void win.loadURL(targetUrl)
     await loaded
 
     // 冻结动画 + 回到顶部：先注入样式再滚，顺序反了会截到「滚动后还在播动画」的一帧。

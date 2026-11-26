@@ -74,8 +74,8 @@ const (
 // 字段与默认值（都由 loadCodemodeSettings 保证不会出现第三种值）：
 //
 //	Enabled      默认 false（出厂关闭）
-//	Mode         "on"（默认：已声明工具保持声明）| "only"（只保留 OuterTools 声明给模型，
-//	             其余全部经脚本触达）| "off"（与 enabled=false 同义）
+//	Mode         "only"（**默认**：只保留 OuterTools 声明给模型，其余全部经脚本触达）
+//	             | "on"（旧行为：已声明工具全部保持声明）| "off"（与 enabled=false 同义）
 //	OuterTools   mode:"only" 时仍声明给模型的工具（raw 名）；默认见
 //	             defaultCodemodeOuterTools()。mode:"on" 时整条不生效
 //	InlineBudget 估算 token：0 = 用 codemode 的 DefaultInlineBudget（**装配时必须翻成
@@ -90,7 +90,7 @@ type codemodeSettings struct {
 	ScriptTimeout time.Duration
 }
 
-// defaultCodemodeOuterTools mode:"only" 的出厂外侧名单（21 个）。
+// defaultCodemodeOuterTools mode:"only" 的出厂外侧名单（20 个）。
 //
 // 判据（改动前先读，它决定了「哪些工具不该被包进脚本」）：
 //
@@ -104,13 +104,15 @@ type codemodeSettings struct {
 //   - ask_user / todo_* / load_skill：A②④（HITL；base.go 与技能清单直接点名；todo 快照
 //     按轮注入）。agent_* + TaskList/TaskOutput + subagent_explore：A④⑤（异步、结果回传、
 //     Prompt 点名）。
-//   - preview_screenshot / computer_screenshot：A①（图片块）。computer 的语义操作
-//     （snapshot/press/type/…）是 act 循环，进内侧。
+//   - computer_screenshot：A①（图片块）。computer 的语义操作（snapshot/press/…）
+//     是 act 循环，进内侧。
 //   - git_worktree：A③（切会话 cwd，后续每条命令都受影响）。
 //
-// 刻意**不在**名单里的（即 only 模式下进脚本的那批）：产物 13（含 board_apply/propose）、
-// ui_inspect、surface_*、memory_dream、office_*、Cron*、session_*（mesh）、computer 语义
-// 工具、browser_*、MCP（deferred，靠 searchTools 现查）。
+// 刻意**不在**名单里的（即 only 模式下进脚本的那批）：**产物全族 14**（artifact_* /
+// source_* / designsystem_get / preview_locate / preview_inspect / **preview_screenshot** /
+// board_apply / board_propose —— 用户口径：产物工具数量太大，一律不外放；脚本里可用
+// image(path) 把截图带回来）、ui_inspect、surface_*、memory_dream、office_*、Cron*、
+// session_*（mesh）、computer 语义工具、browser_*、MCP（deferred，靠 searchTools 现查）。
 //
 // 未注册的名字静默忽略：同一份名单要能喂给 Work（无 bash）/code 两种 profile。
 //
@@ -127,8 +129,9 @@ func defaultCodemodeOuterTools() []string {
 		// 异步子智能体（结果回传、Prompt 点名）
 		"agent_spawn", "agent_send", "agent_interrupt", "agent_resume",
 		"TaskList", "TaskOutput", "subagent_explore",
-		// 视觉（图片块）
-		"preview_screenshot", "computer_screenshot",
+		// 视觉（图片块）—— 只留桌面截图：产物预览截图属于**产物工具族**，整族进脚本
+		//（2026-11-27 用户决定：产物相关工具数量太大，一律不外放）。
+		"computer_screenshot",
 		// 会话状态（cwd）
 		"git_worktree",
 	}
@@ -138,15 +141,18 @@ func defaultCodemodeOuterTools() []string {
 // 超限不是「更好」而是配错了 —— 与 inline_budget 同一条纪律：退默认 + 可读警告。
 const maxCodemodeOuterTools = 64
 
-// defaultCodemodeSettings 出厂默认：关闭 + ModeOn + 默认外侧名单 + 目录用默认预算 + 墙钟 30s。
+// defaultCodemodeSettings 出厂默认：关闭 + **ModeOnly** + 默认外侧名单 + 目录用默认预算
+// + 墙钟 30s。
 //
-// 为什么 Mode 默认仍是 "on"：enabled=false 时它不被使用（工具根本不注册）；而一旦用户
-// 打开开关，默认行为必须与既有 codemode 完全一致（所有 direct 工具照旧可编排）——
-// "only" 是**显式选择**，不是升级后的默认（否则现有用户会静默丢掉脚本编排能力）。
+// 为什么默认是 "only"（2026-11-27 用户决定）：设置面板只有一个「codemode 开关」，
+// 开关打开 = 用户期望的 codemode 形态就是「只留外侧工具、其余进脚本」。此前默认 "on"
+// 让开关打开了却仍把全部 direct 工具摆在模型面前（用户实测：开了 codemode，模型还是
+// 直接调 artifact_edit）—— 开关与预期不一致才是更糟的"静默"。
+// 想要旧行为的用户显式写 "mode":"on"（逐字保留，不静默改）。
 func defaultCodemodeSettings() codemodeSettings {
 	return codemodeSettings{
 		Enabled:       false,
-		Mode:          codemode.ModeOn,
+		Mode:          codemode.ModeOnly,
 		OuterTools:    defaultCodemodeOuterTools(),
 		InlineBudget:  0,
 		ScriptTimeout: codemode.DefaultScriptTimeoutMs * time.Millisecond,

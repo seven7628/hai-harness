@@ -4665,7 +4665,7 @@ export interface AppState {
    * 它**不参与标签身份**：srcPath 仍是 `artifact:<id>[@vN]`，所以切板只是让同一个视图池条目
    * 换一条 URL（embedOpenTarget 按 srcPath 命中后导航），不会多出第二个标签。
    */
-  openArtifactTab(id: string, opts?: { version?: number; title?: string; quiet?: boolean; entry?: string }): Promise<{ ok: boolean; error?: string }>
+  openArtifactTab(id: string, opts?: { version?: number; title?: string; quiet?: boolean; entry?: string; activate?: boolean }): Promise<{ ok: boolean; error?: string }>
   /** 删掉一个选区 chip（S1）：本地先删、随后把**剩下的**全量同步给 bridge（replace）。 */
   removeArtifactChip(key: string): void
   /** 把当前 chips 全量写给 bridge（`artifact_cmd_selection` + replace；空选区 = 清空）。 */
@@ -4821,6 +4821,15 @@ export interface AppState {
   validateArtifactChips(): Promise<void>
   /** 记录一次发布事件（§20.3）：非当前会话 → 未读计数 +1；当前会话 → 忽略。 */
   noteArtifactPublished(workspace: string, sessionID: string, artifactID: string): void
+  /**
+   * 发布 → **跟随最新**的产物标签自动换到新版本（Ask Agent 改稿后的核心闭环）。
+   *
+   * 只动 `artifact:<id>`（无版本键）这一条：`artifact:<id>@vN` 是用户**钉住对照**的版本，
+   * 换掉等于把他正在看的旧版偷走（与 Board 的 G4 / LiveView 的 Q2 同一条纪律）。
+   * 预览 URL 是按版本签发的，SSE reload 只会重载**同一个** URL —— 不重新走一次
+   * artifact_cmd_preview（拿到新版本的签名 URL），页面永远停在旧版。
+   */
+  refreshFollowLatestArtifactTabs(artifactID: string, version: number): void
   /** 清空未读（进管理页 = 已看）。 */
   clearArtifactUnread(): void
   /**
@@ -6595,6 +6604,8 @@ export function dispatchEvent(raw: AnyEvent): void {
             }))
           }
           void getState().rebaseArtifactChips(pubArtifact, Number(raw.version ?? 0) || 0, String(raw.version_id ?? ''))
+          // 跟随最新的产物标签自动换到新版本（钉住的 @vN 标签不动）。
+          getState().refreshFollowLatestArtifactTabs(pubArtifact, Number(raw.version ?? 0) || 0)
         }
         break
       }
@@ -14507,8 +14518,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     const version = opts?.version && opts.version > 0 ? opts.version : undefined
     const srcPath = artifactSrcPath(id, version)
     const quiet = opts?.quiet === true
+    // activate=false：**原地刷新**后台标签（发布 → 跟随最新）。它会展开右栏并抢激活标签，
+    // 用户正在看对话时被掀开面板就是另一种"体验问题"。已有标签的导航不依赖它。
+    const activate = opts?.activate !== false
     const wantedEntry = String(opts?.entry ?? st.artifactViewMeta[srcPath]?.entry ?? '').trim()
-    st.focusBrowserForPreview() // ①
+    if (activate) st.focusBrowserForPreview() // ①
     const fail = (msg: string) => {
       if (!quiet) st.showToast(msg, 'error')
       return { ok: false, error: msg }
@@ -14662,7 +14676,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (!opened) return fail(i18nT('artifacts.page.previewFail').replace('{err}', i18nT('bd.notLoaded')))
         return { ok: true }
       }
-      const res = await d.embedOpenTarget(r.url, { sid: st.activeSessionId ?? '', activate: true, srcPath })
+      const res = await d.embedOpenTarget(r.url, { sid: st.activeSessionId ?? '', activate, srcPath })
       if (!res?.ok) return fail(i18nT('artifacts.page.previewFail').replace('{err}', res?.error ?? ''))
       return { ok: true }
     } catch (e) {
@@ -15681,6 +15695,28 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (sessionID && sessionID === st.activeSessionId) return
     set((s) => ({ artifactUnread: { ...s.artifactUnread, [artifactID]: (s.artifactUnread[artifactID] ?? 0) + 1 } }))
   },
+  refreshFollowLatestArtifactTabs: (artifactID, version) => {
+    const v = Number(version) || 0
+    if (!artifactID || v <= 0) return
+    const st = get()
+    const srcPath = artifactSrcPath(artifactID) // follow latest 的身份键（无 @v）
+    const tabs = st.tabsByScope[tabScopeKey(st)]?.tabs ?? []
+    if (!tabs.some((t) => t.kind === 'web' && t.srcPath === srcPath)) return // 没开这个标签
+    const meta = st.artifactViewMeta[srcPath]
+    if (!meta || (Number(meta.version) || 0) >= v) return // 已经是最新（或更新）
+    // 结构化文档（board / whiteboard）由各自的 store 重载：走 openArtifactTab 会重新
+    // openArtifact，把撤销历史与视口一起清掉（比"没自动更新"更糟）。
+    const typ = st.artifactDesign[srcPath]?.capability.type
+    if (typ === 'board' || typ === 'whiteboard') return
+    // 改稿在途：等它自己的回执把版本推进（此刻重开会与在飞的 design op 抢同一块视图）。
+    if (st.artifactDesign[srcPath]?.busy) return
+    void st.openArtifactTab(artifactID, {
+      quiet: true,
+      activate: false, // 后台刷新：不展开右栏、不抢当前标签
+      ...(meta.entry ? { entry: meta.entry } : {}),
+      ...(meta.title ? { title: meta.title } : {}),
+    })
+  },
   clearArtifactUnread: () => set({ artifactUnread: {} }),
   validateArtifactChips: async () => {
     const chips = get().artifactChips
@@ -15990,7 +16026,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 为什么必须 reload_settings：工具注册发生在 newSessionEngine（loop 重建），
   // 且 MCP「未声明档位」的默认落点也随这个开关在重载时重算（§7.11）。
   setCodemodeEnabled: (on) => {
-    const cur: CodemodeSettings = get().settings.codemode ?? { enabled: false, mode: 'on' }
+    const cur: CodemodeSettings = get().settings.codemode ?? { enabled: false, mode: 'only' }
     const next: CodemodeSettings = { ...cur, enabled: on }
     set((s) => ({ settings: { ...s.settings, codemode: next } }))
     void transport.settingsSet({ codemode: next }).then((r) => {

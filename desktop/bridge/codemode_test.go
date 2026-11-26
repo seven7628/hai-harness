@@ -119,8 +119,10 @@ func TestLoadCodemodeSettingsDefaults(t *testing.T) {
 			if cs.Enabled {
 				t.Fatal("默认必须**关闭**（对齐 pi defaultActive:false）")
 			}
-			if cs.Mode != codemode.ModeOn {
-				t.Fatalf("默认 mode = %q, want %q", cs.Mode, codemode.ModeOn)
+			// 默认 = only：设置面板只有一个开关，打开它就应该是「只留外侧工具」的形态
+			//（2026-11-27 用户实测：默认 on 时开了 codemode 模型仍直接调 artifact_edit）。
+			if cs.Mode != codemode.ModeOnly {
+				t.Fatalf("默认 mode = %q, want %q", cs.Mode, codemode.ModeOnly)
 			}
 			if cs.InlineBudget != 0 {
 				t.Fatalf("默认 inline_budget = %d, want 0（= 用 DefaultInlineBudget）", cs.InlineBudget)

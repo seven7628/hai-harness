@@ -121,14 +121,16 @@ export interface CodemodeSettings {
   // 是否注册 codemode 工具（默认 false = 完全不注册）。
   enabled: boolean
   // 模式：
-  //   "on"   默认 —— 已声明工具保持声明，其描述追加「也可从脚本调用」；脚本可调所有 direct 工具。
-  //   "only" 只把 outer_tools 声明给模型，其余全部经脚本触达；外侧工具反过来脚本不可达
-  //          （不进目录、searchTools / describeTool 也搜不到）。仅**项目会话**生效，
-  //          Hub 智能体与插件虚拟项目保持 "on"。
+  //   "only" 默认 —— 只把 outer_tools 声明给模型，其余全部经脚本触达；外侧工具反过来
+  //          脚本不可达（不进目录、searchTools / describeTool 也搜不到）。仅**项目会话**
+  //          生效，Hub 智能体与插件虚拟项目保持 "on"。
+  //   "on"   旧行为 —— 已声明工具保持声明（脚本可调所有 direct 工具），描述追加
+  //          「也可从脚本调用」片段。想回到 2026-11 之前的口径就显式写它。
   //   "off"  不激活（与 enabled=false 同义）。
   mode?: 'on' | 'only' | 'off'
   // mode:"only" 的外侧工具（raw 名，大小写敏感）。缺省 = bridge 的
-  // defaultCodemodeOuterTools()（21 个：文件/命令/子智能体/视觉/会话状态）。
+  // defaultCodemodeOuterTools()（20 个：文件/命令/子智能体/桌面截图/会话状态）。
+  // 产物工具族（含 preview_screenshot）不在缺省名单里：它们只经脚本触达。
   // 未注册的名字静默忽略；空数组 = 只留 codemode（极端档）。
   outer_tools?: string[]
   // 目录描述的估算 token 上限：>0 覆盖，<0 = 不限，0/缺省 = 工具内建默认（3000）。
