@@ -60,6 +60,7 @@ export function Editor({ tab }: { tab: FileTabInstance }) {
   // 输入法组合态：此时 textarea 的文字必须自己可见（组合串还没进 value），高亮层让位，
   // 否则中文/日文输入的过程字会被 color:transparent 一起藏掉。
   const [composing, setComposing] = useState(false)
+  const [askMenu, setAskMenu] = useState<{ x: number; y: number } | null>(null)
 
   // 语法高亮层（shiki，与应用 → 代码主题同一套配色）。禁用条件：
   //   · 编辑器开关关闭 / 文档还没 ready（空白或加载中）；
@@ -76,6 +77,17 @@ export function Editor({ tab }: { tab: FileTabInstance }) {
   // 退出询问的绑定在这里补一次（幂等）：脏文档只能由编辑器产生，所以「有东西要保护」
   // 的时刻一定已经绑定；模块加载时没有宿主桥的环境（L1/探针）也能接上。
   useEffect(() => { bindQuitRequest() }, [])
+  useEffect(() => {
+    if (!askMenu) return
+    const close = () => setAskMenu(null)
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close() }
+    document.addEventListener('mousedown', close)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', close)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [askMenu])
 
   // 进入编辑 = 发一次 file_open。**判据是「这个标签是否已经有同路径的文档」而不是挂载次数**：
   // 切标签会把本组件整体卸载重挂（RightPanel 的 key={tab.id}），若挂载即重读，切走再切回就
@@ -125,6 +137,16 @@ export function Editor({ tab }: { tab: FileTabInstance }) {
     const el = areaRef.current
     if (el && doc) caretLine.current = lineOf(el.value, el.selectionStart)
   }, [doc])
+
+  const askAgentSelection = useCallback(() => {
+    const el = areaRef.current
+    if (!el) { setAskMenu(null); return }
+    const selected = content.slice(el.selectionStart, el.selectionEnd)
+    if (!selected.trim()) { setAskMenu(null); return }
+    const prompt = `文件：${path}\n选中片段：\n\`\`\`\n${selected}\n\`\`\`\n请基于以上选中内容给出设计/修改建议。`
+    setAskMenu(null)
+    useAppStore.getState().ask(prompt)
+  }, [content, path])
 
   const save = useCallback(async (overwrite = false) => {
     const blocked = saveBlock(editorDocs.get(tab.id), overwrite)
@@ -223,6 +245,12 @@ export function Editor({ tab }: { tab: FileTabInstance }) {
             autoCorrect="off"
             autoCapitalize="off"
             aria-label={t('editor.aria')}
+            onContextMenu={(e) => {
+              const el = areaRef.current
+              if (!el || el.selectionStart === el.selectionEnd) return
+              e.preventDefault()
+              setAskMenu({ x: e.clientX, y: e.clientY })
+            }}
             onChange={(e) => { editorDocs.change(tab.id, e.target.value); remember() }}
             onScroll={syncScroll}
             onSelect={remember}
@@ -241,6 +269,15 @@ export function Editor({ tab }: { tab: FileTabInstance }) {
           />
         </div>
       </div>
+      {askMenu && (
+        <div
+          className="editor-ask-menu"
+          style={{ position: 'fixed', left: askMenu.x, top: askMenu.y, zIndex: 9999 }}
+          role="menu"
+        >
+          <button type="button" className="editor-btn primary" onClick={askAgentSelection}>Ask Agent</button>
+        </div>
+      )}
     </div>
   )
 }
