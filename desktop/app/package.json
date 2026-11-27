@@ -324,8 +324,9 @@
     "e2e:platform-library:native": "electron e2e/native/platform_library_e2e.cjs",
     "e2e:platform-resilience:native": "electron e2e/native/platform_resilience_e2e.cjs",
     "e2e:platform-host-open:native": "electron e2e/native/platform_host_open_e2e.cjs",
-    "e2e:platform:native": "npm run e2e:platform-open:native && npm run e2e:platform-layout:native && npm run e2e:platform-library:native && npm run e2e:platform-resilience:native && npm run e2e:platform-host-open:native",
-    "e2e:platform-real:native": "electron e2e/native/platform_real_smoke.cjs"
+    "e2e:platform:native": "npm run e2e:platform-open:native && npm run e2e:platform-layout:native && npm run e2e:platform-lru:native && npm run e2e:platform-library:native && npm run e2e:platform-resilience:native && npm run e2e:platform-host-open:native",
+    "e2e:platform-real:native": "electron e2e/native/platform_real_smoke.cjs",
+    "e2e:platform-lru:native": "electron e2e/native/platform_lru_e2e.cjs"
   },
   "build": {
     "appId": "ai.hai.desktop",

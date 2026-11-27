@@ -148,6 +148,9 @@ export function ArtifactSurface({
       {tab.status === 'opening' || tab.status === 'loading' ? (
         <div className="artifact-surface__loading">正在打开产物…</div>
       ) : null}
+      {tab.status === 'evicted' ? (
+        <div className="artifact-surface__loading">产物页已暂时卸载（切回这个标签时会重新加载）</div>
+      ) : null}
     </div>
   )
 }

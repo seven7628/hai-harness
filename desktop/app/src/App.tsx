@@ -529,6 +529,10 @@ export default function App() {
         st.patchTab(e.tabId, { saved: (e.state ?? null) as never, leaveLosesWork: e.leaveLosesWork })
       } else if (e.type === 'place') {
         st.patchTab(e.tabId, { place: e.hash })
+      } else if (e.type === 'evicted') {
+        // 池满 LRU 淘汰：标签留着，视图没了。标成 evicted，激活它时再开票加载
+        // （见 RightPanel 的「按需重建」effect）。
+        st.patchTab(e.tabId, { status: 'evicted', viewId: undefined, error: undefined })
       } else if (e.type === 'crashed') {
         st.patchTab(e.tabId, { status: 'error', error: '产物视图已崩溃' })
       } else if (e.type === 'error') {

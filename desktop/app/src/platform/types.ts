@@ -10,6 +10,8 @@ export type PlatformEvent =
   | { type: 'close'; tabId: string }
   | { type: 'error'; tabId: string; code: string; message: string }
   | { type: 'crashed'; tabId: string }
+  /** 池满 LRU 淘汰：标签还在、视图没了；激活该标签时再开票加载。 */
+  | { type: 'evicted'; tabId: string }
   | { type: 'library:changed' }
   // Agent host.open / 重连换票：没有 tabId，renderer 自己建/复用标签后 adopt。
   | { type: 'open'; artifactId: string; viewId: string; embedUrl: string; title?: string; session?: string }

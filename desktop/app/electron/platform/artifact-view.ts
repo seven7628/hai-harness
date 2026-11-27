@@ -144,8 +144,8 @@ export async function setArtifactPalette(next: ArtifactPalette): Promise<void> {
   await Promise.all([...views.values()].map((v) => applyPalette(v)))
 }
 
-/** 每窗口同时存活的产物视图上限（§8）。第 5 个进来时要牺牲一个 saved 的最久未用者。 */
-export const MAX_LIVE = 4
+/** 每窗口同时存活的产物视图上限。超过就按 LRU 淘汰（标签留着，切回来再开票加载）。 */
+export const MAX_LIVE = 6
 /** Shell 的底色：dark 主题的 paper-2 附近。加载中不该闪白。 */
 const BACKGROUND = '#16171b'
 /** 还没有量到 rect 时的占位：1x1 不可见，避免 setBounds 收到 0 宽高。 */
@@ -176,6 +176,8 @@ export interface ArtifactView {
 /** main → renderer（`platform:event`）的视图侧事件。 */
 export type PlatformViewEvent =
   | { type: 'ready'; tabId: string }
+  /** 池满被 LRU 淘汰：标签还在，视图没了 —— 切回来时按 artifactId 重新开票加载。 */
+  | { type: 'evicted'; tabId: string }
   | { type: 'crashed'; tabId: string; reason: string }
   | { type: 'library' }
   | { type: 'open'; artifactId: string }
@@ -303,11 +305,15 @@ export interface EvictionCandidate {
  * 外面，结果是「开了 4 个只读产物后第 5 个永远打不开，且没有任何可选牺牲者」。
  */
 export function pickEvictionVictim(candidates: readonly EvictionCandidate[]): string | null {
+  // 纯 LRU，只有两条红线：
+  //   1) `leaveLosesWork` —— Shell 说关掉会丢工作，就永远不选它（这是唯一真正会丢编辑的情况）；
+  //   2) `saving` / `reconnecting` —— 正在写盘，别在写一半时拔电源。
+  // 其余（saved / readonly / unsaved / 还没报到状态的）一视同仁按 lastUsed 挑最老的：
+  // 用户要的是「最久没看的先走，切回来再加载」，不是按保存状态分三六九等。
+  // 全都在写盘 → null（调用方重试/报错），那几秒钟里真的没有安全的目标。
+  const usable = candidates.filter((c) => !c.leaveLosesWork && c.saved !== 'saving' && c.saved !== 'reconnecting')
   let victim: EvictionCandidate | null = null
-  for (const c of candidates) {
-    if ((c.saved !== 'saved' && c.saved !== 'readonly') || c.leaveLosesWork) continue
-    if (!victim || c.lastUsed < victim.lastUsed) victim = c
-  }
+  for (const c of usable) if (!victim || c.lastUsed < victim.lastUsed) victim = c
   return victim ? victim.id : null
 }
 
@@ -410,8 +416,11 @@ export function openArtifactView(win: BrowserWindow, p: OpenArtifactParams): Art
   while (liveViews(win).length >= MAX_LIVE) {
     const victim = pickEvictionVictim(liveViews(win))
     if (!victim) {
-      throw Object.assign(new Error(`同时最多打开 ${MAX_LIVE} 个产物页：先关掉一个产物标签（画布标签）再试`), { code: 'NEED_CLOSE' })
+      throw Object.assign(new Error(`同时最多打开 ${MAX_LIVE} 个产物页：先关掉一个产物标签再试`), { code: 'NEED_CLOSE' })
     }
+    // 先发事件再销毁：ipc 要用「淘汰前的 viewToTab」把池 id 换回标签 id，并保留
+    // tabArtifact —— 切回来时靠它重新开票（platform:reopen）。
+    emit({ type: 'evicted', tabId: victim })
     closeArtifactView(victim)
   }
 

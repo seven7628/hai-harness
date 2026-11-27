@@ -29,11 +29,15 @@ test('pickEvictionVictim：只牺牲 saved 的最久未用者', () => {
   assert.equal(pickEvictionVictim([...list].reverse()), 'b')
 })
 
-test('pickEvictionVictim：未保存/保存中/重连中都不是候选；只读可以牺牲（它没有可丢的编辑）', () => {
-  assert.equal(pickEvictionVictim([c('a', 'readonly', 1), c('b', 'readonly', 2)]), 'a')
-  for (const saved of ['unsaved', 'saving', 'reconnecting', null] as const) {
-    assert.equal(pickEvictionVictim([c('a', saved, 1), c('b', saved, 2)]), null, String(saved))
-  }
+test('pickEvictionVictim：纯 LRU —— 最久没用的先走，不按保存状态分档', () => {
+  assert.equal(pickEvictionVictim([c('a', 'readonly', 1), c('b', 'saved', 2)]), 'a')
+  assert.equal(pickEvictionVictim([c('a', 'unsaved', 1), c('b', 'saved', 9)]), 'a')
+  assert.equal(pickEvictionVictim([c('a', null, 2), c('b', 'saved', 1)]), 'b')
+  // 正在写盘（saving/reconnecting）排在最后：哪怕它最老
+  assert.equal(pickEvictionVictim([c('a', 'saving', 1), c('b', 'saved', 9)]), 'b')
+  assert.equal(pickEvictionVictim([c('a', 'reconnecting', 1), c('b', 'unsaved', 9)]), 'b')
+  // 全都在写盘 → 没有安全目标
+  assert.equal(pickEvictionVictim([c('a', 'saving', 1), c('b', 'reconnecting', 2)]), null)
 })
 
 test('pickEvictionVictim：leaveLosesWork 即使 saved 也保住', () => {
@@ -41,9 +45,9 @@ test('pickEvictionVictim：leaveLosesWork 即使 saved 也保住', () => {
   assert.equal(pickEvictionVictim([c('a', 'saved', 1, true), c('b', 'saved', 5)]), 'b')
 })
 
-test('pickEvictionVictim：空池 / 全不可牺牲 → null（调用方抛 NEED_CLOSE）', () => {
+test('pickEvictionVictim：空池 / 全都 leaveLosesWork → null（调用方抛 NEED_CLOSE）', () => {
   assert.equal(pickEvictionVictim([]), null)
-  assert.equal(pickEvictionVictim([c('a', 'unsaved', 1), c('b', 'saving', 2)]), null)
+  assert.equal(pickEvictionVictim([c('a', 'unsaved', 1, true), c('b', 'saved', 2, true)]), null)
 })
 
 test('pickEvictionVictim：同样旧时取第一个（稳定，不会每次换受害者）', () => {

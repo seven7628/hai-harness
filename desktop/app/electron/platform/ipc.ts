@@ -7,6 +7,7 @@ import {
   captureArtifactView,
   closeArtifactView,
   isValidRect,
+  MAX_LIVE,
   openArtifactView,
   setArtifactBounds,
   setArtifactPalette,
@@ -143,6 +144,20 @@ export function configurePlatformIpc(d: PlatformIpcDeps): void {
       d.send('platform:event', e)
       return
     }
+    if (e.type === 'evicted') {
+      // 池满 LRU 淘汰：标签**留着**，只解绑视图（`tabArtifact` 必须保留 —— 切回来时
+      // platform:reopen 要靠它重新开票）。渲染层据此把标签标成 evicted，激活时再加载。
+      const tabId = viewToTab.get(e.tabId) ?? ''
+      if (tabId) {
+        tabToView.delete(tabId)
+        viewToTab.delete(e.tabId)
+        const pending = thumbTimers.get(e.tabId)
+        if (pending) { clearTimeout(pending); thumbTimers.delete(e.tabId) }
+        thumbAt.delete(e.tabId)
+        d.send('platform:event', { type: 'evicted', tabId })
+      }
+      return
+    }
     if (e.type === 'ready') scheduleThumb(e.tabId)
     const tabId = viewToTab.get(e.tabId) ?? e.tabId
     d.send('platform:event', { ...e, tabId })
@@ -276,7 +291,7 @@ export function registerPlatformIpc(): void {
           await new Promise((res) => setTimeout(res, 700))
         }
       }
-      if (!v) return fail('NEED_CLOSE', `同时最多打开 4 个产物页：先关掉一个产物标签再试`)
+      if (!v) return fail('NEED_CLOSE', `同时最多打开 ${MAX_LIVE} 个产物页：先关掉一个产物标签再试`)
       bind(tabId, artifactId, v.id)
       return { ok: true, data: { tabId, viewId: v.id, title } }
     } catch (e) {
@@ -310,7 +325,9 @@ export function registerPlatformIpc(): void {
     const p = raw as { tabId?: unknown; force?: unknown }
     const tabId = typeof p?.tabId === 'string' ? p.tabId : ''
     const poolId = viewOfTab(tabId)
-    if (!poolId) return { ok: true }
+    // 视图可能已经被池淘汰（LRU）：标签关掉时 `tabArtifact` 也要清，否则它会让
+    // 「已关闭的标签」还能被 reopen。
+    if (!poolId) { unbind(tabId); return { ok: true } }
     const s = artifactViewState(poolId)
     if (!s.ok) { unbind(tabId); return { ok: true } }
     if (!p?.force && shouldConfirmClose(s.data)) return fail('NEEDS_CONFIRM', '有未保存内容')

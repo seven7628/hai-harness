@@ -643,6 +643,20 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
     if (tab && isPendingWebTab(tab)) rebuildWebTab(tab)
   }, [rightExpanded, activeTab?.kind, pendingWebTabId, scope])
 
+  // 产物视图被池 LRU 淘汰（MAX_LIVE）后标签仍在、viewId 为空：它成为「当前显示的内容」时
+  // 再开票加载。判据与 web 标签的「按需重建」同源：面板展开 + 激活标签就是它。
+  const evictedArtifactTabId =
+    activeTab && activeTab.kind === 'web' && activeTab.artifactId && !activeTab.viewId && activeTab.status === 'evicted'
+      ? activeTab.id
+      : ''
+  useEffect(() => {
+    if (!rightExpanded || !evictedArtifactTabId) return
+    const tab = useAppStore.getState().tabsByScope[scope]?.tabs.find((x) => x.id === evictedArtifactTabId)
+    if (tab && tab.kind === 'web' && tab.status === 'evicted' && !tab.viewId) {
+      useAppStore.getState().reopenArtifactTab(tab.id)
+    }
+  }, [rightExpanded, evictedArtifactTabId, scope])
+
   // 插件入口（快照在 entries.ts；subscribeSurfaces 的那次重渲染会带出新的一组）。
   // rail 只放前 9 个：每个都带 ⌥⌘N，超过 9 个就没有快捷键可给，留在 ＋ 菜单里。
   const pluginRailEntries = listPluginEntries().slice(0, PLUGIN_SHORTCUT_MAX)

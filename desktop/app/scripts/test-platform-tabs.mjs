@@ -40,6 +40,7 @@ global.localStorage = {
 }
 
 const openCalls = []
+const reopenCalls = []
 const platform = {
   enabled: true,
   open: async (p) => {
@@ -53,7 +54,11 @@ const platform = {
   activate: async () => ({ ok: true }),
   rect: async () => ({ ok: true }),
   visible: async () => ({ ok: true }),
-  reopen: async () => ({ ok: true }),
+  reopen: async (tabId) => {
+    reopenCalls.push(tabId)
+    if (tabId === 'art_bad') return { ok: false, code: 'REOPEN_FAILED', error: 'no ticket' }
+    return { ok: true, data: { viewId: `v-reopen-${tabId}` } }
+  },
   adopt: async () => ({ ok: true }),
   sessions: async () => ({ ok: true, data: { items: [] } }),
   theme: async () => ({ ok: true }),
@@ -104,8 +109,8 @@ const reset = (patch = {}) => {
     ...patch,
   })
 }
-const setTabs = (tabs) => {
-  useAppStore.setState({ tabsByScope: { [S1]: { tabs, activeId: tabs[0]?.id ?? null } } })
+const setTabs = (tabs, activeId) => {
+  useAppStore.setState({ tabsByScope: { [S1]: { tabs, activeId: activeId ?? tabs[0]?.id ?? null } } })
 }
 const tabIn = (id) => {
   const s = st()
@@ -150,23 +155,50 @@ async function main() {
     eq(tab.id, 'tab_new', 'B4 id 由恢复器分配（旧 id 不复用）')
   }
 
-  console.log('\n—— C. restorePlatformArtifactTabs 重新开票 ——')
+  console.log('\n—— C. restorePlatformArtifactTabs 只给**当前激活**的那张开票（LRU：其余按需加载） ——')
   {
     reset()
     openCalls.length = 0
     const ready = artifactTab('art_a', { viewId: 'v-live' })
-    const pending = artifactTab('art_b', { viewId: undefined, status: 'opening' })
-    setTabs([ready, pending])
+    const pending = artifactTab('art_b', { viewId: undefined, status: 'evicted' })
+    // 恢复出来的标签是 'opening'：restore 必须把它改成 evicted，否则永远挂着「正在打开…」
+    const other = artifactTab('art_c', { viewId: undefined, status: 'opening' })
+    setTabs([ready, pending, other], 'art_b')
 
     st().restorePlatformArtifactTabs()
     await new Promise((r) => setTimeout(r, 30))
 
-    eq(openCalls.length, 1, 'C1 只给「没有 viewId」的标签开票（已有视图不重复开）')
-    eq(openCalls[0]?.artifactId, 'art_b', 'C2 开的是缺票的那条')
+    eq(openCalls.length, 1, 'C1 只开当前激活的那张（不在启动时把 8 个标签全开一遍）')
+    eq(openCalls[0]?.artifactId, 'art_b', 'C2 开的是激活且缺票的那条')
     eq(openCalls[0]?.tabId, 'art_b', 'C3 tabId 透传（同一标签复用）')
     eq(tabIn('art_b')?.viewId, 'v-art_b', 'C4 新票写回标签')
     eq(tabIn('art_b')?.status, 'ready', 'C5 开票成功 → ready')
     eq(tabIn('art_a')?.viewId, 'v-live', 'C6 已有视图原样保留')
+    eq(tabIn('art_c')?.viewId, undefined, 'C7 非激活的等切过去再开（仍是 evicted）')
+    eq(tabIn('art_c')?.status, 'evicted', 'C8 非激活标签保持 evicted 态')
+  }
+
+  console.log('\n—— E. 池满被淘汰的标签：切回来时 reopenArtifactTab 重新加载 ——')
+  {
+    reset()
+    reopenCalls.length = 0
+    setTabs([artifactTab('art_d', { viewId: undefined, status: 'evicted' })], 'art_d')
+    st().reopenArtifactTab('art_d')
+    eq(tabIn('art_d')?.status, 'opening', 'E1 先回到 opening（不显示旧错误）')
+    await new Promise((r) => setTimeout(r, 30))
+    eq(reopenCalls[0], 'art_d', 'E2 调的是 platform.reopen(tabId)')
+    eq(tabIn('art_d')?.viewId, 'v-reopen-art_d', 'E3 新池身份写回标签')
+    eq(tabIn('art_d')?.status, 'ready', 'E4 加载成功 → ready')
+  }
+
+  console.log('\n—— F. 重新加载失败 → error（不永远转圈） ——')
+  {
+    reset()
+    setTabs([artifactTab('art_bad', { viewId: undefined, status: 'evicted' })], 'art_bad')
+    st().reopenArtifactTab('art_bad')
+    await new Promise((r) => setTimeout(r, 30))
+    eq(tabIn('art_bad')?.status, 'error', 'F1 失败 → error')
+    assert((tabIn('art_bad')?.error || '').includes('no ticket'), 'F2 错误文案保留')
   }
 
   console.log('\n—— D. 开票失败进 error 态（不永远转圈） ——')

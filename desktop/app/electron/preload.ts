@@ -934,6 +934,7 @@ export type PlatformEventWire =
   | { type: 'close'; tabId: string }
   | { type: 'error'; tabId: string; code: string; message: string }
   | { type: 'crashed'; tabId: string; reason?: string }
+  | { type: 'evicted'; tabId: string }
   | { type: 'library' }
   | { type: 'open'; artifactId: string }
   | { type: 'library:changed' }

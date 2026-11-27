@@ -618,7 +618,7 @@ export type WebTabInstance = {
   place?: string | null
   saved?: 'saved' | 'saving' | 'unsaved' | 'reconnecting' | 'readonly' | null
   leaveLosesWork?: boolean
-  status?: 'opening' | 'loading' | 'ready' | 'error'
+  status?: 'opening' | 'loading' | 'ready' | 'error' | 'evicted'
   error?: string
 }
 // term 标签**没有持久化字段**：ptyId 归 AppState.term（运行时），标签本身只有身份。
@@ -4665,6 +4665,8 @@ export interface AppState {
   adoptPlatformArtifact(e: { type: 'open' | 'activate' | 'reopen'; artifactId: string; viewId?: string; embedUrl?: string; title?: string }): void
   /** 重启恢复：持久化里只有 artifactId 的标签，重新 view.open 拿票（池身份不跨进程）。 */
   restorePlatformArtifactTabs(): void
+  /** 视图被池淘汰（或崩溃后）重新开票加载：标签不消失，只是回到「待加载」。 */
+  reopenArtifactTab(tabId: string): void
   patchTab(id: string, patch: Partial<WebTabInstance>): void
   // R08b：「预览」显式入口（文件树右键）——建 preview 标签 + 展开右栏 + 拉内容，三件事一起做。
   // opts 只给后台路径用（autoOpenVisualFile）：activate:false 不切标签/不展开，
@@ -13962,15 +13964,36 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!bridge?.platform) return
     const st = get()
     const set0 = st.tabsByScope[tabScopeKey(st)]
-    for (const tab of set0?.tabs ?? []) {
-      if (tab.kind !== 'web' || !tab.artifactId || tab.viewId) continue
-      void (async () => {
-        await syncPlatformTheme()
-        const r = await bridge!.platform!.open({ tabId: tab.id, artifactId: tab.artifactId!, placement: 'panel' })
-        if (r.ok && r.data) get().patchTab(tab.id, { viewId: r.data.viewId, status: 'ready', title: r.data.title || tab.title })
-        else get().patchTab(tab.id, { status: 'error', error: r.error ?? r.code ?? '打开失败' })
-      })()
+    // 只给**当前激活**的那个开票：池是 LRU 的（MAX_LIVE），一次把 8 个标签全部开票
+    // 会连开连淘汰，用户还会看到一串没用的加载。其余标签标成 evicted，切过去再加载
+    // （恢复出来的标签是 'opening'，不打这个标就会一直挂着「正在打开产物…」）。
+    const tabs = set0?.tabs ?? []
+    const tab = tabs.find((t) => t.id === set0.activeId)
+    for (const t of tabs) {
+      if (t.id !== tab?.id && t.kind === 'web' && t.artifactId && !t.viewId && t.status !== 'evicted') {
+        get().patchTab(t.id, { status: 'evicted' })
+      }
     }
+    if (!tab || tab.kind !== 'web' || !tab.artifactId || tab.viewId) return
+    void (async () => {
+      await syncPlatformTheme()
+      const r = await bridge!.platform!.open({ tabId: tab.id, artifactId: tab.artifactId!, placement: 'panel' })
+      if (r.ok && r.data) get().patchTab(tab.id, { viewId: r.data.viewId, status: 'ready', title: r.data.title || tab.title })
+      else get().patchTab(tab.id, { status: 'error', error: r.error ?? r.code ?? '打开失败' })
+    })()
+  },
+  reopenArtifactTab: (tabId) => {
+    const st = get()
+    const scope = tabScopeKey(st)
+    const tab = st.tabsByScope[scope]?.tabs.find((t) => t.id === tabId)
+    if (!tab || tab.kind !== 'web' || !tab.artifactId) return
+    get().patchTab(tabId, { status: 'opening', error: undefined })
+    void (async () => {
+      await syncPlatformTheme()
+      const r = await bridge?.platform?.reopen(tabId)
+      if (r?.ok) get().patchTab(tabId, { viewId: r.data?.viewId, status: 'ready', error: undefined })
+      else get().patchTab(tabId, { status: 'error', error: r?.error ?? r?.code ?? '打开失败' })
+    })()
   },
   patchTab: (id, patch) => {
     set((s) => {

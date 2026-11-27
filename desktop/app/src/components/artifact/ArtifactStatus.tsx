@@ -5,7 +5,7 @@ import './artifact.css'
 
 // 裸 code 也要能看懂：老壳/桥侧只回 code 时，用户至少知道下一步做什么。
 const CODE_HINT: Record<string, string> = {
-  NEED_CLOSE: '同时最多打开 4 个产物页：先关掉一个产物标签再试。',
+  NEED_CLOSE: '同时打开的产物页太多（每个都在独立进程里）：先关掉一个产物标签再试。',
   PLATFORM_STARTING: '产物服务正在启动，等几秒再点重试。',
   PLATFORM_DOWN: '产物服务没在运行：重试，或重启应用。',
   OWNED_BY_OTHER: '这个产物正被另一个会话打开，稍后再试。',

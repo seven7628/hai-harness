@@ -98,6 +98,9 @@ One artifact = one session. `artifactId → session` bindings live in
   does **not** exist as an agent tool.
 - Pinned board nodes are rebased **only** when the publish originates from the canvas Ask (`agentBusy`);
   every other publish keeps G4 (drop cover + soft note, never silently move the pin).
+- **视图池是 LRU 的（`MAX_LIVE`，每窗口）**：超限淘汰最久没用的**视图**，标签一个都不消失；切回该标签
+  时按 `artifactId` 重新开票加载（`platform:reopen`，`tabArtifact` 必须保留）。`leaveLosesWork` 是唯一
+  红线 —— Shell 说关掉会丢工作的视图永远不淘汰；其余按「已保存/只读 → 没报到状态 → 自动保存中」三档挑。
 - **原生视图的坑位靠常驻低频兜底量测**（`ArtifactSurface` 的 150ms `getBoundingClientRect`，只在变化时下发）：
   ResizeObserver 只认尺寸不认 transform，拖动分隔条时布局可能在指针抬起后才提交，后台/被遮挡窗口还会
   暂停 rAF —— 只靠「事件 + 有界观察窗」一定会出现「开一会儿再拖，产物页不跟」。
