@@ -197,9 +197,27 @@ func (m *manager) deliverPlatformTurn(ctx context.Context, h platform.SessionHan
 	if strings.TrimSpace(turn.Text) == "" {
 		return nil
 	}
+	// 产物会话（registry 绑定）→ platformSessionByID；owner 是普通项目会话 → sessionByID。
+	// 第二种是「Agent 在项目会话里做出产物」这条最常走的路：P0 只认产物会话，于是那种
+	// 产物的评论永远投不进（daemon 侧表现为 HAI 面板 Offline、评论停在 inbox）。
+	if bs := m.platformSessionByID(h.ID); bs != nil {
+		return m.deliverIntoSession(ctx, h, bs, turn)
+	}
+	if bs := m.sessionByID(h.ID); bs != nil {
+		return m.deliverIntoSession(ctx, h, bs, turn)
+	}
 	bs, err := m.ensureArtifactSession(ctx, h)
 	if err != nil {
 		return err
+	}
+	return m.deliverIntoSession(ctx, h, bs, turn)
+}
+
+// deliverIntoSession 是 owner/notice 两种投递口径的唯一实现。
+// owner=true：作为一条用户消息进会话并触发模型运行；owner=false：只发 notice，不触发模型。
+func (m *manager) deliverIntoSession(ctx context.Context, h platform.SessionHandle, bs *bridgeSession, turn platform.UserTurn) error {
+	if bs == nil || bs.s == nil {
+		return &platform.Error{Code: platform.CodeNotFound, Msg: "session engine is not loaded: " + h.ID}
 	}
 	if !turn.Owner {
 		m.emitPlatformNotice(h, "wake", turn.Text)
@@ -211,6 +229,51 @@ func (m *manager) deliverPlatformTurn(ctx context.Context, h platform.SessionHan
 	bs.lastActive.Store(time.Now().UnixMilli())
 	bs.wakeRun()
 	return nil
+}
+
+// attachArtifactOwner 把产物的 owner（普通项目会话）attach 到 daemon。
+//
+// 产物由项目会话创建时 Ensure 回 OWNED_BY_OTHER（按设计不抢），但 P0 从没 attach 过
+// 项目会话 —— daemon 的 `harnesses` 里那条 session 没有 conn，Shell 的 HAI 面板于是
+// 永远 「Offline」，评论只能进 inbox。这里只在 owner 会话**已装配**时 attach：
+// 未装配就 attach 会让 daemon 以为在线，而我们的投递找不到引擎，消息会静默留在内存队列。
+// 返回 attach 成功的 session id（空 = 不适用/失败，调用方照常打开产物）。
+func (m *manager) attachArtifactOwner(ctx context.Context, artifactID string) string {
+	if m == nil || artifactID == "" {
+		return ""
+	}
+	w := m.platformWire()
+	if w == nil {
+		return ""
+	}
+	w.mu.Lock()
+	svc := w.service
+	w.mu.Unlock()
+	if svc == nil {
+		return ""
+	}
+	rec, err := svc.Record(ctx, platform.ArtifactRef{ID: artifactID, Key: platform.ArtifactKeyOf(artifactID)})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "platform: read owner of %s: %v\n", artifactID, err)
+		return ""
+	}
+	owner := ""
+	if rec.Owner != nil {
+		owner = strings.TrimSpace(rec.Owner.Session)
+	}
+	if owner == "" || m.sessionByID(owner) == nil {
+		return ""
+	}
+	ws := rec.Project
+	if ws == "" {
+		ws = rec.Root
+	}
+	h := platform.SessionHandle{ID: owner, PlatformWorkspace: ws, CWD: rec.Root, Title: rec.Title}
+	if err := svc.AttachExisting(ctx, h); err != nil {
+		fmt.Fprintf(os.Stderr, "platform: attach owner session %s (%s): %v\n", owner, rec.ID, err)
+		return ""
+	}
+	return owner
 }
 
 // injectPlatformInstructions 是 platform.ServiceOptions.Inject：adopt 返回的类型说明
@@ -335,7 +398,11 @@ func (m *manager) platformEnsureForOpen(ctx context.Context, artifactID, origin 
 	}
 	it, err := svc.Ensure(ctx, platform.ArtifactRef{ID: artifactID, Key: platform.ArtifactKeyOf(artifactID)}, origin)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "platform: ensure artifact session %s: %v\n", artifactID, err)
+		// OWNED_BY_OTHER 是正常分支（owner 是项目会话）：调用方随后会 attach owner，
+		// 不是错误，不打日志免得每次打开产物都刷一条。
+		if !platform.IsCode(err, platform.CodeOwnedByOther) {
+			fmt.Fprintf(os.Stderr, "platform: ensure artifact session %s: %v\n", artifactID, err)
+		}
 		return ""
 	}
 	return it.SessionID

@@ -47,6 +47,22 @@ electronApp.whenReady().then(async () => {
       panelBounds.x + panelBounds.width <= Math.ceil(pane.right) + 1 && panelBounds.y + panelBounds.height <= Math.ceil(pane.bottom) + 1,
       JSON.stringify({ pane, panelBounds }))
 
+    // 标签右键菜单：原生 WebContentsView 恒在 DOM 之上，菜单开着时必须先隐藏视图，
+    // 否则菜单会被产物画面盖住（用户 2026-11-27 报「右键标签，弹框内容被遮挡」）。
+    await evalIn(win.webContents, `
+      const el = document.querySelector('.rtab.on') || document.querySelector('.rtab');
+      const r = el.getBoundingClientRect();
+      el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, buttons: 2, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 }));
+      return true`)
+    await waitFor(() => evalIn(win.webContents, `return !!document.querySelector('.ctx-menu')`), { label: 'tab ctx menu' })
+    await sleep(260)
+    const ctxHidden = artifactViewState(poolId)
+    check('标签右键菜单开着时产物视图让位', ctxHidden.ok && ctxHidden.data.visible === false,
+      JSON.stringify(ctxHidden.ok ? ctxHidden.data : ctxHidden))
+    await evalIn(win.webContents, `window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); return true`)
+    await waitFor(async () => { const st = artifactViewState(poolId); return st.ok && st.data.visible === true }, { label: 'view back after ctx menu closed' })
+    check('关掉菜单后产物视图回来', true)
+
     let loads = 0
     wc.on('did-start-loading', () => { loads++ })
 
@@ -75,6 +91,16 @@ electronApp.whenReady().then(async () => {
     check('还原回 panel 尺寸', Math.abs(backBox.height - panelBox.height) <= 2, JSON.stringify({ panelBox, backBox }))
     check('还原也不 reload', loads === 0, `loads=${loads}`)
     check('还原后 URL 不变', artifactWebContents()?.getURL() === url)
+
+    // 刷新渲染层：旧 tabId 全部作废，池里的视图必须先隐藏（用户 2026-11-27 报：
+    // 右栏收起着刷新，产物页仍按旧矩形浮在新 UI 上）。restore 会按 artifactId 复用视图。
+    const reloaded = new Promise((res) => win.webContents.once('did-finish-load', res))
+    await win.webContents.reload()
+    await reloaded
+    await sleep(350)
+    const afterReload = artifactViewState(poolId)
+    check('刷新后旧产物视图被隐藏（不浮在新 UI 上）', afterReload.ok && afterReload.data.visible === false,
+      JSON.stringify(afterReload.ok ? afterReload.data : afterReload))
 
     code = fails.length ? 1 : 0
     console.log(fails.length ? `\n❌ ${fails.length} failed` : '\n✅ platform layout e2e passed')

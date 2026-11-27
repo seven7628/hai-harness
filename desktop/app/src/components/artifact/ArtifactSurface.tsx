@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react'
 import { useAppStore, type WebTabInstance } from '../../store/useAppStore'
 import { embedRectOf } from '../../lib/embedRect'
 import { showNativeViewGuarded } from '../../lib/nativeViewGate'
-import { uiModalOpenOf } from '../../lib/uiOverlay'
+import { uiModalOpenOf, useDomOverlayOpen } from '../../lib/uiOverlay'
 import type { PlatformApi } from '../../platform/types'
 import { ArtifactStatus } from './ArtifactStatus'
 import './artifact.css'
@@ -36,7 +36,12 @@ export function ArtifactSurface({
       askRelease: !!s.release,
     }),
   )
-  const suppressed = !rightExpanded || modalOpen
+  // 右栏面板级菜单（⌄ / ＋ / 标签右键）由 store 镜像（RightPanel 的 panelMenuOpen）。
+  // 原生视图恒在 DOM 之上，菜单不隐藏就会被产物画面盖住（2026-11-27 用户报「右键标签，
+  // 弹框内容被遮挡」）。DOM 覆盖层（其它右键菜单 / 选择浮层…）再问一次 DOM 兜底。
+  const menuOpen = useAppStore((s) => s.panelMenuOpen)
+  const domOverlayOpen = useDomOverlayOpen(ref, !!tab.viewId)
+  const suppressed = !rightExpanded || modalOpen || menuOpen || domOverlayOpen
 
   // 激活 + 可见性：切标签、panel↔max、浮层 gate 都走这里。
   useEffect(() => {

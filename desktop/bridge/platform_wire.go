@@ -493,6 +493,11 @@ func (m *manager) platformCmdOpen(c command) {
 	sessionID := ""
 	ectx, ecancel := context.WithTimeout(context.Background(), 8*time.Second)
 	sessionID = m.platformEnsureForOpen(ectx, id, str(c.Payload, "session_id"))
+	if sessionID == "" {
+		// 产物由普通项目会话创建：不抢 owner，但把它 attach 给 daemon，HAI 面板才会在线、
+		// 评论才会作为用户消息进那个会话（见 attachArtifactOwner 的注释）。
+		sessionID = m.attachArtifactOwner(ectx, id)
+	}
 	ecancel()
 	// view.open 自带 10s 超时；这里给命令一个外层上限（Electron 侧 15s）。
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

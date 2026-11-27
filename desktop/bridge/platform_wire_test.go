@@ -4,12 +4,15 @@ package main
 // registry 会话列表、事件转发。不启动 daemon（用 nil client 的 adapter 覆盖失败分支）。
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/seven7628/hai-harness/artifacts"
+	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/platform"
 	"github.com/seven7628/hai-harness/tools"
 )
@@ -268,5 +271,68 @@ func TestPlatformWireEmitNonBlocking(t *testing.T) {
 	}
 	if w.dropped.Load() != 1 {
 		t.Fatalf("dropped=%d, want 1", w.dropped.Load())
+	}
+}
+
+// 产物由**普通项目会话**创建时（Ensure 回 OWNED_BY_OTHER，不抢），评论必须能进那个会话。
+// 之前 deliverPlatformTurn 只认产物会话：项目会话做出来的产物的评论永远投不进去，
+// daemon 侧 HAI 面板也就永远 Offline（2026-11-27 用户报）。
+func TestPlatformWakeDeliversIntoOwningProjectSession(t *testing.T) {
+	m, _ := testManager(t)
+	ws := m.runtime(t.TempDir())
+	bs, err := m.createIn(ws, "s-owner-slides", "", sessionOpts{})
+	if err != nil {
+		t.Fatalf("createIn: %v", err)
+	}
+	h := platform.SessionHandle{ID: bs.id, PlatformWorkspace: ws.path, CWD: ws.path, Title: "Slides 示例"}
+	text := "[Open Artifact] Slides 示例 · 评论\n\n```text\n你好\n```"
+	if err := m.deliverPlatformTurn(context.Background(), h, platform.UserTurn{
+		Text:  text,
+		Owner: true,
+		Key:   platform.ArtifactKeyOf("art_owner000000001"),
+	}); err != nil {
+		t.Fatalf("deliverPlatformTurn: %v", err)
+	}
+	msgs := bs.s.History()
+	if len(msgs) == 0 {
+		t.Fatal("owner wake did not land in the project session")
+	}
+	last := msgs[len(msgs)-1]
+	if last.Role != core.User {
+		t.Fatalf("last message role = %q, want user", last.Role)
+	}
+	if len(last.Content) == 0 || !strings.Contains(last.Content[0].Content, "你好") {
+		t.Fatalf("last message = %+v, want the comment text", last.Content)
+	}
+}
+
+// 非 owner（协作方/系统）仍然只发 notice：不进会话历史，也不触发模型。
+func TestPlatformWakeFromNonOwnerStaysNoticeForProjectSession(t *testing.T) {
+	m, _ := testManager(t)
+	ws := m.runtime(t.TempDir())
+	bs, err := m.createIn(ws, "s-owner-notice", "", sessionOpts{})
+	if err != nil {
+		t.Fatalf("createIn: %v", err)
+	}
+	before := len(bs.s.History())
+	h := platform.SessionHandle{ID: bs.id, PlatformWorkspace: ws.path, CWD: ws.path, Title: "Slides 示例"}
+	if err := m.deliverPlatformTurn(context.Background(), h, platform.UserTurn{
+		Text:  "[Open Artifact] Slides 示例 · 评论\n\n```text\n别人说的话\n```",
+		Owner: false,
+	}); err != nil {
+		t.Fatalf("deliverPlatformTurn: %v", err)
+	}
+	if got := len(bs.s.History()); got != before {
+		t.Fatalf("non-owner wake changed session messages: %d → %d", before, got)
+	}
+}
+
+// 未装配的 owner 不能静默吞：投递必须报错（Service 会留在队列里等下次 attach）。
+func TestPlatformWakeUnknownSessionErrors(t *testing.T) {
+	m, _ := testManager(t)
+	h := platform.SessionHandle{ID: "s-not-loaded", PlatformWorkspace: t.TempDir(), CWD: t.TempDir(), Title: "x"}
+	err := m.deliverPlatformTurn(context.Background(), h, platform.UserTurn{Text: "hi", Owner: true})
+	if err == nil {
+		t.Fatal("wake to an unknown session must return an error (so it gets queued)")
 	}
 }

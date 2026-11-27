@@ -259,6 +259,58 @@ func TestEnsureDoesNotStealOwner(t *testing.T) {
 	}
 }
 
+// Record 是 bridge 判断「owner 是不是已装配的项目会话」的入口：产物由项目会话创建时，
+// 打开产物要把那个会话 attach 给 daemon（否则 Shell 的 HAI 面板永远 Offline）。
+func TestRecordExposesProjectOwner(t *testing.T) {
+	h := newServiceHarness(t, &fakeFactory{})
+	rec := ArtifactRecord{
+		ID: "art_1", Title: "Q4 路演", Root: "/r/q4", Project: "/p/go-code",
+		Owner: &ArtifactOwner{Session: "s_project_chat", Harness: HarnessName},
+	}
+	raw, _ := json.Marshal(rec)
+	if err := os.WriteFile(filepath.Join(h.home, "artifacts", "art_1.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := h.service.Record(context.Background(), ArtifactRef{ID: "art_1"})
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	if got.Owner == nil || got.Owner.Session != "s_project_chat" {
+		t.Fatalf("owner = %+v, want s_project_chat", got.Owner)
+	}
+	if got.Project != "/p/go-code" || got.Root != "/r/q4" {
+		t.Fatalf("record = %+v, want project/root preserved", got)
+	}
+}
+
+// 项目会话 owner 被 attach（为了让 Shell 在线）之后，Ensure 仍然**不能**把它绑进产物
+// registry：那条路后续会用 artifactRuntime 装配同名会话（另一个 store），消息会进空会话。
+func TestEnsureDoesNotBindTrackedProjectOwner(t *testing.T) {
+	factory := &fakeFactory{}
+	h := newServiceHarness(t, factory)
+	rec := ArtifactRecord{
+		ID: "art_1", Title: "Q4 路演", Root: "/r/q4",
+		Owner: &ArtifactOwner{Session: "s_project_chat", Harness: HarnessName},
+	}
+	raw, _ := json.Marshal(rec)
+	if err := os.WriteFile(filepath.Join(h.home, "artifacts", "art_1.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.service.AttachExisting(context.Background(), SessionHandle{ID: "s_project_chat", PlatformWorkspace: "/p", Title: "chat"}); err != nil {
+		t.Fatalf("AttachExisting: %v", err)
+	}
+	_, err := h.service.Ensure(context.Background(), ArtifactRef{ID: "art_1"}, "")
+	if !IsCode(err, CodeOwnedByOther) {
+		t.Fatalf("Ensure = %v (%s), want OWNED_BY_OTHER", err, CodeOf(err))
+	}
+	if factory.callCount() != 0 {
+		t.Fatal("Ensure created an artifact session for a project-session owner")
+	}
+	if items := h.reg.All(); len(items) != 0 {
+		t.Fatalf("registry = %+v, want no binding for a project-session owner", items)
+	}
+}
+
 func TestEnsureBindsWhenOwnerIsOurSession(t *testing.T) {
 	factory := &fakeFactory{}
 	h := newServiceHarness(t, factory)
@@ -393,5 +445,31 @@ func TestServiceAttachExistingRestores(t *testing.T) {
 	// attach 的 inbox 被投递。
 	if turns := h.deliveredTurns(); len(turns) != 1 {
 		t.Fatalf("inbox turns after AttachExisting = %+v", turns)
+	}
+} // attach 必须重投我们自己的离线队列：项目会话 owner 在「引擎未装配」时会入队，
+// 下一次打开产物重新 attach（bridge 的 attachArtifactOwner）要把它放出来，否则评论静默滞留。
+func TestAttachExistingDrainsQueuedTurns(t *testing.T) {
+	h := newServiceHarness(t, &fakeFactory{})
+	turn := UserTurn{Text: "排队的一条评论", Owner: true, Key: ArtifactKeyOf("art_1")}
+	if status, err := h.service.Deliver(context.Background(), "s_offline", turn, false); err != nil || status != WakeQueued {
+		t.Fatalf("Deliver = %q, %v; want queued", status, err)
+	}
+	if h.service.Pending("s_offline") != 1 {
+		t.Fatalf("pending = %d, want 1", h.service.Pending("s_offline"))
+	}
+	if err := h.service.AttachExisting(context.Background(), SessionHandle{ID: "s_offline", PlatformWorkspace: "/ws", Title: "slides"}); err != nil {
+		t.Fatalf("AttachExisting: %v", err)
+	}
+	if got := h.service.Pending("s_offline"); got != 0 {
+		t.Fatalf("pending after attach = %d, want 0 (queue not drained)", got)
+	}
+	found := false
+	for _, got := range h.deliveredTurns() {
+		if got.Text == turn.Text {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("queued turn was not delivered: %+v", h.deliveredTurns())
 	}
 }

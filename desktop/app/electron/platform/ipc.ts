@@ -104,6 +104,27 @@ function unbind(tabId: string): void {
   tabArtifact.delete(tabId)
 }
 
+/**
+ * 渲染层刷新：旧页面的 tabId 全部作废（新页面从 t1 重新发号），而池里的
+ * WebContentsView 还在主进程里 —— 必须立刻隐藏 + 解绑。
+ *
+ * 不这么做的症状（2026-11-27 用户报）：右栏收起着刷新，旧视图仍按刷新前的矩形浮在
+ * 新页面上，压住主界面；新的 renderer 没有对应的 ArtifactSurface，也就永远不会去 hide 它。
+ * **不清池**：restore 按 artifactId 复用同一个视图（编辑态留住），新票由 platform:open 换。
+ */
+export function resetArtifactBindings(): void {
+  for (const poolId of new Set(tabToView.values())) {
+    try {
+      setArtifactVisible(poolId, false)
+    } catch {
+      // 窗口/视图已销毁：隐藏没有意义，映射照样要清。
+    }
+  }
+  tabToView.clear()
+  viewToTab.clear()
+  tabArtifact.clear()
+}
+
 /** daemon 的 viewId 是 ticket 的身份；池里的 tab 映射要反查（bridge 事件只带前者）。 */
 function tabOfDaemonView(viewId: string): string | null {
   if (!viewId) return null

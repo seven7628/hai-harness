@@ -171,9 +171,10 @@ func (s *Service) setErr(err error) {
 //
 // owner 判定为什么需要三个条件：平台没有「owner 置空」接口（V3 §5.3），所以
 // 我们自己的产物会话被删掉之后，record 里的 owner 仍指向那个死会话。判据：
-//   - owner 在我们 registry 里，或 owner 会话正被 bridge 跟踪 → 是我们 / 可绑定；
+//   - owner 在我们的**产物 registry** 里 → 是我们 / 可绑定；
 //   - registry 有这条产物、但 sessionId 为空（=我们删过它）→ 重建 + adopt；
-//   - 其余（owner 在线但未知 / 从未见过）→ OWNED_BY_OTHER，不抢。
+//   - 其余（项目会话 owner / 未知）→ OWNED_BY_OTHER，不抢；项目会话由 bridge
+//     另外 attach 给 daemon（只为了 HAI 面板在线与评论投递），不进 registry。
 func (s *Service) Ensure(ctx context.Context, ref ArtifactRef, originSession string) (ArtifactSession, error) {
 	if strings.TrimSpace(ref.ID) == "" {
 		return ArtifactSession{}, &Error{Code: CodeInvalidArg, Msg: "Ensure: empty artifact id"}
@@ -213,8 +214,11 @@ func (s *Service) Ensure(ctx context.Context, ref ArtifactRef, originSession str
 	}
 	if rec.Owner != nil && rec.Owner.Session != "" {
 		owner := rec.Owner.Session
+		// 只认 registry 里的产物会话。**不能**用 s.Has(owner)：项目会话 owner 也会
+		// 被 attach（为了让 Shell 在线），把它绑进产物 registry 会让后续投递走
+		// artifactRuntime 去装配同名会话 —— 那是另一个 store，等于把消息投进空会话。
 		_, boundToUs := s.opts.Registry.BySession(owner)
-		if boundToUs || s.Has(owner) {
+		if boundToUs {
 			it, err := s.opts.Registry.Bind(ref.Key, owner, rec)
 			if err != nil {
 				return ArtifactSession{}, err
@@ -343,6 +347,16 @@ func (s *Service) recordFor(ref ArtifactRef) (ArtifactRecord, error) {
 	return ArtifactRecord{}, err
 }
 
+// Record 读平台产物 record（root/project/title/owner）。bridge 用它判断「owner 是不是
+// 本进程已装配的项目会话」——产物由普通会话创建时，dashboard 的 HAI 面板要在线就得把
+// 那个项目会话 attach 给 daemon（P0 只 attach 了产物会话，这类产物会永远 Offline）。
+func (s *Service) Record(ctx context.Context, ref ArtifactRef) (ArtifactRecord, error) {
+	if ref.Key == "" {
+		ref.Key = ArtifactKeyOf(ref.ID)
+	}
+	return s.recordFor(ref)
+}
+
 // ---------------- attach / adopt ----------------
 
 // attach 把会话登记到产物上，返回平台给的 key（权威）与投递过的 inbox 数。
@@ -374,8 +388,13 @@ func (s *Service) AttachExisting(ctx context.Context, h SessionHandle) error {
 	if err := s.Track(h); err != nil {
 		return err
 	}
-	_, err := s.attach(ctx, h)
-	return err
+	if _, err := s.attach(ctx, h); err != nil {
+		return err
+	}
+	// attach 顺手重投我们自己的离线队列：项目会话 owner 在「引擎没装配」的那次投递里
+	// 会入队（见 Deliver），下一次打开产物重新 attach 时必须有地方把它放出来。
+	s.drain(ctx, h)
+	return nil
 }
 
 func (s *Service) adopt(ctx context.Context, key string, h SessionHandle) error {

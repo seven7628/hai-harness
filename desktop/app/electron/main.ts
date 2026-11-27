@@ -57,7 +57,7 @@ import { MEDIA_SCHEME_PRIVILEGES, mediaStats, mediaUrlForFile, registerMediaProt
 import { SURFACE_SCHEME_PRIVILEGES, registerSurfaceProtocol } from './surface-protocol'
 import { openArtifactHome, ensureDaemon, stopDaemon, runtimeDirFor } from './platform/supervisor'
 import { THUMB_SCHEME_PRIVILEGES, installThumbProtocol } from './platform/thumb-protocol'
-import { configurePlatformIpc, forwardPlatformBridgeEvent, registerPlatformIpc } from './platform/ipc'
+import { configurePlatformIpc, forwardPlatformBridgeEvent, registerPlatformIpc, resetArtifactBindings } from './platform/ipc'
 import { closeArtifactViewsForWindow, setArtifactSaved } from './platform/artifact-view'
 import { scanLibrary, watchLibrary } from './platform/library-index'
 
@@ -1138,6 +1138,10 @@ function createWindow(): void {
     // 刷新完成后由 renderer 的可见性 effect 按需重新 show。
     hideEmbed()
     hideAllPluginApps()
+    // 产物平台视图同一个坑：池在主进程，renderer 的 tabId 刷新后全部作废（新页面从 t1 发号）。
+    // 只隐藏不解绑会留下旧绑定；只解绑不隐藏会浮在新页面上（用户 2026-11-27 报「右栏收起了
+    // 刷新后产物页还在」）。restore 走 platform:open 按 artifactId 复用视图、换新票。
+    resetArtifactBindings()
   })
   // renderer 首帧/动画开始回传（preload 经 console-message 或 IPC）
   mainWindow.webContents.on('did-stop-loading', () => {
