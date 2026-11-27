@@ -372,10 +372,6 @@
         "to": "ego-browser-skill"
       },
       {
-        "from": "../vendor/office-skills",
-        "to": "office-skills"
-      },
-      {
         "from": "../vendor/visual-skills",
         "to": "visual-skills"
       },

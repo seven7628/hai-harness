@@ -136,7 +136,7 @@ func TestExploreLoopLoadSkillSharesCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Explore 引擎必须注册 load_skill: %v", err)
 	}
-	if _, err := tool.Call(nil, "", `{"name":"screenshot-to-ui"}`); err == nil {
+	if _, err := tool.Call(nil, "", `{"name":"visual-review"}`); err == nil {
 		t.Error("纯文本模型的 load_skill 必须拒绝需要图片输入的技能（与清单同源）")
 	}
 	if _, err := tool.Call(nil, "", `{"name":"visual-ui"}`); err != nil {

@@ -373,23 +373,12 @@ function bundledEgoSkillDir(): string {
   return path.resolve(APP_ROOT, '..', 'vendor', 'ego-browser-skill')
 }
 
-// 内置办公技能集合目录（docx/xlsx/pdf/pptx，2026-09；随包分发）：
-// 打包态 → Contents/Resources/office-skills（electron-builder extraResources）；
-// dev → 仓库 desktop/vendor/office-skills。目录下每个子目录 = 一个技能（各含 SKILL.md）。
-// 传集合目录而非每技能一个 env：新增技能只加子目录，Go/TS 接线都不动。
-function bundledOfficeSkillsDir(): string {
-  if (app.isPackaged) {
-    return path.join(process.resourcesPath, 'office-skills')
-  }
-  return path.resolve(APP_ROOT, '..', 'vendor', 'office-skills')
-}
-
-// 内置视觉/UI 技能集合目录（visual-ui / screenshot-to-ui / visual-review，2026-10；随包分发）：
+// 内置视觉/UI 技能集合目录（visual-ui / visual-review，2026-10；随包分发）：
 // 打包态 → Contents/Resources/visual-skills（electron-builder extraResources）；
 // dev → 仓库 desktop/vendor/visual-skills。与办公技能**完全同一套**同步机制
 // （Go 侧 syncBundledSkills，逐子目录 → ~/.agents/skills，按 frontmatter version 决定覆盖）。
 //
-// 与智谱 GLM-skills 的关键差别：这三个技能全程由**会话选中的模型**执行
+// 与智谱 GLM-skills 的关键差别：这些技能全程由**会话选中的模型**执行
 // （模型自己 read_file 看图、自己写 HTML/代码），不调用任何外部视觉 API、不需要额外
 // key 或 Python 依赖。哪些技能对当前会话可见由 bridge 的 skill_capability.go 按
 // 选中模型的能力（requires.input: [image]）决定。
@@ -471,12 +460,6 @@ function bridgeEnv(): NodeJS.ProcessEnv {
   // 打包 = Resources/ego-browser-skill。Go bridge 据此同步到 ~/.agents/skills/ego-browser
   // （不存在才复制——未装 ego lite 的机器也能发现技能；已存在尊重 ego onboarding symlink）。
   env.GO_CODE_EGO_SKILL_DIR = bundledEgoSkillDir()
-  // 内置办公技能集合目录（随包分发）：dev = 仓库 desktop/vendor/office-skills；
-  // 打包 = Resources/office-skills。Go bridge 据此把每个技能子目录同步到
-  // ~/.agents/skills/<name>（不存在才复制）——这些技能此前只活在工作区
-  // .agents/skills，换 workspace 或打包分发就丢了；同步到全局层后跨工作区可用。
-  // （「已存在即跳过」是逐技能判断的：新增一个技能目录能到达已装用户，改既有技能内容则到不了。）
-  env.GO_CODE_OFFICE_SKILLS_DIR = bundledOfficeSkillsDir()
   // 内置视觉/UI 技能集合目录（随包分发）：dev = 仓库 desktop/vendor/visual-skills；
   // 打包 = Resources/visual-skills。Go bridge 逐子目录同步到 ~/.agents/skills/<name>。
   // 与上面办公技能同样的「集合目录」设计：新增一个视觉技能只加子目录，两侧接线都不动。

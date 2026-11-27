@@ -106,5 +106,4 @@ you actually saw.
 - The user wants a measured WCAG conformance report (every criterion, signed off): say this is a
   design review, not a conformance audit, and list what you did verify.
 - The target is a third-party site the user does not own and they want a full replication review:
-  reviewing is fine, but do not produce a replica — see the authorization rule in
-  `screenshot-to-ui`.
+  reviewing is fine, but do not produce a replica.

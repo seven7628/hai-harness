@@ -2127,31 +2127,25 @@ func (m *manager) runtime(path string) *workspaceRuntime {
 		}
 		return m.pluginRuntimes[id]
 	}
-	// 办公技能随包分发同步（2026-09）：内置技能集合（dev = desktop/vendor/office-skills；
-	// 打包 = Resources/office-skills）下的每个技能子目录 → ~/.agents/skills/<name>
-	//（不存在才复制，逐技能判断：新增技能目录能到达已装用户，改既有技能内容则到不了）。
-	// 此前这些技能只活在工作区 .agents/skills——换 workspace
-	// 就看不到、打包也不分发；同步到全局层后跨工作区可用。
+	// 随包技能同步（2026-09 起）：内置技能集合目录下的每个技能子目录 → ~/.agents/skills/<name>
+	//（按 frontmatter version 决定是否覆盖用户副本）。集合：视觉/UI（GO_CODE_VISUAL_SKILLS_DIR）、
+	// CreateMode（GO_CODE_CREATE_MODE_SKILLS_DIR）。
 	// ⚠ 位置必须在下方的 buildSkillsRegistry **之前**：注册表只扫一次目录，若先建表
 	// 再同步，首次启动技能已落盘却不在清单里（E2E 实测：registry skills = []），
 	// 用户得手动 /reload_skills 才能 load_skill。失败不阻断启动。
-	officeSyncStart := time.Now()
-	if err := ensureOfficeSkillsSynced(); err != nil {
-		fmt.Fprintf(os.Stderr, "⚠ 办公技能同步失败: %v\n", err)
-	}
-	// 视觉/UI 技能（2026-10）：同一套同步机制，源目录 = GO_CODE_VISUAL_SKILLS_DIR
-	// （dev = desktop/vendor/visual-skills，打包 = Resources/visual-skills）。
-	// ⚠ 与上方同理必须早于 buildSkillsRegistry（注册表只扫一次目录）。
+	skillsSyncStart := time.Now()
 	if err := ensureVisualSkillsSynced(); err != nil {
 		fmt.Fprintf(os.Stderr, "⚠ 视觉技能同步失败: %v\n", err)
 	}
-	// CreateMode 技能（2026-11）：同样是随包技能集合，源目录 = GO_CODE_CREATE_MODE_SKILLS_DIR
-	// （dev = desktop/vendor/create-mode-skills，打包 = Resources/create-mode-skills）。
-	// ⚠ 必须早于 buildSkillsRegistry；否则首次启动已落盘却不在清单里。
 	if err := ensureCreateModeSkillsSynced(); err != nil {
 		fmt.Fprintf(os.Stderr, "⚠ CreateMode 技能同步失败: %v\n", err)
 	}
-	startupLog("A5.officeSkillsSynced", officeSyncStart) // 名字保留：启动日志的既有消费方按它计时
+	// 已退役的内置技能（docx/xlsx/pptx/pdf/screenshot-to-ui）：老用户的
+	// ~/.agents/skills 里还留着副本，不清掉技能面板会继续列出一堆已经没人维护的技能。
+	if err := retireBundledSkills(retiredBundledSkills); err != nil {
+		fmt.Fprintf(os.Stderr, "⚠ 退役技能清理失败: %v\n", err)
+	}
+	startupLog("A5.bundledSkillsSynced", skillsSyncStart)
 	// ego-browser skill 随包分发同步（2026-09）：内置 skill（Resources/ego-browser-skill）
 	// → ~/.agents/skills/ego-browser（不存在才复制）。保证未装 ego lite 的机器上
 	// 打包版也能在技能面板看到 ego-browser（对齐 browser/computer 的 vendor 同步）。

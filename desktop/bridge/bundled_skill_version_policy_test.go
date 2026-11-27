@@ -1,6 +1,6 @@
 package main
 
-// 办公技能「内容更新」版本策略测试（2026-09-18 用户拍板 frontmatter `version` 的配套）。
+// 内置技能「内容更新」版本策略测试（2026-09-18 用户拍板 frontmatter `version` 的配套）。
 //
 // 策略（实现见 office_skill_sync.go 的 shouldUpdateSkill）：
 //
@@ -20,12 +20,12 @@ import (
 	"testing"
 )
 
-// mkOfficeSkillVer 造带 frontmatter version 的最小技能（version 传空串 = 不写该字段，
+// mkBundledSkillVer 造带 frontmatter version 的最小技能（version 传空串 = 不写该字段，
 // 用于模拟历史副本/无版本内置技能）。
-func mkOfficeSkillVer(t *testing.T, root, name, version string) {
+func mkBundledSkillVer(t *testing.T, root, name, version string) {
 	t.Helper()
 	dir := filepath.Join(root, name)
-	mkOfficeSkillAt(t, dir, name)
+	mkBundledSkillAt(t, dir, name)
 	if version == "" {
 		return
 	}
@@ -65,45 +65,45 @@ func readSkillMD(t *testing.T, dir string) string {
 
 func TestEnsureOfficeSkillsSyncedVersionPolicyUpdatesOlder(t *testing.T) {
 	home := t.TempDir()
-	src := filepath.Join(t.TempDir(), "office-skills")
-	mkOfficeSkillVer(t, src, "docx", "1.2.0")
-	dst := writeInstalledSkill(t, home, "docx", "0.9.0", "用户改过的旧版")
+	src := filepath.Join(t.TempDir(), "visual-skills")
+	mkBundledSkillVer(t, src, "visual-review", "1.2.0")
+	dst := writeInstalledSkill(t, home, "visual-review", "0.9.0", "用户改过的旧版")
 
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, src)
-	if err := ensureOfficeSkillsSynced(); err != nil {
+	t.Setenv(visualSkillsDirEnv, src)
+	if err := ensureVisualSkillsSynced(); err != nil {
 		t.Fatalf("sync err: %v", err)
 	}
-	if got, want := readSkillMD(t, dst), readSkillMD(t, filepath.Join(src, "docx")); got != want {
+	if got, want := readSkillMD(t, dst), readSkillMD(t, filepath.Join(src, "visual-review")); got != want {
 		t.Fatalf("装了更旧版本应被覆盖：\ngot  %q\nwant %q", got, want)
 	}
 }
 
 func TestEnsureOfficeSkillsSyncedVersionPolicyUpdatesLegacyWithoutVersion(t *testing.T) {
 	home := t.TempDir()
-	src := filepath.Join(t.TempDir(), "office-skills")
-	mkOfficeSkillVer(t, src, "docx", "1.2.0")
-	dst := writeInstalledSkill(t, home, "docx", "", "首装那天的老副本")
+	src := filepath.Join(t.TempDir(), "visual-skills")
+	mkBundledSkillVer(t, src, "visual-review", "1.2.0")
+	dst := writeInstalledSkill(t, home, "visual-review", "", "首装那天的老副本")
 
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, src)
-	if err := ensureOfficeSkillsSynced(); err != nil {
+	t.Setenv(visualSkillsDirEnv, src)
+	if err := ensureVisualSkillsSynced(); err != nil {
 		t.Fatalf("sync err: %v", err)
 	}
-	if got, want := readSkillMD(t, dst), readSkillMD(t, filepath.Join(src, "docx")); got != want {
+	if got, want := readSkillMD(t, dst), readSkillMD(t, filepath.Join(src, "visual-review")); got != want {
 		t.Fatalf("历史副本（无 version）应被内置版修好：\ngot  %q\nwant %q", got, want)
 	}
 }
 
 func TestEnsureOfficeSkillsSyncedVersionPolicyKeepsSameVersionUserEdits(t *testing.T) {
 	home := t.TempDir()
-	src := filepath.Join(t.TempDir(), "office-skills")
-	mkOfficeSkillVer(t, src, "docx", "1.2.0")
-	dst := writeInstalledSkill(t, home, "docx", "1.2.0", "同版本下用户自己改的内容")
+	src := filepath.Join(t.TempDir(), "visual-skills")
+	mkBundledSkillVer(t, src, "visual-review", "1.2.0")
+	dst := writeInstalledSkill(t, home, "visual-review", "1.2.0", "同版本下用户自己改的内容")
 
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, src)
-	if err := ensureOfficeSkillsSynced(); err != nil {
+	t.Setenv(visualSkillsDirEnv, src)
+	if err := ensureVisualSkillsSynced(); err != nil {
 		t.Fatalf("sync err: %v", err)
 	}
 	if got := readSkillMD(t, dst); !strings.Contains(got, "同版本下用户自己改的内容") {
@@ -113,13 +113,13 @@ func TestEnsureOfficeSkillsSyncedVersionPolicyKeepsSameVersionUserEdits(t *testi
 
 func TestEnsureOfficeSkillsSyncedVersionPolicyKeepsNewerUserVersion(t *testing.T) {
 	home := t.TempDir()
-	src := filepath.Join(t.TempDir(), "office-skills")
-	mkOfficeSkillVer(t, src, "docx", "1.2.0")
-	dst := writeInstalledSkill(t, home, "docx", "2.0.0", "用户自管版本（钉住自己的副本）")
+	src := filepath.Join(t.TempDir(), "visual-skills")
+	mkBundledSkillVer(t, src, "visual-review", "1.2.0")
+	dst := writeInstalledSkill(t, home, "visual-review", "2.0.0", "用户自管版本（钉住自己的副本）")
 
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, src)
-	if err := ensureOfficeSkillsSynced(); err != nil {
+	t.Setenv(visualSkillsDirEnv, src)
+	if err := ensureVisualSkillsSynced(); err != nil {
 		t.Fatalf("sync err: %v", err)
 	}
 	if got := readSkillMD(t, dst); !strings.Contains(got, "用户自管版本") {
@@ -129,10 +129,10 @@ func TestEnsureOfficeSkillsSyncedVersionPolicyKeepsNewerUserVersion(t *testing.T
 
 func TestEnsureOfficeSkillsSyncedVersionPolicyRepairsBrokenInstalled(t *testing.T) {
 	home := t.TempDir()
-	src := filepath.Join(t.TempDir(), "office-skills")
-	mkOfficeSkillVer(t, src, "docx", "1.2.0")
+	src := filepath.Join(t.TempDir(), "visual-skills")
+	mkBundledSkillVer(t, src, "visual-review", "1.2.0")
 	// 坏副本：frontmatter 缺 name/description（ParseSkill 会失败 → 注册表根本加载不了它）
-	dst := filepath.Join(home, ".agents", "skills", "docx")
+	dst := filepath.Join(home, ".agents", "skills", "visual-review")
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -141,24 +141,24 @@ func TestEnsureOfficeSkillsSyncedVersionPolicyRepairsBrokenInstalled(t *testing.
 	}
 
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, src)
-	if err := ensureOfficeSkillsSynced(); err != nil {
+	t.Setenv(visualSkillsDirEnv, src)
+	if err := ensureVisualSkillsSynced(); err != nil {
 		t.Fatalf("sync err: %v", err)
 	}
-	if got, want := readSkillMD(t, dst), readSkillMD(t, filepath.Join(src, "docx")); got != want {
+	if got, want := readSkillMD(t, dst), readSkillMD(t, filepath.Join(src, "visual-review")); got != want {
 		t.Fatalf("坏副本应被内置版修好：\ngot  %q\nwant %q", got, want)
 	}
 }
 
 func TestEnsureOfficeSkillsSyncedVersionPolicySkipsUnversionedBundled(t *testing.T) {
 	home := t.TempDir()
-	src := filepath.Join(t.TempDir(), "office-skills")
-	mkOfficeSkillVer(t, src, "docx", "") // 内置无 version
-	dst := writeInstalledSkill(t, home, "docx", "", "用户副本")
+	src := filepath.Join(t.TempDir(), "visual-skills")
+	mkBundledSkillVer(t, src, "visual-review", "") // 内置无 version
+	dst := writeInstalledSkill(t, home, "visual-review", "", "用户副本")
 
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, src)
-	if err := ensureOfficeSkillsSynced(); err != nil {
+	t.Setenv(visualSkillsDirEnv, src)
+	if err := ensureVisualSkillsSynced(); err != nil {
 		t.Fatalf("sync err: %v", err)
 	}
 	if got := readSkillMD(t, dst); !strings.Contains(got, "用户副本") {

@@ -1,6 +1,6 @@
 package main
 
-// 办公技能随包分发同步测试（2026-09）：
+// 内置技能随包分发同步测试（2026-09）：
 //   - 三个技能全新 → 三个都复制（含子目录递归）
 //   - 目标已存在（真实目录）→ 按 frontmatter `version` 决策（见文件头「内容更新机制」）：
 //     内置无 version → 不覆盖；装了但无 version（历史副本）→ 覆盖；装了 < 内置 → 覆盖；
@@ -20,18 +20,18 @@ import (
 // TestEnsureOfficeSkillsSyncedCopiesAll 三个技能全新 → 全部复制，子目录一并递归。
 func TestEnsureOfficeSkillsSyncedCopiesAll(t *testing.T) {
 	home := t.TempDir()
-	src := filepath.Join(t.TempDir(), "office-skills")
-	for _, name := range []string{"docx", "xlsx", "pdf"} {
-		mkOfficeSkill(t, src, name)
+	src := filepath.Join(t.TempDir(), "visual-skills")
+	for _, name := range []string{"visual-review", "visual-ui", "create-mode"} {
+		mkBundledSkill(t, src, name)
 	}
 
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, src)
+	t.Setenv(visualSkillsDirEnv, src)
 
-	if err := ensureOfficeSkillsSynced(); err != nil {
+	if err := ensureVisualSkillsSynced(); err != nil {
 		t.Fatalf("sync err: %v", err)
 	}
-	for _, name := range []string{"docx", "xlsx", "pdf"} {
+	for _, name := range []string{"visual-review", "visual-ui", "create-mode"} {
 		dst := filepath.Join(home, ".agents", "skills", name)
 		got, err := os.ReadFile(filepath.Join(dst, "SKILL.md"))
 		if err != nil {
@@ -50,27 +50,27 @@ func TestEnsureOfficeSkillsSyncedCopiesAll(t *testing.T) {
 
 // TestEnsureOfficeSkillsSyncedSkipsExistingDir 目标已存在（真实目录，用户改过）→ 跳过不覆盖。
 //
-// 注：本条现在走的是「**内置技能无 version** → 一律不覆盖用户副本」这条分支（mkOfficeSkill
+// 注：本条现在走的是「**内置技能无 version** → 一律不覆盖用户副本」这条分支（mkBundledSkill
 // 造的源技能没有 version）。版本策略的其余分支（更旧→覆盖 / 相同或更新→保留 / 无版本→修复）
 // 见 TestEnsureOfficeSkillsSyncedVersionPolicy* 系列。
 func TestEnsureOfficeSkillsSyncedSkipsExistingDir(t *testing.T) {
 	home := t.TempDir()
-	src := filepath.Join(t.TempDir(), "office-skills")
-	mkOfficeSkill(t, src, "docx")
+	src := filepath.Join(t.TempDir(), "visual-skills")
+	mkBundledSkill(t, src, "visual-review")
 
 	// 预置用户版本：内容与源不同，同步后必须原样保留
-	dst := filepath.Join(home, ".agents", "skills", "docx")
+	dst := filepath.Join(home, ".agents", "skills", "visual-review")
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	userMD := "---\nname: docx\n---\n\n用户自己改过的版本\n"
+	userMD := "---\nname: visual-review\n---\n\n用户自己改过的版本\n"
 	if err := os.WriteFile(filepath.Join(dst, "SKILL.md"), []byte(userMD), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, src)
-	if err := ensureOfficeSkillsSynced(); err != nil {
+	t.Setenv(visualSkillsDirEnv, src)
+	if err := ensureVisualSkillsSynced(); err != nil {
 		t.Fatalf("sync err: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dst, "SKILL.md"))
@@ -88,25 +88,25 @@ func TestEnsureOfficeSkillsSyncedSkipsExistingDir(t *testing.T) {
 // TestEnsureOfficeSkillsSyncedSkipsExistingSymlink 目标已存在（symlink）→ 跳过、symlink 保持。
 func TestEnsureOfficeSkillsSyncedSkipsExistingSymlink(t *testing.T) {
 	home := t.TempDir()
-	src := filepath.Join(t.TempDir(), "office-skills")
-	mkOfficeSkill(t, src, "pdf")
+	src := filepath.Join(t.TempDir(), "visual-skills")
+	mkBundledSkill(t, src, "create-mode")
 
 	linkLayer := filepath.Join(home, ".agents", "skills")
 	if err := os.MkdirAll(linkLayer, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	realSkill := filepath.Join(t.TempDir(), "real-pdf-skill")
-	mkOfficeSkillAt(t, realSkill, "pdf")
-	if err := os.Symlink(realSkill, filepath.Join(linkLayer, "pdf")); err != nil {
+	realSkill := filepath.Join(t.TempDir(), "real-create-mode-skill")
+	mkBundledSkillAt(t, realSkill, "create-mode")
+	if err := os.Symlink(realSkill, filepath.Join(linkLayer, "create-mode")); err != nil {
 		t.Skipf("symlink 失败: %v", err)
 	}
 
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, src)
-	if err := ensureOfficeSkillsSynced(); err != nil {
+	t.Setenv(visualSkillsDirEnv, src)
+	if err := ensureVisualSkillsSynced(); err != nil {
 		t.Fatalf("sync err: %v", err)
 	}
-	fi, err := os.Lstat(filepath.Join(linkLayer, "pdf"))
+	fi, err := os.Lstat(filepath.Join(linkLayer, "create-mode"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,30 +119,30 @@ func TestEnsureOfficeSkillsSyncedSkipsExistingSymlink(t *testing.T) {
 // 该技能跳过、其余照常复制、返回聚合错误（一个坏技能不拖累其他）。
 func TestEnsureOfficeSkillsSyncedBadSkillDoesNotBlockOthers(t *testing.T) {
 	home := t.TempDir()
-	src := filepath.Join(t.TempDir(), "office-skills")
-	mkOfficeSkill(t, src, "docx")
-	mkOfficeSkill(t, src, "xlsx")
+	src := filepath.Join(t.TempDir(), "visual-skills")
+	mkBundledSkill(t, src, "visual-review")
+	mkBundledSkill(t, src, "visual-ui")
 	// 坏技能：目录存在但缺 SKILL.md
-	if err := os.MkdirAll(filepath.Join(src, "pdf"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(src, "create-mode"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, src)
-	err := ensureOfficeSkillsSynced()
+	t.Setenv(visualSkillsDirEnv, src)
+	err := ensureVisualSkillsSynced()
 	if err == nil {
 		t.Fatal("缺 SKILL.md 应返回错误")
 	}
-	if !strings.Contains(err.Error(), "pdf") {
-		t.Fatalf("错误应点名坏技能 pdf: %v", err)
+	if !strings.Contains(err.Error(), "create-mode") {
+		t.Fatalf("错误应点名坏技能 create-mode: %v", err)
 	}
 	skillsRoot := filepath.Join(home, ".agents", "skills")
-	for _, name := range []string{"docx", "xlsx"} {
+	for _, name := range []string{"visual-review", "visual-ui"} {
 		if _, err := os.Stat(filepath.Join(skillsRoot, name, "SKILL.md")); err != nil {
 			t.Fatalf("好技能 %s 应照常复制: %v", name, err)
 		}
 	}
-	if _, err := os.Lstat(filepath.Join(skillsRoot, "pdf")); err == nil {
+	if _, err := os.Lstat(filepath.Join(skillsRoot, "create-mode")); err == nil {
 		t.Fatal("坏技能不应留下目录")
 	}
 }
@@ -150,20 +150,20 @@ func TestEnsureOfficeSkillsSyncedBadSkillDoesNotBlockOthers(t *testing.T) {
 // TestEnsureOfficeSkillsSyncedIgnoresNonDir 源里的非目录条目（README.md）被忽略。
 func TestEnsureOfficeSkillsSyncedIgnoresNonDir(t *testing.T) {
 	home := t.TempDir()
-	src := filepath.Join(t.TempDir(), "office-skills")
-	mkOfficeSkill(t, src, "docx")
-	if err := os.WriteFile(filepath.Join(src, "README.md"), []byte("# 办公技能\n"), 0o644); err != nil {
+	src := filepath.Join(t.TempDir(), "visual-skills")
+	mkBundledSkill(t, src, "visual-review")
+	if err := os.WriteFile(filepath.Join(src, "README.md"), []byte("# 内置技能\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, src)
-	if err := ensureOfficeSkillsSynced(); err != nil {
+	t.Setenv(visualSkillsDirEnv, src)
+	if err := ensureVisualSkillsSynced(); err != nil {
 		t.Fatalf("非目录条目不应报错: %v", err)
 	}
 	skillsRoot := filepath.Join(home, ".agents", "skills")
-	if _, err := os.Stat(filepath.Join(skillsRoot, "docx", "SKILL.md")); err != nil {
-		t.Fatalf("docx 应被复制: %v", err)
+	if _, err := os.Stat(filepath.Join(skillsRoot, "visual-review", "SKILL.md")); err != nil {
+		t.Fatalf("visual-review 应被复制: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(skillsRoot, "README.md")); err == nil {
 		t.Fatal("非目录条目不应被同步")
@@ -174,8 +174,8 @@ func TestEnsureOfficeSkillsSyncedIgnoresNonDir(t *testing.T) {
 func TestEnsureOfficeSkillsSyncedNoEnv(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, "")
-	if err := ensureOfficeSkillsSynced(); err != nil {
+	t.Setenv(visualSkillsDirEnv, "")
+	if err := ensureVisualSkillsSynced(); err != nil {
 		t.Fatalf("无 env 应 no-op: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(home, ".agents")); err == nil {
@@ -187,8 +187,8 @@ func TestEnsureOfficeSkillsSyncedNoEnv(t *testing.T) {
 func TestEnsureOfficeSkillsSyncedMissingSource(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, filepath.Join(t.TempDir(), "not-exist"))
-	if err := ensureOfficeSkillsSynced(); err == nil {
+	t.Setenv(visualSkillsDirEnv, filepath.Join(t.TempDir(), "not-exist"))
+	if err := ensureVisualSkillsSynced(); err == nil {
 		t.Fatal("源目录不存在应报错")
 	}
 	if _, err := os.Lstat(filepath.Join(home, ".agents")); err == nil {
@@ -196,14 +196,14 @@ func TestEnsureOfficeSkillsSyncedMissingSource(t *testing.T) {
 	}
 }
 
-// mkOfficeSkill 造最小办公技能目录 root/<name>（SKILL.md + scripts/helper.py）。
-func mkOfficeSkill(t *testing.T, root, name string) {
+// mkBundledSkill 造最小内置技能目录 root/<name>（SKILL.md + scripts/helper.py）。
+func mkBundledSkill(t *testing.T, root, name string) {
 	t.Helper()
-	mkOfficeSkillAt(t, filepath.Join(root, name), name)
+	mkBundledSkillAt(t, filepath.Join(root, name), name)
 }
 
-// mkOfficeSkillAt 在任意路径造最小办公技能目录（symlink 目标等非 root/<name> 布局用）。
-func mkOfficeSkillAt(t *testing.T, dir, name string) {
+// mkBundledSkillAt 在任意路径造最小内置技能目录（symlink 目标等非 root/<name> 布局用）。
+func mkBundledSkillAt(t *testing.T, dir, name string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(dir, "scripts"), 0o755); err != nil {
 		t.Fatal(err)

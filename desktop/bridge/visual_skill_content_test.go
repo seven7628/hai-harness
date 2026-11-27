@@ -33,7 +33,7 @@ const visualSkillsSourceDir = "../vendor/visual-skills"
 // 「会话选中的模型自己看图、自己生成」——技能只提供流程与约束，不调外部视觉 API。
 // 那 17 个技能里绝大多数是「脚本调 GLM-4V/GLM-OCR 接口」，与本口径相反
 // （模型退化成调脚本的人，且需要额外 ZHIPU key + requests 依赖），故没有随包分发。
-var wantVisualSkills = []string{"screenshot-to-ui", "visual-review", "visual-ui"}
+var wantVisualSkills = []string{"visual-review", "visual-ui"}
 
 // visualSkillMinDescriptionLen description 长度下限：发现阶段只注入 name/description，
 // 它是模型判断「何时该用」的唯一依据。与办公技能同阈值（80）。
@@ -168,7 +168,7 @@ func TestVisualSkillRequirementsGateByModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"screenshot-to-ui", "visual-review"} {
+	for _, name := range []string{"visual-review"} {
 		s, err := reg.Skill(name)
 		if err != nil {
 			t.Fatalf("技能 %s: %v", name, err)
@@ -190,8 +190,8 @@ func TestVisualSkillRequirementsGateByModel(t *testing.T) {
 	// 端到端：同一注册表，两种模型 → 可见集合不同。
 	textCaps := skills.NewCapabilities("glm-4.6", []string{"text"}, nil)
 	visionCaps := skills.NewCapabilities("glm-5v-turbo", []string{"text", "image"}, nil)
-	if hasSkill(reg.ListFor(textCaps), "screenshot-to-ui") {
-		t.Error("纯文本模型不应看到 screenshot-to-ui")
+	if hasSkill(reg.ListFor(textCaps), "visual-review") {
+		t.Error("纯文本模型不应看到 visual-review")
 	}
 	if !hasSkill(reg.ListFor(textCaps), "visual-ui") {
 		t.Error("纯文本模型必须仍能看到 visual-ui（不需要看图）")

@@ -1,6 +1,6 @@
 package main
 
-// 内置技能同步（ego-browser / 办公技能）的符号链接口径（2026-09）：
+// 内置技能同步（ego-browser / 内置技能）的符号链接口径（2026-09）：
 // 源侧**跟随链接、复制内容**（副本自包含：照抄链接会指向 app bundle 内部路径，
 // 换版本/换机器即断链）；断链跳过；链接环报错而不无限递归。
 // 修复前 DirEntry.IsDir() 对 symlink 恒 false → 链接子目录被当文件 os.ReadFile
@@ -112,8 +112,8 @@ func TestCopyDirTreeSymlinkLoopErrors(t *testing.T) {
 func TestEnsureOfficeSkillsSyncedFollowsSymlinkedSubdir(t *testing.T) {
 	home := t.TempDir()
 	base := t.TempDir()
-	src := filepath.Join(base, "office-skills")
-	mkOfficeSkill(t, src, "docx")
+	src := filepath.Join(base, "visual-skills")
+	mkBundledSkill(t, src, "visual-review")
 	shared := filepath.Join(base, "vendor", "references")
 	if err := os.MkdirAll(shared, 0o755); err != nil {
 		t.Fatal(err)
@@ -121,14 +121,14 @@ func TestEnsureOfficeSkillsSyncedFollowsSymlinkedSubdir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(shared, "guide.md"), []byte("guide\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	mustSymlinkBridge(t, shared, filepath.Join(src, "docx", "references"))
+	mustSymlinkBridge(t, shared, filepath.Join(src, "visual-review", "references"))
 
 	t.Setenv("HOME", home)
-	t.Setenv(officeSkillsDirEnv, src)
-	if err := ensureOfficeSkillsSynced(); err != nil {
+	t.Setenv(visualSkillsDirEnv, src)
+	if err := ensureVisualSkillsSynced(); err != nil {
 		t.Fatalf("sync err: %v", err)
 	}
-	dst := filepath.Join(home, ".agents", "skills", "docx", "references", "guide.md")
+	dst := filepath.Join(home, ".agents", "skills", "visual-review", "references", "guide.md")
 	if data, err := os.ReadFile(dst); err != nil || string(data) != "guide\n" {
 		t.Fatalf("链接子目录内容应落到目标技能里: %q (%v)", data, err)
 	}
