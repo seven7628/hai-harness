@@ -82,7 +82,14 @@ func (r Requires) Empty() bool { return len(r.Input) == 0 && len(r.Tools) == 0 }
 // 必须逐字节同构：模型面对的是同一段指令，只有决策来源不同（模型 vs 用户）。
 func InstructionsBlock(s *Skill) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Skill: %s\n\n%s\n", s.Name, s.Instructions)
+	// `<skill>` 是 SKILL.md 里的约定占位符（"这个技能自己的目录"）：随包技能用它拼
+	// `node <skill>/scripts/…` 这类兜底命令。模型看不到技能目录，不替换就等于给它一条
+	// 跑不通的命令；资源清单里的绝对路径是另一处线索，但不能指望模型自己拼。
+	instr := s.Instructions
+	if s.Dir != "" {
+		instr = strings.ReplaceAll(instr, "<skill>", s.Dir)
+	}
+	fmt.Fprintf(&b, "# Skill: %s\n\n%s\n", s.Name, instr)
 	if len(s.Resources) > 0 {
 		b.WriteString("\nSkill resources (read as needed):\n")
 		for _, r := range s.Resources {

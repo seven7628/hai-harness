@@ -197,18 +197,32 @@ func platformRuntimeDir() string {
 	if err != nil {
 		return ""
 	}
-	dir := filepath.Dir(exe)
-	for _, rel := range []string{
-		filepath.Join("..", "resources", "open-artifact"),
-		filepath.Join("..", "open-artifact"),
-		filepath.Join("..", "..", "resources", "open-artifact"),
-	} {
-		p := filepath.Clean(filepath.Join(dir, rel))
+	for _, p := range runtimeDirCandidates(filepath.Dir(exe)) {
 		if st, serr := os.Stat(p); serr == nil && st.IsDir() {
 			return p
 		}
 	}
 	return ""
+}
+
+// runtimeDirCandidates 给出「bridge 所在目录 → runtime 目录」的候选（按优先级）。
+//
+// 打包态的 bridge 在 `<Resources>/hai-bridge`（extraResources 直接从 dist/ 平移到
+// Resources 根），runtime 在 `<Resources>/open-artifact` —— 也就是 `exeDir/open-artifact`。
+// 早期候选表漏了这一条（只写了 `../open-artifact`），打包版 hello.runtime.dir 一直为空。
+// dev 的 bridge 在 `<app>/dist/hai-bridge`，runtime 在 `<app>/resources/open-artifact`。
+func runtimeDirCandidates(exeDir string) []string {
+	rels := []string{
+		"open-artifact", // packaged: <Resources>/open-artifact
+		filepath.Join("..", "resources", "open-artifact"), // dev: <app>/resources/open-artifact
+		filepath.Join("..", "open-artifact"),              // 旧布局兜底
+		filepath.Join("..", "..", "resources", "open-artifact"),
+	}
+	out := make([]string, 0, len(rels))
+	for _, rel := range rels {
+		out = append(out, filepath.Clean(filepath.Join(exeDir, rel)))
+	}
+	return out
 }
 
 // run 是平台客户端的生命周期循环：Dial → 装配 Service/Adapter → Attach → Run。

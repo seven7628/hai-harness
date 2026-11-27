@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/seven7628/hai-harness/core"
+	"github.com/seven7628/hai-harness/platform"
 	"github.com/seven7628/hai-harness/skills"
 	"github.com/seven7628/hai-harness/tools/builtin"
 
@@ -117,12 +118,18 @@ func saveSkillsDisabled(ws string, disabled []string) error {
 //
 // 按持久化恢复禁用集。
 func buildSkillsRegistry(ws string) *skills.Registry {
-	reg, err := skills.NewLayeredRegistry(
+	// 层顺序 = 优先级从低到高（后层覆盖前层同名技能）。
+	layers := []string{}
+	if layer := platformSkillLayer(); layer != "" {
+		layers = append(layers, layer)
+	}
+	layers = append(layers,
 		agentSkillsDir(),
 		globalSkillsDir(),
 		filepath.Join(ws, skills.AgentDirName, "skills"),
 		filepath.Join(ws, skills.GoCodeDirName, "skills"),
 	)
+	reg, err := skills.NewLayeredRegistry(layers...)
 	if err != nil {
 		return reg // 目录不可读：空注册表（skill 功能降级，不影响其他命令）
 	}
@@ -130,6 +137,29 @@ func buildSkillsRegistry(ws string) *skills.Registry {
 		_ = reg.SetEnabled(name, false)
 	}
 	return reg
+}
+
+// platformSkillLayer 返回随包 Open Artifact runtime 的**父目录**，作为最低优先级技能层：
+// 该目录下的 `open-artifact/SKILL.md` 就是 runtime 自带的技能（与 runtime 同版本）。
+//
+// 为什么不复制到 ~/.agents/skills（其他内置技能的同步方式）：这份 SKILL.md 的兜底写法是
+// `node <skill>/scripts/open-artifact.mjs`，只复制 SKILL.md 会让这条路径指向空气；整包
+// 复制又是 60 MB。直接扫描 runtime 父目录，技能目录里 scripts/ 与 vendor/ 都在，两全。
+//
+// 只在平台开关打开时挂这一层：关掉开关就没有 Artifact 工具，挂个讲三个工具的技能只会
+// 误导模型。用户/工作区的同名技能仍然覆盖它（层序里它最低）。
+func platformSkillLayer() string {
+	if !platform.Enabled() {
+		return ""
+	}
+	runtime := platformRuntimeDir()
+	if runtime == "" {
+		return ""
+	}
+	if st, err := os.Stat(filepath.Join(runtime, "SKILL.md")); err != nil || st.IsDir() {
+		return ""
+	}
+	return filepath.Dir(runtime)
 }
 
 // —— Agent.md 工作记忆：用户级（跨工作区）——
