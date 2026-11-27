@@ -425,6 +425,30 @@ export function closeArtifactViewsForWindow(win: BrowserWindow): number {
   return doomed.length
 }
 
+/**
+ * 截一张当前视图的 JPEG（封面用）。不可见/崩溃/空白一律返回 null：
+ *   · 不可见的视图截出来是空帧或旧帧，传上去比没有更糟；
+ *   · 小于 64px 的是占位帧（还没排版），不是封面。
+ * 截图质量 78：封面在卡片里只有 ~200px 宽，再高只是白白变大。
+ */
+export async function captureArtifactView(id: string): Promise<{ artifactId: string; jpeg: Buffer } | null> {
+  const v = views.get(id)
+  if (!v || v.crashed || !v.visible) return null
+  const wc = v.view.webContents
+  if (wc.isDestroyed()) return null
+  try {
+    const img = await wc.capturePage()
+    if (img.isEmpty()) return null
+    const size = img.getSize()
+    if (size.width < 64 || size.height < 64) return null
+    const jpeg = img.toJPEG(78)
+    if (!jpeg || jpeg.length < 4) return null
+    return { artifactId: v.artifactId, jpeg }
+  } catch {
+    return null
+  }
+}
+
 export function artifactViewState(id: string): ArtifactViewState {
   const v = views.get(id)
   if (!v) return { ok: false, code: 'NOT_FOUND' }

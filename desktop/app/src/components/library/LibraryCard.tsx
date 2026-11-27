@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type { LibraryItem } from '../../platform/types'
 import './library.css'
 
@@ -18,6 +19,10 @@ function ago(iso: string): string {
 }
 
 export function LibraryCard({ item, onOpen }: { item: LibraryItem; onOpen: (item: LibraryItem) => void }) {
+  // 封面可能还没截（新产物）或文件被删：碎图比占位更糟。记住失败的 URL 而不是布尔值 ——
+  // 封面重截后 URL 的 ?v= 会变，新的 URL 自动再试一次。
+  const [failedCover, setFailedCover] = useState<string | null>(null)
+  const showCover = !!item.coverUrl && failedCover !== item.coverUrl
   return (
     <button
       type="button"
@@ -26,8 +31,14 @@ export function LibraryCard({ item, onOpen }: { item: LibraryItem; onOpen: (item
       title={item.folderMissing ? '产物文件夹已丢失' : item.root}
     >
       <div className="library-card__cover">
-        {item.coverUrl ? (
-          <img src={item.coverUrl} alt="" loading="lazy" draggable={false} />
+        {showCover ? (
+          <img
+            src={item.coverUrl!}
+            alt=""
+            loading="lazy"
+            draggable={false}
+            onError={() => setFailedCover(item.coverUrl)}
+          />
         ) : (
           <div className="library-card__placeholder" aria-hidden="true">
             {item.type}

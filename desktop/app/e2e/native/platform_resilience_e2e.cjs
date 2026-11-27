@@ -49,7 +49,7 @@ electronApp.whenReady().then(async () => {
     const { setArtifactSaved } = require(VIEW_STATE)
     setArtifactSaved(newPool, 'unsaved', true)
 
-    await click(win, '.artifact-tabbar__actions button[title="关闭"]')
+    await click(win, '.rtab.on .rtab-close')
     await waitFor(() => evalIn(win.webContents, `return !!document.querySelector('.editor-confirm')`), { label: '未保存确认框' })
     const confirmText = await evalIn(win.webContents, `return document.querySelector('.editor-confirm')?.innerText || ''`)
     check('确认框说明会丢编辑', confirmText.includes('未保存') && confirmText.includes('放弃修改'))
@@ -62,7 +62,7 @@ electronApp.whenReady().then(async () => {
     check('取消后视图仍在', !!artifactWebContents() && !artifactWebContents().isDestroyed())
 
     // 再关一次 → 放弃修改 → 视图拆掉、标签消失。
-    await click(win, '.artifact-tabbar__actions button[title="关闭"]')
+    await click(win, '.rtab.on .rtab-close')
     await waitFor(() => evalIn(win.webContents, `return !!document.querySelector('.editor-confirm')`), { label: '二次确认框' })
     await click(win, '.editor-confirm-acts .editor-btn.danger')
     await waitFor(() => evalIn(win.webContents, `return !document.querySelector('.artifact-surface')`), { label: '标签关闭' })

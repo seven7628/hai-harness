@@ -81,6 +81,10 @@ export const webSurface: SurfaceProvider<WebTabInstance> = {
   // 而按 viewId 收窄会让「用户刚点开还没重建完」的那一帧既不 hide、又让旧视图继续浮着。
   nativeHost: () => true,
   title: (tab, t) => {
+    // 平台产物标签（P0）：标题来自产物记录本身（打开/采用时写下的 tab.title），不读池里
+    // 页面的 <title>/URL —— 首帧是 about:blank，Shell 的地址是 127.0.0.1:port/a/art_x，
+    // 两条都会把标签叫成「about:blank」或一串端口。
+    if (tab.artifactId) return tab.title?.trim() || tab.artifactId
     const tp = liveTarget(tab)
     // 产物标签（U1）：显示「产物标题 · vN」而不是页面的 <title>，也不显示 127.0.0.1:port。
     // 身份来自 srcPath，标题的三级优先级（当前 artifacts.items 的 title → 打开时写下的
@@ -101,6 +105,7 @@ export const webSurface: SurfaceProvider<WebTabInstance> = {
   // 图标：PR-11 起 RightPanel 不再有本地 switch，这里是唯一真相。入参可省 —— ＋ 菜单与
   // 空态能力面板只列「能开什么」，没有实例，给通用 Globe（与旧 RP 的兜底字面一致）。
   icon: (tab) => {
+    if (tab?.artifactId) return <FileIcon size={12} />
     const src = tab ? (liveTarget(tab)?.srcPath ?? tab.srcPath) : undefined
     // 产物标签统一用文件图标：它是"某个版本的产物"，不是外部站点（Globe 会误导）。
     if (artifactIdOfSrc(src)) return <FileIcon size={12} />

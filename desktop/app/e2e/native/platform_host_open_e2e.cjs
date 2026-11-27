@@ -35,16 +35,16 @@ electronApp.whenReady().then(async () => {
 
     const wc = await waitFor(() => artifactWebContents('art_hostdeck01'), { label: 'host.open 的 WebContentsView' })
     check('采用 daemon 的 ticket（不是新 view.open）', wc.getURL() === shellUrl, wc.getURL())
-    await waitFor(() => evalIn(win.webContents, `return !!document.querySelector('.artifact-tabbar')`), { label: '产物标签条' })
-    check('标签标题来自事件', (await evalIn(win.webContents, `return document.querySelector('.artifact-tabbar__name')?.textContent || ''`)) === 'Host deck')
+    await waitFor(() => evalIn(win.webContents, `return !!document.querySelector('.rtab[data-artifact-id="art_hostdeck01"]')`), { label: '产物标签' })
+    check('标签标题来自事件', (await evalIn(win.webContents, `return document.querySelector('.rtab[data-artifact-id="art_hostdeck01"] .rtab-t')?.textContent || ''`)) === 'Host deck')
     const shell = await waitFor(() => evalIn(wc, `return document.querySelector('#oa-shell')?.textContent || ''`), { label: 'shell page' })
     check('adopt 后 Shell 渲染', shell === 'OA fake shell', shell)
 
     // 再发一次 activate：同一产物只应有一个标签，且不新建 view。
-    const tabCount = await evalIn(win.webContents, `return document.querySelectorAll('.artifact-tabbar').length`)
+    const tabCount = await evalIn(win.webContents, `return document.querySelectorAll('.rtab[data-artifact-id]').length`)
     forwardPlatformBridgeEvent({ type: 'activate', artifactId: 'art_hostdeck01', viewId: 'dlv_host_1' })
     await new Promise((r) => setTimeout(r, 1400))
-    const after = await evalIn(win.webContents, `return [...document.querySelectorAll('.artifact-tabbar')].map(x=>x.innerText)`)
+    const after = await evalIn(win.webContents, `return [...document.querySelectorAll('.rtab[data-artifact-id]')].map(x=>x.innerText)`)
     check('activate 不新建标签', after.length === tabCount, JSON.stringify({ tabCount, after }))
     check('activate 不新建 view', require('electron').webContents.getAllWebContents().filter((x) => /oa_view=host/.test(x.getURL())).length === 1)
 
@@ -54,7 +54,7 @@ electronApp.whenReady().then(async () => {
     console.error(`\n❌ e2e 中断：${e?.stack ?? e}`)
     try {
       const w = await ctx.ready
-      const d = await evalIn(w.webContents, `return ({ text:(document.body?.innerText||'').slice(0,1200), tabbars:document.querySelectorAll('.artifact-tabbar').length })`)
+      const d = await evalIn(w.webContents, `return ({ text:(document.body?.innerText||'').slice(0,1200), tabbars:document.querySelectorAll('.rtab[data-artifact-id]').length })`)
       console.error('[debug]', JSON.stringify(d, null, 2))
     } catch (x) { console.error('[debug failed]', x?.message ?? x) }
   } finally {

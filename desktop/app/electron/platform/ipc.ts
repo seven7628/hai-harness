@@ -4,6 +4,7 @@ import { ipcMain, shell, type BrowserWindow } from 'electron'
 import {
   activateArtifactView,
   artifactViewState,
+  captureArtifactView,
   closeArtifactView,
   isValidRect,
   openArtifactView,
@@ -13,7 +14,8 @@ import {
   shouldConfirmClose,
   type PlatformViewEvent,
 } from './artifact-view'
-import { ensureDaemon, getDaemonState } from './supervisor'
+import { daemonFilePath, ensureDaemon, getDaemonState, readDaemonFile } from './supervisor'
+import { uploadArtifactThumbnail } from './thumb-upload'
 
 export type BridgeReply = {
   ok: boolean
@@ -32,6 +34,45 @@ export interface PlatformIpcDeps {
 
 let deps: PlatformIpcDeps | null = null
 let registered = false
+
+// —— 封面（P0-11 收尾）：daemon 不生成封面，得由能看见页面的一侧截。
+// 页面加载完 / 重新可见后等 1.2s（编辑器第一帧还要排版），同一视图 10s 内只截一次；
+// 失败只记日志 —— 封面是锦上添花，不能影响打开/编辑。
+const THUMB_DELAY_MS = 1200
+const THUMB_MIN_INTERVAL_MS = 10_000
+const thumbTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const thumbAt = new Map<string, number>()
+
+function scheduleThumb(poolId: string): void {
+  if (FAKE) return
+  if (thumbTimers.has(poolId)) return
+  if (Date.now() - (thumbAt.get(poolId) ?? 0) < THUMB_MIN_INTERVAL_MS) return
+  const t = setTimeout(() => {
+    thumbTimers.delete(poolId)
+    void captureAndUploadThumb(poolId)
+  }, THUMB_DELAY_MS)
+  t.unref?.()
+  thumbTimers.set(poolId, t)
+}
+
+async function captureAndUploadThumb(poolId: string): Promise<void> {
+  const shot = await captureArtifactView(poolId)
+  if (!shot || !deps) return
+  const df = readDaemonFile(daemonFilePath(deps.home()))
+  if (!df) return
+  const r = await uploadArtifactThumbnail({
+    baseUrl: `http://127.0.0.1:${df.port}`,
+    token: df.token,
+    id: shot.artifactId,
+    jpeg: shot.jpeg,
+  })
+  if (r.ok) {
+    thumbAt.set(poolId, Date.now())
+    // daemon 把 jpg 写进 <home>/thumbnails，library 的 watcher 会自己推 library:changed。
+  } else {
+    console.error(`[platform] 封面上传失败（${shot.artifactId}）：${r.code} ${r.error}`)
+  }
+}
 
 const tabToView = new Map<string, string>()
 const viewToTab = new Map<string, string>()
@@ -80,6 +121,7 @@ export function configurePlatformIpc(d: PlatformIpcDeps): void {
       d.send('platform:event', e)
       return
     }
+    if (e.type === 'ready') scheduleThumb(e.tabId)
     const tabId = viewToTab.get(e.tabId) ?? e.tabId
     d.send('platform:event', { ...e, tabId })
   })
@@ -176,7 +218,9 @@ export function registerPlatformIpc(): void {
     if (FAKE) {
       viewId = 'v1'
       embedUrl = `http://127.0.0.1:${process.env.FAKE_PLATFORM_PORT || '0'}/a/${artifactId}?oa_view=fake`
-      title = artifactId
+      // 不要编一个标题：假 bridge 回 artifactId 会把 renderer 里正确的产物标题
+      // （来自库记录）覆盖成 `art_xxx`。空串 = 让调用方保留自己的标题。
+      title = ''
     } else {
       // 首次打开可能正好撞上 daemon 启动：supervisor 先兜住，bridge 用短重试等它连上。
       const st = await ensureDaemon()
@@ -236,6 +280,9 @@ export function registerPlatformIpc(): void {
     if (!s.ok) { unbind(tabId); return { ok: true } }
     if (!p?.force && shouldConfirmClose(s.data)) return fail('NEEDS_CONFIRM', '有未保存内容')
     closeArtifactView(poolId)
+    const pending = thumbTimers.get(poolId)
+    if (pending) { clearTimeout(pending); thumbTimers.delete(poolId) }
+    thumbAt.delete(poolId)
     unbind(tabId)
     if (!FAKE) await d.bridgeRequest('platform_close', { view_id: s.data.viewId }, 5_000)
     return { ok: true }
@@ -262,6 +309,7 @@ export function registerPlatformIpc(): void {
     const poolId = viewOfTab(p?.tabId)
     if (!poolId) return fail('NOT_FOUND', 'tab 没有产物视图')
     setArtifactVisible(poolId, !!p.visible)
+    if (p.visible === true) scheduleThumb(poolId)
     return { ok: true }
   })
 

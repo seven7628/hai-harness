@@ -13905,7 +13905,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         get().patchTab(id, { status: 'error', error: r?.error ?? r?.code ?? '打开失败' })
         return
       }
-      get().patchTab(id, { viewId: r.data?.viewId, status: 'ready', title: r.data?.title ?? item.title })
+      // 空标题同样要退回库里的标题：平台「没有标题」和「标题是空串」是同一种情况，
+      // 而覆盖成空会让标签显示 artifactId（或更糟，about:blank）。
+      get().patchTab(id, { viewId: r.data?.viewId, status: 'ready', title: r.data?.title?.trim() || item.title })
     })()
     return id
   },

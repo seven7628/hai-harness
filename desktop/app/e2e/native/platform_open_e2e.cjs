@@ -108,7 +108,7 @@ app.whenReady().then(async () => {
 
     let loads = 0
     wc.on('did-start-loading', () => { loads++ })
-    await click(win, '.artifact-tabbar__actions button[title^="放大"]')
+    await click(win, '[data-act="max"]')
     await sleep(500)
     check('放大不 reload', loads === 0, `loads=${loads}`)
     check('放大后 URL 不变', artifactWebContents()?.getURL() === url)

@@ -32,14 +32,16 @@ electronApp.whenReady().then(async () => {
       return s.ok ? s.data.bounds : null
     }, { label: 'panel bounds' })
 
-    check('标签条有 saved 状态位', await evalIn(win.webContents, `return !!document.querySelector('.artifact-tabbar__state')`))
+    check('没有多余的产物 tabbar', await evalIn(win.webContents, `return !document.querySelector('.artifact-tabbar')`))
+    const tabLabel = await evalIn(win.webContents, `return (document.querySelector('.rtab.on .rtab-t')?.textContent || '').trim()`)
+    check('标签标题是产物标题（不是 about:blank）', tabLabel === 'Demo deck', tabLabel)
     check('panel bounds 跟 DOM 坑位一致', !!panelBounds && Math.abs(panelBounds.width - panelBox.width) <= 2 && Math.abs(panelBounds.height - panelBox.height) <= 2,
       JSON.stringify({ panelBox, panelBounds }))
 
     let loads = 0
     wc.on('did-start-loading', () => { loads++ })
 
-    await click(win, '.artifact-tabbar__actions button[title^="放大"]')
+    await click(win, '[data-act="max"]')
     const maxBox = await waitFor(async () => {
       const b = await boxOf(win, '.artifact-surface')
       return b && b.width > panelBox.width + 80 ? b : null
@@ -54,7 +56,7 @@ electronApp.whenReady().then(async () => {
     check('放大不 reload', loads === 0, `loads=${loads}`)
     check('放大后 URL（ticket）不变', artifactWebContents()?.getURL() === url)
 
-    await click(win, '.artifact-tabbar__actions button[title^="还原"]')
+    await click(win, '[data-act="max"]')
     const backBox = await waitFor(async () => {
       const b = await boxOf(win, '.artifact-surface')
       return b && Math.abs(b.width - panelBox.width) <= 2 ? b : null
@@ -69,9 +71,9 @@ electronApp.whenReady().then(async () => {
     console.error(`\n❌ e2e 中断：${e?.stack ?? e}`)
     try {
       const w = await ctx.ready
-      const d = await evalIn(w.webContents, `return ({ text:(document.body?.innerText||'').slice(0,900), surface:!!document.querySelector('.artifact-surface'), cards:document.querySelectorAll('.library-card').length, tabs:[...document.querySelectorAll('.rtab__title,.artifact-tabbar')].map(x=>x.innerText) })`)
+      const d = await evalIn(w.webContents, `return ({ text:(document.body?.innerText||'').slice(0,900), surface:!!document.querySelector('.artifact-surface'), cards:document.querySelectorAll('.library-card').length, tabs:[...document.querySelectorAll('.rtab')].map(x=>x.innerText) })`)
       const urls = require('electron').webContents.getAllWebContents().map((x) => x.getURL())
-      const bar = await evalIn(w.webContents, `const b=document.querySelector('.artifact-tabbar__actions button[title^="放大"]'); const r=b?.getBoundingClientRect(); return { cls:document.querySelector('.right')?.className, max:document.querySelector('.right')?.dataset.maximized, btn:r&&{x:r.left,y:r.top,w:r.width,h:r.height}, surface:(()=>{const s=document.querySelector('.artifact-surface')?.getBoundingClientRect();return s&&{x:s.left,y:s.top,w:s.width,h:s.height}})() }`)
+      const bar = await evalIn(w.webContents, `const b=document.querySelector('[data-act="max"]'); const r=b?.getBoundingClientRect(); return { cls:document.querySelector('.right')?.className, max:document.querySelector('.right')?.dataset.maximized, btn:r&&{x:r.left,y:r.top,w:r.width,h:r.height}, surface:(()=>{const s=document.querySelector('.artifact-surface')?.getBoundingClientRect();return s&&{x:s.left,y:s.top,w:s.width,h:s.height}})() }`)
       console.error('[debug]', JSON.stringify({ ...d, urls, bar }, null, 2))
     } catch (x) { console.error('[debug failed]', x?.message ?? x) }
   } finally {

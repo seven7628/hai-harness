@@ -8,6 +8,7 @@
 // 数据源（docs/ARTIFACT_PLATFORM_V3_2026-11-26.md §7.1 / P0_IMPL §10）：
 //   <home>/artifacts/<id>.json                             ArtifactRecord（id/type/root/title/project/owner/时间戳）
 //   <home>/thumbnails/<id>.jpg                             封面字节（这里**不读**，只拼 hai-thumb:// URL，§7.6）
+//   <home>/thumbnails/<id>.json                            {v}：封面的内容戳（缓存键；缺失退回记录时间戳）
 //   <root>/.artifact.json                                  marker：type/id/release（可能没有 title）
 //   <root>/history/index.json                              { next } → 版本号 = max(1, next-1)
 //   <runtimeDir>/vendor/artifact-types/<type>/artifact-type.json  detect[0] → 入口
@@ -294,6 +295,16 @@ export function safeRoot(real: unknown, home: unknown): boolean {
 
 // ─────────────────────────────── 扫描 ───────────────────────────────
 
+/**
+ * 封面的内容戳：daemon 在 `<home>/thumbnails/<id>.json` 里记 `{v, at}`（上传时写），
+ * 用它做 `hai-thumb://…?v=` 的缓存键 —— 封面重截了 v 就变，`immutable` 才安全。
+ * 老产物/没截过封面时退回记录自己的时间戳（与 P0 原来的口径一致）。
+ */
+async function thumbStampOf(home: string, id: string): Promise<string> {
+  const side = await readJsonFile(path.join(home, THUMBS_DIR, `${id}.json`))
+  return strOf(asObject(side)?.v)
+}
+
 async function readJsonFile(file: string): Promise<unknown> {
   try {
     const raw = await fs.promises.readFile(file, 'utf8')
@@ -402,6 +413,7 @@ export async function scanLibraryDetailed(home: string, runtimeDir: string, opts
     const version = folderMissing
       ? 1
       : versionOfIndex(await readJsonFile(path.join(rec.root, 'history', 'index.json')))
+    const thumbStamp = folderMissing ? '' : await thumbStampOf(home, rec.id)
 
     return {
       file,
@@ -421,7 +433,7 @@ export async function scanLibraryDetailed(home: string, runtimeDir: string, opts
         version,
         entry: entryOfManifest(manifestType, manifest),
         // 目录没了就没有封面可指：给 null，UI 走类型色占位（§7.6「没有封面 → CSS 占位」）。
-        coverUrl: folderMissing ? null : thumbUrl(rec.id, rec.contentAt ?? rec.updatedAt),
+        coverUrl: folderMissing ? null : thumbUrl(rec.id, thumbStamp || rec.contentAt || rec.updatedAt),
         folderMissing,
         owner: rec.ownerSession ? { session: rec.ownerSession, live: false } : null,
       },

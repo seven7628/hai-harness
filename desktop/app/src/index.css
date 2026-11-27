@@ -11613,6 +11613,12 @@ button.file-operation:hover { background: color-mix(in srgb, var(--surface) 65%,
   background: var(--accent); display: inline-block;
 }
 .rtab-dirty { margin: 0 4px 0 1px; }
+/* 产物保存态：从原来那条 38px 的 artifact tabbar 收进标签上的一个点（颜色只编码状态，
+   文案在 title/aria-label 里）。 */
+.rtab-saved { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; margin: 0 4px 0 1px; background: var(--ink-3); }
+.rtab-saved--unsaved { background: var(--ochre); }
+.rtab-saved--saving, .rtab-saved--reconnecting { background: var(--cinnabar); }
+.rtab-saved--readonly { background: var(--ink-3); opacity: .5; }
 .editor-btn {
   flex: 0 0 auto; padding: 2px 9px; border-radius: 5px;
   border: 1px solid var(--border-strong); background: transparent;

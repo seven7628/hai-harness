@@ -17,66 +17,6 @@
   font: 12px/1.5 var(--font-ui);
 }
 
-.artifact-tabbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  height: 38px;
-  padding: 0 10px;
-  border-bottom: 1px solid var(--ink-line);
-  background: var(--paper-2);
-  color: var(--ink);
-  font: 12px/1.4 var(--font-ui);
-}
-
-.artifact-tabbar__title {
-  display: flex;
-  min-width: 0;
-  align-items: baseline;
-  gap: 8px;
-}
-
-.artifact-tabbar__type {
-  color: var(--ink-3);
-  font-size: 11px;
-}
-
-.artifact-tabbar__name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 600;
-}
-
-.artifact-tabbar__state {
-  flex: 1;
-  color: var(--ochre);
-  text-align: right;
-  white-space: nowrap;
-}
-
-.artifact-tabbar__actions {
-  display: flex;
-  gap: 6px;
-}
-
-.artifact-tabbar__actions button,
-.artifact-status button {
-  border: 1px solid var(--ink-line);
-  border-radius: 8px;
-  background: transparent;
-  color: var(--ink-2);
-  padding: 4px 8px;
-  font: inherit;
-  cursor: pointer;
-}
-
-.artifact-tabbar__actions button:hover,
-.artifact-status button:hover {
-  background: var(--paper-3);
-  color: var(--ink);
-}
-
 .artifact-status {
   display: grid;
   align-content: center;
@@ -107,9 +47,6 @@
   flex-direction: column;
   overflow: hidden;
   padding: 0;
-}
-.right-body.artifact-mode > .artifact-tabbar {
-  flex: 0 0 auto;
 }
 .right-body.artifact-mode > .artifact-surface {
   position: relative;

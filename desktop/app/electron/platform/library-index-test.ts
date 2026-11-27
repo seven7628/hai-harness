@@ -185,6 +185,28 @@ test('scanLibrary：3 条 seed（v7 / entry / cover / folderMissing / 排序 / o
   assert.equal(gone.title, 'gone', '没有 title 时用目录名兜底')
 })
 
+test('封面 v：thumbnails/<id>.json 的 v 优先于记录时间戳（重截封面必须换缓存键）', async () => {
+  const home = tmp('home')
+  const runtime = tmp('rt')
+  const root = makeRoot(home, 'roots/deck', { marker: { type: 'slides' }, next: 2 })
+  writeRecord(home, {
+    id: 'art_deck',
+    root,
+    type: 'slides',
+    title: 'D',
+    project: null,
+    createdAt: '2026-11-20T10:00:00Z',
+    updatedAt: '2026-11-26T10:00:00Z',
+    contentAt: '2026-11-26T09:00:00Z',
+    owner: null,
+  })
+  fs.mkdirSync(path.join(home, THUMBS), { recursive: true })
+  writeJson(path.join(home, THUMBS, 'art_deck.json'), { v: 'stamp-9', at: '2026-11-26T10:05:00Z' })
+
+  const items = await scanLibrary(home, runtime)
+  assert.equal(items[0]?.coverUrl, 'hai-thumb://thumb/art_deck?v=stamp-9')
+})
+
 test('scanLibrary：marker 的类型优先于 record（记录可能落后于磁盘），入口跟着 marker 走', async () => {
   const home = tmp('marker')
   const runtime = tmp('rt')

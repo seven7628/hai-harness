@@ -6,7 +6,6 @@ import { Activity, GitBranch, FileIcon, Globe, PanelRight, ChevronDown, ChevronL
 import { ChangesTab } from './ChangesTab'
 import { WebTab } from './WebTab'
 import { ArtifactSurface } from './artifact/ArtifactSurface'
-import { ArtifactTabBar } from './artifact/ArtifactTabBar'
 import { ArtifactCloseConfirm } from './artifact/ArtifactCloseConfirm'
 import { TermIcon } from './terminal/TermIcon'
 import { ActivityTab } from './ActivityTab'
@@ -327,8 +326,8 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   // PR-10：内容区要不要渲染 provider（墓碑判定，见 unavailableReason）。非 null = 渲染占位卡，
   // **不渲染 provider** —— 被禁用的面板连挂载都不该发生（否则又是一次崩溃/白屏）。
   const activeUnavailable = activeTab ? unavailableReason(activeTab) : null
-  // 产物标签：顶部再挂一条 ArtifactTabBar（标题 / saved / 放大 / 关闭）。
-  // 通用动作条里的放大/收起对产物隐藏，避免同一块面板出现两个「放大」。
+  // 产物标签：**不再另挂一条自绘 tabbar** —— 右栏自己的动作条已经提供放大/收起与关闭，
+  // 多一条会在原生视图上方白占 38px，同一块面板出现两套按钮。保存态收进标签上的小圆点。
   const artifactActive = activeTab?.kind === 'web' && !!activeTab.artifactId && !!bridge?.platform && !activeUnavailable
   // —— R16：插件入口（D-2 的三处宿主渲染点，这里是其中两处）——
   // 快照由加载器在每轮 sync 里更新（禁用 → 立刻为空），订阅走下面的 subscribeSurfaces，
@@ -864,6 +863,12 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
               // 与 .rtab.sleeping 同一组规则），但不写 data-sleeping：休眠是视图池 LRU 的语义，
               // 两个状态混用一个属性，以后就分不出「为什么会灰」。
               const un = unavailableReason(tab)
+              // 产物标签的保存态（原生视图在 main 里，saved 由平台事件回写）：收成标题后的
+              // 一个小圆点 + title，不再占用一整条动作栏。
+              const savedState = tab.kind === 'web' ? (tab.saved ?? null) : null
+              const savedText = savedState && savedState !== 'saved' ? t(`rp.artifact.${savedState}`) : ''
+              // 产物标签的 hover 文案 = 产物标题（不是池里页面的 about:blank）。
+              const artifactHover = tab.kind === 'web' && tab.artifactId ? tabTitle(tab) : ''
               return (
                 <div
                   key={tab.id}
@@ -871,6 +876,7 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
                   data-kind={tab.kind}
                   data-mode={tab.kind === 'file' ? ((tab as FileTabInstance).mode ?? 'source') : undefined}
                   data-view={tab.kind === 'web' ? (tab.viewId ?? (tab.pageId != null ? `p${tab.pageId}` : '')) : ''}
+                  data-artifact-id={tab.kind === 'web' ? tab.artifactId : undefined}
                   /* R16：同一个插件的多个入口是**多个标签**（kind 相同、entry 不同），
                      标签条上必须能分辨它们 —— 定位、诊断、e2e 都读这一个属性（与菜单同源）。 */
                   data-entry={tab.kind.startsWith('plugin:')
@@ -886,7 +892,7 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
                   tabIndex={on ? 0 : -1}
                   title={un
                     ? t(un === 'disabled' ? 'rp.surface.tabDisabled' : 'rp.surface.tabMissing')
-                    : restoring ? t('browser.tabRestoring') : sleeping ? t('browser.tabSleeping') : (webTabUrl(tab) || (tab.kind === 'file' ? (tab.path || tabTitle(tab)) : tabTitle(tab)))}
+                    : restoring ? t('browser.tabRestoring') : sleeping ? t('browser.tabSleeping') : (artifactHover || webTabUrl(tab) || (tab.kind === 'file' ? (tab.path || tabTitle(tab)) : tabTitle(tab)))}
                   onClick={() => activateTab(tab.id)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activateTab(tab.id) }
@@ -909,6 +915,14 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
                     ? <span className="browser-page-dot" title={t('browser.tabUnread')} />
                     : <span className="rtab-ico">{kindIcon(tab.kind, tab)}</span>}
                   <span className="rtab-t">{restoring ? t('browser.tabRestoring') : tabTitle(tab)}</span>
+                  {savedText ? (
+                    <span
+                      className={`rtab-saved rtab-saved--${savedState}`}
+                      data-saved={savedState ?? undefined}
+                      title={savedText}
+                      aria-label={savedText}
+                    />
+                  ) : null}
                   {/* 未保存圆点：位置在标题后、✕ 前（✕ 的命中区不受影响），title 给读屏与 hover 文案 */}
                   {dirtyTabs[tab.id] && <span className="rtab-dirty" title={t('editor.dirty')} aria-label={t('editor.dirty')} />}
                   <button
@@ -1054,9 +1068,10 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
             >
               <GridIcon size={15} />
             </button>
-            {!artifactActive && (
+            {(
               <button
                 className={`tab-collapse${maximized ? ' on' : ''}`}
+                data-act="max"
                 onClick={() => setRightMaximized(!maximized)}
                 title={t(maximized ? 'rp.maximized.restore' : 'rp.maximized.enter')}
                 aria-label={t(maximized ? 'rp.maximized.restore' : 'rp.maximized.enter')}
@@ -1067,9 +1082,10 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
             )}
             {/* 最大化时关闭 = 明确的 ✕（与截图里那个「关掉右侧页、回到会话」同一语义）；
                 平时仍是「收起右栏」的面板图标 —— 两个动作在多标签下是同一件事的两种说法。 */}
-            {!artifactActive && (maximized ? (
+            {(maximized ? (
               <button
                 className="tab-collapse"
+                data-act="close"
                 onClick={toggleRight}
                 title={t('rp.maximized.close')}
                 aria-label={t('rp.maximized.close')}
@@ -1079,6 +1095,7 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
             ) : (
               <button
                 className="tab-collapse"
+                data-act="close"
                 onClick={toggleRight}
                 title={t('topbar.toggleRight')}
                 aria-label={t('topbar.toggleRight')}
@@ -1241,14 +1258,6 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
               key 一变 React 会重挂整棵 children —— 切 web 标签时 DOM 容器重建，R06c 的
               「原地复用」（原生视图与页面状态靠容器不重挂）当场破功。这一条由探针 T2b 钉住
               （同一 provider 组件的实例号在 a→b→a 之后必须不变）。 */}
-          {artifactActive && activeTab && bridge?.platform && (
-            <ArtifactTabBar
-              tab={activeTab}
-              maximized={maximized}
-              onToggleMaximize={() => setRightMaximized(!maximized)}
-              onClose={() => closeTab(activeTab.id)}
-            />
-          )}
           {activeTab && activeTab.kind !== 'file' && (
             activeUnavailable ? (
               <SurfaceTombstone

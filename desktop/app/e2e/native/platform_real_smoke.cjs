@@ -78,7 +78,19 @@ app.whenReady().then(async () => {
     check('ticket 来自真 daemon', !url.includes('fake') && /^http:\/\/127\.0\.0\.1:\d+\//.test(url), url)
     const title = await waitFor(() => wc.executeJavaScript('document.title || ""', true), { label: 'Shell 文档可执行' })
     check('Shell 页面已加载（有 title/可执行 JS）', typeof title === 'string')
-    check('产物标签出现', await waitFor(() => evalIn(win.webContents, `return !!document.querySelector('.artifact-tabbar')`), { label: 'tabbar' }))
+    check('产物标签出现', await waitFor(() => evalIn(win.webContents, `return !!document.querySelector('.rtab[data-artifact-id]')`), { label: 'artifact tab' }))
+
+    // 封面（P0-11 收尾）：daemon 不自己生成，必须由我们截 Shell 上传。
+    // 上传后 daemon 写 <home>/thumbnails/<id>.jpg + <id>.json（v = 缓存键）。
+    const cover = path.join(oaHome, 'thumbnails', 'art_realsmoke01.jpg')
+    const coverMeta = path.join(oaHome, 'thumbnails', 'art_realsmoke01.json')
+    let coverOk = true
+    try {
+      await waitFor(() => fs.existsSync(cover) && fs.existsSync(coverMeta), { label: '封面落盘', timeout: 10000 })
+    } catch { coverOk = false }
+    check('封面已生成（截 Shell 并上传）', coverOk && fs.statSync(cover).size > 1024, coverOk ? `${fs.statSync(cover).size} bytes` : 'missing')
+    const stamp = coverOk ? JSON.parse(fs.readFileSync(coverMeta, 'utf8'))?.v : ''
+    check('封面的内容戳写进 sidecar（缓存键会变）', typeof stamp === 'string' && stamp.length > 0, String(stamp))
 
     code = fails.length ? 1 : 0
     console.log(fails.length ? `\n❌ ${fails.length} failed` : '\n✅ platform real smoke passed')
