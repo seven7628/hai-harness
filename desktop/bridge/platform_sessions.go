@@ -206,6 +206,10 @@ func (m *manager) deliverPlatformTurn(ctx context.Context, h platform.SessionHan
 	if bs := m.sessionByID(h.ID); bs != nil {
 		return m.deliverIntoSession(ctx, h, bs, turn)
 	}
+	// 项目会话在装配后可能被切走/淘汰：按 handle 的 workspace 冷恢复一次再投。
+	if bs := m.loadProjectOwner(h.PlatformWorkspace, h.ID); bs != nil {
+		return m.deliverIntoSession(ctx, h, bs, turn)
+	}
 	bs, err := m.ensureArtifactSession(ctx, h)
 	if err != nil {
 		return err
@@ -235,8 +239,11 @@ func (m *manager) deliverIntoSession(ctx context.Context, h platform.SessionHand
 //
 // 产物由项目会话创建时 Ensure 回 OWNED_BY_OTHER（按设计不抢），但 P0 从没 attach 过
 // 项目会话 —— daemon 的 `harnesses` 里那条 session 没有 conn，Shell 的 HAI 面板于是
-// 永远 「Offline」，评论只能进 inbox。这里只在 owner 会话**已装配**时 attach：
-// 未装配就 attach 会让 daemon 以为在线，而我们的投递找不到引擎，消息会静默留在内存队列。
+// 永远「Offline」，评论只能进 inbox。
+//
+// owner 不在内存里时按需冷恢复（loadProjectOwner）：打开产物的人通常正坐在**别的**会话，
+// 只认「已装配」等于最常见的路径全 Offline。恢复只发生在磁盘上真实存在的会话上，
+// 不会为了「看起来在线」造空会话。
 // 返回 attach 成功的 session id（空 = 不适用/失败，调用方照常打开产物）。
 func (m *manager) attachArtifactOwner(ctx context.Context, artifactID string) string {
 	if m == nil || artifactID == "" {
@@ -261,19 +268,56 @@ func (m *manager) attachArtifactOwner(ctx context.Context, artifactID string) st
 	if rec.Owner != nil {
 		owner = strings.TrimSpace(rec.Owner.Session)
 	}
-	if owner == "" || m.sessionByID(owner) == nil {
+	if owner == "" {
 		return ""
 	}
 	ws := rec.Project
 	if ws == "" {
 		ws = rec.Root
 	}
+	// 不要求 owner 会话已经装配：产物基本都是在项目会话里做出来的，而用户打开产物时
+	// 正坐在**别的**会话里 —— 只认「已装配」等于最常见的路径全 Offline（2026-11-27 用户报）。
+	// 冷恢复一次，Shell 才会看到 online；之后评论走 deliverPlatformTurn 的同一条路。
+	if m.loadProjectOwner(ws, owner) == nil {
+		return ""
+	}
 	h := platform.SessionHandle{ID: owner, PlatformWorkspace: ws, CWD: rec.Root, Title: rec.Title}
 	if err := svc.AttachExisting(ctx, h); err != nil {
 		fmt.Fprintf(os.Stderr, "platform: attach owner session %s (%s): %v\n", owner, rec.ID, err)
 		return ""
 	}
+	fmt.Fprintf(os.Stderr, "platform: owner session attached %s (artifact %s)\n", owner, rec.ID)
 	return owner
+}
+
+// loadProjectOwner 确保一个**项目会话**在进程里装配着（已是内存态直接返回）。
+//
+// 只装配磁盘上真的存在的会话：createIn 对不存在的 id 会造一个同名空会话，那样
+// Shell 看起来在线，评论却投进了幽灵会话（用户永远看不到）。装配失败/记录不存在 → nil。
+func (m *manager) loadProjectOwner(projectPath, sessionID string) *bridgeSession {
+	if m == nil || projectPath == "" || sessionID == "" {
+		return nil
+	}
+	if bs := m.sessionByID(sessionID); bs != nil {
+		return bs
+	}
+	// 只在**本进程已登记**的工作区里恢复：产物 record 的 project 可能是临时/已移除目录，
+	// 用 m.runtime 会凭空造出一个工作区（它会出现在左栏，比 Offline 更糟）。
+	m.mu.Lock()
+	ws := m.workspaces[projectPath]
+	m.mu.Unlock()
+	if ws == nil {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(ws.storeDir, sessionID+".jsonl")); err != nil {
+		return nil
+	}
+	bs, err := m.createIn(ws, sessionID, "", sessionOpts{})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "platform: load owner session %s in %s: %v\n", sessionID, projectPath, err)
+		return nil
+	}
+	return bs
 }
 
 // injectPlatformInstructions 是 platform.ServiceOptions.Inject：adopt 返回的类型说明

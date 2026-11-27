@@ -336,3 +336,52 @@ func TestPlatformWakeUnknownSessionErrors(t *testing.T) {
 		t.Fatal("wake to an unknown session must return an error (so it gets queued)")
 	}
 }
+
+// 打开产物时 owner 项目会话**不在内存里**（用户正坐在别的会话）：必须能冷恢复它，
+// 否则最常见的路径永远 Offline。这里先落盘再把它从内存摘掉，模拟「切走/淘汰」。
+func TestPlatformWakeLoadsUnloadedProjectOwner(t *testing.T) {
+	m, _ := testManager(t)
+	dir := t.TempDir()
+	ws := m.runtime(dir)
+	bs, err := m.createIn(ws, "s-owner-cold", "", sessionOpts{})
+	if err != nil {
+		t.Fatalf("createIn: %v", err)
+	}
+	if err := bs.s.Persist(context.Background()); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	ws.mu.Lock()
+	delete(ws.sessions, bs.id)
+	ws.mu.Unlock()
+	if m.sessionByID(bs.id) != nil {
+		t.Fatal("session still loaded; test setup is wrong")
+	}
+
+	h := platform.SessionHandle{ID: bs.id, PlatformWorkspace: dir, CWD: dir, Title: "Slides 示例"}
+	if err := m.deliverPlatformTurn(context.Background(), h, platform.UserTurn{
+		Text:  "[Open Artifact] Slides 示例 · 评论\n\n```text\n冷启动后的评论\n```",
+		Owner: true,
+	}); err != nil {
+		t.Fatalf("deliverPlatformTurn: %v", err)
+	}
+	loaded := m.sessionByID(bs.id)
+	if loaded == nil {
+		t.Fatal("unloaded owner session was not cold-restored")
+	}
+	hist := loaded.s.History()
+	if len(hist) == 0 || !strings.Contains(hist[len(hist)-1].Content[0].Content, "冷启动后的评论") {
+		t.Fatalf("comment did not land in the restored session: %+v", hist)
+	}
+}
+
+// 磁盘上没有这个会话时不能造一个同名空会话：Shell 会假在线，评论投进幽灵。
+func TestLoadProjectOwnerDoesNotCreatePhantom(t *testing.T) {
+	m, _ := testManager(t)
+	dir := t.TempDir()
+	if bs := m.loadProjectOwner(dir, "s-not-on-disk"); bs != nil {
+		t.Fatal("loadProjectOwner created a session that does not exist on disk")
+	}
+	if m.sessionByID("s-not-on-disk") != nil {
+		t.Fatal("a phantom session was registered")
+	}
+}
