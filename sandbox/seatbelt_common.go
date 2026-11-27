@@ -1,9 +1,7 @@
 package sandbox
 
 import (
-	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 )
 
@@ -131,77 +129,6 @@ type Seatbelt struct {
 	explicitSensitive []string
 	openExtra         []string // WithOpenSubpaths 注入的额外放行子树（绝对路径；构造期归一）
 	readOnlyExtra     []string // WithReadOnlyPaths 注入的只读子树（读放行、写不放行）
-
-	// ArtifactsRoot 全局产物库根（WithArtifactsRoot；构造期归一为真实路径）。
-	// 非空时策略里追加「整根读 + 整根写 + 版本库内部 deny-write」。空 = 不碰
-	// （Hub 智能体 / 插件的沙箱不传，保持既有边界）。
-	ArtifactsRoot  string
-	artifactRootIn string // WithArtifactsRoot 的原始输入（相对 home 或绝对；构造期归一）
-}
-
-// —— 全局产物库（docs/GLOBAL_ARTIFACTS_MIGRATION_2026-11-24.md §1）——
-//
-// 项目会话的 bash/python 必须能改产物**源码**（<root>/<slug>/），但**不能**改版本库
-// 内部：索引/清单/内容寻址 blob 是 store 的唯一事实源，模型绕过 tools 闸直接写盘会让
-// 版本哈希与索引漂移（旧实现用 <ws>/.artifacts 只读挡住，迁移后那一条已失效）。
-//
-// 为什么是「整根读写 + 内部 deny」而不是「逐 slug 放行」：slug 是动态的（Agent 每次
-// 建产物都会新增），策略在会话开始时就编译好了；逐 slug 放行会让"刚建的 slug 不可写"。
-// 反过来把艺术目录写死成 deny 更稳：新版本目录天然落在 art_* 正则里。
-var (
-	// 版本库里的**文件**（字面量 deny-write）：索引、日志、锁。
-	artifactStoreDenyFiles = []string{"index.json", "index.journal", "LOCK"}
-	// 版本库里的**内部目录**（subpath deny-write）：内容寻址 blob / 路径索引 /
-	// 草稿区 / 导出缓存。exports 也 deny：导出是 store 写的产物，不是模型的编辑区。
-	artifactStoreDenyDirs = []string{"idx", "blobs", "scratch", "exports"}
-)
-
-// DefaultArtifactsRoot 全局产物库根的默认口径，与 bridge 的
-// artifacts.DefaultGlobalRoot() 同源：$HAI_ARTIFACTS_DIR 优先，否则 $HOME/.go-code/artifacts。
-//
-// 装配方（Phase 2 的 bridge）应当把它传给 WithArtifactsRoot；测试可改 HOME/环境变量
-// 把它隔离到临时目录。空 HOME 且无环境变量时回空串（调用方据此不加规则）。
-func DefaultArtifactsRoot() string {
-	if v := strings.TrimSpace(os.Getenv("HAI_ARTIFACTS_DIR")); v != "" {
-		if abs, err := filepath.Abs(v); err == nil {
-			return abs
-		}
-		return filepath.Clean(v)
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
-	}
-	return filepath.Join(home, ".go-code", "artifacts")
-}
-
-// WithArtifactsRoot 项目会话专用：把全局产物库根纳入策略。
-//
-// 效果（策略顺序见 buildPolicy）：
-//   - <root> 整棵 file-read* + file-write* 放行（它通常在 ~/.go-code 的敏感 deny 之下，
-//     必须后置重开，否则 Agent 读不到自己刚写的源码）；
-//   - 版本库内部 deny-write：index.json / index.journal / LOCK（字面量）、
-//     idx / blobs / scratch / exports（subpath）、art_* 版本目录（正则）。
-//
-// 只给**项目会话**传：Hub 智能体/插件的沙箱沿用既有边界，不获得全局写。
-// 与 WithSensitivePaths 冲突时显式 deny 优先（构造期剔除，整根不加任何放行）。
-func WithArtifactsRoot(root string) SeatbeltOption {
-	return func(s *Seatbelt) {
-		if strings.TrimSpace(root) != "" {
-			s.artifactRootIn = root
-		}
-	}
-}
-
-// artifactStoreWriteDenyRegex 版本库内部的「按名」写拒绝：art_<id> 版本目录与
-// index.json/index.journal 的临时/备份变体（store 原子写用的是 rename，临时文件名
-// 带后缀，只 deny 字面量会漏掉它们）。
-//
-// 用正则而不是枚举：art_* 目录在会话开始后才会被创建（发布新版本），枚举必然过期。
-// 正则语法按 seatbelt 实测的口径写 —— 支持 `+`/`()`/`?`/`^`/`$`，**不支持** `{m,n}`
-// 量词（实测 `art_[a-z0-9]{1,64}` 静默不匹配，见 2026-11-24 的探测）。
-func artifactStoreWriteDenyRegex(root string) string {
-	return `^` + regexp.QuoteMeta(root) + `/(art_[A-Za-z0-9]+(/.*)?|index\.(json|journal)(\..*)?|LOCK(\..*)?)$`
 }
 
 // SeatbeltOption 构造选项。

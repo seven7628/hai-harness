@@ -56,18 +56,6 @@ type Engine struct {
 	maxImageBytes int // 单张图片 data URL 上限（默认 3MB ≈ 2.2MB 原始字节，视觉模型足够）
 	maxImages     int // 单次工具结果图片数量上限（默认 4）
 
-	// writeGuard 执行前闸（V2 §8.2 / M16）：在被拒绝前每一次工具调用都会经过它。
-	//
-	// 为什么在这里而不是 PreToolUse：PreToolUse 在 agents 层，且**不覆盖嵌套调用**
-	//（tools/nested.go 登记、tools/nested_test.go 的负向用例钉死）。守卫挂在这条
-	// execute() 里，direct / nested / 子 agent 三条路径一处装配即全覆盖。
-	// nil = 不装闸（既有行为逐字节不变）。见 WithWriteGuard。
-	writeGuard func(ctx context.Context, name string, args json.RawMessage) (blocked bool, reason string)
-	// guardMu 保护 writeGuard 的读写：构造期 WithWriteGuard 之后还能用 SetWriteGuard
-	// 在运行期装配/撤销（闸的判定要闭包会话 id，构造期拿不到）。读在 execute 热路径上
-	// 但只加一次 RLock（每次工具调用一次，不是每个 token 一次），可忽略。
-	guardMu sync.RWMutex
-
 	// taskAlphabet/taskIDPrefix 工具任务 id 生成（tooltask-<8位随机>；事件/占位结果/
 	// 前端关联同源）。随机 id 与 subagent 侧 newTaskID 同设计（registry.go taskIDAlphabet）：
 	// Engine 随 loop 重建（重启/切模型/切 persona）而重新实例化，递增序列会跨代归零 →
@@ -136,45 +124,6 @@ func (e *Engine) SetMaxParallel(n int) {
 // WithMaxResponseSize 设置工具响应的最大截断长度（默认 20000，0 表示不截断）。
 func WithMaxResponseSize(n int) Option {
 	return func(e *Engine) { e.maxResponse = n }
-}
-
-// WithWriteGuard 装配「执行前写闸」（V2 §8.2 / M16）。
-//
-// fn 在每次工具执行前被调用（direct 与嵌套路径**都**经过它）；blocked=true 时
-// 工具不执行，reason 作为 tool_result 正文回给模型（模型据此改路径或结束选区任务）。
-//
-// 为什么是引擎 Option 而不是 PreToolUse 链：PreToolUse 只存在于 agents 层且不覆盖
-// 嵌套调用（tools/nested.go:232-238 登记，tools/nested_test.go 负向用例钉死）——
-// 挂在那里会让 CodeMode 脚本与子 agent 的写调用全部绕过守卫。
-//
-// fn 必须并发安全（并行工具批会在多个 goroutine 里同时调用它），且**不得回调引擎**。
-// 传 nil = 撤闸（行为与未装配逐字节相同）。
-func WithWriteGuard(fn func(ctx context.Context, name string, args json.RawMessage) (blocked bool, reason string)) Option {
-	return func(e *Engine) { e.SetWriteGuard(fn) }
-}
-
-// writeGuardFn 执行前闸的签名（引擎内部与 SetWriteGuard 共用的形参类型别名）。
-type writeGuardFn = func(ctx context.Context, name string, args json.RawMessage) (blocked bool, reason string)
-
-// SetWriteGuard 运行期装配/撤销执行前闸（WithWriteGuard 的运行期等价物）。
-//
-// 为什么需要它：闸的判定必须闭包**会话 id**（守卫是 per-session 状态），而引擎在
-// `newSessionEngineAt` 里构造 —— 那里没有 manager、也不该知道选区；session id 在
-// bridge 装配层才现成。两个入口同一份存储，语义完全一致（后写覆盖前写，nil = 撤闸）。
-//
-// 并发：任何时刻都可调用；已进入 execute 的调用不会被"半途换闸"打断（读一次快照）。
-func (e *Engine) SetWriteGuard(fn writeGuardFn) {
-	e.guardMu.Lock()
-	e.writeGuard = fn
-	e.guardMu.Unlock()
-}
-
-// currentWriteGuard 取当前闸的快照（无闸返回 nil）。
-func (e *Engine) currentWriteGuard() writeGuardFn {
-	e.guardMu.RLock()
-	fn := e.writeGuard
-	e.guardMu.RUnlock()
-	return fn
 }
 
 // WithSpillDir 设置「截断即落盘」的目录（"" = 关闭，行为与历史逐字节相同）。
@@ -1360,12 +1309,6 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 	//
 	// 覆盖范围：ExecuteOne（CodeMode 脚本的 tools.write_file(...) 与子 agent）最终也
 	// 走这里，因此一处装配即覆盖 direct + nested。
-	if guard := e.currentWriteGuard(); guard != nil {
-		if blocked, reason := guard(ctx, call.Name, json.RawMessage(call.Arguments)); blocked {
-			return e.finish(ctx, handler, call, finishInput{result: reason, isErr: true})
-		}
-	}
-
 	// 嵌套记录槽：本次调用**自己**那一个 recorder（已有则沿用外层 —— 嵌套调用经
 	// ExecuteOne 进来时不能新建，否则记录被切碎）。放在所有工具可见的 ctx 派生之前，
 	// 保证 BeforeCall/Call/AfterCall 看到的是同一个 ctx。

@@ -82,19 +82,6 @@ func NewSeatbelt(workspace string, opts ...SeatbeltOption) (*Seatbelt, error) {
 	for _, p := range defaultReadOnlyOpenSubpaths {
 		s.ReadOnlySubpaths = append(s.ReadOnlySubpaths, resolveRealPath(resolveHome(s.Home, p)))
 	}
-	// 全局产物库（迁移 §1）：旧实现把 `<ws>/.artifacts` 加进 ReadOnlySubpaths，
-	// 迁移后版本库在全局根，那条规则已失效（工作区里不再有 .artifacts）。
-	// 新口径由 WithArtifactsRoot 接入：整根读写 + 版本库内部 deny-write，
-	// 只给项目会话传（Hub/插件沿用既有边界）。
-	// Windows/Linux 没有 Seatbelt：那边只有文件工具闸，bash 侧不设防（§12.2 M18
-	// 明确列为"文档化的已知限制"，不假装拦住了）。
-	if s.artifactRootIn != "" {
-		root := resolveRealPath(resolveHome(s.Home, s.artifactRootIn))
-		// 用户显式 deny 命中整根时不加任何放行（显式意图优先）。
-		if len(filterExplicitDenied([]string{root}, explicitSensitive)) > 0 {
-			s.ArtifactsRoot = root
-		}
-	}
 	s.ReadOnlySubpaths = filterExplicitDenied(s.ReadOnlySubpaths, explicitSensitive)
 	s.Policy = s.buildPolicy()
 	if !s.noProbe {
@@ -251,17 +238,6 @@ func (s *Seatbelt) buildPolicy() string {
 	//                枚举必然过期；seatbelt 的 regex **不支持** {m,n} 量词，见
 	//                artifactStoreWriteDenyRegex 的注释）。
 	// 读一律放行：管理页/预览宿主/快照都要读 blobs 与 manifest（与旧口径"读开写关"一致）。
-	if s.ArtifactsRoot != "" {
-		fmt.Fprintf(&b, "(allow file-read* (subpath %q))\n", s.ArtifactsRoot)
-		fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", s.ArtifactsRoot)
-		for _, name := range artifactStoreDenyFiles {
-			fmt.Fprintf(&b, "(deny file-write* (literal %q))\n", filepath.Join(s.ArtifactsRoot, name))
-		}
-		for _, name := range artifactStoreDenyDirs {
-			fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", filepath.Join(s.ArtifactsRoot, name))
-		}
-		fmt.Fprintf(&b, "(deny file-write* (regex %q))\n", artifactStoreWriteDenyRegex(s.ArtifactsRoot))
-	}
 	// 用户**显式** deny 最后再发一次：OpenSubpaths 可能把整棵子树重开（智能体 home
 	// 就在 ~/.go-code 下），若显式敏感路径恰是它的子目录，前面那条 deny 会被后置
 	// allow 覆盖（P1-01 复核实测：deny 在 di=2009、allow 在 ai=2895 → 仍可读写）。

@@ -123,12 +123,6 @@ type Config struct {
 	// 相对路径、定位文件）。空 = 不注入该层。参与拼接（composeSystemPrompt 层1c）。
 	WorkingDir string
 
-	// ArtifactsRoot 全局产物根（绝对路径，`$HOME/.go-code/artifacts`）。注入系统提示词
-	// 的 `Artifacts root:` 一行：产物源码在 `<root>/<slug>/...`，entry 是全局相对
-	// （docs/GLOBAL_ARTIFACTS_MIGRATION_2026-11-24.md §5）。空 = 不注入该层
-	// （SDK 独立使用 / Hub 等没有全局写面的装配）。
-	ArtifactsRoot string
-
 	// AgentMDFiles 显式项目指令文件（工作记忆层，顺序即注入顺序）；缺失/不可读静默跳过。
 	// AgentMDDirs 递归发现根（AGENTS.md/CLAUDE.md 协议，根优先排序）；可与显式文件叠加。
 	AgentMDFiles []string
@@ -428,12 +422,6 @@ func WithRefExtractor(fn RefExtractor) Option {
 // 工作目录本身写进系统提示词（行为契约之后、工作记忆之前的层1c）。
 func WithWorkingDir(dir string) Option {
 	return func(c *Config) { c.WorkingDir = dir }
-}
-
-// WithArtifactsRoot 注入全局产物根（Artifacts 环境层）。向模型声明产物源码的根目录，
-// 并要求 entry 用全局相对 `<slug>/...`（而不是工作区内的 `artifacts/...`）。
-func WithArtifactsRoot(dir string) Option {
-	return func(c *Config) { c.ArtifactsRoot = dir }
 }
 
 // WithAgentMDFiles 注入显式项目指令文件（工作记忆层）；顺序即注入顺序。
@@ -1818,17 +1806,6 @@ func (a *AgentLoop) composeSystemPrompt() string {
 			b.WriteString("\n\n")
 		}
 		b.WriteString("## Current Workspace\n- " + a.cfg.WorkingDir)
-	}
-	// 层1c'：Artifacts（全局产物根）。源码不在工作区里：写 `<root>/<slug>/...`，
-	// publish 的 entry 是 `<slug>/...`（全局相对，不带 `artifacts/` 前缀）。
-	if a.cfg.ArtifactsRoot != "" {
-		if b.Len() > 0 {
-			b.WriteString("\n\n")
-		}
-		b.WriteString("## Artifacts\n- Artifacts root: " + a.cfg.ArtifactsRoot +
-			"\n- Artifact sources live in `<artifacts root>/<slug>/...` (e.g. `" +
-			a.cfg.ArtifactsRoot + "/landing/index.html`); publish with entry `\"<slug>/...\"`." +
-			"\n- Do not write artifacts under the workspace (`<workspace>/artifacts/...` and `<workspace>/.artifacts/...` are ignored).")
 	}
 	// 工作记忆（**加载顺序即优先级**：越靠后越优先，冲突时后者更受重视）：
 	//

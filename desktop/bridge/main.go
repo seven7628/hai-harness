@@ -55,7 +55,6 @@ import (
 	"github.com/seven7628/hai-harness/agenthub"
 	"github.com/seven7628/hai-harness/agents"
 	"github.com/seven7628/hai-harness/agents/prompt"
-	"github.com/seven7628/hai-harness/artifacts"
 	"github.com/seven7628/hai-harness/computer"
 	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/cron"
@@ -388,20 +387,6 @@ type bridgeSession struct {
 	// 传整个 AgentEnd 而不只是正文：结果回推触发的群 run 要按 FinishReason 决定
 	// 是否落账（被中断的运行不写半截总结）。segs 是按 LLM 轮次分段的正文。
 	hubOnAgentEnd func(ae *events.AgentEnd, segs []hubSegment)
-	// selections 选区引用表（与 manager.selections 是**同一份**的内存地址；nil = 手工
-	// 构造的测试会话）。只用于 AgentEnd 收尾「就地清 sent」——不给 bridgeSession 反向
-	// 持有 manager（那会让装配环依赖，且已有大量字面量构造的测试会话）。
-	selections *artifacts.SelectionStore
-	// guard 写守卫（与 manager.guard 是**同一份**地址，理由同 selections：会话不持有
-	// manager）。AgentEnd 收尾时用它解除本次任务的写范围；nil = 手工构造的会话
-	//（测试/SDK），此时收尾无事可做。
-	guard *artifacts.Guard
-	// unpinRefs 释放已发送引用对应的版本 pin（§5.6）。会话不持有 manager，用回调注入
-	// （与 hubFinishTask / hubTaskRunning 同一形态）；nil = 手工构造的会话（测试/SDK）。
-	unpinRefs func([]artifacts.SelectionRef)
-	// selfCheckFeedback 取本轮该回灌的自检正文（§15；空串 = 不回灌）。会话不持有 manager，
-	// 用回调注入（与 unpinRefs 同一形态）；nil = 不做自检回灌（测试/SDK 装配）。
-	selfCheckFeedback func() string
 	// hubOnRunEnd 群会话根 run **真正**收尾（running/闩都已放开）之后的推进钩子
 	// （P3b-04：自动对话串行泵 + 忙目标任务泵）。nil = 非群会话。
 	hubOnRunEnd func()
@@ -1012,35 +997,6 @@ func (bs *bridgeSession) emit(e events.Event) {
 		//
 		// 只认根 run 的收尾：子 agent 的 AgentEnd 也走同一个 handler（subagent 直接把
 		// tc.Handler 交给子 loop），不过滤会在子任务结束时把主会话的待发 chip 清掉。
-		// 自检回灌（§15 第二半）：只认根 run 的收尾，且**必须**在 run 真正结束后再发 ——
-		// 在 emit 里同步 Ask 会撞上正在收尾的 loop。延一拍（500ms）+ 独立 goroutine：
-		// 失败不影响收尾（Ask 只可能因为会话已删而失败，那时也该静默）。
-		if ev.ParentRunId == "" && ev.Depth == 0 && bs.selfCheckFeedback != nil {
-			if text := bs.selfCheckFeedback(); text != "" {
-				go func() {
-					time.Sleep(500 * time.Millisecond)
-					if err := bs.s.Ask(context.Background(), core.NewUserMessage(core.Content{
-						Type: core.ContentTypeText, Content: text,
-					})); err == nil {
-						bs.wakeRun()
-					}
-				}()
-			}
-		}
-		if bs.selections != nil && ev.ParentRunId == "" && ev.Depth == 0 {
-			// 取走而不是清掉：被取走的这批引用对应的版本要释放 pin（§5.6）——
-			// 只清不留会让 pin 永久累积，保留策略等于失效。
-			sent := bs.selections.TakeSent(bs.id)
-			if len(sent) > 0 && bs.unpinRefs != nil {
-				bs.unpinRefs(sent)
-			}
-			// 守卫解除（§8.2 生命周期表倒数第二行）：run 结束 ⇒ 写范围回归全工作区。
-			// 与 ClearSent 同一个条件（只认根 run）：子 agent 结束时解除会提前放开
-			// 主会话仍在进行中的选区任务。allowedPaths 保留到下次激活以便审计。
-			if bs.guard != nil {
-				bs.guard.Deactivate(bs.id)
-			}
-		}
 		// 注意：快照归档（finishCronRun 内 ExtractMessages 读事件日志）必须在本事件
 		// 写入日志之后执行，否则 agent_end 尚未落盘，最后一条助手回复会丢失。
 		// 因此这里只记录状态，归档推迟到 logEventLine 之后（见 emit 尾部）。
@@ -1639,28 +1595,17 @@ type manager struct {
 	hubSessionLocks map[string]*sync.Mutex
 	// platform Open Artifact 平台接线（P0-08，见 platform_wire.go）。flag=false
 	// （HAI_PLATFORM_V3!=1）时恒 nil：旧路径逐字不变。
-	platform *platformWire
-	// —— 产物版本库（V2 A4/A6，见 artifact_commands.go） ——
-	//
-	// artifactStores 每个工作区一个版本库实例（key = 工作区绝对路径），懒开。
-	// 权限/收尾：**不在会话/工作区关闭时 Close**（见 artifactStore 的注释），
-	// 进程退出时随进程结束 —— journal 是追加日志，硬停也可靠启动回放恢复。
-	artifactMu     sync.Mutex
-	artifactStores map[string]*artifacts.Store
-	// previewHosts 每个工作区一个预览宿主（key = 工作区绝对路径，与 artifactStores
-	// 同一把锁）。懒建：没人打开预览就不该占端口。宿主持有 store 引用，因此**先关
-	// 宿主再关库**（bridge 退出时随进程结束；测试见 artifactTestManager 的收尾）。
-	previewHosts map[string]*PreviewHost
-	provCfg      *providerConfig  // 全局 provider 配置（热切换；set_provider 更新）
-	memPrefs     *memoryPrefStore // Project Memory 用户开关（设置面板；下一个会话生效）
-	out          *out
-	metrics      *FileMetricsStore // 全局指标（跨 workspace，~/.go-code/metrics.jsonl）
-	seq          atomic.Int64      // 会话 id 序号。atomic：cronTick 与 dreamTick 两个 goroutine 都会调 genID
-	embed        embedBridge       // M2：嵌入式浏览器 CDP 转发器（跨工作区共享单个内嵌视图）
-	cron         *cron.Store       // 全局定时任务库（跨会话；~/.go-code/cron.json + 运行账本）
-	cronCtx      context.Context
-	cronCancel   context.CancelFunc
-	oauthWaiter  oauthPromptWaiter // OAuth 登录 manual 输入等待表（oauth_prompt_answer 命令回填）
+	platform    *platformWire
+	provCfg     *providerConfig  // 全局 provider 配置（热切换；set_provider 更新）
+	memPrefs    *memoryPrefStore // Project Memory 用户开关（设置面板；下一个会话生效）
+	out         *out
+	metrics     *FileMetricsStore // 全局指标（跨 workspace，~/.go-code/metrics.jsonl）
+	seq         atomic.Int64      // 会话 id 序号。atomic：cronTick 与 dreamTick 两个 goroutine 都会调 genID
+	embed       embedBridge       // M2：嵌入式浏览器 CDP 转发器（跨工作区共享单个内嵌视图）
+	cron        *cron.Store       // 全局定时任务库（跨会话；~/.go-code/cron.json + 运行账本）
+	cronCtx     context.Context
+	cronCancel  context.CancelFunc
+	oauthWaiter oauthPromptWaiter // OAuth 登录 manual 输入等待表（oauth_prompt_answer 命令回填）
 	// imPlugin IM 集成插件 —— **连接面进程级共享 + 归属面（agent/group/workspace）隔离**。
 	//
 	// 两层要分清（BR-21 修法，与 hookTrust 同一口径）：
@@ -1780,29 +1725,6 @@ type manager struct {
 	// "是不是卡住了"与"卡住的是哪一轮"（见 dream_scheduler.go 的 dreamWatchdog）。
 	dreamSince  time.Time
 	dreamRunSID string
-	// selections 选区引用表（V2 §5.4 / §9.3，W2-G4）。
-	// 零值可用（内嵌值 + 自带锁）：manager 由多处字面量构造，指针字段在漏初始化的
-	// 路径上会静默变成 no-op —— 那时 Composer 上 chip 还在、bridge 里没有，发送时
-	// 注入空块，用户看到「我明明选了却没生效」。
-	selections artifacts.SelectionStore
-	// guard 写守卫（V2 §8.2；纯函数在 artifacts/guard.go，闸在 tools/engine.go）。
-	//
-	// 为什么在 manager 上而不是 bridgeSession 上：守卫状态是 per-sid 的（Guard 内部
-	// 按 sid 分表），manager 持唯一实例即可；反过来若每个会话各造一个，引擎那边闭包
-	// 的是哪个实例就成了隐式约定 —— 两套实例 = 守卫静默失效。
-	//
-	// 为什么是"指针 + 懒建"而不是像 selections 那样内嵌值：Guard 零值不可用（内部
-	// map 未初始化），而这里漏初始化不会 panic 而是 Check 直接放行 —— 安全边界上
-	// "静默放行"比"显式崩溃"危险得多，所以统一走 writeGuard() 懒建。
-	guardMu sync.Mutex
-	guard   *artifacts.Guard
-	// selfCheck 预览页运行时报错的采集表（§15 自检；进程级内存，见 artifact_selfcheck.go）。
-	selfCheck selfCheckState
-	// previewEval 预览视图内 JS 求值的请求/应答表（见 preview_eval.go）。
-	previewEval previewEvalHub
-	// previewShot 预览视图截图的请求/应答表（见 preview_shot.go）。零值可用
-	// （内嵌值 + 自带锁），与 previewEval 同一纪律。
-	previewShot previewShotHub
 }
 
 // previewStoreLocked 取（或懒创建）预览产物缓存单例（调用方须持 m.mu）。
@@ -2041,18 +1963,10 @@ func (m *manager) execSandbox(workspace, sid string, profile personaProfile, gat
 	if ss.WriteHome == nil || *ss.WriteHome {
 		opts = append(opts, sandbox.WithHomeWrite())
 	}
-	// 全局产物根：源码在 ~/.go-code/artifacts（被 .go-code 的 deny 罩住），必须显式
-	// 重开这一棵子树，否则 bash/run_python 读不到产物源码、也写不进新文件。
-	// WithArtifactsRoot 只重开**源码**写面：库内部（index.json/idx/blobs/scratch/
-	// exports/LOCK/art_*）仍然写拒绝（读放行）。只加项目会话：Hub / 插件 / 只读转换
-	// 沙箱不该拿到全局写面。
-	if root := artifactsRootOrEmpty(); root != "" {
-		opts = append(opts, sandbox.WithArtifactsRoot(root))
-	}
-	// 产物会话（runtimeArtifact）：把该产物根重开为源码写面（P0-08）。只开这一棵 ——
-	// 产物会话不该顺带拿到全局 ~/.go-code/artifacts 写面。
+	// 产物会话（runtimeArtifact）：把该产物根重开为可写子树。平台产物是普通文件夹，
+	// 不在工作区里，沙箱默认看不见 —— 不重开这一棵，产物会话里的 bash 写不进自己的根。
 	if root := m.platformArtifactRoot(workspace); root != "" {
-		opts = append(opts, sandbox.WithArtifactsRoot(root))
+		opts = append(opts, sandbox.WithOpenSubpaths(root))
 	}
 	// TEMP-STARTUP A7：NewSeatbelt（含 /usr/bin/true 子进程探测）
 	seatStart := time.Now()
@@ -2551,7 +2465,7 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	}
 	startupLog("A6.NewSession", nsStart)
 	ctx, cancel := context.WithCancel(context.Background())
-	bs = &bridgeSession{id: id, wd: wd, eng: eng, runtime: ws, s: s, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }, selections: &m.selections, guard: m.writeGuard(), unpinRefs: m.unpinSelectionRefs, selfCheckFeedback: func() string { return m.selfCheckFeedbackFor(id) }}
+	bs = &bridgeSession{id: id, wd: wd, eng: eng, runtime: ws, s: s, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }}
 	bs.hubInterrupt = func() { bs.s.Interrupt() }
 	bs.hubNeed = func(e events.Event) { m.recordHubNeed(bs, e) }
 	bs.hubExpireNeeds = func() { m.scheduleHubExpire(bs) }
@@ -2739,11 +2653,6 @@ func (m *manager) dispatch(c command) {
 	}
 	// Hub 命令分派集中在新文件里（命令面会持续变长，不往这个 switch 里再塞 20 个 case）。
 	if m.dispatchHub(c) {
-		return
-	}
-	// 产物管理命令（artifact_cmd_*，V2 §6.6）。与 hub 同构：自带 workspace 解析，
-	// 不该被下面"workspace 为空就报错"的分支按另一种口径拦掉。
-	if m.dispatchArtifactCommands(c) {
 		return
 	}
 	// 平台命令（platform_*，P0-08）。flag=false 时 dispatchPlatformCommands 恒 false，
@@ -3326,18 +3235,10 @@ func (m *manager) dispatch(c command) {
 			return
 		}
 		rawText := str(c.Payload, "text")
-		// 选区引用（Selection Refs）在此注入 —— 这是 D7 定下的**唯一写点**：
-		// Composer 永远不拼正文，否则重试/队列/历史回放各拼一遍 = 双份 <selection>。
-		text, usedRefs := m.injectSelection(sid, rawText)
-		if err := bs.s.Ask(context.Background(), core.NewUserMessage(core.Content{Type: core.ContentTypeText, Content: text})); err != nil {
+		if err := bs.s.Ask(context.Background(), core.NewUserMessage(core.Content{Type: core.ContentTypeText, Content: rawText})); err != nil {
 			m.resp(c, false, err.Error(), nil)
 			return
 		}
-		// 入队成功后才标"已注入"（失败时 refs 仍是 pending，用户重发还能带上——
-		// 反过来会在 AgentEnd 被 ClearSent 清掉，表现为"选了却没生效"）。
-		// 走 markSelectionSent 而不是裸 MarkSent：前端要收到 consumed 才知道该删哪几个
-		// chip（§18.2 I3：consumed 只在真正入队之后发）。
-		m.markSelectionSent(sid, "ask", usedRefs)
 		bs.lastActive.Store(time.Now().UnixMilli()) // 用户输入 → 更新最近活跃
 		bs.wakeRun()
 		m.maybeGenSessionTitle(ws, bs, rawText) // 首次用户输入 → 异步生成 AI 标题（用原文，别把 <selection> 当标题）
@@ -3367,8 +3268,6 @@ func (m *manager) dispatch(c command) {
 		}
 		sent := 0
 		var firstText string
-		selectionInjected := false // 选区整批只注入一次（见循环内注释）
-		var usedRefs []string      // 同上：等这一条真正入队成功再 MarkSent
 		for mi, it := range rawMsgs {
 			mObj, ok := it.(map[string]any)
 			if !ok {
@@ -3402,26 +3301,10 @@ func (m *manager) dispatch(c command) {
 			if len(blocks) == 0 || isEmptyContent(blocks) {
 				continue
 			}
-			// 选区注入（与 CmdAsk 同一个函数、同一条语义）：整批只注**一次**，
-			// 落在第一条有效消息上 —— 逐条注入会让模型在同一次请求里看到 N 份选区。
-			if !selectionInjected {
-				selectionInjected = true
-				if ti := firstTextBlockIndex(blocks); ti >= 0 {
-					blocks[ti].Content, usedRefs = m.injectSelection(sid, blocks[ti].Content)
-				} else {
-					// 纯图片消息（无文本块）：选区块单独成块前插，仍不混进指令区。
-					var block string
-					block, usedRefs = m.injectSelection(sid, "")
-					blocks = append([]core.Content{{Type: core.ContentTypeText, Content: block}}, blocks...)
-				}
-			}
 			if err := bs.s.Ask(context.Background(), core.NewUserMessage(blocks...)); err != nil {
 				m.resp(c, false, err.Error(), nil)
 				return
 			}
-			// 携带选区块的那一条入队成功 ⇒ 标记已注入（之后的消息块里没有选区，空切片无操作）。
-			m.markSelectionSent(sid, "ask_batch", usedRefs)
-			usedRefs = nil
 			if firstText == "" {
 				firstText = firstTextOf(blocks) // 首条有效文本（AI 标题输入）
 			}
@@ -3612,10 +3495,6 @@ func (m *manager) dispatch(c command) {
 			m.respCode(c, false, "task_id and text are required", "bad_request", nil)
 			return
 		}
-		// 选区注入的第 3 条发送路径（§9.3）：不覆盖这条，选中的东西发给子 agent 时
-		// 会静默丢失。注入后同一次发送只带一份（MarkSent 保证）。
-		var usedRefs []string
-		text, usedRefs = m.injectSelection(sid, text)
 		if err := reg.Send(taskID, text); err != nil {
 			if errors.Is(err, subagent.ErrTaskFinished) && bs.resumeTask != nil {
 				ctx := bs.ctx
@@ -3627,7 +3506,6 @@ func (m *manager) dispatch(c command) {
 					m.respCode(c, false, rerr.Error(), "resume_failed", nil)
 					return
 				}
-				m.markSelectionSent(sid, "agent_send", usedRefs) // 续跑投递成功才算送达
 				m.resp(c, true, "", map[string]any{"resumed": true, "task_id": resumedID})
 				return
 			}
@@ -3636,7 +3514,6 @@ func (m *manager) dispatch(c command) {
 			m.respCode(c, false, err.Error(), sendErrCode(err), nil)
 			return
 		}
-		m.markSelectionSent(sid, "agent_send", usedRefs) // 投递成功 ⇒ 这批引用已用在本次发送里
 		m.resp(c, true, "", nil)
 
 	case "promote_task": // 把运行中的工具调用摘离为后台任务（主 loop 立即拿占位继续；后台完成自动回传）
@@ -4844,9 +4721,6 @@ func (m *manager) dispatch(c command) {
 	case "cron_clean": // 手动触发一次派生会话清理（返回清理数）
 		m.resp(c, true, "", map[string]any{"cleaned": m.cronClean(time.Now())})
 
-	case CmdCanvasSession: // 产物/画布会话：artifactId → session 绑定（取或建，不激活）
-		m.canvasSessionCommand(c)
-
 	case CmdDeleteSession: // 删除单个会话：停进程内会话 + 删磁盘 sessions/events 日志
 		if ws == "" || sid == "" {
 			m.resp(c, false, "workspace/session_id 为空", nil)
@@ -4859,19 +4733,10 @@ func (m *manager) dispatch(c command) {
 			return
 		}
 		m.deleteSession(ws, sid)
-		// 画布会话被删 = 绑定作废：下次画布 Ask 会自愈建一个新的（canvas_sessions.go），
-		// 不在这里解绑的话，那块画布会永远指向一个已经不存在的会话。
-		canvasSessions.unbindSession(sid)
 		// 会话没了，它名下的终端进程也收掉：PTY 不随面板卸载结束（切会话只断 WS），
 		// 删会话是桥侧唯一能兜住孤儿 shell 的地方。
 		if pm := m.ptyManagerIfAny(); pm != nil {
 			pm.closeBySession(sid)
-		}
-		m.selections.ClearSession(sid) // 会话删除 = 无条件全清（§12.2 M11 第 3 处）
-		// 守卫同样要清：sid 是可复用的（同一 sid 重新打开会话时应当是"未激活"），
-		// 而 Guard 的 scopes 是按 sid 分表的常驻 map —— 不清就是跨会话泄漏写范围。
-		if g := m.writeGuard(); g.Active(sid) {
-			g.Deactivate(sid)
 		}
 		m.resp(c, true, "", map[string]any{"sessions": m.listSessions(ws)})
 
@@ -5051,10 +4916,6 @@ func (m *manager) shutdownAll() {
 	if pm != nil {
 		pm.shutdown()
 	}
-	// 产物库收尾（放最后：前面的清理可能还要读库）：关掉本进程打开的版本库，并删掉
-	// **内容等于本进程 pid** 的 .artifacts/LOCK。不做这件事，正常退出也会留下锁文件，
-	// 下一个实例看到一个死 pid，用户每次写都被告知"另一个窗口正在写入产物库"。
-	m.releaseArtifactLocks()
 }
 
 // deleteSession 删除一个会话：停进程内会话（不泄漏 goroutine）+ 删磁盘 sessions/events 日志
@@ -5347,8 +5208,6 @@ func (m *manager) listSessions(wsPath string) []map[string]any {
 			"updated_at": sessionUpdatedAt(storeDir, eventsDir, id, bs.lastActive.Load()),
 			"pinned":     sessionPins.isPinned(wsKey, id),
 			"running":    bs.running.Load() || bs.hubDispatchPending.Load(),
-			// 画布会话（canvas_sessions.go）：前端据此把左栏分组/打标，普通会话为空串。
-			"canvas_artifact": canvasSessions.artifactOf(id),
 		})
 	}
 
@@ -5384,11 +5243,10 @@ func (m *manager) listSessions(wsPath string) []map[string]any {
 				modNs, size = fi.ModTime().UnixNano(), fi.Size()
 			}
 			out = append(out, map[string]any{
-				"id":              id,
-				"title":           defaultSessionTitle,                          // 先占位；下方并行解析后原地填
-				"updated_at":      sessionUpdatedAt(storeDir, eventsDir, id, 0), // 冷磁盘会话：lastActive 无 → 文件 mtime 回退
-				"pinned":          sessionPins.isPinned(wsKey, id),
-				"canvas_artifact": canvasSessions.artifactOf(id),
+				"id":         id,
+				"title":      defaultSessionTitle,                          // 先占位；下方并行解析后原地填
+				"updated_at": sessionUpdatedAt(storeDir, eventsDir, id, 0), // 冷磁盘会话：lastActive 无 → 文件 mtime 回退
+				"pinned":     sessionPins.isPinned(wsKey, id),
 			})
 			jobs = append(jobs, diskTitleJob{idx: len(out) - 1, path: path, id: id, modNs: modNs, size: size})
 		}
@@ -6105,11 +5963,10 @@ func buildPersonaLoop(eng *tools.Engine, workspace, sid string, pc *providerConf
 		agents.WithLLMTimeout(0),
 		agents.WithMaxRetries(11),
 		agents.WithRetryBackoff(agents.FixedBackoff(time.Second)),
-		agents.WithAgentMDDir(workspace),                 // 子任务共享工作区 AGENTS.md/CLAUDE.md
-		agents.WithUserAgentMDDir(globalAgentMDDir()),    // 用户级 ~/.agents/AGENTS.md（优先级低于工作区层）
-		agents.WithWorkingDir(workspace),                 // Current Workspace 环境层：声明子任务文件操作根目录
-		agents.WithArtifactsRoot(artifactsRootOrEmpty()), // Artifacts root：产物源码的全局根（entry 全局相对）
-		agents.WithSkills(sk),                            // 技能发现清单注入 system（渐进披露；与主会话同实例，启用过滤一致）
+		agents.WithAgentMDDir(workspace),              // 子任务共享工作区 AGENTS.md/CLAUDE.md
+		agents.WithUserAgentMDDir(globalAgentMDDir()), // 用户级 ~/.agents/AGENTS.md（优先级低于工作区层）
+		agents.WithWorkingDir(workspace),              // Current Workspace 环境层：声明子任务文件操作根目录
+		agents.WithSkills(sk),                         // 技能发现清单注入 system（渐进披露；与主会话同实例，启用过滤一致）
 		// 能力面按**共享引擎的实际工具集**算（子 agent 继承主 Agent 全部工具，所以与主
 		// 会话通常同结果；但 keep it computed —— 引擎是可变的，凭"应该一样"写死会在
 		// 将来给子 agent 裁工具时静默错位）。模型同为父会话选中的那个。
@@ -6225,12 +6082,11 @@ func buildExploreLoop(workspace string, wd *workdir.State, sid string, pc *provi
 		agents.WithMaxRetries(11),
 		agents.WithRetryBackoff(agents.FixedBackoff(time.Second)),
 		agents.WithSystemPrompt(prompt.DesktopExploreV2),
-		agents.WithAgentMDDir(workspace),                 // 共享工作区 AGENTS.md/CLAUDE.md
-		agents.WithUserAgentMDDir(globalAgentMDDir()),    // 用户级 ~/.agents/AGENTS.md（优先级低于工作区层）
-		agents.WithWorkingDir(workspace),                 // Current Workspace 环境层
-		agents.WithArtifactsRoot(artifactsRootOrEmpty()), // Artifacts root：产物源码的全局根
-		agents.WithSkills(sk),                            // 技能发现清单注入 system（渐进披露；与主会话同实例）
-		agents.WithSkillCapabilities(exploreSkillCaps),   // 与 load_skill 同一份能力面（窄工具集 + 本会话模型）
+		agents.WithAgentMDDir(workspace),               // 共享工作区 AGENTS.md/CLAUDE.md
+		agents.WithUserAgentMDDir(globalAgentMDDir()),  // 用户级 ~/.agents/AGENTS.md（优先级低于工作区层）
+		agents.WithWorkingDir(workspace),               // Current Workspace 环境层
+		agents.WithSkills(sk),                          // 技能发现清单注入 system（渐进披露；与主会话同实例）
+		agents.WithSkillCapabilities(exploreSkillCaps), // 与 load_skill 同一份能力面（窄工具集 + 本会话模型）
 		// 2026-08-22：拷贝主 Agent 的上下文窗口与压缩配置（**拷贝而非共享**）——
 		// 此前 Explore 子 loop 缺省（无窗口/无压缩器），长分析（大 grep/多文件）上下文
 		// 无限增长、必然撞模型窗口。独立 NewLLMCompressor 实例：与主 loop 互不影响。
@@ -6399,72 +6255,6 @@ func (bs *bridgeSession) ResumeParentRunID(taskID string) string {
 	return bs.reducer.ResumeParentRunID(taskID)
 }
 
-// artifactStoreProvider 宿主注入的版本库取用器（nil = 未接线：产物工具不注册）。
-//
-// 为什么是包级注入点而不是 newSessionEngine 的参数：后者已有 20+ 参数、10 处调用点
-// （含 6 个测试文件），加参会为每个调用点凭空造一个假版本库，与 pythonRuntime 的
-// 结论同一个道理（见 pythonRuntime 注释）。唯一写者是 serve()（构造 manager 之后、
-// 任何会话装配之前），此后只读 ⇒ 无并发写。
-//
-// 为什么不在这里自己 Open 一个：desktop/bridge/artifact_commands.go 的
-// manager.artifactStore 按工作区缓存实例，多开一个 Store 会让两个实例各自持有
-// journal 与 L1 索引（同目录双写 = 版本号互相覆盖）。
-var artifactStoreProvider func(ws string) (*artifacts.Store, error)
-
-// artifactRefsProvider 宿主注入的「本会话未发送选区引用」读取器（nil = 不接线：
-// artifact_refs_get 恒返回空列表）。
-//
-// 与 artifactStoreProvider 同一个理由（newSessionEngineAt 没有 manager），也同一个纪律：
-// 唯一写者是 serve()，此后只读。它只是把 manager.selections.Pending 搬给工具层，
-// **不持有第二份引用表** —— 引用表的唯一事实源永远在 manager.selections。
-var artifactRefsProvider func(sid string) []builtin.SelectionRef
-
-// artifactPublishedHook 发布事件出口（nil = 不推事件）。
-//
-// 与 artifactStoreProvider 同一个理由：工具在 newSessionEngineAt 里注册，那里没有 manager。
-// 唯一写者是 serve()，此后只读。推给渲染层的是一条 `artifact_published` 事件，
-// 前端据此在"非当前会话"里只出未读点、不抢视线（§20.3）。
-var artifactPublishedHook func(ws, sid, artifactID string, version int)
-
-// artifactEvalHook 预览运行时求值出口（nil = 不可用：工具回 PROBE_UNAVAILABLE）。
-// 与其它包级注入点同一纪律：唯一写者是 serve()，此后只读。
-var artifactEvalHook func(ctx context.Context, srcPath, expr string) (json.RawMessage, error)
-
-// artifactShotHook 预览截图出口（nil = 不可用：工具回 PROBE_UNAVAILABLE）。
-//
-// 签名里带 ws：截图的落盘位置是**工作区相对**的（`<ws>/.artifacts/shots/`），
-// 而工具只知道自己的 Root；把 ws 留在 bridge 侧，工具就不必知道临时文件的布局。
-var artifactShotHook func(ctx context.Context, ws, srcPath, selector string, fullPage bool) (string, int, int, error)
-
-// artifactsRootOrEmpty 装配期取全局产物根（失败给空串）。
-//
-// 失败时不注册产物工具（见 newSessionEngineAt 的 provider 判定）：注册一个"必然
-// 写到错位置"的工具只会让模型白耗轮次，而空串会让工具明确回 STORE_UNAVAILABLE。
-func artifactsRootOrEmpty() string {
-	root, err := artifactGlobalRoot()
-	if err != nil {
-		return ""
-	}
-	return root
-}
-
-// artifactWSKey 版本库的稳定工作区键（= 工作区真实路径）。
-//
-// 与 artifactWorkspace 同口径（EvalSymlinks）：同一个项目经软链接打开时必须落进同一份
-// 索引，否则 R1 的隔离会变成「同一工作区自己跟自己串不到一起」。装配期只有路径没有
-// command，所以单独成函数而不是复用那个方法。
-func artifactWSKey(ws string) string {
-	abs, err := filepath.Abs(ws)
-	if err != nil {
-		return filepath.Clean(ws)
-	}
-	abs = filepath.Clean(abs)
-	if real, rerr := filepath.EvalSymlinks(abs); rerr == nil {
-		return real
-	}
-	return abs
-}
-
 // newSessionEngine 项目 / Hub 会话的工具引擎（record/journal 的会话子树根 = wsSessionsDir(workspace)）。
 //
 // 插件虚拟 Project 走 newSessionEngineAt（sessionsRoot 由 runtime 提供，见 09 §4.3 第 3 点）；
@@ -6505,12 +6295,6 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 		wd = workdir.New(workspace)
 	}
 	ft := builtin.NewFileToolsWithWorkdir(wd)
-	// 全局产物源码在 ~/.go-code/artifacts 下（受保护配置目录的子集）：只对**源码**
-	// (`<root>/<slug>/...`) 放行读写，库内部文件（index.json/idx/blobs/scratch/
-	// exports/LOCK/art_*）仍由 denyArtifactStorePath 拒绝。
-	if root := artifactsRootOrEmpty(); root != "" {
-		ft = ft.WithArtifactsRoot(root)
-	}
 	// Project Memory 的 Step 4 钩子：记忆文件由模型用标准 write_file / edit_file
 	// 写入，官方规定写入时补 `modified`，没有别的入口。宿主钩子在**写成功之后**触发。
 	// 闸门（开关 / 路径是否记忆 / 目录解析）全在宿主侧，工具层不认识"记忆"这个概念。
@@ -6594,51 +6378,6 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	//
 	// flag=true 时**不**注册旧工具：平台三工具已覆盖同一能力，两套并存会让模型
 	// 在同一个动作上有两个名字、两套存储（P0_IMPL §5 的替换关系）。
-	if !platform.Enabled() && artifactStoreProvider != nil {
-		if st, aerr := artifactStoreProvider(workspace); aerr == nil && st != nil {
-			for _, t := range builtin.NewArtifactTools(builtin.ArtifactDeps{
-				// Root 只用于 `.scratch`（promote 的来源）；产物源码/版本库都在
-				// ArtifactsRoot 下（entry 是全局相对，见迁移契约 §5）。
-				Root:          workspace,
-				ArtifactsRoot: st.Root(),
-				WSKey:         artifactWSKey(workspace),
-				Store:         st,
-				Session:       func() string { return sid },
-				// 选区引用（§6.1 artifact_refs_get）：把会话引用表投影给工具。
-				// 不接这一条时工具恒返回空列表 —— 模型看不到用户刚选的元素，
-				// "选中→引用→编辑"这条链就断在最后一跳（此前 Refs 为 nil）。
-				Refs: artifactRefsProvider,
-				// 运行时求值（preview_locate / preview_inspect 的地基）：bridge → 渲染层 →
-				// Electron executeJavaScript。事件里带 src_path，渲染层据此找唯一视图。
-				Eval: func(ctx context.Context, srcPath, expr string) (json.RawMessage, error) {
-					if artifactEvalHook == nil {
-						return nil, errors.New("preview eval unavailable")
-					}
-					return artifactEvalHook(ctx, srcPath, expr)
-				},
-				// 截图（preview_screenshot 的地基）：bridge 让渲染层截一张图、自己落盘，
-				// 工具只拿到路径。通道没接时 Capture 为 nil → 工具回 PROBE_UNAVAILABLE。
-				Capture: func(ctx context.Context, srcPath, selector string, fullPage bool) (builtin.CaptureResult, error) {
-					if artifactShotHook == nil {
-						return builtin.CaptureResult{}, errors.New("preview capture unavailable")
-					}
-					path, w, h, err := artifactShotHook(ctx, workspace, srcPath, selector, fullPage)
-					if err != nil {
-						return builtin.CaptureResult{}, err
-					}
-					return builtin.CaptureResult{Path: path, Width: w, Height: h}, nil
-				},
-				// 非当前会话发布时只出未读点、不抢视线（§20.3）：事件带 sid，前端据此判断。
-				OnPublished: func(psid, aid string, ver int) {
-					if artifactPublishedHook != nil {
-						artifactPublishedHook(workspace, psid, aid, ver)
-					}
-				},
-			}) {
-				eng.RegisterTool(context.Background(), t)
-			}
-		}
-	}
 	for _, t := range todo.Tools() { // 会话级待办（todo_add/update/list）；Store 由 Session 注入
 		eng.RegisterTool(context.Background(), t)
 	}
@@ -6837,12 +6576,6 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		// 全局 surface 工具：scope=global 的插件工具注册到所有项目会话（发现不启动 runtime）。
 		m.registerGlobalSurfaceTools(eng, sid)
 	}
-	// 写守卫的**唯一装配点**（V2 §8.2 / M16）：闸的判定闭包本会话 sid，闸本身挂在
-	// 引擎 execute() 前，所以 direct / nested（CodeMode 脚本）/ 子 agent（共享本引擎）
-	// 三条写路径一处覆盖。撤销见 AgentEnd 与 delete_session 的收尾点。
-	//
-	// 未激活时 Check 直接放行（零成本，§8.2 生命周期表第 1 行），因此无条件装配。
-	eng.SetWriteGuard(m.engineWriteGuard(sid))
 	startupLog("A7.newSessionEngine", engStart)
 	// TEMP-STARTUP A7：newProvider
 	pvStart := time.Now()
@@ -6895,13 +6628,12 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 	// 这些工具的技能（create-mode）会被误判成"本会话没有该工具"。
 	refreshLoadSkillCapabilities(eng, skillCaps)
 	opts = append(opts,
-		agents.WithSkills(sk),                            // 技能发现清单注入 system（渐进披露）+ /skills 命令
-		agents.WithSkillCapabilities(skillCaps),          // 清单/命令/load_skill 三处同源过滤（按选中模型）
-		agents.WithSubagents(ws.subagents),               // 自定义 subagent 清单注入 system（渐进披露）+ spawn_agent
-		agents.WithAgentMDDir(workspace),                 // 工作区 AGENTS.md/CLAUDE.md 递归发现（工作记忆层）
-		agents.WithUserAgentMDDir(globalAgentMDDir()),    // 用户级 ~/.agents/AGENTS.md（跨工作区，优先级最低）
-		agents.WithWorkingDir(workspace),                 // Current Workspace 环境层：声明本会话文件操作根目录
-		agents.WithArtifactsRoot(artifactsRootOrEmpty()), // Artifacts root：产物源码的全局根（entry 全局相对）
+		agents.WithSkills(sk),                         // 技能发现清单注入 system（渐进披露）+ /skills 命令
+		agents.WithSkillCapabilities(skillCaps),       // 清单/命令/load_skill 三处同源过滤（按选中模型）
+		agents.WithSubagents(ws.subagents),            // 自定义 subagent 清单注入 system（渐进披露）+ spawn_agent
+		agents.WithAgentMDDir(workspace),              // 工作区 AGENTS.md/CLAUDE.md 递归发现（工作记忆层）
+		agents.WithUserAgentMDDir(globalAgentMDDir()), // 用户级 ~/.agents/AGENTS.md（跨工作区，优先级最低）
+		agents.WithWorkingDir(workspace),              // Current Workspace 环境层：声明本会话文件操作根目录
 		// @引用 PDF 文本抽取（2026-09）：PDF 结构层是纯 ASCII，agents 侧的二进制判定
 		// 读不出正文（压缩流 → 报「二进制不读内容」；未压缩 → 把 PDF 源码当正文注入）。
 		// 抽取要 pypdf + 受管运行时 + 沙箱，属宿主能力面 → 经钩子注入（agents 包不
@@ -7800,26 +7532,6 @@ func serve() error {
 		imPlugin:       implugin.New(implugin.DefaultConfigPath()), // 全局 IM 单例（跨 workspace 共享）
 		hub:            session.NewHub(meshNodeID()),               // Session Mesh Hub（node id 持久化解析）
 		memPrefs:       newMemoryPrefStore(),                       // Project Memory 开关（面板读写；会话装配期取值）
-	}
-	// 产物工具的版本库取用器（与产物 IPC 命令共用同一份按工作区缓存的实例，
-	// 见 artifactStoreProvider 注释）。必须在任何会话装配之前接上。
-	artifactStoreProvider = m.artifactStore
-	// 选区引用投影（§6.1 artifact_refs_get）：与引用表同一实例，只在读取时复制字段。
-	artifactRefsProvider = m.artifactSelectionRefs
-	// 运行时求值出口（preview_locate / preview_inspect）：见 preview_eval.go。
-	artifactEvalHook = m.evalInPreview
-	// 截图出口（preview_screenshot）：见 preview_shot.go。落盘在工作区下，
-	// 因此把 ws 一起透传（工具不需要知道临时目录布局）。
-	artifactShotHook = m.shotInPreview
-	// 发布事件出口（§20.3 会话作用域未读点）。
-	artifactPublishedHook = func(ws, sid, artifactID string, version int) {
-		m.out.writeLine(map[string]any{
-			"event_type":  "artifact_published",
-			"workspace":   ws,
-			"session_id":  sid,
-			"artifact_id": artifactID,
-			"version":     version,
-		})
 	}
 	// 会话文件维护清扫（后台）：把「已结束、不会再被写入」的会话文件里
 	// 攒下的 O(N²) 一次性收掉（实测子智能体 journal 13.4GB / 主会话 jsonl 6.8GB）。

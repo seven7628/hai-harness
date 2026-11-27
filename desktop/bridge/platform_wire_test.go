@@ -11,10 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/seven7628/hai-harness/artifacts"
 	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/platform"
-	"github.com/seven7628/hai-harness/tools"
 )
 
 // newPlatformTestWire 造一个「已接线但未连 daemon」的平台运行态。
@@ -220,38 +218,6 @@ func TestPlatformEventShape(t *testing.T) {
 	}
 	if data["embedUrl"] != "http://127.0.0.1:1/embed" || data["title"] != "Q4 路演" {
 		t.Fatalf("事件字段未按 Go tag 输出: %v", data)
-	}
-}
-
-// TestPlatformArtifactToolsReplacedByFlag：flag=true 时不注册旧 builtin 产物工具
-// （平台三工具覆盖同一能力；flag=false 时旧路径逐字不变）。
-func TestPlatformArtifactToolsReplacedByFlag(t *testing.T) {
-	isolateHome(t)
-	store, err := artifacts.Open(t.TempDir())
-	if err != nil {
-		t.Fatalf("artifacts.Open: %v", err)
-	}
-	prev := artifactStoreProvider
-	artifactStoreProvider = func(string) (*artifacts.Store, error) { return store, nil }
-	t.Cleanup(func() { artifactStoreProvider = prev })
-
-	toolNamed := func(eng *tools.Engine, name string) bool {
-		for _, tl := range eng.Tools() {
-			if tl.Name() == name {
-				return true
-			}
-		}
-		return false
-	}
-	ws := t.TempDir()
-
-	t.Setenv("HAI_PLATFORM_V3", "0")
-	if eng := newCodemodeSessionEngine(t, ws, "s-flag-off", true); !toolNamed(eng, "artifact_publish") {
-		t.Fatal("flag=false 应保留旧产物工具")
-	}
-	t.Setenv("HAI_PLATFORM_V3", "1")
-	if eng := newCodemodeSessionEngine(t, ws, "s-flag-on", true); toolNamed(eng, "artifact_publish") {
-		t.Fatal("flag=true 不应注册旧产物工具")
 	}
 }
 
