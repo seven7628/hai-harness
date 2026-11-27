@@ -92,17 +92,4 @@ eq(st.singleOpenGroup({}), {}, '空表原样')
 eq(st.singleOpenGroup({ plugins: false, artifactSessions: false }), { plugins: false, artifactSessions: false },
   '全收起保持全收起')
 
-// —— 会话分组投影 ——
-const rows = [
-  { id: 's1', updatedAt: 100 },
-  { id: 's2', updatedAt: 300, canvasArtifact: 'art_1' },
-  { id: 's3', updatedAt: 200 },
-  { id: 's4', updatedAt: 400, canvasArtifact: 'art_2' },
-]
-const grouped = st.groupSessionsByKind(rows)
-eq(grouped.plain.map((x) => x.id), ['s1', 's3'], '普通会话与产物会话分开（各自不挤占对方的 5 条名额）')
-eq(st.byRecentDesc(grouped.canvas).map((x) => x.id), ['s4', 's2'], '产物会话按最近活跃倒序')
-eq(st.byRecentDesc(grouped.plain).map((x) => x.id), ['s3', 's1'], '普通会话同样按最近活跃倒序')
-eq(st.byRecentDesc([{ id: 'b' }, { id: 'a' }]).map((x) => x.id), ['b', 'a'], '缺 updatedAt 的按 id 倒序（与 store 口径一致）')
-
 console.log(`\n全部通过（${pass} 条断言）`)

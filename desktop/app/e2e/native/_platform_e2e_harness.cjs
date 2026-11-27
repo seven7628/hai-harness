@@ -129,7 +129,6 @@ function boot({ seed, title = 'platform-e2e' } = {}) {
   process.env.HOME = dataDir
   process.env.HAI_DATA_DIR = dataDir
   process.env.HAI_E2E = '1'
-  process.env.HAI_PLATFORM_V3 = '1'
   process.env.HAI_PLATFORM_NO_DAEMON = '1'
   process.env.HAI_PLATFORM_FAKE = '1'
   process.env.HAI_PLATFORM_ROOTS_BASE = dataDir

@@ -12,7 +12,6 @@ import { ActivityTab } from './ActivityTab'
 import { FilePreviewTab } from './FilePreview'
 import { EditorConfirm } from './EditorConfirm'
 import { fileUrlToPath } from '../lib/filePaths'
-import { artifactIdOfSrc } from '../lib/artifactTab'
 import { activeTabOf, pluginEntrySpec } from '../lib/rightPanel'
 import { getSurface, subscribeSurfaces } from '../surfaces/registry'
 import { SurfaceBoundary, SurfaceTombstone } from '../surfaces/SurfaceBoundary'
@@ -65,11 +64,9 @@ function secondaryTabs(t: (k: string) => string): { key: RightTab; label: string
 
 // 「没有产物标签时」的占位引用（产物标签标题那条订阅用，见下面的 hasArtifactTab）：
 // 必须是**同一个**数组对象 —— 选择器返回新数组会让每次 store 变更都重渲一次右栏。
-const NO_ARTIFACT_ITEMS: { id: string; title?: string }[] = []
 
 // 这个标签是不是产物预览（web 承载 + `artifact:<id>[@vN]` 的 srcPath，见 lib/artifactTab）。
 // 标签条与「⌄ 重开」菜单都显示 tabTitle，两处都得跟着产物改名重渲。
-const isArtifactTab = (tab: TabInstance): boolean => tab.kind === 'web' && !!artifactIdOfSrc(tab.srcPath)
 
 // 主 Agent 压缩镜像（右栏任务 tab）：与主会话同一数据源 —— 进行中显示活动条
 // （顶层 compressing/compressBefore 镜像），完成后渲染主会话同一个 compression block
@@ -216,14 +213,6 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   const tabs = tabSet?.tabs ?? []
   const closedTabs = tabSet?.closed ?? []
   const activeTab = tabs.find((x) => x.id === tabSet?.activeId) ?? null
-  // 产物标签的标题取**当前** artifacts.items 里的 title（改名后已开标签要立刻改名）：
-  // provider.title（webSurface）是普通函数、没有自己的订阅，"列表变了 → 标签条重渲"这条
-  // 依赖只能挂在宿主这一层 —— 所以这里**故意**只订阅、不用值（标题仍由 provider 算，
-  // 判定在 lib/artifactTab.ts 的 artifactTabTitle）。删掉这次订阅 = 改名后标签名停在旧值。
-  // 没有产物标签时不订阅那份列表：管理页翻页/批量出封面会不停换 items 引用，右栏没有
-  // 产物标签可显示时不必跟着重渲（返回同一个常量 → 选择器不触发）。
-  const hasArtifactTab = tabs.some(isArtifactTab) || closedTabs.some(isArtifactTab)
-  useAppStore((s) => (hasArtifactTab ? s.artifacts.items : NO_ARTIFACT_ITEMS))
   // URL 型插件声明 fullBleed：内容自己铺满右栏（去掉 .right-body 的 10px 内边距/滚动）。
   // 这里读注册表而不是写 kind 判别 —— 判定权属于 provider（与 nativeHost 同一条纪律）。
   const activeFullBleed = !!activeTab && (getSurface(activeTab.kind)?.fullBleed ?? false)

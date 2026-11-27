@@ -11,10 +11,12 @@ import {
   openArtifactView,
   setArtifactBounds,
   setArtifactPalette,
+  setArtifactSaved,
   setArtifactSink,
   setArtifactVisible,
   shouldConfirmClose,
   type PlatformViewEvent,
+  type SavedState,
 } from './artifact-view'
 import { daemonFilePath, ensureDaemon, getDaemonState, readDaemonFile } from './supervisor'
 import { uploadArtifactThumbnail } from './thumb-upload'
@@ -196,7 +198,10 @@ export function forwardPlatformBridgeEvent(raw: unknown): void {
   }
   if (type === 'disconnected' || type === 'connected') {
     // 所有产物标签一起进入/退出「重连中」：单条事件没有 viewId。
-    for (const tab of tabToView.keys()) send({ type: type === 'disconnected' ? 'saved' : 'ready', tabId: tab, state: type === 'disconnected' ? 'reconnecting' : null, leaveLosesWork: false })
+    for (const [tab, viewId] of tabToView) {
+      setArtifactSaved(viewId, type === 'disconnected' ? 'reconnecting' : null, false)
+      send({ type: type === 'disconnected' ? 'saved' : 'ready', tabId: tab, state: type === 'disconnected' ? 'reconnecting' : null, leaveLosesWork: false })
+    }
     return
   }
   if (!tabId) return
@@ -204,9 +209,16 @@ export function forwardPlatformBridgeEvent(raw: unknown): void {
     case 'ready':
       send({ type: 'ready', tabId })
       break
-    case 'saved':
-      send({ type: 'saved', tabId, state: e.state ?? null, leaveLosesWork: e.leaveLosesWork === true })
+    case 'saved': {
+      const state = (e.state ?? null) as SavedState
+      const leaveLosesWork = e.leaveLosesWork === true
+      // 视图池的 LRU 靠这两个字段挑牺牲者（`leaveLosesWork` 是红线，见 artifact-view.ts）。
+      // 只在渲染层转一手等于没记 —— 必须落进池里。
+      const viewId = viewOfTab(tabId)
+      if (viewId) setArtifactSaved(viewId, state, leaveLosesWork)
+      send({ type: 'saved', tabId, state, leaveLosesWork })
       break
+    }
     case 'place':
       send({ type: 'place', tabId, hash: String(e.hash ?? '') })
       break

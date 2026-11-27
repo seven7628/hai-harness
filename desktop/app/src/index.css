@@ -967,14 +967,6 @@ body.is-electron .left-brand {
   background: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-border);
 }
-/* 画布会话标（左侧栏）：一眼看出这条会话属于某块画布，而不是项目里的普通对话。 */
-.session-canvas-badge {
-  display: grid;
-  place-items: center;
-  flex: 0 0 auto;
-  color: var(--accent);
-  opacity: 0.9;
-}
 .session-title {
   flex: 1;
   overflow: hidden;

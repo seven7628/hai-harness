@@ -4,7 +4,7 @@ import { useAppStore, titleKey, MAX_WORKSPACE_PINS, MAX_SESSION_PINS } from '../
 import ConfirmModal from './ConfirmModal'
 import WorkspaceFiles from './WorkspaceFiles'
 import HaiLogo from './HaiLogo'
-import { ChevronDown, Plus, FolderPlus, FolderIcon, FolderOpenIcon, SessionPlus, PinIcon, Sparkles, Gear, SessionIcon, PanelLeft, Clock, MoreIcon, PluginIcon, LayersIcon, CanvasIcon } from './icons'
+import { ChevronDown, Plus, FolderPlus, FolderIcon, FolderOpenIcon, SessionPlus, PinIcon, Sparkles, Gear, SessionIcon, PanelLeft, Clock, MoreIcon, PluginIcon, LayersIcon } from './icons'
 // 虚拟 Project（插件）的判据/分组：与 store、插件分组渲染共用同一份纯函数
 // （virtual 标记 + 插件 home 路径特征），左栏不再各写一次 p.virtual。
 import { isVirtualProject, pluginProjectLabel, realProjects, splitPluginProjects } from '../lib/pluginProjects'
@@ -17,7 +17,7 @@ import { Bot } from './icons'
 import { useHubStore } from '../hub/useHubStore'
 import HubSidebar from '../hub/HubSidebar'
 import RailGroup from './RailGroup'
-import { byRecentDesc, loadLeftPanelState, saveLeftPanelState, singleOpenGroup, toggleGroupAccordion } from '../lib/leftPanelState'
+import { loadLeftPanelState, saveLeftPanelState, singleOpenGroup, toggleGroupAccordion } from '../lib/leftPanelState'
 import { accentOfAgent, accentOfGroup } from '../hub/agentAccent'
 
 // 工作区行内操作（查看文件/置顶/新建/删除）需要的最小面板宽度：低于它就收成一个「⋯」溢出菜单。
@@ -58,15 +58,8 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
   // 真实项目保持原顺序、原折叠状态；插件组排在它们之后，空则整组隐藏。
   const realList = realProjects(projects)
   const pluginGroups = splitPluginProjects(projects)
-  // 插件总数（分组头计数）与**产物会话**（跨工作区的画布会话，按最近活跃排序）。
-  //
-  // 产物会话属于文档（一个产物 = 一个会话），入口本该在画布上；这里给一个"全部产物会话"
-  // 的抽屉，是因为用户也可能想直接从左栏回到某块画的对话。它**不**参与普通会话的 5 条
-  // 名额，也不塞进工作区树里 —— 两者归属不同（见 AGENTS.md §4 第 6 条）。
+  // 插件总数（分组头计数）。
   const pluginCount = pluginGroups.installed.length + pluginGroups.uninstalled.length
-  const canvasRows = byRecentDesc(
-    projects.flatMap((p) => (p.sessions ?? []).filter((x) => x.canvasArtifact).map((x) => ({ ...x, path: p.path }))),
-  )
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const titleOverrides = useAppStore((s) => s.titleOverrides)
   const newSession = useAppStore((s) => s.newSession)
@@ -355,11 +348,6 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
                                       }}
                                     >
                                       <span className={`dot ${s.id === activeSessionId ? 'active' : busySids.has(s.id) ? 'running' : 'done'}`} />
-                                      {s.canvasArtifact ? (
-                                        <span className="session-canvas-badge" title={t('left.canvasSession')} aria-label={t('left.canvasSession')}>
-                                          <CanvasIcon size={11} />
-                                        </span>
-                                      ) : null}
                                       <span className="session-title">{title}</span>
                                       <button
                                         className="session-del"
@@ -386,32 +374,6 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
                 ))}
               </div>
             )}
-            </RailGroup>
-          )}
-          {canvasRows.length > 0 && (
-            <RailGroup
-              title={t('left.artifactSessions')}
-              count={canvasRows.length}
-              open={groups.artifactSessions === true}
-              onToggle={() => toggleGroup('artifactSessions')}
-              accent
-            >
-              {canvasRows.map((c) => {
-                const title = titleOverrides[titleKey(c.path, c.id)] ?? c.title
-                return (
-                  <div
-                    key={`${c.path}\u0000${c.id}`}
-                    className={`session-item ${c.id === activeSessionId ? 'active' : ''}`}
-                    title={`${title} · ${c.path}`}
-                    onClick={() => { exitHub(); setActiveSession(c.id, c.path) }}
-                  >
-                    <CanvasIcon size={11} />
-                    <span className="session-title">{title}</span>
-                    {/* 会话属于某个工作区：切换会话要带对归属，这里把归属名字露出来 */}
-                    <span className="session-ws">{c.path.split('/').pop() || c.path}</span>
-                  </div>
-                )
-              })}
             </RailGroup>
           )}
           <div className="left-head">
@@ -596,11 +558,6 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
                                 >
                                   {/* 圆点：当前查看=accent 高亮；后台在跑=脉冲；空闲=绿 */}
                                   <span className={`dot ${s.id === activeSessionId ? 'active' : busySids.has(s.id) ? 'running' : 'done'}`} />
-                                  {s.canvasArtifact ? (
-                                    <span className="session-canvas-badge" title={t('left.canvasSession')} aria-label={t('left.canvasSession')}>
-                                      <CanvasIcon size={11} />
-                                    </span>
-                                  ) : null}
                                   {isEditing ? (
                                     <input
                                       className="rename-input"

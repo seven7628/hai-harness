@@ -19,7 +19,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useT } from '../i18n'
 import { embedRectOf } from '../lib/embedRect'
-import { artifactStalenessOf, artifactIdOfSrc } from '../lib/artifactTab'
+import { artifactIdOfSrc } from '../lib/artifactTab'
 import { showNativeView, useDomOverlayOpen, useUiModalOpen } from '../lib/uiOverlay'
 import { useAppStore } from '../store/useAppStore'
 import type { WebTabInstance } from '../store/useAppStore'

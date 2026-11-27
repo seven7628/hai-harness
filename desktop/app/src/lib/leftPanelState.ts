@@ -76,42 +76,6 @@ export function saveLeftPanelState(patch: Partial<LeftPanelState>): void {
 }
 
 /**
- * 会话列表的一次投影：普通会话 vs 产物（画布）会话。
- *
- * 为什么在左栏做这个切分：产物会话属于**文档**（一个产物 = 一个会话），它们的入口是
- * 画布本身，不该和项目里的对话抢同一份「最近 5 条」。分组后两者互不挤占。
- */
-export interface SessionRowLike {
-  id: string
-  title?: string
-  updatedAt?: number
-  pinned?: boolean
-  canvasArtifact?: string
-}
-
-export interface GroupedSessions<T extends SessionRowLike> {
-  plain: T[]
-  canvas: T[]
-}
-
-export function groupSessionsByKind<T extends SessionRowLike>(list: readonly T[]): GroupedSessions<T> {
-  const plain: T[] = []
-  const canvas: T[] = []
-  for (const s of list ?? []) (s.canvasArtifact ? canvas : plain).push(s)
-  return { plain, canvas }
-}
-
-/** 最近活跃优先（缺失 updatedAt 的排后面；同刻按 id 倒序，与 store 的排序口径一致）。 */
-export function byRecentDesc<T extends SessionRowLike>(list: readonly T[]): T[] {
-  return [...(list ?? [])].sort((a, b) => {
-    const ta = a.updatedAt ?? 0
-    const tb = b.updatedAt ?? 0
-    if (ta !== tb) return tb - ta
-    return a.id === b.id ? 0 : a.id < b.id ? 1 : -1
-  })
-}
-
-/**
  * 上区抽屉的手风琴切换（纯函数）：同一时间**只允许一个**分组的 body 展开。
  *
  * 为什么必须手风琴：插件与产物会话各自可以塞几十行会话，两个抽屉同时展开就会一起

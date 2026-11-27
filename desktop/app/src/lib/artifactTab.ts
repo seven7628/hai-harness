@@ -68,33 +68,3 @@ export function artifactTabTitle(input: {
   return version ? `${name} · v${version}` : name
 }
 
-/** 产物标签的过期状态（E4）：标签钉住的版本 vs 该产物当前最新版。 */
-export interface ArtifactTabStaleness {
-  artifactId: string
-  version: number
-  latest: number
-}
-
-/**
- * 判断一个产物标签是否过期（钉住的版本 < 当前 latest）。
- *
- * 三个返回 undefined 的情形都是**刻意的**：
- *  · srcPath 不是产物标签（普通 web/文件预览）；
- *  · 标签跟随 latest（`artifact:<id>`，没有钉版本）——它永远是最新的；
- *  · 库里查不到这个产物（已删除/别的会话/列表还没拉）——此时说"过期"是瞎猜，
- *    真正失效会由预览宿主 404 暴露。
- *
- * 为什么不用 `artifacts.items` 里的 `versions` 判断"被回收"：列表只带 latest，
- * 判断"这一版还在不在"需要 `artifact_cmd_get`（一次 IPC）。过期横幅的价值在"一眼看到
- * 该不该刷新"，不该为它多打一次请求。
- */
-export function artifactStalenessOf(
-  srcPath: string | undefined,
-  items: { id: string; latest: number }[] | undefined,
-): ArtifactTabStaleness | undefined {
-  const id = artifactIdOfSrc(srcPath)
-  if (!id || !id.version) return undefined
-  const hit = items?.find((it) => it.id === id.id)
-  if (!hit || hit.latest <= 0 || hit.latest <= id.version) return undefined
-  return { artifactId: id.id, version: id.version, latest: hit.latest }
-}

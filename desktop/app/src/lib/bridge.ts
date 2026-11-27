@@ -17,7 +17,7 @@
  */
 
 import type { PlatformApi } from '../platform/types'
-import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactLintReply, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactSnapshotRequest, ArtifactSnapshotReply, ArtifactSnapshotBatchReply, ArtifactSnapshotGcReply, RenderOpenRequest, RenderOpenReply, RenderRectReply, RenderState, RenderStateEvent } from '../transport/types'
+import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest } from '../transport/types'
 
 export type DesktopApi = {
   /** 产物平台（P0）；旧主进程没有这个字段。 */
@@ -124,89 +124,6 @@ export type DesktopApi = {
   // 安全：主进程侧只接受绝对路径且拒绝 ~/.go-code（含 settings.json/api_key）。
   openPath: (p: string) => Promise<{ ok: boolean; error?: string }>
   showItemInFolder: (p: string) => Promise<{ ok: boolean; error?: string }>
-  // —— 产物管理页（§14.15）——
-  // 五条命令 + 一条封面渲染。命令的正文在 bridge 的 data 里，所以都走主进程直发
-  // （renderer 的 command 通道只结算 ok/error）。失败不抛，错误码原样带回 UI。
-  artifactList: (req: ArtifactListRequest) => Promise<ArtifactListReply>
-  artifactGet: (req: { workspace?: string; id: string; version?: number }) => Promise<ArtifactGetReply>
-  /** 产物预览首跳（§10）：签名 URL 交给内嵌视图（WebContentsView），不是 iframe。 */
-  artifactPreview: (req: { workspace: string; id: string; version?: number; entry?: string; session_id?: string }) => Promise<ArtifactPreviewReply>
-  /** 结构化白板：读/写 whiteboard.json（D3-B）。 */
-  artifactWhiteboardGet: (req: { workspace: string; id: string; version?: number }) => Promise<import('../transport/types').ArtifactWhiteboardGetReply>
-  artifactWhiteboardSave: (req: { workspace: string; id: string; baseVersion?: number; scene: Record<string, unknown> }) => Promise<import('../transport/types').ArtifactWhiteboardSaveReply>
-  /** Board 文档（Design Workbench Phase 1）：读/写 board.json。 */
-  artifactBoardGet: (req: { workspace: string; id: string; version?: number }) => Promise<import('../transport/types').ArtifactBoardGetReply>
-  artifactBoardSave: (req: { workspace: string; id: string; baseVersion?: number; board: Record<string, unknown> }) => Promise<import('../transport/types').ArtifactBoardSaveReply>
-  /** 复制画板（P1-10）：当前文档 → 新产物（新 id/entry），原件不动。 */
-  artifactBoardDuplicate: (req: { workspace: string; id: string; board?: Record<string, unknown>; title?: string; entry?: string }) => Promise<import('../transport/types').ArtifactBoardDuplicateReply>
-  /** 新建画布（多画布 MVP）：空白或带节点的新 Board 产物。 */
-  artifactBoardCreate: (req: { workspace: string; title?: string; board?: Record<string, unknown> }) => Promise<import('../transport/types').ArtifactBoardCreateReply>
-  /**
-   * 导出当前 Board（P1-8：json / png / pdf）。**只读**：不发布版本、不改 board.json。
-   * 保存路径由主进程决定（showSaveDialog；HAI_E2E=1 时固定 `<ws>/exports/`）。
-   */
-  boardExport: (req: import('../transport/types').BoardExportRequest) => Promise<import('../transport/types').BoardExportReply>
-  /**
-   * 在产物预览视图里求值 / 截图（Design Mode，§17.9）。主进程持视图，渲染层只有 srcPath
-   * （`artifact:<id>[@vN]`）这一把钥匙 —— 没有任何 WebContents 句柄过桥。
-   */
-  artifactEvaluate: (req: { srcPath: string; expr: string; timeoutMs?: number }) => Promise<ArtifactEvalReply>
-  artifactCapture: (req: { srcPath: string; rect?: { x: number; y: number; width: number; height: number } }) => Promise<ArtifactCaptureReply>
-  /**
-   * 设计模式「直接操作」（D2-A）：属性面板的 op → bridge `artifact_cmd_design_apply`。
-   * 成功时回新版本 + inverse（撤销栈原料）；失败按 code 分支（VERSION_CONFLICT 带
-   * current_version，OLD_STR_NOT_FOUND 表示元素在当前版本里定位不到了）。
-   */
-  artifactDesignApply: (req: { workspace: string; id: string; base_version: number; ops: ArtifactDesignOp[]; session_id?: string }) => Promise<ArtifactDesignApplyReply>
-  /** 选区引用上报（S1）：chip 列表 → 会话引用表（replace = 全量真值）。 */
-  artifactSelectionSet: (req: { session_id: string; refs: Record<string, unknown>[]; replace?: boolean }) => Promise<ArtifactWriteReply>
-  /** 导出一个版本快照（html / markdown / zip）。结果写在 `<ws>/.artifacts/exports/`。 */
-  artifactExport: (req: { workspace: string; id: string; version?: number; format: string }) => Promise<ArtifactExportReply>
-  /**
-   * 一个版本的 tokens lint 报告（D3-A Slice 6b）。
-   *
-   * 可选：Go 侧 `artifact_cmd_lint` 已实现，但主进程 IPC 与 preload 的转发还没接通
-   * （本切片只铺渲染层）。方法不存在 ⇒ 这个构建没有 lint 能力，调用方按 UNSUPPORTED
-   * 处理（徽标不渲染），**不是**"lint 失败"。
-   */
-  artifactLint?: (req: { workspace: string; id: string; version?: number }) => Promise<ArtifactLintReply>
-  /**
-   * 封面取图（§14.15.4）：workspace 必填；没有封面时主进程懒生成一张。
-   * force=true 跳过读盘直接重拍（「重新生成封面」）。
-   */
-  artifactCover: (req: { workspace: string; id: string; version?: number; force?: boolean }) => Promise<ArtifactCoverReply>
-  /** 改名 / 删除：workspace 必填（产物命令一律绑定工作区，见 transport/types 同一段的说明）。 */
-  artifactRename: (req: { workspace: string; id: string; title: string }) => Promise<ArtifactWriteReply>
-  artifactDelete: (req: { workspace: string; id: string; deleteFiles?: boolean }) => Promise<ArtifactWriteReply>
-  /**
-   * 封面渲染（§14.15.4，主进程离屏 BrowserWindow 截图）——**手动/调试入口**。
-   *
-   * 正常链路不再经过这里：主进程在 artifactCover 遇到 NOT_FOUND 时会自己截图并交给
-   * bridge 的 artifact_cmd_cover_put 记账（懒生成，§14.15.4 / §27-19）。保留这条 IPC
-   * 是为了"用户点了重新生成"之外还能单独验证截图能力；outPath 由调用方给，必须落在
-   * `<ws>/.artifacts/<id>/v<N>/cover.(png|jpg)`（主进程只做路径闸，不猜 id/版本）。
-   */
-  artifactCaptureCover: (req: { entryPath: string; outPath: string; width?: number; height?: number }) => Promise<{ ok: boolean; path?: string; bytes?: number; error?: string }>
-  // —— 画布单 hot live（P1-A，计划 §4.6.2 / §4.6.7）——
-  // 可选：老 preload 没有这几条时，渲染层留在快照档（transport/electron.ts 回 UNSUPPORTED）。
-  // renderOpen 的 url 必须来自 artifactPreview —— 主进程有「已签发」登记表，随手编的地址
-  // 只会拿到 URL_NOT_ISSUED。
-  renderOpen?: (req: RenderOpenRequest) => Promise<RenderOpenReply>
-  renderRect?: (req: { sessionId: string; rect: { x: number; y: number; width: number; height: number }; seq?: number; visible?: boolean }) => Promise<RenderRectReply>
-  renderHide?: (req: { sessionId: string; reason?: string }) => Promise<{ ok: boolean; state?: RenderState; code?: string; message?: string }>
-  renderClose?: (req: { sessionId: string }) => Promise<{ ok: boolean; closed?: boolean; code?: string; message?: string }>
-  renderStatus?: () => Promise<Record<string, unknown>>
-  onRenderState?: (cb: (ev: RenderStateEvent) => void) => () => void
-  /**
-   * 画布整页快照（P0）。**可选**：老主进程的 preload 没有这三条 —— 调用方先判
-   * `typeof api.artifactSnapshot === 'function'`，缺了就降级成占位（不是"截图失败"）。
-   *
-   * 语义见 src/transport/types.ts 的 ArtifactSnapshotRequest：version > 0、entry 必须在
-   * 那一版 manifest 里、整页永不裁切（放不下就等比缩小并在回执里 scaled/scale 说明）。
-   */
-  artifactSnapshot?: (req: ArtifactSnapshotRequest) => Promise<ArtifactSnapshotReply>
-  artifactSnapshotBatch?: (req: { workspace?: string; requests: ArtifactSnapshotRequest[]; concurrency?: number }) => Promise<ArtifactSnapshotBatchReply>
-  artifactSnapshotGc?: (req: { workspace: string; budgetBytes?: number }) => Promise<ArtifactSnapshotGcReply>
   // 右栏终端（PTY）控制面（docs/TERMINAL_DESIGN.md §5.1）：三条都是「主进程直发 bridge 命令
   // + 把 command_response 的 data 原样带回」，因为渲染层的 command 通道只结算 ok/error，
   // 拿不到 data（pty_create 的 pty_id、pty_ticket 的 url/ticket 都在 data 里）。

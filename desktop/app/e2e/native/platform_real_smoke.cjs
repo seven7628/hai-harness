@@ -52,7 +52,6 @@ delete process.env.HAI_PLATFORM_NO_DAEMON
 process.env.HOME = dataDir
 process.env.HAI_DATA_DIR = dataDir
 process.env.HAI_E2E = '1'
-process.env.HAI_PLATFORM_V3 = '1'
 process.env.HAI_PLATFORM_ROOTS_BASE = dataDir
 process.env.HAI_PLATFORM_RUNTIME_DIR = path.join(APP, 'resources', 'open-artifact')
 process.env.OPEN_ARTIFACT_HOME = oaHome

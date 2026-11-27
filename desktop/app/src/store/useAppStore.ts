@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import { getTransport } from '../transport'
 import type { RightLayout } from '../lib/layout'
 import { afterDrag, collapse as layoutCollapse, expand as layoutExpand, normalizeLayout } from '../lib/layout'
-import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, OfficeKitStatus, HubConversationSettings, ArtifactListItem, ArtifactSort, ArtifactWriteReply, ArtifactGetReply } from '../transport/types'
+import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, OfficeKitStatus, HubConversationSettings } from '../transport/types'
 import type { AnyEvent, BridgeCommand } from './events'
 // 运行位收敛诊断（BR-15）：只做有界记录，状态改写仍在 store
 import { recordRunSettle, type RunSettleSource } from './events'
@@ -15,7 +15,6 @@ import { toolNodeLabel } from '../lib/toolSummary'
 import { parseQuestionOptions, type QuestionOption } from '../lib/questionOptions'
 import { looksSubRun } from '../lib/sessionScope'
 import { visualKindOf, isVisualPath, BROWSER_EXTS, extOf } from '../lib/visualFile'
-import { artifactIdOfSrc, artifactSrcPath } from '../lib/artifactTab'
 import { copyText } from '../lib/clipboard'
 import { dataUrlBytes, fmtBytes, MAX_MESSAGE_IMAGE_BYTES } from '../lib/imageAttach'
 import { parseHostOps, parseNestedCalls, spillPathFrom, type HostOpsView, type NestedCallView } from '../lib/codemodeNested'
@@ -85,52 +84,7 @@ import { startUISnapshot } from '../lib/uiSnapshot'
 import { startPluginLoader, surfaceBaseUrl } from '../surfaces/plugin/loader'
 import { emitUI } from '../lib/uiBus'
 import { bridge } from '../lib/bridge'
-import type { ArtifactEvalReply, ArtifactCaptureReply } from '../transport/types'
 export { isPendingWebTab, samePreviewTarget, webTabKey }
-
-// —— 产物预览（U1 / C 流）——
-//
-// 与 transport 的分工：`artifactPreview` 带 `session_id` 并把 bridge 的 `version` / `versionId`
-// 原样透传；`artifactEvaluate` / `artifactCapture` 落在**主进程的视图池**里，`srcPath` 按字符串
-// 精确比对 —— 所以这里只能传 lib/artifactTab.ts 的 `artifactSrcPath()` 产出的身份，绝不能自己拼
-// `artifact:<id>@vN`。
-
-/** 主进程在"这个 srcPath 在视图池里没有活条目"时回的错误（休眠/已回收的标签）。 */
-const NO_PREVIEW_VIEW = 'no matching preview view'
-
-/**
- * 在产物预览视图里求值，**带一次唤醒后重试**（C 流的 evaluate 对休眠视图回
- * `no matching preview view`）。
- *
- * 为什么必须重试而不是直接把错误交回去：标签休眠（重启恢复、切走很久、视图池回收）时，
- * 视图是"按需重建"的 —— 用户点一下设计/工具让截个图，第一次必然落空。静默/直接报错
- * 会让用户以为"设计模式坏了"，而事实只是那条视图还没被创建。
- * 唤醒 = 用**同一个 srcPath** 重新打开该产物标签（openArtifactTab 内部走
- * `artifactSrcPath(id, version)`，与视图池的键逐字一致），然后重试**一次**；再失败就把
- * 错误原样交回调用方（调用方负责落到 blocked/toast/回包，不许静默）。
- */
-async function evalInPreview(srcPath: string, expr: string, timeoutMs?: number): Promise<ArtifactEvalReply> {
-  // 会话一起传（§6.8）：同一个 srcPath 在两个会话里各有一块视图，丢 sid 会读到别人的页面。
-  const sid = useAppStore.getState().activeSessionId ?? ''
-  const attempt = async (): Promise<ArtifactEvalReply> => {
-    try {
-      return await transport.artifactEvaluate({ srcPath, ...(sid ? { sid } : {}), expr, ...(timeoutMs ? { timeoutMs } : {}) })
-    } catch (e) {
-      return { ok: false, error: e instanceof Error ? e.message : String(e) }
-    }
-  }
-  let r = await attempt()
-  if (r.ok || !String(r.error ?? '').includes(NO_PREVIEW_VIEW)) return r
-  const art = artifactIdOfSrc(srcPath)
-  if (!art) return r
-  const reopened = await useAppStore.getState().openArtifactTab(art.id, {
-    ...(art.version ? { version: art.version } : {}),
-    quiet: true,
-  })
-  if (!reopened.ok) return r
-  r = await attempt()
-  return r
-}
 
 // R11b：选择器同 webTab 系列一并 re-export —— RightPanel 等读点的 import 路径不分裂
 //（一半从 store、一半从 lib 取同一条判据，是这类判据最常见的分叉起点）。
@@ -1114,11 +1068,6 @@ export interface SessionMeta {
   title: string
   updatedAt?: number // 最近活跃时刻（unix ms；bridge 返回 updated_at，用于「最新在最上」排序）
   pinned?: boolean // 会话置顶（bridge 从 ~/.go-code/sessions/<wsKey>/sessions.json 读）
-  // 画布会话（Canvas Session）：非空 = 这个会话属于哪个产物（artifactId）。
-  //
-  // 归属跟**文档**走：一块画布/一个产物 = 一个会话（bridge 侧绑定表见 canvas_sessions.go）。
-  // 左栏据此分组/打标；空串 = 普通项目会话，行为与引入本字段之前逐字一致。
-  canvasArtifact?: string
 }
 
 // 项目管理：项目 = 一个工作区目录，内含多个会话；pinned 只表示左栏工作区置顶状态。
@@ -3332,209 +3281,6 @@ export interface TermRuntime {
   error?: string
 }
 
-/**
- * 产物管理页的列表状态（§14.15.6，单一事实源）。
- *
- * 为什么是「一个对象」而不是散在顶层的 artifactsItems / artifactsLoading / …：
- * 搜索、排序、筛选、加载、错误、高亮永远是**同一屏**的联合状态（改 q 就重拉、重拉期间
- * 旧 items 仍要显示以免闪空）。拆成七个字段会让每个读它的组件都订阅七次，且拆分后
- * 「哪些字段必须一起变」这件事只存在于注释里。
- */
-export interface ArtifactsState {
-  items: ArtifactListItem[]
-  total: number
-  loading: boolean
-  error: string
-  q: string
-  sort: ArtifactSort
-  /** 类型筛选（'' = 全部）；值来自 §6.8 的 type 枚举。 */
-  type: string
-  /** 从卡片/通知点进来的那一条：卡片描边 + 键盘 j/k 的起点。 */
-  highlightId?: string
-  /** 分页游标（§27-22：每页 60；undefined = 没有下一页）。 */
-  nextCursor?: string
-  /**
-   * 全局产物根（绝对路径，来自列表回执的 `root`）：`items[].entry` 相对它。
-   *
-   * undefined = 老 bridge（工作区库时代）或还没拉到列表 —— 这时**没有**可靠的
-   * 绝对路径可拼，UI 显示 entry 本身，不拿当前 workspace 编一条假路径出来。
-   */
-  root?: string
-  /** 当前工作区不可写（只读挂载 / 另一个实例持锁）：只读细条 + 写动作按钮禁用。 */
-  readonly: boolean
-}
-
-/** 封面缓存上限（§14.15.4：进页懒生成、并发 1；缓存同理要封顶，否则来回翻页内存直线上涨）。 */
-export const ARTIFACT_COVER_CACHE_MAX = 200
-/** 列表每页条数（§27-22 已定口径：60）。 */
-export const ARTIFACT_PAGE_SIZE = 60
-
-// 列表请求序号（见 refreshArtifacts）：模块级而不是 state —— 它不参与渲染，
-// 进 state 只会让每次重拉都多唤醒一批订阅者。
-let artifactListSeq = 0
-// 封面在途表（`${id}@${hash}@v${version}` → Promise）：同一次请求并发只发一次
-//（卡片重渲染很频繁），后到的调用者**共享同一个 Promise** —— 顺序加载（并发 1）
-// 才能真的等到「这一张好了」。
-//
-// 键里必须带 version：`coverHash` 为空时（旧产物，第一次进页）所有卡片的前缀都是
-// `${id}@`，只按 hash 去重会让"请求 v2 的图"和"请求 v1 的图"撞成同一个 Promise。
-const artifactCoverInflight = new Map<string, Promise<void>>()
-// 失败过的一次请求（`${id}@${hash}@v${version}`）：**不重试**（§27-19）。
-//
-// 为什么需要这张表：失败不改任何 state，于是 effect 不会因为"这张卡"重跑；但别的卡
-// 成功时会改 `artifactCovers`，effect 依赖它 → 整批重跑 → 又去请求那张注定失败的图。
-// 一屏 60 张里有 1 张坏页面，就会变成"每来一张好图就重截一次坏页面"。
-const artifactCoverFailed = new Set<string>()
-
-// artifactCoverPut 写入封面缓存并按 LRU 裁剪（新值挪到末尾 = 最近刚用过）。
-function artifactCoverPut(key: string, dataUrl: string, isNew: boolean): void {
-  const cur = useAppStore.getState().artifactCovers
-  if (!isNew && !cur.has(key)) return
-  // 已经是"最近用过的同一条"：不重排、不 setState。
-  // 少了这个短路，每次命中缓存都会改一次 state；而管理页的预取 effect 依赖 covers，
-  // 于是"命中缓存 → 渲染 → 再命中缓存"就是一条无限重渲染链（看起来像页面卡死）。
-  const keys = Array.from(cur.keys())
-  if (keys.length > 0 && keys[keys.length - 1] === key && cur.get(key) === dataUrl) return
-  const next = new Map(cur)
-  next.delete(key)
-  next.set(key, dataUrl)
-  while (next.size > ARTIFACT_COVER_CACHE_MAX) {
-    const oldest = next.keys().next()
-    if (oldest.done) break
-    next.delete(oldest.value)
-  }
-  useAppStore.setState({ artifactCovers: next })
-}
-
-// artifactCoverDrop 丢掉某个产物的**所有**封面键（重拍封面 / cover_ready 到达时用）：
-// 键里带哈希，所以「旧图」不是一条能被覆盖的记录，必须按 id 前缀整批清。
-function artifactCoverDrop(id: string): void {
-  const prefix = `${id}@`
-  for (const k of Array.from(artifactCoverFailed)) if (k.startsWith(prefix)) artifactCoverFailed.delete(k)
-  const cur = useAppStore.getState().artifactCovers
-  if (cur.size === 0) return
-  const next = new Map(cur)
-  for (const k of cur.keys()) if (k.startsWith(prefix)) next.delete(k)
-  if (next.size !== cur.size) useAppStore.setState({ artifactCovers: next })
-}
-
-// artifactCoverKey 一次封面请求的身份（在途去重 / 失败记忆共用）。
-// hash 可能为空（旧产物还没封面）—— 空串也是一个合法的键片段，表示"还不知道哈希"。
-function artifactCoverKey(id: string, hash: string, version: number): string {
-  return `${id}@${hash}@v${version}`
-}
-
-// artifactCoverMark 把"这一版已经有封面了"写回列表项。
-//
-// 为什么必须写回：下一次渲染的 effect 用 `coverHash` + `coverVersion` 判断要不要再请求。
-// 不写回的话，懒生成每成功一次，effect 都会认为"这张卡还没有封面"，于是无限重截
-// （每轮一张图 = 一次离屏 Chromium）。这是本次修复的核心不变式。
-function artifactCoverMark(id: string, hash: string, version: number): void {
-  const st = useAppStore.getState()
-  const idx = st.artifacts.items.findIndex((it) => it.id === id)
-  if (idx < 0) return
-  const it = st.artifacts.items[idx]
-  // 旧版本的图不许覆盖新版本：跨版本事件（详情抽屉回看 v1、另一个标签重拍旧版）后到
-  // 时，把 v1 的图记成"当前封面"会让卡片显示错图，且 coverVersion 还是最新的。
-  if (version > 0 && version < it.coverVersion) return
-  const nextVersion = version > 0 ? Math.max(it.coverVersion, version) : it.coverVersion
-  if (it.coverHash === hash && it.coverVersion === nextVersion) return
-  const items = st.artifacts.items.slice()
-  items[idx] = { ...it, coverHash: hash, coverVersion: nextVersion }
-  useAppStore.setState({ artifacts: { ...st.artifacts, items } })
-}
-
-/**
- * applyArtifactEvent：产物事件只做**局部更新或插入**，绝不整页重拉（§14.15.6）。
- *
- * 为什么这一条值得较真：管理页是 auto-fill 网格，60 张卡一次重拉会让整屏骨架闪一下，
- * 并把手动滚到的位置打回顶部 —— 而事件带来的变化永远只是「某一条产物的某个字段」。
- * 事件字段按 wire 的 snake_case 读（与 main.ts 的 artifact_* 同形），缺的不动。
- */
-function applyArtifactEvent(ev: AnyEvent): void {
-  const id = typeof ev.id === 'string' ? ev.id : ''
-  if (!id) return
-  const st = useAppStore.getState()
-  const str = (k: string): string | undefined => (typeof ev[k] === 'string' ? (ev[k] as string) : undefined)
-  const num = (k: string): number | undefined => (typeof ev[k] === 'number' ? (ev[k] as number) : undefined)
-  const idx = st.artifacts.items.findIndex((it) => it.id === id)
-
-  if (ev.event_type === 'artifact_cover_ready') {
-    const hash = str('hash') ?? str('cover_hash')
-    if (!hash) return
-    const version = num('version')
-    if (idx >= 0) {
-      const items = st.artifacts.items.map((it, i) =>
-        i === idx
-          ? { ...it, coverHash: hash, coverVersion: Math.max(it.coverVersion, version ?? it.coverVersion) }
-          : it,
-      )
-      useAppStore.setState({ artifacts: { ...st.artifacts, items } })
-    }
-    // 旧图立刻作废（缓存键 = `${id}@${hash}`），再按新哈希取一次 —— 这是一次**单图**请求，
-    // 不是重拉列表；页面没开着就不取（拿回来没人看，白占 LRU）。
-    artifactCoverDrop(id)
-    // version 一起传：事件里的 version 就是"这张图对应哪一版"，缺了它请求会退回列表项的
-    // latest，跨版本事件（旧版重拍）就会把图写到错的缓存键上。
-    if (st.inArtifacts) void st.loadArtifactCover(id, hash, version && version > 0 ? version : undefined)
-    return
-  }
-
-  const title = str('title')
-  const entry = str('entry')
-  const type = str('type')
-  const coverHash = str('cover_hash')
-  const updatedAt = str('updated_at')
-  const latest = num('latest')
-  const fileCount = num('file_count')
-  const totalBytes = num('total_bytes')
-  const coverVersion = num('cover_version')
-  const entryMissing = typeof ev.entry_missing === 'boolean' ? ev.entry_missing : undefined
-
-  if (idx >= 0) {
-    const items = st.artifacts.items.map((it, i) =>
-      i === idx
-        ? {
-            ...it,
-            ...(title !== undefined ? { title } : {}),
-            ...(entry !== undefined ? { entry } : {}),
-            ...(type !== undefined ? { type } : {}),
-            ...(latest !== undefined ? { latest } : {}),
-            ...(fileCount !== undefined ? { fileCount } : {}),
-            ...(totalBytes !== undefined ? { totalBytes } : {}),
-            ...(coverVersion !== undefined ? { coverVersion } : {}),
-            ...(coverHash !== undefined ? { coverHash } : {}),
-            ...(updatedAt !== undefined ? { updatedAt } : {}),
-            ...(entryMissing !== undefined ? { entryMissing } : {}),
-          }
-        : it,
-    )
-    useAppStore.setState({ artifacts: { ...st.artifacts, items } })
-    return
-  }
-
-  // 新产物：信息不够插一条卡片（至少要有标题与入口）就静默丢弃 —— 半条卡片比没有更糟。
-  if (!title || !entry) return
-  const item: ArtifactListItem = {
-    id,
-    title,
-    entry,
-    type: type ?? 'html',
-    latest: latest ?? 1,
-    fileCount: fileCount ?? 0,
-    totalBytes: totalBytes ?? 0,
-    coverVersion: coverVersion ?? 0,
-    coverHash: coverHash ?? '',
-    updatedAt: updatedAt ?? new Date().toISOString(),
-    entryMissing: entryMissing === true,
-  }
-  useAppStore.setState({
-    artifacts: { ...st.artifacts, items: [item, ...st.artifacts.items], total: st.artifacts.total + 1 },
-  })
-  if (st.inArtifacts && item.coverHash) void st.loadArtifactCover(id, item.coverHash, item.latest)
-}
-
-
 export interface AppState {
   bridgeStatus: 'idle' | 'starting' | 'running' | 'stopped' | 'error'
   bridgeError?: string
@@ -3614,30 +3360,6 @@ export interface AppState {
   // 打开/关闭只动这一个布尔 —— 明确**不碰 activeSessionId**（关掉管理页必须回到原来那个
   // 会话，而不是回到「上次激活的会话」；两者在跨项目浏览时会不同）。
   inArtifacts: boolean
-  artifacts: ArtifactsState
-  /**
-   * 产物预览标签的标题/版本（key = srcPath，见 lib/artifactTab.ts）。
-   *
-   * 为什么不从视图池的 target.title 取：那是**页面自己**的 <title>（可能为空、可能是
-   * "Untitled"），而标签栏该显示的是产物标题 + 版本号（用户要一眼分清 v2 与 v3）。
-   * 这份表只在打开时写一次，随标签关闭/工作区切换清空，不参与持久化。
-   *
-   * `entry`（D3-A Slice 6a）= 这条标签**当前看的那块画板**（工作区相对路径，空串 = 默认入口）。
-   * 为什么记在 srcPath 上而不是组件里：刷新/唤醒/改稿重开都走 openArtifactTab，不带 entry
-   * 就会静默跳回 manifest 的默认入口 —— 用户看到的是"切了画板又自己跳回去"。
-   */
-  artifactViewMeta: Record<string, { title: string; version: number; versionId?: string; entry?: string }>
-  /**
-   * 每个会话**最后一次**打开的产物标签 srcPath（sessionId → srcPath）。
-   *
-   * 用途只有一个：bridge 的 `preview_eval_request` / `preview_shot_request` 偶尔不带
-   * `src_path`（老版本桥），这时按"用户眼前那个产物标签"兜底 —— 猜错比拒绝更糟，
-   * 所以只在**唯一**候选时使用。
-   */
-  lastPreviewSrcPath: Record<string, string>
-  // 封面缓存（键 = `${id}@${hash}`，LRU 200）：键里带哈希，所以「同一 id 换了封面」自然
-  // 分两条记录 —— 用 id 当键就得在每次版本变更时手工失效，漏一次就是旧图配新标题。
-  artifactCovers: Map<string, string>
   settings: AppSettings // 全局设置（theme/lang/provider；boot 水合）
   browserEngine?: 'mcp' | 'ego' // 浏览器引擎（browser_engine_get；SettingsModal 插件 tab）
   egoStatus?: { installed?: boolean; available?: boolean; app_running?: boolean; cli_found?: boolean; app_path?: string; version?: string; error?: string } // ego lite 检测结果
@@ -3889,23 +3611,6 @@ export interface AppState {
   deleteSession(path: string, sid: string): void // 删除会话：桥停进程+删磁盘 + 本地状态移除
   deleteWorkspace(path: string): void // 删除工作区：桥删 .go-code 元数据 + 本地项目移除（保留用户文件）
   ask(text: string, contents?: QueuedContent[]): void
-  /**
-   * 往**指定会话**发一条消息（不切换 activeSessionId、不动右栏）。
-   *
-   * 画布 Ask 的唯一发送口：它要写进「这块画布的会话」，而那个会话可能属于另一个
-   * 工作区、也可能根本不是用户当前打开的那个 —— 用 ask() 会把消息投进用户眼前的
-   * 项目会话（这是旧实现的 bug）。与 ask 共用同一条暂存队列 + ask_batch 通道，
-   * 所以推送、排队、编辑、中断的行为完全一致。
-   */
-  askTo(sid: string, text: string): void
-  /**
-   * 取/建某产物（画布）的专属会话，返回它的 sid（失败 null）。
-   *
-   * 幂等：同一个 artifactId 永远回同一个 sid（桥侧绑定表 + 自愈，见 canvas_sessions.go）。
-   * `workspace` 仅在**首次创建**时决定会话落在哪个项目；已有绑定时以绑定为准 ——
-   * 用户切到别的项目再回来，接的还是同一个会话（历史不丢）。
-   */
-  canvasSessionFor(artifactId: string, opts?: { workspace?: string; title?: string }): Promise<{ sid: string; workspace: string } | null>
   updatePending(id: number, text: string): void // 编辑暂存队列某条（推送前；确认后生效）
   removePending(id: number): void // 从暂存队列移除某条（推送前）
   flushPending(sid?: string): void // 把暂存队列整队一次性推送（ask_batch）；幂等（仅推送未推送项）
@@ -4124,46 +3829,8 @@ export interface AppState {
   openCronRuns(job: CronJob): void // 点击任务 → 全新「执行历史」页（拉取该任务 cron_runs）
   closeCronRuns(): void // 从执行历史页返回任务列表
   // —— 产物管理页（§14.15）——
-  openArtifacts(id?: string): void // 打开管理页；带 id = 从卡片/通知点进来，高亮那一条
+  openArtifacts(): void // 打开管理页（全屏子页，**不改 activeSessionId**）
   closeArtifacts(): void // 关管理页回会话（**不改 activeSessionId**）
-  refreshArtifacts(): void // 按当前 q/sort/type 重拉列表（丢弃过期响应）
-  setArtifactsQuery(patch: { q?: string; sort?: ArtifactSort; type?: string }): void // 改筛选 → 自动重拉
-  /**
-   * 取封面（§14.15.4）：hash 空 = 还没有封面，也要请求（主进程懒生成）；
-   * version 缺省 = 列表项最新版（`coverVersion < latest` 时传 latest 即"自愈"）。
-   * 同一次请求不重复发；失败不重试（§27-19）。缓存 LRU 200。
-   */
-  loadArtifactCover(id: string, hash?: string, version?: number): Promise<void>
-  renameArtifact(id: string, title: string): Promise<ArtifactWriteReply> // 只改标题（§27-20）
-  deleteArtifact(id: string, deleteFiles?: boolean): Promise<ArtifactWriteReply> // 默认只删版本库（§27-21）
-  regenerateArtifactCover(id: string): Promise<{ ok: boolean; error?: string }> // 重拍封面 → 就地换图
-  getArtifact(id: string, version?: number, workspace?: string): Promise<ArtifactGetReply> // 详情抽屉（版本/文件/自检）
-  /**
-   * 打开产物预览标签（U1）：走本地 HTTP 预览宿主（签名 URL）→ 内嵌视图（WebContentsView）。
-   *
-   * 与 openInBrowserTab 的分工：那条吃的是**磁盘路径**（file://，桌面端渲染）；这条吃的是
-   * **版本**（HTTP，预览宿主负责 data-src 注入 / SSE reload）。两者共用同一个
-   * 视图池与同一套去重规则，区别只在"内容从哪来"。
-   *
-   * quiet：后台/自动打开用（失败不弹 toast，与 openInBrowserTab 的 quiet 同口径）。
-   *
-   * entry：要打开的**文档入口**（工作区相对路径）。省略 = 沿用这条 srcPath 上次的入口；
-   * 显式给空串 = 回到默认入口。它**不参与标签身份**：srcPath 仍是 `artifact:<id>[@vN]`，
-   * 所以换入口只是让同一个视图池条目换一条 URL（embedOpenTarget 按 srcPath 命中后导航），
-   * 不会多出第二个标签。
-   */
-  openArtifactTab(id: string, opts?: { version?: number; title?: string; quiet?: boolean; entry?: string; activate?: boolean }): Promise<{ ok: boolean; error?: string }>
-  /** bridge 的 `preview_eval_request` → 预览页求值 → 回 `artifact_cmd_preview_eval_result`。 */
-  forwardPreviewEval(ev: AnyEvent): Promise<void>
-  /** bridge 的 `preview_shot_request` → 预览页量 rect + 截图 → 回 `artifact_cmd_preview_shot_result`。 */
-  forwardPreviewShot(ev: AnyEvent): Promise<void>
-  /**
-   * 导出一个版本快照（§16）。成功 → toast「已导出」+ 在访达里定位；失败按错误码给文案。
-   *
-   * 为什么不让调用方自己拼 toast：三条格式（html/markdown/zip）与错误分支完全一样，
-   * 每个入口各写一份就会出现"从这个菜单导出失败是静默的"。
-   */
-  exportArtifact(id: string, format: 'html' | 'markdown' | 'zip', version?: number): Promise<{ ok: boolean; error?: string; path?: string }>
   fetchCron(): void // 拉取 cron_list → 更新 jobs + enabled/auto_clean
   fetchCronRuns(jobId?: string): void // 拉取运行账本（cron_runs）
   fetchCronRunDetail(jobId: string, runId: string): void // 拉取某次执行详情（cron_runs_detail）
@@ -4842,28 +4509,13 @@ function normalizeSessions(list: SessionMeta[]): SessionMeta[] {
       title: String(o.title ?? o.id ?? ''),
       updatedAt: typeof o.updated_at === 'number' ? Number(o.updated_at) : (typeof o.updatedAt === 'number' ? Number(o.updatedAt) : undefined),
       pinned: o.pinned === true,
-      // 幂等：bridge 回 snake_case（canvas_artifact），已归一化的对象是 camelCase。
-      // 只认前者会在"回执 → 归一化 → applySessions 再归一化一次"时把标丢掉
-      //（实测表现：左栏画布标时有时无）。两个都认，重复归一化就无害了。
-      ...(() => {
-        const art = typeof o.canvas_artifact === 'string' ? o.canvas_artifact : (typeof o.canvasArtifact === 'string' ? o.canvasArtifact : '')
-        return art ? { canvasArtifact: art } : {}
-      })(),
     }
   })
 }
 
-// 会话排序：**画布会话一律排在普通项目会话之后**，其余按最近活跃倒序。
-//
-// 为什么画布会话要让位：它们是"某块画布/某个产物的对话"，不是用户在项目里开的对话。
-// 混在一起按时间排，用户一天问几次画布就会把项目会话挤出左栏的 compact 名额
-// （MAX_SESSION_PINS = 5），而画布会话本身又随时能从画布上找到入口。
+// 会话排序：按最近活跃倒序。
 function sortSessions(list: SessionMeta[]): SessionMeta[] {
-  const rank = (x: SessionMeta): number => (x.canvasArtifact ? 1 : 0)
   return [...list].sort((a, b) => {
-    const ra = rank(a)
-    const rb = rank(b)
-    if (ra !== rb) return ra - rb
     const ta = a.updatedAt ?? 0
     const tb = b.updatedAt ?? 0
     if (ta !== tb) return tb - ta
@@ -5863,17 +5515,6 @@ export function dispatchEvent(raw: AnyEvent): void {
           // 停留在旧状态（"我明明关了它还显示启用"）。
           if (list.some((p) => p.id === 'im')) send({ type: 'im_status', payload: {} })
         }
-        break
-      }
-      // bridge 让预览页做一次求值/截图（工具侧 preview_eval / preview_shot）：渲染层只转发。
-      // 为什么不在这里等结果：结果必须由 bridge 用它自己那条 command 结算（`*_result` 事件），
-      // 渲染层拿到值只负责回传，不做任何解释。
-      case 'preview_eval_request': {
-        void getState().forwardPreviewEval(raw)
-        break
-      }
-      case 'preview_shot_request': {
-        void getState().forwardPreviewShot(raw)
         break
       }
       // Dream 运行开始/结束（bridge 在触发与收口各推一次）。
@@ -10691,13 +10332,6 @@ function wire(): void {
       // Hub 事件只归 useHubStore（§17.6 单一入口）：主 store 的 views/busySids 只认工作区
       // 会话，把 hub.<id>.dm 的流灌进来会留下永不清理的正文与常亮运行点（P1-08 复核 N1）。
       if (typeof ev.event_type === 'string' && ev.event_type.startsWith('hub_')) return
-      // 产物管理页（§14.15.6）：artifact_ready / artifact_cover_ready 是**全局**事件
-      // （没有 session_id，也不建视图），在这里就地消费并返回 —— 让它们落到下面的通用
-      // 分发只会穿过一堆不认这个 event_type 的分支。
-      if (ev.event_type === 'artifact_ready' || ev.event_type === 'artifact_cover_ready') {
-        applyArtifactEvent(ev)
-        return
-      }
       // 同一条判据的**第二种形状**：Hub 会话的流式/运行事件没有 hub_ 前缀（content_chunk /
       // reasoning_chunk / agent_start / agent_end / llm_end / tool_run_*），靠 session_id 才认得出
       // 是 hub.<agent>.dm / hub.<agent>.g.<gid>。它们以前漏进主 store：setView 建出永不清理的
@@ -10876,10 +10510,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   cronDetailLoading: false,
   cronDetailOpen: false,
   inArtifacts: false,
-  artifacts: { items: [], total: 0, loading: false, error: '', q: '', sort: 'updated', type: '', readonly: false },
-  artifactCovers: new Map<string, string>(),
-  artifactViewMeta: {},
-  lastPreviewSrcPath: {},
   settings: DEFAULT_SETTINGS,
   meshStatus: null,
   toast: null,
@@ -11681,57 +11311,6 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   // 编辑暂存队列某条（推送前，逐条独立编辑）：只改文本内容。纯文本消息 → 整条替换为单个
   // text 块；带附件（图片等）的消息 → 原地更新首个 text 块、保留附件；已推送项不可编辑。
-  // —— 画布/产物会话：targeted send 与取建（见 AppState 的 askTo / canvasSessionFor） ——
-  //
-  // 为什么不复用 ask(text) 加个 sid 参数：`ask` 里塞满了"没有会话时自动建会话"的分支
-  // （firstAsks 缓冲、hydrating 门控、sessionPending 竞态），而画布会话一定是**已知 sid**，
-  // 走那条路只会把自动建会话的补丁再抄一遍。这里只做「入队 + flush」两件事。
-  askTo: (sid, text) => {
-    const trimmed = text.trim()
-    const target = String(sid ?? '')
-    if (!target || !trimmed) return
-    if ((get().views[target]?.pendingQueue.length ?? 0) >= QUEUE_CAP) return
-    const contents = [{ type: 'text' as const, content: trimmed }]
-    set((s) => {
-      const v = s.views[target] ?? emptyView()
-      return setView(s, target, {
-        ...v,
-        pendingQueue: [...v.pendingQueue, { id: blockSeq++, contents, pushed: false }],
-      })
-    })
-    // 与 Composer 同一条闸门：主 run 在跑就排队（llm_end 会代推），空闲就立刻起一轮。
-    if (!mainRunActive(get().views[target])) get().flushPending(target)
-  },
-  canvasSessionFor: async (artifactId, opts) => {
-    const artifactID = String(artifactId ?? '').trim()
-    if (!artifactID) return null
-    const ws = String(opts?.workspace ?? get().workspace ?? '').trim()
-    if (!ws) return null
-    const r = await sendData({
-      type: 'canvas_session',
-      payload: {
-        workspace: ws,
-        artifact_id: artifactID,
-        ...(opts?.title ? { title: opts.title } : {}),
-      },
-    })
-    if (!r.ok || !r.data) return null
-    const sid = String(r.data.session_id ?? '')
-    if (!sid) return null
-    // 会话一定属于**绑定记录上的那个工作区**（不是调用方传的那个）：用户切到别的项目
-    // 再回来时，画布 Ask 要接回原会话，所以路由必须以回执为准。
-    const boundWS = String(r.data.workspace ?? '') || ws
-    setSessionOwnerPath(sid, boundWS)
-    // 交给 applySessions 归一化（它内部调 normalizeSessions）：这里再归一化一次曾经
-    // 把 canvas_artifact 标洗掉过 —— 单一入口，别在调用方预加工。
-    const list = Array.isArray(r.data.sessions) ? (r.data.sessions as SessionMeta[]) : []
-    if (list.length) {
-      // 并入项目树：左栏可见 + sessionWorkspaceOf 能解析到工作区（flushPending 靠它把
-      // ask_batch 的 workspace 带对；解析不到会按"当前活跃工作区"发，可能发错项目）。
-      set((s) => applySessions(s, boundWS, list))
-    }
-    return { sid, workspace: boundWS }
-  },
   updatePending: (id, text) => {
     const trimmed = text.trim()
     if (!trimmed) return
@@ -13640,349 +13219,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   //
   // 打开/关闭只动 inArtifacts：**不改 activeSessionId**（关页必须回到用户原来那个会话）。
   // 也不动右栏标签 —— 管理页是独立全屏子页，与 Skills/Cron 同构（§27-16/17）。
-  openArtifacts: (id) => {
-    const cur = get().artifacts
-    set({ inArtifacts: true, artifacts: { ...cur, highlightId: id } })
-    // 列表由页面挂载时的刷新负责（与 SkillsPage 一致）：这里重拉会让「打开 → 立刻又拉一次」。
-  },
+  openArtifacts: () => set({ inArtifacts: true }),
   closeArtifacts: () => set({ inArtifacts: false }),
-  // refreshArtifacts：拉产物列表。
-  //
-  // **不带 workspace**（全局库，§3 表第一行）：bridge 默认返回**全部**产物，`workspace`
-  // 只是来源筛选。以前这里"没有 workspace 就不发"，在全局库时代等于「没打开项目就永远
-  // 看不到产物页」；带上当前 workspace 又会把别的项目发布的产物藏起来。
-  refreshArtifacts: () => {
-    const { q, sort, type } = get().artifacts
-    // 请求序号：搜索框逐字重拉时，先发后到的响应必须被丢弃，否则列表会「跳回上一次查询」。
-    const seq = ++artifactListSeq
-    set((s) => ({ artifacts: { ...s.artifacts, loading: true, error: '' } }))
-    void transport
-      .artifactList({ q: q || undefined, type: type || undefined, sort, limit: ARTIFACT_PAGE_SIZE })
-      .then((r) => {
-        if (seq !== artifactListSeq) return
-        if (!r.ok) {
-          set((s) => ({ artifacts: { ...s.artifacts, loading: false, error: r.error || '读取产物列表失败' } }))
-          return
-        }
-        set((s) => ({
-          artifacts: {
-            ...s.artifacts,
-            items: r.items ?? [],
-            total: typeof r.total === 'number' ? r.total : (r.items ?? []).length,
-            nextCursor: r.nextCursor,
-            // 全局根跟着列表一起换（同一份快照）：换工作区不重拉也不会拼错路径。
-            root: r.root,
-            readonly: r.readonly === true,
-            loading: false,
-            error: '',
-          },
-        }))
-      })
-  },
-  setArtifactsQuery: (patch) => {
-    set((s) => ({ artifacts: { ...s.artifacts, ...patch } }))
-    get().refreshArtifacts()
-  },
-  // loadArtifactCover：取一张封面（没有就让主进程懒生成，§14.15.4）。
-  //
-  // 三个入参都有语义：
-  //   · id：产物身份（缓存键与写回列表项都用它）；
-  //   · hash：**已知的**封面哈希（列表里的 coverHash）。空 = 这个产物还没有封面 ——
-  //     仍然要请求：bridge 回 NOT_FOUND，主进程接着截图并写库，然后把新 hash 带回来；
-  //   · version：要哪一版（缺省 = 列表项的最新版）。`coverVersion < latest` 时用 latest，
-  //     这正是"封面待更新"角标的自愈路径。
-  loadArtifactCover: (id, hash, version) => {
-    const st = get()
-    const item = st.artifacts.items.find((it) => it.id === id)
-    const wantVersion = version && version > 0 ? version : item?.latest && item.latest > 0 ? item.latest : 0
-    const want = hash ?? item?.coverHash ?? ''
-    const key = `${id}@${want}`
-    // 「封面待更新」（coverVersion < latest）：缓存里那张是**旧版**的图（键只有 hash，
-    // 不带版本），命中它等于把旧图当成新版返回。这种状态必须问一次服务端。
-    const stale = !!item && item.latest > 0 && item.coverVersion < item.latest
-    const cached = stale ? undefined : get().artifactCovers.get(key)
-    if (cached) {
-      // 命中：把这条挪到 Map 末尾（LRU 的「最近刚用过」），不再发请求 —— 同 hash 重复请求
-      // 是纯浪费：滚动一次网格就会为同一张图发几十次。
-      artifactCoverPut(key, cached, false)
-      return Promise.resolve()
-    }
-    const reqKey = artifactCoverKey(id, want, wantVersion)
-    // 失败过就不重试（§27-19）：见 artifactCoverFailed 的注释（避免"每来一张好图就重截坏页面"）。
-    if (artifactCoverFailed.has(reqKey)) return Promise.resolve()
-    // 在途去重：同一次请求已经有人在跑，就把那个 Promise 交回去（调用方仍能等到完成）。
-    const inflight = artifactCoverInflight.get(reqKey)
-    if (inflight) return inflight
-    // 没有 workspace 时请求必然 BAD_REQUEST（产物命令一律绑定工作区）：不发，留占位。
-    const workspace = st.workspace ?? ''
-    if (!workspace) return Promise.resolve()
-    const p = transport
-      .artifactCover({ workspace, id, ...(wantVersion > 0 ? { version: wantVersion } : {}) })
-      .then((r) => {
-        artifactCoverInflight.delete(reqKey)
-        // 失败**不重试**（§27-19：失败占位，等下次进页或用户点「重新生成封面」）：
-        // 旧产物首次截图失败往往是页面本身的问题，自动重试只会把 CPU 烧在同一个错上。
-        if (!r.ok || !r.dataUrl) {
-          artifactCoverFailed.add(reqKey)
-          return
-        }
-        // 哈希可能变（主进程刚截的图）或没变（bridge 里早就有）：两种都按**回来的**哈希
-        // 入缓存，再写回列表项 —— 下一次渲染因此不会再为这张卡发请求。
-        const gotHash = r.hash || want
-        const gotVersion = r.version && r.version > 0 ? r.version : wantVersion
-        // 没有哈希就不入缓存：缓存键是 `${id}@${hash}`，`${id}@` 这个键页面永远查不到。
-        if (gotHash) artifactCoverPut(`${id}@${gotHash}`, r.dataUrl, true)
-        if (gotHash) artifactCoverMark(id, gotHash, gotVersion)
-        artifactCoverFailed.delete(reqKey)
-        if (gotHash !== want) artifactCoverFailed.delete(artifactCoverKey(id, gotHash, gotVersion))
-      })
-      .catch(() => {
-        // transport 抛（IPC 断了）：与"桥回失败"同一处理，别让未捕获拒绝污染控制台。
-        artifactCoverInflight.delete(reqKey)
-        artifactCoverFailed.add(reqKey)
-      })
-    artifactCoverInflight.set(reqKey, p)
-    return p
-  },
-  // getArtifact：详情抽屉的一次性读取（版本列表 / 文件清单 / 自检摘要）。
-  // 为什么不进全局 state：抽屉关掉后这些数据就该跟着消失，留在 store 里只会变成
-  // 「上一次点开的那个产物」的陈旧副本（换工作区后更糟：路径全对不上）。
-  getArtifact: (id, version, workspace) => transport.artifactGet({
-    workspace: workspace ?? get().workspace ?? '',
-    id,
-    ...(version ? { version } : {}),
-  }),
-  // openArtifactTab：产物预览（U1）—— 本地 HTTP 预览宿主 + 内嵌视图（WebContentsView）。
-  //
-  // 三条纪律（踩过就知道）：
-  //  ① 面板切换必须**同步**发生（在任何 await 之前）：调用方/getState 的读取依赖
-  //    「调完这个 action，激活标签已经是 web」（与 openInBrowserTab 同一条铁律）；
-  //  ② srcPath 用 artifact:<id>[@vN] 作为视图池身份：同一产物重复点 = 刷新/激活已有标签，
-  //    不会每点一次多一个；latest 与钉住版本并存（见 lib/artifactTab.ts）；
-  //  ③ 失败不静默：用户点击必须看到 toast；quiet（后台自动打开）才安静失败。
-  //
-  // `opts.entry` 只改**打开哪个文档入口**，不改 srcPath 身份 —— 同一产物同一版本永远只有一条
-  // 标签，换入口 = 让那条视图换 URL（主进程按 srcPath 命中后导航，见 electron/embed.ts 的
-  // openEmbedTarget）。省略 entry 时沿用这条 srcPath 上次的入口：刷新 / 唤醒 / 重开都会再走
-  // 一遍这个函数，不沿用就等于"静默跳回默认入口"。
-  openArtifactTab: async (id, opts) => {
-    const st = get()
-    const version = opts?.version && opts.version > 0 ? opts.version : undefined
-    const srcPath = artifactSrcPath(id, version)
-    const quiet = opts?.quiet === true
-    // activate=false：**原地刷新**后台标签。它会展开右栏并抢激活标签，
-    // 用户正在看对话时被掀开面板就是另一种"体验问题"。已有标签的导航不依赖它。
-    const activate = opts?.activate !== false
-    const wantedEntry = String(opts?.entry ?? st.artifactViewMeta[srcPath]?.entry ?? '').trim()
-    if (activate) st.focusBrowserForPreview() // ①
-    const fail = (msg: string) => {
-      if (!quiet) st.showToast(msg, 'error')
-      return { ok: false, error: msg }
-    }
-    try {
-      const d = bridge
-      if (!d?.embedOpenTarget) return fail(i18nT('common.browserUnsupported'))
-      const ws = st.workspace ?? ''
-      // 预览宿主按工作区隔离（R1）：没有工作区就没有版本库，别把空串发下去换一个
-      // "产物不存在"的误导性错误。
-      if (!ws) return fail(i18nT('artifacts.page.previewFail').replace('{err}', 'workspace is empty'))
-      // session_id 随 URL 绑定（§6.8）：预览宿主按 sid 分域存视图 —— 丢 sid 就只能按
-      // "当前激活会话"猜，后台会话的产物永远唤醒不回来。
-      const previewOnce = (entry: string) => transport.artifactPreview({
-        workspace: ws,
-        id,
-        ...(version ? { version } : {}),
-        ...(entry ? { entry } : {}),
-        session_id: st.activeSessionId,
-      })
-      const r = await previewOnce(wantedEntry)
-      if (!r.ok || !r.url) {
-        // 错误码优先（§6.7）：VERSION_GONE 与"产物不存在"要给不同的说法。
-        const base = r.code === 'VERSION_GONE'
-          ? i18nT('artifacts.page.previewGone')
-          : i18nT('artifacts.page.previewFail')
-        return fail(base.replace('{err}', r.error ?? ''))
-      }
-      // ② 标题/版本记在 store（标签栏只认这份，不吃页面自己的 <title>）。
-      const shownVersion = version ?? (Number(r.version ?? 0) || 0)
-      const sid = st.activeSessionId ?? ''
-      set((s) => ({
-        artifactViewMeta: {
-          ...s.artifactViewMeta,
-          // 标题缺省时**沿用**上一次的：唤醒/重开都不带 title，写成空串会让标签名退化成
-          // "产物/Artifact"（webSurface 的 title() 先看列表、再看这里）。
-          // 但"上一次"之前先问**当前列表**（artifacts.items）：用户改名后 meta 里是旧名字，
-          // 只靠 `?? 上次` 会把旧名字一直钉在 meta 上；列表比 meta 新，顺序不能反过来。
-          // （`||` 而不是 `??`：显式传空串 title 也是"没有标题"，不该覆盖成空。）
-          // entry 显式写（含空串）：回到默认入口也是一次真实的选择，不能靠"键不存在"表达。
-          [srcPath]: {
-            title: opts?.title?.trim()
-              || s.artifacts.items.find((it) => it.id === id)?.title?.trim()
-              || s.artifactViewMeta[srcPath]?.title
-              || '',
-            version: shownVersion,
-            ...(r.versionId ? { versionId: r.versionId } : {}),
-            entry: wantedEntry,
-          },
-        },
-        ...(sid ? { lastPreviewSrcPath: { ...s.lastPreviewSrcPath, [sid]: srcPath } } : {}),
-      }))
-      const res = await d.embedOpenTarget(r.url, { sid: st.activeSessionId ?? '', activate, srcPath })
-      if (!res?.ok) return fail(i18nT('artifacts.page.previewFail').replace('{err}', res?.error ?? ''))
-      return { ok: true }
-    } catch (e) {
-      return fail(i18nT('artifacts.page.previewFail').replace('{err}', e instanceof Error ? e.message : String(e)))
-    }
-  },
-  forwardPreviewEval: async (ev) => {
-    const st = get()
-    // src_path 缺失的老桥 → 用"用户眼前那个产物标签"兜底（唯一候选才算，见 lastPreviewSrcPath）。
-    const srcPath = String(ev.src_path ?? '') || st.lastPreviewSrcPath[st.activeSessionId ?? ''] || ''
-    if (!srcPath) {
-      send({ type: 'artifact_cmd_preview_eval_result', payload: { id: ev.id, error: 'src_path missing' } })
-      return
-    }
-    const r = await evalInPreview(srcPath, String(ev.expr ?? ''))
-    send({
-      type: 'artifact_cmd_preview_eval_result',
-      payload: { id: ev.id, ...(r.ok ? { value: r.value ?? null } : { error: r.error ?? 'evaluate failed' }) },
-    })
-  },
-  forwardPreviewShot: async (ev) => {
-    const st = get()
-    // full_page 走主进程的 CDP captureBeyondViewport（D1）；selector 对整页无意义，
-    // 这里不再量 rect，避免 main 的「fullPage 与 rect 互斥」闸把正常请求拒掉。
-    const fullPage = ev.full_page === true
-    const srcPath = String(ev.src_path ?? '') || st.lastPreviewSrcPath[st.activeSessionId ?? ''] || ''
-    if (!srcPath) {
-      send({ type: 'artifact_cmd_preview_shot_result', payload: { id: ev.id, error: 'src_path missing' } })
-      return
-    }
-    // selector → rect：在**页面内**量（渲染层拿不到预览页的 DOM），再交给主进程截图。
-    // 量不到（元素没了）就退回可视区截图 —— 一张能看的图比"截图失败"有用。
-    let rect: { x: number; y: number; width: number; height: number } | undefined
-    if (ev.selector && !fullPage) {
-      const q = JSON.stringify(String(ev.selector))
-      const rr = await evalInPreview(
-        srcPath,
-        `(function(){var e=document.querySelector(${q});if(!e)return null;var r=e.getBoundingClientRect();return {x:r.left,y:r.top,width:r.width,height:r.height}})()`,
-      )
-      if (rr.ok && rr.value && typeof rr.value === 'object') {
-        const v = rr.value as Record<string, unknown>
-        rect = { x: Number(v.x ?? 0), y: Number(v.y ?? 0), width: Number(v.width ?? 0), height: Number(v.height ?? 0) }
-      }
-    }
-    // 截图同样带一次唤醒重试：休眠视图的 capturePage 会回空图/找不到视图（C 流在
-    // main.ts 里对「池里没有条目」回 no matching preview view），先重开标签再截一次。
-    // sid 一起传（§6.8）：同一 srcPath 在两个会话里各有一块视图，只按 srcPath 截会串台。
-    const capSid = st.activeSessionId ?? ''
-    const captureOnce = async (): Promise<ArtifactCaptureReply> => {
-      try {
-        return await transport.artifactCapture({
-          srcPath,
-          ...(capSid ? { sid: capSid } : {}),
-          ...(fullPage ? { fullPage: true } : {}),
-          ...(rect ? { rect } : {}),
-        })
-      } catch (e) {
-        return { ok: false, error: e instanceof Error ? e.message : String(e) }
-      }
-    }
-    let r = await captureOnce()
-    if (!r.ok && String(r.error ?? '').includes(NO_PREVIEW_VIEW)) {
-      const art = artifactIdOfSrc(srcPath)
-      if (art && (await get().openArtifactTab(art.id, { ...(art.version ? { version: art.version } : {}), quiet: true })).ok) {
-        r = await captureOnce()
-      }
-    }
-    send({
-      type: 'artifact_cmd_preview_shot_result',
-      payload: {
-        id: ev.id,
-        ...(r.ok
-          ? { data_url: r.dataUrl ?? '', width: r.width ?? 0, height: r.height ?? 0 }
-          : { error: r.error ?? 'capture failed' }),
-      },
-    })
-  },
-  exportArtifact: async (id, format, version) => {
-    const st = get()
-    const ws = st.workspace ?? ''
-    if (!ws) return { ok: false, error: 'workspace is empty' }
-    const r = await transport.artifactExport({ workspace: ws, id, format, ...(version ? { version } : {}) })
-    if (!r.ok || !r.path) {
-      const msg = r.code === 'UNSUPPORTED'
-        ? i18nT('artifacts.page.exportUnsupported')
-        : r.code === 'VERSION_GONE'
-          ? i18nT('artifacts.page.previewGone')
-          : i18nT('artifacts.page.exportFail').replace('{err}', r.error ?? '')
-      st.showToast(msg, 'error')
-      return { ok: false, error: r.error ?? msg }
-    }
-    // 有损转换（Markdown 外链图片等）如实说一句：用户以为"导出了全部"，打开发现少了图。
-    const warn = r.warnings && r.warnings.length ? `（${r.warnings.join('；')}）` : ''
-    st.showToast(i18nT('artifacts.page.exportDone').replace('{path}', r.path).replace('{warn}', warn), 'ok')
-    // 在访达/资源管理器里定位导出文件：导出是"要给用户拿去用的"，只说成功不指路等于没说。
-    void bridge?.showItemInFolder?.(r.path)
-    return { ok: true, path: r.path }
-  },
-  // fetchArtifactLint：一个版本的 tokens lint（D3-A Slice 6b）—— 每版只拉一次。
-  //
-  // 失败**不弹 toast**：lint 是后台的旁路检查，用户没主动要求"现在检查"时弹一个错误条
-  // 只会打断工作。失败落在 artifactLint 条目的 error 上，徽标显示一个紧凑的错误入口
-  // （title + 浮层里写原因 + 重试），这才是"如实说"的正确位置。
-  renameArtifact: async (id, title) => {
-    // workspace 必填：产物版本库在工作区里（`<ws>/.artifacts/`），bridge 缺它直接 BAD_REQUEST。
-    // 空工作区在这里就短路，别把空串静默发下去（那会变成一句「workspace 为空」的失败 toast）。
-    const workspace = get().workspace ?? ''
-    if (!workspace) return { ok: false, error: '没有工作区' }
-    const r = await transport.artifactRename({ workspace, id, title: title.trim() })
-    // 就地改标题，不重拉整页：重拉会把滚动位置与悬浮态打回原样（§14.15.6「局部更新」）。
-    if (r.ok) {
-      const clean = title.trim()
-      set((s) => ({ artifacts: { ...s.artifacts, items: s.artifacts.items.map((it) => (it.id === id ? { ...it, title: clean } : it)) } }))
-    }
-    return r
-  },
-  deleteArtifact: async (id, deleteFiles) => {
-    // 同上：只删**当前**工作区的这条产物，不跨工作区、不落到全局目录。
-    const workspace = get().workspace ?? ''
-    if (!workspace) return { ok: false, error: '没有工作区' }
-    const r = await transport.artifactDelete({ workspace, id, deleteFiles: deleteFiles === true })
-    if (r.ok) {
-      set((s) => ({
-        artifacts: {
-          ...s.artifacts,
-          items: s.artifacts.items.filter((it) => it.id !== id),
-          total: Math.max(0, s.artifacts.total - 1),
-        },
-      }))
-    }
-    return r
-  },
-  // regenerateArtifactCover：用户点「重新生成封面」→ **强制**重拍（force=true 跳过读盘）。
-  // 不传 force 的话 bridge 会把已有封面原样回给我们，按钮看起来"点了没反应"。
-  regenerateArtifactCover: async (id) => {
-    const st = get()
-    const workspace = st.workspace ?? ''
-    if (!workspace) return { ok: false, error: '没有工作区' }
-    const item = st.artifacts.items.find((it) => it.id === id)
-    const version = item && item.latest > 0 ? item.latest : 0
-    const r = await transport.artifactCover({ workspace, id, ...(version > 0 ? { version } : {}), force: true })
-    if (!r.ok || !r.dataUrl) return { ok: false, ...(r.error ? { error: r.error } : {}) }
-    // 重拍之后旧图就是废的：清掉这个 id 的所有旧键（含失败记忆），再按新哈希写入。
-    artifactCoverDrop(id)
-    const hash = r.hash || item?.coverHash || ''
-    const gotVersion = r.version && r.version > 0 ? r.version : version
-    artifactCoverPut(`${id}@${hash}`, r.dataUrl, true)
-    set((s) => ({
-      artifacts: {
-        ...s.artifacts,
-        items: s.artifacts.items.map((it) => (it.id === id ? { ...it, coverHash: hash, coverVersion: gotVersion || it.latest } : it)),
-      },
-    }))
-    return { ok: true }
-  },
 
   // —— 链路 tab：trace ——
   // 拉取历史 trace 摘要列表（bridge 读事件日志按需投影；零新增存储）。
