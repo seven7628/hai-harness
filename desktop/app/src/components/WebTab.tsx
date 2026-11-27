@@ -22,11 +22,9 @@ import { embedRectOf } from '../lib/embedRect'
 import { artifactStalenessOf, artifactIdOfSrc } from '../lib/artifactTab'
 import { showNativeView, useDomOverlayOpen, useUiModalOpen } from '../lib/uiOverlay'
 import { useAppStore } from '../store/useAppStore'
-import { useBoardStore } from '../store/useBoardStore'
 import type { WebTabInstance } from '../store/useAppStore'
 import type { SurfaceRenderContext } from '../surfaces/types'
 import { bridge } from '../lib/bridge'
-import { ArtifactDesignPanel } from './ArtifactDesignPanel'
 
 // embedRectOf 已提到 lib/embedRect.ts（R08b：pdf 预览面板也要驱动同一个原生视图）。
 // 那段注释解释了为什么「量不到」必须返回 undefined 而不是钳成 80×80 —— 看它，别在这里重写。
@@ -89,41 +87,15 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   // R4：后台打开的标签未读点 + 右键菜单（原型 .pv-tab .dot / .ctx-menu）
   const urlRef = useRef<HTMLInputElement>(null)
 
-  // —— A1：LiveView 会话（计划 §16.1-8：data-live-view / data-live-state 也要挂在这里）——
-  //
-  // 判据是「这个标签的 srcPath 就是当前 live 会话的目标」：同一块板上 latest + pinned 可以
-  // 并存（Q6），所以不能只看「有会话」—— 那样两个标签都会被打上 LIVE。
-  const liveState = useBoardStore((s) => (s.live && s.live.target.srcPath === tab.srcPath ? s.live.state : undefined))
-  const liveViewId = useBoardStore((s) => (s.live && s.live.target.srcPath === tab.srcPath ? s.live.viewId : undefined))
-  // 崩溃面（§10 / L8）：只认**这个标签**对应条目的 crashed。按 viewId 优先、srcPath 兜底
+  // 崩溃面：只认**这个标签**对应条目的 crashed。按 viewId 优先、srcPath 兜底
   //（首帧还没拿到 viewId 时也能命中）。别的标签崩了不该影响这一页。
-  const crashedTarget = nav?.targets?.find((x) => (liveViewId ? x.id === liveViewId : false) || (tab.srcPath ? x.srcPath === tab.srcPath : false))
+  const crashedTarget = nav?.targets?.find((x) => (tab.viewId ? x.id === tab.viewId : false) || (tab.srcPath ? x.srcPath === tab.srcPath : false))
   const crashed = crashedTarget?.crashed === true
-  // 「打开中」：原生视图还没落定。骨架只在会话真的在跑时出现，普通网页标签不受影响。
-  const liveOpening = liveState === 'mounting' || liveState === 'loading' || liveState === 'reloading'
-  // 慢：超过 8s 还没落定就补一句「仍在加载…」+ 取消（§10.3：禁止静默等待）。
-  // 取消 = exitLive 回板（视图保活，下次进来还能接着看）。
-  const [liveSlow, setLiveSlow] = useState(false)
-  /**
-   * 崩溃面的「重载」：live 标签走会话（reloadLive 会推进状态机并留错误），
-   * 普通产物标签直接按 target 重载 —— 两条路都不新开标签（同一个 viewId）。
-   */
+  /** 崩溃面的「重载」：按 target 原地重载 —— 不新开标签（同一个 viewId）。 */
   const reloadCrashed = (): void => {
-    if (liveState) {
-      void useBoardStore.getState().reloadLive()
-      return
-    }
     const id = crashedTarget?.id ?? ''
     if (id) void bridge?.embedReloadTarget?.(id)
   }
-  useEffect(() => {
-    if (!liveOpening) {
-      setLiveSlow(false)
-      return
-    }
-    const timer = setTimeout(() => setLiveSlow(true), 8000)
-    return () => clearTimeout(timer)
-  }, [liveOpening])
 
   const browser = plugins.find((p) => p.id === 'browser')
   const enabled = browser?.status === 'enabled'
@@ -340,210 +312,6 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   const officeKit = useAppStore((s) => s.officeKit)
   const [kitHelpOpen, setKitHelpOpen] = useState(false)
   const kitMissing = officeKit?.available === false && isOfficeSourcePath(tab.srcPath)
-  // E4：产物标签钉住的版本落后于最新版 → 顶部横幅（"这一版不是最新的"+ 一键打开最新）。
-  // 判定是纯函数（lib/artifactTab.ts）：跟随 latest 的标签、库中查不到的产物、
-  // 非产物标签都返回 undefined —— 宁可不说，也不要瞎猜"过期"。
-  const artifacts = useAppStore((s) => s.artifacts)
-  const openArtifactTab = useAppStore((s) => s.openArtifactTab)
-  const stale = artifactStalenessOf(tab.srcPath, artifacts.items)
-  const artifactGone = useAppStore((s) => s.artifactGone)
-  const gone = !!(tab.srcPath && artifactGone[tab.srcPath])
-  const staleTitle = artifacts.items.find((it) => it.id === stale?.artifactId)?.title ?? '' 
-  // —— D0 设计模式（§17.11）：产物标签用**自己的**工具条（类型 / 版本 / 设计 / 刷新 / 导出）
-  //    取代地址栏。判据只有 srcPath 身份（lib/artifactTab）：普通网页永远走原来的导航条。 ——
-  const isArtifact = !!artifactIdOfSrc(tab.srcPath)
-  const designState = useAppStore((s) => (tab.srcPath ? s.artifactDesign[tab.srcPath] : undefined))
-  // 会话分域（§6.8）：设计态属于 (srcPath, sid)。别的会话在同一 srcPath 上留下的
-  // "已开启"绝不能在这个标签里显示 —— 两块视图是不同标签，状态也各算各的。
-  const design = designState && designState.sid === activeSessionId ? designState : undefined
-  // 按下态 = "想要"或"已确认"：等 inspector_enabled 的那 500ms 里按钮必须已经看起来是按下的，
-  // 否则用户会重复点（第二次点击被当成"退出"）。
-  const designOn = !!design && (design.wanted || design.enabled)
-  const toggleDesign = useAppStore((s) => s.toggleArtifactDesign)
-  const designInfo = useAppStore((s) => (tab.srcPath ? s.artifactSelectionInfo[tab.srcPath] : undefined))
-  // 版本号只认视图条目（打开预览时由 bridge 写入）：标签 srcPath 上的 `@vN` 是**钉住**
-  // 的版本，跟随时它会落后于 latest —— reload 要用"我现在看的这一版"。
-  const viewMeta = useAppStore((s) => (tab.srcPath ? s.artifactViewMeta[tab.srcPath] : undefined))
-  // —— 属性面板的可见性（Phase 5 收口）——
-  //
-  // **默认不渲染**，也不靠 CSS 藏半个屏：它不是常驻编辑器，而是"改文案/调样式"的一次
-  // 性工具面。入口只有两个，都在用户明确表达了"我要改这个元素"之后：
-  //   ① 页面工具条的「文本」工具（design_action text，phase tool/element）→ 展开 + 聚焦文案；
-  //   ② 右键菜单「改文案 / 改颜色 / 改字号」（context_action → artifactDesignFocus）→ 展开 + 聚焦该字段。
-  // 反向只有三条：切到 select/hand/comment/ask（页面发来的工具镜像）、选区被清空、面板自带的收起键。
-  //
-  // 为什么状态在 WebTab 而不是 store：它属于"这一块预览面的 UI"，切标签再回来重开一次
-  // 面板反而更意外；而 store 里已有的 artifactDesignFocus 是"要聚焦哪个字段"，两回事。
-  // 面板展开态按 artifactId 存：钉住版本改稿会关旧标签/开新标签（WebTab 重挂载），
-  // local state 会丢；按版本无关的 artifactId 存，发布成功后撤销面板还在。
-  const designPanelKey = artifactIdOfSrc(tab.srcPath ?? '')?.id ?? ''
-  const designPanelOpen = useAppStore((s) => (designPanelKey ? s.artifactDesignPanelOpen[designPanelKey] === true : false))
-  const setDesignPanelOpenStore = useAppStore((s) => s.setArtifactDesignPanelOpen)
-  const setDesignPanelOpen = useCallback((open: boolean) => {
-    if (designPanelKey) setDesignPanelOpenStore(designPanelKey, open)
-  }, [designPanelKey, setDesignPanelOpenStore])
-  const focusDesignField = useAppStore((s) => s.focusArtifactDesignField)
-  const designFocusReq = useAppStore((s) => (tab.srcPath ? s.artifactDesignFocus[tab.srcPath] : undefined))
-  const designUiAction = useAppStore((s) => (tab.srcPath ? s.artifactDesignUiAction[tab.srcPath] : undefined))
-  const consumeDesignUiAction = useAppStore((s) => s.consumeArtifactDesignUiAction)
-  /** 已消费到哪一条 design_action（毫秒时间戳）：同一条只处理一次。 */
-  const designActionAtRef = useRef(0)
-  /** 右键菜单的聚焦请求只认**新**的 nonce：切标签回来不该自己展开面板。 */
-  const designFocusNonceRef = useRef(designFocusReq?.nonce ?? 0)
-  /** 上一帧有没有选区：只在"有 → 没有"的那一刻收面板（页面重载时的瞬时清空不算）。 */
-  const hadSelectionRef = useRef(false)
-
-
-  // 显式退出设计（wanted/enabled 都落回 false）→ 面板跟着收：它没有独立存在的意义。
-  // 判据故意**不是** designOn：改稿会把设计态从 `artifact:<id>@vN` 搬到 `@vN+1`
-  // （moveArtifactState），那一帧 `designOn` 会瞬时为假 —— 拿它收面板等于"每发布一次
-  // 就关掉用户正在用的编辑器"。这里只认用户真的按了退出。
-  useEffect(() => {
-    if (!designState) return
-    if (designState.wanted || designState.enabled) return
-    setDesignPanelOpen(false)
-  }, [designState, setDesignPanelOpen])
-
-  // 右键菜单的三个「改…」：显式打开面板并聚焦对应字段（手动调整入口）。
-  useEffect(() => {
-    if (!designFocusReq) return
-    if (designFocusReq.nonce <= designFocusNonceRef.current) return
-    designFocusNonceRef.current = designFocusReq.nonce
-    setDesignPanelOpen(true)
-  }, [designFocusReq, setDesignPanelOpen])
-
-  // 选区被清空（页面发 selection_changed kind:none）→ 收面板：没有对象的属性面板是空壳。
-  // 用 1.2s 去抖，而不是"这一帧没有 info 就收"：发布/重开预览时 `inspector_ready` 会先
-  // 把 info 清空、再异步读回来（refreshDesignSelection），那一瞬的空值不是用户清掉了选区。
-  const designSrcPath = tab.srcPath ?? ''
-  const designInspector = design?.inspector ?? ''
-  useEffect(() => {
-    if (!designSrcPath) return
-    if ((designInfo?.count ?? 0) > 0) {
-      hadSelectionRef.current = true
-      return
-    }
-    if (!hadSelectionRef.current) return
-    // 页面正在重载/握手（发布新版本、切画板）：这一帧的空选区是流程本身，不是用户清空。
-    if (designInspector !== 'ready') return
-    const timer = setTimeout(() => {
-      // 超时后再确认一次：这段时间里选区可能已经回来了（发布后 inspector_ready →
-      // refreshDesignSelection 的窗口）。面板在没有 info 时本来就渲染 null，
-      // 所以这里等久一点只影响"状态标记"，用户看到的收起是即时的。
-      if ((useAppStore.getState().artifactSelectionInfo[designSrcPath]?.count ?? 0) > 0) return
-      hadSelectionRef.current = false
-      setDesignPanelOpen(false)
-    }, 1200)
-    return () => clearTimeout(timer)
-  }, [designInfo, designSrcPath, designInspector, setDesignPanelOpen])
-
-  // 页面工具条（design_action）→ 宿主动作。映射表就是契约，改一处要连着改
-  // artifacts/inspector.js 的注释与 e2e/native/artifact_design_host_e2e.cjs。
-  //
-  //   text       → 展开属性面板 + 聚焦文案（工具切到 text，或 text 工具点了元素）
-  //   select/hand/comment/ask → 收起属性面板（离开"改文案"这件事）
-  //   ask        → 页面内 Ask composer 的正文：**隐藏提交**（不开顶部输入条）；
-  //                没有正文的老页面（phase:'button'）才回到"打开 FocusView 的 Ask 输入条"
-  //   comment    → 打开 Ask 输入条 + 用评论正文自动提交一条（与手打 Ask 同一条管线）
-  //   reload     → 按当前版本/入口重开预览（同一个标签，不新建）
-  //   exit       → 退出设计模式（宿主是唯一能关掉注入的一方；工具条只发意图）
-  //   properties → 不在 store 的白名单里（状态胶囊已是纯展示）：老页面若还发这条，
-  //                宿主连队列都不进，不做任何事。
-  useEffect(() => {
-    if (!designUiAction || !tab.srcPath || !designOn) return
-    // at 去重：store 里的那条动作在被 consume 之前会跟着每次重渲染再进来一次。
-    if (designUiAction.at <= designActionAtRef.current) return
-    designActionAtRef.current = designUiAction.at
-    consumeDesignUiAction(tab.srcPath)
-    const p = designUiAction.payload
-    const str = (k: string): string => (typeof p[k] === 'string' ? (p[k] as string) : '')
-    const num = (k: string): number => (typeof p[k] === 'number' ? (p[k] as number) : Number(p[k]) || 0)
-    switch (designUiAction.action) {
-      case 'text':
-        setDesignPanelOpen(true)
-        focusDesignField(tab.srcPath, 'text')
-        break
-      case 'ask': {
-        // 页面内 Ask composer 提交（phase:'composer' + 非空 text）→ **不要**打开宿主顶部的
-        // BoardAsk：输入框已经在页面上、就贴在工具条上方，再把顶栏弹出来等于把用户的
-        // 注意力从"我要改的这块"拽到一屏之外（这就是用户报的那个 bug）。
-        //
-        // 改为"隐藏提交"：写一条草稿进 store，常驻挂载的 BoardAsk 消费它，走与手打 Ask
-        // **完全相同**的 submitInstruction 管线（prompt / run / toast 全复用）。
-        const text = str('text').trim()
-        setDesignPanelOpen(false)
-        if (!text) {
-          // 兼容老页面（phase:'button'：只有「用户点了 Ask」这个意图，没有正文）：
-          // 没有页面内输入框可填，只能回到打开顶部输入条的老行为。
-          useBoardStore.getState().setAskOpen(true)
-          break
-        }
-        useBoardStore.getState().setBoardAskDraft({
-          kind: 'ask',
-          text,
-          autoSubmit: true,
-          at: designUiAction.at,
-          selection: {
-            selector: str('selector'),
-            tag: str('tag'),
-            dataSrc: str('dataSrc'),
-            count: num('count'),
-            elementText: str('elementText'),
-          },
-          artifactId: str('artifactId'),
-          version: num('version'),
-        })
-        break
-      }
-      case 'comment': {
-        // 评论 = 一条带选区的 prompt，走与手打 Ask **同一条** submit 管线（见 BoardAsk）。
-        // 页面只给正文 + 选区身份；正文为空时不发（空评论不是请求）。
-        const text = str('text').trim()
-        setDesignPanelOpen(false)
-        if (!text) break
-        const board = useBoardStore.getState()
-        board.setAskOpen(true)
-        board.setBoardAskDraft({
-          kind: 'comment',
-          text,
-          autoSubmit: true,
-          at: designUiAction.at,
-          selection: {
-            selector: str('selector'),
-            tag: str('tag'),
-            dataSrc: str('dataSrc'),
-            count: num('count'),
-            elementText: str('elementText'),
-          },
-          artifactId: str('artifactId'),
-          version: num('version'),
-        })
-        break
-      }
-      case 'reload': {
-        // 重新加载当前产物预览：**保持**当前版本与入口（切板后的 entry 在 viewMeta 里），
-        // 身份不变 → 还是同一个标签、同一块视图（不新建标签）。
-        const ident = artifactIdOfSrc(tab.srcPath)
-        if (!ident) break
-        void openArtifactTab(ident.id, {
-          ...(ident.version ? { version: ident.version } : {}),
-          ...(viewMeta?.entry ? { entry: viewMeta.entry } : {}),
-          quiet: true,
-        })
-        break
-      }
-      case 'exit':
-        // 退出设计只有一个出口（页面工具条）；宿主负责真正关掉注入与设计态。
-        setDesignPanelOpen(false)
-        void toggleDesign(tab.srcPath)
-        break
-      default:
-        // select / hand / properties：页面自己的状态镜像，宿主最多收一下面板。
-        setDesignPanelOpen(false)
-        break
-    }
-  }, [designUiAction, tab.srcPath, designOn, consumeDesignUiAction, focusDesignField, openArtifactTab, viewMeta, toggleDesign, setDesignPanelOpen])
-
   // —— M6：地址栏跟随激活视图 URL（store 层已全局订阅 embed-nav；用户输入中不打断）——
   const navUrl = nav?.url ?? ''
   useEffect(() => {
@@ -570,9 +338,6 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
   return (
     <div
       className="file-preview"
-      data-live-view={liveState ? '1' : undefined}
-      data-live-state={liveState}
-      data-live-crashed={crashed ? '1' : undefined}
     >
       {/* 沉浸态出口：收起工具条后**必须**还留一个 ☰（否则再也调不回来）。
           预览（file://）整层都不要 —— 面板级标签上已经写着同一个文件名，再来一行是重复
@@ -598,7 +363,7 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
                   「如果是浏览器Tab，是不是就不需要这个头部了」「红线这一层完全没必要了」）。
                   预览的刷新收进标签右键菜单。
                 · 真网页（http/https，或还没开页）→ 保留完整导航（用户可自主输入地址）。 */}
-          {nativeViewMode && !toolbarHidden && !isPreviewUrl && !isArtifact && (
+          {nativeViewMode && !toolbarHidden && !isPreviewUrl && (
             <div className="browser-toolbar">
               <button className="bt-nav" onClick={() => onToggleTabs?.()} aria-label={t('rp.browser.hideTabs')} title={t('rp.browser.hideTabs')}>▴</button>
               <button className="bt-nav" disabled={!nav?.canGoBack} onClick={() => void bridge?.embedBack()} aria-label={t('browser.nav.back')} title={t('browser.nav.back')}>←</button>
@@ -627,39 +392,6 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
           {embeddedMode && aiActive && lastAction && <div className="btab-action mono">{lastAction}</div>}
           {/* R08d：降级横幅。放在 .browser-shot **之上**：原生视图的矩形由 embedRectOf(shotRef)
               量出，横幅占掉的高度会自动让视图下移（不会盖住横幅）。 */}
-          {gone && (
-            // 版本已被保留策略回收（§5.6）：宿主对这一版只会回 404，用户看到的是
-            // "页面坏了"。横幅把原因与出口说清楚（最新版仍然可用）。
-            <div className="office-kit-banner art-gone-banner" role="status">
-              <span className="okb-mark" aria-hidden="true">!</span>
-              <span className="okb-text">
-                {t('artifacts.tab.goneBanner').replace('{version}', String(artifactIdOfSrc(tab.srcPath)?.version ?? ''))}
-              </span>
-              <button
-                className="okb-link"
-                onClick={() => {
-                  const a = artifactIdOfSrc(tab.srcPath)
-                  if (a) void openArtifactTab(a.id, { title: staleTitle })
-                }}
-              >
-                {t('artifacts.tab.openLatest')}
-              </button>
-            </div>
-          )}
-          {stale && (
-            <div className="office-kit-banner art-stale-banner" role="status">
-              <span className="okb-mark" aria-hidden="true">!</span>
-              <span className="okb-text">
-                {t('artifacts.tab.staleBanner').replace('{old}', String(stale.version)).replace('{new}', String(stale.latest))}
-              </span>
-              <button
-                className="okb-link"
-                onClick={() => void openArtifactTab(stale.artifactId, { version: stale.latest, title: staleTitle })}
-              >
-                {t('artifacts.tab.staleOpenLatest').replace('{n}', String(stale.latest))}
-              </button>
-            </div>
-          )}
           {kitMissing && isPreviewUrl && (
             <div className="office-kit-banner" role="status">
               <span className="okb-mark" aria-hidden="true">!</span>
@@ -690,7 +422,7 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
           )}
           <div className="browser-shot" ref={shotRef}>
             {crashed ? (
-              /* 崩溃面（§10 / L8）：原生视图已 hidden（见上面的可见性 effect），这块 DOM 才盖得住。
+              /* 崩溃面：原生视图已 hidden（见上面的可见性 effect），这块 DOM 才盖得住。
                  role=alert 只在首次出现播报（重试后不重复：crash 状态清掉才会重新挂载）。
                  「重载」= 同一个 viewId 原地重建，标签身份不变（不新开标签）。 */
               <div className="live-crash" role="alert" data-live-crash="1">
@@ -708,40 +440,7 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
                   >
                     {t('bd.live.reload')}
                   </button>
-                  {/* 「回画板」只在真的有板可回时出现：普通产物标签没有 Board，给一个点不动的
-                      按钮比不给更糟。 */}
-                  {liveState ? (
-                    <button
-                      type="button"
-                      className="hai-toolbar-btn"
-                      data-live-back="1"
-                      onClick={() => useBoardStore.getState().returnToBoard()}
-                    >
-                      {t('bd.live.crashedBack')}
-                    </button>
-                  ) : null}
                 </div>
-              </div>
-            ) : liveOpening ? (
-              /* 打开中：骨架 + 顶部 indeterminate 细进度条。视图此时还 hidden（did-finish-load
-                 之前不 show），所以这块 DOM 就是用户看到的全部 —— 不许是纯白。 */
-              <div className="live-skeleton" data-live-skeleton="1" aria-busy="true" aria-live="polite">
-                <div className="live-progress" aria-hidden="true" />
-                <div className="live-skeleton-bar" aria-hidden="true" />
-                <div className="live-skeleton-bar short" aria-hidden="true" />
-                {liveSlow ? (
-                  <>
-                    <div className="live-skeleton-note">{t('bd.live.stillLoading')}</div>
-                    <button
-                      type="button"
-                      className="hai-toolbar-btn"
-                      data-live-cancel="1"
-                      onClick={() => useBoardStore.getState().returnToBoard()}
-                    >
-                      {t('bd.live.cancel')}
-                    </button>
-                  </>
-                ) : null}
               </div>
             ) : embedLive ? (
               // M5：实时视图 = 原生 WebContentsView 本体（覆盖本容器），DOM 只留占位/空态。
@@ -763,18 +462,6 @@ export function WebTab({ tab }: SurfaceRenderContext<WebTabInstance>) {
               </div>
             )}
           </div>
-          {/*
-            Design Mode 的**宿主 chrome 只有这一块临时面板**，没有常驻 dock：
-            · 类型 / 版本 / 画板 / lint / 退出设计 全在页面内的悬浮工具条上
-              （artifacts/inspector.js，用户口径「Design 模式只保留页面内 toolbar」）；
-            · 宿主只在用户选了「文本」工具（或右键菜单点了「改文案/改颜色/改字号」）时
-              才挂这块紧凑面板，≤320px，收起时**连 DOM 都不存在**；
-            · 它放在 `.browser-shot` 之后：原生视图的矩形由 embedRectOf(shotRef) 量，
-              面板占掉的底部高度会让视图自动缩短，不会被视图盖住。
-          */}
-          {designOn && isArtifact && tab.srcPath && designPanelOpen && !toolbarHidden ? (
-            <ArtifactDesignPanel srcPath={tab.srcPath} onClose={() => setDesignPanelOpen(false)} />
-          ) : null}
         </>
       )}
     </div>

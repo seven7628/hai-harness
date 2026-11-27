@@ -94,8 +94,6 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
   }
   const openCron = useAppStore((s) => s.openCron)
   const openArtifacts = useAppStore((s) => s.openArtifacts)
-  // 产物未读总数（§20.3）：别的会话发布过、用户还没进过管理页。
-  const artifactUnreadCount = useAppStore((s) => Object.keys(s.artifactUnread ?? {}).length)
   const openSettings = useAppStore((s) => s.openSettings)
   const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace)
   const toggleWorkspacePin = useAppStore((s) => s.toggleWorkspacePin)
@@ -772,8 +770,6 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
               <button className="nav-item" aria-label={t('left.artifacts')} onClick={() => openArtifacts()}>
                 <LayersIcon size={15} />
                 <span className="nav-label">{t('left.artifacts')}</span>
-                {/* §20.3：别的会话发布过产物 → 这里一个小点（不抢视线、不掀面板）。 */}
-                {artifactUnreadCount > 0 && <span className="nav-unread" aria-label={t('left.artifactsUnread').replace('{n}', String(artifactUnreadCount))} />}
               </button>
               <button className="nav-item" aria-label={t('left.skills')} onClick={openSkills}>
                 <Sparkles />
@@ -860,7 +856,6 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
           <div className="rail-bottom">
             <button className="rbtn" data-tip={`${t('left.artifacts')} · ⌘⇧A`} onClick={() => { toggleLeft(); openArtifacts() }} aria-label={t('left.artifacts')}>
               <LayersIcon size={15} />
-              {artifactUnreadCount > 0 && <span className="nav-unread" />}
             </button>
             <button className="rbtn" data-tip={t('left.skills')} onClick={() => { toggleLeft(); openSkills() }} aria-label={t('left.skills')}><Sparkles /></button>
             <button className="rbtn" data-tip={t('left.cron')} onClick={() => { toggleLeft(); openCron() }} aria-label={t('left.cron')}><Clock /></button>

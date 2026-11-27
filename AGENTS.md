@@ -57,14 +57,14 @@ Rules that keep the client coherent:
 
 ## 4. Left rail: one information architecture
 
-The rail is not "a session list". It carries seven object types:
-**agents & groups · workspaces · sessions · canvas sessions · background tasks · plugin projects ·
+The rail is not "a session list". It carries six object types:
+**agents & groups · workspaces · sessions · background tasks · plugin projects ·
 artifacts/skills/cron/settings**.
 
 Hard rules (they were all violated at some point, each with a user-visible bug):
 
 1. **One scroll owner.** Exactly one `overflow-y: auto` in the rail (`.proj-list`). Groups that expand
-   (agents, plugins, canvas sessions) expand **inline in that scroller** — never a second scrollbar
+   (agents, plugins) expand **inline in that scroller** — never a second scrollbar
    (`.hub-side` used to have its own 38vh scroller; wheel over it felt "stuck" at the boundary).
 2. **Sticky workspace headers.** The workspace row sticks while its sessions scroll under it; the next
    workspace pushes the previous one out (no floating overlay).
@@ -75,32 +75,25 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
    state; a reload lost them.)
 5. **A new object type is a collapsible group, not a new vertical section.** This is the single rule that
    keeps the rail from growing unboundedly.
-6. **Canvas sessions are a subgroup, default collapsed**, keyed by `canvas_artifact`; they must not consume
-   the compact 5-slot budget of ordinary project sessions.
-7. **Keyboard/browse:** the tree is `role=tree` with `aria-expanded`; ↑↓ move, ←→ collapse/expand,
+6. **Keyboard/browse:** the tree is `role=tree` with `aria-expanded`; ↑↓ move, ←→ collapse/expand,
    Home/End jump. Session switching is a high-frequency action; mouse-only is a regression.
-8. **The workspace tree is the rail's root content — upper drawers give way.** Plugin / artifact-session
+7. **The workspace tree is the rail's root content — upper drawers give way.** Plugin / artifact-session
    groups are collapsible drawers whose body **scrolls inside itself** (`max-height` + `overflow-y`), open
    **one at a time** (accordion), and the tree keeps a hard floor (`.proj-list { min-height: min(160px, 30vh) }`).
    Two drawers open at once is the structural cause of "the workspace got squeezed out"; CSS caps alone
    do not prevent it.
 
-## 5. Canvas sessions (the ownership model)
+## 5. Artifact platform (Open Artifact)
 
-One artifact = one session. `artifactId → session` bindings live in
-`desktop/bridge/canvas_sessions.go` (`~/.go-code/canvas_sessions.json`).
+产物平台（`platform/` + `desktop/app/electron/platform/` + Shell 的 9 种类型）是产物的唯一形态；
+旧的版本库 / Board / Whiteboard / Design Mode / 画布会话已删除（2026-11，P2 清理）——不要在
+`artifacts/`、`artifact_*` 工具或 `board`/`canvas` 命令上再建任何东西。
 
-- Send with `askTo(sid, text)` / resolve with `canvasSessionFor(artifactId, …)` — **never** borrow the
-  user's `activeSessionId` (that was the bug: canvas prompts landed in a project chat).
-- Canvas sessions are ordinary sessions: full global settings (model/tools/skills/MCP), no reduced profile.
-- Deleted session / removed workspace ⇒ the binding self-heals on next use (`created`, `replaced` in the reply).
-- Agent element-level edits go through **`artifact_edit`** (source + `baseVersion`); `artifact_design_apply`
-  does **not** exist as an agent tool.
-- Pinned board nodes are rebased **only** when the publish originates from the canvas Ask (`agentBusy`);
-  every other publish keeps G4 (drop cover + soft note, never silently move the pin).
-- **视图池是 LRU 的（`MAX_LIVE`，每窗口）**：超限淘汰最久没用的**视图**，标签一个都不消失；切回该标签
+- 一个产物 = 一个文件夹（`~/OpenArtifact/...`），记录在 daemon 里；宿主只经 `platform` 适配器说话，
+  **不写 `switch(type)`**（能力来自 daemon 的 `tools.list`）。
+- 视图池是 LRU 的（`MAX_LIVE`，每窗口）：超限淘汰最久没用的**视图**，标签一个都不消失；切回该标签
   时按 `artifactId` 重新开票加载（`platform:reopen`，`tabArtifact` 必须保留）。`leaveLosesWork` 是唯一
-  红线 —— Shell 说关掉会丢工作的视图永远不淘汰；其余按「已保存/只读 → 没报到状态 → 自动保存中」三档挑。
+  红线 —— Shell 说关掉会丢工作的视图永远不淘汰。
 - **原生视图的坑位靠常驻低频兜底量测**（`ArtifactSurface` 的 150ms `getBoundingClientRect`，只在变化时下发）：
   ResizeObserver 只认尺寸不认 transform，拖动分隔条时布局可能在指针抬起后才提交，后台/被遮挡窗口还会
   暂停 rAF —— 只靠「事件 + 有界观察窗」一定会出现「开一会儿再拖，产物页不跟」。
@@ -108,16 +101,16 @@ One artifact = one session. `artifactId → session` bindings live in
   `#1a1a19`，且类型编辑器（slides/sheets/whiteboard…）是**独立端口**上的 cross-origin iframe，自定义属性
   不跨文档继承。所以 `artifact-view.ts` 的 palette 必须同时：改 `--oa-preboot-canvas` + 给 `html, body`
   一条 `!important` 底色，并逐帧（`framesInSubtree`）注入同一批变量。
+- 产物的 owner 常常是**项目会话**：打开产物时按需冷恢复它并 `session.attach`（否则 HAI 永远 Offline），
+  永不把它绑成产物会话（`Ensure` 只认 registry）。
 
 ## 6. Verification map
 
 | Change | Run |
 |---|---|
-| Rail / navigation | `cd desktop/app && node scripts/test-canvas-session.mjs && node scripts/test-board.mjs` |
-| Board / canvas / Ask | `npm run test:board-ask`, `test:board-store`, `test:board-ops`, `test:board-generate`, `test:whiteboard` |
-| Canvas session contract | `go test ./desktop/bridge/ -run TestCanvasSession`, `go test ./desktop/bridge/ -run TestDeleteSession` |
-| Board tools (Go) | `go test ./artifacts/ ./tools/builtin/ -run 'Board|Artifact'` |
-| Native e2e (needs a build) | `npm run e2e:workbench-board-ask:native` |
+| Rail / navigation | `cd desktop/app && npm run e2e:platform:native` |
+| 产物视图布局 / 主题 / LRU | `npm run e2e:platform-layout:native`, `npm run e2e:platform-lru:native`, `npm run e2e:platform-real:native` |
+| Skills 分发 / 退役 | `go test ./desktop/bridge/ -run 'Skill|Sync|Retire'` |
 | Artifact platform (Open Artifact) | `go test ./platform/... && go test ./desktop/bridge/ -run 'Platform'`, `cd desktop/app && npm run test:platform`, `npm run e2e:platform:native` (real daemon: `npm run e2e:platform-real:native`) |
 
 Environment caveats: this repo's full `go test ./desktop/bridge/` expects macOS Seatbelt, `fsnotify`, and

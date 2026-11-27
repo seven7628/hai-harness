@@ -6,7 +6,6 @@ import CenterPanel from './components/CenterPanel'
 import RightPanel from './components/RightPanel'
 import Statusbar from './components/Statusbar'
 import SkillsPage from './components/SkillsPage'
-import ArtifactsPage from './components/ArtifactsPage'
 import { PlatformLibraryPage } from './components/library/PlatformLibraryPage'
 import CronPage from './components/CronPage'
 import CronRunsPage from './components/CronRunsPage'
@@ -669,7 +668,7 @@ export default function App() {
       {inCron && (cronDetailOpen ? <CronRunDetailPage /> : cronRunsJob ? <CronRunsPage /> : <CronPage />)}
       {/* Artifacts 是**条件挂载**（不像 SkillsPage 常驻靠 CSS 显隐）：它的封面预取与事件
           订阅只在页内需要 —— 常驻会让每个会话背后都挂着一份网格。 */}
-      {inArtifacts && (bridge?.platform?.enabled ? <PlatformLibraryPage /> : <ArtifactsPage />)}
+      {inArtifacts && <PlatformLibraryPage />}
       {!hubOpen && hubAlerts.length > 0 ? (
         <button className="hub-global-alert" onClick={openHub} title={hubAlerts[0].message || hubAlerts[0].code}>
           <span className={`hub-alert-dot ${hubAlerts[0].severity ?? 'warning'}`} />

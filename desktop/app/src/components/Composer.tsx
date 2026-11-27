@@ -18,7 +18,6 @@ import './runtime/prompt/caps.css'
 import TodoPanel from './TodoPanel'
 import { useT } from '../i18n'
 import { shortReason } from '../lib/shortReason'
-import { chipLocationOf } from '../lib/artifactSelection'
 import {
   adoptInputHistory, findHistoryImages, historyDirection, historyItem, imageFingerprints, imageKey,
   inputHistoryScope, mergeInputHistories, readInputHistory, recallNewer, recallOlder,
@@ -41,18 +40,6 @@ const EFFORTS = [
   { key: 'xhigh', label: 'XHigh' },
   { key: 'max', label: 'Max' },
 ]
-
-// 设计模式的快捷动作（§17.11）：有选区 chip 时出现在输入框上方。
-// 点击**只做两件事** —— 把模板填进输入框、聚焦；绝不自动发送（用户还得自己补"改成什么"，
-// 否则 agent 只能猜）。`prev || text` 的语义：输入框已有内容就不覆盖（用户可能正在写）。
-const ARTIFACT_QUICK_ACTIONS = [
-  { label: 'artifacts.design.quick.text', prompt: 'artifacts.design.quick.text.prompt' },
-  { label: 'artifacts.design.quick.color', prompt: 'artifacts.design.quick.color.prompt' },
-  { label: 'artifacts.design.quick.spacing', prompt: 'artifacts.design.quick.spacing.prompt' },
-  { label: 'artifacts.design.quick.font', prompt: 'artifacts.design.quick.font.prompt' },
-  { label: 'artifacts.design.quick.layout', prompt: 'artifacts.design.quick.layout.prompt' },
-  { label: 'artifacts.design.quick.explain', prompt: 'artifacts.design.quick.explain.prompt' },
-] as const
 
 // 斜杠命令（/ 前缀即命令）：/技能名 → 加载技能；/summary → 压缩；/clear → 清空上下文；
 // /reload_skills → 重扫 .agents/skills + .go-code/skills 技能注册表（无需重启）。
@@ -305,10 +292,6 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   // 图片附件（模型支持图片输入时允许上传；随消息一起发送，块结构对齐 ask_batch image 块）
   const [draftAttachments, setDraftAttachments] = useState<Record<string, QueuedContent[]>>({})
   const attachments = draftAttachments[draftKey] ?? NO_ATTACHMENTS
-  // 预览选区 chips（S1）：真值在 store（右栏预览是另一棵组件树），这里只渲染与删。
-  const artifactChips = useAppStore((s) => s.artifactChips)
-  const removeArtifactChip = useAppStore((s) => s.removeArtifactChip)
-  const chipGone = useAppStore((s) => s.artifactChipGone)
   // 插件引用的来源 chips（与上面几份草稿同构：按 draftKey 分域，切会话各自恢复）。
   const [draftQuotes, setDraftQuotes] = useState<Record<string, DraftQuote[]>>({})
   const quotes = draftQuotes[draftKey] ?? NO_QUOTES
@@ -349,24 +332,6 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   // 拖拽内容类型（提示文案按内容区分：图片 → 内联张数；文档 → @引用；混合 → 两者都可能）
   const [dragKind, setDragKind] = useState<'image' | 'doc' | 'mix'>('doc')
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  // 设计模式：Inspector 里按 Enter（`design_focus_composer`）→ 聚焦输入框（§5.4）。
-  // 订阅时间戳而不是布尔：同一秒连按两次也必须触发（布尔第二次不变 → 不重渲染 → 不聚焦）。
-  const focusComposerAt = useAppStore((s) => s.focusComposerAt)
-  useEffect(() => {
-    if (focusComposerAt) textareaRef.current?.focus()
-  }, [focusComposerAt])
-  // 设计模式快捷动作（§5.3 / §17.11）：点一下只做两件事 —— 把模板填进输入框、聚焦，
-  // **不自动发送**。输入框已有内容就不覆盖（`prev || prompt`）：用户可能正写到一半。
-  const applyArtifactQuick = (prompt: string) => {
-    setText((prev) => prev || prompt)
-    requestAnimationFrame(() => {
-      const el = textareaRef.current
-      if (!el) return
-      el.focus()
-      const n = el.value.length
-      el.setSelectionRange(n, n) // 光标落在模板末尾：用户接着写"改成什么"
-    })
-  }
   // ↑/↓ 历史浏览状态（null = 没在浏览）。用 ref 而不是 state：它只影响键盘判定与
   // 当前文本，不直接渲染任何东西，避免每次 ↑ 都多一次无意义的渲染。
   // shown = 回填后的实际状态签名。effect 只在「当前状态 ≠ 选中项」时退出历史模式 ——
@@ -1560,7 +1525,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
             )}
           </div>
         )}
-        {(docRefs.length > 0 || quotes.length > 0 || artifactChips.length > 0) && (
+        {(docRefs.length > 0 || quotes.length > 0) && (
           <div className="attach-strip" role="list" aria-label={t('composer.attach.strip')}>
             {/* 文档附件：文件名 + 大小 + 移除（不复制，仅记路径 → 发送时进 @引用）。
                 size < 0 = stat 不可用，显示 — 而不是假造 0B。 */}
@@ -1576,35 +1541,6 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                 >×</button>
               </div>
             ))}
-            {/* 预览里的选区（S1）：chip 只表示"我要引用这个元素/这段文本"，正文由 bridge 在
-                发送时统一注入 <selection>（D7：前端永远不拼正文，否则重试/队列/回放各拼一遍）。
-                × 删 chip 会立刻把**剩下的全量**重报给 bridge —— 用户删掉的选区不能再被注入。 */}
-            {artifactChips.map((c) => { const gone = !!chipGone[c.key]; const loc = chipLocationOf(c); return (
-              <div
-                className={`attach-chip doc-chip artifact-chip${gone ? ' gone' : ''}`}
-                role="listitem"
-                key={c.key}
-                data-artifact-chip={c.artifactId}
-                data-gone={gone ? '1' : undefined}
-                // tooltip 三行（§5.3）：chip 文案 / 来源 `文件:行` / **隐私提示**。
-                // 隐私那行不是装饰：选中内容（HTML、样式、源码片段）会真的发出去，用户有权先知道。
-                title={[
-                  c.label,
-                  loc.page ? (loc.line > 0 ? t('artifacts.design.chip.page').replace('{page}', loc.page).replace('{line}', String(loc.line)) : loc.page) : '',
-                  gone ? t('artifacts.selection.goneHint') : t('artifacts.selection.hint'),
-                  t('artifacts.design.privacy.hint'),
-                ].filter(Boolean).join('\n')}
-              >
-                <span className="doc-chip-name">{c.label}</span>
-                {c.version > 0 && <span className="doc-chip-size">v{c.version}</span>}
-                <button
-                  className="attach-x"
-                  onClick={() => removeArtifactChip(c.key)}
-                  aria-label={t('artifacts.selection.remove')}
-                  title={t('artifacts.selection.remove')}
-                >×</button>
-              </div>
-            )})}
             {/* 插件面板引用进来的文本（composer.quote）：只标来源，**不重复正文**
                 （正文已经在输入框里，用户可以照常编辑）。× 只摘 chip、不动正文 ——
                 删用户可能已经改过的文字比留一个多余的标更糟。 */}
@@ -1624,24 +1560,6 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                   title={t('composer.quote.remove')}
                 >×</button>
               </div>
-            ))}
-          </div>
-        )}
-        {/* 快捷动作（§17.11）：有选区 chip 时才出现，就在输入框上方 —— 用户刚选完元素，
-            下一步几乎总是"改文案/换颜色/调间距"中的一件。只填模板 + 聚焦，不发送。 */}
-        {artifactChips.length > 0 && (
-          // aria-label 说"这组按钮是什么"，不是"设计模式开关"：快捷动作只填模板，
-          // 用开关的名字会让读屏用户以为点了会进设计模式。
-          <div className="attach-strip artifact-quick" role="toolbar" aria-label={t('artifacts.design.quick')}>
-            {ARTIFACT_QUICK_ACTIONS.map((a) => (
-              <button
-                type="button"
-                key={a.label}
-                className="attach-chip doc-chip artifact-quick-btn"
-                onClick={() => applyArtifactQuick(t(a.prompt))}
-              >
-                <span className="doc-chip-name">{t(a.label)}</span>
-              </button>
             ))}
           </div>
         )}

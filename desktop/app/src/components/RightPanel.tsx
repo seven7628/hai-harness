@@ -13,8 +13,6 @@ import { FilePreviewTab } from './FilePreview'
 import { EditorConfirm } from './EditorConfirm'
 import { fileUrlToPath } from '../lib/filePaths'
 import { artifactIdOfSrc } from '../lib/artifactTab'
-import { createCanvas } from '../lib/boardCreate'
-import { escLayerOf, isLiveActive, liveBadgeOf } from '../lib/liveView'
 import { activeTabOf, pluginEntrySpec } from '../lib/rightPanel'
 import { getSurface, subscribeSurfaces } from '../surfaces/registry'
 import { SurfaceBoundary, SurfaceTombstone } from '../surfaces/SurfaceBoundary'
@@ -32,12 +30,6 @@ import { isEditorEnabled } from '../lib/editorState'
 import { useLang, useT } from '../i18n'
 import { bridge } from '../lib/bridge'
 import { OVERLAY_SELECTOR, useUiModalOpen } from '../lib/uiOverlay'
-import { useWhiteboardStore } from '../store/useWhiteboardStore'
-import WhiteboardPage from './whiteboard/WhiteboardPage'
-import { GridIcon, SparkleIcon } from './whiteboard/icons'
-import { useBoardStore } from '../store/useBoardStore'
-import BoardPage from './board/BoardPage'
-import BoardAsk from './board/BoardAsk'
 
 // Tab 分两段：主段 = 会话工作流核心（链路 · 变更）；辅段 = 预览工具（文件 · 网页）。
 // 这里**没有**「任务」tab（2026-10 用户拍板退役）：子智能体/异步 Bash 就是另一个会话，
@@ -202,24 +194,7 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   const setRightExpanded = useAppStore((s) => s.setRightExpanded)
   const toggleRight = useAppStore((s) => s.toggleRight)
   const setRightMaximized = useAppStore((s) => s.setRightMaximized)
-  // 白板是右栏的一种「整页形态」（规格 §8：不新增 RightTab kind，因此标签持久化一行不动）。
-  const whiteboardOpen = useWhiteboardStore((s) => s.open)
-  // Board 与白板同一种「整页形态」，两者互斥（打开一个时另一个在 store 里被关掉）。
-  const boardOpen = useBoardStore((s) => s.open)
-  // 双击节点进过产物标签后 Board 收起：右栏顶部要给一个明确的回路（计划 §11.1）。
-  // A0 起判据是 **live 会话**（`!!s.live` 且未 closed），不再是 `focusedNodeId`：
-  // 后者只记"进过哪个节点"，关标签/关板时没人清它，于是会出现"标签已经没了、返回条
-  // 还在"（G3）。会话是唯一真值：标签被关会把它收尾成 closed（见 closeTabNow 的通知）。
-  const liveSession = useBoardStore((s) => s.live)
-  const liveState = liveSession?.state
-  const liveBadge = liveBadgeOf(liveState)
-  const boardFocused = isLiveActive(liveState)
-  // 属性面板的展开态在 store 里（键 = artifactId，与版本无关）：A3 的 Esc 分层要按它先收面板。
-  const liveArtifactId = liveSession?.target.artifactId ?? ''
-  const liveDesignPanelOpen = useAppStore((s) => (liveArtifactId ? s.artifactDesignPanelOpen[liveArtifactId] === true : false))
   const uiModalOpen = useUiModalOpen()
-  const boardAskOpen = useBoardStore((s) => s.askOpen)
-  const artifactDesignMap = useAppStore((s) => s.artifactDesign)
   const browserConfig = useAppStore((s) => s.browserConfig)
   // —— 标签模型（阶段 1）——
   const tabsByScope = useAppStore((s) => s.tabsByScope)
@@ -249,77 +224,6 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   // 产物标签可显示时不必跟着重渲（返回同一个常量 → 选择器不触发）。
   const hasArtifactTab = tabs.some(isArtifactTab) || closedTabs.some(isArtifactTab)
   useAppStore((s) => (hasArtifactTab ? s.artifacts.items : NO_ARTIFACT_ITEMS))
-  const boardFocusMap = useAppStore((s) => s.boardFocusBySrcPath)
-  // 只要 live 会话还活着就保留回路；用户临时切到「过程」再回来，不该丢掉返回入口。
-  // 仍然要求「有打开的标签指向这块板」：会话可能在视图还没建出来时就已经存在
-  //（mounting），那时返回条抢在标签之前出现会让用户以为标签已经开好了。
-  const boardFocusVisible = boardFocused && !boardOpen
-    && (tabs.some((x) => x.kind === 'web' && !!x.srcPath && !!boardFocusMap[x.srcPath])
-      || liveState === 'mounting' || liveState === 'loading')
-  // —— A3：Esc 分层（计划 §11.1 / §16.1-5）——
-  //
-  // 顺序（宿主层）：属性面板 → Ask dock → 退出 LiveView；页面内的层（评论 composer /
-  // 选区）不在这条链上，由 inspector.js 自己的捕获链处理（§16.1-5 的明确边界：原生
-  // 视图拿到焦点后宿主收不到 keydown，本阶段不新增 before-input-event 转发）。
-  //
-  // 两个坑，都踩过：
-  //   ① **不能用 `e.defaultPrevented` 当消费标记**。我们在 document 的**捕获**阶段，
-  //      而 React 17+ 把 onKeyDown 挂在**根容器**的冒泡阶段 —— 捕获永远先到，
-  //      标记永远是 false。用它判定的后果：宿主里任何 `role=menu` 开着时按 Esc，
-  //      菜单还没关，LiveView 先退了。所以改成显式的"宿主浮层优先"守卫（见下）。
-  //   ② **消费 = preventDefault + stopPropagation**。只 preventDefault 的话，
-  //      下游的 React 处理器照样会跑（比如 Ask textarea 自己的 Esc），于是"关 Ask"
-  //      被执行两次（幂等，但两层同时动作会让人以为点错了）；stopPropagation 让
-  //      "谁消费谁独占"这件事真的成立。
-  //
-  // 弹窗（设置/提问/确认）打开时整条链让位：那里的 Esc 语义是"关掉弹窗"，抢了就是误退。
-  useEffect(() => {
-    if (!boardFocused && !boardAskOpen) return
-    const consume = (e: KeyboardEvent): void => {
-      e.preventDefault()
-      e.stopPropagation()
-    }
-    const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.key !== 'Escape') return
-      if (uiModalOpen) return
-      // 宿主浮层优先：菜单/光标浮层/灯箱开着时让位（判据与 WebTab 的覆盖层闸门同源）。
-      const hostPopupOpen = !!document.querySelector(HOST_POPUP_SELECTOR)
-      const layer = escLayerOf({
-        hostPopupOpen,
-        liveActive: boardFocused,
-        designPanelOpen: liveDesignPanelOpen,
-        askOpen: boardAskOpen,
-      })
-      if (!layer) return
-      if (layer === 'design-panel') {
-        // ① 属性面板：只收面板，页面选区保持不变（§10 的 text-editing → element-selected）。
-        if (!liveArtifactId) return
-        consume(e)
-        useAppStore.getState().setArtifactDesignPanelOpen(liveArtifactId, false)
-        return
-      }
-      if (layer === 'ask') {
-        // ② Ask dock：收 Ask，**不**退出 LiveView（§11「Esc 先收 Ask」）。
-        consume(e)
-        useBoardStore.getState().setAskOpen(false)
-        return
-      }
-      // ③ 退出 LiveView → 回画板，焦点回到板上原节点（§11.2，不是回标签条）。
-      const nodeId = useBoardStore.getState().live?.target.nodeId ?? ''
-      consume(e)
-      useBoardStore.getState().exitLive({ toBoard: true, reason: 'user' })
-      useAppStore.getState().setRightMaximized(true)
-      if (nodeId) {
-        requestAnimationFrame(() => {
-          const el = document.querySelector(`[data-board-node-id="${nodeId}"]`)
-          if (el instanceof HTMLElement) el.focus()
-        })
-      }
-    }
-    document.addEventListener('keydown', onKeyDown, true)
-    return () => document.removeEventListener('keydown', onKeyDown, true)
-  }, [boardFocused, boardAskOpen, liveDesignPanelOpen, liveArtifactId, uiModalOpen])
-
   // URL 型插件声明 fullBleed：内容自己铺满右栏（去掉 .right-body 的 10px 内边距/滚动）。
   // 这里读注册表而不是写 kind 判别 —— 判定权属于 provider（与 nativeHost 同一条纪律）。
   const activeFullBleed = !!activeTab && (getSurface(activeTab.kind)?.fullBleed ?? false)
@@ -526,43 +430,6 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
   const ctxCopyPath = async () => { if (ctxPath) await copyText(ctxPath); setCtx(null) }
   const ctxReveal = async () => { if (ctxPath) await bridge?.showItemInFolder?.(ctxPath); setCtx(null) }
   const ctxOpenDefault = async () => { if (ctxPath) await bridge?.openPath?.(ctxPath); setCtx(null) }
-  // 产物标签的身份（`artifact:<id>[@vN]`）：右键菜单的设计/导出/画布模式都从它出发。
-  const ctxArtRef = ctxTab?.kind === 'web' && ctxTab.srcPath ? artifactIdOfSrc(ctxTab.srcPath) : null
-  // 产物条目（标题 / 类型 / latest / 入口）：「画布模式」要拿它拼新画布的标题与钉住的版本。
-  // 只在有产物身份时订阅列表（与上面 hasArtifactTab 同一理由：管理页翻页会不停换 items
-  // 引用，没有产物右键菜单时不该跟着重渲）。找不到条目（筛选过 / 列表还没到）时菜单项
-  // 仍然可用 —— 标题回退到 artifactViewMeta，版本回退到打开时那一版。
-  const ctxArtId = ctxArtRef?.id ?? ''
-  const ctxArt = useAppStore((s) => (ctxArtId ? s.artifacts.items.find((a) => a.id === ctxArtId) ?? null : null))
-  const ctxDesign = ctxTab?.kind === 'web' && ctxTab.srcPath ? artifactDesignMap[ctxTab.srcPath] : undefined
-  const ctxDesignOn = !!ctxDesign && (ctxDesign.wanted || ctxDesign.enabled)
-  // 「画布模式」对画布本身不开放（不嵌套）。两处证据任一成立即可：产物列表里的 type，
-  // 或预览回执里的 capability.type —— 后者在列表没拉到/被筛掉时仍然可靠。
-  const ctxIsBoard = ctxArt?.type === 'board' || ctxDesign?.capability.type === 'board'
-  const ctxToggleDesign = () => {
-    if (ctxTab?.kind !== 'web' || !ctxTab.srcPath) return
-    void useAppStore.getState().toggleArtifactDesign(ctxTab.srcPath)
-    setCtx(null)
-  }
-  const ctxExport = (format: 'html' | 'markdown' | 'zip') => {
-    if (!ctxArtRef) return
-    void useAppStore.getState().exportArtifact(ctxArtRef.id, format, (ctxArtRef.version ?? 0) > 0 ? ctxArtRef.version : undefined)
-    setCtx(null)
-  }
-  // 「画布模式」（多画布 MVP）：把当前产物作为**唯一节点**放进一块新画布并打开它。
-  // 钉住的版本是用户**眼前**这一版：@vN → N，@latest → 列表里的 latest（没有列表就退到
-  // 打开时记下的 version）。入口取当前打开的板（artifactViewMeta），否则产物入口 ——
-  // 多板产物（design）里用户看的可能是第二块板，钉错入口会让新画布显示默认页。
-  const ctxCanvasMode = (): void => {
-    if (ctxTab?.kind !== 'web' || !ctxTab.srcPath || !ctxArtRef) return
-    const meta = useAppStore.getState().artifactViewMeta[ctxTab.srcPath]
-    const version = (ctxArtRef.version ?? 0) > 0 ? ctxArtRef.version! : (ctxArt?.latest ?? meta?.version ?? 0)
-    const entry = meta?.entry || ctxArt?.entry || ''
-    const baseTitle = ctxArt?.title?.trim() || meta?.title?.trim() || t('bd.canvas.untitled')
-    const title = `${baseTitle} · ${t('bd.canvas.suffix')}`
-    setCtx(null)
-    void createCanvas({ title, node: { artifactId: ctxArtRef.id, version, entry } })
-  }
   useEffect(() => {
     if (!ctx) return
     const onDown = (e: MouseEvent) => {
@@ -773,85 +640,13 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
     )
   }
 
-  // Board 整页：与白板同一套外壳，内容整块替换。放在白板分支之前 —— 两者互斥时
-  // Board 优先（openArtifact 的 board 分支刚刚要求过打开它）。
-  if (boardOpen) {
-    return (
-      <aside
-        className={`right expanded${maximized ? ' maximized' : ''}`}
-        aria-label={t('bd.aria')}
-        data-maximized={maximized ? '1' : undefined}
-        data-board="1"
-      >
-        <BoardPage />
-      </aside>
-    )
-  }
-
-  // 白板整页：保留 .right.expanded 外壳（宽度/最大化由 Panel 与 CSS 决定），内容整块替换。
-  if (whiteboardOpen) {
-    return (
-      <aside
-        className={`right expanded${maximized ? ' maximized' : ''}`}
-        aria-label={t('wb.open')}
-        data-maximized={maximized ? '1' : undefined}
-        data-whiteboard="1"
-      >
-        <WhiteboardPage />
-      </aside>
-    )
-  }
-
   return (
     <aside
       className={`right expanded${maximized ? ' maximized' : ''}`}
       aria-label={t('rp.aria')}
       data-maximized={maximized ? '1' : undefined}
-      /* A1（§16.1-8）：LiveView 的宿主舞台标记。E2E 的 L1/L8 直接读这两个属性
-         （`.right[data-live-state="live"]` / `"crashed"`），所以它必须挂在 aside 上，
-         而不是只在页面内部 —— 页面内是原生视图，DOM 查询够不着。 */
-      data-live-view={isLiveActive(liveState) ? '1' : undefined}
-      data-live-state={liveState}
     >
       <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-        {boardFocusVisible && (
-          // FocusView 的回路：Board 收起后仍要知道「你从哪块板来的」，且一键可回。
-          <div className="rtabs-return">
-            <button
-              type="button"
-              className="rtabs-return-btn"
-              data-board-return="1"
-              title={t('bd.return')}
-              aria-label={t('bd.return')}
-              onClick={() => {
-                useBoardStore.getState().returnToBoard()
-                setRightMaximized(true)
-              }}
-            >
-              <ChevronLeft size={14} />
-              {/* 返回条上的状态点：会话是「打开中 / 已就绪 / 崩溃 / 版本回收」时形状与颜色不同
-                  —— 用户不必回看页面就知道那边现在是什么状态。 */}
-              <span
-                className={`rtabs-return-dot${liveBadge ? ` is-${liveBadge}` : ''}`}
-                data-live-badge={liveBadge ?? undefined}
-                aria-hidden="true"
-              />
-              {t('bd.return')}
-            </button>
-            <button
-              type="button"
-              className={`rtabs-return-btn${boardAskOpen ? ' on' : ''}`}
-              data-board-focus-ask="1"
-              title={t('bd.ask')}
-              aria-label={t('bd.ask')}
-              aria-pressed={boardAskOpen}
-              onClick={() => useBoardStore.getState().setAskOpen(!boardAskOpen)}
-            >
-              <SparkleIcon size={14} />
-              {t('bd.ask')}
-            </button>
-          </div>
-        )}
         <div className="rtabs" role="tablist" aria-label={t('rp.aria')}>
           <button
             className="rtabs-more"
@@ -1067,21 +862,6 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
           {/* 右栏自身动作：最大化（覆盖会话区，只留左栏）/ 关闭（回到会话）。
               最大化仍保留整条标签栏 —— 多标签/多页面在两种形态下是同一套状态。 */}
           <div className="rtabs-actions">
-            {/* 白板入口：打开即最大化（右侧整页），关闭回到标签页；不新增 tab kind。 */}
-            <button
-              className="tab-collapse"
-              data-tip={t('wb.open')}
-              onClick={() => {
-                // 互斥：Board 也是右栏整页，不先关掉就会两块页面抢同一块画布。
-                useBoardStore.getState().closeBoard()
-                useWhiteboardStore.getState().openWhiteboard()
-                setRightMaximized(true)
-              }}
-              title={t('wb.open')}
-              aria-label={t('wb.open')}
-            >
-              <GridIcon size={15} />
-            </button>
             {(
               <button
                 className={`tab-collapse${maximized ? ' on' : ''}`}
@@ -1145,36 +925,6 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
                   <button className="ctx-item" role="menuitem" onClick={() => void ctxOpenDefault()}>{t('browser.menu.openDefault')}</button>
                 </>
               )}
-              {ctxTab.kind === 'web' && ctxArtRef && (
-                <>
-                  <div className="ctx-sep" />
-                  <button
-                    className="ctx-item"
-                    role="menuitem"
-                    data-ctx-design="1"
-                    disabled={!ctxDesign || ctxDesign.capability.mode === 'none' || ctxDesign.busy}
-                    onClick={ctxToggleDesign}
-                  >
-                    {ctxDesignOn ? t('artifacts.design.exit') : t('artifacts.design.mode')}
-                  </button>
-                  {/* 画布模式（多画布 MVP）：画布本身不进画布（不嵌套）；列表里查不到条目时
-                      仍然显示 —— 标题/版本有回退，用户点的意图是明确的。 */}
-                  {!ctxIsBoard && (
-                    <button
-                      className="ctx-item"
-                      role="menuitem"
-                      data-ctx-canvas="1"
-                      onClick={ctxCanvasMode}
-                    >
-                      {t('bd.canvasMode')}
-                    </button>
-                  )}
-                  <div className="ctx-sep" />
-                  <button className="ctx-item" role="menuitem" data-ctx-export="html" onClick={() => ctxExport('html')}>{t('artifacts.page.exportHtml')}</button>
-                  <button className="ctx-item" role="menuitem" data-ctx-export="markdown" onClick={() => ctxExport('markdown')}>{t('artifacts.page.exportMarkdown')}</button>
-                  <button className="ctx-item" role="menuitem" data-ctx-export="zip" onClick={() => ctxExport('zip')}>{t('artifacts.page.exportZip')}</button>
-                </>
-              )}
             </div>
           )}
           {menu && (
@@ -1199,11 +949,6 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
             </>
           )}
         </div>
-        {/* Ask 输入条：**常驻挂载**（BoardAsk 在 !open 时自己返回 null，不占布局）。
-            页面工具条的 Ask / 评论走的是"隐藏提交"：草稿进 store，由这里这块**已挂载**的
-            组件消费 —— 它必须一直在树上，否则 `askDraft` 的 effect 根本不会跑，
-            页面里发的 Ask 会静默丢掉。 */}
-        <BoardAsk dock />
         <div className={`right-body ${activeTab?.kind === 'file' ? 'file-mode' : ''}${activeFullBleed ? ' full-mode' : ''}${artifactActive ? ' artifact-mode' : ''}`}>
           {!activeTab && (
             <div className="empty rtabs-empty">
