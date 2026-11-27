@@ -358,10 +358,22 @@ type WakeFrom struct {
 
 // WakeSource 是唤醒来源。From.Kind == owner 时作为用户消息进入会话，
 // 其它作为 notice（不触发模型）。
+//
+// daemon 的 source 比文档骨架富：产物信息、reason（comment/request/task）、
+// threads/requests（评论线程与请求）都在这里，而不是顶层。
 type WakeSource struct {
-	Kind string   `json:"kind,omitempty"`
-	ID   string   `json:"id,omitempty"`
-	From WakeFrom `json:"from"`
+	Kind       string        `json:"kind,omitempty"`
+	ID         string        `json:"id,omitempty"`
+	ArtifactID string        `json:"artifactId,omitempty"`
+	URL        string        `json:"url,omitempty"`
+	Title      string        `json:"title,omitempty"`
+	Root       string        `json:"root,omitempty"`
+	ViewURL    string        `json:"viewUrl,omitempty"`
+	Summary    string        `json:"summary,omitempty"`
+	Reason     string        `json:"reason,omitempty"`
+	Threads    []WakeThread  `json:"threads,omitempty"`
+	Requests   []WakeRequest `json:"requests,omitempty"`
+	From       WakeFrom      `json:"from"`
 }
 
 // WakeComment 是评论类唤醒的正文与锚点。
@@ -373,22 +385,114 @@ type WakeComment struct {
 }
 
 // WakeArtifact 是唤醒关联的产物（标题用于文本前缀）。
+//
+// 线上有两种形状：老调用方给对象 `{id,key,title}`；daemon 的 wake.deliver 给的是
+// **URL 字符串**（`open-artifact://artifact/art_x`，见 vendor 的 daemon/src/wake.ts），
+// 产物 id 另在 `artifactId`。字符串必须认，否则整条 wake 在 unmarshal 就失败。
 type WakeArtifact struct {
 	ID    string `json:"id,omitempty"`
 	Key   string `json:"key,omitempty"`
 	Title string `json:"title,omitempty"`
 }
 
+// UnmarshalJSON 接受对象与字符串两种形态。字符串按 key 处理并顺手拆出 id。
+func (a *WakeArtifact) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		s = strings.TrimSpace(s)
+		*a = WakeArtifact{Key: s, ID: ArtifactIDOf(s)}
+		return nil
+	}
+	type plain WakeArtifact
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	*a = WakeArtifact(p)
+	return nil
+}
+
+// WakeThread / WakeRequest 是 daemon 在 source 里附带的评论线程与请求（已渲染进 text，
+// 这里只取锚点/去重所需的最小字段）。
+type WakeThread struct {
+	ID    string `json:"id,omitempty"`
+	Where string `json:"where,omitempty"`
+	Text  string `json:"text,omitempty"`
+}
+
+type WakeRequest struct {
+	ID       string `json:"id,omitempty"`
+	Label    string `json:"label,omitempty"`
+	Text     string `json:"text,omitempty"`
+	UserText string `json:"userText,omitempty"`
+}
+
 // WakeParams 是 wake.deliver 请求体。字段按平台文档 + 宽松兜底：平台可能把
 // 正文放在 text/comment.text 两处之一，也可能带 kind 说明。
 type WakeParams struct {
-	Session  string        `json:"session"`
-	Source   WakeSource    `json:"source"`
-	Text     string        `json:"text,omitempty"`
-	Title    string        `json:"title,omitempty"`
-	Kind     string        `json:"kind,omitempty"`
-	Comment  *WakeComment  `json:"comment,omitempty"`
-	Artifact *WakeArtifact `json:"artifact,omitempty"`
+	Session    string        `json:"session"`
+	Workspace  string        `json:"workspace,omitempty"`
+	ArtifactID string        `json:"artifactId,omitempty"` // daemon：产物裸 id（artifact 字段是 URL）
+	Source     WakeSource    `json:"source"`
+	Text       string        `json:"text,omitempty"`
+	Title      string        `json:"title,omitempty"`
+	Kind       string        `json:"kind,omitempty"`
+	Comment    *WakeComment  `json:"comment,omitempty"`
+	Artifact   *WakeArtifact `json:"artifact,omitempty"`
+}
+
+// normalize 把两种线上形状收敛成同一份语义：产物（id/key/title）、种类、锚点。
+// 必须在 Wake / TurnFromInbox 里、校验之前调用一次。
+func (p *WakeParams) normalize() {
+	if p.Artifact == nil {
+		id := p.Source.ArtifactID
+		if id == "" {
+			id = p.ArtifactID
+		}
+		if id = ArtifactIDOf(id); id != "" {
+			p.Artifact = &WakeArtifact{ID: id, Key: ArtifactKeyOf(id), Title: p.Source.Title}
+		}
+	}
+	if p.Artifact != nil {
+		a := p.Artifact
+		switch {
+		case a.Key != "" && a.ID == "":
+			a.ID = ArtifactIDOf(a.Key)
+		case a.ID != "" && a.Key == "":
+			a.ID = ArtifactIDOf(a.ID)
+			if a.ID != "" {
+				a.Key = ArtifactKeyOf(a.ID)
+			}
+		}
+		if a.ID == "" && a.Key != "" {
+			a.ID = ArtifactIDOf(a.Key)
+		}
+		if a.Key == "" && a.ID != "" {
+			a.Key = ArtifactKeyOf(a.ID)
+		}
+		if a.Title == "" {
+			a.Title = p.Source.Title
+		}
+	}
+	if p.Title == "" {
+		p.Title = p.Source.Title
+	}
+	if p.Kind == "" {
+		p.Kind = wakeKindLabel(p.Source.Reason)
+	}
+}
+
+// wakeKindLabel 把 daemon 的 reason 映射成文本前缀用的中文名词。
+func wakeKindLabel(reason string) string {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "comment":
+		return "评论"
+	case "request":
+		return "请求"
+	case "task":
+		return "任务"
+	}
+	return ""
 }
 
 // WakeResult 是 wake.deliver 的回包。必须**先入队再返回**，不等待模型。

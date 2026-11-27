@@ -894,6 +894,7 @@ function ShortcutsTab() {
   const items: { key: string; action: string; done: boolean }[] = [
     { key: '⌘B', action: t('sc.toggleLeft'), done: true },
     { key: '⌘\\', action: t('sc.toggleRight'), done: true },
+    { key: '⌘⇧A', action: t('sc.artifacts'), done: true },
     { key: 'Enter', action: t('sc.send'), done: true },
     { key: 'Shift+Enter', action: t('sc.newline'), done: true },
     { key: 'Esc', action: t('sc.close'), done: true },

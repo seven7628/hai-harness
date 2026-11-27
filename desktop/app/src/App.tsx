@@ -27,7 +27,7 @@ import { setHubOwnerContext } from './lib/activeOwner'
 import BridgeBanner from './components/BridgeBanner'
 import { useAppStore } from './store/useAppStore'
 import type { RightLayout } from './lib/layout'
-import { pluginEntrySpec } from './lib/rightPanel'
+import { pluginEntrySpec, tabScopeKey } from './lib/rightPanel'
 import { listPluginEntries } from './surfaces/plugin/entries'
 import { pluginShortcutIndex } from './surfaces/plugin/shortcuts'
 import { getTransport } from './transport'
@@ -181,6 +181,21 @@ export default function App() {
   const toggleRight = useAppStore((s) => s.toggleRight)
   const recentSessions = useAppStore((s) => s.recentSessions)
   const setActiveSession = useAppStore((s) => s.setActiveSession)
+  // ⌘⇧A = 打开 Open Artifact：有产物标签就回到那个标签（展开右栏 + 激活），
+  // 没有就落产物库。为什么不「默认开一个空白产物」：空白产物没有类型/名字/内容，
+  // 下一步还是得回库里挑；库页才是「打开产物」这个动作的归宿。
+  const openOpenArtifact = useCallback(() => {
+    const st = useAppStore.getState()
+    const tab = (st.tabsByScope[tabScopeKey(st)]?.tabs ?? []).find(
+      (t) => t.kind === 'web' && !!t.artifactId,
+    )
+    if (tab) {
+      st.setRightExpanded(true)
+      st.activateTab(tab.id)
+      return
+    }
+    st.openArtifacts()
+  }, [])
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return
@@ -201,6 +216,9 @@ export default function App() {
       } else if (k === '\\') {
         e.preventDefault()
         toggleRight()
+      } else if (k === 'a' && e.shiftKey) {
+        e.preventDefault()
+        openOpenArtifact()
       } else if (k >= '1' && k <= '9' || k === '0') {
         // ⌘1..9 / ⌘0：切换到最近会话队列第 N 个（1-9、0=第10；无则忽略）
         const idx = k === '0' ? 9 : Number(k) - 1
@@ -213,7 +231,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [toggleLeft, toggleRight, setActiveSession, recentSessions])
+  }, [toggleLeft, toggleRight, setActiveSession, recentSessions, openOpenArtifact])
 
   // 展开/折叠：store 状态 → 命令式 collapse/expand（v4 无 controlled collapsed prop）。
   // 先取 handle 再进 effect：依赖数组里放变量而不是 leftRef[0] 这种复杂表达式，

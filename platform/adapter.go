@@ -434,11 +434,16 @@ func (a *Adapter) Wake(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, &Error{Code: CodeInvalidArg, Msg: "wake.deliver: " + err.Error(), Cause: err}
 	}
+	p.normalize()
 	if strings.TrimSpace(p.Session) == "" {
 		return nil, &Error{Code: CodeInvalidArg, Msg: "wake.deliver: empty session"}
 	}
 	if a.sessions == nil {
 		return WakeResult{Status: WakeFailed}, &Error{Code: CodeUnsupported, Msg: "wake.deliver: no SessionService"}
+	}
+	// 正文为空就不投：WakeText 永远能拼出一个标题行，否则会往会话里塞一条没有内容的用户消息。
+	if strings.TrimSpace(p.Text) == "" && (p.Comment == nil || strings.TrimSpace(p.Comment.Text) == "") {
+		return WakeResult{Status: WakeFailed}, &Error{Code: CodeInvalidArg, Msg: "wake.deliver: empty text"}
 	}
 	if a.duplicateWake(p) {
 		return WakeResult{Status: WakeDelivered}, nil

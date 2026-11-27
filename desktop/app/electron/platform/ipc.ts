@@ -241,7 +241,7 @@ export function registerPlatformIpc(): void {
     if (!win || win.isDestroyed()) return fail('NO_WINDOW', '窗口未就绪')
     try {
       const bounds = isValidRect(p.rect as never) ? (p.rect as { x: number; y: number; width: number; height: number }) : undefined
-      const v = openArtifactView(win, { artifactId, viewId, embedUrl, bounds })
+      const v = openArtifactView(win, { artifactId, viewId, embedUrl, bounds, zoom: win.webContents.getZoomFactor() })
       bind(tabId, artifactId, v.id)
       return { ok: true, data: { tabId, viewId: v.id, title } }
     } catch (e) {
@@ -300,7 +300,10 @@ export function registerPlatformIpc(): void {
     const poolId = viewOfTab(p?.tabId)
     if (!poolId) return fail('NOT_FOUND', 'tab 没有产物视图')
     if (!isValidRect(p.rect as never)) return fail('BAD_RECT', 'rect 非法')
-    setArtifactBounds(poolId, p.rect as { x: number; y: number; width: number; height: number })
+    const win = d.window()
+    if (!win || win.isDestroyed()) return fail('NO_WINDOW', '窗口未就绪')
+    // rect 是渲染层量的 CSS px；缩放过的主窗口（外观字体大小）必须换 DIP 再 setBounds。
+    setArtifactBounds(poolId, p.rect as { x: number; y: number; width: number; height: number }, win.webContents.getZoomFactor())
     return { ok: true }
   })
 

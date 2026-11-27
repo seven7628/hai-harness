@@ -37,6 +37,15 @@ electronApp.whenReady().then(async () => {
     check('标签标题是产物标题（不是 about:blank）', tabLabel === 'Demo deck', tabLabel)
     check('panel bounds 跟 DOM 坑位一致', !!panelBounds && Math.abs(panelBounds.width - panelBox.width) <= 2 && Math.abs(panelBounds.height - panelBox.height) <= 2,
       JSON.stringify({ panelBox, panelBounds }))
+    // x/y 也要对：只比宽高会放过「视图整体右下偏移」（症状：左边/上边露底、右边/下边压住 footer）。
+    check('panel bounds 的 x/y 也跟坑位一致', !!panelBounds && Math.abs(panelBounds.x - panelBox.x) <= 1 && Math.abs(panelBounds.y - panelBox.y) <= 1,
+      JSON.stringify({ panelBox, panelBounds }))
+    // 视图底边不能越过容器底边（原生视图浮在 DOM 上，越界就是盖住 statusbar）。
+    const pane = await evalIn(win.webContents, `const p=document.querySelector('.artifact-surface')?.parentElement; const b=p?.getBoundingClientRect(); return b && {left:b.left, top:b.top, right:b.right, bottom:b.bottom}`)
+    check('panel bounds 不越过容器四边', !!panelBounds && !!pane &&
+      panelBounds.x >= Math.floor(pane.left) - 1 && panelBounds.y >= Math.floor(pane.top) - 1 &&
+      panelBounds.x + panelBounds.width <= Math.ceil(pane.right) + 1 && panelBounds.y + panelBounds.height <= Math.ceil(pane.bottom) + 1,
+      JSON.stringify({ pane, panelBounds }))
 
     let loads = 0
     wc.on('did-start-loading', () => { loads++ })
@@ -52,7 +61,9 @@ electronApp.whenReady().then(async () => {
     }, { label: 'maximized bounds' })
     await sleep(250)
     check('放大后右栏真的变宽', maxBox.width > panelBox.width + 80, `${panelBox.width}→${maxBox.width}`)
-    check('放大后原生 bounds 同步', !!maxBounds && Math.abs(maxBounds.width - maxBox.width) <= 2, JSON.stringify({ maxBox, maxBounds }))
+    check('放大后原生 bounds 同步（含 x/y：max 会同时移动左边界）', !!maxBounds &&
+      Math.abs(maxBounds.width - maxBox.width) <= 2 && Math.abs(maxBounds.x - maxBox.x) <= 1 && Math.abs(maxBounds.y - maxBox.y) <= 1,
+      JSON.stringify({ maxBox, maxBounds }))
     check('放大不 reload', loads === 0, `loads=${loads}`)
     check('放大后 URL（ticket）不变', artifactWebContents()?.getURL() === url)
 

@@ -63,10 +63,31 @@ export interface OpenArtifactParams {
   viewId: string
   /** daemon 给的 `embed_url`（带 `oa_view` ticket）。必须是 http(s)。 */
   embedUrl: string
+  /** 渲染层量的坑位（CSS px）。 */
   bounds?: EmbedRect
+  /** 窗口 webContents 的缩放（外观「字体大小」）；bounds 按它换成 DIP。 */
+  zoom?: number
 }
 
 // —— 纯函数 ——
+
+/**
+ * 渲染层矩形（CSS px）→ WebContentsView.setBounds 用的 DIP。
+ *
+ * 外观「字体大小」走 `webContents.setZoomFactor`（原生缩放），此时 1 CSS px = z DIP。
+ * 不换算的症状与 embed.ts 里记录的一致：视图比坑位小一圈（z>1）或溢出压住别处（z<1）；
+ * 只有 x/y 与 DOM 对不上（右边/下边露底）而宽高看起来还“差不多”，最难在第一眼发现。
+ */
+export function toArtifactDip(rect: EmbedRect, zoom: number): EmbedRect {
+  const z = Number.isFinite(zoom) && zoom > 0 ? zoom : 1
+  if (z === 1) return rect
+  return {
+    x: Math.round(rect.x * z),
+    y: Math.round(rect.y * z),
+    width: Math.round(rect.width * z),
+    height: Math.round(rect.height * z),
+  }
+}
 
 /** rect 合法性：IPC 来的四个数可能是 NaN / 0 / 负数，`setBounds` 收到会抛或画出鬼影。 */
 export function isValidRect(rect: Partial<EmbedRect> | null | undefined): rect is EmbedRect {
@@ -351,7 +372,7 @@ export function openArtifactView(win: BrowserWindow, p: OpenArtifactParams): Art
   })
 
   win.contentView.addChildView(view)
-  view.setBounds(entry.bounds ?? PLACEHOLDER_BOUNDS)
+  view.setBounds(toArtifactDip(entry.bounds ?? PLACEHOLDER_BOUNDS, p.zoom ?? 1))
   view.setVisible(false)
   views.set(id, entry)
   void view.webContents.loadURL(p.embedUrl).catch(() => {
@@ -371,13 +392,15 @@ export function activateArtifactView(id: string): void {
   syncVisibility(v.win)
 }
 
-/** 只改 rect：**不 reload**、不换 URL（右栏 ↔ 放大只是摆放变化，§7.2 的验收点）。 */
-export function setArtifactBounds(id: string, rect: Partial<EmbedRect>): boolean {
+/** 只改 rect：**不 reload**、不换 URL（右栏 ↔ 放大只是摆放变化，§7.2 的验收点）。
+ *  `rect` 是渲染层的 CSS px；`zoom` 换算成 DIP 后才下发（bounds 状态保留 CSS px，
+ *  诊断/e2e 才能直接和 DOM 的 getBoundingClientRect 比）。 */
+export function setArtifactBounds(id: string, rect: Partial<EmbedRect>, zoom = 1): boolean {
   const v = views.get(id)
   if (!v) return false
   if (!isValidRect(rect)) return false
   try {
-    v.view.setBounds(rect)
+    v.view.setBounds(toArtifactDip(rect, zoom))
   } catch {
     return false
   }

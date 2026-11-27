@@ -51,6 +51,16 @@ electronApp.whenReady().then(async () => {
 
     const picked = await evalIn(win.webContents, `const b=[...document.querySelectorAll('button')].find((x)=>(x.textContent||'').includes('选择工作区')); if(!b) return false; b.click(); return true`)
     check('选择工作区按钮', picked === true)
+
+    // ⌘⇧A 打开 Open Artifact（默认落产物库，不空白）：键盘入口必须是真按键，不是直接调 store。
+    win.focus()
+    win.webContents.focus()
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'A', modifiers: ['meta', 'shift'] })
+    win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'A', modifiers: ['meta', 'shift'] })
+    await waitFor(() => evalIn(win.webContents, `return !!document.querySelector('.library-page')`), { label: '⌘⇧A 打开产物库' })
+    check('⌘⇧A 落在产物库而非空白页', await evalIn(win.webContents, `return document.querySelector('.library-page__title')?.textContent === '产物'`))
+    await click(win, '.library-page__back')
+    await waitFor(() => evalIn(win.webContents, `return !document.querySelector('.library-page')`), { label: '关闭产物库' })
     await waitFor(() => evalIn(win.webContents, `return !!document.querySelector('button[aria-label="产物"]')`), { label: '左栏产物入口' })
     await click(win, 'button[aria-label="产物"]')
     await waitFor(() => evalIn(win.webContents, `return document.querySelectorAll('.library-card').length === 3`), { label: '3 张卡片' })

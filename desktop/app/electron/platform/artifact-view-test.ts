@@ -10,6 +10,7 @@ import {
   isValidRect,
   pickEvictionVictim,
   shouldConfirmClose,
+  toArtifactDip,
   type EvictionCandidate,
 } from './artifact-view.ts'
 import { OPEN_ARTIFACT_PARTITION } from './platform-session.ts'
@@ -141,4 +142,17 @@ test('partition：产物 Shell 用独立的 persist partition（与浏览器预�
   // 没有 persist: 前缀就是内存 session：重启后 Shell 变回未登录。
   assert.match(OPEN_ARTIFACT_PARTITION, /^persist:/)
   assert.notEqual(OPEN_ARTIFACT_PARTITION, 'persist:gocode-browser')
+})
+
+test('toArtifactDip：zoom=1 恒等；zoom=1.25 乘完取整', () => {
+  const r = { x: 101, y: 33, width: 640, height: 480 }
+  assert.deepEqual(toArtifactDip(r, 1), r)
+  assert.deepEqual(toArtifactDip(r, 1.25), { x: 126, y: 41, width: 800, height: 600 })
+  // 非整数位置不能留在 bounds 里（Retina 上会 1px 抖动）
+  assert.deepEqual(toArtifactDip({ x: 10.4, y: 20.6, width: 300.2, height: 200.5 }, 0.9), { x: 9, y: 19, width: 270, height: 180 })
+})
+
+test('toArtifactDip：非法 zoom 退化成 1（不能把视图缩成 0 或放到天上）', () => {
+  const r = { x: 5, y: 6, width: 700, height: 500 }
+  for (const z of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) assert.deepEqual(toArtifactDip(r, z), r)
 })

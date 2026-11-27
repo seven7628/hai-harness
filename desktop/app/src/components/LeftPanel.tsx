@@ -858,7 +858,7 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
           </button>
           <div className="rail-spacer" />
           <div className="rail-bottom">
-            <button className="rbtn" data-tip={t('left.artifacts')} onClick={() => { toggleLeft(); openArtifacts() }} aria-label={t('left.artifacts')}>
+            <button className="rbtn" data-tip={`${t('left.artifacts')} · ⌘⇧A`} onClick={() => { toggleLeft(); openArtifacts() }} aria-label={t('left.artifacts')}>
               <LayersIcon size={15} />
               {artifactUnreadCount > 0 && <span className="nav-unread" />}
             </button>

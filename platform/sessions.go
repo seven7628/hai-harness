@@ -645,15 +645,21 @@ func (s *Service) deliverInbox(ctx context.Context, sessionID, key string, raw j
 // TurnFromInbox 把 attach 的 inbox 一条转成 UserTurn。
 func TurnFromInbox(raw json.RawMessage, key string) UserTurn {
 	var p WakeParams
-	if err := json.Unmarshal(raw, &p); err == nil && (p.Text != "" || (p.Comment != nil && p.Comment.Text != "")) {
-		if p.Artifact == nil && key != "" {
-			p.Artifact = &WakeArtifact{Key: key, ID: ArtifactIDOf(key)}
+	if err := json.Unmarshal(raw, &p); err == nil {
+		p.normalize()
+		if p.Text == "" && p.Comment != nil {
+			p.Text = p.Comment.Text
 		}
-		return UserTurn{
-			Text:   WakeText(p),
-			Key:    key,
-			Owner:  p.Source.From.Kind == WakeFromOwner,
-			Source: p.Source,
+		if strings.TrimSpace(p.Text) != "" {
+			if p.Artifact == nil && key != "" {
+				p.Artifact = &WakeArtifact{Key: key, ID: ArtifactIDOf(key)}
+			}
+			return UserTurn{
+				Text:   WakeText(p),
+				Key:    key,
+				Owner:  p.Source.From.Kind == WakeFromOwner,
+				Source: p.Source,
+			}
 		}
 	}
 	text := strings.TrimSpace(string(raw))
@@ -668,6 +674,9 @@ func TurnFromInbox(raw json.RawMessage, key string) UserTurn {
 const WakeFromOwner = "owner"
 
 // WakeText 按 §5.5 的格式组装投递文本：来源行 + fence（防提示注入）。
+//
+// 正文优先用顶层 text（daemon 已渲染完整评论/请求，含线程与页脚说明）；老调用方只给
+// comment.text 时回退到它。锚点/种类从注释或 daemon 的 source.reason/threads 取。
 func WakeText(p WakeParams) string {
 	title := ""
 	if p.Artifact != nil {
@@ -691,11 +700,20 @@ func WakeText(p WakeParams) string {
 	head += kind
 
 	body := p.Text
-	if p.Comment != nil && p.Comment.Text != "" {
+	// 老形状（只有 comment）以 comment.text 为正文；daemon 的 wake 顶层 text 已经是
+	// 渲染好的完整消息（含线程与页脚），不能被单条 comment.text 截成一句话。
+	if p.Comment != nil && p.Comment.Text != "" && p.Source.Reason == "" && len(p.Source.Threads) == 0 {
 		body = p.Comment.Text
 	}
-	if p.Comment != nil && p.Comment.Anchor != "" {
-		head += " @" + p.Comment.Anchor
+	anchor := ""
+	if p.Comment != nil {
+		anchor = p.Comment.Anchor
+	}
+	if anchor == "" && len(p.Source.Threads) > 0 {
+		anchor = p.Source.Threads[0].Where
+	}
+	if anchor != "" {
+		head += " @" + anchor
 	}
 	if body == "" {
 		return head
