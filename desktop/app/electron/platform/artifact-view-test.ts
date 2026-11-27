@@ -1,0 +1,144 @@
+// artifact-view 的纯函数单测：淘汰选择 / 导航 allowlist / rect 校验 / 关闭确认。
+// 视图池本身（WebContentsView、partition、visible）是 e2e/native 的事；这里只跑
+// 「哪条规则判谁死刑」这种一改就出事、却最难在 UI 里复现的判断。
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import {
+  classifyNavigation,
+  classifyWindowOpen,
+  daemonOriginOf,
+  isValidRect,
+  pickEvictionVictim,
+  shouldConfirmClose,
+  type EvictionCandidate,
+} from './artifact-view.ts'
+import { OPEN_ARTIFACT_PARTITION } from './platform-session.ts'
+
+const ORIGIN = 'http://127.0.0.1:7801'
+
+function c(id: string, saved: EvictionCandidate['saved'], lastUsed: number, leaveLosesWork = false): EvictionCandidate {
+  return { id, saved, lastUsed, leaveLosesWork }
+}
+
+test('pickEvictionVictim：只牺牲 saved 的最久未用者', () => {
+  const list = [c('a', 'saved', 3), c('b', 'saved', 1), c('c', 'saved', 2)]
+  assert.equal(pickEvictionVictim(list), 'b')
+  // 顺序无关：同样的集合，倒序输入也必须选同一个
+  assert.equal(pickEvictionVictim([...list].reverse()), 'b')
+})
+
+test('pickEvictionVictim：未保存/保存中/只读/重连中都不是候选', () => {
+  for (const saved of ['unsaved', 'saving', 'readonly', 'reconnecting', null] as const) {
+    assert.equal(pickEvictionVictim([c('a', saved, 1), c('b', saved, 2)]), null, String(saved))
+  }
+})
+
+test('pickEvictionVictim：leaveLosesWork 即使 saved 也保住', () => {
+  assert.equal(pickEvictionVictim([c('a', 'saved', 1, true)]), null)
+  assert.equal(pickEvictionVictim([c('a', 'saved', 1, true), c('b', 'saved', 5)]), 'b')
+})
+
+test('pickEvictionVictim：空池 / 全不可牺牲 → null（调用方抛 NEED_CLOSE）', () => {
+  assert.equal(pickEvictionVictim([]), null)
+  assert.equal(pickEvictionVictim([c('a', 'unsaved', 1), c('b', 'saving', 2)]), null)
+})
+
+test('pickEvictionVictim：同样旧时取第一个（稳定，不会每次换受害者）', () => {
+  assert.equal(pickEvictionVictim([c('a', 'saved', 7), c('b', 'saved', 7)]), 'a')
+})
+
+test('classifyNavigation：同源的 / → library（不给 Shell 显示产物库）', () => {
+  assert.deepEqual(classifyNavigation(`${ORIGIN}/`, ORIGIN), { action: 'library' })
+  assert.deepEqual(classifyNavigation(`${ORIGIN}`, ORIGIN), { action: 'library' })
+  assert.deepEqual(classifyNavigation(`${ORIGIN}/?x=1`, ORIGIN), { action: 'library' })
+})
+
+test('classifyNavigation：同源的 /a/art_x → open（preventDefault + 通知 renderer）', () => {
+  assert.deepEqual(classifyNavigation(`${ORIGIN}/a/art_abc-1`, ORIGIN), { action: 'open', artifactId: 'art_abc-1' })
+  // 查询串/哈希不参与 id 判定
+  assert.deepEqual(classifyNavigation(`${ORIGIN}/a/art_abc-1?tab=comments#c9`, ORIGIN), { action: 'open', artifactId: 'art_abc-1' })
+  // 不是平台 id 形状 → 不是 open（/a/xx 交给 Shell 自己路由）
+  assert.deepEqual(classifyNavigation(`${ORIGIN}/a/hello`, ORIGIN), { action: 'allow' })
+  assert.deepEqual(classifyNavigation(`${ORIGIN}/a/ART_1`, ORIGIN), { action: 'allow' })
+})
+
+test('classifyNavigation：同源其它路径 → allow', () => {
+  assert.deepEqual(classifyNavigation(`${ORIGIN}/assets/app.js`, ORIGIN), { action: 'allow' })
+  assert.deepEqual(classifyNavigation(`${ORIGIN}/a/art_1/edit`, ORIGIN), { action: 'open', artifactId: 'art_1' })
+})
+
+test('classifyNavigation：跨源 http(s) → external（交给系统浏览器，别在应用里伪装）', () => {
+  assert.deepEqual(classifyNavigation('https://example.com/x', ORIGIN), { action: 'external', url: 'https://example.com/x' })
+  assert.deepEqual(classifyNavigation('http://127.0.0.1:7802/x', ORIGIN), { action: 'external', url: 'http://127.0.0.1:7802/x' })
+  // 端口不同就是不同 origin
+  assert.deepEqual(classifyNavigation('http://127.0.0.1:7801@evil.test/a/art_1', ORIGIN), {
+    action: 'external',
+    url: 'http://127.0.0.1:7801@evil.test/a/art_1',
+  })
+  // 协议不同也是不同 origin
+  assert.deepEqual(classifyNavigation('https://127.0.0.1:7801/', ORIGIN), { action: 'external', url: 'https://127.0.0.1:7801/' })
+})
+
+test('classifyNavigation：file/javascript/data → deny（绝不 openExternal）', () => {
+  for (const url of [
+    'javascript:alert(1)',
+    'file:///etc/passwd',
+    'data:text/html,<h1>x</h1>',
+    'about:blank',
+    'blob:http://127.0.0.1:7801/deadbeef',
+    'chrome://settings',
+    'not a url',
+    '',
+  ]) {
+    assert.deepEqual(classifyNavigation(url, ORIGIN), { action: 'deny' }, url)
+  }
+})
+
+test('classifyNavigation：daemonOrigin 为空时不放行任何同源判定', () => {
+  assert.deepEqual(classifyNavigation(`${ORIGIN}/`, ''), { action: 'external', url: `${ORIGIN}/` })
+  assert.deepEqual(classifyNavigation('javascript:alert(1)', ''), { action: 'deny' })
+})
+
+test('daemonOriginOf：只接受 http(s) 的 embed_url', () => {
+  assert.equal(daemonOriginOf('http://127.0.0.1:7801/shell?a=1'), 'http://127.0.0.1:7801')
+  assert.equal(daemonOriginOf('https://oa.example.com:8443/shell'), 'https://oa.example.com:8443')
+  assert.equal(daemonOriginOf('file:///tmp/shell.html'), null)
+  assert.equal(daemonOriginOf('javascript:alert(1)'), null)
+  assert.equal(daemonOriginOf('open-artifact://artifact/art_1'), null)
+  assert.equal(daemonOriginOf(''), null)
+  assert.equal(daemonOriginOf('127.0.0.1:7801'), null)
+})
+
+test('classifyWindowOpen：http(s) → 系统浏览器，其它 deny', () => {
+  assert.deepEqual(classifyWindowOpen('https://example.com/a'), { action: 'external', url: 'https://example.com/a' })
+  assert.deepEqual(classifyWindowOpen('http://example.com/a'), { action: 'external', url: 'http://example.com/a' })
+  for (const url of ['javascript:alert(1)', 'file:///tmp/x', 'data:text/html,x', 'mailto:a@b.c', '', 'oops']) {
+    assert.deepEqual(classifyWindowOpen(url), { action: 'deny' }, url)
+  }
+})
+
+test('isValidRect：NaN / 负 / 零 / 缺字段都不行', () => {
+  assert.equal(isValidRect({ x: 0, y: 0, width: 1, height: 1 }), true)
+  assert.equal(isValidRect({ x: -10, y: -20, width: 800, height: 600 }), true)
+  assert.equal(isValidRect(null), false)
+  assert.equal(isValidRect(undefined), false)
+  assert.equal(isValidRect({}), false)
+  assert.equal(isValidRect({ x: 0, y: 0, width: 0, height: 1 }), false)
+  assert.equal(isValidRect({ x: 0, y: 0, width: 1, height: -1 }), false)
+  assert.equal(isValidRect({ x: Number.NaN, y: 0, width: 1, height: 1 }), false)
+  assert.equal(isValidRect({ x: 0, y: 0, width: Number.POSITIVE_INFINITY, height: 1 }), false)
+})
+
+test('shouldConfirmClose：保存中有/离开丢工作 → 要确认', () => {
+  assert.equal(shouldConfirmClose({ saved: 'saving', leaveLosesWork: false }), true)
+  assert.equal(shouldConfirmClose({ saved: 'saved', leaveLosesWork: true }), true)
+  assert.equal(shouldConfirmClose({ saved: 'saved', leaveLosesWork: false }), false)
+  assert.equal(shouldConfirmClose({ saved: 'unsaved', leaveLosesWork: false }), false, 'unsaved 但不丢工作：可以直接关')
+  assert.equal(shouldConfirmClose({ saved: null, leaveLosesWork: false }), false)
+})
+test('partition：产物 Shell 用独立的 persist partition（与浏览器预览不共用）', () => {
+  assert.equal(OPEN_ARTIFACT_PARTITION, 'persist:open-artifact')
+  // 没有 persist: 前缀就是内存 session：重启后 Shell 变回未登录。
+  assert.match(OPEN_ARTIFACT_PARTITION, /^persist:/)
+  assert.notEqual(OPEN_ARTIFACT_PARTITION, 'persist:gocode-browser')
+})

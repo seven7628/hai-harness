@@ -16,9 +16,12 @@
  * `await import(...)` 之前注入，正是这个原因）。
  */
 
+import type { PlatformApi } from '../platform/types'
 import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, ArtifactListRequest, ArtifactListReply, ArtifactGetReply, ArtifactCoverReply, ArtifactWriteReply, ArtifactPreviewReply, ArtifactExportReply, ArtifactLintReply, ArtifactEvalReply, ArtifactCaptureReply, ArtifactDesignOp, ArtifactDesignApplyReply, ArtifactSnapshotRequest, ArtifactSnapshotReply, ArtifactSnapshotBatchReply, ArtifactSnapshotGcReply, RenderOpenRequest, RenderOpenReply, RenderRectReply, RenderState, RenderStateEvent } from '../transport/types'
 
 export type DesktopApi = {
+  /** 产物平台（P0）；旧主进程没有这个字段。 */
+  platform?: PlatformApi
   startupMark: (phase: string) => Promise<boolean>
   pickWorkspace: () => Promise<string | null>
   homeDir: () => Promise<string>

@@ -7,6 +7,7 @@ import RightPanel from './components/RightPanel'
 import Statusbar from './components/Statusbar'
 import SkillsPage from './components/SkillsPage'
 import ArtifactsPage from './components/ArtifactsPage'
+import { PlatformLibraryPage } from './components/library/PlatformLibraryPage'
 import CronPage from './components/CronPage'
 import CronRunsPage from './components/CronRunsPage'
 import CronRunDetailPage from './components/CronRunDetailPage'
@@ -138,6 +139,13 @@ export default function App() {
   // 混在同一条 effect 里会让用户切一次密度就往启动时间轴里多写一条 app-mounted。
   useEffect(() => {
     if (bridge) void bridge.startupMark('app-mounted')
+  }, [])
+  // 产物标签恢复：持久化只留 artifactId，池身份与 ticket 都跨不了进程。
+  // 等首轮 workspace/会话水合落定再开（否则 openTab 会落到上一个 scope）。
+  useEffect(() => {
+    if (!bridge?.platform?.enabled) return
+    const t = window.setTimeout(() => useAppStore.getState().restorePlatformArtifactTabs(), 1200)
+    return () => window.clearTimeout(t)
   }, [])
   // 办公组件状态（R08d）：预览面板横幅与设置页共用这一份；启动查一次，之后只在用户
   // 点「重新探测」时刷新（安装/卸载发生在 app 之外，自动轮询没有意义）。
@@ -488,6 +496,40 @@ export default function App() {
 
   // App 级订阅：离开 Hub 页期间产生的结算/告警也要收进告警中心（P2.5-05 复审 B3）。
   useEffect(() => attachHubEvents(), [])
+  // 产物视图事件：main 的池是唯一权威（saved/崩溃/关闭都由它发），renderer 只回写标签。
+  // 订阅放 App 级：产物页关掉后，右栏里的产物标签仍要收到 saved/crashed。
+  useEffect(() => {
+    const off = bridge?.platform?.onEvent((e) => {
+      const st = useAppStore.getState()
+      if (e.type === 'ready') {
+        st.patchTab(e.tabId, { status: 'ready', error: undefined })
+      } else if (e.type === 'saved') {
+        st.patchTab(e.tabId, { saved: (e.state ?? null) as never, leaveLosesWork: e.leaveLosesWork })
+      } else if (e.type === 'place') {
+        st.patchTab(e.tabId, { place: e.hash })
+      } else if (e.type === 'crashed') {
+        st.patchTab(e.tabId, { status: 'error', error: '产物视图已崩溃' })
+      } else if (e.type === 'error') {
+        st.patchTab(e.tabId, { status: 'error', error: e.message || e.code })
+      } else if (e.type === 'close') {
+        st.closeTabNow(e.tabId)
+      } else if (e.type === 'open' || e.type === 'activate' || e.type === 'reopen') {
+        st.adoptPlatformArtifact(e)
+      } else if (e.type === 'notice') {
+        const text = e.text.length > 140 ? `${e.text.slice(0, 140)}…` : e.text
+        st.showToast(text, 'ok')
+      } else if (e.type === 'disconnected' || e.type === 'connected') {
+        for (const set0 of Object.values(st.tabsByScope)) {
+          for (const tab of set0.tabs) {
+            if (tab.kind === 'web' && tab.artifactId) {
+              st.patchTab(tab.id, { saved: e.type === 'disconnected' ? 'reconnecting' : null })
+            }
+          }
+        }
+      }
+    })
+    return () => off?.()
+  }, [])
   // hub:// 深链（P4-02）：主进程 open-url / second-instance 转发过来 → 打开 Hub 并定位。
   // 订阅放在 App 级：Hub 关着时点链接同样要能进去（mock/browser 下是空实现）。
   useEffect(() => {
@@ -601,7 +643,7 @@ export default function App() {
       {inCron && (cronDetailOpen ? <CronRunDetailPage /> : cronRunsJob ? <CronRunsPage /> : <CronPage />)}
       {/* Artifacts 是**条件挂载**（不像 SkillsPage 常驻靠 CSS 显隐）：它的封面预取与事件
           订阅只在页内需要 —— 常驻会让每个会话背后都挂着一份网格。 */}
-      {inArtifacts && <ArtifactsPage />}
+      {inArtifacts && (bridge?.platform?.enabled ? <PlatformLibraryPage /> : <ArtifactsPage />)}
       {!hubOpen && hubAlerts.length > 0 ? (
         <button className="hub-global-alert" onClick={openHub} title={hubAlerts[0].message || hubAlerts[0].code}>
           <span className={`hub-alert-dot ${hubAlerts[0].severity ?? 'warning'}`} />

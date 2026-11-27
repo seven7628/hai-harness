@@ -729,26 +729,26 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
       </div>
     )}
     {selectedActivity && !standalone && <div className="file-side-detail">{renderDetail(selectedActivity)}</div>}
+    {askMenu && (
+      <div
+        ref={askMenuRef}
+        style={{
+          position: 'fixed',
+          left: askMenu!.x,
+          top: askMenu!.y,
+          zIndex: 9999,
+          background: 'var(--paper-2, #1f1f23)',
+          border: '1px solid var(--ink-line, #333)',
+          borderRadius: 8,
+          padding: 4,
+          boxShadow: '0 8px 24px rgba(0,0,0,.35)',
+        }}
+        role="menu"
+      >
+        <button type="button" className="editor-btn primary" onClick={askAgentSelection}>Ask Agent</button>
+      </div>
+    )}
   </div>
-  {askMenu && (
-    <div
-      ref={askMenuRef}
-      style={{
-        position: 'fixed',
-        left: askMenu!.x,
-        top: askMenu!.y,
-        zIndex: 9999,
-        background: 'var(--paper-2, #1f1f23)',
-        border: '1px solid var(--ink-line, #333)',
-        borderRadius: 8,
-        padding: 4,
-        boxShadow: '0 8px 24px rgba(0,0,0,.35)',
-      }}
-      role="menu"
-    >
-      <button type="button" className="editor-btn primary" onClick={askAgentSelection}>Ask Agent</button>
-    </div>
-  )}
 }
 // M5/M6：内嵌视图状态类型与 AI 动作描述已上移至 store（全局订阅，tab 未开也更新）
 // 浏览器面板（右栏 web tab）：插件私有浏览器连接的状态 + 页列表 + 当前页截图。// 浏览器面板（右栏 web tab）：插件私有浏览器连接的状态 + 页列表 + 当前页截图。

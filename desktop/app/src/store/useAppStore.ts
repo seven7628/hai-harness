@@ -601,7 +601,25 @@ export type FileTabInstance = { id: string; kind: 'file'; path?: string; mode?: 
 //   · 活的：有池身份（viewId = 原生视图池的 'tN'，或 pageId = MCP 页列表的数字 id）；
 //   · 待重建的（重启恢复出来的）：**没有**池身份，只有 url 快照 —— 池身份是运行时 id
 //     （主进程 't'+自增序号，重启后从 t1 重来），存下来只会指向另一个页面。
-export type WebTabInstance = { id: string; kind: 'web'; viewId?: string; pageId?: number; srcPath?: string; url?: string }
+export type WebTabInstance = {
+  id: string
+  kind: 'web'
+  viewId?: string
+  pageId?: number
+  srcPath?: string
+  url?: string
+  // —— 产物标签扩展（P0-10）：仍复用 web 标签，不新增 kind ——
+  title?: string
+  type?: string
+  artifactId?: string
+  artifactKey?: string
+  sessionId?: string
+  place?: string | null
+  saved?: 'saved' | 'saving' | 'unsaved' | 'reconnecting' | 'readonly' | null
+  leaveLosesWork?: boolean
+  status?: 'opening' | 'loading' | 'ready' | 'error'
+  error?: string
+}
 // term 标签**没有持久化字段**：ptyId 归 AppState.term（运行时），标签本身只有身份。
 export type TermTabInstance = { id: string; kind: 'term' }
 export type TabInstance =
@@ -2095,6 +2113,7 @@ export function focusSpec(s: { fileFocus?: FileFocus }): TabSpec {
 // 路径先归一化（fileKeyOf）：工作区内的绝对路径与相对路径指向同一个文件，必须落同一个标签，
 // 否则「从对话点开」与「从左栏文件树点开」会各开一个（用户看到的就是重复）。
 function tabKeyOf(t: TabInstance | TabSpec, ws: string | undefined): string | undefined {
+  if (t.kind === 'web' && t.artifactId) return `artifact\u0000${t.artifactId}`
   if (t.kind === 'file' && t.path) return `file\u0000${fileKeyOf(t.path, ws)}\u0000${t.mode ?? 'source'}`
   const plugin = pluginSpecOf(t)
   if (!plugin) return undefined
@@ -2256,7 +2275,8 @@ type PersistedTab =
   // term 与 activity/git 同形：只存身份（ptyId 是运行时，重启后由 termEnsure 重新建进程）。
   | { id: string; kind: 'activity' | 'git' | 'term' }
   | { id: string; kind: 'file'; path?: string; mode?: FileTabMode; toolId?: string; startLine?: number }
-  | { id: string; kind: 'web'; url: string; srcPath?: string }
+  // 产物标签只存身份：url 里是 daemon 的 oa_view ticket，跨重启必失效。
+  | { id: string; kind: 'web'; url?: string; srcPath?: string; artifactId?: string; artifactKey?: string; title?: string; type?: string }
   | { id: string; kind: `plugin:${string}`; params?: Record<string, unknown> }
 // 写盘形状。**这里刻意没有 restored**（R11c 裁决）：TabSet.restored 是运行时状态，
 // 一旦它出现在这个 interface 里就说明有人把它当成持久化字段了 —— 那会让「本次进程刚恢复」
@@ -2293,7 +2313,9 @@ function notifyPluginTabClosed(t: TabInstance): void {
   }
 }
 
-function toPersistedTab(t: TabInstance, s: AppState): PersistedTab | undefined {
+// 导出给 scripts/test-platform-tabs.mjs：持久化边界是「重启恢复」的唯一入口，
+// 纯函数才好钉「artifact 标签只存 id、不存一次性 ticket」这条契约。
+export function toPersistedTab(t: TabInstance, s: AppState): PersistedTab | undefined {
   // PR-14c：plugin 必须在 switch **之前**分流 —— `default:` 是 web 的兜底分支，把它写在那里
   // 不会报任何错（类型也过得去），症状是「重启后插件标签变成一张空白网页」。回归探针 T4 钉住。
   if (isPluginKind(t.kind)) {
@@ -2327,6 +2349,17 @@ function toPersistedTab(t: TabInstance, s: AppState): PersistedTab | undefined {
         ...(t.startLine != null ? { startLine: t.startLine } : {}),
       }
     default: {
+      if (t.artifactId) {
+        return {
+          id: t.id,
+          kind: 'web',
+          artifactId: t.artifactId,
+          ...(t.artifactKey ? { artifactKey: t.artifactKey } : {}),
+          ...(t.title ? { title: t.title } : {}),
+          ...(t.type ? { type: t.type } : {}),
+          ...(t.srcPath ? { srcPath: t.srcPath } : {}),
+        }
+      }
       const snap = webUrlSnapshot(t, s)
       if (!snap || snap.url.length > TABS_PERSIST_URL_MAX) return undefined
       return { id: t.id, kind: 'web', url: snap.url, ...(snap.srcPath ? { srcPath: snap.srcPath } : {}) }
@@ -2337,14 +2370,28 @@ function toPersistedTab(t: TabInstance, s: AppState): PersistedTab | undefined {
 // fromPersistedTab：存储形态 → 运行时标签（**新的 id**，见 loadPersistedTabs 的注释）。
 // web → 待重建态（只带 url/srcPath 快照，不带池身份）；file 的 openSeq 从 1 起；
 // plugin → 带 params 的插件实例（provider 缺失时由 RightPanel 渲染墓碑，见 unavailableReason）。
-function fromPersistedTab(p: PersistedTab, id: string): TabInstance {
+export function fromPersistedTab(p: PersistedTab, id: string): TabInstance {
   switch (p.kind) {
     case 'activity': case 'git': case 'term':
       return { id, kind: p.kind }
     case 'file':
       return { id, kind: 'file', ...(p.path ? { path: p.path } : {}), ...(p.mode ? { mode: p.mode } : {}), ...(p.toolId ? { toolId: p.toolId } : {}), ...(p.startLine != null ? { startLine: p.startLine } : {}), openSeq: 1 }
-    case 'web':
+    case 'web': {
+      if (p.artifactId) {
+        // 池身份（viewId）不恢复：重启后由 restorePlatformArtifactTabs 重新 view.open 拿新票。
+        return {
+          id,
+          kind: 'web',
+          artifactId: p.artifactId,
+          ...(p.artifactKey ? { artifactKey: p.artifactKey } : {}),
+          ...(p.title ? { title: p.title } : {}),
+          ...(p.type ? { type: p.type } : {}),
+          ...(p.srcPath ? { srcPath: p.srcPath } : {}),
+          status: 'opening',
+        } as TabInstance
+      }
       return { id, kind: 'web', url: p.url, ...(p.srcPath ? { srcPath: p.srcPath } : {}) }
+    }
     default:
       // plugin：TabInstance 联合里没有这个成员（理由同 toPersistedTab）→ 结构上它就是
       // PluginTabInstance。**断言只此一处**，并且注释说明为什么不在类型层扩展。
@@ -2390,10 +2437,18 @@ function sanitizePersistedTab(raw: unknown): PersistedTab | undefined {
     return { id, kind, ...(path ? { path } : {}), ...(mode ? { mode } : {}), ...(toolId ? { toolId } : {}), ...(startLine != null ? { startLine } : {}) }
   }
   if (kind === 'web') {
+    const srcPath = str(r.srcPath)
+    // 产物标签：身份是 artifactId，不是 URL（URL 里的 ticket 过期）。
+    const artifactId = str(r.artifactId)
+    if (artifactId && /^art_[A-Za-z0-9_-]+$/.test(artifactId)) {
+      const artifactKey = str(r.artifactKey)
+      const title = str(r.title)
+      const type = str(r.type)
+      return { id, kind, artifactId, ...(artifactKey ? { artifactKey } : {}), ...(title ? { title } : {}), ...(type ? { type } : {}), ...(srcPath ? { srcPath } : {}) }
+    }
     // 没有 url 就**无法重建** → 整条丢弃（规格 §3.3：不恢复点不开的死标签）。
     const url = str(r.url)
     if (!url || url.length > TABS_PERSIST_URL_MAX) return undefined
-    const srcPath = str(r.srcPath)
     return { id, kind, url, ...(srcPath ? { srcPath } : {}) }
   }
   return { id, kind }
@@ -4193,6 +4248,9 @@ export interface AppState {
   // tabIds 是**队列**：批量关闭（关其它/关右侧）撞到多个脏标签时，一次问一个，
   // 处理完一个再问下一个 —— 单槽会让后一个覆盖前一个，用户以为只丢了一个文件。
   closeConfirm?: { reason: 'close'; tabIds: string[] } | { reason: 'quit' }
+  // 产物标签的未保存确认：main 的池是唯一知道 saved 的一方，只有平台 close 回
+  // NEEDS_CONFIRM 时才弹；file 标签的 closeConfirm 不能复用（它的动作是保存/丢弃草稿）。
+  artifactClose?: { tabId: string; title: string }
   fileFocus?: FileFocus // 对话文件点击 → 文件 Tab 精确定位（seq 允许重复点击同一路径）
   questions: PendingQuestion[] // 模型→用户提问（ask_user；活跃会话镜像，按 run 归属）
   // agentSendError 最近一次「发给子智能体」的失败原因（undefined = 没有未读错误）。
@@ -4502,6 +4560,11 @@ export interface AppState {
   editCommand(type: 'file_open' | 'file_save' | 'file_close', payload: Record<string, unknown>): Promise<{ ok: boolean; error?: string; code?: string; data?: Record<string, unknown> }>
   setTabDirty(tabId: string, dirty: boolean): void // 编辑器把脏状态镜像进来（圆点 + 原生红点 + 关闭确认）
   cancelCloseConfirm(): void // 确认框「取消」：标签留着，脏内容不动
+  // —— 产物标签关闭（P0-10）——
+  // ask 先问 main：没有未保存内容就直接关，NEEDS_CONFIRM 才弹 artifactClose。
+  askCloseArtifact(tabId: string): void
+  confirmArtifactClose(): void
+  cancelArtifactClose(): void
   // 批量关闭（关其它 / 关右侧）：干净的直接关，脏的进确认队列（**绝不静默丢缓冲区**）
   closeTabs(ids: string[]): void
   // 确认框处理完一个标签：关掉它并把队列推进到下一个（没了就收起框）
@@ -4596,6 +4659,12 @@ export interface AppState {
   focusAgent(f?: AgentFocus): void
   // —— 右侧栏标签（阶段 1，docs/RIGHT_PANEL_TABS_PLAN.md）——
   openTab(spec: TabSpec, opts?: { activate?: boolean }): string // 打开或激活（阶段 1 幂等键 = kind）；返回标签 id
+  openPlatformArtifactTab(item: { id: string; key: string; title: string; type: string }, opts?: { placement?: 'panel' | 'workspace' }): string
+  /** Agent host.open / daemon 重连：ticket 已由平台签好，采用它而不是再 view.open。 */
+  adoptPlatformArtifact(e: { type: 'open' | 'activate' | 'reopen'; artifactId: string; viewId?: string; embedUrl?: string; title?: string }): void
+  /** 重启恢复：持久化里只有 artifactId 的标签，重新 view.open 拿票（池身份不跨进程）。 */
+  restorePlatformArtifactTabs(): void
+  patchTab(id: string, patch: Partial<WebTabInstance>): void
   // R08b：「预览」显式入口（文件树右键）——建 preview 标签 + 展开右栏 + 拉内容，三件事一起做。
   // opts 只给后台路径用（autoOpenVisualFile）：activate:false 不切标签/不展开，
   // quiet:true 环境不支持时不弹错，locate:false 表示调用方已经写过 fileFocus。
@@ -13297,6 +13366,34 @@ export const useAppStore = create<AppState>((set, get) => ({
     void bridge?.setDirty?.(Object.keys(next).length > 0)
   },
   cancelCloseConfirm: () => set({ closeConfirm: undefined }),
+  askCloseArtifact: (tabId) => {
+    if (!bridge?.platform) {
+      get().closeTabNow(tabId)
+      return
+    }
+    void (async () => {
+      const r = await bridge.platform!.close({ tabId, force: false })
+      if (r.ok || r.code === 'NOT_FOUND') {
+        get().closeTabNow(tabId)
+        return
+      }
+      if (r.code === 'NEEDS_CONFIRM') {
+        const t = syncTabsToRightTab(get()).tabs.find((x) => x.id === tabId)
+        set({ artifactClose: { tabId, title: t?.kind === 'web' ? (t.title ?? '产物') : '产物' } })
+        return
+      }
+      get().showToast(r.error ?? r.code ?? '关闭产物失败', 'error')
+    })()
+  },
+  confirmArtifactClose: () => {
+    const a = get().artifactClose
+    if (!a) return
+    set({ artifactClose: undefined })
+    // closeTabNow 是唯一的拆视图入口（它会带 force 调 platform.close）：
+    // 这里再单独 close 一次只会多打一发、且掩盖第二次的真实错误。
+    get().closeTabNow(a.tabId)
+  },
+  cancelArtifactClose: () => set({ artifactClose: undefined }),
   closeFile: () => {
     const s = get()
     const scope = tabScopeKey(s)
@@ -13791,6 +13888,96 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 所有订阅者白跑一轮通知（WebTab 的可见性 effect 也挂在同一个值上）。
   setPanelMenuOpen: (open) => set((s) => (s.panelMenuOpen === open ? {} : { panelMenuOpen: open })),
   setPreviewEmbedActive: (on) => set((s) => (s.previewEmbedActive === on ? {} : { previewEmbedActive: on })),
+  openPlatformArtifactTab: (item, opts) => {
+    const id = get().openTab({
+      kind: 'web',
+      // 不用 `artifact:` 前缀：那是旧产物标签的身份空间，旧发布/设计工具栏会认领它。
+      srcPath: `oa-artifact:${item.id}`,
+      artifactId: item.id,
+      artifactKey: item.key,
+      title: item.title,
+      type: item.type,
+      status: 'opening',
+    } as never, { activate: true })
+    void (async () => {
+      const r = await bridge?.platform?.open({ tabId: id, artifactId: item.id, placement: opts?.placement ?? 'panel' })
+      if (!r?.ok) {
+        get().patchTab(id, { status: 'error', error: r?.error ?? r?.code ?? '打开失败' })
+        return
+      }
+      get().patchTab(id, { viewId: r.data?.viewId, status: 'ready', title: r.data?.title ?? item.title })
+    })()
+    return id
+  },
+  adoptPlatformArtifact: (e) => {
+    const s = get()
+    const set0 = syncTabsToRightTab(s)
+    const existing = set0.tabs.find((t) => t.kind === 'web' && t.artifactId === e.artifactId) as
+      | (TabInstance & { kind: 'web'; title?: string; viewId?: string })
+      | undefined
+    if (existing) {
+      get().activateTab(existing.id)
+      if (e.type === 'activate') return
+      if (!e.embedUrl || !e.viewId) return
+      void (async () => {
+        const r = await bridge?.platform?.adopt({
+          tabId: existing.id,
+          artifactId: e.artifactId,
+          viewId: e.viewId!,
+          embedUrl: e.embedUrl!,
+          title: e.title,
+        })
+        if (r?.ok) get().patchTab(existing.id, { viewId: r.data?.viewId, status: 'ready', title: e.title || existing.title })
+      })()
+      return
+    }
+    // activate 只对「已有标签」有意义：没有标签可激活时平台会再发 open。
+    if (e.type === 'activate' || !e.embedUrl || !e.viewId) return
+    const id = get().openTab({
+      kind: 'web',
+      srcPath: `oa-artifact:${e.artifactId}`,
+      artifactId: e.artifactId,
+      artifactKey: `open-artifact://artifact/${e.artifactId}`,
+      title: e.title || e.artifactId,
+      status: 'opening',
+    } as never, { activate: true })
+    void (async () => {
+      const r = await bridge?.platform?.adopt({
+        tabId: id,
+        artifactId: e.artifactId,
+        viewId: e.viewId!,
+        embedUrl: e.embedUrl!,
+        title: e.title,
+      })
+      if (r?.ok) get().patchTab(id, { viewId: r.data?.viewId, status: 'ready', title: e.title || e.artifactId })
+      else get().patchTab(id, { status: 'error', error: r?.error ?? r?.code ?? '打开失败' })
+    })()
+  },
+  restorePlatformArtifactTabs: () => {
+    if (!bridge?.platform) return
+    const st = get()
+    const set0 = st.tabsByScope[tabScopeKey(st)]
+    for (const tab of set0?.tabs ?? []) {
+      if (tab.kind !== 'web' || !tab.artifactId || tab.viewId) continue
+      void (async () => {
+        const r = await bridge!.platform!.open({ tabId: tab.id, artifactId: tab.artifactId!, placement: 'panel' })
+        if (r.ok && r.data) get().patchTab(tab.id, { viewId: r.data.viewId, status: 'ready', title: r.data.title || tab.title })
+        else get().patchTab(tab.id, { status: 'error', error: r.error ?? r.code ?? '打开失败' })
+      })()
+    }
+  },
+  patchTab: (id, patch) => {
+    set((s) => {
+      for (const [scope, set0] of Object.entries(s.tabsByScope)) {
+        const i = set0.tabs.findIndex((t) => t.id === id)
+        if (i < 0) continue
+        const tabs = set0.tabs.slice()
+        tabs[i] = { ...tabs[i], ...patch } as TabInstance
+        return { tabsByScope: { ...s.tabsByScope, [scope]: { ...set0, tabs } } }
+      }
+      return {}
+    })
+  },
   // openTab：打开或激活一个标签。幂等键（阶段 2，见 tabKeyOf）：
   //   · file → kind + path + mode：**多实例**。同一文件可以同时有 diff 与 source 两个标签
   //     （D5），同一 (path, mode) 命中已有实例（更新 payload + openSeq，不新增）。
@@ -13868,7 +14055,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!tab) return
     set(tabPatch(s, scope, { ...set0, activeId: id, restored: false }))
     // web 标签 → 同步底层页面的激活态。内层标签条退役后，这里是**唯一**的切页入口。
-    if (tab.kind === 'web') {
+    if (tab.kind === 'web' && tab.artifactId && bridge?.platform) {
+      // 产物视图在独立池：它的 viewId 是池 id，不能交给 embedActivate（那是另一个池）。
+      void bridge.platform.activate(tab.id)
+    } else if (tab.kind === 'web') {
       if (tab.viewId) {
         get().markPreviewSeen(tab.viewId) // 用户点开 = 看到了（未读点立即消失，不等 nav 事件）
         // 阶段 3：休眠标签的恢复在主进程里做（重建 + 加载，**沿用原 id**）。恢复失败必须让
@@ -13893,6 +14083,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
   closeTab: (id) => {
+    // 产物标签：未保存状态只有 main 的视图池知道，先走平台 close 问一次。
+    const cur = syncTabsToRightTab(get()).tabs.find((x) => x.id === id)
+    if (cur?.kind === 'web' && cur.artifactId && bridge?.platform) {
+      get().askCloseArtifact(id)
+      return
+    }
     // dirty 的编辑标签**不直接关**：弹三选（保存/丢弃/取消），取消则标签留着、内容不动。
     // 批量关闭（关其它/关右侧）走同一个守卫 → 脏标签会被留下并弹一个框，宁可少关一个，
     // 也不静默丢掉用户没保存的内容。
@@ -13933,7 +14129,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (gone.kind === 'file') disposeMediaElementsForPath((gone as FileTabInstance).path ?? '', gone.id)
     // web 标签 → 真关掉底层页面（视图池是进程级单例，不关就是僵尸渲染进程）。
     // 注意：关页面会触发 embed-nav → syncWebTabs 会看到该 key 消失，此时标签已不在集合里（幂等）。
-    if (gone.kind === 'web') {
+    if (gone.kind === 'web' && gone.artifactId) {
+      // 产物视图在独立池里：不还回去就是僵尸渲染进程。force 是因为走到这里
+      // 要么 askCloseArtifact 已经问过，要么是批量关闭（P1 再补批量确认）。
+      void bridge?.platform?.close({ tabId: gone.id, force: true })
+    } else if (gone.kind === 'web') {
       // LiveView 回路（G3 / Q4）：关掉的若是当前 live 会话的标签，Board 要回画布，
       // 不能停在一块空面板上。通知必须在关页面之前发 —— 关页面会让 embed-nav 里的
       // 目标消失，那时再判就分不清"用户关了标签"和"池子把它休眠了"。
@@ -14061,6 +14261,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const other = source === 'native' ? 'mcp' : 'native'
     const kept: TabInstance[] = set0.tabs.filter((t) => {
       if (t.kind !== 'web') return true
+      // 产物标签复用 web kind，但身份在独立池（artifactId），不属于 embed/mcp 任一数据源：
+      // 让下面的英文对账把它当「无 id 空标签」收养，会把它改成浏览器页 / 直接吃掉。
+      if (t.artifactId) return true
       // 阶段 5：重启恢复的**待重建**标签（有 url 快照、没有池身份）本来就不该出现在视图池里，
       // 直到用户点它 → 不能拿「池里没有它」当成「页面被关了」把它删掉（那正好把恢复的 web
       // 标签全吃掉：重启后主进程推来的第一帧 targets 是空的）。
@@ -14073,7 +14276,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 显式标注类型：TS 5.5+ 会为这类回调**推断出类型谓词**，`!isPendingWebTab(t)` 在谓词里
     // 变成 `Exclude<TabInstance, WebTabInstance>`，与 `t.kind === 'web'` 求交后得到 never。
     const pending: WebTabInstance[] = kept.filter(isPendingWebTab)
-    const generics: TabInstance[] = kept.filter((t) => t.kind === 'web' && !isPendingWebTab(t) && webTabKey(t, source) === undefined && webTabKey(t, other) === undefined)
+    const generics: TabInstance[] = kept.filter((t) => t.kind === 'web' && !t.artifactId && !isPendingWebTab(t) && webTabKey(t, source) === undefined && webTabKey(t, other) === undefined)
     // 用 id 集合而不是数组 includes（引用比较）：标签 id 在集合内唯一（newTabId / 恢复时的重发），
     // 且省掉 O(n²)。
     const genericIds = new Set(generics.map((t) => t.id))
@@ -14114,7 +14317,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     // ④ 组装：web 标签插回「原来第一个 web 标签」的位置，其余标签相对顺序不变。
     //    注意 nonWeb 必须**只含非 web**：solid 里还留着复用下来的 web 标签，混进来就会重复。
-    const nonWeb = solid.filter((t) => t.kind !== 'web')
+    // 产物标签与 file/term 一样按原位置保留，只让真 web 页走下面的对账。
+    const nonWeb = solid.filter((t) => t.kind !== 'web' || t.artifactId)
     const firstWebIdx = set0.tabs.findIndex((t) => t.kind === 'web')
     const insertAt = firstWebIdx < 0
       ? nonWeb.length

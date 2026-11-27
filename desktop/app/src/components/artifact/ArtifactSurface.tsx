@@ -1,0 +1,109 @@
+import { useEffect, useRef } from 'react'
+import { useAppStore, type WebTabInstance } from '../../store/useAppStore'
+import { embedRectOf } from '../../lib/embedRect'
+import { showNativeViewGuarded } from '../../lib/nativeViewGate'
+import { uiModalOpenOf } from '../../lib/uiOverlay'
+import type { PlatformApi } from '../../platform/types'
+import { ArtifactStatus } from './ArtifactStatus'
+import './artifact.css'
+
+/**
+ * 产物 Shell 的挂载点。
+ *
+ * 这里**不渲染**产物内容：真正的 WebContentsView 在 main 的 artifact-view 池里，
+ * 本组件只负责量矩形、激活、显隐和浮层 gate。与 WebTab 的边界一致：
+ * DOM 只提供一个准确的坑位，原生视图浮在它上面。
+ */
+export function ArtifactSurface({
+  tab,
+  maximized,
+  platform,
+}: {
+  tab: WebTabInstance
+  maximized: boolean
+  platform: PlatformApi
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  const rightExpanded = useAppStore((s) => s.rightExpanded)
+  const modalOpen = useAppStore((s) =>
+    uiModalOpenOf({
+      inSettings: s.inSettings,
+      inSkills: s.inSkills,
+      inCron: s.inCron,
+      inArtifacts: s.inArtifacts,
+      showNewWsModal: s.showNewWsModal,
+      askQuestion: s.questions.length > 0,
+      askRelease: !!s.release,
+    }),
+  )
+  const suppressed = !rightExpanded || modalOpen
+
+  // 激活 + 可见性：切标签、panel↔max、浮层 gate 都走这里。
+  useEffect(() => {
+    if (!tab.viewId) return
+    let alive = true
+    void (async () => {
+      if (!alive) return
+      await platform.activate(tab.id)
+      const r = ref.current ? embedRectOf(ref.current) : undefined
+      if (r) await platform.rect(tab.id, r)
+      await showNativeViewGuarded(
+        {
+          show: async (rect) => {
+            if (rect) await platform.rect(tab.id, rect)
+            return platform.visible(tab.id, true)
+          },
+          hide: () => platform.visible(tab.id, false),
+        },
+        () => suppressed,
+      )
+    })()
+    return () => {
+      alive = false
+      void platform.visible(tab.id, false)
+    }
+  }, [tab.id, tab.viewId, suppressed, maximized, platform])
+
+  // 只量、不猜：量不到（卸载/0×0）什么都不发，避免把原生视图缩成 80×80。
+  useEffect(() => {
+    const el = ref.current
+    if (!el || !tab.viewId) return
+    let raf = 0
+    const push = () => {
+      raf = 0
+      const r = embedRectOf(el)
+      if (r) void platform.rect(tab.id, r)
+    }
+    const ro = new ResizeObserver(() => {
+      if (!raf) raf = requestAnimationFrame(push)
+    })
+    ro.observe(el)
+    push()
+    const onWin = () => {
+      if (!raf) raf = requestAnimationFrame(push)
+    }
+    window.addEventListener('resize', onWin)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', onWin)
+      if (raf) cancelAnimationFrame(raf)
+    }
+  }, [tab.id, tab.viewId, platform])
+
+  if (tab.status === 'error') {
+    return <ArtifactStatus tab={tab} platform={platform} />
+  }
+
+  return (
+    <div
+      ref={ref}
+      className="artifact-surface"
+      data-artifact-id={tab.artifactId}
+      data-view-id={tab.viewId ?? ''}
+    >
+      {tab.status === 'opening' || tab.status === 'loading' ? (
+        <div className="artifact-surface__loading">正在打开产物…</div>
+      ) : null}
+    </div>
+  )
+}

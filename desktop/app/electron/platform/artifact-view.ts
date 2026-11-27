@@ -1,0 +1,455 @@
+// electron/platform/artifact-view.ts — 产物 Shell 的独立视图池（P0-09）。
+//
+// **为什么不复用 `electron/embed.ts`**（V3 §7.2）：那是浏览器/CDP 池 —— `EmbedEntry.adapter`
+// 非可选、`did-finish-load` 强制 attach debugger、LRU 是「休眠销毁」、partition 与预览共用。
+// 产物 Shell 的每一条都相反：不接调试器（它是第三方页面，不是给 Agent 操作的对象）、
+// 不能休眠（休眠 = 编辑器里的未保存内容消失）、要独立 partition（见 platform-session.ts）。
+// 硬塞进 embed.ts 要改 10+ 个耦合点，还会威胁现有浏览器预览。所以这里是**第二个、更小的池**。
+//
+// 三条硬约束：
+//   1. sandbox + contextIsolation + 无 preload：产物页是**第三方内容**，主进程不向它注入
+//      任何 API。Harness 与它的通道是 daemon 的 WebSocket，不是 window.hai。
+//   2. 导航只允许 daemon origin。Shell 内部的 `/`、`/a/<id>` 走 Harness 自己的标签，
+//      外链交给系统浏览器 —— 绝不让产物页把用户带到一个"看起来像 Harness"的页面里。
+//   3. 上限 MAX_LIVE 个（每窗口）。牺牲者只能是 `saved === 'saved' && !leaveLosesWork`
+//      的**最久未用**者；找不到就 NEED_CLOSE 让用户自己关 —— 池满绝不能悄悄丢工作。
+//
+// 纯函数（`pickEvictionVictim` / `classifyNavigation` / `classifyWindowOpen` / `isValidRect` /
+// `shouldConfirmClose`）与 electron 无关，`artifact-view-test.ts` 在纯 Node 里跑；
+// electron 只在真正建视图时才 require（同 supervisor.ts 的取舍）。
+import type { BrowserWindow, WebContentsView } from 'electron'
+import type { EmbedRect } from '../embed'
+import { OPEN_ARTIFACT_PARTITION } from './platform-session'
+
+/** 每窗口同时存活的产物视图上限（§8）。第 5 个进来时要牺牲一个 saved 的最久未用者。 */
+export const MAX_LIVE = 4
+/** Shell 的底色：dark 主题的 paper-2 附近。加载中不该闪白。 */
+const BACKGROUND = '#16171b'
+/** 还没有量到 rect 时的占位：1x1 不可见，避免 setBounds 收到 0 宽高。 */
+const PLACEHOLDER_BOUNDS: EmbedRect = { x: 0, y: 0, width: 1, height: 1 }
+/** `did-fail-load` 的 ERR_ABORTED：我们自己换 URL / 关标签时的正常中断，不是错误。 */
+const ERR_ABORTED = -3
+
+/** Shell 上报的保存态（Go 侧 `shell.event` 里的 saved）。 */
+export type SavedState = 'saved' | 'saving' | 'unsaved' | 'reconnecting' | 'readonly' | null
+
+export interface ArtifactView {
+  /** Harness 侧 tabId：`t1`/`t2`… */
+  id: string
+  artifactId: string
+  /** daemon 的 view ticket id（`platform_close` 要用它）。 */
+  viewId: string
+  win: BrowserWindow
+  view: WebContentsView
+  visible: boolean
+  bounds: EmbedRect | null
+  saved: SavedState
+  leaveLosesWork: boolean
+  /** 单调递增的使用序号；越大越新。 */
+  lastUsed: number
+  crashed: boolean
+}
+
+/** main → renderer（`platform:event`）的视图侧事件。 */
+export type PlatformViewEvent =
+  | { type: 'ready'; tabId: string }
+  | { type: 'crashed'; tabId: string; reason: string }
+  | { type: 'library' }
+  | { type: 'open'; artifactId: string }
+  | { type: 'error'; tabId: string; code: string; message: string }
+
+export interface OpenArtifactParams {
+  artifactId: string
+  viewId: string
+  /** daemon 给的 `embed_url`（带 `oa_view` ticket）。必须是 http(s)。 */
+  embedUrl: string
+  bounds?: EmbedRect
+}
+
+// —— 纯函数 ——
+
+/** rect 合法性：IPC 来的四个数可能是 NaN / 0 / 负数，`setBounds` 收到会抛或画出鬼影。 */
+export function isValidRect(rect: Partial<EmbedRect> | null | undefined): rect is EmbedRect {
+  if (!rect) return false
+  const { x, y, width, height } = rect
+  if (typeof x !== 'number' || typeof y !== 'number' || typeof width !== 'number' || typeof height !== 'number') return false
+  if (![x, y, width, height].every((n) => Number.isFinite(n))) return false
+  return width > 0 && height > 0
+}
+
+/**
+ * embed_url 的 origin。只认 http(s)：`file:` / `javascript:` / `data:` 一律 null ——
+ * 这条判断在 open 之前，所以「daemon 返回了奇怪 URL」不会变成一个能加载本地文件的视图。
+ */
+export function daemonOriginOf(embedUrl: string): string | null {
+  try {
+    const u = new URL(embedUrl)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+    return u.origin
+  } catch {
+    return null
+  }
+}
+
+export type NavigationDecision =
+  | { action: 'allow' }
+  | { action: 'library' }
+  | { action: 'open'; artifactId: string }
+  | { action: 'external'; url: string }
+  | { action: 'deny' }
+
+const ARTIFACT_PATH = /^\/a\/(art_[A-Za-z0-9_-]+)/
+
+/**
+ * `will-navigate` 的判定（§8.2）：
+ *   · origin 必须是 daemon origin —— 否则 `external`（http/https 交给系统浏览器）或 `deny`；
+ *   · 同源的 `/` 是「产物库」→ `library`（Harness 自己的页面，不该在 Shell 里显示）；
+ *   · 同源的 `/a/art_x` 是「打开某个产物」→ `open`（同样交给 Harness 的标签，不在这里导航）；
+ *   · 同源的其它路径 → `allow`（Shell 自己的路由）。
+ *
+ * 注意 `library` / `open` 都要 `preventDefault`：它们是**给 renderer 的信号**，不是页面跳转。
+ * 否则用户在 Shell 里点一下产物卡片，整个 Shell 就跳走了，Harness 的标签还停在原地。
+ */
+export function classifyNavigation(rawUrl: string, daemonOrigin: string): NavigationDecision {
+  let u: URL
+  try {
+    u = new URL(rawUrl)
+  } catch {
+    return { action: 'deny' }
+  }
+  const isHttp = u.protocol === 'http:' || u.protocol === 'https:'
+  if (!isHttp) return { action: 'deny' }
+  if (!daemonOrigin || u.origin !== daemonOrigin) return { action: 'external', url: u.toString() }
+  if (u.pathname === '/' || u.pathname === '') return { action: 'library' }
+  const m = ARTIFACT_PATH.exec(u.pathname)
+  if (m) return { action: 'open', artifactId: m[1] }
+  return { action: 'allow' }
+}
+
+export type WindowOpenDecision = { action: 'external'; url: string } | { action: 'deny' }
+
+/**
+ * `window.open` / `target=_blank`：只把 http(s) 交给系统浏览器。
+ * 真的在应用里开一个新窗口需要完整的窗口生命周期（尺寸、主题、关闭、池归属），
+ * 而 `shell.openExternal` 满足 99% 的真实需求 —— 这也让 `javascript:` 之类无从借道。
+ */
+export function classifyWindowOpen(rawUrl: string): WindowOpenDecision {
+  try {
+    const u = new URL(rawUrl)
+    if (u.protocol === 'http:' || u.protocol === 'https:') return { action: 'external', url: u.toString() }
+  } catch {
+    /* fallthrough → deny */
+  }
+  return { action: 'deny' }
+}
+
+export interface EvictionCandidate {
+  id: string
+  saved: SavedState
+  leaveLosesWork: boolean
+  lastUsed: number
+}
+
+/**
+ * 池满时的牺牲者：`saved === 'saved' && !leaveLosesWork` 里 `lastUsed` 最小的那个。
+ * 没有候选 → null（调用方抛 NEED_CLOSE，让用户自己选要关哪个）。
+ * 纯函数的好处：这条「绝不给未保存的视图判死刑」的规则可以被单测穷举。
+ */
+export function pickEvictionVictim(candidates: readonly EvictionCandidate[]): string | null {
+  let victim: EvictionCandidate | null = null
+  for (const c of candidates) {
+    if (c.saved !== 'saved' || c.leaveLosesWork) continue
+    if (!victim || c.lastUsed < victim.lastUsed) victim = c
+  }
+  return victim ? victim.id : null
+}
+
+export interface ArtifactViewStateData {
+  id: string
+  artifactId: string
+  viewId: string
+  saved: SavedState
+  leaveLosesWork: boolean
+  crashed: boolean
+  visible: boolean
+  bounds: EmbedRect | null
+  active: boolean
+}
+
+export type ArtifactViewState = { ok: true; data: ArtifactViewStateData } | { ok: false; code: 'NOT_FOUND' }
+
+/** 关闭前是否需要用户确认（`platform:close` 的 NEEDS_CONFIRM 判据）。 */
+export function shouldConfirmClose(v: Pick<ArtifactViewStateData, 'saved' | 'leaveLosesWork'>): boolean {
+  return v.saved === 'saving' || v.leaveLosesWork
+}
+
+// —— 池状态 ——
+
+const views = new Map<string, ArtifactView>()
+/**
+ * 每个窗口自己的「当前激活」。用 Map 而不是一个全局 activeId：两个窗口各有一个产物标签时，
+ * 在 A 窗口切标签不该把 B 窗口的视图 `setVisible(false)`（症状是「另一个窗口白屏」）。
+ */
+const activeByWindow = new Map<number, string>()
+let seq = 0
+let targetSeq = 0
+let sink: (e: PlatformViewEvent) => void = () => {}
+
+export function setArtifactSink(fn: (e: PlatformViewEvent) => void): void {
+  sink = fn
+}
+
+function emit(e: PlatformViewEvent): void {
+  try {
+    sink(e)
+  } catch {
+    // sink 是 renderer 通道（窗口可能正在销毁）：它的异常不该打断导航处理或事件循环。
+  }
+}
+
+type ElectronApi = typeof import('electron')
+
+function electron(): ElectronApi {
+  return require('electron') as ElectronApi
+}
+
+function liveViews(win?: BrowserWindow): ArtifactView[] {
+  const all = [...views.values()]
+  return win ? all.filter((v) => v.win === win) : all
+}
+
+function syncVisibility(win: BrowserWindow): void {
+  const active = activeByWindow.get(win.id) ?? null
+  for (const e of views.values()) {
+    if (e.win !== win) continue
+    try {
+      e.view.setVisible(e.id === active && e.visible)
+    } catch {
+      // 视图/窗口已销毁：可见性已经没有意义，条目由 close 路径清理。
+    }
+  }
+}
+
+// —— open ——
+
+/**
+ * 打开（或复用）一个产物视图。
+ *
+ * 复用规则：同一窗口里同一 artifactId 的**未崩溃**视图直接激活 —— 产物是「一个 artifact
+ * 一个标签」，重复 open 不该让 Shell 重新加载（丢掉编辑器里的草稿）。崩溃的视图不复用：
+ * 渲染进程没了，里面不存在可保留的状态，重开一次（§8.5 的「重开一次」就是这条路径）。
+ *
+ * 抛错（带 `code`，供 IPC 映射）：
+ *   · `BAD_EMBED_URL` —— 不是 http(s)；
+ *   · `NEED_CLOSE` —— 池满且没有可牺牲的 saved 视图。
+ */
+export function openArtifactView(win: BrowserWindow, p: OpenArtifactParams): ArtifactView {
+  const origin = daemonOriginOf(p.embedUrl)
+  if (!origin) throw Object.assign(new Error(`bad embed url: ${p.embedUrl}`), { code: 'BAD_EMBED_URL' })
+
+  const reusable = liveViews(win).find((v) => v.artifactId === p.artifactId && !v.crashed)
+  if (reusable) {
+    // 同一个 artifact 的 ticket 会换（每次 view.open 一个新 view_id），URL 里带着它。
+    if (reusable.view.webContents.getURL() !== p.embedUrl) {
+      void reusable.view.webContents.loadURL(p.embedUrl).catch(() => {})
+    }
+    reusable.viewId = p.viewId
+    activateArtifactView(reusable.id)
+    return reusable
+  }
+  // 同一 artifact 的崩溃条目先清掉，否则它会占着 MAX_LIVE 的名额却永远不可用。
+  for (const v of liveViews(win)) if (v.artifactId === p.artifactId && v.crashed) closeArtifactView(v.id)
+
+  while (liveViews(win).length >= MAX_LIVE) {
+    const victim = pickEvictionVictim(liveViews(win))
+    if (!victim) throw Object.assign(new Error('NEED_CLOSE'), { code: 'NEED_CLOSE' })
+    closeArtifactView(victim)
+  }
+
+  const { session, WebContentsView: WebContentsViewCtor, shell } = electron()
+  const id = `t${++targetSeq}`
+  const view = new WebContentsViewCtor({
+    webPreferences: {
+      session: session.fromPartition(OPEN_ARTIFACT_PARTITION),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
+      // 后台标签保持完整帧率：产物 Shell 有 SSE / 自动保存 / 协作光标，节流会让「切回来
+      // 一看还在原地」变成常态（§8.1 明确要求 true）。
+      backgroundThrottling: true,
+      // 不挂 preload、不许 <webview>：Shell 是第三方页面，主进程不向它注入任何东西。
+      webviewTag: false,
+      spellcheck: false,
+    },
+  })
+  view.setBackgroundColor(BACKGROUND)
+
+  view.webContents.setWindowOpenHandler(({ url }) => {
+    const d = classifyWindowOpen(url)
+    if (d.action === 'external') void shell.openExternal(d.url).catch(() => {})
+    return { action: 'deny' }
+  })
+
+  view.webContents.on('will-navigate', (details, legacyUrl) => {
+    // Electron 45 把 URL 放进了 details；旧形态仍作为第二参数给（留着做兼容，不靠它）。
+    const raw = details.url || legacyUrl
+    const d = classifyNavigation(raw, origin)
+    switch (d.action) {
+      case 'allow':
+        return
+      case 'library':
+        details.preventDefault()
+        emit({ type: 'library' })
+        return
+      case 'open':
+        details.preventDefault()
+        emit({ type: 'open', artifactId: d.artifactId })
+        return
+      case 'external':
+        details.preventDefault()
+        void shell.openExternal(d.url).catch(() => {})
+        return
+      case 'deny':
+        details.preventDefault()
+        return
+    }
+  })
+
+  const entry: ArtifactView = {
+    id,
+    artifactId: p.artifactId,
+    viewId: p.viewId,
+    win,
+    view,
+    visible: false,
+    bounds: isValidRect(p.bounds) ? p.bounds : null,
+    saved: null,
+    leaveLosesWork: false,
+    lastUsed: 0,
+    crashed: false,
+  }
+
+  view.webContents.on('did-finish-load', () => {
+    // 加载成功即视为可用：上一次的 did-fail-load / 崩溃标记不能永久毒化这个条目
+    // （否则一次网络抖动就让该 artifact 永远走「关掉重建」，丢掉编辑器里的草稿）。
+    entry.crashed = false
+    emit({ type: 'ready', tabId: id })
+  })
+  view.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
+    if (!isMainFrame) return
+    if (code === ERR_ABORTED) return
+    emit({ type: 'error', tabId: id, code: String(code), message: desc })
+    // 主框架加载失败 = 这个标签没法用；标成 crashed 让下一次 open 走「重开一次」而不是
+    // 复用一个永远白屏的视图。
+    entry.crashed = true
+  })
+  view.webContents.on('render-process-gone', (_e, details) => {
+    entry.crashed = true
+    entry.visible = false
+    emit({ type: 'crashed', tabId: id, reason: details?.reason ?? 'unknown' })
+  })
+
+  win.contentView.addChildView(view)
+  view.setBounds(entry.bounds ?? PLACEHOLDER_BOUNDS)
+  view.setVisible(false)
+  views.set(id, entry)
+  void view.webContents.loadURL(p.embedUrl).catch(() => {
+    // 失败详情由 did-fail-load 上报（这里再抛一次只会变成 unhandled rejection）。
+  })
+  activateArtifactView(id)
+  return entry
+}
+
+// —— activate / bounds / visible / saved / close ——
+
+export function activateArtifactView(id: string): void {
+  const v = views.get(id)
+  if (!v) return
+  activeByWindow.set(v.win.id, id)
+  v.lastUsed = ++seq
+  syncVisibility(v.win)
+}
+
+/** 只改 rect：**不 reload**、不换 URL（右栏 ↔ 放大只是摆放变化，§7.2 的验收点）。 */
+export function setArtifactBounds(id: string, rect: Partial<EmbedRect>): boolean {
+  const v = views.get(id)
+  if (!v) return false
+  if (!isValidRect(rect)) return false
+  try {
+    v.view.setBounds(rect)
+  } catch {
+    return false
+  }
+  v.bounds = rect
+  return true
+}
+
+/** 只有「本窗口激活 + 自己 visible」的视图才会真的显示 —— 两层条件缺一个就会串台。 */
+export function setArtifactVisible(id: string, on: boolean): void {
+  const v = views.get(id)
+  if (!v) return
+  v.visible = on
+  syncVisibility(v.win)
+}
+
+export function setArtifactSaved(id: string, saved: SavedState, leaveLosesWork: boolean): void {
+  const v = views.get(id)
+  if (!v) return
+  v.saved = saved
+  v.leaveLosesWork = leaveLosesWork
+}
+
+export function closeArtifactView(id: string): void {
+  const v = views.get(id)
+  if (!v) return
+  views.delete(id)
+  if (activeByWindow.get(v.win.id) === id) activeByWindow.delete(v.win.id)
+  try {
+    v.win.contentView.removeChildView(v.view)
+  } catch {
+    // 窗口已经销毁（或视图已不在 contentView 里）。
+  }
+  try {
+    v.view.webContents.close()
+  } catch {
+    // 渲染进程已 gone 时 close 会抛。
+  }
+}
+
+/** 窗口关闭时由 main 调用：池的生命周期跟着窗口走（否则 daemon 侧会留下孤儿 view ticket）。 */
+export function closeArtifactViewsForWindow(win: BrowserWindow): number {
+  const doomed = liveViews(win).map((v) => v.id)
+  for (const id of doomed) closeArtifactView(id)
+  activeByWindow.delete(win.id)
+  return doomed.length
+}
+
+export function artifactViewState(id: string): ArtifactViewState {
+  const v = views.get(id)
+  if (!v) return { ok: false, code: 'NOT_FOUND' }
+  return {
+    ok: true,
+    data: {
+      id: v.id,
+      artifactId: v.artifactId,
+      viewId: v.viewId,
+      saved: v.saved,
+      leaveLosesWork: v.leaveLosesWork,
+      crashed: v.crashed,
+      visible: v.visible,
+      bounds: v.bounds,
+      active: activeByWindow.get(v.win.id) === v.id,
+    },
+  }
+}
+
+/** 诊断 / `platform:status` 用：不带 BrowserWindow / WebContentsView 的摘要。 */
+export function listArtifactViews(win?: BrowserWindow): ArtifactViewStateData[] {
+  const out: ArtifactViewStateData[] = []
+  for (const v of liveViews(win)) {
+    const s = artifactViewState(v.id)
+    if (s.ok) out.push(s.data)
+  }
+  return out
+}

@@ -9,7 +9,9 @@ import reactHooks from 'eslint-plugin-react-hooks'
 import reactRefresh from 'eslint-plugin-react-refresh'
 
 export default tseslint.config(
-  { ignores: ['dist', 'dist-electron', 'release', 'node_modules', 'e2e', 'scripts', '.playwright-cli'] },
+  // resources/ 是构建产物区（open-artifact runtime 里有上游的 .d.ts，不属于本工程）：
+  // 不 ignore 的话 eslint 会去 parse vendor 里的类型文件，直接报 project service 错误。
+  { ignores: ['dist', 'dist-electron', 'release', 'node_modules', 'e2e', 'scripts', '.playwright-cli', 'resources', 'lab'] },
   {
     files: ['**/*.{ts,tsx}'],
     extends: [js.configs.recommended, ...tseslint.configs.recommended],

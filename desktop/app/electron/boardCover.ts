@@ -83,9 +83,6 @@ export function boardCoverHtml(doc: unknown, opts?: { width?: number; height?: n
   const shapes = coverShapesOf(doc)
   const title = escHtml(String(opts?.title ?? '').trim())
 
-  let sx = 0
-  let sy = 0
-  let k = 1
   if (shapes.length) {
     const minX = Math.min(...shapes.map((s) => s.x))
     const minY = Math.min(...shapes.map((s) => s.y))
@@ -93,9 +90,9 @@ export function boardCoverHtml(doc: unknown, opts?: { width?: number; height?: n
     const maxY = Math.max(...shapes.map((s) => s.y + s.h))
     const bw = Math.max(1, maxX - minX)
     const bh = Math.max(1, maxY - minY)
-    k = Math.min((W - pad * 2) / bw, (H - pad * 2) / bh)
-    sx = (W - bw * k) / 2 - minX * k
-    sy = (H - bh * k) / 2 - minY * k
+    const k = Math.min((W - pad * 2) / bw, (H - pad * 2) / bh)
+    const sx = (W - bw * k) / 2 - minX * k
+    const sy = (H - bh * k) / 2 - minY * k
     // 统一用 <g transform="translate(...) scale(k)"> 表达：文本字号也跟着缩放，
     // 与真实画布的"缩放看整块板"一致。
     const parts: string[] = []

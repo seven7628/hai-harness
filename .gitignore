@@ -111,6 +111,16 @@ testdata/
 /desktop/vendor/chrome-devtools-mcp/
 /desktop/vendor/ego-browser-skill/
 
+# —— open-artifact runtime（P0-02）——
+# 61 MB 解包产物，由 `npm run fetch:open-artifact` 按 open-artifact.lock.json
+# （version + sha256 + bytes）重建；入库的只有 lock 和署名文件
+# resources/LICENSE.open-artifact / NOTICE.open-artifact，目录本身与下载缓存都不入库。
+/desktop/app/resources/open-artifact/
+# 解包中途崩溃留下的 staging 目录（正常路径会自己清掉）
+/desktop/app/resources/.open-artifact.staging-*/
+# tarball 下载缓存（22 MB）
+/desktop/app/.cache/
+
 # —— 依赖 ——
 node_modules/
 

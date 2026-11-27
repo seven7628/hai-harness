@@ -65,6 +65,7 @@ import (
 	"github.com/seven7628/hai-harness/hooks"
 	"github.com/seven7628/hai-harness/mcp"
 	"github.com/seven7628/hai-harness/memory"
+	"github.com/seven7628/hai-harness/platform"
 	"github.com/seven7628/hai-harness/plugin"
 	"github.com/seven7628/hai-harness/plugin/browser"
 	computerplugin "github.com/seven7628/hai-harness/plugin/computer"
@@ -1636,6 +1637,9 @@ type manager struct {
 	hubUnpricedWarned map[agenthub.AgentID]bool
 	// hubSessionLocks 每个智能体一把装配锁（见 lockHubAgent）。
 	hubSessionLocks map[string]*sync.Mutex
+	// platform Open Artifact 平台接线（P0-08，见 platform_wire.go）。flag=false
+	// （HAI_PLATFORM_V3!=1）时恒 nil：旧路径逐字不变。
+	platform *platformWire
 	// —— 产物版本库（V2 A4/A6，见 artifact_commands.go） ——
 	//
 	// artifactStores 每个工作区一个版本库实例（key = 工作区绝对路径），懒开。
@@ -1833,6 +1837,7 @@ const (
 	runtimeProject  runtimeKind = iota // 现有工作区：项目上下文 + 工具面
 	runtimeHubAgent                    // Agent Hub 智能体：全局层 + 工具面，无项目上下文
 	runtimePlugin                      // 插件虚拟 Project：全局层 + denylist，home 在 plugin-sessions/（09 §4）
+	runtimeArtifact                    // 产物会话（P0-08）：全局层 + 产物根，不读项目 hooks
 )
 
 type workspaceRuntime struct {
@@ -1915,6 +1920,11 @@ func (m *manager) get(wsPath, id string) *bridgeSession {
 		// 一个项目 kind 的 runtime（读项目层、混进 m.workspaces）。blocks_page/compact
 		// 这类按 workspace+session_id 寻址的命令会因此留下幻影 runtime，直接判「没有会话」。
 		return nil
+	}
+	// 产物会话（runtimeArtifact）同理：产物根不是工作区，m.runtime(wsPath) 会为它造
+	// 一个项目 runtime（沙箱 release gate 就会走到这里）。先查平台运行态。
+	if bs := m.platformSession(wsPath, id); bs != nil {
+		return bs
 	}
 	ws := m.runtime(wsPath)
 	if ws == nil {
@@ -2037,6 +2047,11 @@ func (m *manager) execSandbox(workspace, sid string, profile personaProfile, gat
 	// exports/LOCK/art_*）仍然写拒绝（读放行）。只加项目会话：Hub / 插件 / 只读转换
 	// 沙箱不该拿到全局写面。
 	if root := artifactsRootOrEmpty(); root != "" {
+		opts = append(opts, sandbox.WithArtifactsRoot(root))
+	}
+	// 产物会话（runtimeArtifact）：把该产物根重开为源码写面（P0-08）。只开这一棵 ——
+	// 产物会话不该顺带拿到全局 ~/.go-code/artifacts 写面。
+	if root := m.platformArtifactRoot(workspace); root != "" {
 		opts = append(opts, sandbox.WithArtifactsRoot(root))
 	}
 	// TEMP-STARTUP A7：NewSeatbelt（含 /usr/bin/true 子进程探测）
@@ -2505,9 +2520,10 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	// 闭包捕获变量本身，首次 Run 前 bs 已赋值，告警才能经 bs.emit 到达 UI。
 	warnHook := func(name, message string) { bs.warnHook(name, message) }
 	hookOpt := session.WithHooks(nil)
-	if ws.kind == runtimeHubAgent || ws.kind == runtimePlugin {
+	if ws.kind == runtimeHubAgent || ws.kind == runtimePlugin || ws.kind == runtimeArtifact {
 		// 插件虚拟 Project 与 Hub 同规（09 §4.3 第 1 点）：插件 home 是**插件自己**
 		// 可写的目录，把它当 WorkspaceDir 就等于「插件写 hooks.json、宿主执行命令」。
+		// 产物会话（P0-08）同规：产物根是产物源码目录，不是工作区，不读项目 hooks。
 		hookOpt = m.hooksOptionUser(wsPath, id, warnHook)
 	} else {
 		hookOpt = m.hooksOption(wsPath, id, warnHook)
@@ -2734,6 +2750,11 @@ func (m *manager) dispatch(c command) {
 	// 产物管理命令（artifact_cmd_*，V2 §6.6）。与 hub 同构：自带 workspace 解析，
 	// 不该被下面"workspace 为空就报错"的分支按另一种口径拦掉。
 	if m.dispatchArtifactCommands(c) {
+		return
+	}
+	// 平台命令（platform_*，P0-08）。flag=false 时 dispatchPlatformCommands 恒 false，
+	// 未知命令仍落到既有 default。
+	if m.dispatchPlatformCommands(c) {
 		return
 	}
 	// TEMP-STARTUP A9：命令耗时（仅启动相关命令，避免全量噪音）
@@ -5012,6 +5033,8 @@ func (m *manager) shutdownAll() {
 	// 插件虚拟 Project 同样单独收尾（09 §4.3 第 5 点）：停 run goroutine、关 MCP 与
 	// 插件私有连接；home/sessions/events 不删（卸载不删，进程退出更不删）。
 	m.closePluginRuntimes()
+	// Open Artifact 平台客户端收尾（P0-08；flag=false 时是空操作）。
+	m.stopPlatform()
 	// 沙箱作用域收尾（进程退出）：在飞的执行组 + 后台常驻进程（run_in_background
 	// 起的那些）⇒ 我们起的进程由我们负责，不留孤儿（PPID=1、继续烧 CPU）。
 	sandbox.Shutdown()
@@ -5049,6 +5072,8 @@ func (m *manager) deleteSession(wsPath, id string) {
 		m.out.writeLine(map[string]any{"event_type": "command_response", "id": -1, "ok": false, "error": err.Error()})
 		return
 	}
+	// 平台产物会话：通知 daemon 解绑（失败只记日志；删会话不能被网络状态拖住）。
+	m.platformCloseSession(id)
 	m.mu.Lock()
 	ws, ok := m.workspaces[wsPath]
 	if !ok {
@@ -6506,9 +6531,25 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	memHost := newMemoryHost(memCfgValue(memCfg))
 	{
 		mh := memHost
-		ft = ft.WithPostWrite(func(ctx context.Context, absPath string) (string, error) {
+		postWrite := func(ctx context.Context, absPath string) (string, error) {
 			return mh.postWrite(ctx, workspace, absPath)
-		}).
+		}
+		// 产物会话：write_file / edit_file 写成功后上报平台（agent.wrote）。P0 只接这个
+		// 统一写后钩子；bash / run_python 的写入不在本批范围（见交付说明）。只上报
+		// 产物根下的路径，失败不影响写入结果。
+		if platform.Enabled() {
+			if cl := platformClientForEngine(); cl != nil {
+				if root := platformSessionRoot(sid); root != "" {
+					prev := postWrite
+					postWrite = func(ctx context.Context, absPath string) (string, error) {
+						notice, err := prev(ctx, absPath)
+						reportPlatformAgentWrote(ctx, cl, sid, workspace, root, absPath)
+						return notice, err
+					}
+				}
+			}
+		}
+		ft = ft.WithPostWrite(postWrite).
 			// 读取侧的同一套判定，用来发 "Recalled N memories"（官方 §2.7）。
 			WithPostRead(func(ctx context.Context, absPath string) (string, error) {
 				return mh.postRead(ctx, workspace, absPath)
@@ -6538,6 +6579,18 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 		}
 		eng.RegisterTool(context.Background(), t)
 	}
+	// 平台工具代理（P0-06/P0-08）：tools.list 的三个受管工具（Artifact/ArtifactData/
+	// ArtifactComments），schema 与 actions 全部来自平台，不在代码里枚举产物类型。
+	// catalog 尚未拉到（未连上/daemon 没列）时不注册，避免注册一批必然失败的壳。
+	if platform.Enabled() {
+		if cl := platformClientForEngine(); cl != nil {
+			for _, t := range platform.NewTools(cl, func(context.Context) platform.Caller {
+				return platform.Caller{Session: sid, Workspace: workspace}
+			}) {
+				eng.RegisterTool(context.Background(), t)
+			}
+		}
+	}
 	// 产物 Agent 工具（Artifacts V2 §6.1 / §6.5 第 1 道闸门）：与 write_file **同一装配处**。
 	//
 	// 缺 store（SDK 直接装配 / 单元测试）就不注册：注册一批必然 STORE_UNAVAILABLE 的
@@ -6545,7 +6598,9 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	// （读类 ReadOnly_+PlanSafe，写类两者皆否）、可编排在 artifactTool.Exposure（direct）、
 	// 手机端 allowlist 默认拒绝（artifact 工具不进白名单）。
 	//
-	if artifactStoreProvider != nil {
+	// flag=true 时**不**注册旧工具：平台三工具已覆盖同一能力，两套并存会让模型
+	// 在同一个动作上有两个名字、两套存储（P0_IMPL §5 的替换关系）。
+	if !platform.Enabled() && artifactStoreProvider != nil {
 		if st, aerr := artifactStoreProvider(workspace); aerr == nil && st != nil {
 			for _, t := range builtin.NewArtifactTools(builtin.ArtifactDeps{
 				// Root 只用于 `.scratch`（promote 的来源）；产物源码/版本库都在
@@ -7840,6 +7895,10 @@ func serve() error {
 	dreamStart := time.Now()
 	m.startDreamScheduler()
 	startupLog("A3.startDreamScheduler", dreamStart)
+	// Open Artifact 平台接线（P0-08）。flag=false 时 startPlatform 直接返回：
+	// m.platform 恒 nil，旧工具/旧命令路径逐字不变。放在 cron/dream 之后：启动恢复
+	// 若立即装配产物会话，createIn 拿到的 m.cron 等依赖已经就位。
+	m.startPlatform()
 
 	// P6-09：把磁盘上的群对话状态装回控制器（未投递的恢复排队、已投递未完成的标
 	// interrupted 并写系统说明、坏文件只告警不覆盖）。放在 ready 之前：前端一打开

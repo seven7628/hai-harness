@@ -714,6 +714,26 @@ const api = {
     ipcRenderer.on('app:quit-request', listener)
     return () => ipcRenderer.removeListener('app:quit-request', listener)
   },
+  // 产物平台（P0）：只暴露 id/rect，不暴露端口/token。
+  platform: {
+    enabled: process.env.HAI_PLATFORM_V3 === '1',
+    status: () => ipcRenderer.invoke('platform:status'),
+    open: (p: { tabId: string; artifactId: string; placement?: 'panel' | 'workspace'; rect?: { x: number; y: number; width: number; height: number } }) => ipcRenderer.invoke('platform:open', p),
+    close: (p: { tabId: string; force?: boolean }) => ipcRenderer.invoke('platform:close', p),
+    activate: (tabId: string) => ipcRenderer.invoke('platform:activate', { tabId }),
+    rect: (tabId: string, rect: { x: number; y: number; width: number; height: number }) => ipcRenderer.invoke('platform:rect', { tabId, rect }),
+    visible: (tabId: string, visible: boolean) => ipcRenderer.invoke('platform:visible', { tabId, visible }),
+    reopen: (tabId: string) => ipcRenderer.invoke('platform:reopen', { tabId }),
+    adopt: (p: { tabId: string; artifactId: string; viewId: string; embedUrl: string; title?: string }) => ipcRenderer.invoke('platform:adopt', p),
+    sessions: () => ipcRenderer.invoke('platform:sessions'),
+    theme: (p: { scheme: 'dark' | 'light'; accent?: string }) => ipcRenderer.invoke('platform:theme', p),
+    libraryList: () => ipcRenderer.invoke('platform:library:list'),
+    onEvent: (cb: (e: PlatformEventWire) => void) => {
+      const listener = (_event: unknown, payload: PlatformEventWire) => cb(payload)
+      ipcRenderer.on('platform:event', listener as never)
+      return () => ipcRenderer.removeListener('platform:event', listener as never)
+    },
+  },
   // M0 POC：右侧栏内嵌浏览器视图（WebContentsView + CDP 驱动通路）
   embedShow: (p: { url?: string; rect?: { x: number; y: number; width: number; height: number } }) => ipcRenderer.invoke('embed:show', p),
   embedResize: (rect: { x: number; y: number; width: number; height: number }) => ipcRenderer.invoke('embed:resize', rect),
@@ -905,8 +925,37 @@ contextBridge.exposeInMainWorld('__haiClaimHostApi', () => {
   return api
 })
 
+// —— 产物平台（P0）：renderer 只拿 id/rect，不拿 token/端口 ——
+export type PlatformEventWire =
+  | { type: 'status'; state: string; version?: string; error?: string }
+  | { type: 'ready'; tabId: string }
+  | { type: 'saved'; tabId: string; state: string | null; leaveLosesWork: boolean }
+  | { type: 'place'; tabId: string; hash: string }
+  | { type: 'close'; tabId: string }
+  | { type: 'error'; tabId: string; code: string; message: string }
+  | { type: 'crashed'; tabId: string; reason?: string }
+  | { type: 'library' }
+  | { type: 'open'; artifactId: string }
+  | { type: 'library:changed' }
+
+export interface PlatformApiWire {
+  enabled: boolean
+  status: () => Promise<{ ok: boolean; code?: string; error?: string; data?: { state: string; version?: string } }>
+  open: (p: { tabId: string; artifactId: string; placement?: 'panel' | 'workspace'; rect?: { x: number; y: number; width: number; height: number } }) => Promise<{ ok: boolean; code?: string; error?: string; data?: { tabId: string; viewId: string; title: string } }>
+  close: (p: { tabId: string; force?: boolean }) => Promise<{ ok: boolean; code?: string; error?: string }>
+  activate: (tabId: string) => Promise<{ ok: boolean; code?: string; error?: string }>
+  rect: (tabId: string, rect: { x: number; y: number; width: number; height: number }) => Promise<{ ok: boolean; code?: string; error?: string }>
+  visible: (tabId: string, visible: boolean) => Promise<{ ok: boolean; code?: string; error?: string }>
+  reopen: (tabId: string) => Promise<{ ok: boolean; code?: string; error?: string; data?: { viewId?: string } }>
+  sessions: () => Promise<{ ok: boolean; code?: string; error?: string; data?: unknown }>
+  theme: (p: { scheme: 'dark' | 'light'; accent?: string }) => Promise<{ ok: boolean; code?: string; error?: string }>
+  libraryList: () => Promise<{ ok: boolean; code?: string; error?: string; data?: { items: unknown[] } }>
+  onEvent: (cb: (e: PlatformEventWire) => void) => () => void
+}
+
 /** preload 交出来的 api 的形状（渲染层对应 src/lib/bridge.ts 的 DesktopApi）。 */
 export interface HostApi {
+  platform?: PlatformApiWire
   pickWorkspace: () => Promise<string | null>
   homeDir: () => Promise<string>
   createWorkspaceFolder: (parent: string, name: string) => Promise<{ ok: boolean; path?: string; error?: string }>

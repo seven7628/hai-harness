@@ -1,0 +1,503 @@
+package main
+
+// platform_sessions.go —— 产物会话（P0-07）在 bridge 的实现：
+// SessionFactory / Deliver / Inject / Resume / 启动恢复 / 会话删除。
+//
+// 一个产物 = 一个普通会话，只是运行时是 runtimeArtifact：
+//   - path   = 产物根（平台 record 的 root）；
+//   - storeDir = <appdata>/platform/sessions/<artifactID>（会话 jsonl 与产物绑定）；
+//   - 只吃全局层（skills / subagents / MCP / plugins），不读项目 hooks；
+//   - 沙箱只把产物根重开为源码写面（见 execSandbox / buildLoop）。
+//
+// 会话本身仍走 createIn：进程内复用、磁盘冷恢复、record/checkpoint、run loop
+// 全部复用既有路径 —— 这里不造第二套会话生命周期。
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/seven7628/hai-harness/core"
+	"github.com/seven7628/hai-harness/events"
+	"github.com/seven7628/hai-harness/mcp"
+	"github.com/seven7628/hai-harness/platform"
+)
+
+// 编译期契约：platform 包只依赖接口，bridge 这边一处把实现钉死。
+var (
+	_ platform.SessionFactory = (*manager)(nil)
+	_ platform.SessionResumer = (*manager)(nil)
+)
+
+// artifactRuntime 取（或首次装配）某产物的运行时。
+//
+// 与 hubRuntime 同一套全局层；home 是产物根（平台 record.root），因此不读
+// {root}/.go-code 项目层、不把 root 写进 m.workspaces。
+func (w *platformWire) artifactRuntime(m *manager, ref platform.ArtifactRef) (*workspaceRuntime, error) {
+	root := strings.TrimSpace(ref.Root)
+	if root == "" {
+		return nil, &platform.Error{
+			Code: platform.CodeNotFound,
+			Msg:  "artifact " + ref.ID + " 的 record 没有 root",
+			Fix:  "检查平台 artifacts/<id>.json；缺失时重新发布产物",
+		}
+	}
+	key := strings.TrimSpace(ref.ID)
+	if key == "" {
+		key = workspaceKey(root)
+	}
+	w.mu.Lock()
+	if w.runtimes == nil {
+		w.runtimes = map[string]*workspaceRuntime{}
+	}
+	if ws := w.runtimes[key]; ws != nil {
+		w.mu.Unlock()
+		return ws, nil
+	}
+	w.mu.Unlock()
+
+	// 全局层。与 hubRuntime 一致：只装用户级，不叠项目层。
+	skillsReg := buildGlobalSkillsRegistry()
+	subagentsReg := buildGlobalSubagentRegistry()
+	mcpLoader := &mcp.Loader{}
+	mcpRes := mcpLoader.Load(mcp.Layer{Path: homeCfgPath("settings.json"), Source: mcpLayerUser})
+	mcpm := mcp.NewManagerWithSource(mcpRes.Config, mcpRes.Source)
+	applyMCPDefaultExposure(mcpm)
+
+	ws := &workspaceRuntime{
+		kind:       runtimeArtifact,
+		path:       root,
+		storeDir:   filepath.Join(appDataDir(), "platform", "sessions", key),
+		eventsDir:  filepath.Join(appDataDir(), "platform", "events", key),
+		skills:     skillsReg,
+		subagents:  subagentsReg,
+		mcp:        mcpm,
+		mcpCfg:     mcpLoader,
+		mcpLayers:  mcpRes.Layers,
+		mcpApplied: mcpRes.Config,
+		plugins:    buildPlugins(m.imPlugin),
+		sessions:   map[string]*bridgeSession{},
+	}
+	_ = os.MkdirAll(ws.storeDir, 0o700)
+	_ = os.MkdirAll(ws.eventsDir, 0o700)
+
+	w.mu.Lock()
+	if old := w.runtimes[key]; old != nil {
+		w.mu.Unlock()
+		return old, nil
+	}
+	w.runtimes[key] = ws
+	w.mu.Unlock()
+	return ws, nil
+}
+
+// CreateArtifactSession 是 platform.SessionFactory 的实现（P0_IMPL §6.2 第 3 步）。
+func (m *manager) CreateArtifactSession(ctx context.Context, ref platform.ArtifactRef, originSession string) (platform.SessionHandle, error) {
+	_ = ctx           // createIn 不使用 ctx（既有装配路径的签名如此）
+	_ = originSession // P0：origin 只由 platform 写入 registry 的 OriginSessionID，factory 不需要
+	w := m.platformWire()
+	if w == nil {
+		return platform.SessionHandle{}, &platform.Error{Code: platform.CodeDown, Msg: "platform wire is not started"}
+	}
+	ws, err := w.artifactRuntime(m, ref)
+	if err != nil {
+		return platform.SessionHandle{}, err
+	}
+	id := m.genID()
+	// 先绑定产物根再装配：newSessionEngineAt 的写后钩子（agent.wrote）在装配期就要
+	// 读到这个会话的产物根，晚一行绑定就永远少报第一次装配后的写入。
+	w.bindSession(id, ref.Root)
+	if _, err := m.createIn(ws, id, "", sessionOpts{}); err != nil {
+		w.unbindSession(id)
+		return platform.SessionHandle{}, fmt.Errorf("create artifact session %s: %w", ref.ID, err)
+	}
+	return platform.SessionHandle{
+		ID:                id,
+		PlatformWorkspace: ref.Workspace(),
+		CWD:               ref.Root,
+		Title:             ref.Title,
+	}, nil
+}
+
+// ResumeArtifactSession 是 platform.SessionResumer 的实现：按 registry 的 sessionId
+// 从会话 store 恢复（createIn 的冷恢复路径；record/checkpoint 与项目会话同一条）。
+// 找不到绑定就返回错误 —— platform.Service 会把消息留在队列（Wake = queued）。
+func (m *manager) ResumeArtifactSession(ctx context.Context, sessionID string) (platform.SessionHandle, error) {
+	_ = ctx
+	w := m.platformWire()
+	if w == nil {
+		return platform.SessionHandle{}, &platform.Error{Code: platform.CodeDown, Msg: "platform wire is not started"}
+	}
+	it, ok := w.registry.BySession(sessionID)
+	if !ok {
+		return platform.SessionHandle{}, &platform.Error{
+			Code: platform.CodeNotFound,
+			Msg:  "no artifact binding for session " + sessionID,
+			Fix:  "产物会话被删除/未登记；从产物页重新打开会重建会话",
+		}
+	}
+	ref := artifactRefOfItem(it)
+	ws, err := w.artifactRuntime(m, ref)
+	if err != nil {
+		return platform.SessionHandle{}, err
+	}
+	w.bindSession(sessionID, ref.Root)
+	if _, err := m.createIn(ws, sessionID, "", sessionOpts{}); err != nil {
+		w.unbindSession(sessionID)
+		return platform.SessionHandle{}, fmt.Errorf("resume artifact session %s: %w", sessionID, err)
+	}
+	return platform.SessionHandle{
+		ID:                sessionID,
+		PlatformWorkspace: ref.Workspace(),
+		CWD:               ref.Root,
+		Title:             ref.Title,
+		Key:               it.Key,
+	}, nil
+}
+
+// ensureArtifactSession 按会话 id 取（必要时冷恢复）bridgeSession。
+// Deliver 收到的 session 可能来自 attach inbox（会话对象尚未装配）——这里补齐。
+func (m *manager) ensureArtifactSession(ctx context.Context, h platform.SessionHandle) (*bridgeSession, error) {
+	if bs := m.platformSessionByID(h.ID); bs != nil {
+		return bs, nil
+	}
+	w := m.platformWire()
+	if w == nil {
+		return nil, &platform.Error{Code: platform.CodeDown, Msg: "platform wire is not started"}
+	}
+	it, ok := w.registry.BySession(h.ID)
+	if !ok {
+		return nil, &platform.Error{Code: platform.CodeNotFound, Msg: "no artifact binding for session " + h.ID}
+	}
+	ref := artifactRefOfItem(it)
+	ws, err := w.artifactRuntime(m, ref)
+	if err != nil {
+		return nil, err
+	}
+	w.bindSession(h.ID, ref.Root)
+	bs, err := m.createIn(ws, h.ID, "", sessionOpts{})
+	if err != nil {
+		w.unbindSession(h.ID)
+		return nil, fmt.Errorf("load artifact session %s: %w", h.ID, err)
+	}
+	return bs, nil
+}
+
+// deliverPlatformTurn 是 platform.ServiceOptions.Deliver。
+//
+// owner=true：评论/请求来自产物 owner 本人 → 作为一条用户消息进会话（Ask + wakeRun），
+// 与项目会话的 ask 命令同一条路径。
+// owner=false：不是用户指令 → 只发系统 notice（渲染层展示），**不**触发模型运行，
+// 避免把平台/他人的文案变成提示注入面。P0 没有「往运行中的会话追加 system 消息」的
+// 内核 API（见注入 TODO），因此 notice 是唯一安全的落点。
+func (m *manager) deliverPlatformTurn(ctx context.Context, h platform.SessionHandle, turn platform.UserTurn) error {
+	if strings.TrimSpace(turn.Text) == "" {
+		return nil
+	}
+	bs, err := m.ensureArtifactSession(ctx, h)
+	if err != nil {
+		return err
+	}
+	if !turn.Owner {
+		m.emitPlatformNotice(h, "wake", turn.Text)
+		return nil
+	}
+	if err := bs.s.Ask(ctx, core.NewUserMessage(core.Content{Type: core.ContentTypeText, Content: turn.Text})); err != nil {
+		return err
+	}
+	bs.lastActive.Store(time.Now().UnixMilli())
+	bs.wakeRun()
+	return nil
+}
+
+// injectPlatformInstructions 是 platform.ServiceOptions.Inject：adopt 返回的类型说明
+// 注入一次（Service 已按 session+key 去重；这里再防重连/重建重复）。
+//
+// TODO(P0 收尾/P1)：内核没有「向会话追加 system 消息」的导出 API。P0 用 SessionStart
+// hook 做系统层注入（覆盖「建会话后第一次 Run 前」这条主路径），并同时发 platform_notice
+// 让渲染层可见；会话已经跑起来后的注入只能到达 UI，模型侧要等内核补 API。
+func (m *manager) injectPlatformInstructions(ctx context.Context, h platform.SessionHandle, instructions string) error {
+	if strings.TrimSpace(instructions) == "" {
+		return nil
+	}
+	bs, err := m.ensureArtifactSession(ctx, h)
+	if err != nil {
+		return err
+	}
+	if !m.platformMarkInjected(h.ID) {
+		return nil
+	}
+	m.emitPlatformNotice(h, "adopt", instructions)
+	m.installPlatformSystemNote(bs, instructions)
+	return nil
+}
+
+// installPlatformSystemNote 把说明挂到会话的 SessionStart 注入上（链式，不覆盖已有 hook）。
+func (m *manager) installPlatformSystemNote(bs *bridgeSession, text string) {
+	if bs == nil || bs.s == nil {
+		return
+	}
+	cur := bs.s.Hooks()
+	next := &events.ToolHooks{}
+	if cur != nil {
+		*next = *cur
+	}
+	prev := next.SessionStart
+	next.SessionStart = func(ctx context.Context, sc events.SessionStartContext) string {
+		out := ""
+		if prev != nil {
+			out = prev(ctx, sc)
+		}
+		if out != "" {
+			out += "\n\n"
+		}
+		return out + text
+	}
+	bs.s.SetHooks(next)
+}
+
+// platformMarkInjected 返回 true = 第一次注入。
+func (m *manager) platformMarkInjected(sessionID string) bool {
+	w := m.platformWire()
+	if w == nil || sessionID == "" {
+		return w != nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.injected == nil {
+		w.injected = map[string]bool{}
+	}
+	if w.injected[sessionID] {
+		return false
+	}
+	w.injected[sessionID] = true
+	return true
+}
+
+// emitPlatformNotice 是「系统 notice」的桥出口：不进会话历史、不触发模型。
+func (m *manager) emitPlatformNotice(h platform.SessionHandle, kind, text string) {
+	if m == nil || m.out == nil {
+		return
+	}
+	m.out.writeLine(map[string]any{
+		"event_type": "platform_notice",
+		"kind":       kind,
+		"text":       text,
+		"session_id": h.ID,
+		"workspace":  h.PlatformWorkspace,
+	})
+}
+
+// restorePlatformSessions 是启动恢复（P0_IMPL §7）：registry 里已有 sessionId 的项
+// 逐个 AttachExisting。失败只记日志 —— 一个坏产物不能把 bridge 启动拖死。
+func (m *manager) restorePlatformSessions(ctx context.Context, svc *platform.Service, reg *platform.Registry) {
+	if svc == nil || reg == nil {
+		return
+	}
+	for _, it := range reg.All() {
+		if it.SessionID == "" {
+			continue
+		}
+		wsName := it.Project
+		if wsName == "" {
+			wsName = it.Root
+		}
+		h := platform.SessionHandle{
+			ID:                it.SessionID,
+			PlatformWorkspace: wsName,
+			CWD:               it.Root,
+			Title:             it.Title,
+			Key:               it.Key,
+		}
+		if err := svc.AttachExisting(ctx, h); err != nil {
+			fmt.Fprintf(os.Stderr, "platform: attach existing session %s (%s): %v\n", it.SessionID, it.Key, err)
+			continue
+		}
+		m.bindPlatformSession(it.SessionID, it.Root)
+	}
+}
+
+// platformEnsureForOpen 是人打开产物时的会话装配入口（platform.Service.Ensure）。
+// 返回会话 id（空 = 没有产物会话；打开本身不受影响）。
+func (m *manager) platformEnsureForOpen(ctx context.Context, artifactID, origin string) string {
+	w := m.platformWire()
+	if w == nil || artifactID == "" {
+		return ""
+	}
+	w.mu.Lock()
+	svc := w.service
+	w.mu.Unlock()
+	if svc == nil {
+		return ""
+	}
+	it, err := svc.Ensure(ctx, platform.ArtifactRef{ID: artifactID, Key: platform.ArtifactKeyOf(artifactID)}, origin)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "platform: ensure artifact session %s: %v\n", artifactID, err)
+		return ""
+	}
+	return it.SessionID
+}
+
+// platformCloseSession 在 delete_session 里调用：通知平台解绑（只对产物会话）。
+// 失败只记日志 —— 删本地会话不能被网络状态拖住。
+func (m *manager) platformCloseSession(sessionID string) {
+	w := m.platformWire()
+	if w == nil || sessionID == "" {
+		return
+	}
+	w.mu.Lock()
+	svc := w.service
+	reg := w.registry
+	w.mu.Unlock()
+	if svc == nil || reg == nil {
+		return
+	}
+	if _, ok := reg.BySession(sessionID); !ok && !svc.Has(sessionID) {
+		return // 普通项目会话：不是平台会话，不打扰 daemon
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := svc.Close(ctx, sessionID, "deleted"); err != nil {
+		fmt.Fprintf(os.Stderr, "platform: close session %s: %v\n", sessionID, err)
+	}
+	w.unbindSession(sessionID)
+}
+
+// artifactRefOfItem 把 registry 条目还原成 factory 需要的 ref。
+func artifactRefOfItem(it platform.Item) platform.ArtifactRef {
+	return platform.ArtifactRef{
+		ID:      it.ArtifactID,
+		Key:     it.Key,
+		Root:    it.Root,
+		Project: it.Project,
+		Title:   it.Title,
+		Type:    it.Type,
+	}
+}
+
+// ---------------- 运行时索引 ----------------
+
+func (w *platformWire) bindSession(sessionID, root string) {
+	if sessionID == "" {
+		return
+	}
+	w.mu.Lock()
+	if w.sessionRoots == nil {
+		w.sessionRoots = map[string]string{}
+	}
+	w.sessionRoots[sessionID] = root
+	w.mu.Unlock()
+}
+
+func (w *platformWire) unbindSession(sessionID string) {
+	w.mu.Lock()
+	delete(w.sessionRoots, sessionID)
+	delete(w.injected, sessionID)
+	w.mu.Unlock()
+}
+
+// bindPlatformSession 是 bindSession 的 manager 入口（启动恢复用）。
+func (m *manager) bindPlatformSession(sessionID, root string) {
+	if w := m.platformWire(); w != nil {
+		w.bindSession(sessionID, root)
+	}
+}
+
+// platformSession 按 (workspace, session) 找已装配的产物会话。
+// 给 m.get 用：产物根不在 m.workspaces，走 m.runtime 会造出一个项目 runtime。
+func (m *manager) platformSession(wsPath, id string) *bridgeSession {
+	w := m.platformWire()
+	if w == nil || id == "" {
+		return nil
+	}
+	w.mu.Lock()
+	runtimes := make([]*workspaceRuntime, 0, len(w.runtimes))
+	for _, ws := range w.runtimes {
+		if ws.path == wsPath {
+			runtimes = append(runtimes, ws)
+		}
+	}
+	w.mu.Unlock()
+	for _, ws := range runtimes {
+		ws.mu.Lock()
+		bs := ws.sessions[id]
+		ws.mu.Unlock()
+		if bs != nil {
+			return bs
+		}
+	}
+	return nil
+}
+
+// platformSessionByID 按 sessionID 找已装配的产物会话（不看 workspace）。
+func (m *manager) platformSessionByID(id string) *bridgeSession {
+	w := m.platformWire()
+	if w == nil || id == "" {
+		return nil
+	}
+	w.mu.Lock()
+	runtimes := make([]*workspaceRuntime, 0, len(w.runtimes))
+	for _, ws := range w.runtimes {
+		runtimes = append(runtimes, ws)
+	}
+	w.mu.Unlock()
+	for _, ws := range runtimes {
+		ws.mu.Lock()
+		bs := ws.sessions[id]
+		ws.mu.Unlock()
+		if bs != nil {
+			return bs
+		}
+	}
+	return nil
+}
+
+// platformArtifactRoot 返回该 workspace 是否是本进程登记的产物根（execSandbox 用）。
+func (m *manager) platformArtifactRoot(workspace string) string {
+	w := m.platformWire()
+	if w == nil {
+		return ""
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, ws := range w.runtimes {
+		if ws.kind == runtimeArtifact && ws.path == workspace {
+			return workspace
+		}
+	}
+	return ""
+}
+
+// reportPlatformAgentWrote 上报「Agent 写了产物根下的文件」。
+//
+// 只在路径确实落在产物根下时发（防止把任意文件上报给平台）。P0 接的是 write_file /
+// edit_file 共用的写后钩子；bash / run_python 的写入不在 P0 范围（见交付说明）。
+func reportPlatformAgentWrote(ctx context.Context, cl *platform.Client, sid, workspace, root, absPath string) {
+	if cl == nil || root == "" || absPath == "" {
+		return
+	}
+	abs, err := filepath.Abs(absPath)
+	if err != nil {
+		return
+	}
+	base, err := filepath.Abs(root)
+	if err != nil {
+		return
+	}
+	rel, err := filepath.Rel(base, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return
+	}
+	// 工具 ctx 可能在写成功后立刻取消；上报不该因此丢失，也不该无限等。
+	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := cl.Notify(nctx, "agent.wrote", platform.AgentWroteParams{
+		Paths:  []string{abs},
+		Caller: platform.Caller{Session: sid, Workspace: workspace},
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "platform: agent.wrote: %v\n", err)
+	}
+}

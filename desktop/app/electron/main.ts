@@ -55,6 +55,12 @@ import { MEDIA_SCHEME_PRIVILEGES, mediaStats, mediaUrlForFile, registerMediaProt
 // Surface 插件资产通道（PR-14）：`hai-surface://<id>/panel.js`，路径校验是纯函数
 // （surface-protocol.ts / surface-index.ts），单测不启动 Electron。
 import { SURFACE_SCHEME_PRIVILEGES, registerSurfaceProtocol } from './surface-protocol'
+import { openArtifactHome, ensureDaemon, stopDaemon, runtimeDirFor } from './platform/supervisor'
+import { THUMB_SCHEME_PRIVILEGES, installThumbProtocol } from './platform/thumb-protocol'
+import { configurePlatformIpc, forwardPlatformBridgeEvent, registerPlatformIpc } from './platform/ipc'
+import { closeArtifactViewsForWindow, setArtifactSaved } from './platform/artifact-view'
+import { scanLibrary, watchLibrary } from './platform/library-index'
+
 import { SURFACE_ID_RE, configureSurfaceRoot, readSurfaceIndex } from './surface-index'
 // 媒体协议的信任锚：只有用户在系统选择器里亲手打开过的工作区才能当媒体根（见文件头注释）
 import { configureKnownWorkspaces, forgetWorkspace, isKnownWorkspace, rememberWorkspace } from './known-workspaces'
@@ -98,9 +104,10 @@ import {
 // （1 小时 mp4 不整个读进内存），supportFetchAPI 让探针能 fetch 同一 URL 断言 206。
 // `hai-surface://` 同理：渲染层的 loader 要用 `import()` 拉 panel.js，所以它必须是
 // standard + secure + supportFetchAPI（见 surface-protocol.ts 的常量注释）。
-protocol.registerSchemesAsPrivileged([MEDIA_SCHEME_PRIVILEGES, SURFACE_SCHEME_PRIVILEGES])
+protocol.registerSchemesAsPrivileged([MEDIA_SCHEME_PRIVILEGES, SURFACE_SCHEME_PRIVILEGES, THUMB_SCHEME_PRIVILEGES])
 
 let mainWindow: BrowserWindow | null = null
+let stopLibraryWatch: (() => void) | null = null
 // 画布 live 层：**每个主窗口一个实例**（P1 上限 = 1 个 hot live，见 live-layer.ts）。
 let liveLayer: LiveLayer | null = null
 // 已签发预览 URL 的登记表：artifact:preview 记、render:open 查。这是「不让渲染层递任意 URL」
@@ -1195,6 +1202,7 @@ function createWindow(): void {
     // 先拆 live 层：视图挂在 contentView 上，窗口销毁后再 detach 会找不到父。
     liveLayer?.dispose()
     liveLayer = null
+    if (mainWindow) closeArtifactViewsForWindow(mainWindow)
     destroyEmbed()
     closeAllPluginApps()
     setPluginAppWindow(null)
@@ -1380,6 +1388,34 @@ function spawnBridge(bin: string): boolean {
       // sent=false（窗口不在/已销毁）不用额外处理：sendToRenderer 的语义就是「送不到就丢掉」，
       // 与上面 bridge:event 的批量缓冲同一口径 —— 窗口生命周期问题不该升级成命令失败。
       void forwarded
+      return
+    }
+    if (t.includes('"event_type":"platform_event"')) {
+      // 平台视图事件走独立通道：渲染层按 tabId 回写 saved/崩溃，或按 artifactId
+      // 建标签后 adopt（host.open 的 open/activate）。不再进 bridge:event。
+      try {
+        const ev = JSON.parse(t) as { data?: unknown }
+        forwardPlatformBridgeEvent(ev.data)
+      } catch {
+        /* 半行/坏 JSON：bridge 的读循环已经按行切分，解析失败只丢这一条 */
+      }
+      return
+    }
+    if (t.includes('"event_type":"platform_notice"')) {
+      // 平台系统提示：不写会话历史、不触发模型。渲染层只做提示条，不切会话
+      // （切走当前对话会让用户丢掉正在输入的内容）。
+      try {
+        const ev = JSON.parse(t) as { kind?: string; text?: string; session_id?: string; workspace?: string }
+        sendToRenderer('platform:event', {
+          type: 'notice',
+          kind: String(ev.kind ?? ''),
+          text: String(ev.text ?? ''),
+          sessionId: ev.session_id,
+          workspace: ev.workspace,
+        })
+      } catch {
+        /* 坏 JSON：平台提示不是关键路径，丢掉即可 */
+      }
       return
     }
     if (t.includes('"event_type":"command_response"')) {
@@ -1857,7 +1893,7 @@ async function printHtmlToPdf(url: string): Promise<Buffer> {
     return await win.webContents.printToPDF({
       printBackground: true,
       preferCSSPageSize: true,
-      margins: { marginType: 'none' },
+      margins: { top: 0, bottom: 0, left: 0, right: 0 },
     })
   } finally {
     win?.destroy()
@@ -3881,6 +3917,28 @@ app.whenReady().then(() => {
   registerSurfaceProtocol()
   createWindow()
   startMemPressureWatch()
+  if (process.env.HAI_PLATFORM_V3 === '1') {
+    installThumbProtocol(openArtifactHome())
+    const platformHome = openArtifactHome()
+    const platformRuntime = runtimeDirFor({ isPackaged: app.isPackaged, resourcesPath: process.resourcesPath, appPath: app.getAppPath() })
+    const rootsBase = process.env.HAI_PLATFORM_ROOTS_BASE?.trim() || os.homedir()
+    const listLibrary = () => scanLibrary(platformHome, platformRuntime, { rootsBase })
+    configurePlatformIpc({
+      window: () => mainWindow,
+      bridgeRequest: sendBridgeRequest,
+      send: (channel, payload) => { sendToRenderer(channel, payload) },
+      home: () => platformHome,
+      listLibrary,
+    })
+    registerPlatformIpc()
+    stopLibraryWatch = watchLibrary(platformHome, () => {
+      void listLibrary().then(() => sendToRenderer('platform:event', { type: 'library:changed' })).catch(() => {})
+    })
+    // 等首帧后再起 daemon，不阻塞会话 UI。
+    if (process.env.HAI_PLATFORM_NO_DAEMON !== '1') {
+      setTimeout(() => { void ensureDaemon().catch(() => {}) }, 800)
+    }
+  }
   // 屏幕录制 SCK 预热（2026-09 Computer Use 截图排障）：macOS 14+ 截屏走
   // ScreenCaptureKit 独立 TCC（kTCCServiceScreenCaptureKit）——screencapture 命令
   // 与 desktopCapturer 都依赖它，系统设置「屏幕录制」只写旧服务。启动时调一次
@@ -3915,4 +3973,7 @@ app.on('before-quit', (e) => {
   }
   closeAllPluginApps()
   stopBridge()
+  stopLibraryWatch?.()
+  stopLibraryWatch = null
+  void stopDaemon()
 })

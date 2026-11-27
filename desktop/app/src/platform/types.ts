@@ -1,0 +1,77 @@
+import type { EmbedRect } from '../lib/embedRect'
+
+export type ArtifactSaved = 'saved' | 'saving' | 'unsaved' | 'reconnecting' | 'readonly' | null
+
+export type PlatformEvent =
+  | { type: 'status'; state: 'idle' | 'probing' | 'starting' | 'ready' | 'failed'; version?: string; error?: string }
+  | { type: 'ready'; tabId: string; viewId: string }
+  | { type: 'saved'; tabId: string; state: ArtifactSaved; leaveLosesWork: boolean }
+  | { type: 'place'; tabId: string; hash: string }
+  | { type: 'close'; tabId: string }
+  | { type: 'error'; tabId: string; code: string; message: string }
+  | { type: 'crashed'; tabId: string }
+  | { type: 'library:changed' }
+  // Agent host.open / 重连换票：没有 tabId，renderer 自己建/复用标签后 adopt。
+  | { type: 'open'; artifactId: string; viewId: string; embedUrl: string; title?: string; session?: string }
+  | { type: 'activate'; artifactId: string; viewId?: string; title?: string }
+  | { type: 'reopen'; artifactId: string; viewId: string; oldViewId?: string; embedUrl: string; title?: string }
+  | { type: 'disconnected' }
+  | { type: 'connected' }
+  // bridge 的系统提示（wake/adopt）：不进会话历史、不触发模型，只在 UI 里可见。
+  | { type: 'notice'; kind: string; text: string; sessionId?: string; workspace?: string }
+
+export interface PlatformOpenInput {
+  tabId: string
+  artifactId: string
+  placement?: 'panel' | 'workspace'
+  rect?: EmbedRect
+}
+
+export interface PlatformOpenResult {
+  tabId: string
+  viewId: string
+  title: string
+  type?: string
+}
+
+export interface PlatformReply<T = undefined> {
+  ok: boolean
+  code?: string
+  error?: string
+  data?: T
+}
+
+/** Renderer 侧的平台端口；RightPanel 注入，组件不直接碰 preload。 */
+export interface PlatformApi {
+  enabled: boolean
+  status: () => Promise<PlatformReply<{ state: string; version?: string; error?: string }>>
+  open: (p: PlatformOpenInput) => Promise<PlatformReply<PlatformOpenResult>>
+  close: (p: { tabId: string; force?: boolean }) => Promise<PlatformReply>
+  activate: (tabId: string) => Promise<PlatformReply>
+  rect: (tabId: string, rect: EmbedRect) => Promise<PlatformReply>
+  visible: (tabId: string, visible: boolean) => Promise<PlatformReply>
+  reopen: (tabId: string) => Promise<PlatformReply<{ viewId?: string }>>
+  /** 采用 daemon 已发起的 view（host.open/重连）：不再调 view.open，直接用它的 ticket。 */
+  adopt: (p: { tabId: string; artifactId: string; viewId: string; embedUrl: string; title?: string }) => Promise<PlatformReply<{ viewId: string; title?: string }>>
+  sessions: () => Promise<PlatformReply<{ items: unknown[] }>>
+  theme: (p: { scheme: 'dark' | 'light'; accent?: string }) => Promise<PlatformReply>
+  libraryList: () => Promise<PlatformReply<{ items: LibraryItem[] }>>
+  onEvent: (cb: (e: PlatformEvent) => void) => () => void
+}
+
+export interface LibraryItem {
+  id: string
+  key: string
+  title: string
+  type: string
+  typeTitle: string
+  project: string | null
+  root: string
+  updatedAt: string
+  contentAt: string | null
+  version: number
+  entry: string | null
+  coverUrl: string | null
+  folderMissing: boolean
+  owner: { session: string; live: boolean } | null
+}

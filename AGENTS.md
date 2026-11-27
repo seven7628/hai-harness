@@ -11,6 +11,9 @@ it encodes the decisions that are expensive to re-derive and easy to regress.
 - Product-facing behaviour belongs in the host (`desktop/bridge`, `desktop/app`), not in the harness.
 - Events are a **public contract**: adding/changing one is an API change — update every consumer and say so.
 - Never fail silently: a new failure path surfaces as an event, a classified error code, or a persisted field.
+- `platform/` is the **artifact-platform adapter** (Open Artifact daemon WebSocket client + session/view
+  registry). It depends only on `core`/`events`/`tools` and knows nothing about the desktop host. Type
+  capabilities come from the daemon's `tools.list` at runtime — never write `switch(type)` in Go.
 
 ## 2. Before you push
 
@@ -105,6 +108,7 @@ One artifact = one session. `artifactId → session` bindings live in
 | Canvas session contract | `go test ./desktop/bridge/ -run TestCanvasSession`, `go test ./desktop/bridge/ -run TestDeleteSession` |
 | Board tools (Go) | `go test ./artifacts/ ./tools/builtin/ -run 'Board|Artifact'` |
 | Native e2e (needs a build) | `npm run e2e:workbench-board-ask:native` |
+| Artifact platform (Open Artifact) | `go test ./platform/... && go test ./desktop/bridge/ -run 'Platform'`, `cd desktop/app && npm run test:platform`, `npm run e2e:platform:native` (real daemon: `npm run e2e:platform-real:native`) |
 
 Environment caveats: this repo's full `go test ./desktop/bridge/` expects macOS Seatbelt, `fsnotify`, and
 `ffprobe`. In a restricted sandbox those tests fail for environmental reasons (`operation not permitted`,
