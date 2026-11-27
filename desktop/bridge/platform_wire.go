@@ -3,7 +3,7 @@ package main
 // platform_wire.go —— Open Artifact 平台（P0-08）在 bridge 的接线：客户端生命周期、
 // 事件转发、命令面。
 //
-// 总开关是 platform.Enabled()（HAI_PLATFORM_V3=1）。flag=false 时本文件的所有分支都
+// 平台始终接线（V3 全量下线后没有总开关）。
 // 不执行：manager.platform 恒为 nil，旧路径（builtin artifact_* 工具、artifact_* 命令）
 // 逐字不变（回归前提）。
 //
@@ -99,7 +99,7 @@ func platformSessionRoot(sessionID string) string {
 // startPlatform 启动平台客户端。非阻塞：Dial 在后台 goroutine 里重试，
 // daemon 尚未起来时 bridge 照常 ready（platform_status 报 starting）。
 func (m *manager) startPlatform() {
-	if m == nil || !platform.Enabled() {
+	if m == nil {
 		return
 	}
 	home := platformHomeDir()
@@ -389,12 +389,9 @@ func (m *manager) emitPlatformEvent(ev platform.PlatformEvent) {
 
 // ---------------- 命令面 ----------------
 
-// dispatchPlatformCommands 处理 platform_* 命令；不是平台命令（或 flag=false）时
+// dispatchPlatformCommands 处理 platform_* 命令；不是平台命令时
 // 返回 false，调用方继续走既有 switch。与 dispatchArtifactCommands 同构。
 func (m *manager) dispatchPlatformCommands(c command) bool {
-	if !platform.Enabled() {
-		return false
-	}
 	switch c.Type {
 	case cmdPlatformStatus:
 		m.platformCmdStatus(c)

@@ -1593,8 +1593,7 @@ type manager struct {
 	hubUnpricedWarned map[agenthub.AgentID]bool
 	// hubSessionLocks 每个智能体一把装配锁（见 lockHubAgent）。
 	hubSessionLocks map[string]*sync.Mutex
-	// platform Open Artifact 平台接线（P0-08，见 platform_wire.go）。flag=false
-	// （HAI_PLATFORM_V3!=1）时恒 nil：旧路径逐字不变。
+	// platform Open Artifact 平台接线（P0-08，见 platform_wire.go）。
 	platform    *platformWire
 	provCfg     *providerConfig  // 全局 provider 配置（热切换；set_provider 更新）
 	memPrefs    *memoryPrefStore // Project Memory 用户开关（设置面板；下一个会话生效）
@@ -6315,15 +6314,13 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 		// 产物会话：write_file / edit_file 写成功后上报平台（agent.wrote）。P0 只接这个
 		// 统一写后钩子；bash / run_python 的写入不在本批范围（见交付说明）。只上报
 		// 产物根下的路径，失败不影响写入结果。
-		if platform.Enabled() {
-			if cl := platformClientForEngine(); cl != nil {
-				if root := platformSessionRoot(sid); root != "" {
-					prev := postWrite
-					postWrite = func(ctx context.Context, absPath string) (string, error) {
-						notice, err := prev(ctx, absPath)
-						reportPlatformAgentWrote(ctx, cl, sid, workspace, root, absPath)
-						return notice, err
-					}
+		if cl := platformClientForEngine(); cl != nil {
+			if root := platformSessionRoot(sid); root != "" {
+				prev := postWrite
+				postWrite = func(ctx context.Context, absPath string) (string, error) {
+					notice, err := prev(ctx, absPath)
+					reportPlatformAgentWrote(ctx, cl, sid, workspace, root, absPath)
+					return notice, err
 				}
 			}
 		}
@@ -6360,13 +6357,11 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	// 平台工具代理（P0-06/P0-08）：tools.list 的三个受管工具（Artifact/ArtifactData/
 	// ArtifactComments），schema 与 actions 全部来自平台，不在代码里枚举产物类型。
 	// catalog 尚未拉到（未连上/daemon 没列）时不注册，避免注册一批必然失败的壳。
-	if platform.Enabled() {
-		if cl := platformClientForEngine(); cl != nil {
-			for _, t := range platform.NewTools(cl, func(context.Context) platform.Caller {
-				return platform.Caller{Session: sid, Workspace: workspace}
-			}) {
-				eng.RegisterTool(context.Background(), t)
-			}
+	if cl := platformClientForEngine(); cl != nil {
+		for _, t := range platform.NewTools(cl, func(context.Context) platform.Caller {
+			return platform.Caller{Session: sid, Workspace: workspace}
+		}) {
+			eng.RegisterTool(context.Background(), t)
 		}
 	}
 	// 产物 Agent 工具（Artifacts V2 §6.1 / §6.5 第 1 道闸门）：与 write_file **同一装配处**。

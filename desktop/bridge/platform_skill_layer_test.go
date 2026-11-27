@@ -7,7 +7,7 @@ package main
 // 于是模型不知道 Artifact / ArtifactData / ArtifactComments 三个工具的存在（flag 打开也一样）。
 //
 // 这里的契约：
-//   ① flag=1 且 runtime 里真有 SKILL.md → open-artifact 出现在注册表里，Dir 指向 runtime
+//   ① runtime 里真有 SKILL.md → open-artifact 出现在注册表里，Dir 指向 runtime
 //      （技能里的 `node <skill>/scripts/open-artifact.mjs` 兜底因此是真实可用的）；
 //   ② flag=0 → 不挂这一层（没有工具还讲工具，只会误导）；
 //   ③ 用户/工作区同名技能优先级更高（层序里 platform 层最低）；
@@ -46,7 +46,6 @@ func TestRuntimeDirCandidatesPackagedAndDev(t *testing.T) {
 func TestPlatformSkillLayerDiscovered(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("HAI_PLATFORM_V3", "1")
 
 	runtime := filepath.Join(t.TempDir(), "open-artifact")
 	writePlatformSkill(t, runtime, "open-artifact", "Open Artifact skill", "use the Artifact tool")
@@ -65,25 +64,9 @@ func TestPlatformSkillLayerDiscovered(t *testing.T) {
 	}
 }
 
-func TestPlatformSkillLayerOffWhenFlagOff(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("HAI_PLATFORM_V3", "0")
-
-	runtime := filepath.Join(t.TempDir(), "open-artifact")
-	writePlatformSkill(t, runtime, "open-artifact", "Open Artifact skill", "use the Artifact tool")
-	t.Setenv("OPEN_ARTIFACT_RUNTIME_DIR", runtime)
-
-	reg := buildSkillsRegistry(t.TempDir())
-	if _, err := reg.Skill("open-artifact"); err == nil {
-		t.Fatal("flag=0 时不应挂 open-artifact 技能层")
-	}
-}
-
 func TestPlatformSkillLayerYieldsToUserCopy(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("HAI_PLATFORM_V3", "1")
 
 	runtime := filepath.Join(t.TempDir(), "open-artifact")
 	writePlatformSkill(t, runtime, "open-artifact", "bundled copy", "bundled body")
@@ -104,7 +87,6 @@ func TestPlatformSkillLayerYieldsToUserCopy(t *testing.T) {
 func TestPlatformSkillLayerNeedsSkillFile(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("HAI_PLATFORM_V3", "1")
 
 	runtime := filepath.Join(t.TempDir(), "open-artifact")
 	if err := os.MkdirAll(runtime, 0o755); err != nil {
@@ -126,7 +108,6 @@ func TestBundledOpenArtifactSkillParses(t *testing.T) {
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("HAI_PLATFORM_V3", "1")
 	t.Setenv("OPEN_ARTIFACT_RUNTIME_DIR", runtime)
 
 	reg := buildSkillsRegistry(t.TempDir())

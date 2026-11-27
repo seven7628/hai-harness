@@ -15,7 +15,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/seven7628/hai-harness/core"
-	"github.com/seven7628/hai-harness/platform"
 	"github.com/seven7628/hai-harness/skills"
 	"github.com/seven7628/hai-harness/tools/builtin"
 
@@ -149,9 +148,6 @@ func buildSkillsRegistry(ws string) *skills.Registry {
 // 只在平台开关打开时挂这一层：关掉开关就没有 Artifact 工具，挂个讲三个工具的技能只会
 // 误导模型。用户/工作区的同名技能仍然覆盖它（层序里它最低）。
 func platformSkillLayer() string {
-	if !platform.Enabled() {
-		return ""
-	}
 	runtime := platformRuntimeDir()
 	if runtime == "" {
 		return ""

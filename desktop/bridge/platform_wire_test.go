@@ -1,6 +1,6 @@
 package main
 
-// platform_wire_test.go —— P0-08 bridge 接线的契约测试：命令形状、flag 回归、
+// platform_wire_test.go —— P0-08 bridge 接线的契约测试：命令形状、
 // registry 会话列表、事件转发。不启动 daemon（用 nil client 的 adapter 覆盖失败分支）。
 
 import (
@@ -41,37 +41,9 @@ func newPlatformTestWire(t *testing.T, m *manager) *platformWire {
 	return w
 }
 
-// TestPlatformCommandsFlagOff：flag=false 时平台命令**完全不分派**，旧路径逐字不变。
-func TestPlatformCommandsFlagOff(t *testing.T) {
-	t.Setenv("HAI_PLATFORM_V3", "0")
-	m, buf := testManager(t)
-
-	for _, typ := range []Command{
-		cmdPlatformStatus, cmdPlatformOpen, cmdPlatformClose,
-		cmdPlatformGoto, cmdPlatformSetTheme, cmdPlatformSessions,
-	} {
-		if m.dispatchPlatformCommands(cmd(1, string(typ), nil)) {
-			t.Fatalf("%s: flag off 时不应被平台分派", typ)
-		}
-	}
-	if lines := readLines(buf); len(lines) != 0 {
-		t.Fatalf("flag off 不应产生响应，got %v", lines)
-	}
-	// 主 dispatch 对它仍是 unknown command（旧行为不变）。
-	m.dispatch(cmd(2, string(cmdPlatformStatus), nil))
-	resp := firstCommandResponse(readLines(buf))
-	if resp == nil {
-		t.Fatal("unknown command 应有响应")
-	}
-	if resp["ok"] == true {
-		t.Fatalf("flag off 的 platform_status 不应成功: %v", resp)
-	}
-}
-
 // TestPlatformStatusCommandShape：daemon.json 未就绪 → {state:starting,error}；
 // 可读时带 version/port，但仍不是 ready（没有连接）。
 func TestPlatformStatusCommandShape(t *testing.T) {
-	t.Setenv("HAI_PLATFORM_V3", "1")
 	m, buf := testManager(t)
 	w := newPlatformTestWire(t, m)
 
@@ -105,7 +77,6 @@ func TestPlatformStatusCommandShape(t *testing.T) {
 
 // TestPlatformSessionsListsRegistry：platform_sessions 返回 registry 条目（含会话/标题）。
 func TestPlatformSessionsListsRegistry(t *testing.T) {
-	t.Setenv("HAI_PLATFORM_V3", "1")
 	m, buf := testManager(t)
 	w := newPlatformTestWire(t, m)
 
@@ -134,7 +105,6 @@ func TestPlatformSessionsListsRegistry(t *testing.T) {
 // TestPlatformOpenUnavailable：没有 client（daemon 未就绪）时 platform_open 必须回
 // 分类错误码，而不是空 data 成功。
 func TestPlatformOpenUnavailable(t *testing.T) {
-	t.Setenv("HAI_PLATFORM_V3", "1")
 	m, buf := testManager(t)
 	newPlatformTestWire(t, m)
 
@@ -157,7 +127,6 @@ func TestPlatformOpenUnavailable(t *testing.T) {
 
 // TestPlatformCloseLocalView：close 是幂等的本地登记移除（不依赖连接）。
 func TestPlatformCloseLocalView(t *testing.T) {
-	t.Setenv("HAI_PLATFORM_V3", "1")
 	m, buf := testManager(t)
 	w := newPlatformTestWire(t, m)
 	w.adapter.Views().Add(platform.ViewEntry{ViewID: "v1", ArtifactID: "art_1", Title: "T"})
@@ -182,7 +151,6 @@ func TestPlatformCloseLocalView(t *testing.T) {
 
 // TestPlatformGotoValidation：view_id/hash 必填。
 func TestPlatformGotoValidation(t *testing.T) {
-	t.Setenv("HAI_PLATFORM_V3", "1")
 	m, buf := testManager(t)
 	newPlatformTestWire(t, m)
 
