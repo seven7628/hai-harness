@@ -9,6 +9,7 @@ import {
   isValidRect,
   openArtifactView,
   setArtifactBounds,
+  setArtifactPalette,
   setArtifactSink,
   setArtifactVisible,
   shouldConfirmClose,
@@ -262,7 +263,20 @@ export function registerPlatformIpc(): void {
     if (!win || win.isDestroyed()) return fail('NO_WINDOW', '窗口未就绪')
     try {
       const bounds = isValidRect(p.rect as never) ? (p.rect as { x: number; y: number; width: number; height: number }) : undefined
-      const v = openArtifactView(win, { artifactId, viewId, embedUrl, bounds, zoom: win.webContents.getZoomFactor() })
+      // NEED_CLOSE = 池满且当下没有可牺牲的视图。常见成因不是「真的满」而是**刚连着开了几个**：
+      // 先打开的几个还在加载，`saved` 还是 null，谁都不能牺牲。等它们报到 saved 再试一次，
+      // 比让用户看到「最多 4 个」更接近他的意图。
+      let v: ReturnType<typeof openArtifactView> | null = null
+      for (let attempt = 0; attempt < 4 && !v; attempt++) {
+        try {
+          v = openArtifactView(win, { artifactId, viewId, embedUrl, bounds, zoom: win.webContents.getZoomFactor() })
+        } catch (e) {
+          const err = e as Error & { code?: string }
+          if (err.code !== 'NEED_CLOSE' || attempt === 3) throw e
+          await new Promise((res) => setTimeout(res, 700))
+        }
+      }
+      if (!v) return fail('NEED_CLOSE', `同时最多打开 4 个产物页：先关掉一个产物标签再试`)
       bind(tabId, artifactId, v.id)
       return { ok: true, data: { tabId, viewId: v.id, title } }
     } catch (e) {
@@ -377,9 +391,13 @@ export function registerPlatformIpc(): void {
   })
 
   ipcMain.handle('platform:theme', async (_e, raw: unknown) => {
-    const p = raw as { scheme?: unknown; accent?: unknown }
+    const p = raw as { scheme?: unknown; accent?: unknown; vars?: unknown }
+    const scheme = p?.scheme === 'light' ? 'light' : 'dark'
+    // 色板只来自渲染层的计算值：主进程再过滤一次（见 paletteCSS 的白名单/颜色校验）。
+    const vars = p?.vars && typeof p.vars === 'object' ? (p.vars as Record<string, string>) : {}
     if (FAKE) return { ok: true }
-    const r = await d.bridgeRequest('platform_set_theme', { scheme: String(p?.scheme ?? 'dark'), accent: p?.accent }, 5_000)
+    await setArtifactPalette({ scheme, vars }).catch(() => undefined)
+    const r = await d.bridgeRequest('platform_set_theme', { scheme, accent: p?.accent }, 5_000)
     return r.ok ? { ok: true } : fail(r.code ?? 'BRIDGE_DOWN', r.error ?? 'bridge failed')
   })
 

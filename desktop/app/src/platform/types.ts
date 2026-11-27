@@ -54,7 +54,7 @@ export interface PlatformApi {
   /** 采用 daemon 已发起的 view（host.open/重连）：不再调 view.open，直接用它的 ticket。 */
   adopt: (p: { tabId: string; artifactId: string; viewId: string; embedUrl: string; title?: string }) => Promise<PlatformReply<{ viewId: string; title?: string }>>
   sessions: () => Promise<PlatformReply<{ items: unknown[] }>>
-  theme: (p: { scheme: 'dark' | 'light'; accent?: string }) => Promise<PlatformReply>
+  theme: (p: { scheme: 'dark' | 'light'; accent?: string; vars?: Record<string, string> }) => Promise<PlatformReply>
   libraryList: () => Promise<PlatformReply<{ items: LibraryItem[] }>>
   onEvent: (cb: (e: PlatformEvent) => void) => () => void
 }

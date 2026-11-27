@@ -79,6 +79,7 @@ import { isPendingWebTab, samePreviewTarget, webTabKey, webUrlSnapshot } from '.
 // 与 lib/webTab 同一处置：判据下沉到 lib，store 侧保留同名 re-export 给旧 import 路径。
 // 模块名取 rightPanel（不是被删字段的名字）：它回答的是「右栏在显示什么」，
 // 而不是「rightTab 是什么」—— 后者已不存在。
+import { syncPlatformTheme } from '../lib/platformTheme'
 import { selectRightTab, tabScopeKey } from '../lib/rightPanel'
 // 媒体元素池的回收入口（R08c）：关标签时按标签里的 path 释放解码器/缓冲。
 // 只 import 函数、不 import 任何在模块顶层碰 document 的东西（node 单测会 import 本文件）。
@@ -13900,6 +13901,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       status: 'opening',
     } as never, { activate: true })
     void (async () => {
+      // 先落色板再开视图：Shell 的 shell_hello 会读 host_hello 的主题，晚一步就只能等下一次 SetTheme。
+      await syncPlatformTheme()
       const r = await bridge?.platform?.open({ tabId: id, artifactId: item.id, placement: opts?.placement ?? 'panel' })
       if (!r?.ok) {
         get().patchTab(id, { status: 'error', error: r?.error ?? r?.code ?? '打开失败' })
@@ -13962,6 +13965,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     for (const tab of set0?.tabs ?? []) {
       if (tab.kind !== 'web' || !tab.artifactId || tab.viewId) continue
       void (async () => {
+        await syncPlatformTheme()
         const r = await bridge!.platform!.open({ tabId: tab.id, artifactId: tab.artifactId!, placement: 'panel' })
         if (r.ok && r.data) get().patchTab(tab.id, { viewId: r.data.viewId, status: 'ready', title: r.data.title || tab.title })
         else get().patchTab(tab.id, { status: 'error', error: r.error ?? r.code ?? '打开失败' })

@@ -726,7 +726,7 @@ const api = {
     reopen: (tabId: string) => ipcRenderer.invoke('platform:reopen', { tabId }),
     adopt: (p: { tabId: string; artifactId: string; viewId: string; embedUrl: string; title?: string }) => ipcRenderer.invoke('platform:adopt', p),
     sessions: () => ipcRenderer.invoke('platform:sessions'),
-    theme: (p: { scheme: 'dark' | 'light'; accent?: string }) => ipcRenderer.invoke('platform:theme', p),
+    theme: (p: { scheme: 'dark' | 'light'; accent?: string; vars?: Record<string, string> }) => ipcRenderer.invoke('platform:theme', p),
     libraryList: () => ipcRenderer.invoke('platform:library:list'),
     onEvent: (cb: (e: PlatformEventWire) => void) => {
       const listener = (_event: unknown, payload: PlatformEventWire) => cb(payload)

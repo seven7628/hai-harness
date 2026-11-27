@@ -34,6 +34,7 @@ import { getTransport } from './transport'
 import { applyTheme } from './lib/theme'
 import { applyNarrativeDensity } from './lib/narrativeSkin'
 import { applyAppearance, useAppearance } from './lib/appearance'
+import { syncPlatformTheme } from './lib/platformTheme'
 
 // 三栏面板的稳定 id：Group.onLayoutChanged 的 layout 以 id 为键（`{[id]: percentage}`）——
 // 不显式给 id 就只能拿到库自动生成的键，读不到「右栏占多少」。拖拽时用它换算成
@@ -162,6 +163,9 @@ export default function App() {
     applyNarrativeDensity(narrativeDensity)
     applyAppearance(appearance) // 必须在 applyTheme 之后：它读的是解析后的 data-theme
     if (bridge) void bridge.applyTheme(theme)
+    // 产物 Shell 用我们这套 design tokens（不只是 scheme/accent）：必须在 applyAppearance
+    // 之后读计算值，否则推过去的是上一个主题的色板。
+    void syncPlatformTheme()
   }, [theme, narrativeDensity, appearance])
 
   // 折叠图标条 tooltip 定位（fixed，避开图标条 overflow 裁剪；左右 rail 共用一次委托）

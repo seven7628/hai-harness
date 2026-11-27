@@ -21,6 +21,129 @@ import type { BrowserWindow, WebContentsView } from 'electron'
 import type { EmbedRect } from '../embed'
 import { OPEN_ARTIFACT_PARTITION } from './platform-session'
 
+/** 产物页的主题色板：应用 design tokens 映射后的 `--open-artifact-*` 变量。 */
+export interface ArtifactPalette {
+  scheme: 'dark' | 'light'
+  vars: Record<string, string>
+}
+
+/** 只接受颜色字面量（hex / rgb(a) / hsl(a)）：palette 来自渲染层的计算值，
+ *  但主进程拼 CSS 前必须再挡一次 —— 一条注入通道不能靠信任上游。 */
+const COLOR_VALUE = /^(#[0-9a-f]{3,8}|rgba?\([0-9.,%\s/]+\)|hsla?\([0-9.,%\s/]+\))$/i
+
+let palette: ArtifactPalette | null = null
+const paletteKeys = new Map<string, string>()
+
+/** paletteCSS 纯函数：壳变量白名单 + 颜色字面量校验 → 一条 `!important` 覆盖规则。
+ *  用 `:root` 三态是因为 Shell 自己的 `:root[data-theme=…]` 特异性更高，必须 !important 压过。 */
+export function paletteCSS(vars: Record<string, string> | null | undefined): string {
+  if (!vars) return ''
+  const decls: string[] = []
+  for (const [k, v] of Object.entries(vars)) {
+    if (!k.startsWith('--open-artifact-')) continue
+    const val = String(v ?? '').trim()
+    if (!COLOR_VALUE.test(val)) continue
+    decls.push(`${k}: ${val} !important;`)
+  }
+  if (!decls.length) return ''
+  const canvas = String(vars['--open-artifact-canvas'] ?? '').trim()
+  const okCanvas = COLOR_VALUE.test(canvas)
+  // Shell 的 `index.html` 里有**内联的 preboot 样式**（`html, body { background:
+  // var(--oa-preboot-canvas) }`，中性灰 #1a1a19），引导结束后不摘除，特异性又压过
+  // `body{background:var(--open-artifact-canvas)}` —— 只改 open-artifact 变量时页面
+  // 底色仍是灰的（2026-11-27 用户报「产物页背景不跟主题、偏灰」）。所以：
+  //   · `--oa-preboot-canvas` 一起改（加载中不闪灰）；
+  //   · `html, body` 直接给一条 !important 底色（压过内联 preboot 规则）。
+  if (okCanvas) {
+    decls.push(`--oa-preboot-canvas: ${canvas} !important;`)
+    decls.push(`--oa-preboot-surface: ${canvas} !important;`)
+  }
+  const root = `:root, :root[data-theme="dark"], :root[data-theme="light"] { ${decls.join(' ')} }`
+  return okCanvas ? `${root}\nhtml, body { background-color: ${canvas} !important; }` : root
+}
+
+/** 子帧的色板注入脚本。
+ *  类型编辑器（slides / sheets / whiteboard…）是**独立端口**上的 cross-origin iframe：
+ *  自定义属性不跨文档继承，`insertCSS` 也只打到主帧。主进程可以进任意子帧执行，于是把
+ *  同一批变量按 inline+important 落到子帧的 html/body 上（连带它的 preboot 底色变量）。 */
+function framePaletteJS(vars: Record<string, string>, scheme: 'dark' | 'light'): string {
+  const v = JSON.stringify(vars)
+  const canvas = String(vars['--open-artifact-canvas'] ?? '')
+  return `(() => {
+    try {
+      const d = document.documentElement
+      if (!d) return false
+      const b = document.body
+      const v = ${v}
+      for (const k in v) {
+        d.style.setProperty(k, v[k], 'important')
+        if (b) b.style.setProperty(k, v[k], 'important')
+      }
+      const canvas = ${JSON.stringify(canvas)}
+      if (canvas) {
+        d.style.setProperty('--oa-preboot-canvas', canvas, 'important')
+        d.style.setProperty('background-color', canvas, 'important')
+        if (b) {
+          b.style.setProperty('--oa-preboot-canvas', canvas, 'important')
+          b.style.setProperty('background-color', canvas, 'important')
+        }
+      }
+      d.style.colorScheme = ${JSON.stringify(scheme)}
+      return true
+    } catch {
+      return false
+    }
+  })()`
+}
+
+/** 把色板落进所有子帧（跨域也进得去：这是主进程侧的注入，不是页面内脚本）。 */
+async function applyFramePalette(wc: Electron.WebContents): Promise<void> {
+  if (!palette) return
+  const vars = palette.vars
+  if (!vars || !Object.keys(vars).length) return
+  let mainFrame: Electron.WebFrameMain
+  try {
+    mainFrame = wc.mainFrame
+  } catch {
+    return
+  }
+  let frames: Electron.WebFrameMain[]
+  try {
+    frames = mainFrame.framesInSubtree.filter((f) => f !== mainFrame)
+  } catch {
+    return
+  }
+  if (!frames.length) return
+  const js = framePaletteJS(vars, palette.scheme)
+  await Promise.all(frames.map((f) => f.executeJavaScript(js).catch(() => undefined)))
+}
+
+/** 把当前主题注入一个视图（加载完成/主题变化时都走这里）。 */
+async function applyPalette(v: ArtifactView): Promise<void> {
+  if (!palette) return
+  const css = paletteCSS(palette.vars)
+  if (!css) return
+  try {
+    const wc = v.view.webContents
+    if (wc.isDestroyed()) return
+    const key = await wc.insertCSS(css, { cssOrigin: 'user' })
+    const old = paletteKeys.get(v.id)
+    paletteKeys.set(v.id, key)
+    if (old) void wc.removeInsertedCSS(old).catch(() => {})
+    const canvas = palette.vars['--open-artifact-canvas']
+    if (canvas && /^#[0-9a-f]{6}$/i.test(canvas)) v.view.setBackgroundColor(canvas)
+    await applyFramePalette(wc)
+  } catch {
+    // 视图已销毁/正在导航：下一次 did-finish-load 会再注入。
+  }
+}
+
+/** setArtifactPalette 更新全局色板并重注入所有视图；返回是否至少一个视图可注入。 */
+export async function setArtifactPalette(next: ArtifactPalette): Promise<void> {
+  palette = next
+  await Promise.all([...views.values()].map((v) => applyPalette(v)))
+}
+
 /** 每窗口同时存活的产物视图上限（§8）。第 5 个进来时要牺牲一个 saved 的最久未用者。 */
 export const MAX_LIVE = 4
 /** Shell 的底色：dark 主题的 paper-2 附近。加载中不该闪白。 */
@@ -172,14 +295,17 @@ export interface EvictionCandidate {
 }
 
 /**
- * 池满时的牺牲者：`saved === 'saved' && !leaveLosesWork` 里 `lastUsed` 最小的那个。
- * 没有候选 → null（调用方抛 NEED_CLOSE，让用户自己选要关哪个）。
+ * 池满时的牺牲者：`saved === 'saved' | 'readonly'` 且 `!leaveLosesWork` 里 `lastUsed`
+ * 最小的那个。没有候选 → null（调用方抛 NEED_CLOSE，让用户自己选要关哪个）。
  * 纯函数的好处：这条「绝不给未保存的视图判死刑」的规则可以被单测穷举。
+ *
+ * `readonly` 也放进来：只读页没有可丢的编辑，关掉它不会让任何人丢工作；旧规则把它挡在
+ * 外面，结果是「开了 4 个只读产物后第 5 个永远打不开，且没有任何可选牺牲者」。
  */
 export function pickEvictionVictim(candidates: readonly EvictionCandidate[]): string | null {
   let victim: EvictionCandidate | null = null
   for (const c of candidates) {
-    if (c.saved !== 'saved' || c.leaveLosesWork) continue
+    if ((c.saved !== 'saved' && c.saved !== 'readonly') || c.leaveLosesWork) continue
     if (!victim || c.lastUsed < victim.lastUsed) victim = c
   }
   return victim ? victim.id : null
@@ -283,7 +409,9 @@ export function openArtifactView(win: BrowserWindow, p: OpenArtifactParams): Art
 
   while (liveViews(win).length >= MAX_LIVE) {
     const victim = pickEvictionVictim(liveViews(win))
-    if (!victim) throw Object.assign(new Error('NEED_CLOSE'), { code: 'NEED_CLOSE' })
+    if (!victim) {
+      throw Object.assign(new Error(`同时最多打开 ${MAX_LIVE} 个产物页：先关掉一个产物标签（画布标签）再试`), { code: 'NEED_CLOSE' })
+    }
     closeArtifactView(victim)
   }
 
@@ -355,8 +483,12 @@ export function openArtifactView(win: BrowserWindow, p: OpenArtifactParams): Art
     // 加载成功即视为可用：上一次的 did-fail-load / 崩溃标记不能永久毒化这个条目
     // （否则一次网络抖动就让该 artifact 永远走「关掉重建」，丢掉编辑器里的草稿）。
     entry.crashed = false
+    void applyPalette(entry)
     emit({ type: 'ready', tabId: id })
   })
+  // 类型编辑器的 iframe 是 Shell 加载完才创建的（跨域、独立端口），did-finish-load 那一次
+  // 还看不到它 —— 子帧每次加载完成都补一遍色板。
+  view.webContents.on('did-frame-finish-load', () => { void applyFramePalette(view.webContents) })
   view.webContents.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
     if (!isMainFrame) return
     if (code === ERR_ABORTED) return
@@ -427,6 +559,7 @@ export function closeArtifactView(id: string): void {
   const v = views.get(id)
   if (!v) return
   views.delete(id)
+  paletteKeys.delete(id)
   if (activeByWindow.get(v.win.id) === id) activeByWindow.delete(v.win.id)
   try {
     v.win.contentView.removeChildView(v.view)

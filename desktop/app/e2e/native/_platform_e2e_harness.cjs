@@ -52,6 +52,31 @@ const boxOf = (win, sel) => evalIn(win.webContents, `
   return { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
 `)
 
+/** 真拖拽（mouseDown → 多步 mouseMove → mouseUp）：面板分隔条只认真实指针序列。 */
+async function realDrag(win, from, to, steps = 8) {
+  const wc = win.webContents
+  const x1 = Math.round(from.x)
+  const y1 = Math.round(from.y)
+  const x2 = Math.round(to.x)
+  const y2 = Math.round(to.y)
+  wc.sendInputEvent({ type: 'mouseMove', x: x1, y: y1 })
+  await sleep(60)
+  wc.sendInputEvent({ type: 'mouseDown', x: x1, y: y1, button: 'left', clickCount: 1 })
+  for (let i = 1; i <= steps; i++) {
+    await sleep(18)
+    wc.sendInputEvent({
+      type: 'mouseMove',
+      x: Math.round(x1 + (x2 - x1) * i / steps),
+      y: Math.round(y1 + (y2 - y1) * i / steps),
+      button: 'left',
+      buttons: 1,
+    })
+  }
+  await sleep(40)
+  wc.sendInputEvent({ type: 'mouseUp', x: x2, y: y2, button: 'left', clickCount: 1 })
+  return { x1, y1, x2, y2 }
+}
+
 async function click(win, sel) {
   const p = await waitFor(() => rectOf(win, sel), { label: sel })
   win.webContents.sendInputEvent({ type: 'mouseMove', x: p.x, y: p.y })
@@ -141,4 +166,4 @@ function finish(server, code) {
   try { app.exit(code) } catch { process.exit(code) }
 }
 
-module.exports = { APP, sleep, makeChecks, waitFor, evalIn, rectOf, boxOf, click, setControl, artifactWebContents, boot, openLibrary, finish }
+module.exports = { realDrag, APP, sleep, makeChecks, waitFor, evalIn, rectOf, boxOf, click, setControl, artifactWebContents, boot, openLibrary, finish }

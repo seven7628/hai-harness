@@ -9,6 +9,7 @@ import {
   daemonOriginOf,
   isValidRect,
   pickEvictionVictim,
+  paletteCSS,
   shouldConfirmClose,
   toArtifactDip,
   type EvictionCandidate,
@@ -28,8 +29,9 @@ test('pickEvictionVictim：只牺牲 saved 的最久未用者', () => {
   assert.equal(pickEvictionVictim([...list].reverse()), 'b')
 })
 
-test('pickEvictionVictim：未保存/保存中/只读/重连中都不是候选', () => {
-  for (const saved of ['unsaved', 'saving', 'readonly', 'reconnecting', null] as const) {
+test('pickEvictionVictim：未保存/保存中/重连中都不是候选；只读可以牺牲（它没有可丢的编辑）', () => {
+  assert.equal(pickEvictionVictim([c('a', 'readonly', 1), c('b', 'readonly', 2)]), 'a')
+  for (const saved of ['unsaved', 'saving', 'reconnecting', null] as const) {
     assert.equal(pickEvictionVictim([c('a', saved, 1), c('b', saved, 2)]), null, String(saved))
   }
 })
@@ -155,4 +157,32 @@ test('toArtifactDip：zoom=1 恒等；zoom=1.25 乘完取整', () => {
 test('toArtifactDip：非法 zoom 退化成 1（不能把视图缩成 0 或放到天上）', () => {
   const r = { x: 5, y: 6, width: 700, height: 500 }
   for (const z of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) assert.deepEqual(toArtifactDip(r, z), r)
+})
+
+test('paletteCSS：底色压过 Shell 内联的 preboot 样式（用户 2026-11-27 报「产物页背景偏灰」）', () => {
+  // Shell 的 index.html 里有一条内联 `html, body { background: var(--oa-preboot-canvas) }`，
+  // 引导结束后不摘除。只改 --open-artifact-canvas 时页面底色仍是 #1a1a19（灰）。
+  const css = paletteCSS({ '--open-artifact-canvas': '#1a1614' })
+  assert.match(css, /--oa-preboot-canvas: #1a1614 !important;/)
+  assert.match(css, /html, body \{ background-color: #1a1614 !important; \}/)
+  // 没有合法底色时不要凭空造一条 html/body 规则。
+  assert.equal(paletteCSS({ '--open-artifact-fg': '#fff' }).includes('html, body'), false)
+})
+
+test('paletteCSS：只认 --open-artifact-* 与颜色字面量，!important 压过 Shell 的 data-theme 规则', () => {
+  const css = paletteCSS({
+    '--open-artifact-canvas': '#1a1614',
+    '--open-artifact-surface': 'rgba(1, 2, 3, 0.5)',
+    '--open-artifact-fg': 'red; } body { display:none',
+    background: 'red',
+    '--open-artifact-line': 'var(--evil)',
+  })
+  assert.match(css, /:root, :root\[data-theme="dark"\], :root\[data-theme="light"\]/)
+  assert.match(css, /--open-artifact-canvas: #1a1614 !important;/)
+  assert.match(css, /--open-artifact-surface: rgba\(1, 2, 3, 0.5\) !important;/)
+  assert.equal(css.includes('display:none'), false)
+  assert.equal(css.includes('background:'), false)
+  assert.equal(css.includes('var(--evil)'), false)
+  assert.equal(paletteCSS({}), '')
+  assert.equal(paletteCSS(null), '')
 })

@@ -98,6 +98,13 @@ One artifact = one session. `artifactId → session` bindings live in
   does **not** exist as an agent tool.
 - Pinned board nodes are rebased **only** when the publish originates from the canvas Ask (`agentBusy`);
   every other publish keeps G4 (drop cover + soft note, never silently move the pin).
+- **原生视图的坑位靠常驻低频兜底量测**（`ArtifactSurface` 的 150ms `getBoundingClientRect`，只在变化时下发）：
+  ResizeObserver 只认尺寸不认 transform，拖动分隔条时布局可能在指针抬起后才提交，后台/被遮挡窗口还会
+  暂停 rAF —— 只靠「事件 + 有界观察窗」一定会出现「开一会儿再拖，产物页不跟」。
+- **产物页主题要注入到每一层**：Shell 的 `index.html` 用内联 preboot 样式把 `html, body` 底色钉在中性灰
+  `#1a1a19`，且类型编辑器（slides/sheets/whiteboard…）是**独立端口**上的 cross-origin iframe，自定义属性
+  不跨文档继承。所以 `artifact-view.ts` 的 palette 必须同时：改 `--oa-preboot-canvas` + 给 `html, body`
+  一条 `!important` 底色，并逐帧（`framesInSubtree`）注入同一批变量。
 
 ## 6. Verification map
 

@@ -71,58 +71,61 @@ export function ArtifactSurface({
 
   // 只量、不猜：量不到（卸载/0×0）什么都不发，避免把原生视图缩成 80×80。
   //
-  // 但「只有 ResizeObserver」是不够的（2026-11-27 用户截图：左边/上边露底、底部压住 statusbar）：
-  // 坑位可以**只平移不改尺寸**，此时 ResizeObserver 一次都不响，视图永远停在旧位置：
-  //   · `.right-body` 入场动画 slideRight：transform: translateX(18px)，首帧量到的 x 偏右 18px；
-  //   · 主区顶部 banner/布局在启动后 ~360ms 收掉：整个右栏上移 10px，尺寸不变。
-  // 这两条都发生在「打开产物」的头 400ms 内，正好撞上第一次量测。
-  // 处置：开一个**有界**的逐帧观察窗（动画结束 + 连续 3 帧不变就停），并由位置变化的
-  // 信号（animationend / transitionend / 捕获阶段 scroll / 窗口 resize）续窗 —— 不做常驻轮询。
+  // 「只有 ResizeObserver」是不够的（2026-11-27 用户截图：左边/上边露底、底部压住 statusbar）：
+  // 坑位可以**只平移不改尺寸**，此时 ResizeObserver 一次都不响；反过来，拖分隔条时布局可能
+  // 在**指针抬起后**才提交，而那一刻没有任何事件能叫醒一个已经停下来的观察窗。
+  // 所以这里是「逐帧追动画 + 事件 + 常驻低频兜底」：
+  //   · RO / animationend / transitionend / 捕获 scroll / window resize → 逐帧追 300ms
+  //     （transform 动画期间 RO 不响，只有逐帧才能跟住位移）；
+  //   · 150ms 兜底量一次（只在矩形变化时下发）：拖拽、祖先 style 变化、指针抬起后才落定的
+  //     宽度都靠它收敛；后台窗口 rAF 被暂停时也只有它还在工作。
+  //   一次 getBoundingClientRect 是微秒级，且不发 IPC 就没有任何副作用。
   useEffect(() => {
     const el = ref.current
     if (!el || !tab.viewId) return
     let alive = true
     let raf = 0
     let last = ''
-    let stable = 0
-    let until = performance.now() + 700
+    let until = 0
 
-    const send = () => {
-      if (!alive) return
+    const measure = () => {
       const r = embedRectOf(el)
-      if (r) {
-        const key = `${r.x},${r.y},${r.width},${r.height}`
-        if (key !== last) {
-          last = key
-          stable = 0
-          void platform.rect(tab.id, r)
-        } else {
-          stable++
-        }
-      }
-      if (performance.now() < until || stable < 3) raf = requestAnimationFrame(send)
+      if (!r) return
+      const key = `${r.x},${r.y},${r.width},${r.height}`
+      if (key === last) return
+      last = key
+      void platform.rect(tab.id, r)
+    }
+    const frame = () => {
+      // 先归零：`kick` 用 `if (!raf)` 判断「有没有在飞」，不归零会让后续事件全部哑掉。
+      raf = 0
+      if (!alive) return
+      measure()
+      if (performance.now() < until) raf = requestAnimationFrame(frame)
     }
     const kick = () => {
       if (!alive) return
-      until = Math.max(until, performance.now() + 320)
-      if (!raf) raf = requestAnimationFrame(send)
+      // 同步量一次：RO 回调本身就跑在布局之后，这里拿到的已是新矩形。不能只靠 rAF ——
+      // 窗口被遮挡/在后台时 Chromium 会暂停 rAF、把定时器节流到秒级，那样「拖动后视图
+      // 不跟」会一直停在那里（2026-11-27 用户报，e2e 在后台窗口里必现）。
+      measure()
+      until = Math.max(until, performance.now() + 300)
+      if (!raf) raf = requestAnimationFrame(frame)
     }
     const ro = new ResizeObserver(kick)
     ro.observe(el)
-    // transform 动画不改 size → 只能靠这些事件续窗；scroll 用捕获，祖先滚动也能收到。
+    // transform 动画不改 size → 只能靠这些事件；scroll 用捕获，祖先滚动也能收到。
     const doc = el.ownerDocument
     doc.addEventListener('animationend', kick, true)
     doc.addEventListener('transitionend', kick, true)
     doc.addEventListener('scroll', kick, true)
     window.addEventListener('resize', kick)
-    // 恢复路径（刷新渲染层）时面板宽度/左栏宽度可能晚于首帧才落定，且**只平移**。
-    // 几个一次性补测点把这段尾巴兜住，仍然不做常驻轮询。
-    const tail = [800, 1600, 3000].map((ms) => window.setTimeout(kick, ms))
+    const poll = window.setInterval(measure, 150)
     kick()
     return () => {
       alive = false
       ro.disconnect()
-      for (const t of tail) window.clearTimeout(t)
+      window.clearInterval(poll)
       doc.removeEventListener('animationend', kick, true)
       doc.removeEventListener('transitionend', kick, true)
       doc.removeEventListener('scroll', kick, true)

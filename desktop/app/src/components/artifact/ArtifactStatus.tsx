@@ -3,6 +3,15 @@ import { useAppStore, type WebTabInstance } from '../../store/useAppStore'
 import type { PlatformApi } from '../../platform/types'
 import './artifact.css'
 
+// 裸 code 也要能看懂：老壳/桥侧只回 code 时，用户至少知道下一步做什么。
+const CODE_HINT: Record<string, string> = {
+  NEED_CLOSE: '同时最多打开 4 个产物页：先关掉一个产物标签再试。',
+  PLATFORM_STARTING: '产物服务正在启动，等几秒再点重试。',
+  PLATFORM_DOWN: '产物服务没在运行：重试，或重启应用。',
+  OWNED_BY_OTHER: '这个产物正被另一个会话打开，稍后再试。',
+  NO_WINDOW: '窗口还没就绪，稍后重试。',
+}
+
 export function ArtifactStatus({ tab, platform }: { tab: WebTabInstance; platform: PlatformApi }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(tab.error ?? null)
@@ -26,7 +35,7 @@ export function ArtifactStatus({ tab, platform }: { tab: WebTabInstance; platfor
   return (
     <div className="artifact-status" role="alert">
       <div className="artifact-status__title">产物打不开</div>
-      <div className="artifact-status__message">{error ?? '类型服务或页面没有启动。'}</div>
+      <div className="artifact-status__message">{error ? (CODE_HINT[error] ?? error) : '类型服务或页面没有启动。'}</div>
       <div className="artifact-status__actions">
         <button type="button" onClick={retry} disabled={busy}>
           {busy ? '正在重试…' : '重试'}
