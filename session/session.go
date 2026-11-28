@@ -281,6 +281,7 @@ func NewSession(id string, loop *agents.AgentLoop, store Store, opts ...Option) 
 	// [TaskStates] 与子 agent 同榜 —— 此前后台长工具只在 UI 任务栏可见，模型 TaskList 查询为空、
 	// agent_interrupt 报未知任务；接线后可见可停，压缩续跑也不会忘记在途后台工具。
 	s.registry.SetToolTaskProvider(s.snapshotToolTasks)
+	s.registry.SetToolTaskResultProvider(s.taskResultByID) // 已交付任务从持久化 task_result 历史恢复
 	s.registry.SetToolTaskInterrupt(s.InterruptTask)
 
 	if s.cfg.questionWaiter != nil {

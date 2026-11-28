@@ -47,7 +47,7 @@ func TestHubEngineZeroValueKeepsFullToolset(t *testing.T) {
 
 	for _, name := range []string{
 		"bash", "read_file", "write_file", "edit_file", "glob", "grep",
-		"run_python", "agent_spawn", "subagent_explore", "ask_user", "todo_add", "load_skill",
+		"agent_spawn", "subagent_explore", "ask_user", "todo_add", "load_skill",
 	} {
 		exists, visible := toolVisible(t, eng, name)
 		if !exists {

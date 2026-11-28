@@ -2,6 +2,7 @@ package subagent
 
 import (
 	"context"
+	"encoding/json"
 	"github.com/seven7628/hai-harness/agents"
 	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/events"
@@ -168,6 +169,15 @@ func TestSubAgentParams(t *testing.T) {
 		if err := tool.ValidParams(ctx, "", bad); err == nil {
 			t.Fatalf("want error for %q", bad)
 		}
+	}
+	// schema 层必须真的带 maxLength（不能只靠 ValidParams 事后拒）：模型侧 tool_calls
+	// 的参数校验直接读 JSON Schema，声明了上限才能少一轮「太长→重试」。
+	schema, err := json.Marshal(tool.Parameters())
+	if err != nil {
+		t.Fatalf("schema marshal: %v", err)
+	}
+	if !strings.Contains(string(schema), `"maxLength":40`) {
+		t.Fatalf("agent_spawn name schema 缺 maxLength:40: %s", schema)
 	}
 	// maxLength 按 Unicode code point 计数：40 个汉字合法，41 个拒绝。
 	if err := tool.ValidParams(ctx, "", `{"name":"`+strings.Repeat("中", 40)+`","task":"x"}`); err != nil {

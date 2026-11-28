@@ -236,6 +236,17 @@ type ToolTaskInfo struct {
 	Interrupting bool
 }
 
+// ToolTaskResult promoted 工具任务完成后的持久化结果（从会话 task_result 历史恢复）。
+// Result 原样返回（不截断）；Status 与 TaskStatus 同口径（completed / failed /
+// interrupted / abandoned / canceled / declined）。Error 仅 failed 时有值。
+type ToolTaskResult struct {
+	TaskID string
+	Name   string
+	Status string
+	Result string
+	Error  string
+}
+
 var (
 	// ErrTaskNotFound 任务不存在（未知 taskId）。
 	ErrTaskNotFound = errors.New("task not found")
@@ -424,6 +435,7 @@ type Registry struct {
 	// toolTasks 枚举在途已摘离任务（TaskList / [TaskStates] 合并展示）；
 	// toolTaskInterrupt 精确中断路由（agent_interrupt → Session.InterruptTask → 批控制器）。
 	toolTasks         func() []ToolTaskInfo
+	toolTaskResult    func(string) (ToolTaskResult, bool)
 	toolTaskInterrupt func(taskID string) error
 }
 
@@ -441,9 +453,17 @@ func (r *Registry) SetToolTaskInterrupt(fn func(taskID string) error) {
 	r.mu.Unlock()
 }
 
-// ToolTaskByID 按 id 查询「已摘离为后台的工具任务」（tooltask-*）。第二个返回值 = 是否找到。
+// SetToolTaskResultProvider 注入 promoted 工具任务的持久化结果查询（Session 组装时接线）。
+// 在途任务走 ToolTaskByID；已交付任务从会话 task_result 历史恢复，进程重启后仍可查。
+func (r *Registry) SetToolTaskResultProvider(fn func(taskID string) (ToolTaskResult, bool)) {
+	r.mu.Lock()
+	r.toolTaskResult = fn
+	r.mu.Unlock()
+}
+
+// ToolTaskByID 按 id 查询「在途的已摘离后台工具任务」（tooltask-*）。第二个返回值 = 是否找到。
 // 这类任务没有 Task 实例（无 journal/无 done 通道），只有宿主提供的枚举闭包可查。
-// 语义与 List 的合并展示一致：未接线或 id 不在在途集合内 → 未找到。
+// 已交付任务不在在途集合内；查结果用 ToolTaskResultByID（持久化历史）。
 func (r *Registry) ToolTaskByID(id string) (ToolTaskInfo, bool) {
 	r.mu.Lock()
 	fn := r.toolTasks
@@ -457,6 +477,18 @@ func (r *Registry) ToolTaskByID(id string) (ToolTaskInfo, bool) {
 		}
 	}
 	return ToolTaskInfo{}, false
+}
+
+// ToolTaskResultByID 按 id 查询已交付的 promoted 工具任务结果。宿主把会话里持久化的
+// task_result 消息接进来，因此进程重启 / 任务早已从在途集合消失后仍能查到。
+func (r *Registry) ToolTaskResultByID(id string) (ToolTaskResult, bool) {
+	r.mu.Lock()
+	fn := r.toolTaskResult
+	r.mu.Unlock()
+	if fn == nil {
+		return ToolTaskResult{}, false
+	}
+	return fn(id)
 }
 
 // InFlightDescendants 返回 parentID 名下仍在途的后台任务（running / interrupting），

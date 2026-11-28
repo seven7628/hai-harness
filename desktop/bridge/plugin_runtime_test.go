@@ -661,7 +661,7 @@ func TestPluginToolDenylist(t *testing.T) {
 		t.Fatalf("memory_dream 被误删（插件引擎工具面：%v）", names)
 	}
 	// 正对照：内置工具面确实装配了（否则上面的断言可能只是「引擎是空的」）
-	for _, want := range []string{"read_file", "bash", "run_python"} {
+	for _, want := range []string{"read_file", "bash"} {
 		if !names[want] {
 			t.Fatalf("插件引擎缺内置工具 %q（工具面 %v）", want, names)
 		}

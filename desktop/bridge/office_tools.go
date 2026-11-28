@@ -59,7 +59,7 @@ func (m *manager) officeRender(ctx context.Context, abs string, pages []int, lim
 // registerOfficeTools 注册两个办公工具（kit 不可用则**不注册**）。
 //
 // 为什么不注册一个「会明确报错」的版本：注册一个必然失败的工具只会让模型白耗轮次
-// （与 run_python 未装配时的取舍一致，见 main.go 的注册点）。
+// （与本仓其它执行组件未装配时的取舍一致）。
 func (m *manager) registerOfficeTools(eng *tools.Engine, workspace string) {
 	if !m.officeKitReady() {
 		return

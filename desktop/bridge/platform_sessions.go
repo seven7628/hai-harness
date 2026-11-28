@@ -676,7 +676,7 @@ func (m *manager) platformArtifactRoot(workspace string) string {
 // reportPlatformAgentWrote 上报「Agent 写了产物根下的文件」。
 //
 // 只在路径确实落在产物根下时发（防止把任意文件上报给平台）。P0 接的是 write_file /
-// edit_file 共用的写后钩子；bash / run_python 的写入不在 P0 范围（见交付说明）。
+// edit_file 共用的写后钩子；bash 的写入不在 P0 范围（见交付说明）。
 func reportPlatformAgentWrote(ctx context.Context, cl *platform.Client, sid, workspace, root, absPath string) {
 	if cl == nil || root == "" || absPath == "" {
 		return

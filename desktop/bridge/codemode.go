@@ -99,8 +99,8 @@ type codemodeSettings struct {
 //	B. 收益规则：单步高频的「手」留外侧；价值来自多步/循环/聚合/筛选的进脚本。
 //
 // 逐族理由：
-//   - 文件/命令 6 + run_python：B（单步高频）；bash 自己的描述就写着「别把单条命令包进
-//     codemode 脚本」；read_file 另有 A①（读图）。
+//   - 文件/命令 6：B（单步高频）；bash 自己的描述就写着「别把单条命令包进
+//     codemode 脚本」；read_file 另有 A①（读图）。run_python 已退役，不在名单里。
 //   - ask_user / todo_* / load_skill：A②④（HITL；base.go 与技能清单直接点名；todo 快照
 //     按轮注入）。agent_* + TaskList/TaskOutput + subagent_explore：A④⑤（异步、结果回传、
 //     Prompt 点名）。
@@ -123,7 +123,7 @@ type codemodeSettings struct {
 func defaultCodemodeOuterTools() []string {
 	return []string{
 		// 手：文件/命令/执行通道
-		"read_file", "write_file", "edit_file", "grep", "glob", "bash", "run_python",
+		"read_file", "write_file", "edit_file", "grep", "glob", "bash",
 		// 交互与协议（提示词点名 / HITL / 按轮快照）
 		"ask_user", "todo_add", "todo_update", "load_skill",
 		// 异步子智能体（结果回传、Prompt 点名）
@@ -424,11 +424,11 @@ func inlineBudgetFunc(v int) func() int {
 //   - Engine：正在装配的引擎（嵌套调用走完整管线：审批 → 校验 → 时限 → 记录 → 用量）；
 //   - Tools：返回**全部**已注册工具（用闭包读引擎，注册顺序无关；分层是 BuildCatalog
 //     的职责，这里不许过滤）。本工具自己会被 snapshot 跳过，无需特判；
-//   - Exec：与 bash/run_python **同一个** sandbox 实例（同一套 Seatbelt 策略）+ 进程级
-//     node 探测器；Cwd = 工作区根（与 bash/run_python 同锚）；
+//   - Exec：与 bash **同一个** sandbox 实例（同一套 Seatbelt 策略）+ 进程级
+//     node 探测器；Cwd = 工作区根（与 bash 同锚）；
 //   - Store：会话级 append-only store（拿不到路径则内存 store + 日志）。
 //
-// 只在这里注册一次：profile 不参与门控（与 run_python 同款口径 —— 它是执行通道而不是
+// 只在这里注册一次：profile 不参与门控（与 bash 同款口径 —— 它是执行通道而不是
 // shell，Work 档也要能编排）；真正的门是用户显式打开的 codemode.enabled。
 func registerCodemode(eng *tools.Engine, workspace, sessionsRoot, sid string, sbx sandbox.Sandbox, wd *workdir.State, cfg codemodeSettings, onlyApplies bool) bool {
 	if eng == nil || !cfg.Enabled {
@@ -464,7 +464,7 @@ func registerCodemode(eng *tools.Engine, workspace, sessionsRoot, sid string, sb
 		Exec:       execproc.New(sbx, codemodeNodeRuntime),
 		Cwd:        workspace,
 		// 脚本工作目录跟着会话的**当前工作目录**走（模型 cd 之后）——
-		// 与 bash / run_python / 文件工具同一口径。
+		// 与 bash / 文件工具同一口径。
 		CwdFunc: func(ctx context.Context) string {
 			if wd == nil {
 				return workspace // 没接会话级状态 ⇒ 沿用工作区根（与 Cwd 同口径）

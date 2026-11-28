@@ -1094,10 +1094,10 @@ func TestReadFileBinaryHint(t *testing.T) {
 	}
 
 	// Work 风格注入（本会话无 bash）：不得提示 bash（那是不存在的工具）。
-	// 文本镜像 desktop/bridge/main.go workBinaryHint（真实注入方；跨包无法引用常量）的
-	// docx 分支（2026-09 改版：work 的执行通道是 run_python，不再只指向「技能/MCP」）。
+	// 文本镜像 desktop/bridge/main.go workBinaryHint（真实注入方；跨包无法引用常量）。
+	// run_python 退役后 Work 没有执行通道，提示只给用户可执行的替代（导出文本/粘贴）。
 	hinted := read(NewFileTools(dir).WithBinaryHint(func(string) string {
-		return `There is no shell tool in this session, but run_python is the execution channel here: python-docx, openpyxl, python-pptx, pypdf, pypdfium2 and mammoth are preinstalled, and the docx/xlsx/pptx/pdf skills describe the recommended workflows. For this file, call load_skill("docx") first for that format's gotchas and workflow, then read or convert it with python-docx via run_python.`
+		return `There is no shell or script execution channel in this session, so this binary format cannot be read or converted here. Tell the user plainly that this file cannot be read in this session, and ask them to open it with a desktop app and export it as text (txt/md/csv), or paste the content.`
 	}), "report.docx")
 	if strings.Contains(hinted, "bash") {
 		t.Fatalf("work-style hint must not mention bash: %s", hinted)
@@ -1105,8 +1105,8 @@ func TestReadFileBinaryHint(t *testing.T) {
 	if !strings.Contains(hinted, "report.docx") || !strings.Contains(hinted, "binary") {
 		t.Fatalf("work-style hint must name the file and its kind: %s", hinted)
 	}
-	if !strings.Contains(hinted, "load") && !strings.Contains(hinted, "skill") {
-		t.Fatalf("work-style hint should point at capabilities that exist: %s", hinted)
+	if !strings.Contains(hinted, "export") || !strings.Contains(hinted, "txt") {
+		t.Fatalf("work-style hint should give a workable fallback: %s", hinted)
 	}
 
 	// 空提示：宿主明确不给建议 → 不回退默认（否则等于把 bash 又塞回去）。

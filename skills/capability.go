@@ -34,7 +34,7 @@ import (
 type Capabilities struct {
 	// Input 模型可接受的输入模态（"text" 恒有；"image"/"video"/"pdf" 视模型而定）。
 	Input []string
-	// Tools 本会话工具集里的工具名（如 run_python / bash / browser_navigate）。
+	// Tools 本会话工具集里的工具名（如 bash / read_file / browser_navigate）。
 	Tools []string
 	// Label 人读标识（模型名，如 "glm-4.6"），只用于错误/提示文案。可为空。
 	Label string

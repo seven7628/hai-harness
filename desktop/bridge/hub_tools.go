@@ -8,7 +8,7 @@ package main
 //      codemode 也编排不到（§6.3.1：唯一不注册的是 mesh 的 session_send/session_list，
 //      因为 Hub 有同名工具且语义不同）。
 //
-// 其余全部复用 newSessionEngine：文件/bash/run_python/ask_user/子智能体/codemode/
+// 其余全部复用 newSessionEngine：文件/bash/ask_user/子智能体/codemode/
 // cron/MCP/技能/插件 —— 「不预先阉割能力」（D18）落在同一份装配代码上，避免两套
 // 工具面慢慢漂移。
 

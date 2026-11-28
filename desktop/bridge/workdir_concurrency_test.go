@@ -21,7 +21,7 @@ package main
 // 断言（每个 caller 在自己的 cwd 下）：
 //  1. bash 的 `pwd` 输出 = 自己的目录（真执行，不是只读状态）；
 //  2. read_file / write_file 的相对路径落在自己的目录（互不串门）；
-//  3. ToolParams 里 bash 与 run_python 的 "Working directory: …" 是自己的目录；
+//  3. ToolParams 里 bash 的 "Working directory: …" 是自己的目录；
 //  4. 别人的分区没被自己改（收尾统一对照）。
 
 import (
@@ -131,7 +131,7 @@ func TestCwdIsolationAcrossConcurrentCallers(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			for _, tool := range []string{"bash", "run_python"} {
+			for _, tool := range []string{"bash"} {
 				desc, ok := schemaDesc(schemas, tool)
 				if !ok {
 					return fmt.Errorf("ToolParams 里没有 %s", tool)

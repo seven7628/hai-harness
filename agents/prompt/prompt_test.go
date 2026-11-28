@@ -347,34 +347,19 @@ func TestOutputFormatStyleContract(t *testing.T) {
 	}
 }
 
-// TestDesktopWorkMentionsOfficeExecutionChannel work persona（桌面办公助理）没有 shell：
-// run_python（受管 Python；python-docx/openpyxl/python-pptx/pypdf/pypdfium2/mammoth 预装）
-// 加四个随包技能（docx/xlsx/pptx/pdf）才是它的执行通道。2026-09 前 Tools 段只列文件工具
-// 与「不要跑命令」约束，run_python 一个字都没提 → 模型对 docx/xlsx/pdf 只能回「本会话
-// 不支持」（能力其实已在工具集里，见 docs/office/TECH_PLAN.md §3.6）。此测试钉住两件事：
-// 提示词必须点名这些能力，且引导顺序是 load_skill（拿 gotcha/流程）→ run_python（执行）。
-func TestDesktopWorkMentionsOfficeExecutionChannel(t *testing.T) {
-	for _, s := range []string{
-		"run_python",  // 唯一执行通道（work 无 bash）
-		"load_skill",  // 技能渐进披露入口
-		"python-docx", // 四个办公库（模型据此知道格式真的能读）
-		"openpyxl",
-		"python-pptx",
-		"pypdf",
-		"docx/xlsx/pptx/pdf", // 随包技能覆盖的格式集合
-	} {
-		if !strings.Contains(DesktopWork, s) {
-			t.Errorf("DesktopWork missing %q — work 的办公能力必须写进提示词（否则模型宣布不支持）", s)
+// TestDesktopWorkRetiredScriptChannel work persona（桌面办公助理）没有 shell，
+// run_python 已于 2026-11 退役 —— 提示词必须如实说明没有脚本执行通道，并引导用户
+// 导出文本，而不是继续点名一个已不存在的工具。
+func TestDesktopWorkRetiredScriptChannel(t *testing.T) {
+	for _, s := range []string{"run_python", "python-docx", "openpyxl", "python-pptx", "pypdf"} {
+		if strings.Contains(DesktopWork, s) {
+			t.Errorf("DesktopWork still mentions retired capability %q", s)
 		}
 	}
-	// 引导顺序：同一行里先 load_skill 再 run_python（先拿流程，再执行）。
-	ordered := false
-	for _, line := range strings.Split(DesktopWork, "\n") {
-		li, ri := strings.Index(line, "load_skill"), strings.Index(line, "run_python")
-		ordered = ordered || (li >= 0 && ri > li)
-	}
-	if !ordered {
-		t.Error("DesktopWork 缺「load_skill → run_python」的引导顺序（同一行内）")
+	for _, s := range []string{"no shell", "no script execution channel", "export the file as text"} {
+		if !strings.Contains(DesktopWork, s) {
+			t.Errorf("DesktopWork missing honest fallback %q", s)
+		}
 	}
 }
 

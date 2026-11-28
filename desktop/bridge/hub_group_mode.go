@@ -94,7 +94,7 @@ func hubGroupReadonlyReason(name string) string {
 
 const hubGroupReadonlyHint = `
 ## Group mode: readonly
-This group is in readonly mode. Tools with side effects (bash, write/edit, run_python, subagent,
+This group is in readonly mode. Tools with side effects (bash, write/edit, subagent,
 codemode, assign_task, session_send, handoff, …) are not available and will be refused.
 You can still read (group_history/group_members/agent_status/read-only tools) and speak with
 group_say. If the work needs side effects, say what you would do and ask the human to switch the
@@ -102,7 +102,7 @@ group mode to ask or auto — do not pretend you ran a tool.`
 
 const hubGroupAskHint = `
 ## Group mode: ask
-This group is in ask mode. Calls with side effects (bash, write/edit, run_python, subagent,
+This group is in ask mode. Calls with side effects (bash, write/edit, subagent,
 codemode, assign_task, session_send, handoff, …) are shown to the human for approval before they
 run; read-only calls and group communication run immediately. If a call is denied or the approval
 times out, it did NOT run: tell the human, then ask again or propose an alternative.`

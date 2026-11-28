@@ -3,7 +3,7 @@ package main
 // plugin_tools.go —— 插件虚拟 Project 的工具面（09-agent-bridge §7 / D8、D10、D11）。
 //
 // 装配口径 = Hub 的**全局层**（见 buildHubEngine）：内置 file/bash/edit/glob/grep/
-// run_python/todo/ask_user/agent_* 系列/codemode/办公工具/MCP/技能/子代理，不叠任何
+// todo/ask_user/agent_* 系列/codemode/办公工具/MCP/技能/子代理，不叠任何
 // 项目层。在此之上两件事：
 //
 //  1. 集中 denylist（§7.2）：能操作宿主 / 其它会话 / 其它插件 / 真实仓库的工具一律剔除；

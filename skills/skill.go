@@ -59,7 +59,7 @@ type Descriptor struct {
 //
 //	requires:
 //	  input: [image]        # 需要模型支持图片输入（provider.ModelInfo.SupportsImage）
-//	  tools: [run_python]   # 需要工具集里存在这些工具（本会话 profile 决定）
+//	  tools: [bash]         # 需要工具集里存在这些工具（本会话 profile 决定）
 //
 // 两类都是**合取**（全部满足才可用）；空 = 无需求，任何模型都能用。
 //
@@ -68,7 +68,7 @@ type Descriptor struct {
 // 把无法判定的东西塞进 gate 只会让技能静默消失且无从排查。
 type Requires struct {
 	Input []string // 需要的模型输入模态（目前只判定 "image"）
-	Tools []string // 需要的工具名（如 run_python / bash）
+	Tools []string // 需要的工具名（如 bash / read_file）
 }
 
 // Empty 无任何能力需求（任何模型/工具集都可用）。

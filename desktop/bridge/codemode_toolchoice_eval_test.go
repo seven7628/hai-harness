@@ -145,7 +145,7 @@ func (t *evalStubTool) Exposure() tools.ToolExposure { return t.exposure }
 
 func (t *evalStubTool) Namespace() *tools.ToolNamespace { return t.ns }
 
-// evalToolEngine 装配一张与生产同构的工具表：内置工具（文件/bash/todo/run_python）
+// evalToolEngine 装配一张与生产同构的工具表：内置工具（文件/bash/todo）
 // 走 direct（零迁移成本，见 tools/exposure.go 文件头），codemode 走 model-only，
 // MCP 走 deferred。workdir 只用于让描述里的路径占位是真实路径。
 // evalToolEngine 返回引擎 + 本次注册的 MCP 替身。
@@ -164,9 +164,6 @@ func evalToolEngine(workdir string) (*tools.Engine, []*evalStubTool) {
 	for _, tl := range todo.Tools() { // todo_add / todo_update
 		eng.RegisterTool(ctx, tl)
 	}
-	// pyRT / sbx 传 nil：本评测只读 schema，不执行（run_python 的构造对二者无要求）。
-	eng.RegisterTool(ctx, builtin.NewRunPythonTool(workdir, nil, nil))
-
 	for _, srv := range evalMCPServers {
 		ns := &tools.ToolNamespace{Name: srv.ns, Description: srv.desc}
 		for name, result := range srv.tools {
@@ -337,12 +334,6 @@ var evalPrompts = []evalPrompt{
 	{
 		id: "read-head", category: "builtin-single", want: "read_file",
 		text: "把 tools/exposure.go 的前 40 行原文给我看一下。",
-	},
-	{
-		id: "python-calc", category: "builtin-single", want: "run_python",
-		text:       "算一下 1 到 1000 里有多少个素数，用 Python 算。",
-		followup:   "再从 1000 扫到 100000，把每个千位区间的素数个数都列出来。",
-		stubResult: "168",
 	},
 	{
 		id: "todo-batch", category: "builtin-batch", want: "todo_update",

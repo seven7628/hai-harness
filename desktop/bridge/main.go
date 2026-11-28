@@ -178,44 +178,14 @@ var profiles = map[string]personaProfile{
 }
 
 // workBinaryHint read_file 拒绝二进制文件（docx/xlsx/pdf 等）时 Work persona 的尾句。
-// 参数 = 文件路径（钩子语义：宿主可按扩展名细分格式），withPython = 本会话是否注册了
-// run_python（受管运行时未装配时不注册，见 newSessionEngine —— 漏传会让提示又指向不
-// 存在的工具）。
 //
-// SDK 默认尾句指向 shell，Work 不注册它 → 建议指向不存在的工具（模型照着试、白耗轮次）。
-// 2026-09 修订：**办公能力已随包就位**（run_python 受管运行时 + docx/xlsx/pptx/pdf 四个
-// 技能），旧句仍写着「二进制格式在这里无法转换…请导出成 txt」，模型据此回用户「本会话
-// 不支持」——把已具备的能力说成没有（TECH_PLAN §3.6：错误信息必须指向真实存在的能力）。
-//
-// 因此只写本会话真有的路径，顺序即引导顺序：load_skill（拿到该格式的 gotcha 与推荐流程）
-// → run_python（受管 Python，办公库全预装）。命中办公四格式给具体技能名与库；zip/媒体
-// 容器等**没有随包技能**的格式才走兜底 —— 先看脚本（标准库也算）能否解决，确实无通道才
-// 如实告知并建议用系统程序打开/导出文本。既不承诺「任何二进制都有通道」，也不把「无通道」
-// 的结论提前套到办公格式上（这正是本次修复的缺陷）。
-func workBinaryHint(path string, withPython bool) string {
-	if !withPython {
-		// 没有 run_python（未装配受管运行时）：不得提它，否则又是指向不存在的工具。
-		return "There is no shell tool in this session and no managed Python runtime, so this format cannot be converted here. " +
-			"Tell the user plainly that this file cannot be read in this session, and ask them to open it with a desktop app and export it as text (txt/md/csv), or paste the content."
-	}
-	const capability = "There is no shell tool in this session, but run_python is the execution channel here: python-docx, openpyxl, python-pptx, pypdf, pypdfium2 and mammoth are preinstalled, " +
-		"and the docx/xlsx/pptx/pdf skills describe the recommended workflows."
-	var skill, lib string
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".docx", ".docm":
-		skill, lib = "docx", "python-docx"
-	case ".xlsx", ".xlsm":
-		skill, lib = "xlsx", "openpyxl"
-	case ".pptx", ".pptm":
-		skill, lib = "pptx", "python-pptx"
-	case ".pdf":
-		skill, lib = "pdf", "pypdf"
-	}
-	if skill == "" {
-		return capability + " No bundled skill covers this format: use run_python first if a script (the standard library is available too) can extract what you need; " +
-			"only if nothing can, tell the user this format has no direct channel in this session and suggest opening it with a desktop app or exporting it as text (txt/md/csv)."
-	}
-	return fmt.Sprintf("%s For this file, call load_skill(%q) first for that format's gotchas and workflow, then read or convert it with %s via run_python.", capability, skill, lib)
+// Work 没有 shell，也没有任何脚本执行通道（run_python 已于 2026-11 退役）。SDK 默认尾句
+// 指向 shell，会建议模型去用一个不存在的工具；这里只写本会话真有的能力：文件工具。
+// 对二进制格式如实说明无法读取，并给出用户可执行的替代（用桌面应用导出文本，或粘贴内容）。
+// 不点名任何本会话没有注册的工具/技能，避免模型照着提示白耗轮次。
+func workBinaryHint() string {
+	return "There is no shell or script execution channel in this session, so this binary format cannot be read or converted here. " +
+		"Tell the user plainly that this file cannot be read in this session, and ask them to open it with a desktop app and export it as text (txt/md/csv), or paste the content."
 }
 
 // 输出：带锁行缓冲写 stdout（多会话并发事件行不交错）。
@@ -1660,7 +1630,7 @@ type manager struct {
 	// browserEngine 浏览器引擎开关（mcp|ego；settings.json 顶层 browser_engine，
 	// 独立 browserEngineMu 保护——见 browser_engine.go）。启动/热读刷新。
 	browserEngine BrowserEngine
-	// pyRT 受管 Python 运行时（run_python 的固定解释器来源；懒创建——New 只解析配置
+	// pyRT 受管 Python 运行时（refextract / office 的解释器来源；懒创建——New 只解析配置
 	// 不做 I/O，建 venv 是首次调用时 Ensure 的职责）。全局单例：运行时根在 home
 	// （~/.go-code/runtime/python），与工作区无关；Ensure 自身按 Root 串行 + flock 去重。
 	pyRT *goruntime.Runtime
@@ -1903,7 +1873,7 @@ func (m *manager) workspaceList() []*workspaceRuntime {
 	return out
 }
 
-// pythonRuntime 取受管 Python 运行时单例（run_python 的解释器来源）。
+// pythonRuntime 取受管 Python 运行时单例（refextract / office 的解释器来源）。
 //
 // 为什么放 manager 而不是每次 newSessionEngine 现造：运行时根在 home（与工作区无关）、
 // Ensure 自身幂等（进程内按 Root 串行 + 跨进程 flock），但**每次会话重建都 new 一个
@@ -1924,17 +1894,14 @@ func (m *manager) pythonRuntime() *goruntime.Runtime {
 	return m.pyRT
 }
 
-// needsExecSandbox 本会话是否需要执行通道的沙箱后端：有 bash（code）**或**有 run_python
-// （受管运行时已装配）即需要 —— 两个通道共用同一个 sandbox.Sandbox 实例，谁也不比谁安全。
-//
-// 为什么单独成函数：这是「work persona 会跑脚本」这一事实的接线点。2026-09 前的装配只按
-// withBash 判定，work 下 run_python 会静默落到 NoSandbox（工具描述承诺的文件边界落空），
-// 且该失配不会报错、只在真机上表现为「沙箱没拦住工作区外写入」。做成纯函数便于单测钉住。
+// needsExecSandbox 本会话是否需要执行通道的沙箱后端：有 bash（code）或装配了受管
+// Python 运行时（work 的 codemode / refextract 仍可能走执行通道）即需要。run_python 已退役，
+// 但运行时仍是执行能力的装配信号；沙箱宁可多建，不能在该拦的地方落到 NoSandbox。
 func needsExecSandbox(profile personaProfile, pyRT *goruntime.Runtime) bool {
 	return profile.withBash || pyRT != nil
 }
 
-// execSandbox 构造本会话执行通道的沙箱后端（bash 与 run_python 共用；nil = 降级 NoSandbox）。
+// execSandbox 构造本会话执行通道的沙箱后端（bash / codemode 等共用；nil = 降级 NoSandbox）。
 //
 // 形态：settings 沙箱模式 = seatbelt 且工具链存在（darwin）→ Seatbelt + WithRelease 放行门
 // + 运行期后端切换；构造失败（缺 sandbox-exec / 策略探测 SIGABRT）→ 降级 NoSandbox +
@@ -6081,7 +6048,7 @@ func buildExploreLoop(workspace string, wd *workdir.State, sid string, pc *provi
 		effort = string(provider.ReasoningEffortLevelLow)
 	}
 	// 能力面用**窄工具集**（不是主会话那份）：Explore 只有四个只读/执行工具，
-	// 声明 requires.tools: [run_python] 的技能对它必须不可见（它确实跑不了）。
+	// 声明 requires.tools: [bash] 的技能对它必须不可见（它确实跑不了）。
 	// 同一份对象同时喂给清单（WithSkillCapabilities）与 load_skill（registerLoadSkill），
 	// 保证「清单里没有的，工具也取不到」。
 	exploreSkillCaps := skillCapabilitiesForTools(pc, prov, model, exploreAllowedTools)
@@ -6184,7 +6151,7 @@ func (r *subagentEffortRef) set(level provider.ReasoningEffortLevel) {
 // 与 agents.WithSkills 同一实例，启用过滤一致）。subagentsReg 为工作区自定义 subagent
 // 定义注册表（spawn_agent 派发；与 agents.WithSubagents 同一实例）。mcpm 为工作区 MCP
 // 管理器（跨会话共享连接；nil = 不注册 MCP 工具）。pyRT 为受管 Python 运行时
-// （run_python 的固定解释器来源；nil = 不注册 run_python —— 未装配运行时的 SDK 用法
+// （受管 Python 运行时；nil = 未装配运行时的 SDK 用法
 // 不注册比注册一个必然失败的工具更好，诊断留给宿主）。按 persona profile 决定工具集：
 // Work 无 bash（办公助理不跑命令）、无 agent_*/plan_submit（不派子 agent / 不规划）。
 // toolSpillDir 工具结果「截断即落盘」的目录（见 tools.WithSpillDir）。
@@ -6216,7 +6183,7 @@ func toolSpillRoot() string {
 // 两族：
 //   - **引擎级**：各会话的截断落盘（$TMPDIR/hai-harness-toolspill/<sid>/）——
 //     按 TTL + 总量回收，空目录不留；
-//   - **工具级**：bash / run_python / codemode 的输出落盘（$TMPDIR/hai-harness-*-spill-*）
+//   - **工具级**：bash / codemode 的输出落盘（$TMPDIR/hai-harness-*-spill-*）
 //     —— 同样按 TTL 回收，空壳目录不留（改造前每次调用都建目录 ⇒ 87% 空壳）。
 //
 // 触发点挂在**会话**上（不是挂在 Engine 上，也不是挂在「产生资源的那次调用」上）：
@@ -6301,8 +6268,8 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	// 会话一死，最后一次清扫永远不发生（实测 72 个会话目录 / 43MB 永久留下）。
 	sweepSpillResources()
 	eng := tools.NewToolEngine(tools.WithSpillDir(toolSpillDir(sid)))
-	// 会话级 cwd 状态（唯一真值源）：bash / 文件工具 / run_python **共用**它
-	// ⇒ 三者的「当前目录」永远是同一个值，不会各走各的。
+	// 会话级 cwd 状态（唯一真值源）：bash / 文件工具 **共用**它
+	// ⇒ 两者的「当前目录」永远是同一个值，不会各走各的。
 	// 分区键 = 子 agent 的 task id ⇒ 主/子 agent 的目录互不干扰。
 	//
 	// wd 由**会话**持有（bridgeSession.wd）⇒ 跨 rebuildLoop（切模型/切人格）存活；
@@ -6329,7 +6296,7 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 			return mh.postWrite(ctx, workspace, absPath)
 		}
 		// 产物会话：write_file / edit_file 写成功后上报平台（agent.wrote）。P0 只接这个
-		// 统一写后钩子；bash / run_python 的写入不在本批范围（见交付说明）。只上报
+		// 统一写后钩子；bash 的写入不在本批范围（见交付说明）。只上报
 		// 产物根下的路径，失败不影响写入结果。
 		if cl := platformClientForEngine(); cl != nil {
 			if root := platformSessionRoot(sid); root != "" {
@@ -6353,10 +6320,8 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	}
 	if !profile.withBash {
 		// Work（无 bash）：read_file 拒绝二进制文件时的提示改走本会话真有的路径 ——
-		// 工具集是 per-profile 装配的，只有这一层知道「本会话有没有 bash」。
-		// pyRT 同理由传进提示：未装配受管运行时 → 下面的 run_python 不注册 → 提示里
-		// 也就不能提它（否则又是一条指向不存在工具的建议）。
-		ft = ft.WithBinaryHint(func(p string) string { return workBinaryHint(p, pyRT != nil) })
+		// 工具集是 per-profile 装配的，只有这一层知道「本会话有没有执行通道」。
+		ft = ft.WithBinaryHint(func(string) string { return workBinaryHint() })
 	}
 	for _, t := range ft.Tools() {
 		if bt, isBash := t.(*builtin.BashTool); isBash {
@@ -6393,15 +6358,9 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	for _, t := range todo.Tools() { // 会话级待办（todo_add/update/list）；Store 由 Session 注入
 		eng.RegisterTool(context.Background(), t)
 	}
-	// run_python：办公/data 执行通道（受管 Python 运行时 + 与 bash 同一个沙箱后端）。
-	// work 与 code 都注册 —— 办公能力不是 work 专属；对 work 而言这是唯一执行通道
-	//（bash 被 withBash 门控剔掉，见上）。pyRT 为 nil 时（SDK 层未装配运行时）不注册：
-	// 注册一个必然失败的工具只会让模型白耗轮次。
-	// 不经 FileTools.Tools() 注册：那份清单被多处复用（Explore 白名单、schema 巡检、
-	// 测试断言），往里加会让 Explore 子 agent 也拿到执行通道。
-	if pyRT != nil {
-		eng.RegisterTool(context.Background(), builtin.NewRunPythonToolWithWorkdir(wd, pyRT, sbx))
-	}
+	// run_python 已于 2026-11 退役：不再向任何 profile 注册。执行能力统一走 bash
+	//（code）或平台/办公工具；Work 是纯文件工具助手。保留下面的 pyRT 参数只是为了避免
+	// 一次大范围改签名（它仍供 refextract 与沙箱装配使用）。
 	if profile.withAgent {
 		// Spawn 子 agent 继承主 Agent 的全部工具：共享同一 ToolEngine 实例（而非独立只读
 		// 工具集），子任务可读可写可执行，对齐"继承全部工具"（见 docs/DESKTOP.md §5.6）。
@@ -6500,7 +6459,7 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	// codemode（脚本编排工具，Wave 3 装配）：settings.json 的 codemode.enabled=true 才注册，
 	// 默认关闭（对齐 pi defaultActive:false）。**完全不注册**而不是注册成 hidden —— 见
 	// codemode.go 文件头。沙箱/解释器/store/工具表都在 registerCodemode 里接（与 bash、
-	// run_python 同一个 sbx 实例、同一个工作区锚）。开关热更新走 reload_settings（rebuildAll）。
+	// codemode 同一个 sbx 实例、同一个工作区锚）。开关热更新走 reload_settings（rebuildAll）。
 	registerCodemode(eng, workspace, sessionsRoot, sid, sbx, wd, loadCodemodeSettingsQuiet(), codemodeOnly)
 	// load_skill：技能渐进披露激活。**放在最后**——它的能力面（skillCapabilitiesFor）
 	// 要读 eng 的完整工具集，提前注册会漏掉 MCP/插件/codemode/cron/mesh 工具，
@@ -6524,7 +6483,7 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		effort = string(provider.ReasoningEffortLevelLow)
 	}
 	workspace := ws.path
-	// 受管 Python 运行时（run_python 的解释器来源；manager 级单例，见 pythonRuntime 注释）。
+	// 受管 Python 运行时（refextract / office 的解释器来源；manager 级单例，见 pythonRuntime 注释）。
 	// 在此就地取而不加 newSessionEngine 参数：buildLoop 是唯一的会话装配入口。
 	pyRT := m.pythonRuntime()
 	// Computer Use 插件启用 → 系统提示词追加桌面操控行为准则 + 已授权 App 清单
@@ -7481,7 +7440,7 @@ func parseMode(name string) *agents.Mode {
 	case "manual", "hitl":
 		return &agents.Mode{Name: name, Approve: func(c core.ToolCall) agents.ApprovalDecision {
 			switch c.Name {
-			// run_python 与 bash 同类：能写文件、可借 subprocess 执行命令（办公执行通道）。
+			// run_python 与 bash 同类：能写文件、可借 subprocess 执行命令（SDK 层仍可能手动注册）。
 			// 漏列 = 模型可用它绕过审批写任意文件。
 			case "write_file", "edit_file", "bash", "run_python":
 				return agents.ApprovalRequired

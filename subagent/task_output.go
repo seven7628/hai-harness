@@ -21,7 +21,8 @@ import (
 //
 // 接受的 id 与 TaskList 列出的一致：agent_spawn / subagent_explore 派生的 task-* 走
 // journal + Registry；promoted 工具任务（tooltask-*）没有 journal、结果自动送达主会话，
-// 只返回宿主枚举闭包提供的在途快照（Call 内短路，不走 Snapshot/Done）。
+// 在途只返回宿主枚举闭包的快照；已交付任务从会话持久化的 task_result 历史恢复
+//（Call 内短路，不走 Snapshot/Done）。进程重启后历史仍在，task id 不再「过期即查不到」。
 // 设计依据 docs/SUBAGENT_OUTPUT_JOURNAL_TASKOUTPUT.md §3.4。
 
 const (
@@ -63,7 +64,7 @@ func (t *taskOutputTool) Description() string {
 		"For subagent tasks (task-XXXXXXXX from agent_spawn / subagent_explore) it returns: status, how many rounds have run, one-line \"doing\" summary of the latest round, the produced OUTPUT text (final answer, or the latest round's text while running), the FILES it wrote or edited, and the last few rounds (text excerpt + tool names + files each). " +
 		"Use mode=lines with from_line/to_line to page through the task's session file line by line when you need detail it does not summarize: that file holds the per-round progress records AND the full message history (tool arguments and tool results in full) — read only what you need. " +
 		"Token/cost accounting is intentionally NOT part of this tool's output. " +
-		"For promoted tool tasks (tooltask-XXXXXXXX, listed by TaskList) it returns a state snapshot only: there is no journal and no pullable intermediate output, and their final result is delivered to the main session automatically — do not poll them. Promoted task ids are ephemeral: once the task finishes it disappears from TaskList and TaskOutput returns not found (the result is already delivered); do not retry that id. " +
+		"For promoted tool tasks (tooltask-XXXXXXXX, listed by TaskList) it returns a state snapshot while running. There is no journal and no pullable intermediate output; the final result is delivered to the main session automatically — do not poll it. After it finishes, the id is still durable: TaskOutput recovers the final result from the session's persisted task_result history (and survives a process restart); it is no longer an ephemeral id. " +
 		"The final result of a subagent task is ALSO pushed back automatically when the task completes; this tool is for checking progress while it runs (and for verifying the delivered result). " +
 		"(task_id is the identifier returned by agent_spawn)"
 }
@@ -233,25 +234,41 @@ func (t *taskOutputTool) Call(ctx context.Context, _, arguments string) (string,
 
 	// promoted 工具任务（tooltask-*）先短路：它们不在 r.tasks（无 Task 实例/无 journal/
 	// 无 done 通道），只有宿主枚举闭包可查 —— 走 Snapshot 必然 not found。
-	// 结果完成时自动送达主会话，这里只回最小事实快照；wait_seconds 对它不适用（无可等待的完成通道）。
+	// 在途 → 最小事实快照；已交付 → 从会话持久化的 task_result 历史恢复终态与结果。
+	// wait_seconds 对它不适用（无可等待的完成通道）。
 	if strings.HasPrefix(a.TaskID, "tooltask-") {
-		info, ok := t.reg.ToolTaskByID(a.TaskID)
-		if !ok {
-			return "", fmt.Errorf("TaskOutput: promoted tool task %q not found — promoted task ids are ephemeral: if it already finished, its final result was delivered automatically; use TaskList to list current ids, do not retry this id", a.TaskID)
+		info, running := t.reg.ToolTaskByID(a.TaskID)
+		if running {
+			status := "running"
+			if info.Interrupting {
+				status = "interrupting"
+			}
+			b, err := json.Marshal(map[string]any{
+				"task_id": info.ID, "kind": "tool", "tool_name": info.Name, "status": status,
+				"note": "已摘离为后台的工具任务：没有 journal，也没有可拉取的中间输出；" +
+					"它的最终结果会在完成时自动送达主会话，不要轮询它",
+			})
+			if err != nil {
+				return "", fmt.Errorf("TaskOutput: %w", err)
+			}
+			return string(b), nil
 		}
-		status := "running"
-		if info.Interrupting {
-			status = "interrupting"
+		if res, ok := t.reg.ToolTaskResultByID(a.TaskID); ok {
+			payload := map[string]any{
+				"task_id": res.TaskID, "kind": "tool", "tool_name": res.Name, "status": res.Status,
+				"result": res.Result,
+				"note":   "已交付：结果来自会话持久化的 task_result 历史（进程重启后仍可查）；无需再等，也不要重复执行",
+			}
+			if res.Error != "" {
+				payload["error"] = res.Error
+			}
+			b, err := json.Marshal(payload)
+			if err != nil {
+				return "", fmt.Errorf("TaskOutput: %w", err)
+			}
+			return string(b), nil
 		}
-		b, err := json.Marshal(map[string]any{
-			"task_id": info.ID, "kind": "tool", "tool_name": info.Name, "status": status,
-			"note": "已摘离为后台的工具任务：没有 journal，也没有可拉取的中间输出；" +
-				"它的最终结果会在完成时自动送达主会话，不要轮询它",
-		})
-		if err != nil {
-			return "", fmt.Errorf("TaskOutput: %w", err)
-		}
-		return string(b), nil
+		return "", fmt.Errorf("TaskOutput: promoted tool task %q not found in running tasks or persisted task_result history — check TaskList or the session history; do not retry an id you have not seen", a.TaskID)
 	}
 
 	// 权威状态来自 Registry 快照（journal 内嵌 status 只是审计副本，展示以此为准）

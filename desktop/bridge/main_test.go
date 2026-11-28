@@ -790,7 +790,6 @@ func TestSessionEngineRegistersAllTools(t *testing.T) {
 	code, _ := newSessionEngine(t.TempDir(), "", nil, nil, loadProviderConfig(), "deepseek", loadProviderConfig().defaultModel(), string(provider.ReasoningEffortLevelLow), bg, reg, events.NewQuestionWaiter(0), sk, buildSubagentRegistry(t.TempDir()), nil, nil, profiles["code"], nil, nil, testPythonRuntime(t), nil, nil)
 	for _, name := range []string{
 		"read_file", "write_file", "edit_file", "grep", "bash", // 文件工具
-		"run_python",              // 办公执行通道（受管 Python 运行时）
 		"todo_add", "todo_update", // 会话级待办
 		"agent_spawn", "agent_send", "agent_interrupt", "TaskList", "TaskOutput", // 子 agent 家族（无 agent_wait：结果自动回传）
 		"subagent_explore", // Explore 子 agent：专职问题分析
@@ -802,24 +801,25 @@ func TestSessionEngineRegistersAllTools(t *testing.T) {
 		}
 	}
 
-	// work 也注册 run_python（办公执行通道不是 code 专属；对 work 而言它是唯一执行通道）
+	// work = 文件工具 + todo + 技能；不注册任何执行通道（run_python 已退役）。
 	work, _ := newSessionEngine(t.TempDir(), "", nil, nil, loadProviderConfig(), "deepseek", loadProviderConfig().defaultModel(), string(provider.ReasoningEffortLevelLow), bg, reg, events.NewQuestionWaiter(0), sk, buildSubagentRegistry(t.TempDir()), nil, nil, profiles["work"], nil, nil, testPythonRuntime(t), nil, nil)
-	for _, name := range []string{"read_file", "write_file", "edit_file", "grep", "run_python", "todo_add", "todo_update", "load_skill"} {
+	for _, name := range []string{"read_file", "write_file", "edit_file", "grep", "todo_add", "todo_update", "load_skill"} {
 		if _, err := work.GetTool(context.Background(), name); err != nil {
 			t.Fatalf("work profile: 工具 %s 未注册: %v", name, err)
 		}
 	}
-	for _, name := range []string{"bash", "agent_spawn", "subagent_explore", "git_worktree", "plan_submit"} {
+	for _, name := range []string{"bash", "run_python", "agent_spawn", "subagent_explore", "git_worktree", "plan_submit"} {
 		if _, err := work.GetTool(context.Background(), name); err == nil {
 			t.Fatalf("work profile: %s 不应注册（办公助理安全边界）", name)
 		}
 	}
 
-	// 未装配受管运行时（pyRT=nil，如 SDK 层用法）→ 不注册 run_python：
-	// 注册一个必然失败的工具只会让模型白耗轮次。
+	// run_python 已退役：code/work 都不应再注册（执行走 bash / codemode）。
 	noRT, _ := newSessionEngine(t.TempDir(), "", nil, nil, loadProviderConfig(), "deepseek", loadProviderConfig().defaultModel(), string(provider.ReasoningEffortLevelLow), bg, reg, events.NewQuestionWaiter(0), sk, buildSubagentRegistry(t.TempDir()), nil, nil, profiles["code"], nil, nil, nil, nil, nil)
-	if _, err := noRT.GetTool(context.Background(), "run_python"); err == nil {
-		t.Fatal("未装配受管运行时（pyRT=nil）时 run_python 不应注册")
+	for _, eng := range []*tools.Engine{code, work, noRT} {
+		if _, err := eng.GetTool(context.Background(), "run_python"); err == nil {
+			t.Fatal("run_python 已退役，不应注册")
+		}
 	}
 }
 
@@ -858,11 +858,11 @@ func TestPlanSubmitNotRegistered(t *testing.T) {
 	}
 }
 
-// TestExecSandboxForWorkPersonaRunPython 端到端接线：装配了受管运行时的 work 会话必须拿到
-// **真 Seatbelt 后端**（不是 nil/NoSandbox）。这是「run_python 的工作区文件边界」在 work
-// persona 下唯一能生效的路径；只断言 needsExecSandbox 不够 —— 装配链上任何一处按 withBash
-// 短路都会让断言通过而真机失效。
-func TestExecSandboxForWorkPersonaRunPython(t *testing.T) {
+// TestExecSandboxForWorkPersonaManagedRuntime 端到端接线：装配了受管运行时的 work 会话
+// 必须拿到 **真 Seatbelt 后端**（不是 nil/NoSandbox）。run_python 已退役，但 work 的
+// codemode / refextract 仍可能走执行通道；只断言 needsExecSandbox 不够 —— 装配链上任何
+// 一处按 withBash 短路都会让断言通过而真机失效。
+func TestExecSandboxForWorkPersonaManagedRuntime(t *testing.T) {
 	assertNoUserPrices(t)
 	if !sandbox.Available() {
 		t.Skip("sandbox-exec 不可用（非 macOS / 受限环境）")
@@ -874,7 +874,7 @@ func TestExecSandboxForWorkPersonaRunPython(t *testing.T) {
 	ws := t.TempDir()
 	sbx := m.execSandbox(ws, "s1", profiles["work"], nil, testPythonRuntime(t))
 	if sbx == nil {
-		t.Fatal("work + 受管运行时：应构造沙箱（否则 run_python 越界写不受阻）")
+		t.Fatal("work + 受管运行时：应构造沙箱（否则 codemode/refextract 越界写不受阻）")
 	}
 	// 必须真沙箱：越界写被拦（NoSandbox 下会成功）
 	out, err := sbx.Run(context.Background(), sandbox.ExecSpec{
@@ -886,7 +886,7 @@ func TestExecSandboxForWorkPersonaRunPython(t *testing.T) {
 		t.Fatalf("沙箱执行不应返回 Go error: %v", err)
 	}
 	if !sandbox.IsSeatbeltBlocked(out) {
-		t.Fatalf("work 的 run_python 后端应是真沙箱（越界写被拦），got %q", out)
+		t.Fatalf("work 的执行通道后端应是真沙箱（越界写被拦），got %q", out)
 	}
 	if _, statErr := os.Stat("/etc/go-code-exec-sandbox-probe"); statErr == nil {
 		_ = os.Remove("/etc/go-code-exec-sandbox-probe")
@@ -898,9 +898,9 @@ func TestExecSandboxForWorkPersonaRunPython(t *testing.T) {
 	}
 }
 
-// TestNeedsExecSandbox run_python 是执行通道：work persona（无 bash）也必须拿到沙箱后端。
-// 2026-09 前的装配只按 withBash 判定 → work 的 run_python 静默落到 NoSandbox，工具描述
-// 承诺的「工作区外写入被拒」当场失效（且没有任何报错）。
+// TestNeedsExecSandbox 受管运行时是 work 的执行能力信号：work persona（无 bash）也必须
+// 拿到沙箱后端。2026-09 前的装配只按 withBash 判定 → work 的执行通道静默落到 NoSandbox，
+// 工具描述承诺的「工作区外写入被拒」当场失效（且没有任何报错）。
 func TestNeedsExecSandbox(t *testing.T) {
 	work := profiles["work"]
 	code := profiles["code"]
@@ -913,9 +913,9 @@ func TestNeedsExecSandbox(t *testing.T) {
 	if needsExecSandbox(work, nil) {
 		t.Fatal("work + 无运行时：没有执行通道，不应构造沙箱")
 	}
-	// 装配运行时：work 有 run_python → 必须构造沙箱
+	// 装配运行时：work 有执行能力 → 必须构造沙箱
 	if !needsExecSandbox(work, rt) {
-		t.Fatal("work + 有 run_python：执行通道存在，必须构造沙箱（否则文件边界承诺失效）")
+		t.Fatal("work + 有受管运行时：执行通道存在，必须构造沙箱（否则文件边界承诺失效）")
 	}
 	// code：无论如何都要（bash 在）
 	if !needsExecSandbox(code, nil) || !needsExecSandbox(code, rt) {
@@ -923,70 +923,21 @@ func TestNeedsExecSandbox(t *testing.T) {
 	}
 }
 
-// TestWorkPersonaPromptAndBinaryHintMentionRunPython 回归（2026-09）：work persona 的
-// 系统提示词与 read_file 的二进制拒绝提示此前都**不提 run_python**——办公能力（受管
-// Python + docx/xlsx/pptx/pdf 技能）其实已随包就位，模型却只能回「本会话不支持这类
-// 格式，请导出成 txt」（TECH_PLAN §3.6：提示必须指向真实存在的能力）。两处文案都要
-// 点名 run_python，且引导顺序是 load_skill（拿流程）→ run_python（执行）。
-func TestWorkPersonaPromptAndBinaryHintMentionRunPython(t *testing.T) {
-	// 1) 系统提示词：work 会话真实注入的就是这里（profiles["work"] → prompt.DesktopWork，
-	//    见 buildLoop）；断言常量而非副本，改装配不改文案的回归也能被挡住。
-	wp := profiles["work"].systemPrompt
-	for _, s := range []string{"run_python", "load_skill"} {
-		if !strings.Contains(wp, s) {
-			t.Fatalf("work 提示词未提 %s（唯一执行通道/技能入口）: %s", s, wp)
+// TestWorkPersonaPromptAndBinaryHint 回归：Work persona 不再有脚本执行通道。
+// read_file 拒绝二进制文件时的提示必须如实说明「读不了」，并给出用户可执行的替代；
+// 系统提示词与提示都不得点名已退役的 run_python（否则模型会照着用不存在的工具）。
+func TestWorkPersonaPromptAndBinaryHint(t *testing.T) {
+	for _, text := range []string{profiles["work"].systemPrompt, workBinaryHint()} {
+		if strings.Contains(text, "run_python") {
+			t.Fatalf("不得再点名已退役的 run_python: %s", text)
 		}
 	}
-
-	// 2) 二进制提示：办公四格式各给对应技能 + 库名。
-	for _, c := range []struct{ file, skill, lib string }{
-		{"报告.docx", "docx", "python-docx"},
-		{"数据.xlsx", "xlsx", "openpyxl"},
-		{"幻灯片.pptx", "pptx", "python-pptx"},
-		{"论文.pdf", "pdf", "pypdf"},
-	} {
-		h := workBinaryHint(c.file, true)
-		if !strings.Contains(h, "run_python") || !strings.Contains(h, "load_skill") {
-			t.Fatalf("%s: 提示必须同时给出 load_skill 与 run_python: %s", c.file, h)
-		}
-		if !strings.Contains(h, `load_skill("`+c.skill+`")`) || !strings.Contains(h, c.lib) {
-			t.Fatalf("%s: 应点名技能 %s 与库 %s: %s", c.file, c.skill, c.lib, h)
-		}
-		if strings.Contains(strings.ToLower(h), "bash") {
-			t.Fatalf("%s: work 会话没有 bash，提示不得指向它: %s", c.file, h)
-		}
-		if strings.Contains(h, "not supported") || strings.Contains(h, "no managed Python") {
-			t.Fatalf("%s: 有 run_python 通道，不得宣布不支持: %s", c.file, h)
-		}
-		// 引导顺序：同一句里先 load_skill 后 run_python（先拿 gotcha/流程，再执行）。
-		ordered := false
-		for _, sent := range strings.Split(h, ". ") {
-			li, ri := strings.Index(sent, "load_skill"), strings.Index(sent, "run_python")
-			ordered = ordered || (li >= 0 && ri > li)
-		}
-		if !ordered {
-			t.Fatalf("%s: 引导顺序应为 load_skill → run_python: %s", c.file, h)
-		}
+	if !strings.Contains(profiles["work"].systemPrompt, "no shell") {
+		t.Fatalf("Work 提示应说明没有 shell: %s", profiles["work"].systemPrompt)
 	}
-
-	// 3) 没有随包技能的格式（扩展名大小写不敏感）：仍先指向 run_python（脚本/标准库），
-	//    确实无通道才如实告知——不把「无通道」提前套到办公格式上，也不反过来假装有技能。
-	zipHint := workBinaryHint("archive.ZIP", true)
-	if !strings.Contains(zipHint, "run_python") {
-		t.Fatalf("无技能格式也应先指向 run_python: %s", zipHint)
-	}
-	if strings.Contains(zipHint, `load_skill("`) {
-		t.Fatalf("无技能格式不得编造技能名: %s", zipHint)
-	}
-
-	// 4) 未装配受管运行时（pyRT=nil → run_python 不注册，见 newSessionEngine）：反过来
-	//    不得提 run_python/load_skill，否则又变回「指向不存在的工具」。
-	noRT := workBinaryHint("报告.docx", false)
-	if strings.Contains(noRT, "run_python") || strings.Contains(noRT, "load_skill") {
-		t.Fatalf("无 run_python 的装配下不得提它: %s", noRT)
-	}
-	if !strings.Contains(noRT, "txt") {
-		t.Fatalf("真没有通道时应给出可行的替代（导出文本）: %s", noRT)
+	h := workBinaryHint()
+	if !strings.Contains(h, "txt") {
+		t.Fatalf("应给出可行的替代（导出文本）: %s", h)
 	}
 }
 

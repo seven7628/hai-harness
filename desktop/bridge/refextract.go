@@ -6,7 +6,7 @@ package main
 // 沙箱执行），都是宿主能力面。agents 包只定义钩子协议（agents/refextract.go），
 // 不 import tools/runtime/sandbox。装配点见 buildLoop 的 agents.WithRefExtractor。
 //
-// 与 run_python 同范式，刻意保持一致的几点：
+// 与历史 run_python 抽取范式相同，刻意保持一致的几点：
 //   - 固定脚本（编译期常量）+ 固定解释器，命令行里没有任何来自模型/用户的自由文本
 //     （路径经 builtin.ShQuote 单引号转义），故不存在「把用户输入拼进 shell」的面；
 //   - 经沙箱执行（Seatbelt），产物与脚本都落受管临时目录，**不落工作区**；
@@ -265,7 +265,7 @@ main()
 
 // newPDFExtractor 构造 @引用 PDF 抽取器（agents.RefExtractor 实现）。
 //
-// py = 受管运行时（与 run_python 同一个单例；nil = 未装配 → 每次调用返回明确错误，
+// py = 受管运行时（与 run_python 历史实现同一个单例；nil = 未装配 → 每次调用返回明确错误，
 // 调用方回退既有二进制行为，不 panic）。sbxFor = 按**会话工作区**构造沙箱后端
 // （nil = NoSandbox 直通）；形态照 builtin.SandboxFor —— Seatbelt 的读写根在构造时
 // 注入，而本抽取器是进程级单例、不按工作区隔离。workspace = 本会话工作区。
@@ -286,7 +286,7 @@ func newPDFExtractor(py *goruntime.Runtime, sbxFor func(ws string) sandbox.Sandb
 		if err != nil {
 			return "", false, fmt.Errorf("受管 Python 运行时不可用: %w", err)
 		}
-		// 临时目录选在受管运行时子树（沙箱一定可读，且不污染工作区）：与 run_python
+		// 临时目录选在受管运行时子树（沙箱一定可读，且不污染工作区）：与 run_python 历史实现
 		// 共用 writeTempFile 的选址策略。
 		scriptPath, cleanup, err := builtin.WriteTempFile(pyh, "pdf-extract-", "extract_pdf.py", []byte(pdfExtractScript))
 		if err != nil {

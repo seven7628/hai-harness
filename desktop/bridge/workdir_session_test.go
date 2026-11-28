@@ -98,7 +98,7 @@ func TestSessionCwdSurvivesRebuildLoopPerPartition(t *testing.T) {
 
 	// 新引擎的工具必须还是那一份 State（指针），schema 里的 cwd 也按分区正确。
 	type awd interface{ WorkdirState() *workdir.State }
-	for _, name := range []string{"bash", "read_file", "write_file", "run_python"} {
+	for _, name := range []string{"bash", "read_file", "write_file"} {
 		tl, err := bs.eng.GetTool(context.Background(), name)
 		if err != nil {
 			t.Fatalf("新引擎没有 %s: %v", name, err)
