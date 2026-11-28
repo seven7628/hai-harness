@@ -191,7 +191,7 @@ test('列表行：余额 / 仅已用 分开标（组件据此决定「余额」�
 
 test('列表行：无能力 / 未连接整块留空；出错给 error；stale 降为 muted', () => {
   const unsupported: BillingSnapshot = { provider: 'openai', fetched_at: '', kind: 'none', error_code: 'billing_unsupported' }
-  assert.deepEqual(rowMeterOf(unsupported), { kind: 'none', primary: '', tone: 'muted', limited: false, rest: [], hasData: false })
+  assert.deepEqual(rowMeterOf(unsupported), { kind: 'none', primary: '', label: '', value: '', tone: 'muted', limited: false, rest: [], reset: '', resetName: '', hasData: false })
   assert.deepEqual(rowMeterOf(undefined).kind, 'none')
   assert.equal(rowMeterOf({ ...balanceSnap(1), not_connected: true, error_code: 'billing_no_key' }).kind, 'none')
   const err = rowMeterOf({ ...balanceSnap(1), balance: undefined, error_code: 'billing_network' })
@@ -262,4 +262,42 @@ test('已达上限的行：徽标只跟着主读数（最紧窗口），其余�
   assert.equal(fine.primary, 'month 56%')
   assert.equal(fine.limited, false)
   assert.equal(rowMeterOf(balanceSnap(0)).limited, false)
+})
+
+// —— 列表行的「还剩多久刷新」——
+// 用户要的是一眼看出「什么时候回血」，所以倒计时跟主读数同一个窗口（最紧的那个），
+// 并且**不编造**：上游没给时间、时间已过、余额型（没有窗口）都必须是空字符串。
+test('列表行倒计时：取主读数那个窗口，时间注入后才谈得上可断言', () => {
+  const now = new Date('2026-11-28T10:00:00Z')
+  const snap = quotaSnap([
+    { key: 'monthly', label: 'month', percent: 96, status: 'ok', resets_at: '2026-12-12T09:52:20Z' },
+    { key: 'weekly', label: 'week', percent: 70, status: 'ok', resets_at: '2026-11-30T00:00:00Z' },
+    { key: 'rolling', label: '5h', percent: 0, status: 'ok', resets_at: '2026-11-28T13:30:00Z' },
+  ])
+  const rm = rowMeterOf(snap, now)
+  assert.equal(rm.primary, 'month 96%')
+  // label / value 是 primary 的两半：列表按列渲染（窗口名 / 条 / 百分比 / 已满 / 倒计时），
+  // 拆不开就只能整串文字，百分比列就会随窗口名长短左右跳。
+  assert.equal(rm.label, 'month')
+  assert.equal(rm.value, '96%')
+  assert.equal(rm.resetName, 'month')
+  assert.equal(rm.reset, '13d') // 13 天 23h → 向下取整（差 8 分钟不满 14 天）
+  // 说明「谁的重置」：悬停提示要知道是哪个窗口，不然 14d 不知道该等什么
+  assert.equal(rm.resetName, 'month')
+
+  // 5h 未开窗时上游给的是「现在 +5h」的预测值 —— 照样显示，但它是 5h 的（不是 month 的）
+  const rollingFirst = rowMeterOf(quotaSnap([{ key: 'rolling', label: '5h', percent: 0, resets_at: '2026-11-28T13:30:00Z' }]), now)
+  assert.equal(rollingFirst.reset, '3h 30m')
+})
+
+test('列表行倒计时：缺时间 / 已过期 / 余额型一律留空（不显示 0h、不显示「已过期」）', () => {
+  const now = new Date('2026-11-28T10:00:00Z')
+  assert.equal(rowMeterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 51 }]), now).reset, '')
+  assert.equal(rowMeterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 51, resets_at: '2026-11-28T09:00:00Z' }]), now).reset, '')
+  const bal = rowMeterOf(balanceSnap(10), now)
+  assert.equal(bal.reset, '')
+  assert.equal(bal.label, '')
+  assert.equal(bal.value, '¥10.00') // 余额保留两位：¥10 会让人以为是整数
+  assert.equal(rowMeterOf(undefined, now).reset, '')
+  assert.equal(rowMeterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 51, resets_at: '2026-11-28T10:30:00Z' }]), now).reset, '30m')
 })

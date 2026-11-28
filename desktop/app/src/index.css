@@ -13752,7 +13752,7 @@ button.file-operation:hover { background: color-mix(in srgb, var(--surface) 65%,
  *   改它会牵动与本次无关的界面。新页只新增前缀，旧类原样保留。
  *
  * 行高与车位：列表行 = 30px 字标 + 两行文字（13.5/11.5）≈ 48px 内容 + 8×2 padding。
- * 计量位（.pvp-meter）**恒占 168px**：billing 方案接入后往这里填窗口条/余额，
+ * 计量位（.pvp-meter）**恒占 268px**：billing 方案接入后往这里填窗口条/余额，
  * 无数据时也不塌陷 —— 否则每行「设为当前」按钮会随内容左右跳。
  * ═══════════════════════════════════════════════════════════════════════════ */
 .pvp { display: flex; flex-direction: column; gap: 6px; }
@@ -13906,25 +13906,42 @@ button.file-operation:hover { background: color-mix(in srgb, var(--surface) 65%,
 .pvp-detail-id { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 
 /* —— 计量区（余额 / 配额窗口；见 provider/billing 与 docs/PROVIDER_USAGE_BILLING.md）——
-   列表行：固定 178px 一列（glyph | 正文 | 计量 | 操作），**x 恒定**，16 行可以竖着扫；
-   两行制：第一行「最紧窗口 / 余额」，第二行其余窗口或本地本月估算；明细在悬停提示。
+   列表行：固定 268px 一列（glyph | 正文 | 计量 | 操作），左侧一条分割线把它和正文分开；
+   列内是五个固定车位（窗口名 / 条 / 百分比 / 已满 / 倒计时）——**x 恒定**才扫得动 16 行。
+   两行制：第一行「最紧窗口 + 重置倒计时 / 余额」，第二行其余窗口或本地本月估算；
+   明细（每个窗口各自的读数与重置时间）在悬停提示里。
    无数据时整块 visibility:hidden（占位不塌陷，按钮不跳）。
    详情块：每窗口一行（名称 / 条 / 百分比 / 重置时间），余额型换成金额三行。 */
 .pvp-meter {
-  flex: 0 0 178px; min-width: 0;
-  display: flex; flex-direction: column; align-items: flex-end; justify-content: center; gap: 2px;
+  flex: 0 0 268px; min-width: 0; align-self: stretch;
+  display: flex; flex-direction: column; align-items: flex-end; justify-content: center; gap: 3px;
+  /* 左侧细分割线：右侧这簇数字因此有了「锚」，不会像浮在空白里；行高由右边内容撑满 */
+  padding-left: 16px; border-left: 1px solid var(--border);
 }
 .pvp-meter-off { visibility: hidden; } /* 注意：不能叫 .empty —— 全局有空状态 .empty（padding 40+）会把这个格子撑高 */
-.pvp-meter-l1 { display: flex; align-items: center; gap: 6px; max-width: 100%; }
+.pvp-meter-l1 { display: flex; align-items: center; gap: 6px; width: 100%; max-width: 100%; }
 .pvp-meter-sub {
   font-family: var(--font-mono); font-size: 10.5px; color: var(--text-3);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; text-align: right;
 }
 .pvp-row-act { flex: 0 0 76px; display: flex; justify-content: flex-end; }
-.pvp-meter-txt { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-2); white-space: nowrap; }
-.pvp-meter-txt.warn { color: var(--warning); }
-.pvp-meter-txt.danger { color: var(--danger); }
-.pvp-meter-txt.muted { color: var(--text-3); }
+/* 列内五车位：窗口名（40）/ 条（弹性）/ 百分比（44）/ 已满（34）/ 倒计时（56）。
+   宽度固定 → 「week 52%」与「month 100% [已满]」的百分比、倒计时都对齐，不会互相顶动。 */
+.pvp-meter-k { flex: 0 0 40px; font-size: 10.5px; color: var(--text-3); }
+.pvp-meter-value {
+  flex: 0 0 44px; text-align: right;
+  font-family: var(--font-mono); font-size: 11.5px; color: var(--text-2); white-space: nowrap;
+}
+.pvp-meter-value.wide { flex: 1 1 auto; } /* 余额 / 仅已用：金额独占一行 */
+.pvp-meter-value.warn { color: var(--warning); }
+.pvp-meter-value.danger { color: var(--danger); }
+.pvp-meter-value.muted { color: var(--text-3); }
+.pvp-meter-cap { flex: 0 0 34px; display: flex; justify-content: flex-end; }
+.pvp-meter-reset {
+  flex: 0 0 56px; text-align: right; font-family: var(--font-mono);
+  font-size: 10.5px; color: var(--text-3); white-space: nowrap;
+}
+.pvp-meter-l1 .pvp-bar { flex: 1 1 40px; width: auto; min-width: 28px; }
 /* 上限徽标：只在上游说 status=rate-limited 时出现（percent=100 ≠ 已满）——
    「真满」与「99.6% 舍入成 100%」在这一列里必须能一眼分开，所以文字 + 颜色双编码。 */
 .pvp-cap {

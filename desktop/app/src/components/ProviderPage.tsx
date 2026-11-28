@@ -179,6 +179,13 @@ export default function ProviderPage() {
   // 缓存 TTL 草稿（'auto' = 清除标注回端点默认：官方 1h / 兼容 5m）
   const [cacheTTLs, setCacheTTLs] = useState<Record<string, 'auto' | '5m' | '1h'>>({})
   const [err, setErr] = useState<string | null>(null)
+  // 30s 心跳：列表的「还剩多久刷新」和「N 分钟前」都是按**渲染时刻**算的，
+  // 没有它页面开着不动就会一直显示旧数字 —— 那正是「显示 100% 其实是 1%」那类陈旧读数的翻版。
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    const id = window.setInterval(() => setTick((n) => n + 1), 30_000)
+    return () => window.clearInterval(id)
+  }, [])
   // 每张 Provider 卡可折叠（默认 active 展开、其余折叠——模型厂商模型多时省空间）
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [adding, setAdding] = useState(false) // 添加自定义 provider 表单展开
@@ -650,16 +657,29 @@ export default function ProviderPage() {
             <span>{t(`provider.page.cat.${e.category}`)}</span>
           </div>
         </div>
+        {/* 计量列：窗口名 / 条 / 百分比 / 已满 / 倒计时 是五个固定车位 —— 竖着扫 16 行时
+            数字和倒计时都落在同一 x 上；「已满」占自己的车位，不会把百分比顶来顶去。 */}
         <div className={`pvp-meter ${rm.kind === 'none' ? 'pvp-meter-off' : ''}`} title={meterTitle(pid, rm.kind) || undefined}>
           {(primary || rm.kind === 'error' || rm.kind === 'noReading') && (
             <span className="pvp-meter-l1">
-              {typeof rm.percent === 'number' && (
-                <span className={`pvp-bar ${rm.tone}`}><i style={{ width: `${rm.percent > 0 ? Math.max(2, Math.min(100, rm.percent)) : 0}%` }} /></span>
+              {rm.kind === 'quota' ? (
+                <>
+                  <span className="pvp-meter-k">{rm.label}</span>
+                  <span className={`pvp-bar ${rm.tone}`}><i style={{ width: `${(rm.percent ?? 0) > 0 ? Math.max(2, Math.min(100, rm.percent ?? 0)) : 0}%` }} /></span>
+                  <span className={`pvp-meter-value ${rm.tone}`}>{rm.value}</span>
+                  <span className="pvp-meter-cap">{rm.limited && <span className="pvp-cap">{t('provider.meter.limitedShort')}</span>}</span>
+                  <span
+                    className="pvp-meter-reset"
+                    title={rm.reset ? `${rm.resetName} · ${t('provider.meter.resetsIn').replace('{t}', rm.reset)}` : undefined}
+                  >
+                    {rm.reset && t('provider.meter.resetIn').replace('{t}', rm.reset)}
+                  </span>
+                </>
+              ) : (
+                <span className={`pvp-meter-value wide ${rm.kind === 'error' || rm.kind === 'noReading' ? 'muted' : rm.tone}`}>
+                  {primary || '—'}
+                </span>
               )}
-              <span className={`pvp-meter-txt ${rm.kind === 'error' || rm.kind === 'noReading' ? 'muted' : rm.tone}`}>
-                {primary || '—'}
-              </span>
-              {rm.limited && <span className="pvp-cap">{t('provider.meter.limitedShort')}</span>}
             </span>
           )}
           {sub && <span className="pvp-meter-sub">{sub}</span>}

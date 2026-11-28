@@ -109,12 +109,21 @@ export interface RowMeterView {
   kind: 'none' | 'quota' | 'balance' | 'used' | 'error' | 'noReading'
   // primary 不带标签（余额由组件补「余额」）；空字符串 = 这一行不画计量
   primary: string
+  // label / value 是 primary 的两半（'week' + '52%'）：列表按列渲染，百分比与倒计时才在同一 x。
+  // 余额 / 仅已用行没有窗口名，label 为空、value 是金额。
+  label: string
+  value: string
   percent?: number
   tone: MeterTone
   // limited 主读数那个窗口已用满（上游 status=rate-limited）；其余窗口的状态在悬停提示里
   limited: boolean
   // rest 其余窗口（已用降序，最多 2 个）：'5h 40% · month 12%'
   rest: string[]
+  // reset 主读数那个窗口还剩多久刷新（'40m' / '3h 20m' / '2d'）：列表要能一眼看出「什么时候回血」。
+  // 空字符串 = 这个窗口没给重置时间，或已经过了重置点（resetIn 不编造数字）。
+  reset: string
+  // resetName reset 属于哪个窗口（'week'）；悬停提示用，避免「3d 后重置」不知道是谁的
+  resetName: string
   hasData: boolean
 }
 
@@ -122,8 +131,8 @@ export interface RowMeterView {
 //   · 多带 rest（第二行要显示其余窗口，光一个最紧窗口看不出「哪个窗口紧」）；
 //   · 出错 / 无能力分开：无能力整块留空（16 行里大半是这种，出现标记只会变噪声），
 //     出错给一个 muted 的「—」，原因在悬停提示里。
-export function rowMeterOf(snap?: BillingSnapshot): RowMeterView {
-  const empty: RowMeterView = { kind: 'none', primary: '', tone: 'muted', limited: false, rest: [], hasData: false }
+export function rowMeterOf(snap?: BillingSnapshot, now: Date = new Date()): RowMeterView {
+  const empty: RowMeterView = { kind: 'none', primary: '', label: '', value: '', tone: 'muted', limited: false, rest: [], reset: '', resetName: '', hasData: false }
   if (!snap || snap.not_connected || snap.error_code === 'billing_no_key') return empty
   if (snap.error_code === 'billing_unsupported') return empty
   const staleWithData = Boolean(snap.stale) && Boolean(snap.balance || snap.used || (snap.windows ?? []).length)
@@ -134,13 +143,18 @@ export function rowMeterOf(snap?: BillingSnapshot): RowMeterView {
     if (ws.length === 0) return { ...empty, kind: 'noReading' }
     const w = ws[0]
     const pct = w.percent as number
+    const label = w.label ?? w.key
     return {
       kind: 'quota',
-      primary: `${w.label ?? w.key} ${Math.round(pct)}%`,
+      primary: `${label} ${Math.round(pct)}%`,
+      label,
+      value: `${Math.round(pct)}%`,
       percent: pct,
       tone: snap.stale ? 'muted' : toneOfPercent(pct),
       limited: windowLimited(w),
       rest: ws.slice(1, 3).map((x) => `${x.label ?? x.key} ${Math.round(x.percent as number)}%`),
+      reset: resetIn(w.resets_at, now),
+      resetName: w.label ?? w.key,
       hasData: true,
     }
   }
@@ -149,15 +163,30 @@ export function rowMeterOf(snap?: BillingSnapshot): RowMeterView {
       return {
         kind: 'balance',
         primary: fmtMoney(snap.balance),
+        label: '',
+        value: fmtMoney(snap.balance),
         tone: snap.stale ? 'muted' : snap.balance.amount <= 0 ? 'danger' : 'ok',
         limited: false,
         rest: [],
+        reset: '',
+        resetName: '',
         hasData: true,
       }
     }
     // 只有用量没有余额（new-api 哨兵额度）：金额是「已用」，组件按 kind 决定标签。
     if (snap.used) {
-      return { kind: 'used', primary: fmtMoney(snap.used), tone: snap.stale ? 'muted' : 'ok', limited: false, rest: [], hasData: true }
+      return {
+        kind: 'used',
+        primary: fmtMoney(snap.used),
+        label: '',
+        value: fmtMoney(snap.used),
+        tone: snap.stale ? 'muted' : 'ok',
+        limited: false,
+        rest: [],
+        reset: '',
+        resetName: '',
+        hasData: true,
+      }
     }
   }
   return empty
