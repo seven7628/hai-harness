@@ -3629,6 +3629,17 @@ func (r *ViewReducer) applyCommandResultLocked(e *events.CommandResult) {
 		r.blocks = append(r.blocks, Block{Kind: blockKindSystem, ID: r.nextBlockID(), Text: text, Tone: tone, Ts: millis(e.Timestamp)})
 		return
 	}
+	// MCP 引用（/mcp:<server>，见 desktop/bridge/mcp_ref.go）：与 SKILL 块同一形态的一行
+	// 「这是什么能力被挂上了」，只是名字与服务器分开 —— 转录里读作 MCP(github)。
+	// Result 是宿主给**人**看的中文文案（模型面提示另走 mcp_ref 消息块），原样展示。
+	if server, ok := strings.CutPrefix(e.Name, "mcp:"); ok {
+		r.blocks = append(r.blocks, Block{
+			Kind: blockKindTool, ID: r.nextBlockID(), ToolID: "cmdmcp-" + uitoa(r.blockSeq),
+			Name: "MCP", Args: server, Result: text, Status: statusDone,
+			IsError: e.Error != "", Ts: millis(e.Timestamp),
+		})
+		return
+	}
 	r.blocks = append(r.blocks, Block{Kind: blockKindAssistant, ID: r.nextBlockID(), Text: text, Ts: millis(e.Timestamp)})
 }
 

@@ -33,6 +33,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **`/mcp:<server>` — the composer's `/` menu can name an MCP server for the turn.** The menu
+  gains a third group (enabled MCP servers, with tool count and connection state; `/git` finds
+  `/mcp:github` via the bare server name). Picking a row inserts `/mcp:<server> ` and the bridge
+  appends a one-line reference to the conversation — server name, the `mcp__<server>__<tool>`
+  naming, a `searchTools(namespace)` hint when codemode is on, and the live state when the server
+  is degraded — **without touching the tool table**, so the provider prefix cache stays intact and
+  deferred tools stay callable by name. The transcript shows an `MCP(<server>)` row plus a badge on
+  the prompt; an unknown or disabled server falls back to plain text instead of being swallowed.
 - **codemode `mode: "only"`.** `settings.json` now accepts `codemode.mode: "only"`: only
   the tools named in `codemode.outer_tools` (default: the 20 file/command, `run_python`,
   `ask_user`/`todo_*`/`load_skill`, subagent-family, desktop-screenshot and `git_worktree`

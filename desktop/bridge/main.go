@@ -4383,6 +4383,65 @@ func (m *manager) dispatch(c command) {
 			m.respPluginNotReady(c)
 			return
 		}
+		// /mcp:<server> [正文…] → 引用一台 MCP 服务器（见 mcp_ref.go）：模型面提示尾插
+		// 历史 + CommandResult 让转录画出 MCP 块。与 /技能名 同一通道、同一约定
+		// （正文跟在命令后面）。服务器不存在/已禁用 → 与未知命令同一条回退（整行按
+		// 普通文本进上下文），不造死局。
+		if server, margs, ok := parseMCPRef(raw); ok {
+			line := str(c.Payload, "line")
+			fallback := func() {
+				if err := bs.s.Ask(context.Background(), core.NewUserMessage(core.Content{Type: core.ContentTypeText, Content: line})); err != nil {
+					m.resp(c, false, err.Error(), nil)
+					return
+				}
+				bs.wakeRun()
+				m.resp(c, true, "", nil)
+			}
+			st, found := mcp.ServerStatus{}, false
+			if rt.mcp != nil {
+				st, found = mcpRefStatus(rt.mcp.Status(), server)
+			}
+			if !found || !st.Enabled {
+				fallback()
+				return
+			}
+			// 工具名清单：单台服务器的惰性连接，2s 预算内没连上就不列（提示本身不依赖它）。
+			// 连上后重读一次状态 —— 工具数与 state 才是「此刻」的，UI 文案据此如实呈现。
+			tctx, tcancel := context.WithTimeout(context.Background(), mcpInstructionsTimeout)
+			names := rt.mcp.ServerToolNames(tctx, server)
+			tcancel()
+			if fresh, ok2 := mcpRefStatus(rt.mcp.Status(), server); ok2 {
+				st = fresh
+			}
+			codemodeOn, _ := loadCodemodeSettings()
+			if err := bs.s.Ask(context.Background(), core.NewMCPRefMessage(mcpRefModelHint(server, st, names, codemodeOn.Enabled))); err != nil {
+				m.resp(c, false, err.Error(), nil)
+				return
+			}
+			// MCP 块先于用户气泡落地：转录里的读法是「这一轮的引用挂上了 → 然后是要办的事」。
+			bs.emit(&events.CommandResult{
+				Name:      mcpRefPrefix + server, // view_reducer 按此前缀渲染 MCP 块
+				Result:    mcpRefUIText(server, st),
+				Timestamp: time.Now(),
+				EventType: events.CommandResultType,
+			})
+			if margs != "" {
+				// 引用 + 同行的正文：把**用户原话**（含 /mcp:<server> token）作为普通用户
+				// 消息跟在提示后面。带 token 而不是只带正文，理由有两条：转录里的用户气泡
+				// 要能画出 MCP 徽章（引用这件事对用户可见），且模型看到的就是用户打的那句。
+				if err := bs.s.Ask(context.Background(), core.NewUserMessage(core.Content{Type: core.ContentTypeText, Content: strings.TrimSpace(line)})); err != nil {
+					m.resp(c, false, err.Error(), nil)
+					return
+				}
+				// 有正文才有活要干 → 起跑。**纯引用不起跑**：`/mcp:<server>` 单独回车时
+				// 模型只会看到一句「本轮引用某服务器」然后凭空回一句客套话（技能命令今天
+				// 就是这个形态，白跑一轮）。引用已经尾插进历史，下一条真正的任务会带着它一起
+				// 进上下文 —— 语义完全一样，少一次空转的模型调用。
+				bs.wakeRun()
+			}
+			m.resp(c, true, "", nil)
+			return
+		}
 		var cmdErr error
 		switch raw {
 		case "summary": // 会话摘要 = 压缩（自动/主动压缩统一 LLMCompressor）

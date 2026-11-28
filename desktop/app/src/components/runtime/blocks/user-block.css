@@ -116,6 +116,22 @@ html[data-skin='runtime'] .rt-tok[data-kind='skill']::before {
   border-radius: 50%;
 }
 
+/* MCP 引用：与技能同属「能力被挂上」，所以同一个 violet 家族（不新造颜色），
+   靠**形状**区分 —— 技能是实心点，MCP 是空心方（插座/端口）。双击编码：
+   颜色给分类、形状给种类，色觉障碍下也读得出是两个不同的东西。 */
+html[data-skin='runtime'] .rt-tok[data-kind='mcp'] {
+  border-color: color-mix(in oklab, var(--violet) 38%, var(--line));
+  background: transparent;
+  color: var(--violet);
+}
+
+html[data-skin='runtime'] .rt-tok[data-kind='mcp']::before {
+  border-radius: 1px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px currentColor;
+  opacity: 0.9;
+}
+
 html[data-skin='runtime'] .rt-ref svg {
   width: 11px;
   height: 11px;

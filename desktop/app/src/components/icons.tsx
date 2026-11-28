@@ -26,6 +26,9 @@ export const FolderIcon = ({ size = 15 }: P) => base(size, <path d="M20 20a2 2 0
 export const FolderOpenIcon = ({ size = 15 }: P) => base(size, <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />)
 export const Sparkles = ({ size = 15 }: P) => base(size, <path d="M12 3l1.9 5.7a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3z" />)
 export const AccessIcon = ({ size = 15 }: P) => base(size, <><path d="M12 3 5 6v5c0 4.6 2.8 8.1 7 10 4.2-1.9 7-5.4 7-10V6z" /><path d="m9 12 2 2 4-4" /></>)
+// PlugIcon 插头/插座（MCP 服务器引用）：`/` 菜单的 MCP 行与转录 MCP 徽章都用它 ——
+// 「这台服务器的能力被插进来了」，与技能的星形（Sparkles）一眼分开。
+export const PlugIcon = ({ size = 13, className }: P) => base(size, <><path d="M9 3v6M15 3v6" /><path d="M6 9h12v3a6 6 0 0 1-6 6 6 6 0 0 1-6-6z" /><path d="M12 18v3" /></>, className)
 // HookIcon 钩子（生命周期 hook）：锚形（设置导航「钩子」+ 来源卡片头；对齐参考截图的钩子图标）
 export const HookIcon = ({ size = 15, className }: P) => base(size, <><circle cx="12" cy="5" r="2.6" /><path d="M12 7.6V21" /><path d="M5 12H2.6a9.4 9.4 0 0 0 18.8 0H19" /></>, className)
 export const EffortIcon = ({ size = 15 }: P) => base(size, <><path d="M4 6h10M18 6h2M4 12h3M11 12h9M4 18h8M16 18h4" /><circle cx="16" cy="6" r="2" /><circle cx="9" cy="12" r="2" /><circle cx="14" cy="18" r="2" /></>)

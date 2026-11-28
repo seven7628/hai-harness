@@ -85,6 +85,7 @@ import { startUISnapshot } from '../lib/uiSnapshot'
 import { startPluginLoader, surfaceBaseUrl } from '../surfaces/plugin/loader'
 import { emitUI } from '../lib/uiBus'
 import { bridge } from '../lib/bridge'
+import { isKnownSlashToken } from '../lib/slashRef'
 export { isPendingWebTab, samePreviewTarget, webTabKey }
 
 // R11b：选择器同 webTab 系列一并 re-export —— RightPanel 等读点的 import 路径不分裂
@@ -7639,6 +7640,19 @@ export function dispatchEvent(raw: AnyEvent): void {
         if (name === 'reload_skills') {
           return setView(s, sid, { ...v, blocks: [...v.blocks, { kind: 'system', id: blockSeq++, text, tone: isErr ? 'error' : 'success' }] })
         }
+        // MCP 引用（/mcp:<server>）：与 Go 侧 view_reducer 的 mcp: 分支同形 ——
+        // 转录里读作 MCP(github)。name 里带服务器名，正文是宿主给的中文文案。
+        if (name.startsWith('mcp:')) {
+          const bid = blockSeq++
+          return setView(s, sid, {
+            ...v,
+            blocks: [...v.blocks, {
+              kind: 'tool', id: bid, toolId: `cmdmcp-${bid}`,
+              name: 'MCP', args: name.slice(4), isError: isErr,
+              status: 'done', result: text,
+            }],
+          })
+        }
         return setView(s, sid, { ...v, blocks: [...v.blocks, { kind: 'assistant', id: blockSeq++, text, streaming: false, thinking: '' }] })
       })
       break
@@ -10696,6 +10710,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 启动即自动加载当前工作区 .agents/skills + .go-code/skills 技能清单（SkillsPage / 斜杠命令补全数据源；
     // 避免用户必须先进 Skills 页才会拉取技能列表）。
     get().fetchSkills()
+    // MCP 服务器清单同理：`/` 菜单的 MCP 分组、`/mcp:<server>` 的命令判定、以及恢复
+    // 历史里那条引用徽章都要读它 —— 只在「首开菜单时拉」会让刚启动的历史消息少一枚
+    // 徽章（看着像引用没生效）。未装配/未配置时是一条空清单，无副作用。
+    get().fetchMCPServers()
     get().loadWsGit() // 启动水合同样自动识别当前工作区的 git 仓库状态（与 setActiveWorkspace 对齐）
     get().loadWsGitHistory()
     // 水合所有已注册项目会话列表；仅登记活跃路径到 recoverPaths —— 其 list 响应
@@ -11313,12 +11331,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       return
     }
     if (trimmed.startsWith('/')) {
-      // 斜杠命令判定（问题十一）：仅「内置命令 / 已启用技能」的完整首词走 command 通道；
-      // 未识别的 /xxx 一律按普通文本消息发送（回退约定）——此前任何 / 开头文本都被劫持进
-      // 命令通道，Composer 的文本回退被架空，服务端 unknown command 直接报错死局。
-      const firstTok = trimmed.split(/\s/)[0].toLowerCase()
-      const known = BUILTIN_SLASH.some((c) => c.toLowerCase() === firstTok)
-        || get().skills.some((x) => x.enabled && `/${x.name}`.toLowerCase() === firstTok)
+      // 斜杠命令判定（问题十一）：仅「内置命令 / 已启用技能 / 已启用的 MCP 服务器引用」
+      // 的完整首词走 command 通道；未识别的 /xxx 一律按普通文本消息发送（回退约定）——
+      // 此前任何 / 开头文本都被劫持进命令通道，Composer 的文本回退被架空，服务端
+      // unknown command 直接报错死局。判定本身在 lib/slashRef（与补全菜单同源）。
+      const firstTok = trimmed.split(/\s/)[0]
+      const known = isKnownSlashToken(firstTok, {
+        builtin: BUILTIN_SLASH,
+        skills: get().skills.filter((x) => x.enabled).map((x) => x.name),
+        // 列表未拉取/拉取失败 → 空集合 ⇒ 引用按普通文本发出（模型仍看到原文），不造死局。
+        mcpServers: get().mcpServers.filter((s) => s.enabled).map((s) => s.name),
+      })
       if (known) {
         send({ type: 'command', payload: { session_id: sid, line: trimmed } })
         return

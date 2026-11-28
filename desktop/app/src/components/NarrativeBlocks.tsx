@@ -15,7 +15,7 @@ import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'reac
 import { useAppStore } from '../store/useAppStore'
 import type { CompressionInfo, Diff, QueuedContent, ToolErrorInfo, TodoItem, UsageAgg } from '../store/useAppStore'
 import { Markdown } from './markdown'
-import { Bot, CheckList, FileIcon, PencilIcon, PlayIcon, SearchIcon, TerminalIcon } from './icons'
+import { Bot, CheckList, FileIcon, PencilIcon, PlayIcon, PlugIcon, SearchIcon, TerminalIcon } from './icons'
 import { fmtUsd, UsageChip, UnifiedDiff } from './ui'
 import { shortPath } from '../lib/shortPath'
 import { failureLine } from '../lib/failureLine'
@@ -202,6 +202,9 @@ export const ToolRow = memo(function ToolRow({ b, host = 'main' }: { b: ToolRowD
   const scriptLine = scriptSrc ? scriptSummary(scriptSrc) : ''
   // SKILL = 命令结果合成的技能加载块（/skill 面板 → SDK /skills load）：渲染成 SKILL(code-review) 工具调用样式
   const isSkill = b.name === 'SKILL'
+  // MCP = /mcp:<server> 引用（desktop/bridge 的 CommandResult，name="mcp:<server>"）：
+  // 同一行形态，读作 MCP(github) —— 用户一眼能看到「这一轮的引用挂上了」。
+  const isMcp = b.name === 'MCP'
   // 文件工具：从参数提路径，可点开文件预览（read/write/edit 行内）
   const isFileTool = b.name === 'read_file' || b.name === 'write_file' || b.name === 'edit_file'
   let path = ''
@@ -255,8 +258,8 @@ export const ToolRow = memo(function ToolRow({ b, host = 'main' }: { b: ToolRowD
         <FoldIcon open={open} />
         {/* 行首图标：读=文档 · 检索=放大镜 · 执行=终端 · 改=笔 */}
         <span className="ic" data-s={err ? 'fail' : running ? 'warn' : undefined} aria-hidden="true"><ToolIcon name={isCodemode ? (tier === 'search' ? 'search' : 'bash') : b.name} /></span>
-        {isSkill ? (
-          <span className={`t ${err ? 'err' : ''}`}>SKILL({b.args})</span>
+        {isSkill || isMcp ? (
+          <span className={`t ${err ? 'err' : ''}`}>{isMcp ? 'MCP' : 'SKILL'}({b.args})</span>
         ) : (
           <>
             <span className={`t ${err ? 'err' : ''}`}>{toolVerb(b.name)}</span>
@@ -583,6 +586,7 @@ export const ToolIcon = memo(function ToolIcon({ name }: { name: string }) {
   if (/^(edit|write|create|patch|apply)/.test(name)) return <PencilIcon size={16} />
   if (/^(todo|plan|update_plan)/.test(name)) return <CheckList size={16} />
   if (/^(task|agent|spawn)/.test(name)) return <Bot size={16} />
+  if (name === 'MCP') return <PlugIcon size={16} /> // /mcp:<server> 引用块（插座=能力挂上了）
   if (/^(async|background|promote)/.test(name)) return <PlayIcon size={16} />
   return <TerminalIcon size={16} />
 })

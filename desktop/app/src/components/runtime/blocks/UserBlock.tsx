@@ -11,16 +11,20 @@ import './user-block.css'
 type UserMsg = Extract<MsgBlock, { kind: 'user' }>
 
 /** `/token` in the prompt is a chip only when it names something that exists —
- *  a skill that is enabled, or a built-in command. Anything else is a path
- *  (`/usr/bin`), and painting that as a command would be a lie. */
-function tokensOf(text: string, skills: Set<string>) {
-  const out: { kind: 'cmd' | 'skill'; label: string }[] = []
+ *  a skill that is enabled, a referenced MCP server, or a built-in command. Anything
+ *  else is a path (`/usr/bin`), and painting that as a command would be a lie. */
+function tokensOf(text: string, skills: Set<string>, mcpServers: Set<string>) {
+  const out: { kind: 'cmd' | 'skill' | 'mcp'; label: string }[] = []
   if (!text || !text.includes('/')) return out
   const seen = new Set<string>()
   for (const raw of text.split(/\s+/)) {
-    const m = /^\/([A-Za-z0-9_.-]+)$/.exec(raw)
+    // `mcp:` 里带冒号，是引用 token 的命名空间；其余 token 仍是裸名字（技能/内置命令）。
+    const m = /^\/(?:mcp:)?([A-Za-z0-9_.-]+)$/.exec(raw)
     if (!m) continue
-    const kind = skills.has(m[1]) ? 'skill' : BUILTIN_SLASH.includes(raw) ? 'cmd' : null
+    const mcpName = raw.startsWith('/mcp:') ? m[1] : null
+    const kind = mcpName
+      ? (mcpServers.has(mcpName) ? 'mcp' : null)
+      : skills.has(m[1]) ? 'skill' : BUILTIN_SLASH.includes(raw) ? 'cmd' : null
     if (!kind || seen.has(raw)) continue
     seen.add(raw)
     out.push({ kind, label: raw })
@@ -34,11 +38,14 @@ function tokensOf(text: string, skills: Set<string>) {
 export function UserBlock({ b }: { b: UserMsg }) {
   const t = useT()
   const skills = useAppStore((s) => s.skills)
+  const mcpServers = useAppStore((s) => s.mcpServers)
   const [open, setOpen] = useState<{ src: string; cap: string } | null>(null)
   const closeRef = useRef<HTMLButtonElement | null>(null)
 
   const enabled = new Set(skills.filter((s) => s.enabled).map((s) => s.name))
-  const toks = tokensOf(b.text, enabled)
+  // MCP 引用的徽章只认**启用**的服务器（禁用后就该退回普通文本，与 store.ask 的判定同源）
+  const mcpEnabled = new Set(mcpServers.filter((s) => s.enabled).map((s) => s.name))
+  const toks = tokensOf(b.text, enabled, mcpEnabled)
   const imgs = (b.contents ?? []).filter((c) => c.type === 'image')
   const refs = b.refs ?? []
   const mid = (imgs.length - 1) / 2
@@ -83,7 +90,7 @@ export function UserBlock({ b }: { b: UserMsg }) {
               className="rt-tok"
               data-kind={x.kind}
               key={x.kind + x.label}
-              title={x.kind === 'skill' ? t('composer.refs.skill') : t('composer.refs.cmd')}
+              title={x.kind === 'skill' ? t('composer.refs.skill') : x.kind === 'mcp' ? t('composer.refs.mcp') : t('composer.refs.cmd')}
             >
               {x.label}
             </span>

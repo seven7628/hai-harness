@@ -3372,6 +3372,29 @@ class MockTransport implements Transport {
             event_type: 'command_result', session_id: sid, name: 'reload_skills',
             result: `已重载技能注册表（全局 ~/.agents/skills + ~/.go-code/skills + 工作区 .agents/skills + .go-code/skills），当前共 ${MOCK_SKILLS.length} 个技能`, timestamp: ts(),
           })
+        } else if (raw.startsWith('mcp:')) {
+          // /mcp:<server>：对齐真 bridge（desktop/bridge/mcp_ref.go）—— 解析服务器、
+          // 回一条 name="mcp:<server>" 的 command_result（转录据此画 MCP 块）。
+          // 服务器不存在/已禁用 → unknown command（真 bridge 是文本回退，mock 这里
+          // 只做展示，走同一条 ok:false 分支即可暴露问题）。
+          const server = raw.slice(4).split(/\s+/)[0]
+          const args = raw.slice(4).split(/\s+/).slice(1).join(' ').trim()
+          const known = this.mcpStatus(this.settings().mcpServers).some((s) => s.name === server && s.enabled)
+          if (known) {
+            this.respond(cmd, {})
+            this.emit({
+              event_type: 'command_result', session_id: sid, name: `mcp:${server}`,
+              result: `已引用 MCP 服务器 ${server}（工具名 mcp__${server}__*）。本轮由模型自行决定是否调用这些工具。`,
+              timestamp: ts(),
+            })
+            // 真 bridge 把「命令 + 同行正文」拆成引用提示 + 一条用户消息（原话里带 token）；
+            // mock 只补后者，让转录里同时有 MCP 块与带徽章的用户气泡。
+            if (args) {
+              this.emit({ event_type: 'user_inputs_consumed', session_id: sid, user_texts: [line.trim()], timestamp: ts() })
+            }
+          } else {
+            this.emit({ event_type: 'command_response', id: cmd.id, ok: false, error: `unknown command "${raw}"`, data: {}, workspace: this.ws })
+          }
         } else if (!sk) {
           // 未知命令 → ok:false（对齐 bridge：SDK 拒绝 unknown command）
           this.emit({ event_type: 'command_response', id: cmd.id, ok: false, error: `unknown command "${raw}"`, data: {}, workspace: this.ws })

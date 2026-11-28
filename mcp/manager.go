@@ -143,6 +143,27 @@ func (m *Manager) Tools(ctx context.Context) []tools.Tool {
 	return out
 }
 
+// ServerToolNames 单台服务器的工具名（引擎名 mcp__<server>__<tool>），按名字排序。
+//
+// 只对**这一台**触发惰性连接：Tools() 会把全部启用服务器都连一遍（每台一个子进程/
+// 一次握手），那是装配期才该做的事；单点引用（/mcp:<server>）只该为一个名字付代价。
+// 未连接/连接失败 → 返回 nil（调用方按「名字未知」渲染，不把它当成服务器不存在）。
+func (m *Manager) ServerToolNames(ctx context.Context, name string) []string {
+	m.mu.Lock()
+	s := m.servers[name]
+	m.mu.Unlock()
+	if s == nil || !s.cfg.IsEnabled() {
+		return nil // 不存在 / 已禁用：都不该为「列几个名字」去建一次连接
+	}
+	list := s.Tools(ctx) // 惰性连接；失败返回 nil
+	out := make([]string, 0, len(list))
+	for _, t := range list {
+		out = append(out, t.EngineName())
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Status 全部服务器状态快照（UI 展示：连接状态/工具数/错误/配置来源）。
 func (m *Manager) Status() []ServerStatus {
 	m.mu.Lock()

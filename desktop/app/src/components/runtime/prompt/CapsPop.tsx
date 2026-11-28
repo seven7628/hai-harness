@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useAppStore } from '../../../store/useAppStore'
+import { mcpRefToken } from '../../../lib/slashRef'
 import { useT } from '../../../i18n'
 import './caps.css'
 
 /* 「能力」弹层 —— 设计 index.html:916-946 的 .pop.caps-pop：
    本轮可用 <N 项>，下面按类折叠：技能 / MCP / 记忆 / 钩子 / 子智能体，
-   点一类展开；**只有技能行会插入文本**（点它把 `/名字 ` 写进输入框），其余是只读事实。
+   点一类展开；**技能行与 MCP 行会插入文本**（点它把 `/名字 `、`/mcp:<服务器> ` 写进
+   输入框），其余是只读事实。两类都插入尾空格：它们是「命令 + 后文」的形态，
+   没有分隔空格时后一段会被拼进命令体（MCP 的名字会被撑成 `xxx帮我查`，直接查不到）。
 
    数字都从真实数据来，不补零：
    - 技能 = 已启用的技能（不能用的那些是模型/工具集不满足 requires，不冒充「可用」）
@@ -53,8 +56,8 @@ type Group = {
   rows: React.ReactNode
 }
 
-export function CapsPop({ onInsertSkill, onClose }: {
-  onInsertSkill: (cmd: string) => void
+export function CapsPop({ onInsert, onClose }: {
+  onInsert: (cmd: string) => void
   onClose: () => void
 }) {
   const t = useT()
@@ -106,7 +109,7 @@ export function CapsPop({ onInsertSkill, onClose }: {
                 key={s.name}
                 // 技能行是这一层里唯一会写东西进输入框的：写成 `/名字 `（带尾空格），
                 // 于是斜杠补全不会抢着弹出来 —— 用户点的是「用它」，不是「再选一次」
-                onClick={() => onInsertSkill(`/${s.name} `)}
+                onClick={() => onInsert(`/${s.name} `)}
               >
                 <span className="k">{s.name}</span>
                 <span className="m" />
@@ -126,11 +129,18 @@ export function CapsPop({ onInsertSkill, onClose }: {
         rows: (
           <>
             {mcps.map((m) => (
-              <div className="pop-row" key={m.name}>
+              <button
+                className="pop-row two"
+                type="button"
+                key={m.name}
+                // 与 `/` 菜单里的同一行同源（/mcp:<server> + 尾空格）：能力弹层点一行
+                // 「就用它」，效果必须和从斜杠菜单选中一样，不另造一套插入语义。
+                onClick={() => onInsert(`${mcpRefToken(m.name)} `)}
+              >
                 <i className={`dot ${m.state === 'connected' ? 'ok' : m.state === 'error' ? 'warn' : ''}`} />
                 <span className="k">{m.name}</span>
                 <span className="m">{m.tool_count} {t('caps.tools')} · {m.type}</span>
-              </div>
+              </button>
             ))}
           </>
         ),
@@ -183,7 +193,7 @@ export function CapsPop({ onInsertSkill, onClose }: {
       })
     }
     return out
-  }, [skills, mcp, memory, hooksInfo, agents, t, onInsertSkill])
+  }, [skills, mcp, memory, hooksInfo, agents, t, onInsert])
 
   const total = groups.reduce((n, g) => n + g.n, 0)
 

@@ -6,7 +6,7 @@ import type { QueuedContent } from '../store/useAppStore'
 import { agentRunStateFromView } from '../lib/agentTree'
 import type { ViewAgentBlock, ViewRunNode } from '../lib/agentTree'
 import { useScopedCompression } from './sessionScope'
-import { SendIcon, StopIcon, ChevronDown, ChevronLeft, ChevronRight, ImageIcon, AccessIcon, EffortIcon, Sparkles, MicIcon, PaperclipIcon, FileIcon, LayersIcon } from './icons'
+import { SendIcon, StopIcon, ChevronDown, ChevronLeft, ChevronRight, ImageIcon, AccessIcon, EffortIcon, Sparkles, MicIcon, PaperclipIcon, FileIcon, LayersIcon, PlugIcon } from './icons'
 import { CtxRing, fmtTokens, ChipMenu } from './ui'
 import CompactConfirm from './CompactConfirm'
 import CtxBreakdownPanel from './CtxBreakdown'
@@ -18,6 +18,7 @@ import './runtime/prompt/caps.css'
 import TodoPanel from './TodoPanel'
 import { useT } from '../i18n'
 import { shortReason } from '../lib/shortReason'
+import { mcpRefToken, slashTokenMatches } from '../lib/slashRef'
 import {
   adoptInputHistory, findHistoryImages, historyDirection, historyItem, imageFingerprints, imageKey,
   inputHistoryScope, mergeInputHistories, readInputHistory, recallNewer, recallOlder,
@@ -253,6 +254,10 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     return () => document.removeEventListener('keydown', onKey)
   }, [zoom])
   const fetchSkills = useAppStore((s) => s.fetchSkills)
+  // MCP 服务器清单：`/` 菜单第三组的数据源（与 SettingsModal 的 MCP tab 同一份 store
+  // 状态，mcp_list）。首开跟着技能一起拉；拉不到（未装配/未配置）就是空组，不显示。
+  const mcpServers = useAppStore((s) => s.mcpServers)
+  const fetchMCPServers = useAppStore((s) => s.fetchMCPServers)
   // 权限/行为模式（三种）：会话中可随时切换，下一轮生效。
   // hitl=用户确认（带风险的工具执行前需确认）；auto=自动执行（不弹确认，工具层
   // 静态拦截/沙箱仍生效）；full-access=完全访问（无需任何确认，所有工具直接执行）。
@@ -783,14 +788,30 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     return () => document.removeEventListener('click', close)
   }, [cmdMenu])
 
-  // 斜杠命令列表：启用技能（/技能名）+ 内置（/summary /clear）；按输入前缀过滤。
+  // 斜杠命令列表：启用技能（/技能名）+ MCP 服务器引用（/mcp:<server>）+ 内置（/summary…）。
   // 补全只在「正在输命令前缀」时展示：第一行首个词是某命令的严格前缀（未完整、后无内容）。
   // 命令完整（/code-review）或命令后已跟正文（/code-review 帮我…）→ 菜单关闭，不误报「无匹配」。
   // 每行两段：命令名（.k，mono）+ 一句话说明（.m）。技能用注册表里的 description，
-  // 内置命令用固定短句 —— `.m` 是设计给的「这一行是干什么的」，空着等于把承诺撤了。
+  // MCP 用「几个工具 / 连接状态」，内置命令用固定短句 —— `.m` 是设计给的「这一行是做
+  // 什么的」，空着等于把承诺撤了。
+  //
+  // MCP 引用的匹配走 alias（裸服务器名）：用户记的是 github，不是我们插入的 mcp: 前缀
+  //（打 /git 也能找到 /mcp:github，插入的仍是完整 token）。判定同源于 lib/slashRef。
   const slashItems = [
-    ...skills.filter((s) => s.enabled).map((s) => ({ cmd: `/${s.name}`, desc: s.description || '', full: s.description || '' })),
-    ...BUILTIN_SLASH.map((c) => ({ cmd: c, desc: t(`composer.cmdHint.${c.slice(1)}`), full: t(`composer.cmdHint.${c.slice(1)}`) })),
+    ...skills.filter((s) => s.enabled).map((s) => ({ kind: 'skill' as const, cmd: `/${s.name}`, alias: undefined, desc: s.description || '', full: s.description || '' })),
+    ...mcpServers.filter((s) => s.enabled).map((s) => {
+      const state = s.state === 'error' ? t('composer.mcpState.error') : s.state === 'connected' ? '' : t('composer.mcpState.idle')
+      const tools = s.tool_count > 0 ? t('composer.mcpTools').replace('{n}', String(s.tool_count)) : ''
+      return {
+        kind: 'mcp' as const,
+        cmd: mcpRefToken(s.name),
+        alias: s.name,
+        desc: [tools, state].filter(Boolean).join(' · '),
+        // title：引用这件事到底做了什么（模型面提示不进转录，用户只能从这里知道）
+        full: `${mcpRefToken(s.name)} — ${[tools || t('composer.mcpToolsUnknown'), state].filter(Boolean).join(' · ')}`,
+      }
+    }),
+    ...BUILTIN_SLASH.map((c) => ({ kind: 'builtin' as const, cmd: c, alias: undefined, desc: t(`composer.cmdHint.${c.slice(1)}`), full: t(`composer.cmdHint.${c.slice(1)}`) })),
   ]
   // 一行一行的说明：`.m` 是设计给「它管什么」的**一行短语**槽位，不是描述正文。
   // 技能注册表给的是整段 description → 取第一句 + 截断（见 lib/shortReason.ts）；
@@ -799,8 +820,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   const slashCommands = slashItems.map((i) => i.cmd)
   const firstLine = text.split('\n')[0]
   const firstToken = (firstLine.split(/\s/)[0] ?? '').trim()
-  const completing = firstToken.startsWith('/') && slashCommands.some((c) => c.toLowerCase().startsWith(firstToken.toLowerCase()) && c.toLowerCase() !== firstToken.toLowerCase())
-  const filtered = slashCommands.filter((c) => c.toLowerCase().startsWith(firstToken.toLowerCase()))
+  const completing = firstToken.startsWith('/') && slashItems.some((i) => slashTokenMatches(i.cmd, i.alias, firstToken) && i.cmd.toLowerCase() !== firstToken.toLowerCase())
+  const filtered = slashItems.filter((i) => slashTokenMatches(i.cmd, i.alias, firstToken))
   // 只有存在匹配项且仍在输入命令前缀时显示补全菜单；未知的 /path
   //（例如 /api-test/xxx）保持普通文本，不显示“未识别 command”。
   const cmdOpen = cmdMenu && completing && filtered.length > 0 && !mobile && !focused
@@ -812,13 +833,17 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
 
   const acceptCommand = (cmd: string) => {
     const prefixLen = firstToken.length
-    setText((prev) => cmd + prev.slice(prefixLen))
+    // MCP 引用必须与后文用空白分开才解析得出来（`/mcp:github帮我查` 里的服务器名会变成
+    // 「github帮我查」，查不到 → 静默退化成普通文本）。所以插入时补一个分隔空格，
+    // 光标落在空格之后 —— 技能/内置命令保持原样（它们的命令体本来就能直接跟正文）。
+    const insert = cmd.startsWith('/mcp:') ? `${cmd} ` : cmd
+    setText((prev) => insert + prev.slice(prefixLen))
     setCmdMenu(false)
     requestAnimationFrame(() => {
       const input = textareaRef.current
       if (input) {
         input.focus()
-        const pos = cmd.length
+        const pos = insert.length
         input.setSelectionRange(pos, pos)
       }
     })
@@ -830,24 +855,14 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     const n = Number(e.key)
     if (!Number.isInteger(n) || n < 1 || n > Math.min(9, filtered.length)) return false
     e.preventDefault()
-    acceptCommand(filtered[n - 1])
+    acceptCommand(filtered[n - 1].cmd)
     return true
   }
 
   const completeCommand = () => {
     if (!cmdOpen || filtered.length === 0) return false
-    const selected = filtered[Math.min(slashActive, filtered.length - 1)] ?? filtered[0]
-    const prefixLen = firstToken.length
-    setText((prev) => selected + prev.slice(prefixLen))
-    setCmdMenu(false)
-    requestAnimationFrame(() => {
-      const input = textareaRef.current
-      if (input) {
-        input.focus()
-        const pos = selected.length
-        input.setSelectionRange(pos, pos)
-      }
-    })
+    // 与点击行同一套插入语义（含 MCP 的分隔空格）—— 两条路径各写一份必然漂移。
+    acceptCommand((filtered[Math.min(slashActive, filtered.length - 1)] ?? filtered[0]).cmd)
     return true
   }
 
@@ -1463,13 +1478,15 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                 <div className="pop-row"><span className="k">{t('composer.noCmd')}</span></div>
               ) : null}
               {[
-                { label: t('composer.cmdGroupSkills'), rows: filtered.filter((c) => c !== '/summary' && c !== '/clear' && c !== '/reload_skills') },
-                { label: t('composer.cmdGroupBuiltin'), rows: filtered.filter((c) => c === '/summary' || c === '/clear' || c === '/reload_skills') },
+                { label: t('composer.cmdGroupSkills'), rows: filtered.filter((x) => x.kind === 'skill') },
+                { label: t('composer.cmdGroupMcp'), rows: filtered.filter((x) => x.kind === 'mcp') },
+                { label: t('composer.cmdGroupBuiltin'), rows: filtered.filter((x) => x.kind === 'builtin') },
               ].filter((g) => g.rows.length > 0).map((g) => (
                 <div key={g.label}>
                   <div className="pop-label">{g.label}<b>{g.rows.length}</b></div>
-                  {g.rows.map((c) => {
-                    const i = filtered.indexOf(c)
+                  {g.rows.map((row) => {
+                    const c = row.cmd
+                    const i = filtered.indexOf(row)
                     return (
                       <button
                         key={c}
@@ -1481,7 +1498,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                         onMouseEnter={() => setSlashActive(i)}
                         title={descOf(c).full ? `${c} — ${descOf(c).full}` : c}
                       >
-                        <Sparkles size={12} />
+                        {row.kind === 'mcp' ? <PlugIcon size={12} /> : <Sparkles size={12} />}
                         <span className="k">{c}</span>
                         <span className="m">{shortReason(descOf(c).desc)}</span>
                         {i < 9 ? <kbd aria-hidden="true">{i + 1}</kbd> : null}
@@ -1603,7 +1620,10 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
               histNavRef.current = null // 用户开始编辑 → 退出历史浏览（当前文本成为新草稿）
               setText(v)
               if (!mobile && !focused && v.trim().startsWith('/')) {
-                if (!cmdMenu) fetchSkills() // 命令列表数据源：技能清单（启用过滤；仅首开拉取）
+                if (!cmdMenu) { // 数据源（启用过滤；仅首开拉取）：技能清单 + MCP 服务器清单
+                  fetchSkills()
+                  fetchMCPServers()
+                }
                 setCmdMenu(true)
               } else {
                 setCmdMenu(false)
@@ -1752,7 +1772,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
           {!mobile && capsOpen && (
             <CapsPop
               onClose={() => setCapsOpen(false)}
-              onInsertSkill={(cmd) => {
+              onInsert={(cmd) => {
                 setCapsOpen(false)
                 setText((prev) => (prev.trim() ? cmd + prev : cmd))
                 requestAnimationFrame(() => textareaRef.current?.focus())
