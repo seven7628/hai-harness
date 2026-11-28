@@ -1564,7 +1564,14 @@ func (s *Session) persist(ctx context.Context, messages []core.Message) error {
 		return nil
 	}
 
-	pending := s.drainInputs(ctx)
+	// 非破坏性快照（PendingSnapshot）：**不能** drainInputs 抽干再回塞。
+	//
+	// 抽干与回塞之间是开着的：运行中/收尾时新的输入照常入队（Ask），回塞就可能塞不下；
+	// 而那时没有任何人在消费（run loop 正等着下一次唤醒）→ 回塞永久阻塞，持有 Run 的那条
+	// goroutine 再也不返回，run loop 就此卡死：之后每次 wake 都只入队不消费，攒满 64 条后
+	// Ask 返回 ErrQueueFull（用户看到「Ask HAI 点了没反应」「中断过一次就再也发不出去」）。
+	// ctx 被取消（中断/关窗）时回塞还会直接丢输入 —— 抽干式的另一个洞。
+	pending := s.PendingSnapshot()
 	s.mu.Lock()
 	state := &State{
 		// 指令消息不持久化（命令框架）：Messages 与 Pending 均剔除 ——
@@ -1581,18 +1588,6 @@ func (s *Session) persist(ctx context.Context, messages []core.Message) error {
 	err := s.appendHistory(ctx)
 	if err == nil {
 		err = s.store.SaveState(ctx, s.id, state)
-	}
-
-	// 回塞 pending（V2 P1-PERSIST-02）：队列满时**阻塞等待空位**（背压）而非静默丢弃
-	// ——pending 是新输入，丢失即用户消息消失。inbox 有 64 缓冲，正常不会满；
-	// 满说明消费端停滞，阻塞回塞比丢消息安全（ctx 感知，取消则放弃并计错误）。
-	for _, m := range pending {
-		select {
-		case s.inbox <- m:
-		case <-ctx.Done():
-			s.recordPersistErr(fmt.Errorf("persist requeue: %w", ctx.Err()))
-			return ctx.Err()
-		}
 	}
 
 	if err != nil {
