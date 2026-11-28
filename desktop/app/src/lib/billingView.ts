@@ -105,71 +105,71 @@ export function meterOf(snap?: BillingSnapshot): MeterView {
 //
 // 行内只放一条主读数 + 至多两个次要窗口，**全部信息**走悬停提示（title）。
 // 这样 16 家一眼能扫（同 x 同宽的一列），又不用为看「还有多少」点进详情。
-export interface RowMeterView {
-  kind: 'none' | 'quota' | 'balance' | 'used' | 'error' | 'noReading'
-  // primary 不带标签（余额由组件补「余额」）；空字符串 = 这一行不画计量
-  primary: string
-  // label / value 是 primary 的两半（'week' + '52%'）：列表按列渲染，百分比与倒计时才在同一 x。
-  // 余额 / 仅已用行没有窗口名，label 为空、value 是金额。
+// MeterLine 计量列里的一行 = 一个配额窗口。列表与「用量与余额」用同一套读法：
+// 窗口名 / 条 / 百分比 / 已满 / 还剩多久重置 —— 不再有「主读数 + 副行」的混排。
+export interface MeterLine {
+  key: string
   label: string
-  value: string
   percent?: number
   tone: MeterTone
-  // limited 主读数那个窗口已用满（上游 status=rate-limited）；其余窗口的状态在悬停提示里
   limited: boolean
-  // rest 其余窗口（已用降序，最多 2 个）：'5h 40% · month 12%'
-  rest: string[]
-  // reset 主读数那个窗口还剩多久刷新（'40m' / '3h 20m' / '2d'）：列表要能一眼看出「什么时候回血」。
-  // 空字符串 = 这个窗口没给重置时间，或已经过了重置点（resetIn 不编造数字）。
+  // reset 还剩多久重置（'32h 52m'）；空 = 上游没给时间，或已经过了重置点
   reset: string
-  // resetName reset 属于哪个窗口（'week'）；悬停提示用，避免「3d 后重置」不知道是谁的
-  resetName: string
+}
+
+export interface RowMeterView {
+  kind: 'none' | 'quota' | 'balance' | 'used' | 'error' | 'noReading'
+  // primary 余额 / 仅已用的金额（不带「余额」前缀，组件补）；配额行不用
+  primary: string
+  tone: MeterTone
+  // lines 配额窗口，一个窗口一行。顺序按**窗口长短**（5h → week → month）而不是按用量：
+  // 顺序稳定，竖着扫 16 行时每家的 week 都在同一行位置上，能横向比。
+  lines: MeterLine[]
   hasData: boolean
 }
 
-// rowMeterOf 列表行的唯一口径。与 meterOf 的差别：
-//   · 多带 rest（第二行要显示其余窗口，光一个最紧窗口看不出「哪个窗口紧」）；
+// WINDOW_ORDER 已知窗口的固定顺序；不认识的 key 排在后面（保持后端给的顺序）。
+const WINDOW_ORDER: Record<string, number> = { rolling: 0, weekly: 1, monthly: 2 }
+
+export function windowsInOrder(windows: BillingWindow[] = []): BillingWindow[] {
+  const rank = (k: string) => WINDOW_ORDER[k] ?? 9
+  return [...windows].sort((a, b) => rank(a.key) - rank(b.key)) // ES2019 起 sort 稳定
+}
+
+// rowMeterOf 列表行的唯一口径：
+//   · 配额型 = 每个窗口一行（最多 3 行），行内读数缺失留 '—'，不拿 0% 冒充；
 //   · 出错 / 无能力分开：无能力整块留空（16 行里大半是这种，出现标记只会变噪声），
 //     出错给一个 muted 的「—」，原因在悬停提示里。
 export function rowMeterOf(snap?: BillingSnapshot, now: Date = new Date()): RowMeterView {
-  const empty: RowMeterView = { kind: 'none', primary: '', label: '', value: '', tone: 'muted', limited: false, rest: [], reset: '', resetName: '', hasData: false }
+  const empty: RowMeterView = { kind: 'none', primary: '', tone: 'muted', lines: [], hasData: false }
   if (!snap || snap.not_connected || snap.error_code === 'billing_no_key') return empty
   if (snap.error_code === 'billing_unsupported') return empty
   const staleWithData = Boolean(snap.stale) && Boolean(snap.balance || snap.used || (snap.windows ?? []).length)
   if (snap.error_code && !staleWithData) return { ...empty, kind: 'error' }
 
   if (snap.kind === 'quota') {
-    const ws = sortedWindows(snap).filter((w) => typeof w.percent === 'number' && Number.isFinite(w.percent))
-    if (ws.length === 0) return { ...empty, kind: 'noReading' }
-    const w = ws[0]
-    const pct = w.percent as number
-    const label = w.label ?? w.key
-    return {
-      kind: 'quota',
-      primary: `${label} ${Math.round(pct)}%`,
-      label,
-      value: `${Math.round(pct)}%`,
-      percent: pct,
-      tone: snap.stale ? 'muted' : toneOfPercent(pct),
-      limited: windowLimited(w),
-      rest: ws.slice(1, 3).map((x) => `${x.label ?? x.key} ${Math.round(x.percent as number)}%`),
-      reset: resetIn(w.resets_at, now),
-      resetName: w.label ?? w.key,
-      hasData: true,
-    }
+    const windows = windowsInOrder(snap.windows)
+    if (windows.length === 0) return { ...empty, kind: 'noReading' }
+    const lines: MeterLine[] = windows.slice(0, 3).map((w) => {
+      const pct = typeof w.percent === 'number' && Number.isFinite(w.percent) ? w.percent : undefined
+      return {
+        key: w.key,
+        label: w.label ?? w.key,
+        percent: pct,
+        tone: snap.stale || pct === undefined ? 'muted' : toneOfPercent(pct),
+        limited: windowLimited(w),
+        reset: resetIn(w.resets_at, now),
+      }
+    })
+    return { kind: 'quota', primary: '', tone: 'muted', lines, hasData: true }
   }
   if (snap.kind === 'balance') {
     if (snap.balance) {
       return {
         kind: 'balance',
         primary: fmtMoney(snap.balance),
-        label: '',
-        value: fmtMoney(snap.balance),
         tone: snap.stale ? 'muted' : snap.balance.amount <= 0 ? 'danger' : 'ok',
-        limited: false,
-        rest: [],
-        reset: '',
-        resetName: '',
+        lines: [],
         hasData: true,
       }
     }
@@ -178,13 +178,8 @@ export function rowMeterOf(snap?: BillingSnapshot, now: Date = new Date()): RowM
       return {
         kind: 'used',
         primary: fmtMoney(snap.used),
-        label: '',
-        value: fmtMoney(snap.used),
         tone: snap.stale ? 'muted' : 'ok',
-        limited: false,
-        rest: [],
-        reset: '',
-        resetName: '',
+        lines: [],
         hasData: true,
       }
     }

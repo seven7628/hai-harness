@@ -623,15 +623,14 @@ export default function ProviderPage() {
     const modelCount = Object.keys(cfg?.models ?? {}).length
     const rm = rowMeterOf(billing[pid])
     const month = spendOf(pid).monthUsd
-    // 第二行：优先补其余窗口（光看最紧的那个看不出「哪个窗口快满了」），没有窗口才退回本月估算。
-    const sub = rm.rest.length > 0
-      ? rm.rest.join(' · ')
-      : rm.hasData && month > 0
-        ? `${t('provider.meter.month')} ≈${fmtMoney({ amount: month, currency: 'USD' })}`
-        : ''
+    // 配额窗口每行自带读数与倒计时；余额行没有窗口，副行才补本地本月估算。
+    const sub = rm.kind !== 'quota' && rm.hasData && month > 0
+      ? `${t('provider.meter.month')} ≈${fmtMoney({ amount: month, currency: 'USD' })}`
+      : ''
     const primary = rm.kind === 'balance' || rm.kind === 'used'
       ? `${t(rm.kind === 'balance' ? 'provider.meter.balance' : 'provider.meter.used')} ${rm.primary}`
       : rm.primary
+    const showMeter = rm.kind === 'quota' ? rm.lines.length > 0 : Boolean(primary) || rm.kind === 'error' || rm.kind === 'noReading'
     return (
       <div
         key={pid}
@@ -657,31 +656,37 @@ export default function ProviderPage() {
             <span>{t(`provider.page.cat.${e.category}`)}</span>
           </div>
         </div>
-        {/* 计量列：窗口名 / 条 / 百分比 / 已满 / 倒计时 是五个固定车位 —— 竖着扫 16 行时
-            数字和倒计时都落在同一 x 上；「已满」占自己的车位，不会把百分比顶来顶去。 */}
+        {/* 计量列：一个窗口一行（5h / week / month），每行都是「窗口名 | 条 | 百分比 | 已满 | 多久后重置」。
+            五列车位固定宽度，窗口顺序也固定 —— 16 行竖着扫时同名列都对齐，「已满」不推挤数字。 */}
         <div className={`pvp-meter ${rm.kind === 'none' ? 'pvp-meter-off' : ''}`} title={meterTitle(pid, rm.kind) || undefined}>
-          {(primary || rm.kind === 'error' || rm.kind === 'noReading') && (
-            <span className="pvp-meter-l1">
-              {rm.kind === 'quota' ? (
-                <>
-                  <span className="pvp-meter-k">{rm.label}</span>
-                  <span className={`pvp-bar ${rm.tone}`}><i style={{ width: `${(rm.percent ?? 0) > 0 ? Math.max(2, Math.min(100, rm.percent ?? 0)) : 0}%` }} /></span>
-                  <span className={`pvp-meter-value ${rm.tone}`}>{rm.value}</span>
-                  <span className="pvp-meter-cap">{rm.limited && <span className="pvp-cap">{t('provider.meter.limitedShort')}</span>}</span>
-                  <span
-                    className="pvp-meter-reset"
-                    title={rm.reset ? `${rm.resetName} · ${t('provider.meter.resetsIn').replace('{t}', rm.reset)}` : undefined}
-                  >
-                    {rm.reset && t('provider.meter.resetIn').replace('{t}', rm.reset)}
+          {showMeter && (rm.kind === 'quota' ? (
+            <span className="pvp-meter-rows">
+              {rm.lines.map((l) => {
+                const pct = typeof l.percent === 'number' ? Math.max(0, Math.min(100, l.percent)) : null
+                return (
+                  <span className="pvp-meter-row" key={l.key}>
+                    <span className="pvp-meter-k">{l.label}</span>
+                    <span className={`pvp-bar ${l.tone}`}>
+                      <i style={{ width: `${pct !== null && pct > 0 ? Math.max(2, pct) : 0}%` }} />
+                    </span>
+                    <span className={`pvp-meter-value ${l.tone}`}>{pct !== null ? `${Math.round(pct)}%` : '—'}</span>
+                    <span className="pvp-meter-cap">
+                      {l.limited && <span className="pvp-cap">{t('provider.meter.limitedShort')}</span>}
+                    </span>
+                    <span className="pvp-meter-reset">
+                      {l.reset ? t('provider.meter.resetsIn').replace('{t}', l.reset) : ''}
+                    </span>
                   </span>
-                </>
-              ) : (
-                <span className={`pvp-meter-value wide ${rm.kind === 'error' || rm.kind === 'noReading' ? 'muted' : rm.tone}`}>
-                  {primary || '—'}
-                </span>
-              )}
+                )
+              })}
             </span>
-          )}
+          ) : (
+            <span className="pvp-meter-l1">
+              <span className={`pvp-meter-value wide ${rm.kind === 'error' || rm.kind === 'noReading' ? 'muted' : rm.tone}`}>
+                {primary || '—'}
+              </span>
+            </span>
+          ))}
           {sub && <span className="pvp-meter-sub">{sub}</span>}
         </div>
         <div className="pvp-row-act">

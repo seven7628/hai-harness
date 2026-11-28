@@ -147,62 +147,60 @@ test('刷新失败但保留旧读数（stale）：照常显示数字，色调降
   assert.equal(meterOf(staleQuota).tone, 'muted') // 不因为 95% 报 danger —— 那是过期读数
 })
 
-// —— 列表行（两行制）口径 ——
-// 这条口径的失败方式很隐蔽：行内只出最紧窗口、rest 为空，用户会以为「只有一个窗口」，
-// 于是不知道该等 5h 还是等一周 —— 所以 rest 的排序与截断都要钉住。
-test('列表行：主读数=最紧窗口，rest=其余窗口（已用降序，最多 2 个）', () => {
-  const snap = quotaSnap([
-    { key: 'rolling', label: '5h', percent: 5 },
-    { key: 'weekly', label: 'week', percent: 48 },
-    { key: 'monthly', label: 'month', percent: 24 },
+// —— 列表行：每个窗口一行 ——
+// 失败方式：只画「最紧窗口」会让用户不知道要等 5h 还是等一周；按用量排序则每家的行顺序
+// 都不一样，16 行就没法竖着比。所以：一个窗口一行、顺序按窗口长短、缺读数的窗口也占一行。
+test('列表行：每个窗口一行，顺序按窗口长短（5h → week → month），最多 3 行', () => {
+  const now = new Date('2026-11-28T10:00:00Z')
+  const m = rowMeterOf(quotaSnap([
+    { key: 'monthly', label: 'month', percent: 26, resets_at: '2026-12-15T00:00:00Z' },
+    { key: 'weekly', label: 'week', percent: 53, resets_at: '2026-11-30T00:00:00Z' },
+    { key: 'rolling', label: '5h', percent: 0, resets_at: '2026-11-28T13:30:00Z' },
     { key: 'yearly', label: 'year', percent: 12 },
-  ])
-  const m = rowMeterOf(snap)
+  ]), now)
   assert.equal(m.kind, 'quota')
-  assert.equal(m.primary, 'week 48%')
-  assert.equal(m.percent, 48)
-  assert.equal(m.tone, 'ok')
-  assert.deepEqual(m.rest, ['month 24%', 'year 12%']) // 第 4 个窗口被截掉（行内放不下）
+  assert.deepEqual(m.lines.map((l) => l.label), ['5h', 'week', 'month']) // 第 4 个窗口被截掉
+  assert.deepEqual(m.lines.map((l) => l.percent), [0, 53, 26])
+  assert.deepEqual(m.lines.map((l) => l.tone), ['ok', 'ok', 'ok'])
+  assert.deepEqual(m.lines.map((l) => l.reset), ['3h 30m', '38h', '16d']) // <48h 用小时，跨过两天才用 d
   assert.equal(m.hasData, true)
 })
 
-test('列表行：0% 的窗口可以当主读数，但读数缺失的窗口既不进主读数也不进 rest', () => {
-  const onlyZero = rowMeterOf(quotaSnap([{ key: 'rolling', label: '5h', percent: 0 }]))
-  assert.equal(onlyZero.primary, '5h 0%')
-  assert.deepEqual(onlyZero.rest, [])
-  const withMissing = rowMeterOf(quotaSnap([
+test('列表行：读数缺失的窗口占一行（—），不冒充 0%', () => {
+  const m = rowMeterOf(quotaSnap([
     { key: 'weekly', label: 'week', percent: 91 },
-    { key: 'monthly', label: 'month' }, // 无读数
+    { key: 'monthly', label: 'month' }, // 上游没给读数
   ]))
-  assert.equal(withMissing.primary, 'week 91%')
-  assert.deepEqual(withMissing.rest, [])   // 缺失 ≠ 0%，不进 rest
-  assert.equal(withMissing.tone, 'danger')
+  assert.deepEqual(m.lines.map((l) => l.percent), [91, undefined])
+  assert.deepEqual(m.lines.map((l) => l.tone), ['danger', 'muted'])
+  assert.equal(rowMeterOf(quotaSnap([])).kind, 'noReading')
 })
 
 test('列表行：余额 / 仅已用 分开标（组件据此决定「余额」还是「本期已用」前缀）', () => {
-  assert.equal(rowMeterOf(balanceSnap(-0.02)).kind, 'balance')
-  assert.equal(rowMeterOf(balanceSnap(-0.02)).primary, '¥-0.02')
-  assert.equal(rowMeterOf(balanceSnap(-0.02)).tone, 'danger')
+  const bal = rowMeterOf(balanceSnap(-0.02))
+  assert.equal(bal.kind, 'balance')
+  assert.equal(bal.primary, '¥-0.02')
+  assert.equal(bal.tone, 'danger')
+  assert.deepEqual(bal.lines, [])
   const usedOnly = rowMeterOf({ provider: 'x', fetched_at: '', kind: 'balance', used: { amount: 12.3, currency: 'USD' } })
   assert.equal(usedOnly.kind, 'used')
   assert.equal(usedOnly.primary, '$12.30')
-  assert.deepEqual(usedOnly.rest, [])
 })
 
 test('列表行：无能力 / 未连接整块留空；出错给 error；stale 降为 muted', () => {
   const unsupported: BillingSnapshot = { provider: 'openai', fetched_at: '', kind: 'none', error_code: 'billing_unsupported' }
-  assert.deepEqual(rowMeterOf(unsupported), { kind: 'none', primary: '', label: '', value: '', tone: 'muted', limited: false, rest: [], reset: '', resetName: '', hasData: false })
-  assert.deepEqual(rowMeterOf(undefined).kind, 'none')
+  assert.deepEqual(rowMeterOf(unsupported), { kind: 'none', primary: '', tone: 'muted', lines: [], hasData: false })
+  assert.equal(rowMeterOf(undefined).kind, 'none')
   assert.equal(rowMeterOf({ ...balanceSnap(1), not_connected: true, error_code: 'billing_no_key' }).kind, 'none')
   const err = rowMeterOf({ ...balanceSnap(1), balance: undefined, error_code: 'billing_network' })
   assert.equal(err.kind, 'error')
-  assert.equal(err.primary, '')
   assert.equal(err.hasData, false)
   // 刷新失败但留着旧读数：照常显示，色调降级（不因为旧的 95% 报 danger）
   const stale = rowMeterOf({ ...quotaSnap([{ key: 'weekly', label: 'week', percent: 95 }]), error_code: 'billing_network', stale: true })
-  assert.equal(stale.primary, 'week 95%')
-  assert.equal(stale.tone, 'muted')
+  assert.equal(stale.lines[0].percent, 95)
+  assert.equal(stale.lines[0].tone, 'muted')
 })
+
 
 test('本地花费一次扫完：按 provider 分组，裸模型名不计，跨月不进本月', () => {
   const rows = [
@@ -222,82 +220,41 @@ test('本地花费一次扫完：按 provider 分组，裸模型名不计，跨�
   assert.deepEqual(localSpendOf(rows, 'deepseek', now), all.get('deepseek'))
 })
 
-// —— 已达上限（上游 status=rate-limited）——
-// 这条口径的失败方式刚好是用户报的那个 bug 的反面：「100%」既可能是真满额，
-// 也可能只是 99.6% 被四舍五入 —— 只有上游的 status 才能区分，所以徽标**只认 status**。
-test('已达上限：只认上游 status，不按 percent=100 猜', () => {
-  const capped = meterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 100, status: 'rate-limited' }]))
-  assert.equal(capped.limited, true)
-  assert.equal(capped.tone, 'danger')
-
-  // 100% 但没有 status（或 status=ok）→ 不画徽标（可能只是舍入）
-  const rounded = meterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 100, status: 'ok' }]))
-  assert.equal(rounded.limited, false)
-  assert.equal(meterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 100 }])).limited, false)
-
-  // 刚用 1% 的窗口：是 1%，不是「已满」
-  const one = meterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 1, status: 'ok' }]))
-  assert.equal(one.text, 'week 1%')
-  assert.equal(one.limited, false)
-
-  // 余额型没有窗口状态，永远不带徽标
-  assert.equal(meterOf(balanceSnap(10)).limited, false)
+// —— 已满 / 倒计时 ——
+// 「100%」有两种来源：真到顶（上游 status=rate-limited），或 99.6% 被四舍五入 ——
+// 只看数字分不开，所以徽标**只认 status**，并且按窗口各自标记。
+test('已满：只认上游 status，逐窗口标记', () => {
+  const m = rowMeterOf(quotaSnap([
+    { key: 'weekly', label: 'week', percent: 100, status: 'rate-limited' },
+    { key: 'monthly', label: 'month', percent: 100, status: 'ok' }, // 只是舍入到 100
+  ]))
+  assert.deepEqual(m.lines.map((l) => l.limited), [true, false])
+  assert.equal(meterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 100, status: 'ok' }])).limited, false)
 })
 
-test('已达上限的行：徽标只跟着主读数（最紧窗口），其余窗口进 rest', () => {
-  // 只有 month 满了：徽标属于主读数，别的窗口（5h 3% / week 56%）不该被说成满
-  const capped = rowMeterOf(quotaSnap([
-    { key: 'monthly', label: 'month', percent: 100, status: 'rate-limited' },
-    { key: 'rolling', label: '5h', percent: 3, status: 'ok' },
-    { key: 'weekly', label: 'week', percent: 56, status: 'ok' },
-  ]))
-  assert.equal(capped.primary, 'month 100%')
-  assert.equal(capped.limited, true)
-  assert.deepEqual(capped.rest, ['week 56%', '5h 3%'])
-
-  const fine = rowMeterOf(quotaSnap([
-    { key: 'monthly', label: 'month', percent: 56, status: 'ok' },
-    { key: 'weekly', label: 'week', percent: 1, status: 'ok' },
-  ]))
-  assert.equal(fine.primary, 'month 56%')
-  assert.equal(fine.limited, false)
-  assert.equal(rowMeterOf(balanceSnap(0)).limited, false)
-})
-
-// —— 列表行的「还剩多久刷新」——
-// 用户要的是一眼看出「什么时候回血」，所以倒计时跟主读数同一个窗口（最紧的那个），
-// 并且**不编造**：上游没给时间、时间已过、余额型（没有窗口）都必须是空字符串。
-test('列表行倒计时：取主读数那个窗口，时间注入后才谈得上可断言', () => {
+// 倒计时跟每一行自己的 reset：不编造（缺时间 / 已过重置点都是空字符串），
+// 这样「3d 后重置」永远能对应到上面那一行，而不是猜是谁的。
+test('倒计时：跟着各自窗口的 reset，时间注入后才可断言', () => {
   const now = new Date('2026-11-28T10:00:00Z')
-  const snap = quotaSnap([
-    { key: 'monthly', label: 'month', percent: 96, status: 'ok', resets_at: '2026-12-12T09:52:20Z' },
-    { key: 'weekly', label: 'week', percent: 70, status: 'ok', resets_at: '2026-11-30T00:00:00Z' },
-    { key: 'rolling', label: '5h', percent: 0, status: 'ok', resets_at: '2026-11-28T13:30:00Z' },
+  const m = rowMeterOf(quotaSnap([
+    { key: 'monthly', label: 'month', percent: 96, resets_at: '2026-12-12T09:52:20Z' },
+    { key: 'weekly', label: 'week', percent: 70, resets_at: '2026-11-30T00:00:00Z' },
+    { key: 'rolling', label: '5h', percent: 0, resets_at: '2026-11-28T13:30:00Z' },
+  ]), now)
+  assert.deepEqual(m.lines.map((l) => [l.label, l.reset]), [
+    ['5h', '3h 30m'],
+    ['week', '38h'],
+    ['month', '13d'], // 13 天 23h → 向下取整
   ])
-  const rm = rowMeterOf(snap, now)
-  assert.equal(rm.primary, 'month 96%')
-  // label / value 是 primary 的两半：列表按列渲染（窗口名 / 条 / 百分比 / 已满 / 倒计时），
-  // 拆不开就只能整串文字，百分比列就会随窗口名长短左右跳。
-  assert.equal(rm.label, 'month')
-  assert.equal(rm.value, '96%')
-  assert.equal(rm.resetName, 'month')
-  assert.equal(rm.reset, '13d') // 13 天 23h → 向下取整（差 8 分钟不满 14 天）
-  // 说明「谁的重置」：悬停提示要知道是哪个窗口，不然 14d 不知道该等什么
-  assert.equal(rm.resetName, 'month')
-
-  // 5h 未开窗时上游给的是「现在 +5h」的预测值 —— 照样显示，但它是 5h 的（不是 month 的）
-  const rollingFirst = rowMeterOf(quotaSnap([{ key: 'rolling', label: '5h', percent: 0, resets_at: '2026-11-28T13:30:00Z' }]), now)
-  assert.equal(rollingFirst.reset, '3h 30m')
 })
 
-test('列表行倒计时：缺时间 / 已过期 / 余额型一律留空（不显示 0h、不显示「已过期」）', () => {
+test('倒计时：缺时间 / 已过期 / 余额型一律留空（不显示 0h、不显示「已过期」）', () => {
   const now = new Date('2026-11-28T10:00:00Z')
-  assert.equal(rowMeterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 51 }]), now).reset, '')
-  assert.equal(rowMeterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 51, resets_at: '2026-11-28T09:00:00Z' }]), now).reset, '')
-  const bal = rowMeterOf(balanceSnap(10), now)
-  assert.equal(bal.reset, '')
-  assert.equal(bal.label, '')
-  assert.equal(bal.value, '¥10.00') // 余额保留两位：¥10 会让人以为是整数
-  assert.equal(rowMeterOf(undefined, now).reset, '')
-  assert.equal(rowMeterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 51, resets_at: '2026-11-28T10:30:00Z' }]), now).reset, '30m')
+  const noTime = rowMeterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 51 }]), now)
+  assert.equal(noTime.lines[0].reset, '')
+  const past = rowMeterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 51, resets_at: '2026-11-28T09:00:00Z' }]), now)
+  assert.equal(past.lines[0].reset, '')
+  const soon = rowMeterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 51, resets_at: '2026-11-28T10:30:00Z' }]), now)
+  assert.equal(soon.lines[0].reset, '30m')
+  assert.deepEqual(rowMeterOf(balanceSnap(10), now).lines, [])
 })
