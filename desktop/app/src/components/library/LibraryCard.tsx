@@ -53,6 +53,13 @@ export function LibraryCard({ item, onOpen }: { item: LibraryItem; onOpen: (item
           <span>{basename(item.project)}</span>
           <span className="library-card__dot">·</span>
           <span>{ago(item.updatedAt)}</span>
+          {/* 对话归属（P1）：Ask/评论只投给 owner 会话，用户得看得见它是否还在线。 */}
+          <span className="library-card__dot">·</span>
+          <span className={`library-card__owner${item.owner?.live ? '' : ' library-card__owner--offline'}`}>
+            {item.owner
+              ? `对话 ${item.owner.live ? '在线' : '离线'}`
+              : '无对话会话'}
+          </span>
         </div>
         <div className="library-card__entry" title={item.entry ?? ''}>
           {item.entry ?? '入口未知'}

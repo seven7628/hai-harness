@@ -31,6 +31,14 @@ const zh: Record<string, string> = {
   'settings.appearance.bg.reset': '恢复默认',
   'settings.appearance.custom': '自定义颜色',
   // ===== 产出卡（artifacts，parts/artifacts.js）=====
+  // 产物标签的「对话会话」（P1）：daemon 的 Ask/评论只投给 owner 会话，这里切换它。
+  'artifact.session.pickArtifact': '对话放到产物专属会话',
+  'artifact.session.pickOwner': '对话回到产出它的会话',
+  'artifact.session.nowArtifact': '已切到产物专属会话：{name}',
+  'artifact.session.nowOwner': '已切回产出它的会话：{name}',
+  'artifact.session.ownerMissing': '这个产物没有产出它的会话（可能来自别的机器或会话已删），请用「产物专属会话」',
+  'artifact.session.failed': '切换会话失败',
+  'artifact.session.unsupported': '当前应用版本不支持切换产物会话（请重启应用）',
   'artifacts.head': '本轮产出',
   'artifacts.files': '个文件',
   'artifacts.aria': '本轮产出 {n} 个文件',
@@ -2405,6 +2413,14 @@ const en: Record<string, string> = {
   'settings.appearance.bg.reset': 'Reset',
   'settings.appearance.custom': 'Custom color',
   // ===== artifacts (parts/artifacts.js) =====
+  // Artifact tab "conversation session" (P1): Ask/comments go to the owner session; switch it here.
+  'artifact.session.pickArtifact': 'Send its conversation to an artifact-only session',
+  'artifact.session.pickOwner': 'Send its conversation back to the session that made it',
+  'artifact.session.nowArtifact': 'Switched to the artifact-only session: {name}',
+  'artifact.session.nowOwner': 'Switched back to the session that made it: {name}',
+  'artifact.session.ownerMissing': 'This artifact has no creating session (maybe from another machine, or the session was deleted) — use an artifact-only session',
+  'artifact.session.failed': 'Could not switch the session',
+  'artifact.session.unsupported': 'This app build cannot switch artifact sessions (restart the app)',
   'artifacts.head': 'This run produced',
   'artifacts.files': 'files',
   'artifacts.aria': 'This run produced {n} files',

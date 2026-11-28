@@ -498,6 +498,10 @@ func wakeKindLabel(reason string) string {
 // WakeResult 是 wake.deliver 的回包。必须**先入队再返回**，不等待模型。
 type WakeResult struct {
 	Status string `json:"status"`
+	// Session 是**实际承接**这次唤醒的会话（P0：owner 不可达时我们为产物开专属会话）。
+	// 有值且 ≠ 请求里的 session 时，daemon 会把产物 owner 迁到它身上（vendor 的
+	// ownership.handOver），下一次 wake 就直接投这里 —— 不带它，投递只是「这次接住了」。
+	Session string `json:"session,omitempty"`
 }
 
 // AgentWroteParams 是 agent.wrote 通知体：只上报产物根下的路径。

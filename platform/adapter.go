@@ -472,7 +472,41 @@ func (a *Adapter) Wake(ctx context.Context, raw json.RawMessage) (any, error) {
 	if status == "" {
 		status = WakeQueued
 	}
-	return WakeResult{Status: status}, nil
+	// P0：owner 投不进去（queued）时，为产物开一个专属会话承接。
+	//
+	// daemon 只投 record.owner；owner 删了/在别的工作区/来自别的机器时，投递只能进它
+	// 自己的 inbox —— 没人读。这里开出来的会话登进 registry（下次能 Resume）、尽量
+	// attach，并在应答里回报 session：daemon 会据此把 owner 迁过来（handOver）。
+	adopted := ""
+	if status != WakeDelivered && strings.TrimSpace(p.ArtifactID) != "" {
+		if adopter, ok := a.sessions.(ArtifactSessionAdopter); ok {
+			title := p.Title
+			if title == "" && p.Artifact != nil {
+				title = p.Artifact.Title
+			}
+			if h, aerr := adopter.AdoptArtifactSession(dctx, p.ArtifactID, p.Session, title); aerr != nil {
+				a.emitEvent(PlatformEvent{
+					Type: EventError, Session: p.Session, Code: CodeOf(aerr),
+					Message: "wake queued: cannot open an artifact session: " + aerr.Error(),
+				})
+			} else if h.ID != "" && h.ID != p.Session {
+				if st2, derr := a.sessions.Deliver(dctx, h.ID, turn, false); derr == nil && st2 == WakeDelivered {
+					adopted = h.ID
+					status = WakeDelivered
+					// owner 队列里那份副本必须摘掉：owner 下次 attach 时会 drain，否则重复。
+					if dropper, ok := a.sessions.(InboxDropper); ok {
+						dropper.DropQueued(p.Session, p.Source.ID)
+					}
+				} else if derr != nil {
+					a.emitEvent(PlatformEvent{
+						Type: EventError, Session: h.ID, Code: CodeOf(derr),
+						Message: "wake queued: deliver to the artifact session: " + derr.Error(),
+					})
+				}
+			}
+		}
+	}
+	return WakeResult{Status: status, Session: adopted}, nil
 }
 
 // duplicateWake 用 source.id 去重（5 分钟窗口）：平台保证一次，但重连/重投时

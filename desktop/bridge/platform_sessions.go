@@ -28,8 +28,9 @@ import (
 
 // 编译期契约：platform 包只依赖接口，bridge 这边一处把实现钉死。
 var (
-	_ platform.SessionFactory = (*manager)(nil)
-	_ platform.SessionResumer = (*manager)(nil)
+	_ platform.SessionFactory         = (*manager)(nil)
+	_ platform.SessionResumer         = (*manager)(nil)
+	_ platform.ArtifactSessionAdopter = (*manager)(nil)
 )
 
 // artifactRuntime 取（或首次装配）某产物的运行时。
@@ -120,6 +121,89 @@ func (m *manager) CreateArtifactSession(ctx context.Context, ref platform.Artifa
 		CWD:               ref.Root,
 		Title:             ref.Title,
 	}, nil
+}
+
+// shutdownPlatformRuntimes 关闭全部产物运行时的会话（进程退出 / 测试清理）。
+//
+// 与 closeHubRuntimes 同口径：产物运行时不进 m.workspaces，shutdownAll 的通用循环看不到
+// 它们 —— 不收尾的话 run goroutine 会在宿主已退出/目录已删之后继续写盘（测试里表现为
+// "directory not empty"，真机上是退出瞬间的丢字/半截快照）。
+func (m *manager) shutdownPlatformRuntimes() {
+	if m == nil {
+		return
+	}
+	w := m.platformWire()
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	wss := make([]*workspaceRuntime, 0, len(w.runtimes))
+	for _, ws := range w.runtimes {
+		wss = append(wss, ws)
+	}
+	w.runtimes = map[string]*workspaceRuntime{}
+	w.mu.Unlock()
+	for _, ws := range wss {
+		ws.mu.Lock()
+		items := make([]*bridgeSession, 0, len(ws.sessions))
+		for _, bs := range ws.sessions {
+			items = append(items, bs)
+		}
+		ws.sessions = map[string]*bridgeSession{}
+		ws.mu.Unlock()
+		for _, bs := range items {
+			stopSession(bs)
+			bs.runtime = nil
+		}
+		ws.stopMCPWatch()
+		ws.stopMCPHealth()
+		if ws.mcp != nil {
+			ws.mcp.Close()
+		}
+	}
+}
+
+// AdoptArtifactSession 是 platform.ArtifactSessionAdopter 的实现（P0）：
+// owner 投不进去时为产物开一个专属会话，把这次唤醒接住。
+//
+// 与 Ensure 的分工：Ensure 尊重既有 owner（OWNED_BY_OTHER 就让路），这里**故意**不理会
+// owner —— 走到这一步说明它已经不可达。实现全部交给 Service.EnsureForced：读 record →
+// 建会话 → Track/attach → registry 绑定 → Artifact{action:"adopt"}（daemon 因此把 owner
+// 写成这个会话）。adapter 再把返回的 session id 放进 wake.deliver 的应答，
+// daemon 据此 handOver —— 两条路都指向「下一次 wake 直接投这里」。
+func (m *manager) AdoptArtifactSession(ctx context.Context, artifactID, originSession, title string) (platform.SessionHandle, error) {
+	id := platform.ArtifactIDOf(artifactID)
+	if id == "" {
+		return platform.SessionHandle{}, &platform.Error{Code: platform.CodeInvalidArg, Msg: "adopt: not an artifact id: " + artifactID}
+	}
+	w := m.platformWire()
+	if w == nil {
+		return platform.SessionHandle{}, &platform.Error{Code: platform.CodeDown, Msg: "platform wire is not started"}
+	}
+	svc := w.currentService()
+	if svc == nil {
+		return platform.SessionHandle{}, &platform.Error{Code: platform.CodeStarting, Msg: "platform client is not ready"}
+	}
+	ref := platform.ArtifactRef{ID: id, Key: platform.ArtifactKeyOf(id), Title: title}
+	it, err := svc.EnsureForced(ctx, ref, originSession)
+	if err != nil {
+		return platform.SessionHandle{}, err
+	}
+	if it.SessionID == "" {
+		return platform.SessionHandle{}, &platform.Error{Code: platform.CodeUnknown, Msg: "adopt: EnsureForced returned an empty session"}
+	}
+	h := platform.SessionHandle{
+		ID:                it.SessionID,
+		PlatformWorkspace: it.Project,
+		CWD:               it.Root,
+		Title:             it.Title,
+		Key:               it.Key,
+	}
+	if h.PlatformWorkspace == "" {
+		h.PlatformWorkspace = it.Root
+	}
+	m.emitPlatformNotice(h, "adopted", "这个产物的原会话不可达，已开一个专属会话接手它的对话")
+	return h, nil
 }
 
 // ResumeArtifactSession 是 platform.SessionResumer 的实现：按 registry 的 sessionId

@@ -34,7 +34,16 @@ func newPlatformTestWire(t *testing.T, m *manager) *platformWire {
 	}
 	// 服务/adapter 只为命令面提供「有对象」的分支；Client=nil 时 view.open 会回
 	// PLATFORM_DOWN（正好覆盖 daemon 未就绪的失败形状）。
-	svc := platform.NewService(platform.ServiceOptions{Registry: reg, Home: home})
+	// 与 production 的 run() 同一套注入：Factory 必须有（Ensure/EnsureForced 靠它建会话），
+	// 其余三条是投递/注入/恢复。少注入一条，测出来的就不是线上形状。
+	svc := platform.NewService(platform.ServiceOptions{
+		Registry: reg,
+		Home:     home,
+		Factory:  m,
+		Deliver:  m.deliverPlatformTurn,
+		Inject:   m.injectPlatformInstructions,
+		Resume:   m.ResumeArtifactSession,
+	})
 	w.service = svc
 	w.adapter = platform.NewAdapter(platform.AdapterOptions{Sessions: svc})
 	m.platform = w

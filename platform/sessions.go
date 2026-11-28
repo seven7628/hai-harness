@@ -63,6 +63,26 @@ type UserTurn struct {
 	At     time.Time  `json:"at,omitempty"`
 }
 
+// ArtifactSessionAdopter 是可选能力（P0）：owner 投不进去时，为产物**开一个专属会话**
+// 承接这次唤醒。
+//
+// 为什么要有：daemon 只把 wake 投给产物 record 的 owner（创建它的会话）。owner 删了、
+// 在别的工作区、或来自别的机器时，投递只能入队 —— 没有任何人读，用户看到的就是
+// 「Ask HAI / 评论点了没反应」。开出来的会话要：登记 registry（下次 Resume 能找回）、
+// 尽量 session.attach（daemon 认识它），返回的 ID 由 adapter 填进 WakeResult.Session，
+// daemon 据此把产物 owner 迁过来。
+type ArtifactSessionAdopter interface {
+	AdoptArtifactSession(ctx context.Context, artifactID, originSession, title string) (SessionHandle, error)
+}
+
+// InboxDropper 是可选能力：把一条已入队的 turn 从离线队列里摘掉。
+//
+// P0 需要它：owner 不可达时 Deliver 会先 Enqueue，随后专属会话承接成功 —— 那份副本
+// 必须在 owner 的队列里删掉，否则 owner 下次 attach 会重复投递同一条评论。
+type InboxDropper interface {
+	DropQueued(sessionID, sourceID string) bool
+}
+
 // SessionService 是 adapter 需要的会话能力。*Service 是默认实现；
 // 测试/bridge 也可以直接实现它（adapter 只依赖接口）。
 type SessionService interface {
@@ -176,6 +196,20 @@ func (s *Service) setErr(err error) {
 //   - 其余（项目会话 owner / 未知）→ OWNED_BY_OTHER，不抢；项目会话由 bridge
 //     另外 attach 给 daemon（只为了 HAI 面板在线与评论投递），不进 registry。
 func (s *Service) Ensure(ctx context.Context, ref ArtifactRef, originSession string) (ArtifactSession, error) {
+	return s.ensure(ctx, ref, originSession, false)
+}
+
+// EnsureForced 与 Ensure 相同，但**跳过 owner 判定**：不看 record.owner，直接建/复用
+// 产物专属会话，并在建好后调一次 Artifact{action:"adopt"}（daemon 因此把 owner 写成它）。
+//
+// 用途只有一个（P0）：daemon 把 wake 投给 record.owner，而那个会话已经不可达（删了 /
+// 别的工作区 / 别的机器）—— 此时必须有一个新会话接住并把所有权拿过来，否则用户永远
+// 看到「Ask HAI 点了没反应」。正常打开产物仍然走 Ensure（尊重既有 owner）。
+func (s *Service) EnsureForced(ctx context.Context, ref ArtifactRef, originSession string) (ArtifactSession, error) {
+	return s.ensure(ctx, ref, originSession, true)
+}
+
+func (s *Service) ensure(ctx context.Context, ref ArtifactRef, originSession string, force bool) (ArtifactSession, error) {
 	if strings.TrimSpace(ref.ID) == "" {
 		return ArtifactSession{}, &Error{Code: CodeInvalidArg, Msg: "Ensure: empty artifact id"}
 	}
@@ -212,7 +246,7 @@ func (s *Service) Ensure(ctx context.Context, ref ArtifactRef, originSession str
 	if ref.Key == "" {
 		ref.Key = rec.Key
 	}
-	if rec.Owner != nil && rec.Owner.Session != "" {
+	if !force && rec.Owner != nil && rec.Owner.Session != "" {
 		owner := rec.Owner.Session
 		// 只认 registry 里的产物会话。**不能**用 s.Has(owner)：项目会话 owner 也会
 		// 被 attach（为了让 Shell 在线），把它绑进产物 registry 会让后续投递走
@@ -271,14 +305,22 @@ func (s *Service) Ensure(ctx context.Context, ref ArtifactRef, originSession str
 			return nil, err
 		}
 		// 平台给的 key 才是权威（可能与 ArtifactKeyOf(id) 不同，比如带版本后缀）。
-		platformKey, err := s.attach(ctx, h)
-		if err != nil {
-			s.Untrack(h.ID)
-			return nil, err
-		}
-		if platformKey != "" {
-			h.Key = platformKey
-			ref.Key = platformKey
+		//
+		// Client 为 nil（daemon 没连上 / 单测没有真连接）时不 attach、不 adopt：会话与
+		// registry 绑定照建，重连后由 restorePlatformSessions 补 attach。把 attach 的失败
+		// 当成"会话建不起来"会让产物在 daemon 抖动期间彻底不可用。
+		if s.opts.Client != nil {
+			platformKey, err := s.attach(ctx, h)
+			if err != nil {
+				s.Untrack(h.ID)
+				return nil, err
+			}
+			if platformKey != "" {
+				h.Key = platformKey
+				ref.Key = platformKey
+			}
+		} else {
+			s.setErr(&Error{Code: CodeDown, Msg: "attach skipped: platform client is nil（重连后补 attach）"})
 		}
 
 		it := s.opts.Registry.NewItem(ref.Key, h.ID, rec)
@@ -289,10 +331,13 @@ func (s *Service) Ensure(ctx context.Context, ref ArtifactRef, originSession str
 			return nil, err
 		}
 		// adopt 失败不吞：registry 已保留，返回可重试错误（下次 Ensure 会再试）。
-		if err := s.adopt(ctx, ref.Key, h); err != nil {
-			return nil, err
+		// adopt 同时是把 owner 写成这个会话的唯一一步（daemon 的 Artifact{action:"adopt"}）。
+		if s.opts.Client != nil {
+			if err := s.adopt(ctx, ref.Key, h); err != nil {
+				return nil, err
+			}
+			s.markInjected(h.ID, ref.Key)
 		}
-		s.markInjected(h.ID, ref.Key)
 		return it, nil
 	})
 	if err != nil {
@@ -319,6 +364,12 @@ func (s *Service) ensureReady(ctx context.Context, it Item) error {
 		return nil
 	}
 	if s.isInjected(it.SessionID, it.Key) {
+		return nil
+	}
+	if s.opts.Client == nil {
+		// 没有连接（daemon 抖动 / 单测）：adopt 无处可发。会话本身可用，下一次 Ensure
+		//（连上之后）会补这一次向 daemon 的认领。
+		s.setErr(&Error{Code: CodeDown, Msg: "adopt skipped: platform client is nil（重连后补）"})
 		return nil
 	}
 	if err := s.adopt(ctx, it.Key, s.handleFor(it)); err != nil {
@@ -616,6 +667,27 @@ func (s *Service) Enqueue(sessionID string, turn UserTurn) {
 }
 
 // Pending 返回离线队列长度。
+// DropQueued 见 InboxDropper：按 source id 摘掉一条离线 turn。
+func (s *Service) DropQueued(sessionID, sourceID string) bool {
+	if sessionID == "" || sourceID == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q := s.inbox[sessionID]
+	for i, t := range q {
+		if t.Source.ID != sourceID {
+			continue
+		}
+		s.inbox[sessionID] = append(append([]UserTurn{}, q[:i]...), q[i+1:]...)
+		if len(s.inbox[sessionID]) == 0 {
+			delete(s.inbox, sessionID)
+		}
+		return true
+	}
+	return false
+}
+
 func (s *Service) Pending(sessionID string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

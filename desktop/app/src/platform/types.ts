@@ -58,6 +58,17 @@ export interface PlatformApi {
   sessions: () => Promise<PlatformReply<{ items: unknown[] }>>
   theme: (p: { scheme: 'dark' | 'light'; accent?: string; vars?: Record<string, string> }) => Promise<PlatformReply>
   libraryList: () => Promise<PlatformReply<{ items: LibraryItem[] }>>
+  /**
+   * 这个产物的对话放哪个会话（P1）：daemon 的 Ask/评论只投给产物 record 的 owner，
+   * owner 就是创建它的会话。artifact = 建/复用产物专属会话并 adopt（daemon 改 owner）；
+   * owner = 回到产出它的会话。
+   */
+  sessionPick: (p: {
+    artifactId: string
+    mode?: 'artifact' | 'owner'
+    title?: string
+    sessionId?: string
+  }) => Promise<PlatformReply<{ sessionId: string; title: string; workspace: string; mode: string }>>
   onEvent: (cb: (e: PlatformEvent) => void) => () => void
 }
 

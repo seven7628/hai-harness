@@ -114,6 +114,9 @@ func testManagerWithDataDir(t *testing.T, dataDir string) (*manager, *syncBuf) {
 		// Hub 智能体运行态不在 m.workspaces 里（刻意分开登记），单独收尾：
 		// 否则 DM 会话的 run goroutine 会在 TempDir 清理后继续写盘（directory not empty）。
 		m.shutdownHubRuntimes()
+		// 产物会话的运行时同样不在 m.workspaces 里（platformWire.runtimes）：不收尾，
+		// run goroutine 会在 TempDir 清理后继续写 record（directory not empty）。
+		m.shutdownPlatformRuntimes()
 		// 插件虚拟 Project 同样不在 m.workspaces 里（pluginRuntimes），单独收尾：
 		// 否则虚拟 home/sessions 里的 record 提交与 block 回收会在 TempDir 清理后继续写。
 		m.closePluginRuntimes()

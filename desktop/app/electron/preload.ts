@@ -277,6 +277,9 @@ const api = {
     sessions: () => ipcRenderer.invoke('platform:sessions'),
     theme: (p: { scheme: 'dark' | 'light'; accent?: string; vars?: Record<string, string> }) => ipcRenderer.invoke('platform:theme', p),
     libraryList: () => ipcRenderer.invoke('platform:library:list'),
+    // P1：这个产物的对话放哪个会话（artifact = 专属会话 / owner = 产出它的会话）。
+    sessionPick: (p: { artifactId: string; mode?: 'artifact' | 'owner'; title?: string; sessionId?: string }) =>
+      ipcRenderer.invoke('platform:session-pick', p) as Promise<{ ok: boolean; code?: string; error?: string; data?: { sessionId: string; title: string; workspace: string; mode: string } }>,
     onEvent: (cb: (e: PlatformEventWire) => void) => {
       const listener = (_event: unknown, payload: PlatformEventWire) => cb(payload)
       ipcRenderer.on('platform:event', listener as never)

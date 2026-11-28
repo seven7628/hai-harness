@@ -379,6 +379,28 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
       ? (ctxTab.path.startsWith('/') ? ctxTab.path : `${workspace ?? ''}/${ctxTab.path}`)
       : ''
   const ctxClose = (id: string) => { closeTab(id); setCtx(null) }
+  // 产物标签的「对话会话」：daemon 的 Ask/评论只投给产物 record 的 owner，而 owner 是
+  // 创建它的那个会话 —— 用户想隔离对话（产物专属会话）或回到项目上下文时，从这里切。
+  // 两个方向都走 platform_session_pick（bridge 侧 adopt，daemon 因此改 owner）。
+  const ctxPickSession = async (mode: 'artifact' | 'owner') => {
+    const tab = ctxTab
+    setCtx(null)
+    if (tab?.kind !== 'web' || !tab.artifactId) return
+    const p = bridge?.platform
+    if (!p?.sessionPick) {
+      showToast(t('artifact.session.unsupported'), 'error')
+      return
+    }
+    const r = await p.sessionPick({ artifactId: tab.artifactId, mode, title: tab.title ?? '' })
+    if (!r.ok || !r.data?.sessionId) {
+      // 「产出它的会话」可能根本没有（产物来自别的机器/已删会话）——说清楚该用哪种模式。
+      showToast(mode === 'owner' ? t('artifact.session.ownerMissing') : (r.error ?? t('artifact.session.failed')), 'error')
+      return
+    }
+    const name = r.data.title || r.data.sessionId
+    showToast(t(mode === 'owner' ? 'artifact.session.nowOwner' : 'artifact.session.nowArtifact').replace('{name}', name), 'ok')
+  }
+
   // 预览没有工具条（见 WebTab 的注释）→ 刷新收进右键菜单；用 embedReloadTarget 只刷**这个**
   // 标签的页面（不是激活视图：右键的标签可能不是当前激活的那个）。
   //
@@ -905,6 +927,17 @@ export default function RightPanel({ maximized = false }: { maximized?: boolean 
                   没有 path 的 file 标签（缺省面板）没有「内容」可刷，就不给这一项。 */}
               {(ctxTab.kind === 'web' || (ctxTab.kind === 'file' && !!ctxTab.path)) && (
                 <button className="ctx-item" role="menuitem" data-ctx-refresh="1" onClick={ctxRefresh}>{t('browser.menu.refresh')}</button>
+              )}
+              {ctxTab.kind === 'web' && ctxTab.artifactId && (
+                <>
+                  <div className="ctx-sep" />
+                  <button className="ctx-item" role="menuitem" data-ctx-session="artifact" onClick={() => void ctxPickSession('artifact')}>
+                    {t('artifact.session.pickArtifact')}
+                  </button>
+                  <button className="ctx-item" role="menuitem" data-ctx-session="owner" onClick={() => void ctxPickSession('owner')}>
+                    {t('artifact.session.pickOwner')}
+                  </button>
+                </>
               )}
               {ctxPath && (
                 <>

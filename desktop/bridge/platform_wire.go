@@ -35,6 +35,10 @@ const (
 	cmdPlatformGoto     Command = "platform_goto"
 	cmdPlatformSetTheme Command = "platform_set_theme"
 	cmdPlatformSessions Command = "platform_sessions"
+	// cmdPlatformSessionPick 选「这个产物的对话在哪个会话」（P1）：
+	// mode=artifact 建/复用产物专属会话并 adopt（daemon 把 owner 写成它）；
+	// mode=owner 回到产出它的会话（不抢 owner）。见 platformCmdSessionPick。
+	cmdPlatformSessionPick Command = "platform_session_pick"
 )
 
 // platformWire 是 manager 持有的平台接线状态（字段读写都走 mu；连接状态用 atomic
@@ -153,6 +157,9 @@ func (m *manager) stopPlatform() {
 	}
 	w.cancel()
 	w.stopOnce.Do(func() { close(w.stopCh) })
+	// 产物会话的 run goroutine 不随 workspace 关闭而停（产物运行时不进 m.workspaces）：
+	// 在关客户端之前先收尾，落 checkpoint / 停写。
+	m.shutdownPlatformRuntimes()
 	w.mu.Lock()
 	cl := w.client
 	w.mu.Unlock()
@@ -302,6 +309,12 @@ func (w *platformWire) install(cl *platform.Client, svc *platform.Service, a *pl
 	w.mu.Unlock()
 }
 
+func (w *platformWire) currentService() *platform.Service {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.service
+}
+
 func (w *platformWire) currentClient() *platform.Client {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -405,6 +418,8 @@ func (m *manager) dispatchPlatformCommands(c command) bool {
 		m.platformCmdSetTheme(c)
 	case cmdPlatformSessions:
 		m.platformCmdSessions(c)
+	case cmdPlatformSessionPick:
+		m.platformCmdSessionPick(c)
 	default:
 		return false
 	}
@@ -568,13 +583,97 @@ func (m *manager) platformCmdSetTheme(c command) {
 	m.resp(c, true, "", map[string]any{"ok": true})
 }
 
+// platformCmdSessionPick 切换/确认「这个产物的对话在哪个会话」（P1）。
+//
+// 为什么需要显式命令：daemon 只把 wake 投给 record.owner，而「谁的会话」是用户的选择 ——
+// 产物可能产自项目会话，也可能出自别的会话/别的机器；用户想隔离对话时应该能给它开一个
+// 专属会话，想回到项目上下文时也能切回来。两条路都用 Artifact{action:"adopt"} 把 owner
+// 写成目标会话（daemon 的官方移交方式），下一次 Ask/评论就投到那里。
+//
+// 入参：{artifact_id, mode: "artifact" | "owner"}；回 {session_id, title, workspace, mode}。
+func (m *manager) platformCmdSessionPick(c command) {
+	key := strings.TrimSpace(str(c.Payload, "artifact_id"))
+	mode := strings.TrimSpace(str(c.Payload, "mode"))
+	if mode == "" {
+		mode = "artifact"
+	}
+	if key == "" {
+		m.respCode(c, false, "artifact_id 为空", string(platform.CodeInvalidArg), nil)
+		return
+	}
+	id := platform.ArtifactIDOf(key)
+	if id == "" {
+		m.respCode(c, false, "不是合法的产物 id/key: "+key, string(platform.CodeInvalidArg), nil)
+		return
+	}
+	w := m.platformWire()
+	if w == nil {
+		m.respCode(c, false, "平台客户端未就绪", string(platform.CodeStarting), nil)
+		return
+	}
+	svc := w.currentService()
+	if svc == nil {
+		m.respCode(c, false, "平台客户端未就绪", string(platform.CodeStarting), nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	origin := strings.TrimSpace(str(c.Payload, "session_id"))
+	switch mode {
+	case "artifact":
+		h, err := m.AdoptArtifactSession(ctx, id, origin, strings.TrimSpace(str(c.Payload, "title")))
+		if err != nil {
+			m.platformReplyErr(c, err)
+			return
+		}
+		m.resp(c, true, "", map[string]any{
+			"session_id": h.ID, "title": h.Title, "workspace": h.PlatformWorkspace, "mode": mode,
+		})
+	case "owner":
+		rec, err := svc.Record(ctx, platform.ArtifactRef{ID: id, Key: platform.ArtifactKeyOf(id)})
+		if err != nil {
+			m.platformReplyErr(c, err)
+			return
+		}
+		owner := ""
+		if rec.Owner != nil {
+			owner = strings.TrimSpace(rec.Owner.Session)
+		}
+		if owner == "" {
+			m.respCode(c, false, "这个产物没有产出它的会话（可以在产物页为它开一个专属会话）", string(platform.CodeNotFound), nil)
+			return
+		}
+		// 与打开产物时同一条路径：owner 不在内存里就冷恢复，再 attach 给 daemon。
+		sid := m.attachArtifactOwner(ctx, id)
+		if sid == "" {
+			sid = owner
+		}
+		m.resp(c, true, "", map[string]any{
+			"session_id": sid, "title": rec.Title, "workspace": rec.Project, "mode": mode,
+		})
+	default:
+		m.respCode(c, false, "mode 只支持 artifact / owner: "+mode, string(platform.CodeInvalidArg), nil)
+	}
+}
+
 // platformCmdSessions 返回 registry 条目（左栏「产物」组的数据源）。
 func (m *manager) platformCmdSessions(c command) {
 	items := []platform.Item{}
-	if w := m.platformWire(); w != nil && w.registry != nil {
-		items = w.registry.All()
+	live := []string{}
+	if w := m.platformWire(); w != nil {
+		if w.registry != nil {
+			items = w.registry.All()
+		}
+		// live = 这一端此刻真的挂着的会话（产物会话 + 为投递而 attach 的 owner 项目会话）。
+		// 库列表用它把 owner 的「在线/离线」标出来：daemon 只把 Ask/评论投给 owner，
+		// 用户看不到它是否可达就只能盲点。
+		if svc := w.currentService(); svc != nil {
+			for _, h := range svc.Live() {
+				live = append(live, h.ID)
+			}
+		}
 	}
-	m.resp(c, true, "", map[string]any{"items": items})
+	m.resp(c, true, "", map[string]any{"items": items, "live": live})
 }
 
 // platformSleep 是可 ctx 取消的 sleep（false = ctx 已结束）。

@@ -196,6 +196,16 @@
   opacity: 0.6;
 }
 
+/* 对话归属（P1）：在线用竹子色点，离线降为灰但**不隐藏** —— 单靠颜色表达状态是
+   可访问性红线，所以文字本身就说「在线/离线」，这里只补一层颜色。 */
+.library-card__owner {
+  color: var(--bamboo);
+}
+
+.library-card__owner--offline {
+  color: var(--ink-3);
+}
+
 .library-card__entry {
   overflow: hidden;
   text-overflow: ellipsis;

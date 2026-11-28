@@ -18,6 +18,7 @@ import {
   type PlatformViewEvent,
   type SavedState,
 } from './artifact-view'
+import type { LibraryItem } from './library-index'
 import { daemonFilePath, ensureDaemon, getDaemonState, readDaemonFile } from './supervisor'
 import { uploadArtifactThumbnail } from './thumb-upload'
 
@@ -33,7 +34,8 @@ export interface PlatformIpcDeps {
   bridgeRequest: (type: string, payload?: Record<string, unknown>, timeoutMs?: number) => Promise<BridgeReply>
   send: (channel: string, payload: unknown) => void
   home: () => string
-  listLibrary: () => Promise<unknown[]>
+  /** 库扫描结果（library-index 的 LibraryItem[]；ipc 层只回填 owner 的 live）。 */
+  listLibrary: () => Promise<LibraryItem[]>
 }
 
 let deps: PlatformIpcDeps | null = null
@@ -419,6 +421,33 @@ export function registerPlatformIpc(): void {
     return r.ok ? { ok: true, data: r.data } : fail(r.code ?? 'BRIDGE_DOWN', r.error ?? 'bridge failed')
   })
 
+  // 选「这个产物的对话在哪个会话」（P1）：mode=artifact 建/复用产物专属会话并把它
+  // adopt 成 owner；mode=owner 回到产出它的会话。都是 bridge 直发命令（回执带 session_id）。
+  ipcMain.handle('platform:session-pick', async (_e, raw: unknown) => {
+    const p = raw as { artifactId?: unknown; mode?: unknown; title?: unknown; sessionId?: unknown }
+    const id = typeof p?.artifactId === 'string' ? p.artifactId.trim() : ''
+    if (!id) return fail('INVALID_ARG', 'artifactId 为空')
+    const mode = p?.mode === 'owner' ? 'owner' : 'artifact'
+    if (FAKE) return { ok: true, data: { sessionId: 's-fake', title: p?.title ?? '', mode } }
+    const r = await d.bridgeRequest('platform_session_pick', {
+      artifact_id: id,
+      mode,
+      ...(typeof p?.title === 'string' && p.title ? { title: p.title } : {}),
+      ...(typeof p?.sessionId === 'string' && p.sessionId ? { session_id: p.sessionId } : {}),
+    }, 20_000)
+    if (!r.ok) return fail(r.code ?? 'BRIDGE_DOWN', r.error ?? 'bridge failed')
+    const data = (r.data ?? {}) as Record<string, unknown>
+    return {
+      ok: true,
+      data: {
+        sessionId: typeof data.session_id === 'string' ? data.session_id : '',
+        title: typeof data.title === 'string' ? data.title : '',
+        workspace: typeof data.workspace === 'string' ? data.workspace : '',
+        mode: typeof data.mode === 'string' ? data.mode : mode,
+      },
+    }
+  })
+
   ipcMain.handle('platform:theme', async (_e, raw: unknown) => {
     const p = raw as { scheme?: unknown; accent?: unknown; vars?: unknown }
     const scheme = p?.scheme === 'light' ? 'light' : 'dark'
@@ -432,7 +461,19 @@ export function registerPlatformIpc(): void {
 
   ipcMain.handle('platform:library:list', async () => {
     try {
-      return { ok: true, data: { items: await d.listLibrary() } }
+      const items = await d.listLibrary()
+      // owner 的「在线/离线」由 bridge 回填（扫描只读磁盘，恒 false —— 见 library-index 的注释）。
+      // 拿不到 live 列表就保持 false：宁可显示离线，也不给一个假的绿点。
+      const live = new Set<string>()
+      try {
+        const r = await d.bridgeRequest('platform_sessions', {}, 5_000)
+        const list = (r.data as { live?: unknown } | undefined)?.live
+        if (Array.isArray(list)) for (const id of list) if (typeof id === 'string') live.add(id)
+      } catch { /* 列表降级：owner 全部按离线显示 */ }
+      return {
+        ok: true,
+        data: { items: items.map((it) => (it.owner ? { ...it, owner: { ...it.owner, live: live.has(it.owner.session) } } : it)) },
+      }
     } catch (e) {
       return fail('LIBRARY_SCAN_FAILED', (e as Error).message)
     }
