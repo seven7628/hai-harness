@@ -194,3 +194,56 @@ func TestPlatformSessionPickOwnerModeResumesProjectSession(t *testing.T) {
 		t.Fatalf("session_id = %v, want %s", data["session_id"], bs.id)
 	}
 }
+
+// 产物会话必须能像普通会话一样被「打开」（P1.5 的地基）：
+// 渲染层切会话走 new_session {id}，它以前只按 workspace 找 runtime —— 产物会话拿不到
+// workspace 就会被当成"新建空会话"，或者干脆报「workspace 为空」。
+func TestNewSessionResolvesArtifactSessionByID(t *testing.T) {
+	m, buf := testManager(t)
+	w := newPlatformTestWire(t, m)
+	root := t.TempDir()
+	seedArtifactRecord(t, w.home, "art_open01", root, "可打开的产物")
+	h, err := m.AdoptArtifactSession(context.Background(), "art_open01", "s-owner-gone", "可打开的产物")
+	if err != nil {
+		t.Fatalf("AdoptArtifactSession: %v", err)
+	}
+	if err := m.deliverPlatformTurn(context.Background(), h, platform.UserTurn{Text: "[Open Artifact] wake\n\n```text\n你好\n```", Owner: true}); err != nil {
+		t.Fatalf("deliverPlatformTurn: %v", err)
+	}
+
+	// 渲染层不知道产物根（也不该知道）：只带 id。
+	m.dispatch(cmd(81, "new_session", map[string]any{"id": h.ID}))
+	resp := firstCommandResponse(readLines(buf))
+	if resp == nil || resp["ok"] != true {
+		t.Fatalf("new_session(artifact session) = %v（产物会话必须能按 id 打开）", resp)
+	}
+	data, _ := resp["data"].(map[string]any)
+	if got, _ := data["workspace"].(string); got != root {
+		t.Fatalf("workspace = %q, want 产物根 %q（前端据此把 sid 钉在正确的归属上）", got, root)
+	}
+	if got, _ := data["session_id"].(string); got != h.ID {
+		t.Fatalf("session_id = %q, want %q", got, h.ID)
+	}
+	if live, _ := data["live"].(bool); !live {
+		t.Fatalf("live = false，内存里明明装配着（冷/热判定错了会让前端丢掉运行态）")
+	}
+}
+
+// workspace 直接给产物根时也要落到产物运行时，而不是为它造一个新项目运行时
+// （否则「打开产物会话」会凭空多出一个工作区，历史还是空的）。
+func TestRuntimeResolvesArtifactRoot(t *testing.T) {
+	m, _ := testManager(t)
+	w := newPlatformTestWire(t, m)
+	root := t.TempDir()
+	seedArtifactRecord(t, w.home, "art_open02", root, "根即工作区")
+	if _, err := m.AdoptArtifactSession(context.Background(), "art_open02", "s-owner-gone", "根即工作区"); err != nil {
+		t.Fatalf("AdoptArtifactSession: %v", err)
+	}
+	ws := m.runtime(root)
+	if ws == nil || ws.kind != runtimeArtifact {
+		t.Fatalf("m.runtime(产物根) = %+v, want runtimeArtifact（否则会造出一个空的项目运行时）", ws)
+	}
+	if ws.path != root {
+		t.Fatalf("runtime.path = %q, want %q", ws.path, root)
+	}
+}

@@ -69,7 +69,8 @@ type platformWire struct {
 	adapter  *platform.Adapter
 	service  *platform.Service
 	lastErr  string
-	runtimes map[string]*workspaceRuntime // artifactID → runtimeArtifact 运行时
+	runtimes      map[string]*workspaceRuntime // artifactID → runtimeArtifact 运行时
+	runtimeByRoot map[string]*workspaceRuntime // 产物根 → 同一个运行时（m.runtime 的判据）
 	// sessionRoots = sessionID → 产物根（agent.wrote 的「只上报产物根下路径」判据）。
 	sessionRoots map[string]string
 	// injected 是我们这一侧的 adopt 注入去重（platform.Service 已按 session+key

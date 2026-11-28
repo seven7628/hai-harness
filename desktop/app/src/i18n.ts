@@ -385,6 +385,7 @@ const zh: Record<string, string> = {
   'left.noSessions': '暂无会话',
   // 插件分组（虚拟 Project，docs/creator-mode-v0.1/09-agent-bridge.md §9）：
   // 两个子组只在「同时存在已安装与已卸载」时才带标题（只有一组时分组头已够）。
+  'left.artifactSessions': '产物会话',
   'left.plugins': '插件',
   'left.pluginsInstalled': '已安装',
   'left.pluginsUninstalled': '未安装',
@@ -2761,6 +2762,7 @@ const en: Record<string, string> = {
   'left.newFolder': 'New Folder…',
   'left.noProjects': 'No workspaces',
   'left.noSessions': 'No sessions',
+  'left.artifactSessions': 'Artifact sessions',
   'left.plugins': 'Plugins',
   'left.pluginsInstalled': 'Installed',
   'left.pluginsUninstalled': 'Not installed',

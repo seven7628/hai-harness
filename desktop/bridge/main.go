@@ -2040,6 +2040,16 @@ func (m *manager) runtime(path string) *workspaceRuntime {
 		}
 		return m.pluginRuntimes[id]
 	}
+	// 产物根（P1.5）：产物会话的运行时不在 m.workspaces 里，但它自己的根就是它的工作区。
+	// 不在这里命中，按 workspace 走的命令会为产物根造一个**新的项目运行时**（历史为空）。
+	if w := m.platformWire(); w != nil {
+		w.mu.Lock()
+		ws := w.runtimeByRoot[path]
+		w.mu.Unlock()
+		if ws != nil {
+			return ws
+		}
+	}
 	// 随包技能同步（2026-09 起）：内置技能集合目录下的每个技能子目录 → ~/.agents/skills/<name>
 	//（按 frontmatter version 决定是否覆盖用户副本）。集合：视觉/UI（GO_CODE_VISUAL_SKILLS_DIR）、
 	// CreateMode（GO_CODE_CREATE_MODE_SKILLS_DIR）。
@@ -3021,15 +3031,22 @@ func (m *manager) dispatch(c command) {
 		m.resp(c, true, "", m.traceData(ws, sid, str(c.Payload, "run_id"), limit, wantLatest))
 
 	case "new_session":
-		if ws == "" {
-			m.resp(c, false, "workspace 为空", nil)
-			return
-		}
 		// 恢复会话用 id（历史协议）；兼容只传 session_id 的客户端（手机端早期版本
 		// 传错字段时会被当成"新建"，用户每点一次历史会话就多一个 New Chat）。
 		id := str(c.Payload, "id")
 		if id == "" {
 			id = str(c.Payload, "session_id")
+		}
+		// 产物会话（P1.5）：它的运行时不在 m.workspaces 里，调用方（渲染层/手机）通常
+		// 只知道 session id —— 按 id 就能定出它的工作区（产物根），不该要求它知道路径。
+		if ws == "" && id != "" {
+			if bs := m.platformSessionByID(id); bs != nil {
+				ws = bs.workspace
+			}
+		}
+		if ws == "" {
+			m.resp(c, false, "workspace 为空", nil)
+			return
 		}
 		if id == "" {
 			id = m.genID()

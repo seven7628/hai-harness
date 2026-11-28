@@ -55,7 +55,7 @@ export interface PlatformApi {
   reopen: (tabId: string) => Promise<PlatformReply<{ viewId?: string }>>
   /** 采用 daemon 已发起的 view（host.open/重连）：不再调 view.open，直接用它的 ticket。 */
   adopt: (p: { tabId: string; artifactId: string; viewId: string; embedUrl: string; title?: string }) => Promise<PlatformReply<{ viewId: string; title?: string }>>
-  sessions: () => Promise<PlatformReply<{ items: unknown[] }>>
+  sessions: () => Promise<PlatformReply<{ items: PlatformSessionItem[]; live?: string[] }>>
   theme: (p: { scheme: 'dark' | 'light'; accent?: string; vars?: Record<string, string> }) => Promise<PlatformReply>
   libraryList: () => Promise<PlatformReply<{ items: LibraryItem[] }>>
   /**
@@ -70,6 +70,21 @@ export interface PlatformApi {
     sessionId?: string
   }) => Promise<PlatformReply<{ sessionId: string; title: string; workspace: string; mode: string }>>
   onEvent: (cb: (e: PlatformEvent) => void) => () => void
+}
+
+/**
+ * 平台 registry 的一项（`platform_sessions` 的数据源）：产物 ↔ 会话绑定。
+ * 左栏「产物会话」组按它渲染；title 是**产物标题**（不是会话标题）。
+ */
+export interface PlatformSessionItem {
+  artifactId: string
+  key: string
+  sessionId: string
+  title: string
+  type?: string
+  root: string
+  project?: string
+  originSessionId?: string
 }
 
 export interface LibraryItem {

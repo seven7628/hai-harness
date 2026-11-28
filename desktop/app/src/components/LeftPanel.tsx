@@ -11,7 +11,14 @@ import { isVirtualProject, pluginProjectLabel, realProjects, splitPluginProjects
 import PluginAssetIcon from '../surfaces/PluginAssetIcon'
 import { isPluginAssetPath } from '../surfaces/pluginAsset'
 import { useT } from '../i18n'
+import { bridge } from '../lib/bridge'
 import './left-panel.css'
+
+/** 路径最后一段（产物会话行右侧的归属名；空/根路径给空串）。 */
+function basenameOf(p: string): string {
+  const parts = String(p ?? '').split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] ?? ''
+}
 import { AgentTree } from './AgentTree'
 import { Bot } from './icons'
 import { useHubStore } from '../hub/useHubStore'
@@ -114,6 +121,19 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
   const [groups, setGroups] = useState<Record<string, boolean>>(() => singleOpenGroup(loadLeftPanelState().groups))
   useEffect(() => { saveLeftPanelState({ groups }) }, [groups])
   const toggleGroup = (id: string): void => setGroups((g) => toggleGroupAccordion(g, id))
+  // 产物会话（P1.5）：平台 registry「产物 → 会话」。拉取失败保留旧值（不闪）；
+  // mount 时一次 + 展开该组时再拉 + 平台事件（新产物/新会话）到了再拉。
+  const artifactSessions = useAppStore((s) => s.artifactSessions)
+  const refreshArtifactSessions = useAppStore((s) => s.refreshArtifactSessions)
+  const openArtifactSession = useAppStore((s) => s.openArtifactSession)
+  useEffect(() => { void refreshArtifactSessions() }, [refreshArtifactSessions])
+  useEffect(() => {
+    const off = bridge?.platform?.onEvent((e) => {
+      // notice 是「owner 不可达、已开专属会话」那类事件的通道；library:changed 是新产物。
+      if (e.type === 'library:changed' || e.type === 'notice') void refreshArtifactSessions()
+    })
+    return () => off?.()
+  }, [refreshArtifactSessions])
   const toggleSessionPin = useAppStore((s) => s.toggleSessionPin)
   // 「添加工作区」下拉展开
   const [addOpen, setAddOpen] = useState(false)
@@ -374,6 +394,46 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
                 ))}
               </div>
             )}
+            </RailGroup>
+          )}
+          {/* —— 产物会话（P1.5）——
+              daemon 的 Ask/评论只投给产物 record 的 owner；owner 不可达时由产物专属会话接手，
+              那些会话不在任何项目里 —— 不在这儿列出来，用户就无处进入这个对话。
+              与插件同构：一个分组头 + 内容区自己滚（AGENTS §4 第 5 条），不吃工作区的高度。 */}
+          {artifactSessions.length > 0 && (
+            <RailGroup
+              title={t('left.artifactSessions')}
+              count={artifactSessions.length}
+              accent
+              open={groups.artifactSessions === true}
+              onToggle={() => {
+                const next = groups.artifactSessions !== true
+                toggleGroup('artifactSessions')
+                if (next) void refreshArtifactSessions()
+              }}
+            >
+              <div className="plugin-projects">
+                {artifactSessions.map((it) => {
+                  const active = it.sessionId === activeSessionId
+                  const label = it.title || it.artifactId
+                  return (
+                    <div
+                      key={it.sessionId}
+                      className={`session-item ${active ? 'active' : ''}`}
+                      title={`${label}\n${it.root}`}
+                      data-artifact-session={it.sessionId}
+                      onClick={() => {
+                        exitHub()
+                        openArtifactSession(it.sessionId, it.root)
+                      }}
+                    >
+                      <span className={`dot ${active ? 'active' : 'done'}`} />
+                      <span className="session-title">{label}</span>
+                      {it.project ? <span className="session-ws">{basenameOf(it.project)}</span> : null}
+                    </div>
+                  )
+                })}
+              </div>
             </RailGroup>
           )}
           <div className="left-head">

@@ -91,6 +91,13 @@ func (w *platformWire) artifactRuntime(m *manager, ref platform.ArtifactRef) (*w
 		return old, nil
 	}
 	w.runtimes[key] = ws
+	if w.runtimeByRoot == nil {
+		w.runtimeByRoot = map[string]*workspaceRuntime{}
+	}
+	// 产物根也是这个运行时的"工作区"：m.runtime(root) 必须命中它，否则任何按 workspace
+	// 走的命令（new_session / ask / interrupt…）都会为产物根**另造**一个项目运行时 ——
+	// 历史读不到，还会凭空多出一个工作区。
+	w.runtimeByRoot[root] = ws
 	w.mu.Unlock()
 	return ws, nil
 }

@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { getTransport } from '../transport'
 import type { RightLayout } from '../lib/layout'
+import type { PlatformSessionItem } from '../platform/types'
 import { afterDrag, collapse as layoutCollapse, expand as layoutExpand, normalizeLayout } from '../lib/layout'
 import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, OfficeKitStatus, HubConversationSettings } from '../transport/types'
 import type { AnyEvent, BridgeCommand } from './events'
@@ -3780,6 +3781,15 @@ export interface AppState {
   focusAgent(f?: AgentFocus): void
   // —— 右侧栏标签（阶段 1，docs/RIGHT_PANEL_TABS_PLAN.md）——
   openTab(spec: TabSpec, opts?: { activate?: boolean }): string // 打开或激活（阶段 1 幂等键 = kind）；返回标签 id
+  /**
+   * 产物会话（P1.5）：平台 registry 里「产物 → 会话」的绑定。左栏「产物会话」组用它渲染；
+   * title 是**产物标题**，root 是产物根（也是这个会话的 workspace）。
+   */
+  artifactSessions: PlatformSessionItem[]
+  /** 重新拉一次产物会话列表（打开产物 / 左栏展开该组时）。失败保留旧值，不清空（不闪）。 */
+  refreshArtifactSessions: () => Promise<void>
+  /** 打开某个产物的对话会话：把归属钉在产物根上，再走普通会话切换（new_session 带 workspace）。 */
+  openArtifactSession: (sessionId: string, root: string) => void
   openPlatformArtifactTab(item: { id: string; key: string; title: string; type: string }, opts?: { placement?: 'panel' | 'workspace' }): string
   /** Agent host.open / daemon 重连：ticket 已由平台签好，采用它而不是再 view.open。 */
   adoptPlatformArtifact(e: { type: 'open' | 'activate' | 'reopen'; artifactId: string; viewId?: string; embedUrl?: string; title?: string }): void
@@ -10952,7 +10962,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 虚拟 Project（插件，§4.5）：归属先落地 —— send() 同步读 sessionOwnerPath，
     // 下面那条 new_session 因此即使在 workspace 还没切换时也投到插件 home。
     const project = s.projects.find((p) => p.path === path)
-    const virtual = isVirtualProject(project) || isPluginProjectPath(path)
+    // 产物根不是项目：它没有 projects 条目，但会话的运行时就是它（bridge 的 m.runtime(root)
+    // 命中 runtimeArtifact）。当成虚拟工作区处理 = new_session 带上 workspace、不叠项目层技能。
+    const artifactScope = get().artifactSessions.some((x) => x.root === path)
+    const virtual = isVirtualProject(project) || isPluginProjectPath(path) || artifactScope
     if (virtual) setSessionOwnerPath(id, path)
     // 从真实项目切进插件项目：上一个项目里「无会话时的输入」不能带进插件会话
     //（那是用户在那个项目里打的字，flush 进插件会话就是跨项目误投）。
@@ -12495,6 +12508,22 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 所有订阅者白跑一轮通知（WebTab 的可见性 effect 也挂在同一个值上）。
   setPanelMenuOpen: (open) => set((s) => (s.panelMenuOpen === open ? {} : { panelMenuOpen: open })),
   setPreviewEmbedActive: (on) => set((s) => (s.previewEmbedActive === on ? {} : { previewEmbedActive: on })),
+  artifactSessions: [],
+  refreshArtifactSessions: async () => {
+    const p = bridge?.platform
+    if (!p) return
+    const r = await p.sessions().catch(() => null)
+    if (!r?.ok) return
+    const items = Array.isArray(r.data?.items) ? r.data!.items : []
+    // 只认有 sessionId 的项：没有会话的产物不进「会话」组（它仍然在产物页里）。
+    set({ artifactSessions: items.filter((x) => x && typeof x.sessionId === 'string' && x.sessionId) })
+  },
+  openArtifactSession: (sessionId, root) => {
+    const sid = String(sessionId ?? '')
+    if (!sid) return
+    if (root) setSessionOwnerPath(sid, root)
+    get().setActiveSession(sid, root || get().workspace)
+  },
   openPlatformArtifactTab: (item, opts) => {
     const id = get().openTab({
       kind: 'web',

@@ -74,7 +74,9 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
    **orthogonal** to collapse — collapsing and re-expanding must not reset it. (Both used to be component
    state; a reload lost them.)
 5. **A new object type is a collapsible group, not a new vertical section.** This is the single rule that
-   keeps the rail from growing unboundedly.
+   keeps the rail from growing unboundedly. 现有折叠组：`插件`（虚拟 Project）、`产物会话`（平台 registry 里
+   「产物 → 会话」的绑定，标题用**产物标题**；行点击 = 打开该会话，归属钉在产物根上）。两组都走
+   `RailGroup`（分组头 + 内容区自滚），**同一时间只开一个**（手风琴，`singleOpenGroup`）。
 6. **Keyboard/browse:** the tree is `role=tree` with `aria-expanded`; ↑↓ move, ←→ collapse/expand,
    Home/End jump. Session switching is a high-frequency action; mouse-only is a regression.
 7. **The workspace tree is the rail's root content — upper drawers give way.** Plugin / artifact-session
