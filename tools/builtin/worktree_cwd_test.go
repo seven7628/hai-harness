@@ -126,3 +126,49 @@ func TestGitWorktreeRemoveCurrentResetsCwd(t *testing.T) {
 		t.Fatalf("remove 结果里没有回执：\n%s", out)
 	}
 }
+
+// TestGitWorktreeCreateDetachesWhenBranchCheckedOut 回归：描述示例 start_point=main
+// 在主工作树已 checkout 时直接失败（真实日志 6 条）。工具应自动重试 --detach。
+func TestGitWorktreeCreateDetachesWhenBranchCheckedOut(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git 不可用")
+	}
+	root := initGitRepo(t)
+	branchOut, err := exec.Command("git", "-C", root, "rev-parse", "--abbrev-ref", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("取当前分支: %v", err)
+	}
+	branch := strings.TrimSpace(string(branchOut))
+	wd := workdir.New(root)
+	tool := NewGitWorktreeToolWithWorkdir(wd)
+	if _, err := tool.Call(bashCtx("run-1", ""), "", `{"action":"create","name":"wt-detach","start_point":"`+branch+`"}`); err != nil {
+		t.Fatalf("start_point 为已 checkout 分支时应成功（--detach 重试）: %v", err)
+	}
+}
+
+// TestGitWorktreeRemoveForce 回归：worktree 里有未跟踪文件时 remove 需要 force。
+func TestGitWorktreeRemoveForce(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git 不可用")
+	}
+	root := initGitRepo(t)
+	wd := workdir.New(root)
+	tool := NewGitWorktreeToolWithWorkdir(wd)
+	ctx := bashCtx("run-1", "")
+	if _, err := tool.Call(ctx, "", `{"action":"create","name":"wt-force"}`); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	wt := filepath.Join(root, worktreeBaseRel, "wt-force")
+	if err := os.WriteFile(filepath.Join(wt, "untracked.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tool.Call(ctx, "", `{"action":"exit"}`); err != nil {
+		t.Fatalf("exit: %v", err)
+	}
+	if _, err := tool.Call(ctx, "", `{"action":"remove","name":"wt-force"}`); err == nil {
+		t.Fatal("未跟踪文件时 remove 应失败（需要 force）")
+	}
+	if _, err := tool.Call(ctx, "", `{"action":"remove","name":"wt-force","force":true}`); err != nil {
+		t.Fatalf("force remove 应成功: %v", err)
+	}
+}

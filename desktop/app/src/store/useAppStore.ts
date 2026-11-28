@@ -1103,6 +1103,13 @@ export interface ToolErrorInfo {
   retryable?: boolean
   nextAction?: string
   recovery?: string
+  /** 命令类工具的结构化结局（core.ExecStatus.Outcome）：ok / command_failed /
+   *  benign_nonzero / timeout / canceled。非命令工具/旧事件缺省。 */
+  outcome?: string
+  /** 命令真实退出码（管道时为最后一段；-1 = 信号/超时/取消）。 */
+  exitCode?: number
+  /** 管道每一段的退出码（bash 工具采集；空 = 无管道/未采集）。 */
+  pipeline?: number[]
 }
 
 export interface Diff {
@@ -5178,12 +5185,21 @@ function clearErrorBlocks(blocks: MsgBlock[]): MsgBlock[] {
 
 function pickToolError(raw: Record<string, unknown>): ToolErrorInfo | undefined {
   if (!raw.is_error) return undefined
+  const exec = (raw.exec && typeof raw.exec === 'object' ? raw.exec : undefined) as
+    | { outcome?: unknown; exit_code?: unknown; pipeline_exit_codes?: unknown }
+    | undefined
+  const pipeline = Array.isArray(exec?.pipeline_exit_codes)
+    ? exec!.pipeline_exit_codes.filter((n): n is number => typeof n === 'number')
+    : undefined
   const info: ToolErrorInfo = {
     code: raw.error_code ? String(raw.error_code) : undefined,
     changed: raw.changed === 'true' || raw.changed === 'false' || raw.changed === 'unknown' ? raw.changed : undefined,
     retryable: typeof raw.retryable === 'boolean' ? raw.retryable : undefined,
     nextAction: raw.next_action ? String(raw.next_action) : undefined,
     recovery: raw.recovery ? String(raw.recovery) : undefined,
+    outcome: exec?.outcome ? String(exec.outcome) : undefined,
+    exitCode: typeof exec?.exit_code === 'number' ? exec.exit_code : undefined,
+    pipeline: pipeline?.length ? pipeline : undefined,
   }
   return Object.values(info).some((v) => v !== undefined) ? info : undefined
 }

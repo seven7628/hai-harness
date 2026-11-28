@@ -141,7 +141,7 @@ var errNoBackground = errors.New("sandbox: 当前执行后端不支持后台运�
 
 // StartBackground 起一个后台常驻进程（NoSandbox 形态：进程隔离直通）。
 func (NoSandbox) StartBackground(ctx context.Context, spec ExecSpec) (BackgroundProc, error) {
-	return startBackgroundProcess(ctx, []string{"sh", "-c", spec.Command}, spec.Cwd, isolatedEnv(), spec.BackgroundLog)
+	return startBackgroundProcess(ctx, shellArgv(spec), spec.Cwd, isolatedEnv(), spec.BackgroundLog)
 }
 
 // StartBackground 转发到当前后端（运行期按选择器切换后端时保持同一语义）。

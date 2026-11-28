@@ -170,7 +170,14 @@ func (s *Store) Update(id string, title *string, done *bool, blockedBy *[]string
 		}
 		return nil
 	}
-	return fmt.Errorf("todo: id %q not found", id)
+	var ids []string
+	for _, it := range s.items {
+		ids = append(ids, it.Id)
+	}
+	if len(ids) == 0 {
+		return fmt.Errorf("todo: id %q not found (the todo list is empty; use todo_add first)", id)
+	}
+	return fmt.Errorf("todo: id %q not found (current ids: %s)", id, strings.Join(ids, ", "))
 }
 
 // checkDepsLocked 校验依赖 id 均存在（持锁调用）。
@@ -292,7 +299,7 @@ func Tools() []tools.Tool {
 		&todoTool{
 			BaseTool: tools.BaseTool{
 				Name_:        "todo_update",
-				Description_: "Update a todo (locate by id): change title / mark done or reopen (done) / adjust dependencies. Only send the fields to change. Returns the full updated list (with progress stats).",
+				Description_: "Update a todo (locate by id): change title / mark done or reopen (done) / adjust dependencies. Only send the fields to change. Returns the full updated list (with progress stats). Todo lists are per-run: a subagent has its own list and does not inherit parent IDs — call todo_add first in a subagent, and never guess t1/t2 from the parent.",
 				Params_: tools.Obj(map[string]any{
 					"id":         tools.Str("Todo id (e.g. t1)"),
 					"title":      tools.Str("New title (optional)"),

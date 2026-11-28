@@ -40,6 +40,11 @@ Node 程序，可以只读这些本机文件。manifest 里**没有声明任何�
   - 推理（Reasoning）是 Output 的拆分，**不重复加总**。
 - **工具 / 命令 / 技能 / 耗时**：`~/.go-code/events/<wsKey>/<sid>.jsonl`
   - `tool_run_start` / `tool_run_end` → 工具次数、失败、时长；
+  - `tool_run_end.exec.outcome` 是 engine 归一化后的命令结局：`ok` /
+    `command_failed` / `benign_nonzero` / `timeout` / `canceled`；
+    `exec.pipeline_exit_codes` 是 bash 管道每一段的退出码（`go test … | tail`
+    的测试失败不会被 tail 的 0 吞掉）；`error_code` 是稳定的错误分类
+    （`policy_block` / `resource_exhausted` / `shell_syntax` / `stale_id` …）。
   - bash 的 `arguments.command` → 按「派发」取第一段主程序（`cd x && git status` = git），
     heredoc 结束符（PY/EOF）与 shell 内建不算；
   - `load_skill` 的 `name` → 技能加载；

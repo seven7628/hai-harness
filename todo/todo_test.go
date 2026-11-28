@@ -1,6 +1,9 @@
 package todo
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // addTodo 加一条并返回 id（测试辅助）。
 func addTodo(t *testing.T, s *Store, title string, blockedBy ...string) string {
@@ -101,5 +104,23 @@ func TestPruneDoneNoopWhenNothingDone(t *testing.T) {
 	empty := New()
 	if removed := empty.PruneDone(); removed != nil {
 		t.Fatalf("空清单 removed = %+v, want nil", removed)
+	}
+}
+
+// TestUpdateMissingIDListsCurrentIDs 回归：错误只写 id not found，模型拿不到有效 id，
+// 在子 agent（独立 store）里会反复猜 t1..t5。错误必须列当前 id。
+func TestUpdateMissingIDListsCurrentIDs(t *testing.T) {
+	s := New()
+	a := addTodo(t, s, "A")
+	if err := s.Update("t99", nil, nil, nil); err == nil {
+		t.Fatal("不存在的 id 应报错")
+	} else if !strings.Contains(err.Error(), a) {
+		t.Fatalf("错误应列出当前 id %q: %v", a, err)
+	}
+	empty := New()
+	if err := empty.Update("t1", nil, nil, nil); err == nil {
+		t.Fatal("空列表应报错")
+	} else if !strings.Contains(err.Error(), "todo_add") {
+		t.Fatalf("空列表错误应提示先用 todo_add: %v", err)
 	}
 }

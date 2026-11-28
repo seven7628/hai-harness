@@ -43,7 +43,7 @@ func newGlobTool(f *FileTools) *globTool {
 				"Use grep to search file contents.",
 			Params_: tools.Obj(map[string]any{
 				"pattern":     tools.Str("glob pattern (required; ** matches any depth, * matches any characters within one level, ? one char)"),
-				"path":        tools.Str("Start directory (relative to workspace root; default '.')"),
+				"path":        tools.Str("Start directory (relative to the current working directory, shown at the top of this description; default '.')"),
 				"max_results": tools.Map{"type": "integer", "minimum": 1, "default": defaultGlobMaxResults, "description": "Result cap **per page** (default 200; must be >= 1; narrow the pattern when exceeded)"},
 				"offset":      tools.Map{"type": "integer", "minimum": 0, "default": 0, "description": "Skip the first N matching files and return the next page (default 0 = from the start). Use it when the result says there are more matches — pass back the offset it reports."},
 				"no_ignore":   tools.Map{"type": "boolean", "default": false, "description": "Also list ignored paths (node_modules/, .gitignore'd paths, build output). Default false — ignored directories are skipped entirely, which is what makes a repo-wide search fast."},
@@ -81,6 +81,11 @@ func (t *globTool) ValidParams(_ context.Context, _, arguments string) error {
 // ToolTimeout 实现 tools.ToolTimeoutProvider：声明 glob 的工具级时限。
 // 语义与 grep 一致（见 search_timeout.go）。
 func (t *globTool) ToolTimeout() time.Duration { return searchToolTimeout }
+
+// DescribeFor 按调用方给出描述（含当前工作目录），实现 tools.ContextDescriber。
+func (t *globTool) DescribeFor(ctx context.Context) string {
+	return describeWithCwd(t.FileTools, ctx, t.Description())
+}
 
 func (t *globTool) Call(ctx context.Context, _, arguments string) (string, error) {
 	var a globArgs

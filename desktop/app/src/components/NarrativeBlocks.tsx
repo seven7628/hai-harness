@@ -183,7 +183,13 @@ export const ToolRow = memo(function ToolRow({ b, host = 'main' }: { b: ToolRowD
   // 批量进度与墙钟：都只从真实数据来（nested_calls / 结果信封里的 `Wall time N seconds`）
   // 收缩态那一句话：与批量组里的失败摘要同一来源（lib/failureLine.ts），
   // 取不到有信息量的原因就**不渲染** —— 一个 `✗ .` 比没有更糟（用户 2026-10 报障）。
-  const collapsedError = err ? failureLine(b.result, b.errorInfo, 140) : ''
+  // 错误分类文案：后端 error_code / exec.outcome 是结构化事实，优先翻成人话；
+  // 结果文本仍是细节（`exit status 1` / pipeline stage…），两者拼在收缩行里。
+  const outcomeText = b.errorInfo?.outcome ? t(`tool.outcome.${b.errorInfo.outcome}`) : ''
+  const codeText = b.errorInfo?.code || ''
+  const collapsedError = err
+    ? [outcomeText, failureLine(b.result, b.errorInfo, 140)].filter(Boolean).join(' · ')
+    : ''
   const codemodeProgress = batchProgressOf(b.nestedCalls)
   const envelopeWall = (() => {
     if (!isCodemode || !b.result) return undefined
@@ -498,11 +504,20 @@ export const ToolRow = memo(function ToolRow({ b, host = 'main' }: { b: ToolRowD
           )}
           {err && b.errorInfo && (
             <div className="tr-sec tool-error-info" role="alert">
-              <div className="tr-sec-h">{t('tool.recovery')}{b.errorInfo.code ? ` · ${b.errorInfo.code}` : ''}</div>
+              <div className="tr-sec-h">
+                {t('tool.recovery')}
+                {outcomeText ? ` · ${outcomeText}` : codeText ? ` · ${codeText}` : ''}
+              </div>
               {/* 问题二：只保留一行 fix + 下一步；「未修改文件」仅对写类副作用工具有信息量 */}
               {b.errorInfo.changed === 'false' && (b.name === 'write_file' || b.name === 'edit_file' || b.name === 'bash') && <div>{t('tool.unchanged')}</div>}
               {b.errorInfo.recovery && <div>{b.errorInfo.recovery}</div>}
               {b.errorInfo.nextAction && b.errorInfo.recovery && !b.errorInfo.recovery.includes(b.errorInfo.nextAction) && <div className="muted">{t('tool.nextStep').replace('{action}', b.errorInfo.nextAction)}</div>}
+              {b.errorInfo.exitCode != null && b.errorInfo.exitCode !== 0 && (
+                <div className="muted">{t('tool.exitCode').replace('{code}', String(b.errorInfo.exitCode))}</div>
+              )}
+              {b.errorInfo.pipeline && b.errorInfo.pipeline.length > 1 && (
+                <div className="muted">{t('tool.pipelineStatus').replace('{codes}', b.errorInfo.pipeline.join(' '))}</div>
+              )}
             </div>
           )}
           {b.result && (

@@ -47,7 +47,7 @@ func newGrepTool(f *FileTools) *grepTool {
 				"Use glob to find files by name, this tool to search by content.",
 			Params_: tools.Obj(map[string]any{
 				"pattern":   tools.Str("Regular expression (Go regexp syntax, required)"),
-				"path":      tools.Str("Start directory/file (relative to workspace root; default '.')"),
+				"path":      tools.Str("Start directory/file (relative to the current working directory, shown at the top of this description; default '.')"),
 				"context":   tools.Map{"type": "integer", "minimum": 0, "default": 0, "description": "Context lines to show before/after each match (default 0; must be >= 0)"},
 				"include":   tools.Str("File filter glob (e.g. '*.go', '**/*_test.go'; optional, only searches matching files)"),
 				"offset":    tools.Map{"type": "integer", "minimum": 0, "default": 0, "description": "Skip the first N matches and return the next page (default 0 = from the start). Use it when the result says there are more matches — pass back the offset it reports."},
@@ -100,6 +100,11 @@ func (t *grepTool) ValidParams(_ context.Context, _, arguments string) error {
 //
 // 该时限落在可摘离的 liftableTimeout 上：任务 promote 成后台时自动解除。
 func (t *grepTool) ToolTimeout() time.Duration { return searchToolTimeout }
+
+// DescribeFor 按调用方给出描述（含当前工作目录），实现 tools.ContextDescriber。
+func (t *grepTool) DescribeFor(ctx context.Context) string {
+	return describeWithCwd(t.FileTools, ctx, t.Description())
+}
 
 func (t *grepTool) Call(ctx context.Context, _, arguments string) (string, error) {
 	var a grepArgs

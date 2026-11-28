@@ -67,12 +67,12 @@ func NewGitWorktreeTool(root string) *GitWorktreeTool {
 		BaseTool: tools.BaseTool{
 			Name_: "git_worktree",
 			Description_: "Manage Git worktrees (create/enter/exit/list/remove) to develop multiple tasks in parallel in isolated directories. " +
-				"\nWHEN TO USE: use 'create' when you need to start an independent parallel task (a separate checkout) without blocking or disturbing the main working tree — e.g. you have a long task and don't want it to conflict with your current edits, or you want a clean isolated environment per task. Use 'list' to check which worktrees already exist (always list before creating to avoid duplicate names). Use 'remove' to clean up a finished worktree." +
+				"\nWHEN TO USE: use 'create' when you need to start an independent parallel task (a separate checkout) without blocking or disturbing the main working tree — e.g. you have a long task and don't want it to conflict with your current edits, or you want a clean isolated environment per task. Use 'list' to check which worktrees already exist (always list before creating to avoid duplicate names). Use 'remove' to clean up a finished worktree (pass force=true when it contains modified/untracked files)." +
 				"\nAll worktrees live under {workspace}/.go-code/worktrees (auto-created if missing). Creating always requires a unique 'name' (a short single-segment identifier, e.g. \"feature-x\"); an optional 'start_point' (branch/commit/tag) bases the new worktree on that ref." +
 				"\nCreating a worktree also SWITCHES the session's working directory into it (like a cd): later bash commands and file writes happen inside that isolated copy, not in the main checkout. Use 'enter' to switch into an existing worktree and 'exit' to come back to the workspace root. Only worktrees under {workspace}/.go-code/worktrees can be entered.\n" +
 				"\nEXAMPLES:\n" +
 				"  {\"action\":\"create\",\"name\":\"feature-x\"}                        // new worktree on current HEAD, then switch into it\n" +
-				"  {\"action\":\"create\",\"name\":\"hotfix\",\"start_point\":\"main\"}   // new worktree based on branch 'main'\n" +
+				"  {\"action\":\"create\",\"name\":\"hotfix\",\"start_point\":\"main\"}   // base on main; if main is already checked out, retries detached\n" +
 				"  {\"action\":\"enter\",\"name\":\"feature-x\"}                        // switch into an existing worktree\n" +
 				"  {\"action\":\"exit\"}                                                // switch back to the workspace root\n" +
 				"  {\"action\":\"list\"}                                            // show existing worktrees\n" +
@@ -80,7 +80,8 @@ func NewGitWorktreeTool(root string) *GitWorktreeTool {
 			Params_: tools.Obj(map[string]any{
 				"action":      tools.Map{"type": "string", "enum": []string{"create", "enter", "exit", "list", "remove"}, "description": "Operation: create (new worktree, then switch into it), enter (switch into an existing worktree), exit (switch back to the workspace root), list (list existing), remove (remove a worktree)"},
 				"name":        tools.Str("Worktree name (unique, single path segment under .go-code/worktrees, e.g. \"feature-x\"). Required for create and remove."),
-				"start_point": tools.Str("Optional branch/commit/tag to base the new worktree on (create only)."),
+				"start_point": tools.Str("Optional branch/commit/tag to base the new worktree on (create only). If that branch is already checked out, the tool retries with --detach."),
+				"force":       tools.Bool("Force removal even when the worktree contains modified or untracked files (remove only; optional, default false)."),
 			}, "action"),
 			CanParallel_: false,
 		},
@@ -96,6 +97,7 @@ type worktreeArgs struct {
 	Action     string `json:"action"`
 	Name       string `json:"name"`
 	StartPoint string `json:"start_point"`
+	Force      bool   `json:"force"`
 }
 
 // worktreeDir 校验 name 并解析为 worktrees 目录内的绝对路径（拒绝逃逸）。
@@ -208,6 +210,14 @@ func (t *GitWorktreeTool) Call(ctx context.Context, _, arguments string) (string
 	}
 }
 
+// isBranchAlreadyCheckedOut git 拒绝“同一分支被多个 worktree 同时 checkout”的文案。
+// 不同 git 版本措辞略有差异（already used / already checked out），两个都认。
+func isBranchAlreadyCheckedOut(out string) bool {
+	l := strings.ToLower(out)
+	return strings.Contains(l, "is already used by worktree") ||
+		strings.Contains(l, "already checked out")
+}
+
 func (t *GitWorktreeTool) create(ctx context.Context, a worktreeArgs) (string, error) {
 	target, err := t.worktreeDir(a.Name)
 	if err != nil {
@@ -221,6 +231,14 @@ func (t *GitWorktreeTool) create(ctx context.Context, a worktreeArgs) (string, e
 		args = append(args, strings.TrimSpace(a.StartPoint))
 	}
 	out, err := runGit(ctx, args...)
+	// 分支已被主工作树/其它 worktree checkout：git 拒绝第二份同名分支。
+	// 对「并行任务隔离目录」而言 detached HEAD 是等价且安全的（内容仍指向该 ref），
+	// 所以自动重试 --detach；只在错误确实是“already used/checked out”时做，
+	// 不掩盖其它创建失败。
+	if err != nil && isBranchAlreadyCheckedOut(out) {
+		args = append([]string{"-C", t.root, "worktree", "add", "--detach", target}, strings.TrimSpace(a.StartPoint))
+		out, err = runGit(ctx, args...)
+	}
 	if err != nil {
 		return "", fmt.Errorf("git_worktree: create failed: %w\n%s", err, out)
 	}
@@ -311,7 +329,12 @@ func (t *GitWorktreeTool) remove(ctx context.Context, a worktreeArgs) (string, e
 	// 必须在 git remove **之前**取当前 cwd：目录一删，State.Current 就会自愈
 	//（见 workdir.Current 的"目录没了 ⇒ 回落根"）⇒ 再取已经是根，判不出"删的是当前所在"。
 	wasHere := t.wd != nil && filepath.Clean(t.wd.Current(cwdKey(ctx))) == filepath.Clean(target)
-	out, err := runGit(ctx, "-C", t.root, "worktree", "remove", target)
+	args := []string{"-C", t.root, "worktree", "remove"}
+	if a.Force {
+		args = append(args, "--force")
+	}
+	args = append(args, target)
+	out, err := runGit(ctx, args...)
 	if err != nil {
 		return "", fmt.Errorf("git_worktree: remove failed: %w\n%s", err, out)
 	}

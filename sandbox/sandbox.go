@@ -24,6 +24,16 @@ type ExecSpec struct {
 	Command string        // 原始命令行（由实现决定如何执行，如 sh -c）
 	Cwd     string        // 工作目录
 	Timeout time.Duration // 建议时限（<= 0 用实现默认）
+
+	// Shell 可选：命令解释器名（"bash" / "sh"；空 = "sh"）。
+	//
+	// 为什么需要它：工具名是 bash，模型会写进程替换 <(…)、数组、[[ ]] 等
+	// bash 专属语法；而 POSIX sh（尤其 Linux 的 dash）不支持。默认 sh 保持所有
+	// 既有调用方逐字节不变；bash 工具显式设 "bash"，由实现 LookPath 探测，
+	// 不可用则回退 sh（跨平台不报「找不到 bash」这种环境噪音）。
+	//
+	// 注意：这里只决定解释器，不改变输出/超时/进程组语义。
+	Shell string
 	// ExitCode/TimedOut/Canceled 可选出参：非 nil 时由实现回填命令结局（bash 工具用于把
 	// 「失败/超时/取消」从纯文本升级为结构化信号）。nil = 不采集（既有调用方行为不变）。
 	// Canceled 与 TimedOut 互斥：前者 = 父 ctx 被取消（用户中断/会话关闭），
@@ -120,6 +130,34 @@ type Sandbox interface {
 	Run(ctx context.Context, spec ExecSpec) (string, error)
 }
 
+// ShellAvailable 报告某个 shell 是否在 PATH 里（工具层据此决定是否追加
+// bash 专属的管道状态 wrapper；不可用时退回 sh，不产生语法错误）。
+func ShellAvailable(name string) bool {
+	if strings.TrimSpace(name) == "" {
+		return false
+	}
+	_, err := exec.LookPath(name)
+	return err == nil
+}
+
+// shellArgv 组装「解释器 + -c + 命令」的 argv。
+//
+// 默认 sh：所有既有调用方（run_python / 插件 / 测试）行为不变。
+// Shell="bash" 时探测 PATH；找不到就回退 sh（不把环境差异变成工具错误）。
+// 其它 Shell 值按同一条 LookPath 规则处理，供未来后端复用。
+func shellArgv(spec ExecSpec) []string {
+	shell := strings.TrimSpace(spec.Shell)
+	if shell == "" {
+		shell = "sh"
+	}
+	if resolved, err := exec.LookPath(shell); err == nil {
+		shell = resolved
+	} else if shell != "sh" {
+		shell = "sh"
+	}
+	return []string{shell, "-c", spec.Command}
+}
+
 // NoSandbox 进程隔离直通执行（默认形态）。
 //
 // 隔离措施（防命令影响 agent 主进程）：
@@ -130,9 +168,10 @@ type Sandbox interface {
 //   - 命令在独立子进程中运行（exec 天然隔离）：主进程崩溃不受命令影响
 type NoSandbox struct{}
 
-// Run 执行 sh -c 命令（进程隔离语义：非零退出并入文本返回）。
+// Run 执行 shell 命令（进程隔离语义：非零退出并入文本返回）。
 func (NoSandbox) Run(ctx context.Context, spec ExecSpec) (string, error) {
-	cmd := exec.Command("sh", "-c", spec.Command)
+	argv := shellArgv(spec)
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = spec.Cwd
 	cmd.Env = isolatedEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // 独立进程组
@@ -146,7 +185,7 @@ func (NoSandbox) Run(ctx context.Context, spec ExecSpec) (string, error) {
 //
 // 与 Run 一样的隔离：独立进程组 + 最小环境白名单（密钥/token 不泄漏给子进程）。
 func (NoSandbox) Start(ctx context.Context, spec ExecSpec) (Process, error) {
-	return startProcProcess(ctx, []string{"sh", "-c", spec.Command}, spec.Cwd, isolatedEnv())
+	return startProcProcess(ctx, shellArgv(spec), spec.Cwd, isolatedEnv())
 }
 
 // RunArgs 以 argv 形式执行外部命令（不经 sh -c），复用 runExec 的既有语义：

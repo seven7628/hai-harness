@@ -41,7 +41,7 @@ func TestSplitTrailingBackground(t *testing.T) {
 		{"cmd &> out.log", "cmd &> out.log", false},
 		{"cmd >& out.log", "cmd >& out.log", false},
 		{"a && b", "a && b", false},
-		{"a & b", "a & b", false}, // 中间的 &：a 后台、b 前景 ⇒ 不归我们管
+		{"a & b", "a & b", false},     // 中间的 &：a 后台、b 前景 ⇒ 不归我们管
 		{"cmd \\&", "cmd \\&", false}, // 转义过的 &
 		{"&", "&", false},
 		{"cmd&&", "cmd&&", false}, // 末尾的 && 是语法错误，不该由我们"顺手修"

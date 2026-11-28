@@ -20,11 +20,12 @@ import (
 // BashTool 执行 bash/shell 命令。危险工具：默认注册（进程隔离执行），
 // 仍建议评估信任边界后使用。
 //
-// 工具名为 "bash"（对齐业界惯例，模型认知度高）；命令经 sh -c 执行
-// （POSIX，macOS/Linux 最稳，bash 语法子集兼容执行）。
+// 工具名为 "bash"（对齐业界惯例，模型认知度高）；命令经 bash -c 执行
+// （bash 不可用的环境由 sandbox 回退 POSIX sh；跨平台不把环境差异变成工具错误）。
 //
 // 可选参数 timeout（秒）：模型按任务难易自设命令时限（如长编译/测试给更大值）；
-// 缺省/非法 → 默认 5 分钟。范围钳制 [1s, 1h]，超长任务建议拆步骤或换后台。
+// 缺省/非法 → 默认 5 分钟；全量构建/测试命令（go test ./... 等）自动放宽到
+// 10 分钟。范围钳制 [1s, 1h]，超长任务建议拆步骤或换后台。
 //
 // 安全双保险（执行前静态检查，所有沙箱后端共享）：
 //   - 高风险命令拦截：rm 递归强删工作区/根/家目录、磁盘操作（mkfs/fdisk/dd）、
@@ -86,8 +87,9 @@ type BashTool struct {
 
 // 命令时限策略：模型可经 timeout 参数覆盖（默认 5 分钟，钳制 1s–1h）。
 const (
-	defaultBashTimeout = 5 * time.Minute
-	maxBashTimeout     = time.Hour
+	defaultBashTimeout   = 5 * time.Minute
+	longSuiteBashTimeout = 10 * time.Minute
+	maxBashTimeout       = time.Hour
 )
 
 // maxBashStructuredOutput 脚本路径（OutputSchemaProvider 的 output 字段）上限：1 MiB。
@@ -130,7 +132,7 @@ const bashSpillDirPrefix = "hai-harness-bash-spill-"
 //
 // ⚠️ 别在这里写"当前目录"：那一行是**每请求重算**的（见 DescribeFor），
 // 写死就等于告诉模型一个过期的目录。
-const bashDescription = "Execute a bash/shell command and return its output (including stderr). For file operations (read/search/edit/find files), prefer the dedicated tools (read_file/grep/edit_file/glob) — they return more refined results; use bash for command execution, builds, tests, git, and scripts. Keep a whole shell step in ONE call (commands joined with &&, loops, heredocs) rather than one command per call — and don't wrap a single command in a codemode script: a single-call script only adds a process spawn and hands the output back as JSON instead of text. The working directory persists across calls within this session: after a command like `cd /some/dir && make`, subsequent commands start in /some/dir (no need to re-cd); use `cd` to change it again, or use absolute paths to escape. Each command runs as an isolated process (env/state other than the directory does not persist). PROCESS LIFETIME: processes a command leaves behind are killed when it finishes. A trailing `&` or run_in_background: true starts a background process instead (it returns a pid and a log file, and survives later commands). Access outside the workspace via absolute paths still works (installed Python/Node/Go packages, desktop apps). High-risk commands (rm clearing, sudo, disk operations, curl|sh, etc.) are statically blocked — be explicit about the exact subdirectory when deleting; when approval is enabled, commands require user confirmation before running."
+const bashDescription = "Execute a bash command and return its output (stdout+stderr). The command runs with `bash -c` when bash is available (falls back to POSIX sh); under bash, pipes, heredocs, process substitution `<(…)`, arrays and `[[ ]]` work. For file operations (read/search/edit/find files), prefer the dedicated tools (read_file/grep/edit_file/glob) — they return more refined results; use bash for command execution, builds, tests, git, and scripts. Keep a whole shell step in ONE call (commands joined with &&, loops, heredocs) rather than one command per call — and don't wrap a single command in a codemode script: a single-call script only adds a process spawn and hands the output back as JSON instead of text. The working directory persists across calls within this session: after a command like `cd /some/dir && make`, subsequent commands start in /some/dir (no need to re-cd); use `cd` to change it again, or use absolute paths to escape. Each command runs as an isolated process (env/state other than the directory does not persist). PROCESS LIFETIME: processes a command leaves behind are killed when it finishes. A trailing `&` or run_in_background: true starts a background process instead (it returns a pid and a log file, and survives later commands) when the execution backend supports background runs; otherwise the call returns a clear error. PIPELINES: each stage's exit code is captured — a failing build/test stage is reported even if the final `tail`/`head`/`grep` succeeds; benign stage exits (grep no match, diff differences) are not treated as failures. Prefer `cmd | tail` over `cmd | head` when you need the whole output. The desktop host may use BSD/macOS userland: GNU-only commands/flags such as the external `timeout` command, `grep -P`, and `cat -A` may be unavailable; use the `timeout` parameter instead of the `timeout` command, and prefer the dedicated grep/read tools. High-risk commands (rm clearing, sudo, disk operations, curl|sh, etc.) are statically blocked; when approval is enabled, commands require user confirmation before running."
 
 // bashDescribe 拼工具描述：固定格式 + 该调用方当前的工作目录。
 //
@@ -172,9 +174,9 @@ func NewBashTool(cwd string, timeout time.Duration, sbx sandbox.Sandbox, appAllo
 			Name_:        "bash",
 			Description_: bashDescribe(cwd),
 			Params_: tools.Obj(map[string]any{
-				"command":           tools.Str("Command to execute (bash syntax)"),
-				"timeout":           tools.Map{"type": "number", "minimum": 1, "maximum": 3600, "default": 300, "description": "Command timeout in seconds (optional); default 300, range 1-3600"},
-				"run_in_background": tools.Bool("Run the command as a background process and return immediately (optional; default false). Use it for anything that must keep running (dev server, watcher); it returns a pid and a log file, and survives later commands."),
+				"command":           tools.Str("Command to execute (bash syntax; POSIX-compatible subset when bash is unavailable)"),
+				"timeout":           tools.Map{"type": "number", "minimum": 1, "maximum": 3600, "default": 300, "description": "Command timeout in seconds (optional; default 300 (600 for full-suite build/test commands), range 1-3600). Use this instead of the external `timeout` command, which may not exist on macOS."},
+				"run_in_background": tools.Bool("Run the command as a background process and return immediately (optional; default false). Use it for anything that must keep running (dev server, watcher); it returns a pid and a log file, and survives later commands. Requires the execution backend to support background runs; if it does not, the call returns a clear error instead of silently running in the foreground."),
 			}, "command"),
 			CanParallel_: false,
 		},
@@ -229,7 +231,31 @@ func (t *BashTool) TimeoutForArgs(arguments string) time.Duration {
 	if err := json.Unmarshal([]byte(arguments), &a); err != nil {
 		return 0
 	}
-	return parseTimeoutArg(a)
+	if d := parseTimeoutArg(a); d > 0 {
+		return d // 模型显式设置优先
+	}
+	// 全量测试/构建在真实日志里 38 条 5 分钟超时（几乎都是 `go test ./...`）。
+	// 模型没设 timeout 时给这类命令一个更宽的默认，避免“测试还没跑完就被杀”。
+	if looksLikeLongSuite(a.Command) && t.ToolTimeout() <= longSuiteBashTimeout {
+		return longSuiteBashTimeout
+	}
+	return 0
+}
+
+// looksLikeLongSuite 识别常见的全量构建/测试命令（启发式，只影响**默认**时限；
+// 模型显式 timeout 永远优先）。
+func looksLikeLongSuite(cmd string) bool {
+	c := strings.ToLower(cmd)
+	for _, p := range []string{
+		"go test ./...", "go build ./...", "go vet ./...",
+		"npm test", "npm run test", "npm run build", "npm run lint",
+		"npx tsc", "pytest", "cargo test", "cargo build", "make test", "make check",
+	} {
+		if strings.Contains(c, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // RequiresApproval 实现 tools.ApprovalRequired：bash 是最高权限入口，
@@ -274,6 +300,9 @@ func (t *BashTool) effectiveTimeout(a bashArgs) time.Duration {
 	if v := parseTimeoutArg(a); v > 0 {
 		return v
 	}
+	if looksLikeLongSuite(a.Command) && def < longSuiteBashTimeout {
+		return longSuiteBashTimeout
+	}
 	return def
 }
 
@@ -310,7 +339,7 @@ func (t *BashTool) Call(ctx context.Context, _, arguments string) (string, error
 	}
 	// 高风险拦截：静态检查（命令不执行）—— 提示要可操作（模型可见后可自我修正）
 	if reason := checkHighRisk(a.Command); reason != "" {
-		return "", fmt.Errorf("bash: high-risk command rejected: %s. Command not executed. For deletion, target a specific subdirectory (e.g. rm -rf dist/) or rewrite the content with write_file.", reason)
+		return "", fmt.Errorf("bash: high-risk command rejected: %s. Command not executed. %s", reason, highRiskHint(reason))
 	}
 	sbx := t.sbx
 	if sbx == nil {
@@ -368,6 +397,11 @@ func (t *BashTool) Call(ctx context.Context, _, arguments string) (string, error
 			}
 			if rest != "" && !outside {
 				cmd = rest // cd 前缀已由 spec.Cwd 兑现，只跑剩余命令
+			} else if rest == "" && !outside {
+				// 纯 `cd X`：spec.Cwd 已经是 X，再执行 `cd X` 会在 X/X 找，
+				// 必然多报一条 `cd: X: No such file`（真实日志里有）。用 `:`
+				// 表达“目录已切换、无命令要跑”，退出码 0、无输出。
+				cmd = ":"
 			}
 		}
 	}
@@ -411,9 +445,19 @@ func (t *BashTool) Call(ctx context.Context, _, arguments string) (string, error
 	spillPath := t.reserveSpillPath(ctx)
 	var spilled bool
 	var omitted, totalOut int64
+	// 管道状态采集：只对前台、非脚本路径、无 heredoc 的命令追加 wrapper。
+	// 不改变退出码/管道语义（不是 pipefail）：原命令照跑，wrapper 只把
+	// PIPESTATUS 私标到 stderr，BashTool 在返回前剥掉。
+	execCmd := cmd
+	if !isScript {
+		if wrapped, ok := wrapPipelineForStatus(cmd); ok {
+			execCmd = wrapped
+		}
+	}
 	out, err := sbx.Run(ctx, sandbox.ExecSpec{
-		Command:          cmd,
+		Command:          execCmd,
 		Cwd:              cwd,
+		Shell:            "bash", // 名实一致：bash 工具用 bash；不可用由 sandbox 回退 sh
 		Timeout:          toolTimeout,
 		ExitCode:         &exitCode,
 		TimedOut:         &timedOut,
@@ -427,6 +471,13 @@ func (t *BashTool) Call(ctx context.Context, _, arguments string) (string, error
 		OmittedBytes:     &omitted,
 		TotalOutputBytes: &totalOut,
 	})
+	// 管道状态私标：从输出尾部剥离，交给引擎做「逐段」失败判定。
+	// 必须在 SetExit 之前解析（引擎在 Call 返回后立即读 sink）。
+	var pipeline []int
+	if clean, statuses, ok := parsePipelineStatus(out); ok {
+		out = clean
+		pipeline = statuses
+	}
 	// 末帧补发：命令结束 ⇒ 把最后 ≤250ms 的输出补出去（节流窗口内的那段没人看得到，
 	// 而错误信息通常就在结尾）。短命令不补（防抖，见 flushFinal 的注释）。
 	tailer.flushFinal()
@@ -435,6 +486,7 @@ func (t *BashTool) Call(ctx context.Context, _, arguments string) (string, error
 	if sink := tools.ExecSinkFrom(ctx); sink != nil {
 		sink.SetCwd(cwd) // 产出归属：这次调用实际能写到哪棵树（见 core.ExecStatus.Cwd）
 		sink.SetExit(cmd, exitCode, timedOut, canceled)
+		sink.SetPipeline(pipeline)
 	}
 	if err != nil {
 		// 真正的执行层故障（如 sh 无法启动）：不写结构化结果（无真实结局可报），
@@ -594,7 +646,8 @@ func (t *BashTool) startBackground(ctx context.Context, sbx sandbox.Sandbox, cmd
 	proc, err := starter.StartBackground(ctx, sandbox.ExecSpec{
 		Command:       cmd,
 		Cwd:           cwd,
-		Timeout:       -1, // 后台不限时（活到自己退出）
+		Shell:         "bash", // 与前台一致：bash 工具用 bash（不可用由 sandbox 回退 sh）
+		Timeout:       -1,     // 后台不限时（活到自己退出）
 		BackgroundLog: logPath,
 	})
 	if err != nil {
@@ -769,6 +822,14 @@ func (t *BashTool) splitCd(command, cwd string) (target, rest string, ok bool) {
 	default:
 		target = filepath.Clean(filepath.Join(cwd, after))
 	}
+	// cd 幂等（2026-11 真实日志：8 条 `cd agent-server-g` 失败，因为会话 cwd
+	// 已经在 agent-server-g 里）。仅当：相对目标、目标路径不存在、目标名恰是
+	// 当前目录的 basename ⇒ 视为「已经在这里」，不再拼出 cwd/<同名>/<同名>。
+	if !filepath.IsAbs(after) && !strings.HasPrefix(after, "~") && filepath.Base(cwd) == after {
+		if _, statErr := os.Stat(target); errors.Is(statErr, os.ErrNotExist) {
+			target = cwd
+		}
+	}
 	// 第一行之后的正文接回剩余命令（换行分隔 ⇒ 用 \n 拼）。
 	if tail != "" {
 		if rest != "" {
@@ -826,6 +887,25 @@ func checkHighRisk(command string) string {
 		}
 	}
 	return ""
+}
+
+// highRiskHint 按拦截原因给**针对性的**下一步，而不是一律说“删除请指定子目录”。
+// 真实日志里 3 条 sudo -n 只读命令被拦后，模型拿到的是删除建议，完全无法行动。
+func highRiskHint(reason string) string {
+	switch {
+	case strings.Contains(reason, "sudo"):
+		return "Re-run the command without sudo; if it genuinely needs root, ask the user to run it themselves."
+	case strings.Contains(reason, "rm ") || strings.Contains(reason, "rm target") || strings.Contains(reason, "find delete"):
+		return "For deletion, target a specific subdirectory (e.g. rm -rf dist/) or rewrite the content with write_file."
+	case strings.Contains(reason, "shutdown") || strings.Contains(reason, "reboot") || strings.Contains(reason, "poweroff") || strings.Contains(reason, "halt"):
+		return "Do not shut down or reboot the machine; ask the user to do it if required."
+	case strings.Contains(reason, "mkfs") || strings.Contains(reason, "fdisk") || strings.Contains(reason, "dd") || strings.Contains(reason, "block device"):
+		return "Do not modify disks or block devices; ask the user to perform disk operations."
+	case strings.Contains(reason, "curl") || strings.Contains(reason, "wget"):
+		return "Do not pipe remote content into a shell; download to a file, inspect it, then run it explicitly."
+	default:
+		return "Rewrite the command to avoid the blocked operation, or ask the user to perform it."
+	}
 }
 
 // dangerousRmTarget 深度识别 rm 递归强制删除（-r 与 -f 组合，短 flag 或 --recursive/--force）。

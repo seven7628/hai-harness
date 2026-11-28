@@ -569,6 +569,24 @@ const (
 	maxImageRawBytes = 64 << 20
 )
 
+// describeWithCwd 给文件类工具的描述加一行**当前工作目录**。
+//
+// 为什么文件工具需要而 bash/run_python 早有：read_file/edit_file/glob/grep 的
+// 相对路径锚点是会话级 cwd（workdir.State），但描述里只写“相对当前目录”而不给
+// 具体值。模型 cd 到 desktop/app 后仍按“相对工作区根”拼路径，产生
+// desktop/app/desktop/app/... 这类重复前缀（真实日志里 51 条）。schema 每请求
+// 重建，这里给的是调用方分区的最新值。
+func describeWithCwd(f *FileTools, ctx context.Context, desc string) string {
+	if f == nil {
+		return desc
+	}
+	cwd := f.cwd(ctx)
+	if strings.TrimSpace(cwd) == "" {
+		return desc
+	}
+	return "Working directory: " + cwd + "\n" + desc
+}
+
 type readFileTool struct {
 	tools.BaseTool
 	*FileTools
@@ -618,6 +636,11 @@ func readHead(p string, n int) ([]byte, error) {
 		return nil, err
 	}
 	return head[:read], nil
+}
+
+// DescribeFor 按调用方给出描述（含当前工作目录），实现 tools.ContextDescriber。
+func (t *readFileTool) DescribeFor(ctx context.Context) string {
+	return describeWithCwd(t.FileTools, ctx, t.Description())
 }
 
 // ToolTimeout 实现 tools.ToolTimeoutProvider：声明 read_file 的工具级时限。
@@ -702,7 +725,7 @@ func (t *readFileTool) Call(ctx context.Context, _, arguments string) (string, e
 	f, err := os.Open(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "", notFoundError(p, "read_file", similarPathHint(p))
+			return "", notFoundError(p, "read_file", t.cwd(ctx), similarPathHint(p, t.cwd(ctx)))
 		}
 		return "", err
 	}
@@ -823,29 +846,81 @@ func (t *readFileTool) notifyPostRead(ctx context.Context, absPath string) (stri
 }
 
 // statPath 操作前预检查目标存在性（给 LLM 可操作提示，而非裸错误）。
-func statPath(p, tool string) error {
+func statPath(p, tool, cwd string) error {
 	_, err := os.Stat(p)
 	if errors.Is(err, os.ErrNotExist) {
-		return notFoundError(p, tool, "")
+		return notFoundError(p, tool, cwd, similarPathHint(p, cwd))
 	}
 	return err
 }
 
 // notFoundError 组装「目标不存在」错误文案（statPath 与 statPathHint 共用，两处不漂移）。
-func notFoundError(p, tool, hint string) error {
-	return fmt.Errorf("%s: file not found: %s%s (use glob to locate the file first, or inspect the workspace)", tool, p, hint)
+// cwd 非空时把当前目录写进错误：模型据此判断自己是不是多拼了一层前缀。
+func notFoundError(p, tool, cwd, hint string) error {
+	dir := ""
+	if strings.TrimSpace(cwd) != "" {
+		dir = " (current directory: " + cwd + ")"
+	}
+	return fmt.Errorf("%s: file not found: %s%s%s (use glob to locate the file first, or inspect the workspace)", tool, p, dir, hint)
 }
 
 // statPathHint 同 statPath，但「文件不存在」时附一条同目录近似条目建议（read_file 专用：
 // 记错文件名是它最常见的失败，时间序列显示「文件不存在率」6-9% 不升不降）。
 // 仅失败路径读目录 —— 成功路径零额外开销（read_file 是高频工具）。
 // 其余情况（文件在、权限错等）与 statPath 逐字一致。
-func statPathHint(p, tool string) error {
+func statPathHint(p, tool, cwd string) error {
 	_, err := os.Stat(p)
 	if errors.Is(err, os.ErrNotExist) {
-		return notFoundError(p, tool, similarPathHint(p))
+		return notFoundError(p, tool, cwd, similarPathHint(p, cwd))
 	}
 	return err
+}
+
+// duplicateCwdPathHint 识别「绝对路径里重复拼了当前目录后缀」的形态。
+//
+// 真实日志（51 条）：cwd=/repo/desktop/app，模型传
+// /repo/desktop/app/desktop/app/src/x.ts（多拼了一层 desktop/app）。
+// 这里只在**候选确实存在**时给建议，不自动改写（路径错误自动纠正会掩盖问题）。
+func duplicateCwdPathHint(p, cwd string) string {
+	if p == "" || cwd == "" || !filepath.IsAbs(p) || !filepath.IsAbs(cwd) {
+		return ""
+	}
+	rel, err := filepath.Rel(cwd, p)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	cwdParts := strings.Split(filepath.Clean(cwd), string(filepath.Separator))
+	relParts := strings.Split(rel, string(filepath.Separator))
+	max := len(cwdParts)
+	if len(relParts) < max {
+		max = len(relParts)
+	}
+	for k := max; k >= 1; k-- {
+		if !equalParts(cwdParts[len(cwdParts)-k:], relParts[:k]) {
+			continue
+		}
+		rest := relParts[k:]
+		if len(rest) == 0 {
+			return ""
+		}
+		candidate := filepath.Join(append([]string{cwd}, rest...)...)
+		if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+			return `; path repeats the current directory; did you mean "` + candidate + `"?`
+		}
+	}
+	return ""
+}
+
+func equalParts(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // maxPathSuggestions 「did you mean」最多列几条同目录候选：再多就变成噪声清单，
@@ -859,7 +934,10 @@ const maxPathSuggestions = 3
 // 大小写不敏感、先剥扩展名），与工具名建议同一取舍：不够像就不猜。
 // 只读目录：不写盘、**不替换目标路径** —— 建议是错误文案而非自动纠错（猜错文件比报错更糟，
 // 同 GetTool 的 did-you-mean 取舍）；模型仍须自己发起一次调用。
-func similarPathHint(p string) string {
+func similarPathHint(p, cwd string) string {
+	if h := duplicateCwdPathHint(p, cwd); h != "" {
+		return h
+	}
 	parent := filepath.Dir(p)
 	dir, ok := nearestExistingDir(parent)
 	if !ok {
@@ -1056,6 +1134,11 @@ func (t *writeFileTool) ValidParams(_ context.Context, _, arguments string) erro
 	return nil
 }
 
+// DescribeFor 按调用方给出描述（含当前工作目录），实现 tools.ContextDescriber。
+func (t *writeFileTool) DescribeFor(ctx context.Context) string {
+	return describeWithCwd(t.FileTools, ctx, t.Description())
+}
+
 func (t *writeFileTool) Call(ctx context.Context, _, arguments string) (string, error) {
 	// ctx 已取消/已超时 ⇒ 立刻返回（改造前工具完全不看 ctx）。
 	if err := ctx.Err(); err != nil {
@@ -1235,6 +1318,36 @@ func (t *editFileTool) ValidParams(_ context.Context, _, arguments string) error
 	return nil
 }
 
+// DescribeFor 按调用方给出描述（含当前工作目录），实现 tools.ContextDescriber。
+func (t *editFileTool) DescribeFor(ctx context.Context) string {
+	return describeWithCwd(t.FileTools, ctx, t.Description())
+}
+
+// matchEditStrings 在精确匹配失败时尝试**不改变语义**的换行兼容：
+//   - 文件是 CRLF、old_string 是 LF ⇒ 用 CRLF 变体匹配，并把 new_string 也转 CRLF；
+//   - 反之亦然。
+//
+// 只做换行差异（模型复制粘贴最常见的偏差），不做空白/模糊匹配——那会掩盖
+// “old_string 已经过期”的事实。返回实际用于匹配/替换的 old、new 与出现次数。
+func matchEditStrings(file, old, new string) (string, string, int) {
+	if n := strings.Count(file, old); n > 0 {
+		return old, new, n
+	}
+	if strings.Contains(file, "\r\n") && !strings.Contains(old, "\r\n") {
+		v := strings.ReplaceAll(old, "\n", "\r\n")
+		if n := strings.Count(file, v); n > 0 {
+			return v, strings.ReplaceAll(new, "\n", "\r\n"), n
+		}
+	}
+	if !strings.Contains(file, "\r\n") && strings.Contains(old, "\r\n") {
+		v := strings.ReplaceAll(old, "\r\n", "\n")
+		if n := strings.Count(file, v); n > 0 {
+			return v, strings.ReplaceAll(new, "\r\n", "\n"), n
+		}
+	}
+	return old, new, 0
+}
+
 func (t *editFileTool) Call(ctx context.Context, _, arguments string) (string, error) {
 	// ctx 已取消/已超时 ⇒ 立刻返回（改造前工具完全不看 ctx）。
 	if err := ctx.Err(); err != nil {
@@ -1250,7 +1363,7 @@ func (t *editFileTool) Call(ctx context.Context, _, arguments string) (string, e
 	if err != nil {
 		return "", err
 	}
-	if err := statPath(p, "edit_file"); err != nil {
+	if err := statPath(p, "edit_file", t.cwd(ctx)); err != nil {
 		return "", err
 	}
 	// 读-改-写全程持锁：读的是锁定版本，替换不会覆盖并发写者的新内容
@@ -1270,12 +1383,13 @@ func (t *editFileTool) Call(ctx context.Context, _, arguments string) (string, e
 	if err != nil {
 		return "", err
 	}
-	if n := strings.Count(s, a.OldString); n == 0 {
+	oldString, newString, n := matchEditStrings(s, a.OldString, a.NewString)
+	if n == 0 {
 		return "", recoveryError("old_string_not_found", "read_file", fmt.Sprintf("old_string was not found in %s", a.Path), "Re-read the file and copy the exact current text (incl. whitespace); use the shortest unique snippet.")
 	} else if n > 1 {
 		return "", recoveryError("old_string_not_unique", "read_file", fmt.Sprintf("old_string appears %d times in %s", n, a.Path), "Add a bit of surrounding context to make it unique. Do not repeat the same arguments.")
 	}
-	replaced := strings.Replace(s, a.OldString, a.NewString, 1)
+	replaced := strings.Replace(s, oldString, newString, 1)
 	if err := replaceLocked(lock, p, replaced); err != nil {
 		return "", err
 	}

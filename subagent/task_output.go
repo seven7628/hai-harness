@@ -63,7 +63,7 @@ func (t *taskOutputTool) Description() string {
 		"For subagent tasks (task-XXXXXXXX from agent_spawn / subagent_explore) it returns: status, how many rounds have run, one-line \"doing\" summary of the latest round, the produced OUTPUT text (final answer, or the latest round's text while running), the FILES it wrote or edited, and the last few rounds (text excerpt + tool names + files each). " +
 		"Use mode=lines with from_line/to_line to page through the task's session file line by line when you need detail it does not summarize: that file holds the per-round progress records AND the full message history (tool arguments and tool results in full) — read only what you need. " +
 		"Token/cost accounting is intentionally NOT part of this tool's output. " +
-		"For promoted tool tasks (tooltask-XXXXXXXX, listed by TaskList) it returns a state snapshot only: there is no journal and no pullable intermediate output, and their final result is delivered to the main session automatically — do not poll them. " +
+		"For promoted tool tasks (tooltask-XXXXXXXX, listed by TaskList) it returns a state snapshot only: there is no journal and no pullable intermediate output, and their final result is delivered to the main session automatically — do not poll them. Promoted task ids are ephemeral: once the task finishes it disappears from TaskList and TaskOutput returns not found (the result is already delivered); do not retry that id. " +
 		"The final result of a subagent task is ALSO pushed back automatically when the task completes; this tool is for checking progress while it runs (and for verifying the delivered result). " +
 		"(task_id is the identifier returned by agent_spawn)"
 }
@@ -237,7 +237,7 @@ func (t *taskOutputTool) Call(ctx context.Context, _, arguments string) (string,
 	if strings.HasPrefix(a.TaskID, "tooltask-") {
 		info, ok := t.reg.ToolTaskByID(a.TaskID)
 		if !ok {
-			return "", fmt.Errorf("TaskOutput: promoted tool task %q not found — use TaskList to list current task ids", a.TaskID)
+			return "", fmt.Errorf("TaskOutput: promoted tool task %q not found — promoted task ids are ephemeral: if it already finished, its final result was delivered automatically; use TaskList to list current ids, do not retry this id", a.TaskID)
 		}
 		status := "running"
 		if info.Interrupting {

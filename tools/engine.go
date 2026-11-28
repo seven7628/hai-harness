@@ -1236,6 +1236,17 @@ func (e *Engine) timeoutFor(ctx context.Context, c core.ToolCall, nested bool) t
 	return timeout
 }
 
+// truncatedRepairUnsafe 补全末尾结构可能改变语义的工具：这些工具一旦执行就会
+// 写盘/起进程，不能拿“补出来的”参数冒险。只读工具（read_file/grep）补全后最多
+// 多一次 not found，代价低，保持自动修复。
+func truncatedRepairUnsafe(name string) bool {
+	switch name {
+	case "bash", "write_file", "edit_file", "run_python":
+		return true
+	}
+	return false
+}
+
 // execute 单次工具调用全流程：参数校验 → 拦截 → 执行 → 截断，全程事件上报。
 // 实现 ToolUsageProvider 的工具（如子 agent）用量随结果与事件回传。
 // 超时兜底：runBatch 已按本调用时限包了 liftableTimeout（见 timeoutFor 注释）；
@@ -1282,7 +1293,14 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 	// 语法问题，先做语法级安全修复（只动语法不动语义，修不出合法 JSON 则原样回退），
 	// 再用修复后的参数校验+执行。历史 ToolCall 保留原参（审计），ToolResponse.Arguments
 	// 带实际执行参数（与 PreToolUse 改写同语义）。
-	call.Arguments = RepairArguments(call.Arguments)
+	repairedArgs, repairedTruncated := RepairArgumentsWithInfo(call.Arguments)
+	call.Arguments = repairedArgs
+	if repairedTruncated && truncatedRepairUnsafe(call.Name) {
+		return e.finish(ctx, handler, call, finishInput{
+			result: "invalid params: arguments look truncated (auto-repair would have appended missing quotes/braces); re-send the full arguments instead of a partial one",
+			isErr:  true,
+		})
+	}
 
 	if err := tool.ValidParams(ctx, call.Name, call.Arguments); err != nil {
 		// 明确回传失败原因：合法 JSON 但缺 schema 必填字段 → 中央层列出缺失字段
@@ -1375,12 +1393,33 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 	var execStatus *core.ExecStatus
 	isErr := false
 	if cmdText, code, timedOut, canceled, ok := execSink.Exit(); ok {
-		execStatus = &core.ExecStatus{ExitCode: code, TimedOut: timedOut, Canceled: canceled, Cwd: execSink.Cwd()}
+		pipeline := execSink.Pipeline()
+		execStatus = &core.ExecStatus{ExitCode: code, TimedOut: timedOut, Canceled: canceled, Cwd: execSink.Cwd(), Pipeline: pipeline}
+		// 先看每一段：`go test … | tail` 的整体退出码是 tail 的 0，单看 code
+		// 会把测试失败记成成功。pipelineFailure 只把 build/test 等非良性段
+		// 升级为失败，`grep | head` / `go test | grep` 的良性 1 不误伤。
+		pipelineBad, pipelineNotice := pipelineFailure(cmdText, pipeline)
+		if pipelineBad {
+			out += pipelineNotice
+		}
+		benignNonzero := code != 0 && benignNonZeroExit(cmdText, code, out, pipeline)
 		switch {
-		case timedOut || canceled:
-			isErr = true // 超时/取消：输出为部分，必须判失败
-		case code != 0 && !benignNonZeroExit(cmdText, code):
+		case timedOut:
+			isErr = true // 超时：输出为部分，必须判失败
+			execStatus.Outcome = "timeout"
+		case canceled:
+			isErr = true // 用户中断/会话关闭：不是命令自身失败
+			execStatus.Outcome = "canceled"
+		case pipelineBad:
+			isErr = true
+			execStatus.Outcome = "command_failed"
+		case code != 0 && !benignNonzero:
 			isErr = true // 真实失败（go build/test/lint 等）
+			execStatus.Outcome = "command_failed"
+		case code != 0 && benignNonzero:
+			execStatus.Outcome = "benign_nonzero"
+		default:
+			execStatus.Outcome = "ok"
 		}
 	}
 	// 图片类工具（read_file 读图 / 截图 / MCP image）回传图片内容块：文本照常截断，
@@ -1552,16 +1591,31 @@ func (e *Engine) finish(ctx context.Context, handler events.EventHandler, call c
 		// 见 fallbackErrorCode 注释与 FIX_PLAN_BATCH1.md 非目标 2）。
 		code := errorCode(r.ToolError)
 		if code == "" && in.isErr {
-			// 取消判定**先于**文本兜底：取消是结构化事实（Exec.Canceled = 父 ctx 被取消，
-			// 见 B5），而取消的输出文本往往同时含 "timed out"/"context canceled"，交给
-			// fallbackErrorCode 只会落 unclassified —— 指标/看板就无法按 code 统计取消
-			//（替代口径 Exec.Canceled 只在事件里，跨工具聚合要特判）。
-			// 与 timeout 严格区分：Exec.TimedOut 仍走文本兜底（"deadline exceeded" → timeout），
-			// 二者对模型是不同事实（取消不是命令的问题，也不该建议调大 timeout）。
-			if in.exec != nil && in.exec.Canceled {
-				code = errorCodeCanceled
-			} else {
-				code = fallbackErrorCode(in.result)
+			// 结构化结局优先：Exec.Outcome 是 engine 已经归一化的事实（command_failed /
+			// timeout / canceled …），比再从 Result 文本猜稳定得多；尤其管道失败时
+			// 整体 exit_code 可能是 0，文本里只有 FAIL。取消仍先于文本兜底（B5 语义）。
+			if in.exec != nil {
+				switch in.exec.Outcome {
+				case "command_failed":
+					// 命令失败时优先保留更具体的文本分类（file_not_found / shell_syntax /
+					// policy_block / git_error …）；都没有才落通用的 command_failed。
+					if c := fallbackErrorCode(in.result); c != "unclassified" {
+						code = c
+					} else {
+						code = "command_failed"
+					}
+				case "timeout":
+					code = "timeout"
+				case "canceled":
+					code = errorCodeCanceled
+				}
+			}
+			if code == "" {
+				if in.exec != nil && in.exec.Canceled {
+					code = errorCodeCanceled
+				} else {
+					code = fallbackErrorCode(in.result)
+				}
 			}
 		}
 		handler(ctx, events.WithAgentTaskID(ctx, &events.ToolResponse{
@@ -1987,6 +2041,16 @@ const (
 func fallbackErrorCode(result string) string {
 	r := strings.ToLower(result)
 	switch {
+	case strings.Contains(r, "too many open files"):
+		return "resource_exhausted"
+	case strings.Contains(r, "选区任务"):
+		return "policy_block"
+	case strings.Contains(r, "high-risk command rejected"):
+		return "policy_block"
+	case strings.Contains(r, "does not support background"), strings.Contains(r, "不支持后台运行"):
+		return "unsupported_capability"
+	case strings.Contains(r, "is not a git repository"), strings.Contains(r, "git_worktree:"):
+		return "git_error"
 	case strings.Contains(r, "file not found"), strings.Contains(r, "文件不存在"),
 		strings.Contains(r, "no such file or directory"):
 		return "file_not_found"
@@ -1996,9 +2060,30 @@ func fallbackErrorCode(result string) string {
 		return "not_a_file"
 	case strings.Contains(r, "transport error"), strings.Contains(r, "transport closed"):
 		return "transport_error"
+	case strings.Contains(r, "context canceled"), strings.Contains(r, "context cancelled"):
+		return "canceled"
 	case strings.Contains(r, "deadline exceeded"), strings.Contains(r, "timed out"), strings.Contains(r, "timeout"):
 		return "timeout"
+	case strings.Contains(r, "syntax error"):
+		return "shell_syntax"
+	case strings.Contains(r, "todo: id"):
+		return "stale_id"
+	case strings.Contains(r, "already finished"):
+		return "task_finished"
+	case strings.Contains(r, "task not found"),
+		(strings.Contains(r, "promoted tool task") && strings.Contains(r, "not found")):
+		return "task_not_found"
+	case strings.Contains(r, "name too long"):
+		return "invalid_params"
+	case strings.Contains(r, "invalid params"):
+		return "invalid_params"
+	case strings.Contains(r, "no module named"):
+		return "missing_dependency"
+	case strings.Contains(r, "python_runtime_unavailable"):
+		return "runtime_unavailable"
 	case strings.Contains(r, "is not registered"):
+		return "unknown_tool"
+	case strings.Contains(r, "unknown tool"):
 		return "unknown_tool"
 	default:
 		return "unclassified"

@@ -38,6 +38,21 @@ func WithRelease(inner Sandbox, gate ReleaseGate) Sandbox {
 	return &releaseSandbox{inner: inner, gate: gate}
 }
 
+// StartBackground 转发到 inner 的后台能力。
+//
+// 为什么必须显式实现：releaseSandbox 是 WithRelease 的返回类型；Go 的接口断言
+// `sbx.(BackgroundStarter)` 看的是**外层动态类型**，只转发 Run 会让 Seatbelt 的
+// StartBackground 在包装后凭空消失 —— 桌面端所有 run_in_background 都报
+// “当前执行后端不支持后台运行”，而描述却承诺支持。能力是包装的一部分，
+// 不能因为包一层就丢。
+func (r *releaseSandbox) StartBackground(ctx context.Context, spec ExecSpec) (BackgroundProc, error) {
+	bs, ok := r.inner.(BackgroundStarter)
+	if !ok {
+		return nil, errNoBackground
+	}
+	return bs.StartBackground(ctx, spec)
+}
+
 func (r *releaseSandbox) Run(ctx context.Context, spec ExecSpec) (string, error) {
 	out, err := r.inner.Run(ctx, spec)
 	if !IsSeatbeltBlocked(out) {

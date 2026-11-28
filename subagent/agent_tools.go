@@ -97,6 +97,7 @@ func (t *agentSendTool) Description() string {
 	return "Send a message TO a running background subagent (one-way: main → sub). " +
 		"The subagent receives it at its next round boundary; this tool does NOT return the subagent's reply — " +
 		"the sub's final result is pushed back automatically when the task completes. " +
+		"This only works on a RUNNING task; for a finished subagent task use agent_resume, and for a finished promoted tool task use TaskOutput/TaskList (do not resend). " +
 		"(task_id is the identifier returned by agent_spawn)"
 }
 func (t *agentSendTool) Parameters() any {
@@ -134,7 +135,7 @@ func (t *agentSendTool) Call(ctx context.Context, _, arguments string) (string, 
 	}
 	if err := t.reg.Send(a.TaskID, a.Message); err != nil {
 		if errors.Is(err, ErrTaskFinished) {
-			return "", fmt.Errorf("agent_send: task %s already finished — its final result was (or will be) delivered automatically to whoever delegated it; use TaskList to check status, do not resend", a.TaskID)
+			return "", fmt.Errorf("agent_send: task %s already finished — its final result was (or will be) delivered automatically to whoever delegated it; use TaskList to check status. For a finished SUBAGENT task that should continue, use agent_resume; do not resend with agent_send", a.TaskID)
 		}
 		return "", fmt.Errorf("agent_send: %w", err)
 	}

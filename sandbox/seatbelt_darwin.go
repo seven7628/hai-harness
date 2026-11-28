@@ -270,7 +270,7 @@ func filterExplicitDenied(open, sensitive []string) []string {
 	return out
 }
 
-// Run 在 sandbox-exec 沙箱内执行 sh -c 命令；语义与 NoSandbox 完全对齐
+// Run 在 sandbox-exec 沙箱内执行 shell 命令（Shell 指定解释器；空 = sh）；语义与 NoSandbox 完全对齐
 // （含 ExecSpec.ExitCode/TimedOut/Canceled 结局回填）。
 // 策略与命令是独立 argv（Go exec 直传，无中间 shell 引号注入面）；沿用独立进程组
 // + 超时杀整组 + 最小环境白名单（isolatedEnv 不泄漏 agent 密钥/token）。
@@ -280,7 +280,7 @@ func filterExplicitDenied(open, sensitive []string) []string {
 // 活着；独立进程组；最小环境白名单。stderr 继承父进程（不接管道）⇒ 子进程诊断照常
 // 进日志，且不污染协议流。
 func (s *Seatbelt) Start(ctx context.Context, spec ExecSpec) (Process, error) {
-	argv := []string{seatbeltBin, "-p", s.Policy, "sh", "-c", spec.Command}
+	argv := append([]string{seatbeltBin, "-p", s.Policy}, shellArgv(spec)...)
 	return startProcProcess(ctx, argv, spec.Cwd, isolatedEnv())
 }
 
@@ -290,12 +290,13 @@ func (s *Seatbelt) Start(ctx context.Context, spec ExecSpec) (Process, error) {
 // 独立进程组 ⇒ 与调用方那次执行的组无关 ⇒ 不会被那次执行的收组波及）。
 // 差别：stdout/stderr 合并写进日志文件（不是协议管道），stdin 接 /dev/null。
 func (s *Seatbelt) StartBackground(ctx context.Context, spec ExecSpec) (BackgroundProc, error) {
-	argv := []string{seatbeltBin, "-p", s.Policy, "sh", "-c", spec.Command}
+	argv := append([]string{seatbeltBin, "-p", s.Policy}, shellArgv(spec)...)
 	return startBackgroundProcess(ctx, argv, spec.Cwd, isolatedEnv(), spec.BackgroundLog)
 }
 
 func (s *Seatbelt) Run(ctx context.Context, spec ExecSpec) (string, error) {
-	cmd := exec.Command(seatbeltBin, "-p", s.Policy, "sh", "-c", spec.Command)
+	argv := append([]string{seatbeltBin, "-p", s.Policy}, shellArgv(spec)...)
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = spec.Cwd
 	cmd.Env = isolatedEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // 独立进程组

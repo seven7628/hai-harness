@@ -68,6 +68,21 @@ type ExecStatus struct {
 	// Canceled = 命令被中断（父 ctx 取消：用户中断 / 会话关闭 / 后台任务中断）而非
 	// 时限到点。与 TimedOut 互斥；语义不同（取消不是命令的问题，也不该建议调大 timeout）。
 	Canceled bool `json:"canceled,omitempty"`
+
+	// Pipeline 管道各阶段的退出码（bash 工具采集；空 = 没有管道或未采集）。
+	//
+	// 为什么单独记：`go test ... | tail` 的整体退出码是 tail 的 0，单看 ExitCode
+	// 会把测试失败记成成功。这里保留每一段，engine 据此把 build/test 阶段的失败
+	// 升级为 IsError，同时不把 `grep | head` 这类良性非零当成失败。
+	Pipeline []int `json:"pipeline_exit_codes,omitempty"`
+
+	// Outcome 命令的归一化结局（engine 填；空 = 旧事件/非命令工具）：
+	//   ok | command_failed | benign_nonzero | timeout | canceled
+	//
+	// 这是给指标/看板用的稳定口径：IsError 仍然表示「这次调用是否成功」，
+	// Outcome 再区分「失败是命令失败、良性非零、超时还是用户取消」，
+	// 不需要消费方再解析 Result 文本里的 [exit: …]。
+	Outcome string `json:"outcome,omitempty"`
 }
 
 // ToolResult 一次工具执行结果，Id 与 ToolCall.Id 对应。
