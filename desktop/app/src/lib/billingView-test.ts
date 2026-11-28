@@ -191,7 +191,7 @@ test('列表行：余额 / 仅已用 分开标（组件据此决定「余额」�
 
 test('列表行：无能力 / 未连接整块留空；出错给 error；stale 降为 muted', () => {
   const unsupported: BillingSnapshot = { provider: 'openai', fetched_at: '', kind: 'none', error_code: 'billing_unsupported' }
-  assert.deepEqual(rowMeterOf(unsupported), { kind: 'none', primary: '', tone: 'muted', rest: [], hasData: false })
+  assert.deepEqual(rowMeterOf(unsupported), { kind: 'none', primary: '', tone: 'muted', limited: false, rest: [], hasData: false })
   assert.deepEqual(rowMeterOf(undefined).kind, 'none')
   assert.equal(rowMeterOf({ ...balanceSnap(1), not_connected: true, error_code: 'billing_no_key' }).kind, 'none')
   const err = rowMeterOf({ ...balanceSnap(1), balance: undefined, error_code: 'billing_network' })
@@ -220,4 +220,46 @@ test('本地花费一次扫完：按 provider 分组，裸模型名不计，跨�
   assert.equal(all.size, 2)
   // 单家口径与分组口径一致
   assert.deepEqual(localSpendOf(rows, 'deepseek', now), all.get('deepseek'))
+})
+
+// —— 已达上限（上游 status=rate-limited）——
+// 这条口径的失败方式刚好是用户报的那个 bug 的反面：「100%」既可能是真满额，
+// 也可能只是 99.6% 被四舍五入 —— 只有上游的 status 才能区分，所以徽标**只认 status**。
+test('已达上限：只认上游 status，不按 percent=100 猜', () => {
+  const capped = meterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 100, status: 'rate-limited' }]))
+  assert.equal(capped.limited, true)
+  assert.equal(capped.tone, 'danger')
+
+  // 100% 但没有 status（或 status=ok）→ 不画徽标（可能只是舍入）
+  const rounded = meterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 100, status: 'ok' }]))
+  assert.equal(rounded.limited, false)
+  assert.equal(meterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 100 }])).limited, false)
+
+  // 刚用 1% 的窗口：是 1%，不是「已满」
+  const one = meterOf(quotaSnap([{ key: 'weekly', label: 'week', percent: 1, status: 'ok' }]))
+  assert.equal(one.text, 'week 1%')
+  assert.equal(one.limited, false)
+
+  // 余额型没有窗口状态，永远不带徽标
+  assert.equal(meterOf(balanceSnap(10)).limited, false)
+})
+
+test('已达上限的行：徽标只跟着主读数（最紧窗口），其余窗口进 rest', () => {
+  // 只有 month 满了：徽标属于主读数，别的窗口（5h 3% / week 56%）不该被说成满
+  const capped = rowMeterOf(quotaSnap([
+    { key: 'monthly', label: 'month', percent: 100, status: 'rate-limited' },
+    { key: 'rolling', label: '5h', percent: 3, status: 'ok' },
+    { key: 'weekly', label: 'week', percent: 56, status: 'ok' },
+  ]))
+  assert.equal(capped.primary, 'month 100%')
+  assert.equal(capped.limited, true)
+  assert.deepEqual(capped.rest, ['week 56%', '5h 3%'])
+
+  const fine = rowMeterOf(quotaSnap([
+    { key: 'monthly', label: 'month', percent: 56, status: 'ok' },
+    { key: 'weekly', label: 'week', percent: 1, status: 'ok' },
+  ]))
+  assert.equal(fine.primary, 'month 56%')
+  assert.equal(fine.limited, false)
+  assert.equal(rowMeterOf(balanceSnap(0)).limited, false)
 })

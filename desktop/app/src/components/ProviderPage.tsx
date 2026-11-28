@@ -6,7 +6,7 @@ import { getTransport } from '../transport'
 import type { ProviderCfg, ProviderPreset } from '../transport/types'
 import { ChevronDown, ChevronLeft, EyeIcon, EyeOffIcon, ImageIcon, Plus, SearchIcon } from './icons'
 import { ProviderGlyph } from './ProviderGlyph'
-import { fmtMoney, localSpendAll, meterOf, resetIn, rowMeterOf, sortedWindows, type MeterTone, type RowMeterView } from '../lib/billingView'
+import { fmtMoney, localSpendAll, meterOf, resetIn, rowMeterOf, sortedWindows, windowLimited, type MeterTone, type RowMeterView } from '../lib/billingView'
 import SetHead from './SetHead'
 import { CATEGORY_ORDER, assertCatalogCoverage, availableEntries, catalogByID, categoryCounts, countByHost, hostOfURL, nextFreeID, searchCatalog, sortConfigured, type CatalogEntry, type CatalogCategory } from '../lib/providerCatalog'
 
@@ -539,7 +539,8 @@ export default function ProviderPage() {
       for (const w of sortedWindows(snap)) {
         const pct = typeof w.percent === 'number' ? `${Math.round(w.percent)}%` : t('provider.meter.noReading')
         const reset = resetIn(w.resets_at)
-        lines.push(`${w.label ?? w.key} ${pct}${reset ? ' · ' + t('provider.meter.resetsIn').replace('{t}', reset) : ''}`)
+        const cap = windowLimited(w) ? ` · ${t('provider.meter.limited')}` : ''
+        lines.push(`${w.label ?? w.key} ${pct}${cap}${reset ? ' · ' + t('provider.meter.resetsIn').replace('{t}', reset) : ''}`)
       }
     } else if (snap?.kind === 'balance') {
       if (snap.balance) lines.push(`${t('provider.meter.balance')} ${fmtMoney(snap.balance)}`)
@@ -658,6 +659,7 @@ export default function ProviderPage() {
               <span className={`pvp-meter-txt ${rm.kind === 'error' || rm.kind === 'noReading' ? 'muted' : rm.tone}`}>
                 {primary || '—'}
               </span>
+              {rm.limited && <span className="pvp-cap">{t('provider.meter.limitedShort')}</span>}
             </span>
           )}
           {sub && <span className="pvp-meter-sub">{sub}</span>}
@@ -738,6 +740,7 @@ export default function ProviderPage() {
                 <span className="pvp-bill-k">{w.label ?? w.key}</span>
                 <span className={`pvp-bar wide ${tone}`}>{pct !== null && <i style={{ width: `${pct > 0 ? Math.max(2, pct) : 0}%` }} />}</span>
                 <span className={`pvp-bill-v ${tone}`}>{pct !== null ? `${Math.round(pct)}%` : t('provider.meter.noReading')}</span>
+                {windowLimited(w) && <span className="pvp-cap">{t('provider.meter.limited')}</span>}
                 <span className="pvp-bill-reset">{reset ? t('provider.meter.resetsIn').replace('{t}', reset) : ''}</span>
               </div>
             )

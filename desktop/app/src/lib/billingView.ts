@@ -8,6 +8,15 @@ import type { BillingMoney, BillingSnapshot, BillingWindow } from '../transport/
 
 export type MeterTone = 'ok' | 'warn' | 'danger' | 'muted'
 
+// LIMITED_STATUS 上游用 status 表达「这个窗口已经用满、请求会被挡」：OpenCode Go 的 rate-limited。
+// 它和 percent=100 **不是一回事**（99.6 四舍五入也能显示成 100%），所以状态要单独带出来：
+// 只按颜色/数字判断「满额」，用户会分不清「真满」和「差一点」。
+export const LIMITED_STATUS = 'rate-limited'
+
+export function windowLimited(w?: BillingWindow): boolean {
+  return w?.status === LIMITED_STATUS
+}
+
 // 阈值：<70 中性、70–90 警告、>=90 危险。与设计稿一致（docs/PROVIDER_MANAGEMENT_REDESIGN.md §7）。
 export function toneOfPercent(p: number): MeterTone {
   if (!Number.isFinite(p)) return 'muted'
@@ -43,6 +52,8 @@ export interface MeterView {
   text: string
   percent?: number
   tone: MeterTone
+  // limited 上游说「已用满」（不是「快到 100%」）；组件据此画「已达上限」
+  limited: boolean
   hint: string
   // hasData 供 hover/详情判断（true 才显示刷新按钮的「有值」态）
   hasData: boolean
@@ -51,26 +62,27 @@ export interface MeterView {
 // meterOf 列表行 chip 的唯一口径。
 // detail 文案（原因/重置时间）走 hint，不放进行内——行只有 168px。
 export function meterOf(snap?: BillingSnapshot): MeterView {
-  if (!snap) return { text: '', tone: 'muted', hint: '', hasData: false }
+  if (!snap) return { text: '', tone: 'muted', limited: false, hint: '', hasData: false }
   if (snap.not_connected || snap.error_code === 'billing_no_key') {
-    return { text: '', tone: 'muted', hint: 'no-key', hasData: false }
+    return { text: '', tone: 'muted', limited: false, hint: 'no-key', hasData: false }
   }
   // 刷新失败但保留着上次成功的读数：照样显示数字（灰 + 角标），不要让好数据变空白。
   const staleWithData = Boolean(snap.stale) && Boolean(snap.balance || snap.used || (snap.windows ?? []).length)
   if (snap.error_code && !staleWithData) {
-    return { text: '', tone: 'muted', hint: snap.error_code, hasData: false }
+    return { text: '', tone: 'muted', limited: false, hint: snap.error_code, hasData: false }
   }
   if (snap.kind === 'quota') {
     const w = worstWindow(snap)
     if (!w || typeof w.percent !== 'number') {
       // 窗口上报了但没有读数：给一个明确的文字，而不是 0%。
-      return { text: '—', tone: 'muted', hint: 'no-reading', hasData: false }
+      return { text: '—', tone: 'muted', limited: false, hint: 'no-reading', hasData: false }
     }
     const pct = Math.round(w.percent)
     return {
       text: `${w.label ?? w.key} ${pct}%`,
       percent: w.percent,
       tone: snap.stale ? 'muted' : toneOfPercent(w.percent),
+      limited: windowLimited(w),
       hint: w.resets_at ?? '',
       hasData: true,
     }
@@ -79,14 +91,14 @@ export function meterOf(snap?: BillingSnapshot): MeterView {
     const bal = snap.balance
     if (bal) {
       const tone: MeterTone = snap.stale ? 'muted' : bal.amount <= 0 ? 'danger' : 'ok'
-      return { text: fmtMoney(bal), tone, hint: '', hasData: true }
+      return { text: fmtMoney(bal), tone, limited: false, hint: '', hasData: true }
     }
     // 只有用量没有余额（new-api 哨兵额度）：显示本期用量。
     if (snap.used) {
-      return { text: fmtMoney(snap.used), tone: snap.stale ? 'muted' : 'ok', hint: 'used-only', hasData: true }
+      return { text: fmtMoney(snap.used), tone: snap.stale ? 'muted' : 'ok', limited: false, hint: 'used-only', hasData: true }
     }
   }
-  return { text: '', tone: 'muted', hint: '', hasData: false }
+  return { text: '', tone: 'muted', limited: false, hint: '', hasData: false }
 }
 
 // —— 列表行口径 ——
@@ -99,6 +111,8 @@ export interface RowMeterView {
   primary: string
   percent?: number
   tone: MeterTone
+  // limited 主读数那个窗口已用满（上游 status=rate-limited）；其余窗口的状态在悬停提示里
+  limited: boolean
   // rest 其余窗口（已用降序，最多 2 个）：'5h 40% · month 12%'
   rest: string[]
   hasData: boolean
@@ -109,7 +123,7 @@ export interface RowMeterView {
 //   · 出错 / 无能力分开：无能力整块留空（16 行里大半是这种，出现标记只会变噪声），
 //     出错给一个 muted 的「—」，原因在悬停提示里。
 export function rowMeterOf(snap?: BillingSnapshot): RowMeterView {
-  const empty: RowMeterView = { kind: 'none', primary: '', tone: 'muted', rest: [], hasData: false }
+  const empty: RowMeterView = { kind: 'none', primary: '', tone: 'muted', limited: false, rest: [], hasData: false }
   if (!snap || snap.not_connected || snap.error_code === 'billing_no_key') return empty
   if (snap.error_code === 'billing_unsupported') return empty
   const staleWithData = Boolean(snap.stale) && Boolean(snap.balance || snap.used || (snap.windows ?? []).length)
@@ -125,6 +139,7 @@ export function rowMeterOf(snap?: BillingSnapshot): RowMeterView {
       primary: `${w.label ?? w.key} ${Math.round(pct)}%`,
       percent: pct,
       tone: snap.stale ? 'muted' : toneOfPercent(pct),
+      limited: windowLimited(w),
       rest: ws.slice(1, 3).map((x) => `${x.label ?? x.key} ${Math.round(x.percent as number)}%`),
       hasData: true,
     }
@@ -135,13 +150,14 @@ export function rowMeterOf(snap?: BillingSnapshot): RowMeterView {
         kind: 'balance',
         primary: fmtMoney(snap.balance),
         tone: snap.stale ? 'muted' : snap.balance.amount <= 0 ? 'danger' : 'ok',
+        limited: false,
         rest: [],
         hasData: true,
       }
     }
     // 只有用量没有余额（new-api 哨兵额度）：金额是「已用」，组件按 kind 决定标签。
     if (snap.used) {
-      return { kind: 'used', primary: fmtMoney(snap.used), tone: snap.stale ? 'muted' : 'ok', rest: [], hasData: true }
+      return { kind: 'used', primary: fmtMoney(snap.used), tone: snap.stale ? 'muted' : 'ok', limited: false, rest: [], hasData: true }
     }
   }
   return empty

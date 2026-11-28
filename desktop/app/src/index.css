@@ -13925,6 +13925,14 @@ button.file-operation:hover { background: color-mix(in srgb, var(--surface) 65%,
 .pvp-meter-txt.warn { color: var(--warning); }
 .pvp-meter-txt.danger { color: var(--danger); }
 .pvp-meter-txt.muted { color: var(--text-3); }
+/* 上限徽标：只在上游说 status=rate-limited 时出现（percent=100 ≠ 已满）——
+   「真满」与「99.6% 舍入成 100%」在这一列里必须能一眼分开，所以文字 + 颜色双编码。 */
+.pvp-cap {
+  flex: 0 0 auto; font-size: 10px; line-height: 1.5; padding: 0 6px; border-radius: 8px;
+  color: var(--danger); white-space: nowrap;
+  border: 1px solid color-mix(in srgb, var(--danger) 42%, transparent);
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+}
 .pvp-bar {
   display: inline-flex; width: 48px; height: 4px; border-radius: 999px;
   background: var(--border-strong); overflow: hidden; flex: 0 0 auto;
