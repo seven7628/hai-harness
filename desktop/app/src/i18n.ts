@@ -385,6 +385,15 @@ const zh: Record<string, string> = {
   'left.noSessions': '暂无会话',
   // 插件分组（虚拟 Project，docs/creator-mode-v0.1/09-agent-bridge.md §9）：
   // 两个子组只在「同时存在已安装与已卸载」时才带标题（只有一组时分组头已够）。
+  // 会话正文选中文本 → 右键（引用到会话 / 复制）
+  'selection.copy': '复制',
+  'selection.quote': '引用到会话',
+  'selection.copied': '已复制',
+  'selection.quoteFailed': '引用失败',
+  'selection.copyFailed': '复制失败',
+  'selection.quoted': '已插进草稿（不会自动发送）',
+  'selection.tooLarge': '选中的内容太长（上限 8 KiB），请分段引用',
+  'selection.quoteSource': '对话选中',
   'left.artifactSessions': '产物会话',
   'left.plugins': '插件',
   'left.pluginsInstalled': '已安装',
@@ -2762,6 +2771,15 @@ const en: Record<string, string> = {
   'left.newFolder': 'New Folder…',
   'left.noProjects': 'No workspaces',
   'left.noSessions': 'No sessions',
+  // Selected text in the conversation → right-click (quote into the chat / copy)
+  'selection.copy': 'Copy',
+  'selection.quote': 'Quote into the chat',
+  'selection.copied': 'Copied',
+  'selection.quoteFailed': 'Could not quote it',
+  'selection.copyFailed': 'Could not copy it',
+  'selection.quoted': 'Added to the draft (not sent)',
+  'selection.tooLarge': 'That selection is too long (8 KiB limit) — quote it in parts',
+  'selection.quoteSource': 'Quoted from the chat',
   'left.artifactSessions': 'Artifact sessions',
   'left.plugins': 'Plugins',
   'left.pluginsInstalled': 'Installed',

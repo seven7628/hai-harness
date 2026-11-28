@@ -1765,6 +1765,8 @@ export default function Narrative({ viewSid, source, header, footer, density: de
   return (
     <div
       className={`narrative${animOn ? ' narrative-enter' : ''}${crossFade ? ' is-crossfade' : ''}`}
+      // 选区右键（引用/复制）的作用域标记：SelectionMenu 只接管这里面的右键。
+      data-quote-scope="narrative"
       // ## 为什么这里**没有** key（2026-10-21 修 bug）
       //
       // 上一版把 enterAnimAt 放进 key 来「重播渐入动画」：

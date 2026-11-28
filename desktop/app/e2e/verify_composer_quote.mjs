@@ -128,7 +128,10 @@ const stub: Record<string, unknown> = {
 })
 
 const { createRoot } = await import('react-dom/client')
-const [{ default: Composer }] = await Promise.all([import('../../src/components/Composer')])
+const [{ default: Composer }, { default: SelectionMenu }] = await Promise.all([
+  import('../../src/components/Composer'),
+  import('../../src/components/SelectionMenu'),
+])
 const { setPluginBaseUrlForTest } = await import('../../src/surfaces/plugin/loader')
 setPluginBaseUrlForTest((id: string) => \`/e2e/${path.basename(PROBE_DIR)}/plugins/\${id}\`)
 const { useAppStore } = await import('../../src/store/useAppStore')
@@ -137,6 +140,7 @@ createRoot(document.getElementById('root')!).render(
   <div style={{ display: 'flex', flexDirection: 'column', minHeight: '100vh', background: 'var(--bg)' }}>
     <div style={{ flex: '1 1 auto' }} />
     <Composer />
+    <SelectionMenu />
   </div>,
 )
 
@@ -229,6 +233,9 @@ try {
   await page.keyboard.type('我的问题：')
   const okQuote = await call('composer.quote', { text: '  选中了一段讲义  ', source: { id: 'sel-1', title: '讲义 p.12' } })
   check('回执 ok', okQuote?.ok === true, JSON.stringify(okQuote))
+  // 回执只说明「投递成功」；草稿是 React state，提交要等下一帧（这里等它真的落进 textarea，
+  // 读早了就是一条与实现无关的假红 —— 2026-11-27 实测同一条断言会偶发失败）。
+  await page.waitForFunction(() => (document.querySelector('textarea.input')?.value ?? '').includes('选中了一段讲义'), null, { timeout: 2000 }).catch(() => null)
   const d1 = await draft()
   check('文本进了草稿（trim 过）', d1.includes('选中了一段讲义'), JSON.stringify(d1))
   check('用户已经打的字还在（追加，不覆盖）', d1.startsWith('我的问题：'), JSON.stringify(d1))
@@ -283,6 +290,72 @@ try {
   const back = await draft()
   check('切回来的草稿 = 第一个会话那份', back === firstDraft, JSON.stringify(back))
   check('切回来的 chip 也回来了', (await chips()).length === 1, JSON.stringify(await chips()))
+
+  console.log('\nT10 会话正文选中文本 → 右键：复制 / 引用到会话')
+  // 会话正文由本文档注入一段带作用域标记的文本（真 Narrative 的根节点同样带 data-quote-scope）。
+  await page.evaluate(() => {
+    const d = document.createElement('div')
+    d.id = 'probe-scope'
+    d.setAttribute('data-quote-scope', 'narrative')
+    d.style.cssText = 'position:fixed;left:20px;top:20px;width:320px;color:#fff;background:#111;padding:8px'
+    d.textContent = '这是会话正文里的选中文本'
+    document.body.appendChild(d)
+  })
+  const selectIn = async (sel) => {
+    await page.evaluate((q) => {
+    const el = document.querySelector(q)
+    const range = document.createRange()
+    range.selectNodeContents(el)
+    const s = window.getSelection()
+    s.removeAllRanges()
+    s.addRange(range)
+    const r = el.getBoundingClientRect()
+    el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 6, clientY: r.top + 6 }))
+  }, sel)
+    // React 的 setState 在事件处理里是异步提交的：等菜单真的挂上再断言。
+    await page.waitForSelector('[data-selection-menu]', { timeout: 2000 }).catch(() => null)
+    return page.evaluate(() => !!document.querySelector('[data-selection-menu]'))
+  }
+  const clearSel = () => page.evaluate(() => window.getSelection()?.removeAllRanges())
+
+  check('正文里选中后右键 → 菜单出现', await selectIn('#probe-scope'))
+  check('菜单有两项（复制 / 引用到会话）',
+    (await page.evaluate(() => document.querySelectorAll('[data-selection-menu] .ctx-item').length)) === 2)
+  await clearSel()
+  await page.click('[data-sel-quote]')
+  await page.waitForTimeout(50)
+  const quotedDraft = await draft()
+  check('「引用到会话」进了草稿', quotedDraft.includes('这是会话正文里的选中文本'), JSON.stringify(quotedDraft))
+  check('引用带来源 chip', (await chips()).includes('对话选中'), JSON.stringify(await chips()))
+  check('引用后菜单关闭', !(await page.evaluate(() => !!document.querySelector('[data-selection-menu]'))))
+
+  // 作用域外（body 直接选中）→ 不接管，系统菜单照常
+  const outside = await page.evaluate(() => {
+    const d = document.createElement('div')
+    d.id = 'probe-outside'
+    d.style.cssText = 'position:fixed;left:20px;top:120px;width:320px'
+    d.textContent = '不在作用域里的文本'
+    document.body.appendChild(d)
+    const range = document.createRange()
+    range.selectNodeContents(d)
+    const s = window.getSelection()
+    s.removeAllRanges()
+    s.addRange(range)
+    d.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 30, clientY: 130 }))
+    return !!document.querySelector('[data-selection-menu]')
+  })
+  check('作用域外右键 → 不接管（放行系统菜单）', outside === false)
+  await clearSel()
+
+  // 输入框里右键 → 不接管（粘贴/拼写菜单不能被吃掉）
+  const inInput = await page.evaluate(() => {
+    const ta = document.querySelector('textarea.input')
+    ta.focus()
+    ta.setSelectionRange(0, Math.min(2, ta.value.length))
+    ta.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 40 }))
+    return !!document.querySelector('[data-selection-menu]')
+  })
+  check('输入框里右键 → 不接管', inInput === false)
 
   console.log('\nT9 全程零 pageerror')
   check('pageerror = 0', errs.length === 0, errs.slice(0, 3).join(' | '))

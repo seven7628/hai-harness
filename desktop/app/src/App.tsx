@@ -5,6 +5,7 @@ import LeftPanel from './components/LeftPanel'
 import CenterPanel from './components/CenterPanel'
 import RightPanel from './components/RightPanel'
 import Statusbar from './components/Statusbar'
+import SelectionMenu from './components/SelectionMenu'
 import SkillsPage from './components/SkillsPage'
 import { PlatformLibraryPage } from './components/library/PlatformLibraryPage'
 import CronPage from './components/CronPage'
@@ -678,6 +679,9 @@ export default function App() {
       ) : null}
       {/* Hub 现在是 App shell 的一部分，状态栏常驻（工作区与 Hub 共用同一条底栏）。 */}
       <Statusbar />
+      {/* 会话正文的「选中 → 右键：复制 / 引用到会话」。判据在 lib/selectionQuote（有单测），
+          只接管 [data-quote-scope] 里的右键，输入框一律放行系统菜单。 */}
+      <SelectionMenu />
       {hubEditor ? (
         <AgentEditor
           agent={hubEditor === 'new' ? null : hubEditor}

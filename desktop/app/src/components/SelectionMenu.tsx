@@ -1,0 +1,119 @@
+// SelectionMenu —— 会话页「选中文本 → 右键：复制 / 引用到会话」。
+//
+// 只接管**会话正文**里的右键（容器带 `data-quote-scope`，见 Narrative 的根节点）：
+//   · 输入框/可编辑区一律放行系统菜单 —— 粘贴/拼写/lookup 是那里的必需功能；
+//   · 侧栏、工具栏、产物页不接管（那里的右键有自己的含义）。
+// 判据与文本规整都在 lib/selectionQuote.ts（纯函数，有单测），这里只做 DOM 交互：
+// 记下右键那一刻的选区（菜单弹出后 getSelection 可能已变），菜单关闭时清掉。
+//
+// 「引用到会话」走的是插件面板同一条通道：`emitUI('composer_quote', …)` → Composer 插进
+// **当前草稿**并挂一枚可删的来源 chip，**绝不自动发送**（09-agent-bridge D7 的同一条红线）。
+import { useEffect, useRef, useState } from 'react'
+import { emitUI } from '../lib/uiBus'
+import { copyText } from '../lib/clipboard'
+import { planSelectionQuote, shouldOfferSelectionMenu } from '../lib/selectionQuote'
+import { useAppStore } from '../store/useAppStore'
+import { useT } from '../i18n'
+
+interface Pos { x: number; y: number; text: string }
+
+/** 右键位置是否落在可编辑区（input/textarea/contenteditable）。 */
+function isEditableTarget(el: Element | null): boolean {
+  if (!el) return false
+  const tag = el.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (el instanceof HTMLElement && el.isContentEditable) return true
+  return !!el.closest('[contenteditable="true"]')
+}
+
+/** 右键位置是否在允许引用的容器里（会话正文）。 */
+function isInQuoteScope(el: Element | null): boolean {
+  return !!el?.closest('[data-quote-scope]')
+}
+
+export default function SelectionMenu() {
+  const t = useT()
+  const showToast = useAppStore((s) => s.showToast)
+  const [pos, setPos] = useState<Pos | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      const target = e.target instanceof Element ? e.target : null
+      const selection = window.getSelection()?.toString() ?? ''
+      if (!shouldOfferSelectionMenu({
+        selection,
+        inScope: isInQuoteScope(target),
+        editable: isEditableTarget(target),
+      })) {
+        // 不接管：让系统菜单照常出现（也顺手关掉我们自己的）。
+        setPos(null)
+        return
+      }
+      e.preventDefault()
+      const text = selection
+      // 贴边右击时把菜单翻到指针左上方，别跑出窗口。
+      const w = 186
+      const h = 84
+      setPos({
+        x: Math.min(e.clientX, window.innerWidth - w - 8),
+        y: Math.min(e.clientY, window.innerHeight - h - 8),
+        text,
+      })
+    }
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) return
+      setPos(null)
+    }
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setPos(null) }
+    document.addEventListener('contextmenu', onContextMenu)
+    document.addEventListener('mousedown', onDown, true)
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('contextmenu', onContextMenu)
+      document.removeEventListener('mousedown', onDown, true)
+      document.removeEventListener('keydown', onKey, true)
+    }
+  }, [])
+
+  if (!pos) return null
+
+  const copy = () => {
+    const text = planSelectionQuote(pos.text)
+    setPos(null)
+    if (!text.ok) {
+      showToast(t('selection.tooLarge'), 'error')
+      return
+    }
+    void copyText(text.text).then((ok) => showToast(ok ? t('selection.copied') : t('selection.copyFailed'), ok ? 'ok' : 'error'))
+  }
+
+  const quote = () => {
+    const plan = planSelectionQuote(pos.text)
+    setPos(null)
+    if (!plan.ok) {
+      showToast(t('selection.tooLarge'), 'error')
+      return
+    }
+    // 与插件面板引用同一条通道：插进草稿 + 来源 chip，不自动发送。
+    emitUI('composer_quote', { text: plan.text, source: { id: 'chat-selection', title: t('selection.quoteSource') } })
+    showToast(t('selection.quoted'), 'ok')
+  }
+
+  return (
+    <div
+      ref={menuRef}
+      className="ctx-menu selection-menu"
+      style={{ left: pos.x, top: pos.y }}
+      role="menu"
+      data-selection-menu="1"
+    >
+      <button className="ctx-item" role="menuitem" data-sel-copy="1" onClick={copy}>
+        {t('selection.copy')}
+      </button>
+      <button className="ctx-item" role="menuitem" data-sel-quote="1" onClick={quote}>
+        {t('selection.quote')}
+      </button>
+    </div>
+  )
+}
