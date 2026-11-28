@@ -132,3 +132,28 @@ func TestBashTimeoutForLongSuite(t *testing.T) {
 		t.Fatalf("普通命令应走工具默认，got %v", got)
 	}
 }
+func TestHiddenPrivilegeBlocked(t *testing.T) {
+	blocked := []string{
+		`sh -c 'sudo ls'`,
+		`bash -c "sudo id"`,
+		`eval 'sudo id'`,
+		`echo x | xargs sudo id`,
+		`doas id`,
+		`pkexec id`,
+	}
+	for _, c := range blocked {
+		if got := checkHighRisk(c); got == "" {
+			t.Errorf("应拦截隐藏提权: %q", c)
+		}
+	}
+	allowed := []string{
+		`echo "please sudo"`,
+		`sh -c 'echo sudo'`,
+		`echo doas pkexec`,
+	}
+	for _, c := range allowed {
+		if got := checkHighRisk(c); got != "" {
+			t.Errorf("纯文本提权词不应拦截: %q -> %q", c, got)
+		}
+	}
+}

@@ -169,6 +169,13 @@ func TestSubAgentParams(t *testing.T) {
 			t.Fatalf("want error for %q", bad)
 		}
 	}
+	// maxLength 按 Unicode code point 计数：40 个汉字合法，41 个拒绝。
+	if err := tool.ValidParams(ctx, "", `{"name":"`+strings.Repeat("中", 40)+`","task":"x"}`); err != nil {
+		t.Fatalf("40 个汉字的 name 应合法: %v", err)
+	}
+	if err := tool.ValidParams(ctx, "", `{"name":"`+strings.Repeat("中", 41)+`","task":"x"}`); err == nil {
+		t.Fatal("41 个汉字的 name 应被拒绝")
+	}
 	if tool.CanParallel() {
 		t.Fatal("subagent must be sequential")
 	}

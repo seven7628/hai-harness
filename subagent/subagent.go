@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Spec 子 agent 工具规范。
@@ -154,7 +155,7 @@ func (t *Tool) ValidParams(_ context.Context, _, arguments string) error {
 	if strings.TrimSpace(a.Name) == "" {
 		return fmt.Errorf("%s: name is required (short label of what this subagent is doing)", t.spec.Name)
 	}
-	if len(a.Name) > maxSubAgentNameLen {
+	if utf8.RuneCountInString(a.Name) > maxSubAgentNameLen {
 		return fmt.Errorf("%s: name too long (max %d chars)", t.spec.Name, maxSubAgentNameLen)
 	}
 	// task 与定义二选一：task 空时，name 必须命中 *.md 定义（文件化模式），否则报错。

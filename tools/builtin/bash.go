@@ -840,6 +840,41 @@ func (t *BashTool) splitCd(command, cwd string) (target, rest string, ok bool) {
 	return target, rest, true
 }
 
+// hiddenPrivilegeReason 识别被引号/包装器藏起来的 sudo/doas/pkexec。
+//
+// 为什么需要：`checkHighRisk` 的命令位规则跑在 stripShellLiterals 之后，
+//
+//	`sh -c 'sudo ls'` / `eval 'sudo id'` / `echo x | xargs sudo id`
+//
+// 里的 sudo 在引号内，会被当字面量剔除，从而绕过。用户口径是 sudo 一律禁止，
+// 所以这里对**原文**做一次包装器扫描；`echo "please sudo"` 这类纯文本仍放行
+// （只看 shell -c / eval 的内层命令位，以及 xargs/env/… 后紧跟的提权词）。
+func hiddenPrivilegeReason(cmd string) string {
+	for _, re := range []*regexp.Regexp{shellCInnerRe, evalInnerRe} {
+		for _, m := range re.FindAllStringSubmatch(cmd, -1) {
+			inner := m[1]
+			for _, word := range []string{"sudo", "doas", "pkexec"} {
+				if commandWordRe(word).MatchString(inner) {
+					return `\b` + word + `\b (inside a shell/eval string)`
+				}
+			}
+		}
+	}
+	if wrapperPrivilegeRe.MatchString(cmd) {
+		return `\bsudo/doas/pkexec\b (after a wrapper command)`
+	}
+	return ""
+}
+
+var (
+	// shell -c '…' / bash -c "…"：取引号内文本做命令位检查（RE2 无反向引用，
+	// 用非贪婪到同种引号；嵌套引号极端写法不在承诺内）。
+	shellCInnerRe = regexp.MustCompile(`(?is)(?:^|[;&|()\n])\s*(?:sh|bash|zsh|dash|ksh)\s+-c\s*['"]([^'"]*)['"]`)
+	evalInnerRe   = regexp.MustCompile(`(?is)(?:^|[;&|()\n])\s*eval\s+['"]([^'"]*)['"]`)
+	// xargs / env / command / nohup / time / exec / find -exec 后出现提权词。
+	wrapperPrivilegeRe = regexp.MustCompile(`(?is)(?:^|[;&|()\n])\s*(?:xargs|env|command|nohup|time|exec|-exec)\b[^\n;&|]*\b(?:sudo|doas|pkexec)\b`)
+)
+
 // checkHighRisk 静态高风险命令检查：先识别危险命令/可执行词，再按其类型做深度二次判断，
 // 命中返回原因（非空即拦截）。目的：避免「整串盲扫一命中就拒绝」——纯文本描述、文件名、
 // 参数里的普通词（如 echo shutdown、python stop.py）不应误伤，真正的命令调用才拦。
@@ -850,6 +885,12 @@ func checkHighRisk(command string) string {
 	//    里的引号内文本会被 `(` 前导误判成真实命令（问题：引号内词法命中）。
 	//    rm 检查不用剥离串（它按 token 流解析，引号目标如 "dist dir" 需保留原文）。
 	structural := stripShellLiterals(command)
+	// 0b. 隐藏的提权命令：`sh -c 'sudo …'` / `eval 'sudo …'` / `xargs sudo …`
+	//     引号内的 sudo 会被 stripShellLiterals 当字面量剔除，必须单独看原文。
+	//     用户口径：sudo 一律禁止，不留“只读 sudo”白名单。
+	if reason := hiddenPrivilegeReason(command); reason != "" {
+		return reason
+	}
 
 	// 1. rm 递归强制删除：识别到 rm -rf 后逐个检查目标，仅危险目标拒绝
 	//   （. .. / ~ $HOME *.* 全局/根/家/上级 + 家目录一级子目录 + 仓库根）；
@@ -1276,7 +1317,9 @@ var commandWordDangers = []dangerRule{
 	{name: `\breboot\b`, re: commandWordRe("reboot"), fn: notFunctionDef("reboot")},                         // 重启
 	{name: `\bpoweroff\b`, re: commandWordRe("poweroff"), fn: notFunctionDef("poweroff")},                   // 断电
 	{name: `\bhalt\b`, re: commandWordRe("halt"), fn: notFunctionDef("halt")},                               // 停机
-	{name: `\bsudo\b`, re: commandWordRe("sudo"), fn: notFunctionDef("sudo")},                               // 越权提权
+	{name: `\bsudo\b`, re: commandWordRe("sudo"), fn: notFunctionDef("sudo")},                               // 越权提权（一律禁止）
+	{name: `\bdoas\b`, re: commandWordRe("doas"), fn: notFunctionDef("doas")},                               // OpenBSD 版 sudo
+	{name: `\bpkexec\b`, re: commandWordRe("pkexec"), fn: notFunctionDef("pkexec")},                         // polkit 提权
 	{name: `\bmkfs\b`, re: commandWordRe("mkfs"), fn: notFunctionDef("mkfs")},                               // 格式化磁盘
 	{name: `\bfdisk\b`, re: commandWordRe("fdisk"), fn: fdiskDanger},                                        // 磁盘分区（-l 只读放行）
 	{name: `\bdd\s+if=\b`, re: ddIfRe, fn: ddDanger},                                                        // 块设备直写（of= 块设备才拦）
