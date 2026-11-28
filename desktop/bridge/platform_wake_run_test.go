@@ -96,7 +96,7 @@ func TestPlatformWakeRunsAgainAfterInterrupt(t *testing.T) {
 	// 用户在会话里点「中断」——走真实命令路径（workspace + session_id 路由）。
 	m.dispatch(cmd(91, string(CmdInterrupt), map[string]any{"session_id": bs.id, "workspace": ws.path}))
 	waitBridgeEvent(buf, events.AgentEndType, 3*time.Second) // 等这一轮真的收尾
-	time.Sleep(150 * time.Millisecond)                 // 让 run loop 回到等待
+	time.Sleep(150 * time.Millisecond)                       // 让 run loop 回到等待
 
 	before := countEvent(buf, events.UserInputsConsumedType)
 	deliver("[Open Artifact] Slides 示例 · wake\n\n```text\n第二次\n```")

@@ -249,7 +249,6 @@ func (c *decompCtx) release() {
 	}
 }
 
-
 // blockKindCodeCompressed 取压缩块的**真实块类型**。
 //
 // 块类型码在 JSON 的前 64 字节里（见 block_index.go 的 blockKindCode），

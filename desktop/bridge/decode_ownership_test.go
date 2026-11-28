@@ -58,7 +58,7 @@ func TestDecodeBlocksOwnsParsedData(t *testing.T) {
 	other := make([]session.BlockSpan, n)
 	for i := 0; i < n; i++ {
 		other[i] = session.BlockSpan{
-			Raw:       compressedBlock(t, fmt.Sprintf(`{"kind":"tool","id":%d,"text":"别的内容"}`, 1000+i)),
+			Raw:        compressedBlock(t, fmt.Sprintf(`{"kind":"tool","id":%d,"text":"别的内容"}`, 1000+i)),
 			Compressed: true,
 		}
 	}

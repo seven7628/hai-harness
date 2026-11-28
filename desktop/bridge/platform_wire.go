@@ -64,11 +64,11 @@ type platformWire struct {
 	// 负责重挂已跟踪会话）。
 	restored atomic.Bool
 
-	mu       sync.Mutex
-	client   *platform.Client
-	adapter  *platform.Adapter
-	service  *platform.Service
-	lastErr  string
+	mu            sync.Mutex
+	client        *platform.Client
+	adapter       *platform.Adapter
+	service       *platform.Service
+	lastErr       string
 	runtimes      map[string]*workspaceRuntime // artifactID → runtimeArtifact 运行时
 	runtimeByRoot map[string]*workspaceRuntime // 产物根 → 同一个运行时（m.runtime 的判据）
 	// sessionRoots = sessionID → 产物根（agent.wrote 的「只上报产物根下路径」判据）。

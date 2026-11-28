@@ -246,11 +246,10 @@ func newPluginProxyTool(m *manager, home, sid, surfaceID string, decl surfaceToo
 	}
 }
 
-
 func newGlobalSurfaceTool(m *manager, surfaceID, sid string, decl surfaceToolDecl) *pluginProxyTool {
 	return &pluginProxyTool{
 		m: m, home: "", sid: sid, surfaceID: surfaceID, decl: decl,
-		name: pluginToolName(surfaceID, decl.Name),
+		name:   pluginToolName(surfaceID, decl.Name),
 		global: true,
 	}
 }
