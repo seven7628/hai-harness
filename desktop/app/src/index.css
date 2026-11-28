@@ -7946,6 +7946,13 @@ body.is-electron .left.collapsed .rail .rbtn {
 .app-root.in-cron .cron-page {
   display: flex;
 }
+/* 产物管理页同样是**独立全屏子页**（.library-page 是 absolute inset:0）。
+   聊天层必须让位：composer、「加载更早的记录」、Working… 这些是带层级的浮动元素，
+   不隐藏 .main 就会浮在产物页上面（2026-11-27 用户报障）。 */
+.app-root.in-artifacts .main,
+.app-root.in-artifacts .statusbar {
+  display: none;
+}
 .sp-head {
   display: flex;
   align-items: center;

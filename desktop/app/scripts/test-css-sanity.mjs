@@ -27,14 +27,8 @@ const FILES = [
   'src/hub/HubInlineTodos.css',
   'src/hub/CollapsibleMarkdown.css',
   'src/mobile/mobile.css',
-  // 组件级样式（随组件 import）：产物管理页 —— 网格/卡片/抽屉全在这一份里。
-  'src/components/artifacts-page.css',
-  // Design Mode 冲突解决器（P1-9；临时面板，随 ArtifactDesignPanel import）。
-  'src/components/artifact-design-conflict.css',
-  // 悬浮工具条的唯一配方（Board 选区条 / 白板工具条 / 白板选区条共用）。
-  'src/components/toolbar.css',
-  // 板级评论层（P2-D）：踩过 "-paper-*/" 提前闭合注释 → 钉点宽度整块被丢弃的坑。
-  'src/components/board/boardComments.css',
+  // 组件级样式（随组件 import）：原生产物管理页 —— 网格/卡片/抽屉全在这一份里。
+  'src/components/library/library.css',
 ]
 
 let bad = 0
@@ -78,6 +72,36 @@ for (const rel of FILES) {
     bad++
   } else {
     console.log('  ✅ src/index.css: 不再引用 narrative-skin.css')
+  }
+}
+
+// 全屏子页（技能 / 定时任务 / 产物管理）必须让聊天层让位。
+//
+// 为什么值得一条静态断言：这些页是 `.app-root` 上的另一个子层，聊天（.main）仍在 DOM 里，
+// 而 composer / 「加载更早的记录」/ Working… 这些是**带层级**的浮动元素 —— 少一条
+// `display:none`，它们就会浮在新页面上（用户 2026-11-27 截图报障：产物页盖不住输入框）。
+// 新加一个全屏子页时，这条断言会强制你把让位规则一起写上。
+{
+  const index = readFileSync(path.join(APP, 'src/index.css'), 'utf8')
+  const root = postcss.parse(index)
+  const hides = (page) => {
+    let ok = false
+    root.walkRules((r) => {
+      const sel = r.selector.replace(/\s+/g, ' ')
+      if (!sel.includes(`.app-root.${page} .main`)) return
+      r.walkDecls((d) => {
+        if (d.prop === 'display' && d.value.trim() === 'none') ok = true
+      })
+    })
+    return ok
+  }
+  for (const page of ['in-skills', 'in-cron', 'in-artifacts']) {
+    if (hides(page)) {
+      console.log(`  ✅ .app-root.${page}: 全屏子页隐藏了 .main`)
+    } else {
+      console.error(`❌ .app-root.${page}: 没有隐藏 .main —— 聊天层会浮在子页上面（composer/加载更早/Working…）`)
+      bad++
+    }
   }
 }
 
