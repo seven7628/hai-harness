@@ -44,6 +44,7 @@
         "path": "usage",
         "mode": "map",
         "percent": "percent",
+        "scale": "percent",
         "status": "status",
         "reset": "resetsAt",
         "labels": { "rolling": "5h", "weekly": "week", "monthly": "month" }

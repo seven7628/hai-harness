@@ -27,6 +27,11 @@ type WindowSpec struct {
 	Status  string            `json:"status"`
 	Reset   string            `json:"reset"`
 	Labels  map[string]string `json:"labels"` // 窗口 key → 展示名（rolling→5h 等）
+	// Scale 读数的刻度：""/percent = 0..100（默认），fraction = 0..1（上游给的是比例而不是百分比）。
+	// **必须显式声明**：按「值 ≤1 就乘 100」猜会在 1% 上翻车 —— OpenCode 的 percent 是
+	// 「0..100 的整数」（docs/console/go#usage），刚用 1% 时正好返回 1，放大成 100% 就是
+	// 「没怎么用却满额」。1% 与满额在数值上本来就无法区分。
+	Scale string `json:"scale,omitempty"`
 	// Invert 上游给的是「剩余百分比」而不是「已用」（Copilot / MiniMax）：取 100-x。
 	// 不做这个转换的后果是**方向反了**——满额时显示 100%，正好与真实情况相反。
 	Invert bool `json:"invert,omitempty"`
@@ -387,8 +392,9 @@ func windowFrom(el any, w *WindowSpec, key string) Window {
 		out.Label = key
 	}
 	if v, ok := asFloat(lookup(el, w.Percent)); ok {
-		// 归一到 0..100：上游有 0..1 也有 0..100（Zen 实测 48 表示 48%）。
-		if v > 0 && v <= 1 {
+		// 刻度由声明给：只有写 scale=fraction 才乘 100（0..1 上游）。
+		// 旧版按数值猜（v<=1 即 0..1），把「刚用 1%」的窗口放大成 100% —— 那是满额的样子。
+		if w.Scale == "fraction" {
 			v *= 100
 		}
 		if w.Invert {

@@ -21,6 +21,14 @@ import (
 
 func testPreset(p Preset) *Preset { return &p }
 
+// deref 让失败信息可读（*float64 直接打印是地址）。
+func deref(p *float64) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
 // hostOf 测试服务器地址 → host（Override 里留空 = 不做 host 白名单校验，
 // 白名单本身由 TestFetchRefusesForeignHost 单独验证）。
 func mustGet(t *testing.T, srv *httptest.Server, body string, headers *http.Header) *httptest.Server {
@@ -99,6 +107,74 @@ func TestFetchZenQuotaWindows(t *testing.T) {
 	// rolling = 0 必须与「缺失」区分开：0 是真实的 0%，不是 nil。
 	if p := byKey["rolling"].Percent; p == nil || *p != 0 {
 		t.Errorf("rolling percent = %v（0%% 必须是有效读数）", p)
+	}
+}
+
+func TestFetchZenPercentOneIsOnePercent(t *testing.T) {
+	// 2026-11-28 实机回归。官方文档钉死了口径（https://opencode.ai/docs/console/go#usage）：
+	// percent =「How much of the limit is used, as a whole number from 0 to 100」——**整数 0..100**。
+	// 额度刚动了一点时它返回 1（= 1%）；旧代码把「值 >0 且 ≤1」当成 0..1 刻度乘 100，
+	// 于是「刚用 1%」显示成「100% 已用」——而同一响应里 weekly 的 status 仍是 ok（没被限流），
+	// 正是用户看到的「没怎么用却 100%」。
+	// 刻度只能由声明给（scale=fraction），不能按数值大小猜：1% 和「满额」在数值上无法区分。
+	const payload = `{"usage":{"rolling":{"status":"ok","percent":1,"resetsAt":"2026-11-28T16:54:55.662Z"},` +
+		`"weekly":{"status":"ok","percent":1,"resetsAt":"2026-11-30T00:00:00Z"},` +
+		`"monthly":{"status":"rate-limited","percent":100,"resetsAt":"2026-12-12T09:52:20Z"}}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer srv.Close()
+
+	// 用 presets.json 里真实的 opencode 声明，而不是手搓一个 —— 声明本身也要被这条钉住。
+	preset, ok := PresetFor("opencode")
+	if !ok {
+		t.Fatal("presets.json 缺少 opencode 声明")
+	}
+	preset.Host = "" // 假服务器不是 opencode.ai；host 白名单由 TestFetchRefusesForeignHost 单独验证
+	snap, err := Fetch(context.Background(), Request{
+		Provider: "opencode", BaseURL: srv.URL + "/zen/go/v1", APIKey: "sk-zen", Override: &preset,
+	})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	got := map[string]*float64{}
+	for _, w := range snap.Windows {
+		got[w.Key] = w.Percent
+	}
+	for _, key := range []string{"rolling", "weekly"} {
+		if p := got[key]; p == nil || *p != 1 {
+			t.Errorf("%s percent = %v, want 1（上游 1 = 1%%，不能翻成 100%%）", key, deref(p))
+		}
+	}
+	if p := got["monthly"]; p == nil || *p != 100 {
+		t.Errorf("monthly percent = %v, want 100（满额就是 100）", deref(p))
+	}
+}
+
+func TestFetchQuotaFractionScaleMustBeDeclared(t *testing.T) {
+	// 确实按 0..1 给读数的上游：必须显式声明 scale=fraction，
+	// 否则 0.42 就只是 0.42%（而不是 42%）—— 宁可显示小数字，也不要把 1% 放大成 100%。
+	const payload = `{"windows":[{"name":"premium","used":0.42}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer srv.Close()
+
+	for _, c := range []struct {
+		scale string
+		want  float64
+	}{{"", 0.42}, {"percent", 0.42}, {"fraction", 42}} {
+		snap, err := Fetch(context.Background(), Request{
+			Provider: "x", BaseURL: srv.URL, APIKey: "k",
+			Override: testPreset(Preset{Shape: "quota", Source: "t", Path: "/p", Auth: "bearer",
+				Windows: &WindowSpec{Path: "windows", Mode: "list", Key: "name", Percent: "used", Scale: c.scale}}),
+		})
+		if err != nil {
+			t.Fatalf("scale=%q Fetch: %v", c.scale, err)
+		}
+		if p := snap.Windows[0].Percent; p == nil || *p != c.want {
+			t.Errorf("scale=%q percent = %v, want %v", c.scale, deref(p), c.want)
+		}
 	}
 }
 
@@ -355,6 +431,14 @@ func TestPresetsJSONIsValidAndConsistent(t *testing.T) {
 			}
 			if p.Windows != nil && p.Windows.Percent == "" {
 				t.Errorf("%s: 窗口缺 percent 字段", id)
+			}
+			// 刻度是声明的一部分：拼错了就等于退回「按数值猜」，会再把 1% 画成 100%。
+			if p.Windows != nil {
+				switch p.Windows.Scale {
+				case "", "percent", "fraction":
+				default:
+					t.Errorf("%s: 未知 scale %q（只认 percent / fraction）", id, p.Windows.Scale)
+				}
 			}
 		case "openai_dashboard":
 			if len(p.Paths) < 2 {
