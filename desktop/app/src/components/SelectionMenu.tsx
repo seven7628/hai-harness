@@ -11,11 +11,18 @@
 import { useEffect, useRef, useState } from 'react'
 import { emitUI } from '../lib/uiBus'
 import { copyText } from '../lib/clipboard'
-import { planSelectionQuote, shouldOfferSelectionMenu } from '../lib/selectionQuote'
+import { markdownFromFragment, planSelectionQuote, shouldOfferSelectionMenu } from '../lib/selectionQuote'
 import { useAppStore } from '../store/useAppStore'
 import { useT } from '../i18n'
 
-interface Pos { x: number; y: number; text: string }
+interface Pos {
+  x: number
+  y: number
+  /** 选区原文（规整前）。 */
+  text: string
+  /** 右键那一刻的选中区间：复制时据此把 DOM 反推回 Markdown（选区在菜单弹出后可能已丢）。 */
+  range: Range | null
+}
 
 /** 右键位置是否落在可编辑区（input/textarea/contenteditable）。 */
 function isEditableTarget(el: Element | null): boolean {
@@ -52,6 +59,10 @@ export default function SelectionMenu() {
       }
       e.preventDefault()
       const text = selection
+      const sel = window.getSelection()
+      // 取**第一段**区间就够了：多段选区的 Markdown 还原没有可靠写法（中间可能跨块），
+      // 引用/复制的正文本来就该是一段连续内容。
+      const range = sel && sel.rangeCount > 0 ? sel.getRangeAt(0).cloneRange() : null
       // 贴边右击时把菜单翻到指针左上方，别跑出窗口。
       const w = 186
       const h = 84
@@ -59,6 +70,7 @@ export default function SelectionMenu() {
         x: Math.min(e.clientX, window.innerWidth - w - 8),
         y: Math.min(e.clientY, window.innerHeight - h - 8),
         text,
+        range,
       })
     }
     const onDown = (e: MouseEvent) => {
@@ -78,14 +90,44 @@ export default function SelectionMenu() {
 
   if (!pos) return null
 
-  const copy = () => {
-    const text = planSelectionQuote(pos.text)
+  // 复制：把选区**反推回 Markdown**（会话正文就是 Markdown 流式输出，扁平文字会把加粗/
+  // 列表/代码围栏全丢掉）。同时带一份 text/html：散文场景（Word/邮件）粘进去还是富文本，
+  // 纯文本场景（编辑器/另一个对话）得到的是 Markdown。两条都失败再退回纯文本。
+  const copy = async () => {
+    const plan = planSelectionQuote(pos.text)
+    const range = pos.range
     setPos(null)
-    if (!text.ok) {
+    if (!plan.ok) {
       showToast(t('selection.tooLarge'), 'error')
       return
     }
-    void copyText(text.text).then((ok) => showToast(ok ? t('selection.copied') : t('selection.copyFailed'), ok ? 'ok' : 'error'))
+    let md = ''
+    let html = ''
+    if (range) {
+      try {
+        const frag = range.cloneContents()
+        md = markdownFromFragment(frag as unknown as { nodeType: number; childNodes?: ArrayLike<never> })
+        const div = document.createElement('div')
+        div.appendChild(range.cloneContents())
+        html = div.innerHTML
+      } catch { /* 选区已失效：下面退回纯文本 */ }
+    }
+    const plain = md || plan.text
+    const writeRich = async (): Promise<boolean> => {
+      const nav = navigator.clipboard as Clipboard | undefined
+      if (!nav?.write || typeof ClipboardItem === 'undefined' || !html) return false
+      try {
+        await nav.write([new ClipboardItem({
+          'text/plain': new Blob([plain], { type: 'text/plain' }),
+          'text/html': new Blob([html], { type: 'text/html' }),
+        })])
+        return true
+      } catch {
+        return false
+      }
+    }
+    const ok = (await writeRich()) || (await copyText(plain))
+    showToast(ok ? (md ? t('selection.copiedMarkdown') : t('selection.copied')) : t('selection.copyFailed'), ok ? 'ok' : 'error')
   }
 
   const quote = () => {
@@ -108,7 +150,7 @@ export default function SelectionMenu() {
       role="menu"
       data-selection-menu="1"
     >
-      <button className="ctx-item" role="menuitem" data-sel-copy="1" onClick={copy}>
+      <button className="ctx-item" role="menuitem" data-sel-copy="1" onClick={() => void copy()}>
         {t('selection.copy')}
       </button>
       <button className="ctx-item" role="menuitem" data-sel-quote="1" onClick={quote}>

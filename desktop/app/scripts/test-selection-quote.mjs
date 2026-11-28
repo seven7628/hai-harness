@@ -57,4 +57,42 @@ eq(q.shouldOfferSelectionMenu({ selection: '你好', inScope: false, editable: f
 eq(q.shouldOfferSelectionMenu({ selection: '你好', inScope: true, editable: true }), false, '输入框里 → 不接管（粘贴菜单不能没）')
 eq(q.shouldOfferSelectionMenu({ selection: '', inScope: false, editable: true }), false, '三样都不满足 → 不接管')
 
+
+// —— ④ DOM → Markdown（复制保留格式）——
+// 鸭子类型的假节点：与真实 DOM 走同一条实现（见 lib/selectionQuote.ts 的注释）。
+const txt = (text) => ({ nodeType: 3, textContent: text })
+const el = (tagName, childNodes = [], attrs = {}, className = '') => {
+  const textContent = childNodes.map((c) => c.textContent ?? '').join('')
+  return { nodeType: 1, tagName, childNodes, className, textContent, getAttribute: (n) => (n in attrs ? attrs[n] : null) }
+}
+const frag = (...kids) => ({ nodeType: 9, childNodes: kids })
+
+eq(q.markdownFromFragment(frag(el('p', [txt('a '), el('strong', [txt('b')]), txt(' c')]))), 'a **b** c', '加粗 → **…**')
+eq(q.markdownFromFragment(frag(el('p', [el('em', [txt('斜')]), txt(' / '), el('del', [txt('删')])]))), '*斜* / ~~删~~', '斜体/删除线')
+eq(q.markdownFromFragment(frag(el('h3', [txt('标题')]))), '### 标题', '标题 → ###')
+eq(q.markdownFromFragment(frag(el('p', [txt('看 '), el('code', [txt('a.ts')]), txt(' 这里')]))), '看 `a.ts` 这里', '行内代码 → `…`')
+eq(q.markdownFromFragment(frag(el('p', [el('code', [txt('a`b')])]))), '``a`b``', '内容含反引号 → 加长围栏')
+eq(q.markdownFromFragment(frag(el('ul', [el('li', [txt('甲')]), el('li', [txt('乙')])]))), '- 甲\n- 乙', '无序列表 → -')
+eq(q.markdownFromFragment(frag(el('ol', [el('li', [txt('一')]), el('li', [txt('二')])]))), '1. 一\n2. 二', '有序列表 → 1.')
+eq(q.markdownFromFragment(frag(el('ul', [el('li', [txt('甲'), el('ul', [el('li', [txt('子')])])])]))), '- 甲\n  - 子', '嵌套列表按层级缩进（缩进是语法，不能左移）')
+eq(q.markdownFromFragment(frag(el('p', [el('a', [txt('文档')], { href: 'https://x.dev' })]))), '[文档](https://x.dev)', '链接 → [文字](url)')
+eq(q.markdownFromFragment(frag(el('p', [el('a', [txt('锚点')], { href: '#s' })]))), '锚点', '页内锚点只保留文字')
+eq(q.markdownFromFragment(frag(el('p', [el('img', [], { alt: '架构图', src: 'data:image/png;base64,AAA' })]))), '![架构图]()', 'data: 图片只留说明（base64 贴进别处没意义）')
+eq(q.markdownFromFragment(frag(el('blockquote', [el('p', [txt('引用')])]))), '> 引用', '引用块 → >')
+{
+  const code = el('code', [txt('const a = 1\n  const b = 2')], {}, 'language-ts')
+  const out = q.markdownFromFragment(frag(el('pre', [code])))
+  eq(out, '```ts\nconst a = 1\n  const b = 2\n```', '代码块 → 围栏 + 语言 + **逐字**保留缩进')
+}
+{
+  const tr = (cells) => el('tr', cells.map((c) => el('td', [txt(c)])))
+  const table = el('table', [el('thead', [tr(['列A', '列B'])]), el('tbody', [tr(['1', '2'])])])
+  eq(q.markdownFromFragment(frag(table)), '| 列A | 列B |\n| --- | --- |\n| 1 | 2 |', '表格 → GFM 管道表')
+}
+eq(q.markdownFromFragment(frag(el('p', [txt('第一行'), el('br'), txt('第二行')]))), '第一行\n第二行', '<br> → 换行')
+eq(q.markdownFromFragment(frag(el('p', [txt('a')]), el('p', [txt('b')]))), 'a\n\nb', '段落之间一个空行')
+eq(q.markdownFromFragment(frag(el('p', [txt('a  \n\n\n\n b')]))), 'a b', '文本节点里的换行按 HTML 语义压成空格（块级结构才产生换行）')
+eq(q.markdownFromFragment(frag(el('p', [txt('a   ')]), el('p', [txt('b')]))), 'a\n\nb', '行尾空白去掉、段落之间恰好一个空行')
+eq(q.markdownFromFragment(null), '', '空片段 → 空串')
+
 console.log(`\n全部通过（${pass} 条断言）`)

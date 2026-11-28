@@ -329,6 +329,25 @@ try {
   check('引用带来源 chip', (await chips()).includes('对话选中'), JSON.stringify(await chips()))
   check('引用后菜单关闭', !(await page.evaluate(() => !!document.querySelector('[data-selection-menu]'))))
 
+  // 复制保留 Markdown：正文里一段**加粗** + 列表，复制出来的 text/plain 必须还是 Markdown，
+  // 而不是浏览器那种扁平文字（用户报障的正是「加粗/列表/代码围栏全丢了」）。
+  await page.evaluate(() => {
+    const d = document.getElementById('probe-scope')
+    d.innerHTML = '<p>开头 <strong>重点</strong></p><ul><li>甲</li><li>乙</li></ul>'
+  })
+  // 剪贴板权限：无头 Chromium 里要显式授予，否则 navigator.clipboard.write 直接抛。
+  const ctx2 = page.context()
+  await ctx2.grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => {})
+  await selectIn('#probe-scope')
+  await clearSel()
+  await page.click('[data-sel-copy]')
+  await page.waitForTimeout(120)
+  const clip = await page.evaluate(async () => {
+    try { return await navigator.clipboard.readText() } catch { return '' }
+  })
+  check('复制的是 Markdown（加粗保留）', clip.includes('开头 **重点**'), JSON.stringify(clip))
+  check('列表保留成 - 项', clip.includes('- 甲') && clip.includes('- 乙'), JSON.stringify(clip))
+
   // 作用域外（body 直接选中）→ 不接管，系统菜单照常
   const outside = await page.evaluate(() => {
     const d = document.createElement('div')
