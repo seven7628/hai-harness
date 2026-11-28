@@ -27,6 +27,7 @@ import { setHubOwnerContext } from './lib/activeOwner'
 import BridgeBanner from './components/BridgeBanner'
 import { useAppStore } from './store/useAppStore'
 import type { RightLayout } from './lib/layout'
+import { useLeftYield } from './lib/leftYield'
 import { pluginEntrySpec, tabScopeKey } from './lib/rightPanel'
 import { listPluginEntries } from './surfaces/plugin/entries'
 import { pluginShortcutIndex } from './surfaces/plugin/shortcuts'
@@ -77,6 +78,8 @@ export default function App() {
   const cronDetailOpen = useAppStore((s) => s.cronDetailOpen)
   const cronRunsJob = useAppStore((s) => s.cronRunsJob)
   const leftExpanded = useAppStore((s) => s.leftExpanded)
+  // 左栏「固定」：用户明确要求不自动折叠（右栏让位规则据此放行）。
+  const leftPinned = useAppStore((s) => s.leftPinned)
   const rightExpanded = useAppStore((s) => s.rightExpanded)
   const setLeftExpanded = useAppStore((s) => s.setLeftExpanded)
   const setRightExpanded = useAppStore((s) => s.setRightExpanded)
@@ -377,6 +380,25 @@ export default function App() {
     if (!expanded && !h.isCollapsed()) h.collapse()
     requestAnimationFrame(() => applyLeftPanelState(h.isCollapsed()))
   }, [leftRef[0], setLeftExpanded, applyLeftPanelState])
+  // 右栏让位（2026-12 用户提的优化点）：右栏占整体界面宽度 ≥60% 时，左栏自动收成 44px
+  // 图标条；右栏回落到 ≤52% 再自动展开（滞回，阈值口径见 lib/layout 的 LEFT_YIELD）。
+  // 判据与状态机在 lib/layout（leftYieldNext，有单测），这里只装配三件事：
+  //   · 何时休眠：Hub / 右栏最大化有自己的左右栏编排，规则不插手；
+  //   · 谁去收/展开：复用现成两条路径（含「库拒绝 expand」时的回写核对）；
+  //   · 什么时候量：Group.onLayoutChanged → noteRightLayout（所有布局变化都喂，不只用户拖拽）。
+  const collapseLeftForRight = useCallback(() => applyLeftPanelState(true), [applyLeftPanelState])
+  const restoreLeftForRight = useCallback(() => restoreLeftPanel(true), [restoreLeftPanel])
+  // 右栏真实像素：读的是面板句柄（= DOM offsetWidth）。只能在 effect 阶段读，
+  // onLayoutChanged 回调里读到的还是上一次布局的宽度。
+  const measureRightPx = useCallback((): number => rightHandle?.getSize().inPixels ?? 0, [rightHandle])
+  const noteRightLayout = useLeftYield({
+    suppressed: hubOpen || rightMaximized,
+    pinned: leftPinned,
+    leftExpanded: !leftCollapsed,
+    rightPx: measureRightPx,
+    collapse: collapseLeftForRight,
+    restore: restoreLeftForRight,
+  })
   useEffect(() => {
     if (hubOpen && !wasHubOpen.current) {
       const st = useAppStore.getState()
@@ -582,9 +604,12 @@ export default function App() {
             // 最大化覆盖层的左边界（左栏实际宽度 + 分隔条）。只在最大化时写入，
             // CSS 侧 `.right.maximized { left: var(--right-max-left) }` 读它。
             style={rightMaximized ? ({ '--right-max-left': `${rightMaxLeft}px` } as CSSProperties) : undefined}
-            // 用户拖分隔条 → 记成布局比例（custom 或吸附到预设）；**不再自动收起左栏**
-            //（三态布局里右栏 >50% 是合法状态，D-A 的自动展开只属于 openTab，不参与拖拽）
+            // 用户拖分隔条 → 记成布局比例（custom 或吸附到预设）。
+            // 右栏占整体界面宽度 ≥60% 时左栏自动让位（见 lib/layout → LEFT_YIELD）：
+            // 占比是**所有**布局变化的产物（拖拽 / rightSize / 预设 / 窗口约束），
+            // 所以先无条件喂给规则，再只对用户拖拽记账。
             onLayoutChanged={(layout, meta) => {
+              noteRightLayout()
               if (!meta.isUserInteraction) return
               if (!rightLayout.open) return // 收起态拖左/中分隔条不该把右栏弹开（D-A）
               // 只传 layout 百分比：它与 getSize().inPixels 的分母不同（后者不含分隔条），

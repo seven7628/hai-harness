@@ -84,6 +84,12 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
    **one at a time** (accordion), and the tree keeps a hard floor (`.proj-list { min-height: min(160px, 30vh) }`).
    Two drawers open at once is the structural cause of "the workspace got squeezed out"; CSS caps alone
    do not prevent it.
+8. **Right-panel yield is a rule with a dead band, not a level check.** 右栏占整体界面宽度 ≥60%
+   时左栏自动收成 44px 图标条，回落到 ≤52% 才自动恢复（`lib/layout` 的 `LEFT_YIELD` /
+   `leftYieldNext`，单测在 `lib/layout-test.ts`，真浏览器验收 `npm run e2e:left-yield`）。
+   60 与 52 之间是死区：手动展开左栏会把右栏挤回 ~59%，水平判会立刻再收回去 —— ⌘B 看起来失灵。
+   左栏 `固定`（pin）时不收；Hub / 右栏最大化期间规则休眠；`rightSize`（文件标签 60% 宽规则、
+   内嵌 viewport）同样会触发，所以阈值只能在 `LEFT_YIELD` 改，别散落到调用点。
 
 ## 5. Artifact platform (Open Artifact)
 

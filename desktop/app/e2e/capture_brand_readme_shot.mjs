@@ -80,8 +80,9 @@ await page.evaluate(async () => {
 })
 
 // 右栏拉宽到 ~60%：这一场景要「明确展示 README」，右栏默认只占 25%（App.tsx defaultSize=360），
-// 画面里文档只剩一条窄缝。走真实拖拽分隔条（顺带触发「右栏 >50% 自动收左栏」的产品规则），
-// 与用户手动调整后的形态一致。
+// 画面里文档只剩一条窄缝。走真实拖拽分隔条，与用户手动调整后的形态一致。
+// 注意：60% 正是「右栏让位」阈值（lib/layout 的 LEFT_YIELD，≥60% 收左栏），落点在这里是
+// 59.9% 还是 60.x% 取决于分隔条宽度 —— 截图脚本不断言布局，左栏收不收都算正常。
 const handles = page.locator('.resize-handle')
 const n = await handles.count()
 const box = await handles.nth(n - 1).boundingBox()
