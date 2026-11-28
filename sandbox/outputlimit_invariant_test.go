@@ -2,7 +2,7 @@ package sandbox
 
 // 「跑命令的地方必须封顶输出」——**全仓不变式**（第 5 轮爬山第 5 步）。
 //
-// 为什么要有这条测试：第 4 轮给 bash / run_python 的输出加了窗口（OutputLimit），
+// 为什么要有这条测试：第 4 轮给 bash 的输出加了窗口（OutputLimit），
 // 但**兄弟没治** —— refextract（PDF 抽取）、officekit 的 convert/render、codemode
 // 的脚本执行，全都还在走**无界**缓冲（扩容 ~2× + String() 再拷 1×）⇒ 一条输出
 // 很大的命令就能把 bridge 的堆顶穿。而模型侧最终只看得到 20KB ⇒ 中间那一大段

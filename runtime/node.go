@@ -22,7 +22,7 @@ package runtime
 // 故 Phase 1 只做**探测 + 明确可读的缺失提示**（与 plugin/browser/install.go
 // 的 defaultNodeCheck 同一范式、同一份候选清单口径）。用户真需要「bridge 单文件
 // 分发 / 用户无 Node」时，触发条件是 design doc §19 P2-a 那条，届时按
-// run_python 的形态补受管环境 —— 那时它有真实消费者，不是预先铺设。
+// 受管 Python 的形态补受管环境 —— 那时它有真实消费者，不是预先铺设。
 //
 // # 与 plugin/browser 的 node 探测的关系
 //

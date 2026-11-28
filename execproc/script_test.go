@@ -963,8 +963,20 @@ func TestExecuteScriptUnsatisfiableAwaitIsBoundedByHostClock(t *testing.T) {
 	if !strings.HasPrefix(res.Text, "[TIMEOUT after") {
 		t.Errorf("Text 首行未声明 TIMEOUT:\n%s", res.Text)
 	}
-	if !strings.Contains(res.Text, "nothing could be recovered") {
-		t.Errorf("挂死脚本的输出确实拿不回来，文案必须说清:\n%s", res.Text)
+	// 超时与「脚本恰好自行退出」是竞态：通常一帧 result 都收不到，文案必须是
+	// 「nothing could be recovered」；但如果 result 帧在 kill 前刚好落盘，就不能
+	// 说「什么都没拿到」—— 此时必须诚实标 PARTIAL 并带上真实的部分输出。
+	// 两种文案都不能把「有输出」说成「无输出」（反过来也一样）。
+	recoveredNote := strings.Contains(res.Text, "nothing could be recovered")
+	partialNote := strings.Contains(res.Text, "the output below is PARTIAL")
+	if !recoveredNote && !partialNote {
+		t.Fatalf("超时文案必须二选一（无可回收 / PARTIAL）:\n%s", res.Text)
+	}
+	if partialNote && !strings.Contains(res.Text, "before-the-hang") {
+		t.Errorf("标了 PARTIAL 就必须带真实部分输出:\n%s", res.Text)
+	}
+	if recoveredNote && strings.Contains(res.Text, "before-the-hang") {
+		t.Errorf("声称无输出却打印了部分输出:\n%s", res.Text)
 	}
 	// 结果帧没到 ⇒ 没有结局值（不是「返回了 null」）。
 	if res.Value != nil {

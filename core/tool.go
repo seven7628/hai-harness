@@ -160,7 +160,7 @@ type ToolSchema struct {
 }
 
 // FileDiff 一次工具调用对单个文件的变更描述（实现了 ToolDiffProvider 的工具执行时产出：
-// write/edit 类，以及声明了 outputs 的 run_python —— 后者产物路径只能由模型显式声明，
+// write/edit 类 —— 产物路径由工具的结构化 Diff 提供，
 // 脚本源码与 stdout 都推不出可靠路径）。
 // 宿主 UI 据此渲染 +/- 变更；经 ToolResponse.Diff 在事件层携带，不进入 LLM 上下文。
 // 信息源头原则：工具执行时是唯一同时持有旧/新内容的点，宿主无法从事件推导

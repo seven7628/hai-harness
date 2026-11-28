@@ -65,7 +65,7 @@ type BashTool struct {
 	// wd 会话级 cwd 状态（nil = 用上面的实例内 curCwd，见 NewBashToolWithWorkdir）。
 	//
 	// 为什么两套并存：wd != nil（生产装配）时 cwd 记忆放在**共享**的状态里 ⇒
-	// bash / 文件工具 / run_python 同一份真相；wd == nil（库默认 / 独立使用）时
+	// bash / 文件工具同一份真相；wd == nil（库默认 / 独立使用）时
 	// 保持实例内记忆，行为一字不变。
 	wd *workdir.State
 
@@ -76,7 +76,7 @@ type BashTool struct {
 	// 共享同一 ToolEngine」的并发下互相清空/串味（评审实测：脚本路径 3/300 拿到 nil，
 	// 退化成 20KB 文本）。
 	//
-	// spill 落盘仓库（目录 + 序号；见 spill.go：与 run_python 共用同一套约定）。
+	// spill 落盘仓库（目录 + 序号；见 spill.go：与 codemode 共用同一套约定）。
 	spill *spillStore
 
 	// BeforeExec 可选钩子：每条命令真正执行前调用（参数 = 最终命令文本，cd 前缀
@@ -194,7 +194,7 @@ func NewBashTool(cwd string, timeout time.Duration, sbx sandbox.Sandbox, appAllo
 // NewBashToolWithWorkdir 创建**接会话级 cwd 状态**的 bash 工具。
 //
 // wd = 会话级 cwd 状态（workdir.State）：命令的**起始目录**取调用方分区的当前目录，
-// cd 成功时也写回同一份状态 ⇒ 文件工具 / run_python 立刻看到同一个目录。
+// cd 成功时也写回同一份状态 ⇒ 文件工具立刻看到同一个目录。
 //
 // 为什么不是"bash 记一份、别的工具再抄一份"：cwd 是运行期状态（模型随时 cd），
 // 两份各记的必然漂移 —— 改造前 bash 与文件工具对不上账正是这么来的。
@@ -665,7 +665,7 @@ func (t *BashTool) startBackground(ctx context.Context, sbx sandbox.Sandbox, cmd
 func (t *BashTool) currentCwd(ctx context.Context) string {
 	key := cwdKey(ctx)
 	if t.wd != nil {
-		// 会话级状态：与文件工具 / run_python 共用同一份真相（见 workdir.go）。
+		// 会话级状态：与文件工具共用同一份真相（见 workdir.go）。
 		return t.wd.Current(key)
 	}
 	t.mu.Lock()

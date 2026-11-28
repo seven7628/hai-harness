@@ -31,7 +31,7 @@ var (
 //
 // 为什么（第 5 轮爬山第 5 步）：改造前 convert/render 这两处 ExecSpec **没设
 // OutputLimit** ⇒ 走 sandbox 的无界缓冲（扩容 ~2× + String() 再拷 1×）⇒ 一条
-// 输出很大的命令能把 bridge 的堆顶穿。bash / run_python 早就封顶了 —— 这两处是
+// 输出很大的命令能把 bridge 的堆顶穿。bash 早就封顶了 —— 这两处是
 // **漏网的兄弟**。
 //
 // 64KB 依据：soffice 与栅格化脚本的 stdout **只用于错误文案**（firstLine 取前

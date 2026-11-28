@@ -179,7 +179,7 @@ var profiles = map[string]personaProfile{
 
 // workBinaryHint read_file 拒绝二进制文件（docx/xlsx/pdf 等）时 Work persona 的尾句。
 //
-// Work 没有 shell，也没有任何脚本执行通道（run_python 已于 2026-11 退役）。SDK 默认尾句
+// Work 没有 shell，也没有任何脚本执行通道。SDK 默认尾句
 // 指向 shell，会建议模型去用一个不存在的工具；这里只写本会话真有的能力：文件工具。
 // 对二进制格式如实说明无法读取，并给出用户可执行的替代（用桌面应用导出文本，或粘贴内容）。
 // 不点名任何本会话没有注册的工具/技能，避免模型照着提示白耗轮次。
@@ -1895,7 +1895,7 @@ func (m *manager) pythonRuntime() *goruntime.Runtime {
 }
 
 // needsExecSandbox 本会话是否需要执行通道的沙箱后端：有 bash（code）或装配了受管
-// Python 运行时（work 的 codemode / refextract 仍可能走执行通道）即需要。run_python 已退役，
+// Python 运行时（work 的 codemode / refextract 仍可能走执行通道）即需要。
 // 但运行时仍是执行能力的装配信号；沙箱宁可多建，不能在该拦的地方落到 NoSandbox。
 func needsExecSandbox(profile personaProfile, pyRT *goruntime.Runtime) bool {
 	return profile.withBash || pyRT != nil
@@ -6417,7 +6417,7 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	for _, t := range todo.Tools() { // 会话级待办（todo_add/update/list）；Store 由 Session 注入
 		eng.RegisterTool(context.Background(), t)
 	}
-	// run_python 已于 2026-11 退役：不再向任何 profile 注册。执行能力统一走 bash
+	// 脚本执行通道统一走 bash（code）或 codemode；Work 是纯文件工具助手。
 	//（code）或平台/办公工具；Work 是纯文件工具助手。保留下面的 pyRT 参数只是为了避免
 	// 一次大范围改签名（它仍供 refextract 与沙箱装配使用）。
 	if profile.withAgent {
@@ -7499,9 +7499,8 @@ func parseMode(name string) *agents.Mode {
 	case "manual", "hitl":
 		return &agents.Mode{Name: name, Approve: func(c core.ToolCall) agents.ApprovalDecision {
 			switch c.Name {
-			// run_python 与 bash 同类：能写文件、可借 subprocess 执行命令（SDK 层仍可能手动注册）。
-			// 漏列 = 模型可用它绕过审批写任意文件。
-			case "write_file", "edit_file", "bash", "run_python":
+			// 执行类工具能写文件；漏列 = 模型可绕过审批写任意文件。
+			case "write_file", "edit_file", "bash":
 				return agents.ApprovalRequired
 			default:
 				return agents.ApprovalAuto
@@ -7512,7 +7511,7 @@ func parseMode(name string) *agents.Mode {
 			switch c.Name {
 			case "write_file", "edit_file":
 				return agents.ApprovalAuto
-			case "bash", "run_python":
+			case "bash":
 				return agents.ApprovalRequired
 			default:
 				return agents.ApprovalAuto

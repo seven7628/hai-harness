@@ -1,9 +1,9 @@
 // Package runtime 受管运行时 bootstrap（首例：Python）。
 //
-// 办公文档能力（docx/xlsx/pptx/pdf）需要 Python 侧依赖，但用户机器上的 Python 环境
+// PDF 抽取/预览与办公样本需要 Python 侧依赖，但用户机器上的 Python 环境
 // 不可依赖：系统自带 / Homebrew / Anaconda 各不相同，预装了哪些库完全未知。因此自管
 // 一份隔离运行时 —— ~/.go-code/runtime/python/{venv,requirements.lock} —— 由本包
-// bootstrap（建 venv + 按锁文件装依赖），后续 run_python 工具直接用它。
+// bootstrap（建 venv + 按锁文件装依赖），后续 refextract / officekit 直接用它。
 //
 // 两个实测前提（2026-09，改动本包前先读）：
 //
@@ -99,9 +99,9 @@ const (
 
 // requirementsLock 依赖清单（Python 侧唯一事实源，Ensure 时落盘到运行时目录）。
 //
-// 只钉办公文档四件套 —— 刻意不含 pandas（体积 +105MB，绝大多数文档任务用不上，
-// 需要时再按需加装）。版本钉死而非浮动：浮动版本会在不同用户机器上解析出不同组合，
-// 出问题无法复现。
+// 只钉 PDF 抽取/预览与办公样本所需的库 —— 刻意不含 pandas（体积 +105MB，
+// 绝大多数任务用不上，需要时再按需加装）。版本钉死而非浮动：浮动版本会在不同
+// 用户机器上解析出不同组合，出问题无法复现。
 //
 // 末端传递依赖（lxml/pillow/xlsxwriter/typing_extensions/et_xmlfile）不钉版本：
 // 它们由上面四者的 requires 决定，钉了反而在同版本 Python 上解不出解。
@@ -152,7 +152,7 @@ type Runtime struct {
 type Python struct {
 	Root       string // 运行时根（~/.go-code/runtime/python）
 	VenvDir    string // venv 目录（Root/venv）
-	VenvPython string // venv 解释器绝对路径（run_python 工具该用的就是它）
+	VenvPython string // venv 解释器绝对路径（refextract / officekit 该用的就是它）
 	Base       string // 基座解释器（建 venv 时所用；排查版本问题看它）
 	Created    bool   // 本次 Ensure 是否真的执行了创建（false = 命中已有环境）
 }
@@ -213,7 +213,7 @@ func (r *Runtime) timeout() time.Duration {
 
 // Ensure 幂等/可重入地保证受管 Python 运行时可用，返回就绪句柄。
 //
-// 状态机（任一环失败都返回错误而非 panic —— 调用方据此降级，比如 run_python
+// 状态机（任一环失败都返回错误而非 panic —— 调用方据此降级，比如 PDF 抽取
 // 工具回报「环境不可用」而不是让整个会话崩）：
 //
 //	① 命中就绪标记（指纹与当前依赖清单一致 + venv 解释器能跑通）
@@ -371,7 +371,7 @@ func (r *Runtime) Status(ctx context.Context) (Status, error) {
 		return Status{VenvPython: m.VenvPython, Base: m.Base, Reason: "venv 解释器缺失或不可执行"}, nil
 	}
 	// ③ 自检（`import sys`）是**一次进程 spawn**（实测 ~20 ms）。而 Ensure 在**每次**
-	//    工具调用里都会走一遍 Status ⇒ 每次白付一次进程启动（run_python、三个预览器
+	//    工具调用里都会走一遍 Status ⇒ 每次白付一次进程启动（三个预览器
 	//    都走这条路径）。现在用 venv 指纹（几次 stat，~20 µs）替代：
 	//    指纹一致 ⇒ 解释器与依赖自上次验证以来没被动过 ⇒ 不必再起进程；
 	//    不一致（venv 被装过包/换过解释器）或标记是老格式（没指纹）才自检。

@@ -48,8 +48,8 @@ type ExecSpec struct {
 	// 存在意义：脚本类解释器（Python / 后续的 codemode JS 运行时）需要把源码
 	// 经 stdin 传入（`python -` / `node -`），而不是把源码拼进命令行 ——
 	// 命令行要过 sh -c，两层转义（shell 引号/反引号/$ + 语言自身引号）任一组合
-	// 都能把脚本改坏。此前本仓 run_python 因此只能「写临时文件再执行」
-	//（tools/builtin/run_python.go:31-33 记录了这一限制）。
+	// 都能把脚本改坏。本仓固定脚本执行因此只能「写临时文件再执行」
+	//（见 builtin.writeTempFile 的注释）。
 	//
 	// 零值不变式是本字段的设计约束：所有现有调用方不设 Stdin，接线点只有
 	// runExec 里的一个 if，行为完全不变。
@@ -142,7 +142,7 @@ func ShellAvailable(name string) bool {
 
 // shellArgv 组装「解释器 + -c + 命令」的 argv。
 //
-// 默认 sh：所有既有调用方（run_python / 插件 / 测试）行为不变。
+// 默认 sh：所有既有调用方（插件 / 测试）行为不变。
 // Shell="bash" 时探测 PATH；找不到就回退 sh（不把环境差异变成工具错误）。
 // 其它 Shell 值按同一条 LookPath 规则处理，供未来后端复用。
 func shellArgv(spec ExecSpec) []string {

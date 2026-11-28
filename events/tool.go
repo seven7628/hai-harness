@@ -141,7 +141,7 @@ type ToolResponse struct {
 	Timestamp  time.Time `json:"timestamp"` // 结束时间
 
 	// Diff 本次执行对文件的变更（**实现了 ToolDiffProvider 的工具**产出：write/edit 类，
-	// 以及声明了 outputs 的 run_python；事件层携带供宿主渲染 +/- 变更，不进入 LLM 上下文）。
+	// 文件工具；事件层携带供宿主渲染 +/- 变更，不进入 LLM 上下文）。
 	// 信息源头原则：工具持有旧/新内容，见 core.FileDiff。
 	Diff *core.FileDiff `json:"diff,omitempty"`
 

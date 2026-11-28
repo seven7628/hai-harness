@@ -609,7 +609,7 @@ func TestSessionEngineCodemodeUsesSessionScopedStoreAcrossSessions(t *testing.T)
 }
 
 // TestSessionEngineCodemodeRegistersForWorkProfile Work（办公档）也要有：它是执行通道
-// （同 run_python 的口径），不是 shell —— 真正的门是用户显式打开的 codemode.enabled。
+// （同执行类工具的口径），不是 shell —— 真正的门是用户显式打开的 codemode.enabled。
 func TestSessionEngineCodemodeRegistersForWorkProfile(t *testing.T) {
 	dir := isolateHome(t)
 	writeSettingsJSON(t, dir, `{"codemode":{"enabled":true}}`)

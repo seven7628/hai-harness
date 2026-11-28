@@ -16,7 +16,7 @@
 //	             应用」与「选项 → agents 侧消费」两段，行为断言覆盖它们。
 //
 // 可证伪性由变异验证保证（破坏生产值 ⇒ 对应测试必须红，见 FIX_PLAN_BATCH3 C7）。
-// 范本：TestExecSandboxForWorkPersonaRunPython（装配链上任一处短路的教训）、
+// 范本：TestExecSandboxForWorkPersonaManagedRuntime（装配链上任一处短路的教训）、
 // TestPlanSubmitNotRegistered（反向断言）、agents/agent_loop_test.go 的脚本化 provider。
 package main
 

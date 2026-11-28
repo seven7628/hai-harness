@@ -69,7 +69,7 @@ const (
 const codemodeDeclarationFormat = "\n\nAlso callable from a codemode script: " +
 	"tools.%s({...}) - same tool, same permissions, same side effects."
 
-// Options 工具的构造参数（宿主装配时注入，仿 run_python 的 PythonRuntime）。
+// Options 工具的构造参数（宿主装配时注入执行器与工作目录）。
 //
 // 每个字段都是可选的：零值 Options 也能跑（脚本照常执行，只是没有可调用的工具）。
 // 生产装配（Wave 3）至少要给 Engine / Tools / Store / Exec。
@@ -128,14 +128,14 @@ type Options struct {
 	// 生产装配应与 bash 共用同一个 sandbox 实例 —— 那是同一套 Seatbelt 策略。
 	Exec *execproc.Executor
 
-	// Cwd 脚本工作目录（"" = 执行器默认，通常即工作区根，与 bash/run_python 同锚）。
+	// Cwd 脚本工作目录（"" = 执行器默认，通常即工作区根，与 bash 同锚）。
 	Cwd string
 
 	// CwdFunc 按**调用方**解析脚本工作目录（nil = 用 Cwd 字段）。
 	//
 	// 为什么需要函数而不是常量：脚本工作目录要跟着会话的**当前工作目录**走
 	//（模型 cd 之后），而"当前目录"是**运行期状态** ⇒ 装配时冻结成常量会立刻过期
-	//（与 bash/run_python 的新口径就不一致了）。
+	//（与 bash 的新口径就不一致了）。
 	CwdFunc func(ctx context.Context) string
 }
 

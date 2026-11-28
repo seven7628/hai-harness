@@ -1241,7 +1241,7 @@ func (e *Engine) timeoutFor(ctx context.Context, c core.ToolCall, nested bool) t
 // 多一次 not found，代价低，保持自动修复。
 func truncatedRepairUnsafe(name string) bool {
 	switch name {
-	case "bash", "write_file", "edit_file", "run_python":
+	case "bash", "write_file", "edit_file":
 		return true
 	}
 	return false
@@ -1357,7 +1357,7 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 	// 而 **Call 仍返回 nil error**（否则下面 err != nil 分支会丢弃整个 out，非目标 1）。
 	execSink := &ExecSink{}
 	// 变更 diff 收集槽：同为「每次调用独立放 ctx」范式（DiffSink）——write/edit/
-	// run_python 在 Call 内上报本次调用对文件的变更。改造前它们把 diff 存在**工具实例
+	// 文件工具在 Call 内上报本次调用对文件的变更。改造前它们把 diff 存在**工具实例
 	// 字段**上 ⇒ 主 agent 与后台子 agent 并发时互相清空/串味（产出卡挂错文件）。
 	diffSink := &DiffSink{}
 	out, err := callTool(tool, WithDiffSink(WithExecSink(WithImageSink(WithStructuredSink(ctx, structuredSink), sink), execSink), diffSink), call)
@@ -1377,7 +1377,7 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 	}
 	var diff *core.FileDiff
 	if d, ok := diffSink.Diff(); ok {
-		diff = d // ctx 槽优先（write/edit/run_python 已迁移到这里）
+		diff = d // ctx 槽优先（write/edit 已迁移到这里）
 	} else if dp, ok := tool.(ToolDiffProvider); ok {
 		diff = dp.Diff() // 兼容：仍在用实例字段的旧工具
 	}

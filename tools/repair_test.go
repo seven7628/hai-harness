@@ -33,7 +33,7 @@ func TestRepairArgumentsTruncationFlag(t *testing.T) {
 }
 
 func TestTruncatedRepairUnsafe(t *testing.T) {
-	for _, name := range []string{"bash", "write_file", "edit_file", "run_python"} {
+	for _, name := range []string{"bash", "write_file", "edit_file"} {
 		if !truncatedRepairUnsafe(name) {
 			t.Errorf("%s 应拒绝截断补全", name)
 		}

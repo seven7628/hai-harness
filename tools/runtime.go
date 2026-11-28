@@ -21,7 +21,7 @@ type ContextDescriber interface {
 
 // WorkdirAware 工具可暴露其**会话级 cwd 状态**。
 //
-// 用途：装配层要能证明「同一引擎里的 bash / 文件工具 / run_python 用的是**同一个**
+// 用途：装配层要能证明「同一引擎里的 bash / 文件工具用的是**同一个**
 // workdir.State」—— 否则它们的「当前目录」可能各走各的（静默错位，且行为层测不出来：
 // 每个工具单独看都"对"）。
 //

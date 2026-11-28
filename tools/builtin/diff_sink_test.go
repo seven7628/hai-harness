@@ -2,7 +2,7 @@ package builtin
 
 // 产出 diff 的**并发隔离**测试（2026-11-17，第 5 步）。
 //
-// 问题：write_file / edit_file / run_python 原来把 diff 存在**工具实例字段**上，
+// 问题：write_file / edit_file 原来把 diff 存在**工具实例字段**上，
 // 而工具实例在注册表里共享 —— 主 agent 与后台子 agent（以及 codemode 的嵌套调用）
 // 会并发调同一实例 ⇒ 实例字段互相清空/串味 ⇒ 宿主的「+/- 变更」挂到**别的文件**上。
 //

@@ -2,7 +2,7 @@ package main
 
 // 内置技能「内容更新」版本策略测试（2026-09-18 用户拍板 frontmatter `version` 的配套）。
 //
-// 策略（实现见 office_skill_sync.go 的 shouldUpdateSkill）：
+// 策略（实现见 bundled_skill_sync.go 的 shouldUpdateSkill）：
 //
 //	内置无 version                → 不覆盖（不拿来源不明的内容盖用户副本）
 //	装了但无 version（历史副本）   → 覆盖（否则老用户永远停在首装那天）

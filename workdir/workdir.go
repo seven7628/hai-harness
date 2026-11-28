@@ -6,13 +6,13 @@
 //
 //   - bash 工具：实例字段 curCwd（按 TaskId 分区，cd 成功后更新）；
 //   - 文件工具（read_file / write_file / edit_file / grep / glob）：恒定锚在**工作区根**；
-//   - run_python / codemode 脚本：恒定锚在**工作区根**。
+//   - codemode 脚本：恒定锚在**工作区根**。
 //
 // 于是模型 `cd sub` 之后，三个工具对"我现在在哪"给出三个答案：
 //
 //	bash      → 记住了 sub/（下一条命令从 sub/ 出发）
 //	read_file → 仍在**工作区根**找 "a.txt" ⇒ file not found
-//	run_python→ 脚本 cwd 仍是工作区根 ⇒ 产物落在根而不是 sub/
+//	codemode→ 脚本 cwd 仍是工作区根 ⇒ 产物落在根而不是 sub/
 //
 // 模型只能靠"每条命令都写 cd X && ..."硬扛，而一旦忘了 cd（或顺手写了相对路径）
 // 就直接踩空。这是本包要消灭的那个"三份 cwd"。

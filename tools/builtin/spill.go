@@ -8,7 +8,7 @@ package builtin
 //
 // 所以：**工具一旦自己封顶，落盘责任必须一起转到工具**（见 bash 的窗口 16 KB
 // + 完整输出落盘）。落盘目录的约定（0700 目录 / 0600 文件 / 系统临时目录 /
-// 文件名 spill-<runId>-<n>.txt）在这里统一，bash 与 run_python 共用。
+// 文件名 spill-<runId>-<n>.txt）在这里统一，bash 与 codemode 共用。
 //
 // 为什么不删文件：路径已经交给模型（分段读）或宿主（full_output_path），
 // 删掉等于给死链 —— 但**必须按年龄删**（承诺窗口 = 模型读完之前，见
@@ -148,7 +148,7 @@ func toolRunID(ctx context.Context) string {
 // isToolSpillDir 判断临时目录里的某个目录是不是「工具级落盘目录」。
 //
 // 约定（不按包注册前缀，而是按**命名约定**扫）：名字以 hai-harness- 开头且
-// 含 -spill- ⇒ bash / run_python / codemode 三族同款（新增一族自动被覆盖，
+// 含 -spill- ⇒ bash / codemode 两族同款（新增一族自动被覆盖，
 // 不用改这里）。
 //
 // 排除：引擎级的根目录 hai-harness-toolspill（不含 "-spill-"，且由 tools 包

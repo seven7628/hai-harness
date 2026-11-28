@@ -2,7 +2,7 @@ package main
 
 // ego-browser 技能「启动同步 → 注册表可见」的接线回归测试（2026-09）：
 //
-// 与 office_skill_wiring_test.go 同因同形：ensureEgoSkillSynced 晚于
+// 与 create_mode_skill_bundle_test.go 同因同形：ensureEgoSkillSynced 晚于
 // buildSkillsRegistry 调用时，首次启动技能已落盘却不在清单里 —— 用户必须手动
 // /reload_skills 才能 load_skill，而需要这条分发的正是「未装 ego lite 的机器」
 // （ego lite onboarding 会用 symlink 在本机建好，只有那个场景要走内置副本）。

@@ -169,7 +169,7 @@ func syncBundledSkills(src, label string) error {
 func shouldUpdateSkill(installedDir, bundledDir string) (bool, string) {
 	bundled, err := skills.ParseSkill(bundledDir)
 	if err != nil || strings.TrimSpace(bundled.Version) == "" {
-		// 内置技能自身版本缺失/损坏：不覆盖用户副本（内容测试 office_skill_content_test.go 守这条）
+		// 内置技能自身版本缺失/损坏：不覆盖用户副本（视觉技能内容测试守这条）
 		return false, ""
 	}
 	installed, err := skills.ParseSkill(installedDir)

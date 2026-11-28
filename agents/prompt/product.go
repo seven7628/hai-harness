@@ -16,7 +16,7 @@ const (
 	//	首段(角色):你是在长时运行会话中工作的办公助理。
 	//	## Tools(工具):用文件工具(read_file/grep/glob/write_file/
 	//	edit_file)与待办(todo_add/todo_update)完成文档与日常任务;不派发子 agent。
-	//	**本会话没有 shell,也没有脚本执行通道**(run_python 已于 2026-11 退役)。
+	//	**本会话没有 shell,也没有脚本执行通道**。
 	//	二进制格式(docx/xlsx/pptx/pdf)不能直接读:如实告知用户并请其导出为文本或粘贴内容,
 	//	不得声称本会话能转换它们(提示必须指向真实存在的能力)。
 	//	## Output format(输出展示,2026-09-13 增补):与 Code persona 同源的**展示样式契约**

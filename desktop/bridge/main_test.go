@@ -71,7 +71,7 @@ func (s *syncBuf) Take() string {
 
 // testPythonRuntime 构造隔离的受管 Python 运行时实例（Root 落临时目录，不碰真实
 // ~/.go-code/runtime/python）。仅用于「工具是否注册」这类装配断言，不会触发 Ensure
-// （工具注册只读元数据）；真执行路径由 tools/builtin 的 run_python 测试覆盖。
+// （工具注册只读元数据）；真执行路径由 tools/builtin 的工具测试覆盖。
 func testPythonRuntime(t *testing.T) *goruntime.Runtime {
 	t.Helper()
 	return goruntime.New(goruntime.Config{Root: filepath.Join(t.TempDir(), "python")})
@@ -953,9 +953,6 @@ func TestParseModeApprovalGating(t *testing.T) {
 	if manual.Approve(core.ToolCall{Name: "bash"}) != agents.ApprovalRequired {
 		t.Fatal("manual: bash 应审批")
 	}
-	if manual.Approve(core.ToolCall{Name: "run_python"}) != agents.ApprovalRequired {
-		t.Fatal("manual: run_python 应审批（执行类工具，能写文件）")
-	}
 	if manual.Approve(core.ToolCall{Name: "read_file"}) != agents.ApprovalAuto {
 		t.Fatal("manual: read_file 应自动")
 	}
@@ -969,9 +966,6 @@ func TestParseModeApprovalGating(t *testing.T) {
 	}
 	if accept.Approve(core.ToolCall{Name: "bash"}) != agents.ApprovalRequired {
 		t.Fatal("accept-edits: bash 应审批")
-	}
-	if accept.Approve(core.ToolCall{Name: "run_python"}) != agents.ApprovalRequired {
-		t.Fatal("accept-edits: run_python 应审批（与 bash 同组：不限写文件，执行类都需确认）")
 	}
 	if accept.Approve(core.ToolCall{Name: "read_file"}) != agents.ApprovalAuto {
 		t.Fatal("accept-edits: read_file 应自动")
@@ -993,10 +987,6 @@ func TestParseModeThreeModes(t *testing.T) {
 	if hitl.Approve(core.ToolCall{Name: "bash"}) != agents.ApprovalRequired {
 		t.Fatal("hitl: bash 应审批")
 	}
-	// 审批绕过防线：run_python 能写文件/执行命令，漏列即等于开一个后门。
-	if hitl.Approve(core.ToolCall{Name: "run_python"}) != agents.ApprovalRequired {
-		t.Fatal("hitl: run_python 应审批（防审批绕过）")
-	}
 	if hitl.Approve(core.ToolCall{Name: "read_file"}) != agents.ApprovalAuto {
 		t.Fatal("hitl: read_file 应自动")
 	}
@@ -1009,7 +999,7 @@ func TestParseModeThreeModes(t *testing.T) {
 		t.Fatalf("auto 模式名应为 auto, got %s", auto.Name)
 	}
 	// 2026-08-17：auto 改为全自动放行（此前 bash 每次执行弹审批 → 用户无感知即"卡住"）
-	for _, name := range []string{"write_file", "edit_file", "bash", "run_python", "read_file"} {
+	for _, name := range []string{"write_file", "edit_file", "bash", "read_file"} {
 		if auto.Approve(core.ToolCall{Name: name}) != agents.ApprovalAuto {
 			t.Fatalf("auto: %s 应自动放行", name)
 		}
@@ -1019,7 +1009,7 @@ func TestParseModeThreeModes(t *testing.T) {
 	if fa.Name != "full-access" {
 		t.Fatalf("full-access 模式名应为 full-access, got %s", fa.Name)
 	}
-	for _, name := range []string{"write_file", "edit_file", "bash", "run_python", "read_file"} {
+	for _, name := range []string{"write_file", "edit_file", "bash", "read_file"} {
 		if fa.Approve(core.ToolCall{Name: name}) != agents.ApprovalAuto {
 			t.Fatalf("full-access: %s 应自动放行", name)
 		}

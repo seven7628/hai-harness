@@ -84,11 +84,11 @@ type AgentEnd struct {
 	//   - 归因通道只含**成功**写入（IsError=false 的调用）；失败调用若已在盘上留下
 	//     文件，仍可能由发现通道（快照 diff）按 mtime 收进来 —— 卡片回答的是「这一轮
 	//     盘上变了什么」，不是「工具自报成功了什么」；
-	//   - 归属是 **本 run**：write_file / edit_file / run_python 的结构化 Diff 只认
+	//   - 归属是 **本 run**：write_file / edit_file 的结构化 Diff 只认
 	//     本 RunId（子 run 的事件会流进父 handler，不按 RunId 过滤就会把子 run 的
 	//     产出重复记到父 run）；bash / 脚本 / 构建的落盘由快照 diff 发现，但只吸收
 	//     mtime 落在本 run 写工具执行窗口内、未被别的 session/run 认领、且（bash/
-	//     run_python）落在命令实际工作目录内或命令/声明产物里点名的路径
+	//     bash）落在命令实际工作目录内或命令行里点名的路径
 	//     （见 agents/artifacts.go 的 attributable）；
 	//   - 只读 run（read_file / grep / 只读 bash）不产生 Artifact —— 工作区里别人的
 	//     落盘不算本轮的产出（2026-11 用户报障：只读 run 出现 50 个 .go）；

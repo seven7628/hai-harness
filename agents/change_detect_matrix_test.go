@@ -70,7 +70,7 @@ var detectMatrix = []detectMatrixCase{
 	},
 	{
 		id:   "②",
-		name: "run_python 未声明 outputs",
+		name: "脚本未声明 outputs",
 		act: func(t *testing.T, h *detectHarness) SnapshotOpts {
 			writeAt(t, h, "artifacts/report/data.json", `{"ok":true}`)
 			return SnapshotOpts{}

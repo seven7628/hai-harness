@@ -60,7 +60,7 @@ func fullProfile() *AgentProfile {
 		Tools: ToolPolicy{
 			Preset:         ToolPresetCustom,
 			Disable:        []string{"browser_*"},
-			Allow:          []string{"bash", "run_python"},
+			Allow:          []string{"bash", "read_file"},
 			BashRoots:      []string{"/Users/me/shared"},
 			DisableNetwork: true,
 			MCP: MCPPolicy{

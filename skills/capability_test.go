@@ -31,7 +31,7 @@ func skillWithRequires(t *testing.T, dir, name, requiresYAML string) {
 // TestParseRequiresFrontmatter requires 的两种写法（块列表 / 空格分隔单值）都能解析。
 func TestParseRequiresFrontmatter(t *testing.T) {
 	dir := t.TempDir()
-	skillWithRequires(t, dir, "vision", "requires:\n  input: [image]\n  tools: [run_python]\n")
+	skillWithRequires(t, dir, "vision", "requires:\n  input: [image]\n  tools: [bash]\n")
 	skillWithRequires(t, dir, "plain", "")
 	skillWithRequires(t, dir, "inline", "requires:\n  input: image\n")
 
@@ -46,8 +46,8 @@ func TestParseRequiresFrontmatter(t *testing.T) {
 	if len(v.Requires.Input) != 1 || v.Requires.Input[0] != "image" {
 		t.Errorf("input = %v, want [image]", v.Requires.Input)
 	}
-	if len(v.Requires.Tools) != 1 || v.Requires.Tools[0] != "run_python" {
-		t.Errorf("tools = %v, want [run_python]", v.Requires.Tools)
+	if len(v.Requires.Tools) != 1 || v.Requires.Tools[0] != "bash" {
+		t.Errorf("tools = %v, want [bash]", v.Requires.Tools)
 	}
 	p, _ := reg.Skill("plain")
 	if !p.Requires.Empty() {
@@ -86,16 +86,15 @@ func TestListForFiltersByModelInput(t *testing.T) {
 func TestListForFiltersByTool(t *testing.T) {
 	dir := t.TempDir()
 	skillWithRequires(t, dir, "needs-bash", "requires:\n  tools: [bash]\n")
-	skillWithRequires(t, dir, "needs-python", "requires:\n  tools: [run_python]\n")
 	reg, _ := NewRegistry(dir)
 
-	workCaps := NewCapabilities("glm-4.6", []string{"text"}, []string{"read_file", "write_file", "run_python"})
-	names := descriptorNames(reg.ListFor(workCaps))
-	if names["needs-bash"] {
+	workCaps := NewCapabilities("glm-4.6", []string{"text"}, []string{"read_file", "write_file"})
+	if descriptorNames(reg.ListFor(workCaps))["needs-bash"] {
 		t.Fatal("无 bash 的会话不应看到 requires.bash 的技能")
 	}
-	if !names["needs-python"] {
-		t.Fatal("有 run_python 的会话应看到对应技能")
+	codeCaps := NewCapabilities("glm-4.6", []string{"text"}, []string{"read_file", "write_file", "bash"})
+	if !descriptorNames(reg.ListFor(codeCaps))["needs-bash"] {
+		t.Fatal("有 bash 的会话应看到 requires.bash 的技能")
 	}
 }
 

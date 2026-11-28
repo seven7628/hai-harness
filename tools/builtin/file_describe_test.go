@@ -11,7 +11,7 @@ import (
 	"github.com/seven7628/hai-harness/workdir"
 )
 
-// TestFileToolsDescribeCurrentCwd 文件工具描述必须带当前 cwd（与 bash/run_python 同口径）。
+// TestFileToolsDescribeCurrentCwd 文件工具描述必须带当前 cwd（与 bash 同口径）。
 // 回归：模型 cd 到 desktop/app 后，read_file 描述里仍只说“相对当前目录”，于是多拼
 // 一层 desktop/app，产生 51 条路径重复失败。
 func TestFileToolsDescribeCurrentCwd(t *testing.T) {

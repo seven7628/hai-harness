@@ -100,7 +100,7 @@ type codemodeSettings struct {
 //
 // 逐族理由：
 //   - 文件/命令 6：B（单步高频）；bash 自己的描述就写着「别把单条命令包进
-//     codemode 脚本」；read_file 另有 A①（读图）。run_python 已退役，不在名单里。
+//     codemode 脚本」；read_file 另有 A①（读图）。
 //   - ask_user / todo_* / load_skill：A②④（HITL；base.go 与技能清单直接点名；todo 快照
 //     按轮注入）。agent_* + TaskList/TaskOutput + subagent_explore：A④⑤（异步、结果回传、
 //     Prompt 点名）。

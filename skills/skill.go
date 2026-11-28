@@ -26,7 +26,7 @@ type Skill struct {
 	Description string
 
 	License      string         // 可选：许可证（frontmatter license）
-	Version      string         // 可选：内容版本（frontmatter version，如 "1.0.0"）——随包分发的技能靠它决定是否覆盖用户机上的旧副本（见 desktop/bridge/office_skill_sync.go）
+	Version      string         // 可选：内容版本（frontmatter version，如 "1.0.0"）——随包分发的技能靠它决定是否覆盖用户机上的旧副本（见 desktop/bridge/bundled_skill_sync.go）
 	Metadata     map[string]any // 可选：任意键值元数据（frontmatter metadata 子映射）
 	AllowedTools []string       // 可选：预批准工具白名单（allowed-tools 空格分隔；远端技能安全提示用）
 	Requires     Requires       // 可选：运行期能力需求（frontmatter requires）——按会话模型/工具集过滤技能

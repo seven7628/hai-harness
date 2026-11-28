@@ -3,15 +3,15 @@ package main
 // visual_skill_content_test.go：随包视觉/UI 技能的内容与分发守卫（2026-10）。
 //
 // 守三件事：
-//  1. 目录集合**恰好**是声明的三个（和 office_skill_content_test.go 同一范式：
+//  1. 目录集合**恰好**是声明的三个（和 visual_skill_content_test.go 同一范式：
 //     多一个 = 新增没登记，少一个 = 误删/漏同步）；
 //  2. 每个技能能被真实注册表解析、能按 frontmatter `requires` 被**能力面**正确过滤
 //     —— 这是「用会话选中模型决定 skills 可见性」在随包内容上的落地断言；
 //  3. 内容与分发一致：ensureVisualSkillsSynced() → ~/.agents/skills → 可加载。
 //
 // 为什么单独一个文件而不是塞进 office 那套：办公技能的内容规则（`## How to run this`
-// 必须提 run_python、已装/未装模块清单）对视觉技能不成立 —— 它们大多不跑 Python。
-// 混在一起会让后来者以为视觉技能也要遵守 run_python 的契约。
+// 必须提脚本执行通道、已装/未装模块清单）对视觉技能不成立 —— 它们大多不跑 Python。
+// 混在一起会让后来者以为视觉技能也要遵守 Python 执行的契约。
 
 import (
 	"bytes"
@@ -94,7 +94,7 @@ func TestVisualSkillContentLoadable(t *testing.T) {
 				name, n, visualSkillMinDescriptionLen, s.Description)
 		}
 		// version 是随包覆盖策略的前提：无 version 的内置技能**永不覆盖**已装用户
-		// （office_skill_sync.go 的 shouldUpdateSkill），改了内容也发不出去。
+		// （bundled_skill_sync.go 的 shouldUpdateSkill），改了内容也发不出去。
 		if strings.TrimSpace(s.Version) == "" {
 			t.Errorf("技能 %s 缺 frontmatter version —— 随包技能必须带 version，"+
 				"否则内容更新永远到不了已安装用户", name)

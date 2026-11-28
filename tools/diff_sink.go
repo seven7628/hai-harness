@@ -12,7 +12,7 @@ package tools
 //	或 A 读到 B 的 diff ⇒ 宿主的「+/- 变更」挂到错误的文件上。
 //
 // 引擎自己的注释已经写明了这条（「实例字段会互相清空/串味（评审实测 3/300 复现）」），
-// 而 write_file / edit_file / run_python 正是漏网的三个（它们的 CanParallel=false
+// 而 write_file / edit_file 正是漏网的（它们的 CanParallel=false
 // 只覆盖「单批内」，覆盖不了「主 agent × 子 agent × codemode 嵌套」三条并发路径）。
 //
 // 把槽放进 ctx（每次调用新建）⇒ 按构造即无竞态。

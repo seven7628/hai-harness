@@ -20,7 +20,7 @@ func RepairArguments(args string) string {
 // RepairArgumentsWithInfo 同 RepairArguments，并报告「是否靠补全末尾结构才合法」。
 //
 // truncated=true 表示原参数在末尾缺了引号/括号，修复器**凭空补**了内容。对
-// write_file / edit_file / bash / run_python 这类有副作用的工具，补全可能把
+// write_file / edit_file / bash 这类有副作用的工具，补全可能把
 // 半截代码/半条命令当成完整参数执行（例如流式截断的 rm 命令）——引擎应拒绝
 // 并要求模型重发完整参数，而不是静默执行不完整内容。
 func RepairArgumentsWithInfo(args string) (repaired string, truncated bool) {

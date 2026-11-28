@@ -18,7 +18,7 @@ import (
 // 供 AgentEnd.Artifacts 携带给宿主渲染「本次产出」卡片（本地客户端：路径可直接打开）。
 //
 // 两条来源，归属判据相同（只认本 AgentRun）：
-//   - **归因**：write_file/edit_file/run_python 回传的结构化 Diff（tools.ToolDiffProvider
+//   - **归因**：write_file/edit_file 回传的结构化 Diff（tools.ToolDiffProvider
 //     → engine 填入 events.ToolResponse.Diff，见 tools/types.go）。Diff.Path 由工具在自己
 //     写盘/执行后算出，是唯一可靠的路径来源（工具 args 可能是脚本源码、result 可能是
 //     stdout，字符串解析必然误报）；白名单是第二道闸门 —— 未来某个工具若无意中带上
@@ -37,7 +37,7 @@ import (
 //	从 ac 的任何既有状态反推 ± 行数，故必须在 ToolResponse 经过时截获。
 //
 // 归因通道零额外 IO：size/lines/指纹已由**工具侧**算好（write/edit 在写入时从内存
-// 内容算，tools/builtin/diff.go finalizeDiff；run_python 在执行后按声明的 outputs 读回
+// 内容算，tools/builtin/diff.go finalizeDiff；bash 只能靠执行窗口的文件系统快照
 // 文件算），事件回调里只做内存聚合。发现通道的收尾 stat 是单次 lstat（mtime/size），
 // 不在 watcher 回调里，也不会读文件内容 —— 不存在「IO 阻塞事件流」或「大文件拖慢收尾」。
 const maxArtifacts = 50 // 单轮产出上限（超出置 ArtifactsTruncated）
@@ -66,7 +66,7 @@ type artifactDelta struct {
 //	     把 tc.Handler 原样流进父 handler —— 不判 RunId，子 run 的 write_file
 //	     会同时记进父 run 的清单，用户看到的就是「前一轮的结果汇总到后一轮」）；
 //	  ② 快照 diff 发现的落盘，其 mtime 必须落在本 run 的某个写工具窗口内
-//	     （bash / run_python / write_file / edit_file 的执行区间）。快照是工作区
+//	     （bash / write_file / edit_file 的执行区间）。快照是工作区
 //	     级的：别的会话、后台任务、用户自己的 git checkout 都会出现在 diff 里，
 //	     没有窗口判据就会被算成本轮产出（用户 2026-11 截图：只读 run 出现 50 个 .go）；
 //	  ③ bash 窗口再按**实际工作目录**（core.ExecStatus.Cwd）收紧：目录之外的
@@ -108,7 +108,6 @@ type toolWindow struct {
 var artifactWriteTools = map[string]bool{
 	"write_file": true,
 	"edit_file":  true,
-	"run_python": true,
 	"bash":       true,
 }
 
@@ -181,7 +180,7 @@ func (c *artifactCollector) observe(tr *events.ToolResponse) {
 		return // 子 run 的产出归它自己的卡片（见 AgentSessionView / TaskCard）
 	}
 	switch tr.Name {
-	case "write_file", "edit_file", "run_python":
+	case "write_file", "edit_file":
 	default:
 		return // 白名单外（含 bash）不采集：没有结构化路径，字符串解析会误报
 	}
@@ -218,19 +217,19 @@ func (c *artifactCollector) closeWindow(tr *events.ToolResponse) {
 	if tr.Exec != nil {
 		w.cwd = tr.Exec.Cwd
 	}
-	if tr.Name == "bash" || tr.Name == "run_python" {
-		// 用完整 arguments 而不是只取 command：run_python 的**声明产物**在
-		// outputs 里（不在命令行里），它们同样可能落在工作目录之外；归属判断
-		// 需要能看到这些路径（commandMentionsPath 只做精确路径匹配）。
+	if tr.Name == "bash" {
+		// 用完整 arguments 而不是只取 command：bash 的重定向/heredoc 路径同样
+		// 可能落在工作目录之外；归属判断需要能看到这些路径（commandMentionsPath
+		// 只做精确路径匹配）。
 		w.cmd = capArtifactWindowCmd(tr.Arguments)
 	}
 	c.windows = append(c.windows, w)
 }
 
 // maxArtifactWindowCmd 窗口里保存的命令/参数上限（头尾各一半）。
-// 一次 run 可能有几百次 bash/run_python 调用；heredoc / 脚本源码动辄几十 KB，
+// 一次 run 可能有几百次 bash 调用；heredoc / 脚本源码动辄几十 KB，
 // 全量留在窗口表里是纯浪费。头尾各留 8KB：命令头（cd / 工具名 / 重定向）和
-// 尾部（run_python 的 outputs 常在 JSON 末尾）都能覆盖，中间正文对路径匹配无意义。
+// 尾部（重定向/声明产物常在命令行末尾）都能覆盖，中间正文对路径匹配无意义。
 const maxArtifactWindowCmd = 16 << 10
 
 func capArtifactWindowCmd(s string) string {

@@ -33,7 +33,7 @@ type FileTools struct {
 	//
 	// 为什么需要它：改造前文件工具的相对路径恒定锚在工作区根，而 bash 记着自己的 cd
 	// ⇒ 模型 `cd sub` 之后 read_file("a.txt") 仍在根目录找 ⇒ file not found。
-	// 接上 workdir.State 后，相对路径锚到**调用方分区的当前目录**，与 bash / run_python
+	// 接上 workdir.State 后，相对路径锚到**调用方分区的当前目录**，与 bash
 	// 同一份真相（见 workdir 包的包注释）。
 	//
 	// nil 保留（NewFileTools）：库默认行为一字不变 —— 不接状态就没有"会话级 cwd"
@@ -127,7 +127,7 @@ const defaultBinaryHint = "Use bash for other formats (e.g. `file`, `ffmpeg`, `s
 // NewFileTools 创建文件工具集；root 为工作区根目录（绝对路径，不存在不报错）。
 //
 // **不接会话级 cwd 状态**：相对路径恒定锚在工作区根（库默认行为，既有调用方不变）。
-// 需要会话级 cwd（bash / 文件工具 / run_python 同一份目录真相）时用
+// 需要会话级 cwd（bash / 文件工具同一份目录真相）时用
 // NewFileToolsWithWorkdir。
 func NewFileTools(root string) *FileTools {
 	abs, err := filepath.Abs(root)
@@ -296,7 +296,7 @@ func (f *FileTools) resolveFor(ctx context.Context, raw string, op PathOp) (stri
 
 // WorkdirState 暴露本工具集使用的会话级 cwd 状态（tools.WorkdirAware）。
 //
-// 装配层用它证明「bash / 文件工具 / run_python 共用同一份」—— 见 tools.WorkdirAware。
+// 装配层用它证明「bash / 文件工具共用同一份」—— 见 tools.WorkdirAware。
 func (f *FileTools) WorkdirState() *workdir.State { return f.wd }
 
 // cwd 当前工作目录（**会话级**）：有 workdir 状态时按调用方分区取；否则 = 工作区根。
@@ -319,7 +319,7 @@ func (f *FileTools) cwd(ctx context.Context) string {
 //
 // 两条 delta 键相同 ⇒ 采集器把它们**合并成 1 个产物**，而卡片上的 "a.txt" 在
 // 根目录根本不存在（publish / 预览 / 选区 data-src 全去找错文件）。反之
-// run_python 的 outputs 走的是**工作区根相对**，同一文件于是出 2 个产物。
+// 文件工具的工作区根相对路径与命令 cwd 的差异，同一文件于是可能出 2 个产物。
 //
 // 所以工具侧只认一个口径：**已解析的绝对路径 → 工作区根相对 + posix**。
 // 相对化必须发生在"解析之后"（resolveWriteAt / resolveAt 的返回值），拿原始入参
@@ -571,7 +571,7 @@ const (
 
 // describeWithCwd 给文件类工具的描述加一行**当前工作目录**。
 //
-// 为什么文件工具需要而 bash/run_python 早有：read_file/edit_file/glob/grep 的
+// 为什么文件工具需要而 bash 早有：read_file/edit_file/glob/grep 的
 // 相对路径锚点是会话级 cwd（workdir.State），但描述里只写“相对当前目录”而不给
 // 具体值。模型 cd 到 desktop/app 后仍按“相对工作区根”拼路径，产生
 // desktop/app/desktop/app/... 这类重复前缀（真实日志里 51 条）。schema 每请求

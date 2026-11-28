@@ -388,7 +388,7 @@ const (
 	refBinaryPlaceholder = "[二进制文件，不读内容]"
 	// extractRefBackstop 抽取调用的兜底时限（**不是**性能目标）：真正的时间预算是
 	// 抽取器内部的两段 —— 受管运行时 bootstrap（建 venv + 装依赖，慢网分钟级）
-	// 与一次抽取（秒级）；本值只防「子进程挂死不返回」。理由同 run_python 的
+	// 与一次抽取（秒级）；本值只防「子进程挂死不返回」。理由同固定脚本执行的
 	// bootstrapHeadroom：首次引用 PDF 会顺带把运行时装起来，按「抽取耗时」掐 ctx
 	// 会让首次调用在 bootstrap 中途被取消、报成看不懂的错误。
 	extractRefBackstop = 12 * time.Minute

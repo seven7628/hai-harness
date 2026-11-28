@@ -3,9 +3,9 @@ package builtin
 // 会话级 cwd 状态（workdir.State）与工具层的接合测试。
 //
 // 问题（改造前）："我现在在哪个目录"有三份 —— bash 记自己的 cd，文件工具恒定锚
-// 工作区根，run_python 恒定锚工作区根 ⇒ 模型 cd 之后三个工具给出三个答案。
+// 工作区根 ⇒ 模型 cd 之后文件工具与 bash 给出不同答案。
 //
-// 现在：三者共用**同一个** workdir.State ⇒ 同一份真相；且按**分区**隔离
+// 现在：两者共用**同一个** workdir.State ⇒ 同一份真相；且按**分区**隔离
 // （子 agent 的 cd 落在自己的分区，不改主 agent 的）。
 
 import (
@@ -145,22 +145,6 @@ func TestWorkdirPartitionsAreIsolated(t *testing.T) {
 	}
 	if p != filepath.Join(sub, "a.txt") {
 		t.Fatalf("子 agent 应在自己的分区：%q，want %q", p, filepath.Join(sub, "a.txt"))
-	}
-}
-
-// TestRunPythonCwdFollowsWorkdir 脚本工作目录也跟同一份状态
-// （否则脚本产物会落在根上，与 bash / 文件工具对不上账）。
-func TestRunPythonCwdFollowsWorkdir(t *testing.T) {
-	root := t.TempDir()
-	sub := filepath.Join(root, "sub")
-	if err := os.MkdirAll(sub, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	wd := workdir.New(root)
-	tp := NewRunPythonToolWithWorkdir(wd, nil, nil)
-	wd.Set(workdir.MainKey, sub)
-	if got := tp.cwd(context.Background()); got != sub {
-		t.Fatalf("脚本 cwd = %q，want %q", got, sub)
 	}
 }
 

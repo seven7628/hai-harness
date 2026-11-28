@@ -1095,7 +1095,7 @@ func TestReadFileBinaryHint(t *testing.T) {
 
 	// Work 风格注入（本会话无 bash）：不得提示 bash（那是不存在的工具）。
 	// 文本镜像 desktop/bridge/main.go workBinaryHint（真实注入方；跨包无法引用常量）。
-	// run_python 退役后 Work 没有执行通道，提示只给用户可执行的替代（导出文本/粘贴）。
+	// 脚本执行通道退役后 Work 没有执行能力，提示只给用户可执行的替代（导出文本/粘贴）。
 	hinted := read(NewFileTools(dir).WithBinaryHint(func(string) string {
 		return `There is no shell or script execution channel in this session, so this binary format cannot be read or converted here. Tell the user plainly that this file cannot be read in this session, and ask them to open it with a desktop app and export it as text (txt/md/csv), or paste the content.`
 	}), "report.docx")

@@ -111,7 +111,7 @@ type Opts struct {
 	// 只对 Node 生效（Bun 无同名参数）。
 	MaxOldSpaceMB int
 	// Cwd 脚本工作目录（空 = agent 进程默认目录；调用方通常传工作区根，
-	// 与 bash / run_python 同锚）。
+	// 与 bash 同锚）。
 	Cwd string
 }
 
@@ -218,7 +218,7 @@ func (e *Executor) Execute(ctx context.Context, script string) (RunResult, error
 	//
 	// 为什么握手不兼容是 **error** 而非「并入文本」：它不是脚本写错了，模型无论
 	// 怎么改脚本都不会变好 —— 继续重试只是浪费一整轮工具调用。报 error 让调用方
-	// 把整个 codemode 能力标为不可用（对齐 run_python 遇 Ensure 失败的处理）。
+	// 把整个 codemode 能力标为不可用（对齐固定脚本执行遇 Ensure 失败的处理）。
 	if len(frames) > 0 && frames[0].Notify == notifyHello {
 		if _, err := VerifyHandshake(mustMarshalLine(frames[0]), protoMajor); err != nil {
 			return res, err
@@ -301,6 +301,16 @@ func assembleParts(p frameParts, tail string, res RunResult) (stdjson.Version, s
 	// 整段 raw 灌给模型 —— 那可能是 Node 的 V8 崩溃栈，噪声远大于信息；
 	// 但也不能什么都不说（模型会以为脚本静默失败），故给一句可行动的判断。
 	if !p.sawHello {
+		// 超时/取消可能发生在握手之前（进程还在启动、prelude 还没发出 hello）。
+		// 这时「no handshake」是事实，但**不是**根因：模型真正需要知道的是这次
+		// 执行被取消/超时了，以及输出不可回收。先按结局给文案，避免把「启动阶段
+		// 被杀」误报成「运行时坏了」；两者都为空才走真正的握手失败分支。
+		if note := outcomeNote(res, true); note != "" {
+			if t := strings.TrimSpace(tail); t != "" {
+				note += "\ntail: " + truncate(t, 500)
+			}
+			return hello, note
+		}
 		return hello, "the sandbox runtime produced no handshake — the script never started.\n" +
 			"tail: " + truncate(tail, 500)
 	}

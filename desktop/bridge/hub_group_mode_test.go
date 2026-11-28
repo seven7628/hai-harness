@@ -64,7 +64,7 @@ func TestHubGroupModeReadonlyGate(t *testing.T) {
 	} else if !mode.AllowTool(tool) {
 		t.Fatal("read_probe 必须允许（ReadOnly_ 元数据）")
 	}
-	for _, name := range []string{"bash", "write_file", "edit_file", "run_python", "session_send", "assign_task", "handoff", "codemode", "agent_spawn", "write_probe"} {
+	for _, name := range []string{"bash", "write_file", "edit_file", "session_send", "assign_task", "handoff", "codemode", "agent_spawn", "write_probe"} {
 		if got := mode.AllowTool(&readOnlyProbeTool{name: name}); got {
 			t.Fatalf("%s 在 readonly 群必须被拒", name)
 		}
@@ -91,7 +91,7 @@ func TestHubGroupModeAskApprovalPolicy(t *testing.T) {
 			t.Fatalf("ask 下 %s 应自动放行，得到 %v", name, got)
 		}
 	}
-	for _, name := range []string{"bash", "write_file", "edit_file", "run_python", "session_send", "assign_task", "handoff", "handoff_ack", "codemode", "agent_spawn"} {
+	for _, name := range []string{"bash", "write_file", "edit_file", "session_send", "assign_task", "handoff", "handoff_ack", "codemode", "agent_spawn"} {
 		if got := mode.Approve(core.ToolCall{Name: name}); got != agents.ApprovalRequired {
 			t.Fatalf("ask 下 %s 必须经审批，得到 %v", name, got)
 		}
@@ -104,7 +104,7 @@ func TestHubGroupModeAutoHasNoGroupApproval(t *testing.T) {
 	if mode.Name != groupModeNameAuto {
 		t.Fatalf("mode name = %q", mode.Name)
 	}
-	for _, name := range []string{"bash", "write_file", "run_python", "group_say"} {
+	for _, name := range []string{"bash", "write_file", "group_say"} {
 		if got := mode.Approve(core.ToolCall{Name: name}); got != agents.ApprovalAuto {
 			t.Fatalf("auto 下 %s 不应要群级审批，得到 %v", name, got)
 		}

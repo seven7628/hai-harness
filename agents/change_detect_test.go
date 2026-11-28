@@ -114,7 +114,7 @@ func TestDetectBashRedirectWrite(t *testing.T) {
 	}
 }
 
-// TestDetectScriptWriteUndeclared run_python 未声明 outputs 的写入同样只能靠文件系统发现。
+// TestDetectScriptWriteUndeclared 脚本未声明的写入同样只能靠文件系统发现。
 func TestDetectScriptWriteUndeclared(t *testing.T) {
 	h := newDetectHarness(t)
 	p := filepath.Join(h.root, "artifacts", "site", "style.css")
@@ -126,7 +126,7 @@ func TestDetectScriptWriteUndeclared(t *testing.T) {
 	}
 	items := h.settle()
 	if artifactByPath(items, "artifacts/site/style.css") == nil {
-		t.Fatalf("脚本落盘未检出：%v", pathsOf(items))
+		t.Fatalf("脚本写入未检出：%v", pathsOf(items))
 	}
 }
 
