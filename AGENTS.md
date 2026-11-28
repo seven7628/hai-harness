@@ -103,6 +103,12 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   一条 `!important` 底色，并逐帧（`framesInSubtree`）注入同一批变量。
 - 产物的 owner 常常是**项目会话**：打开产物时按需冷恢复它并 `session.attach`（否则 HAI 永远 Offline），
   永不把它绑成产物会话（`Ensure` 只认 registry）。
+- **Ask/评论只投给 record.owner**。owner 不可达（会话删了/别的工作区/别的机器）时，daemon 的唯一出口是
+  `wake.deliver` 应答里的 `session`（它据此 handOver）—— 所以 `WakeResult.Session` 必须回填：
+  adapter 走 `ArtifactSessionAdopter`（bridge 的 `AdoptArtifactSession` → `Service.EnsureForced`）开一个
+  产物专属会话接住，并 `DropQueued` 摘掉 owner 队列里的副本。开不出来就保持 queued 并报事件，绝不静默。
+- 用户显式切换：`platform_session_pick {artifact_id, mode: artifact|owner}`（产物标签右键菜单），
+  两个方向都靠 `Artifact{action:"adopt"}` 把 owner 写成目标会话。
 
 ## 6. Verification map
 
