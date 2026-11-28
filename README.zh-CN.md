@@ -207,9 +207,9 @@ sequenceDiagram
 - **工作区工具** —— `read_file` / `write_file` / `edit_file`（原子写 + diff）/ `grep` / `glob` /
   `bash`（进程组隔离、最小环境、超时杀整组、高危命令静态拦截）/ `run_python`（受管运行时）/
   `git_worktree` / `ask_user`。
-- **安全纵深** —— `sandbox.Sandbox` 执行后端，macOS **Seatbelt** 已落地（敏感路径 deny、工作区外写入拦截、
-  受管插件子树放行、放行门）；`http_get` 带 SSRF 防护；路径 containment；文件 `0600`/`0700`；
-  工具输出里的凭据脱敏。
+- **安全纵深** —— `sandbox.Sandbox` 执行后端，**Seatbelt**（macOS）与 **bubblewrap**（Linux）两个实现
+  走同一个平台分发构造函数（敏感路径 deny、工作区外写入拦截、受管插件子树放行、放行门）；
+  `http_get` 带 SSRF 防护；路径 containment；文件 `0600`/`0700`；工具输出里的凭据脱敏。
 - **上下文与记忆** —— `AGENTS.md` / `CLAUDE.md` 分层发现（用户级 `~/.agents/AGENTS.md` 单文件、
   非递归；工作区根递归；按优先级从低到高拼接）、四层系统提示（基础契约 → 产品层 →
   工作记忆 → 技能清单）、缓存友好的字节稳定前缀、压缩与恢复都幸存的 `todo_*`、
@@ -359,9 +359,12 @@ func main() {
 
 ## 安全与隐私
 
-- **执行沙箱**：macOS 上 Seatbelt 后端用 `sandbox-exec` 生成策略运行 shell 命令
-  （deny 敏感路径如 `~/.ssh` / `~/.aws`、拦工作区外写入、放行受管插件子树，并对例外设显式放行门）。
-  Linux `bwrap` 是同一接口上的下一个后端 —— 在那之前，不可信任务请放在容器里跑。
+- **执行沙箱**：`sandbox.New` 按平台选后端 —— macOS 用 Seatbelt（`sandbox-exec`），Linux 用
+  **bubblewrap**（`bwrap`）。两者同一份契约：敏感路径 deny、只允许写工作区、受管插件子树放行、
+  预览缓存只读、例外经显式放行门。Linux 需先装 bubblewrap（`apt install bubblewrap` /
+  `dnf install bubblewrap`）；缺它时会话降级为进程隔离并落一条 `sandbox_status` 事件。
+  一个需要知道的差异：Seatbelt 对越界读返回 `EPERM`，bwrap 是**掩蔽**（空目录 / `ENOENT`），
+  越界写返回 `EROFS` —— 所以 Linux 上被拦的读不会弹放行确认。
 - **命令护栏**：静态拦截明显破坏性命令（`rm -rf`、磁盘操作、`sudo`、fork 炸弹、`curl | sh`）、
   进程组隔离、环境变量白名单、超时杀整组。
 - **不可信仓库**：项目层配置是会被执行的 —— `.mcp.json` 里的 stdio 服务器与

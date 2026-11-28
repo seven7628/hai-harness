@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sync"
 
 	"github.com/seven7628/hai-harness/computer"
@@ -95,8 +96,22 @@ const enabledMarker = ".enabled"
 
 // ---- plugin.Capability ----
 
+// supported Computer Use 是否支持当前平台。
+//
+// 目前只有 macOS：helper 是 Swift + Accessibility(AX) + TCC 授权的实现，
+// Linux 需要 X11/Wayland 两套后端（截图 + 输入注入 + 窗口枚举），不是「改个
+// 路径」能补的。这里显式报不支持，而不是让用户在插件页看到
+// 「computer-helper 缺失（未随应用分发）」—— 那会把平台限制误报成安装损坏。
+func supported() bool { return goruntime.GOOS == "darwin" }
+
+// unsupportedReason 非 macOS 的可见原因（插件页/启用失败共用一句话）。
+const unsupportedReason = "Computer Use 仅支持 macOS（依赖 Accessibility 辅助功能与 Swift helper）；当前平台不可用"
+
 // State 当前状态（只读）：helper 存在 + .enabled 标记。
 func (p *Plugin) State(_ context.Context) plugin.State {
+	if !supported() {
+		return plugin.State{Status: plugin.StatusUnsupported, Reason: unsupportedReason}
+	}
 	if _, err := os.Stat(p.helperPath()); err != nil {
 		return plugin.State{Status: plugin.StatusError, Reason: "computer-helper 缺失（未随应用分发）"}
 	}
@@ -116,6 +131,9 @@ func (p *Plugin) State(_ context.Context) plugin.State {
 // 随应用内置模式）。幂等：受管 helper 已存在且与源一致 → no-op。
 // 源缺失（未打包 dev 且仓库无编译产物）→ 报错（UI 插件卡可见原因 + 构建引导）。
 func (p *Plugin) EnsureSynced() error {
+	if !supported() {
+		return nil // 非 macOS：没有可同步的 helper，启动期不制造噪声（State 已说明原因）
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.ensureSyncedLocked()
@@ -123,6 +141,9 @@ func (p *Plugin) EnsureSynced() error {
 
 // ensureSyncedLocked 持锁同步实现（EnsureSynced / Install 共用）。
 func (p *Plugin) ensureSyncedLocked() error {
+	if !supported() {
+		return nil
+	}
 	src := p.helperSource()
 	if src == "" {
 		// 无内置源：受管已有 helper → 保留可用；否则报缺失
@@ -191,6 +212,9 @@ func (p *Plugin) Uninstall(_ context.Context) error {
 
 // Enable 启用：拉起 helper → 建 Backend/Executor → 返回语义工具族。幂等。
 func (p *Plugin) Enable(ctx context.Context) ([]tools.Tool, error) {
+	if !supported() {
+		return nil, fmt.Errorf("%s", unsupportedReason)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.enabled {

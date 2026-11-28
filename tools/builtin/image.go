@@ -134,8 +134,8 @@ func loadImageForModel(ctx context.Context, path string, data []byte, maxBytes i
 	// 头部就能拿到尺寸（decodeImageSize 只读头，不解像素）⇒ 拒绝是零成本的。
 	if sizeErr == nil && int64(w)*int64(h) > maxImagePixels {
 		return imageContentResult{}, fmt.Errorf(
-			"%s is %dx%d (%d megapixels), too large to decode here (limit %d megapixels); shrink it first (e.g. `sips -Z 4000 %s`) and read the smaller file",
-			name, w, h, (int64(w)*int64(h))/(1<<20), maxImagePixels>>20, path)
+			"%s is %dx%d (%d megapixels), too large to decode here (limit %d megapixels); shrink it first (e.g. `%s`) and read the smaller file",
+			name, w, h, (int64(w)*int64(h))/(1<<20), maxImagePixels>>20, shrinkImageExample(path))
 	}
 	if cerr := ctx.Err(); cerr != nil {
 		return imageContentResult{}, cerr
@@ -174,8 +174,8 @@ func loadImageForModel(ctx context.Context, path string, data []byte, maxBytes i
 
 	if !format.decodable {
 		return imageContentResult{}, fmt.Errorf(
-			"%s is %s (%s) and exceeds the inline limit (%s); this harness cannot re-encode %s. Convert it first (e.g. `sips -s format png`, `ffmpeg`, `cwebp -d`) or read the original source instead",
-			name, format.mime, humanSize(len(data)), humanSize(maxBytes), format.ext)
+			"%s is %s (%s) and exceeds the inline limit (%s); this harness cannot re-encode %s. Convert it first (e.g. %s) or read the original source instead",
+			name, format.mime, humanSize(len(data)), humanSize(maxBytes), format.ext, convertImageExample())
 	}
 
 	src, _, err := image.Decode(bytes.NewReader(data))

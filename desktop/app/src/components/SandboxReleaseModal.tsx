@@ -1,7 +1,7 @@
 import { useAppStore } from '../store/useAppStore'
 import { useT } from '../i18n'
 
-// 沙箱拦截放行 modal（macOS Seatbelt / sandbox-exec 拦截 EPERM/deny 时弹出）：
+// 沙箱拦截放行 modal（系统沙箱拦截时弹出：macOS Seatbelt 的 EPERM/deny、Linux bubblewrap 的 EROFS）：
 // 与 ApprovalModal 同构的 scrim/modal。
 // 「允许一次」= 该命令绕过沙箱在本机直接重跑一次；「拒绝」= 命令保留拦截文本不重跑。
 // 不可取消：bash 工具调用在等待决策（阻塞 agent 循环），超时（60s）自动拒绝。

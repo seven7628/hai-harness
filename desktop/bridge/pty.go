@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -385,12 +386,18 @@ func resolveLoginShell() (string, error) {
 	}
 	if user := os.Getenv("USER"); user != "" {
 		// dscl 输出形如 `UserShell: /bin/zsh`；失败就跳过（不是每台机器都有 dscl）。
-		if out, err := exec.Command("dscl", ".", "-read", "/Users/"+user, "UserShell").Output(); err == nil {
-			for _, line := range strings.Split(string(out), "\n") {
-				if i := strings.Index(line, "UserShell:"); i >= 0 {
-					candidates = append(candidates, strings.TrimSpace(line[i+len("UserShell:"):]))
+		if goruntime.GOOS == "darwin" {
+			if out, err := exec.Command("dscl", ".", "-read", "/Users/"+user, "UserShell").Output(); err == nil {
+				for _, line := range strings.Split(string(out), "\n") {
+					if i := strings.Index(line, "UserShell:"); i >= 0 {
+						candidates = append(candidates, strings.TrimSpace(line[i+len("UserShell:"):]))
+					}
 				}
 			}
+		}
+		// Linux：登录 shell 记在 /etc/passwd（也兼容 getent，能处理 LDAP/SSSD 用户）。
+		if sh := linuxUserShell(user); sh != "" {
+			candidates = append(candidates, sh)
 		}
 	}
 	candidates = append(candidates, "/bin/zsh", "/bin/bash", "/bin/sh")
@@ -403,7 +410,7 @@ func resolveLoginShell() (string, error) {
 			return cand, nil
 		}
 	}
-	return "", errors.New("找不到可用 shell（$SHELL / dscl UserShell / /bin/{zsh,bash,sh} 均不可用）")
+	return "", errors.New("找不到可用 shell（$SHELL / 用户数据库 UserShell / /bin/{zsh,bash,sh} 均不可用）")
 }
 
 // termEnv 组出「像真终端那样」的环境变量。
@@ -450,16 +457,30 @@ func termEnv(shell string) []string {
 	if v, ok := has("TERM_PROGRAM"); !ok || v == "" {
 		set("TERM_PROGRAM", "hai-desktop")
 	}
+	lcDefault := "en_US.UTF-8"
+	if goruntime.GOOS != "darwin" {
+		// Linux 上 en_US.UTF-8 未必生成；C.UTF-8 是 glibc 内置、几乎恒可用。
+		lcDefault = "C.UTF-8"
+	}
 	for _, k := range []string{"LANG", "LC_CTYPE"} {
 		if v, ok := has(k); !ok || v == "" {
-			set(k, "en_US.UTF-8")
+			set(k, lcDefault)
 		}
 	}
 	// PATH 补仓：只在缺失时前置，保持用户原有顺序与优先级。
 	if p, ok := has("PATH"); !ok || p == "" {
-		set("PATH", "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+		if goruntime.GOOS == "darwin" {
+			set("PATH", "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+		} else {
+			// Linux：/snap/bin 与 ~/.local/bin 是 GUI 启动最常缺的两个用户级位置。
+			home, _ := os.UserHomeDir()
+			set("PATH", strings.Join([]string{"/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin", "/snap/bin", home + "/.local/bin"}, ":"))
+		}
 	} else {
 		extra := []string{"/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"}
+		if goruntime.GOOS != "darwin" {
+			extra = []string{"/usr/local/bin", "/snap/bin"}
+		}
 		add := make([]string, 0, len(extra))
 		for _, dir := range extra {
 			if !strings.Contains(":"+p+":", ":"+dir+":") {
@@ -919,4 +940,34 @@ func asInt(v any) int {
 		return int(n)
 	}
 	return 0
+}
+
+// linuxUserShell 从用户数据库取登录 shell（Linux）：先 getent（LDAP/SSSD 也认），
+// 再退回直接读 /etc/passwd。取不到/不合法 → ""。
+func linuxUserShell(user string) string {
+	if goruntime.GOOS == "darwin" || user == "" {
+		return ""
+	}
+	if out, err := exec.Command("getent", "passwd", user).Output(); err == nil {
+		if sh := passwdShell(string(out)); sh != "" {
+			return sh
+		}
+	}
+	if b, err := os.ReadFile("/etc/passwd"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(line, user+":") {
+				return passwdShell(line)
+			}
+		}
+	}
+	return ""
+}
+
+// passwdShell 从 `name:x:uid:gid:gecos:home:shell` 取最后一个字段。
+func passwdShell(line string) string {
+	parts := strings.Split(strings.TrimSpace(line), ":")
+	if len(parts) < 7 {
+		return ""
+	}
+	return strings.TrimSpace(parts[len(parts)-1])
 }

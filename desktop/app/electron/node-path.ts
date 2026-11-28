@@ -64,6 +64,17 @@ export function nodeDirCandidates(home: string, platform: NodeJS.Platform): stri
       process.env.ProgramFiles ? process.env.ProgramFiles + '\\nodejs' : '',
     ].filter(Boolean)
   }
+  if (platform === 'linux') {
+    // Linux 桌面（.desktop 启动同样只有最小 PATH）：发行版包 / snap / 用户级安装器。
+    return [
+      '/usr/bin',
+      '/usr/local/bin',
+      '/snap/bin',
+      ...dirs,
+      home + '/.asdf/shims',
+      home + '/.local/share/mise/shims',
+    ]
+  }
   return dirs
 }
 
@@ -78,6 +89,8 @@ export function nodeVersionRoots(home: string): string[] {
     home + '/.nvm/versions/node', // nvm 用户级安装根
     home + '/.local/share/fnm/node-versions', // fnm 安装根
     home + '/.fnm/node-versions', // fnm legacy 安装根
+    home + '/.local/share/mise/installs/node', // mise（Linux/macOS）
+    home + '/.asdf/installs/nodejs', // asdf
   ]
 }
 

@@ -1,3 +1,5 @@
+//go:build darwin
+
 package sandbox
 
 // WithOpenSubpaths：敏感 deny 之后重开子树（Agent Hub 智能体 home 在 ~/.go-code 下）。

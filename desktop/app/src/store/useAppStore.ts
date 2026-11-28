@@ -663,7 +663,7 @@ export interface PluginInfo {
   gateways?: Record<string, string>
   name: string
   description: string
-  status: string // not-installed | installing | ready | enabled | error | update-available
+  status: string // not-installed | installing | ready | enabled | error | update-available | unsupported
   reason?: string
   installed?: string
   pinned?: string
@@ -7704,7 +7704,7 @@ export function dispatchEvent(raw: AnyEvent): void {
       break
     }
     case 'sandbox_blocked': {
-      // 沙箱拦截（seatbelt EPERM/deny）→ 弹放行确认（还原命令摘要；用户应答后随 bash 工具结束清除）
+      // 沙箱拦截（macOS seatbelt EPERM/deny、Linux bwrap EROFS）→ 弹放行确认（还原命令摘要；用户应答后随 bash 工具结束清除）
       const sid = getSid(raw, getState().activeSessionId)
       setState((s) => {
         const v = s.views[sid] ?? emptyView()

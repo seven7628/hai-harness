@@ -5,9 +5,7 @@ package sandbox
 import (
 	"context"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -20,69 +18,20 @@ const seatbeltBin = "sandbox-exec"
 // probeTimeout 构造期策略探测时限（/bin/true，正常 <10ms）。
 const probeTimeout = 5 * time.Second
 
-// Available 探测 sandbox-exec 是否可用（非 darwin 恒 false）。
-func Available() bool {
-	_, err := exec.LookPath(seatbeltBin)
-	return err == nil
-}
-
 // NewSeatbelt 创建 macOS Seatbelt 执行后端。
 //
 // workspace 为允许读写的根；策略运行时动态生成（注入 workspace/home/敏感路径，
 // 不硬编码用户名）。构造末尾用目标策略跑一次 /usr/bin/true 探测 —— 策略初始化
 // 失败（最小策略缺 mach-lookup 等会静默 SIGABRT exit 134）立即返回错误，装配方
 // 降级 NoSandbox + 可见警告，而非每条命令静默 134。
-func NewSeatbelt(workspace string, opts ...SeatbeltOption) (*Seatbelt, error) {
+func NewSeatbelt(workspace string, opts ...Option) (*Seatbelt, error) {
 	if !Available() {
 		return nil, fmt.Errorf("%s: 未找到（Seatbelt 沙箱为 macOS 专有能力）", seatbeltBin)
 	}
-	abs, err := filepath.Abs(workspace)
+	s, err := newProfile(workspace, opts)
 	if err != nil {
-		return nil, fmt.Errorf("workspace %q: %w", workspace, err)
+		return nil, err
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return nil, fmt.Errorf("home 解析失败: %v", err)
-	}
-	home = resolveRealPath(home)
-	s := &Seatbelt{Home: filepath.Clean(home), Workspace: resolveRealPath(filepath.Clean(abs))}
-	for _, p := range defaultSensitivePaths {
-		s.Sensitive = append(s.Sensitive, filepath.Join(home, p))
-	}
-	for _, o := range opts {
-		o(s)
-	}
-	// 用户显式敏感路径（WithSensitivePaths）并入统一清单，与默认路径一起归一化。
-	var explicitSensitive []string // 仅用户显式（剔除放行子树只用显式，默认 deny 不覆盖默认 carve-out）
-	for _, p := range s.userSensitive {
-		resolved := resolveRealPath(resolveHome(s.Home, p))
-		s.Sensitive = append(s.Sensitive, resolved)
-		explicitSensitive = append(explicitSensitive, resolved)
-	}
-	// 敏感 deny 路径统一归一化为真实路径（seatbelt 按 VFS 解析后的真实 vnode 路径
-	// 检查，/var → /private/var 的字面符号链接路径匹配不上——实测）。
-	for i := range s.Sensitive {
-		s.Sensitive[i] = resolveRealPath(s.Sensitive[i])
-	}
-	// 受管放行子树（默认 ~/.go-code/plugins）：真实路径归一化（同 deny 的 VFS 语义）；
-	// 用户显式 deny 命中放行子树（相等或其父目录）→ 剔除该放行（显式 deny 意图优先）。
-	// 注意：默认敏感路径（.go-code）是 plugins 的父目录，但它是「默认 deny 的 carve-out」
-	// 而非「用户显式拒绝」——不参与剔除（否则默认放行恒被删，Browser Use 不可用）。
-	for _, p := range defaultOpenSubpaths {
-		s.OpenSubpaths = append(s.OpenSubpaths, resolveRealPath(resolveHome(s.Home, p)))
-	}
-	// 调用方额外重开的子树（如 Agent Hub 的智能体 home）：同样排在敏感 deny 之后。
-	for _, p := range s.openExtra {
-		s.OpenSubpaths = append(s.OpenSubpaths, resolveRealPath(resolveHome(s.Home, p)))
-	}
-	s.OpenSubpaths = filterExplicitDenied(s.OpenSubpaths, explicitSensitive)
-	s.explicitSensitive = explicitSensitive
-	// 只读放行子树（默认 ~/.go-code/previews）：同样归一化；与 OpenSubpaths 不相交，
-	// 但用户显式 deny 命中它时同样剔除（显式 deny 意图优先于默认 carve-out）。
-	for _, p := range defaultReadOnlyOpenSubpaths {
-		s.ReadOnlySubpaths = append(s.ReadOnlySubpaths, resolveRealPath(resolveHome(s.Home, p)))
-	}
-	s.ReadOnlySubpaths = filterExplicitDenied(s.ReadOnlySubpaths, explicitSensitive)
 	s.Policy = s.buildPolicy()
 	if !s.noProbe {
 		if err := probePolicy(s.Policy); err != nil {
@@ -248,26 +197,6 @@ func (s *Seatbelt) buildPolicy() string {
 		fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", p)
 	}
 	return b.String()
-}
-
-// filterExplicitDenied 放行子树被显式敏感路径命中（相等或为其父目录）时剔除 ——
-// 用户显式 deny 意图优先于默认 carve-out（如 settings sensitive_paths 配了
-// ~/.go-code/plugins 整体拒绝）。
-func filterExplicitDenied(open, sensitive []string) []string {
-	out := make([]string, 0, len(open))
-	for _, o := range open {
-		denied := false
-		for _, sp := range sensitive {
-			if sp == o || strings.HasPrefix(o, sp+string(filepath.Separator)) {
-				denied = true
-				break
-			}
-		}
-		if !denied {
-			out = append(out, o)
-		}
-	}
-	return out
 }
 
 // Run 在 sandbox-exec 沙箱内执行 shell 命令（Shell 指定解释器；空 = sh）；语义与 NoSandbox 完全对齐

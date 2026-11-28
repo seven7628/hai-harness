@@ -30,6 +30,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -452,9 +453,8 @@ func (r *Runtime) findBase(ctx context.Context) (string, error) {
 	if lastErr != nil {
 		detail += fmt.Sprintf("；最后一条错误：%v", lastErr)
 	}
-	return "", fmt.Errorf("未找到可用的 python3（需 >= %d.%d）%s\n"+
-		"提示：macOS 可执行 `xcode-select --install` 装命令行工具（自带 3.9），或用 Homebrew 装 python",
-		minPythonMajor, minPythonMinor, detail)
+	return "", fmt.Errorf("未找到可用的 python3（需 >= %d.%d）%s\n提示：%s",
+		minPythonMajor, minPythonMinor, detail, pythonInstallHint())
 }
 
 // pythonVersion 问解释器要 (major, minor)。
@@ -790,4 +790,12 @@ func (r *Runtime) lockFile(ctx context.Context, root string) (func(), error) {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// pythonInstallHint 「没找到 python3 怎么办」的安装提示（按平台给真能用的命令）。
+func pythonInstallHint() string {
+	if goruntime.GOOS == "darwin" {
+		return "macOS 可执行 `xcode-select --install` 装命令行工具（自带 3.9），或用 Homebrew 装 python"
+	}
+	return "Linux 用发行版包安装：`apt install python3` / `dnf install python3` / `pacman -S python`（多数发行版已预装）"
 }

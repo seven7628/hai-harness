@@ -28,6 +28,12 @@ const (
 	StatusUpdateAvail Status = "update-available"
 	// StatusError 依赖缺失或组件损坏（Reason 说明）。
 	StatusError Status = "error"
+	// StatusUnsupported 当前平台不支持该能力（Reason 说明）。
+	//
+	// 与 StatusError 的区别：error = 「这里本可以工作，但坏了」⇒ UI 给重试；
+	// unsupported = 「这台机器永远不会有」⇒ 不给安装/重试/启用，只展示原因。
+	// 把平台限制报成 error 会让用户反复点重试（Computer Use 在 Linux 上就是这样）。
+	StatusUnsupported Status = "unsupported"
 )
 
 // State 插件当前状态快照（UI 渲染数据源；plugin_list 返回该项）。

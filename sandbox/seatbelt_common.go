@@ -131,8 +131,7 @@ type Seatbelt struct {
 	readOnlyExtra     []string // WithReadOnlyPaths 注入的只读子树（读放行、写不放行）
 }
 
-// SeatbeltOption 构造选项。
-type SeatbeltOption func(*Seatbelt)
+// 构造选项类型定义在 profile.go（Option + 兼容别名 SeatbeltOption）。
 
 // WithSensitivePaths 追加敏感 deny 路径（绝对路径，或相对 home 的子路径）。
 // 显式 deny 命中默认放行子树（defaultOpenSubpaths）时该放行被剔除。
@@ -217,12 +216,20 @@ func resolveRealPath(p string) string {
 	return p
 }
 
-// seatbeltBlockMarkers 沙箱拦截标记。Seatbelt 拒绝访问返回 EPERM(1)，与普通程序
-// 错误码一样 —— 只能靠 stderr 关键字区分「业务代码报错」还是「被沙箱拦截」。
-// 中英文都收录：中文 macOS 把 EPERM 本地化为「操作不被允许」「权限被拒绝」，
-// 只匹配英文会漏判 → 放行门不触发 → 命令静默失败（实测 hdiutil 报中文即如此）。
+// seatbeltBlockMarkers 沙箱拦截标记（后端无关：Seatbelt 与 bubblewrap 共用）。
+//
+// Seatbelt 拒绝访问返回 EPERM(1)，与普通程序错误码一样 —— 只能靠 stderr 关键字
+// 区分「业务代码报错」还是「被沙箱拦截」。中英文都收录：中文 macOS 把 EPERM
+// 本地化为「操作不被允许」「权限被拒绝」，只匹配英文会漏判 → 放行门不触发 →
+// 命令静默失败（实测 hdiutil 报中文即如此）。
+//
+// Linux（bubblewrap）补 "Read-only file system"：掩蔽策略下写只读路径返回
+// EROFS，与 EPERM 一样只是普通 errno。**刻意不收 "Permission denied"/EACCES**：
+// 那是业务命令最常见的错误（文件模式、git 权限、测试失败），收进来会让放行门
+// 频繁误弹。读敏感路径在 bwrap 下是空目录/ENOENT，本来就不会命中标记。
 var seatbeltBlockMarkers = []string{
 	"Operation not permitted",
+	"Read-only file system",
 	"deny file-",
 	"deny network-",
 	"操作不被允许",

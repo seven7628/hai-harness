@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Linux sandbox backend (bubblewrap).** `sandbox.New` now dispatches to Seatbelt on macOS and
+  bubblewrap on Linux, so project sessions, Hub agents, plugin projects and read-only conversions
+  get a real filesystem boundary on Linux too (sensitive-path masking, workspace-only writes,
+  managed carve-outs, read-only preview roots, release gate). Install `bubblewrap`; without it the
+  session degrades to process isolation and reports a `sandbox_status` event.
+- Built-in tool hints are platform-aware (GNU/Linux vs BSD/macOS userland); node/python discovery
+  and install hints cover Linux paths; the terminal resolves the login shell via `getent` /
+  `/etc/passwd` and uses Linux PATH/locale defaults.
+
+### Changed
+
+- **Computer Use reports `unsupported` on non-macOS platforms** instead of an install error: the
+  plugin card offers no install/retry/enable, and `computer_screenshot` is never registered.
+
+### Fixed
+
+- `outputBuffer`'s tail window no longer reallocates on small pipe writes (8 MB of command output
+  on Linux allocated ~1.9 MB before, ~150 KB now).
+
 ## [0.4.0] - 2026-11-28
 
 ### Changed

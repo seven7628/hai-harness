@@ -218,16 +218,19 @@ func isExecutable(path string) bool {
 //   - fnm（symlink 指向实际安装目录）、volta（shim）、MacPorts
 //
 // GO_CODE_NODE_CANDIDATES（':' 分隔）整体覆盖候选列表——测试隔离用（屏蔽本机
-// 真实安装）；正常不设。Windows/Linux 无候选（随 PATH 与记录路径判定）。
+// 真实安装）；正常不设。Linux 补发行版/snap/asdf/mise 的位置（GUI 启动的 App
+// 在 Linux 上同样可能只有 /usr/bin:/bin）。
 func nodeCandidates(home string) []string {
 	if ov := os.Getenv("GO_CODE_NODE_CANDIDATES"); ov != "" {
 		return strings.Split(ov, string(os.PathListSeparator))
 	}
 	cs := []string{
 		"/opt/homebrew/bin/node",       // Apple Silicon Homebrew
-		"/usr/local/bin/node",          // 官网 pkg / Intel Homebrew
+		"/usr/local/bin/node",          // 官网 pkg / Intel Homebrew / Linux 源码安装
 		"/opt/local/bin/node",          // MacPorts
 		"/usr/local/nvm/versions/node", // nvm 系统级安装根
+		"/usr/bin/node",                // Linux 发行版包（apt/dnf/pacman）
+		"/snap/bin/node",               // Linux snap
 	}
 	if home != "" {
 		cs = append(cs,
@@ -236,6 +239,8 @@ func nodeCandidates(home string) []string {
 			home+"/.local/share/fnm/node-versions", // fnm 安装根（symlink 在 fnm 目录）
 			home+"/.fnm/node-versions",             // fnm legacy 安装根
 			home+"/.local/bin/node",                // 用户级 ~/.local/bin（pipx 类布局）
+			home+"/.asdf/shims/node",               // asdf（Linux 常见）
+			home+"/.local/share/mise/shims/node",   // mise（Linux/macOS 常见）
 		)
 	}
 	return cs

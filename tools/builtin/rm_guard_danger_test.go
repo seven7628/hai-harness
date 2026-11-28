@@ -7,20 +7,26 @@ import (
 )
 
 func TestNewGuardBlocks(t *testing.T) {
-	// 造一个临时家目录来测家目录一级子目录
-	home, _ := os.UserHomeDir()
-	t.Logf("真实 HOME = %s", home)
+	// 隔离的临时家目录：`<home>/workspace/go-code` 会被拦是因为它是**仓库根**
+	// （本机恰好就是本仓库）；不造 .git 的话，Linux 上这个路径不存在 ⇒ 本来就不该拦。
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	repo := filepath.Join(home, "workspace", "go-code")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("临时 HOME = %s", home)
 
+	// 事故复现（这些曾全部放行）。路径全部相对临时 home 构造，macOS/Linux 同一条判据。
 	blocked := []string{
-		// 事故复现（这些曾全部放行）
-		"rm -rf /Users/admin/workspace/go-code",
+		"rm -rf " + repo,
 		"rm -rf ~/workspace/go-code",
 		"rm -rf $HOME/workspace/go-code",
-		"rm -rf /Users/admin/cybertron-gogroup",
+		"rm -rf " + home + "/cybertron-gogroup",
 		"rm -rf ~/Desktop",
 		"rm -rf ~/.go-code",
 		"rm -rf ~/Documents",
-		"find /Users/admin -maxdepth 2 -name go-code -exec rm -rf {} +",
+		"find " + home + " -maxdepth 2 -name go-code -exec rm -rf {} +",
 		"find ~ -name '*.log' -delete",
 	}
 	for _, c := range blocked {

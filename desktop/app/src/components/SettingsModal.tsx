@@ -1031,6 +1031,8 @@ function PluginTab() {
         return t('plugin.installing')
       case 'error':
         return t('plugin.status.error')
+      case 'unsupported':
+        return t('plugin.status.unsupported')
       default:
         return t('plugin.status.ready') // 内置组件：无 not-installed（启动自动同步）
     }
@@ -1147,12 +1149,14 @@ function PluginTab() {
                   // 同步失败 / node 缺失：重试（重新触发 vendor 同步）
                   <button className="btn" onClick={() => installPlugin(p.id)}>{t('plugin.retry')}</button>
                 ) : null}
+                {/* unsupported = 当前平台永远不会有（如 Linux 上的 Computer Use）：
+                    不提供安装/重试/启用，只展示原因 —— 否则用户会反复点一个必然失败的重试。 */}
                 {p.enabled ? (
                   <button className="btn" onClick={() => disablePlugin(p.id)}>{t('plugin.disable')}</button>
                 ) : p.status === 'ready' ? (
                   <button className="btn" onClick={() => enablePlugin(p.id)}>{t('plugin.enable')}</button>
                 ) : null}
-                {p.configurable && p.status !== 'error' && !installing && (
+                {p.configurable && p.status !== 'error' && p.status !== 'unsupported' && !installing && (
                   <button className="btn" onClick={() => setConfiguring(configuring === p.id ? null : p.id)}>
                     {t('plugin.config')}
                   </button>
@@ -1170,7 +1174,7 @@ function PluginTab() {
                     : ''}
                 </div>
               )}
-              {(p.error || (p.status === 'error' && p.reason)) && (
+              {(p.error || ((p.status === 'error' || p.status === 'unsupported') && p.reason)) && (
                 <div className="mcp-s-err mono">
                   {p.error ?? (p.reason === 'NODE_MISSING' ? t('plugin.nodeMissing') : p.reason)}
                 </div>

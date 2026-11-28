@@ -121,8 +121,7 @@ func (f *FileTools) WithBinaryHint(fn func(path string) string) *FileTools {
 	return f
 }
 
-// defaultBinaryHint 未注入钩子时的尾句：指向 bash 的现成工具链（库默认行为，勿改）。
-const defaultBinaryHint = "Use bash for other formats (e.g. `file`, `ffmpeg`, `sips`, `unzip -l`)"
+// defaultBinaryHint 见 platform.go（按平台给 sips / magick；Linux 上 sips 不存在）。
 
 // NewFileTools 创建文件工具集；root 为工作区根目录（绝对路径，不存在不报错）。
 //
@@ -750,8 +749,8 @@ func (t *readFileTool) Call(ctx context.Context, _, arguments string) (string, e
 		// 一个 2 GB 的 PNG ⇒ 2 GB 常驻 + 之后 image.Decode 再 3.6 GB。
 		// 编码体积闸（3 MiB）在**读完之后**才判 ⇒ 读的时候没有任何保护。
 		if st, serr := f.Stat(); serr == nil && st.Size() > maxImageRawBytes {
-			return "", fmt.Errorf("read_file: %s is %s — too large to read inline (limit %s); shrink or convert it first (e.g. `sips -Z 4000 %s`)",
-				a.Path, humanSize(int(st.Size())), humanSize(maxImageRawBytes), a.Path)
+			return "", fmt.Errorf("read_file: %s is %s — too large to read inline (limit %s); shrink or convert it first (e.g. `%s`)",
+				a.Path, humanSize(int(st.Size())), humanSize(maxImageRawBytes), shrinkImageExample(a.Path))
 		}
 		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
 			return "", serr
@@ -781,7 +780,7 @@ func (t *readFileTool) Call(ctx context.Context, _, arguments string) (string, e
 		// 怎么办」交给宿主注入的 hint —— 默认指 bash 的现成工具链，未注册 bash 的产品
 		// 形态（桌面 Work persona）换成本会话真有的路径。空串 = 宿主明确不给建议（不回退
 		// 默认：注入方已表明自己能力面里没有 bash，再提示它只会让模型调不存在的工具）。
-		hint := defaultBinaryHint
+		hint := defaultBinaryHint()
 		if t.binaryHint != nil {
 			hint = t.binaryHint(a.Path)
 		}

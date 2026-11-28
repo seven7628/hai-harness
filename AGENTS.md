@@ -131,6 +131,20 @@ Environment caveats: this repo's full `go test ./desktop/bridge/` expects macOS 
 `ffprobe`. In a restricted sandbox those tests fail for environmental reasons (`operation not permitted`,
 `exit status 71`) — confirm against a clean worktree before blaming your change.
 
+Linux sandbox backend: `sandbox.New` dispatches to Seatbelt (macOS) / bubblewrap (Linux); tests live in
+`sandbox/bwrap_linux_test.go` and skip unless `bwrap` works. To exercise them from a Mac:
+
+```bash
+GOOS=linux GOARCH=arm64 go test -c -o /tmp/linux/sandbox.test ./sandbox
+docker run --rm --init --cap-add SYS_ADMIN --security-opt seccomp=unconfined \
+  -v /tmp/linux:/t:ro -v "$PWD":/repo:ro -w /repo debian:bookworm bash -c \
+  'apt-get update -qq && apt-get install -y -qq bubblewrap bash && /t/sandbox.test'
+```
+
+`--init` matters: without a real PID 1, a killed child stays a zombie and the "reaped after normal
+exit" test fails for the wrong reason. `--cap-add SYS_ADMIN --security-opt seccomp=unconfined` is what
+this container needs to create namespaces; a normal Linux desktop does not.
+
 ## 7. Docs
 
 `docs/` is **gitignored** (local working notes: plans, acceptance records, design specs). Durable

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 )
@@ -85,7 +86,7 @@ func TestEnsureRejectsTooOldAndReportsTried(t *testing.T) {
 		t.Fatal("全是过旧版本却成功了")
 	}
 	msg := err.Error()
-	for _, want := range []string{"Node.js", ">= 20", "brew install node", a, b} {
+	for _, want := range []string{"Node.js", ">= 20", nodeInstallWant(), a, b} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("错误缺 %q:\n%s", want, msg)
 		}
@@ -104,7 +105,7 @@ func TestEnsureMissingIsModelReadable(t *testing.T) {
 		t.Fatal("候选全不存在却成功了")
 	}
 	msg := err.Error()
-	for _, want := range []string{"Node.js", ">= 20", "brew install node", "nodejs.org", "node --version"} {
+	for _, want := range []string{"Node.js", ">= 20", nodeInstallWant(), "nodejs.org", "node --version"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("错误缺 %q（模型无法据此自我修正）:\n%s", want, msg)
 		}
@@ -249,4 +250,12 @@ func TestVersionGreaterSegs(t *testing.T) {
 	if !versionGreaterSegs([]int{1}, nil) {
 		t.Error("任何可解析版本应 > nil")
 	}
+}
+
+// nodeInstallWant 各平台安装提示里的稳定片段（错误文案按平台给命令）。
+func nodeInstallWant() string {
+	if goruntime.GOOS == "darwin" {
+		return "brew install node"
+	}
+	return "apt install nodejs"
 }

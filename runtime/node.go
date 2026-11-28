@@ -41,6 +41,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
@@ -156,10 +157,10 @@ func (r *NodeRuntime) Ensure(ctx context.Context) (Node, error) {
 	}
 	return Node{}, fmt.Errorf(
 		"未找到可用的 Node.js（需 >= %d）%s。\n"+
-			"提示：安装 Node.js（macOS 推荐 `brew install node`，或从 https://nodejs.org 下载），"+
+			"提示：%s"+
 			"装完确认 `node --version` 能跑通即可；本工具需要 node 来执行 JavaScript，"+
 			"没有它本工具整体不可用（其它工具不受影响）。",
-		minNodeMajor, detail)
+		minNodeMajor, detail, nodeInstallHint())
 }
 
 // candidates 候选解释器列表（PATH 优先，再按确定性排序的已知安装位置）。
@@ -180,8 +181,10 @@ func (r *NodeRuntime) candidates() []string {
 	}
 	cs = append(cs,
 		"/opt/homebrew/bin/node", // Apple Silicon Homebrew
-		"/usr/local/bin/node",    // 官网 pkg / Intel Homebrew
+		"/usr/local/bin/node",    // 官网 pkg / Intel Homebrew / Linux 源码安装
 		"/opt/local/bin/node",    // MacPorts
+		"/usr/bin/node",          // Linux 发行版包（apt/dnf/pacman）
+		"/snap/bin/node",         // Linux snap
 	)
 	if home != "" {
 		cs = append(cs,
@@ -190,6 +193,8 @@ func (r *NodeRuntime) candidates() []string {
 			filepath.Join(home, ".nvm/versions/node"),             // nvm 多版本根（子目录展开）
 			filepath.Join(home, ".fnm/node-versions"),             // fnm legacy 安装根
 			filepath.Join(home, ".local/share/fnm/node-versions"), // fnm 安装根
+			filepath.Join(home, ".asdf/shims/node"),               // asdf（Linux 常见）
+			filepath.Join(home, ".local/share/mise/shims/node"),   // mise（Linux/macOS 常见）
 		)
 	}
 	return cs
@@ -337,4 +342,13 @@ func versionGreaterSegs(a, b []int) bool {
 		}
 	}
 	return false
+}
+
+// nodeInstallHint 「没找到 node 怎么办」的安装提示（按平台给真能用的命令）。
+func nodeInstallHint() string {
+	if goruntime.GOOS == "darwin" {
+		return "安装 Node.js（macOS 推荐 `brew install node`，或从 https://nodejs.org 下载），"
+	}
+	return "安装 Node.js（Linux 用发行版包：`apt install nodejs` / `dnf install nodejs` / `pacman -S nodejs`，" +
+		"或用 nvm/fnm/volta 安装，也可从 https://nodejs.org 下载），"
 }

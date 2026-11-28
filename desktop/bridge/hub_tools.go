@@ -51,10 +51,14 @@ func hubPersonaProfile() personaProfile {
 // 返回 nil = 本机没开 seatbelt（与项目会话同口径：此时不做进程级隔离，靠 cwd/审批）。
 func (m *manager) hubSandbox(home string, toolsPolicy agenthub.ToolPolicy, runPolicy agenthub.RunPolicy) sandbox.Sandbox {
 	ss := loadSandboxSettings()
-	if ss.Mode != "seatbelt" || !sandbox.Available() {
+	if ss.Mode != "seatbelt" {
 		return nil
 	}
-	var opts []sandbox.SeatbeltOption
+	if !sandbox.Available() {
+		m.warnSandboxUnavailable(home)
+		return nil
+	}
+	var opts []sandbox.Option
 	if len(ss.SensitivePaths) > 0 {
 		opts = append(opts, sandbox.WithSensitivePaths(ss.SensitivePaths))
 	}
@@ -67,10 +71,10 @@ func (m *manager) hubSandbox(home string, toolsPolicy agenthub.ToolPolicy, runPo
 	if roots := readOnlyRoots(toolsPolicy.BashRoots, runPolicy.WorkspaceRoots); len(roots) > 0 {
 		opts = append(opts, sandbox.WithReadOnlyPaths(roots...))
 	}
-	sb, err := sandbox.NewSeatbelt(home, opts...)
+	sb, err := sandbox.New(home, opts...)
 	if err != nil {
 		m.out.writeLine(map[string]any{
-			"event_type": "sandbox_status", "status": "degraded",
+			"event_type": "sandbox_status", "status": "degraded", "backend": sandbox.BackendName(),
 			"error": err.Error(), "workspace": home, "kind": "hub_agent",
 		})
 		return nil

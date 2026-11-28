@@ -15,6 +15,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -67,9 +68,13 @@ func TestReadFileRejectsHugePixelCount(t *testing.T) {
 	if !strings.Contains(err.Error(), "too large to decode") {
 		t.Errorf("错误应说明「太大不能解码」: %v", err)
 	}
-	// 错误文案要指路（模型的下一步动作）
-	if !strings.Contains(err.Error(), "sips") {
-		t.Errorf("错误应指路先缩小: %v", err)
+	// 错误文案要指路（模型的下一步动作）—— 工具名按平台：macOS sips / Linux magick。
+	wantTool := "sips"
+	if runtime.GOOS != "darwin" {
+		wantTool = "magick"
+	}
+	if !strings.Contains(err.Error(), wantTool) {
+		t.Errorf("错误应指路先缩小（期望含 %s）: %v", wantTool, err)
 	}
 }
 

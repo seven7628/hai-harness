@@ -29,8 +29,11 @@ import (
 const defaultContextWindow = 128000
 
 // sandboxSettings settings.json 顶层 sandbox 段（桌面端命令沙箱）。
-// Mode: "none"（进程隔离直通）| "seatbelt"（macOS 沙箱，缺省）。
-// SensitivePaths: 追加进 seatbelt 策略的强制 deny 路径（绝对路径或相对 home）。
+//
+// Mode: "none"（进程隔离直通）| "seatbelt"（系统沙箱，缺省）。"seatbelt" 是历史值，
+// 语义是「开启本地沙箱后端」：macOS 用 Seatbelt、Linux 用 bubblewrap，由 sandbox.New 分发。
+//
+// SensitivePaths: 追加进沙箱策略的强制 deny 路径（绝对路径或相对 home）。
 // WriteHome: 允许写入 home（用户级包安装：pip/npm/go/cargo）。默认 true（缺省放宽，
 // 否则命令装不了已装包）；安全兜底 = bash 静态高危拦截 + 敏感路径 deny 读写 + WithRelease 放行门。
 type sandboxSettings struct {
@@ -201,8 +204,8 @@ func loadAgentSettings() agentSettings {
 	return out
 }
 
-// → true（放宽，用户决策 2026-08-16）。Seatbelt 后端在装配时不可用（缺 sandbox-exec/
-// 构造失败）再降级 NoSandbox。
+// → true（放宽，用户决策 2026-08-16）。平台沙箱后端在装配时不可用（缺
+// sandbox-exec / bwrap，或构造期探测失败）再降级 NoSandbox。
 func loadSandboxSettings() sandboxSettings {
 	ss := sandboxSettings{Mode: "seatbelt"}
 	raw, err := os.ReadFile(homeCfgPath("settings.json"))

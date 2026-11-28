@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -326,7 +327,11 @@ func TestEnsureNoPythonFailsCleanly(t *testing.T) {
 	if p.Created {
 		t.Error("失败时不应返回已创建句柄")
 	}
-	for _, want := range []string{"3.9", "xcode-select"} {
+	pythonHint := "xcode-select"
+	if goruntime.GOOS != "darwin" {
+		pythonHint = "apt install python3"
+	}
+	for _, want := range []string{"3.9", pythonHint} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("错误文案应含可操作提示 %q，got: %v", want, err)
 		}

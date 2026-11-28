@@ -95,10 +95,10 @@ export interface MCPServerCfg {
   // 不设 = 未声明：有效档位由宿主装配决策解析（codemode 开 = deferred 按需可搜；关 = direct 直接可见）。
   exposure?: 'direct' | 'codemode' | 'deferred' | 'hidden'
 }
-// 命令沙箱设置（macOS Seatbelt / sandbox-exec）。sensitive_paths 追加进策略的
+// 命令沙箱设置（系统沙箱：macOS Seatbelt / sandbox-exec、Linux bubblewrap）。sensitive_paths 追加进策略的
 // 强制 deny-read 路径（绝对路径或相对 home；默认已含 ~/.ssh/.aws/Keychains 等）。
 export interface SandboxSettings {
-  mode: 'none' | 'seatbelt'
+  mode: 'none' | 'seatbelt' // 历史值：seatbelt = 开启系统沙箱（Linux 实际后端是 bubblewrap）
   sensitive_paths?: string[]
 }
 // permissions 设置段：仅存 Computer Use 已授权 App（统一授权门禁；设置 → 插件 →

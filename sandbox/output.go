@@ -96,14 +96,22 @@ func (b *outputBuffer) Write(p []byte) (int, error) {
 		}
 		b.head = append(b.head, p[:n]...)
 	}
-	// 尾窗口
+	// 尾窗口：固定容量环形窗口。**不能**用 b.tail = b.tail[drop:] 丢前缀 ——
+	// 那会缩容，后续 append 重新分配（Linux 的管道分片比 macOS 小，实测 8 MB
+	// 输出会因此多分配 ~2 MB；TestBashOutputMemoryBounded 在 Linux 容器里抓到）。
+	// 用 copy 前移保留容量 ⇒ 每股输出恒定 0 分配。
 	if b.tailSize > 0 {
 		if len(p) >= b.tailSize {
-			b.tail = append(b.tail[:0], p[len(p)-b.tailSize:]...)
+			if cap(b.tail) < b.tailSize {
+				b.tail = make([]byte, b.tailSize)
+			}
+			b.tail = b.tail[:b.tailSize]
+			copy(b.tail, p[len(p)-b.tailSize:])
 		} else {
 			if len(b.tail)+len(p) > b.tailSize {
 				drop := len(b.tail) + len(p) - b.tailSize
-				b.tail = b.tail[drop:]
+				copy(b.tail, b.tail[drop:])
+				b.tail = b.tail[:len(b.tail)-drop]
 			}
 			b.tail = append(b.tail, p...)
 		}

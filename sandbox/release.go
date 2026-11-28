@@ -102,7 +102,7 @@ func deniedDetail(out string) string {
 // isDenyLine 是否可能是描述拦截的 stderr 行（非业务输出）。中英文都收：中文 macOS
 // 本地化 EPERM，只认英文会漏判（见 seatbelt_common.go seatbeltBlockMarkers 注释）。
 func isDenyLine(line string) bool {
-	for _, m := range []string{"Operation not permitted", "deny file-", "deny network-", "deny mach-", "操作不被允许", "权限被拒绝"} {
+	for _, m := range []string{"Operation not permitted", "Read-only file system", "deny file-", "deny network-", "deny mach-", "操作不被允许", "权限被拒绝"} {
 		if strings.Contains(line, m) {
 			return true
 		}

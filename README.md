@@ -215,7 +215,7 @@ sequenceDiagram
 - **Commands & hooks** — a slash-command channel that is *not* visible to the model (`RegisterCommand`; built-in `compact` / `skills` / `clear`), plus external-command hooks on 7 lifecycle events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolBatch`, `PreCompact`, `Stop`) with stdin/stdout JSON and content-hash trust for project-level hooks.
 - **Sub-agents & background tasks** — synchronous read-only explorers, asynchronous `agent_spawn` / `agent_send` / `agent_interrupt` / `TaskList` / `TaskOutput` with journals on disk, parent/child event trees via `parent_run_id`, and `promote_task` to detach a slow tool call into the background.
 - **Workspace tools** — `read_file` / `write_file` / `edit_file` (atomic write + diff) / `grep` / `glob` / `bash` (process-group isolation, minimal env, timeout kills the group, static guardrails for destructive commands) / `run_python` (managed runtime) / `git_worktree` / `ask_user`.
-- **Safety layers** — `sandbox.Sandbox` execution backend with a macOS **Seatbelt** implementation (sensitive-path denies, workspace containment, managed-plugin carve-outs, release gate), SSRF-guarded `http_get`, path containment, `0600`/`0700` files, credential redaction in tool output.
+- **Safety layers** — `sandbox.Sandbox` execution backend with **Seatbelt** (macOS) and **bubblewrap** (Linux) implementations behind one platform-dispatched constructor (sensitive-path denies, workspace containment, managed-plugin carve-outs, release gate), SSRF-guarded `http_get`, path containment, `0600`/`0700` files, credential redaction in tool output.
 - **Context & memory** — `AGENTS.md` / `CLAUDE.md` discovery (user-level `~/.agents/AGENTS.md`, single file + non-recursive; workspace roots recursive; concatenated lowest-priority-first), 4-layer system prompt (base contract → product → working memory → skills), cache-friendly byte-stable prefixes, `todo_*` that survives compaction and recovery, **Agent Skills** (`SKILL.md`, progressive disclosure, layered global/workspace registry, remote install/update/marketplaces); the desktop client bundles the `create-mode` skill for custom extension development.
 - **Integrations** — MCP client (layered config, stdio/http/streamable_http/sse transports, per-server request headers for authenticated endpoints, fsnotify hot reload, last-known-good recovery), in-process cron scheduler with a run ledger, Feishu/Lark IM gateway, macOS Computer Use helper, plugin system, optional peer-to-peer session mesh.
 - **Observability** — usage/cost per call and per run, cache-hit accounting, context breakdown, artifact collection at `agent_end`, and a metrics ledger for cross-session dashboards.
@@ -364,10 +364,14 @@ models for endpoints that have no built-in list. Any OpenAI-compatible gateway w
 
 ## Security & privacy
 
-- **Execution sandbox**: on macOS the Seatbelt backend runs shell commands under `sandbox-exec` with a
-  generated policy (deny sensitive paths such as `~/.ssh` / `~/.aws`, block writes outside the
-  workspace, allow managed-plugin subtrees, with an explicit release gate for exceptions). Linux
-  `bwrap` is the next backend on the same interface — until then, run untrusted work in a container.
+- **Execution sandbox**: `sandbox.New` picks the platform backend — Seatbelt (`sandbox-exec`) on
+  macOS, **bubblewrap** (`bwrap`) on Linux. Both enforce the same contract: sensitive-path denies,
+  workspace-only writes, managed-plugin carve-outs, read-only preview roots, and an explicit release
+  gate for exceptions. On Linux install bubblewrap (`apt install bubblewrap` / `dnf install
+  bubblewrap`); without it the session degrades to process isolation and reports a `sandbox_status`
+  event. Difference worth knowing: Seatbelt returns `EPERM` for denied reads, while bwrap *masks*
+  sensitive paths (empty directory / `ENOENT`) and returns `EROFS` for writes outside the writable
+  roots — so blocked reads do not raise the release prompt on Linux.
 - **Command guardrails**: static blocking of obviously destructive commands (`rm -rf`, disk
   operations, `sudo`, fork bombs, `curl | sh`), process-group isolation, environment allow-list,
   timeouts that kill the whole group.

@@ -1487,6 +1487,10 @@ func (bs *bridgeSession) hubRunName(runID string) string {
 type manager struct {
 	mu         sync.Mutex
 	workspaces map[string]*workspaceRuntime // key = workspace 绝对路径
+	// sbxWarnMu/sbxWarned 「系统沙箱开着但没有可用后端」的**每工作区一次**告警簿
+	// （Linux 缺 bubblewrap / macOS 缺 sandbox-exec）。不记的话每个会话都刷一条事件。
+	sbxWarnMu sync.Mutex
+	sbxWarned map[string]bool
 	// hubRuntimes Agent Hub 智能体的运行时，key = agentID（方案 §6.1.1）。
 	// 刻意不放进 workspaces：那些遍历是项目语义（workspace_list / reload / MCP 重放）。
 	hubRuntimes map[string]*workspaceRuntime
@@ -1903,13 +1907,14 @@ func needsExecSandbox(profile personaProfile, pyRT *goruntime.Runtime) bool {
 
 // execSandbox 构造本会话执行通道的沙箱后端（bash / codemode 等共用；nil = 降级 NoSandbox）。
 //
-// 形态：settings 沙箱模式 = seatbelt 且工具链存在（darwin）→ Seatbelt + WithRelease 放行门
-// + 运行期后端切换；构造失败（缺 sandbox-exec / 策略探测 SIGABRT）→ 降级 NoSandbox +
-// sandbox_status 事件（命令不中断）。放行分派（2026-08-28）：沙箱拦截的确认决策统一走
-// 工具层审批通道（sandboxReleaseGate → ToolApprovalRequested + approve），沙箱层不弹独立框。
+// 形态：settings 沙箱模式 = seatbelt（历史值，语义 = 开启系统沙箱）且本平台有后端
+// → 平台沙箱（macOS Seatbelt / Linux bubblewrap）+ WithRelease 放行门 + 运行期后端切换；
+// 构造失败（缺 sandbox-exec/bwrap、策略探测失败）→ 降级 NoSandbox + sandbox_status 事件
+// （命令不中断）。放行分派（2026-08-28）：沙箱拦截的确认决策统一走工具层审批通道
+// （sandboxReleaseGate → ToolApprovalRequested + approve），沙箱层不弹独立框。
 //
 // 运行期切换（每次 Run 重选）：full-access/all-pass 会话直通 —— 不进沙箱、无拦截、无标注；
-// 其余模式（auto/accept-edits/manual/normal）走 Seatbelt，拦截经放行门 → 工具层审批通道。
+// 其余模式（auto/accept-edits/manual/normal）走系统沙箱，拦截经放行门 → 工具层审批通道。
 func (m *manager) execSandbox(workspace, sid string, profile personaProfile, gate sandbox.ReleaseGate, pyRT *goruntime.Runtime) sandbox.Sandbox {
 	if !needsExecSandbox(profile, pyRT) {
 		return nil
@@ -1918,10 +1923,14 @@ func (m *manager) execSandbox(workspace, sid string, profile personaProfile, gat
 	sbStart := time.Now()
 	ss := loadSandboxSettings()
 	startupLog("A7.loadSandboxSettings", sbStart)
-	if ss.Mode != "seatbelt" || !sandbox.Available() {
+	if ss.Mode != "seatbelt" {
 		return nil
 	}
-	var opts []sandbox.SeatbeltOption
+	if !sandbox.Available() {
+		m.warnSandboxUnavailable(workspace)
+		return nil
+	}
+	var opts []sandbox.Option
 	if len(ss.SensitivePaths) > 0 {
 		opts = append(opts, sandbox.WithSensitivePaths(ss.SensitivePaths))
 	}
@@ -1934,15 +1943,15 @@ func (m *manager) execSandbox(workspace, sid string, profile personaProfile, gat
 	if root := m.platformArtifactRoot(workspace); root != "" {
 		opts = append(opts, sandbox.WithOpenSubpaths(root))
 	}
-	// TEMP-STARTUP A7：NewSeatbelt（含 /usr/bin/true 子进程探测）
+	// TEMP-STARTUP A7：新建平台沙箱（含 true 子进程探测：/usr/bin/true / bwrap true）
 	seatStart := time.Now()
-	sb, err := sandbox.NewSeatbelt(workspace, opts...)
+	sb, err := sandbox.New(workspace, opts...)
 	if err != nil {
-		startupLog("A7.sandbox.NewSeatbelt(失败)", seatStart)
-		m.out.writeLine(map[string]any{"event_type": "sandbox_status", "status": "degraded", "error": err.Error(), "workspace": workspace})
+		startupLog("A7.sandbox.New(失败)", seatStart)
+		m.out.writeLine(map[string]any{"event_type": "sandbox_status", "status": "degraded", "backend": sandbox.BackendName(), "error": err.Error(), "workspace": workspace})
 		return nil
 	}
-	startupLog("A7.sandbox.NewSeatbelt", seatStart)
+	startupLog("A7.sandbox.New", seatStart)
 	strict := sandbox.WithRelease(sb, gate)
 	return sandbox.WithBackendSelector(func() sandbox.Sandbox {
 		if bs := m.get(workspace, sid); bs != nil && bs.mode != nil {
@@ -1955,6 +1964,27 @@ func (m *manager) execSandbox(workspace, sid string, profile personaProfile, gat
 	})
 }
 
+// warnSandboxUnavailable 用户开着「系统沙箱」但本平台没有可用后端：落一条
+// sandbox_status 事件（每工作区一次）。**不静默降级** —— 安全能力看起来在工作、
+// 实际没有，是最难排查的一类问题（典型：Linux 没装 bubblewrap）。
+func (m *manager) warnSandboxUnavailable(workspace string) {
+	m.sbxWarnMu.Lock()
+	if m.sbxWarned == nil {
+		m.sbxWarned = map[string]bool{}
+	}
+	if m.sbxWarned[workspace] {
+		m.sbxWarnMu.Unlock()
+		return
+	}
+	m.sbxWarned[workspace] = true
+	m.sbxWarnMu.Unlock()
+	m.out.writeLine(map[string]any{
+		"event_type": "sandbox_status", "status": "unavailable",
+		"backend": sandbox.BackendName(), "workspace": workspace,
+		"error": sandbox.UnavailableReason(),
+	})
+}
+
 // readOnlyConvertSandbox 「命令级只读转换」共用的沙箱后端（@引用与 PDF 文本抽取）。
 // scope 只用于 sandbox_status 事件标注，便于区分是哪条通路降级的。
 //
@@ -1964,19 +1994,23 @@ func (m *manager) execSandbox(workspace, sid string, profile personaProfile, gat
 // 模式切换、带放行门，而这两条通路与模式无关（不体现在对话里、用户点一下就要看到结果）。
 func (m *manager) readOnlyConvertSandbox(workspace, scope string) sandbox.Sandbox {
 	ss := loadSandboxSettings()
-	if ss.Mode != "seatbelt" || !sandbox.Available() {
+	if ss.Mode != "seatbelt" {
 		return nil
 	}
-	var opts []sandbox.SeatbeltOption
+	if !sandbox.Available() {
+		m.warnSandboxUnavailable(workspace)
+		return nil
+	}
+	var opts []sandbox.Option
 	if len(ss.SensitivePaths) > 0 {
 		opts = append(opts, sandbox.WithSensitivePaths(ss.SensitivePaths))
 	}
 	// 故意不继承 WithHomeWrite（execSandbox 为 pip/npm 而开 home 可写）：这两条通路只读
 	// 输入文件 + 写自己的临时目录，没有「写 home」的需要。不开这一项，即使脚本出事也
 	// 改不了 home 下任何东西 —— 比会话执行通道更紧的边界，这才配得上「只读转换」。
-	sb, err := sandbox.NewSeatbelt(workspace, opts...)
+	sb, err := sandbox.New(workspace, opts...)
 	if err != nil {
-		m.out.writeLine(map[string]any{"event_type": "sandbox_status", "status": "degraded", "error": err.Error(), "workspace": workspace, "scope": scope})
+		m.out.writeLine(map[string]any{"event_type": "sandbox_status", "status": "degraded", "backend": sandbox.BackendName(), "error": err.Error(), "workspace": workspace, "scope": scope})
 		return nil
 	}
 	return sb
