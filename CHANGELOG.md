@@ -31,16 +31,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- **Pipeline failure notices name the failing command and the exit-code source.** `git merge … |
-  tail` used to report `stage 1 (git)` — ambiguous when a compound command runs several `git`
-  pipelines — and `overall exit 0` without saying where the 0 came from. The notice now carries
-  the subcommand (`git merge`), the stage that produced the overall exit (`tail`), and, when the
-  command has more than one top-level pipeline, an explicit note that only the last one was
-  inspected (`PIPESTATUS` is a single global value; instrumenting earlier statements would change
-  `$?`/`PIPESTATUS` for the user's own command). When attribution is genuinely ambiguous — the
-  last pipeline sits behind an `&&`/`||` chain whose preceding segment is a pipeline with the same
-  stage count — the notice now omits the program name (`stage name omitted … may be the source`)
-  instead of blaming a command that may never have run.
+- **Pipeline failure notices name the real failing command — per statement.** `git merge … |
+  tail` used to report `stage 1 (git)` (ambiguous when a compound command runs several `git`
+  pipelines) and `overall exit 0` without saying where the 0 came from; and `a | b; c | d` only
+  ever reported the last statement, because `PIPESTATUS` is a single global value. The notice now
+  carries the subcommand (`git merge`), the stage that produced the overall exit (`tail`), and a
+  `statement N:` prefix. **Multi-statement commands are captured per statement**: the wrapper
+  inserts a one-line capture after each top-level statement and restores `$?` with
+  `(exit "$ec")`, so `false; echo $?` still prints `1`. The one trade-off: `${PIPESTATUS[@]}`
+  read by the user's own script is overwritten by that capture. Commands containing compound
+  constructs (`if`/`for`/`case`/functions, heredocs, `$(…)`, `#` comments, line continuations,
+  `set -e`/`-x`, user traps) fall back to the single-capture path and are never rewritten. When
+  attribution is genuinely ambiguous — the last pipeline sits behind an `&&`/`||` chain whose
+  preceding segment is a pipeline with the same stage count — the notice omits the program name
+  (`stage name omitted … may be the source`) instead of blaming a command that may never have run.
 - `outputBuffer`'s tail window no longer reallocates on small pipe writes (8 MB of command output
   on Linux allocated ~1.9 MB before, ~150 KB now).
 

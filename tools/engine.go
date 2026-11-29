@@ -1400,9 +1400,27 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 		// 先看每一段：`go test … | tail` 的整体退出码是 tail 的 0，单看 code
 		// 会把测试失败记成成功。pipelineFailure 只把 build/test 等非良性段
 		// 升级为失败，`grep | head` / `go test | grep` 的良性 1 不误伤。
-		pipelineBad, pipelineNotice := pipelineFailure(cmdText, pipeline)
+		//
+		// 多语句命令（`a | b; c | d`）由 bash 工具逐条采集，这里逐条生成说明；
+		// 旧路径（只有 Pipeline 没有 records，如测试注入）按整条命令一条处理。
+		records := execSink.PipelineRecords()
+		if len(records) == 0 && len(pipeline) > 0 {
+			records = []PipelineRecord{{Command: cmdText, Statuses: pipeline}}
+		}
+		pipelineBad := false
+		var pipelineNotices []string
+		for _, rec := range records {
+			prefix := ""
+			if len(records) > 1 {
+				prefix = fmt.Sprintf("statement %d: ", rec.Index+1)
+			}
+			if bad, notice := pipelineFailureMsg(rec.Command, rec.Statuses, prefix); bad {
+				pipelineBad = true
+				pipelineNotices = append(pipelineNotices, notice)
+			}
+		}
 		if pipelineBad {
-			out += pipelineNotice
+			out += strings.Join(pipelineNotices, "")
 		}
 		benignNonzero := code != 0 && benignNonZeroExit(cmdText, code, out, pipeline)
 		// 退出码只是命令结果（bash 声明）⇒ 只记 Outcome，不判 IsError。

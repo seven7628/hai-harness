@@ -471,12 +471,16 @@ func (t *BashTool) Call(ctx context.Context, _, arguments string) (string, error
 		OmittedBytes:     &omitted,
 		TotalOutputBytes: &totalOut,
 	})
-	// 管道状态私标：从输出尾部剥离，交给引擎做「逐段」失败判定。
+	// 管道状态私标：剥离并解析**逐语句**结果（单语句 = 一条记录）。
 	// 必须在 SetExit 之前解析（引擎在 Call 返回后立即读 sink）。
-	var pipeline []int
-	if clean, statuses, ok := parsePipelineStatus(out); ok {
+	var records []pipelineRecord
+	if clean, recs, ok := parsePipelineRecords(out); ok {
 		out = clean
-		pipeline = statuses
+		records = recs
+	}
+	var pipeline []int
+	if len(records) > 0 {
+		pipeline = records[len(records)-1].Statuses
 	}
 	// 末帧补发：命令结束 ⇒ 把最后 ≤250ms 的输出补出去（节流窗口内的那段没人看得到，
 	// 而错误信息通常就在结尾）。短命令不补（防抖，见 flushFinal 的注释）。
@@ -490,6 +494,7 @@ func (t *BashTool) Call(ctx context.Context, _, arguments string) (string, error
 		// 工具调用失败（git merge 冲突 / go build 失败 / grep 无匹配都是结果）。
 		// 超时与取消仍由引擎判 IsError（输出是部分的）。
 		sink.SetExitAsResult(true)
+		sink.SetPipelineRecords(pipelineRecords(cmd, records))
 		sink.SetPipeline(pipeline)
 	}
 	if err != nil {

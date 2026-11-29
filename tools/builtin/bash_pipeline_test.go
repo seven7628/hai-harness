@@ -19,7 +19,7 @@ func TestWrapPipelineForStatusAndParse(t *testing.T) {
 	if !strings.Contains(wrapped, pipelineStatusMarker) {
 		t.Fatalf("wrapper 没带私标:\n%s", wrapped)
 	}
-	out := "hello\n\n" + pipelineStatusMarker + "0;1 0\n"
+	out := "hello\n\n" + pipelineStatusMarker + "0;0;1 0\n"
 	clean, statuses, ok := parsePipelineStatus(out)
 	if !ok {
 		t.Fatal("parsePipelineStatus 失败")
@@ -155,5 +155,114 @@ func TestHiddenPrivilegeBlocked(t *testing.T) {
 		if got := checkHighRisk(c); got != "" {
 			t.Errorf("纯文本提权词不应拦截: %q -> %q", c, got)
 		}
+	}
+}
+
+// TestParsePipelineRecordsMulti 多条语句的私标：一次剥离、按语句回填。
+func TestParsePipelineRecordsMulti(t *testing.T) {
+	out := "one\ntwo\n\n" +
+		pipelineStatusMarker + "0;0;1 0\n" +
+		pipelineStatusMarker + "1;2;0 2\n"
+	clean, recs, ok := parsePipelineRecords(out)
+	if !ok {
+		t.Fatal("parsePipelineRecords 失败")
+	}
+	if clean != "one\ntwo\n" {
+		t.Fatalf("clean = %q, want %q", clean, "one\ntwo\n")
+	}
+	if len(recs) != 2 {
+		t.Fatalf("records = %+v, want 2", recs)
+	}
+	if recs[0].Index != 0 || recs[0].Exit != 0 || len(recs[0].Statuses) != 2 || recs[0].Statuses[0] != 1 {
+		t.Fatalf("record0 = %+v", recs[0])
+	}
+	if recs[1].Index != 1 || recs[1].Exit != 2 || recs[1].Statuses[0] != 0 || recs[1].Statuses[1] != 2 {
+		t.Fatalf("record1 = %+v", recs[1])
+	}
+}
+
+// TestInstrumentStatementsShape 多语句命令逐条插桩：每条语句一个采集 + 一个私标；
+// 单语句仍是单次 wrapper（不在命令中间插桩）。
+func TestInstrumentStatementsShape(t *testing.T) {
+	wrapped, ok := wrapPipelineForStatus("a | b; c | d")
+	if !ok {
+		t.Skip("bash 不可用")
+	}
+	for _, want := range []string{"__hai_s0_ec", "__hai_s1_ec", pipelineStatusMarker} {
+		if !strings.Contains(wrapped, want) {
+			t.Fatalf("逐语句插桩缺 %q:\n%s", want, wrapped)
+		}
+	}
+	single, ok := wrapPipelineForStatus("a | b")
+	if !ok {
+		t.Fatal("单语句应可包装")
+	}
+	if strings.Contains(single, "__hai_s0_ec") {
+		t.Fatalf("单语句不应插桩:\n%s", single)
+	}
+}
+
+// TestWrapSkipsUnsafeShapes 复合命令/注释/行继续/parens 一律退回单次 wrapper，
+// 绝不在用户命令中间插桩（语义优先）。
+func TestWrapSkipsUnsafeShapes(t *testing.T) {
+	cases := []string{
+		"if true; then echo x | cat; fi",
+		"for i in 1 2; do echo $i | cat; done",
+		"while false; do echo x | cat; done",
+		"case x in a) echo | cat;; esac",
+		"echo $(a | b); echo ok",
+		"x=$(a | b); echo ok",
+		"echo '# not a comment' | cat; echo ok",
+		"a | b &&\nc | d",
+		"a | b ||\nc | d",
+		"a | b \\\n&& c | d",
+		"set -x; a | b; c | d",
+		"set -e; a | b; c | d",
+		"trap 'echo t' EXIT; a | b; c | d",
+	}
+	for _, cmd := range cases {
+		wrapped, ok := wrapPipelineForStatus(cmd)
+		if !ok {
+			t.Fatalf("含管道应包装: %q", cmd)
+		}
+		if strings.Contains(wrapped, "__hai_s0_ec") {
+			t.Errorf("不安全形状不应逐语句插桩: %q\n%s", cmd, wrapped)
+		}
+	}
+}
+
+// TestInstrumentPreservesDollarQuestion 插桩的硬不变量：下一条语句看到的 `$?`
+// 必须与未插桩时一致（否则 `false; echo $?` 会从 1 变成 0）。
+func TestInstrumentPreservesDollarQuestion(t *testing.T) {
+	tool := NewBashTool(t.TempDir(), 0, nil, nil)
+	cases := []struct{ cmd, want string }{
+		{"false; echo prev=$?", "prev=1"},
+		{"false | true; echo prev=$?", "prev=0"},
+		{"true | false; echo prev=$?", "prev=1"},
+		{"true; true | false; echo prev=$?", "prev=1"},
+	}
+	for _, c := range cases {
+		out, err := tool.Call(bashCtx("run-q", ""), "", `{"command":`+quoteJSON(c.cmd)+`}`)
+		if err != nil {
+			t.Fatalf("%q: %v", c.cmd, err)
+		}
+		if !strings.Contains(out, c.want) {
+			t.Errorf("%q: 输出应含 %q，got:\n%s", c.cmd, c.want, out)
+		}
+		if strings.Contains(out, pipelineStatusMarker) {
+			t.Errorf("%q: 私标泄漏:\n%s", c.cmd, out)
+		}
+	}
+}
+
+// TestCompoundCommandsStillWork 被安全门挡住的复合命令照常执行（插桩不介入）。
+func TestCompoundCommandsStillWork(t *testing.T) {
+	tool := NewBashTool(t.TempDir(), 0, nil, nil)
+	out, err := tool.Call(bashCtx("run-compound", ""), "", `{"command":"for i in 1 2; do echo \"i=$i\" | cat; done"}`)
+	if err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if !strings.Contains(out, "i=1") || !strings.Contains(out, "i=2") {
+		t.Fatalf("for 循环输出不对:\n%s", out)
 	}
 }

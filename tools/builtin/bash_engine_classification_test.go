@@ -105,7 +105,7 @@ func TestBashPipelineNotices(t *testing.T) {
 		{
 			name: "last pipeline of a compound command is named",
 			cmd:  `echo hi | cat; echo "===" && false 2>&1 | tail -1`,
-			want: []string{"pipeline stage 1 (false)", "only the last top-level pipeline was inspected"},
+			want: []string{"statement 2: pipeline stage 1 (false)"},
 		},
 		{
 			name:    "ambiguous && chain does not guess a program",
@@ -114,11 +114,17 @@ func TestBashPipelineNotices(t *testing.T) {
 			notWant: []string{"(cat)"},
 		},
 		{
-			// 已知限制：前一条语句的管道失败抓不到（PIPESTATUS 已被最后一条命令覆盖）。
-			// 钉住「静默，而不是乱记」。
-			name:    "earlier statement pipeline is not misattributed",
-			cmd:     `false | true; echo done`,
-			want:    []string{"done"},
+			// 逐语句采集（2026-11）：前一条语句的管道失败也要报 —— 这是本次的核心目标。
+			name: "earlier statement pipeline is captured",
+			cmd:  `false | true; echo done`,
+			want: []string{"statement 1: pipeline stage 1 (false)", "done"},
+		},
+		{
+			// 非管道语句（`false`）不产生「pipeline stage」说明 —— 那只是退出码，
+			// 在输出/ExecStatus 里，不该伪装成管道失败。
+			name:    "non-pipeline statements produce no pipeline notice",
+			cmd:     `false; echo ok`,
+			want:    []string{"ok"},
 			notWant: []string{"pipeline stage", "stage name omitted"},
 		},
 	}
@@ -185,7 +191,7 @@ func TestBashPipelineNamesGitMergeInCompoundCommand(t *testing.T) {
 	if res[0].IsError {
 		t.Fatal("git merge 冲突是命令结果，不应判 IsError")
 	}
-	for _, want := range []string{"(git merge)", "only the last top-level pipeline was inspected"} {
+	for _, want := range []string{"statement 2: pipeline stage 1 (git merge)"} {
 		if !strings.Contains(res[0].Result, want) {
 			t.Errorf("结果缺 %q:\n%s", want, res[0].Result)
 		}

@@ -20,7 +20,10 @@ type ExecSink struct {
 	timedOut bool
 	canceled bool
 	// pipeline 管道各阶段退出码（bash 工具 wrapper 采集；nil = 没有管道/未采集）。
+	// 多语句命令时 = 最后一条语句的分段状态（兼容旧调用方；逐条状态见 pipelineRecords）。
 	pipeline []int
+	// pipelineRecords 逐语句的管道结局（bash 多语句采集；单语句时一条）。
+	pipelineRecords []PipelineRecord
 	// exitAsResult 非零退出是**命令结果**而非工具调用失败（见 SetExitAsResult）。
 	exitAsResult bool
 }
@@ -63,6 +66,40 @@ func (s *ExecSink) ExitAsResult() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.exitAsResult
+}
+
+// PipelineRecord 一条顶层语句的管道结局（bash 逐语句采集）。
+type PipelineRecord struct {
+	Index    int    // 语句下标（原命令按 ; / 换行切分的序号，0 起）
+	Command  string // 该语句文本（说明文案点名用）
+	ExitCode int    // 该语句的 $?
+	Statuses []int  // 该语句结束时的 PIPESTATUS
+}
+
+// SetPipelineRecords 记录**逐语句**的管道结局（与 SetPipeline 二选一）。
+//
+// 为什么需要：PIPESTATUS 只在命令末尾可读，一条 `a | b; c | d` 的末尾状态属于
+// 最后一条语句；bash 工具在每条语句后插桩采集（见 builtin/bash_pipeline.go），
+// 这里把逐条结果交给引擎，由引擎逐条生成说明。同时把 pipeline 设为最后一条的
+// 状态，旧调用方（benignNonZeroExit 等）行为不变。
+func (s *ExecSink) SetPipelineRecords(recs []PipelineRecord) {
+	if s == nil || len(recs) == 0 {
+		return
+	}
+	s.mu.Lock()
+	s.pipelineRecords = append([]PipelineRecord(nil), recs...)
+	s.pipeline = append([]int(nil), recs[len(recs)-1].Statuses...)
+	s.mu.Unlock()
+}
+
+// PipelineRecords 读取逐语句结局（nil = 未采集/非 bash）。
+func (s *ExecSink) PipelineRecords() []PipelineRecord {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]PipelineRecord(nil), s.pipelineRecords...)
 }
 
 // SetPipeline 记录管道各阶段的退出码（命令结束后一次；nil = 无管道/未采集）。
@@ -190,9 +227,23 @@ func benignNonZeroExit(cmd string, exitCode int, output string, pipeline []int) 
 // 为什么不逐条语句插桩：那会在语句之间插入命令，改变 `$?`/`PIPESTATUS` 的可见值
 // （用户写 `false; echo $?` 会突然变成 0）。宁可少报一条，不能改命令语义。
 func pipelineFailure(cmd string, statuses []int) (bool, string) {
+	return pipelineFailureMsg(cmd, statuses, "")
+}
+
+// pipelineFailureMsg 同 pipelineFailure，prefix 用于多语句命令点名（`statement 2: `）。
+func pipelineFailureMsg(cmd string, statuses []int, prefix string) (bool, string) {
 	stages := LastPipelineStages(cmd)
-	if len(statuses) == 0 || len(stages) != len(statuses) {
+	// 单条命令（非管道语句）不产生「pipeline stage」说明：多语句采集里每条语句
+	// 都会上报一段状态，非管道语句的 PIPESTATUS 只有 [exit]，不是管道失败。
+	if len(statuses) == 0 || len(stages) < 2 || len(stages) != len(statuses) {
 		return false, ""
+	}
+	// `! a | b`：整体状态被取反，段状态不能当失败（否则 `! false | head` 会误报）。
+	if len(stages[0]) > 0 && strings.HasPrefix(strings.TrimSpace(stages[0]), "!") {
+		fields := strings.Fields(strings.TrimSpace(stages[0]))
+		if len(fields) > 0 && fields[0] == "!" {
+			return false, ""
+		}
 	}
 	last := len(statuses) - 1
 	for i, code := range statuses {
@@ -206,11 +257,11 @@ func pipelineFailure(cmd string, statuses []int) (bool, string) {
 		// 可能来自前置那根（它失败 ⇒ 短路 ⇒ 最后一根没跑）。这时不报程序名 ——
 		// 「乱记一个错的失败段」比「说不知道」更糟（用户 2026-11 要求）。
 		if pipelineAttributionAmbiguous(cmd, len(stages)) {
-			return true, fmt.Sprintf("\n[exit: pipeline failed (stage exit codes %s; overall exit %d); stage name omitted: a preceding &&/|| pipeline may be the source",
-				joinInts(statuses), statuses[last]) + "]"
+			return true, fmt.Sprintf("\n[exit: %spipeline failed (stage exit codes %s; overall exit %d); stage name omitted: a preceding &&/|| pipeline may be the source",
+				prefix, joinInts(statuses), statuses[last]) + "]"
 		}
-		msg := fmt.Sprintf("\n[exit: pipeline stage %d (%s) exited %d; overall exit %d (%s)",
-			i+1, stageProgram(stages[i]), code, statuses[last], stageProgram(stages[last]))
+		msg := fmt.Sprintf("\n[exit: %spipeline stage %d (%s) exited %d; overall exit %d (%s)",
+			prefix, i+1, stageProgram(stages[i]), code, statuses[last], stageProgram(stages[last]))
 		if pipelinesInCommand(cmd) > 1 {
 			msg += "; only the last top-level pipeline was inspected"
 		}
