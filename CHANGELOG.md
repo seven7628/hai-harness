@@ -24,6 +24,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **Pipeline failure notices name the failing command and the exit-code source.** `git merge … |
+  tail` used to report `stage 1 (git)` — ambiguous when a compound command runs several `git`
+  pipelines — and `overall exit 0` without saying where the 0 came from. The notice now carries
+  the subcommand (`git merge`), the stage that produced the overall exit (`tail`), and, when the
+  command has more than one top-level pipeline, an explicit note that only the last one was
+  inspected (`PIPESTATUS` is a single global value; instrumenting earlier statements would change
+  `$?`/`PIPESTATUS` for the user's own command).
 - `outputBuffer`'s tail window no longer reallocates on small pipe writes (8 MB of command output
   on Linux allocated ~1.9 MB before, ~150 KB now).
 

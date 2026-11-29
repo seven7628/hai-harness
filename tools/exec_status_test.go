@@ -69,3 +69,67 @@ func TestLastPipelineStages(t *testing.T) {
 		t.Fatalf("stages = %v, want [go test… tail -20]", got)
 	}
 }
+
+// TestPipelineFailureMessageNamesStage 说明里必须能区分「哪一条命令」失败：
+// 同一条复合命令里可能有两条 `git …` 管道（git status / git merge），只写
+// "stage 1 (git)" 会产生歧义；同时要写明整体退出码来自哪一段（tail 的 0 不是成功）。
+func TestPipelineFailureMessageNamesStage(t *testing.T) {
+	cmd := `cd /tmp && git status --short | head -3; echo "=== merge ===" && git merge --no-ff fix/x -m "merge x" 2>&1 | tail -8`
+	bad, msg := pipelineFailure(cmd, []int{1, 0})
+	if !bad {
+		t.Fatal("git merge 段失败应判为失败")
+	}
+	for _, want := range []string{"git merge", "overall exit 0 (tail)", "only the last top-level pipeline was inspected"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("说明缺 %q: %s", want, msg)
+		}
+	}
+}
+
+func TestPipelineFailureMessageSinglePipeline(t *testing.T) {
+	bad, msg := pipelineFailure("go test ./... 2>&1 | tail -20", []int{1, 0})
+	if !bad {
+		t.Fatal("go test 段失败应判为失败")
+	}
+	if !strings.Contains(msg, "go test") || !strings.Contains(msg, "overall exit 0 (tail)") {
+		t.Errorf("说明应含失败段与整体来源: %s", msg)
+	}
+	if strings.Contains(msg, "only the last") {
+		t.Errorf("单管道不应出现「只检查最后一条」: %s", msg)
+	}
+}
+
+func TestPipelinesInCommand(t *testing.T) {
+	cases := map[string]int{
+		"go test ./... | tail -20": 1,
+		"grep x f | head -5":       1,
+		`a | b; c | d`:             2,
+		`a | b && c | d`:           2,
+		`echo "a | b"; echo ok`:    0,
+		`echo "a | b" | cat`:       1,
+		"a || b":                   0,
+		"make 2>&1 | tail -5; npm test 2>&1 | tail -5; echo done": 2,
+	}
+	for cmd, want := range cases {
+		if got := pipelinesInCommand(cmd); got != want {
+			t.Errorf("pipelinesInCommand(%q) = %d, want %d", cmd, got, want)
+		}
+	}
+}
+
+func TestStageProgramAddsSubcommand(t *testing.T) {
+	cases := map[string]string{
+		"git merge --no-ff x":    "git merge",
+		"go test ./...":          "go test",
+		"env FOO=1 git status":   "git status",
+		"tail -8":                "tail",
+		"grep TODO file":         "grep",
+		"/usr/bin/npm run build": "npm run",
+		"cat file":               "cat",
+	}
+	for stage, want := range cases {
+		if got := stageProgram(stage); got != want {
+			t.Errorf("stageProgram(%q) = %q, want %q", stage, got, want)
+		}
+	}
+}

@@ -146,11 +146,21 @@ func benignNonZeroExit(cmd string, exitCode int, output string, pipeline []int) 
 // 与 benignNonZeroExit 的分工：本函数看每一段（PIPESTATUS），解决
 // `go test | tail` 整体 exit 0 的漏报；benignNonZeroExit 处理整体 exit 1 的
 // 豁免（`go test | grep` 的 grep 无匹配）。
+//
+// **作用域**：PIPESTATUS 是 bash 的单个全局值，命令结束时只剩**最后一条**顶层
+// 管道的各段退出码 —— 前面的语句（`a | b; c | d` 的 `a | b`）拿不到。所以：
+//   - 说明里写清失败段 + 整体退出码的**来源段**（`overall exit 0 (tail)`），
+//     否则 `git merge | tail` 的 "stage 1 (git)" 在一串 git 命令里有歧义；
+//   - 命令含多条管道时补一句「只检查了最后一条」，读者知道前面的失败不会被报。
+//
+// 为什么不逐条语句插桩：那会在语句之间插入命令，改变 `$?`/`PIPESTATUS` 的可见值
+// （用户写 `false; echo $?` 会突然变成 0）。宁可少报一条，不能改命令语义。
 func pipelineFailure(cmd string, statuses []int) (bool, string) {
 	stages := LastPipelineStages(cmd)
 	if len(statuses) == 0 || len(stages) != len(statuses) {
 		return false, ""
 	}
+	last := len(statuses) - 1
 	for i, code := range statuses {
 		if code == 0 {
 			continue
@@ -158,14 +168,31 @@ func pipelineFailure(cmd string, statuses []int) (bool, string) {
 		if code == 1 && benignStage(stages[i]) {
 			continue
 		}
-		prog := stageProgram(stages[i])
-		return true, fmt.Sprintf("\n[exit: pipeline stage %d (%s) exited %d; overall exit %d]",
-			i+1, prog, code, statuses[len(statuses)-1])
+		msg := fmt.Sprintf("\n[exit: pipeline stage %d (%s) exited %d; overall exit %d (%s)",
+			i+1, stageProgram(stages[i]), code, statuses[last], stageProgram(stages[last]))
+		if pipelinesInCommand(cmd) > 1 {
+			msg += "; only the last top-level pipeline was inspected"
+		}
+		return true, msg + "]"
 	}
 	return false, ""
 }
 
-// stageProgram 取管道单段的程序名（跳过 env 赋值 / time / command 前缀）。
+// subcommandPrograms 「程序名 + 子命令」才能区分是哪条命令的 CLI。
+//
+// 为什么需要：`git status | head; git merge | tail` 两条管道的第一段都是
+// `git`，只报 "stage 1 (git)" 读者无法判断是哪一条。这些 CLI 的第二个 token
+// 是子命令（git merge / go test / npm run），拼上就没有歧义；grep/cat 这类
+// 第二个 token 是参数，拼上反而误导（"grep TODO"）。
+var subcommandPrograms = map[string]bool{
+	"git": true, "go": true, "npm": true, "pnpm": true, "yarn": true, "bun": true,
+	"cargo": true, "rustup": true, "docker": true, "kubectl": true, "helm": true,
+	"gh": true, "dotnet": true, "swift": true, "xcodebuild": true, "gradle": true,
+	"mvn": true, "terraform": true, "make": true,
+}
+
+// stageProgram 取管道单段的程序名（跳过 env 赋值 / time / command 前缀）；
+// 已知 CLI 再带一个子命令（`git merge`、`go test`）。
 func stageProgram(stage string) string {
 	fields := strings.Fields(strings.TrimSpace(stage))
 	for len(fields) > 0 {
@@ -179,7 +206,30 @@ func stageProgram(stage string) string {
 	if len(fields) == 0 {
 		return "?"
 	}
-	return filepath.Base(strings.Trim(fields[0], `"'`))
+	prog := filepath.Base(strings.Trim(fields[0], `"'`))
+	if subcommandPrograms[prog] && len(fields) > 1 {
+		if sub := fields[1]; isSubcommandToken(sub) {
+			return prog + " " + sub
+		}
+	}
+	return prog
+}
+
+// isSubcommandToken 子命令形态：字母开头、只含字母/数字/:_-（排除 flag、路径、通配）。
+func isSubcommandToken(s string) bool {
+	if s == "" || len(s) > 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case i > 0 && (c >= '0' && c <= '9' || c == ':' || c == '_' || c == '-'):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // hasHardCommandError 输出里出现“命令本身没跑起来/路径不存在”的硬错误时，
@@ -271,6 +321,17 @@ func LastPipelineStages(cmd string) []string {
 
 // lastCommandSegment 取顶层 && / || / ; / 换行之后的最后一段（引号感知）。
 func lastCommandSegment(cmd string) string {
+	segs := commandSegments(cmd)
+	for i := len(segs) - 1; i >= 0; i-- {
+		if s := strings.TrimSpace(segs[i]); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// commandSegments 按顶层 && / || / ; / 换行切段（引号感知）。
+func commandSegments(cmd string) []string {
 	var segs []string
 	start := 0
 	inS, inD := false, false
@@ -296,13 +357,18 @@ func lastCommandSegment(cmd string) string {
 			start = i + 1
 		}
 	}
-	segs = append(segs, cmd[start:])
-	for i := len(segs) - 1; i >= 0; i-- {
-		if s := strings.TrimSpace(segs[i]); s != "" {
-			return s
+	return append(segs, cmd[start:])
+}
+
+// pipelinesInCommand 统计含顶层单 | 的语句条数（只用于说明「检查了哪一条」）。
+func pipelinesInCommand(cmd string) int {
+	n := 0
+	for _, seg := range commandSegments(cmd) {
+		if lastTopLevelPipe(seg) >= 0 {
+			n++
 		}
 	}
-	return ""
+	return n
 }
 
 // lastTopLevelPipe 返回最后一个顶层单 | 的位置（-1 = 没有）；|| 不算。
