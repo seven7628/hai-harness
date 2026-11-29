@@ -37,7 +37,10 @@ All notable changes to this project are documented here. The format follows
   the subcommand (`git merge`), the stage that produced the overall exit (`tail`), and, when the
   command has more than one top-level pipeline, an explicit note that only the last one was
   inspected (`PIPESTATUS` is a single global value; instrumenting earlier statements would change
-  `$?`/`PIPESTATUS` for the user's own command).
+  `$?`/`PIPESTATUS` for the user's own command). When attribution is genuinely ambiguous — the
+  last pipeline sits behind an `&&`/`||` chain whose preceding segment is a pipeline with the same
+  stage count — the notice now omits the program name (`stage name omitted … may be the source`)
+  instead of blaming a command that may never have run.
 - `outputBuffer`'s tail window no longer reallocates on small pipe writes (8 MB of command output
   on Linux allocated ~1.9 MB before, ~150 KB now).
 

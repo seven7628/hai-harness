@@ -133,3 +133,66 @@ func TestStageProgramAddsSubcommand(t *testing.T) {
 		}
 	}
 }
+
+// TestPipelineAttributionAmbiguous 「最后一根管道的分段状态是否可能来自前置管道」。
+// 判据只该在**同段数前置管道**用 &&/|| 保护最后一根时成立 —— 否则宁可报名字。
+func TestPipelineAttributionAmbiguous(t *testing.T) {
+	cases := []struct {
+		cmd    string
+		stages int
+		want   bool
+	}{
+		{`echo "===" && git merge --no-ff x 2>&1 | tail -8`, 2, false}, // 前置是简单命令
+		{`git status | head && git merge | tail`, 2, true},             // 前置也是 2 段管道
+		{`grep -q x f | head && go test | tail`, 2, true},
+		{`a | b | c && d | e`, 2, false},                            // 段数不同 ⇒ 不歧义
+		{`git status | head; echo x && git merge | tail`, 2, false}, // 前一条语句不参与
+		{`cd /tmp && go test ./... | tail`, 2, false},
+		{`go test ./... | tail`, 2, false},
+		{`a | b || c | d`, 2, true}, // || 同样可能短路
+	}
+	for _, c := range cases {
+		if got := pipelineAttributionAmbiguous(c.cmd, c.stages); got != c.want {
+			t.Errorf("pipelineAttributionAmbiguous(%q, %d) = %v, want %v", c.cmd, c.stages, got, c.want)
+		}
+	}
+}
+
+// TestPipelineFailureAmbiguousMessage 归因不清时不报程序名（宁少报、不误报）。
+func TestPipelineFailureAmbiguousMessage(t *testing.T) {
+	bad, msg := pipelineFailure(`true | false && echo x | cat`, []int{0, 1})
+	if !bad {
+		t.Fatal("应判为管道失败")
+	}
+	if strings.Contains(msg, "(cat)") || strings.Contains(msg, "(echo x)") {
+		t.Errorf("归因不清时不应猜程序名: %s", msg)
+	}
+	for _, want := range []string{"stage name omitted", "stage exit codes 0 1", "may be the source"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("说明缺 %q: %s", want, msg)
+		}
+	}
+}
+
+// TestPipelineFailureMultiStageNamesRealStage 多段管道：报**真实失败的那一段**，
+// 不是固定第一段/最后一段。
+func TestPipelineFailureMultiStageNamesRealStage(t *testing.T) {
+	cases := []struct {
+		cmd      string
+		statuses []int
+		want     string // 失败段的精确前缀（`pipeline stage N (prog)`）
+	}{
+		{"a | b | c", []int{0, 1, 0}, "pipeline stage 2 (b)"},
+		{"a | b | c", []int{0, 0, 1}, "pipeline stage 3 (c)"},
+		{"a | b | c", []int{1, 0, 0}, "pipeline stage 1 (a)"},
+	}
+	for _, c := range cases {
+		bad, msg := pipelineFailure(c.cmd, c.statuses)
+		if !bad {
+			t.Fatalf("%q %v 应判失败", c.cmd, c.statuses)
+		}
+		if !strings.Contains(msg, c.want) {
+			t.Errorf("说明应点名 %s: %s", c.want, msg)
+		}
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -201,6 +202,13 @@ func pipelineFailure(cmd string, statuses []int) (bool, string) {
 		if code == 1 && benignStage(stages[i]) {
 			continue
 		}
+		// 归因歧义：最后一根管道被**同段数的前置管道**用 &&/|| 保护时，PIPESTATUS
+		// 可能来自前置那根（它失败 ⇒ 短路 ⇒ 最后一根没跑）。这时不报程序名 ——
+		// 「乱记一个错的失败段」比「说不知道」更糟（用户 2026-11 要求）。
+		if pipelineAttributionAmbiguous(cmd, len(stages)) {
+			return true, fmt.Sprintf("\n[exit: pipeline failed (stage exit codes %s; overall exit %d); stage name omitted: a preceding &&/|| pipeline may be the source",
+				joinInts(statuses), statuses[last]) + "]"
+		}
 		msg := fmt.Sprintf("\n[exit: pipeline stage %d (%s) exited %d; overall exit %d (%s)",
 			i+1, stageProgram(stages[i]), code, statuses[last], stageProgram(stages[last]))
 		if pipelinesInCommand(cmd) > 1 {
@@ -209,6 +217,121 @@ func pipelineFailure(cmd string, statuses []int) (bool, string) {
 		return true, msg + "]"
 	}
 	return false, ""
+}
+
+// pipelineAttributionAmbiguous 判断最后一根管道的分段状态是否可能来自前置管道。
+//
+// 判据（宁少报、不误报）：
+//   - 只看**最后一个顶层语句**（`;`/换行之后），语句之前的管道不参与 —— 它们
+//     执行完就被后面的语句覆盖了；
+//   - 语句内按顶层 &&/|| 切成链段；最后一链段是目标管道；
+//   - 链段里任一**前置**段含同段数的管道 ⇒ 它失败时目标段不会执行，PIPESTATUS
+//     却是它的 ⇒ 无法归因，返回 true。
+//
+// 例：`git merge | tail` 前面的 `echo`（无管道）不构成歧义；
+// `git status | head && git merge | tail` 两段都是 2 段管道 ⇒ 歧义。
+func pipelineAttributionAmbiguous(cmd string, stages int) bool {
+	if stages < 2 {
+		return false
+	}
+	stmt := lastStatement(cmd)
+	segs := chainSegments(stmt)
+	lastNonEmpty := -1
+	for i, seg := range segs {
+		if strings.TrimSpace(seg) != "" {
+			lastNonEmpty = i
+		}
+	}
+	for i := 0; i < lastNonEmpty; i++ {
+		if pipelineStageCount(segs[i]) == stages {
+			return true
+		}
+	}
+	return false
+}
+
+// pipelineStageCount 段内顶层单 | 的段数（0 = 不是管道）。
+func pipelineStageCount(seg string) int {
+	parts := splitTopLevel(seg, '|')
+	n := 0
+	for _, p := range parts {
+		if strings.TrimSpace(p) != "" {
+			n++
+		}
+	}
+	if n <= 1 {
+		return 0
+	}
+	return n
+}
+
+// lastStatement 最后一个顶层语句（只按 ; / 换行切，不切 &&/||）。
+func lastStatement(cmd string) string {
+	segs := splitStatements(cmd)
+	for i := len(segs) - 1; i >= 0; i-- {
+		if s := strings.TrimSpace(segs[i]); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// splitStatements 按顶层 ; / 换行切（引号感知）。
+func splitStatements(cmd string) []string {
+	var out []string
+	start := 0
+	inS, inD := false, false
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		switch {
+		case c == '\\' && !inS:
+			i++
+		case c == '\'' && !inD:
+			inS = !inS
+		case c == '"' && !inS:
+			inD = !inD
+		case !inS && !inD && (c == ';' || c == '\n'):
+			out = append(out, cmd[start:i])
+			start = i + 1
+		}
+	}
+	return append(out, cmd[start:])
+}
+
+// chainSegments 按顶层 && / || 切链段（引号感知）。
+func chainSegments(stmt string) []string {
+	var out []string
+	start := 0
+	inS, inD := false, false
+	for i := 0; i < len(stmt); i++ {
+		c := stmt[i]
+		switch {
+		case c == '\\' && !inS:
+			i++
+		case c == '\'' && !inD:
+			inS = !inS
+		case c == '"' && !inS:
+			inD = !inD
+		case !inS && !inD && c == '&' && i+1 < len(stmt) && stmt[i+1] == '&':
+			out = append(out, stmt[start:i])
+			i++
+			start = i + 1
+		case !inS && !inD && c == '|' && i+1 < len(stmt) && stmt[i+1] == '|':
+			out = append(out, stmt[start:i])
+			i++
+			start = i + 1
+		}
+	}
+	return append(out, stmt[start:])
+}
+
+// joinInts 用空格拼退出码数组（说明文案用）。
+func joinInts(xs []int) string {
+	parts := make([]string, len(xs))
+	for i, x := range xs {
+		parts[i] = strconv.Itoa(x)
+	}
+	return strings.Join(parts, " ")
 }
 
 // subcommandPrograms 「程序名 + 子命令」才能区分是哪条命令的 CLI。
