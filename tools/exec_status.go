@@ -20,6 +20,8 @@ type ExecSink struct {
 	canceled bool
 	// pipeline 管道各阶段退出码（bash 工具 wrapper 采集；nil = 没有管道/未采集）。
 	pipeline []int
+	// exitAsResult 非零退出是**命令结果**而非工具调用失败（见 SetExitAsResult）。
+	exitAsResult bool
 }
 
 // SetExit 由命令类工具在 Call 内调用（命令结束后一次）。
@@ -32,6 +34,34 @@ func (s *ExecSink) SetExit(cmd string, exitCode int, timedOut, canceled bool) {
 	s.mu.Lock()
 	s.set, s.cmd, s.exitCode, s.timedOut, s.canceled = true, cmd, exitCode, timedOut, canceled
 	s.mu.Unlock()
+}
+
+// SetExitAsResult 标记「退出码是命令结果，不是工具调用失败」。
+//
+// bash 工具会设它：bash 的契约是「执行命令并返回输出 + 退出码」—— git merge 冲突（1）、
+// go build 失败（1）、grep 无匹配（1）都是**命令的结果**，工具本身已经完成了该做的事。
+// 把它们标成 IsError 会让模型以为工具坏了/要换调用方式，也会让 UI 把一次正常调用
+// 画成错误；退出码仍在 ExecStatus 与输出文本里（`[exit: …]`），信息不丢。
+//
+// codemode **不设**：脚本进程非零退出通常意味着这次编排没有兑现（见 codemode/bridge.go
+// writeExecStatus 的注释），那是工具调用失败。
+func (s *ExecSink) SetExitAsResult(v bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.exitAsResult = v
+	s.mu.Unlock()
+}
+
+// ExitAsResult 读取「退出码是否只是命令结果」（默认 false）。
+func (s *ExecSink) ExitAsResult() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.exitAsResult
 }
 
 // SetPipeline 记录管道各阶段的退出码（命令结束后一次；nil = 无管道/未采集）。
@@ -149,6 +179,9 @@ func benignNonZeroExit(cmd string, exitCode int, output string, pipeline []int) 
 //
 // **作用域**：PIPESTATUS 是 bash 的单个全局值，命令结束时只剩**最后一条**顶层
 // 管道的各段退出码 —— 前面的语句（`a | b; c | d` 的 `a | b`）拿不到。所以：
+// **不判 IsError**：这里只产出给模型看的说明。命令的退出码/段退出码是**结果**，
+// 不是「工具调用失败」——是否把调用画成错误由 ExecSink.ExitAsResult 决定（bash 设 true）。
+//
 //   - 说明里写清失败段 + 整体退出码的**来源段**（`overall exit 0 (tail)`），
 //     否则 `git merge | tail` 的 "stage 1 (git)" 在一串 git 命令里有歧义；
 //   - 命令含多条管道时补一句「只检查了最后一条」，读者知道前面的失败不会被报。

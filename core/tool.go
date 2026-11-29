@@ -72,15 +72,17 @@ type ExecStatus struct {
 	// Pipeline 管道各阶段的退出码（bash 工具采集；空 = 没有管道或未采集）。
 	//
 	// 为什么单独记：`go test ... | tail` 的整体退出码是 tail 的 0，单看 ExitCode
-	// 会把测试失败记成成功。这里保留每一段，engine 据此把 build/test 阶段的失败
-	// 升级为 IsError，同时不把 `grep | head` 这类良性非零当成失败。
+	// 会漏掉 build/test 阶段的失败。这里保留每一段，engine 据此在结果文本里给出
+	// 逐段说明（`[exit: pipeline stage …]`）。**是否 IsError 由工具声明决定**
+	// （ExecSink.ExitAsResult：bash 声明「退出码=命令结果」，脚本类工具不声明）。
 	Pipeline []int `json:"pipeline_exit_codes,omitempty"`
 
 	// Outcome 命令的归一化结局（engine 填；空 = 旧事件/非命令工具）：
 	//   ok | command_failed | benign_nonzero | timeout | canceled
 	//
-	// 这是给指标/看板用的稳定口径：IsError 仍然表示「这次调用是否成功」，
-	// Outcome 再区分「失败是命令失败、良性非零、超时还是用户取消」，
+	// 这是给指标/看板用的稳定口径：IsError 表示**这次工具调用本身是否失败**
+	// （超时/取消/工具报错）；命令的非零退出是**结果**（git merge 冲突、go build
+	// 失败、grep 无匹配都是结果），落在 Outcome 的 command_failed / benign_nonzero，
 	// 不需要消费方再解析 Result 文本里的 [exit: …]。
 	Outcome string `json:"outcome,omitempty"`
 }
@@ -93,8 +95,9 @@ type ToolResult struct {
 	ToolError *ToolError
 
 	// Exec 命令类工具的执行结局（bash 等经 ExecSink 旁路上报；nil = 不适用）。
-	// 与 IsError 的关系：TimedOut/Canceled 或非零退出（非良性）→ IsError=true，但
-	// Result 仍是**完整命令输出**（不走 error 返回，见 ExecStatus 注释）。
+	// 与 IsError 的关系：TimedOut/Canceled → IsError=true；非零退出/管道段失败
+	// 只在工具**未**声明 ExitAsResult 时判 IsError（bash 声明了：退出码是命令结果）。
+	// 无论哪种，Result 都是**完整命令输出**（不走 error 返回，见 ExecStatus 注释）。
 	Exec *ExecStatus
 
 	// Blocks 结果的完整内容块（text + image，可选）：图片类工具（read_file 读图 /

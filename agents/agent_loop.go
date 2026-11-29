@@ -1674,6 +1674,12 @@ func progressToolResult(tc core.ToolCall, r core.ToolResult) bool {
 	case "TaskOutput":
 		return hasTerminalTaskStatus(r.Result)
 	case "bash":
+		// bash 的非零退出**不再**标 IsError（退出码是命令结果，见 ExecSink.ExitAsResult），
+		// 但「验证命令失败」当然不算进展 —— outcome 是引擎归一化后的事实，比再解析
+		// 输出文本可靠。没有 ExecStatus（旧事件/直调）时退回只看命令形态。
+		if r.Exec != nil && r.Exec.Outcome == "command_failed" {
+			return false
+		}
 		return isVerifyCommand(tc.Arguments)
 	}
 	return false

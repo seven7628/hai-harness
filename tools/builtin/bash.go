@@ -486,6 +486,10 @@ func (t *BashTool) Call(ctx context.Context, _, arguments string) (string, error
 	if sink := tools.ExecSinkFrom(ctx); sink != nil {
 		sink.SetCwd(cwd) // 产出归属：这次调用实际能写到哪棵树（见 core.ExecStatus.Cwd）
 		sink.SetExit(cmd, exitCode, timedOut, canceled)
+		// bash 的契约是「执行命令并返回输出 + 退出码」：非零退出是**结果**，不是
+		// 工具调用失败（git merge 冲突 / go build 失败 / grep 无匹配都是结果）。
+		// 超时与取消仍由引擎判 IsError（输出是部分的）。
+		sink.SetExitAsResult(true)
 		sink.SetPipeline(pipeline)
 	}
 	if err != nil {

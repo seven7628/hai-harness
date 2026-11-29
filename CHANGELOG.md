@@ -19,6 +19,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Bash exit codes no longer mark the tool call as failed.** `is_error` now means the tool
+  invocation itself failed (timeout, cancellation, tool-level error); a command's exit code — and a
+  failing stage inside a pipeline (`go test … | tail`) — is reported as a result through
+  `ExecStatus` (`ok` / `command_failed` / `benign_nonzero`) plus the inline `[exit: …]` notice.
+  Rationale: `git merge` conflicts, `go build` failures and `grep` no-match are command results,
+  not a broken tool; marking them failed made the model retry and painted normal calls red in the
+  UI. Script tools (codemode) keep the old semantics: a non-zero script exit is still a failed call.
 - **Computer Use reports `unsupported` on non-macOS platforms** instead of an install error: the
   plugin card offers no install/retry/enable, and `computer_screenshot` is never registered.
 

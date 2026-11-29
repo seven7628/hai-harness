@@ -1382,8 +1382,10 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 		diff = dp.Diff() // 兼容：仍在用实例字段的旧工具
 	}
 	// 执行结局（命令类工具经 ExecSink 上报；非命令类 ok=false → 结构体 nil，行为不变）。
-	// 判定规则：超时/取消（输出为部分）必判失败；非零退出且非「良性非零退出」命令判失败
-	// （grep 无匹配/diff 有差异的 exit 1 是正常结果，见 benignNonZeroExit）。
+	// 判定规则：超时/取消（输出为部分）必判失败；**非零退出只在工具声明
+	// 「退出码=命令结果」之外才判失败**（SetExitAsResult：bash 声明了——git merge 冲突、
+	// go build 失败都是命令的结果，不是工具坏了；codemode 没声明，脚本非零退出仍是失败）。
+	// 无论是否 IsError，退出码/管道各段状态都进 ExecStatus（UI/遥测/模型输出都有）。
 	// 注意：isErr 只影响 IsError/事件 code，**不影响 r.ToolError** —— 工具执行类失败不在此处
 	// 写结构化 ToolError（只有工具自己产出的 TOOL_ERROR 信封才写）。
 	// 2026-09-18（C5）更新：去重守卫（repeated_failed_call）**不再依赖 ToolError** —— 改为
@@ -1403,6 +1405,8 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 			out += pipelineNotice
 		}
 		benignNonzero := code != 0 && benignNonZeroExit(cmdText, code, out, pipeline)
+		// 退出码只是命令结果（bash 声明）⇒ 只记 Outcome，不判 IsError。
+		failOnExit := !execSink.ExitAsResult()
 		switch {
 		case timedOut:
 			isErr = true // 超时：输出为部分，必须判失败
@@ -1411,10 +1415,10 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 			isErr = true // 用户中断/会话关闭：不是命令自身失败
 			execStatus.Outcome = "canceled"
 		case pipelineBad:
-			isErr = true
+			isErr = failOnExit
 			execStatus.Outcome = "command_failed"
 		case code != 0 && !benignNonzero:
-			isErr = true // 真实失败（go build/test/lint 等）
+			isErr = failOnExit // 真实失败（go build/test/lint 等）
 			execStatus.Outcome = "command_failed"
 		case code != 0 && benignNonzero:
 			execStatus.Outcome = "benign_nonzero"
