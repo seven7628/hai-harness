@@ -182,8 +182,9 @@ test('轮上记着自己属于哪次运行（agent 块的 runId 是子 run，不
 // 用户 2026-11 报障：AgentEnd 时这行是「7k tokens · LLM 2s」，发下一条消息后变成
 // 「17k tokens · LLM 3s」。原因是子 agent 的 runId 挂在卡片上也被算进了这一轮，
 // 而后台子 agent 在主 run 交卷之后还在产生 llm_end —— 已结算的轮尾账被后来的事件改写。
-const metric = (runId: string, input: number, output: number, durMs = 1000): TurnMetric => ({
-  model: 'm', input, output, cacheRead: 0, cacheWrite: 0, reasoning: 0, durMs, costUsd: 0, runId,
+const metric = (runId: string, input: number, output: number, durMs = 1000, ttftMs?: number): TurnMetric => ({
+  model: 'm', input, output, cacheRead: 0, cacheWrite: 0, reasoning: 0, durMs,
+  ...(ttftMs != null ? { ttftMs } : {}), costUsd: 0, runId,
 })
 const agentBlock = (id: number, runId: string, status: 'running' | 'completed' = 'running'): MsgBlock => ({
   kind: 'agent', id, runId, label: 'subagent', status, spawnedAt: 0,
@@ -226,6 +227,56 @@ test('同一轮里的多段主 run（agent_resume 续跑）都算进这一轮', 
   const u = turnUsage(turn, [metric('r1', 1000, 100), metric('r2', 2000, 200)])
   assert.equal(u.input, 3000)
   assert.equal(u.output, 300)
+})
+
+// —— 轮尾账的口径（用户 2026-11，截图里「6 calls · … · TTFT 465287ms」那一行）——
+//
+// calls 是 **LLM 调用次数**（`turns[]` 一条一次），不是工具块个数；TTFT 是这一段里每次
+// 调用首字耗时的**平均**，不是某一条块上的首字（两条尺子混用会报出比整轮墙钟还长的数）。
+test('轮尾账：calls 数的是 LLM 调用，TTFT 取各次调用的平均', () => {
+  const blocks: MsgBlock[] = [
+    user(1),
+    withRun(tool(2), 'r1'),
+    withRun(tool(3), 'r1'),
+    withRun(assistant(4, '结论'), 'r1'),
+  ]
+  const turn = selectTurns(blocks)[0]
+  const u = turnUsage(turn, [
+    metric('r1', 1000, 100, 2000, 1200),
+    metric('r1', 2000, 200, 3000), // 首字缺失的一次：不进平均的分母，也不当 0
+    metric('r1', 3000, 300, 4000, 800),
+    metric('sub-1', 9000, 900, 500, 50), // 子 run 的调用不算这一轮
+  ])
+  assert.equal(u.calls, 3, 'calls = LLM 调用次数（2 个工具块 ≠ 3 次调用）')
+  assert.equal(statsOfItems(turn.items).calls, 2, '工具次数仍按工具块计（轮头那行）')
+  assert.equal(u.ttftMs, 1000, '(1200 + 800) / 2，缺首字的那次不进分母')
+  assert.equal(u.llmMs, 9000, 'LLM 耗时 = 这几次调用各自的耗时之和')
+  assert.equal(u.total, 6600, 'tokens = AgentStart→AgentEnd 的总量（Σ input + output）')
+})
+
+test('轮尾账：ended 取这一段最后一次 AgentEnd 的时刻', () => {
+  // 子 run 的正文与收尾在它自己的卡片里（不是顶层 assistant 块）—— 它不参与这一段的时刻
+  const subCard: MsgBlock = {
+    kind: 'agent', id: 5, runId: 'sub-1', label: 'subagent', status: 'completed', spawnedAt: 0,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0, reasoning: 0, costUsd: 0 },
+    items: [{ kind: 'text', text: '子结论', runId: 'sub-1', agentDurMs: 99_000 }],
+  }
+  const blocks: MsgBlock[] = [
+    user(1),
+    { ...assistant(2, '先到这'), runId: 'r1', agentEndTs: 5_000 } as MsgBlock,
+    withRun(tool(3), 'r2'),
+    { ...assistant(4, '续跑结论'), runId: 'r2', agentEndTs: 9_000 } as MsgBlock,
+    subCard,
+  ]
+  const turn = selectTurns(blocks)[0]
+  const u = turnUsage(turn, [metric('r1', 1, 1), metric('r2', 1, 1)])
+  assert.equal(u.agentEndTs, 9_000, '多段主 run 取最晚的那次 AgentEnd')
+
+  const runs = turnRuns(turn)
+  const seg = runs.find((r) => r.runId === 'r1')
+  assert.ok(seg)
+  assert.equal(segmentUsage(turn, seg, [metric('r1', 1, 1), metric('r2', 1, 1)]).agentEndTs, 5_000,
+    '分段结算只看自己那一段的 AgentEnd')
 })
 
 // —— 运行中插话：同一个 run 只有一个 Working 盒子 ——

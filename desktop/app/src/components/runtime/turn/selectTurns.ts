@@ -30,19 +30,36 @@ export interface Turn {
 
 /* A turn's cost is not on any block: usage lives in `SessionView.turns[]`, one
    entry per LLM call, tagged with the `runId` it belongs to. So the join key is
-   the runId the blocks already carry — no timestamp arithmetic, no guessing. */
+   the runId the blocks already carry — no timestamp arithmetic, no guessing.
+
+   轮尾账的五个数（用户 2026-11 口径，一张表就是一份契约）：
+   · calls       = LLM **调用次数**（`turns[]` 里属于本段 run 的条数；不是工具次数）
+   · total       = AgentStart→AgentEnd 的 tokens 总量 = Σ(每次调用的 input + output)
+   · llmMs       = 同一窗口里所有 LLM 调用各自的耗时之和（thinking + 首字 + 生成）
+   · ttftMs      = 同一窗口里每次调用首字耗时的**平均**（llm_start → 首个任意 chunk）
+   · tok/s       = Σ output（含 reasoning）/ llmMs（见 Narrative 的 Ledger 调用点）
+   墙钟 `turn` 与 AgentEnd 时刻来自块（TurnStats.wallMs / agentEndTs），不在这里。 */
 export interface TurnUsage {
   input: number
   output: number
   cacheRead: number
   reasoning: number
   total: number
+  /** LLM 调用次数（llm_end 一条 = 一次；含没有正文的纯工具调用轮）。 */
+  calls: number
   llmMs: number
+  /** 每次调用首字耗时的算术平均。块上的 ttftMs 只属于「那条正文」——拿它当整段的
+      TTFT 就是两条尺子混用（实测会报出比整轮墙钟还长的数）。没有任何一次调用观测到
+      首字（重放没有 chunk / 首字超时）就留空，不编。 */
   ttftMs?: number
+  /** 本段最后一次 AgentEnd 的时刻（unix ms）：「最后这条回复几点到的」。 */
+  agentEndTs?: number
   matched: boolean
 }
 
 export interface TurnStats {
+  /** 工具调用次数（工具块个数）——**不是** LLM 次数：轮头那行说的是「干了多少活」，
+      「花了多少」在轮尾账（TurnUsage.calls = LLM 调用次数，两者刻意分开计量）。 */
   calls: number
   /** measured segments only: Σ assistant.durMs + Σ tool.durMs. Not wall time —
       the gaps between them are not attributable to anything we can name.
@@ -224,24 +241,34 @@ export function turnUsage(
   turn.items.forEach((b) => {
     if (b.kind === 'assistant' && b.runId && (!only || only.has(b.runId))) runs.add(b.runId)
   })
-  const u: TurnUsage = { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0, llmMs: 0, matched: false }
+  const u: TurnUsage = { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0, calls: 0, llmMs: 0, matched: false }
   if (!metrics || !runs.size) return u
+  let ttftSum = 0
+  let ttftN = 0
   metrics.forEach((m) => {
     if (!m.runId || !runs.has(m.runId)) return
     u.matched = true
+    u.calls += 1 // 一次 llm_end = 一次调用（工具次数不在这里计，见 TurnStats.calls）
     u.input += m.input || 0
     u.output += m.output || 0
     u.cacheRead += m.cacheRead || 0
     u.reasoning += m.reasoning || 0
     u.llmMs += m.durMs || 0
+    // 平均 TTFT 的分子/分母只收**真观测到首字**的那些调用：缺失的不当 0（会把均值拉低）
+    // 也不拿别的数顶（就 1 次调用的 465s 冒充整段均值，正是用户截图里的那个数）。
+    if (m.ttftMs && m.ttftMs > 0) {
+      ttftSum += m.ttftMs
+      ttftN += 1
+    }
   })
   u.total = u.input + u.output
-  if (!u.ttftMs) {
-    const a = turn.items.find(
-      (b) => b.kind === 'assistant' && b.ttftMs && (!only || (b.runId != null && only.has(b.runId))),
-    )
-    if (a && a.kind === 'assistant') u.ttftMs = a.ttftMs
-  }
+  if (ttftN) u.ttftMs = Math.round(ttftSum / ttftN)
+  // 本段最后一次运行交卷的时刻（多 run 一段取最晚；分段结算只看自己那段的 run）
+  turn.items.forEach((b) => {
+    if (b.kind !== 'assistant' || !b.agentEndTs) return
+    if (b.runId && !runs.has(b.runId)) return
+    if (u.agentEndTs == null || b.agentEndTs > u.agentEndTs) u.agentEndTs = b.agentEndTs
+  })
   return u
 }
 

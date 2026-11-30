@@ -227,6 +227,7 @@ export interface TurnMetric {
   cacheWrite: number // 本轮写入缓存量（Anthropic cache_creation；其余协议恒 0）
   reasoning: number
   durMs?: number // llm_start → llm_end（流式时长）
+  ttftMs?: number // llm_start → 首个任意 chunk（本次调用的首字；缺失 = 没观测到首字，不编）
   thinkMs?: number // 思考耗时（首个 reasoning_chunk → 首个 content_chunk / llm_end）
   costUsd: number // 桥按价表打标（cost_usd）
   runId?: string // 归属 run（llm_end 的 run_id；'' = 主 agent；子 agent 为自己的 run_id）
@@ -813,7 +814,7 @@ function stripLiveTail(blocks: MsgBlock[], toolId: string): MsgBlock[] {
 
 export type MsgBlock =
   | { kind: 'user'; id: number; text: string; ts?: number; contents?: QueuedContent[]; refs?: RefLoadInfo[]; injected?: boolean } // contents = 附件（图片等；对话页渲染缩略图）；refs = @引用展开结果（refs_loaded 事件，对话页状态行）；injected = 运行中插话（属于当前 run，不另起一轮）
-  | { kind: 'assistant'; id: number; text: string; streaming: boolean; model?: string; runId?: string; thinking: string; thinkMs?: number; ttftMs?: number; durMs?: number; agentDurMs?: number; thinkStart?: number; outputTokens?: number; reasoningTokens?: number; thinkingSummarized?: boolean; genMs?: number; ts?: number }
+  | { kind: 'assistant'; id: number; text: string; streaming: boolean; model?: string; runId?: string; thinking: string; thinkMs?: number; ttftMs?: number; durMs?: number; agentDurMs?: number; agentEndTs?: number; thinkStart?: number; outputTokens?: number; reasoningTokens?: number; thinkingSummarized?: boolean; genMs?: number; ts?: number }
   // 工具块：nestedCalls = 编排型工具（codemode）脚本内的嵌套调用清单（外层结果自带，
   // 子调用**不生成**自己的工具块）；spillPath = 完整输出落盘路径（缺失时渲染层不显示该行）。
   | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; status: 'running' | 'done'; taskId?: string; promoted?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number }
@@ -1311,6 +1312,11 @@ export interface SessionView {
   runningAgentCount: number // 本会话运行中的子 agent 数（agent_start/end 维护；右栏角标与 Agent tab 计数）
   thinkStartTs: Record<string, number> // 思考开始时刻（key = run_id，'' = 主 agent；首个 reasoning_chunk 记）
   turnThinkMs: Record<string, number> // 已结算的思考耗时（key = run_id；content_chunk 记，llm_end 并入每轮指标）
+  // 已结算的首字耗时（key = run_id；首个任意 chunk 记，llm_end 并入**那一次调用**的指标）。
+  // 为什么不能只靠块上的 ttftMs：轮尾账要的是「这一段里每个 LLM 调用的平均 TTFT」，
+  // 而纯工具调用轮没有正文/思考块，块上那一份就缺了（用户 2026-11：TTFT 报出一个比整轮
+  // 墙钟还长的数 —— 那是两条尺子混用：单条块的首字 vs 整轮窗口）。
+  turnTtft: Record<string, number>
   // questions 模型→用户提问（ask_user），**每个 run 一条**（锚 = batch id）。
   //
   // 为什么是数组而不是单槽（2026-10 真机验证发现）：ask_user 等待器在后端是 Session 级
@@ -1444,6 +1450,7 @@ function emptyView(): SessionView {
     runningAgentCount: 0,
     thinkStartTs: {},
     turnThinkMs: {},
+    turnTtft: {},
     questions: [],
     release: undefined,
     pendingQueue: [],
@@ -1504,6 +1511,7 @@ function viewFields(nv: SessionView): Partial<AppState> {
     aborted: nv.aborted,
     thinkStartTs: nv.thinkStartTs,
     turnThinkMs: nv.turnThinkMs,
+    turnTtft: nv.turnTtft,
     lastLLMBlockId: nv.lastLLMBlockId,
     runningAgentCount: nv.runningAgentCount,
     questions: nv.questions,
@@ -1572,6 +1580,7 @@ function topViewFields(s: AppState): Partial<SessionView> {
     aborted: s.aborted,
     thinkStartTs: s.thinkStartTs,
     turnThinkMs: s.turnThinkMs,
+    turnTtft: s.turnTtft,
     lastLLMBlockId: s.lastLLMBlockId,
     runningAgentCount: s.runningAgentCount,
     questions: s.questions,
@@ -3493,6 +3502,7 @@ export interface AppState {
   gitHistLoading?: boolean // 会话级历史加载态镜像
   thinkStartTs: Record<string, number>
   turnThinkMs: Record<string, number>
+  turnTtft: Record<string, number>
   lastLLMBlockId?: number
   // focusedAgent 左栏树选中的子智能体（SessionView 同名字段的顶层镜像；undefined = 主会话）
   focusedAgent?: AgentFocus
@@ -5162,6 +5172,21 @@ function setAgentThinkMs(blocks: MsgBlock[], runId: string, ms: number): MsgBloc
   return blocks.map((b) =>
     b.kind === 'agent' && b.runId === runId && b.thinkMs == null ? { ...b, thinkMs: ms } : b,
   )
+}
+
+/* 首字耗时结算：**每个 LLM 调用**一次（本 run 的 llm_start → 首个任意 chunk），先记进
+   turnTtft 槽，llm_end 再并进那次调用自己的 TurnMetric。
+   为什么不能只靠块上的 ttftMs：块是「一条正文/思考行」，纯工具调用轮没有这种行却同样有
+   首字；而轮尾账要报的是「这一段里每个调用的平均 TTFT」（用户 2026-11 口径）。混用两条
+   尺子的后果实测就是「TTFT 比整轮墙钟还长」。
+   已有值不覆盖：思考模型 reasoning 先行，首个 reasoning chunk 就是这次调用的首字。
+   没有轮起点（llm_start 丢失 / 重放跳过 chunk）→ 不编数。 */
+function firstTokenTtft(v: SessionView, key: string, ts: number): Record<string, number> | undefined {
+  const map = v.turnTtft ?? {}
+  if (map[key] != null) return undefined
+  const start = v.turnStartTs?.[key]
+  if (start == null) return undefined
+  return { ...map, [key]: Math.max(0, ts - start) }
 }
 
 // 是否已存在对应子 agent 卡片（agent_start 建立后，其 LLM/流式事件按 run_id 归属该卡片）
@@ -6908,6 +6933,9 @@ export function dispatchEvent(raw: AnyEvent): void {
         // （agent_loop.go streamWithRetry 是阻塞调用，单 goroutine 循环）。
         const ts = evTs(raw) ?? Date.now()
         const turnStartTs = { ...v.turnStartTs, [runId ?? '']: ts }
+        // 新的一次调用：上一次失败尝试（重试）留下的首字不许串进这一次
+        const turnTtft = { ...v.turnTtft }
+        delete turnTtft[runId ?? '']
         if (runId && isSubAgentRun(v, runId)) {
           // A retry starts a new LLM attempt. Keep the historical count and
           // clear the transient error only when the next attempt actually starts.
@@ -6922,14 +6950,14 @@ export function dispatchEvent(raw: AnyEvent): void {
                 }
               : b,
           )
-          return setView(s, sid, { ...v, blocks, turnStartTs })
+          return setView(s, sid, { ...v, blocks, turnStartTs, turnTtft })
         }
         // 新轮起始：重置主流思考标记（中断残留的 thinkStartTs/turnThinkMs 不能串到本轮）
         const thinkStartTs = { ...v.thinkStartTs }
         const turnThinkMs = { ...v.turnThinkMs }
         delete thinkStartTs['']
         delete turnThinkMs['']
-        return setView(s, sid, { ...pushAssistant(v, raw.model as string | undefined, raw.request_id ? String(raw.request_id) : undefined, ts, runId), turnStartTs, thinkStartTs, turnThinkMs })
+        return setView(s, sid, { ...pushAssistant(v, raw.model as string | undefined, raw.request_id ? String(raw.request_id) : undefined, ts, runId), turnStartTs, turnTtft, thinkStartTs, turnThinkMs })
       })
       break
     }
@@ -6950,6 +6978,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         const thinkStartTs = { ...v.thinkStartTs }
         const ts = evTs(raw) ?? Date.now()
         if (thinkStartTs[key] == null) thinkStartTs[key] = ts // 事件时间戳 → 结算 thinkMs（重放可重建）
+        const ttf = firstTokenTtft(v, key, ts) // 本次调用的首字 → llm_end 并进该次指标
         const startClient = Date.now() // 客户端接收时刻 → 块 thinkStart（实时时钟锚点，重放不虚高）
         if (runId && isSubAgentRun(v, runId)) {
           // 子 run 的 TTFT 与主 run 同口径：本 run 的 llm_start（turnStartTs[runId]）→
@@ -6960,6 +6989,7 @@ export function dispatchEvent(raw: AnyEvent): void {
             ...v,
             blocks: appendAgentStream(v.blocks, runId, 'thinking', c, startClient, { ts, ...(ttftMs != null ? { ttftMs } : {}) }),
             thinkStartTs,
+            ...(ttf ? { turnTtft: ttf } : {}),
           })
         }
         const bid = raw.request_id ? v.reqBlock[String(raw.request_id)] : undefined
@@ -6972,7 +7002,7 @@ export function dispatchEvent(raw: AnyEvent): void {
           const ab = nv.blocks[idxT] as Extract<MsgBlock, { kind: 'assistant' }>
           nv.blocks[idxT] = { ...ab, ttftMs: ab.ttftMs ?? nv.ttftMs }
         }
-        return setView(s, sid, { ...nv, thinkStartTs })
+        return setView(s, sid, { ...nv, thinkStartTs, ...(ttf ? { turnTtft: ttf } : {}) })
       })
       break
     }
@@ -7025,6 +7055,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         // 起点/终点都用事件 timestamp（重放可重建）；缺失回退 Date.now()。
         const now = evTs(raw) ?? Date.now()
         const key = runId ?? ''
+        const ttf = firstTokenTtft(v, key, now) // 本次调用的首字 → llm_end 并进该次指标
         const started = v.thinkStartTs[key]
         const thinkMs = started != null ? now - started : undefined
         const thinkStartTs = { ...v.thinkStartTs }
@@ -7038,7 +7069,7 @@ export function dispatchEvent(raw: AnyEvent): void {
           const ttftMs = llmStart != null ? Math.max(0, now - llmStart) : undefined
           const streamed = appendAgentStream(v.blocks, runId, 'text', c, undefined, { ts: now, ...(ttftMs != null ? { ttftMs } : {}) })
           const blocks = thinkMs != null ? setAgentThinkMs(streamed, runId, thinkMs) : streamed
-          return setView(s, sid, { ...v, blocks, thinkStartTs, turnThinkMs })
+          return setView(s, sid, { ...v, blocks, thinkStartTs, turnThinkMs, ...(ttf ? { turnTtft: ttf } : {}) })
         }
         const bid = raw.request_id ? v.reqBlock[String(raw.request_id)] : undefined
         const nv = appendToAssistant(v, bid, 'text', c, undefined, runId)
@@ -7049,7 +7080,7 @@ export function dispatchEvent(raw: AnyEvent): void {
           nv.blocks[textIdx] = { ...ab, ttftMs: ab.ttftMs ?? nv.ttftMs }
         }
         const blocks = thinkMs != null ? setAssistantThinkMs(nv.blocks, bid, thinkMs) : nv.blocks
-        return setView(s, sid, { ...nv, blocks, thinkStartTs, turnThinkMs })
+        return setView(s, sid, { ...nv, blocks, thinkStartTs, turnThinkMs, ...(ttf ? { turnTtft: ttf } : {}) })
       })
       break
     }
@@ -7065,6 +7096,12 @@ export function dispatchEvent(raw: AnyEvent): void {
         // 全部基于事件 timestamp（重放可重建耗时）。
         const now = evTs(raw) ?? Date.now()
         const key = runId ?? ''
+        // 本次调用的首字耗时（chunk 侧按 run 记的槽）：一次调用一个值 —— 轮尾账再对它求平均。
+        // 缺省 = 这次调用一个 chunk 都没观测到（纯工具调用 / 重放跳过 chunk / 首字超时），
+        // 如实留空，不拿别的数顶上（否则平均 TTFT 会被一条假数据带偏）。
+        const ttftMs = v.turnTtft?.[key]
+        const turnTtft = { ...v.turnTtft }
+        delete turnTtft[key]
         const started = v.thinkStartTs[key]
         const thinkStartTs = { ...v.thinkStartTs }
         const turnThinkMs = { ...v.turnThinkMs }
@@ -7094,6 +7131,7 @@ export function dispatchEvent(raw: AnyEvent): void {
           cacheWrite: ru.CacheWrite ?? 0,
           reasoning: ru.Reasoning ?? 0,
           durMs,
+          ...(ttftMs != null ? { ttftMs } : {}),
           thinkMs,
           costUsd: cost,
           runId,
@@ -7143,7 +7181,7 @@ export function dispatchEvent(raw: AnyEvent): void {
               },
             }
           }
-          return setView(s, sid, { ...v, blocks, reqBlock, usage: g, turns, costUsd, turnStartTs, thinkStartTs, turnThinkMs })
+          return setView(s, sid, { ...v, blocks, reqBlock, usage: g, turns, costUsd, turnStartTs, thinkStartTs, turnThinkMs, turnTtft })
         }
         const bid = raw.request_id ? v.reqBlock[String(raw.request_id)] : v.lastLLMBlockId
         const idx = bid != null ? blocks.findIndex((b) => b.id === bid) : -1
@@ -7207,7 +7245,7 @@ export function dispatchEvent(raw: AnyEvent): void {
             withThink[finalIdx] = { ...ab, ttftMs: ttft, durMs, outputTokens: ru.Output ?? 0, reasoningTokens: reasoningTok, thinkingSummarized, genMs }
           }
         }
-        return setView(s, sid, { ...v, blocks: withThink, reqBlock, streaming: false, llmStartTs: undefined, turnStartTs, usage: g, turns, costUsd, thinkStartTs, turnThinkMs, ctxTokens, ctxTokensEstimated })
+        return setView(s, sid, { ...v, blocks: withThink, reqBlock, streaming: false, llmStartTs: undefined, turnStartTs, usage: g, turns, costUsd, thinkStartTs, turnThinkMs, turnTtft, ctxTokens, ctxTokensEstimated })
       })
       // LLM End：把暂存队列整队一次性推送到服务端（下一个 LLM Start 前经插话 Poll /
       // takeBatch 成批消费并回 UserInputsConsumed 确认）。幂等：仅推未推送项。
@@ -8347,9 +8385,19 @@ export function dispatchEvent(raw: AnyEvent): void {
         const finalAssistantIdx = isSub ? -1 : blocks.findLastIndex((b) =>
           b.kind === 'assistant' && !b.streaming && Boolean(b.text) && b.runId === id,
         )
+        // AgentEnd 的时刻落在**本 run 最后一条 assistant 块**（与 Go 侧
+        // lastAssistantBlockForRunLocked 同一块、同一判据）。判据比 agentDurMs 宽：
+        // 纯工具调用轮没有正文，但「最后一条回复什么时候到的」同样成立。
+        const endAssistantIdx = isSub ? -1 : blocks.findLastIndex((b) =>
+          b.kind === 'assistant' && b.runId === id,
+        )
         blocks = blocks.map((b, index) =>
-          b.kind === 'assistant' && index === finalAssistantIdx && typeof raw.duration_ms === 'number'
-            ? { ...b, agentDurMs: raw.duration_ms }
+          b.kind === 'assistant' && (index === finalAssistantIdx || index === endAssistantIdx)
+            ? {
+                ...b,
+                ...(index === endAssistantIdx ? { agentEndTs: now } : {}),
+                ...(index === finalAssistantIdx && typeof raw.duration_ms === 'number' ? { agentDurMs: raw.duration_ms } : {}),
+              }
             : b.kind === 'agent' && b.runId === id
               ? {
                   ...b,
@@ -8441,6 +8489,9 @@ export function dispatchEvent(raw: AnyEvent): void {
         const orphanStart = v.turnStartTs?.[id]
         const turnStartTs = { ...v.turnStartTs }
         delete turnStartTs[id]
+        // 首字槽同生共死：agent_end 之后不会再有本 run 的 llm_end 来消费它
+        const turnTtft = { ...v.turnTtft }
+        delete turnTtft[id]
         const turns = orphanStart != null
           ? [...v.turns, {
               model: String(raw.model || ''),
@@ -8523,6 +8574,7 @@ export function dispatchEvent(raw: AnyEvent): void {
           ...(agentDetached !== detachedNow ? { agentDetached } : {}),
           turns,
           turnStartTs,
+          turnTtft,
           runningAgentCount: countRunningAgents(blocks),
           // 主 run 结束（任何 finish_reason）即解除流式态：此前只对 abort/max_iterations
           // 复位，finish_reason=error 要等 session_run_error 才复位 —— 中间那段窗口
@@ -9487,6 +9539,7 @@ function finalizeReplayView(v: SessionView, opts?: { live?: boolean }): SessionV
     toolStartTs: {},
     thinkStartTs: {},
     turnThinkMs: {},
+    turnTtft: {},
     // 暖恢复保留待答批次（run 真的还在等这个回答）；冷恢复清空（通道随进程没了）
     questions: live ? v.questions : [],
     release: undefined,
@@ -9735,6 +9788,9 @@ function checkpointToView(cp: CheckpointView): SessionView {
           ...(b.ttft_ms != null ? { ttftMs: b.ttft_ms } : {}),
           ...(b.dur_ms != null ? { durMs: b.dur_ms } : {}),
           ...(b.agent_dur_ms != null ? { agentDurMs: b.agent_dur_ms } : {}),
+          // AgentEnd 的时刻（Go Block.AgentEndTs）：轮尾账据此写「ended 21:55:58」——
+          // 墙钟只回答「跑了多久」，回答不了「最后这条回复几点到的」。
+          ...(b.agent_end_ts != null ? { agentEndTs: b.agent_end_ts } : {}),
           // 输出速度（tokens/s）分子随 checkpoint 复原；genMs 由下面 useMemo 式的
           // 纯函数按同一口径重算（Thinking 是否流式决定分母），重放/刷新后数字不丢。
           ...(b.output_tokens != null ? { outputTokens: b.output_tokens } : {}),
@@ -10665,6 +10721,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   gitHistory: [],
   thinkStartTs: {},
   turnThinkMs: {},
+  turnTtft: {},
   lastLLMBlockId: undefined,
 
   // 启动：传 workspace = 用户选目录（全新单项目）；不传 = 持久恢复（workspace/projects 已在

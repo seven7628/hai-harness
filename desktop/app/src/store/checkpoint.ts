@@ -149,6 +149,7 @@ export interface CheckpointBlock {
   ttft_ms?: number
   dur_ms?: number
   agent_dur_ms?: number
+  agent_end_ts?: number
   /** 子 agent 卡片自己的上下文窗口（Go 侧 Block.CtxWindow） */
   ctx_window?: number
   // 输出速度（tokens/s）的分子：本轮输出 token（含 reasoning）与其中 reasoning 部分。

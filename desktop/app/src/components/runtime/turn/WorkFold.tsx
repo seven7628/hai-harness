@@ -25,7 +25,10 @@ export function WorkFold({
   const settledMs = stats.wallMs ?? stats.workedMs
   const dur = running ? '…' : durText(settledMs)
   const parts: string[] = []
-  if (stats.calls) parts.push(stats.calls + (stats.calls === 1 ? ' call' : ' calls'))
+  // 这里的 calls 是**工具调用次数**（工具块个数）：「干了多少活」。轮尾账里的 calls 是
+  // LLM 调用次数（「花了多少」）—— 两个数本来就不等，标签必须说清是哪一种，
+  // 否则同一段运行上下两行都写「calls」却给出不同的数（用户 2026-11 报障）。
+  if (stats.calls) parts.push(stats.calls + (stats.calls === 1 ? ' tool call' : ' tool calls'))
   if (stats.agents) parts.push(stats.agents + (stats.agents === 1 ? ' subagent' : ' subagents'))
   if (stats.compressions) parts.push(stats.compressions + (stats.compressions === 1 ? ' compress' : ' compresses'))
   if (stats.files) {

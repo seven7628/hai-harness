@@ -1586,7 +1586,10 @@ export default function Narrative({ viewSid, source, header, footer, density: de
     const ledgerEl = (st: TurnStats, u: TurnUsage, key?: string) => (
       <div className="rt-turn-foot" key={key}>
         <Ledger
-          calls={st.calls}
+          /* calls 是 **LLM 调用次数**（u.calls），不是工具次数：轮尾账说的是「花了多少」，
+             工具次数在轮头（Worked for … · N tool calls）。用 st.calls 会把两把尺子混用 ——
+             用户 2026-11 的口径：calls = llm 调用次数。 */
+          calls={u.calls}
           tokens={u.total}
           cacheRead={u.cacheRead}
           input={u.input}
@@ -1594,6 +1597,8 @@ export default function Narrative({ viewSid, source, header, footer, density: de
           ttftMs={u.ttftMs}
           llmMs={u.llmMs}
           outputTokens={u.output}
+          /* AgentEnd 的时刻：方便知道最后这条回复是什么时候到的（墙钟只说跑了多久） */
+          endedAt={u.agentEndTs}
         />
       </div>
     )

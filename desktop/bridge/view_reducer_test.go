@@ -1327,6 +1327,37 @@ func TestReducerMainRunAgentDurMs(t *testing.T) {
 	if as[0].DurMs != 1000 {
 		t.Fatalf("DurMs = %d, want 1000（LLM 总耗时应保持 LLMEnd 结算值）", as[0].DurMs)
 	}
+	// AgentEnd 的时刻与 DurationMS 分开落：墙钟只说「跑了多久」，轮尾账还要回答
+	// 「最后这条回复几点到的」（用户 2026-11 口径）。
+	if want := ts.Add(5 * time.Second).UnixMilli(); as[0].AgentEndTs != want {
+		t.Fatalf("AgentEndTs = %d, want %d（AgentEnd 时刻应结算到同一块）", as[0].AgentEndTs, want)
+	}
+}
+
+// TestReducerAgentEndTsWithoutDuration 旧 harness / 中断分支可能没有 DurationMS：
+// 结束时刻仍然成立，必须落块（否则轮尾账的 ended 时刻静默消失）。
+func TestReducerAgentEndTsWithoutDuration(t *testing.T) {
+	r := NewViewReducer()
+	ts := time.Now().Add(-time.Hour)
+	mustApply(t, r, evAgentStart(t, "root-1", "", "主会话", "", ts))
+	mustApply(t, r, evLLMStart(t, "root-1", "q1", "m1", ts.Add(time.Second)))
+	mustApply(t, r, evContentChunk(t, "root-1", "q1", "hi", 0, ts.Add(1500*time.Millisecond)))
+	mustApply(t, r, evLLMEnd(t, "root-1", "q1", "m1", "hi", &core.Usage{Input: 1, Output: 1}, ts.Add(2*time.Second)))
+	mustApply(t, r, &events.AgentEnd{
+		RunId: "root-1", FinishReason: core.FinishReasonAbort,
+		Timestamp: ts.Add(3 * time.Second),
+		EventType: events.AgentEndType,
+	})
+	as := blockByKind(t, r.Snapshot(), "assistant")
+	if len(as) != 1 {
+		t.Fatalf("assistant blocks = %d, want 1", len(as))
+	}
+	if want := ts.Add(3 * time.Second).UnixMilli(); as[0].AgentEndTs != want {
+		t.Fatalf("AgentEndTs = %d, want %d", as[0].AgentEndTs, want)
+	}
+	if as[0].AgentDurMs != 0 {
+		t.Fatalf("AgentDurMs = %d, want 0（没有 duration_ms 不编数）", as[0].AgentDurMs)
+	}
 }
 
 // TestReducerAgentDurMsWithNextRunStarted run A 结束（AgentEnd）时 run B 已开始：

@@ -189,6 +189,12 @@ type Block struct {
 	TtftMs     int64 `json:"ttft_ms,omitempty"`
 	DurMs      int64 `json:"dur_ms,omitempty"`
 	AgentDurMs int64 `json:"agent_dur_ms,omitempty"`
+	// AgentEndTs 本次运行 AgentEnd 的时刻（unix ms），与 AgentDurMs 同处结算、同一块。
+	// 为什么单独落一位（用户 2026-11 口径）：墙钟 `2m40s` 只说「跑了多久」，回答不了
+	// 「最后这条回复是什么时候到的」——要把它换算成时刻，得再知道 AgentStart 在几点，
+	// 而那个数在轮头、可能已被分页移出。缺 DurationMS 的旧 harness 也仍能给出结束时刻，
+	// 所以两位分开存、分开落。
+	AgentEndTs int64 `json:"agent_end_ts,omitempty"`
 
 	// assistant 本轮输出 token（llm_end 结算；Output 含 Reasoning）。渲染层据此展示
 	// 输出速度（tokens/s）——必须落库：否则刷新/重放后该行数字消失（此前仅存内存）。
@@ -3139,20 +3145,24 @@ func (r *ViewReducer) applyAgentEndLocked(e *events.AgentEnd) {
 		return
 	}
 
-	// 主 run：Agent 总耗时结算（AgentStart→AgentEnd）挂在最终 assistant 块上，
-	// 供前端「本轮 TTFT · LLM 总耗时 · Agent 总耗时」展示。LLMEnd 只结算
+	// 主 run：结束时刻 + Agent 总耗时（AgentStart→AgentEnd）都挂在最终 assistant 块上，
+	// 供前端「本轮 TTFT · LLM 总耗时 · Agent 总耗时 · ended 时刻」展示。LLMEnd 只结算
 	// DurMs（单次 LLM 调用耗时），AgentEnd.DurationMS 才是整轮运行总时长。
 	// 注意：必须按 RunID 匹配最后一条 assistant 块——多轮/后续 run 已追加新块时，
 	// lastAssistantBlockLocked（全局最后一条）会结算到后续 run 的块，本轮块漏结算
 	//（实测：run A 结束后 run B 已开始，A 的块 agent_dur_ms 恒为 None）。
-	if e.DurationMS > 0 {
-		if bid := r.lastAssistantBlockForRunLocked(e.RunId); bid != 0 {
-			if idx := r.findBlockLocked(bid); idx >= 0 && r.blocks[idx].Kind == blockKindAssistant {
-				b := r.blocks[idx]
-				b.AgentDurMs = e.DurationMS
-				r.blocks[idx] = b
+	if bid := r.lastAssistantBlockForRunLocked(e.RunId); bid != 0 {
+		if idx := r.findBlockLocked(bid); idx >= 0 && r.blocks[idx].Kind == blockKindAssistant {
+			b := r.blocks[idx]
+			if endTs := millis(now); endTs > 0 && b.AgentEndTs != endTs {
+				b.AgentEndTs = endTs
 				r.markBlockDirty(b.ID)
 			}
+			if e.DurationMS > 0 {
+				b.AgentDurMs = e.DurationMS
+				r.markBlockDirty(b.ID)
+			}
+			r.blocks[idx] = b
 		}
 	}
 

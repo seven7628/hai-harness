@@ -239,12 +239,12 @@ export function RuntimeLab() {
       </div>
 
       <div style={row}>
-        <span style={lab}>ledger · rest / hover(tap) · 4 facts + 3 timings</span>
+        <span style={lab}>ledger · rest（4 facts + ended）/ hover(tap)（avg TTFT + LLM + tok/s）</span>
         <Ledger calls={10} tokens={4746407} cacheRead={4731008} input={4736569}
-          wallMs={249000} ttftMs={3306} llmMs={118400} outputTokens={9838} />
-        <Ledger calls={1} tokens={833719} cacheRead={827136} input={830616} wallMs={31000} />
+          wallMs={249000} ttftMs={3306} llmMs={118400} outputTokens={9838} endedAt={Date.now()} />
+        <Ledger calls={1} tokens={833719} cacheRead={827136} input={830616} wallMs={31000} ttftMs={1204} />
         <span style={{ font: '400 10px/1.4 var(--font-mono)', color: 'var(--ink-3)' }}>
-          第二行没有计时字段 → 不渲染展开（宁缺勿造）
+          没有 TTFT / LLM / tok/s → 不渲染展开（宁缺勿造）；第二次调用是单次调用，标签就是 TTFT
         </span>
       </div>
 
