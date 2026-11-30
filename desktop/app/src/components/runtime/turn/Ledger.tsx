@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { cacheHit } from '../../../lib/cache'
 import { fmtDuration } from '../../../lib/duration'
 import { fmtClock } from '../../ui'
 import './ledger.css'
@@ -13,7 +14,8 @@ import './ledger.css'
    口径（用户 2026-11，与 selectTurns.turnUsage 的注释同一份契约）：
    · calls   = LLM 调用次数（不是工具次数 —— 工具次数在轮头「N tool calls」）
    · tokens  = AgentStart→AgentEnd 的 tokens 总量
-   · cache   = cacheRead / input
+   · cache   = cacheRead / input（分母是总输入，含命中与写入；与状态栏/ctx 面板同一实现，
+               见 lib/cache —— 无数据显示 —，网关把 input 报成未命中时夹到 100 并在悬停说明）
    · turn    = AgentEnd.DurationMS（真墙钟，不是可归因片段之和）
    · ended   = AgentEnd 的时刻：墙钟只说「跑了多久」，回答不了「回复几点到的」
    · TTFT    = 每次调用首字耗时的**平均**（含工具调用轮：那一轮的首字是 tool_call 增量，
@@ -29,6 +31,7 @@ export function Ledger({
   calls,
   tokens,
   cacheRead,
+  cacheWrite = 0,
   input,
   wallMs,
   ttftMs,
@@ -43,6 +46,8 @@ export function Ledger({
   calls: number
   tokens: number
   cacheRead: number
+  /** 本轮写入缓存量（Anthropic；其余协议 0）：区分「没命中」与「刚整段重写缓存」 */
+  cacheWrite?: number
   input: number
   wallMs: number
   /** 每次调用首字耗时的平均（见 TurnUsage.ttftMs） */
@@ -56,24 +61,38 @@ export function Ledger({
   /** AgentEnd 的时刻（unix ms）：最后这条回复是什么时候到的 */
   endedAt?: number
   /** 每次调用的账（tokens 的悬停明细：工具调用轮也吃 token，加总之外要能核对） */
-  perCall?: readonly { input: number; output: number; durMs?: number; ttftMs?: number }[]
+  perCall?: readonly { input: number; output: number; cacheRead?: number; cacheWrite?: number; durMs?: number; ttftMs?: number }[]
 }) {
   const [open, setOpen] = useState(false)
   const fact = (v: string | number, k: string) => (<><b>{v}</b> {k}</>)
-  const hit = input ? ((cacheRead / input) * 100).toFixed(1) + '%' : '\u2014'
+  // 命中率走唯一实现（lib/cache）：无数据 ≠ 命中 0%；cacheRead > input 的网关计数异常
+  // 不输出 >100 的数，但要能在这里说明（口径见该文件头）。
+  const hit = cacheHit(cacheRead, input)
+  const hitText = hit.pct != null ? hit.pct.toFixed(1) + '%' : '\u2014'
   // a short turn is not "0.01M tokens": scale the unit, never print noise
   const tokText = (n: number) => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M'
     : n >= 1e3 ? Math.round(n / 1e3) + 'k'
     : String(Math.round(n))
+  // 命中率的悬停：分子/分母摊开（一个百分比永远说不清「这轮为什么掉下来」），
+  // 写入量与异常计数也写在这里 —— 排查缓存时就靠这三行。
+  const hitTip = [
+    `cacheRead ${tokText(cacheRead)} / input ${tokText(input)}（分母是总输入：含命中与写入）`,
+    cacheWrite > 0 ? `本轮写入缓存 ${tokText(cacheWrite)} —— 命中低 + 大额写入 = 前缀被重写，不是「缓存没生效」` : '',
+    hit.overInput ? '上游把 input 报得比 cacheRead 还小（计数异常）—— 命中率按 100% 显示' : '',
+  ].filter(Boolean).join('\n')
   // 每次 LLM 调用一行（悬停 tokens 看）：calls 里有几次是工具调用轮、各自吃多少 —— 用户
   // 2026-11 的疑问「function_call 那一轮的 tokens 算进去了吗」应该能当场核对，而不是靠加总相信。
   const detail = perCall && perCall.length
     ? [
       '每次 LLM 调用（含工具调用轮）',
-      ...perCall.map((c, i) =>
-        `#${i + 1} in ${tokText(c.input)} / out ${tokText(c.output)}`
-        + (c.ttftMs ? ` · TTFT ${fmtDuration(c.ttftMs)}` : '')
-        + (c.durMs ? ` · ${fmtDuration(c.durMs)}` : '')),
+      ...perCall.map((c, i) => {
+        const ch = cacheHit(c.cacheRead, c.input)
+        return `#${i + 1} in ${tokText(c.input)} / out ${tokText(c.output)}`
+          + ` · cache ${ch.pct != null ? ch.pct.toFixed(1) + '%' : '\u2014'}`
+          + (c.cacheWrite ? ` +write ${tokText(c.cacheWrite)}` : '')
+          + (c.ttftMs ? ` · TTFT ${fmtDuration(c.ttftMs)}` : '')
+          + (c.durMs ? ` · ${fmtDuration(c.durMs)}` : '')
+      }),
     ].join('\n')
     : undefined
   // tok/s 的分子是这一段所有调用的输出（Output 含 Reasoning），分母是**生成窗口**
@@ -122,7 +141,7 @@ export function Ledger({
     >
       {fact(calls, calls === 1 ? 'call' : 'calls')}
       {' \u00b7 '}<span title={detail}><b>{tokText(tokens)}</b> tokens</span>
-      {' \u00b7 '}{fact(hit, 'cache')}
+      {' \u00b7 '}<span title={hitTip}><b>{hitText}</b> cache</span>
       {' \u00b7 '}{fact(fmtDuration(wallMs), 'turn')}
       {endedAt ? (
         <>

@@ -141,6 +141,7 @@
     "test:media-stage": "esbuild src/lib/mediaStage-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/media-stage.test.cjs && node --test /tmp/media-stage.test.cjs",
     "test:fs-ops": "esbuild electron/fs-ops.test.ts --bundle --platform=node --format=cjs --outfile=/tmp/fs-ops.test.cjs && node --test /tmp/fs-ops.test.cjs",
     "test:duration": "esbuild src/lib/duration-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/duration.test.cjs && node --test /tmp/duration.test.cjs",
+    "test:cache": "esbuild src/lib/cache-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/cache.test.cjs && node --test /tmp/cache.test.cjs",
     "test:codemode-nested": "esbuild src/lib/codemodeNested-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/codemode-nested.test.cjs --loader:.png=dataurl --loader:.svg=dataurl --loader:.md=text && node --test /tmp/codemode-nested.test.cjs",
     "e2e:codemode-row": "node e2e/verify_codemode_row.mjs",
     "e2e:clipboard": "node e2e/verify_clipboard_copy.mjs",

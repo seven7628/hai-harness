@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ClipboardEvent as ReactClipboardEvent, DragEvent as ReactDragEvent } from 'react'
+import { cacheHit } from '../lib/cache'
 import { ctxEstimatedOf, ctxTokensOf, ctxWindowOf } from '../lib/ctxScope'
 import { useAppStore, modelWindowOf, QUEUE_CAP, queuedText, queuedHasAttach, modelSupportsImage, inputTypesForProvider, BUILTIN_SLASH, mainRunActive, isSubAgentRun, agentQueueKey } from '../store/useAppStore'
 import type { QueuedContent } from '../store/useAppStore'
@@ -367,7 +368,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   //  · 会话累计   = 会话累计 cacheRead/input（= 状态栏「缓存」同一个数）
   //    —— 含全部历史轮次，会被「早期冷启动轮 / 缓存过期轮 / 子 agent 冷前缀 / 曾用不支持
   //       缓存的模型」拉低，因此可能远低于当前上下文的命中率（用户反馈的「不对」即此）。
-  const sessionCachePct = usage.input > 0 ? (usage.cacheRead / usage.input) * 100 : undefined
+  // 两个口径都走唯一实现（lib/cache）：无数据 undefined、异常计数夹到 100（不输出 >100%）
+  const sessionCachePct = cacheHit(usage.cacheRead, usage.input).pct
   // 本轮写入缓存量（最近一轮主 agent 调用 cache_write；与命中率同一条 turn 数据源）——
   // 诊断「缓存没命中」时它与命中率配对看：命中 0 + 写入=整段上下文 ⇒ 前缀被重写。
   const ctxCacheWrite = (() => {
@@ -382,7 +384,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     for (let i = turns.length - 1; i >= 0; i--) {
       const tn = turns[i]
       if (activeView && isSubAgentRun(activeView, tn.runId ?? '')) continue // 子 agent 轮不属于「当前上下文」
-      return tn.input > 0 ? (tn.cacheRead / tn.input) * 100 : undefined
+      return cacheHit(tn.cacheRead, tn.input).pct
     }
     return undefined
   })()

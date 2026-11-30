@@ -1,0 +1,41 @@
+// cache-test.ts —— 缓存命中率的唯一实现（展示层四个面共用）。
+//
+// 锁三件事：口径 = cacheRead / input（input 已含命中/写入）；无数据 ≠ 命中 0；
+// 上游计数异常（cacheRead > input）不输出 >100 的数，但要能被上层标出来。
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { cacheHit } from './cache'
+
+test('命中率 = cacheRead / input（input 含命中与写入）', () => {
+  // 真实一轮：in 166,201 / cacheRead 164,608 → 99.04%
+  const r = cacheHit(164_608, 166_201)
+  assert.equal(r.pct?.toFixed(2), '99.04')
+  assert.equal(r.overInput, false)
+})
+
+test('无数据 ≠ 命中 0%：input 为 0 时不给数', () => {
+  assert.deepEqual(cacheHit(0, 0), { overInput: false })
+  assert.equal(cacheHit(undefined, undefined).pct, undefined)
+})
+
+test('cacheRead 为 0 是「真的没命中」，不是没数据', () => {
+  assert.equal(cacheHit(0, 1000).pct, 0)
+})
+
+test('上游把 input 报成未命中（cacheRead > input）：夹到 100 并报异常', () => {
+  const r = cacheHit(1200, 1000)
+  assert.equal(r.pct, 100, '不能输出 120% 这种命中率')
+  assert.equal(r.overInput, true, '异常要能被上层说明，不能静默')
+})
+
+test('浮点擦边不算异常', () => {
+  const r = cacheHit(1000, 1000)
+  assert.equal(r.pct, 100)
+  assert.equal(r.overInput, false)
+})
+
+test('非法输入不产出 NaN', () => {
+  assert.equal(cacheHit(Number.NaN, 100).pct, 0)
+  assert.equal(cacheHit(100, Number.NaN).pct, undefined)
+  assert.equal(cacheHit(-5, 100).pct, 0, '负数按 0（上游计数漂移）')
+})

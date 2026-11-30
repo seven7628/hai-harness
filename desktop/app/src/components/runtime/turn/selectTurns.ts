@@ -47,6 +47,9 @@ export interface TurnUsage {
   input: number
   output: number
   cacheRead: number
+  /** 本轮写入缓存量（Anthropic cache_creation；其余协议恒 0）——「0% 命中」与
+      「0% 命中但刚整段重写缓存」是两件事，展示层靠它区分。 */
+  cacheWrite: number
   reasoning: number
   total: number
   /** LLM 调用次数（llm_end 一条 = 一次；含没有正文的纯工具调用轮）。 */
@@ -74,6 +77,10 @@ export interface TurnUsage {
 export interface TurnCallCost {
   input: number
   output: number
+  /** 这一次调用的缓存命中量（分母是它自己的 input：命中率逐轮看才有意义 ——
+      一轮整段 miss 会被聚合值稀释掉） */
+  cacheRead: number
+  cacheWrite: number
   durMs?: number
   ttftMs?: number
 }
@@ -262,7 +269,7 @@ export function turnUsage(
   turn.items.forEach((b) => {
     if (b.kind === 'assistant' && b.runId && (!only || only.has(b.runId))) runs.add(b.runId)
   })
-  const u: TurnUsage = { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0, calls: 0, llmMs: 0, genMs: 0, ttftN: 0, perCall: [], matched: false }
+  const u: TurnUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0, calls: 0, llmMs: 0, genMs: 0, ttftN: 0, perCall: [], matched: false }
   if (!metrics || !runs.size) return u
   let ttftSum = 0
   let ttftN = 0
@@ -273,6 +280,7 @@ export function turnUsage(
     u.input += m.input || 0
     u.output += m.output || 0
     u.cacheRead += m.cacheRead || 0
+    u.cacheWrite += m.cacheWrite || 0
     u.reasoning += m.reasoning || 0
     u.llmMs += m.durMs || 0
     // 生成窗口 = 这次调用的耗时 − 首字等待。首字等待不是生成：一轮「14.6s 里 14.06s 在等
@@ -285,6 +293,8 @@ export function turnUsage(
     u.perCall.push({
       input: m.input || 0,
       output: m.output || 0,
+      cacheRead: m.cacheRead || 0,
+      cacheWrite: m.cacheWrite || 0,
       ...(m.durMs ? { durMs: m.durMs } : {}),
       ...(m.ttftMs ? { ttftMs: m.ttftMs } : {}),
     })

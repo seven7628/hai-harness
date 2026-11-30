@@ -254,7 +254,7 @@ test('轮尾账：calls 数的是 LLM 调用，TTFT 取各次调用的平均', (
   assert.equal(u.llmMs, 9000, 'LLM 耗时 = 这几次调用各自的耗时之和')
   assert.equal(u.total, 6600, 'tokens = AgentStart→AgentEnd 的总量（Σ input + output）')
   assert.equal(u.perCall.length, 3, '每次调用一行账（tokens 悬停明细）')
-  assert.deepEqual(u.perCall[0], { input: 1000, output: 100, durMs: 2000, ttftMs: 1200 })
+  assert.deepEqual(u.perCall[0], { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0, durMs: 2000, ttftMs: 1200 })
 })
 
 // 工具调用轮的首字是 tool_call 增量（没有正文/思考 chunk）：以前客户端根本看不见它，
@@ -282,6 +282,27 @@ test('工具调用轮也有 TTFT：平均覆盖每一次调用（含 function_ca
   // 输出速度的分母：生成窗口 = Σ(耗时 − 首字)。末轮 14.64s 里 14.06s 在等首字 —— 那一轮
   // 的生成窗口只有 0.58s，拿 LLM 总耗时当分母会把速度读成十几（用户 2026-11 的疑问）。
   assert.equal(u.genMs, 5_190 + 11_750 + 11_360 + 580, '生成窗口逐轮扣掉首字等待')
+})
+
+// —— 缓存命中（用户 2026-11 让「仔细确认缓存命中相关处理」）——
+//
+// 分母是**总输入**（含命中与写入），分子只有 cacheRead；写入量单独归集（Anthropic）。
+// 逐轮明细要能看出「哪一轮整段 miss」—— 聚合值会把一轮的 5% 稀释成好看的数。
+test('轮尾账：缓存命中按总输入算，逐轮明细带自己的命中与写入', () => {
+  const blocks: MsgBlock[] = [user(1), withRun(assistant(2, '结论'), 'r1')]
+  const turn = selectTurns(blocks)[0]
+  const u = turnUsage(turn, [
+    // 两轮：一轮 99% 命中，一轮整段 miss（真实 session 里就出现过 8,576/166,545）
+    { ...metric('r1', 166_201, 140, 6_340, 900), cacheRead: 164_608 },
+    { ...metric('r1', 166_545, 777, 38_550, 26_800), cacheRead: 8_576, cacheWrite: 7_900 },
+    metric('sub-1', 999, 9, 100), // 子 run 不算
+  ])
+  assert.equal(u.input, 166_201 + 166_545, '分母 = 这一段自己的总输入')
+  assert.equal(u.cacheRead, 164_608 + 8_576)
+  assert.equal(u.cacheWrite, 7_900, '写入量单独归集（不是命中）')
+  assert.equal(u.perCall.length, 2)
+  assert.equal(u.perCall[0].cacheRead, 164_608)
+  assert.equal(u.perCall[1].cacheWrite, 7_900, '逐轮写入：命中低 + 大额写入 = 前缀被重写')
 })
 
 test('tok/s 的分母是生成窗口：摘要化思考的轮次不减首字', () => {

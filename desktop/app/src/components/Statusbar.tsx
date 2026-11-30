@@ -1,5 +1,6 @@
 import { useAppStore, modelWindowOf } from '../store/useAppStore'
 import { ctxTokensOf, ctxWindowOf } from '../lib/ctxScope'
+import { cacheHit } from '../lib/cache'
 import { fmtTokens, fmtUsd } from './ui'
 import { useT } from '../i18n'
 
@@ -27,7 +28,10 @@ export default function Statusbar() {
   const window = modelWindowOf(settings, model, contextWindow) // 分母优先 harness 上报（问题六）
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : undefined
   const totalTokens = usage.input + usage.output
-  const cachePct = usage.input > 0 ? ((usage.cacheRead / usage.input) * 100).toFixed(2) : '0.00'
+  // 命中率：与轮尾账/ctx 面板同一实现（lib/cache）。无数据写「—」，不写 0.00% ——
+  // 「没有数据」和「缓存完全没命中」是两件事。
+  const hit = cacheHit(usage.cacheRead, usage.input)
+  const cachePct = hit.pct != null ? hit.pct.toFixed(2) : '\u2014'
   // 悬停明细：命中/输入/写入三件套（写入只有 Anthropic 协议会上报，其余协议恒 0）。
   // 命中率是比例，写入量才是「前缀是否被整段重写」的直接证据 —— 排查缓存问题时按它看。
   // 1h 档写入量（2026-09-23 补齐维度）：Anthropic 长缓存独有 —— 5m/1h 两种缓存规模的
@@ -48,7 +52,7 @@ export default function Statusbar() {
       <span className="sb-turns">{t('status.turns')} <span className="mono">{Math.max(turnsTotal, turns.length)}</span></span>
       <span className="sb-io">in/out <span className="mono" style={{ color: 'var(--text-2)' }}>{fmtTokens(usage.input)}/{fmtTokens(usage.output)}</span></span>
       <span className="sb-total">total <span className="mono">{fmtTokens(totalTokens)}</span></span>
-      <span className="sb-cache" title={cacheTitle}>{t('status.cache')} <span style={{ color: 'var(--success)' }}>{cachePct}%</span></span>
+      <span className="sb-cache" title={cacheTitle}>{t('status.cache')} <span style={{ color: 'var(--success)' }}>{hit.pct != null ? cachePct + '%' : cachePct}</span></span>
       <span className="sb-ctx">ctx <span style={{ color: 'var(--running)' }}>{fmtTokens(ctxTokens ?? 0)}/{fmtTokens(window)}</span></span>
       <span className="sb-cost">cost <span style={{ color: 'var(--warning)' }}>{fmtUsd(costUsd)}</span></span>
       <span
