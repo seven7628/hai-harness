@@ -54,3 +54,73 @@
   flex: 1 1 auto;
   min-height: 0;
 }
+/* 「Ask HAI → 用哪个会话聊」：模态里的一列去处。
+   每一行 = 去哪 + 会发生什么（两行文案），选中态用 accent 侧边条，不靠颜色单独编码。 */
+.ask-target {
+  min-width: 420px;
+  max-width: 520px;
+}
+
+.ask-target-list {
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.ask-target-opt {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  padding: 9px 11px;
+  text-align: left;
+  color: var(--ink);
+  font: 12px/1.5 var(--font-ui);
+  background: var(--paper-2);
+  border: 1px solid var(--ink-line);
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 140ms var(--ease), border-color 140ms var(--ease), transform 140ms var(--ease);
+}
+
+.ask-target-opt:hover {
+  background: var(--paper-3);
+  border-color: var(--ink-line-2);
+}
+
+.ask-target-opt:active {
+  transform: translateY(1px);
+}
+
+.ask-target-opt:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.ask-target-opt:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.ask-target-label {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ask-target-name {
+  max-width: 260px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--ink-2);
+  font-weight: 400;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.ask-target-hint {
+  color: var(--ink-3);
+  font-size: 11px;
+}

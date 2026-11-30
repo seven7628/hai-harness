@@ -115,8 +115,20 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   `wake.deliver` 应答里的 `session`（它据此 handOver）—— 所以 `WakeResult.Session` 必须回填：
   adapter 走 `ArtifactSessionAdopter`（bridge 的 `AdoptArtifactSession` → `Service.EnsureForced`）开一个
   产物专属会话接住，并 `DropQueued` 摘掉 owner 队列里的副本。开不出来就保持 queued 并报事件，绝不静默。
-- 用户显式切换：`platform_session_pick {artifact_id, mode: artifact|owner}`（产物标签右键菜单），
-  两个方向都靠 `Artifact{action:"adopt"}` 把 owner 写成目标会话。
+- 用户显式切换：`platform_session_pick {artifact_id, mode}`（产物标签右键菜单 / Ask HAI 选择器），
+  `artifact`（复用专属会话）、`owner`（回到产出它的会话）、`session`（认领 payload.session_id
+  那个已有会话）。三条都靠 `Artifact{action:"adopt"}` 写 owner；**产物不绑定死一个会话** ——
+  宿主绝不自动替用户切会话，只给选择器。**没有 `artifact-new`**：产物专属会话是唯一绑定
+  （一个产物一条 registry 记录），"基于产物再新建"会把旧会话解绑、聊天从 UI 里消失。
+- **Shell 的 Ask HAI / Start a session 是「请宿主接住这次对话」，不是 Shell 自己能完成的事**：
+  `open_session`（Ask HAI 按钮）/ `new_session`（空产物页）→ `platform_event{type:"session", action}`，
+  `comment_summon` → `platform_event{type:"ask"}`。Shell 只给**意图**（open_session 给 session id，
+  new_session 只给 prompt），`session`/`workspace` 由 bridge 按 record.owner（退到产物专属会话）
+  补齐。IPC 里 `switch(type)` 漏一个 case 的后果不是报错而是**静默丢弃**——用户看到的就是
+  「Ask HAI 点了没反应」，且与产物类型无关。
+  **`action=open` 不得自动切会话**：产物不是只能绑一个会话，渲染层弹 `AskTargetDialog`
+  （就在当前会话问 / 新建(基于项目|基于产物会话) / 原会话 / 产物会话）让人自己选；只有
+  `action=new`（用户点的是"开会话"）才建会话。
 
 ## 6. Verification map
 

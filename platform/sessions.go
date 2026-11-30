@@ -497,6 +497,28 @@ func (s *Service) Adopt(ctx context.Context, key, sessionID string) error {
 	return nil
 }
 
+// AdoptHandle 把一个**已知句柄**的会话认领成产物 owner（daemon 的 Artifact adopt）。
+//
+// 与 Adopt 的差别只有一处：不要求 registry 里有条目。项目会话按设计就**不能**进 registry
+// （Ensure 只认 registry，绑进去会让后续投递走产物运行时 → 同名幽灵会话，见 ensure 的注释），
+// 而用户明确要「把我的项目会话设为这个产物的对话会话」时，唯一合法动作就是 adopt。
+func (s *Service) AdoptHandle(ctx context.Context, key string, h SessionHandle) error {
+	if strings.TrimSpace(key) == "" {
+		return &Error{Code: CodeInvalidArg, Msg: "AdoptHandle: empty key"}
+	}
+	if strings.TrimSpace(h.ID) == "" {
+		return &Error{Code: CodeInvalidArg, Msg: "AdoptHandle: empty session"}
+	}
+	if s.opts.Client == nil {
+		return &Error{Code: CodeDown, Msg: "adopt: platform client is nil"}
+	}
+	if err := s.adopt(ctx, key, h); err != nil {
+		return err
+	}
+	s.markInjected(h.ID, key)
+	return nil
+}
+
 // ---------------- 句柄 ----------------
 
 // Track 登记一个已存在的产物会话（不 attach）。workspace 可从 registry 补。

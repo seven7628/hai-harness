@@ -198,6 +198,163 @@ func TestPlatformEventShape(t *testing.T) {
 	}
 }
 
+// TestPlatformChatEventCarriesTarget：Shell 的 Ask HAI（open_session）/「Start a session」
+// （new_session）事件必须带着「投给谁」出门 —— 宿主补 ArtifactID + Session + Workspace。
+//
+// 历史（2026-12 用户报「Ask HAI 点了没反应」，所有产物类型通用）：adapter 收到了事件，
+// Electron 的 ipc 又把它按「不认识的 type」丢掉，于是什么都没发生；即使不丢，Shell 给的
+// 也只有 session id —— renderer 拿它去**当前**工作区 new_session 会造一个同名空会话。
+func TestPlatformChatEventCarriesTarget(t *testing.T) {
+	m, buf := testManager(t)
+	w := newPlatformTestWire(t, m)
+	// 产物 record：owner 是一个项目会话（最常见的情形）。
+	dir := filepath.Join(w.home, "artifacts")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	rec := `{"id":"art_x","root":"/tmp/art-x","project":"/ws/proj","owner":{"session":"s_owner","harness":"HAI"}}`
+	if err := os.WriteFile(filepath.Join(dir, "art_x.json"), []byte(rec), 0o600); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	w.adapter.Views().Add(platform.ViewEntry{ViewID: "v1", ArtifactID: "art_x"})
+
+	// ① open_session：Shell 给了 session，但不知道它在哪个工作区 → 用 record 的 project。
+	m.emitPlatformEvent(platform.PlatformEvent{
+		Type: platform.EventSession, ViewID: "v1", Action: platform.SessionOpen,
+		Session: "s_owner", Harness: "HAI",
+	})
+	lines := readLines(buf)
+	if len(lines) != 1 {
+		t.Fatalf("lines=%v, want 1", lines)
+	}
+	data, _ := lines[0]["data"].(map[string]any)
+	if data["action"] != platform.SessionOpen || data["artifactId"] != "art_x" {
+		t.Fatalf("session 事件缺 action/artifactId: %v", data)
+	}
+	if data["session"] != "s_owner" || data["workspace"] != "/ws/proj" {
+		t.Fatalf("session 事件缺 session/workspace: %v", data)
+	}
+
+	// ② new_session：Shell 只知道 prompt → owner 与工作区都由宿主补。
+	buf.Reset()
+	m.emitPlatformEvent(platform.PlatformEvent{
+		Type: platform.EventSession, ViewID: "v1", Action: platform.SessionNew, Prompt: "Take over artifact",
+	})
+	data, _ = readLines(buf)[0]["data"].(map[string]any)
+	if data["prompt"] != "Take over artifact" || data["session"] != "s_owner" || data["workspace"] != "/ws/proj" {
+		t.Fatalf("new_session 事件缺 prompt/session/workspace: %v", data)
+	}
+
+	// ③ comment_summon（ask）：同样落到 owner 会话。
+	buf.Reset()
+	m.emitPlatformEvent(platform.PlatformEvent{Type: platform.EventAsk, ViewID: "v1", Text: "改一下标题"})
+	data, _ = readLines(buf)[0]["data"].(map[string]any)
+	if data["text"] != "改一下标题" || data["session"] != "s_owner" || data["workspace"] != "/ws/proj" {
+		t.Fatalf("ask 事件缺 text/session/workspace: %v", data)
+	}
+
+	// ④ 没有 owner 的产物：退到 registry 里的产物专属会话，工作区是产物根。
+	rec2 := `{"id":"art_y","root":"/tmp/art-y"}`
+	if err := os.WriteFile(filepath.Join(dir, "art_y.json"), []byte(rec2), 0o600); err != nil {
+		t.Fatalf("record 2: %v", err)
+	}
+	if err := w.registry.Put(platform.Item{
+		ArtifactID: "art_y", Key: platform.ArtifactKeyOf("art_y"), SessionID: "s_art", Root: "/tmp/art-y",
+	}); err != nil {
+		t.Fatalf("registry put: %v", err)
+	}
+	w.adapter.Views().Add(platform.ViewEntry{ViewID: "v2", ArtifactID: "art_y"})
+	buf.Reset()
+	m.emitPlatformEvent(platform.PlatformEvent{Type: platform.EventAsk, ViewID: "v2", Text: "看这里"})
+	data, _ = readLines(buf)[0]["data"].(map[string]any)
+	if data["session"] != "s_art" || data["workspace"] != "/tmp/art-y" {
+		t.Fatalf("无 owner 的产物应退到产物专属会话: %v", data)
+	}
+}
+
+// TestPlatformSessionPickSessionModeGuards：mode=session 是「把这个已有会话认领成产物的
+// 对话会话」（项目会话不进 registry，见 Service.AdoptHandle）。没有 daemon 时 adopt 必然
+// 失败 —— 这里钉的是**守卫**：认不出的会话必须 not_found，绝不能交给 new_session
+// 去造一个同名空会话（那正是「Ask HAI 点开一个空对话」的形态）。
+func TestPlatformSessionPickSessionModeGuards(t *testing.T) {
+	m, buf := testManager(t)
+	_ = newPlatformTestWire(t, m)
+	ws := m.runtime(t.TempDir())
+	bs, err := m.createIn(ws, "s-ask-pick", "", sessionOpts{})
+	if err != nil {
+		t.Fatalf("createIn: %v", err)
+	}
+
+	m.dispatch(cmd(91, string(cmdPlatformSessionPick), map[string]any{
+		"artifact_id": "art_pick09", "mode": "session", "session_id": "s-nope",
+	}))
+	resp := firstCommandResponse(readLines(buf))
+	if resp == nil || resp["ok"] == true {
+		t.Fatalf("未知会话必须失败: %v", resp)
+	}
+	if code, _ := resp["code"].(string); code != string(platform.CodeNotFound) {
+		t.Fatalf("code = %q, want %q", code, platform.CodeNotFound)
+	}
+
+	// 真实会话要能过守卫（再往下就是 attach/adopt；没有 daemon ⇒ PLATFORM_DOWN）。
+	m.dispatch(cmd(92, string(cmdPlatformSessionPick), map[string]any{
+		"artifact_id": "art_pick09", "mode": "session", "session_id": bs.id,
+	}))
+	resp = firstCommandResponse(readLines(buf))
+	if resp == nil || resp["ok"] == true {
+		t.Fatalf("无 daemon 时 attach 必然失败（不是守卫失败）: %v", resp)
+	}
+	if code, _ := resp["code"].(string); code != string(platform.CodeDown) {
+		t.Fatalf("code = %q, want %q（说明守卫把真实会话判死了）", code, platform.CodeDown)
+	}
+}
+
+// TestPlatformSessionPickArtifactIsUniqueBinding：产物专属会话是**唯一绑定**。
+// mode=artifact 必须复用 registry 里那个会话，绝不"基于产物再新建一个"——那会把旧会话
+// 解绑、聊天从 UI 里消失（2026-12 用户明确：基于产物不允许新建会话）。
+func TestPlatformSessionPickArtifactIsUniqueBinding(t *testing.T) {
+	m, buf := testManager(t)
+	w := newPlatformTestWire(t, m)
+	root := t.TempDir()
+	seedArtifactRecord(t, w.home, "art_uniq01", root, "唯一绑定")
+
+	pick := func(id int) string {
+		t.Helper()
+		m.dispatch(cmd(id, string(cmdPlatformSessionPick), map[string]any{
+			"artifact_id": "art_uniq01", "mode": "artifact",
+		}))
+		resp := firstCommandResponse(readLines(buf))
+		if resp == nil || resp["ok"] != true {
+			t.Fatalf("artifact = %v", resp)
+		}
+		data, _ := resp["data"].(map[string]any)
+		sid, _ := data["session_id"].(string)
+		return sid
+	}
+	first := pick(93)
+	if first == "" {
+		t.Fatal("artifact 模式没建出产物会话")
+	}
+	second := pick(94)
+	if second != first {
+		t.Fatalf("产物专属会话必须唯一：first=%q second=%q", first, second)
+	}
+	if it, ok := w.registry.ByArtifact("art_uniq01"); !ok || it.SessionID != first {
+		t.Fatalf("registry 绑定 = %+v, want %q", it, first)
+	}
+	// 不认识的 mode 一律拒绝（不要把 artifact-new 这类值静默降级成别的语义）。
+	m.dispatch(cmd(95, string(cmdPlatformSessionPick), map[string]any{
+		"artifact_id": "art_uniq01", "mode": "artifact-new",
+	}))
+	resp := firstCommandResponse(readLines(buf))
+	if resp == nil || resp["ok"] == true {
+		t.Fatalf("artifact-new 必须被拒绝（唯一绑定）: %v", resp)
+	}
+	if code, _ := resp["code"].(string); code != string(platform.CodeInvalidArg) {
+		t.Fatalf("code = %q, want %q", code, platform.CodeInvalidArg)
+	}
+}
+
 // TestPlatformWireEmitNonBlocking：Emit 队列满时必须丢弃而不是阻塞 adapter 读循环。
 func TestPlatformWireEmitNonBlocking(t *testing.T) {
 	w := &platformWire{events: make(chan platform.PlatformEvent, 1)}

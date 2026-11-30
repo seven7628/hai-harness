@@ -381,6 +381,148 @@ func (m *manager) attachArtifactOwner(ctx context.Context, artifactID string) st
 	return owner
 }
 
+// enrichPlatformChatEvent 给 Shell「请宿主接住这次对话」的事件补上只有宿主知道的两件事：
+//
+//	ArtifactID —— view 注册表里这个 view 打开的是哪个产物；
+//	Session / Workspace —— 这个产物该投给谁、在哪个工作区（record.owner；没有 owner 退到
+//	                       产物专属会话；仍认不出就留空，让渲染层把话说清楚）。
+//
+// 为什么必须在宿主这一侧补：Shell 只发意图（open_session / new_session / comment_summon），
+// 它不知道 owner 在哪个工作区、owner 是否还活着。渲染层若拿 session id 去**当前**工作区
+// new_session，bridge 会为不存在的 id 造一个同名空会话 ——「Ask HAI 点了没反应」就变成
+// 「点开了一个空对话」，两种都是静默失效（2026-12 用户报，所有产物类型通用，不只白板）。
+func (m *manager) enrichPlatformChatEvent(ev *platform.PlatformEvent) {
+	if m == nil || ev == nil {
+		return
+	}
+	if ev.Type != platform.EventSession && ev.Type != platform.EventAsk {
+		return
+	}
+	w := m.platformWire()
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	adapter := w.adapter
+	svc := w.service
+	w.mu.Unlock()
+	if ev.ViewID != "" && adapter != nil {
+		if v, ok := adapter.Views().Get(ev.ViewID); ok {
+			if ev.ArtifactID == "" {
+				ev.ArtifactID = v.ArtifactID
+			}
+			// 标题只用于选择器/提示里给人看（Shell 的消息里没有产物标题）。
+			if ev.Title == "" {
+				ev.Title = v.Title
+			}
+		}
+	}
+	// Shell 指名了会话（open_session）：先认这个会话在工作区里的位置。
+	if ev.Workspace == "" && ev.Session != "" {
+		ev.Workspace = m.sessionWorkspace(ev.Session)
+	}
+	if (ev.Session != "" && ev.Workspace != "") || ev.ArtifactID == "" || svc == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	rec, err := svc.Record(ctx, platform.ArtifactRef{ID: ev.ArtifactID, Key: platform.ArtifactKeyOf(ev.ArtifactID)})
+	if err != nil {
+		// 读不到 record 不是这个事件的失败（产物可能刚被删/在别的机器）：让事件照常过。
+		// 渲染层拿到的是「只有意图、没有去处」，它必须自己说清楚（见 openPlatformChat）。
+		return
+	}
+	// 产物专属会话（registry 里的绑定）：它的工作区就是产物根。
+	registrySession := ""
+	if it, ok := svc.ByArtifact(ctx, platform.ArtifactKeyOf(ev.ArtifactID)); ok {
+		registrySession = strings.TrimSpace(it.SessionID)
+	}
+	if ev.Session == "" && rec.Owner != nil {
+		ev.Session = strings.TrimSpace(rec.Owner.Session)
+		if ev.Harness == "" {
+			ev.Harness = strings.TrimSpace(rec.Owner.Harness)
+		}
+	}
+	if ev.Session == "" {
+		// 没有 owner（或 owner 已被删）：退到产物专属会话，Ask 至少还有个落脚点。
+		ev.Session = registrySession
+	}
+	if ev.Workspace == "" && ev.Session != "" {
+		ev.Workspace = m.sessionWorkspace(ev.Session)
+	}
+	if ev.Workspace == "" && ev.Session != "" {
+		// 只有「这个会话确实是 record 认的那个」时才敢用 record 的工作区：record 可能比
+		// Shell 的 boot 新（owner 已经换人），配错了就成了跨工作区的幽灵会话。
+		switch {
+		case rec.Owner != nil && strings.TrimSpace(rec.Owner.Session) == ev.Session:
+			ev.Workspace = artifactWorkspace(rec)
+		case registrySession != "" && registrySession == ev.Session:
+			ev.Workspace = artifactWorkspace(rec)
+		}
+	}
+}
+
+// artifactWorkspace 是产物对话的默认工作区：项目优先（owner 常常是项目会话），否则产物根。
+func artifactWorkspace(rec platform.ArtifactRecord) string {
+	if rec.Project != "" {
+		return rec.Project
+	}
+	return rec.Root
+}
+
+// sessionWorkspace 返回一个**已装配**会话的工作区路径（空 = 本进程没见过它）。
+//
+// 只读内存：不扫盘、不装配 —— 事件路径不能因为一个冷会话变成磁盘巡检。
+func (m *manager) sessionWorkspace(sessionID string) string {
+	if m == nil || sessionID == "" {
+		return ""
+	}
+	type entry struct {
+		ws   *workspaceRuntime
+		path string
+	}
+	m.mu.Lock()
+	list := make([]entry, 0, len(m.workspaces)+len(m.hubRuntimes))
+	for p, ws := range m.workspaces {
+		list = append(list, entry{ws, p})
+	}
+	for _, ws := range m.hubRuntimes {
+		list = append(list, entry{ws, ws.path})
+	}
+	m.mu.Unlock()
+	found := func(list []entry) string {
+		for _, e := range list {
+			if e.ws == nil {
+				continue
+			}
+			e.ws.mu.Lock()
+			_, ok := e.ws.sessions[sessionID]
+			e.ws.mu.Unlock()
+			if ok {
+				return e.path
+			}
+		}
+		return ""
+	}
+	if p := found(list); p != "" {
+		return p
+	}
+	// 产物运行时不在 m.workspaces（按产物根登记在 platformWire.runtimes）：产物专属会话
+	// 也常常是 Ask 的落脚点，漏了它「产物专属会话」会被判成"不在本进程"。
+	if w := m.platformWire(); w != nil {
+		w.mu.Lock()
+		arts := make([]entry, 0, len(w.runtimes))
+		for _, rt := range w.runtimes {
+			if rt != nil {
+				arts = append(arts, entry{rt, rt.path})
+			}
+		}
+		w.mu.Unlock()
+		return found(arts)
+	}
+	return ""
+}
+
 // loadProjectOwner 确保一个**项目会话**在进程里装配着（已是内存态直接返回）。
 //
 // 只装配磁盘上真的存在的会话：createIn 对不存在的 id 会造一个同名空会话，那样
@@ -423,7 +565,13 @@ func (m *manager) injectPlatformInstructions(ctx context.Context, h platform.Ses
 	}
 	bs, err := m.ensureArtifactSession(ctx, h)
 	if err != nil {
-		return err
+		// owner 是**项目会话**时它不在产物 registry 里（Ensure 只认 registry，见
+		// attachArtifactOwner）—— 直接认内存里的那个会话。以前这里把错误往上抛，
+		// 于是「把我的项目会话认领成产物对话会话」会 adopted 成功却报失败。
+		bs = m.sessionByID(h.ID)
+		if bs == nil {
+			return err
+		}
 	}
 	if !m.platformMarkInjected(h.ID) {
 		return nil

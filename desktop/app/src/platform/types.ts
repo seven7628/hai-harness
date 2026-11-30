@@ -21,6 +21,23 @@ export type PlatformEvent =
   | { type: 'connected' }
   // bridge 的系统提示（wake/adopt）：不进会话历史、不触发模型，只在 UI 里可见。
   | { type: 'notice'; kind: string; text: string; sessionId?: string; workspace?: string }
+  // Shell 请宿主接住这次对话（此前这些事件被 IPC 静默丢弃 → 「Ask HAI 点了没反应」）：
+  //   session + action=open  → 打开产物 owner 的会话（Ask HAI 按钮）
+  //   session + action=new   → 新建会话，prompt 作第一条消息（空产物页「Start a session」）
+  //   ask                    → 评论面板求和：打开会话看回复
+  // session/workspace 由 bridge 补齐（Shell 只知道意图，不知道会话在哪个工作区）。
+  | {
+      type: 'session'
+      tabId: string
+      action: string
+      artifactId: string
+      title: string
+      session: string
+      workspace: string
+      harness: string
+      prompt: string
+    }
+  | { type: 'ask'; tabId: string; artifactId: string; title: string; session: string; workspace: string; text: string }
 
 export interface PlatformOpenInput {
   tabId: string
@@ -63,9 +80,15 @@ export interface PlatformApi {
    * owner 就是创建它的会话。artifact = 建/复用产物专属会话并 adopt（daemon 改 owner）；
    * owner = 回到产出它的会话。
    */
+  /**
+   * 这个产物的对话放在哪个会话（也用于「Ask HAI」的目标选择）：
+   *   artifact  建/复用产物专属会话并 adopt（唯一绑定，不能"基于产物再新建"）
+   *   owner     回到产出它的会话（不抢 owner）
+   *   session   把 sessionId 指定的已有会话认领成它的对话会话
+   */
   sessionPick: (p: {
     artifactId: string
-    mode?: 'artifact' | 'owner'
+    mode?: 'artifact' | 'owner' | 'session'
     title?: string
     sessionId?: string
   }) => Promise<PlatformReply<{ sessionId: string; title: string; workspace: string; mode: string }>>

@@ -2870,9 +2870,18 @@ function activeProviderCfg(s: AppSettings): ProviderCfg | undefined {
 // 后台会话的 llm_end flush 发 ask_batch 时全局 workspace 可能已变，send() 注入的
 // 「当前工作区」会把命令路由到错误的 workspace → bridge session not found）。
 function sessionWorkspaceOf(s: AppState, sid: string): string {
+  if (!sid) return ''
   for (const proj of s.projects) {
     if (proj.sessions?.some((x) => x.id === sid)) return proj.path
   }
+  // 项目表只覆盖「已加载工作区的会话」。产物页的 Ask/评论会把**别的会话**（产物 owner、
+  // 或产物专属会话）交回来，它们可能只在快捷栏 / 平台 registry 里 —— 这两处一并查。
+  const recent = (s.recentSessions ?? []).find((r) => r.id === sid)
+  if (recent?.path) return recent.path
+  const artifact = (s.artifactSessions ?? []).find((x) => x.sessionId === sid)
+  if (artifact?.root) return artifact.root
+  // 空串 = 本端不认识它。调用方**不要**退回当前工作区：拿别人的 session id 去当前
+  // 工作区 new_session，bridge 会造一个同名空会话（用户看到「打开了一个空对话」）。
   return ''
 }
 
@@ -3155,6 +3164,18 @@ function withRecent(list: { path: string; id: string }[], path: string, id: stri
   if (!path || !id) return list
   if (list.some((r) => r.path === path && r.id === id)) return list // 已存在：位置不变
   return [...list, { path, id }].slice(-RECENT_MAX)
+}
+
+// waitForActiveSession 等「新建会话」落地：new_session 是异步的，回执到达才会把新 id
+// 写进 activeSessionId。等待它换人再认领（把产物对话绑过去），超时就放弃让调用方报错。
+async function waitForActiveSession(prev: string | undefined, timeoutMs = 20000): Promise<string> {
+  const end = Date.now() + timeoutMs
+  while (Date.now() < end) {
+    const sid = useAppStore.getState().activeSessionId
+    if (sid && sid !== prev) return sid
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  return ''
 }
 
 // 最近打开的会话（顶部横条 + ⌘1..10）：从持久化恢复（去重 + 上限 RECENT_MAX，与视图缓存一致）
@@ -3798,6 +3819,40 @@ export interface AppState {
   refreshArtifactSessions: () => Promise<void>
   /** 打开某个产物的对话会话：把归属钉在产物根上，再走普通会话切换（new_session 带 workspace）。 */
   openArtifactSession: (sessionId: string, root: string) => void
+  /**
+   * Shell 请宿主「接住这次对话」（platform_event 的 session/ask）。**绝不自动切会话**：
+   *   action=open → 弹「用哪个会话聊」的选择器（见 askTarget），用户自己点；
+   *   action=new  → 空产物页的「Start a session」：在产物的项目里开新会话 + 发 prompt；
+   *   ask         → 评论/提问已由 Shell 投进会话，只提示、不抢当前会话。
+   */
+  openPlatformChat: (input: {
+    action?: 'open' | 'new' | 'ask'
+    session?: string
+    workspace?: string
+    artifactId?: string
+    prompt?: string
+    title?: string
+    tabId?: string
+  }) => void
+  /** Ask HAI 的目标选择（null = 没打开）。由 platform_event{type:"session"} 触发。 */
+  askTarget?: {
+    artifactId: string
+    tabId: string
+    title: string
+    /** 原会话 = 产出这个产物的会话（record.owner；可能为空）。 */
+    ownerSession: string
+    ownerWorkspace: string
+    /** 产物所属项目（不在已登记项目里 = ''，此时不给「基于项目新建」）。 */
+    project: string
+  }
+  closeAskTarget: () => void
+  /**
+   * 「用哪个会话聊这个产物」：current 把产物引用插进当前草稿；new-project 在项目里新建
+   * 会话并认领为它的对话会话；owner / artifact 切到已有会话。
+   *
+   * 没有"基于产物新建"：产物专属会话是**唯一绑定**（一个产物一条 registry 记录）。
+   */
+  chooseAskTarget: (choice: 'current' | 'new-project' | 'owner' | 'artifact') => Promise<void>
   openPlatformArtifactTab(item: { id: string; key: string; title: string; type: string }, opts?: { placement?: 'panel' | 'workspace' }): string
   /** Agent host.open / daemon 重连：ticket 已由平台签好，采用它而不是再 view.open。 */
   adoptPlatformArtifact(e: { type: 'open' | 'activate' | 'reopen'; artifactId: string; viewId?: string; embedUrl?: string; title?: string }): void
@@ -12562,6 +12617,121 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!sid) return
     if (root) setSessionOwnerPath(sid, root)
     get().setActiveSession(sid, root || get().workspace)
+  },
+  // Shell → 宿主「接住这次对话」。为什么在 store：要把 session id 换成（会话, 工作区）
+  // 得读 projects / recentSessions / artifactSessions —— 那是 store 的知识。
+  //
+  // 以前这两条事件在 Electron 的 ipc 里被 switch 的 default 静默吞掉，Shell 侧点了
+  // 「Ask HAI」什么都不发生（用户报障；与产物类型无关，白板/幻灯片都一样）。
+  //
+  // 注意：**不自动切会话**。产物不是只能绑一个会话（用户 2026-12 报「不能绑定死一个
+  // Session，我本来在 Session1 被强行跳走」），所以这里只打开选择器，切不切由人选。
+  openPlatformChat: (input) => {
+    const s = get()
+    const artifactId = String(input.artifactId ?? '').trim()
+    const sessionID = String(input.session ?? '').trim()
+    let ws = String(input.workspace ?? '').trim()
+    if (sessionID && !ws) ws = sessionWorkspaceOf(s, sessionID)
+    const prompt = String(input.prompt ?? '').trim()
+    if (input.action === 'ask') {
+      // 评论/提问已经由 Shell 投进产物的对话会话了：这里只留一句话，不抢用户的当前会话。
+      s.showToast(i18nT('artifact.chat.askDelivered'), 'ok')
+      return
+    }
+    if (input.action === 'new') {
+      // 空产物页的「Start a session」：Shell 给的是「Take over artifact …」，
+      // 它本来就该进一个**新**会话（用户刚点的就是"开会话"）。
+      const project = ws ? s.projects.find((p) => p.path === ws) : undefined
+      if (project && prompt) {
+        get().createSessionIn(ws)
+        get().ask(prompt)
+        return
+      }
+      if (ws && sessionID) {
+        get().setActiveSession(sessionID, ws)
+        if (prompt) get().ask(prompt)
+        return
+      }
+      s.showToast(i18nT('artifact.chat.noSession'), 'error')
+      return
+    }
+    // action=open（Ask HAI）：弹选择器，四选一由用户决定（绝不自动跳）。
+    if (!artifactId) return
+    const project = ws && s.projects.some((p) => p.path === ws) ? ws : ''
+    // 标题：事件里带的是产物标题（bridge 从 view 注册表补）；老事件没有就退回标签标题。
+    let title = String(input.title ?? '').trim()
+    if (!title && input.tabId) {
+      for (const set0 of Object.values(s.tabsByScope ?? {})) {
+        const tab = set0?.tabs?.find((x) => x.id === input.tabId)
+        const tabTitle = (tab as { title?: string } | undefined)?.title
+        if (tabTitle) {
+          title = tabTitle
+          break
+        }
+      }
+    }
+    set({
+      askTarget: {
+        artifactId,
+        tabId: String(input.tabId ?? ''),
+        title: title || artifactId,
+        ownerSession: sessionID,
+        ownerWorkspace: ws,
+        project,
+      },
+    })
+  },
+  closeAskTarget: () => set({ askTarget: undefined }),
+  chooseAskTarget: async (choice) => {
+    const ask = get().askTarget
+    if (!ask) return
+    set({ askTarget: undefined })
+    const pick = bridge?.platform?.sessionPick
+    const openPicked = async (mode: 'owner' | 'artifact') => {
+      if (!pick) {
+        get().showToast(i18nT('artifact.session.unsupported'), 'error')
+        return
+      }
+      const r = await pick({ artifactId: ask.artifactId, mode, title: ask.title })
+      const sid = r.ok ? String(r.data?.sessionId ?? '') : ''
+      const ws = r.ok ? String(r.data?.workspace ?? '') : ''
+      if (!sid || !ws) {
+        get().showToast(r.error ?? r.code ?? i18nT('artifact.session.failed'), 'error')
+        return
+      }
+      get().setActiveSession(sid, ws)
+    }
+    if (choice === 'current') {
+      // 不动会话：把产物引用插进当前草稿（composer 的 quote 通道：只插草稿、绝不代发）。
+      emitUI('composer_quote', {
+        text: i18nT('artifact.ask.quote')
+          .replace('{title}', ask.title)
+          .replace('{url}', `open-artifact://artifact/${ask.artifactId}`),
+        source: { id: `artifact:${ask.artifactId}`, title: `${i18nT('artifact.ask.quoteSource')} · ${ask.title}` },
+      })
+      return
+    }
+    if (choice === 'new-project') {
+      if (!ask.project) {
+        get().showToast(i18nT('artifact.ask.noProject'), 'error')
+        return
+      }
+      const before = get().activeSessionId
+      get().createSessionIn(ask.project)
+      const sid = await waitForActiveSession(before)
+      if (!sid || !pick) {
+        get().showToast(i18nT('artifact.session.failed'), 'error')
+        return
+      }
+      const r = await pick({ artifactId: ask.artifactId, mode: 'session', sessionId: sid, title: ask.title })
+      if (!r.ok) get().showToast(r.error ?? i18nT('artifact.session.failed'), 'error')
+      return
+    }
+    if (choice === 'owner') {
+      await openPicked('owner')
+      return
+    }
+    await openPicked('artifact')
   },
   openPlatformArtifactTab: (item, opts) => {
     const id = get().openTab({

@@ -36,6 +36,7 @@ import { applyTheme } from './lib/theme'
 import { applyNarrativeDensity } from './lib/narrativeSkin'
 import { applyAppearance, useAppearance } from './lib/appearance'
 import { syncPlatformTheme } from './lib/platformTheme'
+import { AskTargetDialog } from './components/artifact/AskTargetDialog'
 
 // 三栏面板的稳定 id：Group.onLayoutChanged 的 layout 以 id 为键（`{[id]: percentage}`）——
 // 不显式给 id 就只能拿到库自动生成的键，读不到「右栏占多少」。拖拽时用它换算成
@@ -563,6 +564,23 @@ export default function App() {
         st.closeTabNow(e.tabId)
       } else if (e.type === 'open' || e.type === 'activate' || e.type === 'reopen') {
         st.adoptPlatformArtifact(e)
+      } else if (e.type === 'session') {
+        // Shell 请宿主接住这次对话：Ask HAI（open）/ 空产物页「Start a session」（new）。
+        // 这条以前在 ipc 里被 default 吞掉 = 「Ask HAI 点了没反应」。
+        // open **不自动切会话**：产物不是只能绑一个会话，弹选择器让用户自己选
+        //（用户 2026-12 报「我本来在 Session1，被强行跳到产物绑定的 session」）。
+        st.openPlatformChat({
+          action: e.action === 'new' ? 'new' : 'open',
+          session: e.session,
+          workspace: e.workspace,
+          artifactId: e.artifactId,
+          prompt: e.prompt,
+          tabId: e.tabId,
+          title: e.title,
+        })
+      } else if (e.type === 'ask') {
+        // 评论面板求和：消息已经由 Shell 投进产物的对话会话，这里只提示、不抢当前会话。
+        st.openPlatformChat({ action: 'ask', session: e.session, workspace: e.workspace, artifactId: e.artifactId })
       } else if (e.type === 'notice') {
         const text = e.text.length > 140 ? `${e.text.slice(0, 140)}…` : e.text
         st.showToast(text, 'ok')
@@ -721,6 +739,7 @@ export default function App() {
         />
       ) : null}
       <ArtifactPreview />
+      <AskTargetDialog />
       <SandboxReleaseModal />
       <NewWorkspaceModal />
       <IMBindConfirmModal />

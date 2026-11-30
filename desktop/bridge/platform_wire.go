@@ -395,6 +395,9 @@ func (m *manager) emitPlatformEvent(ev platform.PlatformEvent) {
 	if m == nil || m.out == nil {
 		return
 	}
+	// shell 的「接住这次对话」类事件在 Shell 那边只有意图，没有去处：在这里补
+	// session/workspace，renderer 才可能真的把对话打开（见 enrichPlatformChatEvent）。
+	m.enrichPlatformChatEvent(&ev)
 	m.out.writeLine(map[string]any{
 		"event_type": "platform_event",
 		"data":       ev,
@@ -591,7 +594,19 @@ func (m *manager) platformCmdSetTheme(c command) {
 // 专属会话，想回到项目上下文时也能切回来。两条路都用 Artifact{action:"adopt"} 把 owner
 // 写成目标会话（daemon 的官方移交方式），下一次 Ask/评论就投到那里。
 //
-// 入参：{artifact_id, mode: "artifact" | "owner"}；回 {session_id, title, workspace, mode}。
+// 入参：{artifact_id, mode}；回 {session_id, title, workspace, mode}。四种 mode：
+//
+//	artifact      建/复用产物专属会话并 adopt（"产物专属会话"）
+//	owner         回到产出它的会话（不抢 owner）
+//	session       把**指定的已有会话**（payload.session_id）认领成这个产物的对话会话
+//	              —— 项目会话不进 registry（见 platform.Service.AdoptHandle），只 adopt。
+//
+// 为什么需要 session：用户点产物页的 Ask HAI 时应当自己选"用哪个会话聊"，而不是被硬绑到
+// 某一个（2026-12 用户报「不能绑定死一个 Session」）。
+//
+// **没有 "artifact-new"**：产物专属会话是**唯一绑定**（一个产物一条 registry 记录），
+// 不允许"基于产物再新建一个"——那等于把旧会话解绑、聊天从 UI 里消失。要新上下文就
+// 基于项目新建（mode=session 认领），或直接用已有的产物专属会话（mode=artifact）。
 func (m *manager) platformCmdSessionPick(c command) {
 	key := strings.TrimSpace(str(c.Payload, "artifact_id"))
 	mode := strings.TrimSpace(str(c.Payload, "mode"))
@@ -649,11 +664,47 @@ func (m *manager) platformCmdSessionPick(c command) {
 		if sid == "" {
 			sid = owner
 		}
+		// workspace 必须给得出来：渲染层靠它切会话，空串会让「原会话」变成不可点。
+		ws := m.sessionWorkspace(sid)
+		if ws == "" {
+			ws = rec.Project
+		}
+		if ws == "" {
+			ws = rec.Root
+		}
 		m.resp(c, true, "", map[string]any{
-			"session_id": sid, "title": rec.Title, "workspace": rec.Project, "mode": mode,
+			"session_id": sid, "title": rec.Title, "workspace": ws, "mode": mode,
+		})
+	case "session":
+		sid := origin
+		if sid == "" {
+			m.respCode(c, false, "mode=session 需要 session_id", string(platform.CodeInvalidArg), nil)
+			return
+		}
+		ws := m.sessionWorkspace(sid)
+		if ws == "" {
+			m.respCode(c, false, "会话不在本进程（先在左栏打开它再切）："+sid, string(platform.CodeNotFound), nil)
+			return
+		}
+		h := platform.SessionHandle{
+			ID: sid, PlatformWorkspace: ws, CWD: ws,
+			Title: strings.TrimSpace(str(c.Payload, "title")),
+		}
+		// attach 让 daemon 认识它（否则 owner 写过去也投不进）；adopt 才是改 owner 的那一步。
+		if err := svc.AttachExisting(ctx, h); err != nil {
+			m.platformReplyErr(c, err)
+			return
+		}
+		if err := svc.AdoptHandle(ctx, platform.ArtifactKeyOf(id), h); err != nil {
+			m.platformReplyErr(c, err)
+			return
+		}
+		m.platformMarkInjected(sid)
+		m.resp(c, true, "", map[string]any{
+			"session_id": sid, "title": h.Title, "workspace": ws, "mode": mode,
 		})
 	default:
-		m.respCode(c, false, "mode 只支持 artifact / owner: "+mode, string(platform.CodeInvalidArg), nil)
+		m.respCode(c, false, "mode 只支持 artifact / owner / session: "+mode, string(platform.CodeInvalidArg), nil)
 	}
 }
 

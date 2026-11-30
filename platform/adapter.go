@@ -28,6 +28,16 @@ type PlatformEvent struct {
 	Code       Code      `json:"code,omitempty"`
 	Message    string    `json:"message,omitempty"`
 	At         time.Time `json:"at"`
+
+	// Action 只对 EventSession 有效（SessionOpen / SessionNew）：Shell 的 Ask HAI 按钮发
+	// open_session，空产物页的「Start a session」发 new_session，两者要做的事不同。
+	Action string `json:"action,omitempty"`
+	// Workspace 是 Session 所在的工作区（产物 record 的 project，缺省退回产物根）。
+	// Shell 不知道它；由宿主（bridge）在这一事件上补齐 —— 否则 renderer 只能拿 session id
+	// 去**当前**工作区开会话，bridge 会为不存在的 id 造一个同名幽灵会话。
+	Workspace string `json:"workspace,omitempty"`
+	// Prompt 是 new_session 的第一条消息（Shell 的空产物页给的提示词）。
+	Prompt string `json:"prompt,omitempty"`
 }
 
 // PlatformEvent.Type 取值。
@@ -46,6 +56,12 @@ const (
 	EventRemoteBlocked = "remote_blocked" // 远程产物被策略拒绝（UI 可提示/询问）
 	EventDisconnected  = "disconnected"   // 平台连接断开（所有 view 标记 reconnecting）
 	EventConnected     = "connected"      // 平台连接恢复
+)
+
+// PlatformEvent.Action 取值（仅 EventSession）。
+const (
+	SessionOpen = "open" // open_session：打开产物 owner 的会话（Ask HAI 按钮）
+	SessionNew  = "new"  // new_session：新建会话，把 Prompt 作为第一条消息
 )
 
 // AdapterOptions 是 Adapter 的依赖。除 Client 外全部可空（有默认）。
@@ -413,10 +429,23 @@ func (a *Adapter) ShellEvent(ctx context.Context, raw json.RawMessage) (any, err
 		a.views.Remove(p.View)
 		a.emitEvent(PlatformEvent{Type: EventClose, ViewID: p.View})
 	case ShellNewSession, ShellOpenSession:
-		a.emitEvent(PlatformEvent{Type: EventSession, ViewID: p.View, Session: m.Session, Harness: m.Harness})
+		// 两种消息都带着「Shell 想让宿主接住这次对话」的意思，但动作不同：
+		// open_session 是「打开 owner 会话」（Ask HAI），new_session 是「新建会话，
+		// prompt 作第一条消息」。Action 分开，宿主才不会把「新建」做成「打开」。
+		//
+		// ArtifactID 取 Shell 自带的 artifact URL（每条 host 消息都带）：bridge 还要靠它
+		// 查 record 的 owner/project，不能只指望 view 注册表 —— 重连换票后 view 可能已经不在。
+		action := SessionOpen
+		if m.OpenArtifact == ShellNewSession {
+			action = SessionNew
+		}
+		a.emitEvent(PlatformEvent{
+			Type: EventSession, ViewID: p.View, ArtifactID: ArtifactIDOf(m.Artifact), Action: action,
+			Session: m.Session, Harness: m.Harness, Prompt: m.Prompt,
+		})
 	case ShellCommentSummon:
 		// 只打开 Ask 面板，不直接发消息（发消息是 Shell → artifacts.ask → wake）。
-		a.emitEvent(PlatformEvent{Type: EventAsk, ViewID: p.View, Text: m.Text})
+		a.emitEvent(PlatformEvent{Type: EventAsk, ViewID: p.View, ArtifactID: ArtifactIDOf(m.Artifact), Text: m.Text})
 	case ShellOpenExternal:
 		a.emitEvent(PlatformEvent{Type: EventExternal, ViewID: p.View, URL: m.URL})
 	default:

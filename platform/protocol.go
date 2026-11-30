@@ -296,6 +296,10 @@ type shellMsg struct {
 	Harness        string `json:"harness,omitempty"`
 	Text           string `json:"text,omitempty"`
 	Reason         string `json:"reason,omitempty"`
+	// Prompt / Artifact 只出现在 new_session（Shell 的空产物页「Start a session」）：
+	// 它要的是「新建一个会话，把这段 prompt 作为第一条消息」。丢了它们，宿主只能干瞪眼。
+	Prompt   string `json:"prompt,omitempty"`
+	Artifact string `json:"artifact,omitempty"`
 }
 
 // Shell 消息名（host 侧处理的一小撮）。

@@ -396,6 +396,19 @@ export type PlatformEventWire =
   | { type: 'library' }
   | { type: 'open'; artifactId: string }
   | { type: 'library:changed' }
+  // Shell → 宿主「接住这次对话」：session（open/new）+ ask（评论面板求和）。
+  | {
+      type: 'session'
+      tabId: string
+      action: string
+      artifactId: string
+      title: string
+      session: string
+      workspace: string
+      harness: string
+      prompt: string
+    }
+  | { type: 'ask'; tabId: string; artifactId: string; title: string; session: string; workspace: string; text: string }
 
 export interface PlatformApiWire {
   enabled: boolean

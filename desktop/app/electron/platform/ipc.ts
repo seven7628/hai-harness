@@ -206,6 +206,28 @@ export function forwardPlatformBridgeEvent(raw: unknown): void {
     }
     return
   }
+  // Shell 请宿主「接住这次对话」：Ask HAI 按钮发 open_session（→ session + action=open），
+  // 空产物页的「Start a session」发 new_session（→ session + action=new，带 prompt），
+  // 评论面板发 comment_summon（→ ask）。这三条以前落到下面的 switch default 被**静默
+  // 丢弃** —— 用户看到的就是「Ask HAI 点了没反应」（2026-12 用户报，所有产物类型通用）。
+  //
+  // 不过 `if (!tabId) return`：池里没有对应标签时（host.open 后标签被关、另一窗口开的
+  // view）会话仍然该打开 —— 这一类的去处是 session/workspace，不是标签。
+  if (type === 'session' || type === 'ask') {
+    send({
+      type,
+      tabId,
+      artifactId: String(e.artifactId ?? ''),
+      title: String(e.title ?? ''),
+      session: String(e.session ?? ''),
+      workspace: String(e.workspace ?? ''),
+      harness: String(e.harness ?? ''),
+      action: String(e.action ?? ''),
+      prompt: String(e.prompt ?? ''),
+      text: String(e.text ?? ''),
+    })
+    return
+  }
   if (!tabId) return
   switch (type) {
     case 'ready':
@@ -421,13 +443,17 @@ export function registerPlatformIpc(): void {
     return r.ok ? { ok: true, data: r.data } : fail(r.code ?? 'BRIDGE_DOWN', r.error ?? 'bridge failed')
   })
 
-  // 选「这个产物的对话在哪个会话」（P1）：mode=artifact 建/复用产物专属会话并把它
-  // adopt 成 owner；mode=owner 回到产出它的会话。都是 bridge 直发命令（回执带 session_id）。
+  // 选「这个产物的对话在哪个会话」：三种 mode 都由 bridge 执行（回执带 session_id/workspace）
+  //   artifact  建/复用产物专属会话并 adopt（**唯一绑定**：没有"基于产物再新建"这一说）
+  //   owner     回到产出它的会话
+  //   session   把指定会话（payload.sessionId）认领成该产物的对话会话
+  // 未知 mode 一律当 artifact（旧渲染层不会传新值，但白名单必须是显式的）。
   ipcMain.handle('platform:session-pick', async (_e, raw: unknown) => {
     const p = raw as { artifactId?: unknown; mode?: unknown; title?: unknown; sessionId?: unknown }
     const id = typeof p?.artifactId === 'string' ? p.artifactId.trim() : ''
     if (!id) return fail('INVALID_ARG', 'artifactId 为空')
-    const mode = p?.mode === 'owner' ? 'owner' : 'artifact'
+    const rawMode = typeof p?.mode === 'string' ? p.mode : ''
+    const mode = rawMode === 'owner' || rawMode === 'session' ? rawMode : 'artifact'
     if (FAKE) return { ok: true, data: { sessionId: 's-fake', title: p?.title ?? '', mode } }
     const r = await d.bridgeRequest('platform_session_pick', {
       artifact_id: id,

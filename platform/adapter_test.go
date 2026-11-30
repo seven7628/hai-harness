@@ -402,6 +402,49 @@ func TestShellSavedAndPlaceEvents(t *testing.T) {
 	}
 }
 
+// Shell 的 Ask HAI（open_session）与空产物页的「Start a session」（new_session）走同一个
+// 事件类型，只有 Action 能区分。宿主曾经把两者都当「打开会话」，new_session 的 prompt
+// 更是根本没被解析（shellMsg 没这个字段）—— 「点了没反应」的另一半。
+func TestShellSessionActionAndPrompt(t *testing.T) {
+	sink := &eventSink{}
+	views := NewViewRegistry()
+	a := NewAdapter(AdapterOptions{Views: views, Emit: sink.emit})
+	views.Add(ViewEntry{ViewID: "v_1", ArtifactID: "art_1"})
+
+	raw, _ := json.Marshal(ShellEventParams{
+		View: "v_1",
+		Event: mustJSON(t, shellMsg{
+			OpenArtifact: ShellOpenSession, Session: "s_owner", Harness: "HAI",
+			// Shell 的每条 host 消息都带 artifact URL：view 注册表丢了也要认得出产物。
+			Artifact: "open-artifact://artifact/art_1",
+		}),
+	})
+	if _, err := a.ShellEvent(context.Background(), raw); err != nil {
+		t.Fatalf("open_session: %v", err)
+	}
+	open := sink.wait(t, "open_session", func(e PlatformEvent) bool { return e.Type == EventSession && e.Action == SessionOpen })
+	if open.Session != "s_owner" || open.Harness != "HAI" || open.Prompt != "" {
+		t.Fatalf("open_session event = %+v", open)
+	}
+	if open.ArtifactID != "art_1" {
+		t.Fatalf("open_session 丢了 artifactId: %+v", open)
+	}
+
+	raw, _ = json.Marshal(ShellEventParams{
+		View: "v_1",
+		Event: mustJSON(t, shellMsg{
+			OpenArtifact: ShellNewSession, Prompt: "Take over artifact open-artifact://artifact/art_1",
+		}),
+	})
+	if _, err := a.ShellEvent(context.Background(), raw); err != nil {
+		t.Fatalf("new_session: %v", err)
+	}
+	newEv := sink.wait(t, "new_session", func(e PlatformEvent) bool { return e.Type == EventSession && e.Action == SessionNew })
+	if !strings.Contains(newEv.Prompt, "Take over artifact") {
+		t.Fatalf("new_session prompt 丢了: %+v", newEv)
+	}
+}
+
 func TestShellCloseSessionAskExternal(t *testing.T) {
 	sink := &eventSink{}
 	views := NewViewRegistry()
@@ -414,6 +457,7 @@ func TestShellCloseSessionAskExternal(t *testing.T) {
 		etype string
 	}{
 		{"session", shellMsg{OpenArtifact: ShellOpenSession, Session: "s2", Harness: "other"}, EventSession},
+		{"new session", shellMsg{OpenArtifact: ShellNewSession, Prompt: "Take over artifact …"}, EventSession},
 		{"ask", shellMsg{OpenArtifact: ShellCommentSummon, Text: "改一下标题"}, EventAsk},
 		{"external", shellMsg{OpenArtifact: ShellOpenExternal, URL: "https://example.com"}, EventExternal},
 	}
