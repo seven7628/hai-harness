@@ -154,6 +154,16 @@ func (p *ResponsesProvider) Stream(ctx context.Context, req *provider.StreamRequ
 	}
 	apiReq.MaxOutputTokens = int(maxOutput)
 
+	// 服务档位：Responses API 的顶层 `service_tier` 与 chat-completions 是同一个官方字段
+	// （SDK 的 CreateResponseRequest.ServiceTier，见 response.go）。门控与 chat 一致：
+	// 只有注册表/端点声明了该值才发 —— 少发只是没折扣，多发可能整轮 400。
+	// 兼容配置（openai_compat.service_tiers）在本协议不参与：这条通道本来就是「官方端点 +
+	// 第三方兼容层」，第三方对未知字段更敏感，只用端点自报的声明。
+	if tier, _ := provider.ResolveServiceTier(cfg.ServiceTier, reg.ServiceTiersFor(req.Provider, req.Model), nil); tier != "" {
+		apiReq.ServiceTier = tier
+		upCost.SetRequestedTier(tier)
+	}
+
 	// 采样
 	if cfg.Temperature != nil {
 		apiReq.Temperature = float32Ptr(*cfg.Temperature)

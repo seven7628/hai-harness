@@ -3135,6 +3135,7 @@ class MockTransport implements Transport {
         break
       }
       case 'switch_effort':
+      case 'switch_service_tier':
       case 'shutdown':
         this.respond(cmd, {})
         // 运行账（真 bridge 的 SessionClosed.Runs/Consumed/AbandonedMidTool）：mock 用一组

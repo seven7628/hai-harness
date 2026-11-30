@@ -3424,6 +3424,8 @@ export interface AppState {
   fetchedModels: Record<string, string[]> // provider → 拉取的模型列表（list_models 响应）
   modelCosts: Record<string, Record<string, ModelPrices>> // provider → model → 注册表内置价（list_models capabilities.cost；价格编辑器空覆盖时回显）
   modelCostSource: Record<string, Record<string, string>> // provider → model → 生效价来源（override/endpoint/builtin；价格编辑器徽标）
+  modelServiceTiers: Record<string, Record<string, string[]>> // provider → model → 端点声明的服务档位（list_models capabilities.service_tiers）
+  serviceTier: string // 当前会话的服务档位（"" = 不发）
   providerPresets: ProviderPreset[] // 内置 Provider 预设（list_provider_presets ← providers.json 单一事实源）
   billing: Record<string, BillingSnapshot> // provider → 最近一次余额/配额快照（provider_billing）
   mode: string // hitl(用户确认) / auto(自动执行) / full-access(完全访问)；会话中可随时切换，下一轮生效
@@ -3699,6 +3701,9 @@ export interface AppState {
   compact(): void
   switchMode(mode: string): void
   switchEffort(effort: string): void
+  // 切换服务档位（OpenAI service_tier：priority/flex/端点自定义值；空 = 不发）。
+  // 可选值来自端点自报的 capabilities.service_tier，bridge 会二次校验。
+  switchServiceTier(tier: string): void
   switchModel(model: string, provider?: string): void
   refreshGit(): void
   loadGitSnapshot(): void
@@ -6695,10 +6700,11 @@ export function dispatchEvent(raw: AnyEvent): void {
             const knownMax = KNOWN_MODEL_MAX_TOKENS[prov] ?? {}
             // capabilities（后端注册表真实 inputs/窗口/上限/cost）：并入 input_types（图片门控）
             // 与 modelCosts（注册表内置价 —— 价格编辑器空覆盖回显）
-            const caps = (d.capabilities ?? {}) as Record<string, { inputs?: string[]; context_window?: number; max_tokens?: number; reasoning?: boolean; cost?: { input?: number; cache_read?: number; cache_write?: number; output?: number; multiplier?: number }; cost_source?: string }>
+            const caps = (d.capabilities ?? {}) as Record<string, { inputs?: string[]; context_window?: number; max_tokens?: number; reasoning?: boolean; cost?: { input?: number; cache_read?: number; cache_write?: number; output?: number; multiplier?: number }; cost_source?: string; service_tiers?: string[] }>
             const mergedInputTypes = { ...(pc.input_types ?? {}) }
             const mergedCosts = { ...(s.modelCosts[prov] ?? {}) }
             const mergedSources = { ...(s.modelCostSource[prov] ?? {}) }
+            const mergedTiers = { ...(s.modelServiceTiers[prov] ?? {}) }
             for (const name of d.models as string[]) {
               const cur = merged[name]
               // 窗口：后端 capabilities（注册表真实窗口，权威）> 已知表 > 默认 128k；
@@ -6725,12 +6731,17 @@ export function dispatchEvent(raw: AnyEvent): void {
                 // 来源徽标：override（手填）/ endpoint（端点自报）/ builtin（注册表内置+兜底）
                 if (caps[name]?.cost_source) mergedSources[name] = caps[name].cost_source as string
               }
+              // 服务档位：端点声明了才记录（UI 据此显示入口；没声明就不发，见 provider/service_tier.go）
+              if (Array.isArray(caps[name]?.service_tiers) && caps[name].service_tiers.length > 0) {
+                mergedTiers[name] = caps[name].service_tiers as string[]
+              }
             }
             return {
               settings: { ...s.settings, provider: { ...s.settings.provider, [prov]: { ...pc, models: merged, max_tokens: mergedMax, input_types: mergedInputTypes } } },
               fetchedModels: { ...s.fetchedModels, [prov]: d.models as string[] },
               modelCosts: { ...s.modelCosts, [prov]: mergedCosts },
               modelCostSource: { ...s.modelCostSource, [prov]: mergedSources },
+              modelServiceTiers: { ...s.modelServiceTiers, [prov]: mergedTiers },
             }
           })
           const cur = getState().settings.provider[prov]
@@ -10750,6 +10761,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   fetchedModels: {},
   modelCosts: {}, // 注册表内置价（list_models capabilities.cost；价格编辑器空覆盖回显）
   modelCostSource: {}, // 生效价来源（override/endpoint/builtin）—— 与 modelCosts 同源，价格编辑器徽标用
+  modelServiceTiers: {}, // 端点声明的服务档位（空 = 不支持，UI 不显示入口）
+  serviceTier: '', // 会话级服务档位（OpenAI service_tier；空 = 不发）
   providerPresets: [], // 启动后经 fetchProviderPresets 拉取（providers.json 单一事实源）
   billing: {}, // provider → 余额/配额快照（provider_billing；失败也缓存，UI 据此显示原因）
   // 用户偏好持久恢复（问题 2，2026-08-17）：mode/model/effort/persona 从
@@ -11942,6 +11955,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ effort })
     send({ type: 'switch_effort', payload: { session_id: get().activeSessionId, effort } })
     persistPrefs(get())
+  },
+  // 服务档位：只在端点声明了可选值时才有入口（见 Composer 的档位 chip）。
+  // 不持久化到 settings：档位是「这次会话怎么跑」，不是模型元数据；重启回默认档不发。
+  switchServiceTier: (tier) => {
+    set({ serviceTier: tier })
+    send({ type: 'switch_service_tier', payload: { session_id: get().activeSessionId, service_tier: tier } })
   },
 
   // 切换模型：provider 给定且 ≠ active → 持久化活跃 Provider 选择 + 乐观更新 UI，

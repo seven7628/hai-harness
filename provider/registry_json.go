@@ -175,6 +175,8 @@ func jsonModelToInfo(prov string, jm jsonModel) ModelInfo {
 		info.Cost = ModelPrice{
 			Input: jm.Cost.Input, CacheRead: jm.Cost.CacheRead,
 			CacheWrite: jm.Cost.CacheWrite, Output: jm.Cost.Output,
+			// 策划规则（分时价等）：providers.json 只存数字，规则在 price_rules_builtin.go。
+			Rules: BuiltinPriceRules(prov, jm.ID),
 		}
 	}
 	return info

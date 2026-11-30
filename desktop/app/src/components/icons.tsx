@@ -32,6 +32,8 @@ export const PlugIcon = ({ size = 13, className }: P) => base(size, <><path d="M
 // HookIcon 钩子（生命周期 hook）：锚形（设置导航「钩子」+ 来源卡片头；对齐参考截图的钩子图标）
 export const HookIcon = ({ size = 15, className }: P) => base(size, <><circle cx="12" cy="5" r="2.6" /><path d="M12 7.6V21" /><path d="M5 12H2.6a9.4 9.4 0 0 0 18.8 0H19" /></>, className)
 export const EffortIcon = ({ size = 15 }: P) => base(size, <><path d="M4 6h10M18 6h2M4 12h3M11 12h9M4 18h8M16 18h4" /><circle cx="16" cy="6" r="2" /><circle cx="9" cy="12" r="2" /><circle cx="14" cy="18" r="2" /></>)
+// TierIcon 服务档位（延迟/价格档）：仪表盘 + 指针，与 Effort（思考强度）的滑杆区分开。
+export const TierIcon = ({ size = 15 }: P) => base(size, <><path d="M4 17a9 9 0 0 1 16 0" /><path d="M12 17l4-6" /><circle cx="12" cy="17" r="1.4" /></>)
 export const Clock = ({ size = 15 }: P) => base(size, <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>)
 export const Gear = ({ size = 15 }: P) => base(size, <><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></>)
 export const SendIcon = ({ size = 14 }: P) => base(size, <path d="m22 2-7 20-4-9-9-4z" />)

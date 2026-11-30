@@ -44,8 +44,10 @@ var userPriceTable = map[string]map[string]provider.ModelPrice{}
 // 写 info.Cost 时也是查此表 —— 因此覆盖此表 = 全链路（记账/成本字段）一致生效）。
 var priceTable = map[string]map[string]ModelPrice{
 	"deepseek": {
-		"deepseek-v4-flash": {Input: 0.15, CacheRead: 0.003, Output: 0.60},
-		"deepseek-chat":     {Input: 0.14, CacheRead: 0.0028, Output: 0.28},
+		// 基础价 = **off-peak**（官方分时取折扣价）；峰值时段 ×2 由 Rules 表达，
+		// 与 providers.json 的 builtinPriceRules 同源（见 provider/price_rules_builtin.go）。
+		"deepseek-v4-flash": {Input: 0.15, CacheRead: 0.003, Output: 0.60, Rules: provider.BuiltinPriceRules("deepseek", "deepseek-v4-flash")},
+		"deepseek-chat":     {Input: 0.14, CacheRead: 0.0028, Output: 0.28, Rules: provider.BuiltinPriceRules("deepseek", "deepseek-chat")},
 	},
 	"opencode": {
 		"deepseek-v4-flash": {Input: 0.15, CacheRead: 0.003, Output: 0.60},

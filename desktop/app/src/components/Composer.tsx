@@ -7,7 +7,7 @@ import type { QueuedContent } from '../store/useAppStore'
 import { agentRunStateFromView } from '../lib/agentTree'
 import type { ViewAgentBlock, ViewRunNode } from '../lib/agentTree'
 import { useScopedCompression } from './sessionScope'
-import { SendIcon, StopIcon, ChevronDown, ChevronLeft, ChevronRight, ImageIcon, AccessIcon, EffortIcon, Sparkles, MicIcon, PaperclipIcon, FileIcon, LayersIcon, PlugIcon } from './icons'
+import { SendIcon, StopIcon, ChevronDown, ChevronLeft, ChevronRight, ImageIcon, AccessIcon, EffortIcon, TierIcon, Sparkles, MicIcon, PaperclipIcon, FileIcon, LayersIcon, PlugIcon } from './icons'
 import { CtxRing, fmtTokens, ChipMenu } from './ui'
 import CompactConfirm from './CompactConfirm'
 import CtxBreakdownPanel from './CtxBreakdown'
@@ -201,6 +201,11 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   // 提示条里显示子智能体的**名字**（不是 task id）：用户认的是名字
   const focusedLabel = focusedRun?.label || focused?.taskId || ''
   const effort = useAppStore((s) => s.effort)
+  // 服务档位（OpenAI service_tier）：可选值来自端点自报的 capabilities.service_tier ——
+  // 没声明就不显示入口（bridge 那边也不会发，见 provider/service_tier.go 的门控）。
+  const serviceTier = useAppStore((s) => s.serviceTier)
+  const switchServiceTier = useAppStore((s) => s.switchServiceTier)
+  const modelServiceTiers = useAppStore((s) => s.modelServiceTiers)
   const switchEffort = useAppStore((s) => s.switchEffort)
   // Effort 菜单项：'none' 的说明文案走 i18n（其余为英文品牌名，无需翻译）
   const effortItems = EFFORTS.map((e) =>
@@ -209,6 +214,16 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   const mode = useAppStore((s) => s.mode)
   const switchMode = useAppStore((s) => s.switchMode)
   const model = useAppStore((s) => s.model)
+  // 服务档位菜单项：第一项「默认」= 不发字段（显式可回退），其余来自端点声明。
+  // 只在**当前模型**声明了可选值时出现（没声明 = bridge 也不会发，见 provider/service_tier.go）。
+  const activeProvKey = useAppStore((s) => s.settings.provider.active as string)
+  const tierValues = modelServiceTiers[activeProvKey]?.[model] ?? []
+  const tierItems = tierValues.length > 0
+    ? [
+        { key: '', label: t('composer.tier.default'), desc: t('composer.tier.defaultDesc') },
+        ...tierValues.map((v) => ({ key: v, label: v, desc: t('composer.tier.valueDesc') })),
+      ]
+    : []
   const switchModel = useAppStore((s) => s.switchModel)
   const mainPendingQueue = useAppStore((s) => s.pendingQueue) // 暂存队列（未推送 / 已推送待确认；逐条可编辑）
   const mainPendingQueueError = useAppStore((s) => s.pendingQueueError) // 推送失败提示（ask_batch ok:false 回滚，问题十）
@@ -1887,6 +1902,19 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
               title={focused ? t('composer.subInherited') : undefined}
               onSelect={compressing ? () => undefined : switchEffort}
             />
+            {/* 服务档位：端点声明了可选值才出现。与 Effort 分开 —— 一个管思考强度
+                （模型行为），一个管延迟/价格档（端点行为 + 计费倍率）。 */}
+            {tierItems.length > 0 && (
+              <ChipMenu
+                className="effort-chip"
+                label={<><span className="compact-chip-icon"><TierIcon size={14} /></span><span className="chip-full-label"><span style={{ color: 'var(--text-3)' }}>{t('composer.tier')}</span> <span className="mono">{serviceTier || t('composer.tier.default')}</span></span></>}
+                items={tierItems}
+                value={serviceTier}
+                disabled={compressing || Boolean(focused)}
+                title={focused ? t('composer.subInherited') : t('composer.tier.hint')}
+                onSelect={compressing ? () => undefined : switchServiceTier}
+              />
+            )}
             {/* 能力入口（设计 index.html:901）：图标 + 「能力」+ 数量 + chevron，落在
                 Effort 之后。数量 = 启用技能 + 内置斜杠命令（这个输入框真能触发的清单），
                 点它写入 `/` 打开**同一份**菜单 —— 不另造一份能力表。 */}
