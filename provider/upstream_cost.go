@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/seven7628/hai-harness/core"
 )
@@ -65,6 +66,10 @@ type UpstreamCost struct {
 	// 显式写入优先于尾部回看 —— 前者是协议层直接读到的字段，后者是字节扫描的兜底。
 	micro int64
 	has   bool
+
+	// requestedTier 本轮**请求时**实际发出去的 service_tier（"" = 没发）。
+	// 用途：响应不回显时按它计费 —— 发了 priority 却按默认价算，等于每笔少算一倍。
+	requestedTier string
 }
 
 // NewUpstreamCost 新建槽位（协议层不需要 ctx 时用，如 anthropic 的 ExtraFields 路径）。
@@ -109,6 +114,46 @@ func (c *UpstreamCost) CostMicro() (int64, bool) {
 		return c.micro, true
 	}
 	return upstreamCostFromTail(c.tail)
+}
+
+// upstreamTierRe 从响应尾部抓服务档位（OpenAI 的 chat/responses 响应都回显
+// `service_tier`；流式只有收尾帧带，16KB 尾部足够）。
+// 键名带引号做边界，故不会命中 `service_tier_preference` 之类的长键。
+var upstreamTierRe = regexp.MustCompile(`"service_tier"\s*:\s*"([^"]*)"`)
+
+// SetRequestedTier 记下本轮实际发出的档位（空 = 没发）。
+func (c *UpstreamCost) SetRequestedTier(tier string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.requestedTier = tier
+}
+
+// ServiceTier 本轮**实际生效**的档位：响应自报优先（服务端可能把 auto 落成 default），
+// 否则回落到请求时记录的值（服务端不回显不代表没生效）。两者都没有 = ""。
+func (c *UpstreamCost) ServiceTier() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if t := serviceTierFromTail(c.tail); t != "" {
+		return t
+	}
+	return c.requestedTier
+}
+
+// serviceTierFromTail 取最后一个非空的 service_tier（流式收尾帧为准）。
+func serviceTierFromTail(tail []byte) string {
+	ms := upstreamTierRe.FindAllSubmatch(tail, -1)
+	for i := len(ms) - 1; i >= 0; i-- {
+		if v := strings.TrimSpace(string(ms[i][1])); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // record 累积响应尾部（只保留最后 upstreamCostTailMax 字节）。
@@ -244,5 +289,7 @@ func (r *Registry) ApplyUsageCost(provider, model string, u *core.Usage, up *Ups
 		u.Cost = core.Cost{Total: micro, Priced: true, Source: core.CostSourceUpstream}
 		return
 	}
-	r.FillUsageCost(provider, model, u)
+	// 档位参与计费：端点的倍率规则只在**本轮真的用了该档位**时才命中
+	//（priority ×2 / flex ×0.5）。tier 取响应回显，取不到用请求时记录的。
+	r.FillUsageCostAt(provider, model, u, time.Now(), up.ServiceTier())
 }

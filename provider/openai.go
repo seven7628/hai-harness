@@ -459,6 +459,16 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req *StreamRequest, handler
 		Model:    req.Model,
 		Messages: msgs,
 	}
+	// 服务档位（OpenAI 规范顶层 `service_tier`：auto/default/flex/priority；网关可自报别的值）：
+	// 只有「端点/模型声明了、且用户确实选了」才发 —— 严格端点对未知字段可能 400，
+	// 少发一次只是没享受折扣，多发一次可能整轮失败。门控失败的原因由宿主在**选择档位时**
+	// 报给用户（那里有注册表和 UI），这里保持协议层安静。
+	if tier, _ := ResolveServiceTier(cfg.ServiceTier, reg.ServiceTiersFor(req.Provider, req.Model), p.capabilities.ServiceTiers); tier != "" {
+		apiReq.ServiceTier = openai.ServiceTier(tier)
+		upCost.SetRequestedTier(tier) // 计费按实际发出/回显的档位
+	} else if cfg.ServiceTier != "" {
+		upCost.SetRequestedTier("") // 明确没发：不能拿用户的选择去套倍率
+	}
 	if p.capabilities.supportsTools() {
 		apiReq.Tools = translateTools(req.Tools)
 	}

@@ -43,6 +43,10 @@ type ModelInfo struct {
 	// 价表（$/M tokens）。bridge 宿主价存在时以宿主价为准（Override 覆盖）。
 	Cost ModelPrice
 
+	// ServiceTiers 端点/模型声明支持的服务档位（"fast" / "priority" / "flex" / …）。
+	// 空 = 不声明 → 默认不发 service_tier（见 provider/service_tier.go 的门控规则）。
+	ServiceTiers []string
+
 	// 推理模型标记 + 思考档位映射（统一档位 → 厂商档位；nil = 透传/厂商默认）。
 	Reasoning      bool
 	ThinkingLevels map[ReasoningEffortLevel]string
@@ -701,6 +705,19 @@ func (r *Registry) MaxTokensFieldFor(provider, model string) string {
 		return info.MaxTokensField
 	}
 	return "max_completion_tokens" // 默认（现状行为）
+}
+
+// ServiceTiersFor 该模型声明支持的服务档位（空 = 不声明 = 不发）。
+// 查找链与 modelCapabilities 一致：精确（含 override）→ 别名/按名兜底 —— 不能用
+// Resolve（它是思考能力的查找链，只认「带思考声明」的 override，会把档位声明漏掉）。
+func (r *Registry) ServiceTiersFor(provider, model string) []string {
+	if info, ok := r.Lookup(provider, model); ok && len(info.ServiceTiers) > 0 {
+		return info.ServiceTiers
+	}
+	if info, ok := r.LookupAlias(provider, model); ok && len(info.ServiceTiers) > 0 {
+		return info.ServiceTiers
+	}
+	return nil
 }
 
 // MaxTokensDefaultFor 未显式指定时的默认输出上限（真实模型数据，非 8192 兜底）。

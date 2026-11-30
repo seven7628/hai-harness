@@ -77,3 +77,23 @@ func TestParseModelCatalogToleratesFlavours(t *testing.T) {
 }
 
 func approxF(a, b float64) bool { return a-b < 1e-9 && b-a < 1e-9 }
+
+// TestParseModelCatalogServiceTiers 端点自报的服务档位（Zen：capabilities.service_tier）。
+// 它是 service_tier 是否发送的**唯一**依据：没声明就不发（严格端点对未知字段可能 400）。
+func TestParseModelCatalogServiceTiers(t *testing.T) {
+	const body = `{"data":[
+	  {"id":"claude-opus-4-8","capabilities":{"reasoning":{"supported":true},"service_tier":["fast"]},
+	   "cost":{"text":{"input":{"price":5},"output":{"price":25}}}},
+	  {"id":"plain","capabilities":{"reasoning":{"supported":false}}}
+	]}`
+	got, err := parseModelCatalog([]byte(body))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if tiers := findEntry(t, got, "claude-opus-4-8").ServiceTiers; len(tiers) != 1 || tiers[0] != "fast" {
+		t.Fatalf("service_tier = %v, want [fast]", tiers)
+	}
+	if tiers := findEntry(t, got, "plain").ServiceTiers; len(tiers) != 0 {
+		t.Fatalf("未声明时不应有档位: %v", tiers)
+	}
+}

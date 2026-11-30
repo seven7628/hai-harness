@@ -176,3 +176,27 @@ func TestUserPriceKeepsEndpointSchedule(t *testing.T) {
 		t.Fatalf("高峰倍率 = ×%v, want ×2", got)
 	}
 }
+
+// TestEndpointServiceTiersReachRegistry 端点自报的 service_tier 能力必须进注册表：
+// 请求侧门控（provider.ResolveServiceTier）读的就是它 —— 没进去就等于永远不发。
+func TestEndpointServiceTiersReachRegistry(t *testing.T) {
+	pc := &providerConfig{
+		baseURL: map[string]string{"zen": "https://opencode.ai/zen/v1"},
+		models:  map[string]map[string]int64{"zen": {"claude-opus-4-8": 200_000}},
+		apiKey:  map[string]string{},
+		compat:  map[string]provider.OpenAICompatCapabilities{},
+	}
+	_, _ = priceRefreshTestEnv(t, pc)
+	pc.setEndpointCatalog("zen", []provider.ModelCatalogEntry{{
+		ID: "claude-opus-4-8", ServiceTiers: []string{"fast"},
+		Cost: &provider.ModelPrice{Input: 5, Output: 25},
+	}})
+	if tiers := pc.registry.ServiceTiersFor("zen", "claude-opus-4-8"); len(tiers) != 1 || tiers[0] != "fast" {
+		t.Fatalf("注册表档位 = %v, want [fast]", tiers)
+	}
+	// 端点不自描述时，compat 配置是唯一来源
+	pc.setCompat("zen2", provider.OpenAICompatCapabilities{ServiceTiers: []string{"flex"}})
+	if tiers := pc.compatServiceTiers("zen2"); len(tiers) != 1 || tiers[0] != "flex" {
+		t.Fatalf("compat 档位 = %v, want [flex]", tiers)
+	}
+}

@@ -150,7 +150,13 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
    计费只走 `FillUsageCostAt`（`ModelPrice.At` 展开）；任何调用方都不得直接拿四段相乘后
    忽略 `Rules`。未知谓词**整条丢弃并留痕**（`ModelCatalogEntry.Unmodeled` → `list_models`
    的 `unmodeled_count` + stderr）：「少算且看得见」优于「按猜的倍率算」。
-5. **价目快照落 `~/.go-code/prices.json`，与 `settings.prices` 分工。** `settings.prices` 是
+5. **服务档位（`service_tier`）只发端点声明过的值。** OpenAI 规范的顶层字段
+   （`auto|default|flex|priority`），语义是延迟/价格档；Anthropic 同名字段是 `auto|standard_only`
+   （是否允许走优先容量），**不是一回事，不得混用**。门控在 `provider.ResolveServiceTier`：
+   端点 `/models` 的 `capabilities.service_tier` 优先，其次 `openai_compat.service_tiers`，
+   两者都没有就不发（严格端点对未知字段可能 400）。计费用**响应回显**的档位，取不到回落到
+   请求时记录的值 —— 否则 priority 请求会按默认价记账，每笔少算一倍。
+6. **价目快照落 `~/.go-code/prices.json`，与 `settings.prices` 分工。** `settings.prices` 是
    **用户意志**（永远优先）；快照是「价源上次说了什么」，带 `source` / `fetched_at` / 端点指纹，
    可整体过期、可被下一次刷新覆盖。价源不可达 → 降级用快照并把 `stale` + `age_hours` 说清楚，
    而不是一句「价源不可达？」。端点快照在启动时**回灌注册表**：条件倍率不在 settings 里，

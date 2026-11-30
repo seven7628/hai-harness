@@ -1469,6 +1469,9 @@ func (pc *providerConfig) overrideRegistryLocked(name string) {
 				if ep.Reasoning {
 					info.Reasoning = true
 				}
+				if len(ep.ServiceTiers) > 0 {
+					info.ServiceTiers = ep.ServiceTiers
+				}
 			}
 		}
 		info.Provider = name
@@ -1571,6 +1574,10 @@ func (pc *providerConfig) modelCapabilities(prov string, models []string) map[st
 			"max_tokens":     info.MaxTokens,
 			"reasoning":      info.Reasoning,
 		}
+		// 服务档位：端点/模型声明了才下发（UI 据此渲染可选值；空 = 不支持，别显示开关）
+		if tiers := reg.ServiceTiersFor(prov, m); len(tiers) > 0 {
+			caps["service_tiers"] = tiers
+		}
 		// 价：用户手填 > 端点自报价 > 注册表（内置 + 归一兜底）。带上来源，前端才能把
 		// 「这个数是哪来的」说清楚 —— 只回显数字时用户无法区分 手填/端点/目录/无价。
 		if p, ok := userPriceFor(prov, m); ok {
@@ -1621,6 +1628,14 @@ func containsStr(ss []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// compatServiceTiers 端点级配置的服务档位（settings.openai_compat.service_tiers）。
+// 用于**不自描述**的端点（官方 OpenAI 的 /models 不带 capabilities）：没有它就不发。
+func (pc *providerConfig) compatServiceTiers(prov string) []string {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return pc.compat[prov].ServiceTiers
 }
 
 // baseURLOf 某 provider 的 base_url（价表刷新按端点匹配实时价源用）。

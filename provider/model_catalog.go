@@ -31,6 +31,8 @@ type ModelCatalogEntry struct {
 	MaxTokens     int64
 	Inputs        []string // ["text"] / ["text","image"]（ModelInfo.Inputs 口径）
 	Reasoning     bool
+	// ServiceTiers 端点声明支持的服务档位（"fast" / "priority" / …）。空 = 不声明。
+	ServiceTiers []string
 	// Unmodeled 端点报了本 Harness **不认识**的定价条件（如按模态分档的 factor 对象、
 	// 未知的 when 谓词）。此时受影响的规则被丢弃（不猜），并把事实留在这里 ——
 	// 「少算且看得见」优于「按猜的倍率算」。展示层据此提示成本可能是估算。
@@ -65,6 +67,9 @@ type catalogModel struct {
 		Reasoning struct {
 			Supported bool `json:"supported"`
 		} `json:"reasoning"`
+		// ServiceTier 端点声明支持的服务档位（如 OpenCode Zen 的 ["fast"]）。
+		// 空 = 不声明 → 默认不发 service_tier（门控见 service_tier.go）。
+		ServiceTier []string `json:"service_tier"`
 	} `json:"capabilities"`
 	Cost    json.RawMessage `json:"cost"`    // Zen 形状：{text:{input:{price,cache:{read}},output:{price}}}
 	Pricing json.RawMessage `json:"pricing"` // OpenRouter 形状：{prompt,completion,input_cache_read} 每 token
@@ -152,6 +157,7 @@ func parseModelCatalog(body []byte) ([]ModelCatalogEntry, error) {
 			MaxTokens:     m.Limit.Output,
 			Inputs:        m.inputs(),
 			Reasoning:     m.Capability.Reasoning.Supported,
+			ServiceTiers:  m.Capability.ServiceTier,
 			Unmodeled:     unmodeled,
 		})
 	}

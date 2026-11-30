@@ -32,9 +32,12 @@ type Config struct {
 	// 模型默认参数，每轮构建 StreamRequest 的取值来源
 	Model           string
 	ReasoningEffort provider.ReasoningEffortLevel
-	Temperature     *float64
-	TopP            *float64
-	MaxTokens       int64
+	// ServiceTier 服务档位（"priority" / "flex" / 端点自定义值；"" = 不发）。
+	// 只有端点/模型声明支持且用户显式选择时才会写进请求体（provider.ResolveServiceTier）。
+	ServiceTier string
+	Temperature *float64
+	TopP        *float64
+	MaxTokens   int64
 	// RetainReasoning 推理内容回传开关：nil = 按模型名自动判断（autoRetainReasoning）；
 	// true = 全量回传（opencode 网关等上游要求所有思考模型回传 reasoning_content，
 	// 缺失 400——bridge buildLoop 对 opencode provider 强制开启）；false = 一律丢弃。
@@ -701,10 +704,11 @@ type AgentLoop struct {
 
 	// 运行时可变配置：effort/model/max_tokens/contextWindow/goalAlignmentReminderRounds 会话期间可切换，下一次 LLM 请求生效
 	// （初始值 = cfg 对应字段；与 Mode 同为"运行中快照、下轮生效"的运行边界配置）
-	effortMu sync.RWMutex
-	effort   provider.ReasoningEffortLevel
-	modelMu  sync.RWMutex
-	model    string
+	effortMu    sync.RWMutex
+	effort      provider.ReasoningEffortLevel
+	serviceTier string // 服务档位（与 effort 同一把锁：都是「下轮生效」的请求级参数）
+	modelMu     sync.RWMutex
+	model       string
 	// 单次输出上限 / 上下文窗口：随模型切换联动（SetMaxTokens/SetContextWindow），
 	// 运行中的 Run 下一轮 LLM 立即读到新值（streamOnce / maybeCompact 均按 current 取值）
 	cfgMu                       sync.RWMutex
@@ -749,6 +753,7 @@ func NewAgentLoop(opts ...Option) *AgentLoop {
 	return &AgentLoop{
 		cfg:                         cfg,
 		effort:                      cfg.ReasoningEffort,
+		serviceTier:                 cfg.ServiceTier,
 		model:                       cfg.Model,
 		maxTokens:                   cfg.MaxTokens,
 		contextWindow:               cfg.ContextWindow,
@@ -768,6 +773,19 @@ func (a *AgentLoop) currentEffort() provider.ReasoningEffortLevel {
 	a.effortMu.RLock()
 	defer a.effortMu.RUnlock()
 	return a.effort
+}
+
+// SetServiceTier 会话期间切换服务档位：下一次 LLM 请求生效；"" = 不发（回默认档）。
+func (a *AgentLoop) SetServiceTier(tier string) {
+	a.effortMu.Lock()
+	a.serviceTier = tier
+	a.effortMu.Unlock()
+}
+
+func (a *AgentLoop) currentServiceTier() string {
+	a.effortMu.RLock()
+	defer a.effortMu.RUnlock()
+	return a.serviceTier
 }
 
 // SystemPromptText 下一次请求的完整系统提示词（宿主「提示词预览」自检用：
@@ -2131,6 +2149,7 @@ func (a *AgentLoop) streamOnce(ac *AgentContext, r *roundResult) (bool, error) {
 		Provider: a.cfg.ProviderName,
 		Config: &provider.RequestConfig{
 			Effort:          a.currentEffort(),
+			ServiceTier:     a.currentServiceTier(),
 			Temperature:     a.cfg.Temperature,
 			TopP:            a.cfg.TopP,
 			MaxTokens:       a.currentMaxTokens(),

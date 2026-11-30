@@ -48,6 +48,10 @@ type OpenAICompatCapabilities struct {
 	// ChatTemplateArgs baseten 端点的 chat_template_args（thinking 开关等）；
 	// 与 ThinkingFormat="baseten" 联动。非 nil 时按模板变量注入。
 	ChatTemplateArgs map[string]string `json:"chat_template_args,omitempty"`
+	// ServiceTiers 端点支持的服务档位（settings.openai_compat.service_tiers）。
+	// 端点 /models 自报 `capabilities.service_tier` 时以自报为准；两者都空 = 不发
+	// service_tier（严格端点对未知字段可能 400）。见 provider/service_tier.go。
+	ServiceTiers []string `json:"service_tiers,omitempty"`
 	// DeferredToolsMode kimi 延迟工具模式（"kimi"）；tool_result 带 added_tool_names
 	// 时把延迟工具转为正式 tools（大工具集优化）。空 = 不启用。
 	DeferredToolsMode string `json:"deferred_tools_mode,omitempty"`
@@ -181,6 +185,11 @@ type RequestConfig struct {
 	// ThinkingBudgetTokens Anthropic thinking 预算（tokens），仅 thinking 开启时生效。
 	// SDK 要求 ≥1024 且 < max_tokens；nil = 默认 1024。
 	ThinkingBudgetTokens *int64
+
+	// ServiceTier 本轮使用的服务档位（"priority" / "flex" / 端点自定义值；"" = 不发）。
+	// 门控见 ResolveServiceTier：只有端点/模型声明了该值才会真的写进请求体。
+	// 它同时影响计费 —— 端点的档位倍率规则只在这一轮**实际用了**该档位时命中。
+	ServiceTier string
 
 	// OpenAICompat 控制 OpenAI-compatible chat-completions 请求的可选字段。
 	// nil/零值保持历史完整请求；Minimal=true 用于只支持最小 OpenAI 兼容集的网关。

@@ -44,12 +44,15 @@ const (
 	CmdSessionPin    Command = "session_pin"
 
 	// —— 会话配置热切换 ——
-	CmdSwitchMode     Command = "switch_mode"
-	CmdSwitchEffort   Command = "switch_effort"
-	CmdSwitchPersona  Command = "switch_persona"
-	CmdSwitchModel    Command = "switch_model"
-	CmdSetProvider    Command = "set_provider"
-	CmdReloadSettings Command = "reload_settings"
+	CmdSwitchMode   Command = "switch_mode"
+	CmdSwitchEffort Command = "switch_effort"
+	// CmdSwitchServiceTier 切换服务档位（OpenAI service_tier：priority/flex/端点自定义值）。
+	// 门控在 provider 层（只发端点声明的值），命令层先校验并给出可选值。
+	CmdSwitchServiceTier Command = "switch_service_tier"
+	CmdSwitchPersona     Command = "switch_persona"
+	CmdSwitchModel       Command = "switch_model"
+	CmdSetProvider       Command = "set_provider"
+	CmdReloadSettings    Command = "reload_settings"
 	// CmdSetUILang 界面语言热通知（settings.lang 变化 → 仅刷新 Hub mesh 文案语言，不重建 loop）。
 	CmdSetUILang Command = "set_ui_lang"
 	// CmdMeshStatus 查询 Session Mesh 状态（本机身份 + 可连接地址 + 已连节点 + TLS），

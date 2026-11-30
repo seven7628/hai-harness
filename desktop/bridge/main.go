@@ -329,10 +329,13 @@ type bridgeSession struct {
 	// cfgMu 保护 provider/model/effort/providerExplicit：dispatch goroutine（资料页保存、
 	// switch_*）写，run goroutine（emit/metrics/checkpoint）每条事件读 —— 不加锁就是
 	// data race（P1-10 复审 B-2）。
-	cfgMu    sync.RWMutex
-	effort   string
-	model    string // 当前模型（switch_model 设置；下一次请求生效）
-	provider string // 当前 provider（set_provider 重建时更新；emit 打标价表用）
+	cfgMu  sync.RWMutex
+	effort string
+	// serviceTier 服务档位（"priority"/"flex"/端点自定义；"" = 不发）。
+	// 与 effort 同为「下轮生效」的请求级参数：switch_service_tier 改它 + 同步 loop。
+	serviceTier string
+	model       string // 当前模型（switch_model 设置；下一次请求生效）
+	provider    string // 当前 provider（set_provider 重建时更新；emit 打标价表用）
 	// subagentEffort 子 agent 档位持有者（spawn/explore/文件化人设 loop）：switch_effort
 	// 时与主 loop 同步 —— 子 agent 追随主 loop（2026-09 决策）。rebuildLoop 换代。
 	subagentEffort *subagentEffortRef
@@ -1133,6 +1136,23 @@ func (bs *bridgeSession) modelCfg() (provider, model, effort string) {
 	bs.cfgMu.RLock()
 	defer bs.cfgMu.RUnlock()
 	return bs.provider, bs.model, bs.effort
+}
+
+// serviceTierOf 当前会话的服务档位（"" = 不发）。
+func (bs *bridgeSession) serviceTierOf() string {
+	bs.cfgMu.RLock()
+	defer bs.cfgMu.RUnlock()
+	return bs.serviceTier
+}
+
+// setServiceTier 改服务档位并同步到运行中的 loop（下一次 LLM 请求生效）。
+func (bs *bridgeSession) setServiceTier(tier string) {
+	bs.cfgMu.Lock()
+	bs.serviceTier = tier
+	bs.cfgMu.Unlock()
+	if bs.loop != nil {
+		bs.loop.SetServiceTier(tier)
+	}
 }
 
 // editModelCfg 在写锁内修改 provider/model/effort（空串 = 不改）。
@@ -3611,6 +3631,47 @@ func (m *manager) dispatch(c command) {
 			bs.subagentEffort.set(provider.ReasoningEffortLevel(eff))
 		}
 		m.resp(c, true, "", map[string]any{"effort": eff})
+
+	case CmdSwitchServiceTier:
+		bs := m.get(ws, sid)
+		if bs == nil {
+			m.respCode(c, false, "session not found", "session_not_found", nil)
+			return
+		}
+		tier := strings.TrimSpace(str(c.Payload, "service_tier"))
+		prov, model, _ := bs.modelCfg()
+		reg := m.provCfg.registry
+		if reg == nil {
+			reg = provider.NewRegistry()
+		}
+		allowed := reg.ServiceTiersFor(prov, model)
+		if len(allowed) == 0 {
+			allowed = m.provCfg.compatServiceTiers(prov)
+		}
+		if tier != "" {
+			if len(allowed) == 0 {
+				m.respCode(c, false,
+					"该模型/端点未声明支持服务档位（service_tier）：可在 Provider 兼容项里声明 service_tiers 后重试",
+					"service_tier_unsupported", nil)
+				return
+			}
+			matched := ""
+			for _, a := range allowed {
+				if strings.EqualFold(strings.TrimSpace(a), tier) {
+					matched = strings.TrimSpace(a)
+					break
+				}
+			}
+			if matched == "" {
+				m.respCode(c, false,
+					fmt.Sprintf("档位 %q 不在该模型的可选值（%s）里", tier, strings.Join(allowed, "/")),
+					"service_tier_invalid", nil)
+				return
+			}
+			tier = matched
+		}
+		bs.setServiceTier(tier) // "" = 清除（回默认档，不发字段）
+		m.resp(c, true, "", map[string]any{"service_tier": tier, "allowed": allowed})
 
 	case CmdSwitchPersona:
 		bs := m.get(ws, sid)
@@ -6849,6 +6910,7 @@ func (m *manager) rebuildLoop(bs *bridgeSession) {
 		func() context.Context { return bs.s.Context() }, bs.s.Registry(), bs.questions, ws.skills, profile, &sandboxReleaseGate{m: m, ws: bs.workspace, id: bs.id})
 	bs.s.SetLoop(loop)
 	bs.loop = loop
+	loop.SetServiceTier(bs.serviceTierOf()) // 重建不丢档位（与 effort 同一条重建路径）
 	bs.eng = eng
 	bs.subagentEffort = effortRef // 子 agent 档位持有者随新引擎换代（旧引擎的 loop 已废弃）
 	bs.skillCaps = caps           // 与本次 loop 注入清单的**同一对象**（skills 命令读它）
