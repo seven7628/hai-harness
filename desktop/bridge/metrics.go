@@ -129,12 +129,20 @@ func setUserPrice(provider string, prices map[string]provider.ModelPrice) {
 // 与 SDK MaxCost/持久化同口径，事件/checkpoint/指标聚合不再依赖宿主并行价表。
 // 回退（历史 JSONL 等 Usage.Cost 未填充的旧数据）：priceFor（用户价 > 内置价表）。
 func costUsd(provider, model string, u core.Usage) float64 {
+	cost, _ := costUsdWithRule(provider, model, u)
+	return cost
+}
+
+// costUsdWithRule 同 costUsd，另给出**这次计价命中的条件规则**（阶梯/分时/档位），
+// 空串 = 基础价。指标据此回答「成本里有多少是按档位算的」，也用来核对
+// 「长上下文请求是不是真的走了阶梯」——所以历史行重算时也要能报出规则。
+func costUsdWithRule(provider, model string, u core.Usage) (float64, string) {
 	// 上游实收优先：Total 为 0 也是正确结论（免费额度/订阅端点），不能当「没数据」再折算。
 	if u.Cost.Source == core.CostSourceUpstream {
-		return float64(u.Cost.Total) / 1e6
+		return float64(u.Cost.Total) / 1e6, u.Cost.Rule
 	}
 	if u.Cost.Total > 0 {
-		return float64(u.Cost.Total) / 1e6
+		return float64(u.Cost.Total) / 1e6, u.Cost.Rule
 	}
 	p, ok := priceFor(provider, model)
 	if !ok {
@@ -142,10 +150,11 @@ func costUsd(provider, model string, u core.Usage) float64 {
 			p, ok = priceFor("deepseek", model)
 		}
 		if !ok {
-			return 0 // 未知 provider/模型无价表：不计费（不阻塞指标）
+			return 0, "" // 未知 provider/模型无价表：不计费（不阻塞指标）
 		}
 	}
 	// 阶梯只依赖 token 数 → 历史记录也能安全应用（分时倍率不行：没有可信的请求时刻）。
+	rule := p.TierNote(u.Input)
 	p = p.TierAt(u.Input)
 	// 未命中输入（core 口径唯一实现；下限 0 防异常负数）
 	miss := u.CacheMiss()
@@ -161,7 +170,7 @@ func costUsd(provider, model string, u core.Usage) float64 {
 	} else {
 		out += float64(u.Output) * p.Output
 	}
-	return out / 1e6
+	return out / 1e6, rule
 }
 
 // MetricsEntry 单次模型调用的原始用量（不含价——价表在聚合层，改价可回溯重算）。
@@ -207,6 +216,10 @@ type Totals struct {
 	// UnpricedCalls 本组里**无可用价**的调用数（Cost.Priced=false 且非旧行）：成本为 0 是
 	// 「不知道花了多少」而非免费 —— 展示层据此标注该组成本偏低（如某模型未收录价）。
 	UnpricedCalls int64
+	// RuledCalls 本组里**命中条件定价规则**（上下文阶梯 / 分时 / 服务档位）的调用数。
+	// 与 PricedCalls 不互斥（有价且按规则）；用来回答「成本里有多少是按档位算的」，
+	// 也便于核对「是不是所有长上下文请求都真的走了阶梯」。
+	RuledCalls int64
 }
 
 // GroupTotals 一个分组的合计。Key = 日期（YYYY-MM-DD）/ 模型名 / workspace 路径。
@@ -255,6 +268,7 @@ type MetricsStats struct {
 	PricedCalls         int64 // 命中可用价表的调用数
 	UnpricedCalls       int64 // 无可用价（含价表标 0）的调用数：成本偏低，非免费
 	UnknownPricingCalls int64 // 旧行（字段缺失），有价性未知
+	RuledCalls          int64 // 命中条件规则（阶梯/分时/档位）的调用数
 
 	// 失败尝试（2026-09-23 决策「失败尝试也要记账」）：llm_error 每次尝试一行，
 	// 与成功调用（call）分开统计 —— 调用数看 call，重试浪费看 RetryCostUsd。
@@ -360,7 +374,8 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 		if q.Workspace != "" && e.Workspace != q.Workspace {
 			continue
 		}
-		cost := costUsd(e.Provider, e.Model, e.Usage) // 价表在聚合层：改价重算历史
+		// 价表在聚合层：改价重算历史。rule 同时给「命中条件规则」计数用。
+		cost, rule := costUsdWithRule(e.Provider, e.Model, e.Usage)
 		// 行类型（2026-09-23）：失败尝试与成功调用分开计数 —— 调用数看 call，
 		// 重试浪费看 RetryCostUsd（拿不到用量的失败尝试也计数，只是成本为 0）。
 		if e.Kind == MetricsKindAttemptFailed {
@@ -382,6 +397,11 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 		default:
 			stats.UnpricedCalls++
 			unpriced = true
+		}
+		// 条件规则计数与上面三分桶**正交**：三分桶问「这个价可信吗」，这里问
+		// 「这个价是不是按档位算的」。旧行（Source 缺失）会在聚合层重算，也可能命中阶梯。
+		if rule != "" {
+			stats.RuledCalls++
 		}
 		day := e.Timestamp.Local().Format("2006-01-02")
 		// 全历史段（Stats 数据源；不受 From/To 影响）
@@ -413,6 +433,9 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 		if unpriced {
 			rep.Total.UnpricedCalls++
 		}
+		if rule != "" {
+			rep.Total.RuledCalls++
+		}
 
 		addGroup := func(idx map[string]int, groups *[]GroupTotals, key string) {
 			i, ok := idx[key]
@@ -431,6 +454,9 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 			g.CostUsd += cost
 			if unpriced {
 				g.UnpricedCalls++
+			}
+			if rule != "" {
+				g.RuledCalls++
 			}
 		}
 		addGroup(dayIdx, &byDayGroups, day)
@@ -455,6 +481,9 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 		dg.CostUsd += cost
 		if unpriced {
 			dg.UnpricedCalls++
+		}
+		if rule != "" {
+			dg.RuledCalls++
 		}
 	}
 	if err := sc.Err(); err != nil {

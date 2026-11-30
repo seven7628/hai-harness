@@ -306,3 +306,35 @@ func TestFillUsageCostRecordsRule(t *testing.T) {
 		t.Fatalf("输入成本 = %d, want 1,200,000", u.Cost.Input)
 	}
 }
+
+// TestTierNoteMatchesTierAt 「按哪档算」与「算成多少」必须同源：指标/展示读 note，
+// 计费读价格，两者一旦分叉，报表就会说「这笔按档位算的」却收了基础价的钱。
+func TestTierNoteMatchesTierAt(t *testing.T) {
+	p := ModelPrice{Input: 1, Output: 10, Rules: []PriceRule{
+		{Match: PriceMatch{MinPromptTokens: 128000}, Tier: &PriceTier{Input: 2, Output: 20}},
+		{Match: PriceMatch{MinPromptTokens: 272000}, Tier: &PriceTier{Input: 4, Output: 40}},
+	}}
+	cases := []struct {
+		tokens int64
+		note   string
+		input  float64
+	}{
+		{0, "", 1},
+		{127_999, "", 1},
+		{128_000, "tier≥128000", 2}, // 阈值 >=：恰好命中
+		{200_000, "tier≥128000", 2},
+		{272_000, "tier≥272000", 4}, // 取最大命中档，不是叠加
+	}
+	for _, c := range cases {
+		if got := p.TierNote(c.tokens); got != c.note {
+			t.Fatalf("TierNote(%d) = %q, want %q", c.tokens, got, c.note)
+		}
+		if got := p.TierAt(c.tokens).Input; got != c.input {
+			t.Fatalf("TierAt(%d).Input = %v, want %v（note=%q 必须与价格同源）", c.tokens, got, c.input, c.note)
+		}
+	}
+	// 不带规则的基础价永远 note 为空 —— 别让「基础价」被当成一种规则。
+	if got := (ModelPrice{Input: 1}).TierNote(1_000_000); got != "" {
+		t.Fatalf("无规则时 TierNote = %q, want 空", got)
+	}
+}

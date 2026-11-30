@@ -219,6 +219,15 @@ func (p ModelPrice) TierAt(promptTokens int64) ModelPrice {
 	return out
 }
 
+// TierNote 返回 TierAt 会命中的那一档的说明（形如 "tier≥200000"），空串 = 基础价。
+// 与 TierAt 严格同源（同一个 selectTier），供指标/展示回答「这笔按哪档算的」。
+func (p ModelPrice) TierNote(promptTokens int64) string {
+	if _, note, ok := p.selectTier(PriceContext{PromptTokens: promptTokens}); ok {
+		return note
+	}
+	return ""
+}
+
 // At 该时刻生效的单价（只按时间/档位展开倍率；**不含**上下文阶梯 —— 不知道规模）。
 // 返回值不带 Rules —— 否则调用方再 At 一次就会重复乘。
 func (p ModelPrice) At(at time.Time, tier string) ModelPrice {

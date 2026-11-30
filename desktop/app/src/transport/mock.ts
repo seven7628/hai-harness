@@ -6220,6 +6220,10 @@ function mockMetricsReport(from: string): Record<string, unknown> {
   const unknownCalls = Math.max(1, Math.round(mockCalls * 0.05))
   const pricedCalls = Math.max(0, mockCalls - unpricedCalls - unknownCalls)
   const unpricedKey = modelsTotal.length > 0 ? modelsTotal[modelsTotal.length - 1].key : ''
+  // 按档位计费（2026-11-30）：真桥数的是「命中上下文阶梯/分时/服务档位」的调用。
+  // mock 把它们挂到第一个模型上，让统计页那张卡片在浏览器里也能渲染/断言。
+  const ruledKey = modelsTotal.length > 0 ? modelsTotal[0].key : ''
+  const ruledCalls = Math.max(1, Math.round(pricedCalls * 0.18))
   return {
     Stats: {
       TotalTokens: totalIn + totalOut,
@@ -6237,6 +6241,7 @@ function mockMetricsReport(from: string): Record<string, unknown> {
       PricedCalls: pricedCalls,
       UnpricedCalls: unpricedCalls,
       UnknownPricingCalls: unknownCalls,
+      RuledCalls: ruledCalls,
     },
     // Reasoning ⊆ Output、CacheWrite1h ⊆ CacheWrite（2026-09-23 补齐维度）：mock 按固定
     // 比例派生（真桥是上游回报的真实值），让统计页的「思考占比」在浏览器里可渲染
@@ -6268,6 +6273,8 @@ function mockMetricsReport(from: string): Record<string, unknown> {
         CostUsd: m.CostUsd,
         // 最后一个模型当作「价表未收录」：无价调用计数（卡片 hint 的主要来源）
         UnpricedCalls: m.key === unpricedKey ? unpricedCalls : 0,
+        // 第一个模型当作「走阶梯价」：按档位计费计数（与无价正交）
+        RuledCalls: m.key === ruledKey ? ruledCalls : 0,
       }))
       .sort((a, b) => a.Key.localeCompare(b.Key)),
     ByWorkspace: [

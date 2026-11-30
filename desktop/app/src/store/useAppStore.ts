@@ -251,6 +251,9 @@ export interface MetricsTotals {
   // UnpricedCalls 本组无可用价的调用数（Cost.Priced=false 且非旧行）：成本 0 是
   // 「不知道花了多少」而非免费 —— 展示层据此标注该组成本偏低（如某模型未收录价）。
   UnpricedCalls?: number
+  // RuledCalls 本组按**条件定价规则**（上下文阶梯 / 分时 / 服务档位）计费的调用数。
+  // 与 UnpricedCalls 正交：那个问「价可信吗」，这个问「价是不是按档位算的」。
+  RuledCalls?: number
 }
 export interface MetricsGroup extends MetricsTotals {
   Key: string
@@ -284,6 +287,8 @@ export interface MetricsStats {
   PricedCalls?: number
   UnpricedCalls?: number
   UnknownPricingCalls?: number
+  // RuledCalls 命中条件规则（阶梯/分时/档位）的调用数：报表据此说明成本构成。
+  RuledCalls?: number
 }
 export interface MetricsReport {
   Total: MetricsTotals

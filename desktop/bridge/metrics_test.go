@@ -430,6 +430,69 @@ func TestMetricsUnpricedRatio(t *testing.T) {
 	}
 }
 
+// TestMetricsRuledCalls 「成本里有多少是按条件规则（阶梯/分时/档位）算的」。
+// 四个计数点（Stats / Total / ByModel / ByDay）必须一致 —— 漏一处报表就自相矛盾：
+// 顶端说 2 笔按档位，分模型却说 0 笔。
+func TestMetricsRuledCalls(t *testing.T) {
+	s := testStore(t)
+	day := time.Date(2026, 11, 30, 10, 0, 0, 0, time.Local)
+
+	// 注入一条带阶梯的价（base 1/10 + 两档）。用聚合层重算路径：
+	// 行里 Cost.Total=0（旧行）→ costUsdWithRule 走 TierAt，规则名由 TierNote 补出来。
+	priceTableMu.Lock()
+	saved := priceTable
+	priceTable = map[string]map[string]ModelPrice{
+		"acme": {"big": {Input: 1, Output: 10, Rules: []provider.PriceRule{
+			{Match: provider.PriceMatch{MinPromptTokens: 200000},
+				Tier: &provider.PriceTier{Input: 2, Output: 20}},
+		}}},
+	}
+	priceTableMu.Unlock()
+	t.Cleanup(func() {
+		priceTableMu.Lock()
+		priceTable = saved
+		priceTableMu.Unlock()
+	})
+
+	// 1) 长上下文 → 命中阶梯（成本也按档位价：0.4+2.0 = 2.4 而非 0.2+1.0）
+	mustRecord(t, s, day, "/ws", "s1", "acme", "big", core.Usage{Input: 200_000, Output: 100_000})
+	// 2) 短上下文 → 基础价，不算命中
+	mustRecord(t, s, day, "/ws", "s1", "acme", "big", core.Usage{Input: 1_000, Output: 1_000})
+
+	rep, err := s.Aggregate(MetricsQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Stats.RuledCalls != 1 {
+		t.Fatalf("Stats.RuledCalls = %d, want 1", rep.Stats.RuledCalls)
+	}
+	if rep.Total.RuledCalls != 1 {
+		t.Fatalf("Total.RuledCalls = %d, want 1", rep.Total.RuledCalls)
+	}
+	if len(rep.ByModel) != 1 || rep.ByModel[0].RuledCalls != 1 {
+		t.Fatalf("ByModel.RuledCalls 缺失: %+v", rep.ByModel)
+	}
+	if len(rep.ByDay) != 1 || rep.ByDay[0].RuledCalls != 1 {
+		t.Fatalf("ByDay.RuledCalls 缺失: %+v", rep.ByDay)
+	}
+	// 命中规则的行必须真的按档位价计（否则计数与金额不同源，等于自欺）：
+	// 长上下文 200k×2 + 100k×20 = 2.4；短上下文 1k×1 + 1k×10 = 0.011。
+	if got := rep.Total.CostUsd; abs(got-2.411) > 1e-9 {
+		t.Fatalf("Total.CostUsd = %v, want 2.411（2.4 档位 + 0.011 基础）", got)
+	}
+	// 上游已回填 Rule 的行：不再重算，直接采用（与 FillUsageCostAt 同口径）
+	mustRecord(t, s, day, "/ws", "s1", "acme", "big", core.Usage{Input: 10, Output: 10,
+		Cost: core.Cost{Total: 42, Priced: true, Source: core.CostSourceOverride, Rule: "×2"}})
+	rep2, err := s.Aggregate(MetricsQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Stats.RuledCalls != 2 || rep2.Total.RuledCalls != 2 {
+		t.Fatalf("持久化 Rule 未计入: stats %d / total %d, want 2/2",
+			rep2.Stats.RuledCalls, rep2.Total.RuledCalls)
+	}
+}
+
 // mustRecordKind 带行类型（Kind）的记录：失败尝试（attempt_failed）与成功调用分开统计。
 func mustRecordKind(t *testing.T, s *FileMetricsStore, ts time.Time, prov, model string, u core.Usage, kind string) {
 	t.Helper()

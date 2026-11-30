@@ -75,6 +75,25 @@ export default function UsageStats() {
     return { up, priced, unknown, pct, top }
   }, [stats, metrics])
 
+  // 按档位计费占比（2026-11-30，§9 可观测性）：回答「成本里有多少是按条件规则算的」。
+  // 它与无价占比正交 —— 那个问「价可信吗」，这个问「价是不是按档位算的」；
+  // 长上下文请求没进这个数 = 阶梯没命中（或价源没带阶梯），是能自查的回归信号。
+  const ruled = useMemo(() => {
+    const s = stats
+    if (!s) return undefined
+    const n = s.RuledCalls ?? 0
+    if (n <= 0) return undefined
+    const priced = s.PricedCalls ?? 0
+    const pct = priced > 0 ? Math.min(100, (n / priced) * 100) : 0
+    const top = (metrics?.ByModel ?? [])
+      .filter((g) => (g.RuledCalls ?? 0) > 0)
+      .sort((a, b) => (b.RuledCalls ?? 0) - (a.RuledCalls ?? 0))
+      .slice(0, 3)
+      .map((g) => `${g.Key}(${g.RuledCalls})`)
+      .join(' · ')
+    return { n, pct, top }
+  }, [stats, metrics])
+
   const empty = !stats || (stats.ActiveDays === 0 && days.length === 0)
 
   return (
@@ -140,6 +159,16 @@ export default function UsageStats() {
                   .replace('{priced}', String(unpriced.priced))
                   .replace('{unknown}', String(unpriced.unknown))
                   .replace('{models}', unpriced.top || '—')}
+              />
+            )}
+            {ruled && (
+              <StatCard
+                value={`${ruled.pct.toFixed(ruled.pct < 10 ? 1 : 0)}%`}
+                label={t('usage.card.ruled')}
+                hint={t('usage.card.ruledHint')
+                  .replace('{n}', String(ruled.n))
+                  .replace('{pct}', ruled.pct.toFixed(ruled.pct < 10 ? 1 : 0))
+                  .replace('{models}', ruled.top || '—')}
               />
             )}
           </div>
