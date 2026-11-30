@@ -4,7 +4,7 @@
 // 上游计数异常（cacheRead > input）不输出 >100 的数，但要能被上层标出来。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cacheHit } from './cache'
+import { cacheHit, currentContextHit } from './cache'
 
 test('命中率 = cacheRead / input（input 含命中与写入）', () => {
   // 真实一轮：in 166,201 / cacheRead 164,608 → 99.04%
@@ -38,4 +38,18 @@ test('非法输入不产出 NaN', () => {
   assert.equal(cacheHit(Number.NaN, 100).pct, 0)
   assert.equal(cacheHit(100, Number.NaN).pct, undefined)
   assert.equal(cacheHit(-5, 100).pct, 0, '负数按 0（上游计数漂移）')
+})
+
+test('当前上下文命中率 = 最近一次主 run 调用（跳过子 agent）', () => {
+  const turns = [
+    { runId: 'r1', input: 1000, cacheRead: 0 },
+    { runId: 'main', input: 1000, cacheRead: 900 },
+    { runId: 'sub-1', input: 500, cacheRead: 10 }, // 子 agent 的冷前缀不属于「当前上下文」
+  ]
+  assert.equal(currentContextHit(turns, (r) => r === 'sub-1'), 90)
+})
+
+test('没有主 run 调用时不给数（不拿子 agent 的顶）', () => {
+  assert.equal(currentContextHit([{ runId: 'sub-1', input: 10, cacheRead: 1 }], () => true), undefined)
+  assert.equal(currentContextHit([], () => false), undefined)
 })

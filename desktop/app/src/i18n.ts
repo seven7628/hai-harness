@@ -733,7 +733,8 @@ const zh: Record<string, string> = {
   'rp.maximized.restore': '还原（回到会话）',
   // 状态栏
   'status.cache': '缓存',
-  'status.cacheTitle': '缓存命中 {hit} / 输入 {input}，写入 {write}',
+  'status.cacheTitle': '缓存命中 {hit} / 输入 {input}，写入 {write}（会话累计，与 in/out、total 同口径）',
+  'status.cacheNow': '；当前上下文命中 {pct}%（最近一轮主 agent 调用）',
   'status.cache1h': '；其中 1h 档写入 {write1h}（长缓存写入价 2× 输入价）',
   'status.mode.hitl': '用户确认',
   // bridge 生命周期（退出横幅 / 新建超时）
@@ -3162,7 +3163,8 @@ const en: Record<string, string> = {
   'rp.maximized.close': 'Close the right panel (back to session)',
   'rp.maximized.restore': 'Restore (back to session)',
   'status.cache': 'Cache',
-  'status.cacheTitle': 'cache hit {hit} / input {input}, written {write}',
+  'status.cacheTitle': 'cache hit {hit} / input {input}, written {write} (session total, same scope as in/out)',
+  'status.cacheNow': '; current context hit {pct}% (latest main-agent call)',
   'status.cache1h': '; of which 1h-TTL written {write1h} (long-cache write costs 2× input)',
   'status.mode.hitl': 'HITL',
   'bridge.exited': 'Bridge exited',

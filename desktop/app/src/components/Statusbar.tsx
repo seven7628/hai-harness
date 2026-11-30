@@ -1,6 +1,6 @@
-import { useAppStore, modelWindowOf } from '../store/useAppStore'
+import { useAppStore, modelWindowOf, isSubAgentRun } from '../store/useAppStore'
 import { ctxTokensOf, ctxWindowOf } from '../lib/ctxScope'
-import { cacheHit } from '../lib/cache'
+import { cacheHit, currentContextHit } from '../lib/cache'
 import { fmtTokens, fmtUsd } from './ui'
 import { useT } from '../i18n'
 
@@ -12,6 +12,7 @@ export default function Statusbar() {
   const t = useT()
   const usage = useAppStore((s) => s.usage)
   const turns = useAppStore((s) => s.turns)
+  const view = useAppStore((s) => (s.activeSessionId ? s.views[s.activeSessionId] : undefined))
   const turnsTotal = useAppStore((s) => s.turnsTotal)
   // 上下文读数跟着「正在看谁」走（聚焦子智能体 = 那个 run 自己的分子/分母）
   const ctxTokens = useAppStore(ctxTokensOf)
@@ -37,10 +38,15 @@ export default function Statusbar() {
   // 1h 档写入量（2026-09-23 补齐维度）：Anthropic 长缓存独有 —— 5m/1h 两种缓存规模的
   // 成本差近一倍（1h 写入价 2× 输入价），tooltip 里能区分才看得懂「重写量」的含义。
   const cache1h = usage.cacheWrite1h > 0 ? t('status.cache1h').replace('{write1h}', fmtTokens(usage.cacheWrite1h)) : ''
+  // 旁边那个数是**会话累计**（和 in/out、total、cost、回合同族），会被历史轮次稀释；
+  // 「现在这个上下文缓存还灵不灵」是另一个数（最近一轮主调用）—— 悬停里两个都给，
+  // 否则 93.3% 和 ctx 面板的 99.9% 会被读成「同一个数算错了」。
+  const nowHit = currentContextHit(turns, (runId) => (view ? isSubAgentRun(view, runId ?? '') : false))
   const cacheTitle = t('status.cacheTitle')
     .replace('{hit}', `${fmtTokens(usage.cacheRead)}`)
     .replace('{input}', `${fmtTokens(usage.input)}`)
     .replace('{write}', `${fmtTokens(usage.cacheWrite)}`) + cache1h
+    + (nowHit != null ? t('status.cacheNow').replace('{pct}', nowHit.toFixed(2)) : '')
   return (
     <footer className="statusbar">
       <span className="sb-run">{streaming ? 'running' : 'idle'} · run0</span>

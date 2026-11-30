@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ClipboardEvent as ReactClipboardEvent, DragEvent as ReactDragEvent } from 'react'
-import { cacheHit } from '../lib/cache'
+import { cacheHit, currentContextHit } from '../lib/cache'
 import { ctxEstimatedOf, ctxTokensOf, ctxWindowOf } from '../lib/ctxScope'
 import { useAppStore, modelWindowOf, QUEUE_CAP, queuedText, queuedHasAttach, modelSupportsImage, inputTypesForProvider, BUILTIN_SLASH, mainRunActive, isSubAgentRun, agentQueueKey } from '../store/useAppStore'
 import type { QueuedContent } from '../store/useAppStore'
@@ -380,14 +380,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     }
     return undefined
   })()
-  const ctxCachePct = (() => {
-    for (let i = turns.length - 1; i >= 0; i--) {
-      const tn = turns[i]
-      if (activeView && isSubAgentRun(activeView, tn.runId ?? '')) continue // 子 agent 轮不属于「当前上下文」
-      return cacheHit(tn.cacheRead, tn.input).pct
-    }
-    return undefined
-  })()
+  // 子 agent 轮不属于「当前上下文」（lib/cache 里是唯一实现，状态栏悬停用同一个）
+  const ctxCachePct = currentContextHit(turns, (runId) => Boolean(activeView && isSubAgentRun(activeView, runId ?? '')))
   // ctx 环 hover：上下文构成面板。140ms 延迟——快速划过（如去点发送）不弹面板；
   // 面板是 ctx 的同级兄弟节点（不是 .ctx 的子节点），所以点面板不会误触「点击压缩」。
   const [ctxPanelOpen, setCtxPanelOpen] = useState(false)

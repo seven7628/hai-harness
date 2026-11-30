@@ -29,3 +29,23 @@ export function cacheHit(cacheRead?: number, input?: number): CacheHit {
   // 浮点擦边（99.99999999）只是舍入噪音，不算异常
   return { pct: raw, overInput: false }
 }
+
+/** 当前上下文的命中率 = 最近一次**主 run** 调用的 cacheRead/input。
+ *
+ * 为什么不直接用会话累计值：它是「这个会话的缓存效率」，会被历史轮次（冷启动 / 过期 /
+ * 子 agent 各自的冷前缀）稀释 —— 实测同一时刻：当前上下文 99.9%、会话累计 92.2%。
+ * 想知道「现在这个上下文缓存还灵不灵」只有最近一轮能回答（ctx 面板的主数就是它）。
+ * 子 agent 的调用有自己的上下文，不属于「当前上下文」，跳过。
+ *
+ * isSub 由调用方给（store 的 isSubAgentRun 需要 view，lib 不该依赖 store）。 */
+export function currentContextHit(
+  turns: readonly { runId?: string; cacheRead: number; input: number }[],
+  isSub: (runId?: string) => boolean,
+): number | undefined {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const t = turns[i]
+    if (isSub(t.runId)) continue
+    return cacheHit(t.cacheRead, t.input).pct
+  }
+  return undefined
+}
