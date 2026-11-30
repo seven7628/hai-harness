@@ -1626,7 +1626,10 @@ function ModelPriceRow({ pid, model, onSaved }: { pid: string; model: string; on
       <div className="prov-price-hint">
         {t('provider.priceHint')}
         {srcLabel && (
-          <span className={`prov-price-src src-${srcKind ?? 'none'}`}>
+          <span
+            className={`prov-price-src src-${srcKind ?? 'none'}`}
+            title={srcKind === 'override' ? t('provider.priceSrcOverrideHint') : undefined}
+          >
             {srcLabel}
             {multiplier && multiplier !== 1 ? ` · ×${multiplier}` : ''}
           </span>
