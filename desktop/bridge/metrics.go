@@ -143,10 +143,23 @@ func costUsd(provider, model string, u core.Usage) float64 {
 			return 0 // 未知 provider/模型无价表：不计费（不阻塞指标）
 		}
 	}
+	// 阶梯只依赖 token 数 → 历史记录也能安全应用（分时倍率不行：没有可信的请求时刻）。
+	p = p.TierAt(u.Input)
 	// 未命中输入（core 口径唯一实现；下限 0 防异常负数）
 	miss := u.CacheMiss()
 	// CacheWrite 有价才计（多数厂商无缓存写入价 = 0）
-	return (float64(miss)*p.Input + float64(u.CacheRead)*p.CacheRead + float64(u.CacheWrite)*p.CacheWrite + float64(u.Output)*p.Output) / 1e6
+	out := float64(miss)*p.Input + float64(u.CacheRead)*p.CacheRead + float64(u.CacheWrite)*p.CacheWrite
+	// 思考有独立价时按 token 拆分（与 FillUsageCostAt 同口径）
+	if p.Reasoning != nil {
+		thinking := u.Reasoning
+		if thinking > u.Output {
+			thinking = u.Output
+		}
+		out += float64(u.Output-thinking)*p.Output + float64(thinking)**p.Reasoning
+	} else {
+		out += float64(u.Output) * p.Output
+	}
+	return out / 1e6
 }
 
 // MetricsEntry 单次模型调用的原始用量（不含价——价表在聚合层，改价可回溯重算）。

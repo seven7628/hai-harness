@@ -18,6 +18,10 @@ type ModelPrice struct {
 	CacheRead  float64 `json:"cache_read"`
 	CacheWrite float64 `json:"cache_write"`
 	Output     float64 `json:"output"`
+	// Reasoning 思考 token 的独立单价（USD/1M；models.dev 的 cost.reasoning）。
+	// nil = 思考按 Output 价（绝大多数厂商）；非 nil 时 Output 价只作用于正文 token，
+	// 思考部分按本价计 —— 见 FillUsageCostAt 的拆分（Total 不双计）。
+	Reasoning *float64 `json:"reasoning,omitempty"`
 	// Rules 条件倍率（端点自报价的 multipliers：分时 / 限期 / 服务档位）。
 	// 上面四段是**基础价**；实际单价 = At(请求时刻, 档位)（见 price_schedule.go）。
 	// 空 = 无条件（绝大多数模型）。计费单一入口 FillUsageCostAt 负责展开，
@@ -818,18 +822,32 @@ func (r *Registry) FillUsageCostAt(provider, model string, u *core.Usage, at tim
 		u.Cost = core.Cost{Priced: false, Source: source}
 		return
 	}
-	p = p.At(at, tier)
+	// 两阶段展开：① 按输入规模选档（绝对改价）→ ② 按时机/档位乘倍率。
+	// 规模用**总输入**（含缓存命中/写入）—— 长上下文阈值按 prompt 总量算。
+	p, ruleNote := p.AtContext(PriceContext{At: at, Tier: tier, PromptTokens: u.Input})
 	u.Cost = core.Cost{
 		Input:     int64(float64(u.CacheMiss()) * p.Input),
 		CacheRead: int64(float64(u.CacheRead) * p.CacheRead),
 		// CacheWrite 含 1h 档（价表只有一个写入价；1h 的 2× 修正在知道 TTL 的 provider 层做）
 		CacheWrite: int64(float64(u.CacheWrite) * p.CacheWrite),
-		Output:     int64(float64(u.Output) * p.Output),
-		// Reasoning 是 Output 的**拆分视图**（同一输出价）：回答「思考花了多少钱」，
-		// 不参与 Total 求和（否则双计）。上游不报 reasoning 时恒 0（如部分网关）。
-		Reasoning: int64(float64(u.Reasoning) * p.Output),
-		Priced:    true,
-		Source:    source,
+		Priced:     true,
+		Source:     source,
+		Rule:       ruleNote,
+	}
+	// 输出段：思考有**独立价**时按 token 拆分（Output 价只作用于正文），否则整段同价。
+	// 两种情况下 Total 都只加一次 Output 段 —— 思考的钱已经在里面。
+	if p.Reasoning != nil {
+		thinking := u.Reasoning
+		if thinking > u.Output {
+			thinking = u.Output // 上游计数异常：不凭空多算
+		}
+		body := u.Output - thinking
+		u.Cost.Reasoning = int64(float64(thinking) * *p.Reasoning)
+		u.Cost.Output = int64(float64(body)*p.Output) + u.Cost.Reasoning
+	} else {
+		u.Cost.Output = int64(float64(u.Output) * p.Output)
+		// 无独立价时 Reasoning 只是 Output 的拆分视图（同价折出），不参与求和。
+		u.Cost.Reasoning = int64(float64(u.Reasoning) * p.Output)
 	}
 	u.Cost.Total = u.Cost.Input + u.Cost.CacheRead + u.Cost.CacheWrite + u.Cost.Output
 }

@@ -197,3 +197,112 @@ func findEntry(t *testing.T, entries []ModelCatalogEntry, id string) ModelCatalo
 	t.Fatalf("目录里没有 %s", id)
 	return ModelCatalogEntry{}
 }
+
+// ---- P1：两阶段管线（Select → Adjust）----
+
+// tieredPrice 基础 1/1，128k 档 2/2，272k 档 4/4。
+func tieredPrice() ModelPrice {
+	return ModelPrice{
+		Input: 1, Output: 1,
+		Rules: []PriceRule{
+			{Match: PriceMatch{MinPromptTokens: 128_000}, Tier: &PriceTier{Input: 2, Output: 2}},
+			{Match: PriceMatch{MinPromptTokens: 272_000}, Tier: &PriceTier{Input: 4, Output: 4}},
+		},
+	}
+}
+
+// TestPriceTierSelect 按输入规模选档：阈值左闭、取最大命中阈值、规模不足回基础价。
+func TestPriceTierSelect(t *testing.T) {
+	p := tieredPrice()
+	cases := []struct {
+		prompt int64
+		want   float64
+		note   string
+	}{
+		{0, 1, ""},
+		{127_999, 1, ""},
+		{128_000, 2, "tier≥128000"},
+		{271_999, 2, "tier≥128000"},
+		{272_000, 4, "tier≥272000"},
+		{500_000, 4, "tier≥272000"},
+	}
+	for _, c := range cases {
+		got, note := p.AtContext(PriceContext{At: time.Now(), PromptTokens: c.prompt})
+		if got.Input != c.want || got.Output != c.want {
+			t.Errorf("prompt=%d → %v/%v, want %v", c.prompt, got.Input, got.Output, c.want)
+		}
+		if note != c.note {
+			t.Errorf("prompt=%d note = %q, want %q", c.prompt, note, c.note)
+		}
+	}
+}
+
+// TestPriceTierThenFactor 顺序不可交换：先选档（4/4）再乘倍率（×2）= 8，不是 4×2 后再选档。
+func TestPriceTierThenFactor(t *testing.T) {
+	p := tieredPrice()
+	p.Rules = append(p.Rules, PriceRule{
+		Match:  PriceMatch{Days: []time.Weekday{time.Monday}, Hours: []HourRange{{From: 60, To: 240}}},
+		Factor: 2,
+	})
+	peak := time.Date(2026, 11, 30, 2, 0, 0, 0, time.UTC) // 周一 02:00
+	got, note := p.AtContext(PriceContext{At: peak, PromptTokens: 300_000})
+	if got.Input != 8 {
+		t.Fatalf("300k + 周一高峰 = %v, want 8（4 × 2）", got.Input)
+	}
+	if note != "tier≥272000 + ×2" {
+		t.Fatalf("note = %q", note)
+	}
+}
+
+// TestPriceAtLegacyIgnoresTier 老入口 At()（不知道规模）永远拿基础价 —— 阶梯不能误伤
+// 没传 prompt 的调用方（历史 JSONL 回放等）。
+func TestPriceAtLegacyIgnoresTier(t *testing.T) {
+	p := tieredPrice()
+	if got := p.At(time.Now(), ""); got.Input != 1 {
+		t.Fatalf("At() 无规模信息应回基础价, got %v", got.Input)
+	}
+}
+
+// TestFillUsageCostReasoningPrice 思考有独立价时按 token 拆分：Output 价只作用于正文，
+// 思考按自己的价；Total 只加一次 Output 段（不双计）。
+func TestFillUsageCostReasoningPrice(t *testing.T) {
+	reg := NewRegistry()
+	reasoning := 3.0
+	reg.Override(ModelInfo{Provider: "qwen", ID: "qwen3.5-plus", Cost: ModelPrice{
+		Input: 1, Output: 10, Reasoning: &reasoning,
+	}})
+	u := &core.Usage{Input: 0, Output: 1000, Reasoning: 400}
+	reg.FillUsageCostAt("qwen", "qwen3.5-plus", u, time.Now(), "")
+	// 正文 600 × 10 = 6000；思考 400 × 3 = 1200
+	if u.Cost.Output != 7200 || u.Cost.Reasoning != 1200 {
+		t.Fatalf("Output/Reasoning = %d/%d, want 7200/1200", u.Cost.Output, u.Cost.Reasoning)
+	}
+	if u.Cost.Total != 7200 {
+		t.Fatalf("Total = %d, want 7200（思考的钱已在 Output 段里）", u.Cost.Total)
+	}
+}
+
+// TestFillUsageCostReasoningViewWithoutPrice 无独立价时 Reasoning 仍是拆分视图（不参与求和）。
+func TestFillUsageCostReasoningViewWithoutPrice(t *testing.T) {
+	reg := NewRegistry()
+	reg.Override(ModelInfo{Provider: "x", ID: "m", Cost: ModelPrice{Input: 1, Output: 10}})
+	u := &core.Usage{Output: 1000, Reasoning: 400}
+	reg.FillUsageCostAt("x", "m", u, time.Now(), "")
+	if u.Cost.Output != 10000 || u.Cost.Reasoning != 4000 || u.Cost.Total != 10000 {
+		t.Fatalf("视图口径 = %+v, want Output 10000 / Reasoning 4000 / Total 10000", u.Cost)
+	}
+}
+
+// TestFillUsageCostRecordsRule 命中的规则写进 Cost.Rule（回答「为什么是这个价」）。
+func TestFillUsageCostRecordsRule(t *testing.T) {
+	reg := NewRegistry()
+	reg.Override(ModelInfo{Provider: "x", ID: "m", Cost: tieredPrice()})
+	u := &core.Usage{Input: 300_000, Output: 10}
+	reg.FillUsageCostAt("x", "m", u, time.Now(), "")
+	if u.Cost.Rule != "tier≥272000" {
+		t.Fatalf("Cost.Rule = %q, want tier≥272000", u.Cost.Rule)
+	}
+	if u.Cost.Input != 1_200_000 { // 300k × 4
+		t.Fatalf("输入成本 = %d, want 1,200,000", u.Cost.Input)
+	}
+}

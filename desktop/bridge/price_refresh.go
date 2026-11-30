@@ -109,10 +109,12 @@ func (m *manager) refreshPrices(c command) {
 		stale, fetchedAt = true, cached.FetchedAt
 	}
 	if !stale {
-		// 成功即落快照：下次价源挂了能降级，条件倍率（Rules）也靠它挺过重启。
+		// 成功即落快照：下次价源挂了能降级，阶梯/思考价（Rules）也靠它挺过重启。
 		fetchedAt = time.Now().UTC()
 		saveDirectorySnapshot(name, baseURL, prices.source, prices.byModel)
 	}
+	// 内存同步：阶梯价与思考独立价立刻参与计费（不用重启，也不用再点一次）。
+	m.provCfg.setDirectoryPrices(name, prices.byModel)
 
 	merged := userPrices(name)
 	if merged == nil {
@@ -254,23 +256,8 @@ func pricesFromModelsDev(data map[string]modelsDevProvider, mdID string) (livePr
 	}
 	out := livePrices{source: "models.dev:" + mdID, byModel: map[string]provider.ModelPrice{}}
 	for id, m := range entry.Models {
-		if m.Cost == nil {
-			continue
-		}
-		p := provider.ModelPrice{}
-		if m.Cost.Input != nil {
-			p.Input = *m.Cost.Input
-		}
-		if m.Cost.Output != nil {
-			p.Output = *m.Cost.Output
-		}
-		if m.Cost.CacheRead != nil {
-			p.CacheRead = *m.Cost.CacheRead
-		}
-		if m.Cost.CacheWrite != nil {
-			p.CacheWrite = *m.Cost.CacheWrite
-		}
-		if p.Input <= 0 && p.Output <= 0 {
+		p, ok := m.Cost.toPrice()
+		if !ok {
 			continue // 免费/无价条目：不写入（保持「无价」语义，不虚增成本）
 		}
 		out.byModel[id] = p
@@ -289,11 +276,101 @@ type modelsDevModel struct {
 	Cost *modelsDevCost `json:"cost"`
 }
 
+// modelsDevCost 一家 provider 对某模型的价目。除基础四段外，models.dev 还表达三类
+// **结构化定价**（2026-11 实测 327 providers / 9656 models）：
+//
+//	tiers[]           上下文阶梯：每条是**完整四段** + tier.size 阈值（type 只有 context）
+//	context_over_200k 同义（812 个模型与 tiers 重复；tiers 优先）
+//	reasoning         思考 token 独立价（标量，USD/1M）
 type modelsDevCost struct {
 	Input      *float64 `json:"input"`
 	Output     *float64 `json:"output"`
 	CacheRead  *float64 `json:"cache_read"`
 	CacheWrite *float64 `json:"cache_write"`
+	Reasoning  *float64 `json:"reasoning"`
+	// Tiers 上下文阶梯（按阈值选档，整单改价）。
+	Tiers []modelsDevTier `json:"tiers"`
+	// ContextOver200k 旧字段：等价于一条 size=200000 的 tier（仅当没有 tiers 时使用）。
+	ContextOver200k *modelsDevCost `json:"context_over_200k"`
+}
+
+// modelsDevTier 一条阶梯：完整四段 + 阈值。
+type modelsDevTier struct {
+	Input      *float64 `json:"input"`
+	Output     *float64 `json:"output"`
+	CacheRead  *float64 `json:"cache_read"`
+	CacheWrite *float64 `json:"cache_write"`
+	Reasoning  *float64 `json:"reasoning"`
+	Tier       struct {
+		Type string `json:"type"`
+		Size int64  `json:"size"`
+	} `json:"tier"`
+}
+
+// toPrice 归一成 provider.ModelPrice（基础价 + 阶梯规则 + 思考独立价）。
+// 全 0 = 价源未收录（保持「无价」，不虚增 0 元成本）。
+func (c *modelsDevCost) toPrice() (provider.ModelPrice, bool) {
+	if c == nil {
+		return provider.ModelPrice{}, false
+	}
+	p := provider.ModelPrice{}
+	if c.Input != nil {
+		p.Input = *c.Input
+	}
+	if c.Output != nil {
+		p.Output = *c.Output
+	}
+	if c.CacheRead != nil {
+		p.CacheRead = *c.CacheRead
+	}
+	if c.CacheWrite != nil {
+		p.CacheWrite = *c.CacheWrite
+	}
+	if c.Reasoning != nil && *c.Reasoning > 0 {
+		p.Reasoning = c.Reasoning
+	}
+	var tiers []provider.CatalogTier
+	for _, t := range c.Tiers {
+		if t.Tier.Size <= 0 || (t.Tier.Type != "" && t.Tier.Type != "context") {
+			continue
+		}
+		ct := provider.CatalogTier{MinPromptTokens: t.Tier.Size, Reasoning: t.Reasoning}
+		if t.Input != nil {
+			ct.Input = *t.Input
+		}
+		if t.Output != nil {
+			ct.Output = *t.Output
+		}
+		if t.CacheRead != nil {
+			ct.CacheRead = *t.CacheRead
+		}
+		if t.CacheWrite != nil {
+			ct.CacheWrite = *t.CacheWrite
+		}
+		tiers = append(tiers, ct)
+	}
+	if len(tiers) == 0 && c.ContextOver200k != nil {
+		o := c.ContextOver200k
+		ct := provider.CatalogTier{MinPromptTokens: 200_000}
+		if o.Input != nil {
+			ct.Input = *o.Input
+		}
+		if o.Output != nil {
+			ct.Output = *o.Output
+		}
+		if o.CacheRead != nil {
+			ct.CacheRead = *o.CacheRead
+		}
+		if o.CacheWrite != nil {
+			ct.CacheWrite = *o.CacheWrite
+		}
+		tiers = append(tiers, ct)
+	}
+	p = p.WithTiers(tiers)
+	if p.Input <= 0 && p.Output <= 0 && len(p.Rules) == 0 {
+		return p, false
+	}
+	return p, true
 }
 
 // fetchModelsDevData 拉 models.dev 全量快照（~4.7MB，按调用现拉；无本地缓存）。
@@ -486,6 +563,14 @@ func fetchOpenRouterPrices() (livePrices, error) {
 				Completion      string `json:"completion"`
 				InputCacheRead  string `json:"input_cache_read"`
 				InputCacheWrite string `json:"input_cache_write"`
+				// Overrides 上下文阶梯（88/472 个模型有）：min_prompt_tokens + 每 token 完整四段。
+				Overrides []struct {
+					MinPromptTokens int    `json:"min_prompt_tokens"`
+					Prompt          string `json:"prompt"`
+					Completion      string `json:"completion"`
+					InputCacheRead  string `json:"input_cache_read"`
+					InputCacheWrite string `json:"input_cache_write"`
+				} `json:"overrides"`
 			} `json:"pricing"`
 		} `json:"data"`
 	}
@@ -506,7 +591,21 @@ func fetchOpenRouterPrices() (livePrices, error) {
 			CacheRead:  perTokenToPerMillion(m.Pricing.InputCacheRead),
 			CacheWrite: perTokenToPerMillion(m.Pricing.InputCacheWrite),
 		}
-		if p.Input <= 0 && p.Output <= 0 {
+		var tiers []provider.CatalogTier
+		for _, o := range m.Pricing.Overrides {
+			if o.MinPromptTokens <= 0 {
+				continue
+			}
+			tiers = append(tiers, provider.CatalogTier{
+				MinPromptTokens: int64(o.MinPromptTokens),
+				Input:           perTokenToPerMillion(o.Prompt),
+				Output:          perTokenToPerMillion(o.Completion),
+				CacheRead:       perTokenToPerMillion(o.InputCacheRead),
+				CacheWrite:      perTokenToPerMillion(o.InputCacheWrite),
+			})
+		}
+		p = p.WithTiers(tiers)
+		if p.Input <= 0 && p.Output <= 0 && len(p.Rules) == 0 {
 			continue // ":free" 等免费条目
 		}
 		out.byModel[m.ID] = p

@@ -425,6 +425,10 @@ type Cost struct {
 	// Source 价表来源（CostSource* 常量）。explicit_zero = 价表有条目但价全 0
 	//（内置数据里 68 个模型如此，真实语义是「价源未收录/未知价」，不是免费）。
 	Source string `json:"Source,omitempty"`
+	// Rule 本轮命中的定价规则摘要（"tier≥272000" / "×2" / "tier≥272000 + ×2"）。
+	// 空 = 只用了基础价。用途：报表/UI 回答「这一笔为什么是这个价」——
+	// Source 只说价从哪来，说不了用了哪一档。
+	Rule string `json:"Rule,omitempty"`
 }
 
 // Cost.Source 取值。

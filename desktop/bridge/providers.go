@@ -479,6 +479,10 @@ type providerConfig struct {
 	// 权威性：用户手填价 > 端点自报价 > 内置表（同一 host 的多条产品线价不同，端点最清楚）。
 	endpointPrices map[string]map[string]provider.ModelPrice
 	endpointMeta   map[string]map[string]provider.ModelCatalogEntry
+	// directoryPrices 目录价源（models.dev / openrouter）的归一结果：provider → model → 价。
+	// 与 endpointPrices 分开存：端点自报价优先，目录补的是它没有的**结构**
+	//（上下文阶梯 / 思考独立价），两者归属不同（见 withDirectoryStructure）。
+	directoryPrices map[string]map[string]provider.ModelPrice
 }
 
 func homeCfgPath(name string) string {
@@ -1331,9 +1335,10 @@ func (pc *providerConfig) setInputTypes(name string, types map[string][]string) 
 	}
 }
 
-// seedEndpointPricesFromCache 用价格快照里的**端点自报价**回灌注册表（仅当内存为空）。
+// seedEndpointPricesFromCache 用价格快照回灌注册表（仅当内存为空）。
 //
-// 只回灌 source=endpoint 的条目：目录（models.dev/openrouter）的价不能冒充端点自报价 ——
+// 两条快照各归各位：端点自报价进 endpointPrices（优先、含分时规则），目录进
+// directoryPrices（补阶梯/思考价）。**不混存**：目录价不能冒充端点自报价 ——
 // 优先级不同（手填 > 端点 > 目录），且目录价可能是为另一个产品线准备的。
 // 端点指纹不符（用户换了 base_url）→ 丢弃：同名 provider 换了端点就是另一件事。
 func (pc *providerConfig) seedEndpointPricesFromCache() {
@@ -1349,31 +1354,43 @@ func (pc *providerConfig) seedEndpointPricesFromCache() {
 	pc.mu.Unlock()
 
 	seeded := map[string]map[string]provider.ModelPrice{}
+	seededDir := map[string]map[string]provider.ModelPrice{}
 	for name, e := range entries {
-		if e.SelfReport == nil || len(e.SelfReport.Prices) == 0 {
-			continue
-		}
 		base := bases[name]
 		if base == "" {
 			continue
 		}
 		if e.Endpoint != "" && normalizeEndpoint(base) != e.Endpoint {
-			continue
+			continue // 换了端点：旧快照不适用
 		}
-		seeded[name] = e.SelfReport.Prices
+		if e.SelfReport != nil && len(e.SelfReport.Prices) > 0 {
+			seeded[name] = e.SelfReport.Prices
+		}
+		if e.Directory != nil && len(e.Directory.Prices) > 0 {
+			seededDir[name] = e.Directory.Prices
+		}
 	}
-	if len(seeded) == 0 {
+	if len(seeded) == 0 && len(seededDir) == 0 {
 		return
 	}
 	pc.mu.Lock()
 	if pc.endpointPrices == nil {
 		pc.endpointPrices = map[string]map[string]provider.ModelPrice{}
 	}
+	if pc.directoryPrices == nil {
+		pc.directoryPrices = map[string]map[string]provider.ModelPrice{}
+	}
 	for name, prices := range seeded {
 		if len(pc.endpointPrices[name]) > 0 {
 			continue // 本会话已经拉过（更新）→ 不回退到快照
 		}
 		pc.endpointPrices[name] = prices
+	}
+	for name, prices := range seededDir {
+		if len(pc.directoryPrices[name]) > 0 {
+			continue
+		}
+		pc.directoryPrices[name] = prices
 	}
 	pc.mu.Unlock()
 	pc.syncRegistry()
@@ -1509,6 +1526,12 @@ func (pc *providerConfig) overrideRegistryLocked(name string) {
 			// 端点自报价（拉模型列表时带回）：比内置表权威 —— 同一 host 的多条产品线
 			// 价不同（opencode /zen 0.12 vs /zen/go 0.15），只有端点自己知道自己收多少。
 			info.Cost = ep
+		}
+		// 目录补的是端点没有的**结构**（上下文阶梯 / 思考独立价）：
+		// 端点已有阶梯时端点赢；用户手填了基础价时阶梯按比例缩放（见 ScaleTiers）。
+		if dir, ok := pc.directoryPrices[name][model]; ok {
+			_, hasUserPrice := priceFor(name, model)
+			info.Cost = withDirectoryStructure(info.Cost, dir, hasUserPrice)
 		}
 		// input_types（前端透传，bridge 现开始消费）：显式配置 → 覆盖 Inputs/SupportsImage；
 		// 未配置 → 保持内置真实模态
@@ -1681,6 +1704,22 @@ func (pc *providerConfig) setEndpointCatalog(prov string, entries []provider.Mod
 	pc.syncRegistry()
 }
 
+// setDirectoryPrices 记录目录价源（models.dev / openrouter）并同步注册表：
+// 阶梯与思考价立刻参与计费，不用等重启。
+func (pc *providerConfig) setDirectoryPrices(prov string, prices map[string]provider.ModelPrice) {
+	pc.mu.Lock()
+	if pc.directoryPrices == nil {
+		pc.directoryPrices = map[string]map[string]provider.ModelPrice{}
+	}
+	if len(prices) == 0 {
+		delete(pc.directoryPrices, prov)
+	} else {
+		pc.directoryPrices[prov] = prices
+	}
+	pc.mu.Unlock()
+	pc.syncRegistry()
+}
+
 // endpointPricesOf 某 provider 的端点自报价副本（refresh_prices 合并整表用）。
 func (pc *providerConfig) endpointPricesOf(prov string) map[string]provider.ModelPrice {
 	pc.mu.Lock()
@@ -1797,6 +1836,41 @@ func (pc *providerConfig) configuredProviders() []string {
 // 「要不要落盘」，不是「贵不贵」）。
 func samePrice(a, b provider.ModelPrice) bool {
 	return a.Input == b.Input && a.CacheRead == b.CacheRead && a.CacheWrite == b.CacheWrite && a.Output == b.Output
+}
+
+// withDirectoryStructure 把目录价源的**结构**（阶梯 / 思考独立价）叠到基础价上。
+//
+//   - 基础价已有 Tier 规则（端点自报的阶梯）→ 目录不覆盖：端点赢（两个价系混算会错）。
+//   - 用户手填了基础价 → 阶梯按比例缩放（「我改的是单价，不改变阶梯形状」）。
+//   - 其余 → 原样挂上。
+func withDirectoryStructure(base, dir provider.ModelPrice, hasUserPrice bool) provider.ModelPrice {
+	// 别的价源都没有（既不是内置、也没端点自报、更没手填）：目录就是基础价 ——
+	// 只挂规则不挂数字会让 priceOf 判成「无价」，整个模型掉进兜底。
+	if base.Input <= 0 && base.Output <= 0 && len(base.Rules) == 0 {
+		return dir
+	}
+	if dir.Reasoning != nil && base.Reasoning == nil {
+		base.Reasoning = dir.Reasoning
+	}
+	if len(dir.Rules) == 0 || hasTierRules(base) {
+		return base
+	}
+	if hasUserPrice {
+		base.Rules = append(base.Rules, provider.ScaleTiers(dir, base)...)
+		return base
+	}
+	base.Rules = append(base.Rules, dir.Rules...)
+	return base
+}
+
+// hasTierRules 是否已有绝对阶梯规则（端点的阶梯优先于目录）。
+func hasTierRules(p provider.ModelPrice) bool {
+	for _, r := range p.Rules {
+		if r.Tier != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // withEndpointRules 基础价 + 端点的条件倍率。

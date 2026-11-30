@@ -143,13 +143,15 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
    丢掉（`provider/model_catalog.go`）。价源不可达时端点仍可能是权威价源。
 3. **无价 ≠ 免费。** 全 0 价保持 `Priced=false`（`explicit_zero` / `none`），任何管道都不得把
    它写成 0 元成本。
-4. **条件倍率（multipliers）必须建模，不能并进单价。** 端点自报价里混着三种语义：分时
-   （`when.utc_days` + `utc_hours`）、限期（`when.date`）、服务档位（`when.service_tier` ——
-   **只有请求真的用了该档位才生效**；本 Harness 从不发 `service_tier`，这类规则必须判不命中，
-   绝不能当时间条件一律乘上去）。统一归一成 `provider.PriceRule` / `PriceMatch` 条件树，
-   计费只走 `FillUsageCostAt`（`ModelPrice.At` 展开）；任何调用方都不得直接拿四段相乘后
-   忽略 `Rules`。未知谓词**整条丢弃并留痕**（`ModelCatalogEntry.Unmodeled` → `list_models`
-   的 `unmodeled_count` + stderr）：「少算且看得见」优于「按猜的倍率算」。
+4. **定价有三个正交维度，必须分开建模。** ①**规模**（上下文阶梯：`PriceRule.Tier`，
+   **整单改价**不是增量加价，阈值 `>=`，用总输入 `u.Input` 判）②**时机**（分时/限期：
+   `PriceRule.Factor`）③**服务档位**（`when.service_tier`，只有请求真的用了才生效）。
+   求值只有一条路：`ModelPrice.AtContext` 的 `Select → Adjust`（先选档再乘倍率，顺序不可交换），
+   计费唯一入口 `FillUsageCostAt`；任何调用方都不得直接拿四段相乘后忽略 `Rules`。
+   用户手填基础价时阶梯按 `ScaleTiers` 等比缩放（改单价不改阶梯形状）；端点自报的阶梯
+   优先于目录（两个价系混算会错）。未知谓词**整条丢弃并留痕**（`ModelCatalogEntry.Unmodeled`
+   → `list_models` 的 `unmodeled_count` + stderr）：「少算且看得见」优于「按猜的倍率算」。
+   思考 token 有独立价（`ModelPrice.Reasoning`）时 Output 价只作用于正文，Total 不双计。
 5. **服务档位（`service_tier`）只发端点声明过的值。** OpenAI 规范的顶层字段
    （`auto|default|flex|priority`），语义是延迟/价格档；Anthropic 同名字段是 `auto|standard_only`
    （是否允许走优先容量），**不是一回事，不得混用**。门控在 `provider.ResolveServiceTier`：
