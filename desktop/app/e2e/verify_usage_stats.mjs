@@ -6,8 +6,9 @@
 //   ① 空会话中部：近 90 天热力图 = 5 行 × 18 天（横向扁平、水平居中、空态整块垂直居中），
 //      格子按时间从左到右排列，hover 把当日/累计内联到标题下一行
 //   ② 设置导航：5 组（基础 / 模型 / 能力 / 连接 / 数据）+「使用统计」（住在「数据」组）可进入
-//   ③ 指标卡 7 张，数值与 `metrics` 报告逐项对账（累计 / 峰值 / 最长聊天 / 连续天数 / 成本 /
-//      无价调用占比 2026-09-23），无价卡 title 定位到具体模型（补价入口）
+//   ③ 指标卡 8 张，数值与 `metrics` 报告逐项对账（累计 / 峰值 / 最长聊天 / 连续天数 / 成本 /
+//      无价调用占比 2026-09-23 / 按档位计费 2026-11-30），两张诊断卡的 title 都能定位到
+//      具体模型（补价入口 / 阶梯没命中的线索）
 //   ④ 热力图 53 列 × 7 格 + ≥11 个月份刻度；切「累计」后末格 = 全量累计（CumTokens）
 //   ⑤ 「近 7 日」→ x 轴 7 个刻度（同一份报告切窗口，不发新命令）
 //   ⑥ 中英双语标题随语言切换（useT/useLang 生效）
@@ -242,12 +243,16 @@ try {
   // —— ③ 指标卡对账（累计/峰值/最长聊天/连续天数/成本）——
   console.log('\n③ 指标卡')
   const cards = await page.$$eval('.us-card', (ns) => ns.map((n) => ({ v: n.querySelector('.us-card-v')?.textContent.trim(), l: n.querySelector('.us-card-l')?.textContent.trim() })))
-  assert(cards.length === 7, `指标卡 7 张（含无价调用占比，实际 ${cards.length}）`)
+  assert(cards.length === 8, `指标卡 8 张（含无价调用占比与按档位计费，实际 ${cards.length}）`)
   const st = report.Stats
   // 无价调用占比（2026-09-23）：分母 = 有价 + 无价（旧行 unknown 单列，不稀释占比）
   const upN = st.UnpricedCalls ?? 0
   const pricedN = st.PricedCalls ?? 0
   const upPct = pricedN + upN > 0 ? (upN / (pricedN + upN)) * 100 : 0
+  const ruledN = st.RuledCalls ?? 0
+  const ruledPct = pricedN > 0 ? Math.min(100, (ruledN / pricedN) * 100) : 0
+  // 没有命中就**不渲染**这张卡（不是显示 0%）：mock 必须给数，否则下面的对账会静默错位
+  assert(ruledN > 0, `mock 报告应带 RuledCalls（实际 ${ruledN}）`)
   const expect = [
     [U.fmtBigTokens(st.TotalTokens, 'zh').replace(/\s+/g, ''), '累计 Token 数'],
     [U.fmtBigTokens(st.PeakDayTokens, 'zh').replace(/\s+/g, ''), '峰值 Token 数'],
@@ -256,6 +261,9 @@ try {
     [`${st.LongestStreak}天`, '最长连续天数'],
     ['$' + st.TotalCostUsd.toFixed(st.TotalCostUsd >= 100 ? 0 : 2), '累计成本'],
     [`${upPct.toFixed(upPct < 10 ? 1 : 0)}%`, '无价调用占比'],
+    // 按档位计费（2026-11-30）：命中条件规则（阶梯/分时/档位）的调用占**有价**调用比。
+    // 长上下文请求没进这个数 = 阶梯没命中或价源没带阶梯，是能自查的回归信号。
+    [`${ruledPct.toFixed(ruledPct < 10 ? 1 : 0)}%`, '按档位计费'],
   ]
   cards.forEach((c, i) => {
     assert(c.v.replace(/\s+/g, '') === expect[i][0], `卡片${i + 1} 值 = ${expect[i][0]}（实际 ${c.v}）`)
@@ -269,6 +277,14 @@ try {
   if (topUnpriced) {
     assert(titles[6].includes(topUnpriced.Key), `无价卡 title 含主要来源模型 ${topUnpriced.Key}`)
     assert(titles[6].includes(`(${topUnpriced.UnpricedCalls})`), `无价卡 title 含无价调用数 ${topUnpriced.UnpricedCalls}`)
+  }
+  // 按档位计费卡：title 要能定位到「哪个模型走了阶梯/分时」，否则用户没法核对
+  const topRuled = report.ByModel
+    .filter((m) => (m.RuledCalls ?? 0) > 0)
+    .sort((a, b) => (b.RuledCalls ?? 0) - (a.RuledCalls ?? 0))[0]
+  if (topRuled) {
+    assert(titles[7].includes(topRuled.Key), `档位卡 title 含主要来源模型 ${topRuled.Key}`)
+    assert(titles[7].includes(`(${topRuled.RuledCalls})`), `档位卡 title 含档位调用数 ${topRuled.RuledCalls}`)
   }
   const peakRatio = st.PeakDayTokens / Math.max(1, st.TotalTokens)
   assert(peakRatio > 0 && peakRatio <= 1, '峰值 ≤ 累计（口径自洽）')
