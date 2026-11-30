@@ -251,6 +251,8 @@ export interface CheckpointTurn {
   dur_ms?: number
   think_ms?: number
   ttft_ms?: number
+  /** reasoning 是摘要形态（Anthropic display=summarized）：tokens/s 的分母要用整轮耗时 */
+  reasoning_summarized?: boolean
   cost_usd: number
   run_id?: string
   request_id?: string

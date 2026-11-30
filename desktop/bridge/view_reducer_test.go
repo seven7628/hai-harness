@@ -1312,12 +1312,17 @@ func TestReducerTurnTTFTFromEvent(t *testing.T) {
 		FinishReason: core.FinishReasonToolCall,
 		ToolCalls:    []core.ToolCall{{Id: "c1", Name: "bash"}},
 		TTFTMs:       1234,
-		Timestamp:    ts.Add(3 * time.Second),
-		EventType:    events.LLMEndType,
+		// 摘要化思考（Anthropic）：输出速度的分母要退回整轮耗时，必须随每轮指标落盘
+		Usage:     &core.Usage{Input: 100, Output: 10, Reasoning: 8, ReasoningSummarized: true},
+		Timestamp: ts.Add(3 * time.Second),
+		EventType: events.LLMEndType,
 	})
 	cp := r.Snapshot()
 	if len(cp.Turns) != 1 || cp.Turns[0].TtftMs != 1234 {
 		t.Fatalf("turns = %+v, want TtftMs 1234（工具调用轮的首字由 llm_end 携带）", cp.Turns)
+	}
+	if !cp.Turns[0].ReasoningSummarized {
+		t.Fatalf("turns = %+v, want ReasoningSummarized（摘要化思考的 tokens/s 分母不能减首字）", cp.Turns)
 	}
 	if as := blockByKind(t, cp, "assistant"); len(as) == 1 && as[0].TtftMs != 1234 {
 		t.Fatalf("assistant.TtftMs = %d, want 1234（同一份首字）", as[0].TtftMs)

@@ -241,7 +241,7 @@ export function RuntimeLab() {
       <div style={row}>
         <span style={lab}>ledger · rest（4 facts + ended）/ hover(tap)（avg TTFT + LLM + tok/s）· tokens 悬停=每次调用</span>
         <Ledger calls={10} tokens={4746407} cacheRead={4731008} input={4736569}
-          wallMs={249000} ttftMs={3306} ttftN={10} llmMs={118400} outputTokens={9838} endedAt={Date.now()}
+          wallMs={249000} ttftMs={3306} ttftN={10} llmMs={118400} genMs={92_100} outputTokens={9838} endedAt={Date.now()}
           perCall={[
             { input: 471_000, output: 120, durMs: 6_200, ttftMs: 1_100 },
             { input: 472_100, output: 640, durMs: 9_800, ttftMs: 2_050 },

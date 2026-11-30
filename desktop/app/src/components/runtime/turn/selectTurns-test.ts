@@ -279,6 +279,19 @@ test('工具调用轮也有 TTFT：平均覆盖每一次调用（含 function_ca
   assert.equal(u.ttftMs, Math.round((1150 + 26800 + 940 + 14060) / 4), '平均是 4 次的首字均值（不是末轮的 14060）')
   assert.equal(u.total, 668_729, '工具调用轮的 tokens 全部计入（与真实 session 的 669k 对齐）')
   assert.equal(u.perCall.filter((c) => c.ttftMs).length, 4, '每行明细都带自己的首字')
+  // 输出速度的分母：生成窗口 = Σ(耗时 − 首字)。末轮 14.64s 里 14.06s 在等首字 —— 那一轮
+  // 的生成窗口只有 0.58s，拿 LLM 总耗时当分母会把速度读成十几（用户 2026-11 的疑问）。
+  assert.equal(u.genMs, 5_190 + 11_750 + 11_360 + 580, '生成窗口逐轮扣掉首字等待')
+})
+
+test('tok/s 的分母是生成窗口：摘要化思考的轮次不减首字', () => {
+  const blocks: MsgBlock[] = [user(1), withRun(assistant(2, '结论'), 'r1')]
+  const turn = selectTurns(blocks)[0]
+  // Anthropic display=summarized：思考 token 已计入 Output，但生成时间在首字之前 →
+  // 减掉首字（9s）会把 1000 token 算成 1000 tok/s（真值约 100 tok/s）。
+  const u = turnUsage(turn, [{ ...metric('r1', 100, 1000, 10_000, 9_000), reasoningSummarized: true }])
+  assert.equal(u.genMs, 10_000, '摘要化思考：分母退回整轮耗时（同 store 的 genMsOf）')
+  assert.equal(u.llmMs, 10_000, 'LLM 耗时仍是整轮（含首字等待）')
 })
 
 test('轮尾账：ended 取这一段最后一次 AgentEnd 的时刻', () => {

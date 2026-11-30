@@ -228,6 +228,10 @@ export interface TurnMetric {
   reasoning: number
   durMs?: number // llm_start → llm_end（流式时长）
   ttftMs?: number // llm_start → 首个任意 chunk（本次调用的首字；缺失 = 没观测到首字，不编）
+  // reasoningSummarized 这次调用的 reasoning 是摘要形态（Anthropic display=summarized）：
+  // 生成速度的分母必须用整轮耗时（思考 token 已计入 Output，但生成时间在首字之前）。
+  // 与块上的 thinkingSummarized / genMsOf 同一口径。
+  reasoningSummarized?: boolean
   thinkMs?: number // 思考耗时（首个 reasoning_chunk → 首个 content_chunk / llm_end）
   costUsd: number // 桥按价表打标（cost_usd）
   runId?: string // 归属 run（llm_end 的 run_id；'' = 主 agent；子 agent 为自己的 run_id）
@@ -7135,6 +7139,7 @@ export function dispatchEvent(raw: AnyEvent): void {
           reasoning: ru.Reasoning ?? 0,
           durMs,
           ...(ttftMs != null ? { ttftMs } : {}),
+          ...(ru.ReasoningSummarized === true ? { reasoningSummarized: true } : {}),
           thinkMs,
           costUsd: cost,
           runId,
@@ -9995,6 +10000,8 @@ function checkpointToView(cp: CheckpointView): SessionView {
     turns: (cp.turns ?? []).map((t) => ({
       model: t.model, input: t.input, output: t.output, cacheRead: t.cache_read, cacheWrite: t.cache_write ?? 0, reasoning: t.reasoning,
       durMs: t.dur_ms, thinkMs: t.think_ms, ttftMs: t.ttft_ms, costUsd: t.cost_usd, runId: t.run_id,
+      // 摘要化思考：生成速度的分母要退回整轮耗时（与 genMsOf 同一口径）
+      ...(t.reasoning_summarized === true ? { reasoningSummarized: true } : {}),
     })),
     costUsd: cp.cost_usd ?? 0,
   }

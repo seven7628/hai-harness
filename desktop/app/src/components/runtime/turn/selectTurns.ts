@@ -37,8 +37,12 @@ export interface Turn {
    · total       = AgentStart→AgentEnd 的 tokens 总量 = Σ(每次调用的 input + output)
    · llmMs       = 同一窗口里所有 LLM 调用各自的耗时之和（thinking + 首字 + 生成）
    · ttftMs      = 同一窗口里每次调用首字耗时的**平均**（llm_start → 首个任意 chunk）
-   · tok/s       = Σ output（含 reasoning）/ llmMs（见 Narrative 的 Ledger 调用点）
-   墙钟 `turn` 与 AgentEnd 时刻来自块（TurnStats.wallMs / agentEndTs），不在这里。 */
+   · genMs       = 同一窗口里的**生成窗口**之和 = Σ(每次调用耗时 − 首字等待)
+   · tok/s       = Σ output（含 reasoning）/ genMs
+   墙钟 `turn` 与 AgentEnd 时刻来自块（TurnStats.wallMs / agentEndTs），不在这里。
+   注：tok/s 的分母**不用** llmMs。llmMs 含首字等待，而等待不是生成 —— 实测一次
+   「14.6s 的调用里 14.06s 在等首字」会让 155 个输出 token 除出 17 tok/s，而模型自己的
+   生成速度是 200+。要「整体吞吐」（含等待）用它自己算：Σout / llmMs。 */
 export interface TurnUsage {
   input: number
   output: number
@@ -48,6 +52,9 @@ export interface TurnUsage {
   /** LLM 调用次数（llm_end 一条 = 一次；含没有正文的纯工具调用轮）。 */
   calls: number
   llmMs: number
+  /** 生成窗口之和 = Σ(每次调用耗时 − 首字等待)。输出速度的分母 —— 等待不是生成。
+      摘要化思考的轮次不减首字（那些思考 token 的生成时间在首字之前，见 genMsOf）。 */
+  genMs: number
   /** 每次调用首字耗时的算术平均。块上的 ttftMs 只属于「那条正文」——拿它当整段的
       TTFT 就是两条尺子混用（实测会报出比整轮墙钟还长的数）。没有任何一次调用观测到
       首字（重放没有 chunk / 首字超时）就留空，不编。 */
@@ -255,7 +262,7 @@ export function turnUsage(
   turn.items.forEach((b) => {
     if (b.kind === 'assistant' && b.runId && (!only || only.has(b.runId))) runs.add(b.runId)
   })
-  const u: TurnUsage = { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0, calls: 0, llmMs: 0, ttftN: 0, perCall: [], matched: false }
+  const u: TurnUsage = { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0, calls: 0, llmMs: 0, genMs: 0, ttftN: 0, perCall: [], matched: false }
   if (!metrics || !runs.size) return u
   let ttftSum = 0
   let ttftN = 0
@@ -268,6 +275,13 @@ export function turnUsage(
     u.cacheRead += m.cacheRead || 0
     u.reasoning += m.reasoning || 0
     u.llmMs += m.durMs || 0
+    // 生成窗口 = 这次调用的耗时 − 首字等待。首字等待不是生成：一轮「14.6s 里 14.06s 在等
+    // 首字」的调用，输出速度是 155/0.58s 而不是 155/14.6s。摘要化思考（Anthropic
+    // display=summarized）**不减**首字：思考 token 已计入 Output，但它们是首字之前生成
+    // 完的 —— 减掉会把速度算得虚高数倍（与 store 的 genMsOf 同一口径）。
+    // 没有首字（工具轮被中断 / 老数据）就按整段算：宁可偏低，不虚高。
+    const wait = m.reasoningSummarized ? 0 : (m.ttftMs ?? 0)
+    u.genMs += Math.max(0, (m.durMs || 0) - wait)
     u.perCall.push({
       input: m.input || 0,
       output: m.output || 0,

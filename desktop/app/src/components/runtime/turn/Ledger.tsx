@@ -19,8 +19,11 @@ import './ledger.css'
    · TTFT    = 每次调用首字耗时的**平均**（含工具调用轮：那一轮的首字是 tool_call 增量，
                由 harness 量好随 llm_end 下来，见 events.LLMEnd.TTFTMs）；多次调用时报 avg，
                覆盖不全时报 (n/总次数)
-   · LLM     = 所有 LLM 调用耗时之和
-   · tok/s   = Σ output（含 reasoning）/ LLM 耗时
+   · LLM     = 所有 LLM 调用耗时之和（含首字等待；这是「调用了多久」）
+   · tok/s   = Σ output（含 reasoning）/ **生成窗口**（Σ 调用耗时 − 首字等待）
+               分母不用 LLM 总耗时：那是含等待的整体吞吐 —— 一次 14.6s 的调用里 14.06s
+               在等首字，会把 200+ tok/s 的模型读成 17。摘要化思考的轮次不减首字（那些
+               token 的生成时间在首字之前，见 store 的 genMsOf）。
    tokens 悬停是**每次调用**的账：工具调用轮也吃 token，加总之外要能核对。 */
 export function Ledger({
   calls,
@@ -31,6 +34,7 @@ export function Ledger({
   ttftMs,
   ttftN,
   llmMs,
+  genMs,
   outputTokens,
   endedAt,
   perCall,
@@ -46,6 +50,8 @@ export function Ledger({
   /** 这个平均覆盖了几次调用（< calls 时写进展开层：别把部分均值读成整段均值） */
   ttftN?: number
   llmMs?: number
+  /** 生成窗口之和 = Σ(每次调用耗时 − 首字等待)：输出速度的分母（见 TurnUsage.genMs） */
+  genMs?: number
   outputTokens?: number
   /** AgentEnd 的时刻（unix ms）：最后这条回复是什么时候到的 */
   endedAt?: number
@@ -70,9 +76,14 @@ export function Ledger({
         + (c.durMs ? ` · ${fmtDuration(c.durMs)}` : '')),
     ].join('\n')
     : undefined
-  // tok/s 的分子是这一段所有调用的输出（Output 含 Reasoning），分母是它们自己的耗时 ——
-  // 不是墙钟：工具行、等待用户回答都不产生 token。
-  const tps = llmMs && outputTokens ? Math.round(outputTokens / (llmMs / 1000)) : 0
+  // tok/s 的分子是这一段所有调用的输出（Output 含 Reasoning），分母是**生成窗口**
+  // （Σ 调用耗时 − 首字等待）—— 等待不是生成。用 LLM 总耗时做分母是「含等待的整体吞吐」，
+  // 会把 200+ tok/s 的模型读成十几（用户 2026-11 的疑问正是这个数）。
+  const tps = genMs && outputTokens ? Math.round(outputTokens / (genMs / 1000)) : 0
+  const tpsTip = tps
+    ? `输出 ${tokText(outputTokens ?? 0)} tokens（含 reasoning）/ 生成窗口 ${fmtDuration(genMs)}`
+      + `\n生成窗口 = Σ(每次调用耗时 − 首字等待)；LLM 总耗时 ${llmMs ? fmtDuration(llmMs) : '\u2014'}（含等待）`
+    : undefined
   const stamp = (k: string, v: string) => (<><span className="rt-lg-k">{k}</span> <b>{v}</b></>)
   // 时刻只写时分秒（日期在 title 里）：轮头已经有完整时间，这里多一份日期只是噪音
   const clock = (ts: number) => {
@@ -90,7 +101,7 @@ export function Ledger({
     more.push(stamp(calls > 1 ? 'TTFT avg' : 'TTFT', fmtDuration(ttftMs) + partial))
   }
   if (llmMs) more.push(stamp('LLM', fmtDuration(llmMs)))
-  if (tps) more.push(fact(tps, 'tok/s'))
+  if (tps) more.push(<span title={tpsTip}>{fact(tps, 'tok/s')}</span>)
 
   return (
     <div

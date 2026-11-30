@@ -436,19 +436,24 @@ type RunNode struct {
 
 // Turn 是单次 LLM 调用（llm_end 一条）的指标明细。
 type Turn struct {
-	Model        string  `json:"model"`
-	Input        int64   `json:"input"`
-	Output       int64   `json:"output"`
-	CacheRead    int64   `json:"cache_read"`
-	CacheWrite   int64   `json:"cache_write"` // 本轮写入缓存量（Anthropic cache_creation；OpenAI 系恒 0）
-	Reasoning    int64   `json:"reasoning"`
-	DurMs        int64   `json:"dur_ms,omitempty"`
-	ThinkMs      int64   `json:"think_ms,omitempty"`
-	TtftMs       int64   `json:"ttft_ms,omitempty"`
-	CostUSD      float64 `json:"cost_usd"`
-	RunID        string  `json:"run_id,omitempty"`
-	RequestID    string  `json:"request_id,omitempty"`
-	FinishReason string  `json:"finish_reason,omitempty"`
+	Model      string `json:"model"`
+	Input      int64  `json:"input"`
+	Output     int64  `json:"output"`
+	CacheRead  int64  `json:"cache_read"`
+	CacheWrite int64  `json:"cache_write"` // 本轮写入缓存量（Anthropic cache_creation；OpenAI 系恒 0）
+	Reasoning  int64  `json:"reasoning"`
+	DurMs      int64  `json:"dur_ms,omitempty"`
+	ThinkMs    int64  `json:"think_ms,omitempty"`
+	TtftMs     int64  `json:"ttft_ms,omitempty"`
+	// ReasoningSummarized 本轮 reasoning 是摘要形态（Anthropic display=summarized）：
+	// 输出速度的分母必须用**整轮耗时** —— 思考 token 已计入 Output，但它们的生成时间
+	// 不在「首字之后」的窗口里（与前端 genMsOf 同一口径）。缺这一位，摘要形态的
+	// tokens/s 会虚高数倍，且刷新前后跳变（2026-11 用户问「每秒 tokens 是不是也不对」）。
+	ReasoningSummarized bool    `json:"reasoning_summarized,omitempty"`
+	CostUSD             float64 `json:"cost_usd"`
+	RunID               string  `json:"run_id,omitempty"`
+	RequestID           string  `json:"request_id,omitempty"`
+	FinishReason        string  `json:"finish_reason,omitempty"`
 }
 
 // Usage 是 checkpoint 内的 token 展示累计（与 core.Usage 的 JSON 大小写名区分）。
@@ -2309,7 +2314,8 @@ func (r *ViewReducer) applyLLMEndLocked(e *events.LLMEnd, meta EventMeta) {
 		Model: e.Model, Input: agg.Input, Output: agg.Output,
 		CacheRead: agg.CacheRead, CacheWrite: agg.CacheWrite, Reasoning: agg.Reasoning,
 		DurMs: durMs, ThinkMs: thinkMs, TtftMs: ttftMs, CostUSD: cost,
-		RunID: e.RunId, RequestID: e.RequestId,
+		ReasoningSummarized: u.ReasoningSummarized,
+		RunID:               e.RunId, RequestID: e.RequestId,
 		FinishReason: string(e.FinishReason),
 	}
 	r.appendTurnLocked(turn)
