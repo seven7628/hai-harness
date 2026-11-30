@@ -17,10 +17,14 @@ export interface OpenAICompatCapabilities {
 }
 
 export interface ModelPrices {
-  input: number // USD / 1M tokens（输入未命中价）
+  input: number // USD / 1M tokens（输入未命中价，**基础价**）
   cache_read: number // USD / 1M tokens（缓存命中价）
   cache_write: number // USD / 1M tokens（缓存写入价；多数厂商 0）
   output: number // USD / 1M tokens
+  // multiplier 端点自报的条件倍率（分时/限期/档位）此刻的生效值；1 或缺省 = 无。
+  // 只用于展示（「基础价 ×2」），不参与任何计算 —— 计费在 provider 层展开
+  //（provider.ModelPrice.At），settings.prices 也永远不写这个字段。
+  multiplier?: number
 }
 
 export interface ProviderCfg {

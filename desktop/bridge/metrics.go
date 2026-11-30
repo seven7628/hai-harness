@@ -79,6 +79,19 @@ func priceFor(provider, model string) (ModelPrice, bool) {
 	return p, ok
 }
 
+// userPriceFor 只看**用户手填价**（不含宿主内置镜像表 priceTable）。端点自报价要能和
+// 内置价区分开（回显徽标、优先级判定），而 priceFor 把两者合在一起，分不出是谁的价。
+func userPriceFor(provider, model string) (ModelPrice, bool) {
+	priceTableMu.RLock()
+	defer priceTableMu.RUnlock()
+	ps, ok := userPriceTable[provider]
+	if !ok {
+		return ModelPrice{}, false
+	}
+	p, ok := ps[model]
+	return p, ok
+}
+
 // userPrices 现有手填价副本（价表刷新合并用；setUserPrice 是整表替换，必须先读旧表再合并）。
 func userPrices(prov string) map[string]provider.ModelPrice {
 	priceTableMu.RLock()

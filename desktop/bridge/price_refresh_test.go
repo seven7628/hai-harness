@@ -4,6 +4,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/seven7628/hai-harness/provider"
@@ -270,5 +271,117 @@ func TestRefreshPricesByNameFallback(t *testing.T) {
 	}
 	if data["source"] != "models.dev:togetherai" {
 		t.Fatalf("同名 provider 应按名命中, got %v", data["source"])
+	}
+}
+
+// driftFixture 端点漂移快照：models.dev 把 opencode-go 的 api 写成 /inference/go/openai/v1，
+// 而本地 base_url 仍是 /zen/go/v1（2026-11 实测的真实形态）。同一 host 下还有另一条产品线
+// opencode（/inference/openai/v1，价不同）—— 端点判定必须把两者分开。
+const driftFixture = `{
+  "opencode-go": {
+    "api": "https://opencode.ai/inference/go/openai/v1",
+    "models": {
+      "deepseek-v4.1-flash": {"cost": {"input": 0.15, "output": 0.6, "cache_read": 0.003}},
+      "glm-5.3":             {"cost": {"input": 1.4, "output": 4.4, "cache_read": 0.26}},
+      "glm-5.3-flash":       {"cost": {"input": 0.15, "output": 0.5, "cache_read": 0.03}}
+    }
+  },
+  "opencode": {
+    "api": "https://opencode.ai/inference/openai/v1",
+    "models": {
+      "deepseek-v4.1-flash": {"cost": {"input": 0.12, "output": 0.48, "cache_read": 0.0024}},
+      "glm-5.3":             {"cost": {"input": 0.56, "output": 1.76, "cache_read": 0.104}}
+    }
+  }
+}`
+
+// TestRefreshPricesEndpointDriftStillMatches 回归：models.dev 改了 provider.api 之后，
+// 只比 URL 字符串的实现会整链断掉（用户看到「价源不可达？」）。端点身份按
+// 模型集合命中数 + 路径词元判定后，仍应命中 opencode-go 并填上三个模型的价。
+func TestRefreshPricesEndpointDriftStillMatches(t *testing.T) {
+	assertNoUserPrices(t)
+	srv := respondJSON(t, driftFixture)
+	modelsDevPricesURL = srv.URL
+	t.Cleanup(func() { modelsDevPricesURL = "https://models.dev/api.json" })
+
+	pc := &providerConfig{
+		baseURL: map[string]string{"opencodeq": "https://opencode.ai/zen/go/v1"},
+		models: map[string]map[string]int64{"opencodeq": {
+			"deepseek-v4.1-flash": 1_000_000,
+			"glm-5.3":             1_000_000,
+			"glm-5.3-flash":       1_000_000,
+		}},
+	}
+	m, buf := priceRefreshTestEnv(t, pc)
+
+	data, ok, errMsg := refreshResp(t, m, buf, map[string]any{"provider": "opencodeq"})
+	if !ok {
+		t.Fatalf("端点漂移后仍应命中 models.dev: %s", errMsg)
+	}
+	if data["source"] != "models.dev:opencode-go" {
+		t.Fatalf("价源 = %v, want models.dev:opencode-go（/zen/go 路径词元 + 模型集合）", data["source"])
+	}
+	if data["filled_count"].(float64) != 3 {
+		t.Fatalf("filled = %v, want 3", data["filled"])
+	}
+	if p, _ := priceFor("opencodeq", "deepseek-v4.1-flash"); !approx(p.Input, 0.15) || !approx(p.Output, 0.6) {
+		t.Fatalf("价 = %+v, want 0.15/0.6（go 线，不是 /inference 那条 0.12/0.48）", p)
+	}
+}
+
+// TestRefreshPricesAmbiguousEndpointReportsCandidates 两个候选在所有判据上并列时**不猜**：
+// 明确报候选并给出显式指定方式（价错比无价更糟）。
+func TestRefreshPricesAmbiguousEndpointReportsCandidates(t *testing.T) {
+	assertNoUserPrices(t)
+	const tie = `{
+	  "acme-a": {"api": "https://gw.example.com/v1", "models": {"m1": {"cost": {"input": 1, "output": 2}}}},
+	  "acme-b": {"api": "https://gw.example.com/v1", "models": {"m1": {"cost": {"input": 9, "output": 9}}}}
+	}`
+	srv := respondJSON(t, tie)
+	modelsDevPricesURL = srv.URL
+	t.Cleanup(func() { modelsDevPricesURL = "https://models.dev/api.json" })
+
+	pc := &providerConfig{
+		baseURL: map[string]string{"custom": "https://gw.example.com/v1"},
+		models:  map[string]map[string]int64{"custom": {"m1": 1_000_000}},
+	}
+	m, buf := priceRefreshTestEnv(t, pc)
+
+	_, ok, errMsg := refreshResp(t, m, buf, map[string]any{"provider": "custom"})
+	if ok {
+		t.Fatal("并列候选应报错，不得任选一家")
+	}
+	for _, want := range []string{"acme-a", "acme-b", "modelsdev:"} {
+		if !strings.Contains(errMsg, want) {
+			t.Fatalf("错误信息应含 %q（便于用户显式指定）: %s", want, errMsg)
+		}
+	}
+	if _, priced := priceFor("custom", "m1"); priced {
+		t.Fatal("判定失败时不得写入任何价")
+	}
+}
+
+// TestRefreshPricesExplicitModelsDevID 并列时用户用 source=modelsdev:<id> 钉死一家。
+func TestRefreshPricesExplicitModelsDevID(t *testing.T) {
+	assertNoUserPrices(t)
+	srv := respondJSON(t, driftFixture)
+	modelsDevPricesURL = srv.URL
+	t.Cleanup(func() { modelsDevPricesURL = "https://models.dev/api.json" })
+
+	pc := &providerConfig{
+		baseURL: map[string]string{"opencodeq": "https://opencode.ai/zen/go/v1"},
+		models:  map[string]map[string]int64{"opencodeq": {"deepseek-v4.1-flash": 1_000_000}},
+	}
+	m, buf := priceRefreshTestEnv(t, pc)
+
+	data, ok, errMsg := refreshResp(t, m, buf, map[string]any{"provider": "opencodeq", "source": "modelsdev:opencode"})
+	if !ok {
+		t.Fatalf("显式价源应成功: %s", errMsg)
+	}
+	if data["source"] != "models.dev:opencode" {
+		t.Fatalf("价源 = %v, want models.dev:opencode", data["source"])
+	}
+	if p, _ := priceFor("opencodeq", "deepseek-v4.1-flash"); !approx(p.Input, 0.12) {
+		t.Fatalf("价 = %+v, want 0.12（显式指定的那一家）", p)
 	}
 }

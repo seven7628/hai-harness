@@ -326,14 +326,26 @@ export default function ProviderPage() {
     setBusy(pid)
     const r = await refreshPrices({ provider: pid })
     setBusy((b) => (b === pid ? null : b))
-    if (!r) {
-      showToast(t('provider.priceBackfillErr'), 'error')
+    if (!r.ok || !r.summary) {
+      // 透出桥的原话：端点判定不唯一（候选清单）、HTTP 错误、base_url 未匹配…… 这些都是
+      // 可操作的；固定文案「价源不可达？」会把它整条盖掉，用户只能盲猜。
+      showToast(`${t('provider.priceBackfillErr')}：${r.error ?? '—'}`, 'error')
+      return
+    }
+    const sum = r.summary
+    // 快照降级：价还在，但可能过期 —— 必须把「上次成功是什么时候」说出来，
+    // 否则用户会把三天前的价当成今天的价（这正是「补价失败」最该回答的问题）。
+    if (sum.stale) {
+      showToast(t('provider.priceBackfillStale')
+        .replace('{n}', String(sum.filledCount))
+        .replace('{src}', sum.source || '—')
+        .replace('{age}', String(Math.round(sum.ageHours ?? 0))))
       return
     }
     showToast(t('provider.priceBackfillDone')
-      .replace('{n}', String(r.filledCount))
-      .replace('{skip}', String(r.skippedCount))
-      .replace('{src}', r.source || '—'))
+      .replace('{n}', String(sum.filledCount))
+      .replace('{skip}', String(sum.skippedCount))
+      .replace('{src}', sum.source || '—'))
   }
   const startAdd = () => {
     setNewName(''); setNewBaseURL(''); setNewKey(''); setNewProtocol('chat_completions')
@@ -1530,6 +1542,7 @@ function ModelPriceRow({ pid, model, onSaved }: { pid: string; model: string; on
   const setModelPrices = useAppStore((s) => s.setModelPrices)
   const clearModelPrices = useAppStore((s) => s.clearModelPrices)
   const modelCosts = useAppStore((s) => s.modelCosts)
+  const modelCostSource = useAppStore((s) => s.modelCostSource)
   const cfg = settings.provider[pid] as ProviderCfg | undefined
   const stored = cfg?.prices?.[model]
   // 注册表内置价（list_models capabilities.cost）：无用户覆盖时作为"当前生效价"回显
@@ -1541,6 +1554,20 @@ function ModelPriceRow({ pid, model, onSaved }: { pid: string; model: string; on
   const effective = stored && (stored.input > 0 || stored.output > 0 || stored.cache_read > 0 || stored.cache_write > 0)
     ? stored
     : builtin && (builtin.input > 0 || builtin.output > 0 || builtin.cache_read > 0 || builtin.cache_write > 0) ? builtin : undefined
+  // 生效价来源徽标：只回显数字时，用户分不清「手填的」「端点自报的」「内置表兜底的」
+  // 「根本没价」—— 而「默认」这个占位以前把这四种状态混成了一种。
+  const srcKind = stored ? 'override' : modelCostSource[pid]?.[model]
+  // 端点自报的条件倍率（分时/限期）此刻是否生效：基础价旁边标注 ×N，否则对不上账单。
+  const multiplier = modelCosts[pid]?.[model]?.multiplier
+  const srcLabel = srcKind === 'override'
+    ? t('provider.priceSrcOverride')
+    : srcKind === 'endpoint'
+      ? t('provider.priceSrcEndpoint')
+      : srcKind === 'builtin'
+        ? t('provider.priceSrcBuiltin')
+        : !effective
+          ? t('provider.priceSrcNone')
+          : ''
   const [input, setInput] = useState<{ i: string; cr: string; cw: string; o: string }>(() => ({
     i: effective ? String(effective.input) : '',
     cr: effective?.cache_read ? String(effective.cache_read) : '',
@@ -1584,7 +1611,15 @@ function ModelPriceRow({ pid, model, onSaved }: { pid: string; model: string; on
   }
   return (
     <div className="prov-price-edit">
-      <div className="prov-price-hint">{t('provider.priceHint')}</div>
+      <div className="prov-price-hint">
+        {t('provider.priceHint')}
+        {srcLabel && (
+          <span className={`prov-price-src src-${srcKind ?? 'none'}`}>
+            {srcLabel}
+            {multiplier && multiplier !== 1 ? ` · ×${multiplier}` : ''}
+          </span>
+        )}
+      </div>
       <div className="prov-price-grid">
         <label>{t('provider.priceInput')}<PriceInput value={input.i} onCommit={(v) => setInput((s) => ({ ...s, i: v }))} label={t('provider.priceInput')} /></label>
         <label>{t('provider.priceCacheRead')}<PriceInput value={input.cr} onCommit={(v) => setInput((s) => ({ ...s, cr: v }))} label={t('provider.priceCacheRead')} /></label>

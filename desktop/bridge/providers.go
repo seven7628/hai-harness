@@ -474,6 +474,11 @@ type providerConfig struct {
 	oauthStore *auth.Store                // OAuth 凭证存储（~/.go-code/oauth.json）
 	oauthFlow  map[string]auth.Flow       // provider → flow（懒构造缓存）
 	oauthTrans map[string]*auth.Transport // provider → OAuth 注入 transport（缓存）
+	// 端点自描述（GET /models 带回来的 cost / limit / modalities；见 provider/model_catalog.go）：
+	// provider → model → 价 / 元数据。进程内有效，价格由前端 providerSave 落到 settings.prices。
+	// 权威性：用户手填价 > 端点自报价 > 内置表（同一 host 的多条产品线价不同，端点最清楚）。
+	endpointPrices map[string]map[string]provider.ModelPrice
+	endpointMeta   map[string]map[string]provider.ModelCatalogEntry
 }
 
 func homeCfgPath(name string) string {
@@ -623,7 +628,16 @@ func loadProviderConfig() *providerConfig {
 // 保存/切换 provider 与切模型时随命令 payload 下发（set_provider / switch_model）。
 // settings.json 不再写 provider key；这里**仍读** `api_key` 只为兼容迁移未完成的旧文件
 // （Electron 启动迁移会把明文搬进 keys.json 并从 settings 删除）。
+// loadSettings 读 settings.json + 回灌价目快照（prices.json）。
+//
+// 快照回灌不可省：端点自报的条件倍率（分时/限期，provider.PriceRule）**不在 settings 里**
+// （那里只有四段单价），不回灌就等于每天重启后高峰时段又少算一半。
 func (pc *providerConfig) loadSettings() {
+	pc.loadSettingsFile()
+	pc.seedEndpointPricesFromCache()
+}
+
+func (pc *providerConfig) loadSettingsFile() {
 	raw, err := os.ReadFile(homeCfgPath("settings.json"))
 	if err != nil {
 		return
@@ -1317,6 +1331,54 @@ func (pc *providerConfig) setInputTypes(name string, types map[string][]string) 
 	}
 }
 
+// seedEndpointPricesFromCache 用价格快照里的**端点自报价**回灌注册表（仅当内存为空）。
+//
+// 只回灌 source=endpoint 的条目：目录（models.dev/openrouter）的价不能冒充端点自报价 ——
+// 优先级不同（手填 > 端点 > 目录），且目录价可能是为另一个产品线准备的。
+// 端点指纹不符（用户换了 base_url）→ 丢弃：同名 provider 换了端点就是另一件事。
+func (pc *providerConfig) seedEndpointPricesFromCache() {
+	entries := loadPriceCache().Entries
+	if len(entries) == 0 {
+		return
+	}
+	pc.mu.Lock()
+	bases := make(map[string]string, len(pc.baseURL))
+	for name, u := range pc.baseURL {
+		bases[name] = u
+	}
+	pc.mu.Unlock()
+
+	seeded := map[string]map[string]provider.ModelPrice{}
+	for name, e := range entries {
+		if e.SelfReport == nil || len(e.SelfReport.Prices) == 0 {
+			continue
+		}
+		base := bases[name]
+		if base == "" {
+			continue
+		}
+		if e.Endpoint != "" && normalizeEndpoint(base) != e.Endpoint {
+			continue
+		}
+		seeded[name] = e.SelfReport.Prices
+	}
+	if len(seeded) == 0 {
+		return
+	}
+	pc.mu.Lock()
+	if pc.endpointPrices == nil {
+		pc.endpointPrices = map[string]map[string]provider.ModelPrice{}
+	}
+	for name, prices := range seeded {
+		if len(pc.endpointPrices[name]) > 0 {
+			continue // 本会话已经拉过（更新）→ 不回退到快照
+		}
+		pc.endpointPrices[name] = prices
+	}
+	pc.mu.Unlock()
+	pc.syncRegistry()
+}
+
 // syncRegistry 把 settings 的窗口/上限/价表/input_types 覆盖注入注册表（用户配置 > 内置常量）。
 // 语义：以注册表内置真实数据为基底，只覆盖用户显式设置的字段（merge，不抹掉内置能力）。
 // 调用点：loadProviderConfig（启动）+ set_provider / reload_settings（热更新）。
@@ -1390,6 +1452,24 @@ func (pc *providerConfig) overrideRegistryLocked(name string) {
 			if info.Reasoning && !info.RequiresReasoningContent {
 				info.RequiresReasoningContent = provider.RequiresReasoningContentByName(model)
 			}
+			// 端点自描述（/models 的 limit / modalities / capabilities.reasoning）：内置表里
+			// 没有这个模型时，这是**唯一真实**的窗口/上限/模态来源 —— 不补就一律
+			// 128000/8192，拉完还得手改（见 modelCapabilities 注释）。
+			if ep, ok := pc.endpointMeta[name][model]; ok {
+				if ep.ContextWindow > 0 {
+					info.ContextWindow = ep.ContextWindow
+				}
+				if ep.MaxTokens > 0 {
+					info.MaxTokens = ep.MaxTokens
+				}
+				if len(ep.Inputs) > 0 {
+					info.Inputs = ep.Inputs
+					info.SupportsImage = containsStr(ep.Inputs, "image")
+				}
+				if ep.Reasoning {
+					info.Reasoning = true
+				}
+			}
 		}
 		info.Provider = name
 		info.ID = model
@@ -1414,8 +1494,18 @@ func (pc *providerConfig) overrideRegistryLocked(name string) {
 		// 未覆盖时**保留基底内置价**（RegistryLookupBuiltin 已带 providers.json 真实价，
 		// 不在此抹零）。修复：此前对自定义/未覆盖模型以零值 ModelInfo 整体 Override，
 		// 导致注册表 Lookup 恒优先命中 override 零值 → FillUsageCost/costUsd 全 0。
+		ep, hasEP := pc.endpointPrices[name][model]
 		if price, ok := priceFor(name, model); ok {
-			info.Cost = provider.ModelPrice{Input: price.Input, CacheRead: price.CacheRead, CacheWrite: price.CacheWrite, Output: price.Output}
+			// 归属拆分：**基础价**听用户的（手填/自动补价），**条件倍率**听端点的 ——
+			// 否则「自动补价写进 settings.prices」会让 priceFor 命中，把端点的分时规则
+			// 一起盖掉，高峰时段又少算一半（这条通路真实存在：拉完列表就自动回填）。
+			info.Cost = withEndpointRules(provider.ModelPrice{
+				Input: price.Input, CacheRead: price.CacheRead, CacheWrite: price.CacheWrite, Output: price.Output,
+			}, ep, hasEP)
+		} else if hasEP {
+			// 端点自报价（拉模型列表时带回）：比内置表权威 —— 同一 host 的多条产品线
+			// 价不同（opencode /zen 0.12 vs /zen/go 0.15），只有端点自己知道自己收多少。
+			info.Cost = ep
 		}
 		// input_types（前端透传，bridge 现开始消费）：显式配置 → 覆盖 Inputs/SupportsImage；
 		// 未配置 → 保持内置真实模态
@@ -1436,20 +1526,43 @@ func (pc *providerConfig) overrideRegistryLocked(name string) {
 // 否则「拉取模型列表」会把上游 1M 窗口 / 128K 输出的模型填成默认窗口 / 8192 上限
 // （实测：command-code 的 xiaomi 系模型拉下来全是 128000/8192），拉完还得手改。
 func (pc *providerConfig) modelCapabilities(prov string, models []string) map[string]any {
+	pc.mu.Lock()
+	epMeta := pc.endpointMeta[prov]
+	pc.mu.Unlock()
 	out := map[string]any{}
 	reg := pc.registry
 	if reg == nil {
 		reg = provider.NewRegistry()
 	}
 	for _, m := range models {
+		ep, hasEP := epMeta[m]
 		info, ok := reg.Lookup(prov, m)
 		if !ok {
 			info, ok = reg.LookupAlias(prov, m)
 		}
 		if !ok {
-			out[m] = map[string]any{
+			// 注册表完全没有这个模型：端点自描述（若有）比 128000/8192 的默认值真实
+			caps := map[string]any{
 				"inputs": []string{"text"}, "context_window": defaultContextWindow, "max_tokens": defaultMaxTokens,
 			}
+			if hasEP {
+				window, maxTok, inputs := ep.ContextWindow, ep.MaxTokens, ep.Inputs
+				if window <= 0 {
+					window = defaultContextWindow
+				}
+				if maxTok <= 0 {
+					maxTok = defaultMaxTokens
+				}
+				if len(inputs) == 0 {
+					inputs = []string{"text"}
+				}
+				caps["inputs"], caps["context_window"], caps["max_tokens"], caps["reasoning"] = inputs, window, maxTok, ep.Reasoning
+			}
+			if hasEP && ep.Cost != nil {
+				caps["cost"] = priceMap(*ep.Cost)
+				caps["cost_source"] = "endpoint"
+			}
+			out[m] = caps
 			continue
 		}
 		caps := map[string]any{
@@ -1458,15 +1571,47 @@ func (pc *providerConfig) modelCapabilities(prov string, models []string) map[st
 			"max_tokens":     info.MaxTokens,
 			"reasoning":      info.Reasoning,
 		}
-		if info.Cost.Input > 0 || info.Cost.Output > 0 || info.Cost.CacheRead > 0 || info.Cost.CacheWrite > 0 {
-			caps["cost"] = map[string]any{
-				"input": info.Cost.Input, "cache_read": info.Cost.CacheRead,
-				"cache_write": info.Cost.CacheWrite, "output": info.Cost.Output,
+		// 价：用户手填 > 端点自报价 > 注册表（内置 + 归一兜底）。带上来源，前端才能把
+		// 「这个数是哪来的」说清楚 —— 只回显数字时用户无法区分 手填/端点/目录/无价。
+		if p, ok := userPriceFor(prov, m); ok {
+			base, rulesSource := p, provider.ModelPrice{}
+			if hasEP && ep.Cost != nil {
+				rulesSource = *ep.Cost
 			}
+			caps["cost"] = priceMapAt(withEndpointRules(base, rulesSource, hasEP && ep.Cost != nil), time.Now())
+			caps["cost_source"] = "override"
+		} else if hasEP && ep.Cost != nil {
+			caps["cost"] = priceMapAt(*ep.Cost, time.Now())
+			caps["cost_source"] = "endpoint"
+		} else if usablePrice(info.Cost) {
+			caps["cost"] = priceMapAt(info.Cost, time.Now())
+			caps["cost_source"] = "builtin"
 		}
 		out[m] = caps
 	}
 	return out
+}
+
+// priceMap ModelPrice → 前端价表形状（USD/1M tokens）。
+func priceMap(p provider.ModelPrice) map[string]any {
+	return map[string]any{
+		"input": p.Input, "cache_read": p.CacheRead, "cache_write": p.CacheWrite, "output": p.Output,
+	}
+}
+
+// priceMapAt 同 priceMap，但带**当前生效倍率**（分时/限期价）：编辑器里显示的是基础价，
+// 徽标要说清「现在按 ×2 计费」，否则用户对不上账单。
+func priceMapAt(p provider.ModelPrice, now time.Time) map[string]any {
+	m := priceMap(p)
+	if p.HasRules() {
+		m["multiplier"] = p.MultiplierAt(now, "")
+	}
+	return m
+}
+
+// usablePrice 价表是否可用（至少一个分段有价；全 0 = 无价，不是免费）。
+func usablePrice(p provider.ModelPrice) bool {
+	return p.Input > 0 || p.Output > 0 || p.CacheRead > 0 || p.CacheWrite > 0
 }
 
 func containsStr(ss []string, s string) bool {
@@ -1483,6 +1628,178 @@ func (pc *providerConfig) baseURLOf(name string) string {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
 	return pc.baseURL[name]
+}
+
+// setEndpointCatalog 记录端点自描述（价 + 窗口/上限/模态），并立刻同步注册表：
+// 「拉取模型列表」之后，记账（FillUsageCost）与会话成本马上按端点价走 —— 不用重启，
+// 也不用再点「从价源补价」赌一次目录匹配。
+func (pc *providerConfig) setEndpointCatalog(prov string, entries []provider.ModelCatalogEntry) {
+	prices := map[string]provider.ModelPrice{}
+	meta := map[string]provider.ModelCatalogEntry{}
+	for _, e := range entries {
+		if e.ID == "" {
+			continue
+		}
+		meta[e.ID] = e
+		if e.Cost != nil {
+			prices[e.ID] = *e.Cost
+		}
+	}
+	pc.mu.Lock()
+	if pc.endpointPrices == nil {
+		pc.endpointPrices = map[string]map[string]provider.ModelPrice{}
+	}
+	if pc.endpointMeta == nil {
+		pc.endpointMeta = map[string]map[string]provider.ModelCatalogEntry{}
+	}
+	if len(prices) == 0 {
+		delete(pc.endpointPrices, prov)
+	} else {
+		pc.endpointPrices[prov] = prices
+	}
+	if len(meta) == 0 {
+		delete(pc.endpointMeta, prov)
+	} else {
+		pc.endpointMeta[prov] = meta
+	}
+	pc.mu.Unlock()
+	pc.syncRegistry()
+}
+
+// endpointPricesOf 某 provider 的端点自报价副本（refresh_prices 合并整表用）。
+func (pc *providerConfig) endpointPricesOf(prov string) map[string]provider.ModelPrice {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	src := pc.endpointPrices[prov]
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]provider.ModelPrice, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+// endpointPricePayload 端点自报价里**与内置价不同**的部分，合并进现有手填价整表返回。
+// 前端把它写回 settings.prices（与 refresh_prices 同一条持久化路径）。与内置价相同的
+// 不落盘：settings.json 不该被「本来就能从内置表得到的数」占满，也不该挡住内置价更新。
+func (pc *providerConfig) endpointPricePayload(prov string) map[string]provider.ModelPrice {
+	pc.mu.Lock()
+	ep := pc.endpointPrices[prov]
+	pc.mu.Unlock()
+	if len(ep) == 0 {
+		return nil
+	}
+	out := userPrices(prov)
+	if out == nil {
+		out = map[string]provider.ModelPrice{}
+	}
+	for m, p := range ep {
+		// 只落**数字**：条件倍率（Rules）属于端点快照，不属于 settings.prices ——
+		// 写进后者就等于把「哪天高峰涨价」钉死成用户意志，端点改规则后旧规则还会生效。
+		flat := stripRules(p)
+		if base, ok := provider.RegistryLookupBuiltin(prov, m); ok && samePrice(stripRules(base.Cost), flat) {
+			continue
+		}
+		if cur, ok := out[m]; ok && samePrice(stripRules(cur), flat) {
+			continue
+		}
+		out[m] = flat
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// resolvedPrices 某 provider 已配置模型的生效价 + 来源（价格编辑器回显 + 徽标用）。
+// 优先级与记账同序：手填（override）> 端点自报（endpoint）> 注册表内置/兜底（builtin）。
+// 只用 presets/list_models 两条路回显时，自定义 provider 的价格永远是空的 —— 用户看到
+// 「默认」以为价表丢了，其实记账一直在用兜底价。
+func (pc *providerConfig) resolvedPrices(prov string) map[string]any {
+	models := pc.configuredModels(prov)
+	pc.mu.Lock()
+	ep := pc.endpointPrices[prov]
+	pc.mu.Unlock()
+	reg := pc.registry
+	if reg == nil {
+		reg = provider.NewRegistry()
+	}
+	out := map[string]any{}
+	for _, m := range models {
+		var p provider.ModelPrice
+		var source string
+		up, hasUser := userPriceFor(prov, m)
+		ep0 := ep[m]
+		switch {
+		case hasUser:
+			p, source = up, "override"
+			if ep0.Input > 0 || ep0.Output > 0 {
+				p = withEndpointRules(p, ep0, true)
+			}
+		case ep0.Input > 0 || ep0.Output > 0:
+			p, source = ep0, "endpoint"
+		default:
+			rp, src, ok := reg.PriceForWithSource(prov, m)
+			if !ok {
+				continue // 无价：不下发，前端保持「无价」语义（不虚增 0 元）
+			}
+			p, source = rp, src
+		}
+		item := priceMapAt(p, time.Now())
+		item["source"] = source
+		out[m] = item
+	}
+	return out
+}
+
+// configuredProviders 已配置的 provider（有 base_url 或 key；排序保证确定性）。
+func (pc *providerConfig) configuredProviders() []string {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	seen := map[string]bool{}
+	for name, u := range pc.baseURL {
+		if u != "" {
+			seen[name] = true
+		}
+	}
+	for name, k := range pc.apiKey {
+		if k != "" {
+			seen[name] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// samePrice 两个价表是否相等（逐字段，不含条件规则 —— 要比较规则请显式 Equal）。
+// 不做容差：同源同值必然逐位相等；跨源差 1e-9 也该按「不同」处理（这里判断的是
+// 「要不要落盘」，不是「贵不贵」）。
+func samePrice(a, b provider.ModelPrice) bool {
+	return a.Input == b.Input && a.CacheRead == b.CacheRead && a.CacheWrite == b.CacheWrite && a.Output == b.Output
+}
+
+// withEndpointRules 基础价 + 端点的条件倍率。
+//
+// 归属是刻意的：**基础价**听用户的（手填或上次自动补价），**何时加价/折扣**听端点的 ——
+// 同一份 settings.prices 里不可能有分时规则，而端点每轮刷新都会给新的。基础价自带规则
+// （将来的手填分时价）时以它为准。
+func withEndpointRules(base, ep provider.ModelPrice, hasEP bool) provider.ModelPrice {
+	if !hasEP || len(ep.Rules) == 0 || len(base.Rules) > 0 {
+		return base
+	}
+	base.Rules = ep.Rules
+	return base
+}
+
+// stripRules 去掉条件倍率，只留四段单价（落 settings.prices 用）。
+func stripRules(p provider.ModelPrice) provider.ModelPrice {
+	return provider.ModelPrice{Input: p.Input, CacheRead: p.CacheRead, CacheWrite: p.CacheWrite, Output: p.Output}
 }
 
 // configuredModels 已配置的模型清单（provider → models 表的 key，排序）—— 价表刷新只处理
@@ -1552,8 +1869,10 @@ func (pc *providerConfig) providerForModel(name string) string {
 	return ""
 }
 
-// listModels 拉取某 provider 的模型列表（用其 key + baseURL）
-func (pc *providerConfig) listModels(name string) ([]string, error) {
+// listModels 拉取某 provider 的模型目录（id + 端点自描述：价 / 窗口 / 上限 / 模态）。
+// 自描述字段直接来自 GET /models —— OpenCode Zen、OpenRouter 这类网关会带 cost/pricing，
+// 拿到的价即该端点第一方报价（见 provider/model_catalog.go）。
+func (pc *providerConfig) listModels(name string) ([]provider.ModelCatalogEntry, error) {
 	pc.mu.Lock()
 	base := pc.baseURL[name]
 	compat := pc.compat[name]
@@ -1569,7 +1888,8 @@ func (pc *providerConfig) listModels(name string) ([]string, error) {
 		if cred, err := pc.oauthStore.Read(name); err == nil && cred != nil && cred.Valid() {
 			// Copilot 特殊：模型清单来自 /models 的 Copilot 专用格式（policy 过滤 + 专用头）
 			if name == "github-copilot" {
-				return oauth.FetchCopilotModels(ctx, cred, "")
+				ids, err := oauth.FetchCopilotModels(ctx, cred, "")
+				return catalogFromIDs(ids), err
 			}
 			if tr := pc.oauthTransportOf(name); tr != nil {
 				client := &http.Client{Transport: tr}
@@ -1580,7 +1900,7 @@ func (pc *providerConfig) listModels(name string) ([]string, error) {
 						url = ma.BaseURL
 					}
 				}
-				return provider.ListModelsWithClient(ctx, client, url, compat)
+				return provider.ListModelsCatalogWithClient(ctx, client, url, "", compat)
 			}
 		}
 		return nil, fmt.Errorf("provider %s has not completed OAuth login (sign in from Settings)", name)
@@ -1588,7 +1908,16 @@ func (pc *providerConfig) listModels(name string) ([]string, error) {
 	if key == "" {
 		return nil, fmt.Errorf("provider %s has no API key configured (set it in Settings)", name)
 	}
-	return provider.ListModelsWithCapabilities(ctx, base, key, compat)
+	return provider.ListModelsCatalog(ctx, base, key, compat)
+}
+
+// catalogFromIDs 只有 id 的模型源（Copilot 专用格式）→ 目录条目（无自描述字段）。
+func catalogFromIDs(ids []string) []provider.ModelCatalogEntry {
+	out := make([]provider.ModelCatalogEntry, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, provider.ModelCatalogEntry{ID: id})
+	}
+	return out
 }
 
 // testConnection 测试一个待配置（未保存）的 provider 连接：用给定 baseURL + key 发

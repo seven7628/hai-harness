@@ -1195,6 +1195,14 @@ export type AgentItem =
   // Working 里，读起来像主 run 自己说的）。
   | { kind: 'signal'; fact: SignalFact }
 
+// PriceRefreshResult refresh_prices 的调用结果：失败时带**桥的原始错误**（不再让 UI 用固定
+// 文案「价源不可达？」盖掉它 —— 端点判定失败的真实原因，用户只能从这里看到）。
+export interface PriceRefreshResult {
+  ok: boolean
+  error?: string
+  summary?: PriceRefreshSummary
+}
+
 // PriceRefreshSummary refresh_prices 结果摘要（UI toast 用；字段对齐 bridge 响应）
 export interface PriceRefreshSummary {
   source: string // 价源标识，如 "models.dev:opencode-go" / "openrouter"
@@ -1202,6 +1210,10 @@ export interface PriceRefreshSummary {
   filledCount: number
   skippedCount: number // 价源无此模型 / 已有价未覆盖
   total: number // 参与补价的模型数（provider 已配置模型）
+  // stale=true：价源本次不可达，用的是上次成功拉到的快照（ageHours 是快照年龄）。
+  // 这不是失败：价仍在、只是可能过期，UI 必须把「过期」说出来而不是当成 0 天。
+  stale?: boolean
+  ageHours?: number
 }
 
 export interface UsageAgg {
@@ -3411,6 +3423,7 @@ export interface AppState {
   oauthStatus: Record<string, OAuthStatus> // provider → OAuth 登录状态（oauth_status 响应）
   fetchedModels: Record<string, string[]> // provider → 拉取的模型列表（list_models 响应）
   modelCosts: Record<string, Record<string, ModelPrices>> // provider → model → 注册表内置价（list_models capabilities.cost；价格编辑器空覆盖时回显）
+  modelCostSource: Record<string, Record<string, string>> // provider → model → 生效价来源（override/endpoint/builtin；价格编辑器徽标）
   providerPresets: ProviderPreset[] // 内置 Provider 预设（list_provider_presets ← providers.json 单一事实源）
   billing: Record<string, BillingSnapshot> // provider → 最近一次余额/配额快照（provider_billing）
   mode: string // hitl(用户确认) / auto(自动执行) / full-access(完全访问)；会话中可随时切换，下一轮生效
@@ -3965,9 +3978,10 @@ export interface AppState {
   removeProvider(provider: string): Promise<{ ok: boolean; error?: string }> // 删除自定义 provider（配置 + key + 重建）
   refreshProviderKeys(): void // 各 provider 是否已设 key（仅布尔，Provider 面板「已设置 ✓」）
   fetchModels(provider: string): void // 拉取 provider 模型列表（list_models）
-  // 从实时价源补价（refresh_prices → models.dev / openrouter）；返回补价汇总（失败 undefined）。
+  // 从实时价源补价（refresh_prices → models.dev / openrouter）；返回 { ok, error?, summary? }。
+  // 失败时带上桥的原始错误（端点判定不唯一 / base_url 未匹配 / HTTP 错误），UI 直接透出。
   // 默认**覆盖**已有价（用户 2026-09-21 决策：补价即覆盖）；overwrite:false 才走保守路径（只补无价模型）
-  refreshPrices(p: { provider: string; source?: string; overwrite?: boolean }): Promise<PriceRefreshSummary | undefined>
+  refreshPrices(p: { provider: string; source?: string; overwrite?: boolean }): Promise<PriceRefreshResult>
   fetchProviderPresets(): void // 拉取内置 Provider 预设（list_provider_presets ← providers.json）
   // 余额/配额：refresh=false 走 60s 缓存（进设置页），true = 强制刷新（5s 冷却）
   fetchBilling(provider?: string, refresh?: boolean): void
@@ -6634,14 +6648,32 @@ export function dispatchEvent(raw: AnyEvent): void {
       }
       if (t === 'list_provider_presets') {
         if (Array.isArray(d.presets)) {
-          const costs = (d.models_cost ?? {}) as Record<string, Record<string, ModelPrices>>
+          // models_cost 的 key 现在覆盖**所有已配置 provider**（不只是预设）—— 自定义名
+          // （如 opencodeq）此前没有预设 → 价格编辑器恒空，用户看到「默认」以为价表丢了。
+          // 每条可带 source（override/endpoint/builtin），拆到 modelCostSource，别写进价表。
+          const costs = (d.models_cost ?? {}) as Record<string, Record<string, ModelPrices & { source?: string }>>
           setState((s) => {
             const next = { ...s.modelCosts }
+            const nextSrc = { ...s.modelCostSource }
             for (const [pid, m] of Object.entries(costs)) {
               if (!m || typeof m !== 'object') continue
-              next[pid] = { ...(next[pid] ?? {}), ...m }
+              const prices: Record<string, ModelPrices> = { ...(next[pid] ?? {}) }
+              const srcs: Record<string, string> = { ...(nextSrc[pid] ?? {}) }
+              for (const [model, raw] of Object.entries(m)) {
+                if (!raw || typeof raw !== 'object') continue
+                prices[model] = {
+                  input: raw.input ?? 0,
+                  cache_read: raw.cache_read ?? 0,
+                  cache_write: raw.cache_write ?? 0,
+                  output: raw.output ?? 0,
+                  ...(typeof raw.multiplier === 'number' ? { multiplier: raw.multiplier } : {}),
+                }
+                if (raw.source) srcs[model] = raw.source
+              }
+              next[pid] = prices
+              nextSrc[pid] = srcs
             }
-            return { providerPresets: d.presets as ProviderPreset[], modelCosts: next }
+            return { providerPresets: d.presets as ProviderPreset[], modelCosts: next, modelCostSource: nextSrc }
           })
         }
         break
@@ -6663,9 +6695,10 @@ export function dispatchEvent(raw: AnyEvent): void {
             const knownMax = KNOWN_MODEL_MAX_TOKENS[prov] ?? {}
             // capabilities（后端注册表真实 inputs/窗口/上限/cost）：并入 input_types（图片门控）
             // 与 modelCosts（注册表内置价 —— 价格编辑器空覆盖回显）
-            const caps = (d.capabilities ?? {}) as Record<string, { inputs?: string[]; context_window?: number; max_tokens?: number; reasoning?: boolean; cost?: { input?: number; cache_read?: number; cache_write?: number; output?: number } }>
+            const caps = (d.capabilities ?? {}) as Record<string, { inputs?: string[]; context_window?: number; max_tokens?: number; reasoning?: boolean; cost?: { input?: number; cache_read?: number; cache_write?: number; output?: number; multiplier?: number }; cost_source?: string }>
             const mergedInputTypes = { ...(pc.input_types ?? {}) }
             const mergedCosts = { ...(s.modelCosts[prov] ?? {}) }
+            const mergedSources = { ...(s.modelCostSource[prov] ?? {}) }
             for (const name of d.models as string[]) {
               const cur = merged[name]
               // 窗口：后端 capabilities（注册表真实窗口，权威）> 已知表 > 默认 128k；
@@ -6682,23 +6715,59 @@ export function dispatchEvent(raw: AnyEvent): void {
               // 全 0/缺省不记录 —— 与「无价表/免费」等价，前端保持空覆盖占位。
               const c = caps[name]?.cost
               if (c && (c.input || c.output || c.cache_read || c.cache_write)) {
-                mergedCosts[name] = { input: c.input ?? 0, cache_read: c.cache_read ?? 0, cache_write: c.cache_write ?? 0, output: c.output ?? 0 }
+                mergedCosts[name] = {
+                  input: c.input ?? 0,
+                  cache_read: c.cache_read ?? 0,
+                  cache_write: c.cache_write ?? 0,
+                  output: c.output ?? 0,
+                  ...(typeof c.multiplier === 'number' ? { multiplier: c.multiplier } : {}),
+                }
+                // 来源徽标：override（手填）/ endpoint（端点自报）/ builtin（注册表内置+兜底）
+                if (caps[name]?.cost_source) mergedSources[name] = caps[name].cost_source as string
               }
             }
             return {
               settings: { ...s.settings, provider: { ...s.settings.provider, [prov]: { ...pc, models: merged, max_tokens: mergedMax, input_types: mergedInputTypes } } },
               fetchedModels: { ...s.fetchedModels, [prov]: d.models as string[] },
               modelCosts: { ...s.modelCosts, [prov]: mergedCosts },
+              modelCostSource: { ...s.modelCostSource, [prov]: mergedSources },
             }
           })
           const cur = getState().settings.provider[prov]
+          // 端点自报价（/models 的 cost）：与本次模型清单一起落盘，**不再走 models.dev**。
+          // 端点自己报的价永远比目录猜的准（同一 host 多条产品线价不同），也省掉一次
+          // 「补价失败」的可能 —— 目录端点判定失败时用户看到的就该是「已用端点自报价」。
+          const epPrices = d.prices && typeof d.prices === 'object' ? (d.prices as Record<string, ModelPrices>) : undefined
+          // 端点把清单里的模型**全**报了价 → 不再跑目录补价（省一次 ~4.7MB 拉取，也不会
+          // 用目录价盖掉端点价）；只报了一部分 → 落回目录补剩下的，且 overwrite=false
+          //（端点价已落盘，不能被目录值覆盖）。
+          const pricedIds = Array.isArray(d.endpoint_priced) ? (d.endpoint_priced as string[]) : []
+          const fullyPriced = pricedIds.length > 0 && pricedIds.length >= (d.models as string[]).length
           if (cur) {
-            void transport.providerSave({ provider: prov, models: cur.models, max_tokens: cur.max_tokens, input_types: cur.input_types, openai_compat: cur.openai_compat })
-            send({ type: 'set_provider', payload: { provider: prov, base_url: cur.base_url, models: cur.models, max_tokens: cur.max_tokens, input_types: cur.input_types, openai_compat: cur.openai_compat } })
-            // 拉完列表自动补价（回填）：从实时价源按**覆盖**语义重写一次并落盘（2026-09-21
-            // 用户决策「拉取列表的时候自动覆盖就行」）—— 拉到的新模型立刻有价，上游改价也随
-            // 列表刷新同步；失败静默（不打扰拉列表这个动作本身）。
-            void getState().refreshPrices({ provider: prov })
+            void (async () => {
+              await transport.providerSave({
+                provider: prov,
+                models: cur.models,
+                max_tokens: cur.max_tokens,
+                input_types: cur.input_types,
+                openai_compat: cur.openai_compat,
+                ...(epPrices ? { prices: epPrices } : {}),
+              })
+              send({ type: 'set_provider', payload: { provider: prov, base_url: cur.base_url, models: cur.models, max_tokens: cur.max_tokens, input_types: cur.input_types, openai_compat: cur.openai_compat } })
+              if (epPrices) {
+                // 重新读盘，让价格编辑器拿到刚落盘的覆盖价（settings.prices）
+                const fresh = await transport.settingsGet()
+                setState({ settings: fresh })
+              }
+              // 端点自报价已是权威价源：全报了就不再拉目录（省 ~4.7MB，也不会拿目录价
+              // 盖掉端点价）；只报了一部分才落回目录，且 overwrite=false（只补缺口）。
+              // 端点没自报价 → 维持原语义：目录按**覆盖**语义重写一次并落盘
+              //（2026-09-21 用户决策「拉取列表的时候自动覆盖就行」）；失败静默
+              //（拉列表这个动作本身不能被补价失败打断）。
+              const endpointPriced = pricedIds.length > 0
+              if (endpointPriced && fullyPriced) return
+              void getState().refreshPrices({ provider: prov, overwrite: !endpointPriced })
+            })()
           }
         }
         break
@@ -10680,6 +10749,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   oauthStatus: {},
   fetchedModels: {},
   modelCosts: {}, // 注册表内置价（list_models capabilities.cost；价格编辑器空覆盖回显）
+  modelCostSource: {}, // 生效价来源（override/endpoint/builtin）—— 与 modelCosts 同源，价格编辑器徽标用
   providerPresets: [], // 启动后经 fetchProviderPresets 拉取（providers.json 单一事实源）
   billing: {}, // provider → 余额/配额快照（provider_billing；失败也缓存，UI 据此显示原因）
   // 用户偏好持久恢复（问题 2，2026-08-17）：mode/model/effort/persona 从
@@ -13952,10 +14022,15 @@ export const useAppStore = create<AppState>((set, get) => ({
       timer = setTimeout(() => { off(); resolve({ ok: false, error: 'bridge 响应超时' }) }, 30_000)
       send({ type: 'refresh_prices', payload: { provider: p.provider, source: p.source, overwrite } })
     })
-    if (!resp.ok || !resp.data || typeof resp.data !== 'object') return undefined
+    // 失败时把桥的原话交回去：端点判定失败/并列候选/HTTP 错误都在 error 里，
+    // 前端固定文案会把「models.dev 端点判定不唯一（候选：opencode、opencode-go）」这种
+    // 可操作的信息整条丢掉。
+    if (!resp.ok) return { ok: false, error: resp.error || '补价失败（桥未给出原因）' }
+    if (!resp.data || typeof resp.data !== 'object') return { ok: false, error: '补价失败（桥返回空数据）' }
     const d = resp.data as {
       source?: string; filled?: string[]; filled_count?: number; skipped_count?: number; total?: number
       prices?: Record<string, ModelPrices>
+      stale?: boolean; age_hours?: number
     }
     // 桥回传的是**整表**（既有用户价 + 本次补入/覆盖），整表写回与桥/Electron 的替换语义
     // 一致（prices 里没有的模型 = 无覆盖），因此不会丢已有条目。
@@ -13964,11 +14039,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       await get().saveProvider({ provider: p.provider, prices })
     }
     return {
-      source: String(d.source ?? ''),
-      filled: Array.isArray(d.filled) ? d.filled : [],
-      filledCount: Number(d.filled_count ?? (Array.isArray(d.filled) ? d.filled.length : 0)),
-      skippedCount: Number(d.skipped_count ?? 0),
-      total: Number(d.total ?? 0),
+      ok: true,
+      summary: {
+        source: String(d.source ?? ''),
+        filled: Array.isArray(d.filled) ? d.filled : [],
+        filledCount: Number(d.filled_count ?? (Array.isArray(d.filled) ? d.filled.length : 0)),
+        skippedCount: Number(d.skipped_count ?? 0),
+        total: Number(d.total ?? 0),
+        stale: d.stale === true,
+        ageHours: Number(d.age_hours ?? 0),
+      },
     }
   },
   // 拉取内置 Provider 预设（list_provider_presets ← provider/providers.json 单一事实源）。

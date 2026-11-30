@@ -56,7 +56,7 @@ func TestNewBaseModels_DeepSeekV41Flash(t *testing.T) {
 	// 官方名与旧形态名必须同元数据（否则上下文预算/成本随所选名字漂移）
 	a, _ := r.Lookup("deepseek", "deepseek-flash")
 	b, _ := r.Lookup("deepseek", "deepseek-v4.1-flash")
-	if a.ContextWindow != b.ContextWindow || a.MaxTokens != b.MaxTokens || a.Cost != b.Cost {
+	if a.ContextWindow != b.ContextWindow || a.MaxTokens != b.MaxTokens || !a.Cost.Equal(b.Cost) {
 		t.Errorf("deepseek-flash 与 deepseek-v4.1-flash 元数据不一致: %+v vs %+v", a, b)
 	}
 }

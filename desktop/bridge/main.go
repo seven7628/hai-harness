@@ -3993,7 +3993,7 @@ func (m *manager) dispatch(c command) {
 		// BR-08：env 里只有活跃 provider 的 key，非活跃 provider 的 key 随命令下发
 		//（设置页对任意一家点「拉取模型列表」都得能用，不要求先保存/先切过去）。
 		m.provCfg.applyPayloadKey(c.Payload, providerName)
-		models, err := m.provCfg.listModels(providerName)
+		entries, err := m.provCfg.listModels(providerName)
 		if err != nil {
 			code := "provider_error"
 			switch {
@@ -4005,9 +4005,49 @@ func (m *manager) dispatch(c command) {
 			m.respCode(c, false, err.Error(), code, nil)
 			return
 		}
+		models := make([]string, 0, len(entries))
+		for _, e := range entries {
+			models = append(models, e.ID)
+		}
+		// 端点自描述的价/窗口/上限先落到 providerConfig（记账即刻生效），再据此出 capabilities
+		m.provCfg.setEndpointCatalog(providerName, entries)
+		// 落快照：端点价带条件倍率（Rules），settings.json 存不下 —— 不回灌就重启即丢。
+		if ep := m.provCfg.endpointPricesOf(providerName); len(ep) > 0 {
+			saveEndpointSnapshot(providerName, m.provCfg.baseURLOf(providerName), "endpoint", ep)
+		}
 		// 附带模型能力（注册表真实 inputs/窗口/上限/reasoning）—— 前端渲染「支持图片」标记
 		caps := m.provCfg.modelCapabilities(providerName, models)
-		m.resp(c, true, "", map[string]any{"provider": providerName, "models": models, "capabilities": caps})
+		payload := map[string]any{"provider": providerName, "models": models, "capabilities": caps}
+		// 端点自报价落盘（与 refresh_prices 同一路径）：前端 providerSave 写 settings.prices。
+		// 有它就**不需要再走 models.dev** —— 端点自己报的价永远比目录猜的准
+		// （同一 host 多条产品线，价不同）。
+		if prices := m.provCfg.endpointPricePayload(providerName); len(prices) > 0 {
+			payload["prices"] = prices
+			payload["price_source"] = "endpoint"
+		}
+		// 端点自报覆盖到哪些模型：前端据此决定还要不要落回目录补价（只报了一部分时补，
+		// 全报了就不再拉 4.7MB 的目录）。
+		priced := make([]string, 0, len(entries))
+		unmodeled := make([]string, 0)
+		for _, e := range entries {
+			if e.Cost != nil {
+				priced = append(priced, e.ID)
+			}
+			if e.Unmodeled != "" {
+				unmodeled = append(unmodeled, e.ID)
+			}
+		}
+		if len(priced) > 0 {
+			payload["endpoint_priced"] = priced
+		}
+		// 端点报了本 Harness 不认识的定价条件（按模态分档、未知谓词…）：这些模型的成本
+		// 只能按基础价估算。**不静默** —— 计数随响应下发（UI/报表可用），并落一行日志。
+		if len(unmodeled) > 0 {
+			payload["unmodeled_count"] = len(unmodeled)
+			fmt.Fprintf(os.Stderr, "prices: %s 有 %d 个模型的定价条件未建模（成本按基础价估算）: %v\n",
+				providerName, len(unmodeled), unmodeled)
+		}
+		m.resp(c, true, "", payload)
 
 	case CmdTestConnection: // 测试连接（Provider 面板：GET /models 探活，瞬态——用待保存的
 		// base_url + key 直接探测，不落盘、不修改 providerConfig）
@@ -4076,6 +4116,17 @@ func (m *manager) dispatch(c command) {
 			}
 			if len(costs) > 0 {
 				modelsCost[p.ID] = costs
+			}
+		}
+		// 已配置但**不是预设**的 provider（自定义名，如 opencodeq）：同样下发生效价 + 来源。
+		// 价格编辑器此前只靠 presets / list_models 回显 → 自定义 provider 恒为空，用户看到
+		// 占位「默认」以为价表丢了（实际记账一直用的是注册表兜底价）。纯本地读取，无网络。
+		for _, pid := range m.provCfg.configuredProviders() {
+			if _, done := modelsCost[pid]; done {
+				continue
+			}
+			if rp := m.provCfg.resolvedPrices(pid); len(rp) > 0 {
+				modelsCost[pid] = rp
 			}
 		}
 		m.resp(c, true, "", map[string]any{"presets": out, "models_cost": modelsCost})

@@ -341,16 +341,42 @@ func ListModelsWithClient(ctx context.Context, client *http.Client, baseURL stri
 }
 
 func listModelsWithClient(ctx context.Context, client *http.Client, baseURL, apiKey string, capabilities OpenAICompatCapabilities) ([]string, error) {
-	// OpenCode Go 网关：/models 实测不校验 x-opencode-session（与对话端点不同），
-	// 但官网要求客户端自报身份、全部流量可归因，故一并包装（其他厂商零影响）。
-	if IsOpenCodeGateway(baseURL) {
-		client = OpenCodeGatewayClient(client)
-	}
 	if capabilities.BasePath == "" {
 		capabilities.BasePath = "/v1"
 	}
 	if !capabilities.Minimal && strings.HasSuffix(strings.TrimRight(baseURL, "/"), "/"+strings.Trim(capabilities.BasePath, "/")) {
 		return ListModels(ctx, baseURL, apiKey)
+	}
+	body, err := fetchModelsBody(ctx, client, baseURL, apiKey, capabilities)
+	if err != nil {
+		return nil, err
+	}
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(list.Data))
+	for _, m := range list.Data {
+		if m.ID != "" {
+			out = append(out, m.ID)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// fetchModelsBody 发 GET {base}{basePath}/models 并返回原始响应体。
+// 单独一层是因为**同一份响应有两个消费者**：只要 id 的（listModelsWithClient）与要自描述
+// 字段的（ListModelsCatalog 的价/窗口/上限/模态）—— 两处各发一次请求既慢又可能不一致。
+func fetchModelsBody(ctx context.Context, client *http.Client, baseURL, apiKey string, capabilities OpenAICompatCapabilities) ([]byte, error) {
+	// OpenCode Go 网关：/models 实测不校验 x-opencode-session（与对话端点不同），
+	// 但官网要求客户端自报身份、全部流量可归因，故一并包装（其他厂商零影响）。
+	if IsOpenCodeGateway(baseURL) {
+		client = OpenCodeGatewayClient(client)
 	}
 	base := strings.TrimRight(baseURL, "/")
 	path := capabilities.BasePath
@@ -381,22 +407,7 @@ func listModelsWithClient(ctx context.Context, client *http.Client, baseURL, api
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusBadRequest {
 		return nil, classifyMinimalHTTPError(resp, body)
 	}
-	var list struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &list); err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, len(list.Data))
-	for _, m := range list.Data {
-		if m.ID != "" {
-			out = append(out, m.ID)
-		}
-	}
-	sort.Strings(out)
-	return out, nil
+	return body, nil
 }
 
 func (p *OpenAIProvider) Stream(ctx context.Context, req *StreamRequest, handler func(e StreamEvent) error) error {

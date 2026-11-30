@@ -130,6 +130,32 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   （就在当前会话问 / 新建(基于项目|基于产物会话) / 原会话 / 产物会话）让人自己选；只有
   `action=new`（用户点的是"开会话"）才建会话。
 
+### 5.1 价源：一条链，顺序即权威性
+
+`用户手填（settings.prices） > 端点自报（GET /models 的 cost/pricing）> models.dev 目录 >
+厂商族兜底（canonical 模型名的官方价）> 无价`。三条硬规则：
+
+1. **端点身份不比 URL 字符串。** 按 host + 已配置模型命中数 + 路径词元判定；models.dev 会改
+   `provider.api`（2026-11 opencode 从 `/zen/go/v1` 改成 `/inference/go/openai/v1`，字符串相等
+   的旧实现整链断掉，用户看到的是「价源不可达？」）。并列时**不猜**：报候选，让用户用
+   `refresh_prices {source:"modelsdev:<id>"}` 钉死。
+2. **`/models` 的自描述字段一次全接。** 只解 `id` 会把「新模型落地即带价 + 真实窗口/上限/模态」
+   丢掉（`provider/model_catalog.go`）。价源不可达时端点仍可能是权威价源。
+3. **无价 ≠ 免费。** 全 0 价保持 `Priced=false`（`explicit_zero` / `none`），任何管道都不得把
+   它写成 0 元成本。
+4. **条件倍率（multipliers）必须建模，不能并进单价。** 端点自报价里混着三种语义：分时
+   （`when.utc_days` + `utc_hours`）、限期（`when.date`）、服务档位（`when.service_tier` ——
+   **只有请求真的用了该档位才生效**；本 Harness 从不发 `service_tier`，这类规则必须判不命中，
+   绝不能当时间条件一律乘上去）。统一归一成 `provider.PriceRule` / `PriceMatch` 条件树，
+   计费只走 `FillUsageCostAt`（`ModelPrice.At` 展开）；任何调用方都不得直接拿四段相乘后
+   忽略 `Rules`。未知谓词**整条丢弃并留痕**（`ModelCatalogEntry.Unmodeled` → `list_models`
+   的 `unmodeled_count` + stderr）：「少算且看得见」优于「按猜的倍率算」。
+5. **价目快照落 `~/.go-code/prices.json`，与 `settings.prices` 分工。** `settings.prices` 是
+   **用户意志**（永远优先）；快照是「价源上次说了什么」，带 `source` / `fetched_at` / 端点指纹，
+   可整体过期、可被下一次刷新覆盖。价源不可达 → 降级用快照并把 `stale` + `age_hours` 说清楚，
+   而不是一句「价源不可达？」。端点快照在启动时**回灌注册表**：条件倍率不在 settings 里，
+   不回灌就是每天重启后高峰时段又少算一半。换了 `base_url`（指纹不符）→ 旧价作废。
+
 ## 6. Verification map
 
 | Change | Run |
@@ -137,6 +163,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | Rail / navigation | `cd desktop/app && npm run e2e:platform:native` |
 | 产物视图布局 / 主题 / LRU | `npm run e2e:platform-layout:native`, `npm run e2e:platform-lru:native`, `npm run e2e:platform-real:native` |
 | Skills 分发 / 退役 | `go test ./desktop/bridge/ -run 'Skill|Sync|Retire'` |
+| Provider 价源 / 端点自报价 | `go test ./desktop/bridge/ -run 'Price|ListModels' && go test ./provider/ -run 'Catalog|Price'` |
 | Artifact platform (Open Artifact) | `go test ./platform/... && go test ./desktop/bridge/ -run 'Platform'`, `cd desktop/app && npm run test:platform`, `npm run e2e:platform:native` (real daemon: `npm run e2e:platform-real:native`) |
 
 Environment caveats: this repo's full `go test ./desktop/bridge/` expects macOS Seatbelt, `fsnotify`, and

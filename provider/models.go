@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/seven7628/hai-harness/core"
 )
@@ -17,6 +18,11 @@ type ModelPrice struct {
 	CacheRead  float64 `json:"cache_read"`
 	CacheWrite float64 `json:"cache_write"`
 	Output     float64 `json:"output"`
+	// Rules 条件倍率（端点自报价的 multipliers：分时 / 限期 / 服务档位）。
+	// 上面四段是**基础价**；实际单价 = At(请求时刻, 档位)（见 price_schedule.go）。
+	// 空 = 无条件（绝大多数模型）。计费单一入口 FillUsageCostAt 负责展开，
+	// 任何调用方都不得直接拿四段相乘后忽略 Rules —— 那会在高峰时段少算一半。
+	Rules []PriceRule `json:"rules,omitempty"`
 }
 
 // ModelInfo 厂商无关的模型元数据（参考 pi 的 Model 类型，按本项目裁剪）。
@@ -778,6 +784,15 @@ func priceOf(info ModelInfo) (ModelPrice, bool) {
 // 查价先精确、再归一兜底（见 PriceForWithSource）—— 网关别名模型（"deepseek/…"、provider
 // 名带序号）因此同样计入成本；兜底命中不了才零值。
 func (r *Registry) FillUsageCost(provider, model string, u *core.Usage) {
+	r.FillUsageCostAt(provider, model, u, time.Now(), "")
+}
+
+// FillUsageCostAt 与 FillUsageCost 同口径，但按**请求时刻 at** 与**实际使用的服务档位 tier**
+// 展开条件倍率（price_schedule.go）。计费只走这一个入口，避免「有人记得乘、有人忘了乘」。
+//
+// at 取收尾时刻即可：一轮流式调用的收尾与计费窗口边界相差秒级；上游自报费用（upstream）
+// 存在时根本不走这里，那条路径天然含分时/折扣。
+func (r *Registry) FillUsageCostAt(provider, model string, u *core.Usage, at time.Time, tier string) {
 	if u == nil {
 		return
 	}
@@ -786,6 +801,7 @@ func (r *Registry) FillUsageCost(provider, model string, u *core.Usage) {
 		u.Cost = core.Cost{Priced: false, Source: source}
 		return
 	}
+	p = p.At(at, tier)
 	u.Cost = core.Cost{
 		Input:     int64(float64(u.CacheMiss()) * p.Input),
 		CacheRead: int64(float64(u.CacheRead) * p.CacheRead),
