@@ -150,7 +150,8 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
    计费唯一入口 `FillUsageCostAt`；任何调用方都不得直接拿四段相乘后忽略 `Rules`。
    用户手填基础价时阶梯按 `ScaleTiers` 等比缩放（改单价不改阶梯形状）；端点自报的阶梯
    优先于目录（两个价系混算会错）。未知谓词**整条丢弃并留痕**（`ModelCatalogEntry.Unmodeled`
-   → `list_models` 的 `unmodeled_count` + stderr）：「少算且看得见」优于「按猜的倍率算」。
+   → `list_models` 的 `unmodeled_count` / `unmodeled_models` + stderr + Provider 面板的赭色标记）：
+   「少算且看得见」优于「按猜的倍率算」。
    思考 token 有独立价（`ModelPrice.Reasoning`）时 Output 价只作用于正文，Total 不双计。
    缓存写入分两档：价表 `cache_write` 是 **5m 档**（Anthropic 官方 1.25× 输入价），
    1h extended TTL 是 **2× 基础输入价** —— 由 `provider.CacheWriteCost` 唯一实现，
