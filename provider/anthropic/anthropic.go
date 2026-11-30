@@ -618,19 +618,9 @@ func (p *AnthropicProvider) finalizeUsage(req *provider.StreamRequest, u *core.U
 	// Cost 实际支出 µUSD）——下游零协议特判。计费口径：上游自报费用优先
 	// （兼容端点把费用塞进 usage 扩展字段时），拿不到才回退注册表价表。
 	reg.ApplyUsageCost(req.Provider, req.Model, u, up)
-	// 1h 档的缓存写入按 **2× 基础输入价** 计费（5m 档才是价表 `cache_write` 的 1.25×，
-	// 上游数据只有这一个字段）。这里在**知道 TTL 的这一层**把写入段改成 2×：下游一律以
-	// core.Usage.Cost 为准（bridge costUsd 优先用它、metrics 聚合也复用它），于是官方端点
-	// （1h）与兼容端点 / 标注为 5m 的网关各自成本都准确，且无需维护第二份价表。
-	//
-	// 上游自报费用时**跳过**本修正：那是估算规则，对实收金额做加价会把账算错。
-	if u.Cost.Source != core.CostSourceUpstream && oneHourTTL && u.CacheWrite > 0 {
-		if price, ok := reg.PriceFor(req.Provider, req.Model); ok && price.Input > 0 {
-			write1h := int64(float64(u.CacheWrite) * 2 * price.Input)
-			u.Cost.Total += write1h - u.Cost.CacheWrite
-			u.Cost.CacheWrite = write1h
-		}
-	}
+	// 注意：1h 档写入的 2× 价**不在这里补偿**。这里只负责把「本轮写的是 1h」这个事实
+	// 落到 Usage.CacheWrite1h（上面），计费由 provider.cacheWriteCost 统一按 2× 基础输入价
+	// 算 —— 计费数学只允许有一处，否则 metrics 重算历史 / 视图层复用 Cost 时会各算各的。
 }
 
 // openAIUsageShapeFields 兼容网关把 OpenAI / DeepSeek 形状的计数一并塞进 Anthropic

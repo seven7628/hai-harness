@@ -1585,7 +1585,9 @@ func (pc *providerConfig) modelCapabilities(prov string, models []string) map[st
 				caps["inputs"], caps["context_window"], caps["max_tokens"], caps["reasoning"] = inputs, window, maxTok, ep.Reasoning
 			}
 			if hasEP && ep.Cost != nil {
-				caps["cost"] = priceMap(*ep.Cost)
+				// 与注册表命中的分支同口径：端点自报价也可能带条件规则（分时/档位），
+				// 只回显数字会让这批模型的「此刻 ×2」和规则明细一起消失。
+				caps["cost"] = priceMapAt(*ep.Cost, time.Now())
 				caps["cost_source"] = "endpoint"
 			}
 			out[m] = caps

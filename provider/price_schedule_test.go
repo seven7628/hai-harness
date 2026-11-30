@@ -338,3 +338,33 @@ func TestTierNoteMatchesTierAt(t *testing.T) {
 		t.Fatalf("无规则时 TierNote = %q, want 空", got)
 	}
 }
+
+// TestCacheWriteCost 缓存写入段：5m 档用价表价，**1h extended TTL 是 2× 基础输入价**。
+//
+// Anthropic 官方两个档位定价不同（5m = 1.25× 输入价，1h = 2× 输入价），而价表只有
+// 一个 `cache_write`。这条 2× 以前在 anthropic provider 收尾时"事后加价"，metrics
+// 重算历史时拿不到 —— 于是报表比账单便宜一截。现在只有这一个实现，两端共用。
+func TestCacheWriteCost(t *testing.T) {
+	p := ModelPrice{Input: 5, CacheRead: 0.5, CacheWrite: 6.25, Output: 25}
+	cases := []struct {
+		name     string
+		cw, cw1h int64
+		want     int64
+		why      string
+	}{
+		{"全 5m", 1000, 0, 6250, "1000 × 6.25"},
+		{"全 1h", 1000, 1000, 10000, "1000 × 2×5（不是 6.25）"},
+		{"混合", 1000, 400, 7750, "600×6.25 + 400×10"},
+		{"1h 计数异常", 1000, 5000, 10000, "cw1h 超过总量时按总量封顶（不凭空多算）"},
+		{"无写入", 0, 0, 0, "没有写入就没有成本"},
+	}
+	for _, c := range cases {
+		if got := CacheWriteCost(p, c.cw, c.cw1h); got != c.want {
+			t.Errorf("%s: CacheWriteCost(%d,%d) = %d, want %d（%s）", c.name, c.cw, c.cw1h, got, c.want, c.why)
+		}
+	}
+	// 价表没给输入价（只有 cache_write）→ 1h 回落到 cache_write，不能白送
+	if got := CacheWriteCost(ModelPrice{CacheWrite: 6.25}, 1000, 1000); got != 6250 {
+		t.Fatalf("无输入价时 1h 应回落 cache_write, got %d", got)
+	}
+}

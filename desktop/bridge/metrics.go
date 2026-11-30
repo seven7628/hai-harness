@@ -165,8 +165,9 @@ func costUsdAt(prov, model string, u core.Usage, at time.Time) (float64, string)
 	}
 	// 未命中输入（core 口径唯一实现；下限 0 防异常负数）
 	miss := u.CacheMiss()
-	// CacheWrite 有价才计（多数厂商无缓存写入价 = 0）
-	out := float64(miss)*p.Input + float64(u.CacheRead)*p.CacheRead + float64(u.CacheWrite)*p.CacheWrite
+	// CacheWrite 有价才计（多数厂商无缓存写入价 = 0）；1h 档写入按 2× 基础输入价 ——
+	// 与 FillUsageCostAt 共用 provider.CacheWriteCost，别在这里重写一遍（账会分叉）。
+	out := float64(miss)*p.Input + float64(u.CacheRead)*p.CacheRead + float64(provider.CacheWriteCost(p, u.CacheWrite, u.CacheWrite1h))
 	// 思考有独立价时按 token 拆分（与 FillUsageCostAt 同口径）
 	if p.Reasoning != nil {
 		thinking := u.Reasoning

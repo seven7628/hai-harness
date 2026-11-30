@@ -808,6 +808,29 @@ func (r *Registry) FillUsageCost(provider, model string, u *core.Usage) {
 	r.FillUsageCostAt(provider, model, u, time.Now(), "")
 }
 
+// CacheWriteCost 缓存写入段（µUSD）。价表的 `cache_write` 是 **5m 档**（Anthropic 官方
+// 1.25× 基础输入价）；**1h extended TTL 是 2× 基础输入价**，与 5m 不是一个价。
+//
+// 以前这条 2× 修正在 anthropic provider 收尾时"事后加价"（改 Cost 再补 Total）—— 那是
+// 第二处计费数学，metrics 重算历史、视图层复用 Cost 时都拿不到它。现在只在这里算：
+// 谁产生 1h 写入量（把 `Usage.CacheWrite1h` 置非 0，目前只有 Anthropic 且仅当本轮断点
+// 走 1h）就自动按 2× 计，不需要厂商分支，也不需要第二份价表。
+func CacheWriteCost(p ModelPrice, cacheWrite, cacheWrite1h int64) int64 {
+	cw := cacheWrite
+	cw1h := cacheWrite1h
+	if cw1h > cw {
+		cw1h = cw // 上游计数异常：不凭空多算
+	}
+	if cw1h <= 0 {
+		return int64(float64(cw) * p.CacheWrite)
+	}
+	price1h := p.CacheWrite
+	if p.Input > 0 {
+		price1h = 2 * p.Input
+	}
+	return int64(float64(cw-cw1h)*p.CacheWrite + float64(cw1h)*price1h)
+}
+
 // FillUsageCostAt 与 FillUsageCost 同口径，但按**请求时刻 at** 与**实际使用的服务档位 tier**
 // 展开条件倍率（price_schedule.go）。计费只走这一个入口，避免「有人记得乘、有人忘了乘」。
 //
@@ -826,10 +849,9 @@ func (r *Registry) FillUsageCostAt(provider, model string, u *core.Usage, at tim
 	// 规模用**总输入**（含缓存命中/写入）—— 长上下文阈值按 prompt 总量算。
 	p, ruleNote := p.AtContext(PriceContext{At: at, Tier: tier, PromptTokens: u.Input})
 	u.Cost = core.Cost{
-		Input:     int64(float64(u.CacheMiss()) * p.Input),
-		CacheRead: int64(float64(u.CacheRead) * p.CacheRead),
-		// CacheWrite 含 1h 档（价表只有一个写入价；1h 的 2× 修正在知道 TTL 的 provider 层做）
-		CacheWrite: int64(float64(u.CacheWrite) * p.CacheWrite),
+		Input:      int64(float64(u.CacheMiss()) * p.Input),
+		CacheRead:  int64(float64(u.CacheRead) * p.CacheRead),
+		CacheWrite: CacheWriteCost(p, u.CacheWrite, u.CacheWrite1h),
 		Priced:     true,
 		Source:     source,
 		Rule:       ruleNote,
