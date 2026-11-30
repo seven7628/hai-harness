@@ -229,6 +229,14 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 		System:    system,
 	}
 
+	// service_tier：**故意不发**（不要「顺手补上」，这是决定不是遗漏）。
+	// OpenAI 规范里它是延迟/价格档（auto|default|flex|priority），计费按档位变；
+	// Anthropic 同名字段是 auto|standard_only，语义只是「允不允许走优先容量」，
+	// 与价格无关，且严格端点对未声明字段可能 400。两个同名不同义的东西不得混用（见
+	// provider.ResolveServiceTier 的协议判定）。响应侧若回显 usage.service_tier
+	// （standard|priority），仍会被 UpstreamCost 尾读捕获并用于计费 —— 也就是说
+	// 「将来 Anthropic 真按档位改价」时，这里不需要改，价表加一条 service_tier 规则即可。
+
 	// 兼容端点（智谱 GLM 等）降级：
 	//   1) GLM-5.3 系列强制思考（ThinkingForceOn）：thinking:{type:"disabled"} 会
 	//      400 invalid_request_params —— 显式关思考被忽略（省略 thinking = 默认开）。
@@ -394,6 +402,10 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 			if micro, ok := upstreamCostFromExtra(variant.Message.Usage.JSON.ExtraFields); ok {
 				upCost.SetMicro(micro)
 			}
+			// 服务档位回显（SDK 已建模 usage.service_tier = standard|priority）。
+			// 只是**回显**：请求侧从不发这个字段（见下方 MessageNewParams 处的注释），
+			// 所以它至多告诉我们「这一笔跑了优先容量」。真按档位改价时价表加规则即可。
+			upCost.SetReportedTier(string(variant.Message.Usage.ServiceTier))
 
 		case anthropic.ContentBlockStartEvent:
 			idx := variant.Index

@@ -70,6 +70,11 @@ type UpstreamCost struct {
 	// requestedTier 本轮**请求时**实际发出去的 service_tier（"" = 没发）。
 	// 用途：响应不回显时按它计费 —— 发了 priority 却按默认价算，等于每笔少算一倍。
 	requestedTier string
+
+	// reportedTier 协议层从**响应结构体**读到的档位（SDK 已建模的字段，如 Anthropic
+	// `usage.service_tier` = standard|priority）。与尾部回看是两条取数路径：SDK 建模字段
+	// 只有在 Transport 被包装时才进得了 tail，没包装的客户端只能靠它。
+	reportedTier string
 }
 
 // NewUpstreamCost 新建槽位（协议层不需要 ctx 时用，如 anthropic 的 ExtraFields 路径）。
@@ -131,8 +136,26 @@ func (c *UpstreamCost) SetRequestedTier(tier string) {
 	c.requestedTier = tier
 }
 
-// ServiceTier 本轮**实际生效**的档位：响应自报优先（服务端可能把 auto 落成 default），
-// 否则回落到请求时记录的值（服务端不回显不代表没生效）。两者都没有 = ""。
+// SetReportedTier 记下协议层从响应结构体读到的档位（空值忽略）。
+func (c *UpstreamCost) SetReportedTier(tier string) {
+	if c == nil {
+		return
+	}
+	tier = strings.TrimSpace(tier)
+	if tier == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reportedTier = tier
+}
+
+// ServiceTier 本轮**实际生效**的档位。优先级从「离服务端更近」到「我们自己的记录」：
+//
+//	① 尾部回看（流里最后一个回显，最新）② 响应结构体字段（SDK 已建模，如 anthropic
+//	usage.service_tier）③ 请求时记录的值（服务端不回显不代表没生效）。
+//
+// 都没有 = ""（= 按基础价，与「没发档位」等价）。
 func (c *UpstreamCost) ServiceTier() string {
 	if c == nil {
 		return ""
@@ -141,6 +164,9 @@ func (c *UpstreamCost) ServiceTier() string {
 	defer c.mu.Unlock()
 	if t := serviceTierFromTail(c.tail); t != "" {
 		return t
+	}
+	if c.reportedTier != "" {
+		return c.reportedTier
 	}
 	return c.requestedTier
 }

@@ -213,3 +213,37 @@ func TestStreamSendsServiceTierOnMinimalChannel(t *testing.T) {
 		t.Fatalf("minimal 通道 service_tier = %v, want flex", got)
 	}
 }
+
+// TestServiceTierReportedBeatsRequested 响应结构体回显 > 请求时记录（尾部回看 > 两者）。
+//
+// Anthropic 把档位放在 `usage.service_tier`（SDK 已建模字段），而不是 OpenAI 的顶层
+// `service_tier`：只有 Transport 被包装时尾部回看才看得到，而 bridge 不注入 client 的
+// 那条路径下 Transport 就是 SDK 默认的。所以「协议层读到就显式上报」是必需的 ——
+// 否则一笔真的跑了优先容量的请求会被记成默认档，按默认价入账。
+func TestServiceTierReportedBeatsRequested(t *testing.T) {
+	c := NewUpstreamCost()
+	if got := c.ServiceTier(); got != "" {
+		t.Fatalf("空槽位 ServiceTier = %q, want 空（基础价）", got)
+	}
+	c.SetRequestedTier("priority")
+	c.SetReportedTier("standard") // 服务端说：这次没落到优先容量
+	if got := c.ServiceTier(); got != "standard" {
+		t.Fatalf("回显应盖过请求值, got %q", got)
+	}
+	// 空值忽略：别把「字段缺失」写成「档位是空串」而盖掉已有信息
+	c.SetReportedTier("  ")
+	if got := c.ServiceTier(); got != "standard" {
+		t.Fatalf("空回显不该清空已记录的档位, got %q", got)
+	}
+	// 尾部（流里最后一个回显，最新）优先于结构体字段
+	c.record([]byte(`{"type":"message_delta","usage":{"service_tier":"priority"}}`))
+	if got := c.ServiceTier(); got != "priority" {
+		t.Fatalf("尾部回显应最新优先, got %q", got)
+	}
+	// nil 槽位安全
+	var nilCost *UpstreamCost
+	if got := nilCost.ServiceTier(); got != "" {
+		t.Fatalf("nil 槽位 = %q, want 空", got)
+	}
+	nilCost.SetReportedTier("priority") // 不应 panic
+}
