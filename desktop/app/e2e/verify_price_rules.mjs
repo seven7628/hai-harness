@@ -207,7 +207,24 @@ try {
     console.log('  ⏭  anthropic 未配置模型 → 跳过写入价口径断言')
   }
 
-  // —— ④ 无 pageerror（规则形状变形时 describeRule 会抛）——
+  // —— ④ 未建模的定价条件：说清哪几个模型只能按基础价估（不静默）——
+  console.log('\n④ 未建模的定价条件')
+  await page.locator('.pvp-back').first().click()
+  await page.waitForTimeout(300)
+  await page.getByText('DeepSeek', { exact: false }).first().click()
+  await page.waitForTimeout(500)
+  await page.evaluate(() => {
+    const st = window.__store.getState()
+    window.__store.setState({ modelUnmodeled: { ...st.modelUnmodeled, deepseek: { count: 2, models: ['vision-a', 'vision-b'] } } })
+  })
+  await page.waitForTimeout(200)
+  const chip = await page.locator('.prov-unmodeled').first().textContent().catch(() => '')
+  assert((chip ?? '').includes('2'), `未建模提示给出模型数（实际「${chip}」）`)
+  const chipTitle = await page.locator('.prov-unmodeled').first().getAttribute('title')
+  assert((chipTitle ?? '').includes('vision-a') && (chipTitle ?? '').includes('vision-b'), `悬停可看模型清单（${chipTitle}）`)
+  await page.locator('.prov-models-hd').first().screenshot({ path: path.join(SHOTS, '3-unmodeled.png') })
+
+  // —— ⑤ 无 pageerror（规则形状变形时 describeRule 会抛）——
   assert(errors.length === 0, `无运行时错误（${errors.join(' | ') || '无'}）`)
 
   console.log(`\n全部通过（${pass} 项断言），截图：${SHOTS}`)

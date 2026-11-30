@@ -10333,6 +10333,18 @@ select.prov-input option {
   color: var(--warning);
   border-color: var(--warning);
 }
+/* 未建模的定价条件：这是**已知低估**的显式标记（不是错误态），用赭色提示但正文自带
+   语义（「N 个模型的定价条件未建模」），不靠颜色单编码。 */
+.prov-unmodeled {
+  margin-left: 8px;
+  padding: 0 6px;
+  border: 1px solid var(--ochre);
+  border-radius: 4px;
+  color: var(--ochre);
+  font-size: 10px;
+  white-space: nowrap;
+  cursor: help;
+}
 /* 口径说明（如 Anthropic 两个 TTL 档的写入价）：写在价格格子下面，避免用户按 1h 价
    填 cache_write 导致 5m 档被多收。浅色、单行、可换行，不抢数值的注意力。 */
 .prov-price-note {

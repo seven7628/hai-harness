@@ -3430,6 +3430,9 @@ export interface AppState {
   modelCosts: Record<string, Record<string, ModelPrices>> // provider → model → 注册表内置价（list_models capabilities.cost；价格编辑器空覆盖时回显）
   modelCostSource: Record<string, Record<string, string>> // provider → model → 生效价来源（override/endpoint/builtin；价格编辑器徽标）
   modelServiceTiers: Record<string, Record<string, string[]>> // provider → model → 端点声明的服务档位（list_models capabilities.service_tiers）
+  // 端点的定价条件里有本 Harness 没建模的谓词（按模态分档 / 未知字段）：这些模型只能按
+  // 基础价估，成本会偏低。**不静默** —— 计数与 id 清单下发，Provider 面板据此提示。
+  modelUnmodeled: Record<string, { count: number; models: string[] }>
   serviceTier: string // 当前会话的服务档位（"" = 不发）
   providerPresets: ProviderPreset[] // 内置 Provider 预设（list_provider_presets ← providers.json 单一事实源）
   billing: Record<string, BillingSnapshot> // provider → 最近一次余额/配额快照（provider_billing）
@@ -6749,6 +6752,17 @@ export function dispatchEvent(raw: AnyEvent): void {
               modelCosts: { ...s.modelCosts, [prov]: mergedCosts },
               modelCostSource: { ...s.modelCostSource, [prov]: mergedSources },
               modelServiceTiers: { ...s.modelServiceTiers, [prov]: mergedTiers },
+              // 未建模的定价条件：**只有本次响应说没有才清空**（缺字段 = 旧后端，保留原值）
+              modelUnmodeled:
+                typeof d.unmodeled_count === 'number'
+                  ? {
+                      ...s.modelUnmodeled,
+                      [prov]: {
+                        count: d.unmodeled_count,
+                        models: Array.isArray(d.unmodeled_models) ? (d.unmodeled_models as string[]) : [],
+                      },
+                    }
+                  : s.modelUnmodeled,
             }
           })
           const cur = getState().settings.provider[prov]
@@ -10769,6 +10783,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   modelCosts: {}, // 注册表内置价（list_models capabilities.cost；价格编辑器空覆盖回显）
   modelCostSource: {}, // 生效价来源（override/endpoint/builtin）—— 与 modelCosts 同源，价格编辑器徽标用
   modelServiceTiers: {}, // 端点声明的服务档位（空 = 不支持，UI 不显示入口）
+  modelUnmodeled: {}, // 未建模的定价条件（provider → {count, models}）
   serviceTier: '', // 会话级服务档位（OpenAI service_tier；空 = 不发）
   providerPresets: [], // 启动后经 fetchProviderPresets 拉取（providers.json 单一事实源）
   billing: {}, // provider → 余额/配额快照（provider_billing；失败也缓存，UI 据此显示原因）

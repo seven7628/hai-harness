@@ -188,6 +188,7 @@ export default function ProviderPage() {
     return () => window.clearInterval(id)
   }, [])
   // 每张 Provider 卡可折叠（默认 active 展开、其余折叠——模型厂商模型多时省空间）
+  const modelUnmodeled = useAppStore((s) => s.modelUnmodeled)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [adding, setAdding] = useState(false) // 添加自定义 provider 表单展开
   const [newName, setNewName] = useState('')
@@ -1366,6 +1367,13 @@ export default function ProviderPage() {
                         {t('provider.priceBackfill')}
                       </button>
                     </span>
+                    {/* 端点自报的定价条件里有没建模的谓词 → 这些模型只能按基础价估。
+                        「少算且看得见」：说清哪些模型，别让用户去翻日志。 */}
+                    {(modelUnmodeled[pid]?.count ?? 0) > 0 && (
+                      <span className="prov-unmodeled" title={(modelUnmodeled[pid]?.models ?? []).join(', ') || t('provider.unmodeledHint')}>
+                        {t('provider.unmodeled').replace('{n}', String(modelUnmodeled[pid]?.count ?? 0))}
+                      </span>
+                    )}
                   </div>
                   {/* 手动添加模型行（本地端点 / 未拉取列表时用；名字即请求 model 字段） */}
                   {addingModel === pid && (

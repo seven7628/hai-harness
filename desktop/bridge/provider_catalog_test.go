@@ -200,3 +200,52 @@ func TestEndpointServiceTiersReachRegistry(t *testing.T) {
 		t.Fatalf("compat 档位 = %v, want [flex]", tiers)
 	}
 }
+
+// TestListModelsReportsUnmodeled 端点报了本 Harness 没建模的定价条件时，**不能静默**：
+// 这些模型只能按基础价估（成本偏低），前端要能说清「哪几个模型」—— 只给个计数等于
+// 让用户自己去翻日志，而日志在打包后的桌面端里根本看不到。
+func TestListModelsReportsUnmodeled(t *testing.T) {
+	// 第二个模型：基础价 + 未知谓词（region）→ 规则整条丢弃，留痕
+	// 第三个模型：全 0 价 + 未知谓词 → 无价（nil），同样留痕
+	const body = `{"object":"list","data":[
+	  {"id":"ok-model","limit":{"context":128000},
+	   "cost":{"text":{"input":{"price":1},"output":{"price":2}}}},
+	  {"id":"region-model","limit":{"context":128000},
+	   "cost":{"text":{"input":{"price":1},"output":{"price":2}},
+	           "multipliers":[{"when":{"region":{"equals":"eu"}},"factor":2}]}},
+	  {"id":"zero-only","limit":{"context":128000},
+	   "cost":{"text":{"input":{"price":0},"output":{"price":0}},
+	           "multipliers":[{"when":{"region":{"equals":"eu"}},"factor":2}]}}
+	]}`
+	srv := respondJSON(t, body)
+	pc := &providerConfig{
+		baseURL: map[string]string{"unmod": srv.URL},
+		apiKey:  map[string]string{"unmod": "sk-test"},
+		models:  map[string]map[string]int64{"unmod": {}},
+	}
+	m, buf := priceRefreshTestEnv(t, pc)
+	m.dispatch(cmd(1, "list_models", map[string]any{"provider": "unmod"}))
+	lines := readLines(buf)
+	if len(lines) == 0 {
+		t.Fatal("list_models 无响应")
+	}
+	data, _ := lines[len(lines)-1]["data"].(map[string]any)
+	n, _ := data["unmodeled_count"].(float64)
+	if n != 2 {
+		t.Fatalf("unmodeled_count = %v, want 2（region-model / zero-only）", data["unmodeled_count"])
+	}
+	ids, _ := data["unmodeled_models"].([]any)
+	if len(ids) != 2 || ids[0] != "region-model" || ids[1] != "zero-only" {
+		t.Fatalf("unmodeled_models = %v, want [region-model zero-only]", data["unmodeled_models"])
+	}
+	// 有基础价的模型仍要下发价（只是规则被丢）：用户看到的价不是 0
+	caps, _ := data["capabilities"].(map[string]any)
+	rm, _ := caps["region-model"].(map[string]any)
+	cost, _ := rm["cost"].(map[string]any)
+	if cost["input"] != 1.0 || cost["output"] != 2.0 {
+		t.Fatalf("region-model 基础价 = %v, want 1/2", cost)
+	}
+	if _, has := cost["rules"]; has {
+		t.Fatal("未知谓词的规则不得下发（否则 UI 会显示一条并不生效的价）")
+	}
+}

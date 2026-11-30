@@ -2917,7 +2917,13 @@ class MockTransport implements Transport {
             ...(rules.length > 0 ? { rules, multiplier: prov === 'deepseek' ? (peak ? 2 : 1) : 1 } : {}),
           }
         }
-        this.respond(cmd, { provider: prov, models: fake, capabilities: caps })
+        // 未建模的定价条件（与真 bridge 的下发形状一致）：视觉模型常按模态分档，本 Harness
+        // 没建模 → 只能按基础价估。前端据此提示「哪几个模型」，不是静默少算。
+        const unmodeled = fake.filter((m) => /vision|image/.test(m))
+        this.respond(cmd, {
+          provider: prov, models: fake, capabilities: caps,
+          ...(unmodeled.length > 0 ? { unmodeled_count: unmodeled.length, unmodeled_models: unmodeled } : {}),
+        })
         break
       }
       case 'provider_billing': {

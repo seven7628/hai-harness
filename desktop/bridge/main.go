@@ -4105,6 +4105,13 @@ func (m *manager) dispatch(c command) {
 		// 只能按基础价估算。**不静默** —— 计数随响应下发（UI/报表可用），并落一行日志。
 		if len(unmodeled) > 0 {
 			payload["unmodeled_count"] = len(unmodeled)
+			// 再给一份 id 清单（封顶 50）：UI 要说清「哪些模型」只能按基础价估，
+			// 只说个数字等于让用户自己去翻日志。
+			shown := unmodeled
+			if len(shown) > 50 {
+				shown = shown[:50]
+			}
+			payload["unmodeled_models"] = shown
 			fmt.Fprintf(os.Stderr, "prices: %s 有 %d 个模型的定价条件未建模（成本按基础价估算）: %v\n",
 				providerName, len(unmodeled), unmodeled)
 		}
