@@ -152,6 +152,9 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
    优先于目录（两个价系混算会错）。未知谓词**整条丢弃并留痕**（`ModelCatalogEntry.Unmodeled`
    → `list_models` 的 `unmodeled_count` + stderr）：「少算且看得见」优于「按猜的倍率算」。
    思考 token 有独立价（`ModelPrice.Reasoning`）时 Output 价只作用于正文，Total 不双计。
+   时间条件的**日历是数据不是算法**：「工作日」不含法定节假日、含调休上班的周末
+   （`PriceMatch.CNWorkday` + `provider/price_calendar.go` 逐年补表）；没有可信请求时刻时
+   时间条件**整体不命中**（零值 time 是周四，不守这条会凭空翻倍）。
 5. **服务档位（`service_tier`）只发端点声明过的值。** OpenAI 规范的顶层字段
    （`auto|default|flex|priority`），语义是延迟/价格档；Anthropic 同名字段是 `auto|standard_only`
    （是否允许走优先容量），**不是一回事，不得混用**。门控在 `provider.ResolveServiceTier`：

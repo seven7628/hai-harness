@@ -16,18 +16,17 @@
 // 峰值 $0.006 / $0.3 / $1.2 —— 正好 2×。我们内置表存的是 **off-peak**（刷新口径
 // 「分时取 off-peak」），所以规则是「峰值时段 ×2」。
 //
-// 已知偏差：**中国法定节假日**无法建模（没有节假日日历），节假日当天这 7 小时会按峰值
-// 多算一倍。宁可多算且可解释，也不静默少算（少算在报表里看不出来）。
+// 「工作日」按官方语义判，不是「一到五」：法定节假日整段算 off-peak，调休上班的周末
+// 算 peak（见 price_calendar.go）。日历只收录已由国务院办公厅公布的年份，未收录的年份
+// 退化为周一到周五 —— 方向是保守的（可能多算，不静默少算）。
 package provider
-
-import "time"
 
 // deepseekPeakRules DeepSeek 直连的峰值时段（工作日 01:00–04:00、06:00–10:00 UTC）。
 // 基础价 = off-peak，峰值 ×2。
 var deepseekPeakRules = []PriceRule{{
 	Match: PriceMatch{
-		Days:  []time.Weekday{time.Monday, time.Tuesday, time.Wednesday, time.Thursday, time.Friday},
-		Hours: []HourRange{{From: 60, To: 240}, {From: 360, To: 600}},
+		CNWorkday: true,
+		Hours:     []HourRange{{From: 60, To: 240}, {From: 360, To: 600}},
 	},
 	Factor: 2,
 }}

@@ -47,6 +47,10 @@ type PriceMatch struct {
 	DateTo   string `json:"date_to,omitempty"`
 	// ServiceTier 仅在**请求真的用了**该档位时生效（priority/flex/fast/…）。
 	ServiceTier string `json:"service_tier,omitempty"`
+	// CNWorkday 中国工作日（周一到周五，**排除法定节假日、含调休上班的周末**）。
+	// 只有 DeepSeek 直连的分时价用得到：官方原文就是「工作日」而不是「一到五」
+	// （见 price_calendar.go）。日历没收录的年份退化为周一到周五。
+	CNWorkday bool `json:"cn_workday,omitempty"`
 	// MinPromptTokens 本次输入 token ≥ 该值才命中（上下文阶梯阈值，左闭）。
 	// 0 = 不限规模。判定用**总输入**（含缓存命中/写入），不是未命中部分。
 	MinPromptTokens int64 `json:"min_prompt_tokens,omitempty"`
@@ -90,7 +94,16 @@ func (m PriceMatch) Matches(at time.Time, tier string) bool {
 // PromptTokens=0 时 MinPromptTokens 规则**不命中** —— 老调用方（不知道规模的）
 // 因此永远拿到基础价，不会被阶梯误伤。
 func (m PriceMatch) MatchesContext(c PriceContext) bool {
+	// 没有可信的请求时刻 → 一切时间条件都不命中。零值 time 是 1970-01-01（周四），
+	// 若不守这里，「工作日 01-04/06-10 UTC」会恰好命中并**凭空翻倍**（历史回放、
+	// 只按规模选档的调用都会踩到）。规模/档位条件不受影响。
+	if c.At.IsZero() && m.hasTimeCondition() {
+		return false
+	}
 	at := c.At.UTC()
+	if m.CNWorkday && !CNWorkday(at) {
+		return false
+	}
 	if m.MinPromptTokens > 0 && c.PromptTokens < m.MinPromptTokens {
 		return false
 	}
@@ -308,6 +321,11 @@ func containsWeekday(days []time.Weekday, d time.Weekday) bool {
 }
 
 // inHourRanges 分钟数是否落在任一区间（-1 = 开区间端；From>To = 跨零点）。
+// hasTimeCondition 该条件是否依赖请求时刻（决定零时刻能否求值）。
+func (m PriceMatch) hasTimeCondition() bool {
+	return len(m.Days) > 0 || len(m.Hours) > 0 || m.CNWorkday || m.DateFrom != "" || m.DateTo != ""
+}
+
 func inHourRanges(ranges []HourRange, minute int) bool {
 	for _, r := range ranges {
 		from, to := r.From, r.To
