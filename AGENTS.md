@@ -152,6 +152,10 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
    优先于目录（两个价系混算会错）。未知谓词**整条丢弃并留痕**（`ModelCatalogEntry.Unmodeled`
    → `list_models` 的 `unmodeled_count` + stderr）：「少算且看得见」优于「按猜的倍率算」。
    思考 token 有独立价（`ModelPrice.Reasoning`）时 Output 价只作用于正文，Total 不双计。
+   缓存写入分两档：价表 `cache_write` 是 **5m 档**（Anthropic 官方 1.25× 输入价），
+   1h extended TTL 是 **2× 基础输入价** —— 由 `provider.CacheWriteCost` 唯一实现，
+   provider 只负责把 `Usage.CacheWrite1h` 填对，绝不"事后改金额"（那样 metrics 重算历史、
+   视图层复用 `Cost` 都拿不到，报表会比账单便宜一截）。
    时间条件的**日历是数据不是算法**：「工作日」不含法定节假日、含调休上班的周末
    （`PriceMatch.CNWorkday` + `provider/price_calendar.go` 逐年补表）；没有可信请求时刻时
    时间条件**整体不命中**（零值 time 是周四，不守这条会凭空翻倍）。

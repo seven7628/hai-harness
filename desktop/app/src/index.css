@@ -10333,6 +10333,14 @@ select.prov-input option {
   color: var(--warning);
   border-color: var(--warning);
 }
+/* 口径说明（如 Anthropic 两个 TTL 档的写入价）：写在价格格子下面，避免用户按 1h 价
+   填 cache_write 导致 5m 档被多收。浅色、单行、可换行，不抢数值的注意力。 */
+.prov-price-note {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink-3);
+}
 /* 条件定价规则明细（分时 / 限期 / 服务档位 / 上下文阶梯）：规则是数据，用等宽；
    生效与否**两重编码**（文字标签 + 竹色），不只靠颜色 —— 「神秘的 ×2」正是没做到这点。 */
 .prov-price-rules {

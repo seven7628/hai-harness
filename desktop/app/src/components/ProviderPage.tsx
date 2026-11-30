@@ -1632,6 +1632,7 @@ function ModelPriceRow({ pid, model, onSaved }: { pid: string; model: string; on
         <button className="btn primary" onClick={commit}>{t('provider.save')}</button>
         <button className="btn" onClick={resetToBuiltin} title={t('provider.priceReset')}>{t('provider.priceReset')}</button>
       </div>
+      {cfg?.protocol === 'anthropic' && <div className="prov-price-note">{t('provider.priceCacheWrite1h')}</div>}
       {priceRules.length > 0 && (
         <ul className="prov-price-rules" aria-label={t('provider.priceRules')}>
           {priceRules.map((r, i) => {
