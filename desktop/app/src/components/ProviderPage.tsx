@@ -7,6 +7,7 @@ import type { ProviderCfg, ProviderPreset } from '../transport/types'
 import { ChevronDown, ChevronLeft, EyeIcon, EyeOffIcon, ImageIcon, Plus, SearchIcon } from './icons'
 import { ProviderGlyph } from './ProviderGlyph'
 import { fmtMoney, localSpendAll, meterOf, resetIn, rowMeterOf, sortedWindows, windowLimited, type MeterTone, type RowMeterView } from '../lib/billingView'
+import { describeRule } from '../lib/priceRules'
 import SetHead from './SetHead'
 import { CATEGORY_ORDER, assertCatalogCoverage, availableEntries, catalogByID, categoryCounts, countByHost, hostOfURL, nextFreeID, searchCatalog, sortConfigured, type CatalogEntry, type CatalogCategory } from '../lib/providerCatalog'
 
@@ -1559,6 +1560,9 @@ function ModelPriceRow({ pid, model, onSaved }: { pid: string; model: string; on
   const srcKind = stored ? 'override' : modelCostSource[pid]?.[model]
   // 端点自报的条件倍率（分时/限期）此刻是否生效：基础价旁边标注 ×N，否则对不上账单。
   const multiplier = modelCosts[pid]?.[model]?.multiplier
+  // 条件规则明细（分时/限期/档位/阶梯）：光有「此刻 ×2」说不清什么时候会变，
+  // 这里把规则本身排成一行行给用户看（求值仍在 Go，这里只展示）。
+  const priceRules = modelCosts[pid]?.[model]?.rules ?? []
   const srcLabel = srcKind === 'override'
     ? t('provider.priceSrcOverride')
     : srcKind === 'endpoint'
@@ -1628,6 +1632,22 @@ function ModelPriceRow({ pid, model, onSaved }: { pid: string; model: string; on
         <button className="btn primary" onClick={commit}>{t('provider.save')}</button>
         <button className="btn" onClick={resetToBuiltin} title={t('provider.priceReset')}>{t('provider.priceReset')}</button>
       </div>
+      {priceRules.length > 0 && (
+        <ul className="prov-price-rules" aria-label={t('provider.priceRules')}>
+          {priceRules.map((r, i) => {
+            const text = describeRule(r)
+            if (!text) return null
+            return (
+              <li key={i} className={r.active ? 'on' : ''}>
+                <span className="rule-text">{text}</span>
+                {typeof r.active === 'boolean' && (
+                  <span className={r.active ? 'rule-flag on' : 'rule-flag'}>{r.active ? t('provider.priceRuleActive') : t('provider.priceRuleIdle')}</span>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
     </div>
   )
 }

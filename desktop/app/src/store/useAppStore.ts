@@ -6677,6 +6677,7 @@ export function dispatchEvent(raw: AnyEvent): void {
                   cache_write: raw.cache_write ?? 0,
                   output: raw.output ?? 0,
                   ...(typeof raw.multiplier === 'number' ? { multiplier: raw.multiplier } : {}),
+                  ...(Array.isArray(raw.rules) && raw.rules.length > 0 ? { rules: raw.rules } : {}),
                 }
                 if (raw.source) srcs[model] = raw.source
               }
@@ -6705,7 +6706,7 @@ export function dispatchEvent(raw: AnyEvent): void {
             const knownMax = KNOWN_MODEL_MAX_TOKENS[prov] ?? {}
             // capabilities（后端注册表真实 inputs/窗口/上限/cost）：并入 input_types（图片门控）
             // 与 modelCosts（注册表内置价 —— 价格编辑器空覆盖回显）
-            const caps = (d.capabilities ?? {}) as Record<string, { inputs?: string[]; context_window?: number; max_tokens?: number; reasoning?: boolean; cost?: { input?: number; cache_read?: number; cache_write?: number; output?: number; multiplier?: number }; cost_source?: string; service_tiers?: string[] }>
+            const caps = (d.capabilities ?? {}) as Record<string, { inputs?: string[]; context_window?: number; max_tokens?: number; reasoning?: boolean; cost?: { input?: number; cache_read?: number; cache_write?: number; output?: number; multiplier?: number; rules?: ModelPrices['rules'] }; cost_source?: string; service_tiers?: string[] }>
             const mergedInputTypes = { ...(pc.input_types ?? {}) }
             const mergedCosts = { ...(s.modelCosts[prov] ?? {}) }
             const mergedSources = { ...(s.modelCostSource[prov] ?? {}) }
@@ -6732,6 +6733,7 @@ export function dispatchEvent(raw: AnyEvent): void {
                   cache_write: c.cache_write ?? 0,
                   output: c.output ?? 0,
                   ...(typeof c.multiplier === 'number' ? { multiplier: c.multiplier } : {}),
+                  ...(Array.isArray(c.rules) && c.rules.length > 0 ? { rules: c.rules } : {}),
                 }
                 // 来源徽标：override（手填）/ endpoint（端点自报）/ builtin（注册表内置+兜底）
                 if (caps[name]?.cost_source) mergedSources[name] = caps[name].cost_source as string

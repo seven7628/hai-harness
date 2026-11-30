@@ -16,6 +16,9 @@ export interface OpenAICompatCapabilities {
   tools?: boolean
 }
 
+export type { PriceRule, PriceRuleMatch, PriceRuleTier } from '../lib/priceRules'
+import type { PriceRule } from '../lib/priceRules'
+
 export interface ModelPrices {
   input: number // USD / 1M tokens（输入未命中价，**基础价**）
   cache_read: number // USD / 1M tokens（缓存命中价）
@@ -25,6 +28,9 @@ export interface ModelPrices {
   // 只用于展示（「基础价 ×2」），不参与任何计算 —— 计费在 provider 层展开
   //（provider.ModelPrice.At），settings.prices 也永远不写这个字段。
   multiplier?: number
+  // rules 条件规则明细（下发给编辑器，让「此刻 ×2」变成可解释的）：分时/限期/档位/阶梯。
+  // 与 multiplier 同源（provider.ModelPrice.Rules），同样只用于展示 —— 求值只在 Go。
+  rules?: PriceRule[]
 }
 
 export interface ProviderCfg {

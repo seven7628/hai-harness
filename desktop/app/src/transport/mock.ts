@@ -2888,12 +2888,34 @@ class MockTransport implements Transport {
           : prov === 'opencode'
             ? ['deepseek-v4-flash', 'deepseek-v4-pro', 'glm-5.1', 'glm-5.2', 'glm-5.3', 'kimi-k3', 'kimi-k2.7-code', 'kimi-k2.6', 'mimo-v2.6-pro', 'mimo-v2.6-flash', 'mimo-v2.5', 'mimo-v2.5-pro', 'hy3']
             : ['deepseek-v4-flash-vision-exp', 'deepseek-chat', 'deepseek-reasoner']
-        const caps: Record<string, { inputs?: string[]; context_window?: number; max_tokens?: number; cost?: { input?: number; cache_read?: number; cache_write?: number; output?: number } }> = {}
+        const caps: Record<string, {
+          inputs?: string[]
+          context_window?: number
+          max_tokens?: number
+          cost?: { input?: number; cache_read?: number; cache_write?: number; output?: number; multiplier?: number; rules?: unknown[] }
+        }> = {}
         const priceOf = this.builtinModelsCost([{ id: prov, models: fake }])[prov] ?? {}
+        // 条件规则（与真 bridge 下发的形状一致）：DeepSeek 直连是「工作日峰值 ×2」，
+        // 阶梯则挂在带上下文分档的模型上。让编辑器那张规则明细在浏览器里可渲染可断言。
+        const now = new Date()
+        const utcMin = now.getUTCHours() * 60 + now.getUTCMinutes()
+        const utcDay = now.getUTCDay()
+        const peak = utcDay >= 1 && utcDay <= 5 && ((utcMin >= 60 && utcMin < 240) || (utcMin >= 360 && utcMin < 600))
+        const deepseekRules = [
+          { match: { cn_workday: true, hours: [{ from: 60, to: 240 }, { from: 360, to: 600 }] }, factor: 2, active: peak },
+        ]
+        const tierRules = [
+          { match: { min_prompt_tokens: 200000 }, tier: { input: 2.8, output: 8.8 } },
+        ]
         for (const m of fake) {
           caps[m] = { inputs: ['text'], context_window: 1_000_000, max_tokens: 8192 }
           const p = priceOf[m]
-          if (p) caps[m]!.cost = { input: p.input, cache_read: p.cache_read, cache_write: 0, output: p.output }
+          if (!p) continue
+          const rules = prov === 'deepseek' ? deepseekRules : prov === 'opencode' && m === 'glm-5.3' ? tierRules : []
+          caps[m]!.cost = {
+            input: p.input, cache_read: p.cache_read, cache_write: 0, output: p.output,
+            ...(rules.length > 0 ? { rules, multiplier: prov === 'deepseek' ? (peak ? 2 : 1) : 1 } : {}),
+          }
         }
         this.respond(cmd, { provider: prov, models: fake, capabilities: caps })
         break

@@ -129,14 +129,17 @@ func setUserPrice(provider string, prices map[string]provider.ModelPrice) {
 // 与 SDK MaxCost/持久化同口径，事件/checkpoint/指标聚合不再依赖宿主并行价表。
 // 回退（历史 JSONL 等 Usage.Cost 未填充的旧数据）：priceFor（用户价 > 内置价表）。
 func costUsd(provider, model string, u core.Usage) float64 {
-	cost, _ := costUsdWithRule(provider, model, u)
+	cost, _ := costUsdAt(provider, model, u, time.Time{})
 	return cost
 }
 
-// costUsdWithRule 同 costUsd，另给出**这次计价命中的条件规则**（阶梯/分时/档位），
-// 空串 = 基础价。指标据此回答「成本里有多少是按档位算的」，也用来核对
-// 「长上下文请求是不是真的走了阶梯」——所以历史行重算时也要能报出规则。
-func costUsdWithRule(provider, model string, u core.Usage) (float64, string) {
+// costUsdAt 同 costUsd，但**知道请求时刻**时按两阶段求值（规模选档 → 分时/档位倍率），
+// 与 FillUsageCostAt 走同一条数学；同时返回命中的规则名（空 = 基础价）。
+//
+// metrics 聚合传行自带的 Timestamp：没有它，分时价（DeepSeek 峰值 ×2）在「改价重算
+// 历史」时会被静默丢掉 —— 报表比账单少一半，且看不出来。不知道时刻的调用点（视图层
+// 的即时展示）仍传零值，退化为只选档：阶梯只依赖 token 数，分时不行。
+func costUsdAt(prov, model string, u core.Usage, at time.Time) (float64, string) {
 	// 上游实收优先：Total 为 0 也是正确结论（免费额度/订阅端点），不能当「没数据」再折算。
 	if u.Cost.Source == core.CostSourceUpstream {
 		return float64(u.Cost.Total) / 1e6, u.Cost.Rule
@@ -144,18 +147,22 @@ func costUsdWithRule(provider, model string, u core.Usage) (float64, string) {
 	if u.Cost.Total > 0 {
 		return float64(u.Cost.Total) / 1e6, u.Cost.Rule
 	}
-	p, ok := priceFor(provider, model)
+	p, ok := priceFor(prov, model)
 	if !ok {
-		if provider == "" {
+		if prov == "" {
 			p, ok = priceFor("deepseek", model)
 		}
 		if !ok {
 			return 0, "" // 未知 provider/模型无价表：不计费（不阻塞指标）
 		}
 	}
-	// 阶梯只依赖 token 数 → 历史记录也能安全应用（分时倍率不行：没有可信的请求时刻）。
-	rule := p.TierNote(u.Input)
-	p = p.TierAt(u.Input)
+	var rule string
+	if at.IsZero() {
+		rule = p.TierNote(u.Input)
+		p = p.TierAt(u.Input)
+	} else {
+		p, rule = p.AtContext(provider.PriceContext{At: at, PromptTokens: u.Input})
+	}
 	// 未命中输入（core 口径唯一实现；下限 0 防异常负数）
 	miss := u.CacheMiss()
 	// CacheWrite 有价才计（多数厂商无缓存写入价 = 0）
@@ -375,7 +382,7 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 			continue
 		}
 		// 价表在聚合层：改价重算历史。rule 同时给「命中条件规则」计数用。
-		cost, rule := costUsdWithRule(e.Provider, e.Model, e.Usage)
+		cost, rule := costUsdAt(e.Provider, e.Model, e.Usage, e.Timestamp)
 		// 行类型（2026-09-23）：失败尝试与成功调用分开计数 —— 调用数看 call，
 		// 重试浪费看 RetryCostUsd（拿不到用量的失败尝试也计数，只是成本为 0）。
 		if e.Kind == MetricsKindAttemptFailed {

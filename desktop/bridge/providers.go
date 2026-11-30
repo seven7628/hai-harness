@@ -1635,8 +1635,31 @@ func priceMapAt(p provider.ModelPrice, now time.Time) map[string]any {
 	m := priceMap(p)
 	if p.HasRules() {
 		m["multiplier"] = p.MultiplierAt(now, "")
+		m["rules"] = priceRulesPayload(p, now, "")
 	}
 	return m
+}
+
+// priceRulesPayload 条件规则的**明细**（展示用）：只看得到「此刻 ×2」的时候，用户没法
+// 判断这个倍率什么时候会消失（分时？限期？档位？）。这里把规则本身下发，让编辑器能写出
+// 「工作日 01:00–04:00 / 06:00–10:00 UTC ×2」而不只是一个数字。
+//
+// active 只对**倍率**规则有意义（分时/限期/档位在「此刻」就有确定结论）；阶梯规则取决于
+// 本次请求的输入规模，不在这个字段里下结论 —— 交给 UI 显示阈值，别让它假装知道。
+func priceRulesPayload(p provider.ModelPrice, now time.Time, tier string) []map[string]any {
+	out := make([]map[string]any, 0, len(p.Rules))
+	for _, r := range p.Rules {
+		item := map[string]any{"match": r.Match}
+		if r.Factor != 0 {
+			item["factor"] = r.Factor
+			item["active"] = r.Match.MatchesContext(provider.PriceContext{At: now, Tier: tier})
+		}
+		if r.Tier != nil {
+			item["tier"] = r.Tier
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 // usablePrice 价表是否可用（至少一个分段有价；全 0 = 无价，不是免费）。

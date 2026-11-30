@@ -541,3 +541,68 @@ func TestMetricsFailedAttempts(t *testing.T) {
 		t.Fatalf("TotalCostUsd = %v, want %v（含重试浪费）", rep.Stats.TotalCostUsd, want)
 	}
 }
+
+// TestMetricsRepricesWithRequestTime 改价重算历史时，**分时价不能丢**。
+//
+// 旧行（Cost 未落盘）在聚合层重算：知道请求时刻就必须走两阶段（规模档 → 分时倍率），
+// 否则 DeepSeek 峰值 ×2 会被静默吃掉，报表比账单少一半而看不出来。不知道时刻的调用点
+// （视图层即时展示）仍退化为只选档 —— 阶梯只依赖 token，可以安全应用。
+func TestMetricsRepricesWithRequestTime(t *testing.T) {
+	s := testStore(t)
+	priceTableMu.Lock()
+	saved := priceTable
+	priceTable = map[string]map[string]ModelPrice{
+		"acme": {"premium": {Input: 1, Output: 10, Rules: []provider.PriceRule{
+			{Match: provider.PriceMatch{Hours: []provider.HourRange{{From: 60, To: 240}}}, Factor: 2},
+		}}},
+	}
+	priceTableMu.Unlock()
+	t.Cleanup(func() {
+		priceTableMu.Lock()
+		priceTable = saved
+		priceTableMu.Unlock()
+	})
+
+	// 同一模型、同一用量，只差请求时刻：02:00Z 在倍率窗内，12:00Z 不在。
+	peak := time.Date(2026, 11, 30, 2, 0, 0, 0, time.UTC)
+	off := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	mustRecord(t, s, peak, "/ws", "s1", "acme", "premium", core.Usage{Input: 1000, Output: 100})
+	mustRecord(t, s, off, "/ws", "s1", "acme", "premium", core.Usage{Input: 1000, Output: 100})
+
+	rep, err := s.Aggregate(MetricsQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 峰值 2×(1000×1 + 100×10) = 4000 µUSD；非峰值 2000 µUSD → 合计 0.006
+	if got := rep.Total.CostUsd; abs(got-0.006) > 1e-9 {
+		t.Fatalf("Total.CostUsd = %v, want 0.006（峰值 ×2 必须生效）", got)
+	}
+	if rep.Stats.RuledCalls != 1 {
+		t.Fatalf("RuledCalls = %d, want 1（只有峰值那笔命中分时规则）", rep.Stats.RuledCalls)
+	}
+	if len(rep.ByModel) != 1 || rep.ByModel[0].RuledCalls != 1 {
+		t.Fatalf("ByModel.RuledCalls 缺失: %+v", rep.ByModel)
+	}
+}
+
+// TestMetricsPriceTableMirrorsRegistry 聚合层的价表镜像必须与注册表内置价逐字段一致。
+//
+// 为什么会有这张镜像：metrics 要在**注册表之外**重算历史（改价后旧行跟着变），所以不能
+// 依赖运行时 registry。代价是同一批数字存了两份 —— 一份改、一份忘，报表与账单就开始
+// 对不上，而且没有任何报错。这条用例就是那道闸：镜像少一个模型、数字漂一点、
+// 内置规则（DeepSeek 分时）没挂上，都会在这里红。
+func TestMetricsPriceTableMirrorsRegistry(t *testing.T) {
+	reg := provider.NewRegistry()
+	for prov, models := range priceTable {
+		for model, mirror := range models {
+			want, ok := reg.PriceFor(prov, model)
+			if !ok {
+				t.Errorf("%s/%s 在聚合层镜像里有价，注册表却没有（模型下架了？先删镜像）", prov, model)
+				continue
+			}
+			if !mirror.Equal(want) {
+				t.Errorf("%s/%s 镜像价与注册表不一致:\n  mirror %+v\n  reg    %+v", prov, model, mirror, want)
+			}
+		}
+	}
+}

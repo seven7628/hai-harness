@@ -32,6 +32,7 @@
     "test:terminal": "rm -rf /tmp/term-tests && esbuild src/components/terminal/frame-test.ts src/components/terminal/writer-test.ts src/components/terminal/paneMachine-test.ts src/components/terminal/formatSelection-test.ts src/components/terminal/commandContext-test.ts --bundle --platform=node --format=cjs --outdir=/tmp/term-tests --out-extension:.js=.cjs && node --test /tmp/term-tests/*.cjs",
     "test:webtab": "esbuild src/lib/webTab-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/web-tab.test.cjs && node --test /tmp/web-tab.test.cjs",
     "test:rightpanel-select": "esbuild src/lib/rightPanel-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/rightpanel-select.test.cjs && node --test /tmp/rightpanel-select.test.cjs",
+    "test:price-rules": "esbuild src/lib/priceRules-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/price-rules.test.cjs && node --test /tmp/price-rules.test.cjs",
     "test:layout": "esbuild src/lib/layout-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/layout.test.cjs && node --test /tmp/layout.test.cjs",
     "test:native-view-gate": "esbuild src/lib/nativeViewGate-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/native-view-gate.test.cjs && node --test /tmp/native-view-gate.test.cjs",
     "test:surface-registry": "esbuild src/surfaces/registry-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/surface-registry.test.cjs && node --test /tmp/surface-registry.test.cjs",

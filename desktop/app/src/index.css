@@ -10333,6 +10333,43 @@ select.prov-input option {
   color: var(--warning);
   border-color: var(--warning);
 }
+/* 条件定价规则明细（分时 / 限期 / 服务档位 / 上下文阶梯）：规则是数据，用等宽；
+   生效与否**两重编码**（文字标签 + 竹色），不只靠颜色 —— 「神秘的 ×2」正是没做到这点。 */
+.prov-price-rules {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 6px 0 0;
+  border-top: 1px dashed var(--ink-line);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.prov-price-rules li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.prov-price-rules .rule-text {
+  font-family: var(--font-mono);
+  color: var(--ink-2);
+}
+.prov-price-rules li.on .rule-text {
+  color: var(--ink);
+}
+.prov-price-rules .rule-flag {
+  font-size: 10px;
+  padding: 0 4px;
+  border: 1px solid var(--ink-line);
+  border-radius: 4px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+.prov-price-rules .rule-flag.on {
+  color: var(--bamboo);
+  border-color: var(--bamboo);
+}
 .prov-price-grid {
   display: flex;
   align-items: center;
