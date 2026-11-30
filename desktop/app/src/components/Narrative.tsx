@@ -1595,10 +1595,13 @@ export default function Narrative({ viewSid, source, header, footer, density: de
           input={u.input}
           wallMs={st.wallMs ?? st.workedMs}
           ttftMs={u.ttftMs}
+          ttftN={u.ttftN}
           llmMs={u.llmMs}
           outputTokens={u.output}
           /* AgentEnd 的时刻：方便知道最后这条回复是什么时候到的（墙钟只说跑了多久） */
           endedAt={u.agentEndTs}
+          /* 每次调用的账（tokens 悬停）：工具调用轮也一样吃 token，要能核对 */
+          perCall={u.perCall}
         />
       </div>
     )

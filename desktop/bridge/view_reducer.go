@@ -2278,6 +2278,13 @@ func (r *ViewReducer) applyLLMEndLocked(e *events.LLMEnd, meta EventMeta) {
 		durMs = msBetween(rs.start, now)
 		ttftMs = rs.ttftMs
 	}
+	if ttftMs == 0 {
+		// 工具调用轮的首字是 tool_call 增量（既不产生 content_chunk 也不产生
+		// reasoning_chunk，reqState 里没有首字）→ 用 harness 量到的「LLMStart →
+		// 第一个任意增量」。缺这一层，每轮指标里只有最后那条回答有 TTFT，
+		// 轮尾账的「平均」就变成「最后一条的数」（用户 2026-11 报障）。
+		ttftMs = e.TTFTMs
+	}
 	bid := uint64(0)
 	if rs != nil {
 		bid = rs.blockID

@@ -52,9 +52,23 @@ export interface TurnUsage {
       TTFT 就是两条尺子混用（实测会报出比整轮墙钟还长的数）。没有任何一次调用观测到
       首字（重放没有 chunk / 首字超时）就留空，不编。 */
   ttftMs?: number
+  /** 上面那个平均**覆盖了几次调用**。工具调用轮也必须有 TTFT（首字是 tool_call 增量，
+      见 events.LLMEnd.TTFTMs）——ttftN < calls 时展示层要写出来，否则一个只覆盖末轮的
+      均值会被读成「整段的平均」（用户 2026-11 的疑问正是从这里来的）。 */
+  ttftN: number
   /** 本段最后一次 AgentEnd 的时刻（unix ms）：「最后这条回复几点到的」。 */
   agentEndTs?: number
+  /** 每次调用的明细（顺序 = 事件顺序）。轮尾账的 tokens 悬停用它 —— 「工具调用轮也吃
+      token」这件事要能被直接看见，而不是只能靠相信加总。 */
+  perCall: TurnCallCost[]
   matched: boolean
+}
+
+export interface TurnCallCost {
+  input: number
+  output: number
+  durMs?: number
+  ttftMs?: number
 }
 
 export interface TurnStats {
@@ -241,7 +255,7 @@ export function turnUsage(
   turn.items.forEach((b) => {
     if (b.kind === 'assistant' && b.runId && (!only || only.has(b.runId))) runs.add(b.runId)
   })
-  const u: TurnUsage = { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0, calls: 0, llmMs: 0, matched: false }
+  const u: TurnUsage = { input: 0, output: 0, cacheRead: 0, reasoning: 0, total: 0, calls: 0, llmMs: 0, ttftN: 0, perCall: [], matched: false }
   if (!metrics || !runs.size) return u
   let ttftSum = 0
   let ttftN = 0
@@ -254,6 +268,12 @@ export function turnUsage(
     u.cacheRead += m.cacheRead || 0
     u.reasoning += m.reasoning || 0
     u.llmMs += m.durMs || 0
+    u.perCall.push({
+      input: m.input || 0,
+      output: m.output || 0,
+      ...(m.durMs ? { durMs: m.durMs } : {}),
+      ...(m.ttftMs ? { ttftMs: m.ttftMs } : {}),
+    })
     // 平均 TTFT 的分子/分母只收**真观测到首字**的那些调用：缺失的不当 0（会把均值拉低）
     // 也不拿别的数顶（就 1 次调用的 465s 冒充整段均值，正是用户截图里的那个数）。
     if (m.ttftMs && m.ttftMs > 0) {
@@ -262,6 +282,7 @@ export function turnUsage(
     }
   })
   u.total = u.input + u.output
+  u.ttftN = ttftN
   if (ttftN) u.ttftMs = Math.round(ttftSum / ttftN)
   // 本段最后一次运行交卷的时刻（多 run 一段取最晚；分段结算只看自己那段的 run）
   turn.items.forEach((b) => {

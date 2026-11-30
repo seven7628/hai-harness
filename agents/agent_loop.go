@@ -1901,6 +1901,11 @@ type roundResult struct {
 	// requestId 本次尝试的请求 id（provider 的 LLMStart 带来；首事件前就失败时为空）。
 	// 每个 attempt 重置一次：重试 = 新 request id，失败事件要归到**自己那次**。
 	requestId string
+	// llmStartAt / firstDeltaAt 本次尝试的「请求发出」与「第一个任意增量」时刻。
+	// 两者之差 = 这次调用的 TTFT（含工具调用轮：它的首字是 tool_call 增量，没有正文
+	// chunk 也没有 reasoning chunk）。每个 attempt 重置一次（见 streamOnce）。
+	llmStartAt   time.Time
+	firstDeltaAt time.Time
 }
 
 // isContextOverflowError 识别上下文超限类错误（R2/C7）：优先用 provider 层的
@@ -2082,6 +2087,8 @@ func (a *AgentLoop) streamOnce(ac *AgentContext, r *roundResult) (bool, error) {
 	// gotFirstEvent 与 receivedEnd 同一线程假设：本仓 provider 都在 Stream 内同步调用
 	// handler（SDK Recv 循环），故无需加锁。
 	gotFirstEvent := false
+	// 首字耗时按**每次尝试**重算：重试 = 新的一次调用，上一次的首字不能串进来。
+	r.llmStartAt, r.firstDeltaAt = time.Time{}, time.Time{}
 
 	receivedEnd := false
 	requestMessages := append([]core.Message(nil), ac.Messages...)
@@ -2145,6 +2152,15 @@ func (a *AgentLoop) streamOnce(ac *AgentContext, r *roundResult) (bool, error) {
 				firstChunkTimer.Stop()
 			}
 		}
+		// 首字时刻：第一个**任意增量**（正文 / 思考 / 工具调用参数）都算首字 —— 工具调用轮
+		// 的首字就是它的 tool_call 增量，它没有正文 chunk 也没有 reasoning chunk。
+		// LLMStart 不算：那是请求发出，不是第一个 token。首个事件若是 LLMEnd（非流式上游），
+		// 首字与整段同时到达，按整段耗时记（这是真实的等待）。
+		if r.firstDeltaAt.IsZero() {
+			if _, isStart := e.(provider.LLMStartEvent); !isStart {
+				r.firstDeltaAt = time.Now()
+			}
+		}
 		// 中断守卫：abort 已请求 → 立即以 ctx 错误终止 provider 流，忽略其后缓冲内容。
 		// 关键：go-openai 等 provider 的流式 reader 会 bufio 缓冲 SSE 行——ctx 取消只关闭
 		// 连接，但已缓冲进内存的 reasoning/content 行仍会被 Recv 逐行吐出；若这里返回 nil，
@@ -2190,6 +2206,7 @@ func (a *AgentLoop) translate(ac *AgentContext, e provider.StreamEvent, received
 			ts = time.Now() // provider 未设置时间戳时兜底
 		}
 		r.requestId = ev.RequestId // 失败事件据此归轮（见 roundResult.requestId）
+		r.llmStartAt = ts          // 首字耗时的起点（与 firstDeltaAt 配对，见 LLMEnd.TTFTMs）
 		ac.emit(&events.LLMStart{
 			RunId:     ac.RunId, // 事件自包含：多并发 agent 归属
 			Model:     ev.Model,
@@ -2252,12 +2269,26 @@ func (a *AgentLoop) translate(ac *AgentContext, e provider.StreamEvent, received
 			ToolCalls:    ev.ToolCalls,
 			FinishReason: ev.FinishReason,
 			Usage:        usagePtr,
+			TTFTMs:       roundTTFTMs(r),
 			Model:        ev.Model,
 			RequestId:    ev.RequestId,
 			Timestamp:    ts,
 			EventType:    events.LLMEndType,
 		})
 	}
+}
+
+// roundTTFTMs 本次尝试的首字耗时（LLMStart → 第一个任意增量）。
+// 缺任一端（没有 LLMStart / 一个增量都没到 —— 首字超时、被中断）→ 0（缺省，不编）。
+func roundTTFTMs(r *roundResult) int64 {
+	if r.llmStartAt.IsZero() || r.firstDeltaAt.IsZero() {
+		return 0
+	}
+	d := r.firstDeltaAt.Sub(r.llmStartAt)
+	if d <= 0 {
+		return 0
+	}
+	return d.Milliseconds()
 }
 
 // hasUserBody 命令之后（原始批次的切片）是否还有需要模型继续处理的内容。

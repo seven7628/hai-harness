@@ -7096,10 +7096,13 @@ export function dispatchEvent(raw: AnyEvent): void {
         // 全部基于事件 timestamp（重放可重建耗时）。
         const now = evTs(raw) ?? Date.now()
         const key = runId ?? ''
-        // 本次调用的首字耗时（chunk 侧按 run 记的槽）：一次调用一个值 —— 轮尾账再对它求平均。
-        // 缺省 = 这次调用一个 chunk 都没观测到（纯工具调用 / 重放跳过 chunk / 首字超时），
+        // 本次调用的首字耗时：harness 量到的（LLMStart → 第一个任意增量，**含工具调用参数**）
+        // 优先 —— 工具调用轮没有正文/思考 chunk，只有它能给出那一轮的首字；chunk 侧按 run
+        // 记的槽作为旧 harness / 事件缺字段时的兜底。一次调用一个值，轮尾账再对它求平均。
+        // 都缺省 = 这次调用一个增量都没观测到（首字超时 / 被中断 / 重放跳过 chunk），
         // 如实留空，不拿别的数顶上（否则平均 TTFT 会被一条假数据带偏）。
-        const ttftMs = v.turnTtft?.[key]
+        const rawTtft = typeof raw.ttft_ms === 'number' && raw.ttft_ms > 0 ? raw.ttft_ms : undefined
+        const ttftMs = rawTtft ?? v.turnTtft?.[key]
         const turnTtft = { ...v.turnTtft }
         delete turnTtft[key]
         const started = v.thinkStartTs[key]
@@ -7231,7 +7234,9 @@ export function dispatchEvent(raw: AnyEvent): void {
           // 181 个工具轮全漏，Worked 26m28s < LLM 31m48s，两颗数字自相矛盾）。
           // ttftMs：块上 content_chunk 已结算则沿用；缺失（无 request_id 的旧流 /
           // chunk 缓冲时序）兜底用 llm_start → llm_end 差分。
-          const ttft = ab.ttftMs ?? (v.llmStartTs != null ? now - v.llmStartTs : undefined)
+          // ttftMs：块上 content_chunk 已结算则沿用；缺失时用这次调用的权威首字
+          //（harness 的 llm_end.ttft_ms / chunk 槽），最后才兜底 llm_start → llm_end 差分。
+          const ttft = ab.ttftMs ?? ttftMs ?? (v.llmStartTs != null ? now - v.llmStartTs : undefined)
           if (!ab.text) {
             // 纯工具调用轮：只有耗时/TTFT 有意义（没有正文行要展示指标）
             withThink[finalIdx] = { ...ab, ttftMs: ttft, durMs }

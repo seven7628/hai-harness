@@ -1300,6 +1300,30 @@ func TestReducerSubAgentStreaming(t *testing.T) {
 	}
 }
 
+// TestReducerTurnTTFTFromEvent 工具调用轮没有 chunk（reqState 里没有首字）：
+// 每轮指标必须退回 LLMEnd.TTFTMs —— 否则轮尾账的平均 TTFT 只覆盖末轮那条回答。
+func TestReducerTurnTTFTFromEvent(t *testing.T) {
+	r := NewViewReducer()
+	ts := time.Now().Add(-time.Minute)
+	mustApply(t, r, evAgentStart(t, "root-1", "", "主会话", "", ts))
+	mustApply(t, r, evLLMStart(t, "root-1", "q1", "m1", ts.Add(time.Second)))
+	mustApply(t, r, &events.LLMEnd{
+		RunId: "root-1", RequestId: "q1", Model: "m1",
+		FinishReason: core.FinishReasonToolCall,
+		ToolCalls:    []core.ToolCall{{Id: "c1", Name: "bash"}},
+		TTFTMs:       1234,
+		Timestamp:    ts.Add(3 * time.Second),
+		EventType:    events.LLMEndType,
+	})
+	cp := r.Snapshot()
+	if len(cp.Turns) != 1 || cp.Turns[0].TtftMs != 1234 {
+		t.Fatalf("turns = %+v, want TtftMs 1234（工具调用轮的首字由 llm_end 携带）", cp.Turns)
+	}
+	if as := blockByKind(t, cp, "assistant"); len(as) == 1 && as[0].TtftMs != 1234 {
+		t.Fatalf("assistant.TtftMs = %d, want 1234（同一份首字）", as[0].TtftMs)
+	}
+}
+
 // TestReducerMainRunAgentDurMs AgentEnd 结算主 run 最终 assistant 块的 AgentDurMs
 // （AgentStart→AgentEnd 总时长，供前端「Agent 总耗时」展示）。
 func TestReducerMainRunAgentDurMs(t *testing.T) {

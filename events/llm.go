@@ -34,6 +34,13 @@ type LLMEnd struct {
 
 	Usage *core.Usage `json:"usage"`
 
+	// TTFTMs 这次调用的首字耗时（LLMStart → 第一个**任意**增量：正文 / 思考 /
+	// 工具调用参数）。为什么必须由 harness 给（用户 2026-11 报障）：工具调用轮没有
+	// 正文/思考 chunk（增量不透传），客户端只看到 llm_end —— 那一轮的首字永远缺一段，
+	// 轮尾账的「平均 TTFT」于是只覆盖了最后那条回答，报出来的是单条的数。
+	// 0 = 没观测到首字（首字超时 / 被中断），如实缺省，不编。
+	TTFTMs int64 `json:"ttft_ms,omitempty"`
+
 	// 单次调用级标识（与运行级 AgentEnd 区分）
 	Model     string    `json:"model"`
 	RequestId string    `json:"request_id,omitempty"`

@@ -850,6 +850,68 @@ func TestRunStreamCollectAtToolRoundStart(t *testing.T) {
 	}
 }
 
+// TestLLMEndTTFTCoversToolRounds 工具调用轮的首字是 tool_call 增量（没有正文/思考 chunk），
+// 客户端根本看不见它 —— LLMEnd 必须带着 TTFT 下来，否则轮尾账的「平均 TTFT」只覆盖
+// 最后那条回答（用户 2026-11：4 次调用报出来的却是末轮一条的首字）。
+func TestLLMEndTTFTCoversToolRounds(t *testing.T) {
+	toolStart := time.Now().Add(-1500 * time.Millisecond)
+	p := &mockProvider{
+		rounds: []func(handler func(e provider.StreamEvent) error) error{
+			func(handler func(e provider.StreamEvent) error) error {
+				if err := handler(provider.LLMStartEvent{RequestId: "req-1", Model: "mock-model", Timestamp: toolStart}); err != nil {
+					return err
+				}
+				// 首字 = 工具调用参数增量：这一轮没有 content / reasoning
+				if err := handler(provider.LLMToolCallStartEvent{Id: "c1", Name: "echo"}); err != nil {
+					return err
+				}
+				return handler(provider.LLMEndEvent{
+					RequestId: "req-1", Model: "mock-model",
+					FinishReason: core.FinishReasonToolCall,
+					ToolCalls:    []core.ToolCall{{Id: "c1", Name: "echo", Arguments: `{"a":1}`}},
+					Usage:        core.Usage{Input: 10, Output: 5},
+				})
+			},
+			func(handler func(e provider.StreamEvent) error) error {
+				if err := handler(provider.LLMStartEvent{RequestId: "req-2", Model: "mock-model", Timestamp: time.Now()}); err != nil {
+					return err
+				}
+				time.Sleep(2 * time.Millisecond) // 首字 ≥1ms：TTFT 以毫秒记，0 是「没测到」
+				if err := handler(provider.LLMContentDeltaEvent{RequestId: "req-2", Delta: "done"}); err != nil {
+					return err
+				}
+				return handler(provider.LLMEndEvent{
+					RequestId: "req-2", Model: "mock-model", FinishReason: core.FinishReasonStop,
+					Content: "done", Usage: core.Usage{Input: 15, Output: 3},
+				})
+			},
+		},
+	}
+	engine := tools.NewToolEngine()
+	engine.RegisterTool(context.Background(), echoTool{})
+	loop := NewAgentLoop(WithProvider(p), WithToolEngine(engine), WithModel("mock-model"), WithMaxIterations(5))
+	handler, list := collectEvents()
+	ac := loop.Run(context.Background(), []core.Message{core.NewUserMessage(core.Content{Type: "text", Content: "hi"})}, handler)
+	if ac.Err != nil {
+		t.Fatalf("run failed: %v", ac.Err)
+	}
+	var ends []*events.LLMEnd
+	for _, e := range *list {
+		if le, ok := e.(*events.LLMEnd); ok {
+			ends = append(ends, le)
+		}
+	}
+	if len(ends) != 2 {
+		t.Fatalf("llm_end = %d, want 2", len(ends))
+	}
+	if ends[0].TTFTMs < 1000 || ends[0].TTFTMs > 60_000 {
+		t.Fatalf("工具调用轮必须有 TTFT（首字 = tool_call 增量），got %d", ends[0].TTFTMs)
+	}
+	if ends[1].TTFTMs <= 0 {
+		t.Fatalf("正文轮的 TTFT 也要有，got %d", ends[1].TTFTMs)
+	}
+}
+
 // TestChunkRequestId 验证 chunk 事件透传 RequestId（多轮运行时可区分轮次）。
 func TestChunkRequestId(t *testing.T) {
 	p := &mockProvider{

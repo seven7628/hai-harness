@@ -239,10 +239,15 @@ export function RuntimeLab() {
       </div>
 
       <div style={row}>
-        <span style={lab}>ledger · rest（4 facts + ended）/ hover(tap)（avg TTFT + LLM + tok/s）</span>
+        <span style={lab}>ledger · rest（4 facts + ended）/ hover(tap)（avg TTFT + LLM + tok/s）· tokens 悬停=每次调用</span>
         <Ledger calls={10} tokens={4746407} cacheRead={4731008} input={4736569}
-          wallMs={249000} ttftMs={3306} llmMs={118400} outputTokens={9838} endedAt={Date.now()} />
-        <Ledger calls={1} tokens={833719} cacheRead={827136} input={830616} wallMs={31000} ttftMs={1204} />
+          wallMs={249000} ttftMs={3306} ttftN={10} llmMs={118400} outputTokens={9838} endedAt={Date.now()}
+          perCall={[
+            { input: 471_000, output: 120, durMs: 6_200, ttftMs: 1_100 },
+            { input: 472_100, output: 640, durMs: 9_800, ttftMs: 2_050 },
+            { input: 473_400, output: 90, durMs: 4_100, ttftMs: 980 },
+          ]} />
+        <Ledger calls={1} tokens={833719} cacheRead={827136} input={830616} wallMs={31000} ttftMs={1204} ttftN={1} />
         <span style={{ font: '400 10px/1.4 var(--font-mono)', color: 'var(--ink-3)' }}>
           没有 TTFT / LLM / tok/s → 不渲染展开（宁缺勿造）；第二次调用是单次调用，标签就是 TTFT
         </span>

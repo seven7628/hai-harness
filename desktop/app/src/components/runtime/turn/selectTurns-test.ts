@@ -250,8 +250,35 @@ test('轮尾账：calls 数的是 LLM 调用，TTFT 取各次调用的平均', (
   assert.equal(u.calls, 3, 'calls = LLM 调用次数（2 个工具块 ≠ 3 次调用）')
   assert.equal(statsOfItems(turn.items).calls, 2, '工具次数仍按工具块计（轮头那行）')
   assert.equal(u.ttftMs, 1000, '(1200 + 800) / 2，缺首字的那次不进分母')
+  assert.equal(u.ttftN, 2, '平均覆盖了几次调用要能报出来（2 / 3）')
   assert.equal(u.llmMs, 9000, 'LLM 耗时 = 这几次调用各自的耗时之和')
   assert.equal(u.total, 6600, 'tokens = AgentStart→AgentEnd 的总量（Σ input + output）')
+  assert.equal(u.perCall.length, 3, '每次调用一行账（tokens 悬停明细）')
+  assert.deepEqual(u.perCall[0], { input: 1000, output: 100, durMs: 2000, ttftMs: 1200 })
+})
+
+// 工具调用轮的首字是 tool_call 增量（没有正文/思考 chunk）：以前客户端根本看不见它，
+// 「平均 TTFT」于是只覆盖最后那条回答。harness 现在把首字量好随 llm_end 下来（ttft_ms），
+// 平均值必须覆盖**每一次**调用 —— 用户 2026-11 的疑问「function_call 那一轮算进去了吗」。
+test('工具调用轮也有 TTFT：平均覆盖每一次调用（含 function_call 轮）', () => {
+  const blocks: MsgBlock[] = [
+    user(1),
+    withRun(tool(2), 'r1'),
+    withRun(assistant(3, '结论'), 'r1'),
+  ]
+  const turn = selectTurns(blocks)[0]
+  const u = turnUsage(turn, [
+    // 三轮回工具调用（无 chunk），一轮回答：首字全部由 harness 量到
+    metric('r1', 166_201, 140, 6340, 1150),
+    metric('r1', 166_545, 777, 38550, 26800),
+    metric('r1', 167_360, 74, 12300, 940),
+    metric('r1', 167_477, 155, 14640, 14060),
+  ])
+  assert.equal(u.calls, 4)
+  assert.equal(u.ttftN, 4, '4 次调用全部有首字 → 平均覆盖 4/4')
+  assert.equal(u.ttftMs, Math.round((1150 + 26800 + 940 + 14060) / 4), '平均是 4 次的首字均值（不是末轮的 14060）')
+  assert.equal(u.total, 668_729, '工具调用轮的 tokens 全部计入（与真实 session 的 669k 对齐）')
+  assert.equal(u.perCall.filter((c) => c.ttftMs).length, 4, '每行明细都带自己的首字')
 })
 
 test('轮尾账：ended 取这一段最后一次 AgentEnd 的时刻', () => {
