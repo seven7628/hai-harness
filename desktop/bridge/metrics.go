@@ -133,6 +133,19 @@ func costUsd(provider, model string, u core.Usage) float64 {
 	return cost
 }
 
+// listCostAt 聚合用的清单价（USD）：优先用行里存的 ListTotal（订阅端点由宿主在
+// ApplyUsageCost 时算好），旧行没有就按价目重算 —— 注意要**绕过**「上游实收优先」的
+// 短路，否则订阅端点的历史行永远是 0。
+func listCostAt(e MetricsEntry) float64 {
+	if e.Usage.Cost.ListTotal > 0 {
+		return float64(e.Usage.Cost.ListTotal) / 1e6
+	}
+	cp := e.Usage
+	cp.Cost = core.Cost{}
+	cost, _ := costUsdAt(e.Provider, e.Model, cp, e.Timestamp)
+	return cost
+}
+
 // listCostUsd 按**价目表**应付（USD）。上游实收为 0（订阅/额度端点）时它才有意义；
 // 没有 ListTotal 的旧行返回 0，调用方回落到实收（两者相等 = 没有差额）。
 func listCostUsd(u core.Usage) float64 { return float64(u.Cost.ListTotal) / 1e6 }
@@ -393,10 +406,11 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 		}
 		// 价表在聚合层：改价重算历史。rule 同时给「命中条件规则」计数用。
 		cost, rule := costUsdAt(e.Provider, e.Model, e.Usage, e.Timestamp)
-		// 清单价：上游自报实收时另存了一份 ListTotal（订阅端点 cost 恒 0）；旧行没有它 → 用重算值
-		listCost := cost
-		if e.Usage.Cost.ListTotal > 0 {
-			listCost = float64(e.Usage.Cost.ListTotal) / 1e6
+		// 清单价：上游自报实收时另存了一份 ListTotal（订阅端点 cost 恒 0）；旧行没有它 →
+		// 按价目重算一份（订阅端点的历史数据全是上游 0，不重算的话报表永远显示「没花钱」）
+		listCost := listCostAt(e)
+		if listCost <= 0 {
+			listCost = cost
 		}
 		// 行类型（2026-09-23）：失败尝试与成功调用分开计数 —— 调用数看 call，
 		// 重试浪费看 RetryCostUsd（拿不到用量的失败尝试也计数，只是成本为 0）。

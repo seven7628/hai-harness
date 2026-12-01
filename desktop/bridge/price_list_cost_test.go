@@ -2,6 +2,7 @@ package main
 
 import (
 	"testing"
+	"time"
 
 	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/provider"
@@ -81,5 +82,35 @@ func TestUpstreamChargedKeepsBothSame(t *testing.T) {
 	}
 	if u.Cost.ListTotal != 21_000 {
 		t.Fatalf("清单价应并行给出 21000, got %d", u.Cost.ListTotal)
+	}
+}
+
+// TestMetricsHistoricUpstreamZeroGetsListValue 历史行（没有 ListTotal 的旧数据）在报表里
+// 也要有清单价：订阅端点的旧行全是 upstream/Total=0，不按价目重算的话，用户翻历史
+// 只会看到「这辈子一分钱没花」。
+func TestMetricsHistoricUpstreamZeroGetsListValue(t *testing.T) {
+	assertNoUserPrices(t)
+	setUserPrice("opencodeqq", map[string]provider.ModelPrice{
+		"deepseek-v4.1-flash": {Input: 0.15, Output: 0.6},
+	})
+	t.Cleanup(func() { setUserPrice("opencodeqq", nil) })
+
+	s := testStore(t)
+	day := time.Date(2026, 11, 30, 10, 0, 0, 0, time.Local)
+	// 旧行：上游实收 0、没有 ListTotal（当时还没有这个概念）
+	mustRecord(t, s, day, "/ws", "s1", "opencodeqq", "deepseek-v4.1-flash", core.Usage{
+		Input: 100_000, Output: 10_000,
+		Cost: core.Cost{Total: 0, Priced: true, Source: core.CostSourceUpstream},
+	})
+	rep, err := s.Aggregate(MetricsQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Total.CostUsd != 0 {
+		t.Fatalf("实收应保持 0（账单事实）：%v", rep.Total.CostUsd)
+	}
+	// 100k×0.15 + 10k×0.6 = 0.021
+	if abs(rep.Total.ListCostUsd-0.021) > 1e-9 {
+		t.Fatalf("历史行的清单价 = %v, want 0.021", rep.Total.ListCostUsd)
 	}
 }
