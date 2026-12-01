@@ -144,7 +144,9 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 3. **无价 ≠ 免费；实收 ≠ 清单价。** 全 0 价保持 `Priced=false`（`explicit_zero` / `none`），
    任何管道都不得把它写成 0 元成本。上游自报金额时 `Cost.Total` 是**实收**，`Cost.ListTotal`
    是按价目表应付的**清单价**（订阅/额度端点如 OpenCode Zen Go 每笔实收 0，只剩一个 0 的话
-   用户配的价目等于白填；状态栏显示 `cost $0 ≈$3.28`，两个数各归各 —— 2026-11-30 报障）。
+   用户配的价目等于白填）。状态栏只显示**一个**数：实收 > 0 显示实收，实收为 0（配额内）
+   显示清单价，两者差异放 tooltip —— 2026-11-30 报障：「为什么是 cost $0 = $0.285，直接
+   $0.285 不行吗」。
 4. **定价有三个正交维度，必须分开建模。** ①**规模**（上下文阶梯：`PriceRule.Tier`，
    **整单改价**不是增量加价，阈值 `>=`，用总输入 `u.Input` 判）②**时机**（分时/限期：
    `PriceRule.Factor`）③**服务档位**（`when.service_tier`，只有请求真的用了才生效）。

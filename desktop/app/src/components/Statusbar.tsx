@@ -18,9 +18,11 @@ export default function Statusbar() {
   const ctxTokens = useAppStore(ctxTokensOf)
   const costUsd = useAppStore((s) => s.costUsd)
   const listCostUsd = useAppStore((s) => s.listCostUsd)
-  // 清单价 vs 实收：订阅/额度端点（OpenCode Zen Go 等）每笔实收 0，用户配的价目
-  // 只能体现在「按价目应付」上。两者相等 = 没有差额，不显示多余的数字。
-  const listDiff = listCostUsd > costUsd + 1e-9 ? listCostUsd : 0
+  // 只显示一个数字（用户 2026-11-30 拍板）：实收 > 0 就是实收；实收为 0（订阅/额度内）
+  // 显示**清单价** —— 否则这一栏对配额用户永远是 $0，配的价目等于白填。
+  // 两个数的区别放 tooltip，不占用 26px 的状态栏。
+  const shownCost = costUsd > 0 ? costUsd : listCostUsd
+  const costDiffers = Math.abs(listCostUsd - costUsd) > 1e-9
   const streaming = useAppStore((s) => s.streaming)
   const bridgeStatus = useAppStore((s) => s.bridgeStatus)
   const mode = useAppStore((s) => s.mode)
@@ -66,10 +68,9 @@ export default function Statusbar() {
       <span className="sb-ctx">ctx <span style={{ color: 'var(--running)' }}>{fmtTokens(ctxTokens ?? 0)}/{fmtTokens(window)}</span></span>
       <span
         className="sb-cost"
-        title={listDiff ? t('status.costList').replace('{paid}', fmtUsd(costUsd)).replace('{list}', fmtUsd(listDiff)) : undefined}
+        title={costDiffers ? t('status.costList').replace('{paid}', fmtUsd(costUsd)).replace('{list}', fmtUsd(listCostUsd)) : undefined}
       >
-        cost <span style={{ color: 'var(--warning)' }}>{fmtUsd(costUsd)}</span>
-        {listDiff > 0 && <span className="sb-list"> ≈{fmtUsd(listDiff)}</span>}
+        cost <span style={{ color: 'var(--warning)' }}>{fmtUsd(shownCost)}</span>
       </span>
       <span
         className={`status-git ${git.is_repo && git.clean ? 'clean' : ''}`}

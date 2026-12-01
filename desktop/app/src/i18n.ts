@@ -732,7 +732,7 @@ const zh: Record<string, string> = {
   'rp.maximized.close': '关闭右侧栏（回到会话）',
   'rp.maximized.restore': '还原（回到会话）',
   // 状态栏
-  'status.costList': '实收 {paid}（订阅/免费额度内）；按价目表应付 {list}。前者是账单上的钱，后者是这些 token 的清单价值。',
+  'status.costList': '这里显示的是「这些 token 值多少钱」：实际账单 {paid}（订阅/免费额度内），按你配的价目表应付 {list}。实收大于 0 时显示实收。',
   'status.cache': '缓存',
   'status.cacheTitle': '缓存命中 {hit} / 输入 {input}，写入 {write}（会话累计，与 in/out、total 同口径）',
   'status.cacheNow': '；当前上下文命中 {pct}%（最近一轮主 agent 调用）',
@@ -3186,7 +3186,7 @@ const en: Record<string, string> = {
   'rp.maximized.enter': 'Maximize (cover the session)',
   'rp.maximized.close': 'Close the right panel (back to session)',
   'rp.maximized.restore': 'Restore (back to session)',
-  'status.costList': 'Charged {paid} (covered by plan/credits); list value {list}. The first is what you were billed, the second what these tokens are worth at list price.',
+  'status.costList': 'Shows what these tokens are worth: actual charge {paid} (covered by plan/credits), list value {list}. When the actual charge is > 0, that is what you see.',
   'status.cache': 'Cache',
   'status.cacheTitle': 'cache hit {hit} / input {input}, written {write} (session total, same scope as in/out)',
   'status.cacheNow': '; current context hit {pct}% (latest main-agent call)',

@@ -390,13 +390,6 @@ body::before {
  * 900/760 实测 scrollHeight=30、640 实测 39（固定 26px 下溢出 4/13px）。
  * ≤900 先收诊断类读数（cache/ctx/cost），≤700 再收 in/out；
  * 剩下的段（run/turns/total/git/bridge）靠 min-width:0 + 省略号收尾。 */
-/* 清单价（≈）：与实收并列时只做次级提示 —— 主数字仍是「账单上的钱」。
-   用等宽 + 弱化色，避免被读成「第二个成本」。 */
-.statusbar .sb-list {
-  margin-left: 2px;
-  font-family: var(--font-mono);
-  color: var(--ink-3);
-}
 @media (max-width: 900px) {
   .statusbar { gap: 12px; }
   .statusbar .sb-cache,
