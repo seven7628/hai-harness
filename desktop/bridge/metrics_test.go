@@ -606,3 +606,39 @@ func TestMetricsPriceTableMirrorsRegistry(t *testing.T) {
 		}
 	}
 }
+
+// TestMetricsListCostVsCharged 订阅/额度端点（实收恒 0）的报表不能只有 0：
+// 「账单」与「清单价」两个数都要有，否则用户配的价目等于白填。
+func TestMetricsListCostVsCharged(t *testing.T) {
+	s := testStore(t)
+	day := time.Date(2026, 11, 30, 10, 0, 0, 0, time.Local)
+
+	// 上游自报实收 0 + 宿主按价目算出的清单价 3_280_000 µUSD（= $3.28）
+	mustRecord(t, s, day, "/ws", "s1", "opencode", "glm-5.1", core.Usage{
+		Input: 1000, Output: 100,
+		Cost: core.Cost{Total: 0, ListTotal: 3_280_000, Priced: true, Source: core.CostSourceUpstream},
+	})
+	// 本地折算（无上游金额）：两者相等
+	mustRecord(t, s, day, "/ws", "s1", "opencode", "glm-5.1", core.Usage{
+		Input: 1000, Output: 100,
+		Cost: core.Cost{Total: 200_000, ListTotal: 200_000, Priced: true, Source: core.CostSourceOverride},
+	})
+
+	rep, err := s.Aggregate(MetricsQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if abs(rep.Total.CostUsd-0.2) > 1e-9 {
+		t.Fatalf("实收合计 = %v, want 0.2（订阅那笔实收 0）", rep.Total.CostUsd)
+	}
+	if abs(rep.Total.ListCostUsd-3.48) > 1e-9 {
+		t.Fatalf("清单价合计 = %v, want 3.48（3.28 + 0.2）", rep.Total.ListCostUsd)
+	}
+	if abs(rep.Stats.ListCostUsd-3.48) > 1e-9 {
+		t.Fatalf("Stats.ListCostUsd = %v, want 3.48", rep.Stats.ListCostUsd)
+	}
+	// 分模型同样带（展示层据此标「该模型实收低于清单价」）
+	if len(rep.ByModel) != 1 || abs(rep.ByModel[0].ListCostUsd-3.48) > 1e-9 {
+		t.Fatalf("ByModel.ListCostUsd 缺失: %+v", rep.ByModel)
+	}
+}

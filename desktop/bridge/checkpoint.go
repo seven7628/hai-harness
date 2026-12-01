@@ -622,6 +622,7 @@ func (bs *bridgeSession) observe(e events.Event) {
 		if ev.Usage != nil {
 			// 与 emit 现有打标同表：单次 cost 随 turn 落 checkpoint
 			meta.CostUSD = costUsd(prov, ev.Model, *ev.Usage)
+			meta.ListCostUSD = listCostUsd(*ev.Usage)
 		}
 	case *events.ToolResponse:
 		if todoResponseCarriesSnapshot(ev) {

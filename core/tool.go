@@ -343,7 +343,7 @@ func addDetails(a, b *UsageDetails) *UsageDetails {
 // 因此聚合结果恒为零值 —— 需要「这一笔有没有价」看单轮 Usage.Cost（metrics 按行统计）。
 func (c Cost) Add(v Cost) Cost {
 	empty := c.Input == 0 && c.Output == 0 && c.Reasoning == 0 && c.CacheRead == 0 &&
-		c.CacheWrite == 0 && c.Total == 0 && !c.Priced && c.Source == ""
+		c.CacheWrite == 0 && c.Total == 0 && c.ListTotal == 0 && !c.Priced && c.Source == ""
 	if empty {
 		return v // 首次累加：保留 Priced/Source（零值 AND 会把有价抹成无价）
 	}
@@ -359,6 +359,7 @@ func (c Cost) Add(v Cost) Cost {
 	c.CacheRead += v.CacheRead
 	c.CacheWrite += v.CacheWrite
 	c.Total += v.Total
+	c.ListTotal += v.ListTotal
 	c.Priced = priced
 	c.Source = source
 	return c
@@ -425,6 +426,13 @@ type Cost struct {
 	// Source 价表来源（CostSource* 常量）。explicit_zero = 价表有条目但价全 0
 	//（内置数据里 68 个模型如此，真实语义是「价源未收录/未知价」，不是免费）。
 	Source string `json:"Source,omitempty"`
+	// ListTotal 按**价目表**应付的金额（µUSD）：与 Total 同时存在、含义不同。
+	//   - Total 是**实收**（上游自报优先）；
+	//   - ListTotal 是「如果按 list price 付费」的估算。
+	// 为什么需要两个：订阅/额度端点（OpenCode Zen 的 Go 计划等）每笔都回 cost=0，
+	// 只剩一个 0 的话用户配的价目等于白填、报表里所有调用都「免费」。
+	// 本地价目折算时两者相等（同一笔钱，没有估算/实收之分）。
+	ListTotal int64 `json:"ListTotal,omitempty"`
 	// Rule 本轮命中的定价规则摘要（"tier≥272000" / "×2" / "tier≥272000 + ×2"）。
 	// 空 = 只用了基础价。用途：报表/UI 回答「这一笔为什么是这个价」——
 	// Source 只说价从哪来，说不了用了哪一档。

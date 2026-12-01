@@ -920,6 +920,11 @@ func (bs *bridgeSession) emit(e events.Event) {
 				})
 			}
 			extras = map[string]any{"cost_usd": costUSD}
+			// 清单价（按价目表应付）与实收不同时才下发：订阅/额度端点每笔实收 0，
+			// 前端据此显示「≈$x」，而不是让用户以为自己配的价目没生效。
+			if list := listCostUsd(*ev.Usage); list > costUSD {
+				extras["list_cost_usd"] = list
+			}
 		}
 	case *events.LLMStart:
 		// 一次 LLM 调用 = 一段草稿（场景2b）：新 RequestId → 新 message_id。

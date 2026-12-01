@@ -102,8 +102,11 @@ type Checkpoint struct {
 
 	// usage / cost_usd 是当前 clear generation 的展示累计（clear 后归零）；
 	// lifetime_usage / lifetime_cost_usd 是跨 generation 的对账值（clear 不清）。
-	Usage           Usage   `json:"usage"`
-	CostUSD         float64 `json:"cost_usd"`
+	Usage   Usage   `json:"usage"`
+	CostUSD float64 `json:"cost_usd"`
+	// ListCostUSD 按价目表应付的累计（USD）。与 CostUSD 相等 = 没有订阅/免费额度；
+	// 不等 = 实收被计划覆盖，差额是「清单价」。
+	ListCostUSD     float64 `json:"list_cost_usd"`
 	LifetimeUsage   Usage   `json:"lifetime_usage"`
 	LifetimeCostUSD float64 `json:"lifetime_cost_usd"`
 
@@ -565,7 +568,10 @@ type Diagnostic struct {
 type EventMeta struct {
 	Provider string
 	CostUSD  float64
-	Todos    []TodoItem
+	// ListCostUSD 按价目表应付（> CostUSD 时才由宿主填）。订阅/额度端点每笔实收 0，
+	// 这个数回答「这些 token 按清单价值多少」。
+	ListCostUSD float64
+	Todos       []TodoItem
 }
 
 // ---------------------------------------------------------------------------
@@ -692,7 +698,9 @@ type ViewReducer struct {
 	lifetime     Usage
 	costUSD      float64
 	lifetimeCost float64
-	todos        []TodoItem
+	// listCost 按价目表应付的累计（见 EventMeta.ListCostUSD）
+	listCost float64
+	todos    []TodoItem
 	// pendingQuestions 待答的 ask_user 批次（checkpoint 镜像，见 PendingQuestion 注释）。
 	pendingQuestions []PendingQuestion
 	lastRun          *LastRun
@@ -1049,6 +1057,7 @@ func (r *ViewReducer) snapshotForEncodeLocked() *Checkpoint {
 		TurnsTotal:         r.turnsTotal,
 		Usage:              r.usage,
 		CostUSD:            r.costUSD,
+		ListCostUSD:        r.listCost,
 		LifetimeUsage:      r.lifetime,
 		LifetimeCostUSD:    r.lifetimeCost,
 		Todos:              cloneTodos(r.todos),
@@ -1139,6 +1148,7 @@ func (r *ViewReducer) snapshotLockedMode(deep bool) *Checkpoint {
 		TurnsTotal:         r.turnsTotal,
 		Usage:              r.usage,
 		CostUSD:            r.costUSD,
+		ListCostUSD:        r.listCost,
 		LifetimeUsage:      r.lifetime,
 		LifetimeCostUSD:    r.lifetimeCost,
 		Todos:              cloneTodos(r.todos),
@@ -1710,6 +1720,7 @@ func (r *ViewReducer) restore(cp *Checkpoint, takeOwnership bool) error {
 	r.lifetime = cp.LifetimeUsage
 	r.costUSD = cp.CostUSD
 	r.lifetimeCost = cp.LifetimeCostUSD
+	r.listCost = cp.ListCostUSD
 	r.todos = cloneTodos(cp.Todos)
 	r.ctxTokens = cp.CtxTokens
 	r.ctxTokensEst = cp.CtxTokensEstimated
@@ -2309,6 +2320,16 @@ func (r *ViewReducer) applyLLMEndLocked(e *events.LLMEnd, meta EventMeta) {
 	}
 	r.costUSD += cost
 	r.lifetimeCost += cost
+	// 清单价：优先宿主注解；重放（EventMeta 只有 Provider）时从 usage 自带的
+	// ListTotal 取回 —— 否则 record 重建后历史轮次的「≈」会整段消失。
+	listCost := meta.ListCostUSD
+	if listCost <= 0 {
+		listCost = listCostUsd(u)
+	}
+	if listCost <= 0 {
+		listCost = cost
+	}
+	r.listCost += listCost
 
 	turn := Turn{
 		Model: e.Model, Input: agg.Input, Output: agg.Output,

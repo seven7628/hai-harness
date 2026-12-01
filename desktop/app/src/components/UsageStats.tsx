@@ -146,9 +146,15 @@ export default function UsageStats() {
             <StatCard
               value={fmtCost(stats!.TotalCostUsd)}
               label={t('usage.card.cost')}
-              hint={t('usage.card.costHint')
-                .replace('{sessions}', String(stats!.Sessions))
-                .replace('{days}', String(stats!.ActiveDays))}
+              hint={
+                t('usage.card.costHint')
+                  .replace('{sessions}', String(stats!.Sessions))
+                  .replace('{days}', String(stats!.ActiveDays)) +
+                // 订阅/额度端点实收恒 0：清单价才是「这些 token 值多少钱」，不说就永远看着像没花钱
+                ((stats!.ListCostUsd ?? 0) > stats!.TotalCostUsd + 1e-9
+                  ? t('usage.card.listCost').replace('{list}', fmtCost(stats!.ListCostUsd ?? 0))
+                  : '')
+              }
             />
             {unpriced && (
               <StatCard

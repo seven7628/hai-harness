@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seven7628/hai-harness/core"
 )
@@ -207,7 +208,10 @@ func TestWrapUpstreamCostClientNilAndIdempotent(t *testing.T) {
 // TestApplyUsageCost 计费口径的唯一入口：上游有值用它、没有回退价表、上游报 0 不回退。
 func TestApplyUsageCost(t *testing.T) {
 	reg := NewRegistry()
-	const prov, model = "deepseek", "deepseek-v4-flash"
+	// 刻意选**没有条件规则**的模型：ApplyUsageCost 内部按 time.Now() 展开分时倍率
+	//（DeepSeek 直连工作日 01–04 / 06–10 UTC ×2），用 deepseek 的话这条用例在峰值时段
+	// 会凭空翻倍 —— 一条随钟点变红的测试比没有测试更糟（2026-12-01 实测踩到）。
+	const prov, model = "opencode", "glm-5.1"
 
 	// ① 价表本身有价（否则「回退」这一支测不出来）
 	price, ok := reg.PriceFor(prov, model)
@@ -329,5 +333,56 @@ func TestOpenAIProviderStreamFallsBackWithoutUpstreamCost(t *testing.T) {
 	}
 	if end.Usage.Cost.Total <= 0 {
 		t.Fatalf("应回退价表算出正数成本，got %+v", end.Usage.Cost)
+	}
+}
+
+// TestApplyUsageCostUpstreamZeroKeepsListValue 上游报 0（订阅/额度端点）时，实收仍是 0，
+// 但**同时**要给出按价目表应付的金额。
+//
+// 为什么：OpenCode Zen 的 Go 计划是配额制，每笔 cost 恒 0。只剩一个 0 的话，用户在
+// Provider 面板里配的价目等于白填、报表里所有调用都「免费」——而这正是 2026-11-30
+// 的报障（「确认了有定价，为什么还是 cost=0」）。两个数各归各：Total 是账单，ListTotal
+// 是清单价。
+func TestApplyUsageCostUpstreamZeroKeepsListValue(t *testing.T) {
+	reg := NewRegistry()
+	const prov, model = "opencode", "glm-5.1"
+	price, ok := reg.PriceFor(prov, model)
+	if !ok {
+		t.Fatalf("前置条件：%s/%s 应有内置价", prov, model)
+	}
+	u := &core.Usage{Input: 1000, Output: 100}
+	up := NewUpstreamCost()
+	up.SetMicro(0) // 订阅内：上游明确说这一笔没扣钱
+	reg.ApplyUsageCost(prov, model, u, up)
+
+	if u.Cost.Source != core.CostSourceUpstream || u.Cost.Total != 0 {
+		t.Fatalf("实收应保持 0 且标 upstream：%+v", u.Cost)
+	}
+	want := int64(1000*price.Input + 100*price.Output)
+	if u.Cost.ListTotal != want {
+		t.Fatalf("ListTotal = %d, want %d（按价目表应付）", u.Cost.ListTotal, want)
+	}
+	// 四段仍不拆（上游只报总额；拆段等于用估算冒充实收）
+	if u.Cost.Input != 0 || u.Cost.Output != 0 {
+		t.Fatalf("上游只报总额时不拆段：%+v", u.Cost)
+	}
+
+	// 没有价目的模型：ListTotal 保持 0（不凭空造一个数）
+	u2 := &core.Usage{Input: 1000, Output: 100}
+	up2 := NewUpstreamCost()
+	up2.SetMicro(0)
+	reg.ApplyUsageCost("unknown-provider", "unknown-model", u2, up2)
+	if u2.Cost.ListTotal != 0 {
+		t.Fatalf("无价目时 ListTotal 应为 0, got %d", u2.Cost.ListTotal)
+	}
+}
+
+// TestFillUsageCostSetsListEqualTotal 本地价目折算时两者相等（没有实收/清单之分）。
+func TestFillUsageCostSetsListEqualTotal(t *testing.T) {
+	reg := NewRegistry()
+	u := &core.Usage{Input: 1000, Output: 100}
+	reg.FillUsageCostAt("opencode", "glm-5.1", u, time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC), "")
+	if u.Cost.Total == 0 || u.Cost.ListTotal != u.Cost.Total {
+		t.Fatalf("本地折算应 Total == ListTotal 且非 0：%+v", u.Cost)
 	}
 }

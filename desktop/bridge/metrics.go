@@ -133,6 +133,10 @@ func costUsd(provider, model string, u core.Usage) float64 {
 	return cost
 }
 
+// listCostUsd 按**价目表**应付（USD）。上游实收为 0（订阅/额度端点）时它才有意义；
+// 没有 ListTotal 的旧行返回 0，调用方回落到实收（两者相等 = 没有差额）。
+func listCostUsd(u core.Usage) float64 { return float64(u.Cost.ListTotal) / 1e6 }
+
 // costUsdAt 同 costUsd，但**知道请求时刻**时按两阶段求值（规模选档 → 分时/档位倍率），
 // 与 FillUsageCostAt 走同一条数学；同时返回命中的规则名（空 = 基础价）。
 //
@@ -221,6 +225,10 @@ type Totals struct {
 	// 用途：区分「5m 短缓存」与「1h 长缓存」的写入规模（成本差异在价表侧，统一设计后置）。
 	CacheWrite1h int64
 	CostUsd      float64
+	// ListCostUsd 按**价目表**应付的金额（USD）。与 CostUsd 不同时才值得看：
+	// 订阅/额度端点（OpenCode Zen Go 等）每笔上游 cost=0，CostUsd 全 0，而 ListCostUsd
+	// 给出「这些 token 按清单价值多少钱」。没有 ListTotal 的旧行回落到 CostUsd。
+	ListCostUsd float64
 	// UnpricedCalls 本组里**无可用价**的调用数（Cost.Priced=false 且非旧行）：成本为 0 是
 	// 「不知道花了多少」而非免费 —— 展示层据此标注该组成本偏低（如某模型未收录价）。
 	UnpricedCalls int64
@@ -258,7 +266,8 @@ type DayModelTotals struct {
 // ——统计是要看「总量/连续性」的，跟随 7/30 天窗口会变成另一个指标。
 type MetricsStats struct {
 	TotalTokens   int64   // 累计 token（Input+Output）
-	TotalCostUsd  float64 // 累计成本（USD，价表现算）
+	TotalCostUsd  float64 // 累计成本（USD，实收优先）
+	ListCostUsd   float64 // 累计清单价（USD；与 TotalCostUsd 相等时说明没有订阅/免费额度）
 	PeakDayTokens int64   // 单日峰值 token
 	PeakDay       string  // 峰值日（YYYY-MM-DD）
 	LongestChatMs int64   // 最长会话跨度（毫秒，首尾记录时间差）
@@ -384,6 +393,11 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 		}
 		// 价表在聚合层：改价重算历史。rule 同时给「命中条件规则」计数用。
 		cost, rule := costUsdAt(e.Provider, e.Model, e.Usage, e.Timestamp)
+		// 清单价：上游自报实收时另存了一份 ListTotal（订阅端点 cost 恒 0）；旧行没有它 → 用重算值
+		listCost := cost
+		if e.Usage.Cost.ListTotal > 0 {
+			listCost = float64(e.Usage.Cost.ListTotal) / 1e6
+		}
 		// 行类型（2026-09-23）：失败尝试与成功调用分开计数 —— 调用数看 call，
 		// 重试浪费看 RetryCostUsd（拿不到用量的失败尝试也计数，只是成本为 0）。
 		if e.Kind == MetricsKindAttemptFailed {
@@ -416,6 +430,7 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 		allDays[day] += e.Usage.Input + e.Usage.Output
 		stats.TotalTokens += e.Usage.Input + e.Usage.Output
 		stats.TotalCostUsd += cost
+		stats.ListCostUsd += listCost
 		if e.SessionID != "" {
 			if lo, ok := spanLo[e.SessionID]; !ok || e.Timestamp.Before(lo) {
 				spanLo[e.SessionID] = e.Timestamp
@@ -438,6 +453,7 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 		rep.Total.CacheWrite += e.Usage.CacheWrite
 		rep.Total.CacheWrite1h += e.Usage.CacheWrite1h
 		rep.Total.CostUsd += cost
+		rep.Total.ListCostUsd += listCost
 		if unpriced {
 			rep.Total.UnpricedCalls++
 		}
@@ -460,6 +476,7 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 			g.CacheWrite += e.Usage.CacheWrite
 			g.CacheWrite1h += e.Usage.CacheWrite1h
 			g.CostUsd += cost
+			g.ListCostUsd += listCost
 			if unpriced {
 				g.UnpricedCalls++
 			}
@@ -487,6 +504,7 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 		dg.CacheWrite += e.Usage.CacheWrite
 		dg.CacheWrite1h += e.Usage.CacheWrite1h
 		dg.CostUsd += cost
+		dg.ListCostUsd += listCost
 		if unpriced {
 			dg.UnpricedCalls++
 		}

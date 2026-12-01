@@ -855,6 +855,8 @@ func (r *Registry) FillUsageCostAt(provider, model string, u *core.Usage, at tim
 		Priced:     true,
 		Source:     source,
 		Rule:       ruleNote,
+		// 本地价目折算：应收 = 实收（ListTotal 在函数尾部与 Total 对齐；区别只在
+		// 「上游自报」那条路径上产生，见 ApplyUsageCost）
 	}
 	// 输出段：思考有**独立价**时按 token 拆分（Output 价只作用于正文），否则整段同价。
 	// 两种情况下 Total 都只加一次 Output 段 —— 思考的钱已经在里面。
@@ -872,6 +874,8 @@ func (r *Registry) FillUsageCostAt(provider, model string, u *core.Usage, at tim
 		u.Cost.Reasoning = int64(float64(u.Reasoning) * p.Output)
 	}
 	u.Cost.Total = u.Cost.Input + u.Cost.CacheRead + u.Cost.CacheWrite + u.Cost.Output
+	// 本地折算：价目应付 = 应收（上游自报那条路径会另填 ListTotal 做对照）
+	u.Cost.ListTotal = u.Cost.Total
 }
 
 // ── 价表归一兜底 ─────────────────────────────────────────────────────────────

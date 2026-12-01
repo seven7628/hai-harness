@@ -6256,6 +6256,8 @@ function mockMetricsReport(from: string): Record<string, unknown> {
     Stats: {
       TotalTokens: totalIn + totalOut,
       TotalCostUsd: totalCost,
+      // 清单价（按价目表应付）：mock 造出「实收 < 清单价」的差额，等价于订阅/额度端点
+      ListCostUsd: Math.round(totalCost * 1.35 * 100) / 100,
       PeakDayTokens: peak.total,
       PeakDay: peak.key,
       LongestChatMs: 4 * 3600e3 + 12 * 60e3, // 4h12m（示例会话跨度）

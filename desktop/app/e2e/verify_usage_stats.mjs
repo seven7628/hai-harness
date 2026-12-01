@@ -286,6 +286,15 @@ try {
     assert(titles[7].includes(topRuled.Key), `档位卡 title 含主要来源模型 ${topRuled.Key}`)
     assert(titles[7].includes(`(${topRuled.RuledCalls})`), `档位卡 title 含档位调用数 ${topRuled.RuledCalls}`)
   }
+  // 成本卡：订阅/额度端点实收恒 0，清单价（ListCostUsd）必须在 hint 里说出来，
+  // 否则用户只看到一个 0，会以为「配的价目没生效」（2026-11-30 报障）。
+  if ((st.ListCostUsd ?? 0) > st.TotalCostUsd + 1e-9) {
+    const costTitle = titles[5]
+    assert(costTitle.includes('按价目表应付'), `成本卡 hint 应给出清单价: ${costTitle}`)
+    assert(/\$[0-9]/.test(costTitle), `清单价应是金额形式: ${costTitle}`)
+  } else {
+    throw new Error('mock 应造出「实收 < 清单价」的差额（ListCostUsd）')
+  }
   const peakRatio = st.PeakDayTokens / Math.max(1, st.TotalTokens)
   assert(peakRatio > 0 && peakRatio <= 1, '峰值 ≤ 累计（口径自洽）')
 

@@ -288,6 +288,9 @@ export interface CheckpointView {
   turns: CheckpointTurn[]
   usage: CheckpointUsage
   cost_usd: number
+  // list_cost_usd 会话累计**清单价**（按价目表应付）：订阅/额度端点实收恒 0，
+  // 这个数才是「这些 token 值多少钱」。旧记录缺字段 → 与 cost_usd 相等。
+  list_cost_usd?: number
   lifetime_usage?: CheckpointUsage
   lifetime_cost_usd?: number
   todos?: CheckpointTodo[]

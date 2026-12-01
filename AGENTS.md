@@ -141,8 +141,10 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
    `refresh_prices {source:"modelsdev:<id>"}` 钉死。
 2. **`/models` 的自描述字段一次全接。** 只解 `id` 会把「新模型落地即带价 + 真实窗口/上限/模态」
    丢掉（`provider/model_catalog.go`）。价源不可达时端点仍可能是权威价源。
-3. **无价 ≠ 免费。** 全 0 价保持 `Priced=false`（`explicit_zero` / `none`），任何管道都不得把
-   它写成 0 元成本。
+3. **无价 ≠ 免费；实收 ≠ 清单价。** 全 0 价保持 `Priced=false`（`explicit_zero` / `none`），
+   任何管道都不得把它写成 0 元成本。上游自报金额时 `Cost.Total` 是**实收**，`Cost.ListTotal`
+   是按价目表应付的**清单价**（订阅/额度端点如 OpenCode Zen Go 每笔实收 0，只剩一个 0 的话
+   用户配的价目等于白填；状态栏显示 `cost $0 ≈$3.28`，两个数各归各 —— 2026-11-30 报障）。
 4. **定价有三个正交维度，必须分开建模。** ①**规模**（上下文阶梯：`PriceRule.Tier`，
    **整单改价**不是增量加价，阈值 `>=`，用总输入 `u.Input` 判）②**时机**（分时/限期：
    `PriceRule.Factor`）③**服务档位**（`when.service_tier`，只有请求真的用了才生效）。

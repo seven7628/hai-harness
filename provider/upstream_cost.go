@@ -305,6 +305,19 @@ func WrapUpstreamCostClient(c *http.Client) *http.Client {
 //
 // 只在四处调用（三协议、成功与失败路径各自收口）：openai chat-completions、responses、
 // anthropic。改口径只改这里。
+// estimateCost 按价目表估算「如果按 list price 付费」的金额（µUSD）。
+// 上游自报金额时仍需要它：实收为 0（订阅/额度端点）不代表这笔没有价值 ——
+// 用户配的价目就是想看「这些 token 值多少钱」。
+func (r *Registry) estimateCost(provider, model string, u *core.Usage, tier string) (int64, bool) {
+	cp := *u
+	cp.Cost = core.Cost{}
+	r.FillUsageCostAt(provider, model, &cp, time.Now(), tier)
+	if !cp.Cost.Priced || cp.Cost.Total <= 0 {
+		return 0, false
+	}
+	return cp.Cost.Total, true
+}
+
 func (r *Registry) ApplyUsageCost(provider, model string, u *core.Usage, up *UpstreamCost) {
 	if u == nil {
 		return
@@ -313,6 +326,12 @@ func (r *Registry) ApplyUsageCost(provider, model string, u *core.Usage, up *Ups
 		// 只填 Total：上游报的是「这一笔一共扣了多少」，多数不给维度拆分，
 		// 按价表反推四段等于用估算冒充实收（见 core.CostSourceUpstream 注释）。
 		u.Cost = core.Cost{Total: micro, Priced: true, Source: core.CostSourceUpstream}
+		// 同时给「按价目表应付」的估算：订阅/额度端点（OpenCode Zen Go 等）每笔都回
+		// cost=0，只剩一个 0 的话用户配的价目等于白填，报表里所有调用都「免费」。
+		// 两个数各归各：Total 是实收（可能 0），ListTotal 是清单价。
+		if est, ok := r.estimateCost(provider, model, u, up.ServiceTier()); ok {
+			u.Cost.ListTotal = est
+		}
 		return
 	}
 	// 档位参与计费：端点的倍率规则只在**本轮真的用了该档位**时才命中

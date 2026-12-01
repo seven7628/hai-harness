@@ -248,6 +248,8 @@ export interface MetricsTotals {
   CacheWrite: number // 写入缓存量（Anthropic cache_creation；其余端点 0）
   CacheWrite1h?: number // ⊆ CacheWrite：1h extended TTL 写入量（Anthropic 专用）
   CostUsd: number
+  // ListCostUsd 按价目表应付（USD）：订阅/额度端点的实收恒 0，差额在这里。
+  ListCostUsd?: number
   // UnpricedCalls 本组无可用价的调用数（Cost.Priced=false 且非旧行）：成本 0 是
   // 「不知道花了多少」而非免费 —— 展示层据此标注该组成本偏低（如某模型未收录价）。
   UnpricedCalls?: number
@@ -272,6 +274,8 @@ export interface MetricsDayModelGroup extends MetricsTotals {
 export interface MetricsStats {
   TotalTokens: number
   TotalCostUsd: number
+  // ListCostUsd 累计清单价（USD）；与 TotalCostUsd 不等时说明实收被计划覆盖。
+  ListCostUsd?: number
   PeakDayTokens: number
   PeakDay: string
   LongestChatMs: number
@@ -1310,7 +1314,10 @@ export interface SessionView {
   gitHasMore?: boolean // 会话级历史分页：是否还有更多
   gitHistLoading?: boolean // 会话级历史加载中（「加载更多」防连点）
   turns: TurnMetric[] // 每轮指标（llm_end 一条；Composer 命中率/状态栏数据源）
-  costUsd: number     // 会话累计成本（桥按价表打标累加）
+  costUsd: number     // 会话累计成本（实收优先：上游自报；订阅端点恒 0）
+  // listCostUsd 会话累计**清单价**（按价目表应付）。与 costUsd 不等时说明实收被
+  // 订阅/免费额度覆盖了 —— 状态栏显示「≈」的那个数，也是用户配了价目后想看的东西。
+  listCostUsd: number
   ttftMs?: number
   llmStartTs?: number
   // 本 LLM 轮起始时刻，**按 run_id 分槽**（key = run_id；无 run_id 的旧流落 ''）。
@@ -1462,6 +1469,7 @@ function emptyView(): SessionView {
     gitError: undefined,
     turns: [],
     costUsd: 0,
+    listCostUsd: 0,
     toolStartTs: {},
     streaming: false,
     runEnded: true, // 空会话没有在跑的 run → 已结算
@@ -1587,6 +1595,7 @@ function topViewFields(s: AppState): Partial<SessionView> {
     usage: s.usage,
     turns: s.turns,
     costUsd: s.costUsd,
+    listCostUsd: s.listCostUsd,
     ttftMs: s.ttftMs,
     llmStartTs: s.llmStartTs,
     turnStartTs: s.turnStartTs,
@@ -3485,6 +3494,7 @@ export interface AppState {
   pendingQueueError?: string // 顶层镜像：暂存队列推送失败原因
   turns: TurnMetric[]
   costUsd: number
+  listCostUsd: number
   // —— Git 状态（会话级镜像 + 工作区级探测）——
   // 会话级：git_snapshot 响应写入活跃会话 view，经 viewFields 镜像顶层（组件读顶层零改动）。
   // 工作区级（wsGit*）：loadWsGit 不依赖会话 —— 添加/切换工作区、启动水合时自动探测，
@@ -7231,6 +7241,9 @@ export function dispatchEvent(raw: AnyEvent): void {
         const turnStarted = v.turnStartTs?.[key]
         const durMs = turnStarted != null ? now - turnStarted : undefined
         const cost = typeof raw.cost_usd === 'number' ? raw.cost_usd : 0
+        // 清单价（按价目表应付）：订阅/额度端点实收恒 0，桥只在「与实收不同」时下发。
+        // 缺字段 = 与实收相等（本地价目折算），不是「不知道」。
+        const listCost = typeof raw.list_cost_usd === 'number' ? raw.list_cost_usd : cost
         const turn: TurnMetric = {
           model: String(raw.model || ''),
           input: ru.Input ?? 0,
@@ -7247,6 +7260,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         }
         const turns = [...v.turns, turn]
         const costUsd = v.costUsd + cost
+        const listCostUsd = v.listCostUsd + listCost
         const reqBlock = { ...v.reqBlock }
         if (raw.request_id) delete reqBlock[String(raw.request_id)]
         // 清本 run 的轮起点（只清自己那格；子 run 结束不得动主 run 正在计时的轮）
@@ -7290,7 +7304,7 @@ export function dispatchEvent(raw: AnyEvent): void {
               },
             }
           }
-          return setView(s, sid, { ...v, blocks, reqBlock, usage: g, turns, costUsd, turnStartTs, thinkStartTs, turnThinkMs, turnTtft })
+          return setView(s, sid, { ...v, blocks, reqBlock, usage: g, turns, costUsd, listCostUsd, turnStartTs, thinkStartTs, turnThinkMs, turnTtft })
         }
         const bid = raw.request_id ? v.reqBlock[String(raw.request_id)] : v.lastLLMBlockId
         const idx = bid != null ? blocks.findIndex((b) => b.id === bid) : -1
@@ -7489,6 +7503,7 @@ export function dispatchEvent(raw: AnyEvent): void {
             turns,
             turnStartTs,
             costUsd: v.costUsd + attemptCost, // 子 agent 的重试浪费同样进会话成本（与 llm_end 同口径）
+            listCostUsd: v.listCostUsd + attemptCost,
           })
           return { ...upd, busySids: busySidsFromViews(upd.views) }
         }
@@ -7521,6 +7536,7 @@ export function dispatchEvent(raw: AnyEvent): void {
           turns,
           turnStartTs,
           costUsd: v.costUsd + attemptCost, // 失败尝试的已产生成本计入会话累计（重试浪费不丢）
+          listCostUsd: v.listCostUsd + attemptCost,
           blocks: upsertErrorAt(v, blocks, text, {
             ts: evTs(raw) ?? Date.now(),
             retrying: willRetry && !isContextExceeded,
@@ -10105,6 +10121,8 @@ function checkpointToView(cp: CheckpointView): SessionView {
       ...(t.reasoning_summarized === true ? { reasoningSummarized: true } : {}),
     })),
     costUsd: cp.cost_usd ?? 0,
+    // 清单价：旧 checkpoint 没有这个字段 → 与实收相等（当时也没有订阅差额的概念）
+    listCostUsd: cp.list_cost_usd ?? cp.cost_usd ?? 0,
   }
 }
 
@@ -10820,6 +10838,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   ctxTokensEstimated: undefined,
   turns: [],
   costUsd: 0,
+  listCostUsd: 0,
   toolStartTs: {},
   streaming: false,
   pendingQueue: [],

@@ -17,6 +17,10 @@ export default function Statusbar() {
   // 上下文读数跟着「正在看谁」走（聚焦子智能体 = 那个 run 自己的分子/分母）
   const ctxTokens = useAppStore(ctxTokensOf)
   const costUsd = useAppStore((s) => s.costUsd)
+  const listCostUsd = useAppStore((s) => s.listCostUsd)
+  // 清单价 vs 实收：订阅/额度端点（OpenCode Zen Go 等）每笔实收 0，用户配的价目
+  // 只能体现在「按价目应付」上。两者相等 = 没有差额，不显示多余的数字。
+  const listDiff = listCostUsd > costUsd + 1e-9 ? listCostUsd : 0
   const streaming = useAppStore((s) => s.streaming)
   const bridgeStatus = useAppStore((s) => s.bridgeStatus)
   const mode = useAppStore((s) => s.mode)
@@ -60,7 +64,13 @@ export default function Statusbar() {
       <span className="sb-total">total <span className="mono">{fmtTokens(totalTokens)}</span></span>
       <span className="sb-cache" title={cacheTitle}>{t('status.cache')} <span style={{ color: 'var(--success)' }}>{hit.pct != null ? cachePct + '%' : cachePct}</span></span>
       <span className="sb-ctx">ctx <span style={{ color: 'var(--running)' }}>{fmtTokens(ctxTokens ?? 0)}/{fmtTokens(window)}</span></span>
-      <span className="sb-cost">cost <span style={{ color: 'var(--warning)' }}>{fmtUsd(costUsd)}</span></span>
+      <span
+        className="sb-cost"
+        title={listDiff ? t('status.costList').replace('{paid}', fmtUsd(costUsd)).replace('{list}', fmtUsd(listDiff)) : undefined}
+      >
+        cost <span style={{ color: 'var(--warning)' }}>{fmtUsd(costUsd)}</span>
+        {listDiff > 0 && <span className="sb-list"> ≈{fmtUsd(listDiff)}</span>}
+      </span>
       <span
         className={`status-git ${git.is_repo && git.clean ? 'clean' : ''}`}
         title={git.is_repo ? `${git.branch}${t('status.clickViewChanges')}` : t('status.notRepo')}
