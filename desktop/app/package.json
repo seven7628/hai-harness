@@ -41,6 +41,7 @@
     "test:preview-renderers": "esbuild src/surfaces/preview/renderers-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/preview-renderers.test.cjs --loader:.svg=text --loader:.png=dataurl --loader:.md=text --loader:.css=text --loader:.ttf=dataurl --loader:.woff=dataurl --loader:.woff2=dataurl --loader:.jpg=dataurl --loader:.jpeg=dataurl --loader:.gif=dataurl && node --test /tmp/preview-renderers.test.cjs",
     "test:store": "node scripts/test-store-queue.mjs",
     "test:store:budget": "node scripts/test-store-budget.mjs",
+    "test:store:list-cost": "node scripts/test-store-list-cost.mjs",
     "test:store:hub-gate": "node scripts/test-store-hub-gate.mjs",
     "test:effort": "node scripts/test-effort-inherit.mjs",
     "test:store:scoping": "node scripts/test-store-scoping.mjs",

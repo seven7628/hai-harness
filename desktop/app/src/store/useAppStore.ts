@@ -1526,6 +1526,9 @@ function viewFields(nv: SessionView): Partial<AppState> {
     gitError: nv.gitError,
     turns: nv.turns,
     costUsd: nv.costUsd,
+    // 清单价同样要镜像到顶层：状态栏的「≈」读的是顶层字段（此前只加在 topViewFields，
+    // 方向反了 —— 视图更新时这个值永远上不来，于是订阅端点只显示 $0）。
+    listCostUsd: nv.listCostUsd ?? 0,
     ttftMs: nv.ttftMs,
     llmStartTs: nv.llmStartTs,
     turnStartTs: nv.turnStartTs,
@@ -7370,7 +7373,7 @@ export function dispatchEvent(raw: AnyEvent): void {
             withThink[finalIdx] = { ...ab, ttftMs: ttft, durMs, outputTokens: ru.Output ?? 0, reasoningTokens: reasoningTok, thinkingSummarized, genMs }
           }
         }
-        return setView(s, sid, { ...v, blocks: withThink, reqBlock, streaming: false, llmStartTs: undefined, turnStartTs, usage: g, turns, costUsd, thinkStartTs, turnThinkMs, turnTtft, ctxTokens, ctxTokensEstimated })
+        return setView(s, sid, { ...v, blocks: withThink, reqBlock, streaming: false, llmStartTs: undefined, turnStartTs, usage: g, turns, costUsd, listCostUsd, thinkStartTs, turnThinkMs, turnTtft, ctxTokens, ctxTokensEstimated })
       })
       // LLM End：把暂存队列整队一次性推送到服务端（下一个 LLM Start 前经插话 Poll /
       // takeBatch 成批消费并回 UserInputsConsumed 确认）。幂等：仅推未推送项。
