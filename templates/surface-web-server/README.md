@@ -32,6 +32,36 @@ bash desktop/vendor/create-mode-skills/create-mode/scripts/install-smoke.sh "$PW
 - 杀掉 server 进程 → 宿主错误态 + 重试；点重试会重新 spawn。
 - 改 `surface.json` / `server.mjs`（dev 安装）→ 插件热重载，不需要重启应用。
 
+## 全局工具（`web.tool_api`）
+
+manifest 里加 `web.tool_api`（相对 `web.url` 的路径，如 `/api/tool`）后，声明
+`"scope": "global"` 的工具就由**宿主直连这个服务**执行，不需要面板在场、也不需要插件
+自己发起 `agent.run`：
+
+```
+POST <web.url><tool_api>          {"tool":"<manifest 里的 name>","args":{...}}
+200                               {"ok":true,"result":"<给模型的文本>"}
+200                               {"ok":false,"error":"<给人看的原因>"}
+```
+
+宿主侧的行为（`desktop/bridge/surface_web_server.go`）：
+
+- 服务没起时按 `web.start` 拉起并轮询 `health`（上限 `timeout_ms`，缺省 20s），退出时
+  整组杀掉；已经在跑的服务只探活复用（Electron 的 `ensurePluginServer` 也是同一口径）；
+- 结果超过 64 KiB 截断并留标记；非 200 / `ok:false` 都变成工具错误（模型看得到原因）；
+- 只连 `web.url` 的 origin —— `tool_api` 安装期已判成单斜杠相对路径，不能填第二个 URL。
+
+### 省上下文：`exposure`
+
+`tools[].exposure` 决定工具进不进模型工具表（`direct` 缺省 / `codemode` / `deferred`）。
+`deferred` = 不进工具表、不进描述，由 codemode 的 `searchTools()` 现查（引擎里仍可直呼）。
+工具多、用得少的插件（如 Lens 的 17 个）应该用它：常驻 schema 每轮都要付 token。
+`codemode.enabled=false` 时这两档自动退回 `direct` —— 否则工具既不声明也查不到。
+
+没有 `web.tool_api` 的插件保持老通道（`tool.call` 事件 → 插件页面 → `tool.result`），
+那条路要求「插件自己发起的 run + 面板在场」；`scope: global` 的工具在项目会话里会因此
+报 `no active plugin run`。
+
 ## 自动验证（真 Electron）
 
 ```bash

@@ -3684,6 +3684,16 @@ func (r *ViewReducer) applyCommandResultLocked(e *events.CommandResult) {
 		})
 		return
 	}
+	// 插件引用（/plugin:<id>，见 desktop/bridge/plugin_ref.go）：与 MCP 块同一形态 ——
+	// 转录里读作 PLUGIN(lens)，Args 是插件 id，Result 是宿主给**人**看的中文文案。
+	if id, ok := strings.CutPrefix(e.Name, pluginRefPrefix); ok {
+		r.blocks = append(r.blocks, Block{
+			Kind: blockKindTool, ID: r.nextBlockID(), ToolID: "cmdplugin-" + uitoa(r.blockSeq),
+			Name: "PLUGIN", Args: id, Result: text, Status: statusDone,
+			IsError: e.Error != "", Ts: millis(e.Timestamp),
+		})
+		return
+	}
 	r.blocks = append(r.blocks, Block{Kind: blockKindAssistant, ID: r.nextBlockID(), Text: text, Ts: millis(e.Timestamp)})
 }
 

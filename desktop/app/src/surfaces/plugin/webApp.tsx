@@ -27,6 +27,8 @@ export interface PluginAppHostProps {
   webUrl?: string
   /** manifest.web.start：有它则主进程先拉起服务再加载页面 */
   start?: SurfaceWebStartDecl
+  /** 插件内容修订：变了 = 服务端代码变了，主进程会重启服务（见 plugin-server.ts） */
+  revision?: string
   /** manifest.data：交给 preload 做事件闸门（main 再校验一次） */
   events: string[]
   /** manifest.commands：交给 preload/main 做命令闸门 */
@@ -35,7 +37,7 @@ export interface PluginAppHostProps {
   permissions?: string[]
 }
 
-export function PluginAppHost({ pluginId, tabId, url, webUrl, start, events, commands, permissions }: PluginAppHostProps) {
+export function PluginAppHost({ pluginId, tabId, url, webUrl, start, revision, events, commands, permissions }: PluginAppHostProps) {
   const t = useT()
   const hostRef = useRef<HTMLDivElement>(null)
   const key = `${pluginId}:${tabId}`
@@ -61,7 +63,7 @@ export function PluginAppHost({ pluginId, tabId, url, webUrl, start, events, com
       setError(s.error ?? '')
       setLogs(s.logs ?? '')
     })
-    void bridge?.pluginAppOpen?.({ key, pluginId, url, ...(webUrl ? { webUrl } : {}), events, commands, ...(start ? { start } : {}), ...(permissions?.length ? { permissions } : {}) })
+    void bridge?.pluginAppOpen?.({ key, pluginId, url, ...(webUrl ? { webUrl } : {}), events, commands, ...(start ? { start } : {}), ...(revision ? { revision } : {}), ...(permissions?.length ? { permissions } : {}) })
       .then((r) => {
         if (!alive) return
         if (!r.ok) {
@@ -80,7 +82,7 @@ export function PluginAppHost({ pluginId, tabId, url, webUrl, start, events, com
       // 切标签/收右栏：只 hide。视图在 main 里保活，回来时页面状态还在。
       void bridge?.pluginAppHide?.(key)
     }
-  }, [key, pluginId, url, webUrl, start, events, commands, permissions, nonce])
+  }, [key, pluginId, url, webUrl, start, revision, events, commands, permissions, nonce])
 
   // 量矩形 + show/hide。hidden 时一律 hide（原生层级压不住 DOM 弹窗）。
   useEffect(() => {

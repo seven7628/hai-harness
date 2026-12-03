@@ -825,6 +825,7 @@ const zh: Record<string, string> = {
   // @ 引用展开结果（AgentHarness 层 refs_loaded 事件）：对话页用户消息下方状态行
   'composer.refs.skill': '技能',
   'composer.refs.mcp': 'MCP 服务器引用',
+  'composer.refs.plugin': '插件工具引用',
   'composer.refs.cmd': '运行时命令',
   'composer.attach.noImage': '当前模型不支持图片输入',
   'composer.attach.max': '最多添加 {n} 张图片',
@@ -863,6 +864,8 @@ const zh: Record<string, string> = {
   'composer.cmdSearch': '搜索命令',
   'composer.cmdGroupSkills': '技能',
   'composer.cmdGroupMcp': 'MCP 服务器',
+  'composer.cmdGroupPlugin': '插件工具',
+  'composer.pluginTools': '{n} 个工具',
   'composer.cmdGroupBuiltin': '内置',
   'composer.cmdFoot': '↑↓ 选择 · ⏎ 插入 · esc 关闭',
   'composer.mcpTools': '{n} 个工具',
@@ -3276,6 +3279,7 @@ const en: Record<string, string> = {
   // @ reference expansion result (AgentHarness refs_loaded event): status line under user message
   'composer.refs.skill': 'Skill',
   'composer.refs.mcp': 'MCP server reference',
+  'composer.refs.plugin': 'Plugin tools reference',
   'composer.refs.cmd': 'Runtime command',
   'composer.attach.noImage': 'Current model does not support image input',
   'composer.attach.max': 'Up to {n} images',
@@ -3314,6 +3318,8 @@ const en: Record<string, string> = {
   'composer.cmdSearch': 'Search commands',
   'composer.cmdGroupSkills': 'Skills',
   'composer.cmdGroupMcp': 'MCP servers',
+  'composer.cmdGroupPlugin': 'Plugin tools',
+  'composer.pluginTools': '{n} tools',
   'composer.cmdGroupBuiltin': 'Built in',
   'composer.cmdFoot': '↑↓ move · ⏎ insert · esc close',
   'composer.mcpTools': '{n} tools',

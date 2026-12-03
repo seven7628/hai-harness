@@ -913,6 +913,45 @@ func TestServerHintsListDeferredServersOnly(t *testing.T) {
 	}
 }
 
+// TestServerHintsPluginNamespaceOwnSentence Surface 插件（namespace kind=plugin）不能
+// 被写成「Connected MCP servers」：那是另一台机器上的服务，插件工具是本机宿主执行。
+// MCP 那句必须逐字节不变（它同时被 MCP only 的用例钉着）。
+func TestServerHintsPluginNamespaceOwnSentence(t *testing.T) {
+	plug := CatalogTool{Name: "plugin__lens__loglens_search", Summary: "查日志", Namespace: "lens",
+		NamespaceKind: "plugin", Exposure: tools.ExposureDeferred}
+	cat, err := BuildCatalog(DescribeOptions{Tools: []CatalogTool{
+		plug,
+		mkTool("mcp__ai_test__list_environments_7e382c", "列环境", "ai-test", tools.ExposureDeferred),
+	}})
+	if err != nil {
+		t.Fatalf("BuildCatalog: %v", err)
+	}
+	d := cat.Description
+	for _, want := range []string{
+		"Connected MCP servers (their tools are not in your tool list): ai-test (list_environments_7e382c)",
+		"Plugin tools you can call (deferred, not in your tool list): lens (loglens_search)",
+	} {
+		if !strings.Contains(d, want) {
+			t.Errorf("能力提示缺 %q：\n%s", want, d)
+		}
+	}
+	if strings.Contains(d, "ai-test (list_environments_7e382c, loglens_search)") || strings.Contains(d, "lens (list_environments") {
+		t.Errorf("两类命名空间不许混在一句里：\n%s", d)
+	}
+	// 只有插件时不该出现 MCP 那句。
+	only, err := BuildCatalog(DescribeOptions{Tools: []CatalogTool{plug}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(only.Description, "Connected MCP servers") {
+		t.Errorf("没有 MCP 时不该写 MCP 那句：\n%s", only.Description)
+	}
+	// shortToolName 要能剥掉 plugin__<id>__ 前缀（否则提示里是 30 字的全名）。
+	if got := shortToolName("lens", "plugin__lens__repolens_file"); got != "repolens_file" {
+		t.Errorf("shortToolName = %q，want repolens_file", got)
+	}
+}
+
 // TestServerHintsCapped 每个 server 最多列 serverHintMaxTools 个工具名，最多列
 // serverHintMaxServers 个 server —— 描述是每次请求都带的工具 schema，不能被提示句撑爆。
 func TestServerHintsCapped(t *testing.T) {

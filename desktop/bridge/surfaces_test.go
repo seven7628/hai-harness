@@ -1323,9 +1323,10 @@ func wantObjSchema() map[string]any {
 }
 
 func TestSurfaceToolsRejectedBeforeWrite(t *testing.T) {
-	// 17 项：前 16 项都合法（任一项单独都能过），第 17 项让「超上限」成为唯一失败原因。
-	tooMany := make([]any, 0, 17)
-	for i := 0; i < 17; i++ {
+	// maxSurfaceTools+1 项：前 N 项都合法（任一项单独都能过），最后一项让「超上限」成为
+	// 唯一失败原因。数值跟着常量走，别写死 —— 上限变了这条用例仍要能钉住边界。
+	tooMany := make([]any, 0, maxSurfaceTools+1)
+	for i := 0; i <= maxSurfaceTools; i++ {
 		tooMany = append(tooMany, toolDecl(fmt.Sprintf("tool_%02d", i), fmt.Sprintf("工具 %d", i), wantObjSchema()))
 	}
 
@@ -1445,9 +1446,9 @@ func TestSurfaceToolsRejectedBeforeWrite(t *testing.T) {
 			reason: "超过 64",
 		},
 		{
-			name:   "17 项（超 16 上限）",
+			name:   "超 tools 条数上限",
 			opts:   []fixtureOpt{withTools(tooMany...)},
-			reason: "超过 16 项",
+			reason: fmt.Sprintf("超过 %d 项", maxSurfaceTools),
 		},
 		{
 			name: "timeout_ms 太小",

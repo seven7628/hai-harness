@@ -5,12 +5,20 @@
 // 菜单还挂着、发了只得到一条文本回显）。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { isKnownSlashToken, mcpRefToken, parseMcpRef, slashTokenMatches } from './slashRef'
+import {
+  isKnownSlashToken,
+  mcpRefToken,
+  parseMcpRef,
+  parsePluginRef,
+  pluginRefToken,
+  slashTokenMatches,
+} from './slashRef'
 
 const ctx = {
   builtin: ['/summary', '/clear', '/reload_skills'],
   skills: ['anysearch', 'code-review'],
   mcpServers: ['github', 'repo-tools'],
+  pluginSurfaces: ['lens'],
 }
 
 test('引用 token 的构造与解析往返一致', () => {
@@ -22,6 +30,19 @@ test('引用 token 的构造与解析往返一致', () => {
   assert.equal(parseMcpRef('/anysearch'), null)
   assert.equal(parseMcpRef('/mcp:a b'), null)
   assert.equal(parseMcpRef('mcp:github'), null)
+})
+
+test('插件引用：/plugin:<id> 与 MCP 同构，但命名空间独立', () => {
+  assert.equal(pluginRefToken('lens'), '/plugin:lens')
+  assert.equal(parsePluginRef('/plugin:lens'), 'lens')
+  assert.equal(parsePluginRef('/plugin:'), null)
+  assert.equal(parsePluginRef('/plugin:a b'), null, '带空白是命令+正文，不是名字')
+  assert.equal(parsePluginRef('/lens'), null)
+  assert.equal(isKnownSlashToken('/plugin:lens', ctx), true)
+  assert.equal(isKnownSlashToken('/plugin:gone', ctx), false, '没有全局工具的插件必须回退成文本')
+  // 打裸名字也要能找到（菜单的 alias 匹配）：/len → /plugin:lens
+  assert.equal(slashTokenMatches('/plugin:lens', 'lens', '/len'), true)
+  assert.equal(slashTokenMatches('/plugin:lens', 'lens', '/plugin:le'), true)
 })
 
 test('已知命令：内置 / 技能 / 启用的 MCP 服务器', () => {

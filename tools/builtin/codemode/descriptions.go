@@ -459,6 +459,8 @@ type CatalogTool struct {
 	Params []Param
 	// Namespace 所属 namespace；空 = 默认组（排最前）。
 	Namespace string
+	// NamespaceKind 命名空间种类（"" = MCP/其它，"plugin" = Surface 插件）。
+	NamespaceKind string
 	// Exposure 暴露档位。"" = 未声明 = direct（与未实现 ExposureProvider 的工具同义，
 	// 见 tools.ToolExposureOf）；非法值按 tools 包的既定语义处理（= hidden）。
 	//
@@ -783,11 +785,13 @@ type CatalogEntry struct {
 //     重建会话本来就会让前缀缓存失效一次。
 func renderServerHints(callable []CatalogTool, deferred map[string]bool) string {
 	byNS := map[string][]string{}
+	pluginNS := map[string]bool{} // namespace → 是不是 Surface 插件（用词不同）
 	for _, t := range callable {
 		if t.Namespace == "" || !deferred[t.Name] {
 			continue // 无命名空间（内置工具）/ 已列举（codemode、direct）都不算「隐藏能力面」
 		}
 		byNS[t.Namespace] = append(byNS[t.Namespace], shortToolName(t.Namespace, t.Name))
+		pluginNS[t.Namespace] = pluginNS[t.Namespace] || t.NamespaceKind == "plugin"
 	}
 	if len(byNS) == 0 {
 		return ""
@@ -798,6 +802,32 @@ func renderServerHints(callable []CatalogTool, deferred map[string]bool) string 
 	}
 	sort.Strings(names)
 
+	// 两类分开写：MCP 服务器的工具在服务器里，插件工具是**本机**由宿主执行 —— 把插件
+	// 写成「MCP 服务器」会让模型以为要连一台不存在的服务。MCP 那句逐字节不变（它是
+	// 端到端评测算过 8%→62.5% 的那一句）。
+	var mcpNames, plugNames []string
+	for _, ns := range names {
+		if pluginNS[ns] {
+			plugNames = append(plugNames, ns)
+			continue
+		}
+		mcpNames = append(mcpNames, ns)
+	}
+	if len(plugNames) > 0 {
+		var pb strings.Builder
+		pb.WriteString("Plugin tools you can call (deferred, not in your tool list): ")
+		pb.WriteString(renderNamespaceList(plugNames, byNS))
+		pb.WriteString(". Use searchTools(query, {namespace}) to find them, then call them.")
+		if len(mcpNames) > 0 {
+			return renderServerHintsMCP(mcpNames, byNS) + "\n" + pb.String()
+		}
+		return pb.String()
+	}
+	return renderServerHintsMCP(mcpNames, byNS)
+}
+
+// renderServerHintsMCP 原样的 MCP 那句（拆出来只为让插件那句能共用同一份列举逻辑）。
+func renderServerHintsMCP(names []string, byNS map[string][]string) string {
 	var b strings.Builder
 	b.WriteString("Connected MCP servers (their tools are not in your tool list): ")
 	for i, ns := range names {
@@ -828,11 +858,45 @@ func renderServerHints(callable []CatalogTool, deferred map[string]bool) string 
 	return b.String()
 }
 
-// shortToolName 去掉引擎名前缀 mcp__<server>__（server 名里的 - 在引擎名里是 _）。
+// renderNamespaceList `ns (a, b, …), ns2 (…)` 的列举（每个 ns 最多 serverHintMaxTools 个）。
+func renderNamespaceList(names []string, byNS map[string][]string) string {
+	var out []string
+	for i, ns := range names {
+		if i >= serverHintMaxServers {
+			out = append(out, "…")
+			break
+		}
+		tools := append([]string(nil), byNS[ns]...)
+		sort.Strings(tools)
+		var line strings.Builder
+		line.WriteString(ns)
+		line.WriteString(" (")
+		for j, name := range tools {
+			if j >= serverHintMaxTools {
+				line.WriteString(", …")
+				break
+			}
+			if j > 0 {
+				line.WriteString(", ")
+			}
+			line.WriteString(name)
+		}
+		line.WriteString(")")
+		out = append(out, line.String())
+	}
+	return strings.Join(out, ", ")
+}
+
+// shortToolName 去掉引擎名前缀 mcp__<server>__ / plugin__<id>__（namespace 里的 - 在引擎名里是 _）。
 // 只做前缀剥离，保留工具名原文（含 server 自带的短哈希），不猜、不改写。
 func shortToolName(namespace, raw string) string {
-	prefix := "mcp__" + strings.ReplaceAll(namespace, "-", "_") + "__"
-	return strings.TrimPrefix(raw, prefix)
+	for _, prefix := range []string{"mcp__", "plugin__"} {
+		head := prefix + strings.ReplaceAll(namespace, "-", "_") + "__"
+		if strings.HasPrefix(raw, head) {
+			return strings.TrimPrefix(raw, head)
+		}
+	}
+	return raw
 }
 
 // Catalog 一次描述生成的完整产物。

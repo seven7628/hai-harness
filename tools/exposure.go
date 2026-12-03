@@ -142,6 +142,11 @@ func AnnotationsOf(t Tool) ToolAnnotations {
 // ToolNamespace 命名空间（MCP server 或工具组）：进 codemode 描述的分组标题下。
 type ToolNamespace struct {
 	Name string
+	// Kind 命名空间种类（可选）："" = MCP 服务器 / 其它外部能力，"plugin" = Surface 插件。
+	//
+	// 只影响 codemode 描述里那句「延迟档能力面」的用词：把插件工具写成「MCP 服务器」
+	// 会让模型以为 lens 是一台 MCP server。空值保持旧文案（逐字节不变）。
+	Kind string
 	// Description 进 codemode 描述（分组标题下的一句话）。
 	Description string
 	// Instructions 较长使用指引；**不进描述**，由 describeNamespace() 按需读取

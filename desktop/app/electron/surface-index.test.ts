@@ -182,6 +182,40 @@ test('web.start 原样进索引（命令/args/cwd/env/health/timeout_ms）', () 
   assert.equal(it.error, undefined)
 })
 
+test('tools / web.tool_api 进索引：scope 归一 + 坏名丢弃（`/` 菜单的数据源）', () => {
+  const root = mkRoot([entry('lens')])
+  mkPlugin(root, 'lens', {
+    id: 'lens',
+    kind: 'plugin:lens',
+    web: { url: 'http://127.0.0.1:5317', tool_api: '/api/tool' },
+    tools: [
+      { name: 'loglens_search', scope: 'global' },
+      { name: 'repolens_file', scope: 'GLOBAL' },
+      { name: 'private_one' },
+      { name: 'Bad-Name', scope: 'global' }, // 大写/连字符：与 bridge 的 pattern 不符 → 丢
+      { name: 'a__b', scope: 'global' }, // `__` 是模型侧名的分隔符 → 丢
+      { name: 'loglens_search', scope: 'global' }, // 重复 → 丢
+    ],
+  })
+  const it = readSurfaceIndex(root).items[0]
+  assert.deepEqual(it.tools, [
+    { name: 'loglens_search', scope: 'global' },
+    { name: 'repolens_file', scope: 'global' },
+    { name: 'private_one', scope: 'plugin' },
+  ])
+  assert.equal(it.web?.tool_api, '/api/tool')
+  // 坏 tool_api 不整条丢 web：url 仍然可用，只是没有宿主直连通道。
+  const root2 = mkRoot([entry('bad-api')])
+  mkPlugin(root2, 'bad-api', {
+    id: 'bad-api',
+    kind: 'plugin:bad-api',
+    web: { url: 'http://127.0.0.1:5317', tool_api: 'https://evil/tool' },
+  })
+  const it2 = readSurfaceIndex(root2).items[0]
+  assert.equal(it2.web?.tool_api, undefined)
+  assert.equal(it2.web?.url, 'http://127.0.0.1:5317')
+})
+
 test('坏 web.start（空命令 / 逃逸 health / 坏 timeout）→ 整条 web 带 error', () => {
   for (const [name, start] of [
     ['empty', { command: '' }],

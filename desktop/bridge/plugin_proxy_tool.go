@@ -237,21 +237,126 @@ type pluginProxyTool struct {
 	decl      surfaceToolDecl
 	name      string
 	global    bool
+	// exposure 引擎暴露档（manifest.tools[].exposure 折成引擎值；codemode 关闭时已
+	// 退回 direct —— 见 surfaceToolExposure）。零值会让工具被判成 hidden，所以构造时
+	// **必须**填一个合法值。
+	exposure tools.ToolExposure
+	// ns codemode 描述里的分组（懒算：注册时从 manifest 取一次，保证字节稳定）。
+	ns *tools.ToolNamespace
+	// viaHTTP 插件声明了 web.tool_api：调用走宿主直连服务，不经面板/run。
+	viaHTTP bool
 }
 
-func newPluginProxyTool(m *manager, home, sid, surfaceID string, decl surfaceToolDecl) *pluginProxyTool {
+// surfaceToolOpts 构造代理工具时从 manifest 侧带过来的元信息（避免构造签名长成一串参数）。
+type surfaceToolOpts struct {
+	exposure tools.ToolExposure
+	ns       *tools.ToolNamespace
+	viaHTTP  bool
+}
+
+// surfaceToolSet 一个插件的工具集级元信息（**每个插件算一次**，不是每个工具一次：
+// 一次装配里读 N 遍 manifest/settings 只会让「同一份声明两个工具看到不同结果」有缝可钻）。
+type surfaceToolSet struct {
+	ns       *tools.ToolNamespace
+	viaHTTP  bool
+	codemode bool
+}
+
+// surfaceToolSetOf 从 manifest 折出工具集级元信息。
+func surfaceToolSetOf(mf surfaceManifest, codemodeEnabled bool) surfaceToolSet {
+	name := manifestDisplayName(mf, mf.ID)
+	return surfaceToolSet{
+		ns: &tools.ToolNamespace{
+			Name:        mf.ID, // 机器键：searchTools({namespace:"lens"}) 用它，与模型侧名 plugin__lens__* 同源
+			Kind:        "plugin",
+			Description: name + "（插件提供的工具）",
+		},
+		viaHTTP:  mf.Web != nil && strings.TrimSpace(mf.Web.ToolAPI) != "",
+		codemode: codemodeEnabled,
+	}
+}
+
+// optsFor 单个工具的构造参数（暴露档按工具自己的声明折）。
+func (s surfaceToolSet) optsFor(decl surfaceToolDecl) surfaceToolOpts {
+	return surfaceToolOpts{
+		exposure: surfaceToolExposure(decl, s.codemode),
+		ns:       s.ns,
+		viaHTTP:  s.viaHTTP,
+	}
+}
+
+func newPluginProxyTool(m *manager, home, sid, surfaceID string, decl surfaceToolDecl, opts surfaceToolOpts) *pluginProxyTool {
 	return &pluginProxyTool{
 		m: m, home: home, sid: sid, surfaceID: surfaceID, decl: decl,
-		name: pluginToolName(surfaceID, decl.Name),
+		name:     pluginToolName(surfaceID, decl.Name),
+		exposure: normalizeSurfaceExposure(opts.exposure),
+		ns:       opts.ns,
+		viaHTTP:  opts.viaHTTP,
 	}
 }
 
-func newGlobalSurfaceTool(m *manager, surfaceID, sid string, decl surfaceToolDecl) *pluginProxyTool {
+func newGlobalSurfaceTool(m *manager, surfaceID, sid string, decl surfaceToolDecl, opts surfaceToolOpts) *pluginProxyTool {
 	return &pluginProxyTool{
 		m: m, home: "", sid: sid, surfaceID: surfaceID, decl: decl,
-		name:   pluginToolName(surfaceID, decl.Name),
-		global: true,
+		name:     pluginToolName(surfaceID, decl.Name),
+		global:   true,
+		exposure: normalizeSurfaceExposure(opts.exposure),
+		ns:       opts.ns,
+		viaHTTP:  opts.viaHTTP,
 	}
+}
+
+// normalizeSurfaceExposure 只放行引擎认识的声明档；其余（含零值）一律 direct。
+//
+// 为什么不把未知值直接交给 ToolExposureOf：那里把非法值判成 hidden（防 typo 泄漏进
+// 模型上下文），而这里的「未知」来自**旧版本 bridge 不认识的 manifest 字段值**，
+// 判 hidden 等于让工具静默消失 —— 插件作者看到的是「装了但模型什么都不会」。
+func normalizeSurfaceExposure(e tools.ToolExposure) tools.ToolExposure {
+	switch e {
+	case tools.ExposureDirect, tools.ExposureCodemode, tools.ExposureDeferred:
+		return e
+	}
+	return tools.ExposureDirect
+}
+
+// surfaceToolExposure manifest 的声明值 → 引擎档。
+//
+// codemode 关掉时 codemode/deferred 一律退回 direct（与 mcpDefaultExposure 同一条
+// 规则）：没有 codemode 就没有 searchTools，藏起来的工具等于不可达。
+func surfaceToolExposure(decl surfaceToolDecl, codemodeEnabled bool) tools.ToolExposure {
+	switch strings.ToLower(strings.TrimSpace(decl.Exposure)) {
+	case "codemode":
+		if codemodeEnabled {
+			return tools.ExposureCodemode
+		}
+		return tools.ExposureDirect
+	case "deferred":
+		if codemodeEnabled {
+			return tools.ExposureDeferred
+		}
+		return tools.ExposureDirect
+	default:
+		return tools.ExposureDirect
+	}
+}
+
+// Exposure 实现 tools.ExposureProvider：deferred/codemode 档不进模型工具表，
+// 由 codemode 的 searchTools 现查（见 tools/exposure.go 的分层表）。
+func (t *pluginProxyTool) Exposure() tools.ToolExposure {
+	if t == nil {
+		return tools.ExposureDirect
+	}
+	return t.exposure
+}
+
+// Namespace 实现 tools.NamespaceProvider：让 deferred 那批工具至少有一行**能力提示**
+// 出现在 codemode 描述里（renderServerHints 按 namespace 聚合），也给
+// describeTool/searchTools 的 {namespace:"lens"} 过滤一个可用的键。
+func (t *pluginProxyTool) Namespace() *tools.ToolNamespace {
+	if t == nil {
+		return nil
+	}
+	return t.ns
 }
 
 func (t *pluginProxyTool) Name() string { return t.name }
@@ -259,8 +364,15 @@ func (t *pluginProxyTool) Name() string { return t.name }
 // Description 含**插件 id 与声明原文**：审批卡片上那行「某个插件 · 某工具」只能来自
 // 这里（§6.4「卡片显示插件名 · 工具名」，插件不能代点）。前缀是固定的，模型也能据此
 // 判断「这条工具不在本机，去问插件」。
+//
+// 执行方式也写在这里：`web.tool_api` 的插件由宿主直连服务（面板可以不开），其余的走
+// 事件通道（要插件自己发起的 run + 面板在场）。模型据此判断「这条调用为什么失败」。
 func (t *pluginProxyTool) Description() string {
-	return fmt.Sprintf("%s（插件 %s 提供的工具：调用会下发到该插件的面板执行）", strings.TrimSpace(t.decl.Description), t.surfaceID)
+	how := "调用会下发到该插件的面板执行"
+	if t.viaHTTP {
+		how = "由宿主直连插件服务执行"
+	}
+	return fmt.Sprintf("%s（插件 %s 提供的工具：%s）", strings.TrimSpace(t.decl.Description), t.surfaceID, how)
 }
 
 // Parameters 原样返回 manifest 的 input schema（安装期已判过必须是 type=object）。
@@ -337,6 +449,20 @@ func (t *pluginProxyTool) Call(ctx context.Context, _ string, arguments string) 
 	args, err := pluginToolArgs(arguments)
 	if err != nil {
 		return "", err
+	}
+	// 全局工具 + 声明了 web.tool_api 的插件：宿主直连插件服务执行（见
+	// surface_web_server.go）。这条路不需要「插件自己发起的 run」，也不需要面板在场 ——
+	// 它正是「注册到全局」在项目会话里能真的跑起来的前提。
+	if t.global && t.m != nil {
+		if mf, mfErr := t.m.surfaces.Manifest(t.surfaceID); mfErr == nil && mf.Web != nil && strings.TrimSpace(mf.Web.ToolAPI) != "" {
+			text, callErr := t.m.callSurfaceToolHTTP(ctx, t.surfaceID, t.decl.Name, args, t.decl.timeout())
+			reason := ""
+			if callErr != nil {
+				reason = surfaceReasonToolError
+			}
+			t.audit(nil, callErr == nil, len(text), reason)
+			return text, callErr
+		}
 	}
 	home := t.home
 	if home == "" && t.global {
@@ -462,11 +588,12 @@ func (m *manager) registerPluginProxyTools(eng *tools.Engine, ws *workspaceRunti
 		return nil
 	}
 	names := make([]string, 0, len(mf.Tools))
+	set := surfaceToolSetOf(mf, loadCodemodeSettingsQuiet().Enabled)
 	for _, decl := range mf.Tools {
 		if strings.TrimSpace(decl.Name) == "" {
 			continue // 安装期已判死，这里只防手写的 surface.json
 		}
-		t := newPluginProxyTool(m, ws.path, sid, ws.pluginID, decl)
+		t := newPluginProxyTool(m, ws.path, sid, ws.pluginID, decl, set.optsFor(decl))
 		eng.RegisterTool(context.Background(), t)
 		names = append(names, t.Name())
 	}

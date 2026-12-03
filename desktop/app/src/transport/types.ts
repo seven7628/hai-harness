@@ -817,7 +817,13 @@ export interface SurfaceIndexItem {
    * URL 型插件（2026-11）：manifest.web 存在时没有 panel.js，宿主用原生视图打开
    * `web.url + entries[].path`；页面通过 preload 注入的 `window.haiHost` 使用宿主能力。
    */
-  web?: { url: string; start?: SurfaceWebStartDecl; permissions?: string[] }
+  web?: { url: string; start?: SurfaceWebStartDecl; permissions?: string[]; tool_api?: string }
+  /**
+   * manifest.tools[]（名字 + scope；input schema 不进索引，模型面由 bridge 现读）。
+   *
+   * `/` 菜单的「插件工具」分组读它：一个插件一行，计数 = scope=global 的条数。
+   */
+  tools?: Array<{ name: string; scope: 'plugin' | 'global' }>
   /** manifest 读不出来时的原因（loader 跳过这一条，其余照常） */
   error?: string
 }
@@ -825,6 +831,19 @@ export interface SurfaceIndexItem {
 export interface SurfaceIndex {
   version: number
   items: SurfaceIndexItem[]
+}
+
+/**
+ * 一个「有全局工具」的插件（`/` 菜单的一行 + `/plugin:<id>` 的判定依据）。
+ *
+ * tools 只留 scope=global 的名字：菜单的计数是「这个插件给了你几个能直接用的工具」，
+ * 不是 manifest 里的总条数（插件私有工具在项目会话里根本不存在）。
+ */
+export interface PluginSurfaceRef {
+  id: string
+  /** 显示名（manifest.name 的 zh/en 兜底；缺省 = id） */
+  name: string
+  tools: string[]
 }
 
 // —— URL 型插件的原生视图桥（2026-11）——
@@ -858,6 +877,11 @@ export interface SurfaceAppOpenInput {
   commands: string[]
   /** manifest.web.start：有它则先确保服务就绪再 loadURL（缺省 = 假设服务已在跑） */
   start?: SurfaceWebStartDecl
+  /**
+   * 插件内容修订（surface index 的 `hash`）。改了它 = 服务端代码变了，主进程会先停旧
+   * 进程再起新的 —— 静态文件靠 dev 软链热更新，`server.mjs` 不重启不生效。
+   */
+  revision?: string
   /** manifest.web.permissions：目前只支持 media（麦克风/摄像头） */
   permissions?: string[]
 }

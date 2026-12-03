@@ -19,7 +19,7 @@ export function toolFamily(name: string): ToolFamily {
   if (n === 'skill') return 'skill' // SKILL 块（/skill 加载）在对话里就是工具行的形态
   // MCP 引用块（/mcp:<server>）：与技能同属「外部能力被挂上」→ 同一分类色。
   // 区分靠名字本身（MCP(github) vs SKILL(code-review)），不靠再加一种颜色。
-  if (n === 'mcp') return 'skill'
+  if (n === 'mcp' || n === 'plugin') return 'skill'
   if (/^(task|agent|spawn|subagent|async|background|promote)/.test(n)) return 'agent'
   if (/^(web|fetch|curl|http|browser|ego|open_url|search_web)/.test(n)) return 'net'
   if (/^(edit|write|create|patch|apply|multi_edit)/.test(n)) return 'write'

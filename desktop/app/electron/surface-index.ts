@@ -79,6 +79,13 @@ export interface SurfaceWebStartDecl {
   timeoutMs?: number
 }
 
+/** manifest.tools[]：插件声明的工具（只取「叫什么、是不是全局」，input schema 不进索引）。 */
+export interface SurfaceToolDecl {
+  name: string
+  /** "plugin"（缺省）= 只在插件自己的虚拟 Project 会话；"global" = 注册进所有会话。 */
+  scope: 'plugin' | 'global'
+}
+
 /** manifest.web：URL 型插件的根地址（2026-11）。 */
 export interface SurfaceWebDecl {
   url: string
@@ -116,6 +123,13 @@ export interface SurfaceIndexItem {
    * 缺省 = ESM 面板，loader 走 import(panel.js) 那条老路。
    */
   web?: SurfaceWebDecl
+  /**
+   * manifest.tools[]（只留名字与 scope）。
+   *
+   * 用途是 `/` 菜单的「插件工具」分组与「N 个工具」计数 —— 模型面的 schema 仍由
+   * bridge 从 manifest 现读，索引这里**不复制** input（复制一份就会有两份真相）。
+   */
+  tools?: SurfaceToolDecl[]
   /** 这份 manifest 读不出来时的原因（loader 跳过它、ui_inspect 里能看到） */
   error?: string
 }
@@ -255,10 +269,13 @@ function parseWeb(v: unknown): SurfaceWebDecl | undefined {
     if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.host) return undefined
     if (u.username || u.password || u.search || u.hash) return undefined
     const perms = strList((v as Record<string, unknown>).permissions).filter((p) => p === 'media')
+    // tool_api：宿主直连插件服务执行全局工具的路径（只收单斜杠相对路径，与 bridge 同口径）。
+    const apiRaw = str((v as Record<string, unknown>).tool_api).trim()
+    const toolApi = /^\/(?!\/)/.test(apiRaw) && !/[\s?#]/.test(apiRaw) ? apiRaw : ''
     const startRaw = (v as Record<string, unknown>).start
     const start = startRaw === undefined ? undefined : parseWebStart(startRaw)
     if (startRaw !== undefined && !start) return undefined
-    return { url: raw, ...(start ? { start } : {}), ...(perms.length ? { permissions: perms } : {}) }
+    return { url: raw, ...(start ? { start } : {}), ...(perms.length ? { permissions: perms } : {}), ...(toolApi ? { tool_api: toolApi } : {}) }
   } catch {
     return undefined
   }
@@ -300,6 +317,24 @@ function parseEntries(v: unknown): SurfaceEntryDecl[] {
     if (appPath) decl.path = appPath
     else if (m.path !== undefined && str(m.path).trim() !== '') continue // 坏 path = 丢这一项
     out.push(decl)
+  }
+  return out
+}
+
+/** manifest.tools 的防御性解析：名字必须与 bridge 的 surfaceToolNamePattern 同形。 */
+const SURFACE_TOOL_NAME_RE = /^[a-z][a-z0-9_]{0,40}$/
+
+function parseTools(v: unknown): SurfaceToolDecl[] {
+  if (!Array.isArray(v)) return []
+  const out: SurfaceToolDecl[] = []
+  const seen = new Set<string>()
+  for (const raw of v) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const m = raw as Record<string, unknown>
+    const name = str(m.name).trim()
+    if (!SURFACE_TOOL_NAME_RE.test(name) || name.includes('__') || seen.has(name)) continue
+    seen.add(name)
+    out.push({ name, scope: str(m.scope).trim().toLowerCase() === 'global' ? 'global' : 'plugin' })
   }
   return out
 }
@@ -373,6 +408,8 @@ export function readSurfaceIndex(root: string = surfaceRoot()): SurfaceIndex {
       // entries / name 是 R16 的入口声明（D-2）：**只读 manifest，不改 index.json 的 schema** ——
       // 入口是「插件声明了什么」，不是「store 记了什么」。
       item.entries = parseEntries(mf.entries)
+      const tools = parseTools(mf.tools)
+      if (tools.length > 0) item.tools = tools
       const name = displayName(mf.name)
       if (name) item.name = name
       const web = parseWeb(mf.web)

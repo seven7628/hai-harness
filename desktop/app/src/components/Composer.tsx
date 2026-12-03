@@ -19,7 +19,7 @@ import './runtime/prompt/caps.css'
 import TodoPanel from './TodoPanel'
 import { useT } from '../i18n'
 import { shortReason } from '../lib/shortReason'
-import { mcpRefToken, slashTokenMatches } from '../lib/slashRef'
+import { mcpRefToken, pluginRefToken, slashTokenMatches } from '../lib/slashRef'
 import {
   adoptInputHistory, findHistoryImages, historyDirection, historyItem, imageFingerprints, imageKey,
   inputHistoryScope, mergeInputHistories, readInputHistory, recallNewer, recallOlder,
@@ -273,6 +273,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   // MCP 服务器清单：`/` 菜单第三组的数据源（与 SettingsModal 的 MCP tab 同一份 store
   // 状态，mcp_list）。首开跟着技能一起拉；拉不到（未装配/未配置）就是空组，不显示。
   const mcpServers = useAppStore((s) => s.mcpServers)
+  // 声明了 scope=global 工具的插件：`/` 菜单里一行一个（同 MCP 服务器的心智）。
+  const pluginSurfaces = useAppStore((s) => s.pluginSurfaces)
   const fetchMCPServers = useAppStore((s) => s.fetchMCPServers)
   // 权限/行为模式（三种）：会话中可随时切换，下一轮生效。
   // hitl=用户确认（带风险的工具执行前需确认）；auto=自动执行（不弹确认，工具层
@@ -822,6 +824,16 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
         full: `${mcpRefToken(s.name)} — ${[tools || t('composer.mcpToolsUnknown'), state].filter(Boolean).join(' · ')}`,
       }
     }),
+    // 插件工具：一行一个插件（同 MCP 服务器），插的是 `/plugin:<id> ` —— 引用这件事
+    // 对模型的意义是「这一轮该用它的工具」，工具名 plugin__<id>__<tool> 由 bridge 在
+    // 提示里列出来（模型据此直呼，不改工具表）。
+    ...pluginSurfaces.map((p) => ({
+      kind: 'plugin' as const,
+      cmd: pluginRefToken(p.id),
+      alias: p.id,
+      desc: t('composer.pluginTools').replace('{n}', String(p.tools.length)),
+      full: `${pluginRefToken(p.id)} — ${p.name} · ${p.tools.join(' / ')}`,
+    })),
     ...BUILTIN_SLASH.map((c) => ({ kind: 'builtin' as const, cmd: c, alias: undefined, desc: t(`composer.cmdHint.${c.slice(1)}`), full: t(`composer.cmdHint.${c.slice(1)}`) })),
   ]
   // 一行一行的说明：`.m` 是设计给「它管什么」的**一行短语**槽位，不是描述正文。
@@ -847,7 +859,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     // MCP 引用必须与后文用空白分开才解析得出来（`/mcp:github帮我查` 里的服务器名会变成
     // 「github帮我查」，查不到 → 静默退化成普通文本）。所以插入时补一个分隔空格，
     // 光标落在空格之后 —— 技能/内置命令保持原样（它们的命令体本来就能直接跟正文）。
-    const insert = cmd.startsWith('/mcp:') ? `${cmd} ` : cmd
+    const insert = cmd.startsWith('/mcp:') || cmd.startsWith('/plugin:') ? `${cmd} ` : cmd
     setText((prev) => insert + prev.slice(prefixLen))
     setCmdMenu(false)
     requestAnimationFrame(() => {
@@ -1491,6 +1503,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
               {[
                 { label: t('composer.cmdGroupSkills'), rows: filtered.filter((x) => x.kind === 'skill') },
                 { label: t('composer.cmdGroupMcp'), rows: filtered.filter((x) => x.kind === 'mcp') },
+                { label: t('composer.cmdGroupPlugin'), rows: filtered.filter((x) => x.kind === 'plugin') },
                 { label: t('composer.cmdGroupBuiltin'), rows: filtered.filter((x) => x.kind === 'builtin') },
               ].filter((g) => g.rows.length > 0).map((g) => (
                 <div key={g.label}>
@@ -1509,7 +1522,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                         onMouseEnter={() => setSlashActive(i)}
                         title={descOf(c).full ? `${c} — ${descOf(c).full}` : c}
                       >
-                        {row.kind === 'mcp' ? <PlugIcon size={12} /> : <Sparkles size={12} />}
+                        {row.kind === 'mcp' || row.kind === 'plugin' ? <PlugIcon size={12} /> : <Sparkles size={12} />}
                         <span className="k">{c}</span>
                         <span className="m">{shortReason(descOf(c).desc)}</span>
                         {i < 9 ? <kbd aria-hidden="true">{i + 1}</kbd> : null}

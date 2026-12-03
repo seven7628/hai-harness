@@ -3,7 +3,7 @@ import { getTransport } from '../transport'
 import type { RightLayout } from '../lib/layout'
 import type { PlatformSessionItem } from '../platform/types'
 import { afterDrag, collapse as layoutCollapse, expand as layoutExpand, normalizeLayout } from '../lib/layout'
-import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, OfficeKitStatus, HubConversationSettings } from '../transport/types'
+import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, OfficeKitStatus, HubConversationSettings, PluginSurfaceRef } from '../transport/types'
 import type { AnyEvent, BridgeCommand } from './events'
 // 运行位收敛诊断（BR-15）：只做有界记录，状态改写仍在 store
 import { recordRunSettle, type RunSettleSource } from './events'
@@ -83,7 +83,7 @@ import { startUISnapshot } from '../lib/uiSnapshot'
 // PR-14 插件加载器：index 是「装过的」，注册表是「活着的」，它在两者之间做同步。
 // 依赖方向是 store → loader（loader 不 import store，见其文件头注释）。
 import { startPluginLoader, surfaceBaseUrl } from '../surfaces/plugin/loader'
-import { emitUI } from '../lib/uiBus'
+import { emitUI, subscribeUI } from '../lib/uiBus'
 import { bridge } from '../lib/bridge'
 import { isKnownSlashToken } from '../lib/slashRef'
 export { isPendingWebTab, samePreviewTarget, webTabKey }
@@ -3607,6 +3607,10 @@ export interface AppState {
   marketSkills?: MarketSkill[] // 远程市场浏览结果（skill_browse；SkillsPage 市场区块）
   markets: MarketInfo[] // 已保存市场（market_list；SkillsPage 市场管理）
   mcpServers: MCPServerInfo[] // MCP 服务器清单 + 状态（mcp_list；SettingsModal MCP tab）
+  // 声明了 scope=global 工具的插件（`/` 菜单的「插件工具」分组 + `/plugin:<id>` 判定）。
+  // 数据源是 surfaceIndex（主进程读 surface.json），不是 bridge 的命令 —— 索引里已经
+  // 有 tools 了，再加一条 IPC/命令只会多一份会分叉的真相。
+  pluginSurfaces: PluginSurfaceRef[]
   mobileStatus?: MobileStatus // 手机连接面板（mobile_status；SettingsModal 手机 tab）
   // mobile_set_listen 的失败原因（老 bridge 不认识该命令时不能静默：用户只会觉得"点了没用"）
   mobileError?: string
@@ -3809,6 +3813,8 @@ export interface AppState {
   removeMarket(url: string): void // 移除市场（market_remove）
   updateMarketSkills(url: string): void // 按市场更新该市场全部已装技能（skill_update_market）
   fetchMCPServers(): void // MCP 服务器清单 + 状态（mcp_list；SettingsModal MCP tab）
+  // 插件索引里「有全局工具」的那些插件（`/` 菜单 + `/plugin:<id>` 判定；读 surfaceIndex）
+  fetchPluginSurfaces(): Promise<void>
   fetchMobileStatus(): void // 手机连接面板（mobile_status：端口/配对码/设备）
   revokeMobileDevice(deviceId: string): void // 撤销一台已配对手机（mobile_revoke）
   setMobileLan(lan: boolean): void // 切换监听范围（mobile_set_listen；桌面专属）
@@ -7876,6 +7882,19 @@ export function dispatchEvent(raw: AnyEvent): void {
             }],
           })
         }
+        // 插件引用（/plugin:<id>）：与 Go 侧 view_reducer 的 plugin: 分支同形 ——
+        // 转录里读作 PLUGIN(lens)，正文是宿主给的中文文案（工具数与命名空间）。
+        if (name.startsWith('plugin:')) {
+          const bid = blockSeq++
+          return setView(s, sid, {
+            ...v,
+            blocks: [...v.blocks, {
+              kind: 'tool', id: bid, toolId: `cmdplugin-${bid}`,
+              name: 'PLUGIN', args: name.slice(7), isError: isErr,
+              status: 'done', result: text,
+            }],
+          })
+        }
         return setView(s, sid, { ...v, blocks: [...v.blocks, { kind: 'assistant', id: blockSeq++, text, streaming: false, thinking: '' }] })
       })
       break
@@ -10588,6 +10607,9 @@ let wired = false
 let uiSnapStop: (() => void) | undefined
 // 插件加载器的停止函数（PR-14）。只停监听、不卸载已加载插件 —— 见 startPluginLoader 注释。
 let pluginLoaderStop: (() => void) | undefined
+// 插件工具清单的 uiBus 订阅句柄（与 uiSnapStop 同理：重启桥要重新订阅，否则旧闭包
+// 指向的 store 已经换了一轮）。
+let pluginSurfacesStop: (() => void) | undefined
 // 左栏插件分组的去抖刷新（A）。放在模块级而不是 state 里：它是一次性的定时器句柄，
 // 不属于任何「渲染要读的东西」，进 state 只会让每个订阅者都因为一次 setTimeout 重渲染。
 const PLUGIN_PROJECTS_REFRESH_MS = 150
@@ -10743,6 +10765,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   externalSkillsImported: undefined,
   markets: [],
   mcpServers: [],
+  pluginSurfaces: [],
   mobileStatus: undefined,
   mcpLayers: [],
   mcpSaving: false,
@@ -10965,6 +10988,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 历史里那条引用徽章都要读它 —— 只在「首开菜单时拉」会让刚启动的历史消息少一枚
     // 徽章（看着像引用没生效）。未装配/未配置时是一条空清单，无副作用。
     get().fetchMCPServers()
+    // 插件工具（scope=global）：启动拉一次 + 每次 surfaces_changed 重拉（装/卸/停用插件
+    // 都会改这一组；不重拉的表现是「装好了但 / 菜单里没有」，用户只能重启）。
+    void get().fetchPluginSurfaces()
+    pluginSurfacesStop?.()
+    pluginSurfacesStop = subscribeUI('surfaces_changed', () => {
+      void get().fetchPluginSurfaces()
+    })
     get().loadWsGit() // 启动水合同样自动识别当前工作区的 git 仓库状态（与 setActiveWorkspace 对齐）
     get().loadWsGitHistory()
     // 水合所有已注册项目会话列表；仅登记活跃路径到 recoverPaths —— 其 list 响应
@@ -11592,6 +11622,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         skills: get().skills.filter((x) => x.enabled).map((x) => x.name),
         // 列表未拉取/拉取失败 → 空集合 ⇒ 引用按普通文本发出（模型仍看到原文），不造死局。
         mcpServers: get().mcpServers.filter((s) => s.enabled).map((s) => s.name),
+        pluginSurfaces: get().pluginSurfaces.map((p) => p.id),
       })
       if (known) {
         send({ type: 'command', payload: { session_id: sid, line: trimmed } })
@@ -12505,6 +12536,22 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   // MCP（SettingsModal MCP tab）：清单/保存（持久化 + 热应用）/刷新
   fetchMCPServers: () => send({ type: 'mcp_list', payload: {} }),
+  // 拉一次插件索引，留下「哪些插件有全局工具」。失败静默（菜单少一组，不挡住输入）。
+  fetchPluginSurfaces: async () => {
+    try {
+      const idx = bridge?.surfaceIndex ? await bridge.surfaceIndex() : { version: 1, items: [] }
+      const out: PluginSurfaceRef[] = []
+      for (const item of idx.items) {
+        if (!item.enabled) continue
+        const tools = (item.tools ?? []).filter((t) => t.scope === 'global').map((t) => t.name)
+        if (tools.length === 0) continue
+        out.push({ id: item.id, name: item.name || item.id, tools })
+      }
+      set({ pluginSurfaces: out })
+    } catch {
+      /* 索引读不到 = 没有插件工具可选；不影响其它命令 */
+    }
+  },
   fetchMobileStatus: () => {
     set({ mobileStatus: get().mobileStatus }) // 保留旧值，避免刷新时面板闪空
     send({ type: 'mobile_status', payload: {} })

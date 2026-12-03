@@ -22,11 +22,29 @@ export function parseMcpRef(tok: string): string | null {
   return server
 }
 
-/** 已知命令的判定输入：技能/服务器只给**启用**的名字（禁用项不可选也不可发）。 */
+/** 插件工具的命名空间前缀：`/plugin:<id>`（与模型侧工具名 plugin__<id>__<tool> 同源）。 */
+export const PLUGIN_REF_PREFIX = 'plugin:'
+
+/** 插件的引用 token（菜单插入的就是它，后面跟正文）。 */
+export function pluginRefToken(surfaceID: string): string {
+  return `/${PLUGIN_REF_PREFIX}${surfaceID}`
+}
+
+/** `/plugin:<id>` → id；不匹配（含空名字）→ null。大小写敏感（菜单恒小写前缀）。 */
+export function parsePluginRef(tok: string): string | null {
+  if (!tok.startsWith(`/${PLUGIN_REF_PREFIX}`)) return null
+  const id = tok.slice(PLUGIN_REF_PREFIX.length + 1)
+  if (!id || /\s/.test(id)) return null
+  return id
+}
+
+/** 已知命令的判定输入：技能/服务器/插件只给**启用**的名字（禁用项不可选也不可发）。 */
 export interface SlashRefCtx {
   builtin: readonly string[]
   skills: readonly string[]
   mcpServers: readonly string[]
+  /** 声明了 scope=global 工具的插件 id（`/plugin:<id>`）。 */
+  pluginSurfaces: readonly string[]
 }
 
 /**
@@ -41,6 +59,8 @@ export function isKnownSlashToken(tok: string, ctx: SlashRefCtx): boolean {
   if (ctx.skills.some((s) => `/${s}`.toLowerCase() === t)) return true
   const mcp = parseMcpRef(tok)
   if (mcp && ctx.mcpServers.some((s) => s === mcp)) return true
+  const plugin = parsePluginRef(tok)
+  if (plugin && ctx.pluginSurfaces.some((s) => s === plugin)) return true
   return false
 }
 
@@ -54,5 +74,7 @@ export function slashTokenMatches(cmd: string, alias: string | undefined, query:
   const q = query.toLowerCase()
   if (cmd.toLowerCase().startsWith(q)) return true
   const a = (alias ?? '').toLowerCase()
-  return a !== '' && a.startsWith(q.replace(/^\/mcp:/, '').replace(/^\//, ''))
+  // 两个命名空间前缀都剥掉：打 `/len` 要能找到 `/plugin:lens`，与 `/git` → `/mcp:github` 同理。
+  const bare = q.replace(/^\/mcp:/, '').replace(/^\/plugin:/, '').replace(/^\//, '')
+  return a !== '' && a.startsWith(bare)
 }

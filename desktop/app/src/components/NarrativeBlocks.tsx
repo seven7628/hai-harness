@@ -205,6 +205,8 @@ export const ToolRow = memo(function ToolRow({ b, host = 'main' }: { b: ToolRowD
   // MCP = /mcp:<server> 引用（desktop/bridge 的 CommandResult，name="mcp:<server>"）：
   // 同一行形态，读作 MCP(github) —— 用户一眼能看到「这一轮的引用挂上了」。
   const isMcp = b.name === 'MCP'
+  // PLUGIN = /plugin:<id> 引用（宿主直连插件服务的全局工具）：与 MCP 同一形态的一行。
+  const isPlugin = b.name === 'PLUGIN'
   // 文件工具：从参数提路径，可点开文件预览（read/write/edit 行内）
   const isFileTool = b.name === 'read_file' || b.name === 'write_file' || b.name === 'edit_file'
   let path = ''
@@ -259,7 +261,7 @@ export const ToolRow = memo(function ToolRow({ b, host = 'main' }: { b: ToolRowD
         {/* 行首图标：读=文档 · 检索=放大镜 · 执行=终端 · 改=笔 */}
         <span className="ic" data-s={err ? 'fail' : running ? 'warn' : undefined} aria-hidden="true"><ToolIcon name={isCodemode ? (tier === 'search' ? 'search' : 'bash') : b.name} /></span>
         {isSkill || isMcp ? (
-          <span className={`t ${err ? 'err' : ''}`}>{isMcp ? 'MCP' : 'SKILL'}({b.args})</span>
+          <span className={`t ${err ? 'err' : ''}`}>{isMcp ? 'MCP' : isPlugin ? 'PLUGIN' : 'SKILL'}({b.args})</span>
         ) : (
           <>
             <span className={`t ${err ? 'err' : ''}`}>{toolVerb(b.name)}</span>
@@ -586,7 +588,7 @@ export const ToolIcon = memo(function ToolIcon({ name }: { name: string }) {
   if (/^(edit|write|create|patch|apply)/.test(name)) return <PencilIcon size={16} />
   if (/^(todo|plan|update_plan)/.test(name)) return <CheckList size={16} />
   if (/^(task|agent|spawn)/.test(name)) return <Bot size={16} />
-  if (name === 'MCP') return <PlugIcon size={16} /> // /mcp:<server> 引用块（插座=能力挂上了）
+  if (name === 'MCP' || name === 'PLUGIN') return <PlugIcon size={16} /> // /mcp:<server> 与 /plugin:<id> 引用块（插座=能力挂上了）
   if (/^(async|background|promote)/.test(name)) return <PlayIcon size={16} />
   return <TerminalIcon size={16} />
 })

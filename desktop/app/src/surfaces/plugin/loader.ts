@@ -731,6 +731,8 @@ function applyWebManifest(item: SurfaceIndexItem, deps: PluginHostDeps): LoadedP
         events: item.data,
         commands: item.commands,
         ...(web.start ? { start: web.start } : {}),
+        // 内容修订（dev 改 server.mjs 会变）→ 重新打开时主进程据此重启服务。
+        revision: item.hash,
         ...(web.permissions?.length ? { permissions: web.permissions } : {}),
       }
       return appHostComponent

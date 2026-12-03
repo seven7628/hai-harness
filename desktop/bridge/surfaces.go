@@ -74,8 +74,11 @@ const (
 	maxSurfaceEntryTitleChars = 64
 
 	// maxSurfaceTools manifest.tools[] 的条数上限（09-agent-bridge §5.3 / §7.3）。
-	// 16 = 「一个插件能一眼列完的工具」的量级；再多就不是一面板插件，是一套工具箱。
-	maxSurfaceTools = 16
+	// 24 = 「一个插件能一眼列完的工具」的量级；再多就不是一面板插件，是一套工具箱。
+	// 2026-12 由 16 提到 24：Lens 的 17 个细粒度工具（4 个 CLI × 若干子命令）按
+	// 「一个动作一个工具」拆开就超了 16 —— 拆细是对的（模型要能只调 loglens_search），
+	// 所以上限跟着工具箱的量级走，而不是逼插件把动作揉回一个 args 字符串。
+	maxSurfaceTools = 24
 	// maxSurfaceToolDescriptionChars 单个工具描述的**字符**（rune）上限，与 title 同口径。
 	// 这句话是审批卡片上唯一的人读说明（§6.4「卡片显示插件名 · 工具名」），
 	// 太长会被权限卡片截断成「看不出在干什么」。
@@ -199,6 +202,16 @@ type surfaceWebDecl struct {
 	// 学习类应用会用麦克风做跟读；默认空 = 全拒。加新权限前先想清楚「一个网页插件
 	// 为什么需要它」，并同步 plugin-app.ts 的 permission handler。
 	Permissions []string `json:"permissions,omitempty"`
+	// ToolAPI 宿主**直连**插件服务执行 scope=global 工具的路径（相对 web.url，如 `/api/tool`）。
+	//
+	// 为什么需要：插件工具的老通道是 tool.call 事件 → 插件页面回 tool.result，那条路要求
+	// 「插件自己发起的 run + 面板在场」。项目会话里没有 run，面板也常常没开 —— 于是
+	// scope=global 的工具只能「被模型看见」而不能「被模型调用」（2026-12 之前就是这样）。
+	// 声明了 tool_api 的插件改走 HTTP：宿主 POST {tool,args} 到 <web.url><tool_api>，
+	// 拿回 {ok,result|error}，与面板开不开无关。
+	//
+	// 空 = 没有这条通道（global 工具退回事件通道，行为与之前一致）。
+	ToolAPI string `json:"tool_api,omitempty"`
 }
 
 // surfaceWebStartDecl manifest.web.start：一个受控的子进程启动声明。
@@ -241,7 +254,23 @@ type surfaceToolDecl struct {
 	// Scope: "plugin"(default) = 仅注册在插件自己的虚拟 Project 会话；
 	// "global" = 同时注册到所有会话（project/hub/plugin），执行时按 surface runtime 路由。
 	Scope string `json:"scope"`
+	// Exposure 模型可见档（"direct" 缺省 | "codemode" | "deferred"）。
+	//
+	// 为什么要有它：一个插件拆出 17 个工具时，全部常驻工具表等于每个会话都交 2~3k
+	// token 的税。deferred/codemode = **不进工具表**，由 codemode 的 searchTools 现查、
+	// 脚本里 tools.x 调用（与 MCP 的 exposure 同一套引擎语义，见 tools/exposure.go）。
+	// 只有工具在引擎里注册着，模型知道名字也能直呼 —— 所以「藏起来」不等于「不可用」。
+	//
+	// codemode 关掉时这两档自动退回 direct（与 mcpDefaultExposure 同一条规则）：
+	// 否则工具既不声明也查不到，用户看到的是「装了插件但模型什么都不会」。
+	Exposure string `json:"exposure"`
 }
+
+// surfaceToolExposureValues manifest.tools[].exposure 的合法值（顺序 = 报错时的列举顺序）。
+//
+// 刻意**不收** model-only / hidden：前者是给 codemode 自身用的（插件工具不可能「只给模型、
+// 禁止脚本」），后者是宿主的撤下手段（卸载/停用才是用户表达「不要它」的方式）。
+var surfaceToolExposureValues = []string{"direct", "codemode", "deferred"}
 
 func (d surfaceToolDecl) IsGlobal() bool {
 	return strings.EqualFold(strings.TrimSpace(d.Scope), "global")
@@ -1199,6 +1228,19 @@ func validateSurfaceTools(mf surfaceManifest) error {
 		if err := validateSurfaceToolInput(id, i, name, t.Input); err != nil {
 			return err
 		}
+		if exp := strings.ToLower(strings.TrimSpace(t.Exposure)); exp != "" {
+			ok := false
+			for _, v := range surfaceToolExposureValues {
+				if exp == v {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return fmt.Errorf("%s: tools[%d] (%s) 的 exposure = %q，只支持 %s（缺省 = direct）",
+					id, i, name, t.Exposure, strings.Join(surfaceToolExposureValues, "/"))
+			}
+		}
 		// 0 = 默认 10s；非零必须在 [100ms, 60s]（§6.4）。负数与 1ms 同样拒绝：
 		// 它们不是「更快」，是「调用必然打不满一次插件往返」。
 		if ms := t.TimeoutMS; ms != 0 && (ms < surfaceToolMinTimeoutMS || ms > surfaceToolMaxTimeoutMS) {
@@ -1361,10 +1403,33 @@ func validateSurfaceWeb(mf surfaceManifest, target string) error {
 			return fmt.Errorf("%s: web.permissions 只支持 media（实得 %q）", mf.ID, p)
 		}
 	}
+	if api := strings.TrimSpace(mf.Web.ToolAPI); api != "" {
+		if err := validateSurfaceToolAPI(mf.ID, api); err != nil {
+			return err
+		}
+	}
 	if mf.Web.Start != nil {
 		if err := validateSurfaceWebStart(mf.ID, target, *mf.Web.Start); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// validateSurfaceToolAPI 校验 web.tool_api：它是**相对 web.url 的路径**，不是第二个 URL。
+//
+// 为什么只收路径：web.url 的 origin 已经在 validateSurfaceWeb 里判过（http/https + 无
+// userinfo），再允许一个绝对 URL 就等于给 manifest 第二个可以外发的目的地 —— 而这条
+// 通道是宿主替模型发请求，目的地必须与「这个插件自己的服务」是同一个 origin。
+func validateSurfaceToolAPI(id, api string) error {
+	if !strings.HasPrefix(api, "/") || strings.HasPrefix(api, "//") {
+		return fmt.Errorf("%s: web.tool_api 必须是以单斜杠开头的路径（相对 web.url，实得 %q）", id, api)
+	}
+	if strings.ContainsAny(api, " \t\r\n?#") {
+		return fmt.Errorf("%s: web.tool_api 不能含空白、查询串或片段（实得 %q）", id, api)
+	}
+	if len([]rune(api)) > surfaceToolAPIMaxChars {
+		return fmt.Errorf("%s: web.tool_api 过长（%d 字符，上限 %d）", id, len([]rune(api)), surfaceToolAPIMaxChars)
 	}
 	return nil
 }
@@ -1381,6 +1446,9 @@ const (
 	surfaceWebStartMinTimeoutMS     = 1000
 	surfaceWebStartMaxTimeoutMS     = 60000
 	surfaceWebStartDefaultTimeoutMS = 20000
+
+	// surfaceToolAPIMaxChars web.tool_api 的字符上限（够写 /api/tool，不够藏一段命令）。
+	surfaceToolAPIMaxChars = 256
 )
 
 // surfaceWebEnvKeyPattern 环境变量名：与 POSIX 的 name 同一口径（Windows 更宽松，

@@ -1527,6 +1527,9 @@ type manager struct {
 	// 这是配额与事件投递，生命周期不同（run 结束不撤装配）。
 	surfaceAgentMu sync.Mutex
 	surfaceAgents  *surfaceAgentHub
+	// surfaceWeb 插件服务的进程表（scope=global 的工具直连 web.tool_api 时用；懒开，
+	// 见 surface_web_server.go）。与 pluginRuntimes 分开：那是会话装配，这是服务进程。
+	surfaceWeb surfaceWebServers
 	// hubFS Hub 领域存储（~/.go-code/hub，懒开；见 hubStore）。
 	hubFS *agenthub.FileStore
 	// hubQueue Hub 派发队列（账本 + 空闲闸门；懒开，见 hubQueueFor）。
@@ -4600,6 +4603,58 @@ func (m *manager) dispatch(c command) {
 			m.resp(c, true, "", nil)
 			return
 		}
+		// /plugin:<id> [正文…] → 引用一个插件的全局工具（见 plugin_ref.go）。与 MCP 同一条
+		// 通道与同一套回退：插件不存在 / 已停用 / 没有全局工具 → 整行按普通文本进上下文。
+		// 为什么这里**不**要求插件有活动 run：工具是 scope=global 的，执行走宿主直连
+		// 插件服务（web.tool_api），引用只是一段提示，与 run 无关。
+		if pluginID, pargs, ok := parsePluginRef(raw); ok {
+			line := str(c.Payload, "line")
+			fallback := func() {
+				if err := bs.s.Ask(context.Background(), core.NewUserMessage(core.Content{Type: core.ContentTypeText, Content: line})); err != nil {
+					m.resp(c, false, err.Error(), nil)
+					return
+				}
+				bs.wakeRun()
+				m.resp(c, true, "", nil)
+			}
+			if !m.surfaces.Enabled(pluginID) {
+				fallback()
+				return
+			}
+			mf, mferr := m.surfaces.Manifest(pluginID)
+			if mferr != nil {
+				fallback()
+				return
+			}
+			tools := pluginGlobalTools(mf)
+			if len(tools) == 0 {
+				fallback()
+				return
+			}
+			name := manifestDisplayName(mf, pluginID)
+			codemodeOn := loadCodemodeSettingsQuiet().Enabled
+			deferred := pluginToolsDeferred(mf, codemodeOn)
+			if err := bs.s.Ask(context.Background(), core.NewMCPRefMessage(pluginRefModelHint(pluginID, name, tools, m.surfaceToolsEnabled(), deferred))); err != nil {
+				m.resp(c, false, err.Error(), nil)
+				return
+			}
+			// 引用块先于用户气泡落地（读法同 MCP）：这一轮的引用挂上了 → 然后是要办的事。
+			bs.emit(&events.CommandResult{
+				Name:      pluginRefPrefix + pluginID, // view_reducer 按此前缀渲染 PLUGIN 块
+				Result:    pluginRefUIText(pluginID, name, tools),
+				Timestamp: time.Now(),
+				EventType: events.CommandResultType,
+			})
+			if pargs != "" {
+				if err := bs.s.Ask(context.Background(), core.NewUserMessage(core.Content{Type: core.ContentTypeText, Content: strings.TrimSpace(line)})); err != nil {
+					m.resp(c, false, err.Error(), nil)
+					return
+				}
+				bs.wakeRun()
+			}
+			m.resp(c, true, "", nil)
+			return
+		}
 		var cmdErr error
 		switch raw {
 		case "summary": // 会话摘要 = 压缩（自动/主动压缩统一 LLMCompressor）
@@ -5092,6 +5147,9 @@ func (m *manager) shutdownAll() {
 	// 插件虚拟 Project 同样单独收尾（09 §4.3 第 5 点）：停 run goroutine、关 MCP 与
 	// 插件私有连接；home/sessions/events 不删（卸载不删，进程退出更不删）。
 	m.closePluginRuntimes()
+	// 插件服务收尾：scope=global 工具直连的 web 服务由我们拉起，就由我们负责杀干净
+	// （留着 = 端口被占 + 下次 spawn EADDRINUSE）。外部起的服务不在表里，不会被误伤。
+	m.stopSurfaceWebServers()
 	// Open Artifact 平台客户端收尾（P0-08；flag=false 时是空操作）。
 	m.stopPlatform()
 	// 沙箱作用域收尾（进程退出）：在飞的执行组 + 后台常驻进程（run_in_background

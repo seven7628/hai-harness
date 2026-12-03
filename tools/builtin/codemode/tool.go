@@ -413,7 +413,9 @@ func (t *Tool) snapshot() toolSnapshot {
 			Summary:   oneLine(tl.Description(), maxEntrySummaryChars),
 			Params:    paramsOf(tl.Parameters()),
 			Namespace: namespaceNameOf(tl),
-			Exposure:  tools.ToolExposureOf(tl),
+			// 种类只给「延迟档能力面」那句用词服务（见 renderServerHints）。
+			NamespaceKind: namespaceKindOf(tl),
+			Exposure:      tools.ToolExposureOf(tl),
 		})
 		if ns := tools.NamespaceOf(tl); ns != nil && ns.Name != "" {
 			if _, ok := snap.ns[ns.Name]; !ok {
@@ -528,6 +530,14 @@ func scriptNameFor(raw string) string {
 }
 
 // namespaceNameOf 工具所属 namespace 名（未实现 provider / 无名 = ""，即默认组）。
+// namespaceKindOf 命名空间种类（"" = MCP/其它，"plugin" = Surface 插件）。
+func namespaceKindOf(tl tools.Tool) string {
+	if ns := tools.NamespaceOf(tl); ns != nil {
+		return strings.TrimSpace(ns.Kind)
+	}
+	return ""
+}
+
 func namespaceNameOf(tl tools.Tool) string {
 	if ns := tools.NamespaceOf(tl); ns != nil {
 		return ns.Name

@@ -11,20 +11,22 @@ import './user-block.css'
 type UserMsg = Extract<MsgBlock, { kind: 'user' }>
 
 /** `/token` in the prompt is a chip only when it names something that exists —
- *  a skill that is enabled, a referenced MCP server, or a built-in command. Anything
- *  else is a path (`/usr/bin`), and painting that as a command would be a lie. */
-function tokensOf(text: string, skills: Set<string>, mcpServers: Set<string>) {
-  const out: { kind: 'cmd' | 'skill' | 'mcp'; label: string }[] = []
+ *  a skill that is enabled, a referenced MCP server / plugin, or a built-in command.
+ *  Anything else is a path (`/usr/bin`), and painting that as a command would be a lie. */
+function tokensOf(text: string, skills: Set<string>, mcpServers: Set<string>, plugins: Set<string>) {
+  const out: { kind: 'cmd' | 'skill' | 'mcp' | 'plugin'; label: string }[] = []
   if (!text || !text.includes('/')) return out
   const seen = new Set<string>()
   for (const raw of text.split(/\s+/)) {
-    // `mcp:` 里带冒号，是引用 token 的命名空间；其余 token 仍是裸名字（技能/内置命令）。
-    const m = /^\/(?:mcp:)?([A-Za-z0-9_.-]+)$/.exec(raw)
+    // `mcp:` / `plugin:` 带冒号，是引用 token 的命名空间；其余 token 是裸名字（技能/内置命令）。
+    const m = /^\/(?:(mcp|plugin):)?([A-Za-z0-9_.-]+)$/.exec(raw)
     if (!m) continue
-    const mcpName = raw.startsWith('/mcp:') ? m[1] : null
-    const kind = mcpName
-      ? (mcpServers.has(mcpName) ? 'mcp' : null)
-      : skills.has(m[1]) ? 'skill' : BUILTIN_SLASH.includes(raw) ? 'cmd' : null
+    const ns = m[1]
+    const name = m[2]
+    const kind =
+      ns === 'mcp' ? (mcpServers.has(name) ? 'mcp' : null)
+        : ns === 'plugin' ? (plugins.has(name) ? 'plugin' : null)
+          : skills.has(name) ? 'skill' : BUILTIN_SLASH.includes(raw) ? 'cmd' : null
     if (!kind || seen.has(raw)) continue
     seen.add(raw)
     out.push({ kind, label: raw })
@@ -39,13 +41,16 @@ export function UserBlock({ b }: { b: UserMsg }) {
   const t = useT()
   const skills = useAppStore((s) => s.skills)
   const mcpServers = useAppStore((s) => s.mcpServers)
+  const pluginSurfaces = useAppStore((s) => s.pluginSurfaces)
   const [open, setOpen] = useState<{ src: string; cap: string } | null>(null)
   const closeRef = useRef<HTMLButtonElement | null>(null)
 
   const enabled = new Set(skills.filter((s) => s.enabled).map((s) => s.name))
   // MCP 引用的徽章只认**启用**的服务器（禁用后就该退回普通文本，与 store.ask 的判定同源）
   const mcpEnabled = new Set(mcpServers.filter((s) => s.enabled).map((s) => s.name))
-  const toks = tokensOf(b.text, enabled, mcpEnabled)
+  // 插件引用（/plugin:<id>）同理：只给「有全局工具、且启用」的插件画徽章。
+  const pluginEnabled = new Set(pluginSurfaces.map((p) => p.id))
+  const toks = tokensOf(b.text, enabled, mcpEnabled, pluginEnabled)
   const imgs = (b.contents ?? []).filter((c) => c.type === 'image')
   const refs = b.refs ?? []
   const mid = (imgs.length - 1) / 2
@@ -90,7 +95,12 @@ export function UserBlock({ b }: { b: UserMsg }) {
               className="rt-tok"
               data-kind={x.kind}
               key={x.kind + x.label}
-              title={x.kind === 'skill' ? t('composer.refs.skill') : x.kind === 'mcp' ? t('composer.refs.mcp') : t('composer.refs.cmd')}
+              title={
+                x.kind === 'skill' ? t('composer.refs.skill')
+                  : x.kind === 'mcp' ? t('composer.refs.mcp')
+                    : x.kind === 'plugin' ? t('composer.refs.plugin')
+                      : t('composer.refs.cmd')
+              }
             >
               {x.label}
             </span>
