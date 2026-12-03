@@ -12,12 +12,23 @@
 //   3. **最小环境**：只给 PATH/HOME 等启动必需项 + manifest.start.env，不把宿主进程的
 //      provider key / bridge token 交给插件服务。命令/参数用 shell:false 直接 spawn。
 import { spawn, type ChildProcess } from 'node:child_process'
+import fs from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
 import path from 'node:path'
 import { surfaceRoot } from './surface-index'
 import type { SurfaceWebDecl, SurfaceWebStartDecl } from './surface-index'
-import { baseServerEnv, cleanLogLine, joinHealthUrl, resolveServerCwd, serverTimeoutMs } from './plugin-server-common'
+import {
+  baseServerEnv,
+  cleanLogLine,
+  joinHealthUrl,
+  pickEntryScript,
+  resolveServerCwd,
+  serverSig,
+  serverTimeoutMs,
+  staleServerReason,
+  type ServerHealthInfo,
+} from './plugin-server-common'
 
 export interface PluginServerResult {
   ok: boolean
@@ -54,9 +65,6 @@ export function onPluginServerExit(cb: ExitHandler): () => void {
   return () => exitHandlers.delete(cb)
 }
 
-function sigOf(web: SurfaceWebDecl): string {
-  return JSON.stringify({ url: web.url, start: web.start ?? null })
-}
 
 function pushLog(st: ServerState, line: string): void {
   const clean = cleanLogLine(line)
@@ -115,6 +123,89 @@ function probe(url: string, timeoutMs = 700): Promise<boolean> {
   })
 }
 
+/** GET 一个 JSON（探活用；解析不出来返回 undefined —— 缺信息不等于服务是坏的）。 */
+function fetchJson(url: string, timeoutMs = 800): Promise<unknown> {
+  return new Promise((resolve) => {
+    let done = false
+    const finish = (v: unknown): void => {
+      if (done) return
+      done = true
+      resolve(v)
+    }
+    try {
+      const u = new URL(url)
+      const mod = u.protocol === 'https:' ? https : http
+      const req = mod.get(u, { timeout: timeoutMs, headers: { accept: 'application/json' } }, (res) => {
+        const code = res.statusCode ?? 0
+        if (code <= 0 || code >= 400) {
+          res.resume()
+          finish(undefined)
+          return
+        }
+        let body = ''
+        res.setEncoding('utf8')
+        res.on('data', (c: string) => {
+          body += c
+          if (body.length > 64 * 1024) req.destroy() // 不是健康信息，是别的东西
+        })
+        res.on('end', () => {
+          try {
+            finish(JSON.parse(body))
+          } catch {
+            finish(undefined)
+          }
+        })
+      })
+      req.on('error', () => finish(undefined))
+      req.on('timeout', () => {
+        req.destroy()
+        finish(undefined)
+      })
+    } catch {
+      finish(undefined)
+    }
+  })
+}
+
+/**
+ * externalStaleReason 复用外部服务前的最后一道闸：它跑的是不是当前这份代码？
+ *
+ * 判据只有一条（插件自愿提供）：/health 报 startedAt，且入口脚本的 mtime 比它新
+ * ⇒ 进程在改动之前就起来了。没有 startedAt 的插件不判（跳过而不是猜），但要留一行
+ * 日志：不判的原因也得看得见。
+ */
+async function externalStaleReason(st: ServerState, healthUrl: string): Promise<string | undefined> {
+  const info = (await fetchJson(healthUrl)) as ServerHealthInfo | undefined
+  const cwd = surfaceServerCwd(st)
+  const entry = cwd ? pickEntryScript(st.start.args, cwd) : undefined
+  if (!entry) {
+    pushLog(st, '复用已在跑的服务：start.args 里认不出入口脚本，无法校验它跑的是不是当前代码')
+    return undefined
+  }
+  const reason = staleServerReason(info, entry, mtimeMsOf(entry))
+  if (!reason) return undefined
+  pushLog(st, reason)
+  return reason
+}
+
+/** 插件目录 → 服务的 cwd（cwd 非法就当认不出，不在这里报错：spawn 路径会给出正式的错）。 */
+function surfaceServerCwd(st: ServerState): string | undefined {
+  try {
+    return resolveServerCwd(path.join(surfaceRoot(), st.pluginId), st.start.cwd)
+  } catch {
+    return undefined
+  }
+}
+
+/** 文件 mtime（毫秒）；取不到返回 0 = 不参与新鲜度判定。 */
+function mtimeMsOf(file: string): number {
+  try {
+    return fs.statSync(file).mtimeMs
+  } catch {
+    return 0
+  }
+}
+
 /** 杀掉 spawn 的子进程。POSIX 用进程组（npm 会再拉 node）；Windows 只能杀直接子进程。 */
 function killChild(child: ChildProcess): void {
   const pid = child.pid
@@ -152,8 +243,12 @@ function sleep(ms: number): Promise<void> {
 async function startServer(st: ServerState): Promise<PluginServerResult> {
   const { start, url } = st
   const healthUrl = joinHealthUrl(url, start.health)
-  // 已经有服务在监听（用户手动 npm run dev，或上一轮外部服务）→ 复用，不 spawn。
+  // 已经有服务在监听（用户手动 npm run dev，或上一轮宿主没来得及收尾）→ 先看它跑的
+  // 是不是当前代码，是就复用（owned=false），不是就报错 —— 静默复用旧进程的代价是
+  // 「代码改了、页面还是旧数」，比一句能照着做的错误贵得多。
   if (await probe(healthUrl, 800)) {
+    const stale = await externalStaleReason(st, healthUrl)
+    if (stale) return fail(st, stale)
     st.ready = true
     st.owned = false
     st.external = true
@@ -234,9 +329,9 @@ async function startServer(st: ServerState): Promise<PluginServerResult> {
  * 没有 web.start → 立即 ok（旧行为：服务由用户自己跑）。有 start → 先探活复用，再 spawn
  * 并轮询 health；失败返回最近日志，由视图层画宿主错误态。
  */
-export function ensurePluginServer(pluginId: string, web: SurfaceWebDecl): Promise<PluginServerResult> {
+export function ensurePluginServer(pluginId: string, web: SurfaceWebDecl, revision = ''): Promise<PluginServerResult> {
   if (!web.start) return Promise.resolve({ ok: true })
-  const sig = sigOf(web)
+  const sig = serverSig(web, revision)
   let cur = servers.get(pluginId)
   if (cur && (cur.url !== web.url || cur.sig !== sig)) {
     stopPluginServer(pluginId)
@@ -249,7 +344,7 @@ export function ensurePluginServer(pluginId: string, web: SurfaceWebDecl): Promi
     return probe(joinHealthUrl(web.url, web.start.health), 700).then((up) => {
       if (up) return { ok: true, owned: false }
       servers.delete(pluginId)
-      return ensurePluginServer(pluginId, web)
+      return ensurePluginServer(pluginId, web, revision)
     })
   }
   const st: ServerState = cur ?? {

@@ -171,15 +171,15 @@ function isInclusive(sem) {
   return true
 }
 
-export function costUsdOf(entry, prices) {
-  const c = entry.raw?.Usage?.Cost || {}
-  if (c.Source === 'upstream' || c.Source === 'explicit_zero' || Number(c.Total) > 0) {
-    const usd = Number(c.Total || 0) / 1e6
-    return { usd: usd > 0 ? usd : 0, priced: c.Priced !== false }
-  }
+// 金额有两个数（与 desktop/bridge/metrics.go 的 Total / ListTotal 同源）：
+//   billed = 上游**实收**（订阅/额度端点恒 0，是正确结论而不是没数据）；
+//   list   = 按价目表**应付**（ListTotal）。
+// 展示口径与状态栏一致：实收 > 0 用实收，实收为 0 回落到清单价 —— 只读 Total 的
+// 后果就是 OpenCode Zen Go 这类端点整块看板显示 $0.00（2026-12-01 报障）。
+function costFromTable(entry, prices) {
   const p = priceFor(prices, entry.provider, entry.model)
-  if (!p) return { usd: 0, priced: false }
-  const u = entry.raw.Usage
+  if (!p) return null
+  const u = entry.raw?.Usage || {}
   const miss = Math.max(0, Number(u.Input || 0) - Number(u.CacheRead || 0) - Number(u.CacheWrite || 0))
   const usd =
     (miss * p.input +
@@ -187,7 +187,34 @@ export function costUsdOf(entry, prices) {
       Number(u.CacheWrite || 0) * p.cacheWrite +
       Number(u.Output || 0) * p.output) /
     1e6
-  return { usd, priced: true }
+  return usd
+}
+
+export function costUsdOf(entry, prices) {
+  const c = entry.raw?.Usage?.Cost || {}
+  const billed = Math.max(0, Number(c.Total || 0) / 1e6)
+  const list = Math.max(0, Number(c.ListTotal || 0) / 1e6)
+  const fromTable = costFromTable(entry, prices)
+  // 1) 实收 > 0：实收就是答案（清单价存在时只做对照，不存在就按价目补一个）。
+  if (billed > 0) {
+    return { usd: billed, billedUsd: billed, listUsd: list > 0 ? list : fromTable ?? 0, priced: true }
+  }
+  // 2) 上游给了清单价：用它。
+  if (list > 0) return { usd: list, billedUsd: 0, listUsd: list, priced: c.Priced !== false }
+  // 3) 上游实收 0 且没有清单价：分两种情况，别混。
+  //    explicit_zero = 免费额度，0 是**结论**，配了价目也不许凭空造钱；
+  //    upstream 且两个 0 = 这行写在「清单价」落地之前 → 按当前价目重算（与
+  //    desktop/bridge/metrics.go 的 listCostAt 同一条规则），否则历史行永远是 $0.00。
+  if (c.Source === 'explicit_zero') {
+    return { usd: 0, billedUsd: 0, listUsd: 0, priced: c.Priced !== false }
+  }
+  if (c.Source === 'upstream') {
+    if (fromTable == null) return { usd: 0, billedUsd: 0, listUsd: 0, priced: c.Priced !== false }
+    return { usd: fromTable, billedUsd: 0, listUsd: fromTable, priced: true }
+  }
+  // 4) 没有 Cost 的旧行：直接按价目表折算（实收 = 清单价 = 算出来的数）。
+  if (fromTable == null) return { usd: 0, billedUsd: 0, listUsd: 0, priced: false }
+  return { usd: fromTable, billedUsd: fromTable, listUsd: fromTable, priced: true }
 }
 
 /** 把一行 metrics.jsonl 归一化成看板口径。 */
@@ -223,6 +250,8 @@ export function normalizeMetric(raw, prices = {}) {
     uncachedInput,
     total: billedInput + output,
     costUsd: cost.usd,
+    billedUsd: cost.billedUsd,
+    listUsd: cost.listUsd,
     priced: cost.priced,
   }
 }
@@ -1039,6 +1068,8 @@ function emptyTotals() {
     calls: 0,
     retries: 0,
     costUsd: 0,
+    billedUsd: 0,
+    listUsd: 0,
     pricedCalls: 0,
     unpricedCalls: 0,
   }
@@ -1055,6 +1086,8 @@ function addTotals(t, e) {
   if (e.kind === 'attempt_failed') t.retries += 1
   else t.calls += 1
   t.costUsd += e.costUsd
+  t.billedUsd += e.billedUsd
+  t.listUsd += e.listUsd
   if (e.priced) t.pricedCalls += 1
   else t.unpricedCalls += 1
 }
@@ -1129,7 +1162,7 @@ export function buildReport({
         id: e.sid,
         workspace: e.ws,
         tokens: 0, input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, uncachedInput: 0,
-        costUsd: 0, calls: 0, retries: 0, pricedCalls: 0, unpricedCalls: 0,
+        costUsd: 0, billedUsd: 0, listUsd: 0, calls: 0, retries: 0, pricedCalls: 0, unpricedCalls: 0,
         firstTs: e.ts, lastTs: e.ts, maxInput: 0, models: new Map(),
       }
       sessions.set(e.sid, s)
@@ -1142,6 +1175,8 @@ export function buildReport({
     s.cacheWrite += e.cacheWrite
     s.uncachedInput += e.uncachedInput
     s.costUsd += e.costUsd
+    s.billedUsd += e.billedUsd
+    s.listUsd += e.listUsd
     if (e.kind === 'attempt_failed') s.retries += 1
     else s.calls += 1
     if (e.priced) s.pricedCalls += 1
@@ -1189,6 +1224,8 @@ export function buildReport({
         cacheWrite: s.cacheWrite,
         uncachedInput: s.uncachedInput,
         costUsd: s.costUsd,
+        billedUsd: s.billedUsd,
+        listUsd: s.listUsd,
         calls: s.calls,
         retries: s.retries,
         pricedCalls: s.pricedCalls,
@@ -1327,7 +1364,7 @@ export function buildReport({
   for (const e of rangeEntries) {
     let g = modelMap.get(e.modelKey)
     if (!g) {
-      g = { key: e.modelKey, provider: e.provider, model: e.model, tokens: 0, input: 0, output: 0, cacheRead: 0, uncachedInput: 0, costUsd: 0, calls: 0, errors: 0, pricedCalls: 0, unpricedCalls: 0 }
+      g = { key: e.modelKey, provider: e.provider, model: e.model, tokens: 0, input: 0, output: 0, cacheRead: 0, uncachedInput: 0, costUsd: 0, billedUsd: 0, listUsd: 0, calls: 0, errors: 0, pricedCalls: 0, unpricedCalls: 0 }
       modelMap.set(e.modelKey, g)
     }
     g.tokens += e.total
@@ -1336,6 +1373,8 @@ export function buildReport({
     g.cacheRead += e.cacheRead
     g.uncachedInput += e.uncachedInput
     g.costUsd += e.costUsd
+    g.billedUsd += e.billedUsd
+    g.listUsd += e.listUsd
     if (e.kind === 'attempt_failed') g.errors += 1
     else g.calls += 1
     if (e.priced) g.pricedCalls += 1
@@ -1468,6 +1507,8 @@ export function buildReport({
       cacheRead: totals.cacheRead,
       cacheWrite: totals.cacheWrite,
       costUsd: totals.costUsd,
+      billedUsd: totals.billedUsd,
+      listUsd: totals.listUsd,
       calls: totals.calls,
       retries: totals.retries,
       cacheHit: pct(totals.cacheRead, totals.input),
@@ -1575,6 +1616,10 @@ export function createHandler({ dataDir = goCodeDir(), index: initialIndex, warm
       return json(res, 200, {
         ok: true,
         pid: process.pid,
+        // 宿主复用一个「已经在跑」的服务之前要比这个时刻与 server.mjs 的 mtime：
+        // 进程比代码旧 = 它跑的是旧代码，宿主会直接报错而不是静默复用
+        //（dev 软链让面板静态文件热更新，服务端代码不重启不生效）。
+        startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(),
         port: Number(process.env.PORT || DEFAULT_PORT),
         indexFiles: Object.keys(index.files || {}).length,
       })

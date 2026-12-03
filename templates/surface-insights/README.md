@@ -35,8 +35,11 @@ Node 程序，可以只读这些本机文件。manifest 里**没有声明任何�
   - `Input` 是否含缓存读写由 `InputSemantics` 判定：inclusive（OpenAI）直接用；exclusive
     （Anthropic，`protocol:anthropic` / `annotation:exclusive`）总输入 = Input + CacheRead +
     CacheWrite。计费 Token = 总输入 + Output。
-  - 成本优先用上游自报的 `Usage.Cost.Total`（µUSD）；没有时按内置价表 + `settings.json`
-    的 `provider[].prices` 现算。上游报 0 就是 0（订阅/免费额度），界面写「上游未计费」。
+  - 成本有两个数：`Usage.Cost.Total` 是**实收**（µUSD，订阅/额度端点恒 0 是正确结论），
+    `Usage.Cost.ListTotal` 是**清单价**（按价目表应付）。展示口径与状态栏一致：
+    实收 > 0 显示实收，实收为 0 显示清单价，差额写在 KPI 副行 —— 只读 Total 会让
+    OpenCode Zen Go 这类端点的整块看板显示 `$0.00`（2026-12-01 报障）。
+    没有 Cost 的旧行按内置价表 + `settings.json` 的 `provider[].prices` 现算（两者相等）。
   - 推理（Reasoning）是 Output 的拆分，**不重复加总**。
 - **工具 / 命令 / 技能 / 耗时**：`~/.go-code/events/<wsKey>/<sid>.jsonl`
   - `tool_run_start` / `tool_run_end` → 工具次数、失败、时长；

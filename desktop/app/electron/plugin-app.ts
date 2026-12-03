@@ -37,6 +37,11 @@ export interface PluginAppOpenInput {
   commands: string[]
   /** manifest.web.start：有它则先确保服务就绪再 loadURL */
   start?: SurfaceWebStartDecl
+  /**
+   * 插件内容修订（surface index 的 hash，dev 软链下改 server.mjs 就会变）。
+   * 变了 = 服务端代码变了 → 先停旧进程再起：静态文件随软链热更新，服务端不会。
+   */
+  revision?: string
   /** manifest.web.permissions：目前只支持 media（麦克风/摄像头） */
   permissions?: string[]
 }
@@ -47,6 +52,8 @@ interface AppEntry {
   url: string
   webUrl: string
   start?: SurfaceWebStartDecl
+  /** 内容修订（见 PluginAppOpenInput.revision）；与当前索引不一致 = 换过代码 */
+  revision: string
   origin: string
   events: Set<string>
   commands: Set<string>
@@ -178,6 +185,7 @@ function createEntry(win: BrowserWindow, req: PluginAppOpenInput): AppEntry {
     url: req.url,
     webUrl: req.webUrl || req.url,
     ...(req.start ? { start: req.start } : {}),
+    revision: req.revision ?? '',
     origin,
     events: new Set(req.events),
     commands: new Set(req.commands),
@@ -247,7 +255,7 @@ function loadEntry(e: AppEntry): void {
 async function beginEntry(e: AppEntry): Promise<{ ok: boolean; error?: string }> {
   if (e.start) {
     setStatus(e, 'starting')
-    const r = await ensurePluginServer(e.pluginId, { url: e.webUrl, start: e.start })
+    const r = await ensurePluginServer(e.pluginId, { url: e.webUrl, start: e.start }, e.revision)
     if (!r.ok) {
       const msg = r.error || '插件服务启动失败'
       setStatus(e, 'error', msg, undefined, r.logs)
@@ -291,11 +299,15 @@ export async function openPluginApp(win: BrowserWindow, req: PluginAppOpenInput)
     // 同一 key 换 URL（manifest 升级/热加载）：重新加载，但保留视图与 partition。
     // 换 URL 意味着旧服务可能不再对应这个页面 → 先停掉宿主自己起的旧服务。
     const nextWebUrl = req.webUrl || req.url
-    if (cur.url !== req.url || cur.webUrl !== nextWebUrl) {
+    const nextRevision = req.revision ?? ''
+    // 换 URL 或换代码（dev 改 server.mjs / 重装升级）都要先停旧服务：服务端代码只在
+    // 进程重启时重新加载，不停就等于把旧进程接着用（2026-12-01 $0.00 报障）。
+    if (cur.url !== req.url || cur.webUrl !== nextWebUrl || cur.revision !== nextRevision) {
       stopPluginServer(cur.pluginId)
       cur.url = req.url
       cur.webUrl = nextWebUrl
       cur.start = req.start
+      cur.revision = nextRevision
       cur.origin = originOf(req.url)
       cur.events = new Set(req.events)
       cur.commands = new Set(req.commands)

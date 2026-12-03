@@ -4,7 +4,16 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { baseServerEnv, joinHealthUrl, resolveServerCwd, serverTimeoutMs, stripAnsi } from './plugin-server-common.ts'
+import {
+  baseServerEnv,
+  joinHealthUrl,
+  pickEntryScript,
+  resolveServerCwd,
+  serverSig,
+  serverTimeoutMs,
+  staleServerReason,
+  stripAnsi,
+} from './plugin-server-common.ts'
 
 function mkPlugin(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plugin-server-cwd-'))
@@ -54,4 +63,48 @@ test('timeout 缺省/夹取；ANSI 清理', () => {
   assert.equal(serverTimeoutMs(1500), 1500)
   assert.equal(serverTimeoutMs(999999), 60000)
   assert.equal(stripAnsi('\u001b[31mred\u001b[0m'), 'red')
+})
+
+// —— 服务身份与新鲜度：dev 改了 server.mjs 必须能重启、外部的旧进程必须说出来 ——
+
+test('serverSig：内容修订进身份（改代码 ⇒ sig 变 ⇒ 重启服务）', () => {
+  const web = { url: 'http://127.0.0.1:5391', start: { command: 'node', args: ['server.mjs'] } }
+  const a = serverSig(web, 'h1')
+  assert.equal(a, serverSig(web, 'h1'))
+  assert.notEqual(a, serverSig(web, 'h2'))
+  // 没修订也要与「有修订」区分：老调用方（不带 revision）不能命中带修订的缓存。
+  assert.notEqual(serverSig(web), serverSig(web, 'h1'))
+})
+
+test('pickEntryScript：跳过开关，取相对 cwd 的真实文件；子命令/内联代码返回 undefined', () => {
+  const dir = mkPlugin()
+  fs.writeFileSync(path.join(dir, 'server.mjs'), 'export {}')
+  assert.equal(pickEntryScript(['--inspect', 'server.mjs'], dir), path.join(dir, 'server.mjs'))
+  assert.equal(pickEntryScript([path.join(dir, 'server.mjs')], dir), path.join(dir, 'server.mjs'))
+  assert.equal(pickEntryScript([], dir), undefined)
+  assert.equal(pickEntryScript(['run', 'dev'], dir), undefined)
+  assert.equal(pickEntryScript(['-e', 'console.log(1)'], dir), undefined)
+  assert.equal(pickEntryScript(['5391'], dir), undefined)
+})
+
+test('staleServerReason：进程比入口脚本旧 ⇒ 报错（带 pid 与时刻）；其余一律不判', () => {
+  const entry = '/p/server.mjs'
+  const started = '2026-11-25T18:48:18.000Z'
+  const newer = Date.parse(started) + 60 * 60 * 1000
+  const reason = staleServerReason({ pid: 70405, startedAt: started }, entry, newer)
+  assert.ok(reason)
+  assert.match(reason!, /70405/)
+  assert.match(reason!, /server\.mjs/)
+  assert.match(reason!, /不会热加载/)
+  // 进程在改动之后起（当前代码）：复用
+  assert.equal(staleServerReason({ pid: 1, startedAt: started }, entry, Date.parse(started) - 1000), undefined)
+  // 抖动容差内不算旧
+  assert.equal(staleServerReason({ pid: 1, startedAt: started }, entry, Date.parse(started) + 1000), undefined)
+  // health 不给 startedAt / 认不出入口脚本 / 拿不到 mtime：不猜，跳过
+  assert.equal(staleServerReason({ pid: 1 }, entry, newer), undefined)
+  assert.equal(staleServerReason(undefined, entry, newer), undefined)
+  assert.equal(staleServerReason({ pid: 1, startedAt: started }, undefined, newer), undefined)
+  assert.equal(staleServerReason({ pid: 1, startedAt: started }, entry, undefined), undefined)
+  // 坏 startedAt：同样跳过（缺信息不等于旧代码）
+  assert.equal(staleServerReason({ pid: 1, startedAt: 'not-a-date' }, entry, newer), undefined)
 })

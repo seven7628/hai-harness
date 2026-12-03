@@ -235,7 +235,19 @@ function renderKpis(r) {
   $('kpi-tokens-sub').textContent = `输入 ${fmtTokens(k.input)} · 输出 ${fmtTokens(k.output)}${k.reasoning ? ` · 思考 ${fmtTokens(k.reasoning)}` : ''}`
   $('kpi-cost').textContent = fmtMoney(k.costUsd)
   const pricedHint = k.pricedCalls + k.unpricedCalls > 0 ? `${k.pricedCalls}/${k.pricedCalls + k.unpricedCalls} 有价` : '—'
-  $('kpi-cost-sub').textContent = k.costUsd === 0 && k.pricedCalls > 0 ? `上游未计费 · ${k.calls} 次调用` : `${k.calls} 次调用 · ${pricedHint}`
+  // 两个数各有含义（与状态栏同一条口径）：实收 > 0 显示实收；实收为 0（订阅/额度端点）
+  // 显示清单价，并在副行里把差额说清楚 —— 只显示一个 $0.00 会被读成「没花钱」。
+  const billed = k.billedUsd || 0
+  const list = k.listUsd || 0
+  if (billed > 0 && list > billed + 1e-9) {
+    $('kpi-cost-sub').textContent = `实收 ${fmtMoney(billed)} · 清单价 ${fmtMoney(list)} · ${k.calls} 次调用`
+  } else if (billed <= 0 && list > 0) {
+    $('kpi-cost-sub').textContent = `配额内实收 $0 · 按清单价 ${fmtMoney(list)} · ${k.calls} 次调用`
+  } else if (k.costUsd === 0 && k.pricedCalls > 0) {
+    $('kpi-cost-sub').textContent = `上游未计费 · ${k.calls} 次调用`
+  } else {
+    $('kpi-cost-sub').textContent = `${k.calls} 次调用 · ${pricedHint}`
+  }
   $('kpi-hit').textContent = k.input > 0 ? fmtPct(k.cacheHit, 1) : '—'
   $('kpi-hit-sub').textContent = `缓存读取 ${fmtTokens(k.cacheRead)}`
   $('kpi-calls').textContent = String(k.calls)

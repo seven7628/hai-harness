@@ -16,7 +16,7 @@ import {
   isSubagentStart,
 } from './server.mjs'
 
-function metric({ ts = '2026-11-25T10:00:00-08:00', input = 1000, output = 100, cacheRead = 0, cacheWrite = 0, reasoning = 0, sem = 'protocol:openai', provider = 'p', model = 'm', sid = 's1', ws = '/w', kind = 'call', cost = null } = {}) {
+function metric({ ts = '2026-11-25T10:00:00-08:00', input = 1000, output = 100, cacheRead = 0, cacheWrite = 0, reasoning = 0, sem = 'protocol:openai', provider = 'p', model = 'm', sid = 's1', ws = '/w', kind = 'call', cost = null, prices = {} } = {}) {
   return normalizeMetric({
     Timestamp: ts,
     Workspace: ws,
@@ -33,7 +33,7 @@ function metric({ ts = '2026-11-25T10:00:00-08:00', input = 1000, output = 100, 
       InputSemantics: sem,
       Cost: cost || { Total: 0, Priced: true, Source: 'upstream' },
     },
-  })
+  }, prices)
 }
 
 test('inclusive 语义：Input 已含缓存读取，计费总量不重复加', () => {
@@ -71,6 +71,19 @@ test('上游自报成本（µUSD）优先，零价仍是已定价', () => {
   const e = metric({ cost: { Total: 1234, Priced: true, Source: 'upstream' } })
   assert.equal(e.costUsd, 0.001234)
   assert.equal(e.priced, true)
+})
+
+test('订阅端点实收 0 → 用清单价展示，两个数都留着（2026-12-01 报障）', () => {
+  // OpenCode Zen Go 这类端点每笔 Total=0、ListTotal 有值：只读 Total 会让整块看板 $0.00。
+  const e = metric({ cost: { Total: 0, Priced: true, Source: 'upstream', ListTotal: 2874 } })
+  assert.equal(e.costUsd, 0.002874) // 展示口径：实收为 0 回落到清单价
+  assert.equal(e.billedUsd, 0)
+  assert.equal(e.listUsd, 0.002874)
+  assert.equal(e.priced, true)
+  // 实收 > 0 时实收优先，清单价只做对照（不是相加）。
+  const paid = metric({ cost: { Total: 500, Priced: true, Source: 'upstream', ListTotal: 900 } })
+  assert.equal(paid.costUsd, 0.0005)
+  assert.equal(paid.listUsd, 0.0009)
 })
 
 test('无价行标记 unpriced（成本 0 不等于免费）', () => {
@@ -280,4 +293,51 @@ test('loadTitles：手动标题覆盖 AI 标题', async () => {
   assert.equal(titles.a, '手动')
   assert.equal(titles.b, 'AI-B')
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+// —— 金额：清单价落地前的历史行、免费额度、账上没价 —— 三条不能混 ——
+
+const USER_PRICES = { opencode2: { 'deepseek-v4.1-flash': { input: 0.15, cache_read: 0.003, cache_write: 0, output: 0.6 } } }
+
+test('历史行（upstream 实收 0、无 ListTotal）按当前价目重算，实收仍为 0', () => {
+  const e = metric({
+    provider: 'opencode2',
+    model: 'deepseek-v4.1-flash',
+    input: 1000,
+    cacheRead: 800,
+    output: 100,
+    cost: { Total: 0, Priced: true, Source: 'upstream' },
+    prices: USER_PRICES,
+  })
+  // 未命中输入 200 ×0.15 + 缓存 800 ×0.003 + 输出 100 ×0.6（µUSD/1e6）
+  const want = (200 * 0.15 + 800 * 0.003 + 100 * 0.6) / 1e6
+  assert.ok(Math.abs(e.costUsd - want) < 1e-12, `${e.costUsd} != ${want}`)
+  assert.equal(e.billedUsd, 0)
+  assert.ok(Math.abs(e.listUsd - want) < 1e-12)
+  assert.equal(e.priced, true)
+})
+
+test('explicit_zero（免费额度）配了价目也保持 0：免费是结论，不是缺数据', () => {
+  const e = metric({
+    provider: 'opencode2',
+    model: 'deepseek-v4.1-flash',
+    cost: { Total: 0, Priced: true, Source: 'explicit_zero' },
+    prices: USER_PRICES,
+  })
+  assert.equal(e.costUsd, 0)
+  assert.equal(e.listUsd, 0)
+  assert.equal(e.priced, true)
+})
+
+test('账上没价（provider/model 都不在价目里）仍是 0，且不冒充已定价', () => {
+  const e = metric({ provider: 'mystery', model: 'unknown-model', cost: null, prices: USER_PRICES })
+  assert.equal(e.costUsd, 0)
+  assert.equal(e.listUsd, 0)
+})
+
+test('上游实收 > 0：实收就是答案，清单价只在有值时做对照', () => {
+  const e = metric({ cost: { Total: 4200, ListTotal: 9075, Priced: true, Source: 'upstream' }, prices: USER_PRICES })
+  assert.ok(Math.abs(e.costUsd - 0.0042) < 1e-12)
+  assert.ok(Math.abs(e.billedUsd - 0.0042) < 1e-12)
+  assert.ok(Math.abs(e.listUsd - 0.009075) < 1e-12)
 })
