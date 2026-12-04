@@ -128,37 +128,31 @@ const bashModelSpillThreshold = bashModelOutputLimit
 // bashSpillDirPrefix 落盘目录前缀（os.MkdirTemp 在系统临时目录下建，见 ensureSpillDir）。
 const bashSpillDirPrefix = "hai-harness-bash-spill-"
 
-// bashDescription 是 bash 工具的描述正文（**不含**工作目录那一行）。
+// bashDescription 是 bash 工具的描述正文（**静态**，不含工作目录）。
 //
-// ⚠️ 别在这里写"当前目录"：那一行是**每请求重算**的（见 DescribeFor），
-// 写死就等于告诉模型一个过期的目录。
-var bashDescription = "Execute a bash command and return its output (stdout+stderr). The command runs with `bash -c` when bash is available (falls back to POSIX sh); under bash, pipes, heredocs, process substitution `<(…)`, arrays and `[[ ]]` work. For file operations (read/search/edit/find files), prefer the dedicated tools (read_file/grep/edit_file/glob) — they return more refined results; use bash for command execution, builds, tests, git, and scripts. Keep a whole shell step in ONE call (commands joined with &&, loops, heredocs) rather than one command per call — and don't wrap a single command in a codemode script: a single-call script only adds a process spawn and hands the output back as JSON instead of text. The working directory persists across calls within this session: after a command like `cd /some/dir && make`, subsequent commands start in /some/dir (no need to re-cd); use `cd` to change it again, or use absolute paths to escape. Each command runs as an isolated process (env/state other than the directory does not persist). PROCESS LIFETIME: processes a command leaves behind are killed when it finishes. A trailing `&` or run_in_background: true starts a background process instead (it returns a pid and a log file, and survives later commands) when the execution backend supports background runs; otherwise the call returns a clear error. PIPELINES: each stage's exit code is captured — a failing build/test stage is reported even if the final `tail`/`head`/`grep` succeeds; benign stage exits (grep no match, diff differences) are not treated as failures. Prefer `cmd | tail` over `cmd | head` when you need the whole output. " + userlandNote() + " High-risk commands (rm clearing, sudo, disk operations, curl|sh, etc.) are statically blocked; when approval is enabled, commands require user confirmation before running."
+// ⚠️ 这里绝不能拼「当前目录」这类每请求变化的值：tools 是前缀缓存的**第一段**，
+// schema 字节一变，工具表之后的 system 与全部对话都无法命中（实测：一次 `cd`
+// 让下一次请求的 cache_read 从 ~140k 掉到 9.8k，整段上下文按全价重读）。
+// cwd 的模型可见载体是**工具结果**：cd 生效时结果里追加
+// "Working directory is now <dir>"（见 cwdChangeNotice），位置在尾部、缓存友好。
+var bashDescription = "Execute a bash command (stdout+stderr). Prefer read_file/grep/edit_file/glob for file work; use bash for builds, tests, git, scripts. Keep a whole shell step in one call (e.g. `cd dir && make`). The cwd persists across calls; a successful cd appends `Working directory is now <dir>` to the result — run `pwd` if unsure. Commands run isolated (env does not persist); processes left behind are killed unless run_in_background=true or the command ends with `&` (returns pid + log). Pipeline exit codes are reported per stage; `cmd | tail` is fine. Dangerous commands (rm clearing, sudo, disk ops, curl|sh) are blocked. " + userlandNote()
 
-// bashDescribe 拼工具描述：固定格式 + 该调用方当前的工作目录。
+// bashDescribe 返回**静态**描述（不随 cwd / 分区变化）。
 //
-// 为什么 cwd 要放进**工具描述**（而不是靠一条额外消息）：
-//
-//	· 模型每个请求都看得到工具 schema ⇒ 这是**最稳的 cwd 载体**
-//	· 上下文压缩不动 schema ⇒ 压缩后模型仍然知道自己在哪
-//	· 会话恢复后每请求重算 ⇒ 恢复后不会拿着历史里的旧目录
-//	· 首轮就有 ⇒ 模型第一次 cd 之前就知道起点（不必先 cd 一次探路）
-func bashDescribe(cwd string) string {
-	return "Working directory: " + cwd + "\n" + bashDescription
-}
+// 历史（2026-11-19 的 D' 方案）曾把 cwd 写进描述，理由是「模型每请求都看得到」；
+// 但它把工具表变成动态前缀，一次 `cd` 就整段缓存失效，代价远大于收益。cwd 改由
+// 工具结果里的 cd 回执承载；首轮的起点由 system 的 Current Workspace 给出。
+func bashDescribe() string { return bashDescription }
 
-// describe 本实例的描述（静态版：按构造 cwd = 工作区根）。
-func (t *BashTool) describe(cwd string) string { return bashDescribe(cwd) }
+// describe 本实例的描述（静态）。
+func (t *BashTool) describe() string { return bashDescribe() }
 
-// DescribeFor 按调用方给出描述（含**该调用方当前的工作目录**，实现 tools.ContextDescriber）。
+// DescribeFor 实现 tools.ContextDescriber，但返回**与调用方无关**的静态描述。
 //
-// 必须按 ctx 取分区键：主 agent 与子 agent 各有自己的 cwd
-// （语义对齐 Claude Code：子 agent 不继承父级的 cd）。
+// 保留这个接口是为了不改变引擎的调用路径；cwd 分区只影响**执行**（t.wd.Current），
+// 不再影响 schema —— 这是前缀缓存命中率的不变量。
 func (t *BashTool) DescribeFor(ctx context.Context) string {
-	cwd := t.Cwd
-	if t.wd != nil {
-		cwd = t.wd.Current(CwdKey(ctx))
-	}
-	return t.describe(cwd)
+	return t.describe()
 }
 
 // NewBashTool 创建 bash 工具（FileTools.Tools() 默认注册）。
@@ -172,11 +166,11 @@ func NewBashTool(cwd string, timeout time.Duration, sbx sandbox.Sandbox, appAllo
 	t := &BashTool{
 		BaseTool: tools.BaseTool{
 			Name_:        "bash",
-			Description_: bashDescribe(cwd),
+			Description_: bashDescribe(),
 			Params_: tools.Obj(map[string]any{
-				"command":           tools.Str("Command to execute (bash syntax; POSIX-compatible subset when bash is unavailable)"),
-				"timeout":           tools.Map{"type": "number", "minimum": 1, "maximum": 3600, "default": 300, "description": "Command timeout in seconds (optional; default 300 (600 for full-suite build/test commands), range 1-3600). " + timeoutParamNote()},
-				"run_in_background": tools.Bool("Run the command as a background process and return immediately (optional; default false). Use it for anything that must keep running (dev server, watcher); it returns a pid and a log file, and survives later commands. Requires the execution backend to support background runs; if it does not, the call returns a clear error instead of silently running in the foreground."),
+				"command":           tools.Str("Command to execute"),
+				"timeout":           tools.Map{"type": "number", "minimum": 1, "maximum": 3600, "default": 300, "description": "Seconds, 1-3600 (default 300; 600 for full-suite build/test)"},
+				"run_in_background": tools.Bool("Run in background; returns pid + log, survives later commands (default false)"),
 			}, "command"),
 			CanParallel_: false,
 		},
@@ -213,7 +207,7 @@ func NewBashToolWithWorkdir(wd *workdir.State, timeout time.Duration, sbx sandbo
 //
 // 引擎在工具实现 tools.ContextDescriber 时会优先用 DescribeFor(ctx)；
 // 这里的返回值给「没有调用方」的场景（工具清单展示、审批文案等）。
-func (t *BashTool) Description() string { return t.describe(t.Cwd) }
+func (t *BashTool) Description() string { return t.describe() }
 
 // ToolTimeout 实现 tools.ToolTimeoutProvider：声明工具级默认时限
 // （NewBashTool 传入；<=0 → 5 分钟）。引擎据 TimeoutForArgs 可再按本次参数覆盖。

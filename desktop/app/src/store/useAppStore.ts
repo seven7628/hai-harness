@@ -210,7 +210,7 @@ export interface ToastState {
 
 // 内置 provider 预设清单（对齐 SettingsModal BUILTIN_PROVIDERS；addProvider 判断
 // 是否该用 minimal compat 默认 —— 内置/preset 走官方完整能力，只有自定义走 minimal）。
-export const BUILTIN_PROVIDER_IDS = ['deepseek', 'openai', 'opencode', 'kimi', 'zhipu', 'anthropic', 'groq', 'xai', 'mistral', 'minimax', 'qwen', 'xiaomi', 'together', 'fireworks', 'cerebras', 'baseten', 'nvidia', 'huggingface', 'openrouter', 'openai-codex', 'github-copilot', 'kimi-coding', 'opendesign']
+export const BUILTIN_PROVIDER_IDS = ['deepseek', 'openai', 'opencode', 'kimi', 'zhipu', 'anthropic', 'groq', 'xai', 'mistral', 'minimax', 'minimax-token-plan', 'qwen', 'xiaomi', 'together', 'fireworks', 'cerebras', 'baseten', 'nvidia', 'huggingface', 'openrouter', 'openai-codex', 'github-copilot', 'kimi-coding', 'opendesign']
 
 export interface GitStatus { is_repo: boolean; root?: string; branch?: string; head?: string; detached?: boolean; ahead: number; behind: number; staged: number; modified: number; untracked: number; conflicted: number; clean: boolean }
 export interface GitFile { path: string; status: string; staged: boolean; additions: number; deletions: number; diff?: string; changedAt?: number }
@@ -2848,7 +2848,8 @@ export const KNOWN_MODEL_INPUT_TYPES: Record<string, Record<string, string[]>> =
   zhipu: { 'glm-5v-turbo': ['text', 'image'], 'glm-5.3-flash': ['text', 'image'] },
   kimi: { 'kimi-k2.6': ['text', 'image'], 'kimi-k2.7-code': ['text', 'image'], 'kimi-k2.7-code-highspeed': ['text', 'image'], 'kimi-k2.5': ['text', 'image'], 'kimi-k3': ['text', 'image'] },
   opencode: { 'deepseek-v4.1-flash': ['text', 'image'], 'claude-haiku-5-5': ['text', 'image'], 'deepseek-v4-flash-vision-exp': ['text', 'image'], 'kimi-k3': ['text', 'image'], 'kimi-k2.6': ['text', 'image'], 'kimi-k2.7-code': ['text', 'image'], 'kimi-k2.5': ['text', 'image'], 'mimo-v2.6-pro': ['text', 'image'], 'mimo-v2.6-flash': ['text', 'image'], 'mimo-v2.5': ['text', 'image'], 'glm-5.3-flash': ['text', 'image'], 'qwen3.6-plus': ['text', 'image'], 'qwen3.7-plus': ['text', 'image'], 'qwen3.8-max': ['text', 'image'], 'qwen3.8-flash': ['text', 'image'], 'minimax-m3': ['text', 'image'], 'gpt-5.6-luna': ['text', 'image'], 'gpt-6-luna': ['text', 'image'], 'grok-4.6': ['text', 'image'], 'muse-spark-1.2-contributor': ['text', 'image'] },
-  minimax: { 'MiniMax-M3': ['text', 'image'] },
+  minimax: { 'MiniMax-M4': ['text', 'image'], 'MiniMax-M3.1-Flash': ['text', 'image'], 'MiniMax-M3': ['text', 'image'] },
+  'minimax-token-plan': { 'MiniMax-M4': ['text', 'image'], 'MiniMax-M3.1-Flash': ['text', 'image'], 'MiniMax-M3': ['text', 'image'] },
   xai: { 'grok-4.6': ['text', 'image'], 'grok-4.5': ['text', 'image'] },
 }
 

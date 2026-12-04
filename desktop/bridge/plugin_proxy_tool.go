@@ -325,6 +325,8 @@ func normalizeSurfaceExposure(e tools.ToolExposure) tools.ToolExposure {
 // 规则）：没有 codemode 就没有 searchTools，藏起来的工具等于不可达。
 func surfaceToolExposure(decl surfaceToolDecl, codemodeEnabled bool) tools.ToolExposure {
 	switch strings.ToLower(strings.TrimSpace(decl.Exposure)) {
+	case "direct":
+		return tools.ExposureDirect
 	case "codemode":
 		if codemodeEnabled {
 			return tools.ExposureCodemode
@@ -336,6 +338,12 @@ func surfaceToolExposure(decl surfaceToolDecl, codemodeEnabled bool) tools.ToolE
 		}
 		return tools.ExposureDirect
 	default:
+		// 2026-12 用户决定：插件工具默认只在 CodeMode 下加载/执行，不进 tools。
+		// 显式 exposure:"direct" 仍可覆盖；codemode 关闭时回退 direct（否则工具
+		// 既不在工具表、也没有 searchTools 通道 = 整体不可达）。
+		if codemodeEnabled {
+			return tools.ExposureCodemode
+		}
 		return tools.ExposureDirect
 	}
 }

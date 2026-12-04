@@ -53,11 +53,9 @@ type resumeArgs struct {
 func (t *agentResumeTool) Name() string { return "agent_resume" }
 
 func (t *agentResumeTool) Description() string {
-	return "Resume a FINISHED background subagent task (task-XXXXXXXX) so it continues in place: the same task_id is re-driven from its last checkpoint, which holds the full conversation context (not a lossy summary). " +
-		"Use it when a task ended without delivering what you needed — interrupted, failed, timed out, or abandoned after a restart — and you want the same subagent to continue instead of starting over from scratch. " +
-		"Subagent tasks persist like the main session: every round checkpoints the effective context plus usage to disk, so resuming restores real context and does not redo completed work. The task keeps its id, name and delivery chain; its result is pushed back automatically like any spawned task, and the response carries the SAME task_id (watch for its task_started event flipping the card back to running). " +
-		"Works even after a process restart: state and journal live on disk keyed by task_id, so a task from a previous run can still be resumed as long as its files remain. If no checkpoint exists (a task predating this, or a host without persistence), it falls back to rebuilding a handoff brief from the journal — lossy, but still better than starting over. " +
-		"This does NOT fit a completed task that already delivered the right result — re-running costs tokens and may duplicate side effects, so check with TaskOutput first: if the work is actually done, do not resume. It cannot resume a task that is still running (use agent_send to steer it, or agent_interrupt to stop it). Promoted tool tasks (tooltask-*) have no journal and cannot be resumed."
+	return "Resume a FINISHED background subagent (same task_id) from its last checkpoint — full context, not a lossy summary. " +
+		"Use when it was interrupted, failed, timed out, or after a restart. Check TaskOutput first; do not resume work that already delivered the right result (re-running costs tokens and may duplicate side effects). " +
+		"Cannot resume a running task (use agent_send/agent_interrupt); promoted tool tasks have no checkpoint. The result is pushed back automatically; the task keeps its id and delivery chain."
 }
 
 func (t *agentResumeTool) Parameters() any {
@@ -66,16 +64,16 @@ func (t *agentResumeTool) Parameters() any {
 		"properties": map[string]any{
 			"task_id": map[string]any{
 				"type":        "string",
-				"description": "Id of a FINISHED subagent task to resume (task-XXXXXXXX, from agent_spawn / subagent_explore; see TaskList). Must be in a terminal state — completed / interrupted / failed / abandoned — or no longer in this session's task list at all (e.g. a task from a previous process run, as long as its journal file still exists).",
+				"description": "Finished task id (task-XXXXXXXX; see TaskList). Must be terminal or absent from this session.",
 			},
 			"name": map[string]any{
 				"type":        "string",
 				"maxLength":   maxSubAgentNameLen,
-				"description": fmt.Sprintf("Optional. Short label for the resumed task (max %d chars). Defaults to the original task's name.", maxSubAgentNameLen),
+				"description": fmt.Sprintf("Optional short label (max %d); defaults to the original name.", maxSubAgentNameLen),
 			},
 			"message": map[string]any{
 				"type":        "string",
-				"description": "Optional. Additional instruction for this run, appended to the handoff brief (e.g. \"finish writing the file, do not re-run the research\", or \"the build failed — fix the errors\"). Omit to simply continue the original task.",
+				"description": "Optional additional instruction for this run; omit to continue the original task.",
 			},
 		},
 		"required":             []string{"task_id"},

@@ -28,6 +28,15 @@ import (
 
 const defaultContextWindow = 128000
 
+// tokenPlanContextBudget Token Plan 类订阅的默认上下文软上限（tokens）。
+//
+// 1M 窗口是**模型能力**，不是每轮该发送的量。订阅套餐按输入 token 计额度
+// （MiniMax Token Plan 实测：缓存读也计入；72 次 agent 调用 × 平均 ~133k =
+// 9.6M input，占掉 5h 额度的 65%）。把有效窗口压到 128k 后，压缩在 ~102k
+// （128k × 默认 0.8）触发，长任务每轮输入大约减半；需要更大窗口的用户在
+// settings.json 显式写 agent.context_budget_tokens（例如 256000）。
+const tokenPlanContextBudget = 128000
+
 // sandboxSettings settings.json 顶层 sandbox 段（桌面端命令沙箱）。
 //
 // Mode: "none"（进程隔离直通）| "seatbelt"（系统沙箱，缺省）。"seatbelt" 是历史值，
@@ -61,6 +70,17 @@ type agentSettings struct {
 	// 用**指针**字段承载「未配置」语义：0.0 本身不是合法阈值（等于永不压缩），
 	// 与「没写这一项」必须可区分。
 	CompressThreshold *float64 `json:"compress_threshold,omitempty"`
+
+	// ContextBudgetTokens 全局上下文**软上限**（tokens；0/缺失 = 不设上限）。
+	//
+	// 为什么需要（2026-12，Token Plan 额度）：模型窗口 1M ≠ 每轮都该发 1M。
+	// agent 长任务里上下文会长到 200k+，而订阅套餐按输入 token 计额度（缓存命中
+	// 也计数），每轮重发整个历史 → 额度掉得极快（实测 72 次调用 9.6M input）。
+	// 设成 128000/64000 会把「压缩触发线 = min(窗口, 上限) × compress_threshold」
+	// 拉低，用压缩把上下文压在预算内 —— 这是纯压缩方案，不改写历史。
+	//
+	// 只影响 agent 的窗口判定（压缩/展示/max_tokens 钳制），不改变模型真实能力。
+	ContextBudgetTokens *int `json:"context_budget_tokens,omitempty"`
 
 	// FirstChunkTimeoutSec 首字预算秒数（2026-10-11）：单次 LLM 尝试从请求发出到收到首个
 	// provider 事件的上限；首字一到即解除，流开始后**不限总时长**（长 reasoning / 大文档
@@ -155,6 +175,21 @@ func (s agentSettings) compressThreshold() float64 {
 		return codeAgentCompressThreshold
 	}
 	return t
+}
+
+// contextBudgetTokens 生效的上下文软上限（0 = 不设上限）。
+//
+// 下限 16k：再小连系统提示词+工具表都放不下，压缩会在每次请求后立刻再触发
+// （死循环）。上限不设：1M/2M 模型由用户自己决定。
+func (s agentSettings) contextBudgetTokens() int64 {
+	if s.ContextBudgetTokens == nil || *s.ContextBudgetTokens <= 0 {
+		return 0
+	}
+	n := int64(*s.ContextBudgetTokens)
+	if n < 16000 {
+		return 16000
+	}
+	return n
 }
 
 // maxSubagents 主池上限（<=0 = 默认）。
@@ -946,6 +981,16 @@ func (pc *providerConfig) keyLocked(name string) string {
 	if k != "" {
 		return k
 	}
+	// 预设声明的 env_keys（providers.json 单一事实源；MINIMAX_API_KEY 等）——
+	// 与 loadProviderConfig 同一口径，进程内 env 变化也能生效（billing/list_models/
+	// newProvider 全走这里）。按声明顺序取第一个非空：kimi = KIMI_API_KEY → MOONSHOT_API_KEY。
+	if preset := pc.presetFor(name); preset != nil {
+		for _, env := range preset.EnvKeys {
+			if v := strings.TrimSpace(os.Getenv(env)); v != "" {
+				return v
+			}
+		}
+	}
 	switch name {
 	case "openai":
 		return strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
@@ -963,6 +1008,26 @@ func (pc *providerConfig) keyLocked(name string) string {
 		return v
 	}
 	return strings.TrimSpace(os.Getenv("GOCODE_KEY_" + strings.ToUpper(name)))
+}
+
+// presetFor 解析 provider 名对应的预设：
+//  1. id 精确命中（内置预设）；
+//  2. base_url host 反查（用户把同一家加第二次 → minimax-token-plan2 / opencode2；
+//     或自定义 id 指向同一端点）。凭证只按同一声明/同一 host 解析，不会串到别家。
+//
+// 不持锁调用 keyLocked 的那把锁（这里自己取一次、只读 baseURL）。
+func (pc *providerConfig) presetFor(name string) *provider.ProviderPreset {
+	if p := provider.FindProviderPreset(name); p != nil {
+		return p
+	}
+	pc.mu.Lock()
+	base := pc.baseURL[name]
+	pc.mu.Unlock()
+	pid, ok := provider.ProviderIDForBaseURL(base)
+	if !ok {
+		return nil
+	}
+	return provider.FindProviderPreset(pid)
 }
 
 // setProtocol 设置某 provider 的接入协议（set_provider 热切换；payload 兜底 settings.json 落盘时序）。
@@ -1201,16 +1266,29 @@ func (pc *providerConfig) windowFor(name string) int64 {
 // 注册表唯一事实源（settings 显式配置经 syncRegistry/setModels Override 注入）> 默认窗口。
 // 注册表 nil（测试直接构造 providerConfig）时回退旁路表（models map）。
 func (pc *providerConfig) windowForIn(prov, name string) int64 {
+	// settings 读取在锁外（文件 I/O 不持 pc.mu）；窗口本身按注册表/旁路表取。
+	budget := loadAgentSettings().contextBudgetTokens()
+	if budget <= 0 && strings.HasPrefix(prov, "minimax-token-plan") {
+		// 未显式配置时，订阅套餐默认按 128k 预算压缩（见 tokenPlanContextBudget）。
+		budget = tokenPlanContextBudget
+	}
+
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
+	w := int64(0)
 	if pc.registry != nil {
-		if w := pc.registry.ContextWindowFor(prov, name); w > 0 {
-			return w
+		if w = pc.registry.ContextWindowFor(prov, name); w <= 0 {
+			w = defaultContextWindow
 		}
-	} else if w, ok := pc.models[prov][name]; ok && w > 0 {
-		return w
+	} else if v, ok := pc.models[prov][name]; ok && v > 0 {
+		w = v
+	} else {
+		w = defaultContextWindow
 	}
-	return defaultContextWindow
+	if budget > 0 && w > budget {
+		return budget // 软上限：模型仍支持更大窗口，但本 harness 按预算压缩
+	}
+	return w
 }
 
 // maxTokensFor 某模型单次输出上限：设置里显式配置优先；否则已知模型官方默认；

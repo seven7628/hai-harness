@@ -4,7 +4,7 @@
 // 规则是「这个厂商此刻怎么卖」，两者变更节奏不同；而且 providers.json 的 days 字段
 // 需要人类可读的 "mon" 而不是数字 1，改动 schema 的收益不抵风险。
 //
-// 目前只有一条：DeepSeek 直连的分时价。
+// 目前两条：DeepSeek 直连的分时价，MiniMax-M3 的上下文阶梯 + priority 档位价。
 //
 // 依据（2026-11-30 取官方文档 https://api-docs.deepseek.com/quick_start/pricing）：
 //
@@ -39,6 +39,33 @@ func BuiltinPriceRules(provider, model string) []PriceRule {
 		out := make([]PriceRule, len(deepseekPeakRules))
 		copy(out, deepseekPeakRules)
 		return out
+	case "minimax", "minimax-token-plan":
+		return minimaxPriceRules(model)
 	}
 	return nil
+}
+
+// minimaxPriceRules MiniMax 的两个条件维度（官方价目表
+// https://platform.minimax.io/docs/pricing/overview，2026-12 抓取）：
+//
+//  1. 上下文阶梯（MiniMax-M3）：输入 ≤512k 为 0.30/1.20（cache 0.06），>512k 整单
+//     0.60/2.40（cache 0.12）。阶梯是**整单改价**，由 ModelPrice.selectTier 处理。
+//  2. 服务档位（MiniMax-M3）：priority 为标准的 1.5×（0.45/1.80；>512k 0.90/3.60）。
+//     只有请求/响应回显真的用了 priority 才生效 —— 本 Harness 的 anthropic 协议不发
+//     service_tier，规则不会误乘；外部客户端报进来的档位仍能按实收计。
+//
+// M4 / M3.1-Flash 官方价目只有单一档，不挂规则。
+func minimaxPriceRules(model string) []PriceRule {
+	if model != "MiniMax-M3" {
+		return nil
+	}
+	return []PriceRule{
+		{
+			Match: PriceMatch{MinPromptTokens: 512000},
+			Tier: &PriceTier{
+				Input: 0.6, CacheRead: 0.12, CacheWrite: 0, Output: 2.4,
+			},
+		},
+		{Match: PriceMatch{ServiceTier: "priority"}, Factor: 1.5},
+	}
 }

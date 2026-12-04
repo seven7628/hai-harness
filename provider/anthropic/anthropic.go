@@ -178,7 +178,8 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 
 	// 系统提示 → 顶层 system 参数（不是 system role 消息）。
 	// cache_control 决策：构造默认开（WithCacheControl 可强制开关），再按模型
-	// 注册表裁剪（GLM/Kimi 官方直连不支持 → SupportsCacheControl=false 关闭）。
+	// 注册表裁剪（GLM/Kimi 官方直连不支持 → SupportsCacheControl=false 关闭；
+	// MiniMax M3/M3.1/M4 用自动前缀缓存，显式断点同样关闭）。
 	sendCacheControl := p.cacheControl && p.registry.SupportsCacheControl(req.Provider, req.Model)
 	// 缓存 TTL：显式标注（Provider 面板「缓存 TTL」= cache_ttl_1h）> 端点默认
 	// （官方 1h extended TTL；兼容端点 5m —— 它们只实现 Messages 基础协议、不认识 ttl 字段）。
@@ -237,20 +238,26 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 	// （standard|priority），仍会被 UpstreamCost 尾读捕获并用于计费 —— 也就是说
 	// 「将来 Anthropic 真按档位改价」时，这里不需要改，价表加一条 service_tier 规则即可。
 
-	// 兼容端点（智谱 GLM 等）降级：
-	//   1) GLM-5.3 系列强制思考（ThinkingForceOn）：thinking:{type:"disabled"} 会
-	//      400 invalid_request_params —— 显式关思考被忽略（省略 thinking = 默认开）。
-	//   2) 开启思考且非 adaptive：兼容端点不认识 budget_tokens 形式（智谱官方示例
-	//      只用最基础字段）——省略 thinking 字段 = 端点默认行为（GLM 默认开思考），
-	//      最稳妥。adaptive 形式仅官方 Anthropic 新模型支持，兼容端点恒非 adaptive。
-	//   omitThinking 为 true 时整个 thinking 块不发送（既不 enabled 也不 disabled）：
-	//   force-on 模型显式关思考 + 兼容端点非 adaptive 开思考，都走省略。
+	// 兼容端点（智谱 GLM / MiniMax 等）降级：
+	//   1) 强制思考模型（GLM-5.3 / MiniMax-M4）：thinking:{type:"disabled"} 会 400 ——
+	//      显式关思考被忽略。认识 adaptive 的端点照发 adaptive；其余省略 thinking
+	//      （省略 = 端点默认开）。
+	//   2) 开启思考且端点/模型不认识 adaptive：兼容端点不认识 budget_tokens 形式
+	//      （智谱官方示例只用最基础字段）——省略 thinking 字段 = 端点默认行为，
+	//      最稳妥。
+	//   adaptive 的判定：官方 Anthropic 新模型（SupportsThinking）或端点侧模型显式
+	//   声明 compat_adaptive_thinking（MiniMax M4/M3.1/M3 官方声明支持 adaptive +
+	//   output_config.effort）。不能只按模型名/URL 猜：同一模型名经 Copilot / Kimi
+	//   等基础 Messages 代理时仍不认识 adaptive。
+	//   omitThinking 为 true 时整个 thinking 块不发送（既不 enabled 也不 disabled）。
+	adaptive := p.registry.SupportsAdaptiveThinking(req.Provider, req.Model) ||
+		(p.compat && p.registry.SupportsCompatAdaptiveThinking(req.Provider, req.Model))
 	omitThinking := false
 	if p.compat {
 		if p.registry.ThinkingForceOn(req.Provider, req.Model) {
-			// 强制思考：disabled 会 400 → 无论开关都省略（省略 = 默认开）
-			omitThinking = true
-		} else if td.Enabled && !p.registry.SupportsAdaptiveThinking(req.Provider, req.Model) {
+			// 强制思考：disabled 会 400 → 不认识 adaptive 的端点省略（省略 = 默认开）
+			omitThinking = !adaptive
+		} else if td.Enabled && !adaptive {
 			// 兼容端点开思考且非 adaptive：不发送 budget 形式 → 省略（依赖端点默认）
 			omitThinking = true
 		}
@@ -260,21 +267,24 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 	//「显式关闭思考」的意图，对没有思考的模型无意义（严格端点可能拒绝）。
 	sendDisabled := !omitThinking && !td.Enabled && !td.ThinkingUnsupported
 	if sendDisabled {
-		// 官方端点或兼容端点支持 disabled 的模型（minimax 等）显式关思考
+		// 官方端点或兼容端点允许关闭思考的模型（MiniMax-M3 等）显式发 disabled
 		params.Thinking = anthropic.ThinkingConfigParamUnion{
 			OfDisabled: &anthropic.ThinkingConfigDisabledParam{},
 		}
 	}
 	if sendThinking {
-		if p.registry.SupportsAdaptiveThinking(req.Provider, req.Model) {
-			params.Thinking = anthropic.ThinkingConfigParamUnion{
-				OfAdaptive: &anthropic.ThinkingConfigAdaptiveParam{
-					Display: anthropic.ThinkingConfigAdaptiveDisplaySummarized,
-				},
+		if adaptive {
+			// 官方 Anthropic：display=summarized（思考摘要下发）。兼容端点（MiniMax 等）
+			// 不声明 display 字段 —— 省略，走端点默认，避免未知字段被严格校验拒绝。
+			ap := &anthropic.ThinkingConfigAdaptiveParam{}
+			if !p.compat {
+				ap.Display = anthropic.ThinkingConfigAdaptiveDisplaySummarized
 			}
+			params.Thinking = anthropic.ThinkingConfigParamUnion{OfAdaptive: ap}
 			// 档位：归一档位 → 模型 ThinkingLevels 映射（如 claude 系 low→low/medium→medium…），
-			// 透传到 output_config.effort（Anthropic 新模型 effort 档位；SDK 类型含 xhigh/max）
-			if eff := p.registry.MapEffort(req.Provider, req.Model, td.Effort); eff != "" {
+			// 透传到 output_config.effort（Anthropic 新模型 effort 档位；SDK 类型含 xhigh/max）。
+			// toggle-only 模型（MiniMax-M3）ResolveThinking 已丢弃档位 → 不发 effort。
+			if eff := p.registry.MapEffort(req.Provider, req.Model, td.Effort); eff != "" && !td.ToggleOnly {
 				params.OutputConfig = anthropic.OutputConfigParam{
 					Effort: anthropic.OutputConfigEffort(eff),
 				}
@@ -370,6 +380,10 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 		contentSeq, reasonSeq int64
 		thinkingSignature     string // thinking 块 signature（多轮回传必需）
 		openAIShapedUsage     bool   // 响应 usage 带 OpenAI/DeepSeek 形状字段 → input_tokens 已含缓存
+		// blocks 原始内容块（thinking/text/tool_use，保持流式顺序）。Anthropic 兼容端点
+		// （MiniMax interleaved thinking）要求把 response.content 原样回传；扁平化会丢顺序。
+		blocks  []core.AssistantBlock
+		blockAt = make(map[int64]int) // 流式 content block index → blocks 下标
 	)
 
 	for stream.Next() {
@@ -411,6 +425,8 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 			idx := variant.Index
 			switch variant.ContentBlock.Type {
 			case "text":
+				blockAt[idx] = len(blocks)
+				blocks = append(blocks, core.AssistantBlock{Type: "text", Text: variant.ContentBlock.Text})
 				if variant.ContentBlock.Text != "" {
 					content.WriteString(variant.ContentBlock.Text)
 					if err := handler(provider.LLMContentDeltaEvent{RequestId: requestId, Delta: variant.ContentBlock.Text, Index: contentSeq}); err != nil {
@@ -419,6 +435,8 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 					contentSeq++
 				}
 			case "thinking":
+				blockAt[idx] = len(blocks)
+				blocks = append(blocks, core.AssistantBlock{Type: "thinking", Text: variant.ContentBlock.Thinking, Signature: variant.ContentBlock.Signature})
 				if variant.ContentBlock.Thinking != "" {
 					reasoning.WriteString(variant.ContentBlock.Thinking)
 					if err := handler(provider.LLMReasoningDeltaEvent{RequestId: requestId, Delta: variant.ContentBlock.Thinking, Index: reasonSeq}); err != nil {
@@ -431,6 +449,8 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 					thinkingSignature = sig
 				}
 			case "tool_use":
+				blockAt[idx] = len(blocks)
+				blocks = append(blocks, core.AssistantBlock{Type: "tool_use", ToolCallID: variant.ContentBlock.ID, ToolName: variant.ContentBlock.Name})
 				call := &core.ToolCall{Index: idx, Id: variant.ContentBlock.ID, Name: variant.ContentBlock.Name, RequestId: requestId}
 				pending[idx] = call
 				if err := handler(provider.LLMToolCallStartEvent{Id: call.Id, Index: idx, Name: call.Name}); err != nil {
@@ -443,17 +463,26 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 			switch delta := variant.Delta.AsAny().(type) {
 			case anthropic.TextDelta:
 				content.WriteString(delta.Text)
+				if bi, ok := blockAt[idx]; ok && bi < len(blocks) {
+					blocks[bi].Text += delta.Text
+				}
 				if err := handler(provider.LLMContentDeltaEvent{RequestId: requestId, Delta: delta.Text, Index: contentSeq}); err != nil {
 					return err
 				}
 				contentSeq++
 			case anthropic.ThinkingDelta:
 				reasoning.WriteString(delta.Thinking)
+				if bi, ok := blockAt[idx]; ok && bi < len(blocks) {
+					blocks[bi].Text += delta.Thinking
+				}
 				if err := handler(provider.LLMReasoningDeltaEvent{RequestId: requestId, Delta: delta.Thinking, Index: reasonSeq}); err != nil {
 					return err
 				}
 				reasonSeq++
 			case anthropic.InputJSONDelta:
+				if bi, ok := blockAt[idx]; ok && bi < len(blocks) {
+					blocks[bi].ToolArguments += delta.PartialJSON
+				}
 				if call, ok := pending[idx]; ok {
 					call.Arguments += delta.PartialJSON
 					if err := handler(provider.LLMToolCallDeltaEvent{Id: call.Id, Index: idx, Name: call.Name, Delta: delta.PartialJSON}); err != nil {
@@ -462,6 +491,9 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 				}
 			case anthropic.SignatureDelta:
 				thinkingSignature += delta.Signature // 增量追加 thinking signature
+				if bi, ok := blockAt[idx]; ok && bi < len(blocks) {
+					blocks[bi].Signature += delta.Signature
+				}
 			}
 
 		case anthropic.MessageDeltaEvent:
@@ -532,6 +564,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 		Content:            content.String(),
 		Reasoning:          reasoning.String(),
 		ReasoningSignature: thinkingSignature,
+		AssistantBlocks:    blocks,
 		ToolCalls:          toolCalls,
 		FinishReason:       finishReason,
 		Usage:              usage,

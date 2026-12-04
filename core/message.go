@@ -59,6 +59,22 @@ const (
 	ContentTypeMeshFrom = "mesh_from"
 )
 
+// AssistantBlock 助手响应的原始内容块（thinking / text / tool_use），保持流式顺序。
+//
+// 为什么需要它：Anthropic 兼容端点要求把 response.content **原样**回传（尤其 MiniMax
+// M4/M3.1 的 interleaved thinking —— 工具调用之间继续思考）。只存扁平的
+// Reasoning + Content + ToolCalls 会丢掉块顺序与逐块 signature；回放时只能拼成
+// 「一个 thinking + 全部文本 + 全部工具」，既不符合文档，也损失跨工具推理。
+// 仅 Anthropic 协议、同模型回传使用；其他协议忽略本字段。
+type AssistantBlock struct {
+	Type          string `json:"type"`                // thinking / text / tool_use
+	Text          string `json:"text,omitempty"`      // thinking 或 text 正文
+	Signature     string `json:"signature,omitempty"` // thinking signature（原样）
+	ToolCallID    string `json:"tool_call_id,omitempty"`
+	ToolName      string `json:"tool_name,omitempty"`
+	ToolArguments string `json:"tool_arguments,omitempty"`
+}
+
 // Message 是全栈共享的会话消息模型：
 // agents 层持它作为会话上下文，provider 层把它翻译为厂商 SDK 参数，
 // 可整体序列化（Session 断点恢复）。角色-字段不变量由构造器与 Validate 保证。
@@ -79,6 +95,10 @@ type Message struct {
 	Model string `json:"model,omitempty"`
 	// ToolCalls assistant 消息发起的工具调用（同样必须完整回传）。
 	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+
+	// AssistantBlocks 原始响应内容块（thinking/text/tool_use 顺序）。Anthropic 协议
+	// 同模型回放时优先于 Reasoning/Content/ToolCalls 的扁平表示；空 = 旧消息/其他协议。
+	AssistantBlocks []AssistantBlock `json:"assistant_blocks,omitempty"`
 
 	// ToolCallId tool 消息回执关联的调用 Id（与 assistant 的 ToolCalls 配对，
 	// 协议对 tool 角色消息的硬性要求）。

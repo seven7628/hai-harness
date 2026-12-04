@@ -30,6 +30,7 @@ function providerDisplay(t: (k: string) => string, key: string): string {
   if (i18nKeys[key]) return t(i18nKeys[key])
   const fixed: Record<string, string> = {
     anthropic: 'Anthropic', groq: 'Groq', xai: 'xAI (Grok)', mistral: 'Mistral', minimax: 'MiniMax',
+    'minimax-token-plan': 'MiniMax Token Plan',
     cerebras: 'Cerebras', baseten: 'Baseten', nvidia: 'NVIDIA NIM', huggingface: 'Hugging Face', openrouter: 'OpenRouter',
     'openai-codex': 'OpenAI Codex', 'github-copilot': 'GitHub Copilot', 'kimi-coding': 'Kimi Coding',
     opendesign: 'OpenDesign',

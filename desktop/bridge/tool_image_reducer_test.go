@@ -18,11 +18,11 @@ func TestReducerCarriesToolImages(t *testing.T) {
 	now := time.Now()
 	// 工具开始 → 结束（带图片）
 	r.Apply(&events.ToolStart{
-		Id: "t1", Name: "computer_screenshot", RunId: "run-1",
+		Id: "t1", Name: "read_file", RunId: "run-1",
 		Timestamp: now, EventType: events.ToolRunStartType,
 	}, EventMeta{})
 	r.Apply(&events.ToolResponse{
-		Id: "t1", Name: "computer_screenshot", RunId: "run-1",
+		Id: "t1", Name: "read_file", RunId: "run-1",
 		Result: "shot 800x600", Images: []core.Content{
 			{Type: core.ContentTypeImage, Content: "data:image/png;base64,SHOT", MimeType: "image/png"},
 		},
@@ -80,7 +80,7 @@ func TestReducerToolImagesNilForTextTools(t *testing.T) {
 // events.jsonl 生成 checkpoint）必须带上工具图片：旧会话恢复后 UI 仍能看到模型看过的图。
 // 这条路径与实时事件走同一 reducer，但序列化/反序列化多一跳（events.jsonl 文案 → typed event）。
 func TestLegacyMigrationCarriesToolImages(t *testing.T) {
-	line := `{"event_type":"tool_run_end","id":"t1","name":"computer_screenshot","run_id":"run-1",` +
+	line := `{"event_type":"tool_run_end","id":"t1","name":"read_file","run_id":"run-1",` +
 		`"result":"shot","images":[{"type":"image","content":"data:image/png;base64,SHOT","mime_type":"image/png"}],` +
 		`"timestamp":"2026-09-13T10:00:00Z"}`
 	ev, err := parseLegacyEvent(line)

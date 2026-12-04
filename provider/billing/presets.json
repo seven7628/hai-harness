@@ -73,12 +73,56 @@
       "path": "/v1/token_plan/remains",
       "auth": "bearer",
       "windows": {
-        "path": "data|model_remains",
+        "path": "model_remains",
         "mode": "list",
-        "key": "model_name|model|name",
-        "percent": "remaining_percent|weekly_remaining_percent|5h_remaining_percent",
-        "reset": "end_time|reset_time",
-        "invert": true
+        "key": "model_name",
+        "invert": true,
+        "items": [
+          {
+            "key": "5h",
+            "label": "5h",
+            "percent": "current_interval_remaining_percent",
+            "status": "current_interval_status",
+            "reset": "end_time"
+          },
+          {
+            "key": "weekly",
+            "label": "week",
+            "percent": "current_weekly_remaining_percent",
+            "status": "current_weekly_status",
+            "reset": "weekly_end_time"
+          }
+        ]
+      },
+      "verified_by": "reference"
+    },
+    "minimax-token-plan": {
+      "shape": "quota",
+      "source": "minimax.token_plan.cn",
+      "host": "api.minimax.cn",
+      "path": "/v1/token_plan/remains",
+      "auth": "bearer",
+      "windows": {
+        "path": "model_remains",
+        "mode": "list",
+        "key": "model_name",
+        "invert": true,
+        "items": [
+          {
+            "key": "5h",
+            "label": "5h",
+            "percent": "current_interval_remaining_percent",
+            "status": "current_interval_status",
+            "reset": "end_time"
+          },
+          {
+            "key": "weekly",
+            "label": "week",
+            "percent": "current_weekly_remaining_percent",
+            "status": "current_weekly_status",
+            "reset": "weekly_end_time"
+          }
+        ]
       },
       "verified_by": "reference"
     },

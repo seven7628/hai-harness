@@ -254,11 +254,12 @@ type surfaceToolDecl struct {
 	// Scope: "plugin"(default) = 仅注册在插件自己的虚拟 Project 会话；
 	// "global" = 同时注册到所有会话（project/hub/plugin），执行时按 surface runtime 路由。
 	Scope string `json:"scope"`
-	// Exposure 模型可见档（"direct" 缺省 | "codemode" | "deferred"）。
+	// Exposure 模型可见档（"codemode" 缺省 | "direct" | "deferred"）。
 	//
-	// 为什么要有它：一个插件拆出 17 个工具时，全部常驻工具表等于每个会话都交 2~3k
-	// token 的税。deferred/codemode = **不进工具表**，由 codemode 的 searchTools 现查、
-	// 脚本里 tools.x 调用（与 MCP 的 exposure 同一套引擎语义，见 tools/exposure.go）。
+	// 2026-12 用户决定：插件工具默认 **codemode**（只在 CodeMode 下加载/执行），
+	// 不默认常驻 tools。一个插件拆出 17 个工具时，全部常驻工具表等于每个会话都交
+	// 2~3k token 的税；codemode/deferred = **不进工具表**，由 codemode 的 searchTools
+	// 现查、脚本里 tools.x 调用；只有显式 "direct" 才回到工具表。
 	// 只有工具在引擎里注册着，模型知道名字也能直呼 —— 所以「藏起来」不等于「不可用」。
 	//
 	// codemode 关掉时这两档自动退回 direct（与 mcpDefaultExposure 同一条规则）：
@@ -1237,7 +1238,7 @@ func validateSurfaceTools(mf surfaceManifest) error {
 				}
 			}
 			if !ok {
-				return fmt.Errorf("%s: tools[%d] (%s) 的 exposure = %q，只支持 %s（缺省 = direct）",
+				return fmt.Errorf("%s: tools[%d] (%s) 的 exposure = %q，只支持 %s（缺省 = codemode；codemode 关闭时回退 direct）",
 					id, i, name, t.Exposure, strings.Join(surfaceToolExposureValues, "/"))
 			}
 		}

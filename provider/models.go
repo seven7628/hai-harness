@@ -98,7 +98,13 @@ type ModelInfo struct {
 	SupportsImage       bool  // 派生：Inputs 含 "image"（前端上传门控 + 翻译层降级）
 	SupportsThinking    *bool // nil = 按模型自适应（Anthropic adaptive / OpenAI 自动）
 	SupportsTemperature *bool // nil = true（Anthropic Opus 4.7+ 拒绝非默认 temperature 时置 false）
-	SupportsStreaming   bool  // 预留：恒 true（本项目三协议均流式）；非流式端点时置 false
+	// CompatAdaptiveThinking 兼容端点（非 api.anthropic.com）也接受 adaptive thinking
+	// （thinking:{type:"adaptive"} + output_config.effort）。false = 兼容端点不发 adaptive
+	//（省略 thinking，依赖端点默认）；true = MiniMax M4/M3.1/M3 这类官方声明支持的端点。
+	// **不能从 SupportsThinking 推导**：同一模型名经 Copilot / Kimi 等只实现基础 Messages
+	// 协议的代理时仍不认识 adaptive，发出去可能 400。只能由端点侧的模型条目显式声明。
+	CompatAdaptiveThinking bool
+	SupportsStreaming      bool // 预留：恒 true（本项目三协议均流式）；非流式端点时置 false
 	// UsageInputIncludesCache usage 口径标注：该端点的 input_tokens 是否**已含**缓存
 	// 命中/写入（OpenAI/DeepSeek 语义）—— nil = 未标注，由调用方按协议默认 + 响应形状判定。
 	//   true  = 已含（OpenAI 形状网关：input_tokens 即 prompt_tokens，不能再加缓存）
@@ -115,8 +121,10 @@ type ModelInfo struct {
 	CacheTTL1h *bool
 
 	// SupportsCacheControl Anthropic system/tools 的 cache_control 缓存断点是否可用。
-	// nil = 默认开启（官方 + 第三方聚合平台均支持）；false = 官方直连不支持
-	//（GLM / Kimi 官方 Anthropic 端点只支持通用 Messages 协议，发送会 400）。
+	// nil = 默认开启（官方 + 第三方聚合平台均支持）；false = 端点不支持显式断点：
+	// GLM / Kimi 官方 Anthropic 端点（发出去会 400），以及 MiniMax M3/M3.1/M4
+	// （官方改自动前缀缓存，Messages API 明确 cache_control 不生效，靠 usage 的
+	// cache_read 计量）。
 	SupportsCacheControl *bool
 
 	// 协议（chat_completions / responses / anthropic）—— 注册表按协议分区
@@ -1119,6 +1127,15 @@ func (r *Registry) SupportsAdaptiveThinking(provider, model string) bool {
 		return *info.SupportsThinking && info.Reasoning
 	}
 	return false // 默认 budget-based（首期行为保守；Anthropic 新模型在注册表显式置 true）
+}
+
+// SupportsCompatAdaptiveThinking 非官方 Anthropic 兼容端点是否也接受 adaptive thinking
+// + output_config.effort（MiniMax M4/M3.1/M3 官方文档声明支持）。
+// 只认端点侧模型条目的显式声明（不含跨 provider 按名兜底）：同一模型名经 Copilot /
+// Kimi 等基础 Messages 代理时不一定认识 adaptive，猜错的代价是整轮 400。
+func (r *Registry) SupportsCompatAdaptiveThinking(provider, model string) bool {
+	info, ok := r.Lookup(provider, model)
+	return ok && info.CompatAdaptiveThinking
 }
 
 // SupportsTemperature 模型是否接受 temperature 字段（Anthropic Opus 4.7+ 拒绝非默认值）。

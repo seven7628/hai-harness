@@ -64,7 +64,10 @@ type LLMEndEvent struct {
 	// ReasoningSignature Anthropic thinking 块 signature（多轮 thinking 回传必需；
 	// OpenAI 系为空）。2026-08 新增：anthropic 流解析填充，agents 存历史时透传。
 	ReasoningSignature string
-	ToolCalls          []core.ToolCall
+	// AssistantBlocks 原始响应内容块（thinking/text/tool_use，保持流式顺序）。
+	// Anthropic 兼容端点要求原样回传（interleaved thinking）；其他协议为空。
+	AssistantBlocks []core.AssistantBlock
+	ToolCalls       []core.ToolCall
 
 	FinishReason core.FinishReason
 

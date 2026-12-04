@@ -93,6 +93,14 @@ func translateMessages(messages []core.Message, currentModel string, cacheContro
 				out = append(out, anthropic.NewUserMessage(blocks...))
 			}
 		case core.Assistant:
+			// 原始块回放（interleaved thinking）：Anthropic 兼容端点要求把
+			// response.content 原样回传（MiniMax M4/M3.1：工具调用之间继续思考）。
+			// 只在同模型且每个 thinking 块都有 signature 时使用；否则落回扁平路径
+			//（缺 signature 的 thinking 回传可能被严格端点 400）。
+			if replay, ok := replayAssistantBlocks(m, currentModel, toolCallIDMap); ok {
+				out = append(out, anthropic.NewAssistantMessage(replay...))
+				continue
+			}
 			var blocks []anthropic.ContentBlockParamUnion
 			// thinking 回传：有 signature 且同模型才回传（对齐 pi isSameModel ——
 			// Anthropic signature 模型绑定，跨模型回传旧 signature 会 400）。
@@ -406,6 +414,63 @@ func parseDataURL(c core.Content) (string, string) {
 		return "", ""
 	}
 	return mediaType, data
+}
+
+// replayAssistantBlocks 按原始顺序回放助手内容块（thinking/text/tool_use）。
+//
+// 返回 ok=false 时调用方走扁平回退（Reasoning + Content + ToolCalls）：
+//   - 旧消息没有 AssistantBlocks；
+//   - 跨模型（signature 模型绑定，回传旧 signature 会 400）；
+//   - 任一 thinking 块缺 signature（严格端点会 400；宁可丢弃思考也不破坏请求）。
+//
+// toolCallIDMap 与扁平路径共用：tool_result 的 tool_use_id 必须与这里归一后的 id 一致。
+func replayAssistantBlocks(m core.Message, currentModel string, toolCallIDMap map[string]string) ([]anthropic.ContentBlockParamUnion, bool) {
+	if len(m.AssistantBlocks) == 0 {
+		return nil, false
+	}
+	if m.Model != "" && m.Model != currentModel {
+		return nil, false
+	}
+	blocks := make([]anthropic.ContentBlockParamUnion, 0, len(m.AssistantBlocks))
+	for _, b := range m.AssistantBlocks {
+		switch b.Type {
+		case "thinking":
+			if strings.TrimSpace(b.Signature) == "" {
+				return nil, false
+			}
+			blocks = append(blocks, anthropic.ContentBlockParamUnion{
+				OfThinking: &anthropic.ThinkingBlockParam{
+					Thinking:  provider.SanitizeSurrogates(b.Text),
+					Signature: b.Signature,
+				},
+			})
+		case "text":
+			if b.Text == "" {
+				continue
+			}
+			blocks = append(blocks, anthropic.ContentBlockParamUnion{
+				OfText: &anthropic.TextBlockParam{Text: provider.SanitizeSurrogates(b.Text)},
+			})
+		case "tool_use":
+			normID := normalizeToolCallID(b.ToolCallID)
+			toolCallIDMap[b.ToolCallID] = normID
+			args := jsonStringToAny(b.ToolArguments)
+			if b.ToolArguments == "" {
+				args = map[string]any{}
+			}
+			blocks = append(blocks, anthropic.ContentBlockParamUnion{
+				OfToolUse: &anthropic.ToolUseBlockParam{
+					ID:    normID,
+					Name:  b.ToolName,
+					Input: args,
+				},
+			})
+		}
+	}
+	if len(blocks) == 0 {
+		return nil, false
+	}
+	return blocks, true
 }
 
 // thinkingSignature 从 core.Message 取 thinking signature（core.Message.ReasoningSignature）。

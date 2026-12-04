@@ -15,8 +15,8 @@ import (
 // 进压缩输入（摘要 LLM 照抄优先，见 SummaryPrompt 权威段条款）+ 交接提醒
 // （续跑模型拿到引擎级准确清单 + "内容已不在上下文需重读"指示）。
 //
-// 生命周期：per-Run（AgentContext.fileLedger，RunStream 创建）。与 slim 不同，
-// 压缩成功后**不** reset——账本是元数据（不携带消息下标），不随 Messages 替换失效，
+// 生命周期：per-Run（AgentContext.fileLedger，RunStream 创建）。压缩成功后**不**
+// reset——账本是元数据（不携带消息下标），不随 Messages 替换失效，
 // 跨 Run 的文件由摘要 LLM 对全量历史照旧提取（提示词硬化后质量提升）。
 
 // fileLedgerEntry 一条文件账本记录。
@@ -99,10 +99,10 @@ func (l *fileLedger) render() string {
 // fileLedgerMaxEntries [FileLedger] 渲染条数上限（C2.2）：超出丢弃最老条目。
 const fileLedgerMaxEntries = 40
 
-// recordFileOps 文件账本记账（S1-B）：与 recordRead 同位置（工具结果回写循环内、
-// append 前调用）。read_file → read（内容进过上下文）；grep/glob → scan（C2.1，
+// recordFileOps 文件账本记账（S1-B）：工具结果回写循环内、append 前调用。
+// read_file → read（内容进过上下文）；grep/glob → scan（C2.1，
 // 只扫过没读过——续跑模型"即用即读"时据此区分）；write_file/edit_file → write；
-// bash 等其余工具不动（避免误报）。与 slim 无关（ledger 是元数据，不是下标索引）。
+// bash 等其余工具不动（避免误报）。
 // F2：read_file 的 start_line/end_line 提取为行号区间（符号级索引数据源）。
 func recordFileOps(ac *AgentContext, tc core.ToolCall) {
 	if ac.fileLedger == nil {
@@ -116,6 +116,17 @@ func recordFileOps(ac *AgentContext, tc core.ToolCall) {
 	case "write_file", "edit_file":
 		ac.fileLedger.record(readPathFromArgs(tc.Arguments), "write")
 	}
+}
+
+// readPathFromArgs 提取工具参数中的 path（JSON）。
+func readPathFromArgs(arguments string) string {
+	var args struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(arguments), &args); err != nil || args.Path == "" {
+		return ""
+	}
+	return args.Path
 }
 
 // readRangeFromArgs 提取 read_file 参数中的行号区间（F2）。

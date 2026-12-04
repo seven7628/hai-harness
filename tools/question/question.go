@@ -41,23 +41,8 @@ func NewTool(w *events.QuestionWaiter) *questionTool {
 	}
 	return &questionTool{
 		BaseTool: tools.BaseTool{
-			Name_: "ask_user",
-			Description_: "Ask the user questions and wait for answers (HITL reverse direction: the answer is the user's to give — ask instead of guessing and continuing). " +
-				"WHEN TO ASK: only when you cannot resolve the decision from the request, the code, or a sensible default, and the answer changes what you do next (product/UX trade-offs, irreversible or risky actions, scope you cannot infer, missing inputs or credentials). " +
-				"Do NOT ask for facts you can verify yourself, for details you can decide, or when a conventional default applies — pick the default, say in your reply that you did, and continue; never re-ask what the user already answered. " +
-				"questions is required (1-8 items), each with question required and options optional (quick choices); one call can ask multiple questions at once, " +
-				"the UI shows them together and the user answers all at once. `multi` is a JSON boolean: use true to allow multiple selections or false for one selection; never use the strings \"true\" or \"false\". " +
-				"Set multi:true only when multiple options may be selected; omit options for free-text questions. " +
-				"STRUCTURE: each element of questions is {\"question\": string, \"options\": [{\"label\": string, \"preview\": string}, ...], \"multi\": bool} — question must be non-empty; " +
-				"each option is an object with a non-empty label (a bare string \"A\" is accepted as shorthand for {\"label\":\"A\"}); never nest other objects. " +
-				"PREVIEW: put `preview` on an option when the user must SEE the alternatives to choose between them (ASCII mockups or layouts, code or diff snippets, config or schema variants, small tables); " +
-				"the UI lays the options and the selected option's preview out side by side. The label is what gets answered and what you read back, so keep it a one-line summary. " +
-				"PREVIEW BOUNDARIES: single-select only — previews on a multi:true question are rejected, give that alternative its own question; each option that needs to be seen carries its own preview (never one shared block in the question text); " +
-				"keep each preview short (a few dozen lines — it is a preview, not the deliverable, and not the place for reasoning or persuasion); cover what the user must see, not what you could just say in words; when a plain preference question needs no visual, use no previews at all. " +
-				"Example: {\"questions\":[{\"question\":\"Which layout for the settings page?\",\"multi\":false,\"options\":[" +
-				"{\"label\":\"Docked panel above the composer\",\"preview\":\"+-----------+\\n| history   |\\n| [panel]   |\\n+-----------+\"}," +
-				"{\"label\":\"Full-screen modal\",\"preview\":\"+===========+\\n| scrim     |\\n| [modal]   |\\n+===========+\"}]},{\"question\":\"Any hard deadline?\"}]} " +
-				"Returns per-question answer text; unanswered questions are marked as not answered. " + waitNote,
+			Name_:        "ask_user",
+			Description_: "Ask the user questions and wait for answers — ask instead of guessing when the answer changes what you do next (trade-offs, risky or irreversible actions, scope you cannot infer, missing inputs). Do not ask for facts you can verify, details you can decide, or anything already answered. `questions` is 1-8 items, asked together. Each item is {question, options?, multi?}; options are {label, preview?} (a bare string \"A\" means {label:\"A\"}); multi:true allows multiple selections and rejects previews. Use preview only when the user must see alternatives (mockup/diff/table), single-select, kept short. Returns per-question answer text; unanswered questions are marked as not answered. " + waitNote,
 			Params_: tools.Obj(map[string]any{
 				"questions": tools.Map{"type": "array",
 					"items": tools.Obj(map[string]any{
@@ -65,19 +50,16 @@ func NewTool(w *events.QuestionWaiter) *questionTool {
 						"options": tools.Map{
 							"type": "array",
 							"items": tools.Obj(map[string]any{
-								"label": tools.Str("Choice text — becomes the answer text when the user picks it (required, one line)"),
-								"preview": tools.Str("Optional markdown preview of this alternative, shown side by side with the options " +
-									"(ASCII mockup, code/diff snippet, config/schema variant, small table). Single-select questions only: " +
-									"previews with multi:true are rejected. Keep it short (a few dozen lines); omit it when the choice needs no visual."),
+								"label":   tools.Str("Choice text (required; becomes the answer)"),
+								"preview": tools.Str("Optional short markdown preview (mockup/diff/table); single-select only"),
 							}, "label"),
-							"description": "Optional quick choices (user clicks to answer; without them the user types freely). " +
-								"A bare string \"A\" is accepted as shorthand for {\"label\":\"A\"}.",
+							"description": "Optional choices; a bare string \"A\" means {label:\"A\"}.",
 						},
-						"multi": tools.Bool("Optional JSON boolean. true = user may select multiple options (previews are not allowed then); false = single choice. Do not use string values \"true\" or \"false\"."),
+						"multi": tools.Bool("Optional bool: true = allow multiple selections (no previews); false = one choice."),
 					}, "question"),
 					"minItems":    1,
 					"maxItems":    events.MaxQuestionsPerBatch,
-					"description": fmt.Sprintf("List of questions to ask (1-%d, each answered independently)", events.MaxQuestionsPerBatch)},
+					"description": fmt.Sprintf("1-%d questions, answered together", events.MaxQuestionsPerBatch)},
 			}, "questions"),
 			CanParallel_: false, // 一次一个批次（UI 聚焦；避免多问并存）
 		},

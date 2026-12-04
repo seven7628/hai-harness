@@ -66,22 +66,14 @@ func NewGitWorktreeTool(root string) *GitWorktreeTool {
 	t := &GitWorktreeTool{
 		BaseTool: tools.BaseTool{
 			Name_: "git_worktree",
-			Description_: "Manage Git worktrees (create/enter/exit/list/remove) to develop multiple tasks in parallel in isolated directories. " +
-				"\nWHEN TO USE: use 'create' when you need to start an independent parallel task (a separate checkout) without blocking or disturbing the main working tree — e.g. you have a long task and don't want it to conflict with your current edits, or you want a clean isolated environment per task. Use 'list' to check which worktrees already exist (always list before creating to avoid duplicate names). Use 'remove' to clean up a finished worktree (pass force=true when it contains modified/untracked files)." +
-				"\nAll worktrees live under {workspace}/.go-code/worktrees (auto-created if missing). Creating always requires a unique 'name' (a short single-segment identifier, e.g. \"feature-x\"); an optional 'start_point' (branch/commit/tag) bases the new worktree on that ref." +
-				"\nCreating a worktree also SWITCHES the session's working directory into it (like a cd): later bash commands and file writes happen inside that isolated copy, not in the main checkout. Use 'enter' to switch into an existing worktree and 'exit' to come back to the workspace root. Only worktrees under {workspace}/.go-code/worktrees can be entered.\n" +
-				"\nEXAMPLES:\n" +
-				"  {\"action\":\"create\",\"name\":\"feature-x\"}                        // new worktree on current HEAD, then switch into it\n" +
-				"  {\"action\":\"create\",\"name\":\"hotfix\",\"start_point\":\"main\"}   // base on main; if main is already checked out, retries detached\n" +
-				"  {\"action\":\"enter\",\"name\":\"feature-x\"}                        // switch into an existing worktree\n" +
-				"  {\"action\":\"exit\"}                                                // switch back to the workspace root\n" +
-				"  {\"action\":\"list\"}                                            // show existing worktrees\n" +
-				"  {\"action\":\"remove\",\"name\":\"feature-x\"}                     // remove that worktree",
+			Description_: "Manage Git worktrees (create/enter/exit/list/remove) for parallel tasks in isolated checkouts. Worktrees live under {workspace}/.go-code/worktrees. " +
+				"`create` requires a unique name and switches the session cwd into the new worktree; optional start_point bases it on a ref (an already-checked-out branch retries detached). " +
+				"`enter` switches into an existing worktree; `exit` returns to the workspace root. Always `list` before create; `remove` with force=true when it has uncommitted files.",
 			Params_: tools.Obj(map[string]any{
-				"action":      tools.Map{"type": "string", "enum": []string{"create", "enter", "exit", "list", "remove"}, "description": "Operation: create (new worktree, then switch into it), enter (switch into an existing worktree), exit (switch back to the workspace root), list (list existing), remove (remove a worktree)"},
-				"name":        tools.Str("Worktree name (unique, single path segment under .go-code/worktrees, e.g. \"feature-x\"). Required for create and remove."),
-				"start_point": tools.Str("Optional branch/commit/tag to base the new worktree on (create only). If that branch is already checked out, the tool retries with --detach."),
-				"force":       tools.Bool("Force removal even when the worktree contains modified or untracked files (remove only; optional, default false)."),
+				"action":      tools.Map{"type": "string", "enum": []string{"create", "enter", "exit", "list", "remove"}, "description": "create (new + switch), enter, exit, list, remove"},
+				"name":        tools.Str("Unique single-segment name under .go-code/worktrees (required for create/remove)"),
+				"start_point": tools.Str("Optional ref to base create on (branch/commit/tag)"),
+				"force":       tools.Bool("Remove even with modified/untracked files (default false)"),
 			}, "action"),
 			CanParallel_: false,
 		},

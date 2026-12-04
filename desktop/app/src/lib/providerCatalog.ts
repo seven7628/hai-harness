@@ -49,6 +49,7 @@ export const CATALOG: CatalogEntry[] = [
   { id: 'qwen', name: 'Qwen', host: 'maas.aliyuncs.com', category: 'vendor', aliases: ['通义', '千问', 'dashscope', 'aliyun', '阿里'], glyph: 'Q', hue: 268 },
   { id: 'xiaomi', name: 'MiMo', host: 'api.xiaomimimo.com', category: 'vendor', aliases: ['小米', 'mimo'], glyph: 'MI', hue: 18 },
   { id: 'minimax', name: 'MiniMax', host: 'api.minimax.io', category: 'vendor', aliases: ['abab', '海螺'], glyph: 'MM', hue: 340 },
+  { id: 'minimax-token-plan', name: 'MiniMax Token Plan', host: 'api.minimax.cn', category: 'vendor', aliases: ['minimax cn', 'minimax 国内', 'token plan', 'm plan', 'coding plan', '海螺'], glyph: 'MM', hue: 340 },
   { id: 'mistral', name: 'Mistral', host: 'api.mistral.ai', category: 'vendor', aliases: ['mixtral', 'codestral'], glyph: 'M', hue: 32 },
 
   // —— 第三方推理平台 ——

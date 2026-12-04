@@ -107,11 +107,11 @@ func TestSessionCwdSurvivesRebuildLoopPerPartition(t *testing.T) {
 			t.Fatalf("重建后 %s 用的不是会话那份 State", name)
 		}
 	}
-	for _, tc := range []struct{ key, want string }{
-		{workdir.MainKey, mainDir},
-		{childKey, childDir},
-	} {
-		schemas, err := bs.eng.ToolParams(workdir.WithKey(context.Background(), tc.key))
+	// schema 必须与分区 cwd 无关：tools 是前缀缓存第一段，描述里一旦带动态 cwd，
+	// 一次 cd 就会让整段 system+历史失效。cwd 的分区正确性由上面的 wd.Current 证明。
+	var descs []string
+	for _, key := range []string{workdir.MainKey, childKey} {
+		schemas, err := bs.eng.ToolParams(workdir.WithKey(context.Background(), key))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -121,12 +121,16 @@ func TestSessionCwdSurvivesRebuildLoopPerPartition(t *testing.T) {
 				continue
 			}
 			found = true
-			if !strings.Contains(s.Description, "Working directory: "+tc.want) {
-				t.Fatalf("key=%s 的 bash 描述 cwd 不对（want %q）：%s", tc.key, tc.want, s.Description)
+			if strings.Contains(s.Description, "Working directory: ") {
+				t.Fatalf("key=%s 的 bash 描述含动态 cwd（会打断前缀缓存）：%s", key, s.Description)
 			}
+			descs = append(descs, s.Description)
 		}
 		if !found {
 			t.Fatal("schema 里没有 bash")
 		}
+	}
+	if len(descs) != 2 || descs[0] != descs[1] {
+		t.Fatalf("不同分区的 bash 描述必须逐字相同，got %d 份", len(descs))
 	}
 }

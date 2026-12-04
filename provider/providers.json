@@ -199,7 +199,25 @@
     "MINIMAX_API_KEY"
    ],
    "id": "minimax",
-   "models": []
+   "models": [
+    "MiniMax-M4",
+    "MiniMax-M3.1-Flash",
+    "MiniMax-M3"
+   ]
+  },
+  {
+   "name": "MiniMax Token Plan",
+   "base_url": "https://api.minimax.cn/anthropic",
+   "protocol": "anthropic",
+   "env_keys": [
+    "MINIMAX_API_KEY"
+   ],
+   "id": "minimax-token-plan",
+   "models": [
+    "MiniMax-M4",
+    "MiniMax-M3.1-Flash",
+    "MiniMax-M3"
+   ]
   },
   {
    "name": "阿里 Qwen",
@@ -4380,6 +4398,87 @@
   ],
   "minimax": [
    {
+    "id": "MiniMax-M4",
+    "context_window": 1000000,
+    "max_tokens": 262144,
+    "input": [
+     "text",
+     "image"
+    ],
+    "reasoning": true,
+    "max_tokens_field": "max_tokens",
+    "thinking_force_on": true,
+    "supports_thinking": true,
+    "compat_adaptive_thinking": true,
+    "thinking_supported_efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max"
+    ],
+    "supports_temperature": false,
+    "supports_cache_control": false,
+    "cost": {
+     "input": 0.8,
+     "cache_read": 0.05,
+     "cache_write": 0,
+     "output": 3.1
+    },
+    "protocol": "anthropic"
+   },
+   {
+    "id": "MiniMax-M3.1-Flash",
+    "context_window": 1000000,
+    "max_tokens": 524288,
+    "input": [
+     "text",
+     "image"
+    ],
+    "reasoning": true,
+    "max_tokens_field": "max_tokens",
+    "thinking_force_on": true,
+    "supports_thinking": true,
+    "compat_adaptive_thinking": true,
+    "thinking_supported_efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max"
+    ],
+    "supports_cache_control": false,
+    "cost": {
+     "input": 0.15,
+     "cache_read": 0.015,
+     "cache_write": 0,
+     "output": 0.6
+    },
+    "protocol": "anthropic"
+   },
+   {
+    "id": "MiniMax-M3",
+    "context_window": 1000000,
+    "max_tokens": 524288,
+    "input": [
+     "text",
+     "image"
+    ],
+    "reasoning": true,
+    "max_tokens_field": "max_tokens",
+    "thinking_toggle_only": true,
+    "supports_thinking": true,
+    "compat_adaptive_thinking": true,
+    "supports_cache_control": false,
+    "cost": {
+     "input": 0.3,
+     "cache_read": 0.06,
+     "cache_write": 0,
+     "output": 1.2
+    },
+    "protocol": "anthropic"
+   },
+   {
     "id": "MiniMax-M2.7",
     "context_window": 204800,
     "max_tokens": 131072,
@@ -4412,22 +4511,121 @@
      "output": 2.4
     },
     "protocol": "anthropic"
-   },
+   }
+  ],
+  "minimax-token-plan": [
    {
-    "id": "MiniMax-M3",
-    "context_window": 1048576,
-    "max_tokens": 512000,
+    "id": "MiniMax-M4",
+    "context_window": 1000000,
+    "max_tokens": 262144,
     "input": [
      "text",
      "image"
     ],
     "reasoning": true,
     "max_tokens_field": "max_tokens",
+    "thinking_force_on": true,
+    "supports_thinking": true,
+    "compat_adaptive_thinking": true,
+    "thinking_supported_efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max"
+    ],
+    "supports_temperature": false,
+    "supports_cache_control": false,
+    "cost": {
+     "input": 0.8,
+     "cache_read": 0.05,
+     "cache_write": 0,
+     "output": 3.1
+    },
+    "protocol": "anthropic"
+   },
+   {
+    "id": "MiniMax-M3.1-Flash",
+    "context_window": 1000000,
+    "max_tokens": 524288,
+    "input": [
+     "text",
+     "image"
+    ],
+    "reasoning": true,
+    "max_tokens_field": "max_tokens",
+    "thinking_force_on": true,
+    "supports_thinking": true,
+    "compat_adaptive_thinking": true,
+    "thinking_supported_efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh",
+     "max"
+    ],
+    "supports_cache_control": false,
+    "cost": {
+     "input": 0.15,
+     "cache_read": 0.015,
+     "cache_write": 0,
+     "output": 0.6
+    },
+    "protocol": "anthropic"
+   },
+   {
+    "id": "MiniMax-M3",
+    "context_window": 1000000,
+    "max_tokens": 524288,
+    "input": [
+     "text",
+     "image"
+    ],
+    "reasoning": true,
+    "max_tokens_field": "max_tokens",
+    "thinking_toggle_only": true,
+    "supports_thinking": true,
+    "compat_adaptive_thinking": true,
+    "supports_cache_control": false,
     "cost": {
      "input": 0.3,
      "cache_read": 0.06,
      "cache_write": 0,
      "output": 1.2
+    },
+    "protocol": "anthropic"
+   },
+   {
+    "id": "MiniMax-M2.7",
+    "context_window": 204800,
+    "max_tokens": 131072,
+    "input": [
+     "text"
+    ],
+    "reasoning": true,
+    "max_tokens_field": "max_tokens",
+    "cost": {
+     "input": 0.3,
+     "cache_read": 0.06,
+     "cache_write": 0.375,
+     "output": 1.2
+    },
+    "protocol": "anthropic"
+   },
+   {
+    "id": "MiniMax-M2.7-highspeed",
+    "context_window": 204800,
+    "max_tokens": 131072,
+    "input": [
+     "text"
+    ],
+    "reasoning": true,
+    "max_tokens_field": "max_tokens",
+    "cost": {
+     "input": 0.6,
+     "cache_read": 0.06,
+     "cache_write": 0.375,
+     "output": 2.4
     },
     "protocol": "anthropic"
    }

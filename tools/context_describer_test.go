@@ -5,8 +5,10 @@ package tools
 // 来源：docs/AGENT_CWD_DESIGN_2026-11-19.md §12.4 / §15.2 ②
 // + /private/tmp/patch_cwd_v3b.py 的 §12.4 代码块。
 //
-// 不变式：ToolParams(ctx) 每请求重建 schema，**优先**用 DescribeFor(ctx)；
-// 这样 bash 的「Working directory: …」每次都是**当前**值（cd 之后立刻反映）。
+// 不变式：ToolParams(ctx) 每请求重建 schema，**优先**用 DescribeFor(ctx)。
+// ⚠️ DescribeFor 的返回值必须与调用方**状态无关**（静态字节）：tools 是前缀缓存
+// 第一段，cwd 这类每请求变化的值一旦进 schema，一次 cd 就会让整段历史失效。
+// 动态 cwd 只走工具结果（bash 的 "Working directory is now …" 回执）。
 
 import (
 	"context"

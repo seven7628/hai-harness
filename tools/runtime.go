@@ -14,6 +14,8 @@ import (
 // —— 主 agent 与子 agent 各有自己的 cwd 分区 ⇒ 静态 Description() 给不出正确的值。
 //
 // 引擎侧：ToolParams(ctx) 优先用 DescribeFor(ctx)，没有则退回 Description()。
+// ⚠️ DescribeFor 只能返回与调用方状态无关的**静态**描述（tools 是缓存前缀第一段，
+// cwd 等动态值会打断整段前缀）；动态状态放工具结果。
 // （schema 每请求重建 ⇒ 描述里的 cwd 每次都是当前值。）
 type ContextDescriber interface {
 	DescribeFor(ctx context.Context) string

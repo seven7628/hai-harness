@@ -40,18 +40,16 @@ func newGrepTool(f *FileTools) *grepTool {
 	return &grepTool{
 		BaseTool: tools.BaseTool{
 			Name_: "grep",
-			Description_: "Recursively search the content of text files in the workspace (Go regular expression), outputting path:line:content matches (with line numbers, ready to read context via read_file). " +
-				"Optional context shows N lines before/after each match (context lines marked path-LINE-content, match groups separated by --); include filters files by glob (e.g. *.go searches only Go files). " +
-				"Skips .git, .gitignore'd paths, dependency/build directories (node_modules etc.) and binary files by default — that is what keeps a repo-wide search fast; pass no_ignore=true to search them anyway. " +
-				"At most 200 matches are returned per call: when there are more, the result header says so and tells you the offset to pass back for the next page (or to narrow the pattern). " +
-				"Use glob to find files by name, this tool to search by content.",
+			Description_: "Search file contents recursively (Go regexp), emitting path:line:content with line numbers. " +
+				"context=N adds surrounding lines (marked path-LINE-content; groups separated by --). include filters files (e.g. *.go). " +
+				"Skips .git/deps/build and binary files; no_ignore=true includes ignored paths. Returns up to max_results matches, then reports the next-page offset.",
 			Params_: tools.Obj(map[string]any{
 				"pattern":   tools.Str("Regular expression (Go regexp syntax, required)"),
-				"path":      tools.Str("Start directory/file (relative to the current working directory, shown at the top of this description; default '.')"),
-				"context":   tools.Map{"type": "integer", "minimum": 0, "default": 0, "description": "Context lines to show before/after each match (default 0; must be >= 0)"},
-				"include":   tools.Str("File filter glob (e.g. '*.go', '**/*_test.go'; optional, only searches matching files)"),
-				"offset":    tools.Map{"type": "integer", "minimum": 0, "default": 0, "description": "Skip the first N matches and return the next page (default 0 = from the start). Use it when the result says there are more matches — pass back the offset it reports."},
-				"no_ignore": tools.Map{"type": "boolean", "default": false, "description": "Also search ignored paths (node_modules/, .gitignore'd paths, build output). Default false — ignored directories are skipped entirely, which is what makes a repo-wide search fast."},
+				"path":      tools.Str("Start directory/file, relative to session cwd (default '.')"),
+				"context":   tools.Map{"type": "integer", "minimum": 0, "default": 0, "description": "Lines before/after each match (default 0)"},
+				"include":   tools.Str("File filter glob (e.g. '*.go')"),
+				"offset":    tools.Map{"type": "integer", "minimum": 0, "default": 0, "description": "Skip N matches (default 0); pass the offset the result reports"},
+				"no_ignore": tools.Map{"type": "boolean", "default": false, "description": "Also search ignored paths (default false)"},
 			}, "pattern"),
 			CanParallel_: true,
 			ReadOnly_:    true,
@@ -101,7 +99,7 @@ func (t *grepTool) ValidParams(_ context.Context, _, arguments string) error {
 // 该时限落在可摘离的 liftableTimeout 上：任务 promote 成后台时自动解除。
 func (t *grepTool) ToolTimeout() time.Duration { return searchToolTimeout }
 
-// DescribeFor 按调用方给出描述（含当前工作目录），实现 tools.ContextDescriber。
+// DescribeFor 返回静态描述（cwd 只走工具结果；schema 必须跨状态稳定）。
 func (t *grepTool) DescribeFor(ctx context.Context) string {
 	return describeWithCwd(t.FileTools, ctx, t.Description())
 }

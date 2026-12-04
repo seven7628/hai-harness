@@ -3,7 +3,7 @@
 // # 为什么需要这个评测
 //
 // codemode 的本意是编排 **MCP 工具**：MCP 工具在引擎里是 deferred（既不进模型工具表，
-// 也不进 codemode 描述），模型只能靠脚本里的 searchTools() 现查现调。但 mode:"on" 的
+// 也不进 codemode 描述），模型只能靠脚本里的 searchTools() 现查现调。旧 mode:"on" 的
 // PrepareLoadout 会给**每一个已声明工具**追加一句
 //
 //	Also callable from a codemode script: tools.bash({...}) - same tool, ...

@@ -283,14 +283,14 @@ func TestSurfaceToolExposureMapping(t *testing.T) {
 		codemode bool
 		want     tools.ToolExposure
 	}{
-		{"", true, tools.ExposureDirect}, // 缺省 = direct（老 manifest 行为逐字节不变）
+		{"", true, tools.ExposureCodemode}, // 缺省 = codemode（插件工具默认只在 CodeMode）
 		{"direct", true, tools.ExposureDirect},
 		{"deferred", true, tools.ExposureDeferred},
 		{"codemode", true, tools.ExposureCodemode},
 		{"DEFERRED", true, tools.ExposureDeferred}, // 大小写不敏感
 		{"deferred", false, tools.ExposureDirect},  // codemode 关了 → 藏起来就等于不可达
 		{"codemode", false, tools.ExposureDirect},
-		{"nonsense", true, tools.ExposureDirect}, // 未知值不退化成 hidden（那会让工具静默消失）
+		{"nonsense", true, tools.ExposureCodemode}, // 未知值退到默认档，不退化成 hidden
 	} {
 		got := surfaceToolExposure(surfaceToolDecl{Exposure: c.decl}, c.codemode)
 		if got != c.want {
@@ -315,6 +315,7 @@ func TestSurfaceToolDeferredNotDeclared(t *testing.T) {
 	defer srv.Close()
 
 	visible := globalToolDecl("visible_one")
+	visible["exposure"] = "direct" // 显式 direct 才能进模型工具表（缺省已是 codemode）
 	deferred := globalToolDecl("hidden_one")
 	deferred["exposure"] = "deferred"
 	writeWebToolSurface(t, m, "lens", srv.URL, "/api/tool", []map[string]any{visible, deferred})
@@ -364,7 +365,7 @@ func writeCodemodeEnabled(t *testing.T, enabled bool) {
 	}
 	body := `{"codemode":{"enabled":false}}`
 	if enabled {
-		body = `{"codemode":{"enabled":true,"mode":"on"}}`
+		body = `{"codemode":{"enabled":true}}`
 	}
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)

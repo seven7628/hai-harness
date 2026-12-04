@@ -14,6 +14,18 @@ it encodes the decisions that are expensive to re-derive and easy to regress.
 - `platform/` is the **artifact-platform adapter** (Open Artifact daemon WebSocket client + session/view
   registry). It depends only on `core`/`events`/`tools` and knows nothing about the desktop host. Type
   capabilities come from the daemon's `tools.list` at runtime — never write `switch(type)` in Go.
+- **Context budget is compression-only.** Never rewrite old messages (placeholders, image eviction,
+  read folding, duplicate-pair merging): a rewrite invalidates the provider prefix cache from that
+  point, which costs far more than the tokens it saves. Compaction (`compress_threshold`) is the only
+  lever; `agent.context_budget_tokens` caps the effective window for subscription plans.
+- **Tool schemas must be byte-stable across session state.** `tools` is the first cache segment; cwd,
+  counts or any per-request value in a description resets the whole prefix. Dynamic state belongs in
+  tool results (bash reports `Working directory is now <dir>`).
+- **CodeMode is disjoint from the model tool table.** A tool is either declared (outer) or
+  script-reachable (inner), never both: every engine registers `mode:"only"`, and outer tools are
+  excluded from the catalog (`tools.X` / `searchTools` / `describeTool` all fail). Legacy
+  `mode:"on"` is parsed but downgraded to `only` with a warning; plugin tools default to
+  `exposure:"codemode"`, MCP tools to `deferred` while CodeMode is enabled.
 
 ## 2. Before you push
 

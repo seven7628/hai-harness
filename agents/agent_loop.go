@@ -178,14 +178,6 @@ type Config struct {
 	//（整份快照注入 + Clear + CompactTodoReminder，见 maybeCompact）。
 	TodoResetOnCompact bool
 
-	// Slim 工具结果瘦身配置（C：去重替换/占位替换/spill 溢出写文件；零 LLM 成本）。
-	// nil = 关闭（默认）——行为变化项，产品验证后 WithToolResultSlim 启用。
-	Slim *SlimConfig
-
-	// MergeProtectRounds 工具对合并（E）的末尾保护轮数：最近 N 组工具调用
-	// 不参与合并（模型正在引用它们）。0 = 默认 2。随 Slim 一起生效。
-	MergeProtectRounds int
-
 	// RefExtractor 可选的 @引用内容抽取钩子（当前用于 PDF：抽出文本注入 FileContent）。
 	// nil = 不抽取 —— PDF 保持旧行为（压缩流报「二进制，不读内容」/未压缩把源码当正文）。
 	// 由宿主（desktop/bridge）经 WithRefExtractor 注入：抽取要真解析格式，属宿主能力面，
@@ -590,9 +582,12 @@ type AgentContext struct {
 	// 同 goroutine（loop 主体）读写。
 	stopped bool
 
-	// slim 工具结果瘦身状态（C；WithToolResultSlim 启用时初始化，per-Run）：
-	// 去重索引/轮龄记录。压缩成功后 reset（下标失效）。
-	slim *slimState
+	// toolSchemaCache 本次运行的**工具表快照**（nil = 尚未取）。
+	//
+	// 为什么按 Run 冻结：tools 是 provider 前缀缓存的第一段，schema 字节必须逐轮稳定。
+	// 引擎允许运行期注册工具（office / 插件 / surface 连接后补注册），每请求重算会把
+	// 「插件刚上线」变成一次整段前缀失效；本 Run 内冻结后，新工具下一轮 Run 才可见。
+	toolSchemaCache []core.ToolSchema
 
 	// fileLedger 引擎侧文件账本（S1-B，per-Run）：工具调用触达的文件路径与最后操作。
 	// 压缩时渲染 [FileLedger] 进压缩输入 + 交接提醒；压缩后不 reset（元数据，
@@ -1084,14 +1079,10 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 		Mode:        opts.Mode,
 		est:         &estimator{},
 		failures:    newFailureLedger(),
-		slim:        nil,
 	}
 	// 子智能体身份（后台任务 id）：本运行发出的事件都盖上它（见 emit）。
 	// 空 = 主会话运行 / 同步子运行 ⇒ 不盖 ⇒ 事件 JSON 逐字节不变。
 	ac.AgentTaskId = opts.TaskId
-	if a.cfg.Slim != nil {
-		ac.slim = newSlimState(*a.cfg.Slim)
-	}
 	ac.fileLedger = newFileLedger()
 
 	// 命令消费（B）：剥出内部指令消息执行 —— 必须在 system 注入之前
@@ -1232,24 +1223,6 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 		// 原位替换指令消息落在对话尾部（不进 system：system 是缓存前缀首段，
 		// 中途加层会让整段上下文重写缓存，见 core.NewSkillMessage）。
 
-		// 结算段（C）：占位替换在压缩前执行（减少压缩输入体积）；去重替换
-		// 在回写循环内即时完成（见 recordRead）
-		if ac.slim != nil {
-			a.applyStale(ac)
-			// 图片瘦身（F）：在压缩前执行，让压缩输入体积也跟着降（图片是
-			// 压缩估算里的大头，estimatedImageTokens 单图 1600）。
-			a.applyImageSlim(ac)
-			// 工具对合并（E）：删整组重复的「工具调用 + 结果」消息。
-			// 必须紧跟 reset —— 删消息使所有下标失效（slim 全部按下标记账，
-			// 占位文本里的 #N 引用也已在 mergeToolPairs 内改写为新下标）。
-			// 独立开关：动结构的这一项不能跟着 slim 一起默认生效。
-			if a.cfg.Slim != nil && a.cfg.Slim.Text != nil &&
-				a.cfg.Slim.Text.MergePairs != nil && *a.cfg.Slim.Text.MergePairs &&
-				a.mergeToolPairs(ac, a.cfg.MergeProtectRounds) {
-				ac.slim.reset()
-			}
-		}
-
 		forced := ac.forceCompact
 		ac.forceCompact = false
 		// 同批 compact + 用户正文（session_send 的 command + text）：压缩后必须继续
@@ -1317,6 +1290,7 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 						nil,
 					)
 					assistantMsg.Model = a.currentModel() // 同模型 thinking 回传判断（对齐 pi isSameModel）
+					assistantMsg.AssistantBlocks = round.blocks
 					ac.Messages = append(ac.Messages, assistantMsg)
 					ac.RunHistory = append(ac.RunHistory, assistantMsg)
 				}
@@ -1334,6 +1308,7 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 						nil,
 					)
 					sigMsg.Model = a.currentModel() // 同模型 thinking 回传判断（对齐 pi isSameModel）
+					sigMsg.AssistantBlocks = round.blocks
 					ac.RunHistory = append(ac.RunHistory, sigMsg)
 				}
 			}
@@ -1464,6 +1439,7 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 			round.toolCalls,
 		)
 		assistantMsg.Model = a.currentModel() // 同模型 thinking 回传判断（对齐 pi isSameModel）
+		assistantMsg.AssistantBlocks = round.blocks
 		ac.Messages = append(ac.Messages, assistantMsg)
 		ac.RunHistory = append(ac.RunHistory, assistantMsg)
 		byId := make(map[string]core.ToolResult, len(results))
@@ -1472,21 +1448,12 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 		}
 		for _, tc := range round.toolCalls {
 			if r, ok := byId[tc.Id]; ok {
-				// 工具结果瘦身（C）：spill 溢出写文件在入历史前执行（与截断同原理，
-				// 缓存友好——历史只留 path + 预览，完整输出可检索）
+				// 工具结果原样入历史：引擎侧已在工具执行层做单结果截断（20KB），
+				// 上下文预算只由压缩（compress_threshold）治理 —— 不再做任何
+				// 历史改写型「瘦身」，否则每轮都会打断前缀缓存。
 				text := r.Result
-				if ac.slim != nil {
-					text = a.spillResult(ac, tc, text)
-					// 语义化瘦身（D）：在 spill 之后、去重记账之前 —— spill 已把
-					// 超大结果压成预览，折叠/简化再作用于留下的文本（省的是二次
-					// 收益：ANSI 噪声、重复行、被覆盖的旧读取）。
-					text = a.slimToolResult(ac, tc, text, len(ac.Messages))
-				}
 				// 图片类工具结果（read_file 读图 / 截图 / MCP image）：图片块随 tool
-				// 消息入上下文（模型可见）；slim 只作用于 text —— 图片不参与 spill/去重
-				//（二进制无「重复读取替换为引用」语义，且截断会直接损坏图像）。
-				// 图片在 spillResult 之后仍原样携带：即使文本被瘦身成文件引用，
-				// 模型也能看到画面本身。
+				// 消息原样入上下文（模型可见）。
 				var images []core.Content
 				if len(r.Blocks) > 0 {
 					for _, b := range r.Blocks {
@@ -1496,14 +1463,9 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 					}
 				}
 				toolMsg := core.NewToolMessageWithImages(tc.Id, text, images)
-				// 文件账本记账（S1-B）：与去重记录同位置（append 前）——
-				// read/write 类工具触达的路径进账本；bash 等不记（避免误报）
+				// 文件账本记账（S1-B）：append 前记录 read/write 类工具触达的路径；
+				// bash 等不记（避免误报）
 				recordFileOps(ac, tc)
-				// 去重记录（C）：append 前调用——newIdx = 本次结果下标；同 path
-				// 同 hash 时旧结果替换短引用（下标替换不失效，安全）
-				if ac.slim != nil {
-					a.recordRead(ac, tc, text, len(ac.Messages))
-				}
 				ac.Messages = append(ac.Messages, toolMsg)
 				ac.RunHistory = append(ac.RunHistory, toolMsg)
 			}
@@ -1915,7 +1877,8 @@ type roundResult struct {
 	finishReason       core.FinishReason
 	content            string
 	reasoning          string
-	reasoningSignature string // Anthropic thinking signature（多轮回传）
+	reasoningSignature string                // Anthropic thinking signature（多轮回传）
+	blocks             []core.AssistantBlock // 原始响应块顺序（interleaved thinking 回传）
 	// requestId 本次尝试的请求 id（provider 的 LLMStart 带来；首事件前就失败时为空）。
 	// 每个 attempt 重置一次：重试 = 新 request id，失败事件要归到**自己那次**。
 	requestId string
@@ -2157,9 +2120,10 @@ func (a *AgentLoop) streamOnce(ac *AgentContext, r *roundResult) (bool, error) {
 		},
 		SessionID: a.cfg.SessionID, // Responses prompt cache key + session affinity（空 = 不启用）
 		Messages:  requestMessages,
-		// schema 装配带上 cwd 分区键：bash 的描述里要输出**本调用方**的当前目录
-		//（tools.ContextDescriber）。挂个 ctx value 对 toolSchemas 内部无副作用。
-		Tools: a.toolSchemas(workdir.WithKey(streamCtx, ac.workKey), ac.Mode),
+		// schema 装配带上 cwd 分区键：工具**执行**时按它取本调用方的 cwd。
+		// 描述层不得输出 cwd（tools 是缓存第一段，动态 schema = 整段前缀失效）；
+		// 当前目录由工具结果里的 cd 回执承载。
+		Tools: a.frozenToolSchemas(streamCtx, ac),
 	}
 
 	err := a.cfg.Provider.Stream(streamCtx, req, func(e provider.StreamEvent) error {
@@ -2264,6 +2228,7 @@ func (a *AgentLoop) translate(ac *AgentContext, e provider.StreamEvent, received
 		r.content = ev.Content
 		r.reasoning = ev.Reasoning
 		r.reasoningSignature = ev.ReasoningSignature // Anthropic thinking signature（多轮回传）
+		r.blocks = ev.AssistantBlocks                // 原始块顺序（thinking/text/tool_use）
 		ac.addUsage(ev.Usage)
 		ac.est.calibrate(&ev.Usage, ac.Messages) // 自适应校准字符→token 系数（压缩预估随运行收敛更准）
 		if ev.Usage.Input > 0 {
@@ -2518,11 +2483,6 @@ func (a *AgentLoop) maybeCompact(ac *AgentContext, opts *RunOptions, forced bool
 			ac.Todo.Clear()
 			ac.Messages = append(ac.Messages, core.NewSystemMessage(fmt.Sprintf(prompt.CompactTodoReminder, snapshot)))
 		}
-	}
-	// 压缩后 slim 状态重建（C）：Messages 整体替换，readIndex/roundStart 存的下标
-	// 全部失效——不 reset 会按失效下标改写错误消息（可能改写摘要/system）
-	if ac.slim != nil {
-		ac.slim.reset()
 	}
 	// 压缩成本计入运行结算（用户规格：压缩计入成本）
 	ac.addUsage(result.Usage)
@@ -2969,6 +2929,18 @@ func cwdPartitionKey(taskID, runID string, depth int) string {
 		return fmt.Sprintf("sync:%s:%d", runID, depth)
 	}
 	return taskID
+}
+
+// frozenToolSchemas 本 Run 的工具表快照（首次请求时取，之后逐字复用）。
+//
+// 运行期注册工具（office / 插件 / surface 连接）不改变本 Run 的 schema：tools 是
+// provider 前缀缓存第一段，中途变一次 = 整段 system+历史按全价重读。新工具下一轮
+// Run 可见；工具执行仍按名字查引擎（已注册即可调用），快照只决定模型看到什么。
+func (a *AgentLoop) frozenToolSchemas(ctx context.Context, ac *AgentContext) []core.ToolSchema {
+	if ac.toolSchemaCache == nil {
+		ac.toolSchemaCache = a.toolSchemas(workdir.WithKey(ctx, ac.workKey), ac.Mode)
+	}
+	return ac.toolSchemaCache
 }
 
 func (a *AgentLoop) toolSchemas(ctx context.Context, mode *Mode) []core.ToolSchema {

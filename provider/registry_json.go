@@ -36,6 +36,7 @@ type jsonModel struct {
 	SupportsThinking         *bool             `json:"supports_thinking,omitempty"`
 	SupportsTemperature      *bool             `json:"supports_temperature,omitempty"`
 	SupportsCacheControl     *bool             `json:"supports_cache_control,omitempty"`
+	CompatAdaptiveThinking   *bool             `json:"compat_adaptive_thinking,omitempty"`
 	UsageInputIncludesCache  *bool             `json:"usage_input_includes_cache,omitempty"`
 	CacheTTL1h               *bool             `json:"cache_ttl_1h,omitempty"`
 	ThinkingSupportedEfforts []string          `json:"thinking_supported_efforts,omitempty"`
@@ -142,6 +143,7 @@ func jsonModelToInfo(prov string, jm jsonModel) ModelInfo {
 		SupportsThinking:           jm.SupportsThinking,
 		SupportsTemperature:        jm.SupportsTemperature,
 		SupportsCacheControl:       jm.SupportsCacheControl,
+		CompatAdaptiveThinking:     boolOrNil(jm.CompatAdaptiveThinking, false),
 		UsageInputIncludesCache:    jm.UsageInputIncludesCache,
 		CacheTTL1h:                 jm.CacheTTL1h,
 		SupportsDeveloperRole:      jm.SupportsDeveloperRole,

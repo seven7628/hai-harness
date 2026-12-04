@@ -32,17 +32,10 @@ func newMemoryDreamTool(h *memoryHost, workspace string) tools.Tool {
 	return &memoryDreamTool{
 		BaseTool: tools.BaseTool{
 			Name_: "memory_dream",
-			Description_: "Inventory project memory and apply the archive decisions you make. " +
-				"action=repos lists every memory repo in the app (id, topics, bytes, last_write) — " +
-				"call it first when you need to sweep all of them, instead of listing directories with bash. " +
-				"action=evidence returns the full report for one repo (dead code anchors, last-referenced " +
-				"transcript, conflict verdicts) as JSON — read it, then submit " +
-				"{decisions:{decisions:[{file,action:keep|archive,reason}]}} via action=apply. " +
-				"Only archive when the evidence supports it; the host still enforces a protected list, " +
-				"a 7-day cooldown and a per-run cap. Archiving is reversible (snapshot is kept); " +
-				"deletion is not offered. " +
-				"repo selects which repo to act on (a single directory name under ~/.go-code/memory/repos); " +
-				"omit it to use the current workspace's own repo.",
+			Description_: "Inventory project memory and apply archive decisions. " +
+				"action=repos lists repos (id/topics/bytes/last_write) — use it instead of ls. " +
+				"action=evidence returns one repo's full report (dead anchors, last-referenced transcript, conflicts) as JSON. " +
+				"action=apply submits {decisions:[{file,action:keep|archive,reason}]}; archive only with evidence — the host enforces a protected list, 7-day cooldown and per-run cap, and keeps a reversible snapshot.",
 			Params_: tools.Obj(map[string]any{
 				"action":    tools.Str("repos = list every memory repo; evidence = gather evidence for one repo; apply = submit decisions and execute them"),
 				"decisions": tools.Str(`required for apply: {"decisions":[{"file":"x.md","action":"keep|archive","reason":"…"}]}`),

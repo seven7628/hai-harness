@@ -617,6 +617,20 @@ func longestCommonRunes(a, b []rune) int {
 //
 // 过滤之后交给 LoadoutProvider（编排型工具用它给已声明工具的描述追加「也可从脚本
 // 调用」片段，对齐 pi prepareLoadout）。provider 按名字排序依次应用，保证可复现。
+// maxToolDescriptionRunes 单条工具描述的字符上限（MCP/插件自述可能上千行；
+// 前缀缓存与额度都按 token 付，保留能正确调用工具的部分即可）。
+const maxToolDescriptionRunes = 1200
+
+func clampToolDescription(desc string) string {
+	r := []rune(desc)
+	if len(r) <= maxToolDescriptionRunes {
+		return desc
+	}
+	const tail = " …[truncated]"
+	keep := maxToolDescriptionRunes - len([]rune(tail))
+	return string(r[:keep]) + tail
+}
+
 func (e *Engine) ToolParams(ctx context.Context) ([]core.ToolSchema, error) {
 	e.lock.RLock()
 	names := make([]string, 0, len(e.tools))
@@ -637,9 +651,16 @@ func (e *Engine) ToolParams(ctx context.Context) ([]core.ToolSchema, error) {
 		}
 		desc := t.Description()
 		if cd, ok := t.(ContextDescriber); ok {
-			// 按调用方上下文给描述（如 bash 的当前工作目录）。
-			// schema 每请求重建 ⇒ 这里的值总是**当前**的。
+			// 按调用方上下文给描述。**描述必须与调用方状态无关**（静态字节）：
+			// tools 是前缀缓存第一段，任何每请求变化的值（cwd 等）都会让整段
+			// system+历史失效。动态状态（cwd）只走工具结果，见 tools/builtin/bash.go。
 			desc = cd.DescribeFor(ctx)
+		}
+		// codemode 的描述是**工具目录**（可调用工具的清单/MCP 能力提示），不是说明
+		// 文案；截断会删掉目录项，模型就看不到能调用的工具。它按目录大小自然变化，
+		// 但只在工具集变化时变（本 Run 已由 frozenToolSchemas 冻结）。
+		if t.Name() != "codemode" {
+			desc = clampToolDescription(desc)
 		}
 		schemas = append(schemas, core.ToolSchema{
 			Name:        t.Name(),

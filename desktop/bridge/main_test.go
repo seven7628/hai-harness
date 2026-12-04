@@ -1750,6 +1750,34 @@ func TestProtocolBackwardCompat(t *testing.T) {
 	}
 }
 
+// TestPresetEnvKeys providers.json 的 env_keys 是 env 变量的单一事实源：
+// 用户只设 MINIMAX_API_KEY（不落 settings/keys.json）也能接通 MiniMax 直连与
+// Token Plan 两个预设（两者共用同一把 key）。
+func TestPresetEnvKeys(t *testing.T) {
+	assertNoUserPrices(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	_ = os.MkdirAll(filepath.Join(home, ".go-code"), 0o755)
+	t.Setenv("MINIMAX_API_KEY", " sk-minimax ")
+	t.Setenv("OPENROUTER_API_KEY", "sk-or")
+
+	pc := loadProviderConfig()
+	if got := pc.keyLocked("minimax"); got != "sk-minimax" {
+		t.Fatalf("minimax keyLocked = %q, want sk-minimax（env_keys）", got)
+	}
+	if got := pc.keyLocked("minimax-token-plan"); got != "sk-minimax" {
+		t.Fatalf("minimax-token-plan keyLocked = %q, want sk-minimax（env_keys）", got)
+	}
+	if got := pc.keyLocked("openrouter"); got != "sk-or" {
+		t.Fatalf("openrouter keyLocked = %q, want sk-or（env_keys 通用路径）", got)
+	}
+	// 同一家加第二次（id 带序号）按 base_url host 反查预设 → env key 仍生效。
+	pc.setBaseURL("minimax-token-plan2", "https://api.minimax.cn/anthropic")
+	if got := pc.keyLocked("minimax-token-plan2"); got != "sk-minimax" {
+		t.Fatalf("minimax-token-plan2 keyLocked = %q, want sk-minimax（host 反查）", got)
+	}
+}
+
 // TestCustomProvider 用户自定义 provider：settings.json 任意 key 加载、格式校验放行、
 // key env 兜底（GOCODE_KEY_<UPPER>）、newProvider 用自定义 baseURL。
 func TestCustomProvider(t *testing.T) {
@@ -1946,6 +1974,20 @@ func TestSetProviderPresetInit(t *testing.T) {
 	}
 	if got := m.provCfg.baseURL["minimax"]; got != "https://api.minimax.io/anthropic" {
 		t.Errorf("minimax base_url = %q", got)
+	}
+	// minimax-token-plan 预设 → 国内端点 + 1M 窗口从注册表初始化
+	m.dispatch(cmd(5, "set_provider", map[string]any{"provider": "minimax-token-plan", "api_key": "mm-cn"}))
+	if got := m.provCfg.baseURL["minimax-token-plan"]; got != "https://api.minimax.cn/anthropic" {
+		t.Errorf("minimax-token-plan base_url = %q", got)
+	}
+	if got := m.provCfg.protocol["minimax-token-plan"]; got != protocolAnthropic {
+		t.Errorf("minimax-token-plan protocol = %q, want anthropic", got)
+	}
+	if got := m.provCfg.windowForIn("minimax-token-plan", "MiniMax-M4"); got != tokenPlanContextBudget {
+		t.Errorf("MiniMax-M4 window = %d, want %d（Token Plan 默认上下文预算）", got, tokenPlanContextBudget)
+	}
+	if p := m.provCfg.newProvider("minimax-token-plan"); p == nil {
+		t.Fatal("minimax-token-plan newProvider = nil")
 	}
 }
 
@@ -3427,5 +3469,45 @@ func TestAllowUnlistedModelOnlyForKnownEmptyProvider(t *testing.T) {
 	}
 	if pc.allowUnlistedModel("missing") {
 		t.Fatal("unknown provider must not fail-open")
+	}
+}
+
+// TestContextBudgetCapsModelWindow 上下文软上限：settings 的 agent.context_budget_tokens
+// 把 1M 窗口按预算压缩（Token Plan 额度控制），未配置时行为不变。
+func TestContextBudgetCapsModelWindow(t *testing.T) {
+	m, _ := testManager(t) // testManager 自己隔离 HOME（临时目录）
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.provCfg.windowForIn("minimax-token-plan", "MiniMax-M4"); got != tokenPlanContextBudget {
+		t.Fatalf("未配置 budget: window = %d, want %d（订阅默认预算）", got, tokenPlanContextBudget)
+	}
+	dir := filepath.Join(home, ".go-code")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"),
+		[]byte(`{"agent":{"context_budget_tokens":64000}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.provCfg.windowForIn("minimax-token-plan", "MiniMax-M4"); got != 64000 {
+		t.Fatalf("配置 budget 后 window = %d, want 64000", got)
+	}
+	// 低于下限 → 钳到 16k（再小压缩会每轮重复触发）
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"),
+		[]byte(`{"agent":{"context_budget_tokens":1000}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.provCfg.windowForIn("minimax-token-plan", "MiniMax-M4"); got != 16000 {
+		t.Fatalf("过小 budget 应钳到 16000，got %d", got)
+	}
+	// 显式放大预算（想用 1M 的用户）优先于订阅默认值
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"),
+		[]byte(`{"agent":{"context_budget_tokens":256000}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.provCfg.windowForIn("minimax-token-plan", "MiniMax-M4"); got != 256000 {
+		t.Fatalf("显式 budget 256000 应生效，got %d", got)
 	}
 }

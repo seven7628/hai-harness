@@ -129,10 +129,15 @@ export interface RowMeterView {
 }
 
 // WINDOW_ORDER 已知窗口的固定顺序；不认识的 key 排在后面（保持后端给的顺序）。
-const WINDOW_ORDER: Record<string, number> = { rolling: 0, weekly: 1, monthly: 2 }
+// 多窗口行（MiniMax model_remains 的 5h:general / weekly:video）按 ':' 前缀查表。
+const WINDOW_ORDER: Record<string, number> = { rolling: 0, '5h': 0, weekly: 1, monthly: 2 }
 
 export function windowsInOrder(windows: BillingWindow[] = []): BillingWindow[] {
-  const rank = (k: string) => WINDOW_ORDER[k] ?? 9
+  const rank = (k: string) => {
+    const i = k.indexOf(':')
+    const base = i >= 0 ? k.slice(0, i) : k
+    return WINDOW_ORDER[base] ?? 9
+  }
   return [...windows].sort((a, b) => rank(a.key) - rank(b.key)) // ES2019 起 sort 稳定
 }
 

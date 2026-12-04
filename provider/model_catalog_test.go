@@ -1,6 +1,11 @@
 package provider
 
-import "testing"
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 // TestParseModelCatalogZenShape 端点自报价（OpenCode Zen 形状）：cost.text.input.price +
 // cache.read + limit + modalities + reasoning。这三个字段正是「拉模型列表」以前丢掉的：
@@ -95,5 +100,34 @@ func TestParseModelCatalogServiceTiers(t *testing.T) {
 	}
 	if tiers := findEntry(t, got, "plain").ServiceTiers; len(tiers) != 0 {
 		t.Fatalf("未声明时不应有档位: %v", tiers)
+	}
+}
+
+// TestListModelsSendsBothAuthHeaders 「拉模型列表 / 测试连接」对 Anthropic 兼容端点
+// （MiniMax /anthropic/v1/models）也要能通：它只认 x-api-key，而 OpenAI 阵营只认
+// Authorization: Bearer。同一把 key 双发，各家读自己认识的那个头。
+func TestListModelsSendsBothAuthHeaders(t *testing.T) {
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		if r.URL.Path != "/anthropic/v1/models" {
+			t.Errorf("path = %q, want /anthropic/v1/models", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"MiniMax-M4"}]}`))
+	}))
+	defer srv.Close()
+
+	gotEntry, err := ListModelsCatalog(context.Background(), srv.URL+"/anthropic", "sk-mm", MinimalOpenAICompatCapabilities())
+	if err != nil {
+		t.Fatalf("ListModelsCatalog: %v", err)
+	}
+	if len(gotEntry) != 1 || gotEntry[0].ID != "MiniMax-M4" {
+		t.Fatalf("entries = %+v", gotEntry)
+	}
+	if v := got.Get("Authorization"); v != "Bearer sk-mm" {
+		t.Errorf("Authorization = %q", v)
+	}
+	if v := got.Get("x-api-key"); v != "sk-mm" {
+		t.Errorf("x-api-key = %q", v)
 	}
 }

@@ -394,6 +394,10 @@ func fetchModelsBody(ctx context.Context, client *http.Client, baseURL, apiKey s
 	req.Header.Set("Accept", "application/json")
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
+		// Anthropic 兼容端点（MiniMax 的 /anthropic/v1/models）只认 x-api-key。
+		// 同一把 key 双发：各家只读自己认识的那个头（官方 Anthropic / OpenAI 实测均
+		// 忽略多余的那个），避免为「列表/测连接」再分一套协议分支。
+		req.Header.Set("x-api-key", apiKey)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

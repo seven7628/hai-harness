@@ -52,18 +52,11 @@ func NewAgentTools(spawnLoop *agents.AgentLoop, bgCtx func() context.Context, re
 		// 双模式（2026-08-30）：task 非空 = 动态任务（主 agent 生成完整 Prompt+Task）；
 		// task 省略 = 文件化 subagent——从 [可用子智能体] 清单选中 name，自动加载
 		// {name}.md 定义（yaml + 正文人设）作为子 agent 人设，无需主 agent 生成 Prompt。
-		Description: "Spawn a background subagent to execute a task (returns immediately with task_id, does not block the main task); " +
-			"when done, the result is pushed back automatically to whoever delegated it. " +
-			"Monitor its progress sparingly with TaskOutput (latest journal entry); use agent_send to steer/message it mid-run; agent_interrupt to stop it. " +
-			"After the call returns a task_id, the final result arrives later as a message announcing background-task completion — record the task_id immediately, continue with OTHER independent work while it runs, and do not duplicate its scope yourself nor re-invoke agent_spawn for a task already spawned; never retry this call to wait for the result (it will be delivered automatically).\n\n" +
-			"TWO MODES (choose one):\n" +
-			"(1) DYNAMIC task: provide a self-contained `task` (Prompt+Task) — the subagent has an independent context and cannot see this conversation; include role, goal and scope, key constraints, execution steps, expected output format. It must be a complete, self-contained Prompt+Task, not a one-liner. Use this when `name` is NOT a file-based subagent from the [Available subagents] list.\n" +
-			"(2) FILE-BASED subagent: pick a name from the [Available subagents] list in the system prompt — the subagent persona is loaded automatically from its {name}.md definition (yaml + instructions); you do NOT need to generate a Prompt. `task` is OPTIONAL and, if provided, is used as the concrete instruction for this run on top of the persona. If `name` matches a file-based subagent, file-based mode takes priority even when `task` is present.\n\n" +
-			"For pure research/analysis of a user question (read-only, no file changes needed), prefer the dedicated subagent_explore tool instead — it is read-only (read_file / grep / bash / glob) and returns a task_id just like this tool, with its analysis pushed back the same way; use agent_spawn for broader tasks that may need the full toolset (including edits/bash).\n\n" +
-			"name (REQUIRED): a short label (max 40 chars) describing what this subagent is doing, e.g. \"code review\" or \"migrate billing state machine\"; shown in the result, TaskList and the UI. In file-based mode, this is the subagent definition name from the [Available subagents] list.\n" +
-			"task (OPTIONAL in file-based mode; REQUIRED in dynamic mode): the complete, self-contained Prompt+Task. Omit it ONLY when picking a name from [Available subagents] (file-based mode).\n" +
-			`Example (dynamic): "You are a code reviewer. Use read_file to review github.com/seven7628/hai-harness/subagent/subagent.go for resource leaks; ` +
-			`focus on goroutines and locks; output: a list of risks (file:line:issue), or 'no obvious issues found' if none."`,
+		Description: "Spawn a background subagent (returns task_id immediately; its final result is pushed back when done). " +
+			"It cannot see this conversation — write `task` as a complete, self-contained Prompt+Task (role, goal, constraints, steps, output), not a one-liner. " +
+			"Two modes: (1) dynamic: provide `task`; (2) file-based: pass `name` from [Available subagents] (persona loaded from {name}.md; `task` optional). " +
+			"For read-only research prefer subagent_explore. After spawning: record the task_id, continue with other work, do not duplicate its scope or spawn it again; never poll to wait. " +
+			"Monitor sparingly with TaskOutput; steer with agent_send; stop with agent_interrupt.",
 		Loop:        spawnLoop,
 		Background:  true,
 		MaxDepth:    maxSpawnDepth, // 主 → sub → sub；再深拒绝（防递归自锁，见常量注释）
@@ -211,9 +204,9 @@ type taskListTool struct{ reg *Registry }
 
 func (t *taskListTool) Name() string { return "TaskList" }
 func (t *taskListTool) Description() string {
-	return "List all background tasks: subagents spawned via agent_spawn AND tool calls promoted to background execution (tooltask-*). Each entry includes task_id, kind (agent/tool), name, tool_name, status, an optional error and output_file (raw JSONL journal of the subagent's progress — readable with read_file/grep, or use TaskOutput for the latest entry; tool tasks have no output_file — their results are delivered to the main session automatically when finished). " +
-		"Statuses: running, interrupting (request accepted, awaiting shutdown), completed, interrupted (not a failure but unfinished), failed, abandoned. " +
-		"Use it after spawning tasks or promoting a tool to background to check status or recover a task_id for agent_send/agent_interrupt/TaskOutput."
+	return "List background tasks: subagents (agent_spawn/subagent_explore) and promoted tool tasks (tooltask-*). " +
+		"Each entry: task_id, kind, name, tool_name, status, error, output_file (subagent journal; tool tasks none). " +
+		"Use it to check status or recover an id for agent_send/agent_interrupt/TaskOutput."
 }
 func (t *taskListTool) Parameters() any {
 	return tools.Obj(map[string]any{})

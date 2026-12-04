@@ -130,7 +130,7 @@ func (m *manager) buildPluginEngine(ws *workspaceRuntime, sid, prov, model, effo
 		profiles["code"],
 		m.pluginSandbox(ws.path, sid, &sandboxReleaseGate{m: m, ws: ws.path, id: sid}),
 		nil, // mesh Hub：分流点 6 —— 插件会话不进 Session Mesh（session_* 不注册）
-		m.pythonRuntime(), m.loadSkillOnLoadHook(), m.bashEgoBeforeExec(), false, m.memoryConfig(),
+		m.pythonRuntime(), m.loadSkillOnLoadHook(), m.bashEgoBeforeExec(), m.memoryConfig(),
 	)
 	// 办公组件验收工具（§7.1 允许清单含 office）：kit 不可用时注册函数自己跳过。
 	m.registerOfficeTools(eng, ws.path)

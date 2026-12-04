@@ -118,8 +118,8 @@ func (t *Tool) Description() string { return t.spec.Description }
 // task 可选（文件化模式省略）：省略时按 name 从 [Available subagents] 清单加载定义人设。
 func (t *Tool) Parameters() any {
 	return tools.Obj(map[string]any{
-		"name": tools.Map{"type": "string", "maxLength": maxSubAgentNameLen, "description": fmt.Sprintf("REQUIRED. Short label for this subagent's job (e.g. \"code review\", \"migrate billing state machine\"). Keep it brief — max %d characters. Used to identify what this agent is doing in the creation result, TaskList, and the result pushback. In file-based mode (task omitted), this is the subagent definition name from the [Available subagents] list.", maxSubAgentNameLen)},
-		"task": tools.Str("OPTIONAL when `name` matches a file-based subagent from the [Available subagents] list (then it is used as the concrete instruction for this run on top of the loaded persona); REQUIRED otherwise (dynamic mode: the subagent's complete, self-contained Prompt+Task — role / goal and scope / constraints / output format, not a one-liner)"),
+		"name": tools.Map{"type": "string", "maxLength": maxSubAgentNameLen, "description": fmt.Sprintf("Short label (max %d) for TaskList/UI; file-based mode uses the definition name.", maxSubAgentNameLen)},
+		"task": tools.Str("Dynamic mode: complete, self-contained Prompt+Task (required). File-based mode: optional concrete instruction on top of the persona."),
 	}, "name")
 }
 

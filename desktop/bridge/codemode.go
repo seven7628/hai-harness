@@ -25,10 +25,11 @@ package main
 //
 // 其余工具**全部**对模型隐藏、只能经脚本触达；外侧工具反过来也**脚本不可达**（不进目录、
 // searchTools / describeTool 也找不到）—— 两侧互斥，同一份 schema 不会被注入两遍。
-// 出厂外层名单见 defaultCodemodeOuterTools()（21 个：文件/命令/子智能体/视觉/会话状态）。
+// 出厂外层名单见 defaultCodemodeOuterTools()（18 个名字：文件/命令/子智能体/会话状态；
+// 视觉工具已移除）。
 //
-// 只对**项目会话**生效（registerCodemode 的 onlyApplies）：Hub 智能体与插件虚拟项目保持
-// mode:"on"，它们的工具面由 AgentProfile.tools / denylist 归属，且存在同名不同义的工具。
+// 项目 / Hub / 插件虚拟项目**同一口径**（2026-12 用户决定）：都只注册 only。
+// 旧 mode:"on" 仅为兼容保留在 codemode 包内（MCP/工具层测试用），桥不再选择它。
 //
 // # 热读的边界（诚实交代）
 //
@@ -74,10 +75,9 @@ const (
 // 字段与默认值（都由 loadCodemodeSettings 保证不会出现第三种值）：
 //
 //	Enabled      默认 false（出厂关闭）
-//	Mode         "only"（**默认**：只保留 OuterTools 声明给模型，其余全部经脚本触达）
-//	             | "on"（旧行为：已声明工具全部保持声明）| "off"（与 enabled=false 同义）
-//	OuterTools   mode:"only" 时仍声明给模型的工具（raw 名）；默认见
-//	             defaultCodemodeOuterTools()。mode:"on" 时整条不生效
+//	Mode         "only"（**唯一生效档**：只保留 OuterTools 声明给模型，其余全部经脚本触达）
+//	             | "off"（与 enabled=false 同义）；旧 "on" 仅解析兼容，降级为 only + 警告
+//	OuterTools   仍声明给模型的工具（raw 名）；默认见 defaultCodemodeOuterTools()
 //	InlineBudget 估算 token：0 = 用 codemode 的 DefaultInlineBudget（**装配时必须翻成
 //	             Options 的 nil**，不能给 0 —— 在 codemode 的契约里 0 是「一条都不列」）；
 //	             <0 = 不限；>0 覆盖
@@ -90,7 +90,7 @@ type codemodeSettings struct {
 	ScriptTimeout time.Duration
 }
 
-// defaultCodemodeOuterTools mode:"only" 的出厂外侧名单（20 个）。
+// defaultCodemodeOuterTools mode:"only" 的出厂外侧名单（18 个名字；未注册的静默忽略）。
 //
 // 判据（改动前先读，它决定了「哪些工具不该被包进脚本」）：
 //
@@ -104,8 +104,8 @@ type codemodeSettings struct {
 //   - ask_user / todo_* / load_skill：A②④（HITL；base.go 与技能清单直接点名；todo 快照
 //     按轮注入）。agent_* + TaskList/TaskOutput + subagent_explore：A④⑤（异步、结果回传、
 //     Prompt 点名）。
-//   - computer_screenshot：A①（图片块）。computer 的语义操作（snapshot/press/…）
-//     是 act 循环，进内侧。
+//   - computer 的语义操作（snapshot/press/…）是 act 循环，进内侧；看图工具
+//     （computer_screenshot）已移除（2026-12：用户确认无用，视觉校验走产物/文件图片）。
 //   - git_worktree：A③（切会话 cwd，后续每条命令都受影响）。
 //
 // 刻意**不在**名单里的（即 only 模式下进脚本的那批）：**产物全族 14**（artifact_* /
@@ -129,9 +129,6 @@ func defaultCodemodeOuterTools() []string {
 		// 异步子智能体（结果回传、Prompt 点名）
 		"agent_spawn", "agent_send", "agent_interrupt", "agent_resume",
 		"TaskList", "TaskOutput", "subagent_explore",
-		// 视觉（图片块）—— 只留桌面截图：产物预览截图属于**产物工具族**，整族进脚本
-		//（2026-11-27 用户决定：产物相关工具数量太大，一律不外放）。
-		"computer_screenshot",
 		// 会话状态（cwd）
 		"git_worktree",
 	}
@@ -148,7 +145,8 @@ const maxCodemodeOuterTools = 64
 // 开关打开 = 用户期望的 codemode 形态就是「只留外侧工具、其余进脚本」。此前默认 "on"
 // 让开关打开了却仍把全部 direct 工具摆在模型面前（用户实测：开了 codemode，模型还是
 // 直接调 artifact_edit）—— 开关与预期不一致才是更糟的"静默"。
-// 想要旧行为的用户显式写 "mode":"on"（逐字保留，不静默改）。
+// 旧 "mode":"on" 仍能解析，但会降级为 only 并打警告（2026-12：禁止同一工具
+// 既在 tools 列表又在 CodeMode 下）。
 func defaultCodemodeSettings() codemodeSettings {
 	return codemodeSettings{
 		Enabled:       false,
@@ -219,31 +217,32 @@ func loadCodemodeSettings() (codemodeSettings, []string) {
 		}
 	}
 
-	// mode：认 "on"/"only"/"off"。
+	// mode：认 "only"/"off"；"on" 保留解析但**不再生效**（2026-12 用户决定：
+	// 所有引擎统一 only，禁止同一工具既在 tools 列表又在 CodeMode 里）。
 	//
 	// "only" = 只把 outer_tools 声明给模型、其余全部经脚本触达（工具侧见
-	// codemode.Options.OuterTools）。它只对**项目会话**生效（见 registerCodemode 的
-	// onlyApplies）—— Hub 智能体 / 插件虚拟项目的工具面另有归属，且存在同名不同义的
-	// 工具（session_list/session_send），一张静态名单无法同时服务三种引擎。
+	// codemode.Options.OuterTools）。项目 / Hub / 插件虚拟项目同一口径：
+	// 外层工具脚本不可达，内层工具不声明给模型。
 	if v, ok := fields["mode"]; ok {
 		var s string
 		if err := json.Unmarshal(v, &s); err != nil {
-			warn("codemode.mode 不是字符串（%s），按默认 %q 处理", strings.TrimSpace(string(v)), codemode.ModeOn)
+			warn("codemode.mode 不是字符串（%s），按默认 %q 处理", strings.TrimSpace(string(v)), codemode.ModeOnly)
 		} else {
 			// 大小写不敏感（"ON"/"Only" 与 "on"/"only" 同一语义）：配置是人手写的，
 			// 大小写不该改变「开 / 关 / 档位」的判定（MCP exposure 同一口径）。
 			switch strings.ToLower(strings.TrimSpace(s)) {
 			case string(codemode.ModeOn):
-				out.Mode = codemode.ModeOn
+				warn("codemode.mode=\"on\" 已停用（统一 only：工具不能同时在 tools 与 CodeMode 下），按 only 处理")
+				out.Mode = codemode.ModeOnly
 			case string(codemode.ModeOnly):
 				out.Mode = codemode.ModeOnly
 			case "off":
 				out.Enabled = false // 显式关：与 enabled=false 同义（两个开关都关才算关）
 			case "":
-				out.Mode = codemode.ModeOn // 空串 = 没写 → 默认
+				out.Mode = codemode.ModeOnly // 空串 = 没写 → 默认
 			default:
-				warn("codemode.mode=%q 无法识别（只接受 \"on\"/\"only\"/\"off\"），按默认 %q 处理",
-					strings.TrimSpace(s), codemode.ModeOn)
+				warn("codemode.mode=%q 无法识别（只接受 \"only\"/\"off\"），按默认 %q 处理",
+					strings.TrimSpace(s), codemode.ModeOnly)
 			}
 		}
 	}
@@ -414,11 +413,9 @@ func inlineBudgetFunc(v int) func() int {
 //
 // enabled=false → **完全不注册**（不注册成 hidden，见文件头）；返回 false。
 //
-// onlyApplies 决定 settings 里的 mode:"only" 是否在这个引擎上生效：项目会话传 true，
-// Hub 智能体 / 插件虚拟项目传 false（它们保持 mode:"on"）。为什么是作用域而不是一张
-// 全引擎通用名单：两族里存在**同名不同义**的工具（Hub/插件把 session_list/session_send
-// 换成自己的实现），一张静态 outer 名单无法同时服务三种引擎；而这两族的工具面本来
-// 由 AgentProfile.tools 与 denylist 管（藏进脚本会让面板显示与实际不一致）。
+// 所有引擎统一 only（2026-12 用户决定）：不再有 Hub/插件虚拟项目的 on 特例。
+// 同名不同义的工具（session_list/session_send）由各自的 AgentProfile.tools 与 denylist
+// 决定是否注册；注册了就走同一套 outer/inner 分层，绝不同时出现在 tools 与 CodeMode。
 //
 // 装配的四个必需项（Options 的注释是契约）：
 //   - Engine：正在装配的引擎（嵌套调用走完整管线：审批 → 校验 → 时限 → 记录 → 用量）；
@@ -430,17 +427,14 @@ func inlineBudgetFunc(v int) func() int {
 //
 // 只在这里注册一次：profile 不参与门控（与 bash 同款口径 —— 它是执行通道而不是
 // shell，Work 档也要能编排）；真正的门是用户显式打开的 codemode.enabled。
-func registerCodemode(eng *tools.Engine, workspace, sessionsRoot, sid string, sbx sandbox.Sandbox, wd *workdir.State, cfg codemodeSettings, onlyApplies bool) bool {
+func registerCodemode(eng *tools.Engine, workspace, sessionsRoot, sid string, sbx sandbox.Sandbox, wd *workdir.State, cfg codemodeSettings) bool {
 	if eng == nil || !cfg.Enabled {
 		return false
 	}
 	if sessionsRoot == "" {
 		sessionsRoot = wsSessionsDir(workspace)
 	}
-	mode := cfg.Mode
-	if !onlyApplies {
-		mode = codemode.ModeOn // Hub/插件：无视 only（见上）
-	}
+	mode := codemode.ModeOnly // 所有引擎统一 only；cfg.Mode 只为兼容保留解析
 	st, note := codemodeStore(sessionsRoot, sid)
 	if note != "" {
 		logCodemodeWarnings([]string{note})

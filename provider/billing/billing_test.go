@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -429,8 +430,18 @@ func TestPresetsJSONIsValidAndConsistent(t *testing.T) {
 			if p.Path == "" || p.Windows == nil || p.Windows.Path == "" {
 				t.Errorf("%s: quota 形状缺 windows.path", id)
 			}
-			if p.Windows != nil && p.Windows.Percent == "" {
-				t.Errorf("%s: 窗口缺 percent 字段", id)
+			if p.Windows != nil && p.Windows.Percent == "" && len(p.Windows.Items) == 0 {
+				t.Errorf("%s: 窗口缺 percent 字段（单窗口用 percent，多窗口用 items）", id)
+			}
+			if p.Windows != nil {
+				for i, it := range p.Windows.Items {
+					if it.Percent == "" {
+						t.Errorf("%s: items[%d] 缺 percent 字段", id, i)
+					}
+					if it.Key == "" {
+						t.Errorf("%s: items[%d] 缺 key 字段（排序/去重依赖它）", id, i)
+					}
+				}
 			}
 			// 刻度是声明的一部分：拼错了就等于退回「按数值猜」，会再把 1% 画成 100%。
 			if p.Windows != nil {
@@ -541,5 +552,118 @@ func TestPresetForHostAmbiguity(t *testing.T) {
 	}
 	if _, ok := PresetForHost("no-such-host.invalid", "opencode2"); ok {
 		t.Fatal("未知 host 不该命中")
+	}
+}
+
+// TestFetchMiniMaxTokenPlanWindows 真实响应形状（社区实测 + 官方 FAQ 端点）：
+// /v1/token_plan/remains 返回 {base_resp, model_remains:[…]}，**一行带两套窗口**
+// （current_interval_* = 5h、current_weekly_* = weekly），且百分比是**剩余**。
+// 旧声明按 data[].weekly_remaining_percent 解析 —— 真实字段名对不上，整个窗口读数为空。
+func TestFetchMiniMaxTokenPlanWindows(t *testing.T) {
+	const payload = `{"base_resp":{"status_code":0,"status_msg":"success"},"model_remains":[` +
+		`{"model_name":"general","current_interval_remaining_percent":82.5,"end_time":1766000000000,` +
+		`"current_interval_status":"ok","current_weekly_remaining_percent":61,"weekly_end_time":1766500000000,` +
+		`"current_weekly_status":"ok"},` +
+		`{"model_name":"video","current_weekly_remaining_percent":100,"weekly_end_time":1766500000000,` +
+		`"current_weekly_status":"ok"}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/token_plan/remains" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(payload))
+	}))
+	defer srv.Close()
+
+	snap, err := Fetch(context.Background(), Request{
+		Provider: "minimax-token-plan", BaseURL: srv.URL, APIKey: "sk-minimax",
+		Override: testPreset(Preset{Shape: "quota", Source: "test.minimax", Path: "/v1/token_plan/remains",
+			Auth: "bearer", Windows: &WindowSpec{
+				Path: "model_remains", Mode: "list", Key: "model_name", Invert: true,
+				Items: []WindowItem{
+					{Key: "5h", Label: "5h", Percent: "current_interval_remaining_percent", Reset: "end_time", Status: "current_interval_status"},
+					{Key: "weekly", Label: "week", Percent: "current_weekly_remaining_percent", Reset: "weekly_end_time", Status: "current_weekly_status"},
+				},
+			}}),
+	})
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if len(snap.Windows) != 3 {
+		t.Fatalf("windows = %+v, want 3（general 5h+week、video 只有 week）", snap.Windows)
+	}
+	byKey := map[string]Window{}
+	for _, w := range snap.Windows {
+		byKey[w.Key] = w
+	}
+	if w, ok := byKey["5h:general"]; !ok {
+		t.Fatalf("缺 5h:general: %+v", snap.Windows)
+	} else {
+		if w.Label != "general · 5h" {
+			t.Errorf("label = %q, want general · 5h", w.Label)
+		}
+		if w.Percent == nil || *w.Percent != 17.5 {
+			t.Errorf("5h percent = %v, want 17.5（剩余 82.5 → 已用）", deref(w.Percent))
+		}
+		if w.ResetsAt == nil || w.ResetsAt.UTC().Format("2006-01-02") != "2025-12-17" {
+			t.Errorf("5h reset = %v（end_time 毫秒）", w.ResetsAt)
+		}
+	}
+	if w, ok := byKey["weekly:general"]; !ok || w.Percent == nil || *w.Percent != 39 {
+		t.Errorf("weekly:general = %+v, want 39%% 已用", w)
+	}
+	// 满额：剩余 100 → 已用 0（必须是有效读数 0，不是 nil）
+	if w, ok := byKey["weekly:video"]; !ok || w.Percent == nil || *w.Percent != 0 {
+		t.Errorf("weekly:video = %+v, want 0%%", w)
+	}
+	// video 没有 5h 字段 → 不该伪造一个「读数缺失」的窗口
+	if _, ok := byKey["5h:video"]; ok {
+		t.Errorf("video 不该有 5h 窗口: %+v", byKey["5h:video"])
+	}
+}
+
+// TestFetchMiniMaxBaseRespUnauthorized HTTP 200 + base_resp.status_code=1004 是
+// 「这把 key 没有 Token Plan/M Plan 额度权限」（官方 FAQ 的 curl 用 Bearer）。
+// 必须分类成 unauthorized，不能落到「响应中没有 model_remains」显示「接口已变更」。
+func TestFetchMiniMaxBaseRespUnauthorized(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"base_resp":{"status_code":1004,"status_msg":"login fail: Please carry the API secret key in the 'Authorization' field"}}`))
+	}))
+	defer srv.Close()
+
+	_, err := Fetch(context.Background(), Request{
+		Provider: "minimax", BaseURL: srv.URL, APIKey: "sk-payg",
+		Override: testPreset(Preset{Shape: "quota", Source: "test.minimax", Path: "/p", Auth: "bearer",
+			Windows: &WindowSpec{Path: "model_remains", Mode: "list"}}),
+	})
+	var fe *FetchError
+	if !errors.As(err, &fe) {
+		t.Fatalf("err = %v, want FetchError", err)
+	}
+	if fe.Code != ErrCodeUnauthorized {
+		t.Errorf("code = %s, want %s（%v）", fe.Code, ErrCodeUnauthorized, err)
+	}
+}
+
+// TestMiniMaxPresetsDeclared 两条声明都要在（io = 现有 provider；cn = Token Plan 预设），
+// 且 host 必须与 providers.json 的 base_url 一致（凭证只发自家 host）。
+func TestMiniMaxPresetsDeclared(t *testing.T) {
+	for host, source := range map[string]string{
+		"api.minimax.io": "minimax.token_plan",
+		"api.minimax.cn": "minimax.token_plan.cn",
+	} {
+		p, ok := PresetForHost(host, "")
+		if !ok {
+			t.Errorf("%s 无 quota 声明", host)
+			continue
+		}
+		if p.Shape != "quota" || p.Host != host || p.Path != "/v1/token_plan/remains" {
+			t.Errorf("%s preset = %+v", host, p)
+		}
+		if p.Source != source {
+			t.Errorf("%s source = %q, want %q", host, p.Source, source)
+		}
+		if p.Windows == nil || len(p.Windows.Items) != 2 {
+			t.Errorf("%s windows = %+v, want 5h + weekly items", host, p.Windows)
+		}
 	}
 }

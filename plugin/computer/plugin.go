@@ -239,8 +239,8 @@ func (p *Plugin) Enable(ctx context.Context) ([]tools.Tool, error) {
 	return p.tools, nil
 }
 
-// Executor 返回当前执行器（未启用时 nil）。宿主据此注册视觉档看图工具
-// （computer_screenshot）：仅当模型支持图片输入时才挂载，见 computer.VisionTools。
+// Executor 返回当前执行器（未启用时 nil）。宿主用它做诊断/测试；看图工具
+// （computer_screenshot）已于 2026-12 移除（用户确认无用）。
 func (p *Plugin) Executor() *computer.Executor {
 	p.mu.Lock()
 	defer p.mu.Unlock()

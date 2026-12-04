@@ -35,6 +35,21 @@ type WindowSpec struct {
 	// Invert 上游给的是「剩余百分比」而不是「已用」（Copilot / MiniMax）：取 100-x。
 	// 不做这个转换的后果是**方向反了**——满额时显示 100%，正好与真实情况相反。
 	Invert bool `json:"invert,omitempty"`
+	// Items 一行（list 元素 / map 值）里的多个窗口。MiniMax 的 model_remains 每行同时
+	// 带「5h（current_interval_*）」与「weekly（current_weekly_*）」两套字段。声明 items 后
+	// 顶层 Percent/Status/Reset 不再使用，每个 item 各自展开成一个 Window（Key 前缀 =
+	// item.Key，行 key 作为后缀，如 5h:general）。某行没有该窗口的字段（M Plan 的 video
+	// 只有周窗）时**跳过**该 item，不伪造一个「读数缺失」的窗口。
+	Items []WindowItem `json:"items,omitempty"`
+}
+
+// WindowItem 多窗口行里的一个窗口（见 WindowSpec.Items）。
+type WindowItem struct {
+	Key     string `json:"key"`             // 窗口键（display/排序用；空 = wN）
+	Label   string `json:"label,omitempty"` // 展示名（空 = 沿用行标签）
+	Percent string `json:"percent"`         // 百分比路径（scale/invert 同 WindowSpec）
+	Status  string `json:"status,omitempty"`
+	Reset   string `json:"reset,omitempty"`
 }
 
 // Preset 一家 provider 的查询声明（presets.json 的一条）。
@@ -347,6 +362,20 @@ func parseQuota(snap *Snapshot, p Preset, doc any) error {
 	if p.Windows == nil {
 		return &FetchError{Code: ErrCodeEndpointChanged, Err: fmt.Errorf("%s 声明缺少 windows", p.Source)}
 	}
+	// MiniMax 这类端点把业务错误塞在 HTTP 200 的 base_resp 里（鉴权失败 = 1004）：
+	// 不先分流就会落到「响应中没有 model_remains」→ UI 显示「接口已变更」，把
+	// 「这把 key 没有 Token Plan 额度权限」误报成端点改版。
+	if code, msg, ok := baseRespFailure(doc); ok {
+		err := fmt.Errorf("%s: base_resp.status_code=%d %s", p.Source, code, msg)
+		switch code {
+		case 1002: // 触发限流
+			return &FetchError{Code: ErrCodeRateLimited, Err: err}
+		case 1004, 1008: // 鉴权失败 / 余额（或无套餐额度）不足
+			return &FetchError{Code: ErrCodeUnauthorized, Err: err}
+		default:
+			return &FetchError{Code: ErrCodeEndpointChanged, Err: err}
+		}
+	}
 	w := p.Windows
 	node := lookup(doc, w.Path)
 	if node == nil {
@@ -363,7 +392,7 @@ func parseQuota(snap *Snapshot, p Preset, doc any) error {
 			if key == "" {
 				key = "w" + strconv.Itoa(i)
 			}
-			snap.Windows = append(snap.Windows, windowFrom(el, w, key))
+			snap.Windows = append(snap.Windows, windowsFrom(el, w, key)...)
 		}
 	default: // map
 		m, ok := node.(map[string]any)
@@ -376,7 +405,7 @@ func parseQuota(snap *Snapshot, p Preset, doc any) error {
 		}
 		sort.Strings(keys) // 固定顺序（rolling < weekly < monthly 按字母序恰好是 5h/week/month 的常见顺序）
 		for _, k := range keys {
-			snap.Windows = append(snap.Windows, windowFrom(m[k], w, k))
+			snap.Windows = append(snap.Windows, windowsFrom(m[k], w, k)...)
 		}
 	}
 	if len(snap.Windows) == 0 {
@@ -386,12 +415,19 @@ func parseQuota(snap *Snapshot, p Preset, doc any) error {
 	return nil
 }
 
+// windowFrom 单窗口形状（未声明 Items）：key 即行 key。
 func windowFrom(el any, w *WindowSpec, key string) Window {
-	out := Window{Key: key, Label: w.Labels[key]}
-	if out.Label == "" {
-		out.Label = key
+	label := w.Labels[key]
+	if label == "" {
+		label = key
 	}
-	if v, ok := asFloat(lookup(el, w.Percent)); ok {
+	return windowFromPaths(el, w, key, label, w.Percent, w.Status, w.Reset)
+}
+
+// windowFromPaths 按具体字段路径构造一个窗口（Items / 单窗口共用）。
+func windowFromPaths(el any, w *WindowSpec, key, label, percentPath, statusPath, resetPath string) Window {
+	out := Window{Key: key, Label: label}
+	if v, ok := asFloat(lookup(el, percentPath)); ok {
 		// 刻度由声明给：只有写 scale=fraction 才乘 100（0..1 上游）。
 		// 旧版按数值猜（v<=1 即 0..1），把「刚用 1%」的窗口放大成 100% —— 那是满额的样子。
 		if w.Scale == "fraction" {
@@ -408,9 +444,63 @@ func windowFrom(el any, w *WindowSpec, key string) Window {
 		}
 		out.Percent = &v
 	}
-	out.Status = strings.TrimSpace(asString(lookup(el, w.Status)))
-	out.ResetsAt = asTime(lookup(el, w.Reset))
+	if statusPath != "" {
+		out.Status = strings.TrimSpace(asString(lookup(el, statusPath)))
+	}
+	if resetPath != "" {
+		out.ResetsAt = asTime(lookup(el, resetPath))
+	}
 	return out
+}
+
+// windowsFrom 一行 → 一个或多个窗口（WindowSpec.Items）。
+func windowsFrom(el any, w *WindowSpec, rowKey string) []Window {
+	rowLabel := w.Labels[rowKey]
+	if rowLabel == "" {
+		rowLabel = rowKey
+	}
+	if len(w.Items) == 0 {
+		return []Window{windowFrom(el, w, rowKey)}
+	}
+	out := make([]Window, 0, len(w.Items))
+	for i, it := range w.Items {
+		// 字段不存在 = 该行没有这个窗口（不是「上游没报读数」）→ 跳过。
+		// 字段存在但值不可解析（字符串/ null）才保留 Percent=nil 的「读数缺失」语义。
+		if it.Percent == "" || lookup(el, it.Percent) == nil {
+			continue
+		}
+		key := strings.TrimSpace(it.Key)
+		if key == "" {
+			key = "w" + strconv.Itoa(i)
+		}
+		label := strings.TrimSpace(it.Label)
+		if label == "" {
+			label = rowLabel
+		} else if rowLabel != "" && !strings.EqualFold(rowLabel, label) {
+			label = rowLabel + " · " + label
+		}
+		out = append(out, windowFromPaths(el, w, key+":"+rowKey, label,
+			it.Percent, it.Status, it.Reset))
+	}
+	return out
+}
+
+// baseRespFailure 识别「HTTP 200 + base_resp.status_code != 0」的业务错误信封
+// （MiniMax / 部分国内平台）。返回 code、status_msg。
+func baseRespFailure(doc any) (int, string, bool) {
+	m, ok := doc.(map[string]any)
+	if !ok {
+		return 0, "", false
+	}
+	br, ok := m["base_resp"].(map[string]any)
+	if !ok {
+		return 0, "", false
+	}
+	code, ok := asFloat(br["status_code"])
+	if !ok || code == 0 {
+		return 0, "", false
+	}
+	return int(code), strings.TrimSpace(asString(br["status_msg"])), true
 }
 
 func currencyOf(p Preset, doc any) string {

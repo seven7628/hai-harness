@@ -214,7 +214,7 @@ test('isCodemodeTool：含 codemode 即认（工具名还在 Wave 2，写死精�
   assert.equal(isCodemodeTool('bash'), false)
 })
 
-test('spillPathFrom：pi 文案 / 本仓 slim 文案两种写法都认得，缺失时为 ""', () => {
+test('spillPathFrom：pi 文案 / 旧版 slim 文案两种写法都认得，缺失时为 ""', () => {
   assert.equal(
     spillPathFrom('[Full output: /tmp/pi-codemode-abc.txt (read with offset/limit)]'),
     '/tmp/pi-codemode-abc.txt',

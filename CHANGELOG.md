@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **MiniMax Token Plan.** New `minimax-token-plan` provider preset (`https://api.minimax.cn/anthropic`,
+  `MINIMAX_API_KEY` via `env_keys`) with MiniMax-M4 / M3.1-Flash / M3 metadata: 1M context, real
+  output caps, effort levels (`low`…`max`) through `output_config.effort`, automatic prefix caching
+  (no `cache_control` markers), and the Token Plan quota endpoint (`/v1/token_plan/remains`) shown as
+  5h + weekly windows.
 - **Linux sandbox backend (bubblewrap).** `sandbox.New` now dispatches to Seatbelt on macOS and
   bubblewrap on Linux, so project sessions, Hub agents, plugin projects and read-only conversions
   get a real filesystem boundary on Linux too (sensitive-path masking, workspace-only writes,
@@ -28,6 +33,47 @@ All notable changes to this project are documented here. The format follows
   UI. Script tools (codemode) keep the old semantics: a non-zero script exit is still a failed call.
 - **Computer Use reports `unsupported` on non-macOS platforms** instead of an install error: the
   plugin card offers no install/retry/enable, and `computer_screenshot` is never registered.
+- **CodeMode exposure is now strictly disjoint.** A tool is either declared in the model tool
+  table or reachable from a CodeMode script, never both: every engine (project, Hub, plugin virtual
+  project) registers `mode:"only"`, and the legacy `mode:"on"` is parsed but downgraded to `only`
+  with a warning. Plugin tools now default to `exposure:"codemode"` (explicit `"direct"` still
+  opts in); MCP tools keep `deferred` while CodeMode is enabled. The default outer list is now
+  18 built-ins; `computer_screenshot` was removed (user-confirmed unused).
+
+### Added
+
+- **`agent.context_budget_tokens` 上下文软上限。** 模型窗口 1M 不等于每轮都该发 1M：
+  长 agent 任务会在 200k+ 停留，而订阅套餐按输入 token 计额度（缓存读也计数）。
+  `windowForIn` 现在取 `min(模型窗口, budget)`，压缩触发线随之下降；未配置时行为不变。
+  **MiniMax Token Plan 默认 128k**（压缩在 ~102k 触发），需要 1M 的用户显式写
+  `context_budget_tokens` 即可放宽。
+
+### Fixed
+
+- **工具 schema 不再随 cwd 变化（前缀缓存），并整体精简 47%。** bash / read_file /
+  write_file / edit_file / grep / glob 的描述曾拼「Working directory: <当前目录>」，
+  模型每次 `cd` 都会改变 tools 字节；tools 是缓存前缀第一段，实测一次 cd 就把
+  cache_read 从 ~140k 打到 9.8k。现在描述是静态字节，cwd 由 bash 结果的
+  `Working directory is now <dir>` 回执承载（尾部追加，缓存友好）。
+  同时按爬山法把 20 个内置工具的 schema 从 33,850 字符（~8.5k tokens）压到
+  17,803 字符（~4.5k tokens）：描述 20,783→8,802、参数 13,067→9,001，单条描述
+  上限 1,200 字符（codemode 的目录描述豁免）。工具表按 Run 冻结（运行期注册的插件
+  工具下一轮 Run 才可见），`TestToolSchemasStableAcrossCwdChange` /
+  `TestToolSchemaMetrics` / `TestMessagePrefixReuse` / `TestToolInputSchemaByteStable`
+  钉住字节稳定与体积预算。
+- **Anthropic 协议按原始块顺序回放 thinking（interleaved thinking）。** MiniMax M4/M3.1
+  官方要求把 `response.content`（thinking/text/tool_use）原样回传；此前只存扁平的
+  Reasoning+Content+ToolCalls，丢失块顺序与逐块 signature。现在 stream 解析保存
+  `AssistantBlocks`，同模型、全签名时按原顺序回放（缺签名则回退旧路径，避免 400）。
+
+### Removed
+
+- **滚动工具结果瘦身（`WithToolResultSlim` / `WithSlimText` / `WithImageSlim`）整体删除。**
+  占位替换、旧图淘汰、read 折叠、重复调用去重、E 段工具对合并都会改写历史消息，从改写点起
+  前缀缓存全部失效；滚动阈值（20 轮 / 4 张图）下几乎每轮都有新结果跨线。真实 1M 窗口
+  MiniMax-M4 会话在 ~140k（14%）时命中率从 99% 掉到 7–28%，会话平均 70%。上下文预算现在只由
+  压缩（`compress_threshold`，默认 80%）治理；单条工具结果仍在执行层按 20KB 截断——发生在
+  入上下文之前，不碰历史，缓存友好。
 
 ### Fixed
 

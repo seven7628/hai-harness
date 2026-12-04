@@ -55,7 +55,6 @@ import (
 	"github.com/seven7628/hai-harness/agenthub"
 	"github.com/seven7628/hai-harness/agents"
 	"github.com/seven7628/hai-harness/agents/prompt"
-	"github.com/seven7628/hai-harness/computer"
 	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/cron"
 	"github.com/seven7628/hai-harness/desktop/bridge/conversion"
@@ -6067,60 +6066,15 @@ type codeAgentTuning struct {
 	// （firstChunkTimeout() 对缺失/0/负/越界一律兜底 90s）—— 0 值 = 「立即超时」，
 	// 绝不是合法策略，故不需要指针区分「未配置」。
 	firstChunkTimeout time.Duration
-	// contextSlim 上下文瘦身（C/D/E + F 图片）——三宿主全开，见
-	// contextSlimTuning 注释与 agents 侧实测数据。
-	contextSlim contextSlimTuning
 	// asyncPromoteAfter 长工具自动摘离阈值（0 = 关；settings 的
 	// agent.async_promote_after_seconds，见 providers.go asyncPromoteAfterOf）。
 	asyncPromoteAfter time.Duration
 }
 
-// contextSlimTuning 上下文瘦身开关组。取值与依据集中在此，避免散落三处。
-type contextSlimTuning struct {
-	enabled     bool // 关 = 三宿主都不传任何 slim 选项（回退到 agents 缺省：全关）
-	imageKeep   int  // F 段：保留最近 N 张图片（负数 = 只按轮龄淘汰）
-	imageRounds int  // F 段：图片轮龄上限（负数 = 不按轮龄淘汰）
-}
-
-// contextSlimTuningFor 单一事实源：三个宿主（主会话 / spawn / explore）同一取值。
-//
-// 依据（tools/bench/export_real_sessions.py 导出的 6 个真实会话回放，407~1104 条
-// 消息、211~570 条工具结果）：
-//
-//	F 图片段：base64 截图占真实上下文 **93%**（单会话累积 18~56 张）。保最近 4 张
-//	  即回收 61.7% 图片体积、**54.9% 全会话体积** —— 远大于文本侧全部收益之和。
-//	C+D 文本段：可瘦身文本 -4.9%（零 LLM 成本、无协议风险）。
-//	E 合并段：删整组重复的「工具调用+结果」消息。真实编码会话重复率仅 0~5%，
-//	  但长任务里「读 A→改 A→再读 A」一旦出现就是成片重复，默认开。
-//
-// 三宿主全开：子 agent 同样读文件、跑命令、截图，漏掉任何一个就意味着该 loop
-// 的上下文不受治理。
-//
-// 逃生舱（按需注释掉对应项即可）：
-//   - 只关 E 段（动消息结构，唯一有协议风险的一段）：
-//     agents.WithSlimText(agents.SlimTextOptions{MergePairs: agents.BoolPtr(false)})
-//   - 关图片段：imageKeep/imageRounds 置负数。
-//   - 全关：enabled = false。
-func contextSlimTuningFor() contextSlimTuning {
-	return contextSlimTuning{enabled: true, imageKeep: 4, imageRounds: 30}
-}
-
-// options 翻译成 agents.Option（nil receiver 安全：未设置时返回 nil）。
-func (c contextSlimTuning) options() []agents.Option {
-	if !c.enabled {
-		return nil
-	}
-	return []agents.Option{
-		agents.WithToolResultSlim(),
-		agents.WithSlimText(agents.SlimTextOptions{}),
-		agents.WithImageSlim(agents.ImageSlimConfig{Keep: c.imageKeep, MaxRounds: c.imageRounds}),
-	}
-}
-
 // asyncPromoteOption 自动摘离阈值的装配项：0 = 不接线（引擎/loop 两级的默认都是「关」）。
 //
-// 为什么与 contextSlim 分开：那三项是「上下文瘦身」，默认全开；这一项改变的是**回合结构**
-// （一次调用 → 占位 + 稍后回传），必须由用户显式打开，不能混进默认开的那一组。
+// 这一项改变的是**回合结构**（一次调用 → 占位 + 稍后回传），必须由用户显式打开，
+// 不能混进默认开的那一组。
 func (c codeAgentTuning) asyncPromoteOption() []agents.Option {
 	if c.asyncPromoteAfter <= 0 {
 		return nil
@@ -6138,7 +6092,6 @@ func codeAgentTuningFor(host codeAgentHost) codeAgentTuning {
 		postToolNudge:     true,
 		compressThreshold: codeAgentCompressThresholdFor(),
 		firstChunkTimeout: loadAgentSettings().firstChunkTimeout(),
-		contextSlim:       contextSlimTuningFor(),
 		asyncPromoteAfter: asyncPromoteAfterOf(loadAgentSettings().AsyncPromoteAfterSec),
 	}
 	if host == hostMainLoop {
@@ -6156,13 +6109,13 @@ func codeAgentTuningFor(host codeAgentHost) codeAgentTuning {
 // compressThreshold → WithCompressThreshold(t)；
 // firstChunkTimeout → WithFirstChunkTimeout(d)（恒接线；压缩器侧另经
 // compressFirstChunkTimeout 注入同一值）；
-// contextSlim → 上下文瘦身三段（C/D/E + F 图片，见 slimImageKeep 的实测依据）。
+// asyncPromoteAfter → WithAsyncPromoteAfter(d)（仅接线时）。
 //
 // 放在这里而不是各 build*Loop 里逐个 append：主会话与两个子 agent（spawn /
 // explore）走同一套装配入口，漏掉任何一个就意味着该 loop 的上下文不受治理
 // （子 agent 同样会读文件、跑命令、截图）。
 func (t codeAgentTuning) options() []agents.Option {
-	opts := make([]agents.Option, 0, 7)
+	opts := make([]agents.Option, 0, 5)
 	if t.postToolNudge {
 		opts = append(opts, agents.WithPostToolNudgeEnabled())
 	}
@@ -6173,7 +6126,6 @@ func (t codeAgentTuning) options() []agents.Option {
 	if t.firstChunkTimeout > 0 {
 		opts = append(opts, agents.WithFirstChunkTimeout(t.firstChunkTimeout))
 	}
-	opts = append(opts, t.contextSlim.options()...)
 	opts = append(opts, t.asyncPromoteOption()...)
 	return opts
 }
@@ -6276,11 +6228,10 @@ func buildPersonaLoop(eng *tools.Engine, workspace, sid string, pc *providerConf
 }
 
 // exploreToolDescription subagent_explore 工具描述（专职用户问题分析）。
-const exploreToolDescription = "Run a dedicated Explore subagent to analyze a user question against the workspace. " +
-	"It has a restricted, analysis-only toolset (read_file / grep / bash / glob) and does NOT write or change any files. " +
-	"\nWHEN TO USE: use this when you need to UNDERSTAND / RESEARCH before deciding — e.g. a user asks a question about the codebase, or you need to analyze requirements, trace how a feature works, or gather facts to form a plan. It returns immediately with a task_id (background, same as agent_spawn); the analysis is pushed back to this session automatically when done, so keep working on other things instead of waiting." +
-	"\nWHEN NOT TO USE: use agent_spawn instead when you want a subagent that inherits the FULL toolset (can edit/write/bash) to actually DO a task. " +
-	"Parameters: name (short label for the analysis, e.g. \"analyze api flow\"), task (the user question / what to analyze)."
+const exploreToolDescription = "Run a read-only Explore subagent to analyze a question against the workspace (read_file/grep/glob/bash; no edits). " +
+	"Use it to understand/research before deciding — codebase questions, tracing a feature, gathering facts. " +
+	"Returns task_id immediately; the analysis is pushed back when done, so keep working. " +
+	"Use agent_spawn when the subagent must edit files or needs the full toolset."
 
 // exploreToolEngine Explore 子 agent 的受限工具引擎：注入 read_file / grep / glob / bash
 // + load_skill（技能渐进披露激活；2026-08-30 起 Explore 也能用技能，清单经 WithSkills 注入）。
@@ -6518,18 +6469,15 @@ func (bs *bridgeSession) ResumeParentRunID(taskID string) string {
 // 插件虚拟 Project 走 newSessionEngineAt（sessionsRoot 由 runtime 提供，见 09 §4.3 第 3 点）；
 // 本函数是它的薄包装，保持既有 ~16 处调用点逐字不变。
 func newSessionEngine(workspace, sid string, wd *workdir.State, cs *cron.Store, pc *providerConfig, prov, model, effort string, bgCtx func() context.Context, reg *subagent.Registry, qw *events.QuestionWaiter, sk *skills.Registry, subagentsReg *subagent.DefinitionRegistry, mcpm *mcp.Manager, plg *plugin.Registry, profile personaProfile, sbx sandbox.Sandbox, hub *session.Hub, pyRT *goruntime.Runtime, egoOnLoad func(string), egoBashBeforeExec func(string), memCfg ...memory.Config) (*tools.Engine, *subagentEffortRef) {
-	// codemodeOnly=false：Hub 智能体（本函数的唯一生产调用方）保持 mode:"on"，
-	// 见 registerCodemode 的 onlyApplies。
-	return newSessionEngineAt(wsSessionsDir(workspace), workspace, sid, wd, cs, pc, prov, model, effort, bgCtx, reg, qw, sk, subagentsReg, mcpm, plg, profile, sbx, hub, pyRT, egoOnLoad, egoBashBeforeExec, false, memCfg...)
+	return newSessionEngineAt(wsSessionsDir(workspace), workspace, sid, wd, cs, pc, prov, model, effort, bgCtx, reg, qw, sk, subagentsReg, mcpm, plg, profile, sbx, hub, pyRT, egoOnLoad, egoBashBeforeExec, memCfg...)
 }
 
 // newSessionEngineAt 同 newSessionEngine，但会话子树根（journal / codemode store）由调用方给：
 // 项目 / Hub 传 wsSessionsDir(workspace)（= ws.sessionsRoot()），插件虚拟 Project 传
 // plugin-sessions/<id>/sessions。空值回退 wsSessionsDir(workspace)（测试/旧调用兜底）。
 //
-// codemodeOnly：settings.json 的 codemode.mode="only" 是否**在这个引擎上**生效。
-// 项目会话传 true；Hub / 插件虚拟项目传 false（保持 "on"，见 registerCodemode 的注释）。
-func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, cs *cron.Store, pc *providerConfig, prov, model, effort string, bgCtx func() context.Context, reg *subagent.Registry, qw *events.QuestionWaiter, sk *skills.Registry, subagentsReg *subagent.DefinitionRegistry, mcpm *mcp.Manager, plg *plugin.Registry, profile personaProfile, sbx sandbox.Sandbox, hub *session.Hub, pyRT *goruntime.Runtime, egoOnLoad func(string), egoBashBeforeExec func(string), codemodeOnly bool, memCfg ...memory.Config) (*tools.Engine, *subagentEffortRef) {
+// codemode 统一 only（2026-12）：项目 / Hub / 插件虚拟项目不再有作用域差异。
+func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, cs *cron.Store, pc *providerConfig, prov, model, effort string, bgCtx func() context.Context, reg *subagent.Registry, qw *events.QuestionWaiter, sk *skills.Registry, subagentsReg *subagent.DefinitionRegistry, mcpm *mcp.Manager, plg *plugin.Registry, profile personaProfile, sbx sandbox.Sandbox, hub *session.Hub, pyRT *goruntime.Runtime, egoOnLoad func(string), egoBashBeforeExec func(string), memCfg ...memory.Config) (*tools.Engine, *subagentEffortRef) {
 	if effort == "" {
 		effort = string(provider.ReasoningEffortLevelLow)
 	}
@@ -6702,20 +6650,6 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 		for _, t := range plg.EnabledTools(context.Background()) {
 			eng.RegisterTool(context.Background(), t)
 		}
-		// 看图工具门控（档 V，见 docs/COMPUTER_USE_DESIGN.md §2.1）：仅当当前模型
-		// 支持图片输入（注册表 SupportsImage）才注册 computer_screenshot —— 纯文本
-		// 模型注册了也用不上（图片会被翻译层降级成占位文本），反而多占一份工具 schema。
-		if pc != nil && pc.registry != nil && pc.registry.SupportsImageInput(prov, model) {
-			if cap, ok := plg.Get(computerplugin.ID); ok {
-				if ep, ok := cap.(interface{ Executor() *computer.Executor }); ok {
-					if exec := ep.Executor(); exec != nil {
-						for _, t := range computer.VisionTools(exec) {
-							eng.RegisterTool(context.Background(), t)
-						}
-					}
-				}
-			}
-		}
 	}
 	// 定时任务工具门控：设置 cron.enabled=true 才注册（CronCreate/CronList/CronUpdate/CronDelete）。
 	// 任务定义/账本在宿主级 Store；本会话绑定自己的 workspace/sid 作为触发目标。
@@ -6735,7 +6669,7 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	// 默认关闭（对齐 pi defaultActive:false）。**完全不注册**而不是注册成 hidden —— 见
 	// codemode.go 文件头。沙箱/解释器/store/工具表都在 registerCodemode 里接（与 bash、
 	// codemode 同一个 sbx 实例、同一个工作区锚）。开关热更新走 reload_settings（rebuildAll）。
-	registerCodemode(eng, workspace, sessionsRoot, sid, sbx, wd, loadCodemodeSettingsQuiet(), codemodeOnly)
+	registerCodemode(eng, workspace, sessionsRoot, sid, sbx, wd, loadCodemodeSettingsQuiet())
 	// load_skill：技能渐进披露激活。**放在最后**——它的能力面（skillCapabilitiesFor）
 	// 要读 eng 的完整工具集，提前注册会漏掉 MCP/插件/codemode/cron/mesh 工具，
 	// 于是声明 requires.tools 的技能会被误判不可用。
@@ -6807,7 +6741,7 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		// 工具面 = 全局层 + denylist（cron/mesh 传 nil，surface/ui 不注册）。
 		eng, effortRef = m.buildPluginEngine(ws, sid, prov, model, effort, wd, reg, qw, bgCtx)
 	} else {
-		eng, effortRef = newSessionEngineAt(ws.sessionsRoot(), workspace, sid, wd, m.cron, m.provCfg, prov, model, effort, bgCtx, reg, qw, sk, ws.subagents, ws.mcp, ws.plugins, profile, sbx, m.hub, pyRT, m.loadSkillOnLoadHook(), m.bashEgoBeforeExec(), true, m.memoryConfig())
+		eng, effortRef = newSessionEngineAt(ws.sessionsRoot(), workspace, sid, wd, m.cron, m.provCfg, prov, model, effort, bgCtx, reg, qw, sk, ws.subagents, ws.mcp, ws.plugins, profile, sbx, m.hub, pyRT, m.loadSkillOnLoadHook(), m.bashEgoBeforeExec(), m.memoryConfig())
 		// 办公组件验收工具（R08d）：kit 不可用则不注册（注册必然失败的工具只白耗轮次）。
 		// 放在 newSessionEngine 之后是为了不改那条 20 参数的签名 —— 工具需要的是宿主能力
 		// （缓存/信号量/受管运行时），不是引擎装配的一部分。
@@ -6914,8 +6848,8 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		// options.sessionId —— 同一会话多轮共享缓存前缀；空 sid 不启用）。
 		agents.WithSessionID(sid),
 	)
-	// 上下文瘦身（C/D/E/F 段）不在此处 append —— 走 codeAgentTuning.contextSlim，
-	// 由 codeAgentTuningFor 单点装配，主会话与两个子 agent 一并生效。
+	// 上下文预算只由压缩（compress_threshold）治理：不再装配滚动瘦身 ——
+	// 改写旧消息会打断前缀缓存，每轮替换的代价远大于省下的 token。
 	// 采样默认（宿主决策 2026-08）：DeepSeek 显式 top_p=0.95 / temperature=1.0；OpenAI 厂商默认
 	if temperature, topP := m.provCfg.samplingDefaults(); temperature != nil {
 		opts = append(opts, agents.WithTemperature(*temperature), agents.WithTopP(*topP))

@@ -355,10 +355,10 @@ The desktop bridge is a plain stdio NDJSON host: a command per line on stdin
 |---|---|
 | `chat_completions` (OpenAI-compatible) | deepseek · openai · opencode · kimi · zhipu · groq · mistral · qwen · xiaomi · together · cerebras · baseten · nvidia · huggingface · openrouter |
 | `responses` (OpenAI Responses) | xai · openai-codex |
-| `anthropic` (Messages) | anthropic · minimax · fireworks · github-copilot · kimi-coding |
+| `anthropic` (Messages) | anthropic · minimax · minimax-token-plan · fireworks · github-copilot · kimi-coding |
 
 Model metadata (context window, max output, pricing, reasoning support, thinking levels, modalities)
-ships as a registry with **772 entries** and is user-overridable; a `list_models` command discovers
+ships as a registry with **790 entries** and is user-overridable; a `list_models` command discovers
 models for endpoints that have no built-in list. Any OpenAI-compatible gateway works — point
 `base_url` at it and pick the protocol.
 

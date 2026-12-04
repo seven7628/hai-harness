@@ -550,10 +550,10 @@ function cutByCells(text: string, cells: number): string {
 
 // —— spill（完整输出落盘）路径 ————————————————————————————————————————
 
-/** 结果文本里点名落盘路径的既有文案（本仓 slim 先例 + pi 的 execute.ts:195）。 */
+/** 结果文本里点名落盘路径的既有文案（旧版瘦身（已删除）与 pi execute.ts:195 的格式，旧会话/旧记录仍可解析）。 */
 const SPILL_PATTERNS: RegExp[] = [
   /\[Full output:\s*([^\s\]]+)/, // pi：`[Full output: /tmp/pi-codemode-xxx.txt (read with offset/limit)]`
-  /\[完整输出已写\s*([^\s，,、\]]+)/, // 本仓 agents/slim.go:107：`[完整输出已写 <path>，以下为前 2048 字节预览]`
+  /\[完整输出已写\s*([^\s，,、\]]+)/, // 旧版 slim：`[完整输出已写 <path>，以下为前 2048 字节预览]`（历史记录兼容）
   /(?:^|\n)\s*(?:Full output|完整输出)\s*[:：]\s*([^\s，,、\]]+)/,
 ]
 
@@ -563,7 +563,7 @@ const SPILL_PATTERNS: RegExp[] = [
  * 两个通道，优先结构化：
  *   1. structured：bash 的 OutputSchemaProvider 已有 `full_output_path` 字段（codemode 的
  *      Wave 2 结果会带同类字段）—— 有就用它，不做文本猜测；
- *   2. 文本：路径是写在结果正文里的（pi 与本仓 slim 都如此），按上面的既有文案模式提取。
+ *   2. 文本：路径是写在结果正文里的（pi 与旧版 slim 都如此），按上面的既有文案模式提取。
  *      只认**看起来像路径**的整串（无空白、以 / ~ . 或盘符开头），否则丢弃 —— 宁可不显示，
  *      也不显示一个猜出来的路径（设计文档 §17 要求「点名 spill 路径」，不是编造路径）。
  */

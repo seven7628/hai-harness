@@ -7,7 +7,7 @@ package main
 //
 //   - 默认关闭：`codemode.enabled` 缺失/为假 → 工具表里**没有** codemode；
 //   - 开启后：codemode 进 ToolParams（模型看得见）、描述里列出 direct 档工具、
-//     含 searchTools 引导、mode:"on" 的 loadout 片段在**真装配**里生效；
+//     含 searchTools 引导、only 的外层/内层互斥在**真装配**里生效；
 //   - `mode:"only"` 被接受：只把 outer_tools 声明给模型，其余全部经脚本触达
 //     （工具表见 TestCodemodeOnlyModeToolTable；作用域见 TestCodemodeOnlyScopeKeepsHubOn）；
 //   - 非法字段逐个退化到默认（不连累同段其他字段，也不让桥起不来）；
@@ -139,19 +139,36 @@ func TestLoadCodemodeSettingsDefaults(t *testing.T) {
 
 func TestLoadCodemodeSettingsValidSection(t *testing.T) {
 	dir := isolateHome(t)
-	writeSettingsJSON(t, dir, `{"codemode":{"enabled":true,"mode":"on","inline_budget":-1,"budget_seconds":2.5}}`)
+	writeSettingsJSON(t, dir, `{"codemode":{"enabled":true,"mode":"only","inline_budget":-1,"budget_seconds":2.5}}`)
 	cs, warns := loadCodemodeSettings()
 	if len(warns) != 0 {
 		t.Fatalf("合法配置不该有警告: %v", warns)
 	}
-	if !cs.Enabled || cs.Mode != codemode.ModeOn {
-		t.Fatalf("enabled/mode = %v/%q, want true/%q", cs.Enabled, cs.Mode, codemode.ModeOn)
+	if !cs.Enabled || cs.Mode != codemode.ModeOnly {
+		t.Fatalf("enabled/mode = %v/%q, want true/%q", cs.Enabled, cs.Mode, codemode.ModeOnly)
 	}
 	if cs.InlineBudget != -1 {
 		t.Fatalf("inline_budget = %d, want -1（<0 = 不限，透传给 Options.InlineBudget）", cs.InlineBudget)
 	}
 	if cs.ScriptTimeout != 2500*time.Millisecond {
 		t.Fatalf("budget_seconds 2.5 → %v, want 2.5s", cs.ScriptTimeout)
+	}
+}
+
+// TestLoadCodemodeSettingsOnDeprecated 旧 mode:"on" 仍能解析，但必须降级为 only 并给出
+// 可读警告：同一工具不能既在 tools 列表又在 CodeMode 下（2026-12 用户决定）。
+func TestLoadCodemodeSettingsOnDeprecated(t *testing.T) {
+	dir := isolateHome(t)
+	writeSettingsJSON(t, dir, `{"codemode":{"enabled":true,"mode":"on"}}`)
+	cs, warns := loadCodemodeSettings()
+	if !cs.Enabled {
+		t.Fatal("mode:on 不是关闭，enabled 必须保持 true")
+	}
+	if cs.Mode != codemode.ModeOnly {
+		t.Fatalf("Mode = %q, want %q（on 已停用）", cs.Mode, codemode.ModeOnly)
+	}
+	if len(warns) == 0 {
+		t.Fatal("mode:on 降级必须留警告，不能静默改语义")
 	}
 }
 
@@ -464,8 +481,8 @@ func TestApplyMCPDefaultExposureAllWorkspaces(t *testing.T) {
 // ---- B 装配：注册与不注册 ----
 
 // TestSessionEngineCodemodeRegisteredWhenEnabled 开启后的全链路可观测断言：
-// 工具表里有 codemode、描述里列出 direct 档工具 + searchTools 引导、mode:"on" 的
-// loadout 片段在真装配里追加到了已声明工具上、且 codemode 自己仍是 model-only（禁自嵌套）。
+// 工具表里有 codemode、描述里列出 direct 档工具 + searchTools 引导、只有 only 语义
+// （外层不追加脚本推销片段）、且 codemode 自己仍是 model-only（禁自嵌套）。
 func TestSessionEngineCodemodeRegisteredWhenEnabled(t *testing.T) {
 	dir := isolateHome(t)
 	writeSettingsJSON(t, dir, `{"codemode":{"enabled":true}}`)
@@ -499,8 +516,8 @@ func TestSessionEngineCodemodeRegisteredWhenEnabled(t *testing.T) {
 
 	// 目录确实来自**活的注册表**（Options.Tools 闭包的接线）：
 	//   - codemode 档的工具进描述（模拟「可编排但不声明给模型」那一档）；
-	//   - direct 档的工具**不进**描述（Wave 2/pi 语义：mode:"on" 时它已经躺在模型的
-	//     工具表里，再列一遍纯烧 3000 预算 —— 这条不是本波次能改的语义）。
+	//   - direct 档的工具**不进**描述（only 下它们要么是外层、要么在目录逐一列出；
+	//     重复列一遍纯烧 3000 预算）。
 	probe := &codemodeTierStub{BaseTool: tools.BaseTool{
 		Name_: "codemode_probe", Description_: "A probe tool for the codemode catalog.",
 		Params_: tools.Obj(map[string]any{}),
@@ -514,10 +531,8 @@ func TestSessionEngineCodemodeRegisteredWhenEnabled(t *testing.T) {
 		t.Fatal("codemode 档工具不该进 ToolParams（分层失效）")
 	}
 
-	// mode:"on" 的推销片段只落在**显式 opt-in** 的已声明工具上（2026-10-24 评测后）：
-	// 内置工具（read_file 等）保持描述逐字节不变 —— 原先片段发给所有已声明工具，
-	// 而 MCP 工具是 deferred（不在声明集里），于是推销语只落在内置工具上，
-	// codemode 反而在推销最不该推销的东西。
+	// only 下外层工具脚本不可达：内置工具（read_file 等）不得被追加「也可从脚本调」
+	// 的片段。on 档的该片段由 codemode 包内单测覆盖（桥不再选择 on）。
 	rf := schemaNamed(t, eng, "read_file")
 	if rf == nil {
 		t.Fatal("ToolParams 缺 read_file")
@@ -525,20 +540,11 @@ func TestSessionEngineCodemodeRegisteredWhenEnabled(t *testing.T) {
 	if strings.Contains(rf.Description, "Also callable from a codemode script") {
 		t.Fatalf("内置工具不该被追加推销片段（它会与 bash 描述里「别包单条命令」直接矛盾）:\n%s", rf.Description)
 	}
-	// 正向：opt-in 的直接档（MCP 适配器形态）必须被追加。
-	adm := &codemodeAdvertisedStub{BaseTool: tools.BaseTool{
-		Name_: "mcp__dev__advertised", Description_: "Advertised MCP probe.",
-		Params_: tools.Obj(map[string]any{}),
-	}}
-	eng.RegisterTool(context.Background(), adm)
-	view = schemaNamed(t, eng, "mcp__dev__advertised")
-	if view == nil {
-		t.Fatal("直接档的 opt-in 工具应进 ToolParams")
+	// only 模式下外层工具脚本不可达，因此**不得**追加「also callable from a script」
+	// 片段（那句在 only 下是假话）。on 档的片段由 codemode 包内单测覆盖。
+	if strings.Contains(rf.Description, "Also callable from a codemode script") {
+		t.Fatalf("only 模式下外层工具不该被追加脚本推销片段:\n%s", rf.Description)
 	}
-	if !strings.Contains(view.Description, "Also callable from a codemode script: tools.mcp__dev__advertised({...})") {
-		t.Fatalf("opt-in 工具没被追加推销片段:\n%s", view.Description)
-	}
-	// 反向：codemode 档的工具**不**该被追加（它不在模型工具表里，追加了也没人看）。
 	if got := schemaNamed(t, eng, "codemode_probe"); got != nil {
 		t.Fatalf("codemode 档工具不该出现在 ToolParams: %+v", got)
 	}
@@ -638,10 +644,9 @@ func TestSessionEngineCodemodeInvalidSIDDegradesToMemoryStore(t *testing.T) {
 
 // ---- mode:"only"：真装配下的工具表 ----
 
-// newCodemodeSessionEngine 建一个 codemode 开启的会话引擎，作用域由 codemodeOnly 决定
-// （true = 项目会话，false = Hub/插件虚拟项目的口径）。
-// 走 newSessionEngineAt 而不是 newSessionEngine：后者是 Hub 的入口，恒为 false。
-func newCodemodeSessionEngine(t *testing.T, ws, sid string, codemodeOnly bool) *tools.Engine {
+// newCodemodeSessionEngine 建一个 codemode 开启的会话引擎。
+// 项目 / Hub / 插件虚拟项目统一 only（2026-12），不再有作用域参数。
+func newCodemodeSessionEngine(t *testing.T, ws, sid string) *tools.Engine {
 	t.Helper()
 	sk, err := skills.NewRegistry(t.TempDir())
 	if err != nil {
@@ -651,7 +656,7 @@ func newCodemodeSessionEngine(t *testing.T, ws, sid string, codemodeOnly bool) *
 		loadProviderConfig().defaultModel(), string(provider.ReasoningEffortLevelLow),
 		func() context.Context { return context.Background() }, subagent.NewRegistry(),
 		events.NewQuestionWaiter(0), sk, buildSubagentRegistry(t.TempDir()),
-		nil, nil, profiles["code"], nil, nil, nil, nil, nil, codemodeOnly)
+		nil, nil, profiles["code"], nil, nil, nil, nil, nil)
 	return eng
 }
 
@@ -663,7 +668,7 @@ func TestCodemodeOnlyModeToolTable(t *testing.T) {
 	dir := isolateHome(t)
 	writeSettingsJSON(t, dir, `{"codemode":{"enabled":true,"mode":"only"}}`)
 	ws := t.TempDir()
-	eng := newCodemodeSessionEngine(t, ws, "s-only", true)
+	eng := newCodemodeSessionEngine(t, ws, "s-only")
 
 	schemas, err := eng.ToolParams(context.Background())
 	if err != nil {
@@ -704,22 +709,24 @@ func TestCodemodeOnlyModeToolTable(t *testing.T) {
 	}
 }
 
-// TestCodemodeOnlyScopeKeepsHubOn 作用域钉子：同一个 mode:"only" 配置，在
-// codemodeOnly=false 的引擎（Hub / 插件虚拟项目）上必须**不生效** —— 工具表保持原样。
+// TestCodemodeOnlyAppliesToHubToo 作用域钉子（2026-12 反转）：Hub / 插件虚拟项目
+// 不再有 on 特例；同一份 only 配置必须同样裁掉内侧工具，只留 outer + codemode。
 //
-// 为什么钉住：两族里存在同名不同义的工具（session_list/session_send），一张静态
-// outer 名单无法同时服务三种引擎；把 only 泄到 Hub 会让智能体的工具面凭空消失。
-func TestCodemodeOnlyScopeKeepsHubOn(t *testing.T) {
+// 为什么钉住：旧实现把 Hub/插件强制回 on，同一工具既进 tools 又被脚本调用；
+// 用户明确要求任何引擎都不允许这种重叠。
+func TestCodemodeOnlyAppliesToHubToo(t *testing.T) {
 	dir := isolateHome(t)
 	writeSettingsJSON(t, dir, `{"codemode":{"enabled":true,"mode":"only"}}`)
 	ws := t.TempDir()
-	eng := newCodemodeSessionEngine(t, ws, "s-hub", false)
+	eng := newCodemodeSessionEngine(t, ws, "s-hub")
 
-	if schemaNamed(t, eng, "memory_dream") == nil {
-		t.Fatal("作用域外（Hub/插件）必须保持 on：内侧工具（memory_dream）仍应声明给模型")
+	if t2, err := eng.GetTool(context.Background(), "memory_dream"); err == nil && t2 != nil {
+		if schemaNamed(t, eng, "memory_dream") != nil {
+			t.Fatal("Hub/插件也必须 only：内侧工具（memory_dream）不该声明给模型")
+		}
 	}
 	if schemaNamed(t, eng, "bash") == nil {
-		t.Fatal("作用域外仍然要有 bash（mode:\"on\" 的既有行为）")
+		t.Fatal("Hub/插件仍要有外层 bash")
 	}
 }
 
@@ -734,7 +741,7 @@ func TestCodemodeSettingsAreReadPerBuild(t *testing.T) {
 	ws := t.TempDir()
 
 	writeSettingsJSON(t, dir, `{"codemode":{"enabled":true,"mode":"only"}}`)
-	only := newCodemodeSessionEngine(t, ws, "s-hot", true)
+	only := newCodemodeSessionEngine(t, ws, "s-hot")
 	if schemaNamed(t, only, codemode.ToolName) == nil {
 		t.Fatal("only 档下 codemode 必须在工具表里")
 	}
@@ -742,13 +749,14 @@ func TestCodemodeSettingsAreReadPerBuild(t *testing.T) {
 		t.Fatal("only 档下内侧工具（memory_dream）不该声明给模型")
 	}
 
-	// 同一进程、同一目录，只改 settings.json → 重新装配即回到 on 档语义。
+	// 同一进程、同一目录，改成旧 mode:"on" → 重新装配仍是 only（降级不静默，
+	// loadCodemodeSettings 会打警告）。
 	writeSettingsJSON(t, dir, `{"codemode":{"enabled":true,"mode":"on"}}`)
-	on := newCodemodeSessionEngine(t, ws, "s-hot", true)
-	if schemaNamed(t, on, "memory_dream") == nil {
-		t.Fatal("改成 on 后重建：内侧工具必须回到模型工具表（装配期读设置，不是启动缓存）")
+	on := newCodemodeSessionEngine(t, ws, "s-hot")
+	if schemaNamed(t, on, "memory_dream") != nil {
+		t.Fatal("mode:on 已停用：内侧工具不得回到模型工具表")
 	}
 	if rf := schemaNamed(t, on, "read_file"); rf == nil {
-		t.Fatal("on 档下 read_file 仍应在工具表里")
+		t.Fatal("only 档下 read_file 仍应在工具表里")
 	}
 }

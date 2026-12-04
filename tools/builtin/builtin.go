@@ -221,9 +221,8 @@ func (f *FileTools) Register(e *tools.Engine) {
 //
 // 边界语义**没变**：相对路径不得逃出**工作区根**（安全边界仍是工作区，不是锚点）。
 // 不接会话级 cwd 状态时（NewFileTools）锚点恒为工作区根 ⇒ 与旧文案逐字同义。
-const pathParamDesc = "File path. A relative path is resolved against the current working " +
-	"directory (the workspace root until the session changes it) and may not escape the " +
-	"workspace root; use an absolute path for files outside the workspace."
+const pathParamDesc = "File path. Relative paths resolve against the session cwd and may not " +
+	"escape the workspace root; use an absolute path for outside files."
 
 // resolve 校验并解析路径为绝对路径（问题十六：与沙箱/审批统一治理）。
 //   - 相对路径 → 锚定 workspace root（既有行为；`..` 逃逸仍拒绝——相对语义下
@@ -568,23 +567,19 @@ const (
 	maxImageRawBytes = 64 << 20
 )
 
-// describeWithCwd 给文件类工具的描述加一行**当前工作目录**。
+// cwdGuidance 文件工具描述里的**静态** cwd 说明。
 //
-// 为什么文件工具需要而 bash 早有：read_file/edit_file/glob/grep 的
-// 相对路径锚点是会话级 cwd（workdir.State），但描述里只写“相对当前目录”而不给
-// 具体值。模型 cd 到 desktop/app 后仍按“相对工作区根”拼路径，产生
-// desktop/app/desktop/app/... 这类重复前缀（真实日志里 51 条）。schema 每请求
-// 重建，这里给的是调用方分区的最新值。
-func describeWithCwd(f *FileTools, ctx context.Context, desc string) string {
-	if f == nil {
-		return desc
-	}
-	cwd := f.cwd(ctx)
-	if strings.TrimSpace(cwd) == "" {
-		return desc
-	}
-	return "Working directory: " + cwd + "\n" + desc
+// 历史（2026-11-19）这里曾拼当前 cwd 的具体值，解决「模型 cd 后仍按工作区根拼
+// 相对路径」。但它把工具表变成动态前缀：一次 `cd` 改的是全部文件工具的 schema
+// 字节，tools 是缓存第一段 ⇒ 整段 system+历史失效（实测 cache_read 140k→9.8k）。
+// 现在具体的 cwd 由**工具结果**承载：bash 的 cd 回执、read_file 的错误提示；
+// 描述只保留静态指引，字节永不随 cwd 变。
+func describeWithCwd(_ *FileTools, _ context.Context, desc string) string {
+	return desc + cwdGuidance
 }
+
+const cwdGuidance = "\n\nRelative paths resolve against the session working directory. " +
+	"Bash results report it as `Working directory is now <dir>` after a `cd`; run `pwd` if unsure."
 
 type readFileTool struct {
 	tools.BaseTool
@@ -601,7 +596,7 @@ func newReadFileTool(f *FileTools) *readFileTool {
 	return &readFileTool{
 		BaseTool: tools.BaseTool{
 			Name_:        "read_file",
-			Description_: "Read a text file and return numbered lines. path is required and relative to the current working directory (the workspace root until the session changes it). start_line and end_line are optional 1-based inclusive integers. Omit both for the first 200 lines; if only start_line is given, read up to 200 lines from there. If both are given in reverse order, the tool normalizes them to the ascending range and reports the normalization. Reading an image file (png/jpeg/gif) returns the image itself for direct viewing (do not pass start_line/end_line for images). Use glob to locate files and grep to search content.",
+			Description_: "Read a text file and return numbered lines. path is relative to the session cwd (workspace root initially). start_line/end_line are optional 1-based inclusive; omit both for the first 200 lines. Images (png/jpeg/gif) are returned as images — no line range. Use glob/grep to locate files.",
 			Params_: tools.Obj(map[string]any{
 				"path":       tools.Str(pathParamDesc),
 				"start_line": tools.Map{"type": "integer", "minimum": 1, "default": 1, "description": "First line, 1-based; omit for line 1"},
@@ -637,7 +632,7 @@ func readHead(p string, n int) ([]byte, error) {
 	return head[:read], nil
 }
 
-// DescribeFor 按调用方给出描述（含当前工作目录），实现 tools.ContextDescriber。
+// DescribeFor 返回静态描述（cwd 只走工具结果；schema 必须跨状态稳定）。
 func (t *readFileTool) DescribeFor(ctx context.Context) string {
 	return describeWithCwd(t.FileTools, ctx, t.Description())
 }
@@ -1097,10 +1092,8 @@ func (t *writeFileTool) setDiff(ctx context.Context, d *core.FileDiff) {
 func newWriteFileTool(f *FileTools) *writeFileTool {
 	return &writeFileTool{
 		BaseTool: tools.BaseTool{
-			Name_: "write_file",
-			Description_: "Write a file (overwrites by default; append=true appends). To modify an existing file, prefer edit_file (sends only the changed fragment, far fewer tokens); use this tool to create new files or rewrite a whole file. " +
-				"Overwrite is atomic (temp file + rename; concurrent readers never see partial content); concurrent write conflicts return an error (retryable). " +
-				"Creates missing files and parent directories automatically; if you need to keep the old content before overwriting, back it up with read_file first.",
+			Name_:        "write_file",
+			Description_: "Write a file (overwrite by default; append=true appends). Use edit_file for small changes; write_file for new files or full rewrites. Atomic (temp+rename); concurrent conflicts error. Creates parent directories.",
 			Params_: tools.Obj(map[string]any{
 				"path":    tools.Str(pathParamDesc),
 				"content": tools.Str("Text content to write (full new file content)"),
@@ -1133,7 +1126,7 @@ func (t *writeFileTool) ValidParams(_ context.Context, _, arguments string) erro
 	return nil
 }
 
-// DescribeFor 按调用方给出描述（含当前工作目录），实现 tools.ContextDescriber。
+// DescribeFor 返回静态描述（cwd 只走工具结果；schema 必须跨状态稳定）。
 func (t *writeFileTool) DescribeFor(ctx context.Context) string {
 	return describeWithCwd(t.FileTools, ctx, t.Description())
 }
@@ -1285,7 +1278,7 @@ func newEditFileTool(f *FileTools) *editFileTool {
 	return &editFileTool{
 		BaseTool: tools.BaseTool{
 			Name_:        "edit_file",
-			Description_: "Replace exactly one occurrence in an existing text file. Read the file first and copy old_string exactly, including whitespace and line breaks. Use the shortest old_string that is still unique; uniqueness is more important than minimizing context. Keep the change minimal: new_string must contain only the necessary edits (ideally 1-3 lines) and must not rewrite unrelated content. If it matches zero or multiple times, no change is made. After an error never repeat the same arguments: read_file and refresh the edit. Use write_file only for intentional full-file replacement.",
+			Description_: "Replace exactly one occurrence in an existing text file. Read it first and copy old_string exactly (whitespace/line breaks). Use the shortest unique old_string; keep new_string minimal. Zero/multiple matches = no change. After an error, refresh the file.",
 			Params_: tools.Obj(map[string]any{
 				"path":       tools.Str(pathParamDesc),
 				"old_string": tools.Str("Original text to replace (must appear exactly once; ideally 1-3 lines, just enough to be unique)"),
@@ -1317,7 +1310,7 @@ func (t *editFileTool) ValidParams(_ context.Context, _, arguments string) error
 	return nil
 }
 
-// DescribeFor 按调用方给出描述（含当前工作目录），实现 tools.ContextDescriber。
+// DescribeFor 返回静态描述（cwd 只走工具结果；schema 必须跨状态稳定）。
 func (t *editFileTool) DescribeFor(ctx context.Context) string {
 	return describeWithCwd(t.FileTools, ctx, t.Description())
 }

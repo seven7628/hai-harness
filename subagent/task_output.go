@@ -60,13 +60,10 @@ type taskOutputTool struct{ reg *Registry }
 func (t *taskOutputTool) Name() string { return "TaskOutput" }
 
 func (t *taskOutputTool) Description() string {
-	return "Read a background task's progress and produced output (pull-based monitoring). " +
-		"For subagent tasks (task-XXXXXXXX from agent_spawn / subagent_explore) it returns: status, how many rounds have run, one-line \"doing\" summary of the latest round, the produced OUTPUT text (final answer, or the latest round's text while running), the FILES it wrote or edited, and the last few rounds (text excerpt + tool names + files each). " +
-		"Use mode=lines with from_line/to_line to page through the task's session file line by line when you need detail it does not summarize: that file holds the per-round progress records AND the full message history (tool arguments and tool results in full) — read only what you need. " +
-		"Token/cost accounting is intentionally NOT part of this tool's output. " +
-		"For promoted tool tasks (tooltask-XXXXXXXX, listed by TaskList) it returns a state snapshot while running. There is no journal and no pullable intermediate output; the final result is delivered to the main session automatically — do not poll it. After it finishes, the id is still durable: TaskOutput recovers the final result from the session's persisted task_result history (and survives a process restart); it is no longer an ephemeral id. " +
-		"The final result of a subagent task is ALSO pushed back automatically when the task completes; this tool is for checking progress while it runs (and for verifying the delivered result). " +
-		"(task_id is the identifier returned by agent_spawn)"
+	return "Read a background task's progress/output (pull-based; the final result is pushed back automatically). " +
+		"Subagent (task-*): status, rounds, latest doing summary, output, files, recent rounds. " +
+		"Use mode=lines with from_line/to_line to read its session file (per-round records + full messages) — read only what you need. " +
+		"Promoted tool tasks (tooltask-*): state snapshot; no journal, do not poll — the final result is delivered automatically and recoverable after it finishes."
 }
 
 func (t *taskOutputTool) Parameters() any {
@@ -76,29 +73,29 @@ func (t *taskOutputTool) Parameters() any {
 			"type":        "string",
 			"enum":        []string{taskOutputModeLatest, taskOutputModeAll, taskOutputModeStatus, taskOutputModeLines},
 			"default":     taskOutputModeLatest,
-			"description": `Read mode: "latest" (default: status + doing + output + files + the most recent round), "all" (same, plus up to max_records recent rounds), "status" (registry state only, no file read), "lines" (read the task's session file line by line: pass from_line/to_line)`,
+			"description": "latest (default) / all / status / lines",
 		},
 		"max_records": tools.Map{
 			"type":        "integer",
 			"minimum":     1,
 			"maximum":     taskOutputMaxRecords,
-			"description": "Max recent rounds for latest/all modes; default 1 for latest, 50 for all; values >50 are clamped to 50",
+			"description": "Recent rounds for latest/all (default 1/50; max 50)",
 		},
 		"from_line": tools.Map{
 			"type":        "integer",
 			"minimum":     1,
-			"description": "mode=lines only: first line (1-based) of the task's session file to read; omit to start at the latest round's line",
+			"description": "lines: first line (1-based); default latest round",
 		},
 		"to_line": tools.Map{
 			"type":        "integer",
 			"minimum":     1,
-			"description": "mode=lines only: last line to read (inclusive); default from_line+39, at most 200 lines per call",
+			"description": "lines: last line (inclusive); default +39, max 200",
 		},
 		"max_line_chars": tools.Map{
 			"type":        "integer",
 			"minimum":     taskOutputLineCharsMin,
 			"maximum":     taskOutputLineCharsMax,
-			"description": "mode=lines only: truncate each line to this many characters (default 400); raise it when you need one long record in full",
+			"description": "lines: truncate each line (default 400)",
 		},
 		"wait_seconds": tools.Map{
 			"type":    "integer",

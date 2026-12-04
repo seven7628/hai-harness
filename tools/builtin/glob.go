@@ -35,18 +35,14 @@ func newGlobTool(f *FileTools) *globTool {
 	return &globTool{
 		BaseTool: tools.BaseTool{
 			Name_: "glob",
-			Description_: "Find files in the workspace by name/path pattern (glob) — the preferred tool for locating files by name (far more efficient than recursive directory traversal). " +
-				"Supports ** for recursive matching across levels: **/*.test.go finds all tests, src/**/*.go finds all Go files under src, *.md finds only md files at the root (use **/*.md for recursive). " +
-				"Skips .git, .gitignore'd paths and dependency/build directories (node_modules etc.) by default — pass no_ignore=true to list them anyway. " +
-				"Returns a list of matching relative paths (in traversal order). " +
-				"At most max_results (default 200) files are returned per call: when there are more, the result header says so and tells you the offset to pass back for the next page (or to narrow the pattern). " +
-				"Use grep to search file contents.",
+			Description_: "Find files by name/path pattern (** recursive, * within one level, ? one char). " +
+				"Skips .git/deps/build unless no_ignore=true. Returns relative paths; max_results caps each page and reports the next offset.",
 			Params_: tools.Obj(map[string]any{
 				"pattern":     tools.Str("glob pattern (required; ** matches any depth, * matches any characters within one level, ? one char)"),
-				"path":        tools.Str("Start directory (relative to the current working directory, shown at the top of this description; default '.')"),
-				"max_results": tools.Map{"type": "integer", "minimum": 1, "default": defaultGlobMaxResults, "description": "Result cap **per page** (default 200; must be >= 1; narrow the pattern when exceeded)"},
-				"offset":      tools.Map{"type": "integer", "minimum": 0, "default": 0, "description": "Skip the first N matching files and return the next page (default 0 = from the start). Use it when the result says there are more matches — pass back the offset it reports."},
-				"no_ignore":   tools.Map{"type": "boolean", "default": false, "description": "Also list ignored paths (node_modules/, .gitignore'd paths, build output). Default false — ignored directories are skipped entirely, which is what makes a repo-wide search fast."},
+				"path":        tools.Str("Start directory, relative to session cwd (default '.')"),
+				"max_results": tools.Map{"type": "integer", "minimum": 1, "default": defaultGlobMaxResults, "description": "Per-page cap (default 200)"},
+				"offset":      tools.Map{"type": "integer", "minimum": 0, "default": 0, "description": "Skip N files (default 0); pass the offset the result reports"},
+				"no_ignore":   tools.Map{"type": "boolean", "default": false, "description": "Also list ignored paths (default false)"},
 			}, "pattern"),
 			CanParallel_: true,
 			ReadOnly_:    true,
@@ -82,7 +78,7 @@ func (t *globTool) ValidParams(_ context.Context, _, arguments string) error {
 // 语义与 grep 一致（见 search_timeout.go）。
 func (t *globTool) ToolTimeout() time.Duration { return searchToolTimeout }
 
-// DescribeFor 按调用方给出描述（含当前工作目录），实现 tools.ContextDescriber。
+// DescribeFor 返回静态描述（cwd 只走工具结果；schema 必须跨状态稳定）。
 func (t *globTool) DescribeFor(ctx context.Context) string {
 	return describeWithCwd(t.FileTools, ctx, t.Description())
 }

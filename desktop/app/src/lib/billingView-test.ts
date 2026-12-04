@@ -166,6 +166,19 @@ test('列表行：每个窗口一行，顺序按窗口长短（5h → week → m
   assert.equal(m.hasData, true)
 })
 
+test('多窗口行（MiniMax model_remains）：key 前缀 <窗口>:<模型> 仍按窗口长短排序', () => {
+  // 后端 list 模式把行 key 拼在窗口 key 后面（5h:general / weekly:video）——
+  // 只认完整 key 会把它们当未知窗口，稳定排序后 5h 排到 week 后面，扫描顺序就乱了。
+  const m = rowMeterOf(quotaSnap([
+    { key: 'weekly:general', label: 'general · week', percent: 39 },
+    { key: 'weekly:video', label: 'video · week', percent: 0 },
+    { key: '5h:general', label: 'general · 5h', percent: 17.5 },
+  ]))
+  // 5h 在输入里排最后，但 rank(5h)=0 必须提到最前；两个 week 保持后端顺序（稳定排序）。
+  assert.deepEqual(m.lines.map((l) => l.label), ['general · 5h', 'general · week', 'video · week'])
+  assert.deepEqual(m.lines.map((l) => l.percent), [17.5, 39, 0])
+})
+
 test('列表行：读数缺失的窗口占一行（—），不冒充 0%', () => {
   const m = rowMeterOf(quotaSnap([
     { key: 'weekly', label: 'week', percent: 91 },

@@ -5,7 +5,7 @@ package main
 // 为什么必须在这个包、拿真引擎测：单元级（tools/builtin 的 TestBashCwdIsolatedPerCaller）
 // 只证明「工具内部按 key 分区」这一件事。真正会出问题的是**装配**——
 // 会话只装一套 tools.Engine、工具实例共享（见 workdir 包注释与 tools.WorkdirAware），
-// 所以「两个 caller 各自的相对路径锚点 / schema 里的 cwd 描述」是否真的各走各的，
+// 所以「两个 caller 各自的相对路径锚点 / cwd 分区状态」是否真的各走各的，
 // 只有走 bs.eng 这条真实链路才能证明。
 //
 // 链路对齐生产：
@@ -21,7 +21,8 @@ package main
 // 断言（每个 caller 在自己的 cwd 下）：
 //  1. bash 的 `pwd` 输出 = 自己的目录（真执行，不是只读状态）；
 //  2. read_file / write_file 的相对路径落在自己的目录（互不串门）；
-//  3. ToolParams 里 bash 的 "Working directory: …" 是自己的目录；
+//  3. ToolParams 的 bash 描述跨分区**逐字相同**（动态 cwd 不得进 schema ——
+//     tools 是前缀缓存第一段，一次 cd 就会让整段历史失效）；
 //  4. 别人的分区没被自己改（收尾统一对照）。
 
 import (
@@ -58,6 +59,16 @@ func TestCwdIsolationAcrossConcurrentCallers(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(ws, p.dir), 0o755); err != nil {
 			t.Fatal(err)
 		}
+	}
+
+	// 静态 schema 基线：主分区（根）下的 bash 描述。任何分区的描述都必须与它逐字相同。
+	baseSchemas, err := bs.eng.ToolParams(workdir.WithKey(context.Background(), workdir.MainKey))
+	if err != nil {
+		t.Fatalf("ToolParams: %v", err)
+	}
+	baseBashDesc, ok := schemaDesc(baseSchemas, "bash")
+	if !ok {
+		t.Fatal("ToolParams 里没有 bash")
 	}
 
 	// tool 缓存每个 caller 自己的引擎工具实例（引擎装配一次，工具实例共享）。
@@ -126,19 +137,21 @@ func TestCwdIsolationAcrossConcurrentCallers(t *testing.T) {
 				return fmt.Errorf("%s 的文件写到了工作区根（相对路径没跟 cwd 走）", p.name)
 			}
 
-			// ③ schema 里的 cwd 描述也必须是自己的（agents.toolSchemas 走这条路）。
+			// ③ schema 必须与分区无关（缓存不变量）：不同 cwd 的 bash 描述逐字相同。
+			//    cwd 的执行分区由上面的 pwd/读写断言证明；描述里出现 cwd 才是回归。
 			schemas, err := bs.eng.ToolParams(ctx)
 			if err != nil {
 				return err
 			}
-			for _, tool := range []string{"bash"} {
-				desc, ok := schemaDesc(schemas, tool)
-				if !ok {
-					return fmt.Errorf("ToolParams 里没有 %s", tool)
-				}
-				if !strings.Contains(desc, "Working directory: "+want) {
-					return fmt.Errorf("%s 的 %s 描述 cwd 不对（want %q）：%s", p.name, tool, want, descFirstLine(desc))
-				}
+			desc, ok := schemaDesc(schemas, "bash")
+			if !ok {
+				return fmt.Errorf("ToolParams 里没有 bash")
+			}
+			if strings.Contains(desc, "Working directory: ") {
+				return fmt.Errorf("%s 的 bash 描述含动态 cwd（会打断前缀缓存）：%s", p.name, descFirstLine(desc))
+			}
+			if desc != baseBashDesc {
+				return fmt.Errorf("%s 的 bash 描述与其它分区不一致（schema 必须静态）：%s", p.name, descFirstLine(desc))
 			}
 		}
 		return nil
