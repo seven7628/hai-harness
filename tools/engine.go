@@ -1082,6 +1082,8 @@ type AsyncPromoteAfter interface {
 type approvalDecision struct {
 	approved bool
 	timedOut bool
+	// reason 拒绝原因（hook deny 时带上来；空 = 沿用用户拒绝的默认文案）。
+	reason string
 }
 
 func (e *Engine) preApprove(ctx context.Context, calls []core.ToolCall, handler events.EventHandler) (map[string]approvalDecision, error) {
@@ -1152,7 +1154,12 @@ func (e *Engine) preApprove(ctx context.Context, calls []core.ToolCall, handler 
 		if approver == nil {
 			approver = tc.Approver
 		}
-		if ca, ok := approver.(events.ContextualApprover); ok {
+		decided := false
+		if da, ok := approver.(events.DecidedApprover); ok {
+			// v4：hook/PermissionRequest 可在注册阶段直接 allow/deny —— 没有「等人」
+			// 这件事，因此不再发 ToolApprovalRequested。
+			wait, decided, err = da.BeginApprovalDecided(ctx, c)
+		} else if ca, ok := approver.(events.ContextualApprover); ok {
 			wait, err = ca.BeginApprovalWithContext(ctx, c)
 		} else {
 			// 兼容旧 Approver：保持原有「注册后发事件」调用协议。
@@ -1164,7 +1171,7 @@ func (e *Engine) preApprove(ctx context.Context, calls []core.ToolCall, handler 
 		if wait == nil {
 			return nil, fmt.Errorf("approver returned nil wait function for call %q", c.Id)
 		}
-		if handler != nil {
+		if handler != nil && !decided {
 			handler(ctx, events.WithAgentTaskID(ctx, &events.ToolApprovalRequested{
 				RunId:        tc.RunId,
 				RequestId:    c.RequestId,
@@ -1179,6 +1186,12 @@ func (e *Engine) preApprove(ctx context.Context, calls []core.ToolCall, handler 
 			}))
 		}
 		ok, err := wait(ctx)
+		var denied *events.ApprovalDeniedError
+		if errors.As(err, &denied) {
+			// 带原因的拒绝（PermissionRequest hook）：不中断整批，按拒绝结果回传模型。
+			decisions[c.Id] = approvalDecision{approved: false, reason: denied.Error()}
+			continue
+		}
 		if errors.Is(err, events.ErrApprovalTimeout) {
 			// 窗口用尽、用户没做决定：记「超时未决」并继续处理本批其余调用
 			//（不是本轮审批失败 —— abort 等真错误才中断）。
@@ -1280,6 +1293,9 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 	if decisions != nil {
 		if d, exists := decisions[call.Id]; exists && !d.approved {
 			msg := "user rejected the tool call (approval denied)"
+			if d.reason != "" {
+				msg = d.reason
+			}
 			if d.timedOut {
 				msg = "approval timed out with no decision from the user: nobody approved or rejected this call in time, so it did NOT run. " +
 					"Tell the user it is still pending (they may have been away or still reading), then either ask again or propose an alternative — do not treat this as a rejection."

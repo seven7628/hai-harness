@@ -156,9 +156,11 @@ func WithEventHandler(h events.EventHandler) Option {
 	return func(cfg *Config) { cfg.EventHandler = h }
 }
 
-// WithHooks 注入三个内核拦截点（PreToolUse/PostToolBatch/PreCompact）。
+// WithHooks 注入内核拦截点（v3 共 12 个：PreToolUse/PostToolUse/PostToolUseFailure/
+// PostToolBatch/PreCompact/PostCompact/Stop/StopFailure/SessionStart/SessionEnd/
+// UserPromptSubmit/Notification）。
 // 子 agent 默认继承（Spec.DisableHookInherit 可关），见 agents/hooks.go。
-// 语义：**初值**——创建后可用 SetHooks 热替换（下一次 Run 生效）。
+// 语义：**初值**——创建后可用 SetHooks 热替换（v2：下一次派发生效）。
 func WithHooks(h *events.ToolHooks) Option {
 	return func(cfg *Config) { cfg.Hooks = h }
 }
@@ -239,15 +241,23 @@ type Session struct {
 	//   hooksSource   SessionStart 的 source：startup（新会话）/ resume（恢复的会话）。
 	//   systemExtra   SessionStart 注入文本（缓存；每次 Run 返回同一字符串 →
 	//                 provider 前缀缓存在会话内保持稳定，不被逐轮注入击穿）。
-	hooksStarted bool
-	hooksSource  string
-	systemExtra  string
+	hooksStarted    bool
+	sessionEndFired bool
+	hooksSource     string
+	systemExtra     string
 
-	// hooks 当前聚合（热替换：配置面板改 hooks 后 SetHooks 换新，下一次 Run 生效）。
+	// hooks 当前聚合（热替换：配置面板改 hooks 后 SetHooks 换新，下一次派发生效）。
 	// 用原子指针而不是 s.cfg.Hooks/mu：Ask 与 Run 都在运行路径上高频读它，且设值方
 	// （bridge 的 hooks_set 热应用）与读取方（run goroutine）天然并发 —— 加锁读会把
 	// 配置热应用卷进运行热路径；原子的语义也最直白：读取方拿到的是**某一份完整快照**。
 	hooks atomic.Pointer[events.ToolHooks]
+
+	// FileChanged 的 workspace 文件监听（v4）。只有配置了 FileChanged 且
+	// ToolHooks.FileWatchNames 给出字面文件名时才启动；SetHooks 热替换会刷新监听目录。
+	fileWatchMu     sync.Mutex
+	fileWatch       *fileWatcher
+	fileWatchTried  bool // 首次创建尝试过（失败不重试，避免每条 SetHooks 都打警告）
+	fileWatchClosed bool
 }
 
 // NewSession 创建（或恢复）会话：store 命中则从快照恢复历史/成本/积压输入。
@@ -340,6 +350,8 @@ func NewSession(id string, loop *agents.AgentLoop, store Store, opts ...Option) 
 	if s.cfg.aiTitle != "" {
 		s.aiTitle = s.cfg.aiTitle
 	}
+	// FileChanged：WithHooks 注入的初值也要开始监听（SetHooks 是后续热替换路径）。
+	s.syncFileWatch()
 	return s, nil
 }
 
@@ -405,17 +417,102 @@ func (s *Session) Loop() *agents.AgentLoop {
 
 // SetHooks 热替换本会话的 hooks 聚合（配置面板保存 hooks 后由宿主推入）。
 //
-// 快照语义（与 SetLoop/SetMode 一致，见契约 §7）：**下一次 Run（及下一次 Ask）生效**——
-// Run 在入口处取一次快照后用到底，运行中的 Run 不会被换掉（否则同一轮里 PreToolUse 是
-// 新配置、PostToolUse 是旧配置，行为不可解释）；Ask 的 UserPromptSubmit 每次输入取当时的值。
+// v2 生效语义（2026-12，用户拍板「保存后立即生效」）：**下一次派发生效**。
+// Run 不再把函数值固化：每个钩子都是「调用时读 s.Hooks()」的包装（见 Run 里的
+// preToolUse 等），所以正在跑的 Run 的下一次工具调用/下一次输入就能用新配置。
+// 一次派发内部 Runner 只 Load 一次配置快照，不会同一调用里 PreToolUse 用新、
+// PostToolUse 用旧；已在执行的单个 hook 保持它启动时的 timeout。
+//
+// 边界：SessionStart 每会话只派发一次，保存后不会补跑；从「无 hooks」到「有 hooks」
+// 时，正在跑的 Run 入口捕获的是 nil 包装，下一次 Run 才生效（下一次派发语义不适用）。
 //
 // 并发安全：读写走 atomic.Pointer，调用方可以与 run goroutine 并发调用（不阻塞运行）。
-// 信任状态不需要重新装配（派发时查信任库），但**配置**（事件/matcher/命令）需要换 —— 这就是本方法。
-func (s *Session) SetHooks(h *events.ToolHooks) { s.hooks.Store(h) }
+// 信任状态不需要重新装配（派发时查信任库），但**配置**（事件/matcher/命令/超时/async）
+// 需要换 —— 这就是本方法。
+func (s *Session) SetHooks(h *events.ToolHooks) {
+	s.hooks.Store(h)
+	s.syncFileWatch()
+}
 
 // Hooks 当前 hooks 聚合快照（nil = 本会话没有 hooks：读取方全部走零开销路径）。
 // 运行期内部读取（Ask/Run）与宿主自检（"配置改完到底装上没有"）都用它。
 func (s *Session) Hooks() *events.ToolHooks { return s.hooks.Load() }
+
+// syncFileWatch 按当前 hooks 配置同步 FileChanged 的 workspace 监听。
+//
+// 只在「配置了 FileChanged + 宿主给了 workspace cwd + matcher 给出字面文件名」时启动；
+// 配置热替换后再次调用会重建监听目录（空 = 停听，不销毁 watcher）。
+// 失败一律降级为警告事件，不让 FileChanged 配置把会话创建/Run 弄失败。
+func (s *Session) syncFileWatch() {
+	h := s.Hooks()
+	var names []string
+	if h != nil && h.FileChanged != nil && h.FileWatchNames != nil {
+		names = h.FileWatchNames()
+	}
+	s.fileWatchMu.Lock()
+	if s.fileWatchClosed {
+		s.fileWatchMu.Unlock()
+		return
+	}
+	if len(names) == 0 {
+		fw := s.fileWatch
+		s.fileWatchMu.Unlock()
+		if fw != nil {
+			fw.Refresh(nil) // 配置移除 FileChanged：停听，保留 watcher 供下次复用
+		}
+		return
+	}
+	if s.cfg.HookCwd == "" {
+		first := !s.fileWatchTried
+		s.fileWatchTried = true
+		s.fileWatchMu.Unlock()
+		if first {
+			s.emitHookWarning("FileChanged", "workspace cwd is empty; file watching is disabled")
+		}
+		return
+	}
+	fw := s.fileWatch
+	if fw == nil {
+		if s.fileWatchTried {
+			s.fileWatchMu.Unlock()
+			return
+		}
+		s.fileWatchTried = true
+		var err error
+		fw, err = newFileWatcher(s.cfg.HookCwd, s.dispatchFileChanged, func(msg string) {
+			s.emitHookWarning("FileChanged", msg)
+		})
+		if err != nil {
+			s.fileWatchMu.Unlock()
+			s.emitHookWarning("FileChanged", "cannot start file watcher: "+err.Error())
+			return
+		}
+		fw.start()
+		s.fileWatch = fw
+	}
+	s.fileWatchMu.Unlock()
+	fw.Refresh(names)
+}
+
+func (s *Session) dispatchFileChanged(fc events.FileChangedContext) {
+	h := s.Hooks()
+	if h == nil || h.FileChanged == nil {
+		return
+	}
+	agents.CallFileChanged(h.FileChanged, s.sessionCtx, fc)
+}
+
+// closeFileWatch 会话关闭时停听；与 syncFileWatch 用同一把锁，避免 SetHooks 竞态。
+func (s *Session) closeFileWatch() {
+	s.fileWatchMu.Lock()
+	fw := s.fileWatch
+	s.fileWatch = nil
+	s.fileWatchClosed = true
+	s.fileWatchMu.Unlock()
+	if fw != nil {
+		fw.Close()
+	}
+}
 
 func (s *Session) Ask(ctx context.Context, input core.Message, opts ...AskOption) error {
 	if s.isClosed() {
@@ -511,6 +608,112 @@ func (s *Session) PushTaskResult(taskID, name, result string, err error) error {
 		status = "failed"
 	}
 	return s.PushTaskResultStatus(taskID, name, result, status, err)
+}
+
+// HookContext 异步 hook 结果的投递描述（正文由调用方拼好；这里只负责入队与事件）。
+type HookContext struct {
+	Event      string
+	Name       string
+	Status     string
+	RunID      string
+	DurationMs int64
+	Deliver    string
+	At         int64 // unix ms
+}
+
+// PushHookContext 把异步 hook 的结果作为 **system 消息** 投进会话：
+//   - 运行中：下一次 LLM 轮次前被 pollInputs 取走（模型本轮就能看到）；
+//   - 空闲：留在 inbox，随下一次用户输入进入新一轮；
+//   - 会话已关闭 / 队列满：丢弃并报 hook_result{phase:"dropped"}，绝不静默。
+//
+// 与 PushTaskResult 的区别：**不唤醒、不触发新一轮**（用户没说话时不该自己跑起来）。
+func (s *Session) PushHookContext(info HookContext, text string) error {
+	if s == nil {
+		return ErrSessionClosed
+	}
+	if strings.TrimSpace(text) == "" {
+		s.emitHookResult("dropped", info, 0, "empty context")
+		return errors.New("hook context is empty")
+	}
+	msg := core.NewSystemMessage(text)
+	msg.HookRef = &core.HookRef{
+		Event:      info.Event,
+		Name:       info.Name,
+		Status:     info.Status,
+		RunID:      info.RunID,
+		DurationMs: info.DurationMs,
+		At:         info.At,
+	}
+	if s.isClosed() {
+		s.emitHookResult("dropped", info, len(text), "session closed")
+		return ErrSessionClosed
+	}
+	select {
+	case s.inbox <- msg:
+		s.emitHookResult("queued", info, len(text), "")
+		return nil
+	default:
+		s.emitHookResult("dropped", info, len(text), "queue full")
+		return ErrQueueFull
+	}
+}
+
+// dropPendingHookContexts 会话关闭时把队列里未投递的异步 hook 结果标成 dropped。
+// 非 hook 消息原样放回（待发送的用户输入不能被这里吃掉）。
+func (s *Session) dropPendingHookContexts() {
+	var keep []core.Message
+	for {
+		select {
+		case m := <-s.inbox:
+			ref := m.HookRef
+			if ref == nil {
+				keep = append(keep, m)
+				continue
+			}
+			s.emitHookResult("dropped", HookContext{
+				Event: ref.Event, Name: ref.Name, Status: ref.Status, RunID: ref.RunID,
+				DurationMs: ref.DurationMs, At: ref.At,
+			}, len(messageTextOf(m)), "session closed")
+		default:
+			for _, m := range keep {
+				s.inbox <- m
+			}
+			return
+		}
+	}
+}
+
+// emitHookResult 发一条异步 hook 投递状态事件。
+func (s *Session) emitHookResult(phase string, info HookContext, bytes int, reason string) {
+	s.emit(&events.HookResult{
+		Phase:      phase,
+		SessionId:  s.id,
+		RunId:      info.RunID,
+		Event:      info.Event,
+		Name:       info.Name,
+		Status:     info.Status,
+		Deliver:    info.Deliver,
+		DurationMs: info.DurationMs,
+		Bytes:      bytes,
+		Reason:     reason,
+		Timestamp:  time.Now(),
+		EventType:  events.HookResultType,
+	})
+}
+
+// emitHookDelivered 扫描一批已被消费的输入：其中带 HookRef 的系统消息 = 异步结果
+// 已经进入模型上下文，发 delivered 让 UI 把「待注入」改成「已注入」。
+func (s *Session) emitHookDelivered(batch []core.Message) {
+	for _, m := range batch {
+		ref := m.HookRef
+		if ref == nil {
+			continue
+		}
+		s.emitHookResult("delivered", HookContext{
+			Event: ref.Event, Name: ref.Name, Status: ref.Status, RunID: ref.RunID,
+			DurationMs: ref.DurationMs, At: ref.At,
+		}, len(messageTextOf(m)), "")
+	}
 }
 
 // PushTaskResultStatus 与 PushTaskResult 相同，但由异步子 Agent 显式传递最终状态，
@@ -758,11 +961,16 @@ func (s *Session) Run(ctx context.Context, handler events.EventHandler) error {
 		s.mu.Unlock()
 		runCancel()
 	}()
+	// 配置可能在 Run 之前被宿主直接换过（不经过 SetHooks 的测试/嵌入式调用）：
+	// 每次 Run 入口对齐一次监听；无 FileChanged 时是零开销。
+	s.syncFileWatch()
 	for {
 		batch, ok := s.takeBatch(runCtx)
 		if !ok {
 			return nil
 		}
+		// 异步 hook 结果进入模型上下文：发 delivered（一次性；重放不重复）。
+		s.emitHookDelivered(batch)
 
 		s.mu.Lock()
 		s.runsTotal++
@@ -806,22 +1014,111 @@ func (s *Session) Run(ctx context.Context, handler events.EventHandler) error {
 		// 审批按模式包装（Auto 同步放行 / Block 同步拒绝 / Required 转 approvalWaiter；
 		// mode 为 nil 时原样返回 —— 现状语义）
 		var (
-			preToolUse       events.PreToolUseHook
-			postToolBatch    events.PostToolBatchHook
-			preCompact       events.PreCompactHook
-			postToolUse      events.PostToolUseHook
-			stopHook         events.StopHook
-			sessionStartHook events.SessionStartHook
+			preToolUse          events.PreToolUseHook
+			postToolBatch       events.PostToolBatchHook
+			preCompact          events.PreCompactHook
+			postToolUse         events.PostToolUseHook
+			postToolUseFailure  events.PostToolUseFailureHook
+			stopHook            events.StopHook
+			sessionStartHook    events.SessionStartHook
+			postCompact         events.PostCompactHook
+			permissionRequest   events.PermissionRequestHook
+			permissionDenied    events.PermissionDeniedHook
+			taskCreated         events.TaskCreatedHook
+			taskCompleted       events.TaskCompletedHook
+			userPromptExpansion events.UserPromptExpansionHook
 		)
-		if h := s.Hooks(); h != nil {
-			// hooks 快照在 Run 入口取一次、整轮用到底（SetHooks 热替换下一次 Run 生效）：
-			// 同一轮里七个钩子必须来自同一份配置，否则"PreToolUse 拦、PostToolUse 放"不可解释。
-			preToolUse = h.PreToolUse
-			postToolBatch = h.PostToolBatch
-			preCompact = h.PreCompact
-			postToolUse = h.PostToolUse
-			stopHook = h.Stop
-			sessionStartHook = h.SessionStart
+		if s.Hooks() != nil {
+			// v2 生效语义（2026-12）：**下一次派发**读当前快照，而不是 Run 入口一次定死。
+			// 保存 hooks 配置后，正在跑的 Run 的下一次工具调用/下一次输入就能用新配置；
+			// 一次派发内部 runner 持有同一份 *Config，不会出现「PreToolUse 用新、
+			// PostToolUse 用旧」的同一调用混用。已在执行的单个 hook 保持它启动时的 timeout。
+			//
+			// 为什么不是直接取 h.PreToolUse：h 是 Run 入口的快照，SetHooks 换指针后
+			// 旧函数值仍指向旧 Dispatcher —— 本轮就再也看不到新配置了。
+			preToolUse = func(ctx context.Context, pc events.PreToolUseContext) events.PreToolUseResult {
+				if cur := s.Hooks(); cur != nil && cur.PreToolUse != nil {
+					return cur.PreToolUse(ctx, pc)
+				}
+				return events.PreToolUseResult{}
+			}
+			postToolBatch = func(ctx context.Context, results []events.ToolRunResult) bool {
+				if cur := s.Hooks(); cur != nil && cur.PostToolBatch != nil {
+					return cur.PostToolBatch(ctx, results)
+				}
+				return false
+			}
+			preCompact = func(ctx context.Context) string {
+				if cur := s.Hooks(); cur != nil && cur.PreCompact != nil {
+					return cur.PreCompact(ctx)
+				}
+				return ""
+			}
+			postToolUse = func(ctx context.Context, pc events.PostToolUseContext) events.PostToolUseResult {
+				if cur := s.Hooks(); cur != nil && cur.PostToolUse != nil {
+					return cur.PostToolUse(ctx, pc)
+				}
+				return events.PostToolUseResult{}
+			}
+			postToolUseFailure = func(ctx context.Context, pc events.PostToolUseContext) events.PostToolUseResult {
+				if cur := s.Hooks(); cur != nil && cur.PostToolUseFailure != nil {
+					return cur.PostToolUseFailure(ctx, pc)
+				}
+				return events.PostToolUseResult{}
+			}
+			stopHook = func(ctx context.Context, sc events.StopContext) events.StopResult {
+				if cur := s.Hooks(); cur != nil && cur.Stop != nil {
+					return cur.Stop(ctx, sc)
+				}
+				return events.StopResult{}
+			}
+			sessionStartHook = func(ctx context.Context, sc events.SessionStartContext) string {
+				if cur := s.Hooks(); cur != nil && cur.SessionStart != nil {
+					return cur.SessionStart(ctx, sc)
+				}
+				return ""
+			}
+			postCompact = func(ctx context.Context, pc events.PostCompactContext) {
+				if cur := s.Hooks(); cur != nil && cur.PostCompact != nil {
+					cur.PostCompact(ctx, pc)
+				}
+			}
+			// 审批闸门只在这一份快照确实配置了对应 hook 时安装：没有任何
+			// PermissionRequest/Denied 的会话（例如只配了 PreToolUse）必须保持
+			// 原来的 Approver 调用协议，不能因为「有别的 hook」就多包一层。
+			if cur := s.Hooks(); cur != nil && cur.PermissionRequest != nil {
+				permissionRequest = func(ctx context.Context, pc events.PermissionRequestContext) events.PermissionRequestResult {
+					if cur := s.Hooks(); cur != nil && cur.PermissionRequest != nil {
+						return cur.PermissionRequest(ctx, pc)
+					}
+					return events.PermissionRequestResult{}
+				}
+			}
+			if cur := s.Hooks(); cur != nil && cur.PermissionDenied != nil {
+				permissionDenied = func(ctx context.Context, pc events.PermissionDeniedContext) {
+					if cur := s.Hooks(); cur != nil && cur.PermissionDenied != nil {
+						cur.PermissionDenied(ctx, pc)
+					}
+				}
+			}
+			taskCreated = func(ctx context.Context, tc events.TaskCreatedContext) events.TaskCreatedResult {
+				if cur := s.Hooks(); cur != nil && cur.TaskCreated != nil {
+					return cur.TaskCreated(ctx, tc)
+				}
+				return events.TaskCreatedResult{}
+			}
+			taskCompleted = func(ctx context.Context, tc events.TaskCompletedContext) events.TaskCompletedResult {
+				if cur := s.Hooks(); cur != nil && cur.TaskCompleted != nil {
+					return cur.TaskCompleted(ctx, tc)
+				}
+				return events.TaskCompletedResult{}
+			}
+			userPromptExpansion = func(ctx context.Context, ec events.UserPromptExpansionContext) events.UserPromptExpansionResult {
+				if cur := s.Hooks(); cur != nil && cur.UserPromptExpansion != nil {
+					return cur.UserPromptExpansion(ctx, ec)
+				}
+				return events.UserPromptExpansionResult{}
+			}
 		}
 		// SessionStart（hooks 能力扩展）：每次会话一次，在首个 Run 之前派发；结果缓存为
 		// 会话级 system 层注入（systemExtraForRun 每次返回同一字符串，前缀缓存不受影响）。
@@ -833,9 +1130,15 @@ func (s *Session) Run(ctx context.Context, handler events.EventHandler) error {
 		// 交给消费者**之前**落账 —— 账目只认事件宣告的事实，不再事后回读 ac 的
 		// 可变状态（见 recordRunOutcome 与 wrapRunLedger 的注释）。
 		var runAC atomic.Pointer[agents.AgentContext]
-		ac := loop.RunStream(runCtx, history, s.wrapRunLedger(s.wrapCompactionRecorder(handler), &runAC), &agents.RunOptions{
+		// Notification 钩子（v3）：审批/提问事件由工具引擎直接投递到 handler，不经过
+		// Session.emit —— 必须在 Run 的 handler 链外层接一次，否则收不到通知点。
+		runHandler := s.wrapNotifications(s.wrapRunLedger(s.wrapCompactionRecorder(handler), &runAC))
+		// v4：PermissionRequest/Denied 作为审批包装层。没有 hooks 时与原来的
+		// WrapApprover 逐字同义；没有人工审批通道时也不安装（现状 fail-closed 不变）。
+		wrappedApprover := agents.WrapApproverWithHooks(approver, mode, permissionRequest, permissionDenied)
+		ac := loop.RunStream(runCtx, history, runHandler, &agents.RunOptions{
 			Todo:     s.todo,
-			Approver: agents.WrapApprover(approver, mode),
+			Approver: wrappedApprover,
 			Mode:     mode,
 			Poll:     s.pollInputs,
 			// 命令框架：自定义命令执行器（注册表查询，miss 报错 → CommandResult 事件）
@@ -844,10 +1147,17 @@ func (s *Session) Run(ctx context.Context, handler events.EventHandler) error {
 			PreToolUse:    preToolUse,
 			PostToolBatch: postToolBatch,
 			PreCompact:    preCompact,
-			// hooks 能力扩展：逐工具 PostToolUse / 回合结束 Stop / SessionStart 的系统层注入
-			PostToolUse: postToolUse,
-			Stop:        stopHook,
-			SystemExtra: s.systemExtraForRun,
+			// hooks 能力扩展：逐工具 PostToolUse / 失败注入 / 回合结束 Stop / SessionStart 的系统层注入
+			PostToolUse:         postToolUse,
+			PostToolUseFailure:  postToolUseFailure,
+			PostCompact:         postCompact,
+			Stop:                stopHook,
+			PermissionRequest:   permissionRequest,
+			PermissionDenied:    permissionDenied,
+			TaskCreated:         taskCreated,
+			TaskCompleted:       taskCompleted,
+			UserPromptExpansion: userPromptExpansion,
+			SystemExtra:         s.systemExtraForRun,
 			// 摘离工具任务完成 → 结果自动回传主会话（toolTaskSink：PushTaskResultStatus + usage 累计）
 			TaskSink: s.toolTaskSink,
 			// 压缩交接提醒的 [TaskStates] 段（S1-B）：后台任务在途状态渲染源
@@ -879,6 +1189,9 @@ func (s *Session) Run(ctx context.Context, handler events.EventHandler) error {
 			return err
 		}
 		if ac.Err != nil && !ac.IsAborted() {
+			// StopFailure（v3）：运行失败的可观测点。放在 SessionRunError 之前 ——
+			// 钩子还能看到运行态；输出忽略，失败/超时走 ToolHookWarning。
+			s.dispatchStopFailure(runCtx, ac)
 			// 运行异常结束：会话级事件提示（UI 等事件消费者统一感知「这次运行没跑完」）。
 			// abort（打断/Shutdown）不是失败，不发此事件。
 			s.emit(&events.SessionRunError{
@@ -987,6 +1300,8 @@ func (s *Session) Shutdown(ctx context.Context) error {
 	runCancel := s.runCancel // 窗口期取消句柄（OnRunning 登记 s.running 之前）
 	s.mu.Unlock()
 
+	// FileChanged 监听先停：关闭窗口期不再派发新的文件变更 hook。
+	s.closeFileWatch()
 	// Wake every request in the Session-level approval FIFO before aborting the
 	// current run. This also releases parallel SubAgents that are waiting for
 	// their turn, rather than leaving them behind a closed session.
@@ -1014,6 +1329,8 @@ func (s *Session) Shutdown(ctx context.Context) error {
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
+	// 未投递的异步 hook 结果：会话已关闭，明确报 dropped（不静默丢）。
+	s.dropPendingHookContexts()
 	// Cancel and join asynchronous subagents before declaring the session closed.
 	s.sessionCancel()
 	if s.registry != nil {
@@ -1022,6 +1339,9 @@ func (s *Session) Shutdown(ctx context.Context) error {
 		}
 	}
 	// Session context cancellation is retained for non-registry infrastructure.
+	// SessionEnd（v3）：会话关闭的可观测点。放在 SessionClosed 事件之前，宿主
+	// 仍能收到钩子的告警；用 WithoutCancel 保证「退出时 ctx 已取消」也能清理。
+	s.dispatchSessionEnd(ctx)
 	// 运行账随关闭事件一起给出（设计 v2 的 session_closed 行）：这里已等到 Run 收尾
 	// （inRun=false 是它写完 recordRunOutcome 之后才置的），数字是最终值。
 	runs, consumed, abandoned := s.RunLedger()
@@ -1453,6 +1773,8 @@ func collectUserContents(msgs []core.Message) (texts []string, contents [][]core
 // 前端据此把它留在同一个 Working 盒子里，而不是新开一轮。
 func (s *Session) pollInputs(ctx context.Context) []core.Message {
 	batch := s.drainInputs(ctx)
+	// 运行中消费：异步 hook 结果已进入下一轮上下文。
+	s.emitHookDelivered(batch)
 	if texts, contents := collectUserContents(batch); len(texts) > 0 || len(contents) > 0 {
 		s.emit(&events.UserInputsConsumed{
 			SessionId:    s.id,
@@ -1662,6 +1984,99 @@ func (s *Session) emit(e events.Event) {
 	if s.cfg.EventHandler != nil {
 		s.cfg.EventHandler(context.Background(), e)
 	}
+}
+
+// wrapNotifications 在 Run 的事件链外层接 Notification 钩子：审批/提问从工具引擎
+// 直接经 handler 上浮，不经过 Session.emit（那条路径收不到）。
+func (s *Session) wrapNotifications(next events.EventHandler) events.EventHandler {
+	return func(ctx context.Context, e events.Event) {
+		s.dispatchNotification(e)
+		if next != nil {
+			next(ctx, e)
+		}
+	}
+}
+
+// dispatchStopFailure 运行失败（非 abort）时派发 StopFailure；钩子输出忽略。
+func (s *Session) dispatchStopFailure(ctx context.Context, ac *agents.AgentContext) {
+	if ac == nil || ac.Err == nil {
+		return
+	}
+	h := s.Hooks()
+	if h == nil || h.StopFailure == nil {
+		return
+	}
+	kind := provider.ClassifyError(ac.Err)
+	h.StopFailure(ctx, events.StopFailureContext{
+		RunId:        ac.RunId,
+		Error:        kind,
+		ErrorDetails: ac.Err.Error(),
+	})
+}
+
+// dispatchSessionEnd 会话关闭时派发 SessionEnd。总预算 65s（单条默认 1.5s，
+// 允许用户覆盖到 60s）；无论调用方 ctx 是否已取消都要跑完清理。
+func (s *Session) dispatchSessionEnd(ctx context.Context) {
+	h := s.Hooks()
+	if h == nil || h.SessionEnd == nil {
+		return
+	}
+	// Shutdown 是幂等的（可重复调用）：SessionEnd 只派发一次。
+	s.mu.Lock()
+	if s.sessionEndFired {
+		s.mu.Unlock()
+		return
+	}
+	s.sessionEndFired = true
+	s.mu.Unlock()
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 65*time.Second)
+	defer cancel()
+	h.SessionEnd(c, events.SessionEndContext{
+		SessionId: s.id,
+		Cwd:       s.cfg.HookCwd,
+		Reason:    "other",
+	})
+}
+
+// dispatchNotification 在宿主准备发通知时派发 Notification 钩子。
+// 审批 / 提问是仅有的两个「用户必须介入」的通知点；Anchor.ForceAsync 保证
+// 这里不会阻塞事件派发（配置里的同步 handler 也进后台）。
+func (s *Session) dispatchNotification(e events.Event) {
+	h := s.Hooks()
+	if h == nil || h.Notification == nil {
+		return
+	}
+	var typ, title, msg string
+	switch ev := e.(type) {
+	case *events.ToolApprovalRequested:
+		if ev.AgentTaskId != "" {
+			return // 子 agent 的审批不冒充主智能体通知（现行范围）
+		}
+		typ, title = "permission_prompt", "Approval needed"
+		msg = strings.TrimSpace(ev.Name + " " + firstLineOf(ev.Arguments))
+	case *events.AskUserQuestion:
+		if ev.AgentTaskId != "" {
+			return
+		}
+		typ, title = "agent_needs_input", "Input needed"
+		if len(ev.Questions) > 0 {
+			msg = ev.Questions[0].Question
+		}
+	default:
+		return
+	}
+	h.Notification(s.sessionCtx, events.NotificationContext{
+		SessionId: s.id, Cwd: s.cfg.HookCwd,
+		Type: typ, Title: title, Message: msg,
+	})
+}
+
+// firstLineOf 通知副题只取命令首行（避免把整段脚本塞进桌面通知）。
+func firstLineOf(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
 }
 
 func (s *Session) budgetExceeded() bool {

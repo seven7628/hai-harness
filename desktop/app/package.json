@@ -204,6 +204,7 @@
     "test:short-reason": "esbuild src/lib/shortReason-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/short-reason.test.cjs && node --test /tmp/short-reason.test.cjs",
     "test:slash-ref": "esbuild src/lib/slashRef-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/slash-ref.test.cjs && node --test /tmp/slash-ref.test.cjs",
     "test:signal-facts": "esbuild src/lib/signalFacts-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/signal-facts.test.cjs && node --test /tmp/signal-facts.test.cjs",
+    "test:hook-rules": "esbuild src/lib/hookRules-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/hook-rules.test.cjs && node --test /tmp/hook-rules.test.cjs",
     "test:turn-settle": "esbuild src/lib/turnSettle-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/turn-settle.test.cjs && node --test /tmp/turn-settle.test.cjs",
     "test:md-split": "esbuild src/lib/mdSplit-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/md-split.test.cjs && node --test /tmp/md-split.test.cjs",
     "probe:md-stream-equal": "node lab/probe-md-stream-equal.mjs",

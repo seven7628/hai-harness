@@ -751,3 +751,14 @@ test('liveWindow：新块追加时窗口跟着尾部走，不会把最新块挤�
   assert.equal(after.shown[after.shown.length - 1], 999)
   assert.equal(after.shown.length, LIVE_BOX_PAGE)
 })
+
+
+test('statsOfItems：hookMs 汇总（同步阻塞时长，供 WorkFold 的 hooks 一段）', () => {
+  const hooked = (id: number, hookMs: number, hookStatus?: string): MsgBlock => ({
+    kind: 'tool', id, toolId: 't' + id, name: 'bash', status: 'done', hookMs,
+    ...(hookStatus ? { hookStatus } : {}),
+  })
+  const items: MsgBlock[] = [hooked(1, 80), hooked(2, 120), hooked(3, 4000, 'timeout'), tool(4)]
+  assert.equal(statsOfItems(items).hooksMs, 4200)
+  assert.equal(statsOfItems([tool(5)]).hooksMs, undefined, '没有 hook 耗时不出现该字段')
+})

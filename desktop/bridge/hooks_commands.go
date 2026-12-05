@@ -8,8 +8,9 @@
 // 两条纪律：
 //  1. **不创建运行态**（契约 §2）：打开设置页不得建会话/连 MCP/起 watcher。有运行态 →
 //     读它的加载视角，没有 → 纯读文件（peekRuntime，绝不 runtime()）。
-//  2. 生效语义是「下一次 Run」（Session.SetHooks 换 Run 入口快照）：配置改了不打断
-//     正在跑的一轮，也绝不半途换配置（同一轮里新旧混用不可解释）。
+//  2. 生效语义是「下一次派发」（v2，2026-12）：Session 的钩子包装每次调用读当前快照，
+//     每个会话长期持有一个 Dispatcher，保存只 SetConfig。配置改了不打断正在跑的一轮，
+//     下一次工具调用/输入用新配置；一次派发内部不会新旧混用。
 package main
 
 import (
@@ -19,6 +20,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/seven7628/hai-harness/hooks"
 	"github.com/seven7628/hai-harness/owner"
@@ -421,4 +423,165 @@ func dedupeStrings(in []string) []string {
 		out = append(out, s)
 	}
 	return out
+}
+
+// ── hooks_runs：执行日志的只读视图（v2，2026-12）──────────────────────────
+
+// hookRunView 一条执行记录（去掉 command：日志里可能有用户脚本里的密钥，
+// 面板只需要 name/event/状态/耗时）。
+type hookRunView struct {
+	Event         string `json:"event"`
+	Name          string `json:"name,omitempty"`
+	Status        string `json:"status"`
+	DurationMs    int64  `json:"durationMs"`
+	Async         bool   `json:"async,omitempty"`
+	TimedOut      bool   `json:"timedOut,omitempty"`
+	ExitCode      int    `json:"exitCode,omitempty"`
+	InjectedBytes int    `json:"injectedBytes,omitempty"`
+	At            int64  `json:"at,omitempty"` // unix ms
+	Session       string `json:"session,omitempty"`
+}
+
+// hookStatView 一条规则的聚合（最近窗口内）。
+type hookStatView struct {
+	Name           string `json:"name"`
+	Count          int    `json:"count"`
+	P50Ms          int64  `json:"p50Ms"`
+	P95Ms          int64  `json:"p95Ms"`
+	Timeouts       int    `json:"timeouts"`
+	Failures       int    `json:"failures"`
+	LastAt         int64  `json:"lastAt,omitempty"`
+	LastStatus     string `json:"lastStatus,omitempty"`
+	LastDurationMs int64  `json:"lastDurationMs,omitempty"`
+}
+
+// hooksRunsInfo hooks_runs 的 data。
+type hooksRunsInfo struct {
+	Path  string         `json:"path"`
+	Runs  []hookRunView  `json:"runs"`
+	Stats []hookStatView `json:"stats"`
+}
+
+// handleHooksRuns hooks_runs：只读 ~/.go-code/hooks-runs.jsonl。
+//
+// 统计窗口固定为最近 500 条（够看趋势，又不会把 1MiB 日志全量塞给前端）；
+// 返回的 runs 按 limit 截断（默认 50，最大 500）。不读 command。
+func (m *manager) handleHooksRuns(c command) {
+	path := hooksJournalPath()
+	limit := int(numberOr(c.Payload, "limit", 50))
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	all, err := hooks.ReadJournal(path, 500)
+	if err != nil {
+		m.resp(c, false, "读取执行日志失败: "+err.Error(), nil)
+		return
+	}
+	info := hooksRunsInfo{Path: path, Runs: []hookRunView{}, Stats: []hookStatView{}}
+	start := 0
+	if len(all) > limit {
+		start = len(all) - limit
+	}
+	for _, r := range all[start:] {
+		info.Runs = append(info.Runs, hookRunView{
+			Event: string(r.Event), Name: r.Name, Status: r.Status, DurationMs: r.DurationMs,
+			Async: r.Async, TimedOut: r.TimedOut, ExitCode: r.ExitCode,
+			InjectedBytes: r.InjectedBytes, At: unixMilliOrZero(r.At), Session: r.Session,
+		})
+	}
+	info.Stats = hookStatsOf(all)
+	m.resp(c, true, "", map[string]any{
+		"path": info.Path, "runs": info.Runs, "stats": info.Stats,
+	})
+}
+
+// hookStatsOf 按 name 聚合：p50/p95（最近窗口）、超时/失败数、最后一次。
+// name 为空（命令首行）也归到 "(unnamed)"，避免面板里出现空标题。
+func hookStatsOf(runs []hooks.HookRun) []hookStatView {
+	type acc struct {
+		durations []int64
+		timeouts  int
+		failures  int
+		last      hooks.HookRun
+	}
+	byName := map[string]*acc{}
+	for _, r := range runs {
+		name := r.Name
+		if name == "" {
+			name = "(unnamed)"
+		}
+		a := byName[name]
+		if a == nil {
+			a = &acc{}
+			byName[name] = a
+		}
+		a.durations = append(a.durations, r.DurationMs)
+		if r.TimedOut || r.Status == "timeout" {
+			a.timeouts++
+		}
+		switch r.Status {
+		case "ok", "ok_no_output", "cancelled", "dropped_queue_full":
+		default:
+			a.failures++
+		}
+		if r.At.After(a.last.At) {
+			a.last = r
+		}
+	}
+	out := make([]hookStatView, 0, len(byName))
+	for name, a := range byName {
+		sort.Slice(a.durations, func(i, j int) bool { return a.durations[i] < a.durations[j] })
+		out = append(out, hookStatView{
+			Name: name, Count: len(a.durations),
+			P50Ms: percentile(a.durations, 0.50), P95Ms: percentile(a.durations, 0.95),
+			Timeouts: a.timeouts, Failures: a.failures,
+			LastAt: unixMilliOrZero(a.last.At), LastStatus: a.last.Status, LastDurationMs: a.last.DurationMs,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// unixMilliOrZero 零值时间 → 0（旧 journal 行没有 at 时，别把 1969 显示给用户）。
+func unixMilliOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixMilli()
+}
+
+// percentile 排序后取最近秩（nearest-rank）；空切片返回 0。
+func percentile(sorted []int64, p float64) int64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	idx := int(float64(len(sorted))*p + 0.9999)
+	if idx < 1 {
+		idx = 1
+	}
+	if idx > len(sorted) {
+		idx = len(sorted)
+	}
+	return sorted[idx-1]
+}
+
+// numberOr 从 payload 读一个数字（JSON 解码后是 float64）；缺失/非法返回 def。
+func numberOr(payload map[string]any, key string, def float64) float64 {
+	v, ok := payload[key]
+	if !ok {
+		return def
+	}
+	switch n := v.(type) {
+	case float64:
+		return n
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	default:
+		return def
+	}
 }

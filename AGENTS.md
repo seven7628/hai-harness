@@ -17,7 +17,9 @@ it encodes the decisions that are expensive to re-derive and easy to regress.
 - **Context budget is compression-only.** Never rewrite old messages (placeholders, image eviction,
   read folding, duplicate-pair merging): a rewrite invalidates the provider prefix cache from that
   point, which costs far more than the tokens it saves. Compaction (`compress_threshold`) is the only
-  lever; `agent.context_budget_tokens` caps the effective window for subscription plans.
+  lever; `agent.context_budget_tokens` caps the effective window — **opt-in only, never a per-provider
+  default**: unset means the model's real window (a 1M model gets 1M), otherwise the picker and the
+  status bar disagree and it reads as a silently downgraded capability.
 - **Tool schemas must be byte-stable across session state.** `tools` is the first cache segment; cwd,
   counts or any per-request value in a description resets the whole prefix. Dynamic state belongs in
   tool results (bash reports `Working directory is now <dir>`).
@@ -188,6 +190,74 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
    而不是一句「价源不可达？」。端点快照在启动时**回灌注册表**：条件倍率不在 settings 里，
    不回灌就是每天重启后高峰时段又少算一半。换了 `base_url`（指纹不符）→ 旧价作废。
 
+### 5.2 Hooks（自动化规则）
+
+`hooks/` 是**外部命令** hook；设置页的面板名是「自动化」，代码/事件里仍叫 hook。
+
+1. **先分类，再决定字段是否合法。** 事件三档：`Decision`（PreToolUse / UserPromptSubmit / Stop，
+   能阻断/改写/续跑）、`Context`（SessionStart / PostToolUse / PostToolUseFailure /
+   PostToolBatch / PostCompact / StopFailure / Notification，只注入或仅观测）、
+   `Windowed`（PreCompact，必须在压缩前同步完成；SessionEnd 是关闭窗口，默认 1.5s）。
+   `async` **只允许 Context**：决策类异步化等于「用户以为会拦、实际不拦」，Windowed 异步化
+   会错过窗口。`Notification` 强制异步（挂在事件派发路径上，不能阻塞 UI）；`SessionEnd`
+   不允许 async（进程要退出）。`deliver`（none|context）只在 `async:true` 时有意义。
+   保存时拒绝非法组合；第三方配置加载期**降级为同步 + 告警**，不静默关闭。
+2. **超时一律按秒**（对齐 Claude Code 2026-12 reference）：command 默认 600s，
+   UserPromptSubmit 30s，硬上限 3600s。旧的「`>=1000` 当毫秒」启发式已删除；加载期对
+   `>3600` 告警并截断，`hooks_set` 直接拒绝。
+3. **保存后对下一次派发生效**（不是下一次 Run）：一次派发内 Runner 只 Load 一次配置，
+   同一事件 × 同一个工具/输入不会新旧混用；已在执行的单个 hook 保持它启动时的 timeout。
+   每个会话长期持有一个 `Dispatcher`，`hooks_set` 走 `SetConfig`，**不重建** ——
+   在途 async 结果要回到同一个会话。`Session.Start` 每会话只派发一次，保存后不会补跑。
+4. **async 永不阻塞，也永不决策。** 每会话 4 并发 / 进程 32 / 队列 64；队列满 → 丢并报
+   `dropped_queue_full`。回合中断不杀后台，**会话关闭才取消**（`stopSession` →
+   `Dispatcher.Close`），journal 记 `cancelled`。
+5. **异步结果回注是显式选择**：`deliver:context` 才把 `additionalContext` 作为 system 消息
+   投进 `Session.inbox`（运行中下一次 LLM 轮次前、空闲时下一回合；**不唤醒**会话）。
+   消息带 `core.HookRef`，消费时发 `hook_result{phase:delivered}`；队列满/会话关闭发
+   `dropped`，绝不静默。`deliver:none` 成功静默、失败/超时才提示。
+6. **可观测事件是公开契约**：`hook_run_start`（>200ms 才发）/ `hook_run_end`（每次发）/
+   `hook_result`。`DispatchWallMs` 是派发真正阻塞 agent 的时间（按 DispatchId 去重），
+   `DurationMs` 是单条 handler 的墙钟；async 的 `DispatchWallMs=0`。command 不进事件
+   （隐私 + 体积），完整记录在 `~/.go-code/hooks-runs.jsonl`（`hooks_runs` 只读，面板展示
+   `p50/p95/超时数`）。设置页/面板读 journal 时不暴露 command。
+7. **v3 事件边界（2026-12）：`PostToolUse` 只覆盖成功，失败走 `PostToolUseFailure`**
+   （失败注入只追加到结果，不能替换）。`StopFailure` 在 `SessionRunError` 之前派发，
+   abort 不算失败。`SessionEnd` 在 `SessionClosed` 之前派发、默认 1.5s、单条上限 60s
+   （reason 当前统一 `other`）。`Notification` 只在审批 / 提问两个「用户必须介入」的
+   点派发（`permission_prompt` / `agent_needs_input`），输出忽略。
+8. **归属只到主智能体（现行产品范围）。** 事件里的 `agent_task_id` 契约保留，但 UI 不做
+   子 agent 卡片内的 hook chip / 汇总；store 与 bridge reducer 都**忽略**带
+   `agent_task_id` 的 `hook_run_start/end`、`hook_result`（子 agent 的 hook 不得冒充
+   主智能体在等自动化，也不得清掉主智能体的等待头）。「在等谁」只挂在主会话视图与
+   它的工具行上。
+   `SessionStart` / `UserPromptSubmit` 跑在第一次 LLM 调用之前，没有工具行——必须由
+   `lib/turnSettle.hookOnlyLive` 单独画一个 Working 头（否则用户只看到消息发出后什么都不发生）。
+   `activeHook` 由 `agent_end` / `session_run_error` / `session_closed` 兜底清；不能只靠
+   `hook_run_end`（丢一条就永久停在 running automation）。
+9. **v4（2026-12）审批闸门只做加法，不改 `events.Approver`。** 新增可选
+   `DecidedApprover`（hook 在注册期直接 allow/deny，engine 不再发 `ToolApprovalRequested`）
+   与 `ApprovalDeniedError`（带原因的拒绝，reason 进模型可见结果）。`PermissionRequest`
+   只在「本来就要问人」的 `ApprovalRequired` 分支运行：Auto/AllPass **不运行**（不能凭空
+   制造审批），`ApprovalBlock` **不可放宽**（只派发 `PermissionDenied` 观测），
+   `MandatoryApproval` 由 `unwrapApprover` 完全绕过（hook 不能替人强制放行），未注入
+   Approver 时不安装。hook 失败默认回落人工；`failureMode: fail_closed` 才 deny。
+   **不支持 `updatedInput`**：改写参数仍走 `PreToolUse`。
+10. **`TaskCreated` / `TaskCompleted` 只覆盖后台 SubAgent 任务，不碰 TODO。** Created 的
+    block = 任务不启动（原因回传模型）；Completed 的 block = 终态转 failed、结果不被当成功
+    消费。**`UserPromptExpansion`** 在命令展开前拦截（matcher = 命令名，不含 `/`），block
+    经 `CommandResult` 回传。**`FileChanged`** 的 matcher 是**字面文件名**（`|` 分隔，不走
+    正则；`config/.env` 精确路径），只监听 workspace 内、目录级 watch + 120ms 去抖，强制
+    异步；`FileWatchNames` 是 dispatcher 提供给 Session 的唯一注册入口。
+11. **子 agent 执行级继承与 UI 归属分开。** `PermissionRequest`/`PermissionDenied` 随
+    `ToolContext.Approver` 继承到子 agent 工具调用（`DisableHookInherit` 可关）；
+    `FileChanged` 是会话级监听，不随子 agent。UI 仍只显示主智能体的 hook 卡片/等待态。
+12. **Python/Node 脚本与 `binDir`。** `command` 经 `/bin/sh -c` 执行，可直接写
+    `python3 .go-code/hooks/check.py`、`node .go-code/hooks/check.mjs`；stdin 仍是 JSON
+    payload、stdout 仍是可选 JSON、环境变量契约不变。解释器不在全局 PATH 时，handler 的
+    `binDir` 会**前置**到子进程 PATH（留空 = 全局 PATH；支持绝对、`~/`、相对项目根）。
+    只前置不替换：hook 里的 `git`/`gofmt` 等仍走全局 PATH。
+
 ## 6. Verification map
 
 | Change | Run |
@@ -196,6 +266,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 产物视图布局 / 主题 / LRU | `npm run e2e:platform-layout:native`, `npm run e2e:platform-lru:native`, `npm run e2e:platform-real:native` |
 | Skills 分发 / 退役 | `go test ./desktop/bridge/ -run 'Skill|Sync|Retire'` |
 | Provider 价源 / 端点自报价 | `go test ./desktop/bridge/ -run 'Price|ListModels' && go test ./provider/ -run 'Catalog|Price'` |
+| Hooks（超时/async/回注/热配置/等待态/v3+v4 事件） | `go test ./hooks/... && go test ./session/ -run 'Hook|SessionEnd|StopFailure|Notification|Permission|FileWatch|UserPrompt' && go test ./agents/ -run 'Hook\|PostToolUse\|PreToolUse\|Permission\|UserPrompt' && go test ./subagent/ -run 'Task' && go test ./desktop/bridge/ -run 'Hook'`, `cd desktop/app && npm run test:hook-rules && npm run test:signal-facts && npm run test:turn-layout && npm run test:turn-settle && npm run test:store` |
 | 价格编辑器（规则明细 / 1h 写入价口径） | `cd desktop/app && npm run test:price-rules && npm run e2e:price-rules` |
 | Artifact platform (Open Artifact) | `go test ./platform/... && go test ./desktop/bridge/ -run 'Platform'`, `cd desktop/app && npm run test:platform`, `npm run e2e:platform:native` (real daemon: `npm run e2e:platform-real:native`) |
 | Surface 插件工具（`scope: global` / `web.tool_api` / `/plugin:<id>`） | `go test ./desktop/bridge/ -run 'Surface\|Plugin'`, `cd desktop/app && npm run test:surface-index && npm run test:slash-ref && npm run e2e:mcp-ref` |

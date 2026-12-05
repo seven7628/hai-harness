@@ -567,9 +567,11 @@ export interface HookHandlerView {
   type?: string
   name?: string
   command?: string
-  timeout?: number // 秒；>=1000 视为毫秒（Qwen 兼容规则）；空 = 事件默认
-  async?: boolean
-  statusMessage?: string
+  binDir?: string // PATH 前缀（Python/Node 等解释器目录；空 = 全局 PATH）
+  timeout?: number // 秒；空 = 事件默认；上限 3600（v2：不再有 >=1000 当毫秒的启发式）
+  async?: boolean // 仅 Context 事件允许（Notification 恒异步；SessionEnd 不允许）
+  deliver?: string // none（默认）| context；仅 async 有意义
+  statusMessage?: string // 运行中提示（≤80 字符）
   failureMode?: string // fail_open（默认）| fail_closed
   additionalContextLimit?: number // 注入字节上限
   enabled?: boolean // 缺省 = 启用
@@ -662,6 +664,36 @@ export interface HooksInfo {
   legacyTrust?: string[]
   owners?: string[] // 已登记过确认的归属清单（诊断/展示）
   at?: number // 前端回填的取回时刻（保存/刷新后递增 → 详情面板据此把本地副本重同步为磁盘态）
+}
+
+// hooks_runs：执行日志的只读视图（最近执行 + 每条规则 p50/p95）。
+export interface HookRunView {
+  event: string
+  name?: string
+  status: string
+  durationMs: number
+  async?: boolean
+  timedOut?: boolean
+  exitCode?: number
+  injectedBytes?: number
+  at?: number
+  session?: string
+}
+export interface HookStatView {
+  name: string
+  count: number
+  p50Ms: number
+  p95Ms: number
+  timeouts: number
+  failures: number
+  lastAt?: number
+  lastStatus?: string
+  lastDurationMs?: number
+}
+export interface HooksRunsInfo {
+  path: string
+  runs: HookRunView[]
+  stats: HookStatView[]
 }
 
 // 插件（SettingsModal 插件 tab）：bridge plugin_list 返回（能力包状态/版本）
@@ -830,7 +862,7 @@ export type MsgBlock =
   | { kind: 'assistant'; id: number; text: string; streaming: boolean; model?: string; runId?: string; thinking: string; thinkMs?: number; ttftMs?: number; durMs?: number; agentDurMs?: number; agentEndTs?: number; thinkStart?: number; outputTokens?: number; reasoningTokens?: number; thinkingSummarized?: boolean; genMs?: number; ts?: number }
   // 工具块：nestedCalls = 编排型工具（codemode）脚本内的嵌套调用清单（外层结果自带，
   // 子调用**不生成**自己的工具块）；spillPath = 完整输出落盘路径（缺失时渲染层不显示该行）。
-  | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; status: 'running' | 'done'; taskId?: string; promoted?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number }
+  | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; status: 'running' | 'done'; taskId?: string; promoted?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number }
   // todos：该子 agent **自己**的待办清单（它是独立上下文，因此也是独立 TODO ——
   // 与会话级视图字段 SessionView.todos 互不相干，见 events.TodoSnapshot 的注释）。
   | { kind: 'agent'; id: number; runId: string; parentRunId?: string; parentTaskId?: string; label: string; status: AsyncTaskStatus; spawnedAt: number; taskId?: string; toolName?: string; ctxWindow?: number; durMs?: number; thinkMs?: number; usage: UsageAgg; items: AgentItem[]; todos?: TodoItem[]; itemsTrimmed?: number; historyOffset?: number; historyLoading?: boolean; historyError?: string; historyHasMore?: boolean; historyTotal?: number; taskResult?: string; taskError?: string; deliveredToMain?: boolean; retrying?: boolean; retryCount?: number; retryMax?: number; retryMessage?: string; compressing?: boolean; compressStartTs?: number; artifacts?: ArtifactItem[]; artifactsTruncated?: boolean; endKind?: string }
@@ -1192,7 +1224,7 @@ export type AgentItem =
   // 完整输出落盘路径（来源与语义见 lib/codemodeNested.ts；嵌套调用自身没有工具行）。
   // todos：todo_* 工具项那一刻**该子 agent 自己**的清单快照（历史计划卡定格显示，
   // 语义与主对话工具块的 todos 同源，但归属是它自己的卡片，不是会话清单）
-  | { kind: 'tool'; toolId: string; name: string; args?: string; status: 'running' | 'done' | 'error'; result?: string; errorInfo?: ToolErrorInfo; durMs?: number; startedAt?: number; taskId?: string; promoted?: boolean; diff?: Diff; images?: QueuedContent[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; todos?: TodoItem[]; liveTail?: string; liveSeq?: number; liveTotal?: number; runId?: string }
+  | { kind: 'tool'; toolId: string; name: string; args?: string; status: 'running' | 'done' | 'error'; result?: string; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; startedAt?: number; taskId?: string; promoted?: boolean; diff?: Diff; images?: QueuedContent[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; todos?: TodoItem[]; liveTail?: string; liveSeq?: number; liveTotal?: number; runId?: string }
   // user 子运行上下文里的一条用户/模型消息（来源见 events.AgentUserMessage）。
   // 它是**转录的一部分**（子会话里能看到「我对它说了什么」），不是任务结果。
   // historyIndex = 它在子任务 journal 全量历史里的条目序号（agent_history 分页才有）：
@@ -1334,6 +1366,10 @@ export interface SessionView {
   // 它在两个 llm 调用之间是 false；runEnded 说「这次运行交卷了没有」。
   // 判据见 lib/turnSettle.ts（含「为什么不能只靠 run 节点 status」）。
   runEnded: boolean
+  // activeHook 当前正在跑的非工具 hook（PreToolUse / UserPromptSubmit / SessionStart…）。
+  // 工具类 hook 挂在工具行的 hookRunning 上；这里只解决「没有工具行可挂」的等待归属 ——
+  // 否则 LivePanel 只能写 thinking，用户以为模型卡住。
+  activeHook?: { name: string; startedAt: number; timeoutMs?: number; callId?: string; dispatchId?: string; event?: string }
   aborted: boolean // 本次 run 已被用户中断（agent_end abort 置位；agent_start 复位）——chunk 防御
   reqBlock: Record<string, number> // 流式块归属（per-session，防跨会话 request_id 串）
   lastLLMBlockId?: number
@@ -2994,6 +3030,20 @@ let booting = false
 // 启动水合时登记活跃路径：仅其 list 响应允许「自动恢复最近会话 / 空则自动建首个会话」。
 // 主动添加/切换工作区不登记 → list 只并入列表，绝不偷偷建会话（新建会话是显式动作）。
 const recoverPaths = new Set<string>()
+// hookDispatchSeen：一次 hook 派发（可含多个并行 handler）只计一次阻塞时长。
+// 键 = session:dispatch_id；只在内存里（持久化口径由 bridge 的 hook_ms 负责）。
+const hookDispatchSeen = new Set<string>()
+// PreToolUse 的耗时先于 tool_run_start 到达：按 callId 暂存，工具块一建就补上。
+// 与 bridge reducer 的 pendingHookMs 同一判据（刷新后由 checkpoint 的 hook_ms 兜底）。
+const pendingHookMs = new Map<string, number>()
+const pendingHookStatus = new Map<string, string>()
+const takePendingHook = (toolId: string): { hookMs?: number; hookStatus?: string } => {
+  const ms = pendingHookMs.get(toolId)
+  const st = pendingHookStatus.get(toolId)
+  pendingHookMs.delete(toolId)
+  pendingHookStatus.delete(toolId)
+  return { ...(ms ? { hookMs: ms } : {}), ...(st ? { hookStatus: st } : {}) }
+}
 
 // —— 发送时创建会话（2026-08-16）：无活跃会话（新工作区 / 切工作区未选会话）时，首次 ask
 // 自动新建会话 —— 文本/附件入 firstAsks 缓冲 + 发 new_session；响应激活会话后统一 flush 进叙述。
@@ -3626,6 +3676,9 @@ export interface AppState {
   hooksInfo?: HooksInfo
   hooksLoading: boolean
   hooksSaving: boolean
+  // hooks 执行日志（bridge hooks_runs；详情页统计/最近执行）。
+  hooksRuns?: HooksRunsInfo
+  hooksRunsLoading: boolean
   plugins: PluginInfo[] // 插件清单 + 状态（plugin_list；SettingsModal 插件 tab）
   imConfig?: IMConfig // IM 集成配置（im_config_get；SettingsModal IM tab）
   imSchemas: IMGatewaySchema[] // IM 网关 Schema（im_schema_list；动态表单）
@@ -3828,6 +3881,7 @@ export interface AppState {
   fetchHooks(workspaces: string[]): void // hooks_list
   saveHooks(scope: 'user' | 'project', workspace: string | undefined, body: HookSectionView): Promise<{ ok: boolean; error?: string }> // hooks_set
   trustHooks(commands: string[], scope: string, owner?: string): Promise<{ ok: boolean; error?: string }> // hooks_trust（按归属）
+  fetchHooksRuns(limit?: number): void // hooks_runs（只读执行日志）
   fetchPlugins(): void // 插件清单 + 状态（plugin_list；SettingsModal 插件 tab）
   installPlugin(id: string): void // 受管安装组件（plugin_install）
   uninstallPlugin(id: string): void // 移除组件（plugin_uninstall）
@@ -6520,6 +6574,15 @@ export function dispatchEvent(raw: AnyEvent): void {
         }
         break
       }
+      // hooks_runs：执行日志（只读；详情页统计/最近执行）
+      if (t === 'hooks_runs') {
+        const info = d as unknown as HooksRunsInfo
+        setState({
+          hooksRuns: info && Array.isArray(info.runs) ? info : undefined,
+          hooksRunsLoading: false,
+        })
+        break
+      }
       // mcp_list：MCP 服务器清单 + 状态 + 配置层状态（SettingsModal MCP tab 数据源）
       if (t === 'mcp_list') {
         if (Array.isArray(d.servers)) setState({ mcpServers: d.servers as MCPServerInfo[], mcpSaving: false })
@@ -7574,6 +7637,7 @@ export function dispatchEvent(raw: AnyEvent): void {
       const reqId = raw.request_id ? String(raw.request_id) : undefined
       const startTs = evTs(raw) ?? Date.now() // 工具开始时刻（事件时间戳，结算 durMs 用，重放可重建）
       const startClient = Date.now() // 客户端接收时刻（实时时钟锚点：从「接收到 Start」起走，重放不虚高）
+      const hook0 = takePendingHook(toolId)
       // —— 嵌套子调用（parent_call_id 非空）**不生成独立工具行** ——
       // 设计文档 §17 第一条：编排型工具（codemode）脚本内发起的调用不是模型发起的工具调用，
       // 宿主必须吞掉带 parent 的事件（pi renderer.ts:69-94 的 `if (event.parentToolCallId) break`），
@@ -7597,11 +7661,11 @@ export function dispatchEvent(raw: AnyEvent): void {
                 const dup = b.items.some((it) => it.kind === 'tool' && it.toolId === toolId)
                 return dup
                   ? b
-                  : { ...b, items: [...b.items, { kind: 'tool', toolId, name, args, status: 'running', startedAt: startClient, ...(tid ? { taskId: tid } : {}), ...(runId ? { runId } : {}) } as AgentItem] }
+                  : { ...b, items: [...b.items, { kind: 'tool', toolId, name, args, status: 'running', startedAt: startClient, ...hook0, ...(tid ? { taskId: tid } : {}), ...(runId ? { runId } : {}) } as AgentItem] }
               })
             : dupMain
               ? v.blocks.map((b) => (b.kind === 'tool' && b.toolId === toolId ? { ...b, name, args, ...(tid ? { taskId: tid } : {}) } : b))
-              : [...v.blocks, { kind: 'tool', id: blockSeq++, toolId, name, args, status: 'running', startedAt: startClient, ...(tid ? { taskId: tid } : {}), ...(runId ? { parentRunId: runId } : {}), ...(reqId ? { requestId: reqId } : {}) }],
+              : [...v.blocks, { kind: 'tool', id: blockSeq++, toolId, name, args, status: 'running', startedAt: startClient, ...hook0, ...(tid ? { taskId: tid } : {}), ...(runId ? { parentRunId: runId } : {}), ...(reqId ? { requestId: reqId } : {}) }],
           toolStartTs: { ...v.toolStartTs, [toolId]: startTs },
           runNodes: runId
             ? (v.runNodes.some((n) => n.id === `tool-${toolId}`)
@@ -8718,6 +8782,10 @@ export function dispatchEvent(raw: AnyEvent): void {
           // 找不到归属的 agent_end（迟到的旧 run）不改结算位：否则会把**当前**在跑的
           // 主 run 画成已交卷（节点还在转，折叠行却变成 Worked）。
           ...(isSub ? {} : { runEnded: !endUnmatched || !hadRunningRoot }),
+          // hook 的「正在跑」头没有任何后续事件会兜底清：run_end 丢一条（旧 bridge /
+          // 断线重放）就会永远停在 running automation。主 run 收尾时它一定已经结束
+          //（Stop hook 在 AgentEnd 之前派发），所以在这里兜底。子 run 不动主会话的头。
+          ...(isSub || (endUnmatched && hadRunningRoot) ? {} : { activeHook: undefined }),
           runNodes,
           blocks,
           // 只在真的动了窗口外卡片时写回（无改动时是同引用，别制造无意义的 diff）
@@ -8836,6 +8904,9 @@ export function dispatchEvent(raw: AnyEvent): void {
         const upd = setView(s, sid, {
           ...v,
           runEnded: true,
+          // 运行失败后不会再有 hook_run_end（会话已收尾）—— 清掉等待头，别让界面
+          // 停在「running automation」上。
+          activeHook: undefined,
           runNodes: sync.nodes,
           ...(sync.agentDetached !== detachedNow ? { agentDetached: sync.agentDetached } : {}),
           blocks: upsertErrorAt(v, frozen, `（运行失败）${msg}`, undefined, at),
@@ -8855,6 +8926,149 @@ export function dispatchEvent(raw: AnyEvent): void {
     // ---- 「Small signals」的四类宿主提示（设计 v2 §11）------------------------
     // 这几个事件此前在 store 里**完全没有 case**：落 default 静默丢弃，于是屏幕上
     // 什么都不发生 —— 而设计里它们正是「转录不会莫名安静」的那句说明。
+    // ---- hook 生命周期（v2）：运行态/耗时挂到工具行 ----
+    // 事件契约见 docs/HOOKS_RUNTIME_V2_2026-12-04.md §8。run_start 只在 >200ms 发，
+    // 所以短 hook 不会闪；run_end 每次都发（统计/去重都靠它）。
+    case 'hook_run_start': {
+      // 本期只做主智能体：子 agent 的 hook 事件带 agent_task_id（ToolContext.TaskId），
+      // 不进主会话的等待态/工具行 —— 否则主 agent 在等子 agent 时，界面会谎报
+      // 「主智能体正在跑某条自动化」。事件契约保留，未来接子会话 UI 时再消费。
+      if (raw.agent_task_id) break
+      const sid = getSid(raw, getState().activeSessionId)
+      const callId = String(raw.call_id || '')
+      // async 不阻塞回合：不能画成「正在等它」（否则 LivePanel 会谎报等待）。
+      // callId 为空 = 非工具 hook（UserPromptSubmit / SessionStart / Stop）：
+      // 没有工具行可挂，但仍要设 activeHook（LivePanel / 输入框据此说「在等谁」）。
+      if (raw.async) break
+      const label = String(raw.status_message || raw.name || 'hook')
+      const startedAt = evTs(raw) ?? Date.now()
+      const timeoutMs = Number(raw.timeout_ms) || undefined
+      const dispatchId = String(raw.dispatch_id || '') || undefined
+      setState((st) => {
+        const v = st.views[sid] ?? emptyView()
+        let hit = false
+        const blocks = v.blocks.map((b) => {
+          if (b.kind !== 'tool' || b.toolId !== callId) return b
+          hit = true
+          return {
+            ...b,
+            hookRunning: label,
+            hookStartedAt: startedAt,
+            ...(timeoutMs ? { hookTimeoutMs: timeoutMs } : {}),
+          }
+        })
+        const activeHook = {
+          name: label,
+          startedAt,
+          ...(timeoutMs ? { timeoutMs } : {}),
+          ...(callId ? { callId } : {}),
+          ...(dispatchId ? { dispatchId } : {}),
+          ...(raw.event ? { event: String(raw.event) } : {}),
+        }
+        return setView(st, sid, { ...v, blocks: hit ? blocks : v.blocks, activeHook })
+      })
+      break
+    }
+    case 'hook_run_end': {
+      // 子 agent 的结束不得清掉主智能体的等待头（call_id 可能复用）。
+      if (raw.agent_task_id) break
+      const sid = getSid(raw, getState().activeSessionId)
+      const callId = String(raw.call_id || '')
+      const endDispatch = String(raw.dispatch_id || '')
+      // 非工具 hook 的结束也要清 activeHook（LivePanel 的「running automation」）。
+      setState((st) => {
+        const v = st.views[sid]
+        const h = v?.activeHook
+        if (!v || !h) return st
+        const same = (endDispatch && h.dispatchId === endDispatch) ||
+          (callId && h.callId === callId) ||
+          (!endDispatch && !callId && (!h.callId || h.callId === ''))
+        if (!same) return st
+        return setView(st, sid, { ...v, activeHook: undefined })
+      })
+      if (!callId) {
+        // 非工具事件（SessionStart / Stop / PreCompact）：没有工具行可挂。
+        // 只有 ≥1s 才留一行信号 —— 否则每次会话开始都多一行噪音。
+        const durationMs = Number(raw.duration_ms) || 0
+        if (durationMs >= 1000) {
+          const fact: SignalFact = {
+            sig: 'hook',
+            etype: 'hook_run',
+            phase: 'done',
+            durationMs,
+            ...(raw.name ? { name: String(raw.name) } : {}),
+            ...(raw.status ? { status: String(raw.status) } : {}),
+          }
+          setState((st) => {
+            const v = st.views[sid] ?? emptyView()
+            return setView(st, sid, {
+              ...v,
+              ...signalToOwner(v, runIdOf(raw), fact, afterRunNow(v), evTs(raw)),
+            })
+          })
+        }
+        break
+      }
+      const dispatchId = String(raw.dispatch_id || '')
+      const isAsync = Boolean(raw.async)
+      const wallMs = Number(raw.dispatch_wall_ms) || Number(raw.duration_ms) || 0
+      const key = `${sid}:${dispatchId}`
+      // async 不阻塞回合；DispatchWallMs=0。同一派发的并行 handler 只加一次。
+      const first = !isAsync && (!dispatchId || !hookDispatchSeen.has(key))
+      if (first && dispatchId) {
+        if (hookDispatchSeen.size > 4096) hookDispatchSeen.clear()
+        hookDispatchSeen.add(key)
+      }
+      setState((st) => {
+        const v = st.views[sid] ?? emptyView()
+        let hit = false
+        const blocks = v.blocks.map((b) => {
+          if (b.kind !== 'tool' || b.toolId !== callId) return b
+          hit = true
+          return {
+            ...b,
+            hookRunning: undefined,
+            hookStartedAt: undefined,
+            hookTimeoutMs: undefined,
+            hookStatus: String(raw.status || ''),
+            ...(first && wallMs > 0 ? { hookMs: (b.hookMs ?? 0) + wallMs } : {}),
+          }
+        })
+        if (!hit) {
+          // PreToolUse 先于 tool_run_start：暂存，块出现时补（同一派发只计一次）。
+          if (first && wallMs > 0) pendingHookMs.set(callId, (pendingHookMs.get(callId) ?? 0) + wallMs)
+          const status = String(raw.status || '')
+          if (status) pendingHookStatus.set(callId, status)
+          return st
+        }
+        return setView(st, sid, { ...v, blocks })
+      })
+      break
+    }
+    case 'hook_result': {
+      // 子 agent 的异步回注结果不进主转录的信号行（投递仍发生在子会话上下文里）。
+      if (raw.agent_task_id) break
+      const sid = getSid(raw, getState().activeSessionId)
+      const phase = String(raw.phase || '')
+      if (!phase) break
+      const fact: SignalFact = {
+        sig: 'hook',
+        etype: 'hook_result',
+        phase,
+        ...(raw.name ? { name: String(raw.name) } : {}),
+        ...(raw.duration_ms ? { durationMs: Number(raw.duration_ms) } : {}),
+        ...(raw.status ? { status: String(raw.status) } : {}),
+        ...(raw.reason ? { reason: String(raw.reason) } : {}),
+      }
+      setState((st) => {
+        const v = st.views[sid] ?? emptyView()
+        return setView(st, sid, {
+          ...v,
+          ...signalToOwner(v, runIdOf(raw), fact, afterRunNow(v), evTs(raw)),
+        })
+      })
+      break
+    }
     case 'tool_hook_warning': {
       const sid = getSid(raw, getState().activeSessionId)
       const message = String(raw.message || '')
@@ -8989,6 +9203,7 @@ export function dispatchEvent(raw: AnyEvent): void {
               evTs(raw),
             ),
             runEnded: true, // 关闭后不可能再有 AgentEnd：结算位必须落地，否则永远停在 Working
+            activeHook: undefined, // 同理：关闭后不会再有 hook_run_end
           },
           { bridgeStatus: 'idle' },
         )
@@ -10774,6 +10989,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   mcpProjectsLoading: false,
   mcpProjectSaving: false,
   hooksInfo: undefined,
+  hooksRuns: undefined,
+  hooksRunsLoading: false,
   hooksLoading: false,
   hooksSaving: false,
   plugins: [],
@@ -12614,6 +12831,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
       })
     })
+  },
+  fetchHooksRuns: (limit = 200) => {
+    set({ hooksRunsLoading: true })
+    send({ type: 'hooks_runs', payload: { limit } })
   },
   trustHooks: (commands: string[], scope: string, owner?: string) => {
     const o = String(owner ?? '').trim()

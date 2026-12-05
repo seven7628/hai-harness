@@ -238,6 +238,17 @@ type Block struct {
 	HostOps   *core.HostOps `json:"host_ops,omitempty"`
 	StartedAt int64         `json:"started_at,omitempty"`
 
+	// —— hook（v2，2026-12）：自动化规则在该工具调用上的耗时/运行态 ——
+	//
+	// HookMs 只计**同步阻塞**时间（async 的 DispatchWallMs=0，不计入回合总时长）：
+	// 它回答的是「这一轮有多少时间花在等 hook 上」。运行中（HookRunning 非空）
+	// UI 显示「gofmt…」，结束后显示 `hook +85ms` chip。
+	HookMs        int64  `json:"hook_ms,omitempty"`
+	HookRunning   string `json:"hook_running,omitempty"` // 非空 = 正在跑（statusMessage / name）
+	HookStartedAt int64  `json:"hook_started_at,omitempty"`
+	HookTimeoutMs int64  `json:"hook_timeout_ms,omitempty"`
+	HookStatus    string `json:"hook_status,omitempty"` // timeout | error | blocked | ok | cancelled
+
 	// Settled 是内部结算标记（不序列化）：assistant 块收到 llm_end / tool 块收到
 	// tool_end 后置 true。归一化悬空态时据此区分「已结算但无正文」（纯工具调用轮）
 	// 与「真悬空」（llm_start 无 llm_end 的中断残留）——前者不得标成已中断。
@@ -725,6 +736,13 @@ type ViewReducer struct {
 	compressEndSeen   map[string]bool
 	commandResultSeen map[string]bool
 	userInputsSeen    map[string]bool
+	// hookDispatchSeen 一次派发只计一次 DispatchWallMs（并行 handler 共用同一个值）。
+	// 只在内存里用于回合汇总；重启后由 hook_run_end 的 duration_ms 退化累加。
+	hookDispatchSeen map[string]struct{}
+	// pendingHookMs PreToolUse 的耗时先于 ToolStart 到达：按 callId 暂存，
+	// 工具块一出现就补上（否则「工具还没开始」的那段耗时永远丢了）。
+	pendingHookMs     map[string]int64
+	pendingHookStatus map[string]string
 
 	// chunk 聚合（仅相邻同 key 合并；非 chunk 事件先 flush）
 	chunk *chunkAgg
@@ -821,6 +839,9 @@ func newReducer(seq, clearGeneration uint64) *ViewReducer {
 		compressEndSeen:   map[string]bool{},
 		commandResultSeen: map[string]bool{},
 		userInputsSeen:    map[string]bool{},
+		hookDispatchSeen:  map[string]struct{}{},
+		pendingHookMs:     map[string]int64{},
+		pendingHookStatus: map[string]string{},
 		reqState:          map[string]*reqState{},
 		agentBlockID:      map[string]uint64{},
 		toolBlockID:       map[string]uint64{},
@@ -1769,6 +1790,9 @@ func (r *ViewReducer) restore(cp *Checkpoint, takeOwnership bool) error {
 	r.compressEndSeen = map[string]bool{}
 	r.commandResultSeen = map[string]bool{}
 	r.userInputsSeen = map[string]bool{}
+	r.hookDispatchSeen = map[string]struct{}{}
+	r.pendingHookMs = map[string]int64{}
+	r.pendingHookStatus = map[string]string{}
 	r.reqState = map[string]*reqState{}
 	r.agentBlockID = map[string]uint64{}
 	// agentRunIdx **要重建**（agentBlockID 不重建，见上）：恢复后的旧 agent 卡片
@@ -1958,6 +1982,13 @@ func (r *ViewReducer) applyLocked(ev events.Event, meta EventMeta) {
 		r.applyUserInputsConsumedLocked(e)
 	case *events.SessionRunError:
 		r.applySessionRunErrorLocked(e)
+	case *events.HookRunStart:
+		r.applyHookStartLocked(e)
+	case *events.HookRunEnd:
+		r.applyHookEndLocked(e)
+	case *events.HookResult:
+		// 异步投递状态：前端 signal 行消费；不进稳定视图（没有对应的块）。
+		r.flushChunkLocked()
 	case *events.ToolHookWarning:
 		r.flushChunkLocked() // 已知事件：警告仅审计，不进稳定视图
 	case *events.SessionPersistError, *events.SessionBudgetExceeded, *events.SessionClosed:
@@ -2642,9 +2673,15 @@ func (r *ViewReducer) applyToolStartLocked(e *events.ToolStart) {
 	}
 	bid = r.nextBlockID()
 	r.toolBlockID[e.Id] = bid
+	// PreToolUse 的 hook 耗时先于 ToolStart 到达（pendingHookMs）：块一建就补上。
+	hookMs := r.pendingHookMs[e.Id]
+	hookStatus := r.pendingHookStatus[e.Id]
+	delete(r.pendingHookMs, e.Id)
+	delete(r.pendingHookStatus, e.Id)
 	r.blocks = append(r.blocks, Block{
 		Kind: blockKindTool, ID: bid, ToolID: e.Id, Name: e.Name, Args: e.Arguments,
 		Status: statusRunning, StartedAt: millis(ts), TaskID: e.TaskId,
+		HookMs: hookMs, HookStatus: hookStatus,
 		// 归属键：工具块也要能自己说清「我是哪次运行的哪一轮调用的」。
 		// 缺了它们，前端只能靠相邻性猜轮次（一次运行里 N 轮 LLM 的同名工具分不开）。
 		RunID: e.RunId, RequestID: e.RequestId,
@@ -2657,6 +2694,102 @@ func (r *ViewReducer) applyToolStartLocked(e *events.ToolStart) {
 			Args: e.Arguments, StartedAt: millis(ts), TaskID: e.TaskId,
 		})
 	}
+}
+
+// applyHookStartLocked 一条 hook 开始（>200ms 才发）：挂到对应工具行的运行态。
+// 非工具事件（SessionStart/Stop/PreCompact）没有工具行，P1 先不进稳定视图 ——
+// 它们的耗时进 hook_result/设置统计，不编造一个假的行。
+func (r *ViewReducer) applyHookStartLocked(e *events.HookRunStart) {
+	r.flushChunkLocked()
+	// 本期只做主智能体：子 agent 的 hook 事件带 agent_task_id（ToolContext.TaskId）。
+	// 子 agent 的工具行不在主视图里，挂上去只会是「找不到块」；store 也会忽略这些
+	// 事件（见 useAppStore 的 hook_run_start）。事件契约保留，未来接子会话 UI 再消费。
+	if e.AgentTaskId != "" {
+		return
+	}
+	// async 不阻塞回合：不能画成「正在等它」。
+	if e.Async || e.CallId == "" {
+		return
+	}
+	idx := r.findBlockLocked(r.toolBlockID[e.CallId])
+	if idx < 0 || r.blocks[idx].Kind != blockKindTool {
+		return
+	}
+	b := r.blocks[idx]
+	label := e.StatusMessage
+	if label == "" {
+		label = e.Name
+	}
+	b.HookRunning = label
+	b.HookStartedAt = millis(e.StartedAt)
+	b.HookTimeoutMs = e.TimeoutMs
+	r.blocks[idx] = b
+	r.markBlockDirty(b.ID)
+}
+
+// applyHookEndLocked 一条 hook 结束：清运行态、累计同步阻塞时长（DispatchWallMs
+// 按 DispatchId 去重，并行 handler 不重复计；async 的 DispatchWallMs=0 不计入）。
+func (r *ViewReducer) applyHookEndLocked(e *events.HookRunEnd) {
+	r.flushChunkLocked()
+	// 子 agent 的耗时不得记到主视图的 pendingHookMs（call_id 可能复用），
+	// 也不得挂到主会话的工具行 —— 与 store 的忽略口径一致。
+	if e.AgentTaskId != "" {
+		return
+	}
+	if e.CallId == "" {
+		return
+	}
+	idx := r.findBlockLocked(r.toolBlockID[e.CallId])
+	if idx < 0 || r.blocks[idx].Kind != blockKindTool {
+		if !e.Async {
+			wall := e.DispatchWallMs
+			if wall <= 0 {
+				wall = e.DurationMs
+			}
+			if e.DispatchId == "" {
+				r.pendingHookMs[e.CallId] += wall
+			} else if _, seen := r.hookDispatchSeen[e.DispatchId]; !seen {
+				if len(r.hookDispatchSeen) > 8192 {
+					r.hookDispatchSeen = map[string]struct{}{}
+				}
+				r.hookDispatchSeen[e.DispatchId] = struct{}{}
+				r.pendingHookMs[e.CallId] += wall
+			}
+		}
+		if e.Status != "" {
+			if len(r.pendingHookStatus) > 4096 {
+				r.pendingHookStatus = map[string]string{}
+			}
+			r.pendingHookStatus[e.CallId] = e.Status
+		}
+		return
+	}
+	b := r.blocks[idx]
+	b.HookRunning = ""
+	b.HookStartedAt = 0
+	b.HookTimeoutMs = 0
+	if e.Status != "" {
+		b.HookStatus = e.Status
+	}
+	if !e.Async {
+		wall := e.DispatchWallMs
+		if wall <= 0 {
+			wall = e.DurationMs // 旧 bridge 没有 dispatch_wall_ms：退化为本条耗时
+		}
+		if e.DispatchId == "" {
+			b.HookMs += wall
+		} else if _, seen := r.hookDispatchSeen[e.DispatchId]; !seen {
+			if len(r.hookDispatchSeen) > 8192 {
+				r.hookDispatchSeen = map[string]struct{}{}
+				r.pendingHookMs = map[string]int64{}
+				r.pendingHookStatus = map[string]string{} // 防无界：只在内存里做去重
+			}
+			r.hookDispatchSeen[e.DispatchId] = struct{}{}
+			b.HookMs += wall
+		}
+	}
+	r.blocks[idx] = b
+	r.markBlockDirty(b.ID)
 }
 
 // applyToolResponseLocked 结算工具调用：结果/错误/diff/时长/终态。

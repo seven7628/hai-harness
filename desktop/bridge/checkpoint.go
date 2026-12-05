@@ -794,6 +794,15 @@ func parseLegacyEvent(line string) (events.Event, error) {
 	case events.ToolHookWarningType:
 		var e events.ToolHookWarning
 		return &e, json.Unmarshal([]byte(line), &e)
+	case events.HookRunStartType:
+		var e events.HookRunStart
+		return &e, json.Unmarshal([]byte(line), &e)
+	case events.HookRunEndType:
+		var e events.HookRunEnd
+		return &e, json.Unmarshal([]byte(line), &e)
+	case events.HookResultType:
+		var e events.HookResult
+		return &e, json.Unmarshal([]byte(line), &e)
 	case events.AskUserQuestionType:
 		var e events.AskUserQuestion
 		return &e, json.Unmarshal([]byte(line), &e)

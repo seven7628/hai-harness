@@ -2018,3 +2018,20 @@ html[data-skin='runtime'] .tool-row .tool-ctl {
   min-width: 0;
   flex: none;
 }
+
+/* hook 耗时 chip（v2）：与「后台运行中」同族，但只表达时间，不表达状态。
+   运行中用 --ochre（还在等）；失败/超时也赭色（不抢错误的 --crimson —— 工具本身没失败）。 */
+.tool-hook {
+  font-size: 10.5px;
+  letter-spacing: 0.01em;
+  padding: 1px 6px;
+  border-radius: 5px;
+  white-space: nowrap;
+  color: var(--ink-3);
+  background: color-mix(in srgb, var(--ink-3) 10%, transparent);
+}
+.tool-hook.running,
+.tool-hook.bad {
+  color: var(--ochre);
+  background: color-mix(in srgb, var(--ochre) 14%, transparent);
+}

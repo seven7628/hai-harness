@@ -342,6 +342,12 @@ type bridgeSession struct {
 	// skill_capability.go）。宿主 UI 与 skills 命令读它，**不重算** —— 重算会让
 	// 「面板显示可用的技能」与「loop 实际注入的清单」变成两个事实源。
 	skillCaps *skills.Capabilities
+	// hookDisp 本会话长期持有的 hooks 派发器（v2，2026-12）。
+	//
+	// 为什么不是每次 hooks_set 重建：Dispatcher 是在途 async hook 的回调归属
+	//（结果要回到这个会话），重建会把旧 Dispatcher 的异步结果变成孤儿。
+	// 配置变更走 Dispatcher.SetConfig（下一次派发生效），本字段不变。
+	hookDisp *hooks.Dispatcher
 	// providerExplicit 本会话 Provider 是否由用户显式指定（switch_model 携带 provider /
 	// 新会话 UI 指定）。true 时 rebuildAll 不再按模型名全局字母序重解析归属——
 	// 避免「glm-5.3-flash 同时存在于 opencode+zhipu 时被字母序改写到 opencode」
@@ -2465,13 +2471,14 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	// 闭包捕获变量本身，首次 Run 前 bs 已赋值，告警才能经 bs.emit 到达 UI。
 	warnHook := func(name, message string) { bs.warnHook(name, message) }
 	hookOpt := session.WithHooks(nil)
+	var hookDisp *hooks.Dispatcher
 	if ws.kind == runtimeHubAgent || ws.kind == runtimePlugin || ws.kind == runtimeArtifact {
 		// 插件虚拟 Project 与 Hub 同规（09 §4.3 第 1 点）：插件 home 是**插件自己**
 		// 可写的目录，把它当 WorkspaceDir 就等于「插件写 hooks.json、宿主执行命令」。
 		// 产物会话（P0-08）同规：产物根是产物源码目录，不是工作区，不读项目 hooks。
-		hookOpt = m.hooksOptionUser(wsPath, id, warnHook)
+		hookOpt, hookDisp = m.hooksOptionUser(wsPath, id, warnHook)
 	} else {
-		hookOpt = m.hooksOption(wsPath, id, warnHook)
+		hookOpt, hookDisp = m.hooksOption(wsPath, id, warnHook)
 	}
 	s, err = session.NewSession(id, loop, store,
 		// 启用 HITL 审批并设置等待窗口：与提问窗口同值（30 分钟上限）。
@@ -2502,7 +2509,9 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	}
 	startupLog("A6.NewSession", nsStart)
 	ctx, cancel := context.WithCancel(context.Background())
-	bs = &bridgeSession{id: id, wd: wd, eng: eng, runtime: ws, s: s, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }}
+	bs = &bridgeSession{id: id, wd: wd, eng: eng, runtime: ws, s: s, hookDisp: hookDisp, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }}
+	// hooks 可观测/异步结果出口（bs 已赋值：observer 走 bs.emit，sink 走宿主回注）。
+	m.attachHookRuntime(bs, hookDisp)
 	bs.hubInterrupt = func() { bs.s.Interrupt() }
 	bs.hubNeed = func(e events.Event) { m.recordHubNeed(bs, e) }
 	bs.hubExpireNeeds = func() { m.scheduleHubExpire(bs) }
@@ -4798,6 +4807,9 @@ func (m *manager) dispatch(c command) {
 		// 即刻生效：信任判定在每次派发时查共享的信任库实例，不需要重建会话。
 		m.handleHooksTrust(c)
 
+	case CmdHooksRuns: // 只读执行日志：最近执行 + 每条规则的 p50/p95/超时数
+		m.handleHooksRuns(c)
+
 	case "plugin_list", "plugin_install", "plugin_uninstall", "plugin_enable", "plugin_disable":
 		// 插件命令（通用，按 id 寻址）：插件列表/受管安装/卸载/启用/禁用（Browser Use 首个实例）
 		m.handlePluginCommand(c)
@@ -5410,6 +5422,10 @@ func stopSession(bs *bridgeSession) {
 		_ = bs.s.Shutdown(ctx)
 		cancel()
 		bs.cancel()
+	}
+	// 会话关闭：取消在途 async hook（结果不再回注；journal 记 cancelled）。
+	if bs.hookDisp != nil {
+		bs.hookDisp.Close()
 	}
 	if bs.coord != nil {
 		<-bs.coord.done // 等待剩余 checkpoint commit 完成（drain）

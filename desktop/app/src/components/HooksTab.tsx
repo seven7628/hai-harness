@@ -16,6 +16,16 @@ import { DetailHead, FlagRow, SourceCard, Switch } from './SettingsGroups'
 import { ownerValid } from '../lib/owner'
 import Sel from './Sel'
 import { realProjects } from '../lib/pluginProjects'
+import {
+  ASYNC_EVENTS,
+  HOOK_EVENTS,
+  MAX_STATUS_MESSAGE,
+  MAX_TIMEOUT_SECONDS,
+  behaviorKey,
+  defaultTimeout,
+  normalizeMode,
+  validateHookInput,
+} from '../lib/hookRules'
 
 // ─── 钩子设置页（2026-09-21 新增：全局 × 项目两级 + 二级详情面板）───
 //
@@ -26,9 +36,6 @@ import { realProjects } from '../lib/pluginProjects'
 // 写盘：用户级 → ~/.go-code/settings.json 的 hooks 段；项目级 → {ws}/.go-code/hooks.json（bridge hooks_set）。
 // 生效：下一次 Run（Session.SetHooks 热替换）；信任与总闸状态在每条钩子上显式标注，不静默隐藏。
 // 契约详见 docs/MCP_HOOKS_SETTINGS_PANEL_2026-09-21.md。
-
-// 事件固定顺序（会话开始 → 用户输入 → 工具 → 压缩 → 回合结束）：与 hooks.Anchors 一致。
-const HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolBatch', 'PreCompact', 'Stop'] as const
 
 // hookCount 一个 hooks 段里的钩子总数（分组卡片副标题「N 个钩子」）。
 function hookCount(body?: HookSectionView): number {
@@ -185,6 +192,9 @@ function HooksDetail({
   // 归属非法/缺失时**禁止**点确认：服务端会拒绝（不写全局），但不该让用户点了才看到错误
   const ownerOk = ownerValid(String(src.owner ?? ''))
   const saving = useAppStore((s) => s.hooksSaving)
+  const runs = useAppStore((s) => s.hooksRuns)
+  const runsLoading = useAppStore((s) => s.hooksRunsLoading)
+  const fetchHooksRuns = useAppStore((s) => s.fetchHooksRuns)
   const workspace = scopeKind === 'project' ? src.workspace : undefined
   // 本地可编辑副本：保存成功后 store 回拉（hooksInfo 变化）→ 以磁盘为准重同步
   const [body, setBody] = useState<HookSectionView>(src.body ?? {})
@@ -198,6 +208,10 @@ function HooksDetail({
   useEffect(() => {
     setBody(src.body ?? {})
   }, [src.path, src.workspace, rev]) // eslint-disable-line react-hooks/exhaustive-deps
+  // 执行日志（只读）：详情页打开时取一次；保存/切换来源后由 rev 变化触发回拉。
+  useEffect(() => {
+    fetchHooksRuns(200)
+  }, [fetchHooksRuns, rev])
 
   // commit 改一处 → 立即写盘（写盘即热应用：下一次 Run 生效）；失败保留本地态并提示
   const commit = async (next: HookSectionView) => {
@@ -233,16 +247,24 @@ function HooksDetail({
       return
     }
     const timeout = form.timeout.trim() ? Number(form.timeout) : 0
-    if (!Number.isFinite(timeout) || timeout < 0) {
-      setErr(t('hook.errTimeout'))
+    const bad = validateHookInput(timeout, form.statusMessage, form.ev)
+    if (bad) {
+      setErr(t(bad.key).replace('{n}', String(bad.n ?? '')))
       return
     }
+    // 服务端会拒绝非法组合；这里先收口，避免用户点了保存才看到错误。
+    const mode = normalizeMode(form.ev, form.async, form.deliver)
+    const asyncOn = mode.async
     const next: HookHandlerView = {
       type: 'command',
       ...(form.name.trim() ? { name: form.name.trim() } : {}),
       command,
+      // 始终带上（空 = undefined）：编辑时清空 binDir 必须覆盖旧值，而不是被 merged 保留。
+      binDir: form.binDir.trim() || undefined,
       ...(timeout ? { timeout } : {}),
-      ...(form.async ? { async: true } : {}),
+      ...(asyncOn ? { async: true } : {}),
+      ...(asyncOn && mode.deliver === 'context' ? { deliver: 'context' } : {}),
+      ...(form.statusMessage.trim() ? { statusMessage: form.statusMessage.trim() } : {}),
       ...(form.failureMode !== 'fail_open' ? { failureMode: form.failureMode } : {}),
     }
     const matcher = form.matcher.trim()
@@ -282,6 +304,10 @@ function HooksDetail({
   const failOptions = [
     { value: 'fail_open', label: 'fail_open', hint: t('hook.fail.open.hint') },
     { value: 'fail_closed', label: 'fail_closed', hint: t('hook.fail.closed.hint') },
+  ]
+  const deliverOptions = [
+    { value: 'none', label: t('hook.deliver.none') },
+    { value: 'context', label: t('hook.deliver.context') },
   ]
 
   return (
@@ -366,7 +392,7 @@ function HooksDetail({
       <div className="src-sec">{t('hook.list.title')}</div>
       {editable && (
         <div className="mcp-head">
-          <button className="btn primary" onClick={() => setForm({ ev: 'PreToolUse', gi: null, hi: null, matcher: '', name: '', command: '', timeout: '', async: false, failureMode: 'fail_open' })}>
+          <button className="btn primary" onClick={() => setForm({ ev: 'PreToolUse', gi: null, hi: null, matcher: '', name: '', command: '', binDir: '', timeout: '', async: false, deliver: 'none', statusMessage: '', failureMode: 'fail_open' })}>
             {t('hook.add')}
           </button>
         </div>
@@ -375,7 +401,15 @@ function HooksDetail({
         <div className="mcp-form mcp-form-add">
           <div className="set-row">
             <div className="set-label">{t('hook.event')}</div>
-            <Sel value={form.ev} options={evOptions} onChange={(v) => setForm((f) => (f ? { ...f, ev: v } : f))} />
+            <Sel
+              value={form.ev}
+              options={evOptions}
+              onChange={(v) => setForm((f) => (f ? {
+                ...f, ev: v,
+                // 切到不支持异步的事件：清掉组合，避免保存时被服务端拒绝
+                ...normalizeMode(v, f.async, f.deliver),
+              } : f))}
+            />
           </div>
           <div className="set-row">
             <div className="set-label">{t('hook.matcher')}</div>
@@ -390,11 +424,21 @@ function HooksDetail({
             <div className="set-label">{t('hook.command')}</div>
             <input
               className="prov-input" value={form.command} spellCheck={false}
-              placeholder="/path/to/hook.sh"
+              placeholder="python3 .go-code/hooks/check.py"
               aria-label="hook command"
               onChange={(e) => setForm((f) => (f ? { ...f, command: e.target.value } : f))}
             />
           </div>
+          <div className="set-row">
+            <div className="set-label">{t('hook.binDir')}</div>
+            <input
+              className="prov-input" value={form.binDir} spellCheck={false}
+              placeholder={t('hook.binDir.ph')}
+              aria-label="hook bin directory"
+              onChange={(e) => setForm((f) => (f ? { ...f, binDir: e.target.value } : f))}
+            />
+          </div>
+          <p className="set-desc">{t('hook.binDir.desc')}</p>
           <div className="set-row">
             <div className="set-label">{t('hook.name')}</div>
             <input
@@ -405,24 +449,52 @@ function HooksDetail({
             />
           </div>
           <div className="set-row">
+            <div className="set-label">{t('hook.statusMessage')}</div>
+            <input
+              className="prov-input" value={form.statusMessage} spellCheck={false}
+              maxLength={MAX_STATUS_MESSAGE}
+              placeholder={t('hook.statusMessage.ph')}
+              aria-label="hook status message"
+              onChange={(e) => setForm((f) => (f ? { ...f, statusMessage: e.target.value } : f))}
+            />
+          </div>
+          <div className="set-row">
             <div className="set-label">{t('hook.timeout')}</div>
             <input
               className="prov-input" value={form.timeout} spellCheck={false} inputMode="numeric"
-              placeholder={t('hook.timeout.ph')}
+              placeholder={`${t('hook.timeout.ph')} · ${defaultTimeout(form.ev)}s`}
               aria-label="hook timeout"
               onChange={(e) => setForm((f) => (f ? { ...f, timeout: e.target.value.replace(/[^0-9.]/g, '') } : f))}
             />
           </div>
+          <p className="set-desc">{t('hook.timeout.note').replace('{n}', String(MAX_TIMEOUT_SECONDS))}</p>
           <div className="set-row">
             <div className="set-label">{t('hook.failureMode')}</div>
             <Sel value={form.failureMode} options={failOptions} onChange={(v) => setForm((f) => (f ? { ...f, failureMode: v } : f))} />
           </div>
-          <FlagRow
-            label={t('hook.async')}
-            desc={t('hook.async.desc')}
-            on={form.async}
-            onChange={(v) => setForm((f) => (f ? { ...f, async: v } : f))}
-          />
+          {ASYNC_EVENTS.has(form.ev) ? (
+            <>
+              <FlagRow
+                label={t('hook.async')}
+                desc={t('hook.async.desc')}
+                on={form.async}
+                onChange={(v) => setForm((f) => (f ? { ...f, async: v, ...(v ? {} : { deliver: 'none' as const }) } : f))}
+              />
+              {form.async && (
+                <div className="set-row">
+                  <div className="set-label">{t('hook.deliver')}</div>
+                  <Sel
+                    value={form.deliver}
+                    options={deliverOptions}
+                    onChange={(v) => setForm((f) => (f ? { ...f, deliver: v as 'none' | 'context' } : f))}
+                  />
+                </div>
+              )}
+              {form.async && <p className="set-desc">{t('hook.deliver.desc')}</p>}
+            </>
+          ) : (
+            <p className="set-desc">{t('hook.async.unsupported')}</p>
+          )}
           <div className="mcp-form-btns">
             <button className="btn primary" onClick={submitForm}>{t('mcp.save')}</button>
             <button className="btn" onClick={() => setForm(null)}>{t('mcp.cancel')}</button>
@@ -456,13 +528,16 @@ function HooksDetail({
                   const key = `${ev}#${gi}#${hi}`
                   const st = handlerState(h, scopeKind, info.effective, trust)
                   const label = h.name?.trim() || t('hook.item').replace('{n}', String(hi + 1))
-                  const timeout = h.timeout ? (h.timeout >= 1000 ? `${h.timeout} ms` : `${h.timeout} ${t('hook.seconds')}`) : t('hook.timeout.default')
+                  const timeout = h.timeout
+                    ? `${h.timeout} ${t('hook.seconds')}`
+                    : `${t('hook.timeout.default')} · ${defaultTimeout(ev)}${t('hook.seconds')}`
                   return (
                     <div className={`hook-item ${st.on ? '' : 'off'}`} key={key}>
                       <div className="hook-item-h">
                         <button type="button" className="hook-item-name" onClick={() => setOpen(open === key ? null : key)} title={h.command}>
                           {label}
                         </button>
+                        {st.on && <span className="hook-badge">{t(behaviorKey(ev, h))}</span>}
                         {!st.on && st.reason && <span className="hook-badge" title={t(st.reason)}>{t(st.reason)}</span>}
                         <span className="grow" />
                         {scopeKind === 'project' && !st.on && (trust[h.command ?? ''] ?? 'untrusted') !== 'trusted' && editable && h.command && (
@@ -472,7 +547,7 @@ function HooksDetail({
                           <>
                             <button
                               className="btn"
-                              onClick={() => setForm({ ev, gi, hi, matcher: g.matcher ?? '', name: h.name ?? '', command: h.command ?? '', timeout: h.timeout ? String(h.timeout) : '', async: Boolean(h.async), failureMode: h.failureMode ?? 'fail_open' })}
+                              onClick={() => setForm({ ev, gi, hi, matcher: g.matcher ?? '', name: h.name ?? '', command: h.command ?? '', binDir: h.binDir ?? '', timeout: h.timeout ? String(h.timeout) : '', async: Boolean(h.async), deliver: h.deliver === 'context' ? 'context' : 'none', statusMessage: h.statusMessage ?? '', failureMode: h.failureMode ?? 'fail_open' })}
                             >
                               {t('mcp.edit')}
                             </button>
@@ -492,6 +567,12 @@ function HooksDetail({
                             <span className="hook-k">{t('hook.command')}</span>
                             <span className="hook-v mono">{h.command ?? '—'}</span>
                           </div>
+                          {h.binDir && (
+                            <div className="hook-kv">
+                              <span className="hook-k">{t('hook.binDir')}</span>
+                              <span className="hook-v mono">{h.binDir}</span>
+                            </div>
+                          )}
                           <div className="hook-kv">
                             <span className="hook-k">{t('hook.timeout')}</span>
                             <span className="hook-v">{timeout}</span>
@@ -502,10 +583,22 @@ function HooksDetail({
                               <span className="hook-v mono">{g.matcher}</span>
                             </div>
                           )}
+                          {h.statusMessage && (
+                            <div className="hook-kv">
+                              <span className="hook-k">{t('hook.statusMessage')}</span>
+                              <span className="hook-v">{h.statusMessage}</span>
+                            </div>
+                          )}
                           {h.async && (
                             <div className="hook-kv">
                               <span className="hook-k">{t('hook.async')}</span>
                               <span className="hook-v">{t('settings.on')}</span>
+                            </div>
+                          )}
+                          {h.async && (
+                            <div className="hook-kv">
+                              <span className="hook-k">{t('hook.deliver')}</span>
+                              <span className="hook-v">{h.deliver === 'context' ? t('hook.deliver.context') : t('hook.deliver.none')}</span>
                             </div>
                           )}
                           {h.failureMode && h.failureMode !== 'fail_open' && (
@@ -572,6 +665,41 @@ function HooksDetail({
         )
       })}
 
+      <div className="src-sec">{t('hook.runs.title')}</div>
+      {runsLoading && !runs ? (
+        <p className="set-placeholder">{t('hook.runs.loading')}</p>
+      ) : !runs || runs.stats.length === 0 ? (
+        <p className="set-placeholder">{t('hook.runs.empty')}</p>
+      ) : (
+        <>
+          {runs.stats.map((s) => (
+            <div className="hook-kv" key={s.name}>
+              <span className="hook-k mono">{s.name}</span>
+              <span className="hook-v">
+                {t('hook.runs.stat')
+                  .replace('{n}', String(s.count))
+                  .replace('{p50}', `${s.p50Ms}ms`)
+                  .replace('{p95}', `${s.p95Ms}ms`)}
+                {s.timeouts ? ` · ${t('hook.runs.timeouts').replace('{n}', String(s.timeouts))}` : ''}
+                {s.failures ? ` · ${t('hook.runs.failures').replace('{n}', String(s.failures))}` : ''}
+              </span>
+            </div>
+          ))}
+          <details className="hook-runs">
+            <summary>{t('hook.runs.recent')}</summary>
+            {runs.runs.slice(0, 20).map((r, i) => (
+              <div className="hook-kv" key={`${r.at ?? 0}-${i}`}>
+                <span className="hook-k mono">{r.name || '—'} · {r.event}</span>
+                <span className="hook-v">
+                  {r.status} · {r.durationMs}ms
+                  {r.at ? ` · ${new Date(r.at).toLocaleTimeString()}` : ''}
+                </span>
+              </div>
+            ))}
+          </details>
+        </>
+      )}
+
       {info.warnings.length > 0 && (
         <div className="hook-note warn">
           <div>{t('hook.warnings')}</div>
@@ -594,7 +722,10 @@ type HookForm = {
   matcher: string
   name: string
   command: string
+  binDir: string
   timeout: string
   async: boolean
+  deliver: 'none' | 'context'
+  statusMessage: string
   failureMode: string
 }

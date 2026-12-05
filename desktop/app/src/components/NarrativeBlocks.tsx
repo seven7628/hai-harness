@@ -67,6 +67,10 @@ export interface ToolRowData {
   liveTail?: string
   /** 已累计输出字节数（真值，尾巴只是窗口） */
   liveTotal?: number
+  /** hook（v2）：本工具调用上的自动化耗时/运行态（Pre/PostToolUse） */
+  hookMs?: number
+  hookRunning?: string
+  hookStatus?: string
   /** 主对话块 id（React key / 定位用；AgentItem 没有） */
   id?: number
 }
@@ -368,6 +372,16 @@ export const ToolRow = memo(function ToolRow({ b, host = 'main' }: { b: ToolRowD
             </button>
           )}
           {b.status === 'running' && !isCodemode && <span className="run">…</span>}
+          {/* hook（v2）：运行中先说 hook 名；结束后 ≥100ms 才出 chip（短 hook 不添噪音）。 */}
+          {b.hookRunning ? (
+            <span className="tool-hook running" title={t('tool.hook.running')}>
+              {b.hookRunning}…
+            </span>
+          ) : (b.hookMs ?? 0) >= 100 ? (
+            <span className={`tool-hook ${b.hookStatus === 'timeout' || b.hookStatus === 'error' ? 'bad' : ''}`} title={t('tool.hook.ms')}>
+              hook +{fmtMs(b.hookMs)}
+            </span>
+          ) : null}
           {/* 度量列：+a −b / N lines / N hits / N files / x.x KB —— 算不出就不画 */}
           {metric ? (
             <span className="m">

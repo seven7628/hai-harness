@@ -627,6 +627,10 @@ func TestHubHooksSetDisableHotAppliesToDMSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	disp := bs.hookDisp
+	if disp == nil {
+		t.Fatal("precondition: dispatcher should be attached")
+	}
 	if h := bs.s.Hooks(); h == nil || h.Stop == nil {
 		t.Fatalf("precondition: Stop hook should be wired, got %+v", h)
 	}
@@ -640,6 +644,10 @@ func TestHubHooksSetDisableHotAppliesToDMSession(t *testing.T) {
 	p404aHooksSet(t, m, buf, 4, map[string]any{"disableAllHooks": true})
 	if h := bs.s.Hooks(); h != nil {
 		t.Fatalf("disableAllHooks did not hot-apply to the existing Hub DM session: %+v", h)
+	}
+	// v2：配置清空只换 Config，Dispatcher 本体保留 —— 在途 async 结果还要回到这个会话。
+	if bs.hookDisp != disp {
+		t.Fatal("reload must reuse the same dispatcher (in-flight async results)")
 	}
 	p404aSendDM(t, m, buf, 5, 4, p, "run after disable")
 	if payloads := p404aReadPayloads(t, marker); len(payloads) != 1 {

@@ -60,6 +60,22 @@ func (a *AgentLoop) executeCommand(ac *AgentContext, opts *RunOptions, m core.Me
 		})
 	}
 
+	// v4 UserPromptExpansion：命令展开前。只做主智能体（命令由 Session 执行）；
+	// block 时命令不生效，原因经 CommandResult 回到用户/模型。
+	if opts != nil && opts.UserPromptExpansion != nil {
+		res, _ := callUserPromptExpansion(opts.UserPromptExpansion, ac.ctx, events.UserPromptExpansionContext{
+			RunId: ac.RunId, CommandName: name, CommandArgs: args, CommandSource: commandSource(name),
+		})
+		if res.Block {
+			reason := strings.TrimSpace(res.Reason)
+			if reason == "" {
+				reason = "command expansion blocked by hook"
+			}
+			emit("", reason)
+			return core.Message{}, false
+		}
+	}
+
 	switch name {
 	case "compact":
 		if a.cfg.Compressor == nil {
@@ -134,4 +150,14 @@ func parseCommand(m core.Message) (name, args string) {
 	}
 	name, args, _ = strings.Cut(raw, "\n")
 	return
+}
+
+// commandSource 命令来源（UserPromptExpansion 的 command_source 字段）。
+func commandSource(name string) string {
+	switch name {
+	case "compact", "clear", "skills":
+		return "builtin"
+	default:
+		return "custom"
+	}
 }

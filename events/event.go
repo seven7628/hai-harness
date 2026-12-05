@@ -41,6 +41,11 @@ const (
 
 	CommandResultType   EventType = "command_result"
 	ToolHookWarningType EventType = "tool_hook_warning"
+	// hook 生命周期（v2，2026-12）：执行耗时与实时状态。
+	HookRunStartType EventType = "hook_run_start"
+	HookRunEndType   EventType = "hook_run_end"
+	// HookResultType 异步 hook 结果的投递状态（queued / delivered / dropped / notify）。
+	HookResultType      EventType = "hook_result"
 	AskUserQuestionType EventType = "ask_user_question"
 
 	TaskStartedType EventType = "task_started"

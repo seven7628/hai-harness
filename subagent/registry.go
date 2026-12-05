@@ -596,8 +596,11 @@ func (r *Registry) waitCtx() context.Context {
 
 // StartOptions 后台任务启动参数（结构化，避免 Start* 方法签名继续膨胀）。
 type StartOptions struct {
-	ToolName  string
-	Name      string
+	ToolName string
+	Name     string
+	// TaskID 调用方预生成的 id（v4 TaskCreated hook 在启动前需要 task_id）。
+	// 空 = 由 Registry 生成；非空时必须唯一。
+	TaskID    string
 	OnStarted func(taskID string) // 任务登记后、goroutine 启动前同步回调（TaskStarted 占位契约）
 	// Slots 本任务使用的并发槽池（nil = Registry 主池）。宿主可注入独立池
 	// （如 Registry.AuxSlots()）让不同工具族互不饿死。
@@ -677,7 +680,18 @@ func (r *Registry) start(parent context.Context, o StartOptions, run func(contex
 	if err != nil {
 		return nil, err
 	}
-	id := newTaskID()
+	id := o.TaskID
+	if id == "" {
+		id = newTaskID()
+	}
+	// 预生成 id 的唯一性检查（正常 newTaskID 极低碰撞；调用方显式给 id 时更要守住）。
+	r.mu.Lock()
+	_, exists := r.tasks[id]
+	r.mu.Unlock()
+	if exists {
+		release()
+		return nil, fmt.Errorf("duplicate task id %q", id)
+	}
 	// journal 路径构造期解析（此处才拿得到生成 id）；失败降级为空（不落盘、任务照跑）
 	outputFile := ""
 	if o.JournalPath != nil {

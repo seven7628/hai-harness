@@ -367,7 +367,7 @@ const MOCK_TRUNCATED = new Set(['huge.html'])
 
 // —— mock 命令校验（与真 bridge 同规则：拒绝式失败，返回中文原因；null = 通过）——
 // 放在模块级而非类内：纯函数、无状态，mock 里被 dispatch 直接调用。
-const MOCK_HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolBatch', 'PreCompact', 'Stop']
+const MOCK_HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PostToolBatch', 'PreCompact', 'PostCompact', 'Stop', 'StopFailure', 'Notification', 'SessionEnd', 'PermissionRequest', 'PermissionDenied', 'TaskCreated', 'TaskCompleted', 'UserPromptExpansion', 'FileChanged']
 
 export function validateMockMCPServers(servers: Record<string, MCPServerCfg>): string | null {
   for (const [name, c] of Object.entries(servers)) {
@@ -389,7 +389,8 @@ export function validateMockHooks(body: HookSectionView): string | null {
     if (!MOCK_HOOK_EVENTS.includes(ev)) return `未知事件 ${ev}`
     for (const g of groups ?? []) {
       const m = g.matcher?.trim()
-      if (m && !/^[A-Za-z0-9_\-|,]+$/.test(m)) {
+      // FileChanged 的 matcher 是字面文件名，不是正则；`data[1].json` 不能被当成非法正则。
+      if (m && ev !== 'FileChanged' && !/^[A-Za-z0-9_\-|,]+$/.test(m)) {
         try {
           new RegExp(m)
         } catch {

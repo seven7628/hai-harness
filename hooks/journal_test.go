@@ -101,3 +101,20 @@ func TestNewJournalEmptyPathIsNilAndSafe(t *testing.T) {
 	}
 	j.Append(HookRun{Name: "x"}) // 不应 panic
 }
+
+// TestReadJournalLegacyDurationMs v2 之前的 journal 行用 Go 字段名（DurationMs），
+// 新结构按 duration_ms 解码时必须兼容，否则历史耗时全变 0。
+func TestReadJournalLegacyDurationMs(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "legacy.jsonl")
+	line := `{"Event":"PostToolUse","Name":"gofmt","Status":"ok","DurationMs":123}` + "\n"
+	if err := os.WriteFile(p, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := ReadJournal(p, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].DurationMs != 123 || runs[0].Name != "gofmt" {
+		t.Fatalf("legacy decode = %+v", runs)
+	}
+}

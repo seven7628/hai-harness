@@ -215,10 +215,13 @@ const (
 	// 校验同 mcp_set；有运行态 → 立即 reloadMCP 热应用，无 → 写盘即生效（下次打开读取）。
 	CmdMCPProjectSet Command = "mcp_project_set"
 	// CmdHooksList / CmdHooksSet / CmdHooksTrust 钩子面板三件套（见 hooks_commands.go）：
-	// 来源汇总（不创建运行态）/ 写某一层（严格校验 + 热替换，下一次 Run 生效）/ 记录信任（即刻生效）。
-	CmdHooksList       Command = "hooks_list"
-	CmdHooksSet        Command = "hooks_set"
-	CmdHooksTrust      Command = "hooks_trust"
+	// 来源汇总（不创建运行态）/ 写某一层（严格校验 + 热替换，下一次派发生效）/ 记录信任（即刻生效）。
+	CmdHooksList  Command = "hooks_list"
+	CmdHooksSet   Command = "hooks_set"
+	CmdHooksTrust Command = "hooks_trust"
+	// CmdHooksRuns 只读执行日志（~/.go-code/hooks-runs.jsonl）：最近执行 + 每条规则的分位数。
+	// 不创建运行态（同 hooks_list）。
+	CmdHooksRuns       Command = "hooks_runs"
 	CmdPluginList      Command = "plugin_list"
 	CmdPluginInstall   Command = "plugin_install"
 	CmdPluginUninstall Command = "plugin_uninstall"

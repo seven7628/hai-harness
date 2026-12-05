@@ -22,8 +22,48 @@ All notable changes to this project are documented here. The format follows
   and install hints cover Linux paths; the terminal resolves the login shell via `getent` /
   `/etc/passwd` and uses Linux PATH/locale defaults.
 
+- **Hooks runtime v2.** Timeouts align with Claude Code (600s for command hooks, 30s for
+  `UserPromptSubmit`, hard cap 3600s) with per-rule overrides; `async` is allowed on context events
+  only and can opt into `deliver: "context"`; async results are queued back into the conversation as
+  system reminders (next LLM round, or next turn when idle) and never wake the session; config
+  changes apply on the **next dispatch** without rebuilding the dispatcher. New `hook_run_start` /
+  `hook_run_end` / `hook_result` events feed the live "running automation" label, tool-row `hook
+  +85ms` chips, `WorkFold` hook totals, and the settings page's p50/p95 stats via `hooks_runs`.
+  `SessionStart` / `UserPromptSubmit` run before the first LLM call, so a head-only Working panel
+  now reports them instead of leaving the message looking stuck; it is backed by `activeHook` and
+  is cleared on `agent_end` / `session_run_error` / `session_closed` even if a `hook_run_end` is
+  lost. Hook attribution is **main agent only**: events carrying `agent_task_id` are ignored by the
+  UI and the bridge reducer.
+- **Hook events v3.** Five more Claude-style events with native signals: `PostToolUseFailure`
+  (inject a fix hint into the failed tool result), `StopFailure` (run failed on an API/model error;
+  abort does not fire), `SessionEnd` (session shutdown; 1.5s default budget, 60s per-rule cap),
+  `PostCompact` (after successful compaction) and `Notification` (approval / question prompts;
+  forced async so it never blocks the event path).
+- **Hook events v4.** Six more events: `PermissionRequest` (allow/deny a call that would otherwise
+  prompt a human, or `ask` to fall through), `PermissionDenied` (observe hook / mode / user denials),
+  `TaskCreated` / `TaskCompleted` (background SubAgent tasks only — not TODO items; created can be
+  cancelled, completed can be rejected so the task ends `failed`), `UserPromptExpansion` (block a
+  command before it expands) and `FileChanged` (literal workspace file names, forced async).
+  `PermissionRequest` runs only where approval would actually be requested: `auto` / `all-pass`
+  never run it, hard blocks are never widened, and `MandatoryApproval` still bypasses every hook.
+  `events.Approver` gained optional, additive protocols (`DecidedApprover`,
+  `ApprovalDeniedError`); existing approvers and approval events are unchanged. Hook payloads now
+  include Claude-compatible `tool_use_id`; `Stop` now includes `last_assistant_message`.
+- **Python / Node hook commands and per-rule `binDir`.** Hook `command` already runs through
+  `/bin/sh -c`, so `python3 .go-code/hooks/check.py` and `node .go-code/hooks/check.mjs` work as
+  ordinary commands. A handler can now set `binDir` (absolute, `~/`, or project-relative) to
+  **prepend** that directory to the child `PATH`, so a venv/custom interpreter resolves first
+  without losing the global PATH for `git`/`gofmt`/system tools. Empty `binDir` keeps the old
+  global-PATH behaviour.
+
 ### Changed
 
+- **`PostToolUse` now fires only after a successful tool call.** Failures go to the new
+  `PostToolUseFailure` event (Claude-compatible split); configs that used `PostToolUse` for
+  failure notifications should move to the new event. Failure injection appends context to the
+  result; it cannot replace the result.
+- **Hooks `timeout` is always seconds.** The old `>=1000 → milliseconds` heuristic is gone. Configs
+  written with millisecond values are warned about at load and rejected by `hooks_set` above 3600.
 - **Bash exit codes no longer mark the tool call as failed.** `is_error` now means the tool
   invocation itself failed (timeout, cancellation, tool-level error); a command's exit code — and a
   failing stage inside a pipeline (`go test … | tail`) — is reported as a result through
@@ -44,12 +84,16 @@ All notable changes to this project are documented here. The format follows
 
 - **`agent.context_budget_tokens` 上下文软上限。** 模型窗口 1M 不等于每轮都该发 1M：
   长 agent 任务会在 200k+ 停留，而订阅套餐按输入 token 计额度（缓存读也计数）。
-  `windowForIn` 现在取 `min(模型窗口, budget)`，压缩触发线随之下降；未配置时行为不变。
-  **MiniMax Token Plan 默认 128k**（压缩在 ~102k 触发），需要 1M 的用户显式写
-  `context_budget_tokens` 即可放宽。
+  `windowForIn` 取 `min(模型窗口, budget)`，压缩触发线随之下降。**只认用户显式配置**：
+  不写 = 模型真实窗口（1M 模型就是 1M），没有任何按 Provider 的内置默认值 ——
+  否则 UI 里的「1.0M」与状态栏分母（128k）对不上，看起来就是能力被偷偷砍了。
 
 ### Fixed
 
+- **Hook commands now run with the project directory as cwd.** They previously inherited the bridge
+  process's working directory, so relative paths in a hook (`gofmt ./...`, `cat .env`) could read or
+  write the wrong tree. `GOCODE_PROJECT_DIR` is still exported with the same value; a missing project
+  directory falls back to the host cwd instead of failing every hook.
 - **工具 schema 不再随 cwd 变化（前缀缓存），并整体精简 47%。** bash / read_file /
   write_file / edit_file / grep / glob 的描述曾拼「Working directory: <当前目录>」，
   模型每次 `cd` 都会改变 tools 字节；tools 是缓存前缀第一段，实测一次 cd 就把

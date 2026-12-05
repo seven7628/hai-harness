@@ -73,3 +73,29 @@ export function resolveRunState(a: {
   if (a.own) return { ended: !a.own.live, startedAt: a.own.startedAt, runId: a.own.runId }
   return { ended: a.mainEnded, startedAt: a.mainStartedAt, runId: a.mainRunId }
 }
+/**
+ * 还没有任何「工作块」可挂时，hook 的等待要不要自己画一个 Working 头。
+ *
+ * SessionStart / UserPromptSubmit 在**第一次 LLM 调用之前**跑：此刻 blocks 里只有用户
+ * 刚发出去的那句话，turn.running 还是 false、workBody 为空 → liveWindow 为 null，
+ * Narrative 不渲染任何 Working 面板。hook 慢几秒（脚本、网络）用户看到的就是
+ * 「消息发出去了，什么都没发生」—— 与卡死无法区分。
+ *
+ * 判据只在渲染层用，抽成纯函数是为了单测：activeHook 只对**主智能体当前会话**注入
+ * （store 里 async 不设 activeHook；子会话页不消费它）。
+ * - isLast：只有最后一轮可能是「刚发出去、还没开始跑」的那一轮；
+ * - hasPanel：已经有 live 盒（工具行/正文在长）时不重复画第二个头；
+ * - waiting：审批/提问时头部已经是 Waiting，hook 的「在等自动化」不该盖掉它；
+ * - multiRun：多段盒子自己按 run 渲染，避免在段外多一个无归属的头。
+ */
+export function hookOnlyLive(a: {
+  activeHook?: { event?: string } | null
+  isLast: boolean
+  waiting?: 'approval' | 'input' | null
+  hasPanel: boolean
+  multiRun?: boolean
+}): boolean {
+  if (!a.activeHook) return false
+  if (!a.isLast || a.waiting || a.hasPanel || a.multiRun) return false
+  return true
+}

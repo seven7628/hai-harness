@@ -69,8 +69,8 @@ var (
 	groupKnownKeys = map[string]bool{"matcher": true, "hooks": true}
 
 	handlerKnownKeys = map[string]bool{
-		"type": true, "name": true, "command": true, "timeout": true, "async": true,
-		"statusMessage": true, "failureMode": true, "additionalContextLimit": true, "enabled": true,
+		"type": true, "name": true, "command": true, "binDir": true, "timeout": true, "async": true,
+		"deliver": true, "statusMessage": true, "failureMode": true, "additionalContextLimit": true, "enabled": true,
 	}
 )
 
@@ -281,7 +281,8 @@ func validateSection(in *Section) (*Section, error) {
 
 	for _, name := range sortedEventNames(s.Events) {
 		groups := s.Events[name]
-		if _, ok := Anchors[Event(name)]; !ok {
+		anchor, ok := Anchors[Event(name)]
+		if !ok {
 			return nil, fmt.Errorf("未知事件 %s（支持 %s）", name, strings.Join(anchorNames(), " / "))
 		}
 		keptGroups := make([]Group, 0, len(groups))
@@ -300,9 +301,37 @@ func validateSection(in *Section) (*Section, error) {
 				if h.Timeout < 0 {
 					return nil, fmt.Errorf("%s：超时不能为负数（%v）", where, h.Timeout)
 				}
+				if h.Timeout > maxTimeoutSeconds {
+					return nil, fmt.Errorf("%s：超时 %v 秒超过上限 %d 秒（timeout 一律按秒；旧版把 >=1000 当毫秒，请改成秒）",
+						where, h.Timeout, maxTimeoutSeconds)
+				}
+				if name == string(EventSessionEnd) && h.Timeout > sessionEndMaxTimeoutSeconds {
+					return nil, fmt.Errorf("%s：SessionEnd 超时最多 %d 秒（会话关闭不能被清理脚本挂住）",
+						where, sessionEndMaxTimeoutSeconds)
+				}
+				// async / deliver 的合法性由事件 Authority 决定，保存时就拒绝 ——
+				// 运行期才降级会让用户以为「我已经配成异步了」。
+				if h.Async && !anchor.AsyncAllowed {
+					return nil, fmt.Errorf("%s：%s 不支持异步执行（只有 %s 支持）",
+						where, name, asyncEventNames())
+				}
+				h.Deliver = normalizeDeliver(h.Deliver)
+				if h.Deliver == "?" {
+					return nil, fmt.Errorf("%s：deliver 只能是 none / context", where)
+				}
+				if h.Deliver != "" && !h.Async {
+					return nil, fmt.Errorf("%s：deliver 需要同时打开 async", where)
+				}
+				if h.Deliver == DeliverContext && !anchor.CanInject {
+					return nil, fmt.Errorf("%s：%s 不支持把结果注入对话", where, name)
+				}
+				if n := len([]rune(h.StatusMessage)); n > maxStatusMessageRunes {
+					return nil, fmt.Errorf("%s：statusMessage 最多 %d 个字符（当前 %d）", where, maxStatusMessageRunes, n)
+				}
 				if strings.TrimSpace(h.Command) == "" {
 					return nil, fmt.Errorf("%s：命令不能为空", where)
 				}
+				h.BinDir = strings.TrimSpace(h.BinDir)
 				if strings.TrimSpace(h.Type) == "" {
 					h.Type = "command" // 写入统一显式化（读入时空 = command，两者等价）
 				}
@@ -327,6 +356,11 @@ func validateSection(in *Section) (*Section, error) {
 // 只有"正则"档需要编译校验 —— 前两档不编译（与运行期 matches 的判定口径一致）。
 func validateMatcher(event string, index int, matcher string) error {
 	m := strings.TrimSpace(matcher)
+	if a, ok := Anchors[Event(event)]; ok && a.MatcherField == MatchFile {
+		// FileChanged 的 matcher 是字面文件名，不是正则；任何非空字符串都合法
+		//（`data[1].json` 这种文件名不能被 regexp.Compile 误杀）。
+		return nil
+	}
 	if m == "" || m == "*" || m == ".*" || alnum.MatchString(m) {
 		return nil
 	}
@@ -555,6 +589,18 @@ func anchorNames() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// asyncEventNames 支持 async 的事件（固定顺序，错误信息可复现）。
+func asyncEventNames() string {
+	order := []Event{EventSessionStart, EventPostToolUse, EventPostToolBatch}
+	var out []string
+	for _, ev := range order {
+		if a, ok := Anchors[ev]; ok && a.AsyncAllowed {
+			out = append(out, string(ev))
+		}
+	}
+	return strings.Join(out, " / ")
 }
 
 // sortedEventNames 事件名的确定顺序（map 遍历随机 → 校验/写盘报错要可复现）。

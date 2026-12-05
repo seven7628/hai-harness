@@ -107,7 +107,7 @@ func TestHooksListSources(t *testing.T) {
 					hookGroup("bash", userCmd, nil),
 					hookGroup("[unclosed", "/hooks/bad-regex.sh", nil), // 非法正则 → Load 告警
 				},
-				"Notification": []any{hookGroup("", "/hooks/future.sh", nil)}, // 未知事件
+				"FutureEvent": []any{hookGroup("", "/hooks/future.sh", nil)}, // 未知事件
 			},
 			"thirdPartyKey": 1,
 		},
@@ -167,7 +167,7 @@ func TestHooksListSources(t *testing.T) {
 	if len(eventsOf(body, "PreToolUse")) != 2 {
 		t.Fatalf("user body 事件未回读: %v", body)
 	}
-	if evs, _ := body["events"].(map[string]any); evs["Notification"] != nil {
+	if evs, _ := body["events"].(map[string]any); evs["FutureEvent"] != nil {
 		t.Fatalf("未知事件不该进可编辑模型: %v", evs)
 	}
 

@@ -965,11 +965,28 @@ type RunOptions struct {
 	PostToolBatch events.PostToolBatchHook
 	PreCompact    events.PreCompactHook
 
+	// v4 审批闸门：由 Session 包装进 Approver；子 agent 通过 ToolContext.Approver
+	// 继承同一个包装，不需要再复制一份（避免 hook 双跑）。
+	PermissionRequest events.PermissionRequestHook
+	PermissionDenied  events.PermissionDeniedHook
+
+	// v4 后台子 agent 任务生命周期（只有 SubAgent 任务；不是 TODO）。
+	TaskCreated   events.TaskCreatedHook
+	TaskCompleted events.TaskCompletedHook
+
+	// v4 用户命令展开前（仅主智能体；命令由 Session 执行）。
+	UserPromptExpansion events.UserPromptExpansionHook
+
 	// 以下为 hooks 能力扩展（2026-09-20，见 docs/graft-integration/05-hooks-能力设计规范.md）。
 	// 全部为 nil 时行为与扩展前完全一致（向后兼容）：
 
-	// PostToolUse 每个工具结果落定后回调（逐工具粒度）：注入串追加到该结果文本尾部。
+	// PostToolUse 工具**成功**落定后回调（逐工具粒度）：注入串追加到该结果文本尾部。
+	// v3 起失败走 PostToolUseFailure（Claude 同义）；失败结果不再触发本钩子。
 	PostToolUse events.PostToolUseHook
+	// PostToolUseFailure 工具失败（IsError）后回调：注入串追加到失败结果，提供修复线索。
+	PostToolUseFailure events.PostToolUseFailureHook
+	// PostCompact 压缩成功后回调（输出忽略，用于观测/外部索引重建）。
+	PostCompact events.PostCompactHook
 	// Stop 收尾门控点（截断判定之前）：可要求"再跑一轮"（带上限，见 AgentContext.stopHookBlocks）。
 	Stop events.StopHook
 	// SystemExtra 每 Run 追加到系统提示词（**在 Mode.SystemHint 之前**）的额外内容。
@@ -2516,6 +2533,18 @@ func (a *AgentLoop) maybeCompact(ac *AgentContext, opts *RunOptions, forced bool
 		Timestamp:       time.Now(),
 		EventType:       events.CompressEndType,
 	})
+	// PostCompact（v3）：压缩成功后的观测点。输出忽略；panic 不拖垮运行。
+	if opts != nil && opts.PostCompact != nil {
+		trigger := "auto"
+		if forced {
+			trigger = "manual"
+		}
+		if panicked := callPostCompact(opts.PostCompact, ac.ctx, events.PostCompactContext{
+			RunId: ac.RunId, Trigger: trigger, CompactSummary: result.Summary,
+		}); panicked {
+			toolHookWarning(ac, "PostCompact", "hook panicked, ignored")
+		}
+	}
 }
 
 // estimator 压缩触发的 token 预估状态（值对象，AgentContext.est 持有）：
@@ -2651,6 +2680,9 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 	var seq, par []core.ToolCall
 	var blockedCalls []blockedCall       // 模式/hook 拒绝（IsError 回传，不走审批）
 	var blockedResults []core.ToolResult // 拒绝结果（调用方按 Id 回写，顺序无关）
+	// PreToolUse additionalContext（v2）：按 callID 暂存，执行后追加到该调用结果；
+	// 阻断时并入拒绝原因。模型下一轮能看到，与 Claude 语义对齐。
+	preContext := map[string]string{}
 	for _, c := range calls {
 		// C5 去重守卫（换键后的拦截条件）：键仍是 (工具名, 参数) 的 sha256，但命中要求
 		// **该键在紧邻的上一轮工具轮里也失败过**且其间无状态变更（清理规则保证后者）。
@@ -2695,6 +2727,9 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 			if panicked {
 				toolHookWarning(ac, "PreToolUse:"+c.Name, "hook panicked, treated as allow")
 			}
+			if res.AdditionalContext != "" {
+				preContext[c.Id] = res.AdditionalContext
+			}
 			switch res.Decision {
 			case events.ToolDecisionBlock:
 				reason := res.Reason
@@ -2725,9 +2760,16 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 	if len(blockedCalls) > 0 {
 		results := make([]core.ToolResult, 0, len(blockedCalls))
 		for _, b := range blockedCalls {
+			reason := b.reason
+			if ctxText := preContext[b.call.Id]; ctxText != "" {
+				if reason != "" {
+					reason += "\n\n"
+				}
+				reason += ctxText
+			}
 			results = append(results, core.ToolResult{
 				Id:      b.call.Id,
-				Result:  b.reason,
+				Result:  reason,
 				IsError: true,
 			})
 		}
@@ -2756,6 +2798,8 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 			PreToolUse:    opts.PreToolUse,
 			PostToolBatch: opts.PostToolBatch,
 			PreCompact:    opts.PreCompact,
+			TaskCreated:   opts.TaskCreated,
+			TaskCompleted: opts.TaskCompleted,
 		}
 		taskID = opts.TaskId // 本次运行的后台任务 id（空 = 主 Agent 运行）：子 agent 派子 agent时
 		// spawn 工具据此把孙任务结果投回本 loop 的 inbox，而非主会话（见 subagent.Tool.runBackground）
@@ -2832,6 +2876,16 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 	// next_action/fix 供拦截文案用），随后按状态变更清理（见 recordToolOutcomes 注释）。
 	// 位置与旧记录点一致（批末、回写前）：账本描述的是「这一轮工具执行发生了什么」。
 	recordToolOutcomes(ac, calls, results)
+	// PreToolUse additionalContext：追加到**执行过**的调用结果（模型的下一轮可见）。
+	// 放在账本之后：失败分类看的是原始结果，不被注入文案污染。
+	for i := range results {
+		if ctxText := preContext[results[i].Id]; ctxText != "" {
+			if results[i].Result != "" {
+				results[i].Result += "\n\n"
+			}
+			results[i].Result += ctxText
+		}
+	}
 	if len(blockedResults) > 0 {
 		results = append(blockedResults, results...)
 	}
@@ -2867,7 +2921,11 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 	// 位置在 PostToolBatch 之后：批级回调看到的是原始结果（其结果语义不变），注入只影响
 	// 回写上下文的内容。被拦下的调用（blockedResults，未真正执行）不派发 —— 与
 	// Claude Code 的 PostToolUse=「成功执行后」语义一致（失败/拒绝另有事件位）。
-	if opts != nil && opts.PostToolUse != nil {
+	// PostToolUse / PostToolUseFailure（v3 起按结果分流，对齐 Claude）：
+	//   - 成功 → PostToolUse（可注入/替换结果）；
+	//   - IsError → PostToolUseFailure（只注入修复线索，不替换结果）。
+	// 被拦下的调用（blockedResults，未真正执行）两者都不派发。
+	if opts != nil && (opts.PostToolUse != nil || opts.PostToolUseFailure != nil) {
 		blockedIDs := make(map[string]struct{}, len(blockedResults))
 		for _, r := range blockedResults {
 			blockedIDs[r.Id] = struct{}{}
@@ -2884,17 +2942,38 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 			if !ok {
 				continue // 无对应调用（引擎合成结果等）：不派发
 			}
-			res, panicked := callPostToolUse(opts.PostToolUse, ac.ctx, events.PostToolUseContext{
+			pc := events.PostToolUseContext{
 				Call:      c,
 				Arguments: c.Arguments,
 				Result:    results[i].Result,
 				IsError:   results[i].IsError,
-			})
+			}
+			if results[i].IsError {
+				if opts.PostToolUseFailure == nil {
+					continue
+				}
+				res, panicked := callPostToolUseFailure(opts.PostToolUseFailure, ac.ctx, pc)
+				if panicked {
+					toolHookWarning(ac, "PostToolUseFailure:"+c.Name, "hook panicked, injection skipped")
+					continue
+				}
+				if res.AdditionalContext != "" {
+					if results[i].Result != "" {
+						results[i].Result += "\n\n"
+					}
+					results[i].Result += res.AdditionalContext
+				}
+				continue
+			}
+			if opts.PostToolUse == nil {
+				continue
+			}
+			res, panicked := callPostToolUse(opts.PostToolUse, ac.ctx, pc)
 			if panicked {
 				toolHookWarning(ac, "PostToolUse:"+c.Name, "hook panicked, injection skipped")
 				continue
 			}
-			if res.ReplaceResult != "" && !results[i].IsError {
+			if res.ReplaceResult != "" {
 				results[i].Result = res.ReplaceResult
 			}
 			if res.AdditionalContext != "" {

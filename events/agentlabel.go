@@ -107,6 +107,13 @@ func StampAgentTaskID(ev Event, id string) {
 		e.AgentTaskId = id
 	case *MemoryActivity:
 		e.AgentTaskId = id
+	// —— hook 可观测性（v2）——
+	case *HookRunStart:
+		e.AgentTaskId = id
+	case *HookRunEnd:
+		e.AgentTaskId = id
+	case *HookResult:
+		e.AgentTaskId = id
 	}
 }
 

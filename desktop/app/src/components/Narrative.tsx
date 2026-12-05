@@ -21,6 +21,7 @@ import { Lane } from './runtime/lane/Lane'
 import { nestCards } from '../lib/nestedCards'
 import { LivePanel } from './runtime/turn/LivePanel'
 import { liveWindow } from './runtime/turn/liveWindow'
+import { hookOnlyLive } from '../lib/turnSettle'
 import { WorkBox } from './runtime/turn/WorkBox'
 import { FilesLine } from './runtime/turn/FilesLine'
 import { Signal } from './runtime/signals/Signal'
@@ -199,6 +200,15 @@ export default function Narrative({ viewSid, source, header, footer, density: de
   })
   // 等待用户：审批 / 提问。两者都是「运行暂停、等外部回应」，不是 AgentEnd。
   const waiting = useAppStore((s) => ((s.approvals?.length ?? 0) > 0 ? 'approval' : (s.questions?.length ?? 0) > 0 ? 'input' : null))
+  /* 主智能体的 hook 等待态（v2）。SessionStart / UserPromptSubmit 跑在第一次 LLM
+     调用之前：那时还没有任何工具行/正文，turn.running=false、liveWindow=null ——
+     不单独画一个头的话，用户只看到自己刚发出去的那句话，与卡死无法区分。
+     只在主转录消费：子会话页有自己的运行态（本仓库暂不支持子智能体的 hook 归属）。 */
+  const mainHook = useAppStore((s) => {
+    const sid = viewSid ?? s.activeSessionId
+    return sid ? s.views[sid]?.activeHook : undefined
+  })
+  const hookApplies = !viewSid && !source && !sourceKey && !runState
   // 产出卡的动作：预览 = 用户在文件栏点它的同一条路；Finder = workspace + 相对路径
   const openFile = useAppStore((s) => s.openFile)
   const workspace = useAppStore((s) => s.workspace)
@@ -1327,6 +1337,7 @@ export default function Narrative({ viewSid, source, header, footer, density: de
   const turnGlobals: readonly unknown[] = [
     lang, density, runEnded, waiting, workspace, openFile,
     turnMetrics, openTurns, livePages, animOn, runStartedAt, mainStartedAt, mainRunId, mainEnded, transcriptKey,
+    hookApplies ? mainHook : undefined,
   ]
   const sameList = (a: readonly unknown[], b: readonly unknown[]) => a.length === b.length && a.every((v, i) => v === b[i])
   const turnCache = turnCacheRef.current
@@ -1419,6 +1430,17 @@ export default function Narrative({ viewSid, source, header, footer, density: de
     /* live 盒只渲染尾部一页；更早的由盒内顶部「加载更早」按页补（见 liveWindow）。
        这是**渲染窗口**，不是信息边界：块都在内存里，点一下只是把窗口往前扩一页。 */
     const liveWin = !multiRun && concise && work && live ? liveWindow(liveBox, livePageOf(turn.key)) : null
+    /* hook 头：还没有 live 盒可说话时（刚发出第一句、hook 正在跑）单独给一行
+       「Working · running automation」。有 liveWin 时 LivePanel 自己会读 activeHook，
+       不能画第二个。判据在 lib/turnSettle.hookOnlyLive（纯函数，见单测）。 */
+    const hookHead = hookOnlyLive({
+      activeHook: hookApplies ? mainHook : undefined,
+      isLast,
+      waiting,
+      // 详细档没有 LivePanel，工作行直接铺在时间线上；有工作行时头部不必重复，
+      // 只有「刚发出、还什么都没跑」的等待才需要一个头。
+      hasPanel: Boolean(liveWin) || multiRun || (!concise && work),
+    })
     /* 输入全都没变 → 直接交回上一次的那几个元素（React 看到同一个元素对象、props 同一个，
        整棵子树 bailout，连 beginWork 都不进）。 */
     //
@@ -1608,7 +1630,10 @@ export default function Narrative({ viewSid, source, header, footer, density: de
       </div>
     )
     const hasArtifacts = turn.items.some((b) => b.kind === 'artifacts')
-    if (!body.length && !artRaw.length && !workItems.length && !work) { remember(); continue }
+    // hookHead 也算「这一轮有东西可画」：只有一句 user + 一个 SessionStart hook 时，
+    // body/work 都是空的，但那个「在等谁」的头必须出现（否则整轮被跳过，用户只看到
+    // 自己发出去的话，没有等待指示）。
+    if (!body.length && !artRaw.length && !workItems.length && !work && !hookHead) { remember(); continue }
     items.push(
       <div
         className="rt-turn"
@@ -1618,7 +1643,7 @@ export default function Narrative({ viewSid, source, header, footer, density: de
            content-visibility 只关在真正长高的那一段上 —— 关到所有 data-open 上等于
            把整条转录的离屏跳过全关掉（detailed 密度下每个轮都是 open，实测 420 块
            挂载：layout/style 160ms vs 旧皮肤 28ms）。 */
-        data-live={live ? '1' : undefined}
+        data-live={live || hookHead ? '1' : undefined}
         data-foot={usage.matched ? '1' : undefined}
         key={turn.key}
       >
@@ -1720,6 +1745,10 @@ export default function Narrative({ viewSid, source, header, footer, density: de
               {groupRounds(liveWin.shown)}
             </div>
           </LivePanel>
+        ) : hookHead ? (
+          /* 只有头：SessionStart / UserPromptSubmit 在第一次 LLM 调用之前跑。没有工作
+             块可装（items 只用于数调用数），也没有可滚的内容 —— 别画空盒子。 */
+          <LivePanel items={turn.items} startedAt={runStartedAt ?? turnStart} waiting={waiting} />
         ) : null}
         {/* 结算后：收起是一行 Worked for，展开还是**同一个盒子**（头 + 内容，46vh 封顶）。
             以前展开是把这些行摊进流里，于是「跑完的一轮」看起来仍在跑：答案被推到

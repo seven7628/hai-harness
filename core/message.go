@@ -108,6 +108,20 @@ type Message struct {
 	// AddedToolNames tool 结果新增的工具名清单（kimi 延迟工具 deferredToolsMode；
 	// 2026-09 新增，对齐 pi toolResult.addedToolNames —— 工具结果里动态声明的工具）。
 	AddedToolNames []string `json:"added_tool_names,omitempty"`
+	// HookRef 非空 = 这条 system 消息由**异步自动化规则**注入（v2，2026-12）。
+	// 只用于宿主追踪（消费时发 hook_result{delivered}）；不是 provider 协议字段。
+	HookRef *HookRef `json:"hook_ref,omitempty"`
+}
+
+// HookRef 异步 hook 结果注入的来源标记。
+type HookRef struct {
+	Event      string `json:"event"`
+	Name       string `json:"name"`
+	Status     string `json:"status,omitempty"`
+	RunID      string `json:"run_id,omitempty"`
+	DurationMs int64  `json:"duration_ms,omitempty"`
+	// At 结果产生的时刻（unix ms）；避免为一条标记引入 time 依赖。
+	At int64 `json:"at,omitempty"`
 }
 
 // Content 一条消息的内容块（text / image），支持图文混排。

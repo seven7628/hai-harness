@@ -1538,5 +1538,39 @@ assert.equal(nodeOf('sub41b-bg-child')?.status, 'running', '会话级失败同�
 assert.ok(busy())
 console.log('PASS 场景41：新批次开口 / 会话级失败也只收被落地树下无 task_id 的同步子 run')
 
+
+// ===== 场景 42：hook 的「在等谁」不丢、也不永久泄漏（主智能体）=====
+// SessionStart / UserPromptSubmit 跑在第一次 LLM 调用之前：没有工具行可挂，
+// store 必须把 activeHook 暴露给 LivePanel / 输入框（否则用户只看到消息卡住）。
+setup()
+useAppStore.getState().ask('带 SessionStart hook 的第一句')
+EV('hook_run_start', { event: 'SessionStart', name: 'bootstrap', status_message: '启动自动化', dispatch_id: 'd42', timeout_ms: 60000 })
+assert.equal(viewOf()?.activeHook?.name, '启动自动化', 'SessionStart 的等待头要能被面板读到')
+assert.equal(viewOf()?.activeHook?.event, 'SessionStart', '面板/输入框按事件区分文案')
+// async 不阻塞回合：不能画成「正在等它」
+EV('hook_run_start', { event: 'PostToolBatch', async: true, name: 'bg', dispatch_id: 'd42b' })
+assert.equal(viewOf()?.activeHook?.name, '启动自动化', 'async start 不得覆盖同步等待头')
+EV('hook_run_end', { event: 'SessionStart', dispatch_id: 'd42', duration_ms: 10 })
+assert.equal(viewOf()?.activeHook, undefined, 'run_end 到达 → 头消失')
+// run_end 丢失（断线/旧 bridge）：AgentEnd 必须兜底清掉，否则永远停在 running automation
+EV('hook_run_start', { event: 'UserPromptSubmit', name: 'lint', dispatch_id: 'd42c' })
+assert.equal(viewOf()?.activeHook?.name, 'lint')
+EV('agent_start', { run_id: 'r42' })
+EV('agent_end', { run_id: 'r42', finish_reason: 'stop' })
+assert.equal(viewOf()?.activeHook, undefined, 'AgentEnd 兜底清等待头')
+// 会话级失败 / 关闭同理：此后不会再有 hook_run_end
+EV('hook_run_start', { event: 'SessionStart', name: 'boot2', dispatch_id: 'd42d' })
+assert.equal(viewOf()?.activeHook?.name, 'boot2')
+EV('session_run_error', { error: 'upstream 500' })
+assert.equal(viewOf()?.activeHook, undefined, '会话级失败后不得残留等待头')
+// 本期只做主智能体：子 agent 的 hook 事件不得污染主会话的等待头，也不得清掉它。
+EV('hook_run_start', { event: 'SessionStart', name: 'sub-boot', dispatch_id: 'd42e', agent_task_id: 'tk-sub' })
+assert.equal(viewOf()?.activeHook, undefined, '子 agent 的 hook 不进主会话等待态')
+EV('hook_run_start', { event: 'SessionStart', name: 'main-boot', dispatch_id: 'd42f' })
+EV('hook_run_end', { event: 'SessionStart', dispatch_id: 'd42g', agent_task_id: 'tk-sub' })
+assert.equal(viewOf()?.activeHook?.name, 'main-boot', '子 agent 的结束不得清掉主智能体的等待头')
+EV('hook_run_end', { event: 'SessionStart', dispatch_id: 'd42f' })
+console.log('PASS 场景42：hook 等待头随主 run 收尾清理，async/子 agent 不冒充等待')
+
 console.log('STORE_TEST_PASS')
 process.exit(0)

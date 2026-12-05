@@ -104,6 +104,8 @@ export interface TurnStats {
   removed: number
   agents: number
   compressions: number
+  /** 本段同步 hook 的阻塞时长（工具行 hook_ms 之和；<300ms 且 <5% 时 UI 不展示）。 */
+  hooksMs?: number
 }
 
 // 文本判据必须容忍**缺字段**：Go 那边 Block.Text 是 `json:"text,omitempty"`，
@@ -189,9 +191,11 @@ export function selectTurns(blocks: MsgBlock[]): Turn[] {
 export function statsOfItems(items: MsgBlock[]): TurnStats {
   const files = new Map<string, { add: number; del: number }>()
   let workedMs = 0
+  let hooksMs = 0
   items.forEach((b) => {
     if (b.kind === 'assistant' && b.durMs) workedMs += b.durMs
     if (b.kind === 'tool' && b.durMs) workedMs += b.durMs
+    if (b.kind === 'tool' && b.hookMs) hooksMs += b.hookMs
     if (b.kind === 'tool' && b.diff && b.diff.path) {
       const row = files.get(b.diff.path) || { add: 0, del: 0 }
       row.add += b.diff.added ?? 0
@@ -225,6 +229,7 @@ export function statsOfItems(items: MsgBlock[]): TurnStats {
     removed,
     agents: items.filter((b) => b.kind === 'agent').length,
     compressions: items.filter((b) => b.kind === 'compression').length,
+    ...(hooksMs > 0 ? { hooksMs } : {}),
   }
 }
 

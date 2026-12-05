@@ -171,8 +171,9 @@ func hubHookOwner(sessionID string) string { return owner.FromSessionID(sessionI
 // 为什么抽成函数：会话**首次创建**（createOpts）与**配置热替换**（reloadWorkspaceHooks）
 // 必须走完全同一条装配链 —— 否则"新建的会话"和"改过配置后的会话"会拿到不同的 hooks，
 // 而且只在改过一次配置之后才暴露（最难查的一类偏差）。
-func (m *manager) hooksOption(wsPath, id string, warn func(name, message string)) session.Option {
-	return session.WithHooks(hooksFor(m.setupHooks(wsPath, warn), wsPath, id, projectHookOwner(wsPath)))
+func (m *manager) hooksOption(wsPath, id string, warn func(name, message string)) (session.Option, *hooks.Dispatcher) {
+	d := m.setupHooks(wsPath, warn)
+	return session.WithHooks(hooksFor(d, wsPath, id, projectHookOwner(wsPath))), d
 }
 
 // hooksOptionUser 是 Hub 智能体会话的装配入口（P4-04a）：**只装用户级来源**，
@@ -185,15 +186,18 @@ func (m *manager) hooksOption(wsPath, id string, warn func(name, message string)
 //
 // cwd 传 home 而不是空串：hook 进程的 GOCODE_PROJECT_DIR/CLAUDE_PROJECT_DIR 与
 // payload.cwd 需要指向一个真实存在、且属于该智能体的目录（其读写边界）。
-func (m *manager) hooksOptionUser(cwd, id string, warn func(name, message string)) session.Option {
-	return session.WithHooks(hooksFor(m.setupUserHooks(warn), cwd, id, hubHookOwner(id)))
+func (m *manager) hooksOptionUser(cwd, id string, warn func(name, message string)) (session.Option, *hooks.Dispatcher) {
+	d := m.setupUserHooks(warn)
+	return session.WithHooks(hooksFor(d, cwd, id, hubHookOwner(id))), d
 }
 
 // reloadWorkspaceHooks 重读该工作区的 hooks 配置并推给它的**全部会话**（hooks_set 后调用）。
 //
-// 生效语义（契约 §7）：下一次 Run 生效 —— SetHooks 换的是 Run 入口快照（session.SetHooks），
-// 运行中的 Run 继续用旧配置收尾，与 loop 快照（session.go 的 s.loop）同语义：改配置不打断
-// 正在跑的一轮，也绝不半途换配置（同一轮里 PreToolUse 用新配置、PostToolUse 用旧配置不可解释）。
+// 生效语义（v2，2026-12）：**下一次派发生效** —— Session 的钩子包装每次调用读当前
+// 快照，每个会话长期持有一个 Dispatcher，这里只 SetConfig（不重建）：
+//   - 正在跑的一轮不打断，下一次工具调用/下一次输入用新配置；
+//   - 一次派发内部 Runner 只 Load 一次配置，不会同一调用里新旧混用；
+//   - 在途 async 结果仍回到同一个会话（重建 Dispatcher 会丢回调）。
 //
 // 返回被热替换的会话数（无运行态 = 0：没打开的项目没有会话要换；它下次打开时读新配置）。
 // **不创建运行态**：打开设置页本身不得让项目"活起来"。
@@ -214,14 +218,125 @@ func (m *manager) reloadWorkspaceHooks(wsPath string) int {
 		if bs == nil || bs.s == nil {
 			continue // nil 会话（防御）：跳过；创建中的会话可能已读旧配置，且晚于本次快照注册（窄窗口，下次创建/重开读新配置）
 		}
-		// 每会话一个派发器（与会话创建路径一致）：派发器的会话级去重表属于该会话。
-		bs.s.SetHooks(hooksFor(m.setupHooks(wsPath, bs.warnHook), wsPath, bs.id, projectHookOwner(wsPath)))
+		// v2（2026-12）：复用会话长期持有的 Dispatcher，只换配置 —— 下一次派发生效。
+		// 重建会把在途 async hook 的回调变成孤儿（结果回不到这个会话）。
+		m.applyHooksToSession(bs, wsPath, false)
 		n++
 	}
 	if n > 0 {
-		fmt.Fprintf(os.Stderr, "· hooks 配置变更已应用（下一次 Run 生效）: %s（%d 个会话）\n", wsPath, n)
+		fmt.Fprintf(os.Stderr, "· hooks 配置变更已应用（下一次派发生效）: %s（%d 个会话）\n", wsPath, n)
 	}
 	return n
+}
+
+// attachHookRuntime 把会话的事件出口与 async 结果回调挂到 Dispatcher。
+//
+// observer 走 bs.emit：hook_run_start/end 与其它会话事件同一序列（多窗口/重放一致）。
+// sink 走 onHookAsyncResult：结果回注、失败提示都在宿主这一层决定。
+func (m *manager) attachHookRuntime(bs *bridgeSession, d *hooks.Dispatcher) {
+	if bs == nil || d == nil {
+		return
+	}
+	d.SetObserver(func(e events.Event) { bs.emit(e) })
+	d.SetAsyncSink(func(r hooks.AsyncResult) { m.onHookAsyncResult(bs, r) })
+}
+
+// onHookAsyncResult async hook 结束后的宿主决策：
+//   - deliver=context 且有正文 → 作为 system 消息投进会话（下一轮/下一回合），
+//     PushHookContext 自己发 queued/dropped 事件；
+//   - 失败/超时 → ToolHookWarning（用户可见的一行）；
+//   - 慢但成功（≥2s）→ hook_result{phase:"notify"}（提示，不打扰）。
+func (m *manager) onHookAsyncResult(bs *bridgeSession, r hooks.AsyncResult) {
+	if bs == nil || bs.s == nil {
+		return
+	}
+	failed := r.Status != "ok" && r.Status != "ok_no_output" && r.Status != "cancelled"
+	if failed {
+		bs.warnHook("hook:"+r.Name, fmt.Sprintf("%s %s after %dms", r.Event, r.Status, r.DurationMs))
+	} else if r.DurationMs >= 2000 {
+		bs.emit(&events.HookResult{
+			Phase: "notify", SessionId: bs.id, RunId: r.RunID, Event: string(r.Event), Name: r.Name,
+			Status: r.Status, Deliver: r.Deliver, DurationMs: r.DurationMs,
+			Timestamp: time.Now(), EventType: events.HookResultType,
+		})
+	}
+	if r.Deliver != hooks.DeliverContext {
+		return
+	}
+	body := strings.TrimSpace(r.AdditionalContext)
+	if body == "" {
+		body = strings.TrimSpace(r.SystemMessage)
+	}
+	if body == "" {
+		return
+	}
+	text := formatAsyncHookContext(r, body)
+	if err := bs.s.PushHookContext(session.HookContext{
+		Event: string(r.Event), Name: r.Name, Status: r.Status, RunID: r.RunID,
+		DurationMs: r.DurationMs, Deliver: r.Deliver, At: time.Now().UnixMilli(),
+	}, text); err != nil {
+		fmt.Fprintf(os.Stderr, "· hooks: async result not delivered (%s): %v\n", r.Name, err)
+	}
+}
+
+// formatAsyncHookContext 异步结果的注入形态：带来源与「可能已过期」提醒。
+func formatAsyncHookContext(r hooks.AsyncResult, body string) string {
+	head := fmt.Sprintf("[automation: %s · %s · %s]", r.Name, r.Event,
+		(time.Duration(r.DurationMs) * time.Millisecond).String())
+	return "<system-reminder>\n" + head + "\n" + body +
+		"\n（这是异步自动化结果；若相关文件在此期间已变化，以当前磁盘为准。）\n</system-reminder>"
+}
+
+// applyHooksToSession 把磁盘上的 hooks 配置应用到某个会话（v2 热替换）。
+//
+// 复用长期 Dispatcher：有则 SetConfig（下一次派发生效），无则创建并安装 ToolHooks。
+// 空配置/disableAll 也 SetConfig 成空配置（而不是 SetHooks(nil)）——保留 Dispatcher
+// 让在途 async 结果仍能回到会话；下一次派发自然全部跳过。
+func (m *manager) applyHooksToSession(bs *bridgeSession, wsPath string, userOnly bool) {
+	if bs == nil || bs.s == nil {
+		return
+	}
+	var cfg *hooks.Config
+	var warnings []string
+	switch {
+	case userOnly:
+		cfg, warnings = hooks.Load(hooks.LoadOptions{})
+	case isHubHomePath(wsPath):
+		return // Hub home 不是项目工作区（安全边界，同 setupHooks）
+	default:
+		cfg, warnings = hooks.Load(hooks.LoadOptions{WorkspaceDir: wsPath})
+	}
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "· hooks: %s\n", w)
+	}
+	reportUnreferencedScripts(cfg)
+
+	if cfg == nil || cfg.DisableAll || len(cfg.Events) == 0 {
+		// 配置清空 = 内核七钩子回到 nil（零开销）；Dispatcher 保留，只清配置 ——
+		// 在途 async 结果仍能回到会话。
+		if bs.hookDisp != nil {
+			bs.hookDisp.SetConfig(&hooks.Config{})
+		}
+		bs.s.SetHooks(nil)
+		return
+	}
+	ownerID := projectHookOwner(wsPath)
+	if userOnly {
+		ownerID = hubHookOwner(bs.id)
+	}
+	if bs.hookDisp == nil {
+		d := hooks.NewDispatcher(cfg, m.hookTrustStore(), bs.warnHook)
+		d.Runner().SetJournal(hooks.NewJournal(hooksJournalPath()))
+		bs.hookDisp = d
+		bs.s.SetHooks(d.ToolHooksFor(wsPath, bs.id, ownerID))
+		return
+	}
+	bs.hookDisp.SetConfig(cfg)
+	// 从「无配置」恢复：内核侧还是 nil，需要重新装一次（从无到有的边界：
+	// 正在跑的 Run 入口已捕获 nil，下一次 Run 生效；下一次派发的语义对它不适用）。
+	if bs.s.Hooks() == nil {
+		bs.s.SetHooks(bs.hookDisp.ToolHooksFor(wsPath, bs.id, ownerID))
+	}
 }
 
 // reloadHubRuntimeHooks 把用户级 hooks 变更推给 Hub 智能体的全部会话（P4-04a B1）。
@@ -258,8 +373,9 @@ func (m *manager) reloadHubRuntimeHooks(runtimes []*workspaceRuntime) int {
 			if bs == nil || bs.s == nil {
 				continue // nil 会话（防御）：跳过；创建中的会话可能已读旧配置，且晚于本次快照注册（窄窗口，下次创建/重开读新配置）
 			}
-			// 每会话一个派发器（与创建路径一致）：派发器的会话级去重表属于该会话。
-			bs.s.SetHooks(hooksFor(m.setupUserHooks(bs.warnHook), ws.path, bs.id, hubHookOwner(bs.id)))
+			// v2（2026-12）：复用 Dispatcher 只换配置（下一次派发生效）。
+			// 装配范围仍是**只读用户级**（userOnly=true），不改安全边界。
+			m.applyHooksToSession(bs, ws.path, true)
 			n++
 		}
 		if n > 0 {

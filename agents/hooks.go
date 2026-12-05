@@ -163,3 +163,91 @@ func injectPreCompactContext(msgs []core.Message, inject string) []core.Message 
 	out = append(out, msgs[pos:]...)
 	return out
 }
+
+// callPostToolUseFailure panic 兜底执行 PostToolUseFailure（失败注入）；
+// panic → 不注入，运行继续。
+func callPostToolUseFailure(h events.PostToolUseFailureHook, ctx context.Context, pc events.PostToolUseContext) (res events.PostToolUseResult, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			res = events.PostToolUseResult{}
+			panicked = true
+		}
+	}()
+	return h(ctx, pc), false
+}
+
+// callPostCompact panic 兜底执行 PostCompact（观测）；panic → 视为完成，不拖垮运行。
+func callPostCompact(h events.PostCompactHook, ctx context.Context, pc events.PostCompactContext) (panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+		}
+	}()
+	h(ctx, pc)
+	return false
+}
+
+// callPermissionRequest panic 兜底：坏 hook 不得 kill 运行；panic = 回落人工审批
+// （Ask，而不是 allow —— 安全默认是不替人做决定）。
+func callPermissionRequest(h events.PermissionRequestHook, ctx context.Context, pc events.PermissionRequestContext) (res events.PermissionRequestResult, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			res = events.PermissionRequestResult{Decision: events.PermissionAsk}
+			panicked = true
+		}
+	}()
+	return h(ctx, pc), false
+}
+
+// CallPermissionRequest 供 Mode/宿主直接调用（panic 兜底：Ask）。
+func CallPermissionRequest(h events.PermissionRequestHook, ctx context.Context, pc events.PermissionRequestContext) (events.PermissionRequestResult, bool) {
+	return callPermissionRequest(h, ctx, pc)
+}
+
+// callPermissionDenied 观测钩子 panic 兜底：拒绝已经发生，观测失败不能改变结果。
+func callPermissionDenied(h events.PermissionDeniedHook, ctx context.Context, pc events.PermissionDeniedContext) (panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+		}
+	}()
+	h(ctx, pc)
+	return false
+}
+
+// CallPermissionDenied 供 Session/宿主直接调用（panic 兜底）。
+func CallPermissionDenied(h events.PermissionDeniedHook, ctx context.Context, pc events.PermissionDeniedContext) bool {
+	return callPermissionDenied(h, ctx, pc)
+}
+
+// callUserPromptExpansion panic 兜底：坏 hook 不阻断命令（零值 = 允许展开）。
+func callUserPromptExpansion(h events.UserPromptExpansionHook, ctx context.Context, ec events.UserPromptExpansionContext) (res events.UserPromptExpansionResult, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			res = events.UserPromptExpansionResult{}
+			panicked = true
+		}
+	}()
+	return h(ctx, ec), false
+}
+
+// CallUserPromptExpansion 供命令框架/宿主直接调用（panic 兜底：允许展开）。
+func CallUserPromptExpansion(h events.UserPromptExpansionHook, ctx context.Context, ec events.UserPromptExpansionContext) (events.UserPromptExpansionResult, bool) {
+	return callUserPromptExpansion(h, ctx, ec)
+}
+
+// callFileChanged panic 兜底：文件变更观测失败不能把 watcher goroutine 打挂。
+func callFileChanged(h events.FileChangedHook, ctx context.Context, fc events.FileChangedContext) (panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+		}
+	}()
+	h(ctx, fc)
+	return false
+}
+
+// CallFileChanged 供 Session 的文件监听调用（panic 兜底）。
+func CallFileChanged(h events.FileChangedHook, ctx context.Context, fc events.FileChangedContext) bool {
+	return callFileChanged(h, ctx, fc)
+}

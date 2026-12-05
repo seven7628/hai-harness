@@ -4,7 +4,7 @@ import { toolArgsSummary, toolMetric, toolVerb } from '../../../lib/toolSummary'
 import { fmtRun } from '../../../lib/duration'
 import { activeElapsed, settlePause } from '../../../lib/activeElapsed'
 import { useNow } from '../../../lib/useNow'
-import type { MsgBlock } from '../../../store/useAppStore'
+import { useAppStore, type MsgBlock } from '../../../store/useAppStore'
 import './live-panel.css'
 
 /* The working block: one header line for the whole run (AgentStart → AgentEnd)
@@ -26,6 +26,8 @@ import './live-panel.css'
 const actOf = (items: MsgBlock[]): string => {
   for (let i = items.length - 1; i >= 0; i--) {
     const b = items[i]
+    // hook 正在这个工具上跑：先说 hook，别把等待算成「模型在思考」或「命令还在跑」。
+    if (b.kind === 'tool' && b.hookRunning) return `running automation “${b.hookRunning}”`
     if (b.kind === 'tool' && b.status === 'running') return 'running a command'
     if (b.kind === 'agent' && (b.status === 'running' || b.status === 'interrupting')) return 'thinking'
   }
@@ -53,6 +55,12 @@ export function LivePanel({
 }) {
   // 设计里时钟 100ms 一跳（ui.js: setInterval(..., 100)）
   const now = useNow(true, 100)
+  // 非工具 hook（PreToolUse / UserPromptSubmit / SessionStart）没有工具行可挂：
+  // 头部直接说「running automation “gofmt” · 3.2s」，别把等待算成 thinking。
+  const activeHook = useAppStore((s) => s.views[s.activeSessionId ?? '']?.activeHook)
+  const hookAct = activeHook
+    ? `running automation “${activeHook.name}” · ${fmtRun(Math.max(0, now - activeHook.startedAt))}`
+    : undefined
   // 等待段的记账：结束的并进 pausedMs，正在等的那一段由 activeElapsed 扣掉
   const [pausedMs, setPausedMs] = useState(0)
   const waitStartRef = useRef<number | null>(null)
@@ -98,12 +106,20 @@ export function LivePanel({
         <span className="lv-sep">·</span>
         <span className="lv-n">{calls} {calls === 1 ? 'call' : 'calls'}</span>
         <span className="lv-act" data-waiting={waiting ?? undefined}>
-          {waiting === 'approval' ? 'waiting for approval' : waiting === 'input' ? 'waiting for input' : actOf(items)}
+          {waiting === 'approval'
+            ? 'waiting for approval'
+            : waiting === 'input'
+              ? 'waiting for input'
+              : hookAct ?? actOf(items)}
         </span>
       </div>
-      <div className="rt-work-body" ref={bodyRef} onScroll={onBodyScroll}>
-        {children}
-      </div>
+      {/* 只有头、没有内容（hook 在第一次 LLM 调用之前跑）：不要画一个空的滚动区，
+          46vh 的盒子会留下一段莫名其妙的空白。 */}
+      {children ? (
+        <div className="rt-work-body" ref={bodyRef} onScroll={onBodyScroll}>
+          {children}
+        </div>
+      ) : null}
     </div>
   )
 }

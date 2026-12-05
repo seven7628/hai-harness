@@ -31,6 +31,11 @@ export function WorkFold({
   if (stats.calls) parts.push(stats.calls + (stats.calls === 1 ? ' tool call' : ' tool calls'))
   if (stats.agents) parts.push(stats.agents + (stats.agents === 1 ? ' subagent' : ' subagents'))
   if (stats.compressions) parts.push(stats.compressions + (stats.compressions === 1 ? ' compress' : ' compresses'))
+  // hook 耗时：≥300ms 或 ≥5% 墙钟才单列 —— 20ms 的 formatter 不该占一行。
+  const hookMs = stats.hooksMs ?? 0
+  if (hookMs >= 300 || (settledMs > 0 && hookMs / settledMs >= 0.05)) {
+    parts.push('hooks ' + durText(hookMs))
+  }
   if (stats.files) {
     parts.push(
       (stats.files === 1 ? 'Edited 1 file' : 'Edited ' + stats.files + ' files') +

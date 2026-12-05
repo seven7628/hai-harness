@@ -1,7 +1,7 @@
 // turnSettle-test.ts —— 「这一轮是否还在跑」的判定（结算时机唯一口径，node:test 无 DOM）。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { resolveRunState, turnLive } from './turnSettle'
+import { hookOnlyLive, resolveRunState, turnLive } from './turnSettle'
 
 test('运行中的空档（llm_end 之后、下一次 llm_start 之前）仍算在跑 —— 这是提前折叠的根因', () => {
   // 上一版：turn.running=false 且 run 节点缺失 → 判成已结算（用户报障的形态）
@@ -51,4 +51,22 @@ test('子会话页用自己的运行态 —— 主 agent 已交卷不能把子�
   assert.equal(resolveRunState({ own: { live: false }, mainEnded: false }).ended, true, '子 agent 交卷后一律结算')
   // 主会话页没有 own → 行为不变
   assert.deepEqual(resolveRunState({ mainEnded: false, mainStartedAt: 7, mainRunId: 'r-main' }), { ended: false, startedAt: 7, runId: 'r-main' })
+})
+
+test('hook 在第一次 LLM 调用之前跑：没有工作块也要画 Working 头（SessionStart / UserPromptSubmit）', () => {
+  // 用户发完第一句，hook 还在跑：blocks 里只有 user，turn.running=false、没有 live 盒。
+  assert.equal(
+    hookOnlyLive({ activeHook: { event: 'SessionStart' }, isLast: true, hasPanel: false }),
+    true,
+    '不能因为还没有工具行就什么都不显示 —— 用户会以为卡死了',
+  )
+  assert.equal(hookOnlyLive({ activeHook: { event: 'UserPromptSubmit' }, isLast: true, hasPanel: false }), true)
+})
+
+test('hook 头不与已有的 Working 盒 / Waiting 头 / 历史轮重复', () => {
+  assert.equal(hookOnlyLive({ activeHook: { event: 'PreToolUse' }, isLast: true, hasPanel: true }), false, '盒子里已经会说 running automation')
+  assert.equal(hookOnlyLive({ activeHook: { event: 'SessionStart' }, isLast: true, hasPanel: false, waiting: 'approval' }), false, 'Waiting 优先')
+  assert.equal(hookOnlyLive({ activeHook: { event: 'SessionStart' }, isLast: false, hasPanel: false }), false, '历史轮不亮')
+  assert.equal(hookOnlyLive({ activeHook: null, isLast: true, hasPanel: false }), false)
+  assert.equal(hookOnlyLive({ activeHook: { event: 'SessionStart' }, isLast: true, hasPanel: false, multiRun: true }), false, '多段盒子自己渲染')
 })

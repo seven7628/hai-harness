@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ClipboardEvent as ReactClipboardEvent, DragEvent as ReactDragEvent } from 'react'
 import { cacheHit, currentContextHit } from '../lib/cache'
 import { ctxEstimatedOf, ctxTokensOf, ctxWindowOf } from '../lib/ctxScope'
+import { fmtDuration } from '../lib/duration'
+import { useNow } from '../lib/useNow'
 import { useAppStore, modelWindowOf, QUEUE_CAP, queuedText, queuedHasAttach, modelSupportsImage, inputTypesForProvider, BUILTIN_SLASH, mainRunActive, isSubAgentRun, agentQueueKey } from '../store/useAppStore'
 import type { QueuedContent } from '../store/useAppStore'
 import { agentRunStateFromView } from '../lib/agentTree'
@@ -227,6 +229,11 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   const switchModel = useAppStore((s) => s.switchModel)
   const mainPendingQueue = useAppStore((s) => s.pendingQueue) // 暂存队列（未推送 / 已推送待确认；逐条可编辑）
   const mainPendingQueueError = useAppStore((s) => s.pendingQueueError) // 推送失败提示（ask_batch ok:false 回滚，问题十）
+  // 主智能体的非工具 hook：UserPromptSubmit 检查输入 / SessionStart 启动自动化。
+  // 两者都发生在 AgentStart 之前，LivePanel 还没挂载 —— 输入框是唯一稳定的可见位置。
+  const activeHook = useAppStore((s) => s.views[s.activeSessionId ?? '']?.activeHook)
+  const hookBusy = activeHook?.event === 'UserPromptSubmit' || activeHook?.event === 'SessionStart'
+  const checkNow = useNow(Boolean(hookBusy), 100)
   const updateMainPending = useAppStore((s) => s.updatePending)
   const removeMainPending = useAppStore((s) => s.removePending)
   // 【立即发送】= 不打断正在跑的工具，把暂存队列立刻推到服务端 inbox。
@@ -1634,7 +1641,14 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
             name="message"
             className="input"
             rows={1}
-            placeholder={compressing ? t('composer.compressing.wait') : queueFull ? t('composer.queueFull').replace('{n}', String(QUEUE_CAP)) : t(focused ? 'composer.placeholderSub' : mobile ? 'composer.placeholderMobile' : 'composer.placeholder')}
+            placeholder={
+              hookBusy && activeHook
+                ? t(activeHook.event === 'SessionStart' ? 'composer.starting' : 'composer.checking')
+                    .replace('{d}', fmtDuration(Math.max(0, checkNow - activeHook.startedAt)))
+                : compressing ? t('composer.compressing.wait')
+                  : queueFull ? t('composer.queueFull').replace('{n}', String(QUEUE_CAP))
+                    : t(focused ? 'composer.placeholderSub' : mobile ? 'composer.placeholderMobile' : 'composer.placeholder')
+            }
             value={text}
             readOnly={queueFull || compressing}
             disabled={compressing}

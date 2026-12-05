@@ -22,6 +22,26 @@ test('hook：name 与 message 拼一行，缺哪个省哪个', () => {
   assert.equal(signalText({ sig: 'hook', etype: 'tool_hook_warning' }, t).detail, undefined)
 })
 
+test('hook_run：非工具事件（SessionStart/Stop/PreCompact）只报名称与耗时', () => {
+  const r = signalText({ sig: 'hook', etype: 'hook_run', phase: 'done', name: 'setup', durationMs: 2400 }, t)
+  assert.equal(r.title, 'sig.hook.run')
+  assert.equal(r.detail, 'setup · 2s400ms')
+})
+
+test('hook_result：按 phase 出文案，耗时用 fmtDuration', () => {
+  const q = signalText({ sig: 'hook', etype: 'hook_result', phase: 'queued', name: 'gofmt', durationMs: 4200 }, t)
+  assert.equal(q.title, 'sig.hook.queued')
+  assert.equal(q.detail, 'gofmt · 4s200ms')
+  const d = signalText({ sig: 'hook', etype: 'hook_result', phase: 'delivered', name: 'gofmt', durationMs: 900 }, t)
+  assert.equal(d.title, 'sig.hook.delivered')
+  assert.equal(d.detail, 'gofmt · 900ms')
+  const drop = signalText({ sig: 'hook', etype: 'hook_result', phase: 'dropped', name: 'gofmt', reason: 'queue full' }, t)
+  assert.equal(drop.title, 'sig.hook.dropped')
+  assert.equal(drop.detail, 'gofmt · queue full')
+  const n = signalText({ sig: 'hook', etype: 'hook_result', phase: 'notify', name: 'gofmt', durationMs: 3100 }, t)
+  assert.equal(n.title, 'sig.hook.notify')
+})
+
 test('silent：只报真实存在的事实（轮数/工具数/全程无输出）', () => {
   const a = signalText({ sig: 'silent', etype: 'run_silent_end', rounds: 4, toolCalls: 3, sawText: true }, (k) => rep(k, 4))
   assert.match(a.title, /sig\.silent/)

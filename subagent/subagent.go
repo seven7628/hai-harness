@@ -256,6 +256,10 @@ func (t *Tool) buildOptions(tc *events.ToolContext, childDepth int, name string)
 			opts.PreToolUse = tc.Hooks.PreToolUse
 			opts.PostToolBatch = tc.Hooks.PostToolBatch
 			opts.PreCompact = tc.Hooks.PreCompact
+			// v4：后台任务生命周期钩子随 ToolContext 继承（子→孙任务也走同一份）；
+			// 权限闸门不走这里 —— 它已由 tc.Approver 包装继承，避免 hook 双跑。
+			opts.TaskCreated = tc.Hooks.TaskCreated
+			opts.TaskCompleted = tc.Hooks.TaskCompleted
 		}
 	}
 	if t.spec.Mode != nil {
@@ -395,11 +399,32 @@ func (t *Tool) runBackgroundInternal(ctx context.Context, tc *events.ToolContext
 			})
 		}
 	}
+	// TaskCreated（v4）：后台 SubAgent 任务创建前。block = 任务不启动，原因回传模型。
+	// 仅新任务（resume 复用同一 task_id，不是创建）；hook 在 spawn 同步路径上，慢 hook
+	// 会推迟 spawn，但不会阻塞其它任务。
+	taskID := ""
+	if rs.reuseTaskID == "" && tc != nil && tc.Hooks != nil && tc.Hooks.TaskCreated != nil {
+		taskID = newTaskID()
+		res, panicked := callTaskCreated(tc.Hooks.TaskCreated, ctx, events.TaskCreatedContext{
+			TaskId: taskID, TaskSubject: rs.name, TaskDescription: rs.instruct,
+		})
+		if panicked {
+			res = events.TaskCreatedResult{} // panic = 放行（不因坏 hook 卡死派发）
+		}
+		if res.Block {
+			reason := strings.TrimSpace(res.Reason)
+			if reason == "" {
+				reason = "task creation blocked by hook"
+			}
+			return "", fmt.Errorf("%s: %s", t.spec.Name, reason)
+		}
+	}
 	// journal 路径由 Registry 在任务构造期经解析器产出（StartOptions.JournalPath）；
 	// 打开/写入全部在下方 run 闭包（后台 goroutine）内，spawn 同步路径零开销。
 	taskRef, err := t.registry.StartToolWithOptions(t.bgCtx(), StartOptions{
 		ToolName:  t.spec.Name,
 		Name:      rs.name,
+		TaskID:    taskID,
 		OnStarted: onStarted,
 		Slots:     t.spec.Slots, // nil = Registry 主池；explore 类工具用独立辅池
 		// 子→孙派发：结果投回本 loop（发起方子 agent）的 inbox，不进主会话
@@ -589,6 +614,30 @@ func (t *Tool) runBackgroundInternal(ctx context.Context, tc *events.ToolContext
 			status = TaskAbandoned
 		}
 		tk.mu.Unlock()
+
+		// TaskCompleted（v4）：任务完成、交付前。block = 不认可这次交付：终态转 failed，
+		// 原因作为 Error 回传父会话（已经跑完的子运行无法“回滚”，但结果不会当成功消费）。
+		if tc != nil && tc.Hooks != nil && tc.Hooks.TaskCompleted != nil {
+			errText := ""
+			if sub.Err != nil {
+				errText = sub.Err.Error()
+			}
+			res, panicked := callTaskCompleted(tc.Hooks.TaskCompleted, bg, events.TaskCompletedContext{
+				TaskId: tk.ID, TaskSubject: rs.name, TaskDescription: rs.instruct,
+				Status: string(status), Result: sub.FinalResponse, Error: errText,
+			})
+			if panicked {
+				res = events.TaskCompletedResult{} // panic = 放行
+			}
+			if res.Block {
+				reason := strings.TrimSpace(res.Reason)
+				if reason == "" {
+					reason = "task completion blocked by hook"
+				}
+				status = TaskFailed
+				sub.Err = fmt.Errorf("%s", reason)
+			}
+		}
 
 		// result 记录：唯一 fsync 行（交付物兜底——推送失败时可经 TaskOutput 补取）
 		if jr != nil {

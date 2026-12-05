@@ -10,6 +10,7 @@
 // 计数根本没下发）。缺就是缺 —— 副题留空，不用猜的数字把它填满。
 
 import type { SignalKind } from '../components/runtime/signals/Signal'
+import { fmtDuration } from './duration'
 
 /** 一次信号事件能提供的全部事实（严格对应后端事件字段，缺的字段不出现）。 */
 export interface SignalFact {
@@ -37,6 +38,14 @@ export interface SignalFact {
   round?: number
   /** 合并输入的原文（只取前两条做副题） */
   texts?: string[]
+  /** hook_result 的投递阶段：queued | delivered | dropped | notify */
+  phase?: string
+  /** 异步 hook 的执行耗时（ms） */
+  durationMs?: number
+  /** hook 终态（ok / timeout / error / blocked…） */
+  status?: string
+  /** 投递失败原因 */
+  reason?: string
   /** session_closed 的运行账（Go 的 SessionClosed.Runs/Consumed/AbandonedMidTool） */
   runs?: number
   consumed?: number
@@ -67,6 +76,25 @@ export function signalText(f: SignalFact, t: T): SignalText {
       return { title, ...(detail ? { detail } : {}) }
     }
     case 'hook': {
+      // 非工具事件（SessionStart/Stop/PreCompact）：≥1s 才留一行，说清耗时。
+      if (f.etype === 'hook_run') {
+        const detail = [f.name, f.durationMs ? fmtDuration(f.durationMs) : undefined].filter(Boolean).join(' · ')
+        return { title: t('sig.hook.run'), ...(detail ? { detail } : {}) }
+      }
+      // 异步结果投递（hook_result）：一行说清「会不会注入、耗时多少」。
+      if (f.etype === 'hook_result') {
+        const key =
+          f.phase === 'queued' ? 'sig.hook.queued'
+            : f.phase === 'delivered' ? 'sig.hook.delivered'
+              : f.phase === 'dropped' ? 'sig.hook.dropped'
+                : 'sig.hook.notify'
+        const bits = [
+          f.name,
+          f.durationMs ? fmtDuration(f.durationMs) : undefined,
+          f.phase === 'dropped' ? f.reason : undefined,
+        ].filter(Boolean)
+        return { title: t(key), ...(bits.length ? { detail: bits.join(' · ') } : {}) }
+      }
       const detail = [f.name, f.message].filter(Boolean).join(' · ')
       return { title: t('sig.hook'), ...(detail ? { detail } : {}) }
     }
