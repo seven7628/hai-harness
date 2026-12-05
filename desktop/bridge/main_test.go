@@ -1983,8 +1983,8 @@ func TestSetProviderPresetInit(t *testing.T) {
 	if got := m.provCfg.protocol["minimax-token-plan"]; got != protocolAnthropic {
 		t.Errorf("minimax-token-plan protocol = %q, want anthropic", got)
 	}
-	if got := m.provCfg.windowForIn("minimax-token-plan", "MiniMax-M4"); got != tokenPlanContextBudget {
-		t.Errorf("MiniMax-M4 window = %d, want %d（Token Plan 默认上下文预算）", got, tokenPlanContextBudget)
+	if got := m.provCfg.windowForIn("minimax-token-plan", "MiniMax-M4"); got != 1_000_000 {
+		t.Errorf("MiniMax-M4 window = %d, want 1000000（模型真实窗口，不得被默认预算砍成 128k）", got)
 	}
 	if p := m.provCfg.newProvider("minimax-token-plan"); p == nil {
 		t.Fatal("minimax-token-plan newProvider = nil")
@@ -3472,16 +3472,17 @@ func TestAllowUnlistedModelOnlyForKnownEmptyProvider(t *testing.T) {
 	}
 }
 
-// TestContextBudgetCapsModelWindow 上下文软上限：settings 的 agent.context_budget_tokens
-// 把 1M 窗口按预算压缩（Token Plan 额度控制），未配置时行为不变。
+// TestContextBudgetCapsModelWindow 上下文软上限**只认显式配置**：
+// agent.context_budget_tokens 把 1M 窗口按预算压缩；未配置时用模型真实窗口，
+// 不得按 Provider 内置默认（2026-12 用户报障：MiniMax 1M 被悄悄压成 128k）。
 func TestContextBudgetCapsModelWindow(t *testing.T) {
 	m, _ := testManager(t) // testManager 自己隔离 HOME（临时目录）
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := m.provCfg.windowForIn("minimax-token-plan", "MiniMax-M4"); got != tokenPlanContextBudget {
-		t.Fatalf("未配置 budget: window = %d, want %d（订阅默认预算）", got, tokenPlanContextBudget)
+	if got := m.provCfg.windowForIn("minimax-token-plan", "MiniMax-M4"); got != 1_000_000 {
+		t.Fatalf("未配置 budget: window = %d, want 1000000（不设上限）", got)
 	}
 	dir := filepath.Join(home, ".go-code")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -3502,7 +3503,7 @@ func TestContextBudgetCapsModelWindow(t *testing.T) {
 	if got := m.provCfg.windowForIn("minimax-token-plan", "MiniMax-M4"); got != 16000 {
 		t.Fatalf("过小 budget 应钳到 16000，got %d", got)
 	}
-	// 显式放大预算（想用 1M 的用户）优先于订阅默认值
+	// 显式放大预算优先于任何默认值
 	if err := os.WriteFile(filepath.Join(dir, "settings.json"),
 		[]byte(`{"agent":{"context_budget_tokens":256000}}`), 0o600); err != nil {
 		t.Fatal(err)

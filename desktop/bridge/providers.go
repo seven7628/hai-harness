@@ -28,15 +28,6 @@ import (
 
 const defaultContextWindow = 128000
 
-// tokenPlanContextBudget Token Plan 类订阅的默认上下文软上限（tokens）。
-//
-// 1M 窗口是**模型能力**，不是每轮该发送的量。订阅套餐按输入 token 计额度
-// （MiniMax Token Plan 实测：缓存读也计入；72 次 agent 调用 × 平均 ~133k =
-// 9.6M input，占掉 5h 额度的 65%）。把有效窗口压到 128k 后，压缩在 ~102k
-// （128k × 默认 0.8）触发，长任务每轮输入大约减半；需要更大窗口的用户在
-// settings.json 显式写 agent.context_budget_tokens（例如 256000）。
-const tokenPlanContextBudget = 128000
-
 // sandboxSettings settings.json 顶层 sandbox 段（桌面端命令沙箱）。
 //
 // Mode: "none"（进程隔离直通）| "seatbelt"（系统沙箱，缺省）。"seatbelt" 是历史值，
@@ -80,6 +71,7 @@ type agentSettings struct {
 	// 拉低，用压缩把上下文压在预算内 —— 这是纯压缩方案，不改写历史。
 	//
 	// 只影响 agent 的窗口判定（压缩/展示/max_tokens 钳制），不改变模型真实能力。
+	// **没有按 Provider 的内置默认值**：不写就是模型真实窗口（1M 模型就是 1M）。
 	ContextBudgetTokens *int `json:"context_budget_tokens,omitempty"`
 
 	// FirstChunkTimeoutSec 首字预算秒数（2026-10-11）：单次 LLM 尝试从请求发出到收到首个
@@ -1267,11 +1259,10 @@ func (pc *providerConfig) windowFor(name string) int64 {
 // 注册表 nil（测试直接构造 providerConfig）时回退旁路表（models map）。
 func (pc *providerConfig) windowForIn(prov, name string) int64 {
 	// settings 读取在锁外（文件 I/O 不持 pc.mu）；窗口本身按注册表/旁路表取。
+	// 预算**只认用户显式配置**（agent.context_budget_tokens）：缺省 = 不设上限，
+	// 用模型真实窗口。不得按 Provider 猜一个默认预算 —— 那会让 UI 里的
+	// 「1M 上下文」与 harness 实际窗口（128k）对不上，看起来就是能力被偷偷砍了。
 	budget := loadAgentSettings().contextBudgetTokens()
-	if budget <= 0 && strings.HasPrefix(prov, "minimax-token-plan") {
-		// 未显式配置时，订阅套餐默认按 128k 预算压缩（见 tokenPlanContextBudget）。
-		budget = tokenPlanContextBudget
-	}
 
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
