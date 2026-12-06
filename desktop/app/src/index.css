@@ -3837,17 +3837,22 @@ body.is-electron .left.collapsed .rail .rbtn {
   color: var(--text-2);
   font-size: 11.5px;
   user-select: none;
+  /* 这一行永远是**一句话**：被挤窄时换短档（见下方 @container composer-strip），
+     绝不按字断行 —— 否则「智能体运行中」会变成一列竖字（2026-12 用户截图）。 */
+  white-space: nowrap;
 }
 .agent-running-logo {
   display: inline-flex;
   align-items: center;
   line-height: 0;
   opacity: 0.92;
+  flex: 0 0 auto;
 }
 /* 朱砂呼吸光晕：logo 右侧的小圆点（印章意象），2s 呼吸一次；prefers-reduced-motion 降级为静态 */
 .agent-running-dot {
   width: 7px;
   height: 7px;
+  flex: 0 0 auto;
   border-radius: 50%;
   background: var(--hai-with, var(--accent));
   box-shadow: 0 0 0 0 color-mix(in srgb, var(--hai-with, var(--accent)) 55%, transparent);
@@ -3856,11 +3861,22 @@ body.is-electron .left.collapsed .rail .rbtn {
 .agent-running-label {
   color: var(--text-2);
   font-weight: 500;
+  /* 最后一道兜底：真到没有空间的那一档也只省略号，不换行、不竖排 */
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 宽档 / 窄档两段文案都在 DOM 里，由容器宽度决定显示哪一段（见 composer-strip 的 @container）。
+   窄档是「● 工作中 3m52s」：去掉 logo，只留呼吸点 + 短文案 + 时长。 */
+.agent-running-label-short {
+  display: none;
 }
 .agent-running-ms {
   color: var(--text-3);
   font-family: var(--font-mono);
   font-size: 11px;
+  flex: 0 0 auto;
 }
 @keyframes agent-running-pulse {
   0% {
@@ -3895,6 +3911,9 @@ body.is-electron .left.collapsed .rail .rbtn {
   flex-direction: column;
   flex: 0 0 auto;
   min-width: 0;
+  /* 这一行的紧凑档位按**自身宽度**判，不按窗口宽度：右栏拉宽时中栏变窄而窗口还很大，
+     媒体查询会误判成「还有地方」。容器查询量的是输入框上沿这一行真正剩下多少。 */
+  container: composer-strip / inline-size;
 }
 .composer-strip-row {
   display: flex;
@@ -3916,6 +3935,32 @@ body.is-electron .left.collapsed .rail .rbtn {
   min-height: 20px;
   padding: 0 2px;
 }
+
+/* —— 窄档（容器查询）：会话列被右栏挤窄时，这一行只留「● 工作中 3m52s」——
+   整句「智能体运行中」+ 待办页签在 ~520px 以下开始抢地方，抢输的那一方会按字换行
+   （2026-12 用户截图：那一格被挤成一列竖字）。窄档去掉 logo，只留会呼吸的朱砂点 +
+   短文案 + 时长：状态还在、秒还在走，宽度只有宽档的一半多一点。
+   阈值只在 `composer-strip` 上改，别散到调用点。 */
+@container composer-strip (max-width: 520px) {
+  .agent-running-bar.inline .agent-running-logo {
+    display: none;
+  }
+  .agent-running-bar.inline .agent-running-label-full {
+    display: none;
+  }
+  .agent-running-bar.inline .agent-running-label-short {
+    display: inline;
+  }
+}
+
+/* 极窄一根：待办页签的格子让位（count「3/8」还在，进度信息不丢）——
+   一格一条是**量级**，窄到放不下时留数字比留半截格子诚实。 */
+@container composer-strip (max-width: 400px) {
+  .todo-hd .todo-segs {
+    display: none;
+  }
+}
+
 /* —— 收起态：右槽页签（贴会话框上沿；top:1px 让它的底边压住那 1px 边框，不移动 composer） —— */
 .todo-hd {
   display: flex;
@@ -3935,6 +3980,21 @@ body.is-electron .left.collapsed .rail .rbtn {
   font-size: 12px;
   cursor: pointer;
   user-select: none;
+  /* 页签也是一句话：被挤窄时只让「格子」让位（见上面的 400px 档），不按字换行 */
+  white-space: nowrap;
+  min-width: 0;
+}
+/* 页签里除了格子，其余都不收缩：标题/数字/箭头在任何宽度都完整 */
+.todo-hd .todo-title,
+.todo-hd .todo-count,
+.todo-hd .todo-chev,
+.todo-hd .todo-live {
+  flex: 0 0 auto;
+}
+.todo-hd .todo-segs {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden; /* 兜底：格子万一被压，也是整齐截断，不越出页签边框 */
 }
 .todo-hd:hover {
   color: var(--text);

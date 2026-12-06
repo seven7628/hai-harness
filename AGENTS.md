@@ -68,6 +68,10 @@ Rules that keep the client coherent:
    reports both come from single-encoding.
 6. **Section labels** are 12px, weight 600, sentence case. The 11px uppercase + 0.06em style is legacy.
 7. **Primary CTA is solid, secondary is a ghost outline.** The dashed-border buttons in the left rail are legacy.
+8. **输入框上沿那一行（运行状态 · 待办页签）按「自身宽度」降档，不按窗口宽度。** `.composer-strip`
+   是容器查询宿主：strip ≤520px 运行条换「工作中 + 时长」（去掉 logo、保留呼吸点），≤400px 待办格子让位
+   （`3/8` 仍在）。阈值只在那里改，别散落到调用点；这一行**永远只有一行**，任何文案都不得按字断行
+   （2026-12 报障：中栏被右栏挤窄，「智能体运行中」变成一列竖字）。验收 `npm run e2e:running-bar`。
 
 ## 4. Left rail: one information architecture
 
@@ -268,6 +272,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | Provider 价源 / 端点自报价 | `go test ./desktop/bridge/ -run 'Price|ListModels' && go test ./provider/ -run 'Catalog|Price'` |
 | Hooks（超时/async/回注/热配置/等待态/v3+v4 事件） | `go test ./hooks/... && go test ./session/ -run 'Hook|SessionEnd|StopFailure|Notification|Permission|FileWatch|UserPrompt' && go test ./agents/ -run 'Hook\|PostToolUse\|PreToolUse\|Permission\|UserPrompt' && go test ./subagent/ -run 'Task' && go test ./desktop/bridge/ -run 'Hook'`, `cd desktop/app && npm run test:hook-rules && npm run test:signal-facts && npm run test:turn-layout && npm run test:turn-settle && npm run test:store` |
 | 价格编辑器（规则明细 / 1h 写入价口径） | `cd desktop/app && npm run test:price-rules && npm run e2e:price-rules` |
+| 输入框上沿（运行状态 / 待办页签 / 窄档） | `cd desktop/app && npm run e2e:running-bar` |
 | Artifact platform (Open Artifact) | `go test ./platform/... && go test ./desktop/bridge/ -run 'Platform'`, `cd desktop/app && npm run test:platform`, `npm run e2e:platform:native` (real daemon: `npm run e2e:platform-real:native`) |
 | Surface 插件工具（`scope: global` / `web.tool_api` / `/plugin:<id>`） | `go test ./desktop/bridge/ -run 'Surface\|Plugin'`, `cd desktop/app && npm run test:surface-index && npm run test:slash-ref && npm run e2e:mcp-ref` |
 

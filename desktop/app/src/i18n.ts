@@ -774,7 +774,13 @@ const zh: Record<string, string> = {
   'composer.send': '发送',
   'composer.stop': '停止',
   'composer.running': '智能体运行中',
+  // 窄档（输入框上沿那一行放不下时说）：只回答「还在跑吗」+ 时长。
+  // 完全不换行，所以任何宽度都不会被拆成一列竖字（见 index.css 的 composer-strip 容器查询）。
+  'composer.runningShort': '工作中',
   'composer.runningDesktop': '正在操作桌面…',
+  // 桌面正在被操作是**安全相关**的信号，窄档也不能退成泛泛的「工作中」——
+  // 只把「正在…」的进行语气去掉，保留「操作桌面」这件事。
+  'composer.runningDesktopShort': '操作桌面',
   'composer.runningAria': '智能体运行中',
   'composer.pending': '待发送（暂存）',
   'composer.history.attachLost': '这条历史里的图片附件已不可用（可能已被清理）',
@@ -3286,7 +3292,11 @@ const en: Record<string, string> = {
   'composer.send': 'Send',
   'composer.stop': 'Stop',
   'composer.running': 'Agent running',
+  // Narrow tier: the strip cannot fit the full wording; one line answers "still running?" + elapsed.
+  'composer.runningShort': 'Working',
   'composer.runningDesktop': 'Operating desktop…',
+  // Driving the desktop is a security-relevant signal: the narrow tier keeps it, minus the "…ing" phrasing.
+  'composer.runningDesktopShort': 'Desktop control',
   'composer.runningAria': 'Agent running',
   'composer.pending': 'Pending (staged)',
   'composer.history.attachLost': 'The images from this history entry are no longer available.',

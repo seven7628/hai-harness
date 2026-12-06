@@ -40,12 +40,17 @@ export const AgentRunningBar = memo(function AgentRunningBar({ inline = false }:
   const desktopTool = focused ? undefined : view?.desktopTool // 子会话的 computer_* 不在这里冒充主会话
   const live = useClock(startAt, active)
   if (!active) return null
+  const label = desktopTool ? t('composer.runningDesktop') : t('composer.running')
+  // 两档文案都在 DOM 里，由容器宽度决定显示哪一个（index.css 的 @container composer-strip）：
+  // 宽档说清「谁在跑」，窄档只回答「还在跑吗」—— 两段都 nowrap，任何宽度都不会被拆成竖字。
+  // 完整说法留在 title 上：窄档悬停/读屏仍然是「智能体运行中」。
   return (
     <div
       className={inline ? 'agent-running-bar inline' : 'agent-running-bar'}
       role="status"
       aria-live="polite"
       aria-label={t('composer.runningAria')}
+      title={label}
       data-agent-scope={focused ? 'subagent' : 'main'}
       data-agent-task={sub?.taskId || focused?.taskId || focused?.nodeId || undefined}
     >
@@ -54,7 +59,10 @@ export const AgentRunningBar = memo(function AgentRunningBar({ inline = false }:
       </span>
       <span className="agent-running-dot" aria-hidden="true" />
       <span className="agent-running-label">
-        {desktopTool ? t('composer.runningDesktop') : t('composer.running')}
+        <span className="agent-running-label-full">{label}</span>
+        <span className="agent-running-label-short">
+          {t(desktopTool ? 'composer.runningDesktopShort' : 'composer.runningShort')}
+        </span>
       </span>
       {startAt != null && <span className="agent-running-ms mono">{fmtRun(live)}</span>}
     </div>
