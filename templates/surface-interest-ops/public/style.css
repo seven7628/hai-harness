@@ -3,21 +3,22 @@
    颜色只表达意思：状态用 bamboo/ochre/crimson，分类色不上状态。 */
 
 :root {
-  --paper: #fbfaf7;
-  --paper-2: #f4f2ec;
-  --paper-3: #ebe8df;
-  --ink: #1d1c1a;
-  --ink-2: #55534d;
-  --ink-3: #8a877e;
-  --ink-line: #dcd8cd;
-  --ink-line-2: #e9e6dd;
+  /* 暖色纸面：这张看板盯的是"人的反应"（停留、跳过、收藏），冷灰会把它读成运维监控。 */
+  --paper: #fbf7ef;
+  --paper-2: #f4eee2;
+  --paper-3: #eae3d4;
+  --ink: #241f19;
+  --ink-2: #5a5347;
+  --ink-3: #8c8375;
+  --ink-line: #ddd4c3;
+  --ink-line-2: #eae3d5;
   --cinnabar: #b23b32;
   --cinnabar-2: #d4635a;
   --accent-solid: #b23b32;
   --accent-hover: #9a2f27;
-  --bamboo: #3f7d52;
+  --bamboo: #46764f;
   --ochre: #a8761f;
-  --indigo: #3b5b8c;
+  --indigo: #4a6187;
   --radius: 8px;
   --radius-card: 10px;
   --radius-panel: 12px;
@@ -30,21 +31,21 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --paper: #1a1a19;
-    --paper-2: #232322;
-    --paper-3: #2c2c2a;
-    --ink: #ecebe6;
-    --ink-2: #b3b0a7;
-    --ink-3: #827f76;
-    --ink-line: #3a3936;
-    --ink-line-2: #2f2f2c;
-    --cinnabar: #d4635a;
-    --cinnabar-2: #e0857c;
-    --accent-solid: #c9483e;
-    --accent-hover: #d4635a;
-    --bamboo: #6fae82;
-    --ochre: #d3a04a;
-    --indigo: #7d9fd1;
+    --paper: #1b1815;
+    --paper-2: #241f1a;
+    --paper-3: #2e2822;
+    --ink: #f0e8db;
+    --ink-2: #bcb0a0;
+    --ink-3: #8d8274;
+    --ink-line: #3d342c;
+    --ink-line-2: #322b25;
+    --cinnabar: #e08a72;
+    --cinnabar-2: #eda28c;
+    --accent-solid: #c0503f;
+    --accent-hover: #d4685a;
+    --bamboo: #8bbd8f;
+    --ochre: #dfa95c;
+    --indigo: #96aecf;
     --shadow: 0 1px 2px rgb(0 0 0 / 40%), 0 8px 24px -12px rgb(0 0 0 / 60%);
   }
 }

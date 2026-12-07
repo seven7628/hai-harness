@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <!-- 图标必须自带颜色：它是以 <img src="hai-surface://…"> 渲染的，currentColor 在
-       独立文档里解析成黑色，深色右栏上就是一块空白（2026-12-07 踩过）。 -->
-  <rect width="64" height="64" rx="14" fill="#0E1517" />
-  <rect x="8" y="12" width="28" height="40" rx="4" fill="#F4F2EC" />
-  <path d="M14 21h16M14 28h10" stroke="#0E1517" stroke-width="3" stroke-linecap="round" opacity="0.72" />
-  <path d="M14 36h8" stroke="#0E1517" stroke-width="3" stroke-linecap="round" opacity="0.3" />
-  <path d="M29 46l9-10 5 5 11-14" stroke="#E2735F" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
-  <path d="M46 27h8v8" stroke="#E2735F" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  <!-- 深色底 + 细线图标在 16px 的 rail 上等于看不见（2026-12-07 连踩两次）。
+       现在整块暖色实底 + 深色字形：满幅对比，缩到 16px 也是一个明确的色块。 -->
+  <rect width="64" height="64" rx="14" fill="#E9A05F" />
+  <rect x="8" y="12" width="24" height="40" rx="4" fill="#2B1D12" />
+  <path d="M13 21h14M13 28h9" stroke="#E9A05F" stroke-width="3" stroke-linecap="round" opacity="0.92" />
+  <path d="M13 36h7" stroke="#E9A05F" stroke-width="3" stroke-linecap="round" opacity="0.45" />
+  <path d="M35 47l9-11 6 6 9-17" stroke="#2B1D12" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M51 25h8v8" stroke="#2B1D12" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
 </svg>
