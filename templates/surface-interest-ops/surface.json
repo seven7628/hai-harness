@@ -1,0 +1,37 @@
+{
+  "id": "interest-ops",
+  "name": {
+    "zh": "兴趣卡运营台",
+    "en": "Interest card ops"
+  },
+  "version": "1.0.0",
+  "kind": "plugin:interest-ops",
+  "icon": "icon.svg",
+  "web": {
+    "url": "http://127.0.0.1:5403",
+    "start": {
+      "command": "node",
+      "args": ["server.mjs"],
+      "cwd": ".",
+      "health": "/health",
+      "timeout_ms": 30000,
+      "env": {
+        "PORT": "5403",
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+      }
+    }
+  },
+  "commands": [],
+  "data": [],
+  "entries": [
+    {
+      "id": "overview",
+      "title": {
+        "zh": "总览",
+        "en": "Overview"
+      },
+      "path": "/",
+      "order": 10
+    }
+  ]
+}
