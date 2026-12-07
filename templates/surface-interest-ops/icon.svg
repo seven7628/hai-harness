@@ -1,6 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-  <rect x="3" y="4.5" width="13" height="15" rx="2.2" />
-  <path d="M6.2 8.4h6.6M6.2 11.4h4.2" />
-  <path d="M18.5 18.5l1.6-3.1 1.6 3.1" opacity="0.55" />
-  <path d="M15.8 14.2l1.5 1.5 3-3.2" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <!-- 图标必须自带颜色：它是以 <img src="hai-surface://…"> 渲染的，currentColor 在
+       独立文档里解析成黑色，深色右栏上就是一块空白（2026-12-07 踩过）。 -->
+  <rect width="64" height="64" rx="14" fill="#0E1517" />
+  <rect x="8" y="12" width="28" height="40" rx="4" fill="#F4F2EC" />
+  <path d="M14 21h16M14 28h10" stroke="#0E1517" stroke-width="3" stroke-linecap="round" opacity="0.72" />
+  <path d="M14 36h8" stroke="#0E1517" stroke-width="3" stroke-linecap="round" opacity="0.3" />
+  <path d="M29 46l9-10 5 5 11-14" stroke="#E2735F" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M46 27h8v8" stroke="#E2735F" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
 </svg>
