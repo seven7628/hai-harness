@@ -196,6 +196,14 @@ func (s *Seatbelt) buildPolicy() string {
 		fmt.Fprintf(&b, "(deny file-read* (subpath %q))\n", p)
 		fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", p)
 	}
+	// 密钥文件 deny 收尾（~/.go-code/settings.json* / keys.json*）。2026-12 用户决策：
+	// .go-code 整体开放，只剩这两个文件 —— 但它们在 home 之下，上面 home 可写的 allow
+	// 会覆盖任何更早的 deny，所以必须发在**最后**。用 regex 而不是 literal：备份
+	// （settings.json.bak、settings.json.bak-pre-prices）是会话开始后才创建/改名的，
+	// 枚举必过期；seatbelt 的 regex 支持这种锚定写法（实测，见 seatbelt_policy_test.go）。
+	if s.SecretRegex != "" {
+		fmt.Fprintf(&b, "(deny file-read* file-write* (regex %q))\n", s.SecretRegex)
+	}
 	return b.String()
 }
 

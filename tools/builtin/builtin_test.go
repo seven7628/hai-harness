@@ -146,28 +146,34 @@ func TestResolve(t *testing.T) {
 		if _, err := f.resolve(protected); err == nil {
 			t.Fatalf("harness config path must be protected: %s", protected)
 		}
-		// 受管插件子树放行（~/.go-code/plugins）：与沙箱 carve-out 同语义 ——
-		// Browser Use 等受管组件的安装/调试需要文件工具可达。
-		pluginFile := filepath.Join(home, ".go-code", "plugins", "browser", "package.json")
-		if _, err := f.resolve(pluginFile); err != nil {
-			t.Fatalf("plugins subtree should be allowed: %v", err)
-		}
-		// 受管运行时子树放行（~/.go-code/runtime）：与沙箱 carve-out 同语义 ——
-		// 受管 Python 运行时的 venv 解释器与依赖库需文件工具可达，否则沙箱能跑
-		// 而文件工具读写不了（两边行为不一致）。
+		// 2026-12：~/.go-code 整体开放（只 deny 密钥文件），会话历史/事件/指标/
+		// 插件/运行时/预览缓存都要能读 —— 模型自查靠的就是这些。
 		for _, p := range []string{
-			filepath.Join(home, ".go-code", "runtime"),
-			filepath.Join(home, ".go-code", "runtime", "python", "requirements.lock"),
+			filepath.Join(home, ".go-code", "plugins", "browser", "package.json"),
 			filepath.Join(home, ".go-code", "runtime", "python", "venv", "bin", "python"),
+			filepath.Join(home, ".go-code", "sessions", "ws", "s1.jsonl"),
+			filepath.Join(home, ".go-code", "events", "ws", "s1.jsonl"),
+			filepath.Join(home, ".go-code", "metrics.jsonl"),
+			filepath.Join(home, ".go-code", "memory", "repos", "github.com-x", "MEMORY.md"),
+			filepath.Join(home, ".go-code", "previews", "abcdef", "index.html"),
 		} {
 			if _, err := f.resolve(p); err != nil {
-				t.Fatalf("runtime subtree should be allowed: %s: %v", p, err)
+				t.Fatalf("harness data should be readable: %s: %v", p, err)
 			}
 		}
-		// 前缀相邻的兄弟目录不得被误放行（"runtime" 的 carve-out 不应波及 "runtime-x"）
-		sibling := filepath.Join(home, ".go-code", "runtime-backup", "x")
-		if _, err := f.resolve(sibling); err == nil {
-			t.Fatalf("sibling of runtime subtree must stay protected: %s", sibling)
+		// 备份同样是密钥副本：一并拒绝（只列文件名会漏掉"用户改过一次设置"这种最常见情形）。
+		for _, p := range []string{
+			filepath.Join(home, ".go-code", "keys.json"),
+			filepath.Join(home, ".go-code", "settings.json.bak"),
+			filepath.Join(home, ".go-code", "settings.json.bak-pre-prices"),
+		} {
+			if _, err := f.resolve(p); err == nil {
+				t.Fatalf("harness secret file must stay protected: %s", p)
+			}
+		}
+		// 子目录里的同名文件是用户数据，不是密钥。
+		if _, err := f.resolve(filepath.Join(home, ".go-code", "sessions", "ws", "settings.json")); err != nil {
+			t.Fatalf("nested settings.json is user data, should be allowed: %v", err)
 		}
 	}
 }

@@ -47,24 +47,26 @@ func TestImageRefusesHarnessConfigDir(t *testing.T) {
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	target := filepath.Join(cfgDir, "settings-screenshot.png")
-	writeTinyPNG(t, target) // 真图片：内容本身合法，被拒只能是因为路径策略
+	// 密钥文件（2026-12 后 ~/.go-code 整体开放，只剩 settings.json* / keys.json*）。
+	// 内容是真图片：被拒只能是因为路径策略，不是因为解码失败。
+	target := filepath.Join(cfgDir, "settings.json")
+	writeTinyPNG(t, target)
 
 	h := newHarness(t)
 	h.installCodemode(nil)
 	res, _ := h.run(context.Background(), fmt.Sprintf(
 		"const r = await image(%q);\ntext('GOT ' + r.bytes);\nreturn 'done';", target))
 	if !res.IsError && strings.Contains(res.Result, "GOT") {
-		t.Fatalf("image() 读到了 ~/.go-code 里的文件（沙箱与文件工具都拒绝该目录）: %s", headLines(res.Result, 6))
+		t.Fatalf("image() 读到了密钥文件（宿主读盘策略必须拦住）: %s", headLines(res.Result, 6))
 	}
-	if !strings.Contains(res.Result, "harness config directory") {
-		t.Fatalf("拒绝原因要能让人看懂（应点名 harness config directory）: %s", headLines(res.Result, 6))
+	if !strings.Contains(res.Result, "secret file") {
+		t.Fatalf("拒绝原因要能让人看懂（应点名 secret file）: %s", headLines(res.Result, 6))
 	}
 	// 拒绝文案不许泄漏「文件多大」（F1 的第二半：尺寸 oracle）。
 	if strings.Contains(res.Result, "bytes") {
 		t.Errorf("拒绝文案里不该带尺寸信息（会变成 oracle）: %s", headLines(res.Result, 6))
 	}
-	// 受管放行子树仍然可读（plugins/runtime 只含公开内容，沙箱内也要能读）。
+	// 目录其余内容可读（2026-12：~/.go-code 整体开放）。
 	open := filepath.Join(cfgDir, "plugins", "pic.png")
 	if err := os.MkdirAll(filepath.Dir(open), 0o700); err != nil {
 		t.Fatal(err)
@@ -73,7 +75,7 @@ func TestImageRefusesHarnessConfigDir(t *testing.T) {
 	res2, _ := h.run(context.Background(), fmt.Sprintf(
 		"await image(%q);\nreturn 'ok';", open))
 	if res2.IsError {
-		t.Fatalf("受管放行子树（plugins）里的图片应当可读: %s", headLines(res2.Result, 6))
+		t.Fatalf("~/.go-code 里的普通图片应当可读: %s", headLines(res2.Result, 6))
 	}
 }
 

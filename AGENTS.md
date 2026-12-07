@@ -28,6 +28,26 @@ it encodes the decisions that are expensive to re-derive and easy to regress.
   excluded from the catalog (`tools.X` / `searchTools` / `describeTool` all fail). Legacy
   `mode:"on"` is parsed but downgraded to `only` with a warning; plugin tools default to
   `exposure:"codemode"`, MCP tools to `deferred` while CodeMode is enabled.
+- **Permission mode is a session property, not a UI-global value.** The chip is global and
+  optimistic in the renderer, but `switch_mode` / `switch_effort` are addressed to one
+  `session_id` — so a session that is not yet materialized in the bridge (cold restore, cached
+  view, bridge restart) must have its choice **recorded as that session's initial value**
+  (`desktop/bridge/session_mode.go`), and a materialized session applies it immediately (the
+  sandbox backend is re-picked on every `Run`). Unknown/empty mode names must be rejected
+  (`invalid_mode`): silently falling back to `agents.NormalMode()` (`Approve == nil`) is not
+  "conservative", it is *no approvals + sandbox still on* — a state the UI cannot produce, and
+  the root cause of 2026-12 "a 3ms `ls` ran for 120s" (the chip said 完全访问, the bridge ran
+  `auto`, so `~/.go-code` stayed denied and the release gate waited for an approval nobody saw).
+  `full-access` must mean the sandbox is bypassed entirely — never add a per-mode carve-out
+  that keeps filtering in the name of safety.
+- **`~/.go-code` is open; only its secret files are denied.** `harnesscfg` is the single
+  judge (SBPL regex / bwrap masking / file tools / codemode host reads / `@` refs all call it):
+  `settings.json*` and `keys.json*` — direct children only, backups included; everything else
+  (sessions, events, metrics, memory, plugins, runtime, previews) is read+write. The old
+  "deny the whole directory, re-open a few subtrees" shape is gone: it made models unable to
+  look at their own history, and every denial turned into an approval prompt. Two escapes are
+  still real and must stay closed: symlinks **and** hardlinks into a secret file (EvalSymlinks
+  cannot see hardlinks — inode compare, `isHardlinkToProtected`).
 
 ## 2. Before you push
 
@@ -270,6 +290,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 产物视图布局 / 主题 / LRU | `npm run e2e:platform-layout:native`, `npm run e2e:platform-lru:native`, `npm run e2e:platform-real:native` |
 | Skills 分发 / 退役 | `go test ./desktop/bridge/ -run 'Skill|Sync|Retire'` |
 | Provider 价源 / 端点自报价 | `go test ./desktop/bridge/ -run 'Price|ListModels' && go test ./provider/ -run 'Catalog|Price'` |
+| 权限模式 / 沙箱边界（`~/.go-code` 放开、密钥文件 deny、full-access 直通） | `go test ./desktop/bridge/ -run 'Mode|Switch|Sandbox' && go test ./sandbox/... && go test ./tools/builtin/ ./tools/builtin/codemode/ -run 'Resolve|Secret|Previews|Memory|DenyHostRead|Image'` |
 | Hooks（超时/async/回注/热配置/等待态/v3+v4 事件） | `go test ./hooks/... && go test ./session/ -run 'Hook|SessionEnd|StopFailure|Notification|Permission|FileWatch|UserPrompt' && go test ./agents/ -run 'Hook\|PostToolUse\|PreToolUse\|Permission\|UserPrompt' && go test ./subagent/ -run 'Task' && go test ./desktop/bridge/ -run 'Hook'`, `cd desktop/app && npm run test:hook-rules && npm run test:signal-facts && npm run test:turn-layout && npm run test:turn-settle && npm run test:store` |
 | 价格编辑器（规则明细 / 1h 写入价口径） | `cd desktop/app && npm run test:price-rules && npm run e2e:price-rules` |
 | 输入框上沿（运行状态 / 待办页签 / 窄档） | `cd desktop/app && npm run e2e:running-bar` |

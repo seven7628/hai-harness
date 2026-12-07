@@ -6228,8 +6228,21 @@ export function dispatchEvent(raw: AnyEvent): void {
         && (!meta.workspace || responseWorkspaceMatches(respWs, meta, getState().workspace))
         && meta.navigationGeneration === navigationGeneration,
       )
-      // switch_mode / switch_effort 的 UI 已乐观更新；回执仅作目标会话确认。
-      if (t === 'switch_mode' || t === 'switch_effort') break
+      // switch_mode / switch_effort 的 UI 已乐观更新；回执只作目标会话确认。
+      //
+      // 但**失败必须可见**：芯片已经乐观切过去了，桥里没切成功的话「完全访问」就是谎话
+      //（2026-12 报障：一条 `ls` 卡了几十秒，根因就是模式没到桥里 —— 命令照旧进沙箱）。
+      // 例外：session_not_found = 会话还没在桥里物化，属正常路径（桥侧会把它记成会话初值，
+      // 物化后 applySessionPrefs 还会重发），不打扰用户。
+      if (t === 'switch_mode' || t === 'switch_effort') {
+        if (!r.ok && (typeof r.code !== 'string' || r.code !== 'session_not_found')) {
+          setState({
+            bridgeError: r.error || `${t} failed`,
+            toast: { msg: r.error || `${t} failed`, kind: 'error', id: Date.now() },
+          })
+        }
+        break
+      }
       // switch_persona / switch_model：确认（store 已乐观设置，bridge 回执数据兜底）
       if (t === 'switch_persona') {
         // Work 模式已下线：后端若回写 work（旧会话配置），前端仍钉在 Code。
@@ -6237,6 +6250,13 @@ export function dispatchEvent(raw: AnyEvent): void {
         break
       }
       if (t === 'switch_model') {
+        // 失败可见（session_not_found = 会话还没物化，物化后会自动重发，不打扰）。
+        if (!r.ok) {
+          if (typeof r.code !== 'string' || r.code !== 'session_not_found') {
+            setState({ toast: { msg: r.error || 'switch_model failed', kind: 'error', id: Date.now() } })
+          }
+          break
+        }
         if (!currentConfigResponse) break
         if (typeof d.model === 'string') setState({ model: d.model })
         // 换模型 → 技能能力面变了（需要图/多模态的技能可能新出现或消失）。

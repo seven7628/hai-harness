@@ -155,6 +155,12 @@ func buildBwrapArgs(p *Seatbelt) []string {
 	for _, sub := range p.ReadOnlySubpaths {
 		args = append(args, "--ro-bind-try", sub, sub)
 	}
+	// 密钥文件掩蔽（~/.go-code/settings.json* / keys.json*）：2026-12 用户决策 ——
+	// .go-code 整体开放，只剩这两个文件。bwrap 没有 SBPL 的 regex 过滤器，只能按
+	// **构造期**存在的具体文件掩蔽（掩蔽点必须存在，否则 bwrap 报错）：之后新建的
+	// 备份要等下一次会话重建后端才被覆盖 —— 这是 Linux 侧的已知窄口，宁可留口也不要
+	// 一个会随机启动失败的沙箱。
+	args = maskPaths(args, p.SecretFiles)
 	// 显式 deny 最后（用户明确拒绝的路径必须压过任何后置放行）。
 	return maskPaths(args, p.explicitSensitive)
 }

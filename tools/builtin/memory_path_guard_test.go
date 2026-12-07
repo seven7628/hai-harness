@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/seven7628/hai-harness/harnesscfg"
 )
 
 // 记忆子树的软链接逃逸防护。
@@ -52,95 +54,78 @@ func TestMemoryDirSymlinkCannotEscapeToConfig(t *testing.T) {
 	}
 }
 
-// 绕过变体：软链接指向上级目录（整棵子树都变成桥），判定不能只处理"直接指向文件"。
-func TestMemoryDirSymlinkToParentDirCannotEscape(t *testing.T) {
+// 绕过变体：软链接指向**上级目录**（整棵子树都变成桥），判定不能只处理"直接指向文件"。
+//
+// 2026-12 口径：~/.go-code 整体开放，所以"链接到配置目录"本身是允许的（那就是普通
+// 读自己的会话/事件）；仍然必须被拒的是**穿过它读到密钥文件**。
+func TestMemoryDirSymlinkToParentDirCannotReadSecret(t *testing.T) {
 	home := setupCfgHome(t)
 	cfgDir := filepath.Join(home, ".go-code")
 	if err := os.MkdirAll(filepath.Join(cfgDir, "memory", "repos", "t1"), 0o700); err != nil {
 		t.Fatalf("建目录: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(`{"api_key":"S2"}`), 0o600); err != nil {
-		t.Fatalf("写: %v", err)
+	secret := filepath.Join(cfgDir, "settings.json")
+	if err := os.WriteFile(secret, []byte(`{"api_key":"SECRET-VALUE-123"}`), 0o600); err != nil {
+		t.Fatalf("写 settings: %v", err)
 	}
-	// 链接指向 ~/.go-code 本身：<memory>/repos/t1/up -> ~/.go-code
-	up := filepath.Join(cfgDir, "memory", "repos", "t1", "up")
-	if err := os.Symlink(cfgDir, up); err != nil {
-		t.Skipf("本机不支持软链接: %v", err)
-	}
-
-	ft := NewFileTools(t.TempDir())
-	readTool := toolByName(t, ft, "read_file")
-	// <memory>/repos/t1/up/settings.json 词法上仍在 memory 子树内
-	target := filepath.Join(up, "settings.json")
-	if _, err := readTool.Call(context.Background(), "read_file", `{"path":`+jsonStr(target)+`}`); err == nil {
-		t.Fatalf("❌ 经目录软链接读到了 settings.json（%s）", target)
-	}
-}
-
-// 反向护栏：防护不能把"正常读记忆"一起拦掉 —— 过度拦截和漏防一样是 bug。
-func TestMemoryDirStillReachableAfterSymlinkFix(t *testing.T) {
-	home := setupCfgHome(t)
-	topic := filepath.Join(home, ".go-code", "memory", "repos", "t1", "note.md")
-	if err := os.MkdirAll(filepath.Dir(topic), 0o700); err != nil {
-		t.Fatalf("建目录: %v", err)
-	}
-	if err := os.WriteFile(topic, []byte("---\ntype: project\n---\n\nbody\n"), 0o600); err != nil {
-		t.Fatalf("写: %v", err)
-	}
-	ft := NewFileTools(t.TempDir())
-	readTool := toolByName(t, ft, "read_file")
-	if _, err := readTool.Call(context.Background(), "read_file", `{"path":`+jsonStr(topic)+`}`); err != nil {
-		t.Fatalf("❌ 修复过度：正常记忆文件读不到了: %v", err)
-	}
-}
-
-// 越界目标在 ~/.go-code 之外时仍应放行：那与模型直接读该绝对路径无区别，
-// 不是 denyHarnessConfigPath 的职责（它是"保护 .go-code"，不是"限制工作区"）。
-func TestNonConfigSymlinkTargetStillAllowed(t *testing.T) {
-	home := setupCfgHome(t)
-	outside := filepath.Join(t.TempDir(), "notes.md")
-	if err := os.WriteFile(outside, []byte("plain\n"), 0o600); err != nil {
-		t.Fatalf("写: %v", err)
-	}
-	link := filepath.Join(home, ".go-code", "memory", "repos", "t1", "n.md")
-	if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
-		t.Fatalf("建目录: %v", err)
-	}
-	if err := os.Symlink(outside, link); err != nil {
+	steal := filepath.Join(cfgDir, "memory", "repos", "t1", "cfgdir")
+	if err := os.Symlink(cfgDir, steal); err != nil {
 		t.Skipf("本机不支持软链接: %v", err)
 	}
 	ft := NewFileTools(t.TempDir())
 	readTool := toolByName(t, ft, "read_file")
-	if _, err := readTool.Call(context.Background(), "read_file", `{"path":`+jsonStr(link)+`}`); err != nil {
-		t.Fatalf("❌ 拦掉了 .go-code 之外的普通文件（职责越界）: %v", err)
+
+	// 穿过目录链接读普通内容：允许（目录整体开放）。
+	if err := os.WriteFile(filepath.Join(cfgDir, "sessions.jsonl"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readTool.Call(context.Background(), "read_file",
+		`{"path":`+jsonStr(filepath.Join(steal, "sessions.jsonl"))+`}`); err != nil {
+		t.Fatalf("普通会话文件应可读（目录整体开放）: %v", err)
+	}
+	// 穿过目录链接读密钥：拒绝。
+	out, err := readTool.Call(context.Background(), "read_file", `{"path":`+jsonStr(filepath.Join(steal, "settings.json"))+`}`)
+	if err == nil {
+		t.Fatalf("❌ 目录软链接成了读密钥的桥，读到了: %s", out)
+	}
+	if containsSecret(out) {
+		t.Fatalf("❌ 密钥泄漏: %s", out)
 	}
 }
 
-// TestAllowedSubtreesMatchSandboxOpenSubpaths 钉住两处放行名单同步。
+// TestHarnessSecretRuleIsSingleSource 钉住「密钥文件判据只写一处」这条结构约束。
 //
-// sandbox.defaultOpenSubpaths 放行 shell 侧、allowedConfigSubtrees 放行文件工具侧，
-// 两者语义必须一致。注释里写了"两处必须同步"，但那只是注释 —— 本仓库吃过
-// 「机制在生产悄悄失效数月」的亏，所以要有断言。
-//
-// 这里比对**去掉前缀后的相对路径集合**（defaultOpenSubpaths 用 "~/..." 相对 home）。
-func TestAllowedSubtreesMatchSandboxOpenSubpaths(t *testing.T) {
-	got := map[string]bool{}
-	for _, s := range allowedConfigSubtrees {
-		got[s] = true
-	}
-	// 预期集合：与 sandbox.defaultOpenSubpaths 的几项逐字对应。
-	// previews **不在**这里：它是只读放行（readOnlyConfigSubtrees /
-	// sandbox.defaultReadOnlyOpenSubpaths，写侧由 SeatbeltPolicyMakesPreviewsReadOnly
-	// 与 previews_path_guard_test.go 各自钉住）。
-	want := map[string]bool{"plugins": true, "runtime": true, "memory": true}
-	for k := range want {
-		if !got[k] {
-			t.Errorf("文件工具放行名单缺少 %q（沙箱侧 defaultOpenSubpaths 有）—— 两处不同步", k)
+// 以前这套策略在 5 个地方各写一份（tools/builtin、desktop/bridge、runtime、agents、
+// sandbox），注释里写着"两处必须同步"——而同步只能靠人记得。现在判据只在
+// harnesscfg：沙箱（SBPL regex / bwrap 掩蔽）、文件工具、codemode、@引用 全部调用它。
+func TestHarnessSecretRuleIsSingleSource(t *testing.T) {
+	home := t.TempDir()
+	cfgDir := harnesscfg.Dir(home)
+	for _, name := range harnesscfg.SecretFiles {
+		if !harnesscfg.IsSecretPath(cfgDir, filepath.Join(cfgDir, name)) {
+			t.Fatalf("%s 必须是受保护密钥文件", name)
+		}
+		// 备份是密钥副本：按前缀一并保护（只列文件名会漏掉最常见的 .bak）。
+		if !harnesscfg.IsSecretPath(cfgDir, filepath.Join(cfgDir, name+".bak-pre-prices")) {
+			t.Fatalf("%s 的备份必须一并保护", name)
 		}
 	}
-	for k := range got {
-		if !want[k] {
-			t.Errorf("文件工具放行名单多出 %q —— 确认它是否也需要加进 sandbox.defaultOpenSubpaths", k)
+	// 子目录里的同名文件是**用户数据**，不是密钥（否则会话里存一份 settings.json 快照就踩雷）。
+	if harnesscfg.IsSecretPath(cfgDir, filepath.Join(cfgDir, "sessions", "s1", "settings.json")) {
+		t.Fatal("子目录里的同名文件不该被当成密钥")
+	}
+	// 目录其余内容一律开放。
+	for _, p := range []string{
+		filepath.Join(cfgDir, "metrics.jsonl"),
+		filepath.Join(cfgDir, "sessions", "s1.jsonl"),
+		filepath.Join(cfgDir, "memory", "repos", "github.com-x", "MEMORY.md"),
+		filepath.Join(cfgDir, "previews", "abcdef", "index.html"),
+	} {
+		if err := DenyHarnessConfigPath(p); err != nil {
+			t.Fatalf("%s 应可读（~/.go-code 整体开放）: %v", p, err)
+		}
+		if err := DenyHarnessConfigPathWrite(p); err != nil {
+			t.Fatalf("%s 应可写（~/.go-code 整体开放）: %v", p, err)
 		}
 	}
 }

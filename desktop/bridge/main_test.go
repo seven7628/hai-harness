@@ -403,9 +403,18 @@ func TestDispatchMultiWorkspace(t *testing.T) {
 	if lines := readLines(buf); len(lines) == 0 || lines[0]["ok"] != true {
 		t.Fatal("同 workspace 会话命令应成功")
 	}
+	// 跨 workspace 用 idA：bridge 只把它当作「那个 workspace 里这个会话的设置」
+	// （未物化会话记成初值，见 session_mode.go），**绝不能**改到 wsA 的活会话上。
+	before := m.get(wsA, idA).effort
 	m.dispatch(cmd(0, "switch_effort", map[string]any{"workspace": wsB, "session_id": idA, "effort": "high"}))
-	if lines := readLines(buf); len(lines) == 0 || lines[0]["ok"] != false {
-		t.Fatal("跨 workspace 用 idA 应 not found")
+	if lines := readLines(buf); len(lines) == 0 || lines[0]["ok"] != true {
+		t.Fatal("跨 workspace 的会话设置应记录成功（不报错、不物化）")
+	}
+	if got := m.get(wsA, idA).effort; got != before {
+		t.Fatalf("跨 workspace 的设置串到了 wsA 的会话上：%q → %q", before, got)
+	}
+	if m.get(wsB, idA) != nil {
+		t.Fatal("不该为另一个 workspace 里的陌生 id 物化会话")
 	}
 
 	// shutdown 只关 wsA；wsB 会话不受影响

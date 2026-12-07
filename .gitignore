@@ -211,3 +211,6 @@ tsc_out.txt
 # artifact_promote 的来源目录（.scratch/<name>/ → 全局产物库）。是设计草稿，不是发布物；
 # 草稿一旦 promote 成 artifact 才有稳定路径，留在工作区里只会被误提交。
 /.scratch/
+
+# 宣传片取帧产物（promo/capture.mjs 生成的截图序列，24 MB，可随时重跑）
+/promo/cap/

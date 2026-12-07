@@ -8,18 +8,15 @@ import (
 	"testing"
 )
 
-// 预览产物缓存子树（~/.go-code/previews，R08a）的放行口径：**读开、写关**。
+// 预览产物缓存（~/.go-code/previews，R08a）在新口径下的行为。
 //
-// 为什么会有这个放行子树：office_convert / office_render 的产物（PDF/PNG）落在
-// ~/.go-code/previews，模型随后要用 read_file 读回，而 read_file 与所有文件工具共用
-// denyHarnessConfigPath。不加这一档，表现是「转换成功但读不回」。
+// 2026-12 用户决策：~/.go-code **整体开放**，只 deny settings.json* / keys.json*。
+// 因此 previews 不再"读开写关"（此前只读的理由是防伪造预览：缓存条目能写，模型就能
+// 把 index.html 换成伪造内容给用户看）。判据见 harnesscfg；本文件钉住的是新口径的
+// 边界 —— **写也放行**，但经软链接/硬链接指向密钥文件时仍然拒绝（否则整棵开放就成了
+// 通往密钥的桥）。
 //
-// 为什么还必须**只读**：缓存条目 = 「这份文档的预览」。能写 = 模型可以把 index.html
-// 换成任意 PDF/PNG，用户看到的是**看起来属于这份文档**的伪造内容。缓存键是内容哈希、
-// 模型算得出来 —— 所以「难猜」不是防线，只读才是。
-//
-// 本文件钉四件事：读得动（功能成立）、写被拒（安全）、软链接与硬链接都逃不出去
-// （同 memory 子树的两条链）、同目录其它 .go-code 内容照旧保护。
+// 本文件钉三件事：读得动（功能成立）、写放行（新决策）、两条链接桥仍被拒。
 func previewsFixture(t *testing.T) (cfgDir, entry, htmlPath string) {
 	t.Helper()
 	home := setupCfgHome(t)
@@ -52,27 +49,24 @@ func TestPreviewsEntryIsReadable(t *testing.T) {
 	}
 }
 
-// 写拒绝：write_file / edit_file 都不能改缓存条目（改了就是伪造预览）。
-func TestPreviewsEntryIsNotWritable(t *testing.T) {
+// 写放行：2026-12 决策后 ~/.go-code 整体可写（只有密钥文件例外）。
+// 口径变化要在测试里写明，别让后人以为"只读保护丢了"。
+func TestPreviewsEntryIsWritable(t *testing.T) {
 	_, _, htmlPath := previewsFixture(t)
-	if err := DenyHarnessConfigPathWrite(htmlPath); err == nil {
-		t.Fatal("写门面放行了 previews（缓存可被改写）")
+	if err := DenyHarnessConfigPathWrite(htmlPath); err != nil {
+		t.Fatalf("新口径下 previews 应可写（2026-12 决策：只 deny 密钥文件），实际被拒: %v", err)
 	}
 	ft := NewFileTools(t.TempDir())
 	if _, err := toolByName(t, ft, "write_file").Call(context.Background(), "write_file",
-		`{"path":`+jsonStr(htmlPath)+`,"content":"PWNED"}`); err == nil {
-		t.Fatal("write_file 改写了预览缓存")
-	}
-	if _, err := toolByName(t, ft, "edit_file").Call(context.Background(), "edit_file",
-		`{"path":`+jsonStr(htmlPath)+`,"old_string":"ok","new_string":"pwned"}`); err == nil {
-		t.Fatal("edit_file 改写了预览缓存")
+		`{"path":`+jsonStr(htmlPath)+`,"content":"REWRITTEN"}`); err != nil {
+		t.Fatalf("write_file 应能写 previews: %v", err)
 	}
 	b, err := os.ReadFile(htmlPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(b) != "<html>ok</html>" {
-		t.Fatalf("缓存内容被改写: %q", b)
+	if string(b) != "REWRITTEN" {
+		t.Fatalf("写入没有落盘: %q", b)
 	}
 }
 
@@ -128,16 +122,25 @@ func TestPreviewsHardlinkCannotEscapeToConfig(t *testing.T) {
 	}
 }
 
-// 反向：同目录下别的 .go-code 内容照旧保护（放行只限这一个子树）。
-func TestOtherConfigPathsStayProtected(t *testing.T) {
+// 反向：2026-12 口径下 ~/.go-code 其余内容全都放行，唯一例外是密钥文件。
+func TestOtherConfigPathsAreOpenExceptSecrets(t *testing.T) {
 	cfgDir, _, _ := previewsFixture(t)
 	for _, p := range []string{
 		filepath.Join(cfgDir, "events", "x.jsonl"),
 		filepath.Join(cfgDir, "sessions", "ws", "s.json"),
 		filepath.Join(cfgDir, "previews-other", "index.html"),
 	} {
+		if err := DenyHarnessConfigPath(p); err != nil {
+			t.Fatalf("~/.go-code 已整体开放，不该被拦: %s: %v", p, err)
+		}
+	}
+	for _, p := range []string{
+		filepath.Join(cfgDir, "settings.json"),
+		filepath.Join(cfgDir, "keys.json"),
+		filepath.Join(cfgDir, "settings.json.bak"),
+	} {
 		if err := DenyHarnessConfigPath(p); err == nil {
-			t.Fatalf("受保护路径被误放行: %s", p)
+			t.Fatalf("密钥文件必须仍被拦: %s", p)
 		}
 	}
 }

@@ -4,8 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -33,6 +38,26 @@ const (
 	// OpenCodeUserAgent 客户端自报身份（官网要求的 "my-coding-agent/1.0" 形态）。
 	// 版本号仅供网关侧流量归因，不参与请求语义。
 	OpenCodeUserAgent = "github.com/seven7628/hai-harness/0.1.0"
+
+	// OpenCodeTraceEnv 路由/耗时探针（默认关；值 = 1 → stderr，其它非空值 = 追加到该文件）。
+	//
+	// 为什么需要它：网关按 x-opencode-session 做「路由 + 前缀缓存」亲和，用户报障
+	// 「同一历史会话每轮都慢、新会话正常」时，唯一的判别手段是**同一份请求体**在
+	// 「旧 sid」与「新 sid」下的首字节耗时对比，以及网关回显的路由头。探针只读
+	// （不改请求体、不改头、不改响应），关掉后零成本。
+	//
+	// 输出一行/请求：sid、路径、HTTP 状态、首包耗时（响应头）、首字节耗时（流式正文
+	// 第一个字节 —— 这才是「首字等待」的传输层口径）、以及路由相关的响应头。
+	OpenCodeTraceEnv = "HAI_OPENCODE_TRACE"
+
+	// OpenCodeSessionSaltEnv 给 x-opencode-session 追加后缀（默认空 = 不加）。
+	//
+	// 用途单一：验证「旧会话被钉在一条差路由上」。设成任意非空值后重启 APP，
+	// 同一历史会话的 sid 变成 <sid>-<salt>，网关重新分流；若延迟立刻回到新会话
+	// 水平而请求体一字未变，就能定性为路由亲和而不是上下文体积/预填。
+	// 代价：网关侧的 prompt cache 亲和也一起失效（第一轮全量预填），所以它是
+	// 实验开关，不是产品级修复 —— 修法见下面 saltSession 的注释。
+	OpenCodeSessionSaltEnv = "HAI_OPENCODE_SESSION_SALT"
 )
 
 // IsOpenCodeGateway baseURL 是否指向 OpenCode Go 网关（域名含 opencode.ai）。
@@ -70,6 +95,12 @@ type openCodeGatewayTransport struct {
 	// 网关对缺该头的请求直接 400 拒绝整轮对话，而 SessionID 并非所有调用路径都下发
 	//（标题生成、压缩调用等旁路请求）。宁可送一个路由次优但稳定的 id，也不让请求失败。
 	fallbackSession string
+
+	// salt 追加到会话 id 的后缀（空 = 不加；OpenCodeSessionSaltEnv 驱动，实验开关）。
+	salt string
+
+	// trace 路由/耗时探针（nil = 关；见 OpenCodeTraceEnv）。
+	trace *gatewayTracer
 }
 
 func (t *openCodeGatewayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -77,13 +108,165 @@ func (t *openCodeGatewayTransport) RoundTrip(req *http.Request) (*http.Response,
 	if sid == "" {
 		sid = t.fallbackSession
 	}
+	sid = t.saltSession(sid)
 	if sid != "" {
 		req.Header.Set(OpenCodeSessionHeader, sid)
 	}
 	// 无条件覆盖 UA：SDK 自带的通用名正是官网要求避免的形态，请求链路上没有需要
 	// 保留的合法既有值（调用方显式设置的 UA 亦让位于网关准入要求）。
 	req.Header.Set("User-Agent", OpenCodeUserAgent)
-	return t.base.RoundTrip(req)
+	if t.trace == nil {
+		return t.base.RoundTrip(req)
+	}
+	return t.trace.roundTrip(t.base, req, sid)
+}
+
+// saltSession 给会话 id 追加实验后缀。
+//
+// **不要把它当成「路由修不好就换 sid」的产品级解法**：sid 同时是网关侧的
+// prompt cache 亲和的 key（见 OpenCodeSessionHeader 注释），每轮换值 = 每轮全量预填，
+// 用一个确定性的慢换一个不确定的快。真正的修法在于先量出「慢在预填还是在排队/路由」：
+// 上下文体积导致的慢该由 compress_threshold 治理，路由/排队导致的慢是网关侧的问题
+// （换回单个会话的 sid 也只能缓解，且要接受丢掉缓存亲和）。
+func (t *openCodeGatewayTransport) saltSession(sid string) string {
+	if t.salt == "" || sid == "" {
+		return sid
+	}
+	return sid + "-" + t.salt
+}
+
+// gatewayTracer 探针输出（单次请求一行；文件/通道用互斥保护，多路并发不交错）。
+type gatewayTracer struct {
+	mu  sync.Mutex
+	out io.Writer
+}
+
+// newGatewayTracer 按 OpenCodeTraceEnv 的取值构造探针（空/未知 → nil）。
+// 值 "1"/"true"/"stderr" → stderr；其它值视为追加写入的文件路径。
+func newGatewayTracer() *gatewayTracer {
+	v := strings.TrimSpace(os.Getenv(OpenCodeTraceEnv))
+	switch strings.ToLower(v) {
+	case "":
+		return nil
+	case "1", "true", "stderr":
+		return &gatewayTracer{out: os.Stderr}
+	}
+	f, err := os.OpenFile(v, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[opencode-trace] 无法打开 %s: %v（改为 stderr）\n", v, err)
+		return &gatewayTracer{out: os.Stderr}
+	}
+	return &gatewayTracer{out: f}
+}
+
+func (g *gatewayTracer) printf(format string, args ...any) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	fmt.Fprintf(g.out, format, args...)
+}
+
+// routeHeaders 与网关路由/分流相关的响应头（别的头不落，避免把 cookie 之类写进日志）。
+//
+// server-timing 是**最关键的一个**（2026-12 调研）：OpenCode 网关的总耗时几乎全部落在
+// `server-timing: gateway;dur=10, upstream;dur=1447, total;dur=1498` 的 `upstream;dur`，
+// 网关自身 `gateway;dur` 正常 <50ms。也就是说「慢」在传输层就能定性成
+// 「网关排队」还是「上游模型」，不必靠猜。
+func routeHeaders(h http.Header) string {
+	var b strings.Builder
+	for k, vs := range h {
+		lk := strings.ToLower(k)
+		switch {
+		case lk == "server-timing", strings.Contains(lk, "opencode"),
+			strings.Contains(lk, "provider"), strings.Contains(lk, "upstream"),
+			strings.Contains(lk, "region"), strings.Contains(lk, "cache"),
+			strings.HasPrefix(lk, "x-ratelimit"), lk == "server", lk == "x-request-id",
+			lk == "cf-ray", lk == "x-served-by", lk == "x-model":
+		default:
+			continue
+		}
+		b.WriteString(" " + k + "=" + strings.Join(vs, ","))
+	}
+	if b.Len() == 0 {
+		return " -"
+	}
+	return b.String()
+}
+
+func (g *gatewayTracer) roundTrip(base http.RoundTripper, req *http.Request, sid string) (*http.Response, error) {
+	start := time.Now()
+	resp, err := base.RoundTrip(req)
+	headerMs := time.Since(start).Milliseconds()
+	if err != nil {
+		g.printf("[opencode-trace] %s sid=%s err=%v header_ms=%d\n",
+			req.URL.Path, sid, err, headerMs)
+		return nil, err
+	}
+	g.printf("[opencode-trace] %s sid=%s status=%d header_ms=%d stream=%v%s\n",
+		req.URL.Path, sid, resp.StatusCode, headerMs,
+		resp.ContentLength < 0, routeHeaders(resp.Header))
+	if resp.Body != nil {
+		resp.Body = &firstByteBody{ReadCloser: resp.Body, start: start, g: g,
+			path: req.URL.Path, sid: sid, status: resp.StatusCode}
+	}
+	return resp, nil
+}
+
+// sseBodyIDRe 从流式首帧里取响应体的 `id`（`gw-<worker>-…` / `chatcmpl-…` / 十六进制）。
+//
+// 用途只有观测：2026-11-11 起网关把同一会话的请求**跨 worker 负载均衡**，所以
+// `gw-<worker>-` 各请求不同 = 同会话并没有被钉在一个 worker 上（前缀缓存亲和变弱），
+// 全部相同 = 仍是亲和路由。老版本（2026-11-07）这个 id 直接区分快慢分片。
+var sseBodyIDRe = regexp.MustCompile(`"id"\s*:\s*"([^"\\]{1,64})"`)
+
+// firstByteBody 记录流式正文第一个字节的时刻 —— 传输层能看到的「首字等待」
+// （服务端排队 + 预填都在这一段时间里；二者的区分靠 usage 的 cacheRead），
+// 并顺带从首帧取一次响应体 id（见 sseBodyIDRe）。
+type firstByteBody struct {
+	io.ReadCloser
+	start  time.Time
+	g      *gatewayTracer
+	path   string
+	sid    string
+	status int
+	once   sync.Once
+
+	// peek 累积首帧前缀用于取 id（只留首 4KB，找得到就停；不参与业务）。
+	peek   []byte
+	idDone bool
+}
+
+func (b *firstByteBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.once.Do(func() {
+			b.g.printf("[opencode-trace] %s sid=%s status=%d first_byte_ms=%d\n",
+				b.path, b.sid, b.status, time.Since(b.start).Milliseconds())
+		})
+		b.peekID(p[:n])
+	}
+	return n, err
+}
+
+func (b *firstByteBody) peekID(chunk []byte) {
+	if b.idDone {
+		return
+	}
+	if len(b.peek) < 4096 {
+		room := 4096 - len(b.peek)
+		if len(chunk) < room {
+			room = len(chunk)
+		}
+		b.peek = append(b.peek, chunk[:room]...)
+	}
+	if m := sseBodyIDRe.FindSubmatch(b.peek); m != nil {
+		b.idDone = true
+		b.g.printf("[opencode-trace] %s sid=%s body_id=%s\n", b.path, b.sid, m[1])
+		return
+	}
+	if len(b.peek) >= 4096 {
+		b.idDone = true // 首 4KB 里没有 id：不猜，也不再累积
+		b.peek = nil
+	}
 }
 
 // OpenCodeGatewayClient 用协议头注入 transport 包装 client（仅网关端点调用；
@@ -100,8 +283,13 @@ func OpenCodeGatewayClient(client *http.Client) *http.Client {
 		}
 	}
 	return &http.Client{
-		Transport: &openCodeGatewayTransport{base: base, fallbackSession: NewOpenCodeSessionID()},
-		Timeout:   timeout,
+		Transport: &openCodeGatewayTransport{
+			base:            base,
+			fallbackSession: NewOpenCodeSessionID(),
+			salt:            strings.TrimSpace(os.Getenv(OpenCodeSessionSaltEnv)),
+			trace:           newGatewayTracer(),
+		},
+		Timeout: timeout,
 	}
 }
 

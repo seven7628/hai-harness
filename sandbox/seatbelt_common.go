@@ -5,55 +5,36 @@ import (
 	"strings"
 )
 
-// defaultSensitivePaths 敏感路径默认清单（相对 home）：沙箱内强制 deny 读写。
+// defaultSensitivePaths 敏感**目录**默认清单（相对 home）：沙箱内强制 deny 读写。
 //
-// 编码场景采用 allow-by-default：home、SSH、Git credential helper、云 SDK、
-// 包管理器缓存和 Keychain 默认可用，避免沙箱阻断正常开发工作流（git push、
-// go mod、npm、cargo、云 CLI 等）。这里只保护 go-code 自身的配置和密钥；
-// 用户若需要完全宿主等价行为，可通过 sandbox.mode=none 关闭 Seatbelt。
-var defaultSensitivePaths = []string{
-	".go-code", // go-code 配置：settings.json（可能含 api_key）/ keys.json
-}
+// 空 —— 2026-12 用户决策：~/.go-code 整体开放（见 harnesscfg 包头的理由：把整棵目录
+// 挡在沙箱外，直接后果是"一条 ls 撞上拦截，然后卡在放行审批上"）。仍然 deny 的只剩
+// 两个密钥文件，判据与名单只在 harnesscfg 一处（defaultSecretRegex / SecretPaths）。
+//
+// 目录本身仍然是**可写**的（defaultOpenSubpaths 里那一项）：受管 Python 运行时要写
+// venv/__pycache__、会话与事件日志要写盘。用户仍可通过 settings 的
+// sandbox.sensitive_paths 加回任意目录（WithSensitivePaths），那条路径按 subtree deny
+// 处理，且显式 deny 优先（见 profile.go 的 filterExplicitDenied）。
+var defaultSensitivePaths = []string{}
 
-// defaultOpenSubpaths 敏感 deny 中的受管放行子树（相对 home，SBPL 后规则胜 ——
-// 策略里置于敏感 deny 之后精确重开）。三个子树都是「受管 + 只含公开内容」：
+// defaultOpenSubpaths 默认的**读+写**放行子树（相对 home）。
 //
-//   - .go-code/plugins：受管插件目录安装 Browser Use 等组件
-//     （chrome-devtools-mcp 的 node_modules / config / profile），安装、调试与日志
-//     排查都要求沙箱内可读写，否则 MCP Browser Use 不可用。
-//   - .go-code/runtime：受管 Python 运行时（venv + requirements.lock，见 runtime 包）。
-//     不放行则沙箱内跑 venv python 直接崩（2026-09 实测）：
-//     `Fatal Python error: init_import_site: Failed to import the site module`
-//     —— .go-code 的 deny 罩住了运行时目录，site 模块加载失败。写权限同样必需
-//     （解释器要写 __pycache__）。该目录只含解释器与 PyPI 公开库，无任何密钥。
+// 现在只有一项：配置目录本身（~/.go-code）。它不是"从敏感 deny 里重开"（那层已经没有
+// 了，见 defaultSensitivePaths），而是**写授权**：home 默认只读（HomeWrite 才可写），
+// 而受管运行时（~/.go-code/runtime/python 的 venv ＋ __pycache__）、会话/事件日志、
+// plugins、memory 都要求命令能写。少了这一条，沙箱内跑 venv python 会直接崩
+// （`Fatal Python error: init_import_site`，2026-09 实测）—— 而 2026-12 的真链路测试
+// （refextract_real_test / readOnlyConvertSandbox）把它重新暴露出来。
 //
-// 注意：文件工具侧（tools/builtin.denyHarnessConfigPath 及其同语义副本）必须同步
-// 放行同样的子树，否则「沙箱能跑但文件工具读写不了」两边行为不一致。
-// .go-code 其余（settings.json 明文密钥 / sessions / events 历史）仍保持 deny 读写。
-var defaultOpenSubpaths = []string{
-	".go-code/plugins",
-	".go-code/runtime",
-	// .go-code/memory：Project Memory 目录（官方 auto memory）。官方形态是模型用
-	// **标准文件工具**读写记忆，没有记忆专用工具（技术方案 §1）；不放行则 bash 侧
-	// 写不了记忆，与文件工具侧行为不一致。该子树下只有记忆文件（0600），无密钥。
-	".go-code/memory",
-}
+// 密钥文件（settings.json* / keys.json*）由 SecretRegex 在**最后**再 deny 一次，
+// 所以这里放开整棵目录不会把密钥打开。
+var defaultOpenSubpaths = []string{".go-code"}
 
-// defaultReadOnlyOpenSubpaths 敏感 deny 中**只读**放行的受管子树（相对 home）。
+// defaultReadOnlyOpenSubpaths 读放行、写拒绝的子树（机制见 profile.go）。
 //
-// 与 defaultOpenSubpaths 的差别是写：策略里先 allow file-read*，再用
-// `(deny file-write* (subpath ...))` 收尾（SBPL 后规则胜）关掉写 —— 读要开、写要关，
-// 否则「放行」等于把这条路径交给 shell 任意改写。
-//
-// .go-code/previews：预览产物缓存（R08a，conversion 服务的内容寻址目录）。
-//   - 必须能读：office 预览的面板渲染走 file_preview 读 html_path
-//     （bridge 的 resolveWorkspacePath 复用 denyHarnessConfigPath，不放行就
-//     「转换成功但读不回」）；
-//   - 必须不能写：缓存条目 = 「这份文档的预览」。能写 = 模型可以把 index.html 换成
-//     任意 HTML，用户看到的是**看起来属于这份文档**的伪造内容。缓存键是内容哈希、
-//     模型算得出来，所以「难猜」不是防线，只读才是。
-//   - 不放 .go-code/runtime 下：那份子树属于受管 Python 运行时，升级/重装会整目录替换。
-var defaultReadOnlyOpenSubpaths = []string{".go-code/previews"}
+// 默认空：2026-12 用户决策把 ~/.go-code 整体开放，previews（预览缓存）也不再"读开写关"
+// —— 此前只读的理由是防伪造预览，属于"目录级过滤"，与本次决策冲突。
+var defaultReadOnlyOpenSubpaths = []string{}
 
 // deviceReadPaths / deviceWritePaths 常规 shell 运行必需设备白名单（2026-08-28 误伤修复）。
 // 实测：bash 进程替换 <(...) 读 /dev/fd/N —— brew.sh 等脚本依赖，缺省默认全拒会直接
@@ -129,6 +110,16 @@ type Seatbelt struct {
 	explicitSensitive []string
 	openExtra         []string // WithOpenSubpaths 注入的额外放行子树（绝对路径；构造期归一）
 	readOnlyExtra     []string // WithReadOnlyPaths 注入的只读子树（读放行、写不放行）
+
+	// SecretRegex 只 deny 读写的**密钥文件**（POSIX 正则，绝对路径锚定）。
+	// 默认由 harnesscfg.SecretPathRegex 生成：~/.go-code/settings.json* / keys.json*
+	// （备份一并覆盖）。2026-12 用户决策：.go-code 整体开放，只留这两个文件。
+	// 策略里**最后**发：任何后置 allow（home 可写、carve-out、readOnlyExtra）都不能
+	// 把它重新打开。
+	SecretRegex string
+	// SecretFiles 与 SecretRegex 同一判据的具体路径（当前存在的），供按挂载掩蔽的
+	// 后端（bubblewrap 用 --ro-bind /dev/null）使用 —— 掩蔽点必须存在。
+	SecretFiles []string
 }
 
 // 构造选项类型定义在 profile.go（Option + 兼容别名 SeatbeltOption）。
@@ -148,7 +139,8 @@ func WithSensitivePaths(paths []string) SeatbeltOption {
 // WithHomeWrite 允许写入 home 目录（用户级包安装：pip user-site、npm/nvm、~/go、
 // ~/.cargo、~/.gem 等）。风险权衡：home 可写后，持久化安全交给
 //  1. bash 静态高危命令拦截（rm -rf 家目录/根、sudo、磁盘操作、curl|sh 等）
-//  2. Sensitive 路径强制 deny 读+写（.ssh/.aws/.go-code 等私钥/凭证目录不受 home 放宽影响）
+//  2. Sensitive 路径强制 deny 读+写（用户配置的 .ssh/.aws 等目录）+ 密钥文件 deny
+//     （~/.go-code/settings.json / keys.json，见 harnesscfg）不受 home 放宽影响
 //  3. WithRelease 放行门（命中拦截时需用户确认才绕过沙箱重跑）
 func WithHomeWrite() SeatbeltOption {
 	return func(s *Seatbelt) { s.HomeWrite = true }

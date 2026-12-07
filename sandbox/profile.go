@@ -14,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/seven7628/hai-harness/harnesscfg"
 )
 
 // Option 本地沙箱后端的构造选项（macOS Seatbelt / Linux bubblewrap 共用）。
@@ -79,6 +81,14 @@ func newProfile(workspace string, opts []Option) (*Seatbelt, error) {
 	for i, p := range s.readOnlyExtra {
 		s.readOnlyExtra[i] = resolveRealPath(resolveHome(s.Home, p))
 	}
+	// 仍然受保护的**密钥文件**（2026-12 用户决策：~/.go-code 整体开放，只 deny
+	// settings.json* / keys.json）。判据与名单只在 harnesscfg 一处 —— 这里的正则
+	// 与文件工具 / codemode / @引用用的是同一份规则。
+	s.SecretRegex = harnesscfg.SecretPathRegex(s.Home)
+	s.SecretFiles = harnesscfg.SecretPaths(s.Home, func(p string) bool {
+		_, err := os.Stat(p)
+		return err == nil
+	})
 	return s, nil
 }
 

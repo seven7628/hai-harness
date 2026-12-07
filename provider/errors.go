@@ -158,6 +158,57 @@ func (e *StreamStallError) SetCause(err error) {
 	e.Cause = err
 }
 
+// GatewayStallError 「连续多次根本没有首字，重试层主动停手」（2026-12-07，用户实测：
+// 12 分钟只成功 2 次调用，其中多次按 2m30s 首字预算逐次空等，用户只看到「工作中」）。
+//
+// 与 FirstChunkTimeoutError 的分工：后者描述**一次尝试**没等到首字（上游无响应）；
+// 本错误是**策略结论**：这几次尝试一分钱产出都没有，继续按原价空等是把用户的时间
+// 花在一条没响应的链路上，于是提前收手。它只在 agents 的重试层构造，provider 不产生。
+//
+// 为什么仍然归到 upstream_unavailable（不新增 ErrorKind）：前端「供应商侧瞬时故障」
+// 归因与处理动作完全一致（稍后重试 / 换模型 / 换线路），新增标签只会让 UI 多一个
+// 没人实现的分支（见 isUpstreamUnavailable 的注释）。区别只体现在**文案**上。
+type GatewayStallError struct {
+	Attempts int           // 已尝试次数（含最后一次）
+	Stalled  time.Duration // 这些尝试里空等的累计墙钟
+	Budget   time.Duration // 策略预算（StallRetryTotalBudget，仅用于文案）
+	Last     error         // 最后一次尝试的错误（诊断用）
+}
+
+func (e *GatewayStallError) Error() string {
+	if e == nil {
+		return ""
+	}
+	msg := fmt.Sprintf("上游连续 %d 次没有任何首字输出（累计空等 %s，已停止重试）：网关排队或无响应，最后一次是",
+		e.Attempts, roundSeconds(e.Stalled))
+	if e.Last != nil {
+		msg += "「" + e.Last.Error() + "」"
+	} else {
+		msg += "未知错误"
+	}
+	msg += "。这不是本地上下文或工具的问题：建议稍后重试，或切换到另一个模型/线路。"
+	return msg
+}
+
+func (e *GatewayStallError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Last
+}
+
+// roundSeconds 文案用：亚秒给毫秒、其余给整秒（30.4s → 30s；90.6s → 1m31s），
+// 不暴露纳秒噪音。亚秒那档只是为了让极小的策略值（测试/极端配置）不至于显示成 0s。
+func roundSeconds(d time.Duration) string {
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Round(time.Second)/time.Second))
+	}
+	return time.Duration(d.Round(time.Second)).String()
+}
+
 // 错误分类（传导到 Agent/Session 层的类型标签，供上层区分处理：
 // 瞬时错误重试耗尽可稍后重试；永久错误是配置/参数问题，重试无意义）。
 const (
@@ -468,6 +519,11 @@ func isUpstreamUnavailable(err error) bool {
 	// 流式停滞同档（流开始后上游连接挂死）：与首字超时同一归因路径。
 	var st *StreamStallError
 	if errors.As(err, &st) {
+		return true
+	}
+	// 连续无首字后的主动停手（策略结论，同样是上游侧）：见 GatewayStallError。
+	var gs *GatewayStallError
+	if errors.As(err, &gs) {
 		return true
 	}
 	return IsUpstreamUnavailableText(err.Error())

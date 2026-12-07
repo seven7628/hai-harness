@@ -291,17 +291,24 @@ func TestHubEngineSandboxRootsAtAgentHome(t *testing.T) {
 		realHome = home
 	}
 	exposed := `(allow file-write* (subpath "` + realHome + `"))`
-	denyLine := `(deny file-write* (subpath "` + filepath.Dir(filepath.Dir(filepath.Dir(realHome))) + `"))`
 	if !strings.Contains(seat.Policy, exposed) {
 		t.Fatalf("hub sandbox does not allow writing its own home:\n%s", seat.Policy)
 	}
-	// 生产布局下 ~/.go-code 是默认敏感 deny：重开 allow 必须排在 deny 之后（SBPL 后规则胜）。
-	if di := strings.Index(seat.Policy, denyLine); di >= 0 {
-		if ai := strings.LastIndex(seat.Policy, exposed); ai < di {
-			t.Fatalf("hub home re-open must come AFTER the sensitive deny\n%s", seat.Policy)
-		}
-	} else {
-		t.Fatalf("expected ~/.go-code deny in policy:\n%s", seat.Policy)
+	// 2026-12 起 ~/.go-code 不再整棵 deny（只 deny 密钥文件）：智能体 home 落在
+	// ~/.go-code/hub/homes/ 下也照样可读写，且那条密钥 deny 必须是**最后**一条
+	// —— home 可写时，更早的 deny 会被后面的写放行覆盖。
+	cfgDir := filepath.Dir(filepath.Dir(filepath.Dir(realHome)))
+	denyLine := `(deny file-write* (subpath "` + cfgDir + `"))`
+	if strings.Contains(seat.Policy, denyLine) {
+		t.Fatalf("~/.go-code 不应再整棵 deny:\n%s", seat.Policy)
+	}
+	secretDeny := "(deny file-read* file-write* (regex "
+	di := strings.LastIndex(seat.Policy, secretDeny)
+	if di < 0 {
+		t.Fatalf("策略缺密钥文件 deny（settings.json/keys.json 会可读）:\n%s", seat.Policy)
+	}
+	if tail := seat.Policy[di:]; strings.Contains(tail, "(allow file-write*") {
+		t.Fatalf("密钥 deny 之后仍有写放行（后规则胜 → 又被打开）:\n%s", tail)
 	}
 	// tools.bash_roots：额外根只读（读放行、写不放行）。
 	ro := t.TempDir()

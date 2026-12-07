@@ -3,6 +3,9 @@
 package sandbox
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -50,19 +53,49 @@ func TestSeatbeltPolicyMakesPreviewsReadOnly(t *testing.T) {
 	}
 }
 
-// 默认清单本身的自洽性：只读与读写两份清单不许交叉（交叉 = 一边写放行、
-// 一边写拒绝，行为取决于拼接顺序 —— 这类 bug 只在生产某条路径上才显形）。
-func TestDefaultOpenSubpathsDoNotOverlap(t *testing.T) {
-	seen := map[string]string{}
-	for _, p := range defaultOpenSubpaths {
-		seen[p] = "read-write"
+// 默认策略的口径（2026-12 用户决策）：**不 deny 任何目录**，只 deny 配置目录直属的
+// 两个密钥文件（settings.json* / keys.json*），且那条 deny 必须是策略里**最后**一条
+// —— home 可写时，更早的 deny 会被后面的 allow file-write* 覆盖掉。
+//
+// 断言对象是 buildPolicy 的输出（纯函数），不起子进程；真跑 sandbox-exec 的验收在
+// open_subpaths_test.go 的 TestDefaultPolicyOpensHarnessDirButDeniesSecrets。
+func TestDefaultPolicyOnlyDeniesSecretFiles(t *testing.T) {
+	if len(defaultSensitivePaths) != 0 {
+		t.Fatalf("默认敏感目录清单应为空（~/.go-code 整体开放），实际: %v", defaultSensitivePaths)
 	}
-	for _, p := range defaultReadOnlyOpenSubpaths {
-		if prev, ok := seen[p]; ok {
-			t.Fatalf("子树 %q 同时在 %s 与只读清单里", p, prev)
-		}
+	// 目录本身仍要**可写**（受管 Python 运行时的 venv/__pycache__、会话/事件日志）：
+	// home 默认只读，靠这一项给写授权。只读 carve-out 为空（previews 也放开了）。
+	if len(defaultOpenSubpaths) != 1 || defaultOpenSubpaths[0] != ".go-code" {
+		t.Fatalf("默认写授权应只有配置目录本身，实际: %v", defaultOpenSubpaths)
 	}
-	if len(defaultReadOnlyOpenSubpaths) == 0 {
-		t.Fatal("只读清单为空：previews 必须显式声明")
+	if len(defaultReadOnlyOpenSubpaths) != 0 {
+		t.Fatalf("默认只读 carve-out 应为空，实际: %v", defaultReadOnlyOpenSubpaths)
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".go-code"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sb, err := NewSeatbelt(t.TempDir(), WithHomeWrite(), WithNoProbe())
+	if err != nil {
+		t.Fatalf("NewSeatbelt: %v", err)
+	}
+	pol := sb.Policy
+	secretDeny := fmt.Sprintf("(deny file-read* file-write* (regex %q))", sb.SecretRegex)
+	di := strings.Index(pol, secretDeny)
+	if di < 0 {
+		t.Fatalf("策略里没有密钥文件 deny（settings.json/keys.json 会可读）:\n%s", pol)
+	}
+	// home 的写放行必须排在它之前，否则 deny 形同虚设。
+	hw := strings.Index(pol, fmt.Sprintf("(allow file-write* (subpath %q))", resolveRealPath(home)))
+	if hw < 0 || hw > di {
+		t.Fatalf("密钥 deny 必须排在 home 写放行之后（hw=%d deny=%d）", hw, di)
+	}
+	// deny 之后不许再有 file-write 放行。
+	if tail := pol[di+len(secretDeny):]; strings.Contains(tail, "(allow file-write*") {
+		t.Fatalf("密钥 deny 之后仍有写放行（后规则胜 → 又被打开）:\n%s", tail)
+	}
+	if len(sb.SecretFiles) == 0 {
+		t.Skip("本机没有密钥文件可枚举（SecretFiles 由存在的文件构成）")
 	}
 }

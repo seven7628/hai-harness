@@ -33,6 +33,7 @@ import (
 
 	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/events"
+	"github.com/seven7628/hai-harness/harnesscfg"
 )
 
 // 与旧客户端 desktop/app/electron/main.ts 对齐的引用常量。
@@ -134,26 +135,19 @@ func isAbsWin(p string) bool {
 	return len(p) >= 3 && isDriveLetter(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/')
 }
 
-// sensitivePath 敏感路径判定（⑤）：home 下常见密钥/配置目录 + go-code 自身配置目录。
-// 对齐 Electron main.ts isSensitiveFsPath + tools/builtin denyHarnessConfigPath 语义。
+// sensitivePath 敏感路径判定（⑤）：home 下常见密钥/配置目录 + go-code 自身的密钥文件。
+// 对齐 Electron main.ts isSensitiveFsPath + tools/builtin denyHarnessConfigPath 语义
+// （go-code 那部分已收敛到 harnesscfg：目录整体开放，只 deny 密钥文件）。
 func sensitivePath(abs string) bool {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return false
 	}
 	clean := filepath.Clean(abs)
-	// go-code 自身配置/密钥目录（~/.go-code；plugins/runtime 子树放行）
-	cfgDir := filepath.Join(home, ".go-code")
-	if clean == cfgDir || strings.HasPrefix(clean, cfgDir+string(os.PathSeparator)) {
-		// 受管子树放行（与 tools/builtin.denyHarnessConfigPath 同步）：plugins 为受管
-		// 组件目录、runtime 为受管 Python 运行时（~/.go-code/runtime/python），
-		// 两者都只含公开内容、无密钥。
-		for _, sub := range []string{"plugins", "runtime"} {
-			dir := filepath.Join(cfgDir, sub)
-			if clean == dir || strings.HasPrefix(clean, dir+string(os.PathSeparator)) {
-				return false
-			}
-		}
+	// go-code 自身的密钥文件（~/.go-code/settings.json* / keys.json*）。
+	// 2026-12 用户决策：该目录其余内容整体开放（会话历史/事件/指标/记忆/插件/缓存），
+	// 判据与沙箱、文件工具同源（harnesscfg）；此处只拦 @引用 这扇门。
+	if harnesscfg.IsSecretPath(harnesscfg.Dir(home), clean) {
 		return true
 	}
 	// 常见敏感凭据目录（与 Electron isSensitiveFsPath 对齐）

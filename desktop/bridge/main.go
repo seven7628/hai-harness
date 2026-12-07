@@ -1521,6 +1521,10 @@ type manager struct {
 	// （Linux 缺 bubblewrap / macOS 缺 sandbox-exec）。不记的话每个会话都刷一条事件。
 	sbxWarnMu sync.Mutex
 	sbxWarned map[string]bool
+	// sessionConfigStore 会话级模式/强度选择（见 session_mode.go）：switch_mode /
+	// switch_effort 对**未物化**会话不再丢弃，而是记在这里作为物化初值；已物化会话
+	// 也留一份，执行器淘汰重建后模式不会悄悄退回 auto。
+	sessionConfigStore
 	// hubRuntimes Agent Hub 智能体的运行时，key = agentID（方案 §6.1.1）。
 	// 刻意不放进 workspaces：那些遍历是项目语义（workspace_list / reload / MCP 重放）。
 	hubRuntimes map[string]*workspaceRuntime
@@ -2249,6 +2253,12 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 		return nil, errors.New("create hub session: manager is shutting down")
 	}
 	wsPath := ws.path
+	// 用户在这个会话上选过的思考强度（switch_effort 在它还没物化时落在这里）→ 作为初值：
+	// 会话的第一条命令/第一次请求就是用户选的档位，不存在"先按默认档跑一会儿再切"。
+	storedCfg, hasStoredCfg := m.sessionConfigStore.get(wsPath, id)
+	if hasStoredCfg && storedCfg.effort != "" {
+		effort = storedCfg.effort
+	}
 	// 会话首次创建前自动恢复「上次已启用」的插件（持久化标记；本进程每工作区一次）。
 	// 未安装/启用失败仅记日志，不阻断会话创建。
 	// TEMP-STARTUP A6：插件启用（同步，头号嫌疑——Enable ≤15s + embed 2s）
@@ -2593,8 +2603,13 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	}
 	// 默认模式 = auto（全自动：bash/write/edit 不弹审批、沙箱拦截自动放行）——
 	// 与前端默认 mode='auto' 对齐，避免「UI 显示 auto、bridge 实为 nil(normal 语义)」脱节
-	//（此前导致默认场景仍弹审批/沙箱确认）。switch_mode 由用户切换覆盖。
+	//（此前导致默认场景仍弹审批/沙箱确认）。用户在**会话物化之前**就拨过芯片的话，
+	// sessionConfigStore 里那份选择就是本会话的初值 —— 见 session_mode.go：UI 的
+	// 「完全访问」必须让这个会话的第一条命令就直通，而不是等下一次 switch_mode。
 	bs.mode = parseMode("auto")
+	if hasStoredCfg && storedCfg.mode != nil {
+		bs.mode = storedCfg.mode
+	}
 	s.SetMode(bs.mode)
 	// 后台任务完成 → 自动回传主 Runtime：结果推入主会话（模型下轮可见续跑）+ 发事件（客户端渲染）。
 	// 队列内消息按 FIFO 消费；与 interrupt 同时触发时 abort 立即生效（对运行中 ctx 直接作用），
@@ -3618,25 +3633,35 @@ func (m *manager) dispatch(c command) {
 		m.resp(c, true, "", nil)
 
 	case CmdSwitchMode:
-		bs := m.get(ws, sid)
-		if bs == nil {
-			m.respCode(c, false, "session not found", "session_not_found", nil)
+		// 模式是**会话属性**，必须与 UI 芯片实时一致（见 session_mode.go）。
+		// 未知/空串不再静默退化成 normal 语义：那等于"审批全免 + 沙箱照旧"，
+		// 一个 UI 上不存在、用户也无法察觉的状态。
+		name := str(c.Payload, "mode")
+		mode, ok := parseModeChecked(name)
+		if !ok {
+			m.respCode(c, false, "unknown mode "+fmt.Sprintf("%q", name)+"（可选 auto / hitl / full-access）", "invalid_mode", nil)
 			return
 		}
-		mode := parseMode(str(c.Payload, "mode"))
-		bs.mode = mode
-		bs.s.SetMode(mode) // 快照语义：下一次 Run 生效
+		// 先记住：会话未物化 ⇒ 它是物化初值；已物化 ⇒ 保证被淘汰重建后模式不退回 auto。
+		m.sessionConfigStore.set(ws, sid, func(cfg *sessionConfig) { cfg.mode = mode })
+		if bs := m.get(ws, sid); bs != nil {
+			bs.mode = mode
+			bs.s.SetMode(mode) // 快照语义：下一次 Run 生效；命令级看 bs.mode（沙箱后端每次 Run 重选）
+		}
 		m.resp(c, true, "", map[string]any{"mode": modeName(mode)})
 
 	case CmdSwitchEffort:
-		bs := m.get(ws, sid)
-		if bs == nil {
-			m.respCode(c, false, "session not found", "session_not_found", nil)
-			return
-		}
 		eff := str(c.Payload, "effort")
 		if eff == "" {
 			m.resp(c, false, "effort 为空", nil)
+			return
+		}
+		// 与 switch_mode 同一套「会话属性」语义：先记住（未物化会话物化即生效），
+		// 再对已物化会话立即写进 loop（下一次 LLM 请求生效）。
+		m.sessionConfigStore.set(ws, sid, func(cfg *sessionConfig) { cfg.effort = eff })
+		bs := m.get(ws, sid)
+		if bs == nil {
+			m.resp(c, true, "", map[string]any{"effort": eff, "pending": true})
 			return
 		}
 		bs.loop.SetReasoningEffort(provider.ReasoningEffortLevel(eff)) // 下一次 LLM 请求生效
@@ -3708,7 +3733,11 @@ func (m *manager) dispatch(c command) {
 	case CmdSwitchModel:
 		bs := m.get(ws, sid)
 		if bs == nil {
-			m.respCode(c, false, "session not found", "session_not_found", nil)
+			// 模型切换要落到 loop（压缩器/工具集/窗口都随它重建），没有会话对象就无处可落 ——
+			// 与模式/强度不同，这里**不能**只记一个初值（模型还牵扯 provider 归属与窗口解析）。
+			// 前端在会话物化后会重发（applySessionPrefs 在 new_session 回执里发），所以这里
+			// 只回可识别错误码，不提示用户（见 useAppStore 的 switch_model 分支）。
+			m.respCode(c, false, "session not yet materialized: model switch applies after the session is opened", "session_not_found", nil)
 			return
 		}
 		name := str(c.Payload, "model")
@@ -5198,6 +5227,8 @@ func (m *manager) deleteSession(wsPath, id string) {
 	}
 	// 平台产物会话：通知 daemon 解绑（失败只记日志；删会话不能被网络状态拖住）。
 	m.platformCloseSession(id)
+	// 会话级模式/强度选择随会话一起清掉（会话 id 不保证永不复用，残留会串到新会话上）。
+	m.sessionConfigStore.forget(wsPath, id)
 	m.mu.Lock()
 	ws, ok := m.workspaces[wsPath]
 	if !ok {
