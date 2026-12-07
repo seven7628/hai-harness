@@ -577,7 +577,214 @@ async function findProjectUrl(projectId) {
   return list.projects.find((p) => p.id === projectId)?.url || null
 }
 
+// ── 标注层：主题标签 + 观察本 ────────────────────────────────────────────
+//
+// CLI 里没有「这张卡算什么主题」，更没有「别人的卡怎么样」——那两件事任何接口都不给。
+// 所以这里是一层**本地标注**：内容全部由用户写，落盘在 ~/.go-code/interest-card-ops/。
+// 界面上一律标「手记」，绝不与 CLI 的数字混在一起（混了就分不清哪个能拿去做决策）。
+//
+// 为什么单独两个文件而不是一个大 JSON：标签是「每张卡几个词」，会被频繁改写；
+// 观察本带图片，体积和写入频率都不同。分开写不会互相踩。
+
+const TAGS_MAX_COUNT = 8
+const TAGS_MAX_LEN = 12
+
+/** 标签归一：去空白、去重、限个数与长度；返回 [] 表示「没有标签」。 */
+export function normalizeTags(input) {
+  const raw = Array.isArray(input) ? input : typeof input === 'string' ? input.split(/[,，\s]+/) : []
+  const out = []
+  for (const t of raw) {
+    const s = String(t ?? '').trim().slice(0, TAGS_MAX_LEN)
+    if (!s) continue
+    if (out.includes(s)) continue
+    out.push(s)
+    if (out.length >= TAGS_MAX_COUNT) break
+  }
+  return out
+}
+
+function labelsPath() {
+  return path.join(storeDir(), 'labels.json')
+}
+
+export function readLabels() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(labelsPath(), 'utf8'))
+    if (raw && raw.version === 1 && raw.tags && typeof raw.tags === 'object') return raw.tags
+  } catch {}
+  return {}
+}
+
+async function writeJsonAtomic(file, value) {
+  await fsp.mkdir(path.dirname(file), { recursive: true })
+  const tmp = `${file}.${process.pid}.tmp`
+  await fsp.writeFile(tmp, JSON.stringify(value))
+  await fsp.rename(tmp, file)
+}
+
+export async function setProjectTags(projectId, tags) {
+  const all = readLabels()
+  const list = normalizeTags(tags)
+  if (list.length) all[projectId] = list
+  else delete all[projectId]
+  await writeJsonAtomic(labelsPath(), { version: 1, tags: all })
+  return { ok: true, projectId, tags: list }
+}
+
+/**
+ * 按标签横向对比。输入是 /api/overview 的行（已含每张卡的关键指标），
+ * 输出按标签聚合：曝光相加、比率按曝光用户数加权。
+ *
+ * 加权而不是取平均：一张 10 万曝光的卡和一张 100 曝光的卡，算术平均会让后者左右结论。
+ */
+export function compareByTag(rows, labels = readLabels()) {
+  const groups = new Map()
+  const push = (tag, row) => {
+    if (!groups.has(tag)) groups.set(tag, { tag, cards: [] })
+    groups.get(tag).cards.push(row)
+  }
+  for (const r of rows) {
+    const tags = Array.isArray(labels[r.id]) ? labels[r.id] : []
+    if (!tags.length) push('（未标注）', r)
+    else for (const t of tags) push(t, r)
+  }
+
+  const agg = (cards) => {
+    let showUser = 0
+    let show = 0
+    let landingUsers = 0
+    let clickW = 0
+    let clickN = 0
+    let interactW = 0
+    let interactN = 0
+    let skipW = 0
+    let skipN = 0
+    let withData = 0
+    for (const c of cards) {
+      const k = c.k
+      if (!k) continue
+      withData += 1
+      const w = k.showUser || 0
+      showUser += w
+      show += k.show || 0
+      landingUsers += k.landingUsers || 0
+      if (k.clickRate != null) {
+        clickW += k.clickRate * w
+        clickN += w
+      }
+      if (k.interactRate != null) {
+        interactW += k.interactRate * w
+        interactN += w
+      }
+      if (k.skip2s != null) {
+        skipW += k.skip2s * w
+        skipN += w
+      }
+    }
+    return {
+      cards: cards.length,
+      withData,
+      showUser,
+      show,
+      landingUsers,
+      clickRate: clickN ? clickW / clickN : null,
+      interactRate: interactN ? interactW / interactN : null,
+      skip2s: skipN ? skipW / skipN : null,
+      landingCatch: showUser ? landingUsers / showUser : null,
+    }
+  }
+
+  const out = [...groups.values()].map((g) => ({
+    tag: g.tag,
+    ...agg(g.cards),
+    names: g.cards.slice(0, 5).map((c) => c.name),
+  }))
+  out.sort((a, b) => (b.showUser || 0) - (a.showUser || 0))
+  return out
+}
+
+// ── 观察本 ──────────────────────────────────────────────────────────────────
+//
+// 别人的卡只能靠人看、人记。每条观察 = 标题 + 备注 + 标签 + 可选截图。
+// 截图落 ~/.go-code/interest-card-ops/shots/，通过 /shots/<file> 只读回放。
+
+function observationsPath() {
+  return path.join(storeDir(), 'observations.json')
+}
+
+export function shotsDir() {
+  return path.join(storeDir(), 'shots')
+}
+
+export function listObservations() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(observationsPath(), 'utf8'))
+    if (raw && raw.version === 1 && Array.isArray(raw.items)) return raw.items
+  } catch {}
+  return []
+}
+
+async function writeObservations(items) {
+  await writeJsonAtomic(observationsPath(), { version: 1, items })
+}
+
+const SHOT_MIME = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp' }
+const SHOT_MAX_BYTES = 6 * 1024 * 1024
+
+/** 存一张截图（data URL），返回文件名。只认 png/jpeg/webp，超 6MB 直接拒。 */
+export async function saveShot(dataUrl) {
+  const m = /^data:([^;]+);base64,(.+)$/s.exec(String(dataUrl || ''))
+  if (!m) return { ok: false, code: 'BAD_IMAGE', message: '不是 data URL' }
+  const ext = SHOT_MIME[m[1]]
+  if (!ext) return { ok: false, code: 'BAD_IMAGE', message: `不支持的图片类型 ${m[1]}（只收 png / jpeg / webp）` }
+  const buf = Buffer.from(m[2], 'base64')
+  if (!buf.length) return { ok: false, code: 'BAD_IMAGE', message: '空图片' }
+  if (buf.length > SHOT_MAX_BYTES) return { ok: false, code: 'IMAGE_TOO_LARGE', message: '图片超过 6MB' }
+  const dir = shotsDir()
+  await fsp.mkdir(dir, { recursive: true })
+  const name = `shot-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}${ext}`
+  await fsp.writeFile(path.join(dir, name), buf)
+  return { ok: true, name, bytes: buf.length }
+}
+
+export async function addObservation({ title, note, tags, url, dataUrl } = {}) {
+  const t = String(title || '').trim().slice(0, 60)
+  if (!t) return { ok: false, code: 'TITLE_REQUIRED', message: '标题必填（写你在哪儿看到的那张卡）' }
+  const shots = []
+  if (dataUrl) {
+    const s = await saveShot(dataUrl)
+    if (!s.ok) return s
+    shots.push(s.name)
+  }
+  const item = {
+    id: `obs-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    title: t,
+    note: String(note || '').trim().slice(0, 2000),
+    url: String(url || '').trim().slice(0, 500),
+    tags: normalizeTags(tags),
+    shots,
+    createdAt: Date.now(),
+    source: 'manual', // 手记：不是抓来的
+  }
+  const items = listObservations()
+  items.unshift(item)
+  await writeObservations(items.slice(0, 500))
+  return { ok: true, item }
+}
+
+export async function removeObservation(id) {
+  const items = listObservations()
+  const found = items.find((i) => i.id === id)
+  if (!found) return { ok: false, code: 'NOT_FOUND', message: '没有这条观察' }
+  await writeObservations(items.filter((i) => i.id !== id))
+  for (const name of found.shots || []) {
+    fsp.unlink(path.join(shotsDir(), name)).catch(() => {})
+  }
+  return { ok: true, id }
+}
+
 // ── 示例数据（只在 ?demo=1 时用，界面上有横幅标明）──────────────────────
+
 //
 // 真的没有卡时也要能验收界面。示例数据只走内存、不落快照、不进 /api/overview，
 // 并且响应里带 demo:true，前端据此画「示例数据」横幅 —— 绝不与真实数据同形。
@@ -727,6 +934,57 @@ export function createServer() {
           return json(res, 200, demoDetail(id, range))
         }
         return json(res, 200, await buildDetail(id, range))
+      }
+
+      if (p === '/api/compare') {
+        const range = ['1d', '7d', '30d', '180d'].includes(url.searchParams.get('range')) ? url.searchParams.get('range') : '7d'
+        const ov = url.searchParams.get('demo') === '1' ? demoOverview(range) : await buildOverview(range)
+        if (!ov.ok) return json(res, 200, ov)
+        const labels = url.searchParams.get('demo') === '1' ? { 'demo-1': ['测试'], 'demo-2': ['运势'] } : readLabels()
+        return json(res, 200, { ok: true, range, groups: compareByTag(ov.projects, labels), labels, demo: ov.demo === true })
+      }
+
+      if (p === '/api/labels') {
+        if (req.method === 'GET') return json(res, 200, { ok: true, tags: readLabels() })
+        if (req.method === 'POST') {
+          const body = await readBody(req)
+          if (!body.projectId) return json(res, 400, { ok: false, code: 'BAD_INPUT', message: '缺 projectId' })
+          clearCache()
+          return json(res, 200, await setProjectTags(String(body.projectId), body.tags))
+        }
+      }
+
+      if (p === '/api/observations') {
+        if (req.method === 'GET') {
+          return json(res, 200, { ok: true, items: listObservations(), dir: storeDir() })
+        }
+        if (req.method === 'POST') {
+          const body = await readBody(req, 10 << 20)
+          const out = await addObservation(body)
+          return json(res, out.ok ? 200 : 400, out)
+        }
+      }
+
+      if (p === '/api/observations/delete' && req.method === 'POST') {
+        const body = await readBody(req)
+        return json(res, 200, await removeObservation(String(body.id || '')))
+      }
+
+      if (p.startsWith('/shots/')) {
+        const name = path.basename(decodeURIComponent(p.slice('/shots/'.length)))
+        const file = path.join(shotsDir(), name)
+        if (!file.startsWith(shotsDir())) return json(res, 403, { ok: false, code: 'FORBIDDEN' })
+        try {
+          const buf = await fsp.readFile(file)
+          res.writeHead(200, {
+            'content-type': MIME[path.extname(file)] || 'application/octet-stream',
+            'content-length': buf.length,
+            'cache-control': 'no-cache',
+          })
+          return res.end(buf)
+        } catch {
+          return json(res, 404, { ok: false, code: 'NOT_FOUND' })
+        }
       }
 
       if (p === '/api/refresh' && req.method === 'POST') {

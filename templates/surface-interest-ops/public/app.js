@@ -398,44 +398,79 @@ function statusBadge(state) {
   return el('span', { class: `badge ${cls}`, text: label })
 }
 
+const TABS = [
+  { key: 'overview', label: '总览', href: '#/' },
+  { key: 'compare', label: '对比', href: '#/compare' },
+  { key: 'observe', label: '观察本', href: '#/observe' },
+]
+
 function topBar() {
   const ov = state.overview
   const logged = ov?.loggedIn?.loggedIn !== false
+  const route = parseRoute()
+  const activeTab = route.name === 'card' ? 'overview' : route.name
   return el('div', { class: 'top' },
     el('div', { class: 'brand' },
       el('h1', { text: '兴趣卡运营台' }),
-      el('span', { class: 'sub', text: ov?.at ? `更新于 ${new Date(ov.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}` : '' }),
+      el('span', {
+        class: 'sub',
+        text: ov?.at ? `更新于 ${new Date(ov.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}` : '',
+      }),
     ),
     el('div', { class: 'spacer' }),
     el('div', { class: 'status-dot' + (logged ? '' : ' off') },
       el('i', {}), logged ? '已登录' : '未登录'),
-    el('div', { class: 'chips' },
-      ...['1d', '7d', '30d', '180d'].map((r) =>
-        el('button', {
-          'aria-pressed': String(state.range === r),
-          onClick: () => {
-            state.range = r
-            store.set('range', r)
-            const id = routeId()
-            id ? loadDetail(id) : loadOverview()
-          },
-        }, r),
-      ),
-    ),
     el('button', { class: 'ghost', onClick: () => refresh() }, '刷新'),
   )
 }
 
+/** 三个 tab：页内切换（同一视图），右栏三个入口是它们的快捷方式。 */
+function tabBar() {
+  const route = parseRoute()
+  const active = route.name === 'card' ? 'overview' : route.name
+  return el('div', { class: 'tabs' },
+    ...TABS.map((t) =>
+      el('a', {
+        class: 'tab' + (active === t.key ? ' active' : ''),
+        href: t.href,
+        'aria-current': active === t.key ? 'page' : null,
+      }, t.label),
+    ),
+    el('div', { class: 'spacer' }),
+    route.name === 'observe'
+      ? null
+      : el('div', { class: 'chips' },
+          ...['1d', '7d', '30d', '180d'].map((r) =>
+            el('button', {
+              'aria-pressed': String(state.range === r),
+              onClick: () => {
+                state.range = r
+                store.set('range', r)
+                refresh()
+              },
+            }, r),
+          ),
+        ),
+  )
+}
+
 function refresh() {
-  const id = routeId()
-  if (id) return loadDetail(id)
+  const route = parseRoute()
+  if (route.name === 'card') return loadDetail(route.id)
+  if (route.name === 'compare') return loadCompare()
+  if (route.name === 'observe') return loadObserve()
   return loadOverview()
 }
 
-function routeId() {
-  const m = /^#\/card\/(.+)$/.exec(location.hash || '')
-  return m ? decodeURIComponent(m[1]) : null
+function parseRoute() {
+  const h = location.hash || ''
+  const card = /^#\/card\/(.+)$/.exec(h)
+  if (card) return { name: 'card', id: decodeURIComponent(card[1]) }
+  if (h.startsWith('#/compare')) return { name: 'compare' }
+  if (h.startsWith('#/observe')) return { name: 'observe' }
+  return { name: 'overview' }
 }
+
 
 function emptyState() {
   return el('div', { class: 'empty' },
@@ -654,19 +689,277 @@ function renderDetail() {
   )
 }
 
-function render() {
-  const id = routeId()
-  const nodes = [topBar()]
-  nodes.push(id ? renderDetail() : renderOverview())
-  root.replaceChildren(...nodes)
+// ── 对比页 ──────────────────────────────────────────────────────────────────
+
+async function loadCompare() {
+  state.loading = true
+  render()
+  try {
+    const [cmp, ov] = await Promise.all([
+      getJson(`/api/compare?range=${state.range}${demoQs()}`),
+      getJson(`/api/overview?range=${state.range}${demoQs()}`),
+    ])
+    state.compare = cmp
+    state.overview = ov
+    state.error = cmp.ok ? null : cmp.message || '加载失败'
+  } catch (e) {
+    state.error = String(e.message || e)
+  } finally {
+    state.loading = false
+    render()
+  }
 }
 
-// ── 启动 ────────────────────────────────────────────────────────────────────
+function tagEditor(ov) {
+  if (!ov?.projects?.length) {
+    return el('div', { class: 'banner' }, el('span', { text: '还没有卡，没有可标注的对象。' }))
+  }
+  const labels = state.compare?.labels || {}
+  const rows = ov.projects.map((p) => {
+    const input = el('input', {
+      type: 'text',
+      value: (labels[p.id] || []).join(', '),
+      placeholder: '比如：测试类, 运势',
+      onKeydown: (e) => {
+        if (e.key === 'Enter') saveTags(p.id, input.value)
+      },
+    })
+    return el('div', { class: 'tag-row' },
+      el('span', { class: 'tag-name', text: p.name }),
+      input,
+      el('button', { class: 'ghost', onClick: () => saveTags(p.id, input.value) }, '保存'),
+    )
+  })
+  return el('div', {},
+    el('div', { class: 'section-head' },
+      el('h2', { text: '给卡打主题标签' }),
+      el('span', { class: 'hint', text: '逗号分隔；标签是你的分类，平台不提供' }),
+    ),
+    el('div', { class: 'tag-list' }, ...rows),
+  )
+}
+
+async function saveTags(projectId, raw) {
+  const tags = String(raw || '')
+    .split(/[,，\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const r = await postJson('/api/labels', { projectId, tags })
+  if (r.ok) {
+    toast('已保存标签')
+    loadCompare()
+  } else toast(r.message || '保存失败', true)
+}
+
+function compareTable() {
+  const groups = state.compare?.groups || []
+  if (!groups.length) return el('div', { class: 'skeleton', text: '还没有可对比的数据' })
+  const head = el('div', { class: 'row compare head' },
+    el('span', { text: '主题' }),
+    el('span', { text: '卡数' }),
+    el('span', { text: '曝光用户' }),
+    el('span', { text: '点击率' }),
+    el('span', { text: '互动率' }),
+    el('span', { text: '2秒跳过' }),
+    el('span', { text: '承接' }),
+  )
+  const rows = groups.map((g) =>
+    el('div', { class: 'row compare body' },
+      el('span', { class: 'name' },
+        el('span', { class: 'tag-pill', text: g.tag }),
+        g.names?.length ? el('span', { class: 'meta', text: g.names.join(' · ') + (g.cards > 5 ? ' …' : '') }) : null,
+      ),
+      el('span', { class: 'num' }, `${g.withData}/${g.cards}`),
+      el('span', { class: 'num', text: g.showUser ? fmtCount(g.showUser) : '—' }),
+      el('span', { class: 'num', text: g.clickRate == null ? '—' : fmtRatio(g.clickRate) }),
+      el('span', { class: 'num', text: g.interactRate == null ? '—' : fmtRatio(g.interactRate) }),
+      el('span', { class: 'num', text: g.skip2s == null ? '—' : fmtRatio(g.skip2s) }),
+      el('span', { class: 'num', text: g.landingCatch == null ? '—' : fmtRatio(g.landingCatch) }),
+    ),
+  )
+  return el('div', { class: 'table' }, head, ...rows)
+}
+
+function renderCompare() {
+  const ov = state.overview
+  const cmp = state.compare
+  if (state.loading && !cmp) return el('div', { class: 'skeleton', text: '读取中…' })
+  if (state.error) return el('div', { class: 'banner warn' }, el('b', { text: '读不到数据' }), el('span', { text: state.error }))
+  return el('div', {},
+    demoBanner(cmp || {}),
+    el('div', { class: 'banner' },
+      el('b', { text: '口径' }),
+      el('span', { text: '按你打的主题标签聚合；比率按曝光用户数加权，不是算术平均（不然一张 100 曝光的卡会把结论带偏）。4 组数字全来自 CLI，标签来自你。' }),
+    ),
+    el('div', { class: 'section' }, tagEditor(ov)),
+    el('div', { class: 'section' },
+      el('div', { class: 'section-head' },
+        el('h2', { text: `按主题对比 · 近 ${state.range}` }),
+        el('span', { class: 'hint', text: '「卡数」列是「有数据的卡 / 全部卡」' }),
+      ),
+      compareTable(),
+    ),
+  )
+}
+
+// ── 观察本 ──────────────────────────────────────────────────────────────────
+
+async function loadObserve() {
+  state.loading = true
+  render()
+  try {
+    const r = await getJson('/api/observations')
+    state.observe = r
+    state.error = r.ok ? null : r.message || '加载失败'
+  } catch (e) {
+    state.error = String(e.message || e)
+  } finally {
+    state.loading = false
+    render()
+  }
+}
+
+function observeForm() {
+  const title = el('input', { type: 'text', placeholder: '你看到的那张卡叫什么' })
+  const url = el('input', { type: 'text', placeholder: '链接（可选，抖音里的分享链接）' })
+  const tags = el('input', { type: 'text', placeholder: '标签，逗号分隔：运势, 答题' })
+  const note = el('textarea', { rows: 3, placeholder: '为什么觉得它火？玩法、钩子、配色、你注意到的任何一点' })
+  const file = el('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp' })
+  let pending = null
+
+  file.addEventListener('change', () => {
+    const f = file.files?.[0]
+    if (!f) {
+      pending = null
+      return
+    }
+    if (f.size > 6 * 1024 * 1024) {
+      toast('图片超过 6MB，换一张或先压缩', true)
+      file.value = ''
+      pending = null
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => {
+      pending = String(reader.result || '')
+      toast('截图已选好，记得点保存')
+    }
+    reader.readAsDataURL(f)
+  })
+
+  return el('div', { class: 'obs-form' },
+    el('div', { class: 'form-grid' },
+      el('label', {}, '标题'), title,
+      el('label', {}, '链接'), url,
+      el('label', {}, '标签'), tags,
+      el('label', {}, '备注'), note,
+      el('label', {}, '截图'), file,
+    ),
+    el('div', { class: 'form-actions' },
+      el('button', {
+        class: 'primary',
+        onClick: async () => {
+          const r = await postJson('/api/observations', {
+            title: title.value.trim(),
+            url: url.value.trim(),
+            tags: tags.value,
+            note: note.value.trim(),
+            dataUrl: pending || undefined,
+          })
+          if (r.ok) {
+            toast('已记下')
+            loadObserve()
+          } else toast(r.message || '保存失败', true)
+        },
+      }, '记下来'),
+    ),
+  )
+}
+
+function observationCard(o) {
+  return el('div', { class: 'obs-card' },
+    o.shots?.length
+      ? el('img', { class: 'obs-shot', src: `/shots/${encodeURIComponent(o.shots[0])}`, alt: '' })
+      : el('div', { class: 'obs-shot placeholder', text: '无截图' }),
+    el('div', { class: 'obs-body' },
+      el('div', { class: 'obs-title' },
+        o.url
+          ? el('a', { href: o.url, target: '_blank', rel: 'noreferrer', text: o.title })
+          : el('span', { text: o.title }),
+        el('span', { class: 'badge muted', text: '手记' }),
+      ),
+      o.tags?.length ? el('div', { class: 'obs-tags' }, ...o.tags.map((t) => el('span', { class: 'tag-pill', text: t }))) : null,
+      o.note ? el('div', { class: 'obs-note', text: o.note }) : null,
+      el('div', { class: 'obs-foot' },
+        el('span', { class: 'mono', text: new Date(o.createdAt).toLocaleString('zh-CN') }),
+        el('button', {
+          class: 'ghost danger',
+          onClick: async () => {
+            const r = await postJson('/api/observations/delete', { id: o.id })
+            if (r.ok) {
+              toast('已删除')
+              loadObserve()
+            } else toast(r.message || '删除失败', true)
+          },
+        }, '删除'),
+      ),
+    ),
+  )
+}
+
+function renderObserve() {
+  const d = state.observe
+  if (state.loading && !d) return el('div', { class: 'skeleton', text: '读取中…' })
+  if (state.error) return el('div', { class: 'banner warn' }, el('b', { text: '读不到数据' }), el('span', { text: state.error }))
+  const items = d?.items || []
+  return el('div', {},
+    el('div', { class: 'banner info' },
+      el('b', { text: '手记' }),
+      el('span', { text: '这些是你自己在抖音里看到的卡，由你写进来。不是平台数据，也不能当运营数字用——但它能回答「最近什么在起」。' }),
+    ),
+    el('div', { class: 'section' },
+      el('div', { class: 'section-head' }, el('h2', { text: '记一条' })),
+      observeForm(),
+    ),
+    el('div', { class: 'section' },
+      el('div', { class: 'section-head' },
+        el('h2', { text: `已记${items.length}条` }),
+        d?.dir ? el('span', { class: 'hint mono', text: d.dir }) : null,
+      ),
+      items.length
+        ? el('div', { class: 'obs-list' }, ...items.map(observationCard))
+        : el('div', { class: 'empty' },
+            el('h3', { text: '还没有观察记录' }),
+            el('p', { text: '下次在抖音的侧边栏、推荐流或搜索里刷到别人的兴趣卡，回来记一条：叫什么、为什么觉得它火。' }),
+          ),
+    ),
+  )
+}
+
+// ── 渲染入口 ────────────────────────────────────────────────────────────────
+
+function render() {
+  const route = parseRoute()
+  const body =
+    route.name === 'card'
+      ? renderDetail()
+      : route.name === 'compare'
+        ? renderCompare()
+        : route.name === 'observe'
+          ? renderObserve()
+          : renderOverview()
+  root.replaceChildren(topBar(), tabBar(), body)
+}
 
 window.addEventListener('hashchange', () => {
-  const id = routeId()
-  id ? loadDetail(id) : loadOverview()
+  const route = parseRoute()
+  if (route.name === 'card') loadDetail(route.id)
+  else if (route.name === 'compare') loadCompare()
+  else if (route.name === 'observe') loadObserve()
+  else loadOverview()
 })
 
+// 启动：先画壳，再按路由取数。三个入口各自带着自己的 hash 打开。
 render()
-routeId() ? loadDetail(routeId()) : loadOverview()
+refresh()
+

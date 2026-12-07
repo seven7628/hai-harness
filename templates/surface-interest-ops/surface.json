@@ -4,7 +4,7 @@
     "zh": "兴趣卡运营台",
     "en": "Interest card ops"
   },
-  "version": "1.0.2",
+  "version": "1.1.0",
   "kind": "plugin:interest-ops",
   "icon": "icon.svg",
   "web": {
@@ -25,12 +25,13 @@
   "data": [],
   "entries": [
     {
-      "id": "overview",
+      "id": "home",
       "title": {
-        "zh": "总览",
-        "en": "Overview"
+        "zh": "运营台",
+        "en": "Ops"
       },
       "path": "/",
+      "icon": "icon.svg",
       "order": 10
     }
   ]

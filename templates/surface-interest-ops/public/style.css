@@ -291,3 +291,92 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 .skeleton { color: var(--ink-3); font-size: 12px; padding: 20px; text-align: center; }
 .mono { font-family: var(--font-mono); font-size: 11px; }
 .err { color: var(--cinnabar); }
+/* —— 页内 tab（一个右栏入口，三个页面在页内切）—— */
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 8px 0 0;
+  border-bottom: 1px solid var(--ink-line-2);
+  margin-bottom: 4px;
+}
+.tab {
+  position: relative;
+  padding: 7px 12px 9px;
+  color: var(--ink-2);
+  font-size: 13px;
+  text-decoration: none;
+  border-radius: 6px 6px 0 0;
+  transition: color 140ms var(--ease), background 140ms var(--ease);
+}
+.tab:hover { color: var(--ink); background: var(--paper-2); text-decoration: none; }
+.tab.active { color: var(--ink); font-weight: 600; }
+.tab.active::after {
+  content: '';
+  position: absolute;
+  left: 10px; right: 10px; bottom: -1px;
+  height: 2px;
+  background: var(--cinnabar);
+  border-radius: 2px 2px 0 0;
+}
+.tab:focus-visible { outline: 2px solid var(--cinnabar-2); outline-offset: -2px; }
+
+/* —— 对比页 —— */
+.row.compare {
+  grid-template-columns: minmax(150px, 1.5fr) 64px 96px 76px 76px 80px 76px;
+}
+.row.compare.body { cursor: default; }
+.tag-pill {
+  display: inline-block;
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ochre) 16%, var(--paper));
+  color: var(--ochre);
+  border: 1px solid color-mix(in srgb, var(--ochre) 35%, var(--ink-line));
+  white-space: nowrap;
+}
+.tag-list { display: flex; flex-direction: column; gap: 6px; max-width: 720px; }
+.tag-row { display: grid; grid-template-columns: 190px 1fr auto; gap: 8px; align-items: center; }
+.tag-row input, .obs-form input[type='text'], .obs-form textarea {
+  width: 100%;
+  font: inherit;
+  font-size: 12px;
+  padding: 6px 9px;
+  border: 1px solid var(--ink-line);
+  border-radius: var(--radius);
+  background: var(--paper);
+  color: var(--ink);
+  resize: vertical;
+}
+.tag-row input:focus-visible, .obs-form input:focus-visible, .obs-form textarea:focus-visible {
+  outline: 2px solid var(--cinnabar-2);
+  outline-offset: 1px;
+}
+.tag-name { font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* —— 观察本 —— */
+.obs-form { border: 1px solid var(--ink-line-2); border-radius: var(--radius-panel); padding: 12px 14px; background: var(--paper); }
+.form-grid { display: grid; grid-template-columns: 64px 1fr; gap: 8px 10px; align-items: start; }
+.form-grid label { font-size: 12px; color: var(--ink-3); padding-top: 7px; }
+.form-grid input[type='file'] { font-size: 12px; color: var(--ink-2); padding-top: 4px; }
+.form-actions { display: flex; justify-content: flex-end; margin-top: 12px; }
+.obs-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+.obs-card {
+  border: 1px solid var(--ink-line-2);
+  border-radius: var(--radius-card);
+  background: var(--paper);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.obs-shot { display: block; width: 100%; height: 140px; object-fit: cover; background: var(--paper-3); }
+.obs-shot.placeholder { display: grid; place-items: center; color: var(--ink-3); font-size: 12px; }
+.obs-body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+.obs-title { display: flex; align-items: center; gap: 6px; font-weight: 500; }
+.obs-title a { color: var(--ink); text-decoration: none; }
+.obs-title a:hover { color: var(--cinnabar); text-decoration: underline; }
+.obs-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.obs-note { font-size: 12px; color: var(--ink-2); white-space: pre-wrap; }
+.obs-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 2px; }
+.obs-foot .mono { color: var(--ink-3); }
