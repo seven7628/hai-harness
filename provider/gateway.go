@@ -42,22 +42,17 @@ const (
 	// OpenCodeTraceEnv 路由/耗时探针（默认关；值 = 1 → stderr，其它非空值 = 追加到该文件）。
 	//
 	// 为什么需要它：网关按 x-opencode-session 做「路由 + 前缀缓存」亲和，用户报障
-	// 「同一历史会话每轮都慢、新会话正常」时，唯一的判别手段是**同一份请求体**在
-	// 「旧 sid」与「新 sid」下的首字节耗时对比，以及网关回显的路由头。探针只读
-	// （不改请求体、不改头、不改响应），关掉后零成本。
+	// 「同一历史会话每轮都慢、新会话正常」时，要靠三个事实区分「慢在预填（上下文体积）」
+	// 与「慢在网关排队/路由」：首字节耗时、网关回显的 server-timing，以及 usage 的
+	// cacheRead。探针只读（不改请求体、不改头、不改响应），关掉后零成本。
+	//
+	// 注意：不要用「给同一会话换一个 sid」来修路由 —— sid 同时是 prompt cache 亲和的
+	// key，换值等于每轮全量预填；上下文体积导致的慢该由 compress_threshold 治理，
+	// 路由/排队导致的慢是网关侧的问题。
 	//
 	// 输出一行/请求：sid、路径、HTTP 状态、首包耗时（响应头）、首字节耗时（流式正文
 	// 第一个字节 —— 这才是「首字等待」的传输层口径）、以及路由相关的响应头。
 	OpenCodeTraceEnv = "HAI_OPENCODE_TRACE"
-
-	// OpenCodeSessionSaltEnv 给 x-opencode-session 追加后缀（默认空 = 不加）。
-	//
-	// 用途单一：验证「旧会话被钉在一条差路由上」。设成任意非空值后重启 APP，
-	// 同一历史会话的 sid 变成 <sid>-<salt>，网关重新分流；若延迟立刻回到新会话
-	// 水平而请求体一字未变，就能定性为路由亲和而不是上下文体积/预填。
-	// 代价：网关侧的 prompt cache 亲和也一起失效（第一轮全量预填），所以它是
-	// 实验开关，不是产品级修复 —— 修法见下面 saltSession 的注释。
-	OpenCodeSessionSaltEnv = "HAI_OPENCODE_SESSION_SALT"
 )
 
 // IsOpenCodeGateway baseURL 是否指向 OpenCode Go 网关（域名含 opencode.ai）。
@@ -96,9 +91,6 @@ type openCodeGatewayTransport struct {
 	//（标题生成、压缩调用等旁路请求）。宁可送一个路由次优但稳定的 id，也不让请求失败。
 	fallbackSession string
 
-	// salt 追加到会话 id 的后缀（空 = 不加；OpenCodeSessionSaltEnv 驱动，实验开关）。
-	salt string
-
 	// trace 路由/耗时探针（nil = 关；见 OpenCodeTraceEnv）。
 	trace *gatewayTracer
 }
@@ -108,7 +100,6 @@ func (t *openCodeGatewayTransport) RoundTrip(req *http.Request) (*http.Response,
 	if sid == "" {
 		sid = t.fallbackSession
 	}
-	sid = t.saltSession(sid)
 	if sid != "" {
 		req.Header.Set(OpenCodeSessionHeader, sid)
 	}
@@ -119,20 +110,6 @@ func (t *openCodeGatewayTransport) RoundTrip(req *http.Request) (*http.Response,
 		return t.base.RoundTrip(req)
 	}
 	return t.trace.roundTrip(t.base, req, sid)
-}
-
-// saltSession 给会话 id 追加实验后缀。
-//
-// **不要把它当成「路由修不好就换 sid」的产品级解法**：sid 同时是网关侧的
-// prompt cache 亲和的 key（见 OpenCodeSessionHeader 注释），每轮换值 = 每轮全量预填，
-// 用一个确定性的慢换一个不确定的快。真正的修法在于先量出「慢在预填还是在排队/路由」：
-// 上下文体积导致的慢该由 compress_threshold 治理，路由/排队导致的慢是网关侧的问题
-// （换回单个会话的 sid 也只能缓解，且要接受丢掉缓存亲和）。
-func (t *openCodeGatewayTransport) saltSession(sid string) string {
-	if t.salt == "" || sid == "" {
-		return sid
-	}
-	return sid + "-" + t.salt
 }
 
 // gatewayTracer 探针输出（单次请求一行；文件/通道用互斥保护，多路并发不交错）。
@@ -286,7 +263,6 @@ func OpenCodeGatewayClient(client *http.Client) *http.Client {
 		Transport: &openCodeGatewayTransport{
 			base:            base,
 			fallbackSession: NewOpenCodeSessionID(),
-			salt:            strings.TrimSpace(os.Getenv(OpenCodeSessionSaltEnv)),
 			trace:           newGatewayTracer(),
 		},
 		Timeout: timeout,

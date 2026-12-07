@@ -1,14 +1,12 @@
 package provider
 
-// gateway_test.go —— OpenCode 网关传输层的两个**实验开关**（2026-12）。
+// gateway_test.go —— OpenCode 网关传输层的只读探针（2026-12）。
 //
 // 背景：用户报障「同一历史会话每轮都慢、新建会话正常」。网关按 x-opencode-session
 // 做路由 + 前缀缓存亲和，所以「慢在预填（上下文体积）」与「慢在路由/排队（网关分流）」
-// 必须靠两个事实分开：
-//   1. 同一份请求体换 sid 后的首字节耗时 → HAI_OPENCODE_SESSION_SALT；
-//   2. 网关回显的路由头与首字节时刻 → HAI_OPENCODE_TRACE。
-// 两个开关都是纯观测（不改请求体、不改响应），默认关；本文件钉住「关时不行为变化」
-// 与「开时只加后缀/只加日志」。
+// 必须靠网关回显的路由头与首字节时刻分开 → HAI_OPENCODE_TRACE。
+// 探针是纯观测（不改请求体、不改响应），默认关；本文件钉住「关时不行为变化」
+// 与「开时只加日志」。
 
 import (
 	"bytes"
@@ -59,9 +57,9 @@ func gatewayReq(t *testing.T, sid string) *http.Request {
 	return req.WithContext(WithOpenCodeSession(req.Context(), sid))
 }
 
-// TestOpenCodeGatewayNoSaltKeepsSessionID：未设 salt → 头发的是原样会话 id
+// TestOpenCodeGatewayKeepsSessionID：头发的是原样会话 id
 // （缓存亲和的前提；这条不成立就等于每轮全量预填）。
-func TestOpenCodeGatewayNoSaltKeepsSessionID(t *testing.T) {
+func TestOpenCodeGatewayKeepsSessionID(t *testing.T) {
 	base := &stubRT{body: "data: {}\n\n"}
 	tr := &openCodeGatewayTransport{base: base, fallbackSession: "fb"}
 	if _, err := tr.RoundTrip(gatewayReq(t, "s-123-1")); err != nil {
@@ -76,18 +74,6 @@ func TestOpenCodeGatewayNoSaltKeepsSessionID(t *testing.T) {
 	}
 	if got := base.sessionHeader(); got != "fb" {
 		t.Fatalf("兜底 %s = %q, want fb", OpenCodeSessionHeader, got)
-	}
-}
-
-// TestOpenCodeGatewaySaltRotatesSessionID：设 salt → <sid>-<salt>（实验用的「换路由」）。
-func TestOpenCodeGatewaySaltRotatesSessionID(t *testing.T) {
-	base := &stubRT{body: "data: {}\n\n"}
-	tr := &openCodeGatewayTransport{base: base, fallbackSession: "fb", salt: "probe1"}
-	if _, err := tr.RoundTrip(gatewayReq(t, "s-123-1")); err != nil {
-		t.Fatal(err)
-	}
-	if got := base.sessionHeader(); got != "s-123-1-probe1" {
-		t.Fatalf("%s = %q, want s-123-1-probe1", OpenCodeSessionHeader, got)
 	}
 }
 
