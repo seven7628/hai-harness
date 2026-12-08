@@ -25,7 +25,8 @@ const FILES = [
   'src/runtime-tokens.css',
   'src/hub/hub.css',
   'src/hub/HubInlineTodos.css',
-  'src/hub/CollapsibleMarkdown.css',
+  // 长正文折叠壳：会话页用户块与 Hub 共用（2026-12 从 src/hub/ 提出）
+  'src/components/collapse/collapse.css',
   'src/mobile/mobile.css',
   // 组件级样式（随组件 import）：原生产物管理页 —— 网格/卡片/抽屉全在这一份里。
   'src/components/library/library.css',

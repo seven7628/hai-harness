@@ -579,7 +579,7 @@ function HubBubble({
         time={time}
         dateTime={msg.created_at}
       >
-        <CollapsibleMarkdown text={msg.text ?? ''} ariaLabel={t('hub.message.you')} />
+        <CollapsibleMarkdown text={msg.text ?? ''} variant="prompt" ariaLabel={t('hub.message.you')} />
         <HubAttachments attachments={msg.attachments} />
       </UserMessage>
     )

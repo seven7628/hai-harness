@@ -1,16 +1,20 @@
-/* Hub 正文「超长限高 + 查看完整详情」壳（CollapsibleMarkdown.tsx）。
+/* 消息正文「超长限高 + 查看完整详情」壳（CollapsibleBody.tsx）。
  *
- * 独立文件、独立类名前缀（.cm-*）：hub.css 由附件区改造并行改动，两边不碰同一个
- * 文件就不会冲突；也让这套折叠样式不依赖任何 Hub 版式（DM 气泡 / 群无气泡正文 /
- * 将来的其他调用点都能直接用）。
+ * 会话页的用户块与 Hub 的单聊/群聊共用这一套外壳：两边版式不同（竖轨引用 vs 暖色
+ * 气泡、无气泡正文），但「收起到几行、按钮长什么样、完整内容怎么弹」是同一个产品
+ * 口径，所以只写一份。独立文件、独立类名前缀（.cm-*）：不依赖任何一面的版式，
+ * 也不与 hub.css / index.css 抢选择器。
  *
  * 颜色一律走既有主题令牌（--paper-2 / --ink / --text* / --border* / --accent-solid /
  * --ease），深色 ink / 亮色 paper 两套主题自动跟随；不新造色板。
  *
- * 折叠本身由 JS 给 .cm-clip 一个内联 max-height（= COLLAPSE_HEIGHT，单一来源），
- * 这里只负责「裁掉 + 底部渐隐」。渐隐用 mask 而不是渐变遮罩块：气泡底色是
- * --hub-user-bubble / --user-bubble，纸底是 --bg —— 遮罩块要么选错色，要么每个
- * 调用点再覆盖一次变量；mask 与底色无关，也不需要知道自己在谁里面。 */
+ * 折叠本身由 JS 给 .cm-clip 一个内联 max-height（行数 × computed line-height，单一
+ * 来源见 lib/collapse.ts），这里只负责「裁掉 + 底部渐隐」。渐隐用 mask 而不是渐变
+ * 遮罩块：气泡底色是 --hub-user-bubble / --user-bubble，纸底是 --bg —— 遮罩块要么
+ * 选错色，要么每个调用点再覆盖一次变量；mask 与底色无关，也不需要知道自己在谁里面。
+ *
+ * 渐隐高度由 JS 以 --cm-fade 下发：按行折时取 1.5 行（8 行的块里糊掉最后一行半就够
+ * 了），按像素折（agent 长回答 420px）沿用 56px。 */
 
 .cm {
   display: block;
@@ -22,11 +26,10 @@
   min-width: 0;
 }
 
-/* 渐隐 56px：够让最后一行读起来是「没写完」，又不至于把可见内容糊掉一大块。 */
 .cm-clip.is-clipped {
   overflow: hidden;
-  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 56px), transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 56px), transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - var(--cm-fade, 56px)), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - var(--cm-fade, 56px)), transparent 100%);
 }
 
 /* flow-root：内层永远保持**真实内容高度**（不被裁剪、也不让首尾外边距漏出去），
@@ -76,10 +79,10 @@
 }
 
 /* —— 完整内容弹窗 ——
- * portal 到 body：.messages 是滚动容器，就地弹会被裁/跟随滚动；同时脱离
- * .hub-demo[data-theme] 的暖色作用域，改用 App 级弹窗的令牌口径（与 .modal-hint
- * 同一层语义）。z-index 120：高于 Hub 自己的 .hub-modal-scrim(60) 与 .modal-hint(100)，
- * 低于提示类浮层(200+)。 */
+ * portal 到 body：会话区 / Hub 的 .messages 都是滚动容器，就地弹会被裁/跟随滚动；
+ * 同时脱离 .hub-demo[data-theme] 的暖色作用域，改用 App 级弹窗的令牌口径（与
+ * .modal-hint 同一层语义）。z-index 120：高于 Hub 自己的 .hub-modal-scrim(60)、
+ * 图片灯箱 .rt-lb(90) 与 .modal-hint(100)，低于提示类浮层(200+)。 */
 .cm-scrim {
   position: fixed;
   inset: 0;
@@ -165,6 +168,15 @@
   overscroll-behavior: contain;
   font-size: 14px;
   line-height: 1.66;
+}
+
+/* 用户输入里的单个换行是**内容**（按了 ⏎ 就是一行），不是排版空档：气泡与竖轨那边
+   各面自己保证（.hub-user-bubble 的 pre-wrap / .rt-prompt），弹窗是 portal 到 body 的
+   独立一棵树，拿不到那些规则 —— 不给这一条，「完整内容」反而比收起态少了换行，
+   用户会读成「弹窗把我的话揉成一坨」。 */
+.cm-pre .md p,
+.cm-pre .md li {
+  white-space: pre-wrap;
 }
 
 @keyframes cm-fade-in {

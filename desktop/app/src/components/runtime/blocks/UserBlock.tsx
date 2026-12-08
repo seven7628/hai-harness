@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom'
 import { BUILTIN_SLASH, useAppStore } from '../../../store/useAppStore'
 import type { MsgBlock } from '../../../store/useAppStore'
 import { useT } from '../../../i18n'
+import CollapsibleBody from '../../collapse/CollapsibleBody'
+import { PROMPT_MAX_LINES, PROMPT_MIN_EXTRA_LINES } from '../../../lib/collapse'
 import { FileIcon, FolderIcon } from '../../icons'
 import { Markdown } from '../../markdown'
 import { fmtClock } from '../../ui'
@@ -81,12 +83,25 @@ export function UserBlock({ b }: { b: UserMsg }) {
       {/* 用户输入按 **Markdown** 渲染（用户 2026-10 报障两件事：换行没了、
           自己打的 Markdown 不生效）。此前这里是手写的「只认行内 code」渲染器，
           于是 `1. a\n2. b` 折成一段、`**重点**` 原样显示、`- 列表` 变成一个小横线。
-          换行的兜底在 CSS（.rt-you .md 的 white-space: pre-wrap）：remark 把单换行
-          留在段落文本里，浏览器默认折叠它 —— pre-wrap 让「用户按了 ⏎」原样回来。 */}
+          换行的兜底在 CSS（.rt-prompt .md 的 white-space: pre-wrap）：remark 把单换行
+          留在段落文本里，浏览器默认折叠它 —— pre-wrap 让「用户按了 ⏎」原样回来。
+
+          **超长才收**：粘进来的日志/需求十几行就把这一屏占满，回复被顶出可视区。
+          折叠壳（components/collapse/CollapsibleBody）只裁视觉，DOM 里仍是全文；
+          弹窗与块内共用 .rt-prompt 这一套 Markdown 口径（否则弹窗里反而没有换行 ——
+          那就不叫完整内容了）。行数口径见 lib/collapse.ts：8 行、且至少还要藏 3 行才折。 */}
       {b.text ? (
-        <div className="rt-body">
-          <Markdown text={b.text} />
-        </div>
+        <CollapsibleBody
+          maxLines={PROMPT_MAX_LINES}
+          minExtraLines={PROMPT_MIN_EXTRA_LINES}
+          ariaLabel={t('narrative.user')}
+          fullClassName="cm-pre"
+          full={<div className="rt-prompt"><Markdown text={b.text} /></div>}
+        >
+          <div className="rt-body rt-prompt">
+            <Markdown text={b.text} />
+          </div>
+        </CollapsibleBody>
       ) : null}
       {toks.length + refs.length > 0 ? (
         <div className="rt-toks">

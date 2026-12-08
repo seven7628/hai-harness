@@ -24,6 +24,10 @@
 //   ④ 助手回复仍在、且排在用户消息**之后**（顺序是转录的语义，不是样式）
 //   ⑤ 图文消息的两个附属面：图片附件成真图、@引用列出已加载与缺失
 //      （.user-imgs / .user-refs；runtime 是 .rt-imgs / .rt-ref）
+//   ⑥ 超长用户输入（2026-12）：超过 8 行、且至少还要藏 3 行才收起；收起高度 = 8 行
+//      （按元素自身行高换算）；**全文仍在 DOM 里**（裁剪不是丢弃），「查看完整详情」
+//      弹窗给完整信息（首行到末行都在），Esc 关闭并把焦点还给按钮。3 行的普通消息
+//      不许长按钮 —— 「太少不折」与「太多要折」是同一条规则的两端。
 //
 // **这条断言存在的原因 —— F43，默认皮肤漏渲染用户消息**：
 // 这个 P0 是靠人工截图发现的，没有任何测试会在「用户消息消失」时变红（.msg.user 计数
@@ -91,6 +95,13 @@ const USER_LINES = [
   '第 3 行是我加的日志，别删。',
 ]
 const USER_TEXT = USER_LINES.join('\n')
+// 第二条用户消息：一条**远超阈值**的长 prompt（折叠壳的正样本，2026-12 用户要求
+// 「用户输入太长时也能点开看完整信息」）。20 行 × 13.5/1.6 ≈ 432px：收起后要钉在
+// 8 行（≈173px），但**全文仍在 DOM 里**（裁剪不是丢弃）。
+const LONG_LINES = Array.from({ length: 20 }, (_, i) => `第 ${i + 1} 行：按顺序把这段需求做完，别跳步。`)
+const LONG_TEXT = LONG_LINES.join('\n')
+const LONG_LAST = LONG_LINES[LONG_LINES.length - 1]
+const PROMPT_SHOW_LINES = 8 // 与 src/lib/collapse.ts 的 PROMPT_MAX_LINES 对齐
 const REPLY = '看过日志了：那个 map 是 items 为空时调的，改成可选链就行。'
 // 一条**图文**消息（截图 + 文字）+ 两个 @引用（一个已加载、一个缺失）：
 // 老路径的 .user-imgs / .user-refs 与 runtime 的 .rt-imgs / .rt-ref 说的是同一件事，
@@ -176,6 +187,15 @@ ev({ event_type: 'content_chunk', run_id: 'main-1', request_id: 'r-1', content: 
 ev({ event_type: 'llm_end', run_id: 'main-1', request_id: 'r-1', model: 'deepseek-v4', finish_reason: 'end', usage: { Input: 900, Output: 40, CacheRead: 700, TotalTokens: 940 } }, 3_000)
 ev({ event_type: 'agent_end', run_id: 'main-1', index: 0, content: '处理用户输入', finish_reason: 'end', model: 'deepseek-v4' }, 3_200)
 
+// 第二条用户消息：长 prompt（折叠壳的正样本）。它排在回复之后，所以既不影响
+// 「用户消息在助手之前」的顺序断言，也不会把图片/@引用的那条挤到别的位置。
+const LONG_LINES = ${JSON.stringify(LONG_LINES)}
+ev({
+  event_type: 'user_inputs_consumed',
+  user_texts: [LONG_LINES.join('\\n')],
+  user_contents: [[{ type: 'text', content: LONG_LINES.join('\\n') }]],
+}, 5_000)
+
 createRoot(document.getElementById('root')!).render(<CenterPanel />)
 
 `)
@@ -209,8 +229,12 @@ async function probe(page, label) {
   await page.waitForFunction(() => document.querySelectorAll('.msg.assistant').length > 0, null, { timeout: 15000 })
   await page.waitForTimeout(600)
 
-  const facts = await page.evaluate((refs) => {
+  const facts = await page.evaluate((arg) => {
+    const { ok, missing, longLast } = arg
     const narrative = document.querySelector('.narrative')
+    // 长消息把内容顶高后转录会贴底；先滚回顶部再量 users[0] 的中心点命中
+    // （否则它已经在可视区外，elementFromPoint 命不中，断言会假红）。
+    if (narrative) narrative.scrollTop = 0
     const users = [...document.querySelectorAll('.narrative .msg.user')]
     const heads = [...document.querySelectorAll('.narrative .msg.assistant')]
     const box = (el) => {
@@ -252,18 +276,64 @@ async function probe(page, label) {
       imgNatural: img ? `${img.naturalWidth}×${img.naturalHeight}` : null,
       imgBox: imgBox ? { w: Math.round(imgBox.width), h: Math.round(imgBox.height) } : null,
       // @引用状态行（老路径 .user-refs-line / runtime .rt-ref）：两档都印路径原文
-      refOk: u0 ? u0.innerText.includes(refs.ok) : false,
-      refMissing: u0 ? u0.innerText.includes(refs.missing) : false,
+      refOk: u0 ? u0.innerText.includes(ok) : false,
+      refMissing: u0 ? u0.innerText.includes(missing) : false,
       refClass: u0 ? (u0.querySelector('.user-refs') ? '.user-refs' : u0.querySelector('.rt-toks') ? '.rt-toks' : null) : null,
       assistantCount: heads.length,
       assistantNorm: heads[0] ? norm(heads[0].innerText) : null,
       assistantTop: heads[0] ? Math.round(heads[0].getBoundingClientRect().top) : null,
+      // 长 prompt（users[1]）：折叠壳 / 收起高度 / 全文是否还在
+      long: (() => {
+        const u = users[1]
+        if (!u) return null
+        const clip = u.querySelector('.cm-clip')
+        const btn = u.querySelector('.cm-more-btn')
+        const p = u.querySelector('.md p')
+        return {
+          collapsed: !!u.querySelector('.cm-collapsed'),
+          isClipped: !!u.querySelector('.cm-clip.is-clipped'),
+          clipHeight: clip ? Math.round(clip.getBoundingClientRect().height) : null,
+          // 量的是**真正承载行盒**的 p（与 CollapsibleBody 的行高探针同一口径）
+          lineHeight: p ? parseFloat(getComputedStyle(p).lineHeight) : null,
+          btnText: btn ? norm(btn.textContent) : null,
+          // 收起只裁视觉：最后一行仍在可读文本里
+          hasLast: norm(u.innerText).includes(norm(longLast)),
+          blockHeight: Math.round(u.getBoundingClientRect().height),
+        }
+      })(),
+      // 短消息（3 行）不该多出按钮 —— 「太少也不折」
+      shortHasButton: !!users[0]?.querySelector('.cm-more-btn'),
     }
-  }, { ok: REF_OK, missing: REF_MISSING })
+  }, { ok: REF_OK, missing: REF_MISSING, longLast: LONG_LAST })
 
   const shot = path.join(SHOTS, `${label}.png`)
   await page.screenshot({ path: shot })
-  return { ...facts, shot }
+
+  // 完整内容弹窗：点开 → 全文（最后一行必须在）→ Esc 关闭、焦点回到按钮。
+  let dialog = null
+  if (facts.long?.btnText) {
+    const trigger = page.locator('.narrative .msg.user').nth(1).locator('.cm-more-btn')
+    await trigger.click()
+    const dlg = page.locator('[role="dialog"].cm-dialog')
+    await dlg.waitFor({ state: 'visible', timeout: 5000 })
+    const title = await dlg.locator('.cm-dialog-title').innerText()
+    const text = await dlg.innerText()
+    // 用户按的 ⏎ 是内容：弹窗里每个段落必须 pre-wrap，否则「完整内容」反而没有换行
+    const whiteSpace = await dlg.locator('.md p').first().evaluate((el) => getComputedStyle(el).whiteSpace)
+    const overflowOpen = await page.evaluate(() => document.documentElement.style.overflow)
+    await page.locator('[role="dialog"].cm-dialog').screenshot({ path: path.join(SHOTS, `${label}-dialog.png`) })
+    await page.keyboard.press('Escape')
+    await dlg.waitFor({ state: 'detached', timeout: 5000 })
+    dialog = {
+      title,
+      text,
+      whiteSpace,
+      overflowOpen,
+      overflowClosed: await page.evaluate(() => document.documentElement.style.overflow),
+      focusBack: await page.evaluate(() => document.activeElement?.classList.contains('cm-more-btn') === true),
+    }
+  }
+  return { ...facts, dialog, shot }
 }
 
 async function main() {
@@ -298,7 +368,7 @@ async function main() {
       console.log(`\n── 断言 ${label} ──`)
       // ① 存在
       check(r.narrative, `${label}：转录容器存在`)
-      check(r.userCount === 1, `${label}：用户消息块渲染了（.msg.user 应为 1，实际 ${r.userCount}）`)
+      check(r.userCount === 2, `${label}：用户消息块渲染了（.msg.user 应为 2：一条普通 + 一条长 prompt，实际 ${r.userCount}）`)
       // ② 内容一致：三行逐行出现（顺序即语义）
       if (!text) check(false, `${label}：用户块有文本可读（实际 ${JSON.stringify(r.userText)}）`)
       else {
@@ -326,6 +396,35 @@ async function main() {
       check(norm(r.assistantNorm).includes(REPLY.slice(0, 12)), `${label}：助手回复内容正确`)
       check(!!b && r.assistantTop != null && b.top < r.assistantTop,
         `${label}：用户消息排在助手回复之前（实际 ${b?.top ?? '无'} vs ${r.assistantTop ?? '无'}）`)
+
+      // ⑤ 长 prompt：超阈值才折，收起高度 = 8 行（按元素自身行高换算，不写死 px）
+      check(!!r.long, `${label}：长 prompt 那条用户消息渲染了`)
+      const L = r.long
+      if (L) {
+        check(L.collapsed && L.isClipped, `${label}：长 prompt 被收起（.cm-collapsed / .cm-clip.is-clipped）`)
+        check(L.btnText === '查看完整详情', `${label}：「查看完整详情」按钮文案（实际 ${JSON.stringify(L.btnText)}）`)
+        const want = Math.round((L.lineHeight || 0) * PROMPT_SHOW_LINES)
+        check(want > 0 && Math.abs((L.clipHeight ?? 0) - want) <= 2,
+          `${label}：收起高度钉在 ${PROMPT_SHOW_LINES} 行（实际 ${L.clipHeight}px / 期望 ${want}px，行高 ${L.lineHeight}）`)
+        check(L.hasLast, `${label}：收起态下最后一行仍在可读文本里（裁剪 ≠ 丢弃）`)
+        const fullH = Math.round((L.lineHeight || 0) * LONG_LINES.length)
+        check(L.blockHeight > 0 && L.blockHeight < fullH,
+          `${label}：整块高度被压到全文之下（实际 ${L.blockHeight}px < 全文 ${fullH}px）`)
+        check(r.shortHasButton === false, `${label}：3 行的普通消息没有按钮（太少不折）`)
+      }
+      // ⑥ 完整内容弹窗：全文 + 锁背景滚动 + Esc 关闭回焦
+      check(!!r.dialog, `${label}：「查看完整详情」点得开弹窗`)
+      if (r.dialog) {
+        check(r.dialog.title.includes('完整内容'), `${label}：弹窗标题是「完整内容」（实际 ${JSON.stringify(r.dialog.title)}）`)
+        const dt = norm(r.dialog.text)
+        check(dt.includes(norm(LONG_LAST)), `${label}：弹窗里有全文最后一行（收起的那几行必须能看全）`)
+        check(dt.includes(norm(LONG_LINES[0])), `${label}：弹窗里有第一行（不是只给尾巴）`)
+        // 换行是内容不是排版：20 行的一句话在弹窗里仍然是 20 行（不是被揉成一坨）
+        check(r.dialog.whiteSpace === 'pre-wrap', `${label}：弹窗正文保留 ⏎（white-space 应为 pre-wrap，实际 ${JSON.stringify(r.dialog.whiteSpace)}）`)
+        check(r.dialog.overflowOpen === 'hidden', `${label}：弹窗打开时锁背景滚动（实际 ${JSON.stringify(r.dialog.overflowOpen)}）`)
+        check(r.dialog.overflowClosed === '', `${label}：关闭后恢复背景滚动（实际 ${JSON.stringify(r.dialog.overflowClosed)}）`)
+        check(r.dialog.focusBack === true, `${label}：Esc 关闭后焦点回到触发按钮`)
+      }
     }
     // 用户块由 UserBlock（.rt-you）渲染：只有这一条路，没有「另一档皮肤兜底」
     console.log('\n── 断言 皮肤路由 ──')

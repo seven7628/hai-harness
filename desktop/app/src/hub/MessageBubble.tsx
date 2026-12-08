@@ -269,6 +269,7 @@ export function GroupBubble({
       >
         <CollapsibleMarkdown
           text={linkedText}
+          variant="prompt"
           ariaLabel={who}
           renderMention={roster.length > 0 ? renderMention : undefined}
         />

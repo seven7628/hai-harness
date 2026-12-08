@@ -92,6 +92,11 @@ Rules that keep the client coherent:
    是容器查询宿主：strip ≤520px 运行条换「工作中 + 时长」（去掉 logo、保留呼吸点），≤400px 待办格子让位
    （`3/8` 仍在）。阈值只在那里改，别散落到调用点；这一行**永远只有一行**，任何文案都不得按字断行
    （2026-12 报障：中栏被右栏挤窄，「智能体运行中」变成一列竖字）。验收 `npm run e2e:running-bar`。
+9. **长正文折叠只有一处口径**：`components/collapse/CollapsibleBody` + `lib/collapse.ts`。用户输入的
+   一句话按**行**折（8 行；且至少还要藏 3 行才折 —— 11 行以内一律不折，避免「只藏一行」的按钮），
+   智能体回答按 420px；行数由元素自身的 computed line-height 换成 px，别写死像素。折叠只裁视觉
+   （mask + overflow），DOM 里仍是全文，`查看完整详情` 是 portal 弹窗（会话页与 Hub 共用同一个壳，
+   样式各随其面）。验收 `npm run test:collapse && npm run e2e:user-blocks`。
 
 ## 4. Left rail: one information architecture
 
@@ -294,6 +299,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | Hooks（超时/async/回注/热配置/等待态/v3+v4 事件） | `go test ./hooks/... && go test ./session/ -run 'Hook|SessionEnd|StopFailure|Notification|Permission|FileWatch|UserPrompt' && go test ./agents/ -run 'Hook\|PostToolUse\|PreToolUse\|Permission\|UserPrompt' && go test ./subagent/ -run 'Task' && go test ./desktop/bridge/ -run 'Hook'`, `cd desktop/app && npm run test:hook-rules && npm run test:signal-facts && npm run test:turn-layout && npm run test:turn-settle && npm run test:store` |
 | 价格编辑器（规则明细 / 1h 写入价口径） | `cd desktop/app && npm run test:price-rules && npm run e2e:price-rules` |
 | 输入框上沿（运行状态 / 待办页签 / 窄档） | `cd desktop/app && npm run e2e:running-bar` |
+| 长正文折叠（用户输入 / 智能体回答 / 完整内容弹窗） | `cd desktop/app && npm run test:collapse && npm run e2e:user-blocks` |
 | Artifact platform (Open Artifact) | `go test ./platform/... && go test ./desktop/bridge/ -run 'Platform'`, `cd desktop/app && npm run test:platform`, `npm run e2e:platform:native` (real daemon: `npm run e2e:platform-real:native`) |
 | Surface 插件工具（`scope: global` / `web.tool_api` / `/plugin:<id>`） | `go test ./desktop/bridge/ -run 'Surface\|Plugin'`, `cd desktop/app && npm run test:surface-index && npm run test:slash-ref && npm run e2e:mcp-ref` |
 
