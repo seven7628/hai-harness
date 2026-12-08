@@ -97,6 +97,12 @@ Rules that keep the client coherent:
    智能体回答按 420px；行数由元素自身的 computed line-height 换成 px，别写死像素。折叠只裁视觉
    （mask + overflow），DOM 里仍是全文，`查看完整详情` 是 portal 弹窗（会话页与 Hub 共用同一个壳，
    样式各随其面）。验收 `npm run test:collapse && npm run e2e:user-blocks`。
+10. **文件预览先绝对化再读，读不到要说话。** `store.openFile` / `requestFilePreview` 经
+   `lib/filePaths.toAbsPath` 把工作区相对的写法还原成绝对再发给桥 —— `core.Artifact.path` 是相对
+   路径，靠 `payload.workspace` 锚定会在跨工作区/任务卡/恢复中的会话上静默失败；身份判定
+   （`fileKeyOf` / `sameFilePath`）仍按归一化路径，标签与缓存匹配不变。`file_preview` 失败必须落
+   `filePreviewErrors` 并在面板画「读取失败 + 原因 + 重试」：停在「正在读取文件…」是本项目反复
+   出现的报障形态。
 
 ## 4. Left rail: one information architecture
 
@@ -300,6 +306,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 价格编辑器（规则明细 / 1h 写入价口径） | `cd desktop/app && npm run test:price-rules && npm run e2e:price-rules` |
 | 输入框上沿（运行状态 / 待办页签 / 窄档） | `cd desktop/app && npm run e2e:running-bar` |
 | 长正文折叠（用户输入 / 智能体回答 / 完整内容弹窗） | `cd desktop/app && npm run test:collapse && npm run e2e:user-blocks` |
+| 文件预览读取（产出卡相对路径 / 失败可见） | `cd desktop/app && npm run e2e:artifacts && npm run test:right-tabs && npm run e2e:md-file-modes && npm run e2e:csv` |
 | Artifact platform (Open Artifact) | `go test ./platform/... && go test ./desktop/bridge/ -run 'Platform'`, `cd desktop/app && npm run test:platform`, `npm run e2e:platform:native` (real daemon: `npm run e2e:platform-real:native`) |
 | Surface 插件工具（`scope: global` / `web.tool_api` / `/plugin:<id>`） | `go test ./desktop/bridge/ -run 'Surface\|Plugin'`, `cd desktop/app && npm run test:surface-index && npm run test:slash-ref && npm run e2e:mcp-ref` |
 

@@ -394,9 +394,13 @@ async function main() {
     const set = st.tabsByScope[scope] ?? { tabs: [], activeId: null }
     const fileTabs = set.tabs.filter((t) => t.kind === 'file')
     const code = document.querySelector('.file-source .fp-code')
+    // 读取通路统一绝对化（2026-12，见 lib/filePaths.toAbsPath）：标签 payload 是
+    // `${workspace}/...`。这里比的是**身份**（工作区内归一化 = 相对路径），标签标题
+    // 仍取 basename —— 所以下面两条断言不用跟着改。
+    const rel = (p) => String(p ?? '').replace(/^\/mock\/proj-auth\//, '')
     return {
-      store: fileTabs.map((t) => `${t.path}:${t.mode}`),
-      active: set.tabs.find((t) => t.id === set.activeId)?.path ?? '',
+      store: fileTabs.map((t) => `${rel(t.path)}:${t.mode}`),
+      active: rel(set.tabs.find((t) => t.id === set.activeId)?.path),
       bar: [...document.querySelectorAll('.rtab[data-kind="file"]')].map((r) =>
         (r.querySelector('.rtab-t')?.textContent ?? '').trim() + (r.getAttribute('aria-selected') === 'true' ? '*' : '')),
       // 当前渲染出的内容：源码容器文本（.go 走这条）/ 文档容器（.md 默认预览走这条）

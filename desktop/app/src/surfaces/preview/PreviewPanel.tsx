@@ -17,12 +17,14 @@ import { useT } from '../../i18n'
 import { displayPath } from '../../lib/localAsset'
 import { PreviewHost } from './PreviewHost'
 import { useFileRefresh } from '../../components/useFileRefresh'
+import { FileReadError } from '../../components/FileReadError'
 import { fileRefOf } from './registry'
 
 export function PreviewPanel({ path, tabId }: { path?: string; tabId?: string }) {
   const t = useT()
   const workspace = useAppStore((s) => s.workspace)
   const filePreviews = useAppStore((s) => s.filePreviews)
+  const filePreviewErrors = useAppStore((s) => s.filePreviewErrors)
   const ensureFilePreview = useAppStore((s) => s.ensureFilePreview)
   const filePreview = useMemo(
     () => (path ? filePreviews[fileKeyOf(path, workspace)] : undefined),
@@ -70,7 +72,13 @@ export function PreviewPanel({ path, tabId }: { path?: string; tabId?: string })
             </div>
             {filePreview
               ? <PreviewHost file={file} tabId={tabId} reloadKey={reloadKey} content={filePreview.content} truncated={filePreview.truncated} />
-              : <div className="file-activity-empty">{t('rp.file.reading')}</div>}
+              : (() => {
+                // 读失败过就说清楚（+ 重试），别把「读不到」画成「还在读」。
+                const err = path ? filePreviewErrors[fileKeyOf(path, workspace)] : ''
+                return err
+                  ? <FileReadError path={path ?? ''} err={err} />
+                  : <div className="file-activity-empty">{t('rp.file.reading')}</div>
+              })()}
           </div>
         )}
     </div>

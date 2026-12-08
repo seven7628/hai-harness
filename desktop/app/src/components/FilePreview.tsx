@@ -2,6 +2,7 @@
 // 依赖：store（filePreviews/fileFocus/git 快照）、markdown/CsvPreview/UnifiedDiff 渲染器、lib 里的格式化与文件活动聚合。
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useAppStore, fileKeyOf } from '../store/useAppStore'
+import { FileReadError } from './FileReadError'
 import type { FileTabInstance } from '../store/useAppStore'
 import { useT } from '../i18n'
 import { Markdown } from './markdown'
@@ -10,7 +11,7 @@ import { isCsvPath } from '../lib/csv'
 import { visualKindOf } from '../lib/visualFile'
 import { baseDirFor } from '../lib/localAsset'
 import { fileStatusLabel } from '../lib/fileStatus'
-import { normalizeFilePath, sameFilePath } from '../lib/filePaths'
+import { normalizeFilePath, sameFilePath, toRelIfInside } from '../lib/filePaths'
 import { isEditorEnabled, isTextLikePath } from '../lib/editorState'
 import { UnifiedDiff, fmtDuration } from './ui'
 import { aggregateFileActivity } from '../lib/fileActivity'
@@ -136,6 +137,7 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
   const t = useT()
   const workspace = useAppStore((s) => s.workspace) // fileKeyOf / sameFilePath 判工作区内外用
   const filePreviews = useAppStore((s) => s.filePreviews)
+  const filePreviewErrors = useAppStore((s) => s.filePreviewErrors)
   const ensureFilePreview = useAppStore((s) => s.ensureFilePreview)
   const tabPath = tab.path
   // 内容 = 本标签路径对应的缓存条目。缓存缺失时由下面的 effect 补拉（切工作区清空过 /
@@ -317,7 +319,11 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
   //（= 每个标签的列表选中态由**它自己的 payload** 派生，不继承上一个标签）。
   useEffect(() => {
     if (!tab.path) return
-    const path = normalizeFilePath(tab.path)
+    // 活动列表的身份是**归一化路径**（工作区内 = 相对），而标签 payload 自 2026-12 起
+    // 统一是读取用的绝对路径（见 store.openFile / lib/filePaths.toAbsPath）。
+    // 这里必须换算回同一套写法，否则 `selectedPath === item.path` 永远不成立 ——
+    // 表现是「从产出卡点进来，文件明明有改动，却只剩『最终文件』、没有『本次修改』」。
+    const path = toRelIfInside(tab.path, workspace)
     // source 模式（统一 open-file，无 toolId）：打开最终文件全量视图。
     // 文件若在活动列表 → 选中它 + 切 source 模式（不滚动不高亮，独立文件由 standalone 接管）
     if (tab.mode !== 'diff' || !tab.toolId) {
@@ -339,7 +345,7 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
     })
     highlightTimer.current = window.setTimeout(() => { setHighlightPath(''); setHighlightTool('') }, 1400)
     return () => { cancelAnimationFrame(frame1); cancelAnimationFrame(frame2) }
-  }, [tab.openSeq, tabPath, tab.mode, tab.toolId])
+  }, [tab.openSeq, tabPath, tab.mode, tab.toolId, workspace])
 
   useEffect(() => () => {
     if (highlightTimer.current) window.clearTimeout(highlightTimer.current)
@@ -436,6 +442,9 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
   // matchPath 为目标文件的路径（列表内嵌传 item.path，独立大视图传 standalonePath）。
   const renderFinalFile = (matchPath: string) => {
     if (!(filePreview && sameFilePath(filePreview.path, matchPath, workspace))) {
+      // 读失败过就直接说清楚（+ 重试）；只有「真在等响应」才画「正在读取文件…」。
+      const err = filePreviewErrors[fileKeyOf(matchPath, workspace)]
+      if (err) return <FileReadError path={matchPath} err={err} />
       return <div className="file-activity-empty">{t('rp.file.reading')}</div>
     }
     return <div className="file-source">

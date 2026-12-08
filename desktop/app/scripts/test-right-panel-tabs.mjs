@@ -109,6 +109,10 @@ await build({
 const { useAppStore, putFilePreview, selectRightTab, dispatchEvent } = require(outfile)
 
 const WS = '/mock/ws'
+// 读取通路统一用绝对路径（openFile / requestFilePreview 会把工作区相对的写法还原成
+// `${WS}/...`，见 lib/filePaths.toAbsPath）。身份判定仍按归一化路径，所以「同一文件
+// 只占一个标签、只存一份内容」这些断言不变；变的是写进 payload / 发给桥的那个串。
+const ABS = (p) => `${WS}/${p}`
 const OTHER = '/mock/other'
 const S1 = 's1'
 const S2 = 's2'
@@ -271,10 +275,16 @@ async function main() {
   console.log('\n—— E. openFile / closeFile：三件套 + 内容不再被打开动作清掉（阶段 2 改写）——')
   {
     reset({ activeSessionId: S1, rightExpanded: false })
+    // 2026-12：读取通路统一走**绝对路径**（openFile → toAbsPath）。理由见
+    // lib/filePaths.toAbsPath —— file_preview 的相对路径要靠 payload.workspace 锚定，
+    // 而产出卡（AgentEnd.artifacts）的 path 是工作区相对的，一旦锚点与产出时的工作区
+    // 不一致就读不到、且只回一条静默的 command_response 错误。身份判定仍按归一化路径
+    // （fileKeyOf），所以标签/缓存匹配不受影响，绝对化只影响「读取时用的那个串」。
+    const absOf = (p) => `${WS}/${p}`
     st().openFile('src/a.ts')
     eq(panel(), 'file', 'E1 openFile → 切文件标签')
     eq(st().rightExpanded, true, 'E2 openFile → 展开右栏')
-    eq(st().fileFocus?.path, 'src/a.ts', 'E3 fileFocus 指向该文件')
+    eq(st().fileFocus?.path, absOf('src/a.ts'), 'E3 fileFocus 指向该文件（读取用的绝对路径）')
     eq(st().fileFocus?.seq, 1, 'E4 fileFocus.seq 每次打开递增')
     // E5（阶段 2 改写，见 §4）：阶段 1 断言的是 `filePreview === undefined`（「打开即清空旧内容，
     // 等响应回填」）。那条在**全局单例**模型下必要，但会误伤「同一文件的另一个标签」——
@@ -282,10 +292,10 @@ async function main() {
     // 新断言更强：① 这次打开**真的发出**了 file_preview 请求（不能只是「清空了」）；
     //          ② 另一个文件的已缓存内容**不受影响**（本阶段要修的串台）。
     const filePreviewReqs = () => sent.filter((c) => c?.type === 'file_preview').map((c) => c.payload?.path)
-    assert(filePreviewReqs().includes('src/a.ts'), `E5 openFile 发出 file_preview 请求（实际 ${JSON.stringify(filePreviewReqs())}）`)
+    assert(filePreviewReqs().includes(absOf('src/a.ts')), `E5 openFile 发出 file_preview 请求（实际 ${JSON.stringify(filePreviewReqs())}）`)
 
     st().openFile('src/b.ts', 'tool-1') // 带 toolId = 操作/diff 模式
-    eq(st().fileFocus?.path, 'src/b.ts', 'E6 再次 openFile 覆盖同一个 fileFocus（它是「最后定位」的指针，不是内容源）')
+    eq(st().fileFocus?.path, absOf('src/b.ts'), 'E6 再次 openFile 覆盖同一个 fileFocus（它是「最后定位」的指针，不是内容源）')
     eq(st().fileFocus?.seq, 2, 'E7 seq 递增到 2')
     eq(st().fileFocus?.toolId, 'tool-1', 'E8 带 toolId → diff/操作模式（缺省 = source 完整预览）')
 
@@ -458,12 +468,12 @@ async function main() {
     const fileTabs = () => setOf().tabs.filter((t) => t.kind === 'file')
     st().openFile('src/a.ts')
     eq(fileTabs().length, 1, 'K6 第一个文件 → 1 个 file 标签')
-    eq(fileTabs()[0].path, 'src/a.ts', 'K7 且 payload 指向它')
+    eq(fileTabs()[0].path, ABS('src/a.ts'), 'K7 且 payload 指向它（读取用的绝对路径）')
     eq(fileTabs()[0].mode, 'source', 'K7b 无 toolId → source 完整预览')
     st().openFile('src/b.ts', 'tool-9')
     eq(fileTabs().length, 2, 'K8 第二个文件 → **新增**一个 file 标签（阶段 1 是覆盖同一个）')
-    eq(fileTabs()[0].path, 'src/a.ts', 'K8b 第一个标签的 payload 没被覆盖（本阶段的主缺陷）')
-    eq(fileTabs()[1].path, 'src/b.ts', 'K8c 新标签指向第二个文件')
+    eq(fileTabs()[0].path, ABS('src/a.ts'), 'K8b 第一个标签的 payload 没被覆盖（本阶段的主缺陷）')
+    eq(fileTabs()[1].path, ABS('src/b.ts'), 'K8c 新标签指向第二个文件')
     eq(fileTabs()[1].mode, 'diff', 'K9 带 toolId → diff 模式')
     // 幂等：同一 (path, mode) 再开 → 命中已有实例（不新增），payload **整体替换** + openSeq 自增
     //（openSeq = 「每次打开都回默认视图」的触发器，原 fileFocus.seq 的语义迁到标签上）
@@ -549,7 +559,7 @@ async function main() {
     reset({ activeSessionId: S1 })
     st().openFile('out/report.png')
     eq(fileTabs().length, 0, 'K26 可视类文件不建 file 标签')
-    eq(st().fileFocus?.path, 'out/report.png', 'K27 fileFocus 仍指向该文件（之后手动开「文件」标签看得到它）')
+    eq(st().fileFocus?.path, ABS('out/report.png'), 'K27 fileFocus 仍指向该文件（之后手动开「文件」标签看得到它）')
     eq(panel(), 'web', 'K28 可视类文件 → 落在自动预览标签（而不是文件标签）')
     eq(st().rightExpanded, true, 'K29 仍展开右栏')
 
@@ -559,10 +569,10 @@ async function main() {
     reset({ activeSessionId: S1 })
     st().openFile('out/report.docx')
     eq(fileTabs().length, 1, 'K29b 办公文档建 file 标签（不再落 web 预览标签）')
-    eq(fileTabs()[0]?.path, 'out/report.docx', 'K29c 标签指向该文件')
+    eq(fileTabs()[0]?.path, ABS('out/report.docx'), 'K29c 标签指向该文件')
     eq(fileTabs()[0]?.mode, 'preview', 'K29d mode=preview → 走渲染器注册表')
     eq(panel(), 'file', 'K29e 右栏切到该文件标签')
-    eq(st().fileFocus?.path, 'out/report.docx', 'K29f fileFocus 照旧（内容请求已发出）')
+    eq(st().fileFocus?.path, ABS('out/report.docx'), 'K29f fileFocus 照旧（内容请求已发出）')
     st().openFile('out/deck.pptx')
     eq(fileTabs().length, 2, 'K29g 另一个办公文档 → 新增一个标签')
     eq(fileTabs()[1]?.mode, 'preview', 'K29h 同样走 preview')
@@ -580,21 +590,21 @@ async function main() {
     // K30：文本类**行为完全不变** —— 这条是上面那批断言的护栏：不能为了「不重复」把 file 标签整体关掉
     st().openFile('src/c.ts')
     eq(fileTabs().length, 1, 'K30 文本类仍建 file 标签')
-    eq(fileTabs()[0].path, 'src/c.ts', 'K31 且 payload 是该文件')
+    eq(fileTabs()[0].path, ABS('src/c.ts'), 'K31 且 payload 是该文件')
     eq(fileTabs()[0].mode, 'source', 'K32 无 toolId → source 完整预览（口径不变）')
-    eq(st().fileFocus?.path, 'src/c.ts', 'K33 文本类 fileFocus 照旧')
+    eq(st().fileFocus?.path, ABS('src/c.ts'), 'K33 文本类 fileFocus 照旧')
 
     // K34：带 toolId 的文本类（diff 模式）同样不变 —— 但阶段 2 起它**新开一个标签**，
     // 而不是把上面那个 source 标签改写成 diff（那就是「打开 B 覆盖 A」的同一个缺陷）。
     st().openFile('src/d.ts', 'tool-9')
     eq(fileTabs().length, 2, 'K34 另一个文件带 toolId → 新增一个 file 标签')
     eq(fileTabs()[1].mode, 'diff', 'K35 新标签是 diff 模式（口径不变）')
-    eq(fileTabs()[0].path, 'src/c.ts', 'K35b 前一个标签仍是 src/c.ts（未被改写）')
+    eq(fileTabs()[0].path, ABS('src/c.ts'), 'K35b 前一个标签仍是 src/c.ts（未被改写）')
 
     // K36（阶段 2 新增，见 §4）：同一文件的 diff 与 source **可并存**（D5）且互不串台。
     // 用 src/c.ts 走两条：一条 source（上面 K30 建的）、一条 diff（带 toolId 打开）。
     st().openFile('src/c.ts', 'tool-7')
-    const cTabs = fileTabs().filter((t) => t.path === 'src/c.ts')
+    const cTabs = fileTabs().filter((t) => t.path === ABS('src/c.ts'))
     eq(cTabs.length, 2, 'K36 同一文件并存 source + diff 两个标签')
     eq(cTabs.map((t) => t.mode).sort().join(','), 'diff,source', 'K37 两个标签的 mode 各自正确（互不覆盖）')
     eq(cTabs.find((t) => t.mode === 'diff')?.toolId, 'tool-7', 'K38 diff 标签带自己的 toolId')
@@ -637,20 +647,20 @@ async function main() {
     const beforeRefresh = reqPaths().length
     st().refreshFilePreview('src/a.ts')
     eq(reqPaths().length, beforeRefresh + 1, 'K45b refresh：已有缓存仍强制重发 file_preview')
-    eq(reqPaths()[reqPaths().length - 1], 'src/a.ts', 'K45c 且请求的就是这个文件')
+    eq(reqPaths()[reqPaths().length - 1], ABS('src/a.ts'), 'K45c 且请求的就是这个文件（绝对路径）')
     st().refreshFilePreview('src/a.ts')
     eq(reqPaths().length, beforeRefresh + 2, 'K45d 连点刷新不被 5s 在途节流吞掉（每次点击都真的重读）')
 
     // K45e：显式刷新失败要出声（内容还是旧的，静默 = 让用户以为已刷新）。
     // 走真实的 command_response 分发路径：refresh 发出去的命令 id + 一条 ok:false 的响应。
-    const refreshCmd = sent.filter((c) => c?.type === 'file_preview' && c.payload?.path === 'src/a.ts').at(-1)
+    const refreshCmd = sent.filter((c) => c?.type === 'file_preview' && c.payload?.path === ABS('src/a.ts')).at(-1)
     dispatchEvent({ event_type: 'command_response', id: refreshCmd.id, ok: false, error: 'not_found', workspace: WS })
     eq(st().toast?.kind, 'error', 'K45e 刷新失败 → 弹错误 toast（而不是静默停在旧内容上）')
     assert(String(st().toast?.msg ?? '').includes('not_found'), 'K45f toast 里带上失败原因（否则用户不知道为什么要重试）')
     // 兜底：ensure（静默补拉）失败仍然不出声 —— 用户没要求过这次读盘。
     const toastAfterRefresh = st().toast
     st().ensureFilePreview('src/quiet-fail.ts')
-    const quietCmd = sent.filter((c) => c?.type === 'file_preview' && c.payload?.path === 'src/quiet-fail.ts').at(-1)
+    const quietCmd = sent.filter((c) => c?.type === 'file_preview' && c.payload?.path === ABS('src/quiet-fail.ts')).at(-1)
     dispatchEvent({ event_type: 'command_response', id: quietCmd.id, ok: false, error: 'not_found', workspace: WS })
     eq(st().toast?.id, toastAfterRefresh?.id, 'K45g ensure 失败不弹新 toast（静默兜底的口径不变）')
 
@@ -940,7 +950,7 @@ async function main() {
     eq(stored.tabs.map((t) => t.kind).join(','), 'activity,file,file,web', 'N2 标签集按顺序落盘（类型正确）')
     const storedDiff = stored.tabs.find((t) => t.kind === 'file' && t.mode === 'diff')
     const storedSrc = stored.tabs.find((t) => t.kind === 'file' && t.mode === 'source')
-    eq(storedDiff?.path, 'src/a.ts', 'N3 file 标签存 path')
+    eq(storedDiff?.path, ABS('src/a.ts'), 'N3 file 标签存 path（读取用的绝对路径）')
     eq(storedDiff?.toolId, 'tool-1', 'N4 diff 标签存 toolId（恢复后仍是 diff 模式）')
     eq(storedSrc?.mode, 'source', 'N5 同一文件的 source 标签独立落盘（mode 是身份的一部分）')
     assert(!mem.get(LS_TABS).includes('openSeq'), 'N6 openSeq **不**入存储（它是「每次打开回默认视图」的触发器）')
@@ -1071,18 +1081,18 @@ async function main() {
     st().flushSessionTabs()
     const capped = readStored().scopes[S1].tabs.filter((t) => t.kind === 'file')
     eq(capped.length, 20, 'N41 每 scope 持久化上限 20（超出丢弃最旧的）')
-    eq(capped[capped.length - 1].path, 'src/f24.ts', 'N42 最新的标签一定在（淘汰的是最旧的）')
-    assert(!capped.some((t) => t.path === 'src/f0.ts'), 'N43 最旧的被淘汰')
+    eq(capped[capped.length - 1].path, ABS('src/f24.ts'), 'N42 最新的标签一定在（淘汰的是最旧的）')
+    assert(!capped.some((t) => t.path === ABS('src/f0.ts')), 'N43 最旧的被淘汰')
     // 激活的是最旧那个 → 也必须保留（否则重启后「激活标签」恢复不了）
     reset({ activeSessionId: S1 })
     for (let i = 0; i < 25; i++) st().openFile(`src/g${i}.ts`, `tool-${i}`)
-    const oldest = st().tabsByScope[S1].tabs.find((t) => t.path === 'src/g0.ts')
+    const oldest = st().tabsByScope[S1].tabs.find((t) => t.path === ABS('src/g0.ts'))
     st().activateTab(oldest.id)
     st().flushSessionTabs()
     const capped2 = readStored().scopes[S1]
     eq(capped2.tabs.filter((t) => t.kind === 'file').length, 20, 'N44 上限仍然成立（挤掉最旧的一条给激活标签让位）')
-    assert(capped2.tabs.some((t) => t.path === 'src/g0.ts'), 'N45 激活标签即使在淘汰端也保留')
-    eq(capped2.activeId, capped2.tabs.find((t) => t.path === 'src/g0.ts').id, 'N46 且它仍是激活项')
+    assert(capped2.tabs.some((t) => t.path === ABS('src/g0.ts')), 'N45 激活标签即使在淘汰端也保留')
+    eq(capped2.activeId, capped2.tabs.find((t) => t.path === ABS('src/g0.ts')).id, 'N46 且它仍是激活项')
 
     // N47：跨 scope 不串（与阶段 2 的 filePreviews 同构的坑）
     const boot7 = await boot(persisted({

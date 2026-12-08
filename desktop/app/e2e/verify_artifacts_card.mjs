@@ -221,6 +221,14 @@ async function main() {
               : type === 'workspace_list' ? { workspaces: [] }
                 : type === 'session_list' ? { sessions: [] }
                   : {}
+            // 失败开关（⑬）：真 bridge 读不到时回 ok:false + 原因，探针用它复现那条路。
+            if (type === 'file_preview' && window.__failPreview && String(reqPath).includes(String(window.__failPreview))) {
+              setTimeout(() => emit({
+                event_type: 'command_response', id: cmd && cmd.id, ok: false,
+                error: `open ${reqPath}: no such file or directory`, data: {}, workspace: ws,
+              }), 0)
+              return { ok: true }
+            }
             // 命令响应是**事件**（真 bridge 经 preload 推回来），异步一拍再发。
             setTimeout(() => emit({ event_type: 'command_response', id: cmd && cmd.id, ok: true, data, workspace: ws }), 0)
             return { ok: true }
@@ -656,17 +664,62 @@ async function main() {
     const after = await page.evaluate(() => ({
       reading: document.querySelector('.file-activity-empty')?.textContent ?? null,
       focusPath: window.__store.getState().fileFocus?.path ?? null,
+      previewKeys: Object.keys(window.__store.getState().filePreviews).join(','),
       // .md 默认预览容器；.csv 默认表格容器（见「最终文件」的渲染分派）——任一即视为渲染出内容
       codeText: (document.querySelector('.file-source .md-preview-doc') ?? document.querySelector('.csv-preview') ?? document.querySelector('.fp-code'))?.textContent?.slice(0, 24) ?? null,
     }))
     assert(after.reading === null, `产出卡片预览：不得停在读取中（reading=${JSON.stringify(after.reading)}）`)
-    // 关键：传的是相对路径（与活动列表一致），不是工作区绝对路径
-    assert(after.focusPath === 'README.md', `产出卡片预览传相对路径（focusPath=${after.focusPath}）`)
+    // 读取通路统一走**绝对路径**（见 lib/filePaths.toAbsPath）：产出卡的 path 是工作区
+    // 相对（core.Artifact 的约定），读取不再依赖「当前活跃工作区」这个锚点。
+    assert(after.focusPath === '/Users/dev/ws/README.md', `产出卡片预览把相对路径还原成绝对（focusPath=${after.focusPath}）`)
+    // 但**身份**仍是归一化路径：缓存键必须还是活动列表里的那份（README.md）
+    assert(String(after.previewKeys).split(',').includes('README.md'), `缓存键归一化回活动列表的相对路径（keys=${after.previewKeys}）`)
     assert(after.codeText !== null, `产出卡片预览渲染出内容（${JSON.stringify(after.codeText)}）`)
     void src
   }
 
-  // ── ⑬ 文案无未替换的占位符（i18n 缺 replace 会静默漏到用户面前） ──
+  // ── ⑬ file_preview 失败：面板说清楚「读取失败 + 原因」，并且能重试恢复 ──
+  //
+  // 2026-12 用户报障：产出卡里点预览，右侧侧边栏永远 loading，**没有任何提示**。
+  // 读取是真的会失败的（文件被移走、路径不在工作区、桥侧越界拒绝），失败必须说出来，
+  // 否则「读不到」在用户看来就是「永远在加载」。
+  {
+    await page.evaluate(() => {
+      window.__failPreview = 'missing-artifact.md'
+      window.__store.setState({ filePreviews: {}, filePreviewErrors: {} })
+      window.__store.getState().openFile('out/missing-artifact.md', undefined, 'source')
+    })
+    await page.waitForTimeout(400)
+    const bad = await page.evaluate(() => ({
+      err: document.querySelector('.file-read-error')?.textContent ?? null,
+      reading: document.querySelector('.file-activity-empty:not(.file-read-error)')?.textContent ?? null,
+      errState: Object.entries(window.__store.getState().filePreviewErrors),
+    }))
+    assert(bad.err !== null, `读取失败时有错误块（${JSON.stringify(bad.err?.slice(0, 48))}）`)
+    assert(/读取失败/.test(bad.err), '错误块标题是「读取失败」')
+    assert(/missing-artifact\.md/.test(bad.err), '错误块里有目标路径')
+    assert(/no such file/.test(bad.err), '错误块里有桥侧原因（不是一句“失败”）')
+    assert(bad.reading === null, `失败时不再显示「正在读取文件…」（reading=${JSON.stringify(bad.reading)}）`)
+    assert(bad.errState.length === 1 && bad.errState[0][0] === 'out/missing-artifact.md',
+      `失败原因按归一化路径记账（${JSON.stringify(bad.errState)}）`)
+
+    // 重试 = 清掉失败标记 + 再读一次；文件这次读得到 → 错误块让位给内容
+    await page.evaluate(() => { window.__failPreview = null })
+    await page.locator('.file-read-error-retry').click()
+    await page.waitForTimeout(500)
+    const fixed = await page.evaluate(() => ({
+      err: !!document.querySelector('.file-read-error'),
+      keys: Object.keys(window.__store.getState().filePreviews).join(','),
+      errState: Object.keys(window.__store.getState().filePreviewErrors).length,
+      code: (document.querySelector('.file-source .fp-code') ?? document.querySelector('.md-preview-doc') ?? document.querySelector('.csv-preview'))?.textContent?.slice(0, 20) ?? null,
+    }))
+    assert(fixed.err === false, '重试成功后错误块消失')
+    assert(fixed.errState === 0, `重试成功后失败记录被清掉（剩 ${fixed.errState} 条）`)
+    assert(fixed.keys === 'out/missing-artifact.md', `重试写入同一份缓存（keys=${fixed.keys}）`)
+    assert(fixed.code !== null && fixed.code.length > 0, `重试后渲染出内容（${JSON.stringify(fixed.code)}）`)
+  }
+
+  // ── ⑭ 文案无未替换的占位符（i18n 缺 replace 会静默漏到用户面前） ──
   {
     const texts = await page.locator('.artifacts-card').allTextContents()
     const bad = texts.filter((t) => /\{\w+\}/.test(t))

@@ -20,6 +20,7 @@ import { copyText } from '../lib/clipboard'
 import { dataUrlBytes, fmtBytes, MAX_MESSAGE_IMAGE_BYTES } from '../lib/imageAttach'
 import { parseHostOps, parseNestedCalls, spillPathFrom, type HostOpsView, type NestedCallView } from '../lib/codemodeNested'
 import { isEditorEnabled, isTextLikePath } from '../lib/editorState'
+import { toAbsPath } from '../lib/filePaths'
 import { pickTodoList, todoTargetOf, withAgentTodos as scopeWithAgentTodos } from '../lib/todoScope'
 import {
   BUDGET_CHECK_INTERVAL_MS,
@@ -2598,8 +2599,56 @@ const FILE_PREVIEW_MANUAL_MAX = 16
 // im_chat_list 注释），后登记会留下一条永远没人释放的在途记录（那条 path 从此不再补拉）。
 // 释放走 pending[id].path + respWs（响应回显的发起时工作区）→ 与这里的键一致（见 dispatchEvent）。
 function requestFilePreview(path: string): void {
-  filePreviewInFlight.set(fileKeyOf(path, useAppStore.getState().workspace), Date.now())
-  send({ type: 'file_preview', payload: { path } })
+  if (!path) return // 空路径不该发：bridge 只会回一条「path 为空」，面板照样停在读取中
+  // **读取一律用绝对路径**（见 lib/filePaths.toAbsPath）：bridge 的相对路径要
+  // payload.workspace 锚定，而那个值由「当前活跃工作区」推导 —— 产出卡/任务卡这类
+  // 相对路径入口一旦和产出时的工作区不一致（跨工作区任务、Hub 任务详情、恢复中的会话），
+  // 读不到文件却只回一条 command_response 错误，右侧栏就永远停在「正在读取文件…」。
+  // 身份（fileKeyOf）仍按归一化路径算，所以标签/缓存匹配不受影响。
+  const st = useAppStore.getState()
+  const abs = toAbsPath(path, st.workspace)
+  filePreviewInFlight.set(fileKeyOf(abs, st.workspace), Date.now())
+  send({ type: 'file_preview', payload: { path: abs } })
+}
+
+// setFilePreviewError / clearFilePreviewError：读取失败的原因（键与 filePreviews 同一套
+// 归一化路径）。面板据此从「正在读取文件…」换成「读取失败 + 原因 + 重试」——
+// 失败静默是 2026-12 用户报障的另一半：loading 永远转，而且没有任何提示。
+function setFilePreviewError(key: string, err: string | undefined): void {
+  if (!key) return
+  const msg = (err ?? '').trim() || i18nT('rp.file.readFailed')
+  useAppStore.setState((s) => (
+    s.filePreviewErrors[key] === msg ? s : { filePreviewErrors: { ...s.filePreviewErrors, [key]: msg } }
+  ))
+}
+
+function clearFilePreviewError(key: string): void {
+  if (!key) return
+  useAppStore.setState((s) => (
+    key in s.filePreviewErrors ? { filePreviewErrors: omitKey(s.filePreviewErrors, key) } : s
+  ))
+}
+
+/** omitKey：删一个键并返回新对象（没有这个键 → 返回原对象，浅比较能看出「没变」，
+ *  不触发无谓的重渲染）。 */
+function omitKey<T>(map: Record<string, T>, key: string): Record<string, T> {
+  if (!(key in map)) return map
+  const next = { ...map }
+  delete next[key]
+  return next
+}
+
+/** markManualPreview：把这次读取记成**用户显式要求**的（失败要 toast 出声）。
+ *  后台路径（autoOpenVisualFile → locateFile）不调它 —— 用户没要求过，弹错是噪音。 */
+function markManualPreview(key: string): void {
+  if (!key) return
+  filePreviewManual.delete(key) // 连点只留一条：先删再插 = 按最近一次算
+  filePreviewManual.add(key)
+  while (filePreviewManual.size > FILE_PREVIEW_MANUAL_MAX) {
+    const oldest = filePreviewManual.values().next().value
+    if (oldest === undefined) break
+    filePreviewManual.delete(oldest)
+  }
 }
 
 // putFilePreview：写入一条内容缓存（已存在则移到末尾 = 最近刷新），并裁剪到上限。
@@ -3504,6 +3553,11 @@ export interface AppState {
   persona: 'code' | 'work' // 双 Persona（Code 工程师 / Work 办公助理；切换当前会话下一轮生效）
   model: string // 当前模型（switch_model；下一次请求生效）
   filePreviews: Record<string, FilePreview> // 文件内容缓存（file_preview 响应；键 = fileKeyOf 归一化路径。阶段 2：按标签隔离，不再是全局单例）
+  // filePreviewErrors：上一次 file_preview **失败**的原因（键与 filePreviews 同一套归一化路径）。
+  // 为什么必须有：读取失败此前是静默的 —— 面板停在「正在读取文件…」，没有节点会再来拉，
+  // 也没有任何提示（2026-12 用户报障：产出卡里点预览，右侧永远 loading）。
+  // 有了它，面板能画出「读取失败 + 原因 + 重试」，而不是装作还在读。
+  filePreviewErrors: Record<string, string>
   // —— 内嵌编辑器（PR-05b）——
   // dirtyTabs：标签 id → 有未保存改动。内容与 baseHash 的真相在 lib/editorDocs（按标签持有），
   // 这里只镜像「脏不脏」—— 标签圆点、关标签确认、原生红点都只读这个布尔，不需要拿到正文。
@@ -5861,13 +5915,24 @@ export function dispatchEvent(raw: AnyEvent): void {
       if (t === 'file_preview') {
         // respWs 在这个 case 里要到很后面才算出来（这里要覆盖成功/失败两条分支，必须更早）→ 就地取
         const fpWs = typeof r.workspace === 'string' ? r.workspace : ''
-        const fpKey = fileKeyOf(String(meta?.path ?? ''), fpWs || getState().workspace)
+        // 请求路径可能是**绝对**的（requestFilePreview 会绝对化），标签/面板按归一化
+        // 路径查找 —— 两边都过 fileKeyOf，键才一定对得上。
+        const fpPath = String(meta?.path ?? '')
+        const fpKey = fileKeyOf(fpPath, fpWs || getState().workspace)
         filePreviewInFlight.delete(fpKey)
-        // 用户显式「刷新」失败必须出声（见 refreshFilePreview）：内容还是旧的，静默等于让用户
-        // 以为已刷新。成功不提示 —— 内容变了就是反馈；没变也不该为一次成功的读盘弹提示。
-        if (r.ok) filePreviewManual.delete(fpKey)
-        else if (filePreviewManual.delete(fpKey)) {
-          getState().showToast(i18nT('rp.file.refreshFailed').replace('{err}', r.error || ''), 'error')
+        if (r.ok) {
+          filePreviewManual.delete(fpKey)
+        } else {
+          // 失败必须留下痕迹：面板据此画「读取失败 + 原因 + 重试」，不再装作还在读。
+          setFilePreviewError(fpKey, r.error)
+          // 用户显式「刷新/打开」失败必须出声（见 refreshFilePreview / openFile）：
+          // 静默等于让用户以为它还在加载。
+          if (filePreviewManual.delete(fpKey)) {
+            getState().showToast(
+              i18nT('rp.file.readFailedDetail').replace('{path}', fpPath || fpKey).replace('{err}', r.error || ''),
+              'error',
+            )
+          }
         }
       }
       // interrupt_task 在途请求收敛：成功清登记；失败按 id 回滚乐观 interrupting 态
@@ -6410,7 +6475,11 @@ export function dispatchEvent(raw: AnyEvent): void {
       if (t === 'file_preview') {
         const pv = d as unknown as FilePreview
         const key = fileKeyOf(String(pv.path ?? ''), respWs || getState().workspace)
-        setState((s) => ({ filePreviews: putFilePreview(s.filePreviews, key, pv) }))
+        setState((s) => ({
+          filePreviews: putFilePreview(s.filePreviews, key, pv),
+          // 读到了就把上一次的失败标记清掉（否则面板会拿旧错误盖住新内容）。
+          ...(key in s.filePreviewErrors ? { filePreviewErrors: omitKey(s.filePreviewErrors, key) } : {}),
+        }))
         break
       }
       // skills：工作区技能清单（含启用标志）。全局导入后会并发刷新多个工作区；
@@ -11028,6 +11097,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   tabsByScope: initTabsByScope,
   term: {},
   filePreviews: {},
+  filePreviewErrors: {},
   dirtyTabs: {},
   recentSessions: initRecent,
   leftExpanded: true,
@@ -12392,6 +12462,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 支持工作区外绝对路径（bridge file_preview 已放宽）。
   // startLine：read_file 已读区间的起始行 → 「最终文件」渲染后定位滚动到该行。
   openFile: (path, toolId, mode, startLine) => {
+    // 用户显式打开：读不到时要**立刻**告诉他（toast + 面板里的「读取失败」），
+    // 而不是安静地停在「正在读取文件…」。后台自动打开走 locateFile，不加这个标记。
+    markManualPreview(fileKeyOf(path, get().workspace))
+    // 相对路径在这里还原成绝对（见 lib/filePaths.toAbsPath）：读取与 file:// 预览都不再
+    // 依赖「当前活跃工作区」这个锚点。AgentEnd 产出卡的 path 是**工作区相对**
+    // （core.Artifact 的约定：「以 / 开头即绝对」），正是这条路踩过的坑。
+    // 身份（fileKeyOf / sameFilePath）按归一化路径算，标签与缓存匹配不受影响。
+    const abs = toAbsPath(path, get().workspace)
     // 可视类文件（pdf/图片/html）**不建 file 标签**（2026-09 用户口径「一个文件一个标签」）：
     // 这类内容只有内嵌浏览器能渲染，file 标签里只剩一行状态（「内容已在右侧预览中打开」），
     // 与下面自动开的预览标签**同名** —— 同一个文件占两个标签，用户看到的就是重复。判据与
@@ -12400,12 +12478,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 办公三件套是例外（2026-11 纯前端化）：它们有自己的 file{mode:'preview'} 渲染器，
     // 不再是「只有内嵌浏览器能渲染」，所以走 openPreviewTab 建一个可视化标签。
     // 文本类**行为完全不变**（仍建 file 标签，diff / source 两种 mode）。
-    const kind = visualKindOf(path)
+    const kind = visualKindOf(abs)
     // 办公三件套：直接落 file{mode:'preview'} 标签（见下方「打开即见内容」注释）。
     // 放在最前面是为了**只发一次** locateFile / 只建一个标签 —— 先走通用分支再掉头，
     // 会重复请求一次 file_preview（5s 节流能挡住，但语义上不该有两条入口）。
     if (kind === 'xlsx' || kind === 'docx' || kind === 'pptx') {
-      get().openPreviewTab(path)
+      get().openPreviewTab(abs)
       return
     }
     if (!kind) {
@@ -12415,7 +12493,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       // mode 口径与 locateFile 一致：显式 source，或缺 toolId → 完整预览；否则 diff/操作模式。
       get().openTab({
         kind: 'file',
-        path,
+        path: abs,
         mode: mode === 'source' || !toolId ? 'source' : 'diff',
         ...(mode === 'source' || !toolId ? {} : { toolId }),
         ...(startLine != null ? { startLine } : {}),
@@ -12424,7 +12502,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().setRightExpanded(true)
     // 可视类**照样**写 fileFocus：文件面板的上下文仍要正确（用户之后手动开「文件」标签时
     // 看到的就是这个文件），只是当下不进文件面板。
-    get().locateFile(path, toolId, mode, startLine)
+    get().locateFile(abs, toolId, mode, startLine)
     // —— 「打开即见内容」（R4，2026-09-18 用户口径）——
     //
     // 可视类文件的内容**只有预览面能渲染**，文件栏本体没有承载面。此前用户点开后停在
@@ -12446,7 +12524,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 后台路径（locateFile）**不**走这里 —— ADR-2 的「不抢视线」保持不变。
     //（kind 在函数开头已经算好：同一判据还要决定建不建 file 标签，见上方注释。）
     if (!kind) return
-    void get().openInBrowserTab(path, { activate: true })
+    void get().openInBrowserTab(abs, { activate: true })
   },
   // openPreviewTab：「预览」显式入口（R08b / 文件树右键菜单）。
   //
@@ -12495,6 +12573,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const s = get()
     const key = fileKeyOf(path, s.workspace)
     if (s.filePreviews[key]) return
+    // 读失败过的**不再自动重试**：那会变成每 5 秒一次的无声轮询（文件真不在时永远如此）。
+    // 重试交给用户在面板里显式点（refreshFilePreview 清标记）。
+    if (s.filePreviewErrors[key]) return
     const at = filePreviewInFlight.get(key)
     if (at !== undefined && Date.now() - at < FILE_PREVIEW_RETRY_MS) return
     requestFilePreview(path)
@@ -12510,14 +12591,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   refreshFilePreview: (path) => {
     if (!path) return
     const key = fileKeyOf(path, get().workspace)
-    // 同一路径连点只留一条待提示记录（先删再插 = 按最近一次算）
-    filePreviewManual.delete(key)
-    filePreviewManual.add(key)
-    while (filePreviewManual.size > FILE_PREVIEW_MANUAL_MAX) {
-      const oldest = filePreviewManual.values().next().value
-      if (oldest === undefined) break
-      filePreviewManual.delete(oldest)
-    }
+    // 用户点了「重试/刷新」= 上一次的失败结论作废：错误块要让位给新的尝试。
+    clearFilePreviewError(key)
+    markManualPreview(key)
     requestFilePreview(path)
   },
 

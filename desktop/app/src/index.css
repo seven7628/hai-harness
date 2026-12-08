@@ -11676,6 +11676,16 @@ button.file-operation:hover { background: color-mix(in srgb, var(--surface) 65%,
 .file-activity-detail .tr-code { margin: 0; padding: 9px 10px; white-space: pre-wrap; font-size: 11px; color: var(--text-2); }
 .file-activity-detail .uni { margin: 0; }
 .file-activity-empty { padding: 10px; color: var(--text-3); font-size: 11px; }
+/* 读取失败（FileReadError）：此前这里画的是「正在读取文件…」，于是「读不到」在用户
+   看来是永远加载。结论 + 路径 + 桥侧原因 + 重试，四行以内说清。 */
+.file-read-error { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 12px 10px; line-height: 1.6; color: var(--text-2); }
+.file-read-error-t { color: var(--error); font-weight: 600; }
+.file-read-error-p { max-width: 100%; overflow-wrap: anywhere; color: var(--text); }
+.file-read-error-e { max-width: 100%; overflow-wrap: anywhere; color: var(--text-3); }
+.file-read-error-h { color: var(--text-3); }
+.file-read-error-retry { margin-top: 2px; border: 1px solid var(--border-strong); border-radius: 8px; padding: 4px 12px; background: transparent; color: var(--text); font-size: 11px; cursor: pointer; }
+.file-read-error-retry:hover { background: var(--surface-2); }
+.file-read-error-retry:focus-visible { outline: 2px solid var(--accent-solid); outline-offset: 2px; }
 /* 二进制文件的预览入口（「最终文件」二进制分支，见 RightPanel.renderBinaryActions）：
    提示一行 + 动作按钮。文案本身说明「为什么看不到内容」，按钮给出真实出口 ——
    只放提示不给按钮，用户点开 .pdf/.xlsx 就只剩一句话可读（此前的缺陷）。 */

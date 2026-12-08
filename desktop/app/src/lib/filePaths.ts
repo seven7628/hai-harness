@@ -4,6 +4,21 @@ export function normalizeFilePath(path: string): string {
 }
 
 
+/** toAbsPath：把「工作区相对」的路径还原成绝对路径（已经是绝对的原样返回）。
+ *
+ *  为什么读取通路必须有它：file_preview 对相对路径要 payload.workspace 来锚定，而那个值
+ *  由「当前活跃工作区」推导 —— 只要它和这份文件产出的那个工作区不一致（跨工作区任务、
+ *  Hub 的任务详情、恢复中的会话），bridge 就读不到，只回一条 command_response 错误。
+ *  绝对路径不依赖任何锚点（bridge 的 resolveWorkspacePath 直接采用），把这条不确定性
+ *  从**读取**通路上整个去掉。身份判定（fileKeyOf / sameFilePath）仍按归一化路径走，
+ *  所以绝对/相对两种写法指向同一个标签、同一份缓存。 */
+export function toAbsPath(path: string, ws: string | undefined): string {
+  const n = normalizeFilePath(path)
+  if (!n || n.startsWith('/') || !ws) return n
+  return `${normalizeFilePath(ws).replace(/\/+$/, '')}/${n}`
+}
+
+
 export function sameFilePath(a: string | undefined, b: string | undefined, ws: string | undefined): boolean {
   if (!a || !b) return false
   const na = toRelIfInside(a, ws)

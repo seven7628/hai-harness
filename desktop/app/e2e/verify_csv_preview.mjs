@@ -315,8 +315,16 @@ async function main() {
       `点击后表格内容正确：${JSON.stringify(after.grid[1])}`,
     )
     // 主按钮不该被改回纯文本：这是本次需求的核心
-    const focusPath = await page.evaluate(() => window.__store.getState().fileFocus?.path ?? null)
-    assert(focusPath === 'out/sales.csv', `卡片传相对路径（focusPath=${focusPath}）`)
+    //
+    // 2026-12 起读取通路把工作区相对的产出路径还原成**绝对路径**再发给桥
+    // （core.Artifact 的 path 是相对的，靠 payload.workspace 锚定会在跨工作区时静默失败）。
+    // 身份仍按归一化路径：缓存键还是 `out/sales.csv`，所以上面的内容断言不变。
+    const focus = await page.evaluate(() => ({
+      focusPath: window.__store.getState().fileFocus?.path ?? null,
+      keys: Object.keys(window.__store.getState().filePreviews).join(','),
+    }))
+    assert(focus.focusPath === '/mock/proj-auth/out/sales.csv', `读取用绝对路径（focusPath=${focus.focusPath}）`)
+    assert(String(focus.keys).split(',').includes('out/sales.csv'), `缓存键仍是归一化相对路径（keys=${focus.keys}）`)
   }
 
   await browser.close()

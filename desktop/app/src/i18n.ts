@@ -2424,6 +2424,11 @@ const zh: Record<string, string> = {
   'rp.file.csvEmpty': '文件为空',
   'rp.file.csvMoreRows': '还有 {n} 行未显示',
   'rp.file.reading': '正在读取文件…',
+  // 读取失败（2026-12）：file_preview 返回错误时不许继续装作在读 —— 面板画错误 + 原因 + 重试
+  'rp.file.readFailed': '读取失败',
+  'rp.file.readFailedDetail': '打不开 {path}：{err}',
+  'rp.file.retry': '重试',
+  'rp.file.readFailedHint': '文件可能已被移走/删除，或路径不在当前工作区。',
   // 右键「刷新」（2026-11）：文件内容由 file_preview 缓存，agent/外部编辑器改盘后不会自己更新，
   // 用户显式刷新才重读。两条反馈：读失败要出声（否则停在旧内容上，用户以为已刷新）；
   // 编辑标签有未保存修改时**不重载**（重载 = 丢缓冲区），改成一句话让用户先处理。
@@ -4885,6 +4890,10 @@ const en: Record<string, string> = {
   'rp.file.csvEmpty': 'File is empty',
   'rp.file.csvMoreRows': '{n} more rows not shown',
   'rp.file.reading': 'Reading file…',
+  'rp.file.readFailed': 'Could not read file',
+  'rp.file.readFailedDetail': 'Cannot open {path}: {err}',
+  'rp.file.retry': 'Retry',
+  'rp.file.readFailedHint': 'The file may have been moved or deleted, or the path is outside the current workspace.',
   'rp.file.refreshFailed': 'Refresh failed: {err}',
   'rp.file.refreshDirty': 'Unsaved changes — save or discard them before refreshing',
   'rp.file.refreshHint': 'Refresh: re-read this file from disk',
