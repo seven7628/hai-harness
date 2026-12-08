@@ -1,0 +1,15 @@
+{
+  "name": "ask_user：spec 不是对象",
+  "target": "tool",
+  "expect": "reject",
+  "why": "kind=choice 时 spec 必须是该 kind 的对象（这里是字符串）",
+  "payload": {
+    "questions": [
+      {
+        "question": "用哪个方案？",
+        "kind": "choice",
+        "spec": "options"
+      }
+    ]
+  }
+}

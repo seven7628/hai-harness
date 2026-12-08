@@ -1,0 +1,9 @@
+{
+  "name": "ask_user：questions 为空",
+  "target": "tool",
+  "expect": "reject",
+  "why": "questions 是 1–8 项（minItems 1），空批次没有可回答的对象",
+  "payload": {
+    "questions": []
+  }
+}

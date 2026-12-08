@@ -1,0 +1,31 @@
+{
+  "name": "choice：两个选项 + 选项说明 + 单选预览 + default + submit",
+  "target": "component",
+  "expect": "accept",
+  "why": "§2 的 choice 标准形态：2–8 项、id 唯一、label ≤80、preview 仅单选可用",
+  "payload": {
+    "kind": "choice",
+    "question": "用哪个方案？",
+    "detail": "差别在迁移成本。",
+    "spec": {
+      "options": [
+        {
+          "id": "a",
+          "label": "方案 A：双写",
+          "detail": "改动小，回滚容易"
+        },
+        {
+          "id": "b",
+          "label": "方案 B：一次性切换",
+          "detail": "停机 20 分钟",
+          "preview": "| 停机 | 20min |\n|---|---|"
+        }
+      ],
+      "default": "b"
+    },
+    "submit": {
+      "label": "就选它",
+      "mode": "draft"
+    }
+  }
+}

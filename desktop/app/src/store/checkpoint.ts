@@ -317,7 +317,20 @@ export interface CheckpointPendingQuestion {
   run_id?: string
   timeout_ms?: number
   ts?: number
-  items: { id: string; question: string; options?: { label: string; preview?: string }[]; multi?: boolean }[]
+  items: {
+    id: string
+    question: string
+    options?: { label: string; preview?: string }[]
+    multi?: boolean
+    /** 组件类型（Go PendingQuestionItem.Kind；空/缺省 = 旧 checkpoint，按 choice 渲染）。 */
+    kind?: string
+    /**
+     * 该 kind 的结构化声明（Go PendingQuestionItem.Spec，原样透传的 JSON）。
+     * 缺了它，刷新后 confirm/form 题会退化成「纯选项列表」（表现是面板不报错、只是变了个样），
+     * 校验/降级由渲染层 `validateComponent` 再做一次（协议 §3.1 末段）。
+     */
+    spec?: unknown
+  }[]
 }
 
 export interface CheckpointResponseData {

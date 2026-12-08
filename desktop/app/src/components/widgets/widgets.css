@@ -1,0 +1,350 @@
+/* widgets.css —— `hai-ui` 围栏原生组件的样式（协议 §2 / 30-p0-spec §2）。
+ *
+ * 纪律（AGENTS.md §3）：**只用设计 token**，不新增视觉语言。
+ *   卡面 --paper-2 · 凹陷/输入 --paper-3 · 正文 --ink · 说明 --ink-3 · 描边 --ink-line
+ *   圆角 --radius（8px 一档） · 焦点 --focus-ring · 实心按钮 --accent-solid / --accent-hover
+ *   危险态 --crimson（confirm 的 danger 才用，且必须**文字**也说明「危险」，
+ *   不能只靠颜色 —— 色盲用户与「神秘红按钮」都是单编码的产物）。
+ *
+ * 不写死颜色/像素字号以外的东西：换主题、换字体大小都不该再动这个文件。
+ */
+
+.w-block {
+  margin: 10px 0;
+  padding: 12px 14px;
+  background: var(--paper-2);
+  border: 1px solid var(--ink-line);
+  border-radius: var(--radius);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* 只读（子 agent 转录 / Hub / 任务结果）：不缩水版式，只把「不可交互」说清楚。 */
+.w-block[data-readonly='1'] {
+  background: color-mix(in srgb, var(--paper-2) 60%, transparent);
+}
+
+.w-hd {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+
+.w-q {
+  font-weight: 600;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.w-badge {
+  flex: 0 0 auto;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--ink-line);
+  color: var(--ink-3);
+  background: var(--paper-3);
+  white-space: nowrap;
+}
+
+.w-detail {
+  color: var(--ink-3);
+  margin: 2px 0 8px;
+  white-space: pre-wrap;
+}
+
+.w-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+}
+
+.w-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 7px 9px;
+  background: var(--paper-3);
+  border: 1px solid var(--ink-line);
+  border-radius: var(--radius);
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.w-opt:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent-solid) 45%, var(--ink-line));
+}
+
+.w-opt[aria-checked='true'] {
+  border-color: var(--accent-solid);
+  box-shadow: inset 0 0 0 1px var(--accent-solid);
+}
+
+.w-opt:disabled {
+  cursor: default;
+  opacity: 0.62;
+}
+
+.w-opt:focus-visible,
+.w-btn:focus-visible,
+.w-input:focus-visible,
+.w-action:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* 单选圆点 / 多选方块：标记与标签分两列，标签换行时不缩进错位。 */
+.w-mark {
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  margin-top: 3px;
+  border: 1.5px solid var(--ink-3);
+  background: transparent;
+}
+
+.w-opt[data-multi='1'] .w-mark {
+  border-radius: 3px;
+}
+
+.w-opt:not([data-multi='1']) .w-mark {
+  border-radius: 50%;
+}
+
+.w-opt[aria-checked='true'] .w-mark {
+  border-color: var(--accent-solid);
+  background: var(--accent-solid);
+  box-shadow: inset 0 0 0 2px var(--paper-3);
+}
+
+.w-opt-body {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.w-opt-detail {
+  display: block;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.w-opt-preview {
+  display: block;
+  margin-top: 6px;
+  padding: 6px 8px;
+  max-height: 180px;
+  overflow: auto;
+  background: var(--paper);
+  border: 1px solid var(--ink-line);
+  border-radius: var(--radius);
+  color: var(--ink-2, var(--ink));
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  white-space: pre;
+}
+
+.w-input {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 6px 0;
+  padding: 7px 9px;
+  background: var(--paper-3);
+  border: 1px solid var(--ink-line);
+  border-radius: var(--radius);
+  color: var(--ink);
+  font: inherit;
+}
+
+.w-input:disabled {
+  opacity: 0.7;
+}
+
+.w-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.w-field-lab {
+  display: block;
+  font-size: 12px;
+  color: var(--ink-3);
+  margin-bottom: 2px;
+}
+
+.w-req {
+  color: var(--crimson, var(--ink-3));
+  margin-left: 3px;
+}
+
+.w-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.w-note {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.w-btn {
+  flex: 0 0 auto;
+  padding: 5px 11px;
+  background: transparent;
+  border: 1px solid var(--ink-line);
+  border-radius: var(--radius);
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.w-btn:hover:not(:disabled) {
+  border-color: var(--ink-3);
+}
+
+.w-btn.primary {
+  background: var(--accent-solid);
+  border-color: var(--accent-solid);
+  color: #fff;
+}
+
+.w-btn.primary:hover:not(:disabled) {
+  background: var(--accent-hover, var(--accent-solid));
+  border-color: var(--accent-hover, var(--accent-solid));
+}
+
+.w-btn.danger {
+  border-color: var(--crimson, var(--ink-line));
+  color: var(--crimson, var(--ink));
+}
+
+.w-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* 流式中骨架：高度固定，落定后换成真组件时不跳。 */
+.w-skeleton {
+  margin: 10px 0;
+  padding: 12px 14px;
+  min-height: 64px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--paper-2);
+  border: 1px dashed var(--ink-line);
+  border-radius: var(--radius);
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+/* 格式有误：普通代码块下面那一行（内容照常可读，绝不吞掉）。 */
+.w-error {
+  margin: 2px 0 10px;
+  color: var(--ochre, var(--ink-3));
+  font-size: 12px;
+}
+
+/* 动作消息的小 chip（user 块里的 ```json 围栏）：灰底一行，不显示原始 JSON。 */
+.w-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0;
+  padding: 3px 9px;
+  background: var(--paper-3);
+  border: 1px solid var(--ink-line);
+  border-radius: 999px;
+  color: var(--ink-2, var(--ink));
+  font-size: 12px;
+}
+
+.w-action b {
+  font-weight: 600;
+}
+
+/* 待发送条（停靠在输入框上方，协议 §7 的三段） */
+.w-strip {
+  margin: 0 0 6px;
+  padding: 8px 10px;
+  background: var(--paper-2);
+  border: 1px solid var(--ink-line);
+  border-left: 2px solid var(--accent-solid);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.w-strip-hd {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.w-strip-hd b {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.w-strip-body {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  background: var(--paper-3);
+  border: 1px solid var(--ink-line);
+  border-radius: var(--radius);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  resize: vertical;
+}
+
+.w-strip-payload {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.w-strip-payload summary {
+  cursor: pointer;
+}
+
+.w-strip-payload pre {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  max-height: 140px;
+  overflow: auto;
+  background: var(--paper);
+  border: 1px solid var(--ink-line);
+  border-radius: var(--radius);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.w-strip-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.w-strip-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-3);
+}

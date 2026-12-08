@@ -20,6 +20,55 @@ const MaxQuestionTimeout = 30 * time.Minute
 // MaxQuestionsPerBatch 单次 ask_user 提问的最大题数（UI 列表可控，防止模型一次问爆屏）。
 const MaxQuestionsPerBatch = 8
 
+// 组件 kind 闭集（ComponentSpec v1，docs/agentic-ui/10-protocol.md §2）。
+// 新增 kind 是**协议变更**：要过 §9 的共享 fixture（`testdata/widgets/*.json`，Go 与 TS
+// 两端同一批文件），否则两套校验器会漂移。
+const (
+	QuestionKindChoice  = "choice"  // 单选：{options:[{id?,label,detail?,preview?}], default?}（id 可选，default 需 id）
+	QuestionKindMulti   = "multi"   // 多选：{options:[…], min?, max?}（无 preview）
+	QuestionKindConfirm = "confirm" // 是/否：{okLabel?, cancelLabel?, danger?, reason?}
+	QuestionKindForm    = "form"    // 表单：{fields:[{id,label,type,…}]}（≤6 字段）
+	QuestionKindText    = "text"    // 自由输入：{}
+)
+
+// QuestionKindNames kind 闭集的人类可读写法（顺序即文档 §2 的顺序）。
+// 报错文案与工具描述共用，别在调用点另抄一份闭集。
+const QuestionKindNames = "choice, multi, confirm, form, text"
+
+// IsQuestionKind 判断 kind 是否在闭集内。空串不算已知 kind —— 「缺省 = choice」是
+// 调用点的兼容规则（§9 兼容矩阵：新客户端 + 旧事件），不是闭集的一部分。
+func IsQuestionKind(kind string) bool {
+	switch kind {
+	case QuestionKindChoice, QuestionKindMulti, QuestionKindConfirm, QuestionKindForm, QuestionKindText:
+		return true
+	}
+	return false
+}
+
+// ComponentSpec v1 上限（docs/agentic-ui/10-protocol.md §2：**硬性，超限一律拒绝而不是截断**）。
+//
+// 为什么拒绝而不是截断：截断会把「模型以为用户看见了」变成「用户没看见」，而模型无从得知；
+// 报错能让它在下一次调用里自我修正（校验在 tools/question.ValidateComponent，错误文案写清怎么改）。
+const (
+	MaxQuestionChars        = 120  // 题干
+	MaxQuestionDetailChars  = 600  // 题干下的一行说明（纯文本）
+	MaxQuestionSubmitLabel  = 20   // submit.label（读者看到的按钮文案）
+	MaxQuestionOptionLabel  = 80   // 选项 label 与 detail
+	MaxQuestionPreviewBytes = 2048 // 选项 preview（markdown，仅单选可用）
+	MinQuestionOptions      = 2    // 选择类 kind 的最少选项数（1 个选项 = 没有选择）
+	MaxQuestionOptions      = 8    // 选择类 kind 的最多选项数
+	MaxQuestionFormFields   = 6    // form 字段数
+	MaxQuestionFormValue    = 500  // form 单字段值的上限；文本类字段的 max 也受它约束
+	MaxQuestionSpecBytes    = 8 * 1024
+	// MaxQuestionValueBytes 结构化回答 value 的序列化上限（answer_question 命令与工具结果同源）。
+	MaxQuestionValueBytes = 2 * 1024
+	// MaxQuestionAnswerBytes answer_question 里纯文本 answer 的上限（v1 通道保留，比 value 宽松）。
+	MaxQuestionAnswerBytes = 4 * 1024
+	// MaxQuestionPayloadBytes 工具结果里那一行机器可读 JSON 的上限：超了就不追加
+	// （并写明 omitted），绝不把一条提问结果撑成几 KB。
+	MaxQuestionPayloadBytes = 512
+)
+
 // ErrNoPendingQuestion 无待应答的提问批次（Session.AnswerQuestions 匹配不到）。
 var ErrNoPendingQuestion = errors.New("no pending question batch for this id")
 
@@ -29,6 +78,12 @@ type QuestionItem struct {
 	Question string           `json:"question"`
 	Options  []QuestionOption `json:"options,omitempty"`
 	Multi    bool             `json:"multi,omitempty"` // true = 可多选：用户可同时勾选多个选项（提交时拼接为一条 answer）
+	// Kind 组件类型（闭集见 QuestionKind*）。空串 = 旧事件/旧调用方未声明，按 choice 渲染
+	// （§9 兼容矩阵），**不是**「未知 kind」。
+	Kind string `json:"kind,omitempty"`
+	// Spec 按 kind 的声明（原样透传的 JSON）。空 = 由 Options 构造（v1 兼容路径）。
+	// 上限见 MaxQuestionSpecBytes：宿主只透传不代改，校验在 tools/question.ValidateComponent。
+	Spec json.RawMessage `json:"spec,omitempty"`
 }
 
 // QuestionOption 单个快捷选项：
@@ -66,9 +121,18 @@ func (o *QuestionOption) UnmarshalJSON(b []byte) error {
 }
 
 // QuestionAnswer 单个问题的用户回答（answer_question 命令逐题携带）。
+//
+// 两个通道并存：
+//   - Answer 是 v1 的纯文本回答（选项 label 原样、或用户自己写的文字）；
+//   - Value 是结构化回答（ComponentSpec v1 的 `value`，如 `{"option":"b"}`），
+//     上限 MaxQuestionValueBytes。
+//
+// 只增字段不改语义：旧客户端只发 Answer，旧日志里也只有 Answer，二者都能原样重放。
+// 工具侧（tools/question.formatAnswers）优先用 Value，缺 Value 时按 kind 从 Answer 兜底。
 type QuestionAnswer struct {
-	QuestionId string `json:"question_id"`
-	Answer     string `json:"answer"`
+	QuestionId string          `json:"question_id"`
+	Answer     string          `json:"answer"`
+	Value      json.RawMessage `json:"value,omitempty"`
 }
 
 // QuestionWaiter 模型→用户提问等待器（HITL 反方向）：

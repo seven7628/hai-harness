@@ -3607,9 +3607,44 @@ func (m *manager) dispatch(c command) {
 		var answers []events.QuestionAnswer
 		if raw, ok := c.Payload["answers"].([]any); ok {
 			for _, it := range raw {
-				if m, ok := it.(map[string]any); ok {
-					answers = append(answers, events.QuestionAnswer{QuestionId: str(m, "question_id"), Answer: str(m, "answer")})
+				item, ok := it.(map[string]any)
+				if !ok {
+					continue
 				}
+				// 两个回答通道并存（docs/agentic-ui/10-protocol.md §3.3）：answer 是 v1 的
+				// 纯文本，value 是结构化回答（如 {"option":"b"}）。两者都校验上限，超限
+				// **明确报错**而不是截断——截断后模型会收到一段谁也没写过的答案。
+				answer := str(item, "answer")
+				if len(answer) > events.MaxQuestionAnswerBytes {
+					m.respCode(c, false, fmt.Sprintf("answer for question %q is too large (%d bytes, max %d) — send a shorter text, or a structured value",
+						str(item, "question_id"), len(answer), events.MaxQuestionAnswerBytes), "answer_too_large", nil)
+					return
+				}
+				var value json.RawMessage
+				if v, ok := item["value"]; ok && v != nil {
+					// value 必须是对象：数组/标量会让渲染层与工具对不上形状（协议 §2 的 value 表）。
+					if _, isObj := v.(map[string]any); !isObj {
+						m.respCode(c, false, fmt.Sprintf("value for question %q must be a JSON object (e.g. {\"option\":\"b\"})", str(item, "question_id")), "value_invalid", nil)
+						return
+					}
+					// 序列化口径与前端 JSON.stringify 一致：不转义 HTML（\u003c 会让同一份
+					// value 在两端量出不同大小），也不带 Encoder 补的那个换行。
+					var buf bytes.Buffer
+					enc := json.NewEncoder(&buf)
+					enc.SetEscapeHTML(false)
+					if err := enc.Encode(v); err != nil {
+						m.respCode(c, false, fmt.Sprintf("value for question %q is not serializable: %v", str(item, "question_id"), err), "value_invalid", nil)
+						return
+					}
+					b := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+					if len(b) > events.MaxQuestionValueBytes {
+						m.respCode(c, false, fmt.Sprintf("value for question %q is too large (%d bytes, max %d) — send the selection itself, not the rendered content",
+							str(item, "question_id"), len(b), events.MaxQuestionValueBytes), "value_too_large", nil)
+						return
+					}
+					value = b
+				}
+				answers = append(answers, events.QuestionAnswer{QuestionId: str(item, "question_id"), Answer: answer, Value: value})
 			}
 		}
 		if err := bs.s.AnswerQuestions(batchID, answers); err != nil {

@@ -1765,9 +1765,14 @@ html[data-skin='runtime'] .cy-frame .pv-bar {
   pointer-events: none;
 }
 
+/* 动作条浮出的三个入口：探针点亮的 `hd-on`（指针在 iframe 内容上方，见 markdown.tsx
+   的悬停反推）、CSS `:hover`（指针在动作条/边框上，iframe 内部收不到）、以及键盘。
+   键盘这条**必须是 `:focus-visible`**，不能用 `:focus-within` —— 鼠标点完工具条按钮后
+   焦点留在按钮上，`:focus-within` 会让动作条就此常驻（index.css:3652 那段注释是同一条
+   实测结论：点一下「源码」再切回「渲染」，浮层就再也不消失了）。 */
 html[data-skin='runtime'] .cy-frame .pv.hd-on .pv-bar,
 html[data-skin='runtime'] .cy-frame .pv:hover .pv-bar,
-html[data-skin='runtime'] .cy-frame .pv-bar:focus-within {
+html[data-skin='runtime'] .cy-frame .pv:has(.pv-bar .pv-btn:focus-visible) .pv-bar {
   opacity: 1;
   pointer-events: auto;
 }

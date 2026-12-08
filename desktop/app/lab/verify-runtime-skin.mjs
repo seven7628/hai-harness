@@ -2,7 +2,7 @@
 // 用法：先 `npm run dev:vite`（或 `npx vite --port 5173`），再
 //   node lab/verify-runtime-skin.mjs
 // 判据一律是**计算值/属性**，不是截图：每条纹样的数值来自 design/agent-runtime/v2。
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 // 别用 5173：那是开发者自己的 dev 实例（另一个检出）。这里默认起在 5288。
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
@@ -440,7 +440,7 @@ const injected = await page.eval(() => {
   const extra = [{
     kind: 'tool', id: 'lab-fail-1', toolId: 'lab-fail-1', name: 'bash', status: 'done',
     isError: true, durMs: 29, startedAt: Date.now(),
-    args: JSON.stringify({ command: 'cd /Users/admin/Desktop/agent-server-g && ls' }),
+    args: JSON.stringify({ command: 'cd /Users/devuser/Desktop/agent-server-g && ls' }),
     // 真实形态：分隔线 + 引擎退出码标记（首行**没有**信息量）
     result: '---\nls: cannot access: No such file or directory\n[exit: exit status 1]',
   }]

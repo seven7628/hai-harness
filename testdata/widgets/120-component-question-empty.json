@@ -1,0 +1,12 @@
+{
+  "name": "question 纯空白",
+  "target": "component",
+  "expect": "reject",
+  "why": "question 必填且 trim 后不能为空（空标题的卡片读者看不懂）",
+  "code": "question_missing",
+  "payload": {
+    "kind": "text",
+    "question": "   ",
+    "spec": {}
+  }
+}

@@ -4,8 +4,10 @@ import { cacheHit, currentContextHit } from '../lib/cache'
 import { ctxEstimatedOf, ctxTokensOf, ctxWindowOf } from '../lib/ctxScope'
 import { fmtDuration } from '../lib/duration'
 import { useNow } from '../lib/useNow'
-import { useAppStore, modelWindowOf, QUEUE_CAP, queuedText, queuedHasAttach, modelSupportsImage, inputTypesForProvider, BUILTIN_SLASH, mainRunActive, isSubAgentRun, agentQueueKey } from '../store/useAppStore'
+import { useAppStore, modelWindowOf, QUEUE_CAP, queuedText, queuedHasAttach, modelSupportsImage, inputTypesForProvider, BUILTIN_SLASH, mainRunActive, isSubAgentRun, agentQueueKey, widgetDraftKey } from '../store/useAppStore'
 import type { QueuedContent } from '../store/useAppStore'
+import { encodeWidgetAction } from '../lib/widgetSpec'
+import { WidgetActionStrip } from './WidgetActionStrip'
 import { agentRunStateFromView } from '../lib/agentTree'
 import type { ViewAgentBlock, ViewRunNode } from '../lib/agentTree'
 import { useScopedCompression } from './sessionScope'
@@ -298,7 +300,9 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   // 子会话再分一层：主会话的草稿不能出现在子智能体输入框里，反之亦然（用户 2026-11
   // 报障的「组件不一致」之一）。
   const focusKey = focused ? `agent:${focused.taskId || focused.runId}` : ''
-  const draftKey = `${activeSessionId ? `session:${workspace}\0${activeSessionId}` : `workspace:${workspace}`}${focusKey ? `\0${focusKey}` : ''}`
+  // 公式只有一份（store 的 widgetDraftKey）：原生组件的动作要在**组件侧**找到「这份草稿」，
+  // 两处各写一遍就会漂成「点了组件，条不出现」。
+  const draftKey = `${widgetDraftKey(workspace, activeSessionId)}${focusKey ? `\0${focusKey}` : ''}`
   // 输入历史作用域：主会话按会话隔离；正在看子智能体时按 taskId/runId 再分一份
   //（发给子智能体的消息不该出现在主会话的 ↑ 里，反之亦然）。
   const historyScope = inputHistoryScope(workspace, activeSessionId, focused?.taskId || focused?.runId)
@@ -558,6 +562,21 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       setSttBusy(false)
     }
   }
+
+  // 原生组件的动作 → **待发送条**（协议 §7）。与上面那个 iframe 回复是两条路：
+  //   · iframe 回复（`__haireply`）= 一句话，直接进草稿；
+  //   · 原生组件动作 = 正文 + 一份结构化 payload，读者还要再看一眼、可能改正文，
+  //     所以停在条上，按「发送」才成为一条普通 user 消息（**绝不自动发送**）。
+  //
+  // 条按 draftKey 取：动作属于那一份草稿，切会话不跟着漂（与附件/引用 chips 同一条约定）。
+  const stagedWidgetActions = useAppStore((s) => s.stagedWidgetActions)
+  /* 一份草稿上可以同时停着几个组件的动作（B-3：按 uiId 分槽）。条上只显示**最新的一条**
+     （读者最后点的那个），其余的留在 store 里等自己那一格被发送/丢弃 —— 谁也不顶掉谁。 */
+  const stagedActions = stagedWidgetActions[draftKey] ?? []
+  const stagedAction = stagedActions.length ? stagedActions[stagedActions.length - 1] : undefined
+  const editStagedAction = useAppStore((s) => s.editStagedAction)
+  const discardStagedAction = useAppStore((s) => s.discardStagedAction)
+  const clearStagedWidgetAction = useAppStore((s) => s.clearStagedWidgetAction)
 
   // 沙箱 UI 回复 → 草稿（协议：vendor/visual-skills/visual-ui/references/reply-protocol.md）。
   // 约定：**追加到现有草稿末尾**（不覆盖用户已经打了一半的字），然后聚焦并移动光标到末尾。
@@ -1210,6 +1229,32 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     }
   }
 
+  /* 待发送条的「发送」：把组件动作变成**一条普通 user 消息**（协议 §7）。
+     - 正文未被编辑 → 末尾追加 `encodeWidgetAction(...)` 的 json 围栏（模型侧看到原文）；
+     - 正文被编辑过 → 不带 payload（正文与 data 不能各说各话）；
+     - 草稿里已经打了字 → 接在前面（两段之间空一行），不丢读者正在写的东西。
+     走 `ask()` 与输入框发送同一条路径：排队、user_inputs_consumed、回放、计数全部复用，
+     **零新事件**。 */
+  const sendStagedWidgetAction = () => {
+    if (!stagedAction) return
+    const body = stagedAction.text.trim()
+    if (!body) return
+    if (queueFull || compressing) return
+    const payload = stagedAction.edited || stagedAction.data === undefined
+      ? ''
+      : '\n\n' + encodeWidgetAction({
+        uiId: stagedAction.uiId,
+        action: 'submit',
+        kind: stagedAction.kind,
+        data: stagedAction.data,
+      })
+    const lead = text.trim()
+    ask([lead, body].filter(Boolean).join('\n\n') + payload)
+    if (lead) setText('')
+    // 清空条（去重记录保留：同一条动作不该再发第二遍）。组件立刻显示「已发送」。
+    clearStagedWidgetAction(draftKey, stagedAction.uiId)
+  }
+
   const submit = async () => {
     const raw = text
     const trimmed = raw.trim()
@@ -1345,6 +1390,27 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
           {t('agentTree.sendFailed').replace('{err}', agentSendError)}
         </div>
       )}
+      {/* 原生组件的动作停靠在这里（输入框正上方、运行条之下）。
+          只在**主会话草稿**上出现：正在看子智能体时 `draftKey` 带 focusKey，条自然消失
+          —— 动作属于主会话那条草稿，不该跟着跑到子智能体输入框下面。 */}
+      {stagedAction ? (
+        <>
+          <WidgetActionStrip
+            action={stagedAction}
+            disabled={queueFull || compressing}
+            onEdit={(next) => editStagedAction(draftKey, stagedAction.uiId, next)}
+            onSend={sendStagedWidgetAction}
+            onDiscard={() => discardStagedAction(draftKey, stagedAction.uiId)}
+          />
+          {/* 还有别的组件在排队：条上只出现最新一条，这里必须说清楚「剩下的还在」，
+              否则读者会以为先点的那条已经被顶掉了（B-3 的原始报障形态）。 */}
+          {stagedActions.length > 1 ? (
+            <div className="w-strip-hint" role="status" style={{ fontFamily: 'var(--font-ui)', fontSize: 12, color: 'var(--ink-3)', padding: '2px 2px 0' }}>
+              另有 {stagedActions.length - 1} 条待发送动作排队中（发送或丢弃当前这条后显示下一条）
+            </div>
+          ) : null}
+        </>
+      ) : null}
       <div
         className={`composer${compressing ? ' compressing' : ''}${dragActive ? ' drag-active' : ''}`}
         // 设计 .prompt-box[data-live]：跑起来时盒子自己会呼吸（两道 4.6s 的环，错开 2.3s）

@@ -1,0 +1,12 @@
+{
+  "name": "question 恰好 121 码点",
+  "target": "component",
+  "expect": "reject",
+  "why": "question ≤120（按 Unicode 码点计，不是 UTF-16 单元也不是字节）",
+  "code": "question_too_long",
+  "payload": {
+    "kind": "text",
+    "question": "这一句故意写得很长用来撞上问题上限这一句故意写得很长用来撞上问题上限这一句故意写得很长用来撞上问题上限这一句故意写得很长用来撞上问题上限这一句故意写得很长用来撞上问题上限这一句故意写得很长用来撞上问题上限这一句故意写得很长用来撞上问题上限这一",
+    "spec": {}
+  }
+}

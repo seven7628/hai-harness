@@ -6,7 +6,7 @@
 // 读者是同一段活，合成一个盒子。
 //
 // 用法：npx vite --port 5288 之后 node lab/verify-turn-runs.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const results = []

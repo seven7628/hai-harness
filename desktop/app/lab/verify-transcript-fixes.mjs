@@ -7,7 +7,7 @@
 //   E 压缩完成的一行 signal 归对应会话（主会话块 / 子 agent 卡片项）
 //
 // 用法：npx vite --port 5288 之后 node lab/verify-transcript-fixes.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const results = []
@@ -74,7 +74,7 @@ const poll = async (expr, timeout = 5000) => {
 const run1 = (id = 'r1', status = 'running') => `[{ id: '${id}', kind: 'run', status: '${status}', label: 'run', depth: 0, startedAt: Date.now() - 4000 }]`
 
 // ---------------------------------------------------------------- A 尾巴宽度
-const LONG = 'cd /Users/admin/cybertron-gogroup/overseas-projects/metrix-voice && for s in regress-purposes regress-something-very-long-here; do echo $s; done'
+const LONG = 'cd /Users/devuser/cybertron-gogroup/overseas-projects/metrix-voice && for s in regress-purposes regress-something-very-long-here; do echo $s; done'
 const tailBlocks = `[
   { kind: 'user', id: 1, text: '跑一下' },
   { kind: 'tool', id: 2, toolId: 't2', name: 'bash', status: 'running', runId: 'r1',

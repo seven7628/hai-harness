@@ -1,6 +1,6 @@
 ---
 name: visual-ui
-version: 1.7.1
+version: 1.8.0
 description: 'Use when the user wants a summary, explanation, report, review, walkthrough or comparison of a system, a change, a decision or a set of numbers, or wants a chart or diagram. Deliver summary-like answers as a designed page: the ```html``` block IS the answer (verdict, sections, inline mini-diagrams, tables, footnote), not a chart glued to prose; a single visual inside a Markdown reply is the lighter mode. Triggers: summary, brief, report, review, retrospective, architecture, system design, request flow, sequence, ERD, entity relationship, schema, class diagram, state machine, mind map, org chart, flowchart, chart, plot, dashboard, KPI, heatmap, table, timeline, pricing, tabs, calculator, visualization, 总结, 汇报, 复盘, 评审, 方案, 架构图, 系统结构, 调用链, 时序图, 流程图, ER图, 实体关系, 数据模型, 状态机, 类图, 关系图, 思维导图, 图表, 看板.'
 ---
 
@@ -12,7 +12,8 @@ description: 'Use when the user wants a summary, explanation, report, review, wa
   immediately and also offers "open in browser" (right panel) for a full-size view. Do not write the
   HTML into a file for the user to open unless they asked for a file — the preview is the deliverable.
 - The block must be **self-contained**. Ship its own `<style>`: the iframe inherits none of the app's
-  CSS and sits on a light canvas. Unstyled output renders as bare browser defaults.
+  CSS, and its canvas is the **current theme** (near-black in dark mode, warm off-white in light).
+  Unstyled output renders as bare browser defaults on top of that canvas.
 - Prefer the theme variables below over hardcoded colors. They are injected for you and follow the
   app's current light/dark theme, so a widget written with them looks native in both.
 - Verify before you ship: no `NaN`, no empty denominators, no control that does nothing, and every
@@ -51,7 +52,7 @@ change what you may write:
 | No access to the parent page | `window.parent.document` throws. You cannot read app state or call app functions. |
 | Theme variables are injected | `--hai-bg`, `--hai-surface`, `--hai-text`, `--hai-text-2`, `--hai-line`, `--hai-accent` are defined on `:root`. Use them. |
 | Your `<style>` runs | Styles you write win over the injected canvas (it only styles `body` and bare tables). |
-| Responsive height | The frame measures your content and grows up to **560 px**, then scrolls inside. A tall page is readable but not fully visible at once — put the most important part first. |
+| Responsive height | The frame measures your content and grows to fit it — **there is no height cap**. A tall page makes the whole block tall (the chat scrolls, not a small window inside it). Unbounded is not an invitation to be long: the first screen still has to carry the answer. |
 | No bundler, no import map | There is no `three` / `d3` / `chart.js` to `import`. Write charts as inline `<svg>` or with plain DOM. |
 | Local files are not reachable | Relative URLs (`./chart.png`) do **not** resolve in an opaque-origin frame. Inline small images as `data:` URLs, or use absolute `https:` URLs. |
 | Network is not guaranteed | Load nothing from a CDN. Assume offline. Inline everything. |
@@ -186,7 +187,7 @@ same tokens and the same type scale — only the sequence is different.
 ```
 
 - **Order is the design.** Masthead and verdict first, then the evidence that would change the
-  reader's mind. The first ~560 px must contain the verdict and at least one piece of evidence; a
+  reader's mind. The opening screen must contain the verdict and at least one piece of evidence; a
   conclusion below the fold is a scroll, not an answer.
 - **2–5 sections, one idea each.** A section heading that only restates the previous sentence is a
   divider, not structure.
@@ -252,8 +253,8 @@ which diagram you pick *is* part of the answer:
 
 - **Pick by the question, not by the noun.** "总结一下系统架构" is usually composition → layered
   architecture. Add a sequence only when *how a request travels* is part of the question; add an ER
-  only when the data model is. One diagram per answer: the frame shows ~560 px, so the second one
-  is already below the fold.
+  only when the data model is. One diagram per answer: the second one is already below the
+  opening screen.
 - **Vertical beats horizontal.** Layers stack, sequence messages run top-down, entities sit side by
   side only in pairs. Horizontal sprawl dies at 300–560 px.
 - **There is a budget: ~8 boxes or ~6 messages.** Past that, keep the three that answer the
@@ -280,6 +281,23 @@ behind affordances. The test is one question:
 > **Does the answer itself change when the reader supplies something different?**
 
 If yes → the control is part of the answer, build it. If no → ship it static.
+
+### Choose the carrier first: primitive, fence, then page
+
+Before writing a control, check whether the app already has a better carrier for that decision. A
+hand-built `<button>` that the chat cannot read is the most common way an "interactive widget" ends
+up as decoration — it looks live, but the answer never reaches the model.
+
+| The situation | Use | Why |
+|---|---|---|
+| You cannot continue until the reader answers | the **`ask_user` tool** — `kind`: `choice` / `multi` / `confirm` / `text` / `form`, plus a `spec` when `options` is not enough | Only "the model is waiting" may advance the turn; the app renders a real panel, records the answer as structured data, and keeps the timeout |
+| The answer is already written and ends in one decision | a ```` ```hai-ui ```` fence (`choice` / `confirm`) | The reader decides when to send; nothing is generated twice, nothing blocks |
+| The layout itself is the answer (chart, board, long page) | a ```` ```html ```` block | The component vocabulary cannot express it |
+
+So: **do not build buttons, radio groups or forms out of HTML to collect an answer.** The app
+cannot tell them apart from decoration — whatever the reader clicks either never reaches the
+conversation or arrives as prose you have to guess at. A `hai-ui` fence is a few lines of JSON, not
+markup; a styled `<button>` is not a substitute for it.
 
 ### Tiers
 
@@ -308,9 +326,10 @@ If yes → the control is part of the answer, build it. If no → ship it static
    have them put it in their next message.
 6. **Sending back is opt-in, not decoration.** A widget may compose a message for the reader to send
    (protocol: `references/reply-protocol.md`) only when the reader's answer genuinely needs structure
-   the chat box cannot express — picking one of five options, a small form, a rating. Do not attach a
-   "send this" button to a visual that the reader just needs to look at, and never send on the
-   reader's behalf without showing them the text first.
+   the chat box cannot express — picking one of five options, a small form, a rating. For a plain
+   choice or confirmation, reach for the `hai-ui` fence instead of building the control yourself (see
+   the carrier table above). Do not attach a "send this" button to a visual that the reader just needs
+   to look at, and never send on the reader's behalf without showing them the text first.
 7. **Respect `prefers-reduced-motion`** on any transition you add.
 
 ### Interactive patterns that are already here
@@ -348,7 +367,7 @@ you need three, the answer probably wants one shape, not three.
 
 Each reference snippet is complete: markup, `<style>` and any `<script>`. Copy it and replace
 the content. Keep the `<style>` block and the input-validation logic — they encode this frame's
-constraints (theme tokens, the 560 px height cap, the opaque origin).
+constraints (theme tokens, the opaque origin).
 
 The last row is different from the others: it is a **protocol**, not a shape. Read it only when the
 reader is expected to answer something inside the widget (pick an option, rate something, confirm a
@@ -409,7 +428,7 @@ These are the failure modes that actually show up in this frame. Check each one.
 - [ ] `overflow-wrap: anywhere` on cells that may hold IDs, URLs, or stack traces.
 - [ ] Grids collapse: check a ~320 px width and a ~560 px width.
 - [ ] Nothing important relies on hover — there is no persistent pointer on touch.
-- [ ] The first screen (≈560 px) carries the answer, not the setup.
+- [ ] The first screen carries the answer, not the setup.
 - [ ] Tab containers have `min-height` so switching does not jump the frame.
 
 **Charts**

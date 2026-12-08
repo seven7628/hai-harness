@@ -1,0 +1,20 @@
+{
+  "name": "confirm：四个字段全给（okLabel/cancelLabel/danger/reason）",
+  "target": "component",
+  "expect": "accept",
+  "why": "confirm 的 spec 是闭集 {okLabel,cancelLabel,danger,reason}，布尔与字符串类型正确",
+  "payload": {
+    "kind": "confirm",
+    "question": "要删除 3 个未推送的分支吗？",
+    "detail": "删除后只能从 reflog 恢复。",
+    "spec": {
+      "okLabel": "删掉",
+      "cancelLabel": "留着",
+      "danger": true,
+      "reason": true
+    },
+    "submit": {
+      "label": "确认"
+    }
+  }
+}

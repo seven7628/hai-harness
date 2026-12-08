@@ -1,0 +1,17 @@
+{
+  "name": "choice：选项的 id 是数字（类型错误，拒绝）",
+  "target": "component",
+  "expect": "reject",
+  "code": "option_invalid",
+  "why": "B-4 的对侧：null 是未声明，数字不是 —— 类型不对一律拒绝，绝不悄悄转成字符串",
+  "payload": {
+    "kind": "choice",
+    "question": "用哪个方案？",
+    "spec": {
+      "options": [
+        { "id": 1, "label": "方案 A" },
+        { "id": 2, "label": "方案 B" }
+      ]
+    }
+  }
+}

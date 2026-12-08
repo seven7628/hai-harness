@@ -1,0 +1,17 @@
+{
+  "name": "ask_user：v1 纯字符串 options（无 spec）",
+  "target": "tool",
+  "expect": "accept",
+  "why": "§3.1 兼容规则 2：无 spec 有 options → 构造 choice（历史会话与技能依赖它）",
+  "payload": {
+    "questions": [
+      {
+        "question": "用哪个方案？",
+        "options": [
+          "方案 A",
+          "方案 B"
+        ]
+      }
+    ]
+  }
+}

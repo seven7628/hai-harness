@@ -1,0 +1,18 @@
+{
+  "name": "choice：选项都没有 id，却给了 default",
+  "target": "component",
+  "expect": "reject",
+  "code": "default_invalid",
+  "why": "无 id 时 default 无锚点：既指不到某个选项，也会与回传的 option 下标错位",
+  "payload": {
+    "kind": "choice",
+    "question": "用哪个方案？",
+    "spec": {
+      "options": [
+        { "label": "方案 A" },
+        { "label": "方案 B" }
+      ],
+      "default": "a"
+    }
+  }
+}

@@ -44,3 +44,68 @@ export function parseQuestionOptions(raw: unknown): QuestionOption[] {
 export function hasPreview(options: QuestionOption[]): boolean {
   return options.some((o) => !!o.preview)
 }
+// ─────────────────────────── 题型（kind）───────────────────────────
+//
+// 协议 §3.1：`ask_user` 的每道题可以带 `kind`（新字段，**可选**）+ `spec`。兼容顺序固定：
+//   ① 有 `spec` → 用 `spec`（`options`/`multi` 忽略）；
+//   ② 无 `spec` 有 `options` → `{kind: multi ? "multi" : "choice"}`；
+//   ③ 都没有 → `{kind:"text"}`。
+// 这里只做**形状归一化**（把闭集外的值降到缺省），业务语义仍由渲染层判：
+// 校验不过的 spec 在渲染层降级为 text，绝不静默丢整批问题。
+//
+// 为什么题型知识放在这个文件：它是「一道题渲染成什么」的单一出处，
+// 提问面板（AskUserQuestionPanel）与 Hub 内联卡（HubInlineNeeds）都读它，两处口径
+// 一致 —— 同一件事在两处有两个答案，用户就会答出模型读不懂的东西。
+
+/** 题目形态闭集（与 `lib/widgetSpec.ComponentKind` 同一词表）。 */
+export type QuestionKind = 'choice' | 'multi' | 'confirm' | 'form' | 'text'
+
+const QUESTION_KINDS: readonly string[] = ['choice', 'multi', 'confirm', 'form', 'text']
+
+/**
+ * 归一化题型。`raw` 为空/未知 → 按 v1 的 `multi` 推（`multi` 等价 `kind:"multi"`），
+ * 否则 `choice`。**不猜**：未知值沉默地降到 choice，行为与改造前逐字一致。
+ */
+export function normalizeQuestionKind(raw: unknown, multi: boolean): QuestionKind {
+  const k = typeof raw === 'string' ? raw.trim() : ''
+  if (QUESTION_KINDS.includes(k)) return k as QuestionKind
+  return multi ? 'multi' : 'choice'
+}
+
+/**
+ * Hub 内联卡用：`need.body`（`events.AskUserQuestion.Questions` 的 JSON）→ `{qid: kind}`。
+ *
+ * 为什么需要一份单独的读取：内联卡**只展示**（答案走 hub_need_resolve），而协议 §12
+ * 规定非 choice/text 的题在 Hub 里不能作答（「请在会话内作答」）。`parseInlineQuestions`
+ * 是另一套纯逻辑（`hub/inlineNeedAnswers.ts`，与 AskUserQuestionPanel 共享答案口径），
+ * 本文件不接管它的输出，只补一份题型视图，避免两处各写一遍 kind 的解析。
+ * 形状不变的坏数据 → 空表（内联卡退回原行为，不阻塞展示）。
+ */
+export function questionKindsOfBody(body: string | null | undefined): Record<string, QuestionKind> {
+  const text = String(body ?? '').trim()
+  if (!text || !text.startsWith('[')) return {}
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    return {}
+  }
+  if (!Array.isArray(raw)) return {}
+  const out: Record<string, QuestionKind> = {}
+  raw.forEach((v, i) => {
+    if (!v || typeof v !== 'object') return
+    const q = v as { id?: unknown; kind?: unknown; multi?: unknown; options?: unknown }
+    const id = typeof q.id === 'string' && q.id.trim() ? q.id.trim() : String(i)
+    // 题型只读**题项自己的** `kind`（事件 `QuestionItem.Kind`）：协议 §3.1 的 `spec` 是
+    // **kind 专属体**（choice 的 `{options}` / form 的 `{fields}` / text 的 `{}`），里面
+    // 从来没有 `kind` 字段 —— 早先读 `spec.kind` 是一条永远不命中的死分支，会让
+    // `{kind:"form", spec:{fields:[…]}}` 被当成缺省 choice（S-6）。
+    out[id] = normalizeQuestionKind(q.kind, q.multi === true)
+  })
+  return out
+}
+
+/** Hub 内联卡能不能就地作答：只有 choice / multi / text 三种（协议 §12）。 */
+export function inlineAnswerable(kind: QuestionKind): boolean {
+  return kind === 'choice' || kind === 'multi' || kind === 'text'
+}

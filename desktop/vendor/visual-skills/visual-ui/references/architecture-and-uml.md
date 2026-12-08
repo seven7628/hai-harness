@@ -10,8 +10,9 @@ Keep the <style> and the markup structure; they encode the frame's constraints.
 These four answer "explain the shape of this thing". They share two constraints that decide the
 whole layout:
 
-- **The frame is 300–560 px wide and ~560 px tall.** There is no room for a left-to-right sprawl or
-  for a graph that needs a pan-and-zoom tool. If the real diagram has 20 nodes, the honest answer
+- **The frame is typically 300–560 px wide, and its height follows the content (no cap).** There is
+  no room for a left-to-right sprawl or for a graph that needs a pan-and-zoom tool, and a tall graph
+  pushes the rest of the answer down instead of getting its own scrollbar. If the real diagram has 20 nodes, the honest answer
   shows the 6 that carry the explanation and says what was left out.
 - **A diagram is a claim about topology.** Only draw an edge you can support from the code, the
   config or the user's own description. When you infer one, mark it in the caption ("虚线为推测").

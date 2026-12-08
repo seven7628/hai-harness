@@ -1,5 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import type { Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import remarkFrontmatter from 'remark-frontmatter'
@@ -12,7 +13,7 @@ import type { Element, ElementContent, Nodes, Root, RootContent } from 'hast'
 import GithubSlugger from 'github-slugger'
 import 'katex/dist/katex.min.css'
 import { codeToHtml } from './highlight'
-import { useHostPanelsActions, useHostWorkspace } from '../host/panels'
+import { useHostCapabilities, useHostPanelsActions, useHostWorkspace } from '../host/panels'
 import { useResolvedTheme } from '../lib/useTheme'
 import { useAppearance } from '../lib/appearance'
 import { copyText } from '../lib/clipboard'
@@ -22,6 +23,11 @@ import { t as tStatic, useLang, useT } from '../i18n'
 import { splitStreamingMarkdown } from '../lib/mdSplit'
 import { hastToElements, makeKey, parseMarkdown } from '../lib/mdPipeline'
 import { bridge } from '../lib/bridge'
+// 原生组件（```hai-ui 围栏）：词表/校验/派生全部复用 W1 的协议库，这里只做渲染与分发。
+import { decodeWidgetAction, deriveWidgetId, parseHaiUiBlock } from '../lib/widgetSpec'
+import { WidgetBlock } from './widgets/WidgetBlock'
+import { WidgetActionChip } from './widgets/WidgetActionChip'
+import './widgets/widgets.css'
 
 // 沙箱 UI 回复协议的校验常量 —— 与 vendor/visual-skills/visual-ui/references/reply-protocol.md
 // 的「Receiving」一节逐条对应。改这里必须同步改协议文档，反之亦然：
@@ -650,6 +656,11 @@ function canvasCss(theme: 'ink' | 'paper'): string {
 // "最后才显示完整 UI" 的观感一致，但过程不再闪、不再报错。
 function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?: boolean; path?: string }) {
   const t = useT()
+  // 通道 ② 的回传能力（协议 §12）：手机上是 false（没有草稿区）。此时组件照常渲染
+  //（预览还是要能看），但**明说**「需要回到桌面端交互」，并且不接 iframe 的回复。
+  const caps = useHostCapabilities()
+  const capsRef = useRef(caps)
+  capsRef.current = caps
   // 宿主动作走 host seam（P8-01b）：widget 回复 / 右侧浏览器打开都不再直接读桌面 store。
   // 用 ref 是为了不动下面那条 [] 依赖的 postMessage 监听（动作对象本身是稳定的，
   // 但把 effect 的依赖列表扩开会让「换 provider 就重挂监听」这种隐式契约冒出来）。
@@ -662,6 +673,10 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
   const [frameHover, setFrameHover] = useState(false) // 指针在预览 iframe 内容上方（子探针上报）
   const frameRef = useRef<HTMLIFrameElement>(null)
   const blockRef = useRef<HTMLDivElement>(null)
+  /* doc 是「挂载那一刻的画面」，不跟着主题重算（R1）；所以主题值走 ref 读最新，
+     避免把它塞进 useMemo 的依赖里又变成"每切一次主题重造 srcDoc"。 */
+  const resolvedRef = useRef(resolved)
+  resolvedRef.current = resolved
 
   // 组装 iframe 文档：完整 <html> 直接用；片段（无 <html>）包基本骨架。
   // 末尾注入探针脚本（opaque origin 下跨域通信的唯一通道），上报两件事：
@@ -698,13 +713,28 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
       'var ht=0;function hv(){var n=Date.now();if(n-ht<150)return;ht=n;try{parent.postMessage({__htmlhover:1},\'*\')}catch(e){}}' +
       'window.addEventListener(\'mousemove\',hv,true);' +
       'window.addEventListener(\'mouseover\',hv,true);' +
+      // 主题热更新（R1）：切主题时宿主**不重建 srcDoc**，改发一条 __haitheme 消息，这里把
+      // 当前画布色写进 :root 的内联样式（内联优先级高于骨架 <style> 里的 :root{}，所以
+      // 换主题真的会换底色，而不是"没重载也没变"）。只认父窗口；改写后重报一次高度 ——
+      // 换了底色/字体回落可能改变换行。这一步不能写进 document.write 的骨架里，
+      // 因为骨架只在挂载时生成一次。
+      'try{window.addEventListener(\'message\',function(e){' +
+      'if(e.source!==parent)return;var d=e.data;' +
+      'if(!d||d.__haitheme!==1)return;var r=document.documentElement;' +
+      'if(d.colorScheme)r.style.colorScheme=d.colorScheme;' +
+      'if(d.vars)for(var k in d.vars){try{r.style.setProperty(k,d.vars[k])}catch(e2){}}' +
+      'try{h()}catch(e3){}' +
+      '},false)}catch(e){}' +
       '})();</script>'
     const base = /<html[\s>]/i.test(code)
       ? code
-      : `<!doctype html><html><head><meta charset="utf-8"><style>${canvasCss(resolved)}</style></head><body>${code}</body></html>`
+      : `<!doctype html><html><head><meta charset="utf-8"><style>${canvasCss(resolvedRef.current)}</style></head><body>${code}</body></html>`
     // 探针插到 </body> 前（无则追加末尾）；避免破坏用户文档结构
     return /<\/body>/i.test(base) ? base.replace(/<\/body>/i, probe + '</body>') : base + probe
-  }, [code, resolved])
+    // 依赖里**没有 resolved**（R1）：主题不进 srcDoc 的键，否则每切一次主题、
+    // 每一块片段预览都整帧重载。首帧仍按当前主题把底色烘进骨架（挂载那一刻的
+    // resolvedRef.current），之后由 __haitheme 就地改写（见下面的 themeMsg/postTheme）。
+  }, [code])
 
   // 代码变化 → 重置高度等待重新测量。
   // 注意不动 frameHover：流式下 srcDoc 会反复重载，若跟着复位，指针停在预览上时
@@ -741,6 +771,8 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
       if (!d || typeof d !== 'object') return
 
       if (d.__haireply === 1) {
+        // 宿主没有回传落点（手机）：直接不接。界面上那行说明已经告诉读者该去哪。
+        if (!capsRef.current.supportsWidgetReply) return
         const id = d.id
         const kind = d.kind
         const text = d.text
@@ -810,6 +842,38 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
       ? code
       : `<!doctype html><html><head><meta charset="utf-8"><style>${canvasCss(resolved)}</style></head><body>${code}</body></html>`
   }, [code, resolved])
+  /* 主题消息（R1）：切主题 → 发一条消息 → iframe 内的 __haitheme 处理器改写 :root 变量。
+     已挂载的浏览上下文因此**一次都不重载**：填了一半的表单、展开的折叠、滑块位置都在。 */
+  const themeMsg = useMemo(() => {
+    const darkNow = resolved !== 'paper'
+    const tk = readHaiTokens(darkNow)
+    return {
+      __haitheme: 1,
+      colorScheme: darkNow ? 'dark' : 'light',
+      vars: {
+        '--hai-bg': tk.bg,
+        '--hai-surface': tk.surface,
+        '--hai-text': tk.text,
+        '--hai-text-2': tk.text2,
+        '--hai-line': tk.line,
+        '--hai-accent': tk.accent,
+      },
+    }
+  }, [resolved])
+  const postTheme = () => {
+    try {
+      frameRef.current?.contentWindow?.postMessage(themeMsg, '*')
+    } catch {
+      /* iframe 已卸载：没有落点，也就没有副作用 */
+    }
+  }
+  // 主题变化 → 就地改写；切回预览模式 → 补一次（源码模式下 iframe 不在，消息没人接）。
+  useEffect(() => {
+    if (mode === 'preview') postTheme()
+    // postTheme 每次渲染都是新函数，但它读的只有 themeMsg/frameRef —— 依赖就是 themeMsg
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [themeMsg, mode])
+
   const openInBrowser = () => {
     // 未落盘的纯展示代码块：内容本身即展示对象 → 右侧侧边栏（web tab）展示。
     // 有落盘文件的场景由 write_file 工具卡「打开」负责（file://），此处不猜路径。
@@ -846,7 +910,11 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
     openInBrowser()
   }
   return (
-    <div className="cy-frame" data-slot="artifact">
+    // blockRef 必须挂在这块**预览**分支的根元素上（与上面的 streaming 骨架同一个语义）：
+    // 父文档侧那套「指针移出即收起」的反推（见上面 pointermove 的 effect）全靠它的
+    // 矩形做命中测试，`blockRef.current === null` 会让处理器在 `if (!r) return` 处早退 ——
+    // 表现就是「悬停过一次之后动作条常驻，再也不消失」（e2e:html-preview 第 ③ 项）。
+    <div ref={blockRef} className="cy-frame" data-slot="artifact">
       <div className={`pv${frameHover ? ' hd-on' : ''}`}>
         <div className="pv-bar" role="group" aria-label={t('md.htmlTabsAria')}>
           <button className="pv-btn" aria-pressed={mode === 'preview'} onClick={() => setMode('preview')}>
@@ -858,12 +926,15 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
           <button className="pv-btn" onClick={onReveal}>{revealLabel}</button>
         </div>
         <div className="pv-body">
+          {/* 每次（重新）加载都补一条主题消息（onLoad）：srcDoc 只会在 code 变化时换，
+              那时首帧已按 resolvedRef 烘过底色；这条让「首帧」与「主题热更新」共用同一口径。 */}
           {mode === 'preview' ? (
             <iframe
               ref={frameRef}
               className="pv-frame"
               sandbox="allow-scripts"
               srcDoc={doc}
+              onLoad={postTheme}
               style={height != null ? { height } : undefined}
               title={t('md.htmlPreview')}
             />
@@ -872,6 +943,14 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
           )}
         </div>
       </div>
+      {/* 手机（或任何没有草稿区的宿主）：widget 的「发送」在这里没有落点。
+          以前是静默 no-op —— 读者点了按钮，什么都没发生，也不知道为什么（协议 §12
+          的反面教材）。现在把话说在前面。 */}
+      {!caps.supportsWidgetReply ? (
+        <div className="w-error" role="note">
+          {t('widget.needsDesktop')}
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -1116,12 +1195,35 @@ export interface MarkdownProps {
    * 不传 = 现状（普通锚点）；只有 Hub 群消息传，DM/文件预览完全不受影响。
    */
   renderMention?: (id: string, children: ReactNode) => ReactNode
+  // ── 组件作用域（协议 §10）──────────────────────────────────────────────
+  // 这三个必须是**原始值**：`Markdown` 是 memo 的，且一条长转录里每个正文块一个。
+  // 传对象/内联回调 = 每次渲染都是新身份 → memo 全失效 → 整段转录跟着每个 stream
+  // chunk 重解析（20-perf §3）。所以作用域拆成三个标量，缺省（都不传）= **只读**。
+  //
+  // 渲染作用域矩阵（协议 §10）：
+  //   主会话助手段 → 三个都传，interactive=true（唯一可交互）；
+  //   子 agent 转录 → interactive=false（AgentSessionView）；
+  //   任务结果 / 文件预览 / Hub → 不传（只读，降级为代码块以外一律禁用）。
+  /** 归属会话 id（回传时再校验一次「就是当前活跃会话」，见 store.stageWidgetAction）。 */
+  widgetSessionId?: string
+  /** 消息块 id：派生实例 id 的种子（`hai-ui` 没写 id 时）与待发送条的来源定位。 */
+  widgetBlockId?: string
+  /** 是否可交互。缺省/false = 只读（组件显示「只读」，动作不可发）。 */
+  widgetInteractive?: boolean
 }
 
 /* 正文的**渲染体**：不含 .md 外层（分段渲染时多个片段共用一个 .md 包装，
    这样 DOM 结构与整段渲染完全一致）。memo 是分段的收益来源：已完成的片段
    text 不变 → 连渲染都不进，只有尾部还在长的那一块重新解析。 */
-const MarkdownBody = memo(function MarkdownBody({ text, baseDir, streaming, renderMention }: MarkdownProps) {
+const MarkdownBody = memo(function MarkdownBody({
+  text,
+  baseDir,
+  streaming,
+  renderMention,
+  widgetSessionId,
+  widgetBlockId,
+  widgetInteractive,
+}: MarkdownProps) {
   const lang = useLang()
   const host = useHostPanelsActions()
   const hostRef = useRef(host)
@@ -1173,14 +1275,27 @@ const MarkdownBody = memo(function MarkdownBody({ text, baseDir, streaming, rend
     remarkPlugins,
     rehypePlugins,
   })
-  return (
-    <>
-      {hastToElements(tree, {
+  /* 实例 id 的 seed **只有块 id**：派生收敛在 `lib/widgetSpec.deriveWidgetId`（按围栏内容寻址），
+     这里不拼 seed、也不自己数序号 —— 序号是渲染期累加量，StrictMode 双调用 / 流式切分都会让它漂，
+     而重放侧（`deriveWidgetState`）根本数不到同样的序号（2026-12 阻塞项 B-2）。 */
+  /* 组件覆盖表**必须跨渲染保持身份**（20-perf §3 的 R1 一半，2026-12 实测确认）。
+     每一项都是一个内联组件，React 按 type 身份决定「复用」还是「卸载重建」：每次渲染给一组
+     新的箭头函数 = 每个代码块 / 图片 / 链接 / 表格的整棵子树都被重挂。实测后果两个：
+       ① 切主题时预览 iframe 的**元素**被重建（不只是 srcDoc 变）→ 内部状态全丢
+         （lab/probe-widget-theme.mjs 打印「切换后原元素存活 0/8」）；
+       ② 流式中每个 chunk 重挂一次代码块 —— CodeBlock 注释里「133 次挂载 / 67 次卸载」
+         说的就是这台机器。
+     依赖只放**值**（字符串/布尔）：`components` 里用到的每个闭包变量都在下面列表里，
+     漏一个的后果是「渲染出上一次的 streaming / 作用域」，比不 memo 更糟。 */
+  const components = useMemo<Components>(() => ({
           code({ className, children, node }) {
             // 原始 HTML 的 <code>（sanitize 后打了标记）：不是 markdown 围栏，不套高亮/复制/行号
             // ——它通常嵌在原始 <pre> 里，那块 <pre> 才是版式主体（见下面的 pre 覆盖）。
             if (node?.properties?.dataHaiHtml) return <code className={className}>{children as ReactNode}</code>
-            const match = /language-(\w+)/.exec(className || '')
+            /* 语言标记允许连字符：`language-hai-ui` / `language-html-preview` 都是带连字符的。
+               旧的 `\w+` 只吃到第一个 `-` 之前（`hai`），于是这两条分支**永远不命中**，
+               围栏被当成普通代码块静静渲染 —— 表现就是「组件不出现」，且不报错。 */
+            const match = /language-([\w-]+)/.exec(className || '')
             const raw = String(children ?? '')
             // 是否「围栏/缩进代码块」（块级）——必须在剥掉尾部换行前判断：
             // remark 给块级围栏的 value 恒以 \n 结尾（单行围栏 ``` \n ls -la \n ``` 也是），
@@ -1192,6 +1307,59 @@ const MarkdownBody = memo(function MarkdownBody({ text, baseDir, streaming, rend
             if (match && match[1] === 'mermaid') return <MermaidBlock code={code} />
             // HTML：iframe 沙箱实时预览（渲染/源码可切换，见 HtmlPreviewBlock）
             if (match && (match[1] === 'html' || match[1] === 'html-preview')) return <HtmlPreviewBlock code={code} streaming={streaming} />
+            // ── ```hai-ui：原生组件（协议 §4 载体 B）────────────────────────────
+            // 三条出路，一条都不能吞内容：
+            //   · 合法 → 原生组件（可交互与否由 widgetInteractive 决定）；
+            //   · 流式中（半截 JSON）→ 骨架，**不解析**（与 HtmlPreviewBlock 同一条纪律）；
+            //   · 非法/超限/未知 kind → 普通代码块 + 一行「组件格式有误」。
+            if (match && match[1] === 'hai-ui') {
+              /* 作用域缺失 = 不是对话正文（任务结果卡、文件预览、Hub 消息都不传
+                 `widgetBlockId`）：**整块降级为代码块**（30-p0-spec §5、S-9）。
+                 以前这几处会渲染出只读组件 —— 一个在文件预览里既点不动、也说不清
+                 「谁在等答案」的卡片，比原文更难读。主会话/子智能体转录照旧渲染。 */
+              if (!widgetBlockId) return <CodeBlock lang="hai-ui" code={code} streaming={streaming} />
+              const parsed = parseHaiUiBlock(code)
+              if (parsed.ok) {
+                /* id 缺省时由 `(块 id, 围栏内容)` 派生 —— 纯函数、无随机，且**与重放侧同一个
+                   函数同一个 seed**：刷新/重放/两个进程算出同一个 id（否则「已回答」态会漂，协议 §6）。 */
+                const instanceId = parsed.id ?? deriveWidgetId(widgetBlockId ?? '', code)
+                return (
+                  <WidgetBlock
+                    spec={parsed.value}
+                    instanceId={instanceId}
+                    sessionId={widgetSessionId}
+                    blockId={widgetBlockId}
+                    interactive={Boolean(widgetInteractive)}
+                  />
+                )
+              }
+              if (streaming) {
+                return (
+                  <div className="w-skeleton" aria-busy="true" aria-live="polite">
+                    <span>{tStatic('widget.generating')}</span>
+                    <span>{tStatic('widget.generatingHint')}</span>
+                  </div>
+                )
+              }
+              return (
+                <>
+                  <CodeBlock lang="hai-ui" code={code} streaming={streaming} />
+                  {/* 不猜测、不纠正：原样给读者看，并说明它为什么不是一个组件（协议 §4）。 */}
+                  <div className="w-error" role="note">
+                    {tStatic('widget.badFormat')}
+                    {' — '}
+                    {parsed.message}
+                  </div>
+                </>
+              )
+            }
+            // ── 动作消息的 JSON 附注 → 一枚 chip（协议 §7）────────────────────
+            // 判定复用 W1 的 `decodeWidgetAction`（形状只有一个真相源）：能解析成
+            // `{ui_id, action}` 才接管，否则照常显示代码块。
+            if (match && match[1] === 'json' && code.includes('ui_id')) {
+              const act = decodeWidgetAction('```json\n' + code + '\n```')
+              if (act) return <WidgetActionChip action={act} />
+            }
             if (match) return <CodeBlock lang={match[1]} code={code} streaming={streaming} />
             if (isBlock) return <CodeBlock lang="text" code={code} streaming={streaming} />
             return <code className={className}>{children as ReactNode}</code>
@@ -1270,9 +1438,9 @@ const MarkdownBody = memo(function MarkdownBody({ text, baseDir, streaming, rend
               <table {...props}>{children}</table>
             </div>
           ),
-      })}
-    </>
-  )
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [assetBase, workspace, renderMention, streaming, widgetBlockId, widgetInteractive])
+  return <>{hastToElements(tree, components)}</>
 })
 
 /* 流式切分（2026-11）：结构化长回答每个 chunk 都要重解析整段（8.2k 字时单次 24ms，
@@ -1280,21 +1448,31 @@ const MarkdownBody = memo(function MarkdownBody({ text, baseDir, streaming, rend
    长的一块」，已完成的块各自 memo，只有尾部重新解析。
    只在 streaming 且够长时走这条路；**落定后仍由原来的整段渲染**，所以最终 DOM
    与改动前逐字节相同（切分器保证拼回去逐字等于原文，见 lib/mdSplit-test.ts）。 */
-export const Markdown = memo(function Markdown({ text, baseDir, streaming, renderMention }: MarkdownProps) {
+export const Markdown = memo(function Markdown({
+  text,
+  baseDir,
+  streaming,
+  renderMention,
+  widgetSessionId,
+  widgetBlockId,
+  widgetInteractive,
+}: MarkdownProps) {
   const split = streaming ? splitStreamingMarkdown(text) : null
+  // 作用域三个标量原样往下传（**不要**在这里拼对象：MarkdownBody 是 memo 的）。
+  const scope = { widgetSessionId, widgetBlockId, widgetInteractive }
   if (!split) {
     return (
       <div className="md">
-        <MarkdownBody text={text} baseDir={baseDir} streaming={streaming} renderMention={renderMention} />
+        <MarkdownBody text={text} baseDir={baseDir} streaming={streaming} renderMention={renderMention} {...scope} />
       </div>
     )
   }
   return (
     <div className="md">
       {split.head.map((t, i) => (
-        <MarkdownBody key={i} text={t} baseDir={baseDir} renderMention={renderMention} />
+        <MarkdownBody key={i} text={t} baseDir={baseDir} renderMention={renderMention} {...scope} />
       ))}
-      <MarkdownBody key={split.head.length} text={split.tail} baseDir={baseDir} streaming renderMention={renderMention} />
+      <MarkdownBody key={split.head.length} text={split.tail} baseDir={baseDir} streaming renderMention={renderMention} {...scope} />
     </div>
   )
 })

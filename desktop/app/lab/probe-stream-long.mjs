@@ -16,7 +16,7 @@
 //   node lab/probe-stream-long.mjs                 # text / html / plain 各跑一遍
 //   MODE=text CHARS=24000 node lab/probe-stream-long.mjs
 //   HISTORY=80 node lab/probe-stream-long.mjs      # 长会话（离屏 content-visibility 参与）
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const MODE = process.env.MODE || 'all'
