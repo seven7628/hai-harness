@@ -1,0 +1,337 @@
+/* blocks.css —— UI 积木（块树）的样式：S1 的 9 个只读原语。
+ *
+ * 纪律（AGENTS.md §3）：
+ *   · **只用设计 token**：卡面 --paper-2 · 凹陷/徽标底 --paper-3 · 正文 --ink · 说明 --ink-3
+ *     描边 --ink-line · 强调 --cinnabar · 状态 --bamboo/--ochre/--crimson · 焦点 --focus-ring
+ *     **不用** legacy 别名（--bg/--surface/--border/--text…）：那是待迁移的那一层。
+ *   · 圆角三档：8px（行/输入）10px（块）12px（容器）。
+ *   · 动效统一 --ease，140–180ms；`:focus-visible` 必须有可见轮廓。
+ *   · 颜色不是唯一编码：Badge/Alert 的文案里就写着状态，点只是补充。
+ *
+ * 窄容器折列（§8）：按**自身宽度**判，不按窗口宽度 —— 右栏拉宽时中栏变窄而窗口还很大，
+ * 媒体查询会误判成「还有地方」。做法与 .composer-strip 的 container query 一致。
+ */
+
+.blk-tree {
+  /* 容器查询宿主：Row 的折列阈值只看这块界面真正剩下多少宽度（阈值只在这里改）。 */
+  container: blk / inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+/* ── 布局 ─────────────────────────────────────────────────────────────── */
+
+.blk-stack,
+.blk-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.blk-stack[data-gap='s'],
+.blk-col[data-gap='s'] {
+  gap: 6px;
+}
+.blk-stack[data-gap='m'],
+.blk-col[data-gap='m'] {
+  gap: 10px;
+}
+.blk-stack[data-gap='l'],
+.blk-col[data-gap='l'] {
+  gap: 16px;
+}
+
+.blk-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  min-width: 0;
+}
+.blk-row[data-gap='s'] {
+  gap: 6px;
+}
+.blk-row[data-gap='m'] {
+  gap: 10px;
+}
+.blk-row[data-gap='l'] {
+  gap: 16px;
+}
+/* 并排的每一项等宽、可压缩：不写 min-width:0 时长单词会把整行顶宽（横滚条）。 */
+.blk-row > * {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* 窄容器（≤560px）：Row 折成列。阈值只在这里改。 */
+@container blk (max-width: 560px) {
+  .blk-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .blk-row > * {
+    flex: 1 1 auto;
+  }
+}
+
+/* ── Card ─────────────────────────────────────────────────────────────── */
+
+.blk-card {
+  background: var(--paper-2);
+  border: 1px solid var(--ink-line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  min-width: 0;
+}
+
+.blk-card-hd {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.blk-card-title {
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.blk-card-sub {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+/* ── 内容 ─────────────────────────────────────────────────────────────── */
+
+.blk-text {
+  min-width: 0;
+  white-space: pre-wrap;
+}
+
+/* 正文里的 markdown 段落沿用转录排版（.md 自带外边距），只收掉首尾多出来的那一档。 */
+.blk-text .md > :first-child,
+.blk-alert-b .md > :first-child {
+  margin-top: 0;
+}
+.blk-text .md > :last-child,
+.blk-alert-b .md > :last-child {
+  margin-bottom: 0;
+}
+
+.blk-h {
+  margin: 0;
+  font-weight: 600;
+  color: var(--ink);
+  font-size: 13px;
+  letter-spacing: 0.01em;
+}
+
+.blk-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ink-line);
+  background: var(--paper-3);
+  color: var(--ink-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+/* 状态色只当**补充**：文案本身已经说明了状态（颜色不是唯一编码）。 */
+.blk-badge[data-tone='accent'] {
+  color: var(--cinnabar);
+  border-color: color-mix(in srgb, var(--cinnabar) 40%, var(--ink-line));
+}
+.blk-badge[data-tone='success'] {
+  color: var(--bamboo);
+  border-color: color-mix(in srgb, var(--bamboo) 40%, var(--ink-line));
+}
+.blk-badge[data-tone='warning'] {
+  color: var(--ochre);
+  border-color: color-mix(in srgb, var(--ochre) 40%, var(--ink-line));
+}
+.blk-badge[data-tone='danger'] {
+  color: var(--crimson);
+  border-color: color-mix(in srgb, var(--crimson) 40%, var(--ink-line));
+}
+
+.blk-hr {
+  width: 100%;
+  height: 0;
+  margin: 2px 0;
+  border: 0;
+  border-top: 1px solid var(--ink-line);
+}
+
+.blk-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  min-width: 0;
+}
+
+.blk-kv-row {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 3px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--ink-line) 60%, transparent);
+}
+.blk-kv-row:last-child {
+  border-bottom: 0;
+}
+
+.blk-kv-k {
+  flex: 0 0 auto;
+  min-width: 5.5em;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.blk-kv-v {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* ── Alert ────────────────────────────────────────────────────────────── */
+
+.blk-alert {
+  border: 1px solid var(--ink-line);
+  border-left-width: 3px;
+  border-radius: 10px;
+  padding: 9px 12px;
+  background: var(--paper-2);
+  min-width: 0;
+}
+.blk-alert[data-level='info'] {
+  border-left-color: var(--indigo);
+}
+.blk-alert[data-level='warn'] {
+  border-left-color: var(--ochre);
+  background: color-mix(in srgb, var(--ochre) 8%, var(--paper-2));
+}
+.blk-alert[data-level='error'] {
+  border-left-color: var(--crimson);
+  background: color-mix(in srgb, var(--crimson) 8%, var(--paper-2));
+}
+
+.blk-alert-t {
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+.blk-alert-b {
+  color: var(--ink-2);
+}
+
+/* ── 降级（§8） ───────────────────────────────────────────────────────── */
+
+/* 未知类型：details + chip + 原始 payload（绝不空白）。 */
+.blk-unsupported {
+  border: 1px dashed var(--ink-line-2);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--paper-3);
+}
+
+.blk-unsupported > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  border-radius: 8px;
+  transition: color 160ms var(--ease);
+}
+.blk-unsupported > summary::-webkit-details-marker {
+  display: none;
+}
+.blk-unsupported > summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.blk-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ochre) 45%, var(--ink-line));
+  background: var(--paper-2);
+  color: var(--ochre);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.blk-chip-hint {
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.blk-raw {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--paper);
+  border: 1px solid var(--ink-line);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* props 非法：该块降级为纯文本，兄弟块照常渲染。 */
+.blk-fallback {
+  border-left: 3px solid var(--ink-line-2);
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--paper-3);
+  min-width: 0;
+}
+.blk-fallback-text {
+  margin: 0;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.blk-fallback-note {
+  margin: 2px 0 0;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+/* ── render_ui 面板（转录里的就地渲染） ─────────────────────────────────── */
+
+.ru {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+  min-width: 0;
+}
+
+/* 只读面 / 结构坏了：代码块 + 一行原因（不假装渲染成功）。 */
+.ru-note {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.ru-note-err {
+  color: var(--crimson);
+}

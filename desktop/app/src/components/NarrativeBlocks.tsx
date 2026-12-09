@@ -36,6 +36,7 @@ import { batchProgressOf } from '../lib/codemodeBatch'
 import { ToolBatchProgress } from './runtime/ToolBatchProgress'
 import { splitOutput } from '../lib/logLines'
 import { useT } from '../i18n'
+import { RenderUiPanel } from './blocks/RenderUiPanel'
 
 /** 工具行渲染的统一数据：主对话 MsgBlock.tool 与子 agent AgentItem.tool 的共同子集。
  *  「出错」两边表达不同（MsgBlock 用 isError，AgentItem 用 status==='error'），
@@ -611,11 +612,37 @@ export const ToolIcon = memo(function ToolIcon({ name }: { name: string }) {
    不是几行转录。这里把连续的写并成一个块：列表取最后一张，变化由组件自己比出来。 */
 const isTodoTool = (b: ToolRowData) => (b.name === 'todo_add' || b.name === 'todo_update')
 
-export const ToolGroup = memo(function ToolGroup({ tools, host = 'main' }: { tools: ToolRowData[]; host?: ToolRowHost }) {
+export const ToolGroup = memo(function ToolGroup({
+  tools,
+  host = 'main',
+  widgetInteractive = false,
+}: {
+  tools: ToolRowData[]
+  host?: ToolRowHost
+  /** render_ui 的可交互作用域（缺省 false = 只读面 → 代码块）。调用方传的是 Narrative 已经
+   *  推导好的同一个判据（协议 §10：只有主会话正文渲染块树），不在这里新造开关。 */
+  widgetInteractive?: boolean
+}) {
   const sessionTodos = useAppStore((s) => s.todos)
   const nodes: ReactNode[] = []
   for (let i = 0; i < tools.length; i++) {
     const t = tools[i]
+    // render_ui：工具调用**就地**渲染成块树（不是通用工具行）—— 产物是一块界面，
+    // 塞进折叠的 <pre> 里等于让读者自己读 JSON。失败/只读面的降级在面板里（绝不空白）。
+    if (t.name === 'render_ui') {
+      const err = t.isError || t.status === 'error' ? (t.result ?? '').slice(0, 400) : undefined
+      nodes.push(
+        <RenderUiPanel
+          key={t.id ?? t.toolId ?? i}
+          args={t.args}
+          status={t.status}
+          {...(err ? { errorText: err } : {})}
+          {...(t.id != null ? { blockId: String(t.id) } : {})}
+          interactive={widgetInteractive}
+        />,
+      )
+      continue
+    }
     // 快照为空且已结束（历史会话 todos 未随恢复带出）→ 回落通用工具行，保底可展开看参数
     const hasTodo = isTodoTool(t) && (t.status === 'running' || (t.todos ?? sessionTodos).length > 0)
     if (!hasTodo) {

@@ -1,0 +1,15 @@
+{
+  "name": "正文里含 U+2028（行分隔符）→ accept",
+  "expect": "accept",
+  "why": "JSON 允许原样出现的 U+2028；字节口径修正后两端都必须接受同一份输入（S3）",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Card",
+        {},
+        "a b"
+      ]
+    ]
+  }
+}

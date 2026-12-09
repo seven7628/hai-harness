@@ -1,0 +1,15 @@
+{
+  "name": "version 写成 1.0 → accept",
+  "expect": "accept",
+  "why": "1.0 与 1 是同一个版本号（TS 侧 1.0 === 1）；Go 侧 Atoi 会误判 bad_shape（S3）",
+  "payload": {
+    "version": 1.0,
+    "blocks": [
+      [
+        "Card",
+        {},
+        "正文"
+      ]
+    ]
+  }
+}

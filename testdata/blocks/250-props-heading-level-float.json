@@ -1,0 +1,17 @@
+{
+  "name": "Heading.level 写成 3.0 → accept",
+  "expect": "accept",
+  "why": "JSON 数字没有整数/浮点之分：Go 侧 UseNumber 后只试 Int64 会误判 props_invalid，而 TS 的 Number.isInteger(3.0) 为真（S3）",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Heading",
+        {
+          "level": 3.0
+        },
+        "小节"
+      ]
+    ]
+  }
+}

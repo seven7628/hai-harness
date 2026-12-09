@@ -1323,7 +1323,9 @@ export default function Narrative({ viewSid, source, header, footer, density: de
           group.push(list[i + 1] as Extract<MsgBlock, { kind: 'tool' }>)
           i++
         }
-        out.push(<ToolGroup key={group[0].id} tools={group} />)
+        // widgetInteractive：同一个作用域判据（只有主会话正文可交互）；render_ui 面板据此
+        // 决定画块树还是代码块（只读面 = 代码块，见 blocks/RenderUiPanel 的注释）。
+        out.push(<ToolGroup key={group[0].id} tools={group} widgetInteractive={widgetInteractive} />)
         continue
       }
       if (b.kind === 'compression') {

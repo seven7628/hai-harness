@@ -139,8 +139,10 @@ export interface CodemodeSettings {
   //   "off"  不激活（与 enabled=false 同义）。
   mode?: 'on' | 'only' | 'off'
   // mode:"only" 的外侧工具（raw 名，大小写敏感）。缺省 = bridge 的
-  // defaultCodemodeOuterTools()（20 个：文件/命令/子智能体/桌面截图/会话状态）。
+  // defaultCodemodeOuterTools()（19 个：文件/命令/子智能体/会话状态/展示与提问）。
   // 产物工具族（含 preview_screenshot）不在缺省名单里：它们只经脚本触达。
+  // **嵌套调用不发工具事件**，所以任何「要上屏/要弹面板」的工具（ask_user、render_ui）
+  // 都必须留在外侧名单里，否则等于假成功。
   // 未注册的名字静默忽略；空数组 = 只留 codemode（极端档）。
   outer_tools?: string[]
   // 目录描述的估算 token 上限：>0 覆盖，<0 = 不限，0/缺省 = 工具内建默认（3000）。

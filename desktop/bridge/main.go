@@ -80,6 +80,7 @@ import (
 	"github.com/seven7628/hai-harness/tools"
 	"github.com/seven7628/hai-harness/tools/builtin"
 	"github.com/seven7628/hai-harness/tools/question"
+	renderui "github.com/seven7628/hai-harness/tools/render_ui"
 	"github.com/seven7628/hai-harness/workdir"
 )
 
@@ -6717,6 +6718,10 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 		eng.RegisterTool(context.Background(), newMemoryDreamTool(memHost, workspace))
 	}
 	eng.RegisterTool(context.Background(), question.NewTool(qw)) // ask_user：模型→用户提问（HITL 反方向）
+	// render_ui：模型→读者的**展示**通道（通道 ② 的积木形态，只读、不阻塞、不出消息）。
+	// schema 只有 version+blocks（组件清单进 schema 就毁前缀缓存，见 tools/render_ui 的包注释）；
+	// 渲染完全在客户端（工具结果只是一行确认，所以界面不进模型上下文）。
+	eng.RegisterTool(context.Background(), renderui.NewTool())
 	// load_skill 的注册**必须在本函数末尾**（见结尾 registerLoadSkill）：它的能力面
 	// 需要「本会话完整的工具集」——MCP / 插件 / codemode / cron / mesh 工具都在它之后
 	// 注册，提前注册会让「依赖 mcp__x__y 的技能」被判成不可用（见 skill_capability.go）。

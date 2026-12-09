@@ -1,0 +1,16 @@
+{
+  "name": "子节点是数字 → bad_shape",
+  "expect": "reject",
+  "code": "bad_shape",
+  "why": "块/正文之外的东西不能被猜成文本：猜错了读者看到的就是一句模型没打算说的话",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Card",
+        {},
+        42
+      ]
+    ]
+  }
+}

@@ -1,0 +1,328 @@
+#!/usr/bin/env node
+// 块树规范（lib/blockSpec.ts）的验收脚本 —— 共享 fixture + 单测。
+//
+// 为什么要有它（同 `testdata/widgets` 的理由）：同一条声明有两个消费者 ——
+//   Go：`go test ./tools/render_ui/`（工具调用时校验，模型当轮拿到可教错误）
+//   TS：`npm run test:block-spec`（渲染时再校验，防 registry/消息漂移）
+// 两套校验器漂移一次的表现是「工具收了、组件画不出来」或「前端能画、模型被拒」，
+// 用户看到的就是一块空白。防漂移的唯一手段是**两端读同一批文件**（testdata/blocks/*.json）。
+//
+// 本脚本做四件事：
+//   ① 逐条跑共享 fixture：expect/code 必须两端一致；`build:"cycle"` 的用例两端各构造一次
+//      自引用（JSON 写不出环）。
+//   ② registry 不变量（9 个原语 × 6 个必需字段 + fallback/a11y 走 t()）。
+//   ③ **渲染层事实**：a11y 声明真的被 BlockTree 的展开路径消费（role / aria-label /
+//      aria-level / data-a11y），且 `render` 里没有第二套手写 role（2026-12 复核 B3）。
+//   ④ 用 esbuild 打包 blockSpec-test.ts，`node --test` 跑 fixture 覆盖不到的边界。
+//
+// 用法：cd desktop/app && npm run test:block-spec
+// 退出码：0 全绿 / 1 有失败 / 2 前置缺失（fixture 目录不在）
+import { build } from 'esbuild'
+import assert from 'node:assert'
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { spawnSync } from 'node:child_process'
+
+const __dirname = fileURLToPath(new URL('.', import.meta.url))
+const require = createRequire(import.meta.url)
+
+// 仓库根 = desktop/app/scripts → ../../..
+const FIXTURE_DIR = join(__dirname, '..', '..', '..', 'testdata', 'blocks')
+if (!existsSync(FIXTURE_DIR)) {
+  console.error(`找不到 fixture 目录：${FIXTURE_DIR}`)
+  process.exit(2)
+}
+
+const dir = mkdtempSync(join(tmpdir(), 'block-spec-'))
+const libOut = join(dir, 'blockSpec.cjs')
+await build({
+  entryPoints: [join(__dirname, '../src/lib/blockSpec.ts')],
+  bundle: true,
+  format: 'cjs',
+  platform: 'node',
+  outfile: libOut,
+  logLevel: 'silent',
+})
+const spec = require(libOut)
+
+// ── ① 共享 fixture ────────────────────────────────────────────────────────────
+console.log('\n共享 fixture：testdata/blocks/*.json（Go 侧 go test ./tools/render_ui 读同一批文件）')
+
+const files = readdirSync(FIXTURE_DIR).filter((f) => f.endsWith('.json')).sort()
+const fixtures = files.map((f) => {
+  try {
+    return { file: f, ...JSON.parse(readFileSync(join(FIXTURE_DIR, f), 'utf8')) }
+  } catch (e) {
+    throw new Error(`${f} 不是合法 JSON：${e.message}`)
+  }
+})
+
+let pass = 0
+let failed = 0
+const ok = (m) => {
+  pass++
+  console.log(`  ✅ ${m}`)
+}
+const bad = (m) => {
+  failed++
+  console.error(`  ❌ ${m}`)
+}
+
+/** fixture 自身的形状（Go 侧结构体读同一批字段名，拼错一个就是静默跳过）。 */
+function checkShape(f) {
+  assert.ok(typeof f.name === 'string' && f.name.trim(), `${f.file}: name 必填`)
+  assert.ok(f.expect === 'accept' || f.expect === 'reject', `${f.file}: expect 必须是 accept|reject`)
+  assert.ok(typeof f.why === 'string' && f.why.trim(), `${f.file}: why 必填（一句话说明为什么）`)
+  assert.ok(f.payload && typeof f.payload === 'object' && !Array.isArray(f.payload), `${f.file}: payload 必须是对象`)
+  if (f.expect === 'reject') assert.ok(typeof f.code === 'string' && f.code, `${f.file}: reject 必须写 code`)
+  if (f.build !== undefined) assert.equal(f.build, 'cycle', `${f.file}: build 只支持 "cycle"`)
+}
+
+/** `build:"cycle"`：把 blocks[0] 自己塞进自己的子节点（两端同一构造）。 */
+function cyclePayload(payload) {
+  const root = payload.blocks[0]
+  assert.ok(Array.isArray(root), 'cycle fixture 的 blocks[0] 必须是数组')
+  root.push(root)
+  return payload
+}
+
+for (const f of fixtures) {
+  try {
+    checkShape(f)
+    const payload = f.build === 'cycle' ? cyclePayload(structuredClone(f.payload)) : f.payload
+    const r = spec.validateRenderUiArgs(payload)
+    if (f.expect === 'accept') {
+      assert.ok(r.ok, `应当接受，实际拒绝 ${r.code}: ${r.message}`)
+      ok(`${f.file}  accept`)
+    } else {
+      assert.ok(!r.ok, '应当拒绝，实际通过')
+      assert.equal(r.code, f.code, `错误码应为 ${f.code}，实际 ${r.code}: ${r.message}`)
+      ok(`${f.file}  reject → ${r.code}`)
+    }
+  } catch (e) {
+    bad(`${f.file}  ${e.message}`)
+  }
+}
+
+// 覆盖度下限（防止有人"顺手删一条"把防漂移能力削掉）。
+try {
+  const accepts = fixtures.filter((f) => f.expect === 'accept')
+  const rejects = fixtures.filter((f) => f.expect === 'reject')
+  assert.ok(fixtures.length >= 12, `至少 12 条（现在 ${fixtures.length}）`)
+  assert.ok(accepts.length >= 5, `至少 5 条合法（现在 ${accepts.length}）`)
+  assert.ok(rejects.length >= 7, `至少 7 条非法（现在 ${rejects.length}）`)
+  const codes = new Set(rejects.map((f) => f.code))
+  for (const c of spec.BLOCK_ERROR_CODES) assert.ok(codes.has(c), `fixture 缺错误码 ${c}`)
+  const types = new Set()
+  for (const f of accepts) {
+    const r = spec.normalizeBlockTree(f.payload.blocks, { strict: false })
+    if (r.ok) for (const n of r.nodes) collect(n, types)
+  }
+  for (const t of spec.BLOCK_TYPE_NAMES) assert.ok(types.has(t), `accept fixture 缺类型 ${t}`)
+  ok(`覆盖度：${fixtures.length} 条（${accepts.length} accept / ${rejects.length} reject），8 个错误码 + 9 个原语都有用例`)
+} catch (e) {
+  bad(`覆盖度：${e.message}`)
+}
+
+function collect(node, into) {
+  into.add(node.type)
+  for (const c of node.children) if (typeof c !== 'string') collect(c, into)
+}
+
+// ── ② registry 不变量（§11：没有 fallback 不许进 registry）────────────────────
+//
+// 渲染表是 React 组件，不能进纯函数单测 —— 但它的**契约**可以：esbuild 把 registry.ts
+// 打成 cjs（react 一起打进去）后逐条断言。少一个字段 = 该组件在 props 非法时会变空白。
+//
+// a11y 的口径（2026-12 复核 B3）：每块**声明** role + 可访问名，但正文块（Text）
+// 刻意返回 `{}`（role="generic" 会打断读屏节奏）。所以这里不再要求「每块必须有 role」，
+// 而是要求「声明 → DOM 属性」这条链可展开且一致（`a11yProps` 是唯一展开点）。
+console.log('\n注册表：src/components/blocks/registry.ts（9 个原语 × 6 个必需字段 + a11y 展开）')
+
+// 探针模块：registry + a11y 展开 + 真 i18n（zh/en）+ react-dom/server，**同一个** React
+// 实例（否则 HostLangProvider 的 context 与渲染器不是一个 —— 见 test-host-seams.mjs）。
+const probeOut = join(dir, 'blocks-probe.cjs')
+await build({
+  stdin: {
+    contents: `
+import * as React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { HostLangProvider } from './host/lang.tsx'
+import { useT } from './i18n.ts'
+import { BLOCK_REGISTRY } from './components/blocks/registry.ts'
+import { a11yProps, withBlockA11y } from './components/blocks/a11y.ts'
+
+function Probe({ sink }) { sink.t = useT(); return null }
+
+/** 当前 locale 的 t（真字典；缺键会回退成 key 本身，测试据此判「漏翻译」）。 */
+export function tFor(lang) {
+  const sink = { t: null }
+  renderToStaticMarkup(React.createElement(HostLangProvider, { lang }, React.createElement(Probe, { sink })))
+  return sink.t
+}
+
+/** 按渲染层的真实路径产出一个块的静态标记：render → a11y 统一展开。 */
+export function renderBlock(type, node, t, opts = {}) {
+  const entry = BLOCK_REGISTRY.get(type)
+  const el = entry.render({ node, body: opts.body ?? null, children: null, renderText: (s) => s })
+  const a = opts.a11y ? opts.a11y(node, t) : entry.a11y(node, t)
+  return renderToStaticMarkup(React.createElement(React.Fragment, null, withBlockA11y(el, a)))
+}
+
+export { BLOCK_REGISTRY, a11yProps }
+`,
+    resolveDir: join(__dirname, '..', 'src'),
+    sourcefile: 'blocks-probe-entry.tsx',
+    loader: 'tsx',
+  },
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  outfile: probeOut,
+  logLevel: 'silent',
+  loader: { '.css': 'empty' },
+})
+const probe = require(probeOut)
+const { BLOCK_REGISTRY, a11yProps } = probe
+const tZh = probe.tFor('zh')
+const tEn = probe.tFor('en')
+
+try {
+  assert.equal(BLOCK_REGISTRY.size, 9, `registry 必须恰好 9 个原语（现在 ${BLOCK_REGISTRY.size}）`)
+  const names = [...BLOCK_REGISTRY.keys()].sort()
+  assert.deepEqual(names, [...spec.BLOCK_TYPE_NAMES].sort(), 'registry 与 blockSpec 的词表必须一致（多一个少一个都是漂移）')
+  for (const [type, e] of BLOCK_REGISTRY) {
+    assert.equal(e.type, type, `${type}: type 字段必须与键一致`)
+    assert.ok(typeof e.description === 'string' && e.description.trim(), `${type}: 缺 description`)
+    assert.ok(Array.isArray(e.props), `${type}: 缺 props（校验口径）`)
+    assert.equal(typeof e.validate, 'function', `${type}: 缺 props 校验函数`)
+    assert.equal(typeof e.a11y, 'function', `${type}: 缺 a11y`)
+    const a = e.a11y({ type, props: {}, children: [] }, tZh)
+    assert.ok(a && typeof a === 'object', `${type}: a11y 必须返回声明对象`)
+    assert.ok(a.role === undefined || (typeof a.role === 'string' && a.role), `${type}: role 要么是字符串、要么显式省略`)
+    const attrs = a11yProps(a)
+    assert.equal(attrs['data-a11y'], a.role ?? 'none', `${type}: a11yProps 的 data-a11y 必须 = role ?? "none"`)
+    assert.equal(attrs.role, a.role, `${type}: a11yProps 必须原样展开 role`)
+    if (a.label !== undefined) {
+      assert.ok(a.label.trim(), `${type}: 可访问名不能是空串`)
+      assert.ok(!a.label.startsWith('blocks.'), `${type}: 可访问名没翻译（拿到的是 key: ${a.label}）`)
+      assert.equal(attrs['aria-label'], a.label, `${type}: a11yProps 必须展开 aria-label`)
+    }
+    assert.equal(typeof e.fallback, 'function', `${type}: 缺 fallback`)
+    const fb = e.fallback({}, tZh)
+    assert.ok(typeof fb === 'string' && fb.trim(), `${type}: fallback 必须返回非空纯文本（§8 绝不空白）`)
+    assert.ok(!fb.startsWith('blocks.'), `${type}: fallback 没翻译（拿到的是 key: ${fb}）`)
+    assert.equal(typeof e.render, 'function', `${type}: 缺 render`)
+    // 非法 props 必须被该类型的 validate 拒掉（否则 fallback 那条路径永远不会走到）
+    if (type === 'Alert') assert.equal(e.validate({ level: 'fatal' })?.code, 'props_invalid', 'Alert 必须拒绝非法 level')
+    if (type === 'Card') assert.equal(e.validate({ style: {} })?.code, 'props_invalid', 'Card 必须拒绝样式逃逸')
+    assert.equal(e.validate(type === 'KeyValue' ? { items: [['a', 'b']] } : {}), null, `${type}: 合法 props 必须通过`)
+  }
+  ok('9 个原语全部有 {type, description, props, validate, a11y(声明), fallback(非空、已翻译), render}')
+} catch (e) {
+  bad(`registry 不变量：${e.message}`)
+}
+
+// ── ③ 渲染层事实：a11y 真的被消费，且没有第二套手写 role ────────────────────
+//
+// 2026-12 复核 B3 的原始缺陷：registry 里有 9 处 a11y 定义、**零读取**，role 全在各块
+// render 里手写（探针实测 Text tag=div role=null）。本节钉住修好之后的事实：
+//   · 每个块的 DOM 根元素都带 `data-a11y`（role 或 "none"），值 = 声明；
+//   · Text 明确「刻意无角色」，Alert(error) 是 role=alert；
+//   · 把 a11y 换成空声明后 DOM 里**不得**再有任何 role/aria 属性 ⇒ render 没有手写第二套。
+console.log('\n渲染层：a11y 声明 → 块根元素（唯一展开点 = components/blocks/a11y.ts）')
+try {
+  const NODES = {
+    Card: { type: 'Card', props: { title: '今日' }, children: [] },
+    Row: { type: 'Row', props: {}, children: [] },
+    Column: { type: 'Column', props: {}, children: [] },
+    Text: { type: 'Text', props: {}, children: [] },
+    Heading: { type: 'Heading', props: { level: 2 }, children: [] },
+    Badge: { type: 'Badge', props: { tone: 'success' }, children: [] },
+    Divider: { type: 'Divider', props: {}, children: [] },
+    KeyValue: { type: 'KeyValue', props: { items: [['a', 'b']] }, children: [] },
+    Alert: { type: 'Alert', props: { level: 'error' }, children: [] },
+  }
+  const rootTag = (html) => html.slice(0, html.indexOf('>') + 1)
+  for (const [type, node] of Object.entries(NODES)) {
+    const a = BLOCK_REGISTRY.get(type).a11y(node, tZh)
+    const tag = rootTag(probe.renderBlock(type, node, tZh, { body: type === 'Text' ? '正文' : null }))
+    assert.ok(tag.includes(`data-a11y="${a.role ?? 'none'}"`), `${type}: 块根缺少 data-a11y（声明没被展开）: ${tag}`)
+    if (a.role) assert.ok(tag.includes(`role="${a.role}"`), `${type}: 块根缺少 role="${a.role}": ${tag}`)
+    else assert.ok(!tag.includes('role='), `${type}: 刻意无角色却出现了 role: ${tag}`)
+  }
+  ok('9 个原语的声明都被展开到块根（role 与 data-a11y 一致）')
+
+  // Text：正文块**刻意**没有 role（role="generic" 会打断读屏节奏），必须显式宣告。
+  const textTag = rootTag(probe.renderBlock('Text', NODES.Text, tZh, { body: '一段正文' }))
+  assert.ok(textTag.includes('data-a11y="none"') && !textTag.includes('role='), `Text 必须 data-a11y="none" 且无 role: ${textTag}`)
+  ok('Text（正文）刻意无角色：data-a11y="none" 明说「这不是漏了」')
+
+  // Alert：error 才用 role=alert（S7 的代码侧证据；e2e 另有浏览器级断言）。
+  const alertError = rootTag(probe.renderBlock('Alert', NODES.Alert, tZh, { body: '炸了' }))
+  const alertWarn = rootTag(probe.renderBlock('Alert', { type: 'Alert', props: { level: 'warn' }, children: [] }, tZh, { body: '慢' }))
+  assert.ok(alertError.includes('role="alert"') && alertWarn.includes('role="status"'), `Alert 角色错了: ${alertError} / ${alertWarn}`)
+  ok('Alert(level=error) → role="alert"，warn/info → role="status"')
+
+  // Heading：语义层级说真话（DOM 标签低一档，aria-level 是 2）。
+  const h2 = probe.renderBlock('Heading', NODES.Heading, tZh, { body: '小节' })
+  assert.ok(h2.startsWith('<h3') && h2.includes('aria-level="2"'), `Heading level=2 → <h3 aria-level="2">: ${rootTag(h2)}`)
+  ok('Heading：DOM 标签低一档，aria-level 报真值（2 → <h3 aria-level="2">）')
+
+  // i18n：可访问名走 t()（zh 中文 / en 英文）—— 英文 locale 下读屏不得再念中文。
+  const rowZh = rootTag(probe.renderBlock('Row', NODES.Row, tZh))
+  const rowEn = rootTag(probe.renderBlock('Row', NODES.Row, tEn))
+  assert.ok(rowZh.includes('aria-label="并排"') && rowEn.includes('aria-label="side by side"'), `Row 的可访问名没走 t(): ${rowZh} / ${rowEn}`)
+  ok('可访问名走 t()：zh「并排」/ en "side by side"')
+
+  const CJK = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/
+  // 内容换成 ASCII（只看**框架自己**产出的文案：role/aria/fallback，不是测试数据的标题）。
+  const EN_NODES = structuredClone(NODES)
+  EN_NODES.Card.props.title = 'Today'
+  for (const [type, node] of Object.entries(EN_NODES)) {
+    const html = probe.renderBlock(type, node, tEn, { body: type === 'Text' ? 'text' : null })
+    assert.ok(!CJK.test(html), `${type}: en locale 下渲染结果里还有中文（读屏会念中文）: ${html}`)
+    const fb = BLOCK_REGISTRY.get(type).fallback(type === 'KeyValue' ? { items: [['a', 'b']] } : {}, tEn)
+    assert.ok(!CJK.test(fb), `${type}: en locale 下 fallback 还有中文: ${fb}`)
+  }
+  ok('en locale：9 个原语的 DOM 与 fallback 都不含中文')
+
+  // 反向钉子：a11y 换成空声明后 DOM 里不得再有任何 role/aria-* ⇒ render 没有手写第二套。
+  for (const [type, node] of Object.entries(NODES)) {
+    const html = probe.renderBlock(type, node, tZh, { a11y: () => ({}) })
+    assert.ok(!/role=|aria-label|aria-level/.test(html), `${type}: render 里还有手写的 role/aria-*（两套声明会分叉）: ${html}`)
+  }
+  ok('反向钉子：a11y 置空后 DOM 里没有任何 role/aria-*（render 不再手写）')
+
+  // 唯一展开点：BlockTree 必须走 withBlockA11y（而不是自己拼 role）。
+  const treeSrc = readFileSync(join(__dirname, '..', 'src', 'components', 'blocks', 'BlockTree.tsx'), 'utf8')
+  assert.ok(treeSrc.includes('withBlockA11y(') && treeSrc.includes('entry.a11y(node, t)'), 'BlockTree 没有走 a11y 统一展开')
+  assert.ok(!/'aria-label'|role="|role=/.test(treeSrc), 'BlockTree 里出现了手写的 role/aria-label（应只由 a11y.ts 展开）')
+  ok('BlockTree 只经 a11y 统一展开（withBlockA11y + entry.a11y，无手写 role）')
+} catch (e) {
+  bad(`渲染层 a11y：${e.message}`)
+}
+
+// ── ④ 单测 ────────────────────────────────────────────────────────────────────
+console.log('\n单元测试：src/lib/blockSpec-test.ts（node:test）')
+const testOut = join(dir, 'blockSpec-test.cjs')
+await build({
+  entryPoints: [join(__dirname, '../src/lib/blockSpec-test.ts')],
+  bundle: true,
+  format: 'cjs',
+  platform: 'node',
+  outfile: testOut,
+  logLevel: 'silent',
+})
+const run = spawnSync(process.execPath, ['--test', testOut], { stdio: 'inherit' })
+const testsOk = run.status === 0
+
+console.log(`\n[test-block-spec] fixture 断言 ${pass} 组通过${failed ? `，${failed} 组失败` : ''}`)
+if (failed || !testsOk) {
+  console.error(`[test-block-spec] 失败：fixture ${failed} 组，单测 exit=${run.status}`)
+  process.exit(1)
+}
+console.log('[test-block-spec] 全部通过')
