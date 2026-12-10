@@ -145,22 +145,34 @@
   color: var(--ink-2);
   font-size: 12px;
   white-space: nowrap;
+  /* 审计 F5：徽标是 flex 子项时默认 `align-items:stretch`，被拉成整列宽的长条
+     （实测 342×22.6px @1200、494×22.6px @560 —— 一枚 4 字徽标占了整列，读起来像输入框）。
+     徽标的宽度就是**内容**的宽度：既不参与行/列的伸缩，也不吃 stretch。 */
+  align-self: flex-start;
+  width: fit-content;
+  flex: 0 0 auto;
 }
-/* 状态色只当**补充**：文案本身已经说明了状态（颜色不是唯一编码）。 */
+/* 状态色只当**补充**：文案本身已经说明了状态（颜色不是唯一编码）。
+ *
+ * 但文字色**不能直接用状态色**（审计 F6）：`--bamboo/#0d9b74`、`--ochre/#b47500`、
+ * `--crimson/#dc3552` 是为描边/圆点/大图标选的，压在浅色 `--paper-3/#f0efec` 上只有
+ * 3.07 / 3.33 / 3.91:1（12px 正文要 ≥4.5）。把状态色与正文色混 62% 再当文字色：
+ * 浅色下同色相更深、深色下更亮，同一个公式两种主题都够（实测见 e2e:skin-blocks 的 F6 组）。
+ * 描边仍是纯状态色 —— 色相没有丢，只是不再拿它当小字。 */
 .blk-badge[data-tone='accent'] {
-  color: var(--cinnabar);
+  color: color-mix(in srgb, var(--cinnabar) 62%, var(--ink));
   border-color: color-mix(in srgb, var(--cinnabar) 40%, var(--ink-line));
 }
 .blk-badge[data-tone='success'] {
-  color: var(--bamboo);
+  color: color-mix(in srgb, var(--bamboo) 62%, var(--ink));
   border-color: color-mix(in srgb, var(--bamboo) 40%, var(--ink-line));
 }
 .blk-badge[data-tone='warning'] {
-  color: var(--ochre);
+  color: color-mix(in srgb, var(--ochre) 62%, var(--ink));
   border-color: color-mix(in srgb, var(--ochre) 40%, var(--ink-line));
 }
 .blk-badge[data-tone='danger'] {
-  color: var(--crimson);
+  color: color-mix(in srgb, var(--crimson) 62%, var(--ink));
   border-color: color-mix(in srgb, var(--crimson) 40%, var(--ink-line));
 }
 
@@ -273,7 +285,8 @@
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--ochre) 45%, var(--ink-line));
   background: var(--paper-2);
-  color: var(--ochre);
+  /* 与 .blk-badge 同一条（审计 F6）：浅色下 --ochre 直接当文字只有 3.67:1。 */
+  color: color-mix(in srgb, var(--ochre) 62%, var(--ink));
   font-size: 12px;
   white-space: nowrap;
 }
@@ -334,7 +347,8 @@
   color: var(--ink-3);
 }
 .ru-note-err {
-  color: var(--crimson);
+  /* 12px 的 crimson 只有 3.91:1（同 F6 的口径）；错误**语义**仍由文案承担。 */
+  color: color-mix(in srgb, var(--crimson) 62%, var(--ink));
 }
 /* ═══════════════════════════════════════════════════════════════════════════
  * S2：Table / List / Code / Image / Tabs / Progress
@@ -671,7 +685,9 @@
 .blk-kv[data-layout='grid'] .blk-kv-k {
   min-width: 0;
   font-size: 12px;
-  color: var(--ink-3);
+  /* 标签是「这个数是什么」，不是装饰（审计 §2.2 ②）：--ink-3 在浅色只有 5.07:1、
+     余量 0.57；--ink-2 是 7.09 / 8.79:1。逐行 KeyValue 保持 --ink-3（那是属性表，密度优先）。 */
+  color: var(--ink-2);
 }
 
 .blk-kv[data-layout='grid'] .blk-kv-v {
