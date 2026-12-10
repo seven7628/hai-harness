@@ -32,7 +32,7 @@
 // 本文件用 `.ts`（不是 `.tsx`）：registry 是**数据 + 纯函数**，没有一处需要 JSX 语法糖。
 // 元素用 `h`（createElement）构造，好处是这层不会被「顺手写样式/写状态」污染 ——
 // 有交互的组件从 S3 开始就该进 .tsx，而不是往这张表里长。
-import { createElement as h, type ReactNode } from 'react'
+import { createElement as h, type CSSProperties, type ReactNode } from 'react'
 import {
   BLOCK_TYPES,
   validateBlockProps,
@@ -48,7 +48,7 @@ import { ButtonView, CheckboxView, InputView, RadioView, SelectView, SliderView,
 /** 渲染一个块时拿到的三样东西（子块已由 BlockTree 递归渲染好）。 */
 export interface BlockRenderArgs {
   node: BlockNode
-  /** 该块的第一个字符串子节点（= 正文）；没有就是 null。 */
+  /** 该块的正文 = **所有**字符串子节点按文档顺序空行 join；没有就是 null（W15-B2）。 */
   body: string | null
   /** 子块（已渲染成 React 节点）。 */
   children: ReactNode
@@ -277,13 +277,18 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       // ── S2：Table / List / Code / Image / Tabs / Tab / Progress ──────────
       {
         type: 'Table',
-        description: '吃数据的表格：cols=[[key,label]]、rows 按列顺序；排序/筛选/分页都在本地（不回传）。',
+        description: '吃数据的表格：cols=[[label]]（key 可省）或 [[key,label]]、rows 按列顺序；排序/筛选/分页都在本地（不回传）。',
         props: propsOf('Table'),
         validate: validateOf('Table'),
-        // 表必须有名字：caption 来自 props，没有就给一个翻译好的兜底名（DOM 里视觉隐藏）。
-        a11y: (node, t) => ({ role: 'group', label: str(node.props.caption) || t('blocks.a11y.table') }),
+        // 表必须有名字 —— 但名字只由 `<caption>` 提供（2026-12 复核 W15-S9）。
+        //
+        // 过去这里给块根 `role=group` + `aria-label`，表格自己又有 `<caption>`：读屏在
+        // 「数据表」那一块会念两遍（group 的名字 + 表格的名字），而两个来源还可能不一致
+        // （group 用 props.caption，caption 却可能是翻译兜底名）。**两者同源**才是对的：
+        // 表格的可访问名 === `<caption>`，块根只是一个无名的分组。
+        a11y: () => ({ role: 'group' }),
         fallback: (p, t) => {
-          const cols = narrowCols(p.cols).map(([, label]) => label)
+          const cols = narrowCols(p.cols).map(({ label }) => label)
           const first = narrowRows(p.rows)[0] ?? []
           return [t('blocks.fallback.table'), cols.join(' / '), first.join(' / ')].filter(Boolean).join(' · ')
         },
@@ -401,7 +406,14 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
               label ? h('span', { className: 'blk-progress-label' }, label) : null,
               h('span', { className: 'blk-progress-val' }, `${value}%`),
             ),
-            h('div', { className: 'blk-progress-track' }, h('div', { className: 'blk-progress-fill', style: { width: `${value}%` } })),
+            // 宽度**不写在 style 里**（W15-S10）：值是 `data-value`（可断言、可读），
+            // 到像素的换算是 CSS 的活（`width: calc(var(--v) * 1%)`）。`--v` 是这一个
+            // 数据点的唯一内联通道 —— 已夹到 0-100 的整数，不是逃逸面（没有用户字符串）。
+            h(
+              'div',
+              { className: 'blk-progress-track' },
+              h('div', { className: 'blk-progress-fill', style: { '--v': value } as CSSProperties }),
+            ),
           )
         },
       },

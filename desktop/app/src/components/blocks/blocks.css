@@ -643,6 +643,10 @@
 }
 
 .blk-progress-fill {
+  /* 宽度由 `--v`（0-100 的整数，来自 data-value 那一份值）算出来 —— 组件里不写
+   * `style={{width}}`（AGENTS.md §3：布局属于 CSS）。`--v` 缺失时退化成 0，
+   * 不会画出一根撑满的假进度条。 */
+  width: calc(var(--v, 0) * 1%);
   height: 100%;
   border-radius: 999px;
   background: var(--cinnabar-2);

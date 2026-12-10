@@ -9,6 +9,8 @@
 // 第二条断言（真正容易被"顺手优化"破坏的那条）：`blocks.items` 必须是**空对象**、blocks 上
 // 不能有 enum/oneOf/anyOf/$ref。有人为了编辑器自动补全把类型名写进 schema 时，这里先红 ——
 // 那种改动的代价是每加一个组件毁一次全量前缀缓存，而收益只是补全。
+// 名字的判定见 `_block-schema-names.mjs`：parameters 的字符串值里出现名字即红；description
+// 只许出现常驻 8 名（8 名常驻是 §6 的设计，禁的是 enum —— W15-S1）。
 //
 // 取 schema 的方式：Go 是唯一真源（`tools/render_ui` 的 NewTool().Parameters()），所以让 Go
 // 侧的一个测试把 schema 写到环境变量指定的文件，本脚本读**原始字节**再算 hash。
@@ -23,10 +25,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { build } from 'esbuild'
+import { NAMES_RULE, RESIDENT_NAMES, namesInText, namesInValues } from './_block-schema-names.mjs'
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url))
 const ROOT = join(__dirname, '..', '..', '..') // desktop/app/scripts → 仓库根
 const PRINT = process.argv.includes('--print')
+const require = createRequire(import.meta.url)
 
 // schema 的字节 sha256（name + description + parameters 的规范化 JSON）。
 // 改动这里 = 承认「全量前缀缓存失效一次」；附上一句为什么（而不是悄悄回填）。
@@ -89,21 +95,36 @@ check('参数只有 version + blocks 两个字段', Object.keys(props).sort().jo
 check('blocks.items 是空对象（any）—— 组件清单不进 schema', JSON.stringify(props.blocks?.items) === '{}', JSON.stringify(props.blocks?.items))
 check('blocks 上没有 enum/oneOf/anyOf/$ref', !['enum', 'oneOf', 'anyOf', '$ref'].some((k) => k in (props.blocks ?? {})), Object.keys(props.blocks ?? {}).join(','))
 check('version.enum 是 [1]', JSON.stringify(props.version?.enum) === '[1]', JSON.stringify(props.version?.enum))
-// 24 个原语 + 4 个预设：任何一个名字以 `"名字"` 的形式出现在 schema 里就是回退
-// （「组件清单不进 schema」是 §5 唯一的不可回退承诺；budget 脚本用同一张表再钉一次）。
-const TYPE_NAMES = [
-  'Card', 'Row', 'Column', 'Text', 'Heading', 'Badge', 'Divider', 'KeyValue', 'Alert',
-  'Table', 'List', 'Code', 'Image', 'Tabs', 'Tab', 'Progress',
-  // S3 的 8 个交互原语：Button/Input 会出现在 description 的「常用」里，但**没有引号**
-  // （= 提示词里的自然语言，不是 schema 的枚举值）；这里钉的正是「不许变成 `"Button"`」。
-  'Button', 'Input', 'Textarea', 'Select', 'Checkbox', 'Radio', 'Slider', 'Switch',
-  'KpiCard', 'LogTable', 'Compare', 'Steps',
-]
+// 名字**从真源取**（W15-S7）：`src/lib/blockSpec.ts` 用 esbuild 打成 cjs 再读词表，
+// 不再手抄一张 TYPE_NAMES —— 手抄的表迟早与真源不一致，而这条断言的全部价值就是「全都在」。
+const specOut = join(dir, 'blockSpec.cjs')
+await build({
+  entryPoints: [join(__dirname, '../src/lib/blockSpec.ts')],
+  bundle: true,
+  format: 'cjs',
+  platform: 'node',
+  outfile: specOut,
+  logLevel: 'silent',
+})
+const spec = require(specOut)
+const TYPE_NAMES = [...spec.BLOCK_TYPE_NAMES, ...spec.BLOCK_PRESET_NAMES]
+
+// 断言的口径（W15-S1，与 budget 脚本共用 `_block-schema-names.mjs`）：
+//   ① parameters 的**字符串值**里出现组件名即红 —— 机器读的那半，出现名字只可能是
+//      enum/oneOf/示例，那就是 §5 禁止的「组件清单进 schema」；
+//   ② description 只许出现**常驻 8 名**（§6 的设计），其余名字出现即红 —— 禁的是把完整
+//      词表抄进提示词。旧断言只查带引号的 `"Name"`，而 description 里的 8 个名字本来
+//      就不带引号：一条看起来查得很宽、实际只查引号的断言。
+const inParams = namesInValues(schema.parameters, TYPE_NAMES)
+check(`parameters 的字符串值里不出现任何组件名（${TYPE_NAMES.length} 个原语/预设）—— ${NAMES_RULE}`, inParams.length === 0, inParams.join(','))
+const inDesc = namesInText(schema.description, TYPE_NAMES)
+const notResident = inDesc.filter((n) => !RESIDENT_NAMES.includes(n))
 check(
-  `schema 里不出现任何组件类型名（${TYPE_NAMES.length} 个原语/预设一个都不能有）`,
-  !TYPE_NAMES.some((t) => bytes.toString('utf8').includes(`"${t}"`)),
-  TYPE_NAMES.filter((t) => bytes.toString('utf8').includes(`"${t}"`)).join(','),
+  `description 只提常驻 ${RESIDENT_NAMES.length} 名，其余 ${TYPE_NAMES.length - RESIDENT_NAMES.length} 个名字一个都不出现`,
+  notResident.length === 0,
+  notResident.join(','),
 )
+check(`常驻 ${RESIDENT_NAMES.length} 名确实写在 description 里`, RESIDENT_NAMES.every((n) => inDesc.includes(n)), RESIDENT_NAMES.filter((n) => !inDesc.includes(n)).join(','))
 check('description 是静态的（不含计数/会话/当前组件等按请求变化的内容）', typeof schema.description === 'string' && schema.description.length <= 220, `len=${schema.description?.length}`)
 
 if (PRINT) console.log(`\n[test-render-ui-schema] --print：SNAPSHOT = '${sha}'`)

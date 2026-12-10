@@ -46,7 +46,11 @@ export const BlockView = memo(function BlockView({ node }: { node: BlockNode }) 
   const t = useT()
   const def = blockTypeDef(node.type)
   const entry = blockEntry(node.type)
-  const body = node.children.find((c): c is string => typeof c === 'string') ?? null
+  // 正文 = **所有**字符串子节点（空行 join）。`children: 'text'` 的块允许多段正文
+  // （`["Alert",{},"第一段","第二段"]`）：规范化阶段已经 join 成一段，这里再兜一次底 ——
+  // 宽容模式（旧消息/别处来的树）不经过规范化，过去 `find` 只取第一段，其余静默消失（W15-B2）。
+  const texts = node.children.filter((c): c is string => typeof c === 'string')
+  const body = texts.length ? texts.join('\n\n') : null
 
   // ① 未知类型：原始 payload + chip，**不留空白**。
   if (!def || !entry) {

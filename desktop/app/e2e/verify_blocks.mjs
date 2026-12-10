@@ -17,7 +17,8 @@
 //
 // S2 追加（数据型原语 + 预设）：
 //   ⑩ Table 的排序/筛选**真的改变 DOM**（不是只画了个按钮）、>50 行分页每页 20；
-//   ⑪ Tabs 本地切换（不持久、不回传）；⑫ Image 的 alt 进可访问名；⑬ Code 高亮不崩；
+//   ⑪ Tabs 本地切换（不持久、不回传）；⑫ Image 的 alt 进可访问名 + **缺 alt 不画 <img>**
+//      （W15-S2：无障碍硬要求不能只靠 fixture/单测挡）；⑬ Code 高亮不崩；
 //   ⑭ 4 个预设各渲染一次（且**不是**以「未支持的块」形态出现 —— 预设是糖，展开成原语）；
 //   ⑮ 560px 窄容器：Row 仍折列、KeyValue(layout=grid) 折成 2 列。
 //
@@ -312,6 +313,9 @@ const TABS = {
     ['Tab', { label: '方案 B' }, '内容 B']]]],
 }
 const IMAGE = { version: 1, blocks: [['Card', { title: '图' }, ['Image', { src: 'https://example.com/probe.png', alt: '架构示意图' }]]] }
+// 缺 alt：无障碍硬要求（§8）的**渲染层**证据 —— fixture/单测只钉「工具会拒」，而旧消息、
+// 别处来的树不经工具校验，渲染层必须自己降级（W15-S2）。
+const IMAGE_NO_ALT = { version: 1, blocks: [['Card', { title: '缺 alt 的图' }, ['Image', { src: 'https://example.com/probe-nope.png' }]]] }
 const CODE = { version: 1, blocks: [['Card', { title: '代码' }, ['Code', { language: 'go', code: 'func main() {\n\tprintln(1)\n}' }]]] }
 const GRID = { version: 1, blocks: [['KeyValue', { items: [['QPS', '6.2k'], ['命中率', '85%'], ['P95', '42ms'], ['错误率', '0.3%']], layout: 'grid' }]] }
 // 4 个预设各一次（展开后是 Card/KeyValue/Table/Row/List —— 屏幕上不该出现「未支持的块」）。
@@ -532,6 +536,22 @@ try {
     )
     check('Text 块 role 为 null 且 data-a11y="none"（正文刻意无角色）', r.text?.role === null && r.text?.a11y === 'none', JSON.stringify(r.text))
     check('KeyValue 的可访问名是「键值表」（a11y 的 label 走到了 DOM）', r.kv?.role === 'group' && (await P(() => document.querySelector('#probe-panel .blk-kv')?.getAttribute('aria-label'))) === '键值表', JSON.stringify(r.kv))
+    // W15-S10：宽度**不在 style 里**。值是 data-value（+ `--v` 自定义属性），像素换算是 CSS 的活。
+    const bar = await P(() => {
+      const root = document.querySelector('#probe-panel .blk-progress')
+      const track = root?.querySelector('.blk-progress-track')
+      const fill = root?.querySelector('.blk-progress-fill')
+      const tr = track?.getBoundingClientRect()
+      const fr = fill?.getBoundingClientRect()
+      return {
+        value: root?.getAttribute('data-value') ?? null,
+        inline: fill?.getAttribute('style') ?? '',
+        ratio: tr && fr && tr.width > 0 ? fr.width / tr.width : -1,
+      }
+    })
+    check('Progress 的值在 data-value（不是散在 style 里）', bar.value === '42', JSON.stringify(bar))
+    check('宽度由 CSS 从 --v 算：fill 上没有 width（style 里只有 --v）', !/width/.test(bar.inline) && /--v/.test(bar.inline), bar.inline)
+    check('画出来的宽度 = 42% 的轨道（CSS calc 真的生效）', Math.abs(bar.ratio - 0.42) < 0.02, bar.ratio.toFixed(3))
   }
 
   // ══ ③ 未知类型：details + chip，绝不空白 ═════════════════════════════════
@@ -690,6 +710,15 @@ try {
     }))
     check('每个表头都是 <button>（可聚焦、回车/空格可点）', thBtns.th === 2 && thBtns.btn === 2, JSON.stringify(thBtns))
     check('caption 在（表必须有名字）', (await P(() => document.querySelector('#probe-panel .blk-table caption')?.textContent?.trim())) === '事件表')
+    // W15-S9：可访问名只能有**一个**来源。过去块根 `role=group aria-label="表格"` + `<caption>`
+    // 让读屏把这张表念两遍（「表格，数据表」），两个来源还可能不一致（group 用 props.caption，
+    // caption 可能落到翻译兜底名）。现在 group 无名、名字只来自 `<caption>`。
+    check(
+      '表格的可访问名只来自 <caption>：group 无 aria-label，getByRole(table,name) 命中 1 个',
+      (await P(() => document.querySelector('#probe-panel .blk-table-wrap')?.getAttribute('aria-label'))) === null &&
+        (await page.locator('#probe-panel').getByRole('table', { name: '事件表' }).count()) === 1,
+      JSON.stringify(await P(() => ({ label: document.querySelector('#probe-panel .blk-table-wrap')?.getAttribute('aria-label') }))),
+    )
 
     await page.click('#probe-panel .blk-table th .blk-th-btn')
     await frame(page)
@@ -775,6 +804,26 @@ try {
     const named = await page.locator('#probe-panel').getByRole('img', { name: '架构示意图' }).count()
     check('可访问名 = alt（getByRole 数得到 1 个）', named === 1, String(named))
     check('块根刻意无角色（不叠第二层 img，避免读屏念两遍）', (await P(() => document.querySelector('#probe-panel .blk-img')?.getAttribute('data-a11y'))) === 'none')
+  }
+  // 缺 alt：渲染层自己降级（不依赖工具校验），而且**绝不画出没有可访问名的 <img>**。
+  await P((args) => window.__probe.panel(args, { width: 720 }), IMAGE_NO_ALT)
+  await page.waitForSelector('#probe-panel .blk-fallback', { timeout: 8000 })
+  await frame(page)
+  {
+    const r = await P(() => {
+      const p = document.getElementById('probe-panel')
+      const fb = p ? p.querySelector('.blk-fallback') : null
+      return {
+        hasPanel: !!p,
+        code: fb ? fb.getAttribute('data-code') : null,
+        text: (fb?.querySelector('.blk-fallback-text')?.textContent ?? '').trim(),
+        imgs: p ? p.querySelectorAll('img').length : -1,
+        card: p ? !!p.querySelector('.blk-card') : false,
+      }
+    })
+    check('Image 缺 alt → 该块降级为 .blk-fallback[data-code="props_invalid"]', r.hasPanel && r.code === 'props_invalid', JSON.stringify(r))
+    check('缺 alt 时**没有 <img>**（没有可访问名的图不出现）', r.imgs === 0, String(r.imgs))
+    check('降级只发生在该块：兄弟容器（Card）照常渲染', r.card === true, JSON.stringify(r))
   }
 
   // ══ ⑬ Code：复用 markdown 的高亮，不崩 ════════════════════════════════════

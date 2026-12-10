@@ -71,7 +71,20 @@ export type ChildrenPolicy = 'any' | 'text' | 'none' | 'tabs'
  */
 export interface BlockPropDef {
   name: string
-  kind: 'string' | 'enum' | 'int_enum' | 'pairs' | 'pair' | 'rows' | 'strings' | 'bool' | 'range' | 'action_id' | 'name_id' | 'object'
+  kind:
+    | 'string'
+    | 'enum'
+    | 'int_enum'
+    | 'pairs'
+    | 'pair'
+    | 'cols'
+    | 'rows'
+    | 'strings'
+    | 'bool'
+    | 'range'
+    | 'action_id'
+    | 'name_id'
+    | 'object'
   values?: readonly string[]
   ints?: readonly number[]
   /** pairs / strings / range 的下限（range = 数值下界；0 = 不设）。 */
@@ -134,7 +147,10 @@ export const BLOCK_TYPES: readonly BlockTypeDef[] = [
     name: 'Table',
     children: 'none',
     props: [
-      { name: 'cols', kind: 'pairs', min: 1, max: 8, required: true, sig: '[[key,label]] 1-8' },
+      // cols 的 `key` **可选**（W15-S3）：排序/筛选/渲染全按下标，key 零消费者，每张表为它
+      // 白付 ~9 token。所以两种写法都收：`[label]`（省 key）与 `[key,label]`（向后兼容 ——
+      // 既有 fixture 与用户会话回放里有大量两元组）。客户端补 `key ?? String(index)`。
+      { name: 'cols', kind: 'cols', min: 1, max: 8, required: true, sig: '[[label]] 或 [[key,label]] 1-8' },
       { name: 'rows', kind: 'rows', required: true, sig: '[[cell,…]] 每行长度 = len(cols)' },
       { name: 'sortable', kind: 'bool' },
       { name: 'filter', kind: 'bool' },
@@ -162,7 +178,10 @@ export const BLOCK_TYPES: readonly BlockTypeDef[] = [
       { name: 'title', kind: 'string' },
     ],
   },
-  { name: 'Tabs', children: 'tabs', props: [] },
+  // 空 Tabs = 一条什么都没有的页签条（§8「绝不空白」，与空 List 同一条纪律）。
+  // 为什么是 props_invalid 而不是 children_invalid：问题是「一个页签都没有」（容器空），
+  // 不是「给错了哪一种子节点」—— `["Tabs",{},"正文"]` 才是后者（W15-B2）。
+  { name: 'Tabs', children: 'tabs', props: [], check: tabsNotEmpty },
   { name: 'Tab', children: 'any', props: [{ name: 'label', kind: 'string', required: true }] },
   { name: 'Progress', children: 'none', props: [{ name: 'value', kind: 'range', min: 0, max: 100, required: true, sig: '0-100' }, { name: 'label', kind: 'string' }] },
   // ── S3：8 个交互原语（§3.2 的「输入」组）──────────────────────────────────
@@ -308,7 +327,10 @@ export const BLOCK_PRESETS: readonly BlockPresetDef[] = [
     name: 'LogTable',
     props: [
       { name: 'title', kind: 'string' },
-      { name: 'cols', kind: 'pairs', min: 1, max: 8, required: true, sig: '[[key,label]] 1-8' },
+      // cols 的 `key` **可选**（W15-S3）：排序/筛选/渲染全按下标，key 零消费者，每张表为它
+      // 白付 ~9 token。所以两种写法都收：`[label]`（省 key）与 `[key,label]`（向后兼容 ——
+      // 既有 fixture 与用户会话回放里有大量两元组）。客户端补 `key ?? String(index)`。
+      { name: 'cols', kind: 'cols', min: 1, max: 8, required: true, sig: '[[label]] 或 [[key,label]] 1-8' },
       { name: 'rows', kind: 'rows', required: true, sig: '[[cell,…]] 每行长度 = len(cols)' },
     ],
     check: tableRowsWidth,
@@ -350,10 +372,22 @@ export function blockSignature(name: string): string {
   return buildSignature(def.name, def.props)
 }
 
+/**
+ * 没有显式 `sig` 时按 kind 给一个人话签名（W15-S4，与 Go 的 `defaultSig` 逐字同源）。
+ *
+ * 为什么不能一律写 `string`：错误回教里 `sortable?: string` 会让模型把布尔写成 `"yes"` ——
+ * 签名是**教具**，写错了就是教错。范围同理（`0-100`，不是 `string`）。
+ */
+function defaultSig(p: BlockPropDef): string {
+  if (p.kind === 'bool') return 'true|false'
+  if (p.kind === 'range') return `${p.min ?? 0}-${p.max ?? 100}`
+  return 'string'
+}
+
 function buildSignature(owner: string, defs: readonly BlockPropDef[]): string {
   if (!defs.length) return `${owner} {}`
   const parts = defs.map((p) => {
-    const v = p.sig ?? (p.kind === 'enum' ? (p.values ?? []).join('|') : p.kind === 'int_enum' ? (p.ints ?? []).join('|') : 'string')
+    const v = p.sig ?? (p.kind === 'enum' ? (p.values ?? []).join('|') : p.kind === 'int_enum' ? (p.ints ?? []).join('|') : defaultSig(p))
     return `${p.name}${p.required ? '' : '?'}: ${v}`
   })
   return `${owner} { ${parts.join(', ')} }`
@@ -597,9 +631,11 @@ function walkNodeInner(
   const out: (BlockNode | string)[] = []
   for (const child of children) {
     if (typeof child === 'string') {
-      if (def && def.children === 'none') {
-        return fail('children_invalid', `${def.name} 是叶子，不接受子节点（收到 一段正文）；内容放进 props 里`)
-      }
+      // 字符串子节点 = 正文。none（叶子）与 tabs（只收 Tab）都必须拒 —— 过去 tabs 直接
+      // `out.push(child)`，于是 `["Tabs",{},"正文"]` 两端都 ACCEPT，views.tsx 的 flatMap
+      // 把字符串扔掉，读者看到空页签条、模型拿到「成功」（W15-B2）。
+      const rule = def && (def.children === 'none' || def.children === 'tabs') ? childrenRule(def, '一段正文') : null
+      if (rule) return rule
       out.push(child)
       continue
     }
@@ -610,6 +646,18 @@ function walkNodeInner(
     const r = walkNode(child, depth + 1, st)
     if (!r.ok) return r
     out.push(r.node)
+  }
+  // `children: 'text'` 的多段正文**join 成一个字符串**（W15-B2）：
+  //   · 不报错：多段正文是模型的自然写法（`["Alert",{},"第一段","第二段"]`），拒掉等于
+  //     把一句正确的话判成错；
+  //   · 不保留多段：渲染层只认一个正文槽位（`BlockTree` 的 `body`），过去取第一段、
+  //     其余静默消失。join 的分隔符是空行（markdown 的段落分界），Go 侧同一条契约。
+  // 只有「全部子节点都是正文」时才 join —— 宽容模式里混进块子节点时不动顺序。
+  if (def?.children === 'text') {
+    const texts = out.filter((c): c is string => typeof c === 'string')
+    if (texts.length > 1 && texts.length === out.length) {
+      return { ok: true, node: { type, props, children: [texts.join('\n\n')] } }
+    }
   }
   return { ok: true, node: { type, props, children: out } }
 }
@@ -781,6 +829,30 @@ function validatePropValue(owner: string, sig: string, pd: BlockPropDef, v: unkn
       }
       return null
     }
+    case 'cols': {
+      // 表头：`[label]` 或 `[key,label]`（key 可选，见 Table.cols 的注释）。
+      // 与 pairs 的差别只有一处：一元组合法，key 由客户端补成下标字符串。
+      if (!Array.isArray(v)) {
+        return fail('props_invalid', `${owner}.${pd.name} 必须是数组 [[label],…] 或 [[key,label],…]，收到 ${kindOf(v)}。签名：${sig}`)
+      }
+      const min = pd.min ?? 0
+      const max = pd.max ?? 0
+      if (v.length < min || (max > 0 && v.length > max)) {
+        return fail('props_invalid', `${owner}.${pd.name} 的项数必须在 ${min}-${max}，收到 ${v.length}。签名：${sig}`)
+      }
+      for (let i = 0; i < v.length; i++) {
+        const row = v[i]
+        if (!Array.isArray(row) || row.length < 1 || row.length > 2) {
+          return fail('props_invalid', `${owner}.${pd.name}[${i}] 必须是 [label] 或 [key,label]，收到 ${JSON.stringify(row)}。签名：${sig}`)
+        }
+        for (let j = 0; j < row.length; j++) {
+          if (typeof row[j] !== 'string') {
+            return fail('props_invalid', `${owner}.${pd.name}[${i}][${j}] 必须是字符串，收到 ${kindOf(row[j])}。签名：${sig}`)
+          }
+        }
+      }
+      return null
+    }
     case 'rows': {
       if (!Array.isArray(v)) {
         return fail('props_invalid', `${owner}.${pd.name} 必须是数组 [[cell,…],…]，收到 ${kindOf(v)}。签名：${sig}`)
@@ -890,6 +962,12 @@ function listNotEmpty(props: Record<string, unknown>, children: unknown[]): Bloc
   return fail('props_invalid', 'List 是空的：给 items:[[text,…]] 或字符串子节点（列表项）；空列表在屏幕上什么都不显示')
 }
 
+/** 空 Tabs = 一条什么都没有的页签条（§8「绝不空白」，与空 List 同一条纪律）。 */
+function tabsNotEmpty(_props: Record<string, unknown>, children: unknown[]): BlockFailure | null {
+  if (children.length > 0) return null
+  return fail('props_invalid', 'Tabs 是空的：至少给一个 ["Tab",{"label":"…"},内容]；空页签条在屏幕上只剩一条横线')
+}
+
 /** 整个块（类型 + props + 子策略）的校验 —— 渲染层逐块调用它来决定是否降级。 */
 export function validateBlockNode(node: BlockNode): BlockFailure | null {
   const def = blockTypeDef(node.type)
@@ -902,8 +980,12 @@ export function validateBlockNode(node: BlockNode): BlockFailure | null {
   if (cerr) return cerr
   for (const c of node.children) {
     if (typeof c === 'string') {
-      if (def.children === 'none') {
-        return fail('children_invalid', `${def.name} 是叶子，不接受子节点（收到 一段正文）；内容放进 props 里`)
+      // 字符串子节点 = 正文。哪些容器收它，与「收哪种块」是同一条策略（children）：
+      // none = 叶子、tabs = 只收 Tab，两者都必须拒（W15-B2：过去 tabs 把字符串子节点
+      // 当成「不是 Tab 的东西」直接放过，读者看到的是一条空页签条）。
+      if (def.children === 'none' || def.children === 'tabs') {
+        const rule = childrenRule(def, '一段正文')
+        if (rule) return rule
       }
       continue
     }

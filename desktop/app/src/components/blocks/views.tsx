@@ -17,16 +17,30 @@ import { CodeBlock, MarkdownImage } from '../markdown'
 import { useHostWorkspace } from '../../host/panels'
 
 /** 一行表格的窄化结果（校验已过；渲染只做防御性读取，不重写规则）。 */
-export type TableCols = [string, string][]
+export type TableCol = { key: string; label: string }
+export type TableCols = TableCol[]
 export type TableRows = string[][]
 
 /** >50 行才分页，每页 20 行（§3.2；阈值只在这里改）。 */
 export const TABLE_PAGINATE_OVER = 50
 export const TABLE_PAGE_SIZE = 20
 
+/**
+ * cols 窄化：`[label]` 或 `[key,label]` → `{key,label}`（W15-S3）。
+ *
+ * `key` 在 S2 里**零消费者**（排序/筛选/渲染全按下标），却让每张表为它白付 ~9 token。
+ * 现在它可选：省掉时用下标补（`key ?? String(index)`），两元组**继续收**（既有 fixture
+ * 与用户会话回放里有大量旧写法）。`key` 的唯一消费者是 `<th data-col>`：调试/探针与
+ * 「这一列是谁」的稳定标识 —— 它不参与排序与筛选，那是下标的活。
+ */
 export function narrowCols(v: unknown): TableCols {
   if (!Array.isArray(v)) return []
-  return v.filter((p): p is [string, string] => Array.isArray(p) && p.length === 2 && typeof p[0] === 'string' && typeof p[1] === 'string')
+  return v.flatMap((p, i): TableCol[] => {
+    if (!Array.isArray(p)) return []
+    if (p.length === 1 && typeof p[0] === 'string') return [{ key: String(i), label: p[0] }]
+    if (p.length === 2 && typeof p[0] === 'string' && typeof p[1] === 'string') return [{ key: p[0], label: p[1] }]
+    return []
+  })
 }
 
 export function narrowRows(v: unknown): TableRows {
@@ -73,18 +87,18 @@ export function TableView({ cols, rows, sortable, filter, caption, t }: TableVie
   const cur = Math.min(page, pages - 1)
   const shown = paginated ? sorted.slice(cur * TABLE_PAGE_SIZE, (cur + 1) * TABLE_PAGE_SIZE) : sorted
 
-  const header = (i: number, label: string) => {
+  const header = (i: number, { key, label }: TableCol) => {
     const active = sort && sort.col === i ? sort.dir : 0
     const ariaSort = active === 1 ? 'ascending' : active === -1 ? 'descending' : 'none'
     if (!sortable) {
       return (
-        <th key={i} scope="col" aria-sort={ariaSort}>
+        <th key={i} scope="col" data-col={key} aria-sort={ariaSort}>
           {label}
         </th>
       )
     }
     return (
-      <th key={i} scope="col" aria-sort={ariaSort}>
+      <th key={i} scope="col" data-col={key} aria-sort={ariaSort}>
         <button
           type="button"
           className="blk-th-btn"
@@ -122,7 +136,7 @@ export function TableView({ cols, rows, sortable, filter, caption, t }: TableVie
         <table className="blk-table">
           <caption className={caption ? 'blk-table-cap' : 'blk-table-cap blk-sr'}>{caption || t('blocks.table.caption')}</caption>
           <thead>
-            <tr>{cols.map(([, label], i) => header(i, label))}</tr>
+            <tr>{cols.map((col, i) => header(i, col))}</tr>
           </thead>
           <tbody>
             {shown.length ? (

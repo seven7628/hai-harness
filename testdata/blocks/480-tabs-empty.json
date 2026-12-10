@@ -1,0 +1,15 @@
+{
+  "name": "Tabs 一个页签都没有 → props_invalid",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "空页签条 = 屏幕上只剩一条横线（§8「绝不空白」，与 340 的空 List 同一条纪律）。为什么不是 children_invalid：问题是「一个页签都没有」（容器空），不是「给错了子节点」（W15-B2）",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Tabs",
+        {}
+      ]
+    ]
+  }
+}

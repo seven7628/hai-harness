@@ -127,6 +127,31 @@ try {
   bad(`覆盖度：${e.message}`)
 }
 
+// ── ①-c children:'text' 的多段正文：**join 成一段**，不是只画第一段（W15-B2）
+//
+// 为什么单独钉：fixture 只能表达「收不收」（`490-text-multi-paragraph.json` 是 accept），
+// 而这里要被抓住的缺陷是「收了但只画第一段」—— 那在验收 fixture 里是完全绿的。
+console.log("\nchildren:'text' 的多段正文（空行 join，不是取第一段）")
+try {
+  const r = spec.normalizeBlockTree([['Alert', { level: 'info' }, '第一段', '第二段']])
+  assert.ok(r.ok, `多段正文必须被接受：${r.message}`)
+  assert.deepEqual(r.nodes[0].children, ['第一段\n\n第二段'], '两段正文必须 join 成一个字符串（空行分隔）')
+  const one = spec.normalizeBlockTree([['Text', {}, '只有一段']])
+  assert.ok(one.ok && one.nodes[0].children.join() === '只有一段', '单段正文不受影响')
+  const empty = spec.normalizeBlockTree([['Text', {}]])
+  assert.ok(empty.ok && empty.nodes[0].children.length === 0, '没有正文的 Text 仍是空子节点（不凭空造空串）')
+  // Tabs 的两种病两种药：空页签条 = props_invalid；放正文 = children_invalid。
+  // strict = 工具调用路径（模型写的那一次）；宽容模式留给旧消息回放（见 §8）。
+  const emptyTabs = spec.normalizeBlockTree([['Tabs', {}]], { strict: true })
+  assert.equal(emptyTabs.ok ? 'ACCEPT' : emptyTabs.code, 'props_invalid', '空 Tabs 必须 props_invalid')
+  const textTabs = spec.normalizeBlockTree([['Tabs', {}, '正文']], { strict: true })
+  assert.equal(textTabs.ok ? 'ACCEPT' : textTabs.code, 'children_invalid', 'Tabs 里的字符串子节点必须 children_invalid')
+  assert.ok(!textTabs.ok && textTabs.message.includes('Tabs 只接受 Tab'), `文案必须点名「Tabs 只接受 Tab」：${textTabs.message}`)
+  ok("多段正文空行 join；空 Tabs → props_invalid；Tabs 放正文 → children_invalid（点名 Tabs 只接受 Tab）")
+} catch (e) {
+  bad(`多段正文 / Tabs 子节点：${e.message}`)
+}
+
 function collect(node, into) {
   into.add(node.type)
   for (const c of node.children) if (typeof c !== 'string') collect(c, into)
@@ -145,7 +170,7 @@ try {
     const got = spec.canonicalJson(spec.expandPresets(f.payload.blocks))
     const exp = spec.canonicalJson(f.expandsTo.blocks)
     assert.equal(got, exp, `${f.file}：预设展开结果与手写原语不是逐字节相同`)
-    ok(`${f.file}  展开 === 手写原语（${got.length} 字节）`)
+    ok(`${f.file}  展开 === 手写原语（${Buffer.byteLength(got, 'utf8')} 字节 / ${got.length} rune）`)
   }
   assert.ok(sugar >= 1, 'fixture 里必须有一条 expandsTo（预设糖的逐字节断言）')
   for (const name of spec.BLOCK_PRESET_NAMES) {
@@ -394,6 +419,15 @@ try {
   const h2 = probe.renderBlock('Heading', NODES.Heading, tZh, { body: '小节' })
   assert.ok(h2.startsWith('<h3') && h2.includes('aria-level="2"'), `Heading level=2 → <h3 aria-level="2">: ${rootTag(h2)}`)
   ok('Heading：DOM 标签低一档，aria-level 报真值（2 → <h3 aria-level="2">）')
+
+  // Table.cols 的 key **可选**（W15-S3）：一元组按列下标补 key，两元组原样用。
+  // 两种写法的分界线在 `data-col` 上（key 的唯一消费者），也是「key 从没被读过」的反证。
+  const tblOne = probe.renderBlock('Table', { type: 'Table', props: { cols: [['时间'], ['级别']], rows: [['09:12', 'ERROR']] }, children: [] }, tZh)
+  const tblTwo = probe.renderBlock('Table', { type: 'Table', props: { cols: [['ts', '时间']], rows: [['09:12']] }, children: [] }, tZh)
+  const colsOf = (html) => [...html.matchAll(/data-col="([^"]*)"/g)].map((m) => m[1])
+  assert.deepEqual(colsOf(tblOne), ['0', '1'], `一元组 cols 必须按列下标补 key：${colsOf(tblOne)}`)
+  assert.deepEqual(colsOf(tblTwo), ['ts'], `两元组 cols 的 key 必须原样用：${colsOf(tblTwo)}`)
+  ok('Table.cols：一元组补下标 key（0/1），两元组原样（ts）—— 两种写法都进 data-col')
 
   // Progress：role=progressbar + aria-valuenow/min/max（读屏念「42%」，不是「一根条」）。
   const prog = rootTag(probe.renderBlock('Progress', NODES.Progress, tZh))

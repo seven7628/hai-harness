@@ -1,6 +1,6 @@
 {
   "name": "日志表（LogTable 预设）",
-  "why": "6 列 × 4 行：老写法每行一个对象、每列一个 {key,label} 对象；**50% 对这种形状是结构性不可达**（实测 ~57%，见 baseline 的 S2 段）——阈值取 §10 的 60%",
+  "why": "6 列 × 4 行：老写法每行一个对象、每列一个 {key,label} 对象；**50% 对这种形状是结构性不可达**（实测 58.2%，见 baseline 的 S2 段）——阈值取 §10 的 60%",
   "maxRatio": 0.6,
   "payload": {
     "version": 1,
@@ -71,87 +71,6 @@
           ]
         }
       ]
-    ]
-  },
-  "nested": {
-    "version": 1,
-    "blocks": [
-      {
-        "type": "Card",
-        "props": {
-          "title": "错误日志"
-        },
-        "children": [
-          {
-            "type": "Table",
-            "props": {
-              "columns": [
-                {
-                  "key": "ts",
-                  "label": "时间"
-                },
-                {
-                  "key": "lv",
-                  "label": "级别"
-                },
-                {
-                  "key": "svc",
-                  "label": "服务"
-                },
-                {
-                  "key": "msg",
-                  "label": "信息"
-                },
-                {
-                  "key": "db",
-                  "label": "来源"
-                },
-                {
-                  "key": "trace",
-                  "label": "链路"
-                }
-              ],
-              "rows": [
-                {
-                  "ts": "09:12:03",
-                  "lv": "ERROR",
-                  "svc": "api",
-                  "msg": "timeout",
-                  "db": "db-01",
-                  "trace": "a1b2"
-                },
-                {
-                  "ts": "09:12:07",
-                  "lv": "WARN",
-                  "svc": "api",
-                  "msg": "slow query 1.8s",
-                  "db": "db-01",
-                  "trace": "c3d4"
-                },
-                {
-                  "ts": "09:13:41",
-                  "lv": "INFO",
-                  "svc": "worker",
-                  "msg": "retry ok",
-                  "db": "db-02",
-                  "trace": "e5f6"
-                },
-                {
-                  "ts": "09:15:02",
-                  "lv": "ERROR",
-                  "svc": "worker",
-                  "msg": "connection reset",
-                  "db": "db-02",
-                  "trace": "g7h8"
-                }
-              ],
-              "sortable": true,
-              "filter": true
-            },
-            "children": []
-          }
-        ]
-      }
     ]
   }
 }

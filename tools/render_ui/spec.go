@@ -124,6 +124,9 @@ var types = []typeDef{
 	{name: "Column", children: childrenAny, props: []propDef{
 		{name: "gap", kind: "enum", values: []string{"s", "m", "l"}, sig: "s|m|l"},
 	}},
+	// childrenText 收**任意数量的字符串子节点**，它们按文档顺序各是一段正文；
+	// 客户端（desktop/app 的 BlockTree）把它们用空行 join 成一条 markdown 再渲染 ——
+	// 过去只渲染第一段，其余静默消失（W15-B2）。校验层不改写文本（它只判收不收）。
 	{name: "Text", children: childrenText},
 	{name: "Heading", children: childrenText, props: []propDef{{name: "level", kind: "int_enum", ints: []int{2, 3, 4}, sig: "2|3|4"}}},
 	{name: "Badge", children: childrenText, props: []propDef{
@@ -143,7 +146,10 @@ var types = []typeDef{
 	}},
 	// ── S2 ────────────────────────────────────────────────────────────────
 	{name: "Table", children: childrenNone, props: []propDef{
-		{name: "cols", kind: "pairs", min: 1, max: 8, required: true, sig: "[[key,label]] 1-8"},
+		// cols 的 `key` **可选**（S2 复核 W15-S3）：排序/筛选/渲染全按下标，key 零消费者，
+		// 每张表为它白付 ~9 token。所以两种写法都收：`[label]`（省 key）与 `[key,label]`
+		//（向后兼容 —— 既有 fixture 与用户会话回放里有大量两元组）。
+		{name: "cols", kind: "cols", min: 1, max: 8, required: true, sig: "[[label]] 或 [[key,label]] 1-8"},
 		{name: "rows", kind: "rows", required: true, sig: "[[cell,…]] 每行长度 = len(cols)"},
 		{name: "sortable", kind: "bool"},
 		{name: "filter", kind: "bool"},
@@ -163,7 +169,7 @@ var types = []typeDef{
 		{name: "alt", kind: "string", required: true, sig: "string（必填，无障碍硬要求）"},
 		{name: "title", kind: "string"},
 	}},
-	{name: "Tabs", children: childrenTabs},
+	{name: "Tabs", children: childrenTabs, check: tabsNotEmpty},
 	{name: "Tab", children: childrenAny, props: []propDef{{name: "label", kind: "string", required: true}}},
 	{name: "Progress", children: childrenNone, props: []propDef{
 		{name: "value", kind: "range", min: 0, max: 100, required: true, sig: "0-100"},
@@ -285,7 +291,8 @@ var presets = []presetDef{
 	}, expand: expandKpiCard},
 	{name: "LogTable", props: []propDef{
 		{name: "title", kind: "string"},
-		{name: "cols", kind: "pairs", min: 1, max: 8, required: true, sig: "[[key,label]] 1-8"},
+		// 与 Table.cols 同一张表：预设展开后就是它，两处口径不能分叉。
+		{name: "cols", kind: "cols", min: 1, max: 8, required: true, sig: "[[label]] 或 [[key,label]] 1-8"},
 		{name: "rows", kind: "rows", required: true, sig: "[[cell,…]] 每行长度 = len(cols)"},
 	}, check: tableRowsWidth, expand: expandLogTable},
 	{name: "Compare", props: []propDef{
@@ -316,13 +323,29 @@ func presetOf(name string) (presetDef, bool) {
 	return presetDef{}, false
 }
 
+// defaultSig 没有显式 sig 时按 kind 给一个人话签名（W15-S4）。
+//
+// 为什么不能一律写 "string"：错误回教里 `sortable?: string` 会让模型把布尔写成
+// `"yes"` —— 签名是**教具**，写错了就是教错。范围同理：`value?: string` 会被读成
+// 「随便一个字符串」。TS 侧 buildSignature 用同一组兜底值（两端文案逐字同源）。
+func defaultSig(p propDef) string {
+	switch p.kind {
+	case "bool":
+		return "true|false"
+	case "range":
+		return fmt.Sprintf("%d-%d", p.min, p.max)
+	default:
+		return "string"
+	}
+}
+
 // buildSignature 签名字符串（错误回教只返**这一个**类型的签名，§6 的错误回教层）。
 func buildSignature(owner string, defs []propDef) string {
 	parts := make([]string, 0, len(defs))
 	for _, p := range defs {
 		v := p.sig
 		if v == "" {
-			v = "string"
+			v = defaultSig(p)
 		}
 		name := p.name
 		if !p.required {
@@ -519,7 +542,10 @@ func (w *walker) node(raw any, depth int) error {
 	}
 	for _, c := range children {
 		if _, ok := c.(string); ok {
-			if def.children == childrenNone {
+			// 字符串子节点 = 正文。哪些容器收它，与「收哪种块」是同一条策略（children）：
+			// none = 叶子、tabs = 只收 Tab，两者都必须拒（W15-B2：过去 tabs 直接 continue
+			// 掉了字符串，模型拿到「成功」、读者看到一条空页签条）。
+			if def.children == childrenNone || def.children == childrenTabs {
 				return def.textRule("一段正文")
 			}
 			continue
@@ -724,6 +750,27 @@ func validateProp(owner, sig string, pd propDef, v any) error {
 		if n := len(canonicalJSON(obj)); n > maxPayloadBytes {
 			return fail(CodePropsInvalid, "%s.%s 序列化后 %d 字节 > %d；把 payload 换成几个短键（长正文写进 Text 块）", owner, pd.name, n, maxPayloadBytes)
 		}
+	case "cols":
+		// 表头：`[label]` 或 `[key,label]`（key 可选，见 Table.cols 的注释）。
+		// 与 pairs 的差别只有一处：一元组合法，key 由客户端补成下标字符串。
+		defs, ok := v.([]any)
+		if !ok {
+			return fail(CodePropsInvalid, "%s.%s 必须是数组 [[label],…] 或 [[key,label],…]，收到 %s。签名：%s", owner, pd.name, jsonKind(v), sig)
+		}
+		if len(defs) < pd.min || (pd.max > 0 && len(defs) > pd.max) {
+			return fail(CodePropsInvalid, "%s.%s 的项数必须在 %d-%d，收到 %d。签名：%s", owner, pd.name, pd.min, pd.max, len(defs), sig)
+		}
+		for i, it := range defs {
+			row, ok := it.([]any)
+			if !ok || len(row) < 1 || len(row) > 2 {
+				return fail(CodePropsInvalid, "%s.%s[%d] 必须是 [label] 或 [key,label]，收到 %s。签名：%s", owner, pd.name, i, jsonText(it), sig)
+			}
+			for j, cell := range row {
+				if _, ok := cell.(string); !ok {
+					return fail(CodePropsInvalid, "%s.%s[%d][%d] 必须是字符串，收到 %s。签名：%s", owner, pd.name, i, j, jsonKind(cell), sig)
+				}
+			}
+		}
 	case "rows":
 		rows, ok := v.([]any)
 		if !ok {
@@ -837,6 +884,18 @@ func listNotEmpty(props map[string]any, children []any) error {
 		return nil
 	}
 	return fail(CodePropsInvalid, "List 是空的：给 items:[[text,…]] 或字符串子节点（列表项）；空列表在屏幕上什么都不显示")
+}
+
+// tabsNotEmpty 空 Tabs = 一条什么都没有的页签条（§8「绝不空白」，与空 List 同一条纪律）。
+//
+// 为什么是 props_invalid 而不是 children_invalid：问题是「一个页签都没有」（= 容器空），
+// 不是「给错了哪一种子节点」。`["Tabs",{},"正文"]` 才是后者（children_invalid）——
+// 两种病两种药，模型才知道该加 Tab 还是该改成 Text。
+func tabsNotEmpty(_ map[string]any, children []any) error {
+	if len(children) > 0 {
+		return nil
+	}
+	return fail(CodePropsInvalid, "Tabs 是空的：至少给一个 [\"Tab\",{\"label\":\"…\"},内容]；空页签条在屏幕上只剩一条横线")
 }
 
 // ─────────────────────────── 预设展开 ───────────────────────────

@@ -8,12 +8,105 @@
 // 估算公式：ASCII 字符 /4 + CJK 字符 ×1。仓里 agents 的兜底是 chars/4，对中文会低估 4 倍，
 // 所以这里单独数 CJK——我们的内容是中英混排，只按 chars/4 会把中文优化算成没收益。
 //
+// **本文件同时是 `testdata/blocks/scenarios/*.json` 的「嵌套 JSON 基线」唯一生成器**
+// （`verboseNestedBaseline`，2026-12 复核 W15-B1）。过去那三份 fixture 的 `nested` 是手抄的，
+// 叶子多写了 `"children":[]` —— 与本文件里 5 条编码的 `verboseNested` 口径不一致，
+// 于是分母虚胖（KPI 38.1% vs 真实 43.6%、日志表 56.9% vs 58.2%、合计 46.5% vs 48.7%）。
+// 现在基线由**同一个函数**从 payload 生成，`test:render-ui-budget` 直接 import 它：
+// 改基线形状只能改这里（fixture 里再出现手抄的 `nested` 会红）。估算函数也一并导出，
+// budget 脚本不再自己抄一份 `est`。
+//
 // 用法：cd desktop/app && node lab/measure-blocks-encoding.mjs
-const cjk = (s) => (s.match(/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/g) || []).length
-const est = (s) => {
+import { fileURLToPath } from 'node:url'
+import { resolve } from 'node:path'
+
+export const cjk = (s) => (s.match(/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/g) || []).length
+export const est = (s) => {
   const c = cjk(s)
   const ascii = s.length - c
   return Math.ceil(ascii / 4 + c)
+}
+
+// ─────────────────── 嵌套 JSON 基线（三个预算场景的唯一真源）───────────────────
+//
+// 形状 = 「模型不用预设时手写的对象形态」：Card 包一层、每行/每格一个对象、表头是
+// `{key,label}` 对象。**不写空 children**（叶子没有 children 就不出现这个键）——
+// 那不是模型会写的东西，多一个键就是分母虚胖一格。
+const stat = (label, value) => ({ type: 'Stat', props: { label, value } })
+
+/** KpiCard → Card>Row>n×Stat + Alert>Text。 */
+const nestedKpiCard = (p) => ({
+  type: 'Card',
+  props: { title: p.title, subtitle: p.subtitle },
+  children: [
+    { type: 'Row', props: { gap: 'm' }, children: (p.stats ?? []).map(([label, value]) => stat(label, value)) },
+    ...(p.alert ? [{ type: 'Alert', props: { level: p.alert[0] }, children: [{ type: 'Text', props: { md: p.alert[1] } }] }] : []),
+  ],
+})
+
+/** LogTable → Card>Table（表头 {key,label}、每行一个对象）。 */
+const nestedLogTable = (p) => {
+  const cols = p.cols ?? []
+  const rows = p.rows ?? []
+  return {
+    type: 'Card',
+    props: { title: p.title },
+    children: [
+      {
+        type: 'Table',
+        props: {
+          columns: cols.map(([key, label]) => ({ key, label })),
+          rows: rows.map((cells) => Object.fromEntries(cols.map(([key], i) => [key, cells[i]]))),
+          sortable: true,
+          filter: true,
+        },
+      },
+    ],
+  }
+}
+
+/** Compare → Card>Row>n×Column(Heading>Text + Text)。 */
+const nestedCompare = (p) => ({
+  type: 'Card',
+  props: { title: p.title },
+  children: [
+    {
+      type: 'Row',
+      props: {},
+      children: (p.items ?? []).map(([heading, md]) => ({
+        type: 'Column',
+        props: {},
+        children: [
+          { type: 'Heading', props: { level: 3 }, children: [{ type: 'Text', props: { md: heading } }] },
+          { type: 'Text', props: { md } },
+        ],
+      })),
+    },
+  ],
+})
+
+/** 预设名 → 基线生成器（新增预算场景时**只在这里加一行**）。 */
+export const NESTED_BASELINES = {
+  KpiCard: nestedKpiCard,
+  LogTable: nestedLogTable,
+  Compare: nestedCompare,
+}
+
+/**
+ * 一个预算场景的嵌套 JSON 基线（整条入参形态，`JSON.stringify` 后即可量 tokens）。
+ *
+ * `payload` 就是 fixture 里模型写的那一段（`{version, blocks}`）：基线从**同一份内容**生成，
+ * 所以「模型写法 vs 老写法」永远是同一批数据，不会因为抄错一个数字而差几个 token。
+ * 根不是已知预设时**抛错**（静默返回 null 会让比例变成 NaN，那比红更糟）。
+ */
+export function verboseNestedBaseline(payload) {
+  const root = payload?.blocks?.[0]
+  const name = Array.isArray(root) ? root[0] : root?.$ ?? root?.type
+  const build = NESTED_BASELINES[name]
+  if (!build) {
+    throw new Error(`没有 ${name} 的嵌套基线生成器（已知：${Object.keys(NESTED_BASELINES).join(' ')}）`)
+  }
+  return { version: 1, blocks: [build(root[1] ?? {})] }
 }
 
 // ── 场景 1：KPI 概览 + 告警 + 一个按钮 ─────────────────────────────────────────
@@ -122,5 +215,12 @@ for (const [name, s] of Object.entries({ S1, S2, S3 })) {
 }
 rows.sort((a, b) => a.scenario.localeCompare(b.scenario) || a.tokens - b.tokens)
 const pad = (s, n) => String(s).padEnd(n)
-console.log(pad('场景', 6) + pad('编码', 16) + pad('chars', 7) + pad('bytes', 7) + pad('tokens', 8) + 'vs 嵌套 JSON')
-for (const r of rows) console.log(pad(r.scenario, 6) + pad(r.encoding, 16) + pad(r.chars, 7) + pad(r.bytes, 7) + pad(r.tokens, 8) + r.vsNested)
+
+/** 被 import 时（budget 脚本取生成器）只导出，不打印。 */
+function main() {
+  console.log(pad('场景', 6) + pad('编码', 16) + pad('chars', 7) + pad('bytes', 7) + pad('tokens', 8) + 'vs 嵌套 JSON')
+  for (const r of rows) console.log(pad(r.scenario, 6) + pad(r.encoding, 16) + pad(r.chars, 7) + pad(r.bytes, 7) + pad(r.tokens, 8) + r.vsNested)
+}
+
+const invokedDirectly = process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])
+if (invokedDirectly) main()
