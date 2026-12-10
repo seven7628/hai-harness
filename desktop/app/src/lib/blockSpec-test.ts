@@ -17,6 +17,7 @@ import {
   canonicalJson,
   deriveBlockTreeId,
   normalizeBlockTree,
+  parsePartialBlockTree,
   validateRenderUiArgs,
 } from './blockSpec'
 
@@ -220,4 +221,100 @@ test('预设只是糖：展开结果与手写原语逐字节相同（canonicalJs
   const bad = validateRenderUiArgs({ version: 1, blocks: [['KpiCard', { stats: 'x' }]] })
   assert.equal(bad.ok, false)
   if (!bad.ok) assert.match(bad.message, /KpiCard\.stats/)
+})
+
+// ─────────────────────────── S5：流式部分解析 ───────────────────────────
+
+/** 40 节点的固定树（与 lab/perf-blocks-probe 同一个形状）：13 个顶层根 + 27 个后代。 */
+const TREE40 = {
+  version: 1,
+  blocks: [
+    ['Card', { title: '40 节点基线' },
+      ['Row', {}, ['KeyValue', { items: [['QPS', '6120']] }], ['Alert', { level: 'info' }, '第 1 行']]],
+    ...Array.from({ length: 12 }, (_, i) => [
+      'Row', {},
+      ['KeyValue', { items: [['QPS', String(6121 + i)]] }],
+      ['Alert', { level: 'info' }, `第 ${i + 2} 行`],
+    ]),
+  ],
+}
+
+test('parsePartialBlockTree：闭合后与一次性解析**逐字节相同**（流式态 ≠ 终态就是闪烁）', () => {
+  const text = JSON.stringify(TREE40)
+  const one = normalizeBlockTree(TREE40.blocks, { strict: false })
+  assert.ok(one.ok)
+  const part = parsePartialBlockTree(text)
+  assert.equal(part.closed, true, '整段文本已经是一个合法 JSON')
+  assert.equal(part.tailIncomplete, false, '数组已闭合：尾部不该再留骨架')
+  assert.equal(part.complete, 13)
+  if (!one.ok) return
+  // 逐字节：canonicalJson 与 JSON.stringify 都要相等（后者是 DOM props 的来源）。
+  assert.equal(canonicalJson(part.nodes), canonicalJson(one.nodes))
+  assert.equal(JSON.stringify(part.nodes), JSON.stringify(one.nodes))
+  assert.equal(part.nodes.length, one.nodes.length)
+})
+
+test('parsePartialBlockTree：**任意字节边界**切出来的前缀都是终态的逐字节前缀', () => {
+  const text = JSON.stringify(TREE40)
+  const one = normalizeBlockTree(TREE40.blocks, { strict: false })
+  assert.ok(one.ok)
+  // 根对象是紧凑 JSON 且 blocks 是最后一个键：倒数第二个字符就是数组的收尾 `]`。
+  assert.ok(text.endsWith(']}'))
+  const arrClose = text.length - 2
+  let sawPartial = 0
+  for (let cut = 0; cut < text.length; cut++) {
+    const p = parsePartialBlockTree(text.slice(0, cut))
+    assert.equal(p.closed, false, `cut=${cut} 不该被当成闭合`)
+    assert.ok(p.nodes.length <= 13)
+    // 前缀性质：画出来的每一块都必须与终态同位置的那一块逐字节相同。
+    assert.equal(JSON.stringify(p.nodes), JSON.stringify(one.nodes.slice(0, p.nodes.length)), `cut=${cut} 的前缀与终态不一致`)
+    // 尾部骨架的判据只看**数组有没有闭合**（不是「13 个根齐了」：数组还开着就还能再来一个）。
+    if (cut > arrClose) assert.equal(p.tailIncomplete, false, `cut=${cut}：数组已闭合，不该再有骨架`)
+    else assert.equal(p.tailIncomplete, true, `cut=${cut}：数组还开着，必须有骨架`)
+    if (p.nodes.length > 0 && p.nodes.length < 13) sawPartial += 1
+  }
+  assert.ok(sawPartial > 100, `大多数切点应该已经能画出「部分」块树（实得 ${sawPartial}）`)
+})
+
+test('parsePartialBlockTree：半截元素不画（末尾一个不完整的元组 = 骨架，不是猜出来的块）', () => {
+  const text = '{"version":1,"blocks":[["Card",{"title":"A"}],["Row",{},["KeyValue",{"items":[["QP'
+  const p = parsePartialBlockTree(text)
+  assert.equal(p.closed, false)
+  assert.equal(p.tailIncomplete, true)
+  assert.equal(p.nodes.length, 1, '第一个元组已闭合 → 先画它；第二个只有半截') 
+  assert.equal(p.nodes[0]?.type, 'Card')
+})
+
+test('parsePartialBlockTree：扫描器认得出 \\" 不是字符串结束', () => {
+  // 正文里有一个转义的引号：整段仍然是一个完整元组（1 个节点，title 原样）。
+  const text = '{"version":1,"blocks":[["Alert",{"title":"a\\"b"}, "正文"]]}'
+  const p = parsePartialBlockTree(text)
+  assert.equal(p.closed, true)
+  assert.equal(p.nodes.length, 1, '把 \\" 当结束就会把这一块当成坏元组丢掉')
+  assert.equal((p.nodes[0]?.props as { title?: string }).title, 'a"b')
+  // 同一个字符串**没写完**（转义引号之后文本断了）：既不能认成闭合，也不能画出半截元素。
+  const cut = text.slice(0, text.indexOf('b"') + 1)
+  const q = parsePartialBlockTree(cut)
+  assert.equal(q.closed, false)
+  assert.equal(q.nodes.length, 0)
+  assert.equal(q.tailIncomplete, true)
+})
+
+test('parsePartialBlockTree：没到 blocks 数组 / 空文本 / 裸数组 —— 三种宽容形态', () => {
+  assert.deepEqual(parsePartialBlockTree(''), { nodes: [], tailIncomplete: true, complete: 0, closed: false })
+  assert.deepEqual(parsePartialBlockTree('{"vers'), { nodes: [], tailIncomplete: true, complete: 0, closed: false })
+  assert.equal(parsePartialBlockTree('{"version":1,"blocks":[]}').nodes.length, 0)
+  const bare = parsePartialBlockTree('[["Divider"]]')
+  assert.equal(bare.closed, true)
+  assert.equal(bare.nodes[0]?.type, 'Divider')
+})
+
+test('parsePartialBlockTree：number 读到文本末尾算不完整（12 → 128 的经典坑）', () => {
+  const p = parsePartialBlockTree('{"version":1,"blocks":[["Progress",{"value":4')
+  assert.equal(p.nodes.length, 0)
+  assert.equal(p.tailIncomplete, true)
+  const q = parsePartialBlockTree('{"version":1,"blocks":[["Progress",{"value":42}]]')
+  assert.equal(q.nodes.length, 1)
+  assert.equal(q.closed, false, '根对象还没闭合')
+  assert.equal(q.tailIncomplete, false, 'blocks 数组已闭合 → 尾部没有骨架')
 })

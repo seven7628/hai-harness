@@ -2578,6 +2578,9 @@ const zh: Record<string, string> = {
   'blocks.fallback': '（这一块降级为纯文本，其余照常）',
   'blocks.readonly': '只读面：此界面只在会话正文里渲染（子智能体转录 / 任务结果 / 文件预览显示原文）',
   'blocks.badFormat': '块树格式有误',
+  // S5 流式按块渲染：已完整的节点先画，尾部那一块还在长（骨架而不是「格式有误」）。
+  'blocks.streaming': '正在生成下一块…',
+  'blocks.streamingHint': '已完成的块先显示；点按要等这一棵画完',
   // 读屏文案（registry 的 a11y 用它；英文 locale 下不许再念中文 —— 见 scripts/test-block-spec.mjs）
   'blocks.a11y.row': '并排',
   'blocks.a11y.column': '堆叠',
@@ -5131,6 +5134,8 @@ const en: Record<string, string> = {
   'blocks.fallback': '(this block fell back to plain text; the rest still renders)',
   'blocks.readonly': 'Read-only surface: this UI renders in the session transcript only (sub-agent transcripts / task results / file previews show the raw JSON)',
   'blocks.badFormat': 'Malformed block tree',
+  'blocks.streaming': 'Generating the next block…',
+  'blocks.streamingHint': 'Finished blocks render first; controls unlock when the tree settles',
   // Screen-reader strings (registry's a11y) — never CJK in the en locale.
   'blocks.a11y.row': 'side by side',
   'blocks.a11y.column': 'stacked',

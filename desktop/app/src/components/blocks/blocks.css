@@ -979,3 +979,26 @@
 .blk-slider:disabled {
   cursor: not-allowed;
 }
+/* ── 流式：尾部骨架（S5） ────────────────────────────────────────────────
+ * 未闭合的尾部**一个块**（不是每个 token 一个占位）：读者看到的语义是「这一棵还没画完」，
+ * 而不是「有二十个块在排队」。与 `::hai-ui` 的 .w-skeleton 同一形态（虚线 + --paper-2），
+ * 所以两条通道的等待态在屏幕上是同一个东西 —— 读者不用学第二套语言。
+ * 只在流式态出现；落定后由终态渲染整棵树，这块骨架随之消失。 */
+.blk-skeleton {
+  margin-top: 8px;
+  padding: 12px 14px;
+  min-height: 56px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--paper-2);
+  border: 1px dashed var(--ink-line);
+  border-radius: var(--radius);
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.blk-skeleton-hint {
+  color: var(--ink-3);
+  font-size: 11px;
+}

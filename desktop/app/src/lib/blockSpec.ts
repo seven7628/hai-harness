@@ -550,6 +550,201 @@ export function normalizeBlockTree(raw: unknown, opts: { strict?: boolean } = {}
   return { ok: true, nodes, stats: { nodes: state.nodes, types: state.types } }
 }
 
+// ─────────────────────────── 流式：宽容的部分解析（S5） ───────────────────────────
+
+/** `parsePartialBlockTree` 的结果。 */
+export interface PartialBlockTree {
+  /** 已完整、且能通过**宽容**规范化的节点前缀（与一次性解析的结果同源，见下面的不变量）。 */
+  nodes: BlockNode[]
+  /** 尾部还有没写完的块（渲染层在树后面补一块骨架；数组已闭合时是 false）。 */
+  tailIncomplete: boolean
+  /** 已完整的顶层元素个数（0 = 还一个都没写完）。 */
+  complete: number
+  /** 整段文本已经是一个合法 JSON（调用方可以直接走严格路径；这里不替它做这个决定）。 */
+  closed: boolean
+}
+
+/**
+ * 宽容的部分解析：`render_ui` 的 args 文本还在长的时候，把**已经完整的顶层元组**先交出来。
+ *
+ * 为什么需要它（S5）：未闭合的文本以前只有两条路 —— 整块骨架（读者等）或整块报错
+ * （"格式有误"）。40 个节点的树在最后一个字节到达时一次性出现，屏幕上的表现是「跳一下」，
+ * 而前面 99% 的时间什么都没画。按**块**解析（不是按 token）就能让已完整的节点先出现。
+ *
+ * 三条纪律：
+ *   1. **不碰严格校验器**。这里不产生新的错误码、不判断 version、不做任何「纠错」——
+ *      它只做一件机械的事：找到 `blocks` 数组里已经闭合的元素，把它们作为**前缀**交给
+ *      `normalizeBlockTree(…, {strict:false})`。终态（`closed`）的解析路径一个字都没变。
+ *   2. **前缀不是重新解释**：返回的 nodes 来自对「同一批元素」的一次规范化调用，所以
+ *      `closed === true` 时与 `normalizeBlockTree(JSON.parse(text).blocks)` **逐字节相同**
+ *      （`canonicalJson` 可比较；`blockSpec-test.ts` 与 `test:render-ui-perf` 都钉这条）。
+ *      逐字节相同是硬要求：流式态与终态不一致 = 块树在闭合的一瞬间重挂/闪烁。
+ *   3. **不完整就停在那一个元素之前**（多一个不完整元组不画，也不去猜缺了什么）。
+ *
+ * 上限口径：前缀元素数可能少于终态，所以「节点数/字节数」这两条树级上限在前缀上只会更宽松
+ * —— 不会出现「流式拒了、终态接受」。反过来如果前缀本身就不合法（元素里真有坏元组），
+ * 从尾部往回退，直到剩下的前缀能过；终态的报错路径照旧。
+ */
+export function parsePartialBlockTree(text: string): PartialBlockTree {
+  const src = typeof text === 'string' ? text : ''
+  const closed = isCompleteJson(src)
+  const empty: PartialBlockTree = { nodes: [], tailIncomplete: true, complete: 0, closed }
+  const arrStart = findBlocksArray(src)
+  if (arrStart < 0) return empty
+  const walked = walkCompleteElements(src, arrStart)
+  if (!walked.items.length) return { ...empty, tailIncomplete: walked.open }
+  const raw: unknown[] = []
+  for (const item of walked.items) {
+    try {
+      raw.push(JSON.parse(item))
+    } catch {
+      // 扫描器只切「括号/引号都闭合」的片段，正常到不了这里；真到了就把它当尾部。
+      break
+    }
+  }
+  if (!raw.length) return { ...empty, tailIncomplete: true }
+  for (let n = raw.length; n > 0; n--) {
+    const r = normalizeBlockTree(raw.slice(0, n), { strict: false })
+    if (r.ok) return { nodes: r.nodes, tailIncomplete: walked.open || n < walked.items.length, complete: n, closed }
+  }
+  return { ...empty, tailIncomplete: true }
+}
+
+function isCompleteJson(text: string): boolean {
+  if (!text.trim()) return false
+  try {
+    JSON.parse(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const isWs = (c: string): boolean => c === ' ' || c === '\n' || c === '\r' || c === '\t'
+const skipWs = (s: string, i: number): number => {
+  while (i < s.length && isWs(s[i])) i++
+  return i
+}
+
+/**
+ * 找到 `blocks` 数组（或裸数组）的 `[` 下标；找不到返回 -1。
+ *
+ * 只认「根对象里第一个名叫 blocks 的键」：tool args 的形状是 `{"version":1,"blocks":[…]}`，
+ * 但扫描器不依赖键序 —— 逐键走一遍，遇到 blocks 就返回**它的值的位置**（哪怕值还没闭合）。
+ */
+function findBlocksArray(s: string): number {
+  let i = skipWs(s, 0)
+  if (s[i] === '[') return i // 宽容：整段就是 blocks 数组
+  if (s[i] !== '{') return -1
+  i = skipWs(s, i + 1)
+  if (s[i] === '}') return -1
+  for (;;) {
+    i = skipWs(s, i)
+    if (s[i] !== '"') return -1
+    const keyEnd = scanString(s, i)
+    if (keyEnd < 0) return -1
+    const key = JSON.parse(s.slice(i, keyEnd)) as unknown
+    i = skipWs(s, keyEnd)
+    if (s[i] !== ':') return -1
+    i = skipWs(s, i + 1)
+    if (key === 'blocks' && s[i] === '[') return i
+    const valEnd = scanValue(s, i)
+    if (valEnd < 0) return -1
+    i = skipWs(s, valEnd)
+    if (s[i] === ',') {
+      i++
+      continue
+    }
+    return -1
+  }
+}
+
+/** 逐个切出数组里**已经闭合**的顶层元素（原文片段，交给 JSON.parse 再验一次）。 */
+function walkCompleteElements(s: string, arrStart: number): { items: string[]; open: boolean } {
+  const items: string[] = []
+  let i = skipWs(s, arrStart + 1)
+  if (s[i] === ']') return { items, open: false }
+  for (;;) {
+    const end = scanValue(s, i)
+    if (end < 0) return { items, open: true }
+    items.push(s.slice(i, end))
+    i = skipWs(s, end)
+    if (s[i] === ',') {
+      i = skipWs(s, i + 1)
+      continue
+    }
+    if (s[i] === ']') return { items, open: false }
+    // 既不是逗号也不是收尾 = 文本在这里断了（或者尾随了不认识的东西）→ 尾部未完成。
+    return { items, open: true }
+  }
+}
+
+/** 从 i 开始扫一个 JSON 值，返回结束下标（不含）；**不完整返回 -1**（绝不猜）。 */
+function scanValue(s: string, i: number): number {
+  const c = s[i]
+  if (c === '"') return scanString(s, i)
+  if (c === '{' || c === '[') return scanContainer(s, i)
+  if (c === 't') return s.startsWith('true', i) ? i + 4 : -1
+  if (c === 'f') return s.startsWith('false', i) ? i + 5 : -1
+  if (c === 'n') return s.startsWith('null', i) ? i + 4 : -1
+  if (c === '-' || (c >= '0' && c <= '9')) return scanNumber(s, i)
+  return -1
+}
+
+/** 字符串字面量：`"` 到下一个未转义的 `"`；没闭合返回 -1。 */
+function scanString(s: string, i: number): number {
+  if (s[i] !== '"') return -1
+  for (let j = i + 1; j < s.length; j++) {
+    const c = s[j]
+    if (c === '\\') {
+      j++ // 跳过被转义的字符（\" \\ \uXXXX 都从下一个字符继续扫）
+      continue
+    }
+    if (c === '"') return j + 1
+  }
+  return -1
+}
+
+/** 数组/对象：括号配平（字符串里的括号不算），闭合返回下标；没闭合返回 -1。 */
+function scanContainer(s: string, i: number): number {
+  let depth = 0
+  for (let j = i; j < s.length; j++) {
+    const c = s[j]
+    if (c === '"') {
+      const end = scanString(s, j)
+      if (end < 0) return -1
+      j = end - 1
+      continue
+    }
+    if (c === '{' || c === '[') depth++
+    else if (c === '}' || c === ']') {
+      depth--
+      if (depth === 0) return j + 1
+      if (depth < 0) return -1
+    }
+  }
+  return -1
+}
+
+/** 数字：读到「不再是数字字符」为止。**读到文本末尾时算不完整**（下一块可能还有数字）。 */
+function scanNumber(s: string, i: number): number {
+  let j = i
+  if (s[j] === '-') j++
+  while (j < s.length && s[j] >= '0' && s[j] <= '9') j++
+  if (s[j] === '.') {
+    j++
+    while (j < s.length && s[j] >= '0' && s[j] <= '9') j++
+  }
+  if (s[j] === 'e' || s[j] === 'E') {
+    j++
+    if (s[j] === '+' || s[j] === '-') j++
+    while (j < s.length && s[j] >= '0' && s[j] <= '9') j++
+  }
+  // 数字在末尾：无法确认它已经写完（可能是 12 → 128），按不完整处理。
+  if (j >= s.length) return -1
+  return j
+}
+
 type NodeResult = BlockFailure | { ok: true; node: BlockNode }
 
 function walkNode(raw: unknown, depth: number, st: WalkState): NodeResult {

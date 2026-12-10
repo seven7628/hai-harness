@@ -192,7 +192,16 @@ export const BlockTree = memo(function BlockTree({ nodes, treeId, interactive = 
   )
   return (
     <BlockTreeContext.Provider value={ctx}>
-      <div className="blk-tree" data-block-tree={treeId ?? ''} data-interactive={live ? '' : undefined} ref={rootRef as React.RefObject<HTMLDivElement>}>
+      <div
+        className="blk-tree"
+        data-block-tree={treeId ?? ''}
+        /* 稳定身份（= 消息块 id，**不随内容变**）：探针/回归用它数「这棵树有没有被卸载重建」。
+           与 `data-block-tree` 分工：那个是内容寻址的实例 id（动作消息的 ui_id，内容变了就该变），
+           这个只回答「还是不是同一棵树」。没有 blockId 时退到实例 id（仍是稳定的那一个）。 */
+        data-block-tree-id={blockId ?? treeId ?? ''}
+        data-interactive={live ? '' : undefined}
+        ref={rootRef as React.RefObject<HTMLDivElement>}
+      >
         <BlockChildren nodes={nodes} />
       </div>
     </BlockTreeContext.Provider>
