@@ -66,6 +66,34 @@ export function WidgetBlock({
 
   const opts = useMemo(() => optionsOf(spec), [spec])
   const fields = useMemo(() => fieldsOf(spec), [spec])
+  /* 已回答的**投影**（审计 F2）：`answered.data` 是唯一持久事实（协议 §6 的会话记录），
+     choice:`option` / multi:`options` / confirm:`ok`。把它投影成「哪几项被读者发出去过」，
+     选项行与确认按钮据此画**持久**标记 —— 不是本地 state，所以重挂/刷新后仍在。
+     老消息里声明可能已被压缩掉，只剩 `label/labels`：按标签反查一次 id（绝不因此丢标记）。 */
+  const answeredIds = useMemo(() => {
+    const data = (answered?.data && typeof answered.data === 'object' ? answered.data : {}) as Record<string, unknown>
+    const out: string[] = []
+    if (typeof data.option === 'string') out.push(data.option)
+    if (Array.isArray(data.options)) for (const v of data.options) if (typeof v === 'string') out.push(v)
+    // id 与当前声明对不上（声明被压缩掉/重生成成别的 id）时不算命中，走下面的 label 反查 ——
+    // 「标记不出来」比「按标签猜错了」更容易被当成 bug。
+    const known = out.filter((id) => opts.some((o) => o.id === id))
+    if (known.length) return known
+    const labels = Array.isArray(data.labels)
+      ? data.labels.filter((v): v is string => typeof v === 'string')
+      : typeof data.label === 'string' ? [data.label] : []
+    const byLabel: string[] = []
+    for (const l of labels) {
+      const hit = opts.find((o) => o.label === l)
+      if (hit) byLabel.push(hit.id)
+    }
+    return byLabel
+  }, [answered, opts])
+  /* confirm 的已回答同样要回显：`{ok:true}` / `{ok:false,reason}` 决定是哪一颗按钮。 */
+  const answeredPick = useMemo((): 'ok' | 'no' | null => {
+    const data = (answered?.data && typeof answered.data === 'object' ? answered.data : {}) as Record<string, unknown>
+    return data.ok === true ? 'ok' : data.ok === false ? 'no' : null
+  }, [answered])
   // 单选上限/下限只对 multi 有意义（校验层已保证 min<=max<=n）。
   const min = spec.kind === 'multi' ? (typeof spec.spec.min === 'number' ? spec.spec.min : 1) : 1
   const max = spec.kind === 'multi' ? (typeof spec.spec.max === 'number' ? spec.spec.max : opts.length) : 1
@@ -209,6 +237,7 @@ export function WidgetBlock({
           options={opts}
           {...(spec.kind === 'multi' ? { multi: true } : {})}
           selected={picked}
+          answered={answeredIds}
           disabled={locked}
           ariaLabel={spec.question}
           onChange={(ids) => {
@@ -226,6 +255,7 @@ export function WidgetBlock({
           {...(spec.spec.danger === true ? { danger: true } : {})}
           {...(spec.spec.reason === true ? { reason: true } : {})}
           pick={confirmPick}
+          answeredPick={answeredPick}
           reasonText={reason}
           disabled={locked || hostMode}
           // 一次点击就是一次动作；理由在上方常驻可填（见 pickConfirm）。
@@ -292,7 +322,7 @@ export function WidgetBlock({
           value={text}
           disabled={locked}
           maxLength={500}
-          placeholder={t('widget.textPlaceholder')}
+          placeholder={t('widget.textPlaceholderFor').replace('{label}', submitLabel)}
           aria-label={spec.question}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => {

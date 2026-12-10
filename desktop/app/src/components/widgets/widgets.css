@@ -86,9 +86,15 @@
   box-shadow: inset 0 0 0 1px var(--accent-solid);
 }
 
+/* 禁用**不靠 opacity**（审计 F3 的同一条口径）：整块半透明会把文字色一起洗白，
+   而「已回答」的那一行恰恰必须保持正文对比度。禁用只收 cursor + hover。 */
 .w-opt:disabled {
   cursor: default;
-  opacity: 0.62;
+}
+/* 锁住的**未选**项退到次要色（--ink-2，浅色 7.09:1 / 深色 8.79:1，仍 ≥4.5）；
+   已选/已回答的那一行保持 --ink（见下）。 */
+.w-opt:disabled:not([aria-checked='true']) {
+  color: var(--ink-2);
 }
 
 .w-opt:focus-visible,
@@ -121,6 +127,32 @@
   border-color: var(--accent-solid);
   background: var(--accent-solid);
   box-shadow: inset 0 0 0 2px var(--paper-3);
+}
+
+/* ── 「已回答」留痕（审计 F2）──────────────────────────────────────────────
+ * 此前 answered 只把交互锁住 + 挂一枚「已发送」徽标，选项行仍是全空圈：读者看不出自己发的是
+ * 哪一条（答案只在下面那枚 chip 里）。现在把 answered.data 投影成**选中态**：
+ *   ① 圈内实心（继承 aria-checked='true' 的 .w-mark 规则）② 标签加粗 ③ 行尾「你选的」。
+ * 颜色不是唯一编码（AGENTS §3）：②③ 两条不依赖颜色。
+ */
+.w-opt[data-answered='1'] {
+  border-color: var(--accent-solid);
+  box-shadow: inset 0 0 0 1px var(--accent-solid);
+  background: color-mix(in srgb, var(--accent-solid) 8%, var(--paper-3));
+  cursor: default;
+}
+
+.w-opt[data-answered='1'] .w-opt-lab {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.w-opt-ans {
+  flex: 0 0 auto;
+  margin-left: 8px;
+  font-size: 12px;
+  color: var(--ink-2);
+  white-space: nowrap;
 }
 
 .w-opt-body {
@@ -224,14 +256,33 @@
   border-color: var(--accent-hover, var(--accent-solid));
 }
 
+/* 危险动作（审计 F7）：危险的是**那件事**，不是安全项。
+ *   危险 = crimson 语义（描边 + 淡底 + 加粗文字），不再是 accent 实心主 CTA；
+ *   安全 = 中性 ghost（.w-btn 本身）。
+ * 文字色用「crimson 与 --ink 混」而不是直接用 --crimson：后者在浅色上只有 3.91:1
+ *（审计 F6 的同一条：状态色是为描边/圆点选的，不是为 13px 正文选的）。 */
 .w-btn.danger {
-  border-color: var(--crimson, var(--ink-line));
-  color: var(--crimson, var(--ink));
+  border-color: color-mix(in srgb, var(--crimson) 62%, var(--ink));
+  color: color-mix(in srgb, var(--crimson) 62%, var(--ink));
+  background: color-mix(in srgb, var(--crimson) 10%, var(--paper-2));
+  font-weight: 600;
 }
 
+.w-btn.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--crimson) 16%, var(--paper-2));
+}
+
+/* 禁用态**不整块半透明**（审计 F3：opacity:.5 让默认主按钮掉到 2.20:1 / 3.10:1，
+   而「还没选」正是每个 choice 的初始态）。改成中性的未选态：底色退到 --paper-3、
+   边框 --ink-line、正文保持 --ink —— 读者一眼看出「还不能按」，但字仍然是正的。 */
 .w-btn:disabled {
-  opacity: 0.5;
   cursor: default;
+}
+
+.w-btn.primary:disabled {
+  background: var(--paper-3);
+  border-color: var(--ink-line);
+  color: var(--ink);
 }
 
 /* 流式中骨架：高度固定，落定后换成真组件时不跳。 */

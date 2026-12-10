@@ -165,6 +165,7 @@
     "e2e:composer-quote": "node e2e/verify_composer_quote.mjs",
     "e2e:hai-ui": "node e2e/verify_hai_ui.mjs",
     "e2e:blocks": "node e2e/verify_blocks.mjs",
+    "e2e:skin-blocks": "node e2e/verify_skin_blocks.mjs",
     "e2e:agent-session": "node e2e/verify_agent_session_electron.mjs",
     "e2e:agent-run": "node e2e/verify_agent_run_electron.mjs",
     "e2e:plugin-entries": "node e2e/verify_plugin_entries.mjs",
