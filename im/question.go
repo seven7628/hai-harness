@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/seven7628/hai-harness/events"
 )
@@ -190,6 +191,127 @@ func questionFallback(ev *events.AskUserQuestion, reason string) OutMessage {
 // 再被处理」—— 用户点了没反应，还以为是网络问题。收起按钮本身就是一次明确的答复。
 func QuestionResolvedCard(text string) OutMessage {
 	return OutMessage{Kind: KindCard, Card: &Card{Title: questionMsgs[LangZH].Title, Body: text}}
+}
+
+// QuestionLedger 一批提问的幂等账本：questionID → 已提交的选项 label。
+//
+// 为什么放在 im 层（而不是各宿主自己的 map）：**「接不接受这次作答」和「卡片上写什么回执」
+// 是同一个事实**。拆成两份，就会出现「卡片写着已选：A、服务端又收了一次 B」；id 也一样 ——
+// 重复点击要回答的「已经回答过：<label>」必须来自那次真正被接受的作答，而不是第二次点击。
+//
+// 锁：内部自带（bridge 在自己的锁下调用也安全；账本从不回调，不会形成锁环）。
+type QuestionLedger struct {
+	mu      sync.Mutex
+	answers map[string]string // questionID → label
+}
+
+// NewQuestionLedger 创建空账本。
+func NewQuestionLedger() *QuestionLedger {
+	return &QuestionLedger{answers: make(map[string]string)}
+}
+
+// Claim 认领一次作答：accepted=true 表示这次作答为准（调用方去提交给会话）；
+// accepted=false 表示这题已经答过，previous 是**当时**选的 label（空 = 没记住文案）。
+// 并发双击只有一个能 accepted（这是"绝不重复作答"的唯一闸门）。
+func (l *QuestionLedger) Claim(questionID, label string) (accepted bool, previous string) {
+	if l == nil {
+		return true, "" // 未初始化视为不设防：宁可重复提交也不许把作答丢掉
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.answers == nil {
+		l.answers = make(map[string]string)
+	}
+	if prev, ok := l.answers[questionID]; ok {
+		return false, prev
+	}
+	l.answers[questionID] = label
+	return true, ""
+}
+
+// Answer 查这题已提交的 label（第二个返回值 = 是否已答）。
+func (l *QuestionLedger) Answer(questionID string) (label string, answered bool) {
+	if l == nil {
+		return "", false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	label, answered = l.answers[questionID]
+	return label, answered
+}
+
+// Rollback 撤销认领（作答没生效时用：让用户可以再点一次，而不是把这张卡判死）。
+func (l *QuestionLedger) Rollback(questionID string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	delete(l.answers, questionID)
+	l.mu.Unlock()
+}
+
+// QuestionAnsweredCard 已答卡片：**零按钮** + 选中项标「已选：<label>」+ 其余选项降为普通行。
+//
+// 这是首选回执（平台支持 Update 时原地改写原卡片）。为什么不留按钮：
+// 「还能点、却不会再被处理」的卡片是本仓反复出现的报障形态 —— 收起按钮本身就是一次答复；
+// 而「置灰」在飞书/TG/... 的差异比 markdown 正文大得多，用**文字**编码状态（✅ + 「已选：」）
+// 才不会在某个平台上退化成一张看起来还能点的卡。状态因此是双编码的（图标 + 文案）。
+func QuestionAnsweredCard(batchID string, q events.QuestionItem, optIndex int, label string) OutMessage {
+	msgs := questionMsgs[LangZH]
+	if strings.TrimSpace(label) == "" && optIndex >= 0 && optIndex < len(q.Options) {
+		label = q.Options[optIndex].Label // 调用方没带文案时回落到卡片自己的选项表
+	}
+	var b strings.Builder
+	b.WriteString(q.Question)
+	if strings.TrimSpace(label) != "" {
+		b.WriteString("\n\n" + renderToolMsg(msgs.AnsweredLine, map[string]string{"label": label}))
+	}
+	for i, o := range q.Options {
+		if i == optIndex || o.Label == label {
+			continue // 已选的那项已经用 AnsweredLine 表达过，不重复列
+		}
+		b.WriteString("\n" + renderToolMsg(msgs.OptionIdle, map[string]string{"label": o.Label}))
+	}
+	b.WriteString("\n\n" + msgs.AnsweredNote)
+	if batchID != "" {
+		b.WriteString("\n" + renderToolMsg(msgs.Batch, map[string]string{"id": batchID}))
+	}
+	return OutMessage{Kind: KindCard, Card: &Card{Title: msgs.AnsweredTitle, Body: b.String()}}
+}
+
+// QuestionAnsweredReply 平台不让改写卡片时的回执：一行（≤1 行是硬要求，聊天窗口里不能刷屏）。
+func QuestionAnsweredReply(batchID, label string) string {
+	msgs := questionMsgs[LangZH]
+	line := renderToolMsg(msgs.Answered, map[string]string{"label": label})
+	if batchID != "" {
+		line += " · " + renderToolMsg(msgs.Batch, map[string]string{"id": batchID})
+	}
+	return line
+}
+
+// QuestionDuplicateReply 重复点击的回执：说清「已经答过」+ **当时**选的 label（绝不静默丢弃，
+// 也绝不重复作答）。label 空（极端：账本里只有空串）时退化成不带名字的一句。
+func QuestionDuplicateReply(batchID, label string) string {
+	msgs := questionMsgs[LangZH]
+	line := msgs.DuplicateNoName
+	if strings.TrimSpace(label) != "" {
+		line = renderToolMsg(msgs.Duplicate, map[string]string{"label": label})
+	}
+	if batchID != "" {
+		line += " · " + renderToolMsg(msgs.Batch, map[string]string{"id": batchID})
+	}
+	return line
+}
+
+// QuestionClosedReply 卡片已失效（批次收尾/会话关闭/已在桌面端答过）时的回执：
+// 手里还捏着那张卡的人必须被告知「点了也没用了、去哪儿答」，而不是看着一个永远不动的按钮。
+func QuestionClosedReply(batchID string) string {
+	msgs := questionMsgs[LangZH]
+	line := msgs.Closed
+	if batchID != "" {
+		line += " · " + renderToolMsg(msgs.Batch, map[string]string{"id": batchID})
+	}
+	return line
 }
 
 // QuestionSkipReply 点「先不答」后的回执（含批次锚，便于用户/日志对账）。

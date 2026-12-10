@@ -2,7 +2,9 @@ package im
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/seven7628/hai-harness/events"
@@ -198,5 +200,134 @@ func TestAnswerForOption(t *testing.T) {
 	}
 	if got.Option != "0" || got.Label != "他说的\"方案 A\"\n（带换行）" {
 		t.Fatalf("转义后内容 = %+v", got)
+	}
+}
+
+// --- S-11 答题回执 ---
+//
+// 读者点选后必须**看见**发生了什么：卡片收起（a）/ 一行回执（b），重复点击也得说清
+// 「已经回答过：<label>」。静默 no-op 是本仓反复报障的形态（AGENTS.md「Never fail silently」）。
+
+// TestQuestionLedgerFirstAnswerWins 幂等闸门：第一次答 → 接受；第二次答 → 拒绝，并带回
+// **当时**选的 label（重复点击的回执文案就是从这里来的）。作答没生效时 Rollback 让重试可行。
+func TestQuestionLedgerFirstAnswerWins(t *testing.T) {
+	l := NewQuestionLedger()
+
+	if accepted, prev := l.Claim("q-1-1", "方案 B"); !accepted || prev != "" {
+		t.Fatalf("第一次答必须接受：accepted=%v prev=%q", accepted, prev)
+	}
+	// 第二次（哪怕点了别的选项）一律拒绝，且理由里要有当时选的 label
+	accepted, prev := l.Claim("q-1-1", "方案 A")
+	if accepted {
+		t.Fatal("第二次答必须被拒（绝不重复作答）")
+	}
+	if prev != "方案 B" {
+		t.Fatalf("拒绝理由里的 label = %q, want 方案 B（必须是当时接受的选项，不是这次点的）", prev)
+	}
+	if got, answered := l.Answer("q-1-1"); !answered || got != "方案 B" {
+		t.Fatalf("账本记录 = %q/%v", got, answered)
+	}
+	// 重复点击的回执：看得见 + 带 label
+	reply := QuestionDuplicateReply("q-1", prev)
+	if !strings.Contains(reply, "已经回答过") || !strings.Contains(reply, "方案 B") {
+		t.Fatalf("重复点击回执 = %q", reply)
+	}
+	if strings.Contains(reply, "\n") {
+		t.Fatalf("回执必须是一行（聊天窗口不刷屏）: %q", reply)
+	}
+
+	// 作答没生效 → 撤销认领，同一题还能再答
+	l.Rollback("q-1-1")
+	if accepted, _ := l.Claim("q-1-1", "方案 A"); !accepted {
+		t.Fatal("Rollback 之后必须能再答（否则这张卡永久失效）")
+	}
+}
+
+// TestQuestionLedgerConcurrentClaim 并发双击：只有一个能认领成功（服务端不会收到两次回答）。
+func TestQuestionLedgerConcurrentClaim(t *testing.T) {
+	l := NewQuestionLedger()
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		accepted int
+	)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ok, _ := l.Claim("q-1-1", "opt-"+strconv.Itoa(i))
+			if ok {
+				mu.Lock()
+				accepted++
+				mu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+	if accepted != 1 {
+		t.Fatalf("并发认领成功 %d 次，want 1", accepted)
+	}
+}
+
+// TestQuestionAnsweredCardShowsChoice 已答卡片（真实渲染器）：零按钮 + 「已选：<label>」
+// + 其余选项降为普通行。零按钮是重点 —— 「还能点、却不会再处理」是最坏的形态。
+func TestQuestionAnsweredCardShowsChoice(t *testing.T) {
+	ev := questionEvent("q-500", events.QuestionItem{
+		Question: "用哪个方案？",
+		Options:  options("方案 A", "方案 B", "方案 C"),
+	})
+	live := QuestionCard(ev)
+	if live.Kind != KindCard || len(live.Card.Buttons) != 4 {
+		t.Fatalf("前置：活卡片应有 3 选项 + 先不答: %+v", live.Card)
+	}
+
+	msg := QuestionAnsweredCard(ev.Id, ev.Questions[0], 1, "方案 B")
+	if msg.Kind != KindCard || msg.Card == nil {
+		t.Fatalf("已答回执必须是卡片：%+v", msg)
+	}
+	if n := len(msg.Card.Buttons); n != 0 {
+		t.Fatalf("已答卡片不能再有按钮（否则还能点、却不会再被处理），实际 %d 个: %+v", n, msg.Card.Buttons)
+	}
+	if !strings.Contains(msg.Card.Body, "已选：方案 B") {
+		t.Fatalf("正文缺「已选：<label>」:\n%s", msg.Card.Body)
+	}
+	if !strings.Contains(msg.Card.Body, "用哪个方案？") {
+		t.Fatalf("正文要保留题干（读者才知道是哪一题）:\n%s", msg.Card.Body)
+	}
+	for _, other := range []string{"方案 A", "方案 C"} {
+		if !strings.Contains(msg.Card.Body, other) {
+			t.Fatalf("其余选项应降为普通行（置灰/收起），缺 %q:\n%s", other, msg.Card.Body)
+		}
+	}
+	if strings.Contains(msg.Card.Body, "点一个选项即可作答") {
+		t.Fatalf("已答卡片不应再提示「点一个选项」:\n%s", msg.Card.Body)
+	}
+	if !strings.Contains(msg.Card.Body, "q-500") {
+		t.Fatalf("已答卡片应保留批次锚（对账用）:\n%s", msg.Card.Body)
+	}
+	// 状态双编码（图标 + 文案）：色弱读者与纯文本平台都读得懂
+	if !strings.Contains(msg.Card.Title, "已作答") || !strings.HasPrefix(msg.Card.Title, "✅") {
+		t.Fatalf("标题应明确「已作答」: %q", msg.Card.Title)
+	}
+}
+
+// TestQuestionReceiptTexts 平台不能改写卡片时的回执（b）：一行、带选项原文与批次锚；
+// 失效卡片的回执也要说清「没用了、去哪儿答」。
+func TestQuestionReceiptTexts(t *testing.T) {
+	got := QuestionAnsweredReply("q-600", "方案 B")
+	if !strings.Contains(got, "方案 B") || !strings.Contains(got, "已收到") || !strings.Contains(got, "q-600") {
+		t.Fatalf("答题回执 = %q", got)
+	}
+	if strings.Contains(got, "\n") {
+		t.Fatalf("答题回执必须 ≤1 行: %q", got)
+	}
+
+	if got := QuestionDuplicateReply("q-600", ""); !strings.Contains(got, "已经回答过") || !strings.Contains(got, "q-600") {
+		t.Fatalf("无 label 的重复回执 = %q", got)
+	}
+
+	closed := QuestionClosedReply("q-600")
+	if !strings.Contains(closed, "已失效") || !strings.Contains(closed, "请在桌面端作答") || !strings.Contains(closed, "q-600") {
+		t.Fatalf("失效卡片回执 = %q", closed)
 	}
 }

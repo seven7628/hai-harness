@@ -18,11 +18,12 @@ import (
 // 依据 docs/agentic-ui/05-audit.md §5 O1：复用审批卡那条回调通道，不新造协议。
 
 // questionTestBridge 一个带镜像的桥（事件侧能推到 c1）。
+// u1 与 u2 是群里两个被授权的成员（重复点击回执按人幂等：第二个人也要被告知）。
 func questionTestBridge(t *testing.T) (*imBridge, *testGateway) {
 	t.Helper()
 	cfg := im.DefaultConfig()
 	cfg.Gateways = []im.GatewayConfig{{
-		ID: "g1", Type: "testgw", Enabled: true, AllowUsers: []string{"u1"},
+		ID: "g1", Type: "testgw", Enabled: true, AllowUsers: []string{"u1", "u2"},
 		Routes: []im.RouteConfig{{Chat: im.Chat{Gateway: "testgw", ChatID: "c1"}, Workspace: "/ws/a"}},
 	}}
 	cfg.Mirrors = []im.MirrorConfig{{
@@ -389,5 +390,168 @@ func TestIMQuestionSkipRewritesCard(t *testing.T) {
 	}
 	if !strings.Contains(u.Card.Body, "已忽略") {
 		t.Fatalf("改写内容 = %q", u.Card.Body)
+	}
+}
+
+// --- S-11 答题回执 ---
+
+// TestIMQuestionAnswerRewritesCard 平台支持改消息（飞书 Patch）→ 答完**原地**把卡片改成
+// 「已选：<label>」+ 零按钮（首选方案 a：读者一眼看到发生了什么，也不会再点）。
+func TestIMQuestionAnswerRewritesCard(t *testing.T) {
+	b, gw := newUpdateBridge(t)
+	askQuestion(b, singleChoice("q-8"))
+	if len(gw.sent) != 1 || gw.sent[0].Card == nil {
+		t.Fatalf("应发一张卡片: %+v", gw.sent)
+	}
+	b.answerFn = func(ws, sessionID, batchID string, answers []events.QuestionAnswer) error { return nil }
+
+	b.OnGatewayAction(im.GatewayAction{
+		Chat: im.Chat{Gateway: "testgw", ChatID: "c1"}, ButtonID: "answer",
+		Value: im.QuestionValue("q-8", "q-8-1", 1), UserID: "u1",
+	})
+
+	if len(gw.updated) != 1 {
+		t.Fatalf("答完应原地改写提问卡，实际 update %d 次", len(gw.updated))
+	}
+	if len(gw.sent) != 1 {
+		t.Fatalf("能改写时不应再补发消息（聊天窗口不刷屏），实际 %d 条", len(gw.sent))
+	}
+	u := gw.updated[0]
+	if u.Kind != im.KindCard || u.Card == nil {
+		t.Fatalf("改写应是卡片：%+v", u)
+	}
+	if len(u.Card.Buttons) != 0 {
+		t.Fatalf("已答卡片不应再有按钮: %+v", u.Card.Buttons)
+	}
+	if !strings.Contains(u.Card.Body, "已选：方案 B") {
+		t.Fatalf("回执正文 = %q（必须看得见选了哪一项）", u.Card.Body)
+	}
+}
+
+// TestIMQuestionAnswerRepliesWhenNoUpdate 平台不能改消息 → 补一条 ≤1 行回执
+// （方案 b）：答题绝不会无声无息地结束。
+func TestIMQuestionAnswerRepliesWhenNoUpdate(t *testing.T) {
+	b, tg := questionTestBridge(t)
+	askQuestion(b, singleChoice("q-9"))
+	b.answerFn = func(ws, sessionID, batchID string, answers []events.QuestionAnswer) error { return nil }
+
+	before := len(tg.sent)
+	b.OnGatewayAction(im.GatewayAction{
+		Chat: im.Chat{Gateway: "testgw", ChatID: "c1"}, ButtonID: "answer",
+		Value: im.QuestionValue("q-9", "q-9-1", 0), UserID: "u1",
+	})
+	if len(tg.sent) == before {
+		t.Fatal("答完必须发回执（不能静默）")
+	}
+	reply := tg.sent[len(tg.sent)-1]
+	if reply.Kind != im.KindMarkdown {
+		t.Fatalf("无改写能力时回执应是文本：%+v", reply)
+	}
+	if !strings.Contains(reply.Text, "已收到") || !strings.Contains(reply.Text, "方案 A") || !strings.Contains(reply.Text, "q-9") {
+		t.Fatalf("回执内容 = %q", reply.Text)
+	}
+	if strings.Contains(reply.Text, "\n") {
+		t.Fatalf("回执必须 ≤1 行: %q", reply.Text)
+	}
+}
+
+// TestIMQuestionDuplicateClickIsVisible 重复点击：**看得见**「这一题已经回答过：<label>」，
+// 且绝不再调 AnswerQuestions；同一人连点只说一次（回执幂等，不刷屏）。
+func TestIMQuestionDuplicateClickIsVisible(t *testing.T) {
+	b, tg := questionTestBridge(t)
+	askQuestion(b, singleChoice("q-10"))
+	calls := 0
+	b.answerFn = func(ws, sessionID, batchID string, answers []events.QuestionAnswer) error {
+		calls++
+		return nil
+	}
+	value := im.QuestionValue("q-10", "q-10-1", 1) // 方案 B
+	click := func(user string) {
+		b.OnGatewayAction(im.GatewayAction{
+			Chat: im.Chat{Gateway: "testgw", ChatID: "c1"}, ButtonID: "answer", Value: value, UserID: user,
+		})
+	}
+
+	click("u1") // 第一次：接受
+	if calls != 1 {
+		t.Fatalf("第一次点击应作答，实际 %d 次", calls)
+	}
+	after1 := len(tg.sent)
+
+	click("u1") // 第二次：拒绝 + 回执
+	if calls != 1 {
+		t.Fatalf("重复点击不应再作答，实际 %d 次", calls)
+	}
+	if len(tg.sent) != after1+1 {
+		t.Fatalf("重复点击必须**可见**（补一条回执），实际新增 %d 条", len(tg.sent)-after1)
+	}
+	dup := tg.sent[len(tg.sent)-1].Text
+	if !strings.Contains(dup, "已经回答过") || !strings.Contains(dup, "方案 B") {
+		t.Fatalf("重复回执 = %q（必须说清已答过 + 当时选的 label）", dup)
+	}
+
+	// 同一个人继续连点：不再刷屏（回执幂等）
+	after2 := len(tg.sent)
+	click("u1")
+	click("u1")
+	if len(tg.sent) != after2 {
+		t.Fatalf("同一人的重复回执应幂等（不再补发），实际新增 %d 条", len(tg.sent)-after2)
+	}
+	if calls != 1 {
+		t.Fatalf("连点不应再作答，实际 %d 次", calls)
+	}
+
+	// 另一个人点同一题：也要被告知（群聊里不能因为别人点过就静默）
+	click("u2")
+	if len(tg.sent) != after2+1 {
+		t.Fatalf("另一位点击者也应看到「已答过」，实际新增 %d 条", len(tg.sent)-after2)
+	}
+}
+
+// TestIMQuestionStaleClickIsVisible 批次已收尾（超时/会话关闭/桌面端已答）后点旧卡片：
+// 不答是对的，但必须说一句「这卡已失效」，而不是让按钮永远不动。
+func TestIMQuestionStaleClickIsVisible(t *testing.T) {
+	b, tg := questionTestBridge(t)
+	askQuestion(b, singleChoice("q-11"))
+	b.OnSessionEvent("/ws/a", "im-testgw-c1", &events.SessionClosed{SessionId: "im-testgw-c1", EventType: events.SessionClosedType})
+	before := len(tg.sent)
+	b.OnGatewayAction(im.GatewayAction{
+		Chat: im.Chat{Gateway: "testgw", ChatID: "c1"}, ButtonID: "answer",
+		Value: im.QuestionValue("q-11", "q-11-1", 0), UserID: "u1",
+	})
+	if len(tg.sent) != before+1 {
+		t.Fatalf("失效卡片上的点击必须回执，实际新增 %d 条", len(tg.sent)-before)
+	}
+	if got := tg.sent[len(tg.sent)-1].Text; !strings.Contains(got, "已失效") {
+		t.Fatalf("失效回执 = %q", got)
+	}
+}
+
+// TestIMQuestionDuplicateOnUpdatePlatformSendsNewMessage 能改卡片的平台，重复点击也必须是
+// **一条新消息**：把同一张卡再改一遍，读者眼里等于什么都没发生（改了 = 静默）。
+func TestIMQuestionDuplicateOnUpdatePlatformSendsNewMessage(t *testing.T) {
+	b, gw := newUpdateBridge(t)
+	askQuestion(b, singleChoice("q-12"))
+	b.answerFn = func(ws, sessionID, batchID string, answers []events.QuestionAnswer) error { return nil }
+	value := im.QuestionValue("q-12", "q-12-1", 1)
+	click := func() {
+		b.OnGatewayAction(im.GatewayAction{
+			Chat: im.Chat{Gateway: "testgw", ChatID: "c1"}, ButtonID: "answer", Value: value, UserID: "u1",
+		})
+	}
+
+	click() // 答：原地改写卡片
+	if len(gw.updated) != 1 || len(gw.sent) != 1 {
+		t.Fatalf("首次作答应改写卡片、不补发：update=%d sent=%d", len(gw.updated), len(gw.sent))
+	}
+	click() // 重复点击：新消息（而不是再改一次同一张卡）
+	if len(gw.updated) != 1 {
+		t.Fatalf("重复点击不应再改卡片（改了看不见），实际 update %d 次", len(gw.updated))
+	}
+	if len(gw.sent) != 2 {
+		t.Fatalf("重复点击必须发一条新回执，实际 sent=%d", len(gw.sent))
+	}
+	if got := gw.sent[1].Text; !strings.Contains(got, "已经回答过：方案 B") {
+		t.Fatalf("重复回执 = %q", got)
 	}
 }

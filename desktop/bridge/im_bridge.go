@@ -88,9 +88,14 @@ type imQuestion struct {
 	SessionID string              // 归属会话
 	Workspace string              // 归属 workspace
 	Chat      im.Chat             // 发起 Chat
-	MessageID string              // 卡片消息 id（点了「先不答」原地改写用；平台无 id 时为空）
+	MessageID string              // 卡片消息 id（答题/「先不答」原地改写用；平台无 id 时为空）
 	Question  events.QuestionItem // 卡片对应的单题（回调下标必须落在这份选项表内）
-	Answered  map[string]bool     // questionID → 已提交（幂等：同一题第二次点击不再调 Session）
+	// Answers 幂等账本：questionID → 已提交的 label。答题回执与「已经回答过：<label>」
+	// 都从这一份读，保证「卡片上写的」=「真正被接受的那次作答」。
+	Answers *im.QuestionLedger
+	// Notified 已给谁发过「已答过」回执（questionID + NUL + userID）：连点不刷屏，
+	// 但每个点击者都会被告知一次（群聊里第二个人不该被静默吞掉）。
+	Notified  map[string]bool
 	CreatedAt time.Time
 }
 
@@ -451,12 +456,16 @@ func (b *imBridge) OnGatewayAction(a im.GatewayAction) {
 
 // handleQuestionAnswer 处理提问卡按钮（ButtonID = "answer"，载荷见 im.QuestionValue）。
 //
-// 三条纪律：
-//  1. **幂等**：同一 (batchID, questionID) 第二次点击直接返回，不重复 AnswerQuestions
+// 四条纪律：
+//  1. **幂等**：同一 (batchID, questionID) 第二次点击不再调 AnswerQuestions
 //     （卡片不会被"消耗"，用户会连点；重复注入会把一批回答塞两次给等待器）。
-//  2. **不假装成功**：answerFn 失败要回滚幂等标记并回一句「请在桌面端作答」——
+//     闸门是 im.QuestionLedger —— 并发双击只有一个能认领成功。
+//  2. **有回执**（S-11）：答成功要**看见**（平台能改写就原地把卡片改成「已选：…」并收起按钮，
+//     否则补发一行回执）；重复点击也要**看见**（「这一题已经回答过：<label>」）；
+//     陈旧/失效的卡片同样要说一句。静默 no-op 正是本仓反复报障的形态。
+//  3. **不假装成功**：answerFn 失败要回滚幂等标记并回一句「请在桌面端作答」——
 //     吞掉错误会让这张卡永久失效（重试被当成重复点击）。
-//  3. **只走审计 + 日志**：IM 网关在别的 goroutine 上，任何 panic 都会带走整条连接。
+//  4. **只走审计 + 日志**：IM 网关在别的 goroutine 上，任何 panic 都会带走整条连接。
 func (b *imBridge) handleQuestionAnswer(a im.GatewayAction) {
 	rt := b.rt
 	chatKey := a.Chat.String()
@@ -469,14 +478,26 @@ func (b *imBridge) handleQuestionAnswer(a im.GatewayAction) {
 	q := b.pendingQuestions[questionKey(a.Chat, ch.BatchID)]
 	if q == nil {
 		b.mu.Unlock()
-		// 批次已收尾（超时/会话关闭/已被桌面端答过）：不猜、不答、留痕
+		// 批次已收尾（超时/会话关闭/已被桌面端答过）：不猜、不答、留痕 —— 并且告诉手里
+		// 还捏着那张卡的人「这张卡不会再处理了」（否则点了没反应，还以为是网络问题）。
 		rt.Security.Audit(im.AuditEntry{Gateway: a.Chat.Gateway, Chat: chatKey, UserID: a.UserID, Action: "question_answer_stale", Detail: ch.BatchID, Allowed: false})
+		b.replyQuestion(a.Chat, a.MessageID, "closed", nil, im.QuestionClosedReply(ch.BatchID))
 		return
 	}
-	if q.Answered[ch.QuestionID] {
+	if prev, answered := q.Answers.Answer(ch.QuestionID); answered {
 		sessionID := q.SessionID
+		// 同一个人连点同一题：只说一次（回执不刷屏），但每次点击都留审计
+		notified := q.Notified[dupNoticeKey(ch.QuestionID, a.UserID)]
 		b.mu.Unlock()
-		rt.Security.Audit(im.AuditEntry{Gateway: a.Chat.Gateway, Chat: chatKey, UserID: a.UserID, Action: "question_answer_dup", Detail: ch.BatchID, Allowed: true, SessionID: sessionID})
+		rt.Security.Audit(im.AuditEntry{Gateway: a.Chat.Gateway, Chat: chatKey, UserID: a.UserID, Action: "question_answer_dup", Detail: ch.BatchID + " prev=" + prev, Allowed: true, SessionID: sessionID})
+		if notified {
+			return
+		}
+		// **绝不静默丢弃**：告诉他这题已经答过、当时选的是哪个（label 来自账本，不是这次点击）。
+		// messageID 传空 = 强制补一条**新**消息：同一张卡改写两次，读者眼里什么都没发生。
+		if b.replyQuestion(a.Chat, "", "dup", nil, im.QuestionDuplicateReply(ch.BatchID, prev)) {
+			b.markQuestionNotified(a.Chat, ch.BatchID, dupNoticeKey(ch.QuestionID, a.UserID))
+		}
 		return
 	}
 	// 单题锚与批次里的那一题必须一致：批次 id 一样但题号对不上 = 陈旧/伪造载荷，
@@ -502,16 +523,21 @@ func (b *imBridge) handleQuestionAnswer(a im.GatewayAction) {
 		delete(b.pendingQuestions, questionKey(a.Chat, ch.BatchID))
 	}
 	sessionID, wsPath, messageID := q.SessionID, q.Workspace, q.MessageID
+	if messageID == "" {
+		messageID = a.MessageID // 平台回调里带消息 id 时也能改写
+	}
+	question := q.Question
 	if !ch.Skip {
-		if q.Answered == nil {
-			q.Answered = make(map[string]bool)
+		if q.Answers == nil {
+			q.Answers = im.NewQuestionLedger()
 		}
-		q.Answered[ch.QuestionID] = true // 先占位：并发双击只能有一次落到 Session
+		// 先占位：并发双击只能有一次落到 Session（第二个在 Claim 上被拒 → 走上面的重复回执）
+		_, _ = q.Answers.Claim(ch.QuestionID, label)
 	}
 	b.mu.Unlock()
 
 	if ch.Skip {
-		b.replyQuestion(a.Chat, messageID, im.QuestionSkipReply(ch.BatchID))
+		b.replyQuestion(a.Chat, messageID, "skip", nil, im.QuestionSkipReply(ch.BatchID))
 		rt.Security.Audit(im.AuditEntry{Gateway: a.Chat.Gateway, Chat: chatKey, UserID: a.UserID, Action: "question_skipped", Detail: ch.BatchID, Allowed: true, SessionID: sessionID})
 		return
 	}
@@ -527,34 +553,67 @@ func (b *imBridge) handleQuestionAnswer(a im.GatewayAction) {
 		b.unmarkQuestion(a.Chat, ch.BatchID, ch.QuestionID)
 		fmt.Fprintf(os.Stderr, "✗ im answer_question %s: %v\n", ch.BatchID, err)
 		rt.Security.Audit(im.AuditEntry{Gateway: a.Chat.Gateway, Chat: chatKey, UserID: a.UserID, Action: "question_answer_failed", Detail: ch.BatchID + " " + err.Error(), Allowed: false, SessionID: sessionID})
-		b.replyQuestion(a.Chat, messageID, im.QuestionFailReply(ch.BatchID, err.Error()))
+		b.replyQuestion(a.Chat, messageID, "failed", nil, im.QuestionFailReply(ch.BatchID, err.Error()))
 		return
 	}
-	rt.Security.Audit(im.AuditEntry{Gateway: a.Chat.Gateway, Chat: chatKey, UserID: a.UserID, Action: "question_answer", Detail: ch.BatchID, Allowed: true, SessionID: sessionID})
+	rt.Security.Audit(im.AuditEntry{Gateway: a.Chat.Gateway, Chat: chatKey, UserID: a.UserID, Action: "question_answer", Detail: ch.BatchID + " label=" + label, Allowed: true, SessionID: sessionID})
+	// **答了就要看得见**：能改写卡片就把这张卡变成「已选：<label>」+ 零按钮（读者一眼知道发生了、
+	// 也再点不动）；不能改写就补一行回执（≤1 行）。回执本身也走 message_sent 审计。
+	card := im.QuestionAnsweredCard(ch.BatchID, question, ch.OptionIndex, label)
+	b.replyQuestion(a.Chat, messageID, "answered", card.Card, im.QuestionAnsweredReply(ch.BatchID, label))
 }
 
-// replyQuestion 给提问卡回一句收尾（「先不答」/ 作答失败）：能原地改写卡片就改写，
-// 否则补发一条文本。两种情况都不留「还能点、却不会再被处理」的卡片。
-func (b *imBridge) replyQuestion(chat im.Chat, messageID, text string) {
+// replyQuestion 给提问卡回一句收尾：平台能原地改写卡片就改写（card 非空时用它，否则用
+// 「同标题 + 无按钮 + text 正文」的收尾卡），不能改写就补发一条 text 回执。
+// 两种情况都不留「还能点、却不会再被处理」的卡片。
+//
+// messageID 空 = 强制补发（重复点击的回执必须是一条**新**消息：同一张卡改写两次，
+// 读者眼里什么都没发生）。detail 只用于审计（answered / dup / skip / failed / closed），
+// 不参与文案。返回是否真的送出了回执：调用方据此决定「已提示过」的标记
+// （发失败就不标，下次点击还能补上）。
+func (b *imBridge) replyQuestion(chat im.Chat, messageID, detail string, card *im.Card, text string) bool {
 	gw := b.gatewayFor(chat)
 	if gw == nil {
-		b.rt.Security.Audit(im.AuditEntry{Gateway: chat.Gateway, Chat: chat.String(), Action: "send_skip", Detail: "gateway 实例缺失（提问回执）", Allowed: false})
-		return
+		b.rt.Security.Audit(im.AuditEntry{Gateway: chat.Gateway, Chat: chat.String(), Action: "send_skip", Detail: "gateway 实例缺失（提问回执 " + detail + "）", Allowed: false})
+		return false
 	}
 	ctx := context.Background()
 	// 原地改写：同标题、无按钮的卡片（旧卡片留着按钮 = 还能点却不再处理）
 	if messageID != "" && gw.Capabilities().UpdateMessage {
-		if err := gw.Update(ctx, messageID, im.QuestionResolvedCard(text)); err == nil {
-			b.rt.Security.Audit(im.AuditEntry{Gateway: chat.Gateway, Chat: chat.String(), Action: "message_sent", Detail: "question card updated", Allowed: true})
-			return
+		msg := im.QuestionResolvedCard(text)
+		if card != nil {
+			msg = im.OutMessage{Kind: im.KindCard, Card: card}
+		}
+		if err := gw.Update(ctx, messageID, msg); err == nil {
+			b.rt.Security.Audit(im.AuditEntry{Gateway: chat.Gateway, Chat: chat.String(), Action: "message_sent", Detail: "question card updated (" + detail + ")", Allowed: true})
+			return true
 		}
 	}
 	if _, err := gw.Send(ctx, chat, im.OutMessage{Kind: im.KindMarkdown, Text: text}); err != nil {
 		fmt.Fprintf(os.Stderr, "✗ im question reply %s: %v\n", chat.String(), err)
-		b.rt.Security.Audit(im.AuditEntry{Gateway: chat.Gateway, Chat: chat.String(), Action: "send_failed", Detail: fmt.Sprintf("question reply err=%v", err), Allowed: false})
-		return
+		b.rt.Security.Audit(im.AuditEntry{Gateway: chat.Gateway, Chat: chat.String(), Action: "send_failed", Detail: fmt.Sprintf("question reply (%s) err=%v", detail, err), Allowed: false})
+		return false
 	}
-	b.rt.Security.Audit(im.AuditEntry{Gateway: chat.Gateway, Chat: chat.String(), Action: "message_sent", Detail: "question card reply", Allowed: true})
+	b.rt.Security.Audit(im.AuditEntry{Gateway: chat.Gateway, Chat: chat.String(), Action: "message_sent", Detail: "question card reply (" + detail + ")", Allowed: true})
+	return true
+}
+
+// dupNoticeKey 「已答过」回执的去重键（题 + 人）：一个人连点只说一次，
+// 群聊里第二个人点同一题仍会被单独告知（不能因为别人点过就把他静默吞掉）。
+func dupNoticeKey(questionID, userID string) string {
+	return questionID + "\x00" + userID
+}
+
+// markQuestionNotified 记下「已给这个人发过这一题的已答回执」（发成功后才记）。
+func (b *imBridge) markQuestionNotified(chat im.Chat, batchID, key string) {
+	b.mu.Lock()
+	if q := b.pendingQuestions[questionKey(chat, batchID)]; q != nil {
+		if q.Notified == nil {
+			q.Notified = make(map[string]bool)
+		}
+		q.Notified[key] = true
+	}
+	b.mu.Unlock()
 }
 
 // --- 装配辅助 ---
@@ -756,7 +815,8 @@ func (b *imBridge) RegisterQuestion(wsPath, sessionID string, chat im.Chat, ev *
 		Workspace: wsPath,
 		Chat:      chat,
 		Question:  ev.Questions[0],
-		Answered:  make(map[string]bool),
+		Answers:   im.NewQuestionLedger(),
+		Notified:  make(map[string]bool),
 		CreatedAt: time.Now(),
 	}
 }
@@ -777,7 +837,7 @@ func (b *imBridge) setQuestionMessageID(chat im.Chat, batchID, messageID string)
 func (b *imBridge) unmarkQuestion(chat im.Chat, batchID, questionID string) {
 	b.mu.Lock()
 	if q := b.pendingQuestions[questionKey(chat, batchID)]; q != nil {
-		delete(q.Answered, questionID)
+		q.Answers.Rollback(questionID)
 	}
 	b.mu.Unlock()
 }
