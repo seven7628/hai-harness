@@ -6722,6 +6722,11 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	// schema 只有 version+blocks（组件清单进 schema 就毁前缀缓存，见 tools/render_ui 的包注释）；
 	// 渲染完全在客户端（工具结果只是一行确认，所以界面不进模型上下文）。
 	eng.RegisterTool(context.Background(), renderui.NewTool())
+	// ui_catalog：块类型的**按需目录**（S4）。常驻只留 8 个名字（render_ui 的 description），
+	// 完整 28 条在 catalog.json 里，模型不确定类型名/props 形状时查一次（结果 ~570 token，
+	// 是工具结果不是提示词 —— 这条是「加组件 0 字节常驻」的前提）。
+	// 与 render_ui 同一落点：声明给模型（外侧），不进脚本目录（可发现性 + 一致性）。
+	eng.RegisterTool(context.Background(), renderui.NewCatalogTool())
 	// load_skill 的注册**必须在本函数末尾**（见结尾 registerLoadSkill）：它的能力面
 	// 需要「本会话完整的工具集」——MCP / 插件 / codemode / cron / mesh 工具都在它之后
 	// 注册，提前注册会让「依赖 mcp__x__y 的技能」被判成不可用（见 skill_capability.go）。

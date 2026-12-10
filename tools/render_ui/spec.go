@@ -496,7 +496,7 @@ func (w *walker) node(raw any, depth int) error {
 		return fail(CodeTooManyNodes, "块节点 %d 个 > %d；把并列内容合并成一条 KeyValue，或拆成两次 render_ui", w.stats.Nodes, MaxNodes)
 	}
 	if depth > MaxDepth {
-		return fail(CodeTooDeep, "深度 %d > %d；拆掉一层包装（Card 里直接放内容，不必再套 Column；预设展开也会各占一层）", depth, MaxDepth)
+		return fail(CodeTooDeep, "深度 %d > %d；拆掉一层包装（Card 里直接放内容，不必再套 Column；预设展开也会各占一层 —— Compare 展开就是 4 层，只能放根层）", depth, MaxDepth)
 	}
 	if key, ok := containerID(raw); ok {
 		if hint, seen := w.seen[key]; seen {

@@ -583,7 +583,7 @@ function walkNode(raw: unknown, depth: number, st: WalkState): NodeResult {
     return fail('too_many_nodes', `块节点 ${st.nodes} 个 > ${BLOCK_MAX_NODES}；把并列内容合并成一条 KeyValue，或拆成两次 render_ui`)
   }
   if (depth > BLOCK_MAX_DEPTH) {
-    return fail('too_deep', `深度 ${depth} > ${BLOCK_MAX_DEPTH}；拆掉一层包装（Card 里直接放内容，不必再套 Column；预设展开也会各占一层）`)
+    return fail('too_deep', `深度 ${depth} > ${BLOCK_MAX_DEPTH}；拆掉一层包装（Card 里直接放内容，不必再套 Column；预设展开也会各占一层 —— Compare 展开就是 4 层，只能放根层）`)
   }
   let tracked = false
   if (typeof raw === 'object' && raw !== null) {

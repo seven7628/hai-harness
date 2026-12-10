@@ -12,8 +12,12 @@
 //      `src/lib/blockSpec.ts` 的真源（24 原语 + 4 预设），不是手抄一张表。断言的口径见
 //      `_block-schema-names.mjs`：parameters 的**字符串值**里出现名字即红；description
 //      只许出现常驻 8 名（8 名常驻是 §6 的设计，禁的是把完整词表写成 enum/提示词）。
-//   ④ 行数扫表（4/6/8/10 行）：把「日志表比例地板 ~58%」从文档里的一句话变成 CI 里的数 ——
+//   ②-b 行数扫表（4/6/8/10 行）：把「日志表比例地板 ~58%」从文档里的一句话变成 CI 里的数 ——
 //      同一份内容复制行，预设 vs 嵌套 JSON 的比例必须**单调不降**，最小值出在 4 行。
+//   ④ **常驻三项之和**（S4）：`render_ui` desc + `ui_catalog` desc + 产品提示词里那句三通道路由
+//      ≤420 字符 / ≤150 token。为什么是这三项：它们是模型每轮都要读的「UI 通道说明」，
+//      散落在三个文件里（两个 Go 常量 + 一个提示词行），只有合起来看才知道有没有瘦下来。
+//      为什么是 420 而不是 900：900 是「目录进提示词」的量级，放在这条断言里等于没断言。
 //
 // schema 的真源是 Go（`tools/render_ui`），本脚本不手抄 schema：让 Go 侧把它写到
 // 环境变量指定的文件，再读**原始字节**（与 test-render-ui-schema.mjs 同一手段）。
@@ -66,12 +70,15 @@ const tokensOf = (value) => est(JSON.stringify(value))
 // ── schema 真源（Go 写、JS 只读原始字节）────────────────────────────────────
 const dir = mkdtempSync(join(tmpdir(), 'render-ui-budget-'))
 const schemaOut = join(dir, 'schema.json')
-const run = spawnSync('go', ['test', './tools/render_ui/', '-run', 'TestWriteSchemaSnapshot', '-count=1'], {
+const catalogOut = join(dir, 'catalog.json')
+// 一次 go test 拿两份真源：render_ui 的 schema 字节 + ui_catalog 的 description
+// （两者都在 tools/render_ui，JS 不手抄任何一个字符串）。
+const run = spawnSync('go', ['test', './tools/render_ui/', '-run', 'TestWriteSchemaSnapshot|TestWriteCatalogSnapshot', '-count=1'], {
   cwd: ROOT,
-  env: { ...process.env, RENDER_UI_SCHEMA_OUT: schemaOut },
+  env: { ...process.env, RENDER_UI_SCHEMA_OUT: schemaOut, RENDER_UI_CATALOG_OUT: catalogOut },
   encoding: 'utf8',
 })
-if (run.status !== 0 || !existsSync(schemaOut)) {
+if (run.status !== 0 || !existsSync(schemaOut) || !existsSync(catalogOut)) {
   console.error('[budget] 取不到 schema 真源（go test 失败）：')
   console.error(run.stdout || '')
   console.error(run.stderr || '')
@@ -188,6 +195,54 @@ check(
 )
 check('blocks.items 是空对象（any）', JSON.stringify(schema.parameters?.properties?.blocks?.items) === '{}')
 check('description 里也不点名组件清单以外的状态（静态声明）', typeof schema.description === 'string')
+
+// ══ ④ 常驻三项之和（S4：UI 通道说明的总成本）═════════════════════════════════
+//
+// 三项 = 模型每轮都要读的「UI 通道」全部内容，散在**三个文件**里：
+//   ① `render_ui` 的 description（Go 常量，schema 快照里就有）；
+//   ② `ui_catalog` 的 description（Go 常量，`TestWriteCatalogSnapshot` 写出）；
+//   ③ 产品提示词里那句三通道路由（`agents/prompt/product.go` 的 DesktopCodePromptV2）。
+// 只看其中一项的预算看得见「某项变小了」，看不见「总量被另一项抵掉」——S4 删了 291 字符的
+// kind 枚举散文，同时新增了一个工具描述，只有把三项加起来才知道到底赚没赚。
+//
+// 阈值 420 字符 / 150 token（实测 381/126）：
+//   · 900 字符是「把 catalog 抄进提示词」的量级，放在这里等于没断言；
+//   · 420 = 实测 +10%，任何一项长回去（比如把 when/whenNot 也写进常驻）就红；
+//   · token 口径与前面同一个 est（ASCII/4 + CJK×1），中文描述不会因为「字符少」而显得便宜。
+console.log('\n④ 常驻三项（UI 通道说明的总成本：两个工具描述 + 提示词路由行）')
+const RESIDENT_UI_MAX_CHARS = 420
+const RESIDENT_UI_MAX_TOKENS = 150
+
+/** 从 product.go 取「三通道路由」那一行（还原 Go 的反引号拼接：` + "`x`" + ` → `x`）。 */
+function promptRoutingLine() {
+  const src = readFileSync(join(ROOT, 'agents', 'prompt', 'product.go'), 'utf8')
+  const raw = src.split('\n').find((l) => l.includes('`ask_user`'))
+  if (!raw) return null
+  const line = raw.replace(/`\s*\+\s*"/g, '').replace(/"\s*\+\s*`/g, '').replace(/^- /, '').trim()
+  // 解析失败的信号是「三个工具名不全」——绝不能静默返回一个短字符串让预算变绿。
+  const ok = ['ask_user', 'render_ui', 'ui_catalog'].every((n) => line.includes('`' + n + '`'))
+  return ok ? line : null
+}
+
+const uiCatalogTool = JSON.parse(readFileSync(catalogOut, 'utf8')).tool_desc ?? ''
+const routing = promptRoutingLine()
+const resident = [
+  { name: 'render_ui desc', text: String(schema.description ?? ''), where: 'tools/render_ui/render_ui.go' },
+  { name: 'ui_catalog desc', text: uiCatalogTool, where: 'tools/render_ui/ui_catalog.go' },
+  { name: 'prompt 路由行', text: routing ?? '', where: 'agents/prompt/product.go' },
+]
+const residentChars = resident.reduce((n, r) => n + [...r.text].length, 0)
+const residentTokens = resident.reduce((n, r) => n + est(r.text), 0)
+for (const r of resident) {
+  console.log(
+    `      ${r.name.padEnd(16)} ${String([...r.text].length).padStart(4)} 字符 / ${String(est(r.text)).padStart(3)} tok   ${r.where}`,
+  )
+}
+console.log(`      合计             ${String(residentChars).padStart(4)} 字符 / ${String(residentTokens).padStart(3)} tok`)
+check('提示词里的三通道路由行可解析（ask_user / render_ui / ui_catalog 都在）', routing !== null, 'product.go 的解析结果不含三个工具名')
+check(`三项之和 ≤ ${RESIDENT_UI_MAX_CHARS} 字符（实测 ${residentChars}）`, residentChars <= RESIDENT_UI_MAX_CHARS, String(residentChars))
+check(`三项之和 ≤ ${RESIDENT_UI_MAX_TOKENS} token（估算口径同上）`, residentTokens <= RESIDENT_UI_MAX_TOKENS, String(residentTokens))
+check('`render_ui` desc 里仍然没有完整词表（只有常驻 8 名）', namesInText(resident[0].text, names).every((n) => RESIDENT_NAMES.includes(n)))
 
 console.log(
   `\n[test-render-ui-budget] 常驻 schema ${schemaBytes.length} B / desc ${descChars} 字符；` +

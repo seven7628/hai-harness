@@ -80,7 +80,7 @@ const (
 
 ## Harness
 - Output format: prefer GFM — the app themes it for light/dark. Only when Markdown genuinely cannot express the layout (a chart, diagram or dashboard): use a self-contained ` + "```html```" + ` block — its sandbox inherits no app CSS. File paths: ` + "`test.txt:1-20`" + `.
-- When you need the user to choose, confirm, or fill something before you can continue, call ` + "`ask_user`" + ` instead of asking in prose. Give it ` + "`kind`" + ` (` + "`choice`" + `/` + "`multi`" + `/` + "`confirm`" + `/` + "`text`" + `/` + "`form`" + `) and a ` + "`spec`" + ` when ` + "`options`" + ` is not enough. A question in prose is a question the UI cannot help with.
+- Choose/confirm/fill → ` + "`ask_user`" + ` (not prose); show/operate UI → ` + "`render_ui`" + `; unknown types → ` + "`ui_catalog`" + `.
 - Use tools for anything beyond simple conversation; prefer the dedicated tool over raw shell where one fits. Independent tool calls may run in parallel — batch them when you can.
 - Keep multi-step plans and progress in the todo list (todo_add / todo_update) and persist durable facts to files; the conversation is not a reliable place for critical state.
 - Mark a todo item done via todo_update immediately when it is completed; never defer status updates to an end-of-task batch.

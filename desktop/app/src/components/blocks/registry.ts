@@ -44,6 +44,22 @@ import {
 import type { BlockA11y, Translator } from './a11y'
 import { CodeView, ImageView, TableView, TabsView, narrowCols, narrowRows } from './views'
 import { ButtonView, CheckboxView, InputView, RadioView, SelectView, SliderView, SwitchView, TextareaView } from './interactive'
+// 目录是**唯一真相**：Go（go:embed，`ui_catalog` 工具）与 TS（本文件的 description）读同一份
+// JSON。Vite 原生支持 JSON import；`scripts/test-render-ui-catalog.mjs` 断言两端的类型集合
+// 完全相等（多一个少一个都红），所以这里不许再手写一句描述。
+import catalogJSON from '../../../../../tools/render_ui/catalog.json'
+
+/** 目录条目（与 `tools/render_ui/catalog.json` 同形；只读我们真用到的那几栏）。 */
+interface CatalogEntryJSON {
+  name: string
+  group: string
+  desc: string
+}
+
+const CATALOG_TYPES = (catalogJSON as { types: readonly CatalogEntryJSON[] }).types
+
+/** 目录里的 description（registry 的 `description` 只从这里取 —— 不许第二份）。 */
+const catalogDesc = (type: string): string => CATALOG_TYPES.find((e) => e.name === type)?.desc ?? ''
 
 /** 渲染一个块时拿到的三样东西（子块已由 BlockTree 递归渲染好）。 */
 export interface BlockRenderArgs {
@@ -66,7 +82,14 @@ export interface BlockRenderArgs {
 
 export interface BlockRegistryEntry {
   type: string
-  /** 一句话：这块是干什么的（读者/dev 视角，不是模型提示词）。 */
+  /**
+   * 一句话：这块是干什么的（读者/dev 视角，不是模型提示词）。
+   *
+   * **来源是 `tools/render_ui/catalog.json`**（S4）：Go 的 `ui_catalog` 工具与这里读**同一份**
+   * 文件。两套手写描述必然漂移 —— S4 之前这里 24 句人话、Go 里另有一套签名，说的还不是一件事。
+   * 实现细节（本地态、a11y 归谁展开、为什么叶子无角色）留在各块的注释里，不进目录：
+   * 目录是**给模型选类型**的，越短越好（全表 ≤600 token）。
+   */
   description: string
   /** props 校验口径（与 Go 同一张表；registry 不另写一套）。 */
   props: readonly BlockPropDef[]
@@ -134,12 +157,17 @@ function progressValue(v: unknown): number {
   return Math.min(100, Math.max(0, Math.round(n)))
 }
 
+/**
+ * registry 的数据部分：**没有 description**。描述由 `catalog.json` 注入（见文件头）——
+ * 类型上就少这一栏，所以谁也没法在这里「顺手补一句」造出第二份描述。
+ */
+type RegistryEntryData = Omit<BlockRegistryEntry, 'description'>
+
 export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
   (
     [
       {
         type: 'Card',
-        description: '带标题/副标题的卡面容器；一块界面通常从一个 Card 开始。',
         props: propsOf('Card'),
         validate: validateOf('Card'),
         a11y: () => ({ role: 'group' }),
@@ -161,7 +189,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Row',
-        description: '横向并排；容器 ≤560px 时自动折成列（container query）。',
         props: propsOf('Row'),
         validate: validateOf('Row'),
         a11y: (_node, t) => ({ role: 'group', label: t('blocks.a11y.row') }),
@@ -171,7 +198,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Column',
-        description: '纵向堆叠（默认布局；显式写出来是为了给一个分组一个可访问名）。',
         props: propsOf('Column'),
         validate: validateOf('Column'),
         a11y: (_node, t) => ({ role: 'group', label: t('blocks.a11y.column') }),
@@ -181,7 +207,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Text',
-        description: '一段正文（markdown）；正文也可以直接写成父块的字符串子节点。',
         props: propsOf('Text'),
         validate: validateOf('Text'),
         // 刻意**不给** role（2026-12 复核 B3 的决定）：正文块包上 `role="generic"` 会让
@@ -194,7 +219,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Heading',
-        description: '小节标题（level 2/3/4，默认 3）；一块界面里最多两三级。',
         props: propsOf('Heading'),
         validate: validateOf('Heading'),
         a11y: (node) => ({ role: 'heading', level: headingLevel(node) }),
@@ -209,7 +233,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Badge',
-        description: '一枚状态徽标（tone: neutral/accent/success/warning/danger）。',
         props: propsOf('Badge'),
         validate: validateOf('Badge'),
         a11y: () => ({ role: 'note' }),
@@ -219,7 +242,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Divider',
-        description: '一条分隔线（叶子，不接受子节点）。',
         props: propsOf('Divider'),
         validate: validateOf('Divider'),
         a11y: () => ({ role: 'separator' }),
@@ -228,8 +250,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'KeyValue',
-        description:
-          '标签 → 值的数据（[[label,value]]）；layout=rows 逐行（设置页式），layout=grid 横向指标组（KPI：数值大字、2-4 列、无分隔线）。',
         props: propsOf('KeyValue'),
         validate: validateOf('KeyValue'),
         a11y: (node, t) => ({
@@ -258,7 +278,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Alert',
-        description: '一条提示（level: info/warn/error，默认 info）；error 用 role=alert。',
         props: propsOf('Alert'),
         validate: validateOf('Alert'),
         a11y: (node) => ({ role: str(node.props.level) === 'error' ? 'alert' : 'status' }),
@@ -277,7 +296,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       // ── S2：Table / List / Code / Image / Tabs / Tab / Progress ──────────
       {
         type: 'Table',
-        description: '吃数据的表格：cols=[[label]]（key 可省）或 [[key,label]]、rows 按列顺序；排序/筛选/分页都在本地（不回传）。',
         props: propsOf('Table'),
         validate: validateOf('Table'),
         // 表必须有名字 —— 但名字只由 `<caption>` 提供（2026-12 复核 W15-S9）。
@@ -310,7 +328,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'List',
-        description: '列表（ordered 布尔）：items=[[text,detail?]] 或字符串子节点皆可。',
         props: propsOf('List'),
         validate: validateOf('List'),
         a11y: (_node, t) => ({ role: 'list', label: t('blocks.a11y.list') }),
@@ -335,7 +352,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Code',
-        description: '一段代码（language + code）；高亮复用 markdown 的 CodeBlock（不新开引擎）。',
         props: propsOf('Code'),
         validate: validateOf('Code'),
         a11y: (node, t) => ({ role: 'group', label: [t('blocks.a11y.code'), str(node.props.language)].filter(Boolean).join(' · ') }),
@@ -345,7 +361,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Image',
-        description: '一张图（src + alt 必填）；本地/远程判定与失败原因复用 markdown 的图片策略。',
         props: propsOf('Image'),
         validate: validateOf('Image'),
         // 块根**刻意无角色**：可访问名来自 `<img alt>`（标准做法；缺 alt 在 props 校验就拒了）。
@@ -358,7 +373,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Tabs',
-        description: '页签容器（只吃 Tab；切换是本地态，不持久、不回传）。',
         props: propsOf('Tabs'),
         validate: validateOf('Tabs'),
         a11y: (_node, t) => ({ role: 'group', label: t('blocks.a11y.tabs') }),
@@ -372,7 +386,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Tab',
-        description: '一个页签（label + 内容子块）；由 Tabs 统一管可见性。',
         props: propsOf('Tab'),
         validate: validateOf('Tab'),
         // 刻意无角色：面板语义（tabpanel/id/aria-labelledby/hidden）由 Tabs 的 wrapper 统一给
@@ -383,7 +396,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Progress',
-        description: '进度条（value 0-100 + 可选 label）；role=progressbar + aria-valuenow。',
         props: propsOf('Progress'),
         validate: validateOf('Progress'),
         a11y: (node, t) => ({
@@ -425,7 +437,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       //（与 Image/Tab 同一条理由，见 a11y.ts 的「一处定义、一处展开」）。
       {
         type: 'Button',
-        description: '按钮（action 必填）；submit=own 只发自己的 payload，collect 收集同一棵树里所有带 name 的输入值。动作只进待发送条，永不自动发送。',
         props: propsOf('Button'),
         validate: validateOf('Button'),
         a11y: () => ({}),
@@ -434,7 +445,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Input',
-        description: '单行输入（label 必填；name 决定 collect 的键）。本地态：刷新即失、不回传。',
         props: propsOf('Input'),
         validate: validateOf('Input'),
         a11y: () => ({}),
@@ -443,7 +453,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Textarea',
-        description: '多行输入（rows 2-8，缺省 3）；本地态，不回传。',
         props: propsOf('Textarea'),
         validate: validateOf('Textarea'),
         a11y: () => ({}),
@@ -452,7 +461,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Select',
-        description: '下拉选择（options=[[value,label]] 1-8）；本地态，不回传。',
         props: propsOf('Select'),
         validate: validateOf('Select'),
         a11y: () => ({}),
@@ -461,7 +469,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Checkbox',
-        description: '单个复选框（label 就是它旁边那句话）；本地态，不回传。',
         props: propsOf('Checkbox'),
         validate: validateOf('Checkbox'),
         a11y: () => ({}),
@@ -470,7 +477,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Radio',
-        description: '单选组（name 必填 = 组名，options=[[value,label]] 2-8）；本地态，不回传。',
         props: propsOf('Radio'),
         validate: validateOf('Radio'),
         a11y: () => ({}),
@@ -479,7 +485,6 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Slider',
-        description: '滑块（min/max/step/value，value 必须在区间内）；本地态，不回传。',
         props: propsOf('Slider'),
         validate: validateOf('Slider'),
         a11y: () => ({}),
@@ -488,15 +493,14 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'Switch',
-        description: '开关（role=switch + aria-checked）；本地态，不回传。',
         props: propsOf('Switch'),
         validate: validateOf('Switch'),
         a11y: () => ({}),
         fallback: (p, t) => [t('blocks.fallback.switch'), str(p.label)].filter(Boolean).join(' '),
         render: controlRoot(SwitchView),
       },
-    ] as BlockRegistryEntry[]
-  ).map((e) => [e.type, e]),
+    ] as RegistryEntryData[]
+  ).map((e) => [e.type, { ...e, description: catalogDesc(e.type) }]),
 )
 
 /** 取一个类型的注册项；未知类型返回 undefined（渲染层的 `<details>` 降级靠它）。 */

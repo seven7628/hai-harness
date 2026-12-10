@@ -64,6 +64,7 @@
     "test:block-spec": "node scripts/test-block-spec.mjs",
     "test:render-ui-schema": "node scripts/test-render-ui-schema.mjs",
     "test:render-ui-budget": "node scripts/test-render-ui-budget.mjs",
+    "test:render-ui-catalog": "node scripts/test-render-ui-catalog.mjs",
     "test:widget-reply": "node scripts/test-widget-reply.mjs",
     "test:hai-ui": "node scripts/test-hai-ui.mjs",
     "test:fixes": "node scripts/test-restore-fixes.mjs",

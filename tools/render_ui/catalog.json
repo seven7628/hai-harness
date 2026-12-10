@@ -1,0 +1,279 @@
+{
+  "version": 1,
+  "about": "块类型目录（render_ui 的完整词表）—— Go（go:embed，ui_catalog 工具）与 TS（registry 的 description）读同一份文件。desc ≤60 字符，进工具结果时按行紧凑输出；when/whenNot 只在单类型查询里展开。改这里不用动 schema（§5）。",
+  "groups": [
+    "preset",
+    "layout",
+    "content",
+    "input",
+    "status"
+  ],
+  "types": [
+    {
+      "name": "KpiCard",
+      "group": "preset",
+      "desc": "关键指标概览",
+      "when": "几个数字并排看",
+      "whenNot": "要逐行明细 → LogTable；要比方案 → Compare",
+      "required": [
+        "stats"
+      ]
+    },
+    {
+      "name": "LogTable",
+      "group": "preset",
+      "desc": "多行记录表格",
+      "when": "日志/记录列表",
+      "whenNot": "并排比方案 → Compare；要勾选/输入 → Table + 控件",
+      "required": [
+        "cols",
+        "rows"
+      ]
+    },
+    {
+      "name": "Compare",
+      "group": "preset",
+      "desc": "方案并排对比",
+      "when": "二到四个方案取舍",
+      "whenNot": "只是列要点 → List；要数字 → KpiCard",
+      "required": [
+        "items"
+      ]
+    },
+    {
+      "name": "Steps",
+      "group": "preset",
+      "desc": "分步骤流程",
+      "when": "步骤有先后",
+      "whenNot": "并列指标 → KpiCard；只是要点 → List",
+      "required": [
+        "steps"
+      ]
+    },
+    {
+      "name": "Card",
+      "group": "layout",
+      "desc": "有标题的分组",
+      "when": "相关块成组",
+      "whenNot": "同层并列 → Row；不要标题 → Column",
+      "required": []
+    },
+    {
+      "name": "Row",
+      "group": "layout",
+      "desc": "横向并排（窄折列）",
+      "when": "块要并排",
+      "whenNot": "上下堆叠 → Column",
+      "required": []
+    },
+    {
+      "name": "Column",
+      "group": "layout",
+      "desc": "纵向一列",
+      "when": "块要堆叠",
+      "whenNot": "并排 → Row",
+      "required": []
+    },
+    {
+      "name": "Tabs",
+      "group": "layout",
+      "desc": "页签容器（只吃 Tab）",
+      "when": "多视图二选一",
+      "whenNot": "内容都要看见 → Row/Column",
+      "required": []
+    },
+    {
+      "name": "Tab",
+      "group": "layout",
+      "desc": "一个页签",
+      "when": "Tabs 的子项",
+      "whenNot": "独立内容 → Card",
+      "required": [
+        "label"
+      ]
+    },
+    {
+      "name": "Divider",
+      "group": "layout",
+      "desc": "分隔线",
+      "when": "两段要断开",
+      "whenNot": "已有标题 → Card",
+      "required": []
+    },
+    {
+      "name": "Text",
+      "group": "content",
+      "desc": "Markdown 正文",
+      "when": "一段说明",
+      "whenNot": "短标签 → Badge；代码 → Code",
+      "required": []
+    },
+    {
+      "name": "Heading",
+      "group": "content",
+      "desc": "小标题 2/3/4",
+      "when": "段落要标题",
+      "whenNot": "整块标题 → Card.title",
+      "required": []
+    },
+    {
+      "name": "Badge",
+      "group": "content",
+      "desc": "状态徽标",
+      "when": "一个词的状态",
+      "whenNot": "整段提示 → Alert",
+      "required": []
+    },
+    {
+      "name": "List",
+      "group": "content",
+      "desc": "要点列表",
+      "when": "一组要点",
+      "whenNot": "多列表格 → Table",
+      "required": []
+    },
+    {
+      "name": "Table",
+      "group": "content",
+      "desc": "多列数据表",
+      "when": "多列多行",
+      "whenNot": "日志流 → LogTable；要点 → List",
+      "required": [
+        "cols",
+        "rows"
+      ]
+    },
+    {
+      "name": "KeyValue",
+      "group": "content",
+      "desc": "标签值对",
+      "when": "字段名+值",
+      "whenNot": "并列指标 → KpiCard",
+      "required": [
+        "items"
+      ]
+    },
+    {
+      "name": "Code",
+      "group": "content",
+      "desc": "代码块",
+      "when": "贴一段代码",
+      "whenNot": "解释文字 → Text",
+      "required": [
+        "code"
+      ]
+    },
+    {
+      "name": "Image",
+      "group": "content",
+      "desc": "一张图（alt 必填）",
+      "when": "展示截图/图片",
+      "whenNot": "图表 → 产物",
+      "required": [
+        "src",
+        "alt"
+      ]
+    },
+    {
+      "name": "Button",
+      "group": "input",
+      "desc": "按钮（action 必填）",
+      "when": "读者点一下",
+      "whenNot": "要读者回答 → ask_user",
+      "required": [
+        "label",
+        "action"
+      ]
+    },
+    {
+      "name": "Input",
+      "group": "input",
+      "desc": "单行输入",
+      "when": "一个短字段",
+      "whenNot": "长文 → Textarea",
+      "required": [
+        "label"
+      ]
+    },
+    {
+      "name": "Textarea",
+      "group": "input",
+      "desc": "多行输入",
+      "when": "一段文字",
+      "whenNot": "短字段 → Input",
+      "required": [
+        "label"
+      ]
+    },
+    {
+      "name": "Select",
+      "group": "input",
+      "desc": "下拉选择",
+      "when": "选项多、单选",
+      "whenNot": "两三项都看见 → Radio",
+      "required": [
+        "label",
+        "options"
+      ]
+    },
+    {
+      "name": "Checkbox",
+      "group": "input",
+      "desc": "单个复选框",
+      "when": "独立勾选项",
+      "whenNot": "互斥选项 → Radio",
+      "required": [
+        "label"
+      ]
+    },
+    {
+      "name": "Radio",
+      "group": "input",
+      "desc": "单选组（name 必填）",
+      "when": "互斥二选一",
+      "whenNot": "可多选 → Checkbox",
+      "required": [
+        "name",
+        "options"
+      ]
+    },
+    {
+      "name": "Slider",
+      "group": "input",
+      "desc": "滑块",
+      "when": "区间里的数",
+      "whenNot": "精确输入 → Input",
+      "required": [
+        "label"
+      ]
+    },
+    {
+      "name": "Switch",
+      "group": "input",
+      "desc": "开关（开/关）",
+      "when": "开/关状态",
+      "whenNot": "三项以上 → Select",
+      "required": [
+        "label"
+      ]
+    },
+    {
+      "name": "Alert",
+      "group": "status",
+      "desc": "提示条（info/warn/error）",
+      "when": "要提醒风险/结论",
+      "whenNot": "正文说明 → Text",
+      "required": []
+    },
+    {
+      "name": "Progress",
+      "group": "status",
+      "desc": "进度条",
+      "when": "进度百分比",
+      "whenNot": "分步骤 → Steps",
+      "required": [
+        "value"
+      ]
+    }
+  ]
+}

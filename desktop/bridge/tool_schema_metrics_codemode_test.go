@@ -39,8 +39,8 @@ func TestToolSchemaMetricsCodemode(t *testing.T) {
 	}
 	t.Logf("TOTAL tools=%d desc=%d param=%d", len(schemas), total, pt)
 	const (
-		maxDesc  = 13000 // 当前 11780（其中 codemode 目录 ~3.5k）
-		maxParam = 9500  // 当前 8506
+		maxDesc  = 13000 // 当前 12175（其中 codemode 目录 ~3.5k）
+		maxParam = 9750  // 当前 9601（S4：+336 B = ui_catalog 的 schema，与 TestToolSchemaMetrics 同一条增量）
 	)
 	if total > maxDesc {
 		t.Errorf("desc = %d > %d", total, maxDesc)

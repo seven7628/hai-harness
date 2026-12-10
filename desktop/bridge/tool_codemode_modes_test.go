@@ -18,9 +18,9 @@ var catalogLineRe = regexp.MustCompile(`(?m)^\s{2}([A-Za-z_][A-Za-z0-9_]*)\(`)
 
 // TestCodemodeModeCounts 钉住三种 codemode 档位的**外层/内层工具数**与 schema 体积：
 //
-//	off：全部 direct（21 个）；only：只声明 outer_tools，其余进目录（一行一个）；
-//	旧 on 已停用（2026-12），与 only 同档。默认 outer 名单有 19 个名字，
-//	所以 only 默认仍声明 19 个工具 + codemode（20 个 schema）—— 对基础工具**不省**
+//	off：全部 direct（22 个）；only：只声明 outer_tools，其余进目录（一行一个）；
+//	旧 on 已停用（2026-12），与 only 同档。默认 outer 名单有 20 个名字，
+//	所以 only 默认仍声明 20 个工具 + codemode（21 个 schema）—— 对基础工具**不省**
 //	schema，省的是 artifact/平台/插件那批被移进目录的工具。要省基础工具 token，
 //	必须自定义更小的 outer_tools。
 //
@@ -82,14 +82,14 @@ func TestCodemodeModeCounts(t *testing.T) {
 				strings.Join(names, ","), len(innerNames), strings.Join(innerNames, ","))
 			switch tc.name {
 			case "off":
-				// 21 = 20 个既有内置工具 + render_ui（2026-12 S1 入库）。
-				if len(names) != 21 || cm != "" {
-					t.Fatalf("off: tools=%d codemode=%v, want 21/no", len(names), cm != "")
+				// 22 = 21 个既有内置工具 + render_ui（S1）+ ui_catalog（S4）。
+				if len(names) != 22 || cm != "" {
+					t.Fatalf("off: tools=%d codemode=%v, want 22/no", len(names), cm != "")
 				}
 			case "only-default":
-				// 19 个已注册 outer + codemode；内层至少含 memory_dream/ui_inspect。
-				if len(names) != 20 || cm == "" {
-					t.Fatalf("only-default: tools=%d codemode=%v, want 20/yes", len(names), cm != "")
+				// 20 个已注册 outer + codemode；内层至少含 memory_dream/ui_inspect。
+				if len(names) != 21 || cm == "" {
+					t.Fatalf("only-default: tools=%d codemode=%v, want 21/yes", len(names), cm != "")
 				}
 				for _, want := range []string{"memory_dream", "ui_inspect"} {
 					if !strings.Contains(cm, want+"(") {
@@ -107,8 +107,8 @@ func TestCodemodeModeCounts(t *testing.T) {
 				}
 			case "on":
 				// 2026-12：on 已降级为 only（同一工具不得既在 tools 又在脚本里）。
-				if len(names) != 20 || cm == "" {
-					t.Fatalf("on(deprecated): tools=%d codemode=%v, want 20/yes", len(names), cm != "")
+				if len(names) != 21 || cm == "" {
+					t.Fatalf("on(deprecated): tools=%d codemode=%v, want 21/yes", len(names), cm != "")
 				}
 				for _, want := range []string{"memory_dream", "ui_inspect"} {
 					if !strings.Contains(cm, want+"(") {
@@ -120,11 +120,11 @@ func TestCodemodeModeCounts(t *testing.T) {
 	}
 }
 
-// TestDefaultCodemodeOuterToolsCount 出厂名单是 19 个唯一名字（注释与实现同源）。
+// TestDefaultCodemodeOuterToolsCount 出厂名单是 20 个唯一名字（注释与实现同源）。
 func TestDefaultCodemodeOuterToolsCount(t *testing.T) {
 	names := normalizeOuterTools(defaultCodemodeOuterTools())
-	if len(names) != 19 {
-		t.Fatalf("default outer_tools = %d, want 19: %v", len(names), names)
+	if len(names) != 20 {
+		t.Fatalf("default outer_tools = %d, want 20: %v", len(names), names)
 	}
 	if len(names) != len(defaultCodemodeOuterTools()) {
 		t.Fatalf("名单有重复：%v", defaultCodemodeOuterTools())
@@ -198,6 +198,64 @@ func TestCodemodeRenderUIStaysOuter(t *testing.T) {
 	}
 	if strings.Contains(cm, "render_ui(") {
 		t.Fatal("内层目录的正文里出现了 render_ui( —— 只允许声明在外侧")
+	}
+}
+
+// TestCodemodeUICatalogStaysOuter 钉住 ui_catalog 的唯一正确落点（S4）：
+//
+//	① 在出厂 outer 名单（raw 名，大小写敏感）；
+//	② 在 only 模式的**声明集**里（模型在「我该写什么类型」那一刻看得见）；
+//	③ **不在**内层脚本目录（出现 "ui_catalog(" 就红）。
+//
+// 与 render_ui 的区别：ui_catalog **不渲染**，所以进脚本不会产生「假成功」——
+// 它留外侧的理由是**一致性与可发现性**（与 render_ui 同一个发现路径、同一份名单），
+// 而 ③ 是 only 模式的机制保证（外侧工具三件事：声明、不进目录、脚本调不到）。
+func TestCodemodeUICatalogStaysOuter(t *testing.T) {
+	if !containsString(defaultCodemodeOuterTools(), "ui_catalog") {
+		t.Fatalf("ui_catalog 不在 defaultCodemodeOuterTools()：only 模式下模型看不到目录工具: %v",
+			defaultCodemodeOuterTools())
+	}
+	ct := renderui.NewCatalogTool()
+	if !tools.DeclaredToModel(ct) {
+		t.Fatal("ui_catalog 必须声明给模型（否则「不确定类型时查一下」无从发生）")
+	}
+	if ro, ok := tools.Tool(ct).(tools.ReadOnlyTool); !ok || !ro.ReadOnly() {
+		t.Fatal("ui_catalog 必须是只读工具（目录是编译期快照，调用不改任何东西）")
+	}
+	m, _ := testManager(t)
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, ".go-code")
+	_ = os.MkdirAll(dir, 0o700)
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"),
+		[]byte(`{"codemode":{"enabled":true,"mode":"only"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bs, err := m.create(t.TempDir(), "ui-catalog-outer", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemas, err := bs.eng.ToolParams(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	declared := map[string]bool{}
+	var cm string
+	for _, s := range schemas {
+		declared[s.Name] = true
+		if s.Name == "codemode" {
+			cm = s.Description
+		}
+	}
+	if !declared["ui_catalog"] {
+		t.Fatalf("only 模式下 ui_catalog 不在声明集里: %v", sortedToolNames(declared))
+	}
+	for _, mm := range catalogLineRe.FindAllStringSubmatch(cm, -1) {
+		if mm[1] == "ui_catalog" {
+			t.Fatalf("ui_catalog 出现在内层脚本目录里（外侧工具三件事：声明、不进目录、脚本调不到）")
+		}
+	}
+	if strings.Contains(cm, "ui_catalog(") {
+		t.Fatal("内层目录的正文里出现了 ui_catalog( —— 只允许声明在外侧")
 	}
 }
 
