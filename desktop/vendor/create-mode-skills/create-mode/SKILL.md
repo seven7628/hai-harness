@@ -1,7 +1,7 @@
 ---
 name: create-mode
-version: 1.5.0
-description: 'Build custom HAI CreateMode extensions by combining the exposed panel, agent, and host APIs — dashboards, document panels, tools, and workflows. Use when a developer wants to create, extend, or debug a custom right panel, plugin, surface, PDF viewer, or integration (插件、面板、右栏、看板、文档面板、PDF 阅读器、自定义开发).'
+version: 1.5.1
+description: 'Build custom HAI CreateMode extensions from the exposed panel and host APIs. Use when a developer wants to create, extend or debug a custom right panel, plugin or integration. Triggers: 插件, 面板, 右栏, 文档面板, PDF 阅读器, 自定义开发, plugin, panel, extension, integration. Not for one-off scripts or plain Q&A.'
 requires:
   tools: [ui_inspect, surface_install]
 ---

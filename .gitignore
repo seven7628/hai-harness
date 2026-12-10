@@ -77,6 +77,13 @@ testdata/
 # 例外：agenthub 的 L1 提示词 golden 是契约文案，必须入库（否则干净检出里
 # golden 缺失 → 测试直接失败；被上面那条 testdata/ 规则误伤过一次）
 !agenthub/testdata/
+# 例外：技能描述的黄金基线是 linter 的判据，必须入库（否则干净检出里要么
+# 「找不到基线」、要么重新生成，等于没有棘轮）。
+# 注意：git 不会进入被排除的**父目录**，所以每一级都要单独放行。
+!desktop/app/testdata/
+desktop/app/testdata/*
+!desktop/app/testdata/skills/
+!desktop/app/testdata/skills/*.json
 # 例外：MCP 端到端测试的 fixture server（go build 成子进程），mcp 与 desktop/bridge
 # 的 MCP 用例都靠它；同样被 testdata/ 规则误伤过（干净检出里直接 "fixture: exit status 1"）
 !mcp/testdata/
