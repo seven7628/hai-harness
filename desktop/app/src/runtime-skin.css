@@ -1795,6 +1795,29 @@ html[data-skin='runtime'] .cy-frame .pv-frame {
   background: transparent;
 }
 
+/* 离屏卸载后的等高占位（R2，见 markdown.tsx 的 HtmlPreviewBlock）。
+   高度由内联 style 给（= 卸载前实测高度）；这里只管「看起来是一块被收起来的内容」，
+   **不得**改高度/外边距 —— 任何一处变化都会让 scrollTop 跳。
+   正常滚动时看不见它：重新挂载的阈值是提前一屏（IntersectionObserver rootMargin），
+   它只会在「IO 不可用 / 重挂失败」时露脸，那句话就是给这种情况的。 */
+html[data-skin='runtime'] .cy-frame .pv-frame.pv-suspended {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 60px;
+  background: color-mix(in oklab, var(--card-2) 60%, transparent);
+  border: 1px dashed var(--line);
+  border-radius: var(--r-md);
+  overflow: hidden;
+}
+
+html[data-skin='runtime'] .cy-frame .pv-suspended-hint {
+  font: 400 11px/1.5 var(--mono);
+  color: var(--ink-3);
+  text-align: center;
+  padding: 0 12px;
+}
+
 html[data-skin='runtime'] .cy-frame .pv-code {
   margin: 0;
   padding: 11px 12px;

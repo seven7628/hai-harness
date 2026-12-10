@@ -33,6 +33,7 @@ import {
   degradeView,
   domStats,
   forceGc,
+  frameBudgetLine,
   planBudget,
   measureExact,
   measureMemoryBreakdown,
@@ -10796,6 +10797,11 @@ function reportBudget(
     `[budget] 视图 ${Object.keys(st.views).length} 个 / 块 ${blocks} / 卡片 ${cards}` +
       ` | 估算 ${(remaining / 1048576).toFixed(0)}MB（预算 ${(budget / 1048576).toFixed(0)}MB）` +
       ` | V8 堆 ${heapMB}MB | DOM ${dom.nodes} 节点/${(dom.htmlBytes / 1e6).toFixed(1)}MB` +
+      // R3（20-perf §3）：iframe **不在** roughSize 的账上（浏览上下文 ≠ 数据），
+      // 单开一段 `frames live/注册数 估算MB`。估算口径 = srcdoc×2 字节 + 4MB/帧，
+      // 见 viewBudget.frameEstimateBytes 的假设；它只负责「让这行看得见是谁吃掉的」，
+      // 不参与降级决策（决策在 frameBudget 自己的 planner 里）。
+      ` | ${frameBudgetLine()}` +
       ` | pending ${pendingN}/${pendingLineN}` +
       ` | 降级 ${degradeN} 淘汰 ${evictN}`,
   )

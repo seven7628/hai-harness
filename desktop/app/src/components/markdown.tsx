@@ -22,6 +22,13 @@ import { markTableNumbers } from '../lib/tableNumbers'
 import { t as tStatic, useLang, useT } from '../i18n'
 import { splitStreamingMarkdown } from '../lib/mdSplit'
 import { hastToElements, makeKey, parseMarkdown } from '../lib/mdPipeline'
+import {
+  FRAME_NEAR_SCREENS,
+  newFrameId,
+  registerLiveFrame,
+  scheduleFrameBudget,
+  type FrameHost,
+} from '../store/viewBudget'
 import { bridge } from '../lib/bridge'
 // 原生组件（```hai-ui 围栏）：词表/校验/派生全部复用 W1 的协议库，这里只做渲染与分发。
 import { decodeWidgetAction, deriveWidgetId, parseHaiUiBlock } from '../lib/widgetSpec'
@@ -673,6 +680,27 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
   const [frameHover, setFrameHover] = useState(false) // 指针在预览 iframe 内容上方（子探针上报）
   const frameRef = useRef<HTMLIFrameElement>(null)
   const blockRef = useRef<HTMLDivElement>(null)
+  /* —— live frame 预算（R2/R3，20-perf §3）——
+     这块是**真浏览上下文**：`sandbox="allow-scripts"` 无 allow-same-origin ⇒ opaque origin
+     ⇒ Chromium 走 OOPIF（独立渲染进程）。一个会话几十个 widget 时它会一直涨，而 roughSize
+     只量数据、量不到它。所以：① 每会话最多 LIVE_FRAME_CAP 个挂载；② 离屏超 2 屏 → 卸成
+     **等高占位**（高度取卸载前实测值，所以版面不塌、滚动位置不动）；③ 回到 1 屏以内 →
+     重新挂（IntersectionObserver 提前一屏唤醒，见下面的 IO effect）。 */
+  const frameIdRef = useRef('')
+  if (!frameIdRef.current) frameIdRef.current = newFrameId()
+  const [suspended, setSuspended] = useState(false) // true = iframe 已卸载，挂着等高占位
+  const [suspendedH, setSuspendedH] = useState(0) // 占位高度 = 卸载前实测高度（px）
+  const suspendedRef = useRef(false)
+  suspendedRef.current = suspended
+  const lastFrameHRef = useRef(0) // 最后一次实测 iframe 高度（占位高度的兜底来源）
+  /* 探针**报过一次**真实高度没有。
+     为什么必须单独记：`.pv-frame` 的 CSS 兜底是 240px，探针回报前量到的 240 是**假的**。
+     若这时把它卸成占位，占位就永远停在 240（iframe 没了，探针再也没机会纠正）—— 高内容
+     被压扁 180px，而且是永久的。所以「没量到真高度」= 不许卸（见 host.height）。 */
+  const measuredRef = useRef(false)
+  const hoverRef = useRef(false)
+  hoverRef.current = frameHover
+  const docCharsRef = useRef(0)
   /* doc 是「挂载那一刻的画面」，不跟着主题重算（R1）；所以主题值走 ref 读最新，
      避免把它塞进 useMemo 的依赖里又变成"每切一次主题重造 srcDoc"。 */
   const resolvedRef = useRef(resolved)
@@ -740,8 +768,68 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
   // 注意不动 frameHover：流式下 srcDoc 会反复重载，若跟着复位，指针停在预览上时
   // 工具条会跟着闪。
   useEffect(() => {
+    measuredRef.current = false // 新文档要重新量（见 measuredRef 的注释）
     setHeight(undefined)
   }, [code])
+
+  /* 计量口径（R3）：srcdoc 字符数随 code 变（含注入的骨架/探针），[budget] 那行据此
+     算 frame 的估算字节。放 ref 而不是 effect 的依赖：注册只做一次，值随时读最新。 */
+  docCharsRef.current = doc.length
+
+  /* 注册到帧预算（每会话一个注册表，见 store/viewBudget 的 registerLiveFrame）。
+     `host` 里的闭包全部读 ref，所以注册只做一次 —— 若跟着 code/theme 重注册，每次
+     流式 chunk 都会把这块从「已注册」里摘掉再塞回去，决策器就会把它当成新块。
+     streaming 期间没有 iframe（见组件头注释），不注册；等围栏闭合再进账。 */
+  useEffect(() => {
+    if (streaming) return
+    const host: FrameHost = {
+      id: frameIdRef.current,
+      rect: () => blockRef.current?.getBoundingClientRect() ?? null,
+      // 探针点亮的 hover + CSS 命中（指针在占位/动作条上时 iframe 根本不存在）。
+      hovered: () => hoverRef.current || Boolean(blockRef.current?.matches(':hover')),
+      // 含「焦点在 iframe 元素自身」：焦点进了子文档时，父文档的 activeElement 就是 iframe。
+      focused: () => {
+        const a = typeof document === 'undefined' ? null : document.activeElement
+        return Boolean(a && blockRef.current?.contains(a))
+      },
+      live: () => !suspendedRef.current,
+      height: () => {
+        if (!measuredRef.current) return 0 // 探针还没报过 → 现在的 240 是 CSS 兜底，不是内容高度
+        const px = frameRef.current?.getBoundingClientRect().height ?? 0
+        if (px > 0) lastFrameHRef.current = px
+        return px > 0 ? px : lastFrameHRef.current
+      },
+      docChars: () => docCharsRef.current,
+      // 卸载：height 是**卸载前实测高度**，原样当占位高度（误差 0 —— 同一个盒子换了内容）。
+      suspend: (px) => {
+        lastFrameHRef.current = px
+        setSuspendedH(px)
+        setSuspended(true)
+        setFrameHover(false) // 探针已不在，别再留一个常驻动作条
+      },
+      resume: () => setSuspended(false),
+    }
+    const off = registerLiveFrame(host)
+    return off
+  }, [streaming])
+
+  /* 回到视口 → 重新挂载。rootMargin 提前一屏（与 FRAME_NEAR_SCREENS 同一个数）：
+     滚到眼前才唤醒已经来不及了，那会是一块白。这里只负责**唤醒**，判定仍在
+     runFrameBudget 里（一条决策路径，避免「IO 说挂、planner 说卸」的拉锯）。 */
+  useEffect(() => {
+    if (streaming) return
+    const el = blockRef.current
+    if (!el || typeof IntersectionObserver === 'undefined') return
+    const m = `${FRAME_NEAR_SCREENS * 100}% 0px ${FRAME_NEAR_SCREENS * 100}% 0px`
+    const io = new IntersectionObserver(() => scheduleFrameBudget(), { rootMargin: m })
+    io.observe(el)
+    return () => io.disconnect()
+  }, [streaming])
+
+  // 切到源码 / 切回预览也是「用户在看这块」的信号：让决策器重算一次。
+  useEffect(() => {
+    scheduleFrameBudget()
+  }, [mode, streaming])
 
   // 接收 iframe 内探针上报：高度 + 悬停 + 「把这句话发回会话」。
   //
@@ -796,7 +884,10 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
       if (d.__htmlh === undefined && d.__htmlhover === undefined) return
       const h = d.__htmlh
       // 不在这里截断：这块要按内容**完整**渲染（预览没有高度上限，超出由 iframe 内滚）
-      if (typeof h === 'number' && h > 0) setHeight(Math.max(h + 2, 40))
+      if (typeof h === 'number' && h > 0) {
+        measuredRef.current = true
+        setHeight(Math.max(h + 2, 40))
+      }
       if (d.__htmlhover === 1) setFrameHover(true)
     }
     window.addEventListener('message', onMsg)
@@ -929,15 +1020,31 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
           {/* 每次（重新）加载都补一条主题消息（onLoad）：srcDoc 只会在 code 变化时换，
               那时首帧已按 resolvedRef 烘过底色；这条让「首帧」与「主题热更新」共用同一口径。 */}
           {mode === 'preview' ? (
-            <iframe
-              ref={frameRef}
-              className="pv-frame"
-              sandbox="allow-scripts"
-              srcDoc={doc}
-              onLoad={postTheme}
-              style={height != null ? { height } : undefined}
-              title={t('md.htmlPreview')}
-            />
+            suspended ? (
+              /* 离屏占位：高度 = **卸载前实测高度**（getBoundingClientRect，见 host.height）。
+                 用同一个 .pv-frame 尺寸盒（display:block;width:100%）而不是新盒子，版式、
+                 外边距、圆角全部由既有的 .pv-body 承担 ⇒ 换内容不换几何，scrollTop 不动。
+                 `data-frame-suspended` 是 e2e/verify_frame_cap.mjs 的判据，别改名字。 */
+              <div
+                className="pv-frame pv-suspended"
+                data-frame-suspended="1"
+                data-frame-height={Math.round(suspendedH)}
+                style={{ height: suspendedH }}
+                role="note"
+              >
+                <span className="pv-suspended-hint">{t('md.htmlSuspended')}</span>
+              </div>
+            ) : (
+              <iframe
+                ref={frameRef}
+                className="pv-frame"
+                sandbox="allow-scripts"
+                srcDoc={doc}
+                onLoad={postTheme}
+                style={height != null ? { height } : undefined}
+                title={t('md.htmlPreview')}
+              />
+            )
           ) : (
             <pre className="pv-code">{code}</pre>
           )}

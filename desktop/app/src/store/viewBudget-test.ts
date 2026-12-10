@@ -10,6 +10,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  FRAME_FAR_SCREENS,
+  FRAME_NEAR_SCREENS,
+  FRAME_OVERHEAD_BYTES,
+  LIVE_FRAME_CAP,
+  frameBudgetLine,
+  frameBudgetStats,
+  frameDistance,
+  frameEstimateBytes,
+  planFrameBudget,
+  registerLiveFrame,
+  resetFrameBudgetForTests,
   VIEW_BUDGET_BYTES,
   VIEW_BUDGET_PRESSURE_BYTES,
   VIEW_KEEP_AGENT_CARDS,
@@ -234,4 +245,166 @@ test('currentBudgetBytes：颠簸时预算收紧', () => {
   assert.equal(currentBudgetBytes(), VIEW_BUDGET_BYTES)
   setMemPressure({ free: 100, total: 1000, swapFree: 100, swapTotal: 1000, at: 0 })
   assert.equal(currentBudgetBytes(), VIEW_BUDGET_PRESSURE_BYTES)
+})
+// ————————————————————————————————————————————————————————————————————————————
+// 七、live iframe 预算（R2/R3，2026-12 · 20-perf §3）
+//
+// 为什么钉这些：```html 围栏的实时预览是**真浏览上下文**（opaque origin ⇒ OOPIF，
+// 独立渲染进程），roughSize 一个字都量不到它。写错的每一种表现都是静默的：
+//   ① 上限把**屏内**也卸了 → 用户眼前的 widget 变成一块占位（比多占几 MB 难解释得多）；
+//   ② 卸了却没留住高度 → 版面塌陷、scrollTop 跳，读者「滚着滚着位置就变了」；
+//   ③ 用「总挂载数」当硬上限 → 屏内 8 个块时永远有 2 个是占位，等于内容缺失；
+//   ④ 不可量的（在别的 tab 里）被当成「屏内」→ 永远不卸，白留一份内存。
+// ————————————————————————————————————————————————————————————————————————————
+
+/** 造一批 400px 一块的槽位（真机姿势：一屏看到 2 个多，1 屏内 5 个）。 */
+const slotsEvery = (n: number, step = 400, screen = 900) =>
+  Array.from({ length: n }, (_, i) => {
+    const top = i * step
+    const bottom = top + step - 10
+    return {
+      id: `f${i}`,
+      live: true,
+      measurable: true,
+      distance: frameDistance({ top, bottom }, 0, screen),
+      hovered: false,
+      focused: false,
+    }
+  })
+
+test('frameDistance：视口内 = 0；上/下越界各报最近边的距离', () => {
+  assert.equal(frameDistance({ top: -50, bottom: 100 }, 0, 900), 0)
+  assert.equal(frameDistance({ top: 100, bottom: 800 }, 0, 900), 0)
+  assert.equal(frameDistance({ top: 1000, bottom: 1300 }, 0, 900), 100) // 在下面 100px
+  assert.equal(frameDistance({ top: -300, bottom: -50 }, 0, 900), 50) // 在上面 50px
+})
+
+test('frameEstimateBytes：口径 = srcdoc×2 + 固定开销（与 roughSize 的 2 字节/字符一致）', () => {
+  assert.equal(frameEstimateBytes(0), FRAME_OVERHEAD_BYTES)
+  assert.equal(frameEstimateBytes(1000), FRAME_OVERHEAD_BYTES + 2000)
+  assert.equal(frameEstimateBytes(-5), FRAME_OVERHEAD_BYTES) // 脏值不产生负字节
+})
+
+test('planFrameBudget：10 块里只留上限数，且**只卸离屏的**（最远的先卸）', () => {
+  const screen = 900
+  const slots = slotsEvery(10, 400, screen)
+  const plan = planFrameBudget(slots, { screenPx: screen })
+  assert.equal(slots.length - plan.suspend.length, LIVE_FRAME_CAP,
+    `挂载数收敛到上限（卸了 ${plan.suspend.join(',')}）`)
+  for (const id of plan.suspend) {
+    const s = slots.find((x) => x.id === id)!
+    assert.ok(s.distance > FRAME_NEAR_SCREENS * screen,
+      `${id} 离屏 ${s.distance}px > ${FRAME_NEAR_SCREENS} 屏才允许卸（与 resume 门槛互补，防拉锯）`)
+  }
+  // 最远的先卸：最后一块（f9）必须在内，且顺序按距离降序。
+  assert.ok(plan.suspend.includes('f9'), '最远的那块被卸')
+  const dists = plan.suspend.map((id) => slots.find((s) => s.id === id)!.distance)
+  assert.deepEqual(dists, [...dists].sort((a, b) => b - a), '按距离从远到近卸')
+  // 屏内（与视口相交）的一个都不许卸。
+  for (const s of slots) {
+    if (s.distance === 0) assert.ok(!plan.suspend.includes(s.id), `${s.id} 在视口内，不得卸载`)
+  }
+  // 离屏 > 2 屏的一定卸（与上限无关）。
+  for (const s of slots) {
+    if (s.distance > FRAME_FAR_SCREENS * screen) assert.ok(plan.suspend.includes(s.id), `${s.id} 离屏 > 2 屏，必须卸`)
+  }
+})
+
+test('planFrameBudget：离屏 > 2 屏无条件卸 —— 没超上限也要卸', () => {
+  const screen = 900
+  // 只有 1 块，但它远在 3 屏之外：上限完全没超，仍然要卸（长会话的主闸）。
+  const slots = [{ id: 'only', live: true, measurable: true, distance: 3 * screen, hovered: false, focused: false }]
+  assert.deepEqual(planFrameBudget(slots, { screenPx: screen }).suspend, ['only'])
+  // 同一块回到 1.5 屏（没超 2 屏、也没超上限）→ 保持现状，不卸也不动。
+  const mid = [{ ...slots[0], distance: 1.5 * screen }]
+  assert.deepEqual(planFrameBudget(mid, { screenPx: screen }).suspend, [])
+})
+
+test('planFrameBudget：屏内永不被卸载 —— 屏内数 > 上限时**宁可不卸**', () => {
+  const screen = 900
+  // 8 块全在视口里（distance=0）→ 8 > 6，但没有「离屏候选」。
+  const slots = Array.from({ length: 8 }, (_, i) => ({
+    id: `v${i}`, live: true, measurable: true, distance: 0, hovered: false, focused: false,
+  }))
+  const plan = planFrameBudget(slots, { screenPx: screen })
+  assert.deepEqual(plan.suspend, [], '屏内一个都不卸（哪怕超过上限）')
+  assert.deepEqual(plan.resume, [])
+})
+
+test('planFrameBudget：hover 按住的块，即使离屏最远也不卸', () => {
+  const screen = 900
+  const slots = slotsEvery(10, 400, screen)
+  slots.find((s) => s.id === 'f9')!.hovered = true
+  const plan = planFrameBudget(slots, { screenPx: screen })
+  assert.ok(!plan.suspend.includes('f9'), '指针停在上面的块不卸载（哪怕它最远）')
+  assert.ok(plan.suspend.length >= 2, '于是更近的离屏块顶上来（总量仍然收敛）')
+})
+
+test('planFrameBudget：焦点留在远处的块不算「正在用」（点过一次就永久不卸 = 上限作废）', () => {
+  const screen = 900
+  const slots = slotsEvery(10, 400, screen)
+  slots.find((s) => s.id === 'f9')!.focused = true // 焦点还在 3 屏外那块里，但人已经走开
+  const plan = planFrameBudget(slots, { screenPx: screen })
+  assert.ok(plan.suspend.includes('f9'), '远处的焦点不保护（否则一整个会话都卸不掉）')
+  // 近处仍受保护：同一块挪回 0.5 屏并保留焦点 → 不卸。
+  const near = [{ ...slots[0], id: 'n', distance: 0.5 * screen, focused: true }]
+  assert.deepEqual(planFrameBudget(near, { screenPx: screen }).suspend, [])
+})
+
+test('planFrameBudget：滚回来 → 1 屏内的重新挂载，且**不会同一帧里又被卸**', () => {
+  const screen = 900
+  // 10 块按 100px 铺，前 6 块 live（其余是占位）。
+  const slots = Array.from({ length: 10 }, (_, i) => ({
+    id: `f${i}`, live: i < 6, measurable: true, distance: i * 100, hovered: false, focused: false,
+  }))
+  const plan = planFrameBudget(slots, { screenPx: screen })
+  assert.equal(plan.resume.length, 4, `1 屏内的 4 个占位重新挂载（实际 ${plan.resume.join(',')}）`)
+  for (const id of plan.resume) {
+    const s = slots.find((x) => x.id === id)!
+    assert.ok(s.distance <= FRAME_NEAR_SCREENS * screen, `${id} 只有在 1 屏内才 resume`)
+  }
+  assert.deepEqual(plan.suspend, [], '刚 resume 的块不得在同一帧里被上限反手卸掉（拉锯）')
+})
+
+test('planFrameBudget：量不出屏高（隐藏窗口）时不做任何决策', () => {
+  const slots = slotsEvery(10, 400, 900)
+  assert.deepEqual(planFrameBudget(slots, { screenPx: 0 }), { resume: [], suspend: [] })
+  assert.deepEqual(planFrameBudget(slots, { screenPx: Number.NaN }), { resume: [], suspend: [] })
+})
+
+test('planFrameBudget：不可量的（display:none 的 tab）不冒充屏内 —— 不 resume、照卸', () => {
+  const screen = 900
+  const slots = slotsEvery(8, 400, screen).map((s) => ({ ...s, measurable: false, distance: 0 }))
+  const plan = planFrameBudget(slots, { screenPx: screen })
+  assert.deepEqual(plan.resume, [], '不可量的不主动 resume（等它可见时 IO 再叫）')
+  assert.equal(plan.suspend.length, slots.length, '看不见的都不该占着浏览上下文')
+})
+
+test('计量：[budget] 那行拿到 frames live/注册数 + 估算 MB（R3）', () => {
+  resetFrameBudgetForTests()
+  const host = (id: string, live: boolean, docChars: number) => {
+    const h = {
+      id,
+      rect: () => null,
+      hovered: () => false,
+      focused: () => false,
+      live: () => live,
+      height: () => 240,
+      docChars: () => docChars,
+      suspend: () => {},
+      resume: () => {},
+    }
+    return h
+  }
+  const offA = registerLiveFrame(host('a', true, 1000))
+  registerLiveFrame(host('b', true, 0))
+  registerLiveFrame(host('c', false, 5000)) // 占位态：不计 live、不计字节
+  const st = frameBudgetStats()
+  assert.equal(st.live, 2, 'live 只数挂着 iframe 的')
+  assert.equal(st.mounted, 3, '注册数含占位态（它们仍然属于本会话）')
+  assert.equal(st.bytes, FRAME_OVERHEAD_BYTES * 2 + 2000)
+  assert.match(frameBudgetLine(), /^frames 2\/3 \d+\.\dMB$/, frameBudgetLine())
+  offA()
+  assert.equal(frameBudgetStats().mounted, 2, '注销后不再计入')
+  resetFrameBudgetForTests()
 })
