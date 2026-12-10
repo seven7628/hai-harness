@@ -122,7 +122,7 @@ func validateCycleFixture(t *testing.T, payload json.RawMessage) error {
 	return err
 }
 
-// TestBlockFixturesCoverage 守住「8 个错误码 + 16 个原语 + 4 个预设各有用例」的下限。
+// TestBlockFixturesCoverage 守住「8 个错误码 + 24 个原语 + 4 个预设各有用例」的下限。
 //
 // 不是穷举（fixture 内容归实现者维护），而是防止「fixture 被删到只剩两条」时测试仍旧全绿。
 func TestBlockFixturesCoverage(t *testing.T) {
@@ -144,7 +144,8 @@ func TestBlockFixturesCoverage(t *testing.T) {
 	if len(missing) > 0 {
 		t.Errorf("fixture 缺错误码：%s（已有：%s）", strings.Join(missing, ", "), strings.Join(sortedSet(codes), ", "))
 	}
-	// 16 个原语必须在 accept 用例里出现过（一条就够：045 是 S2 的全覆盖那条）。
+	// 24 个原语（S3：16 只读 + 8 交互）必须在 accept 用例里出现过（一条就够：045/046 是
+	// 全覆盖的那两条）。名单从 `types` 派生，数量单独钉 —— 见 wantPrimitives 的注释。
 	accepted := map[string]bool{}
 	for _, f := range fx {
 		if f.Expect != "accept" {
@@ -154,9 +155,13 @@ func TestBlockFixturesCoverage(t *testing.T) {
 			accepted[tname] = true
 		}
 	}
-	for _, def := range primitiveNames {
+	if got := len(primitiveNames()); got != wantPrimitives {
+		t.Errorf("代码词表 %d 个原语 ≠ %d（S3：16 只读 + 8 交互）；加/删原语要同时改 fixture 与这个数",
+			got, wantPrimitives)
+	}
+	for _, def := range primitiveNames() {
 		if !accepted[def] {
-			t.Errorf("accept fixture 缺类型 %q（S2 词表：%s）", def, typeNames())
+			t.Errorf("accept fixture 缺类型 %q（S3 的 %d 个原语：%s）", def, wantPrimitives, typeNames())
 		}
 	}
 	// 4 个预设也必须各有一条 accept 用例（夹具里出现即可 —— 展开等价另有一条断言）。
@@ -176,10 +181,22 @@ func TestBlockFixturesCoverage(t *testing.T) {
 	}
 }
 
-// primitiveNames S2 的 16 个原语（与 registry 一致；这里单独列一遍是为了让「删组件」也红）。
-var primitiveNames = []string{
-	"Card", "Row", "Column", "Text", "Heading", "Badge", "Divider", "KeyValue", "Alert",
-	"Table", "List", "Code", "Image", "Tabs", "Tab", "Progress",
+// wantPrimitives S3 的原语数 = 16 只读（S1 9 + S2 7）+ 8 交互。
+//
+// 为什么名单派生、数量却单独钉一个数：覆盖下限若**只**从 `types` 派生，删掉一个组件就只会
+// 让 `types` 少一项，覆盖断言照样绿（「拿词表校验词表」是空断言）。这个常量是「删组件也
+// 必须改测试」的那一半；另一半是 catalog_test 的 28 个名字（目录 ⇄ 代码词表相等）。
+const wantPrimitives = 24
+
+// primitiveNames 覆盖下限用的原语名 —— **从 `types`（spec.go 的唯一词表）派生**，不再手抄
+// 第二份。手抄的那份在 S3 加了 8 个交互原语后没跟上：删掉 `046-all-interactive-types.json`
+// 时 Go 侧仍然全绿，只有 TS 侧（blockSpec.ts 的 24 个）红了 —— 防漂移的闸门缺了一半。
+func primitiveNames() []string {
+	out := make([]string, 0, len(types))
+	for _, t := range types {
+		out = append(out, t.name)
+	}
+	return out
 }
 
 // typeNamesIn 从 fixture payload 里收集出现过的类型名（元组 [0] 与对象 "$"）。

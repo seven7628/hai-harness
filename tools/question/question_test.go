@@ -259,6 +259,47 @@ func TestValidParamsKind(t *testing.T) {
 	}
 }
 
+// TestAskUserRejectsBlockKind `{"kind":"block"}` 走**真实入参**那条路（不是常量层断言）：
+// `block` 是 `render_ui` 动作消息的 kind（协议 §7），不是组件 kind —— `ask_user` 必须报
+// unknown_kind，并把**可用的 5 个组件 kind** 原样回给模型（可教性：当轮就能自纠），且可用
+// 清单里绝不能出现 block（否则模型会照着抄一个刚被拒的值）。
+//
+// 为什么这条非得端到端：`IsQuestionKind("block")==false` 只证明词表里没有它；真正会出事的
+// 是「有人把 block 加进组件闭集」（`{kind:"block",question:…}` 于是通过组件校验、再在渲染层
+// 变成一块空白 —— 静默失败）。走 ValidParams 才能钉住归一化 + 校验 + 文案这条完整链路。
+func TestAskUserRejectsBlockKind(t *testing.T) {
+	args := `{"questions":[{"question":"x","kind":"block"}]}`
+	err := NewTool(nil).ValidParams(context.Background(), "", args)
+	if err == nil {
+		t.Fatalf("ask_user 接受了 kind=\"block\"（它是动作消息的 kind，不是组件 kind）：%s", args)
+	}
+	if got := ComponentErrorCode(err); got != CodeUnknownKind {
+		t.Fatalf("错误码 = %q，want %q（{kind:\"block\"} 是未知组件 kind）: %v", got, CodeUnknownKind, err)
+	}
+	msg := err.Error()
+	// ① 定位到那一题、并回显被拒的值（模型据此改这一题，而不是整批重来）。
+	if !strings.Contains(msg, "questions[0]") || !strings.Contains(msg, `"block"`) {
+		t.Errorf("文案应含 questions[0] 与 kind \"block\"（定位 + 回显）: %v", err)
+	}
+	// ② 可用的 kind 清单逐字出现（与 events.QuestionKindNames 同源，不另抄一份）。
+	const marker = "allowed: "
+	i := strings.Index(msg, marker)
+	if i < 0 {
+		t.Fatalf("文案缺可用 kind 清单（找不到 %q —— 模型只能猜该写什么）: %v", marker, err)
+	}
+	rest := msg[i+len(marker):]
+	j := strings.Index(rest, ")")
+	if j < 0 {
+		t.Fatalf("可用 kind 清单没有闭合括号（截不出来）：%v", err)
+	}
+	if allowed := rest[:j]; allowed != events.QuestionKindNames {
+		t.Errorf("可用 kind 清单 = %q，want %q（两处词表漂移了）: %v", allowed, events.QuestionKindNames, err)
+	}
+	if strings.Contains(rest[:j], events.BlockActionKind) {
+		t.Errorf("可用 kind 清单里出现了 %q —— 模型会照着抄一个刚被拒的值: %s", events.BlockActionKind, rest[:j])
+	}
+}
+
 // TestFormatAnswers 人类可读部分逐字节不变 + 其后一行机器可读 JSON（§3.2）。
 func TestFormatAnswers(t *testing.T) {
 	q1 := events.QuestionItem{Id: "q-1-1", Question: "用哪个方案？", Kind: events.QuestionKindChoice}

@@ -11,6 +11,7 @@
 // 四条断言：
 //   ① 名字集合：catalog.json vs blockSpec.ts 的 24 原语 + 4 预设 vs registry 的 24 条 —— 三者对齐；
 //   ② 每条都有 when/whenNot/required（模型靠 when 选类型，不靠 desc）；
+//   ②-b 每条 required **逐条等于** blockSpec.ts 的 props 声明（口径 = Go 的 requiredOf）；
 //   ③ desc ≤60 字符（全表 28 行 = 28 句，超了就是一次工具调用多付钱）；
 //   ④ 全表渲染成工具结果 ≤600 token（口径 = lab/measure-blocks-encoding.mjs 的 est）。
 //   ⑤ registry 的 description **就是**目录里的 desc（不许两套：S4 前这里有 24 句手写描述）。
@@ -110,7 +111,30 @@ for (const e of entries) {
   )
 }
 
-// ══ ③ desc ≤60 字符 ═══════════════════════════════════════════════════════
+// ══ ②-b required 必须等于代码 props 声明里的 required 位 ════════════════════
+// 口径与 Go 的 `TestCatalogEntriesComplete`（catalog_test.go 的 `requiredOf`）**同一条**：
+// 预设先查预设表、再查原语表，按 props 的声明顺序取 `required` 的那些名字，顺序也要一致。
+// 为什么非要这条（2026-12 实测）：把 `Image.required` 改成 `[]` 时 Go 红、TS 全绿 ——
+// 目录的 required 只在 Go 侧被校验，TS 侧只断言过 `Array.isArray`，两端的闸门就缺了一半。
+console.log('\n②-b required = blockSpec.ts 的 props 声明（与 Go 的 requiredOf 同一口径）')
+const requiredOf = (name) => {
+  const def = spec.blockPreset(name) ?? spec.blockTypeDef(name)
+  if (!def) return null
+  return def.props.filter((p) => p.required).map((p) => p.name)
+}
+for (const e of entries) {
+  const code = requiredOf(e.name)
+  if (!code) {
+    check(`${e.name}: blockSpec.ts 里有声明`, false, `目录有 ${e.name}，代码没有（① 已红，这里给出处）`)
+    continue
+  }
+  check(
+    `${e.name}: required = [${code.join(', ')}]`,
+    JSON.stringify(e.required) === JSON.stringify(code),
+    `目录 ${JSON.stringify(e.required)}，代码 ${JSON.stringify(code)}`,
+  )
+}
+
 console.log('\n③ desc ≤60 字符（全表 28 行 = 28 句，每句都要能扫）')
 const longest = entries.map((e) => ({ name: e.name, n: [...e.desc].length })).sort((a, b) => b.n - a.n)[0]
 check(`最长一条 ${longest.name} = ${longest.n} 字符`, longest.n <= 60, String(longest.n))

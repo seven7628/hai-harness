@@ -7,6 +7,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  ACTION_KINDS,
+  BLOCK_ACTION_KIND,
+  COMPONENT_KINDS,
   DEFAULT_SUBMIT_LABEL,
   DEFAULT_SUBMIT_MODE,
   WIDGET_MAX_BYTES,
@@ -15,6 +18,7 @@ import {
   deriveWidgetState,
   decodeWidgetAction,
   encodeWidgetAction,
+  isActionKind,
   parseHaiUiBlock,
   validateComponent,
 } from './widgetSpec.ts'
@@ -499,4 +503,59 @@ test('decode：从末尾往前找，多个 json 围栏时取最后一个动作',
     '正文\n\n' +
     '```json\n{"ui_id":"w-new","action":"submit","kind":"text","data":{"text":"新"}}\n```'
   assert.deepEqual(decodeWidgetAction(text)?.data, { text: '新' })
+})
+
+// ── 动作 kind 的闭集（§7 的加法：5 个组件 kind + `block`）──────────────────────
+
+test('encodeWidgetAction：kind:"block" 的线上字段恰好是 ui_id/action/kind/data', () => {
+  const data = { owner: '张三', level: 'p0', retries: 3, notify: true, dry: false }
+  const fence = encodeWidgetAction({ uiId: 'h-1a2b3c4d', action: 'save-settings', kind: 'block', data })
+  assert.equal(
+    fence,
+    '```json\n{"ui_id":"h-1a2b3c4d","action":"save-settings","kind":"block",' +
+      '"data":{"owner":"张三","level":"p0","retries":3,"notify":true,"dry":false}}\n```',
+  )
+  const parsed = JSON.parse(fence.replace(/^```json\n/, '').replace(/\n```$/, ''))
+  // 键集合**恰好**这四个：多一个 = 消费方读到协议外的字段；少一个 = 消息读不出来。
+  assert.deepEqual(Object.keys(parsed), ['ui_id', 'action', 'kind', 'data'])
+  // 往返：块树的 data 是控件值快照（键 = 控件的 name），必须原样回来（不重排、不丢 boolean）
+  assert.deepEqual(decodeWidgetAction('设置好了\n\n' + fence), {
+    uiId: 'h-1a2b3c4d',
+    action: 'save-settings',
+    kind: 'block',
+    data,
+  })
+})
+
+test('encodeWidgetAction：kind:"block" 且无 data（只演练、没改任何控件）不写 data 键', () => {
+  const fence = encodeWidgetAction({ uiId: 'h-1', action: 'close', kind: 'block' })
+  assert.equal(fence, '```json\n{"ui_id":"h-1","action":"close","kind":"block"}\n```')
+})
+
+test('isActionKind / ACTION_KINDS：block 是动作 kind，但不是组件 kind', () => {
+  assert.equal(isActionKind('block'), true)
+  assert.equal(isActionKind(BLOCK_ACTION_KIND), true)
+  for (const k of COMPONENT_KINDS) assert.equal(isActionKind(k), true, `组件 kind ${k} 也必须是动作 kind`)
+  // 闭集 = 5 个组件 kind + block（顺序即文档 §7 的写法，Go 侧 events.ActionKindNames 同值同序）
+  assert.deepEqual(ACTION_KINDS, [...COMPONENT_KINDS, 'block'])
+
+  // 两条词表**故意**分开：`block` 没有 question/spec，混进 COMPONENT_KINDS 会让
+  // `{"kind":"block","question":…}` 通过组件校验、然后在渲染层变成一块空白。
+  assert.equal((COMPONENT_KINDS as readonly string[]).includes('block'), false)
+  rejects({ kind: 'block', question: 'x', spec: {} }, 'unknown_kind')
+})
+
+test('encodeWidgetAction：未知 kind 抛错（出站契约，不许发一条消费方只能忽略的消息）', () => {
+  for (const kind of ['chips', '', 'Block', 'block ', 'choice ']) {
+    assert.throws(
+      () => encodeWidgetAction({ uiId: 'h-1', action: 'submit', kind }),
+      /未知 kind/,
+      `kind=${JSON.stringify(kind)} 必须被拒绝`,
+    )
+  }
+  // 报错要给可用清单（只知道「错了」而不写「该写什么」等于让调用方猜）
+  assert.throws(
+    () => encodeWidgetAction({ uiId: 'h-1', action: 'submit', kind: 'chips' }),
+    /choice \| multi \| confirm \| form \| text \| block/,
+  )
 })

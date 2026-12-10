@@ -35,11 +35,14 @@ import { spawn } from 'child_process'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import net from 'net'
+import { freePort } from './_serve.mjs'
 import fs from 'fs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const APP = path.resolve(__dirname, '..')
-const PORT = Number(process.env.PORT || 4193)
+// 端口由内核分配（env PORT 可覆盖）：写死 4193 + --strictPort 时，一次被打断的跑会把端口留在
+// TIME_WAIT 或留下孤儿 vite，下一次直接 ERR_CONNECTION_REFUSED —— 看起来像「代码坏了」。
+const PORT = process.env.PORT ? Number(process.env.PORT) : await freePort()
 
 // 上限常量**从源码读**：e2e 里再写一个 6 就等于两个真相来源，改了源码不改这里，
 // 断言会「因为测试自己的数字」而变绿/变红。读不到就直接失败（不要静默回落）。
