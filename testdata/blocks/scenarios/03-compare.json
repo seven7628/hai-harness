@@ -1,0 +1,127 @@
+{
+  "name": "方案对比（Compare 预设）",
+  "why": "3 个方案：预设一行；老写法是 Card>Row>3×Column，每个方案的标题还要一层 Heading+Text 节点",
+  "maxRatio": 0.5,
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Compare",
+        {
+          "title": "三种取舍",
+          "items": [
+            [
+              "方案 A",
+              "改 schema，一次到位。代价：**所有会话**缓存失效一次。"
+            ],
+            [
+              "方案 B",
+              "加新工具，不动旧 schema。代价：两个入口长期并存。"
+            ],
+            [
+              "方案 C",
+              "只加预设，schema 与工具都不动。代价：表达力受限于预设。"
+            ]
+          ]
+        }
+      ]
+    ]
+  },
+  "nested": {
+    "version": 1,
+    "blocks": [
+      {
+        "type": "Card",
+        "props": {
+          "title": "三种取舍"
+        },
+        "children": [
+          {
+            "type": "Row",
+            "props": {},
+            "children": [
+              {
+                "type": "Column",
+                "props": {},
+                "children": [
+                  {
+                    "type": "Heading",
+                    "props": {
+                      "level": 3
+                    },
+                    "children": [
+                      {
+                        "type": "Text",
+                        "props": {
+                          "md": "方案 A"
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "type": "Text",
+                    "props": {
+                      "md": "改 schema，一次到位。代价：**所有会话**缓存失效一次。"
+                    }
+                  }
+                ]
+              },
+              {
+                "type": "Column",
+                "props": {},
+                "children": [
+                  {
+                    "type": "Heading",
+                    "props": {
+                      "level": 3
+                    },
+                    "children": [
+                      {
+                        "type": "Text",
+                        "props": {
+                          "md": "方案 B"
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "type": "Text",
+                    "props": {
+                      "md": "加新工具，不动旧 schema。代价：两个入口长期并存。"
+                    }
+                  }
+                ]
+              },
+              {
+                "type": "Column",
+                "props": {},
+                "children": [
+                  {
+                    "type": "Heading",
+                    "props": {
+                      "level": 3
+                    },
+                    "children": [
+                      {
+                        "type": "Text",
+                        "props": {
+                          "md": "方案 C"
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "type": "Text",
+                    "props": {
+                      "md": "只加预设，schema 与工具都不动。代价：表达力受限于预设。"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

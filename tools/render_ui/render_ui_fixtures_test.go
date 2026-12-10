@@ -7,6 +7,7 @@ package render_ui
 // 「前端能画、模型被拒」都只会表现成用户看到的空白，所以这里必须谁放宽谁红。
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -17,12 +18,15 @@ import (
 )
 
 type blockFixture struct {
-	Name    string          `json:"name"`
-	Expect  string          `json:"expect"` // accept | reject
-	Code    string          `json:"code"`   // 仅 reject：期望错误码（与 blockSpec.ts 逐字一致）
-	Why     string          `json:"why"`
-	Build   string          `json:"build"` // "" | "cycle"（把 payload.blocks[0] 塞进自己的子节点）
-	Payload json.RawMessage `json:"payload"`
+	Name   string `json:"name"`
+	Expect string `json:"expect"` // accept | reject
+	Code   string `json:"code"`   // 仅 reject：期望错误码（与 blockSpec.ts 逐字一致）
+	Why    string `json:"why"`
+	Build  string `json:"build"` // "" | "cycle"（把 payload.blocks[0] 塞进自己的子节点）
+	// ExpandsTo 只有「预设只是糖」那条 fixture 带：手写等价原语树。展开结果必须与它
+	// **逐字节**相同（canonicalJson 相等），否则「预设」就变成了第二套渲染器。
+	ExpandsTo json.RawMessage `json:"expandsTo"`
+	Payload   json.RawMessage `json:"payload"`
 }
 
 func loadFixtures(t *testing.T) []struct {
@@ -118,7 +122,7 @@ func validateCycleFixture(t *testing.T, payload json.RawMessage) error {
 	return err
 }
 
-// TestBlockFixturesCoverage 守住「8 个错误码 + 9 个原语各有用例」的下限。
+// TestBlockFixturesCoverage 守住「8 个错误码 + 16 个原语 + 4 个预设各有用例」的下限。
 //
 // 不是穷举（fixture 内容归实现者维护），而是防止「fixture 被删到只剩两条」时测试仍旧全绿。
 func TestBlockFixturesCoverage(t *testing.T) {
@@ -140,7 +144,7 @@ func TestBlockFixturesCoverage(t *testing.T) {
 	if len(missing) > 0 {
 		t.Errorf("fixture 缺错误码：%s（已有：%s）", strings.Join(missing, ", "), strings.Join(sortedSet(codes), ", "))
 	}
-	// 9 个原语必须在 accept 用例里出现过（一条就够：040 是全覆盖那条）。
+	// 16 个原语必须在 accept 用例里出现过（一条就够：045 是 S2 的全覆盖那条）。
 	accepted := map[string]bool{}
 	for _, f := range fx {
 		if f.Expect != "accept" {
@@ -150,9 +154,21 @@ func TestBlockFixturesCoverage(t *testing.T) {
 			accepted[tname] = true
 		}
 	}
-	for _, def := range types9 {
+	for _, def := range primitiveNames {
 		if !accepted[def] {
-			t.Errorf("accept fixture 缺类型 %q（S1 词表：%s）", def, typeNames())
+			t.Errorf("accept fixture 缺类型 %q（S2 词表：%s）", def, typeNames())
+		}
+	}
+	// 4 个预设也必须各有一条 accept 用例（夹具里出现即可 —— 展开等价另有一条断言）。
+	presetSeen := map[string]bool{}
+	for _, f := range fx {
+		for _, tname := range typeNamesIn(f.Payload) {
+			presetSeen[tname] = true
+		}
+	}
+	for _, p := range presets {
+		if !presetSeen[p.name] {
+			t.Errorf("accept fixture 缺预设 %q（预设不是第二套渲染器，但必须有糖的用例）", p.name)
 		}
 	}
 	if len(fx) < 12 {
@@ -160,8 +176,11 @@ func TestBlockFixturesCoverage(t *testing.T) {
 	}
 }
 
-// types9 S1 的 9 个原语（与 registry 一致；这里单独列一遍是为了让「删组件」也红）。
-var types9 = []string{"Card", "Row", "Column", "Text", "Heading", "Badge", "Divider", "KeyValue", "Alert"}
+// primitiveNames S2 的 16 个原语（与 registry 一致；这里单独列一遍是为了让「删组件」也红）。
+var primitiveNames = []string{
+	"Card", "Row", "Column", "Text", "Heading", "Badge", "Divider", "KeyValue", "Alert",
+	"Table", "List", "Code", "Image", "Tabs", "Tab", "Progress",
+}
 
 // typeNamesIn 从 fixture payload 里收集出现过的类型名（元组 [0] 与对象 "$"）。
 func typeNamesIn(payload json.RawMessage) []string {
@@ -175,7 +194,12 @@ func typeNamesIn(payload json.RawMessage) []string {
 					out = append(out, s)
 				}
 			}
-			for _, it := range x[1:] {
+			// 从下标 1 起（x 可能为空数组：先切片再遍历会 panic —— fixture 里
+			// Table/List 的空 items 就是这种）。
+			for i, it := range x {
+				if i == 0 {
+					continue
+				}
 				out = append(out, walk(it)...)
 			}
 		case map[string]any:
@@ -215,4 +239,47 @@ func sortedSet(m map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// TestPresetExpansionIsSugar 预设只是糖：展开结果与**手写等价原语**逐字节相同。
+//
+// 这条断言的意图（§11 风险表「预设不够用导致模型硬套」的反面）：预设不能偷偷长成第二套
+// 渲染器 —— 它的全部语义都必须是原语的那棵树。用 canonicalJson 比，因为那才是字节口径
+// （8 KB 上限与实例 id 的种子）；比「肉眼一样」不算数。
+//
+// 夹具形如 `{"payload":{…预设…},"expandsTo":{"blocks":[…原语…]}}`；同一份文件被 TS 侧
+// `npm run test:block-spec` 读（两端各断言一次，防止一侧改了展开拓扑）。
+func TestPresetExpansionIsSugar(t *testing.T) {
+	checked := 0
+	for _, f := range loadFixtures(t) {
+		if len(f.ExpandsTo) == 0 {
+			continue
+		}
+		checked++
+		var src, want struct {
+			Blocks []any `json:"blocks"`
+		}
+		decode := func(raw json.RawMessage, into any) {
+			t.Helper()
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber() // 与 Validate 同口径：数字停在原始词法上
+			if err := dec.Decode(into); err != nil {
+				t.Fatalf("%s: %v", f.file, err)
+			}
+		}
+		decode(f.Payload, &src)
+		decode(f.ExpandsTo, &want)
+		got := canonicalJSON(ExpandPresets(src.Blocks))
+		exp := canonicalJSON(want.Blocks)
+		if got != exp {
+			t.Fatalf("%s · %s：展开结果与手写原语不是逐字节相同\n展开: %s\n手写: %s", f.file, f.Name, got, exp)
+		}
+		// 糖不能绕过校验：带预设的入参必须照样过工具校验（节点数/深度按展开后的算）。
+		if err := NewTool().ValidParams(context.Background(), name, string(f.Payload)); err != nil {
+			t.Fatalf("%s：带预设的树应当通过校验，实际失败: %v", f.file, err)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("共享 fixture 缺 expandsTo：预设糖的逐字节断言必须存在")
+	}
 }

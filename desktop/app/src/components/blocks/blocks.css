@@ -1,4 +1,5 @@
-/* blocks.css —— UI 积木（块树）的样式：S1 的 9 个只读原语。
+/* blocks.css —— UI 积木（块树）的样式：S2 的 16 个只读原语（含 Table/Tabs/Progress 与 KPI 指标组）。
+ * 预设没有样式：它们在规范化阶段展开成原语（外观完全由这里的原语决定）。
  *
  * 纪律（AGENTS.md §3）：
  *   · **只用设计 token**：卡面 --paper-2 · 凹陷/徽标底 --paper-3 · 正文 --ink · 说明 --ink-3
@@ -334,4 +335,356 @@
 }
 .ru-note-err {
   color: var(--crimson);
+}
+/* ═══════════════════════════════════════════════════════════════════════════
+ * S2：Table / List / Code / Image / Tabs / Progress
+ *
+ * 仍然只用设计 token；圆角三档（8 行/输入 · 10 块 · 12 容器）；焦点环 --focus-ring；
+ * 状态色只在状态上。整块宽度由容器决定，表格自己横向滚动（不撑破中栏）。
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/* 视觉隐藏但仍在无障碍树里（表格没有 caption 时的兜底名）。 */
+.blk-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ── Table ─────────────────────────────────────────────────────────────── */
+
+.blk-table-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.blk-table-tools {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.blk-filter {
+  flex: 0 1 240px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--ink-line);
+  border-radius: 8px;
+  background: var(--paper-3);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  transition: border-color 150ms var(--ease);
+}
+.blk-filter::placeholder {
+  color: var(--ink-3);
+}
+.blk-filter:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: transparent;
+}
+
+.blk-table-scroll {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.blk-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.blk-table-cap {
+  caption-side: top;
+  text-align: left;
+  padding: 0 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.blk-table th,
+.blk-table td {
+  border-bottom: 1px solid color-mix(in srgb, var(--ink-line) 70%, transparent);
+  padding: 5px 8px;
+  text-align: left;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+.blk-table th {
+  color: var(--ink-3);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.blk-th-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  border-radius: 8px;
+}
+.blk-th-btn:hover {
+  color: var(--ink);
+}
+.blk-th-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.blk-th-btn[data-active='true'] {
+  color: var(--ink);
+}
+
+.blk-th-dir {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.blk-th-btn[data-active='true'] .blk-th-dir {
+  color: var(--cinnabar);
+}
+
+.blk-table-empty {
+  color: var(--ink-3);
+  font-size: 12px;
+  padding: 10px 8px;
+}
+
+.blk-table-pager {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.blk-page-btn {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--ink-line);
+  border-radius: 8px;
+  background: var(--paper-3);
+  color: var(--ink-2);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 150ms var(--ease), color 150ms var(--ease);
+}
+.blk-page-btn:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--ink-line-2);
+}
+.blk-page-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.blk-page-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.blk-page-total {
+  margin-left: auto;
+}
+
+/* ── List ──────────────────────────────────────────────────────────────── */
+
+.blk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 1.25em;
+  min-width: 0;
+}
+.blk-list > .blk-li {
+  min-width: 0;
+}
+.blk-li-t {
+  color: var(--ink);
+}
+.blk-li-d {
+  margin-left: 8px;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+/* ── Code（复用 markdown 的 .codeblock，只收外层间距）────────────────────── */
+
+.blk-code {
+  min-width: 0;
+}
+.blk-code .codeblock {
+  margin: 0;
+}
+
+/* ── Image ─────────────────────────────────────────────────────────────── */
+
+.blk-img {
+  display: block;
+  min-width: 0;
+}
+.blk-img img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+  border: 1px solid var(--ink-line);
+  background: var(--paper-3);
+}
+
+/* ── Tabs（本地切换态；不持久、不回传）──────────────────────────────────── */
+
+.blk-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.blk-tablist {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--ink-line);
+  padding-bottom: 6px;
+}
+
+.blk-tab {
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: color 150ms var(--ease), border-color 150ms var(--ease), background-color 150ms var(--ease);
+}
+.blk-tab:hover {
+  color: var(--ink);
+  background: var(--paper-3);
+}
+.blk-tab[data-active='true'] {
+  color: var(--cinnabar);
+  border-color: color-mix(in srgb, var(--cinnabar) 40%, var(--ink-line));
+  background: var(--paper-2);
+}
+.blk-tab:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.blk-tabpanes {
+  min-width: 0;
+}
+.blk-tabwrap {
+  min-width: 0;
+}
+.blk-tabwrap[hidden],
+.blk-tabpane[hidden] {
+  display: none;
+}
+.blk-tabpane {
+  min-width: 0;
+}
+
+/* ── Progress ──────────────────────────────────────────────────────────── */
+
+.blk-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.blk-progress-hd {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.blk-progress-label {
+  color: var(--ink-2);
+}
+
+.blk-progress-val {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.blk-progress-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--paper-3);
+  border: 1px solid var(--ink-line);
+  overflow: hidden;
+}
+
+.blk-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--cinnabar-2);
+  transition: width 180ms var(--ease);
+}
+/* ── KeyValue layout=grid：横向指标组（`KpiCard` 展开成它）─────────────────
+ * 设计输入（2026-12，审计截图「4 行竖排像设置页」）：2-4 列、数值 20-22px `--ink`、
+ * label 12px `--ink-3`、**不画行分隔线**；≤560px（container query）折成 2 列。
+ * grid 的列数由 `minmax(22%, 1fr)` 决定：一行最多 4 列（100/22 = 4），项少时 auto-fit
+ * 收起空轨道（3 项 = 3 列铺满），所以「2-4 列」不需要按项数写分支。
+ */
+.blk-kv[data-layout='grid'] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(22%, 1fr));
+  gap: 14px 16px;
+}
+
+.blk-kv[data-layout='grid'] .blk-kv-row {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 0;
+  border-bottom: 0;
+}
+
+.blk-kv[data-layout='grid'] .blk-kv-k {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.blk-kv[data-layout='grid'] .blk-kv-v {
+  flex: 0 0 auto;
+  font-size: 21px;
+  line-height: 1.2;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+/* 窄容器：2 列（阈值与 Row 折列同一处：.blk-tree 的 container query）。 */
+@container blk (max-width: 560px) {
+  .blk-kv[data-layout='grid'] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }

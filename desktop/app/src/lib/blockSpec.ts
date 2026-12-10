@@ -1,8 +1,9 @@
 // blockSpec.ts —— UI 积木（块树）v1 的**唯一**规范化 / 校验 / 实例 id 派生入口。
 //
 // 规范：docs/agentic-ui/40-blocks.md §2（元组编码）、§4（组合规则）、§5（前缀缓存）、
-//       §8（降级）。实现：S1 = 9 个只读原语（Card/Row/Column/Text/Heading/Badge/Divider/
-//       KeyValue/Alert），没有交互、没有预设、没有 Table。
+//       §8（降级）。S1 = 9 个只读原语；**S2 = 16 个只读原语 + 4 个预设**（Table/List/Code/
+//       Image/Tabs+Tab/Progress，以及 KpiCard/LogTable/Compare/Steps）。
+//       预设**在规范化阶段展开成原语**（不是第二套渲染器），展开后走同一条校验/渲染/a11y 路径。
 //
 // 为什么和 `tools/render_ui/spec.go` 长得一模一样（逐条对齐，不是巧合）：
 //   · 同一条声明有两个消费者 —— Go 侧在**工具调用时**校验（模型当轮拿到可教错误），TS 侧在
@@ -22,7 +23,8 @@
 //      （丢了等于替模型改它想说的话）。
 //   4. **渲染是宽容的**（§8）：未知类型 → `<details>` + chip；props 非法 → fallback 文本；
 //      只有结构坏了（形状/环/超深/超限）才整块降级成代码块。
-//   5. 上限：整树 ≤8 KB（规范化 JSON 的 UTF-8 字节）、节点 ≤40、深度 ≤4（根 = 1 层）。
+//   5. 上限：整树 ≤8 KB（**模型写入形态**的规范化 JSON 字节）、节点 ≤40、深度 ≤4（根 = 1 层；
+//      预设按**展开后**的树算深度与节点数 —— 那才是读者屏幕上真正多出来的结构）。
 //
 // 本模块零 React / 零 store / 零 DOM 依赖（只用 TextEncoder），可被 `node --test` 直接跑。
 
@@ -30,12 +32,10 @@
 
 /** 整树规范化 JSON 的字节上限（§4 第二条，沿用既有声明上限）。 */
 export const BLOCK_MAX_BYTES = 8192
-/** 块节点数上限（字符串正文不算节点）。 */
+/** 块节点数上限（字符串正文不算节点；预设展开后按原语算）。 */
 export const BLOCK_MAX_NODES = 40
-/** 深度上限（根节点算第 1 层）。 */
+/** 深度上限（根节点算第 1 层；预设展开的每一层都算）。 */
 export const BLOCK_MAX_DEPTH = 4
-/** KeyValue 的行数上限（吃数据的叶子要短：它的收益来自「一行一条」，不是表格）。 */
-export const BLOCK_KEYVALUE_MAX_ITEMS = 12
 
 /** 错误码闭集（与 `tools/render_ui/spec.go` 的 Code* 常量逐字一致）。 */
 export const BLOCK_ERROR_CODES = [
@@ -51,65 +51,174 @@ export const BLOCK_ERROR_CODES = [
 export type BlockErrorCode = (typeof BLOCK_ERROR_CODES)[number]
 
 /** 子节点策略（§4 第一条：容器声明可放的子类型）。 */
-export type ChildrenPolicy = 'any' | 'text' | 'none'
+export type ChildrenPolicy = 'any' | 'text' | 'none' | 'tabs'
 
+/**
+ * 一个字段的声明。`sig` 是**给人看的签名片段**（错误回教里的 `name?: 片段`）：
+ * 形状相同的字段（Table.cols 与 KpiCard.stats 都是 [[a,b]]）语义不同，签名必须说清。
+ */
 export interface BlockPropDef {
   name: string
-  kind: 'string' | 'enum' | 'int_enum' | 'keyvalue'
+  kind: 'string' | 'enum' | 'int_enum' | 'pairs' | 'pair' | 'rows' | 'strings' | 'bool' | 'range'
   values?: readonly string[]
   ints?: readonly number[]
+  /** pairs / strings 的项数上下限（0 = 不设）。 */
+  min?: number
+  max?: number
   required?: boolean
+  sig?: string
 }
 
 export interface BlockTypeDef {
   name: string
   children: ChildrenPolicy
   props: readonly BlockPropDef[]
+  /**
+   * 跨字段校验（字段之间、或字段与子节点之间）：单字段声明表达不了的关系
+   * （Table.rows 每行宽度 = len(cols)、List 不能是空的）。
+   */
+  check?: (props: Record<string, unknown>, children: unknown[]) => BlockFailure | null
+}
+
+/** 预设：**在规范化阶段展开成原语**，不是第二套渲染器（§3.1）。 */
+export interface BlockPresetDef {
+  name: string
+  props: readonly BlockPropDef[]
+  check?: (props: Record<string, unknown>, children: unknown[]) => BlockFailure | null
+  /** 只吃已校验过的 props，吐出一个原语元组（根）；深度按展开后的树算。 */
+  expand: (props: Record<string, unknown>) => unknown
 }
 
 const GAPS = ['s', 'm', 'l'] as const
 
 /**
- * S1 的 9 个只读原语。**顺序即错误信息里的顺序**（Go 侧同一张表、同一顺序）。
+ * S2 的 16 个只读原语。**顺序即错误信息里的顺序**（Go 侧同一张表、同一顺序）。
  *
- * 不在这里的东西（别顺手加）：`Table/List/Code/Image`（S2）、`Button/Input/…`（S3）、
- * `Tabs/Tab`（S2 的容器）。它们出现在模型输出里就是 `unknown_type` —— 那是最诚实的行为。
+ * 不在这里的东西（别顺手加）：`Button/Input/Select/…`（S3 的交互原语）。它们出现在模型
+ * 输出里就是 `unknown_type` —— 那是最诚实的行为。预设不在本表：它们先展开成这里的原语。
  */
 export const BLOCK_TYPES: readonly BlockTypeDef[] = [
-  { name: 'Card', children: 'any', props: [{ name: 'title', kind: 'string' }, { name: 'subtitle', kind: 'string' }, { name: 'gap', kind: 'enum', values: GAPS }] },
-  { name: 'Row', children: 'any', props: [{ name: 'gap', kind: 'enum', values: GAPS }] },
-  { name: 'Column', children: 'any', props: [{ name: 'gap', kind: 'enum', values: GAPS }] },
+  { name: 'Card', children: 'any', props: [{ name: 'title', kind: 'string' }, { name: 'subtitle', kind: 'string' }, { name: 'gap', kind: 'enum', values: GAPS, sig: 's|m|l' }] },
+  { name: 'Row', children: 'any', props: [{ name: 'gap', kind: 'enum', values: GAPS, sig: 's|m|l' }] },
+  { name: 'Column', children: 'any', props: [{ name: 'gap', kind: 'enum', values: GAPS, sig: 's|m|l' }] },
   { name: 'Text', children: 'text', props: [] },
-  { name: 'Heading', children: 'text', props: [{ name: 'level', kind: 'int_enum', ints: [2, 3, 4] }] },
-  { name: 'Badge', children: 'text', props: [{ name: 'tone', kind: 'enum', values: ['neutral', 'accent', 'success', 'warning', 'danger'] }] },
+  { name: 'Heading', children: 'text', props: [{ name: 'level', kind: 'int_enum', ints: [2, 3, 4], sig: '2|3|4' }] },
+  { name: 'Badge', children: 'text', props: [{ name: 'tone', kind: 'enum', values: ['neutral', 'accent', 'success', 'warning', 'danger'], sig: 'neutral|accent|success|warning|danger' }] },
   { name: 'Divider', children: 'none', props: [] },
-  { name: 'KeyValue', children: 'none', props: [{ name: 'items', kind: 'keyvalue', required: true }] },
-  { name: 'Alert', children: 'text', props: [{ name: 'level', kind: 'enum', values: ['info', 'warn', 'error'] }, { name: 'title', kind: 'string' }] },
+  {
+    name: 'KeyValue',
+    children: 'none',
+    props: [
+      { name: 'items', kind: 'pairs', min: 1, max: 12, required: true, sig: '[[label,value]] 1-12' },
+      // layout 是**呈现变体**（§2：并列变体用 prop，不新增类型）：rows = 设置页式逐行；
+      // grid = 横向指标组（数值大字、无分隔线，2-4 列）。KpiCard 用 grid。
+      { name: 'layout', kind: 'enum', values: ['rows', 'grid'], sig: 'rows|grid' },
+    ],
+  },
+  { name: 'Alert', children: 'text', props: [{ name: 'level', kind: 'enum', values: ['info', 'warn', 'error'], sig: 'info|warn|error' }, { name: 'title', kind: 'string' }] },
+  // ── S2 ──────────────────────────────────────────────────────────────────────
+  {
+    name: 'Table',
+    children: 'none',
+    props: [
+      { name: 'cols', kind: 'pairs', min: 1, max: 8, required: true, sig: '[[key,label]] 1-8' },
+      { name: 'rows', kind: 'rows', required: true, sig: '[[cell,…]] 每行长度 = len(cols)' },
+      { name: 'sortable', kind: 'bool' },
+      { name: 'filter', kind: 'bool' },
+      { name: 'caption', kind: 'string' },
+    ],
+    check: tableRowsWidth,
+  },
+  {
+    name: 'List',
+    children: 'any',
+    props: [
+      { name: 'ordered', kind: 'bool' },
+      { name: 'items', kind: 'strings', min: 1, max: 12, sig: '[[text,detail?]] 1-12' },
+    ],
+    check: listNotEmpty,
+  },
+  { name: 'Code', children: 'none', props: [{ name: 'code', kind: 'string', required: true }, { name: 'language', kind: 'string' }] },
+  {
+    name: 'Image',
+    children: 'none',
+    props: [
+      { name: 'src', kind: 'string', required: true, sig: 'string（URL 或工作区相对路径）' },
+      // alt 必填是**无障碍硬要求**（缺了它读屏只能念文件名）：缺 alt = props_invalid。
+      { name: 'alt', kind: 'string', required: true, sig: 'string（必填，无障碍硬要求）' },
+      { name: 'title', kind: 'string' },
+    ],
+  },
+  { name: 'Tabs', children: 'tabs', props: [] },
+  { name: 'Tab', children: 'any', props: [{ name: 'label', kind: 'string', required: true }] },
+  { name: 'Progress', children: 'none', props: [{ name: 'value', kind: 'range', min: 0, max: 100, required: true, sig: '0-100' }, { name: 'label', kind: 'string' }] },
+]
+
+/** 预设（模型首选，一行出结果）：展开后走同一条校验/渲染/a11y 路径。 */
+export const BLOCK_PRESETS: readonly BlockPresetDef[] = [
+  {
+    name: 'KpiCard',
+    props: [
+      { name: 'title', kind: 'string' },
+      { name: 'subtitle', kind: 'string' },
+      { name: 'stats', kind: 'pairs', min: 1, max: 8, required: true, sig: '[[label,value]] 1-8' },
+      { name: 'alert', kind: 'pair', sig: '[level,text]' },
+    ],
+    expand: expandKpiCard,
+  },
+  {
+    name: 'LogTable',
+    props: [
+      { name: 'title', kind: 'string' },
+      { name: 'cols', kind: 'pairs', min: 1, max: 8, required: true, sig: '[[key,label]] 1-8' },
+      { name: 'rows', kind: 'rows', required: true, sig: '[[cell,…]] 每行长度 = len(cols)' },
+    ],
+    check: tableRowsWidth,
+    expand: expandLogTable,
+  },
+  {
+    name: 'Compare',
+    props: [
+      { name: 'title', kind: 'string' },
+      { name: 'items', kind: 'pairs', min: 2, max: 4, required: true, sig: '[[title,md]] 2-4' },
+    ],
+    expand: expandCompare,
+  },
+  {
+    name: 'Steps',
+    props: [
+      { name: 'title', kind: 'string' },
+      { name: 'steps', kind: 'strings', min: 1, max: 8, required: true, sig: '[[label,detail?]] 1-8' },
+    ],
+    expand: expandSteps,
+  },
 ]
 
 export const BLOCK_TYPE_NAMES: readonly string[] = BLOCK_TYPES.map((t) => t.name)
+export const BLOCK_PRESET_NAMES: readonly string[] = BLOCK_PRESETS.map((p) => p.name)
 
 export function blockTypeDef(name: string): BlockTypeDef | undefined {
   return BLOCK_TYPES.find((t) => t.name === name)
 }
 
-/** 该类型的正确签名（错误回教只返**这一个**类型，§6 的错误回教层）。 */
+export function blockPreset(name: string): BlockPresetDef | undefined {
+  return BLOCK_PRESETS.find((p) => p.name === name)
+}
+
+/** 签名字符串（错误回教只返**这一个**类型/预设的签名，§6 的错误回教层）。 */
 export function blockSignature(name: string): string {
-  const def = blockTypeDef(name)
-  if (!def) return `${name}（S1 没有这个类型）`
-  if (!def.props.length) return `${def.name} {}`
-  const parts = def.props.map((p) => {
-    const v =
-      p.kind === 'enum'
-        ? (p.values ?? []).join('|')
-        : p.kind === 'int_enum'
-          ? (p.ints ?? []).join('|')
-          : p.kind === 'keyvalue'
-            ? '[[label,value]]'
-            : 'string'
+  const def = blockTypeDef(name) ?? blockPreset(name)
+  if (!def) return `${name}（S2 没有这个类型）`
+  return buildSignature(def.name, def.props)
+}
+
+function buildSignature(owner: string, defs: readonly BlockPropDef[]): string {
+  if (!defs.length) return `${owner} {}`
+  const parts = defs.map((p) => {
+    const v = p.sig ?? (p.kind === 'enum' ? (p.values ?? []).join('|') : p.kind === 'int_enum' ? (p.ints ?? []).join('|') : 'string')
     return `${p.name}${p.required ? '' : '?'}: ${v}`
   })
-  return `${def.name} { ${parts.join(', ')} }`
+  return `${owner} { ${parts.join(', ')} }`
 }
 
 // ─────────────────────────── 形状与结果类型 ───────────────────────────
@@ -217,7 +326,8 @@ interface WalkState {
  * 校验一份 `render_ui` 入参（`{version, blocks}`）。
  *
  * 校验顺序固定（Go 侧逐条照抄，否则同一份输入在两端会报不同的码）：
- * blocks 数组 → 字节上限 → 逐节点：节点数 → 深度 → 环 → 形状 → 类型 → props → 子节点。
+ * blocks 数组 → 字节上限（**模型写入形态**，预设未展开）→ 逐节点：形状 → 预设展开 →
+ * 节点数 → 深度 → 环 → 类型 → props → 跨字段 → 子节点。
  */
 export function validateRenderUiArgs(raw: unknown): RenderUiArgsResult {
   if (!isPlainObject(raw)) {
@@ -259,37 +369,66 @@ export function normalizeBlockTree(raw: unknown, opts: { strict?: boolean } = {}
 type NodeResult = BlockFailure | { ok: true; node: BlockNode }
 
 function walkNode(raw: unknown, depth: number, st: WalkState): NodeResult {
+  // 形状先解：预设要先认出名字才能展开（展开发生在**同一 depth**，预设本身不算节点）。
+  const parsed = parseNode(raw)
+  if (!parsed.ok) return parsed
+  const { type, props, children } = parsed
+
+  const preset = blockPreset(type)
+  if (preset) {
+    const expandable = !children.length && !validatePresetProps(type, preset, props) && !(preset.check?.(props, []) ?? null)
+    if (expandable) {
+      // 原地展开：根原语顶替预设（同一层），子树各占一层 —— 深度按读者真正看到的结构算。
+      return walkNode(preset.expand(props), depth, st)
+    }
+    if (st.strict) {
+      if (children.length) {
+        return fail('children_invalid', `${type} 是预设（会展开成原语），不接受子节点；内容写进 props（如 stats/items/steps）`)
+      }
+      const perr = validatePresetProps(type, preset, props)
+      if (perr) return perr
+      return preset.check?.(props, []) ?? fail('bad_shape', `${type} 展开失败`)
+    }
+    // 宽容模式（渲染路径）：非法/带子节点的预设原样保留成一个节点 —— 渲染层用 `<details>` +
+    // 原始 payload 降级（§8「绝不空白」），这里绝不抛错、更绝不吞掉它。
+  }
+
+  // 节点数先判：多画一个块是预算问题，不是形状问题。
   st.nodes++
   if (st.nodes > BLOCK_MAX_NODES) {
     return fail('too_many_nodes', `块节点 ${st.nodes} 个 > ${BLOCK_MAX_NODES}；把并列内容合并成一条 KeyValue，或拆成两次 render_ui`)
   }
   if (depth > BLOCK_MAX_DEPTH) {
-    return fail('too_deep', `深度 ${depth} > ${BLOCK_MAX_DEPTH}；拆掉一层包装（Card 里直接放内容，不必再套 Column）`)
+    return fail('too_deep', `深度 ${depth} > ${BLOCK_MAX_DEPTH}；拆掉一层包装（Card 里直接放内容，不必再套 Column；预设展开也会各占一层）`)
   }
+  let tracked = false
   if (typeof raw === 'object' && raw !== null) {
     if (st.path.has(raw)) {
       return fail('cycle', '块树里有自引用（一个块直接或间接包含自己）—— JSON 写不出环，检查是不是把同一个数组对象塞进了自己的子节点')
     }
     st.path.add(raw)
-    try {
-      return walkNodeInner(raw, depth, st)
-    } finally {
-      st.path.delete(raw)
-    }
+    tracked = true
   }
-  return walkNodeInner(raw, depth, st)
+  try {
+    return walkNodeInner(type, props, children, depth, st)
+  } finally {
+    if (tracked) st.path.delete(raw as object)
+  }
 }
 
-function walkNodeInner(raw: unknown, depth: number, st: WalkState): NodeResult {
-  const parsed = parseNode(raw)
-  if (!parsed.ok) return parsed
-  const { type, props, children } = parsed
+function walkNodeInner(
+  type: string,
+  props: Record<string, unknown>,
+  children: unknown[],
+  depth: number,
+  st: WalkState,
+): NodeResult {
   const def = blockTypeDef(type)
   if (!def) {
     if (st.strict) {
       return fail(
         'unknown_type',
-        `未知类型 ${type}；S1 只有 ${BLOCK_TYPE_NAMES.join(' ')}（Tabs/Tab、Table/List/Code/Image 与 Button/Input 等分别在 S2/S3）`,
+        `未知类型 ${type}；S2 原语：${BLOCK_TYPE_NAMES.join(' ')}；预设（展开成原语）：${BLOCK_PRESET_NAMES.join(' ')}；Button/Input 等交互原语在 S3`,
       )
     }
   } else {
@@ -297,6 +436,8 @@ function walkNodeInner(raw: unknown, depth: number, st: WalkState): NodeResult {
     if (st.strict) {
       const perr = validateBlockProps(def, props)
       if (perr) return perr
+      const cerr = def.check?.(props, children) ?? null
+      if (cerr) return cerr
     }
   }
 
@@ -327,6 +468,9 @@ export function childrenRule(def: BlockTypeDef, childType: string): BlockFailure
   }
   if (def.children === 'text') {
     return fail('children_invalid', `${def.name} 只接受正文文本，收到 ${childType}；要放块请用 Card/Row/Column`)
+  }
+  if (def.children === 'tabs' && childType !== 'Tab') {
+    return fail('children_invalid', `Tabs 只接受 Tab（收到 ${childType}）；每个页签写 ["Tab",{"label":"…"},内容]`)
   }
   return null
 }
@@ -379,7 +523,17 @@ function parseNode(raw: unknown): { ok: true; type: string; props: Record<string
 
 /** 逐字段校验（未知字段一律拒绝：静默丢弃等于替模型改它想说的话）。 */
 export function validateBlockProps(def: BlockTypeDef, props: Record<string, unknown>): BlockFailure | null {
-  const known = new Map(def.props.map((p) => [p.name, p]))
+  return validatePropsOf(def.name, def.props, props)
+}
+
+/** 预设的 props 校验（与 `validateBlockProps` 同一条路径：规则只有一份）。 */
+export function validatePresetProps(name: string, preset: BlockPresetDef, props: Record<string, unknown>): BlockFailure | null {
+  return validatePropsOf(name, preset.props, props)
+}
+
+function validatePropsOf(owner: string, defs: readonly BlockPropDef[], props: Record<string, unknown>): BlockFailure | null {
+  const sig = buildSignature(owner, defs)
+  const known = new Map(defs.map((p) => [p.name, p]))
   for (const key of Object.keys(props).sort()) {
     const v = props[key]
     if (v === null || v === undefined) continue // null = 缺省（与 Go 同义）
@@ -389,57 +543,103 @@ export function validateBlockProps(def: BlockTypeDef, props: Record<string, unkn
         key === 'style' || key === 'className' || key === 'class' || key === 'width' || key === 'color' || key === 'css'
           ? '；不接受任意样式（这是「看起来永远像同一个产品」的前置条件）'
           : ''
-      return fail('props_invalid', `${def.name} 没有 "${key}" 这个 prop${hint}。签名：${blockSignature(def.name)}`)
+      return fail('props_invalid', `${owner} 没有 "${key}" 这个 prop${hint}。签名：${sig}`)
     }
-    const r = validatePropValue(def, pd, v)
+    const r = validatePropValue(owner, sig, pd, v)
     if (r) return r
   }
-  for (const pd of def.props) {
+  for (const pd of defs) {
     if (pd.required && (props[pd.name] === null || props[pd.name] === undefined)) {
-      return fail('props_invalid', `${def.name} 缺必填 prop "${pd.name}"。签名：${blockSignature(def.name)}`)
+      return fail('props_invalid', `${owner} 缺必填 prop "${pd.name}"。签名：${sig}`)
     }
   }
   return null
 }
 
-function validatePropValue(def: BlockTypeDef, pd: BlockPropDef, v: unknown): BlockFailure | null {
+function validatePropValue(owner: string, sig: string, pd: BlockPropDef, v: unknown): BlockFailure | null {
   switch (pd.kind) {
     case 'string':
       if (typeof v !== 'string') {
-        return fail('props_invalid', `${def.name}.${pd.name} 必须是字符串，收到 ${kindOf(v)}。签名：${blockSignature(def.name)}`)
+        return fail('props_invalid', `${owner}.${pd.name} 必须是字符串，收到 ${kindOf(v)}。签名：${sig}`)
+      }
+      return null
+    case 'bool':
+      if (typeof v !== 'boolean') {
+        return fail('props_invalid', `${owner}.${pd.name} 必须是布尔值（true/false），收到 ${kindOf(v)}。签名：${sig}`)
       }
       return null
     case 'enum':
       if (typeof v !== 'string' || !(pd.values ?? []).includes(v)) {
-        return fail(
-          'props_invalid',
-          `${def.name}.${pd.name} 只能是 ${(pd.values ?? []).join('|')}，收到 ${JSON.stringify(v)}。签名：${blockSignature(def.name)}`,
-        )
+        return fail('props_invalid', `${owner}.${pd.name} 只能是 ${(pd.values ?? []).join('|')}，收到 ${JSON.stringify(v)}。签名：${sig}`)
       }
       return null
     case 'int_enum':
       if (typeof v !== 'number' || !Number.isInteger(v) || !(pd.ints ?? []).includes(v)) {
-        return fail(
-          'props_invalid',
-          `${def.name}.${pd.name} 只能是 ${(pd.ints ?? []).join('|')}，收到 ${JSON.stringify(v)}。签名：${blockSignature(def.name)}`,
-        )
+        return fail('props_invalid', `${owner}.${pd.name} 只能是 ${(pd.ints ?? []).join('|')}，收到 ${JSON.stringify(v)}。签名：${sig}`)
       }
       return null
-    case 'keyvalue': {
-      if (!Array.isArray(v)) {
-        return fail('props_invalid', `${def.name}.items 必须是数组 [[label,value],…]，收到 ${kindOf(v)}。签名：${blockSignature(def.name)}`)
+    case 'range':
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < (pd.min ?? 0) || v > (pd.max ?? 100)) {
+        return fail('props_invalid', `${owner}.${pd.name} 必须是 ${pd.min ?? 0}-${pd.max ?? 100} 的整数，收到 ${JSON.stringify(v)}。签名：${sig}`)
       }
-      if (v.length === 0 || v.length > BLOCK_KEYVALUE_MAX_ITEMS) {
-        return fail('props_invalid', `${def.name}.items 必须是 1-${BLOCK_KEYVALUE_MAX_ITEMS} 项，收到 ${v.length}。签名：${blockSignature(def.name)}`)
+      return null
+    case 'pair': {
+      if (!Array.isArray(v) || v.length !== 2 || typeof v[0] !== 'string' || typeof v[1] !== 'string') {
+        return fail('props_invalid', `${owner}.${pd.name} 必须是 [a,b] 两项字符串，收到 ${JSON.stringify(v)}。签名：${sig}`)
+      }
+      return null
+    }
+    case 'pairs': {
+      if (!Array.isArray(v)) {
+        return fail('props_invalid', `${owner}.${pd.name} 必须是数组 [[a,b],…]，收到 ${kindOf(v)}。签名：${sig}`)
+      }
+      const min = pd.min ?? 0
+      const max = pd.max ?? 0
+      if (v.length < min || (max > 0 && v.length > max)) {
+        return fail('props_invalid', `${owner}.${pd.name} 的项数必须在 ${min}-${max}，收到 ${v.length}。签名：${sig}`)
       }
       for (let i = 0; i < v.length; i++) {
         const pair = v[i]
-        if (!Array.isArray(pair) || pair.length !== 2) {
-          return fail('props_invalid', `${def.name}.items[${i}] 必须是 [label,value] 两项，收到 ${JSON.stringify(pair)}。签名：${blockSignature(def.name)}`)
+        if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' || typeof pair[1] !== 'string') {
+          return fail('props_invalid', `${owner}.${pd.name}[${i}] 必须是 [a,b] 两项字符串，收到 ${JSON.stringify(pair)}。签名：${sig}`)
         }
-        for (let j = 0; j < 2; j++) {
-          if (typeof pair[j] !== 'string') {
-            return fail('props_invalid', `${def.name}.items[${i}][${j}] 必须是字符串，收到 ${kindOf(pair[j])}。签名：${blockSignature(def.name)}`)
+      }
+      return null
+    }
+    case 'strings': {
+      if (!Array.isArray(v)) {
+        return fail('props_invalid', `${owner}.${pd.name} 必须是数组 [[text,detail?],…]，收到 ${kindOf(v)}。签名：${sig}`)
+      }
+      const min = pd.min ?? 0
+      const max = pd.max ?? 0
+      if (v.length < min || (max > 0 && v.length > max)) {
+        return fail('props_invalid', `${owner}.${pd.name} 的项数必须在 ${min}-${max}，收到 ${v.length}。签名：${sig}`)
+      }
+      for (let i = 0; i < v.length; i++) {
+        const row = v[i]
+        if (!Array.isArray(row) || row.length < 1 || row.length > 2) {
+          return fail('props_invalid', `${owner}.${pd.name}[${i}] 必须是 [text] 或 [text,detail]，收到 ${JSON.stringify(row)}。签名：${sig}`)
+        }
+        for (let j = 0; j < row.length; j++) {
+          if (typeof row[j] !== 'string') {
+            return fail('props_invalid', `${owner}.${pd.name}[${i}][${j}] 必须是字符串，收到 ${kindOf(row[j])}。签名：${sig}`)
+          }
+        }
+      }
+      return null
+    }
+    case 'rows': {
+      if (!Array.isArray(v)) {
+        return fail('props_invalid', `${owner}.${pd.name} 必须是数组 [[cell,…],…]，收到 ${kindOf(v)}。签名：${sig}`)
+      }
+      for (let i = 0; i < v.length; i++) {
+        const row = v[i]
+        if (!Array.isArray(row)) {
+          return fail('props_invalid', `${owner}.${pd.name}[${i}] 必须是 [[cell,…]]，收到 ${JSON.stringify(row)}。签名：${sig}`)
+        }
+        for (let j = 0; j < row.length; j++) {
+          if (typeof row[j] !== 'string') {
+            return fail('props_invalid', `${owner}.${pd.name}[${i}][${j}] 必须是字符串，收到 ${kindOf(row[j])}。签名：${sig}`)
           }
         }
       }
@@ -448,14 +648,44 @@ function validatePropValue(def: BlockTypeDef, pd: BlockPropDef, v: unknown): Blo
   }
 }
 
+/**
+ * Table/LogTable 的跨字段规则：每行宽度必须等于列数。
+ *
+ * 为什么必须校验：行按 cols 顺序铺，短一行会让**整张表错位**（读者把「P95」读成「QPS」），
+ * 而错位在屏幕上看不出是数据错还是渲染错。错误里带上并列的两侧，模型当轮能改对。
+ */
+function tableRowsWidth(props: Record<string, unknown>, _children: unknown[]): BlockFailure | null {
+  const cols = props.cols
+  const rows = props.rows
+  if (!Array.isArray(cols) || !Array.isArray(rows)) return null // 缺/形状错：交给单字段那条报
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    if (!Array.isArray(row)) continue
+    if (row.length !== cols.length) {
+      return fail('props_invalid', `rows[${i}] 有 ${row.length} 列，cols 有 ${cols.length} 列；每行必须按 cols 顺序给同样多的单元格`)
+    }
+  }
+  return null
+}
+
+/** 空 List = 屏幕上什么都没有（§8「绝不空白」）——要么给 items，要么给正文子节点。 */
+function listNotEmpty(props: Record<string, unknown>, children: unknown[]): BlockFailure | null {
+  if (children.length > 0) return null
+  const items = props.items
+  if (Array.isArray(items) && items.length > 0) return null
+  return fail('props_invalid', 'List 是空的：给 items:[[text,…]] 或字符串子节点（列表项）；空列表在屏幕上什么都不显示')
+}
+
 /** 整个块（类型 + props + 子策略）的校验 —— 渲染层逐块调用它来决定是否降级。 */
 export function validateBlockNode(node: BlockNode): BlockFailure | null {
   const def = blockTypeDef(node.type)
   if (!def) {
-    return fail('unknown_type', `未知类型 ${node.type}；S1 只有 ${BLOCK_TYPE_NAMES.join(' ')}`)
+    return fail('unknown_type', `未知类型 ${node.type}；S2 原语：${BLOCK_TYPE_NAMES.join(' ')}`)
   }
   const perr = validateBlockProps(def, node.props)
   if (perr) return perr
+  const cerr = def.check?.(node.props, node.children) ?? null
+  if (cerr) return cerr
   for (const c of node.children) {
     if (typeof c === 'string') {
       if (def.children === 'none') {
@@ -467,6 +697,85 @@ export function validateBlockNode(node: BlockNode): BlockFailure | null {
     if (rule) return rule
   }
   return null
+}
+
+// ─────────────────────────── 预设展开（糖） ───────────────────────────
+
+/**
+ * 预设（KpiCard/LogTable/Compare/Steps）是**糖**，不是第二套渲染器：展开成原语元组之后，
+ * 校验/渲染/a11y 全走原语那条路。两条纪律：
+ *   · 展开拓扑固定（同一个预设永远长出同一棵树）——否则「同一个信息永远同一个长相」失效；
+ *   · 只有通过预设自己的 props 校验才展开（非法 props 报的是 `KpiCard.stats …`，
+ *     不是展开后的 `KeyValue.items …` —— 错误必须指着模型写的那一行）。
+ *
+ * Go 侧 `ExpandPresets` 与本函数逐字同构；`testdata/blocks/300-*.json` 的 `expandsTo`
+ * 让「预设展开结果 === 手写原语」成为逐字节断言（`canonicalJson` 相等）。
+ */
+export function expandPresets(blocks: unknown): unknown[] {
+  if (!Array.isArray(blocks)) return []
+  return blocks.map((b) => expandPresetValue(b))
+}
+
+function expandPresetValue(raw: unknown): unknown {
+  const parsed = parseNode(raw)
+  if (!parsed.ok) return raw
+  const { type, props, children } = parsed
+  const preset = blockPreset(type)
+  if (preset) {
+    const expandable = !children.length && !validatePresetProps(type, preset, props) && !(preset.check?.(props, []) ?? null)
+    if (expandable) return expandPresetValue(preset.expand(props))
+    return raw
+  }
+  const kids = children.map((c) => (typeof c === 'string' ? c : expandPresetValue(c)))
+  if (Array.isArray(raw)) {
+    const out: unknown[] = [raw[0]]
+    if (raw.length > 1) out.push(raw[1])
+    return out.concat(kids)
+  }
+  // 对象形态（旧消息回放）："$" + 其余 props + children
+  const out: Record<string, unknown> = { $: (raw as Record<string, unknown>)['$'] }
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k === '$' || k === 'children') continue
+    out[k] = v
+  }
+  if ('children' in (raw as Record<string, unknown>) || kids.length) out.children = kids
+  return out
+}
+
+function presetCardProps(props: Record<string, unknown>): Record<string, unknown> {
+  const card: Record<string, unknown> = {}
+  for (const k of ['title', 'subtitle']) {
+    if (props[k] !== null && props[k] !== undefined) card[k] = props[k]
+  }
+  return card
+}
+
+function expandKpiCard(props: Record<string, unknown>): unknown {
+  const kids: unknown[] = [['KeyValue', { items: props.stats, layout: 'grid' }]]
+  const alert = props.alert
+  if (Array.isArray(alert) && alert.length === 2) kids.push(['Alert', { level: alert[0] }, alert[1]])
+  return ['Card', presetCardProps(props), ...kids]
+}
+
+function expandLogTable(props: Record<string, unknown>): unknown {
+  const table = { cols: props.cols, rows: props.rows, sortable: true, filter: true }
+  return ['Card', presetCardProps(props), ['Table', table]]
+}
+
+function expandCompare(props: Record<string, unknown>): unknown {
+  const row: unknown[] = ['Row', {}]
+  const items = Array.isArray(props.items) ? props.items : []
+  for (const it of items) {
+    if (!Array.isArray(it) || it.length !== 2) continue
+    row.push(['Column', {}, ['Heading', { level: 3 }, it[0]], ['Text', {}, it[1]]])
+  }
+  return ['Card', presetCardProps(props), row]
+}
+
+function expandSteps(props: Record<string, unknown>): unknown {
+  const list: Record<string, unknown> = { ordered: true }
+  if (props.steps !== null && props.steps !== undefined) list.items = props.steps
+  return ['Card', presetCardProps(props), ['List', list]]
 }
 
 /** 渲染层用：块自身是否可渲染（不含子树 —— 子树各自判，兄弟互不牵连）。 */
@@ -511,7 +820,7 @@ const hex8 = (n: number): string => n.toString(16).padStart(8, '0')
  *
  * 与 `deriveWidgetId`（`h-` 前缀）同一套口径：纯函数、无随机、按**内容**寻址（不按序号 ——
  * 序号是渲染期累加量，StrictMode 双调用/流式切分/局部重渲染都会让它漂）。
- * 块树 S1 没有交互，但 id 必须先留好：S3 的动作消息 `{ui_id, action, data}` 要指向它，
+ * 块树没有动作，但 id 必须先留好：S3 的动作消息 `{ui_id, action, data}` 要指向它，
  * 而那时再改派生口径就等于让旧消息里的实例凭空换一个 id。
  */
 export function deriveBlockTreeId(blockId: string, canonical: string): string {

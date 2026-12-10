@@ -15,6 +15,12 @@
 //      「刻意无角色」，而不是「忘了给」）；Alert(level=error) 必须是 role=alert；
 //   ⑨ 页面无 console 报错。
 //
+// S2 追加（数据型原语 + 预设）：
+//   ⑩ Table 的排序/筛选**真的改变 DOM**（不是只画了个按钮）、>50 行分页每页 20；
+//   ⑪ Tabs 本地切换（不持久、不回传）；⑫ Image 的 alt 进可访问名；⑬ Code 高亮不崩；
+//   ⑭ 4 个预设各渲染一次（且**不是**以「未支持的块」形态出现 —— 预设是糖，展开成原语）；
+//   ⑮ 560px 窄容器：Row 仍折列、KeyValue(layout=grid) 折成 2 列。
+//
 // 探针页（临时目录，跑完删除）= 真 `Narrative` + 真 store + 真 `index.css` + 真
 // `RenderUiPanel`/`BlockTree`。唯一的假东西是 `window.desktop`（同 verify_hai_ui.mjs：
 // 它只转发事件，不模拟 agent 行为；所有事件由测试**显式**送出，没有 sleep/轮询猜时序）。
@@ -203,12 +209,13 @@ const STRING_BODY = {
   version: 1,
   blocks: [['Card', { title: '结论' }, '一句话结论。', ['Heading', { level: 3 }, '小节标题']]],
 }
-const UNKNOWN = { version: 1, blocks: [['Card', { title: '混合' }, ['Table', { cols: [['a', 'b']] }], ['Text', {}, '仍然在']]] }
+// 真正不存在的类型（S2 的 16 个原语 + 4 个预设之外；图表明确不做 → 产物）。
+const UNKNOWN = { version: 1, blocks: [['Card', { title: '混合' }, ['Chart', { type: 'bar' }], ['Text', {}, '仍然在']]] }
 const BAD_PROPS = { version: 1, blocks: [['Card', { title: '兄弟仍在' }, ['Alert', { level: 'fatal' }, '级别写错了'], ['KeyValue', { items: [['a', 'b']] }]]] }
 const BAD_SHAPE = { version: 1, blocks: [['Card', {}, 42]] }
 // 只为一件事存在：Alert(level=error) 的 role=alert（S7 —— 此前只有代码侧证据）。
 const ALERT_ERROR = { version: 1, blocks: [['Card', { title: '故障' }, ['Alert', { level: 'error', title: '接口挂了' }, '重试 3 次均失败']]] }
-// 9 个原语各一次（B3 的覆盖面：每个块根都必须被 a11y 展开过，正文块必须是「刻意无角色」）。
+// 16 个原语各一次（B3 的覆盖面：每个块根都必须被 a11y 展开过，正文块必须是「刻意无角色」）。
 const A11Y_ALL = {
   version: 1,
   blocks: [
@@ -218,7 +225,56 @@ const A11Y_ALL = {
         ['Text', {}, '一段正文'],
         ['Row', { gap: 's' }, ['Badge', { tone: 'success' }, 'ok'], ['Divider']],
         ['KeyValue', { items: [['QPS', '6.2k']] }],
-        ['Alert', { level: 'error' }, '炸了']]],
+        ['Alert', { level: 'error' }, '炸了'],
+        ['Table', { cols: [['a', 'A'], ['b', 'B']], rows: [['1', '2']], caption: '全量表' }],
+        ['List', { ordered: true, items: [['一'], ['二', '细节']] }],
+        ['Code', { language: 'go', code: 'func main() {}' }],
+        ['Image', { src: 'https://example.com/a11y.png', alt: '示意图' }],
+        ['Tabs', {}, ['Tab', { label: 'A' }, '正文 A'], ['Tab', { label: 'B' }, '正文 B']],
+        ['Progress', { value: 42, label: '完成度' }]]],
+  ],
+}
+
+// ── S2 的断言树 ────────────────────────────────────────────────────────────
+const TABLE = {
+  version: 1,
+  blocks: [
+    ['Card', { title: '日志' },
+      ['Table', {
+        cols: [['t', '时间'], ['lv', '级别']],
+        rows: [['09:13', 'INFO'], ['09:12', 'ERROR'], ['09:15', 'WARN']],
+        sortable: true,
+        filter: true,
+        caption: '事件表',
+      }]],
+  ],
+}
+// 51 行 → >50 触发分页（每页 20）。
+const BIG_TABLE = {
+  version: 1,
+  blocks: [['Table', {
+    cols: [['n', '序号']],
+    rows: Array.from({ length: 51 }, (_, i) => [String(i + 1).padStart(2, '0')]),
+    sortable: true,
+  }]],
+}
+const TABS = {
+  version: 1,
+  blocks: [['Card', { title: '方案' }, ['Tabs', {},
+    ['Tab', { label: '方案 A' }, '内容 A'],
+    ['Tab', { label: '方案 B' }, '内容 B']]]],
+}
+const IMAGE = { version: 1, blocks: [['Card', { title: '图' }, ['Image', { src: 'https://example.com/probe.png', alt: '架构示意图' }]]] }
+const CODE = { version: 1, blocks: [['Card', { title: '代码' }, ['Code', { language: 'go', code: 'func main() {\n\tprintln(1)\n}' }]]] }
+const GRID = { version: 1, blocks: [['KeyValue', { items: [['QPS', '6.2k'], ['命中率', '85%'], ['P95', '42ms'], ['错误率', '0.3%']], layout: 'grid' }]] }
+// 4 个预设各一次（展开后是 Card/KeyValue/Table/Row/List —— 屏幕上不该出现「未支持的块」）。
+const PRESETS = {
+  version: 1,
+  blocks: [
+    ['KpiCard', { title: '今日', stats: [['QPS', '6.2k'], ['P95', '42ms']] }],
+    ['LogTable', { title: '日志', cols: [['t', '时间']], rows: [['09:12']] }],
+    ['Compare', { title: '取舍', items: [['A', '甲'], ['B', '乙']] }],
+    ['Steps', { title: '步骤', steps: [['第一步', '先做 A'], ['第二步']] }],
   ],
 }
 
@@ -335,8 +391,10 @@ try {
     const r = await P(() => {
       const host = document.getElementById('probe-transcript')
       if (!host) return { error: 'no host' }
-      // 块根 = 9 个原语的根类 + 两条降级根（details/fallback）。正文串也是 `.blk-text`。
-      const ROOTS = '.blk-card,.blk-row,.blk-col,.blk-text,.blk-h,.blk-badge,.blk-hr,.blk-kv,.blk-alert,.blk-fallback,.blk-unsupported'
+      // 块根 = 16 个原语的根类 + 两条降级根（details/fallback）。正文串也是 `.blk-text`。
+      const ROOTS =
+        '.blk-card,.blk-row,.blk-col,.blk-text,.blk-h,.blk-badge,.blk-hr,.blk-kv,.blk-alert,.blk-fallback,.blk-unsupported,' +
+        '.blk-table-wrap,.blk-list,.blk-code,.blk-img,.blk-tabs,.blk-tabpane,.blk-progress'
       const roots = [...host.querySelectorAll(ROOTS)]
       const missing = roots.filter((n) => !n.hasAttribute('data-a11y')).map((n) => n.className)
       const drift = roots
@@ -363,7 +421,7 @@ try {
     check('正文块（.blk-text）role 为 null 且宣告 data-a11y="none"', r.textRole === null && r.textA11y === 'none', JSON.stringify(r))
   }
   {
-    // 9 个原语各渲染一次：每个块根都要声明（role 或 none），且声明被展开到 DOM。
+    // 16 个原语各渲染一次：每个块根都要声明（role 或 none），且声明被展开到 DOM。
     await P((args) => window.__probe.panel(args, { width: 720 }), A11Y_ALL)
     await page.waitForSelector('#probe-panel .blk-col', { timeout: 8000 })
     await frame(page)
@@ -377,18 +435,27 @@ try {
         card: got('.blk-card'), row: got('.blk-row'), col: got('.blk-col'), h: got('.blk-h'),
         text: got('.blk-text'), badge: got('.blk-badge'), hr: got('.blk-hr'),
         kv: got('.blk-kv'), alert: got('.blk-alert'),
+        table: got('.blk-table-wrap'), list: got('.blk-list'), code: got('.blk-code'),
+        img: got('.blk-img'), tabs: got('.blk-tabs'), tab: got('.blk-tabpane'), progress: got('.blk-progress'),
       }
     })
     const missing = Object.entries(r).filter(([, v]) => !v || !v.a11y).map(([k]) => k)
     const drift = Object.entries(r).filter(([, v]) => v && (v.role ?? 'none') !== v.a11y).map(([k, v]) => `${k}:${v.role}/${v.a11y}`)
-    check('9 个原语的块根都有 data-a11y（没有块逃过 a11y 展开）', missing.length === 0, JSON.stringify(missing))
-    check('9 个原语的 role 与 data-a11y 一一一致', drift.length === 0, JSON.stringify(drift))
+    check('16 个原语的块根都有 data-a11y（没有块逃过 a11y 展开）', missing.length === 0, JSON.stringify(missing))
+    check('16 个原语的 role 与 data-a11y 一一一致', drift.length === 0, JSON.stringify(drift))
+    check(
+      'Progress 的 aria-valuenow 来自 a11y 声明；Image 的块根刻意无角色（名字来自 <img alt>）',
+      r.progress?.role === 'progressbar' && r.img?.role === null && r.img?.a11y === 'none' &&
+        (await P(() => document.querySelector('#probe-panel .blk-progress')?.getAttribute('aria-valuenow'))) === '42' &&
+        (await P(() => document.querySelector('#probe-panel .blk-img img')?.getAttribute('alt'))) === '示意图',
+      JSON.stringify([r.progress, r.img]),
+    )
     check('Text 块 role 为 null 且 data-a11y="none"（正文刻意无角色）', r.text?.role === null && r.text?.a11y === 'none', JSON.stringify(r.text))
     check('KeyValue 的可访问名是「键值表」（a11y 的 label 走到了 DOM）', r.kv?.role === 'group' && (await P(() => document.querySelector('#probe-panel .blk-kv')?.getAttribute('aria-label'))) === '键值表', JSON.stringify(r.kv))
   }
 
   // ══ ③ 未知类型：details + chip，绝不空白 ═════════════════════════════════
-  console.log('\n③ 未知类型（Table）→ <details> + chip + 原始 payload')
+  console.log('\n③ 未知类型（Chart）→ <details> + chip + 原始 payload')
   await P((args) => window.__probe.call(args, { id: 'ui-unknown' }), UNKNOWN)
   await frame(page)
   {
@@ -409,8 +476,8 @@ try {
       }
     })
     check('未知类型应渲染成 details（不是空白、不是整棵崩掉）', r.hasHost && r.n === 1, JSON.stringify(r))
-    check('chip 写着「未支持的块：Table」', r.chip.includes('未支持的块') && r.chip.includes('Table'), r.chip)
-    check('details 里有原始 payload（可展开核对）', r.raw.includes('"Table"') && r.raw.includes('cols'), r.raw.slice(0, 80))
+    check('chip 写着「未支持的块：Chart」', r.chip.includes('未支持的块') && r.chip.includes('Chart'), r.chip)
+    check('details 里有原始 payload（可展开核对）', r.raw.includes('"Chart"') && r.raw.includes('bar'), r.raw.slice(0, 80))
     check('同一棵树里的兄弟块照常渲染', r.siblingText === true)
   }
 
@@ -523,6 +590,198 @@ try {
       return { pre: p.querySelectorAll('pre').length, tree: p.querySelectorAll('.blk-tree').length }
     })
     check('RenderUiPanel(interactive=false) 也走代码块', r.pre === 1 && r.tree === 0, JSON.stringify(r))
+  }
+
+
+  // ══ ⑩ Table：排序 / 筛选**真的改变 DOM**；>50 行分页每页 20 ═══════════════
+  console.log('\n⑩ Table 排序/筛选真的改变 DOM（不是只画了个按钮）；>50 行分页')
+  await P((args) => window.__probe.panel(args, { width: 720 }), TABLE)
+  await page.waitForSelector('#probe-panel .blk-table tbody tr', { timeout: 8000 })
+  await frame(page)
+  {
+    const rows = () =>
+      P(() => [...document.querySelectorAll('#probe-panel .blk-table tbody tr')].map((tr) => (tr.textContent ?? '').trim()))
+    const before = await rows()
+    check('初始行序 = 声明顺序', before.join('|') === '09:13INFO|09:12ERROR|09:15WARN', JSON.stringify(before))
+    const thBtns = await P(() => ({
+      th: document.querySelectorAll('#probe-panel .blk-table th').length,
+      btn: document.querySelectorAll('#probe-panel .blk-table th button').length,
+      html: document.querySelector('#probe-panel .blk-table thead')?.outerHTML?.slice(0, 300) ?? '',
+    }))
+    check('每个表头都是 <button>（可聚焦、回车/空格可点）', thBtns.th === 2 && thBtns.btn === 2, JSON.stringify(thBtns))
+    check('caption 在（表必须有名字）', (await P(() => document.querySelector('#probe-panel .blk-table caption')?.textContent?.trim())) === '事件表')
+
+    await page.click('#probe-panel .blk-table th .blk-th-btn')
+    await frame(page)
+    const asc = await rows()
+    check('点表头后行序**真的变了**（升序，09:12 排第一）', asc[0] === '09:12ERROR' && asc.join('|') !== before.join('|'), JSON.stringify(asc))
+    check('aria-sort 说真话（ascending）', (await P(() => document.querySelector('#probe-panel .blk-table th')?.getAttribute('aria-sort'))) === 'ascending')
+    await page.click('#probe-panel .blk-table th .blk-th-btn')
+    await frame(page)
+    const desc = await rows()
+    check('再点一次 → 降序（09:15 排第一）', desc[0] === '09:15WARN', JSON.stringify(desc))
+
+    await page.fill('#probe-panel .blk-filter', 'ERROR')
+    await frame(page)
+    await frame(page)
+    const filtered = await rows()
+    check('筛选**真的收窄了行**（只剩 ERROR 那条）', filtered.length === 1 && filtered[0].includes('ERROR'), JSON.stringify(filtered))
+    await page.fill('#probe-panel .blk-filter', '')
+    await frame(page)
+    check('清空筛选后行回来', (await rows()).length === 3)
+  }
+  {
+    // >50 行 → 分页，每页 20（51 行 = 3 页）。
+    await P((args) => window.__probe.panel(args, { width: 720 }), BIG_TABLE)
+    await page.waitForSelector('#probe-panel .blk-table tbody tr', { timeout: 8000 })
+    await frame(page)
+    const page0 = await P(() => ({
+      rows: document.querySelectorAll('#probe-panel .blk-table tbody tr').length,
+      first: (document.querySelector('#probe-panel .blk-table tbody tr')?.textContent ?? '').trim(),
+      info: (document.querySelector('#probe-panel .blk-page-info')?.textContent ?? '').trim(),
+    }))
+    check('51 行 → 每页 20 行（不是一次铺完）', page0.rows === 20 && page0.first === '01', JSON.stringify(page0))
+    check('分页文案说明第几页（第 1/3 页）', page0.info.includes('1/3'), page0.info)
+    await page.click('#probe-panel .blk-page-btn:last-of-type')
+    await frame(page)
+    const page1 = await P(() => ({
+      first: (document.querySelector('#probe-panel .blk-table tbody tr')?.textContent ?? '').trim(),
+      info: (document.querySelector('#probe-panel .blk-page-info')?.textContent ?? '').trim(),
+    }))
+    check('翻页后**内容真的换了**（第 2 页第一行 = 21）', page1.first === '21' && page1.info.includes('2/3'), JSON.stringify(page1))
+  }
+
+  // ══ ⑪ Tabs：本地切换（不持久、不回传）════════════════════════════════════
+  console.log('\n⑪ Tabs 本地切换（选中态只在本地）')
+  await P((args) => window.__probe.panel(args, { width: 720 }), TABS)
+  await page.waitForSelector('#probe-panel .blk-tablist button', { timeout: 8000 })
+  await frame(page)
+  {
+    const state = () =>
+      P(() => {
+        const panes = [...document.querySelectorAll('#probe-panel .blk-tabwrap')]
+        const tabs = [...document.querySelectorAll('#probe-panel .blk-tablist button')]
+        return {
+          panes: panes.map((p) => ({ hidden: p.hasAttribute('hidden'), text: (p.textContent ?? '').trim(), a11y: p.getAttribute('data-a11y'), role: p.getAttribute('role') })),
+          tabs: tabs.map((t) => ({ sel: t.getAttribute('aria-selected'), text: (t.textContent ?? '').trim() })),
+          tablist: document.querySelector('#probe-panel .blk-tablist')?.getAttribute('role'),
+        }
+      })
+    const s0 = await state()
+    check('两个页签、两块面板都在', s0.tabs.length === 2 && s0.panes.length === 2, JSON.stringify(s0))
+    check('初始选中第一个（aria-selected=true），第二个面板 hidden', s0.tabs[0].sel === 'true' && s0.tabs[1].sel === 'false' && !s0.panes[0].hidden && s0.panes[1].hidden, JSON.stringify(s0))
+    const tabPaneA11y = await P(() => document.querySelector('#probe-panel .blk-tabpane')?.getAttribute('data-a11y'))
+    check(
+      'Tabs 内部是 role=tablist / tab；面板 wrapper 是 role=tabpanel（Tab 自身刻意无角色）',
+      s0.tablist === 'tablist' && s0.panes[0].role === 'tabpanel' && tabPaneA11y === 'none',
+      JSON.stringify({ ...s0, tabPaneA11y }),
+    )
+
+    await page.click('#probe-panel .blk-tablist button:nth-child(2)')
+    await frame(page)
+    const s1 = await state()
+    check('点第二个页签后**内容真的换了**（面板可见性翻转）', s1.tabs[1].sel === 'true' && s1.panes[0].hidden && !s1.panes[1].hidden && s1.panes[1].text === '内容 B', JSON.stringify(s1))
+  }
+
+  // ══ ⑫ Image：alt 进可访问名 ══════════════════════════════════════════════
+  console.log('\n⑫ Image 的 alt 是可访问名（读屏念的是人话）')
+  await P((args) => window.__probe.panel(args, { width: 720 }), IMAGE)
+  await page.waitForSelector('#probe-panel .blk-img img', { timeout: 8000 })
+  await frame(page)
+  {
+    const alt = await P(() => document.querySelector('#probe-panel .blk-img img')?.getAttribute('alt'))
+    check('<img alt> 逐字来自 props.alt', alt === '架构示意图', String(alt))
+    // 真正的验收：**可访问名**（Playwright 按 ARIA 计算，不是看属性存在）。
+    const named = await page.locator('#probe-panel').getByRole('img', { name: '架构示意图' }).count()
+    check('可访问名 = alt（getByRole 数得到 1 个）', named === 1, String(named))
+    check('块根刻意无角色（不叠第二层 img，避免读屏念两遍）', (await P(() => document.querySelector('#probe-panel .blk-img')?.getAttribute('data-a11y'))) === 'none')
+  }
+
+  // ══ ⑬ Code：复用 markdown 的高亮，不崩 ════════════════════════════════════
+  console.log('\n⑬ Code 高亮复用 markdown 的 CodeBlock（不崩、原文在）')
+  await P((args) => window.__probe.panel(args, { width: 720 }), CODE)
+  await page.waitForSelector('#probe-panel .blk-code .codeblock', { timeout: 8000 })
+  await frame(page)
+  {
+    const r = await P(() => {
+      const cb = document.querySelector('#probe-panel .blk-code .codeblock')
+      return {
+        hasCode: (cb?.textContent ?? '').includes('func main()'),
+        lang: (cb?.querySelector('.cb-lang')?.textContent ?? '').trim(),
+        copy: !!cb?.querySelector('.cb-copy'),
+        plainOrHighlighted: !!cb?.querySelector('.cb-body'),
+      }
+    })
+    check('Code 块渲染成 codeblock（不是空白/不是整块降级）', r.hasCode && r.plainOrHighlighted, JSON.stringify(r))
+    check('语言标签来自 props.language', r.lang === 'go', r.lang)
+    check('复制按钮在（复用 CodeBlock 的既有能力）', r.copy === true)
+  }
+
+  // ══ ⑭ 4 个预设各渲染一次：展开成原语，不是「未支持的块」══════════════════════
+  console.log('\n⑭ 4 个预设各渲染一次（预设是糖：屏幕上只有展开后的原语）')
+  await P((args) => window.__probe.panel(args, { width: 720 }), PRESETS)
+  await page.waitForSelector('#probe-panel .blk-tree', { timeout: 8000 })
+  await frame(page)
+  {
+    const r = await P(() => {
+      const p = document.getElementById('probe-panel')
+      return {
+        grid: p.querySelectorAll('.blk-kv[data-layout="grid"]').length,
+        table: p.querySelectorAll('.blk-table').length,
+        row: p.querySelectorAll('.blk-row').length,
+        list: p.querySelectorAll('.blk-list').length,
+        unsupported: p.querySelectorAll('.blk-unsupported').length,
+        fallback: p.querySelectorAll('.blk-fallback').length,
+        presetRoots: [...p.querySelectorAll('[data-a11y]')]
+          .filter((n) => ['KpiCard', 'LogTable', 'Compare', 'Steps'].includes(n.className))
+          .length,
+      }
+    })
+    check('KpiCard → KeyValue(layout=grid)', r.grid === 1, JSON.stringify(r))
+    check('LogTable → Table', r.table === 1, JSON.stringify(r))
+    check('Compare → Row（方案并排）', r.row === 1, JSON.stringify(r))
+    check('Steps → List', r.list === 1, JSON.stringify(r))
+    check('没有任何「未支持的块」/降级块（预设全被展开成原语）', r.unsupported === 0 && r.fallback === 0, JSON.stringify(r))
+  }
+
+  // ══ ⑮ 窄容器：560px 仍折列；KPI 指标组折成 2 列 ═══════════════════════════
+  console.log('\n⑮ 窄容器（≤560px）：Row 仍折列、KeyValue(grid) 折成 2 列')
+  await P((args) => window.__probe.panel(args, { width: 720 }), GRID)
+  await page.waitForSelector('#probe-panel .blk-kv[data-layout="grid"]', { timeout: 8000 })
+  await frame(page)
+  {
+    const wide = await P(() => {
+      const kv = document.querySelector('#probe-panel .blk-kv')
+      const val = document.querySelector('#probe-panel .blk-kv-v')
+      const row = document.querySelector('#probe-panel .blk-kv-row')
+      return {
+        cols: getComputedStyle(kv).gridTemplateColumns.split(' ').length,
+        display: getComputedStyle(kv).display,
+        size: getComputedStyle(val).fontSize,
+        border: getComputedStyle(row).borderBottomWidth,
+      }
+    })
+    check('720px：指标组 4 列（2-4 列这一档）', wide.cols === 4, JSON.stringify(wide))
+    // 设计输入（2026-12，审计截图）：数值 20-22px、label 小字、**不画行分隔线**。
+    check(
+      'KPI 形态：grid 布局、数值 20-22px、无行分隔线（不是 4 行竖排的设置页）',
+      wide.display === 'grid' && parseFloat(wide.size) >= 20 && parseFloat(wide.size) <= 22 && wide.border === '0px',
+      JSON.stringify(wide),
+    )
+    await P((args) => window.__probe.panel(args, { width: 560 }), GRID)
+    await frame(page)
+    await frame(page)
+    const narrow = await P(() => getComputedStyle(document.querySelector('#probe-panel .blk-kv')).gridTemplateColumns.split(' ').length)
+    check('560px：指标组折成 2 列', narrow === 2, String(narrow))
+  }
+  {
+    // Row 在 560px（不是只有 420px）就必须折 —— 阈值是容器宽度 ≤560。
+    await P((args) => window.__probe.panel(args, { width: 560 }), MAIN)
+    await page.waitForSelector('#probe-panel .blk-row', { timeout: 8000 })
+    await frame(page)
+    await frame(page)
+    const dir = await P(() => getComputedStyle(document.querySelector('#probe-panel .blk-row')).flexDirection)
+    check('560px：Row 折成列（阈值按自身宽度判）', dir === 'column', dir)
   }
 
   // ══ ⑨ 页面无 console 报错 ═══════════════════════════════════════════════

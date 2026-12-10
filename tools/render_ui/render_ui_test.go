@@ -88,7 +88,7 @@ func TestCallSuccessLine(t *testing.T) {
 // TestCallFailureNeverSuccess 校验失败时**绝不**回一行确认（否则模型以为读者看到了）。
 func TestCallFailureNeverSuccess(t *testing.T) {
 	tool := NewTool()
-	got, err := tool.Call(context.Background(), "render_ui", `{"version":1,"blocks":[["Tabs",{}]]}`)
+	got, err := tool.Call(context.Background(), "render_ui", `{"version":1,"blocks":[["Chart",{}]]}`)
 	if err == nil {
 		t.Fatalf("非法块树必须报错，实际返回 %q", got)
 	}
@@ -106,10 +106,10 @@ func TestErrorsAreTeachable(t *testing.T) {
 		wants []string
 	}{
 		{
-			name:  "未知类型只报那一个类型 + S1 词表",
-			args:  `{"version":1,"blocks":[["Tabs",{}]]}`,
+			name:  "未知类型只报那一个类型 + S2 词表与预设名",
+			args:  `{"version":1,"blocks":[["Chart",{}]]}`,
 			code:  CodeUnknownType,
-			wants: []string{"Tabs", "Card", "KeyValue", "S2"},
+			wants: []string{"Chart", "Card", "KeyValue", "KpiCard", "S3"},
 		},
 		{
 			name:  "容器子类型错误精确到「谁只接受什么、收到什么」",

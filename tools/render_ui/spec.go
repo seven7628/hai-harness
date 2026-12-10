@@ -1,6 +1,8 @@
-// 块树规范 v1（S1 的 9 个只读原语）—— 编码、上限、校验。
+// 块树规范 v1（S2：16 个只读原语 + 4 个预设）—— 编码、上限、校验、预设展开。
 //
 // 规范：docs/agentic-ui/40-blocks.md §2（元组编码）、§3.2（原语）、§4（组合规则）、§8（降级）。
+// S2 追加：§3.1 的 4 个预设**在规范化阶段展开成原语**（不是第二套渲染器）；Table/List/Code/
+// Image/Tabs+Tab/Progress 是 S2 的 7 个新原语（S2 没有 Button —— 交互原语是 S3）。
 //
 // 为什么校验器长这样：
 //   - **元组不是对象**：`[type, props?, ...children]`，字符串子节点 = 该块的正文。
@@ -71,44 +73,122 @@ const (
 	childrenAny  = "any"  // 任意块 + 正文
 	childrenText = "text" // 只接受字符串正文（放块就是 children_invalid）
 	childrenNone = "none" // 叶子：不接受任何子节点
+	childrenTabs = "tabs" // 只接受 Tab（§4：「Tabs → 只有 Tab」，错误要精确到收到什么）
 )
 
+// propDef 一个字段的声明。`sig` 是**给人看的签名片段**（错误回教里的 `name?: 片段`）：
+// 形状相同的字段（Table.cols 与 KpiCard.stats 都是 [[a,b]]）语义不同，签名必须说清。
 type propDef struct {
 	name     string
-	kind     string   // string | enum | int_enum | keyvalue
+	kind     string   // string | enum | int_enum | pairs | pair | rows | strings | bool | range
 	values   []string // enum 取值
 	ints     []int    // int_enum 取值
+	min, max int      // pairs / strings / rows 的项数上下限（0 = 不设）
 	required bool
+	sig      string // 签名片段（省略 = "string"）
 }
 
 type typeDef struct {
 	name     string
 	children string
 	props    []propDef
+	// check 跨字段校验（字段之间、或字段与子节点之间）：单字段声明表达不了的关系
+	// （Table.rows 的每行宽度 = len(cols)、List 不能是空的）。
+	check func(props map[string]any, children []any) error
 }
 
-// 词表：S1 的 9 个只读原语。**顺序即错误信息里的顺序**（投影稳定）。
+// presetDef 预设：**在规范化阶段展开成原语**，不是第二套渲染器（§3.1）。
+// 展开函数只吃已校验过的 props，吐出一个原语元组（根）；深度按展开后的树算。
+type presetDef struct {
+	name   string
+	props  []propDef
+	check  func(props map[string]any, _ []any) error
+	expand func(props map[string]any) any
+}
+
+// 词表：S1 的 9 个只读原语 + S2 的 7 个。**顺序即错误信息里的顺序**（投影稳定）。
 //
-// 不在这里的东西（别顺手加）：`Table/List/Code/Image`（S2）、`Button/Input/…`（S3）、
-// `Tabs/Tab`（S2 的 Tab 容器）。它们出现在模型输出里就是 `unknown_type` —— 见 below。
+// 不在这里的东西（别顺手加）：`Button/Input/Select/…`（S3 的交互原语）。它们出现在模型
+// 输出里就是 `unknown_type` —— 见下方。预设不在本表：它们先展开成这里的原语（presets）。
 var types = []typeDef{
 	{name: "Card", children: childrenAny, props: []propDef{
 		{name: "title", kind: "string"}, {name: "subtitle", kind: "string"},
-		{name: "gap", kind: "enum", values: []string{"s", "m", "l"}},
+		{name: "gap", kind: "enum", values: []string{"s", "m", "l"}, sig: "s|m|l"},
 	}},
-	{name: "Row", children: childrenAny, props: []propDef{{name: "gap", kind: "enum", values: []string{"s", "m", "l"}}}},
-	{name: "Column", children: childrenAny, props: []propDef{{name: "gap", kind: "enum", values: []string{"s", "m", "l"}}}},
+	{name: "Row", children: childrenAny, props: []propDef{
+		{name: "gap", kind: "enum", values: []string{"s", "m", "l"}, sig: "s|m|l"},
+	}},
+	{name: "Column", children: childrenAny, props: []propDef{
+		{name: "gap", kind: "enum", values: []string{"s", "m", "l"}, sig: "s|m|l"},
+	}},
 	{name: "Text", children: childrenText},
-	{name: "Heading", children: childrenText, props: []propDef{{name: "level", kind: "int_enum", ints: []int{2, 3, 4}}}},
+	{name: "Heading", children: childrenText, props: []propDef{{name: "level", kind: "int_enum", ints: []int{2, 3, 4}, sig: "2|3|4"}}},
 	{name: "Badge", children: childrenText, props: []propDef{
-		{name: "tone", kind: "enum", values: []string{"neutral", "accent", "success", "warning", "danger"}},
+		{name: "tone", kind: "enum", values: []string{"neutral", "accent", "success", "warning", "danger"}, sig: "neutral|accent|success|warning|danger"},
 	}},
 	{name: "Divider", children: childrenNone},
-	{name: "KeyValue", children: childrenNone, props: []propDef{{name: "items", kind: "keyvalue", required: true}}},
+	{name: "KeyValue", children: childrenNone, props: []propDef{
+		{name: "items", kind: "pairs", min: 1, max: 12, required: true, sig: "[[label,value]] 1-12"},
+		// layout 是**呈现变体**（§2：并列变体用 prop，不新增类型）：rows = 设置页式逐行；
+		// grid = 横向指标组（数值大字、无分隔线，2-4 列）。KpiCard 用 grid —— 那是 KPI 的
+		// 正确密度（4 行竖排的「label 左、值紧跟」像设置页，读者要逐行扫数字）。
+		{name: "layout", kind: "enum", values: []string{"rows", "grid"}, sig: "rows|grid"},
+	}},
 	{name: "Alert", children: childrenText, props: []propDef{
-		{name: "level", kind: "enum", values: []string{"info", "warn", "error"}},
+		{name: "level", kind: "enum", values: []string{"info", "warn", "error"}, sig: "info|warn|error"},
 		{name: "title", kind: "string"},
 	}},
+	// ── S2 ────────────────────────────────────────────────────────────────
+	{name: "Table", children: childrenNone, props: []propDef{
+		{name: "cols", kind: "pairs", min: 1, max: 8, required: true, sig: "[[key,label]] 1-8"},
+		{name: "rows", kind: "rows", required: true, sig: "[[cell,…]] 每行长度 = len(cols)"},
+		{name: "sortable", kind: "bool"},
+		{name: "filter", kind: "bool"},
+		{name: "caption", kind: "string"},
+	}, check: tableRowsWidth},
+	{name: "List", children: childrenAny, props: []propDef{
+		{name: "ordered", kind: "bool"},
+		{name: "items", kind: "strings", min: 1, max: 12, sig: "[[text,detail?]] 1-12"},
+	}, check: listNotEmpty},
+	{name: "Code", children: childrenNone, props: []propDef{
+		{name: "code", kind: "string", required: true},
+		{name: "language", kind: "string"},
+	}},
+	{name: "Image", children: childrenNone, props: []propDef{
+		{name: "src", kind: "string", required: true, sig: "string（URL 或工作区相对路径）"},
+		// alt 必填是**无障碍硬要求**（缺了它读屏只能念文件名）：缺 alt = props_invalid。
+		{name: "alt", kind: "string", required: true, sig: "string（必填，无障碍硬要求）"},
+		{name: "title", kind: "string"},
+	}},
+	{name: "Tabs", children: childrenTabs},
+	{name: "Tab", children: childrenAny, props: []propDef{{name: "label", kind: "string", required: true}}},
+	{name: "Progress", children: childrenNone, props: []propDef{
+		{name: "value", kind: "range", min: 0, max: 100, required: true, sig: "0-100"},
+		{name: "label", kind: "string"},
+	}},
+}
+
+// 预设（模型首选，一行出结果）：展开后走同一条校验/渲染/a11y 路径。
+var presets = []presetDef{
+	{name: "KpiCard", props: []propDef{
+		{name: "title", kind: "string"},
+		{name: "subtitle", kind: "string"},
+		{name: "stats", kind: "pairs", min: 1, max: 8, required: true, sig: "[[label,value]] 1-8"},
+		{name: "alert", kind: "pair", sig: "[level,text]"},
+	}, expand: expandKpiCard},
+	{name: "LogTable", props: []propDef{
+		{name: "title", kind: "string"},
+		{name: "cols", kind: "pairs", min: 1, max: 8, required: true, sig: "[[key,label]] 1-8"},
+		{name: "rows", kind: "rows", required: true, sig: "[[cell,…]] 每行长度 = len(cols)"},
+	}, check: tableRowsWidth, expand: expandLogTable},
+	{name: "Compare", props: []propDef{
+		{name: "title", kind: "string"},
+		{name: "items", kind: "pairs", min: 2, max: 4, required: true, sig: "[[title,md]] 2-4"},
+	}, expand: expandCompare},
+	{name: "Steps", props: []propDef{
+		{name: "title", kind: "string"},
+		{name: "steps", kind: "strings", min: 1, max: 8, required: true, sig: "[[label,detail?]] 1-8"},
+	}, expand: expandSteps},
 }
 
 func typeOf(name string) (typeDef, bool) {
@@ -120,22 +200,22 @@ func typeOf(name string) (typeDef, bool) {
 	return typeDef{}, false
 }
 
-// signature 该类型的正确签名（错误回教只返**这一个**类型的签名，§6 的错误回教层）。
-func (t typeDef) signature() string {
-	parts := make([]string, 0, len(t.props))
-	for _, p := range t.props {
-		v := "string"
-		switch p.kind {
-		case "enum":
-			v = strings.Join(p.values, "|")
-		case "int_enum":
-			ss := make([]string, len(p.ints))
-			for i, n := range p.ints {
-				ss[i] = fmt.Sprint(n)
-			}
-			v = strings.Join(ss, "|")
-		case "keyvalue":
-			v = "[[label,value]]"
+func presetOf(name string) (presetDef, bool) {
+	for _, p := range presets {
+		if p.name == name {
+			return p, true
+		}
+	}
+	return presetDef{}, false
+}
+
+// buildSignature 签名字符串（错误回教只返**这一个**类型的签名，§6 的错误回教层）。
+func buildSignature(owner string, defs []propDef) string {
+	parts := make([]string, 0, len(defs))
+	for _, p := range defs {
+		v := p.sig
+		if v == "" {
+			v = "string"
 		}
 		name := p.name
 		if !p.required {
@@ -147,14 +227,26 @@ func (t typeDef) signature() string {
 	if len(parts) > 0 {
 		body = "{ " + strings.Join(parts, ", ") + " }"
 	}
-	return t.name + " " + body
+	return owner + " " + body
 }
 
-// typeNames 词表名字（错误信息与工具描述共用，一处定义）。
+func (t typeDef) signature() string   { return buildSignature(t.name, t.props) }
+func (p presetDef) signature() string { return buildSignature(p.name, p.props) }
+
+// typeNames 原语词表名字（错误信息用，一处定义）。
 func typeNames() string {
 	names := make([]string, len(types))
 	for i, t := range types {
 		names[i] = t.name
+	}
+	return strings.Join(names, " ")
+}
+
+// presetNames 预设名字（错误信息用：写错成预设时模型能看出「这是糖，不是原语」）。
+func presetNames() string {
+	names := make([]string, len(presets))
+	for i, p := range presets {
+		names[i] = p.name
 	}
 	return strings.Join(names, " ")
 }
@@ -166,6 +258,11 @@ func (t typeDef) textRule(childType string) error {
 		return fail(CodeChildrenInvalid, "%s 是叶子，不接受子节点（收到 %s）；内容放进 props 里", t.name, childType)
 	case childrenText:
 		return fail(CodeChildrenInvalid, "%s 只接受正文文本，收到 %s；要放块请用 Card/Row/Column", t.name, childType)
+	case childrenTabs:
+		if childType == "Tab" {
+			return nil
+		}
+		return fail(CodeChildrenInvalid, "Tabs 只接受 Tab（收到 %s）；每个页签写 [\"Tab\",{\"label\":\"…\"},内容]", childType)
 	}
 	return nil
 }
@@ -181,8 +278,14 @@ type Stats struct {
 // Validate 校验整棵 blocks 数组（已 JSON 解码的 any）。
 //
 // 校验顺序固定（TS 侧逐条照抄，否则同一份输入在两端会报不同的码）：
-//  1. blocks 必须是数组 → 2. 规范化后 > 8 KB → 3. 逐节点：节点数 → 深度 → 环 → 形状 →
-//     类型 → props → 子节点。
+//  1. blocks 必须是数组 → 2. **写入形态**规范化后 > 8 KB → 3. 逐节点：形状 → 预设展开 →
+//     节点数 → 深度 → 环 → 类型 → props → 跨字段 → 子节点。
+//
+// 两条与 S1 不同的顺序决定（S2，两端同改）：
+//
+//	· **字节按模型写的树算**（预设未展开）：这是它真正付的 token 与真正能自纠的原文；
+//	  展开只影响节点数/深度（读者屏幕上真正多出来的结构）。
+//	· **形状先于节点数**：预设必须先认出名字才能展开（未展开就数节点会凭空多算一格）。
 func Validate(raw json.RawMessage) (Stats, error) {
 	if len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return Stats{}, fail(CodeBadShape, "blocks 必须是数组（收到缺失）；形状：[\"Card\",{...},[\"Text\",{},\"正文\"]]")
@@ -228,13 +331,33 @@ type walker struct {
 }
 
 func (w *walker) node(raw any, depth int) error {
+	// 形状先解：预设要先认出名字才能展开（展开发生在**同一 depth**，预设本身不算节点）。
+	name, props, children, err := parseNode(raw)
+	if err != nil {
+		return err
+	}
+	if p, ok := presetOf(name); ok {
+		if len(children) > 0 {
+			return fail(CodeChildrenInvalid, "%s 是预设（会展开成原语），不接受子节点；内容写进 props（如 stats/items/steps）", name)
+		}
+		if perr := validateProps(name, p.props, props); perr != nil {
+			return perr
+		}
+		if p.check != nil {
+			if cerr := p.check(props, nil); cerr != nil {
+				return cerr
+			}
+		}
+		// 原地展开：根原语顶替预设（同一层），子树各占一层 —— 深度按读者真正看到的结构算。
+		return w.node(p.expand(props), depth)
+	}
 	// 节点数先判：多画一个块是预算问题，不是形状问题。
 	w.stats.Nodes++
 	if w.stats.Nodes > MaxNodes {
 		return fail(CodeTooManyNodes, "块节点 %d 个 > %d；把并列内容合并成一条 KeyValue，或拆成两次 render_ui", w.stats.Nodes, MaxNodes)
 	}
 	if depth > MaxDepth {
-		return fail(CodeTooDeep, "深度 %d > %d；拆掉一层包装（Card 里直接放内容，不必再套 Column）", depth, MaxDepth)
+		return fail(CodeTooDeep, "深度 %d > %d；拆掉一层包装（Card 里直接放内容，不必再套 Column；预设展开也会各占一层）", depth, MaxDepth)
 	}
 	if key, ok := containerID(raw); ok {
 		if hint, seen := w.seen[key]; seen {
@@ -244,13 +367,9 @@ func (w *walker) node(raw any, depth int) error {
 		defer delete(w.seen, key)
 	}
 
-	name, props, children, err := parseNode(raw)
-	if err != nil {
-		return err
-	}
 	def, ok := typeOf(name)
 	if !ok {
-		return fail(CodeUnknownType, "未知类型 %s；S1 只有 %s（Tabs/Tab、Table/List/Code/Image 与 Button/Input 等分别在 S2/S3）", name, typeNames())
+		return fail(CodeUnknownType, "未知类型 %s；S2 原语：%s；预设（展开成原语）：%s；Button/Input 等交互原语在 S3", name, typeNames(), presetNames())
 	}
 	// 首次出现的类型记进读数（工具结果那一行 `[Card, KeyValue, Alert]`）。
 	seenType := false
@@ -263,8 +382,13 @@ func (w *walker) node(raw any, depth int) error {
 	if !seenType {
 		w.stats.Types = append(w.stats.Types, name)
 	}
-	if err := validateProps(def, props); err != nil {
+	if err := validateProps(def.name, def.props, props); err != nil {
 		return err
+	}
+	if def.check != nil {
+		if err := def.check(props, children); err != nil {
+			return err
+		}
 	}
 	for _, c := range children {
 		if _, ok := c.(string); ok {
@@ -339,11 +463,13 @@ func parseNode(raw any) (string, map[string]any, []any, error) {
 }
 
 // validateProps 逐字段校验（未知字段一律拒绝：静默丢弃等于替模型改它想说的话）。
-func validateProps(def typeDef, props map[string]any) error {
-	allowed := make([]string, 0, len(def.props))
+//
+// 两处调用：原语（owner = 类型名，defs = 类型表）与预设（owner = 预设名）。规则只有一份 ——
+// 预设的 props 校验不能是第二套实现（否则「糖」与「原语」会漂成两种口径）。
+func validateProps(owner string, defs []propDef, props map[string]any) error {
+	sig := buildSignature(owner, defs)
 	known := map[string]propDef{}
-	for _, p := range def.props {
-		allowed = append(allowed, p.name)
+	for _, p := range defs {
 		known[p.name] = p
 	}
 	keys := make([]string, 0, len(props))
@@ -363,25 +489,29 @@ func validateProps(def typeDef, props map[string]any) error {
 			case "style", "className", "class", "width", "color", "css":
 				hint = "；不接受任意样式（这是「看起来永远像同一个产品」的前置条件）"
 			}
-			return fail(CodePropsInvalid, "%s 没有 %q 这个 prop%s。签名：%s", def.name, k, hint, def.signature())
+			return fail(CodePropsInvalid, "%s 没有 %q 这个 prop%s。签名：%s", owner, k, hint, sig)
 		}
-		if err := validateProp(def, pd, v); err != nil {
+		if err := validateProp(owner, sig, pd, v); err != nil {
 			return err
 		}
 	}
-	for _, pd := range def.props {
+	for _, pd := range defs {
 		if pd.required && props[pd.name] == nil {
-			return fail(CodePropsInvalid, "%s 缺必填 prop %q。签名：%s", def.name, pd.name, def.signature())
+			return fail(CodePropsInvalid, "%s 缺必填 prop %q。签名：%s", owner, pd.name, sig)
 		}
 	}
 	return nil
 }
 
-func validateProp(def typeDef, pd propDef, v any) error {
+func validateProp(owner, sig string, pd propDef, v any) error {
 	switch pd.kind {
 	case "string":
 		if _, ok := v.(string); !ok {
-			return fail(CodePropsInvalid, "%s.%s 必须是字符串，收到 %s。签名：%s", def.name, pd.name, jsonKind(v), def.signature())
+			return fail(CodePropsInvalid, "%s.%s 必须是字符串，收到 %s。签名：%s", owner, pd.name, jsonKind(v), sig)
+		}
+	case "bool":
+		if _, ok := v.(bool); !ok {
+			return fail(CodePropsInvalid, "%s.%s 必须是布尔值（true/false），收到 %s。签名：%s", owner, pd.name, jsonKind(v), sig)
 		}
 	case "enum":
 		s, ok := v.(string)
@@ -392,7 +522,7 @@ func validateProp(def typeDef, pd propDef, v any) error {
 			}
 		}
 		if !ok || !hit {
-			return fail(CodePropsInvalid, "%s.%s 只能是 %s，收到 %s。签名：%s", def.name, pd.name, strings.Join(pd.values, "|"), jsonText(v), def.signature())
+			return fail(CodePropsInvalid, "%s.%s 只能是 %s，收到 %s。签名：%s", owner, pd.name, strings.Join(pd.values, "|"), jsonText(v), sig)
 		}
 	case "int_enum":
 		n, ok := toInt(v)
@@ -407,29 +537,231 @@ func validateProp(def typeDef, pd propDef, v any) error {
 			for i, x := range pd.ints {
 				ss[i] = fmt.Sprint(x)
 			}
-			return fail(CodePropsInvalid, "%s.%s 只能是 %s，收到 %s。签名：%s", def.name, pd.name, strings.Join(ss, "|"), jsonText(v), def.signature())
+			return fail(CodePropsInvalid, "%s.%s 只能是 %s，收到 %s。签名：%s", owner, pd.name, strings.Join(ss, "|"), jsonText(v), sig)
 		}
-	case "keyvalue":
+	case "range":
+		n, ok := toInt(v)
+		if !ok || n < pd.min || n > pd.max {
+			return fail(CodePropsInvalid, "%s.%s 必须是 %d-%d 的整数，收到 %s。签名：%s", owner, pd.name, pd.min, pd.max, jsonText(v), sig)
+		}
+	case "pair":
+		if _, ok := stringPair(v); !ok {
+			return fail(CodePropsInvalid, "%s.%s 必须是 [a,b] 两项字符串，收到 %s。签名：%s", owner, pd.name, jsonText(v), sig)
+		}
+	case "pairs":
 		items, ok := v.([]any)
 		if !ok {
-			return fail(CodePropsInvalid, "%s.items 必须是数组 [[label,value],…]，收到 %s。签名：%s", def.name, jsonKind(v), def.signature())
+			return fail(CodePropsInvalid, "%s.%s 必须是数组 [[a,b],…]，收到 %s。签名：%s", owner, pd.name, jsonKind(v), sig)
 		}
-		if len(items) == 0 || len(items) > 12 {
-			return fail(CodePropsInvalid, "%s.items 必须是 1-12 项，收到 %d。签名：%s", def.name, len(items), def.signature())
+		if len(items) < pd.min || (pd.max > 0 && len(items) > pd.max) {
+			return fail(CodePropsInvalid, "%s.%s 的项数必须在 %d-%d，收到 %d。签名：%s", owner, pd.name, pd.min, pd.max, len(items), sig)
 		}
 		for i, it := range items {
-			pair, ok := it.([]any)
-			if !ok || len(pair) != 2 {
-				return fail(CodePropsInvalid, "%s.items[%d] 必须是 [label,value] 两项，收到 %s。签名：%s", def.name, i, jsonText(it), def.signature())
+			if _, ok := stringPair(it); !ok {
+				return fail(CodePropsInvalid, "%s.%s[%d] 必须是 [a,b] 两项字符串，收到 %s。签名：%s", owner, pd.name, i, jsonText(it), sig)
 			}
-			for j, cell := range pair {
+		}
+	case "strings":
+		items, ok := v.([]any)
+		if !ok {
+			return fail(CodePropsInvalid, "%s.%s 必须是数组 [[text,detail?],…]，收到 %s。签名：%s", owner, pd.name, jsonKind(v), sig)
+		}
+		if len(items) < pd.min || (pd.max > 0 && len(items) > pd.max) {
+			return fail(CodePropsInvalid, "%s.%s 的项数必须在 %d-%d，收到 %d。签名：%s", owner, pd.name, pd.min, pd.max, len(items), sig)
+		}
+		for i, it := range items {
+			row, ok := it.([]any)
+			if !ok || len(row) < 1 || len(row) > 2 {
+				return fail(CodePropsInvalid, "%s.%s[%d] 必须是 [text] 或 [text,detail]，收到 %s。签名：%s", owner, pd.name, i, jsonText(it), sig)
+			}
+			for j, cell := range row {
 				if _, ok := cell.(string); !ok {
-					return fail(CodePropsInvalid, "%s.items[%d][%d] 必须是字符串，收到 %s。签名：%s", def.name, i, j, jsonKind(cell), def.signature())
+					return fail(CodePropsInvalid, "%s.%s[%d][%d] 必须是字符串，收到 %s。签名：%s", owner, pd.name, i, j, jsonKind(cell), sig)
+				}
+			}
+		}
+	case "rows":
+		rows, ok := v.([]any)
+		if !ok {
+			return fail(CodePropsInvalid, "%s.%s 必须是数组 [[cell,…],…]，收到 %s。签名：%s", owner, pd.name, jsonKind(v), sig)
+		}
+		for i, it := range rows {
+			row, ok := it.([]any)
+			if !ok {
+				return fail(CodePropsInvalid, "%s.%s[%d] 必须是 [[cell,…]]，收到 %s。签名：%s", owner, pd.name, i, jsonText(it), sig)
+			}
+			for j, cell := range row {
+				if _, ok := cell.(string); !ok {
+					return fail(CodePropsInvalid, "%s.%s[%d][%d] 必须是字符串，收到 %s。签名：%s", owner, pd.name, i, j, jsonKind(cell), sig)
 				}
 			}
 		}
 	}
 	return nil
+}
+
+// stringPair [a,b] 两项字符串（pair / pairs 共用；pairs 的每项也是它）。
+func stringPair(v any) ([]string, bool) {
+	pair, ok := v.([]any)
+	if !ok || len(pair) != 2 {
+		return nil, false
+	}
+	out := make([]string, 2)
+	for i, cell := range pair {
+		s, ok := cell.(string)
+		if !ok {
+			return nil, false
+		}
+		out[i] = s
+	}
+	return out, true
+}
+
+// tableRowsWidth Table/LogTable 的跨字段规则：每行宽度必须等于列数。
+//
+// 为什么必须校验：行按 cols 顺序铺，短一行会让**整张表错位**（读者把「P95」读成「QPS」），
+// 而错位在屏幕上看不出是数据错还是渲染错。错误里带上并列的两侧，模型当轮能改对。
+func tableRowsWidth(props map[string]any, _ []any) error {
+	cols, ok := props["cols"].([]any)
+	if !ok {
+		return nil // 缺 cols：交给 required 那条报（顺序：单字段先于跨字段）
+	}
+	rows, ok := props["rows"].([]any)
+	if !ok {
+		return nil
+	}
+	for i, it := range rows {
+		row, ok := it.([]any)
+		if !ok {
+			continue // 形状错误交给 rows 那条
+		}
+		if len(row) != len(cols) {
+			return fail(CodePropsInvalid, "rows[%d] 有 %d 列，cols 有 %d 列；每行必须按 cols 顺序给同样多的单元格", i, len(row), len(cols))
+		}
+	}
+	return nil
+}
+
+// listNotEmpty 空 List = 屏幕上什么都没有（§8「绝不空白」）——要么给 items，要么给正文子节点。
+func listNotEmpty(props map[string]any, children []any) error {
+	if len(children) > 0 {
+		return nil
+	}
+	if items, ok := props["items"].([]any); ok && len(items) > 0 {
+		return nil
+	}
+	return fail(CodePropsInvalid, "List 是空的：给 items:[[text,…]] 或字符串子节点（列表项）；空列表在屏幕上什么都不显示")
+}
+
+// ─────────────────────────── 预设展开 ───────────────────────────
+//
+// 预设（KpiCard/LogTable/Compare/Steps）是**糖**，不是第二套渲染器：这里把它们展开成原语
+// 元组，之后的校验/渲染/a11y 全走原语那条路。两条纪律：
+//   · 展开拓扑固定（同一个预设永远长出同一棵树）——否则「同一个信息永远同一个长相」失效；
+//   · 只有通过预设自己的 props 校验才展开（非法 props 报的是 `KpiCard.stats …`，
+//     不是展开后的 `KeyValue.items …` —— 错误必须指着模型写的那一行）。
+//
+// TS 侧 `expandPresets` 与本文件的函数逐字同构；`testdata/blocks/300-*.json` 的 `expandsTo`
+// 让「预设展开结果 === 手写原语」成为逐字节断言（`canonicalJson` 相等）。
+
+func presetCardProps(props map[string]any) map[string]any {
+	card := map[string]any{}
+	for _, k := range []string{"title", "subtitle"} {
+		if v := props[k]; v != nil {
+			card[k] = v
+		}
+	}
+	return card
+}
+
+func expandKpiCard(props map[string]any) any {
+	kids := []any{[]any{"KeyValue", map[string]any{"items": props["stats"], "layout": "grid"}}}
+	if pair, ok := stringPair(props["alert"]); ok {
+		kids = append(kids, []any{"Alert", map[string]any{"level": pair[0]}, pair[1]})
+	}
+	return append([]any{"Card", presetCardProps(props)}, kids...)
+}
+
+func expandLogTable(props map[string]any) any {
+	table := map[string]any{"cols": props["cols"], "rows": props["rows"], "sortable": true, "filter": true}
+	return []any{"Card", presetCardProps(props), []any{"Table", table}}
+}
+
+func expandCompare(props map[string]any) any {
+	row := []any{"Row", map[string]any{}}
+	if items, ok := props["items"].([]any); ok {
+		for _, it := range items {
+			if pair, ok := stringPair(it); ok {
+				row = append(row,
+					[]any{"Column", map[string]any{},
+						[]any{"Heading", map[string]any{"level": 3}, pair[0]},
+						[]any{"Text", map[string]any{}, pair[1]},
+					})
+			}
+		}
+	}
+	return []any{"Card", presetCardProps(props), row}
+}
+
+func expandSteps(props map[string]any) any {
+	list := map[string]any{"ordered": true}
+	if steps := props["steps"]; steps != nil {
+		list["items"] = steps
+	}
+	return []any{"Card", presetCardProps(props), []any{"List", list}}
+}
+
+// ExpandPresets 递归展开整棵**原始**元组树（不校验、不改写 props 值），供「预设只是糖」的
+// 逐字节断言使用。形状非法的节点原样返回（校验是 ValidateValue 的活，这里不抢它的错误码）。
+func ExpandPresets(blocks []any) []any {
+	out := make([]any, 0, len(blocks))
+	for _, b := range blocks {
+		out = append(out, expandPresetValue(b))
+	}
+	return out
+}
+
+func expandPresetValue(raw any) any {
+	name, props, children, err := parseNode(raw)
+	if err != nil {
+		return raw
+	}
+	if p, ok := presetOf(name); ok {
+		okProps := validateProps(name, p.props, props) == nil && (p.check == nil || p.check(props, nil) == nil)
+		if len(children) == 0 && okProps {
+			return expandPresetValue(p.expand(props))
+		}
+		return raw
+	}
+	kids := make([]any, 0, len(children))
+	for _, c := range children {
+		if _, isStr := c.(string); isStr {
+			kids = append(kids, c)
+			continue
+		}
+		kids = append(kids, expandPresetValue(c))
+	}
+	switch v := raw.(type) {
+	case []any: // 元组：保留 props 槽口的有无（null 也保留），子节点换成展开后的
+		out := []any{v[0]}
+		if len(v) > 1 {
+			out = append(out, v[1])
+		}
+		return append(out, kids...)
+	case map[string]any: // 对象形态（旧消息回放）："$" + 其余 props + children
+		out := map[string]any{"$": v["$"]}
+		for k, pv := range v {
+			if k == "$" || k == "children" {
+				continue
+			}
+			out[k] = pv
+		}
+		if _, hadChildren := v["children"]; hadChildren || len(kids) > 0 {
+			out["children"] = kids
+		}
+		return out
+	}
+	return raw
 }
 
 // describeChild 给「收到 X」用的类型名（拒绝文案里说类型，不说 JSON）。
@@ -456,6 +788,8 @@ func toInt(v any) (int, bool) {
 			return 0, false
 		}
 		return int(f), true
+	case int: // 预设展开会插入 Go int（如 Compare 的 Heading.level=3）
+		return n, true
 	case float64:
 		if n != float64(int(n)) {
 			return 0, false

@@ -27,9 +27,13 @@ import (
 // 工具描述**逐字节静态**（AGENTS.md：tools 是第一个缓存段，任何按会话/请求变化的内容都会
 // 让整段前缀失效）。体积预算 ≤220 字符：一句用法 + 8 个最常用类型名 + 一个迷你例子。
 // 完整词表按需发现（S4 的 ui_catalog），常驻只留这一行。
+//
+// S2 的 8 名 = 4 个预设 + 4 个原语（KpiCard/LogTable/Compare/Card/Row/Table/Text/Progress）。
+// 改名是**一次性**的前缀缓存失效（schema sha256 会变），值这个价：常驻里给出的是模型最常
+// 需要的入口，而不是全部 20 个名字（那会让每轮多付钱，且 §5 的「加组件不改 schema」作废）。
 const description = "用原生积木渲染一块界面（只读，不阻塞）。blocks 是元组树 [type, props?, ...children]，字符串子节点即正文。" +
-	"常用：Card Row Column Text Heading Badge KeyValue Alert。" +
-	`例：[["Card",{"title":"今日"},["KeyValue",{"items":[["QPS","6.2k"]]}]]]`
+	"常用：KpiCard LogTable Compare Card Row Table Text Progress。" +
+	`例：[["KpiCard",{"title":"今日","stats":[["QPS","6.2k"]]}]]`
 
 const name = "render_ui"
 

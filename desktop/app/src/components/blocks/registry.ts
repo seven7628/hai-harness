@@ -1,4 +1,10 @@
-// registry.ts —— S1 的 9 个只读原语的**渲染注册表**（数据驱动的唯一出口）。
+// registry.ts —— S2 的 16 个只读原语的**渲染注册表**（数据驱动的唯一出口）。
+//
+// S2 追加 7 个原语：Table/List/Code/Image/Tabs/Tab/Progress。需要本地态或 hooks 的实现
+// （Table 的排序/筛选/分页、Tabs 的切换、Image 的本地资源、Code 的高亮）在 `views.tsx`，
+// 这张表只负责「有一块什么类型、它的 props 规则、a11y 声明、降级文案、怎么渲染」。
+// 预设（KpiCard/LogTable/Compare/Steps）**不在这里**：它们在 blockSpec 的规范化阶段
+// 展开成原语（`expandPresets`），渲染层永远见不到预设名。
 //
 // 设计（docs/agentic-ui/40-blocks.md §3.2 / §11）：
 //   每个原语必须同时提供 `{type, description, props, validate, a11y, fallback, render}`：
@@ -19,8 +25,8 @@
 // 词表是**闭集**：加组件只动这里 + blockSpec.ts 的类型表，工具 schema 一个字节都不变
 // （§5；`npm run test:render-ui-schema` 的快照守这条）。
 //
-// S1 明确不做：`Table`/`List`/`Code`/`Image`（S2）、`Button/Input/…`（S3）、`Tabs/Tab`（S2）。
-// 没有交互就没有本地态、没有动作回传 —— 这一层是纯展示。
+// S2 明确不做：`Button/Input/Select/Checkbox/…`（S3 的交互原语与动作回传）。Table 的排序/
+// 筛选、Tabs 的切换是**本地态**（协议 §6：不持久、不回传），不是动作。
 // 本文件用 `.ts`（不是 `.tsx`）：registry 是**数据 + 纯函数**，没有一处需要 JSX 语法糖。
 // 元素用 `h`（createElement）构造，好处是这层不会被「顺手写样式/写状态」污染 ——
 // 有交互的组件从 S3 开始就该进 .tsx，而不是往这张表里长。
@@ -34,6 +40,7 @@ import {
   type BlockTypeDef,
 } from '../../lib/blockSpec'
 import type { BlockA11y, Translator } from './a11y'
+import { CodeView, ImageView, TableView, TabsView, narrowCols, narrowRows } from './views'
 
 /** 渲染一个块时拿到的三样东西（子块已由 BlockTree 递归渲染好）。 */
 export interface BlockRenderArgs {
@@ -44,6 +51,14 @@ export interface BlockRenderArgs {
   children: ReactNode
   /** 正文渲染器（BlockTree 注入：Text/Alert 用 markdown，其余用纯文本）。 */
   renderText: (text: string) => ReactNode
+  /**
+   * 逐个子节点渲染成的节点数组（顺序 = 文档顺序；字符串子节点已渲染成正文块）。
+   * 大多数容器直接用 `children`（铺成一列）；`List`/`Tabs` 要按**项**处理（li / 页签），
+   * 所以给数组。两者是同一批元素（`children` 就是它包成的 fragment，不重复构造）。
+   */
+  parts: ReactNode[]
+  /** 当前 locale 的 t（有本地态/需要可访问名的组件用它，registry 不 import i18n）。 */
+  t: Translator
 }
 
 export interface BlockRegistryEntry {
@@ -87,6 +102,21 @@ function kvItems(v: unknown): [string, string][] {
 /** gap 只有 s|m|l（§4 第三条）：默认 m，非法值按 m（校验层已拒绝，这里只是防御）。 */
 const gapStack = (children: ReactNode, gap: string, className = 'blk-stack') =>
   h('div', { className, 'data-gap': gap }, children)
+
+
+/** List.items 的窄化（[[text,detail?]]；校验已过，这里只做防御性读取）。 */
+function listItems(v: unknown): [string, string?][] {
+  if (!Array.isArray(v)) return []
+  return v
+    .filter((it): it is unknown[] => Array.isArray(it) && it.length >= 1 && it.length <= 2 && typeof it[0] === 'string')
+    .map((it) => [it[0] as string, typeof it[1] === 'string' ? it[1] : undefined])
+}
+
+/** Progress 的百分比（校验已过：0-100 整数；渲染只做防御性夹取）。 */
+function progressValue(v: unknown): number {
+  const n = typeof v === 'number' && Number.isFinite(v) ? v : 0
+  return Math.min(100, Math.max(0, Math.round(n)))
+}
 
 export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
   (
@@ -182,10 +212,14 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
       },
       {
         type: 'KeyValue',
-        description: '一排「标签 → 值」数据（[[label,value]]）；S1 的 token 收益主要来自它。',
+        description:
+          '标签 → 值的数据（[[label,value]]）；layout=rows 逐行（设置页式），layout=grid 横向指标组（KPI：数值大字、2-4 列、无分隔线）。',
         props: propsOf('KeyValue'),
         validate: validateOf('KeyValue'),
-        a11y: (_node, t) => ({ role: 'group', label: t('blocks.a11y.keyvalue') }),
+        a11y: (node, t) => ({
+          role: 'group',
+          label: node.props.layout === 'grid' ? t('blocks.a11y.statgrid') : t('blocks.a11y.keyvalue'),
+        }),
         fallback: (p, t) =>
           kvItems(p.items)
             .map(([k, v]) => `${k}: ${v}`)
@@ -194,7 +228,7 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
           const items = kvItems(node.props.items)
           return h(
             'dl',
-            { className: 'blk-kv' },
+            { className: 'blk-kv', 'data-layout': node.props.layout === 'grid' ? 'grid' : 'rows' },
             items.map(([label, value], i) =>
               h(
                 'div',
@@ -221,6 +255,137 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
             { className: 'blk-alert', 'data-level': level },
             title ? h('div', { className: 'blk-alert-t', key: 't' }, title) : null,
             body ? h('div', { className: 'blk-alert-b', key: 'b' }, renderText(body)) : null,
+          )
+        },
+      },
+      // ── S2：Table / List / Code / Image / Tabs / Tab / Progress ──────────
+      {
+        type: 'Table',
+        description: '吃数据的表格：cols=[[key,label]]、rows 按列顺序；排序/筛选/分页都在本地（不回传）。',
+        props: propsOf('Table'),
+        validate: validateOf('Table'),
+        // 表必须有名字：caption 来自 props，没有就给一个翻译好的兜底名（DOM 里视觉隐藏）。
+        a11y: (node, t) => ({ role: 'group', label: str(node.props.caption) || t('blocks.a11y.table') }),
+        fallback: (p, t) => {
+          const cols = narrowCols(p.cols).map(([, label]) => label)
+          const first = narrowRows(p.rows)[0] ?? []
+          return [t('blocks.fallback.table'), cols.join(' / '), first.join(' / ')].filter(Boolean).join(' · ')
+        },
+        // 块根是这层 div（a11y 的 role/aria 由 withBlockA11y 挂在**真 DOM 元素**上，
+        // 挂在 <TableView> 这种组件元素上会变成 props 被丢掉）。
+        render: ({ node, t }: BlockRenderArgs) =>
+          h(
+            'div',
+            { className: 'blk-table-wrap' },
+            h(TableView, {
+              cols: narrowCols(node.props.cols),
+              rows: narrowRows(node.props.rows),
+              sortable: node.props.sortable === true,
+              filter: node.props.filter === true,
+              caption: str(node.props.caption),
+              t,
+            }),
+          ),
+      },
+      {
+        type: 'List',
+        description: '列表（ordered 布尔）：items=[[text,detail?]] 或字符串子节点皆可。',
+        props: propsOf('List'),
+        validate: validateOf('List'),
+        a11y: (_node, t) => ({ role: 'list', label: t('blocks.a11y.list') }),
+        fallback: (p, t) =>
+          [t('blocks.fallback.list'), listItems(p.items).map(([text]) => text).join(t('blocks.kvSep'))].filter(Boolean).join(' '),
+        render: ({ node, parts }: BlockRenderArgs) => {
+          const items = listItems(node.props.items)
+          const lis = [
+            ...items.map(([text, detail], i) =>
+              h(
+                'li',
+                { className: 'blk-li', key: `i-${i}` },
+                h('span', { className: 'blk-li-t', key: 't' }, text),
+                detail ? h('span', { className: 'blk-li-d', key: 'd' }, detail) : null,
+              ),
+            ),
+            ...parts.map((part, i) => h('li', { className: 'blk-li', key: `p-${i}` }, part)),
+          ]
+          // 有序/无序只换标签（role=list 由 a11y 统一给；这里不写第二套）。
+          return h(node.props.ordered === true ? 'ol' : 'ul', { className: 'blk-list' }, lis)
+        },
+      },
+      {
+        type: 'Code',
+        description: '一段代码（language + code）；高亮复用 markdown 的 CodeBlock（不新开引擎）。',
+        props: propsOf('Code'),
+        validate: validateOf('Code'),
+        a11y: (node, t) => ({ role: 'group', label: [t('blocks.a11y.code'), str(node.props.language)].filter(Boolean).join(' · ') }),
+        fallback: (p, t) => [t('blocks.fallback.code'), str(p.language)].filter(Boolean).join(' '),
+        render: ({ node }: BlockRenderArgs) =>
+          h('div', { className: 'blk-code' }, h(CodeView, { code: str(node.props.code), language: str(node.props.language) || undefined })),
+      },
+      {
+        type: 'Image',
+        description: '一张图（src + alt 必填）；本地/远程判定与失败原因复用 markdown 的图片策略。',
+        props: propsOf('Image'),
+        validate: validateOf('Image'),
+        // 块根**刻意无角色**：可访问名来自 `<img alt>`（标准做法；缺 alt 在 props 校验就拒了）。
+        // 不能再给块根叠一层 role=img + aria-label —— 那会让读屏在同一张图上念两遍
+        //（wrapper 一个 img、内层 <img> 一个 img），正确性反而更差。
+        a11y: () => ({}),
+        fallback: (p, t) => [t('blocks.fallback.image'), str(p.alt) || str(p.src)].filter(Boolean).join(' '),
+        render: ({ node }: BlockRenderArgs) =>
+          h('span', { className: 'blk-img' }, h(ImageView, { src: str(node.props.src), alt: str(node.props.alt), title: str(node.props.title) || undefined })),
+      },
+      {
+        type: 'Tabs',
+        description: '页签容器（只吃 Tab；切换是本地态，不持久、不回传）。',
+        props: propsOf('Tabs'),
+        validate: validateOf('Tabs'),
+        a11y: (_node, t) => ({ role: 'group', label: t('blocks.a11y.tabs') }),
+        fallback: (_p, t) => t('blocks.fallback.tabs'),
+        render: ({ node, parts, t }: BlockRenderArgs) => {
+          const tabs = node.children.flatMap((c, i) =>
+            typeof c === 'string' ? [] : [{ label: str(c.props.label), content: parts[i] }],
+          )
+          return h('div', { className: 'blk-tabs' }, h(TabsView, { tabs, t }))
+        },
+      },
+      {
+        type: 'Tab',
+        description: '一个页签（label + 内容子块）；由 Tabs 统一管可见性。',
+        props: propsOf('Tab'),
+        validate: validateOf('Tab'),
+        // 刻意无角色：面板语义（tabpanel/id/aria-labelledby/hidden）由 Tabs 的 wrapper 统一给
+        //（Tab 的根是组件元素，父层 clone 不到 DOM；重复声明会让读屏念两层面板）。
+        a11y: () => ({}),
+        fallback: (p, t) => [t('blocks.fallback.tab'), str(p.label)].filter(Boolean).join(' '),
+        render: ({ children }: BlockRenderArgs) => h('div', { className: 'blk-tabpane' }, children),
+      },
+      {
+        type: 'Progress',
+        description: '进度条（value 0-100 + 可选 label）；role=progressbar + aria-valuenow。',
+        props: propsOf('Progress'),
+        validate: validateOf('Progress'),
+        a11y: (node, t) => ({
+          role: 'progressbar',
+          label: str(node.props.label) || t('blocks.a11y.progress'),
+          valueNow: progressValue(node.props.value),
+          valueMin: 0,
+          valueMax: 100,
+        }),
+        fallback: (p, t) => [t('blocks.fallback.progress'), str(p.value) ? `${p.value}%` : ''].filter(Boolean).join(' '),
+        render: ({ node }: BlockRenderArgs) => {
+          const value = progressValue(node.props.value)
+          const label = str(node.props.label)
+          return h(
+            'div',
+            { className: 'blk-progress', 'data-value': String(value) },
+            h(
+              'div',
+              { className: 'blk-progress-hd' },
+              label ? h('span', { className: 'blk-progress-label' }, label) : null,
+              h('span', { className: 'blk-progress-val' }, `${value}%`),
+            ),
+            h('div', { className: 'blk-progress-track' }, h('div', { className: 'blk-progress-fill', style: { width: `${value}%` } })),
           )
         },
       },

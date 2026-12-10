@@ -1008,7 +1008,8 @@ function cacheSet(code: string, lang: string, themeKey: string, lineNumbers: boo
 //      （沿用上一个稳定态），因此不会闪回未高亮原文。
 // 回归：e2e/verify_codeblock_stream_jitter.mjs（该目录不入库，本地/CI 手工跑）——
 // 锁住「流式全程形态切换 ≤1 次」与「plain/shiki 版式高度逐像素一致」两条不变量。
-function CodeBlock({ lang, code, streaming }: { lang: string; code: string; streaming?: boolean }) {
+// S2 导出给块树的 `Code` 原语复用（同一套 shiki/主题/缓存/流式去抖，**不新开高亮引擎**）。
+export function CodeBlock({ lang, code, streaming }: { lang: string; code: string; streaming?: boolean }) {
   const t = useT()
   const resolved = useResolvedTheme()
   const ap = useAppearance()
@@ -1158,7 +1159,8 @@ function shortReason(error: string | undefined, t: (k: string) => string): strin
 // MarkdownImage：图片渲染（本地相对路径的解析见 lib/localAsset.ts）。
 // 为什么单独成组件而不是写在 components.img 里：本地图要发 IPC 取 data URL（有状态、有缓存），
 // 而 components 里的覆盖是**无状态**的普通函数——hooks 不能写在那里。
-function MarkdownImage({ src, alt, baseDir, workspace, ...rest }: {
+// S2 导出给块树的 `Image` 原语复用（同一套本地/远程判定与「读不到要说原因」的降级）。
+export function MarkdownImage({ src, alt, baseDir, workspace, ...rest }: {
   src?: string
   alt?: string
   baseDir?: string

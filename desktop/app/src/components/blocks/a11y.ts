@@ -25,6 +25,10 @@ export interface BlockA11y {
   label?: string
   /** aria-level（只有 Heading 用：DOM 层级比语义层级低一档，这里说真话）。 */
   level?: number
+  /** aria-valuenow/min/max（只有 Progress 用：进度必须被读屏念成「42%」而不是「一根条」）。 */
+  valueNow?: number
+  valueMin?: number
+  valueMax?: number
 }
 
 /** 刻意无角色（正文块 / 降级块 / 未知类型）。e2e 按它宣告「这不是漏了」。 */
@@ -38,6 +42,9 @@ export function a11yProps(a: BlockA11y): Record<string, string> {
   if (a.role) out.role = a.role
   if (a.label) out['aria-label'] = a.label
   if (typeof a.level === 'number' && Number.isFinite(a.level)) out['aria-level'] = String(a.level)
+  if (typeof a.valueNow === 'number' && Number.isFinite(a.valueNow)) out['aria-valuenow'] = String(a.valueNow)
+  if (typeof a.valueMin === 'number' && Number.isFinite(a.valueMin)) out['aria-valuemin'] = String(a.valueMin)
+  if (typeof a.valueMax === 'number' && Number.isFinite(a.valueMax)) out['aria-valuemax'] = String(a.valueMax)
   return out
 }
 

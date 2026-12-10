@@ -73,10 +73,14 @@ export const BlockView = memo(function BlockView({ node }: { node: BlockNode }) 
   // 容器（children: any）：字符串子节点就是一段正文，**按文档顺序**与块子节点铺在一起
   // （§2：`["Card",{},"一句话"]` 等价于在 Card 里放一段 Text）。
   // 叶子（text/none）：正文走 `body`，由该块自己的 render 摆位置。
+  //
+  // `parts` 是逐个子节点渲染出的**同一批**元素（`children` 就是它包成的 fragment）：
+  // List/Tabs 要按项处理（li / 页签），不能拿到一个糊在一起的 fragment。
+  const parts = childrenParts(node.children)
   return (
     <>
       {withBlockA11y(
-        entry.render({ node, body, children: <BlockChildren nodes={node.children} />, renderText }),
+        entry.render({ node, body, parts, children: <>{parts}</>, renderText, t }),
         entry.a11y(node, t),
       )}
     </>
@@ -92,19 +96,25 @@ export const BlockView = memo(function BlockView({ node }: { node: BlockNode }) 
  */
 function BlockChildren({ nodes }: { nodes: (BlockNode | string)[] }) {
   if (!nodes.length) return null
-  return (
-    <>
-      {nodes.map((n, i) =>
-        typeof n === 'string' ? (
-          // 字符串子节点等价于一个正文块：同样**刻意无角色**（见 a11y.ts 的说明）。
-          <div className="blk-text" key={`t-${i}`} {...NO_A11Y}>
-            {renderText(n)}
-          </div>
-        ) : (
-          <BlockView node={n} key={`${n.type}-${i}`} />
-        ),
-      )}
-    </>
+  return <>{childrenParts(nodes)}</>
+}
+
+/**
+ * 逐个子节点渲染成节点数组（与 `BlockChildren` 同一批元素，不重复构造）。
+ *
+ * 为什么需要数组：`List` 要把每一项包进 `<li>`、`Tabs` 要把每个 `Tab` 变成页签面板 ——
+ * 只给一个 fragment 的话，容器拿不到「项」的边界，只能再渲染一遍子树（两套实例）。
+ */
+function childrenParts(nodes: (BlockNode | string)[]): ReactNode[] {
+  return nodes.map((n, i) =>
+    typeof n === 'string' ? (
+      // 字符串子节点等价于一个正文块：同样**刻意无角色**（见 a11y.ts 的说明）。
+      <div className="blk-text" key={`t-${i}`} {...NO_A11Y}>
+        {renderText(n)}
+      </div>
+    ) : (
+      <BlockView node={n} key={`${n.type}-${i}`} />
+    ),
   )
 }
 

@@ -30,7 +30,13 @@ const PRINT = process.argv.includes('--print')
 
 // schema 的字节 sha256（name + description + parameters 的规范化 JSON）。
 // 改动这里 = 承认「全量前缀缓存失效一次」；附上一句为什么（而不是悄悄回填）。
-const SNAPSHOT = 'd98c439518bd6d4a71e0e297bf0fc4e80ea302902e41fced797f753e5e72e153'
+//
+// 2026-12 · S2：常驻 8 名从 S1 的 9 个原语换成 S2 的「预设 + 吃数据的叶子」
+// （KpiCard/LogTable/Compare/Card/Row/Table/Text/Progress），description 276→259 字节，
+// 整条 schema 649→639 字节。**这是一次性的前缀缓存失效，值这个价**：常驻里给出的是模型
+// 最常需要的入口，而不是 20 个名字（那会让每轮都多付钱，且 §5「加组件不改 schema」作废）。
+// 旧值 d98c439518bd6d4a71e0e297bf0fc4e80ea302902e41fced797f753e5e72e153（649 B）。
+const SNAPSHOT = 'b4d9b90aed48ee107dfb9c91b582c42584465854bbf226807e4a0b78d7ba9c42'
 
 if (!existsSync(join(ROOT, 'tools', 'render_ui'))) {
   console.error(`找不到 Go 真源：${join(ROOT, 'tools', 'render_ui')}`)
@@ -80,7 +86,18 @@ check('参数只有 version + blocks 两个字段', Object.keys(props).sort().jo
 check('blocks.items 是空对象（any）—— 组件清单不进 schema', JSON.stringify(props.blocks?.items) === '{}', JSON.stringify(props.blocks?.items))
 check('blocks 上没有 enum/oneOf/anyOf/$ref', !['enum', 'oneOf', 'anyOf', '$ref'].some((k) => k in (props.blocks ?? {})), Object.keys(props.blocks ?? {}).join(','))
 check('version.enum 是 [1]', JSON.stringify(props.version?.enum) === '[1]', JSON.stringify(props.version?.enum))
-check('schema 里不出现任何组件类型名（9 个原语一个都不能有）', !['Card', 'Row', 'Column', 'Text', 'Heading', 'Badge', 'Divider', 'KeyValue', 'Alert', 'KpiCard', 'LogTable'].some((t) => bytes.toString('utf8').includes(`"${t}"`)))
+// 16 个原语 + 4 个预设：任何一个名字以 `"名字"` 的形式出现在 schema 里就是回退
+// （「组件清单不进 schema」是 §5 唯一的不可回退承诺；budget 脚本用同一张表再钉一次）。
+const TYPE_NAMES = [
+  'Card', 'Row', 'Column', 'Text', 'Heading', 'Badge', 'Divider', 'KeyValue', 'Alert',
+  'Table', 'List', 'Code', 'Image', 'Tabs', 'Tab', 'Progress',
+  'KpiCard', 'LogTable', 'Compare', 'Steps',
+]
+check(
+  `schema 里不出现任何组件类型名（${TYPE_NAMES.length} 个原语/预设一个都不能有）`,
+  !TYPE_NAMES.some((t) => bytes.toString('utf8').includes(`"${t}"`)),
+  TYPE_NAMES.filter((t) => bytes.toString('utf8').includes(`"${t}"`)).join(','),
+)
 check('description 是静态的（不含计数/会话/当前组件等按请求变化的内容）', typeof schema.description === 'string' && schema.description.length <= 220, `len=${schema.description?.length}`)
 
 if (PRINT) console.log(`\n[test-render-ui-schema] --print：SNAPSHOT = '${sha}'`)
