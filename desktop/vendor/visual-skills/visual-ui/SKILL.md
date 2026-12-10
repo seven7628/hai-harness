@@ -1,7 +1,7 @@
 ---
 name: visual-ui
-version: 1.8.0
-description: 'Use when the user wants a summary, explanation, report, review, walkthrough or comparison of a system, a change, a decision or a set of numbers, or wants a chart or diagram. Deliver summary-like answers as a designed page: the ```html``` block IS the answer (verdict, sections, inline mini-diagrams, tables, footnote), not a chart glued to prose; a single visual inside a Markdown reply is the lighter mode. Triggers: summary, brief, report, review, retrospective, architecture, system design, request flow, sequence, ERD, entity relationship, schema, class diagram, state machine, mind map, org chart, flowchart, chart, plot, dashboard, KPI, heatmap, table, timeline, pricing, tabs, calculator, visualization, 总结, 汇报, 复盘, 评审, 方案, 架构图, 系统结构, 调用链, 时序图, 流程图, ER图, 实体关系, 数据模型, 状态机, 类图, 关系图, 思维导图, 图表, 看板.'
+version: 1.8.1
+description: 'Use when the user wants a summary, explanation or comparison of a system, a change or numbers, or a diagram: the ```html``` block IS the whole answer. Triggers: 总结, 梳理, 讲解, 汇报, 方案, 架构, 系统结构, 调用链, 时序, 流程图, 数据模型, 实体关系, ER图, 图表, 看板, dashboard. Not for auditing an existing UI (visual-review).'
 ---
 
 # Visual answers as sandboxed HTML

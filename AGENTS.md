@@ -289,6 +289,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | Rail / navigation | `cd desktop/app && npm run e2e:platform:native` |
 | 产物视图布局 / 主题 / LRU | `npm run e2e:platform-layout:native`, `npm run e2e:platform-lru:native`, `npm run e2e:platform-real:native` |
 | Skills 分发 / 退役 | `go test ./desktop/bridge/ -run 'Skill|Sync|Retire'` |
+| 技能描述 / 技能命中观测 | `cd desktop/app && npm run test:skill-descriptions`（description linter + 黄金基线） 与 `npm run skill:hit-report`（从既有 `tool_run_start`/`user_inputs_consumed` 派生，只读、不新增事件） |
 | Provider 价源 / 端点自报价 | `go test ./desktop/bridge/ -run 'Price|ListModels' && go test ./provider/ -run 'Catalog|Price'` |
 | UI 积木（`render_ui`：块树校验 / 9 原语 / 降级） | `go test ./tools/render_ui/ -count=1 && go test ./desktop/bridge -run 'TestToolSchemaMetrics' -count=1`, `cd desktop/app && npm run test:block-spec && npm run test:render-ui-schema && npm run e2e:blocks` |
 | 权限模式 / 沙箱边界（`~/.go-code` 放开、密钥文件 deny、full-access 直通） | `go test ./desktop/bridge/ -run 'Mode|Switch|Sandbox' && go test ./sandbox/... && go test ./tools/builtin/ ./tools/builtin/codemode/ -run 'Resolve|Secret|Previews|Memory|DenyHostRead|Image'` |
