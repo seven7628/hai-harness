@@ -15,7 +15,7 @@ import type { TraceSpan, TraceSummary, TraceDetail } from './trace'
 import { toolNodeLabel } from '../lib/toolSummary'
 import { normalizeQuestionKind, parseQuestionOptions, type QuestionOption } from '../lib/questionOptions'
 // 组件动作的硬上限（value ≤ 2 KB）与「归一化口径」都来自 W1 的协议库，store 不另立一份。
-import { WIDGET_VALUE_MAX_BYTES } from '../lib/widgetSpec'
+import { BLOCK_ACTION_KIND, WIDGET_VALUE_MAX_BYTES } from '../lib/widgetSpec'
 // 原生组件的运行期信号（待发送 / 已发送）：组件在 markdown.tsx 里，那里不能 import store
 // （手机包复用同一份渲染），所以信号走这个无依赖的模块；store 是唯一的写方。
 import { clearWidgetPending, forgetWidgetRuntime, setWidgetRuntime } from '../components/widgets/widgetState'
@@ -1223,16 +1223,26 @@ export interface PendingRelease {
 // （```json 围栏），两者在**没有编辑**时一起发出；编辑正文即脱钩。动作永不自动发送
 // （通道 ② 红线），也不会进入 system/工具结果。
 
-/** 组件动作的输入（`WidgetBlock` 经宿主 seam 递上来）。 */
+/**
+ * 动作的输入（两条来源：`WidgetBlock` 的 ```hai-ui 组件、`RenderUiPanel` 的块树按钮）。
+ *
+ * 两条来源共用同一个入口是**刻意的**：通道 ② 的落点只能有一个（待发送条），否则
+ * 「绝不自动发送」这条红线要在两处各守一遍，而两套实现迟早分叉。
+ */
 export interface StageWidgetInput {
   /** 归属会话（= 组件所在转录的会话）。必须就是当前活跃会话，否则丢弃（协议 §10）。 */
   sessionId?: string
   /** 消息块 id（待发送条上显示「来自哪一块」）。 */
   blockId?: string
-  /** 实例 id（`hai-ui` 的 id / 派生 id）。 */
+  /** 实例 id（```hai-ui 的 id / 派生 id，或块树的 `deriveBlockTreeId`）。 */
   uiId: string
-  /** choice | multi | confirm | form | text（只用于文案与编码，不再校验一遍）。 */
+  /** choice | multi | confirm | form | text | block（null 与编码同一条词表）。 */
   kind: string
+  /**
+   * 动作 id（协议 §7 的 `action`；块树里 = `Button.action`）。
+   * 缺省 `submit`：一个 ```hai-ui 组件只有一个提交动作，块树的一棵树可以有好几个按钮。
+   */
+  action?: string
   /** 给读者看的正文（默认由标签生成）。 */
   text: string
   /** 结构化 payload（`encodeWidgetAction` 的 data）。 */
@@ -1243,7 +1253,18 @@ export type StageWidgetResult = 'staged' | 'duplicate' | 'rejected'
 
 /** 待发送条上的一条动作。 */
 export interface StagedWidgetAction {
+  /**
+   * 这一条在条上的**唯一标识**（= 去重键 `(会话, 实例, 动作, data)` 的字符串形式）。
+   *
+   * 为什么不是 `uiId`：块树里一棵树可以有多个按钮（`uiId` 是**树**的 id），两个按钮
+   * 先后点必须能同时在条上排队、各自丢弃/发送，不能互相顶掉（S3 的红线）。
+   * 而 ```hai-ui 组件只有一个 `submit`，它的 key 退化成 `(会话, 实例, submit, data)` ——
+   * 行为与 S1 时期一致（同一组件只占一格）。
+   */
+  key: string
   uiId: string
+  /** 动作 id（协议 §7；组件恒为 `submit`，块树 = `Button.action`）。 */
+  action: string
   sessionId: string
   blockId?: string
   kind: string
@@ -3895,13 +3916,13 @@ export interface AppState {
   stageWidgetAction(input: StageWidgetInput): StageWidgetResult
   /**
    * 读者改正文：改过之后与 payload 脱钩（协议 §7「编辑即脱钩」）。
-   * 按 `uiId` 定位是哪一条 —— 同一份草稿上可能同时停着多个组件的待发送动作。
+   * 按 `key`（= 去重键）定位是哪一条 —— 同一份草稿上可能同时停着多个组件/按钮的动作。
    */
-  editStagedAction(draftKey: string, uiId: string, text: string): void
+  editStagedAction(draftKey: string, key: string, text: string): void
   /** 读者按「丢弃」：移除**那一条**，**并释放它的去重记录**（该组件回到可选状态）。 */
-  discardStagedAction(draftKey: string, uiId: string): void
+  discardStagedAction(draftKey: string, key: string): void
   /** 发送完成：移除**那一条**（去重记录保留 —— 发出去的动作不该再来一次）。 */
-  clearStagedWidgetAction(draftKey: string, uiId: string): void
+  clearStagedWidgetAction(draftKey: string, key: string): void
   setActiveWorkspace(path: string): void // 切换活跃工作区（注册缺失项目 + 水合列表，不自动建会话）
   // 虚拟 Project（插件）水合：拉 plugin_projects_list → 并入项目树 → 逐个 list 会话。
   // 失败静默（已加载的虚拟项目保持原样；插件不可用不该影响真实项目）。
@@ -11543,9 +11564,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 校验顺序（与协议 §10 / §2 的上限一致，且**先判会话归属**）：
   //   ① sessionId 必须等于当前活跃会话 —— 子 agent 转录复用同一个 Markdown，漏了这一条
   //      子 agent 消息里的控件就会把动作写进主会话（协议 §10 点名的坑）；
-  //   ② 形状：uiId/kind/text 非空、data 序列化 ≤ 2 KB（value 的硬上限）；
+  //   ② 形状：uiId/kind/action/text 非空、action 是 `[a-z0-9-]{1,40}`、
+  //      data 序列化 ≤ 2 KB（value 的硬上限）；
   //   ③ 去重：同一 (会话,实例,动作,data) 24h 内只接受一次。
-  // 落库按 `uiId` upsert（B-3）：不同组件各占一格，谁也不顶掉谁。
+  // 落库按**行 key** upsert：组件仍是「一个实例一格」（kind ≠ block），块树按
+  // `(树, 动作, data)` 各占一格 —— 同一棵树的两个按钮必须能同时在条上排队（S3 红线）。
   stageWidgetAction: (input) => {
     const active = get().activeSessionId
     if (!input || typeof input !== 'object') return 'rejected'
@@ -11557,8 +11580,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     const uiId = typeof input.uiId === 'string' ? input.uiId.trim() : ''
     const kind = typeof input.kind === 'string' ? input.kind.trim() : ''
+    // 动作 id 缺省 `submit`（组件只有一个提交动作）；块树必须显式给（Button.action）。
+    // 形状与 blockSpec 的 `isValidActionId` 同一个字符集：这个值会原样进动作消息的
+    // `action` 字段，宽松一点就等于允许把任意文本塞进机器可读的那一半。
+    const action = typeof input.action === 'string' && input.action.trim() ? input.action.trim() : 'submit'
     const body = typeof input.text === 'string' ? input.text.trim() : ''
     if (!uiId || !kind || !body) return 'rejected'
+    if (!/^[a-z0-9-]{1,40}$/.test(action)) {
+      console.warn('[widget] 动作 id 形状非法，已拒绝：', action)
+      return 'rejected'
+    }
+    const isBlock = kind === BLOCK_ACTION_KIND
     // payload ≤ 2 KB（协议 §2 的 value 上限；超出**硬拒**而不是截断 —— 截断等于替模型改话）
     if (input.data !== undefined) {
       try {
@@ -11571,12 +11603,19 @@ export const useAppStore = create<AppState>((set, get) => ({
         return 'rejected'
       }
     }
-    const key = widgetActionKey(sid, uiId, 'submit', input.data)
-    if (widgetSeenRecently(key)) return 'duplicate'
+    const key = widgetActionKey(sid, uiId, action, input.data)
+    if (widgetSeenRecently(key)) {
+      // 块树的重复不需要静默：读者刚点了一个按钮，而条上已经没有这一条（上一轮发过了）
+      // —— 不说一句话就是「点了没反应」。组件路径保持静默（重挂载/重放会重发同一条）。
+      if (isBlock) set({ toast: { msg: i18nT('blocks.actionDuplicate'), kind: 'error', id: Date.now() } })
+      return 'duplicate'
+    }
     widgetActionSeen.set(key, Date.now())
     const draftKey = widgetDraftKey(get().workspace ?? '', sid)
-    const action: StagedWidgetAction = {
+    const row: StagedWidgetAction = {
+      key,
       uiId,
+      action,
       sessionId: sid,
       ...(typeof input.blockId === 'string' && input.blockId ? { blockId: input.blockId } : {}),
       kind,
@@ -11587,59 +11626,65 @@ export const useAppStore = create<AppState>((set, get) => ({
       ts: Date.now(),
     }
     set((s) => {
-      const list = (s.stagedWidgetActions[draftKey] ?? []).filter((a) => a.uiId !== uiId)
-      return { stagedWidgetActions: { ...s.stagedWidgetActions, [draftKey]: [...list, action] } }
+      // 组件（kind ≠ block）：同一实例只占一格（S1 起的行为，一个组件只有一个提交动作）。
+      // 块树：只替换**同一个 (树, 动作, data)** 那一格 —— 同树的不同按钮互不顶掉。
+      const list = (s.stagedWidgetActions[draftKey] ?? []).filter((a) => a.key !== key && (isBlock || a.uiId !== uiId))
+      return { stagedWidgetActions: { ...s.stagedWidgetActions, [draftKey]: [...list, row] } }
     })
     // 运行期信号：组件据此禁用并显示「待发送」（消息块要等 user_inputs_consumed 才有）。
-    setWidgetRuntime(sid, uiId, { pending: true })
+    // 块树跳过：运行期信号按**实例**记账（`bt-` 是一棵树，多个按钮共用一格，
+    // 写「待发送/已发送」只会让另一个按钮显示别人的状态）。
+    if (!isBlock) setWidgetRuntime(sid, uiId, { pending: true })
     return 'staged'
   },
 
-  editStagedAction: (draftKey, uiId, text) => {
+  editStagedAction: (draftKey, key, text) => {
     const list = get().stagedWidgetActions[draftKey]
-    const cur = list?.find((a) => a.uiId === uiId)
+    const cur = list?.find((a) => a.key === key)
     if (!cur) return
     const next = typeof text === 'string' ? text : ''
     set((s) => ({
       stagedWidgetActions: {
         ...s.stagedWidgetActions,
         [draftKey]: (s.stagedWidgetActions[draftKey] ?? []).map((a) =>
-          a.uiId === uiId ? { ...a, text: next, edited: next.trim() !== a.original.trim() } : a,
+          a.key === key ? { ...a, text: next, edited: next.trim() !== a.original.trim() } : a,
         ),
       },
     }))
   },
 
-  discardStagedAction: (draftKey, uiId) => {
+  discardStagedAction: (draftKey, key) => {
     const list = get().stagedWidgetActions[draftKey]
-    const cur = list?.find((a) => a.uiId === uiId)
+    const cur = list?.find((a) => a.key === key)
     if (!cur) return
-    // 丢弃 = 这次动作**没有被接受**：去重记录一并释放，读者可以重新选同一个选项
+    // 丢弃 = 这次动作**没有被接受**：只释放**它自己**那条去重记录（同一棵树里别的按钮、
+    // 别的动作各有一条），读者可以重新点同一个按钮
     // （否则「丢弃 → 再点同一个」会毫无反应，看起来就是组件坏了）。
-    widgetActionSeen.delete(widgetActionKey(cur.sessionId, cur.uiId, 'submit', cur.data))
-    const rest = (list ?? []).filter((a) => a.uiId !== uiId)
+    widgetActionSeen.delete(cur.key)
+    const rest = (list ?? []).filter((a) => a.key !== key)
     const next = { ...get().stagedWidgetActions }
     if (rest.length) next[draftKey] = rest
     else delete next[draftKey]
     set({ stagedWidgetActions: next })
-    clearWidgetPending(cur.sessionId, cur.uiId)
+    if (cur.kind !== BLOCK_ACTION_KIND) clearWidgetPending(cur.sessionId, cur.uiId)
   },
 
-  clearStagedWidgetAction: (draftKey, uiId) => {
+  clearStagedWidgetAction: (draftKey, key) => {
     const list = get().stagedWidgetActions[draftKey]
-    const cur = list?.find((a) => a.uiId === uiId)
+    const cur = list?.find((a) => a.key === key)
     if (!cur) return
-    const rest = (list ?? []).filter((a) => a.uiId !== uiId)
+    const rest = (list ?? []).filter((a) => a.key !== key)
     const next = { ...get().stagedWidgetActions }
     if (rest.length) next[draftKey] = rest
     else delete next[draftKey]
     set({ stagedWidgetActions: next })
     // 已发送：运行期信号置 sent —— 组件立刻显示「已发送」，不必等消息块回放
     // （`ask()` 只是把消息放进暂存队列，块要等 user_inputs_consumed 才出现；
-    //  20-perf R4：点了没反应是交互体验的最大杀手）。
+    //  20-perf R4：点了没反应是交互体验的最大杀手）。块树不写（见 stageWidgetAction）。
+    if (cur.kind === BLOCK_ACTION_KIND) return
     setWidgetRuntime(cur.sessionId, cur.uiId, {
       pending: false,
-      sent: { action: 'submit', ...(cur.data === undefined ? {} : { data: cur.data }) },
+      sent: { action: cur.action, ...(cur.data === undefined ? {} : { data: cur.data }) },
     })
   },
 

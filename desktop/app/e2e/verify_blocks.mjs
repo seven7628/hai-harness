@@ -60,9 +60,15 @@ const SID = 'probe-s1'
 const WS = '/mock/blocks'
 
 const feeds: ((line: string) => void)[] = []
+// 发往桥的命令（断言读它）：块树的动作**只能**是一条普通用户消息 —— ① 点按钮时这里必须
+// 一条都不多（红线），③ 发送时这里必须恰好多一条 ask/ask_batch。
+const sent: any[] = []
 const stub: any = {
   startBridge: async () => ({ ok: true }),
-  command: async () => ({ ok: true }),
+  command: async (cmd: any) => {
+    sent.push(JSON.parse(JSON.stringify(cmd)))
+    return { ok: true }
+  },
   onEvent: (cb: (line: string) => void) => {
     feeds.push(cb)
     return () => { const i = feeds.indexOf(cb); if (i >= 0) feeds.splice(i, 1) }
@@ -84,6 +90,9 @@ const [{ createRoot }, React, modules] = await Promise.all([
     import('../../src/components/blocks/RenderUiPanel'),
     import('../../src/host/panels-desktop'),
     import('../../src/store/useAppStore'),
+    import('../../src/components/Composer'),
+    import('../../src/lib/blockSpec'),
+    import('../../src/components/blocks/BlockTree'),
   ]),
 ])
 const { useState } = React
@@ -91,7 +100,10 @@ const [
   { default: Narrative },
   { RenderUiPanel },
   { HostPanelsProvider },
-  { useAppStore, dispatchEvent },
+  { useAppStore, dispatchEvent, widgetDraftKey },
+  { default: Composer },
+  { normalizeBlockTree },
+  { BlockTree },
 ] = modules as any
 
 useAppStore.setState({
@@ -102,6 +114,26 @@ useAppStore.setState({
   projects: [{ path: WS, sessions: [{ id: SID, title: 'probe' }] }],
 })
 
+// inert 挂载点：**同一个 BlockTree**，但 interactive=false（= 只读面的渲染形态）。
+// 这条契约在 S3 之前不可达（只读面整块走代码块）；现在它由 BlockTree 自己保证：
+// 控件 disabled、点击不 stage、没有 pointer 光标。探针不带 sessionId 也能验，
+// 但这里故意**给**一个会话 —— 证明「disabled 不是因为没落点」。
+let inertSet: (args: string) => void = () => {}
+function InertProbe() {
+  const [args, set] = useState('')
+  inertSet = set
+  let nodes: any[] = []
+  try {
+    const lenient = normalizeBlockTree((JSON.parse(args || '{"blocks":[]}') as any).blocks, { strict: false })
+    if (lenient.ok) nodes = lenient.nodes
+  } catch { nodes = [] }
+  return (
+    <div id="probe-inert" style={{ width: '720px' }}>
+      {nodes.length ? <BlockTree nodes={nodes} treeId="bt-inert0001" interactive={false} sessionId={SID} blockId="probe-inert-block" /> : null}
+    </div>
+  )
+}
+
 // 独立的 RenderUiPanel 渲染点：宽度/参数/作用域都由测试给（⑤⑥ 的观测面）。
 let panelSet: (p: { args: string; interactive: boolean; width: number }) => void = () => {}
 function PanelProbe() {
@@ -109,7 +141,8 @@ function PanelProbe() {
   panelSet = set
   return (
     <div id="probe-panel" style={{ width: p.width + 'px' }}>
-      <RenderUiPanel args={p.args} interactive={p.interactive} blockId="probe-block" />
+      {/* sessionId 是 S3 的动作落点：没有它按钮一律 disabled（协议 §10「没有 scope 就按只读」）。 */}
+      <RenderUiPanel args={p.args} interactive={p.interactive} blockId="probe-block" sessionId={SID} />
     </div>
   )
 }
@@ -126,7 +159,12 @@ function App() {
       <div id="probe-ro" style={{ width: '1180px' }}>
         <Narrative widgetInteractive={false} density="detailed" />
       </div>
+      <InertProbe />
       <PanelProbe />
+      {/* 真 Composer：待发送条 + 发送路径都是真的（复用 S1 的组件，不新造条）。 */}
+      <div id="probe-composer">
+        <Composer />
+      </div>
     </HostPanelsProvider>
   )
 }
@@ -149,6 +187,15 @@ w.__probe = {
   },
   panel: (args: object, opts: { interactive?: boolean; width?: number; raw?: string } = {}) => {
     panelSet({ args: opts.raw ?? JSON.stringify(args), interactive: opts.interactive !== false, width: opts.width ?? 720 })
+  },
+  inert: (args: object) => inertSet(JSON.stringify(args)),
+  // 待发送条上的动作（**从不发消息**：这条断言是通道 ② 的红线）
+  staged: () => useAppStore.getState().stagedWidgetActions[widgetDraftKey(WS, SID)] ?? [],
+  sent: () => sent,
+  sentTypes: () => sent.map((c: any) => c.type),
+  // 服务端把用户输入消费进本轮（真事件形状）：发送之后块才进转录。
+  consume: (texts: string[]) => {
+    dispatchEvent({ event_type: 'user_inputs_consumed', session_id: SID, user_texts: texts } as any)
   },
   blocks: () => useAppStore.getState().blocks.map((b: any) => ({ id: b.id, kind: b.kind, name: b.name, args: b.args })),
   setTheme: (t: string) => document.documentElement.setAttribute('data-theme', t),
@@ -276,6 +323,39 @@ const PRESETS = {
     ['Compare', { title: '取舍', items: [['A', '甲'], ['B', '乙']] }],
     ['Steps', { title: '步骤', steps: [['第一步', '先做 A'], ['第二步']] }],
   ],
+}
+
+// ── S3 的断言树 ────────────────────────────────────────────────────────────
+// 一棵卡：两个按钮（own / collect）+ 两个带 name 的输入 —— 「点 → 条 → 发送 → chip」全线。
+const ACTION_BASIC = {
+  version: 1,
+  blocks: [['Card', { title: '发布' }, ['Button', { label: '重试构建', action: 'retry-build', variant: 'primary' }]]],
+}
+const ACTION_OWN = {
+  version: 1,
+  blocks: [['Card', { title: '发布' }, ['Button', { label: '重试构建', action: 'retry-build' }]]],
+}
+// collect：两个输入（一个 text 一个 select）+ 一个 collect 按钮。data 的键必须就是 name。
+const ACTION_COLLECT = {
+  version: 1,
+  blocks: [
+    ['Card', { title: '筛选' },
+      ['Input', { name: 'keyword', label: '关键词', value: '' }],
+      ['Select', { name: 'level', label: '级别', options: [['p0', '最高'], ['p1', '普通']], value: 'p1' }],
+      ['Button', { label: '应用筛选', action: 'apply-filter', submit: 'collect' }]],
+  ],
+}
+// 同一棵树里的两个按钮：先后点，两条都要在待发送条上（不互相顶掉）。
+const ACTION_TWO = {
+  version: 1,
+  blocks: [['Card', { title: '两个动作' },
+    ['Button', { label: '重试', action: 'retry' }],
+    ['Button', { label: '跳过', action: 'skip' }]]],
+}
+// 只读面（inert）：按钮必须 disabled、点击不 stage。
+const ACTION_INERT = {
+  version: 1,
+  blocks: [['Card', { title: '只读' }, ['Input', { name: 'q', label: '关键词' }], ['Button', { label: '不该能点', action: 'nope' }]]],
 }
 
 let browser
@@ -782,6 +862,236 @@ try {
     await frame(page)
     const dir = await P(() => getComputedStyle(document.querySelector('#probe-panel .blk-row')).flexDirection)
     check('560px：Row 折成列（阈值按自身宽度判）', dir === 'column', dir)
+  }
+
+  // ══ ⑯ 点 Button → 待发送条出现、文案正确、**转录消息数不变**（红线）═══════════
+  //
+  // 通道 ② 的全部意义在这一条：读者的点击**不能**推进回合。判据不是「看起来没发」，
+  // 而是「发往桥的命令数一条都没涨 + 转录里的消息块数没涨」—— 两个观测点同时看，
+  // 才能排除「某处偷偷 ask() 了但渲染被折叠」这种假阴性。
+  console.log('\n⑯ 点 Button：动作进待发送条，**不发消息**（通道 ② 红线）')
+  await P((args) => window.__probe.panel(args, { width: 720 }), ACTION_BASIC)
+  await page.waitForSelector('#probe-panel .blk-btn', { timeout: 8000 })
+  await frame(page)
+  {
+    const before = await P(() => ({
+      blocks: window.__probe.blocks().length,
+      cmds: window.__probe.sentTypes().filter((t) => t === 'ask' || t === 'ask_batch').length,
+      staged: window.__probe.staged().length,
+    }))
+    await page.click('#probe-panel .blk-btn')
+    await frame(page)
+    await frame(page)
+    const r = await P(() => {
+      const body = document.querySelector('#probe-composer .w-strip-body') 
+      const source = (document.querySelector('#probe-composer .w-strip-hd b')?.textContent ?? '').trim()
+      const staged = window.__probe.staged()
+      return {
+        strip: body ? body.value : null,
+        source,
+        staged,
+        blocks: window.__probe.blocks().length,
+        cmds: window.__probe.sentTypes().filter((t) => t === 'ask' || t === 'ask_batch').length,
+        // 按钮本身没有 pending/answered 之类的状态（块树一棵树多个按钮，共用一个运行期键）：
+        // 条才是唯一的反馈面。
+        btn: (document.querySelector('#probe-panel .blk-btn') )?.disabled,
+      }
+    })
+    check('待发送条出现，正文 = 按钮文案（读者看到的就是他要发的那句）', r.strip === '重试构建', JSON.stringify(r.strip))
+    check('条上写明来源是块动作（不是「单选/文本」）', r.source.includes('积木动作'), r.source)
+    check(
+      'store 里一条 kind=block 的动作：ui_id 是**树**的 id、action 是按钮的 action',
+      r.staged.length === 1 && r.staged[0].kind === 'block' && /^bt-[0-9a-f]{8}$/.test(r.staged[0].uiId) && r.staged[0].action === 'retry-build',
+      JSON.stringify(r.staged),
+    )
+    check('**转录消息数不变**（点按钮绝不推进回合）', r.blocks === before.blocks && r.cmds === before.cmds, JSON.stringify([before, r.blocks, r.cmds]))
+    check('按钮自己不需要禁用（反馈在条上；同一动作重复点由去重拦住）', r.btn === false, String(r.btn))
+    // 重复点同一个按钮：不产生第二条，但**必须说话**（静默丢弃正是「点了没反应」的成因）。
+    await page.click('#probe-panel .blk-btn')
+    await frame(page)
+    // toast 读 store（`ToastView` 是既有组件，探针没挂它 —— 这里验的是「有没有话要说」，
+    // 而不是那层壳的样式；壳的行为由既有 e2e 覆盖）。
+    const dup = await P(() => ({
+      staged: window.__probe.staged().length,
+      toast: String(window.__probe.store.getState().toast?.msg ?? ''),
+    }))
+    check('重复点同一个按钮：条上不多一条，并明确提示「已经发过一次」', dup.staged === 1 && dup.toast.includes('已经发过一次'), JSON.stringify(dup))
+  }
+
+  // ══ ⑰ 发送 → 普通用户消息 + §7 尾行（kind="block"）→ chip ═══════════════════
+  console.log('\n⑰ 按「发送」：一条普通 user 消息 + §7 尾行（kind=block）→ 转录里是 chip')
+  let sentText = ''
+  {
+    await page.click('#probe-composer .w-strip-acts .w-btn.primary')
+    await page.waitForFunction(() => window.__probe.sentTypes().some((t) => t === 'ask' || t === 'ask_batch'), null, { timeout: 8000 })
+    const r = await P(() => {
+      const v = window.__probe.sent().filter((c) => c.type === 'ask_batch' || c.type === 'ask')
+      const cmd = v[v.length - 1]
+      const texts = []
+      if (cmd.type === 'ask_batch') {
+        for (const m of cmd.payload.messages ?? []) for (const b of m.content ?? []) if (b.type === 'text') texts.push(String(b.content))
+      } else {
+        texts.push(String(cmd.payload.text ?? ''))
+      }
+      const text = texts.join('\n')
+      const fences = [...text.matchAll(/\x60\x60\x60json\n([\s\S]*?)\n\x60\x60\x60/g)]
+      let json = null
+      try { json = JSON.parse(fences[fences.length - 1][1]) } catch { json = null }
+      return { type: cmd.type, text, body: text.split('\n\n\x60\x60\x60json')[0], json, staged: window.__probe.staged().length }
+    })
+    sentText = r.text
+    check('发出去的是一条普通 ask/ask_batch（没有新事件类型）', r.type === 'ask_batch' || r.type === 'ask', String(r.type))
+    check('正文就是条上那句', r.body === '重试构建', JSON.stringify(r.body))
+    check(
+      '§7 尾行：ui_id = 块树 id、action = 按钮 action、kind = "block"',
+      !!r.json && /^bt-[0-9a-f]{8}$/.test(r.json.ui_id) && r.json.action === 'retry-build' && r.json.kind === 'block',
+      JSON.stringify(r.json),
+    )
+    check(
+      '尾行**恰好**只有 §7 的四个键（多一个键就是协议形状变了）',
+      JSON.stringify(Object.keys(r.json ?? {})) === '["ui_id","action","kind","data"]',
+      JSON.stringify(Object.keys(r.json ?? {})),
+    )
+    check('发送后条清空（同一动作不会被发第二遍）', r.staged === 0, 'staged=' + r.staged)
+    // 入库（真事件）→ 转录里应该是一枚 chip，而不是原始 JSON。
+    await P((t) => window.__probe.consume([t]), sentText)
+    await page.waitForSelector('#probe-transcript .rt-you .w-action', { timeout: 8000 })
+    const chip = await P(() => {
+      const el = document.querySelector('#probe-transcript .rt-you .w-action')
+      return {
+        text: (el?.textContent ?? '').trim(),
+        title: el?.getAttribute('title') ?? '',
+        body: (el?.closest('.rt-body')?.textContent ?? '').trim(),
+        rawJson: (el?.closest('.rt-body')?.textContent ?? '').includes('"ui_id"'),
+      }
+    })
+    check('转录里是 chip（动作 id + 摘要），不是原始 JSON', chip.text.includes('retry-build') && chip.rawJson === false, JSON.stringify(chip.text))
+    check('chip 的 title 是 `<action>: <树 id>`（定位到哪棵树的哪个动作）', /^retry-build: bt-[0-9a-f]{8}$/.test(chip.title), chip.title)
+  }
+
+  // ══ ⑱ collect：填两个输入 + 点按钮 → data 里两个键都在且值正确 ═════════════
+  console.log('\n⑱ Button(submit=collect)：收集同一棵树里所有带 name 的控件值')
+  {
+    await P((args) => window.__probe.panel(args, { width: 720 }), ACTION_COLLECT)
+    await page.waitForSelector('#probe-panel .blk-radio, #probe-panel .blk-btn', { timeout: 8000 })
+    await frame(page)
+    await page.fill('#probe-panel input.blk-input', '缓存')
+    await page.selectOption('#probe-panel select.blk-select', 'p0')
+    await frame(page)
+    await page.click('#probe-panel .blk-btn')
+    await frame(page)
+    const r = await P(() => {
+      const staged = window.__probe.staged()
+      const last = staged[staged.length - 1]
+      const body = document.querySelector('#probe-composer .w-strip-body') 
+      return { data: last?.data ?? null, text: body ? body.value : null, kind: last?.kind, action: last?.action }
+    })
+    check('collect 的 data 两个键都在（键 = 控件的 name）', !!r.data && JSON.stringify(Object.keys(r.data).sort()) === '["keyword","level"]', JSON.stringify(r.data))
+    check('值就是读者填进去的（不是声明的默认值）', r.data?.keyword === '缓存' && r.data?.level === 'p0', JSON.stringify(r.data))
+    check('条上正文 = 按钮文案 + 收集到的键值（读者发送前看得见要发什么）', typeof r.text === 'string' && r.text.startsWith('应用筛选') && r.text.includes('keyword: 缓存') && r.text.includes('level: p0'), JSON.stringify(r.text))
+    check('动作 id 是按钮自己声明的那个', r.action === 'apply-filter' && r.kind === 'block', JSON.stringify([r.action, r.kind]))
+    // 清掉这一条（丢弃），后面的用例从空的条开始
+    await page.click('#probe-composer .w-strip-acts .w-btn:not(.primary)')
+    await frame(page)
+  }
+
+  // ══ ⑲ 只读面（interactive=false）：按钮 disabled、点击不 stage ═══════════════
+  //
+  // S1 的「只读面不画块树」是**面板级**决定（RenderUiPanel 整块降级成代码块，⑦ 钉着）。
+  // S3 补的是**组件级**契约：BlockTree 收到 interactive=false 时控件必须 disabled —— 这
+  // 是「树画出来了但不能点」的那条路径（只读预览 / 未来手机壳）的唯一保证。
+  console.log('\n⑲ 只读面（BlockTree interactive=false）：控件 disabled、点击不 stage、没有 pointer 光标')
+  {
+    await P((args) => window.__probe.inert(args), ACTION_INERT)
+    await page.waitForSelector('#probe-inert .blk-btn', { timeout: 8000 })
+    await frame(page)
+    const before = await P(() => window.__probe.staged().length)
+    const state = await P(() => ({
+      btn: (document.querySelector('#probe-inert .blk-btn') )?.disabled,
+      input: (document.querySelector('#probe-inert input.blk-input') )?.disabled,
+      cursor: getComputedStyle(document.querySelector('#probe-inert .blk-btn') ).cursor,
+      root: document.querySelector('#probe-inert .blk-tree')?.getAttribute('data-interactive'),
+    }))
+    check('按钮 disabled', state.btn === true, String(state.btn))
+    check('输入控件也 disabled', state.input === true, String(state.input))
+    check('没有 pointer 光标（看起来就点不动）', state.cursor === 'not-allowed', state.cursor)
+    check('树根声明了「不可交互」（data-interactive 缺省 = 只读）', state.root === null, String(state.root))
+    // 程序化点击也不该 stage（disabled 已经挡住，这是双保险的反向断言）。
+    await page.evaluate(() => (document.querySelector('#probe-inert .blk-btn') )?.click())
+    await frame(page)
+    const after = await P(() => window.__probe.staged().length)
+    check('点击不 stage（待发送条一条都不多）', after === before, JSON.stringify([before, after]))
+  }
+
+  // ══ ⑳ 键盘：Tab 可达、Enter/Space 各触发**一次** ═══════════════════════════
+  console.log('\n⑳ 键盘：Tab 可达、Enter / Space 各触发一次（不是两次）')
+  {
+    await P((args) => window.__probe.panel(args, { width: 720 }), ACTION_OWN)
+    await page.waitForSelector('#probe-panel .blk-btn', { timeout: 8000 })
+    await frame(page)
+    await page.evaluate(() => (document.querySelector('#probe-panel .blk-btn') )?.focus())
+    const focused = await P(() => document.activeElement?.className ?? '')
+    check('按钮能拿到键盘焦点（原生 button，Tab 顺序 = 文档顺序）', focused.includes('blk-btn'), focused)
+    const before = await P(() => window.__probe.staged().length)
+    await page.keyboard.press('Enter')
+    await frame(page)
+    await frame(page)
+    const afterEnter = await P(() => window.__probe.staged())
+    check('Enter 触发一次（条上恰好多一条）', afterEnter.length === before + 1, JSON.stringify([before, afterEnter.length]))
+    // 丢弃 → 再按 Space：同一个动作可以再点（去重键在丢弃时释放），且**只触发一次**。
+    await page.click('#probe-composer .w-strip-acts .w-btn:not(.primary)')
+    await frame(page)
+    const beforeSpace = await P(() => window.__probe.staged().length)
+    await page.evaluate(() => (document.querySelector('#probe-panel .blk-btn') )?.focus())
+    await page.keyboard.press('Space')
+    await frame(page)
+    await frame(page)
+    const afterSpace = await P(() => window.__probe.staged())
+    check('Space 也只触发一次（原生 button 的 click 只有一次）', afterSpace.length === beforeSpace + 1, JSON.stringify([beforeSpace, afterSpace.length]))
+    check('两次都发的是同一个动作 id', afterSpace.every((a) => a.action === 'retry-build'), JSON.stringify(afterSpace.map((a) => a.action)))
+    await page.click('#probe-composer .w-strip-acts .w-btn:not(.primary)')
+    await frame(page)
+  }
+
+  // ══ ㉑ 同树两个按钮先后点 → 两条都在（不互相顶掉）═════════════════════════
+  console.log('\n㉑ 同一棵树的两个按钮：先后点，两条都留在待发送条（不顶掉、各自可丢弃）')
+  {
+    await P((args) => window.__probe.panel(args, { width: 720 }), ACTION_TWO)
+    await page.waitForSelector('#probe-panel .blk-btn', { timeout: 8000 })
+    await frame(page)
+    const btns = await page.$$('#probe-panel .blk-btn')
+    await btns[0].click()
+    await frame(page)
+    await btns[1].click()
+    await frame(page)
+    await frame(page)
+    const r = await P(() => {
+      const staged = window.__probe.staged()
+      return {
+        n: staged.length,
+        actions: staged.map((a) => a.action),
+        uids: [...new Set(staged.map((a) => a.uiId))],
+        keys: [...new Set(staged.map((a) => a.key))].length,
+        strip: (document.querySelector('#probe-composer .w-strip-body') )?.value,
+        // 条上有**两处** .w-strip-hint（发送说明 + 「另有 N 条」排队提示）：
+        // 排队提示是带 role=status 的那一条（它是给读屏的实时播报）。
+        queueHint: (document.querySelector('#probe-composer .w-strip-hint[role="status"]')?.textContent ?? '').trim(),
+      }
+    })
+    check('两条都在（A 没有被 B 顶掉）', r.n === 2 && JSON.stringify(r.actions) === '["retry","skip"]', JSON.stringify(r.actions))
+    check('两条属于同一棵树（uiId 相同 → 去重/关联按树走）', r.uids.length === 1 && /^bt-/.test(String(r.uids[0])), JSON.stringify(r.uids))
+    check('两条的行标识不同（丢弃/发送各管各的）', r.keys === 2, String(r.keys))
+    check('条上显示最新一条（skip），并说明还有一条在排队', r.strip === '跳过' && r.queueHint.includes('另有 1 条'), JSON.stringify([r.strip, r.queueHint]))
+    // 丢弃当前这条 → 上一条回到条上（没有被顶掉，只是排在后面）。
+    await page.click('#probe-composer .w-strip-acts .w-btn:not(.primary)')
+    await frame(page)
+    const after = await P(() => ({
+      n: window.__probe.staged().length,
+      strip: (document.querySelector('#probe-composer .w-strip-body') )?.value,
+    }))
+    check('丢弃最新一条后，先点的那条回到条上', after.n === 1 && after.strip === '重试', JSON.stringify(after))
+    await page.click('#probe-composer .w-strip-acts .w-btn:not(.primary)')
+    await frame(page)
   }
 
   // ══ ⑨ 页面无 console 报错 ═══════════════════════════════════════════════

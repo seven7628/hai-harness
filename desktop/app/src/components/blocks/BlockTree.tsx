@@ -1,4 +1,4 @@
-// BlockTree.tsx —— 块树的渲染（S1：只读）。
+// BlockTree.tsx —— 块树的渲染（S1 只读 → S3 起可交互）。
 //
 // 三条降级路径（docs/agentic-ui/40-blocks.md §8，硬要求，**绝不空白**）：
 //   ① 未知类型（老消息里的 `Table`、S1 还没做的 `Tabs`、别处来的树）
@@ -16,7 +16,12 @@
 // 的 `withBlockA11y` + 各块的 `entry.a11y(node, t)`）；`registry` 的 `render` 只管长相。
 // 降级块（未知类型 / props 非法）与正文串用 `NO_A11Y` 明确宣告「刻意无角色」，
 // 而不是留一个「忘没忘给 role」看不出来的空元素。
-import { memo, type ReactNode } from 'react'
+//
+// S3：这里也是**唯一的上下文提供点**（`ctx.ts` 的 BlockTreeContext）——树 id、可交互开关、
+// 会话归属、树根 DOM（collect 的读取入口）与 `stage`（动作的唯一出口 = 待发送条）。
+// 为什么放在这里：块层（registry/interactive）必须与「宿主是谁」无关（手机包/只读面复用
+// 同一批组件），而 `stage` 走的是宿主 seam（`useHostPanelsActions`）。
+import { memo, useMemo, useRef, type ReactNode } from 'react'
 import { Markdown } from '../markdown'
 import {
   blockTypeDef,
@@ -25,9 +30,12 @@ import {
   type BlockErrorCode,
   type BlockNode,
 } from '../../lib/blockSpec'
+import { BLOCK_ACTION_KIND } from '../../lib/widgetSpec'
+import { useHostPanelsActions } from '../../host/panels'
 import { useT } from '../../i18n'
 import { NO_A11Y, withBlockA11y } from './a11y'
 import { blockEntry } from './registry'
+import { BlockTreeContext, type BlockStageRequest } from './ctx'
 import './blocks.css'
 
 /** 正文渲染器：Text/Alert 走 markdown（与转录正文同一套排版），Badge/Heading 用纯文本。 */
@@ -121,15 +129,68 @@ function childrenParts(nodes: (BlockNode | string)[]): ReactNode[] {
 export interface BlockTreeProps {
   /** 已规范化的块列表（`normalizeBlockTree` 的 value —— 这里不做形状判断）。 */
   nodes: BlockNode[]
-  /** 块树实例 id（`deriveBlockTreeId`）：S1 没有动作，但 id 先留好（S3 的动作消息指向它）。 */
+  /**
+   * 块树实例 id（`deriveBlockTreeId`）= 动作消息的 `ui_id`。
+   *
+   * 为什么是**树**的 id 而不是某个 blockId：同一棵树的多次动作要能按树去重/关联
+   * （一棵卡片里三个按钮，读者点的是「这张卡上的哪一颗」），而 blockId 只是消息块。
+   */
   treeId?: string
+  /** 是否可交互（缺省 false = 只读：控件 disabled、点击不 stage）。 */
+  interactive?: boolean
+  /** 归属会话（动作落点；空 = 没有落点，控件仍旧 disabled）。 */
+  sessionId?: string
+  /** 消息块 id（待发送条上的「来自哪一块」）。 */
+  blockId?: string
 }
 
 /** 块树根：`container-type` 宿主 —— 窄容器里 Row 折列由 CSS 按**自身宽度**判（§8）。 */
-export const BlockTree = memo(function BlockTree({ nodes, treeId }: BlockTreeProps) {
+export const BlockTree = memo(function BlockTree({ nodes, treeId, interactive = false, sessionId, blockId }: BlockTreeProps) {
+  const host = useHostPanelsActions()
+  const rootRef = useRef<HTMLElement | null>(null)
+  // 没有会话归属 = 动作无处可去（协议 §10「没有 scope 就按只读处理」）。
+  const live = interactive && Boolean(sessionId)
+  const ctx = useMemo(
+    () => ({
+      treeId: treeId ?? '',
+      interactive: live,
+      ...(sessionId ? { sessionId } : {}),
+      ...(blockId ? { blockId } : {}),
+      rootRef,
+      /**
+       * 动作的唯一出口：宿主 seam 的 `stageWidgetAction`（= 待发送条）。
+       *
+       * `kind: "block"` 是协议 §7 的**新值**（动作消息形状一字不改）：data 是一棵树的
+       * 控件值快照，与 choice/text 的语义不同，消费方必须能分辨（见 widgetSpec 的词表）。
+       * 这里**绝不**调 `ask()`：通道 ② 永远不推进回合。
+       */
+      stage: (req: BlockStageRequest) => {
+        host.stageWidgetAction({
+          sessionId,
+          blockId,
+          uiId: treeId ?? '',
+          kind: BLOCK_ACTION_KIND,
+          action: req.action,
+          text: req.text,
+          /**
+           * **块动作永远带 data**（最少 `{}`），与组件动作的「没有 payload 就不写」不同。
+           *
+           * 为什么：块动作的 `data` 是「读者填了什么」的那一半，模型要能分清「点了、
+           * 什么都没填」与「这条消息没有结构化附注」。而渲染层拼消息时正是按
+           * `data !== undefined` 决定要不要附 §7 尾行 —— 省掉它会让一个 own 按钮发出的
+           * 消息**没有 ui_id**，chip 与 deriveWidgetState 全部失联。
+           */
+          data: req.data === undefined ? {} : req.data,
+        })
+      },
+    }),
+    [host, treeId, live, sessionId, blockId],
+  )
   return (
-    <div className="blk-tree" data-block-tree={treeId ?? ''}>
-      <BlockChildren nodes={nodes} />
-    </div>
+    <BlockTreeContext.Provider value={ctx}>
+      <div className="blk-tree" data-block-tree={treeId ?? ''} data-interactive={live ? '' : undefined} ref={rootRef as React.RefObject<HTMLDivElement>}>
+        <BlockChildren nodes={nodes} />
+      </div>
+    </BlockTreeContext.Provider>
   )
 })

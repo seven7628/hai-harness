@@ -35,6 +35,29 @@ const (
 // 报错文案与工具描述共用，别在调用点另抄一份闭集。
 const QuestionKindNames = "choice, multi, confirm, form, text"
 
+// BlockActionKind **块树动作**的 kind（S3，`render_ui` 的 Button → 待发送条）。
+//
+// 动作消息（docs/agentic-ui/10-protocol.md §7）的形状一字未改：`{ui_id, action, kind, data}`；
+// S3 只是把 `kind` 的闭集多了一个值。为什么需要区分：块树的 `data` 是**一棵树的控件值快照**
+// （键 = 控件的 `name`），既不是选项 id 也不是自由文本 —— 混进任何一个既有 kind 都会让消费方
+// 按错的语义解释它（例：把 `{"level":3}` 当成 `text` 的 `{text:…}`）。
+// `ui_id` 是**块树**的实例 id（`deriveBlockTreeId`），不是某个 blockId：同一棵树的多次动作
+// 要能按树去重/关联。
+const BlockActionKind = "block"
+
+// ActionKindNames 动作消息 kind 闭集的人类可读写法 = 5 个组件 kind + block。
+// 报错/文档共用，别在调用点另抄一份闭集。
+var ActionKindNames = QuestionKindNames + ", " + BlockActionKind
+
+// IsActionKind 判断一条动作消息的 kind 是否在闭集内（组件 kind 或 block）。
+//
+// 单一真相源：TS 侧 `widgetSpec.ts` 的 `ACTION_KINDS` 与这里同值同序（新增 kind 是协议
+// 变更，要同时改两端 + §7 的文档）。空串不在这里兜底 —— 「组件缺省 = choice」是调用点的
+// 兼容规则（§9 兼容矩阵），不是闭集的一部分。
+func IsActionKind(kind string) bool {
+	return kind == BlockActionKind || IsQuestionKind(kind)
+}
+
 // IsQuestionKind 判断 kind 是否在闭集内。空串不算已知 kind —— 「缺省 = choice」是
 // 调用点的兼容规则（§9 兼容矩阵：新客户端 + 旧事件），不是闭集的一部分。
 func IsQuestionKind(kind string) bool {

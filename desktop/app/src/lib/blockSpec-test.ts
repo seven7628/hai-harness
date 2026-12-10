@@ -8,8 +8,11 @@ import assert from 'node:assert/strict'
 import {
   BLOCK_MAX_BYTES,
   BLOCK_PRESET_NAMES,
+  BLOCK_INTERACTIVE_TYPES,
+  BLOCK_NAMED_CONTROLS,
   BLOCK_TYPE_NAMES,
   blockSignature,
+  blockTypeDef,
   expandPresets,
   canonicalJson,
   deriveBlockTreeId,
@@ -95,15 +98,20 @@ test('version 不是 1 → bad_shape；blocks 不是数组 → bad_shape', () =>
   if (!notArr.ok) assert.equal(notArr.code, 'bad_shape')
 })
 
-test('词表是闭集：16 个原语 + 4 个预设，签名可读（错误回教只返那一个类型）', () => {
+test('词表是闭集：24 个原语 + 4 个预设，签名可读（错误回教只返那一个类型）', () => {
   assert.deepEqual(BLOCK_TYPE_NAMES, [
     'Card', 'Row', 'Column', 'Text', 'Heading', 'Badge', 'Divider', 'KeyValue', 'Alert',
     'Table', 'List', 'Code', 'Image', 'Tabs', 'Tab', 'Progress',
+    'Button', 'Input', 'Textarea', 'Select', 'Checkbox', 'Radio', 'Slider', 'Switch',
   ])
   assert.deepEqual(BLOCK_PRESET_NAMES, ['KpiCard', 'LogTable', 'Compare', 'Steps'])
+  // 交互原语名单必须与词表**同时**长大（渲染层的 disabled 传播与 e2e 都读它）。
+  assert.deepEqual([...BLOCK_INTERACTIVE_TYPES].sort(), ['Button', 'Checkbox', 'Input', 'Radio', 'Select', 'Slider', 'Switch', 'Textarea'])
+  assert.deepEqual([...BLOCK_NAMED_CONTROLS].sort(), ['Checkbox', 'Input', 'Radio', 'Select', 'Slider', 'Switch', 'Textarea'])
   assert.equal(blockSignature('Alert'), 'Alert { level?: info|warn|error, title?: string }')
   assert.equal(blockSignature('KeyValue'), 'KeyValue { items: [[label,value]] 1-12, layout?: rows|grid }')
-  assert.match(blockSignature('Chart'), /S2 没有这个类型/)
+  assert.equal(blockSignature('Button'), 'Button { label: string, action: 1-40 位 [a-z0-9-], submit?: own|collect, variant?: primary|secondary|danger, payload?: object（≤2 KB，submit=own 时发送） }')
+  assert.match(blockSignature('Chart'), /没有这个类型/)
 })
 
 test('S2 原语的硬规则：Image.alt 必填、Table 行宽 = 列数、Progress 0-100、List 不能空、Tabs 只吃 Tab', () => {
@@ -126,6 +134,62 @@ test('S2 原语的硬规则：Image.alt 必填、Table 行宽 = 列数、Progres
   // 正例（防止「一律拒绝」写死成坏规则）：Tabs 里放 Tab 合法。
   const okTabs = validateRenderUiArgs({ version: 1, blocks: [['Tabs', {}, ['Tab', { label: 'A' }, '正文']]] })
   assert.ok(okTabs.ok, JSON.stringify(okTabs))
+})
+
+test('S3 交互原语：动作 id 形状、collect 的树级前提、Slider 区间、输入控件没有 action', () => {
+  const run = (blocks: unknown) => validateRenderUiArgs({ version: 1, blocks })
+  const rejects: [string, unknown, string][] = [
+    ['Button 缺 action', [['Button', { label: '重试' }]], 'props_invalid'],
+    ['action 含大写/空格', [['Button', { label: '重试', action: 'Retry Now' }]], 'props_invalid'],
+    ['action 超 40 位', [['Button', { label: 'x', action: 'a'.repeat(41) }]], 'props_invalid'],
+    ['collect + payload', [['Input', { label: 'a', name: 'a' }], ['Button', { label: 'x', action: 'go', submit: 'collect', payload: { a: 1 } }]], 'props_invalid'],
+    ['payload 不是对象', [['Button', { label: 'x', action: 'go', payload: 'str' }]], 'props_invalid'],
+    ['Input 缺 label（a11y 硬要求）', [['Input', { name: 'a' }]], 'props_invalid'],
+    ['name 形状非法（大写）', [['Input', { label: 'a', name: 'Who' }]], 'props_invalid'],
+    ['Select 空选项', [['Select', { label: 'a', options: [] }]], 'props_invalid'],
+    ['Radio 缺 name', [['Radio', { label: 'a', options: [['x', 'X'], ['y', 'Y']] }]], 'props_invalid'],
+    ['Radio 只有 1 项（不是选择）', [['Radio', { label: 'a', name: 'r', options: [['x', 'X']] }]], 'props_invalid'],
+    ['Slider 反向区间', [['Slider', { label: 'a', min: 10, max: 5 }]], 'props_invalid'],
+    ['Slider value 越界', [['Slider', { label: 'a', min: 0, max: 10, value: 11 }]], 'props_invalid'],
+    ['collect 但树里没有 name', [['Button', { label: '提交', action: 'go', submit: 'collect' }]], 'props_invalid'],
+  ]
+  for (const [why, blocks, code] of rejects) {
+    const r = run(blocks)
+    assert.equal(r.ok, false, `${why} 必须拒绝`)
+    if (!r.ok) assert.equal(r.code, code, `${why}：${r.code} / ${r.message}`)
+  }
+
+  // 正例：同一棵树里「带 name 的输入 + collect 按钮」必须通过（这是 S3 的主形态）。
+  const okTree = run([
+    ['Card', {}, ['Input', { label: '负责人', name: 'owner' }], ['Button', { label: '保存', action: 'save-settings', submit: 'collect' }]],
+  ])
+  assert.ok(okTree.ok, JSON.stringify(okTree))
+
+  // 「只有 Button 会出站」的结构证据：输入控件的 props 词表里**没有 action**（多写一个
+  // action 就是 props_invalid）—— 输入控件不可能被声明成能发消息的东西。
+  for (const type of BLOCK_NAMED_CONTROLS) {
+    const props: Record<string, unknown> = { label: 'x', action: 'go' }
+    if (type === 'Radio') props.options = [['a', 'A'], ['b', 'B']]
+    if (type === 'Select') props.options = [['a', 'A']]
+    const r = run([type === 'Radio' ? ['Radio', { ...props, name: 'r' }] : [type, props]])
+    assert.equal(r.ok, false, `${type} 不该有 action prop`)
+    if (!r.ok) assert.equal(r.code, 'props_invalid', `${type}: ${r.code}`)
+  }
+  // Button 是唯一的动作出口：`action` 在 Button 的词表里且必填。
+  assert.ok(blockTypeDef('Button')?.props.some((p) => p.name === 'action' && p.required))
+  for (const type of BLOCK_NAMED_CONTROLS) {
+    assert.equal(blockTypeDef(type)?.props.some((p) => p.name === 'action'), false, `${type} 的词表里出现了 action`)
+  }
+})
+
+test('Button.payload 的 2 KB 是精确边界（2048 过 / 2049 拒，与 Go 同一口径）', () => {
+  // {"blob":"…"} 的 canonicalJson 字节数 = 9 + n + 2：n=2037 → 2048，n=2038 → 2049。
+  const mk = (n: number) =>
+    validateRenderUiArgs({ version: 1, blocks: [['Button', { label: 'go', action: 'go', payload: { blob: 'x'.repeat(n) } }]] })
+  assert.ok(mk(2037).ok, 'payload 恰好 2048 字节必须通过（协议 §2 的 value 上限）')
+  const over = mk(2038)
+  assert.equal(over.ok, false, 'payload 2049 字节必须拒绝')
+  if (!over.ok) assert.equal(over.code, 'props_invalid')
 })
 
 test('预设只是糖：展开结果与手写原语逐字节相同（canonicalJson 相等）', () => {

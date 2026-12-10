@@ -112,6 +112,14 @@ try {
 
   const staged = () => useAppStore.getState().stagedWidgetActions[draftKey] ?? []
   const stagedIds = () => staged().map((a) => a.uiId)
+  /**
+   * 条上某一条动作的**行 key**（S3 起 store 的 edit/discard/clear 都按它定位）。
+   *
+   * 为什么不再是 `uiId`：块树的一棵树可以有多个按钮（`uiId` 是树的 id），按 uiId 定位
+   * 会让同树的第二个按钮顶掉第一个。组件的 key 仍是 `(会话,实例,submit,data)` 的
+   * 字符串形式，所以这里按 uiId 反查一条用于测试。
+   */
+  const keyOf = (uiId) => staged().find((a) => a.uiId === uiId)?.key ?? ''
   // 去重表是**模块级内存**（与待发送条同寿命，刷新即清），跨场景不会自己清空 ——
   // 每个场景给 data 打个场景号，场景之间才不会互相判 duplicate。
   let scenario = 0
@@ -142,7 +150,7 @@ try {
   ok('① 两个组件各自 stage，互不覆盖（数组里两条都在）')
 
   // ── ② 发送 A 后 B 仍在 ────────────────────────────────────────────────────────
-  useAppStore.getState().clearStagedWidgetAction(draftKey, 'w-a')
+  useAppStore.getState().clearStagedWidgetAction(draftKey, keyOf('w-a'))
   assert.deepEqual(stagedIds(), ['w-b'], '发送 A 之后只剩 B')
   assert.equal(staged()[0]?.text, '用方案 B')
   // 发出去的动作不该再来一次：去重键保留 → 再 stage A 得 duplicate
@@ -153,7 +161,7 @@ try {
   setup()
   assert.equal(stage('w-a', '用方案 A'), 'staged')
   assert.equal(stage('w-b', '用方案 B'), 'staged')
-  useAppStore.getState().discardStagedAction(draftKey, 'w-a')
+  useAppStore.getState().discardStagedAction(draftKey, keyOf('w-a'))
   assert.deepEqual(stagedIds(), ['w-b'], '丢弃只移除 A 那一条')
   assert.equal(stage('w-a', '用方案 A'), 'staged', '丢弃后去重键必须释放（否则「丢弃 → 再点」毫无反应）')
   assert.deepEqual(stagedIds(), ['w-b', 'w-a'], '重新 stage 的 A 追加在末尾（条上显示最新一条）')
@@ -217,7 +225,7 @@ try {
   setup()
   assert.equal(stage('w-a', 'A'), 'staged')
   assert.equal(stage('w-b', 'B'), 'staged')
-  useAppStore.getState().editStagedAction(draftKey, 'w-a', 'A（改过）')
+  useAppStore.getState().editStagedAction(draftKey, keyOf('w-a'), 'A（改过）')
   assert.equal(staged()[0]?.text, 'A（改过）')
   assert.equal(staged()[0]?.edited, true, '改过正文 → 与 payload 脱钩（协议 §7）')
   assert.equal(staged()[1]?.edited, false, 'B 不受影响')
@@ -363,6 +371,27 @@ try {
   const roundTrip = JSON.parse(JSON.stringify(choicePayload)).answers[0].value
   assert.deepEqual(roundTrip, { option: 'b', label: '方案 B' }, '序列化 → 解析后结构不丢（这是模型真正看到的那一行）')
   ok('⑪ value 是结构化的那一行（对象、id+label 都在），不是散文、不是 JSON 字符串')
+
+  // ── ①-b 同一棵块树的两个按钮：各占一格，互不顶掉（S3 的红线）────────────────────
+  //
+  // 块树的 uiId 是**树**的 id（`deriveBlockTreeId`）：一棵卡片里两个按钮共用它。
+  // 行身份因此是 `(uiId, action, data)` 而不是 uiId —— 用 uiId 的话第二次点击会把第一次
+  // 顶掉，而读者看到的是「我先点的那个按钮消失了」。
+  setup()
+  const tree = 'bt-1234abcd'
+  const blockStage = (uiId, action, text, data) =>
+    useAppStore.getState().stageWidgetAction({ sessionId: S1, uiId, kind: 'block', action, text, ...(data === undefined ? {} : { data }) })
+  assert.equal(blockStage(tree, 'retry', '重试'), 'staged')
+  assert.equal(blockStage(tree, 'skip', '跳过'), 'staged')
+  assert.deepEqual(staged().map((a) => a.action), ['retry', 'skip'], '同树两个按钮必须同时在条上')
+  assert.equal(new Set(staged().map((a) => a.key)).size, 2, '两条的行 key 必须不同（否则 discard 会一起清掉）')
+  assert.equal(blockStage(tree, 'retry', '重试'), 'duplicate', '同一个 (树,动作,data) 仍然去重')
+  // 丢弃只释放**自己**那条：丢掉 skip 之后 retry 的去重记录还在（重复点仍是 duplicate）
+  useAppStore.getState().discardStagedAction(draftKey, keyOf(tree))
+  assert.deepEqual(staged().map((a) => a.action), ['skip'], '丢掉第一条只移除它自己')
+  assert.equal(blockStage(tree, 'retry', '重试'), 'staged', '丢弃后**它自己**的去重键释放（可以再点）')
+  assert.equal(blockStage(tree, 'skip', '跳过'), 'duplicate', '另一条的去重键不受影响（没有一起被释放）')
+  ok('①-b 同一棵树的两个按钮各占一格；丢弃只释放自己那条去重记录')
 } finally {
   // 还原假桥（哪怕断言抛在上面的任意一行）—— 否则「谁包了 send」会跨脚本/跨场景泄漏。
   if (transport && origSend) transport.send = origSend

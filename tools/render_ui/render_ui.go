@@ -1,8 +1,12 @@
-// Package render_ui 模型→读者的**展示**通道（通道 ② 的积木形态）：一块只读界面，
+// Package render_ui 模型→读者的**展示**通道（通道 ② 的积木形态）：一块界面，
 // 不阻塞、不推进回合、不出消息。
 //
 // 与 ask_user 的分工（docs/agentic-ui/40-blocks.md §9）：要答案用 ask_user（阻塞、答案进
-// tool result），只让人看一眼用 render_ui（不阻塞，动作到 S3 才做）。
+// tool result），只让人看/试一下用 render_ui（不阻塞）。
+//
+// S3 的动作：树里的 `Button` 点了之后只进**待发送条**（读者自己按发送），出站形态是
+// **一条普通用户消息** + §7 的 json 尾行（`kind:"block"`）—— 没有新事件，也不经过这里。
+// 本包只在工具调用时校验 props（动作 id 形状、collect 的树级前提、Slider 区间）。
 //
 // 三条设计约束（改之前先读）：
 //  1. **schema 里没有组件清单**（§5）。`blocks.items` 必须是空对象（any）：组件枚举写进
@@ -28,11 +32,15 @@ import (
 // 让整段前缀失效）。体积预算 ≤220 字符：一句用法 + 8 个最常用类型名 + 一个迷你例子。
 // 完整词表按需发现（S4 的 ui_catalog），常驻只留这一行。
 //
-// S2 的 8 名 = 4 个预设 + 4 个原语（KpiCard/LogTable/Compare/Card/Row/Table/Text/Progress）。
+// S3 的 8 名 = 3 个预设 + 3 个只读原语 + 2 个交互原语（KpiCard/LogTable/Compare/Card/
+// Table/Text/Button/Input）。为什么把 Button/Input 挤进来、把 Row/Progress 让出去：
+// S3 起积木**能点**了，而「能点」这件事只有在常驻里看得见才会被用 —— 模型不知道有 Button，
+// 就永远画一张只能看的卡。Row/Progress 是布局与修饰（catalog 里查得到，且预设已经覆盖
+// 常见形态），少一个名字不改变默认出口。
 // 改名是**一次性**的前缀缓存失效（schema sha256 会变），值这个价：常驻里给出的是模型最常
-// 需要的入口，而不是全部 20 个名字（那会让每轮多付钱，且 §5 的「加组件不改 schema」作废）。
-const description = "用原生积木渲染一块界面（只读，不阻塞）。blocks 是元组树 [type, props?, ...children]，字符串子节点即正文。" +
-	"常用：KpiCard LogTable Compare Card Row Table Text Progress。" +
+// 需要的入口，而不是全部 24 个名字（那会让每轮多付钱，且 §5 的「加组件不改 schema」作废）。
+const description = "用原生积木渲染一块界面（不阻塞）。blocks 是元组树 [type, props?, ...children]，字符串子节点即正文。" +
+	"常用：KpiCard LogTable Compare Card Table Text Button Input。" +
 	`例：[["KpiCard",{"title":"今日","stats":[["QPS","6.2k"]]}]]`
 
 const name = "render_ui"
@@ -71,8 +79,9 @@ func NewTool() *renderTool {
 				"description": "元组树 [type, props?, ...children]；字符串子节点 = 正文；深度 ≤4、节点 ≤40",
 			},
 		}, "version", "blocks"),
-		// 只读（不写工作区、不改外部系统）：plan 模式可见、与只读桶同前缀排序；不实现
-		// ApprovalRequired/MandatoryApproval ⇒ 永不弹审批（AGENTS.md：只读工具不弹卡）。
+		// 只读（不写工作区、不改外部系统；动作只进客户端的待发送条，宿主无副作用）：
+		// plan 模式可见、与只读桶同前缀排序；不实现 ApprovalRequired/MandatoryApproval
+		// ⇒ 永不弹审批（AGENTS.md：只读工具不弹卡）。
 		ReadOnly_:    true,
 		CanParallel_: true, // 一次可以画多块界面（无副作用，无顺序依赖）
 	}}

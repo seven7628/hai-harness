@@ -75,6 +75,34 @@ export type ComponentKind = 'choice' | 'multi' | 'confirm' | 'form' | 'text'
 /** 组件 kind 闭集（唯一词表；新增 kind 必须同时过 §9 的共享 fixture）。 */
 export const COMPONENT_KINDS: readonly ComponentKind[] = ['choice', 'multi', 'confirm', 'form', 'text']
 
+/**
+ * **块树动作**的 kind 值（S3，`render_ui` 的 Button → 待发送条）。
+ *
+ * 为什么需要一个新值（而不是复用 `choice`/`text`）：动作消息的 `kind` 是「这条 data 该按
+ * 哪套语义读」的判据。块树的 data 是**一棵树的控件值快照**（键 = 控件的 `name`），
+ * 既不是选项 id、也不是自由文本；混进任何一个既有 kind 都会让消费方按错的语义解释它
+ * （例如把 `{"level":3}` 当成 `text` 的 `{text:…}`）。
+ *
+ * 这是**公开契约的加法**：`10-protocol.md` §7 的 shape 逐字不变（`ui_id/action/kind/data`），
+ * 只是 `kind` 的闭集多了这一个值。旧客户端不认识它时，只剩下「`ui_id` + `action`」这条
+ * 判定（`parseAction` 只要求形状）—— chip 照样出现，不整块降级。
+ */
+export const BLOCK_ACTION_KIND = 'block'
+
+/**
+ * 动作消息的 kind 闭集 = 5 个组件 kind + `block`。
+ *
+ * 与 `COMPONENT_KINDS` **分开**：组件 kind 是给 `validateComponent` 用的（`block` 不是一种
+ * 组件，它没有 question/spec），动作 kind 是给「这条消息该谁读」用的。合成一张表会让
+ * `{"kind":"block","question":…}` 通过组件校验，然后在渲染层变成一块空白。
+ */
+export const ACTION_KINDS: readonly string[] = [...COMPONENT_KINDS, BLOCK_ACTION_KIND]
+
+/** 是不是一个已知的动作 kind（编码前的守门；解码时只要求是字符串，见 `parseAction`）。 */
+export function isActionKind(kind: unknown): kind is string {
+  return typeof kind === 'string' && ACTION_KINDS.includes(kind)
+}
+
 /** 通道 ② 的落点：`draft` = 待发送条；`host` = 宿主副作用（不出消息）。 */
 export type SubmitMode = 'draft' | 'host'
 export const SUBMIT_MODES: readonly SubmitMode[] = ['draft', 'host']
@@ -709,8 +737,15 @@ export function deriveWidgetState(messages: WidgetMessage[]): Map<string, Widget
  * 调用方拼消息：`const text = body + '\n\n' + encodeWidgetAction(a)`。
  * 字段顺序固定 `ui_id → action → kind → data`（与 §7 的示例逐字一致，便于 grep 与快照）。
  * `data` 为 undefined 时**不写这个键**（读者改过正文就与 payload 脱钩，见 §7）。
+ *
+ * `kind` 必须在 `ACTION_KINDS` 闭集里：这是一条**出站**契约，写一个没人认识的 kind 等于
+ * 发一条消费方只能忽略的消息（静默失败 —— AGENTS.md 明令）。两个调用点都传常量，
+ * 所以这里是抛（编程错误），不是返回错误码。
  */
 export function encodeWidgetAction(a: { uiId: string; action: string; kind: string; data?: unknown }): string {
+  if (!isActionKind(a.kind)) {
+    throw new Error(`encodeWidgetAction: 未知 kind ${JSON.stringify(a.kind)}（允许 ${ACTION_KINDS.join(' | ')}）`)
+  }
   const obj: Record<string, unknown> = { ui_id: a.uiId, action: a.action, kind: a.kind }
   if (!isUnset(a.data)) obj.data = a.data
   return '```json\n' + JSON.stringify(obj) + '\n```'

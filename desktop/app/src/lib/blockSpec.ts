@@ -1,9 +1,21 @@
 // blockSpec.ts —— UI 积木（块树）v1 的**唯一**规范化 / 校验 / 实例 id 派生入口。
 //
 // 规范：docs/agentic-ui/40-blocks.md §2（元组编码）、§4（组合规则）、§5（前缀缓存）、
-//       §8（降级）。S1 = 9 个只读原语；**S2 = 16 个只读原语 + 4 个预设**（Table/List/Code/
-//       Image/Tabs+Tab/Progress，以及 KpiCard/LogTable/Compare/Steps）。
+//       §7（交互与动作）、§8（降级）。S1 = 9 个只读原语；S2 = 16 个只读原语 + 4 个预设
+//       （Table/List/Code/Image/Tabs+Tab/Progress，以及 KpiCard/LogTable/Compare/Steps）；
+//       **S3 = 24 个原语**（+ Button/Input/Textarea/Select/Checkbox/Radio/Slider/Switch）。
 //       预设**在规范化阶段展开成原语**（不是第二套渲染器），展开后走同一条校验/渲染/a11y 路径。
+//
+// S3 的动作语义（先定死，再实现 —— 改之前先读）：
+//   1. **只有 Button 会出站**。7 个输入控件（Input/Textarea/Select/Checkbox/Radio/Slider/
+//      Switch）按拖动、打字、勾选都只改**本地 DOM 态**（协议 §6：不持久、不回传）——
+//      让输入控件自己发消息会造出一条读者看不见的对模型信道，等于把通道 ② 变成通道 ①。
+//   2. Button 的 `action` 是动作 id（`[a-z0-9-]{1,40}`，与 widget 实例/动作同一个字符集），
+//      `submit` 只有两个值：`own`（只发自己的 `payload`）| `collect`（把**同一棵树**里所有
+//      带 `name` 的输入控件的当前值收集成 `data`，键 = `name`）。
+//   3. `collect` 而树里一个 `name` 都没有 = 屏幕上有一个按下去只能发出 `{}` 的按钮 →
+//      **strict 模式直接拒**（`props_invalid`，见 `normalizeBlockTree` 的树级复核）。
+//      渲染路径（宽容）照常画：旧消息、别处来的树不该因为这一条整块降级。
 //
 // 为什么和 `tools/render_ui/spec.go` 长得一模一样（逐条对齐，不是巧合）：
 //   · 同一条声明有两个消费者 —— Go 侧在**工具调用时**校验（模型当轮拿到可教错误），TS 侧在
@@ -59,11 +71,12 @@ export type ChildrenPolicy = 'any' | 'text' | 'none' | 'tabs'
  */
 export interface BlockPropDef {
   name: string
-  kind: 'string' | 'enum' | 'int_enum' | 'pairs' | 'pair' | 'rows' | 'strings' | 'bool' | 'range'
+  kind: 'string' | 'enum' | 'int_enum' | 'pairs' | 'pair' | 'rows' | 'strings' | 'bool' | 'range' | 'action_id' | 'name_id' | 'object'
   values?: readonly string[]
   ints?: readonly number[]
-  /** pairs / strings 的项数上下限（0 = 不设）。 */
+  /** pairs / strings / range 的下限（range = 数值下界；0 = 不设）。 */
   min?: number
+  /** pairs / strings / range 的上限（range = 数值上界；0 = 不设）。 */
   max?: number
   required?: boolean
   sig?: string
@@ -92,10 +105,10 @@ export interface BlockPresetDef {
 const GAPS = ['s', 'm', 'l'] as const
 
 /**
- * S2 的 16 个只读原语。**顺序即错误信息里的顺序**（Go 侧同一张表、同一顺序）。
+ * 24 个原语（S1 9 + S2 7 + S3 8）。**顺序即错误信息里的顺序**（Go 侧同一张表、同一顺序）。
  *
- * 不在这里的东西（别顺手加）：`Button/Input/Select/…`（S3 的交互原语）。它们出现在模型
- * 输出里就是 `unknown_type` —— 那是最诚实的行为。预设不在本表：它们先展开成这里的原语。
+ * S3 之后再没有「还没做的原语」：`Button/Input/…` 出现在这里，而不是在「未知类型」的提示里。
+ * 预设不在本表：它们先展开成这里的原语（`BLOCK_PRESETS`）。
  */
 export const BLOCK_TYPES: readonly BlockTypeDef[] = [
   { name: 'Card', children: 'any', props: [{ name: 'title', kind: 'string' }, { name: 'subtitle', kind: 'string' }, { name: 'gap', kind: 'enum', values: GAPS, sig: 's|m|l' }] },
@@ -152,7 +165,132 @@ export const BLOCK_TYPES: readonly BlockTypeDef[] = [
   { name: 'Tabs', children: 'tabs', props: [] },
   { name: 'Tab', children: 'any', props: [{ name: 'label', kind: 'string', required: true }] },
   { name: 'Progress', children: 'none', props: [{ name: 'value', kind: 'range', min: 0, max: 100, required: true, sig: '0-100' }, { name: 'label', kind: 'string' }] },
+  // ── S3：8 个交互原语（§3.2 的「输入」组）──────────────────────────────────
+  //
+  // 动作 id / 键名的字符集**不用正则引擎**（Go RE2 与 JS RegExp 的细节差异不值得踩一次）：
+  // 两端手写同一组字符判定，错误文案逐字同源（`spec.go` 的 actionIDOK / nameIDOK）。
+  // `payload` 是 object（不是 string）：own 模式下它就是动作的 data，读屏/待发送条会给读者
+  // 看 JSON 原文；上限与协议 §2 的 value 同一条（2 KB），超了在**校验期**拒（而不是等读者
+  // 点下去被 stageWidgetAction 拒 —— 那时模型拿不到可教错误）。
+  {
+    name: 'Button',
+    children: 'none',
+    props: [
+      { name: 'label', kind: 'string', required: true },
+      { name: 'action', kind: 'action_id', required: true, sig: '1-40 位 [a-z0-9-]' },
+      { name: 'submit', kind: 'enum', values: ['own', 'collect'], sig: 'own|collect' },
+      { name: 'variant', kind: 'enum', values: ['primary', 'secondary', 'danger'], sig: 'primary|secondary|danger' },
+      { name: 'payload', kind: 'object', sig: 'object（≤2 KB，submit=own 时发送）' },
+    ],
+    check: buttonPayloadRule,
+  },
+  {
+    name: 'Input',
+    children: 'none',
+    props: [
+      { name: 'name', kind: 'name_id', sig: '1-24 位 [a-z][a-z0-9_-]*' },
+      { name: 'label', kind: 'string', required: true, sig: 'string（必填，<label> 关联）' },
+      { name: 'placeholder', kind: 'string' },
+      { name: 'value', kind: 'string' },
+    ],
+  },
+  {
+    name: 'Textarea',
+    children: 'none',
+    props: [
+      { name: 'name', kind: 'name_id', sig: '1-24 位 [a-z][a-z0-9_-]*' },
+      { name: 'label', kind: 'string', required: true, sig: 'string（必填，<label> 关联）' },
+      { name: 'placeholder', kind: 'string' },
+      { name: 'value', kind: 'string' },
+      { name: 'rows', kind: 'range', min: 2, max: 8, sig: '2-8' },
+    ],
+  },
+  {
+    name: 'Select',
+    children: 'none',
+    props: [
+      { name: 'name', kind: 'name_id', sig: '1-24 位 [a-z][a-z0-9_-]*' },
+      { name: 'label', kind: 'string', required: true, sig: 'string（必填，<label> 关联）' },
+      { name: 'options', kind: 'pairs', min: 1, max: 8, required: true, sig: '[[value,label]] 1-8' },
+      { name: 'value', kind: 'string', sig: 'string（缺省 = 第一项）' },
+    ],
+  },
+  // 勾选类：`label` 就是控件旁边那句人话（读屏念它），所以必填 —— 与 Image.alt 同一条纪律。
+  {
+    name: 'Checkbox',
+    children: 'none',
+    props: [
+      { name: 'name', kind: 'name_id', sig: '1-24 位 [a-z][a-z0-9_-]*' },
+      { name: 'label', kind: 'string', required: true },
+      { name: 'checked', kind: 'bool' },
+    ],
+  },
+  {
+    name: 'Radio',
+    children: 'none',
+    props: [
+      // name 必填：没有组名的单选 = 每个选项各自独立（读者点一个不会取消上一个），
+      // 那不是单选组，而是 N 个复选框 —— 语义错了必须报错，不能替模型猜组名。
+      { name: 'name', kind: 'name_id', required: true, sig: '1-24 位 [a-z][a-z0-9_-]*（组名）' },
+      { name: 'label', kind: 'string' },
+      { name: 'options', kind: 'pairs', min: 2, max: 8, required: true, sig: '[[value,label]] 2-8' },
+      { name: 'value', kind: 'string', sig: 'string（缺省 = 第一项）' },
+    ],
+  },
+  {
+    name: 'Slider',
+    children: 'none',
+    props: [
+      { name: 'name', kind: 'name_id', sig: '1-24 位 [a-z][a-z0-9_-]*' },
+      { name: 'label', kind: 'string', required: true },
+      { name: 'min', kind: 'range', min: -1000, max: 1000, sig: '-1000..1000（缺省 0）' },
+      { name: 'max', kind: 'range', min: -1000, max: 1000, sig: '-1000..1000（缺省 100）' },
+      { name: 'step', kind: 'range', min: 1, max: 100, sig: '1-100（缺省 1）' },
+      { name: 'value', kind: 'range', min: -1000, max: 1000, sig: 'min..max 的整数' },
+    ],
+    check: sliderRange,
+  },
+  {
+    name: 'Switch',
+    children: 'none',
+    props: [
+      { name: 'name', kind: 'name_id', sig: '1-24 位 [a-z][a-z0-9_-]*' },
+      { name: 'label', kind: 'string', required: true },
+      { name: 'checked', kind: 'bool' },
+    ],
+  },
 ]
+
+/**
+ * S3 的 8 个交互原语（顺序 = §3.2 输入组）。
+ *
+ * 与 `BLOCK_TYPES` 里那 8 条逐字同源 —— 这里只是给「哪些块会出站 / 哪些只改本地态」一个
+ * **可枚举**的名字，渲染层（disabled 传播）、e2e（只读面逐个点一遍）与 `spec.go` 的
+ * mirror 都读它，避免在三处各写一遍名单。
+ */
+export const BLOCK_INTERACTIVE_TYPES: readonly string[] = ['Button', 'Input', 'Textarea', 'Select', 'Checkbox', 'Radio', 'Slider', 'Switch']
+
+/** 会参与 `submit:"collect"` 收集的控件（Button 自己不是数据源）。 */
+export const BLOCK_NAMED_CONTROLS: readonly string[] = ['Input', 'Textarea', 'Select', 'Checkbox', 'Radio', 'Slider', 'Switch']
+
+/** 动作 id 的字符集（与 `widgetSpec` 的实例 id、Go 的 `actionIDOK` 同一组字符）。 */
+export function isValidActionId(v: unknown): v is string {
+  if (typeof v !== 'string' || v.length < 1 || v.length > 40) return false
+  for (const ch of v) if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch === '-')) return false
+  return true
+}
+
+/** 收集键（`name`）的字符集：首字母小写字母，其余 [a-z0-9_-]，1-24 位。 */
+export function isValidFieldName(v: unknown): v is string {
+  if (typeof v !== 'string' || v.length < 1 || v.length > 24) return false
+  const first = v[0]
+  if (!(first >= 'a' && first <= 'z')) return false
+  for (const ch of v.slice(1)) if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch === '_' || ch === '-')) return false
+  return true
+}
+
+/** Button.payload 的序列化上限（与协议 §2 的 value 上限同一条：2 KB）。 */
+export const BLOCK_PAYLOAD_MAX_BYTES = 2048
 
 /** 预设（模型首选，一行出结果）：展开后走同一条校验/渲染/a11y 路径。 */
 export const BLOCK_PRESETS: readonly BlockPresetDef[] = [
@@ -208,7 +346,7 @@ export function blockPreset(name: string): BlockPresetDef | undefined {
 /** 签名字符串（错误回教只返**这一个**类型/预设的签名，§6 的错误回教层）。 */
 export function blockSignature(name: string): string {
   const def = blockTypeDef(name) ?? blockPreset(name)
-  if (!def) return `${name}（S2 没有这个类型）`
+  if (!def) return `${name}（没有这个类型）`
   return buildSignature(def.name, def.props)
 }
 
@@ -320,6 +458,10 @@ interface WalkState {
   types: string[]
   strict: boolean
   path: Set<object>
+  /** S3：树里出现了几个 `submit:"collect"` 的 Button。 */
+  collect: number
+  /** S3：树里出现了几个**带 `name`** 的输入控件（collect 的数据源）。 */
+  named: number
 }
 
 /**
@@ -356,12 +498,20 @@ export function normalizeBlockTree(raw: unknown, opts: { strict?: boolean } = {}
   if (canon !== null && utf8Length(canon) > BLOCK_MAX_BYTES) {
     return fail('too_large', `整树 ${utf8Length(canon)} 字节 > ${BLOCK_MAX_BYTES}；拆成多张卡片、或把长正文换成一句话摘要`)
   }
-  const state: WalkState = { nodes: 0, types: [], strict: opts.strict === true, path: new Set() }
+  const state: WalkState = { nodes: 0, types: [], strict: opts.strict === true, path: new Set(), collect: 0, named: 0 }
   const nodes: BlockNode[] = []
   for (const item of raw) {
     const r = walkNode(item, 1, state)
     if (!r.ok) return r
     nodes.push(r.node)
+  }
+  // 树级复核（S3）：`collect` 却没有任何可收集的控件 = 一个按下去只能发出 `{}` 的按钮。
+  // 只在 **strict**（工具调用）报错；渲染路径照常画 —— 旧消息/别处来的树不该整块降级（§8）。
+  if (state.strict && state.collect > 0 && state.named === 0) {
+    return fail(
+      'props_invalid',
+      'Button(submit:"collect") 需要同一棵树里至少一个带 name 的输入控件（Input/Textarea/Select/Checkbox/Radio/Slider/Switch）；现在一个都没有，点下去只会发出空对象。改成 submit:"own" 并用 payload，或者给输入控件加 name',
+    )
   }
   return { ok: true, nodes, stats: { nodes: state.nodes, types: state.types } }
 }
@@ -428,7 +578,7 @@ function walkNodeInner(
     if (st.strict) {
       return fail(
         'unknown_type',
-        `未知类型 ${type}；S2 原语：${BLOCK_TYPE_NAMES.join(' ')}；预设（展开成原语）：${BLOCK_PRESET_NAMES.join(' ')}；Button/Input 等交互原语在 S3`,
+        `未知类型 ${type}；原语：${BLOCK_TYPE_NAMES.join(' ')}；预设（展开成原语）：${BLOCK_PRESET_NAMES.join(' ')}`,
       )
     }
   } else {
@@ -440,6 +590,9 @@ function walkNodeInner(
       if (cerr) return cerr
     }
   }
+  // S3：collect 的树级复核只需要这两个计数（整棵树只看一遍，见 normalizeBlockTree）。
+  if (type === 'Button' && props.submit === 'collect') st.collect++
+  if (BLOCK_NAMED_CONTROLS.includes(type) && typeof props.name === 'string' && props.name !== '') st.named++
 
   const out: (BlockNode | string)[] = []
   for (const child of children) {
@@ -645,7 +798,68 @@ function validatePropValue(owner: string, sig: string, pd: BlockPropDef, v: unkn
       }
       return null
     }
+    // ── S3 ────────────────────────────────────────────────────────────────────
+    case 'action_id':
+      if (!isValidActionId(v)) {
+        return fail('props_invalid', `${owner}.${pd.name} 必须是 1-40 位小写字母/数字/连字符（如 "retry"），收到 ${JSON.stringify(v)}。签名：${sig}`)
+      }
+      return null
+    case 'name_id':
+      if (!isValidFieldName(v)) {
+        return fail('props_invalid', `${owner}.${pd.name} 必须是 1-24 位小写字母开头的键名（如 "issue"），收到 ${JSON.stringify(v)}。签名：${sig}`)
+      }
+      return null
+    case 'object': {
+      if (!isPlainObject(v)) {
+        return fail('props_invalid', `${owner}.${pd.name} 必须是对象 {}（键值对），收到 ${kindOf(v)}。签名：${sig}`)
+      }
+      // 2 KB 与协议 §2 的 value 上限同一条：超大 payload 在**校验期**就拒，模型当轮能改，
+      // 而不是等读者点下去被 stageWidgetAction 拒（那时模型拿不到可教错误）。
+      const bytes = utf8Length(canonicalJson(v) ?? JSON.stringify(v) ?? '')
+      if (bytes > BLOCK_PAYLOAD_MAX_BYTES) {
+        return fail('props_invalid', `${owner}.${pd.name} 序列化后 ${bytes} 字节 > ${BLOCK_PAYLOAD_MAX_BYTES}；把 payload 换成几个短键（长正文写进 Text 块）`)
+      }
+      return null
+    }
   }
+}
+
+/**
+ * Button 的跨字段规则：`submit:"collect"` 与 `payload` 互斥。
+ *
+ * 为什么必须拒：collect 的 `data` 由整棵树的输入值生成，`payload` 无处可放 —— 静默丢掉
+ * 等于替模型改它想说的话（§4 第三条的同一理由），而模型会以为 payload 已经发出去了。
+ */
+function buttonPayloadRule(props: Record<string, unknown>, _children: unknown[]): BlockFailure | null {
+  const collect = props.submit === 'collect'
+  if (collect && props.payload !== undefined && props.payload !== null) {
+    return fail('props_invalid', 'Button(submit:"collect") 不接受 payload：collect 的 data 来自整棵树的输入值；要发固定 payload 请写 submit:"own"')
+  }
+  return null
+}
+
+/**
+ * Slider 的跨字段规则：min < max、value ∈ [min,max]。
+ *
+ * 为什么必须校验：越界的 value 会被 `<input type="range">` 静默夹到边界，读者看到一个
+ * 和自己（或模型）声明的数字不同的值，而屏幕上没有任何东西说明「它被改了」。
+ * 缺省值按渲染层同一条口径（min=0 / max=100 / step=1）。
+ */
+function sliderRange(props: Record<string, unknown>, _children: unknown[]): BlockFailure | null {
+  const min = typeof props.min === 'number' ? props.min : 0
+  const max = typeof props.max === 'number' ? props.max : 100
+  const step = typeof props.step === 'number' ? props.step : 1
+  if (min >= max) {
+    return fail('props_invalid', `Slider 的 min(${min}) 必须小于 max(${max})；反向区间没有可拖动的范围`)
+  }
+  if (step > max - min) {
+    return fail('props_invalid', `Slider 的 step(${step}) 大于区间宽度 ${max - min}；这样滑块只剩一个位置`)
+  }
+  const value = props.value
+  if (value !== undefined && value !== null && typeof value === 'number' && (value < min || value > max)) {
+    return fail('props_invalid', `Slider 的 value(${value}) 不在 ${min}-${max} 之内；越界值会被浏览器静默夹到边界，读者看到的数字就不是你声明的那个`)
+  }
+  return null
 }
 
 /**
@@ -680,7 +894,7 @@ function listNotEmpty(props: Record<string, unknown>, children: unknown[]): Bloc
 export function validateBlockNode(node: BlockNode): BlockFailure | null {
   const def = blockTypeDef(node.type)
   if (!def) {
-    return fail('unknown_type', `未知类型 ${node.type}；S2 原语：${BLOCK_TYPE_NAMES.join(' ')}`)
+    return fail('unknown_type', `未知类型 ${node.type}；原语：${BLOCK_TYPE_NAMES.join(' ')}`)
   }
   const perr = validateBlockProps(def, node.props)
   if (perr) return perr
@@ -820,7 +1034,8 @@ const hex8 = (n: number): string => n.toString(16).padStart(8, '0')
  *
  * 与 `deriveWidgetId`（`h-` 前缀）同一套口径：纯函数、无随机、按**内容**寻址（不按序号 ——
  * 序号是渲染期累加量，StrictMode 双调用/流式切分/局部重渲染都会让它漂）。
- * 块树没有动作，但 id 必须先留好：S3 的动作消息 `{ui_id, action, data}` 要指向它，
+ * 块树没有动作，但 id 必须先留好：S3 的动作消息 `{ui_id, action, data}` 要指向它（`ui_id` 是
+ * **块树**的 id，不是某个 blockId —— 同一棵树的多次动作要能按树去重/关联），
  * 而那时再改派生口径就等于让旧消息里的实例凭空换一个 id。
  */
 export function deriveBlockTreeId(blockId: string, canonical: string): string {

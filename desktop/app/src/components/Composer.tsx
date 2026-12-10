@@ -1244,7 +1244,9 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       ? ''
       : '\n\n' + encodeWidgetAction({
         uiId: stagedAction.uiId,
-        action: 'submit',
+        // 动作 id 来自那条动作本身（组件恒为 `submit`，块树 = `Button.action`）：
+        // 写死 `submit` 会让块树的两个按钮在消息里长成同一个动作，去重/关联全错。
+        action: stagedAction.action,
         kind: stagedAction.kind,
         data: stagedAction.data,
       })
@@ -1252,7 +1254,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     ask([lead, body].filter(Boolean).join('\n\n') + payload)
     if (lead) setText('')
     // 清空条（去重记录保留：同一条动作不该再发第二遍）。组件立刻显示「已发送」。
-    clearStagedWidgetAction(draftKey, stagedAction.uiId)
+    // 按**行 key** 定位（同树的两个按钮各占一条，不能用树的 uiId 一并清掉）。
+    clearStagedWidgetAction(draftKey, stagedAction.key)
   }
 
   const submit = async () => {
@@ -1398,9 +1401,9 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
           <WidgetActionStrip
             action={stagedAction}
             disabled={queueFull || compressing}
-            onEdit={(next) => editStagedAction(draftKey, stagedAction.uiId, next)}
+            onEdit={(next) => editStagedAction(draftKey, stagedAction.key, next)}
             onSend={sendStagedWidgetAction}
-            onDiscard={() => discardStagedAction(draftKey, stagedAction.uiId)}
+            onDiscard={() => discardStagedAction(draftKey, stagedAction.key)}
           />
           {/* 还有别的组件在排队：条上只出现最新一条，这里必须说清楚「剩下的还在」，
               否则读者会以为先点的那条已经被顶掉了（B-3 的原始报障形态）。 */}

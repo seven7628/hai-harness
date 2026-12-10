@@ -1,0 +1,17 @@
+{
+  "name": "Button 缺 action → props_invalid",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "按钮的动作 id 是它对模型的唯一承诺（点了发哪一条动作）。缺 action 就只能由渲染层凭空编一个 —— 编出来的 id 与模型的预期、与去重键都对不上，读者点了会得到一条他自己也没法预期的消息",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Button",
+        {
+          "label": "重试"
+        }
+      ]
+    ]
+  }
+}

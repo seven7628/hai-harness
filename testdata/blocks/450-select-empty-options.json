@@ -1,0 +1,19 @@
+{
+  "name": "Select.options 空数组 → props_invalid",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "空下拉是一个打不开的选择器：读者点开什么都没有，collect 拿到的值是空串。要么给选项，要么改用 Input（想自由输入就别做成下拉）",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Select",
+        {
+          "name": "level",
+          "label": "级别",
+          "options": []
+        }
+      ]
+    ]
+  }
+}

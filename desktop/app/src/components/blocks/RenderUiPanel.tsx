@@ -9,6 +9,11 @@
 //   一个点了没反应、也说不清谁在等的卡片比原文更难读）。判据**不在这里新造开关**：
 //   调用方传的是 Narrative 已经推导好的 `widgetInteractive`（与 ```hai-ui 同一处判据）。
 //
+// S3 的补充：`BlockTree` 自己也有 `interactive=false` 的 inert 契约（控件 disabled、
+// 点击不 stage、没有 pointer 光标）。两条并不冲突 —— 只读面**整块**降级成代码块（S1 的
+// 决定，e2e ⑦ 钉着），inert 契约服务的是「树要画出来但不能点」的渲染点（例如同一棵
+// 树在只读预览/未来手机壳里）。把只读面改成 inert 树是产品决定，不在 S3 里静默翻转。
+//
 // 三条出路（一条都不能吞内容）：
 //   · 合法 → 块树；· 只读面 / 结构坏了（形状、环、超深、超限）→ 代码块 + 一行原因；
 //   · 工具本身失败 → 代码块 + 工具错误（诊断信息留给读者，不假装渲染成功）。
@@ -25,8 +30,13 @@ export interface RenderUiPanelProps {
   status?: 'running' | 'done' | 'error'
   /** 工具失败原因（errorInfo / result 的摘要）；有它就不假装渲染成功。 */
   errorText?: string
-  /** 消息块 id：块树实例 id 的种子（`deriveBlockTreeId`，S3 的动作消息指向它）。 */
+  /** 消息块 id：块树实例 id 的种子（`deriveBlockTreeId`）与待发送条上的来源。 */
   blockId?: string
+  /**
+   * 归属会话（动作落点）。**没有它 = 动作无处可去**（按钮 disabled，与协议 §10
+   * 「没有 scope 就按只读处理」同一条判据）。
+   */
+  sessionId?: string
   /** 是否主会话正文（缺省 false = 只读面 → 代码块）。 */
   interactive?: boolean
 }
@@ -46,6 +56,7 @@ export const RenderUiPanel = memo(function RenderUiPanel({
   status,
   errorText,
   blockId,
+  sessionId,
   interactive = false,
 }: RenderUiPanelProps) {
   const t = useT()
@@ -61,6 +72,9 @@ export const RenderUiPanel = memo(function RenderUiPanel({
     if (!lenient.ok) return { ok: false as const, message: `${lenient.message}（${lenient.code}）` }
     return { ok: true as const, nodes: lenient.nodes, canonical: canonicalJson(parsed.value) ?? raw }
   }, [raw])
+
+  /** 块树实例 id：动作消息的 `ui_id`（内容寻址，见 `deriveBlockTreeId` 的注释）。 */
+  const treeId = useMemo(() => (result.ok ? deriveBlockTreeId(blockId ?? '', result.canonical) : ''), [result, blockId])
 
   /** 只读面：整块渲染成代码块（§8 的 S-9 规则），并说明为什么。 */
   if (!interactive) {
@@ -90,7 +104,13 @@ export const RenderUiPanel = memo(function RenderUiPanel({
           {t('blocks.badFormat')} — {errorText}
         </div>
       ) : null}
-      <BlockTree nodes={result.nodes} treeId={deriveBlockTreeId(blockId ?? '', result.canonical)} />
+      <BlockTree
+        nodes={result.nodes}
+        treeId={treeId}
+        interactive={interactive}
+        {...(sessionId ? { sessionId } : {})}
+        {...(blockId ? { blockId } : {})}
+      />
     </div>
   )
 })

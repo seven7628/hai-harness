@@ -688,3 +688,274 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+/* ═══════════════════════════════════════════════════════════════════════════
+   S3：8 个交互原语（Button/Input/Textarea/Select/Checkbox/Radio/Slider/Switch）
+
+   三条设计纪律（AGENTS.md §3）：
+   · **只用 design token**：颜色/圆角/动效全部取 `--paper-*` `--ink-*` `--accent-solid`
+     `--focus-ring` `--radius` `--ease`；本段没有一个字面色值（主题切换自动跟随）。
+   · **焦点必须可见**：`:focus-visible` 用 `--focus-ring` 的双层轮廓（外圈 2px + 内侧
+     1px 的 paper 垫），在深色卡面上也看得见 —— 键盘用户靠它知道「我现在在哪」。
+   · **disabled ≠ 只是变灰**：`cursor: not-allowed` + 明确的低对比 + 去掉 hover/active
+     位移。只读面（`interactive=false`）的控件就该看起来「点不动」，而不是「点了没反应」。
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ── 交互原语的块根（a11y 的展开点 + disabled 的样式锚点）────────────────────
+ * 块根刻意无角色（`data-a11y="none"`）：语义在控件自己身上（原生 button、role=slider…）。
+ * 一层 flex 列：输入类撑满，按钮靠左（与设计系统「主 CTA 实心、次按钮 ghost」一致）。
+ */
+.blk-ctl {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.blk-ctl > .blk-btn {
+  align-self: flex-start;
+}
+
+/* ── 共用：字段（label + 控件） ─────────────────────────────────────────────── */
+.blk-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.blk-field-label {
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  cursor: default;
+}
+
+.blk-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: var(--radius);
+  background: var(--paper-3);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.4;
+  transition:
+    border-color 140ms var(--ease),
+    background-color 140ms var(--ease);
+}
+
+.blk-input::placeholder {
+  color: var(--ink-3);
+}
+
+.blk-input:hover:not(:disabled) {
+  border-color: var(--ink-3);
+}
+
+.blk-input:focus-visible,
+.blk-check-input:focus-visible,
+.blk-radio-input:focus-visible,
+.blk-btn:focus-visible,
+.blk-switch:focus-visible,
+.blk-slider:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.blk-input:disabled,
+.blk-check-input:disabled,
+.blk-radio-input:disabled,
+.blk-btn:disabled,
+.blk-switch:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.blk-textarea {
+  resize: vertical;
+  min-height: 56px;
+}
+
+.blk-select {
+  appearance: none;
+  padding-right: 26px;
+  /* 下拉箭头用 CSS 画（不引图片、不写内联 style）：同一套 token 双主题都可见。 */
+  background-image: linear-gradient(45deg, transparent 50%, var(--ink-3) 50%),
+    linear-gradient(135deg, var(--ink-3) 50%, transparent 50%);
+  background-position:
+    calc(100% - 15px) calc(50% + 1px),
+    calc(100% - 10px) calc(50% + 1px);
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+
+/* ── Button ────────────────────────────────────────────────────────────────── */
+.blk-btn {
+  padding: 7px 14px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: var(--radius);
+  background: var(--paper-3);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease),
+    border-color 140ms var(--ease),
+    transform 140ms var(--ease);
+}
+
+.blk-btn:hover:not(:disabled) {
+  border-color: var(--ink-3);
+  background: var(--paper-2);
+}
+
+.blk-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* 实心主按钮：白字必须压在 `--accent-solid` 上（AGENTS.md §3 第二条）。 */
+.blk-btn[data-variant='primary'] {
+  border-color: transparent;
+  background: var(--accent-solid);
+  color: #fff;
+}
+
+.blk-btn[data-variant='primary']:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.blk-btn[data-variant='danger'] {
+  border-color: var(--crimson);
+  background: transparent;
+  color: var(--crimson);
+}
+
+.blk-btn[data-variant='danger']:hover:not(:disabled) {
+  background: var(--paper-3);
+}
+
+/* 只读面：明确「不可点」的光标（disabled 时默认是 default/not-allowed，这里统一口径）。 */
+.blk-btn:disabled {
+  cursor: not-allowed;
+  transform: none;
+}
+
+/* ── Checkbox / Radio / Switch ────────────────────────────────────────────── */
+.blk-check,
+.blk-radio-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.blk-check:has(.blk-check-input:disabled),
+.blk-radio-opt:has(.blk-radio-input:disabled) {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.blk-check-input,
+.blk-radio-input {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent-solid); /* 原生勾选/圆点的填充色：一处 token */
+}
+
+.blk-radio {
+  min-width: 0;
+}
+
+.blk-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.blk-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.blk-switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--ink-line-2);
+  border-radius: 999px;
+  background: var(--paper-3);
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--ease),
+    border-color 160ms var(--ease);
+}
+
+.blk-switch[data-on='1'] {
+  border-color: transparent;
+  background: var(--accent-solid);
+}
+
+.blk-switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--ink-3);
+  transition:
+    transform 160ms var(--ease),
+    background-color 160ms var(--ease);
+}
+
+.blk-switch[data-on='1'] .blk-switch-knob {
+  transform: translateX(14px);
+  background: #fff;
+}
+
+.blk-switch-label {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  color: var(--ink);
+}
+
+/* ── Slider ───────────────────────────────────────────────────────────────── */
+.blk-slider-hd {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.blk-slider-out {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.blk-slider {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--accent-solid);
+}
+
+.blk-slider:disabled {
+  cursor: not-allowed;
+}

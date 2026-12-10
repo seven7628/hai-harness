@@ -32,11 +32,14 @@ const PRINT = process.argv.includes('--print')
 // 改动这里 = 承认「全量前缀缓存失效一次」；附上一句为什么（而不是悄悄回填）。
 //
 // 2026-12 · S2：常驻 8 名从 S1 的 9 个原语换成 S2 的「预设 + 吃数据的叶子」
-// （KpiCard/LogTable/Compare/Card/Row/Table/Text/Progress），description 276→259 字节，
-// 整条 schema 649→639 字节。**这是一次性的前缀缓存失效，值这个价**：常驻里给出的是模型
-// 最常需要的入口，而不是 20 个名字（那会让每轮都多付钱，且 §5「加组件不改 schema」作废）。
-// 旧值 d98c439518bd6d4a71e0e297bf0fc4e80ea302902e41fced797f753e5e72e153（649 B）。
-const SNAPSHOT = 'b4d9b90aed48ee107dfb9c91b582c42584465854bbf226807e4a0b78d7ba9c42'
+// （KpiCard/LogTable/Compare/Card/Row/Table/Text/Progress），整条 schema 649→639 字节。
+// 2026-12 · S3：常驻 8 名 = KpiCard LogTable Compare **Card Table Text Button Input**
+//（Row/Progress 让位）。理由：S3 起积木能点了，而「能点」只有在常驻里看得见才会被用 ——
+// 模型不知道有 Button，就永远画一张只能看的卡；Row/Progress 是布局与修饰，预设已覆盖
+// 常见形态，catalog（S4）里查得到。**两条都是一次性的前缀缓存失效，值这个价**：常驻里
+// 给出的是模型最常需要的入口，而不是 24 个名字（那会让每轮都多付钱，且 §5 作废）。
+// 旧值 b4d9b90aed48ee107dfb9c91b582c42584465854bbf226807e4a0b78d7ba9c42（639 B）。
+const SNAPSHOT = '5ee402df56f1ae9f0205c25391b824b30d58366714ca2b434b3c03a075416194'
 
 if (!existsSync(join(ROOT, 'tools', 'render_ui'))) {
   console.error(`找不到 Go 真源：${join(ROOT, 'tools', 'render_ui')}`)
@@ -86,11 +89,14 @@ check('参数只有 version + blocks 两个字段', Object.keys(props).sort().jo
 check('blocks.items 是空对象（any）—— 组件清单不进 schema', JSON.stringify(props.blocks?.items) === '{}', JSON.stringify(props.blocks?.items))
 check('blocks 上没有 enum/oneOf/anyOf/$ref', !['enum', 'oneOf', 'anyOf', '$ref'].some((k) => k in (props.blocks ?? {})), Object.keys(props.blocks ?? {}).join(','))
 check('version.enum 是 [1]', JSON.stringify(props.version?.enum) === '[1]', JSON.stringify(props.version?.enum))
-// 16 个原语 + 4 个预设：任何一个名字以 `"名字"` 的形式出现在 schema 里就是回退
+// 24 个原语 + 4 个预设：任何一个名字以 `"名字"` 的形式出现在 schema 里就是回退
 // （「组件清单不进 schema」是 §5 唯一的不可回退承诺；budget 脚本用同一张表再钉一次）。
 const TYPE_NAMES = [
   'Card', 'Row', 'Column', 'Text', 'Heading', 'Badge', 'Divider', 'KeyValue', 'Alert',
   'Table', 'List', 'Code', 'Image', 'Tabs', 'Tab', 'Progress',
+  // S3 的 8 个交互原语：Button/Input 会出现在 description 的「常用」里，但**没有引号**
+  // （= 提示词里的自然语言，不是 schema 的枚举值）；这里钉的正是「不许变成 `"Button"`」。
+  'Button', 'Input', 'Textarea', 'Select', 'Checkbox', 'Radio', 'Slider', 'Switch',
   'KpiCard', 'LogTable', 'Compare', 'Steps',
 ]
 check(

@@ -616,12 +616,21 @@ export const ToolGroup = memo(function ToolGroup({
   tools,
   host = 'main',
   widgetInteractive = false,
+  widgetSessionId,
 }: {
   tools: ToolRowData[]
   host?: ToolRowHost
   /** render_ui 的可交互作用域（缺省 false = 只读面 → 代码块）。调用方传的是 Narrative 已经
    *  推导好的同一个判据（协议 §10：只有主会话正文渲染块树），不在这里新造开关。 */
   widgetInteractive?: boolean
+  /**
+   * render_ui 块树的**动作落点**（会话 id，S3）。
+   *
+   * 与 `widgetInteractive` 分开传：可交互是「这块能不能点」，会话归属是「点了往哪去」
+   * （协议 §10：没有 scope 就按只读处理）。两者都缺省安全 —— 漏传的调用点得到一个
+   * 画得出来但点不动的块树，而不是一个把动作写进别的会话的面板。
+   */
+  widgetSessionId?: string
 }) {
   const sessionTodos = useAppStore((s) => s.todos)
   const nodes: ReactNode[] = []
@@ -638,6 +647,7 @@ export const ToolGroup = memo(function ToolGroup({
           status={t.status}
           {...(err ? { errorText: err } : {})}
           {...(t.id != null ? { blockId: String(t.id) } : {})}
+          {...(widgetSessionId ? { sessionId: widgetSessionId } : {})}
           interactive={widgetInteractive}
         />,
       )

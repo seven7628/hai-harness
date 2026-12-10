@@ -1,8 +1,10 @@
-// registry.ts —— S2 的 16 个只读原语的**渲染注册表**（数据驱动的唯一出口）。
+// registry.ts —— 24 个原语的**渲染注册表**（数据驱动的唯一出口）。
 //
-// S2 追加 7 个原语：Table/List/Code/Image/Tabs/Tab/Progress。需要本地态或 hooks 的实现
+// S2 追加 7 个只读原语：Table/List/Code/Image/Tabs/Tab/Progress。需要本地态或 hooks 的实现
 // （Table 的排序/筛选/分页、Tabs 的切换、Image 的本地资源、Code 的高亮）在 `views.tsx`，
 // 这张表只负责「有一块什么类型、它的 props 规则、a11y 声明、降级文案、怎么渲染」。
+// **S3 追加 8 个交互原语**（Button/Input/Textarea/Select/Checkbox/Radio/Slider/Switch）：
+// 实现在 `interactive.tsx`（有 hooks，所以是 .tsx），这张表只负责把它们接上词表与降级。
 // 预设（KpiCard/LogTable/Compare/Steps）**不在这里**：它们在 blockSpec 的规范化阶段
 // 展开成原语（`expandPresets`），渲染层永远见不到预设名。
 //
@@ -25,8 +27,8 @@
 // 词表是**闭集**：加组件只动这里 + blockSpec.ts 的类型表，工具 schema 一个字节都不变
 // （§5；`npm run test:render-ui-schema` 的快照守这条）。
 //
-// S2 明确不做：`Button/Input/Select/Checkbox/…`（S3 的交互原语与动作回传）。Table 的排序/
-// 筛选、Tabs 的切换是**本地态**（协议 §6：不持久、不回传），不是动作。
+// S3 的边界：Table 的排序/筛选、Tabs 的切换、以及 7 个输入控件的打字/拖动仍是**本地态**
+//（协议 §6：不持久、不回传），不是动作 —— 只有 Button 会出站（见 interactive.tsx 头注释）。
 // 本文件用 `.ts`（不是 `.tsx`）：registry 是**数据 + 纯函数**，没有一处需要 JSX 语法糖。
 // 元素用 `h`（createElement）构造，好处是这层不会被「顺手写样式/写状态」污染 ——
 // 有交互的组件从 S3 开始就该进 .tsx，而不是往这张表里长。
@@ -41,6 +43,7 @@ import {
 } from '../../lib/blockSpec'
 import type { BlockA11y, Translator } from './a11y'
 import { CodeView, ImageView, TableView, TabsView, narrowCols, narrowRows } from './views'
+import { ButtonView, CheckboxView, InputView, RadioView, SelectView, SliderView, SwitchView, TextareaView } from './interactive'
 
 /** 渲染一个块时拿到的三样东西（子块已由 BlockTree 递归渲染好）。 */
 export interface BlockRenderArgs {
@@ -111,6 +114,19 @@ function listItems(v: unknown): [string, string?][] {
     .filter((it): it is unknown[] => Array.isArray(it) && it.length >= 1 && it.length <= 2 && typeof it[0] === 'string')
     .map((it) => [it[0] as string, typeof it[1] === 'string' ? it[1] : undefined])
 }
+
+/**
+ * 交互原语的块根：外面包一层 `.blk-ctl`（**实 DOM 元素**），控件本身在里层。
+ *
+ * 为什么必须有这层：`withBlockA11y` 用 `cloneElement` 把 `data-a11y`/role 挂到块根上，
+ * 而挂在**组件元素**（`h(ButtonView,…)`）上会变成 props 被丢掉 —— 这正是 S1 踩过的坑
+ * （见上面 Table 的注释）。包一层 div 是「块根 = 真实 DOM」的最小代价，也顺手成了
+ * `disabled` 态的样式锚点（`.blk-ctl > *`）。
+ */
+const controlRoot =
+  (view: (p: { props: Record<string, unknown> }) => ReactNode) =>
+  ({ node }: BlockRenderArgs) =>
+    h('div', { className: 'blk-ctl', 'data-blk-control': node.type }, h(view as never, { props: node.props } as never))
 
 /** Progress 的百分比（校验已过：0-100 整数；渲染只做防御性夹取）。 */
 function progressValue(v: unknown): number {
@@ -388,6 +404,84 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
             h('div', { className: 'blk-progress-track' }, h('div', { className: 'blk-progress-fill', style: { width: `${value}%` } })),
           )
         },
+      },
+      // ── S3：8 个交互原语（§3.2 的「输入」组）──────────────────────────────
+      //
+      // a11y 全部返回 `{}`（刻意无角色），语义在**控件自己**身上：原生 `<button>`、
+      // `role=slider`/`role=switch`/`role=radiogroup`、`<label for>` 关联。为什么不在块根
+      // 再声明一遍：块根是个 wrapper，叠一层 role 会让读屏把同一个控件念两遍
+      //（与 Image/Tab 同一条理由，见 a11y.ts 的「一处定义、一处展开」）。
+      {
+        type: 'Button',
+        description: '按钮（action 必填）；submit=own 只发自己的 payload，collect 收集同一棵树里所有带 name 的输入值。动作只进待发送条，永不自动发送。',
+        props: propsOf('Button'),
+        validate: validateOf('Button'),
+        a11y: () => ({}),
+        fallback: (p, t) => [t('blocks.fallback.button'), str(p.label), str(p.action) ? `#${str(p.action)}` : ''].filter(Boolean).join(' '),
+        render: controlRoot(ButtonView),
+      },
+      {
+        type: 'Input',
+        description: '单行输入（label 必填；name 决定 collect 的键）。本地态：刷新即失、不回传。',
+        props: propsOf('Input'),
+        validate: validateOf('Input'),
+        a11y: () => ({}),
+        fallback: (p, t) => [t('blocks.fallback.input'), str(p.label)].filter(Boolean).join(' '),
+        render: controlRoot(InputView),
+      },
+      {
+        type: 'Textarea',
+        description: '多行输入（rows 2-8，缺省 3）；本地态，不回传。',
+        props: propsOf('Textarea'),
+        validate: validateOf('Textarea'),
+        a11y: () => ({}),
+        fallback: (p, t) => [t('blocks.fallback.textarea'), str(p.label)].filter(Boolean).join(' '),
+        render: controlRoot(TextareaView),
+      },
+      {
+        type: 'Select',
+        description: '下拉选择（options=[[value,label]] 1-8）；本地态，不回传。',
+        props: propsOf('Select'),
+        validate: validateOf('Select'),
+        a11y: () => ({}),
+        fallback: (p, t) => [t('blocks.fallback.select'), str(p.label)].filter(Boolean).join(' '),
+        render: controlRoot(SelectView),
+      },
+      {
+        type: 'Checkbox',
+        description: '单个复选框（label 就是它旁边那句话）；本地态，不回传。',
+        props: propsOf('Checkbox'),
+        validate: validateOf('Checkbox'),
+        a11y: () => ({}),
+        fallback: (p, t) => [t('blocks.fallback.checkbox'), str(p.label)].filter(Boolean).join(' '),
+        render: controlRoot(CheckboxView),
+      },
+      {
+        type: 'Radio',
+        description: '单选组（name 必填 = 组名，options=[[value,label]] 2-8）；本地态，不回传。',
+        props: propsOf('Radio'),
+        validate: validateOf('Radio'),
+        a11y: () => ({}),
+        fallback: (p, t) => [t('blocks.fallback.radio'), str(p.label) || str(p.name)].filter(Boolean).join(' '),
+        render: controlRoot(RadioView),
+      },
+      {
+        type: 'Slider',
+        description: '滑块（min/max/step/value，value 必须在区间内）；本地态，不回传。',
+        props: propsOf('Slider'),
+        validate: validateOf('Slider'),
+        a11y: () => ({}),
+        fallback: (p, t) => [t('blocks.fallback.slider'), str(p.label)].filter(Boolean).join(' '),
+        render: controlRoot(SliderView),
+      },
+      {
+        type: 'Switch',
+        description: '开关（role=switch + aria-checked）；本地态，不回传。',
+        props: propsOf('Switch'),
+        validate: validateOf('Switch'),
+        a11y: () => ({}),
+        fallback: (p, t) => [t('blocks.fallback.switch'), str(p.label)].filter(Boolean).join(' '),
+        render: controlRoot(SwitchView),
       },
     ] as BlockRegistryEntry[]
   ).map((e) => [e.type, e]),

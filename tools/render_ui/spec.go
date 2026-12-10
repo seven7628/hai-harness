@@ -1,8 +1,13 @@
-// 块树规范 v1（S2：16 个只读原语 + 4 个预设）—— 编码、上限、校验、预设展开。
+// 块树规范 v1（S3：24 个原语 = 16 只读 + 8 交互，外加 4 个预设）—— 编码、上限、校验、预设展开。
 //
-// 规范：docs/agentic-ui/40-blocks.md §2（元组编码）、§3.2（原语）、§4（组合规则）、§8（降级）。
+// 规范：docs/agentic-ui/40-blocks.md §2（元组编码）、§3.2（原语）、§4（组合规则）、
+// §7（交互与动作）、§8（降级）。
 // S2 追加：§3.1 的 4 个预设**在规范化阶段展开成原语**（不是第二套渲染器）；Table/List/Code/
-// Image/Tabs+Tab/Progress 是 S2 的 7 个新原语（S2 没有 Button —— 交互原语是 S3）。
+// Image/Tabs+Tab/Progress 是 S2 的 7 个新原语。
+// S3 追加：Button/Input/Textarea/Select/Checkbox/Radio/Slider/Switch（能点的那一层）。
+// 动作语义在**客户端**（点 Button → 待发送条 → 普通用户消息 + §7 尾行，`kind:"block"`）；
+// 本包只负责**校验**：动作 id 的形状、collect 的树级前提、Slider 的区间。
+// 没有「新事件」也没有「服务端动作处理」—— 动作就是一条普通用户消息（通道 ② 红线）。
 //
 // 为什么校验器长这样：
 //   - **元组不是对象**：`[type, props?, ...children]`，字符串子节点 = 该块的正文。
@@ -80,10 +85,10 @@ const (
 // 形状相同的字段（Table.cols 与 KpiCard.stats 都是 [[a,b]]）语义不同，签名必须说清。
 type propDef struct {
 	name     string
-	kind     string   // string | enum | int_enum | pairs | pair | rows | strings | bool | range
+	kind     string   // string | enum | int_enum | pairs | pair | rows | strings | bool | range | action_id | name_id | object
 	values   []string // enum 取值
 	ints     []int    // int_enum 取值
-	min, max int      // pairs / strings / rows 的项数上下限（0 = 不设）
+	min, max int      // pairs / strings 的项数上下限、range 的数值上下界（0 = 不设）
 	required bool
 	sig      string // 签名片段（省略 = "string"）
 }
@@ -106,10 +111,8 @@ type presetDef struct {
 	expand func(props map[string]any) any
 }
 
-// 词表：S1 的 9 个只读原语 + S2 的 7 个。**顺序即错误信息里的顺序**（投影稳定）。
-//
-// 不在这里的东西（别顺手加）：`Button/Input/Select/…`（S3 的交互原语）。它们出现在模型
-// 输出里就是 `unknown_type` —— 见下方。预设不在本表：它们先展开成这里的原语（presets）。
+// 词表：S1 的 9 个只读原语 + S2 的 7 个 + S3 的 8 个交互原语。**顺序即错误信息里的顺序**
+// （投影稳定）。预设不在本表：它们先展开成这里的原语（presets）。
 var types = []typeDef{
 	{name: "Card", children: childrenAny, props: []propDef{
 		{name: "title", kind: "string"}, {name: "subtitle", kind: "string"},
@@ -166,7 +169,111 @@ var types = []typeDef{
 		{name: "value", kind: "range", min: 0, max: 100, required: true, sig: "0-100"},
 		{name: "label", kind: "string"},
 	}},
+	// ── S3：8 个交互原语（§3.2 的「输入」组）────────────────────────────────
+	//
+	// 动作 id / 键名的字符集**不用正则引擎**（Go RE2 与 JS RegExp 的细节差异不值得踩一次）：
+	// actionIDOK / nameIDOK 与 TS 的 isValidActionId / isValidFieldName 手写同一组判定。
+	// `payload` 是 object：own 模式下它就是动作的 data；上限 2 KB 与协议 §2 的 value 同一条。
+	{name: "Button", children: childrenNone, props: []propDef{
+		{name: "label", kind: "string", required: true},
+		{name: "action", kind: "action_id", required: true, sig: "1-40 位 [a-z0-9-]"},
+		{name: "submit", kind: "enum", values: []string{"own", "collect"}, sig: "own|collect"},
+		{name: "variant", kind: "enum", values: []string{"primary", "secondary", "danger"}, sig: "primary|secondary|danger"},
+		{name: "payload", kind: "object", sig: "object（≤2 KB，submit=own 时发送）"},
+	}, check: buttonPayloadRule},
+	{name: "Input", children: childrenNone, props: []propDef{
+		{name: "name", kind: "name_id", sig: "1-24 位 [a-z][a-z0-9_-]*"},
+		{name: "label", kind: "string", required: true, sig: "string（必填，<label> 关联）"},
+		{name: "placeholder", kind: "string"},
+		{name: "value", kind: "string"},
+	}},
+	{name: "Textarea", children: childrenNone, props: []propDef{
+		{name: "name", kind: "name_id", sig: "1-24 位 [a-z][a-z0-9_-]*"},
+		{name: "label", kind: "string", required: true, sig: "string（必填，<label> 关联）"},
+		{name: "placeholder", kind: "string"},
+		{name: "value", kind: "string"},
+		{name: "rows", kind: "range", min: 2, max: 8, sig: "2-8"},
+	}},
+	{name: "Select", children: childrenNone, props: []propDef{
+		{name: "name", kind: "name_id", sig: "1-24 位 [a-z][a-z0-9_-]*"},
+		{name: "label", kind: "string", required: true, sig: "string（必填，<label> 关联）"},
+		{name: "options", kind: "pairs", min: 1, max: 8, required: true, sig: "[[value,label]] 1-8"},
+		{name: "value", kind: "string", sig: "string（缺省 = 第一项）"},
+	}},
+	// 勾选类：`label` 就是控件旁边那句人话（读屏念它），所以必填 —— 与 Image.alt 同一条纪律。
+	{name: "Checkbox", children: childrenNone, props: []propDef{
+		{name: "name", kind: "name_id", sig: "1-24 位 [a-z][a-z0-9_-]*"},
+		{name: "label", kind: "string", required: true},
+		{name: "checked", kind: "bool"},
+	}},
+	{name: "Radio", children: childrenNone, props: []propDef{
+		// name 必填：没有组名的单选 = 每个选项各自独立（点一个不会取消上一个），
+		// 那不是单选组，而是 N 个复选框 —— 语义错了必须报错，不能替模型猜组名。
+		{name: "name", kind: "name_id", required: true, sig: "1-24 位 [a-z][a-z0-9_-]*（组名）"},
+		{name: "label", kind: "string"},
+		{name: "options", kind: "pairs", min: 2, max: 8, required: true, sig: "[[value,label]] 2-8"},
+		{name: "value", kind: "string", sig: "string（缺省 = 第一项）"},
+	}},
+	{name: "Slider", children: childrenNone, props: []propDef{
+		{name: "name", kind: "name_id", sig: "1-24 位 [a-z][a-z0-9_-]*"},
+		{name: "label", kind: "string", required: true},
+		{name: "min", kind: "range", min: -1000, max: 1000, sig: "-1000..1000（缺省 0）"},
+		{name: "max", kind: "range", min: -1000, max: 1000, sig: "-1000..1000（缺省 100）"},
+		{name: "step", kind: "range", min: 1, max: 100, sig: "1-100（缺省 1）"},
+		{name: "value", kind: "range", min: -1000, max: 1000, sig: "min..max 的整数"},
+	}, check: sliderRange},
+	{name: "Switch", children: childrenNone, props: []propDef{
+		{name: "name", kind: "name_id", sig: "1-24 位 [a-z][a-z0-9_-]*"},
+		{name: "label", kind: "string", required: true},
+		{name: "checked", kind: "bool"},
+	}},
 }
+
+// namedControls 会参与 `submit:"collect"` 收集的控件（Button 自己不是数据源）。
+// 与 TS 的 BLOCK_NAMED_CONTROLS 同一张名单：collect 的树级前提靠它数。
+var namedControls = map[string]bool{
+	"Input": true, "Textarea": true, "Select": true, "Checkbox": true, "Radio": true, "Slider": true, "Switch": true,
+}
+
+// isValidActionID 动作 id：1-40 位 [a-z0-9-]（与 TS 的 isValidActionId 逐字同一组字符判定）。
+func isValidActionID(v any) bool {
+	s, ok := v.(string)
+	if !ok || len(s) < 1 || len(s) > 40 {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// isValidFieldName 收集键（name）：首字母小写字母，其余 [a-z0-9_-]，1-24 位。
+func isValidFieldName(v any) bool {
+	s, ok := v.(string)
+	if !ok || len(s) < 1 || len(s) > 24 {
+		return false
+	}
+	for i, r := range s {
+		if i == 0 {
+			if r >= 'a' && r <= 'z' {
+				continue
+			}
+			return false
+		}
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// maxPayloadBytes Button.payload 的序列化上限（协议 §2 的 value 上限：2 KB）。
+// 与 TS 的 BLOCK_PAYLOAD_MAX_BYTES 同一条 ── 在校验期拒，模型当轮能改。
+const maxPayloadBytes = 2048
 
 // 预设（模型首选，一行出结果）：展开后走同一条校验/渲染/a11y 路径。
 var presets = []presetDef{
@@ -322,12 +429,21 @@ func ValidateValue(blocks any) (Stats, error) {
 			return Stats{}, err
 		}
 	}
+	// 树级复核（S3）：`collect` 却没有任何可收集的控件 = 一个按下去只能发出 {} 的按钮。
+	// 只在工具路径（ValidateValue 即 strict 口径）报错；渲染路径由客户端宽容处理。
+	if w.collect > 0 && w.named == 0 {
+		return Stats{}, fail(CodePropsInvalid,
+			"Button(submit:\"collect\") 需要同一棵树里至少一个带 name 的输入控件（Input/Textarea/Select/Checkbox/Radio/Slider/Switch）；现在一个都没有，点下去只会发出空对象。改成 submit:\"own\" 并用 payload，或者给输入控件加 name")
+	}
 	return w.stats, nil
 }
 
 type walker struct {
 	stats Stats
 	seen  map[uintptr]string // 路径上的容器身份（环检测）
+	// S3：collect 的树级前提（整棵树只看一遍，见 ValidateValue 的尾巴）。
+	collect int // submit:"collect" 的 Button 数
+	named   int // 带 name 的输入控件数（collect 的数据源）
 }
 
 func (w *walker) node(raw any, depth int) error {
@@ -369,7 +485,7 @@ func (w *walker) node(raw any, depth int) error {
 
 	def, ok := typeOf(name)
 	if !ok {
-		return fail(CodeUnknownType, "未知类型 %s；S2 原语：%s；预设（展开成原语）：%s；Button/Input 等交互原语在 S3", name, typeNames(), presetNames())
+		return fail(CodeUnknownType, "未知类型 %s；原语：%s；预设（展开成原语）：%s", name, typeNames(), presetNames())
 	}
 	// 首次出现的类型记进读数（工具结果那一行 `[Card, KeyValue, Alert]`）。
 	seenType := false
@@ -384,6 +500,17 @@ func (w *walker) node(raw any, depth int) error {
 	}
 	if err := validateProps(def.name, def.props, props); err != nil {
 		return err
+	}
+	// S3：collect 的树级前提只需要这两个计数（与 TS 的 WalkState.collect/named 同构）。
+	if name == "Button" {
+		if submit, _ := props["submit"].(string); submit == "collect" {
+			w.collect++
+		}
+	}
+	if namedControls[name] {
+		if s, _ := props["name"].(string); s != "" {
+			w.named++
+		}
 	}
 	if def.check != nil {
 		if err := def.check(props, children); err != nil {
@@ -580,6 +707,23 @@ func validateProp(owner, sig string, pd propDef, v any) error {
 				}
 			}
 		}
+	case "action_id":
+		if !isValidActionID(v) {
+			return fail(CodePropsInvalid, "%s.%s 必须是 1-40 位小写字母/数字/连字符（如 \"retry\"），收到 %s。签名：%s", owner, pd.name, jsonText(v), sig)
+		}
+	case "name_id":
+		if !isValidFieldName(v) {
+			return fail(CodePropsInvalid, "%s.%s 必须是 1-24 位小写字母开头的键名（如 \"issue\"），收到 %s。签名：%s", owner, pd.name, jsonText(v), sig)
+		}
+	case "object":
+		obj, ok := v.(map[string]any)
+		if !ok {
+			return fail(CodePropsInvalid, "%s.%s 必须是对象 {}（键值对），收到 %s。签名：%s", owner, pd.name, jsonKind(v), sig)
+		}
+		// 2 KB 与协议 §2 的 value 上限同一条（TS: BLOCK_PAYLOAD_MAX_BYTES）。
+		if n := len(canonicalJSON(obj)); n > maxPayloadBytes {
+			return fail(CodePropsInvalid, "%s.%s 序列化后 %d 字节 > %d；把 payload 换成几个短键（长正文写进 Text 块）", owner, pd.name, n, maxPayloadBytes)
+		}
 	case "rows":
 		rows, ok := v.([]any)
 		if !ok {
@@ -638,6 +782,48 @@ func tableRowsWidth(props map[string]any, _ []any) error {
 		if len(row) != len(cols) {
 			return fail(CodePropsInvalid, "rows[%d] 有 %d 列，cols 有 %d 列；每行必须按 cols 顺序给同样多的单元格", i, len(row), len(cols))
 		}
+	}
+	return nil
+}
+
+// buttonPayloadRule Button 的跨字段规则：submit:"collect" 与 payload 互斥。
+//
+// 为什么必须拒：collect 的 data 由整棵树的输入值生成，payload 无处可放 —— 静默丢掉
+// 等于替模型改它想说的话，而模型会以为 payload 已经发出去了。
+func buttonPayloadRule(props map[string]any, _ []any) error {
+	if submit, _ := props["submit"].(string); submit != "collect" {
+		return nil
+	}
+	if v, ok := props["payload"]; ok && v != nil {
+		return fail(CodePropsInvalid, "Button(submit:\"collect\") 不接受 payload：collect 的 data 来自整棵树的输入值；要发固定 payload 请写 submit:\"own\"")
+	}
+	return nil
+}
+
+// sliderRange Slider 的跨字段规则：min < max、step ≤ 区间宽、value ∈ [min,max]。
+//
+// 为什么必须校验：越界的 value 会被 <input type="range"> 静默夹到边界，读者看到的数字
+// 就不是模型（或声明）给的那个，而屏幕上没有任何东西说明「它被改了」。
+// 缺省值与渲染层同一条口径（min=0 / max=100 / step=1）。
+func sliderRange(props map[string]any, _ []any) error {
+	min, max, step := 0, 100, 1
+	if n, ok := toInt(props["min"]); ok {
+		min = n
+	}
+	if n, ok := toInt(props["max"]); ok {
+		max = n
+	}
+	if n, ok := toInt(props["step"]); ok {
+		step = n
+	}
+	if min >= max {
+		return fail(CodePropsInvalid, "Slider 的 min(%d) 必须小于 max(%d)；反向区间没有可拖动的范围", min, max)
+	}
+	if step > max-min {
+		return fail(CodePropsInvalid, "Slider 的 step(%d) 大于区间宽度 %d；这样滑块只剩一个位置", step, max-min)
+	}
+	if n, ok := toInt(props["value"]); ok && props["value"] != nil && (n < min || n > max) {
+		return fail(CodePropsInvalid, "Slider 的 value(%d) 不在 %d-%d 之内；越界值会被浏览器静默夹到边界，读者看到的数字就不是你声明的那个", n, min, max)
 	}
 	return nil
 }

@@ -10,7 +10,7 @@
 // 本脚本做四件事：
 //   ① 逐条跑共享 fixture：expect/code 必须两端一致；`build:"cycle"` 的用例两端各构造一次
 //      自引用（JSON 写不出环）。
-//   ② registry 不变量（16 个原语 × 6 个必需字段 + fallback/a11y 走 t()）。
+//   ② registry 不变量（24 个原语 × 6 个必需字段 + fallback/a11y 走 t()）。
 //   ③ **渲染层事实**：a11y 声明真的被 BlockTree 的展开路径消费（role / aria-label /
 //      aria-level / data-a11y），且 `render` 里没有第二套手写 role（2026-12 复核 B3）。
 //   ④ 用 esbuild 打包 blockSpec-test.ts，`node --test` 跑 fixture 覆盖不到的边界。
@@ -122,7 +122,7 @@ try {
     if (r.ok) for (const n of r.nodes) collect(n, types)
   }
   for (const t of spec.BLOCK_TYPE_NAMES) assert.ok(types.has(t), `accept fixture 缺类型 ${t}`)
-  ok(`覆盖度：${fixtures.length} 条（${accepts.length} accept / ${rejects.length} reject），8 个错误码 + 16 个原语都有用例`)
+  ok(`覆盖度：${fixtures.length} 条（${accepts.length} accept / ${rejects.length} reject），8 个错误码 + 24 个原语都有用例`)
 } catch (e) {
   bad(`覆盖度：${e.message}`)
 }
@@ -164,7 +164,7 @@ try {
 // a11y 的口径（2026-12 复核 B3）：每块**声明** role + 可访问名，但正文块（Text）
 // 刻意返回 `{}`（role="generic" 会打断读屏节奏）。所以这里不再要求「每块必须有 role」，
 // 而是要求「声明 → DOM 属性」这条链可展开且一致（`a11yProps` 是唯一展开点）。
-console.log('\n注册表：src/components/blocks/registry.ts（16 个原语 × 6 个必需字段 + a11y 展开）')
+console.log('\n注册表：src/components/blocks/registry.ts（24 个原语 × 6 个必需字段 + a11y 展开）')
 
 // 探针模块：registry + a11y 展开 + 真 i18n（zh/en）+ react-dom/server，**同一个** React
 // 实例（否则 HostLangProvider 的 context 与渲染器不是一个 —— 见 test-host-seams.mjs）。
@@ -255,9 +255,18 @@ const VALID = {
   Image: { src: 'https://example.com/x.png', alt: 'pic' },
   Tab: { label: 'A' },
   Progress: { value: 42 },
+  // ── S3：8 个交互原语（label 是 a11y 硬要求，所以除 Radio 外都必填）──────────────
+  Button: { label: 'Retry', action: 'retry' },
+  Input: { label: 'Name', name: 'who' },
+  Textarea: { label: 'Notes', name: 'notes' },
+  Select: { label: 'Pick', name: 'pick', options: [['a', 'A']] },
+  Checkbox: { label: 'Agree', name: 'agree' },
+  Radio: { label: 'Group', name: 'level', options: [['a', 'A'], ['b', 'B']] },
+  Slider: { label: 'Level', name: 'level' },
+  Switch: { label: 'On', name: 'on' },
 }
 try {
-  assert.equal(BLOCK_REGISTRY.size, 16, `registry 必须恰好 16 个原语（现在 ${BLOCK_REGISTRY.size}）`)
+  assert.equal(BLOCK_REGISTRY.size, 24, `registry 必须恰好 24 个原语（现在 ${BLOCK_REGISTRY.size}）`)
   const names = [...BLOCK_REGISTRY.keys()].sort()
   assert.deepEqual(names, [...spec.BLOCK_TYPE_NAMES].sort(), 'registry 与 blockSpec 的词表必须一致（多一个少一个都是漂移）')
   for (const [type, e] of BLOCK_REGISTRY) {
@@ -290,7 +299,35 @@ try {
     if (type === 'Table') assert.equal(e.validate({ rows: [] })?.code, 'props_invalid', 'Table 缺 cols 必须拒绝')
     assert.equal(e.validate(VALID[type] ?? {}), null, `${type}: 合法 props 必须通过`)
   }
-  ok('16 个原语全部有 {type, description, props, validate, a11y(声明), fallback(非空、已翻译), render}')
+  ok('24 个原语全部有 {type, description, props, validate, a11y(声明), fallback(非空、已翻译), render}')
+
+  // ── S3：交互原语的必填 / 形状 / 跨字段规则 ────────────────────────────────────
+  //
+  // 共享 fixture 已经两端各钉一次（testdata/blocks/4xx-*），这里补的是**registry 暴露的
+  // 入口**（渲染层的逐块降级就靠 `validateBlockNode`）：它必须与工具侧报同一个码，否则
+  // 「工具收了、屏幕上 fallback」这类漂移没人会发现。
+  const NODE = (type, props) => ({ type, props, children: [] })
+  const badNode = (type, props) => spec.validateBlockNode(NODE(type, props))?.code
+  assert.equal(badNode('Button', { label: 'x' }), 'props_invalid', 'Button 缺 action 必须拒绝（没有动作的按钮按下去只能凭空造一个 id）')
+  assert.equal(badNode('Button', { label: 'x', action: 'Retry!' }), 'props_invalid', 'action 形状非法必须拒绝（大写/标点不是动作 id）')
+  assert.equal(badNode('Button', { label: 'x', action: 'go', submit: 'collect', payload: { a: 1 } }), 'props_invalid', 'collect 不接受 payload（会被静默丢掉）')
+  assert.equal(badNode('Select', { label: 'x', options: [] }), 'props_invalid', 'Select 空选项必须拒绝（下拉里什么都没有）')
+  assert.equal(badNode('Radio', { label: 'x', options: [['a', 'A'], ['b', 'B']] }), 'props_invalid', 'Radio 缺 name 必须拒绝（没有组名 = N 个独立复选框）')
+  assert.equal(badNode('Slider', { label: 'x', min: 10, max: 5 }), 'props_invalid', 'Slider 反向区间必须拒绝')
+  assert.equal(badNode('Slider', { label: 'x', min: 0, max: 10, value: 11 }), 'props_invalid', 'Slider 越界值必须拒绝（浏览器会静默夹到边界）')
+  // 树级：collect 而树里一个 name 都没有 → 按下去只能发 {}。
+  const lonelyCollect = spec.validateRenderUiArgs({
+    version: 1,
+    blocks: [['Card', {}, ['Button', { label: '提交', action: 'submit-form', submit: 'collect' }]]],
+  })
+  assert.equal(lonelyCollect.ok, false, 'collect 但树里没有 name 必须拒绝')
+  assert.equal(lonelyCollect.code, 'props_invalid', `错误码应为 props_invalid，实际 ${lonelyCollect.code}`)
+  const withName = spec.validateRenderUiArgs({
+    version: 1,
+    blocks: [['Card', {}, ['Input', { label: '名字', name: 'who' }], ['Button', { label: '提交', action: 'submit-form', submit: 'collect' }]]],
+  })
+  assert.equal(withName.ok, true, `有 name 的输入时 collect 必须通过（${withName.message ?? ''}）`)
+  ok('S3：Button/Select/Radio/Slider 的必填·形状·跨字段规则与 collect 树级规则都拒绝得干净')
 } catch (e) {
   bad(`registry 不变量：${e.message}`)
 }
@@ -322,6 +359,15 @@ try {
     Tabs: { type: 'Tabs', props: {}, children: [] },
     Tab: { type: 'Tab', props: { label: 'A' }, children: [] },
     Progress: { type: 'Progress', props: { value: 42 }, children: [] },
+    // ── S3：交互原语的块根都是 wrapper，语义在控件自己身上（见 registry 的注释）──
+    Button: { type: 'Button', props: { label: 'Retry', action: 'retry' }, children: [] },
+    Input: { type: 'Input', props: { label: 'Name', name: 'who', value: 'a' }, children: [] },
+    Textarea: { type: 'Textarea', props: { label: 'Notes', name: 'notes' }, children: [] },
+    Select: { type: 'Select', props: { label: 'Pick', name: 'pick', options: [['a', 'A']] }, children: [] },
+    Checkbox: { type: 'Checkbox', props: { label: 'Agree', name: 'agree' }, children: [] },
+    Radio: { type: 'Radio', props: { label: 'Choice', name: 'pick', options: [['a', 'A'], ['b', 'B']] }, children: [] },
+    Slider: { type: 'Slider', props: { label: 'Level', name: 'level' }, children: [] },
+    Switch: { type: 'Switch', props: { label: 'Enable', name: 'enable' }, children: [] },
   }
   const rootTag = (html) => html.slice(0, html.indexOf('>') + 1)
   for (const [type, node] of Object.entries(NODES)) {
@@ -331,7 +377,7 @@ try {
     if (a.role) assert.ok(tag.includes(`role="${a.role}"`), `${type}: 块根缺少 role="${a.role}": ${tag}`)
     else assert.ok(!tag.includes('role='), `${type}: 刻意无角色却出现了 role: ${tag}`)
   }
-  ok('16 个原语的声明都被展开到块根（role 与 data-a11y 一致）')
+  ok('24 个原语的声明都被展开到块根（role 与 data-a11y 一致）')
 
   // Text：正文块**刻意**没有 role（role="generic" 会打断读屏节奏），必须显式宣告。
   const textTag = rootTag(probe.renderBlock('Text', NODES.Text, tZh, { body: '一段正文' }))
@@ -387,7 +433,7 @@ try {
     const fb = BLOCK_REGISTRY.get(type).fallback(type === 'KeyValue' ? { items: [['a', 'b']] } : {}, tEn)
     assert.ok(!CJK.test(fb), `${type}: en locale 下 fallback 还有中文: ${fb}`)
   }
-  ok('en locale：16 个原语的 DOM 与 fallback 都不含中文')
+  ok('en locale：24 个原语的 DOM 与 fallback 都不含中文')
 
   // 反向钉子：a11y 换成空声明后**块根**不得再有 role/aria-* ⇒ render 没有手写第二套。
   //

@@ -106,10 +106,12 @@ func TestErrorsAreTeachable(t *testing.T) {
 		wants []string
 	}{
 		{
-			name:  "未知类型只报那一个类型 + S2 词表与预设名",
+			// S3 起词表里已经**没有**「以后再做」的类型：24 个原语全在，所以文案不再提
+			// 「交互原语在 S3」，而是把 24 个名字 + 4 个预设全列出来（模型能一次改对）。
+			name:  "未知类型只报那一个类型 + 24 个原语 + 4 个预设名",
 			args:  `{"version":1,"blocks":[["Chart",{}]]}`,
 			code:  CodeUnknownType,
-			wants: []string{"Chart", "Card", "KeyValue", "KpiCard", "S3"},
+			wants: []string{"Chart", "Card", "KeyValue", "KpiCard", "Button", "Input", "Switch"},
 		},
 		{
 			name:  "容器子类型错误精确到「谁只接受什么、收到什么」",
@@ -145,6 +147,29 @@ func TestErrorsAreTeachable(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestButtonPayloadBoundary Button.payload 的 2 KB 上限是**精确边界**（2048 过 / 2049 拒）。
+//
+// 为什么单独钉：这个值直接复用协议 §2 的 value 上限（`WIDGET_VALUE_MAX_BYTES`）。只测
+// 「大一点会拒」包不住它漂移（2100 也满足「会拒」），而漂 1 字节 = 一条本可以发出去的动作
+// 在读者点下去时被拒。口径与 TS 的 BLOCK_PAYLOAD_MAX_BYTES 同一条（两头都量 canonicalJson）。
+func TestButtonPayloadBoundary(t *testing.T) {
+	mk := func(n int) string {
+		// {"blob":"…"} = 9 + n + 2 字节；n=2037 → 2048（通过），n=2038 → 2049（拒绝）。
+		return `{"version":1,"blocks":[["Button",{"label":"go","action":"go","payload":{"blob":"` +
+			strings.Repeat("x", n) + `"}}]]}`
+	}
+	if err := NewTool().ValidParams(context.Background(), name, mk(2037)); err != nil {
+		t.Fatalf("chunks 恰好 2048 字节必须通过：%v", err)
+	}
+	err := NewTool().ValidParams(context.Background(), name, mk(2038))
+	if err == nil {
+		t.Fatal("payload 2049 字节必须拒绝")
+	}
+	if got := CodeOf(err); got != CodePropsInvalid {
+		t.Fatalf("错误码 %q，want %q: %v", got, CodePropsInvalid, err)
 	}
 }
 
