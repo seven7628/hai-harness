@@ -2115,6 +2115,7 @@ const zh: Record<string, string> = {
   'md.htmlReveal': '在访达中打开',
   'md.htmlPreviewAction': '预览',
   'md.htmlOpenBrowserBtn': '在浏览器打开',
+  'md.htmlSuspended': '预览已离开视口，滚回来自动恢复',
   // ===== 内联 HTML / 锚点 / 本地图（markdown 渲染增强）=====
   'md.alertNote': '注意',
   'md.alertTip': '提示',
@@ -4709,6 +4710,7 @@ const en: Record<string, string> = {
   'md.htmlReveal': 'Reveal in Finder',
   'md.htmlPreviewAction': 'Preview',
   'md.htmlOpenBrowserBtn': 'Open in browser',
+  'md.htmlSuspended': 'Preview parked offscreen; it comes back when you scroll here',
   // ===== Inline HTML / anchors / local images (markdown render extras) =====
   'md.alertNote': 'Note',
   'md.alertTip': 'Tip',

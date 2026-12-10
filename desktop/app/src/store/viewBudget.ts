@@ -634,3 +634,297 @@ export function planBudget(opts: {
   plan.remaining = total
   return plan
 }
+// ————————————————————————————————————————————————————————————————————————————
+// live iframe 预算（R2/R3，2026-12 · 20-perf §3）
+//
+// ## 为什么另开一账
+//
+// 上面的 `roughSize` 量的是**我们的数据**：字符串 / 数字 / 对象。而 ```html 围栏的实时
+// 预览是一个**真浏览上下文**（`sandbox="allow-scripts"`，opaque origin ⇒ OOPIF，独立
+// 渲染进程）：文档解析、样式解析、JS 上下文、compositor 图层全不在 `blocks` 这个维度里，
+// 也不在 `roughSize` 的遍历里。一个会话里几十个 widget 时，它能一直涨而 `[budget]` 那行
+// 一个字都不变 —— 这正是 20-perf §2.2 的 P1。
+//
+// ## 两道闸（缺一不可）
+//
+//   ① **数量上限**：每会话最多 `LIVE_FRAME_CAP` 个挂载的 frame。超了不拒绝新块，而是
+//      **卸掉离屏最远的那几个**（见 `planFrameBudget`）。
+//   ② **离屏卸载**：距视口 > `FRAME_FAR_SCREENS` 屏、且不在 hover/焦点内 → 卸成占位，
+//      占位高度 = 卸载前实测高度（不塌陷、滚动位置不动）。回到 `FRAME_NEAR_SCREENS`
+//      屏以内 → 重新挂载（`IntersectionObserver` 的 rootMargin 也是这个数，提前一屏唤醒，
+//      避免滚到眼前才白屏）。
+//
+// **屏内永不被卸载**：即使 `屏内数 > 上限`，也只卸离屏的 —— 用户眼前的 widget 不能凭空
+// 变成一块占位（那比多占几 MB 难解释得多）。所以上限是「离屏常驻数」的硬上限，不是
+// 「总挂载数」的硬上限；总挂载数 = min(1 屏内的块数 + 上限, 实际块数)。
+// （1 屏内的块必须挂 —— 那就是「滚到眼前不能是白板」；见 planFrameBudget 的死区说明。）
+// ————————————————————————————————————————————————————————————————————————————
+
+/** 每会话（= 每个渲染根里）最多同时挂载几个 live frame。 */
+export const LIVE_FRAME_CAP = 6
+
+/** 距视口超过这么多屏 → 允许卸载。 */
+export const FRAME_FAR_SCREENS = 2
+
+/** 回到视口这么多屏以内 → 重新挂载（`IntersectionObserver.rootMargin` 用同一个数）。 */
+export const FRAME_NEAR_SCREENS = 1
+
+/** 每个 live frame 的**固定开销**估算（字节）。
+ *
+ *  假设（写清楚，因为这是个估算不是实测）：`srcdoc` 字符串之外，一个 opacity origin 的
+ *  iframe 还要付出 —— 文档树 + 样式表解析结果 + JS 上下文 + OOPIF 渲染进程基线。
+ *  Chromium 空 iframe 的进程基线约 2–3 MB，带脚本/样式的 widget 实测 4–8 MB；
+ *  这里取**保守下限 4 MB**：宁可低估（只影响 `[budget]` 那行的可见性），也不虚报。
+ *
+ *  口径与 `roughSize` 一致的部分：`srcdoc` 按 **2 字节/字符**（UTF-16）计价，和
+ *  `roughSize` 对字符串的算法同一个假设，所以同一份 HTML 在「数据账」和「frame 账」
+ *  里读数是可比的（frame 账 = 数据账 + 4 MB × 帧数）。 */
+export const FRAME_OVERHEAD_BYTES = 4 * 1024 * 1024
+
+/** 一个 frame 的估算字节：srcdoc 字符数 × 2 + 固定开销（见上）。 */
+export function frameEstimateBytes(docChars: number): number {
+  return Math.max(0, docChars) * 2 + FRAME_OVERHEAD_BYTES
+}
+
+/** 与视口最近边的像素距离；相交（含刚好压边）= 0。 */
+export function frameDistance(
+  rect: { top: number; bottom: number },
+  viewTop: number,
+  viewBottom: number,
+): number {
+  if (rect.bottom < viewTop) return viewTop - rect.bottom
+  if (rect.top > viewBottom) return rect.top - viewBottom
+  return 0
+}
+
+/** 决策输入：一个**已注册**的 frame 此刻的处境（全部由调用方量好后传进来）。 */
+export type FrameSlot = {
+  id: string
+  /** 此刻是否挂着 iframe（占位态 = false）。 */
+  live: boolean
+  /** 与视口最近边的距离（px）；与视口相交 = 0。`measurable=false` 时无意义。 */
+  distance: number
+  /**
+   * 有没有可用的布局矩形（宽高都 > 0）。
+   * false = 这块在**不可见的 tab / 折叠容器**里（`display:none` → rect 全 0）：
+   * 既不能按距离判「远」，也不能指望它马上能看见 —— 相机不可用，就别开枪。
+   */
+  measurable: boolean
+  /** 指针停在这块预览上（探针点亮或 CSS :hover）。 */
+  hovered?: boolean
+  /** 键盘焦点在这块里（含 iframe 元素自身）。 */
+  focused?: boolean
+}
+
+export type FramePlan = {
+  /** 需要重新挂载的 id（回到近处，或被指针/键盘按住）。 */
+  resume: string[]
+  /** 需要卸成占位的 id（离屏最远的一批）。 */
+  suspend: string[]
+}
+
+/** 帧预算决策（纯函数，无 DOM）。
+ *
+ *  ## 两条规则 + 一个死区（死区是防「拉锯」的，不是审美）
+ *
+ *    ① **离屏 > `FRAME_FAR_SCREENS` 屏 → 无条件卸**（与上限无关）。屏外的 widget 挂着
+ *       的唯一后果是进程一直涨，没有可见收益。
+ *    ② **上限**：live 数 > `cap` 时，继续卸「离屏 > `FRAME_NEAR_SCREENS` 屏」的，
+ *       从最远到最近，卸到不超上限为止。
+ *
+ *  `FRAME_NEAR_SCREENS` 同时是 **resume 门槛**（`distance <= 1 屏` 必挂），而 ② 的候选
+ *  是 `distance > 1 屏` —— 两个谓词是彼此的补集，**没有重叠**。这不是巧合：
+ *  如果上限能卸「1 屏内」的、resume 又把它要回来，一次滚动里同一块会反复 挂/卸，
+ *  每卸一次就重载一个文档（用户看到的是 widget 在闪烁），比多占几 MB 糟得多。
+ *
+ *  ## 不变式（e2e + 单测都钉着）
+ *
+ *  · **屏内（与视口相交）永不在候选里** ⇒ 「屏内数 > 上限」的结果是「不卸」，不是「卸屏内」。
+ *  · 指针停着（hover）或焦点在里面（含焦点进了子文档、父文档 activeElement 是 iframe）
+ *    的块也不卸 —— 那正是「用户正在用」。
+ *  · resume 先于 suspend 算：滚回来必须马上还回来（1 屏内 / 被按住）。
+ *  · `screenPx <= 0`（首帧 / 隐藏窗口 / 量不到屏高）→ 不做任何决策：阈值会退化成 0，
+ *    把「屏内」误判成「离屏最远」。宁可这一帧不省内存。
+ */
+export function planFrameBudget(
+  slots: readonly FrameSlot[],
+  opts: { screenPx: number; cap?: number },
+): FramePlan {
+  const plan: FramePlan = { resume: [], suspend: [] }
+  const screen = opts.screenPx
+  const cap = opts.cap ?? LIVE_FRAME_CAP
+  if (!(screen > 0)) return plan
+  const nearPx = FRAME_NEAR_SCREENS * screen
+  const farPx = FRAME_FAR_SCREENS * screen
+  /** 「用户正在用」= 指针停在上面，或者焦点在近处的这块里。
+   *
+   *  焦点为什么要加「近处」：点一下 widget 就把它变成 `document.activeElement`，而且
+   *  这个焦点**不会自己走开** —— 用户接着往下滚三屏，它还挂着。把远处也算「正在用」，
+   *  结果是「点过一次的 widget 永远不卸」，上限就形同虚设。浏览器在 Tab 到新目标时会
+   *  把目标滚进视野，所以「焦点在远处」只可能是用户已经离开了它。 */
+  const pinned = (s: FrameSlot) =>
+    Boolean(s.hovered) || Boolean(s.focused && s.measurable && s.distance <= nearPx)
+  /** 不可量的（`display:none` 的 tab / 折叠容器）当作「看不见」，排在所有可量的之外。 */
+  const rank = (s: FrameSlot) => (s.measurable ? s.distance : Number.MAX_SAFE_INTEGER)
+
+  const live = new Set<string>()
+  for (const s of slots) {
+    if (s.live) {
+      live.add(s.id)
+      continue
+    }
+    // 不可量的不主动 resume：等它可见时 IO / 滚动会再来一次。
+    if (pinned(s) || (s.measurable && s.distance <= nearPx)) {
+      plan.resume.push(s.id)
+      live.add(s.id)
+    }
+  }
+
+  const suspended = new Set<string>()
+  const take = (s: FrameSlot) => {
+    if (!live.has(s.id) || suspended.has(s.id)) return
+    plan.suspend.push(s.id)
+    live.delete(s.id)
+    suspended.add(s.id)
+  }
+
+  // ① 离屏 > 2 屏：无条件卸（长会话不再堆浏览上下文的主闸）。
+  const offscreen = slots.filter((s) => s.live && !pinned(s))
+  const byFar = offscreen
+    .filter((s) => !s.measurable || s.distance > farPx)
+    .sort((a, b) => rank(b) - rank(a))
+  for (const s of byFar) take(s)
+
+  // ② 还超上限 → 继续卸离屏（> 1 屏，与 resume 门槛互补）的，从最远到最近。
+  if (live.size > cap) {
+    const byNear = offscreen
+      .filter((s) => !s.measurable || s.distance > nearPx)
+      .sort((a, b) => rank(b) - rank(a))
+    for (const s of byNear) {
+      if (live.size <= cap) break
+      take(s)
+    }
+  }
+  return plan
+}
+
+/** 一个已注册 frame 的宿主接口（由组件实现：只有它知道自己的矩形/焦点/高度）。 */
+export type FrameHost = {
+  id: string
+  /** 组件根元素矩形（null = 还没挂上）。 */
+  rect: () => { top: number; bottom: number; width: number; height: number } | null
+  hovered: () => boolean
+  focused: () => boolean
+  /** 此刻是否挂着 iframe。 */
+  live: () => boolean
+  /** **占位高度**（px）：优先取当前 iframe 实测高度，退到上一次实测值；0 = 从没量到过。 */
+  height: () => number
+  /** srcdoc 字符数（计量口径见 `frameEstimateBytes`）。 */
+  docChars: () => number
+  /** 卸成占位；入参是**卸载前实测高度**，组件必须把它原样用作占位高度。 */
+  suspend: (heightPx: number) => void
+  resume: () => void
+}
+
+/** 已注册的 frame（模块级单例：每视图的组件实例注册进来，滚动时统一决策一次）。 */
+const frameHosts = new Map<string, FrameHost>()
+let frameSeq = 0
+
+/** 新 frame 的稳定 id（组件挂载时取一次）。 */
+export function newFrameId(): string {
+  return `frame-${++frameSeq}`
+}
+
+let frameWired = false
+function ensureFrameWiring(): void {
+  if (frameWired || typeof window === 'undefined') return
+  frameWired = true
+  // capture: true —— 会话是**内层容器**在滚（.narrative），window 上的冒泡监听收不到。
+  window.addEventListener('scroll', scheduleFrameBudget, { capture: true, passive: true })
+  window.addEventListener('resize', scheduleFrameBudget, { passive: true })
+}
+
+let frameScheduled = 0
+/** 下一帧统一决策一次（滚动会连发几十条事件，每个都全量量一遍没必要）。 */
+export function scheduleFrameBudget(): void {
+  if (frameScheduled) return
+  const run = () => {
+    frameScheduled = 0
+    runFrameBudget()
+  }
+  if (typeof requestAnimationFrame === 'function') {
+    frameScheduled = requestAnimationFrame(run) as unknown as number
+  } else if (typeof setTimeout === 'function') {
+    // 非浏览器（单测）：不排队；否则测试进程会吊着一个 timer。
+    return
+  }
+}
+
+/** 注册一个 live frame，返回注销函数（组件卸载时调用）。 */
+export function registerLiveFrame(host: FrameHost): () => void {
+  frameHosts.set(host.id, host)
+  ensureFrameWiring()
+  scheduleFrameBudget()
+  return () => {
+    // 只注销**自己这一份**：id 复用（理论上）不能让新实例被旧实例的清理顺手删掉。
+    if (frameHosts.get(host.id) === host) frameHosts.delete(host.id)
+  }
+}
+
+/** 决策一次：量所有已注册 frame → `planFrameBudget` → 执行。 */
+export function runFrameBudget(): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+  // 后台 tab：rect 不可信（Chromium 会暂停布局/绘制），且没人看 —— 不做决策。
+  if (document.visibilityState === 'hidden') return
+  if (frameHosts.size === 0) return
+  const screenPx = window.innerHeight || 0
+  if (!(screenPx > 0)) return
+  const viewBottom = screenPx
+  const slots: FrameSlot[] = []
+  for (const h of frameHosts.values()) {
+    const r = h.rect()
+    const measurable = !!r && r.width > 0 && r.height > 0
+    slots.push({
+      id: h.id,
+      live: h.live(),
+      measurable,
+      distance: measurable ? frameDistance(r, 0, viewBottom) : 0,
+      hovered: h.hovered(),
+      focused: h.focused(),
+    })
+  }
+  const plan = planFrameBudget(slots, { screenPx })
+  for (const id of plan.resume) frameHosts.get(id)?.resume()
+  for (const id of plan.suspend) {
+    const h = frameHosts.get(id)
+    if (!h) continue
+    const px = h.height()
+    // 从没量到高度 → 卸了就是一个 0 高占位，版面会塌、滚动位置会跳。
+    // 宁可多留一个 frame，也不制造「内容凭空消失」。
+    if (!(px > 0)) continue
+    h.suspend(px)
+  }
+}
+
+/** 计量快照（R3）：live 数 / 注册总数 / 估算字节。 */
+export function frameBudgetStats(): { live: number; mounted: number; bytes: number } {
+  let live = 0
+  let bytes = 0
+  for (const h of frameHosts.values()) {
+    if (!h.live()) continue
+    live++
+    bytes += frameEstimateBytes(h.docChars())
+  }
+  return { live, mounted: frameHosts.size, bytes }
+}
+
+/** `[budget]` 那行里的一段：`frames 6/10 24.0MB`（live/注册数 + 估算）。 */
+export function frameBudgetLine(): string {
+  const s = frameBudgetStats()
+  return `frames ${s.live}/${s.mounted} ${(s.bytes / 1048576).toFixed(1)}MB`
+}
+
+/** 测试用：清空注册表（不影响监听器；监听器本身是幂等的）。 */
+export function resetFrameBudgetForTests(): void {
+  frameHosts.clear()
+}

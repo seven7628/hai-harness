@@ -125,6 +125,7 @@
     "e2e:markdown": "node e2e/verify_markdown_render.mjs",
     "e2e:markdown-html": "node e2e/verify_markdown_html.mjs",
     "e2e:md-file-modes": "node e2e/verify_md_file_modes.mjs",
+    "e2e:frame-cap": "node e2e/verify_frame_cap.mjs",
     "e2e:html-preview": "node e2e/verify_html_preview_chrome.mjs",
     "test:trace-parity": "node scripts/test-trace-parity.mjs",
     "test:csv": "node scripts/test-csv.mjs",
