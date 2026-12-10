@@ -189,6 +189,21 @@ async function main() {
     await page.waitForTimeout(700) // rAF 决策 + 挂/卸 + 新文档首帧
   }
 
+  // 等版面高度稳定再取基线：探针把**实测高度**异步报上来，若基线记的是 CSS 兜底版本，
+  // 后面「文档总高不变」会假红（实测 4014 vs 4176 —— 差的是一个 frame 的真实高度）。
+  // 判据是连续两次采样相等，不是定时器。
+  async function settleHeight () {
+    let prev = -1
+    for (let i = 0; i < 60; i++) {
+      const h = await page.evaluate(() => (document.scrollingElement || document.body).scrollHeight)
+      if (h === prev) return h
+      prev = h
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+    }
+    return prev
+  }
+  await settleHeight()
+
   // ---- ① 初始：10 块都渲染，但只有 ≤ CAP 个 live ----
   const a = await snap()
   assert(a.rows.length === BLOCKS, `10 个 html 块都渲染了（实际 ${a.rows.length}）`)
@@ -291,9 +306,13 @@ async function main() {
 
   await browser.close()
   console.log(`\n✅ frame cap：${pass} 条断言全通过（上限 ${CAP}）`)
+  // 必须**主动**收尾：vite 子进程会让事件循环一直活着，`process.on('exit')` 永远等不到 ——
+  // 表现就是「全部断言通过，但脚本不退出」，在聚合跑里被当成卡死（实测挂 11 分钟）。
+  cleanup()
 }
 
 main().catch((e) => {
   console.error('\n❌ ' + (e?.stack || e))
   process.exitCode = 1
+  cleanup()
 })
