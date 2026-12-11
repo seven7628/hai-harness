@@ -17,10 +17,15 @@ import (
 // 允许平台差异：断言的是「脏目录覆盖了改动所在的目录」，不是事件条数或事件类型 ——
 // kqueue（darwin）与 inotify（linux）对一次写入报的事件数并不相同。
 
-// waitFor 轮询等待条件成立（上限 2s，§8.3.5 的测试口径）。
+// waitFor 轮询等待条件成立（上限 10s，§8.3.5 的测试口径）。
+//
+// 死线从 2s 放宽到 10s（2026-12）：条件本身是「inotify/kqueue 把事件送到」，而 CI 上
+// `go test` 同时跑 9 个包、runner 又只有 2 核，事件排队一两秒是常态 —— 2s 死线会把
+// 「机器慢」报成「检测器坏了」（2026-12-11 的 main 连红两次，同一提交第三次全绿）。
+// 放宽只影响失败诊断的等待时长，不改变任何断言：条件不成立仍然失败，只是给它足够时间。
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
