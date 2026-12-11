@@ -156,8 +156,8 @@ Helpers:
   256 KiB of JSON and the whole store to 1 MiB; exceeding either fails the call. Use
   store(key, undefined) to delete a key. Writes are kept only when the script finishes
   successfully - a failed script discards all of its writes.
-- await searchTools(query) and await describeTool(name) find tools not listed below
-  (searchTools takes {limit, namespace, exact}). Hits carry both "name" and
+- await searchTools(query) and await describeTool(name) find tools not listed below.
+  query is a string, opts go 2nd: {limit, namespace, exact}. Hits carry both "name" and
   "canonical_name"; either works in tools[...]. Both are async - an un-awaited call just
   hands you a Promise.
 

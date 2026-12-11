@@ -456,6 +456,79 @@ func TestHostOpSearchAndDescribe(t *testing.T) {
 	}
 }
 
+// TestScaffoldSearchHelpersTeachArgOrder 2026-12 报障的回归钉子：脚本里写
+// searchTools({query:"…"})（或被描述里的 "takes {limit, namespace, exact}" 带偏）只拿到
+// 一句 "query must be a string" —— 没回显收到什么、没给正确写法，模型当轮无法自纠。
+//
+// 现在要求：① 回显实参类型；② 给出正确调用（query 是第一位、opts 是第二位）；
+// ③ 合法调用完全不受影响（改错误文案不能顺手改行为）。
+func TestScaffoldSearchHelpersTeachArgOrder(t *testing.T) {
+	requireNode(t)
+	nsTool := &nsReadFileStub{readFileStub: *newReadFileStub()}
+	b, _ := newOpBridge(t, nsTool)
+	e := execproc.New(nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := e.ExecuteScript(ctx, execproc.ScriptOpts{
+		Timeout:  20 * time.Second,
+		Scaffold: scaffoldSource,
+		Init:     json.RawMessage(`{"tools":[],"store":{}}`),
+		Script: `
+const got = [];
+const catchIt = async (fn) => { try { await fn(); } catch (e) { got.push(String((e && e.message) || e)); } };
+await catchIt(() => searchTools({ query: "lens" }));
+await catchIt(() => searchTools());
+await catchIt(() => describeTool());
+const hits = await searchTools("read", { limit: 2 });
+text(JSON.stringify({ got: got, hits: hits.length }));
+return "";
+`,
+		OnCall: func(cctx context.Context, c execproc.ScriptCall) execproc.ScriptResult {
+			if op, ok := reservedOp(c.Name); ok {
+				return b.hostOp(cctx, op, c.Args)
+			}
+			return execproc.ScriptResult{IsError: true, Value: jsonText("unexpected tool call: " + c.Name)}
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteScript: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("脚本没跑完: exit=%d text=%q", res.ExitCode, res.Text)
+	}
+	lines := strings.Split(strings.TrimSpace(res.Text), "\n")
+	var got struct {
+		Got  []string `json:"got"`
+		Hits int      `json:"hits"`
+	}
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &got); err != nil {
+		t.Fatalf("脚本输出不是预期 JSON: %q (err=%v)", res.Text, err)
+	}
+	if len(got.Got) != 3 {
+		t.Fatalf("三次非法调用都该被拒，实际拿到 %d 条: %q", len(got.Got), got.Got)
+	}
+	// ① 传对象：回显类型 + 说明第一位是字符串 + 给正确写法。
+	for _, needle := range []string{"got object", "the search words are the FIRST argument", `searchTools("some words"`} {
+		if !strings.Contains(got.Got[0], needle) {
+			t.Errorf("searchTools({query:…}) 的报错缺 %q：%q", needle, got.Got[0])
+		}
+	}
+	// ② 不传参：说清收到的是 undefined（而不是只说「必须是字符串」）。
+	if !strings.Contains(got.Got[1], "got undefined") {
+		t.Errorf("searchTools() 的报错该回显 got undefined：%q", got.Got[1])
+	}
+	// ③ describeTool 同一口径。
+	for _, needle := range []string{"got undefined", `describeTool("tool_name")`} {
+		if !strings.Contains(got.Got[2], needle) {
+			t.Errorf("describeTool() 的报错缺 %q：%q", needle, got.Got[2])
+		}
+	}
+	// ④ 合法调用照旧（改文案不许改行为）。
+	if got.Hits == 0 {
+		t.Error(`searchTools("read", {limit:2}) 应该检索到工具`)
+	}
+}
+
 func mustJSONBytes(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)

@@ -39,6 +39,10 @@ func TestDescriptionIntroContract(t *testing.T) {
 		{"仅成功脚本保留写入", "Writes are kept only when the script finishes"},
 		{"deferred 现查", "searchTools(query)"},
 		{"helpers 是 async，须 await", "await searchTools(query)"},
+		// 2026-12 报障：旧句 "(searchTools takes {limit, namespace, exact})" 被读成
+		// 「整个参数是一个对象」，脚本里写出 searchTools({query:…})。现在把「query 是
+		// 第一位、options 是第二位」写死，并由下面的 forbidden 挡住旧措辞回潮。
+		{"searchTools 的参数顺序", "opts go 2nd"},
 		// 定位判据（2026-10-24 评测后改写）：codemode 服务的是「不在工具表里的工具」
 		// （典型是 MCP），内置工具必须直调。旧措辞只说「单调用不算脚本」，没有指出去处，
 		// 评测里 MCP 场景的 searchTools 发现率只有 75%（18/24）；新措辞把它抬到
@@ -57,6 +61,8 @@ func TestDescriptionIntroContract(t *testing.T) {
 	forbidden := []string{
 		"no file system", "no filesystem", "no network access", "no network",
 		"cannot access the network", "fully isolated", "sandboxed away",
+		// 2026-12：这句会被读成「searchTools 整个参数是一个对象」（真有人这么写）。
+		"takes {limit",
 	}
 	for _, f := range forbidden {
 		if strings.Contains(strings.ToLower(DESCRIPTION_INTRO), f) {

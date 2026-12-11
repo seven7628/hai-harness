@@ -277,9 +277,18 @@ globalThis.store = async (key, value) => {
 
 // searchTools / describeTool：检索与描述都在宿主侧（目录与 namespace 的 instructions
 // 都在那里）。宿主侧实现的价值是「换检索算法不动沙箱」—— BM25 排在 P2-b。
+//
+// 报错必须**可教**（2026-12 报障：脚本里写 searchTools({query:"…"}) 只拿到一句
+// "query must be a string" —— 既没回显收到了什么，也没给出正确写法，模型当轮无法自纠，
+// 只能再赌一次）。描述侧同源的问题一并改了：那句 "(searchTools takes {limit, namespace,
+// exact})" 容易被读成「整个参数是一个对象」，所以签名统一写成 (query, opts?)，把 string
+// 是第一位、options 是第二位说死。
+const argKind = (v) => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v);
+
 globalThis.searchTools = async (query, options) => {
-  if (typeof query !== 'string') {
-    throw new Error('searchTools(query): query must be a string');
+  if (typeof query !== 'string' || query === '') {
+    throw new Error('searchTools(query, opts?): query must be a non-empty string, got ' + argKind(query) +
+      ' - the search words are the FIRST argument: searchTools("some words", {limit, namespace, exact})');
   }
   // 第二个参数两种形态都认：数字（老写法 searchTools(q, 50)）与对象
   // {limit, namespace, exact}（新写法）。老写法必须继续可用 —— 已写好的脚本不该因为
@@ -298,7 +307,8 @@ globalThis.searchTools = async (query, options) => {
 
 globalThis.describeTool = async (name) => {
   if (typeof name !== 'string' || name === '') {
-    throw new Error('describeTool(name): name must be a non-empty string');
+    throw new Error('describeTool(name): name must be a non-empty string, got ' + argKind(name) +
+      ' - call describeTool("tool_name")');
   }
   return await hostCall(OP_DESCRIBE, { name: name });
 };
