@@ -18,7 +18,7 @@
 // useSyncExternalStore 读。**没有持久化**（协议 §6：不建服务端 widget 状态库，
 // 待发送条与草稿同寿命）。
 import { useSyncExternalStore } from 'react'
-import type { ComponentSpec, WidgetAction } from '../../lib/widgetSpec'
+import { BLOCK_ACTION_KIND, type ComponentSpec, type WidgetAction } from '../../lib/widgetSpec'
 
 /** 一个实例的运行期状态：待发送（在条上等着）/ 已发出（消息块还没回放到）。 */
 export interface WidgetRuntime {
@@ -107,6 +107,22 @@ export function widgetActionSummary(a: WidgetAction, spec?: ComponentSpec, t?: (
   const tr = t ?? ((k: string) => k)
   const data = (a.data && typeof a.data === 'object' ? a.data : {}) as Record<string, unknown>
   const opts = optionsOf(spec)
+
+  // 块树动作（`kind:"block"`，S3）：`data` 是**读者填了哪些控件**的快照（键 = 控件的 `name`），
+  // 与组件的 `option`/`text` 不是同一套语义。这一支必须自己给一句人话：
+  //   · 落到下面的 `widget.fieldsN` 有 0 字段那一侧会返回**动作名**，chip 就变成
+  //     「retry-build · retry-build」（W18 阻塞 B2）——`submit:"own"` 的 payload 可以没有，
+  //     `data` 仍是 `{}`（BlockTree 的 stage 保证字段存在，见那里的注释）；
+  //   · 把 `{}` / 整份 data 摊出来等于让读者读自己刚点的按钮的序列化结果（协议 §7）。
+  // 优先级：`data.label`（回答值总带 label）→ 收集到的字段名 → 中性词。
+  if (a.kind === BLOCK_ACTION_KIND) {
+    if (typeof data.label === 'string' && data.label.trim()) return data.label.trim()
+    const collected = Object.keys(data).filter((k) => data[k] !== undefined && data[k] !== '')
+    if (collected.length) {
+      return tr('widget.blockFieldsN').replace('{n}', String(collected.length)).replace('{names}', collected.join(', '))
+    }
+    return tr('widget.blockSubmitted')
+  }
 
   if (typeof data.text === 'string' && data.text.trim()) return data.text.trim()
 

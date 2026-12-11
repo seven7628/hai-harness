@@ -23,6 +23,8 @@ import {
   validateComponent,
 } from './widgetSpec.ts'
 import type { WidgetErrorCode } from './widgetSpec.ts'
+import { widgetActionSummary } from '../components/widgets/widgetState.ts'
+import { t } from '../i18n.ts'
 
 // ── 造样板的几个小工具（避免每条用例都抄一遍 options）─────────────────────────────
 
@@ -558,4 +560,52 @@ test('encodeWidgetAction：未知 kind 抛错（出站契约，不许发一条�
     () => encodeWidgetAction({ uiId: 'h-1', action: 'submit', kind: 'chips' }),
     /choice \| multi \| confirm \| form \| text \| block/,
   )
+})
+
+// ── 动作摘要（chip）的分支：`kind:"block"` 不许回落成动作名（W18 阻塞 B2）───────────
+//
+// 现场：块树的 `Button(submit:"own")` 没有收集值 → stage 出去的 `data` 是 `{}` →
+// `widgetActionSummary` 走到「0 个字段」那一侧返回**动作名** → chip（前缀 = 动作名）
+// 读成「retry-build · retry-build」。摘要必须是读者看得懂的一句话，且绝不摊原始 JSON。
+test('widgetActionSummary：kind:"block" + 空 data ⇒ 中性词，不是动作名、不含 JSON', () => {
+  const empty = widgetActionSummary({ uiId: 'bt-0a1b2c3d', action: 'retry-build', kind: BLOCK_ACTION_KIND, data: {} }, undefined, t)
+  assert.notEqual(empty, 'retry-build', '摘要不得等于动作名（chip 会读成「retry-build · retry-build」）')
+  assert.equal(empty.includes('{'), false, `摘要不得露原始 JSON：${empty}`)
+  assert.ok(empty.trim(), '摘要不得为空')
+  // 同一支还要接住「连 data 键都没有」的那一份（encodeWidgetAction 对空 payload 不写 data）。
+  const none = widgetActionSummary({ uiId: 'bt-0a1b2c3d', action: 'close', kind: BLOCK_ACTION_KIND }, undefined, t)
+  assert.notEqual(none, 'close')
+  assert.equal(none.includes('{'), false, `摘要不得露原始 JSON：${none}`)
+  assert.equal(empty, none, 'own 按钮的 payload 有没有 data 键都是同一句中性词')
+  // 真实文案：走 i18n 的 key（拼错 key 会原样返回 key 本身），中英两条都在 i18n.ts 里。
+  assert.equal(empty, t('widget.blockSubmitted'))
+  assert.equal(empty, '已提交')
+})
+
+test('widgetActionSummary：kind:"block" 收集到字段 ⇒ 可读形式（字段名，不是 JSON）', () => {
+  const collected = widgetActionSummary(
+    { uiId: 'bt-1', action: 'apply-filter', kind: BLOCK_ACTION_KIND, data: { keyword: '缓存', level: 'p0', limit: 20 } },
+    undefined,
+    t,
+  )
+  assert.equal(collected.includes('{'), false, `摘要不得露原始 JSON：${collected}`)
+  assert.equal(collected, '3 个字段：keyword, level, limit')
+  // `data.label` 优先（回答值总带 label，协议 §2 的 2026-12 裁定）
+  assert.equal(
+    widgetActionSummary({ uiId: 'bt-1', action: 'apply-filter', kind: BLOCK_ACTION_KIND, data: { label: '应用筛选', level: 'p0' } }, undefined, t),
+    '应用筛选',
+  )
+  // 值为空串的键不算「收集到」（与下面 fieldsN 的既有口径一致）
+  assert.equal(
+    widgetActionSummary({ uiId: 'bt-1', action: 'clear', kind: BLOCK_ACTION_KIND, data: { keyword: '' } }, undefined, t),
+    t('widget.blockSubmitted'),
+  )
+})
+
+test('widgetActionSummary：非 block 的动作语义不变（同一次加法不许改动既有分支）', () => {
+  // choice：data.option 是 id，摘要回到标签
+  const spec = { kind: 'choice' as const, question: '选一个', spec: { options: [{ id: 'b', label: '方案 B' }] } }
+  assert.equal(widgetActionSummary({ uiId: 'w-1', action: 'submit', kind: 'choice', data: { option: 'b' } }, spec), '方案 B')
+  // text：回答正文
+  assert.equal(widgetActionSummary({ uiId: 'w-1', action: 'submit', kind: 'text', data: { text: '一段回答' } }), '一段回答')
 })

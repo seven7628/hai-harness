@@ -403,7 +403,7 @@ test('计量：[budget] 那行拿到 frames live/注册数 + 估算 MB（R3）',
   assert.equal(st.live, 2, 'live 只数挂着 iframe 的')
   assert.equal(st.mounted, 3, '注册数含占位态（它们仍然属于本会话）')
   assert.equal(st.bytes, FRAME_OVERHEAD_BYTES * 2 + 2000)
-  assert.match(frameBudgetLine(), /^frames 2\/3 \d+\.\dMB$/, frameBudgetLine())
+  assert.match(frameBudgetLine(), /^frames 2\/3 ≈\d+\.\dMB$/, frameBudgetLine())
   offA()
   assert.equal(frameBudgetStats().mounted, 2, '注销后不再计入')
   resetFrameBudgetForTests()

@@ -489,6 +489,31 @@ try {
   bad(`渲染层 a11y：${e.message}`)
 }
 
+// ── ③b 静态守卫：**只有 Button 出站**（协议 §1 红线）─────────────────────────
+//
+// `stage(...)` 是交互原语里唯一一条「组件 → 待发送条」的出口。7 个输入控件一旦自己调它，
+// 就等于给模型开了一条读者看不见的信道（协议 §1：输入只改本地态、不持久、不回传）。
+// 而这种回归**屏幕上完全正常** —— 只是读者打字时悄悄多发一条消息。所以钉在源码上：
+// 整个文件恰好 1 处 `stage(`，且落在 `ButtonView` 内（行区间判定，够用且不引解析器）。
+console.log('\n静态守卫：只有 Button 出站（interactive.tsx 的 stage( 唯一且在 ButtonView 内）')
+try {
+  const interSrc = readFileSync(join(__dirname, '..', 'src', 'components', 'blocks', 'interactive.tsx'), 'utf8')
+  const interLines = interSrc.split('\n')
+  const hits = interLines.flatMap((l, i) => (l.includes('stage(') ? [i + 1] : []))
+  assert.equal(hits.length, 1, `stage( 必须恰好 1 处（现在 ${hits.length} 处，第 ${hits.join('/')} 行）：输入控件不得自己出站`)
+  const btnLine = interLines.findIndex((l) => /^(export )?function ButtonView\b/.test(l)) + 1
+  assert.ok(btnLine > 0, '找不到 function ButtonView —— 守卫失去锚点（等于没钉）')
+  const nextFnLine = interLines.findIndex((l, i) => i + 1 > btnLine && /^(export )?function \w+/.test(l)) + 1
+  assert.ok(nextFnLine > btnLine, 'ButtonView 之后没有下一个函数 —— 行区间不成立（守卫无法判定归属）')
+  assert.ok(
+    hits[0] > btnLine && hits[0] < nextFnLine,
+    `stage( 在第 ${hits[0]} 行，必须落在 ButtonView 内（第 ${btnLine}–${nextFnLine - 1} 行）`,
+  )
+  ok(`interactive.tsx：stage( 唯一（第 ${hits[0]} 行）且在 ButtonView（第 ${btnLine}–${nextFnLine - 1} 行）内`)
+} catch (e) {
+  bad(`只有 Button 出站：${e.message}`)
+}
+
 // ── ④ 单测 ────────────────────────────────────────────────────────────────────
 console.log('\n单元测试：src/lib/blockSpec-test.ts（node:test）')
 const testOut = join(dir, 'blockSpec-test.cjs')

@@ -610,6 +610,23 @@ export function parsePartialBlockTree(text: string): PartialBlockTree {
   return { ...empty, tailIncomplete: true }
 }
 
+/**
+ * 流式部分解析的结果能不能**点**（W18 阻塞 B1）。
+ *
+ * 为什么不能只看 `streaming`（= `tailIncomplete`）：它只回答「`blocks` 数组里还有没有没写完的
+ * 元组」。最后一个字节的窗口里（`{"version":1,"blocks":[…]` 的收尾括号还没到）数组已经闭了
+ * ⇒ `tailIncomplete === false`、尾部骨架也撤了，但**根对象还没闭合** ⇒ 这份 nodes 仍是一次
+ * 「前缀规范化」的产物，不是终态字节。此时实例 id（`deriveBlockTreeId`）由前缀算出，与闭合后
+ * 那一棵**必然不同** —— 点下去 stage 出去的 `ui_id` 在终态里不存在（chip 找不到实例、去重键
+ * 对不上、回放时那条动作变成孤儿）。
+ *
+ * 所以可交互 = 「这次调用允许点」+「树不再长」+「文本已经是合法 JSON」（`closed`）。三者缺一，
+ * 读者看到的就是一颗能按却不算数的按钮 —— 比 disabled 更糟。
+ */
+export function canInteractPartial(interactive: boolean, r: { streaming: boolean; closed: boolean }): boolean {
+  return interactive && !r.streaming && r.closed
+}
+
 function isCompleteJson(text: string): boolean {
   if (!text.trim()) return false
   try {

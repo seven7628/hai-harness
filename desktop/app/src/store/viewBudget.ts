@@ -918,10 +918,13 @@ export function frameBudgetStats(): { live: number; mounted: number; bytes: numb
   return { live, mounted: frameHosts.size, bytes }
 }
 
-/** `[budget]` 那行里的一段：`frames 6/10 24.0MB`（live/注册数 + 估算）。 */
+/** `[budget]` 那行里的一段：`frames 6/10 ≈24.0MB`（live/注册数 + 估算）。 */
 export function frameBudgetLine(): string {
   const s = frameBudgetStats()
-  return `frames ${s.live}/${s.mounted} ${(s.bytes / 1048576).toFixed(1)}MB`
+  // `≈`：这是**估算**（srcdoc×2 + 4MB/帧，见 frameEstimateBytes 的假设），不是实测占用。
+  // 与同一行里相邻的「估算 13MB」同一个口径 —— 两个数并排出现却不标估算，读者会以为
+  // 差的那 11MB 是漏算。
+  return `frames ${s.live}/${s.mounted} ≈${(s.bytes / 1048576).toFixed(1)}MB`
 }
 
 /** 测试用：清空注册表（不影响监听器；监听器本身是幂等的）。 */

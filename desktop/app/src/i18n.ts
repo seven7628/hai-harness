@@ -2573,6 +2573,10 @@ const zh: Record<string, string> = {
   'widget.reasonPlaceholder': '说明原因（可留空）',
   'widget.reasonAria': '说明原因',
   'widget.fieldsN': '{n} 个字段',
+  // 块树动作的摘要（W18 阻塞 B2）：`submit:"own"` 不收集控件值，data 是 `{}` —— 摘要必须是
+  // 中性词，绝不回落到动作名（否则 chip 读成「retry-build · retry-build」），也不摊原始 JSON。
+  'widget.blockSubmitted': '已提交',
+  'widget.blockFieldsN': '{n} 个字段：{names}',
   // ===== UI 积木（render_ui 块树：S1 的 9 个只读原语）=====
   'blocks.unsupported': '未支持的块：',
   'blocks.raw': '原始声明',
@@ -5130,6 +5134,8 @@ const en: Record<string, string> = {
   'widget.reasonPlaceholder': 'Explain why (optional)',
   'widget.reasonAria': 'Reason',
   'widget.fieldsN': '{n} fields',
+  'widget.blockSubmitted': 'Submitted',
+  'widget.blockFieldsN': '{n} fields: {names}',
   // ===== UI blocks (render_ui block tree: S1 read-only primitives) =====
   'blocks.unsupported': 'Unsupported block: ',
   'blocks.raw': 'raw declaration',

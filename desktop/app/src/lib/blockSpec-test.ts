@@ -13,6 +13,7 @@ import {
   BLOCK_TYPE_NAMES,
   blockSignature,
   blockTypeDef,
+  canInteractPartial,
   expandPresets,
   canonicalJson,
   deriveBlockTreeId,
@@ -317,4 +318,33 @@ test('parsePartialBlockTree：number 读到文本末尾算不完整（12 → 128
   assert.equal(q.nodes.length, 1)
   assert.equal(q.closed, false, '根对象还没闭合')
   assert.equal(q.tailIncomplete, false, 'blocks 数组已闭合 → 尾部没有骨架')
+})
+
+// ── B1（W18 阻塞）：最后一个字节窗口里**不可点** ──────────────────────────────
+//
+// 现场：`{"version":1,"blocks":[…]} ` 的收尾括号还没到 —— 数组已闭 ⇒ `tailIncomplete=false`
+// （骨架撤了、看不出「还在长」），根对象未闭 ⇒ nodes 是前缀规范的产物，实例 id 是临时的。
+// 只按 `streaming` 判的话这颗树是「看起来齐了、能点」，点下去 stage 的 `ui_id` 在终态里
+// 不存在（chip 找不到实例、去重键对不上）。所以判据必须再看 `closed`。
+test('canInteractPartial：数组已闭、根对象未闭 ⇒ 不可交互（B1 的最后一字节窗口）', () => {
+  // 真实的窗口：数组闭合、根对象差一个 `}`。
+  const window = parsePartialBlockTree('{"version":1,"blocks":[["Progress",{"value":42}]]')
+  assert.equal(window.closed, false, '前置：根对象未闭')
+  assert.equal(window.tailIncomplete, false, '前置：这正是「骨架已撤、只按 streaming 判就会放行」的那一帧')
+  assert.equal(window.nodes.length, 1, '前置：已经画出 1 块（所以树看起来是完整的）')
+
+  const asResult = { streaming: window.tailIncomplete, closed: window.closed }
+  assert.equal(canInteractPartial(true, asResult), false, 'closed=false 的 partial 结果必须不可交互')
+
+  // 三条判据各自独立生效（删掉任何一项都要能红）。
+  assert.equal(canInteractPartial(true, { streaming: true, closed: true }), false, '还在长 ⇒ 不可点')
+  assert.equal(canInteractPartial(true, { streaming: false, closed: false }), false, '没闭合 ⇒ 不可点')
+  assert.equal(canInteractPartial(false, { streaming: false, closed: true }), false, '只读面 ⇒ 不可点')
+  // 唯一放行的组合：作用域允许 + 不再长 + 已经是合法 JSON（= 终态的那一份字节）。
+  assert.equal(canInteractPartial(true, { streaming: false, closed: true }), true, '闭合且不再长 ⇒ 可点')
+
+  // 终态（严格路径）走的也是同一个判据：`closed:true` 的那一份必须原样放行。
+  const closed = parsePartialBlockTree('{"version":1,"blocks":[["Progress",{"value":42}]]}')
+  assert.equal(closed.closed, true, '前置：整段文本已是合法 JSON')
+  assert.equal(canInteractPartial(true, { streaming: closed.tailIncomplete, closed: closed.closed }), true)
 })
