@@ -1,0 +1,21 @@
+{
+  "name": "KeyValue.items 形状错 → props_invalid",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "KeyValue 是 S1 的 token 杠杆（吃数据的叶子），形状错了就没有收益只剩噪音",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "KeyValue",
+        {
+          "items": [
+            [
+              "只有一项"
+            ]
+          ]
+        }
+      ]
+    ]
+  }
+}

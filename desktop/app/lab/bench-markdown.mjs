@@ -11,7 +11,7 @@
 //   ③ 旧皮肤（current）做对照 —— 同一个 Markdown 组件，判断这是不是新皮肤独有的账
 //
 // 用法：npx vite --port 5288 & node lab/bench-markdown.mjs [--chunks=200]
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const TOTAL = Number((process.argv.find((a) => a.startsWith('--chunks=')) || '').split('=')[1] || 200)

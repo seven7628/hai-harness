@@ -1,0 +1,16 @@
+{
+  "name": "Tabs 里放字符串子节点（正文）→ children_invalid",
+  "expect": "reject",
+  "code": "children_invalid",
+  "why": "字符串子节点 = 正文，Tabs 只收 Tab。过去两端都 ACCEPT（children:'tabs' 对字符串放行），views.tsx 的 flatMap 把字符串扔掉 —— 模型拿到「成功」，读者看到的是一条空页签条（W15-B2）",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Tabs",
+        {},
+        "正文"
+      ]
+    ]
+  }
+}

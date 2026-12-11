@@ -12,18 +12,32 @@
 //
 // 用法：node lab/probe-frontend-throughput.mjs [事件文件路径]
 import { build } from 'esbuild'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { padEnd, padStart } from './lib/fmt.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const require = createRequire(import.meta.url)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-const EVENTS = process.argv[2] ??
-  '/Users/admin/.go-code/events/Users_admin_workspace_go-code-855c9368/s-1793856293837663000-16.jsonl'
+// 事件文件：argv[2] 或 LAB_EVENTS。**不再硬编码别人机器上的路径**（20-perf.md §2.3
+// 「仪器本身的三个洞」）：缺失/不存在时打印用法并 exit 1 —— ENOENT 堆栈会冒充成探针结论。
+const EVENTS = process.argv[2] || process.env.LAB_EVENTS || ''
+if (!EVENTS) {
+  const self = fileURLToPath(import.meta.url).split('/').pop()
+  console.error(`用法：node lab/${self} <事件文件.jsonl>`)
+  console.error(`  或 LAB_EVENTS=<事件文件.jsonl> node lab/${self}`)
+  console.error('  取一份本机事件：ls ~/.go-code/events/*/*.jsonl | head -1')
+  process.exit(1)
+}
+if (!existsSync(EVENTS)) {
+  console.error(`事件文件不存在：${EVENTS}`)
+  console.error('  取一份本机事件：ls ~/.go-code/events/*/*.jsonl | head -1')
+  process.exit(1)
+}
 const SID = 's-probe'
 const TAIL = Number(process.env.TAIL ?? 4000) // 只回放尾部 N 条（真实长会话的尾部最接近现场）
 
@@ -70,13 +84,13 @@ for (const line of raw.split('\n')) {
   try { all.push(JSON.parse(s)) } catch { /* 半行，跳过 */ }
 }
 const evs = all.slice(-TAIL).filter((e) => e && typeof e.event_type === 'string')
-console.log('事件文件：%s', EVENTS)
-console.log('总事件 %d 条，回放尾部 %d 条', all.length, evs.length)
+console.log(`事件文件：${EVENTS}`)
+console.log(`总事件 ${all.length} 条，回放尾部 ${evs.length} 条`)
 
 // 先把历史铺进去（模拟「打开一个已经有很长历史的会话」）：
 // 用尾部之前的事件按真实顺序回放，让 blocks 长到真实量级。
 const hist = all.slice(0, Math.max(0, all.length - TAIL)).filter((e) => e && typeof e.event_type === 'string')
-console.log('历史事件 %d 条（先铺）', hist.length)
+console.log(`历史事件 ${hist.length} 条（先铺）`)
 
 useAppStore.setState({
   workspace: '/ws', activeSessionId: SID, bridgeStatus: 'running', views: {},
@@ -100,8 +114,7 @@ for (const e of hist) {
 }
 const histMs = Date.now() - t0
 const v0 = st().views[SID]
-console.log('铺历史：%d ms，blocks=%d runNodes=%d turns=%d',
-  histMs, v0?.blocks.length ?? 0, v0?.runNodes.length ?? 0, v0?.turns.length ?? 0)
+console.log(`铺历史：${histMs} ms，blocks=${v0?.blocks.length ?? 0} runNodes=${v0?.runNodes.length ?? 0} turns=${v0?.turns.length ?? 0}`)
 console.log('')
 
 // 回放尾部：每条事件计时，并按 blocks 规模分段统计
@@ -134,17 +147,16 @@ for (let i = 0; i < N; i++) {
 }
 
 console.log('=== 按 blocks 规模分档（尾部回放）===')
-console.log('blocks档   事件数   总耗时ms    平均ms    最大ms')
+console.log(`${padEnd('blocks档', 10)} ${padStart('事件数', 7)} ${padStart('总耗时ms', 11)} ${padStart('平均ms', 9)} ${padStart('最大ms', 8)}`)
 for (const [bk, b] of [...buckets.entries()].sort()) {
-  console.log('%-10s %7d %11.1f %9.3f %8.2f', bk, b.n, b.total, b.total / b.n, b.max)
+  console.log(`${padEnd(bk, 10)} ${padStart(b.n, 7)} ${padStart(b.total.toFixed(1), 11)} ${padStart((b.total / b.n).toFixed(3), 9)} ${padStart(b.max.toFixed(2), 8)}`)
 }
 console.log('')
 console.log('=== 按事件类型 ===')
-console.log('类型                  事件数   总耗时ms    平均ms    最大ms')
+console.log(`${padEnd('类型', 20)} ${padStart('事件数', 7)} ${padStart('总耗时ms', 11)} ${padStart('平均ms', 9)} ${padStart('最大ms', 8)}`)
 for (const [k, v] of [...perType.entries()].sort((a, b) => b[1].total - a[1].total).slice(0, 12)) {
-  console.log('%-20s %7d %11.1f %9.3f %8.2f', k, v.n, v.total, v.total / v.n, v.max)
+  console.log(`${padEnd(k, 20)} ${padStart(v.n, 7)} ${padStart(v.total.toFixed(1), 11)} ${padStart((v.total / v.n).toFixed(3), 9)} ${padStart(v.max.toFixed(2), 8)}`)
 }
 const vEnd = st().views[SID]
 console.log('')
-console.log('结束：blocks=%d runNodes=%d turns=%d',
-  vEnd?.blocks.length ?? 0, vEnd?.runNodes.length ?? 0, vEnd?.turns.length ?? 0)
+console.log(`结束：blocks=${vEnd?.blocks.length ?? 0} runNodes=${vEnd?.runNodes.length ?? 0} turns=${vEnd?.turns.length ?? 0}`)

@@ -60,9 +60,12 @@ func TestToolSchemaMetrics(t *testing.T) {
 	t.Logf("TOTAL tools=%d desc=%d param=%d total=%d (~%d tokens)", len(schemas), descChars, paramChars, total, total/4)
 
 	const (
-		maxDescTotal  = 9500 // baseline 20783 → 爬山后 8802
-		maxParamTotal = 9800 // baseline 13067 → 爬山后 9001
-		maxSingleDesc = 1000 // baseline 2924 → 爬山后 941
+		maxDescTotal = 9500 // baseline 20783 → 爬山后 8802
+		// S4：+336 B = 第 22 个工具 ui_catalog 的 schema（两个可选参数 + group 的 enum）。
+		// 预算按「实测 + 一个新工具的量」抬，不顺手放水 —— 它的意义是「再加工具必须显式承认」，
+		// 而不是「数字等于今天的实测值」（后者会让下一个人直接改成自己的数）。
+		maxParamTotal = 10100 // baseline 13067 → 爬山后 9001 → 9689 + ui_catalog 336
+		maxSingleDesc = 1000  // baseline 2924 → 爬山后 941
 	)
 	if descChars > maxDescTotal {
 		t.Errorf("desc_chars = %d > %d", descChars, maxDescTotal)

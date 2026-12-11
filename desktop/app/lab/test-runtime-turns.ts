@@ -306,15 +306,15 @@ test('batch line: the dominant verb names the line, and the count is its unit', 
 
 test('batch line: parallel bash calls are one line with a count, not raw commands', () => {
   const calls = [
-    { kind: 'tool', id: 1, toolId: 'a', name: 'bash', args: '{"command":"cd /Users/admin/workspace/go-code && grep -n x"}', result: 'x'.repeat(1130), status: 'done', durMs: 41 },
-    { kind: 'tool', id: 2, toolId: 'b', name: 'bash', args: '{"command":"cd /Users/admin/workspace/go-code && sed -n 1,2p"}', result: 'y'.repeat(2460), status: 'done', durMs: 35 },
+    { kind: 'tool', id: 1, toolId: 'a', name: 'bash', args: '{"command":"cd /Users/devuser/workspace/go-code && grep -n x"}', result: 'x'.repeat(1130), status: 'done', durMs: 41 },
+    { kind: 'tool', id: 2, toolId: 'b', name: 'bash', args: '{"command":"cd /Users/devuser/workspace/go-code && sed -n 1,2p"}', result: 'y'.repeat(2460), status: 'done', durMs: 35 },
   ] as unknown as MsgBlock[]
   // 参数原文不进行头（每条都一样 = 没有信息）；报几条命令 + 输出体量 + 耗时
   const two = batchLine(calls as never)
   const one = batchLine([calls[0]] as never)
   assert.ok(two.startsWith('Ran 2 commands \u00b7 3.5 KB'), two)
   assert.ok(one.startsWith('Ran 1 command \u00b7 1.1 KB'), one)
-  assert.ok(!two.includes('cd /Users/admin'), '行头不得出现命令原文：' + two)
+  assert.ok(!two.includes('cd /Users/devuser'), '行头不得出现命令原文：' + two)
 })
 
 test('batch line: an edit reports the diff, not a count of calls', () => {

@@ -4,7 +4,7 @@
 //   ③ 掐掉 tick 的 scrollTop 写回（写 scrollTop → 滚动锚定 → 布局重算）
 //
 // 量的是**空闲 2 秒**里的 LayoutCount / RecalcStyleCount / TaskDuration。
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 

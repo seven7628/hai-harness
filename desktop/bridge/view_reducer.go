@@ -549,6 +549,12 @@ type PendingQuestionItem struct {
 	Question string                  `json:"question"`
 	Options  []PendingQuestionOption `json:"options,omitempty"`
 	Multi    bool                    `json:"multi,omitempty"`
+	// Kind/Spec 是组件声明（ComponentSpec v1，docs/agentic-ui/10-protocol.md §2）。
+	// 空 Kind = 旧事件（渲染层按 choice 处理，§9 兼容矩阵）。必须在
+	// applyAskUserQuestionLocked 里**显式赋值**：这是 checkpoint 投影，漏一个字段
+	// 就表现为「刷新后组件退化成纯选项列表」，而事件流本身是对的 —— 最难查的那种漂移。
+	Kind string          `json:"kind,omitempty"`
+	Spec json.RawMessage `json:"spec,omitempty"`
 }
 
 // PendingQuestionOption 单个快捷选项（label 原样成为回答；preview 仅单选可用）。
@@ -3842,7 +3848,7 @@ func (r *ViewReducer) applyAskUserQuestionLocked(e *events.AskUserQuestion) {
 	}
 	pq := PendingQuestion{ID: e.Id, RunID: e.RunId, TimeoutMs: e.TimeoutMs, Ts: millis(ts)}
 	for _, it := range e.Questions {
-		item := PendingQuestionItem{ID: it.Id, Question: it.Question, Multi: it.Multi}
+		item := PendingQuestionItem{ID: it.Id, Question: it.Question, Multi: it.Multi, Kind: it.Kind, Spec: it.Spec}
 		for _, o := range it.Options {
 			item.Options = append(item.Options, PendingQuestionOption{Label: o.Label, Preview: o.Preview})
 		}
@@ -4551,6 +4557,11 @@ func clonePendingQuestions(in []PendingQuestion) []PendingQuestion {
 				ci := it
 				if len(it.Options) > 0 {
 					ci.Options = append([]PendingQuestionOption{}, it.Options...)
+				}
+				if len(it.Spec) > 0 {
+					// RawMessage 是切片：按值拷贝结构体仍共享底层数组，快照与 reducer
+					// 必须各持一份（同 Options 的理由）。
+					ci.Spec = append(json.RawMessage(nil), it.Spec...)
 				}
 				cq.Items[j] = ci
 			}

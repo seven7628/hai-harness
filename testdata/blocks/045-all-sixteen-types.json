@@ -1,0 +1,142 @@
+{
+  "name": "16 个原语全覆盖（S2 词表）",
+  "expect": "accept",
+  "why": "两端都要求每个原语至少一条 accept 用例；这条同时锁住 Tabs→Tab 的子类型规则与 Table 行宽规则",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Card",
+        {
+          "title": "全量"
+        },
+        [
+          "Column",
+          {},
+          [
+            "Heading",
+            {
+              "level": 2
+            },
+            "小节"
+          ],
+          [
+            "Text",
+            {},
+            "一段正文"
+          ],
+          [
+            "Badge",
+            {
+              "tone": "success"
+            },
+            "ok"
+          ],
+          [
+            "Divider"
+          ],
+          [
+            "KeyValue",
+            {
+              "items": [
+                [
+                  "QPS",
+                  "6.2k"
+                ]
+              ]
+            }
+          ],
+          [
+            "Alert",
+            {
+              "level": "warn"
+            },
+            "注意"
+          ],
+          [
+            "Table",
+            {
+              "cols": [
+                [
+                  "t",
+                  "时间"
+                ],
+                [
+                  "lv",
+                  "级别"
+                ]
+              ],
+              "rows": [
+                [
+                  "09:12",
+                  "INFO"
+                ],
+                [
+                  "09:13",
+                  "WARN"
+                ]
+              ],
+              "sortable": true,
+              "filter": true,
+              "caption": "日志"
+            }
+          ],
+          [
+            "List",
+            {
+              "ordered": true,
+              "items": [
+                [
+                  "第一步",
+                  "先做 A"
+                ],
+                [
+                  "第二步"
+                ]
+              ]
+            }
+          ],
+          [
+            "Code",
+            {
+              "language": "go",
+              "code": "func main() {}"
+            }
+          ],
+          [
+            "Image",
+            {
+              "src": "https://example.com/x.png",
+              "alt": "示意图"
+            }
+          ],
+          [
+            "Tabs",
+            {},
+            [
+              "Tab",
+              {
+                "label": "方案 A"
+              },
+              "正文 A"
+            ],
+            [
+              "Tab",
+              {
+                "label": "方案 B"
+              },
+              "正文 B"
+            ]
+          ],
+          [
+            "Progress",
+            {
+              "value": 42,
+              "label": "完成度"
+            }
+          ]
+        ]
+      ]
+    ]
+  }
+}

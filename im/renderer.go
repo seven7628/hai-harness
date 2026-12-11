@@ -66,6 +66,9 @@ func (r *Renderer) Handle(e events.Event, chat Chat) []OutMessage {
 		return nil // 思考折叠：不单独发（完成时并入总结行）
 	case *events.ToolApprovalRequested:
 		return []OutMessage{approvalMessage(ev, chat)}
+	case *events.AskUserQuestion:
+		// 载体 A 提问：单题 + 选项 → 交互卡片；其余形态明说降级（QuestionCard 内部判定）。
+		return []OutMessage{QuestionCard(ev)}
 	case *events.ToolStart:
 		// 记录工具开始时间（耗时计算用：ToolResponse - ToolStart）
 		r.mu.Lock()
@@ -206,6 +209,39 @@ func approvalMessage(ev *events.ToolApprovalRequested, chat Chat) OutMessage {
 				{ID: "later", Label: msgs.Later, Value: val},
 			},
 		},
+	}
+}
+
+// QuestionCard 提问卡（载体 A `ask_user` → IM 交互卡片）。
+//
+// 形状与审批卡同构：一条待决事项 + N 个按钮 + 一个决策锚（按钮 Value 的编码见
+// QuestionValue，回调在 bridge.OnGatewayAction 的 "answer" 分支里解码）。
+// 卡片只能表达「单题 + 点选」；其余形态（多题/多选/无选项/选项过多/题型不可点选/
+// 载荷超长）一律降级为一条**说清原因**的文本（docs/agentic-ui/10-protocol.md §12：
+// 能答就答，不能答就明说），绝不发一张点了没反应的卡片。
+func QuestionCard(ev *events.AskUserQuestion) OutMessage {
+	if reason := questionDegradeReason(ev); reason != "" {
+		return questionFallback(ev, reason)
+	}
+	msgs := questionMsgs[LangZH]
+	q := ev.Questions[0]
+	var body strings.Builder
+	body.WriteString(q.Question)
+	if hasOptionPreview(q.Options) {
+		body.WriteString("\n\n" + msgs.PreviewNote)
+	}
+	body.WriteString("\n\n" + msgs.Hint)
+	// 批次锚：IM 只回一句「已作答」时，用户与日志都能对回是哪一批（排查用）
+	body.WriteString("\n" + renderToolMsg(msgs.Batch, map[string]string{"id": ev.Id}))
+	buttons := make([]Button, 0, len(q.Options)+1)
+	for i, o := range q.Options {
+		// 按钮文案 = 回传的回答文本（选项 label 原样）：点了看到的和模型收到的必须是同一句
+		buttons = append(buttons, Button{ID: "answer", Label: o.Label, Value: QuestionValue(ev.Id, q.Id, i)})
+	}
+	buttons = append(buttons, Button{ID: "answer", Label: msgs.Skip, Value: QuestionSkipValue(ev.Id, q.Id)})
+	return OutMessage{
+		Kind: KindCard,
+		Card: &Card{Title: msgs.Title, Body: body.String(), Buttons: buttons},
 	}
 }
 

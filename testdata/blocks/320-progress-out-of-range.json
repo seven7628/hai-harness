@@ -1,0 +1,18 @@
+{
+  "name": "Progress.value 越界（101）→ props_invalid",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "进度条 0-100 是承诺：按 101 画会把填充算成 101%（溢出或截断都在撒谎），越界必须拒绝",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Progress",
+        {
+          "value": 101,
+          "label": "做完了"
+        }
+      ]
+    ]
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "name": "children:'text' 的多段正文（Alert 两段）→ accept（join 成一段）",
+  "expect": "accept",
+  "why": "多段正文是模型的自然写法，拒掉等于把一句正确的话判成错；两端契约是「按文档顺序、空行 join 成一个正文」（TS 的 walkNodeInner 与 BlockTree 都这么做）。过去只渲染第一段，其余静默消失（W15-B2）",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Card",
+        {
+          "title": "两段告警"
+        },
+        [
+          "Alert",
+          {
+            "level": "warn"
+          },
+          "第一段：缓存命中率下降 4%。",
+          "第二段：请检查 db-01 的连接数。"
+        ]
+      ]
+    ]
+  }
+}

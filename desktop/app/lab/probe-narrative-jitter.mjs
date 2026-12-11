@@ -1,6 +1,6 @@
 // 探针 v7：抖动检测器 —— 逐帧量叙述区子树里每个元素的高度，找出「上下来回变」的元素。
 // 场景用 mock 的「live output」钩子（tail -f 式运行中输出 + tool_output 节流帧）。
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const b = await Browser.launch({ width: 1280, height: 720 })

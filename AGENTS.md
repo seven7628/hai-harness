@@ -300,13 +300,17 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | Rail / navigation | `cd desktop/app && npm run e2e:platform:native` |
 | 产物视图布局 / 主题 / LRU | `npm run e2e:platform-layout:native`, `npm run e2e:platform-lru:native`, `npm run e2e:platform-real:native` |
 | Skills 分发 / 退役 | `go test ./desktop/bridge/ -run 'Skill|Sync|Retire'` |
+| 技能描述 / 技能命中观测 | `cd desktop/app && npm run test:skill-descriptions`（description linter + 黄金基线） 与 `npm run skill:hit-report`（从既有 `tool_run_start`/`user_inputs_consumed` 派生，只读、不新增事件） |
 | Provider 价源 / 端点自报价 | `go test ./desktop/bridge/ -run 'Price|ListModels' && go test ./provider/ -run 'Catalog|Price'` |
+| UI 积木（`render_ui` / `ui_catalog`：28 类型 = 24 原语 + 4 预设；校验/展开/a11y/schema/预算/目录/性能） | `go test ./tools/render_ui/ -count=1 && go test ./desktop/bridge -run 'TestCodemodeModeCounts\|TestCodemodeRenderUIStaysOuter\|TestCodemodeUICatalogStaysOuter\|TestToolSchemaMetrics' -count=1`, `cd desktop/app && npm run test:block-spec && npm run test:render-ui-catalog && npm run test:render-ui-budget && npm run test:render-ui-schema && npm run test:render-ui-perf && npm run e2e:blocks && npm run e2e:skin-blocks`（`e2e:skin-blocks` 用真机 `data-skin="runtime"`——探针皮肤与真机不同，缺了它会「绿着但屏幕上看不见」） |
+| html 围栏 live frame 上限 / 离屏卸载 / 计量 | `cd desktop/app && npm run e2e:frame-cap && npm run e2e:html-preview`（上限 6、占位高度 = 卸载前实测、`[budget]` 里 `frames n/m`） |
 | 权限模式 / 沙箱边界（`~/.go-code` 放开、密钥文件 deny、full-access 直通） | `go test ./desktop/bridge/ -run 'Mode|Switch|Sandbox' && go test ./sandbox/... && go test ./tools/builtin/ ./tools/builtin/codemode/ -run 'Resolve|Secret|Previews|Memory|DenyHostRead|Image'` |
 | Hooks（超时/async/回注/热配置/等待态/v3+v4 事件） | `go test ./hooks/... && go test ./session/ -run 'Hook|SessionEnd|StopFailure|Notification|Permission|FileWatch|UserPrompt' && go test ./agents/ -run 'Hook\|PostToolUse\|PreToolUse\|Permission\|UserPrompt' && go test ./subagent/ -run 'Task' && go test ./desktop/bridge/ -run 'Hook'`, `cd desktop/app && npm run test:hook-rules && npm run test:signal-facts && npm run test:turn-layout && npm run test:turn-settle && npm run test:store` |
 | 价格编辑器（规则明细 / 1h 写入价口径） | `cd desktop/app && npm run test:price-rules && npm run e2e:price-rules` |
 | 输入框上沿（运行状态 / 待办页签 / 窄档） | `cd desktop/app && npm run e2e:running-bar` |
 | 长正文折叠（用户输入 / 智能体回答 / 完整内容弹窗） | `cd desktop/app && npm run test:collapse && npm run e2e:user-blocks` |
 | 文件预览读取（产出卡相对路径 / 失败可见） | `cd desktop/app && npm run e2e:artifacts && npm run test:right-tabs && npm run e2e:md-file-modes && npm run e2e:csv` |
+| 会话内交互组件（ask_user / `hai-ui` 原生组件 / 待发送条 / 动作 chip） | `cd desktop/app && npm run test:hai-ui && npm run test:widget-spec && npm run test:widget-reply && npm run e2e:hai-ui`（store 级 = `value` 入库 / B-3 去重；浏览器级 = 渲染 → 待发送条 → 发送 → chip、只读降级、流式骨架、键盘、切主题不重挂） |
 | Artifact platform (Open Artifact) | `go test ./platform/... && go test ./desktop/bridge/ -run 'Platform'`, `cd desktop/app && npm run test:platform`, `npm run e2e:platform:native` (real daemon: `npm run e2e:platform-real:native`) |
 | Surface 插件工具（`scope: global` / `web.tool_api` / `/plugin:<id>`） | `go test ./desktop/bridge/ -run 'Surface\|Plugin'`, `cd desktop/app && npm run test:surface-index && npm run test:slash-ref && npm run e2e:mcp-ref` |
 

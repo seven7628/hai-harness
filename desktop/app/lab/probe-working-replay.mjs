@@ -28,7 +28,7 @@
 //   注意：cap 生效时 DOM 里只有尾部 120 块；隐藏块由盒内「本次运行更早的记录」按页补。
 //   FP=1 的指纹只覆盖当前渲染窗口（跑到 hidden=0 才是全量）。
 import { readFileSync } from 'node:fs'
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const MODE = process.env.MODE || 'compare'

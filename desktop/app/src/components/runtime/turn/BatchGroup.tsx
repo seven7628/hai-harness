@@ -37,6 +37,16 @@ export const BatchGroup = memo(function BatchGroup({ line, calls, children }: { 
     touchedRef.current = true
     setOpen((v) => !v)
   }
+
+  /* 含 `render_ui` 的批次**不画折叠壳**（审计 50-audit F1，挡用级）：
+     render_ui 的产物是一块**界面**（内容），不是「过程」的噪声 —— 把它折进「1 call · 1ms」
+     这一行等于让新能力在真机皮肤下默认不存在。实测（e2e:skin-blocks，真皮肤 +
+     `grid-template-rows: 0fr`）：折叠态块树第一屏可见高度 **0px**，点开才 262.7px。
+     做法是让这一批**没有可收缩的容器**：子节点直接铺在转录里（与旁白同级），
+     而不是给 BatchGroup 加一条「永不自动收起」的通用例外（那会让「组头」和实际行为不一致，
+     也让 reader 关掉之后再也分不清哪一批是特殊的）。 */
+  if (calls?.some((c) => c.name === 'render_ui')) return <>{children}</>
+
   return (
     <>
       <button

@@ -80,6 +80,7 @@ import (
 	"github.com/seven7628/hai-harness/tools"
 	"github.com/seven7628/hai-harness/tools/builtin"
 	"github.com/seven7628/hai-harness/tools/question"
+	renderui "github.com/seven7628/hai-harness/tools/render_ui"
 	"github.com/seven7628/hai-harness/workdir"
 )
 
@@ -3607,9 +3608,44 @@ func (m *manager) dispatch(c command) {
 		var answers []events.QuestionAnswer
 		if raw, ok := c.Payload["answers"].([]any); ok {
 			for _, it := range raw {
-				if m, ok := it.(map[string]any); ok {
-					answers = append(answers, events.QuestionAnswer{QuestionId: str(m, "question_id"), Answer: str(m, "answer")})
+				item, ok := it.(map[string]any)
+				if !ok {
+					continue
 				}
+				// 两个回答通道并存（docs/agentic-ui/10-protocol.md §3.3）：answer 是 v1 的
+				// 纯文本，value 是结构化回答（如 {"option":"b"}）。两者都校验上限，超限
+				// **明确报错**而不是截断——截断后模型会收到一段谁也没写过的答案。
+				answer := str(item, "answer")
+				if len(answer) > events.MaxQuestionAnswerBytes {
+					m.respCode(c, false, fmt.Sprintf("answer for question %q is too large (%d bytes, max %d) — send a shorter text, or a structured value",
+						str(item, "question_id"), len(answer), events.MaxQuestionAnswerBytes), "answer_too_large", nil)
+					return
+				}
+				var value json.RawMessage
+				if v, ok := item["value"]; ok && v != nil {
+					// value 必须是对象：数组/标量会让渲染层与工具对不上形状（协议 §2 的 value 表）。
+					if _, isObj := v.(map[string]any); !isObj {
+						m.respCode(c, false, fmt.Sprintf("value for question %q must be a JSON object (e.g. {\"option\":\"b\"})", str(item, "question_id")), "value_invalid", nil)
+						return
+					}
+					// 序列化口径与前端 JSON.stringify 一致：不转义 HTML（\u003c 会让同一份
+					// value 在两端量出不同大小），也不带 Encoder 补的那个换行。
+					var buf bytes.Buffer
+					enc := json.NewEncoder(&buf)
+					enc.SetEscapeHTML(false)
+					if err := enc.Encode(v); err != nil {
+						m.respCode(c, false, fmt.Sprintf("value for question %q is not serializable: %v", str(item, "question_id"), err), "value_invalid", nil)
+						return
+					}
+					b := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+					if len(b) > events.MaxQuestionValueBytes {
+						m.respCode(c, false, fmt.Sprintf("value for question %q is too large (%d bytes, max %d) — send the selection itself, not the rendered content",
+							str(item, "question_id"), len(b), events.MaxQuestionValueBytes), "value_too_large", nil)
+						return
+					}
+					value = b
+				}
+				answers = append(answers, events.QuestionAnswer{QuestionId: str(item, "question_id"), Answer: answer, Value: value})
 			}
 		}
 		if err := bs.s.AnswerQuestions(batchID, answers); err != nil {
@@ -6682,6 +6718,15 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 		eng.RegisterTool(context.Background(), newMemoryDreamTool(memHost, workspace))
 	}
 	eng.RegisterTool(context.Background(), question.NewTool(qw)) // ask_user：模型→用户提问（HITL 反方向）
+	// render_ui：模型→读者的**展示**通道（通道 ② 的积木形态，只读、不阻塞、不出消息）。
+	// schema 只有 version+blocks（组件清单进 schema 就毁前缀缓存，见 tools/render_ui 的包注释）；
+	// 渲染完全在客户端（工具结果只是一行确认，所以界面不进模型上下文）。
+	eng.RegisterTool(context.Background(), renderui.NewTool())
+	// ui_catalog：块类型的**按需目录**（S4）。常驻只留 8 个名字（render_ui 的 description），
+	// 完整 28 条在 catalog.json 里，模型不确定类型名/props 形状时查一次（结果 ~570 token，
+	// 是工具结果不是提示词 —— 这条是「加组件 0 字节常驻」的前提）。
+	// 与 render_ui 同一落点：声明给模型（外侧），不进脚本目录（可发现性 + 一致性）。
+	eng.RegisterTool(context.Background(), renderui.NewCatalogTool())
 	// load_skill 的注册**必须在本函数末尾**（见结尾 registerLoadSkill）：它的能力面
 	// 需要「本会话完整的工具集」——MCP / 插件 / codemode / cron / mesh 工具都在它之后
 	// 注册，提前注册会让「依赖 mcp__x__y 的技能」被判成不可用（见 skill_capability.go）。

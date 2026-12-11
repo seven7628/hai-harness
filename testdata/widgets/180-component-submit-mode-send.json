@@ -1,0 +1,18 @@
+{
+  "name": "submit.mode = \"send\"",
+  "target": "component",
+  "expect": "reject",
+  "why": "submit.mode 只有 draft|host；nav 不是 mode，send 更不存在",
+  "code": "submit_mode_invalid",
+  "payload": {
+    "kind": "confirm",
+    "question": "现在提交？",
+    "spec": {
+      "danger": false
+    },
+    "submit": {
+      "label": "提交",
+      "mode": "send"
+    }
+  }
+}

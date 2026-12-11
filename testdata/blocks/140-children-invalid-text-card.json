@@ -1,0 +1,22 @@
+{
+  "name": "Text 只能收正文，收到 Card → children_invalid",
+  "expect": "reject",
+  "code": "children_invalid",
+  "why": "§4 第一条：容器声明可放的子类型，错误要写清「谁只接受什么、收到什么」",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Text",
+        {},
+        [
+          "Card",
+          {
+            "title": "不该在里面"
+          }
+        ],
+        "正文"
+      ]
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "Image 缺 alt → props_invalid",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "alt 是无障碍硬要求：读屏只能靠它说清这张图是什么；缺 alt 必须拒绝而不是渲染一个无名图",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Image",
+        {
+          "src": "https://example.com/x.png"
+        }
+      ]
+    ]
+  }
+}

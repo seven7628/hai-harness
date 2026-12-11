@@ -6,7 +6,7 @@
 //
 // 判据：历史回填后 textarea 的值、附件 chip 数量与图片 src 必须与发送前一致；
 // localStorage 里只允许出现图片指纹，不允许出现图片 data URL。
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))

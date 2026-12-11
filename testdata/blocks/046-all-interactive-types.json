@@ -1,0 +1,103 @@
+{
+  "name": "S3 的 8 个交互原语各一次（Collect 的收集源 + 两个按钮）→ accept",
+  "expect": "accept",
+  "why": "交互原语必须能真的被写出来：卡片里一组带 name 的输入 + submit=collect 的按钮（收集）+ submit=own 的按钮（payload）。这也是「只有 Button 出站」的形态证据 —— 输入控件没有 action 字段可写",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Card",
+        {
+          "title": "报告设置"
+        },
+        [
+          "Input",
+          {
+            "name": "owner",
+            "label": "负责人",
+            "placeholder": "谁负责"
+          }
+        ],
+        [
+          "Textarea",
+          {
+            "name": "notes",
+            "label": "备注",
+            "rows": 3
+          }
+        ],
+        [
+          "Select",
+          {
+            "name": "level",
+            "label": "级别",
+            "options": [
+              ["p0", "最高"],
+              ["p1", "普通"]
+            ]
+          }
+        ],
+        [
+          "Checkbox",
+          {
+            "name": "notify",
+            "label": "完成后通知我",
+            "checked": true
+          }
+        ],
+        [
+          "Radio",
+          {
+            "name": "scope",
+            "label": "范围",
+            "options": [
+              ["all", "全部"],
+              ["mine", "只看我的"]
+            ]
+          }
+        ],
+        [
+          "Slider",
+          {
+            "name": "retries",
+            "label": "重试次数",
+            "min": 0,
+            "max": 5,
+            "value": 2
+          }
+        ],
+        [
+          "Switch",
+          {
+            "name": "dry",
+            "label": "只演练",
+            "checked": false
+          }
+        ],
+        [
+          "Row",
+          {},
+          [
+            "Button",
+            {
+              "label": "保存设置",
+              "action": "save-settings",
+              "submit": "collect",
+              "variant": "primary"
+            }
+          ],
+          [
+            "Button",
+            {
+              "label": "重试",
+              "action": "retry",
+              "payload": {
+                "attempt": 2
+              }
+            }
+          ]
+        ]
+      ]
+    ]
+  }
+}

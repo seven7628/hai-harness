@@ -1,7 +1,7 @@
 ---
 name: visual-review
-version: 1.0.0
-description: 'Use when something already looks built and the question is whether it is good - audit, critique, or ''why does this feel off''. Returns prioritized findings with concrete fixes (layout, type, color, states, a11y). Triggers: accessibility, contrast, spacing, typography, polish, usability, visual QA, 审查, 优化建议.'
+version: 1.0.1
+description: 'Use when something already looks built and the question is whether it is good: audit, critique, visual QA. Returns prioritized findings with concrete fixes. Triggers: 审查, 评审, 优化建议, 不好看, 排版, 对比度, 无障碍, accessibility, contrast, typography, spacing. Not for producing a new visual — use visual-ui.'
 requires:
   input: [image]
 ---

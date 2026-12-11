@@ -48,6 +48,9 @@ export function HostPanelsProvider({ children }: { children: ReactNode }) {
         void useAppStore.getState().openHtmlContentInBrowser(html)
       },
       receiveWidgetReply: (text, id) => useAppStore.getState().receiveWidgetReply(text, id),
+      // 原生组件动作 → 待发送条（协议 §7）。落点与 iframe 回复**不同**：那个进草稿，
+      // 这个进「待发送条」—— 因为它带一份结构化 payload，正文可编辑、编辑后与 payload 脱钩。
+      stageWidgetAction: (input) => useAppStore.getState().stageWidgetAction(input),
     }),
     [setRightExpanded, showToast, setActiveSession],
   )

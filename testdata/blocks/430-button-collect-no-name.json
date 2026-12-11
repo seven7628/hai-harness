@@ -1,0 +1,31 @@
+{
+  "name": "Button submit=collect 但树里没有带 name 的控件 → props_invalid",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "collect 的 data 来自整棵树的输入值；树里一个 name 都没有时，读者点下去只能发出一条 data 为空对象的动作 —— 屏幕上看起来成功、模型收到空数据，是「绝不静默失败」的反面",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Card",
+        {
+          "title": "筛选"
+        },
+        [
+          "Input",
+          {
+            "label": "关键词"
+          }
+        ],
+        [
+          "Button",
+          {
+            "label": "应用",
+            "action": "apply",
+            "submit": "collect"
+          }
+        ]
+      ]
+    ]
+  }
+}

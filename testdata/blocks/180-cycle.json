@@ -1,0 +1,18 @@
+{
+  "name": "自引用 → cycle",
+  "expect": "reject",
+  "code": "cycle",
+  "build": "cycle",
+  "why": "JSON 写不出环，但宿主/插件可以构造（同一个数组塞进自己的子节点）；不判就是栈溢出",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Card",
+        {
+          "title": "自己包含自己"
+        }
+      ]
+    ]
+  }
+}

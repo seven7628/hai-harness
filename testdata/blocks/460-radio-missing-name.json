@@ -1,0 +1,21 @@
+{
+  "name": "Radio 组缺 name → props_invalid",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "没有组名的单选项各自独立（点一个不会取消上一个），那语义上就是 N 个复选框；组名同时是 collect 的键，缺了它按钮收不到这一组的值",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Radio",
+        {
+          "label": "范围",
+          "options": [
+            ["all", "全部"],
+            ["mine", "只看我的"]
+          ]
+        }
+      ]
+    ]
+  }
+}

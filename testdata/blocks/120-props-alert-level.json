@@ -1,0 +1,18 @@
+{
+  "name": "Alert.level 枚举外 → props_invalid（附签名）",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "枚举错误要回该类型的签名，模型当轮就能改对",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Alert",
+        {
+          "level": "fatal"
+        },
+        "命中了不存在的级别"
+      ]
+    ]
+  }
+}

@@ -6,7 +6,7 @@
 //
 // 用法：先起 vite dev（LAB_URL 指向它，默认 http://localhost:5288/），再
 //   LAB_URL=http://localhost:5289/ node lab/verify-subagent-runs.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))

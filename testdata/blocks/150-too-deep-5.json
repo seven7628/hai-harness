@@ -1,0 +1,32 @@
+{
+  "name": "深度 5 > 4 → too_deep",
+  "expect": "reject",
+  "code": "too_deep",
+  "why": "§4 第二条：深度 ≤4；多套一层只是包装，读者读不到信息",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Card",
+        {},
+        [
+          "Card",
+          {},
+          [
+            "Card",
+            {},
+            [
+              "Card",
+              {},
+              [
+                "Card",
+                {},
+                "太深"
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  }
+}

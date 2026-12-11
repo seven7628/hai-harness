@@ -1,6 +1,6 @@
 // 探针 v2：切会话的滚动定位，覆盖「普通/上滑后再切/长短差异/冷切换」四种路径。
 // 用法：node lab/probe-switch-scroll2.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))

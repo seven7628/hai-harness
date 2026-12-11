@@ -78,9 +78,9 @@ await sleep(500)
 const v1 = view(SID)
 console.log('事件到达后 0.5s：blocks =', v1?.blocks.length ?? 0,
   '｜正文 =', JSON.stringify((v1?.blocks ?? []).map((b) => b.text ?? '').join('')))
-console.log('  → 结论：%s', (v1?.blocks.length ?? 0) === 0
+console.log(`  → 结论：${(v1?.blocks.length ?? 0) === 0
   ? '复现：事件已到达但 blocks 仍为 0 —— 视图冻结（preBuf 积压未落地）'
-  : '未复现：事件已落地')
+  : '未复现：事件已落地'}`)
 
 console.log('')
 console.log('等待 15s 看门狗…')
@@ -88,9 +88,9 @@ await sleep(16000)
 const v2 = view(SID)
 console.log('看门狗后：blocks =', v2?.blocks.length ?? 0,
   '｜正文 =', JSON.stringify((v2?.blocks ?? []).map((b) => b.text ?? '').join('')))
-console.log('  → 结论：%s', (v2?.blocks.length ?? 0) > 0
+console.log(`  → 结论：${(v2?.blocks.length ?? 0) > 0
   ? '看门狗兜底成功：事件在 15s 后落地（用户看到「卡 15 秒后突然恢复」）'
-  : '看门狗未兜底：事件永久积压 —— UI 永久冻结')
+  : '看门狗未兜底：事件永久积压 —— UI 永久冻结'}`)
 
 // 看门狗是否真的被 armed？（它要求 snapshotPending.get(sid) === requestId）
 console.log('')
@@ -110,9 +110,9 @@ await sleep(500)
 const v3 = view(SID)
 console.log('新事件后：blocks =', v3?.blocks.length ?? 0,
   '｜正文 =', JSON.stringify((v3?.blocks ?? []).map((b) => b.text ?? '').join('')))
-console.log('  → 结论：%s', (v3?.blocks.length ?? 0) > (v2?.blocks.length ?? 0)
+console.log(`  → 结论：${(v3?.blocks.length ?? 0) > (v2?.blocks.length ?? 0)
   ? '恢复：看门狗后事件正常落地'
-  : '仍冻结：新事件也积压（preBuf 又被重新挂起）')
+  : '仍冻结：新事件也积压（preBuf 又被重新挂起）'}`)
 
 // —— 诊断：事件到底去哪了？直接 dispatch 对比 ——
 console.log('')
@@ -121,6 +121,6 @@ dispatchEvent({ event_type: 'content_chunk', session_id: SID, run_id: 'r1', requ
 await sleep(200)
 const v4 = view(SID)
 console.log('直投后：blocks =', v4?.blocks.length ?? 0)
-console.log('  → 结论：%s', (v4?.blocks.length ?? 0) > 0
+console.log(`  → 结论：${(v4?.blocks.length ?? 0) > 0
   ? 'store 本身正常 —— 冻结在 wire 的 preBuf 缓冲（事件被挂起未落地）'
-  : 'store 也不落地 —— 问题在 dispatchEvent 内部')
+  : 'store 也不落地 —— 问题在 dispatchEvent 内部'}`)

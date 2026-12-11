@@ -10,6 +10,8 @@ import { decideFollow, GESTURE_WINDOW_MS, isExternalMoveUp,
 import type { MsgBlock } from '../store/useAppStore'
 import type { TurnStats, TurnUsage } from './runtime/turn/selectTurns'
 import { Markdown } from './markdown'
+import { deriveWidgetState, type WidgetMessage } from '../lib/widgetSpec'
+import { WidgetStateContext } from './widgets/widgetStateContext'
 import { answerIndex, answerOf, defersToTurnEnd, foldedBody, hasWork, mergeArtifacts, noticeBlocks, outsideOf, rememberSettleMark, runningBody, runWorkBody, segmentUsage, selectTurns, settleIndexOf, settleMarkValid, splitArtifactCards, statsOfItems, turnHead, turnRuns, turnStats, turnUsage, workBody } from './runtime/turn/selectTurns'
 import { roundsOf } from './runtime/turn/rounds'
 
@@ -123,7 +125,27 @@ function firstFileOf(turn: { items: MsgBlock[] }): string {
   return ''
 }
 
-export default function Narrative({ viewSid, source, header, footer, density: densityProp, runState, sourceKey }: {
+/** 没有组件实例时共用的空表（引用稳定：context 值不变 = WidgetBlock 不跟着重渲染）。 */
+const EMPTY_WIDGET_STATE = new Map<string, never>()
+
+/* 每个块「里面有 _hai-ui 围栏吗」的判定缓存（S-8）。
+   为什么需要：`blocks` 在流式期间**每个 chunk 都换数组身份**，`widgetState` 的 memo 因此
+   每个 chunk 重跑一次；没有缓存时它要对全部块做 `text.includes('hai-ui')` 全文扫描 ——
+   1,600 块的长转录 × 每秒几十个 chunk，这部分是白烧的主线程时间（块的内容本身没变）。
+   块对象是不可变的（内容一变就是新对象），所以按**块对象身份**缓存是安全的：
+   0 = 无围栏 / 1 = 助手消息带 hai-ui / 2 = 用户消息带 json。 */
+const fenceHintCache = new WeakMap<object, 0 | 1 | 2>()
+function fenceHintOf(b: MsgBlock): 0 | 1 | 2 {
+  const hit = fenceHintCache.get(b)
+  if (hit !== undefined) return hit
+  let hint: 0 | 1 | 2 = 0
+  if (b.kind === 'assistant') hint = b.text && b.text.includes('hai-ui') ? 1 : 0
+  else if (b.kind === 'user') hint = b.text && b.text.includes('json') ? 2 : 0
+  fenceHintCache.set(b, hint)
+  return hint
+}
+
+export default function Narrative({ viewSid, source, header, footer, density: densityProp, runState, sourceKey, widgetInteractive: widgetInteractiveProp }: {
   viewSid?: string
   source?: NarrativeSource
   /** 首行插槽（子会话的「返回主会话 + 身份/用量」）。放在容器**内部**：
@@ -146,6 +168,17 @@ export default function Narrative({ viewSid, source, header, footer, density: de
    *  于是「左栏从子 agent A 切到 B」容器不重建：转录换了，滚动位置还停在 A 的某处，
    *  A 的上滑意图也会带给 B。 */
   sourceKey?: string
+  /**
+   * 这一段转录里的 ```hai-ui 组件**能不能交互**（协议 §10）。
+   *
+   * 缺省按「这段是不是主会话」推导：主 transcript = 可交互，其余（子 agent 转录、
+   * 任务卡里的子转录、cron 详情这类独立 view）= 只读。子会话页仍显式传 false ——
+   * 那是最重要的那条边界，不靠推导（`TaskCard` 复用同一个 Narrative，它就是靠
+   * 这里的推导拿到只读的）。
+   *
+   * **唯一的可交互表面是主会话**：别的表面看到的是「只读」徽标，不是点了没反应。
+   */
+  widgetInteractive?: boolean
 } = {}) {
   const t = useT()
   // 语言作为**值**参与元素复用的依赖（useT 每次渲染返回新闭包，身份不能当依赖）
@@ -240,6 +273,23 @@ export default function Narrative({ viewSid, source, header, footer, density: de
   // 从中间切开（实测 test:transcript 的场景 C：插话被切到第一段、盒子只剩后半段）。
   const settledAtRef = useRef<Map<string, { at: number; lastId?: number }>>(new Map())
   const activeSessionId = useAppStore((s) => s.activeSessionId)
+  /* 组件作用域（协议 §10）：只有**主会话的首屏转录**可交互。
+     判据与下面的 `hookApplies` 同源（viewSid / source / runState 任一存在 = 不是主会话）。
+     这是推导而不是新 state：这些入参在一次挂载里不变，所以 widgetInteractive 也不变。 */
+  const widgetInteractive = widgetInteractiveProp ?? (!viewSid && !source && !runState)
+  /* 「已回答」态从消息块重放（协议 §6：唯一持久层是会话记录）。
+     为什么按 blocks 引用记忆：块不可变，内容一变就是新对象；一段 1,600 块的转录里
+     这里只跑一次 O(块数) 的浅扫描（真正的解析在 deriveWidgetState 里按围栏做）。
+     扫描前先按 `hai-ui` / `json` 预筛，避免把每个正文块都喂进围栏分析器。 */
+  const widgetState = useMemo(() => {
+    const msgs: WidgetMessage[] = []
+    for (const b of blocks) {
+      const hint = fenceHintOf(b)
+      if (hint === 1 && b.kind === 'assistant') msgs.push({ id: String(b.id), role: 'assistant', text: b.text })
+      else if (hint === 2 && b.kind === 'user') msgs.push({ id: String(b.id), role: 'user', text: b.text })
+    }
+    return msgs.length ? deriveWidgetState(msgs) : EMPTY_WIDGET_STATE
+  }, [blocks])
   /* 这段转录的身份：滚动容器（滚动位置 / 贴底意图 / 手势监听）都挂在它上面。
      viewSid = 独立 view（cron / 恢复页）；sourceKey = 子会话页（子 agent 的 run_id）；
      都没有 = 当前主会话。三者同义：「这是哪一段转录」。 */
@@ -1222,7 +1272,18 @@ export default function Narrative({ viewSid, source, header, footer, density: de
             <div className="md-text">
               {/* streaming 透传：流式中 HTML 围栏不挂 iframe（半截 <script> 会被执行、
                   且 srcDoc 每 token 重载 = 白板闪烁，见 HtmlPreviewBlock 注释）。 */}
-              {b.text ? <Markdown text={b.text} streaming={b.streaming} /> : null}
+              {/* 组件作用域（协议 §10）：三个**原始值**。传对象会打破 Markdown 的 memo
+                  —— 这是 1,600 块的转录，每个 chunk 全量重渲染是性能事故（20-perf §3）。
+                  widgetInteractive 缺省 false（只读），所以任何漏传的调用点都是安全的。 */}
+              {b.text ? (
+                <Markdown
+                  text={b.text}
+                  streaming={b.streaming}
+                  widgetSessionId={activeSessionId}
+                  widgetBlockId={String(b.id)}
+                  widgetInteractive={widgetInteractive}
+                />
+              ) : null}
               {/* 流式光标：设计是 6×14 的 accent 方块，闪在 steps(1) 上（`.rt-caret`，
                   1.05s）—— 一个字符做不到方块的高宽比，也闪不出阶梯而不是渐变 */}
               {b.streaming ? <span className="rt-caret" aria-hidden="true" /> : null}
@@ -1262,7 +1323,16 @@ export default function Narrative({ viewSid, source, header, footer, density: de
           group.push(list[i + 1] as Extract<MsgBlock, { kind: 'tool' }>)
           i++
         }
-        out.push(<ToolGroup key={group[0].id} tools={group} />)
+        // widgetInteractive：同一个作用域判据（只有主会话正文可交互）；render_ui 面板据此
+        // 决定画块树还是代码块（只读面 = 代码块，见 blocks/RenderUiPanel 的注释）。
+        out.push(
+          <ToolGroup
+            key={group[0].id}
+            tools={group}
+            widgetInteractive={widgetInteractive}
+            {...(activeSessionId ? { widgetSessionId: activeSessionId } : {})}
+          />,
+        )
         continue
       }
       if (b.kind === 'compression') {
@@ -1823,6 +1893,10 @@ export default function Narrative({ viewSid, source, header, footer, density: de
       aria-live="polite"
       data-entered={enteredAt}
     >
+      {/* 「已回答」态的唯一下发通道（见 widgets/widgetStateContext 的长注释）：
+          context 而不是 props —— 只有 WidgetBlock（叶子）消费它，正文块的 memo 不受影响。
+          Provider 不产生 DOM 节点，版式与加它之前逐像素一致。 */}
+      <WidgetStateContext.Provider value={widgetState}>
       {/* 「加载更早」放最顶部（历史往上长）。只要 hasMore 就显示 ——
           用户必须能看见「这里还有更早的内容」，绝不能因为分页而让截断后的
           首屏看起来就是全部历史（那是静默丢数据，用户红线）。 */}
@@ -1871,6 +1945,7 @@ export default function Narrative({ viewSid, source, header, footer, density: de
           </button>
         </div>
       )}
+      </WidgetStateContext.Provider>
     </div>
   )
 }

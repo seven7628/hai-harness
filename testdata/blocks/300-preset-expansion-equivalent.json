@@ -1,0 +1,218 @@
+{
+  "name": "4 个预设的展开结果 === 手写等价原语（逐字节）",
+  "expect": "accept",
+  "why": "预设只是糖：展开拓扑固定，canonicalJson 必须与手写原语完全相同（否则就是第二套渲染器）",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "KpiCard",
+        {
+          "title": "今日概况",
+          "subtitle": "近 24 小时",
+          "stats": [
+            [
+              "QPS",
+              "6.2k"
+            ],
+            [
+              "命中率",
+              "85%"
+            ]
+          ],
+          "alert": [
+            "warn",
+            "缓存命中率下降 4%"
+          ]
+        }
+      ],
+      [
+        "LogTable",
+        {
+          "title": "错误日志",
+          "cols": [
+            [
+              "t",
+              "时间"
+            ],
+            [
+              "lv",
+              "级别"
+            ]
+          ],
+          "rows": [
+            [
+              "09:12",
+              "ERROR"
+            ],
+            [
+              "09:13",
+              "INFO"
+            ]
+          ]
+        }
+      ],
+      [
+        "Compare",
+        {
+          "title": "两种取舍",
+          "items": [
+            [
+              "方案 A",
+              "改 schema，一次到位。"
+            ],
+            [
+              "方案 B",
+              "加新工具，不动旧 schema。"
+            ]
+          ]
+        }
+      ],
+      [
+        "Steps",
+        {
+          "title": "步骤",
+          "steps": [
+            [
+              "1. 改词表",
+              "先加类型"
+            ],
+            [
+              "2. 补 fixture"
+            ]
+          ]
+        }
+      ]
+    ]
+  },
+  "expandsTo": {
+    "blocks": [
+      [
+        "Card",
+        {
+          "title": "今日概况",
+          "subtitle": "近 24 小时"
+        },
+        [
+          "KeyValue",
+          {
+            "items": [
+              [
+                "QPS",
+                "6.2k"
+              ],
+              [
+                "命中率",
+                "85%"
+              ]
+            ],
+            "layout": "grid"
+          }
+        ],
+        [
+          "Alert",
+          {
+            "level": "warn"
+          },
+          "缓存命中率下降 4%"
+        ]
+      ],
+      [
+        "Card",
+        {
+          "title": "错误日志"
+        },
+        [
+          "Table",
+          {
+            "cols": [
+              [
+                "t",
+                "时间"
+              ],
+              [
+                "lv",
+                "级别"
+              ]
+            ],
+            "rows": [
+              [
+                "09:12",
+                "ERROR"
+              ],
+              [
+                "09:13",
+                "INFO"
+              ]
+            ],
+            "sortable": true,
+            "filter": true
+          }
+        ]
+      ],
+      [
+        "Card",
+        {
+          "title": "两种取舍"
+        },
+        [
+          "Row",
+          {},
+          [
+            "Column",
+            {},
+            [
+              "Heading",
+              {
+                "level": 3
+              },
+              "方案 A"
+            ],
+            [
+              "Text",
+              {},
+              "改 schema，一次到位。"
+            ]
+          ],
+          [
+            "Column",
+            {},
+            [
+              "Heading",
+              {
+                "level": 3
+              },
+              "方案 B"
+            ],
+            [
+              "Text",
+              {},
+              "加新工具，不动旧 schema。"
+            ]
+          ]
+        ]
+      ],
+      [
+        "Card",
+        {
+          "title": "步骤"
+        },
+        [
+          "List",
+          {
+            "ordered": true,
+            "items": [
+              [
+                "1. 改词表",
+                "先加类型"
+              ],
+              [
+                "2. 补 fixture"
+              ]
+            ]
+          }
+        ]
+      ]
+    ]
+  }
+}

@@ -7,7 +7,7 @@
 //   ③ 关掉 content-visibility 后是否变快（验证「离屏跳过」是否在生效）
 //
 // 用法：node lab/probe-real-transcript-render.mjs <blocks.json> [url]
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 
@@ -16,7 +16,7 @@ const URL = process.argv[3] ?? 'http://localhost:5173/'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 
 const raw = readFileSync(FILE, 'utf8')
-console.log('数据：%s (%.1f MB)', FILE, raw.length / 1048576)
+console.log(`数据：${FILE} (${(raw.length / 1048576).toFixed(1)} MB)`)
 
 // 大 JSON 走 HTTP 拉（CDP eval 传 85MB 会超时）
 const srv = createServer((_req, res) => {
@@ -61,7 +61,7 @@ await page.eval(async (arg) => {
     turns: data.turns ?? [],
   })
 }, { url: DATA_URL })
-console.log('灌入 store：%d ms', Date.now() - t0)
+console.log(`灌入 store：${Date.now() - t0} ms`)
 
 // 等 Narrative 挂载 + reveal 铺开
 const mountStart = Date.now()
@@ -72,13 +72,13 @@ const m1 = await page.eval(() => ({
   users: document.querySelectorAll('.msg.user').length,
   bodyText: document.querySelector('.narrative')?.innerText?.length ?? 0,
 }))
-console.log('挂载后：DOM 节点 %d，.rt-turn %d，.msg.user %d（等 %d ms）', m1.dom, m1.turns, m1.users, Date.now() - mountStart)
+console.log(`挂载后：DOM 节点 ${m1.dom}，.rt-turn ${m1.turns}，.msg.user ${m1.users}（等 ${Date.now() - mountStart} ms）`)
 
 // 等铺开动画结束（reveal 每帧 25 块）
 for (let i = 0; i < 60; i++) {
   await wait(1000)
   const t = await page.eval(() => document.querySelectorAll('.rt-turn').length)
-  if (i === 2 || i === 9) console.log('  t+%ds：.rt-turn %d 个', i + 1, t)
+  if (i === 2 || i === 9) console.log(`  t+${i + 1}s：.rt-turn ${t} 个`)
   if (t >= m1.turns && t > 0 && i > 3) break
 }
 const m2 = await page.eval(() => ({
@@ -87,10 +87,10 @@ const m2 = await page.eval(() => ({
   users: document.querySelectorAll('.msg.user').length,
   bodyText: document.querySelector('.narrative')?.innerText?.length ?? 0,
 }))
-console.log('铺开后：DOM 节点 %d，.rt-turn %d，.msg.user %d，正文字符 %d', m2.dom, m2.turns, m2.users, m2.bodyText)
+console.log(`铺开后：DOM 节点 ${m2.dom}，.rt-turn ${m2.turns}，.msg.user ${m2.users}，正文字符 ${m2.bodyText}`)
 if (page.consoleErrors?.length) {
   console.log('')
-  console.log('!! 页面异常 %d 条：', page.consoleErrors.length)
+  console.log(`!! 页面异常 ${page.consoleErrors.length} 条：`)
   for (const e of page.consoleErrors.slice(0, 5)) console.log('   ', e.split('\n')[0])
 }
 
@@ -110,9 +110,9 @@ const per = await page.eval(async (sid) => {
   return times
 }, 's-real')
 console.log('')
-console.log('每条事件 → 全树重渲+排版：%s', per.map((x) => x.toFixed(0)).join('ms, ') + 'ms')
+console.log(`每条事件 → 全树重渲+排版：${per.map((x) => x.toFixed(0)).join('ms, ')}ms`)
 const avg = per.reduce((a, x) => a + x, 0) / per.length
-console.log('平均 %.0f ms/事件 → 28 事件/分钟 需要 %s 才能追平', avg, (avg * 28 / 60000).toFixed(1) + ' 分钟')
+console.log(`平均 ${avg.toFixed(0)} ms/事件 → 28 事件/分钟 需要 ${(avg * 28 / 60000).toFixed(1)} 分钟才能追平`)
 
 // 对照：把 content-visibility 关掉（模拟「跑着的那轮」被强制 visible 的效果）
 await page.eval(() => {
@@ -137,7 +137,7 @@ const per2 = await page.eval(async (sid) => {
   return times
 }, 's-real')
 const avg2 = per2.reduce((a, x) => a + x, 0) / per2.length
-console.log('对照（content-visibility: visible）：平均 %.0f ms/事件（放大 %.1f×）', avg2, avg2 / Math.max(avg, 0.001))
+console.log(`对照（content-visibility: visible）：平均 ${avg2.toFixed(0)} ms/事件（放大 ${(avg2 / Math.max(avg, 0.001)).toFixed(1)}×）`)
 
 await b.close()
 srv.close()

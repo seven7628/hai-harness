@@ -1,0 +1,31 @@
+{
+  "name": "ask_user：spec 与 options 同时给",
+  "target": "tool",
+  "expect": "accept",
+  "why": "§3.1 兼容规则 1：有 spec 就用 spec，options/multi 忽略并记 warning",
+  "payload": {
+    "questions": [
+      {
+        "question": "用哪个方案？",
+        "kind": "choice",
+        "spec": {
+          "options": [
+            {
+              "id": "a",
+              "label": "方案 A"
+            },
+            {
+              "id": "b",
+              "label": "方案 B"
+            }
+          ]
+        },
+        "options": [
+          "方案 A",
+          "方案 B"
+        ],
+        "multi": false
+      }
+    ]
+  }
+}

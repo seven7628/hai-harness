@@ -4,7 +4,7 @@
 // 实验组：这些 getter 返回**首次读到的缓存值** ⇒ tick 的读不再触发强制布局
 //
 // 同时统计：这些 getter 在空闲 2 秒里被读了多少次、读的是谁（按元素统计）。
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 

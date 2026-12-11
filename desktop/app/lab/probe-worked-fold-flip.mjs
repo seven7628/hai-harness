@@ -1,7 +1,7 @@
 // 探针：主 run 已 AgentEnd（Worked 已折叠）之后，**后台/被 promote 的 run** 起跑
 // 会不会把上一轮重新展开（高度 1fr ⇄ 0fr 来回）—— 用户 2026-11：抖动持续 2~4s 就停。
 import { readFileSync } from 'node:fs'
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const CP_PATH = process.env.CP_PATH || '/tmp/real-cp-settled.json'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))

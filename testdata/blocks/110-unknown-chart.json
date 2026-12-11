@@ -1,0 +1,17 @@
+{
+  "name": "未知类型 Chart → unknown_type（S2 不做图表，图表走产物）",
+  "expect": "reject",
+  "code": "unknown_type",
+  "why": "图表不是积木原语（§3.2 明确不做：→ 生成式 iframe/产物）；拒绝时要报出 S2 词表与预设名",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Chart",
+        {
+          "type": "bar"
+        }
+      ]
+    ]
+  }
+}

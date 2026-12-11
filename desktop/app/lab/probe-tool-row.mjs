@@ -1,7 +1,7 @@
 // 探针：被摘成后台任务、且**带部分输出**（checkpoint 恢复出来的 running 块）的工具行，
 // 行头到底占几行。用户 2026-11 截图：`停止 / 后台运行中` 挤在右端，时长 `· 2m43s…` 掉到第二行。
 // 用法：LAB_URL=http://localhost:5288/ node lab/probe-tool-row.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))

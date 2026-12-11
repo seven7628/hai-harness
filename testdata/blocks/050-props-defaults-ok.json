@@ -1,0 +1,46 @@
+{
+  "name": "缺省值不写进 props：只有 gap/level 的合法取值",
+  "expect": "accept",
+  "why": "§4 第五条：缺省即合理（Alert 默认 info、gap 只有 s|m|l），props 可以整个省略",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Row",
+        {
+          "gap": "l"
+        },
+        [
+          "Column",
+          {
+            "gap": "s"
+          },
+          [
+            "Heading",
+            {
+              "level": 4
+            },
+            "小标题"
+          ],
+          [
+            "Alert",
+            {},
+            "默认 info"
+          ]
+        ]
+      ],
+      [
+        "Alert",
+        {
+          "level": "error"
+        },
+        "错误态"
+      ],
+      [
+        "Badge",
+        {},
+        "默认 neutral"
+      ]
+    ]
+  }
+}

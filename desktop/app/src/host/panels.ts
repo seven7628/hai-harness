@@ -17,6 +17,7 @@
 //
 // 缺省值全部是 no-op：组件被单独渲染（单测、lab、P8-01a 的最小手机壳）时不会抛。
 import { createContext, useContext } from 'react'
+import type { StageWidgetInput, StageWidgetResult } from '../store/useAppStore'
 
 /** 一次性动作（引用稳定，桌面实现见 panels-desktop.tsx）。 */
 export interface HostPanelsActions {
@@ -32,6 +33,14 @@ export interface HostPanelsActions {
   openHtmlContentInBrowser(html: string): void
   /** Markdown 内嵌 widget 的 postMessage 回复（只在 shape 校验通过后调用）。 */
   receiveWidgetReply(text: string, id: string): void
+  /**
+   * 原生组件（```hai-ui）的动作 → 待发送条。**绝不自动发送**（通道 ② 红线）。
+   *
+   * 为什么要过 host seam：渲染点在 `markdown.tsx` / `components/widgets/**`，而手机包
+   * 复用同一份 Markdown —— 那里一旦 static import `useAppStore`，整棵桌面 wiring 会被
+   * 拖进手机包（见文件头的边界说明）。组件只认识这个动作，落点由宿主决定。
+   */
+  stageWidgetAction(input: StageWidgetInput): StageWidgetResult
 }
 
 /**
@@ -53,6 +62,14 @@ export interface HostCapabilities {
   artifactPreview: boolean
   /** 提示词分层预览（hub_agent_prompt_preview，只读）。 */
   promptPreview: boolean
+  /**
+   * 通道 ② **回传**能力：桌面 true，手机 false（协议 §12 的表面矩阵）。
+   *
+   * 手机上的 `receiveWidgetReply` 是 no-op（没有草稿区），于是 `<html>` 围栏里的 widget
+   * 点了「发送」什么都不会发生 —— 现状是**静默**，这正是被点名要修的漂移。能力为 false
+   * 时 `HtmlPreviewBlock` 明说「此组件需要回到桌面端交互」，不再假装已发送。
+   */
+  supportsWidgetReply: boolean
 }
 
 /** 桌面能力全开（默认值）：组件被单独渲染时与改造前完全一致。 */
@@ -61,6 +78,7 @@ export const DESKTOP_CAPABILITIES: HostCapabilities = {
   agentEditor: true,
   artifactPreview: true,
   promptPreview: true,
+  supportsWidgetReply: true,
 }
 
 export interface HostPanels extends HostPanelsActions {
@@ -79,6 +97,9 @@ const NOOP_ACTIONS: HostPanelsActions = {
   openFile: () => {},
   openHtmlContentInBrowser: () => {},
   receiveWidgetReply: () => {},
+  // 没有 provider 的组件（夹具/单测/lab）= 桌面语义，但通道 ② 的落点在这里是 no-op：
+  // 组件照样渲染（布局与只读态可测），动作被明确拒绝而不是"看起来发出去了"。
+  stageWidgetAction: () => 'rejected',
 }
 
 export const HostPanelsActionsContext = createContext<HostPanelsActions>(NOOP_ACTIONS)

@@ -1,0 +1,22 @@
+{
+  "name": "无样式逃逸：Card 不接受 style/className",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "§4 第三条：任意样式是「永远像同一个产品」的反面；静默丢弃等于替模型改它想说的话",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Card",
+        {
+          "title": "x",
+          "style": {
+            "color": "red"
+          },
+          "className": "big"
+        },
+        "正文"
+      ]
+    ]
+  }
+}
