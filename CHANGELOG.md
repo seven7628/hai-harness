@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-11
+
 ### Added
 
 - **上下文洞察：工作区 Token 汇总，并改为随包内置插件。** 新增「工作区 Token 汇总」模块
