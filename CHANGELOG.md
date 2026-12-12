@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **`describeTool` 回执改为原样携带工具的 `parameters`（JSON Schema）。** 以前是自造的
+  `params: [{name, optional?}]` 摘要：`type` / `required` / `enum` / `default` / 数组
+  `items` / 嵌套对象全部丢失，模型只能猜参数形状（2026-12 报障：「不知道类型，不知道是否
+  必填，不知道 Enum 有哪些」）。现在回执与 function_call 的 `parameters`、MCP `tools/list`
+  的 `inputSchema` 同形 —— schema 里声明了什么就返回什么，不再二次投影；`optional` 字段
+  随之删除（必填以 `required` 数组表达，无需反推）。
+
 ### Fixed
 
 - **远端 MCP 鉴权失败时，错误里终于带上服务端说的原因。** mcp-go 遇到 401 会丢掉响应
@@ -15,6 +24,10 @@ All notable changes to this project are documented here. The format follows
   最近一次 4xx/5xx 的状态码与前 4 KiB 响应体，连接失败时追加一句证据：
   `（服务器返回 401：MCP token 已被撤销 · 本次已附带请求头 Authorization）`。
   只列请求头**名字**、绝不回显值；响应体消息压成单行并裁到 200 字。
+- **Markdown 表格不再把行内代码从中间折断。** 单元格里的 chip 会在自身内部的空格处断行
+  （`paramView{Name,` / `Optional}`），读起来像两个符号；表格单元格改为 `white-space:
+  nowrap` 保护 chip、列宽留最小可读宽度（挤不下时由 `.md-table-wrap` 横滚），单元格改为
+  顶对齐并给出行高/内边距。
 
 ## [0.5.0] - 2026-12-11
 

@@ -713,8 +713,15 @@ func (b *bridge) opDescribe(args json.RawMessage) execproc.ScriptResult {
 	rep := describeReply{Name: raw, ScriptName: b.cat.RawNames[raw]}
 	if tl := b.byRaw[raw]; tl != nil {
 		rep.Description = tl.Description()
-		for _, p := range paramsOf(tl.Parameters()) {
-			rep.Params = append(rep.Params, paramView{Name: p.Name, Optional: p.Optional})
+		// 原样交出工具声明的 schema（function_call 的 parameters / MCP 的 inputSchema）：
+		// 手抄一份字段表就等于把「schema 里有什么」维护两遍，漏一个关键字（default /
+		// items / required）就是模型猜一轮参数。
+		if schema := tl.Parameters(); schema != nil {
+			encoded, err := json.Marshal(schema)
+			if err != nil {
+				return scriptError(fmt.Errorf("codemode describeTool: parameters of %q are not JSON-serialisable: %v", raw, err))
+			}
+			rep.Parameters = encoded
 		}
 	}
 	if ns := b.ns[namespaceNameOfRaw(b.byRaw[raw])]; ns != nil {

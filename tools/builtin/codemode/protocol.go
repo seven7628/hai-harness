@@ -140,22 +140,23 @@ type describeRequest struct {
 	Name string `json:"name"`
 }
 
-// describeReply describeTool 的回执（含所属 namespace 的 instructions —— 长使用
-// 指引刻意不进描述（预算只有 3000 token），要它就读这里）。
+// describeReply describeTool 的回执 = 一份与 function_call / MCP tools/list 同形的
+// 工具定义：name + description + parameters（**原始 JSON Schema**，不是摘要），外加
+// namespace 的长使用指引（预算只有 3000 token，长文刻意不进描述，要它就读这里）。
+//
+// 为什么回原始 schema 而不是自造的扁平参数表：模型的训练数据里 function_call 的
+// `parameters` / MCP 的 `inputSchema` 就是这个形状，type / required / enum / default /
+// array items / 嵌套对象**一次全在**；自造形状每漏一个关键字就多一轮「猜参数」。
+// 2026-12 报障的原话：「不知道类型，不知道是否必填，不知道 Enum 有哪些」—— 那些字段
+// 工具 schema 里本来都有，丢的是投影。
 type describeReply struct {
-	Name                  string      `json:"name"`
-	ScriptName            string      `json:"script_name"`
-	Description           string      `json:"description,omitempty"`
-	Params                []paramView `json:"params,omitempty"`
-	Namespace             string      `json:"namespace,omitempty"`
-	NamespaceDescription  string      `json:"namespace_description,omitempty"`
-	NamespaceInstructions string      `json:"namespace_instructions,omitempty"`
-}
-
-// paramView 参数签名的一项（脚本可读形状；descriptions.Param 是渲染用的内部形状）。
-type paramView struct {
-	Name     string `json:"name"`
-	Optional bool   `json:"optional,omitempty"`
+	Name                  string          `json:"name"`
+	ScriptName            string          `json:"script_name"`
+	Description           string          `json:"description,omitempty"`
+	Parameters            json.RawMessage `json:"parameters,omitempty"`
+	Namespace             string          `json:"namespace,omitempty"`
+	NamespaceDescription  string          `json:"namespace_description,omitempty"`
+	NamespaceInstructions string          `json:"namespace_instructions,omitempty"`
 }
 
 // ---- 3) scaffold 源码（宿主注入的 JS）----

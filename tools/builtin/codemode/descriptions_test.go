@@ -39,6 +39,9 @@ func TestDescriptionIntroContract(t *testing.T) {
 		{"仅成功脚本保留写入", "Writes are kept only when the script finishes"},
 		{"deferred 现查", "searchTools(query)"},
 		{"helpers 是 async，须 await", "await searchTools(query)"},
+		// 2026-12：describeTool 回执改为原始 schema（parameters）；正文要指出来，
+		// 否则模型只在「找不到工具」时才调它，填参数仍靠猜。
+		{"describeTool 给原始参数 schema", "returns the parameter JSON Schema"},
 		// 2026-12 报障：旧句 "(searchTools takes {limit, namespace, exact})" 被读成
 		// 「整个参数是一个对象」，脚本里写出 searchTools({query:…})。现在把「query 是
 		// 第一位、options 是第二位」写死，并由下面的 forbidden 挡住旧措辞回潮。

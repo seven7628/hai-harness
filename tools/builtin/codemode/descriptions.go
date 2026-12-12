@@ -124,7 +124,7 @@ many separate tool calls.
 Use this mainly for tools that are NOT in your tool list - e.g. MCP server tools: call
 searchTools(query), then call them. Built-in tools (bash, read_file, grep, todo_*) are
 called directly, never through a script - a single call only adds a process spawn and
-returns JSON instead of text. Scripts are for loops, concurrency, filtering large results.
+returns JSON instead of text.
 
 Pass raw JavaScript source - not JSON, not a quoted string, not a markdown code fence.
 Top-level "await" and "return" work, and the value you return becomes this tool's result.
@@ -159,7 +159,7 @@ Helpers:
 - await searchTools(query) and await describeTool(name) find tools not listed below.
   query is a string, opts go 2nd: {limit, namespace, exact}. Hits carry both "name" and
   "canonical_name"; either works in tools[...]. Both are async - an un-awaited call just
-  hands you a Promise.
+  hands you a Promise; describeTool also returns the parameter JSON Schema.
 
 Isolation: the script runs in its own process with an allowlisted environment and enforced
 quotas (memory, wall clock, output size); tools.* is the supported way out.`

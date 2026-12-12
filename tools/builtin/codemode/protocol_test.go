@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -437,8 +438,15 @@ func TestHostOpSearchAndDescribe(t *testing.T) {
 	if err := json.Unmarshal(d.Value, &drep); err != nil {
 		t.Fatalf("回执不对: %s (err=%v)", d.Value, err)
 	}
-	if drep.Name != "read_file" || drep.ScriptName != "read_file" || len(drep.Params) != 1 {
+	if drep.Name != "read_file" || drep.ScriptName != "read_file" || len(drep.Parameters) == 0 {
 		t.Fatalf("describeTool 回执不全: %+v", drep)
+	}
+	var paramSchema map[string]any
+	if err := json.Unmarshal(drep.Parameters, &paramSchema); err != nil {
+		t.Fatalf("parameters 不是合法 JSON Schema: %v (%s)", err, drep.Parameters)
+	}
+	if props, _ := paramSchema["properties"].(map[string]any); props["path"] == nil {
+		t.Fatalf("parameters 少了 path 属性: %s", drep.Parameters)
 	}
 	if drep.NamespaceInstructions == "" {
 		t.Fatalf("namespace 的 instructions 必须经 describeTool 给: %+v", drep)
@@ -453,6 +461,67 @@ func TestHostOpSearchAndDescribe(t *testing.T) {
 	// 未知保留操作。
 	if r := b.hostOp(context.Background(), "$codemode:nope", json.RawMessage(`{}`)); !r.IsError {
 		t.Fatal("未知保留操作应报错")
+	}
+}
+
+// TestDescribeReplyCarriesTheFunctionCallSchema 回归钉子：describeTool 的 parameters
+// 必须是工具自己声明的 JSON Schema（function_call 的 parameters / MCP 的 inputSchema
+// 同形），而不是自造的摘要 —— 模型对那个形状是训练有素的。
+//
+// 2026-12 报障：「不知道类型，不知道是否必填，不知道 Enum 有哪些，default / array
+// 也没给」。这些关键字 schema 里本来都有，丢的是投影；原样转交才不会再漏。
+func TestDescribeReplyCarriesTheFunctionCallSchema(t *testing.T) {
+	t.Parallel()
+	schema := tools.Obj(map[string]any{
+		"name": tools.Str("widget name"),
+		"size": tools.Map{"type": "integer", "description": "size in px", "default": 12},
+		"kind": tools.Map{"type": "string", "description": "widget kind", "enum": []any{"a", "b"}},
+		"tags": tools.Map{"type": "array", "description": "labels",
+			"items": tools.Map{"type": "string", "enum": []any{"x", "y"}}},
+	}, "name")
+	stub := &tierStub{
+		BaseTool: tools.BaseTool{Name_: "widget", Description_: "make a widget", Params_: schema},
+		exp:      tools.ExposureCodemode,
+	}
+	b, _ := newOpBridge(t, stub)
+
+	r := b.hostOp(context.Background(), opDescribe, json.RawMessage(`{"name":"widget"}`))
+	if r.IsError {
+		t.Fatalf("describeTool 失败: %s", r.Value)
+	}
+	var rep describeReply
+	if err := json.Unmarshal(r.Value, &rep); err != nil {
+		t.Fatalf("回执解析失败: %v", err)
+	}
+	if len(rep.Parameters) == 0 {
+		t.Fatalf("回执没有 parameters: %s", r.Value)
+	}
+	t.Logf("describeTool 回执: %s", r.Value)
+
+	// 逐字段等价：不是「包含若干关键字」，而是**同一份 schema**（联合类型、默认值、
+	// 数组 items、required、additionalProperties 全部随原样走）。
+	wantJSON, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatalf("marshal 期望 schema: %v", err)
+	}
+	var got, want any
+	if err := json.Unmarshal(rep.Parameters, &got); err != nil {
+		t.Fatalf("parameters 不是合法 JSON: %v", err)
+	}
+	if err := json.Unmarshal(wantJSON, &want); err != nil {
+		t.Fatalf("期望 schema 不是合法 JSON: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parameters 与工具 schema 不一致：\n got=%s\nwant=%s", rep.Parameters, wantJSON)
+	}
+	for _, needle := range []string{`"required":["name"]`, `"default":12`, `"enum":["a","b"]`, `"items":{"enum":["x","y"],"type":"string"}`} {
+		if !strings.Contains(string(rep.Parameters), needle) {
+			t.Errorf("parameters 缺 %s: %s", needle, rep.Parameters)
+		}
+	}
+	// 旧形状不再出现：自造的 params 摘要（含 optional）与 schema 是两份真源。
+	if strings.Contains(string(r.Value), `"params"`) {
+		t.Errorf("回执不该再带自造的 params 摘要: %s", r.Value)
 	}
 }
 

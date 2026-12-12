@@ -550,6 +550,9 @@ func namespaceNameOf(tl tools.Tool) string {
 // 认识的形状是 tools.Obj 的产物（{"type":"object","properties":{…},"required":[…]}}）；
 // 认不出来的（第三方工具的奇怪 schema）退化成「没有参数」，渲染成 `name()` —— 宁可
 // 少写两个参数名，也不要让描述字节随 map 迭代顺序抖动或直接 panic。
+//
+// 只取 name/optional：目录签名是**压缩**形态（每轮都在前缀里），完整 schema 由
+// describeTool 的 parameters 原样给出（见 protocol.go 的 describeReply）。
 func paramsOf(schema any) []Param {
 	obj, ok := schema.(map[string]any)
 	if !ok {

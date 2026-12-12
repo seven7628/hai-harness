@@ -3126,14 +3126,29 @@ body.is-electron .left.collapsed .rail .rbtn {
 .md-table-wrap > table {
   margin: 0;
 }
+/* 单元格：顶对齐（短值不再悬在整行中间），行高与正文一致，留一点纵向呼吸。 */
 .md th,
 .md td {
   border: 1px solid var(--border);
-  padding: 4px 10px;
+  padding: 5px 10px;
   text-align: left;
+  vertical-align: top;
+  line-height: 1.55;
 }
 .md th {
   background: var(--surface);
+}
+/* 单元格里的行内代码是一个整体。默认 white-space:normal 会在 chip **内部的空格**
+   断行（实测：`paramView{Name, Optional}` 断成 `paramView{Name,` / `Optional}`，
+   读起来像两个符号）。宽表由 .md-table-wrap 横滚兜底，不靠折断 chip 省宽度。 */
+.md :is(th, td) :not(pre) > code {
+  white-space: nowrap;
+}
+/* 列宽跟着内容走：每列留一个可读下限，再挤就让整张表横滚 —— 否则多列表格会把
+   一列压成「一字一行」（与代码块 .cb-body 同一策略）。 */
+.md th,
+.md td {
+  min-width: 6.5em;
 }
 .md hr {
   border: none;

@@ -1242,8 +1242,23 @@ return { kinds: kinds, hits: hits, one: one, img: img };
 			t.Fatalf("searchTools 泄漏了 hidden 工具: %+v", hit)
 		}
 	}
-	if got.One.Description == "" || len(got.One.Params) != 1 || got.One.Params[0].Name != "path" {
+	if got.One.Description == "" || len(got.One.Parameters) == 0 {
 		t.Fatalf("describeTool 结果不全: %+v", got.One)
+	}
+	// parameters 就是工具声明的 schema（function_call / MCP inputSchema 同形）：
+	// read_file 只有一个必填 path。
+	var oneSchema struct {
+		Properties map[string]any `json:"properties"`
+		Required   []string       `json:"required"`
+	}
+	if err := json.Unmarshal(got.One.Parameters, &oneSchema); err != nil {
+		t.Fatalf("parameters 不是合法 schema: %v (%s)", err, got.One.Parameters)
+	}
+	if _, ok := oneSchema.Properties["path"]; !ok {
+		t.Fatalf("parameters 少了 path 属性: %s", got.One.Parameters)
+	}
+	if len(oneSchema.Required) != 1 || oneSchema.Required[0] != "path" {
+		t.Fatalf("parameters 的 required 不对: %s", got.One.Parameters)
 	}
 	if got.One.NamespaceInstructions == "" || strings.Contains(got.One.Description, "Long-form instructions") {
 		t.Fatalf("namespace 的 instructions 只能经 describeTool 给，不能进描述: %+v", got.One)
