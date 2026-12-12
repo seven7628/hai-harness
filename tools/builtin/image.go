@@ -134,7 +134,7 @@ func loadImageForModel(ctx context.Context, path string, data []byte, maxBytes i
 	// 头部就能拿到尺寸（decodeImageSize 只读头，不解像素）⇒ 拒绝是零成本的。
 	if sizeErr == nil && int64(w)*int64(h) > maxImagePixels {
 		return imageContentResult{}, fmt.Errorf(
-			"%s is %dx%d (%d megapixels), too large to decode here (limit %d megapixels); shrink it first (e.g. `%s`) and read the smaller file",
+			"%s is %dx%d (%d megapixels), too large to decode here (limit %d megapixels); shrink it first (e.g. `%s` if this session has a bash tool), or ask the user for a smaller copy",
 			name, w, h, (int64(w)*int64(h))/(1<<20), maxImagePixels>>20, shrinkImageExample(path))
 	}
 	if cerr := ctx.Err(); cerr != nil {
@@ -174,7 +174,7 @@ func loadImageForModel(ctx context.Context, path string, data []byte, maxBytes i
 
 	if !format.decodable {
 		return imageContentResult{}, fmt.Errorf(
-			"%s is %s (%s) and exceeds the inline limit (%s); this harness cannot re-encode %s. Convert it first (e.g. %s) or read the original source instead",
+			"%s is %s (%s) and exceeds the inline limit (%s); this harness cannot re-encode %s. Convert it first (e.g. %s if this session has a bash tool), ask the user for a converted copy, or read the original source instead",
 			name, format.mime, humanSize(len(data)), humanSize(maxBytes), format.ext, convertImageExample())
 	}
 

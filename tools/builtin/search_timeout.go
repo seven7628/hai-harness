@@ -70,3 +70,23 @@ func toolCancelledError(ctx context.Context, tool string) error {
 		return ctx.Err()
 	}
 }
+
+// fileToolCancelledError 文件类工具（read_file / write_file / edit_file）的取消/超时。
+//
+// 为什么不复用 toolCancelledError：那句是给**搜索**写的（加 include filter / 换子目录），
+// 对 write_file/edit_file 是无意义动作；而取消意味着用户/会话打断了这次调用，
+// 重试不是正确反应（与 tools/engine.go 的 canceled 口径一致：不该建议重试或调大 timeout）。
+func fileToolCancelledError(ctx context.Context, tool string) error {
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return recoveryError("tool_timeout", "narrow_scope",
+			fmt.Sprintf("%s exceeded the %s time limit", tool, fileToolTimeout),
+			"Work on a smaller part: read a narrower line range (start_line/end_line), or split the change into smaller steps.")
+	case errors.Is(ctx.Err(), context.Canceled):
+		return recoveryError("canceled", "wait_for_user",
+			fmt.Sprintf("%s was interrupted before finishing (user interrupt or session closed)", tool),
+			"Do not retry unless the user asks; report what happened and continue when they respond.")
+	default:
+		return ctx.Err()
+	}
+}

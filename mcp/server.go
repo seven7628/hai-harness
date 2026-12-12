@@ -347,9 +347,12 @@ func (s *Server) startError(err error) error {
 	if reason == "" {
 		return base // 命令没问题：是启动/协议层的错，原文更有信息量
 	}
+	// 下一步是**用户**的（装命令 / 填绝对路径 / 改 PATH），模型执行不了 ——
+	// 明说「告诉用户」，并说明「重试不会改变结果」，否则模型会反复调这个服务器。
 	return fmt.Errorf("mcp %s: 启动失败：命令 %q 不可用（%s）。"+
-		"请确认已安装（uv / uvx / python3 等），或在「命令」里填可执行文件的绝对路径"+
-		"（如 /opt/homebrew/bin/uvx）；也可把安装目录加入 PATH 后重启应用",
+		"这台服务器需要该命令可执行（uv / uvx / python3 等）。请把这件事告诉用户："+
+		"让他们在「设置 → 外部工具」里安装它、或把「命令」填成绝对路径（如 /opt/homebrew/bin/uvx），"+
+		"或把安装目录加进 PATH 后重启应用。在用户确认之前不要再调用这个服务器的工具——重试同一个工具不会改变结果",
 		s.name, s.cfg.Command, reason)
 }
 

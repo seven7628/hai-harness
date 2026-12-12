@@ -2778,6 +2778,10 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 	// PreToolUse additionalContext（v2）：按 callID 暂存，执行后追加到该调用结果；
 	// 阻断时并入拒绝原因。模型下一轮能看到，与 Claude 语义对齐。
 	preContext := map[string]string{}
+	// 只读声明表（工具名 → 是否自报只读）：C5 失败账本的清理判据用它
+	// （见 recordToolOutcomes/mayChangeState）。与模式过滤同源（isReadOnly）：
+	// 工具自报只读是唯一可信来源，未声明 = 非只读 = 可能改工作区。
+	readOnlyByName := make(map[string]bool, len(calls))
 	for _, c := range calls {
 		// C5 去重守卫（换键后的拦截条件）：键仍是 (工具名, 参数) 的 sha256，但命中要求
 		// **该键在紧邻的上一轮工具轮里也失败过**且其间无状态变更（清理规则保证后者）。
@@ -2795,6 +2799,7 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 			seq = append(seq, c)
 			continue
 		}
+		readOnlyByName[c.Name] = isReadOnly(t)
 		if ac.Mode != nil && ac.Mode.AllowTool != nil && !ac.Mode.AllowTool(t) {
 			// 模式防御与 schema 过滤同源（同一份 AllowTool）：plan 模式语义是
 			// 禁止而非待审，直接拒绝结果回传，模型可见后自行调整。
@@ -2970,7 +2975,7 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 	// （不要求 ToolError 信封——bash/散文错误因此才进得来；信封可用时额外留
 	// next_action/fix 供拦截文案用），随后按状态变更清理（见 recordToolOutcomes 注释）。
 	// 位置与旧记录点一致（批末、回写前）：账本描述的是「这一轮工具执行发生了什么」。
-	recordToolOutcomes(ac, calls, results)
+	recordToolOutcomes(ac, calls, results, readOnlyByName)
 	// PreToolUse additionalContext：追加到**执行过**的调用结果（模型的下一轮可见）。
 	// 放在账本之后：失败分类看的是原始结果，不被注入文案污染。
 	for i := range results {

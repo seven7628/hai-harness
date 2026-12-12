@@ -85,7 +85,7 @@ func pluginToolsDeferred(mf surfaceManifest, codemodeEnabled bool) bool {
 // 四条信息：点名的是哪个插件、工具在引擎里的**全名**、它们此刻在不在工具表里、
 // 以及（藏起来时）怎么找回来。少写「在不在」这一条，模型会去调一个它看不见的名字
 // —— 那不是错叫，是提示没说清。
-func pluginRefModelHint(id, name string, tools []string, registered, deferred bool) string {
+func pluginRefModelHint(id, name string, mf surfaceManifest, tools []string, registered, deferred bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "The user is referencing the plugin %q", id)
 	if n := strings.TrimSpace(name); n != "" && n != id {
@@ -113,7 +113,10 @@ func pluginRefModelHint(id, name string, tools []string, registered, deferred bo
 		fmt.Fprintf(&b, " (+%d more)", len(tools)-len(shown))
 	}
 	b.WriteString(".\n")
-	b.WriteString("They are read-only queries against the team's internal systems (logs, metrics, runtime, code).\n")
+	// 副作用只按 manifest 的 read_only 声明说（2026-12 hint 清理）：旧文案无条件断言
+	// "They are read-only" —— 而 manifest 允许 read_only:false + scope:global，宿主的审批
+	// 也按 decl.ReadOnly 区分。替插件保证只读，模型就会以为调用无副作用、不用交代。
+	b.WriteString(pluginToolEffects(mf, shown))
 
 	if deferred {
 		// deferred 档：不进工具表、也不进 codemode 描述，只能现查。三个锚点缺一不可 ——
@@ -130,6 +133,35 @@ func pluginRefModelHint(id, name string, tools []string, registered, deferred bo
 			"`features.surfaceTools` is off. Tell the user to enable it (Settings → Surfaces) instead of pretending to query.\n")
 	}
 	return b.String()
+}
+
+// pluginToolEffects 按 manifest 的 read_only 声明给一句**事实**（缺失的声明不算只读）。
+// 只覆盖**列给模型的那几个**工具（shown），避免提示被长清单撑开。
+func pluginToolEffects(mf surfaceManifest, shown []string) string {
+	if len(shown) == 0 {
+		return ""
+	}
+	declared := make(map[string]bool, len(mf.Tools))
+	for _, t := range mf.Tools {
+		declared[t.Name] = t.ReadOnly
+	}
+	var roNames, rwNames []string
+	for _, name := range shown {
+		if declared[name] {
+			roNames = append(roNames, name)
+			continue
+		}
+		rwNames = append(rwNames, name) // 未声明 read_only = 可能有副作用（保守）
+	}
+	switch {
+	case len(rwNames) == 0:
+		return "Their manifest declares all of these read-only (read_only: true).\n"
+	case len(roNames) == 0:
+		return "Their manifest does not declare them read-only — they may have side effects, and the usual approval policy applies.\n"
+	default:
+		return fmt.Sprintf("Declared read-only: %s; may have side effects: %s.\n",
+			strings.Join(roNames, ", "), strings.Join(rwNames, ", "))
+	}
 }
 
 // pluginRefUIText 转录里那个块显示的正文（中文，给人看）：引用事实 + 工具数。

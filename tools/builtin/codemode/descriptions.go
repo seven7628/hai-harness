@@ -829,7 +829,9 @@ func renderServerHints(callable []CatalogTool, deferred map[string]bool) string 
 // renderServerHintsMCP 原样的 MCP 那句（拆出来只为让插件那句能共用同一份列举逻辑）。
 func renderServerHintsMCP(names []string, byNS map[string][]string) string {
 	var b strings.Builder
-	b.WriteString("Connected MCP servers (their tools are not in your tool list): ")
+	// 不写 "Connected"：会话内 server 掉线后工具仍以 deferred 注册着，描述是字节稳定的
+	// （前缀缓存），声称连接状态就是一句会过期的断言。
+	b.WriteString("MCP servers registered in this session (their tools are not in your tool list): ")
 	for i, ns := range names {
 		if i >= serverHintMaxServers {
 			b.WriteString("…")

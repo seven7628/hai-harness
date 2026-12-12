@@ -4707,7 +4707,7 @@ func (m *manager) dispatch(c command) {
 			name := manifestDisplayName(mf, pluginID)
 			codemodeOn := loadCodemodeSettingsQuiet().Enabled
 			deferred := pluginToolsDeferred(mf, codemodeOn)
-			if err := bs.s.Ask(context.Background(), core.NewMCPRefMessage(pluginRefModelHint(pluginID, name, tools, m.surfaceToolsEnabled(), deferred))); err != nil {
+			if err := bs.s.Ask(context.Background(), core.NewMCPRefMessage(pluginRefModelHint(pluginID, name, mf, tools, m.surfaceToolsEnabled(), deferred))); err != nil {
 				m.resp(c, false, err.Error(), nil)
 				return
 			}

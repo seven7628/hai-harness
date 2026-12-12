@@ -927,7 +927,7 @@ type evalMCPCase struct {
 // 却**从不提 server 名字**。模型面对「agent-server 有哪些测试环境」时，没有任何线索
 // 把这句话和「ai-test 平台」联系起来。名字抖动会击穿一次前缀缓存（连/断 server 时），
 // 但那是会话级的，不是每请求。
-const mcpServersIntro = "\n\nConnected MCP servers: ai-test (test platform: environments, scenarios, datasets), " +
+const mcpServersIntro = "\n\nMCP servers registered in this session: ai-test (test platform: environments, scenarios, datasets), " +
 	"ai-deployment (release platform: deployments, images, pipelines). Call searchTools(query) to find their tools."
 
 // mcpToolNamesIntro 自动推导版：只用**已注册工具的名字**当能力提示（去掉哈希后缀），
@@ -935,7 +935,7 @@ const mcpServersIntro = "\n\nConnected MCP servers: ai-test (test platform: envi
 // 不需要额外配置字段、也不需要额外连接。
 func mcpToolNamesIntro(limit int) string {
 	var b strings.Builder
-	b.WriteString("\n\nConnected MCP servers:")
+	b.WriteString("\n\nMCP servers registered in this session:")
 	for _, srv := range evalMCPServers {
 		b.WriteString(" " + srv.ns + " (")
 		i := 0
@@ -963,7 +963,7 @@ func mcpToolNamesIntro(limit int) string {
 
 // mcpNamesIntro 只有名字（settings.json 的 mcpServers 里真实存在的信息量：没有描述）。
 // 用来验证「必须带能力提示」还是「知道有这么个 server 就够」。
-const mcpNamesIntro = "\n\nConnected MCP servers: ai-test, ai-deployment. " +
+const mcpNamesIntro = "\n\nMCP servers registered in this session: ai-test, ai-deployment. " +
 	"Call searchTools(query) to find their tools."
 
 // sysPromptCapabilities 另一个候选落点：写进**宿主系统提示词**而不是工具 schema。
@@ -996,7 +996,7 @@ var deferredGuidanceTail = "Call searchTools(query) inside the script to find an
 // 为什么需要它：生产现在**自带**这句，所以任何对照臂都必须从「去掉这句」的基线上重建，
 // 否则就是「生产提示 + 臂提示」叠两层 —— 一个臂自己跟自己比，读数全废。这是评测装置
 // 的自身正确性问题，不是文案问题。
-var serverHintRe = regexp.MustCompile(`\n\nConnected MCP servers \(their tools are not in your tool list\):[^\n]*\. Call searchTools\(query\) to find them, then call them\.`)
+var serverHintRe = regexp.MustCompile(`\n\nMCP servers registered in this session \(their tools are not in your tool list\):[^\n]*\. Call searchTools\(query\) to find them, then call them\.`)
 
 // stripServerHint 去掉自动能力提示句（= 改动前的线上形态）。
 func stripServerHint(in []core.ToolSchema) []core.ToolSchema {
@@ -1447,14 +1447,14 @@ func TestCodemodeMCPEvalSelfCheck(t *testing.T) {
 		{"servers", 1}, {"both", 1}, {"sysprompt", 0}, {"guidance", 1},
 		{"searchhint", 1}, // searchhint 只改**结果文本**，不动描述
 	} {
-		got := strings.Count(descOf(mcpSchemas(t, eng, c.arm)), "Connected MCP servers")
+		got := strings.Count(descOf(mcpSchemas(t, eng, c.arm)), "MCP servers registered in this session")
 		if got != c.want {
 			t.Errorf("臂 %s：能力提示句出现 %d 次，want %d（2 次 = 叠了两层，读数会失真）", c.arm, got, c.want)
 		}
 	}
 	// 生产描述确实带提示句且带延迟档指引（两者都是模型面文案，缺一个都说明装配没接上）。
 	prod := descOf(mcpSchemas(t, eng, "current"))
-	for _, want := range []string{"Connected MCP servers", codemode.DEFERRED_TOOLS_GUIDANCE} {
+	for _, want := range []string{"MCP servers registered in this session", codemode.DEFERRED_TOOLS_GUIDANCE} {
 		if !strings.Contains(prod, want) {
 			t.Fatalf("线上描述缺 %q:\n%s", want, prod)
 		}
@@ -1463,7 +1463,7 @@ func TestCodemodeMCPEvalSelfCheck(t *testing.T) {
 	g := descOf(mcpSchemas(t, eng, "guidance"))
 	if !strings.Contains(g, "The servers listed below are already connected") ||
 		!strings.Contains(g, "do not ask the user first") ||
-		!strings.Contains(g, "Connected MCP servers") {
+		!strings.Contains(g, "MCP servers registered in this session") {
 		t.Errorf("guidance 臂文案不对:\n%s", g)
 	}
 	// 增量式改动：原指引逐字保留（一次），不是替换/重复。

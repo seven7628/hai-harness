@@ -20,6 +20,7 @@ it encodes the decisions that are expensive to re-derive and easy to regress.
   lever; `agent.context_budget_tokens` caps the effective window — **opt-in only, never a per-provider
   default**: unset means the model's real window (a 1M model gets 1M), otherwise the picker and the
   status bar disagree and it reads as a silently downgraded capability.
+- **Model-facing hints are evidence-only.** 工具结果里的提示语（`TOOL_ERROR` 的 `next_action/fix`、各工具尾句、`task_output.hint`、注入的 reminder）只准陈述**本次调用拿得到的证据** + 一个可执行的下一步。**归因不许猜**：「不是参数问题 / 不是权限问题 / 什么都没变 / 结果已送达 / 参数与权限都不涉及」这类断言，只能来自工具自报的只读声明、结构化 `Exec` 结局、账本里确有的记录；来自白名单、字符串匹配或状态码族推断的，一律不写（宁可不说）。2026-12 报障：上游回 `details:"validation failed"`，我们的 hint 却断言「参数与权限都没问题」，模型于是只做无效重试；同仓实例见 `agents/fileledger.go` 的 `repeated_failed_call`（旧文案 “no file/todo change happened since”，判据却看不见 bash 写盘）。命中同类问题的既有范例：管道失败归因歧义时明确说不知道（`tools/exec_status.go` 的 `stage name omitted`）。
 - **Tool schemas must be byte-stable across session state.** `tools` is the first cache segment; cwd,
   counts or any per-request value in a description resets the whole prefix. Dynamic state belongs in
   tool results (bash reports `Working directory is now <dir>`).

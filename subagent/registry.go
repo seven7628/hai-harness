@@ -855,7 +855,7 @@ func (r *Registry) runAndFinalize(t *Task, run func(context.Context, *Task) (str
 	// "context deadline exceeded"，用户会误读为任务本身出错而不知该放大上限还是改方向。
 	// 用 r.asyncCtx.Err() 排除「会话关闭/AbandonAll 主动取消」这一类（那种不算超时）。
 	if err != nil && ctx.Err() == context.DeadlineExceeded && r.asyncCtx.Err() == nil {
-		err = fmt.Errorf("background task exceeded its time limit (%s) and was stopped; %w — the rounds completed so far are kept in its journal (readable via TaskOutput); raise the limit (Registry.SetAsyncTimeout) or split the task into smaller ones", limit, err)
+		err = fmt.Errorf("background task exceeded its time limit (%s) and was stopped; %w — the rounds completed so far are kept in its journal (readable via TaskOutput); split the task into smaller ones, or ask the user to raise the background-task limit in settings", limit, err)
 	}
 	t.mu.Lock()
 	abandoned := t.Status == TaskAbandoned // AbandonAll 已标记 → 不改终态、不通知（防往新会话乱推）

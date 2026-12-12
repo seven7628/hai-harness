@@ -340,14 +340,16 @@ func TestTaskOutputSurfaceDoesNotInviteWaiting(t *testing.T) {
 	if strings.Contains(running, "wait_seconds") {
 		t.Errorf("运行中提示不许建议阻塞等待，got %q", running)
 	}
-	if !strings.Contains(running, "自动送达") {
-		t.Errorf("运行中提示要说明结果会自动送达，got %q", running)
+	// 2026-12：措辞从「会自动送达」改成「会推回主会话 + 自查路径」——投递是 best-effort，
+	// 任务状态里看不到「到底送达没有」，不该替它保证。
+	if !strings.Contains(running, "推回主会话") {
+		t.Errorf("运行中提示要说明结果会推回主会话，got %q", running)
 	}
 	view := progressView(TaskInfo{ID: "task-1", Status: TaskRunning}, JournalProgress{}, 1200, "progress")
 	if strings.Contains(view.Hint, "wait_seconds") {
 		t.Errorf("进度唤醒提示不许建议再调一次等待，got %q", view.Hint)
 	}
-	if !strings.Contains(view.Hint, "自动送达") {
-		t.Errorf("进度唤醒提示要说明结果会自动送达，got %q", view.Hint)
+	if !strings.Contains(view.Hint, "推回主会话") {
+		t.Errorf("进度唤醒提示要说明结果会推回主会话，got %q", view.Hint)
 	}
 }

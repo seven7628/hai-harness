@@ -612,7 +612,7 @@ func (t *readFileTool) ValidParams(_ context.Context, _, arguments string) error
 func (t *readFileTool) Call(ctx context.Context, _, arguments string) (string, error) {
 	// ctx 已取消/已超时 ⇒ 立刻返回，不做任何 I/O（改造前工具完全不看 ctx）。
 	if err := ctx.Err(); err != nil {
-		return "", toolCancelledError(ctx, "read_file")
+		return "", fileToolCancelledError(ctx, "read_file")
 	}
 	var a readArgs
 	if err := json.Unmarshal([]byte(arguments), &a); err != nil {
@@ -685,7 +685,9 @@ func (t *readFileTool) Call(ctx context.Context, _, arguments string) (string, e
 		// 一个 2 GB 的 PNG ⇒ 2 GB 常驻 + 之后 image.Decode 再 3.6 GB。
 		// 编码体积闸（3 MiB）在**读完之后**才判 ⇒ 读的时候没有任何保护。
 		if st, serr := f.Stat(); serr == nil && st.Size() > maxImageRawBytes {
-			return "", fmt.Errorf("read_file: %s is %s — too large to read inline (limit %s); shrink or convert it first (e.g. `%s`)",
+			// 不无条件点名 shell（Work persona 没有）：给出路时带上「有这个能力的话」。
+			// 同一教训见 WithBinaryHint 注释（禁止点名本会话没有的工具）。
+			return "", fmt.Errorf("read_file: %s is %s — too large to read inline (limit %s); resize it first (e.g. `%s` if this session has a bash tool), or ask the user for a smaller copy",
 				a.Path, humanSize(int(st.Size())), humanSize(maxImageRawBytes), shrinkImageExample(a.Path))
 		}
 		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
@@ -796,7 +798,13 @@ func notFoundError(p, tool, cwd, hint string) error {
 	if strings.TrimSpace(cwd) != "" {
 		dir = " (current directory: " + cwd + ")"
 	}
-	return fmt.Errorf("%s: file not found: %s%s%s (use glob to locate the file first, or inspect the workspace)", tool, p, dir, hint)
+	// 下一步按工具给（2026-12 hint 清理）：edit_file 遇到不存在的文件，该做的是
+	// 「用 write_file 新建」，不是「用 glob 找一遍」——那句是 read_file 的台词。
+	tail := "use glob to locate the file first, or inspect the workspace"
+	if tool == "edit_file" {
+		tail = "the file does not exist — create it with write_file, or verify the path with glob"
+	}
+	return fmt.Errorf("%s: file not found: %s%s%s (%s)", tool, p, dir, hint, tail)
 }
 
 // statPathHint 同 statPath，但「文件不存在」时附一条同目录近似条目建议（read_file 专用：
@@ -1075,7 +1083,7 @@ func (t *writeFileTool) DescribeFor(ctx context.Context) string {
 func (t *writeFileTool) Call(ctx context.Context, _, arguments string) (string, error) {
 	// ctx 已取消/已超时 ⇒ 立刻返回（改造前工具完全不看 ctx）。
 	if err := ctx.Err(); err != nil {
-		return "", toolCancelledError(ctx, "write_file")
+		return "", fileToolCancelledError(ctx, "write_file")
 	}
 	// 清空本次调用的 diff（ctx 槽 + 镜像）：上次调用的变更不得泄漏到本次。
 	t.setDiff(ctx, nil)
@@ -1284,7 +1292,7 @@ func matchEditStrings(file, old, new string) (string, string, int) {
 func (t *editFileTool) Call(ctx context.Context, _, arguments string) (string, error) {
 	// ctx 已取消/已超时 ⇒ 立刻返回（改造前工具完全不看 ctx）。
 	if err := ctx.Err(); err != nil {
-		return "", toolCancelledError(ctx, "edit_file")
+		return "", fileToolCancelledError(ctx, "edit_file")
 	}
 	// 清空本次调用的 diff（ctx 槽 + 镜像）：上次调用的变更不得泄漏到本次。
 	t.setDiff(ctx, nil)
@@ -1412,10 +1420,11 @@ func readAllLocked(ctx context.Context, lock *os.File, p string) (string, error)
 	return string(buf), nil
 }
 
-// fileTooLargeError 构造「文件太大，整文件读改写不做」的可恢复错误（指路 bash/python）。
+// fileTooLargeError 构造「文件太大，整文件读改写不做」的可恢复错误（指路 bash/python，
+// 但**带上条件**：没有 shell 的会话该转人工/分片，而不是去调一个不存在的工具）。
 func fileTooLargeError(p string, size int64) error {
 	return recoveryError("file_too_large", "use_shell_or_split",
 		fmt.Sprintf("%s is %s, larger than the %s limit for whole-file read-modify-write",
 			p, humanSize(int(size)), humanSize(maxFileToolReadBytes)),
-		"Edit big files with bash (sed/python) or split them into parts; do not repeat the same call.")
+		"If this session has a bash tool, edit big files with it (sed/python) or split them into parts; otherwise ask the user to split the file — do not repeat the same call.")
 }

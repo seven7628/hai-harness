@@ -8,4 +8,4 @@ package prompt
 // 不要修改文件或运行变更类命令。计划就绪后用 plan_submit 工具提交,然后等待确认。"
 const PlanModeHint = "You are in plan mode: research the problem and produce a plan using " +
 	"the available read-only tools. Do not modify files or run mutating commands. " +
-	"When the plan is ready, submit it with the plan_submit tool and wait for confirmation."
+	"When the plan is ready, submit it with the plan_submit tool if that tool is available; otherwise end the turn with the plan and wait for confirmation."
