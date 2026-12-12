@@ -398,7 +398,9 @@ func (b *bridge) runTool(ctx context.Context, raw string, args json.RawMessage, 
 	// 处理（保守）。
 	exclusive := true
 	if tl := b.byRaw[raw]; tl != nil {
-		exclusive = !tl.CanParallel()
+		// 与引擎/agents 同源：脚本里 `Promise.all` 的并发帧也按**本次参数**判定
+		// （bash 只读命令不必排队；写类仍然独占 + 票号保序）。
+		exclusive = !tools.ToolCanParallel(ctx, tl, core.ToolCall{Name: raw, Arguments: string(args)})
 	}
 
 	// 保序（对抗复核 F3）：Acquire 只保证**互斥**、不保证**脚本次序** —— 写类帧各有一个

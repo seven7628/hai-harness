@@ -24,6 +24,12 @@ it encodes the decisions that are expensive to re-derive and easy to regress.
 - **Tool schemas must be byte-stable across session state.** `tools` is the first cache segment; cwd,
   counts or any per-request value in a description resets the whole prefix. Dynamic state belongs in
   tool results (bash reports `Working directory is now <dir>`).
+- **Concurrency is per call, not per tool.** `CanParallel()` 只是静态兜底；能按参数判定的工具实现
+  `tools.CallParallelizer`（bash：只读 allowlist，见 `tools/builtin/bash_parallel.go`）。三处调度点
+  必须都走 `tools.ToolCanParallel`（引擎 `runBatch` / `agents` 分桶 / codemode 串行门），否则同一条
+  命令在脚本里和外层会是两种调度。方向单向保守：**证明不了就独占**；MCP 的 annotation 只是 hint，
+  不能当保证。同一批里并行桶在串行桶之后执行（既有 read_file/write_file 语义），模型侧的契约是
+  「独立的调用才一起发」。
 - **CodeMode is disjoint from the model tool table.** A tool is either declared (outer) or
   script-reachable (inner), never both: every engine registers `mode:"only"`, and outer tools are
   excluded from the catalog (`tools.X` / `searchTools` / `describeTool` all fail). Legacy

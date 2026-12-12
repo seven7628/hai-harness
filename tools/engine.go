@@ -778,16 +778,34 @@ func (e *Engine) runBatch(ctx context.Context, calls []core.ToolCall, handler ev
 	// 一次性启动全部（promote 信号才能在任一任务运行期间被处理——串行等待必须移到
 	// goroutine 内，否则慢的第一个串行工具会卡住启动循环，promote 无处响应）。
 	// 串行语义（决策 #2 保留 Sequence）：非并行工具等上一个串行任务完成后再执行。
+	// 串行判定分两层（2026-12「按具体命令 + 按资源」）：
+	//   ① 调用级并发判定（tools.CallParallelizer）：只读命令连串行链都不进；
+	//   ② 写调用之间按**资源键**排队（tools.CallResourceKeyer）：写不同文件的可并发，
+	//      未声明资源（bash/脚本/插件）= 通配，与任何写调用冲突。
+	// 冲突时等**最近一个冲突的前驱**，而不是「上一个串行调用」——后者让两个毫不相干
+	// 的文件互相排队，却对 `edit_file a.go` 与 `bash: sed -i a.go` 无闸。
 	isSerial := make([]bool, len(calls))
 	serialPrev := make([]int, len(calls))
-	lastSerial := -1
+	keys := make([][]string, len(calls))
 	for i, c := range calls {
-		if tool, err := e.GetTool(ctx, c.Name); err == nil {
-			isSerial[i] = !tool.CanParallel()
+		serialPrev[i] = -1
+		tool, err := e.GetTool(ctx, c.Name)
+		if err != nil {
+			continue // 未注册：交给引擎标错，不参与调度
 		}
-		serialPrev[i] = lastSerial
-		if isSerial[i] {
-			lastSerial = i
+		if ToolCanParallel(ctx, tool, c) {
+			continue
+		}
+		isSerial[i] = true
+		keys[i] = CallWriteResources(ctx, tool, c)
+		for j := i - 1; j >= 0; j-- {
+			if !isSerial[j] {
+				continue // 只读调用不写，不构成资源冲突
+			}
+			if ResourcesConflict(keys[i], keys[j]) {
+				serialPrev[i] = j
+				break
+			}
 		}
 	}
 
@@ -1959,7 +1977,9 @@ func toolStuckResult(callID string) core.ToolResult {
 	return core.ToolResult{
 		Id:      callID,
 		IsError: true,
-		Result:  "TOOL_ERROR\ncode: tool_stuck\nnext_action: review\ndetail: tool did not respond to cancellation within timeout\nfix: avoid this tool or run it in background",
+		// 「avoid this tool」把原因归给工具，而真实原因常是「这次调用太大/太慢」；
+		// 且取消后本轮通常直接结束，重复同一个调用没有意义。
+		Result: "TOOL_ERROR\ncode: tool_stuck\nnext_action: rerun_in_background\ndetail: the call did not return within its cancellation window\nfix: if you still need this work, re-run it with run_in_background=true (or a narrower scope: fewer paths/lines); do not repeat the same call in this run",
 	}
 }
 

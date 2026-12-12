@@ -2851,7 +2851,14 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 			}
 		}
 
-		if t.CanParallel() {
+		// 分桶与引擎同源：调用级判定优先（bash 只读命令可以进并行桶）。
+		// 两处判定必须一致，否则会出现「被分进并行桶、执行时又被串行等」（白等）或
+		// 反过来「并行桶里混进独占调用」。
+		//
+		// 顺序语义与既有的 read_file/write_file 分桶一致：**并行桶在串行桶之后**跑。
+		// 所以同一批里的只读命令可能看到串行桶里刚写完的状态；两组调用必须互不依赖 ——
+		// 这是模型侧的契约（「独立的调用才一起发」），不是宿主能替它保证的事。
+		if tools.ToolCanParallel(ac.ctx, t, c) {
 			par = append(par, c)
 		} else {
 			seq = append(seq, c)

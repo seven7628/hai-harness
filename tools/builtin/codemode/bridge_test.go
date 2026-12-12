@@ -233,6 +233,25 @@ func (w *writeStub) peakInflight() int {
 
 func (u *usageStub) ValidParams(context.Context, string, string) error { return nil }
 
+// resetPeak 清峰值（同一个桩跑第二段断言时用）。
+func (s *sleepStub) resetPeak() {
+	s.mu.Lock()
+	s.maxInfl = 0
+	s.mu.Unlock()
+}
+
+// perCallSleepStub 静态声明**串行**、但按参数放行（= bash 的形态）：用它钉住
+// 「脚本内的串行门问的是调用级判定」——旧实现只看 tl.CanParallel()，同一个工具
+// 两种参数会被一刀切。
+type perCallSleepStub struct {
+	*sleepStub
+	parallelMarker string
+}
+
+func (p *perCallSleepStub) CanParallelCall(_ context.Context, call core.ToolCall) bool {
+	return strings.Contains(call.Arguments, p.parallelMarker)
+}
+
 // sleepStub 只读的慢工具：数并发峰值 + 记录耗时（真并发 vs 串行的对拍）。
 type sleepStub struct {
 	tools.BaseTool
@@ -1323,6 +1342,44 @@ return rs.length;
 	}
 	if got := write.peakInflight(); got != 1 {
 		t.Fatalf("写类工具并发峰值 = %d, want 1（ExecScope 串行门失效 —— Promise.all 让两个写类调用交错了）", got)
+	}
+}
+
+// TestPerCallParallelDecisionInScript 2026-12「按具体命令」的脚本侧钉子：
+// 同一个工具（静态声明 CanParallel=false，同 bash）在参数命中时**可以并发**、
+// 不命中时**必须独占**。只看 tl.CanParallel() 的旧实现，两段都会串行。
+func TestPerCallParallelDecisionInScript(t *testing.T) {
+	requireNode(t)
+	h := newHarness(t)
+	base := newSleepStub("pc_shell", 70*time.Millisecond)
+	base.CanParallel_ = false // 工具级 = 串行（bash 的保守兜底）
+	h.add(&perCallSleepStub{sleepStub: base, parallelMarker: "read"})
+	h.installCodemode(nil)
+
+	script := func(arg string) string {
+		return fmt.Sprintf(`
+const ps = [];
+for (let i = 0; i < 3; i++) ps.push(tools.pc_shell({x: %q}));
+await Promise.all(ps);
+return "ok";
+`, arg)
+	}
+
+	// ① 参数命中 marker：调用级放行 ⇒ 三个调用重叠（峰值 ≥ 2）
+	if res, _ := h.run(context.Background(), script("read")); res.IsError {
+		t.Fatalf("读脚本被判失败: %q", res.Result)
+	}
+	if got := base.peakInflight(); got < 2 {
+		t.Fatalf("调用级放行的命令没有并发（峰值 %d）—— 串行门只看了工具级声明", got)
+	}
+
+	// ② 参数不命中：独占（峰值必须回到 1，否则串行门被绕过了）
+	base.resetPeak()
+	if res, _ := h.run(context.Background(), script("write")); res.IsError {
+		t.Fatalf("写脚本被判失败: %q", res.Result)
+	}
+	if got := base.peakInflight(); got != 1 {
+		t.Fatalf("调用级判为独占的命令并发峰值 = %d, want 1", got)
 	}
 }
 
