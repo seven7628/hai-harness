@@ -505,7 +505,11 @@ html[data-skin='runtime'] .ask > input {
   color: var(--ink);
 }
 
-html[data-skin='runtime'] .ask-body input::placeholder { color: var(--ink-3); }
+html[data-skin='runtime'] .ask-scope .ask > input::placeholder { color: var(--ink-3); }
+
+/* text / 降级题没有选项：空的 body 会留下 12px 顶内距，把自由输入推离标题行
+   （自由输入是 .ask 的直接子节点，见 ask-runtime.css 上面那段）。 */
+html[data-skin='runtime'] .ask-scope .ask-body:empty { display: none; }
 
 /* 自由输入是这张卡里唯一能打字的地方，用不着一条 2px 的整圈蓝光（通用
    input:focus-visible 给的那条）抢走整张卡的注意力：边线上一档强调色 + 一层

@@ -610,30 +610,36 @@ export default function AskUserQuestionPanel() {
                       <span className="ask-note">{t('ask.kindHints.form')}</span>
                     </div>
                   ) : null}
-                  {/* 自由输入：choice/multi 是「补充说明」，text 是整题的回答；
-                      confirm/form 不需要（答案已经由按钮/字段表达）。 */}
-                  {it.uiKind !== 'confirm' && it.uiKind !== 'form' ? (
-                    <input
-                      ref={firstRef}
-                      name={`question-answer-${at}`}
-                      value={answers[it.id] ?? ''}
-                      onChange={(e) => setAnswer(it.id, e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key !== 'Enter') return
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                        e.preventDefault()
-                        goNext()
-                      }}
-                      placeholder={isMulti(it) ? t('ask.placeholderExtra') : it.options.length ? t('ask.placeholderOptions') : t('ask.placeholder')}
-                      aria-label={t('ask.inputAria').replace('{n}', String(at + 1))}
-                      spellCheck={false}
-                    />
-                  ) : null}
                   {/* 声明有误 → 已降级为自由输入：说清楚，别让读者以为模型只想问一句话。 */}
                   {it.degraded ? (
                     <span className="ask-note" role="note">{t('ask.kindHints.invalid')}</span>
                   ) : null}
                 </div>
+                {/* 自由输入：choice/multi 是「补充说明」，text 是整题的回答；
+                    confirm/form 不需要（答案已经由按钮/字段表达）。
+                    **必须是 .ask 的直接子节点**（不在 .ask-body 里）：.ask-body 是
+                    选项列 + 预览的网格，input 作为网格项会让 `width:auto` 撑满整列、
+                    与选项行差一个 8px 内距（2026-12 报障：输入框左沿顶到卡片边线、
+                    右沿压在卡片边线上），带预览时它的 max-content 还会把选项列撑爆
+                    （见 ask-runtime.css 的自由输入段）。放外面后按 --ask-gut 与选项
+                    的行内距对齐，且不参与那一层的滚动。 */}
+                {it.uiKind !== 'confirm' && it.uiKind !== 'form' ? (
+                  <input
+                    ref={firstRef}
+                    name={`question-answer-${at}`}
+                    value={answers[it.id] ?? ''}
+                    onChange={(e) => setAnswer(it.id, e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key !== 'Enter') return
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                      e.preventDefault()
+                      goNext()
+                    }}
+                    placeholder={isMulti(it) ? t('ask.placeholderExtra') : it.options.length ? t('ask.placeholderOptions') : t('ask.placeholder')}
+                    aria-label={t('ask.inputAria').replace('{n}', String(at + 1))}
+                    spellCheck={false}
+                  />
+                ) : null}
                 <div className="ask-foot">
                   {/* R4：提交后这里立刻换成「已提交，等待模型」，并用 live region 播报 ——
                       读者不该对着一个没反应的按钮等一次 LLM 往返。 */}
