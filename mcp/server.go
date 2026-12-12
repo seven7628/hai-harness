@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -90,6 +91,11 @@ type Server struct {
 	// transportFor 测试注入：nil = 按 cfg 构建 stdio/http/sse 传输。
 	// 返回的传输必须在每次调用时是全新的（in-process 传输单次绑定）。
 	transportFor func(cfg ServerConfig) (transport.Interface, error)
+
+	// httpProbe 远端传输的失败响应探测（status + 前 4 KiB 响应体）：mcp-go 把 401
+	// 的响应体丢掉了，而服务端真正的原因（token 被撤销 / 未登录…）就在里面。
+	// 每次 dial 换新；stdio 恒 nil。见 http_probe.go。
+	httpProbe *httpStatusProbe
 }
 
 func newServer(name string, cfg ServerConfig, tr func(ServerConfig) (transport.Interface, error)) *Server {
@@ -241,7 +247,7 @@ func (s *Server) dial(ctx context.Context) (*mcpclient.Client, []Tool, error) {
 	c := mcpclient.NewClient(tr)
 	if err := c.Start(s.serverCtx()); err != nil { // 传输绑定 Server 生命周期 ctx（子进程不随请求超时被杀）
 		_ = c.Close()
-		return nil, nil, s.startError(err)
+		return nil, nil, s.withHTTPHint(s.startError(err))
 	}
 	s.setPhase(PhaseInitialize)
 	initReq := gomcp.InitializeRequest{}
@@ -249,7 +255,7 @@ func (s *Server) dial(ctx context.Context) (*mcpclient.Client, []Tool, error) {
 	initReq.Params.ClientInfo = gomcp.Implementation{Name: "go-code", Version: "0.1.0"}
 	if res, err := c.Initialize(ctx, initReq); err != nil {
 		_ = c.Close()
-		return nil, nil, fmt.Errorf("mcp %s: 初始化: %w", s.name, err)
+		return nil, nil, s.withHTTPHint(fmt.Errorf("mcp %s: 初始化: %w", s.name, err))
 	} else {
 		// 收下 server instructions（可能是空串）：它是服务器对"什么时候用哪个工具"的
 		// 自述策略，Claude Code / Codex 都会把它注入系统提示词。丢弃它 = 白白浪费
@@ -262,7 +268,7 @@ func (s *Server) dial(ctx context.Context) (*mcpclient.Client, []Tool, error) {
 	lr, err := c.ListTools(ctx, gomcp.ListToolsRequest{})
 	if err != nil {
 		_ = c.Close()
-		return nil, nil, fmt.Errorf("mcp %s: 列工具: %w", s.name, err)
+		return nil, nil, s.withHTTPHint(fmt.Errorf("mcp %s: 列工具: %w", s.name, err))
 	}
 	tools := make([]Tool, 0, len(lr.Tools))
 	for _, t := range lr.Tools {
@@ -278,6 +284,29 @@ func (s *Server) setPhase(p ConnectPhase) {
 	s.mu.Unlock()
 }
 
+// setHTTPProbe 记下本次 dial 的失败响应探测（buildTransport 每轮换新）。
+func (s *Server) setHTTPProbe(p *httpStatusProbe) {
+	s.mu.Lock()
+	s.httpProbe = p
+	s.mu.Unlock()
+}
+
+// withHTTPHint 给远端连接错误补上服务端的失败说明（探测不到就是原错误）。
+//
+// 只追加、不改写：`transport error: authorization required` 原样保留（面板/错误
+// 分类按它判），后面跟一句证据 —— 状态码、服务端响应体里的一句话、以及本次到底
+// 带了哪些请求头（只列名字，值永远不出现）。没有这句，用户只能看到「鉴权失败」，
+// 而真正的原因（token 已被撤销）在服务端响应体里、客户端从未展示。
+func (s *Server) withHTTPHint(err error) error {
+	if err == nil {
+		return nil
+	}
+	if hint := s.httpFailureHint(); hint != "" {
+		return fmt.Errorf("%w%s", err, hint)
+	}
+	return err
+}
+
 // buildTransport 按配置构建传输：stdio 子进程（继承父环境 + cfg.Env）、
 // http/streamable_http（StreamableHTTP）、sse；远端传输附带 cfg.Headers。
 // 未知 type 显式报错（不再静默当 stdio——绕过 Validate 直接构造时会 spawn 不存在
@@ -287,9 +316,21 @@ func (s *Server) buildTransport() (transport.Interface, error) {
 	case TransportHTTP:
 		// WithHTTPHeaders：每个请求（POST/GET/初始化）都带上——多数托管端点靠
 		// Authorization 把关，缺了它连接必然失败（本字段的存在理由）。
-		return transport.NewStreamableHTTP(s.cfg.URL, transport.WithHTTPHeaders(s.cfg.Headers))
+		//
+		// 自建 http.Client 只为一件事：401/4xx 时留下服务端的说明（http_probe.go）。
+		// SDK 的那句话是固定的 "authorization required"，分不清「没带 token」与
+		// 「token 被撤销」——用户照着报错换三次 token 也修不好。
+		probe := &httpStatusProbe{}
+		s.setHTTPProbe(probe)
+		return transport.NewStreamableHTTP(s.cfg.URL,
+			transport.WithHTTPHeaders(s.cfg.Headers),
+			transport.WithHTTPBasicClient(&http.Client{Transport: probe}))
 	case TransportSSE:
-		return transport.NewSSE(s.cfg.URL, transport.WithHeaders(s.cfg.Headers))
+		probe := &httpStatusProbe{}
+		s.setHTTPProbe(probe)
+		return transport.NewSSE(s.cfg.URL,
+			transport.WithHeaders(s.cfg.Headers),
+			transport.WithHTTPClient(&http.Client{Transport: probe}))
 	case TransportStdio:
 		env := make([]string, 0, len(s.cfg.Env))
 		for k, v := range s.cfg.Env {

@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **远端 MCP 鉴权失败时，错误里终于带上服务端说的原因。** mcp-go 遇到 401 会丢掉响应
+  体，只剩一句 `transport error: authorization required` —— 「没带请求头」和「token 已被
+  撤销」在面板上看起来一模一样（2026-12 报障：「我已经设置了请求头，为何还是提示我」，
+  实测带 token 时服务端回的是 `MCP token 已被撤销`）。现在远端传输（http / sse）会记录
+  最近一次 4xx/5xx 的状态码与前 4 KiB 响应体，连接失败时追加一句证据：
+  `（服务器返回 401：MCP token 已被撤销 · 本次已附带请求头 Authorization）`。
+  只列请求头**名字**、绝不回显值；响应体消息压成单行并裁到 200 字。
+
 ## [0.5.0] - 2026-12-11
 
 ### Added
