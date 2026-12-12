@@ -1,7 +1,11 @@
 # 上下文洞察（context-insights）
 
-一个 **CreateMode 网页插件**：把 go-code 的 Token 用量、模型/工具/命令/技能排行榜、
+一个 **CreateMode 网页插件**：把 go-code 的 Token 用量、按工作区的消耗汇总、模型/工具/命令/技能排行榜、
 活跃热力图、耗时构成和会话明细放在一页里。
+
+**它是随应用分发的内置插件**（2026-12）：源码在 `desktop/vendor/builtin-surfaces/context-insights/`，
+打包进 `Contents/Resources/builtin-surfaces/`，bridge 启动时同步安装/升级到 `~/.go-code/surfaces/`。
+用户不需要 CreateMode / `surface_install` 就能在右栏 `＋ → 面板插件` 看到「上下文洞察 / 排行榜」。
 
 截图对应的区块：
 
@@ -18,9 +22,11 @@
 | 模型排行榜 | 按 Token 排序，附调用数、命中率、花费；可点选筛选 |
 | SubAgent | 子智能体（agent_spawn / subagent_explore）按 Token/运行/工具/状态排序；可点选筛选；会话详情列出该会话的子代理 |
 | Context Composition | 所选范围的计费 Token 去了哪里 |
+| **工作区 Token 汇总** | 每个工作区的计费 Token、占比、花费（实收/清单价）、会话与调用、缓存命中、近 7 天走势；点一行按工作区筛选，再点一次取消。汇总本身不跟随工作区筛选 —— 它就是切换入口 |
 | 会话卡片 | 每个会话的 Token/花费/调用/时长/模型/工具；搜索、排序、按工作区分组、看详情 |
 
-第二个入口「排行榜」（`/#/leaderboards`）是同一份数据的四张完整榜单。
+第二个入口「排行榜」（`/#/leaderboards`）是同一份数据的完整榜单，第一张是
+「工作区 Token 排行榜」（与总览页的汇总模块同一份数据/交互）。
 
 ## 为什么是 web 插件而不是 panel.js
 
@@ -62,12 +68,16 @@ Node 程序，可以只读这些本机文件。manifest 里**没有声明任何�
   `tooltask-*` 是后台工具任务，**不是** SubAgent，已排除。
   注意：SubAgent 的 Token 已经包含在总量里，卡片上的占比是「切片」不是可加的第五段。
 - **会话标题**：`titles_manual.json` > `titles.json` > 首条用户文本截断 > `会话 <id 后缀>`。
+- **工作区汇总**（`workspaceSummary`）：只按 metrics 的 `Workspace` 字段分组（每次调用落盘）。
+  工作区筛选**不影响**这张表（否则筛完只剩一行，就点不回来了）；模型筛选跟随（与图表同口径），
+  工具/命令/技能/子代理筛选不参与（它们的事件索引没有 workspace 归属）。同名工作区逐级加长
+  路径后缀消歧（`a/go-code` / `b/go-code`）；`spark` 固定「近 7 天」，不随 range 缩短。
 - 不估算「工具定义/技能正文占多少 token」这类没有落盘的数据；构成环只展示 usage 自报的量。
 
 ## 本地运行
 
 ```bash
-cd templates/surface-insights
+cd desktop/vendor/builtin-surfaces/context-insights
 node server.mjs                 # http://127.0.0.1:5391
 node --test server.test.mjs     # 纯函数回归（口径/命令解析/聚合/标题优先级）
 ```
@@ -78,17 +88,19 @@ node --test server.test.mjs     # 纯函数回归（口径/命令解析/聚合/�
 
 ```bash
 # 1. 静态预检
-node desktop/vendor/create-mode-skills/create-mode/scripts/validate-plugin.mjs "$PWD/templates/surface-insights"
+node desktop/vendor/create-mode-skills/create-mode/scripts/validate-plugin.mjs "$PWD/desktop/vendor/builtin-surfaces/context-insights"
 
 # 2. 真安装器（临时 HOME，权威的 applied/rejected）
-bash desktop/vendor/create-mode-skills/create-mode/scripts/install-smoke.sh "$PWD/templates/surface-insights"
+bash desktop/vendor/create-mode-skills/create-mode/scripts/install-smoke.sh "$PWD/desktop/vendor/builtin-surfaces/context-insights"
 
 # 3. 数据服务回归
-cd templates/surface-insights && node --test server.test.mjs
+cd desktop/vendor/builtin-surfaces/context-insights && node --test server.test.mjs
 ```
 
-在应用里安装：CreateMode 的 `surface_install({ target: "<本目录绝对路径>" })`，或
-设置 → 面板插件。入口在右栏 `＋ → 面板插件` → 「上下文洞察 / 排行榜」。
+**打包版不需要安装**：bridge 启动时把 `Resources/builtin-surfaces/context-insights/` 同步到
+`~/.go-code/surfaces/context-insights/`（内容修订变了才覆盖，保留用户的启用/停用开关）。
+手动重装仍可走 CreateMode 的 `surface_install({ target: "<本目录绝对路径>" })`。
+入口在右栏 `＋ → 面板插件` → 「上下文洞察 / 排行榜」。
 **不需要**先手动起 server：第一次打开标签时宿主会探活，没起才 spawn；关标签不杀服务。
 
 > 从 Finder 启动应用时 `PATH` 里可能没有 `node`；把 `surface.json` 的
@@ -111,5 +123,11 @@ cd templates/surface-insights && node --test server.test.mjs
 - 只读；服务只监听 `127.0.0.1`；不提供任何写接口。
 - 端口固定 `5391`（manifest 的 `web.url` 与 `start.env.PORT` 同源）。端口被占用时
   宿主显示错误态，改两处端口即可。
+- 卸载（设置 → 面板插件 / `surface_remove`）会写一条「内置插件墓碑」：同一版本不会在下次
+  启动时复活；只有随应用发布**更高 version** 时才会重新装回（墓碑只对随包安装、
+  `builtin: true` 的记录生效；用户自己的 dev 软链不受影响）。
+- 随包源目录搬家不会把用户留在墓碑上：dev 软链指向我们自己的旧路径（如
+  `templates/<id>`）且源已不存在时，启动同步会把它替换成随包拷贝；「index 有记录但目录
+  被删/软链悬空」也会重装，而不是因为 hash 相同短路。
 - 「点击会话卡片打开会话」目前只能打开插件内详情抽屉：插件命令白名单里没有
   「按 id 打开宿主会话」的受保护跳转；详情抽屉提供复制会话 ID。

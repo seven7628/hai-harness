@@ -202,6 +202,7 @@ function render() {
   renderSubagents(r)
   renderHeat(r)
   renderComposition(r)
+  renderWorkspaces(r)
   renderSessions(r)
   renderBoardsPage(r)
   $('model-count').textContent = `${r.models.length} 个`
@@ -219,11 +220,14 @@ function renderWorkspaceOptions() {
   const r = state.report
   const sel = $('workspace-select')
   if (!r) return
-  const list = r.workspaces || []
+  const list = workspaceList(r)
   const sig = list.map((w) => `${w.path}:${w.tokens}`).join('|')
-  if (sel.dataset.sig === sig) return
-  sel.dataset.sig = sig
-  sel.innerHTML = `<option value="">全部工作区（${list.length}）</option>` + list.map((w) => `<option value="${escAttr(w.path)}">${esc(w.name)} · ${fmtTokens(w.tokens)}</option>`).join('')
+  if (sel.dataset.sig !== sig) {
+    sel.dataset.sig = sig
+    sel.innerHTML = `<option value="">全部工作区（${(r.workspaces || []).length}）</option>` + list.map((w) => `<option value="${escAttr(w.path)}">${esc(w.label || w.name)} · ${fmtTokens(w.tokens)}</option>`).join('')
+  }
+  // 每次都同步选中项：汇总表/榜单也能切换工作区，选项签名不变时提前 return 会让
+  // 下拉框停在旧值（表里已经筛了 A、下拉框还显示「全部工作区」）。
   sel.value = state.workspace
 }
 
@@ -612,6 +616,93 @@ function renderComposition(r) {
     : ''
 }
 
+// ── 工作区 Token 汇总（2026-12）─────────────────────────────────────────────
+// 这是「按工作区看用量」的唯一口径，服务端 workspaceSummary 已经算好全部数字，
+// 前端只做排版（占比条 / 7 天走势 / 实收与清单价的选择）。筛选交互与榜单同一条纪律：
+// 点一行切换该工作区；再点同一行取消 —— 表本身不受 workspace 筛选影响，所以点得回来。
+function wsCostSub(w) {
+  if (w.billedUsd > 0 && w.listUsd > w.billedUsd + 1e-9) return `清单 ${fmtMoney(w.listUsd)}`
+  if (w.billedUsd > 0) return `实收 ${fmtMoney(w.billedUsd)}`
+  if (w.listUsd > 0) return `配额内 · 清单 ${fmtMoney(w.listUsd)}`
+  return w.unpricedCalls ? `${w.unpricedCalls} 次无价` : '—'
+}
+
+/** 已筛选但本范围没有用量的工作区：补一行 0 值，否则表里没有它、也就点不回来。 */
+function wsEmptyRow(path) {
+  const label = path.split('/').filter(Boolean).pop() || path
+  return {
+    path, name: label, label,
+    tokens: 0, input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, uncachedInput: 0,
+    costUsd: 0, billedUsd: 0, listUsd: 0, calls: 0, retries: 0, pricedCalls: 0, unpricedCalls: 0,
+    sessions: 0, cacheHit: 0, avgTokensPerCall: 0, share: 0, firstTs: 0, lastTs: 0,
+    models: [], modelMain: '', spark: [],
+  }
+}
+
+/** 汇总表 / 下拉框共用的行集：服务端全量 + （必要时）当前筛选的空行。 */
+function workspaceList(r) {
+  const list = (r?.workspaces || []).slice()
+  if (state.workspace && !list.some((w) => w.path === state.workspace)) list.push(wsEmptyRow(state.workspace))
+  return list
+}
+
+function wsSparkHtml(spark, max) {
+  const days = 7
+  const arr = Array.isArray(spark) ? spark.slice(-days) : []
+  while (arr.length < days) arr.unshift(0)
+  const bars = arr
+    .map((v, i) => {
+      const d = dayKeyLocal(new Date(Date.now() - (days - 1 - i) * 86_400_000))
+      const h = v > 0 ? Math.max(8, (v / max) * 100) : 8
+      return `<i class="${v > 0 ? '' : 'zero'}" style="height:${h}%" title="${d} · ${fmtTokens(v)}"></i>`
+    })
+    .join('')
+  return `<span class="ws-spark" title="近 7 天 Token">${bars}</span>`
+}
+
+function wsRowHtml(w, maxSpark) {
+  const active = !!w.path && state.workspace === w.path
+  const share = Math.max(0, Math.min(100, (Number(w.share) || 0) * 100))
+  return `<button class="ws-row${active ? ' active' : ''}" data-workspace="${escAttr(w.path || '')}" title="${escAttr(w.path || '未记录工作区')}">
+    <span class="ws-name"><b>${esc(w.label || w.name || '未记录工作区')}</b><span class="ws-path">${esc(w.path || '—')}</span></span>
+    <span class="ws-share"><span class="ws-bar"><i style="width:${share}%"></i></span><span>${fmtPct(w.share, 0)}</span></span>
+    <span class="ws-metric ws-c-tokens"><b>${fmtTokens(w.tokens)}</b><span>入 ${fmtTokens(w.input)} · 出 ${fmtTokens(w.output)}</span></span>
+    <span class="ws-metric ws-c-cost"><b>${fmtMoney(w.costUsd)}</b><span>${wsCostSub(w)}</span></span>
+    <span class="ws-metric ws-c-calls"><b>${w.sessions} 会话</b><span>${w.calls ? `${w.calls} 次调用` : '本范围无用量'}</span></span>
+    <span class="ws-metric ws-c-hit"><b>${w.input > 0 ? fmtPct(w.cacheHit, 0) : '—'}</b><span>缓存 ${fmtTokens(w.cacheRead)}</span></span>
+    <span class="ws-metric ws-c-last"><b>${fmtRelative(w.lastTs)}</b>${wsSparkHtml(w.spark, maxSpark)}</span>
+  </button>`
+}
+
+function renderWorkspaces(r) {
+  const list = workspaceList(r)
+  const maxSpark = Math.max(1, ...list.flatMap((w) => w.spark || []))
+  const html = list.length ? list.map((w) => wsRowHtml(w, maxSpark)).join('') : '<div class="empty-mini">这个范围还没有工作区用量</div>'
+  for (const id of ['ws-list', 'board-ws-list']) {
+    const el = $(id)
+    if (el) el.innerHTML = html
+  }
+  const tokens = list.reduce((a, w) => a + w.tokens, 0)
+  const cost = list.reduce((a, w) => a + w.costUsd, 0)
+  const sessions = list.reduce((a, w) => a + w.sessions, 0)
+  const totals = `${(r.workspaces || []).length} 个工作区 · ${fmtTokens(tokens)} · ${fmtMoney(cost)} · ${sessions} 会话`
+  const current = list.find((w) => w.path === state.workspace)
+  const sub = state.workspace
+    ? `已筛选 ${current?.label || state.workspace} · 点同一行取消 / 点另一行切换`
+    : '按计费 Token 排序 · 点一行按工作区筛选'
+  if ($('ws-total')) $('ws-total').textContent = totals
+  if ($('ws-sub')) $('ws-sub').textContent = sub
+  if ($('board-ws-total')) $('board-ws-total').textContent = `${list.length} 个 · ${fmtTokens(tokens)}`
+  if ($('board-ws-sub')) $('board-ws-sub').textContent = sub
+}
+
+function toggleWorkspace(path) {
+  // 点当前行 = 取消（与热力图「再点一次回到 7 天」同一条交互）。
+  state.workspace = path && state.workspace !== path ? path : ''
+  state.limit = 8
+  void load()
+}
+
 // ── 会话 ─────────────────────────────────────────────────────────────────────
 function sessionsView(r) {
   const q = state.search.trim().toLowerCase()
@@ -824,6 +915,10 @@ async function copyText(text) {
 function renderActiveFilters() {
   const chips = []
   if (state.range.startsWith('day:')) chips.push({ key: 'range', label: `日期 · ${state.range.slice(4)}` })
+  if (state.workspace) {
+    const w = (state.report?.workspaces || []).find((x) => x.path === state.workspace)
+    chips.push({ key: 'workspace', label: `工作区 · ${w?.label || state.workspace}` })
+  }
   if (state.model) chips.push({ key: 'model', label: `模型 · ${shortModel(state.model)}` })
   if (state.tool) chips.push({ key: 'tool', label: `工具 · ${state.tool}` })
   if (state.cmd) chips.push({ key: 'cmd', label: `命令 · ${state.cmd}` })
@@ -958,8 +1053,23 @@ function bind() {
   $('active-filters').addEventListener('click', (e) => {
     const b = e.target.closest('[data-clear]')
     if (!b) return
+    // 工作区是独立维度（下拉框 / 汇总表都写它），清它不该顺手清掉模型/工具这些筛选。
+    if (b.dataset.clear === 'workspace') {
+      state.workspace = ''
+      state.limit = 8
+      void load()
+      return
+    }
     setFilter(b.dataset.clear, '')
   })
+
+  for (const id of ['ws-list', 'board-ws-list']) {
+    $(id)?.addEventListener('click', (e) => {
+      const row = e.target.closest('[data-workspace]')
+      if (!row) return
+      toggleWorkspace(row.dataset.workspace || '')
+    })
+  }
 
   $('heat-grid').addEventListener('click', (e) => {
     const b = e.target.closest('[data-day]')

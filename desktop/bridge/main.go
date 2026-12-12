@@ -7865,6 +7865,13 @@ func serve() error {
 	cronStart := time.Now()
 	m.startCron()
 	startupLog("A3.startCron", cronStart)
+	// 随包插件分发（2026-12）：内置插件集合目录（GO_CODE_BUILTIN_SURFACES_DIR，Electron
+	// main 注入）→ ~/.go-code/surfaces/。放在 startSurfaceWatch 之前：安装只写一次 index，
+	// 不需要 watcher 再为同一份变更补一条 push；也必须在 bridge_ready 之前 —— 渲染层首轮
+	// surface:index 就要读到「上下文洞察 / 排行榜」。失败只打日志，不阻断启动。
+	builtinSurfaceStart := time.Now()
+	m.ensureBuiltinSurfaces()
+	startupLog("A3.ensureBuiltinSurfaces", builtinSurfaceStart)
 	// CreateMode 热加载：dev 安装的插件目录监听（没有 dev 插件时只挂一个 store 根，成本≈0）。
 	surfaceWatchStart := time.Now()
 	m.startSurfaceWatch()

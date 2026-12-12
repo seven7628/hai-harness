@@ -24,6 +24,20 @@ it encodes the decisions that are expensive to re-derive and easy to regress.
 - **Tool schemas must be byte-stable across session state.** `tools` is the first cache segment; cwd,
   counts or any per-request value in a description resets the whole prefix. Dynamic state belongs in
   tool results (bash reports `Working directory is now <dir>`).
+- **Built-in panel plugins ship via a startup sync, not a one-shot install.** Source lives in
+  `desktop/vendor/builtin-surfaces/<id>/` (packaged to `Resources/builtin-surfaces`), Electron passes
+  `GO_CODE_BUILTIN_SURFACES_DIR`, and the bridge installs each subdir into `~/.go-code/surfaces/` on
+  boot (same installer as `surface_install`, see `bundled_surface_sync.go`). Four rules are
+  load-bearing: content hash decides upgrade (never rewrite on every launch); an upgrade **preserves
+  the user's `enabled` bit**; a user's own plugin with the same id or a `dev` hot-reload install is
+  never overwritten (only records whose `source` is the bundle itself or our legacy
+  `templates/<id>` path are adopted — and a dev link to that legacy path **whose source is gone**
+  is repaired into the bundled copy, so moving the directory cannot leave a tombstone tab behind);
+  "record exists" alone never short-circuits a reinstall (a missing/悬空 install dir is repaired
+  even when the hash matches); and **uninstalling a built-in writes a tombstone**
+  (`builtin-removed.json`) so the same version cannot come back — only a higher bundled `version`
+  (or an explicit reinstall) clears it. A new built-in plugin is one subdirectory plus an entry in
+  §6's verification row.
 - **Concurrency is per call, not per tool.** `CanParallel()` 只是静态兜底；能按参数判定的工具实现
   `tools.CallParallelizer`（bash：只读 allowlist，见 `tools/builtin/bash_parallel.go`）。三处调度点
   必须都走 `tools.ToolCanParallel`（引擎 `runBatch` / `agents` 分桶 / codemode 串行门），否则同一条
@@ -320,6 +334,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 会话内交互组件（ask_user / `hai-ui` 原生组件 / 待发送条 / 动作 chip） | `cd desktop/app && npm run test:hai-ui && npm run test:widget-spec && npm run test:widget-reply && npm run e2e:hai-ui`（store 级 = `value` 入库 / B-3 去重；浏览器级 = 渲染 → 待发送条 → 发送 → chip、只读降级、流式骨架、键盘、切主题不重挂） |
 | Artifact platform (Open Artifact) | `go test ./platform/... && go test ./desktop/bridge/ -run 'Platform'`, `cd desktop/app && npm run test:platform`, `npm run e2e:platform:native` (real daemon: `npm run e2e:platform-real:native`) |
 | Surface 插件工具（`scope: global` / `web.tool_api` / `/plugin:<id>`） | `go test ./desktop/bridge/ -run 'Surface\|Plugin'`, `cd desktop/app && npm run test:surface-index && npm run test:slash-ref && npm run e2e:mcp-ref` |
+| 随包内置插件（安装/升级/保留启停/卸载墓碑） | `go test ./desktop/bridge/ -run 'BuiltinSurface\|Surface'`, `cd desktop/vendor/builtin-surfaces/context-insights && node --test server.test.mjs`, `bash desktop/vendor/create-mode-skills/create-mode/scripts/install-smoke.sh "$PWD/desktop/vendor/builtin-surfaces/context-insights"` |
 
 Environment caveats: this repo's full `go test ./desktop/bridge/` expects macOS Seatbelt, `fsnotify`, and
 `ffprobe`. In a restricted sandbox those tests fail for environmental reasons (`operation not permitted`,

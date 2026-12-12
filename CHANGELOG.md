@@ -8,6 +8,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **上下文洞察：工作区 Token 汇总，并改为随包内置插件。** 新增「工作区 Token 汇总」模块
+  （总览页 KPI 之下 + 排行榜页第一张榜）：每个工作区的计费 Token、占比、花费（实收/清单价）、
+  会话/调用、缓存命中与近 7 天走势；点一行按工作区筛选、再点同一行取消。汇总**不跟随**工作区
+  筛选（它自己就是切换入口），模型筛选跟随；同名工作区逐级加长路径后缀消歧。插件源码从
+  `templates/surface-insights/` 迁到 `desktop/vendor/builtin-surfaces/context-insights/`
+  （v0.2.0），随应用打包到 `Resources/builtin-surfaces`，bridge 启动时
+  `ensureBuiltinSurfaces()` 安装/升级到 `~/.go-code/surfaces/`：内容修订决定是否覆盖、升级保留
+  用户的启用/停用开关、用户自己的同 id 插件与 `dev` 热加载一律不动、卸载写墓碑
+  （同版本下次启动不复活，随包 `version` 变高或显式重装才装回）、旧 `templates/<id>` 路径的
+  历史安装会被认领。
 - **MiniMax Token Plan.** New `minimax-token-plan` provider preset (`https://api.minimax.cn/anthropic`,
   `MINIMAX_API_KEY` via `env_keys`) with MiniMax-M4 / M3.1-Flash / M3 metadata: 1M context, real
   output caps, effort levels (`low`…`max`) through `output_config.effort`, automatic prefix caching
@@ -90,6 +100,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **随包源目录搬家不再把插件留在墓碑上。** `~/.go-code/surfaces/<id>` 是悬空 dev 软链
+  （源曾经是我们自己的 `templates/<id>`、现在已不存在）时，启动同步会把它替换成随包拷贝；
+  「index 有记录但目录被删/软链悬空」也不再被相同 hash 短路成 `already_installed` ——
+  右栏那个「插件缺失或没有加载」的标签现在能自愈。
 - **Hook commands now run with the project directory as cwd.** They previously inherited the bridge
   process's working directory, so relative paths in a hook (`gofmt ./...`, `cat .env`) could read or
   write the wrong tree. `GOCODE_PROJECT_DIR` is still exported with the same value; a missing project

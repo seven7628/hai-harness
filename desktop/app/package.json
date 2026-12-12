@@ -349,6 +349,10 @@
         "to": "create-mode-skills"
       },
       {
+        "from": "../vendor/builtin-surfaces",
+        "to": "builtin-surfaces"
+      },
+      {
         "from": "resources/open-artifact",
         "to": "open-artifact"
       }

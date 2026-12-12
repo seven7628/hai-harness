@@ -108,6 +108,21 @@
           </article>
         </div>
 
+        <article class="card ws-card">
+          <div class="card-head">
+            <div>
+              <h2>工作区 Token 汇总</h2>
+              <div class="card-sub" id="ws-sub">按计费 Token 排序 · 点一行按工作区筛选</div>
+            </div>
+            <span class="head-total mono" id="ws-total">—</span>
+          </div>
+          <div class="ws-head" aria-hidden="true">
+            <span>工作区</span><span>占比</span><span>Token</span><span>花费</span><span>会话 / 调用</span><span>缓存命中</span><span>最近活动</span>
+          </div>
+          <div class="ws-list" id="ws-list"></div>
+          <p class="foot-note">口径：<code>metrics.jsonl</code> 的计费 Token（输入含缓存读写 + 输出）；花费同上（实收优先、回落清单价）；工作区取每次调用落盘的 workspace 路径。汇总<strong>不跟随</strong>工作区筛选 —— 这张表本身就是切换工作区的入口。</p>
+        </article>
+
         <div class="grid grid-3">
           <article class="card donut-card">
             <div class="card-head">
@@ -211,6 +226,19 @@
           </div>
           <div class="boards-totals" id="boards-totals"></div>
         </div>
+        <article class="card ws-card">
+          <div class="card-head">
+            <div>
+              <h2>工作区 Token 排行榜</h2>
+              <div class="card-sub" id="board-ws-sub">按计费 Token 排序 · 附占比 / 花费 / 会话 / 缓存命中 · 点一行筛选</div>
+            </div>
+            <span class="head-total mono" id="board-ws-total">—</span>
+          </div>
+          <div class="ws-head" aria-hidden="true">
+            <span>工作区</span><span>占比</span><span>Token</span><span>花费</span><span>会话 / 调用</span><span>缓存命中</span><span>最近活动</span>
+          </div>
+          <div class="ws-list" id="board-ws-list"></div>
+        </article>
         <div class="grid grid-2">
           <article class="card board-card tall">
             <div class="card-head"><div><h2>模型排行榜</h2><div class="card-sub">Token / 花费 / 缓存命中</div></div><span class="head-total mono" id="board-model-total">—</span></div>

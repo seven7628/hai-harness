@@ -14,6 +14,7 @@ import {
   aggregateEvents,
   usageTotalsOf,
   isSubagentStart,
+  workspaceSummary,
 } from './server.mjs'
 
 function metric({ ts = '2026-11-25T10:00:00-08:00', input = 1000, output = 100, cacheRead = 0, cacheWrite = 0, reasoning = 0, sem = 'protocol:openai', provider = 'p', model = 'm', sid = 's1', ws = '/w', kind = 'call', cost = null, prices = {} } = {}) {
@@ -280,6 +281,63 @@ test('aggregateEvents：同一会话的重复日期只合并一次、工具 sess
   assert.equal(agg.total.tools.bash.calls, 6)
   assert.equal(agg.total.tools.bash.sessions.size, 2)
   assert.equal(agg.sessions.get('s1').cmds.git.calls, 2)
+})
+
+// —— 工作区 Token 汇总（2026-12）——
+// 三条不能混的口径：①汇总不受 workspace 筛选影响（否则筛完只剩一行、点不回来）；
+// ②跟随 model 筛选（与图表同口径）；③spark 固定近 7 天，不随 range 缩短。
+test('workspaceSummary：按工作区汇总 Token/成本/命中/会话，share 以全量为分母', () => {
+  const entries = [
+    metric({ ts: '2026-11-25T10:00:00-08:00', input: 1000, output: 100, cacheRead: 800, sid: 's1', ws: '/w/a' }),
+    metric({ ts: '2026-11-25T10:05:00-08:00', input: 500, output: 50, cacheRead: 100, sid: 's2', ws: '/w/a' }),
+    metric({ ts: '2026-11-25T10:06:00-08:00', input: 300, output: 30, sid: 's3', ws: '/w/b', provider: 'q', model: 'n' }),
+  ]
+  const rows = workspaceSummary(entries, { now: new Date(2026, 10, 25, 12, 0, 0), sparkEntries: entries })
+  assert.equal(rows.length, 2)
+  const a = rows.find((w) => w.path === '/w/a')
+  const b = rows.find((w) => w.path === '/w/b')
+  assert.equal(a.tokens, 1100 + 550)
+  assert.equal(a.sessions, 2)
+  assert.equal(a.calls, 2)
+  assert.equal(a.cacheHit, 900 / 1500)
+  assert.equal(a.input, 1500)
+  assert.equal(a.output, 150)
+  assert.equal(a.modelMain, 'p/m')
+  assert.ok(Math.abs(a.share + b.share - 1) < 1e-12)
+  assert.equal(rows[0].path, '/w/a') // 按 Token 降序
+  // spark 固定 7 天，最后一天是今天
+  assert.equal(a.spark.length, 7)
+  assert.equal(a.spark[6], 1650)
+  assert.equal(b.spark[6], 330)
+})
+
+test('workspaceSummary：model 筛选生效；同名工作区用上一级路径消歧', () => {
+  const entries = [
+    metric({ ts: '2026-11-25T10:00:00-08:00', provider: 'p', model: 'm', sid: 's1', ws: '/one/go-code' }),
+    metric({ ts: '2026-11-25T10:01:00-08:00', input: 300, output: 30, provider: 'q', model: 'n', sid: 's2', ws: '/one/go-code' }),
+    metric({ ts: '2026-11-25T10:02:00-08:00', provider: 'p', model: 'm', sid: 's3', ws: '/two/go-code' }),
+  ]
+  const only = workspaceSummary(entries, { model: 'q/n', now: new Date(2026, 10, 25, 12, 0, 0) })
+  assert.equal(only.length, 1)
+  assert.equal(only[0].tokens, 330)
+  const rows = workspaceSummary(entries, { now: new Date(2026, 10, 25, 12, 0, 0) })
+  assert.deepEqual(rows.map((w) => w.label).sort(), ['one/go-code', 'two/go-code'])
+})
+
+test('buildReport：workspace 筛选只改 KPI / 会话，工作区汇总仍列全量（可点回来）', () => {
+  const entries = [
+    metric({ ts: '2026-11-25T10:00:00-08:00', input: 1000, output: 100, sid: 's1', ws: '/w/a' }),
+    metric({ ts: '2026-11-25T10:06:00-08:00', input: 300, output: 30, sid: 's2', ws: '/w/b' }),
+  ]
+  const all = buildReport({ entries, index: fixtureIndex(), titles: {}, range: '7', now: new Date(2026, 10, 25, 12, 0, 0) })
+  assert.equal(all.workspaces.length, 2)
+  assert.equal(all.kpi.sessions, 2)
+  const filtered = buildReport({ entries, index: fixtureIndex(), titles: {}, range: '7', workspace: '/w/a', now: new Date(2026, 10, 25, 12, 0, 0) })
+  assert.equal(filtered.kpi.sessions, 1)
+  assert.equal(filtered.kpi.tokens, 1100)
+  // 汇总模块仍是两个工作区：它的作用就是让人从这里换工作区
+  assert.equal(filtered.workspaces.length, 2)
+  assert.equal(filtered.workspaces.find((w) => w.path === '/w/b').tokens, 330)
 })
 
 test('loadTitles：手动标题覆盖 AI 标题', async () => {

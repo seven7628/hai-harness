@@ -145,6 +145,39 @@ select:focus, input:focus { border-color: rgba(45, 212, 191, 0.55); box-shadow: 
 .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .grid-context { grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.5fr); align-items: start; }
 
+/* ── 工作区 Token 汇总（2026-12）────────────────────────── */
+/* 七列一张表：工作区 / 占比 / Token / 花费 / 会话·调用 / 缓存命中 / 最近活动。
+   视口变窄时按「信息价值」从右往左撤列，而不是让整行横向溢出（右栏面板可能只有 600px）。 */
+.ws-card { margin-top: 10px; }
+.ws-head, .ws-row {
+  display: grid;
+  grid-template-columns: minmax(130px, 1.5fr) minmax(88px, 0.85fr) minmax(92px, 1fr) minmax(92px, 1fr) minmax(84px, 0.85fr) minmax(78px, 0.7fr) minmax(84px, 0.8fr);
+  align-items: center; gap: 10px;
+}
+.ws-head { margin-top: 10px; padding: 0 10px 6px; font-size: 9.5px; color: var(--dim); border-bottom: 1px solid var(--line-soft); }
+.ws-list { display: flex; flex-direction: column; }
+.boards-page .ws-list { max-height: 460px; overflow-y: auto; }
+.ws-row {
+  appearance: none; width: 100%; padding: 8px 10px; border: 0; border-bottom: 1px solid var(--line-soft);
+  border-radius: 8px; background: transparent; color: inherit; font: inherit; text-align: left; min-width: 0;
+}
+.ws-row:last-child { border-bottom: 0; }
+.ws-row:hover { background: rgba(255, 255, 255, 0.025); }
+.ws-row.active { background: rgba(45, 212, 191, 0.07); box-shadow: inset 2px 0 0 var(--teal); }
+.ws-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ws-name b { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-name .ws-path { font: 9px/1.35 var(--mono); color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ws-share { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ws-bar { flex: 1; min-width: 18px; height: 4px; border-radius: 2px; background: #1c2025; overflow: hidden; }
+.ws-bar i { display: block; height: 100%; border-radius: 2px; background: linear-gradient(90deg, var(--teal), #38bdf8); }
+.ws-share > span { flex: none; width: 36px; text-align: right; font: 10px/1 var(--mono); color: var(--muted); }
+.ws-metric { min-width: 0; font: 10px/1.35 var(--mono); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ws-metric b { display: block; color: var(--fg); font-size: 11.5px; font-weight: 550; }
+.ws-metric span { color: var(--dim); font-size: 9.5px; }
+.ws-spark { display: flex; align-items: flex-end; gap: 2px; height: 16px; margin-top: 3px; }
+.ws-spark i { flex: 1; min-width: 2px; min-height: 1px; border-radius: 1px 1px 0 0; background: rgba(45, 212, 191, 0.5); }
+.ws-spark i.zero { background: #22262b; }
+
 /* ── chart ────────────────────────────────────────────── */
 .legend { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; max-width: 65%; }
 .legend span { display: inline-flex; align-items: center; gap: 4px; font-size: 9.5px; color: var(--muted); white-space: nowrap; }
@@ -392,6 +425,9 @@ body[data-route="leaderboards"] .boards-page { display: block; }
   .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid-3 .model-board { grid-column: 1 / -1; }
   .grid-context { grid-template-columns: 1fr; }
+  /* 工作区汇总：先撤「缓存命中」（Token/花费/会话仍在），行仍是一行 */
+  .ws-head, .ws-row { grid-template-columns: minmax(120px, 1.5fr) minmax(80px, 0.85fr) minmax(90px, 1fr) minmax(90px, 1fr) minmax(80px, 0.85fr) minmax(84px, 0.8fr); }
+  .ws-head span:nth-child(6), .ws-c-hit { display: none; }
 }
 @media (max-width: 860px) {
   .app { padding: 12px 12px 20px; }
@@ -408,6 +444,9 @@ body[data-route="leaderboards"] .boards-page { display: block; }
   .sessions-tools { width: 100%; }
   .search { flex: 1; width: auto; }
   .filters .updated { display: none; }
+  /* 工作区汇总：再撤「会话/调用」→ 工作区 / 占比 / Token / 花费 / 最近活动 */
+  .ws-head, .ws-row { grid-template-columns: minmax(116px, 1.5fr) minmax(76px, 0.85fr) minmax(88px, 1fr) minmax(88px, 1fr) minmax(84px, 0.8fr); }
+  .ws-head span:nth-child(5), .ws-c-calls { display: none; }
 }
 @media (max-width: 560px) {
   .brand h1 { font-size: 16px; }
@@ -421,4 +460,7 @@ body[data-route="leaderboards"] .boards-page { display: block; }
   .donut-body { flex-direction: column; align-items: flex-start; }
   .donut-wrap { width: 124px; height: 124px; align-self: center; }
   .page-foot { flex-direction: column; gap: 4px; }
+  /* 工作区汇总：最窄档只留「工作区 / 占比 / Token / 最近活动」 */
+  .ws-head, .ws-row { grid-template-columns: minmax(104px, 1.4fr) minmax(64px, 0.8fr) minmax(78px, 1fr) minmax(76px, 0.8fr); }
+  .ws-head span:nth-child(4), .ws-c-cost { display: none; }
 }

@@ -1106,6 +1106,127 @@ function sessionTitleOf(sid, fallback) {
   return fallback || `会话 ${sid.slice(-8)}`
 }
 
+/**
+ * 工作区 Token 汇总（「按工作区看用量」那一个模块的口径）。
+ *
+ * 为什么单独一个函数、而且**不受 workspace 筛选影响**：这张表要回答的是「哪个工作区
+ * 花得多」，同时它自己就是切换工作区的入口。如果跟着 workspace 筛掉其余行，筛到某个
+ * 工作区之后就只剩一行 —— 用户再也点不回来（旧版下拉框正是这个症状：选中后只剩一项）。
+ * 同一条纪律见模型榜：榜单永远列全量，筛选只影响 KPI / 图表 / 会话。
+ *
+ * entries 应当是「时间范围已过滤」的行；model 筛选跟随（与图表同口径），
+ * tool/cmd/skill/agent 是会话级筛选、不参与（那几个维度的口径在 events 里，不在 metrics）。
+ *
+ * sparkEntries 传**全量** metrics 行：每行的 `spark` 是固定「近 N 天」的形状，
+ * 不随 range 变化（今天 / 单日范围下也能看出这个工作区最近的走势）。
+ */
+export function workspaceSummary(entries, { model = '', now = new Date(), sparkDays = 7, sparkEntries = null } = {}) {
+  const sparkKeys = Array.from({ length: sparkDays }, (_, i) => dayKey(addDays(startOfLocalDay(now), i - (sparkDays - 1))))
+  const sparkIndex = new Map(sparkKeys.map((k, i) => [k, i]))
+  const sparkMap = new Map()
+  for (const e of sparkEntries || []) {
+    if (model && e.modelKey !== model) continue
+    const arr = sparkMap.get(e.ws) || new Array(sparkDays).fill(0)
+    const i = sparkIndex.get(e.day)
+    if (i !== undefined) arr[i] += e.total
+    sparkMap.set(e.ws, arr)
+  }
+
+  const map = new Map()
+  for (const e of entries) {
+    if (model && e.modelKey !== model) continue
+    const key = e.ws || ''
+    let w = map.get(key)
+    if (!w) {
+      w = {
+        path: key,
+        tokens: 0, input: 0, output: 0, reasoning: 0,
+        cacheRead: 0, cacheWrite: 0, uncachedInput: 0,
+        costUsd: 0, billedUsd: 0, listUsd: 0,
+        calls: 0, retries: 0, pricedCalls: 0, unpricedCalls: 0,
+        sessions: new Set(),
+        models: new Map(),
+        firstTs: e.ts,
+        lastTs: e.ts,
+      }
+      map.set(key, w)
+    }
+    w.tokens += e.total
+    w.input += e.billedInput
+    w.output += e.output
+    w.reasoning += e.reasoning
+    w.cacheRead += e.cacheRead
+    w.cacheWrite += e.cacheWrite
+    w.uncachedInput += e.uncachedInput
+    w.costUsd += e.costUsd
+    w.billedUsd += e.billedUsd
+    w.listUsd += e.listUsd
+    if (e.kind === 'attempt_failed') w.retries += 1
+    else w.calls += 1
+    if (e.priced) w.pricedCalls += 1
+    else w.unpricedCalls += 1
+    if (e.ts < w.firstTs) w.firstTs = e.ts
+    if (e.ts > w.lastTs) w.lastTs = e.ts
+    w.sessions.add(e.sid)
+    w.models.set(e.modelKey, (w.models.get(e.modelKey) || 0) + e.total)
+  }
+
+  // 同名工作区（.../a/go-code 与 .../b/go-code）：只显示 basename 会变成两行一样的名字。
+  // 逐级加长路径后缀直到组内唯一（a/go-code vs b/go-code；再撞就 a/x/go-code）——
+  // 普通路径仍然是一眼能认的短名，只有真撞名的那几行才变长。
+  const rows = [...map.values()].map((w) => ({ ...w, base: path.basename(w.path || '') || '' }))
+  const segs = rows.map((w) => (w.path ? w.path.split('/').filter(Boolean) : []))
+  const lens = segs.map((s) => (s.length ? 1 : 0))
+  const labelOf = (i) => (lens[i] ? segs[i].slice(-lens[i]).join('/') : '未记录工作区')
+  for (let guard = 0; guard < 16; guard++) {
+    const count = new Map()
+    for (let i = 0; i < rows.length; i++) {
+      const l = labelOf(i)
+      count.set(l, (count.get(l) || 0) + 1)
+    }
+    let extended = false
+    for (let i = 0; i < rows.length; i++) {
+      if ((count.get(labelOf(i)) || 0) > 1 && lens[i] < segs[i].length) {
+        lens[i] += 1
+        extended = true
+      }
+    }
+    if (!extended) break
+  }
+  rows.forEach((w, i) => { w.label = labelOf(i) })
+  const totalTokens = rows.reduce((a, w) => a + w.tokens, 0)
+  return rows
+    .map((w) => ({
+      path: w.path,
+      name: w.base || '未记录工作区',
+      label: w.label,
+      tokens: w.tokens,
+      input: w.input,
+      output: w.output,
+      reasoning: w.reasoning,
+      cacheRead: w.cacheRead,
+      cacheWrite: w.cacheWrite,
+      uncachedInput: w.uncachedInput,
+      costUsd: w.costUsd,
+      billedUsd: w.billedUsd,
+      listUsd: w.listUsd,
+      calls: w.calls,
+      retries: w.retries,
+      pricedCalls: w.pricedCalls,
+      unpricedCalls: w.unpricedCalls,
+      sessions: w.sessions.size,
+      cacheHit: pct(w.cacheRead, w.input),
+      avgTokensPerCall: w.calls > 0 ? Math.round(w.tokens / w.calls) : 0,
+      share: pct(w.tokens, totalTokens),
+      firstTs: w.firstTs,
+      lastTs: w.lastTs,
+      models: [...w.models.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([key, tokens]) => ({ key, tokens })),
+      modelMain: [...w.models.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || '',
+      spark: sparkMap.get(w.path) || new Array(sparkDays).fill(0),
+    }))
+    .sort((a, b) => b.tokens - a.tokens || b.lastTs - a.lastTs)
+}
+
 /** 纯函数：给定已加载的数据，生成整页报告。 */
 export function buildReport({
   entries,
@@ -1124,6 +1245,8 @@ export function buildReport({
   const from = win.from
   const to = win.to
   const wsEntries = workspace ? entries.filter((e) => e.ws === workspace) : entries
+  // allRangeEntries 不跟 workspace 筛选：工作区汇总模块要能列全量（它自己就是切换入口）。
+  const allRangeEntries = entries.filter((e) => inRange(e.ts, from, to))
   const rangeEntries = wsEntries.filter((e) => inRange(e.ts, from, to))
 
   // 会话 → workspace 映射：事件文件本身不带 workspace 时用它兜底。
@@ -1462,17 +1585,9 @@ export function buildReport({
   const outputTps = llmMs > 0 ? outputTokens / (llmMs / 1000) : 0
 
   // ── 工作区 / 元信息 ──
-  const wsMap = new Map()
-  for (const e of rangeEntries) {
-    let w = wsMap.get(e.ws)
-    if (!w) wsMap.set(e.ws, (w = { path: e.ws, name: path.basename(e.ws || '') || e.ws, tokens: 0, sessions: new Set(), costUsd: 0 }))
-    w.tokens += e.total
-    w.sessions.add(e.sid)
-    w.costUsd += e.costUsd
-  }
-  const workspaces = [...wsMap.values()]
-    .map((w) => ({ path: w.path, name: w.name, tokens: w.tokens, sessions: w.sessions.size, costUsd: w.costUsd }))
-    .sort((a, b) => b.tokens - a.tokens)
+  // 工作区汇总（2026-12）：按计费 Token 的用量表，供「工作区 Token 汇总」模块渲染。
+  // 数据面见 workspaceSummary 的注释（不受 workspace 筛选、跟随 model、spark 固定近 7 天）。
+  const workspaces = workspaceSummary(allRangeEntries, { model, now, sparkEntries: entries })
 
   const composition = [
     { key: 'cacheRead', label: '缓存读取', tokens: totals.cacheRead, color: '#2dd4bf' },
