@@ -42,12 +42,14 @@ it encodes the decisions that are expensive to re-derive and easy to regress.
   只有主 agent 直调会登记（子 agent 的 handler 随它的 run 结束，进程却可能活得更久）。
   任务标签用 `toolNodeLabel(name, args)`（`bash <命令摘要>`），否则左栏会出现一排
   「bash」——2026-12 报障的原图。
-- **`read_file` 是「行数 + 连续字节」双预算：500 行 / 32 KB，先到者生效。** 工具必须
+- **`read_file` 是「行数 + 连续字节」双预算：500 行 / 256 KB，先到者生效。** 工具必须
   自己按整行截断并在表头给出真实的 `start_line`，不能把 500 行丢给引擎的 20 KB
   「头尾保留、中间打洞」（首尾行号断开、续读位置对不上）。`read_file` 通过
-  `tools.ResponseLimitProvider` 把引擎侧上限抬到 34 KB（**只此一个工具**；其他工具
-  的 20 KB 是刻意设计）。单行上限 32 KB。改行数/字节预算时三处必须同改：
-  `defaultReadMaxLines`、`readFileBytesCap`/`readFileResponseCap`、描述与 schema。
+  `tools.ResponseLimitProvider` 把引擎侧上限抬到 260 KB（**只此一个工具**；其他工具
+  的 20 KB 是刻意设计）。单行上限 64 KB。**这是 2026-12 用户决策：宁可一次多读
+  （最多 ~64k tokens），也不要因为裁太多让模型多做工具调用**；不要擅自把 256 KB
+  改小。改行数/字节预算时三处必须同改：`defaultReadMaxLines`、
+  `readFileBytesCap`/`readFileResponseCap`、描述与 schema。
 - **Tool schemas must be byte-stable across session state.** `tools` is the first cache segment; cwd,
   counts or any per-request value in a description resets the whole prefix. Dynamic state belongs in
   tool results (bash reports `Working directory is now <dir>`).
@@ -352,7 +354,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | Provider 价源 / 端点自报价 | `go test ./desktop/bridge/ -run 'Price|ListModels' && go test ./provider/ -run 'Catalog|Price'` |
 | LLM 超时/重试（客户端类口径：无默认 TTFT 闸、3 次尝试、已产出不重试） | `go test ./agents/ -run 'Retry|Partial|Stall|FirstChunk|Compress' -count=1` |
 | MCP 服务器名校验 / 工具清单刷新 / 撞名可见 | `go test ./mcp/ -count=1 && go test ./desktop/bridge/ -run 'MCP|Mcp' -count=1` |
-| read_file 窗口（500 行）/ 32 KB 连续预算 / 引擎 per-tool 上限 | `go test ./tools/builtin/ -run 'ReadFile' -count=1 && go test ./tools/ -run 'ResponseLimit|Truncate|Spill' -count=1` |
+| read_file 窗口（500 行）/ 256 KB 连续预算 / 引擎 per-tool 上限 | `go test ./tools/builtin/ -run 'ReadFile' -count=1 && go test ./tools/ -run 'ResponseLimit|Truncate|Spill' -count=1` |
 | UI 积木（`render_ui` / `ui_catalog`：28 类型 = 24 原语 + 4 预设；校验/展开/a11y/schema/预算/目录/性能） | `go test ./tools/render_ui/ -count=1 && go test ./desktop/bridge -run 'TestCodemodeModeCounts\|TestCodemodeRenderUIStaysOuter\|TestCodemodeUICatalogStaysOuter\|TestToolSchemaMetrics' -count=1`, `cd desktop/app && npm run test:block-spec && npm run test:render-ui-catalog && npm run test:render-ui-budget && npm run test:render-ui-schema && npm run test:render-ui-perf && npm run e2e:blocks && npm run e2e:skin-blocks`（`e2e:skin-blocks` 用真机 `data-skin="runtime"`——探针皮肤与真机不同，缺了它会「绿着但屏幕上看不见」） |
 | html 围栏 live frame 上限 / 离屏卸载 / 计量 | `cd desktop/app && npm run e2e:frame-cap && npm run e2e:html-preview`（上限 6、占位高度 = 卸载前实测、`[budget]` 里 `frames n/m`） |
 | 权限模式 / 沙箱边界（`~/.go-code` 放开、密钥文件 deny、full-access 直通） | `go test ./desktop/bridge/ -run 'Mode|Switch|Sandbox' && go test ./sandbox/... && go test ./tools/builtin/ ./tools/builtin/codemode/ -run 'Resolve|Secret|Previews|Memory|DenyHostRead|Image'` |

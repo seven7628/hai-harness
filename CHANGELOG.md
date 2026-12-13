@@ -25,13 +25,14 @@ All notable changes to this project are documented here. The format follows
   （`a__b`+`c` 与 `a`+`b__c`）。新配置（`mcp_set` / `mcp_project_set`）直接拒绝，存量
   配置只告警（面板与日志的 `name_warning`）。即使存量撞名，`Manager.Tools` 也只保留先到
   者并把 `tool_conflicts` 交给 `mcp_list`，不再让某个工具无声消失。
-- **`read_file` 默认窗口 200 → 500 行，并与 32 KB 连续内容预算结合。** 以前行数上限
+- **`read_file` 默认窗口 200 → 500 行，并与 256 KB 连续内容预算结合。** 以前行数上限
   200、工具侧字节上限 256 KB，但引擎的模型路径闸门只有 20 KB 且是「头尾保留、中间
-  打洞」——500 行典型源码约 25-30 KB，直接放大行数会让模型拿到首尾两段、续读位置
-  对不上。现在：500 行是上限，32 KB 是**连续内容**预算（先到者生效），工具自己按
-  整行截断并在表头给出真实的 `start_line`；`read_file` 通过新增的
-  `ResponseLimitProvider` 把引擎侧上限抬到 34 KB（只此一个工具，其他工具仍是
-  20 KB）；单行上限 64 → 32 KB。结果永远是连续的一段，不再出现中间洞。
+  打洞」——直接放大行数会让模型拿到首尾两段、续读位置对不上。现在：500 行是上限，
+  256 KB 是**连续内容**预算（先到者生效），工具自己按整行截断并在表头给出真实的
+  `start_line`；`read_file` 通过新增的 `ResponseLimitProvider` 把引擎侧上限抬到
+  260 KB（只此一个工具，其他工具仍是 20 KB）；单行上限保持 64 KB。结果永远是连续
+  的一段，不再出现中间洞。代价是一次 read_file 最多可能带回 ~64k tokens；这是
+  2026-12 用户明确选择的权衡（宁可多读一点，也不要因为裁太多让模型多做工具调用）。
 - **MCP 工具清单支持运行时刷新。** 以前 `tools/list` 只在连接时拉一次（`mcp_refresh`
   之外永远不更新），server 热更新工具后模型只能撞 `unknown tool`。现在订阅
   `notifications/tools/list_changed`，同一连接上重拉；不发通知的 server 由 60s TTL

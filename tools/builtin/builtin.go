@@ -498,22 +498,25 @@ const maxFileToolReadBytes = 16 << 20
 
 const (
 	// readFileLineCap 单行保留上限（字节）。超长行（minified bundle / base64 blob /
-	// 单行大 JSON）只保留前 32 KB —— 不应超过单次内容预算（否则一行就把整次读满，
-	// 且引擎侧还要再切一刀）。
-	readFileLineCap = 32 << 10
-	// readFileBytesCap 单次返回的**内容**总上限（字节）：32 KB。
+	// 单行大 JSON）只保留前 64 KB。用户 2026-12 明确要求保持 64 KB（裁太多会逼模型
+	// 再调一次工具）。
+	readFileLineCap = 64 << 10
+	// readFileBytesCap 单次返回的**内容**总上限（字节）：256 KB。
 	//
-	// 为什么是 32 KB（2026-12 与 500 行一起定）：500 行常见源码（约 40-60 字节/行，
-	// 含行号）约 20-30 KB，32 KB 能装下大多数「一次看一个文件」的请求；同时它必须
-	// **小于引擎给 read_file 的响应上限**（readFileResponseCap），否则引擎会在 20 KB
-	// 处对整段结果做「头尾保留、中间打洞」——工具明明说 1-500 行，模型拿到的却是
+	// 2026-12 用户决策：保持 256 KB，不为了「少占上下文」再裁。理由：截断过多会导致
+	// 模型必须再发一次 read_file 去拿剩下的部分，工具调用往返的代价（时间 + 重发的
+	// 上下文）比一次多读一些更大。500 行仍是行数上限，所以通常先撞到 500 行；256 KB
+	// 只对「长行/极密文件」生效。
+	//
+	// 它必须 **小于引擎给 read_file 的响应上限**（readFileResponseCap），否则引擎会在
+	// 20 KB 处对整段结果做「头尾保留、中间打洞」——工具明明说 1-500 行，模型拿到的却是
 	// 前 10 KB + 后 10 KB，中间缺一段且续读位置对不上。工具自己按连续行截断并报出
 	// start_line，模型才能无缝续读。
-	readFileBytesCap = 32 << 10
-	// readFileResponseCap 引擎侧给 read_file 的响应上限（比内容预算多 2 KB：表头、
-	// 行号、空行与截断说明都算在结果里）。只有 read_file 这一种工具需要它：普通工具
-	// 的 20 KB 头尾截断是刻意设计，不能全局放宽。
-	readFileResponseCap = 34 << 10
+	readFileBytesCap = 256 << 10
+	// readFileResponseCap 引擎侧给 read_file 的响应上限（内容预算 + 表头/行号/截断
+	// 说明的余量，4 KB）。只有 read_file 这一种工具需要它：普通工具的 20 KB 头尾截断
+	// 是刻意设计，不能全局放宽。
+	readFileResponseCap = readFileBytesCap + 4<<10
 	// readFileCtxCheckEvery read_file 扫描循环里查 ctx 的间隔（行数）。
 	readFileCtxCheckEvery = 64
 	// maxImageRawBytes 图片**原始文件**的体积上限（字节）。
@@ -551,11 +554,11 @@ func newReadFileTool(f *FileTools) *readFileTool {
 	return &readFileTool{
 		BaseTool: tools.BaseTool{
 			Name_:        "read_file",
-			Description_: "Read a text file and return numbered lines. path is relative to the session cwd (workspace root initially). start_line/end_line are optional 1-based inclusive; omit both for the first 500 lines (up to 32 KB; whichever comes first). Images (png/jpeg/gif) are returned as images — no line range. Use glob/grep to locate files.",
+			Description_: "Read a text file and return numbered lines. path is relative to the session cwd (workspace root initially). start_line/end_line are optional 1-based inclusive; omit both for the first 500 lines (up to 256 KB; whichever comes first). Images (png/jpeg/gif) are returned as images — no line range. Use glob/grep to locate files.",
 			Params_: tools.Obj(map[string]any{
 				"path":       tools.Str(pathParamDesc),
 				"start_line": tools.Map{"type": "integer", "minimum": 1, "default": 1, "description": "First line, 1-based; omit for line 1"},
-				"end_line":   tools.Map{"type": "integer", "minimum": 1, "description": "Last line, inclusive; omit to read the default 500-line / 32 KB window. If end_line is smaller than start_line, the tool normalizes the range to ascending order and reports it."},
+				"end_line":   tools.Map{"type": "integer", "minimum": 1, "description": "Last line, inclusive; omit to read the default 500-line / 256 KB window. If end_line is smaller than start_line, the tool normalizes the range to ascending order and reports it."},
 			}, "path"),
 			CanParallel_: true,
 			ReadOnly_:    true,

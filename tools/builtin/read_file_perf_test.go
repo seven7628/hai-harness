@@ -67,8 +67,6 @@ func TestReadFileStopsAtWindow(t *testing.T) {
 }
 
 // TestReadFileLongLineTruncatedNotFailed 窗口**之内**的超长行：截断后继续，不是失败。
-// 32 KB 内容预算下，5 MB 的第一行会占满本次预算；第二行由表头的续读位置给出，
-// 而不是硬塞进同一次结果（那会突破预算并让引擎打洞）。
 func TestReadFileLongLineTruncatedNotFailed(t *testing.T) {
 	dir := t.TempDir()
 	// 第 1 行超长（5 MB），后面还有正常行。
@@ -83,16 +81,14 @@ func TestReadFileLongLineTruncatedNotFailed(t *testing.T) {
 	tool := newReadFileTool(NewFileTools(dir))
 	out := rfCall(t, tool, `{"path":"long.txt"}`)
 	// 改造前：整个 read_file 失败（ErrTooLong）⇒ 这里必然是失败。
+	if !strings.Contains(out, "2: after") {
+		t.Errorf("超长行之后的内容应照常读到（改造前整个调用失败）:\n%s", out[:min(len(out), 300)])
+	}
 	if !strings.Contains(out, "1: yyyy") {
 		t.Errorf("超长行应被截断后保留前缀:\n%s", out[:min(len(out), 120)])
 	}
-	if !strings.Contains(out, "use start_line=2 to continue") {
-		t.Errorf("预算被第一行占满时应给出续读位置:\n%s", out[:min(len(out), 300)])
-	}
-	// 续读第二行：证明文件没有被读坏，只是分页。
-	out2 := rfCall(t, tool, `{"path":"long.txt","start_line":2}`)
-	if !strings.Contains(out2, "2: after") {
-		t.Errorf("续读应拿到超长行之后的内容:\n%s", out2[:min(len(out2), 300)])
+	if !strings.Contains(out, "truncated at 65536 bytes") {
+		t.Errorf("超长行应明说按 64 KB 截断:\n%s", out[:min(len(out), 300)])
 	}
 }
 
@@ -175,15 +171,15 @@ func TestReadFileHeadProbeStillWorks(t *testing.T) {
 	}
 }
 
-// TestReadFileByteBudgetKeepsContiguousWindow：500 行上限与 32 KB 内容预算**同时生效**时，
+// TestReadFileByteBudgetKeepsContiguousWindow：500 行上限与 256 KB 内容预算**同时生效**时，
 // 工具必须返回一段**连续**的行并在表头给出真实的续读位置 —— 不能把 500 行交给引擎去
 // 做「头尾保留、中间打洞」（那样模型拿到的首尾行号是断开的，续读提示也对不上）。
 func TestReadFileByteBudgetKeepsContiguousWindow(t *testing.T) {
 	dir := t.TempDir()
-	line := strings.Repeat("a", 180)
+	line := strings.Repeat("a", 700)
 	var b strings.Builder
 	for i := 1; i <= 500; i++ {
-		fmt.Fprintf(&b, "%s%03d\n", line, i) // 每行 ~184 字节 ⇒ 500 行约 92 KB
+		fmt.Fprintf(&b, "%s%03d\n", line, i) // 每行 ~704 字节 ⇒ 500 行约 352 KB
 	}
 	p := filepath.Join(dir, "dense.txt")
 	if err := os.WriteFile(p, []byte(b.String()), 0o644); err != nil {
@@ -191,8 +187,8 @@ func TestReadFileByteBudgetKeepsContiguousWindow(t *testing.T) {
 	}
 	tool := newReadFileTool(NewFileTools(dir))
 	out := rfCall(t, tool, `{"path":"dense.txt"}`)
-	if !strings.Contains(out, "content truncated at 32768 bytes") {
-		t.Fatalf("应报出 32 KB 内容截断:\n%s", out[:min(len(out), 300)])
+	if !strings.Contains(out, "content truncated at 262144 bytes") {
+		t.Fatalf("应报出 256 KB 内容截断:\n%s", out[:min(len(out), 300)])
 	}
 	if strings.Contains(out, "bytes omitted from the middle") {
 		t.Fatal("工具自身不得让引擎打洞：应返回连续行 + 续读位置")
@@ -217,13 +213,13 @@ func TestReadFileByteBudgetKeepsContiguousWindow(t *testing.T) {
 }
 
 // TestReadFileThroughEngineKeepsToolBudget：走引擎（默认 20 KB 头尾截断）时，
-// read_file 的 32 KB 连续预算必须优先 —— 结果里不能出现引擎的「中间省略」，
+// read_file 的 256 KB 连续预算必须优先 —— 结果里不能出现引擎的「中间省略」，
 // 否则工具报的 500 行窗口与实际拿到的内容对不上。
 func TestReadFileThroughEngineKeepsToolBudget(t *testing.T) {
 	dir := t.TempDir()
-	line := strings.Repeat("b", 180)
+	line := strings.Repeat("b", 900)
 	var b strings.Builder
-	for i := 1; i <= 300; i++ { // ~55 KB：超过引擎默认 20 KB，但工具按 32 KB 截断
+	for i := 1; i <= 300; i++ { // ~270 KB：超过工具 256 KB，但仍在引擎 260 KB 内
 		fmt.Fprintf(&b, "%s%03d\n", line, i)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "dense.txt"), []byte(b.String()), 0o644); err != nil {
@@ -239,8 +235,8 @@ func TestReadFileThroughEngineKeepsToolBudget(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("read_file failed: %s", res.Result)
 	}
-	if !strings.Contains(res.Result, "content truncated at 32768 bytes") {
-		t.Fatalf("工具级 32 KB 预算没生效:\n%s", res.Result[:min(len(res.Result), 300)])
+	if !strings.Contains(res.Result, "content truncated at 262144 bytes") {
+		t.Fatalf("工具级 256 KB 预算没生效:\n%s", res.Result[:min(len(res.Result), 300)])
 	}
 	if strings.Contains(res.Result, "bytes omitted from the middle") {
 		t.Fatalf("引擎仍对 read_file 做了头尾截断（ResponseLimitProvider 没接线）")
