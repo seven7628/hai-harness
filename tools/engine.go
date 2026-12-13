@@ -1415,6 +1415,9 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 	// 文件工具在 Call 内上报本次调用对文件的变更。改造前它们把 diff 存在**工具实例
 	// 字段**上 ⇒ 主 agent 与后台子 agent 并发时互相清空/串味（产出卡挂错文件）。
 	diffSink := &DiffSink{}
+	// 当前调用的 tooltask-* id 注入工具 ctx：bash 起常驻进程时据此发 TaskPromoted/
+	// TaskEnd（让进程在会话里成为可见任务）。嵌套调用不经 execute ⇒ 拿不到这个 id。
+	ctx = events.WithCallTaskID(ctx, taskID)
 	out, err := callTool(tool, WithDiffSink(WithExecSink(WithImageSink(WithStructuredSink(ctx, structuredSink), sink), execSink), diffSink), call)
 	if err != nil {
 		return e.finish(ctx, handler, call, finishInput{result: err.Error(), isErr: true})

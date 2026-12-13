@@ -33,6 +33,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **`run_in_background` 现在会在会话里生成一张可见的后台任务卡。** 以前它只是起进程并
+  返回 pid/log —— 工具调用立即结束，永远不会被摘离，左栏树里什么都没有（2026-12 报障：
+  「指定 run_in_background 后没有生成 task」）。根因不是 `task_id` 没生成（每次工具调用
+  都有 `tooltask-*`），而是这条路径从不发任务事件。现在起进程成功即发
+  `TaskPromoted(process:true)`，进程退出时发 `TaskEnd`；任务 id 复用本次调用的
+  `tooltask-*`，任务行显示 `bash <命令摘要>`（不再是一排无法区分的「bash」），
+  悬浮可看完整 id。进程任务没有可取消的执行 ctx，因此不画停止按钮（用结果里的
+  `kill <pid>`），也不因工具调用返回就提前收敛成 completed。
 - **远端 MCP 鉴权失败时，错误里终于带上服务端说的原因。** mcp-go 遇到 401 会丢掉响应
   体，只剩一句 `transport error: authorization required` —— 「没带请求头」和「token 已被
   撤销」在面板上看起来一模一样（2026-12 报障：「我已经设置了请求头，为何还是提示我」，

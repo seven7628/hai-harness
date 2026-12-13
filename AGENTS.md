@@ -35,6 +35,13 @@ it encodes the decisions that are expensive to re-derive and easy to regress.
   兜底；`mcp_reload force` 显式刷新。所有刷新只在 **run 边界**生效（运行中的 run 用旧 loop
   快照），摘要（`tools_digest`）变了才重建 loop。
 - **Model-facing hints are evidence-only.** 工具结果里的提示语（`TOOL_ERROR` 的 `next_action/fix`、各工具尾句、`task_output.hint`、注入的 reminder）只准陈述**本次调用拿得到的证据** + 一个可执行的下一步。**归因不许猜**：「不是参数问题 / 不是权限问题 / 什么都没变 / 结果已送达 / 参数与权限都不涉及」这类断言，只能来自工具自报的只读声明、结构化 `Exec` 结局、账本里确有的记录；来自白名单、字符串匹配或状态码族推断的，一律不写（宁可不说）。2026-12 报障：上游回 `details:"validation failed"`，我们的 hint 却断言「参数与权限都没问题」，模型于是只做无效重试；同仓实例见 `agents/fileledger.go` 的 `repeated_failed_call`（旧文案 “no file/todo change happened since”，判据却看不见 bash 写盘）。命中同类问题的既有范例：管道失败归因歧义时明确说不知道（`tools/exec_status.go` 的 `stage name omitted`）。
+- **`run_in_background` 是进程任务，不是「被摘离的工具调用」。** 起进程成功即发
+  `TaskPromoted{process:true}`（TaskId 复用本次调用的 `tooltask-*`），进程退出才发
+  `TaskEnd`；工具响应/`tool_run_end` 只代表**启动调用返回**，不得把任务收敛成 completed。
+  进程没有可取消的执行 ctx，任务树/工具行都不画停止按钮（用结果里的 `kill <pid>`）。
+  只有主 agent 直调会登记（子 agent 的 handler 随它的 run 结束，进程却可能活得更久）。
+  任务标签用 `toolNodeLabel(name, args)`（`bash <命令摘要>`），否则左栏会出现一排
+  「bash」——2026-12 报障的原图。
 - **Tool schemas must be byte-stable across session state.** `tools` is the first cache segment; cwd,
   counts or any per-request value in a description resets the whole prefix. Dynamic state belongs in
   tool results (bash reports `Working directory is now <dir>`).

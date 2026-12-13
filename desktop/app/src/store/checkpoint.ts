@@ -72,6 +72,8 @@ export interface CheckpointAgentItem {
   dur_ms?: number
   started_at?: number
   task_id?: string
+  /** 后台任务是常驻进程（bash run_in_background）：tool_response 到达时不能收敛终态 */
+  process?: boolean
   diff?: CheckpointDiff
   images?: CheckpointContent[] // tool item: 结果图片
   /** 编排型工具（codemode）脚本内的嵌套调用摘要（Go Block.NestedCalls，追加字段） */
@@ -169,6 +171,8 @@ export interface CheckpointBlock {
   diff?: CheckpointDiff
   task_id?: string
   promoted?: boolean
+  /** 后台任务是常驻进程（bash run_in_background）：tool_response 到达时不能收敛终态 */
+  process?: boolean
   task_status?: string
   todos?: CheckpointTodo[]
   /** 编排型工具（codemode）脚本内的嵌套调用摘要（Go Block.NestedCalls，Phase 2 追加字段） */

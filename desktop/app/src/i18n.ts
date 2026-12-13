@@ -764,6 +764,7 @@ const zh: Record<string, string> = {
   'tool.promote.hint': '移到后台：主线程立即继续，结果完成后自动回传',
   'tool.promote.fail': '移到后台失败：工具已结束或任务不存在，请重试',
   'tool.promoted': '后台运行中',
+  'tool.process': '后台进程',
   // 输入
   'composer.placeholder': '输入消息…',
   // 手机（P8-02）：@ 引用与斜杠命令在手机上不可用（见 Composer 的 variant 注释），
@@ -3409,6 +3410,7 @@ const en: Record<string, string> = {
   'tool.promote.hint': 'Move to background: main loop continues, result auto-delivered when done',
   'tool.promote.fail': 'Move to background failed: tool already finished or task not found, please retry',
   'tool.promoted': 'Running in background',
+  'tool.process': 'Background process',
   'composer.placeholder': 'Type a message…',
   'composer.placeholderMobile': 'Message…',
   'composer.placeholderSub': 'Message the subagent…',

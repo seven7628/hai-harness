@@ -875,7 +875,7 @@ export type MsgBlock =
   | { kind: 'assistant'; id: number; text: string; streaming: boolean; model?: string; runId?: string; thinking: string; thinkMs?: number; ttftMs?: number; durMs?: number; agentDurMs?: number; agentEndTs?: number; thinkStart?: number; outputTokens?: number; reasoningTokens?: number; thinkingSummarized?: boolean; genMs?: number; ts?: number }
   // 工具块：nestedCalls = 编排型工具（codemode）脚本内的嵌套调用清单（外层结果自带，
   // 子调用**不生成**自己的工具块）；spillPath = 完整输出落盘路径（缺失时渲染层不显示该行）。
-  | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; status: 'running' | 'done'; taskId?: string; promoted?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number }
+  | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; status: 'running' | 'done'; taskId?: string; promoted?: boolean; process?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number }
   // todos：该子 agent **自己**的待办清单（它是独立上下文，因此也是独立 TODO ——
   // 与会话级视图字段 SessionView.todos 互不相干，见 events.TodoSnapshot 的注释）。
   | { kind: 'agent'; id: number; runId: string; parentRunId?: string; parentTaskId?: string; label: string; status: AsyncTaskStatus; spawnedAt: number; taskId?: string; toolName?: string; ctxWindow?: number; durMs?: number; thinkMs?: number; usage: UsageAgg; items: AgentItem[]; todos?: TodoItem[]; itemsTrimmed?: number; historyOffset?: number; historyLoading?: boolean; historyError?: string; historyHasMore?: boolean; historyTotal?: number; taskResult?: string; taskError?: string; deliveredToMain?: boolean; retrying?: boolean; retryCount?: number; retryMax?: number; retryMessage?: string; compressing?: boolean; compressStartTs?: number; artifacts?: ArtifactItem[]; artifactsTruncated?: boolean; endKind?: string }
@@ -1350,7 +1350,7 @@ export type AgentItem =
   // 完整输出落盘路径（来源与语义见 lib/codemodeNested.ts；嵌套调用自身没有工具行）。
   // todos：todo_* 工具项那一刻**该子 agent 自己**的清单快照（历史计划卡定格显示，
   // 语义与主对话工具块的 todos 同源，但归属是它自己的卡片，不是会话清单）
-  | { kind: 'tool'; toolId: string; name: string; args?: string; status: 'running' | 'done' | 'error'; result?: string; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; startedAt?: number; taskId?: string; promoted?: boolean; diff?: Diff; images?: QueuedContent[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; todos?: TodoItem[]; liveTail?: string; liveSeq?: number; liveTotal?: number; runId?: string }
+  | { kind: 'tool'; toolId: string; name: string; args?: string; status: 'running' | 'done' | 'error'; result?: string; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; startedAt?: number; taskId?: string; promoted?: boolean; process?: boolean; diff?: Diff; images?: QueuedContent[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; todos?: TodoItem[]; liveTail?: string; liveSeq?: number; liveTotal?: number; runId?: string }
   // user 子运行上下文里的一条用户/模型消息（来源见 events.AgentUserMessage）。
   // 它是**转录的一部分**（子会话里能看到「我对它说了什么」），不是任务结果。
   // historyIndex = 它在子任务 journal 全量历史里的条目序号（agent_history 分页才有）：
@@ -8388,7 +8388,7 @@ export function dispatchEvent(raw: AnyEvent): void {
                     ...b,
                     items: b.items.map((it) =>
                       it.kind === 'tool' && it.toolId === toolId
-                        ? { ...it, status: (raw.is_error ? 'error' : 'done') as Extract<AgentItem, { kind: 'tool' }>['status'], result: toolResult, errorInfo, durMs, diff: raw.diff ? pickDiff(raw.diff) : undefined, images: pickImages(raw.images), ...(callUsage ? { usage: callUsage } : {}), ...(nestedCalls ? { nestedCalls } : {}), ...(spillPath ? { spillPath } : {}), ...(hostOps ? { hostOps } : {}), ...(Array.isArray(raw.todos) ? { todos: raw.todos as TodoItem[] } : {}) }
+                        ? { ...it, status: ((it.promoted && it.process) ? 'running' : (raw.is_error ? 'error' : 'done')) as Extract<AgentItem, { kind: 'tool' }>['status'], result: toolResult, errorInfo, durMs, diff: raw.diff ? pickDiff(raw.diff) : undefined, images: pickImages(raw.images), ...(callUsage ? { usage: callUsage } : {}), ...(nestedCalls ? { nestedCalls } : {}), ...(spillPath ? { spillPath } : {}), ...(hostOps ? { hostOps } : {}), ...(Array.isArray(raw.todos) ? { todos: raw.todos as TodoItem[] } : {}) }
                         : it,
                     ),
                     // todo_* 调用：把**该子 agent 自己**的清单滚动到卡片上（计划卡与
@@ -8400,6 +8400,20 @@ export function dispatchEvent(raw: AnyEvent): void {
             )
           : v.blocks.map((b) => {
               if (!(b.kind === 'tool' && b.toolId === toolId)) return b
+              // 常驻进程（bash run_in_background）：tool_run_end 只代表**启动调用**返回，
+              // 进程还在跑 —— 不能把任务收敛成 completed，等 task_end（进程退出）再收。
+              // 工具结果（pid/log）照常回填，用户点开任务卡就能看到。
+              if (b.promoted && b.process && b.taskId && b.taskStatus === 'running') {
+                return {
+                  ...b,
+                  status: 'running' as const,
+                  taskStatus: 'running' as const,
+                  result: toolResult,
+                  durMs,
+                  ...(raw.diff ? { diff: pickDiff(raw.diff) } : {}),
+                  ...(callUsage ? { usage: callUsage } : {}),
+                }
+              }
               // promoted 后台任务：工具运行结束即收敛任务态 —— task_end / task_result_delivered
               // 只是「回执」，可能迟到或因会话结束未达。此前只置 status='done' 不动 taskStatus，
               // 卡片读 taskStatus 永远停在「执行中/中断中」（计时器空转），角标读 status 却已
@@ -9658,7 +9672,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         // 主转录里的工具行 / 运行节点：后台态（主 run 自己的工具走这条）
         const blocks = v.blocks.map((b) =>
           b.kind === 'tool' && b.taskId === taskId
-            ? { ...b, promoted: true, taskStatus: b.interrupting ? ('interrupting' as const) : ('running' as const) }
+            ? { ...b, promoted: true, process: raw.process === true, taskStatus: b.interrupting ? ('interrupting' as const) : ('running' as const) }
             : b,
         )
         const runNodes = v.runNodes.map((n) => (n.kind === 'tool' && n.taskId === taskId ? { ...n, promoted: true } : n))
@@ -9675,7 +9689,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         // 卡片里的工具项也要切后台态（否则子会话里那行还写着「运行中」而信号说已摘离）
         const card: AgentCardBlock = {
           ...hit.card,
-          items: hit.card.items.map((it) => (it.kind === 'tool' && it.taskId === taskId ? { ...it, promoted: true } : it)),
+          items: hit.card.items.map((it) => (it.kind === 'tool' && it.taskId === taskId ? { ...it, promoted: true, process: raw.process === true } : it)),
         }
         const owned = cardHasSignal(card, fact) ? card : { ...card, items: [...card.items, { kind: 'signal' as const, fact }] }
         return setView(s, sid, { ...base, ...withAgentCard(base, hit, owned) })
@@ -10360,7 +10374,7 @@ function cpAgentItem(it: {
   output_tokens?: number; reasoning_tokens?: number; thinking_summarized?: boolean; agent_dur_ms?: number
   tool_id?: string; name?: string; args?: string; status?: string; result?: string
   error_info?: { code?: string; changed?: string; retryable?: boolean; nextAction?: string; recovery?: string }
-  dur_ms?: number; started_at?: number; task_id?: string
+  dur_ms?: number; started_at?: number; task_id?: string; process?: boolean
   diff?: { path: string; added: number; removed: number; unified?: string; truncated?: boolean }
   images?: { type: string; content: string; mime_type?: string }[]
   before?: number; after?: number; ctx_tokens?: number; reason?: string; model?: string; summary?: string
@@ -10397,6 +10411,7 @@ function cpAgentItem(it: {
       ...(it.started_at != null ? { startedAt: it.started_at } : {}),
       ...(it.run_id ? { runId: it.run_id } : {}),
       ...(it.task_id ? { taskId: it.task_id } : {}),
+      ...(it.process ? { process: true } : {}),
       diff: it.diff ? cpDiff(it.diff) : undefined,
       // 本次调用用量（仅子 agent 类工具非零）：恢复后卡片内工具项仍显示 tokens/成本
       ...(it.usage && (it.usage.input || it.usage.output || it.usage.cost_usd) ? { usage: cpUsage(it.usage) } : {}),
@@ -10489,6 +10504,7 @@ function checkpointToView(cp: CheckpointView): SessionView {
           status: b.status === 'running' ? 'running' : 'done',
           ...(b.task_id ? { taskId: b.task_id } : {}),
           ...(b.promoted ? { promoted: true } : {}),
+          ...(b.process ? { process: true } : {}),
           ...(b.task_status ? { taskStatus: b.task_status as AsyncTaskStatus } : {}),
           ...(b.started_at != null ? { startedAt: b.started_at } : {}),
           ...(b.todos?.length ? { todos: b.todos.map(cpTodo) } : {}),

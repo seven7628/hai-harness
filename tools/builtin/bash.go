@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/seven7628/hai-harness/core"
+	"github.com/seven7628/hai-harness/events"
 	"github.com/seven7628/hai-harness/sandbox"
 	"github.com/seven7628/hai-harness/tools"
 	"github.com/seven7628/hai-harness/workdir"
@@ -656,9 +657,57 @@ func (t *BashTool) startBackground(ctx context.Context, sbx sandbox.Sandbox, cmd
 	if err != nil {
 		return "", fmt.Errorf("bash: background start failed: %w", err)
 	}
+	publishBackgroundProcess(ctx, proc)
 	return fmt.Sprintf("[started in background] pid=%d log=%s\n"+
 		"It keeps running after this call. Follow it with `tail -f %s` (or read the file); stop it with `kill %d`.",
 		proc.Pid(), logPath, logPath, proc.Pid()), nil
+}
+
+// publishBackgroundProcess 把 run_in_background 的常驻进程登记成会话里的后台任务：
+// 起进程成功即发 TaskPromoted（Process=true），进程退出后发 TaskEnd。
+//
+// 为什么由工具发（而不是引擎的批控制器）：TaskPromoted 平时表示「工具调用被摘离，
+// 稍后会回传结果」；后台进程不是这个语义 —— 调用**立即返回**，进程还在跑，只有工具
+// 拿得到进程句柄和退出时刻。TaskId 用本次调用的 tooltask-*（引擎注入
+// ToolContext.CallTaskId），前端据此把同一张工具行切为后台任务卡。
+//
+// 嵌套调用（codemode 脚本里的 tools.bash）没有 CallTaskId：脚本不该凭空造 UI 任务，
+// 而且嵌套事件出口本来也只放行审批。
+func publishBackgroundProcess(ctx context.Context, proc sandbox.BackgroundProc) {
+	tc := events.ToolContextFrom(ctx)
+	if tc == nil || tc.Handler == nil || tc.CallTaskId == "" {
+		return
+	}
+	// 只登记主 agent 直调的后台进程：子 agent 的 handler 随它的 run 结束而失效，
+	// 进程却可能活得更久 —— 那时再往它发 TaskEnd 是往一条已经关掉的链路写。
+	// 子 agent 的进程照样能起（工具结果里有 pid/log），只是不出任务卡。
+	if tc.ParentRunId != "" {
+		return
+	}
+	h := tc.Handler
+	taskID := tc.CallTaskId
+	h(ctx, events.WithAgentTaskID(ctx, &events.TaskPromoted{
+		TaskId:    taskID,
+		Kind:      "tool",
+		Name:      "bash",
+		Process:   true,
+		Timestamp: time.Now(),
+		EventType: events.TaskPromotedType,
+	}))
+	// 进程可能活过本 run（run_in_background 的本意）：等退出时用一个不带取消的 ctx，
+	// 保留 ToolContext（归属/agent_task_id）但不让 run 的取消把「进程退出了」这件事吞掉。
+	if w, ok := proc.(sandbox.BackgroundWaiter); ok {
+		bgCtx := context.WithoutCancel(ctx)
+		go func() {
+			<-w.Done()
+			h(bgCtx, events.WithAgentTaskID(bgCtx, &events.TaskEnd{
+				TaskId:    taskID,
+				Status:    "completed",
+				Timestamp: time.Now(),
+				EventType: events.TaskEndType,
+			}))
+		}()
+	}
 }
 
 // cwdKey 调用方的 cwd 记忆分区键（实现与理由见同包的 workdir.go）：

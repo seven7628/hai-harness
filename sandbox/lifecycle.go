@@ -136,6 +136,15 @@ type BackgroundStarter interface {
 	StartBackground(ctx context.Context, spec ExecSpec) (BackgroundProc, error)
 }
 
+// BackgroundWaiter 可选能力：后台进程退出时关闭 Done() 返回的通道。
+//
+// 为什么单独一个可选接口：BackgroundProc 是后端最小面（Pid/Kill），而「等退出」
+// 只有宿主需要（把 run_in_background 的进程收敛成一张有终态的任务卡）。
+// 不实现的后端仍然能起进程，只是任务卡会停在 running（直到会话结束/进程被杀）。
+type BackgroundWaiter interface {
+	Done() <-chan struct{}
+}
+
 // errNoBackground 后端不支持后台运行。
 var errNoBackground = errors.New("sandbox: 当前执行后端不支持后台运行")
 
@@ -195,7 +204,7 @@ func startBackgroundProcess(ctx context.Context, argv []string, cwd string, env 
 	// cgroup v2 兜底（Linux 专属；不可用就静默降级）：后台进程也进我们的 cgroup
 	// ⇒ 应用退出时（含崩溃后的下一次启动）也能被内核一次收掉。
 	cgroupAttach(cmd.Process.Pid)
-	p := &bgProcess{cmd: cmd}
+	p := &bgProcess{cmd: cmd, done: make(chan struct{})}
 	bgRegistry.add(p)
 	// 回收协程：进程退出后 wait（**不制造僵尸**）+ 关日志文件 + 注销。
 	// ctx 只管「起进程」这一刻（与 startProcProcess 同口径）：后台进程要活过
@@ -204,6 +213,7 @@ func startBackgroundProcess(ctx context.Context, argv []string, cwd string, env 
 	go func() {
 		_ = cmd.Wait()
 		_ = f.Close()
+		close(p.done) // 先通知等待者（任务卡收敛），再注销
 		bgRegistry.remove(p)
 	}()
 	return p, nil
@@ -213,7 +223,11 @@ func startBackgroundProcess(ctx context.Context, argv []string, cwd string, env 
 type bgProcess struct {
 	cmd  *exec.Cmd
 	once sync.Once
+	done chan struct{}
 }
+
+// Done 实现 BackgroundWaiter：进程退出（Wait 回收完成）后关闭。
+func (p *bgProcess) Done() <-chan struct{} { return p.done }
 
 func (p *bgProcess) Pid() int {
 	if p.cmd == nil || p.cmd.Process == nil {

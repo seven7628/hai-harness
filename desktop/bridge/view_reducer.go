@@ -224,6 +224,9 @@ type Block struct {
 	TaskID     string `json:"task_id,omitempty"`
 	Promoted   bool   `json:"promoted,omitempty"`
 	TaskStatus string `json:"task_status,omitempty"`
+	// Process 这个后台任务是**常驻进程**（bash run_in_background），不是被摘离、
+	// 稍后会回传结果的工具调用：tool_response 只代表「启动调用返回了」，任务仍在跑。
+	Process bool `json:"process,omitempty"`
 	// Todos 待办清单快照，按 kind 解释（同名字段、两种宿主）：
 	//   · tool 块 → 该次调用完成时刻的**会话**清单（历史计划卡定格）。带快照的调用有两类：
 	//     直呼的 todo_*，以及改动过清单的编排调用（codemode —— 脚本里的 todo_* 是嵌套
@@ -376,9 +379,11 @@ type AgentItem struct {
 	TaskID    string         `json:"task_id,omitempty"`
 	// Promoted 工具项已被摘离为后台任务（TaskPromoted 事件）：子会话里那一行也要切
 	// 「后台」态 —— 否则主会话知道它摘离了，子 agent 的转录还写着「运行中」。
-	Promoted bool      `json:"promoted,omitempty"`
-	Diff     *Diff     `json:"diff,omitempty"`
-	Images   []Content `json:"images,omitempty"` // tool item: 结果图片（read_file 读图 / 截图）
+	Promoted bool `json:"promoted,omitempty"`
+	// Process 该后台任务是常驻进程（见 Block.Process）：tool_response 到达时不能收敛终态。
+	Process bool      `json:"process,omitempty"`
+	Diff    *Diff     `json:"diff,omitempty"`
+	Images  []Content `json:"images,omitempty"` // tool item: 结果图片（read_file 读图 / 截图）
 	// NestedCalls 编排型工具（codemode）脚本内发生的嵌套调用摘要（core.NestedCallRecord 的
 	// 稳定投影）。子调用**没有自己的工具行/工具项**，明细只挂在外层调用这一处 ——
 	// 宿主在行内联成清单渲染（设计文档 §17 第二条）。
@@ -1232,7 +1237,10 @@ func normalizeDanglingState(cp *Checkpoint) {
 				continue // 丢弃空壳块
 			}
 		case blockKindTool:
-			if b.Status == statusRunning {
+			// 进程任务（run_in_background）在**实时快照**里是合法的 running：工具调用
+			// 已经返回（不是悬空），进程还在跑。只在重启恢复（NormalizeForRestore）时
+			// 收敛成 abandoned —— 那时进程句柄已经没了。
+			if b.Status == statusRunning && !(b.Promoted && b.Process && b.TaskStatus == statusRunning) {
 				b.Status = statusDone
 				// 有 task 归属（promoted 后台任务）→ 重启语义 abandoned
 				if b.TaskID != "" {
@@ -2863,6 +2871,9 @@ func (r *ViewReducer) applyToolResponseLocked(e *events.ToolResponse, meta Event
 					if e.IsError {
 						status = statusError
 					}
+					if it.Promoted && it.Process {
+						status = statusRunning // 进程还在跑：启动调用返回 ≠ 任务结束
+					}
 					it.Status = status
 					if it.RunID == "" {
 						it.RunID = e.RunId // 旧 record：工具项补归属
@@ -2921,6 +2932,11 @@ func (r *ViewReducer) applyToolResponseLocked(e *events.ToolResponse, meta Event
 		b.ErrorInfo = info
 		b.DurMs = durMs
 		b.Status = statusDone
+		if b.Promoted && b.Process && b.TaskID != "" && b.TaskStatus == statusRunning {
+			// 进程任务：启动调用返回 ≠ 进程结束。但进程可能在 tool_response 之前就退出
+			// （极短命令）：task_end 已先到 → 终态不能被这里复活。
+			b.Status = statusRunning
+		}
 		b.Diff = fileDiff(e.Diff)
 		b.Images = contentBlocks(e.Images)
 		// 编排型工具（codemode）的嵌套调用清单：与结果同一时刻定格（重放/恢复后清单不丢）
@@ -2931,7 +2947,9 @@ func (r *ViewReducer) applyToolResponseLocked(e *events.ToolResponse, meta Event
 		if e.Usage != nil && !e.Usage.IsZero() {
 			b.Usage = taskUsageFromCore(*e.Usage)
 		}
-		if b.Promoted && b.TaskID != "" {
+		if b.Promoted && b.TaskID != "" && !b.Process {
+			// 普通摘离任务：工具调用结束 = 任务结束（后续 TaskEnd 覆盖终态）。
+			// 进程任务：调用只是「启动成功」，必须等进程退出后的 TaskEnd。
 			b.TaskStatus = statusCompleted
 		}
 		if meta.Todos != nil {
@@ -2972,6 +2990,7 @@ func (r *ViewReducer) applyTaskPromotedLocked(e *events.TaskPromoted) {
 		b := r.blocks[i]
 		if b.Kind == blockKindTool && b.TaskID == e.TaskId {
 			b.Promoted = true
+			b.Process = e.Process
 			b.TaskStatus = statusRunning
 			r.blocks[i] = b
 			continue
@@ -2983,6 +3002,7 @@ func (r *ViewReducer) applyTaskPromotedLocked(e *events.TaskPromoted) {
 			for j := range items {
 				if items[j].Kind == agentItemTool && items[j].TaskID == e.TaskId {
 					items[j].Promoted = true
+					items[j].Process = e.Process
 					touched = true
 				}
 			}
