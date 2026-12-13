@@ -62,6 +62,12 @@ type initPayload struct {
 	// 而不是等脚本跑完才被判「写入没生效」。限额的**数值**只有一份真源（store.go 的常量），
 	// 沙箱不自己写常数；宿主侧 Pending.Set 仍是权威（纵深）。
 	StoreLimits *storeLimits `json:"store_limits,omitempty"`
+	// Outer 本会话「声明给模型、脚本不可达」的工具（mode:"only" 的外侧工具，raw 名）。
+	//
+	// 沙箱的 Proxy 是 tools.<name> 的第一道门：没有它，`tools.read_file({...})` 只能回
+	// 一句含糊的 unknown tool，而宿主侧明明有一条「直接调它，别包进脚本」的指路错误
+	// （bridge.resolve 的 isDirectOnly 分支）。名字是宿主给的**事实**，沙箱不猜。
+	Outer []string `json:"outer,omitempty"`
 }
 
 // storeLimits store 的双限额（沙箱侧 store() 的快速失败用；数值来自 store.go）。

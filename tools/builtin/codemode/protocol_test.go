@@ -525,6 +525,24 @@ func TestDescribeReplyCarriesTheFunctionCallSchema(t *testing.T) {
 	}
 }
 
+// TestSearchFindsMCPToolByBareName 检索与调用必须是同一张表：MCP 工具注册成
+// mcp__<server>__<tool>，模型拿裸名（技能文档常见写法）来搜也必须命中，且命中的名字
+// 能直接 resolve —— 否则「搜得到、调不到」会让它转去猜前缀（2026-12 实测的下一步）。
+func TestSearchFindsMCPToolByBareName(t *testing.T) {
+	t.Parallel()
+	b, _ := newOpBridge(t, newTierStub("mcp__asg__v2_intention_list_robot_intentions", tools.ExposureDeferred))
+	hits := b.search("v2_intention_list_robot_intentions", 5, "", false)
+	if len(hits) == 0 {
+		t.Fatal("裸名检索没有命中任何工具（检索与工具表不是同一张）")
+	}
+	if hits[0].Name != "mcp__asg__v2_intention_list_robot_intentions" {
+		t.Fatalf("首条命中 = %q, want mcp__asg__...（精确/最长匹配应置顶）", hits[0].Name)
+	}
+	if _, err := b.resolve(hits[0].Name); err != nil {
+		t.Fatalf("searchTools 命中的名字 resolve 不了（发现与调用两张表）: %v", err)
+	}
+}
+
 // TestScaffoldSearchHelpersTeachArgOrder 2026-12 报障的回归钉子：脚本里写
 // searchTools({query:"…"})（或被描述里的 "takes {limit, namespace, exact}" 带偏）只拿到
 // 一句 "query must be a string" —— 没回显收到什么、没给正确写法，模型当轮无法自纠。

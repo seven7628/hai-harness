@@ -183,11 +183,11 @@ function GeneralTab() {
   const setCodemodeEnabled = useAppStore((s) => s.setCodemodeEnabled)
   const setCronAutoClean = useAppStore((s) => s.setCronAutoClean)
   const setCompressThreshold = useAppStore((s) => s.setCompressThreshold)
-  // 首字预算（秒）：与 store 的钳制口径一致地兜底（缺配置 → 默认 90）。
+  // 首事件闸（秒）：与 store 的钳制口径一致地兜底（缺配置 → 默认 0 = 关）。
   const setFirstChunkTimeout = useAppStore((s) => s.setFirstChunkTimeout)
   const firstChunkTimeoutRaw = settings.agent?.first_chunk_timeout ?? FIRST_CHUNK_TIMEOUT_DEFAULT
   const firstChunkTimeout =
-    Number.isFinite(firstChunkTimeoutRaw) && firstChunkTimeoutRaw > 0
+    Number.isFinite(firstChunkTimeoutRaw) && firstChunkTimeoutRaw >= 0
       ? Math.min(FIRST_CHUNK_TIMEOUT_MAX, Math.max(FIRST_CHUNK_TIMEOUT_MIN, Math.round(firstChunkTimeoutRaw)))
       : FIRST_CHUNK_TIMEOUT_DEFAULT
   // 压缩阈值（占窗口比例）：与 store 的钳制口径一致地兜底（缺配置 → 默认 0.8）。

@@ -492,6 +492,10 @@ export interface MCPServerInfo {
   error?: string
   // 配置分层来源：user（~/.go-code/settings.json，本面板可编辑）| project（项目文件，只读）
   source?: 'user' | 'project'
+  // 存量名字不合规（含 "__"；新保存已被 bridge 拒绝）：只告警，面板展示改名提示。
+  name_warning?: string
+  // 最近一次 tools/list 的摘要（观测工具面是否变化；不参与查找）。
+  tools_digest?: string
 }
 
 // MCP 配置层状态（bridge mcp_list.layers）：三层文件各自的存在性/有效性/贡献。
@@ -556,6 +560,8 @@ export interface MCPProjectServer {
   state?: string // 连接状态（仅该项目有运行态时出现）
   tool_count?: number
   error?: string
+  name_warning?: string // 存量名字不合规（含 "__"）：只告警
+  tools_digest?: string // 运行态最近一次 tools/list 摘要
 }
 
 // 一个项目（已绑定的工作区）的项目级 MCP 配置（bridge mcp_projects 返回）。
@@ -3010,16 +3016,15 @@ export const COMPRESS_THRESHOLD_DEFAULT = 0.8
 export const COMPRESS_THRESHOLD_MIN = 0.05
 export const COMPRESS_THRESHOLD_MAX = 0.95
 
-// 首字预算缺省（秒）。三处必须同值：bridge agentSettings.firstChunkTimeout()、
+// 首事件闸缺省（秒）。三处必须同值：bridge agentSettings.firstChunkTimeout()、
 // agents.Config/LLMCompressor.FirstChunkTimeout 的默认、本处（面板未配置时的回显）。
-// 2026-10-11 由 30 调宽到 90：30s 会把弱网/长首字模型（GLM / Claude 长思考 / 跨境链路 /
-// 企业代理）的**每一次尝试**都切成「上游故障」—— 该预算每次尝试独立计时，重试不会让
-// 同一个慢模型变快，于是 10 次重试全废、用户侧恒表现为「总是异常」。
-export const FIRST_CHUNK_TIMEOUT_DEFAULT = 90
+// 2026-12 客户端类口径：默认 **0 = 关**（不设激进 TTFT 闸）；空闲由 StreamStallTimeout
+// （3min，从请求发出即计时）兜底。显式 >0 才启用「更早发现上游完全无响应」的闸。
+export const FIRST_CHUNK_TIMEOUT_DEFAULT = 0
 // 设置面板的合法区间（与 bridge agentSettings.MaxFirstChunkTimeoutSec / 命令校验同口径）。
-// 上限 900 的意义：再宽就接近「关掉预算」，那会让「上游完全无响应」重新变成长时间
-// 无反馈的等待（2026-09-18 实测 187s 静默挂死的成因），故 defaults 侧同样挡一道。
-export const FIRST_CHUNK_TIMEOUT_MIN = 1
+// 0 = 关闭（默认）；上限 900 的意义：再宽就接近「关掉预算」，那会让「上游完全无响应」
+// 重新变成长时间无反馈的等待。
+export const FIRST_CHUNK_TIMEOUT_MIN = 0
 export const FIRST_CHUNK_TIMEOUT_MAX = 900
 
 // 已知模型默认单次输出上限（max_tokens；Provider 面板未配置时回退用）。
@@ -7761,6 +7766,8 @@ export function dispatchEvent(raw: AnyEvent): void {
       const errorKind = String(raw.error_kind || '')
       const runId = raw.run_id ? String(raw.run_id) : undefined
       const isContextExceeded = errorKind === 'context_exceeded'
+      // 已产出内容后宿主主动不重试（2026-12）：不是「重试耗尽」。
+      const partialOutput = raw.partial_output === true
       const failedLabel = maxAttempts > 0 && attempt > 0 ? `第 ${attempt}/${maxAttempts} 次尝试失败` : `第 ${attempt} 次尝试失败`
       // 取消类（2026-09-24）：必须先于 willRetry 判定，且**绝不能**落到「重试已耗尽」——
       // 取消发生在第 1 次尝试上（实测日志：48 条 llm_error 里 6 条取消全是 attempt=1），

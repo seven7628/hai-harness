@@ -2608,6 +2608,10 @@ func llmRetryText(e *events.LLMError) string {
 	if e.ErrorKind == "canceled" {
 		return "（LLM 请求已取消：" + failed + " 时被取消，未重试）" + e.Message
 	}
+	// 已产出内容后宿主**主动不重试**（2026-12）：这不是「重试耗尽」，也不能显示重试进度。
+	if e.PartialOutput {
+		return "（LLM 输出中断：已收到部分输出）" + e.Message
+	}
 	if !e.WillRetry {
 		// 上游模型服务瞬时不可用 + 重试耗尽：必须给出归因——否则用户会以为自己的请求
 		// 或本地环境有问题。

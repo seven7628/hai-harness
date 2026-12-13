@@ -272,6 +272,8 @@ func (b *bridge) initPayload(store map[string]json.RawMessage) json.RawMessage {
 	raw, err := json.Marshal(initPayload{
 		Tools: list,
 		Store: store,
+		// 外侧工具随 init 下去：Proxy 才能把 tools.read_file 回成「直接调它」。
+		Outer: b.cat.DirectOnly,
 		// 限额数值只有一份真源（store.go 的常量）；沙箱侧拿它做 store() 的快速失败。
 		StoreLimits: &storeLimits{ValueBytes: MaxStoreValueBytes, TotalBytes: MaxStoreTotalBytes},
 	})

@@ -14,6 +14,22 @@ All notable changes to this project are documented here. The format follows
   必填，不知道 Enum 有哪些」）。现在回执与 function_call 的 `parameters`、MCP `tools/list`
   的 `inputSchema` 同形 —— schema 里声明了什么就返回什么，不再二次投影；`optional` 字段
   随之删除（必填以 `required` 数组表达，无需反推）。
+- **LLM 超时/重试简化为客户端类口径。** 去掉默认的激进首字闸（90s），只保留一个
+  空闲预算（3min，从请求发出即计时，覆盖「还没有第一个事件」）；最多 3 次尝试（含首次），
+  阶梯退避 1s/2s；连接/响应头仍由 HTTP 层 60s 兜底。**已经产出正文/思考/工具参数后不再
+  自动重试** —— 重试会丢弃已生成内容、重发整份 prompt，改为把部分输出留给用户并说明
+  原因。旧口径「首次 + 10 次重试、固定 1s」在事件日志里是 1210/1226 次 transport 重试
+  都以 1s 间隔锤击，既慢又拿不到更快的结果。
+- **MCP 服务器名不再允许 `__`，工具撞名可见。** 引擎名是 `mcp__<server>__<tool>` 的裸
+  拼接；server 名含 `__` 时会与另一台服务器拼出同一个名字，后注册者静默覆盖前者
+  （`a__b`+`c` 与 `a`+`b__c`）。新配置（`mcp_set` / `mcp_project_set`）直接拒绝，存量
+  配置只告警（面板与日志的 `name_warning`）。即使存量撞名，`Manager.Tools` 也只保留先到
+  者并把 `tool_conflicts` 交给 `mcp_list`，不再让某个工具无声消失。
+- **MCP 工具清单支持运行时刷新。** 以前 `tools/list` 只在连接时拉一次（`mcp_refresh`
+  之外永远不更新），server 热更新工具后模型只能撞 `unknown tool`。现在订阅
+  `notifications/tools/list_changed`，同一连接上重拉；不发通知的 server 由 60s TTL
+  后台兜底；`mcp_reload force` 可显式刷新。更新只在 run 边界生效（正在跑的 run 用旧
+  loop 快照），摘要（`tools_digest`）变了才重建。
 
 ### Fixed
 
@@ -24,6 +40,13 @@ All notable changes to this project are documented here. The format follows
   最近一次 4xx/5xx 的状态码与前 4 KiB 响应体，连接失败时追加一句证据：
   `（服务器返回 401：MCP token 已被撤销 · 本次已附带请求头 Authorization）`。
   只列请求头**名字**、绝不回显值；响应体消息压成单行并裁到 200 字。
+- **codemode 的「未知工具」报错终于能一次改对。** 脚本直呼 MCP 工具的裸名
+  （技能文档写 `v2_xxx`，表里实际注册的是 `mcp__<server>__v2_xxx`）时，沙箱只回一句
+  「不在工具表里，去看描述」—— 而 MCP 工具默认 `deferred`，描述里**根本不会列**，等于
+  让模型再猜两轮。现在错误会带出本次表里真实存在的近似全名、说明 `mcp__<server>__`
+  前缀约定，并指向 `searchTools` / `describeTool`；`tools.read_file` 这类 `mode:"only"`
+  的外侧工具则直接回「它声明在本会话，直接调它，别包进脚本」（名单随 init 下发，
+  仍然不发帧 —— 沙箱工具表就是权威）。
 - **Markdown 表格不再把行内代码从中间折断。** 单元格里的 chip 会在自身内部的空格处断行
   （`paramView{Name,` / `Optional}`），读起来像两个符号；表格单元格改为 `white-space:
   nowrap` 保护 chip、列宽留最小可读宽度（挤不下时由 `.md-table-wrap` 横滚），单元格改为

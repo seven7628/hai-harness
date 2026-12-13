@@ -74,16 +74,17 @@ type agentSettings struct {
 	// **没有按 Provider 的内置默认值**：不写就是模型真实窗口（1M 模型就是 1M）。
 	ContextBudgetTokens *int `json:"context_budget_tokens,omitempty"`
 
-	// FirstChunkTimeoutSec 首字预算秒数（2026-10-11）：单次 LLM 尝试从请求发出到收到首个
-	// provider 事件的上限；首字一到即解除，流开始后**不限总时长**（长 reasoning / 大文档
-	// 生成不受切）。缺失/≤0 = 用 agents 默认 90s（见 agentSettings.firstChunkTimeout）。
-	// 0 不是合法「配置值」而是「立即超时」——与 codemode.budget_seconds 同口径，故走
-	// 指针 + 钳制，不用 0 值哨兵。
+	// FirstChunkTimeoutSec 可选的**首事件闸**秒数（2026-12 客户端类口径）：单次 LLM
+	// 尝试从请求发出到收到首个 provider 事件的上限；首字一到即解除，流开始后**不限总
+	// 时长**（长 reasoning / 大文档生成不受切）。
 	//
-	// 为何要可配（用户反馈）：默认 30s 对弱网/长首字模型（GLM、Claude 长思考、跨境链路、
-	// 企业代理）过于苛刻 —— 首字预算每次尝试独立计时，重试不会让同一个慢模型变快，于是
-	// 每轮都在 30s 被切成「上游故障」，重试 10 次全废。默认值已调宽到 90s，此处留给
-	// 按 provider 特性自行调宽/关掉的用户。语义详见 agents.Config.FirstChunkTimeout。
+	// 缺失 / 0 / 负数 / >900 = **关**（默认）：客户端类不设激进 TTFT 闸，空闲由
+	// StreamStallTimeout（3min，从请求发出即计时）统一兜底。>0 才启用「比 3min 更早
+	// 发现上游完全无响应」的闸（弱网/长思考模型可显式调宽，但一般不需要开）。
+	//
+	// 历史（2026-10）：默认 30s 对弱网/长首字模型过于苛刻 —— 每次尝试独立计时，重试
+	// 不会让慢模型变快，每轮都在 30s 被切成「上游故障」。2026-12 起默认直接关掉，
+	// 不再用「调宽到 90s」掩盖「本就不该有激进闸」这件事。语义详见 agents.Config.FirstChunkTimeout。
 	FirstChunkTimeoutSec *int `json:"first_chunk_timeout,omitempty"`
 
 	// AsyncPromoteAfterSec 工具运行超过该秒数**自动摘离**为后台任务（缺失 = 默认 120s；0 = 关）。
@@ -139,18 +140,18 @@ func asyncPromoteAfterOf(sec *int) time.Duration {
 // 实测 187s 静默挂死的成因。报错/兜底优于静默接受：攒越久越难发现。
 const MaxFirstChunkTimeoutSec = 900
 
-// firstChunkTimeout 生效首字预算（秒 → Duration）。未配置/越界（≤0 或 >900）= agents
-// 默认 90s（宿主不覆盖 FirstChunkTimeout 时该值就是用户实跑预算）。
-// 合法区间 (0, 900]：0 会让看门狗「立即超时」（误配成永久失败），负值同理；>900 等于
-// 关掉预算（弱网场景仍可显式写 0 关，但 3600 这种无心之失不给过）。
+// firstChunkTimeout 生效首事件闸（秒 → Duration）。未配置 / 0 / 负数 / >900 = 0（关）。
+// 合法区间 [0, 900]：0 = 关闭（默认；空闲交给 StreamStallTimeout），>900 视为误配
+// （重新变回无反馈的长等待，正是 2026-09-18 实测 187s 静默挂死的成因）。
 func (s agentSettings) firstChunkTimeout() time.Duration {
-	const dflt = 90 * time.Second
+	// 默认 0 = 不设首事件闸（2026-12 客户端类口径）：空闲由 StreamStallTimeout（3min，
+	// 从请求发出即计时）统一兜底。显式配置 >0 才启用这个「更早发现上游无响应」的闸。
 	if s.FirstChunkTimeoutSec == nil {
-		return dflt
+		return 0
 	}
 	sec := *s.FirstChunkTimeoutSec
-	if sec <= 0 || sec > MaxFirstChunkTimeoutSec {
-		return dflt
+	if sec < 0 || sec > MaxFirstChunkTimeoutSec {
+		return 0
 	}
 	return time.Duration(sec) * time.Second
 }

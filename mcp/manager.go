@@ -41,6 +41,22 @@ type Manager struct {
 	// 这一条是装配决策，不放进本包（本包只管照做 + 显式配置优先）。
 	// Wave 3 落地点：desktop/bridge/codemode.go 的 mcpDefaultExposure / applyMCPDefaultExposure。
 	DefaultExposure tools.ToolExposure
+
+	// toolsChanged 某台 server 主动通知「工具清单变了」时的宿主动作（bridge 注入）。
+	// 调用时机：notifications/tools/list_changed 重拉成功之后；**不在** mcp 包内重建会话。
+	toolsChanged func(server string)
+
+	// conflicts 最近一次 Tools() 检测到的引擎名撞名（后注册的 server 被跳过）。
+	// 只做观测：mcp_list 展示 + 日志，避免「某个工具静默消失」。
+	conflicts []ToolConflict
+}
+
+// ToolConflict 两台服务器拼出了同一个引擎名（mcp__<server>__<tool>）。
+// KeptServer 是保留的那台（按 Manager 的稳定服务器顺序先到者），DroppedServer 被跳过。
+type ToolConflict struct {
+	Name          string `json:"name"`
+	KeptServer    string `json:"kept_server"`
+	DroppedServer string `json:"dropped_server"`
 }
 
 // NewManager 按配置建管理器（servers 仅持有配置，连接惰性：首次 Tools 触发——
@@ -115,6 +131,62 @@ func (m *Manager) SetConfigWithSource(cfg map[string]ServerConfig, source map[st
 			m.servers[name] = newServer(name, c, m.transportFor)
 		}
 	}
+	// 每台 server 的「清单变更」回到 Manager（再转给宿主）；闭包按名字固化。
+	for _, name := range names {
+		name := name
+		if s := m.servers[name]; s != nil {
+			s.SetOnToolsChanged(func() { m.notifyToolsChanged(name) })
+		}
+	}
+	m.conflicts = nil // 配置变了：上一次 Tools() 的撞名快照作废（下一次装配重算）
+}
+
+// SetToolsChangedHook 注册「server 工具清单变化」的宿主动作（bridge 用来重建 loop）。
+// 传 nil = 只重拉清单、不回调。
+func (m *Manager) SetToolsChangedHook(fn func(server string)) {
+	m.mu.Lock()
+	m.toolsChanged = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) notifyToolsChanged(server string) {
+	m.mu.Lock()
+	cb := m.toolsChanged
+	m.mu.Unlock()
+	if cb != nil {
+		cb(server)
+	}
+}
+
+// ToolConflicts 最近一次 Tools() 的引擎名撞名快照（mcp_list 展示）。
+func (m *Manager) ToolConflicts() []ToolConflict {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]ToolConflict(nil), m.conflicts...)
+}
+
+// mcpToolListTTL 运行时 re-list 的 TTL：很多 server 不发 list_changed，复用同一条连接
+// 会让工具清单永远停在首次连接那一刻。到期后在**同一连接**上重拉一次（很轻，不重连）。
+const mcpToolListTTL = 60 * time.Second
+
+// RefreshAllTools 对所有已连接 server 立即重拉工具清单（mcp_reload force 用）。
+// 返回成功刷新的 server 数；未连接的跳过（它们会在 EnsureConnected 时自然拉新）。
+func (m *Manager) RefreshAllTools(ctx context.Context) int {
+	m.mu.Lock()
+	servers := m.enabledServers()
+	m.mu.Unlock()
+	n := 0
+	for _, s := range servers {
+		if !s.Connected() {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, mcpToolListTimeout)
+		if ok, err := s.refreshTools(cctx); ok && err == nil {
+			n++
+		}
+		cancel()
+	}
+	return n
 }
 
 // enabledServers 取启用的服务器列表（按稳定顺序）。调用方持锁。
@@ -135,11 +207,24 @@ func (m *Manager) Tools(ctx context.Context) []tools.Tool {
 	servers := m.enabledServers()
 	m.mu.Unlock()
 	var out []tools.Tool
+	var conflicts []ToolConflict
+	seen := make(map[string]string, 32) // 引擎名 → 保留它的 server
 	for _, s := range servers {
+		// TTL 兜底：连接复用 60s 以上时后台重拉（不阻塞装配；摘要变化会回调宿主重建）。
+		s.kickStaleRefresh(mcpToolListTTL)
 		for _, t := range s.Tools(ctx) {
+			name := t.EngineName()
+			if kept, ok := seen[name]; ok {
+				conflicts = append(conflicts, ToolConflict{Name: name, KeptServer: kept, DroppedServer: s.name})
+				continue
+			}
+			seen[name] = s.name
 			out = append(out, newAdapterWithDefault(s, t, m.DefaultExposure))
 		}
 	}
+	m.mu.Lock()
+	m.conflicts = conflicts
+	m.mu.Unlock()
 	return out
 }
 
@@ -348,4 +433,11 @@ type ServerStatus struct {
 	LastDurationMs int64     `json:"last_duration_ms,omitempty"` // 最近一次连接耗时 ms
 	Attempt        int       `json:"attempt,omitempty"`          // 累计尝试次数
 	ErrorCode      string    `json:"error_code,omitempty"`       // 结构化错误码
+
+	// NameWarning 服务器名不合规（只对存量配置出现：mcp_set 已强校验）——例如含 "__"，
+	// 可能与其它服务器的工具拼出同一个引擎名。只告警，不阻断加载。
+	NameWarning string `json:"name_warning,omitempty"`
+	// ToolsDigest 最近一次 tools/list 的摘要（名称+描述+schema）。观测「工具面是否变了」；
+	// 查找仍按名字，与摘要无关。
+	ToolsDigest string `json:"tools_digest,omitempty"`
 }

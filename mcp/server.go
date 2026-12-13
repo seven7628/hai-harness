@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -58,9 +61,16 @@ type Server struct {
 	mu          sync.Mutex
 	client      *mcpclient.Client
 	tools       []Tool
+	lastListAt  time.Time // 最近一次 tools/list 的时刻（TTL 兜底用）
+	toolsDigest string    // 工具清单摘要（名称+描述+schema；观测用，不参与查找）
+	refreshing  bool      // TTL 后台重拉在途（合并重复触发，避免每次 Tools() 起一个 goroutine）
 	state       ServerState
 	lastErr     error
 	lastAttempt time.Time
+
+	// onToolsChanged server 主动通知工具清单变化（notifications/tools/list_changed）时回调。
+	// Manager 设置；bridge 用它触发 run 边界的工作区 loop 重建（下一次运行生效）。
+	onToolsChanged func()
 
 	// instructions initialize 返回的 server instructions（服务器自述的使用策略）。
 	// 例：graft 返回 953 字符的「什么时候用哪个工具、别链式调用」。
@@ -245,6 +255,14 @@ func (s *Server) dial(ctx context.Context) (*mcpclient.Client, []Tool, error) {
 		return nil, nil, fmt.Errorf("mcp %s: 传输: %w", s.name, err)
 	}
 	c := mcpclient.NewClient(tr)
+	// MCP 协议正门：server 可以在运行时增删工具（notifications/tools/list_changed）。
+	// 此前完全不订阅 → 缓存停在连接时那一份，用户看到「明明有这个工具却找不到」。
+	// handler 在客户端读循环里被调用：只做「起一个 goroutine」，不阻塞后续消息。
+	c.OnNotification(func(n gomcp.JSONRPCNotification) {
+		if n.Method == gomcp.MethodNotificationToolsListChanged {
+			s.handleToolsListChanged()
+		}
+	})
 	if err := c.Start(s.serverCtx()); err != nil { // 传输绑定 Server 生命周期 ctx（子进程不随请求超时被杀）
 		_ = c.Close()
 		return nil, nil, s.withHTTPHint(s.startError(err))
@@ -274,7 +292,152 @@ func (s *Server) dial(ctx context.Context) (*mcpclient.Client, []Tool, error) {
 	for _, t := range lr.Tools {
 		tools = append(tools, newTool(s.name, t))
 	}
+	s.mu.Lock()
+	s.lastListAt = time.Now()
+	s.toolsDigest = digestTools(tools)
+	s.mu.Unlock()
 	return c, tools, nil
+}
+
+// mcpToolListTimeout 运行时 re-list 的单次上限（notifications / TTL 兜底都走它）。
+const mcpToolListTimeout = 15 * time.Second
+
+// SetOnToolsChanged 设置「server 通知工具清单变化」的回调（Manager 装配时调用）。
+func (s *Server) SetOnToolsChanged(fn func()) {
+	s.mu.Lock()
+	s.onToolsChanged = fn
+	s.mu.Unlock()
+}
+
+// handleToolsListChanged 收到 notifications/tools/list_changed：在既有连接上重拉清单，
+// 成功后再回调宿主（重建 loop 是宿主的决定，mcp 包不碰会话）。
+//
+// 为什么起 goroutine：这个函数由客户端读循环同步调用，重拉 + 重建可能耗时；阻塞读循环
+// 会让同一连接上的在途调用也卡住。
+func (s *Server) handleToolsListChanged() {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), mcpToolListTimeout)
+		defer cancel()
+		s.mu.Lock()
+		before := s.toolsDigest
+		connected := s.client != nil && s.state == StateConnected
+		s.mu.Unlock()
+		if !connected {
+			return // 还没连上/已关闭：EnsureConnected 会拉最新清单
+		}
+		ok, err := s.refreshTools(ctx)
+		if err != nil || !ok {
+			return // 保持旧清单：下一次 TTL / Tools() 还会再试，不把「刷新失败」变成空表
+		}
+		s.mu.Lock()
+		changed := s.toolsDigest != before
+		cb := s.onToolsChanged
+		s.mu.Unlock()
+		if changed && cb != nil {
+			cb()
+		}
+	}()
+}
+
+// refreshTools 在**既有连接**上重新 tools/list（不重连），更新缓存与摘要。
+// 返回值 performed 表示确实完成了一次 re-list（未连接/连接期间被换掉 = false）；
+// err 非空时旧清单保持不变。调用方据 performed 区分「没做」与「做了但没变」。
+func (s *Server) refreshTools(ctx context.Context) (bool, error) {
+	s.mu.Lock()
+	c := s.client
+	if c == nil || s.state != StateConnected {
+		s.mu.Unlock()
+		return false, nil
+	}
+	s.mu.Unlock()
+
+	lr, err := c.ListTools(ctx, gomcp.ListToolsRequest{})
+	if err != nil {
+		return false, err
+	}
+	tools := make([]Tool, 0, len(lr.Tools))
+	for _, t := range lr.Tools {
+		tools = append(tools, newTool(s.name, t))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client != c || s.state != StateConnected {
+		return false, nil // 期间被 Close/重连替换：丢掉这次结果，别把旧连接的工具写回去
+	}
+	s.tools = tools
+	s.lastListAt = time.Now()
+	s.toolsDigest = digestTools(tools)
+	return true, nil
+}
+
+// kickStaleRefresh TTL 兜底：很多 server 不发 list_changed，长时间复用连接会让工具
+// 清单停在首次连接那一刻。TTL 到期后**后台**在同一连接上重拉一次（失败保持旧表）。
+//
+// 为什么异步：本函数在 Manager.Tools（会话/loop 装配路径）里调用，同步等 tools/list
+// 会把「打开会话」拖到 15s×服务器数。后台刷新在下一个 run 边界生效正好符合契约：
+// 本次装配用旧表（running 的 run 本来就用旧 loop 快照），摘要变化时经 onToolsChanged
+// 触发一次 debounce 重建，下一次 run 拿新表。
+func (s *Server) kickStaleRefresh(ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	s.mu.Lock()
+	stale := s.state == StateConnected && s.client != nil && !s.lastListAt.IsZero() &&
+		time.Since(s.lastListAt) > ttl && !s.refreshing
+	if !stale {
+		s.mu.Unlock()
+		return
+	}
+	s.refreshing = true
+	before := s.toolsDigest
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.refreshing = false
+			s.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), mcpToolListTimeout)
+		defer cancel()
+		ok, err := s.refreshTools(ctx)
+		if err != nil || !ok {
+			return
+		}
+		s.mu.Lock()
+		changed := s.toolsDigest != before
+		cb := s.onToolsChanged
+		s.mu.Unlock()
+		if changed && cb != nil {
+			cb()
+		}
+	}()
+}
+
+// digestTools 工具清单摘要（名称 + 描述 + schema + readOnly，按名字排序后 sha256 前
+// 16 位）。只用于观测「工具面是否变了」；查找仍按名字，与摘要无关。
+// readOnly 也必须进摘要：它决定审批/并行桶，只改 annotation 不改 schema 时工具面同样变了。
+func digestTools(tools []Tool) string {
+	items := append([]Tool(nil), tools...)
+	sort.Slice(items, func(i, j int) bool { return items[i].name < items[j].name })
+	h := sha256.New()
+	for _, t := range items {
+		_, _ = h.Write([]byte(t.name))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(t.description))
+		_, _ = h.Write([]byte{0})
+		if b, err := json.Marshal(t.schema); err == nil {
+			_, _ = h.Write(b)
+		}
+		_, _ = h.Write([]byte{0})
+		if t.readOnly {
+			_, _ = h.Write([]byte{'1'})
+		} else {
+			_, _ = h.Write([]byte{'0'})
+		}
+		_, _ = h.Write([]byte{0})
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))[:16]
 }
 
 // setPhase 更新连接阶段（持锁安全）。
@@ -424,7 +587,8 @@ func (s *Server) Connected() bool {
 func (s *Server) Status() ServerStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := ServerStatus{Name: s.name, Type: s.cfg.Type, Enabled: s.cfg.IsEnabled()}
+	st := ServerStatus{Name: s.name, Type: s.cfg.Type, Enabled: s.cfg.IsEnabled(),
+		NameWarning: NameWarning(s.name), ToolsDigest: s.toolsDigest}
 	if s.cfg.Type == "stdio" {
 		st.Command = s.cfg.Command
 	} else {

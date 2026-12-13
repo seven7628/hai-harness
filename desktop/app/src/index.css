@@ -10624,6 +10624,12 @@ select.prov-input option {
   margin-top: 4px;
   word-break: break-all;
 }
+.mcp-s-warn {
+  font-size: 11px;
+  color: var(--ochre);
+  margin-top: 4px;
+  line-height: 1.5;
+}
 .mcp-enabled {
   font-size: 10.5px;
   color: var(--text-3);

@@ -20,6 +20,20 @@ it encodes the decisions that are expensive to re-derive and easy to regress.
   lever; `agent.context_budget_tokens` caps the effective window — **opt-in only, never a per-provider
   default**: unset means the model's real window (a 1M model gets 1M), otherwise the picker and the
   status bar disagree and it reads as a silently downgraded capability.
+- **LLM 超时/重试是客户端类口径：不设激进 TTFT，已产出内容后不自动重试。** 只有两段计时：
+  `FirstChunkTimeout` 默认 **0 = 关**（显式配置才开），`StreamStallTimeout`（3min）从**请求
+  发出**即计时、覆盖「还没有第一个事件」；HTTP 层 60s 只等响应头。重试最多 **3 次尝试**
+  （含首次），`SteppedBackoff(1s, 2s)`，不做指数/抖动/连续空等预算。**任何语义增量
+  （正文/思考/工具参数）到达后都不自动重试**：重试会丢弃已生成内容并重发整份 prompt；
+  `LLMError.PartialOutput` 把这层事实交给前端，文案不得说成「重试耗尽」。四个装配点
+  （主 loop / Hub / spawn / explore）必须同值，改策略先改这里。
+- **MCP 服务器名禁 `__`；工具清单是运行时刷新的。** 引擎名 `mcp__<server>__<tool>` 是裸拼接，
+  只有 server 名不含 `__` 时映射才是单射的。新配置（`mcp_set` / `mcp_project_set`）强校验，
+  存量只告警（`name_warning`）；`Manager.Tools` 按引擎名去重并把 `tool_conflicts` 交给
+  `mcp_list`，不静默丢工具。工具清单不靠「重开会话」更新：订阅
+  `notifications/tools/list_changed`，同一连接重拉；不发通知的 server 由 **60s TTL 后台**
+  兜底；`mcp_reload force` 显式刷新。所有刷新只在 **run 边界**生效（运行中的 run 用旧 loop
+  快照），摘要（`tools_digest`）变了才重建 loop。
 - **Model-facing hints are evidence-only.** 工具结果里的提示语（`TOOL_ERROR` 的 `next_action/fix`、各工具尾句、`task_output.hint`、注入的 reminder）只准陈述**本次调用拿得到的证据** + 一个可执行的下一步。**归因不许猜**：「不是参数问题 / 不是权限问题 / 什么都没变 / 结果已送达 / 参数与权限都不涉及」这类断言，只能来自工具自报的只读声明、结构化 `Exec` 结局、账本里确有的记录；来自白名单、字符串匹配或状态码族推断的，一律不写（宁可不说）。2026-12 报障：上游回 `details:"validation failed"`，我们的 hint 却断言「参数与权限都没问题」，模型于是只做无效重试；同仓实例见 `agents/fileledger.go` 的 `repeated_failed_call`（旧文案 “no file/todo change happened since”，判据却看不见 bash 写盘）。命中同类问题的既有范例：管道失败归因歧义时明确说不知道（`tools/exec_status.go` 的 `stage name omitted`）。
 - **Tool schemas must be byte-stable across session state.** `tools` is the first cache segment; cwd,
   counts or any per-request value in a description resets the whole prefix. Dynamic state belongs in
@@ -323,6 +337,8 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | Skills 分发 / 退役 | `go test ./desktop/bridge/ -run 'Skill|Sync|Retire'` |
 | 技能描述 / 技能命中观测 | `cd desktop/app && npm run test:skill-descriptions`（description linter + 黄金基线） 与 `npm run skill:hit-report`（从既有 `tool_run_start`/`user_inputs_consumed` 派生，只读、不新增事件） |
 | Provider 价源 / 端点自报价 | `go test ./desktop/bridge/ -run 'Price|ListModels' && go test ./provider/ -run 'Catalog|Price'` |
+| LLM 超时/重试（客户端类口径：无默认 TTFT 闸、3 次尝试、已产出不重试） | `go test ./agents/ -run 'Retry|Partial|Stall|FirstChunk|Compress' -count=1` |
+| MCP 服务器名校验 / 工具清单刷新 / 撞名可见 | `go test ./mcp/ -count=1 && go test ./desktop/bridge/ -run 'MCP|Mcp' -count=1` |
 | UI 积木（`render_ui` / `ui_catalog`：28 类型 = 24 原语 + 4 预设；校验/展开/a11y/schema/预算/目录/性能） | `go test ./tools/render_ui/ -count=1 && go test ./desktop/bridge -run 'TestCodemodeModeCounts\|TestCodemodeRenderUIStaysOuter\|TestCodemodeUICatalogStaysOuter\|TestToolSchemaMetrics' -count=1`, `cd desktop/app && npm run test:block-spec && npm run test:render-ui-catalog && npm run test:render-ui-budget && npm run test:render-ui-schema && npm run test:render-ui-perf && npm run e2e:blocks && npm run e2e:skin-blocks`（`e2e:skin-blocks` 用真机 `data-skin="runtime"`——探针皮肤与真机不同，缺了它会「绿着但屏幕上看不见」） |
 | html 围栏 live frame 上限 / 离屏卸载 / 计量 | `cd desktop/app && npm run e2e:frame-cap && npm run e2e:html-preview`（上限 6、占位高度 = 卸载前实测、`[budget]` 里 `frames n/m`） |
 | 权限模式 / 沙箱边界（`~/.go-code` 放开、密钥文件 deny、full-access 直通） | `go test ./desktop/bridge/ -run 'Mode|Switch|Sandbox' && go test ./sandbox/... && go test ./tools/builtin/ ./tools/builtin/codemode/ -run 'Resolve|Secret|Previews|Memory|DenyHostRead|Image'` |

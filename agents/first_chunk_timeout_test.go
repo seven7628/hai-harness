@@ -283,17 +283,16 @@ func TestLLMErrorKindCanceledWithoutAbort(t *testing.T) {
 	}
 }
 
-// TestFirstChunkTimeoutDefaultPolicy 默认策略值就是生产缺省：30s → 90s（2026-10-11 用户
-// 反馈后调宽，同 suite 上游注释）。桌面端（bridge）经 agentSettings.first_chunk_timeout
-// **可覆盖**该默认值，未配置时才落在这里 —— 所以这个默认值 = 未配置用户实际跑的首字预算。
-// 改它等于改用户可见行为（重试节奏、UI 文案、docs/EXECUTION.md §3.5 的口径），必须一起改。
+// TestFirstChunkTimeoutDefaultPolicy 默认策略值：**0 = 不设首事件闸**（2026-12 客户端类
+// 口径）。空闲由 StreamStallTimeout（默认 3min，从请求发出即计时）兜底；首事件闸只作为
+// settings agent.first_chunk_timeout 的显式 opt-in（>0 秒）。
 func TestFirstChunkTimeoutDefaultPolicy(t *testing.T) {
-	if got := NewAgentLoop().cfg.FirstChunkTimeout; got != 90*time.Second {
-		t.Fatalf("默认首字预算 = %v, want 90s", got)
+	if got := NewAgentLoop().cfg.FirstChunkTimeout; got != 0 {
+		t.Fatalf("默认首事件闸 = %v, want 0（关）", got)
 	}
-	// 逃生门：显式 0 = 关掉看门狗（不想要兜底的调用方）
-	if got := NewAgentLoop(WithFirstChunkTimeout(0)).cfg.FirstChunkTimeout; got != 0 {
-		t.Fatalf("WithFirstChunkTimeout(0) 应关闭看门狗, got %v", got)
+	// opt-in：显式 >0 才启用看门狗
+	if got := NewAgentLoop(WithFirstChunkTimeout(90 * time.Second)).cfg.FirstChunkTimeout; got != 90*time.Second {
+		t.Fatalf("WithFirstChunkTimeout(90s) 应启用看门狗, got %v", got)
 	}
 }
 
@@ -302,8 +301,8 @@ func TestFirstChunkTimeoutDefaultPolicy(t *testing.T) {
 // 下一次 attempt 读到新值；getter 与内部加锁读一致（防 streamOnce 读到旧值）。
 func TestFirstChunkTimeoutSetAfterConstruct(t *testing.T) {
 	loop := NewAgentLoop(WithProvider(&silentProvider{hangRounds: 1}))
-	if got := loop.FirstChunkTimeout(); got != 90*time.Second {
-		t.Fatalf("装配后 getter = %v, want 90s", got)
+	if got := loop.FirstChunkTimeout(); got != 0 {
+		t.Fatalf("装配后 getter = %v, want 0（默认关）", got)
 	}
 	loop.SetFirstChunkTimeout(180 * time.Second)
 	if got := loop.FirstChunkTimeout(); got != 180*time.Second {

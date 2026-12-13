@@ -387,13 +387,58 @@ const registerTool = (name, rawName) => {
 // （那样调用报的是 "tools.nope is not a function"）：模型看到「目录里没这个名字」
 // 才知道自己该去核对工具表，而不是去猜调用语法。代价是 `if (tools.x)` 这种
 // 特性探测恒真 —— 编排列出了工具表，本就不该靠探测猜能力（`'x' in tools` 仍准确）。
+//
+// 文案必须**可行动**。2026-12 报障：脚本直呼 MCP 工具的裸名（技能文档写的是
+// v2_xxx，表里注册的是 mcp__<server>__v2_xxx），只回一句「不在表里，去看描述」等于
+// 让模型再猜两次 —— MCP 工具默认 deferred，描述里**根本不会列**。下面三条事实全部
+// 来自本次注入的表，不猜：近似名（裸名 vs mcp__ 前缀是后缀关系）、直接声明的外侧
+// 工具（init.outer）、以及 searchTools 这条唯一可靠的发现通道。
+const normName = (s) => String(s).toLowerCase().replace(/[^a-z0-9_$]/g, '_');
+const outerNames = new Set(
+  (init && Array.isArray(init.outer) ? init.outer : []).map((n) => normName(n)),
+);
+// 近似名：归一后相等或互为后缀。只读 registry（脚本表 = 权威），不发帧、不猜宿主。
+const nameHints = (wanted, limit = 3) => {
+  const n = normName(wanted);
+  if (!n) return [];
+  const seen = new Set();
+  const out = [];
+  for (const key of Object.keys(registry)) {
+    const k = normName(key);
+    if (seen.has(k)) continue;
+    if (k === n || k.endsWith('__' + n) || k.endsWith('_' + n) ||
+        n.endsWith('__' + k) || n.endsWith('_' + k)) {
+      seen.add(k);
+      out.push(key);
+      if (out.length >= limit) break;
+    }
+  }
+  return out;
+};
+const unknownTool = (prop) => {
+  const name = String(prop);
+  if (outerNames.has(normName(name))) {
+    return new Error(`unknown tool ${JSON.stringify(name)}: it is declared directly in this ` +
+      'session (codemode mode "only") - call it as a normal tool, not from inside a script; ' +
+      "scripts can only reach the tools in this call's table");
+  }
+  const hints = nameHints(name);
+  let msg = `unknown tool ${JSON.stringify(name)}: it is not in this call's codemode tool table`;
+  if (hints.length > 0) {
+    msg += `; closest registered names: ${hints.map((h) => JSON.stringify(h)).join(', ')}`;
+    if (hints.some((h) => h.startsWith('mcp__'))) {
+      msg += ' (MCP tools keep the mcp__<server>__ prefix - call the full name: ' +
+        'tools.mcp__server__tool or tools["mcp__server__tool"])';
+    }
+  }
+  msg += `; use searchTools(${JSON.stringify(name)}) to look up the exact name and ` +
+    'describeTool(name) for its parameters';
+  return new Error(msg);
+};
 globalThis.tools = new Proxy(registry, {
   get(target, prop, recv) {
     if (typeof prop === 'symbol' || prop in target) return Reflect.get(target, prop, recv);
-    return function unknownTool() {
-      throw new Error(`unknown tool ${JSON.stringify(String(prop))}: not in this session's ` +
-        'codemode tool table (check the tool list in the tool description)');
-    };
+    return function unknownToolCall() { throw unknownTool(prop); };
   },
 });
 
