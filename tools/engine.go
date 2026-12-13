@@ -1519,7 +1519,15 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 	case IsScriptCall(ctx):
 		text = e.scriptTruncate(out, call.Id)
 	default:
-		text = e.truncate(out, call.Id)
+		// 工具级响应上限：只有「内容必须连续」的工具实现（read_file）。
+		// 默认仍是全局 20 KB 头尾截断；不豁免会 把 500 行切成前 10 KB + 后 10 KB。
+		limit := e.maxResponse
+		if rl, ok := tool.(ResponseLimitProvider); ok {
+			if v := rl.ResponseLimit(); v > 0 {
+				limit = v
+			}
+		}
+		text = e.truncateTo(out, call.Id, limit)
 	}
 	text, images := e.limitImages(text, sink)
 	return e.finish(ctx, handler, call, finishInput{
@@ -1755,11 +1763,17 @@ func runOf(tc *events.ToolContext) string {
 // 对编译/测试输出，诊断信息总在尾部（FAIL/堆栈）——纯头部截断会把最关键的一段整段丢掉。
 // 模型必须同时知道三件事：总量、看到了多少、省略了多少（用户 2026-09-18 明确要求）。
 func (e *Engine) truncate(s string, callID string) string {
-	if e.maxResponse <= 0 || len(s) <= e.maxResponse {
+	return e.truncateTo(s, callID, e.maxResponse)
+}
+
+// truncateTo 按指定上限执行头尾截断（truncate 的通用形态）。
+// max <= 0 = 不限；read_file 经 ResponseLimitProvider 传入自己的上限。
+func (e *Engine) truncateTo(s string, callID string, max int) string {
+	if max <= 0 || len(s) <= max {
 		return s
 	}
-	head := e.maxResponse / 2
-	tail := e.maxResponse - head
+	head := max / 2
+	tail := max - head
 	headEnd := cutPrefixUTF8(s, head) // 不劈裂多字节字符
 	tailStart := cutSuffixUTF8(s, tail)
 	if tailStart <= headEnd {

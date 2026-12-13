@@ -483,7 +483,10 @@ func resolveRealTarget(abs string) string {
 
 // ---------- read_file ----------
 
-const defaultReadMaxLines = 200
+// defaultReadMaxLines read_file 未指定 end_line 时的默认窗口（也是单次硬钳）。
+// 2026-12 由 200 调到 500：一次读 200 行对常见源码文件（300-800 行）要切 2-4 次，
+// 每次都带一遍表头与工具往返；500 行覆盖大多数「看一个文件」的诉求。
+const defaultReadMaxLines = 500
 
 // maxFileToolReadBytes write_file/edit_file 的**整文件读**上限（字节）。
 //
@@ -495,11 +498,22 @@ const maxFileToolReadBytes = 16 << 20
 
 const (
 	// readFileLineCap 单行保留上限（字节）。超长行（minified bundle / base64 blob /
-	// 单行大 JSON）只保留前 64 KB —— 引擎的响应闸门是 20 KB，64 KB 已远超模型能看到的量。
-	readFileLineCap = 64 << 10
-	// readFileBytesCap 单次返回的内容总上限（字节）。
-	// 行数有上限（200）但**每行没有** ⇒ 200 行 × 4 MB 的超长行 = 800 MB。
-	readFileBytesCap = 256 << 10
+	// 单行大 JSON）只保留前 32 KB —— 不应超过单次内容预算（否则一行就把整次读满，
+	// 且引擎侧还要再切一刀）。
+	readFileLineCap = 32 << 10
+	// readFileBytesCap 单次返回的**内容**总上限（字节）：32 KB。
+	//
+	// 为什么是 32 KB（2026-12 与 500 行一起定）：500 行常见源码（约 40-60 字节/行，
+	// 含行号）约 20-30 KB，32 KB 能装下大多数「一次看一个文件」的请求；同时它必须
+	// **小于引擎给 read_file 的响应上限**（readFileResponseCap），否则引擎会在 20 KB
+	// 处对整段结果做「头尾保留、中间打洞」——工具明明说 1-500 行，模型拿到的却是
+	// 前 10 KB + 后 10 KB，中间缺一段且续读位置对不上。工具自己按连续行截断并报出
+	// start_line，模型才能无缝续读。
+	readFileBytesCap = 32 << 10
+	// readFileResponseCap 引擎侧给 read_file 的响应上限（比内容预算多 2 KB：表头、
+	// 行号、空行与截断说明都算在结果里）。只有 read_file 这一种工具需要它：普通工具
+	// 的 20 KB 头尾截断是刻意设计，不能全局放宽。
+	readFileResponseCap = 34 << 10
 	// readFileCtxCheckEvery read_file 扫描循环里查 ctx 的间隔（行数）。
 	readFileCtxCheckEvery = 64
 	// maxImageRawBytes 图片**原始文件**的体积上限（字节）。
@@ -525,7 +539,7 @@ const cwdGuidance = "\n\nRelative paths resolve against the session working dire
 type readFileTool struct {
 	tools.BaseTool
 	*FileTools
-	maxLines int // 未指定 end_line 时的默认区间行数（默认 200）
+	maxLines int // 未指定 end_line 时的默认区间行数（默认 500）
 
 	// maxImageBytes 单张内嵌图片 data URL 上限（0 = 用引擎默认闸门 defaultMaxImageBytes）。
 	// 与 tools 引擎的图片闸门同口径：此处先降采样到达标，引擎那层才不会丢弃。
@@ -537,11 +551,11 @@ func newReadFileTool(f *FileTools) *readFileTool {
 	return &readFileTool{
 		BaseTool: tools.BaseTool{
 			Name_:        "read_file",
-			Description_: "Read a text file and return numbered lines. path is relative to the session cwd (workspace root initially). start_line/end_line are optional 1-based inclusive; omit both for the first 200 lines. Images (png/jpeg/gif) are returned as images — no line range. Use glob/grep to locate files.",
+			Description_: "Read a text file and return numbered lines. path is relative to the session cwd (workspace root initially). start_line/end_line are optional 1-based inclusive; omit both for the first 500 lines (up to 32 KB; whichever comes first). Images (png/jpeg/gif) are returned as images — no line range. Use glob/grep to locate files.",
 			Params_: tools.Obj(map[string]any{
 				"path":       tools.Str(pathParamDesc),
 				"start_line": tools.Map{"type": "integer", "minimum": 1, "default": 1, "description": "First line, 1-based; omit for line 1"},
-				"end_line":   tools.Map{"type": "integer", "minimum": 1, "description": "Last line, inclusive; omit to read the default 200-line window. If end_line is smaller than start_line, the tool normalizes the range to ascending order and reports it."},
+				"end_line":   tools.Map{"type": "integer", "minimum": 1, "description": "Last line, inclusive; omit to read the default 500-line / 32 KB window. If end_line is smaller than start_line, the tool normalizes the range to ascending order and reports it."},
 			}, "path"),
 			CanParallel_: true,
 			ReadOnly_:    true,
@@ -584,6 +598,11 @@ func (t *readFileTool) DescribeFor(ctx context.Context) string {
 // （超时是靠取消 ctx 实现的，工具不看就收不到）；用户 abort 后 goroutine
 // 还在后台把文件读完。现在扫描循环按行抽样查 ctx.Err()（见 readLinesRange）。
 func (t *readFileTool) ToolTimeout() time.Duration { return fileToolTimeout }
+
+// ResponseLimit 实现 tools.ResponseLimitProvider：read_file 在模型路径上的响应上限
+// 略高于内容预算（表头/行号/截断说明的余量）。必须 >= readFileBytesCap，否则引擎
+// 会在工具已经按连续行截断之后再做一次头尾打洞，续读位置就断了。
+func (t *readFileTool) ResponseLimit() int { return readFileResponseCap }
 
 func (t *readFileTool) ValidParams(_ context.Context, _, arguments string) error {
 	var a readArgs

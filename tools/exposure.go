@@ -243,6 +243,17 @@ type SkipTruncateProvider interface {
 	SkipTruncate() bool
 }
 
+// ResponseLimitProvider 可选接口：本工具在**模型路径**上的响应上限（字节，0 = 用
+// 引擎默认的 20 KB）。只给「内容必须连续」的工具实现（目前只有 read_file）：
+// 引擎默认的 truncate 是头尾保留、中间打洞，对 read_file 会把 1-500 行切成
+// 前 10 KB + 后 10 KB，工具报的 start_line 续读位置与模型实际拿到的内容对不上。
+//
+// 实现方必须保证自己的结果不超过这个值（含表头）；脚本路径不受影响（scriptTruncate
+// 有独立的 1 MiB 上限），嵌套调用也不走这条。
+type ResponseLimitProvider interface {
+	ResponseLimit() int
+}
+
 // LoadoutProvider 可选接口：loadout 级钩子（工具集的「模型最终看到什么」由工具自己改写）。
 //
 // 用途（对齐 pi prepareLoadout）：mode:"on" 的定义就是「给**已声明**工具的描述追加

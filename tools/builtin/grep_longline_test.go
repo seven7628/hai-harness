@@ -80,7 +80,7 @@ func TestReadFileLongLineMarker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "truncated at 65536 bytes") {
+	if !strings.Contains(out, "truncated at 32768 bytes") {
 		t.Errorf("超长行应明说被截断:\\n%s", out[:min(len(out), 300)])
 	}
 	// 结果本身有界（引擎闸门 20 KB ⇒ 工具侧也不该给几 MB）
