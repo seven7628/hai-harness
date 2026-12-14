@@ -8,6 +8,7 @@ import type { AnyEvent, BridgeCommand } from './events'
 // 运行位收敛诊断（BR-15）：只做有界记录，状态改写仍在 store
 import { recordRunSettle, type RunSettleSource } from './events'
 import type { CheckpointView, CheckpointNestedCall, CheckpointHostOps } from './checkpoint'
+import { shownCostDelta, shownCostFromCheckpoint } from './cost'
 import { TRACE_SPAN_TYPES } from './trace'
 // 导航丢弃判定与诊断 trace（FE-03）：stale（正常过期）/ inconsistent（身份不一致）
 import { classifyNavDiscard, recordNavDiscard } from './navTrace'
@@ -1476,6 +1477,10 @@ export interface SessionView {
   // listCostUsd 会话累计**清单价**（按价目表应付）。与 costUsd 不等时说明实收被
   // 订阅/免费额度覆盖了 —— 状态栏显示「≈」的那个数，也是用户配了价目后想看的东西。
   listCostUsd: number
+  // shownCostUsd 状态栏**展示**成本（USD）= Σ 每笔「实收 > 0 ? 实收 : 清单价」。
+  // 逐笔回落（store/cost.ts）保证单调：配额会话显示清单价、真扣费会话显示实收，
+  // 中途换 Provider/模型只加不减（2026-12-14 报障：$23 清单价被一笔 $0.04 顶掉）。
+  shownCostUsd: number
   ttftMs?: number
   llmStartTs?: number
   // 本 LLM 轮起始时刻，**按 run_id 分槽**（key = run_id；无 run_id 的旧流落 ''）。
@@ -1632,6 +1637,7 @@ function emptyView(): SessionView {
     turns: [],
     costUsd: 0,
     listCostUsd: 0,
+    shownCostUsd: 0,
     toolStartTs: {},
     streaming: false,
     runEnded: true, // 空会话没有在跑的 run → 已结算
@@ -1691,6 +1697,7 @@ function viewFields(nv: SessionView): Partial<AppState> {
     // 清单价同样要镜像到顶层：状态栏的「≈」读的是顶层字段（此前只加在 topViewFields，
     // 方向反了 —— 视图更新时这个值永远上不来，于是订阅端点只显示 $0）。
     listCostUsd: nv.listCostUsd ?? 0,
+    shownCostUsd: nv.shownCostUsd ?? 0,
     ttftMs: nv.ttftMs,
     llmStartTs: nv.llmStartTs,
     turnStartTs: nv.turnStartTs,
@@ -1761,6 +1768,7 @@ function topViewFields(s: AppState): Partial<SessionView> {
     turns: s.turns,
     costUsd: s.costUsd,
     listCostUsd: s.listCostUsd,
+    shownCostUsd: s.shownCostUsd,
     ttftMs: s.ttftMs,
     llmStartTs: s.llmStartTs,
     turnStartTs: s.turnStartTs,
@@ -3770,6 +3778,7 @@ export interface AppState {
   turns: TurnMetric[]
   costUsd: number
   listCostUsd: number
+  shownCostUsd: number // 顶层镜像：状态栏展示成本（见 SessionView.shownCostUsd）
   // —— Git 状态（会话级镜像 + 工作区级探测）——
   // 会话级：git_snapshot 响应写入活跃会话 view，经 viewFields 镜像顶层（组件读顶层零改动）。
   // 工作区级（wsGit*）：loadWsGit 不依赖会话 —— 添加/切换工作区、启动水合时自动探测，
@@ -7619,6 +7628,8 @@ export function dispatchEvent(raw: AnyEvent): void {
         const turns = [...v.turns, turn]
         const costUsd = v.costUsd + cost
         const listCostUsd = v.listCostUsd + listCost
+        // 展示值逐笔回落（见 store/cost.ts）：这笔扣了钱按实收、没扣钱按清单价。
+        const shownCostUsd = v.shownCostUsd + shownCostDelta(cost, listCost)
         const reqBlock = { ...v.reqBlock }
         if (raw.request_id) delete reqBlock[String(raw.request_id)]
         // 清本 run 的轮起点（只清自己那格；子 run 结束不得动主 run 正在计时的轮）
@@ -7662,7 +7673,7 @@ export function dispatchEvent(raw: AnyEvent): void {
               },
             }
           }
-          return setView(s, sid, { ...v, blocks, reqBlock, usage: g, turns, costUsd, listCostUsd, turnStartTs, thinkStartTs, turnThinkMs, turnTtft })
+          return setView(s, sid, { ...v, blocks, reqBlock, usage: g, turns, costUsd, listCostUsd, shownCostUsd, turnStartTs, thinkStartTs, turnThinkMs, turnTtft })
         }
         const bid = raw.request_id ? v.reqBlock[String(raw.request_id)] : v.lastLLMBlockId
         const idx = bid != null ? blocks.findIndex((b) => b.id === bid) : -1
@@ -7728,7 +7739,7 @@ export function dispatchEvent(raw: AnyEvent): void {
             withThink[finalIdx] = { ...ab, ttftMs: ttft, durMs, outputTokens: ru.Output ?? 0, reasoningTokens: reasoningTok, thinkingSummarized, genMs }
           }
         }
-        return setView(s, sid, { ...v, blocks: withThink, reqBlock, streaming: false, llmStartTs: undefined, turnStartTs, usage: g, turns, costUsd, listCostUsd, thinkStartTs, turnThinkMs, turnTtft, ctxTokens, ctxTokensEstimated })
+        return setView(s, sid, { ...v, blocks: withThink, reqBlock, streaming: false, llmStartTs: undefined, turnStartTs, usage: g, turns, costUsd, listCostUsd, shownCostUsd, thinkStartTs, turnThinkMs, turnTtft, ctxTokens, ctxTokensEstimated })
       })
       // LLM End：把暂存队列整队一次性推送到服务端（下一个 LLM Start 前经插话 Poll /
       // takeBatch 成批消费并回 UserInputsConsumed 确认）。幂等：仅推未推送项。
@@ -7759,6 +7770,8 @@ export function dispatchEvent(raw: AnyEvent): void {
       // 失败尝试的已产生成本（2026-09-23）：桥按价表折算后随事件 cost_usd 下发 ——
       // 会话成本累计（与 llm_end 同口径）+ 重试块显示 + 子 agent 卡片成本。
       const attemptCost = typeof raw.cost_usd === 'number' ? raw.cost_usd : 0
+      // 失败轮的清单价：桥只在 ListTotal 与实收不同时下发 list_cost_usd（缺字段 = 相等）。
+      const attemptListCost = typeof raw.list_cost_usd === 'number' ? raw.list_cost_usd : attemptCost
       // 失败尝试的已产生用量（2026-10）：此前只记成本、不记 token —— 顶栏 in/out 与
       // 轮尾账都少这一份，而 Go/bridge 的 metrics 一直记全（Kind=attempt_failed）。
       // 口径与 llm_end 一致：都是本次 attempt 自己的量（拿不到时 undefined，不编 0）。
@@ -7863,7 +7876,8 @@ export function dispatchEvent(raw: AnyEvent): void {
             turns,
             turnStartTs,
             costUsd: v.costUsd + attemptCost, // 子 agent 的重试浪费同样进会话成本（与 llm_end 同口径）
-            listCostUsd: v.listCostUsd + attemptCost,
+            listCostUsd: v.listCostUsd + attemptListCost,
+            shownCostUsd: v.shownCostUsd + shownCostDelta(attemptCost, attemptListCost),
           })
           return { ...upd, busySids: busySidsFromViews(upd.views) }
         }
@@ -7896,7 +7910,8 @@ export function dispatchEvent(raw: AnyEvent): void {
           turns,
           turnStartTs,
           costUsd: v.costUsd + attemptCost, // 失败尝试的已产生成本计入会话累计（重试浪费不丢）
-          listCostUsd: v.listCostUsd + attemptCost,
+          listCostUsd: v.listCostUsd + attemptListCost,
+          shownCostUsd: v.shownCostUsd + shownCostDelta(attemptCost, attemptListCost),
           blocks: upsertErrorAt(v, blocks, text, {
             ts: evTs(raw) ?? Date.now(),
             retrying: willRetry && !isContextExceeded,
@@ -10684,6 +10699,7 @@ function checkpointToView(cp: CheckpointView): SessionView {
     costUsd: cp.cost_usd ?? 0,
     // 清单价：旧 checkpoint 没有这个字段 → 与实收相等（当时也没有订阅差额的概念）
     listCostUsd: cp.list_cost_usd ?? cp.cost_usd ?? 0,
+    shownCostUsd: shownCostFromCheckpoint(cp),
   }
 }
 
@@ -11415,6 +11431,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   turns: [],
   costUsd: 0,
   listCostUsd: 0,
+  shownCostUsd: 0,
   toolStartTs: {},
   streaming: false,
   pendingQueue: [],

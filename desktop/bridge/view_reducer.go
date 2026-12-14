@@ -14,6 +14,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,6 +110,14 @@ type Checkpoint struct {
 	ListCostUSD     float64 `json:"list_cost_usd"`
 	LifetimeUsage   Usage   `json:"lifetime_usage"`
 	LifetimeCostUSD float64 `json:"lifetime_cost_usd"`
+	// ShownCostUSD 状态栏展示成本（USD）= Σ 每笔「实收 > 0 ? 实收 : 清单价」。
+	//
+	// 为什么需要第三个累计值（2026-12-14 报障）：「实收 > 0 ? 实收 : 清单价」若按**会话
+	// 累计值**求值，中途会换基准 —— 配额端点（上游每笔回 0）跑出 $23 清单价之后，一笔
+	// 本地折算的失败轮（$0.0418 实收）把整栏读数从 $23 换成 $0.04 并卡在那里，用户读到
+	// 的是「cost 从 0 开始计费」。逐笔回落之后：配额会话恒显示清单价、真扣费会话恒显示
+	// 实收、中途换 Provider/模型只加不减。（实收/清单价本身仍各自独立记账，不合并。）
+	ShownCostUSD float64 `json:"shown_cost_usd"`
 
 	Todos []TodoItem `json:"todos"`
 
@@ -722,7 +731,9 @@ type ViewReducer struct {
 	lifetimeCost float64
 	// listCost 按价目表应付的累计（见 EventMeta.ListCostUSD）
 	listCost float64
-	todos    []TodoItem
+	// shownCost 展示成本：逐笔「实收 > 0 ? 实收 : 清单价」的累计（见 Checkpoint.ShownCostUSD）
+	shownCost float64
+	todos     []TodoItem
 	// pendingQuestions 待答的 ask_user 批次（checkpoint 镜像，见 PendingQuestion 注释）。
 	pendingQuestions []PendingQuestion
 	lastRun          *LastRun
@@ -1090,6 +1101,7 @@ func (r *ViewReducer) snapshotForEncodeLocked() *Checkpoint {
 		Usage:              r.usage,
 		CostUSD:            r.costUSD,
 		ListCostUSD:        r.listCost,
+		ShownCostUSD:       r.shownCost,
 		LifetimeUsage:      r.lifetime,
 		LifetimeCostUSD:    r.lifetimeCost,
 		Todos:              cloneTodos(r.todos),
@@ -1181,6 +1193,7 @@ func (r *ViewReducer) snapshotLockedMode(deep bool) *Checkpoint {
 		Usage:              r.usage,
 		CostUSD:            r.costUSD,
 		ListCostUSD:        r.listCost,
+		ShownCostUSD:       r.shownCost,
 		LifetimeUsage:      r.lifetime,
 		LifetimeCostUSD:    r.lifetimeCost,
 		Todos:              cloneTodos(r.todos),
@@ -1756,6 +1769,14 @@ func (r *ViewReducer) restore(cp *Checkpoint, takeOwnership bool) error {
 	r.costUSD = cp.CostUSD
 	r.lifetimeCost = cp.LifetimeCostUSD
 	r.listCost = cp.ListCostUSD
+	r.shownCost = cp.ShownCostUSD
+	if r.shownCost <= 0 {
+		// 旧 record（bridge 升级前写入，没有 shown_cost_usd）迁移：逐笔历史已不可得，
+		// 取实收/清单价的**较大者** —— 既不会把配额会话塌成那笔零星实收（本 bug 的现场），
+		// 也不会把真扣费会话抬到它实际付的钱之上。缺了这条，升级后第一次提交会把
+		// 前端按同一回退算出的读数覆盖成「只剩新调用」的 $0。
+		r.shownCost = math.Max(cp.CostUSD, cp.ListCostUSD)
+	}
 	r.todos = cloneTodos(cp.Todos)
 	r.ctxTokens = cp.CtxTokens
 	r.ctxTokensEst = cp.CtxTokensEstimated
@@ -2305,6 +2326,17 @@ func (r *ViewReducer) applyLLMStartLocked(e *events.LLMStart) {
 	r.turnStart[e.RunId] = ts
 }
 
+// shownCostOf 单笔调用的展示金额：真的扣了钱按实收，没扣钱按它值多少钱（清单价）。
+//
+// 单笔口径是重点：按**会话累计**求值（「累计实收 > 0 ? 累计实收 : 累计清单价」）会在中途
+// 换基准，读数倒退 —— 2026-12-14 报障（$23 清单价被一笔 $0.04 的失败轮顶掉）就是它。
+func shownCostOf(paid, list float64) float64 {
+	if paid > 0 {
+		return paid
+	}
+	return list
+}
+
 // applyLLMEndLocked 结算单次 LLM 调用：turn 指标、usage/cost、assistant 块终态。
 func (r *ViewReducer) applyLLMEndLocked(e *events.LLMEnd, meta EventMeta) {
 	r.flushChunkLocked()
@@ -2375,6 +2407,8 @@ func (r *ViewReducer) applyLLMEndLocked(e *events.LLMEnd, meta EventMeta) {
 		listCost = cost
 	}
 	r.listCost += listCost
+	// 展示值逐笔回落（见 Checkpoint.ShownCostUSD）：这笔扣了钱按实收、没扣钱按清单价。
+	r.shownCost += shownCostOf(cost, listCost)
 
 	turn := Turn{
 		Model: e.Model, Input: agg.Input, Output: agg.Output,
@@ -2527,6 +2561,18 @@ func (r *ViewReducer) applyLLMErrorLocked(e *events.LLMError, meta EventMeta) {
 	cost := 0.0
 	if e.Usage != nil && e.Usage.Cost.Total > 0 {
 		cost = costUsd(meta.Provider, e.Model, *e.Usage)
+	}
+	if e.Usage != nil {
+		// 清单价：失败轮**同样记账**（2026-12-14 用户口径「失败轮如果有计费肯定要记录」）。
+		// 此前只进实收、不进清单价，于是「这些 token 值多少」少掉每一次重试浪费，
+		// 刷新（hydrate）后清单价还会往回跳。旧数据没有 ListTotal → 本地折算值即清单价。
+		listCost := listCostUsd(*e.Usage)
+		if listCost <= 0 {
+			listCost = cost
+		}
+		r.listCost += listCost
+		// 展示值逐笔回落（见 Checkpoint.ShownCostUSD）：这笔没真扣钱就按清单价加。
+		r.shownCost += shownCostOf(cost, listCost)
 	}
 	if cost > 0 {
 		r.costUSD += cost
@@ -3747,10 +3793,20 @@ func (r *ViewReducer) applyCompressEndLocked(e *events.CompressEnd, meta EventMe
 	// 子分支 return 之后，会话展示成本漏掉子 agent 的压缩轮（子卡片成本同时累加，
 	// 运行中近似；任务结束时被 TaskEnd 的权威值覆盖）。
 	compCost := 0.0
-	if e.Usage != nil && e.Usage.Cost.Total > 0 {
-		compCost = float64(e.Usage.Cost.Total) / 1e6
-		r.costUSD += compCost
-		r.lifetimeCost += compCost
+	if e.Usage != nil {
+		// 压缩轮的清单价同样要记：它不产生 llm_end，少这一笔会让「这些 token 值多少」
+		// 与实际用量对不上（订阅端点里清单价是唯一有效数字）。
+		compList := listCostUsd(*e.Usage)
+		if e.Usage.Cost.Total > 0 {
+			compCost = float64(e.Usage.Cost.Total) / 1e6
+			r.costUSD += compCost
+			r.lifetimeCost += compCost
+		}
+		if compList <= 0 {
+			compList = compCost
+		}
+		r.listCost += compList
+		r.shownCost += shownCostOf(compCost, compList)
 	}
 
 	if r.isSubRunLocked(runKey) {
@@ -4004,6 +4060,8 @@ func (r *ViewReducer) clearLocked() {
 	// 展示 usage/cost 归零；lifetime 对账值保留（SDK state 仍累计）
 	r.usage = Usage{}
 	r.costUSD = 0
+	r.listCost = 0
+	r.shownCost = 0
 	// 清空上下文：不推「（上下文已清空）」文本，插一条 divider（横线）作上下文隔离；
 	// 内部 reason=clear 与 shutdown/abort 区分（UI 同款横线，无文本）。
 	r.blocks = []Block{{Kind: blockKindDivider, ID: r.nextBlockID(), DividerReason: "clear", Ts: nowMillis()}}

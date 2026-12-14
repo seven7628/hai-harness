@@ -295,6 +295,9 @@ export interface CheckpointView {
   // list_cost_usd 会话累计**清单价**（按价目表应付）：订阅/额度端点实收恒 0，
   // 这个数才是「这些 token 值多少钱」。旧记录缺字段 → 与 cost_usd 相等。
   list_cost_usd?: number
+  // shown_cost_usd 状态栏展示成本 = Σ 每笔「实收 > 0 ? 实收 : 清单价」（见 store/cost.ts）。
+  // 旧记录缺字段 → 按升级前的累计判据回退（实收 > 0 ? 实收 : 清单价）。
+  shown_cost_usd?: number
   lifetime_usage?: CheckpointUsage
   lifetime_cost_usd?: number
   todos?: CheckpointTodo[]

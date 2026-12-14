@@ -243,9 +243,16 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 3. **无价 ≠ 免费；实收 ≠ 清单价。** 全 0 价保持 `Priced=false`（`explicit_zero` / `none`），
    任何管道都不得把它写成 0 元成本。上游自报金额时 `Cost.Total` 是**实收**，`Cost.ListTotal`
    是按价目表应付的**清单价**（订阅/额度端点如 OpenCode Zen Go 每笔实收 0，只剩一个 0 的话
-   用户配的价目等于白填）。状态栏只显示**一个**数：实收 > 0 显示实收，实收为 0（配额内）
-   显示清单价，两者差异放 tooltip —— 2026-11-30 报障：「为什么是 cost $0 = $0.285，直接
-   $0.285 不行吗」。
+   用户配的价目等于白填）。状态栏只显示**一个**数，且必须**逐笔**回落：每笔
+   `实收 > 0 ? 实收 : 清单价` 累加成 `shown_cost_usd`（`desktop/bridge/view_reducer.go`
+   的 `shownCostOf` + `desktop/app/src/store/cost.ts`，唯一实现），两个原始数放 tooltip ——
+   2026-11-30 报障：「为什么是 cost $0 = $0.285，直接 $0.285 不行吗」。**判据绝不能按
+   会话累计值求值**（「累计实收 > 0 ? 累计实收 : 累计清单价」）：配额端点跑出 $23 清单价后，
+   一笔本地折算的失败轮（$0.0418 实收）会把整栏读数换成 $0.04 并卡住，用户读到的是
+   「切换 Provider/模型后 cost 从 0 开始计费」（2026-12-14 报障，实测 18,372 次调用里
+   只有 1 笔实收非零）。旧 record 没有该字段时两侧同取 `max(实收, 清单价)` 迁移，
+   否则升级后第一次提交会把前端读数覆盖成「只剩新调用」。失败轮的成本照旧记账
+   （实收 + 清单价 + 错误块的重试浪费），只是不再当展示基准。
 4. **定价有三个正交维度，必须分开建模。** ①**规模**（上下文阶梯：`PriceRule.Tier`，
    **整单改价**不是增量加价，阈值 `>=`，用总输入 `u.Input` 判）②**时机**（分时/限期：
    `PriceRule.Factor`）③**服务档位**（`when.service_tier`，只有请求真的用了才生效）。
@@ -360,6 +367,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 权限模式 / 沙箱边界（`~/.go-code` 放开、密钥文件 deny、full-access 直通） | `go test ./desktop/bridge/ -run 'Mode|Switch|Sandbox' && go test ./sandbox/... && go test ./tools/builtin/ ./tools/builtin/codemode/ -run 'Resolve|Secret|Previews|Memory|DenyHostRead|Image'` |
 | Hooks（超时/async/回注/热配置/等待态/v3+v4 事件） | `go test ./hooks/... && go test ./session/ -run 'Hook|SessionEnd|StopFailure|Notification|Permission|FileWatch|UserPrompt' && go test ./agents/ -run 'Hook\|PostToolUse\|PreToolUse\|Permission\|UserPrompt' && go test ./subagent/ -run 'Task' && go test ./desktop/bridge/ -run 'Hook'`, `cd desktop/app && npm run test:hook-rules && npm run test:signal-facts && npm run test:turn-layout && npm run test:turn-settle && npm run test:store` |
 | 价格编辑器（规则明细 / 1h 写入价口径） | `cd desktop/app && npm run test:price-rules && npm run e2e:price-rules` |
+| 会话成本展示口径（逐笔回落 / 失败轮记账 / 旧 record 迁移） | `go test ./desktop/bridge/ -run 'ShownCost\|ListCost\|Upstream' -count=1 && cd desktop/app && npm run test:store` |
 | 输入框上沿（运行状态 / 待办页签 / 窄档） | `cd desktop/app && npm run e2e:running-bar` |
 | 长正文折叠（用户输入 / 智能体回答 / 完整内容弹窗） | `cd desktop/app && npm run test:collapse && npm run e2e:user-blocks` |
 | 文件预览读取（产出卡相对路径 / 失败可见） | `cd desktop/app && npm run e2e:artifacts && npm run test:right-tabs && npm run e2e:md-file-modes && npm run e2e:csv` |

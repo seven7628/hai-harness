@@ -948,7 +948,13 @@ func (bs *bridgeSession) emit(e events.Event) {
 		}
 		if ev.Usage != nil {
 			entry.Usage = *ev.Usage
-			extras = map[string]any{"cost_usd": costUsd(prov, ev.Model, *ev.Usage)}
+			attemptCost := costUsd(prov, ev.Model, *ev.Usage)
+			extras = map[string]any{"cost_usd": attemptCost}
+			// 清单价与实收不同时一并下发（与 llm_end 同口径）：失败轮也要记「这些 token
+			// 值多少」，否则每次重试浪费都会让清单价与用量对不上，刷新后还会往回跳。
+			if list := listCostUsd(*ev.Usage); list > attemptCost {
+				extras["list_cost_usd"] = list
+			}
 		}
 		if bs.metrics != nil {
 			_ = bs.metrics.Record(entry)

@@ -20,8 +20,11 @@ export default function Statusbar() {
   const listCostUsd = useAppStore((s) => s.listCostUsd)
   // 只显示一个数字（用户 2026-11-30 拍板）：实收 > 0 就是实收；实收为 0（订阅/额度内）
   // 显示**清单价** —— 否则这一栏对配额用户永远是 $0，配的价目等于白填。
+  // 判据由 store 按**逐笔**回落算好（见 store/cost.ts）：按会话累计值求值会在中途换基准，
+  // 一笔本地折算的失败轮（$0.0418）就能把 $23 清单价换成 $0.04 并卡住 —— 用户读到的是
+  // 「切换 Provider/模型后 cost 从 0 开始计费」（2026-12-14 报障）。
   // 两个数的区别放 tooltip，不占用 26px 的状态栏。
-  const shownCost = costUsd > 0 ? costUsd : listCostUsd
+  const shownCost = useAppStore((s) => s.shownCostUsd)
   const costDiffers = Math.abs(listCostUsd - costUsd) > 1e-9
   const streaming = useAppStore((s) => s.streaming)
   const bridgeStatus = useAppStore((s) => s.bridgeStatus)
