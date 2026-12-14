@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-14
+
 ### Changed
 
 - **`describeTool` 回执改为原样携带工具的 `parameters`（JSON Schema）。** 以前是自造的
