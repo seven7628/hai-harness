@@ -69,23 +69,19 @@ type LLMCompressor struct {
 	// 默认 3min（与 agents.StreamStallTimeout 同值）。
 	StallTimeout time.Duration
 
-	// FirstChunkTimeout 压缩调用的首字预算（2026-10-11 补齐）：**单次尝试**从请求发出到
-	// 收到首个 provider 事件的上限；首个事件一到即解除，此后流内不再计时（压缩摘要长、
-	// 且有 8192+ 输出上限，流开始后绝不设界）。与主对话 agents.Config.FirstChunkTimeout
-	// 同语义同动因：压缩是 run 内部的第二个 LLM 调用点，「无首字挂死」同样表现为**整个
-	// 会话静默**，而 HTTP 首包 60s 只到响应头、StallTimeout 只从首事件起算 —— 中间那段
-	// （响应头已回但迟迟没有首个流事件，或连接建立后完全无响应）此前无任何一层管得到。
-	// 0 = 不限制。默认 90s（与主对话同值，2026-10-11 由「无」补齐）。
+	// FirstChunkTimeout 压缩调用的**可选**首事件闸：**单次尝试**从请求发出到收到首个
+	// provider 事件的上限；首个事件一到即解除。与主对话 agents.Config.FirstChunkTimeout
+	// 同口径：默认 0 = 关（2026-12 客户端类），空闲由 StallTimeout 统一兜底（它从请求
+	// 发出即计时，所以「响应头已回但一个事件都不来」这段也有人管）。显式 >0 才启用。
 	FirstChunkTimeout time.Duration
 
 	// MaxRetries 压缩 LLM 调用的最大尝试次数（含首次，默认 1 = 不重试）。
-	// 与主 Agent streamWithRetry 的 MaxRetries 语义一致（2026-08-30：
-	// 压缩曾裸调用无重试，瞬时错误如 JSON 解析失败直接放弃整轮压缩；
-	// 现在对齐主 Agent 的 10 次重试策略，由宿主注入）。
+	// 与主 Agent streamWithRetry 的 MaxRetries 语义一致（2026-08-30：压缩曾裸调用无
+	// 重试，瞬时错误即放弃整轮压缩；现由宿主注入，2026-12 起与主对话同为 3 次尝试）。
 	MaxRetries int
 
-	// Backoff 压缩重试退避（nil = DefaultBackoff 指数退避）。2026-09 起宿主
-	// 注入 FixedBackoff(1s)（与主 Agent 对齐：快速重试，减少用户等待）。
+	// Backoff 压缩重试退避（nil = DefaultBackoff 指数退避）。宿主注入与主 Agent
+	// 同一策略（2026-12 起 SteppedBackoff(1s, 2s)：简单阶梯，不做指数/抖动）。
 	Backoff Backoff
 
 	// LatestUserMaxTokens 最新用户输入块的保留上限（估算 token）：
@@ -265,9 +261,9 @@ func NewLLMCompressor(p provider.Provider, model string, opts ...LLMCompressorOp
 		MaxTokens:    defaultSummaryMaxTokens,
 		Timeout:      90 * time.Second,
 		StallTimeout: 3 * time.Minute, // 与 agents.StreamStallTimeout 同值（流内静默上限）
-		// 首字预算 90s：与 agents.Config.FirstChunkTimeout 同值同语义（见该字段注释）。
-		// 压缩是 run 内第二个 LLM 调用点，「无首字」挂死 = 整个会话静默，必须同样设界。
-		FirstChunkTimeout:   90 * time.Second,
+		// 首事件闸默认关（与 agents.Config.FirstChunkTimeout 同口径）：空闲由 StallTimeout
+		// 统一兜底（它从请求发出即计时，见 Compact）。显式 >0 才启用更早的闸。
+		FirstChunkTimeout:   0,
 		LatestUserMaxTokens: defaultLatestUserMaxTokens,
 		DisableThinking:     true, // 默认关思考（见 DisableThinking 注释）
 	}
@@ -504,6 +500,8 @@ func (c *LLMCompressor) compressOnce(ctx context.Context, req *provider.StreamRe
 	}
 	// gotFirstEvent 与 stall touch 同一线程假设：provider 在 Stream 内同步回调 handler。
 	gotFirstEvent := false
+	// 请求发出即开始空闲计时：覆盖「响应头到了但一个事件都不来」这段（首事件闸默认关）。
+	stall.touch()
 	err := c.provider.Stream(streamCtx, req, func(e provider.StreamEvent) error {
 		if !gotFirstEvent {
 			gotFirstEvent = true
@@ -527,6 +525,9 @@ func (c *LLMCompressor) compressOnce(ctx context.Context, req *provider.StreamRe
 		// 停滞看门狗的取消在 provider 侧只表现为「context canceled」→ 按 cause 翻译成
 		// 可重试的上游故障（不能以 context.Canceled 上抛：retryable() 会判成用户中断）。
 		if stallErr, ok := context.Cause(streamCtx).(*provider.StreamStallError); ok {
+			if !gotFirstEvent {
+				return "", "", partial, "", provider.NewFirstChunkTimeoutError(stallErr.Timeout, err)
+			}
 			stallErr.SetCause(err)
 			return "", "", partial, "", stallErr
 		}

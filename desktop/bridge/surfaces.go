@@ -133,6 +133,12 @@ type surfaceEntry struct {
 	// 受追踪文件，改动 → 更新 Hash + 推 surfaces_changed。拷贝安装为 false（省略）。
 	Dev     bool `json:"dev,omitempty"`
 	Enabled bool `json:"enabled"`
+	// Builtin 这一条来自**随应用分发**的内置插件集合（`Resources/builtin-surfaces/`），
+	// 不是用户手动装的。三个消费者：
+	//   · 启动同步只升级内置记录 —— 用户自己的同 id 插件（Builtin=false）绝不覆盖；
+	//   · 卸载内置记录会写墓碑（同一版本下次启动不复活），普通记录不写；
+	//   · 升级时保留用户翻过的启用/停用开关（普通安装的重装仍以命令参数为准）。
+	Builtin bool `json:"builtin,omitempty"`
 	// InstalledAt 这一版装上的时刻（RFC3339，UTC）。升级会刷新 —— 它描述的是
 	// 「当前这版何时落盘」，不是「这个 id 第一次出现」。
 	InstalledAt    string `json:"installedAt"`
@@ -491,7 +497,7 @@ func (s *surfaceStore) Dir() string {
 func (s *surfaceStore) Install(target string, enable bool) surfaceReceipt {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.install(target, enable, false)
+	return s.install(target, enable, false, false)
 }
 
 // InstallDev 安装并可选择 dev 模式（CreateMode 热加载）。
@@ -502,10 +508,32 @@ func (s *surfaceStore) Install(target string, enable bool) surfaceReceipt {
 func (s *surfaceStore) InstallDev(target string, enable, dev bool) surfaceReceipt {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.install(target, enable, dev)
+	return s.install(target, enable, dev, false)
 }
 
-func (s *surfaceStore) install(target string, enable, dev bool) surfaceReceipt {
+// surfaceManifestIntact 安装目录里的 surface.json 是否可读（软链悬空 / 目录被删 = false）。
+//
+// 为什么幂等判据要带它：index 里「有记录、hash 没变」并不等于「装的东西还在」。
+// 目录被手动 rm、dev 软链指向的源被搬走，都会让插件加载失败（右栏显示墓碑标签），
+// 而只比 hash 的重装会被短路成 already_installed —— 那个墓碑标签就永远修不好。
+func surfaceManifestIntact(root, id string) bool {
+	_, err := os.Stat(filepath.Join(root, id, "surface.json"))
+	return err == nil
+}
+
+// InstallBuiltin 安装/升级随应用分发的内置插件（拷贝快照，标记 builtin）。
+//
+// 与 Install 的两处刻意差别（都在 install 里按 builtin 分支）：
+//  1. 升级时**保留 index 里的 enabled**：用户把它关了，升级不该把它打开；
+//  2. 成功安装会清掉同 id 的卸载墓碑 —— 走到这里只有两种原因：没装过，或
+//     随包版本比墓碑记录的新（见 bundled_surface_sync.go）。
+func (s *surfaceStore) InstallBuiltin(target string) surfaceReceipt {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.install(target, true, false, true)
+}
+
+func (s *surfaceStore) install(target string, enable, dev, builtin bool) surfaceReceipt {
 	// ① 校验（不碰 index、不建目录）：任何一条不过都直接 rejected。
 	src, verr := validateSurfaceSource(target, dev)
 	mf, hash := src.manifest, src.hash
@@ -545,9 +573,14 @@ func (s *surfaceStore) install(target string, enable, dev bool) surfaceReceipt {
 	}
 	defer closeLock(lock)
 
-	// ③ 幂等：同 id、同 hash、同安装模式 = 什么都不做（脚本重试安全）。
+	// ③ 幂等：同 id、同 hash、同安装模式、同「是否内置」、且装的东西还在 = 什么都不做
+	//（脚本重试安全）。「是否内置」进判据：手动装过同一份内容、但记录不是内置的
+	//（Builtin=false）时，启动同步要把这一位补上（否则卸载不写墓碑、下次启动又复活）。
+	//「装的东西还在」进判据：目录被删 / dev 软链悬空时 hash 可能仍然相同（空内容也有 hash），
+	// 短路会让修复永远不发生（见 surfaceManifestIntact）。
 	pos := idx.pos(mf.ID)
-	if pos >= 0 && idx.Items[pos].Hash == hash && idx.Items[pos].Dev == dev {
+	if pos >= 0 && idx.Items[pos].Hash == hash && idx.Items[pos].Dev == dev &&
+		idx.Items[pos].Builtin == builtin && surfaceManifestIntact(root, mf.ID) {
 		s.audit(mf.ID, "install", true, "already installed (same content revision)")
 		it := idx.Items[pos]
 		// 幂等路径也带入口条数：脚本重跑一次不该让「有几个入口」这个答案消失。
@@ -608,13 +641,19 @@ func (s *surfaceStore) install(target string, enable, dev bool) surfaceReceipt {
 	}
 
 	// ⑦ 写 index（先 .bak）：失败则回滚目录，磁盘与本文件之外的世界保持一致。
+	//    内置升级保留用户翻过的 enabled（关掉的插件不该因为随包升级被偷偷打开）。
+	entryEnabled := enable
+	if builtin && pos >= 0 {
+		entryEnabled = idx.Items[pos].Enabled
+	}
 	entry := surfaceEntry{
 		ID:          mf.ID,
 		Version:     strings.TrimSpace(mf.Version),
 		Hash:        hash,
 		Source:      filepath.Clean(target),
 		Dev:         dev,
-		Enabled:     enable,
+		Enabled:     entryEnabled,
+		Builtin:     builtin,
 		InstalledAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	if pos >= 0 {
@@ -627,6 +666,11 @@ func (s *surfaceStore) install(target string, enable, dev bool) surfaceReceipt {
 		restoreOld(prevTrash, final)
 		s.audit(mf.ID, "install", false, err.Error())
 		return surfaceReceipt{Status: surfaceStatusError, Reason: "写 index 失败：" + err.Error(), ID: mf.ID, Dev: dev}
+	}
+	// 装上了 = 用户想要它（不管是内置同步还是手动重装）：卸载墓碑作废。
+	// 写墓碑失败不改变安装结果（下一次同步看到它已安装且内置，也会清掉陈旧墓碑）。
+	if err := s.clearBuiltinRemoved(mf.ID); err != nil {
+		log.Printf("surfaces: 清除 %s 的内置卸载墓碑失败：%v", mf.ID, err)
 	}
 
 	s.audit(mf.ID, "install", true, "")
@@ -707,6 +751,16 @@ func (s *surfaceStore) remove(id string) surfaceReceipt {
 		// 记录和目录都没有 = 已经是干净状态。不是错误（重试安全）。
 		s.audit(id, "remove", true, "already clean")
 		return surfaceReceipt{Status: surfaceCleaned, Reason: "index 里没有该 id，目录也不存在（已经干净）", ID: id}
+	}
+
+	// 内置插件卸载 = 用户的显式意图，必须留墓碑：否则下次启动 bridge 的随包同步
+	// 会把它原样装回来，表现为「卸载不生效」。墓碑在动目录**之前**写 —— 写失败
+	// 就整个回滚（宁可这次卸不掉，也不要卸掉之后又复活）。普通插件不写墓碑。
+	if pos >= 0 && idx.Items[pos].Builtin {
+		if err := s.recordBuiltinRemoved(idx.Items[pos]); err != nil {
+			s.audit(id, "remove", false, "写内置卸载墓碑失败："+err.Error())
+			return surfaceReceipt{Status: surfaceStatusError, Reason: "写内置卸载墓碑失败：" + err.Error(), ID: id}
+		}
 	}
 
 	// 先挪目录再写 index：目录挪失败就什么都不改（index 是唯一的真值）。

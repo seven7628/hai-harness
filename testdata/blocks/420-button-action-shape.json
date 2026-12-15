@@ -1,0 +1,18 @@
+{
+  "name": "Button.action 形状非法（大写 + 空格）→ props_invalid",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "action 是动作消息（10-protocol §7）的 action 字段，字符集与组件实例 id 同一档 [a-z0-9-]{1,40}：允许大写/空格就等于允许把任意文本塞进机器可读的那一半，扁平化成一条没法 grep、也没法当去重键的字符串",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Button",
+        {
+          "label": "重试",
+          "action": "Retry Now"
+        }
+      ]
+    ]
+  }
+}

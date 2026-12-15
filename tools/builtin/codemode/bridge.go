@@ -272,6 +272,8 @@ func (b *bridge) initPayload(store map[string]json.RawMessage) json.RawMessage {
 	raw, err := json.Marshal(initPayload{
 		Tools: list,
 		Store: store,
+		// 外侧工具随 init 下去：Proxy 才能把 tools.read_file 回成「直接调它」。
+		Outer: b.cat.DirectOnly,
 		// 限额数值只有一份真源（store.go 的常量）；沙箱侧拿它做 store() 的快速失败。
 		StoreLimits: &storeLimits{ValueBytes: MaxStoreValueBytes, TotalBytes: MaxStoreTotalBytes},
 	})
@@ -398,7 +400,9 @@ func (b *bridge) runTool(ctx context.Context, raw string, args json.RawMessage, 
 	// 处理（保守）。
 	exclusive := true
 	if tl := b.byRaw[raw]; tl != nil {
-		exclusive = !tl.CanParallel()
+		// 与引擎/agents 同源：脚本里 `Promise.all` 的并发帧也按**本次参数**判定
+		// （bash 只读命令不必排队；写类仍然独占 + 票号保序）。
+		exclusive = !tools.ToolCanParallel(ctx, tl, core.ToolCall{Name: raw, Arguments: string(args)})
 	}
 
 	// 保序（对抗复核 F3）：Acquire 只保证**互斥**、不保证**脚本次序** —— 写类帧各有一个
@@ -711,8 +715,15 @@ func (b *bridge) opDescribe(args json.RawMessage) execproc.ScriptResult {
 	rep := describeReply{Name: raw, ScriptName: b.cat.RawNames[raw]}
 	if tl := b.byRaw[raw]; tl != nil {
 		rep.Description = tl.Description()
-		for _, p := range paramsOf(tl.Parameters()) {
-			rep.Params = append(rep.Params, paramView{Name: p.Name, Optional: p.Optional})
+		// 原样交出工具声明的 schema（function_call 的 parameters / MCP 的 inputSchema）：
+		// 手抄一份字段表就等于把「schema 里有什么」维护两遍，漏一个关键字（default /
+		// items / required）就是模型猜一轮参数。
+		if schema := tl.Parameters(); schema != nil {
+			encoded, err := json.Marshal(schema)
+			if err != nil {
+				return scriptError(fmt.Errorf("codemode describeTool: parameters of %q are not JSON-serialisable: %v", raw, err))
+			}
+			rep.Parameters = encoded
 		}
 	}
 	if ns := b.ns[namespaceNameOfRaw(b.byRaw[raw])]; ns != nil {

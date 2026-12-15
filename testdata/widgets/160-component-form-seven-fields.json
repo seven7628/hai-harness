@@ -1,0 +1,50 @@
+{
+  "name": "form 有 7 个字段",
+  "target": "component",
+  "expect": "reject",
+  "why": "form 字段上限 6（§2），超限拒绝",
+  "code": "form_field_count",
+  "payload": {
+    "kind": "form",
+    "question": "填一下配置",
+    "spec": {
+      "fields": [
+        {
+          "id": "f1",
+          "label": "字段 1",
+          "type": "text"
+        },
+        {
+          "id": "f2",
+          "label": "字段 2",
+          "type": "text"
+        },
+        {
+          "id": "f3",
+          "label": "字段 3",
+          "type": "text"
+        },
+        {
+          "id": "f4",
+          "label": "字段 4",
+          "type": "text"
+        },
+        {
+          "id": "f5",
+          "label": "字段 5",
+          "type": "text"
+        },
+        {
+          "id": "f6",
+          "label": "字段 6",
+          "type": "text"
+        },
+        {
+          "id": "f7",
+          "label": "字段 7",
+          "type": "text"
+        }
+      ]
+    }
+  }
+}

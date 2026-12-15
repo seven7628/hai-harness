@@ -1,0 +1,21 @@
+{
+  "name": "Slider.value 越界（0-10 的区间里给 11）→ props_invalid",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "越界值会被 <input type=range> 静默夹到边界，读者看到的数字就不是模型声明的那个；道上（声明期）拒绝才能让模型改对，而不是让读者以为自己看错了",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Slider",
+        {
+          "name": "level",
+          "label": "级别",
+          "min": 0,
+          "max": 10,
+          "value": 11
+        }
+      ]
+    ]
+  }
+}

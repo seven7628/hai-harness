@@ -17,7 +17,8 @@ re-measures on every switch and the block jumps) and missing arrow-key navigatio
 ### Tabbed panels
 
 Tabs are the right answer when several views belong to one answer. They matter extra here: the frame
-caps at 560 px, so tabs keep content **above the fold** instead of forcing an inner scroll.
+grows to fit its content (there is no height cap), so two peer views stacked as plain sections make
+one very long block — tabs keep the reader on the first screen and let them choose the view.
 
 ```html
 <div class="card">

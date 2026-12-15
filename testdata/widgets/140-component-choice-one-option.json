@@ -1,0 +1,19 @@
+{
+  "name": "choice 只有 1 个选项",
+  "target": "component",
+  "expect": "reject",
+  "why": "choice/multi 的 options 是 2–8 项，1 项不成其为选择",
+  "code": "options_count",
+  "payload": {
+    "kind": "choice",
+    "question": "用哪个？",
+    "spec": {
+      "options": [
+        {
+          "id": "a",
+          "label": "唯一的选项"
+        }
+      ]
+    }
+  }
+}

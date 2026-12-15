@@ -14,6 +14,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,6 +110,14 @@ type Checkpoint struct {
 	ListCostUSD     float64 `json:"list_cost_usd"`
 	LifetimeUsage   Usage   `json:"lifetime_usage"`
 	LifetimeCostUSD float64 `json:"lifetime_cost_usd"`
+	// ShownCostUSD 状态栏展示成本（USD）= Σ 每笔「实收 > 0 ? 实收 : 清单价」。
+	//
+	// 为什么需要第三个累计值（2026-12-14 报障）：「实收 > 0 ? 实收 : 清单价」若按**会话
+	// 累计值**求值，中途会换基准 —— 配额端点（上游每笔回 0）跑出 $23 清单价之后，一笔
+	// 本地折算的失败轮（$0.0418 实收）把整栏读数从 $23 换成 $0.04 并卡在那里，用户读到
+	// 的是「cost 从 0 开始计费」。逐笔回落之后：配额会话恒显示清单价、真扣费会话恒显示
+	// 实收、中途换 Provider/模型只加不减。（实收/清单价本身仍各自独立记账，不合并。）
+	ShownCostUSD float64 `json:"shown_cost_usd"`
 
 	Todos []TodoItem `json:"todos"`
 
@@ -224,6 +233,9 @@ type Block struct {
 	TaskID     string `json:"task_id,omitempty"`
 	Promoted   bool   `json:"promoted,omitempty"`
 	TaskStatus string `json:"task_status,omitempty"`
+	// Process 这个后台任务是**常驻进程**（bash run_in_background），不是被摘离、
+	// 稍后会回传结果的工具调用：tool_response 只代表「启动调用返回了」，任务仍在跑。
+	Process bool `json:"process,omitempty"`
 	// Todos 待办清单快照，按 kind 解释（同名字段、两种宿主）：
 	//   · tool 块 → 该次调用完成时刻的**会话**清单（历史计划卡定格）。带快照的调用有两类：
 	//     直呼的 todo_*，以及改动过清单的编排调用（codemode —— 脚本里的 todo_* 是嵌套
@@ -376,9 +388,11 @@ type AgentItem struct {
 	TaskID    string         `json:"task_id,omitempty"`
 	// Promoted 工具项已被摘离为后台任务（TaskPromoted 事件）：子会话里那一行也要切
 	// 「后台」态 —— 否则主会话知道它摘离了，子 agent 的转录还写着「运行中」。
-	Promoted bool      `json:"promoted,omitempty"`
-	Diff     *Diff     `json:"diff,omitempty"`
-	Images   []Content `json:"images,omitempty"` // tool item: 结果图片（read_file 读图 / 截图）
+	Promoted bool `json:"promoted,omitempty"`
+	// Process 该后台任务是常驻进程（见 Block.Process）：tool_response 到达时不能收敛终态。
+	Process bool      `json:"process,omitempty"`
+	Diff    *Diff     `json:"diff,omitempty"`
+	Images  []Content `json:"images,omitempty"` // tool item: 结果图片（read_file 读图 / 截图）
 	// NestedCalls 编排型工具（codemode）脚本内发生的嵌套调用摘要（core.NestedCallRecord 的
 	// 稳定投影）。子调用**没有自己的工具行/工具项**，明细只挂在外层调用这一处 ——
 	// 宿主在行内联成清单渲染（设计文档 §17 第二条）。
@@ -549,6 +563,12 @@ type PendingQuestionItem struct {
 	Question string                  `json:"question"`
 	Options  []PendingQuestionOption `json:"options,omitempty"`
 	Multi    bool                    `json:"multi,omitempty"`
+	// Kind/Spec 是组件声明（ComponentSpec v1，docs/agentic-ui/10-protocol.md §2）。
+	// 空 Kind = 旧事件（渲染层按 choice 处理，§9 兼容矩阵）。必须在
+	// applyAskUserQuestionLocked 里**显式赋值**：这是 checkpoint 投影，漏一个字段
+	// 就表现为「刷新后组件退化成纯选项列表」，而事件流本身是对的 —— 最难查的那种漂移。
+	Kind string          `json:"kind,omitempty"`
+	Spec json.RawMessage `json:"spec,omitempty"`
 }
 
 // PendingQuestionOption 单个快捷选项（label 原样成为回答；preview 仅单选可用）。
@@ -711,7 +731,9 @@ type ViewReducer struct {
 	lifetimeCost float64
 	// listCost 按价目表应付的累计（见 EventMeta.ListCostUSD）
 	listCost float64
-	todos    []TodoItem
+	// shownCost 展示成本：逐笔「实收 > 0 ? 实收 : 清单价」的累计（见 Checkpoint.ShownCostUSD）
+	shownCost float64
+	todos     []TodoItem
 	// pendingQuestions 待答的 ask_user 批次（checkpoint 镜像，见 PendingQuestion 注释）。
 	pendingQuestions []PendingQuestion
 	lastRun          *LastRun
@@ -1079,6 +1101,7 @@ func (r *ViewReducer) snapshotForEncodeLocked() *Checkpoint {
 		Usage:              r.usage,
 		CostUSD:            r.costUSD,
 		ListCostUSD:        r.listCost,
+		ShownCostUSD:       r.shownCost,
 		LifetimeUsage:      r.lifetime,
 		LifetimeCostUSD:    r.lifetimeCost,
 		Todos:              cloneTodos(r.todos),
@@ -1170,6 +1193,7 @@ func (r *ViewReducer) snapshotLockedMode(deep bool) *Checkpoint {
 		Usage:              r.usage,
 		CostUSD:            r.costUSD,
 		ListCostUSD:        r.listCost,
+		ShownCostUSD:       r.shownCost,
 		LifetimeUsage:      r.lifetime,
 		LifetimeCostUSD:    r.lifetimeCost,
 		Todos:              cloneTodos(r.todos),
@@ -1226,7 +1250,10 @@ func normalizeDanglingState(cp *Checkpoint) {
 				continue // 丢弃空壳块
 			}
 		case blockKindTool:
-			if b.Status == statusRunning {
+			// 进程任务（run_in_background）在**实时快照**里是合法的 running：工具调用
+			// 已经返回（不是悬空），进程还在跑。只在重启恢复（NormalizeForRestore）时
+			// 收敛成 abandoned —— 那时进程句柄已经没了。
+			if b.Status == statusRunning && !(b.Promoted && b.Process && b.TaskStatus == statusRunning) {
 				b.Status = statusDone
 				// 有 task 归属（promoted 后台任务）→ 重启语义 abandoned
 				if b.TaskID != "" {
@@ -1742,6 +1769,14 @@ func (r *ViewReducer) restore(cp *Checkpoint, takeOwnership bool) error {
 	r.costUSD = cp.CostUSD
 	r.lifetimeCost = cp.LifetimeCostUSD
 	r.listCost = cp.ListCostUSD
+	r.shownCost = cp.ShownCostUSD
+	if r.shownCost <= 0 {
+		// 旧 record（bridge 升级前写入，没有 shown_cost_usd）迁移：逐笔历史已不可得，
+		// 取实收/清单价的**较大者** —— 既不会把配额会话塌成那笔零星实收（本 bug 的现场），
+		// 也不会把真扣费会话抬到它实际付的钱之上。缺了这条，升级后第一次提交会把
+		// 前端按同一回退算出的读数覆盖成「只剩新调用」的 $0。
+		r.shownCost = math.Max(cp.CostUSD, cp.ListCostUSD)
+	}
 	r.todos = cloneTodos(cp.Todos)
 	r.ctxTokens = cp.CtxTokens
 	r.ctxTokensEst = cp.CtxTokensEstimated
@@ -2291,6 +2326,17 @@ func (r *ViewReducer) applyLLMStartLocked(e *events.LLMStart) {
 	r.turnStart[e.RunId] = ts
 }
 
+// shownCostOf 单笔调用的展示金额：真的扣了钱按实收，没扣钱按它值多少钱（清单价）。
+//
+// 单笔口径是重点：按**会话累计**求值（「累计实收 > 0 ? 累计实收 : 累计清单价」）会在中途
+// 换基准，读数倒退 —— 2026-12-14 报障（$23 清单价被一笔 $0.04 的失败轮顶掉）就是它。
+func shownCostOf(paid, list float64) float64 {
+	if paid > 0 {
+		return paid
+	}
+	return list
+}
+
 // applyLLMEndLocked 结算单次 LLM 调用：turn 指标、usage/cost、assistant 块终态。
 func (r *ViewReducer) applyLLMEndLocked(e *events.LLMEnd, meta EventMeta) {
 	r.flushChunkLocked()
@@ -2361,6 +2407,8 @@ func (r *ViewReducer) applyLLMEndLocked(e *events.LLMEnd, meta EventMeta) {
 		listCost = cost
 	}
 	r.listCost += listCost
+	// 展示值逐笔回落（见 Checkpoint.ShownCostUSD）：这笔扣了钱按实收、没扣钱按清单价。
+	r.shownCost += shownCostOf(cost, listCost)
 
 	turn := Turn{
 		Model: e.Model, Input: agg.Input, Output: agg.Output,
@@ -2514,6 +2562,18 @@ func (r *ViewReducer) applyLLMErrorLocked(e *events.LLMError, meta EventMeta) {
 	if e.Usage != nil && e.Usage.Cost.Total > 0 {
 		cost = costUsd(meta.Provider, e.Model, *e.Usage)
 	}
+	if e.Usage != nil {
+		// 清单价：失败轮**同样记账**（2026-12-14 用户口径「失败轮如果有计费肯定要记录」）。
+		// 此前只进实收、不进清单价，于是「这些 token 值多少」少掉每一次重试浪费，
+		// 刷新（hydrate）后清单价还会往回跳。旧数据没有 ListTotal → 本地折算值即清单价。
+		listCost := listCostUsd(*e.Usage)
+		if listCost <= 0 {
+			listCost = cost
+		}
+		r.listCost += listCost
+		// 展示值逐笔回落（见 Checkpoint.ShownCostUSD）：这笔没真扣钱就按清单价加。
+		r.shownCost += shownCostOf(cost, listCost)
+	}
 	if cost > 0 {
 		r.costUSD += cost
 		r.lifetimeCost += cost
@@ -2601,6 +2661,10 @@ func llmRetryText(e *events.LLMError) string {
 	}
 	if e.ErrorKind == "canceled" {
 		return "（LLM 请求已取消：" + failed + " 时被取消，未重试）" + e.Message
+	}
+	// 已产出内容后宿主**主动不重试**（2026-12）：这不是「重试耗尽」，也不能显示重试进度。
+	if e.PartialOutput {
+		return "（LLM 输出中断：已收到部分输出）" + e.Message
 	}
 	if !e.WillRetry {
 		// 上游模型服务瞬时不可用 + 重试耗尽：必须给出归因——否则用户会以为自己的请求
@@ -2853,6 +2917,9 @@ func (r *ViewReducer) applyToolResponseLocked(e *events.ToolResponse, meta Event
 					if e.IsError {
 						status = statusError
 					}
+					if it.Promoted && it.Process {
+						status = statusRunning // 进程还在跑：启动调用返回 ≠ 任务结束
+					}
 					it.Status = status
 					if it.RunID == "" {
 						it.RunID = e.RunId // 旧 record：工具项补归属
@@ -2911,6 +2978,11 @@ func (r *ViewReducer) applyToolResponseLocked(e *events.ToolResponse, meta Event
 		b.ErrorInfo = info
 		b.DurMs = durMs
 		b.Status = statusDone
+		if b.Promoted && b.Process && b.TaskID != "" && b.TaskStatus == statusRunning {
+			// 进程任务：启动调用返回 ≠ 进程结束。但进程可能在 tool_response 之前就退出
+			// （极短命令）：task_end 已先到 → 终态不能被这里复活。
+			b.Status = statusRunning
+		}
 		b.Diff = fileDiff(e.Diff)
 		b.Images = contentBlocks(e.Images)
 		// 编排型工具（codemode）的嵌套调用清单：与结果同一时刻定格（重放/恢复后清单不丢）
@@ -2921,7 +2993,9 @@ func (r *ViewReducer) applyToolResponseLocked(e *events.ToolResponse, meta Event
 		if e.Usage != nil && !e.Usage.IsZero() {
 			b.Usage = taskUsageFromCore(*e.Usage)
 		}
-		if b.Promoted && b.TaskID != "" {
+		if b.Promoted && b.TaskID != "" && !b.Process {
+			// 普通摘离任务：工具调用结束 = 任务结束（后续 TaskEnd 覆盖终态）。
+			// 进程任务：调用只是「启动成功」，必须等进程退出后的 TaskEnd。
 			b.TaskStatus = statusCompleted
 		}
 		if meta.Todos != nil {
@@ -2962,6 +3036,7 @@ func (r *ViewReducer) applyTaskPromotedLocked(e *events.TaskPromoted) {
 		b := r.blocks[i]
 		if b.Kind == blockKindTool && b.TaskID == e.TaskId {
 			b.Promoted = true
+			b.Process = e.Process
 			b.TaskStatus = statusRunning
 			r.blocks[i] = b
 			continue
@@ -2973,6 +3048,7 @@ func (r *ViewReducer) applyTaskPromotedLocked(e *events.TaskPromoted) {
 			for j := range items {
 				if items[j].Kind == agentItemTool && items[j].TaskID == e.TaskId {
 					items[j].Promoted = true
+					items[j].Process = e.Process
 					touched = true
 				}
 			}
@@ -3717,10 +3793,20 @@ func (r *ViewReducer) applyCompressEndLocked(e *events.CompressEnd, meta EventMe
 	// 子分支 return 之后，会话展示成本漏掉子 agent 的压缩轮（子卡片成本同时累加，
 	// 运行中近似；任务结束时被 TaskEnd 的权威值覆盖）。
 	compCost := 0.0
-	if e.Usage != nil && e.Usage.Cost.Total > 0 {
-		compCost = float64(e.Usage.Cost.Total) / 1e6
-		r.costUSD += compCost
-		r.lifetimeCost += compCost
+	if e.Usage != nil {
+		// 压缩轮的清单价同样要记：它不产生 llm_end，少这一笔会让「这些 token 值多少」
+		// 与实际用量对不上（订阅端点里清单价是唯一有效数字）。
+		compList := listCostUsd(*e.Usage)
+		if e.Usage.Cost.Total > 0 {
+			compCost = float64(e.Usage.Cost.Total) / 1e6
+			r.costUSD += compCost
+			r.lifetimeCost += compCost
+		}
+		if compList <= 0 {
+			compList = compCost
+		}
+		r.listCost += compList
+		r.shownCost += shownCostOf(compCost, compList)
 	}
 
 	if r.isSubRunLocked(runKey) {
@@ -3842,7 +3928,7 @@ func (r *ViewReducer) applyAskUserQuestionLocked(e *events.AskUserQuestion) {
 	}
 	pq := PendingQuestion{ID: e.Id, RunID: e.RunId, TimeoutMs: e.TimeoutMs, Ts: millis(ts)}
 	for _, it := range e.Questions {
-		item := PendingQuestionItem{ID: it.Id, Question: it.Question, Multi: it.Multi}
+		item := PendingQuestionItem{ID: it.Id, Question: it.Question, Multi: it.Multi, Kind: it.Kind, Spec: it.Spec}
 		for _, o := range it.Options {
 			item.Options = append(item.Options, PendingQuestionOption{Label: o.Label, Preview: o.Preview})
 		}
@@ -3974,6 +4060,8 @@ func (r *ViewReducer) clearLocked() {
 	// 展示 usage/cost 归零；lifetime 对账值保留（SDK state 仍累计）
 	r.usage = Usage{}
 	r.costUSD = 0
+	r.listCost = 0
+	r.shownCost = 0
 	// 清空上下文：不推「（上下文已清空）」文本，插一条 divider（横线）作上下文隔离；
 	// 内部 reason=clear 与 shutdown/abort 区分（UI 同款横线，无文本）。
 	r.blocks = []Block{{Kind: blockKindDivider, ID: r.nextBlockID(), DividerReason: "clear", Ts: nowMillis()}}
@@ -4551,6 +4639,11 @@ func clonePendingQuestions(in []PendingQuestion) []PendingQuestion {
 				ci := it
 				if len(it.Options) > 0 {
 					ci.Options = append([]PendingQuestionOption{}, it.Options...)
+				}
+				if len(it.Spec) > 0 {
+					// RawMessage 是切片：按值拷贝结构体仍共享底层数组，快照与 reducer
+					// 必须各持一份（同 Options 的理由）。
+					ci.Spec = append(json.RawMessage(nil), it.Spec...)
 				}
 				cq.Items[j] = ci
 			}

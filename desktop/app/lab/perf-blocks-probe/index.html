@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- S5 性能探针页：与 desktop/app/index.html 同一套皮肤（data-skin / data-theme 静态写死），
+     但只挂块层（BlockTree / RenderUiPanel / Markdown），不挂 Narrative/store ——
+     被量的是块渲染本身，少一层订阅就少一个噪声源。 -->
+<html lang="zh-CN" data-theme="ink" data-skin="runtime">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>perf blocks probe</title>
+  </head>
+  <body>
+    <!-- 五块挂载面（顺序即「谁在被量」的顺序）。宽度都写死：块层按**自身宽度**折列
+         （container query），窗口宽度会把这个判据变成噪声。 -->
+    <div id="mount-reps" style="width: 900px"></div>
+    <div id="stream-host-host" style="width: 900px"></div>
+    <div id="fence-host-host" style="width: 900px"></div>
+    <div id="theme-tree" style="width: 900px"></div>
+    <div id="narrow"></div>
+    <script type="module" src="./main.tsx"></script>
+  </body>
+</html>

@@ -101,7 +101,7 @@ const st = () => useAppStore.getState()
 
 await st().start()
 await sleep(200)
-console.log('start 后 active=%s workspace=%s calls=%s', st().activeSessionId, st().workspace, JSON.stringify(calls.map(c => c.type + ':' + c.sid)))
+console.log(`start 后 active=${st().activeSessionId} workspace=${st().workspace} calls=${JSON.stringify(calls.map(c => c.type + ':' + c.sid))}`)
 if (st().activeSessionId !== SID_A) throw new Error('A 未恢复：' + st().activeSessionId)
 // C 预先 hydrate（模拟之前打开过 C）
 hydrateCheckpoint(SID_C, { schema_version: 1, blocks: [{ kind: 'user', id: 101, text: 'C 历史', ts: 1 }], run_nodes: [], turns: [], usage: {} }, 1, { revision: 1, live: false })
@@ -118,7 +118,7 @@ if (st().activeSessionId !== SID_C) throw new Error('C 未激活')
 emit(F.held.cmd.id, { session_id: SID_B, sessions: list(), todos: [], live: false, ...checkpoint('B') }, F.held.ws)
 await sleep(100)
 const vb = st().views[SID_B]
-console.log('陈旧响应到达后 views[B]：blocks=%d revision=%s turns=%d', vb?.blocks.length, vb?.checkpointRevision, vb?.turns.length)
+console.log(`陈旧响应到达后 views[B]：blocks=${vb?.blocks.length} revision=${vb?.checkpointRevision} turns=${vb?.turns.length}`)
 // 用户再切回 B
 const midCalls = calls.filter((c) => c.type === 'new_session').length
 F.holdB = false // 第二次请求立即回完整 checkpoint
@@ -126,9 +126,8 @@ st().setActiveSession(SID_B)
 await sleep(60)
 const afterCalls = calls.filter((c) => c.type === 'new_session').length
 const v2 = st().views[SID_B]
-console.log('切回 B 后：又发 new_session=%s blocks=%d turns=%d（完整历史应为 4 块 / 2 轮）',
-  afterCalls > midCalls, v2?.blocks.length, v2?.turns.length)
-console.log('  → 结论：%s', afterCalls > midCalls && v2?.hydrated === true && v2?.blocks.length === 4
+console.log(`切回 B 后：又发 new_session=${afterCalls > midCalls} blocks=${v2?.blocks.length} turns=${v2?.turns.length}（完整历史应为 4 块 / 2 轮）`)
+console.log(`  → 结论：${afterCalls > midCalls && v2?.hydrated === true && v2?.blocks.length === 4
   ? '已修：陈旧尾部 hydrated=false → 切回重新请求并完整落地（4 块 / 2 轮）'
-  : '仍未修：切回没有重新请求或历史不完整')
+  : '仍未修：切回没有重新请求或历史不完整'}`)
 process.exit(0)

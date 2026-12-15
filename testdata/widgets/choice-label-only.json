@@ -1,0 +1,16 @@
+{
+  "name": "choice：两个选项都没有 id（§3.1 从 v1 options 归一化出来的形态）",
+  "target": "component",
+  "expect": "accept",
+  "why": "选项 id 可选、label 必填：没有 id 时回传由渲染层用下标字符串补 option，校验器不编 id",
+  "payload": {
+    "kind": "choice",
+    "question": "用哪个方案？",
+    "spec": {
+      "options": [
+        { "label": "方案 A" },
+        { "label": "方案 B" }
+      ]
+    }
+  }
+}

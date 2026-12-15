@@ -1,0 +1,22 @@
+{
+  "name": "Table 缺 cols → props_invalid",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "cols 是表的骨架（行按 cols 顺序铺）；缺了它连表头都没有，绝不能靠猜列名",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Table",
+        {
+          "rows": [
+            [
+              "a",
+              "b"
+            ]
+          ]
+        }
+      ]
+    ]
+  }
+}

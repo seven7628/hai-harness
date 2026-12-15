@@ -5,7 +5,7 @@
 // 用户 2026-11：run1 交了卷、异步任务回执到达、run2 起新盒子 —— 结果上一段的正文被收进
 // Worked 盒子里（看不见），产出卡与轮尾账整块消失。
 // 用法：LAB_URL=http://localhost:5288/ node lab/probe-two-run.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))

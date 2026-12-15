@@ -1,0 +1,45 @@
+{
+  "name": "Table.cols 只写 label（一元组）→ accept（key 可选，W15-S3）",
+  "expect": "accept",
+  "why": "key 在渲染/排序/筛选里零消费者，每张表为它白付 ~9 token；现在 key 可选（`[label]` 或 `[key,label]`），客户端补 `key ?? String(index)`。两元组继续收（向后兼容）",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Card",
+        {
+          "title": "只写 label 的表"
+        },
+        [
+          "Table",
+          {
+            "cols": [
+              [
+                "时间"
+              ],
+              [
+                "级别"
+              ],
+              [
+                "信息"
+              ]
+            ],
+            "rows": [
+              [
+                "09:12",
+                "ERROR",
+                "timeout"
+              ],
+              [
+                "09:13",
+                "INFO",
+                "retry ok"
+              ]
+            ],
+            "sortable": true
+          }
+        ]
+      ]
+    ]
+  }
+}

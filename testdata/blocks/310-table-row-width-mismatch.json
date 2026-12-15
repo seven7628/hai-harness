@@ -1,0 +1,41 @@
+{
+  "name": "Table 的行宽与 cols 不一致 → props_invalid",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "行按 cols 顺序铺：短一行会让整张表错位（读者把 P95 读成 QPS），屏幕上看不出是数据错还是渲染错",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Table",
+        {
+          "cols": [
+            [
+              "a",
+              "A"
+            ],
+            [
+              "b",
+              "B"
+            ],
+            [
+              "c",
+              "C"
+            ]
+          ],
+          "rows": [
+            [
+              "1",
+              "2"
+            ],
+            [
+              "3",
+              "4",
+              "5"
+            ]
+          ]
+        }
+      ]
+    ]
+  }
+}

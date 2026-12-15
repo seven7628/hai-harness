@@ -1,0 +1,49 @@
+{
+  "name": "正常树：Card[Row[KeyValue, Alert]]（S1 的主形态）",
+  "expect": "accept",
+  "why": "S1 的标准写法：容器 + 吃数据的叶子 + 字符串正文，令牌最少的一档",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Card",
+        {
+          "title": "今日概况",
+          "subtitle": "近 24 小时"
+        },
+        [
+          "Row",
+          {
+            "gap": "m"
+          },
+          [
+            "KeyValue",
+            {
+              "items": [
+                [
+                  "QPS",
+                  "6.2k"
+                ],
+                [
+                  "命中率",
+                  "85%"
+                ],
+                [
+                  "P95",
+                  "42ms"
+                ]
+              ]
+            }
+          ],
+          [
+            "Alert",
+            {
+              "level": "warn"
+            },
+            "缓存命中率比昨天下降 4%"
+          ]
+        ]
+      ]
+    ]
+  }
+}

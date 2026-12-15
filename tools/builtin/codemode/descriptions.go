@@ -124,7 +124,7 @@ many separate tool calls.
 Use this mainly for tools that are NOT in your tool list - e.g. MCP server tools: call
 searchTools(query), then call them. Built-in tools (bash, read_file, grep, todo_*) are
 called directly, never through a script - a single call only adds a process spawn and
-returns JSON instead of text. Scripts are for loops, concurrency, filtering large results.
+returns JSON instead of text.
 
 Pass raw JavaScript source - not JSON, not a quoted string, not a markdown code fence.
 Top-level "await" and "return" work, and the value you return becomes this tool's result.
@@ -156,10 +156,10 @@ Helpers:
   256 KiB of JSON and the whole store to 1 MiB; exceeding either fails the call. Use
   store(key, undefined) to delete a key. Writes are kept only when the script finishes
   successfully - a failed script discards all of its writes.
-- await searchTools(query) and await describeTool(name) find tools not listed below
-  (searchTools takes {limit, namespace, exact}). Hits carry both "name" and
+- await searchTools(query) and await describeTool(name) find tools not listed below.
+  query is a string, opts go 2nd: {limit, namespace, exact}. Hits carry both "name" and
   "canonical_name"; either works in tools[...]. Both are async - an un-awaited call just
-  hands you a Promise.
+  hands you a Promise; describeTool also returns the parameter JSON Schema.
 
 Isolation: the script runs in its own process with an allowlisted environment and enforced
 quotas (memory, wall clock, output size); tools.* is the supported way out.`
@@ -829,7 +829,9 @@ func renderServerHints(callable []CatalogTool, deferred map[string]bool) string 
 // renderServerHintsMCP 原样的 MCP 那句（拆出来只为让插件那句能共用同一份列举逻辑）。
 func renderServerHintsMCP(names []string, byNS map[string][]string) string {
 	var b strings.Builder
-	b.WriteString("Connected MCP servers (their tools are not in your tool list): ")
+	// 不写 "Connected"：会话内 server 掉线后工具仍以 deferred 注册着，描述是字节稳定的
+	// （前缀缓存），声称连接状态就是一句会过期的断言。
+	b.WriteString("MCP servers registered in this session (their tools are not in your tool list): ")
 	for i, ns := range names {
 		if i >= serverHintMaxServers {
 			b.WriteString("…")

@@ -183,7 +183,9 @@ export const AgentSessionView = memo(function AgentSessionView({ focus }: { focu
   const currentRunId = card?.runId ?? node.runId
   const currentTaskId = card?.taskId ?? node.taskId
   const currentStartedAt = card?.spawnedAt ?? node.startedAt
-  const canStop = Boolean(currentTaskId) && running
+  // 进程任务（run_in_background）没有可取消的执行 ctx：停止入口由工具侧 kill pid 负责，
+  // 任务树不画一个按不动的停止按钮。
+  const canStop = Boolean(currentTaskId) && running && !node.process
   const usage = card?.usage
   const trimmed = cards.reduce((n, c) => n + (c.itemsTrimmed ?? 0), 0)
   // 「还有更早」的判据：**有 task_id 就有 journal** —— 续跑轮的卡片 items 非空、trimmed=0，
@@ -294,6 +296,10 @@ export const AgentSessionView = memo(function AgentSessionView({ focus }: { focu
       /* 转录身份：子 agent 的 run_id（后台任务节点退化为 task_id）。滚动容器按它重建 ——
          从 A 切到 B 是新的一段转录，不是同一段滚到别处。 */
       sourceKey={currentRunId ?? currentTaskId ?? node.id}
+      /* 子 agent 转录里的 ```hai-ui 组件**只读**（协议 §10）：动作丢弃，组件显示「只读」。
+         别的表面可以靠推导拿到 false，这一条不靠：它是「唯一可交互表面 = 主会话」的
+         主要边界，显式写在这里，改错了 review 一眼能看见。 */
+      widgetInteractive={false}
     />
   )
 })

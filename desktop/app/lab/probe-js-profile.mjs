@@ -4,7 +4,7 @@
 // 直接回答「65ms 的 JS 是谁干的」。
 //
 // 用法：node lab/probe-js-profile.mjs <blocks.json> [url] [events]
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 

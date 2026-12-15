@@ -22,7 +22,7 @@ ESM 面板跑在应用页面里，只有 `host.command` 一条通道，没有 sh
 1. 跑 `interest-card-cli`（子进程）拿 `list` / `data metrics` / `review status`；
 2. 每天把运营数据落一份快照 —— CLI 只保留 181 天，不落盘就没法做「这版上线后比上一版好多少」。
 
-所以用 `web` + `web.start`（和 `templates/surface-insights`、`lens` 同一形态）：宿主在第一次
+所以用 `web` + `web.start`（和 `desktop/vendor/builtin-surfaces/context-insights`、`lens` 同一形态）：宿主在第一次
 打开标签时 `spawn node server.mjs`，服务只监听 `127.0.0.1:5403`。manifest 不声明任何宿主
 命令，`commands` / `data` 都是空数组 —— 最小能力面。
 

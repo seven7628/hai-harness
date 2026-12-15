@@ -1,0 +1,1004 @@
+/* blocks.css —— UI 积木（块树）的样式：S2 的 16 个只读原语（含 Table/Tabs/Progress 与 KPI 指标组）。
+ * 预设没有样式：它们在规范化阶段展开成原语（外观完全由这里的原语决定）。
+ *
+ * 纪律（AGENTS.md §3）：
+ *   · **只用设计 token**：卡面 --paper-2 · 凹陷/徽标底 --paper-3 · 正文 --ink · 说明 --ink-3
+ *     描边 --ink-line · 强调 --cinnabar · 状态 --bamboo/--ochre/--crimson · 焦点 --focus-ring
+ *     **不用** legacy 别名（--bg/--surface/--border/--text…）：那是待迁移的那一层。
+ *   · 圆角三档：8px（行/输入）10px（块）12px（容器）。
+ *   · 动效统一 --ease，140–180ms；`:focus-visible` 必须有可见轮廓。
+ *   · 颜色不是唯一编码：Badge/Alert 的文案里就写着状态，点只是补充。
+ *
+ * 窄容器折列（§8）：按**自身宽度**判，不按窗口宽度 —— 右栏拉宽时中栏变窄而窗口还很大，
+ * 媒体查询会误判成「还有地方」。做法与 .composer-strip 的 container query 一致。
+ */
+
+.blk-tree {
+  /* 容器查询宿主：Row 的折列阈值只看这块界面真正剩下多少宽度（阈值只在这里改）。 */
+  container: blk / inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+/* ── 布局 ─────────────────────────────────────────────────────────────── */
+
+.blk-stack,
+.blk-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.blk-stack[data-gap='s'],
+.blk-col[data-gap='s'] {
+  gap: 6px;
+}
+.blk-stack[data-gap='m'],
+.blk-col[data-gap='m'] {
+  gap: 10px;
+}
+.blk-stack[data-gap='l'],
+.blk-col[data-gap='l'] {
+  gap: 16px;
+}
+
+.blk-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  min-width: 0;
+}
+.blk-row[data-gap='s'] {
+  gap: 6px;
+}
+.blk-row[data-gap='m'] {
+  gap: 10px;
+}
+.blk-row[data-gap='l'] {
+  gap: 16px;
+}
+/* 并排的每一项等宽、可压缩：不写 min-width:0 时长单词会把整行顶宽（横滚条）。 */
+.blk-row > * {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* 窄容器（≤560px）：Row 折成列。阈值只在这里改。 */
+@container blk (max-width: 560px) {
+  .blk-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .blk-row > * {
+    flex: 1 1 auto;
+  }
+}
+
+/* ── Card ─────────────────────────────────────────────────────────────── */
+
+.blk-card {
+  background: var(--paper-2);
+  border: 1px solid var(--ink-line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  min-width: 0;
+}
+
+.blk-card-hd {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.blk-card-title {
+  font-weight: 600;
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.blk-card-sub {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+/* ── 内容 ─────────────────────────────────────────────────────────────── */
+
+.blk-text {
+  min-width: 0;
+  white-space: pre-wrap;
+}
+
+/* 正文里的 markdown 段落沿用转录排版（.md 自带外边距），只收掉首尾多出来的那一档。 */
+.blk-text .md > :first-child,
+.blk-alert-b .md > :first-child {
+  margin-top: 0;
+}
+.blk-text .md > :last-child,
+.blk-alert-b .md > :last-child {
+  margin-bottom: 0;
+}
+
+.blk-h {
+  margin: 0;
+  font-weight: 600;
+  color: var(--ink);
+  font-size: 13px;
+  letter-spacing: 0.01em;
+}
+
+.blk-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--ink-line);
+  background: var(--paper-3);
+  color: var(--ink-2);
+  font-size: 12px;
+  white-space: nowrap;
+  /* 审计 F5：徽标是 flex 子项时默认 `align-items:stretch`，被拉成整列宽的长条
+     （实测 342×22.6px @1200、494×22.6px @560 —— 一枚 4 字徽标占了整列，读起来像输入框）。
+     徽标的宽度就是**内容**的宽度：既不参与行/列的伸缩，也不吃 stretch。 */
+  align-self: flex-start;
+  width: fit-content;
+  flex: 0 0 auto;
+}
+/* 状态色只当**补充**：文案本身已经说明了状态（颜色不是唯一编码）。
+ *
+ * 但文字色**不能直接用状态色**（审计 F6）：`--bamboo/#0d9b74`、`--ochre/#b47500`、
+ * `--crimson/#dc3552` 是为描边/圆点/大图标选的，压在浅色 `--paper-3/#f0efec` 上只有
+ * 3.07 / 3.33 / 3.91:1（12px 正文要 ≥4.5）。把状态色与正文色混 62% 再当文字色：
+ * 浅色下同色相更深、深色下更亮，同一个公式两种主题都够（实测见 e2e:skin-blocks 的 F6 组）。
+ * 描边仍是纯状态色 —— 色相没有丢，只是不再拿它当小字。 */
+.blk-badge[data-tone='accent'] {
+  color: color-mix(in srgb, var(--cinnabar) 62%, var(--ink));
+  border-color: color-mix(in srgb, var(--cinnabar) 40%, var(--ink-line));
+}
+.blk-badge[data-tone='success'] {
+  color: color-mix(in srgb, var(--bamboo) 62%, var(--ink));
+  border-color: color-mix(in srgb, var(--bamboo) 40%, var(--ink-line));
+}
+.blk-badge[data-tone='warning'] {
+  color: color-mix(in srgb, var(--ochre) 62%, var(--ink));
+  border-color: color-mix(in srgb, var(--ochre) 40%, var(--ink-line));
+}
+.blk-badge[data-tone='danger'] {
+  color: color-mix(in srgb, var(--crimson) 62%, var(--ink));
+  border-color: color-mix(in srgb, var(--crimson) 40%, var(--ink-line));
+}
+
+.blk-hr {
+  width: 100%;
+  height: 0;
+  margin: 2px 0;
+  border: 0;
+  border-top: 1px solid var(--ink-line);
+}
+
+.blk-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  min-width: 0;
+}
+
+.blk-kv-row {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 3px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--ink-line) 60%, transparent);
+}
+.blk-kv-row:last-child {
+  border-bottom: 0;
+}
+
+.blk-kv-k {
+  flex: 0 0 auto;
+  min-width: 5.5em;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.blk-kv-v {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* ── Alert ────────────────────────────────────────────────────────────── */
+
+.blk-alert {
+  border: 1px solid var(--ink-line);
+  border-left-width: 3px;
+  border-radius: 10px;
+  padding: 9px 12px;
+  background: var(--paper-2);
+  min-width: 0;
+}
+.blk-alert[data-level='info'] {
+  border-left-color: var(--indigo);
+}
+.blk-alert[data-level='warn'] {
+  border-left-color: var(--ochre);
+  background: color-mix(in srgb, var(--ochre) 8%, var(--paper-2));
+}
+.blk-alert[data-level='error'] {
+  border-left-color: var(--crimson);
+  background: color-mix(in srgb, var(--crimson) 8%, var(--paper-2));
+}
+
+.blk-alert-t {
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+
+.blk-alert-b {
+  color: var(--ink-2);
+}
+
+/* ── 降级（§8） ───────────────────────────────────────────────────────── */
+
+/* 未知类型：details + chip + 原始 payload（绝不空白）。 */
+.blk-unsupported {
+  border: 1px dashed var(--ink-line-2);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--paper-3);
+}
+
+.blk-unsupported > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  border-radius: 8px;
+  transition: color 160ms var(--ease);
+}
+.blk-unsupported > summary::-webkit-details-marker {
+  display: none;
+}
+.blk-unsupported > summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.blk-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ochre) 45%, var(--ink-line));
+  background: var(--paper-2);
+  /* 与 .blk-badge 同一条（审计 F6）：浅色下 --ochre 直接当文字只有 3.67:1。 */
+  color: color-mix(in srgb, var(--ochre) 62%, var(--ink));
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.blk-chip-hint {
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.blk-raw {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--paper);
+  border: 1px solid var(--ink-line);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* props 非法：该块降级为纯文本，兄弟块照常渲染。 */
+.blk-fallback {
+  border-left: 3px solid var(--ink-line-2);
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--paper-3);
+  min-width: 0;
+}
+.blk-fallback-text {
+  margin: 0;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.blk-fallback-note {
+  margin: 2px 0 0;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+/* ── render_ui 面板（转录里的就地渲染） ─────────────────────────────────── */
+
+.ru {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+  min-width: 0;
+}
+
+/* 只读面 / 结构坏了：代码块 + 一行原因（不假装渲染成功）。 */
+.ru-note {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.ru-note-err {
+  /* 12px 的 crimson 只有 3.91:1（同 F6 的口径）；错误**语义**仍由文案承担。 */
+  color: color-mix(in srgb, var(--crimson) 62%, var(--ink));
+}
+/* ═══════════════════════════════════════════════════════════════════════════
+ * S2：Table / List / Code / Image / Tabs / Progress
+ *
+ * 仍然只用设计 token；圆角三档（8 行/输入 · 10 块 · 12 容器）；焦点环 --focus-ring；
+ * 状态色只在状态上。整块宽度由容器决定，表格自己横向滚动（不撑破中栏）。
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/* 视觉隐藏但仍在无障碍树里（表格没有 caption 时的兜底名）。 */
+.blk-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ── Table ─────────────────────────────────────────────────────────────── */
+
+.blk-table-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.blk-table-tools {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.blk-filter {
+  flex: 0 1 240px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--ink-line);
+  border-radius: 8px;
+  background: var(--paper-3);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  transition: border-color 150ms var(--ease);
+}
+.blk-filter::placeholder {
+  color: var(--ink-3);
+}
+.blk-filter:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: transparent;
+}
+
+.blk-table-scroll {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.blk-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  min-width: 0;
+}
+
+.blk-table-cap {
+  caption-side: top;
+  text-align: left;
+  padding: 0 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.blk-table th,
+.blk-table td {
+  border-bottom: 1px solid color-mix(in srgb, var(--ink-line) 70%, transparent);
+  padding: 5px 8px;
+  text-align: left;
+  vertical-align: top;
+  white-space: nowrap;
+}
+
+.blk-table th {
+  color: var(--ink-3);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.blk-th-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  border-radius: 8px;
+}
+.blk-th-btn:hover {
+  color: var(--ink);
+}
+.blk-th-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.blk-th-btn[data-active='true'] {
+  color: var(--ink);
+}
+
+.blk-th-dir {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.blk-th-btn[data-active='true'] .blk-th-dir {
+  color: var(--cinnabar);
+}
+
+.blk-table-empty {
+  color: var(--ink-3);
+  font-size: 12px;
+  padding: 10px 8px;
+}
+
+.blk-table-pager {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.blk-page-btn {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--ink-line);
+  border-radius: 8px;
+  background: var(--paper-3);
+  color: var(--ink-2);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 150ms var(--ease), color 150ms var(--ease);
+}
+.blk-page-btn:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--ink-line-2);
+}
+.blk-page-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.blk-page-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.blk-page-total {
+  margin-left: auto;
+}
+
+/* ── List ──────────────────────────────────────────────────────────────── */
+
+.blk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding-left: 1.25em;
+  min-width: 0;
+}
+.blk-list > .blk-li {
+  min-width: 0;
+}
+.blk-li-t {
+  color: var(--ink);
+}
+.blk-li-d {
+  margin-left: 8px;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+/* ── Code（复用 markdown 的 .codeblock，只收外层间距）────────────────────── */
+
+.blk-code {
+  min-width: 0;
+}
+.blk-code .codeblock {
+  margin: 0;
+}
+
+/* ── Image ─────────────────────────────────────────────────────────────── */
+
+.blk-img {
+  display: block;
+  min-width: 0;
+}
+.blk-img img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+  border: 1px solid var(--ink-line);
+  background: var(--paper-3);
+}
+
+/* ── Tabs（本地切换态；不持久、不回传）──────────────────────────────────── */
+
+.blk-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.blk-tablist {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--ink-line);
+  padding-bottom: 6px;
+}
+
+.blk-tab {
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: color 150ms var(--ease), border-color 150ms var(--ease), background-color 150ms var(--ease);
+}
+.blk-tab:hover {
+  color: var(--ink);
+  background: var(--paper-3);
+}
+.blk-tab[data-active='true'] {
+  color: var(--cinnabar);
+  border-color: color-mix(in srgb, var(--cinnabar) 40%, var(--ink-line));
+  background: var(--paper-2);
+}
+.blk-tab:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.blk-tabpanes {
+  min-width: 0;
+}
+.blk-tabwrap {
+  min-width: 0;
+}
+.blk-tabwrap[hidden],
+.blk-tabpane[hidden] {
+  display: none;
+}
+.blk-tabpane {
+  min-width: 0;
+}
+
+/* ── Progress ──────────────────────────────────────────────────────────── */
+
+.blk-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.blk-progress-hd {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.blk-progress-label {
+  color: var(--ink-2);
+}
+
+.blk-progress-val {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.blk-progress-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--paper-3);
+  border: 1px solid var(--ink-line);
+  overflow: hidden;
+}
+
+.blk-progress-fill {
+  /* 宽度由 `--v`（0-100 的整数，来自 data-value 那一份值）算出来 —— 组件里不写
+   * `style={{width}}`（AGENTS.md §3：布局属于 CSS）。`--v` 缺失时退化成 0，
+   * 不会画出一根撑满的假进度条。 */
+  width: calc(var(--v, 0) * 1%);
+  height: 100%;
+  border-radius: 999px;
+  background: var(--cinnabar-2);
+  transition: width 180ms var(--ease);
+}
+/* ── KeyValue layout=grid：横向指标组（`KpiCard` 展开成它）─────────────────
+ * 设计输入（2026-12，审计截图「4 行竖排像设置页」）：2-4 列、数值 20-22px `--ink`、
+ * label 12px `--ink-3`、**不画行分隔线**；≤560px（container query）折成 2 列。
+ * grid 的列数由 `minmax(22%, 1fr)` 决定：一行最多 4 列（100/22 = 4），项少时 auto-fit
+ * 收起空轨道（3 项 = 3 列铺满），所以「2-4 列」不需要按项数写分支。
+ */
+.blk-kv[data-layout='grid'] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(22%, 1fr));
+  gap: 14px 16px;
+}
+
+.blk-kv[data-layout='grid'] .blk-kv-row {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 0;
+  border-bottom: 0;
+}
+
+.blk-kv[data-layout='grid'] .blk-kv-k {
+  min-width: 0;
+  font-size: 12px;
+  /* 标签是「这个数是什么」，不是装饰（审计 §2.2 ②）：--ink-3 在浅色只有 5.07:1、
+     余量 0.57；--ink-2 是 7.09 / 8.79:1。逐行 KeyValue 保持 --ink-3（那是属性表，密度优先）。 */
+  color: var(--ink-2);
+}
+
+.blk-kv[data-layout='grid'] .blk-kv-v {
+  flex: 0 0 auto;
+  font-size: 21px;
+  line-height: 1.2;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+/* 窄容器：2 列（阈值与 Row 折列同一处：.blk-tree 的 container query）。 */
+@container blk (max-width: 560px) {
+  .blk-kv[data-layout='grid'] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+/* ═══════════════════════════════════════════════════════════════════════════
+   S3：8 个交互原语（Button/Input/Textarea/Select/Checkbox/Radio/Slider/Switch）
+
+   三条设计纪律（AGENTS.md §3）：
+   · **只用 design token**：颜色/圆角/动效全部取 `--paper-*` `--ink-*` `--accent-solid`
+     `--focus-ring` `--radius` `--ease`；本段没有一个字面色值（主题切换自动跟随）。
+   · **焦点必须可见**：`:focus-visible` 用 `--focus-ring` 的双层轮廓（外圈 2px + 内侧
+     1px 的 paper 垫），在深色卡面上也看得见 —— 键盘用户靠它知道「我现在在哪」。
+   · **disabled ≠ 只是变灰**：`cursor: not-allowed` + 明确的低对比 + 去掉 hover/active
+     位移。只读面（`interactive=false`）的控件就该看起来「点不动」，而不是「点了没反应」。
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ── 交互原语的块根（a11y 的展开点 + disabled 的样式锚点）────────────────────
+ * 块根刻意无角色（`data-a11y="none"`）：语义在控件自己身上（原生 button、role=slider…）。
+ * 一层 flex 列：输入类撑满，按钮靠左（与设计系统「主 CTA 实心、次按钮 ghost」一致）。
+ */
+.blk-ctl {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.blk-ctl > .blk-btn {
+  align-self: flex-start;
+}
+
+/* ── 共用：字段（label + 控件） ─────────────────────────────────────────────── */
+.blk-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.blk-field-label {
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+  cursor: default;
+}
+
+.blk-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: var(--radius);
+  background: var(--paper-3);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.4;
+  transition:
+    border-color 140ms var(--ease),
+    background-color 140ms var(--ease);
+}
+
+.blk-input::placeholder {
+  color: var(--ink-3);
+}
+
+.blk-input:hover:not(:disabled) {
+  border-color: var(--ink-3);
+}
+
+.blk-input:focus-visible,
+.blk-check-input:focus-visible,
+.blk-radio-input:focus-visible,
+.blk-btn:focus-visible,
+.blk-switch:focus-visible,
+.blk-slider:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.blk-input:disabled,
+.blk-check-input:disabled,
+.blk-radio-input:disabled,
+.blk-btn:disabled,
+.blk-switch:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.blk-textarea {
+  resize: vertical;
+  min-height: 56px;
+}
+
+.blk-select {
+  appearance: none;
+  padding-right: 26px;
+  /* 下拉箭头用 CSS 画（不引图片、不写内联 style）：同一套 token 双主题都可见。 */
+  background-image: linear-gradient(45deg, transparent 50%, var(--ink-3) 50%),
+    linear-gradient(135deg, var(--ink-3) 50%, transparent 50%);
+  background-position:
+    calc(100% - 15px) calc(50% + 1px),
+    calc(100% - 10px) calc(50% + 1px);
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+
+/* ── Button ────────────────────────────────────────────────────────────────── */
+.blk-btn {
+  padding: 7px 14px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: var(--radius);
+  background: var(--paper-3);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+  transition:
+    background-color 140ms var(--ease),
+    border-color 140ms var(--ease),
+    transform 140ms var(--ease);
+}
+
+.blk-btn:hover:not(:disabled) {
+  border-color: var(--ink-3);
+  background: var(--paper-2);
+}
+
+.blk-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* 实心主按钮：白字必须压在 `--accent-solid` 上（AGENTS.md §3 第二条）。 */
+.blk-btn[data-variant='primary'] {
+  border-color: transparent;
+  background: var(--accent-solid);
+  color: #fff;
+}
+
+.blk-btn[data-variant='primary']:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.blk-btn[data-variant='danger'] {
+  border-color: var(--crimson);
+  background: transparent;
+  color: var(--crimson);
+}
+
+.blk-btn[data-variant='danger']:hover:not(:disabled) {
+  background: var(--paper-3);
+}
+
+/* 只读面：明确「不可点」的光标（disabled 时默认是 default/not-allowed，这里统一口径）。 */
+.blk-btn:disabled {
+  cursor: not-allowed;
+  transform: none;
+}
+
+/* ── Checkbox / Radio / Switch ────────────────────────────────────────────── */
+.blk-check,
+.blk-radio-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.blk-check:has(.blk-check-input:disabled),
+.blk-radio-opt:has(.blk-radio-input:disabled) {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.blk-check-input,
+.blk-radio-input {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent-solid); /* 原生勾选/圆点的填充色：一处 token */
+}
+
+.blk-radio {
+  min-width: 0;
+}
+
+.blk-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.blk-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.blk-switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--ink-line-2);
+  border-radius: 999px;
+  background: var(--paper-3);
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--ease),
+    border-color 160ms var(--ease);
+}
+
+.blk-switch[data-on='1'] {
+  border-color: transparent;
+  background: var(--accent-solid);
+}
+
+.blk-switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--ink-3);
+  transition:
+    transform 160ms var(--ease),
+    background-color 160ms var(--ease);
+}
+
+.blk-switch[data-on='1'] .blk-switch-knob {
+  transform: translateX(14px);
+  background: #fff;
+}
+
+.blk-switch-label {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  color: var(--ink);
+}
+
+/* ── Slider ───────────────────────────────────────────────────────────────── */
+.blk-slider-hd {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.blk-slider-out {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.blk-slider {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--accent-solid);
+}
+
+.blk-slider:disabled {
+  cursor: not-allowed;
+}
+/* ── 流式：尾部骨架（S5） ────────────────────────────────────────────────
+ * 未闭合的尾部**一个块**（不是每个 token 一个占位）：读者看到的语义是「这一棵还没画完」，
+ * 而不是「有二十个块在排队」。与 `::hai-ui` 的 .w-skeleton 同一形态（虚线 + --paper-2），
+ * 所以两条通道的等待态在屏幕上是同一个东西 —— 读者不用学第二套语言。
+ * 只在流式态出现；落定后由终态渲染整棵树，这块骨架随之消失。 */
+.blk-skeleton {
+  margin-top: 8px;
+  padding: 12px 14px;
+  min-height: 56px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--paper-2);
+  border: 1px dashed var(--ink-line);
+  border-radius: var(--radius);
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.blk-skeleton-hint {
+  color: var(--ink-3);
+  font-size: 11px;
+}

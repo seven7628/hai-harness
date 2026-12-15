@@ -11,7 +11,7 @@
 //       FP_OUT=/tmp/fp-after.json  node lab/probe-dom-fingerprint.mjs
 //       diff <(...) <(...)  —— 两次必须完全一致
 import { readFileSync, writeFileSync } from 'node:fs'
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const CP_PATH = process.env.CP_PATH || '/tmp/real-cp-settled.json'

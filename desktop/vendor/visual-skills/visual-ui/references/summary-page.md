@@ -128,8 +128,9 @@ sequence does not change.
 
 ## Rules
 
-- **The first screen must stand alone.** Title, verdict, and the strongest evidence above ~560 px.
-  Everything after it is support, not the point.
+- **The first screen must stand alone.** Title, verdict, and the strongest evidence land above the
+  fold — the frame grows with the content, so "below the fold" is whatever the reader has to scroll
+  past to reach the point. Everything after it is support, not the point.
 - **One idea per section.** A heading followed by three paragraphs of prose means the section should
   have been Markdown; each section should own one artifact from the table above.
 - **Do not restate the page outside the block.** One lead-in sentence, then the page; after it at

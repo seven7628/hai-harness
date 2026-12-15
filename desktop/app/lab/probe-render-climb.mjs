@@ -10,7 +10,7 @@
 // 另外每轮都读 __mdCache.stats()：缓存条目数是 0 ⇒ markdown 每次都重解析。
 //
 // 用法：node lab/probe-render-climb.mjs <blocks.json> [url]
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 

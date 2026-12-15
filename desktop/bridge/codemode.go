@@ -25,8 +25,8 @@ package main
 //
 // 其余工具**全部**对模型隐藏、只能经脚本触达；外侧工具反过来也**脚本不可达**（不进目录、
 // searchTools / describeTool 也找不到）—— 两侧互斥，同一份 schema 不会被注入两遍。
-// 出厂外层名单见 defaultCodemodeOuterTools()（18 个名字：文件/命令/子智能体/会话状态；
-// 视觉工具已移除）。
+// 出厂外层名单见 defaultCodemodeOuterTools()（20 个名字：文件/命令/交互（ask_user、
+// render_ui、ui_catalog）/子智能体/会话状态；视觉工具已移除）。
 //
 // 项目 / Hub / 插件虚拟项目**同一口径**（2026-12 用户决定）：都只注册 only。
 // 旧 mode:"on" 仅为兼容保留在 codemode 包内（MCP/工具层测试用），桥不再选择它。
@@ -90,7 +90,7 @@ type codemodeSettings struct {
 	ScriptTimeout time.Duration
 }
 
-// defaultCodemodeOuterTools mode:"only" 的出厂外侧名单（18 个名字；未注册的静默忽略）。
+// defaultCodemodeOuterTools mode:"only" 的出厂外侧名单（20 个名字；未注册的静默忽略）。
 //
 // 判据（改动前先读，它决定了「哪些工具不该被包进脚本」）：
 //
@@ -101,9 +101,13 @@ type codemodeSettings struct {
 // 逐族理由：
 //   - 文件/命令 6：B（单步高频）；bash 自己的描述就写着「别把单条命令包进
 //     codemode 脚本」；read_file 另有 A①（读图）。
-//   - ask_user / todo_* / load_skill：A②④（HITL；base.go 与技能清单直接点名；todo 快照
-//     按轮注入）。agent_* + TaskList/TaskOutput + subagent_explore：A④⑤（异步、结果回传、
-//     Prompt 点名）。
+//   - ask_user / render_ui / ui_catalog / todo_* / load_skill：A②④（HITL；base.go 与技能清单直接点名；
+//     todo 快照按轮注入）。render_ui 是**宿主交互**：块树靠 tool_use 事件上屏，而脚本里的
+//     嵌套调用刻意不发工具事件（tools/nested.go）—— 包进脚本 = 校验成功、模型以为画了、
+//     读者什么也看不到（2026-12 复核 B2）。它与 ask_user 同一类，必须留外侧。
+//     ui_catalog 是同一个模型的**发现**入口（它不渲染，所以没有「假成功」问题）：留在外侧的
+//     理由是一致性与可发现性 —— 「我该写什么类型」那一刻模型要能看到它，而不是先去写脚本。
+//     agent_* + TaskList/TaskOutput + subagent_explore：A④⑤（异步、结果回传、Prompt 点名）。
 //   - computer 的语义操作（snapshot/press/…）是 act 循环，进内侧；看图工具
 //     （computer_screenshot）已移除（2026-12：用户确认无用，视觉校验走产物/文件图片）。
 //   - git_worktree：A③（切会话 cwd，后续每条命令都受影响）。
@@ -125,7 +129,7 @@ func defaultCodemodeOuterTools() []string {
 		// 手：文件/命令/执行通道
 		"read_file", "write_file", "edit_file", "grep", "glob", "bash",
 		// 交互与协议（提示词点名 / HITL / 按轮快照）
-		"ask_user", "todo_add", "todo_update", "load_skill",
+		"ask_user", "render_ui", "ui_catalog", "todo_add", "todo_update", "load_skill",
 		// 异步子智能体（结果回传、Prompt 点名）
 		"agent_spawn", "agent_send", "agent_interrupt", "agent_resume",
 		"TaskList", "TaskOutput", "subagent_explore",

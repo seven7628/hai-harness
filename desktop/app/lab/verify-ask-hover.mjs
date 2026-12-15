@@ -10,7 +10,7 @@
 //   ② 长预览仍然读得到（固定窗口内部可滚，内容不丢）。
 //
 // 用法：npx vite --port 5288 之后 node lab/verify-ask-hover.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))

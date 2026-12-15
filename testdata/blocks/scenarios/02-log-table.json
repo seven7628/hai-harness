@@ -1,0 +1,76 @@
+{
+  "name": "日志表（LogTable 预设）",
+  "why": "6 列 × 4 行：老写法每行一个对象、每列一个 {key,label} 对象；**50% 对这种形状是结构性不可达**（实测 58.2%，见 baseline 的 S2 段）——阈值取 §10 的 60%",
+  "maxRatio": 0.6,
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "LogTable",
+        {
+          "title": "错误日志",
+          "cols": [
+            [
+              "ts",
+              "时间"
+            ],
+            [
+              "lv",
+              "级别"
+            ],
+            [
+              "svc",
+              "服务"
+            ],
+            [
+              "msg",
+              "信息"
+            ],
+            [
+              "db",
+              "来源"
+            ],
+            [
+              "trace",
+              "链路"
+            ]
+          ],
+          "rows": [
+            [
+              "09:12:03",
+              "ERROR",
+              "api",
+              "timeout",
+              "db-01",
+              "a1b2"
+            ],
+            [
+              "09:12:07",
+              "WARN",
+              "api",
+              "slow query 1.8s",
+              "db-01",
+              "c3d4"
+            ],
+            [
+              "09:13:41",
+              "INFO",
+              "worker",
+              "retry ok",
+              "db-02",
+              "e5f6"
+            ],
+            [
+              "09:15:02",
+              "ERROR",
+              "worker",
+              "connection reset",
+              "db-02",
+              "g7h8"
+            ]
+          ]
+        }
+      ]
+    ]
+  }
+}

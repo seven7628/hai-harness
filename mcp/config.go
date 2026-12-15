@@ -181,6 +181,50 @@ func (c ServerConfig) Validate() (ServerConfig, error) {
 	return c, nil
 }
 
+// ValidateServerName 校验 MCP 服务器名（引擎工具名前缀的一部分）。
+//
+// 规则：1-64 字符；首字符字母/数字；其余只允许 [A-Za-z0-9._-]；**不得包含 "__"**。
+//
+// 为什么禁 "__"：引擎名是 "mcp__<server>__<tool>" 的**裸拼接**，分隔符就是 "__"。
+// server 名含 "__" 时，(server="a__b", tool="c") 与 (server="a", tool="b__c") 会拼出
+// 同一个引擎名，后者注册时静默覆盖前者（Engine.RegisterTool 后写覆盖先写），表现是
+// 「某个工具突然不见了/不是我要的那个」。禁掉之后，解析 "mcp__" 之后第一个 "__" 就是
+// server 名的结束，映射是单射的，工具名天然可区分。
+//
+// 存量配置（文件里已有 "__"）**不在这里硬拒**：Merge/SetConfig 仍按原名加载（避免升级
+// 即断），由 ServerStatus.NameWarning 在 mcp_list / 日志里提示改名；UI 保存（mcp_set）
+// 走 parseMCPConfig 的强校验，不允许再新增这种名字。
+func ValidateServerName(name string) error {
+	if name == "" {
+		return fmt.Errorf("mcp: 服务器名不能为空")
+	}
+	if len(name) > 64 {
+		return fmt.Errorf("mcp: 服务器名 %q 过长（>64 字符）", name)
+	}
+	if strings.Contains(name, "__") {
+		return fmt.Errorf("mcp: 服务器名 %q 不能包含 \"__\"（工具名分隔符；会与其它服务器的工具撞名）", name)
+	}
+	for i, r := range name {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-'
+		if !ok {
+			return fmt.Errorf("mcp: 服务器名 %q 含非法字符 %q（只允许字母/数字/._-）", name, r)
+		}
+		if i == 0 && !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			return fmt.Errorf("mcp: 服务器名 %q 必须以字母或数字开头", name)
+		}
+	}
+	return nil
+}
+
+// NameWarning 存量配置的服务器名告警（空 = 合规）。不阻断加载，只让 mcp_list / 日志 /
+// 项目视图可见（bridge 的 mcp_project_set 视图也要用，故导出）。
+func NameWarning(name string) string {
+	if err := ValidateServerName(name); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
 // Layer 一个配置层：文件路径 + 来源标签。低优先级层在前传给 LoadLayers/Merge。
 // Source 只用于展示与诊断（ServerStatus.Source → mcp_list 的 source 字段），
 // 不参与连接与差分语义——同名服务器来自哪一层对连接行为无影响。

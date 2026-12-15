@@ -2,7 +2,7 @@
 //   ① 上滑后内容增长 → 视图一动不动（不被拽回底部）
 //   ② 切会话 → 新会话停在底部，且不出现「贴底却有按钮」
 //   ③ 贴底时内容增长 → 跟到底
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const b = await Browser.launch({ width: 1280, height: 720 })
 const page = await b.newPage({ width: 1280, height: 720 })

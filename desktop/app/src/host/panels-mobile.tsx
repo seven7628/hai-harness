@@ -32,6 +32,9 @@ const MOBILE_CAPABILITIES: HostCapabilities = {
   agentEditor: false,
   artifactPreview: false,
   promptPreview: false,
+  // 通道 ② 的回传在手机上不存在（没有草稿区/待发送条）。false = 渲染层**明说**
+  // 「此组件需要回到桌面端交互」，而不是点了没反应（协议 §12 的降级原则 2）。
+  supportsWidgetReply: false,
 }
 
 export function MobileHostPanelsProvider({
@@ -101,8 +104,12 @@ export function MobileHostPanelsProvider({
         if (onToast) onToast(msg, 'ok')
         else console.info('[mobile toast]', msg)
       },
-      // widget 回复是「沙箱 UI → 草稿」的通道：手机没有草稿区（P8-02），静默丢弃即可。
+      // widget 回复是「沙箱 UI → 草稿」的通道：手机没有草稿区，落点在这里是 no-op。
+      // 界面不再依赖这个 no-op 表达「答不了」——`capabilities.supportsWidgetReply=false`
+      // 会让 HtmlPreviewBlock 直接画出「需要回到桌面端交互」。
       receiveWidgetReply: () => {},
+      // 原生组件的动作同样没有落点（手机没有待发送条）：明确拒绝，组件显示「只读」。
+      stageWidgetAction: () => 'rejected',
     }),
     [onToast, onOpenSession, workspace],
   )

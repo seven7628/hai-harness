@@ -127,10 +127,21 @@ func (t *GitWorktreeTool) ensureGitRepo(ctx context.Context) error {
 	t.gitOnce.Do(func() {
 		out, err := runGit(ctx, "-C", t.root, "rev-parse", "--is-inside-work-tree")
 		if err != nil {
+			raw := strings.TrimSpace(out)
+			// 归因只认 git 自己那句话（2026-12 hint 清理）：非零退出也可能是仓库属主与当前
+			// 用户不一致（dubious ownership）、PATH 里没有 git、权限不足 —— 一律说成
+			// 「不是 git 仓库」就是替模型断言我们没看见的事，方向还会被带偏。
+			if strings.Contains(strings.ToLower(raw), "not a git repository") {
+				t.gitErr = fmt.Errorf(
+					"git_worktree: 当前工作区不是 git 仓库（%s 内未找到 .git），因此 worktree 功能不可用。"+
+						"请在 git 仓库内使用本工具；若本会话的任务不需要 worktree，请改用普通文件工具在该工作区内工作。"+
+						"（git 原始输出: %s）", t.root, raw)
+				return
+			}
 			t.gitErr = fmt.Errorf(
-				"git_worktree: 当前工作区不是 git 仓库（%s 内未找到 .git），因此 worktree 功能不可用。"+
-					"请在 git 仓库内使用本工具；若本会话的任务不需要 worktree，请改用普通文件工具在该工作区内工作。"+
-					"（git 原始输出: %s）", t.root, strings.TrimSpace(out))
+				"git_worktree: git rev-parse --is-inside-work-tree 失败（%s），worktree 功能不可用；"+
+					"原因见下面的 git 原始输出（常见是仓库属主与当前用户不一致、PATH 里没有 git、或权限不足）。"+
+					"若本会话的任务不需要 worktree，请改用普通文件工具在工作区内工作。（git 原始输出: %s）", t.root, raw)
 			return
 		}
 		if strings.TrimSpace(out) != "true" {

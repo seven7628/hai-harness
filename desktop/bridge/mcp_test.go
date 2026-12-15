@@ -300,6 +300,14 @@ func TestMCPCommands(t *testing.T) {
 	if resp, ok := lastResp(t, buf); !ok || resp["ok"] != false {
 		t.Fatalf("缺 command 应拒绝: %v", resp)
 	}
+	// 服务器名含 "__"（引擎名分隔符）→ 新配置必须拒绝：否则 (a__b,c) 与 (a,b__c)
+	// 会拼出同一个 mcp__a__b__c，后注册的静默覆盖前者。
+	m.dispatch(cmd(20, "mcp_set", map[string]any{"servers": map[string]any{
+		"a__b": map[string]any{"type": "stdio", "command": "npx"},
+	}}))
+	if resp, ok := lastResp(t, buf); !ok || resp["ok"] != false {
+		t.Fatalf("名字含 __ 应拒绝: %v", resp)
+	}
 
 	// 合法全量配置 → ok；列表反映（未连接 = idle）
 	m.dispatch(cmd(3, "mcp_set", map[string]any{"servers": map[string]any{
@@ -333,6 +341,24 @@ func TestMCPCommands(t *testing.T) {
 	}
 	if byName["memory"]["type"] != "http" || byName["memory"]["command"] != "http://localhost:8080/mcp" {
 		t.Errorf("memory 配置展示错: %+v", byName["memory"])
+	}
+	// 观测字段必须出现（值可以为空）：name_warning（存量名字）、tools_digest（工具面）。
+	if _, ok := gh["name_warning"]; !ok {
+		t.Errorf("mcp_list 缺 name_warning 字段: %+v", gh)
+	}
+	if _, ok := gh["tools_digest"]; !ok {
+		t.Errorf("mcp_list 缺 tools_digest 字段: %+v", gh)
+	}
+	if _, ok := resp["data"].(map[string]any)["tool_conflicts"]; !ok {
+		t.Errorf("mcp_list 缺 tool_conflicts 字段: %+v", resp["data"])
+	}
+
+	// mcp_reload force：配置没变也要能显式刷新工具面（未连接的 server 跳过）。
+	m.dispatch(cmd(21, "mcp_reload", map[string]any{"workspace": ws, "force": true}))
+	if resp, ok := lastResp(t, buf); !ok || resp["ok"] != true {
+		t.Fatalf("mcp_reload force 应通过: %v", resp)
+	} else if data, _ := resp["data"].(map[string]any); data["refreshed"] == nil {
+		t.Errorf("force 回执应带 refreshed 数: %v", resp["data"])
 	}
 
 	// mcp_refresh 未知名 → 报错

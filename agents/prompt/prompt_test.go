@@ -279,6 +279,40 @@ func TestDesktopCodePromptV2Concise(t *testing.T) {
 	}
 }
 
+// TestDesktopCodePromptV2UIRouting 三通道路由只留**一句**（S4 瘦身）。
+//
+// 2026-12 之前 prompt 里替 `ask_user` 枚举了 5 个 kind（`choice`/`multi`/`confirm`/
+// `text`/`form`）并解释 `spec` —— 那是把 ask_user 的工具描述抄进常驻提示词：模型每轮
+// 付一遍钱，工具描述改一次两处就漂一次。现在只有一句箭头式路由（选/确认/填 → ask_user，
+// 看/操作界面 → render_ui，不知道类型 → ui_catalog），kind 的细节留给 ask_user 自己的
+// description（它本来就有 983 字符，讲得比这一行清楚）。
+func TestDesktopCodePromptV2UIRouting(t *testing.T) {
+	for _, want := range []string{"`ask_user`", "`render_ui`", "`ui_catalog`"} {
+		if !strings.Contains(DesktopCodePromptV2, want) {
+			t.Errorf("DesktopCodePromptV2 缺 %s（三条通道的入口必须在提示词里看得见）", want)
+		}
+	}
+	for _, banned := range []string{"`choice`", "`multi`", "`confirm`", "`spec`"} {
+		if strings.Contains(DesktopCodePromptV2, banned) {
+			t.Errorf("DesktopCodePromptV2 又把 ask_user 的 kind 枚举抄回来了（%s）：留给工具描述", banned)
+		}
+	}
+	// 这一行必须是一行（不许长回散文段落）：>220 字符 = 又开始替工具做说明了。
+	var line string
+	for _, l := range strings.Split(DesktopCodePromptV2, "\n") {
+		if strings.Contains(l, "`ask_user`") {
+			line = l
+			break
+		}
+	}
+	if line == "" {
+		t.Fatal("找不到 ask_user 那一行")
+	}
+	if n := len([]rune(line)); n > 220 {
+		t.Errorf("路由行又长回去了：%d 字符 > 220：%s", n, line)
+	}
+}
+
 // TestDesktopExploreV2Clauses Explore Persona V2 bash 负面清单（目录 §7 建议目标文案）。
 func TestDesktopExploreV2Clauses(t *testing.T) {
 	for _, s := range []string{

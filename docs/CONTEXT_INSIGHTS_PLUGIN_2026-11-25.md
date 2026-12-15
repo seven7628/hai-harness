@@ -1,6 +1,7 @@
 # 上下文洞察插件（context-insights）实施记录
 
-> 2026-11-25。CreateMode 网页插件；源目录 `templates/surface-insights/`。
+> 2026-11-25。CreateMode 网页插件；2026-12 起为**随包内置插件**，源目录 `desktop/vendor/builtin-surfaces/context-insights/`
+> （原 `desktop/vendor/builtin-surfaces/context-insights/`，已移入随包集合；bridge 启动时装到 `~/.go-code/surfaces/`）。
 > 目标：把 Token 用量、模型/工具/命令/技能排行榜、活跃热力图、耗时与会话明细做成一页。
 
 ## 1. 形态与边界
@@ -51,13 +52,13 @@
 
 ```bash
 # 静态预检
-node desktop/vendor/create-mode-skills/create-mode/scripts/validate-plugin.mjs templates/surface-insights
+node desktop/vendor/create-mode-skills/create-mode/scripts/validate-plugin.mjs desktop/vendor/builtin-surfaces/context-insights
 
 # 真安装器（临时 HOME）→ status applied、entries=2、hash/index 正确
-bash desktop/vendor/create-mode-skills/create-mode/scripts/install-smoke.sh "$PWD/templates/surface-insights"
+bash desktop/vendor/create-mode-skills/create-mode/scripts/install-smoke.sh "$PWD/desktop/vendor/builtin-surfaces/context-insights"
 
 # 数据口径回归
-cd templates/surface-insights && node --test server.test.mjs
+cd desktop/vendor/builtin-surfaces/context-insights && node --test server.test.mjs
 ```
 
 浏览器验收（`node server.mjs` + 640/700/1200 宽度）：KPI/图表/热力图/榜单/抽屉/设置/
@@ -72,3 +73,22 @@ cd templates/surface-insights && node --test server.test.mjs
   提供复制会话 ID / 摘要。
 - 会话卡片/榜单的「工具/命令/技能」来自事件日志；事件文件被清理后这些维度会变小，
   Token/成本仍以 metrics 为准。
+## 6. 2026-12：工作区汇总 + 随包内置（v0.2.0）
+
+- **新模块「工作区 Token 汇总」**：概览页 KPI/图表之下 + 排行榜页第一张榜。每行 = 一个
+  工作区（metrics 的 `Workspace`）：计费 Token、占比、花费（实收/清单价双口径）、会话/调用、
+  缓存命中、近 7 天 spark。行可点：筛选该工作区，再点同一行取消。
+  - 数据面 `workspaceSummary()`：**不跟随工作区筛选**（否则筛完只有一行、点不回来；
+    旧下拉框就是这个症状），跟随 model 筛选，tool/cmd/skill/agent 不参与；
+    `spark` 固定近 7 天（不随 range 缩短）；同名工作区逐级加长路径消歧。
+- **随包分发**：源目录从 `templates/` 移到 `desktop/vendor/builtin-surfaces/context-insights/`
+  （打包 → `Resources/builtin-surfaces`）。Electron 传 `GO_CODE_BUILTIN_SURFACES_DIR`，
+  bridge 启动时 `ensureBuiltinSurfaces()` 同步到 `~/.go-code/surfaces/`：
+  内容修订决定升级、升级保留 enabled、用户自己的同 id 插件/dev 安装不动、
+  卸载写墓碑（同版本不复活，随包 version 变高才装回）、旧模板路径的历史安装会被认领。
+  - 2026-12-12 补：源目录搬家会让老 dev 软链悬空（右栏显示「插件缺失或没有加载」）。
+    同步现在会认领「源已不存在 + 来源是我们自己旧路径」的 dev 记录，替换成随包拷贝；
+    「index 有记录但目录被删/悬空」也不再被 hash 短路（必须真的重装）。
+    回归：`TestBuiltinSurfaceSyncRepairsBrokenLegacyDev` / `...RepairsMissingInstallDir`。
+- 验收：`go test ./desktop/bridge/ -run 'BuiltinSurface|Surface'`；
+  `node --test server.test.mjs`；`install-smoke.sh <插件目录>`；浏览器 520/700/1512 三档无溢出。

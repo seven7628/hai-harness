@@ -877,6 +877,22 @@ const MIME = {
   '.woff2': 'font/woff2',
 }
 
+/** 访问日志：只记方法/路径/状态码，不记查询串以外的任何东西；超过 200KB 直接截断重来。
+ *  诊断「面板一直 loading」时需要它来回答一个问题：宿主到底有没有把页面加载起来。
+ *  有请求 = 页面加载过，问题在渲染层状态；没请求 = 宿主根本没导航过去。 */
+function logAccess(req, code, extra = '') {
+  try {
+    const dir = storeDir()
+    fs.mkdirSync(dir, { recursive: true })
+    const file = path.join(dir, 'access.log')
+    try {
+      if (fs.statSync(file).size > 200 * 1024) fs.truncateSync(file, 0)
+    } catch {}
+    const line = `${new Date().toISOString()} ${code} ${req.method} ${req.url} ${extra}\n`
+    fs.appendFileSync(file, line)
+  } catch {}
+}
+
 function json(res, code, body) {
   const buf = Buffer.from(JSON.stringify(body))
   res.writeHead(code, {
@@ -917,6 +933,7 @@ export function createServer() {
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1')
     const p = url.pathname
+    if (p !== '/health') logAccess(req, '-')
 
     try {
       if (p === '/health') return json(res, 200, { ok: true, cli: resolveCli() })

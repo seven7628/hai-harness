@@ -265,3 +265,34 @@ func TestStructuredSinkIsPerCallNotPerToolInstance(t *testing.T) {
 		}
 	}
 }
+
+// ---- ResponseLimitProvider：只放宽单个工具的模型路径上限 ----
+
+type limitTool struct {
+	stubTool
+	limit int
+}
+
+func (l *limitTool) ResponseLimit() int { return l.limit }
+
+// TestResponseLimitProviderOverridesDefaultTruncation：read_file 这类「内容必须连续」
+// 的工具可以声明自己的响应上限；其他工具仍走全局 20 KB 头尾截断。
+func TestResponseLimitProviderOverridesDefaultTruncation(t *testing.T) {
+	big := strings.Repeat("x", 30000) // 30 KB：默认 20 KB 会打洞，34 KB 不会
+	mk := func(limit int) *Engine {
+		e := NewToolEngine()
+		e.RegisterTool(context.Background(), &limitTool{
+			stubTool: stubTool{BaseTool: BaseTool{Name_: "big", Description_: "big", Params_: map[string]any{}}, result: big},
+			limit:    limit,
+		})
+		return e
+	}
+	full := mk(34<<10).ExecuteOne(context.Background(), core.ToolCall{Id: "1", Name: "big", Arguments: "{}"}, ExecuteOpts{}).Result
+	if len(full) != len(big) {
+		t.Fatalf("ResponseLimit=34KB 的结果被截断: len=%d, want %d", len(full), len(big))
+	}
+	truncated := mk(0).ExecuteOne(context.Background(), core.ToolCall{Id: "2", Name: "big", Arguments: "{}"}, ExecuteOpts{}).Result
+	if !strings.Contains(truncated, "bytes omitted from the middle") {
+		t.Fatalf("未声明上限的工具仍应被默认 20KB 截断（len=%d）", len(truncated))
+	}
+}

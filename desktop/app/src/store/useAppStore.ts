@@ -8,12 +8,18 @@ import type { AnyEvent, BridgeCommand } from './events'
 // 运行位收敛诊断（BR-15）：只做有界记录，状态改写仍在 store
 import { recordRunSettle, type RunSettleSource } from './events'
 import type { CheckpointView, CheckpointNestedCall, CheckpointHostOps } from './checkpoint'
+import { shownCostDelta, shownCostFromCheckpoint } from './cost'
 import { TRACE_SPAN_TYPES } from './trace'
 // 导航丢弃判定与诊断 trace（FE-03）：stale（正常过期）/ inconsistent（身份不一致）
 import { classifyNavDiscard, recordNavDiscard } from './navTrace'
 import type { TraceSpan, TraceSummary, TraceDetail } from './trace'
 import { toolNodeLabel } from '../lib/toolSummary'
-import { parseQuestionOptions, type QuestionOption } from '../lib/questionOptions'
+import { normalizeQuestionKind, parseQuestionOptions, type QuestionOption } from '../lib/questionOptions'
+// 组件动作的硬上限（value ≤ 2 KB）与「归一化口径」都来自 W1 的协议库，store 不另立一份。
+import { BLOCK_ACTION_KIND, WIDGET_VALUE_MAX_BYTES } from '../lib/widgetSpec'
+// 原生组件的运行期信号（待发送 / 已发送）：组件在 markdown.tsx 里，那里不能 import store
+// （手机包复用同一份渲染），所以信号走这个无依赖的模块；store 是唯一的写方。
+import { clearWidgetPending, forgetWidgetRuntime, setWidgetRuntime } from '../components/widgets/widgetState'
 import { looksSubRun } from '../lib/sessionScope'
 import { visualKindOf, isVisualPath, BROWSER_EXTS, extOf } from '../lib/visualFile'
 import { copyText } from '../lib/clipboard'
@@ -29,6 +35,7 @@ import {
   degradeView,
   domStats,
   forceGc,
+  frameBudgetLine,
   planBudget,
   measureExact,
   measureMemoryBreakdown,
@@ -486,6 +493,10 @@ export interface MCPServerInfo {
   error?: string
   // 配置分层来源：user（~/.go-code/settings.json，本面板可编辑）| project（项目文件，只读）
   source?: 'user' | 'project'
+  // 存量名字不合规（含 "__"；新保存已被 bridge 拒绝）：只告警，面板展示改名提示。
+  name_warning?: string
+  // 最近一次 tools/list 的摘要（观测工具面是否变化；不参与查找）。
+  tools_digest?: string
 }
 
 // MCP 配置层状态（bridge mcp_list.layers）：三层文件各自的存在性/有效性/贡献。
@@ -550,6 +561,8 @@ export interface MCPProjectServer {
   state?: string // 连接状态（仅该项目有运行态时出现）
   tool_count?: number
   error?: string
+  name_warning?: string // 存量名字不合规（含 "__"）：只告警
+  tools_digest?: string // 运行态最近一次 tools/list 摘要
 }
 
 // 一个项目（已绑定的工作区）的项目级 MCP 配置（bridge mcp_projects 返回）。
@@ -863,7 +876,7 @@ export type MsgBlock =
   | { kind: 'assistant'; id: number; text: string; streaming: boolean; model?: string; runId?: string; thinking: string; thinkMs?: number; ttftMs?: number; durMs?: number; agentDurMs?: number; agentEndTs?: number; thinkStart?: number; outputTokens?: number; reasoningTokens?: number; thinkingSummarized?: boolean; genMs?: number; ts?: number }
   // 工具块：nestedCalls = 编排型工具（codemode）脚本内的嵌套调用清单（外层结果自带，
   // 子调用**不生成**自己的工具块）；spillPath = 完整输出落盘路径（缺失时渲染层不显示该行）。
-  | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; status: 'running' | 'done'; taskId?: string; promoted?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number }
+  | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; status: 'running' | 'done'; taskId?: string; promoted?: boolean; process?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number }
   // todos：该子 agent **自己**的待办清单（它是独立上下文，因此也是独立 TODO ——
   // 与会话级视图字段 SessionView.todos 互不相干，见 events.TodoSnapshot 的注释）。
   | { kind: 'agent'; id: number; runId: string; parentRunId?: string; parentTaskId?: string; label: string; status: AsyncTaskStatus; spawnedAt: number; taskId?: string; toolName?: string; ctxWindow?: number; durMs?: number; thinkMs?: number; usage: UsageAgg; items: AgentItem[]; todos?: TodoItem[]; itemsTrimmed?: number; historyOffset?: number; historyLoading?: boolean; historyError?: string; historyHasMore?: boolean; historyTotal?: number; taskResult?: string; taskError?: string; deliveredToMain?: boolean; retrying?: boolean; retryCount?: number; retryMax?: number; retryMessage?: string; compressing?: boolean; compressStartTs?: number; artifacts?: ArtifactItem[]; artifactsTruncated?: boolean; endKind?: string }
@@ -1183,6 +1196,18 @@ export interface PendingQuestionItem {
   // 快捷选项（可带预览，见 lib/questionOptions）；事件里的纯字符串形态在派发时归一化
   options: QuestionOption[]
   multi?: boolean // true = 可多选（选项可同时勾选多个）
+  /**
+   * 交互形态（协议 §3.1 新增的 `kind`，**可选**）：
+   * `choice | multi | confirm | form | text`。缺省 = 按 v1 字段推（`multi ? multi : choice`）——
+   * 旧客户端/旧事件/旧 checkpoint 都走这条回退，行为与改造前一致。
+   */
+  kind?: string
+  /**
+   * 该 kind 的结构化声明（协议 §3.1 新增的 `spec`，**可选**，原样保留）。
+   * 渲染层再走 `lib/widgetSpec.validateComponent` 窄化一次；校验不过就**降级为 text**，
+   * 绝不静默丢整批问题（协议 §3.1 末段）。
+   */
+  spec?: Record<string, unknown>
 }
 export interface PendingQuestion {
   id: string // 批次 id（answer_question 命令的 batch_id 锚）
@@ -1200,6 +1225,107 @@ export interface PendingRelease {
   id: string // 会话 id（锚；放行每次只有一个未决确认，bash 串行不并发）
   hint: string // 被拦截命令摘要（≤120 字符）
 }
+
+// ─────────────────────────── 原生组件动作（```hai-ui → 待发送条） ───────────────────────────
+//
+// 协议：docs/agentic-ui/10-protocol.md §7。一条动作 = 读者可见的正文 + 一份结构化附注
+// （```json 围栏），两者在**没有编辑**时一起发出；编辑正文即脱钩。动作永不自动发送
+// （通道 ② 红线），也不会进入 system/工具结果。
+
+/**
+ * 动作的输入（两条来源：`WidgetBlock` 的 ```hai-ui 组件、`RenderUiPanel` 的块树按钮）。
+ *
+ * 两条来源共用同一个入口是**刻意的**：通道 ② 的落点只能有一个（待发送条），否则
+ * 「绝不自动发送」这条红线要在两处各守一遍，而两套实现迟早分叉。
+ */
+export interface StageWidgetInput {
+  /** 归属会话（= 组件所在转录的会话）。必须就是当前活跃会话，否则丢弃（协议 §10）。 */
+  sessionId?: string
+  /** 消息块 id（待发送条上显示「来自哪一块」）。 */
+  blockId?: string
+  /** 实例 id（```hai-ui 的 id / 派生 id，或块树的 `deriveBlockTreeId`）。 */
+  uiId: string
+  /** choice | multi | confirm | form | text | block（null 与编码同一条词表）。 */
+  kind: string
+  /**
+   * 动作 id（协议 §7 的 `action`；块树里 = `Button.action`）。
+   * 缺省 `submit`：一个 ```hai-ui 组件只有一个提交动作，块树的一棵树可以有好几个按钮。
+   */
+  action?: string
+  /** 给读者看的正文（默认由标签生成）。 */
+  text: string
+  /** 结构化 payload（`encodeWidgetAction` 的 data）。 */
+  data?: unknown
+}
+
+export type StageWidgetResult = 'staged' | 'duplicate' | 'rejected'
+
+/** 待发送条上的一条动作。 */
+export interface StagedWidgetAction {
+  /**
+   * 这一条在条上的**唯一标识**（= 去重键 `(会话, 实例, 动作, data)` 的字符串形式）。
+   *
+   * 为什么不是 `uiId`：块树里一棵树可以有多个按钮（`uiId` 是**树**的 id），两个按钮
+   * 先后点必须能同时在条上排队、各自丢弃/发送，不能互相顶掉（S3 的红线）。
+   * 而 ```hai-ui 组件只有一个 `submit`，它的 key 退化成 `(会话, 实例, submit, data)` ——
+   * 行为与 S1 时期一致（同一组件只占一格）。
+   */
+  key: string
+  uiId: string
+  /** 动作 id（协议 §7；组件恒为 `submit`，块树 = `Button.action`）。 */
+  action: string
+  sessionId: string
+  blockId?: string
+  kind: string
+  /** 当前正文（可能被读者改过）。 */
+  text: string
+  /** 生成时的正文（判断「是否编辑过」的基准）。 */
+  original: string
+  data?: unknown
+  /** 正文被编辑过 → 不再附带 payload（协议 §7）。 */
+  edited: boolean
+  ts: number
+}
+
+/**
+ * 草稿键（与 `Composer` 的 draftKey 同一个公式）。
+ *
+ * 为什么要在 store 侧再算一次：动作由**组件**发起（`WidgetBlock`），而组件不知道
+ * Composer 的私有草稿状态。两处必须逐字一致 —— 不一致的表现是「点了组件，条不出现」。
+ * 所以公式只有一份（这里），Composer 也 import 它。
+ */
+export function widgetDraftKey(workspace: string, sessionId?: string): string {
+  return sessionId ? `session:${workspace}\u0000${sessionId}` : `workspace:${workspace}`
+}
+
+// 动作去重：同一 `(会话, 实例, 动作, data)` 24 小时内只接受一次。
+// 为什么需要：组件可能重挂载（切会话回来、重放），读者也可能连点两次同一个选项；
+// 没有这条去重，待发送条会被同一条动作刷成好几份。
+// 内存 Map（不落盘）：与待发送条同寿命，刷新即清 —— 协议 §6 明确不恢复待发送条。
+const WIDGET_DEDUP_TTL_MS = 24 * 60 * 60 * 1000
+const widgetActionSeen = new Map<string, number>()
+
+function widgetActionKey(sessionId: string, uiId: string, action: string, data: unknown): string {
+  // 序列化失败（循环引用）→ 用一个不可能与正常 JSON 相同的占位：宁可多拦一次，
+  // 也不能让两条不同的动作因为"都序列化失败"而被当成同一条。
+  let json: string
+  try {
+    json = data === undefined ? '' : JSON.stringify(data)
+  } catch {
+    json = '\u0000<unserializable>'
+  }
+  return `${sessionId}\u0000${uiId}\u0000${action}\u0000${json}`
+}
+
+/** 去重表里有没有这条（顺手清掉过期的键 —— 表不随会话无限长）。 */
+function widgetSeenRecently(key: string): boolean {
+  const now = Date.now()
+  for (const [k, ts] of widgetActionSeen) {
+    if (now - ts > WIDGET_DEDUP_TTL_MS) widgetActionSeen.delete(k)
+  }
+  return widgetActionSeen.has(key)
+}
+
 
 // 子 agent 活动记录（与主 agent 同构：思考/输出/工具调用按时间序，SDK 事件全量转发）
 // 一轮的指标（text/thinking 项）：子会话页复用主会话的渲染原语，它按
@@ -1225,7 +1351,7 @@ export type AgentItem =
   // 完整输出落盘路径（来源与语义见 lib/codemodeNested.ts；嵌套调用自身没有工具行）。
   // todos：todo_* 工具项那一刻**该子 agent 自己**的清单快照（历史计划卡定格显示，
   // 语义与主对话工具块的 todos 同源，但归属是它自己的卡片，不是会话清单）
-  | { kind: 'tool'; toolId: string; name: string; args?: string; status: 'running' | 'done' | 'error'; result?: string; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; startedAt?: number; taskId?: string; promoted?: boolean; diff?: Diff; images?: QueuedContent[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; todos?: TodoItem[]; liveTail?: string; liveSeq?: number; liveTotal?: number; runId?: string }
+  | { kind: 'tool'; toolId: string; name: string; args?: string; status: 'running' | 'done' | 'error'; result?: string; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; startedAt?: number; taskId?: string; promoted?: boolean; process?: boolean; diff?: Diff; images?: QueuedContent[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; todos?: TodoItem[]; liveTail?: string; liveSeq?: number; liveTotal?: number; runId?: string }
   // user 子运行上下文里的一条用户/模型消息（来源见 events.AgentUserMessage）。
   // 它是**转录的一部分**（子会话里能看到「我对它说了什么」），不是任务结果。
   // historyIndex = 它在子任务 journal 全量历史里的条目序号（agent_history 分页才有）：
@@ -1351,6 +1477,10 @@ export interface SessionView {
   // listCostUsd 会话累计**清单价**（按价目表应付）。与 costUsd 不等时说明实收被
   // 订阅/免费额度覆盖了 —— 状态栏显示「≈」的那个数，也是用户配了价目后想看的东西。
   listCostUsd: number
+  // shownCostUsd 状态栏**展示**成本（USD）= Σ 每笔「实收 > 0 ? 实收 : 清单价」。
+  // 逐笔回落（store/cost.ts）保证单调：配额会话显示清单价、真扣费会话显示实收，
+  // 中途换 Provider/模型只加不减（2026-12-14 报障：$23 清单价被一笔 $0.04 顶掉）。
+  shownCostUsd: number
   ttftMs?: number
   llmStartTs?: number
   // 本 LLM 轮起始时刻，**按 run_id 分槽**（key = run_id；无 run_id 的旧流落 ''）。
@@ -1507,6 +1637,7 @@ function emptyView(): SessionView {
     turns: [],
     costUsd: 0,
     listCostUsd: 0,
+    shownCostUsd: 0,
     toolStartTs: {},
     streaming: false,
     runEnded: true, // 空会话没有在跑的 run → 已结算
@@ -1566,6 +1697,7 @@ function viewFields(nv: SessionView): Partial<AppState> {
     // 清单价同样要镜像到顶层：状态栏的「≈」读的是顶层字段（此前只加在 topViewFields，
     // 方向反了 —— 视图更新时这个值永远上不来，于是订阅端点只显示 $0）。
     listCostUsd: nv.listCostUsd ?? 0,
+    shownCostUsd: nv.shownCostUsd ?? 0,
     ttftMs: nv.ttftMs,
     llmStartTs: nv.llmStartTs,
     turnStartTs: nv.turnStartTs,
@@ -1636,6 +1768,7 @@ function topViewFields(s: AppState): Partial<SessionView> {
     turns: s.turns,
     costUsd: s.costUsd,
     listCostUsd: s.listCostUsd,
+    shownCostUsd: s.shownCostUsd,
     ttftMs: s.ttftMs,
     llmStartTs: s.llmStartTs,
     turnStartTs: s.turnStartTs,
@@ -2891,16 +3024,15 @@ export const COMPRESS_THRESHOLD_DEFAULT = 0.8
 export const COMPRESS_THRESHOLD_MIN = 0.05
 export const COMPRESS_THRESHOLD_MAX = 0.95
 
-// 首字预算缺省（秒）。三处必须同值：bridge agentSettings.firstChunkTimeout()、
+// 首事件闸缺省（秒）。三处必须同值：bridge agentSettings.firstChunkTimeout()、
 // agents.Config/LLMCompressor.FirstChunkTimeout 的默认、本处（面板未配置时的回显）。
-// 2026-10-11 由 30 调宽到 90：30s 会把弱网/长首字模型（GLM / Claude 长思考 / 跨境链路 /
-// 企业代理）的**每一次尝试**都切成「上游故障」—— 该预算每次尝试独立计时，重试不会让
-// 同一个慢模型变快，于是 10 次重试全废、用户侧恒表现为「总是异常」。
-export const FIRST_CHUNK_TIMEOUT_DEFAULT = 90
+// 2026-12 客户端类口径：默认 **0 = 关**（不设激进 TTFT 闸）；空闲由 StreamStallTimeout
+// （3min，从请求发出即计时）兜底。显式 >0 才启用「更早发现上游完全无响应」的闸。
+export const FIRST_CHUNK_TIMEOUT_DEFAULT = 0
 // 设置面板的合法区间（与 bridge agentSettings.MaxFirstChunkTimeoutSec / 命令校验同口径）。
-// 上限 900 的意义：再宽就接近「关掉预算」，那会让「上游完全无响应」重新变成长时间
-// 无反馈的等待（2026-09-18 实测 187s 静默挂死的成因），故 defaults 侧同样挡一道。
-export const FIRST_CHUNK_TIMEOUT_MIN = 1
+// 0 = 关闭（默认）；上限 900 的意义：再宽就接近「关掉预算」，那会让「上游完全无响应」
+// 重新变成长时间无反馈的等待。
+export const FIRST_CHUNK_TIMEOUT_MIN = 0
 export const FIRST_CHUNK_TIMEOUT_MAX = 900
 
 // 已知模型默认单次输出上限（max_tokens；Provider 面板未配置时回退用）。
@@ -3097,6 +3229,49 @@ export function defaultModelFor(s: AppSettings): string {
 
 // 输入队列上限：运行中最多排队 10 条，满则禁用输入（SDK inbox 实际缓冲 64，前端门禁先行）
 export const QUEUE_CAP = 10
+
+/** 结构化回答 value 的序列化上限（字节）。与 Go 侧 events.MaxQuestionValueBytes 逐字节同口径
+ *（协议 §3.3：超限**拒绝**而不是截断）。前端在发命令前就卡在这里，理由见 answerQuestion。 */
+const MAX_QUESTION_VALUE_BYTES = 2 * 1024
+
+/**
+ * 回答 value 的**发送前**窄化（G1：桌面 `ask_user` 面板要带机器可读的那一半）。
+ *
+ * 两条判定，与 bridge 的校验顺序一致：必须是普通对象（数组/标量会让渲染层与工具对不上
+ * 形状），且序列化 ≤ 2 KB。**字节**而不是字符数：CJK 一个字 3 字节，按 `length` 量出来的
+ * 「800 字」在 Go 那边是 2.4 KB，会被整条命令拒掉。
+ *
+ * 不合格一律返回 null（丢掉 value、**保留 answer**）：bridge 拒绝 = 回答根本没进工具，
+ * 而面板此时已经乐观关闭 → agent 只能等到 30 分钟超时。宁可少一段结构化数据，也不能让
+ * 一次真实作答凭空消失。
+ */
+function outboundAnswerValue(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  let json: string
+  try {
+    json = JSON.stringify(value)
+  } catch {
+    return null
+  }
+  if (!json) return null
+  // 逐码点量 UTF-8 字节，不依赖 TextEncoder 是否存在（Node 测试/老宿主都能跑）
+  let bytes = 0
+  for (const ch of json) {
+    const cp = ch.codePointAt(0) ?? 0
+    bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4
+  }
+  if (bytes > MAX_QUESTION_VALUE_BYTES) return null
+  return value as Record<string, unknown>
+}
+
+/** answer_question 的一题回答（协议 §3.3 的两个通道并存）。 */
+export interface QuestionAnswerInput {
+  question_id: string
+  /** v1 的人类可读回答（逐字保留：现有会话与模型都依赖它）。 */
+  answer: string
+  /** 结构化回答（协议 §2 的 value，如 `{"option":"b","label":"方案 B"}`）。 */
+  value?: Record<string, unknown>
+}
 
 let blockSeq = 1
 let cmdSeq = 0
@@ -3633,6 +3808,7 @@ export interface AppState {
   turns: TurnMetric[]
   costUsd: number
   listCostUsd: number
+  shownCostUsd: number // 顶层镜像：状态栏展示成本（见 SessionView.shownCostUsd）
   // —— Git 状态（会话级镜像 + 工作区级探测）——
   // 会话级：git_snapshot 响应写入活跃会话 view，经 viewFields 镜像顶层（组件读顶层零改动）。
   // 工作区级（wsGit*）：loadWsGit 不依赖会话 —— 添加/切换工作区、启动水合时自动探测，
@@ -3806,6 +3982,19 @@ export interface AppState {
   // 中间隔着一层，透传回调会污染 4 个组件的签名；而"发到输入框"本质是全局意图。
   // 为什么不存进 Composer 的 draftTexts：那个 state 是 Composer 私有的，外部写不进去。
   widgetReply?: { id: string; text: string; ts: number }
+  /**
+   * 原生组件（```hai-ui）的动作 → 待发送条。**按草稿键分域**（key = Composer 的 draftKey）：
+   * 动作属于「那一份草稿」，切会话不该跟着漂（与附件/引用 chips 同一条约定）。
+   *
+   * **值是数组，不是单槽**（2026-12 阻塞项 B-3）：一份草稿上可以同时停着几个组件的动作
+   * （读者先点 A 再点 B）。单槽的后果是 B 顶掉 A：A 的回答凭空消失、A 的 `pending` 永不
+   * 复位、A 的去重键还留在表里 —— 再点 A 变成 `duplicate`，看上去就是「组件坏了」。
+   * 同一个 `uiId` 的动作覆盖它自己那一格（upsert），不同 `uiId` 各占一格。
+   *
+   * 为什么不进消息队列：通道 ② 的红线是**绝不推进回合**（协议 §1）。读者自己不按
+   * 「发送」，这条动作就永远只是一个待发送项；丢弃即消失。
+   */
+  stagedWidgetActions: Record<string, StagedWidgetAction[] | undefined>
 
   start(workspace?: string): Promise<void>
   autoBoot(): void // 启动：有持久项目 → 直接恢复（跳过 BootScreen）；无 → 保持 idle
@@ -3817,6 +4006,22 @@ export interface AppState {
   // 同 id 重复投递被丢弃（iframe 重挂载/重复点击都会重发同一条）。
   receiveWidgetReply(text: string, id: string): void
   clearWidgetReply(): void
+  /**
+   * 原生组件动作 → 待发送条（**绝不自动发送**）。返回：
+   *  · `staged`    已进条；
+   *  · `duplicate` 同一 `(会话, 实例, 动作, data)` 24h 内已经接受过（连点/重挂载）；
+   *  · `rejected`  形状/上限不合规，或 `sessionId` 不是当前活跃会话（协议 §10）。
+   */
+  stageWidgetAction(input: StageWidgetInput): StageWidgetResult
+  /**
+   * 读者改正文：改过之后与 payload 脱钩（协议 §7「编辑即脱钩」）。
+   * 按 `key`（= 去重键）定位是哪一条 —— 同一份草稿上可能同时停着多个组件/按钮的动作。
+   */
+  editStagedAction(draftKey: string, key: string, text: string): void
+  /** 读者按「丢弃」：移除**那一条**，**并释放它的去重记录**（该组件回到可选状态）。 */
+  discardStagedAction(draftKey: string, key: string): void
+  /** 发送完成：移除**那一条**（去重记录保留 —— 发出去的动作不该再来一次）。 */
+  clearStagedWidgetAction(draftKey: string, key: string): void
   setActiveWorkspace(path: string): void // 切换活跃工作区（注册缺失项目 + 水合列表，不自动建会话）
   // 虚拟 Project（插件）水合：拉 plugin_projects_list → 并入项目树 → 逐个 list 会话。
   // 失败静默（已加载的虚拟项目保持原样；插件不可用不该影响真实项目）。
@@ -3839,7 +4044,7 @@ export interface AppState {
   approve(id: string, approve: boolean, editedArgs?: string): void
   // batchId 显式传入（不再从「当前那一条提问」推断）：主/子可能各有一批在等，
   // 推断会把回答发错批次。见 SessionView.questions 的注释。
-  answerQuestion(batchId: string, answers: { question_id: string; answer: string }[]): void
+  answerQuestion(batchId: string, answers: QuestionAnswerInput[]): void
   // sendToAgent 用户直接对某个子智能体说话（子会话视图的输入框）。
   //
   // 与模型的 agent_send 工具**同一条通道**（bridge → Registry.Send → Task.inbox）：
@@ -7463,6 +7668,8 @@ export function dispatchEvent(raw: AnyEvent): void {
         const turns = [...v.turns, turn]
         const costUsd = v.costUsd + cost
         const listCostUsd = v.listCostUsd + listCost
+        // 展示值逐笔回落（见 store/cost.ts）：这笔扣了钱按实收、没扣钱按清单价。
+        const shownCostUsd = v.shownCostUsd + shownCostDelta(cost, listCost)
         const reqBlock = { ...v.reqBlock }
         if (raw.request_id) delete reqBlock[String(raw.request_id)]
         // 清本 run 的轮起点（只清自己那格；子 run 结束不得动主 run 正在计时的轮）
@@ -7506,7 +7713,7 @@ export function dispatchEvent(raw: AnyEvent): void {
               },
             }
           }
-          return setView(s, sid, { ...v, blocks, reqBlock, usage: g, turns, costUsd, listCostUsd, turnStartTs, thinkStartTs, turnThinkMs, turnTtft })
+          return setView(s, sid, { ...v, blocks, reqBlock, usage: g, turns, costUsd, listCostUsd, shownCostUsd, turnStartTs, thinkStartTs, turnThinkMs, turnTtft })
         }
         const bid = raw.request_id ? v.reqBlock[String(raw.request_id)] : v.lastLLMBlockId
         const idx = bid != null ? blocks.findIndex((b) => b.id === bid) : -1
@@ -7572,7 +7779,7 @@ export function dispatchEvent(raw: AnyEvent): void {
             withThink[finalIdx] = { ...ab, ttftMs: ttft, durMs, outputTokens: ru.Output ?? 0, reasoningTokens: reasoningTok, thinkingSummarized, genMs }
           }
         }
-        return setView(s, sid, { ...v, blocks: withThink, reqBlock, streaming: false, llmStartTs: undefined, turnStartTs, usage: g, turns, costUsd, listCostUsd, thinkStartTs, turnThinkMs, turnTtft, ctxTokens, ctxTokensEstimated })
+        return setView(s, sid, { ...v, blocks: withThink, reqBlock, streaming: false, llmStartTs: undefined, turnStartTs, usage: g, turns, costUsd, listCostUsd, shownCostUsd, thinkStartTs, turnThinkMs, turnTtft, ctxTokens, ctxTokensEstimated })
       })
       // LLM End：把暂存队列整队一次性推送到服务端（下一个 LLM Start 前经插话 Poll /
       // takeBatch 成批消费并回 UserInputsConsumed 确认）。幂等：仅推未推送项。
@@ -7603,6 +7810,8 @@ export function dispatchEvent(raw: AnyEvent): void {
       // 失败尝试的已产生成本（2026-09-23）：桥按价表折算后随事件 cost_usd 下发 ——
       // 会话成本累计（与 llm_end 同口径）+ 重试块显示 + 子 agent 卡片成本。
       const attemptCost = typeof raw.cost_usd === 'number' ? raw.cost_usd : 0
+      // 失败轮的清单价：桥只在 ListTotal 与实收不同时下发 list_cost_usd（缺字段 = 相等）。
+      const attemptListCost = typeof raw.list_cost_usd === 'number' ? raw.list_cost_usd : attemptCost
       // 失败尝试的已产生用量（2026-10）：此前只记成本、不记 token —— 顶栏 in/out 与
       // 轮尾账都少这一份，而 Go/bridge 的 metrics 一直记全（Kind=attempt_failed）。
       // 口径与 llm_end 一致：都是本次 attempt 自己的量（拿不到时 undefined，不编 0）。
@@ -7610,6 +7819,8 @@ export function dispatchEvent(raw: AnyEvent): void {
       const errorKind = String(raw.error_kind || '')
       const runId = raw.run_id ? String(raw.run_id) : undefined
       const isContextExceeded = errorKind === 'context_exceeded'
+      // 已产出内容后宿主主动不重试（2026-12）：不是「重试耗尽」。
+      const partialOutput = raw.partial_output === true
       const failedLabel = maxAttempts > 0 && attempt > 0 ? `第 ${attempt}/${maxAttempts} 次尝试失败` : `第 ${attempt} 次尝试失败`
       // 取消类（2026-09-24）：必须先于 willRetry 判定，且**绝不能**落到「重试已耗尽」——
       // 取消发生在第 1 次尝试上（实测日志：48 条 llm_error 里 6 条取消全是 attempt=1），
@@ -7705,7 +7916,8 @@ export function dispatchEvent(raw: AnyEvent): void {
             turns,
             turnStartTs,
             costUsd: v.costUsd + attemptCost, // 子 agent 的重试浪费同样进会话成本（与 llm_end 同口径）
-            listCostUsd: v.listCostUsd + attemptCost,
+            listCostUsd: v.listCostUsd + attemptListCost,
+            shownCostUsd: v.shownCostUsd + shownCostDelta(attemptCost, attemptListCost),
           })
           return { ...upd, busySids: busySidsFromViews(upd.views) }
         }
@@ -7738,7 +7950,8 @@ export function dispatchEvent(raw: AnyEvent): void {
           turns,
           turnStartTs,
           costUsd: v.costUsd + attemptCost, // 失败尝试的已产生成本计入会话累计（重试浪费不丢）
-          listCostUsd: v.listCostUsd + attemptCost,
+          listCostUsd: v.listCostUsd + attemptListCost,
+          shownCostUsd: v.shownCostUsd + shownCostDelta(attemptCost, attemptListCost),
           blocks: upsertErrorAt(v, blocks, text, {
             ts: evTs(raw) ?? Date.now(),
             retrying: willRetry && !isContextExceeded,
@@ -8109,7 +8322,7 @@ export function dispatchEvent(raw: AnyEvent): void {
       //（仅活跃会话镜像到顶层）。timeout_ms/ts 供面板显示「剩余决策时间」倒计时。
       const sid = getSid(raw, getState().activeSessionId)
       const rawItems = Array.isArray(raw.questions)
-        ? (raw.questions as { id?: unknown; question?: unknown; options?: unknown; multi?: unknown }[])
+        ? (raw.questions as { id?: unknown; question?: unknown; options?: unknown; multi?: unknown; kind?: unknown; spec?: unknown }[])
         : []
       const timeoutMs = typeof raw.timeout_ms === 'number' && raw.timeout_ms > 0 ? raw.timeout_ms : 0
       const evTs = typeof raw.timestamp === 'string' ? Date.parse(raw.timestamp) : NaN
@@ -8121,13 +8334,27 @@ export function dispatchEvent(raw: AnyEvent): void {
           timeoutMs,
           // 提问时刻：优先事件时间戳（与后端计时同源），缺失时回退接收时刻
           ts: Number.isFinite(evTs) ? evTs : Date.now(),
-          items: rawItems.map((it) => ({
-            id: String(it.id ?? ''),
-            question: String(it.question ?? ''),
-            // 选项兼容 {"label","preview"} 与纯字符串（历史事件/回放）——归一化在 lib 里
-            options: parseQuestionOptions(it.options),
-            multi: it.multi === true,
-          })),
+          items: rawItems.map((it) => {
+            // 新字段全部**可选**（协议 §3.1）：W2 还没落地时事件里没有它们，这里不能因此
+            // 丢掉选项/多选（旧行为）。形状不合法的 kind/spec 一律当缺省，由渲染层回退。
+            const kindRaw = typeof it.kind === 'string' ? it.kind.trim() : ''
+            const spec = it.spec && typeof it.spec === 'object' && !Array.isArray(it.spec)
+              ? (it.spec as Record<string, unknown>)
+              : undefined
+            return {
+              id: String(it.id ?? ''),
+              question: String(it.question ?? ''),
+              // 选项兼容 {"label","preview"} 与纯字符串（历史事件/回放）——归一化在 lib 里
+              options: parseQuestionOptions(it.options),
+              multi: it.multi === true,
+              /* **只有事件真的带 kind 才写**（S-7）。以前无条件写 `normalizeQuestionKind(...)`
+                 的结果（缺省值也落成 'choice'），于是面板的 `hasNew = Boolean(it.kind || it.spec)`
+                 恒为真：旧事件（没有 kind/spec 的 v1 提问）被当成新声明去校验，自由输入题上
+                 多显示一句「声明有误」。缺省由渲染层按 options/multi 推（协议 §3.1 顺序②③）。 */
+              ...(kindRaw ? { kind: normalizeQuestionKind(kindRaw, it.multi === true) } : {}),
+              ...(spec ? { spec } : {}),
+            }
+          }),
         }
         // 按 batch id 去重（重放/重复投递），保留到达顺序 —— 不同 run 的提问**并存**：
         // 主 run 在等你答的同时子 agent 也能问，两边各自显示（作用域过滤见 lib/sessionScope）。
@@ -8216,7 +8443,7 @@ export function dispatchEvent(raw: AnyEvent): void {
                     ...b,
                     items: b.items.map((it) =>
                       it.kind === 'tool' && it.toolId === toolId
-                        ? { ...it, status: (raw.is_error ? 'error' : 'done') as Extract<AgentItem, { kind: 'tool' }>['status'], result: toolResult, errorInfo, durMs, diff: raw.diff ? pickDiff(raw.diff) : undefined, images: pickImages(raw.images), ...(callUsage ? { usage: callUsage } : {}), ...(nestedCalls ? { nestedCalls } : {}), ...(spillPath ? { spillPath } : {}), ...(hostOps ? { hostOps } : {}), ...(Array.isArray(raw.todos) ? { todos: raw.todos as TodoItem[] } : {}) }
+                        ? { ...it, status: ((it.promoted && it.process) ? 'running' : (raw.is_error ? 'error' : 'done')) as Extract<AgentItem, { kind: 'tool' }>['status'], result: toolResult, errorInfo, durMs, diff: raw.diff ? pickDiff(raw.diff) : undefined, images: pickImages(raw.images), ...(callUsage ? { usage: callUsage } : {}), ...(nestedCalls ? { nestedCalls } : {}), ...(spillPath ? { spillPath } : {}), ...(hostOps ? { hostOps } : {}), ...(Array.isArray(raw.todos) ? { todos: raw.todos as TodoItem[] } : {}) }
                         : it,
                     ),
                     // todo_* 调用：把**该子 agent 自己**的清单滚动到卡片上（计划卡与
@@ -8228,6 +8455,20 @@ export function dispatchEvent(raw: AnyEvent): void {
             )
           : v.blocks.map((b) => {
               if (!(b.kind === 'tool' && b.toolId === toolId)) return b
+              // 常驻进程（bash run_in_background）：tool_run_end 只代表**启动调用**返回，
+              // 进程还在跑 —— 不能把任务收敛成 completed，等 task_end（进程退出）再收。
+              // 工具结果（pid/log）照常回填，用户点开任务卡就能看到。
+              if (b.promoted && b.process && b.taskId && b.taskStatus === 'running') {
+                return {
+                  ...b,
+                  status: 'running' as const,
+                  taskStatus: 'running' as const,
+                  result: toolResult,
+                  durMs,
+                  ...(raw.diff ? { diff: pickDiff(raw.diff) } : {}),
+                  ...(callUsage ? { usage: callUsage } : {}),
+                }
+              }
               // promoted 后台任务：工具运行结束即收敛任务态 —— task_end / task_result_delivered
               // 只是「回执」，可能迟到或因会话结束未达。此前只置 status='done' 不动 taskStatus，
               // 卡片读 taskStatus 永远停在「执行中/中断中」（计时器空转），角标读 status 却已
@@ -9486,7 +9727,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         // 主转录里的工具行 / 运行节点：后台态（主 run 自己的工具走这条）
         const blocks = v.blocks.map((b) =>
           b.kind === 'tool' && b.taskId === taskId
-            ? { ...b, promoted: true, taskStatus: b.interrupting ? ('interrupting' as const) : ('running' as const) }
+            ? { ...b, promoted: true, process: raw.process === true, taskStatus: b.interrupting ? ('interrupting' as const) : ('running' as const) }
             : b,
         )
         const runNodes = v.runNodes.map((n) => (n.kind === 'tool' && n.taskId === taskId ? { ...n, promoted: true } : n))
@@ -9503,7 +9744,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         // 卡片里的工具项也要切后台态（否则子会话里那行还写着「运行中」而信号说已摘离）
         const card: AgentCardBlock = {
           ...hit.card,
-          items: hit.card.items.map((it) => (it.kind === 'tool' && it.taskId === taskId ? { ...it, promoted: true } : it)),
+          items: hit.card.items.map((it) => (it.kind === 'tool' && it.taskId === taskId ? { ...it, promoted: true, process: raw.process === true } : it)),
         }
         const owned = cardHasSignal(card, fact) ? card : { ...card, items: [...card.items, { kind: 'signal' as const, fact }] }
         return setView(s, sid, { ...base, ...withAgentCard(base, hit, owned) })
@@ -10188,7 +10429,7 @@ function cpAgentItem(it: {
   output_tokens?: number; reasoning_tokens?: number; thinking_summarized?: boolean; agent_dur_ms?: number
   tool_id?: string; name?: string; args?: string; status?: string; result?: string
   error_info?: { code?: string; changed?: string; retryable?: boolean; nextAction?: string; recovery?: string }
-  dur_ms?: number; started_at?: number; task_id?: string
+  dur_ms?: number; started_at?: number; task_id?: string; process?: boolean
   diff?: { path: string; added: number; removed: number; unified?: string; truncated?: boolean }
   images?: { type: string; content: string; mime_type?: string }[]
   before?: number; after?: number; ctx_tokens?: number; reason?: string; model?: string; summary?: string
@@ -10225,6 +10466,7 @@ function cpAgentItem(it: {
       ...(it.started_at != null ? { startedAt: it.started_at } : {}),
       ...(it.run_id ? { runId: it.run_id } : {}),
       ...(it.task_id ? { taskId: it.task_id } : {}),
+      ...(it.process ? { process: true } : {}),
       diff: it.diff ? cpDiff(it.diff) : undefined,
       // 本次调用用量（仅子 agent 类工具非零）：恢复后卡片内工具项仍显示 tokens/成本
       ...(it.usage && (it.usage.input || it.usage.output || it.usage.cost_usd) ? { usage: cpUsage(it.usage) } : {}),
@@ -10317,6 +10559,7 @@ function checkpointToView(cp: CheckpointView): SessionView {
           status: b.status === 'running' ? 'running' : 'done',
           ...(b.task_id ? { taskId: b.task_id } : {}),
           ...(b.promoted ? { promoted: true } : {}),
+          ...(b.process ? { process: true } : {}),
           ...(b.task_status ? { taskStatus: b.task_status as AsyncTaskStatus } : {}),
           ...(b.started_at != null ? { startedAt: b.started_at } : {}),
           ...(b.todos?.length ? { todos: b.todos.map(cpTodo) } : {}),
@@ -10475,6 +10718,12 @@ function checkpointToView(cp: CheckpointView): SessionView {
           question: String(it?.question ?? ''),
           options: parseQuestionOptions(it?.options),
           ...(it?.multi === true ? { multi: true } : {}),
+          /* G2：**kind/spec 必须原样透传**。漏一个字段的表现是「刷新后 confirm/form
+             退化成纯选项列表」——面板不报错、只是换了个形状，事件流本身还是对的
+             （见 Go PendingQuestionItem.Kind 的注释）。非对象（协议违规）也照样透传：
+             渲染层的 validateComponent 会把它降级成 text 并说明，丢在这里就是静默。 */
+          ...(typeof it?.kind === 'string' && it.kind ? { kind: it.kind } : {}),
+          ...(it && it.spec && typeof it.spec === 'object' ? { spec: it.spec as Record<string, unknown> } : {}),
         })),
       })),
     usage: cpUsage(cp.usage),
@@ -10490,6 +10739,7 @@ function checkpointToView(cp: CheckpointView): SessionView {
     costUsd: cp.cost_usd ?? 0,
     // 清单价：旧 checkpoint 没有这个字段 → 与实收相等（当时也没有订阅差额的概念）
     listCostUsd: cp.list_cost_usd ?? cp.cost_usd ?? 0,
+    shownCostUsd: shownCostFromCheckpoint(cp),
   }
 }
 
@@ -10695,6 +10945,11 @@ function reportBudget(
     `[budget] 视图 ${Object.keys(st.views).length} 个 / 块 ${blocks} / 卡片 ${cards}` +
       ` | 估算 ${(remaining / 1048576).toFixed(0)}MB（预算 ${(budget / 1048576).toFixed(0)}MB）` +
       ` | V8 堆 ${heapMB}MB | DOM ${dom.nodes} 节点/${(dom.htmlBytes / 1e6).toFixed(1)}MB` +
+      // R3（20-perf §3）：iframe **不在** roughSize 的账上（浏览上下文 ≠ 数据），
+      // 单开一段 `frames live/注册数 估算MB`。估算口径 = srcdoc×2 字节 + 4MB/帧，
+      // 见 viewBudget.frameEstimateBytes 的假设；它只负责「让这行看得见是谁吃掉的」，
+      // 不参与降级决策（决策在 frameBudget 自己的 planner 里）。
+      ` | ${frameBudgetLine()}` +
       ` | pending ${pendingN}/${pendingLineN}` +
       ` | 降级 ${degradeN} 淘汰 ${evictN}`,
   )
@@ -11075,6 +11330,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   blocksOlderLoading: false,
   blocksOlderError: false,
   agentDetached: [],
+  // 原生组件动作的待发送条（key = draftKey）：初始为空，且**不持久化**
+  // （协议 §6：与草稿同寿命，刷新即失）。
+  stagedWidgetActions: {},
   // 初始即「已结算」：没有在跑的 run，折叠行/轮尾账可以正常显示历史轮
   runEnded: true,
   turnsTotal: 0,
@@ -11215,6 +11473,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   turns: [],
   costUsd: 0,
   listCostUsd: 0,
+  shownCostUsd: 0,
   toolStartTs: {},
   streaming: false,
   pendingQueue: [],
@@ -11453,6 +11712,138 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   clearWidgetReply: () => {
     if (get().widgetReply) set({ widgetReply: undefined })
+  },
+
+  // ── 原生组件动作 → 待发送条（```hai-ui；协议 §7）────────────────────────────────
+  //
+  // 这一条是**通道 ②** 的唯一入口：它只改 store 里的一格待发送状态，不发消息、不调
+  // `ask()`、不产生事件。读者按「发送」是另一条路（Composer.sendStagedWidgetAction）。
+  //
+  // 校验顺序（与协议 §10 / §2 的上限一致，且**先判会话归属**）：
+  //   ① sessionId 必须等于当前活跃会话 —— 子 agent 转录复用同一个 Markdown，漏了这一条
+  //      子 agent 消息里的控件就会把动作写进主会话（协议 §10 点名的坑）；
+  //   ② 形状：uiId/kind/action/text 非空、action 是 `[a-z0-9-]{1,40}`、
+  //      data 序列化 ≤ 2 KB（value 的硬上限）；
+  //   ③ 去重：同一 (会话,实例,动作,data) 24h 内只接受一次。
+  // 落库按**行 key** upsert：组件仍是「一个实例一格」（kind ≠ block），块树按
+  // `(树, 动作, data)` 各占一格 —— 同一棵树的两个按钮必须能同时在条上排队（S3 红线）。
+  stageWidgetAction: (input) => {
+    const active = get().activeSessionId
+    if (!input || typeof input !== 'object') return 'rejected'
+    const sid = typeof input.sessionId === 'string' ? input.sessionId : ''
+    if (!sid || !active || sid !== active) {
+      // 明确留痕：静默丢弃正是「点了没反应」类报障的成因（AGENTS.md：绝不静默失败）。
+      console.warn('[widget] 丢弃跨会话动作：', { sessionId: sid, active, uiId: input.uiId })
+      return 'rejected'
+    }
+    const uiId = typeof input.uiId === 'string' ? input.uiId.trim() : ''
+    const kind = typeof input.kind === 'string' ? input.kind.trim() : ''
+    // 动作 id 缺省 `submit`（组件只有一个提交动作）；块树必须显式给（Button.action）。
+    // 形状与 blockSpec 的 `isValidActionId` 同一个字符集：这个值会原样进动作消息的
+    // `action` 字段，宽松一点就等于允许把任意文本塞进机器可读的那一半。
+    const action = typeof input.action === 'string' && input.action.trim() ? input.action.trim() : 'submit'
+    const body = typeof input.text === 'string' ? input.text.trim() : ''
+    if (!uiId || !kind || !body) return 'rejected'
+    if (!/^[a-z0-9-]{1,40}$/.test(action)) {
+      console.warn('[widget] 动作 id 形状非法，已拒绝：', action)
+      return 'rejected'
+    }
+    const isBlock = kind === BLOCK_ACTION_KIND
+    // payload ≤ 2 KB（协议 §2 的 value 上限；超出**硬拒**而不是截断 —— 截断等于替模型改话）
+    if (input.data !== undefined) {
+      try {
+        const size = new TextEncoder().encode(JSON.stringify(input.data) ?? '').length
+        if (size > WIDGET_VALUE_MAX_BYTES) {
+          console.warn('[widget] 动作 payload 超限，已拒绝：', size)
+          return 'rejected'
+        }
+      } catch {
+        return 'rejected'
+      }
+    }
+    const key = widgetActionKey(sid, uiId, action, input.data)
+    if (widgetSeenRecently(key)) {
+      // 块树的重复不需要静默：读者刚点了一个按钮，而条上已经没有这一条（上一轮发过了）
+      // —— 不说一句话就是「点了没反应」。组件路径保持静默（重挂载/重放会重发同一条）。
+      if (isBlock) set({ toast: { msg: i18nT('blocks.actionDuplicate'), kind: 'error', id: Date.now() } })
+      return 'duplicate'
+    }
+    widgetActionSeen.set(key, Date.now())
+    const draftKey = widgetDraftKey(get().workspace ?? '', sid)
+    const row: StagedWidgetAction = {
+      key,
+      uiId,
+      action,
+      sessionId: sid,
+      ...(typeof input.blockId === 'string' && input.blockId ? { blockId: input.blockId } : {}),
+      kind,
+      text: body,
+      original: body,
+      ...(input.data === undefined ? {} : { data: input.data }),
+      edited: false,
+      ts: Date.now(),
+    }
+    set((s) => {
+      // 组件（kind ≠ block）：同一实例只占一格（S1 起的行为，一个组件只有一个提交动作）。
+      // 块树：只替换**同一个 (树, 动作, data)** 那一格 —— 同树的不同按钮互不顶掉。
+      const list = (s.stagedWidgetActions[draftKey] ?? []).filter((a) => a.key !== key && (isBlock || a.uiId !== uiId))
+      return { stagedWidgetActions: { ...s.stagedWidgetActions, [draftKey]: [...list, row] } }
+    })
+    // 运行期信号：组件据此禁用并显示「待发送」（消息块要等 user_inputs_consumed 才有）。
+    // 块树跳过：运行期信号按**实例**记账（`bt-` 是一棵树，多个按钮共用一格，
+    // 写「待发送/已发送」只会让另一个按钮显示别人的状态）。
+    if (!isBlock) setWidgetRuntime(sid, uiId, { pending: true })
+    return 'staged'
+  },
+
+  editStagedAction: (draftKey, key, text) => {
+    const list = get().stagedWidgetActions[draftKey]
+    const cur = list?.find((a) => a.key === key)
+    if (!cur) return
+    const next = typeof text === 'string' ? text : ''
+    set((s) => ({
+      stagedWidgetActions: {
+        ...s.stagedWidgetActions,
+        [draftKey]: (s.stagedWidgetActions[draftKey] ?? []).map((a) =>
+          a.key === key ? { ...a, text: next, edited: next.trim() !== a.original.trim() } : a,
+        ),
+      },
+    }))
+  },
+
+  discardStagedAction: (draftKey, key) => {
+    const list = get().stagedWidgetActions[draftKey]
+    const cur = list?.find((a) => a.key === key)
+    if (!cur) return
+    // 丢弃 = 这次动作**没有被接受**：只释放**它自己**那条去重记录（同一棵树里别的按钮、
+    // 别的动作各有一条），读者可以重新点同一个按钮
+    // （否则「丢弃 → 再点同一个」会毫无反应，看起来就是组件坏了）。
+    widgetActionSeen.delete(cur.key)
+    const rest = (list ?? []).filter((a) => a.key !== key)
+    const next = { ...get().stagedWidgetActions }
+    if (rest.length) next[draftKey] = rest
+    else delete next[draftKey]
+    set({ stagedWidgetActions: next })
+    if (cur.kind !== BLOCK_ACTION_KIND) clearWidgetPending(cur.sessionId, cur.uiId)
+  },
+
+  clearStagedWidgetAction: (draftKey, key) => {
+    const list = get().stagedWidgetActions[draftKey]
+    const cur = list?.find((a) => a.key === key)
+    if (!cur) return
+    const rest = (list ?? []).filter((a) => a.key !== key)
+    const next = { ...get().stagedWidgetActions }
+    if (rest.length) next[draftKey] = rest
+    else delete next[draftKey]
+    set({ stagedWidgetActions: next })
+    // 已发送：运行期信号置 sent —— 组件立刻显示「已发送」，不必等消息块回放
+    // （`ask()` 只是把消息放进暂存队列，块要等 user_inputs_consumed 才出现；
+    //  20-perf R4：点了没反应是交互体验的最大杀手）。块树不写（见 stageWidgetAction）。
+    if (cur.kind === BLOCK_ACTION_KIND) return
+    setWidgetRuntime(cur.sessionId, cur.uiId, {
+      pending: false,
+      sent: { action: cur.action, ...(cur.data === undefined ? {} : { data: cur.data }) },
+    })
   },
 
   // 虚拟 Project（插件）水合：发 plugin_projects_list；回执在 dispatchEvent 的
@@ -11775,6 +12166,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     // runtime 解析，§4.2）。归属必须同步清掉：会话 id 被复用时不能继承旧路径。
     send({ type: 'delete_session', payload: { workspace: path, session_id: sid } })
     forgetSessionOwnerPath(sid)
+    // 原生组件的运行期信号（待发送/已发送）按会话键落在模块表里：会话被删就一起回收，
+    // 否则「同一个 id 被复用」的新会话会捡到旧组件的已发送态（协议 §6 的状态只属于那一段记录）。
+    forgetWidgetRuntime(sid)
     const s = get()
     const overrides = { ...s.titleOverrides }
     delete overrides[titleKey(path, sid)]
@@ -12123,7 +12517,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       const questions = v.questions.filter((q) => q.id !== batchId)
       return setView(s, sid, { ...v, questions }, { questions })
     })
-    send({ type: 'answer_question', payload: { session_id: sid, batch_id: batchId, answers } })
+    // 结构化回答（G1，协议 §3.3）：`value` 由**面板**按当前题的 kind 构造（只有它知道
+    // 精确的选择态：点的是哪个选项 id、勾了哪几项、哪个 form 字段是数字）；store 是
+    // **边界**，只做两件事 —— 形状/上限窄化（不合格就丢掉 value、保留 answer），以及
+    // 与 `answer` 一起原样送出。Go 侧两个通道并存，`answer` 逐字不变。
+    const payload = answers.map((a) => {
+      const value = outboundAnswerValue(a.value)
+      return value
+        ? { question_id: a.question_id, answer: a.answer, value }
+        : { question_id: a.question_id, answer: a.answer }
+    })
+    send({ type: 'answer_question', payload: { session_id: sid, batch_id: batchId, answers: payload } })
   },
 
   sendToAgent: (taskId, text) => {

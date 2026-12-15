@@ -7,7 +7,7 @@
 // A − B 就是**解析**这一份账；B 本身是「用现成的 AST 重建 React 树」的账。
 //
 // 用法：npx vite --port 5288 & node lab/probe-md-split.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))

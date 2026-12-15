@@ -190,13 +190,16 @@ func hintFor(status TaskStatus, records int) string {
 	if records == 0 {
 		return "暂无输出记录：任务可能刚启动（首条 start 记录尚未写出）、未启用落盘或已无输出"
 	}
+	// 措辞边界（2026-12 hint 清理）：投递是 best-effort（队列满/会话关闭只发事件），
+	// 任务状态里看不到「到底送达没有」——所以不写「已送达」，只写「应已送达」+ 自查路径。
+	// interrupted 是终态：agent_send 只对运行中的任务有效，续跑要用 agent_resume。
 	switch status {
 	case TaskRunning, TaskInterrupting:
-		return "仍在运行：继续做其他独立步骤即可——结果完成时会自动送达主会话，无需轮询"
+		return "仍在运行：继续做其他独立步骤即可，无需轮询——完成时结果会推回主会话；若之后上下文里没有那条消息，用 mode=lines 读这份 journal"
 	case TaskCompleted:
-		return "已完成：完整结果已自动送达主会话，此处仅供核对"
+		return "已完成（status=completed）：结果应已作为一条 task_result 消息推回主会话；若上下文里没有它，用 mode=lines 读这份 journal 的末段"
 	case TaskInterrupted:
-		return "任务已被中断（非失败）：如需调整方向可用 agent_send 继续对话或重新派生任务"
+		return "任务已被中断（终态，非失败）：agent_send 只对运行中的任务有效；要继续这条任务的上下文用 agent_resume（同一 task_id），要换方向用 agent_spawn 派生新任务"
 	case TaskAbandoned:
 		return "任务已被弃置（会话重启等），不会有后续输出"
 	default: // failed 等
@@ -393,7 +396,7 @@ func progressView(info TaskInfo, pg JournalProgress, waited int, wake string) ta
 	view.Hint = hintFor(info.Status, pg.Records)
 	if wake == "progress" && (info.Status == TaskRunning || info.Status == TaskInterrupting) {
 		view.Hint = "已因 journal 新记录返回（任务仍在运行）：拿到的是最新一轮进展；继续其他工作即可，" +
-			"完成时结果会自动送达主会话"
+			"完成时结果会推回主会话（没看到那条消息时用 mode=lines 读这份 journal）"
 	}
 	if view.Lines != nil && view.Lines.Total > 0 {
 		view.Hint += linesHint(view.Lines)

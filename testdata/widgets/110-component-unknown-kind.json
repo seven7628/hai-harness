@@ -1,0 +1,15 @@
+{
+  "name": "未知 kind：slider",
+  "target": "component",
+  "expect": "reject",
+  "why": "kind 是闭集 choice|multi|confirm|form|text，未知 kind 必须报错而不是降级",
+  "code": "unknown_kind",
+  "payload": {
+    "kind": "slider",
+    "question": "拖到哪个档位？",
+    "spec": {
+      "min": 1,
+      "max": 10
+    }
+  }
+}

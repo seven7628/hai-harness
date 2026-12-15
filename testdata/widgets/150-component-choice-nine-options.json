@@ -1,0 +1,51 @@
+{
+  "name": "choice 有 9 个选项",
+  "target": "component",
+  "expect": "reject",
+  "why": "options 上限 8 项（超限一律拒绝，不截断）",
+  "code": "options_count",
+  "payload": {
+    "kind": "choice",
+    "question": "用哪个？",
+    "spec": {
+      "options": [
+        {
+          "id": "o1",
+          "label": "选项 1"
+        },
+        {
+          "id": "o2",
+          "label": "选项 2"
+        },
+        {
+          "id": "o3",
+          "label": "选项 3"
+        },
+        {
+          "id": "o4",
+          "label": "选项 4"
+        },
+        {
+          "id": "o5",
+          "label": "选项 5"
+        },
+        {
+          "id": "o6",
+          "label": "选项 6"
+        },
+        {
+          "id": "o7",
+          "label": "选项 7"
+        },
+        {
+          "id": "o8",
+          "label": "选项 8"
+        },
+        {
+          "id": "o9",
+          "label": "选项 9"
+        }
+      ]
+    }
+  }
+}

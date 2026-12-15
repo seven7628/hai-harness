@@ -10,7 +10,7 @@
 //
 // 用法：npx vite --port 5288 & node lab/probe-cv.mjs [--blocks=3]
 import { readFileSync } from 'node:fs'
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const CP_PATH = process.env.CP_PATH || '/tmp/real-cp-settled.json'

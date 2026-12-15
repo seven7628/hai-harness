@@ -211,6 +211,7 @@ function MCPUserDetail({ onBack }: { onBack: () => void }) {
               {editingName !== name && (
                 <>
                   <div className="mcp-s-cmd mono">{displayCmd(c) || '—'}</div>
+                  {st?.name_warning && <div className="mcp-s-warn" title={st.name_warning}>{t('mcp.nameWarning')}</div>}
                   {st?.state === 'error' && st?.error && <div className="mcp-s-err mono">{st.error}</div>}
                 </>
               )}
@@ -371,6 +372,7 @@ function MCPProjectDetail({ proj, onBack }: { proj: MCPProjectInfo; onBack: () =
                       ? `${s.command ?? ''}${s.args?.length ? ' ' + s.args.join(' ') : ''}`
                       : (s.url ?? '')}
                   </div>
+                  {s.name_warning && <div className="mcp-s-warn" title={s.name_warning}>{t('mcp.nameWarning')}</div>}
                   {s.state === 'error' && s.error && <div className="mcp-s-err mono">{s.error}</div>}
                 </>
               )}

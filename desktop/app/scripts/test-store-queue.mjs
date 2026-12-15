@@ -1572,5 +1572,69 @@ assert.equal(viewOf()?.activeHook?.name, 'main-boot', '子 agent 的结束不得
 EV('hook_run_end', { event: 'SessionStart', dispatch_id: 'd42f' })
 console.log('PASS 场景42：hook 等待头随主 run 收尾清理，async/子 agent 不冒充等待')
 
+// ===== 场景 43：会话展示成本的口径（2026-12-14 报障）=====
+// 用户报障：「为何某个会话切换 Provider 或者模型之后该会话的 cost 就从 0 开始计费了」。
+// 现场：配额端点（上游每笔自报实收 0、清单价 > 0）跑了 $23 清单价之后，一笔本地折算的
+// 失败轮（$0.04184）把整栏读数换成那笔实收 —— 按**会话累计值**求值就会中途换基准。
+// 契约：展示值是**逐笔回落**（实收 > 0 ? 实收 : 清单价），只加不减；实收/清单价各自独立记账。
+setup()
+const QUOTA_USAGE = { Input: 11947, Output: 214, CacheRead: 11776 }
+// 现场量级：18,308 笔配额调用累计 $22.98 清单价（这里用两笔大额近似同一量级，
+// 关键在于清单价 ≫ 那笔失败轮的实收 —— 塌陷只在两者量级差很大时可见）。
+EV('llm_end', {
+  run_id: 'r43', request_id: 'q43a', model: 'deepseek-v4.1-flash',
+  usage: QUOTA_USAGE, cost_usd: 0, list_cost_usd: 11.492223,
+})
+let st43 = useAppStore.getState()
+assert.equal(st43.costUsd, 0, '配额调用实收为 0')
+assert.ok(Math.abs(st43.listCostUsd - 11.492223) < 1e-9, `清单价应累计（got ${st43.listCostUsd}）`)
+assert.ok(Math.abs(st43.shownCostUsd - 11.492223) < 1e-9,
+  `配额会话的展示值按清单价走（got ${st43.shownCostUsd}）`)
+EV('llm_end', { run_id: 'r43', request_id: 'q43b', model: 'deepseek-v4.1-flash', usage: QUOTA_USAGE, cost_usd: 0, list_cost_usd: 11.492223 })
+const before43 = useAppStore.getState().shownCostUsd
+assert.ok(Math.abs(before43 - 22.984446) < 1e-6, `失败轮之前展示值 = 清单价（got ${before43}）`)
+// 失败轮：上游中断前已产出 276k input，宿主按用户价表折算 $0.04184（Source=override）
+EV('llm_error', {
+  run_id: 'r43', attempt: 1, max_attempts: 3, will_retry: false, error_kind: 'permanent',
+  message: 'upstream stream interrupted before completion', partial_output: true,
+  cost_usd: 0.04184,
+  usage: { Input: 276329, Output: 653, CacheRead: 0, Cost: { Total: 41840, ListTotal: 41840, Priced: true, Source: 'override' } },
+})
+st43 = useAppStore.getState()
+assert.ok(Math.abs(st43.costUsd - 0.04184) < 1e-9,
+  `失败轮的成本必须记账（用户 2026-12-14：「失败轮如果有计费肯定要记录」），got ${st43.costUsd}`)
+assert.ok(st43.shownCostUsd >= before43, `展示值不得倒退：${before43} → ${st43.shownCostUsd}`)
+assert.ok(Math.abs(st43.shownCostUsd - (22.984446 + 0.04184)) < 1e-6,
+  `展示值 = 清单价累计 + 那笔实收（got ${st43.shownCostUsd}）`)
+// 旧口径（按会话累计求值）此刻会显示 $0.042 —— 正是报障现象，锁死它不再出现。
+const legacyShown = st43.costUsd > 0 ? st43.costUsd : st43.listCostUsd
+assert.ok(legacyShown < 1, `旧口径的读数就是报障那个数（got ${legacyShown}）`)
+assert.ok(st43.shownCostUsd > 20, `新口径必须仍在清单价量级（got ${st43.shownCostUsd}）`)
+// 真扣费会话：展示值就是实收（2026-11-30 决策不变）
+setup()
+EV('llm_end', {
+  run_id: 'r43c', request_id: 'q43c', model: 'deepseek-chat',
+  usage: { Input: 100000, Output: 10000 }, cost_usd: 0.021, list_cost_usd: 0.021,
+})
+st43 = useAppStore.getState()
+assert.ok(Math.abs(st43.shownCostUsd - 0.021) < 1e-9, `真扣费会话展示实收（got ${st43.shownCostUsd}）`)
+// 冷恢复：新 record 直接读桥算好的 shown_cost_usd（不是前端按累计值再猜一次）
+hydrateCheckpoint('s1', {
+  schema_version: 1, blocks: [], run_nodes: [], turns: [],
+  usage: { input: 3181510438, output: 11610836 },
+  cost_usd: 0.04184, list_cost_usd: 22.984446, shown_cost_usd: 23.026286, degraded: false,
+})
+assert.ok(Math.abs(useAppStore.getState().shownCostUsd - 23.026286) < 1e-6,
+  `新 record 应直接用 shown_cost_usd（got ${useAppStore.getState().shownCostUsd}）`)
+// 旧 record（升级前写入，没有该字段）→ 取实收/清单价的较大者：不许塌成那笔零星实收
+hydrateCheckpoint('s1', {
+  schema_version: 1, blocks: [], run_nodes: [], turns: [],
+  usage: { input: 3181510438, output: 11610836 },
+  cost_usd: 0.04184, list_cost_usd: 22.984446, degraded: false,
+})
+assert.ok(Math.abs(useAppStore.getState().shownCostUsd - 22.984446) < 1e-6,
+  `旧 record 迁移取较大者（got ${useAppStore.getState().shownCostUsd}）`)
+console.log('PASS 场景43：cost 展示值逐笔回落，失败轮照记且读数不倒退')
+
 console.log('STORE_TEST_PASS')
 process.exit(0)

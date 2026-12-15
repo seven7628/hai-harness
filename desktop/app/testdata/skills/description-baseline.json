@@ -1,0 +1,136 @@
+{
+  "version": 1,
+  "generated_by": "node scripts/test-skill-descriptions.mjs --update",
+  "why": "黄金基线：技能 description 的任何变化都必须出现在 git diff 里（描述 = 触发面，改它等于改行为）",
+  "limits": {
+    "min_runes": 80,
+    "max_runes": 300,
+    "jaccard_max": 0.35,
+    "min_user_triggers": 3
+  },
+  "skills": [
+    {
+      "name": "create-mode",
+      "set": "create-mode-skills",
+      "path": "desktop/vendor/create-mode-skills/create-mode/SKILL.md",
+      "version": "1.5.1",
+      "runes": 296,
+      "bytes": 332,
+      "sha256": "06f8d10eb71cd07ce12eb4009815f9be51d02f4cfc9efc22ca1a821535cc7efe",
+      "description": "Build custom HAI CreateMode extensions from the exposed panel and host APIs. Use when a developer wants to create, extend or debug a custom right panel, plugin or integration. Triggers: 插件, 面板, 右栏, 文档面板, PDF 阅读器, 自定义开发, plugin, panel, extension, integration. Not for one-off scripts or plain Q&A.",
+      "triggers": [
+        "插件",
+        "面板",
+        "右栏",
+        "文档面板",
+        "PDF 阅读器",
+        "自定义开发",
+        "plugin",
+        "panel",
+        "extension",
+        "integration"
+      ],
+      "user_triggers": [
+        "插件",
+        "面板",
+        "文档面板",
+        "PDF 阅读器",
+        "自定义开发",
+        "integration"
+      ]
+    },
+    {
+      "name": "visual-review",
+      "set": "visual-skills",
+      "path": "desktop/vendor/visual-skills/visual-review/SKILL.md",
+      "version": "1.0.1",
+      "runes": 293,
+      "bytes": 333,
+      "sha256": "aa96cbec889ba248eecfbea81cafcd61b6e14df614883766beb88ca79341a1c5",
+      "description": "Use when something already looks built and the question is whether it is good: audit, critique, visual QA. Returns prioritized findings with concrete fixes. Triggers: 审查, 评审, 优化建议, 不好看, 排版, 对比度, 无障碍, accessibility, contrast, typography, spacing. Not for producing a new visual — use visual-ui.",
+      "triggers": [
+        "审查",
+        "评审",
+        "优化建议",
+        "不好看",
+        "排版",
+        "对比度",
+        "无障碍",
+        "accessibility",
+        "contrast",
+        "typography",
+        "spacing"
+      ],
+      "user_triggers": [
+        "审查",
+        "优化建议",
+        "不好看",
+        "排版",
+        "对比度",
+        "typography",
+        "spacing"
+      ]
+    },
+    {
+      "name": "visual-ui",
+      "set": "visual-skills",
+      "path": "desktop/vendor/visual-skills/visual-ui/SKILL.md",
+      "version": "1.8.1",
+      "runes": 289,
+      "bytes": 363,
+      "sha256": "2c5b7c33517c2da7072f39fd8d46cd3ce0fc8620a426c15dbdbfd52d808dd9d9",
+      "description": "Use when the user wants a summary, explanation or comparison of a system, a change or numbers, or a diagram: the ```html``` block IS the whole answer. Triggers: 总结, 梳理, 讲解, 汇报, 方案, 架构, 系统结构, 调用链, 时序, 流程图, 数据模型, 实体关系, ER图, 图表, 看板, dashboard. Not for auditing an existing UI (visual-review).",
+      "triggers": [
+        "总结",
+        "梳理",
+        "讲解",
+        "汇报",
+        "方案",
+        "架构",
+        "系统结构",
+        "调用链",
+        "时序",
+        "流程图",
+        "数据模型",
+        "实体关系",
+        "ER图",
+        "图表",
+        "看板",
+        "dashboard"
+      ],
+      "user_triggers": [
+        "总结",
+        "梳理",
+        "讲解",
+        "方案",
+        "架构",
+        "调用链",
+        "时序",
+        "数据模型",
+        "图表",
+        "看板",
+        "dashboard"
+      ]
+    }
+  ],
+  "pairs": [
+    {
+      "a": "visual-review",
+      "b": "create-mode",
+      "jaccard": 0.0149,
+      "contested_triggers": []
+    },
+    {
+      "a": "visual-review",
+      "b": "visual-ui",
+      "jaccard": 0.0139,
+      "contested_triggers": []
+    },
+    {
+      "a": "visual-ui",
+      "b": "create-mode",
+      "jaccard": 0.0143,
+      "contested_triggers": []
+    }
+  ]
+}

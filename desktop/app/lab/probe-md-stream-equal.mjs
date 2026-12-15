@@ -8,7 +8,7 @@
 // 覆盖三种形态：① 停在段落边界 ② 停在列表中间 ③ 停在未闭合的代码围栏里
 //
 // 用法：npx vite --port 5288 & node lab/probe-md-stream-equal.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))

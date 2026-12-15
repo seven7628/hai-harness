@@ -1,0 +1,20 @@
+{
+  "name": "Tabs 里放非 Tab（Text）→ children_invalid",
+  "expect": "reject",
+  "code": "children_invalid",
+  "why": "§4 第一条：Tabs 只接受 Tab。错误必须精确到「Tabs 只接受 Tab（收到 Text）」，而不是泛泛 invalid",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "Tabs",
+        {},
+        [
+          "Text",
+          {},
+          "不是页签"
+        ]
+      ]
+    ]
+  }
+}

@@ -1,7 +1,7 @@
 // 探针：主 run 已 AgentEnd（Worked 已收起）之后，一个**新的顶层 run** 起跑时，
 // 已经结算的那一轮会不会被重新展开成 Working（= 页面上下抖 2~4s 的形态）。
 // 判据：最后一轮的高度 / data-open / 有没有长出 cy-live。
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const b = await Browser.launch({ width: 1280, height: 720 })
 const page = await b.newPage({ width: 1280, height: 720 })

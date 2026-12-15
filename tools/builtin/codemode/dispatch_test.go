@@ -162,6 +162,44 @@ func TestInitPayloadCarriesOnlyCallableTiers(t *testing.T) {
 	}
 }
 
+// TestInitPayloadCarriesOuterToolsForDirectHint mode:"only" 的外侧工具要随 init 下去：
+// 沙箱 Proxy 是 tools.<name> 的第一道门，没有这份名单，`tools.read_file({...})` 只能回
+// 含糊的 unknown tool，而宿主的「直接调它，别包进脚本」永远到不了模型。
+func TestInitPayloadCarriesOuterToolsForDirectHint(t *testing.T) {
+	t.Parallel()
+	tool := New(Options{
+		Tools: func() []tools.Tool {
+			return []tools.Tool{
+				newTierStub("read_file", tools.ExposureDirect),
+				newTierStub("deep_thing", tools.ExposureCodemode),
+			}
+		},
+		Mode:       func() Mode { return ModeOnly },
+		OuterTools: []string{"read_file"},
+	})
+	snap := tool.snapshot()
+	cat, err := BuildCatalog(DescribeOptions{
+		Tools:      snap.catalog,
+		ListDirect: true,
+		Exclude:    tool.excludeForMode(),
+	})
+	if err != nil {
+		t.Fatalf("BuildCatalog: %v", err)
+	}
+	var payload initPayload
+	if err := json.Unmarshal((&bridge{cat: cat}).initPayload(nil), &payload); err != nil {
+		t.Fatalf("init 载荷不是合法 JSON: %v", err)
+	}
+	if len(payload.Outer) != 1 || payload.Outer[0] != "read_file" {
+		t.Fatalf("init.outer = %v, want [read_file]", payload.Outer)
+	}
+	for _, tl := range payload.Tools {
+		if tl.Name == "read_file" {
+			t.Fatalf("外侧工具不该进脚本工具表: %+v", payload.Tools)
+		}
+	}
+}
+
 // TestChildIDsAreUniqueAndAnchored 子调用 id 必须唯一且看得出归属（记录/审批锚都靠它）。
 func TestChildIDsAreUniqueAndAnchored(t *testing.T) {
 	t.Parallel()

@@ -17,9 +17,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/seven7628/hai-harness/events"
 )
 
 // bashBGAlive 探活（signal 0）：true = 进程还在。
@@ -156,5 +159,68 @@ func TestBashDescriptionStatesProcessContract(t *testing.T) {
 		if !strings.Contains(d, want) {
 			t.Fatalf("工具描述里缺少 %q（进程收尾契约）:\n%s", want, d)
 		}
+	}
+}
+
+// TestBashRunInBackgroundPublishesTask：run_in_background 不只是返回 pid —— 它要让
+// 这个常驻进程在会话里成为一张**可见任务卡**：
+//   - 起进程成功即发 TaskPromoted(Process=true)，TaskId = 本次调用的 tooltask-*；
+//   - 进程退出后发 TaskEnd(completed)（前端据此把任务从 running 收敛）。
+//
+// 为什么钉这条：2026-12 用户报障「指定 run_in_background 后会话里没有生成 task」。
+// 根因不是 task_id 没生成（每次调用都有），而是这条路径从来不发任务事件。
+func TestBashRunInBackgroundPublishesTask(t *testing.T) {
+	dir := t.TempDir()
+	tool := NewBashTool(dir, 5*time.Second, nil, nil)
+	var mu sync.Mutex
+	var got []events.Event
+	ctx := events.WithToolContextForRun(context.Background(), "run-1", "", 0,
+		func(_ context.Context, e events.Event) {
+			mu.Lock()
+			got = append(got, e)
+			mu.Unlock()
+		}, nil, nil)
+	ctx = events.WithCallId(ctx, "call-1")
+	ctx = events.WithCallTaskID(ctx, "tooltask-bgtest")
+
+	out, err := tool.Call(ctx, "call-1",
+		`{"command":`+strconv.Quote("sleep 0.2")+`,"run_in_background":true}`)
+	if err != nil {
+		t.Fatalf("后台启动失败: %v (out=%q)", err, out)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var promoted *events.TaskPromoted
+	var end *events.TaskEnd
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		for _, e := range got {
+			switch ev := e.(type) {
+			case *events.TaskPromoted:
+				promoted = ev
+			case *events.TaskEnd:
+				end = ev
+			}
+		}
+		mu.Unlock()
+		if promoted != nil && end != nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if promoted == nil {
+		t.Fatalf("没有 TaskPromoted（进程没被登记成任务）: %+v", got)
+	}
+	if promoted.TaskId != "tooltask-bgtest" || promoted.Kind != "tool" || promoted.Name != "bash" {
+		t.Fatalf("TaskPromoted = %+v，want tooltask-bgtest/tool/bash", promoted)
+	}
+	if !promoted.Process {
+		t.Fatal("TaskPromoted.Process 必须为 true（前端据此区分「启动调用返回」与「任务完成」）")
+	}
+	if end == nil {
+		t.Fatalf("进程退出后没有 TaskEnd（任务卡会永远停在 running）: %+v", got)
+	}
+	if end.TaskId != "tooltask-bgtest" || end.Status != "completed" {
+		t.Fatalf("TaskEnd = %+v，want tooltask-bgtest/completed", end)
 	}
 }

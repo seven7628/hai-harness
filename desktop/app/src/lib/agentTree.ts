@@ -10,6 +10,7 @@
 //             parentId = task_started.parent_run_id（谁派的就挂谁下面）
 // 只按 run/task 的父子锚点连边，**不按时间排序猜**：并发派发时时间序等于没有信息。
 import type { AsyncTaskStatus } from '../store/useAppStore'
+import { toolNodeLabel } from './toolSummary'
 
 export type AgentNodeKind = 'agent' | 'task'
 
@@ -30,6 +31,8 @@ export interface AgentTreeInput {
   taskId?: string
   /** task 节点：发起它的工具名（图标/文案区分 bash 与子 agent） */
   toolName?: string
+  /** task 节点：常驻进程（不能按工具调用结束收敛；不显示停止按钮） */
+  process?: boolean
   status?: AgentNodeStatus
   startedAt?: number
   /** 结算时长（runNodes/blocks 的 dur_ms）：子会话页顶部的时长用它兜底 */
@@ -50,6 +53,8 @@ export interface AgentTreeNode {
   label: string
   taskId?: string
   toolName?: string
+  /** task 节点：常驻进程（bash run_in_background）；停止入口不在任务树里 */
+  process?: boolean
   /** 相对根的深度：1 = 直接挂在当前会话下 */
   depth: number
   status?: AgentNodeStatus
@@ -111,6 +116,7 @@ export function buildAgentTree(input: AgentTreeInput[], opts?: { order?: 'asc' |
           if (it.label) prev.label = it.label
           if (it.parentId) prev.parentId = it.parentId
           if (it.kind === 'agent') prev.kind = 'agent'
+          if (it.process) prev.process = true
           rank.set(id, itRank)
         }
         // 旧 run 的卡片/节点晚到：只允许它补 label 之类的静态字段，绝不能回写
@@ -125,6 +131,7 @@ export function buildAgentTree(input: AgentTreeInput[], opts?: { order?: 'asc' |
       if (!prev.label && it.label) prev.label = it.label
       if (!prev.taskId && it.taskId) prev.taskId = it.taskId
       if (!prev.toolName && it.toolName) prev.toolName = it.toolName
+      if (it.process) prev.process = true
       if (!prev.startedAt && it.startedAt) prev.startedAt = it.startedAt
       // 同一 run：来源等级不低才允许覆盖运行态。卡片（1）能盖 runNode（0），
       // runNode 不能反过来把卡片的 interrupting 改回 running。
@@ -155,6 +162,7 @@ export function buildAgentTree(input: AgentTreeInput[], opts?: { order?: 'asc' |
       label: it.label || '',
       taskId: it.taskId || undefined,
       toolName: it.toolName || undefined,
+      process: it.process || undefined,
       depth: 1, // 占位，下面按父链重算
       status: it.status,
       startedAt: it.startedAt,
@@ -380,10 +388,13 @@ export interface ViewTaskBlock {
   parentTaskId?: string
   label?: string
   name?: string
+  /** 工具调用的实际参数 JSON：任务节点据此显示「bash <命令>」而不是只有工具名 */
+  args?: string
   toolName?: string
   status?: string
   startedAt?: number
   promoted?: boolean
+  process?: boolean
 }
 
 /**
@@ -456,9 +467,12 @@ export function agentTreeFromView(
       id: b.taskId,
       parentId: b.parentTaskId || (b.parentRunId ? (keyOfRun.get(b.parentRunId) || b.parentRunId) : undefined),
       kind: 'task',
-      label: b.kind === 'async_task' ? b.label : b.name,
+      // 被摘离的工具任务：显示「工具名 + 参数摘要」（bash → 命令），否则左栏只剩
+      // 一排一模一样的 "bash"（2026-12 用户报障：四个 bash 完全分不清谁是谁）。
+      label: b.kind === 'async_task' ? b.label : toolNodeLabel(b.name ?? '', b.args ?? ''),
       taskId: b.taskId,
       toolName: b.kind === 'async_task' ? b.toolName : b.name,
+      process: b.kind === 'tool' ? b.process : undefined,
       status: b.status as AgentNodeStatus | undefined,
       startedAt: b.startedAt,
       priority: 1,

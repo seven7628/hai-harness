@@ -62,6 +62,12 @@ type initPayload struct {
 	// 而不是等脚本跑完才被判「写入没生效」。限额的**数值**只有一份真源（store.go 的常量），
 	// 沙箱不自己写常数；宿主侧 Pending.Set 仍是权威（纵深）。
 	StoreLimits *storeLimits `json:"store_limits,omitempty"`
+	// Outer 本会话「声明给模型、脚本不可达」的工具（mode:"only" 的外侧工具，raw 名）。
+	//
+	// 沙箱的 Proxy 是 tools.<name> 的第一道门：没有它，`tools.read_file({...})` 只能回
+	// 一句含糊的 unknown tool，而宿主侧明明有一条「直接调它，别包进脚本」的指路错误
+	// （bridge.resolve 的 isDirectOnly 分支）。名字是宿主给的**事实**，沙箱不猜。
+	Outer []string `json:"outer,omitempty"`
 }
 
 // storeLimits store 的双限额（沙箱侧 store() 的快速失败用；数值来自 store.go）。
@@ -140,22 +146,23 @@ type describeRequest struct {
 	Name string `json:"name"`
 }
 
-// describeReply describeTool 的回执（含所属 namespace 的 instructions —— 长使用
-// 指引刻意不进描述（预算只有 3000 token），要它就读这里）。
+// describeReply describeTool 的回执 = 一份与 function_call / MCP tools/list 同形的
+// 工具定义：name + description + parameters（**原始 JSON Schema**，不是摘要），外加
+// namespace 的长使用指引（预算只有 3000 token，长文刻意不进描述，要它就读这里）。
+//
+// 为什么回原始 schema 而不是自造的扁平参数表：模型的训练数据里 function_call 的
+// `parameters` / MCP 的 `inputSchema` 就是这个形状，type / required / enum / default /
+// array items / 嵌套对象**一次全在**；自造形状每漏一个关键字就多一轮「猜参数」。
+// 2026-12 报障的原话：「不知道类型，不知道是否必填，不知道 Enum 有哪些」—— 那些字段
+// 工具 schema 里本来都有，丢的是投影。
 type describeReply struct {
-	Name                  string      `json:"name"`
-	ScriptName            string      `json:"script_name"`
-	Description           string      `json:"description,omitempty"`
-	Params                []paramView `json:"params,omitempty"`
-	Namespace             string      `json:"namespace,omitempty"`
-	NamespaceDescription  string      `json:"namespace_description,omitempty"`
-	NamespaceInstructions string      `json:"namespace_instructions,omitempty"`
-}
-
-// paramView 参数签名的一项（脚本可读形状；descriptions.Param 是渲染用的内部形状）。
-type paramView struct {
-	Name     string `json:"name"`
-	Optional bool   `json:"optional,omitempty"`
+	Name                  string          `json:"name"`
+	ScriptName            string          `json:"script_name"`
+	Description           string          `json:"description,omitempty"`
+	Parameters            json.RawMessage `json:"parameters,omitempty"`
+	Namespace             string          `json:"namespace,omitempty"`
+	NamespaceDescription  string          `json:"namespace_description,omitempty"`
+	NamespaceInstructions string          `json:"namespace_instructions,omitempty"`
 }
 
 // ---- 3) scaffold 源码（宿主注入的 JS）----
@@ -277,9 +284,18 @@ globalThis.store = async (key, value) => {
 
 // searchTools / describeTool：检索与描述都在宿主侧（目录与 namespace 的 instructions
 // 都在那里）。宿主侧实现的价值是「换检索算法不动沙箱」—— BM25 排在 P2-b。
+//
+// 报错必须**可教**（2026-12 报障：脚本里写 searchTools({query:"…"}) 只拿到一句
+// "query must be a string" —— 既没回显收到了什么，也没给出正确写法，模型当轮无法自纠，
+// 只能再赌一次）。描述侧同源的问题一并改了：那句 "(searchTools takes {limit, namespace,
+// exact})" 容易被读成「整个参数是一个对象」，所以签名统一写成 (query, opts?)，把 string
+// 是第一位、options 是第二位说死。
+const argKind = (v) => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v);
+
 globalThis.searchTools = async (query, options) => {
-  if (typeof query !== 'string') {
-    throw new Error('searchTools(query): query must be a string');
+  if (typeof query !== 'string' || query === '') {
+    throw new Error('searchTools(query, opts?): query must be a non-empty string, got ' + argKind(query) +
+      ' - the search words are the FIRST argument: searchTools("some words", {limit, namespace, exact})');
   }
   // 第二个参数两种形态都认：数字（老写法 searchTools(q, 50)）与对象
   // {limit, namespace, exact}（新写法）。老写法必须继续可用 —— 已写好的脚本不该因为
@@ -298,7 +314,8 @@ globalThis.searchTools = async (query, options) => {
 
 globalThis.describeTool = async (name) => {
   if (typeof name !== 'string' || name === '') {
-    throw new Error('describeTool(name): name must be a non-empty string');
+    throw new Error('describeTool(name): name must be a non-empty string, got ' + argKind(name) +
+      ' - call describeTool("tool_name")');
   }
   return await hostCall(OP_DESCRIBE, { name: name });
 };

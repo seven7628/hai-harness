@@ -1,7 +1,7 @@
 // 子智能体视角的数据口径探针（真浏览器 + mock 传输层）：
 //   聚焦某个子 agent 后，右栏/composer 的 ctx 读数与运行时长到底取的是谁的数据。
 // 用法：先起 vite dev（5288），再 node lab/probe-subagent-stats.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))

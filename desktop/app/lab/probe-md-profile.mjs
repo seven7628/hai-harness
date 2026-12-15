@@ -5,7 +5,7 @@
 // 按 self time 聚合到函数名（采样法，只看主线程）。
 //
 // 用法：npx vite --port 5288 & node lab/probe-md-profile.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))

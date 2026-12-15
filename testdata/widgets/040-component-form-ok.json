@@ -1,0 +1,45 @@
+{
+  "name": "form：四个字段（text/textarea/number/select）",
+  "target": "component",
+  "expect": "accept",
+  "why": "form ≤6 字段、id 唯一、类型闭集、select 给非空 options、文本 max ≤500",
+  "payload": {
+    "kind": "form",
+    "question": "新建一个定时任务",
+    "spec": {
+      "fields": [
+        {
+          "id": "name",
+          "label": "任务名",
+          "type": "text",
+          "placeholder": "daily-report",
+          "required": true,
+          "max": 40
+        },
+        {
+          "id": "prompt",
+          "label": "提示词",
+          "type": "textarea",
+          "required": true,
+          "max": 500
+        },
+        {
+          "id": "retries",
+          "label": "重试次数",
+          "type": "number",
+          "max": 5
+        },
+        {
+          "id": "tz",
+          "label": "时区",
+          "type": "select",
+          "options": [
+            "Asia/Shanghai",
+            "UTC"
+          ],
+          "required": true
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "choice：选项的 id 显式写成 null（当作没声明）",
+  "target": "component",
+  "expect": "accept",
+  "why": "B-4：Go/TS 对 null 的判定必须一致 —— null = 未声明（与 isJSONNull 同口径），不是类型错误。id 可选，null 等于没给",
+  "payload": {
+    "kind": "choice",
+    "question": "用哪个方案？",
+    "spec": {
+      "options": [
+        { "id": null, "label": "方案 A" },
+        { "id": null, "label": "方案 B" }
+      ]
+    }
+  }
+}

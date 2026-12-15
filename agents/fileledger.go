@@ -320,7 +320,13 @@ func (l *failureLedger) render() string {
 // 任何拦截理由；也正因如此，交接段不会渲染已被后续动作取代的失败。
 // 只记 engine 执行过的结果（calls ⊇ results 的反查）：模式/hook 拒绝与守卫自身的
 // 拦截结果**不**记账 —— 否则被拦的调用会刷新自己的轮次，变成「永久拦截」。
-func recordToolOutcomes(ac *AgentContext, calls []core.ToolCall, results []core.ToolResult) {
+//
+// readOnly 是调用方解析出来的「工具自报只读」表（tools.ReadOnlyTool；缺项 = 不知道）。
+// 判据从「写死 write_file/edit_file/todo_*」改成「**除只读声明外**一律算可能改状态」，
+// 因为旧白名单看不见 shell 侧写的盘（sed -i / git apply / 代码生成器 / 表单渲染器）——
+// 2026-12 报障：同一轮里 go build 失败、bash 修好，下一轮原样重跑被拦，还被告知
+// "nothing changed since"，模型只能改参数瞎试。
+func recordToolOutcomes(ac *AgentContext, calls []core.ToolCall, results []core.ToolResult, readOnly map[string]bool) {
 	if ac == nil || ac.failures == nil {
 		return
 	}
@@ -342,23 +348,23 @@ func recordToolOutcomes(ac *AgentContext, calls []core.ToolCall, results []core.
 		})
 	}
 	for _, tc := range calls {
-		if r, ok := byID[tc.Id]; ok && !r.IsError && isStateChangeTool(tc.Name) {
+		if r, ok := byID[tc.Id]; ok && !r.IsError && mayChangeState(tc.Name, readOnly) {
 			ac.failures.clear()
 			return
 		}
 	}
 }
 
-// isStateChangeTool 状态变更类工具（C5 清理判据）：成功即「局面变了」，本 Run 的
-// 失败记录随之清空。与 progressToolResult 的白名单**同源但不等同**——后者含
-// agent_spawn / agent_resume / TaskOutput / 验证命令（那是「进展」判据，不改变可重跑性），
-// 本判据只认真正改变工作区或计划的工具。todo_* 按前缀匹配（本仓只有 todo_add / todo_update）。
-func isStateChangeTool(name string) bool {
-	switch name {
-	case "write_file", "edit_file":
-		return true
+// mayChangeState 一次**成功**的调用是否可能改变工作区/计划（C5 清理判据）。
+//
+// 只信工具自己的只读声明：声明只读 ⇒ 不算变；未声明/解析不到 ⇒ 算变。
+// 方向是刻意的（宁可少拦）：我们没有任何通道能看见 shell 写了什么，所以「不知道」
+// 必须是「可能变了」——反过来就是在 hint 里替模型断言它没看见的事。
+func mayChangeState(name string, readOnly map[string]bool) bool {
+	if ro, ok := readOnly[name]; ok {
+		return !ro
 	}
-	return strings.HasPrefix(name, "todo_")
+	return true
 }
 
 // failureCode 结构化 code（C6 渲染用）：工具信封显式声明的 code 优先；无信封时取命令
@@ -447,9 +453,14 @@ func clipSingleLine(s string) string {
 // 可操作指引**。刻意不写成「重复调用已阻止」——那只是现象描述，模型仍然不知道下一步
 // 该干什么，于是会原样再发一次（这是「拦截必须自带出路」的既有教训）。
 // 单行是硬约束：TOOL_ERROR 的 `key: value` 解析按行切分，多行会让整封信封解析失败。
+//
+// 措辞边界（2026-12 用户报障）：只说**账本知道的事实** ——「同一个调用在上一个工具轮里
+// 失败过」「其后没有任何可能改工作区的工具成功过」。旧文案写死了 "nothing changed since"，
+// 而账本看不见 shell 侧的写入，等于替模型断言它没看见的事；「会不会同样失败」也只给
+// 倾向（very likely），不给保证。
 const (
-	repeatedCallNextAction = "change the state before retrying (edit a file, update the todo list, or change the command/arguments); if nothing can be changed, use a different call"
-	repeatedCallFix        = "this exact call failed in the previous tool round and nothing changed since — repeating it unchanged will fail the same way; its error output is still in context"
+	repeatedCallNextAction = "change the state or the arguments before retrying (edit a file with edit_file/write_file, update the todo list, or change the command)"
+	repeatedCallFix        = "this exact call failed in the previous tool round and no tool that can change the workspace has succeeded since; its error output is still in context — repeating it unchanged is very likely to fail the same way"
 )
 
 // blockedResult 构造拦截结果（IsError + 信封 + 可操作文案）。
@@ -472,12 +483,14 @@ func (f toolFailure) blockedResult(id string) core.ToolResult {
 	return core.ToolResult{
 		Id:      id,
 		IsError: true,
-		Result: fmt.Sprintf("TOOL_ERROR\ncode: repeated_failed_call\nnext_action: %s\ndetail: this exact call (%s) already failed in the immediately preceding tool round, and no file/todo change happened since\nfix: %s",
+		Result: fmt.Sprintf("TOOL_ERROR\ncode: repeated_failed_call\nnext_action: %s\ndetail: this exact call (%s) already failed in the immediately preceding tool round; no tool that can change the workspace has succeeded since\nfix: %s",
 			next, f.tool, fix),
 		ToolError: &core.ToolError{
-			Code:       "repeated_failed_call",
-			Changed:    "false",
-			Retryable:  true,
+			Code:    "repeated_failed_call",
+			Changed: "false",
+			// Retryable=false：这封信封说的就是「原样再来一次没有意义」，与文案一致。
+			// （以前写 true，与同一条结果的 fix 行互相矛盾；该字段只进事件/UI，不进模型。）
+			Retryable:  false,
 			NextAction: next,
 			Recovery:   fix,
 		},

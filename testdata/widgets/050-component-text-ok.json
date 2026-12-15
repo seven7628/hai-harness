@@ -1,0 +1,11 @@
+{
+  "name": "text：spec 为空对象",
+  "target": "component",
+  "expect": "accept",
+  "why": "text 的 spec 就是 {}（§2 表格），自由输入",
+  "payload": {
+    "kind": "text",
+    "question": "还有别的要补充吗？",
+    "spec": {}
+  }
+}

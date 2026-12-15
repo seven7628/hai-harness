@@ -96,6 +96,20 @@ test('去重：同一 id 重复投递只建一个节点，空字段被后续补�
   assert.equal(roots[0].taskId, 'task-1')
 })
 
+test('promoted 工具任务：标签带参数摘要，四个 bash 不再同名', () => {
+  // 2026-12 用户报障：左栏四个「bash」完全分不清；实际块里有 args，
+  // 标签必须和链路树的工具节点同口径（toolNodeLabel）。
+  const roots = agentTreeFromView([], [
+    { kind: 'tool', taskId: 'tooltask-1', name: 'bash', args: '{"command":"go test ./desktop/bridge/ -count=1"}', promoted: true, process: true, status: 'running', startedAt: 2 },
+    { kind: 'tool', taskId: 'tooltask-2', name: 'bash', args: '{"command":"npm run e2e:platform:native"}', promoted: true, status: 'running', startedAt: 1 },
+  ])
+  assert.equal(roots.length, 2)
+  assert.equal(roots[0].label, 'bash go test ./desktop/bridge/ -count=1')
+  assert.equal(roots[1].label, 'bash npm run e2e:platform:native')
+  assert.equal(roots[0].taskId, 'tooltask-1', '任务 id 必须保留（点击/悬浮用它）')
+  assert.equal(roots[0].process, true, '进程任务标记必须保留（UI 据此不显示停止按钮、不提前收敛）')
+})
+
 test('task→agent 升级：同一 id 的占位卡与运行卡合成一个节点（kind 取 agent）', () => {
   const roots = buildAgentTree([
     { id: 'task-9', kind: 'task', label: '后台任务', toolName: 'bash', status: 'running' },

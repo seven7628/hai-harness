@@ -1,0 +1,18 @@
+{
+  "name": "List 空（items:[] 且无子节点）→ props_invalid",
+  "expect": "reject",
+  "code": "props_invalid",
+  "why": "空列表 = 屏幕上什么都没有（§8「绝不空白」）；要么给 items，要么给字符串子节点",
+  "payload": {
+    "version": 1,
+    "blocks": [
+      [
+        "List",
+        {
+          "ordered": true,
+          "items": []
+        }
+      ]
+    ]
+  }
+}

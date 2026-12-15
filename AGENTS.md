@@ -20,9 +20,59 @@ it encodes the decisions that are expensive to re-derive and easy to regress.
   lever; `agent.context_budget_tokens` caps the effective window — **opt-in only, never a per-provider
   default**: unset means the model's real window (a 1M model gets 1M), otherwise the picker and the
   status bar disagree and it reads as a silently downgraded capability.
+- **LLM 超时/重试是客户端类口径：不设激进 TTFT，已产出内容后不自动重试。** 只有两段计时：
+  `FirstChunkTimeout` 默认 **0 = 关**（显式配置才开），`StreamStallTimeout`（3min）从**请求
+  发出**即计时、覆盖「还没有第一个事件」；HTTP 层 60s 只等响应头。重试最多 **3 次尝试**
+  （含首次），`SteppedBackoff(1s, 2s)`，不做指数/抖动/连续空等预算。**任何语义增量
+  （正文/思考/工具参数）到达后都不自动重试**：重试会丢弃已生成内容并重发整份 prompt；
+  `LLMError.PartialOutput` 把这层事实交给前端，文案不得说成「重试耗尽」。四个装配点
+  （主 loop / Hub / spawn / explore）必须同值，改策略先改这里。
+- **MCP 服务器名禁 `__`；工具清单是运行时刷新的。** 引擎名 `mcp__<server>__<tool>` 是裸拼接，
+  只有 server 名不含 `__` 时映射才是单射的。新配置（`mcp_set` / `mcp_project_set`）强校验，
+  存量只告警（`name_warning`）；`Manager.Tools` 按引擎名去重并把 `tool_conflicts` 交给
+  `mcp_list`，不静默丢工具。工具清单不靠「重开会话」更新：订阅
+  `notifications/tools/list_changed`，同一连接重拉；不发通知的 server 由 **60s TTL 后台**
+  兜底；`mcp_reload force` 显式刷新。所有刷新只在 **run 边界**生效（运行中的 run 用旧 loop
+  快照），摘要（`tools_digest`）变了才重建 loop。
+- **Model-facing hints are evidence-only.** 工具结果里的提示语（`TOOL_ERROR` 的 `next_action/fix`、各工具尾句、`task_output.hint`、注入的 reminder）只准陈述**本次调用拿得到的证据** + 一个可执行的下一步。**归因不许猜**：「不是参数问题 / 不是权限问题 / 什么都没变 / 结果已送达 / 参数与权限都不涉及」这类断言，只能来自工具自报的只读声明、结构化 `Exec` 结局、账本里确有的记录；来自白名单、字符串匹配或状态码族推断的，一律不写（宁可不说）。2026-12 报障：上游回 `details:"validation failed"`，我们的 hint 却断言「参数与权限都没问题」，模型于是只做无效重试；同仓实例见 `agents/fileledger.go` 的 `repeated_failed_call`（旧文案 “no file/todo change happened since”，判据却看不见 bash 写盘）。命中同类问题的既有范例：管道失败归因歧义时明确说不知道（`tools/exec_status.go` 的 `stage name omitted`）。
+- **`run_in_background` 是进程任务，不是「被摘离的工具调用」。** 起进程成功即发
+  `TaskPromoted{process:true}`（TaskId 复用本次调用的 `tooltask-*`），进程退出才发
+  `TaskEnd`；工具响应/`tool_run_end` 只代表**启动调用返回**，不得把任务收敛成 completed。
+  进程没有可取消的执行 ctx，任务树/工具行都不画停止按钮（用结果里的 `kill <pid>`）。
+  只有主 agent 直调会登记（子 agent 的 handler 随它的 run 结束，进程却可能活得更久）。
+  任务标签用 `toolNodeLabel(name, args)`（`bash <命令摘要>`），否则左栏会出现一排
+  「bash」——2026-12 报障的原图。
+- **`read_file` 是「行数 + 连续字节」双预算：500 行 / 256 KB，先到者生效。** 工具必须
+  自己按整行截断并在表头给出真实的 `start_line`，不能把 500 行丢给引擎的 20 KB
+  「头尾保留、中间打洞」（首尾行号断开、续读位置对不上）。`read_file` 通过
+  `tools.ResponseLimitProvider` 把引擎侧上限抬到 260 KB（**只此一个工具**；其他工具
+  的 20 KB 是刻意设计）。单行上限 64 KB。**这是 2026-12 用户决策：宁可一次多读
+  （最多 ~64k tokens），也不要因为裁太多让模型多做工具调用**；不要擅自把 256 KB
+  改小。改行数/字节预算时三处必须同改：`defaultReadMaxLines`、
+  `readFileBytesCap`/`readFileResponseCap`、描述与 schema。
 - **Tool schemas must be byte-stable across session state.** `tools` is the first cache segment; cwd,
   counts or any per-request value in a description resets the whole prefix. Dynamic state belongs in
   tool results (bash reports `Working directory is now <dir>`).
+- **Built-in panel plugins ship via a startup sync, not a one-shot install.** Source lives in
+  `desktop/vendor/builtin-surfaces/<id>/` (packaged to `Resources/builtin-surfaces`), Electron passes
+  `GO_CODE_BUILTIN_SURFACES_DIR`, and the bridge installs each subdir into `~/.go-code/surfaces/` on
+  boot (same installer as `surface_install`, see `bundled_surface_sync.go`). Four rules are
+  load-bearing: content hash decides upgrade (never rewrite on every launch); an upgrade **preserves
+  the user's `enabled` bit**; a user's own plugin with the same id or a `dev` hot-reload install is
+  never overwritten (only records whose `source` is the bundle itself or our legacy
+  `templates/<id>` path are adopted — and a dev link to that legacy path **whose source is gone**
+  is repaired into the bundled copy, so moving the directory cannot leave a tombstone tab behind);
+  "record exists" alone never short-circuits a reinstall (a missing/悬空 install dir is repaired
+  even when the hash matches); and **uninstalling a built-in writes a tombstone**
+  (`builtin-removed.json`) so the same version cannot come back — only a higher bundled `version`
+  (or an explicit reinstall) clears it. A new built-in plugin is one subdirectory plus an entry in
+  §6's verification row.
+- **Concurrency is per call, not per tool.** `CanParallel()` 只是静态兜底；能按参数判定的工具实现
+  `tools.CallParallelizer`（bash：只读 allowlist，见 `tools/builtin/bash_parallel.go`）。三处调度点
+  必须都走 `tools.ToolCanParallel`（引擎 `runBatch` / `agents` 分桶 / codemode 串行门），否则同一条
+  命令在脚本里和外层会是两种调度。方向单向保守：**证明不了就独占**；MCP 的 annotation 只是 hint，
+  不能当保证。同一批里并行桶在串行桶之后执行（既有 read_file/write_file 语义），模型侧的契约是
+  「独立的调用才一起发」。
 - **CodeMode is disjoint from the model tool table.** A tool is either declared (outer) or
   script-reachable (inner), never both: every engine registers `mode:"only"`, and outer tools are
   excluded from the catalog (`tools.X` / `searchTools` / `describeTool` all fail). Legacy
@@ -193,9 +243,16 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 3. **无价 ≠ 免费；实收 ≠ 清单价。** 全 0 价保持 `Priced=false`（`explicit_zero` / `none`），
    任何管道都不得把它写成 0 元成本。上游自报金额时 `Cost.Total` 是**实收**，`Cost.ListTotal`
    是按价目表应付的**清单价**（订阅/额度端点如 OpenCode Zen Go 每笔实收 0，只剩一个 0 的话
-   用户配的价目等于白填）。状态栏只显示**一个**数：实收 > 0 显示实收，实收为 0（配额内）
-   显示清单价，两者差异放 tooltip —— 2026-11-30 报障：「为什么是 cost $0 = $0.285，直接
-   $0.285 不行吗」。
+   用户配的价目等于白填）。状态栏只显示**一个**数，且必须**逐笔**回落：每笔
+   `实收 > 0 ? 实收 : 清单价` 累加成 `shown_cost_usd`（`desktop/bridge/view_reducer.go`
+   的 `shownCostOf` + `desktop/app/src/store/cost.ts`，唯一实现），两个原始数放 tooltip ——
+   2026-11-30 报障：「为什么是 cost $0 = $0.285，直接 $0.285 不行吗」。**判据绝不能按
+   会话累计值求值**（「累计实收 > 0 ? 累计实收 : 累计清单价」）：配额端点跑出 $23 清单价后，
+   一笔本地折算的失败轮（$0.0418 实收）会把整栏读数换成 $0.04 并卡住，用户读到的是
+   「切换 Provider/模型后 cost 从 0 开始计费」（2026-12-14 报障，实测 18,372 次调用里
+   只有 1 笔实收非零）。旧 record 没有该字段时两侧同取 `max(实收, 清单价)` 迁移，
+   否则升级后第一次提交会把前端读数覆盖成「只剩新调用」。失败轮的成本照旧记账
+   （实收 + 清单价 + 错误块的重试浪费），只是不再当展示基准。
 4. **定价有三个正交维度，必须分开建模。** ①**规模**（上下文阶梯：`PriceRule.Tier`，
    **整单改价**不是增量加价，阈值 `>=`，用总输入 `u.Input` 判）②**时机**（分时/限期：
    `PriceRule.Factor`）③**服务档位**（`when.service_tier`，只有请求真的用了才生效）。
@@ -300,15 +357,24 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | Rail / navigation | `cd desktop/app && npm run e2e:platform:native` |
 | 产物视图布局 / 主题 / LRU | `npm run e2e:platform-layout:native`, `npm run e2e:platform-lru:native`, `npm run e2e:platform-real:native` |
 | Skills 分发 / 退役 | `go test ./desktop/bridge/ -run 'Skill|Sync|Retire'` |
+| 技能描述 / 技能命中观测 | `cd desktop/app && npm run test:skill-descriptions`（description linter + 黄金基线） 与 `npm run skill:hit-report`（从既有 `tool_run_start`/`user_inputs_consumed` 派生，只读、不新增事件） |
 | Provider 价源 / 端点自报价 | `go test ./desktop/bridge/ -run 'Price|ListModels' && go test ./provider/ -run 'Catalog|Price'` |
+| LLM 超时/重试（客户端类口径：无默认 TTFT 闸、3 次尝试、已产出不重试） | `go test ./agents/ -run 'Retry|Partial|Stall|FirstChunk|Compress' -count=1` |
+| MCP 服务器名校验 / 工具清单刷新 / 撞名可见 | `go test ./mcp/ -count=1 && go test ./desktop/bridge/ -run 'MCP|Mcp' -count=1` |
+| read_file 窗口（500 行）/ 256 KB 连续预算 / 引擎 per-tool 上限 | `go test ./tools/builtin/ -run 'ReadFile' -count=1 && go test ./tools/ -run 'ResponseLimit|Truncate|Spill' -count=1` |
+| UI 积木（`render_ui` / `ui_catalog`：28 类型 = 24 原语 + 4 预设；校验/展开/a11y/schema/预算/目录/性能） | `go test ./tools/render_ui/ -count=1 && go test ./desktop/bridge -run 'TestCodemodeModeCounts\|TestCodemodeRenderUIStaysOuter\|TestCodemodeUICatalogStaysOuter\|TestToolSchemaMetrics' -count=1`, `cd desktop/app && npm run test:block-spec && npm run test:render-ui-catalog && npm run test:render-ui-budget && npm run test:render-ui-schema && npm run test:render-ui-perf && npm run e2e:blocks && npm run e2e:skin-blocks`（`e2e:skin-blocks` 用真机 `data-skin="runtime"`——探针皮肤与真机不同，缺了它会「绿着但屏幕上看不见」） |
+| html 围栏 live frame 上限 / 离屏卸载 / 计量 | `cd desktop/app && npm run e2e:frame-cap && npm run e2e:html-preview`（上限 6、占位高度 = 卸载前实测、`[budget]` 里 `frames n/m`） |
 | 权限模式 / 沙箱边界（`~/.go-code` 放开、密钥文件 deny、full-access 直通） | `go test ./desktop/bridge/ -run 'Mode|Switch|Sandbox' && go test ./sandbox/... && go test ./tools/builtin/ ./tools/builtin/codemode/ -run 'Resolve|Secret|Previews|Memory|DenyHostRead|Image'` |
 | Hooks（超时/async/回注/热配置/等待态/v3+v4 事件） | `go test ./hooks/... && go test ./session/ -run 'Hook|SessionEnd|StopFailure|Notification|Permission|FileWatch|UserPrompt' && go test ./agents/ -run 'Hook\|PostToolUse\|PreToolUse\|Permission\|UserPrompt' && go test ./subagent/ -run 'Task' && go test ./desktop/bridge/ -run 'Hook'`, `cd desktop/app && npm run test:hook-rules && npm run test:signal-facts && npm run test:turn-layout && npm run test:turn-settle && npm run test:store` |
 | 价格编辑器（规则明细 / 1h 写入价口径） | `cd desktop/app && npm run test:price-rules && npm run e2e:price-rules` |
+| 会话成本展示口径（逐笔回落 / 失败轮记账 / 旧 record 迁移） | `go test ./desktop/bridge/ -run 'ShownCost\|ListCost\|Upstream' -count=1 && cd desktop/app && npm run test:store` |
 | 输入框上沿（运行状态 / 待办页签 / 窄档） | `cd desktop/app && npm run e2e:running-bar` |
 | 长正文折叠（用户输入 / 智能体回答 / 完整内容弹窗） | `cd desktop/app && npm run test:collapse && npm run e2e:user-blocks` |
 | 文件预览读取（产出卡相对路径 / 失败可见） | `cd desktop/app && npm run e2e:artifacts && npm run test:right-tabs && npm run e2e:md-file-modes && npm run e2e:csv` |
+| 会话内交互组件（ask_user / `hai-ui` 原生组件 / 待发送条 / 动作 chip） | `cd desktop/app && npm run test:hai-ui && npm run test:widget-spec && npm run test:widget-reply && npm run e2e:hai-ui`（store 级 = `value` 入库 / B-3 去重；浏览器级 = 渲染 → 待发送条 → 发送 → chip、只读降级、流式骨架、键盘、切主题不重挂） |
 | Artifact platform (Open Artifact) | `go test ./platform/... && go test ./desktop/bridge/ -run 'Platform'`, `cd desktop/app && npm run test:platform`, `npm run e2e:platform:native` (real daemon: `npm run e2e:platform-real:native`) |
 | Surface 插件工具（`scope: global` / `web.tool_api` / `/plugin:<id>`） | `go test ./desktop/bridge/ -run 'Surface\|Plugin'`, `cd desktop/app && npm run test:surface-index && npm run test:slash-ref && npm run e2e:mcp-ref` |
+| 随包内置插件（安装/升级/保留启停/卸载墓碑） | `go test ./desktop/bridge/ -run 'BuiltinSurface\|Surface'`, `cd desktop/vendor/builtin-surfaces/context-insights && node --test server.test.mjs`, `bash desktop/vendor/create-mode-skills/create-mode/scripts/install-smoke.sh "$PWD/desktop/vendor/builtin-surfaces/context-insights"` |
 
 Environment caveats: this repo's full `go test ./desktop/bridge/` expects macOS Seatbelt, `fsnotify`, and
 `ffprobe`. In a restricted sandbox those tests fail for environmental reasons (`operation not permitted`,

@@ -1,0 +1,15 @@
+{
+  "name": "ask_user：kind 不在闭集",
+  "target": "tool",
+  "expect": "reject",
+  "why": "ValidParams 只校验形状与上限，kind 是否在闭集是形状的一部分",
+  "payload": {
+    "questions": [
+      {
+        "question": "打个分？",
+        "kind": "rating",
+        "spec": {}
+      }
+    ]
+  }
+}

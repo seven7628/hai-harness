@@ -305,11 +305,11 @@ func TestCodeAgentAssemblyTuningValues(t *testing.T) {
 		if tuning.compressThreshold != 0.8 {
 			t.Errorf("%s: compressThreshold = %v, want 0.8（钉住现值；用户 2026-09-18 决策：压缩阈值不改）", host, tuning.compressThreshold)
 		}
-		// 首字预算：未配置 settings 时兜底 90s（agents 默认同值）。钉住的是「必须接线」
-		// 与「必须是正数」两条，不钉具体秒数（用户可按 provider 特性改，见
+		// 首事件闸：默认 0 = 关（2026-12 客户端类口径）；钉住的是「必须接线」与「不允许
+		// 负数」两条，不钉具体秒数（用户可按 provider 特性显式开启，见
 		// TestFirstChunkTimeoutWiringFollowsSettings）。
-		if tuning.firstChunkTimeout <= 0 {
-			t.Errorf("%s: firstChunkTimeout = %v —— 三宿主必须全接线且为正（0 = 立即超时，绝不是合法策略；曾零生产接线，见 codeAgentTuning 注释）",
+		if tuning.firstChunkTimeout < 0 {
+			t.Errorf("%s: firstChunkTimeout = %v —— 不允许负数（0 = 关闭，合法默认；曾零生产接线，见 codeAgentTuning 注释）",
 				host, tuning.firstChunkTimeout)
 		}
 		if host == hostMainLoop {
@@ -364,7 +364,7 @@ func TestCodeAgentAssemblyOptionsApplyTuning(t *testing.T) {
 		}
 		// 首字预算：值必须一路落到 Config.FirstChunkTimeout（这是「零生产接线」的
 		// 直接防线 —— 少这一条，测试只断言值层，options() 忘记 emit 仍会全绿）。
-		if cfg.FirstChunkTimeout != tuning.firstChunkTimeout || cfg.FirstChunkTimeout <= 0 {
+		if cfg.FirstChunkTimeout != tuning.firstChunkTimeout || cfg.FirstChunkTimeout < 0 {
 			t.Errorf("%s: Config.FirstChunkTimeout = %v, want %v（options() 未应用 firstChunkTimeout）",
 				host, cfg.FirstChunkTimeout, tuning.firstChunkTimeout)
 		}
@@ -403,18 +403,17 @@ func TestFirstChunkTimeoutWiringFollowsSettings(t *testing.T) {
 		}
 	}
 
-	// 未配置 → 90s 兜底（与 agents 默认同值，未配置用户的实跑预算）
+	// 未配置 → 0（关闭；空闲由 StreamStallTimeout 兜底，客户端类口径）
 	writeAgentThresholdSettings(t, `{"agent":{"reminder_rounds":7}}`)
 	for _, host := range []codeAgentHost{hostMainLoop, hostSpawnLoop, hostExploreLoop} {
-		if got := codeAgentTuningFor(host).firstChunkTimeout; got != 90*time.Second {
-			t.Errorf("%s: 未配置 first_chunk_timeout → %v, want 90s（兜底失败 ⇒ 变成 0 = 立即超时）", host, got)
+		if got := codeAgentTuningFor(host).firstChunkTimeout; got != 0 {
+			t.Errorf("%s: 未配置 first_chunk_timeout → %v, want 0（默认关）", host, got)
 		}
 	}
 
-	// 误配一律回退 90s，绝不把「0 = 立即超时」「>900 ≈ 关掉」当真值吃进去
+	// 误配一律回退 0，绝不把负数/超上界当真值吃进去
 	for _, raw := range []string{
-		`{"agent":{"first_chunk_timeout":0}}`,    // 0 = 每次尝试瞬间失败
-		`{"agent":{"first_chunk_timeout":-5}}`,   // 负数同理
+		`{"agent":{"first_chunk_timeout":-5}}`,   // 负数
 		`{"agent":{"first_chunk_timeout":3600}}`, // 超上界 ≈ 关掉预算
 		`{"agent":{"first_chunk_timeout":"90"}}`, // 类型错（字符串）
 		`{"agent":{"first_chunk_timeout":true}}`, // 类型错（布尔）
@@ -422,13 +421,13 @@ func TestFirstChunkTimeoutWiringFollowsSettings(t *testing.T) {
 		`{"agent":`,                              // 坏 JSON
 	} {
 		writeAgentThresholdSettings(t, raw)
-		if got := loadAgentSettings().firstChunkTimeout(); got != 90*time.Second {
-			t.Errorf("%s：firstChunkTimeout = %v, want 90s 兜底", raw, got)
+		if got := loadAgentSettings().firstChunkTimeout(); got != 0 {
+			t.Errorf("%s：firstChunkTimeout = %v, want 0（默认关，客户端类口径）", raw, got)
 		}
 	}
 
-	// 边界值本身是合法的：1s（激进排查用）与 900s（上界，15min）
-	for _, sec := range []int{1, 900} {
+	// 边界值本身是合法的：0（关）与 900s（上界，15min）；>0 的显式值照常生效
+	for _, sec := range []int{0, 900} {
 		writeAgentThresholdSettings(t, fmt.Sprintf(`{"agent":{"first_chunk_timeout":%d}}`, sec))
 		if got := loadAgentSettings().firstChunkTimeout(); got != time.Duration(sec)*time.Second {
 			t.Errorf("first_chunk_timeout=%d → %v（边界值被误伤）", sec, got)
@@ -446,10 +445,10 @@ func TestCompressFirstChunkTimeoutApplied(t *testing.T) {
 	if c.FirstChunkTimeout != 150*time.Second {
 		t.Fatalf("压缩器首字预算 = %v, want 150s（settings → compressTorOptions → WithCompressFirstChunkTimeout 断链）", c.FirstChunkTimeout)
 	}
-	// 未配置 → 与主对话同值（两处独立兜底同源，防「主对话 90s / 压缩 0 = 无预算」漂移）
+	// 未配置 → 与主对话同值（默认 0 = 关；两处独立兜底同源，防漂移）
 	writeAgentThresholdSettings(t, `{"agent":{}}`)
-	if got := agents.NewLLMCompressor(nil, "m", compressFirstChunkTimeout()).FirstChunkTimeout; got != 90*time.Second {
-		t.Fatalf("未配置时压缩器首字预算 = %v, want 90s", got)
+	if got := agents.NewLLMCompressor(nil, "m", compressFirstChunkTimeout()).FirstChunkTimeout; got != 0 {
+		t.Fatalf("未配置时压缩器首事件闸 = %v, want 0", got)
 	}
 }
 

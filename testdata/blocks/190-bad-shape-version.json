@@ -1,0 +1,16 @@
+{
+  "name": "version 不是 1 → bad_shape",
+  "expect": "reject",
+  "code": "bad_shape",
+  "why": "协议只有一个版本；未知版本静默降级会让「模型以为画了、读者什么都没看到」",
+  "payload": {
+    "version": 2,
+    "blocks": [
+      [
+        "Card",
+        {},
+        "正文"
+      ]
+    ]
+  }
+}

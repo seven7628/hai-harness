@@ -258,11 +258,11 @@ func TestCompressorFirstChunkTimeoutRetriesAsUpstream(t *testing.T) {
 // TestCompressorFirstChunkTimeoutDefaultPolicy 压缩调用默认就带首字预算，且与主对话同值
 // （两个 LLM 调用点策略不漂移；此前压缩器该值为 0 = 无首字预算，属策略缺口）。
 func TestCompressorFirstChunkTimeoutDefaultPolicy(t *testing.T) {
-	if got := NewLLMCompressor(&stallProvider{}, "m").FirstChunkTimeout; got != 90*time.Second {
-		t.Fatalf("压缩调用的默认首字预算 = %v, want 90s（与主会话同值）", got)
+	if got := NewLLMCompressor(&stallProvider{}, "m").FirstChunkTimeout; got != 0 {
+		t.Fatalf("压缩调用的默认首事件闸 = %v, want 0（与主会话同口径：默认关）", got)
 	}
-	if got := NewAgentLoop().cfg.FirstChunkTimeout; got != 90*time.Second {
-		t.Fatalf("主会话默认首字预算 = %v, want 90s", got)
+	if got := NewAgentLoop().cfg.FirstChunkTimeout; got != 0 {
+		t.Fatalf("主会话默认首事件闸 = %v, want 0", got)
 	}
 }
 

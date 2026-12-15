@@ -1018,8 +1018,9 @@ func TestHubGroupStreamRetryKeepsOneBubble(t *testing.T) {
 	}
 	bs.hubDelta.interval = time.Hour
 	setGroupStreamLoop(t, m, bs, g, string(b.ID), newSegmentProvider(
-		// 失败那次先流出半截正文再断（重试必须丢掉这半截）。
-		segmentRound{chunks: []string{"失败的半截正文"}, err: errors.New("upstream boom")},
+		// 失败那次没有任何增量（2026-12 起「已产出内容后不再自动重试」；要验证重试
+		// 合并成一条气泡，失败必须发生在首 token 之前）。
+		segmentRound{err: errors.New("upstream boom")},
 		segmentRound{chunks: []string{"重试成功"}, content: "重试成功的正文"},
 	), 1, agents.WithMaxRetries(2), agents.WithRetryBackoff(agents.FixedBackoff(time.Millisecond)))
 	if ok, errMsg, _ := hubCmd(t, m, buf, 4, "hub_group_send", map[string]any{

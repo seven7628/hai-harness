@@ -8,7 +8,7 @@
 //   E 运行中到达的回执 / 一行信号 → 在**盒子里**（按事件顺序，不是时间线上的记录）
 //
 // 用法：npx vite --port 5288 之后 node lab/verify-concise-fold.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const results = []

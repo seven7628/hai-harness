@@ -435,7 +435,7 @@ func TestReadFileLines(t *testing.T) {
 
 	// 大文件：默认限行 + 提示继续读
 	var big strings.Builder
-	for i := 0; i < 250; i++ {
+	for i := 0; i < 650; i++ {
 		fmt.Fprintf(&big, "line %d\n", i)
 	}
 	if err := os.WriteFile(filepath.Join(f.root, "big.txt"), []byte(big.String()), 0o644); err != nil {
@@ -445,8 +445,8 @@ func TestReadFileLines(t *testing.T) {
 	if r[0].IsError {
 		t.Fatalf("big read failed: %+v", r[0])
 	}
-	if !strings.Contains(r[0].Result, "[read_file: big.txt, lines 1-200 (more lines; use start_line=201 to continue)]") ||
-		!strings.Contains(r[0].Result, "1: line 0") || !strings.Contains(r[0].Result, "200: line 199") {
+	if !strings.Contains(r[0].Result, "[read_file: big.txt, lines 1-500 (more lines; use start_line=501 to continue)]") ||
+		!strings.Contains(r[0].Result, "1: line 0") || !strings.Contains(r[0].Result, "500: line 499") {
 		t.Fatalf("big file read mismatch: %+v", r[0])
 	}
 

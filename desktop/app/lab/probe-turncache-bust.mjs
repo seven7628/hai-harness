@@ -8,7 +8,7 @@
 // 任一元素**引用变了** ⇒ 该轮缓存失效 ⇒ 整轮元素重建（React 再靠 memo 兜住 DOM）。
 //
 // 本探针在真 store 上监听这些输入的引用身份，逐条事件报告「谁变了」。
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 

@@ -1,0 +1,10 @@
+{
+  "name": "blocks 是空数组 → bad_shape",
+  "expect": "reject",
+  "code": "bad_shape",
+  "why": "空树是「成功但屏幕空白」：工具会回 rendered 0 blocks、前端画不出任何东西；两端都当形状错误（S2）",
+  "payload": {
+    "version": 1,
+    "blocks": []
+  }
+}

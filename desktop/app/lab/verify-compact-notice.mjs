@@ -7,7 +7,7 @@
 // 且数值口径（轮尾账）与压缩前完全一致。
 //
 // 用法：npx vite --port 5288 之后 node lab/verify-compact-notice.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const results = []

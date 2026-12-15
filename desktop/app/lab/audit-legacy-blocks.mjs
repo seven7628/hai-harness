@@ -2,7 +2,7 @@
 // 判据：设计 v2 的类名前缀是 rt- / cy- / ar- / sig- / la- / ask / pop / pv / work；
 // 其余（index.css 的老类）出现在 runtime 皮肤里就是「同一份事实的第二套渲染」。
 // 用法：node lab/audit-legacy-blocks.mjs
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const b = await Browser.launch({ width: 1440, height: 1200 })

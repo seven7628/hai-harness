@@ -1,6 +1,6 @@
 // 量产出卡与 calls 行的实际几何（设计字面值来自 parts/artifacts.css + ui.components.css）。
 // 用法：node lab/measure-artifacts.mjs（vite dev 在 5288）
-import { Browser } from '/Users/admin/.agents/skills/design-taste-frontend/scripts/lib/cdp.mjs'
+import { Browser } from './lib/browser.mjs'
 
 const URL = process.env.LAB_URL || 'http://localhost:5288/'
 const b = await Browser.launch({ width: 1440, height: 1200 })
