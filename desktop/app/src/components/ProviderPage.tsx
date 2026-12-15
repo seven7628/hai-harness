@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import { useAppStore, KNOWN_MODEL_MAX_TOKENS, MODEL_MAX_TOKENS_DEFAULT, inputTypesForProvider } from '../store/useAppStore'
+import { useAppStore, KNOWN_MODEL_MAX_TOKENS, MODEL_MAX_TOKENS_DEFAULT, inputTypesForProvider, modelOutputTypes } from '../store/useAppStore'
 import { useT } from '../i18n'
 import { getTransport } from '../transport'
 import type { ProviderCfg, ProviderPreset } from '../transport/types'
@@ -88,6 +88,9 @@ const AVAILABLE_PREVIEW = 2
 export default function ProviderPage() {
   const t = useT()
   const settings = useAppStore((s) => s.settings)
+  // 输出模态（生图能力）：来自 list_models 的 capabilities.outputs，不落 settings。
+  const modelOutputs = useAppStore((s) => s.modelOutputs)
+  const modelOutputSource = useAppStore((s) => s.modelOutputSource)
   const providerKeys = useAppStore((s) => s.providerKeys)
   const refreshProviderKeys = useAppStore((s) => s.refreshProviderKeys)
   const fetchModels = useAppStore((s) => s.fetchModels)
@@ -1445,6 +1448,24 @@ export default function ProviderPage() {
                         />
                         {t('provider.oneM')}
                       </label>
+                      {modelOutputTypes(modelOutputs, pid, name).includes('image') && (
+                        <span
+                          className="prov-out"
+                          data-source={modelOutputSource[pid]?.[name] ?? 'none'}
+                          title={t('provider.outBadgeDesc').replace(
+                            '{src}',
+                            t(
+                              (modelOutputSource[pid]?.[name] ?? 'none') === 'endpoint'
+                                ? 'provider.outSrcEndpoint'
+                                : (modelOutputSource[pid]?.[name] ?? 'none') === 'declared'
+                                  ? 'provider.outSrcDeclared'
+                                  : 'provider.outSrcInferred',
+                            ),
+                          )}
+                        >
+                          {t('provider.outBadge')}
+                        </span>
+                      )}
                       <label className="prov-img" title={t('provider.imgDesc')}>
                         <input
                           type="checkbox"

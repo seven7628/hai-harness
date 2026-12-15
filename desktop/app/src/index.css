@@ -10253,6 +10253,27 @@ select.prov-input option {
   width: 13px;
   height: 13px;
 }
+/* 「可生图」徽章（输出模态）：只在模型**确实**声明/推测支持图像输出时出现。
+   data-source=inferred 用赭色 —— 按模型名猜出来的能力不能和端点自述长得一样。 */
+.prov-out {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 8px;
+  border: 1px solid var(--ink-line);
+  background: var(--paper-3);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--bamboo);
+  white-space: nowrap;
+  cursor: default;
+}
+.prov-out[data-source='inferred'] {
+  color: var(--ochre);
+  border-style: dashed;
+}
+
 .prov-img-ic {
   display: inline-flex;
   align-items: center;

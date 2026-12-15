@@ -3054,6 +3054,31 @@ export function modelSupportsImage(s: AppSettings, model: string): boolean {
   return modelInputTypes(s, model).includes('image')
 }
 
+// 输出模态（生图能力）。**与输入模态分开**：输入看 settings.input_types（用户可勾），
+// 输出看 list_models 下发的 capabilities.outputs（端点的自述，换端点就该变，故不落 settings）。
+//
+// 三态必须能被区分：
+//   undefined  = 还没拉过模型列表（UI 不显示任何标记）
+//   []         = 拉过，但端点/目录/名字都没声明（UI 显示「未声明」）
+//   ["text","image"] = 可生图（UI 显示「可生图」，并标注来源）
+export function modelOutputTypes(
+  outputs: Record<string, Record<string, string[]>> | undefined,
+  pid: string,
+  model: string,
+): string[] {
+  const m = outputs?.[pid]
+  return m?.[model] ?? []
+}
+
+// 当前活跃 provider 下某模型能否生图（生图入口 / 图生图上传的门控）。
+export function modelSupportsImageOutput(
+  outputs: Record<string, Record<string, string[]>> | undefined,
+  pid: string,
+  model: string,
+): boolean {
+  return modelOutputTypes(outputs, pid, model).includes('image')
+}
+
 // 某 Provider 的默认模型（对齐 bridge defaultModel：deepseek 固定 deepseek-v4-flash-vision-exp；
 // openai/opencode 取排序首个；缺失时取配置首个）。多 Provider 下 UI 默认模型与 bridge loop
 // 一致，避免水合后 UI 显示一个不在活跃 Provider 模型列表里的模型。
@@ -3542,6 +3567,11 @@ export interface AppState {
   modelCosts: Record<string, Record<string, ModelPrices>> // provider → model → 注册表内置价（list_models capabilities.cost；价格编辑器空覆盖时回显）
   modelCostSource: Record<string, Record<string, string>> // provider → model → 生效价来源（override/endpoint/builtin；价格编辑器徽标）
   modelServiceTiers: Record<string, Record<string, string[]>> // provider → model → 端点声明的服务档位（list_models capabilities.service_tiers）
+  // provider → model → 输出模态（list_models capabilities.outputs）：["text"] / ["text","image"] / []（未知）
+  modelOutputs: Record<string, Record<string, string[]>>
+  // provider → model → 输出模态的来源（endpoint / declared / inferred / none）。
+  // 「推测」必须能被看见：inferred 的徽章要标出来，否则用户以为那是端点保证的。
+  modelOutputSource: Record<string, Record<string, string>>
   // 端点的定价条件里有本 Harness 没建模的谓词（按模态分档 / 未知字段）：这些模型只能按
   // 基础价估，成本会偏低。**不静默** —— 计数与 id 清单下发，Provider 面板据此提示。
   modelUnmodeled: Record<string, { count: number; models: string[] }>
@@ -6881,11 +6911,13 @@ export function dispatchEvent(raw: AnyEvent): void {
             const knownMax = KNOWN_MODEL_MAX_TOKENS[prov] ?? {}
             // capabilities（后端注册表真实 inputs/窗口/上限/cost）：并入 input_types（图片门控）
             // 与 modelCosts（注册表内置价 —— 价格编辑器空覆盖回显）
-            const caps = (d.capabilities ?? {}) as Record<string, { inputs?: string[]; context_window?: number; max_tokens?: number; reasoning?: boolean; cost?: { input?: number; cache_read?: number; cache_write?: number; output?: number; multiplier?: number; rules?: ModelPrices['rules'] }; cost_source?: string; service_tiers?: string[] }>
+            const caps = (d.capabilities ?? {}) as Record<string, { inputs?: string[]; context_window?: number; max_tokens?: number; reasoning?: boolean; cost?: { input?: number; cache_read?: number; cache_write?: number; output?: number; multiplier?: number; rules?: ModelPrices['rules'] }; cost_source?: string; service_tiers?: string[]; outputs?: string[]; output_source?: string }>
             const mergedInputTypes = { ...(pc.input_types ?? {}) }
             const mergedCosts = { ...(s.modelCosts[prov] ?? {}) }
             const mergedSources = { ...(s.modelCostSource[prov] ?? {}) }
             const mergedTiers = { ...(s.modelServiceTiers[prov] ?? {}) }
+            const mergedOutputs = { ...(s.modelOutputs[prov] ?? {}) }
+            const mergedOutputSrc = { ...(s.modelOutputSource[prov] ?? {}) }
             for (const name of d.models as string[]) {
               const cur = merged[name]
               // 窗口：后端 capabilities（注册表真实窗口，权威）> 已知表 > 默认 128k；
@@ -6913,6 +6945,12 @@ export function dispatchEvent(raw: AnyEvent): void {
                 // 来源徽标：override（手填）/ endpoint（端点自报）/ builtin（注册表内置+兜底）
                 if (caps[name]?.cost_source) mergedSources[name] = caps[name].cost_source as string
               }
+              // 输出模态：**总是记录**（含空数组 = 明确的未知）。空数组与「没拉到」在
+              // UI 上是两种状态：前者显示「未声明」，后者不显示任何东西。
+              if (Array.isArray(caps[name]?.outputs)) {
+                mergedOutputs[name] = caps[name].outputs as string[]
+                mergedOutputSrc[name] = String(caps[name].output_source ?? 'none')
+              }
               // 服务档位：端点声明了才记录（UI 据此显示入口；没声明就不发，见 provider/service_tier.go）
               if (Array.isArray(caps[name]?.service_tiers) && caps[name].service_tiers.length > 0) {
                 mergedTiers[name] = caps[name].service_tiers as string[]
@@ -6924,6 +6962,8 @@ export function dispatchEvent(raw: AnyEvent): void {
               modelCosts: { ...s.modelCosts, [prov]: mergedCosts },
               modelCostSource: { ...s.modelCostSource, [prov]: mergedSources },
               modelServiceTiers: { ...s.modelServiceTiers, [prov]: mergedTiers },
+              modelOutputs: { ...s.modelOutputs, [prov]: mergedOutputs },
+              modelOutputSource: { ...s.modelOutputSource, [prov]: mergedOutputSrc },
               // 未建模的定价条件：**只有本次响应说没有才清空**（缺字段 = 旧后端，保留原值）
               modelUnmodeled:
                 typeof d.unmodeled_count === 'number'
@@ -11135,6 +11175,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   modelCosts: {}, // 注册表内置价（list_models capabilities.cost；价格编辑器空覆盖回显）
   modelCostSource: {}, // 生效价来源（override/endpoint/builtin）—— 与 modelCosts 同源，价格编辑器徽标用
   modelServiceTiers: {}, // 端点声明的服务档位（空 = 不支持，UI 不显示入口）
+  modelOutputs: {}, // 模型输出模态（[] = 端点/目录/推测都没有；UI 显示「未声明」）
+  modelOutputSource: {}, // 输出模态来源（endpoint/declared/inferred/none）
   modelUnmodeled: {}, // 未建模的定价条件（provider → {count, models}）
   serviceTier: '', // 会话级服务档位（OpenAI service_tier；空 = 不发）
   providerPresets: [], // 启动后经 fetchProviderPresets 拉取（providers.json 单一事实源）

@@ -94,8 +94,20 @@ type ModelInfo struct {
 	// SupportsImage 由 BuiltinModels() 从 Inputs 派生（无需手填）。
 	Inputs []string
 
+	// Outputs 输出模态（2026-12-10）：["text"] / ["text","image"]。
+	//
+	// 三态语义（与 service_tier 的门控同一条纪律）：
+	//   nil / 缺字段 = **不知道** → 不请求任何媒体输出（严格端点会 400）；
+	//   ["text"]    = 明确只出文本；
+	//   ["text","image"] = 可生图（前端据此出现生图入口，请求侧才发 image_generation）。
+	// 端点 /models 自描述优先于内置目录（它才是当下这个 key 的真实能力）。
+	Outputs []string
+
 	// 能力
-	SupportsImage       bool  // 派生：Inputs 含 "image"（前端上传门控 + 翻译层降级）
+	SupportsImage bool // 派生：Inputs 含 "image"（前端上传门控 + 翻译层降级）
+	// SupportsImageOutput 派生：Outputs 含 "image"（生图入口门控；false 不等于「不支持」，
+	// 只等于「没声明」—— 展示层要能区分「未知」与「仅文本」）。
+	SupportsImageOutput bool
 	SupportsThinking    *bool // nil = 按模型自适应（Anthropic adaptive / OpenAI 自动）
 	SupportsTemperature *bool // nil = true（Anthropic Opus 4.7+ 拒绝非默认 temperature 时置 false）
 	// CompatAdaptiveThinking 兼容端点（非 api.anthropic.com）也接受 adaptive thinking
@@ -132,6 +144,64 @@ type ModelInfo struct {
 }
 
 // supportsImageOf 从 Inputs 派生 SupportsImage。
+// EffectiveOutputs 生效的输出模态：**显式声明优先，其次按模型名推测，最后 nil（未知）**。
+//
+// 为什么要名字兜底：OpenAI 的 /models 只回 {id,object,created,owned_by}，不声明任何模态；
+// 而 gpt-image / dall-e 这类模型的 id 本身就是权威信号。这与 autoRetainReasoning 的
+// 字符串兜底是同一套做法（数据拿不到时的保守推断），区别是**结果要标出来**
+// （调用方看 OutputSource），让 UI 能显示「推测」而不是「声明」。
+func (m ModelInfo) EffectiveOutputs() []string {
+	if len(m.Outputs) > 0 {
+		return m.Outputs
+	}
+	return InferOutputsFromID(m.ID)
+}
+
+// OutputSource 生效输出的来源：declared / inferred / none（未知）。
+func (m ModelInfo) OutputSource() string {
+	if len(m.Outputs) > 0 {
+		return "declared"
+	}
+	if len(InferOutputsFromID(m.ID)) > 0 {
+		return "inferred"
+	}
+	return "none"
+}
+
+// imageOutputIDPatterns 已知会**产出图像**的模型 id 片段（小写）。
+//
+// 保守原则：宁可漏（显示「未知」，用户在 Provider 面板手填）也不要误判
+// （把纯文本模型标成可生图 → 请求带 image_generation → 400 或静默多花钱）。
+var imageOutputIDPatterns = []string{
+	"gpt-image", "dall-e", "imagen", "flux", "stable-diffusion", "sdxl",
+	"seedream", "qwen-image", "kolors", "ideogram", "recraft",
+	"nano-banana", "-image-preview", "-image-generation", "-image",
+}
+
+// InferOutputsFromID 按模型 id 推测输出模态。命中返回 ["text","image"]，否则 nil。
+func InferOutputsFromID(id string) []string {
+	s := strings.ToLower(strings.TrimSpace(id))
+	if s == "" {
+		return nil
+	}
+	for _, p := range imageOutputIDPatterns {
+		if strings.Contains(s, p) {
+			return []string{"text", "image"}
+		}
+	}
+	return nil
+}
+
+// supportsImageOutputOf Outputs 是否含 "image"。
+func supportsImageOutputOf(outputs []string) bool {
+	for _, out := range outputs {
+		if out == "image" {
+			return true
+		}
+	}
+	return false
+}
+
 func supportsImageOf(inputs []string) bool {
 	for _, in := range inputs {
 		if in == "image" {

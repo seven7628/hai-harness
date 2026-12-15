@@ -1640,6 +1640,12 @@ func (pc *providerConfig) modelCapabilities(prov string, models []string) map[st
 			caps := map[string]any{
 				"inputs": []string{"text"}, "context_window": defaultContextWindow, "max_tokens": defaultMaxTokens,
 			}
+			// 输出模态：端点声明优先，其次按模型名推测（"inferred" 要让 UI 能标出来）。
+			outs, outSrc := outputsFor(provider.ModelInfo{ID: m}, provider.ModelCatalogEntry{}, false)
+			if hasEP {
+				outs, outSrc = outputsFor(provider.ModelInfo{ID: m}, ep, true)
+			}
+			caps["outputs"], caps["output_source"] = outs, outSrc
 			if hasEP {
 				window, maxTok, inputs := ep.ContextWindow, ep.MaxTokens, ep.Inputs
 				if window <= 0 {
@@ -1668,6 +1674,13 @@ func (pc *providerConfig) modelCapabilities(prov string, models []string) map[st
 			"max_tokens":     info.MaxTokens,
 			"reasoning":      info.Reasoning,
 		}
+		// 输出模态（生图入口门控）：端点自描述 > 注册表声明 > 按名字推测 > 未知。
+		// 「未知」是**可见的第三态**（output_source=none），不能显示成「仅文本」。
+		outs, outSrc := outputsFor(info, provider.ModelCatalogEntry{}, false)
+		if hasEP {
+			outs, outSrc = outputsFor(info, ep, true)
+		}
+		caps["outputs"], caps["output_source"] = outs, outSrc
 		// 服务档位：端点/模型声明了才下发（UI 据此渲染可选值；空 = 不支持，别显示开关）
 		if tiers := reg.ServiceTiersFor(prov, m); len(tiers) > 0 {
 			caps["service_tiers"] = tiers
@@ -1691,6 +1704,27 @@ func (pc *providerConfig) modelCapabilities(prov string, models []string) map[st
 		out[m] = caps
 	}
 	return out
+}
+
+// outputsFor 生效的输出模态与来源。
+//
+// 优先级：端点 /models 自描述 > 注册表声明（providers.json / 用户覆盖）> 按 id 推测 > 未知。
+// 端点优先的理由：它才是「当下这个 key 在这个端点上」的真实能力（同一模型名经不同代理
+// 可能一个能生图一个不能）。
+//
+// 返回的 outs **永远非 nil**（未知时是空切片）：前端拿到 null 会当成「没这个字段」，
+// 而我们要的是「明确的未知」。
+func outputsFor(info provider.ModelInfo, ep provider.ModelCatalogEntry, hasEP bool) ([]string, string) {
+	if hasEP && len(ep.Outputs) > 0 {
+		return ep.Outputs, "endpoint"
+	}
+	if len(info.Outputs) > 0 {
+		return info.Outputs, "declared"
+	}
+	if inf := provider.InferOutputsFromID(info.ID); len(inf) > 0 {
+		return inf, "inferred"
+	}
+	return []string{}, "none"
 }
 
 // priceMap ModelPrice → 前端价表形状（USD/1M tokens）。

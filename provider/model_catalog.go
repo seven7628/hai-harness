@@ -30,7 +30,10 @@ type ModelCatalogEntry struct {
 	ContextWindow int64
 	MaxTokens     int64
 	Inputs        []string // ["text"] / ["text","image"]（ModelInfo.Inputs 口径）
-	Reasoning     bool
+	// Outputs 端点自描述的输出模态（2026-12-10）。nil = 端点没声明（≠ 只出文本）。
+	// 两种已知形状：OpenAI 风格 modalities.output、OpenRouter 的 architecture.output_modalities。
+	Outputs   []string
+	Reasoning bool
 	// ServiceTiers 端点声明支持的服务档位（"fast" / "priority" / …）。空 = 不声明。
 	ServiceTiers []string
 	// Unmodeled 端点报了本 Harness **不认识**的定价条件（如按模态分档的 factor 对象、
@@ -63,6 +66,10 @@ type catalogModel struct {
 	ID         string          `json:"id"`
 	Limit      catalogLimit    `json:"limit"`
 	Modalities catalogModality `json:"modalities"`
+	// Architecture OpenRouter 形状：模态在 architecture 里，不在 modalities。
+	Architecture struct {
+		OutputModalities []string `json:"output_modalities"`
+	} `json:"architecture"`
 	Capability struct {
 		Reasoning struct {
 			Supported bool `json:"supported"`
@@ -81,7 +88,8 @@ type catalogLimit struct {
 }
 
 type catalogModality struct {
-	Input []string `json:"input"`
+	Input  []string `json:"input"`
+	Output []string `json:"output"`
 }
 
 // catalogCost Zen 自报价（USD / 1M tokens，与 ModelPrice 同单位）。
@@ -156,6 +164,7 @@ func parseModelCatalog(body []byte) ([]ModelCatalogEntry, error) {
 			ContextWindow: m.Limit.Context,
 			MaxTokens:     m.Limit.Output,
 			Inputs:        m.inputs(),
+			Outputs:       m.outputs(),
 			Reasoning:     m.Capability.Reasoning.Supported,
 			ServiceTiers:  m.Capability.ServiceTier,
 			Unmodeled:     unmodeled,
@@ -425,6 +434,38 @@ func (m catalogModel) inputs() []string {
 			out = append(out, "image")
 			break
 		}
+	}
+	return out
+}
+
+// outputs 输出模态归一：modalities.output ∪ architecture.output_modalities。
+// 端点没声明 → nil（**不要**兜底成 ["text"]：那会把「不知道」说成「只出文本」）。
+func (m catalogModel) outputs() []string {
+	raw := append([]string{}, m.Modalities.Output...)
+	raw = append(raw, m.Architecture.OutputModalities...)
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raw))
+	for _, o := range raw {
+		o = strings.ToLower(strings.TrimSpace(o))
+		var norm string
+		switch {
+		case strings.HasPrefix(o, "image"):
+			norm = "image"
+		case strings.HasPrefix(o, "text"):
+			norm = "text"
+		default:
+			continue // audio/video 等本阶段不建模，忽略（不猜）
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }

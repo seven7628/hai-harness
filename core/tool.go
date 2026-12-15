@@ -263,6 +263,11 @@ type Usage struct {
 	// 约定见 UsageDetails：**上游不报就不填**。
 	Details *UsageDetails
 
+	// Media 媒体计量（2026-12-10，本阶段只有图像）：张数 / 像素数。
+	// 与 token 是**两个计量单位**，不是四个价格维度之一 —— 一张图 1024² 与 4K 的价差
+	// 是「量」的变化，不是「阶梯/时段/档位」。nil = 这一轮没有媒体产出（不伪造 0）。
+	Media *MediaUsage `json:"media,omitempty"`
+
 	// ReasoningSummarized 标记本轮 reasoning 是「摘要形态」（Anthropic display=summarized）：
 	// Output/Reasoning 记的是完整思考 token 量，但流里只到摘要文本 —— 生成这些 token 的
 	// 时间不在「首个流式 token 之后」的窗口里。展示层（tokens/s 分母）据此改用整轮耗时，
@@ -309,6 +314,7 @@ func (u Usage) Add(v Usage) Usage {
 	u.Reasoning += v.Reasoning
 	u.TotalTokens += v.TotalTokens
 	u.Details = addDetails(u.Details, v.Details)
+	u.Media = addMediaUsage(u.Media, v.Media)
 	u.Cost = u.Cost.Add(v.Cost)
 	return u
 }
@@ -343,7 +349,8 @@ func addDetails(a, b *UsageDetails) *UsageDetails {
 // 因此聚合结果恒为零值 —— 需要「这一笔有没有价」看单轮 Usage.Cost（metrics 按行统计）。
 func (c Cost) Add(v Cost) Cost {
 	empty := c.Input == 0 && c.Output == 0 && c.Reasoning == 0 && c.CacheRead == 0 &&
-		c.CacheWrite == 0 && c.Total == 0 && c.ListTotal == 0 && !c.Priced && c.Source == ""
+		c.CacheWrite == 0 && c.Media == 0 && c.Total == 0 && c.ListTotal == 0 &&
+		!c.Priced && c.Source == ""
 	if empty {
 		return v // 首次累加：保留 Priced/Source（零值 AND 会把有价抹成无价）
 	}
@@ -358,11 +365,45 @@ func (c Cost) Add(v Cost) Cost {
 	c.Reasoning += v.Reasoning
 	c.CacheRead += v.CacheRead
 	c.CacheWrite += v.CacheWrite
+	c.Media += v.Media
 	c.Total += v.Total
 	c.ListTotal += v.ListTotal
 	c.Priced = priced
 	c.Source = source
 	return c
+}
+
+// MediaUsage 媒体计量（本阶段只有图像）。
+//
+// 约定与 UsageDetails 一致：**上游不报就不填**。nil 表示「这一轮没有媒体产出」，
+// 不是「产出了 0 张」——两者在展示与计价上完全不同（后者是错误）。
+type MediaUsage struct {
+	// Images 张数。
+	Images int64
+	// ImagePixels 像素总数（不是百万像素：除法留在计价处，避免这里先丢精度）。
+	// 上游不报尺寸时为 0（计价按张数兜底，不猜）。
+	ImagePixels int64
+}
+
+// isZero 无媒体计量（nil 或全 0 都算）。
+func (m *MediaUsage) isZero() bool {
+	return m == nil || (m.Images == 0 && m.ImagePixels == 0)
+}
+
+// addMediaUsage 相加：两边都 nil → nil（保持「没有信息」而不是伪造全 0 结构）。
+func addMediaUsage(a, b *MediaUsage) *MediaUsage {
+	if a == nil && b == nil {
+		return nil
+	}
+	var out MediaUsage
+	if a != nil {
+		out = *a
+	}
+	if b != nil {
+		out.Images += b.Images
+		out.ImagePixels += b.ImagePixels
+	}
+	return &out
 }
 
 // UsageDetails 上游 usage 明细里本 Harness 建模的附加维度（2026-09-23 补齐）。
@@ -397,8 +438,10 @@ func (u Usage) CacheMiss() int64 {
 func (u Usage) IsZero() bool {
 	return u.Input == 0 && u.Output == 0 && u.CacheRead == 0 && u.CacheWrite == 0 &&
 		u.CacheWrite1h == 0 && u.Reasoning == 0 && u.TotalTokens == 0 &&
+		u.Media.isZero() &&
 		u.Cost.Input == 0 && u.Cost.Output == 0 && u.Cost.Reasoning == 0 &&
-		u.Cost.CacheRead == 0 && u.Cost.CacheWrite == 0 && u.Cost.Total == 0
+		u.Cost.CacheRead == 0 && u.Cost.CacheWrite == 0 && u.Cost.Total == 0 &&
+		u.Cost.Media == 0
 }
 
 // Cost 单次 LLM 调用（每轮）的实际支出金额，单位 µUSD（1e-6 USD，int64）。
@@ -418,6 +461,9 @@ type Cost struct {
 	CacheRead  int64
 	CacheWrite int64
 	Total      int64
+	// Media 媒体产出的成本（µUSD，2026-12-10）。**已含在 Total 里**，单独一列是为了
+	// 让报表能回答「这个月画图花了多少」。与 token 四段的关系：并列，不是子集。
+	Media int64
 
 	// Priced 是否命中**可用**价表。false = 无价 —— 此时 Cost 全 0 表示「不知道花了多少」
 	// 而非「免费」，报表/展示据此把两者分开（否则静默少算：2026-09 实测 96,738 次调用

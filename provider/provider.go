@@ -54,4 +54,24 @@ type StreamRequest struct {
 
 	Messages []core.Message    // 抽象消息，由实现翻译为厂商 SDK 参数
 	Tools    []core.ToolSchema // 厂商无关的工具描述，由实现翻译为 SDK 格式
+
+	// Output 媒体输出请求（2026-12-10，本阶段只有图像）。nil = 不请求任何媒体输出，
+	// 请求字节与今天**完全相同**（golden 单测钉住）—— 这是缓存与回归的底线。
+	Output *MediaOutputRequest
+}
+
+// MediaOutputRequest 媒体输出请求。
+type MediaOutputRequest struct {
+	// Modalities 请求的输出模态。本阶段唯一合法取值 ["text","image"]。
+	Modalities []string
+	Image      *ImageOutRequest
+}
+
+// ImageOutRequest 图像输出参数（映射到各协议的对应字段）。
+type ImageOutRequest struct {
+	Size          string // "1024x1024" / "auto"
+	Quality       string // "low" / "medium" / "high" / "auto"
+	Background    string // "transparent" / "opaque" / "auto"
+	Format        string // "png" / "jpeg" / "webp"
+	PartialImages int    // 0-3：预览帧数。**属于 tools 段**，会话级固定（改它 = 断前缀缓存）
 }

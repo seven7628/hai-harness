@@ -2,6 +2,7 @@ package responses
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -196,6 +197,12 @@ func (p *ResponsesProvider) Stream(ctx context.Context, req *provider.StreamRequ
 	if tools := translateTools(req.Tools); len(tools) > 0 {
 		apiReq.Tools = tools
 	}
+	// hosted tool：图像生成由端点侧执行（我们不发请求、不执行、也不让它进 toolCalls）。
+	// 参数进 tools 段 —— **会话级固定**：中途改 partial_images 等于改第一缓存段，
+	// 整段前缀失效（见设计文档 §5.9 第 4 条）。
+	if req.Output != nil && req.Output.Image != nil {
+		apiReq.Tools = append(apiReq.Tools, imageGenerationTool(*req.Output.Image))
+	}
 
 	stream, err := p.client.CreateResponseStream(ctx, apiReq)
 	if err != nil {
@@ -314,6 +321,23 @@ func (p *ResponsesProvider) Stream(ctx context.Context, req *provider.StreamRequ
 			}
 		case openai.ResponseStreamEventOutputItemAdded:
 			captureReasoningItem(ev.Raw, &reasoningSignature) // reasoning item（加密思考）也走这条
+			// 图像生成 item 一出现就发 Start —— **越早越好**：agents 把任何非 LLMStart
+			// 事件记作首字，而首字预算 90s。等到第一张图才发，30-60s 的生成会被判
+			// FirstChunkTimeout 并重试，每次重试都真的在计费。
+			if item, ok := parseImageGenItem(ev.Raw); ok {
+				if err := handler(provider.LLMMediaStartEvent{
+					RequestId: requestId, Part: int64(ev.OutputIndex),
+					Kind: core.MediaKindImage, Mime: imageMimeOf(req),
+					Total: partialImagesOf(req),
+					Origin: core.MediaOrigin{
+						Source: "generated", Tool: "image_generation",
+						Provider: req.Provider, Model: req.Model,
+					},
+				}); err != nil {
+					return err
+				}
+				_ = item
+			}
 			// function_call item 首次出现：id（fc_）/call_id/name 只在这里有 —— 不在此时建
 			// pending 就拿不到名字（实测缺 name → 下一轮 400 "Missing required parameter:
 			// 'input[1].name'"）。arguments 此刻为空，增量随后到。
@@ -324,6 +348,22 @@ func (p *ResponsesProvider) Stream(ctx context.Context, req *provider.StreamRequ
 						return err
 					}
 				}
+			}
+		case openai.ResponseStreamEventImageGenerationPartialImage:
+			// 每帧是**完整 PNG**（不是增量像素）。原样交给 agents 降采样 —— 展示层预算
+			// 不该写在协议翻译里。
+			var raw []byte
+			if ev.PartialImageB64 != "" {
+				if b, err := base64.StdEncoding.DecodeString(ev.PartialImageB64); err == nil {
+					raw = b
+				}
+			}
+			if err := handler(provider.LLMMediaPreviewEvent{
+				RequestId: requestId, Part: int64(ev.OutputIndex),
+				Index: int64(ev.PartialImageIndex), Total: partialImagesOf(req),
+				Data: raw, Mime: "image/png",
+			}); err != nil {
+				return err
 			}
 		case openai.ResponseStreamEventOutputItemDone:
 			captureReasoningItem(ev.Raw, &reasoningSignature) // 收尾态 reasoning item 覆盖 added 态
@@ -341,6 +381,33 @@ func (p *ResponsesProvider) Stream(ctx context.Context, req *provider.StreamRequ
 					if err := handler(provider.LLMToolCallDeltaEvent{Id: call.Id, Index: idx, Name: call.Name, Delta: tail}); err != nil {
 						return err
 					}
+				}
+			}
+			// 图像生成收尾：result 是 base64（**没有** data: 前缀）。原样解码交给 agents 落盘 ——
+			// 不重编码：sha 是内容身份，重编码会让同一张图两次生成得到不同 sha。
+			if item, ok := parseImageGenItem(ev.Raw); ok {
+				end := provider.LLMMediaEndEvent{
+					RequestId: requestId, Part: int64(ev.OutputIndex),
+					Mime: imageMimeOf(req), Status: "completed",
+					Origin: core.MediaOrigin{
+						Source: "generated", Tool: "image_generation",
+						Provider: req.Provider, Model: req.Model,
+						RevisedPrompt: item.RevisedPrompt,
+					},
+				}
+				if item.Result == "" {
+					end.Status = "failed"
+					end.Code = "media_unsupported"
+					end.Error = "image_generation_call returned no result"
+				} else if b, err := base64.StdEncoding.DecodeString(item.Result); err != nil {
+					end.Status = "failed"
+					end.Code = "media_unsupported"
+					end.Error = "image result is not valid base64"
+				} else {
+					end.Data = b
+				}
+				if err := handler(end); err != nil {
+					return err
 				}
 			}
 		case openai.ResponseStreamEventCompleted:
@@ -488,4 +555,96 @@ func captureReasoningItem(raw json.RawMessage, sig *string) {
 		return
 	}
 	*sig = string(ev.Item)
+}
+
+// ————————————————— 图像输出（hosted image_generation，2026-12-10）—————————————————
+
+// imageGenerationTool 声明端点侧执行的图像生成工具。
+//
+// 参数全部写进 tools 段（缓存的第一段）：`partial_images` 改一个数字，整段前缀失效。
+// 所以它必须是**会话级固定**的配置，不能每轮按用户操作重算。
+func imageGenerationTool(cfg provider.ImageOutRequest) openai.Tool {
+	params := map[string]any{}
+	if cfg.Size != "" {
+		params["size"] = cfg.Size
+	}
+	if cfg.Quality != "" {
+		params["quality"] = cfg.Quality
+	}
+	if cfg.Background != "" {
+		params["background"] = cfg.Background
+	}
+	if cfg.Format != "" {
+		params["output_format"] = cfg.Format
+	}
+	if cfg.PartialImages > 0 {
+		if cfg.PartialImages > 3 {
+			cfg.PartialImages = 3 // 端点上限 1-3；超出直接 400，不如在这里钳住
+		}
+		params["partial_images"] = cfg.PartialImages
+	}
+	return openai.Tool{Type: openai.ToolTypeImageGeneration, Parameters: params}
+}
+
+// imageGenItem `image_generation_call` 的 output item。
+//
+// 为什么走原始 JSON：SDK 的 ResponseOutputItem 没有 `result` / `revised_prompt` 字段
+// （它按 function_call 建模）。响应流事件带 Raw（完整原文），本仓已有同样的先例
+// （captureReasoningItem 就是这么读加密思考的）。
+type imageGenItem struct {
+	ID            string `json:"id"`
+	Type          string `json:"type"`
+	Status        string `json:"status"`
+	Result        string `json:"result"`
+	RevisedPrompt string `json:"revised_prompt"`
+}
+
+// parseImageGenItem 从**事件原文**里取出 image_generation_call item。
+//
+// 注意 raw 是整条事件（`{"type":"response.output_item.done","item":{…}}`），
+// item 嵌在 `item` 字段里 —— 直接解到 imageGenItem 会拿到事件自己的 type。
+// 与 captureReasoningItem 同一套读法（那里也是先解 {Item} 再探）。
+func parseImageGenItem(raw json.RawMessage) (imageGenItem, bool) {
+	if len(raw) == 0 {
+		return imageGenItem{}, false
+	}
+	var wrap struct {
+		Item json.RawMessage `json:"item"`
+	}
+	if err := json.Unmarshal(raw, &wrap); err != nil {
+		return imageGenItem{}, false
+	}
+	body := wrap.Item
+	if len(body) == 0 {
+		body = raw // 兼容直接传 item 的调用方（单测/未来复用）
+	}
+	var it imageGenItem
+	if err := json.Unmarshal(body, &it); err != nil {
+		return imageGenItem{}, false
+	}
+	if it.Type != "image_generation_call" {
+		return imageGenItem{}, false
+	}
+	return it, true
+}
+
+// partialImagesOf 本次请求声明的预览帧数（0 = 不知道 → UI 不画百分比）。
+func partialImagesOf(req *provider.StreamRequest) int64 {
+	if req == nil || req.Output == nil || req.Output.Image == nil {
+		return 0
+	}
+	return int64(req.Output.Image.PartialImages)
+}
+
+// imageMimeOf 输出图的 mime。端点默认 png；请求里指定了格式就按它。
+func imageMimeOf(req *provider.StreamRequest) string {
+	if req != nil && req.Output != nil && req.Output.Image != nil {
+		switch strings.ToLower(req.Output.Image.Format) {
+		case "jpeg", "jpg":
+			return "image/jpeg"
+		case "webp":
+			return "image/webp"
+		}
+	}
+	return "image/png"
 }

@@ -130,6 +130,24 @@ type Content struct {
 	Content string `json:"content"` // 文本，或图片的 URL / data URL
 
 	MimeType string `json:"mime_type,omitempty"` // image/jpeg, image/png
+
+	// Ref 落盘引用（2026-12-10）。非空 = 字节在 media.Store 里，按 sha 取；
+	// Content 可以为空。**引用里没有路径**——路径会变（工作区移动 / 沙盒重映射 /
+	// 换机器），只有内容摘要是身份（见 core/media.go 的两条不变量）。
+	Ref *MediaRef `json:"ref,omitempty"`
+
+	// Placeholder 送模型时的**稳定文本替身**（" [generated image · med_ab12 · 1024x1024 · …]"）。
+	// 它进历史、进压缩输入、进缓存前缀，所以必须逐字节稳定（改文案 = 改历史 = 断缓存，
+	// 由 media.RenderPlaceholder 的 golden 测试钉住）。
+	Placeholder string `json:"placeholder,omitempty"`
+
+	// Wire 这条块在**请求里**的形态：inline（发字节）/ ref（只发 Placeholder）/ 空 = 按
+	// Type 推导（旧消息 → image 推导为 inline，与今天逐字节一致）。
+	//
+	// 为什么写进消息而不是每次请求算：前缀缓存认的是线上字节；「最近 N 张带字节」
+	// 这种策略会让第 k 条消息的字节随对话增长反复改变，从 k 往后每次全断。
+	// 详见 core.WireOf 与设计文档 §5.4。
+	Wire string `json:"wire,omitempty"`
 }
 
 // NewSystemMessage 构造系统消息（纯文本）。
