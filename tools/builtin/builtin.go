@@ -483,7 +483,10 @@ func resolveRealTarget(abs string) string {
 
 // ---------- read_file ----------
 
-const defaultReadMaxLines = 200
+// defaultReadMaxLines read_file 未指定 end_line 时的默认窗口（也是单次硬钳）。
+// 2026-12 由 200 调到 500：一次读 200 行对常见源码文件（300-800 行）要切 2-4 次，
+// 每次都带一遍表头与工具往返；500 行覆盖大多数「看一个文件」的诉求。
+const defaultReadMaxLines = 500
 
 // maxFileToolReadBytes write_file/edit_file 的**整文件读**上限（字节）。
 //
@@ -495,11 +498,25 @@ const maxFileToolReadBytes = 16 << 20
 
 const (
 	// readFileLineCap 单行保留上限（字节）。超长行（minified bundle / base64 blob /
-	// 单行大 JSON）只保留前 64 KB —— 引擎的响应闸门是 20 KB，64 KB 已远超模型能看到的量。
+	// 单行大 JSON）只保留前 64 KB。用户 2026-12 明确要求保持 64 KB（裁太多会逼模型
+	// 再调一次工具）。
 	readFileLineCap = 64 << 10
-	// readFileBytesCap 单次返回的内容总上限（字节）。
-	// 行数有上限（200）但**每行没有** ⇒ 200 行 × 4 MB 的超长行 = 800 MB。
+	// readFileBytesCap 单次返回的**内容**总上限（字节）：256 KB。
+	//
+	// 2026-12 用户决策：保持 256 KB，不为了「少占上下文」再裁。理由：截断过多会导致
+	// 模型必须再发一次 read_file 去拿剩下的部分，工具调用往返的代价（时间 + 重发的
+	// 上下文）比一次多读一些更大。500 行仍是行数上限，所以通常先撞到 500 行；256 KB
+	// 只对「长行/极密文件」生效。
+	//
+	// 它必须 **小于引擎给 read_file 的响应上限**（readFileResponseCap），否则引擎会在
+	// 20 KB 处对整段结果做「头尾保留、中间打洞」——工具明明说 1-500 行，模型拿到的却是
+	// 前 10 KB + 后 10 KB，中间缺一段且续读位置对不上。工具自己按连续行截断并报出
+	// start_line，模型才能无缝续读。
 	readFileBytesCap = 256 << 10
+	// readFileResponseCap 引擎侧给 read_file 的响应上限（内容预算 + 表头/行号/截断
+	// 说明的余量，4 KB）。只有 read_file 这一种工具需要它：普通工具的 20 KB 头尾截断
+	// 是刻意设计，不能全局放宽。
+	readFileResponseCap = readFileBytesCap + 4<<10
 	// readFileCtxCheckEvery read_file 扫描循环里查 ctx 的间隔（行数）。
 	readFileCtxCheckEvery = 64
 	// maxImageRawBytes 图片**原始文件**的体积上限（字节）。
@@ -525,7 +542,7 @@ const cwdGuidance = "\n\nRelative paths resolve against the session working dire
 type readFileTool struct {
 	tools.BaseTool
 	*FileTools
-	maxLines int // 未指定 end_line 时的默认区间行数（默认 200）
+	maxLines int // 未指定 end_line 时的默认区间行数（默认 500）
 
 	// maxImageBytes 单张内嵌图片 data URL 上限（0 = 用引擎默认闸门 defaultMaxImageBytes）。
 	// 与 tools 引擎的图片闸门同口径：此处先降采样到达标，引擎那层才不会丢弃。
@@ -537,11 +554,11 @@ func newReadFileTool(f *FileTools) *readFileTool {
 	return &readFileTool{
 		BaseTool: tools.BaseTool{
 			Name_:        "read_file",
-			Description_: "Read a text file and return numbered lines. path is relative to the session cwd (workspace root initially). start_line/end_line are optional 1-based inclusive; omit both for the first 200 lines. Images (png/jpeg/gif) are returned as images — no line range. Use glob/grep to locate files.",
+			Description_: "Read a text file and return numbered lines. path is relative to the session cwd (workspace root initially). start_line/end_line are optional 1-based inclusive; omit both for the first 500 lines (up to 256 KB; whichever comes first). Images (png/jpeg/gif) are returned as images — no line range. Use glob/grep to locate files.",
 			Params_: tools.Obj(map[string]any{
 				"path":       tools.Str(pathParamDesc),
 				"start_line": tools.Map{"type": "integer", "minimum": 1, "default": 1, "description": "First line, 1-based; omit for line 1"},
-				"end_line":   tools.Map{"type": "integer", "minimum": 1, "description": "Last line, inclusive; omit to read the default 200-line window. If end_line is smaller than start_line, the tool normalizes the range to ascending order and reports it."},
+				"end_line":   tools.Map{"type": "integer", "minimum": 1, "description": "Last line, inclusive; omit to read the default 500-line / 256 KB window. If end_line is smaller than start_line, the tool normalizes the range to ascending order and reports it."},
 			}, "path"),
 			CanParallel_: true,
 			ReadOnly_:    true,
@@ -585,6 +602,11 @@ func (t *readFileTool) DescribeFor(ctx context.Context) string {
 // 还在后台把文件读完。现在扫描循环按行抽样查 ctx.Err()（见 readLinesRange）。
 func (t *readFileTool) ToolTimeout() time.Duration { return fileToolTimeout }
 
+// ResponseLimit 实现 tools.ResponseLimitProvider：read_file 在模型路径上的响应上限
+// 略高于内容预算（表头/行号/截断说明的余量）。必须 >= readFileBytesCap，否则引擎
+// 会在工具已经按连续行截断之后再做一次头尾打洞，续读位置就断了。
+func (t *readFileTool) ResponseLimit() int { return readFileResponseCap }
+
 func (t *readFileTool) ValidParams(_ context.Context, _, arguments string) error {
 	var a readArgs
 	if err := json.Unmarshal([]byte(arguments), &a); err != nil {
@@ -612,7 +634,7 @@ func (t *readFileTool) ValidParams(_ context.Context, _, arguments string) error
 func (t *readFileTool) Call(ctx context.Context, _, arguments string) (string, error) {
 	// ctx 已取消/已超时 ⇒ 立刻返回，不做任何 I/O（改造前工具完全不看 ctx）。
 	if err := ctx.Err(); err != nil {
-		return "", toolCancelledError(ctx, "read_file")
+		return "", fileToolCancelledError(ctx, "read_file")
 	}
 	var a readArgs
 	if err := json.Unmarshal([]byte(arguments), &a); err != nil {
@@ -685,7 +707,9 @@ func (t *readFileTool) Call(ctx context.Context, _, arguments string) (string, e
 		// 一个 2 GB 的 PNG ⇒ 2 GB 常驻 + 之后 image.Decode 再 3.6 GB。
 		// 编码体积闸（3 MiB）在**读完之后**才判 ⇒ 读的时候没有任何保护。
 		if st, serr := f.Stat(); serr == nil && st.Size() > maxImageRawBytes {
-			return "", fmt.Errorf("read_file: %s is %s — too large to read inline (limit %s); shrink or convert it first (e.g. `%s`)",
+			// 不无条件点名 shell（Work persona 没有）：给出路时带上「有这个能力的话」。
+			// 同一教训见 WithBinaryHint 注释（禁止点名本会话没有的工具）。
+			return "", fmt.Errorf("read_file: %s is %s — too large to read inline (limit %s); resize it first (e.g. `%s` if this session has a bash tool), or ask the user for a smaller copy",
 				a.Path, humanSize(int(st.Size())), humanSize(maxImageRawBytes), shrinkImageExample(a.Path))
 		}
 		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
@@ -796,7 +820,13 @@ func notFoundError(p, tool, cwd, hint string) error {
 	if strings.TrimSpace(cwd) != "" {
 		dir = " (current directory: " + cwd + ")"
 	}
-	return fmt.Errorf("%s: file not found: %s%s%s (use glob to locate the file first, or inspect the workspace)", tool, p, dir, hint)
+	// 下一步按工具给（2026-12 hint 清理）：edit_file 遇到不存在的文件，该做的是
+	// 「用 write_file 新建」，不是「用 glob 找一遍」——那句是 read_file 的台词。
+	tail := "use glob to locate the file first, or inspect the workspace"
+	if tool == "edit_file" {
+		tail = "the file does not exist — create it with write_file, or verify the path with glob"
+	}
+	return fmt.Errorf("%s: file not found: %s%s%s (%s)", tool, p, dir, hint, tail)
 }
 
 // statPathHint 同 statPath，但「文件不存在」时附一条同目录近似条目建议（read_file 专用：
@@ -1075,7 +1105,7 @@ func (t *writeFileTool) DescribeFor(ctx context.Context) string {
 func (t *writeFileTool) Call(ctx context.Context, _, arguments string) (string, error) {
 	// ctx 已取消/已超时 ⇒ 立刻返回（改造前工具完全不看 ctx）。
 	if err := ctx.Err(); err != nil {
-		return "", toolCancelledError(ctx, "write_file")
+		return "", fileToolCancelledError(ctx, "write_file")
 	}
 	// 清空本次调用的 diff（ctx 槽 + 镜像）：上次调用的变更不得泄漏到本次。
 	t.setDiff(ctx, nil)
@@ -1284,7 +1314,7 @@ func matchEditStrings(file, old, new string) (string, string, int) {
 func (t *editFileTool) Call(ctx context.Context, _, arguments string) (string, error) {
 	// ctx 已取消/已超时 ⇒ 立刻返回（改造前工具完全不看 ctx）。
 	if err := ctx.Err(); err != nil {
-		return "", toolCancelledError(ctx, "edit_file")
+		return "", fileToolCancelledError(ctx, "edit_file")
 	}
 	// 清空本次调用的 diff（ctx 槽 + 镜像）：上次调用的变更不得泄漏到本次。
 	t.setDiff(ctx, nil)
@@ -1412,10 +1442,11 @@ func readAllLocked(ctx context.Context, lock *os.File, p string) (string, error)
 	return string(buf), nil
 }
 
-// fileTooLargeError 构造「文件太大，整文件读改写不做」的可恢复错误（指路 bash/python）。
+// fileTooLargeError 构造「文件太大，整文件读改写不做」的可恢复错误（指路 bash/python，
+// 但**带上条件**：没有 shell 的会话该转人工/分片，而不是去调一个不存在的工具）。
 func fileTooLargeError(p string, size int64) error {
 	return recoveryError("file_too_large", "use_shell_or_split",
 		fmt.Sprintf("%s is %s, larger than the %s limit for whole-file read-modify-write",
 			p, humanSize(int(size)), humanSize(maxFileToolReadBytes)),
-		"Edit big files with bash (sed/python) or split them into parts; do not repeat the same call.")
+		"If this session has a bash tool, edit big files with it (sed/python) or split them into parts; otherwise ask the user to split the file — do not repeat the same call.")
 }

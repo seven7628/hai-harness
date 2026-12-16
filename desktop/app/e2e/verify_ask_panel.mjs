@@ -19,6 +19,8 @@
 //   ⑧ 选项预览（模型的预览能力）：带 preview 的题「左列选项 + 右侧预览」并排（几何实锤：
 //      预览框在选项列表右侧）、预览跟随所选项切换、预览走正文同一条 Markdown 管线
 //      （<strong>）；没带预览的题版面不变（仍是横排按钮）
+//   ⑨ 自由输入框与选项行同一条内距（2026-12 报障：左沿顶到卡片边线、右沿压边线）：
+//      它必须是 .ask 的直接子节点，不是 .ask-body 网格项
 //
 // 用法：cd desktop/app && node e2e/verify_ask_panel.mjs
 // 退出码：全通过 0；任一断言失败非 0。
@@ -287,6 +289,31 @@ async function main() {
   await page.goto(`${PROBE_URL}?theme=ink`)
   await page.waitForSelector('.dock')
   await page.waitForTimeout(300)
+
+  // ⑨ 自由输入的内距与选项行一致（2026-12 报障：输入框左沿顶到卡片边线、右沿压边线，
+  //    与上面的选项列表明显不对齐）。根因是它被渲染成 .ask-body（选项+预览的网格）的
+  //    网格项：`width:auto` 被 stretch 撑满整列，设计给的 14px 内距那条选择器
+  //    （.ask > input）根本没命中。修法：它必须是 .ask 的直接子节点。
+  const free = await page.evaluate(() => {
+    const R = (el) => { const r = el.getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right) } }
+    const card = document.querySelector('.dock .ask')
+    const input = card?.querySelector(':scope > input')
+    const mark = card?.querySelector('.ask-opt .ask-mark')
+    return {
+      hasInput: Boolean(input),
+      inBody: Boolean(input?.closest('.ask-body')),
+      input: input ? R(input) : null,
+      mark: mark ? R(mark) : null,
+      card: card ? R(card) : null,
+    }
+  })
+  console.log('  [free-input]', JSON.stringify(free))
+  assert(free.hasInput, '选择题带自由输入框（补充说明）')
+  assert(!free.inBody, '自由输入是 .ask 的直接子节点，不是 .ask-body 的网格项')
+  assert(Math.abs(free.input.left - free.mark.left) <= 1,
+    `输入框左沿与选项圆点同一条内距（输入 ${free.input.left} / 圆点 ${free.mark.left}）`)
+  assert(free.input.right <= free.card.right - 14,
+    `输入框右沿留出卡内距（输入右 ${free.input.right} / 卡右 ${free.card.right}）`)
 
   // ⑥ 作答链路不变：未答禁用 → 点选项启用 → 下一题 → 全部答完提交 → 面板消失
   //    （runtime 一次只渲染一题：最后一题是「完成」，前面几题是「下一步」）

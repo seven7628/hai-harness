@@ -17,12 +17,29 @@ func WithRetryBackoff(f Backoff) Option {
 	return func(c *Config) { c.Backoff = f }
 }
 
-// FixedBackoff 固定退避：每次重试前固定等待 d（2026-09 决策：重试「快速重试」
-// 而非指数退避——指数退避 10 次最坏等 ~243s，用户长时间无反馈体验差）。
-// 配合「重试 10 次 × 首包 60s」：最坏总等待 = 10×60s + 10×1s ≈ 610s。
+// FixedBackoff 固定退避：每次重试前固定等待 d。只建议用于「次数很少」的调用点；
+// 主对话请用 SteppedBackoff（固定 1s × 11 次曾把一次网络故障放大成重试风暴）。
 func FixedBackoff(d time.Duration) Backoff {
 	return func(attempt int, lastErr error) time.Duration {
 		return d
+	}
+}
+
+// SteppedBackoff 简单阶梯退避：第 1 次失败等 delays[0]，第 2 次等 delays[1]…，
+// 超出长度后停在最后一档（不搞指数、不搞抖动）。客户端类口径（2026-12）：
+// 主对话装配为 SteppedBackoff(1s, 2s)，最多 3 次尝试。
+func SteppedBackoff(delays ...time.Duration) Backoff {
+	if len(delays) == 0 {
+		return func(int, error) time.Duration { return 0 }
+	}
+	return func(attempt int, _ error) time.Duration {
+		if attempt < 1 {
+			attempt = 1
+		}
+		if attempt > len(delays) {
+			attempt = len(delays)
+		}
+		return delays[attempt-1]
 	}
 }
 

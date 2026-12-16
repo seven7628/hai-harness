@@ -197,7 +197,7 @@ export const AgentTree = memo(function AgentTree({
               else rowRefs.current.delete(n.id)
             }}
             onClick={() => open(n)}
-            title={n.label}
+            title={n.taskId ? `${n.label} · ${n.taskId}` : n.label}
           >
             {/* 连线列：每层一个 guide（祖先还有后续兄弟则画竖线），最后一层画 ├ 或 └。
                 缩进量与行高都交给 CSS → 行高变化/拖宽都不需要重算几何。 */}
@@ -232,7 +232,7 @@ export const AgentTree = memo(function AgentTree({
             {variant === 'center' && (
               <>
                 <span className="atree-st mono">{st.label}</span>
-                {running && n.taskId && (
+                {running && n.taskId && !n.process && (
                   <button
                     className="atree-stop"
                     title={t('rp.task.stopTask')}

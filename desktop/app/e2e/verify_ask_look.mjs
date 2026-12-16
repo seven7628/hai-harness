@@ -3,7 +3,7 @@
 //
 // 背景：docs/agentic-ui/84-ask-audit.md 是设计审计（96 张截图 + computed style 实测）。
 // 本脚本用真 CenterPanel + 真皮肤（data-skin=runtime）逐条钉住最容易回归的五件事：
-//   B1 自由输入框的样式真的命中（.ask-body > input：有边框 / 高度 ≥30 / 内距 12）
+//   B1 自由输入框的样式真的命中（.ask > input 直接子节点：有边框 / 高度 ≥30 / 内距 12）
 //   B2 @container 两条断点在浏览器里存在（顶层 @container ask），≤620 预览折列、高度 10em
 //   B3 卡片程序聚焦不画 focus-visible 环；用户正在 composer 打字时新提问不抢焦点
 //   B4 选中一项后输入框不显示 label；随后打字不把选择冲掉
@@ -152,7 +152,7 @@ async function main() {
   console.log('\n[B1] 自由输入框')
   await load(page, 'text')
   const b1 = await page.evaluate(() => {
-    const el = document.querySelector('.ask-body > input')
+    const el = document.querySelector('.ask > input')
     if (!el) return null
     const cs = getComputedStyle(el)
     const r = el.getBoundingClientRect()
@@ -166,7 +166,7 @@ async function main() {
     }
   })
   console.log('  [b1]', JSON.stringify(b1))
-  assert(b1 !== null, '自由输入框存在且是 .ask-body > input')
+  assert(b1 !== null, '自由输入框存在且是 .ask > input（直接子节点）')
   assert(b1.h >= 30, `自由输入框有真实高度（${b1.h}px ≥ 30）`)
   assert(parseFloat(b1.border) >= 1, `自由输入框有 1px 边框（${b1.border}）`)
   assert(b1.padL === '12px', `自由输入框左右内距 12px（${b1.padL}）`)
@@ -391,15 +391,15 @@ async function main() {
   await page.locator('.dock .ask-opt').first().click()
   await page.waitForTimeout(120)
   const b4a = await page.evaluate(() => ({
-    inputVal: document.querySelector('.dock .ask-body > input')?.value,
+    inputVal: document.querySelector('.dock .ask > input')?.value,
     checked: [...document.querySelectorAll('.dock .ask-opt')].map((b) => b.getAttribute('aria-checked')),
   }))
   console.log('  [b4a]', JSON.stringify(b4a))
   assert(b4a.inputVal === '', `选中一项后输入框不显示 label（value="${b4a.inputVal}"）`)
   assert(b4a.checked[0] === 'true', `选项行显示选中态（${JSON.stringify(b4a.checked)}）`)
-  await page.locator('.dock .ask-body > input').fill('补充说明')
+  await page.locator('.dock .ask > input').fill('补充说明')
   const b4b = await page.evaluate(() => ({
-    inputVal: document.querySelector('.dock .ask-body > input')?.value,
+    inputVal: document.querySelector('.dock .ask > input')?.value,
     checked: [...document.querySelectorAll('.dock .ask-opt')].map((b) => b.getAttribute('aria-checked')),
   }))
   console.log('  [b4b]', JSON.stringify(b4b))

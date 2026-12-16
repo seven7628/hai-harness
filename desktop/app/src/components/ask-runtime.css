@@ -103,7 +103,7 @@ html[data-skin='runtime'] .ask-scope .ask-body {
 html[data-skin='runtime'] .ask-scope .ask-step,
 html[data-skin='runtime'] .ask-scope .ask-head,
 html[data-skin='runtime'] .ask-scope .ask-foot,
-html[data-skin='runtime'] .ask-scope .ask-body > input { flex: none; }
+html[data-skin='runtime'] .ask-scope .ask > input { flex: none; }
 
 html[data-skin='runtime'] .ask-scope .ask[data-form='preview'] .ask-body {
   
@@ -543,13 +543,20 @@ html[data-skin='runtime'] .dock .q-list {
   padding-right: 0;
 }
 
-/* 自由输入：DOM 里是 `.ask-body > input`（B1：旧选择器写 `.ask > input`，一条都没命中）。
-   按设计给回 h32 / pad 0 12 / 1px --blk-ctl-line / --paper-3 底 / r8；margin 与选项行
-   同边线（8 12 12），在 .ask-body 的网格里自动拉伸（不写 width，免得 +margin 溢出）。 */
-html[data-skin='runtime'] .ask-body > input {
+/* 自由输入：DOM 里是 `.ask > input` —— .ask 的直接子节点，不是 .ask-body 的网格项
+   （上游 e0ccd4da 把 DOM 移出来了；理由见 .ask-body 那条注释）。
+   B1（84 审计）：DOM 是 .ask-body 子节点时旧选择器一条都没命中；两边对齐后按设计给回
+   h32 / pad 0 12 / 1px --blk-ctl-line / --paper-3 底 / r8；margin 用 --ask-gut 与选项行
+   同边线（8 16 12）；flex 列里 stretch，不写 width。 */
+html[data-skin='runtime'] .ask > input {
+  flex: none;
   min-width: 0;
   height: 32px;
-  margin: 8px 12px 12px;
+  /* 左沿与选项圆点同一条线（上游 e0ccd4da 的第 ⑨ 组断言）：mark 在 --ask-lead 列里
+     居中（(26-16)/2 = 5px），所以 input 的左边距 = --ask-gut + 5px；右沿仍是 --ask-gut。 */
+  /* (--ask-lead 26 - --ask-glyph 16) / 2 = 5px —— CSS Values 3 的 calc 不支持除法，
+     直接写 5px 并在注释里对账（改 --ask-lead/--ask-glyph 时一起改）。 */
+  margin: 8px var(--ask-gut) 12px calc(var(--ask-gut) + 5px);
   padding: 0 12px;
   border: 1px solid var(--blk-ctl-line, var(--line));
   border-radius: var(--blk-r-row, 8px);
@@ -560,12 +567,17 @@ html[data-skin='runtime'] .ask-body > input {
   color: var(--ink);
 }
 
+html[data-skin='runtime'] .ask-scope .ask > input::placeholder,
 html[data-skin='runtime'] .ask-body input::placeholder,
 html[data-skin='runtime'] .ask-body textarea::placeholder { color: var(--ink-3); }
 
+/* text / 降级题没有选项：空的 body 会留下 12px 顶内距，把自由输入推离标题行
+   （自由输入是 .ask 的直接子节点）。 */
+html[data-skin='runtime'] .ask-scope .ask-body:empty { display: none; }
+
 /* 自由输入聚焦：2px --focus-ring（外描 offset 1），边线上再加一档强调色。 */
-html[data-skin='runtime'] .ask-body > input:focus,
-html[data-skin='runtime'] .ask-body > input:focus-visible {
+html[data-skin='runtime'] .ask > input:focus,
+html[data-skin='runtime'] .ask > input:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
   border-color: color-mix(in oklab, var(--accent) 60%, var(--line));

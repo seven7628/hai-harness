@@ -55,6 +55,8 @@ export interface ToolRowData {
   startedAt?: number
   taskId?: string
   promoted?: boolean
+  /** 常驻进程任务（bash run_in_background）：停止入口由工具侧负责，不显示停止按钮 */
+  process?: boolean
   interrupting?: boolean
   todos?: TodoItem[]
   usage?: UsageAgg
@@ -342,7 +344,9 @@ export const ToolRow = memo(function ToolRow({ b, host = 'main' }: { b: ToolRowD
         <span className="tool-tail-cell">
           {host === 'main' && b.promoted && b.taskId ? (
             <span className="tool-ctl">
-              {(b.status === 'running' || b.interrupting) && (
+              {/* 常驻进程没有可取消的执行 ctx：停止入口由工具侧 kill pid 负责，
+                  这里不画一个按不动的按钮（与 AgentTree 的停止按钮同一口径）。 */}
+              {(b.status === 'running' || b.interrupting) && !b.process && (
                 <button
                   className="tool-promote"
                   disabled={b.interrupting}
@@ -356,7 +360,7 @@ export const ToolRow = memo(function ToolRow({ b, host = 'main' }: { b: ToolRowD
                 </button>
               )}
               {b.status === 'running' && (
-                <span className="badge bg" title={b.taskId}>{t('tool.promoted')}</span>
+                <span className="badge bg" title={b.taskId}>{b.process ? t('tool.process') : t('tool.promoted')}</span>
               )}
             </span>
           ) : null}
@@ -415,7 +419,7 @@ export const ToolRow = memo(function ToolRow({ b, host = 'main' }: { b: ToolRowD
           startedAt={b.startedAt}
           // 「停止」只在真能停的时候画：只有被摘成后台任务（taskId）的调用能打断 ——
           // 普通运行中的 bash 前端没有停止入口，画一个按不动的按钮比不画更糟。
-          {...(b.promoted && b.taskId ? { onStop: () => interruptTask(b.taskId!) } : {})}
+          {...(b.promoted && b.taskId && !b.process ? { onStop: () => interruptTask(b.taskId!) } : {})}
         />
       )}
       {/* 0) 执行中：脚本控制台条（已用/预算 + 脚本内的调用点）。只有 codemode 有预算可画。 */}

@@ -66,54 +66,26 @@ type Config struct {
 	//（codeAgentTuning），不该让每个 RunOptions 组装处各抄一遍。
 	AsyncPromoteAfter time.Duration
 	LLMTimeout        time.Duration // 可选挂死兜底：整轮 LLM 调用（含流）总时限；
-	// 0 = 不限制（bridge 生产装配传 0 —— 首字预算在 FirstChunkTimeout，流开始后不限总时长）。
-	// 测试/旧调用方传 >0 时生效。默认 90s（NewAgentLoop 零值语义，被 bridge 覆盖）。
-	// FirstChunkTimeout 首字预算（2026-09-18 定策，2026-10-11 调宽默认值）：**单次尝试**
-	// 从请求发出到收到模型首个流事件的上限；首个事件一到即解除，此后流内不再计时（长
-	// reasoning / 大文档生成不受切 —— 与 LLMTimeout 的「整轮总时限」是两个东西，恰好互补）。
-	// 超时按上游侧瞬时故障处理：可重试、走 LLMError 事件、耗尽后归因「供应商侧故障」。
+	// 0 = 不限制（bridge 生产装配显式传 0 —— 空闲由 StreamStallTimeout 兜底，流开始后
+	// 不限总时长）。NewAgentLoop 默认 90s，仅测试/旧调用方未覆盖时生效。
+	// FirstChunkTimeout **可选**的首事件闸（默认 0 = 关，2026-12 客户端类口径）。
 	//
-	// 默认 90s（原 30s，2026-10-11 用户反馈后调宽）：实测 TTFT 之外的**弱网/长首字模型**在
-	// 30s 处被频繁误切 —— 首字预算每次尝试独立计时，一个真正慢的模型（GLM/Claude 长思考、
-	// 跨境链路、企业代理）每轮都在 30s 被切，重试 10 次毫无意义（同样的模型同样的网络不会
-	// 因重试而更快），用户侧表现为「总是异常」后耗尽成 11×(30s+1s) ≈ 5.7min 的供应商故障。
-	// 取 90s = 仍明显短于用户「卡死了」的容忍阈值，又宽到能覆盖弱建连 + 网关排队 + 长首 token。
-	// 用户/OPS 可按 provider 特性覆盖（settings agent.first_chunk_timeout，秒）。
-	// 0 = 不限制（不推荐：那会让「上游完全无响应」重新变成无限等待，见 SetFirstChunkTimeout）。
+	// 客户端类（Cursor / Claude Code 等）不设激进的 TTFT 闸：长预填、长思考、网关排队
+	// 都可能让首个 token 等上几分钟，切掉重试既拿不到更快的结果，还要重传整份 prompt。
+	// 默认由 StreamStallTimeout 统一兜底（它从请求发出就开始计时，见下）；本字段只留给
+	// 「我想比 3min 更早发现上游无响应」的显式配置（settings agent.first_chunk_timeout）。
+	// 0 = 不启用（默认）。
 	FirstChunkTimeout time.Duration
 
-	// StreamStallTimeout 流内停滞预算（2026-09-22 定策）：**流已经开始**（首个事件已到）
-	// 之后，相邻两个 provider 事件之间的最大静默时长 —— 超过即视为上游连接挂死（TCP
-	// 不断开、也不再发字节），本次尝试以可重试的 provider.StreamStallError 终止。
-	// 与 FirstChunkTimeout 互补：后者管「还没有第一个事件」，本项管「有了之后没有下一个」，
-	// 两段不重叠（计时从首个事件才开始）。
+	// StreamStallTimeout 空闲预算（默认 3min）：**从请求发出开始计时**，任意两个 provider
+	// 事件之间（含「还没有第一个事件」这段）最大静默时长。命中 = 上游连接挂死/静默，
+	// 本次尝试以可重试的 provider.StreamStallError（尚无事件时归因成首事件超时）终止。
+	//
 	// **不界总时长**：每个事件重置计时，持续产出的长 reasoning / 大文档生成命中不了。
-	// 0 = 不限制。默认 3min（远超健康 provider 的块间隔，又明显短于用户「卡死了」的
-	// 容忍阈值 —— 反馈样本：GLM 流中段静默 >5min 无任何输出）。
+	// 0 = 不限制。
 	StreamStallTimeout time.Duration
 
-	// StallRetryTotalBudget 连续「无首字」失败的**总**重试预算（2026-12-07，用户实测：
-	// 一次 12 分钟只成功 2 次调用，其中 11 次尝试按 2m30s 首字预算逐次空等）。
-	//
-	// 问题形态：首字预算（FirstChunkTimeout）管**单次尝试**，而 MaxRetries 管**次数** ——
-	// 两者相乘就是用户实际等待的上界（11 次 × 150s ≈ 27min，还要加退避）。当上游网关
-	// 整体排队时，每一次尝试都是「一分钱也拿不到」的空等，这一次都没产出过 token，
-	// 于是「再多等一次」的期望收益是零，代价却是用户继续盯着「工作中」。
-	//
-	// 语义：只对**连续无首字**（FirstChunkTimeoutError）的尝试累计墙钟；一旦某次尝试
-	// 收到任何事件（流内停滞 StreamStallError 不算）就清零 —— 那说明链路是通的，
-	// 该走的仍是既有的单次预算 + 次数上限。0 = 不限（回到旧行为）。
-	StallRetryTotalBudget time.Duration
-
-	// StallRetryFastFirstChunk 连续 2 次无首字之后，后续每次尝试的首字预算上限（降档）。
-	//
-	// 为什么降档而不是直接放弃：网关侧是**按请求**分流的（同一会话的请求会被负载均衡到
-	// 不同 worker），所以「再买一张便宜的彩票」仍然有意义 —— 但按原价（150s）买就没意义了。
-	// 连续两次满预算无首字已经证明「不是慢模型，是这条路没响应」，此后每次只值 30s。
-	// 0 = 不降档。
-	StallRetryFastFirstChunk time.Duration
-
-	MaxRetries       int           // LLM 调用失败的最大尝试次数（含首次，默认 10；1 = 不重试）
+	MaxRetries       int           // LLM 调用失败的最大尝试次数（含首次，默认 3；1 = 不重试）
 	Backoff          Backoff       // 重试退避策略（nil = DefaultBackoff 指数+抖动）
 	ToolBatchTimeout time.Duration // 整批工具执行超时（区别于 tools.WithToolTimeout 的单工具兜底）
 	// EnablePostToolNudge 启用「工具轮后空回复轮」的一次性续跑提醒（问题十三）。
@@ -340,16 +312,6 @@ func WithStreamStallTimeout(d time.Duration) Option {
 
 func WithMaxRetries(n int) Option {
 	return func(c *Config) { c.MaxRetries = n }
-}
-
-// WithStallRetryBudget 设置「连续无首字」的重试总预算与降档后的单次首字预算
-// （0 = 各自关闭）。语义与取值理由见 Config.StallRetryTotalBudget /
-// Config.StallRetryFastFirstChunk。
-func WithStallRetryBudget(total, fastFirstChunk time.Duration) Option {
-	return func(c *Config) {
-		c.StallRetryTotalBudget = total
-		c.StallRetryFastFirstChunk = fastFirstChunk
-	}
 }
 
 func WithToolBatchTimeout(d time.Duration) Option {
@@ -756,29 +718,20 @@ func NewAgentLoop(opts ...Option) *AgentLoop {
 		MaxIterations:    1000,
 		MaxParallelTools: 8,
 		LLMTimeout:       90 * time.Second,
-		// 首字预算 90s（2026-09-18 定策，2026-10-11 由 30s 调宽）：实测一次尝试在「无首字」
-		// 状态下静默挂了 187s（用户只看到「正在重试 1」）。取 90s 的两个理由：①覆盖弱网/长
-		// 首字模型（GLM/Claude 长思考、跨境链路、企业代理）—— 30s 曾把它们每轮都误切成
-		// 上游故障，重试 10 次全废（同样的网络不会因重试而更快）；②仍明显短于用户「卡死了」
-		// 的容忍阈值。命中 = 上游无响应 → 记一次失败并重试，与「流开始后不限总时长」互补。
-		// 可配：settings agent.first_chunk_timeout（秒；0 = 关），见 SetFirstChunkTimeout。
-		FirstChunkTimeout: 90 * time.Second,
-		// 流内停滞预算 3min（2026-09-22 定策）：首个事件之后两个事件之间的最大静默。
-		// 反馈样本（GLM）：流中段静默 >5min 没有任何输出（界面上表现为「卡住」）；
-		// 取 3min = 远超健康流的块间隔（秒级），又明显短于用户的容忍阈值。
+		// 默认不设首事件闸（客户端类口径）：空闲由 StreamStallTimeout 统一兜底。
+		// 想更早发现「上游完全无响应」时显式配置 settings agent.first_chunk_timeout。
+		FirstChunkTimeout: 0,
+		// 空闲预算 3min（2026-09-22 定策，2026-12 扩到覆盖首个事件）：远超健康流的块
+		// 间隔（秒级），又明显短于用户的容忍阈值。反馈样本（GLM）：流中段静默 >5min。
 		StreamStallTimeout: 3 * time.Minute,
-		// 连续无首字的重试预算（2026-12-07 定策，见 Config.StallRetryTotalBudget）：
-		// 总 6min + 2 次之后单次降档到 30s。按默认 90s 首字预算算，最坏等待从
-		// 「10 次 × 90s + 退避 ≈ 20min」压到「2×90s + N×30s，且总长 ≤6min」。
-		// 6min 的取法：它比「用户开始怀疑卡死」更长、比「一次长回答」更短；同时足够
-		// 让网关侧瞬时排队（秒级到一两分钟）自己恢复，不至于把抖动升级成失败。
-		StallRetryTotalBudget:    6 * time.Minute,
-		StallRetryFastFirstChunk: 30 * time.Second,
-		MaxRetries:               10,
-		ContextWindow:            128000,
-		CompressThreshold:        defaultCompressThreshold,
-		CompressMargin:           0.1,
-		BaseSystemPrompt:         DefaultSystemPrompt,
+		// 3 次尝试（含首次）：客户端类的做法是「连接/响应头失败重试一次、流中断不盲目
+		// 重跑」；11 次 + 1s 固定退避会把一次网络故障放大成重试风暴（真实事件日志：
+		// 1210/1226 次 transport 重试都是 1s 间隔）。
+		MaxRetries:        3,
+		ContextWindow:     128000,
+		CompressThreshold: defaultCompressThreshold,
+		CompressMargin:    0.1,
+		BaseSystemPrompt:  DefaultSystemPrompt,
 	}
 	for _, o := range opts {
 		o(&cfg)
@@ -1966,41 +1919,28 @@ func isContextOverflowError(err error) bool {
 	return false
 }
 
-// streamWithRetry 发起一轮 LLM 调用，失败时自动重试（最多 MaxRetries 次尝试，
-// 每次尝试超时 LLMTimeout）；每次失败发 LLMError 事件（WillRetry 标记是否还有机会）。
+// streamWithRetry 发起一轮 LLM 调用，失败时自动重试（最多 MaxRetries 次尝试）。
+// 每次失败发 LLMError 事件（WillRetry 标记是否还有机会）。
 //
-// 连续「无首字」的治理（2026-12-07，见 Config.StallRetryTotalBudget）：
-//   - 前两次尝试按配置的首字预算走（弱网/长首字的健康链路要留足机会）；
-//   - 连续两次满预算仍无首字 → 此后每次尝试的首字预算降到 StallRetryFastFirstChunk
-//     （继续重试仍有意义：网关按请求分流，换 worker 就是换一条路；但按原价买没意义）；
-//   - 累计空等超过 StallRetryTotalBudget → 主动停止重试，以 GatewayStallError 交回，
-//     文案直接说清「多少次、等了多久、该换模型或稍后再试」，不让用户盯着「工作中」猜。
+// 重试纪律（2026-12 客户端类口径，取代早期的「11 次 + 首字降档 + 空等预算」）：
+//   - 只有**还没产出任何语义增量**（content / reasoning / tool 参数）时才可能自动重试；
+//     已经生成过内容还整轮重跑，会丢弃已生成内容、重发整份 prompt、UI 可能再流一遍；
+//   - 「一个事件都没等到」（FirstChunkTimeoutError）最多试 **2 次**：第一次可能是网关
+//     抖动，第二次还拿不到任何事件就说明这条路没在响应，再等只是让用户继续盯着；
+//   - 其余可重试错误（transport / 429 / 5xx）走满 MaxRetries（bridge 装配为 3）。
 func (a *AgentLoop) streamWithRetry(ac *AgentContext, r *roundResult) error {
 	maxAttempts := a.cfg.MaxRetries
 	if maxAttempts <= 0 {
 		maxAttempts = 1
 	}
-	// 连续无首字的账（只数 FirstChunkTimeoutError；流内停滞说明链路通，不计入）。
-	var stallStreak int
-	var stallElapsed time.Duration
 	for attempt := 1; ; attempt++ {
 		// 中断守卫：abort 已请求则立即以 ctx 错误结束，不再发起/重试任何 LLM 调用。
 		// 保证客户端中断（Abort）立即生效 —— 不依赖 provider 对取消的感知时机。
 		if ac.IsAborted() {
 			return ac.ctx.Err()
 		}
-		// 本轮的信号：连续空等到预算上限 → 降档（0 = 不降档，用配置值）。
-		// 只在**确实更短**时才覆盖：用户把首字预算配得比降档值还小（弱网精调）时
-		// 就按用户的来，别把 5s 悄悄抬到 30s。
-		firstChunkOverride := time.Duration(0)
-		if fast := a.cfg.StallRetryFastFirstChunk; fast > 0 && stallStreak >= 2 {
-			if cur := a.currentFirstChunkTimeout(); cur <= 0 || fast < cur {
-				firstChunkOverride = fast
-			}
-		}
 		r.requestId = "" // 新 attempt：上一次的 request id 不能串到这次的失败事件上
-		attemptStart := time.Now()
-		receivedEnd, err := a.streamOnce(ac, r, firstChunkOverride)
+		receivedEnd, err := a.streamOnce(ac, r)
 		// 校验契约：一轮调用必须收到 LLMEnd 事件，否则视为失败（防「假成功」）
 		if err == nil && !receivedEnd {
 			err = errors.New("provider stream ended without LLMEnd event")
@@ -2015,24 +1955,21 @@ func (a *AgentLoop) streamWithRetry(ac *AgentContext, r *roundResult) error {
 			return nil
 		}
 
-		// 连续无首字记账：只认首字超时（流内停滞说明首字已到，链路是通的）。
-		var fcErr *provider.FirstChunkTimeoutError
-		if errors.As(err, &fcErr) {
-			stallStreak++
-			stallElapsed += time.Since(attemptStart)
-		} else {
-			stallStreak, stallElapsed = 0, 0
-		}
+		// 已经产出过任何语义增量（正文 / 思考 / 工具参数）→ 不自动重试。
+		// 重试 = 丢掉这些内容、用同一份 prompt 再生成一遍；用户看到的是「输出到一半突然重来」。
+		// 这类失败交给前端展示部分输出 + 「重试」按钮（用户自己决定）。
+		// 取消（用户中断/会话关闭）不算「partial 抑制重试」：那是用户/系统的动作，
+		// 文案走 llmErrorKind 的 aborted/canceled 分支，不能追加「宿主没重试」的说明。
+		partial := !errors.Is(err, context.Canceled) && !r.firstDeltaAt.IsZero()
+		willRetry := attempt < maxAttempts && retryable(err) && !partial
 
-		willRetry := attempt < maxAttempts && retryable(err)
-		// 空等预算耗尽 → 主动停手（见 Config.StallRetryTotalBudget）。
-		// 只在「已经连续两次无首字」之后生效：一次满预算无首字还说明不了什么
-		//（弱网 + 长首字模型），两次就说明这条链路没在响应。
-		stallGiveUp := false
-		if willRetry && stallStreak >= 2 && a.cfg.StallRetryTotalBudget > 0 &&
-			stallElapsed >= a.cfg.StallRetryTotalBudget {
+		// 「一个事件都没等到」最多试 2 次（客户端类：连接/首事件失败重试一次就够）。
+		// FirstChunkTimeout 与 StreamStall 都算（后者在首事件前由 streamOnce 统一归因成前者，
+		// 这里两种都收，防止自定义 provider 直接返回 StreamStall 时绕开上限）。
+		var fcErr *provider.FirstChunkTimeoutError
+		var stErr *provider.StreamStallError
+		if (errors.As(err, &fcErr) || errors.As(err, &stErr)) && attempt >= 2 {
 			willRetry = false
-			stallGiveUp = true
 		}
 
 		// 上游重试提示（Retry-After / x-should-retry，2026-10）：服务器说了算 ——
@@ -2063,38 +2000,34 @@ func (a *AgentLoop) streamWithRetry(ac *AgentContext, r *roundResult) error {
 		// 失败尝试的已产生用量（上游已计费，如 Anthropic message_start 就带 input）：
 		// 计入运行结算 + 随事件上抛。契约：**每次尝试各自记账一次** —— 失败尝试走本事件，
 		// 成功那次走 LLMEnd.Usage，两者相加 = 本轮真实花费（不重复计）。
-		var partial *core.Usage
+		var partialUsage *core.Usage
 		if u, ok := provider.PartialUsage(err); ok {
 			ac.addUsage(u)
-			partial = &u
+			partialUsage = &u
 		}
-		// 主动停手时把「终止原因」交回上层（不是原始的首字超时文案：用户需要知道
-		// 「试了几次、空等多久、接下来怎么办」，而原始文案只说单次尝试的预算）。
-		reported := err
-		if stallGiveUp {
-			reported = &provider.GatewayStallError{
-				Attempts: attempt,
-				Stalled:  stallElapsed,
-				Budget:   a.cfg.StallRetryTotalBudget,
-				Last:     err,
-			}
+		// 文案：partial 时把「为什么不自动重试」说清楚（否则用户只看到上游原文，
+		// 以为宿主漏了重试）。这是宿主观察到的事实，不是对上游的归因。
+		msg := err.Error()
+		if partial {
+			msg += "（重试会丢弃已生成内容，故未自动重试）"
 		}
 		ac.emit(&events.LLMError{
-			RunId:        ac.RunId,
-			Model:        a.currentModel(),
-			RequestId:    r.requestId, // 失败 attempt 的请求 id（空 = 首事件前就失败）
-			Message:      reported.Error(),
-			Attempt:      attempt,
-			MaxAttempts:  maxAttempts, // 总次数上限：前端显示「第 N/M 次失败 → 重试第 N+1/M 次」
-			WillRetry:    willRetry,
-			RetryDelayMs: delay.Milliseconds(),
-			ErrorKind:    llmErrorKind(ac, reported), // 取消来源等：前端据此输出专门提示
-			Usage:        partial,
-			Timestamp:    time.Now(),
-			EventType:    events.LLMErrorType,
+			RunId:         ac.RunId,
+			Model:         a.currentModel(),
+			RequestId:     r.requestId, // 失败 attempt 的请求 id（空 = 首事件前就失败）
+			Message:       msg,
+			Attempt:       attempt,
+			MaxAttempts:   maxAttempts, // 总次数上限：前端显示「第 N/M 次失败 → 重试第 N+1/M 次」
+			WillRetry:     willRetry,
+			RetryDelayMs:  delay.Milliseconds(),
+			ErrorKind:     llmErrorKind(ac, err), // 取消来源等：前端据此输出专门提示
+			PartialOutput: partial,
+			Usage:         partialUsage,
+			Timestamp:     time.Now(),
+			EventType:     events.LLMErrorType,
 		})
 		if !willRetry {
-			return reported
+			return err
 		}
 		// ctx 感知的退避等待：等待中取消 = 本轮以 ctx 错误结束（与 provider 层语义一致）
 		select {
@@ -2130,19 +2063,16 @@ func llmErrorKind(ac *AgentContext, err error) string {
 
 // streamOnce 发起一轮模型调用，把 LLM 事件翻译为 Agent 事件，并聚合进 r。
 // 返回值 receivedEnd 表示本轮是否收到过 LLMEndEvent。
-// 超时策略（2026-09-18 定策，三层各管一段，勿混用）：
-//   - 首字预算 FirstChunkTimeout（默认 90s，本函数实现）：请求发出 → 首个 provider 事件；
-//     首个事件到达即解除，此后不再计时。命中 = 上游无响应 → 可重试的
-//     provider.FirstChunkTimeoutError（见该类型注释：为什么必须可重试、为什么不能
-//     以 context.Canceled 上抛）。
-//   - 流内：**不限总时长**（长 reasoning / 大文档生成不受切）。
-//   - LLMTimeout（Config）可选整轮挂死兜底：>0 时生效；bridge 装配传 0。
-//
-// firstChunkOverride：本次尝试的首字预算覆盖值（0 = 用配置值）。只有 streamWithRetry
-// 在「连续无首字 → 降档」时传非零；语义见 Config.StallRetryFastFirstChunk。
-func (a *AgentLoop) streamOnce(ac *AgentContext, r *roundResult, firstChunkOverride time.Duration) (bool, error) {
-	// P6-03：provider 并发信号量。**在首字看门狗之前**排队 —— 等槽位的时间不是
-	// 「上游无响应」，不该计入首字预算（否则并发被限流时会成片误报首字超时）。
+// 超时策略（2026-12 客户端类口径，只有两段，勿再加层）：
+//   - 空闲看门狗 StreamStallTimeout（默认 3min，本函数实现）：**请求发出即计时**，
+//     任意两个 provider 事件之间静默超过预算 → 本次尝试终止；尚未收到任何事件时归因为
+//     provider.FirstChunkTimeoutError，收到过事件则是 StreamStallError（两者都可重试）。
+//   - LLMTimeout（Config）可选整轮挂死兜底：>0 时生效；bridge 生产装配传 0。
+//   - FirstChunkTimeout 是**可选**的额外首事件闸（默认 0 = 关）：只有用户显式配置
+//     settings agent.first_chunk_timeout 时才比 3min 空闲预算更早触发。
+func (a *AgentLoop) streamOnce(ac *AgentContext, r *roundResult) (bool, error) {
+	// P6-03：provider 并发信号量。**在空闲看门狗之前**排队 —— 等槽位的时间不是
+	// 「上游无响应」，不该计入空闲预算（否则并发被限流时会成片误报超时）。
 	if sem := a.cfg.ProviderSem; sem != nil {
 		if err := sem.Acquire(ac.ctx); err != nil {
 			return false, err
@@ -2156,25 +2086,21 @@ func (a *AgentLoop) streamOnce(ac *AgentContext, r *roundResult, firstChunkOverr
 	}
 	defer streamCancel()
 
-	// 首字看门狗：到点 cancel 掉本次尝试（cause 带上策略值，供翻译/文案使用）。
-	// 计时器在首字（首个 provider 事件）到达时 Stop —— 正常流只在开头这一小段被计时，
-	// 之后的长流式与它无关（这就是「与整轮总时限不同」的实现落点）。
+	// 可选的首事件闸（默认关，见 Config.FirstChunkTimeout）：到点 cancel 掉本次尝试
+	// （cause 带上策略值，供翻译/文案使用）。计时器在首个 provider 事件到达时 Stop。
 	streamCtx, cancelCause := context.WithCancelCause(streamCtx)
 	defer cancelCause(context.Canceled) // 释放：cancel 函数必须被调用，避免 ctx 泄漏
 	var firstChunkTimer *time.Timer
-	budget := firstChunkOverride
-	if budget <= 0 {
-		budget = a.currentFirstChunkTimeout()
-	}
-	if d := budget; d > 0 {
+	if d := a.currentFirstChunkTimeout(); d > 0 {
 		firstChunkTimer = time.AfterFunc(d, func() {
 			cancelCause(provider.NewFirstChunkTimeoutError(d, nil))
 		})
 		defer firstChunkTimer.Stop()
 	}
-	// 流内停滞看门狗（2026-09-22）：首个事件到达后才开始计时（「还没有第一个事件」归
-	// 首字预算管，两段不重叠），此后每个事件重置；静默超过预算 → 以可重试的
-	// provider.StreamStallError 终止本次尝试。语义/取值见 Config.StreamStallTimeout。
+	// 空闲看门狗（2026-09-22 引入，2026-12 扩到覆盖「还没有第一个事件」）：**请求发出
+	// 即开始计时**，此后每个 provider 事件重置；静默超过预算 → 以可重试的
+	// provider.StreamStallError 终止本次尝试。这样默认配置下不存在「响应头到了但一个
+	// 事件都不来，永远挂着」的窗口（首事件闸默认关，靠它兜底）。
 	stall := newStreamStallWatch(a.cfg.StreamStallTimeout, cancelCause)
 	defer stall.stop()
 	// gotFirstEvent 与 receivedEnd 同一线程假设：本仓 provider 都在 Stream 内同步调用
@@ -2275,6 +2201,12 @@ func (a *AgentLoop) streamOnce(ac *AgentContext, r *roundResult, firstChunkOverr
 	// LLMEnd（err == nil），迟到的看门狗不得把一次成功的调用改判成失败。
 	if err != nil {
 		if stallErr, ok := context.Cause(streamCtx).(*provider.StreamStallError); ok {
+			if !gotFirstEvent {
+				// 一个事件都没到：沿用「首事件超时」的归因与文案（同一个病：上游静默），
+				// 预算值如实是空闲预算（默认 3min）。
+				ft := provider.NewFirstChunkTimeoutError(stallErr.Timeout, err)
+				return receivedEnd, ft
+			}
 			stallErr.SetCause(err)
 			return receivedEnd, stallErr
 		}
@@ -2778,6 +2710,10 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 	// PreToolUse additionalContext（v2）：按 callID 暂存，执行后追加到该调用结果；
 	// 阻断时并入拒绝原因。模型下一轮能看到，与 Claude 语义对齐。
 	preContext := map[string]string{}
+	// 只读声明表（工具名 → 是否自报只读）：C5 失败账本的清理判据用它
+	// （见 recordToolOutcomes/mayChangeState）。与模式过滤同源（isReadOnly）：
+	// 工具自报只读是唯一可信来源，未声明 = 非只读 = 可能改工作区。
+	readOnlyByName := make(map[string]bool, len(calls))
 	for _, c := range calls {
 		// C5 去重守卫（换键后的拦截条件）：键仍是 (工具名, 参数) 的 sha256，但命中要求
 		// **该键在紧邻的上一轮工具轮里也失败过**且其间无状态变更（清理规则保证后者）。
@@ -2795,6 +2731,7 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 			seq = append(seq, c)
 			continue
 		}
+		readOnlyByName[c.Name] = isReadOnly(t)
 		if ac.Mode != nil && ac.Mode.AllowTool != nil && !ac.Mode.AllowTool(t) {
 			// 模式防御与 schema 过滤同源（同一份 AllowTool）：plan 模式语义是
 			// 禁止而非待审，直接拒绝结果回传，模型可见后自行调整。
@@ -2846,7 +2783,14 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 			}
 		}
 
-		if t.CanParallel() {
+		// 分桶与引擎同源：调用级判定优先（bash 只读命令可以进并行桶）。
+		// 两处判定必须一致，否则会出现「被分进并行桶、执行时又被串行等」（白等）或
+		// 反过来「并行桶里混进独占调用」。
+		//
+		// 顺序语义与既有的 read_file/write_file 分桶一致：**并行桶在串行桶之后**跑。
+		// 所以同一批里的只读命令可能看到串行桶里刚写完的状态；两组调用必须互不依赖 ——
+		// 这是模型侧的契约（「独立的调用才一起发」），不是宿主能替它保证的事。
+		if tools.ToolCanParallel(ac.ctx, t, c) {
 			par = append(par, c)
 		} else {
 			seq = append(seq, c)
@@ -2970,7 +2914,7 @@ func (a *AgentLoop) runTools(ac *AgentContext, opts *RunOptions, calls []core.To
 	// （不要求 ToolError 信封——bash/散文错误因此才进得来；信封可用时额外留
 	// next_action/fix 供拦截文案用），随后按状态变更清理（见 recordToolOutcomes 注释）。
 	// 位置与旧记录点一致（批末、回写前）：账本描述的是「这一轮工具执行发生了什么」。
-	recordToolOutcomes(ac, calls, results)
+	recordToolOutcomes(ac, calls, results, readOnlyByName)
 	// PreToolUse additionalContext：追加到**执行过**的调用结果（模型的下一轮可见）。
 	// 放在账本之后：失败分类看的是原始结果，不被注入文案污染。
 	for i := range results {

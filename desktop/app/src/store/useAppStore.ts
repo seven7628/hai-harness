@@ -8,6 +8,7 @@ import type { AnyEvent, BridgeCommand } from './events'
 // 运行位收敛诊断（BR-15）：只做有界记录，状态改写仍在 store
 import { recordRunSettle, type RunSettleSource } from './events'
 import type { CheckpointView, CheckpointNestedCall, CheckpointHostOps } from './checkpoint'
+import { shownCostDelta, shownCostFromCheckpoint } from './cost'
 import { TRACE_SPAN_TYPES } from './trace'
 // 导航丢弃判定与诊断 trace（FE-03）：stale（正常过期）/ inconsistent（身份不一致）
 import { classifyNavDiscard, recordNavDiscard } from './navTrace'
@@ -492,6 +493,10 @@ export interface MCPServerInfo {
   error?: string
   // 配置分层来源：user（~/.go-code/settings.json，本面板可编辑）| project（项目文件，只读）
   source?: 'user' | 'project'
+  // 存量名字不合规（含 "__"；新保存已被 bridge 拒绝）：只告警，面板展示改名提示。
+  name_warning?: string
+  // 最近一次 tools/list 的摘要（观测工具面是否变化；不参与查找）。
+  tools_digest?: string
 }
 
 // MCP 配置层状态（bridge mcp_list.layers）：三层文件各自的存在性/有效性/贡献。
@@ -556,6 +561,8 @@ export interface MCPProjectServer {
   state?: string // 连接状态（仅该项目有运行态时出现）
   tool_count?: number
   error?: string
+  name_warning?: string // 存量名字不合规（含 "__"）：只告警
+  tools_digest?: string // 运行态最近一次 tools/list 摘要
 }
 
 // 一个项目（已绑定的工作区）的项目级 MCP 配置（bridge mcp_projects 返回）。
@@ -869,7 +876,7 @@ export type MsgBlock =
   | { kind: 'assistant'; id: number; text: string; streaming: boolean; model?: string; runId?: string; thinking: string; thinkMs?: number; ttftMs?: number; durMs?: number; agentDurMs?: number; agentEndTs?: number; thinkStart?: number; outputTokens?: number; reasoningTokens?: number; thinkingSummarized?: boolean; genMs?: number; ts?: number }
   // 工具块：nestedCalls = 编排型工具（codemode）脚本内的嵌套调用清单（外层结果自带，
   // 子调用**不生成**自己的工具块）；spillPath = 完整输出落盘路径（缺失时渲染层不显示该行）。
-  | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; status: 'running' | 'done'; taskId?: string; promoted?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number }
+  | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; status: 'running' | 'done'; taskId?: string; promoted?: boolean; process?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number }
   // todos：该子 agent **自己**的待办清单（它是独立上下文，因此也是独立 TODO ——
   // 与会话级视图字段 SessionView.todos 互不相干，见 events.TodoSnapshot 的注释）。
   | { kind: 'agent'; id: number; runId: string; parentRunId?: string; parentTaskId?: string; label: string; status: AsyncTaskStatus; spawnedAt: number; taskId?: string; toolName?: string; ctxWindow?: number; durMs?: number; thinkMs?: number; usage: UsageAgg; items: AgentItem[]; todos?: TodoItem[]; itemsTrimmed?: number; historyOffset?: number; historyLoading?: boolean; historyError?: string; historyHasMore?: boolean; historyTotal?: number; taskResult?: string; taskError?: string; deliveredToMain?: boolean; retrying?: boolean; retryCount?: number; retryMax?: number; retryMessage?: string; compressing?: boolean; compressStartTs?: number; artifacts?: ArtifactItem[]; artifactsTruncated?: boolean; endKind?: string }
@@ -1344,7 +1351,7 @@ export type AgentItem =
   // 完整输出落盘路径（来源与语义见 lib/codemodeNested.ts；嵌套调用自身没有工具行）。
   // todos：todo_* 工具项那一刻**该子 agent 自己**的清单快照（历史计划卡定格显示，
   // 语义与主对话工具块的 todos 同源，但归属是它自己的卡片，不是会话清单）
-  | { kind: 'tool'; toolId: string; name: string; args?: string; status: 'running' | 'done' | 'error'; result?: string; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; startedAt?: number; taskId?: string; promoted?: boolean; diff?: Diff; images?: QueuedContent[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; todos?: TodoItem[]; liveTail?: string; liveSeq?: number; liveTotal?: number; runId?: string }
+  | { kind: 'tool'; toolId: string; name: string; args?: string; status: 'running' | 'done' | 'error'; result?: string; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; startedAt?: number; taskId?: string; promoted?: boolean; process?: boolean; diff?: Diff; images?: QueuedContent[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; todos?: TodoItem[]; liveTail?: string; liveSeq?: number; liveTotal?: number; runId?: string }
   // user 子运行上下文里的一条用户/模型消息（来源见 events.AgentUserMessage）。
   // 它是**转录的一部分**（子会话里能看到「我对它说了什么」），不是任务结果。
   // historyIndex = 它在子任务 journal 全量历史里的条目序号（agent_history 分页才有）：
@@ -1470,6 +1477,10 @@ export interface SessionView {
   // listCostUsd 会话累计**清单价**（按价目表应付）。与 costUsd 不等时说明实收被
   // 订阅/免费额度覆盖了 —— 状态栏显示「≈」的那个数，也是用户配了价目后想看的东西。
   listCostUsd: number
+  // shownCostUsd 状态栏**展示**成本（USD）= Σ 每笔「实收 > 0 ? 实收 : 清单价」。
+  // 逐笔回落（store/cost.ts）保证单调：配额会话显示清单价、真扣费会话显示实收，
+  // 中途换 Provider/模型只加不减（2026-12-14 报障：$23 清单价被一笔 $0.04 顶掉）。
+  shownCostUsd: number
   ttftMs?: number
   llmStartTs?: number
   // 本 LLM 轮起始时刻，**按 run_id 分槽**（key = run_id；无 run_id 的旧流落 ''）。
@@ -1626,6 +1637,7 @@ function emptyView(): SessionView {
     turns: [],
     costUsd: 0,
     listCostUsd: 0,
+    shownCostUsd: 0,
     toolStartTs: {},
     streaming: false,
     runEnded: true, // 空会话没有在跑的 run → 已结算
@@ -1685,6 +1697,7 @@ function viewFields(nv: SessionView): Partial<AppState> {
     // 清单价同样要镜像到顶层：状态栏的「≈」读的是顶层字段（此前只加在 topViewFields，
     // 方向反了 —— 视图更新时这个值永远上不来，于是订阅端点只显示 $0）。
     listCostUsd: nv.listCostUsd ?? 0,
+    shownCostUsd: nv.shownCostUsd ?? 0,
     ttftMs: nv.ttftMs,
     llmStartTs: nv.llmStartTs,
     turnStartTs: nv.turnStartTs,
@@ -1755,6 +1768,7 @@ function topViewFields(s: AppState): Partial<SessionView> {
     turns: s.turns,
     costUsd: s.costUsd,
     listCostUsd: s.listCostUsd,
+    shownCostUsd: s.shownCostUsd,
     ttftMs: s.ttftMs,
     llmStartTs: s.llmStartTs,
     turnStartTs: s.turnStartTs,
@@ -3010,16 +3024,15 @@ export const COMPRESS_THRESHOLD_DEFAULT = 0.8
 export const COMPRESS_THRESHOLD_MIN = 0.05
 export const COMPRESS_THRESHOLD_MAX = 0.95
 
-// 首字预算缺省（秒）。三处必须同值：bridge agentSettings.firstChunkTimeout()、
+// 首事件闸缺省（秒）。三处必须同值：bridge agentSettings.firstChunkTimeout()、
 // agents.Config/LLMCompressor.FirstChunkTimeout 的默认、本处（面板未配置时的回显）。
-// 2026-10-11 由 30 调宽到 90：30s 会把弱网/长首字模型（GLM / Claude 长思考 / 跨境链路 /
-// 企业代理）的**每一次尝试**都切成「上游故障」—— 该预算每次尝试独立计时，重试不会让
-// 同一个慢模型变快，于是 10 次重试全废、用户侧恒表现为「总是异常」。
-export const FIRST_CHUNK_TIMEOUT_DEFAULT = 90
+// 2026-12 客户端类口径：默认 **0 = 关**（不设激进 TTFT 闸）；空闲由 StreamStallTimeout
+// （3min，从请求发出即计时）兜底。显式 >0 才启用「更早发现上游完全无响应」的闸。
+export const FIRST_CHUNK_TIMEOUT_DEFAULT = 0
 // 设置面板的合法区间（与 bridge agentSettings.MaxFirstChunkTimeoutSec / 命令校验同口径）。
-// 上限 900 的意义：再宽就接近「关掉预算」，那会让「上游完全无响应」重新变成长时间
-// 无反馈的等待（2026-09-18 实测 187s 静默挂死的成因），故 defaults 侧同样挡一道。
-export const FIRST_CHUNK_TIMEOUT_MIN = 1
+// 0 = 关闭（默认）；上限 900 的意义：再宽就接近「关掉预算」，那会让「上游完全无响应」
+// 重新变成长时间无反馈的等待。
+export const FIRST_CHUNK_TIMEOUT_MIN = 0
 export const FIRST_CHUNK_TIMEOUT_MAX = 900
 
 // 已知模型默认单次输出上限（max_tokens；Provider 面板未配置时回退用）。
@@ -3765,6 +3778,7 @@ export interface AppState {
   turns: TurnMetric[]
   costUsd: number
   listCostUsd: number
+  shownCostUsd: number // 顶层镜像：状态栏展示成本（见 SessionView.shownCostUsd）
   // —— Git 状态（会话级镜像 + 工作区级探测）——
   // 会话级：git_snapshot 响应写入活跃会话 view，经 viewFields 镜像顶层（组件读顶层零改动）。
   // 工作区级（wsGit*）：loadWsGit 不依赖会话 —— 添加/切换工作区、启动水合时自动探测，
@@ -7614,6 +7628,8 @@ export function dispatchEvent(raw: AnyEvent): void {
         const turns = [...v.turns, turn]
         const costUsd = v.costUsd + cost
         const listCostUsd = v.listCostUsd + listCost
+        // 展示值逐笔回落（见 store/cost.ts）：这笔扣了钱按实收、没扣钱按清单价。
+        const shownCostUsd = v.shownCostUsd + shownCostDelta(cost, listCost)
         const reqBlock = { ...v.reqBlock }
         if (raw.request_id) delete reqBlock[String(raw.request_id)]
         // 清本 run 的轮起点（只清自己那格；子 run 结束不得动主 run 正在计时的轮）
@@ -7657,7 +7673,7 @@ export function dispatchEvent(raw: AnyEvent): void {
               },
             }
           }
-          return setView(s, sid, { ...v, blocks, reqBlock, usage: g, turns, costUsd, listCostUsd, turnStartTs, thinkStartTs, turnThinkMs, turnTtft })
+          return setView(s, sid, { ...v, blocks, reqBlock, usage: g, turns, costUsd, listCostUsd, shownCostUsd, turnStartTs, thinkStartTs, turnThinkMs, turnTtft })
         }
         const bid = raw.request_id ? v.reqBlock[String(raw.request_id)] : v.lastLLMBlockId
         const idx = bid != null ? blocks.findIndex((b) => b.id === bid) : -1
@@ -7723,7 +7739,7 @@ export function dispatchEvent(raw: AnyEvent): void {
             withThink[finalIdx] = { ...ab, ttftMs: ttft, durMs, outputTokens: ru.Output ?? 0, reasoningTokens: reasoningTok, thinkingSummarized, genMs }
           }
         }
-        return setView(s, sid, { ...v, blocks: withThink, reqBlock, streaming: false, llmStartTs: undefined, turnStartTs, usage: g, turns, costUsd, listCostUsd, thinkStartTs, turnThinkMs, turnTtft, ctxTokens, ctxTokensEstimated })
+        return setView(s, sid, { ...v, blocks: withThink, reqBlock, streaming: false, llmStartTs: undefined, turnStartTs, usage: g, turns, costUsd, listCostUsd, shownCostUsd, thinkStartTs, turnThinkMs, turnTtft, ctxTokens, ctxTokensEstimated })
       })
       // LLM End：把暂存队列整队一次性推送到服务端（下一个 LLM Start 前经插话 Poll /
       // takeBatch 成批消费并回 UserInputsConsumed 确认）。幂等：仅推未推送项。
@@ -7754,6 +7770,8 @@ export function dispatchEvent(raw: AnyEvent): void {
       // 失败尝试的已产生成本（2026-09-23）：桥按价表折算后随事件 cost_usd 下发 ——
       // 会话成本累计（与 llm_end 同口径）+ 重试块显示 + 子 agent 卡片成本。
       const attemptCost = typeof raw.cost_usd === 'number' ? raw.cost_usd : 0
+      // 失败轮的清单价：桥只在 ListTotal 与实收不同时下发 list_cost_usd（缺字段 = 相等）。
+      const attemptListCost = typeof raw.list_cost_usd === 'number' ? raw.list_cost_usd : attemptCost
       // 失败尝试的已产生用量（2026-10）：此前只记成本、不记 token —— 顶栏 in/out 与
       // 轮尾账都少这一份，而 Go/bridge 的 metrics 一直记全（Kind=attempt_failed）。
       // 口径与 llm_end 一致：都是本次 attempt 自己的量（拿不到时 undefined，不编 0）。
@@ -7761,6 +7779,8 @@ export function dispatchEvent(raw: AnyEvent): void {
       const errorKind = String(raw.error_kind || '')
       const runId = raw.run_id ? String(raw.run_id) : undefined
       const isContextExceeded = errorKind === 'context_exceeded'
+      // 已产出内容后宿主主动不重试（2026-12）：不是「重试耗尽」。
+      const partialOutput = raw.partial_output === true
       const failedLabel = maxAttempts > 0 && attempt > 0 ? `第 ${attempt}/${maxAttempts} 次尝试失败` : `第 ${attempt} 次尝试失败`
       // 取消类（2026-09-24）：必须先于 willRetry 判定，且**绝不能**落到「重试已耗尽」——
       // 取消发生在第 1 次尝试上（实测日志：48 条 llm_error 里 6 条取消全是 attempt=1），
@@ -7856,7 +7876,8 @@ export function dispatchEvent(raw: AnyEvent): void {
             turns,
             turnStartTs,
             costUsd: v.costUsd + attemptCost, // 子 agent 的重试浪费同样进会话成本（与 llm_end 同口径）
-            listCostUsd: v.listCostUsd + attemptCost,
+            listCostUsd: v.listCostUsd + attemptListCost,
+            shownCostUsd: v.shownCostUsd + shownCostDelta(attemptCost, attemptListCost),
           })
           return { ...upd, busySids: busySidsFromViews(upd.views) }
         }
@@ -7889,7 +7910,8 @@ export function dispatchEvent(raw: AnyEvent): void {
           turns,
           turnStartTs,
           costUsd: v.costUsd + attemptCost, // 失败尝试的已产生成本计入会话累计（重试浪费不丢）
-          listCostUsd: v.listCostUsd + attemptCost,
+          listCostUsd: v.listCostUsd + attemptListCost,
+          shownCostUsd: v.shownCostUsd + shownCostDelta(attemptCost, attemptListCost),
           blocks: upsertErrorAt(v, blocks, text, {
             ts: evTs(raw) ?? Date.now(),
             retrying: willRetry && !isContextExceeded,
@@ -8381,7 +8403,7 @@ export function dispatchEvent(raw: AnyEvent): void {
                     ...b,
                     items: b.items.map((it) =>
                       it.kind === 'tool' && it.toolId === toolId
-                        ? { ...it, status: (raw.is_error ? 'error' : 'done') as Extract<AgentItem, { kind: 'tool' }>['status'], result: toolResult, errorInfo, durMs, diff: raw.diff ? pickDiff(raw.diff) : undefined, images: pickImages(raw.images), ...(callUsage ? { usage: callUsage } : {}), ...(nestedCalls ? { nestedCalls } : {}), ...(spillPath ? { spillPath } : {}), ...(hostOps ? { hostOps } : {}), ...(Array.isArray(raw.todos) ? { todos: raw.todos as TodoItem[] } : {}) }
+                        ? { ...it, status: ((it.promoted && it.process) ? 'running' : (raw.is_error ? 'error' : 'done')) as Extract<AgentItem, { kind: 'tool' }>['status'], result: toolResult, errorInfo, durMs, diff: raw.diff ? pickDiff(raw.diff) : undefined, images: pickImages(raw.images), ...(callUsage ? { usage: callUsage } : {}), ...(nestedCalls ? { nestedCalls } : {}), ...(spillPath ? { spillPath } : {}), ...(hostOps ? { hostOps } : {}), ...(Array.isArray(raw.todos) ? { todos: raw.todos as TodoItem[] } : {}) }
                         : it,
                     ),
                     // todo_* 调用：把**该子 agent 自己**的清单滚动到卡片上（计划卡与
@@ -8393,6 +8415,20 @@ export function dispatchEvent(raw: AnyEvent): void {
             )
           : v.blocks.map((b) => {
               if (!(b.kind === 'tool' && b.toolId === toolId)) return b
+              // 常驻进程（bash run_in_background）：tool_run_end 只代表**启动调用**返回，
+              // 进程还在跑 —— 不能把任务收敛成 completed，等 task_end（进程退出）再收。
+              // 工具结果（pid/log）照常回填，用户点开任务卡就能看到。
+              if (b.promoted && b.process && b.taskId && b.taskStatus === 'running') {
+                return {
+                  ...b,
+                  status: 'running' as const,
+                  taskStatus: 'running' as const,
+                  result: toolResult,
+                  durMs,
+                  ...(raw.diff ? { diff: pickDiff(raw.diff) } : {}),
+                  ...(callUsage ? { usage: callUsage } : {}),
+                }
+              }
               // promoted 后台任务：工具运行结束即收敛任务态 —— task_end / task_result_delivered
               // 只是「回执」，可能迟到或因会话结束未达。此前只置 status='done' 不动 taskStatus，
               // 卡片读 taskStatus 永远停在「执行中/中断中」（计时器空转），角标读 status 却已
@@ -9651,7 +9687,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         // 主转录里的工具行 / 运行节点：后台态（主 run 自己的工具走这条）
         const blocks = v.blocks.map((b) =>
           b.kind === 'tool' && b.taskId === taskId
-            ? { ...b, promoted: true, taskStatus: b.interrupting ? ('interrupting' as const) : ('running' as const) }
+            ? { ...b, promoted: true, process: raw.process === true, taskStatus: b.interrupting ? ('interrupting' as const) : ('running' as const) }
             : b,
         )
         const runNodes = v.runNodes.map((n) => (n.kind === 'tool' && n.taskId === taskId ? { ...n, promoted: true } : n))
@@ -9668,7 +9704,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         // 卡片里的工具项也要切后台态（否则子会话里那行还写着「运行中」而信号说已摘离）
         const card: AgentCardBlock = {
           ...hit.card,
-          items: hit.card.items.map((it) => (it.kind === 'tool' && it.taskId === taskId ? { ...it, promoted: true } : it)),
+          items: hit.card.items.map((it) => (it.kind === 'tool' && it.taskId === taskId ? { ...it, promoted: true, process: raw.process === true } : it)),
         }
         const owned = cardHasSignal(card, fact) ? card : { ...card, items: [...card.items, { kind: 'signal' as const, fact }] }
         return setView(s, sid, { ...base, ...withAgentCard(base, hit, owned) })
@@ -10353,7 +10389,7 @@ function cpAgentItem(it: {
   output_tokens?: number; reasoning_tokens?: number; thinking_summarized?: boolean; agent_dur_ms?: number
   tool_id?: string; name?: string; args?: string; status?: string; result?: string
   error_info?: { code?: string; changed?: string; retryable?: boolean; nextAction?: string; recovery?: string }
-  dur_ms?: number; started_at?: number; task_id?: string
+  dur_ms?: number; started_at?: number; task_id?: string; process?: boolean
   diff?: { path: string; added: number; removed: number; unified?: string; truncated?: boolean }
   images?: { type: string; content: string; mime_type?: string }[]
   before?: number; after?: number; ctx_tokens?: number; reason?: string; model?: string; summary?: string
@@ -10390,6 +10426,7 @@ function cpAgentItem(it: {
       ...(it.started_at != null ? { startedAt: it.started_at } : {}),
       ...(it.run_id ? { runId: it.run_id } : {}),
       ...(it.task_id ? { taskId: it.task_id } : {}),
+      ...(it.process ? { process: true } : {}),
       diff: it.diff ? cpDiff(it.diff) : undefined,
       // 本次调用用量（仅子 agent 类工具非零）：恢复后卡片内工具项仍显示 tokens/成本
       ...(it.usage && (it.usage.input || it.usage.output || it.usage.cost_usd) ? { usage: cpUsage(it.usage) } : {}),
@@ -10482,6 +10519,7 @@ function checkpointToView(cp: CheckpointView): SessionView {
           status: b.status === 'running' ? 'running' : 'done',
           ...(b.task_id ? { taskId: b.task_id } : {}),
           ...(b.promoted ? { promoted: true } : {}),
+          ...(b.process ? { process: true } : {}),
           ...(b.task_status ? { taskStatus: b.task_status as AsyncTaskStatus } : {}),
           ...(b.started_at != null ? { startedAt: b.started_at } : {}),
           ...(b.todos?.length ? { todos: b.todos.map(cpTodo) } : {}),
@@ -10661,6 +10699,7 @@ function checkpointToView(cp: CheckpointView): SessionView {
     costUsd: cp.cost_usd ?? 0,
     // 清单价：旧 checkpoint 没有这个字段 → 与实收相等（当时也没有订阅差额的概念）
     listCostUsd: cp.list_cost_usd ?? cp.cost_usd ?? 0,
+    shownCostUsd: shownCostFromCheckpoint(cp),
   }
 }
 
@@ -11392,6 +11431,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   turns: [],
   costUsd: 0,
   listCostUsd: 0,
+  shownCostUsd: 0,
   toolStartTs: {},
   streaming: false,
   pendingQueue: [],

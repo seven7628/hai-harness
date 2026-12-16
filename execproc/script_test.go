@@ -666,6 +666,58 @@ console.log("in-table:", "ghost" in tools, "listed:", tools.ghost === undefined)
 	}
 }
 
+// TestExecuteScriptUnknownToolHintsRegisteredName 2026-12 报障的回归钉子：脚本直呼
+// MCP 工具的**裸名**（技能文档写 v2_xxx，表里是 mcp__<server>__v2_xxx）时，错误必须
+// 一次就能改对：
+//   - 给出表里真实存在的近似名（裸名与 mcp__ 前缀是后缀关系），并说明前缀约定；
+//   - 指向 searchTools（deferred 工具在描述里根本不列，翻目录永远找不到）；
+//   - 外侧工具（mode:"only"）回「直接调它」，而不是含糊的 unknown。
+//
+// 仍然**不发帧**：沙箱工具表就是权威（见上一条用例）。
+func TestExecuteScriptUnknownToolHintsRegisteredName(t *testing.T) {
+	requireNode(t)
+	e := newScriptExecutor(t)
+	rec := &callRecorder{}
+
+	res, err := e.ExecuteScript(context.Background(), ScriptOpts{
+		Script: `
+const out = {};
+try { await tools.v2_intention_list_robot_intentions({}); } catch (e) { out.mcp = e.message; }
+try { await tools.read_file({ path: "x" }); } catch (e) { out.outer = e.message; }
+console.log(JSON.stringify(out));
+`,
+		Timeout: 15 * time.Second,
+		Init: mustJSON(t, map[string]any{
+			"tools": []map[string]string{initTool("mcp__asg__v2_intention_list_robot_intentions", "")},
+			"outer": []string{"read_file"},
+		}),
+		OnCall: func(ctx context.Context, c ScriptCall) ScriptResult {
+			rec.add(c)
+			return ScriptResult{Value: json.RawMessage(`{}`)}
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteScript: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("脚本 catch 住了错误，ExitCode 应为 0（text=%q）", res.Text)
+	}
+	for _, want := range []struct{ name, needle string }{
+		{"给出表里的全名", "mcp__asg__v2_intention_list_robot_intentions"},
+		{"指向 searchTools", "searchTools("},
+		{"说明 MCP 前缀约定", "mcp__<server>__"},
+		{"外侧工具回「直接调它」", "declared directly"},
+		{"外侧工具回「直接调它」的下一步", "as a normal tool"},
+	} {
+		if !strings.Contains(res.Text, want.needle) {
+			t.Errorf("未知工具的错误缺「%s」（找不到 %q）:\n%s", want.name, want.needle, res.Text)
+		}
+	}
+	if calls := rec.all(); len(calls) != 0 {
+		t.Errorf("未知工具不该发到宿主（沙箱表是权威）: %+v", calls)
+	}
+}
+
 // ---- ⑧ 求值语义：顶层 return 的值回到宿主（Phase 1-A2，§7.8/§7.9）----
 
 // TestExecuteScriptTopLevelReturnBecomesValue 钉住模型侧契约

@@ -39,6 +39,13 @@ func TestDescriptionIntroContract(t *testing.T) {
 		{"仅成功脚本保留写入", "Writes are kept only when the script finishes"},
 		{"deferred 现查", "searchTools(query)"},
 		{"helpers 是 async，须 await", "await searchTools(query)"},
+		// 2026-12：describeTool 回执改为原始 schema（parameters）；正文要指出来，
+		// 否则模型只在「找不到工具」时才调它，填参数仍靠猜。
+		{"describeTool 给原始参数 schema", "returns the parameter JSON Schema"},
+		// 2026-12 报障：旧句 "(searchTools takes {limit, namespace, exact})" 被读成
+		// 「整个参数是一个对象」，脚本里写出 searchTools({query:…})。现在把「query 是
+		// 第一位、options 是第二位」写死，并由下面的 forbidden 挡住旧措辞回潮。
+		{"searchTools 的参数顺序", "opts go 2nd"},
 		// 定位判据（2026-10-24 评测后改写）：codemode 服务的是「不在工具表里的工具」
 		// （典型是 MCP），内置工具必须直调。旧措辞只说「单调用不算脚本」，没有指出去处，
 		// 评测里 MCP 场景的 searchTools 发现率只有 75%（18/24）；新措辞把它抬到
@@ -57,6 +64,8 @@ func TestDescriptionIntroContract(t *testing.T) {
 	forbidden := []string{
 		"no file system", "no filesystem", "no network access", "no network",
 		"cannot access the network", "fully isolated", "sandboxed away",
+		// 2026-12：这句会被读成「searchTools 整个参数是一个对象」（真有人这么写）。
+		"takes {limit",
 	}
 	for _, f := range forbidden {
 		if strings.Contains(strings.ToLower(DESCRIPTION_INTRO), f) {
@@ -225,7 +234,7 @@ func TestBuildCatalogBytesStable(t *testing.T) {
 // 的字节，也不得把 deferred 工具变成目录条目。
 //
 // 2026-10-24 有意变更：整段描述的字节**会**随「有哪些 deferred server」变化 —— 新增一句
-// 「Connected MCP servers: …」能力提示（只列 server 名 + 最多 5 个工具名）。理由是端到端
+// 「MCP servers registered in this session: …」能力提示（只列 server 名 + 最多 5 个工具名）。理由是端到端
 // 评测：不说名字时模型 0/5 想到 codemode、80% 直接走 bash；说了以后真调到 MCP 的比例
 // 从 20% 升到 80~93%。所以这里钉的是**条目行**稳定，而不是整段描述稳定。
 func TestDeferredChurnKeepsOtherEntryBytes(t *testing.T) {
@@ -259,13 +268,13 @@ func TestDeferredChurnKeepsOtherEntryBytes(t *testing.T) {
 		}
 	}
 	// ② 能力提示句：有 deferred server 才出现，且没有 server 时一个字节都不多。
-	if !strings.Contains(one.Description, "Connected MCP servers") {
+	if !strings.Contains(one.Description, "MCP servers registered in this session") {
 		t.Error("有 deferred server 时缺少能力提示句（模型会想不到去搜）")
 	}
 	if !strings.Contains(two.Description, "other (list)") {
 		t.Errorf("第二个 server 没进提示句：\n%s", two.Description)
 	}
-	if strings.Contains(none.Description, "Connected MCP servers") {
+	if strings.Contains(none.Description, "MCP servers registered in this session") {
 		t.Error("没有任何 deferred server 时不该出现提示句（会白白改变描述字节）")
 	}
 	// ③ 条目行与非 deferred 文本前缀稳定：deferred 集合变化不改写别人的字节。
@@ -858,7 +867,7 @@ func TestBuildCatalogGolden(t *testing.T) {
 	// 2026-10-24 有意变更：deferred server 现在会以**能力提示句**出现（只列 server 名 +
 	// 少量工具名），因为不提名字时模型根本想不到去搜（端到端评测：0/5 → 80~93%）。
 	// 它仍然**不进目录条目**——下面单独断言这一点。
-	const serverHint = "Connected MCP servers (their tools are not in your tool list): " +
+	const serverHint = "MCP servers registered in this session (their tools are not in your tool list): " +
 		"dev-radius (get). Call searchTools(query) to find them, then call them."
 	const wantTail = DEFERRED_TOOLS_GUIDANCE + "\n\n" + serverHint + "\n\n" + `Nested tools:
 [default]
@@ -898,7 +907,7 @@ func TestServerHintsListDeferredServersOnly(t *testing.T) {
 	}
 	d := cat.Description
 	for _, want := range []string{
-		"Connected MCP servers",
+		"MCP servers registered in this session",
 		"ai-test (get_environment_7b3d55, list_environments_7e382c)", // 去掉了 mcp__<server>__ 前缀，组内排序
 		"Call searchTools(query) to find them, then call them.",
 	} {
@@ -914,7 +923,7 @@ func TestServerHintsListDeferredServersOnly(t *testing.T) {
 }
 
 // TestServerHintsPluginNamespaceOwnSentence Surface 插件（namespace kind=plugin）不能
-// 被写成「Connected MCP servers」：那是另一台机器上的服务，插件工具是本机宿主执行。
+// 被写成「MCP servers registered in this session」：MCP 是另一台机器上的服务，插件工具是本机宿主执行。
 // MCP 那句必须逐字节不变（它同时被 MCP only 的用例钉着）。
 func TestServerHintsPluginNamespaceOwnSentence(t *testing.T) {
 	plug := CatalogTool{Name: "plugin__lens__loglens_search", Summary: "查日志", Namespace: "lens",
@@ -928,7 +937,7 @@ func TestServerHintsPluginNamespaceOwnSentence(t *testing.T) {
 	}
 	d := cat.Description
 	for _, want := range []string{
-		"Connected MCP servers (their tools are not in your tool list): ai-test (list_environments_7e382c)",
+		"MCP servers registered in this session (their tools are not in your tool list): ai-test (list_environments_7e382c)",
 		"Plugin tools you can call (deferred, not in your tool list): lens (loglens_search)",
 	} {
 		if !strings.Contains(d, want) {
@@ -943,7 +952,7 @@ func TestServerHintsPluginNamespaceOwnSentence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(only.Description, "Connected MCP servers") {
+	if strings.Contains(only.Description, "MCP servers registered in this session") {
 		t.Errorf("没有 MCP 时不该写 MCP 那句：\n%s", only.Description)
 	}
 	// shortToolName 要能剥掉 plugin__<id>__ 前缀（否则提示里是 30 字的全名）。

@@ -276,8 +276,23 @@ func (m *manager) syncMCPLayers(ws *workspaceRuntime, base map[string]mcp.Server
 	ws.mu.Unlock()
 	if changed {
 		ws.mcp.SetConfigWithSource(res.Config, res.Source) // 差分：变的重连、未变的保留
+		// 存量名字不合规（例如含 "__"）：加载照旧，但要让「可能撞名」这件事可见。
+		logMCPNameWarnings(ws.mcp)
 	}
 	return changed
+}
+
+// logMCPNameWarnings 启动/配置变更时把存量不合规服务器名打到 stderr（mcp_list 里另有
+// name_warning 字段给面板）。只告警不阻断：改名是用户动作，升级不能把现有配置直接停掉。
+func logMCPNameWarnings(mcpm *mcp.Manager) {
+	if mcpm == nil {
+		return
+	}
+	for _, st := range mcpm.Status() {
+		if st.NameWarning != "" {
+			fmt.Fprintf(os.Stderr, "⚠ MCP 配置: %s\n", strings.TrimPrefix(st.NameWarning, "mcp: "))
+		}
+	}
 }
 
 // reloadMCP 重读该工作区全部分层；内容有变化时重建会话 loop（watcher 与 mcp_reload 共用）。
@@ -310,6 +325,33 @@ func (m *manager) mcpLayerStates(wsPath string) []mcp.LayerState {
 
 // startMCPWatch 启动该工作区的配置监听（失败不阻断：降级为手动 mcp_reload）。
 // 调用方持 m.mu（runtime 内），此刻 ws 已登记进 m.workspaces。
+// mcpToolChangeDebounce list_changed 的合并窗口：一台 server 一次升级可能连发多条通知，
+// 一次重建就够（重建是重活：每个会话换 loop）。
+const mcpToolChangeDebounce = 300 * time.Millisecond
+
+// scheduleMCPRebuild 把「某个工作区的 MCP 工具清单变了」合并成一次 loop 重建。
+// 与配置 watcher 同一语义：只在 run 边界生效（正在跑的 run 用旧 loop 快照跑完）。
+func (m *manager) scheduleMCPRebuild(wsPath string) {
+	m.mcpToolChangeMu.Lock()
+	if m.mcpToolChangeTimers == nil {
+		m.mcpToolChangeTimers = map[string]*time.Timer{}
+	}
+	if t := m.mcpToolChangeTimers[wsPath]; t != nil {
+		t.Stop()
+	}
+	m.mcpToolChangeTimers[wsPath] = time.AfterFunc(mcpToolChangeDebounce, func() {
+		m.mcpToolChangeMu.Lock()
+		delete(m.mcpToolChangeTimers, wsPath)
+		m.mcpToolChangeMu.Unlock()
+		// 工作区在防抖窗口内被删除：不复活运行态（runtime() 会为任意路径新建）。
+		if m.peekRuntime(wsPath) == nil {
+			return
+		}
+		m.rebuildWorkspace(wsPath)
+	})
+	m.mcpToolChangeMu.Unlock()
+}
+
 func (m *manager) startMCPWatch(ws *workspaceRuntime) {
 	w := newMCPWatcher(ws.path, func() {
 		if m.reloadMCP(ws.path) {

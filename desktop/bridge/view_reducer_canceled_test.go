@@ -75,6 +75,31 @@ func TestReducerCanceledVsAbortedText(t *testing.T) {
 		}
 	})
 
+	// 已产出部分输出后宿主主动不重试（2026-12）：不能显示「重试第 N 次」，也不能说
+	// 「重试已耗尽」—— 一次都没到上限，是宿主为了不丢弃已生成内容而停手。
+	t.Run("partial output suppresses retry", func(t *testing.T) {
+		r := NewViewReducer()
+		mustApply(t, r, evLLMStart(t, "r1", "q1", "m1", ts))
+		mustApply(t, r, &events.LLMError{
+			RunId: "r1", Message: "stream stalled（重试会丢弃已生成内容，故未自动重试）",
+			Attempt: 1, MaxAttempts: 3, WillRetry: false, PartialOutput: true,
+			ErrorKind: provider.ErrorKindUpstreamUnavailable,
+			Timestamp: ts.Add(2 * time.Second), EventType: events.LLMErrorType,
+		})
+
+		errs := blockByKind(t, r.Snapshot(), "error")
+		if len(errs) != 1 {
+			t.Fatalf("error blocks = %d, want 1", len(errs))
+		}
+		text := errs[0].Text
+		if !strings.Contains(text, "已收到部分输出") {
+			t.Fatalf("部分输出必须说明原因: %q", text)
+		}
+		if strings.Contains(text, "重试已耗尽") || strings.Contains(text, "重试第") {
+			t.Fatalf("部分输出不是重试耗尽/重试进度: %q", text)
+		}
+	})
+
 	// 对照：真正的重试耗尽（11 次跑完）文案不能被上面两个 early return 影响。
 	t.Run("genuine retries exhausted", func(t *testing.T) {
 		r := NewViewReducer()

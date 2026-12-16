@@ -948,7 +948,13 @@ func (bs *bridgeSession) emit(e events.Event) {
 		}
 		if ev.Usage != nil {
 			entry.Usage = *ev.Usage
-			extras = map[string]any{"cost_usd": costUsd(prov, ev.Model, *ev.Usage)}
+			attemptCost := costUsd(prov, ev.Model, *ev.Usage)
+			extras = map[string]any{"cost_usd": attemptCost}
+			// 清单价与实收不同时一并下发（与 llm_end 同口径）：失败轮也要记「这些 token
+			// 值多少」，否则每次重试浪费都会让清单价与用量对不上，刷新后还会往回跳。
+			if list := listCostUsd(*ev.Usage); list > attemptCost {
+				extras["list_cost_usd"] = list
+			}
 		}
 		if bs.metrics != nil {
 			_ = bs.metrics.Record(entry)
@@ -1556,6 +1562,10 @@ type manager struct {
 	// hubNeedMu 串行化 need 的「load → 决策 → save」，避免 resolve 与异步
 	// expiry 的读改写竞态互相覆盖（P2-06 B3）。
 	hubNeedMu sync.Mutex
+	// mcpToolChangeMu/mcpToolChangeTimers MCP notifications/tools/list_changed 的
+	// per-workspace debounce（见 mcp_watch.go 的 scheduleMCPRebuild）。
+	mcpToolChangeMu     sync.Mutex
+	mcpToolChangeTimers map[string]*time.Timer
 	// hubRecovered 进程内只做一次崩溃恢复（在首次 hub_open 时）。
 	// 只有恢复成功才置位；失败保持 false，下一次 hub_open 重试（P2-08 复审 B-2）。
 	hubRecovered bool
@@ -2147,6 +2157,13 @@ func (m *manager) runtime(path string) *workspaceRuntime {
 	// reload_settings 或重启桥才影响 MCP 档位；单台服务器仍可用面板的「模型可见性」
 	// 即时覆盖（mcpSet → 重连该 server）。
 	applyMCPDefaultExposure(mcpm) // 读 codemode 段 → 定档 + 打印被拒配置的警告
+	logMCPNameWarnings(mcpm)      // 存量名字含 "__" 等：只告警（mcp_list 的 name_warning 同源）
+	// server 主动通知工具清单变化（notifications/tools/list_changed）：重拉成功后由这里
+	// 触发一次 debounce 的 loop 重建 —— 下一次运行生效，正在跑的 run 用旧快照跑完。
+	mcpm.SetToolsChangedHook(func(server string) {
+		fmt.Fprintf(os.Stderr, "· MCP 工具清单变更: %s（%s；下一次运行生效）\n", server, path)
+		m.scheduleMCPRebuild(path)
+	})
 	startupLog("A5.mcp.NewManager", mcpStart)
 	plgStart := time.Now()
 	plg := buildPlugins(m.imPlugin) // 插件注册表（内建 Browser Use + 全局 IM 单例）
@@ -4110,17 +4127,16 @@ func (m *manager) dispatch(c command) {
 		m.setCompressThreshold(t)
 		m.resp(c, true, "", map[string]any{"compress_threshold": t})
 
-	case "set_first_chunk_timeout": // 首字预算热更新（秒）：不重建 loop/会话，下一次 attempt 生效
-		// 为何单独一条命令（2026-10-11）：首字预算与「重试机制总是异常」直接相关。
-		// 弱网/长首字模型（GLM、Claude 长思考、跨境链路、企业代理）每次尝试都在 30s
-		// 被切成「上游故障」——预算每次尝试独立计时，重试不会让同一模型变快，于是
-		// 10 次重试全废。默认值已调宽到 90s，此处让用户/OPS 按 provider 特性实时调。
+	case "set_first_chunk_timeout": // 首事件闸热更新（秒；0 = 关）：不重建 loop/会话，下一次 attempt 生效
+		// 为何单独一条命令（2026-10-11）：首事件闸与「重试机制总是异常」直接相关。
+		// 2026-12 客户端类口径：默认 0 = 关（空闲由 StreamStallTimeout 3min 兜底），
+		// 此命令留给需要「比 3min 更早发现上游完全无响应」的用户/OPS 显式开启。
 		sec := intNum(c.Payload, "first_chunk_timeout", -1)
-		// 合法区间 (0, MaxFirstChunkTimeoutSec]：0 = 「立即超时」是误配（会让每次尝试
-		// 瞬间失败），>900 等于关掉预算（重新变回无反馈的长等待，正是 187s 静默挂死的
-		// 成因）。与 agentSettings.firstChunkTimeout() 同口径钳制。
-		if sec <= 0 || sec > MaxFirstChunkTimeoutSec {
-			m.resp(c, false, fmt.Sprintf("first_chunk_timeout 必须是 1-%d 之间的秒数", MaxFirstChunkTimeoutSec), nil)
+		// 合法区间 [0, MaxFirstChunkTimeoutSec]：0 = 关闭（默认，客户端类口径：不设
+		// 激进 TTFT 闸，空闲交给 StreamStallTimeout）；>900 视为误配（重新变回无反馈的
+		// 长等待）。与 agentSettings.firstChunkTimeout() 同口径钳制。
+		if sec < 0 || sec > MaxFirstChunkTimeoutSec {
+			m.resp(c, false, fmt.Sprintf("first_chunk_timeout 必须是 0-%d 之间的秒数（0 = 关闭）", MaxFirstChunkTimeoutSec), nil)
 			return
 		}
 		d := time.Duration(sec) * time.Second
@@ -4707,7 +4723,7 @@ func (m *manager) dispatch(c command) {
 			name := manifestDisplayName(mf, pluginID)
 			codemodeOn := loadCodemodeSettingsQuiet().Enabled
 			deferred := pluginToolsDeferred(mf, codemodeOn)
-			if err := bs.s.Ask(context.Background(), core.NewMCPRefMessage(pluginRefModelHint(pluginID, name, tools, m.surfaceToolsEnabled(), deferred))); err != nil {
+			if err := bs.s.Ask(context.Background(), core.NewMCPRefMessage(pluginRefModelHint(pluginID, name, mf, tools, m.surfaceToolsEnabled(), deferred))); err != nil {
 				m.resp(c, false, err.Error(), nil)
 				return
 			}
@@ -4797,11 +4813,17 @@ func (m *manager) dispatch(c command) {
 				"name": st.Name, "type": st.Type, "command": st.Command,
 				"enabled": st.Enabled, "state": st.State,
 				"tool_count": st.ToolCount, "error": st.Error,
-				"source": st.Source, // 分层来源（"user"/"project"；空 = 未标注）
+				"source":       st.Source,      // 分层来源（"user"/"project"；空 = 未标注）
+				"name_warning": st.NameWarning, // 存量名字不合规（含 "__" 等）：只告警
+				"tools_digest": st.ToolsDigest, // 最近一次 tools/list 摘要（观测）
 			})
 		}
 		// 逐层状态（含 stale/err/skipped）：配置文件坏掉时「沿用上次有效」这件事对用户可见。
-		m.resp(c, true, "", map[string]any{"servers": servers, "layers": m.mcpLayerStates(ws)})
+		m.resp(c, true, "", map[string]any{
+			"servers":        servers,
+			"layers":         m.mcpLayerStates(ws),
+			"tool_conflicts": rt.mcp.ToolConflicts(), // 引擎名撞名（后者被跳过）
+		})
 
 	case "mcp_set": // 全量更新 MCP 配置（payload.servers = 期望的完整**用户层** map）：叠加各工作区项目层后应用
 		// 管理器 + 重建会话 loop（工具集变化立即生效）。持久化由 Electron mcpSave 负责
@@ -4845,8 +4867,22 @@ func (m *manager) dispatch(c command) {
 			m.respPluginNotReady(c)
 			return
 		}
-		m.reloadMCP(ws)
-		m.resp(c, true, "", nil)
+		if boolVal(c.Payload["force"]) {
+			// 配置没变时 reloadMCP 是零副作用（也**不重拉** tools/list）。force 是显式的
+			// 「工具面刷新」：先对已连接 server 在同一连接上重拉，再重读配置；配置没变
+			// 就手动重建一次 loop（变了 reloadMCP 内部已重建，且重连本身会拉新清单）。
+			refreshed := 0
+			if rt := m.runtime(ws); rt != nil {
+				refreshed = rt.mcp.RefreshAllTools(context.Background())
+			}
+			changed := m.reloadMCP(ws)
+			if !changed {
+				m.rebuildWorkspace(ws)
+			}
+			m.resp(c, true, "", map[string]any{"changed": changed, "refreshed": refreshed})
+			return
+		}
+		m.resp(c, true, "", map[string]any{"changed": m.reloadMCP(ws)})
 
 	case CmdMCPProjects: // 多项目项目层 MCP 汇总（MCP 页「项目」区；payload.workspaces = 前端绑定的项目）
 		// 为什么不走 mcp_list：mcp_list 服务"当前工作区 + 连接状态"，必须先有运行态；
@@ -5967,8 +6003,10 @@ func parseMCPConfig(raw any) (map[string]mcp.ServerConfig, error) {
 	}
 	out := make(map[string]mcp.ServerConfig, len(cfg))
 	for name, c := range cfg {
-		if strings.TrimSpace(name) == "" {
-			return nil, fmt.Errorf("mcp: 服务器名不能为空")
+		// 名字是引擎工具名的分隔段（mcp__<server>__<tool>）：禁 "__" 才能保证
+		// (server, tool) → 引擎名 是单射的（见 mcp.ValidateServerName）。
+		if err := mcp.ValidateServerName(name); err != nil {
+			return nil, err
 		}
 		norm, err := c.Validate()
 		if err != nil {
@@ -6094,11 +6132,11 @@ func codeAgentCompressThresholdFor() float64 {
 //     用户为自建模型补的 thinking_force_on / toggle-only 标注只存在于它里面。
 func compressTorOptions(prov, model, sid string, pc *providerConfig) []agents.LLMCompressorOption {
 	return []agents.LLMCompressorOption{
-		// 2026-09-18：压缩与主会话同策略 —— 不限总时限（0）+ 首字预算（SDK 默认 90s，
-		// 2026-10-11 由 30s 调宽并改为可配）+ 流内停滞预算 3min（SDK 默认，
-		// agents.LLMCompressor.StallTimeout）+ 首次+10 重试固定 1s 退避
-		//（HTTP 层 ResponseHeaderTimeout=60s 仅次级兜底）。
-		agents.WithCompressTimeout(0), agents.WithCompressMaxRetries(11), agents.WithCompressBackoff(agents.FixedBackoff(time.Second)), agents.WithKeepRecentMessages(10),
+		// 2026-12 客户端类：压缩与主会话同策略 —— 不限总时限（0）+ 首事件闸默认关
+		//（settings 显式 >0 才开）+ 空闲预算 3min（agents.LLMCompressor.StallTimeout，
+		// 从请求发出即计时）+ 最多 3 次尝试、阶梯退避 1s/2s
+		//（HTTP 层 ResponseHeaderTimeout=60s 仅等响应头的传输层兜底）。
+		agents.WithCompressTimeout(0), agents.WithCompressMaxRetries(3), agents.WithCompressBackoff(agents.SteppedBackoff(time.Second, 2*time.Second)), agents.WithKeepRecentMessages(10),
 		agents.WithSummaryVersion(3), agents.WithCompressorRetryOnMissingSection(true),
 		// 首字预算（2026-10-11）：与主对话**同一份** settings 值 —— 三宿主的压缩器都经
 		// 本函数构造，故在此注入即可全覆盖（无需逐个装配点接线，也就不会漏）。对齐
@@ -6130,13 +6168,12 @@ func compressTorOptions(prov, model, sid string, pc *providerConfig) []agents.LL
 //   - goalAlignmentRounds：主会话接线到 settings 的 loadAgentSettings().ReminderRounds
 //     （值随设置变）；子宿主**刻意不接线**（保持 agents 缺省 0 = 禁用）。
 //   - compressThreshold：见 codeAgentCompressThreshold 注释。
-//   - firstChunkTimeout（2026-10-11 新增）：WithFirstChunkTimeout 曾与 postToolNudge 同病
-//     —— **零生产接线**（全仓库只有 agents 包测试调用它），桌面端三宿主全吃 agents 默认
-//     30s，用户/OPS 无法覆盖。弱网/长首字模型（GLM、Claude 长思考、跨境链路、企业代理）
-//     每次尝试都在 30s 被切成「上游故障」，重试 10 次全废（首字预算每次尝试独立计时，
-//     重试不会让同一模型变快）⇒ 用户侧恒表现为「总是异常」。走本结构 = 与另三项同路：
-//     单一事实源生成选项 + assembly_wiring_test.go 钉住三宿主接线（防再次零接线）。
-//     取值 = loadAgentSettings().firstChunkTimeout()（秒，未配置 → agents 默认 90s）。
+//   - firstChunkTimeout（2026-10-11 新增，2026-12 改为默认关）：WithFirstChunkTimeout
+//     曾与 postToolNudge 同病 —— **零生产接线**，桌面端三宿主全吃 agents 默认值，用户
+//     无法覆盖。2026-12 客户端类口径：默认 0 = 不设激进 TTFT 闸（空闲由
+//     StreamStallTimeout 3min 统一兜底），只有用户显式配置 >0 才启用更早的首事件闸。
+//     走本结构 = 单一事实源生成选项 + assembly_wiring_test.go 钉住三宿主接线。
+//     取值 = loadAgentSettings().firstChunkTimeout()（默认 0；显式 >0 才生效）。
 //     三宿主同值（含压缩器，见 compressFirstChunkTimeout：run 内第二个 LLM 调用点）。
 type codeAgentTuning struct {
 	postToolNudge bool
@@ -6250,12 +6287,12 @@ func buildPersonaLoop(eng *tools.Engine, workspace, sid string, pc *providerConf
 		agents.WithToolEngine(eng),                              // 共享主 Agent 引擎 → 继承其全部工具
 		agents.WithBaseSystemPrompt(prompt.DesktopCodePromptV2), // 与主会话共用简洁契约
 		agents.WithReasoningEffort(provider.ReasoningEffortLevel(effort)),
-		// 2026-09-18 统一超时/重试策略（与主 loop 一致）：首字预算 30s（agents 层），
-		// HTTP 层 60s 仅等响应头的次级兜底
-		// + 不限总时限（LLMTimeout 0）+ 首次+10 重试固定 1s 退避。见 buildLoop 注释。
+		// 2026-12 客户端类超时/重试（与主 loop 一致）：首事件闸默认关，空闲预算 3min
+		//（从请求发出即计时），HTTP 层 60s 仅等响应头；不限总时限（LLMTimeout 0）；
+		// 最多 3 次尝试、阶梯退避 1s/2s；已产出内容后不自动重试。见 buildLoop 注释。
 		agents.WithLLMTimeout(0),
-		agents.WithMaxRetries(11),
-		agents.WithRetryBackoff(agents.FixedBackoff(time.Second)),
+		agents.WithMaxRetries(3),
+		agents.WithRetryBackoff(agents.SteppedBackoff(time.Second, 2*time.Second)),
 		agents.WithAgentMDDir(workspace),              // 子任务共享工作区 AGENTS.md/CLAUDE.md
 		agents.WithUserAgentMDDir(globalAgentMDDir()), // 用户级 ~/.agents/AGENTS.md（优先级低于工作区层）
 		agents.WithWorkingDir(workspace),              // Current Workspace 环境层：声明子任务文件操作根目录
@@ -6367,12 +6404,12 @@ func buildExploreLoop(workspace string, wd *workdir.State, sid string, pc *provi
 		agents.WithModel(model),
 		agents.WithToolEngine(exploreToolEngine(workspace, wd, sk, exploreSkillCaps)),
 		agents.WithReasoningEffort(provider.ReasoningEffortLevel(effort)),
-		// 2026-09-18 统一超时/重试策略（与主 loop 一致）：首字预算 30s（agents 层），
-		// HTTP 层 60s 次级兜底 + 不限
-		// 总时限（LLMTimeout 0）+ 首次+10 重试固定 1s 退避。
+		// 2026-12 客户端类超时/重试（与主 loop 一致）：首事件闸默认关，空闲预算 3min
+		//（从请求发出即计时），HTTP 层 60s 仅等响应头；不限总时限（LLMTimeout 0）；
+		// 最多 3 次尝试、阶梯退避 1s/2s；已产出内容后不自动重试。
 		agents.WithLLMTimeout(0),
-		agents.WithMaxRetries(11),
-		agents.WithRetryBackoff(agents.FixedBackoff(time.Second)),
+		agents.WithMaxRetries(3),
+		agents.WithRetryBackoff(agents.SteppedBackoff(time.Second, 2*time.Second)),
 		agents.WithSystemPrompt(prompt.DesktopExploreV2),
 		agents.WithAgentMDDir(workspace),               // 共享工作区 AGENTS.md/CLAUDE.md
 		agents.WithUserAgentMDDir(globalAgentMDDir()),  // 用户级 ~/.agents/AGENTS.md（优先级低于工作区层）
@@ -6574,6 +6611,14 @@ func newSessionEngineAt(sessionsRoot, workspace, sid string, wd *workdir.State, 
 	// 会话一死，最后一次清扫永远不发生（实测 72 个会话目录 / 43MB 永久留下）。
 	sweepSpillResources()
 	eng := tools.NewToolEngine(tools.WithSpillDir(toolSpillDir(sid)))
+	// 重名注册可见化（2026-12）：引擎对同名**不同实例**是「后注册者胜出」且不报错。
+	// MCP 内部已由 Manager.Tools 按引擎名去重（mcp_list.tool_conflicts 可查），这里兜底
+	// 跨来源撞名（插件/内置 vs MCP）：至少让日志说出「谁覆盖了谁」，不再静默。
+	// 不改成报错：hidden 档依赖「同名重注册」，且既有插件热更新路径会重注册。
+	eng.SetRegisterConflictHook(func(c tools.RegisterConflict) {
+		fmt.Fprintf(os.Stderr, "⚠ 工具重名: %s（先 %s → 后 %s，后注册者生效；%s）\n",
+			c.Name, c.Previous, c.Incoming, workspace)
+	})
 	// 会话级 cwd 状态（唯一真值源）：bash / 文件工具 **共用**它
 	// ⇒ 两者的「当前目录」永远是同一个值，不会各走各的。
 	// 分区键 = 子 agent 的 task id ⇒ 主/子 agent 的目录互不干扰。
@@ -6860,24 +6905,20 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		agents.WithToolEngine(eng),
 		agents.WithReasoningEffort(provider.ReasoningEffortLevel(effort)),
 		agents.WithMaxTokens(m.provCfg.maxTokensForIn(prov, model)),
-		// 2026-09-18 超时/重试策略（用户决策；三层各管一段，勿混用）：
-		//   - 首字预算：agents.FirstChunkTimeout（默认 30s，本装配未覆盖）—— **单次尝试**
-		//     从请求发出到收到模型首个流事件的上限；首个事件一到即解除，流开始后
-		//     **不限总时长**（reasoning 数分钟 / 大文档生成不受切）。命中 = 上游无响应
-		//     → 记一次失败并重试（可重试的上游侧错误）。
-		//   - LLMTimeout(0) = 不设整轮总时限（同上：流开始后不限制）。
-		//   - 流内停滞预算：agents.StreamStallTimeout（默认 3min，本装配未覆盖）—— 首个
-		//     事件之后「相邻两个事件之间的静默」上限；命中 = 上游连接挂死（TCP 不断开也
-		//     不再发字节）→ 记一次失败并重试。只界静默、不界总时长：持续产出的长 reasoning /
-		//     大文档生成每个事件都重置计时，命中不了（反馈样本：GLM 流中段静默 >5min 无输出，
-		//     此前只能等对端 RST 或用户手动停止）。
-		//   - HTTP 层 ResponseHeaderTimeout=60s（providers.go llmHTTPClient）：次级兜底，
-		//     只在「等响应头」这一段；策略本体是上面的 30s 首字预算。
-		//   - 重试：首次 + 10 次重试（MaxRetries=11 含首次），每次失败固定退避 1s 快速重试；
-		//     耗尽不再重试（streamWithRetry willRetry=false 终止）。最坏等待 ≈ 11×(30s首字+1s退避)。
-		agents.WithLLMTimeout(0), // 不限整轮总时限（单次的上界是首字预算 30s）
-		agents.WithMaxRetries(11),
-		agents.WithRetryBackoff(agents.FixedBackoff(time.Second)),
+		// 2026-12 客户端类超时/重试口径（用户决策；简化成三段，勿再加层）：
+		//   - 首事件闸：agents.FirstChunkTimeout 默认 **0 = 关**（本装配不覆盖）——
+		//     不设激进 TTFT；想更早发现「上游完全无响应」时由 settings
+		//     agent.first_chunk_timeout 显式开启（>0 秒）。
+		//   - 空闲预算：agents.StreamStallTimeout（默认 3min，本装配不覆盖）—— **从请求
+		//     发出即计时**，任意两个 provider 事件之间（含首个事件）的最大静默；命中 =
+		//     上游挂死/静默 → 记一次失败并重试。只界静默、不界总时长。
+		//   - HTTP 层 ResponseHeaderTimeout=60s（providers.go llmHTTPClient）：等响应头
+		//     的传输层兜底。
+		//   - 重试：最多 3 次尝试（含首次），阶梯退避 1s/2s；**已产出内容后不自动重试**
+		//     （见 streamWithRetry 的 partial 判定）。
+		agents.WithLLMTimeout(0), // 不限整轮总时限（长生成不受切）
+		agents.WithMaxRetries(3),
+		agents.WithRetryBackoff(agents.SteppedBackoff(time.Second, 2*time.Second)),
 		agents.WithContextWindow(m.provCfg.windowForIn(prov, model)),
 		agents.WithSystemPrompt(sysPrompt),
 	}
@@ -7865,6 +7906,13 @@ func serve() error {
 	cronStart := time.Now()
 	m.startCron()
 	startupLog("A3.startCron", cronStart)
+	// 随包插件分发（2026-12）：内置插件集合目录（GO_CODE_BUILTIN_SURFACES_DIR，Electron
+	// main 注入）→ ~/.go-code/surfaces/。放在 startSurfaceWatch 之前：安装只写一次 index，
+	// 不需要 watcher 再为同一份变更补一条 push；也必须在 bridge_ready 之前 —— 渲染层首轮
+	// surface:index 就要读到「上下文洞察 / 排行榜」。失败只打日志，不阻断启动。
+	builtinSurfaceStart := time.Now()
+	m.ensureBuiltinSurfaces()
+	startupLog("A3.ensureBuiltinSurfaces", builtinSurfaceStart)
 	// CreateMode 热加载：dev 安装的插件目录监听（没有 dev 插件时只挂一个 store 根，成本≈0）。
 	surfaceWatchStart := time.Now()
 	m.startSurfaceWatch()

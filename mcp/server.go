@@ -2,12 +2,16 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -57,9 +61,16 @@ type Server struct {
 	mu          sync.Mutex
 	client      *mcpclient.Client
 	tools       []Tool
+	lastListAt  time.Time // 最近一次 tools/list 的时刻（TTL 兜底用）
+	toolsDigest string    // 工具清单摘要（名称+描述+schema；观测用，不参与查找）
+	refreshing  bool      // TTL 后台重拉在途（合并重复触发，避免每次 Tools() 起一个 goroutine）
 	state       ServerState
 	lastErr     error
 	lastAttempt time.Time
+
+	// onToolsChanged server 主动通知工具清单变化（notifications/tools/list_changed）时回调。
+	// Manager 设置；bridge 用它触发 run 边界的工作区 loop 重建（下一次运行生效）。
+	onToolsChanged func()
 
 	// instructions initialize 返回的 server instructions（服务器自述的使用策略）。
 	// 例：graft 返回 953 字符的「什么时候用哪个工具、别链式调用」。
@@ -90,6 +101,11 @@ type Server struct {
 	// transportFor 测试注入：nil = 按 cfg 构建 stdio/http/sse 传输。
 	// 返回的传输必须在每次调用时是全新的（in-process 传输单次绑定）。
 	transportFor func(cfg ServerConfig) (transport.Interface, error)
+
+	// httpProbe 远端传输的失败响应探测（status + 前 4 KiB 响应体）：mcp-go 把 401
+	// 的响应体丢掉了，而服务端真正的原因（token 被撤销 / 未登录…）就在里面。
+	// 每次 dial 换新；stdio 恒 nil。见 http_probe.go。
+	httpProbe *httpStatusProbe
 }
 
 func newServer(name string, cfg ServerConfig, tr func(ServerConfig) (transport.Interface, error)) *Server {
@@ -239,9 +255,17 @@ func (s *Server) dial(ctx context.Context) (*mcpclient.Client, []Tool, error) {
 		return nil, nil, fmt.Errorf("mcp %s: 传输: %w", s.name, err)
 	}
 	c := mcpclient.NewClient(tr)
+	// MCP 协议正门：server 可以在运行时增删工具（notifications/tools/list_changed）。
+	// 此前完全不订阅 → 缓存停在连接时那一份，用户看到「明明有这个工具却找不到」。
+	// handler 在客户端读循环里被调用：只做「起一个 goroutine」，不阻塞后续消息。
+	c.OnNotification(func(n gomcp.JSONRPCNotification) {
+		if n.Method == gomcp.MethodNotificationToolsListChanged {
+			s.handleToolsListChanged()
+		}
+	})
 	if err := c.Start(s.serverCtx()); err != nil { // 传输绑定 Server 生命周期 ctx（子进程不随请求超时被杀）
 		_ = c.Close()
-		return nil, nil, s.startError(err)
+		return nil, nil, s.withHTTPHint(s.startError(err))
 	}
 	s.setPhase(PhaseInitialize)
 	initReq := gomcp.InitializeRequest{}
@@ -249,7 +273,7 @@ func (s *Server) dial(ctx context.Context) (*mcpclient.Client, []Tool, error) {
 	initReq.Params.ClientInfo = gomcp.Implementation{Name: "go-code", Version: "0.1.0"}
 	if res, err := c.Initialize(ctx, initReq); err != nil {
 		_ = c.Close()
-		return nil, nil, fmt.Errorf("mcp %s: 初始化: %w", s.name, err)
+		return nil, nil, s.withHTTPHint(fmt.Errorf("mcp %s: 初始化: %w", s.name, err))
 	} else {
 		// 收下 server instructions（可能是空串）：它是服务器对"什么时候用哪个工具"的
 		// 自述策略，Claude Code / Codex 都会把它注入系统提示词。丢弃它 = 白白浪费
@@ -262,13 +286,158 @@ func (s *Server) dial(ctx context.Context) (*mcpclient.Client, []Tool, error) {
 	lr, err := c.ListTools(ctx, gomcp.ListToolsRequest{})
 	if err != nil {
 		_ = c.Close()
-		return nil, nil, fmt.Errorf("mcp %s: 列工具: %w", s.name, err)
+		return nil, nil, s.withHTTPHint(fmt.Errorf("mcp %s: 列工具: %w", s.name, err))
 	}
 	tools := make([]Tool, 0, len(lr.Tools))
 	for _, t := range lr.Tools {
 		tools = append(tools, newTool(s.name, t))
 	}
+	s.mu.Lock()
+	s.lastListAt = time.Now()
+	s.toolsDigest = digestTools(tools)
+	s.mu.Unlock()
 	return c, tools, nil
+}
+
+// mcpToolListTimeout 运行时 re-list 的单次上限（notifications / TTL 兜底都走它）。
+const mcpToolListTimeout = 15 * time.Second
+
+// SetOnToolsChanged 设置「server 通知工具清单变化」的回调（Manager 装配时调用）。
+func (s *Server) SetOnToolsChanged(fn func()) {
+	s.mu.Lock()
+	s.onToolsChanged = fn
+	s.mu.Unlock()
+}
+
+// handleToolsListChanged 收到 notifications/tools/list_changed：在既有连接上重拉清单，
+// 成功后再回调宿主（重建 loop 是宿主的决定，mcp 包不碰会话）。
+//
+// 为什么起 goroutine：这个函数由客户端读循环同步调用，重拉 + 重建可能耗时；阻塞读循环
+// 会让同一连接上的在途调用也卡住。
+func (s *Server) handleToolsListChanged() {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), mcpToolListTimeout)
+		defer cancel()
+		s.mu.Lock()
+		before := s.toolsDigest
+		connected := s.client != nil && s.state == StateConnected
+		s.mu.Unlock()
+		if !connected {
+			return // 还没连上/已关闭：EnsureConnected 会拉最新清单
+		}
+		ok, err := s.refreshTools(ctx)
+		if err != nil || !ok {
+			return // 保持旧清单：下一次 TTL / Tools() 还会再试，不把「刷新失败」变成空表
+		}
+		s.mu.Lock()
+		changed := s.toolsDigest != before
+		cb := s.onToolsChanged
+		s.mu.Unlock()
+		if changed && cb != nil {
+			cb()
+		}
+	}()
+}
+
+// refreshTools 在**既有连接**上重新 tools/list（不重连），更新缓存与摘要。
+// 返回值 performed 表示确实完成了一次 re-list（未连接/连接期间被换掉 = false）；
+// err 非空时旧清单保持不变。调用方据 performed 区分「没做」与「做了但没变」。
+func (s *Server) refreshTools(ctx context.Context) (bool, error) {
+	s.mu.Lock()
+	c := s.client
+	if c == nil || s.state != StateConnected {
+		s.mu.Unlock()
+		return false, nil
+	}
+	s.mu.Unlock()
+
+	lr, err := c.ListTools(ctx, gomcp.ListToolsRequest{})
+	if err != nil {
+		return false, err
+	}
+	tools := make([]Tool, 0, len(lr.Tools))
+	for _, t := range lr.Tools {
+		tools = append(tools, newTool(s.name, t))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client != c || s.state != StateConnected {
+		return false, nil // 期间被 Close/重连替换：丢掉这次结果，别把旧连接的工具写回去
+	}
+	s.tools = tools
+	s.lastListAt = time.Now()
+	s.toolsDigest = digestTools(tools)
+	return true, nil
+}
+
+// kickStaleRefresh TTL 兜底：很多 server 不发 list_changed，长时间复用连接会让工具
+// 清单停在首次连接那一刻。TTL 到期后**后台**在同一连接上重拉一次（失败保持旧表）。
+//
+// 为什么异步：本函数在 Manager.Tools（会话/loop 装配路径）里调用，同步等 tools/list
+// 会把「打开会话」拖到 15s×服务器数。后台刷新在下一个 run 边界生效正好符合契约：
+// 本次装配用旧表（running 的 run 本来就用旧 loop 快照），摘要变化时经 onToolsChanged
+// 触发一次 debounce 重建，下一次 run 拿新表。
+func (s *Server) kickStaleRefresh(ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	s.mu.Lock()
+	stale := s.state == StateConnected && s.client != nil && !s.lastListAt.IsZero() &&
+		time.Since(s.lastListAt) > ttl && !s.refreshing
+	if !stale {
+		s.mu.Unlock()
+		return
+	}
+	s.refreshing = true
+	before := s.toolsDigest
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.refreshing = false
+			s.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), mcpToolListTimeout)
+		defer cancel()
+		ok, err := s.refreshTools(ctx)
+		if err != nil || !ok {
+			return
+		}
+		s.mu.Lock()
+		changed := s.toolsDigest != before
+		cb := s.onToolsChanged
+		s.mu.Unlock()
+		if changed && cb != nil {
+			cb()
+		}
+	}()
+}
+
+// digestTools 工具清单摘要（名称 + 描述 + schema + readOnly，按名字排序后 sha256 前
+// 16 位）。只用于观测「工具面是否变了」；查找仍按名字，与摘要无关。
+// readOnly 也必须进摘要：它决定审批/并行桶，只改 annotation 不改 schema 时工具面同样变了。
+func digestTools(tools []Tool) string {
+	items := append([]Tool(nil), tools...)
+	sort.Slice(items, func(i, j int) bool { return items[i].name < items[j].name })
+	h := sha256.New()
+	for _, t := range items {
+		_, _ = h.Write([]byte(t.name))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(t.description))
+		_, _ = h.Write([]byte{0})
+		if b, err := json.Marshal(t.schema); err == nil {
+			_, _ = h.Write(b)
+		}
+		_, _ = h.Write([]byte{0})
+		if t.readOnly {
+			_, _ = h.Write([]byte{'1'})
+		} else {
+			_, _ = h.Write([]byte{'0'})
+		}
+		_, _ = h.Write([]byte{0})
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))[:16]
 }
 
 // setPhase 更新连接阶段（持锁安全）。
@@ -276,6 +445,29 @@ func (s *Server) setPhase(p ConnectPhase) {
 	s.mu.Lock()
 	s.phase = p
 	s.mu.Unlock()
+}
+
+// setHTTPProbe 记下本次 dial 的失败响应探测（buildTransport 每轮换新）。
+func (s *Server) setHTTPProbe(p *httpStatusProbe) {
+	s.mu.Lock()
+	s.httpProbe = p
+	s.mu.Unlock()
+}
+
+// withHTTPHint 给远端连接错误补上服务端的失败说明（探测不到就是原错误）。
+//
+// 只追加、不改写：`transport error: authorization required` 原样保留（面板/错误
+// 分类按它判），后面跟一句证据 —— 状态码、服务端响应体里的一句话、以及本次到底
+// 带了哪些请求头（只列名字，值永远不出现）。没有这句，用户只能看到「鉴权失败」，
+// 而真正的原因（token 已被撤销）在服务端响应体里、客户端从未展示。
+func (s *Server) withHTTPHint(err error) error {
+	if err == nil {
+		return nil
+	}
+	if hint := s.httpFailureHint(); hint != "" {
+		return fmt.Errorf("%w%s", err, hint)
+	}
+	return err
 }
 
 // buildTransport 按配置构建传输：stdio 子进程（继承父环境 + cfg.Env）、
@@ -287,9 +479,21 @@ func (s *Server) buildTransport() (transport.Interface, error) {
 	case TransportHTTP:
 		// WithHTTPHeaders：每个请求（POST/GET/初始化）都带上——多数托管端点靠
 		// Authorization 把关，缺了它连接必然失败（本字段的存在理由）。
-		return transport.NewStreamableHTTP(s.cfg.URL, transport.WithHTTPHeaders(s.cfg.Headers))
+		//
+		// 自建 http.Client 只为一件事：401/4xx 时留下服务端的说明（http_probe.go）。
+		// SDK 的那句话是固定的 "authorization required"，分不清「没带 token」与
+		// 「token 被撤销」——用户照着报错换三次 token 也修不好。
+		probe := &httpStatusProbe{}
+		s.setHTTPProbe(probe)
+		return transport.NewStreamableHTTP(s.cfg.URL,
+			transport.WithHTTPHeaders(s.cfg.Headers),
+			transport.WithHTTPBasicClient(&http.Client{Transport: probe}))
 	case TransportSSE:
-		return transport.NewSSE(s.cfg.URL, transport.WithHeaders(s.cfg.Headers))
+		probe := &httpStatusProbe{}
+		s.setHTTPProbe(probe)
+		return transport.NewSSE(s.cfg.URL,
+			transport.WithHeaders(s.cfg.Headers),
+			transport.WithHTTPClient(&http.Client{Transport: probe}))
 	case TransportStdio:
 		env := make([]string, 0, len(s.cfg.Env))
 		for k, v := range s.cfg.Env {
@@ -347,9 +551,12 @@ func (s *Server) startError(err error) error {
 	if reason == "" {
 		return base // 命令没问题：是启动/协议层的错，原文更有信息量
 	}
+	// 下一步是**用户**的（装命令 / 填绝对路径 / 改 PATH），模型执行不了 ——
+	// 明说「告诉用户」，并说明「重试不会改变结果」，否则模型会反复调这个服务器。
 	return fmt.Errorf("mcp %s: 启动失败：命令 %q 不可用（%s）。"+
-		"请确认已安装（uv / uvx / python3 等），或在「命令」里填可执行文件的绝对路径"+
-		"（如 /opt/homebrew/bin/uvx）；也可把安装目录加入 PATH 后重启应用",
+		"这台服务器需要该命令可执行（uv / uvx / python3 等）。请把这件事告诉用户："+
+		"让他们在「设置 → 外部工具」里安装它、或把「命令」填成绝对路径（如 /opt/homebrew/bin/uvx），"+
+		"或把安装目录加进 PATH 后重启应用。在用户确认之前不要再调用这个服务器的工具——重试同一个工具不会改变结果",
 		s.name, s.cfg.Command, reason)
 }
 
@@ -380,7 +587,8 @@ func (s *Server) Connected() bool {
 func (s *Server) Status() ServerStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := ServerStatus{Name: s.name, Type: s.cfg.Type, Enabled: s.cfg.IsEnabled()}
+	st := ServerStatus{Name: s.name, Type: s.cfg.Type, Enabled: s.cfg.IsEnabled(),
+		NameWarning: NameWarning(s.name), ToolsDigest: s.toolsDigest}
 	if s.cfg.Type == "stdio" {
 		st.Command = s.cfg.Command
 	} else {

@@ -1608,3 +1608,69 @@ func TestReducerCompressEndAppliesPrunedTodos(t *testing.T) {
 		t.Fatalf("压缩后面板清单 = %+v, want 只剩 t2", cp.Todos)
 	}
 }
+
+// TestReducerProcessTaskStaysRunningAfterToolResponse：run_in_background 的常驻进程
+// 是「进程任务」：tool_response 只代表启动调用返回，任务必须等 TaskEnd（进程退出）。
+// 不区分的话，前端/恢复视图会在启动那一瞬就把任务卡收敛成 completed，用户看到
+// 「任务已完成」但进程还在跑 —— 2026-12 报障「run_in_background 没有生成任务」的另一半。
+func TestReducerProcessTaskStaysRunningAfterToolResponse(t *testing.T) {
+	ts := time.Now().Add(-time.Hour)
+	r := NewViewReducer()
+	mustApply(t, r, &events.ToolStart{
+		RunId: "root-1", Id: "call-1", Name: "bash",
+		Arguments: `{"command":"sleep 30","run_in_background":true}`,
+		TaskId:    "tooltask-proc", Timestamp: ts, EventType: events.ToolRunStartType,
+	})
+	mustApply(t, r, &events.TaskPromoted{
+		TaskId: "tooltask-proc", Kind: "tool", Name: "bash", Process: true,
+		Timestamp: ts.Add(time.Second), EventType: events.TaskPromotedType,
+	})
+	mustApply(t, r, &events.ToolResponse{
+		RunId: "root-1", Id: "call-1", Name: "bash",
+		Result: "[started in background] pid=123", Timestamp: ts.Add(2 * time.Second),
+		EventType: events.ToolRunEndType,
+	})
+	tools := blockByKind(t, r.Snapshot(), "tool")
+	if len(tools) != 1 {
+		t.Fatalf("tool blocks = %d, want 1", len(tools))
+	}
+	if !tools[0].Process {
+		t.Fatalf("Process 未落到块上: %+v", tools[0])
+	}
+	if tools[0].Status != "running" || tools[0].TaskStatus != "running" {
+		t.Fatalf("进程任务在 tool_response 后必须仍是 running: status=%q task_status=%q", tools[0].Status, tools[0].TaskStatus)
+	}
+
+	mustApply(t, r, &events.TaskEnd{
+		TaskId: "tooltask-proc", Status: "completed",
+		Timestamp: ts.Add(3 * time.Second), EventType: events.TaskEndType,
+	})
+	tools = blockByKind(t, r.Snapshot(), "tool")
+	if tools[0].Status != "done" || tools[0].TaskStatus != "completed" {
+		t.Fatalf("TaskEnd 后应收敛为 completed: %+v", tools[0])
+	}
+
+	// 极短进程：TaskEnd 可能先于 ToolResponse 到达。迟到的 tool_response 不得把
+	// 已完成的任务复活成 running。
+	r2 := NewViewReducer()
+	mustApply(t, r2, &events.ToolStart{
+		RunId: "root-2", Id: "call-2", Name: "bash", Arguments: "true",
+		TaskId: "tooltask-fast", Timestamp: ts, EventType: events.ToolRunStartType,
+	})
+	mustApply(t, r2, &events.TaskPromoted{
+		TaskId: "tooltask-fast", Kind: "tool", Name: "bash", Process: true,
+		Timestamp: ts.Add(time.Second), EventType: events.TaskPromotedType,
+	})
+	mustApply(t, r2, &events.TaskEnd{
+		TaskId: "tooltask-fast", Status: "completed",
+		Timestamp: ts.Add(2 * time.Second), EventType: events.TaskEndType,
+	})
+	mustApply(t, r2, &events.ToolResponse{
+		RunId: "root-2", Id: "call-2", Name: "bash", Result: "[started in background] pid=1",
+		Timestamp: ts.Add(3 * time.Second), EventType: events.ToolRunEndType,
+	})
+	fast := blockByKind(t, r2.Snapshot(), "tool")
+	if fast[0].Status != "done" || fast[0].TaskStatus != "completed" {
+		t.Fatalf("迟到的 tool_response 复活了已结束的进程任务: %+v", fast[0])
+	}
+}

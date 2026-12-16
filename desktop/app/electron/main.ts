@@ -372,6 +372,18 @@ function bundledCreateModeSkillsDir(): string {
   return path.resolve(APP_ROOT, '..', 'vendor', 'create-mode-skills')
 }
 
+// 内置面板插件集合目录（2026-12；随包分发）：
+// 打包态 → Contents/Resources/builtin-surfaces（electron-builder extraResources）；
+// dev → 仓库 desktop/vendor/builtin-surfaces。Go bridge 启动时把每个子目录安装/升级到
+// ~/.go-code/surfaces/<id>（内容修订变了才覆盖；用户卸载过的同一版本不复活）。
+// 目前集合里是「上下文洞察 / 排行榜」（context-insights），未来加内置插件只加子目录。
+function bundledBuiltinSurfacesDir(): string {
+  if (app.isPackaged) {
+    return path.join(process.resourcesPath, 'builtin-surfaces')
+  }
+  return path.resolve(APP_ROOT, '..', 'vendor', 'builtin-surfaces')
+}
+
 // activateEgoLite 把 ego lite 窗口带到前台（open -a，LaunchServices 路径）。
 // 不用 osascript `tell application to activate`：那需要宿主对目标 app 的 AppleEvent
 // 自动化授权（TCC：系统设置 → 隐私 → 自动化），首启未授权会失败；open -a 拉起/
@@ -439,6 +451,10 @@ function bridgeEnv(): NodeJS.ProcessEnv {
   // 打包 = Resources/create-mode-skills。Go bridge 同步到 ~/.agents/skills/create-mode，
   // 让打包版用户打开 surface 工具后能直接 load_skill(create-mode)。
   env.GO_CODE_CREATE_MODE_SKILLS_DIR = bundledCreateModeSkillsDir()
+  // 内置面板插件集合目录（随包分发）：dev = 仓库 desktop/vendor/builtin-surfaces；
+  // 打包 = Resources/builtin-surfaces。Go bridge 启动时同步到 ~/.go-code/surfaces/，
+  // 让「上下文洞察 / 排行榜」开箱就在右栏 `＋ → 面板插件` 里（不需要 CreateMode 安装）。
+  env.GO_CODE_BUILTIN_SURFACES_DIR = bundledBuiltinSurfacesDir()
   // GUI（Finder/Dock）启动的 PATH 通常不含用户 shell 配置（Homebrew/nvm 等）：
   // bridge 的 exec.LookPath("node") 找不到 → 误报「未检测到 Node.js」。PATH 上
   // 没有 node 时，把探测到的 node 所在目录前插（已有则不动——用户 PATH 优先）。

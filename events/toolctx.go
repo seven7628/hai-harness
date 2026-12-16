@@ -15,7 +15,12 @@ type ToolContext struct {
 	// CallId 本次**工具调用**的 id（不是 run 的）。由引擎在 Call 之前逐次注入
 	// （WithCallId），供工具发出「归属于这一行工具卡」的事件 —— 例如
 	// events.ToolOutput 的 tail -f 帧。空 = 未知（直接调用工具/测试）。
-	CallId      string
+	CallId string
+	// CallTaskId 本次工具调用的后台任务 id（tooltask-xxx）。由引擎在顶层批执行
+	// （Engine.execute）注入；嵌套调用（codemode 脚本里的 tools.bash）没有它。
+	// 工具起**常驻后台进程**时用它发 TaskPromoted/TaskEnd —— 让这个进程在会话里
+	// 成为一张可见的任务卡，而不是只在工具结果里留一行 pid。
+	CallTaskId  string
 	ParentRunId string       // 发起运行的 RunId（子 agent 的父）
 	TaskId      string       // 发起运行的后台任务 id（"" = 非后台任务 = 主 Agent 直调）
 	Depth       int          // 发起运行的深度（根 = 0）
@@ -59,6 +64,19 @@ func WithCallId(ctx context.Context, callID string) context.Context {
 	}
 	cp := *tc
 	cp.CallId = callID
+	return context.WithValue(ctx, toolCtxKey{}, &cp)
+}
+
+// WithCallTaskID 给当前工具调用挂上它的 task id（tooltask-xxx），返回**新的** ctx。
+// 与 WithCallId 同一并发理由：同一 run 的并行调用共享 *ToolContext，不能原地写。
+// 只由 Engine.execute（顶层批）注入；嵌套调用拿到的 ctx 里为空。
+func WithCallTaskID(ctx context.Context, taskID string) context.Context {
+	tc := ToolContextFrom(ctx)
+	if tc == nil || taskID == "" {
+		return ctx
+	}
+	cp := *tc
+	cp.CallTaskId = taskID
 	return context.WithValue(ctx, toolCtxKey{}, &cp)
 }
 

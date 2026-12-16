@@ -6,8 +6,93 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-14
+
+### Changed
+
+- **`describeTool` 回执改为原样携带工具的 `parameters`（JSON Schema）。** 以前是自造的
+  `params: [{name, optional?}]` 摘要：`type` / `required` / `enum` / `default` / 数组
+  `items` / 嵌套对象全部丢失，模型只能猜参数形状（2026-12 报障：「不知道类型，不知道是否
+  必填，不知道 Enum 有哪些」）。现在回执与 function_call 的 `parameters`、MCP `tools/list`
+  的 `inputSchema` 同形 —— schema 里声明了什么就返回什么，不再二次投影；`optional` 字段
+  随之删除（必填以 `required` 数组表达，无需反推）。
+- **LLM 超时/重试简化为客户端类口径。** 去掉默认的激进首字闸（90s），只保留一个
+  空闲预算（3min，从请求发出即计时，覆盖「还没有第一个事件」）；最多 3 次尝试（含首次），
+  阶梯退避 1s/2s；连接/响应头仍由 HTTP 层 60s 兜底。**已经产出正文/思考/工具参数后不再
+  自动重试** —— 重试会丢弃已生成内容、重发整份 prompt，改为把部分输出留给用户并说明
+  原因。旧口径「首次 + 10 次重试、固定 1s」在事件日志里是 1210/1226 次 transport 重试
+  都以 1s 间隔锤击，既慢又拿不到更快的结果。
+- **MCP 服务器名不再允许 `__`，工具撞名可见。** 引擎名是 `mcp__<server>__<tool>` 的裸
+  拼接；server 名含 `__` 时会与另一台服务器拼出同一个名字，后注册者静默覆盖前者
+  （`a__b`+`c` 与 `a`+`b__c`）。新配置（`mcp_set` / `mcp_project_set`）直接拒绝，存量
+  配置只告警（面板与日志的 `name_warning`）。即使存量撞名，`Manager.Tools` 也只保留先到
+  者并把 `tool_conflicts` 交给 `mcp_list`，不再让某个工具无声消失。
+- **`read_file` 默认窗口 200 → 500 行，并与 256 KB 连续内容预算结合。** 以前行数上限
+  200、工具侧字节上限 256 KB，但引擎的模型路径闸门只有 20 KB 且是「头尾保留、中间
+  打洞」——直接放大行数会让模型拿到首尾两段、续读位置对不上。现在：500 行是上限，
+  256 KB 是**连续内容**预算（先到者生效），工具自己按整行截断并在表头给出真实的
+  `start_line`；`read_file` 通过新增的 `ResponseLimitProvider` 把引擎侧上限抬到
+  260 KB（只此一个工具，其他工具仍是 20 KB）；单行上限保持 64 KB。结果永远是连续
+  的一段，不再出现中间洞。代价是一次 read_file 最多可能带回 ~64k tokens；这是
+  2026-12 用户明确选择的权衡（宁可多读一点，也不要因为裁太多让模型多做工具调用）。
+- **MCP 工具清单支持运行时刷新。** 以前 `tools/list` 只在连接时拉一次（`mcp_refresh`
+  之外永远不更新），server 热更新工具后模型只能撞 `unknown tool`。现在订阅
+  `notifications/tools/list_changed`，同一连接上重拉；不发通知的 server 由 60s TTL
+  后台兜底；`mcp_reload force` 可显式刷新。更新只在 run 边界生效（正在跑的 run 用旧
+  loop 快照），摘要（`tools_digest`）变了才重建。
+
+### Fixed
+
+- **会话 cost 不再「从 0 开始计费」：展示值改为逐笔回落。** 状态栏原来按**会话累计值**
+  判定口径（累计实收 > 0 显示实收，否则显示清单价），于是配额端点跑出 $23 清单价之后，
+  一笔本地折算的失败轮（$0.04184 实收）把整栏读数换成 $0.04 并卡在那里（2026-12-14 报障；
+  实测会话 18,372 次调用里只有 1 笔实收非零）。现在展示值 = Σ 每笔「实收 > 0 ? 实收 :
+  清单价」（`shown_cost_usd`，Go reducer 与前端 `store/cost.ts` 同一口径）：配额会话恒显示
+  清单价、真扣费会话恒显示实收、中途切 Provider/模型只加不减，实收/清单价两个原始数仍
+  各自独立记账并放 tooltip。失败轮的成本照旧记账（用户 2026-12-14：「失败轮如果有计费
+  肯定要记录」），并补上此前漏记的清单价（失败轮与压缩轮），旧 record 缺字段时两侧同取
+  `max(实收, 清单价)` 迁移，升级后不会跳变。
+- **`run_in_background` 现在会在会话里生成一张可见的后台任务卡。** 以前它只是起进程并
+  返回 pid/log —— 工具调用立即结束，永远不会被摘离，左栏树里什么都没有（2026-12 报障：
+  「指定 run_in_background 后没有生成 task」）。根因不是 `task_id` 没生成（每次工具调用
+  都有 `tooltask-*`），而是这条路径从不发任务事件。现在起进程成功即发
+  `TaskPromoted(process:true)`，进程退出时发 `TaskEnd`；任务 id 复用本次调用的
+  `tooltask-*`，任务行显示 `bash <命令摘要>`（不再是一排无法区分的「bash」），
+  悬浮可看完整 id。进程任务没有可取消的执行 ctx，因此不画停止按钮（用结果里的
+  `kill <pid>`），也不因工具调用返回就提前收敛成 completed。
+- **远端 MCP 鉴权失败时，错误里终于带上服务端说的原因。** mcp-go 遇到 401 会丢掉响应
+  体，只剩一句 `transport error: authorization required` —— 「没带请求头」和「token 已被
+  撤销」在面板上看起来一模一样（2026-12 报障：「我已经设置了请求头，为何还是提示我」，
+  实测带 token 时服务端回的是 `MCP token 已被撤销`）。现在远端传输（http / sse）会记录
+  最近一次 4xx/5xx 的状态码与前 4 KiB 响应体，连接失败时追加一句证据：
+  `（服务器返回 401：MCP token 已被撤销 · 本次已附带请求头 Authorization）`。
+  只列请求头**名字**、绝不回显值；响应体消息压成单行并裁到 200 字。
+- **codemode 的「未知工具」报错终于能一次改对。** 脚本直呼 MCP 工具的裸名
+  （技能文档写 `v2_xxx`，表里实际注册的是 `mcp__<server>__v2_xxx`）时，沙箱只回一句
+  「不在工具表里，去看描述」—— 而 MCP 工具默认 `deferred`，描述里**根本不会列**，等于
+  让模型再猜两轮。现在错误会带出本次表里真实存在的近似全名、说明 `mcp__<server>__`
+  前缀约定，并指向 `searchTools` / `describeTool`；`tools.read_file` 这类 `mode:"only"`
+  的外侧工具则直接回「它声明在本会话，直接调它，别包进脚本」（名单随 init 下发，
+  仍然不发帧 —— 沙箱工具表就是权威）。
+- **Markdown 表格不再把行内代码从中间折断。** 单元格里的 chip 会在自身内部的空格处断行
+  （`paramView{Name,` / `Optional}`），读起来像两个符号；表格单元格改为 `white-space:
+  nowrap` 保护 chip、列宽留最小可读宽度（挤不下时由 `.md-table-wrap` 横滚），单元格改为
+  顶对齐并给出行高/内边距。
+
+## [0.5.0] - 2026-12-11
+
 ### Added
 
+- **上下文洞察：工作区 Token 汇总，并改为随包内置插件。** 新增「工作区 Token 汇总」模块
+  （总览页 KPI 之下 + 排行榜页第一张榜）：每个工作区的计费 Token、占比、花费（实收/清单价）、
+  会话/调用、缓存命中与近 7 天走势；点一行按工作区筛选、再点同一行取消。汇总**不跟随**工作区
+  筛选（它自己就是切换入口），模型筛选跟随；同名工作区逐级加长路径后缀消歧。插件源码从
+  `templates/surface-insights/` 迁到 `desktop/vendor/builtin-surfaces/context-insights/`
+  （v0.2.0），随应用打包到 `Resources/builtin-surfaces`，bridge 启动时
+  `ensureBuiltinSurfaces()` 安装/升级到 `~/.go-code/surfaces/`：内容修订决定是否覆盖、升级保留
+  用户的启用/停用开关、用户自己的同 id 插件与 `dev` 热加载一律不动、卸载写墓碑
+  （同版本下次启动不复活，随包 `version` 变高或显式重装才装回）、旧 `templates/<id>` 路径的
+  历史安装会被认领。
 - **MiniMax Token Plan.** New `minimax-token-plan` provider preset (`https://api.minimax.cn/anthropic`,
   `MINIMAX_API_KEY` via `env_keys`) with MiniMax-M4 / M3.1-Flash / M3 metadata: 1M context, real
   output caps, effort levels (`low`…`max`) through `output_config.effort`, automatic prefix caching
@@ -90,6 +175,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **随包源目录搬家不再把插件留在墓碑上。** `~/.go-code/surfaces/<id>` 是悬空 dev 软链
+  （源曾经是我们自己的 `templates/<id>`、现在已不存在）时，启动同步会把它替换成随包拷贝；
+  「index 有记录但目录被删/软链悬空」也不再被相同 hash 短路成 `already_installed` ——
+  右栏那个「插件缺失或没有加载」的标签现在能自愈。
 - **Hook commands now run with the project directory as cwd.** They previously inherited the bridge
   process's working directory, so relative paths in a hook (`gofmt ./...`, `cat .env`) could read or
   write the wrong tree. `GOCODE_PROJECT_DIR` is still exported with the same value; a missing project
@@ -389,6 +478,8 @@ All notable changes to this project are documented here. The format follows
 
 Earlier releases are available on the [GitHub releases page](https://github.com/seven7628/hai-harness/releases).
 
+[0.5.1]: https://github.com/seven7628/hai-harness/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/seven7628/hai-harness/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/seven7628/hai-harness/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/seven7628/hai-harness/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/seven7628/hai-harness/compare/v0.1.5...v0.2.0

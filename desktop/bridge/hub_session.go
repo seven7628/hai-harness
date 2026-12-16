@@ -296,9 +296,9 @@ func (m *manager) hubLoopOptions(ws *workspaceRuntime, sid string, spec *hubSess
 		agents.WithCompressor(agents.NewLLMCompressor(sameProvider, p.Model,
 			compressTorOptions(p.Provider, p.Model, sid, m.provCfg)...)),
 		agents.WithSessionID(sid),
-		agents.WithLLMTimeout(0), // 不限整轮总时限（首字/停滞预算仍由内核默认兜底）
-		agents.WithMaxRetries(11),
-		agents.WithRetryBackoff(agents.FixedBackoff(time.Second)),
+		agents.WithLLMTimeout(0), // 不限整轮总时限（首事件闸默认关；空闲由 StreamStallTimeout 3min 兜底）
+		agents.WithMaxRetries(3),
+		agents.WithRetryBackoff(agents.SteppedBackoff(time.Second, 2*time.Second)),
 		agents.WithCompactBackoff(3 * time.Minute),
 		agents.WithSkills(ws.skills), // L5：全局层技能清单
 		agents.WithSkillCapabilities(hubCaps),

@@ -61,6 +61,11 @@ type mcpProjectServerInfo struct {
 	State     string `json:"state,omitempty"`
 	ToolCount int    `json:"tool_count,omitempty"`
 	Error     string `json:"error,omitempty"`
+	// NameWarning 存量名字不合规（含 "__"）：只告警（新保存走 parseMCPConfig 强校验）。
+	// 无运行态的项目也直接由名字算，不依赖 Status。
+	NameWarning string `json:"name_warning,omitempty"`
+	// ToolsDigest 运行态最近一次 tools/list 的摘要（无运行态为空）。
+	ToolsDigest string `json:"tools_digest,omitempty"`
 }
 
 // mcpProjectInfo 一个项目（已绑定的工作区）的项目级 MCP 视图（契约 §5.1）。
@@ -172,17 +177,18 @@ func (m *manager) mcpProjectView(ws string) mcpProjectInfo {
 			}
 		}
 		row := mcpProjectServerInfo{
-			Name:     name,
-			Type:     c.Type,
-			Command:  c.Command,
-			Args:     c.Args,
-			URL:      c.URL,
-			Env:      c.Env,
-			Headers:  c.Headers,
-			Exposure: c.Exposure,
-			Enabled:  c.IsEnabled(),
-			File:     file,
-			Editable: file == layers[len(layers)-1].Path, // 只有 {ws}/.go-code/settings.json 可编辑
+			Name:        name,
+			Type:        c.Type,
+			Command:     c.Command,
+			Args:        c.Args,
+			URL:         c.URL,
+			Env:         c.Env,
+			Headers:     c.Headers,
+			Exposure:    c.Exposure,
+			Enabled:     c.IsEnabled(),
+			File:        file,
+			Editable:    file == layers[len(layers)-1].Path, // 只有 {ws}/.go-code/settings.json 可编辑
+			NameWarning: mcp.NameWarning(name),
 		}
 		if row.Args == nil {
 			row.Args = []string{}
@@ -195,6 +201,7 @@ func (m *manager) mcpProjectView(ws string) mcpProjectInfo {
 		}
 		if st, ok := status[name]; ok {
 			row.State, row.ToolCount, row.Error = st.State, st.ToolCount, st.Error
+			row.ToolsDigest = st.ToolsDigest
 		}
 		info.Servers = append(info.Servers, row)
 	}

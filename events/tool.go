@@ -111,6 +111,13 @@ type TaskPromoted struct {
 	Kind      string    `json:"kind"` // "tool" | "subagent"（同步子 agent 摘离也走引擎层 = "tool"）
 	Name      string    `json:"name"` // 工具名
 	Timestamp time.Time `json:"timestamp"`
+	// Process 这次「后台任务」其实是一个**常驻进程**（bash run_in_background），
+	// 不是被摘离、稍后会回传结果的工具调用。区别对前端是必须的：
+	//   - 工具调用：tool_run_end 到达 = 任务完成；
+	//   - 进程：tool_run_end 只表示「启动调用返回了」，进程还在跑，任务要等到
+	//     进程退出后的 TaskEnd；因此不能因为 tool_run_end 就把卡片收敛成 completed。
+	// 进程任务没有可取消的执行 ctx，停止入口由工具侧（kill pid）负责，UI 不显示停止按钮。
+	Process bool `json:"process,omitempty"`
 
 	EventType EventType `json:"event_type"`
 }

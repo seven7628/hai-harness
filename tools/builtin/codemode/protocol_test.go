@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -437,8 +438,15 @@ func TestHostOpSearchAndDescribe(t *testing.T) {
 	if err := json.Unmarshal(d.Value, &drep); err != nil {
 		t.Fatalf("回执不对: %s (err=%v)", d.Value, err)
 	}
-	if drep.Name != "read_file" || drep.ScriptName != "read_file" || len(drep.Params) != 1 {
+	if drep.Name != "read_file" || drep.ScriptName != "read_file" || len(drep.Parameters) == 0 {
 		t.Fatalf("describeTool 回执不全: %+v", drep)
+	}
+	var paramSchema map[string]any
+	if err := json.Unmarshal(drep.Parameters, &paramSchema); err != nil {
+		t.Fatalf("parameters 不是合法 JSON Schema: %v (%s)", err, drep.Parameters)
+	}
+	if props, _ := paramSchema["properties"].(map[string]any); props["path"] == nil {
+		t.Fatalf("parameters 少了 path 属性: %s", drep.Parameters)
 	}
 	if drep.NamespaceInstructions == "" {
 		t.Fatalf("namespace 的 instructions 必须经 describeTool 给: %+v", drep)
@@ -453,6 +461,158 @@ func TestHostOpSearchAndDescribe(t *testing.T) {
 	// 未知保留操作。
 	if r := b.hostOp(context.Background(), "$codemode:nope", json.RawMessage(`{}`)); !r.IsError {
 		t.Fatal("未知保留操作应报错")
+	}
+}
+
+// TestDescribeReplyCarriesTheFunctionCallSchema 回归钉子：describeTool 的 parameters
+// 必须是工具自己声明的 JSON Schema（function_call 的 parameters / MCP 的 inputSchema
+// 同形），而不是自造的摘要 —— 模型对那个形状是训练有素的。
+//
+// 2026-12 报障：「不知道类型，不知道是否必填，不知道 Enum 有哪些，default / array
+// 也没给」。这些关键字 schema 里本来都有，丢的是投影；原样转交才不会再漏。
+func TestDescribeReplyCarriesTheFunctionCallSchema(t *testing.T) {
+	t.Parallel()
+	schema := tools.Obj(map[string]any{
+		"name": tools.Str("widget name"),
+		"size": tools.Map{"type": "integer", "description": "size in px", "default": 12},
+		"kind": tools.Map{"type": "string", "description": "widget kind", "enum": []any{"a", "b"}},
+		"tags": tools.Map{"type": "array", "description": "labels",
+			"items": tools.Map{"type": "string", "enum": []any{"x", "y"}}},
+	}, "name")
+	stub := &tierStub{
+		BaseTool: tools.BaseTool{Name_: "widget", Description_: "make a widget", Params_: schema},
+		exp:      tools.ExposureCodemode,
+	}
+	b, _ := newOpBridge(t, stub)
+
+	r := b.hostOp(context.Background(), opDescribe, json.RawMessage(`{"name":"widget"}`))
+	if r.IsError {
+		t.Fatalf("describeTool 失败: %s", r.Value)
+	}
+	var rep describeReply
+	if err := json.Unmarshal(r.Value, &rep); err != nil {
+		t.Fatalf("回执解析失败: %v", err)
+	}
+	if len(rep.Parameters) == 0 {
+		t.Fatalf("回执没有 parameters: %s", r.Value)
+	}
+	t.Logf("describeTool 回执: %s", r.Value)
+
+	// 逐字段等价：不是「包含若干关键字」，而是**同一份 schema**（联合类型、默认值、
+	// 数组 items、required、additionalProperties 全部随原样走）。
+	wantJSON, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatalf("marshal 期望 schema: %v", err)
+	}
+	var got, want any
+	if err := json.Unmarshal(rep.Parameters, &got); err != nil {
+		t.Fatalf("parameters 不是合法 JSON: %v", err)
+	}
+	if err := json.Unmarshal(wantJSON, &want); err != nil {
+		t.Fatalf("期望 schema 不是合法 JSON: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parameters 与工具 schema 不一致：\n got=%s\nwant=%s", rep.Parameters, wantJSON)
+	}
+	for _, needle := range []string{`"required":["name"]`, `"default":12`, `"enum":["a","b"]`, `"items":{"enum":["x","y"],"type":"string"}`} {
+		if !strings.Contains(string(rep.Parameters), needle) {
+			t.Errorf("parameters 缺 %s: %s", needle, rep.Parameters)
+		}
+	}
+	// 旧形状不再出现：自造的 params 摘要（含 optional）与 schema 是两份真源。
+	if strings.Contains(string(r.Value), `"params"`) {
+		t.Errorf("回执不该再带自造的 params 摘要: %s", r.Value)
+	}
+}
+
+// TestSearchFindsMCPToolByBareName 检索与调用必须是同一张表：MCP 工具注册成
+// mcp__<server>__<tool>，模型拿裸名（技能文档常见写法）来搜也必须命中，且命中的名字
+// 能直接 resolve —— 否则「搜得到、调不到」会让它转去猜前缀（2026-12 实测的下一步）。
+func TestSearchFindsMCPToolByBareName(t *testing.T) {
+	t.Parallel()
+	b, _ := newOpBridge(t, newTierStub("mcp__asg__v2_intention_list_robot_intentions", tools.ExposureDeferred))
+	hits := b.search("v2_intention_list_robot_intentions", 5, "", false)
+	if len(hits) == 0 {
+		t.Fatal("裸名检索没有命中任何工具（检索与工具表不是同一张）")
+	}
+	if hits[0].Name != "mcp__asg__v2_intention_list_robot_intentions" {
+		t.Fatalf("首条命中 = %q, want mcp__asg__...（精确/最长匹配应置顶）", hits[0].Name)
+	}
+	if _, err := b.resolve(hits[0].Name); err != nil {
+		t.Fatalf("searchTools 命中的名字 resolve 不了（发现与调用两张表）: %v", err)
+	}
+}
+
+// TestScaffoldSearchHelpersTeachArgOrder 2026-12 报障的回归钉子：脚本里写
+// searchTools({query:"…"})（或被描述里的 "takes {limit, namespace, exact}" 带偏）只拿到
+// 一句 "query must be a string" —— 没回显收到什么、没给正确写法，模型当轮无法自纠。
+//
+// 现在要求：① 回显实参类型；② 给出正确调用（query 是第一位、opts 是第二位）；
+// ③ 合法调用完全不受影响（改错误文案不能顺手改行为）。
+func TestScaffoldSearchHelpersTeachArgOrder(t *testing.T) {
+	requireNode(t)
+	nsTool := &nsReadFileStub{readFileStub: *newReadFileStub()}
+	b, _ := newOpBridge(t, nsTool)
+	e := execproc.New(nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := e.ExecuteScript(ctx, execproc.ScriptOpts{
+		Timeout:  20 * time.Second,
+		Scaffold: scaffoldSource,
+		Init:     json.RawMessage(`{"tools":[],"store":{}}`),
+		Script: `
+const got = [];
+const catchIt = async (fn) => { try { await fn(); } catch (e) { got.push(String((e && e.message) || e)); } };
+await catchIt(() => searchTools({ query: "lens" }));
+await catchIt(() => searchTools());
+await catchIt(() => describeTool());
+const hits = await searchTools("read", { limit: 2 });
+text(JSON.stringify({ got: got, hits: hits.length }));
+return "";
+`,
+		OnCall: func(cctx context.Context, c execproc.ScriptCall) execproc.ScriptResult {
+			if op, ok := reservedOp(c.Name); ok {
+				return b.hostOp(cctx, op, c.Args)
+			}
+			return execproc.ScriptResult{IsError: true, Value: jsonText("unexpected tool call: " + c.Name)}
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteScript: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("脚本没跑完: exit=%d text=%q", res.ExitCode, res.Text)
+	}
+	lines := strings.Split(strings.TrimSpace(res.Text), "\n")
+	var got struct {
+		Got  []string `json:"got"`
+		Hits int      `json:"hits"`
+	}
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &got); err != nil {
+		t.Fatalf("脚本输出不是预期 JSON: %q (err=%v)", res.Text, err)
+	}
+	if len(got.Got) != 3 {
+		t.Fatalf("三次非法调用都该被拒，实际拿到 %d 条: %q", len(got.Got), got.Got)
+	}
+	// ① 传对象：回显类型 + 说明第一位是字符串 + 给正确写法。
+	for _, needle := range []string{"got object", "the search words are the FIRST argument", `searchTools("some words"`} {
+		if !strings.Contains(got.Got[0], needle) {
+			t.Errorf("searchTools({query:…}) 的报错缺 %q：%q", needle, got.Got[0])
+		}
+	}
+	// ② 不传参：说清收到的是 undefined（而不是只说「必须是字符串」）。
+	if !strings.Contains(got.Got[1], "got undefined") {
+		t.Errorf("searchTools() 的报错该回显 got undefined：%q", got.Got[1])
+	}
+	// ③ describeTool 同一口径。
+	for _, needle := range []string{"got undefined", `describeTool("tool_name")`} {
+		if !strings.Contains(got.Got[2], needle) {
+			t.Errorf("describeTool() 的报错缺 %q：%q", needle, got.Got[2])
+		}
+	}
+	// ④ 合法调用照旧（改文案不许改行为）。
+	if got.Hits == 0 {
+		t.Error(`searchTools("read", {limit:2}) 应该检索到工具`)
 	}
 }
 
