@@ -79,6 +79,7 @@ const PV = [
   { label: '记录日志继续放行', preview: '(log) token expired → pass-through' },
 ]
 const batch = (id, items) => ({ id, runId: 'run-7', timeoutMs, ts: Date.now() - 1000, items })
+const timedBatch = (id, ms, elapsedMs, items) => ({ id, runId: 'run-7', timeoutMs: ms, ts: Date.now() - elapsedMs, items })
 const choiceSpec = { options: [{ label: '401 + token_expired 错误码' }, { label: '静默自动续期' }, { label: '记录日志继续放行' }] }
 const scenes = {
   choice: [batch('q-choice', [{ id: 'q1', question: '过期 token 的对外行为应如何处理？', options: choiceSpec.options, kind: 'choice', spec: choiceSpec }])],
@@ -97,6 +98,8 @@ const scenes = {
     { id: 'q2', question: '还有什么要交代的？', options: [], kind: 'text', spec: {} },
     { id: 'q3', question: '什么时候发布？', options: [{ label: '今天' }, { label: '明天' }], kind: 'choice', spec: { options: [{ label: '今天' }, { label: '明天' }] } },
   ])],
+  soon: [timedBatch('q-soon', 60_000, 30_000, [{ id: 'q1', question: '过期 token 的对外行为应如何处理？', options: choiceSpec.options, kind: 'choice', spec: choiceSpec }])],
+  over: [timedBatch('q-over', 60_000, 61_000, [{ id: 'q1', question: '过期 token 的对外行为应如何处理？', options: choiceSpec.options, kind: 'choice', spec: choiceSpec }])],
 }
 const initial = scenes[q.get('scene') || 'choice'] || scenes.choice
 useAppStore.setState({ persona: 'code', activeSessionId: 'probe', questions: initial })
@@ -191,6 +194,96 @@ async function main() {
   assert(m1.scroll <= m1.client, `标题条不再横向溢出（${m1.scroll} ≤ ${m1.client}）`)
   assert(m1.radius === '8px', `标题条圆角走 --blk-r-row（${m1.radius}）`)
 
+  // ── R2 m1：标题条元信息靠右（倒计时 / 折叠提示）──────────────────────────────
+  console.log('\n[R2-m1] 标题条元信息靠右')
+  await load(page, 'choice')
+  const meta = await page.evaluate(() => {
+    const hd = document.querySelector('.dock .dock-hd')
+    const cd = document.querySelector('.dock .dock-countdown')
+    const mark = document.querySelector('.dock .q-mark')
+    const titleNode = [...hd.childNodes].find((n) => n.nodeType === Node.TEXT_NODE && (n.textContent || '').trim())
+    let titleRight = 0
+    if (titleNode) {
+      const rg = document.createRange()
+      rg.selectNodeContents(titleNode)
+      titleRight = rg.getBoundingClientRect().right
+    }
+    const hr = hd.getBoundingClientRect()
+    const cr = cd.getBoundingClientRect()
+    const mr = mark.getBoundingClientRect()
+    return {
+      hdRight: Math.round(hr.right), cdLeft: Math.round(cr.left), cdRight: Math.round(cr.right),
+      titleRight: Math.round(titleRight), markRight: Math.round(mr.right),
+    }
+  })
+  console.log('  [meta]', JSON.stringify(meta))
+  assert(meta.cdLeft > meta.titleRight && meta.cdLeft > meta.markRight,
+    `倒计时在标题文字右侧（cdLeft=${meta.cdLeft} > titleRight=${meta.titleRight}）`)
+  assert(meta.hdRight - meta.cdRight <= 4,
+    `倒计时贴近标题条右缘（cdRight=${meta.cdRight} / hdRight=${meta.hdRight}）`)
+  await page.locator('.dock .dock-hd').click()
+  await page.waitForTimeout(150)
+  const foldMeta = await page.evaluate(() => {
+    const hd = document.querySelector('.dock .dock-hd')
+    const hint = document.querySelector('.dock .dock-fold-hint')
+    const cd = document.querySelector('.dock .dock-countdown')
+    if (!hint) return null
+    const hr = hd.getBoundingClientRect()
+    const fr = hint.getBoundingClientRect()
+    const cr = cd?.getBoundingClientRect()
+    return {
+      hdRight: Math.round(hr.right), hintLeft: Math.round(fr.left), hintRight: Math.round(fr.right),
+      cdRight: cr ? Math.round(cr.right) : null,
+    }
+  })
+  console.log('  [fold-meta]', JSON.stringify(foldMeta))
+  assert(foldMeta && foldMeta.hdRight - foldMeta.hintRight <= 4 && (foldMeta.cdRight === null || foldMeta.hintLeft > foldMeta.cdRight),
+    `折叠态提示也在右（hintRight=${foldMeta?.hintRight} / hdRight=${foldMeta?.hdRight}）`)
+
+  // ── R2 m1：左边界对齐（题干 / 选项 label / 表单 label 同一条文字线）────────────
+  console.log('\n[R2-m1] 左边界对齐')
+  await load(page, 'choice')
+  const alignChoice = await page.evaluate(() => {
+    const textLeft = (el) => {
+      if (!el) return null
+      const rg = document.createRange()
+      rg.selectNodeContents(el)
+      return Math.round(rg.getBoundingClientRect().left * 10) / 10
+    }
+    const cs = (sel) => getComputedStyle(document.querySelector(sel))
+    return {
+      qLeft: textLeft(document.querySelector('.ask-q')),
+      optLeft: textLeft(document.querySelector('.ask-opt .ask-lab')),
+      headPadL: cs('.ask-head').paddingLeft,
+      bodyPadL: cs('.ask-body').paddingLeft,
+      footPadL: cs('.ask-foot').paddingLeft,
+    }
+  })
+  console.log('  [align-choice]', JSON.stringify(alignChoice))
+  assert(Math.abs(alignChoice.qLeft - alignChoice.optLeft) <= 2,
+    `题干与选项 label 左缘差 ≤2px（${alignChoice.qLeft} vs ${alignChoice.optLeft}）`)
+  assert(alignChoice.headPadL === '16px' && alignChoice.bodyPadL === '16px' && alignChoice.footPadL === '16px',
+    `head/body/foot 左右内距一致（${alignChoice.headPadL} / ${alignChoice.bodyPadL} / ${alignChoice.footPadL}）`)
+  await load(page, 'form')
+  const alignForm = await page.evaluate(() => {
+    const textLeft = (el) => {
+      if (!el) return null
+      const rg = document.createRange()
+      rg.selectNodeContents(el)
+      return Math.round(rg.getBoundingClientRect().left * 10) / 10
+    }
+    return {
+      qLeft: textLeft(document.querySelector('.ask-q')),
+      fieldLeft: textLeft(document.querySelector('.w-field-lab')),
+      inputLeft: Math.round(document.querySelector('.w-field .w-input').getBoundingClientRect().left * 10) / 10,
+    }
+  })
+  console.log('  [align-form]', JSON.stringify(alignForm))
+  assert(Math.abs(alignForm.qLeft - alignForm.fieldLeft) <= 2,
+    `表单 label 与题干左缘差 ≤2px（${alignForm.qLeft} vs ${alignForm.fieldLeft}）`)
+  assert(Math.abs(alignForm.fieldLeft - alignForm.inputLeft) <= 2,
+    `表单 label 与输入框左边线对齐（${alignForm.fieldLeft} vs ${alignForm.inputLeft}）`)
+
   // ── B2：@container 规则存在 + ≤620 折列、高度 10em ─────────────────────────
   console.log('\n[B2] @container 断点')
   await load(page, 'choicePreview', { width: 560, height: 900 })
@@ -245,6 +338,29 @@ async function main() {
   console.log('  [b3a]', JSON.stringify(b3a))
   assert(b3a.focused, '新提问挂载后卡片拿到键盘入口焦点')
   assert(!b3a.fv && b3a.outline === 'none', `程序聚焦不画可见焦点环（fv=${b3a.fv} outline=${b3a.outline}）`)
+  const fvRule = await page.evaluate(() => {
+    const walk = (list) => {
+      for (const r of list) {
+        if (r.cssRules && !r.selectorText) {
+          const hit = walk(r.cssRules)
+          if (hit) return hit
+        }
+        const sel = r.selectorText || ''
+        if (/\.ask:focus-visible/.test(sel)) return { sel, text: r.cssText }
+      }
+      return null
+    }
+    for (const sheet of document.styleSheets) {
+      let rules
+      try { rules = sheet.cssRules } catch { continue }
+      const hit = walk(rules)
+      if (hit) return hit
+    }
+    return null
+  })
+  console.log('  [b3-fv]', JSON.stringify(fvRule))
+  assert(fvRule && /outline:\s*2px\s+solid/.test(fvRule.text) && !/outline:\s*none/.test(fvRule.text),
+    `.ask:focus-visible 规则仍存在且有 2px solid outline（${fvRule?.sel}）`)
 
   await page.locator('.composer textarea.input').click()
   await page.keyboard.type('hi')
@@ -311,12 +427,25 @@ async function main() {
   await load(page, 'confirmDanger')
   const danger = await measureConfirm()
   console.log('  [b5]', JSON.stringify({ plain, danger }))
+  const rgbOf = (s) => {
+    const m = /rgba?\(([^)]+)\)/.exec(s || '')
+    if (m) return m[1].split(/[,\s/]+/).slice(0, 3).map(Number)
+    const c = /color\(srgb\s+([^)]+)\)/.exec(s || '')
+    if (c) return c[1].split(/\s+/).slice(0, 3).map((x) => Number(x) * 255)
+    return [0, 0, 0]
+  }
+  const reddish = (s) => {
+    const [r, g, b] = rgbOf(s)
+    return r - Math.max(g, b)
+  }
   assert(plain.danger === null && plain.reason === false, '普通 confirm 没有 danger 标记/理由行')
   assert(danger.danger === '1', 'confirmDanger 的危险按钮带 data-danger')
   assert(danger.reason && /说明原因/.test(danger.placeholder), `reason:true 渲染理由输入行（placeholder="${danger.placeholder}"）`)
   assert(danger.bg !== plain.bg, `危险按钮底色不同于普通 confirm（${danger.bg} vs ${plain.bg}）`)
   assert(danger.boxShadow !== plain.boxShadow, `危险按钮描边/环不同于普通 confirm（${danger.boxShadow} vs ${plain.boxShadow}）`)
   assert(Number(danger.weight) >= 600, `危险按钮 600 字重（${danger.weight}）`)
+  assert(reddish(danger.color) > 40 && reddish(plain.color) < 20,
+    `危险按钮文字明显偏红（reddish=${Math.round(reddish(danger.color))} vs 普通 ${Math.round(reddish(plain.color))}）`)
 
   // ── M9：新提问到来时自动展开 ────────────────────────────────────────────────
   console.log('\n[M9] 新批次自动展开')
@@ -333,6 +462,47 @@ async function main() {
   await page.waitForTimeout(350)
   assert(await page.locator('.dock .ask').count() === 1, '新批次（question.id 变化）自动展开（M9）')
 
+  // ── M8：倒计时 soon / over 上色 ─────────────────────────────────────────────
+  console.log('\n[M8] 倒计时上色')
+  const countdownColor = async (scene) => {
+    await load(page, scene)
+    return page.evaluate(() => {
+      const el = document.querySelector('.dock .dock-countdown')
+      if (!el) return null
+      const s = getComputedStyle(el)
+      const parse = (v) => {
+        const m = /rgba?\(([^)]+)\)/.exec(v || '')
+        if (m) return m[1].split(/[,\s/]+/).slice(0, 3).map(Number)
+        const c = /color\(srgb\s+([^)]+)\)/.exec(v || '')
+        if (c) return c[1].split(/\s+/).slice(0, 3).map((x) => Number(x) * 255)
+        return [0, 0, 0]
+      }
+      const [r, g, b] = parse(s.color)
+      const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min
+      let h = 0
+      if (d > 0) {
+        if (max === r) h = 60 * (((g - b) / d) % 6)
+        else if (max === g) h = 60 * ((b - r) / d + 2)
+        else h = 60 * ((r - g) / d + 4)
+      }
+      if (h < 0) h += 360
+      return { cls: el.className, color: s.color, hue: Math.round(h), sat: Math.round((d / 255) * 100) }
+    })
+  }
+  const cdPlain = await countdownColor('choice')
+  const cdSoon = await countdownColor('soon')
+  const cdOver = await countdownColor('over')
+  console.log('  [m8]', JSON.stringify({ plain: cdPlain, soon: cdSoon, over: cdOver }))
+  assert(cdPlain && !/\b(soon|over)\b/.test(cdPlain.cls), `常态倒计时不带 soon/over（${cdPlain?.cls}）`)
+  assert(cdSoon && /\bsoon\b/.test(cdSoon.cls), `≤60s 倒计时带 .soon（${cdSoon?.cls}）`)
+  assert(cdOver && /\bover\b/.test(cdOver.cls), `到点倒计时带 .over（${cdOver?.cls}）`)
+  assert(cdSoon && cdOver && cdSoon.color !== cdPlain.color && cdOver.color !== cdPlain.color && cdSoon.color !== cdOver.color,
+    `soon/over 颜色与常态互不相同（${cdPlain?.color} / ${cdSoon?.color} / ${cdOver?.color}）`)
+  assert(cdSoon && cdSoon.hue >= 20 && cdSoon.hue <= 60 && cdSoon.sat >= 40,
+    `soon 为 ochre 色相（hue=${cdSoon?.hue} sat=${cdSoon?.sat}）`)
+  assert(cdOver && (cdOver.hue >= 330 || cdOver.hue <= 15) && cdOver.sat >= 40,
+    `over 为 crimson 色相（hue=${cdOver?.hue} sat=${cdOver?.sat}）`)
+
   // ── M10：分步模式也有跳过 / 全选 ────────────────────────────────────────────
   console.log('\n[M10] 分步模式 affordance')
   await load(page, 'steps')
@@ -348,7 +518,8 @@ async function main() {
   console.log('  [m10]', JSON.stringify(m10))
   assert(m10.acts.some((x) => /跳过/.test(x)), `分步模式有「跳过」（${JSON.stringify(m10.acts)}）`)
   assert(m10.hasAll, '分步模式的多选也有「全选」')
-  assert(/未答按跳过处理/.test(m10.note), `stepNote 文案不再歧义（"${m10.note}"）`)
+  assert(/跳过 = 提交当前已答，其余留空/.test(m10.note), `stepNote 文案明确「跳过 = 整批提交已答，其余留空」（"${m10.note}"）`)
+  assert(!/未答按跳过处理/.test(m10.note), `stepNote 不再说「未答按跳过处理」（"${m10.note}"）`)
   assert(!m10.hasRunId, '标题条不再印 run id（M2）')
 
   assert(errs.length === 0, `控制台 0 报错（实得 ${errs.length}：${errs.slice(0, 3).join(' | ')}）`)

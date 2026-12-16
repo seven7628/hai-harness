@@ -310,7 +310,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 输入框上沿（运行状态 / 待办页签 / 窄档） | `cd desktop/app && npm run e2e:running-bar` |
 | 长正文折叠（用户输入 / 智能体回答 / 完整内容弹窗） | `cd desktop/app && npm run test:collapse && npm run e2e:user-blocks` |
 | 文件预览读取（产出卡相对路径 / 失败可见） | `cd desktop/app && npm run e2e:artifacts && npm run test:right-tabs && npm run e2e:md-file-modes && npm run e2e:csv` |
-| 会话内交互组件（ask_user / `hai-ui` 原生组件 / 待发送条 / 动作 chip） | `cd desktop/app && npm run test:hai-ui && npm run test:widget-spec && npm run test:widget-reply && npm run e2e:hai-ui`（store 级 = `value` 入库 / B-3 去重；浏览器级 = 渲染 → 待发送条 → 发送 → chip、只读降级、流式骨架、键盘、切主题不重挂） |
+| 会话内交互组件（ask_user / `hai-ui` 原生组件 / 待发送条 / 动作 chip） | `cd desktop/app && npm run test:hai-ui && npm run test:widget-spec && npm run test:widget-reply && npm run e2e:hai-ui && npm run e2e:ask-look`（store 级 = `value` 入库 / B-3 去重；浏览器级 = 渲染 → 待发送条 → 发送 → chip、只读降级、流式骨架、键盘、切主题不重挂） |
 | Artifact platform (Open Artifact) | `go test ./platform/... && go test ./desktop/bridge/ -run 'Platform'`, `cd desktop/app && npm run test:platform`, `npm run e2e:platform:native` (real daemon: `npm run e2e:platform-real:native`) |
 | Surface 插件工具（`scope: global` / `web.tool_api` / `/plugin:<id>`） | `go test ./desktop/bridge/ -run 'Surface\|Plugin'`, `cd desktop/app && npm run test:surface-index && npm run test:slash-ref && npm run e2e:mcp-ref` |
 

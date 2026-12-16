@@ -126,7 +126,9 @@ html[data-skin='runtime'] .ask-scope .ask-opt {
   grid-template-columns: var(--ask-lead) minmax(0, 1fr) auto;
   align-items: start;
   width: 100%;
-  padding: var(--ask-row-y) var(--ask-row-x);
+  /* 左内距归零：选项 label 落在 --ask-lead（与题干同一条文字线）；mark 在列内
+     居中给选中环留呼吸（R2 m1）。行的 hover/选中底仍是 body 的内容宽。 */
+  padding: var(--ask-row-y) var(--ask-row-x) var(--ask-row-y) 0;
   border-radius: var(--r-sm, 8px);
   text-align: left;
   color: var(--ink-2);
@@ -138,10 +140,10 @@ html[data-skin='runtime'] .ask-scope .ask-opt {
 html[data-skin='runtime'] .ask-scope .ask-opt[disabled] { cursor: default; }
 
 /* 「可多选」是辅助说明（12px 中性），撤掉旧版 11px 蓝字；左缘与选项 label 列对齐
-   （--ask-lead + --ask-row-x）。 */
+   （.ask-opt 的左内距已归零，所以就是 --ask-lead）。 */
 html[data-skin='runtime'] .ask-scope .q-multi-hint {
   flex-basis: auto;
-  padding: 0 var(--ask-row-x) 0 calc(var(--ask-lead) + var(--ask-row-x));
+  padding: 0 var(--ask-row-x) 0 var(--ask-lead);
   font-size: 12px;
   line-height: 1.5;
   color: var(--ink-3);
@@ -192,6 +194,8 @@ html[data-skin='runtime'] .ask-scope .ask-opt[data-danger='1'][aria-checked='tru
 
 html[data-skin='runtime'] .ask-scope .ask-mark {
   position: relative;
+  /* 居中在 --ask-lead 里：左内距归零后给选中环（inset 1px）留出呼吸，label 仍在题干线上。 */
+  justify-self: center;
   width: var(--ask-glyph); height: var(--ask-glyph);
   margin-top: 1px; /* 16px 环落在 13px/1.45 的首行墨色中心（设计写 1.5，实测偏 0.5 低） */
   border-radius: 50%;
@@ -427,7 +431,7 @@ html[data-skin='runtime'] .ask-scope .ask-all[disabled] { color: var(--ink-3); b
 }
 
 @container ask (max-width: 480px) {
-  html[data-skin='runtime'] .ask-scope .ask-opt { padding: 11px var(--ask-row-x); }
+  html[data-skin='runtime'] .ask-scope .ask-opt { padding: 11px var(--ask-row-x) 11px 0; }
   html[data-skin='runtime'] .ask-scope .ask-opt kbd { display: none; }
   html[data-skin='runtime'] .ask-scope .ask-foot { flex-wrap: wrap; row-gap: 8px; }
   html[data-skin='runtime'] .ask-scope .ask[data-form='multi'] .ask-note,
@@ -482,7 +486,10 @@ html[data-skin='runtime'] .dock .dock-hd .chev {
 
 html[data-skin='runtime'] .dock .dock-hd:hover .chev { color: var(--ink-2); }
 
-/* 元信息（倒计时 / 收起提示）靠右、mono、比正文低一档 */
+/* 元信息（倒计时 / 收起提示）靠右、mono、比正文低一档。
+   R2 m1：原来唯一的 margin-left:auto 挂在已删的 .q-run 上，删掉后倒计时贴在
+   标题左侧；现在由 .dock-countdown 自己把元信息推到右边。折叠态两者同时在时
+   只有倒计时吃 auto（hint 跟它隔 8px），没有倒计时时 hint 自己靠右。 */
 html[data-skin='runtime'] .dock .dock-countdown,
 html[data-skin='runtime'] .dock .dock-fold-hint {
   font: 400 12px/1 var(--mono);
@@ -490,12 +497,14 @@ html[data-skin='runtime'] .dock .dock-fold-hint {
   white-space: nowrap;
 }
 
+html[data-skin='runtime'] .dock .dock-countdown,
+html[data-skin='runtime'] .dock .dock-fold-hint { margin-left: auto; }
+html[data-skin='runtime'] .dock .dock-countdown + .dock-fold-hint { margin-left: 8px; }
+
 /* 84 审计 M8：迫近（≤60s）赭黄、超时绯红 —— 要压过 index.css 里
    `.dock .dock-countdown.soon/.over` 的同名规则（那边没有 skin 前缀）。 */
 html[data-skin='runtime'] .dock .dock-countdown.soon { color: var(--ochre); }
 html[data-skin='runtime'] .dock .dock-countdown.over { color: var(--crimson); }
-
-html[data-skin='runtime'] .dock .dock-fold-hint { margin-left: 8px; }
 
 /* 标题条上的 ? 与卡里的 .ask-ic 是同一个东西（一个提问），所以同色同形：
    18px 方块、--blk-r-row 圆角、violet-soft 底 + violet 字（m4 统一尺寸）。 */
@@ -570,7 +579,8 @@ html[data-skin='runtime'] .ask-scope .ask:focus-visible {
 }
 
 /* 84 审计 M7 / m10 / M12：表单与降级提示的细节 */
-html[data-skin='runtime'] .ask-scope .ask-body .w-fields { margin: 0 0 8px; }
+/* R2 m1：表单标签与题干同一条文字线（body 内容左缘 + --ask-lead）。 */
+html[data-skin='runtime'] .ask-scope .ask-body .w-fields { margin: 0 0 8px; padding-left: var(--ask-lead); }
 html[data-skin='runtime'] .ask-scope .w-select[data-empty] { color: var(--ink-3); }
 html[data-skin='runtime'] .ask-scope .w-select option { color: var(--ink); }
 html[data-skin='runtime'] .ask-scope .w-input[type='number'] {
