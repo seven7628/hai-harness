@@ -66,6 +66,7 @@ export function ConfirmWidget({
           onClick={() => onPick('ok')}
         >
           {okLabel}
+          {answeredPick === 'ok' || pick === 'ok' ? <span className="w-opt-ans">{t('widget.youPicked')}</span> : null}
         </button>
         <button
           type="button"
@@ -79,6 +80,7 @@ export function ConfirmWidget({
           onClick={() => onPick('no')}
         >
           {cancelLabel}
+          {answeredPick === 'no' || pick === 'no' ? <span className="w-opt-ans">{t('widget.youPicked')}</span> : null}
         </button>
       </div>
       {reason && reasonAlwaysOpen ? (

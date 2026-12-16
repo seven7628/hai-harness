@@ -7,10 +7,10 @@
 html[data-skin='runtime'] .ask-scope { container-type: inline-size; width: 100%; }
 
 html[data-skin='runtime'] .ask-scope .ask {
-  --ask-gut: 14px;
+  --ask-gut: 16px;
   --ask-lead: 26px;
-  --ask-row-y: 10px;
-  --ask-row-x: 8px;
+  --ask-row-y: 8px;
+  --ask-row-x: 12px;
   --ask-glyph: 16px;
 
   
@@ -40,9 +40,10 @@ html[data-skin='runtime'] .ask-scope .ask-step {
   padding: 8px var(--ask-gut);
   background: var(--card);
   border-bottom: 1px solid var(--line-soft);
-  font: 400 9.5px/1 var(--mono);
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
   color: var(--ink-3);
 }
 
@@ -61,7 +62,7 @@ html[data-skin='runtime'] .ask-scope .ask-head {
   display: grid;
   grid-template-columns: var(--ask-lead) minmax(0, 1fr);
   align-items: start;
-  padding: var(--ask-gut) var(--ask-gut) 0;
+  padding: 14px var(--ask-gut) 0;
 }
 
 html[data-skin='runtime'] .ask-scope .ask[data-step] .ask-head { padding-top: 12px; }
@@ -72,7 +73,7 @@ html[data-skin='runtime'] .ask-scope .ask[data-step] .ask-head { padding-top: 12
 html[data-skin='runtime'] .ask-scope .ask-ic {
   display: grid; place-items: center;
   width: 18px; height: 18px; margin-top: 0;
-  border-radius: 5px;
+  border-radius: var(--blk-r-row, 8px);
   background: var(--violet-soft);
   color: var(--violet);
 }
@@ -80,12 +81,12 @@ html[data-skin='runtime'] .ask-scope .ask-ic {
 html[data-skin='runtime'] .ask-scope .ask-ic svg { width: 12px; height: 12px; }
 
 html[data-skin='runtime'] .ask-scope .ask-q {
-  font-size: 13.5px; font-weight: 550; line-height: 1.45;
-  letter-spacing: -0.006em; color: var(--ink);
+  font-size: 16px; font-weight: 600; line-height: 1.35;
+  letter-spacing: -0.01em; color: var(--ink);
   text-wrap: pretty;
 }
 
-html[data-skin='runtime'] .ask-scope .ask-sub { margin-top: 4px; font-size: 11.5px; line-height: 1.55; color: var(--ink-3); text-wrap: pretty; }
+html[data-skin='runtime'] .ask-scope .ask-sub { margin-top: 4px; font-size: 12px; line-height: 1.5; color: var(--ink-3); text-wrap: pretty; }
 
 html[data-skin='runtime'] .ask-scope .ask-body {
   display: grid;
@@ -108,7 +109,7 @@ html[data-skin='runtime'] .ask-scope .ask[data-form='preview'] .ask-body {
 
 html[data-skin='runtime'] .ask-scope .ask-list {
   display: grid;
-  gap: 2px;
+  gap: 4px;
   
   align-content: start;
   padding-bottom: 8px;
@@ -122,24 +123,25 @@ html[data-skin='runtime'] .ask-scope .ask-opt {
   align-items: start;
   width: 100%;
   padding: var(--ask-row-y) var(--ask-row-x);
-  border-radius: var(--r-sm);
+  border-radius: var(--r-sm, 8px);
   text-align: left;
   color: var(--ink-2);
   transition: background-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
               box-shadow var(--t-fast) var(--ease);
 }
 
-html[data-skin='runtime'] .ask-scope .ask-opt:hover { background: var(--raised); color: var(--ink); }
+html[data-skin='runtime'] .ask-scope .ask-opt:hover { background: var(--paper-3); color: var(--ink); }
 
-html[data-skin='runtime'] .ask-scope .ask-opt[data-cursor='1'] { background: var(--raised); color: var(--ink); }
+html[data-skin='runtime'] .ask-scope .ask-opt[data-cursor='1'] { background: var(--paper-3); color: var(--ink); }
 
+/* selected（v2 §D）：1px accent 环（inset 单线，不叠 2px）+ 8% accent 底。 */
 html[data-skin='runtime'] .ask-scope .ask-opt[aria-checked='true'] {
-  background: var(--accent-soft);
+  background: color-mix(in srgb, var(--accent-solid) 8%, var(--card-2));
   color: var(--ink);
-  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent) 46%, transparent);
+  box-shadow: inset 0 0 0 1px var(--accent-solid);
 }
 
-html[data-skin='runtime'] .ask-scope .ask-opt:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+html[data-skin='runtime'] .ask-scope .ask-opt:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 
 html[data-skin='runtime'] .ask-scope .ask-mark {
   position: relative;
@@ -181,7 +183,7 @@ html[data-skin='runtime'] .ask-scope .ask[data-form='multi'] .ask-opt[aria-check
 html[data-skin='runtime'] .ask-scope .ask[data-form='multi'] .ask-opt[aria-checked='true'] .ask-mark::after { opacity: 1; }
 
 html[data-skin='runtime'] .ask-scope .ask-lab {
-  font-size: 13px; line-height: 1.45; letter-spacing: -0.004em;
+  font-size: 13.5px; line-height: 1.45; letter-spacing: -0.004em;
   min-width: 0; overflow-wrap: break-word;
 }
 
@@ -189,9 +191,9 @@ html[data-skin='runtime'] .ask-scope .ask-opt kbd {
   width: var(--ask-glyph); height: var(--ask-glyph);
   margin: 1px 0 0 12px;
   display: grid; place-items: center; align-self: start;
-  border-radius: 4px;
+  border-radius: var(--blk-r-row, 8px);
   background: color-mix(in oklab, var(--ink-3) 12%, transparent);
-  font: 400 9.5px/1 var(--mono);
+  font: 400 12px/1 var(--mono);
   color: var(--ink-3);
   transition: color var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease);
 }
@@ -207,24 +209,26 @@ html[data-skin='runtime'] .ask-scope .ask-pv {
   align-self: start;
   min-width: 0;
   border: 1px solid var(--line);
-  border-radius: var(--r-sm);
+  border-radius: var(--blk-r-inner, 10px);
   background: var(--card);
   overflow: hidden;
 }
 
 html[data-skin='runtime'] .ask-scope .ask-pv-head {
   display: flex; align-items: center; gap: 8px;
-  padding: 7px 10px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--line-soft);
-  font: 400 9.5px/1 var(--mono);
-  letter-spacing: 0.05em; text-transform: uppercase;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
   color: var(--ink-3);
 }
 
 html[data-skin='runtime'] .ask-scope .ask-pv-which {
   margin-left: auto; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-size: 10px; letter-spacing: 0; text-transform: none;
+  font-size: 12px;
   color: var(--ink-2);
 }
 
@@ -240,7 +244,7 @@ html[data-skin='runtime'] .ask-scope .ask-pv-pre {
      13em（≈137px 盒高）就是原来 min-height 的值 —— 短预览的观感完全不变。 */
   height: 13em;
   overflow: auto;
-  font: 400 10.5px/1.62 var(--mono);
+  font: 400 12px/1.62 var(--mono);
   color: var(--ink-2);
   white-space: pre;
   tab-size: 2;
@@ -263,45 +267,51 @@ html[data-skin='runtime'] .ask-scope .ask-foot {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px var(--ask-gut) 12px;
+  padding: 8px var(--ask-gut) 12px;
   border-top: 1px solid var(--line-soft);
 }
 
 html[data-skin='runtime'] .ask-scope .ask-note {
   min-width: 0;
-  font: 400 10.5px/1.45 var(--mono);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.5;
   color: var(--ink-3);
 }
 
-html[data-skin='runtime'] .ask-scope .ask-note b { font-weight: 500; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+html[data-skin='runtime'] .ask-scope .ask-note b { font-weight: 600; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 
 html[data-skin='runtime'] .ask-scope .ask-note .x { margin: 0 5px; opacity: 0.5; }
 
-html[data-skin='runtime'] .ask-scope .ask-acts { margin-left: auto; display: flex; align-items: center; gap: 6px; flex: none; }
+html[data-skin='runtime'] .ask-scope .ask-acts { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: none; }
 
 html[data-skin='runtime'] .ask-scope .ask-btn {
   display: inline-flex; align-items: center; justify-content: center;
-  height: 28px; padding: 0 11px;
-  border-radius: 7px;
-  border: 1px solid var(--line);
-  background: var(--card-2);
+  height: 32px; padding: 0 12px;
+  border-radius: var(--blk-r-row, 8px);
+  border: 1px solid var(--blk-ctl-line, var(--line));
+  background: transparent;
   color: var(--ink);
-  font-size: 11.5px; font-weight: 500; letter-spacing: -0.005em;
+  font-family: var(--font-ui);
+  font-size: 13.5px; font-weight: 600; line-height: 1.45;
+  letter-spacing: -0.005em;
   transition: background-color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease),
               color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
 }
 
-html[data-skin='runtime'] .ask-scope .ask-btn:hover { background: var(--raised); }
+html[data-skin='runtime'] .ask-scope .ask-btn:hover { background: var(--paper-3); border-color: var(--ink-3); }
 
-html[data-skin='runtime'] .ask-scope .ask-btn:active { transform: scale(0.97); }
+html[data-skin='runtime'] .ask-scope .ask-btn:active { background: var(--paper-3); transform: translateY(1px); }
 
 html[data-skin='runtime'] .ask-scope .ask-btn.ghost { border-color: transparent; background: none; color: var(--ink-2); }
 
-html[data-skin='runtime'] .ask-scope .ask-btn.ghost:hover { background: var(--raised); color: var(--ink); }
+html[data-skin='runtime'] .ask-scope .ask-btn.ghost:hover { background: var(--paper-3); color: var(--ink); }
 
-html[data-skin='runtime'] .ask-scope .ask-btn.go { border-color: transparent; background: var(--accent); color: var(--accent-ink); }
+html[data-skin='runtime'] .ask-scope .ask-btn.go { border-color: transparent; background: var(--accent-solid); color: #fff; }
 
-html[data-skin='runtime'] .ask-scope .ask-btn.go:hover { background: color-mix(in oklab, var(--accent) 88%, #fff); }
+html[data-skin='runtime'] .ask-scope .ask-btn.go:hover { border-color: transparent; background: var(--accent-hover); }
+
+html[data-skin='runtime'] .ask-scope .ask-btn.go:active { border-color: transparent; background: color-mix(in srgb, var(--accent-solid) 88%, #000); }
 
 /* 设计的「还没到」是无边、更淡——但 .62 的不透明度叠在 ink-3 上只剩 ~3.2:1
    （11.5px 正文要 4.5:1），实测在卡片底色上几乎看不见，用户的原话是
@@ -309,7 +319,7 @@ html[data-skin='runtime'] .ask-scope .ask-btn.go:hover { background: color-mix(i
    主按钮变灰时仍留一点强调色 —— 它在等一个答案，不是在告罄。 */
 html[data-skin='runtime'] .ask-scope .ask-btn[disabled] {
   border-color: transparent; background: none; color: var(--ink-3);
-  opacity: 1; cursor: default; transform: none;
+  font-weight: 400; opacity: 1; cursor: default; transform: none;
 }
 
 html[data-skin='runtime'] .ask-scope .ask-btn.go[disabled] {
@@ -319,14 +329,16 @@ html[data-skin='runtime'] .ask-scope .ask-btn.go[disabled] {
 html[data-skin='runtime'] .ask-scope .ask-btn[disabled]:hover { background: none; }
 
 html[data-skin='runtime'] .ask-scope .ask-all {
-  height: 28px; padding: 0 6px;
-  border-radius: 6px;
-  font: 400 10.5px/1 var(--mono);
+  display: inline-flex; align-items: center;
+  height: 32px; padding: 0 8px;
+  border-radius: var(--blk-r-row, 8px);
+  font-family: var(--font-ui);
+  font-size: 12px; line-height: 1.5;
   color: var(--ink-3);
   transition: color var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease);
 }
 
-html[data-skin='runtime'] .ask-scope .ask-all:hover { color: var(--ink-2); background: var(--raised); }
+html[data-skin='runtime'] .ask-scope .ask-all:hover { color: var(--ink-2); background: var(--paper-3); }
 
 html[data-skin='runtime'] .ask-scope .ask[data-form='answered'] { box-shadow: inset 2px 0 0 var(--green), var(--shadow-card); }
 
@@ -347,20 +359,20 @@ html[data-skin='runtime'] .ask-scope .ask-done .ask-ic svg { width: 11px; height
 
 html[data-skin='runtime'] .ask-scope .ask[data-form='answered'][data-tone='skip'] .ask-ic { background: var(--raised); color: var(--ink-3); }
 
-html[data-skin='runtime'] .ask-scope .ask-done-b { display: grid; gap: 3px; min-width: 0; }
+html[data-skin='runtime'] .ask-scope .ask-done-b { display: grid; gap: 4px; min-width: 0; }
 
 html[data-skin='runtime'] .ask-scope .ask-done-row {
   display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 6px;
-  font-size: 12.5px; line-height: 1.45;
+  font-size: 13.5px; line-height: 1.45;
 }
 
-html[data-skin='runtime'] .ask-scope .ask-done-n { font: 400 10px/1.6 var(--mono); color: var(--ink-3); }
+html[data-skin='runtime'] .ask-scope .ask-done-n { font: 400 12px/1.5 var(--mono); color: var(--ink-3); }
 
 html[data-skin='runtime'] .ask-scope .ask-done-k { color: var(--ink-3); }
 
 html[data-skin='runtime'] .ask-scope .ask-done-v { color: var(--ink); font-weight: 500; }
 
-html[data-skin='runtime'] .ask-scope .ask-done-t { margin-top: 2px; font: 400 10.5px/1 var(--mono); color: var(--ink-3); white-space: nowrap; }
+html[data-skin='runtime'] .ask-scope .ask-done-t { margin-top: 2px; font: 400 12px/1.5 var(--mono); color: var(--ink-3); white-space: nowrap; }
 
 html[data-skin='runtime'] .ask-scope @container (max-width: 620px) {
   
@@ -418,7 +430,7 @@ html[data-skin='runtime'] .dock .dock-hd {
 html[data-skin='runtime'] .dock .dock-hd:hover { color: var(--ink); }
 
 html[data-skin='runtime'] .dock .dock-hd .chev {
-  font-size: 9px;
+  font-size: 12px;
   color: var(--ink-3);
   transition: color var(--t-fast) var(--ease);
 }
@@ -429,7 +441,7 @@ html[data-skin='runtime'] .dock .dock-hd:hover .chev { color: var(--ink-2); }
 html[data-skin='runtime'] .dock .q-run,
 html[data-skin='runtime'] .dock .dock-countdown,
 html[data-skin='runtime'] .dock .dock-fold-hint {
-  font: 400 10.5px/1 var(--mono);
+  font: 400 12px/1 var(--mono);
   color: var(--ink-3);
   white-space: nowrap;
 }
@@ -444,29 +456,29 @@ html[data-skin='runtime'] .dock .q-mark {
   place-items: center;
   width: 16px;
   height: 16px;
-  font-size: 10.5px;
+  font-size: 12px;
   line-height: 1;
-  border-radius: 5px;
+  border-radius: var(--blk-r-row, 8px);
   background: var(--violet-soft);
   color: var(--violet);
 }
 
 /* 页脚（提示 + 提交）在面板里，不在某一张卡里，所以设计在 .ask 上声明的
    几个度量到这儿取不到（--ask-gut 未定义 → padding 整条 invalid）。把同样的
-   取值提到作用域上，页脚才拿到设计的 10/14/12 内距。 */
+   取值提到作用域上，页脚才拿到设计的 8/16/12 内距。 */
 html[data-skin='runtime'] .ask-scope {
-  --ask-gut: 14px;
+  --ask-gut: 16px;
   --ask-lead: 26px;
-  --ask-row-y: 10px;
-  --ask-row-x: 8px;
+  --ask-row-y: 8px;
+  --ask-row-x: 12px;
   --ask-glyph: 16px;
 }
 
 /* 面板标题条是 role=button（点它收起/展开），所以它也要有那个环 */
 html[data-skin='runtime'] .dock .dock-hd:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
-  border-radius: 4px;
+  border-radius: var(--blk-r-row, 8px);
 }
 
 /* 批次里可能一次问好几条，我们的卡是「一题一卡」（设计一次只问一题，靠
@@ -492,16 +504,17 @@ html[data-skin='runtime'] .dock .q-list {
 /* 自由输入在 .ask-body 之外（设计里没有这一格；留在网格里它的 max-content
    会把选项列撑到 687px、把预览窗顶出卡外）。内距取设计的卡内距 14px。 */
 html[data-skin='runtime'] .ask > input {
-  width: calc(100% - 28px);
+  width: calc(100% - 32px);
   min-width: 0;
-  height: 30px;
-  margin: 8px 14px 12px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-xs);
+  height: 32px;
+  margin: 8px 16px 12px;
+  padding: 0 12px;
+  border: 1px solid var(--blk-ctl-line, var(--line));
+  border-radius: var(--blk-r-row, 8px);
   background: var(--card-2);
-  font-size: 12px;
-  line-height: 1.4;
+  font-family: var(--font-ui);
+  font-size: 13.5px;
+  line-height: 1.45;
   color: var(--ink);
 }
 
@@ -512,9 +525,9 @@ html[data-skin='runtime'] .ask-body input::placeholder { color: var(--ink-3); }
    很薄的柔光就够说明「焦点在这里」。 */
 html[data-skin='runtime'] .ask > input:focus,
 html[data-skin='runtime'] .ask > input:focus-visible {
-  outline: none;
-  border-color: color-mix(in oklab, var(--accent) 55%, var(--line));
-  box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 12%, transparent);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: color-mix(in oklab, var(--accent) 60%, var(--line));
 }
 
 /* 预览窗也压住：minmax(220px,1fr) 里的 1fr 在没有 min-width:0 时不会收缩 */

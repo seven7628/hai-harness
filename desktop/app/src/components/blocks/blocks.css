@@ -13,6 +13,35 @@
  * 媒体查询会误判成「还有地方」。做法与 .composer-strip 的 container query 一致。
  */
 
+/* §B 局部变量共享作用域（82-design-spec-v2）：块树 / widget / strip / chip / skeleton /
+   ask 与转录轮次共用一套面 / 线 / 圆角 / 字阶口径。`--card-2` / `--r-*` 只在 runtime
+   皮肤下定义，所以每个取值都带兜底；每个使用点也仍写 `var(--blk-*, fallback)`。
+   （widgets.css 顶部声明同一份，保证只加载 widgets.css 的宿主同样拿得到。） */
+.rt-turn,
+.narrative,
+.blk-tree,
+.w-block,
+.w-strip,
+.w-action,
+.blk-skeleton,
+.w-skeleton,
+.ask-scope {
+  --blk-card-bg: var(--card-2, var(--paper-2));
+  --blk-line: color-mix(in srgb, var(--ink-line) 78%, var(--ink-3));
+  --blk-line-soft: color-mix(in srgb, var(--ink-line) 50%, transparent);
+  --blk-ctl-line: color-mix(in srgb, var(--ink-3) 82%, var(--paper-2));
+  --blk-r-row: var(--r-sm, 8px);
+  --blk-r-inner: 10px;
+  --blk-r-card: var(--r-md, 12px);
+  --blk-fs-body: 14.5px;
+  --blk-lh-body: 1.66;
+  --blk-fs-label: 12px;
+  --blk-fs-ctl: 13.5px;
+  --blk-lh-ctl: 1.45;
+  --blk-fs-title: 16px;
+  --blk-lh-title: 1.35;
+}
+
 .blk-tree {
   /* 容器查询宿主：Row 的折列阈值只看这块界面真正剩下多少宽度（阈值只在这里改）。 */
   container: blk / inline-size;
@@ -22,8 +51,8 @@
   min-width: 0;
   color: var(--ink);
   font-family: var(--font-ui);
-  font-size: 13px;
-  line-height: 1.55;
+  font-size: var(--blk-fs-body, 14.5px);
+  line-height: var(--blk-lh-body, 1.66);
 }
 
 /* ── 布局 ─────────────────────────────────────────────────────────────── */
@@ -37,11 +66,11 @@
 
 .blk-stack[data-gap='s'],
 .blk-col[data-gap='s'] {
-  gap: 6px;
+  gap: 4px;
 }
 .blk-stack[data-gap='m'],
 .blk-col[data-gap='m'] {
-  gap: 10px;
+  gap: 8px;
 }
 .blk-stack[data-gap='l'],
 .blk-col[data-gap='l'] {
@@ -55,10 +84,10 @@
   min-width: 0;
 }
 .blk-row[data-gap='s'] {
-  gap: 6px;
+  gap: 4px;
 }
 .blk-row[data-gap='m'] {
-  gap: 10px;
+  gap: 8px;
 }
 .blk-row[data-gap='l'] {
   gap: 16px;
@@ -69,25 +98,41 @@
   min-width: 0;
 }
 
-/* 窄容器（≤560px）：Row 折成列。阈值只在这里改。 */
+/* Compare 并排列（≥561px）：列间一条 1px 竖线 + 16px 左内距；折列后去掉（见容器查询）。 */
+.blk-row > .blk-col + .blk-col {
+  border-left: 1px solid var(--blk-line, var(--ink-line));
+  padding-left: 16px;
+}
+
+/* 窄容器（≤560px）：Row 折成列，gap 固定 12（不缩字）。阈值只在这里改。 */
 @container blk (max-width: 560px) {
   .blk-row {
     flex-direction: column;
     align-items: stretch;
+    gap: 12px;
   }
   .blk-row > * {
     flex: 1 1 auto;
+  }
+  .blk-row > .blk-col + .blk-col {
+    border-left: 0;
+    padding-left: 0;
   }
 }
 
 /* ── Card ─────────────────────────────────────────────────────────────── */
 
 .blk-card {
-  background: var(--paper-2);
-  border: 1px solid var(--ink-line);
-  border-radius: 12px;
+  background: var(--blk-card-bg, var(--paper-2));
+  border: 1px solid var(--blk-line, var(--ink-line));
+  border-radius: var(--blk-r-card, 12px);
+  box-shadow: var(--shadow-card, none);
   padding: 14px 16px;
   min-width: 0;
+}
+/* 卡内段距 12（data-gap=m 的默认段距在卡里提一档）。 */
+.blk-card > .blk-stack[data-gap='m'] {
+  gap: 12px;
 }
 
 .blk-card-hd {
@@ -95,17 +140,19 @@
   align-items: baseline;
   flex-wrap: wrap;
   gap: 8px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
 
 .blk-card-title {
   font-weight: 600;
-  font-size: 14px;
+  font-size: var(--blk-fs-title, 16px);
+  line-height: var(--blk-lh-title, 1.35);
   color: var(--ink);
 }
 
 .blk-card-sub {
-  font-size: 12px;
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
   color: var(--ink-3);
 }
 
@@ -126,12 +173,65 @@
   margin-bottom: 0;
 }
 
+/* B1 块内 markdown 隔离（82 §A，必做）：块里的 markdown 不能继承转录正文的 15px/24.9
+   与 46rem 限宽 —— 它必须跟块树自己的 14.5/1.66 同号，否则正文比 Card 标题还大。
+   runtime 的 `.rt-turn .md p` 带 `html[data-skin]` 前缀，权重比裸 `.blk-tree .md p`
+   高；所以这里两种作用域都写（块树在转录里时用高权重那一组）。 */
+.blk-tree .md p,
+.blk-tree .md p:first-child,
+.blk-tree .md li,
+.w-block .md p,
+.w-block .md p:first-child,
+.w-block .md li,
+html[data-skin='runtime'] .rt-turn .blk-tree .md p,
+html[data-skin='runtime'] .rt-turn .blk-tree .md p:first-child,
+html[data-skin='runtime'] .rt-turn .blk-tree .md li,
+html[data-skin='runtime'] .rt-turn .w-block .md p,
+html[data-skin='runtime'] .rt-turn .w-block .md p:first-child,
+html[data-skin='runtime'] .rt-turn .w-block .md li {
+  font-size: inherit;
+  line-height: inherit;
+  max-width: none;
+}
+.blk-tree .md p,
+.w-block .md p,
+html[data-skin='runtime'] .rt-turn .blk-tree .md p,
+html[data-skin='runtime'] .rt-turn .w-block .md p {
+  margin: 0 0 0.5em;
+}
+.blk-tree .md > :last-child,
+.w-block .md > :last-child,
+html[data-skin='runtime'] .rt-turn .blk-tree .md > :last-child,
+html[data-skin='runtime'] .rt-turn .w-block .md > :last-child {
+  margin-bottom: 0;
+}
+.blk-tree .md :is(h1, h2, h3),
+.w-block .md :is(h1, h2, h3),
+html[data-skin='runtime'] .rt-turn .blk-tree .md :is(h1, h2, h3),
+html[data-skin='runtime'] .rt-turn .w-block .md :is(h1, h2, h3) {
+  font-family: var(--font-ui);
+  font-size: var(--blk-fs-title, 16px);
+  line-height: var(--blk-lh-title, 1.35);
+  font-weight: 600;
+  margin: 0.8em 0 0.4em;
+}
+
 .blk-h {
   margin: 0;
+  font-family: var(--font-ui);
   font-weight: 600;
+  line-height: 1.4;
   color: var(--ink);
-  font-size: 13px;
-  letter-spacing: 0.01em;
+  /* 标题族是 sans（runtime 的转录标题同样是 --font-ui）；语义 level 2/3/4 对应
+     16 / 15 / 14.5 三档，缺省（没有 data-level）落在 h3 的 15px。 */
+  font-size: 15px;
+}
+.blk-h[data-level='2'] {
+  font-size: var(--blk-fs-title, 16px);
+  line-height: var(--blk-lh-title, 1.35);
+}
+.blk-h[data-level='4'] {
+  font-size: var(--blk-fs-body, 14.5px);
 }
 
 .blk-badge {
@@ -143,7 +243,9 @@
   border: 1px solid var(--ink-line);
   background: var(--paper-3);
   color: var(--ink-2);
-  font-size: 12px;
+  font-family: var(--font-ui);
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
   white-space: nowrap;
   /* 审计 F5：徽标是 flex 子项时默认 `align-items:stretch`，被拉成整列宽的长条
      （实测 342×22.6px @1200、494×22.6px @560 —— 一枚 4 字徽标占了整列，读起来像输入框）。
@@ -179,7 +281,7 @@
 .blk-hr {
   width: 100%;
   height: 0;
-  margin: 2px 0;
+  margin: 0;
   border: 0;
   border-top: 1px solid var(--ink-line);
 }
@@ -196,8 +298,10 @@
   display: flex;
   align-items: baseline;
   gap: 12px;
-  padding: 3px 0;
-  border-bottom: 1px solid color-mix(in srgb, var(--ink-line) 60%, transparent);
+  padding: 4px 0;
+  font-size: var(--blk-fs-ctl, 13.5px);
+  line-height: var(--blk-lh-ctl, 1.45);
+  border-bottom: 1px solid var(--blk-line-soft, color-mix(in srgb, var(--ink-line) 50%, transparent));
 }
 .blk-kv-row:last-child {
   border-bottom: 0;
@@ -207,7 +311,8 @@
   flex: 0 0 auto;
   min-width: 5.5em;
   color: var(--ink-3);
-  font-size: 12px;
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
 }
 
 .blk-kv-v {
@@ -223,23 +328,26 @@
 /* ── Alert ────────────────────────────────────────────────────────────── */
 
 .blk-alert {
-  border: 1px solid var(--ink-line);
-  border-left-width: 3px;
-  border-radius: 10px;
-  padding: 9px 12px;
-  background: var(--paper-2);
+  /* 嵌套面板不再叠外框（v2 §C / M9）：只留左 3px 语义条 + 8% 混色底。 */
+  border: 0;
+  border-left: 3px solid var(--ink-line-2);
+  border-radius: var(--blk-r-inner, 10px);
+  padding: 8px 12px;
+  background: var(--blk-card-bg, var(--paper-2));
   min-width: 0;
 }
+/* info 档保持中性（accent 不充当「信息」语义）。 */
 .blk-alert[data-level='info'] {
-  border-left-color: var(--indigo);
+  border-left-color: var(--ink-line-2);
+  background: var(--blk-card-bg, var(--paper-2));
 }
 .blk-alert[data-level='warn'] {
   border-left-color: var(--ochre);
-  background: color-mix(in srgb, var(--ochre) 8%, var(--paper-2));
+  background: color-mix(in srgb, var(--ochre) 8%, var(--blk-card-bg, var(--paper-2)));
 }
 .blk-alert[data-level='error'] {
   border-left-color: var(--crimson);
-  background: color-mix(in srgb, var(--crimson) 8%, var(--paper-2));
+  background: color-mix(in srgb, var(--crimson) 8%, var(--blk-card-bg, var(--paper-2)));
 }
 
 .blk-alert-t {
@@ -253,11 +361,11 @@
 
 /* ── 降级（§8） ───────────────────────────────────────────────────────── */
 
-/* 未知类型：details + chip + 原始 payload（绝不空白）。 */
+/* 未知类型：details + chip + 原始 payload（绝不空白）。实线（虚线只留给 skeleton）。 */
 .blk-unsupported {
-  border: 1px dashed var(--ink-line-2);
-  border-radius: 10px;
-  padding: 8px 10px;
+  border: 1px solid var(--ink-line-2);
+  border-radius: var(--blk-r-inner, 10px);
+  padding: 8px 12px;
   background: var(--paper-3);
 }
 
@@ -267,7 +375,7 @@
   gap: 8px;
   cursor: pointer;
   list-style: none;
-  border-radius: 8px;
+  border-radius: var(--blk-r-row, 8px);
   transition: color 160ms var(--ease);
 }
 .blk-unsupported > summary::-webkit-details-marker {
@@ -278,34 +386,36 @@
   outline-offset: 2px;
 }
 
+/* 未知类型 chip 走中性（不穿 ochre —— 那会把「没渲染」读成警告）。 */
 .blk-chip {
   display: inline-flex;
   align-items: center;
   padding: 1px 8px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--ochre) 45%, var(--ink-line));
-  background: var(--paper-2);
-  /* 与 .blk-badge 同一条（审计 F6）：浅色下 --ochre 直接当文字只有 3.67:1。 */
-  color: color-mix(in srgb, var(--ochre) 62%, var(--ink));
-  font-size: 12px;
+  border: 1px solid var(--ink-line);
+  background: var(--paper-3);
+  color: var(--ink-2);
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
   white-space: nowrap;
 }
 
 .blk-chip-hint {
   color: var(--ink-3);
-  font-size: 12px;
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
 }
 
 .blk-raw {
   margin: 8px 0 0;
-  padding: 8px 10px;
-  border-radius: 8px;
+  padding: 8px 12px;
+  border-radius: var(--blk-r-row, 8px);
   background: var(--paper);
   border: 1px solid var(--ink-line);
   color: var(--ink-2);
   font-family: var(--font-mono);
-  font-size: 11px;
-  line-height: 1.45;
+  font-size: 12px;
+  line-height: 1.5;
   overflow-x: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -314,8 +424,8 @@
 /* props 非法：该块降级为纯文本，兄弟块照常渲染。 */
 .blk-fallback {
   border-left: 3px solid var(--ink-line-2);
-  padding: 6px 10px;
-  border-radius: 8px;
+  padding: 8px 12px;
+  border-radius: var(--blk-r-row, 8px);
   background: var(--paper-3);
   min-width: 0;
 }
@@ -326,9 +436,10 @@
   overflow-wrap: anywhere;
 }
 .blk-fallback-note {
-  margin: 2px 0 0;
+  margin: 4px 0 0;
   color: var(--ink-3);
-  font-size: 11px;
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
 }
 
 /* ── render_ui 面板（转录里的就地渲染） ─────────────────────────────────── */
@@ -336,14 +447,15 @@
 .ru {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin: 8px 0;
+  gap: 8px;
+  margin: 12px 0;
   min-width: 0;
 }
 
 /* 只读面 / 结构坏了：代码块 + 一行原因（不假装渲染成功）。 */
 .ru-note {
-  font-size: 12px;
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
   color: var(--ink-3);
 }
 .ru-note-err {
@@ -390,13 +502,22 @@
   flex: 0 1 240px;
   min-width: 0;
   padding: 5px 8px;
-  border: 1px solid var(--ink-line);
-  border-radius: 8px;
+  border: 1px solid var(--blk-ctl-line, color-mix(in srgb, var(--ink-3) 82%, var(--paper-2)));
+  border-radius: var(--blk-r-row, 8px);
   background: var(--paper-3);
   color: var(--ink);
   font-family: var(--font-ui);
-  font-size: 12px;
-  transition: border-color 150ms var(--ease);
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
+  transition:
+    border-color var(--t-hover, 140ms) var(--ease),
+    background-color var(--t-hover, 140ms) var(--ease);
+}
+.blk-filter:hover:not(:disabled) {
+  border-color: var(--ink-3);
+}
+.blk-filter:active:not(:disabled) {
+  border-color: var(--ink-2);
 }
 .blk-filter::placeholder {
   color: var(--ink-3);
@@ -415,32 +536,41 @@
 .blk-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12.5px;
+  font-size: var(--blk-fs-ctl, 13.5px);
+  line-height: var(--blk-lh-ctl, 1.45);
   min-width: 0;
 }
 
 .blk-table-cap {
   caption-side: top;
   text-align: left;
-  padding: 0 0 6px;
-  font-size: 12px;
+  padding: 0 0 8px;
+  font-size: var(--blk-fs-body, 14.5px);
+  line-height: var(--blk-lh-body, 1.66);
   font-weight: 600;
   color: var(--ink-2);
 }
 
 .blk-table th,
 .blk-table td {
-  border-bottom: 1px solid color-mix(in srgb, var(--ink-line) 70%, transparent);
+  border-bottom: 1px solid var(--blk-line-soft, color-mix(in srgb, var(--ink-line) 50%, transparent));
   padding: 5px 8px;
   text-align: left;
   vertical-align: top;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.blk-table th[data-num='1'],
+.blk-table td[data-num='1'] {
+  text-align: right;
 }
 
 .blk-table th {
   color: var(--ink-3);
   font-weight: 600;
-  font-size: 12px;
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
 }
 
 .blk-th-btn {
@@ -453,7 +583,7 @@
   color: inherit;
   font: inherit;
   cursor: pointer;
-  border-radius: 8px;
+  border-radius: var(--blk-r-row, 8px);
 }
 .blk-th-btn:hover {
   color: var(--ink);
@@ -464,10 +594,11 @@
 }
 .blk-th-btn[data-active='true'] {
   color: var(--ink);
+  font-weight: 600;
 }
 
 .blk-th-dir {
-  font-size: 11px;
+  font-size: var(--blk-fs-label, 12px);
   color: var(--ink-3);
 }
 .blk-th-btn[data-active='true'] .blk-th-dir {
@@ -476,15 +607,16 @@
 
 .blk-table-empty {
   color: var(--ink-3);
-  font-size: 12px;
-  padding: 10px 8px;
+  font-size: var(--blk-fs-label, 12px);
+  padding: 12px 8px;
 }
 
 .blk-table-pager {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12px;
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
   color: var(--ink-3);
 }
 
@@ -492,22 +624,29 @@
   min-width: 24px;
   height: 24px;
   padding: 0 6px;
-  border: 1px solid var(--ink-line);
-  border-radius: 8px;
+  border: 1px solid var(--blk-ctl-line, color-mix(in srgb, var(--ink-3) 82%, var(--paper-2)));
+  border-radius: var(--blk-r-row, 8px);
   background: var(--paper-3);
   color: var(--ink-2);
   font-family: var(--font-ui);
-  font-size: 13px;
+  font-size: var(--blk-fs-ctl, 13.5px);
   line-height: 1;
   cursor: pointer;
-  transition: border-color 150ms var(--ease), color 150ms var(--ease);
+  transition:
+    border-color var(--t-hover, 140ms) var(--ease),
+    background-color var(--t-hover, 140ms) var(--ease),
+    color var(--t-hover, 140ms) var(--ease);
 }
 .blk-page-btn:hover:not(:disabled) {
   color: var(--ink);
-  border-color: var(--ink-line-2);
+  background: var(--paper-3);
+}
+.blk-page-btn:active:not(:disabled) {
+  background: color-mix(in srgb, var(--ink) 6%, var(--blk-card-bg, var(--paper-2)));
 }
 .blk-page-btn:disabled {
-  opacity: 0.45;
+  color: var(--ink-3);
+  border-color: var(--ink-line);
   cursor: default;
 }
 .blk-page-btn:focus-visible {
@@ -538,7 +677,8 @@
 .blk-li-d {
   margin-left: 8px;
   color: var(--ink-3);
-  font-size: 12px;
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
 }
 
 /* ── Code（复用 markdown 的 .codeblock，只收外层间距）────────────────────── */
@@ -559,8 +699,8 @@
 .blk-img img {
   max-width: 100%;
   height: auto;
-  border-radius: 8px;
-  border: 1px solid var(--ink-line);
+  border-radius: var(--blk-r-inner, 10px);
+  border: 1px solid var(--blk-line, var(--ink-line));
   background: var(--paper-3);
 }
 
@@ -569,7 +709,7 @@
 .blk-tabs {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
 }
 
@@ -578,17 +718,18 @@
   gap: 4px;
   flex-wrap: wrap;
   border-bottom: 1px solid var(--ink-line);
-  padding-bottom: 6px;
+  padding-bottom: 8px;
 }
 
 .blk-tab {
   padding: 4px 10px;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: var(--blk-r-row, 8px);
   background: transparent;
   color: var(--ink-2);
   font-family: var(--font-ui);
-  font-size: 12.5px;
+  font-size: var(--blk-fs-ctl, 13.5px);
+  line-height: var(--blk-lh-ctl, 1.45);
   cursor: pointer;
   transition: color 150ms var(--ease), border-color 150ms var(--ease), background-color 150ms var(--ease);
 }
@@ -596,10 +737,12 @@
   color: var(--ink);
   background: var(--paper-3);
 }
+/* 选中态双重编码：文字色 + 底部 2px accent 指示条（不只靠颜色）。 */
 .blk-tab[data-active='true'] {
   color: var(--cinnabar);
   border-color: color-mix(in srgb, var(--cinnabar) 40%, var(--ink-line));
   background: var(--paper-2);
+  box-shadow: inset 0 -2px 0 var(--accent-solid);
 }
 .blk-tab:focus-visible {
   outline: 2px solid var(--focus-ring);
@@ -625,7 +768,7 @@
 .blk-progress {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -633,7 +776,8 @@
   display: flex;
   align-items: baseline;
   gap: 8px;
-  font-size: 12px;
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
   color: var(--ink-2);
 }
 
@@ -644,7 +788,8 @@
 .blk-progress-val {
   margin-left: auto;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--blk-fs-label, 12px);
+  font-variant-numeric: tabular-nums;
   color: var(--ink);
 }
 
@@ -675,7 +820,7 @@
 .blk-kv[data-layout='grid'] {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(22%, 1fr));
-  gap: 14px 16px;
+  gap: 12px 16px;
 }
 
 .blk-kv[data-layout='grid'] .blk-kv-row {
@@ -688,7 +833,7 @@
 
 .blk-kv[data-layout='grid'] .blk-kv-k {
   min-width: 0;
-  font-size: 12px;
+  font-size: var(--blk-fs-label, 12px);
   /* 标签是「这个数是什么」，不是装饰（审计 §2.2 ②）：--ink-3 在浅色只有 5.07:1、
      余量 0.57；--ink-2 是 7.09 / 8.79:1。逐行 KeyValue 保持 --ink-3（那是属性表，密度优先）。 */
   color: var(--ink-2);
@@ -738,13 +883,14 @@
 .blk-field {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
 }
 
 .blk-field-label {
   font-family: var(--font-ui);
-  font-size: 12px;
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
   font-weight: 600;
   color: var(--ink-2);
   cursor: default;
@@ -754,17 +900,17 @@
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
-  padding: 8px 10px;
-  border: 1px solid var(--ink-line-2);
-  border-radius: var(--radius);
+  padding: 8px 12px;
+  border: 1px solid var(--blk-ctl-line, color-mix(in srgb, var(--ink-3) 82%, var(--paper-2)));
+  border-radius: var(--blk-r-row, 8px);
   background: var(--paper-3);
   color: var(--ink);
   font-family: var(--font-ui);
-  font-size: 13px;
-  line-height: 1.4;
+  font-size: var(--blk-fs-ctl, 13.5px);
+  line-height: var(--blk-lh-ctl, 1.45);
   transition:
-    border-color 140ms var(--ease),
-    background-color 140ms var(--ease);
+    border-color var(--t-hover, 140ms) var(--ease),
+    background-color var(--t-hover, 140ms) var(--ease);
 }
 
 .blk-input::placeholder {
@@ -775,7 +921,15 @@
   border-color: var(--ink-3);
 }
 
-.blk-input:focus-visible,
+.blk-input:active:not(:disabled) {
+  border-color: var(--ink-2);
+}
+
+.blk-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
 .blk-check-input:focus-visible,
 .blk-radio-input:focus-visible,
 .blk-btn:focus-visible,
@@ -785,13 +939,18 @@
   outline-offset: 2px;
 }
 
-.blk-input:disabled,
+/* disabled 一律不用 opacity（浅色实测 3.94/2.92/3.27 < 4.5，v2 §D）：改 ink-3 + 中性边。 */
+.blk-input:disabled {
+  cursor: not-allowed;
+  color: var(--ink-3);
+  border-color: var(--ink-line);
+  background: var(--paper-3);
+}
 .blk-check-input:disabled,
 .blk-radio-input:disabled,
 .blk-btn:disabled,
 .blk-switch:disabled {
   cursor: not-allowed;
-  opacity: 0.55;
 }
 
 .blk-textarea {
@@ -814,28 +973,34 @@
 
 /* ── Button ────────────────────────────────────────────────────────────────── */
 .blk-btn {
-  padding: 7px 14px;
-  border: 1px solid var(--ink-line-2);
-  border-radius: var(--radius);
-  background: var(--paper-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--blk-ctl-line, color-mix(in srgb, var(--ink-3) 82%, var(--paper-2)));
+  border-radius: var(--blk-r-row, 8px);
+  background: transparent;
   color: var(--ink);
   font-family: var(--font-ui);
-  font-size: 13px;
+  font-size: var(--blk-fs-ctl, 13.5px);
   font-weight: 600;
-  line-height: 1.3;
+  line-height: var(--blk-lh-ctl, 1.45);
   cursor: pointer;
   transition:
-    background-color 140ms var(--ease),
-    border-color 140ms var(--ease),
-    transform 140ms var(--ease);
+    background-color var(--t-hover, 140ms) var(--ease),
+    border-color var(--t-hover, 140ms) var(--ease),
+    transform var(--t-hover, 140ms) var(--ease);
 }
 
 .blk-btn:hover:not(:disabled) {
   border-color: var(--ink-3);
-  background: var(--paper-2);
+  background: var(--paper-3);
 }
 
 .blk-btn:active:not(:disabled) {
+  border-color: var(--ink-2);
+  background: var(--paper-3);
   transform: translateY(1px);
 }
 
@@ -847,23 +1012,35 @@
 }
 
 .blk-btn[data-variant='primary']:hover:not(:disabled) {
+  border-color: transparent;
   background: var(--accent-hover);
 }
 
+.blk-btn[data-variant='primary']:active:not(:disabled) {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--accent-solid) 88%, #000);
+}
+
+/* 危险动作（同 .w-btn.danger 口径）：语义色 62% 混 ink，浅色也 ≥4.5。 */
 .blk-btn[data-variant='danger'] {
-  border-color: var(--crimson);
-  background: transparent;
-  color: var(--crimson);
+  border-color: color-mix(in srgb, var(--crimson) 62%, var(--ink));
+  background: color-mix(in srgb, var(--crimson) 10%, var(--blk-card-bg, var(--paper-2)));
+  color: color-mix(in srgb, var(--crimson) 62%, var(--ink));
+  font-weight: 600;
 }
 
 .blk-btn[data-variant='danger']:hover:not(:disabled) {
-  background: var(--paper-3);
+  background: color-mix(in srgb, var(--crimson) 16%, var(--blk-card-bg, var(--paper-2)));
 }
 
 /* 只读面：明确「不可点」的光标（disabled 时默认是 default/not-allowed，这里统一口径）。 */
 .blk-btn:disabled {
   cursor: not-allowed;
   transform: none;
+  border-color: var(--ink-line);
+  background: transparent;
+  color: var(--ink-3);
+  font-weight: 400;
 }
 
 /* ── Checkbox / Radio / Switch ────────────────────────────────────────────── */
@@ -872,16 +1049,43 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--blk-r-row, 8px);
+  background: transparent;
   font-family: var(--font-ui);
-  font-size: 13px;
+  font-size: var(--blk-fs-ctl, 13.5px);
+  line-height: var(--blk-lh-ctl, 1.45);
   color: var(--ink);
   cursor: pointer;
+  transition:
+    background-color var(--t-hover, 140ms) var(--ease),
+    border-color var(--t-hover, 140ms) var(--ease);
+}
+
+.blk-check:hover:not(:has(input:disabled)),
+.blk-radio-opt:hover:not(:has(input:disabled)) {
+  background: var(--paper-3);
+}
+
+.blk-check:active:not(:has(input:disabled)),
+.blk-radio-opt:active:not(:has(input:disabled)) {
+  background: color-mix(in srgb, var(--ink) 6%, var(--blk-card-bg, var(--paper-2)));
+}
+
+/* selected（仅单选项的语义）：1px accent 边（不叠 inset）+ 8% accent 底 + 标签 600。 */
+.blk-radio-opt:has(.blk-radio-input:checked) {
+  border-color: var(--accent-solid);
+  background: color-mix(in srgb, var(--accent-solid) 8%, var(--blk-card-bg, var(--paper-2)));
+}
+.blk-radio-opt:has(.blk-radio-input:checked) .blk-radio-label {
+  font-weight: 600;
 }
 
 .blk-check:has(.blk-check-input:disabled),
 .blk-radio-opt:has(.blk-radio-input:disabled) {
   cursor: not-allowed;
-  opacity: 0.55;
+  color: var(--ink-3);
 }
 
 .blk-check-input,
@@ -900,7 +1104,7 @@
 .blk-radio-group {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -914,10 +1118,10 @@
 .blk-switch {
   position: relative;
   flex: 0 0 auto;
-  width: 34px;
+  width: 36px;
   height: 20px;
   padding: 0;
-  border: 1px solid var(--ink-line-2);
+  border: 1px solid var(--blk-ctl-line, color-mix(in srgb, var(--ink-3) 82%, var(--paper-2)));
   border-radius: 999px;
   background: var(--paper-3);
   cursor: pointer;
@@ -945,13 +1149,14 @@
 }
 
 .blk-switch[data-on='1'] .blk-switch-knob {
-  transform: translateX(14px);
+  transform: translateX(16px);
   background: #fff;
 }
 
 .blk-switch-label {
   font-family: var(--font-ui);
-  font-size: 13px;
+  font-size: var(--blk-fs-ctl, 13.5px);
+  line-height: var(--blk-lh-ctl, 1.45);
   color: var(--ink);
 }
 
@@ -965,7 +1170,9 @@
 
 .blk-slider-out {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: var(--blk-fs-ctl, 13.5px);
+  line-height: var(--blk-lh-ctl, 1.45);
+  font-variant-numeric: tabular-nums;
   color: var(--ink);
 }
 
@@ -986,19 +1193,21 @@
  * 只在流式态出现；落定后由终态渲染整棵树，这块骨架随之消失。 */
 .blk-skeleton {
   margin-top: 8px;
-  padding: 12px 14px;
+  padding: 12px 16px;
   min-height: 56px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  background: var(--paper-2);
-  border: 1px dashed var(--ink-line);
-  border-radius: var(--radius);
+  gap: 8px;
+  background: var(--blk-card-bg, var(--paper-2));
+  border: 1px dashed var(--blk-line, var(--ink-line));
+  border-radius: var(--blk-r-card, 12px);
   color: var(--ink-3);
-  font-size: 12px;
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
 }
 
 .blk-skeleton-hint {
   color: var(--ink-3);
-  font-size: 11px;
+  font-size: var(--blk-fs-label, 12px);
+  line-height: 1.5;
 }

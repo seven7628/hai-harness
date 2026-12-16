@@ -38,7 +38,6 @@ export function WidgetActionStrip({ action, onEdit, onSend, onDiscard, disabled 
     <div className="w-strip" role="group" aria-label={t('widget.stripAria')}>
       <div className="w-strip-hd">
         <b>{t('widget.stripSource').replace('{kind}', kindLabel)}</b>
-        {action.blockId ? <span className="mono">{action.blockId}</span> : null}
         <span className="grow" />
         <span>{t('widget.stripHint')}</span>
       </div>
@@ -73,7 +72,7 @@ export function WidgetActionStrip({ action, onEdit, onSend, onDiscard, disabled 
             ? t('widget.stripEmpty')
             : action.edited
               ? t('widget.stripEditedNote')
-              : t('widget.stripSendNote')}
+              : ''}
         </span>
         <button type="button" className="w-btn" onClick={onDiscard}>
           {t('widget.discard')}

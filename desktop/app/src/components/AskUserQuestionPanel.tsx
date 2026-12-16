@@ -576,7 +576,7 @@ export default function AskUserQuestionPanel() {
                           </span>
                           {f.type === 'select' ? (
                             <select
-                              className="w-input"
+                              className="w-input w-select"
                               value={forms[it.id]?.[f.id] ?? ''}
                               onChange={(e) => setFormField(it.id, f.id, e.target.value)}
                             >
