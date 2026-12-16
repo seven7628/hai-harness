@@ -95,6 +95,11 @@ before(() => {
   // 假 HOME 自己也要有一个正常媒体文件：登记根走的是生产入口 mediaUrlForFile，
   // 它要求「工作区里至少有一份能给出 URL 的媒体」（否则这条用例测的是另一条失败分支）
   fs.writeFileSync(path.join(fakeHome, 'clip.mp4'), bytes(8))
+  // 媒体库第二根（~/.go-code/media）：一张生成的图 + 一份不该被读到的索引文件。
+  const mediaRoot = path.join(fakeHome, '.go-code', 'media')
+  fs.mkdirSync(path.join(mediaRoot, 'ab'), { recursive: true })
+  fs.writeFileSync(path.join(mediaRoot, 'ab', 'abcdef.png'), bytes(256))
+  fs.writeFileSync(path.join(mediaRoot, 'index.jsonl'), '{"sha":"TOP-SECRET-TEXT"}')
   const reg = registerWorkspace(root)
   if (!reg.ok) throw new Error(`登记工作区失败: ${reg.error}`)
 })
@@ -494,6 +499,37 @@ test('registerMediaProtocol：Range / If-None-Match 头经 protocol.handle 透�
   assert.ok(!Buffer.from(await r403.arrayBuffer()).toString('latin1').includes('OUTSIDE-SECRET'))
 })
 
+// ——————————————————————— ④b 媒体库第二根（~/.go-code/media） ———————————————————————
+
+test('媒体库第二根：~/.go-code/media 下的 png 给 URL + 200；不需工作区', async () => {
+  const png = path.join(fakeHome, '.go-code', 'media', 'ab', 'abcdef.png')
+  // workspace 传空：生成物不属于任何工作区 —— 这条路径必须能走通
+  const got = mediaUrlForFile(png, '', isKnownWorkspace)
+  assert.equal(got.ok, true, `应当给 URL: ${got.error}`)
+  assert.ok(got.url?.startsWith('hai-media://local/'))
+  const r = await call(got.url as string)
+  assert.equal(r.status, 200)
+  assert.equal(r.headers['content-type'], 'image/png')
+  assert.equal(r.body.length, 256)
+})
+
+test('媒体库第二根：index.jsonl 403（扩展名不在白名单）；../ 穿越 403', async () => {
+  const idx = path.join(fakeHome, '.go-code', 'media', 'index.jsonl')
+  assert.equal(mediaUrlForFile(idx, '', isKnownWorkspace).ok, false)
+  const r = await rawCall('/' + idx.slice(1))
+  assert.equal(r.status, 403)
+  const traversal = path.join(fakeHome, '.go-code', 'media', 'ab', '..', '..', 'sessions', 'x.json')
+  const t = await rawCall('/' + traversal.slice(1))
+  assert.equal(t.status, 403)
+})
+
+test('媒体库第二根：软链指向媒体库外 → 403（realpath 后比较）', async () => {
+  const link = path.join(fakeHome, '.go-code', 'media', 'ab', 'escape.png')
+  fs.symlinkSync(path.join(root, 'notes.txt'), link)
+  const r = await rawCall('/' + link.slice(1))
+  assert.equal(r.status, 403)
+})
+
 // ——————————————————————— ⑤ 与前端/Go 清单不漂移 ———————————————————————
 
 test('协议白名单 ⇄ 前端媒体扩展名清单：两边必须是同一批（否则「能渲染但 403」或「能播但没渲染器」）', () => {
@@ -512,5 +548,15 @@ test('协议白名单 ⇄ Go 的编解码矩阵：扩展名集合必须逐字相
     for (const q of m[1].matchAll(/"([^"]+)"/g)) goExts.add(q[1])
   }
   assert.ok(goExts.size >= 15, `没从 media_matrix.go 抠出扩展名（抓取规则与表形态不一致）：${[...goExts]}`)
-  assert.deepEqual([...goExts].sort(), Object.keys(MEDIA_MIMES).sort(), 'Go 矩阵与协议白名单的扩展名集合不一致')
+  // Go 矩阵只管音视频直放（video/audio）；图像（2026-12-10 起）是另一族：
+  // 它们不需要编解码判定，只要「能取到字节」。所以比的是音视频子集。
+  const protoAV = Object.keys(MEDIA_MIMES).filter((e) => !MEDIA_MIMES[e].startsWith('image/')).sort()
+  assert.deepEqual([...goExts].sort(), protoAV, 'Go 矩阵与协议白名单的音视频扩展名集合不一致')
+})
+
+test('图像白名单：生成物（png/jpeg/webp/gif）与 core.MediaExt 同源', () => {
+  const imageExts = Object.keys(MEDIA_MIMES).filter((e) => MEDIA_MIMES[e].startsWith('image/')).sort()
+  assert.deepEqual(imageExts, ['gif', 'jpeg', 'jpg', 'png', 'webp'])
+  for (const ext of imageExts) assert.equal(isMediaExt(`x.${ext}`), true)
+  assert.equal(mimeOfMediaPath('a.PNG'), 'image/png')
 })

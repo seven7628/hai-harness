@@ -136,3 +136,64 @@ func ImageSinkFrom(ctx context.Context) *ImageSink {
 	s, _ := ctx.Value(imageSinkKey{}).(*ImageSink)
 	return s
 }
+
+// MediaSink 单次工具调用的**媒体**收集槽（**每次调用独立**，见 WithMediaSink）。
+//
+// 与 ImageSink 的分界（2026-12-10 图像输出）：
+//   - ImageSink 收**内联 data URL** 的图片（read_file 读图 / 截图 / MCP image），走
+//     既有 ToolResult.Blocks → ToolResponse.Images 路径；
+//   - MediaSink 收**带 MediaRef 的媒体块**（image_gen 生成的图）：字节在 media.Store
+//     里，块里只有 Ref + Placeholder + Wire。事件（ToolResponse.Media）与 checkpoint
+//     都只带引用 —— 一张图不再在磁盘上留四份副本（见 core/media.go 的注释）。
+//
+// 同为 ctx 槽而不是工具实例字段：工具实例在注册表里共享、并行调用会串味
+// （同 ImageSink 注释的理由）。
+type MediaSink struct {
+	mu    sync.Mutex
+	media []core.Content
+}
+
+// Add 收集媒体块（工具在 Call 内调用；并发安全）。只收带 Ref 的媒体块：
+// 没有 Ref 的块不是本槽的职责（那是 ImageSink 的 inline 图片）。
+func (s *MediaSink) Add(blocks ...core.Content) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range blocks {
+		if core.IsMediaType(c.Type) && c.Ref != nil {
+			s.media = append(s.media, c)
+		}
+	}
+}
+
+// Media 已收集的媒体块（engine 在 Call 返回后读取）。
+func (s *MediaSink) Media() []core.Content {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.media
+}
+
+type mediaSinkKey struct{}
+
+// WithMediaSink 为一次工具调用注入媒体收集槽（engine 在 Call 前调用）。
+func WithMediaSink(ctx context.Context, s *MediaSink) context.Context {
+	return context.WithValue(ctx, mediaSinkKey{}, s)
+}
+
+// MediaSinkFrom 取出本次调用的媒体收集槽；未注入（工具被直接调用/单测）返回 nil。
+// 工具侧用法：
+//
+//	if sink := tools.MediaSinkFrom(ctx); sink != nil {
+//	    sink.Add(core.Content{Type: ref.Kind, Ref: &ref, MimeType: ref.Mime, Placeholder: ..., Wire: core.WireInline})
+//	}
+//
+// nil 安全（Add/Media 都是 nil-receiver 安全）——工具不必判空即可调用。
+func MediaSinkFrom(ctx context.Context) *MediaSink {
+	s, _ := ctx.Value(mediaSinkKey{}).(*MediaSink)
+	return s
+}

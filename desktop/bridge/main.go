@@ -576,6 +576,10 @@ func isStreamingChunkType(t events.EventType) bool {
 	// 按「命令跑了多久」线性膨胀（一条 10 分钟的命令 ≈ 2400 帧）。
 	case events.ToolOutputType:
 		return true
+	// 媒体预览帧（llm_media_preview）：展示层增量，终图由 llm_media_end 携带引用。
+	// 与 chunk 同一条纪律 —— 一次 3 帧的生成不该往事件日志里落几百 KB 的 data URL。
+	case events.MediaPreviewType:
+		return true
 	}
 	return false
 }
@@ -4296,6 +4300,24 @@ func (m *manager) dispatch(c command) {
 		}
 		m.resp(c, true, "", map[string]any{"presets": out, "models_cost": modelsCost})
 
+	case "media_path": // 媒体引用（sha）→ 磁盘绝对路径（渲染层据此向主进程要 hai-media:// URL）
+		sha := strings.TrimSpace(str(c.Payload, "sha"))
+		if sha == "" {
+			m.resp(c, false, "sha 为空", nil)
+			return
+		}
+		st := sharedMediaStore()
+		if st == nil {
+			m.respCode(c, false, "媒体库不可用", "media_unsupported", nil)
+			return
+		}
+		p, err := st.Path(sha)
+		if err != nil {
+			m.respCode(c, false, err.Error(), "media_missing", nil)
+			return
+		}
+		m.resp(c, true, "", map[string]any{"path": p})
+
 	case "file_preview":
 		path := str(c.Payload, "path")
 		if path == "" {
@@ -6883,6 +6905,9 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		// 放在 newSessionEngine 之后是为了不改那条 20 参数的签名 —— 工具需要的是宿主能力
 		// （缓存/信号量/受管运行时），不是引擎装配的一部分。
 		m.registerOfficeTools(eng, ws.path)
+		// 图像生成工具（2026-12-10）：后端没配（无可生图模型 / 无 ComfyUI）则不注册 ——
+		// 注册一个注定 media_unsupported 的工具只白耗模型轮次。
+		m.registerImageGenTool(eng)
 		// UI 快照查询工具（PR-12）：**无条件**注册 —— 渲染层没连上时它回答
 		// {ok:false, reason:"no_snapshot"}，那是状态而不是失败（见 ui_tools.go）。
 		m.registerUITools(eng)
@@ -6922,6 +6947,13 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		agents.WithContextWindow(m.provCfg.windowForIn(prov, model)),
 		agents.WithSystemPrompt(sysPrompt),
 	}
+	if st := sharedMediaStore(); st != nil {
+		opts = append(opts, agents.WithMediaStore(st))
+	}
+	// 图像输出门控（会话级）：模型声明/推测可生图时，Requests 带 hosted image_generation
+	// （Responses 路径）；chat 协议由 image_gen 工具承担，Output 不影响它的请求。
+	// 会话中途换模型会重建 loop —— 那时 Output 随之改变（前缀边界由 divider 明示）。
+	opts = append(opts, agents.WithImageOutput(m.provCfg.modelOutputsImage(prov, model)))
 	// C7：易失可调项（postToolNudge / goalAlignmentRounds / 压缩阈值）——装配点只经该值
 	// 类型生成选项，装配断言（assembly_wiring_test.go）钉住「机制不会被悄悄关掉」；
 	// 三者各自的失效史与理由见 codeAgentTuning。

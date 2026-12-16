@@ -158,6 +158,14 @@ type ToolResponse struct {
 	// UI 直显（data URL 当 <img src>）与恢复重放——宿主可忽略不渲染。
 	Images []core.Content `json:"images,omitempty"`
 
+	// Media 本次结果携带的**媒体引用块**（image_gen 等经 tools.MediaSink 产出；
+	// 块里只有 MediaRef + Placeholder + Wire，**没有字节**——字节在 media.Store）。
+	//
+	// 与 Images 并列而不是复用：Images 是内联 data URL（旧路径，字节随事件落盘），
+	// Media 是引用（新路径，事件/checkpoint 只带 sha）。消费方按此渲染生成结果，
+	// 或在恢复时按 ref 向 media.Store 解析路径（`hai-media://`）。
+	Media []core.Content `json:"media,omitempty"`
+
 	// Usage 本次执行的用量（子 agent 类工具回传子运行用量，含成本）。
 	// 后台任务（promoted 工具 / 异步子 agent）另经 TaskEnd.Usage 与
 	// TaskResultDelivered.Usage 回传——同源 Usage，宿主可按可用通道取其一。

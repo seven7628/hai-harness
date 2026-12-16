@@ -49,13 +49,29 @@ func mediaOnlyRound(ref core.MediaRef, img []byte) func(func(provider.StreamEven
 	}
 }
 
-// memMediaStore 内存版媒体库（只算 sha + 构造引用，不落盘）。
-type memMediaStore struct{ puts int }
+// memMediaStore 内存版媒体库（只算 sha + 构造引用，不落盘；Read 按 sha 取回内存字节）。
+type memMediaStore struct {
+	puts int
+	data map[string][]byte
+}
 
 func (m *memMediaStore) Put(_ context.Context, data []byte, mime, alt string, _ *core.MediaOrigin) (core.MediaRef, error) {
 	m.puts++
 	sum := sha256.Sum256(data)
-	return core.NewMediaRef(hex.EncodeToString(sum[:]), mime, int64(len(data)), alt)
+	sha := hex.EncodeToString(sum[:])
+	if m.data == nil {
+		m.data = map[string][]byte{}
+	}
+	cp := append([]byte(nil), data...)
+	m.data[sha] = cp
+	return core.NewMediaRef(sha, mime, int64(len(data)), alt)
+}
+
+func (m *memMediaStore) Read(sha string) ([]byte, error) {
+	if b, ok := m.data[sha]; ok {
+		return b, nil
+	}
+	return nil, core.ErrMediaMissing
 }
 
 func testMediaRef(t *testing.T) core.MediaRef {

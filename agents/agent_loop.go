@@ -27,10 +27,14 @@ import (
 )
 
 // Config 是 AgentLoop 的不可变配置，创建时经 Option 构建，跨多次 Run 复用。
-// MediaStore 媒体落盘接口（*media.Store 满足）。nil = 媒体输出不可用：
+// MediaStore 媒体库接口（*media.Store 满足）。nil = 媒体输出不可用：
 // 收到终图时如实报 media_unsupported，**不静默丢图**。
+//
+// Read 是请求组装侧用的（Wire=inline 的块要把字节读出来发出去，见
+// agents/media_wire.go）；Put 是终图落盘侧用的。
 type MediaStore interface {
 	Put(ctx context.Context, data []byte, mime, alt string, origin *core.MediaOrigin) (core.MediaRef, error)
+	Read(sha string) ([]byte, error)
 }
 
 type Config struct {
@@ -55,6 +59,12 @@ type Config struct {
 	// SessionID 会话稳定标识（2026-09 新增）：Responses prompt cache key + session affinity
 	// 头用（对齐 pi options.sessionId）。空 = 不启用。bridge 装配时 WithSessionID 注入。
 	SessionID string
+
+	// ImageOutput 本会话模型声明了图像输出（ModelInfo.Outputs 含 "image"）。
+	// bridge 装配时按当前模型定一次（会话级 —— hosted tool 属于 tools 缓存段，
+	// 会话中途改它 = 整段前缀失效，见设计文档 §4.2/§5.9 第 4 条）。
+	// true 时每次请求带 Output（Responses 翻译成 tools:[{type:"image_generation"}]）。
+	ImageOutput bool
 
 	// ProviderName 本 loop 绑定的 provider 名（价表/模型元数据 Lookup 用）。bridge
 	// 装配时 WithProviderName 注入；空 = StreamRequest.Provider 缺省 → 注册表按模型名
@@ -232,6 +242,12 @@ func WithRetainReasoning(b bool) Option {
 // WithSessionID 注入会话稳定标识（Responses prompt cache key + session affinity 头）。
 func WithSessionID(sid string) Option {
 	return func(c *Config) { c.SessionID = sid }
+}
+
+// WithImageOutput 声明本会话模型支持图像输出（按 outputs 门控；会话级固定）。
+// 会话中途开关 hosted tool = 改 tools 缓存段 = 整段前缀失效（设计文档 §5.9 第 4 条）。
+func WithImageOutput(on bool) Option {
+	return func(c *Config) { c.ImageOutput = on }
 }
 
 // WithProviderName 绑定本 loop 的 provider 名（价表/模型元数据 Lookup 用）。
@@ -1930,6 +1946,20 @@ type roundResult struct {
 	firstDeltaAt time.Time
 }
 
+// mediaOutputRequest 本会话的媒体输出请求；模型未声明图像输出 → nil。
+//
+// PartialImages=2：让 Responses 回两帧预览（「预览 k/N」的真实数据源）。
+// 它是 hosted tool 声明的一部分、属于 tools 缓存段 —— 会话级固定，不随轮次变。
+func (a *AgentLoop) mediaOutputRequest() *provider.MediaOutputRequest {
+	if !a.cfg.ImageOutput {
+		return nil
+	}
+	return &provider.MediaOutputRequest{
+		Modalities: []string{"text", "image"},
+		Image:      &provider.ImageOutRequest{PartialImages: 2},
+	}
+}
+
 // assistantBlocks 把一轮的文本 + 媒体变成内容块。
 //
 // 媒体块在这里**定型**（这是缓存不变量的落点）：
@@ -2199,6 +2229,13 @@ func (a *AgentLoop) streamOnce(ac *AgentContext, r *roundResult) (bool, error) {
 		requestMessages = append(requestMessages, core.Message{Role: core.User, Content: []core.Content{{Type: core.ContentTypeText, Content: prompt.PostToolContinueNudge}}})
 	}
 	ac.est.beginRequest(len(requestMessages)) // 压缩预估锚点：本次请求对应的消息数
+	// 媒体 wire 形态展开（§5.4）：带 Ref 的块按出生时冻结的 Wire 展开成线上形态
+	// （inline → 从媒体库读字节发出去；ref → 只发占位符）。无 Ref 的消息不复制。
+	// 读不到字节 = media_missing 硬失败（永久，不重试）—— 不发一个「图不在」的请求。
+	wireMessages, err := a.materializeMediaForRequest(requestMessages)
+	if err != nil {
+		return false, err
+	}
 	req := &provider.StreamRequest{
 		Model:    a.currentModel(),
 		Provider: a.cfg.ProviderName,
@@ -2211,14 +2248,17 @@ func (a *AgentLoop) streamOnce(ac *AgentContext, r *roundResult) (bool, error) {
 			RetainReasoning: a.cfg.RetainReasoning,
 		},
 		SessionID: a.cfg.SessionID, // Responses prompt cache key + session affinity（空 = 不启用）
-		Messages:  requestMessages,
+		Messages:  wireMessages,
+		// 图像输出（本会话模型声明可生图时）：Responses 翻译成 tools:[{type:"image_generation"}]。
+		// Output=nil 时请求字节与今天逐字节相同（golden 单测钉在 provider/responses）。
+		Output: a.mediaOutputRequest(),
 		// schema 装配带上 cwd 分区键：工具**执行**时按它取本调用方的 cwd。
 		// 描述层不得输出 cwd（tools 是缓存第一段，动态 schema = 整段前缀失效）；
 		// 当前目录由工具结果里的 cd 回执承载。
 		Tools: a.frozenToolSchemas(streamCtx, ac),
 	}
 
-	err := a.cfg.Provider.Stream(streamCtx, req, func(e provider.StreamEvent) error {
+	err = a.cfg.Provider.Stream(streamCtx, req, func(e provider.StreamEvent) error {
 		// 首字到达：解除看门狗（幂等，可重复 Stop）。此后本次尝试不再受首字预算约束 ——
 		// 长 reasoning / 大文档生成跑到数分钟也不会被切（策略边界只到「首个事件」）。
 		if !gotFirstEvent {

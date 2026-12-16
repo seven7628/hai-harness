@@ -307,6 +307,9 @@ func (m *manager) hubLoopOptions(ws *workspaceRuntime, sid string, spec *hubSess
 	if spec.MemoryInjection != "" {
 		opts = append(opts, agents.WithMemoryInjection(spec.MemoryInjection)) // L4：记忆索引
 	}
+	if st := sharedMediaStore(); st != nil {
+		opts = append(opts, agents.WithMediaStore(st))
+	}
 	if temperature, topP := m.provCfg.samplingDefaultsFor(p.Provider); temperature != nil && topP != nil {
 		opts = append(opts, agents.WithTemperature(*temperature), agents.WithTopP(*topP))
 	}

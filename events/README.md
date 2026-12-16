@@ -19,6 +19,14 @@
 - llm_end
 - agent_end
 
+#### 媒体输出（图像，2026-12-10）
+
+- llm_media_start —— 一张图开始生成（最早可观测点发出；事件即首字，避免首字超时重试）
+- llm_media_preview —— 预览帧（第 k 帧，替换语义；**不落盘**，是展示层增量）
+- llm_media_end —— 终态：completed 时只有引用（core.MediaRef），失败带 error_code 分类码
+
+存储永远是 sha 引用（MediaRef），wire 形态（inline/ref）在消息出生时冻结（core.Content.Wire）。
+
 #### 其他类型(待补充)
 
 

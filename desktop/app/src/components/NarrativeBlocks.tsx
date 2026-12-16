@@ -13,7 +13,7 @@
 
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useAppStore } from '../store/useAppStore'
-import type { CompressionInfo, Diff, QueuedContent, ToolErrorInfo, TodoItem, UsageAgg } from '../store/useAppStore'
+import type { CompressionInfo, Diff, MediaRefView, QueuedContent, ToolErrorInfo, TodoItem, UsageAgg } from '../store/useAppStore'
 import { Markdown } from './markdown'
 import { Bot, CheckList, FileIcon, PencilIcon, PlayIcon, PlugIcon, SearchIcon, TerminalIcon } from './icons'
 import { fmtUsd, UsageChip, UnifiedDiff } from './ui'
@@ -37,6 +37,7 @@ import { ToolBatchProgress } from './runtime/ToolBatchProgress'
 import { splitOutput } from '../lib/logLines'
 import { useT } from '../i18n'
 import { RenderUiPanel } from './blocks/RenderUiPanel'
+import { MediaGroup } from './runtime/blocks/MediaCard'
 
 /** 工具行渲染的统一数据：主对话 MsgBlock.tool 与子 agent AgentItem.tool 的共同子集。
  *  「出错」两边表达不同（MsgBlock 用 isError，AgentItem 用 status==='error'），
@@ -51,6 +52,8 @@ export interface ToolRowData {
   errorInfo?: ToolErrorInfo
   diff?: Diff
   images?: QueuedContent[]
+  // 工具产出的媒体引用（image_gen 等；ToolResponse.Media）：只带 sha，渲染时解析 URL
+  media?: MediaRefView[]
   durMs?: number
   startedAt?: number
   taskId?: string
@@ -516,6 +519,16 @@ export const ToolRow = memo(function ToolRow({ b, host = 'main' }: { b: ToolRowD
                 : <div className="tool-diff-empty">{t('tool.noTextDiff')}</div>}
             </div>
           )}
+        </div>
+      )}
+      {/* 工具产出的媒体（image_gen 等）：不折叠、直接可见 —— 图的全部价值就是被看到，
+          藏在「展开参数/结果」里等于没生成。点缩略图开灯箱。 */}
+      {b.media && b.media.length > 0 && (
+        <div className="tool-media">
+          <MediaGroup
+            blocks={b.media.map((m, i) => ({ kind: 'media' as const, id: -(i + 1), part: i, ref: m, status: 'done' as const, startedAt: 0 }))}
+            workspace={useAppStore.getState().workspace}
+          />
         </div>
       )}
       {open && (

@@ -19,6 +19,7 @@ import { batchLine, isDispatchTool } from './runtime/turn/batch'
 import { BatchGroup } from './runtime/turn/BatchGroup'
 import { Ledger } from './runtime/turn/Ledger'
 import { UserBlock } from './runtime/blocks/UserBlock'
+import { MediaCard, MediaGroup } from './runtime/blocks/MediaCard'
 import { Lane } from './runtime/lane/Lane'
 import { nestCards } from '../lib/nestedCards'
 import { LivePanel } from './runtime/turn/LivePanel'
@@ -1221,6 +1222,11 @@ export default function Narrative({ viewSid, source, header, footer, density: de
     }
     if (b.kind === 'user') return <UserBlock key={b.id} b={b} />
 
+    // 模型产出的图像（2026-12-10）：不是 Markdown 正文的一部分 —— 它是「一轮的产出」。
+    // 生成中画骨架/预览帧 + 进度；终图画卡片 + 灯箱。同一次生成的多张在 groupBlocks
+    // 里并成网格（MediaGroup）。
+    if (b.kind === 'media') return <MediaCard key={b.id} b={b} workspace={workspace} />
+
     if (b.kind === 'agent') return <AgentTaskCard key={b.id} b={b} />
     // 本轮产出汇总（AgentEnd.Artifacts）：对话页尾部的「本次产出」卡片。
     // 位于本轮最终回复之后（AgentEnd 到达时追加），与截图里的 artifact 卡片同位置。
@@ -1333,6 +1339,16 @@ export default function Narrative({ viewSid, source, header, footer, density: de
             {...(activeSessionId ? { widgetSessionId: activeSessionId } : {})}
           />,
         )
+        continue
+      }
+      if (b.kind === 'media') {
+        // 同一次生成的连续图像块并成网格（2 张 2 列、3-4 张 2×2）；单张原样。
+        const group: Extract<MsgBlock, { kind: 'media' }>[] = [b]
+        while (i + 1 < list.length && list[i + 1].kind === 'media') {
+          group.push(list[i + 1] as Extract<MsgBlock, { kind: 'media' }>)
+          i++
+        }
+        out.push(<MediaGroup key={'mg' + group[0].id} blocks={group} workspace={workspace} />)
         continue
       }
       if (b.kind === 'compression') {

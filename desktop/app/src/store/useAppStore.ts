@@ -7,7 +7,7 @@ import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, Provi
 import type { AnyEvent, BridgeCommand } from './events'
 // 运行位收敛诊断（BR-15）：只做有界记录，状态改写仍在 store
 import { recordRunSettle, type RunSettleSource } from './events'
-import type { CheckpointView, CheckpointNestedCall, CheckpointHostOps } from './checkpoint'
+import type { CheckpointView, CheckpointNestedCall, CheckpointHostOps, CheckpointMediaRef } from './checkpoint'
 import { shownCostDelta, shownCostFromCheckpoint } from './cost'
 import { TRACE_SPAN_TYPES } from './trace'
 // 导航丢弃判定与诊断 trace（FE-03）：stale（正常过期）/ inconsistent（身份不一致）
@@ -771,6 +771,11 @@ export interface QueuedContent {
   content: string // 文本，或图片的 URL / data URL
   mimeType?: string // image/jpeg, image/png
 }
+
+// 媒体引用：与 checkpoint 投影同一份形状（checkpoint.ts 的 CheckpointMediaRef）。
+// **没有路径**：路径会变（工作区移动 / 换机器），sha 才是身份；要 URL 时走
+// bridge 的 media_path 命令 + hai-media://（受信第二根 ~/.go-code/media）。
+export type MediaRefView = CheckpointMediaRef
 // 客户端暂存队列项（Q1 体验优化）：用户在 Agent 运行期间连发的消息先入本地暂存队列
 // （不立即推送到后端），LLM End（或空闲发送）时整队一次性 ask_batch 推送；每条消息 =
 // 一组内容块（普通文本 / 文本+图片），结构对齐服务端 Message.Content。
@@ -876,7 +881,7 @@ export type MsgBlock =
   | { kind: 'assistant'; id: number; text: string; streaming: boolean; model?: string; runId?: string; thinking: string; thinkMs?: number; ttftMs?: number; durMs?: number; agentDurMs?: number; agentEndTs?: number; thinkStart?: number; outputTokens?: number; reasoningTokens?: number; thinkingSummarized?: boolean; genMs?: number; ts?: number }
   // 工具块：nestedCalls = 编排型工具（codemode）脚本内的嵌套调用清单（外层结果自带，
   // 子调用**不生成**自己的工具块）；spillPath = 完整输出落盘路径（缺失时渲染层不显示该行）。
-  | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; status: 'running' | 'done'; taskId?: string; promoted?: boolean; process?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number }
+  | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; status: 'running' | 'done'; taskId?: string; promoted?: boolean; process?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number; media?: MediaRefView[] }
   // todos：该子 agent **自己**的待办清单（它是独立上下文，因此也是独立 TODO ——
   // 与会话级视图字段 SessionView.todos 互不相干，见 events.TodoSnapshot 的注释）。
   | { kind: 'agent'; id: number; runId: string; parentRunId?: string; parentTaskId?: string; label: string; status: AsyncTaskStatus; spawnedAt: number; taskId?: string; toolName?: string; ctxWindow?: number; durMs?: number; thinkMs?: number; usage: UsageAgg; items: AgentItem[]; todos?: TodoItem[]; itemsTrimmed?: number; historyOffset?: number; historyLoading?: boolean; historyError?: string; historyHasMore?: boolean; historyTotal?: number; taskResult?: string; taskError?: string; deliveredToMain?: boolean; retrying?: boolean; retryCount?: number; retryMax?: number; retryMessage?: string; compressing?: boolean; compressStartTs?: number; artifacts?: ArtifactItem[]; artifactsTruncated?: boolean; endKind?: string }
@@ -909,6 +914,14 @@ export type MsgBlock =
   // 本轮产出汇总（AgentEnd.Artifacts）：对话页尾部「本次产出」卡片。
   // 数据来自运行结束时的文件汇总（write_file/edit_file 落盘），不含文件内容。
   | { kind: 'artifacts'; id: number; runId?: string; items: ArtifactItem[]; truncated?: boolean }
+  // 模型产出的图像（2026-12-10）：一个 part 一块。生成中只有骨架/预览帧（previewDataUrl
+  // 只在内存里 —— 不落 checkpoint，见 Go view_reducer 的 applyMediaPreviewLocked）；
+  // 终态只存引用（ref），渲染时按 sha 向 bridge 解析路径。
+  | { kind: 'media'; id: number; runId?: string; requestId?: string; part: number; mediaKind?: string;
+      status: 'generating' | 'done' | 'failed';
+      ref?: MediaRefView;
+      previewDataUrl?: string; previewIndex?: number; previewTotal?: number; previewLast?: boolean;
+      error?: string; errorCode?: string; startedAt: number; durMs?: number; ts?: number; sizeHint?: string }
 
 // pushSignal 往叙述通道追加一行信号。**去重**：同一类事件在同一秒内重复到达
 // （bridge 会从多个 EventHandler 各转一次）不该刷出两行 —— 键 = 类型 + 关键事实。
@@ -1351,7 +1364,7 @@ export type AgentItem =
   // 完整输出落盘路径（来源与语义见 lib/codemodeNested.ts；嵌套调用自身没有工具行）。
   // todos：todo_* 工具项那一刻**该子 agent 自己**的清单快照（历史计划卡定格显示，
   // 语义与主对话工具块的 todos 同源，但归属是它自己的卡片，不是会话清单）
-  | { kind: 'tool'; toolId: string; name: string; args?: string; status: 'running' | 'done' | 'error'; result?: string; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; startedAt?: number; taskId?: string; promoted?: boolean; process?: boolean; diff?: Diff; images?: QueuedContent[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; todos?: TodoItem[]; liveTail?: string; liveSeq?: number; liveTotal?: number; runId?: string }
+  | { kind: 'tool'; toolId: string; name: string; args?: string; status: 'running' | 'done' | 'error'; result?: string; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; startedAt?: number; taskId?: string; promoted?: boolean; process?: boolean; diff?: Diff; images?: QueuedContent[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; todos?: TodoItem[]; liveTail?: string; liveSeq?: number; liveTotal?: number; runId?: string; media?: MediaRefView[] }
   // user 子运行上下文里的一条用户/模型消息（来源见 events.AgentUserMessage）。
   // 它是**转录的一部分**（子会话里能看到「我对它说了什么」），不是任务结果。
   // historyIndex = 它在子任务 journal 全量历史里的条目序号（agent_history 分页才有）：
@@ -4943,6 +4956,28 @@ function sendData(cmd: Omit<BridgeCommand, 'id'>): Promise<{ ok: boolean; error?
   })
 }
 
+// resolveMediaUrl：媒体 sha → hai-media:// URL（2026-12-10 图像输出）。
+// 两步：① bridge 的 media_path 命令拿绝对路径（media 库只认 sha）；② 主进程
+// mediaUrl 签 URL（协议只认受信根：工作区 + ~/.go-code/media 第二根）。
+// 结果按 sha 缓存（内容寻址：同一个 sha 的文件不会变）；失败不缓存（可能刚被落盘）。
+const mediaUrlCache = new Map<string, string>()
+
+export async function resolveMediaUrl(sha256: string, workspace?: string): Promise<{ ok: boolean; url?: string; path?: string; error?: string }> {
+  if (!sha256) return { ok: false, error: 'missing sha' }
+  const cached = mediaUrlCache.get(sha256)
+  if (cached) return { ok: true, url: cached }
+  const r = await sendData({ type: 'media_path', payload: { sha: sha256 } } as Omit<BridgeCommand, 'id'>)
+  if (!r.ok) return { ok: false, error: r.error || 'media_missing' }
+  const p = String((r.data as { path?: unknown } | undefined)?.path ?? '')
+  if (!p) return { ok: false, error: 'media_path returned no path' }
+  const d = bridge
+  if (!d?.mediaUrl) return { ok: false, error: 'media protocol unavailable' }
+  const u = await d.mediaUrl({ path: p, workspace: workspace ?? '' })
+  if (!u.ok || !u.url) return { ok: false, error: u.error || 'cannot open media', path: p }
+  mediaUrlCache.set(sha256, u.url)
+  return { ok: true, url: u.url, path: p }
+}
+
 // pendingRestoreAttempt：会话 → 最近一次 new_session 的 attempt 序号（陈旧响应丢弃用）。
 const pendingRestoreAttempt: Record<string, number> = {}
 // imChatReq：im_chat_list 请求 id → gateway_id（响应分发时定位群列表归属）。
@@ -5683,6 +5718,59 @@ function pickToolError(raw: Record<string, unknown>): ToolErrorInfo | undefined 
 // pickImages 事件/checkpoint 的图片内容块 → 前端 QueuedContent（UI 直显用）。
 // 返回 undefined（而非空数组）表示「无图片」—— 渲染层据此跳过图片区，也避免
 // 每次工具结束都新建一个空数组导致无谓的引用变化。
+// pickSizeHint 从 MediaStart.Origin.Params 取请求的尺寸（骨架按它定 aspect-ratio，
+// 避免出图瞬间从方块跳成宽图）。
+function pickSizeHint(origin: unknown): string | undefined {
+  if (!origin || typeof origin !== 'object') return undefined
+  const params = (origin as { params?: unknown }).params
+  if (!params || typeof params !== 'object') return undefined
+  const size = String((params as Record<string, unknown>).size ?? '')
+  return /^\d+x\d+$/.test(size) ? size : undefined
+}
+
+// pickMediaRef 事件里的 core.MediaRef 形状 → MediaRefView（校验最小字段）。
+function pickMediaRef(raw: unknown): MediaRefView | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const o = raw as Record<string, unknown>
+  const id = String(o.id ?? '')
+  const sha256 = String(o.sha256 ?? '')
+  if (!id || !sha256) return undefined
+  const originRaw = (o.origin && typeof o.origin === 'object' ? o.origin : undefined) as Record<string, unknown> | undefined
+  const origin = originRaw
+    ? {
+        source: String(originRaw.source ?? ''),
+        ...(originRaw.tool ? { tool: String(originRaw.tool) } : {}),
+        ...(originRaw.provider ? { provider: String(originRaw.provider) } : {}),
+        ...(originRaw.model ? { model: String(originRaw.model) } : {}),
+        ...(originRaw.prompt ? { prompt: String(originRaw.prompt) } : {}),
+        ...(originRaw.revised_prompt ? { revised_prompt: String(originRaw.revised_prompt) } : {}),
+        ...(originRaw.params && typeof originRaw.params === 'object' ? { params: originRaw.params as Record<string, string> } : {}),
+      }
+    : undefined
+  return {
+    id, sha256,
+    kind: String(o.kind ?? 'image'),
+    mime: String(o.mime ?? 'image/png'),
+    ...(typeof o.bytes === 'number' ? { bytes: o.bytes } : {}),
+    ...(typeof o.width === 'number' ? { width: o.width } : {}),
+    ...(typeof o.height === 'number' ? { height: o.height } : {}),
+    alt: String(o.alt ?? ''),
+    ...(origin ? { origin } : {}),
+  }
+}
+
+// pickMediaRefs 工具结果里的媒体块（core.Content[] 且带 ref）→ 引用列表。
+function pickMediaRefs(raw: unknown): MediaRefView[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: MediaRefView[] = []
+  for (const c of raw) {
+    if (!c || typeof c !== 'object') continue
+    const m = pickMediaRef((c as Record<string, unknown>).ref)
+    if (m) out.push(m)
+  }
+  return out.length ? out : undefined
+}
+
 function pickImages(imgs?: unknown): QueuedContent[] | undefined {
   if (!Array.isArray(imgs) || imgs.length === 0) return undefined
   const out: QueuedContent[] = []
@@ -7606,6 +7694,91 @@ export function dispatchEvent(raw: AnyEvent): void {
       })
       break
     }
+    case 'llm_media_start': {
+      const sid = getSid(raw, getState().activeSessionId)
+      const runId = raw.run_id ? String(raw.run_id) : undefined
+      const reqId = raw.request_id ? String(raw.request_id) : ''
+      const part = Number(raw.part ?? 0) || 0
+      const ts = evTs(raw) ?? Date.now()
+      setState((s) => {
+        const v = s.views[sid] ?? emptyView()
+        if (v.blocks.some((b) => b.kind === 'media' && (b.requestId ?? '') === reqId && b.part === part)) return s
+        const block: MsgBlock = {
+          kind: 'media', id: blockSeq++, ...(runId ? { runId } : {}), ...(reqId ? { requestId: reqId } : {}),
+          part, mediaKind: String(raw.kind || 'image'),
+          status: 'generating', previewIndex: -1,
+          ...(Number(raw.total) > 0 ? { previewTotal: Number(raw.total) } : {}),
+          ...(pickSizeHint(raw.origin) ? { sizeHint: pickSizeHint(raw.origin) } : {}),
+          startedAt: ts, ts,
+        }
+        return setView(s, sid, { ...v, blocks: [...v.blocks, block] })
+      })
+      break
+    }
+    case 'llm_media_preview': {
+      const sid = getSid(raw, getState().activeSessionId)
+      const reqId = raw.request_id ? String(raw.request_id) : ''
+      const part = Number(raw.part ?? 0) || 0
+      const index = Number(raw.index ?? 0) || 0
+      const total = Number(raw.total ?? 0) || 0
+      const dataUrl = String(raw.data || '')
+      setState((s) => {
+        const v = s.views[sid] ?? emptyView()
+        const i = v.blocks.findIndex((b) => b.kind === 'media' && (b.requestId ?? '') === reqId && b.part === part)
+        if (i < 0) return s
+        const b = v.blocks[i] as Extract<MsgBlock, { kind: 'media' }>
+        // 顺序守卫：终态之后到达的帧一律丢弃；更小的帧号不采纳（替换语义）。
+        if (b.status !== 'generating') return s
+        if (index <= (b.previewIndex ?? -1)) return s
+        const blocks = v.blocks.slice()
+        blocks[i] = {
+          ...b,
+          previewIndex: index,
+          ...(total > 0 ? { previewTotal: total } : {}),
+          ...(dataUrl ? { previewDataUrl: dataUrl } : {}),
+          previewLast: raw.last === true || undefined,
+        }
+        return setView(s, sid, { ...v, blocks })
+      })
+      break
+    }
+    case 'llm_media_end': {
+      const sid = getSid(raw, getState().activeSessionId)
+      const runId = raw.run_id ? String(raw.run_id) : undefined
+      const reqId = raw.request_id ? String(raw.request_id) : ''
+      const part = Number(raw.part ?? 0) || 0
+      const ts = evTs(raw) ?? Date.now()
+      const ref = pickMediaRef(raw.media)
+      const ok = String(raw.status || '') === 'completed' && !!ref
+      const error = String(raw.error || '')
+      const errorCode = String(raw.error_code || '')
+      setState((s) => {
+        const v = s.views[sid] ?? emptyView()
+        let i = v.blocks.findIndex((b) => b.kind === 'media' && (b.requestId ?? '') === reqId && b.part === part)
+        let base = v.blocks
+        if (i < 0) {
+          // 异常序：没有 start 直接 end —— 兜底补块（终态可见，不静默消失）
+          base = [...v.blocks, {
+            kind: 'media', id: blockSeq++, ...(runId ? { runId } : {}), ...(reqId ? { requestId: reqId } : {}),
+            part, mediaKind: 'image', status: 'generating', previewIndex: -1, startedAt: ts, ts,
+          } as MsgBlock]
+          i = base.length - 1
+        }
+        const b = base[i] as Extract<MsgBlock, { kind: 'media' }>
+        const blocks = base.slice()
+        blocks[i] = {
+          ...b,
+          status: ok ? 'done' : 'failed',
+          ...(ok && ref ? { ref } : {}),
+          previewDataUrl: undefined, previewLast: undefined,
+          ...(ok ? { error: undefined, errorCode: undefined } : { error: error || 'image generation failed', errorCode: errorCode || 'media_failed' }),
+          durMs: Math.max(0, ts - b.startedAt),
+          ts,
+        }
+        return setView(s, sid, { ...v, blocks })
+      })
+      break
+    }
     case 'llm_end': {
       const sid = getSid(raw, getState().activeSessionId)
       const ru = (raw.usage as RawUsage | undefined) || {}
@@ -8443,7 +8616,7 @@ export function dispatchEvent(raw: AnyEvent): void {
                     ...b,
                     items: b.items.map((it) =>
                       it.kind === 'tool' && it.toolId === toolId
-                        ? { ...it, status: ((it.promoted && it.process) ? 'running' : (raw.is_error ? 'error' : 'done')) as Extract<AgentItem, { kind: 'tool' }>['status'], result: toolResult, errorInfo, durMs, diff: raw.diff ? pickDiff(raw.diff) : undefined, images: pickImages(raw.images), ...(callUsage ? { usage: callUsage } : {}), ...(nestedCalls ? { nestedCalls } : {}), ...(spillPath ? { spillPath } : {}), ...(hostOps ? { hostOps } : {}), ...(Array.isArray(raw.todos) ? { todos: raw.todos as TodoItem[] } : {}) }
+                        ? { ...it, status: ((it.promoted && it.process) ? 'running' : (raw.is_error ? 'error' : 'done')) as Extract<AgentItem, { kind: 'tool' }>['status'], result: toolResult, errorInfo, durMs, diff: raw.diff ? pickDiff(raw.diff) : undefined, images: pickImages(raw.images), ...(pickMediaRefs(raw.media) ? { media: pickMediaRefs(raw.media) } : {}), ...(callUsage ? { usage: callUsage } : {}), ...(nestedCalls ? { nestedCalls } : {}), ...(spillPath ? { spillPath } : {}), ...(hostOps ? { hostOps } : {}), ...(Array.isArray(raw.todos) ? { todos: raw.todos as TodoItem[] } : {}) }
                         : it,
                     ),
                     // todo_* 调用：把**该子 agent 自己**的清单滚动到卡片上（计划卡与
@@ -8481,6 +8654,7 @@ export function dispatchEvent(raw: AnyEvent): void {
                   result: toolResult,
                   diff: raw.diff ? pickDiff(raw.diff) : undefined,
                   images: pickImages(raw.images),
+                  ...(pickMediaRefs(raw.media) ? { media: pickMediaRefs(raw.media) } : {}),
                   isError: Boolean(raw.is_error),
                   errorInfo,
                   durMs,
@@ -8499,6 +8673,7 @@ export function dispatchEvent(raw: AnyEvent): void {
                 result: toolResult,
                 diff: raw.diff ? pickDiff(raw.diff) : undefined,
                 images: pickImages(raw.images),
+                ...(pickMediaRefs(raw.media) ? { media: pickMediaRefs(raw.media) } : {}),
                 isError: Boolean(raw.is_error),
                 errorInfo,
                 durMs,
@@ -10432,6 +10607,7 @@ function cpAgentItem(it: {
   dur_ms?: number; started_at?: number; task_id?: string; process?: boolean
   diff?: { path: string; added: number; removed: number; unified?: string; truncated?: boolean }
   images?: { type: string; content: string; mime_type?: string }[]
+  media?: CheckpointMediaRef[]
   before?: number; after?: number; ctx_tokens?: number; reason?: string; model?: string; summary?: string
   usage?: { input?: number; output?: number; cache_read?: number; cacheRead?: number; cache_write?: number; cacheWrite?: number; cache_write_1h?: number; cacheWrite1h?: number; reasoning?: number; cost_usd?: number; costUsd?: number }
   error?: string; aborted?: boolean; active?: boolean; analysis?: string
@@ -10461,6 +10637,7 @@ function cpAgentItem(it: {
     return {
       kind: 'tool', toolId: it.tool_id ?? '', name: it.name ?? '', args: it.args,
       images: pickImages(it.images),
+      ...(pickMediaRefs(it.media) ? { media: pickMediaRefs(it.media) } : {}),
       status: it.status === 'error' ? 'error' : it.status === 'running' ? 'running' : 'done',
       result: it.result, errorInfo: cpToolError(it.error_info), durMs: it.dur_ms,
       ...(it.started_at != null ? { startedAt: it.started_at } : {}),
@@ -10555,6 +10732,7 @@ function checkpointToView(cp: CheckpointView): SessionView {
           ...(b.request_id ? { requestId: b.request_id } : {}),
           result: b.result, diff: b.diff ? cpDiff(b.diff) : undefined,
           images: pickImages(b.images), isError: b.is_error === true,
+          ...(pickMediaRefs(b.media) ? { media: pickMediaRefs(b.media) } : {}),
           errorInfo: cpToolError(b.error_info), durMs: b.dur_ms,
           status: b.status === 'running' ? 'running' : 'done',
           ...(b.task_id ? { taskId: b.task_id } : {}),
@@ -10572,6 +10750,27 @@ function checkpointToView(cp: CheckpointView): SessionView {
           // spill 路径是**文本里的事实**（它本身没进 checkpoint schema）：从结果原文提取，
           // 旧会话重放同样有效；取不到就不显示那一行。
           ...(cpSpill ? { spillPath: cpSpill } : {}),
+        })
+        break
+      }
+      case 'media': {
+        const ref = pickMediaRef(b.media_ref)
+        const done = (b.status ?? '') === 'done' && !!ref
+        blocks.push({
+          kind: 'media', id: b.id,
+          ...(b.run_id ? { runId: b.run_id } : {}),
+          ...(b.request_id ? { requestId: b.request_id } : {}),
+          part: b.media_part ?? 0,
+          mediaKind: b.media_kind ?? 'image',
+          // 恢复时：生成中/失败都是失败态（Go NormalizeForRestore 已收敛；旧 checkpoint 兜底）
+          status: done ? 'done' : 'failed',
+          ...(done && ref ? { ref } : {}),
+          ...(b.media_preview_index != null && b.media_preview_index >= 0 ? { previewIndex: b.media_preview_index } : {}),
+          ...(b.media_preview_total ? { previewTotal: b.media_preview_total } : {}),
+          ...(done ? {} : { error: b.media_error || 'image generation failed', errorCode: b.media_error_code || 'media_failed' }),
+          startedAt: b.started_at ?? b.ts ?? Date.now(),
+          ...(b.dur_ms != null ? { durMs: b.dur_ms } : {}),
+          ...(b.ts != null ? { ts: b.ts } : {}),
         })
         break
       }

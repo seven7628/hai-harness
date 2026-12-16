@@ -176,12 +176,32 @@ type Block struct {
 	// Images 工具结果携带的图片内容块（read_file 读图 / 截图 / MCP image）：
 	// 随 tool_run_end 事件到达，checkpoint 落盘 → 恢复时 UI 仍能展示「模型看过的图」
 	//（data URL 直显；不参与 LLM 上下文——那是 AgentLoop 侧的 ToolResult.Blocks）。
-	Images    []Content `json:"images,omitempty"`
-	Model     string    `json:"model,omitempty"`
-	RunID     string    `json:"run_id,omitempty"`
-	RequestID string    `json:"request_id,omitempty"`
-	Ts        int64     `json:"ts,omitempty"` // 事件时间戳（unix ms；缺失回退接收时刻）
-	Tone      string    `json:"tone,omitempty"`
+	Images []Content `json:"images,omitempty"`
+	// Media 工具结果携带的媒体引用（ToolResponse.Media：image_gen 等）。
+	// 与 Images 并列：Images 是内联 data URL（旧路径），Media 只有 sha 引用（字节在 media.Store）。
+	Media []MediaRefView `json:"media,omitempty"`
+
+	// —— media 块（kind=media，模型图像输出）——
+	// MediaKind 媒体类型（本阶段恒 image）
+	MediaKind string `json:"media_kind,omitempty"`
+	// MediaPart 本轮内序号（0 起；一次响应可多张）
+	MediaPart int `json:"media_part,omitempty"`
+	// MediaRef 终图引用（done 时非空）——字节在 media.Store，checkpoint 只存引用
+	MediaRef *MediaRefView `json:"media_ref,omitempty"`
+	// MediaPreviewIndex 已收到的最大预览帧序号（-1 = 还没收到帧）；**不存 data URL**
+	//（预览帧是展示层增量，只活在内存与事件里；落盘会让 sidecar 写放大大 150-275×）。
+	MediaPreviewIndex int `json:"media_preview_index,omitempty"`
+	// MediaPreviewTotal 声明的预览帧总数（0 = 不知道 → UI 不画百分比）
+	MediaPreviewTotal int `json:"media_preview_total,omitempty"`
+	// MediaError / MediaErrorCode 失败面（media_refused / media_quota / media_timeout /
+	// media_unsupported / media_too_large / interrupted）
+	MediaError     string `json:"media_error,omitempty"`
+	MediaErrorCode string `json:"media_error_code,omitempty"`
+	Model          string `json:"model,omitempty"`
+	RunID          string `json:"run_id,omitempty"`
+	RequestID      string `json:"request_id,omitempty"`
+	Ts             int64  `json:"ts,omitempty"` // 事件时间戳（unix ms；缺失回退接收时刻）
+	Tone           string `json:"tone,omitempty"`
 
 	// error 块的重试进度（llm_error 事件，2026-09-18）：前端据此把「第 N/M 次失败 →
 	// 重试第 N+1/M 次」渲染成实时状态 —— 退避倒计时（Ts + RetryDelayMs 之前）与
@@ -393,6 +413,8 @@ type AgentItem struct {
 	Process bool      `json:"process,omitempty"`
 	Diff    *Diff     `json:"diff,omitempty"`
 	Images  []Content `json:"images,omitempty"` // tool item: 结果图片（read_file 读图 / 截图）
+	// Media tool item: 结果媒体引用（ToolResponse.Media；只带 sha，不带字节）
+	Media []MediaRefView `json:"media,omitempty"`
 	// NestedCalls 编排型工具（codemode）脚本内发生的嵌套调用摘要（core.NestedCallRecord 的
 	// 稳定投影）。子调用**没有自己的工具行/工具项**，明细只挂在外层调用这一处 ——
 	// 宿主在行内联成清单渲染（设计文档 §17 第二条）。
@@ -538,6 +560,67 @@ type Content struct {
 	MimeType string `json:"mime_type,omitempty"`
 }
 
+// MediaRefView 是 core.MediaRef 在 checkpoint 里的稳定投影。
+//
+// **没有路径**：路径会变（工作区移动 / 沙盒重映射 / 换机器），sha 才是身份。
+// 渲染层要 URL 时走 bridge 的 media_path 命令 + hai-media://（受信第二根）。
+type MediaRefView struct {
+	ID     string `json:"id"`
+	SHA256 string `json:"sha256"`
+	Kind   string `json:"kind"`
+	Mime   string `json:"mime"`
+	Bytes  int64  `json:"bytes,omitempty"`
+	Width  int    `json:"width,omitempty"`
+	Height int    `json:"height,omitempty"`
+	Alt    string `json:"alt"`
+	// Origin 产出溯源（重新生成 / 复制提示词 / 来源标注）
+	Origin *MediaOriginView `json:"origin,omitempty"`
+}
+
+// MediaOriginView 是 core.MediaOrigin 的投影（只取 UI 用得到的字段）。
+type MediaOriginView struct {
+	Source        string            `json:"source"`
+	Tool          string            `json:"tool,omitempty"`
+	Provider      string            `json:"provider,omitempty"`
+	Model         string            `json:"model,omitempty"`
+	Prompt        string            `json:"prompt,omitempty"`
+	RevisedPrompt string            `json:"revised_prompt,omitempty"`
+	Params        map[string]string `json:"params,omitempty"`
+}
+
+// mediaRefViewOf core.MediaRef → checkpoint 投影（nil → nil）。
+func mediaRefViewOf(r *core.MediaRef) *MediaRefView {
+	if r == nil {
+		return nil
+	}
+	v := &MediaRefView{
+		ID: r.ID, SHA256: r.SHA256, Kind: r.Kind, Mime: r.Mime,
+		Bytes: r.Bytes, Width: r.Width, Height: r.Height, Alt: r.Alt,
+	}
+	if r.Origin != nil {
+		v.Origin = &MediaOriginView{
+			Source: r.Origin.Source, Tool: r.Origin.Tool, Provider: r.Origin.Provider,
+			Model: r.Origin.Model, Prompt: r.Origin.Prompt, RevisedPrompt: r.Origin.RevisedPrompt,
+			Params: r.Origin.Params,
+		}
+	}
+	return v
+}
+
+// mediaRefViewsOf 把事件里的媒体块（core.Content 且带 Ref）转成投影列表。
+func mediaRefViewsOf(blocks []core.Content) []MediaRefView {
+	var out []MediaRefView
+	for i := range blocks {
+		if blocks[i].Ref == nil {
+			continue
+		}
+		if v := mediaRefViewOf(blocks[i].Ref); v != nil {
+			out = append(out, *v)
+		}
+	}
+	return out
+}
+
 // LastRun 是最后一次 agent run 的结算摘要。
 type LastRun struct {
 	RunID        string `json:"run_id,omitempty"`
@@ -622,6 +705,9 @@ const (
 	blockKindError        = "error"
 	blockKindDivider      = "divider"
 	blockKindArtifacts    = "artifacts"
+	// blockKindMedia 模型产出的图像/媒体块（2026-12-10）：终图只存引用（MediaRef），
+	// 预览帧不进 checkpoint（只留计数，见 Block.MediaPreviewIndex）。
+	blockKindMedia = "media"
 
 	agentItemText        = "text"
 	agentItemThinking    = "thinking"
@@ -642,6 +728,8 @@ const (
 	statusAbandoned   = "abandoned"
 	statusCompleted   = "completed"
 	statusFailed      = "failed"
+	// statusGenerating 媒体块生成中（只有 media 块用；重启后由 NormalizeForRestore 收敛）
+	statusGenerating = "generating"
 
 	// maxDiagnostics 未知事件的诊断上限（超出按 FirstSeq 淘汰最旧）。
 	maxDiagnostics = 64
@@ -775,6 +863,8 @@ type ViewReducer struct {
 	agentBlockID map[string]uint64
 	// toolID → 主 agent 工具块 id（子 agent 工具在卡片 items 内按 toolId 查）
 	toolBlockID map[string]uint64
+	// mediaBlockID (request_id + "#" + part) → block id：预览/终态按 (请求, 分片) 找块
+	mediaBlockID map[string]uint64
 
 	// 计时瞬态（仅结算使用，不持久化）
 	thinkStart       map[string]time.Time // runID → 首个 reasoning chunk 时间
@@ -867,6 +957,7 @@ func newReducer(seq, clearGeneration uint64) *ViewReducer {
 		reqState:          map[string]*reqState{},
 		agentBlockID:      map[string]uint64{},
 		toolBlockID:       map[string]uint64{},
+		mediaBlockID:      map[string]uint64{},
 		thinkStart:        map[string]time.Time{},
 		turnThinkMs:       map[string]int64{},
 		turnStart:         map[string]time.Time{},
@@ -1839,6 +1930,13 @@ func (r *ViewReducer) restore(cp *Checkpoint, takeOwnership bool) error {
 		}
 	}
 	r.toolBlockID = map[string]uint64{}
+	r.mediaBlockID = map[string]uint64{}
+	// 恢复时重建 media 块索引（旧块还能被后续事件更新，如 resume 时同一 request 的 end）
+	for i := range r.blocks {
+		if r.blocks[i].Kind == blockKindMedia {
+			r.mediaBlockID[mediaBlockKey(r.blocks[i].RequestID, int64(r.blocks[i].MediaPart))] = r.blocks[i].ID
+		}
+	}
 	r.thinkStart = map[string]time.Time{}
 	r.turnThinkMs = map[string]int64{}
 	r.turnStart = map[string]time.Time{}
@@ -1883,6 +1981,14 @@ func (r *ViewReducer) NormalizeForRestore() {
 				if b.EndedAt == 0 {
 					b.EndedAt = time.Now().UnixMilli()
 				}
+			}
+		case blockKindMedia:
+			// 生成中被进程关闭/重启打断：不能永远停在「生成中」（D5）。
+			// 收敛成 failed{interrupted} —— 与原位失败态同一条渲染路径。
+			if b.Status == statusGenerating || b.Status == statusRunning || b.Status == "pending" {
+				b.Status = statusFailed
+				b.MediaErrorCode = "interrupted"
+				b.MediaError = "运行被中断，图像未生成"
 			}
 		}
 		// 恢复时对 agent / async_task 卡片补做一次裁剪。
@@ -1958,6 +2064,12 @@ func (r *ViewReducer) NormalizeForRestore() {
 
 func (r *ViewReducer) applyLocked(ev events.Event, meta EventMeta) {
 	switch e := ev.(type) {
+	case *events.MediaStart:
+		r.applyMediaStartLocked(e)
+	case *events.MediaPreview:
+		r.applyMediaPreviewLocked(e)
+	case *events.MediaEnd:
+		r.applyMediaEndLocked(e)
 	case *events.ContentChunk:
 		r.applyChunkLocked("content", e.RunId, e.RequestId, e.Content, e.Timestamp)
 	case *events.ReasoningChunk:
@@ -2039,6 +2151,118 @@ func (r *ViewReducer) applyLocked(ev events.Event, meta EventMeta) {
 		r.flushChunkLocked()
 		r.noteDiagLocked(string(ev.Type()), 1)
 	}
+}
+
+// mediaBlockKey 媒体块的幂等键：同一请求的同一个 part 是一条（预览帧/终态都落这一块）。
+func mediaBlockKey(requestID string, part int64) string {
+	return requestID + "#" + strconv.FormatInt(part, 10)
+}
+
+// applyMediaStartLocked 模型开始生成一张图（Events.MediaStart）：追加一块 status=generating。
+//
+// 与 tool 块同形：一块一个 part（一次响应可多张），后续 preview/end 按 (request_id, part) 找到它。
+func (r *ViewReducer) applyMediaStartLocked(e *events.MediaStart) {
+	r.flushChunkLocked()
+	key := mediaBlockKey(e.RequestId, e.Part)
+	if _, ok := r.mediaBlockID[key]; ok {
+		return // 幂等：同一 part 重复 start 不再开一块
+	}
+	ts := e.Timestamp
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	b := Block{
+		Kind: blockKindMedia, ID: r.nextBlockID(),
+		RunID: e.RunId, RequestID: e.RequestId, Ts: ts.UnixMilli(),
+		MediaKind: e.Kind, MediaPart: int(e.Part),
+		MediaPreviewIndex: -1, MediaPreviewTotal: int(e.Total),
+		Status: statusGenerating, StartedAt: ts.UnixMilli(),
+	}
+	r.blocks = append(r.blocks, b)
+	r.mediaBlockID[key] = b.ID
+	r.noteBlockAppendLocked(b.ID)
+}
+
+// applyMediaPreviewLocked 预览帧：只记计数与最大序号 —— **data URL 不落 checkpoint**
+// （展示层增量；落盘会让 sidecar 写放大 150-275×，设计文档 §6.2）。
+func (r *ViewReducer) applyMediaPreviewLocked(e *events.MediaPreview) {
+	r.flushChunkLocked()
+	idx := r.findBlockLocked(r.mediaBlockID[mediaBlockKey(e.RequestId, e.Part)])
+	if idx < 0 {
+		return
+	}
+	b := r.blocks[idx]
+	// 顺序守卫：end 之后到达的预览一律丢弃（否则已完成的块会被打回「生成中」）。
+	if b.Status != statusGenerating {
+		return
+	}
+	// 替换语义 + 乱序丢弃：只有更大的帧号才采纳。
+	if int(e.Index) <= b.MediaPreviewIndex {
+		return
+	}
+	b.MediaPreviewIndex = int(e.Index)
+	if e.Total > 0 {
+		b.MediaPreviewTotal = int(e.Total)
+	}
+	if !e.Timestamp.IsZero() {
+		b.Ts = e.Timestamp.UnixMilli()
+	}
+	r.blocks[idx] = b
+	r.markBlockDirty(b.ID)
+}
+
+// applyMediaEndLocked 终态：completed → done + 引用；否则 failed + 分类码。
+func (r *ViewReducer) applyMediaEndLocked(e *events.MediaEnd) {
+	r.flushChunkLocked()
+	key := mediaBlockKey(e.RequestId, e.Part)
+	idx := r.findBlockLocked(r.mediaBlockID[key])
+	if idx < 0 {
+		// 异常序：只有 end 无 start —— 兜底补块（保持终态可见）
+		ts := e.Timestamp
+		if ts.IsZero() {
+			ts = time.Now()
+		}
+		id := r.nextBlockID()
+		r.mediaBlockID[key] = id
+		r.blocks = append(r.blocks, Block{
+			Kind: blockKindMedia, ID: id, RunID: e.RunId, RequestID: e.RequestId,
+			MediaKind: core.MediaKindImage, MediaPart: int(e.Part), MediaPreviewIndex: -1,
+			Status: statusGenerating, StartedAt: ts.UnixMilli(), Ts: ts.UnixMilli(),
+		})
+		r.noteBlockAppendLocked(id)
+		idx = r.findBlockLocked(id)
+	}
+	if idx < 0 {
+		return
+	}
+	b := r.blocks[idx]
+	ts := e.Timestamp
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	switch {
+	case e.Status == "completed" && e.Media != nil:
+		b.Status = statusDone
+		b.MediaRef = mediaRefViewOf(e.Media)
+		b.MediaError = ""
+		b.MediaErrorCode = ""
+	default:
+		b.Status = statusFailed
+		b.MediaError = e.Error
+		b.MediaErrorCode = e.ErrorCode
+		if b.MediaErrorCode == "" {
+			b.MediaErrorCode = "media_generation_failed"
+		}
+	}
+	if b.MediaKind == "" {
+		b.MediaKind = core.MediaKindImage
+	}
+	b.Ts = ts.UnixMilli()
+	if b.StartedAt > 0 {
+		b.DurMs = ts.UnixMilli() - b.StartedAt
+	}
+	r.blocks[idx] = b
+	r.markBlockDirty(b.ID)
 }
 
 // applyChunkLocked 只允许相邻同 key chunk 合并；key 不同或非 chunk 已由调用方 flush。
@@ -2929,6 +3153,7 @@ func (r *ViewReducer) applyToolResponseLocked(e *events.ToolResponse, meta Event
 					it.DurMs = durMs
 					it.Diff = fileDiff(e.Diff)
 					it.Images = contentBlocks(e.Images)
+					it.Media = mediaRefViewsOf(e.Media)
 					// 编排型工具（codemode）：脚本内的嵌套调用清单（子 agent 转录里的脚本行同样要能展开）
 					it.NestedCalls = nestedCalls(e.NestedCalls)
 					it.HostOps = e.HostOps
@@ -2985,6 +3210,7 @@ func (r *ViewReducer) applyToolResponseLocked(e *events.ToolResponse, meta Event
 		}
 		b.Diff = fileDiff(e.Diff)
 		b.Images = contentBlocks(e.Images)
+		b.Media = mediaRefViewsOf(e.Media)
 		// 编排型工具（codemode）的嵌套调用清单：与结果同一时刻定格（重放/恢复后清单不丢）
 		b.NestedCalls = nestedCalls(e.NestedCalls)
 		b.HostOps = e.HostOps

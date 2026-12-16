@@ -50,6 +50,27 @@ export interface CheckpointContent {
   mime_type?: string
 }
 
+// CheckpointMediaRef 媒体引用（对齐 Go 的 MediaRefView / core.MediaRef 投影）。
+export interface CheckpointMediaRef {
+  id: string
+  sha256: string
+  kind: string
+  mime: string
+  bytes?: number
+  width?: number
+  height?: number
+  alt: string
+  origin?: {
+    source: string
+    tool?: string
+    provider?: string
+    model?: string
+    prompt?: string
+    revised_prompt?: string
+    params?: Record<string, string>
+  }
+}
+
 export interface CheckpointToolError {
   code?: string
   changed?: string
@@ -134,6 +155,18 @@ export interface CheckpointBlock {
   // 位置不是证据：恢复出来的视图里，正在写的那段正文已经不再是 streaming 了。
   after_run?: boolean
   images?: CheckpointContent[] // tool 结果图片（read_file 读图 / 截图）
+  // 媒体引用（2026-12-10 图像输出）。**没有路径**：sha 是身份，要 URL 时走
+  // bridge media_path + hai-media://。
+  media_ref?: CheckpointMediaRef
+  // media 块（kind='media'，模型产出的图像）
+  media_kind?: string
+  media_part?: number
+  media_preview_index?: number
+  media_preview_total?: number
+  media_error?: string
+  media_error_code?: string
+  // tool 块：ToolResponse.Media 的媒体引用列表
+  media?: CheckpointMediaRef[]
   model?: string
   run_id?: string
   request_id?: string

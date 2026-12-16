@@ -1,0 +1,313 @@
+/* 模型产出的图像卡片（2026-12-10 图像输出）。
+   规格见 docs/MULTIMODAL_OUTPUT_2026-12-08.md §7.2/§7.3/§7.8：
+   卡片 10px / 缩略图 8px / 悬停描边 --ink-line-2 + translateY(-1px) 140ms var(--ease)；
+   骨架 --paper-3 + 虚线框；进度要么是真的（role=progressbar 带 valuenow），要么不画百分比。 */
+
+.mc-group {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  max-width: 600px;
+  margin: 6px 0;
+}
+
+.mc-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  max-width: 276px; /* 缩略图长边 260px + 8px 内边距 ×2（设计文档 §7.2） */
+  padding: 8px;
+  border: 1px solid var(--ink-line);
+  border-radius: 10px;
+  background: var(--paper-2);
+  transition:
+    border-color 140ms var(--ease),
+    transform 140ms var(--ease);
+}
+
+.mc-card:hover {
+  border-color: var(--ink-line-2);
+  transform: translateY(-1px);
+}
+
+.mc-group .mc-card {
+  max-width: none;
+}
+
+.mc-frame {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--ink-line);
+  background: var(--paper-3);
+}
+
+.mc-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
+}
+
+.mc-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: var(--paper-3);
+}
+
+.mc-thumb:focus-visible,
+.mc-btn:focus-visible,
+.mc-stop:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* ————— 生成中：骨架 + 预览帧 ————— */
+
+.mc-skel {
+  border-style: dashed;
+  background: var(--paper-3);
+}
+
+.mc-preview {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: blur(8px);
+  transform: scale(1.04);
+  opacity: 0.9;
+  transition:
+    filter 180ms var(--ease),
+    opacity 180ms var(--ease),
+    transform 180ms var(--ease);
+}
+
+.mc-preview[data-last='1'] {
+  filter: none;
+  transform: none;
+  opacity: 1;
+}
+
+.mc-skel-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px;
+  color: var(--ink-2);
+  font-size: 12px;
+  text-align: center;
+}
+
+.mc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent-solid);
+  flex: none;
+  animation: mcPulse 1.2s ease-in-out infinite;
+}
+
+@keyframes mcPulse {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.mc-progress {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 18px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.mc-bar {
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--ink-line);
+  overflow: hidden;
+}
+
+.mc-bar i {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: inherit;
+  background: var(--accent-solid);
+}
+
+.mc-bar[data-indeterminate='1'] i {
+  width: 35%;
+  animation: mcSlide 1.2s var(--ease) infinite;
+}
+
+@keyframes mcSlide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+.mc-prog-text,
+.mc-elapsed {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.mc-stop {
+  border: 1px solid var(--ink-line);
+  background: transparent;
+  color: var(--ink-2);
+  border-radius: 8px;
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.mc-stop:hover {
+  border-color: var(--ink-line-2);
+  color: var(--ink);
+}
+
+.mc-hint {
+  font-size: 11px;
+  color: var(--ochre);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-dot,
+  .mc-bar[data-indeterminate='1'] i {
+    animation: none;
+  }
+  .mc-preview,
+  .mc-card {
+    transition: none;
+  }
+}
+
+/* ————— 失败 / 缺文件 ————— */
+
+.mc-failed,
+.mc-missing {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 14px;
+  text-align: center;
+  border-style: dashed;
+}
+
+.mc-fail-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--crimson);
+}
+
+.mc-missing .mc-fail-title {
+  color: var(--ochre);
+}
+
+.mc-fail-msg {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-2);
+  word-break: break-word;
+  max-height: 6em;
+  overflow: hidden;
+}
+
+.mc-fail-code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-3);
+}
+
+.mc-frame-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ————— 元信息 + 动作 ————— */
+
+.mc-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 20px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.mc-meta-item {
+  white-space: nowrap;
+}
+
+.mc-meta-item.mono {
+  font-family: var(--font-mono);
+}
+
+.mc-id {
+  opacity: 0.85;
+}
+
+.mc-spacer {
+  flex: 1;
+}
+
+.mc-btn {
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.mc-btn:hover {
+  background: var(--paper-3);
+  color: var(--ink);
+}
+
+/* ————— 灯箱（与 UserBlock 的 .rt-lb 同一形态） ————— */
+
+.mc-lb img {
+  display: block;
+  width: min(88vw, 860px);
+  max-width: 100%;
+  max-height: 76vh;
+  object-fit: contain;
+  border-radius: 10px;
+  border: 1px solid var(--ink-line-2);
+  box-shadow: 0 30px 80px -30px rgba(0, 0, 0, 0.8);
+  background: var(--paper-3);
+}
