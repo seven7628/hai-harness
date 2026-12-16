@@ -939,12 +939,14 @@ html[data-skin='runtime'] .rt-turn .w-block .md :is(h1, h2, h3) {
   outline-offset: 2px;
 }
 
-/* disabled 一律不用 opacity（浅色实测 3.94/2.92/3.27 < 4.5，v2 §D）：改 ink-3 + 中性边。 */
+/* disabled 一律不用 opacity（浅色实测 3.94/2.92/3.27 < 4.5，v2 §D）：改 ink-3 + 中性边。
+   只写 background-color（不用 `background:` 简写）：.blk-select 的箭头是 background-image，
+   简写会把禁用 select 的箭头压没。 */
 .blk-input:disabled {
   cursor: not-allowed;
   color: var(--ink-3);
   border-color: var(--ink-line);
-  background: var(--paper-3);
+  background-color: var(--paper-3);
 }
 .blk-check-input:disabled,
 .blk-radio-input:disabled,
@@ -1038,7 +1040,7 @@ html[data-skin='runtime'] .rt-turn .w-block .md :is(h1, h2, h3) {
   cursor: not-allowed;
   transform: none;
   border-color: var(--ink-line);
-  background: transparent;
+  background-color: transparent;
   color: var(--ink-3);
   font-weight: 400;
 }
@@ -1153,6 +1155,24 @@ html[data-skin='runtime'] .rt-turn .w-block .md :is(h1, h2, h3) {
   background: #fff;
 }
 
+/* v2 §D disabled（无 opacity）：off 退到 --ink-line 边 + --paper-3 底；
+   on 态禁用绝不能再是 accent 实心（否则与可用态逐像素相同）——
+   底退到 --ink-line-2、knob 退到 --ink-3，cursor default。 */
+.blk-switch:disabled {
+  cursor: default;
+  border-color: var(--ink-line);
+  background-color: var(--paper-3);
+}
+
+.blk-switch[data-on='1']:disabled {
+  border-color: var(--ink-line);
+  background-color: var(--ink-line-2);
+}
+
+.blk-switch[data-on='1']:disabled .blk-switch-knob {
+  background: var(--ink-3);
+}
+
 .blk-switch-label {
   font-family: var(--font-ui);
   font-size: var(--blk-fs-ctl, 13.5px);
@@ -1183,8 +1203,12 @@ html[data-skin='runtime'] .rt-turn .w-block .md :is(h1, h2, h3) {
   accent-color: var(--accent-solid);
 }
 
+/* v2 §D disabled（无 opacity）：与 Switch 同一口径——底 --paper-3（.blk-input:disabled），
+   accent（轨道/滑块）从 accent-solid 退到 --ink-3，cursor default。 */
 .blk-slider:disabled {
-  cursor: not-allowed;
+  cursor: default;
+  accent-color: var(--ink-3);
+  background-color: var(--paper-3);
 }
 /* ── 流式：尾部骨架（S5） ────────────────────────────────────────────────
  * 未闭合的尾部**一个块**（不是每个 token 一个占位）：读者看到的语义是「这一棵还没画完」，

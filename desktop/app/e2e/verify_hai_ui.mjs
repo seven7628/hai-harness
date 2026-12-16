@@ -605,10 +605,13 @@ try {
       derived: window.__probe.derived(),
       declBlockId: window.__probe.blocks().find((b) => b.kind === 'assistant')?.id ?? null,
       instanceId: window.__probe.derived()[0]?.id ?? '',
+      badges: [...document.querySelectorAll('#probe-transcript .w-block .w-badge')].map((n) => (n.textContent ?? '').trim()),
+      disabled: [...document.querySelectorAll('#probe-transcript .w-block .w-opt')].map((n) => n.disabled),
     }))
-    check('重放侧认出这条回答：实例 id 与渲染侧同源（B-2）',
-      before.derived.length === 1 && before.derived[0].answered !== null,
-      JSON.stringify(before.derived))
+    check('重放侧认出这条回答且渲染侧已显示「已发送」/ 已锁定（实例 id 两端同源，B-2）',
+      before.derived.length === 1 && before.derived[0].answered !== null
+      && before.badges.includes('已发送') && before.disabled.length === 2 && before.disabled.every(Boolean),
+      JSON.stringify(before))
 
     // 真刷新：页面重载 → 全新 store（blockSeq 从头计）→ 把同一批事件重放一遍（= 会话记录回放）。
     // 如果实例 id 两端算法不一致（B-2 的原始 bug），重放出来的声明会拿到**另一个** id，
@@ -890,6 +893,37 @@ try {
       JSON.stringify(r.formInputs) === JSON.stringify(['text', 'number']) && r.formRequired === true && r.formSubmitDisabled === true,
       JSON.stringify([r.formInputs, r.formRequired, r.formSubmitDisabled]))
     check('text 是一个输入框 + 提交按钮（未输入时不可提交）', r.textInput === 1 && r.textSubmitDisabled === true && r.textPh !== '', JSON.stringify([r.textInput, r.textSubmitDisabled, r.textPh]))
+
+    // F7 状态机（R1 Major）：confirm 点一颗 = 立刻进待发送条；待发送/丢弃后都不能画成
+    // 「已回答」—— data-answered /「你选的」只认 answeredPick（重放出来的事实），不认本地 pick。
+    const confirmBlock = page.locator('#probe-transcript .w-block', { hasText: '确认：继续吗？' })
+    await confirmBlock.locator('.w-foot .w-btn').first().click()
+    await page.waitForSelector('.w-strip', { timeout: 8000 })
+    await frame(page)
+    const readConfirm = () => {
+      const block = [...document.querySelectorAll('#probe-transcript .w-block')]
+        .find((b) => (b.textContent ?? '').includes('确认：继续吗？'))
+      return {
+        answered: [...(block?.querySelectorAll('.w-btn') ?? [])].map((b) => b.getAttribute('data-answered')),
+        ans: [...(block?.querySelectorAll('.w-opt-ans') ?? [])].length,
+        disabled: [...(block?.querySelectorAll('.w-btn') ?? [])].map((b) => b.disabled),
+        badge: [...(block?.querySelectorAll('.w-badge') ?? [])].map((n) => (n.textContent ?? '').trim()),
+        staged: window.__probe.staged().length,
+      }
+    }
+    const pendingConfirm = await P(readConfirm)
+    check('confirm 入待发送条时：不画「已回答」留痕，两颗按钮锁定，徽标「待发送」',
+      pendingConfirm.answered.every((v) => v !== '1') && pendingConfirm.ans === 0
+      && pendingConfirm.disabled.every(Boolean) && pendingConfirm.badge.includes('待发送'),
+      JSON.stringify(pendingConfirm))
+    await page.click('.w-strip-acts .w-btn:not(.primary)') // 丢弃
+    await page.waitForFunction(() => !document.querySelector('.w-strip'), null, { timeout: 8000 })
+    await frame(page)
+    const afterDiscardConfirm = await P(readConfirm)
+    check('confirm 丢弃后：回到未回答样式且可以再点（不会卡在已回答/禁用）',
+      afterDiscardConfirm.answered.every((v) => v !== '1') && afterDiscardConfirm.ans === 0
+      && afterDiscardConfirm.disabled.every((v) => v === false) && afterDiscardConfirm.staged === 0,
+      JSON.stringify(afterDiscardConfirm))
   }
 
   check('全程无页面/控制台报错', errs.length === 0, errs.join(' | '))

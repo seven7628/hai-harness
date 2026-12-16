@@ -667,6 +667,43 @@ try {
   await frame(page)
   await shot('f7-confirm-1200-ink', '#probe-narrative')
 
+  // F7 confirm 已回答（M2 / R1）：重放一条 {ok:true} 的回答 → 选中的「删掉」留下
+  // data-answered +「你选的」+ 600 字重，另一颗不标记，两颗都禁用，外层 footer/note 隐藏，
+  // 徽标换成「已发送」。视觉留痕只认 answeredPick（重放出来的事实），不认本地 pick。
+  await P(() => window.__probe.setTheme('paper'))
+  await P((t) => window.__probe.consume([t]),
+    '删掉\n\n```json\n{"ui_id":"skin-confirm","action":"submit","kind":"confirm","data":{"ok":true}}\n```')
+  await page.waitForFunction(() => !!document.querySelector('#probe-narrative .w-btn[data-answered="1"]'), null, { timeout: 8000 })
+  await frame(page)
+  {
+    const r = await P(() => {
+      const block = document.querySelector('#probe-narrative .w-block')
+      const btns = [...(block?.querySelectorAll('.w-btn') ?? [])]
+      const info = (b) => ({
+        text: (b.textContent ?? '').trim(),
+        ans: (b.querySelector('.w-opt-ans')?.textContent ?? '').trim(),
+        weight: Number(getComputedStyle(b).fontWeight),
+        disabled: b.disabled,
+        answered: b.getAttribute('data-answered') === '1',
+      })
+      return {
+        answered: btns.filter((b) => b.getAttribute('data-answered') === '1').map(info),
+        other: btns.filter((b) => b.getAttribute('data-answered') !== '1').map(info),
+        notes: block?.querySelectorAll('[role="note"]').length ?? -1,
+        badges: [...(block?.querySelectorAll('.w-badge') ?? [])].map((n) => (n.textContent ?? '').trim()),
+      }
+    })
+    check('F7 confirm 已回答：选中的「删掉」带 data-answered +「你选的」+ 600 字重',
+      r.answered.length === 1 && r.answered[0].answered && r.answered[0].ans === '你选的'
+      && r.answered[0].text.includes('删掉') && r.answered[0].weight >= 600,
+      JSON.stringify(r.answered))
+    check('F7 confirm 已回答：另一颗不标记、两颗都禁用、footer note 隐藏、徽标「已发送」',
+      r.other.length === 1 && r.other[0].ans === '' && r.other[0].disabled === true
+      && r.answered[0].disabled === true && r.notes === 0 && r.badges.includes('已发送'),
+      JSON.stringify(r))
+    await shot('f7-confirm-answered-1200-paper', '#probe-narrative')
+  }
+
   // ══ F6 顺带：浅色徽标三种 tone 达到 AA ════════════════════════════════════
   console.log('\nF6 浅色状态下 Badge 的三种 tone ≥ 4.5:1（审计 3.07 / 3.33 / 3.91 不达）')
   const TONES = {

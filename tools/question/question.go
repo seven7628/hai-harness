@@ -67,8 +67,12 @@ func NewTool(w *events.QuestionWaiter) *questionTool {
 			Params_: tools.Obj(map[string]any{
 				"questions": tools.Map{"type": "array",
 					"items": tools.Obj(map[string]any{
-						"question": tools.Str("Question for the user (required, ≤120 chars)"),
-						"kind":     tools.Str("Optional component kind: " + events.QuestionKindNames + ". Default: choice when options are given, text otherwise."),
+						"question": tools.Map{
+							"type":        "string",
+							"maxLength":   events.MaxQuestionChars,
+							"description": "Question for the user (required; short question, ≤120 chars)",
+						},
+						"kind": tools.Str("Optional component kind: " + events.QuestionKindNames + ". Default: choice when options are given, text otherwise."),
 						"spec": tools.Map{
 							"type":                 "object",
 							"description":          "Optional declaration for the chosen kind (shape per kind is in the tool description). When present, options/multi are ignored. Unknown fields are ignored; over-limit declarations are rejected, never truncated.",

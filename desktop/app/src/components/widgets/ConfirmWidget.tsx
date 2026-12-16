@@ -16,7 +16,9 @@ export interface ConfirmWidgetProps {
   /** 理由输入框是否**常驻**（=`spec.reason`：点「否」时一起带上，不必两步）。 */
   reasonAlwaysOpen?: boolean
   pick: 'ok' | 'no' | null
-  /** 已回答（重放出来的 `answered.data.ok`，审计 F2）：那颗按钮要留下「你选的」。 */
+  /** 已回答（重放出来的 `answered.data.ok`，审计 F2）：那颗按钮要留下「你选的」。
+   *  **只有它**决定视觉留痕（data-answered / 「你选的」）；`pick` 只是本次草稿的
+   *  aria-pressed，丢弃待发送条后不能继续把按钮画成已回答。 */
   answeredPick?: 'ok' | 'no' | null
   reasonText: string
   disabled?: boolean
@@ -60,13 +62,13 @@ export function ConfirmWidget({
           // danger 上到**这一颗**（危险的是会被执行的那件事），不再是 accent 实心主 CTA。
           className={`w-btn${danger ? ' danger' : ' primary'}`}
           {...(danger ? { 'data-danger': '1' } : {})}
-          {...(answeredPick === 'ok' || pick === 'ok' ? { 'data-answered': '1' } : {})}
+          {...(answeredPick === 'ok' ? { 'data-answered': '1' } : {})}
           aria-pressed={pick === 'ok'}
           disabled={disabled}
           onClick={() => onPick('ok')}
         >
           {okLabel}
-          {answeredPick === 'ok' || pick === 'ok' ? <span className="w-opt-ans">{t('widget.youPicked')}</span> : null}
+          {answeredPick === 'ok' ? <span className="w-opt-ans">{t('widget.youPicked')}</span> : null}
         </button>
         <button
           type="button"
@@ -74,13 +76,13 @@ export function ConfirmWidget({
           // 安全项恒为中性 ghost（不穿 danger 色）；它是默认焦点。
           className="w-btn"
           data-default-focus="1"
-          {...(answeredPick === 'no' || pick === 'no' ? { 'data-answered': '1' } : {})}
+          {...(answeredPick === 'no' ? { 'data-answered': '1' } : {})}
           aria-pressed={pick === 'no'}
           disabled={disabled}
           onClick={() => onPick('no')}
         >
           {cancelLabel}
-          {answeredPick === 'no' || pick === 'no' ? <span className="w-opt-ans">{t('widget.youPicked')}</span> : null}
+          {answeredPick === 'no' ? <span className="w-opt-ans">{t('widget.youPicked')}</span> : null}
         </button>
       </div>
       {reason && reasonAlwaysOpen ? (

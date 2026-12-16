@@ -83,10 +83,11 @@
   white-space: nowrap;
 }
 
+/* v2 §A：Widget 说明 = 正文档（14.5 / 1.66），颜色仍退一档（--ink-3）。 */
 .w-detail {
   color: var(--ink-3);
-  font-size: var(--blk-fs-label, 12px);
-  line-height: 1.5;
+  font-size: var(--blk-fs-body, 14.5px);
+  line-height: var(--blk-lh-body, 1.66);
   margin: 0 0 8px;
   white-space: pre-wrap;
 }
@@ -172,6 +173,12 @@
 
 .w-opt:not([data-multi='1']) .w-mark {
   border-radius: 50%;
+}
+
+/* 多选方块：与提问卡 `.ask[data-form='multi'] .ask-mark` 同一个显式圆角 4px
+   （全仓 checkbox mark 只留这一个值；0px 方形会与 ask 卡两套）。 */
+.w-opt[data-multi='1'] .w-mark {
+  border-radius: 4px;
 }
 
 .w-opt[aria-checked='true'] .w-mark {
@@ -271,11 +278,13 @@
   background-repeat: no-repeat;
 }
 
+/* disabled 只改 color / border-color / background-color：不得用 `background:` 简写，
+   否则会压掉 `.w-select` 的 `background-image` 箭头（v2 §D：禁用态也要有箭头）。 */
 .w-input:disabled {
   cursor: default;
   color: var(--ink-3);
   border-color: var(--ink-line);
-  background: var(--paper-3);
+  background-color: var(--paper-3);
 }
 
 .w-fields {
@@ -388,21 +397,21 @@
    （transparent + 1px --ink-line + text --ink-3，浅色 4.59 / 暗 6.79 ≥ 4.5）。 */
 .w-btn:disabled {
   cursor: default;
-  background: transparent;
+  background-color: transparent;
   border-color: var(--ink-line);
   color: var(--ink-3);
   font-weight: 400;
 }
 
 .w-btn.primary:disabled {
-  background: transparent;
+  background-color: transparent;
   border-color: var(--ink-line);
   color: var(--ink-3);
   font-weight: 400;
 }
 
 .w-btn.danger:disabled {
-  background: transparent;
+  background-color: transparent;
   border-color: var(--ink-line);
   color: var(--ink-3);
   font-weight: 400;

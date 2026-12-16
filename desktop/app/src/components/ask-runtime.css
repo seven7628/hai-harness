@@ -17,8 +17,8 @@ html[data-skin='runtime'] .ask-scope .ask {
   width: fit-content;
   max-width: 100%;
 
-  border: 1px solid var(--line);
-  border-radius: var(--r-md);
+  border: 1px solid var(--blk-line, var(--line));
+  border-radius: var(--blk-r-card, var(--r-md, 12px));
   background: var(--card-2);
   box-shadow: var(--shadow-card);
   overflow: hidden;
@@ -49,8 +49,9 @@ html[data-skin='runtime'] .ask-scope .ask-step {
 
 html[data-skin='runtime'] .ask-scope .ask-dots { display: inline-flex; gap: 4px; margin-left: auto; }
 
+/* 进度点条：胶囊圆角（999），不再写字面量 2px（圆角口径 8/10/12/50%/999）。 */
 html[data-skin='runtime'] .ask-scope .ask-dots i {
-  width: 14px; height: 3px; border-radius: 2px;
+  width: 14px; height: 3px; border-radius: 999px;
   background: color-mix(in oklab, var(--ink-3) 24%, transparent);
 }
 
@@ -165,6 +166,8 @@ html[data-skin='runtime'] .ask-scope .ask-opt[aria-checked='true'] .ask-mark { b
 
 html[data-skin='runtime'] .ask-scope .ask-opt[aria-checked='true'] .ask-mark::after { transform: scale(1); }
 
+/* 多选标记方块：全仓 checkbox mark 统一显式圆角 4px（widgets.css 的
+   `.w-opt[data-multi='1'] .w-mark` 同值）——两端不再一套 4px / 一套 0px 方块。 */
 html[data-skin='runtime'] .ask-scope .ask[data-form='multi'] .ask-mark { display: grid; place-items: center; border-radius: 4px; }
 
 html[data-skin='runtime'] .ask-scope .ask[data-form='multi'] .ask-mark::after {
@@ -313,20 +316,17 @@ html[data-skin='runtime'] .ask-scope .ask-btn.go:hover { border-color: transpare
 
 html[data-skin='runtime'] .ask-scope .ask-btn.go:active { border-color: transparent; background: color-mix(in srgb, var(--accent-solid) 88%, #000); }
 
-/* 设计的「还没到」是无边、更淡——但 .62 的不透明度叠在 ink-3 上只剩 ~3.2:1
-   （11.5px 正文要 4.5:1），实测在卡片底色上几乎看不见，用户的原话是
-   「都不知道是不是下一页的按钮」。保留无边与无底色，把颜色收回 ink-3 全值；
-   主按钮变灰时仍留一点强调色 —— 它在等一个答案，不是在告罄。 */
+/* v2 §D disabled（无 opacity）：ghost/次按钮退到 transparent + 1px --ink-line + text --ink-3，
+   去实心去 600；主按钮（.go）同为不可点形态，不再用 accent 混色假装还亮着。
+   只写 background-color，避免简写压掉背景图。 */
 html[data-skin='runtime'] .ask-scope .ask-btn[disabled] {
-  border-color: transparent; background: none; color: var(--ink-3);
+  border-color: var(--ink-line); background-color: transparent; color: var(--ink-3);
   font-weight: 400; opacity: 1; cursor: default; transform: none;
 }
 
-html[data-skin='runtime'] .ask-scope .ask-btn.go[disabled] {
-  color: color-mix(in oklab, var(--accent) 62%, var(--ink-3));
+html[data-skin='runtime'] .ask-scope .ask-btn[disabled]:hover {
+  background-color: transparent; border-color: var(--ink-line); color: var(--ink-3);
 }
-
-html[data-skin='runtime'] .ask-scope .ask-btn[disabled]:hover { background: none; }
 
 html[data-skin='runtime'] .ask-scope .ask-all {
   display: inline-flex; align-items: center;
