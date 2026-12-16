@@ -4,21 +4,25 @@
    提交按钮丢掉设计的高度与配色（实测 height 28/背景透明）。同一份 DOM 上
    另两档皮肤仍走原来的 .dock/.q-* 规则。 */
 
-html[data-skin='runtime'] .ask-scope { container-type: inline-size; width: 100%; }
+/* 容器查询宿主：B2（84 审计）—— 断点按**面板自身宽度**降档（不是视口），
+   名字固定为 `ask`；两条 @container 在文件下方**顶层**（嵌套写法会被 CSS
+   流水线整条丢掉）。 */
+html[data-skin='runtime'] .ask-scope {
+  container: ask / inline-size;
+  width: 100%;
+  --ask-gut: 16px;
+  --ask-lead: 26px;
+  --ask-row-y: 8px;
+  --ask-row-x: 12px;
+  --ask-glyph: 16px;
+}
 
 html[data-skin='runtime'] .ask-scope .ask {
-  --ask-gut: 14px;
-  --ask-lead: 26px;
-  --ask-row-y: 10px;
-  --ask-row-x: 8px;
-  --ask-glyph: 16px;
-
-  
   width: fit-content;
   max-width: 100%;
 
-  border: 1px solid var(--line);
-  border-radius: var(--r-md);
+  border: 1px solid var(--blk-line, var(--line));
+  border-radius: var(--blk-r-card, var(--r-md, 12px));
   background: var(--card-2);
   box-shadow: var(--shadow-card);
   overflow: hidden;
@@ -38,19 +42,23 @@ html[data-skin='runtime'] .ask-scope .ask-step {
   align-items: center;
   gap: 10px;
   padding: 8px var(--ask-gut);
-  background: var(--card);
+  background: var(--card-2);
   border-bottom: 1px solid var(--line-soft);
-  font: 400 9.5px/1 var(--mono);
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
   color: var(--ink-3);
 }
 
 html[data-skin='runtime'] .ask-scope .ask-dots { display: inline-flex; gap: 4px; margin-left: auto; }
 
+/* 进度点条：胶囊圆角（999），不再写字面量 2px（圆角口径 8/10/12/50%/999）。
+   底色跟卡面同一档（--card-2，别用 --card）。未到点 80% ink-3 混 card-2：
+   两主题对比 ≥3:1（实测 ink 4.75 / paper 3.37），高度 4px。 */
 html[data-skin='runtime'] .ask-scope .ask-dots i {
-  width: 14px; height: 3px; border-radius: 2px;
-  background: color-mix(in oklab, var(--ink-3) 24%, transparent);
+  width: 14px; height: 4px; border-radius: 999px;
+  background: color-mix(in srgb, var(--ink-3) 80%, var(--card-2));
 }
 
 html[data-skin='runtime'] .ask-scope .ask-dots i[data-on='past'] { background: color-mix(in oklab, var(--accent) 45%, transparent); }
@@ -61,18 +69,17 @@ html[data-skin='runtime'] .ask-scope .ask-head {
   display: grid;
   grid-template-columns: var(--ask-lead) minmax(0, 1fr);
   align-items: start;
-  padding: var(--ask-gut) var(--ask-gut) 0;
+  padding: 14px var(--ask-gut) 0;
 }
 
 html[data-skin='runtime'] .ask-scope .ask[data-step] .ask-head { padding-top: 12px; }
 
 /* 图标对齐的是**首行文字**，不是整块：所以用 align-items:start 的轨道 +
-   一个按行盒算出来的上边距。1px 是设计值，实测这边仍低 1px（13.5px 的字，
-   墨色中心比行盒中心高约 0.8px），所以归零，让 18px 方块的盒心落在墨色中心上。 */
+   一个按行盒算出来的上边距。18px 方块与标题条 `.q-mark` 同尺寸同圆角。 */
 html[data-skin='runtime'] .ask-scope .ask-ic {
   display: grid; place-items: center;
   width: 18px; height: 18px; margin-top: 0;
-  border-radius: 5px;
+  border-radius: var(--blk-r-row, 8px);
   background: var(--violet-soft);
   color: var(--violet);
 }
@@ -80,17 +87,15 @@ html[data-skin='runtime'] .ask-scope .ask-ic {
 html[data-skin='runtime'] .ask-scope .ask-ic svg { width: 12px; height: 12px; }
 
 html[data-skin='runtime'] .ask-scope .ask-q {
-  font-size: 13.5px; font-weight: 550; line-height: 1.45;
-  letter-spacing: -0.006em; color: var(--ink);
+  font-size: 16px; font-weight: 600; line-height: 1.35;
+  letter-spacing: -0.01em; color: var(--ink);
   text-wrap: pretty;
 }
-
-html[data-skin='runtime'] .ask-scope .ask-sub { margin-top: 4px; font-size: 11.5px; line-height: 1.55; color: var(--ink-3); text-wrap: pretty; }
 
 html[data-skin='runtime'] .ask-scope .ask-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  padding: 12px 6px 0;
+  padding: 12px var(--ask-gut) 0;
   overflow-y: auto; /* 唯一可滚的一段（见 .ask 的 max-height 注释） */
   min-height: 0;
 }
@@ -98,7 +103,7 @@ html[data-skin='runtime'] .ask-scope .ask-body {
 html[data-skin='runtime'] .ask-scope .ask-step,
 html[data-skin='runtime'] .ask-scope .ask-head,
 html[data-skin='runtime'] .ask-scope .ask-foot,
-html[data-skin='runtime'] .ask-scope .ask > input { flex: none; }
+html[data-skin='runtime'] .ask-scope .ask-body > input { flex: none; }
 
 html[data-skin='runtime'] .ask-scope .ask[data-form='preview'] .ask-body {
   
@@ -108,7 +113,7 @@ html[data-skin='runtime'] .ask-scope .ask[data-form='preview'] .ask-body {
 
 html[data-skin='runtime'] .ask-scope .ask-list {
   display: grid;
-  gap: 2px;
+  gap: 4px;
   
   align-content: start;
   padding-bottom: 8px;
@@ -121,32 +126,81 @@ html[data-skin='runtime'] .ask-scope .ask-opt {
   grid-template-columns: var(--ask-lead) minmax(0, 1fr) auto;
   align-items: start;
   width: 100%;
-  padding: var(--ask-row-y) var(--ask-row-x);
-  border-radius: var(--r-sm);
+  /* 左内距归零：选项 label 落在 --ask-lead（与题干同一条文字线）；mark 在列内
+     居中给选中环留呼吸（R2 m1）。行的 hover/选中底仍是 body 的内容宽。 */
+  padding: var(--ask-row-y) var(--ask-row-x) var(--ask-row-y) 0;
+  border-radius: var(--r-sm, 8px);
   text-align: left;
   color: var(--ink-2);
+  cursor: pointer;
   transition: background-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
               box-shadow var(--t-fast) var(--ease);
 }
 
-html[data-skin='runtime'] .ask-scope .ask-opt:hover { background: var(--raised); color: var(--ink); }
+html[data-skin='runtime'] .ask-scope .ask-opt[disabled] { cursor: default; }
 
-html[data-skin='runtime'] .ask-scope .ask-opt[data-cursor='1'] { background: var(--raised); color: var(--ink); }
-
-html[data-skin='runtime'] .ask-scope .ask-opt[aria-checked='true'] {
-  background: var(--accent-soft);
-  color: var(--ink);
-  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent) 46%, transparent);
+/* 「可多选」是辅助说明（12px 中性），撤掉旧版 11px 蓝字；左缘与选项 label 列对齐
+   （.ask-opt 的左内距已归零，所以就是 --ask-lead）。 */
+html[data-skin='runtime'] .ask-scope .q-multi-hint {
+  flex-basis: auto;
+  padding: 0 var(--ask-row-x) 0 var(--ask-lead);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-3);
+  opacity: 1;
 }
 
-html[data-skin='runtime'] .ask-scope .ask-opt:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+html[data-skin='runtime'] .ask-scope .ask-opt:hover { background: var(--paper-3); color: var(--ink); }
+
+html[data-skin='runtime'] .ask-scope .ask-opt[data-cursor='1'] { background: var(--paper-3); color: var(--ink); }
+
+/* selected（v2 §D）：1px accent 环（inset 单线，不叠 2px）+ 8% accent 底。 */
+html[data-skin='runtime'] .ask-scope .ask-opt[aria-checked='true'] {
+  background: color-mix(in srgb, var(--accent-solid) 8%, var(--card-2));
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--accent-solid);
+}
+
+/* 84 审计 M3：焦点环画在外面（offset 1），选中环留在 1px inset —— 焦点不再比选中更重。 */
+html[data-skin='runtime'] .ask-scope .ask-opt:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+  position: relative;
+  z-index: 1;
+}
+
+/* 84 审计 B5：confirm 的 `danger:true` 用危险配方（crimson 62% 混 ink 描边 + 10% 底 + 600），
+   与 `.w-btn.danger` 同源；安全项保持中性。选中态仍是 1px inset 环（不丢选择编码）。 */
+html[data-skin='runtime'] .ask-scope .ask-opt[data-danger='1'] {
+  color: color-mix(in srgb, var(--crimson) 62%, var(--ink));
+  background: color-mix(in srgb, var(--crimson) 10%, var(--card-2));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--crimson) 62%, var(--ink));
+  font-weight: 600;
+}
+
+html[data-skin='runtime'] .ask-scope .ask-opt[data-danger='1'][aria-checked='true'] {
+  color: color-mix(in srgb, var(--crimson) 62%, var(--ink));
+  background: color-mix(in srgb, var(--crimson) 14%, var(--card-2));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--crimson) 62%, var(--ink));
+}
+
+html[data-skin='runtime'] .ask-scope .ask-opt[data-danger='1'] .ask-mark {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--crimson) 62%, var(--ink));
+}
+
+html[data-skin='runtime'] .ask-scope .ask-opt[data-danger='1'][aria-checked='true'] .ask-mark::after {
+  background: color-mix(in srgb, var(--crimson) 62%, var(--ink));
+}
 
 html[data-skin='runtime'] .ask-scope .ask-mark {
   position: relative;
+  /* 居中在 --ask-lead 里：左内距归零后给选中环（inset 1px）留出呼吸，label 仍在题干线上。 */
+  justify-self: center;
   width: var(--ask-glyph); height: var(--ask-glyph);
   margin-top: 1px; /* 16px 环落在 13px/1.45 的首行墨色中心（设计写 1.5，实测偏 0.5 低） */
   border-radius: 50%;
-  box-shadow: inset 0 0 0 1.5px color-mix(in oklab, var(--ink-3) 45%, transparent);
+  /* 未选圈非文本对比 ≥3:1（两主题 5.22 / 3.71）；45% 透明只有 2.30 / 1.86。 */
+  box-shadow: inset 0 0 0 1.5px color-mix(in oklab, var(--ink-3) 85%, transparent);
   transition: box-shadow var(--t-fast) var(--ease);
 }
 
@@ -161,8 +215,14 @@ html[data-skin='runtime'] .ask-scope .ask-mark::after {
 
 html[data-skin='runtime'] .ask-scope .ask-opt[aria-checked='true'] .ask-mark { box-shadow: inset 0 0 0 1.5px var(--accent); }
 
+html[data-skin='runtime'] .ask-scope .ask-opt[data-danger='1'][aria-checked='true'] .ask-mark {
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--crimson) 62%, var(--ink));
+}
+
 html[data-skin='runtime'] .ask-scope .ask-opt[aria-checked='true'] .ask-mark::after { transform: scale(1); }
 
+/* 多选标记方块：全仓 checkbox mark 统一显式圆角 4px（widgets.css 的
+   `.w-opt[data-multi='1'] .w-mark` 同值）——两端不再一套 4px / 一套 0px 方块。 */
 html[data-skin='runtime'] .ask-scope .ask[data-form='multi'] .ask-mark { display: grid; place-items: center; border-radius: 4px; }
 
 html[data-skin='runtime'] .ask-scope .ask[data-form='multi'] .ask-mark::after {
@@ -181,18 +241,19 @@ html[data-skin='runtime'] .ask-scope .ask[data-form='multi'] .ask-opt[aria-check
 html[data-skin='runtime'] .ask-scope .ask[data-form='multi'] .ask-opt[aria-checked='true'] .ask-mark::after { opacity: 1; }
 
 html[data-skin='runtime'] .ask-scope .ask-lab {
-  font-size: 13px; line-height: 1.45; letter-spacing: -0.004em;
+  font-size: 13.5px; line-height: 1.45; letter-spacing: -0.004em;
   min-width: 0; overflow-wrap: break-word;
+  text-wrap: pretty;
 }
 
 html[data-skin='runtime'] .ask-scope .ask-opt kbd {
   width: var(--ask-glyph); height: var(--ask-glyph);
   margin: 1px 0 0 12px;
   display: grid; place-items: center; align-self: start;
-  border-radius: 4px;
+  border-radius: var(--blk-r-row, 8px);
   background: color-mix(in oklab, var(--ink-3) 12%, transparent);
-  font: 400 9.5px/1 var(--mono);
-  color: var(--ink-3);
+  font: 400 12px/1 var(--mono);
+  color: var(--ink-2);
   transition: color var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease);
 }
 
@@ -207,49 +268,51 @@ html[data-skin='runtime'] .ask-scope .ask-pv {
   align-self: start;
   min-width: 0;
   border: 1px solid var(--line);
-  border-radius: var(--r-sm);
+  border-radius: var(--blk-r-inner, 10px);
   background: var(--card);
   overflow: hidden;
 }
 
 html[data-skin='runtime'] .ask-scope .ask-pv-head {
   display: flex; align-items: center; gap: 8px;
-  padding: 7px 10px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--line-soft);
-  font: 400 9.5px/1 var(--mono);
-  letter-spacing: 0.05em; text-transform: uppercase;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
   color: var(--ink-3);
 }
 
 html[data-skin='runtime'] .ask-scope .ask-pv-which {
   margin-left: auto; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-size: 10px; letter-spacing: 0; text-transform: none;
+  font-size: 12px;
   color: var(--ink-2);
 }
 
 html[data-skin='runtime'] .ask-scope .ask-pv-pre {
   margin: 0;
-  padding: 10px 11px 12px;
+  padding: 10px 11px 16px;
   min-width: 0; max-width: 100%;
   /* 固定高度的**窗口**，不是随内容长高的盒子（用户 2026-11 报障：hover 选项时闪屏）。
      实测现场：短预览 164px / 26 行长预览 491px —— 卡片高度 337 ↔ 560（撞上 .ask 的
      max-height），整块底栏 +223px、转录可视高度 −224px，并且跟随到底把 scrollTop
      推了 +224px。于是在上下相邻的选项之间来回移动 = 整个下半屏反复泵送。
      钉死高度 + 内部滚动：卡片高度只由选项列决定，hover 不再改任何布局。
-     13em（≈137px 盒高）就是原来 min-height 的值 —— 短预览的观感完全不变。 */
+     13em（≈137px 盒高）就是原来 min-height 的值 —— 短预览的观感完全不变。
+     B2/M6：窄容器（≤620）里高度收到 10em；换行而不是横向切半词；底部 16px 内边距 +
+     渐隐（滚到底时 padding 已在渐隐区外，最后一行不会被吃掉）。 */
   height: 13em;
   overflow: auto;
-  font: 400 10.5px/1.62 var(--mono);
+  font: 400 12px/1.62 var(--mono);
   color: var(--ink-2);
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   tab-size: 2;
   font-variant-ligatures: none;
-}
-
-html[data-skin='runtime'] .ask-scope .ask-pv-pre[data-empty]::after {
-  content: 'no preview for this option';
-  color: var(--ink-3);
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 16px), transparent);
 }
 
 html[data-skin='runtime'] .ask-scope .ask-pv-pre.ask-swap { animation: ask-swap var(--t-swap) var(--ease-out) both; }
@@ -263,122 +326,116 @@ html[data-skin='runtime'] .ask-scope .ask-foot {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px var(--ask-gut) 12px;
+  padding: 8px var(--ask-gut) 12px;
   border-top: 1px solid var(--line-soft);
 }
 
 html[data-skin='runtime'] .ask-scope .ask-note {
   min-width: 0;
-  font: 400 10.5px/1.45 var(--mono);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.5;
   color: var(--ink-3);
 }
 
-html[data-skin='runtime'] .ask-scope .ask-note b { font-weight: 500; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+html[data-skin='runtime'] .ask-scope .ask-note b { font-weight: 600; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 
 html[data-skin='runtime'] .ask-scope .ask-note .x { margin: 0 5px; opacity: 0.5; }
 
-html[data-skin='runtime'] .ask-scope .ask-acts { margin-left: auto; display: flex; align-items: center; gap: 6px; flex: none; }
+html[data-skin='runtime'] .ask-scope .ask-acts { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: none; }
 
 html[data-skin='runtime'] .ask-scope .ask-btn {
   display: inline-flex; align-items: center; justify-content: center;
-  height: 28px; padding: 0 11px;
-  border-radius: 7px;
-  border: 1px solid var(--line);
-  background: var(--card-2);
+  height: 32px; padding: 0 12px;
+  border-radius: var(--blk-r-row, 8px);
+  border: 1px solid var(--blk-ctl-line, var(--line));
+  background: transparent;
   color: var(--ink);
-  font-size: 11.5px; font-weight: 500; letter-spacing: -0.005em;
+  font-family: var(--font-ui);
+  font-size: 13.5px; font-weight: 600; line-height: 1.45;
+  letter-spacing: -0.005em;
   transition: background-color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease),
               color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
 }
 
-html[data-skin='runtime'] .ask-scope .ask-btn:hover { background: var(--raised); }
+html[data-skin='runtime'] .ask-scope .ask-btn:hover { background: var(--paper-3); border-color: var(--ink-3); }
 
-html[data-skin='runtime'] .ask-scope .ask-btn:active { transform: scale(0.97); }
+html[data-skin='runtime'] .ask-scope .ask-btn:active { background: var(--paper-3); transform: translateY(1px); }
 
-html[data-skin='runtime'] .ask-scope .ask-btn.ghost { border-color: transparent; background: none; color: var(--ink-2); }
+/* M4：ghost 也要有 1px --blk-ctl-line 边框（与 `.w-btn` 同一档，不再像两段说明文字）。 */
+html[data-skin='runtime'] .ask-scope .ask-btn.ghost {
+  border-color: var(--blk-ctl-line, var(--line));
+  background: none;
+  color: var(--ink-2);
+}
 
-html[data-skin='runtime'] .ask-scope .ask-btn.ghost:hover { background: var(--raised); color: var(--ink); }
+html[data-skin='runtime'] .ask-scope .ask-btn.ghost:hover {
+  border-color: var(--ink-3);
+  background: var(--paper-3);
+  color: var(--ink);
+}
 
-html[data-skin='runtime'] .ask-scope .ask-btn.go { border-color: transparent; background: var(--accent); color: var(--accent-ink); }
+html[data-skin='runtime'] .ask-scope .ask-btn.go { border-color: transparent; background: var(--accent-solid); color: #fff; }
 
-html[data-skin='runtime'] .ask-scope .ask-btn.go:hover { background: color-mix(in oklab, var(--accent) 88%, #fff); }
+html[data-skin='runtime'] .ask-scope .ask-btn.go:hover { border-color: transparent; background: var(--accent-hover); }
 
-/* 设计的「还没到」是无边、更淡——但 .62 的不透明度叠在 ink-3 上只剩 ~3.2:1
-   （11.5px 正文要 4.5:1），实测在卡片底色上几乎看不见，用户的原话是
-   「都不知道是不是下一页的按钮」。保留无边与无底色，把颜色收回 ink-3 全值；
-   主按钮变灰时仍留一点强调色 —— 它在等一个答案，不是在告罄。 */
+html[data-skin='runtime'] .ask-scope .ask-btn.go:active { border-color: transparent; background: color-mix(in srgb, var(--accent-solid) 88%, #000); }
+
+/* 84 审计 B3：焦点环要看得见（实心 accent 上 -2px 的环等于同色/被裁，
+   paper 主题 --focus-ring 对 accent-solid 只有 1:1）—— 统一画在外面 offset 2。 */
+html[data-skin='runtime'] .ask-scope .ask-btn:focus-visible,
+html[data-skin='runtime'] .ask-scope .ask-all:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+html[data-skin='runtime'] .ask-scope .ask-btn.go:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* v2 §D disabled（无 opacity）：ghost/次按钮退到 transparent + 1px --ink-line + text --ink-3，
+   去实心去 600；主按钮（.go）同为不可点形态，不再用 accent 混色假装还亮着。
+   只写 background-color，避免简写压掉背景图。 */
 html[data-skin='runtime'] .ask-scope .ask-btn[disabled] {
-  border-color: transparent; background: none; color: var(--ink-3);
-  opacity: 1; cursor: default; transform: none;
+  border-color: var(--ink-line); background-color: transparent; color: var(--ink-3);
+  font-weight: 400; opacity: 1; cursor: default; transform: none;
 }
 
-html[data-skin='runtime'] .ask-scope .ask-btn.go[disabled] {
-  color: color-mix(in oklab, var(--accent) 62%, var(--ink-3));
+html[data-skin='runtime'] .ask-scope .ask-btn[disabled]:hover {
+  background-color: transparent; border-color: var(--ink-line); color: var(--ink-3);
 }
-
-html[data-skin='runtime'] .ask-scope .ask-btn[disabled]:hover { background: none; }
 
 html[data-skin='runtime'] .ask-scope .ask-all {
-  height: 28px; padding: 0 6px;
-  border-radius: 6px;
-  font: 400 10.5px/1 var(--mono);
-  color: var(--ink-3);
+  display: inline-flex; align-items: center;
+  height: 32px; padding: 0 8px;
+  border-radius: var(--blk-r-row, 8px);
+  font-family: var(--font-ui);
+  font-size: 13.5px; font-weight: 600; line-height: 1.45;
+  color: var(--ink-2);
   transition: color var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease);
 }
 
-html[data-skin='runtime'] .ask-scope .ask-all:hover { color: var(--ink-2); background: var(--raised); }
+html[data-skin='runtime'] .ask-scope .ask-all:hover { color: var(--ink); background: var(--paper-3); }
+html[data-skin='runtime'] .ask-scope .ask-all[disabled] { color: var(--ink-3); background: none; cursor: default; }
 
-html[data-skin='runtime'] .ask-scope .ask[data-form='answered'] { box-shadow: inset 2px 0 0 var(--green), var(--shadow-card); }
-
-html[data-skin='runtime'] .ask-scope .ask[data-form='answered'][data-tone='skip'] { box-shadow: inset 2px 0 0 var(--line), var(--shadow-card); }
-
-html[data-skin='runtime'] .ask-scope .ask-done {
-  display: grid;
-  grid-template-columns: var(--ask-lead) minmax(0, 1fr) auto;
-  align-items: start;
-  
-  column-gap: 10px;
-  padding: 12px var(--ask-gut);
+/* 84 审计 B2：@container 必须在顶层（嵌套写法会被 CSS 流水线整条丢掉）。
+   断点按 .ask-scope 自身宽度：≤620 预览折列、高度 10em；≤480 隐藏 kbd、页脚换行。 */
+@container ask (max-width: 620px) {
+  html[data-skin='runtime'] .ask-scope .ask[data-form='preview'] .ask-body {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 10px;
+  }
+  html[data-skin='runtime'] .ask-scope .ask[data-form='preview'] .ask-list { padding-bottom: 0; }
+  html[data-skin='runtime'] .ask-scope .ask-pv-pre { height: 10em; }
 }
 
-html[data-skin='runtime'] .ask-scope .ask-done .ask-ic { border-radius: 50%; background: var(--green-soft); color: var(--green); }
-
-html[data-skin='runtime'] .ask-scope .ask-done .ask-ic svg { width: 11px; height: 11px; }
-
-html[data-skin='runtime'] .ask-scope .ask[data-form='answered'][data-tone='skip'] .ask-ic { background: var(--raised); color: var(--ink-3); }
-
-html[data-skin='runtime'] .ask-scope .ask-done-b { display: grid; gap: 3px; min-width: 0; }
-
-html[data-skin='runtime'] .ask-scope .ask-done-row {
-  display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 6px;
-  font-size: 12.5px; line-height: 1.45;
-}
-
-html[data-skin='runtime'] .ask-scope .ask-done-n { font: 400 10px/1.6 var(--mono); color: var(--ink-3); }
-
-html[data-skin='runtime'] .ask-scope .ask-done-k { color: var(--ink-3); }
-
-html[data-skin='runtime'] .ask-scope .ask-done-v { color: var(--ink); font-weight: 500; }
-
-html[data-skin='runtime'] .ask-scope .ask-done-t { margin-top: 2px; font: 400 10.5px/1 var(--mono); color: var(--ink-3); white-space: nowrap; }
-
-html[data-skin='runtime'] .ask-scope @container (max-width: 620px) {
-  
-  .ask[data-form='preview'] .ask-body { grid-template-columns: minmax(0, 1fr); row-gap: 10px; }
-  .ask[data-form='preview'] .ask-list { padding-bottom: 0; }
-  .ask-pv-pre { height: 10em; }
-}
-
-html[data-skin='runtime'] .ask-scope @container (max-width: 480px) {
-  
-  .ask-opt { padding: 11px var(--ask-row-x); }
-  .ask-opt kbd { display: none; }
-  
-  .ask-foot { flex-wrap: wrap; row-gap: 8px; }
-  .ask[data-form='multi'] .ask-note,
-  .ask[data-form='preview'] .ask-note { flex: 1 1 100%; }
-  .ask-done { grid-template-columns: var(--ask-lead) minmax(0, 1fr); row-gap: 6px; }
-  .ask-done-t { grid-column: 2; margin-top: 0; }
+@container ask (max-width: 480px) {
+  html[data-skin='runtime'] .ask-scope .ask-opt { padding: 11px var(--ask-row-x) 11px 0; }
+  html[data-skin='runtime'] .ask-scope .ask-opt kbd { display: none; }
+  html[data-skin='runtime'] .ask-scope .ask-foot { flex-wrap: wrap; row-gap: 8px; }
+  html[data-skin='runtime'] .ask-scope .ask[data-form='multi'] .ask-note,
+  html[data-skin='runtime'] .ask-scope .ask[data-form='preview'] .ask-note { flex: 1 1 100%; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -406,7 +463,9 @@ html[data-skin='runtime'] .dock .dock-hd {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 2px 8px;
+  margin: 0 0 8px;
+  padding: 2px 2px 0;
+  border-radius: var(--blk-r-row, 8px);
   font-size: 12px;
   line-height: 1.25;
   font-weight: 500;
@@ -415,58 +474,57 @@ html[data-skin='runtime'] .dock .dock-hd {
   transition: color var(--t-fast) var(--ease);
 }
 
+html[data-skin='runtime'] .dock.folded .dock-hd { margin: 0; }
+
 html[data-skin='runtime'] .dock .dock-hd:hover { color: var(--ink); }
 
 html[data-skin='runtime'] .dock .dock-hd .chev {
-  font-size: 9px;
+  font-size: 12px;
   color: var(--ink-3);
   transition: color var(--t-fast) var(--ease);
 }
 
 html[data-skin='runtime'] .dock .dock-hd:hover .chev { color: var(--ink-2); }
 
-/* 元信息（run id / 倒计时 / 收起提示）靠右、mono、比正文低一档 */
-html[data-skin='runtime'] .dock .q-run,
+/* 元信息（倒计时 / 收起提示）靠右、mono、比正文低一档。
+   R2 m1：原来唯一的 margin-left:auto 挂在已删的 .q-run 上，删掉后倒计时贴在
+   标题左侧；现在由 .dock-countdown 自己把元信息推到右边。折叠态两者同时在时
+   只有倒计时吃 auto（hint 跟它隔 8px），没有倒计时时 hint 自己靠右。 */
 html[data-skin='runtime'] .dock .dock-countdown,
 html[data-skin='runtime'] .dock .dock-fold-hint {
-  font: 400 10.5px/1 var(--mono);
+  font: 400 12px/1 var(--mono);
   color: var(--ink-3);
   white-space: nowrap;
 }
 
-html[data-skin='runtime'] .dock .dock-fold-hint { margin-left: 8px; }
+html[data-skin='runtime'] .dock .dock-countdown,
+html[data-skin='runtime'] .dock .dock-fold-hint { margin-left: auto; }
+html[data-skin='runtime'] .dock .dock-countdown + .dock-fold-hint { margin-left: 8px; }
+
+/* 84 审计 M8：迫近（≤60s）赭黄、超时绯红 —— 要压过 index.css 里
+   `.dock .dock-countdown.soon/.over` 的同名规则（那边没有 skin 前缀）。 */
+html[data-skin='runtime'] .dock .dock-countdown.soon { color: var(--ochre); }
+html[data-skin='runtime'] .dock .dock-countdown.over { color: var(--crimson); }
 
 /* 标题条上的 ? 与卡里的 .ask-ic 是同一个东西（一个提问），所以同色同形：
-   16px 方块、5px 圆角、violet-soft 底 + violet 字。原来这里是强调色的圆点，
-   两个 ? 长得不一样，一眼就是两处风格拼起来的。 */
+   18px 方块、--blk-r-row 圆角、violet-soft 底 + violet 字（m4 统一尺寸）。 */
 html[data-skin='runtime'] .dock .q-mark {
   display: grid;
   place-items: center;
-  width: 16px;
-  height: 16px;
-  font-size: 10.5px;
+  width: 18px;
+  height: 18px;
+  font-size: 12px;
   line-height: 1;
-  border-radius: 5px;
+  border-radius: var(--blk-r-row, 8px);
   background: var(--violet-soft);
   color: var(--violet);
 }
 
-/* 页脚（提示 + 提交）在面板里，不在某一张卡里，所以设计在 .ask 上声明的
-   几个度量到这儿取不到（--ask-gut 未定义 → padding 整条 invalid）。把同样的
-   取值提到作用域上，页脚才拿到设计的 10/14/12 内距。 */
-html[data-skin='runtime'] .ask-scope {
-  --ask-gut: 14px;
-  --ask-lead: 26px;
-  --ask-row-y: 10px;
-  --ask-row-x: 8px;
-  --ask-glyph: 16px;
-}
-
 /* 面板标题条是 role=button（点它收起/展开），所以它也要有那个环 */
 html[data-skin='runtime'] .dock .dock-hd:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
-  border-radius: 4px;
+  border-radius: var(--blk-r-row, 8px);
 }
 
 /* 批次里可能一次问好几条，我们的卡是「一题一卡」（设计一次只问一题，靠
@@ -485,36 +543,64 @@ html[data-skin='runtime'] .dock .q-list {
   padding-right: 0;
 }
 
-/* 自由输入是设计里没有的那一格（设计的卡只有选项）。把它放成占满一行的
-   一格，并压住它的内在宽度 —— 否则 input 的 max-content 会撑大选项列
-   （实测把第一列撑到 687px，预览窗被挤出卡外）。样式取设计同一套 token：
-   card-2 底、--line 边、r-xs 圆角。 */
-/* 自由输入在 .ask-body 之外（设计里没有这一格；留在网格里它的 max-content
-   会把选项列撑到 687px、把预览窗顶出卡外）。内距取设计的卡内距 14px。 */
-html[data-skin='runtime'] .ask > input {
-  width: calc(100% - 28px);
+/* 自由输入：DOM 里是 `.ask-body > input`（B1：旧选择器写 `.ask > input`，一条都没命中）。
+   按设计给回 h32 / pad 0 12 / 1px --blk-ctl-line / --paper-3 底 / r8；margin 与选项行
+   同边线（8 12 12），在 .ask-body 的网格里自动拉伸（不写 width，免得 +margin 溢出）。 */
+html[data-skin='runtime'] .ask-body > input {
   min-width: 0;
-  height: 30px;
-  margin: 8px 14px 12px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-xs);
-  background: var(--card-2);
-  font-size: 12px;
-  line-height: 1.4;
+  height: 32px;
+  margin: 8px 12px 12px;
+  padding: 0 12px;
+  border: 1px solid var(--blk-ctl-line, var(--line));
+  border-radius: var(--blk-r-row, 8px);
+  background: var(--paper-3);
+  font-family: var(--font-ui);
+  font-size: 13.5px;
+  line-height: 1.45;
   color: var(--ink);
 }
 
-html[data-skin='runtime'] .ask-body input::placeholder { color: var(--ink-3); }
+html[data-skin='runtime'] .ask-body input::placeholder,
+html[data-skin='runtime'] .ask-body textarea::placeholder { color: var(--ink-3); }
 
-/* 自由输入是这张卡里唯一能打字的地方，用不着一条 2px 的整圈蓝光（通用
-   input:focus-visible 给的那条）抢走整张卡的注意力：边线上一档强调色 + 一层
-   很薄的柔光就够说明「焦点在这里」。 */
-html[data-skin='runtime'] .ask > input:focus,
-html[data-skin='runtime'] .ask > input:focus-visible {
-  outline: none;
-  border-color: color-mix(in oklab, var(--accent) 55%, var(--line));
-  box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 12%, transparent);
+/* 自由输入聚焦：2px --focus-ring（外描 offset 1），边线上再加一档强调色。 */
+html[data-skin='runtime'] .ask-body > input:focus,
+html[data-skin='runtime'] .ask-body > input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: color-mix(in oklab, var(--accent) 60%, var(--line));
+}
+
+/* 84 审计 B3：卡片自己也有 ring（键盘 Tab 回来时可见），但程序聚焦不再常驻
+   （`focus({focusVisible:false})`）；offset 2 把环画到卡外，不压内容。 */
+html[data-skin='runtime'] .ask-scope .ask:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* 84 审计 M7 / m10 / M12：表单与降级提示的细节 */
+/* R2 m1：表单标签与题干同一条文字线（body 内容左缘 + --ask-lead）。 */
+html[data-skin='runtime'] .ask-scope .ask-body .w-fields { margin: 0 0 8px; padding-left: var(--ask-lead); }
+html[data-skin='runtime'] .ask-scope .w-select[data-empty] { color: var(--ink-3); }
+html[data-skin='runtime'] .ask-scope .w-select option { color: var(--ink); }
+html[data-skin='runtime'] .ask-scope .w-input[type='number'] {
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+html[data-skin='runtime'] .ask-scope .w-input[type='number']::-webkit-outer-spin-button,
+html[data-skin='runtime'] .ask-scope .w-input[type='number']::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+html[data-skin='runtime'] .ask-scope textarea.w-input { resize: none; }
+/* confirm 的 reason 行（.w-input 已在 widgets.css 里，这里只收上下间距） */
+html[data-skin='runtime'] .ask-scope .ask-reason { margin: 8px 0 0; }
+/* 降级提示：别再像输入框的说明文字 —— 赭黄 62% 混 ink + 左侧 3px 条 + 与输入拉出间距 */
+html[data-skin='runtime'] .ask-scope .ask-body > .ask-note[role='note'] {
+  margin: 8px 12px 0;
+  padding-left: 8px;
+  border-left: 3px solid color-mix(in srgb, var(--ochre) 62%, var(--ink));
+  color: color-mix(in srgb, var(--ochre) 62%, var(--ink));
 }
 
 /* 预览窗也压住：minmax(220px,1fr) 里的 1fr 在没有 min-width:0 时不会收缩 */

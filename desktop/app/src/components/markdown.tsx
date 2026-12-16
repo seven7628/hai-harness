@@ -34,6 +34,7 @@ import { bridge } from '../lib/bridge'
 import { decodeWidgetAction, deriveWidgetId, parseHaiUiBlock } from '../lib/widgetSpec'
 import { WidgetBlock } from './widgets/WidgetBlock'
 import { WidgetActionChip } from './widgets/WidgetActionChip'
+import { widgetActionSummary } from './widgets/widgetState'
 import './widgets/widgets.css'
 
 // 沙箱 UI 回复协议的校验常量 —— 与 vendor/visual-skills/visual-ui/references/reply-protocol.md
@@ -1384,6 +1385,25 @@ const MarkdownBody = memo(function MarkdownBody({
     remarkPlugins,
     rehypePlugins,
   })
+  /* chip 去重（v2 §F3）：用户消息正文已经写明答案时，不再重复画一枚「已选择 · 答案」chip。
+     只解码动作围栏（形状走 decodeWidgetAction 单一真相源），摘要取 data.label 等已带
+     字段（回答值始终带 label，协议 §2），不需要订阅 WidgetStateContext —— 避免为了一个
+     去重让整条转录的每个 MarkdownBody 都跟着「已回答」表变化重渲染。 */
+  const suppressChipId = useMemo(() => {
+    if (!text.includes('ui_id')) return ''
+    const re = /```json\n([\s\S]*?)\n```/g
+    let m: RegExpExecArray | null
+    let id = ''
+    while ((m = re.exec(text))) {
+      const act = decodeWidgetAction(m[0])
+      if (!act) continue
+      const rest = text.replace(m[0], '').trim()
+      const summary = widgetActionSummary(act, undefined, tStatic).trim()
+      if (summary && rest === summary) id = act.uiId
+    }
+    return id
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [text, lang])
   /* 实例 id 的 seed **只有块 id**：派生收敛在 `lib/widgetSpec.deriveWidgetId`（按围栏内容寻址），
      这里不拼 seed、也不自己数序号 —— 序号是渲染期累加量，StrictMode 双调用 / 流式切分都会让它漂，
      而重放侧（`deriveWidgetState`）根本数不到同样的序号（2026-12 阻塞项 B-2）。 */
@@ -1467,7 +1487,11 @@ const MarkdownBody = memo(function MarkdownBody({
             // `{ui_id, action}` 才接管，否则照常显示代码块。
             if (match && match[1] === 'json' && code.includes('ui_id')) {
               const act = decodeWidgetAction('```json\n' + code + '\n```')
-              if (act) return <WidgetActionChip action={act} />
+              if (act) {
+                // 正文已经写明同一个答案 → 不画重复的 chip（v2 §F3 去重）。
+                if (suppressChipId && act.uiId === suppressChipId) return null
+                return <WidgetActionChip action={act} />
+              }
             }
             if (match) return <CodeBlock lang={match[1]} code={code} streaming={streaming} />
             if (isBlock) return <CodeBlock lang="text" code={code} streaming={streaming} />
@@ -1548,7 +1572,7 @@ const MarkdownBody = memo(function MarkdownBody({
             </div>
           ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [assetBase, workspace, renderMention, streaming, widgetBlockId, widgetInteractive])
+  }), [assetBase, workspace, renderMention, streaming, widgetBlockId, widgetInteractive, suppressChipId])
   return <>{hastToElements(tree, components)}</>
 })
 

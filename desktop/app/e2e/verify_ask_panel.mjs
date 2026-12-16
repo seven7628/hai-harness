@@ -226,7 +226,7 @@ async function main() {
   const foldText = await page.locator('.dock .dock-fold-hint').innerText()
   console.log(`  [fold] narrative ${Math.round(hBefore)} → ${Math.round(folded)}px · "${foldText}"`)
   assert(folded >= geo.vh * 0.7, `收起后叙述区拿回整屏（${Math.round(folded)}px ≥ 视口 70%）`)
-  assert(/0\/2/.test(foldText), `收起态标题条仍显示作答进度（"${foldText}"）`)
+  assert(/未答 2 题/.test(foldText), `收起态标题条仍显示未答题数（"${foldText}"）`)
   await page.locator('.dock .dock-hd').click()
   await page.waitForTimeout(150)
   // runtime 的提问面板是**分页**的（一次一题，.ask-step 报进度）：收起再展开仍停在原来那一题
@@ -268,7 +268,7 @@ async function main() {
   assert(pv.previewBox !== null && pv.previewBox.left >= pv.listBox.right - 1,
     `预览真的在选项右侧（列表右 ${pv.listBox.right} / 预览左 ${pv.previewBox?.left}）`)
   assert(pv.role === 'figure' && /401/.test(pv.aria), `预览是可读的图注区域（role=${pv.role} aria-label="${pv.aria}"）`)
-  assert(/preview/.test(pv.hd) && /401 \+ token_expired/.test(pv.which),
+  assert(/(预览|preview)/i.test(pv.hd) && /401 \+ token_expired/.test(pv.which),
     `预览头标出这是哪个选项的预览（"${pv.hd.replace(/\n/g, ' ').trim()}"）`)
   assert(/401\*\* Unauthorized/.test(pv.preText), `默认先显示第一个带预览选项的预览（"${pv.preText.slice(0, 40)}"）`)
   assert(!pv.strong && /\*\*401\*\*/.test(pv.preText),

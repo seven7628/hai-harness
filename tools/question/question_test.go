@@ -451,3 +451,35 @@ func TestKindEventRoundTrip(t *testing.T) {
 		t.Fatalf("旧回答不该有 value: %+v", legacyAns)
 	}
 }
+
+// TestAskUserSchemaQuestionMaxLength：JSON Schema 的 question 属性必须显式带
+// maxLength = events.MaxQuestionChars。运行期校验会拒 121 字（CodeQuestionTooLong），
+// 但模型在调用前只能从 schema 看见硬约束（tools/base.go 的 maxLength 约定）。
+func TestAskUserSchemaQuestionMaxLength(t *testing.T) {
+	tool := NewTool(nil)
+	params, ok := tool.Parameters().(map[string]any)
+	if !ok {
+		t.Fatalf("Parameters() = %T，期望 map[string]any", tool.Parameters())
+	}
+	props, _ := params["properties"].(map[string]any)
+	questions, _ := props["questions"].(map[string]any)
+	items, _ := questions["items"].(map[string]any)
+	itemProps, _ := items["properties"].(map[string]any)
+	q, _ := itemProps["question"].(map[string]any)
+	if q == nil {
+		t.Fatal("schema 里找不到 questions.items.properties.question")
+	}
+	if got, _ := q["type"].(string); got != "string" {
+		t.Fatalf("question.type = %v，期望 string", q["type"])
+	}
+	if got, ok := q["maxLength"].(int); !ok || got != events.MaxQuestionChars {
+		t.Fatalf("question.maxLength = %v (%T)，期望 %d", q["maxLength"], q["maxLength"], events.MaxQuestionChars)
+	}
+	if desc, _ := q["description"].(string); desc == "" {
+		t.Fatal("question.description 不能为空（schema 巡检要求每个属性都有说明）")
+	}
+	// questions 数组上限保持原样（顺手钉住不被误改）。
+	if got, ok := questions["maxItems"].(int); !ok || got != events.MaxQuestionsPerBatch {
+		t.Fatalf("questions.maxItems = %v (%T)，期望 %d", questions["maxItems"], questions["maxItems"], events.MaxQuestionsPerBatch)
+	}
+}

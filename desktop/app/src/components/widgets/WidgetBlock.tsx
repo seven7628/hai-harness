@@ -227,7 +227,7 @@ export function WidgetBlock({
     >
       <div className="w-hd">
         <span className="w-q">{spec.question}</span>
-        <span className="w-badge">{t('widget.source').replace('{kind}', kindLabel)}</span>
+        {/* v2 §F1：来源徽标「组件 · 单选」删掉；只留一枚 12px 状态胶囊（已发送/待发送/只读）。 */}
         {stateBadge ? <span className="w-badge">{stateBadge}</span> : null}
       </div>
       {spec.detail ? <div className="w-detail">{spec.detail}</div> : null}
@@ -275,7 +275,7 @@ export function WidgetBlock({
               </span>
               {f.type === 'select' ? (
                 <select
-                  className="w-input"
+                  className="w-input w-select"
                   value={form[f.id] ?? ''}
                   disabled={locked}
                   onChange={(e) => setForm((m) => ({ ...m, [f.id]: e.target.value }))}
@@ -335,31 +335,32 @@ export function WidgetBlock({
         />
       ) : null}
 
-      <div className="w-foot">
-        <span className="w-note" role="note">
-          {hostMode
-            ? t('widget.hostModeUnsupported')
-            : readonly
-              ? t('widget.readonlyNote')
-              : answered
-                ? t('widget.answeredNote')
+      {/* v2 §F2：已回答后隐藏 footer（提交按钮 + note），只留选中行 +「你选的」+ 状态胶囊。 */}
+      {answered ? null : (
+        <div className="w-foot">
+          <span className="w-note" role="note">
+            {hostMode
+              ? t('widget.hostModeUnsupported')
+              : readonly
+                ? t('widget.readonlyNote')
                 : runtime.pending
                   ? t('widget.pendingNote')
                   : spec.kind === 'multi'
                     ? t('widget.multiHint').replace('{min}', String(min)).replace('{max}', String(max))
                     : ''}
-        </span>
-        {spec.kind === 'confirm' ? null : (
-          <button
-            type="button"
-            className="w-btn primary"
-            disabled={locked || hostMode || !value}
-            onClick={submit}
-          >
-            {submitLabel}
-          </button>
-        )}
-      </div>
+          </span>
+          {spec.kind === 'confirm' ? null : (
+            <button
+              type="button"
+              className="w-btn primary"
+              disabled={locked || hostMode || !value}
+              onClick={submit}
+            >
+              {submitLabel}
+            </button>
+          )}
+        </div>
+      )}
       {/* 提交后的播报：aria-live 必须常驻（先有区域再改文案才会被读出来）。 */}
       <div aria-live="polite" className="w-note" style={{ minHeight: 0 }}>
         {notice}

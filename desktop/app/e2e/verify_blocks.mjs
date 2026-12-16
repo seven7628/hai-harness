@@ -1015,7 +1015,7 @@ try {
       }
     })
     check('转录里是 chip（动作 id + 摘要），不是原始 JSON', chip.text.includes('retry-build') && chip.rawJson === false, JSON.stringify(chip.text))
-    check('chip 的 title 是 `<action>: <树 id>`（定位到哪棵树的哪个动作）', /^retry-build: bt-[0-9a-f]{8}$/.test(chip.title), chip.title)
+    check('chip 的 title 不再暴露内部树 id（v2 §F3 移除）', chip.title === '', chip.title)
   }
 
   // ══ ⑱ collect：填两个输入 + 点按钮 → data 里两个键都在且值正确 ═════════════

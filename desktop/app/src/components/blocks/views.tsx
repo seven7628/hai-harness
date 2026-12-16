@@ -56,6 +56,21 @@ function compareCells(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
 }
 
+/** 数字列判据：整列（至少一格）都是数字（可带千分位 / 小数 / 百分号）→ 右对齐 + tabular-nums。 */
+const NUMERIC_CELL = /^[-+]?[\d,]+(?:\.\d+)?%?$/
+function numericCols(cols: TableCols, rows: TableRows): boolean[] {
+  return cols.map((_, ci) => {
+    let seen = false
+    for (const row of rows) {
+      const v = (row[ci] ?? '').trim()
+      if (v === '') continue
+      if (!NUMERIC_CELL.test(v)) return false
+      seen = true
+    }
+    return seen
+  })
+}
+
 interface TableViewProps {
   cols: TableCols
   rows: TableRows
@@ -86,19 +101,21 @@ export function TableView({ cols, rows, sortable, filter, caption, t }: TableVie
   const pages = paginated ? Math.max(1, Math.ceil(sorted.length / TABLE_PAGE_SIZE)) : 1
   const cur = Math.min(page, pages - 1)
   const shown = paginated ? sorted.slice(cur * TABLE_PAGE_SIZE, (cur + 1) * TABLE_PAGE_SIZE) : sorted
+  const nums = numericCols(cols, rows)
 
   const header = (i: number, { key, label }: TableCol) => {
     const active = sort && sort.col === i ? sort.dir : 0
     const ariaSort = active === 1 ? 'ascending' : active === -1 ? 'descending' : 'none'
+    const num = nums[i] ? '1' : undefined
     if (!sortable) {
       return (
-        <th key={i} scope="col" data-col={key} aria-sort={ariaSort}>
+        <th key={i} scope="col" data-col={key} data-num={num} aria-sort={ariaSort}>
           {label}
         </th>
       )
     }
     return (
-      <th key={i} scope="col" data-col={key} aria-sort={ariaSort}>
+      <th key={i} scope="col" data-col={key} data-num={num} aria-sort={ariaSort}>
         <button
           type="button"
           className="blk-th-btn"
@@ -143,7 +160,7 @@ export function TableView({ cols, rows, sortable, filter, caption, t }: TableVie
               shown.map((row, ri) => (
                 <tr key={ri}>
                   {cols.map((_, ci) => (
-                    <td key={ci}>{row[ci] ?? ''}</td>
+                    <td key={ci} data-num={nums[ci] ? '1' : undefined}>{row[ci] ?? ''}</td>
                   ))}
                 </tr>
               ))

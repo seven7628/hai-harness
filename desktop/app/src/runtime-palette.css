@@ -67,7 +67,8 @@ html[data-skin='runtime'][data-theme='ink'] {
      体系是"实心块承载白字"。要白字读得清，只能把实心档压深（白字 5.1:1）；
      v2 的 #8aa0ff 上压白字只有 2.1:1。文字/图标/边框仍用 #8aa0ff，不受影响。 */
   --accent-solid: #4a5fd0;
-  --accent-hover: #5f76e8;
+  /* M4：hover 白字必须 ≥4.5 —— 原 #5f76e8 只有 4.01；改为比 solid 更深一档（6.7:1）。 */
+  --accent-hover: #4052b3;
 
   --diff-add: rgba(69, 214, 165, 0.12);
   --diff-del: rgba(255, 115, 134, 0.12);
