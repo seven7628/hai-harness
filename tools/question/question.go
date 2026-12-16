@@ -61,7 +61,7 @@ func NewTool(w *events.QuestionWaiter) *questionTool {
 				"`questions`: 1-8 items of {question, kind?, spec?, options?, multi?}; kind defaults to choice with options, text otherwise. " +
 				"spec: choice {options:[{id?,label,detail?,preview?}],default?} 2-8, default needs ids; multi {options,min?,max?}; " +
 				"confirm {okLabel?,cancelLabel?,danger?,reason?}; form {fields:[{id,label,type:text|textarea|number|select,options?,placeholder?,required?,max?}]} 1-6; text {}. " +
-				"Rejected, never truncated: question ≤120, option label ≤80, spec ≤8 KB. " +
+				"Rejected, never truncated: question ≤60 (one short line), option label ≤80, spec ≤8 KB. " +
 				"Legacy v1: options {label,preview?} or bare \"A\"; multi:true = kind multi; spec wins. preview: single-select only. " +
 				"Returns answer text plus one JSON line of values; unanswered marked. " + waitNote,
 			Params_: tools.Obj(map[string]any{
@@ -70,7 +70,7 @@ func NewTool(w *events.QuestionWaiter) *questionTool {
 						"question": tools.Map{
 							"type":        "string",
 							"maxLength":   events.MaxQuestionChars,
-							"description": "Question for the user (required; short question, ≤120 chars)",
+							"description": "Question for the user (required; short question, ≤60 chars)",
 						},
 						"kind": tools.Str("Optional component kind: " + events.QuestionKindNames + ". Default: choice when options are given, text otherwise."),
 						"spec": tools.Map{
@@ -274,7 +274,7 @@ const (
 	CodeTooLarge            = "too_large"             // 整份声明 > 8 KB
 	CodeUnknownKind         = "unknown_kind"          // kind 不在闭集
 	CodeQuestionMissing     = "question_missing"      // question 空/纯空白
-	CodeQuestionTooLong     = "question_too_long"     // question > 120 码点
+	CodeQuestionTooLong     = "question_too_long"     // question > 60 码点
 	CodeDetailInvalid       = "detail_invalid"        // detail 不是字符串
 	CodeDetailTooLong       = "detail_too_long"       // detail > 600 码点
 	CodeSpecInvalid         = "spec_invalid"          // spec 不是对象 / 形状解不出来

@@ -128,8 +128,8 @@ func TestKindNormalization(t *testing.T) {
 // options / label / form 字段 / 声明体积 / submit），并把**错误码**钉死 ——
 // 码与前端 widgetSpec.ts 逐字一致（同一份 fixture 两端必须报同一个码）。
 func TestKindValidationLimits(t *testing.T) {
-	long := strings.Repeat("问", events.MaxQuestionChars)              // 恰好 120 码点
-	tooLong := long + "问"                                             // 121
+	long := strings.Repeat("问", events.MaxQuestionChars)              // 恰好 60 码点
+	tooLong := long + "问"                                             // 61
 	cjk81 := strings.Repeat("选", events.MaxQuestionOptionLabel) + "项" // 81
 	bigPreview := strings.Repeat("x", events.MaxQuestionPreviewBytes+1)
 	bigSpec := `{"options":[{"label":"A","preview":"` + strings.Repeat("y", events.MaxQuestionSpecBytes) + `"},{"label":"B"}]}`
@@ -152,8 +152,8 @@ func TestKindValidationLimits(t *testing.T) {
 		{"form 数字字段小数 max", item("form", "几个？", `{"fields":[{"id":"n","label":"数量","type":"number","max":2.5}]}`), "", ""},
 		{"未知 kind", item("slider", "拖到哪档？", `{}`), CodeUnknownKind, "choice, multi, confirm, form, text"},
 		{"question 空", item("text", "   ", `{}`), CodeQuestionMissing, ""},
-		{"question 120 码点", item("text", long, `{}`), "", ""},
-		{"question 121 码点", item("text", tooLong, `{}`), CodeQuestionTooLong, "max 120"},
+		{"question 60 码点", item("text", long, `{}`), "", ""},
+		{"question 61 码点", item("text", tooLong, `{}`), CodeQuestionTooLong, "max 60"},
 		{"spec 非对象", item("choice", "用哪个？", `"options"`), CodeSpecInvalid, "must be a JSON object"},
 		{"spec 超 8KB", item("choice", "看哪份？", bigSpec), CodeTooLarge, "max 8192"},
 		{"detail 非字符串", item("text", "补充？", `{"detail":5}`), CodeDetailInvalid, "detail must be a string"},
@@ -453,7 +453,7 @@ func TestKindEventRoundTrip(t *testing.T) {
 }
 
 // TestAskUserSchemaQuestionMaxLength：JSON Schema 的 question 属性必须显式带
-// maxLength = events.MaxQuestionChars。运行期校验会拒 121 字（CodeQuestionTooLong），
+// maxLength = events.MaxQuestionChars。运行期校验会拒 61 字（CodeQuestionTooLong），
 // 但模型在调用前只能从 schema 看见硬约束（tools/base.go 的 maxLength 约定）。
 func TestAskUserSchemaQuestionMaxLength(t *testing.T) {
 	tool := NewTool(nil)

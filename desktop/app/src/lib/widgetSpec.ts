@@ -7,7 +7,7 @@
 //   · 两条入口共用一套词表 —— 载体 A `ask_user`（工具）与载体 B ```hai-ui（围栏）。
 //     两套校验器漂移一次就是「工具收了、组件渲染不了」；共享 fixture
 //     `testdata/widgets/*.json` 被 Go 侧（tools/question）与本文件同时读取，谁放宽谁红。
-//   · 上限是**硬拒不是截断**（§2）：声明 8 KB / value 2 KB / question 120 / detail 600 /
+//   · 上限是**硬拒不是截断**（§2）：声明 8 KB / value 2 KB / question 60 / detail 600 /
 //     submit.label 20 / 选项 label 80 / form 字段值 500。截断会让「模型以为用户看见了」。
 //   · 上下文预算只有压缩一条杠杆（AGENTS.md）→ 这里不生产任何要进 prompt 的常量表，
 //     只做数据校验；渲染与回传是 W3 的事。
@@ -44,7 +44,7 @@ export const WIDGET_MAX_BYTES = 8192
 /** 回答 `value` 序列化后的字节上限（§2「value 序列化 ≤ 2 KB」，由回传侧执行，此处只给口径）。 */
 export const WIDGET_VALUE_MAX_BYTES = 2048
 /** `question` 码点上限。 */
-export const WIDGET_QUESTION_MAX = 120
+export const WIDGET_QUESTION_MAX = 60
 /** `detail` 码点上限。 */
 export const WIDGET_DETAIL_MAX = 600
 /** `submit.label` 码点上限。 */

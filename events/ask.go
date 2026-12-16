@@ -73,7 +73,7 @@ func IsQuestionKind(kind string) bool {
 // 为什么拒绝而不是截断：截断会把「模型以为用户看见了」变成「用户没看见」，而模型无从得知；
 // 报错能让它在下一次调用里自我修正（校验在 tools/question.ValidateComponent，错误文案写清怎么改）。
 const (
-	MaxQuestionChars        = 120  // 题干
+	MaxQuestionChars        = 60   // 题干（2026-12-16：120→60，ask 卡里 16px 题干 2 行内可读全）
 	MaxQuestionDetailChars  = 600  // 题干下的一行说明（纯文本）
 	MaxQuestionSubmitLabel  = 20   // submit.label（读者看到的按钮文案）
 	MaxQuestionOptionLabel  = 80   // 选项 label 与 detail
