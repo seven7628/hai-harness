@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -19,14 +21,16 @@ const tinyPNGB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8
 type stubImageBackend struct {
 	name     string
 	model    string
+	maxRefs  int // 0 = 不支持参考图（ReferenceCapacity 未声明时的同值）
 	images   []media.GeneratedImage
 	err      error
 	progress []media.ImageGenProgress
 	lastReq  media.ImageGenerateRequest
 }
 
-func (b *stubImageBackend) Name() string  { return b.name }
-func (b *stubImageBackend) Model() string { return b.model }
+func (b *stubImageBackend) Name() string       { return b.name }
+func (b *stubImageBackend) Model() string      { return b.model }
+func (b *stubImageBackend) MaxReferences() int { return b.maxRefs }
 func (b *stubImageBackend) Generate(_ context.Context, req media.ImageGenerateRequest, onProgress func(media.ImageGenProgress)) ([]media.GeneratedImage, error) {
 	b.lastReq = req
 	if onProgress != nil {
@@ -57,6 +61,9 @@ func (s *stubMediaStore) Put(_ context.Context, data []byte, mime, alt string, o
 	ref.Width, ref.Height = 64, 64
 	return ref, nil
 }
+
+func (s *stubMediaStore) LookupID(string) (media.Record, bool) { return media.Record{}, false }
+func (s *stubMediaStore) Read(string) ([]byte, error)          { return nil, core.ErrMediaMissing }
 
 func tinyPNG(t *testing.T) []byte {
 	t.Helper()
@@ -211,5 +218,222 @@ func TestImageGenToolValidParams(t *testing.T) {
 		if !res[0].IsError || res[0].ToolError == nil || res[0].ToolError.Code != tc.code {
 			t.Fatalf("args %s: want %s, got %+v / %+v", tc.args, tc.code, res[0], res[0].ToolError)
 		}
+	}
+}
+
+// newRealMediaStore 打开临时目录的真实媒体库（引用解析/落盘走真实现）。
+func newRealMediaStore(t *testing.T) *media.Store {
+	t.Helper()
+	st, err := media.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("media.Open: %v", err)
+	}
+	return st
+}
+
+// TestImageGenToolReferenceByMediaID 图生图：reference 传 med_<id>（上一轮产出/用户上传
+// 占位符给出的 id）→ 字节读回传给后端；Origin 标 derived + reference sha。
+func TestImageGenToolReferenceByMediaID(t *testing.T) {
+	st := newRealMediaStore(t)
+	ref, err := st.Put(context.Background(), tinyPNG(t), "image/png", "uploaded cat", &core.MediaOrigin{Source: "uploaded"})
+	if err != nil {
+		t.Fatalf("Put reference: %v", err)
+	}
+	backend := &stubImageBackend{
+		name: "openai", model: "gpt-image-1", maxRefs: 16,
+		images: []media.GeneratedImage{{Data: tinyPNG(t), Mime: "image/png", RevisedPrompt: "a blue cat"}},
+	}
+	tool := NewImageGenTool(st, backend)
+	res, _, _ := runImageGen(t, tool, `{"prompt":"make it blue","reference":["`+ref.ID+`"]}`)
+	if res.IsError {
+		t.Fatalf("unexpected error result: %s", res.Result)
+	}
+	if len(backend.lastReq.References) != 1 {
+		t.Fatalf("backend references = %d, want 1", len(backend.lastReq.References))
+	}
+	if string(backend.lastReq.References[0].Data) != string(tinyPNG(t)) {
+		t.Fatalf("reference bytes were not forwarded")
+	}
+	if backend.lastReq.References[0].Mime != "image/png" {
+		t.Fatalf("reference mime = %q", backend.lastReq.References[0].Mime)
+	}
+	if !strings.Contains(res.Result, "Edited 1 image(s)") || !strings.Contains(res.Result, ref.ID) {
+		t.Fatalf("result text should mention edit + reference id: %q", res.Result)
+	}
+	// 产出落到库里：读回顾记录检查 Origin（输入/输出夹具同字节 → 同一 sha，
+	// 以最后一条记录为准；origin 由本次 Put 写入）。
+	recs, err := st.Records()
+	if err != nil {
+		t.Fatalf("Records: %v", err)
+	}
+	var outRec *media.Record
+	for i := range recs {
+		if recs[i].Origin != nil && recs[i].Origin.Source == "derived" {
+			outRec = &recs[i]
+		}
+	}
+	if outRec == nil {
+		t.Fatalf("no derived origin recorded: %+v", recs)
+	}
+	if outRec.Origin.Source != "derived" || outRec.Origin.Reference != ref.SHA256 {
+		t.Fatalf("origin = %+v, want derived with reference %s", outRec.Origin, ref.SHA256)
+	}
+	if outRec.Origin.Params["reference"] != ref.ID {
+		t.Fatalf("origin params reference = %q, want %q", outRec.Origin.Params["reference"], ref.ID)
+	}
+}
+
+// TestImageGenToolReferenceByWorkspacePath 图生图：reference 传工作区内的图片路径；
+// 逃逸（.. / 绝对路径出界 / 软链出界）一律拒绝（invalid_arguments）。
+func TestImageGenToolReferenceByWorkspacePath(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	png := tinyPNG(t)
+	if err := os.WriteFile(filepath.Join(ws, "assets", "cat.png"), png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "secret.png")
+	if err := os.WriteFile(outside, png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(ws, "assets", "link.png")); err != nil {
+		t.Fatal(err)
+	}
+
+	st := newRealMediaStore(t)
+	backend := &stubImageBackend{name: "openai", model: "gpt-image-1", maxRefs: 16,
+		images: []media.GeneratedImage{{Data: png, Mime: "image/png"}}}
+	tool := NewImageGenTool(st, backend).WithWorkspaceRoot(ws)
+
+	res, _, _ := runImageGen(t, tool, `{"prompt":"restyle","reference":["assets/cat.png"]}`)
+	if res.IsError {
+		t.Fatalf("workspace reference failed: %s", res.Result)
+	}
+	if len(backend.lastReq.References) != 1 || string(backend.lastReq.References[0].Data) != string(png) {
+		t.Fatalf("workspace reference bytes not forwarded: %+v", backend.lastReq.References)
+	}
+	// Origin.Reference 是文件内容的 sha（与 med 引用同一口径）。
+	recs, _ := st.Records()
+	var sawRef bool
+	for _, r := range recs {
+		if r.Origin != nil && r.Origin.Source == "derived" {
+			if r.Origin.Reference != sha256Hex(png) {
+				t.Fatalf("origin.Reference = %q, want sha of file bytes", r.Origin.Reference)
+			}
+			sawRef = true
+		}
+	}
+	if !sawRef {
+		t.Fatalf("derived origin not recorded")
+	}
+
+	for _, bad := range []string{"../secret.png", outside, "assets/link.png", "assets/missing.png"} {
+		res, _, _ := runImageGen(t, tool, `{"prompt":"restyle","reference":["`+bad+`"]}`)
+		if !res.IsError || res.ToolError == nil || res.ToolError.Code != "invalid_arguments" {
+			t.Fatalf("reference %q: want invalid_arguments, got %+v / %+v", bad, res, res.ToolError)
+		}
+	}
+}
+
+// TestImageGenToolReferenceParamsNormalized Origin.Params 只记对外标识：传工作区内的
+// 绝对路径时折算成相对路径 —— 本机绝对路径不进事件/会话（跨机器可读）。
+func TestImageGenToolReferenceParamsNormalized(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	abs := filepath.Join(ws, "assets", "cat.png")
+	png := tinyPNG(t)
+	if err := os.WriteFile(abs, png, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := newRealMediaStore(t)
+	backend := &stubImageBackend{name: "openai", model: "gpt-image-1", maxRefs: 16,
+		images: []media.GeneratedImage{{Data: png, Mime: "image/png"}}}
+	tool := NewImageGenTool(st, backend).WithWorkspaceRoot(ws)
+	res, _, _ := runImageGen(t, tool, `{"prompt":"restyle","reference":["`+abs+`"]}`)
+	if res.IsError {
+		t.Fatalf("absolute in-workspace reference failed: %s", res.Result)
+	}
+	recs, err := st.Records()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	for _, r := range recs {
+		if r.Origin != nil && r.Origin.Source == "derived" {
+			got = r.Origin.Params["reference"]
+		}
+	}
+	if got != "assets/cat.png" {
+		t.Fatalf("origin params reference = %q, want workspace-relative assets/cat.png", got)
+	}
+	// 只有工作区内的相对形态进 Origin（全量记录里不得出现本机绝对路径）。
+	for _, r := range recs {
+		if r.Origin != nil && strings.Contains(r.Origin.Params["reference"], ws) {
+			t.Fatalf("absolute workspace path leaked into origin params: %q", r.Origin.Params["reference"])
+		}
+	}
+}
+
+// TestImageGenToolReferenceCapacity 容量闸：后端不支持编辑 → media_unsupported；
+// 超过后端容量 → invalid_arguments；未知 med id → invalid_arguments；文件丢了 → media_missing。
+func TestImageGenToolReferenceCapacity(t *testing.T) {
+	st := newRealMediaStore(t)
+	png := tinyPNG(t)
+	ref, err := st.Put(context.Background(), png, "image/png", "cat", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 后端容量 0（如 dall-e-3 / 未声明容量的实现）→ media_unsupported，参数层就拦住。
+	noEdit := &stubImageBackend{name: "openai", model: "dall-e-3", maxRefs: 0,
+		images: []media.GeneratedImage{{Data: png, Mime: "image/png"}}}
+	res, _, _ := runImageGen(t, NewImageGenTool(st, noEdit), `{"prompt":"x","reference":["`+ref.ID+`"]}`)
+	if !res.IsError || res.ToolError == nil || res.ToolError.Code != "media_unsupported" {
+		t.Fatalf("no-edit backend: want media_unsupported, got %+v / %+v", res, res.ToolError)
+	}
+	if len(noEdit.lastReq.References) != 0 {
+		t.Fatalf("unsupported backend must not be called")
+	}
+
+	// 容量 1 但传 2 张 → invalid_arguments（不悄悄只用第一张）。
+	oneRef := &stubImageBackend{name: "comfyui", model: "sd", maxRefs: 1,
+		images: []media.GeneratedImage{{Data: png, Mime: "image/png"}}}
+	res, _, _ = runImageGen(t, NewImageGenTool(st, oneRef), `{"prompt":"x","reference":["`+ref.ID+`","`+ref.ID+`"]}`)
+	if !res.IsError || res.ToolError == nil || res.ToolError.Code != "invalid_arguments" {
+		t.Fatalf("over capacity: want invalid_arguments, got %+v / %+v", res, res.ToolError)
+	}
+
+	// 未知 med id → invalid_arguments（模型可改正）。
+	capable := &stubImageBackend{name: "openai", model: "gpt-image-1", maxRefs: 16,
+		images: []media.GeneratedImage{{Data: png, Mime: "image/png"}}}
+	res, _, _ = runImageGen(t, NewImageGenTool(st, capable), `{"prompt":"x","reference":["med_0000000000000000"]}`)
+	if !res.IsError || res.ToolError == nil || res.ToolError.Code != "invalid_arguments" {
+		t.Fatalf("unknown id: want invalid_arguments, got %+v / %+v", res, res.ToolError)
+	}
+
+	// 文件从库里消失 → media_missing（不静默当文生图）。
+	if err := os.Remove(filepath.Join(st.Root(), ref.SHA256[:2], ref.SHA256+".png")); err != nil {
+		t.Fatalf("remove asset: %v", err)
+	}
+	res, _, _ = runImageGen(t, NewImageGenTool(st, capable), `{"prompt":"x","reference":["`+ref.ID+`"]}`)
+	if !res.IsError || res.ToolError == nil || res.ToolError.Code != "media_missing" {
+		t.Fatalf("missing bytes: want media_missing, got %+v / %+v", res, res.ToolError)
+	}
+}
+
+// TestImageGenToolReferenceSchema schema 带 reference 参数（模型看得到它才能用图生图）。
+func TestImageGenToolReferenceSchema(t *testing.T) {
+	tool := NewImageGenTool(&stubMediaStore{}, &stubImageBackend{name: "openai"})
+	params, ok := tool.Parameters().(map[string]any)
+	if !ok {
+		t.Fatalf("Parameters type = %T", tool.Parameters())
+	}
+	props, _ := params["properties"].(map[string]any)
+	if _, has := props["reference"]; !has {
+		t.Fatalf("schema missing reference param: %+v", props)
 	}
 }

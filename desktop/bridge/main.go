@@ -391,6 +391,9 @@ type bridgeSession struct {
 	// hubGroupBusy 该群会话已投递但尚未 AgentEnd 的唤醒。忙时不投第二个快照，
 	// 避免两个 round 共用一次 AgentEnd。
 	hubGroupBusy atomic.Bool
+	// hubRunMedia 本轮根 run 产出的媒体引用（P3 Hub 时间线卡片，见 hub_media.go）。
+	// AgentStart 清空、emit 里收集、AgentEnd 收尾时挂到回复消息上。
+	hubRunMedia []core.MediaRef
 	// hubDelta Hub 流式草稿的生产侧（nil = 项目会话）：群/DM 都按 LLM 轮次分段，
 	// 每段一条草稿、一次 LLMEnd 收口一段。只在 emit 的 run goroutine 写。
 	hubDelta *hubDeltaSink
@@ -860,6 +863,9 @@ func (bs *bridgeSession) emit(e events.Event) {
 			}
 		}
 		bs.resetLive() // 新 run：旧 run 的残留文本不能串到这一轮
+		if ev.ParentRunId == "" && ev.Depth == 0 {
+			bs.hubRunMedia = nil // 新一轮根 run：清掉上一轮的媒体收集
+		}
 	case *events.UserInputsConsumed:
 		// 相关性（§6.7.2）：只认 batch 开口（Injected=插话不算新任务）。
 		// 注入路径消费到的 hub_task 不能静默丢：闸门失效 → 任务 failed + 告警。
@@ -974,6 +980,15 @@ func (bs *bridgeSession) emit(e events.Event) {
 		}
 	case *events.ToolResponse:
 		bs.lastActive.Store(time.Now().UnixMilli()) // 有产出 → 更新最近活跃
+		// 工具产出的媒体（image_gen）：收集给 Hub 回复消息（P3 时间线卡片）。
+		// 子 agent 的工具不进主时间线（AgentTaskId 非空跳过）。
+		if ev.AgentTaskId == "" {
+			for i := range ev.Media {
+				if ev.Media[i].Ref != nil {
+					bs.addHubRunMedia(*ev.Media[i].Ref)
+				}
+			}
+		}
 		if todoResponseCarriesSnapshot(ev) {
 			// 快照属主 = 发出本次调用的运行（事件携带；见 events.ToolResponse.Todos）：
 			// 子 agent 的 todo_* 带它自己那份清单，主会话清单不得被顶掉。
@@ -983,6 +998,12 @@ func (bs *bridgeSession) emit(e events.Event) {
 		}
 		if strings.HasPrefix(ev.Name, "Cron") {
 			bs.out.writeLine(map[string]any{"event_type": "cron_changed", "workspace": bs.workspace, "session_id": bs.id})
+		}
+	case *events.MediaEnd:
+		// 模型原生产出的媒体终图（Responses hosted image_generation）：终态完成后
+		// 收集引用给 Hub 回复消息；失败/拒答没有可挂的资产（错误已在流里显示）。
+		if ev.Status == "completed" && ev.Media != nil && ev.Media.SHA256 != "" && ev.AgentTaskId == "" {
+			bs.addHubRunMedia(*ev.Media)
 		}
 	case *events.AgentEnd:
 		// 选区引用收尾（V2 §12.2 M11）：只清**已注入**的 refs —— 用户在这次运行期间
@@ -3376,6 +3397,9 @@ func (m *manager) dispatch(c command) {
 					MimeType: str(bm, "mime_type"),
 				})
 			}
+			// 用户贴的图登记进媒体库（P2 图生图）：挂 Ref/Placeholder/Wire（保留 Content），
+			// 模型才能在 image_gen 的 reference 里用 med_<id> 指向它（见 media.go）。
+			importUserImageBlocks(blocks)
 			// 图片体积闸门（P0）：单条消息的图片总量必须留在 stdin 单行上限内，
 			// 否则整批 ask_batch 会被「command line too long」拒绝——那条错误
 			// 用户完全无法行动（不知道是图太大还是消息太多）。此处按条精确报错 + 专属
@@ -4317,6 +4341,12 @@ func (m *manager) dispatch(c command) {
 			return
 		}
 		m.resp(c, true, "", map[string]any{"path": p})
+
+	case "media_save": // 卡片动作「保存到工作区」：媒体库图 → <workspace>/assets/（见 media_actions.go）
+		m.handleMediaSave(c, ws)
+
+	case "media_save_artifact": // 卡片动作「保存为产物」：经 platform 的 Artifact 工具建 page 产物
+		m.handleMediaSaveArtifact(c, ws)
 
 	case "file_preview":
 		path := str(c.Payload, "path")
@@ -6907,7 +6937,7 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		m.registerOfficeTools(eng, ws.path)
 		// 图像生成工具（2026-12-10）：后端没配（无可生图模型 / 无 ComfyUI）则不注册 ——
 		// 注册一个注定 media_unsupported 的工具只白耗模型轮次。
-		m.registerImageGenTool(eng)
+		m.registerImageGenTool(eng, workspace)
 		// UI 快照查询工具（PR-12）：**无条件**注册 —— 渲染层没连上时它回答
 		// {ok:false, reason:"no_snapshot"}，那是状态而不是失败（见 ui_tools.go）。
 		m.registerUITools(eng)

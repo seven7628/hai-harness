@@ -3995,6 +3995,10 @@ export interface AppState {
   // 中间隔着一层，透传回调会污染 4 个组件的签名；而"发到输入框"本质是全局意图。
   // 为什么不存进 Composer 的 draftTexts：那个 state 是 Composer 私有的，外部写不进去。
   widgetReply?: { id: string; text: string; ts: number }
+  // 卡片动作「用这张图继续改」（2026-12-16 P2）：把图片附件（+ 预填文案）注入 Composer
+  // 草稿的一次性信号。与 widgetReply 同一条理由：Composer 的 draftAttachments 是私有
+  // state，外部写不进去，只能经全局意图；Composer 消费后立即 clearComposerInject()。
+  composerInject?: { id: string; images: QueuedContent[]; text?: string; ts: number }
   /**
    * 原生组件（```hai-ui）的动作 → 待发送条。**按草稿键分域**（key = Composer 的 draftKey）：
    * 动作属于「那一份草稿」，切会话不该跟着漂（与附件/引用 chips 同一条约定）。
@@ -4019,6 +4023,12 @@ export interface AppState {
   // 同 id 重复投递被丢弃（iframe 重挂载/重复点击都会重发同一条）。
   receiveWidgetReply(text: string, id: string): void
   clearWidgetReply(): void
+  // 图像卡片动作（P2）：把附件+文案注入 Composer（不自动发送）；Composer 消费后清空。
+  injectComposerImages(images: QueuedContent[], text?: string): void
+  clearComposerInject(): void
+  // 图像卡片动作（P2）：保存到当前工作区 assets/；保存为产物（Open Artifact）。均带 toast。
+  saveMediaToWorkspace(sha: string): Promise<{ ok: boolean; path?: string; rel?: string; error?: string }>
+  saveMediaAsArtifact(sha: string): Promise<{ ok: boolean; url?: string; view_url?: string; error?: string }>
   /**
    * 原生组件动作 → 待发送条（**绝不自动发送**）。返回：
    *  · `staged`    已进条；
@@ -11911,6 +11921,46 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   clearWidgetReply: () => {
     if (get().widgetReply) set({ widgetReply: undefined })
+  },
+
+  // 图像卡片 → Composer 注入（P2）：只写一次性信号，绝不自动发送（用户补完指令再发）。
+  injectComposerImages: (images, text) => {
+    if (!images || images.length === 0) return
+    const body = typeof text === 'string' && text.trim() ? text.trim() : undefined
+    set({ composerInject: { id: `ci-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, images: [...images], ...(body ? { text: body } : {}), ts: Date.now() } })
+  },
+  clearComposerInject: () => {
+    if (get().composerInject) set({ composerInject: undefined })
+  },
+
+  // 「保存到工作区」：bridge 把媒体库文件复制到 <workspace>/assets/（重名加后缀）。
+  saveMediaToWorkspace: async (sha) => {
+    if (!sha) return { ok: false, error: 'missing sha' }
+    const r = await sendData({ type: 'media_save', payload: { sha } } as Omit<BridgeCommand, 'id'>)
+    if (!r.ok) {
+      const error = r.error || r.code || i18nT('media.saveWorkspaceFail')
+      get().showToast(error, 'error')
+      return { ok: false, error }
+    }
+    const d = (r.data ?? {}) as { path?: string; rel?: string }
+    const shown = d.rel || d.path || ''
+    get().showToast(i18nT('media.savedWorkspace').replace('{path}', shown), 'ok')
+    return { ok: true, path: d.path, rel: d.rel }
+  },
+
+  // 「保存为产物」：bridge 经 platform 的 Artifact 工具建 page 产物并写图。
+  saveMediaAsArtifact: async (sha) => {
+    if (!sha) return { ok: false, error: 'missing sha' }
+    const sid = get().activeSessionId
+    const r = await sendData({ type: 'media_save_artifact', payload: { sha, ...(sid ? { session_id: sid } : {}) } } as Omit<BridgeCommand, 'id'>)
+    if (!r.ok) {
+      const error = r.error || r.code || i18nT('media.saveArtifactFail')
+      get().showToast(error, 'error')
+      return { ok: false, error }
+    }
+    const d = (r.data ?? {}) as { url?: string; view_url?: string }
+    get().showToast(i18nT('media.savedArtifact'), 'ok')
+    return { ok: true, url: d.url, view_url: d.view_url }
   },
 
   // ── 原生组件动作 → 待发送条（```hai-ui；协议 §7）────────────────────────────────

@@ -64,7 +64,6 @@
 }
 
 .mc-thumb:focus-visible,
-.mc-btn:focus-visible,
 .mc-stop:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
@@ -141,7 +140,9 @@
 }
 
 .mc-bar {
-  flex: 1;
+  /* min-width：窄卡（多图网格 2 列）里进度条不许被文字挤成 0 宽（挤不下就整条换行）。 */
+  flex: 1 1 56px;
+  min-width: 56px;
   height: 4px;
   border-radius: 999px;
   background: var(--ink-line);
@@ -283,19 +284,54 @@
   flex: 1;
 }
 
-.mc-btn {
-  border: 0;
+/* 动作条（P2 图生图，2026-12-16）：主按钮 = 实心 --accent-solid 白字，次按钮 = ghost outline。
+   规则见 AGENTS.md §3 第 2/7 条：文本压在填充色上一律用 --accent-solid（hover --accent-hover）。 */
+.mc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.mc-act {
+  border: 1px solid var(--ink-line);
   background: transparent;
   color: var(--ink-2);
   font-size: 11px;
-  padding: 2px 6px;
-  border-radius: 6px;
+  line-height: 1.5;
+  padding: 2px 7px;
+  border-radius: 8px;
   cursor: pointer;
+  transition:
+    border-color 140ms var(--ease),
+    background-color 140ms var(--ease),
+    color 140ms var(--ease);
 }
 
-.mc-btn:hover {
-  background: var(--paper-3);
+.mc-act:hover:not(:disabled) {
+  border-color: var(--ink-line-2);
   color: var(--ink);
+}
+
+.mc-act:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.mc-act:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.mc-act-primary {
+  border-color: transparent;
+  background: var(--accent-solid);
+  color: #fff;
+}
+
+.mc-act-primary:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--accent-hover);
+  color: #fff;
 }
 
 /* ————— 灯箱（与 UserBlock 的 .rt-lb 同一形态） ————— */

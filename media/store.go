@@ -120,6 +120,9 @@ func (s *Store) Put(ctx context.Context, data []byte, mime, alt string, origin *
 	if err != nil {
 		return core.MediaRef{}, err
 	}
+	// Origin 随引用一起回传：调用方拿它做占位符（prompt/来源标签）与 UI 卡片元信息
+	// （模型/尺寸/prompt）。只写进索引不写进 ref 会让事件里的 MediaRef 丢来源。
+	ref.Origin = origin
 
 	dst := s.shardPath(sha, ext)
 	if st, statErr := os.Stat(dst); statErr == nil && st.Size() == int64(len(data)) {
@@ -227,6 +230,70 @@ func (s *Store) Read(sha string) ([]byte, error) {
 func (s *Store) Exists(sha string) bool {
 	_, err := s.Path(sha)
 	return err == nil
+}
+
+// LookupID 按对外 id（`med_<sha16>`）找记录（图生图/编辑的 reference 解析入口）。
+//
+// 为什么不用映射表：id 就是摘要前缀（core.MediaIDOf），离线可校验，不需要额外状态。
+// 索引优先；索引缺失（崩溃后自愈前）按分片目录前缀兜底 —— 与 Path 同一条纪律。
+// id 形态不合法 / 找不到 → false（调用方报 invalid_arguments，不猜）。
+func (s *Store) LookupID(id string) (Record, bool) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if !strings.HasPrefix(id, "med_") {
+		return Record{}, false
+	}
+	prefix := strings.TrimPrefix(id, "med_")
+	if len(prefix) != 16 || !isLowerHex(prefix) {
+		return Record{}, false
+	}
+	if recs, err := s.loadIndex(); err == nil {
+		for _, r := range recs {
+			if strings.HasPrefix(r.SHA, prefix) {
+				return r, true
+			}
+		}
+	}
+	// 索引没有（或坏了）：分片目录按前缀扫。
+	matches, _ := filepath.Glob(filepath.Join(s.root, prefix[:2], prefix+"*"))
+	for _, m := range matches {
+		base := filepath.Base(m)
+		ext := filepath.Ext(base)
+		sha := strings.TrimSuffix(base, ext)
+		if len(sha) != 64 || !strings.HasPrefix(sha, prefix) || !isLowerHex(sha) {
+			continue
+		}
+		st, err := os.Stat(m)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		return Record{SHA: sha, Mime: MimeOfExt(ext), Bytes: st.Size()}, true
+	}
+	return Record{}, false
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// MimeOfExt 扩展名 → mime（与 core.MediaExt 同源白名单）。不认识返回 ""。
+func MimeOfExt(ext string) string {
+	switch strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), ".")) {
+	case "png":
+		return "image/png"
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "webp":
+		return "image/webp"
+	case "gif":
+		return "image/gif"
+	}
+	return ""
 }
 
 // Records 读全量索引（last-wins，tombstone 过滤掉）。
@@ -379,7 +446,12 @@ func copyFile(src, dst string) error {
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		_ = out.Close()
+		_ = os.Remove(dst) // 半截副本不能留在用户工作区（看起来像成功保存的文件）
 		return err
 	}
-	return out.Close()
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
+		return err
+	}
+	return nil
 }

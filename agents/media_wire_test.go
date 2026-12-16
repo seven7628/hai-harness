@@ -252,3 +252,46 @@ func TestImageOutputRequestGate(t *testing.T) {
 		t.Fatalf("Output must be nil when image output is off: %+v", reqOff.Output)
 	}
 }
+
+// TestMaterializeUserUploadGetsMedLabel 用户消息里带 Ref 的图片（P2 图生图）：线上在
+// 图片前补一行带 med_id 的占位符标签（模型据此把它作为 image_gen 的 reference）；
+// 工具消息不加标签（结果文本里已有 med_id）；旧内联图（无 Ref）逐字节不变。
+func TestMaterializeUserUploadGetsMedLabel(t *testing.T) {
+	store, ref := storeWithBytes(t, tinyPNG(t))
+	loop := NewAgentLoop(WithMediaStore(store))
+	imgBlock := core.Content{
+		Type: ref.Kind, Ref: &ref, MimeType: ref.Mime,
+		Placeholder: "[uploaded image · " + ref.ID + " · 64x64 · png]",
+		Wire:        core.WireInline,
+		Content:     "data:image/png;base64,AAAA", // 用户上传保留内联 data URL
+	}
+	userMsg := core.Message{Role: core.User, Content: []core.Content{
+		{Type: core.ContentTypeText, Content: "改成蓝色"}, imgBlock,
+	}}
+	toolMsg := core.Message{Role: core.Tool, ToolCallId: "c1", Content: []core.Content{
+		{Type: core.ContentTypeText, Content: "Generated 1 image(s)."}, imgBlock,
+	}}
+	out, err := loop.materializeMediaForRequest([]core.Message{userMsg, toolMsg})
+	if err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	// 用户消息：text → 占位符标签 → 图片（data URL 原样保留）。
+	ub := out[0].Content
+	if len(ub) != 3 {
+		t.Fatalf("user blocks = %d, want 3: %+v", len(ub), ub)
+	}
+	if ub[0].Content != "改成蓝色" || ub[1].Type != core.ContentTypeText || !strings.Contains(ub[1].Content, ref.ID) {
+		t.Fatalf("user label missing med id: %+v", ub)
+	}
+	if ub[2].Content != "data:image/png;base64,AAAA" {
+		t.Fatalf("user image content changed: %q", ub[2].Content)
+	}
+	// 工具消息：只有原文 + 图片，不额外加标签（TextBlocks() 会把占位符当正文）。
+	if len(out[1].Content) != 2 {
+		t.Fatalf("tool blocks = %d, want 2: %+v", len(out[1].Content), out[1].Content)
+	}
+	// 存储形态消息未被改写。
+	if len(userMsg.Content) != 2 || userMsg.Content[1].Content != "data:image/png;base64,AAAA" {
+		t.Fatalf("stored user message mutated: %+v", userMsg.Content)
+	}
+}

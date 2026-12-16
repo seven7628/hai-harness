@@ -12,6 +12,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -22,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/media"
 	"github.com/seven7628/hai-harness/provider"
 	"github.com/seven7628/hai-harness/tools"
@@ -29,26 +33,34 @@ import (
 )
 
 var (
-	sharedMediaOnce sync.Once
+	sharedMediaMu   sync.Mutex
 	sharedMediaVal  *media.Store
+	sharedMediaRoot string
 )
 
 // sharedMediaStore 进程级媒体库（~/.go-code/media）。
 // 首次取用时打开，并跑一次启动回收（stop-the-world：此时还没有任何会话在接受命令）。
 // 打不开（权限/磁盘）→ 返回 nil 并在 stderr 如实报错：媒体输出会以 media_unsupported
 // 失败（不静默丢图），但文本对话不受影响。
+//
+// 缓存按「当前根」判定而不是 sync.Once：APP 数据目录可变（测试隔离 appDataDirOverride
+// 按用例切换），缓存住第一个根会让后续用例拿到已删除目录里的 store。
 func sharedMediaStore() *media.Store {
-	sharedMediaOnce.Do(func() {
-		dir := mediaDir()
-		st, err := media.Open(dir)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "⚠ 媒体库不可用（%s）: %v\n", dir, err)
-			return
-		}
-		sharedMediaVal = st
-		runStartupMediaGC(st)
-	})
-	return sharedMediaVal
+	dir := mediaDir()
+	sharedMediaMu.Lock()
+	defer sharedMediaMu.Unlock()
+	if sharedMediaVal != nil && sharedMediaRoot == dir {
+		return sharedMediaVal
+	}
+	st, err := media.Open(dir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "⚠ 媒体库不可用（%s）: %v\n", dir, err)
+		sharedMediaVal, sharedMediaRoot = nil, dir
+		return nil
+	}
+	sharedMediaVal, sharedMediaRoot = st, dir
+	runStartupMediaGC(st)
+	return st
 }
 
 // runStartupMediaGC 启动回收。
@@ -302,7 +314,8 @@ func hasStringIn(list []string, want string) bool {
 }
 
 // registerImageGenTool 把 image_gen 注册进会话引擎（后端没配则不注册）。
-func (m *manager) registerImageGenTool(eng *tools.Engine) {
+// workspace = 参考图路径解析锚点（image_gen 的 reference 可以传工作区内图片路径）。
+func (m *manager) registerImageGenTool(eng *tools.Engine, workspace string) {
 	if eng == nil {
 		return
 	}
@@ -314,5 +327,110 @@ func (m *manager) registerImageGenTool(eng *tools.Engine) {
 	if backend == nil {
 		return
 	}
-	eng.RegisterTool(context.Background(), builtin.NewImageGenTool(st, backend))
+	eng.RegisterTool(context.Background(), builtin.NewImageGenTool(st, backend).WithWorkspaceRoot(workspace))
+}
+
+// importUserImageBlocks 把用户输入里的内联图片（data URL）登记进媒体库，并在块上
+// 挂 Ref/Placeholder/Wire（P2 图生图，2026-12-16）。
+//
+// 为什么必须登记：模型要编辑用户刚贴的图，就得在 image_gen 的 reference 里指向它
+// —— 唯一稳定标识是媒体库的 `med_<sha16>`。登记后线上展开（agents/media_wire.go）
+// 会在用户图片前加一行带 med_id 的占位符，模型据此传 reference。
+//
+// 不改写 Content：UI/事件重放仍按 data URL 渲染（旧形状），线上字节也保持不变
+// （materialize 对 Content != "" 的 inline 块原样放行）。登记失败（磁盘满/权限）
+// 不阻断用户消息：原样发送（旧行为）并在 stderr 留痕。
+func importUserImageBlocks(blocks []core.Content) {
+	st := sharedMediaStore()
+	if st == nil || len(blocks) == 0 {
+		return
+	}
+	for i := range blocks {
+		c := &blocks[i]
+		if c.Type != core.ContentTypeImage || c.Ref != nil {
+			continue
+		}
+		if !strings.HasPrefix(strings.TrimSpace(c.Content), "data:") {
+			continue
+		}
+		data, ok := decodeImageDataURL(c.Content)
+		if !ok {
+			continue
+		}
+		// 以像素字节为准判定 mime（不信任声明）：非 png/jpeg/webp/gif 一律跳过，
+		// 保持旧行为（交给上游决定）—— 绝不把一段非图片字节当 png 存进媒体库。
+		mime := media.SniffImageMime(data)
+		if mime == "" || core.MediaExt(mime) == "" {
+			continue
+		}
+		origin := &core.MediaOrigin{Source: "uploaded", At: time.Now().UnixMilli()}
+		ref, err := ensureUserMediaRef(st, data, mime, "uploaded image", origin)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[media] import user image failed: %v\n", err)
+			continue
+		}
+		c.Ref = &ref
+		if c.Placeholder == "" {
+			c.Placeholder = media.RenderPlaceholder(ref)
+		}
+		if c.Wire == "" {
+			c.Wire = core.WireInline
+		}
+	}
+}
+
+// ensureUserMediaRef 内容已在库里就复用（避免每轮重发同一附件给 index.jsonl 追加
+// 一堆重复记录），不在才 Put。
+func ensureUserMediaRef(st *media.Store, data []byte, mime, alt string, origin *core.MediaOrigin) (core.MediaRef, error) {
+	sum := sha256.Sum256(data)
+	sha := hex.EncodeToString(sum[:])
+	if rec, ok := st.LookupID(core.MediaIDOf(sha)); ok && rec.SHA == sha && st.Exists(sha) {
+		recMime := rec.Mime
+		if recMime == "" {
+			recMime = mime
+		}
+		if ref, err := core.NewMediaRef(sha, recMime, int64(len(data)), alt); err == nil {
+			ref.Width, ref.Height = rec.Width, rec.Height
+			// Origin 随引用回传（与 Put 同一口径）：占位符的来源标签/重新生成依赖它；
+			// 旧记录没有 Origin 时补上本次的 uploaded 来源，绝不让它退化成 generated。
+			ref.Origin = rec.Origin
+			if ref.Origin == nil {
+				ref.Origin = origin
+			}
+			return ref, nil
+		}
+	}
+	return st.Put(context.Background(), data, mime, alt, origin)
+}
+
+// decodeImageDataURL 解析 `data:<mime>;base64,<data>`（mime 由调用方按字节嗅探）。
+func decodeImageDataURL(s string) ([]byte, bool) {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "data:") {
+		return nil, false
+	}
+	comma := strings.IndexByte(s, ',')
+	if comma < 0 {
+		return nil, false
+	}
+	meta := s[len("data:"):comma]
+	parts := strings.Split(meta, ";")
+	if len(parts) < 2 {
+		return nil, false
+	}
+	isB64 := false
+	for _, p := range parts[1:] {
+		if strings.EqualFold(strings.TrimSpace(p), "base64") {
+			isB64 = true
+			break
+		}
+	}
+	if !isB64 {
+		return nil, false
+	}
+	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(s[comma+1:]))
+	if err != nil || len(data) == 0 {
+		return nil, false
+	}
+	return data, true
 }

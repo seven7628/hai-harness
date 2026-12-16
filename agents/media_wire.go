@@ -42,6 +42,27 @@ func messageHasMediaRef(m core.Message) bool {
 	return false
 }
 
+// appendUserRefLabel 用户消息里的带 Ref 图片：在线上一行占位符文本（带 med_id /
+// 尺寸 / 类型），再跟图片本身。为什么只对 User 角色：工具结果的文本里已经带
+// med_<id>（image_gen 摘要），助手历史图走 Wire=ref 只发占位符；只有用户贴的图
+// 没有任何文本载体告诉模型它的 med_id —— 没有 id，模型就没法在 image_gen 的
+// reference 里指向它。
+//
+// 旧消息（无 Ref）不进这里 → 字节与改动前逐字节相同。
+func appendUserRefLabel(blocks []core.Content, role *core.MessageRole, c core.Content) []core.Content {
+	if role == nil || *role != core.User {
+		return blocks
+	}
+	ph := c.Placeholder
+	if ph == "" && c.Ref != nil {
+		ph = media.RenderPlaceholder(*c.Ref)
+	}
+	if ph == "" {
+		return blocks
+	}
+	return append(blocks, core.Content{Type: core.ContentTypeText, Content: ph})
+}
+
 // materializeMediaForRequest 把请求消息里带 Ref 的媒体块展开成线上形态。
 //
 //   - `Wire=inline`：从 MediaStore 读出字节，填进副本的 `Content`（data URL）。
@@ -77,6 +98,10 @@ func (a *AgentLoop) materializeMediaForRequest(msgs []core.Message) ([]core.Mess
 			switch core.WireOf(c) {
 			case core.WireInline:
 				if c.Content != "" {
+					// 已带字节（用户上传图登记后的 online 形态）：原样保留 data URL。
+					// 用户消息先补一行带 med_id 的占位符标签 —— 模型据此知道把它作为
+					// image_gen 的 reference 传回来（工具消息不加：结果文本已带 med_id）。
+					blocks = appendUserRefLabel(blocks, &m.Role, c)
 					blocks = append(blocks, c)
 					continue
 				}
@@ -93,6 +118,7 @@ func (a *AgentLoop) materializeMediaForRequest(msgs []core.Message) ([]core.Mess
 				}
 				nb := c
 				nb.Content = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+				blocks = appendUserRefLabel(blocks, &m.Role, c)
 				blocks = append(blocks, nb)
 			default:
 				ph := c.Placeholder

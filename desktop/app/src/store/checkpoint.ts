@@ -67,6 +67,8 @@ export interface CheckpointMediaRef {
     model?: string
     prompt?: string
     revised_prompt?: string
+    /** 图生图的原图 sha（P2）：重新生成时回填 reference。 */
+    reference?: string
     params?: Record<string, string>
   }
 }

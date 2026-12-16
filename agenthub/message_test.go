@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+
+	"github.com/seven7628/hai-harness/core"
 )
 
 func TestMessageAttachmentsJSONRoundTrip(t *testing.T) {
@@ -113,5 +115,49 @@ func TestAgentToolViewStripsImageDataURL(t *testing.T) {
 	msg.Visibility = VisibilityOwner
 	if got := msg.AgentToolView(); got.Attachments != nil {
 		t.Fatalf("owner-only 附件泄漏: %+v", got.Attachments)
+	}
+}
+
+// Hub 时间线媒体（P3）：Media 随消息 JSON 往返；owner-only 消息的 Media 同样不能在
+// Redacted(false) 里泄漏给其他智能体（sha/id 也是内容元数据）。
+func TestMessageMediaRoundtripAndRedaction(t *testing.T) {
+	ref, err := core.NewMediaRef("ab12cd34ef5678901234567890abcdef0123456789abcdef0123456789abcdef",
+		"image/png", 1024, "一只灰猫")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref.Width, ref.Height = 64, 64
+	msg := Message{
+		Seq: 5, Kind: KindText, Sender: Sender{Kind: SenderAgent, AgentID: "a1"},
+		Text: "画好了", Media: []core.MediaRef{ref},
+	}
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsField(raw, "media") {
+		t.Fatalf("media 字段没写出: %s", raw)
+	}
+	var back Message
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if len(back.Media) != 1 || back.Media[0].ID != ref.ID || back.Media[0].Alt != "一只灰猫" {
+		t.Fatalf("media roundtrip = %+v", back.Media)
+	}
+	// 普通消息（无媒体）不写 media 字段（旧形状不变）。
+	plain, _ := json.Marshal(Message{Seq: 6, Kind: KindText, Sender: Sender{Kind: SenderHuman}, Text: "hi"})
+	if containsField(plain, "media") {
+		t.Fatalf("无媒体消息不该写出 media 字段: %s", plain)
+	}
+	// owner-only 标记：对其他智能体整条 Redacted 必须清掉 Media。
+	secret := msg
+	secret.Visibility = VisibilityOwner
+	forAgent := secret.Redacted(false)
+	if forAgent.Media != nil {
+		t.Fatalf("owner-only Media 泄漏给智能体: %+v", forAgent.Media)
+	}
+	if forHuman := secret.Redacted(true); len(forHuman.Media) != 1 {
+		t.Fatalf("人读 owner-only 应保留 Media: %+v", forHuman.Media)
 	}
 }

@@ -291,3 +291,36 @@ func TestDownscaleJPEG(t *testing.T) {
 		t.Fatalf("长边没压到 768: %dx%d", cfg.Width, cfg.Height)
 	}
 }
+
+// TestStorePutReturnsOriginAndLookupID Put 返回的引用要带 Origin（占位符/卡片
+// 元信息靠它）；LookupID 把 med_<sha16> 解析回完整记录（图生图 reference 用）；
+// 索引缺失时按分片目录兜底。
+func TestStorePutReturnsOriginAndLookupID(t *testing.T) {
+	s := newStore(t)
+	data := pngBytes(t, 6, 4)
+	origin := &core.MediaOrigin{Source: "uploaded", At: 1700000000000}
+	ref, err := s.Put(context.Background(), data, "image/png", "uploaded cat", origin)
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if ref.Origin == nil || ref.Origin.Source != "uploaded" {
+		t.Fatalf("Put ref should carry origin: %+v", ref.Origin)
+	}
+	rec, ok := s.LookupID(ref.ID)
+	if !ok || rec.SHA != ref.SHA256 || rec.Mime != "image/png" || rec.Width != 6 || rec.Height != 4 {
+		t.Fatalf("LookupID(%s) = %+v ok=%v", ref.ID, rec, ok)
+	}
+	for _, bad := range []string{"", "med_", "med_xyz", "med_" + "0123456789abcdef0", "ab12cd34ef567890"} {
+		if _, ok := s.LookupID(bad); ok {
+			t.Errorf("LookupID(%q) should fail", bad)
+		}
+	}
+	// 索引丢了（崩溃残留）：按分片目录前缀兜底仍能找到（mime 由扩展名还原）。
+	if err := os.Remove(filepath.Join(s.Root(), IndexFile)); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok = s.LookupID(ref.ID)
+	if !ok || rec.SHA != ref.SHA256 || rec.Mime != "image/png" {
+		t.Fatalf("LookupID after index loss = %+v ok=%v", rec, ok)
+	}
+}

@@ -579,13 +579,15 @@ type MediaRefView struct {
 
 // MediaOriginView 是 core.MediaOrigin 的投影（只取 UI 用得到的字段）。
 type MediaOriginView struct {
-	Source        string            `json:"source"`
-	Tool          string            `json:"tool,omitempty"`
-	Provider      string            `json:"provider,omitempty"`
-	Model         string            `json:"model,omitempty"`
-	Prompt        string            `json:"prompt,omitempty"`
-	RevisedPrompt string            `json:"revised_prompt,omitempty"`
-	Params        map[string]string `json:"params,omitempty"`
+	Source        string `json:"source"`
+	Tool          string `json:"tool,omitempty"`
+	Provider      string `json:"provider,omitempty"`
+	Model         string `json:"model,omitempty"`
+	Prompt        string `json:"prompt,omitempty"`
+	RevisedPrompt string `json:"revised_prompt,omitempty"`
+	// Reference 图生图的原图 sha（P2）：重新生成时回填 reference 用。
+	Reference string            `json:"reference,omitempty"`
+	Params    map[string]string `json:"params,omitempty"`
 }
 
 // mediaRefViewOf core.MediaRef → checkpoint 投影（nil → nil）。
@@ -601,7 +603,7 @@ func mediaRefViewOf(r *core.MediaRef) *MediaRefView {
 		v.Origin = &MediaOriginView{
 			Source: r.Origin.Source, Tool: r.Origin.Tool, Provider: r.Origin.Provider,
 			Model: r.Origin.Model, Prompt: r.Origin.Prompt, RevisedPrompt: r.Origin.RevisedPrompt,
-			Params: r.Origin.Params,
+			Reference: r.Origin.Reference, Params: r.Origin.Params,
 		}
 	}
 	return v

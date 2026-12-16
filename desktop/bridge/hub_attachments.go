@@ -288,6 +288,9 @@ func hubAttachmentImageBlocks(atts []agenthub.Attachment) []core.Content {
 			MimeType: a.ImageMIME(),
 		})
 	}
+	// 登记进媒体库并挂 Ref（P2 图生图）：Hub 智能体才能在 image_gen 的 reference
+	// 里用 med_<id> 指向用户贴的图（线上占位符由 agents/media_wire.go 注入）。
+	importUserImageBlocks(out)
 	return out
 }
 

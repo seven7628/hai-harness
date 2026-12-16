@@ -23,6 +23,7 @@ import type { HubMessage, HubRunEntry } from './types'
 import { useClearSentAttachments, useHubAttachments } from './useHubAttachments'
 import { withFileRefs } from './attachments'
 import AttachmentStrip from './AttachmentStrip'
+import HubMedia from './HubMedia'
 import HubInlineNeeds from './HubInlineNeeds'
 import HubInlineTodos from './HubInlineTodos'
 import HubAttachments from './HubAttachments'
@@ -597,6 +598,7 @@ function HubBubble({
     >
       <CollapsibleMarkdown text={msg.text ?? ''} ariaLabel={agent?.name || t('hub.message.agentFallback')} />
       <HubAttachments attachments={msg.attachments} />
+      <HubMedia media={msg.media} />
     </AgentMessage>
   )
 }

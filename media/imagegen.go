@@ -18,7 +18,7 @@ import (
 	"github.com/seven7628/hai-harness/core"
 )
 
-// ImageGenerateRequest 一次文生图请求。
+// ImageGenerateRequest 一次图像生成/编辑请求。
 //
 // 尺寸/质量/张数都按「模型给的参数」原样传给后端；后端不支持的值由后端自己
 // 忽略或报错（各厂商枚举不同，不在这一层裁剪，否则会误伤自定义端点）。
@@ -27,6 +27,18 @@ type ImageGenerateRequest struct {
 	Size    string // "1024x1024" / "1536x1024" / "auto"；空 = 后端默认
 	Quality string // "low" / "medium" / "high" / "auto"；空 = 后端默认
 	N       int    // 张数；0 当 1
+	// References 图生图/编辑的输入图（空 = 文生图）。
+	//
+	// 这是「输入」，与产出走两套预算（输入侧已有 3MiB/张 的附件压缩闸门）：
+	// 后端按自己的能力决定收几张（见 ReferenceCapacity）—— 不支持就显式报
+	// ErrMediaUnsupportedMod，绝不悄悄退回文生图。
+	References []ReferenceImage
+}
+
+// ReferenceImage 一张参考图（字节 + mime）。Mime 空时由后端按魔数嗅探。
+type ReferenceImage struct {
+	Data []byte
+	Mime string
 }
 
 // GeneratedImage 后端返回的一张图。
@@ -58,6 +70,29 @@ type ImageBackend interface {
 	Model() string
 	// Generate 生成图像。onProgress 可为 nil；实现可在任意时刻调用它（同步安全）。
 	Generate(ctx context.Context, req ImageGenerateRequest, onProgress func(ImageGenProgress)) ([]GeneratedImage, error)
+}
+
+// ReferenceCapacity 可选接口：后端最多接受多少张参考图（0 = 不支持图生图/编辑）。
+//
+// 为什么是可选接口而不是 ImageBackend 的必选方法：容量是「这个模型/端点当下
+// 能不能编辑」的事实（dall-e-3 没有 edits 端点、ComfyUI 适配器只做单图
+// img2img），工具据此在**参数层**给出可行动错误（少传几张 / 换模型），而不是
+// 等上游 400。未实现该接口一律按 0（不支持）处理 —— 不猜。
+type ReferenceCapacity interface {
+	MaxReferences() int
+}
+
+// MaxReferences 后端参考图容量；未实现 ReferenceCapacity 或返回 <=0 视为 0。
+func MaxReferences(b ImageBackend) int {
+	if b == nil {
+		return 0
+	}
+	if c, ok := b.(ReferenceCapacity); ok {
+		if n := c.MaxReferences(); n > 0 {
+			return n
+		}
+	}
+	return 0
 }
 
 // ImageBackendError 后端的分类错误（errors.Is 仍可命中包装的哨兵）。

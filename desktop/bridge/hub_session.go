@@ -24,6 +24,7 @@ import (
 
 	"github.com/seven7628/hai-harness/agenthub"
 	"github.com/seven7628/hai-harness/agents"
+	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/mcp"
 	"github.com/seven7628/hai-harness/memory"
 	"github.com/seven7628/hai-harness/provider"
@@ -303,6 +304,9 @@ func (m *manager) hubLoopOptions(ws *workspaceRuntime, sid string, spec *hubSess
 		agents.WithSkills(ws.skills), // L5：全局层技能清单
 		agents.WithSkillCapabilities(hubCaps),
 		agents.WithSubagents(ws.subagents),
+		// 图像输出门控（P3）：模型声明可生图时 Responses 走 hosted image_generation；
+		// chat 协议由 image_gen 工具承担（见 buildHubEngine 的注册）。与项目会话同口径。
+		agents.WithImageOutput(m.provCfg.modelOutputsImage(p.Provider, p.Model)),
 	}
 	if spec.MemoryInjection != "" {
 		opts = append(opts, agents.WithMemoryInjection(spec.MemoryInjection)) // L4：记忆索引
@@ -483,7 +487,7 @@ func (m *manager) hubDMSession(agentID string) (*bridgeSession, error) {
 //
 // DM 没有路由/游标：段顺序 = 段顺序，message_id 复用流式草稿的 msg_ id
 // （前端后续可以按同一个 id 用 final 替换草稿）。
-func (m *manager) appendHubReply(spec *hubSessionSpec, content string, segs []hubSegment) {
+func (m *manager) appendHubReply(spec *hubSessionSpec, content string, segs []hubSegment, media ...core.MediaRef) {
 	if spec == nil || spec.Scope.Kind != agenthub.ScopeDM {
 		return
 	}
@@ -493,20 +497,29 @@ func (m *manager) appendHubReply(spec *hubSessionSpec, content string, segs []hu
 			texts = []hubSegment{{text: text}}
 		}
 	}
-	if len(texts) == 0 {
+	// 纯媒体回复（模型只调了 image_gen、没有正文）：仍落一条带 Media 的消息
+	// —— 否则图在 Hub 时间线里无辜消失（Hub 只渲染消息，渲染不到会话事件）。
+	if len(texts) == 0 && len(media) == 0 {
 		return
+	}
+	if len(texts) == 0 {
+		texts = []hubSegment{{text: ""}}
 	}
 	st, err := m.hubStore()
 	if err != nil {
 		return
 	}
 	agentID := spec.Agent.ID
-	for _, seg := range texts {
+	for i, seg := range texts {
 		msg := &agenthub.Message{
 			Kind:   agenthub.KindText,
 			ID:     seg.messageID,
 			Sender: agenthub.Sender{Kind: agenthub.SenderAgent, AgentID: agentID},
 			Text:   seg.text,
+		}
+		// 产出挂在本轮最后一条回复上（多段时通常最后一段是「画好了」）。
+		if i == len(texts)-1 && len(media) > 0 {
+			msg.Media = media
 		}
 		seq, err := st.AppendDirectMessage(context.Background(), agentID, msg)
 		if err != nil {

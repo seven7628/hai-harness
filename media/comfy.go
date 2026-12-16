@@ -16,15 +16,25 @@ package media
 //
 // 节点图是标准的 SD 文生图最小图（CheckpointLoaderSimple → CLIPTextEncode ×2 →
 // EmptyLatentImage → KSampler → VAEDecode → SaveImage）。换 checkpoint 即可切模型。
+//
+// ## 图生图（P2，2026-12-16）
+//
+// 有参考图时：`POST /upload/image` 上传参考图 → LoadImage → ImageScale（对齐请求
+// 尺寸）→ VAEEncode → KSampler（denoise 0.6，img2img 的标准起点）→ 同一条解码/保存。
+// 适配器**只支持一张参考图**（MaxReferences=1）：多图条件化不是 SD1.5 基础图能做的
+// （要 IPAdapter/ControlNet 等额外节点），不假装支持 —— 工具在参数层就拦。
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
@@ -41,6 +51,9 @@ const (
 	maxComfyImageBytes       = 40 << 20 // 单张取回上限（ComfyUI 输出可能是 4K PNG）
 )
 
+// defaultComfyImg2ImgDenoise img2img 默认去噪强度（0.6：能改构图与配色，又保住原图主体）。
+const defaultComfyImg2ImgDenoise = 0.6
+
 // ComfyUIBackend 本地 ComfyUI 适配器。
 type ComfyUIBackend struct {
 	BaseURL string
@@ -51,11 +64,23 @@ type ComfyUIBackend struct {
 	// PollInterval 轮询 /history 的间隔（0 = 400ms）。
 	PollInterval time.Duration
 	// Seed 采样种子（0 = 每次随机）。
-	Seed   int64
-	Client *http.Client
+	Seed int64
+	// Denoise img2img 去噪强度（0 = 0.6）；文生图恒 1.0。
+	Denoise float64
+	Client  *http.Client
 }
 
 func (b *ComfyUIBackend) Name() string { return "comfyui" }
+
+// MaxReferences 实现 ReferenceCapacity：单图 img2img（见文件头注释）。
+func (b *ComfyUIBackend) MaxReferences() int { return 1 }
+
+func (b *ComfyUIBackend) denoise() float64 {
+	if b.Denoise > 0 && b.Denoise <= 1 {
+		return b.Denoise
+	}
+	return defaultComfyImg2ImgDenoise
+}
 
 func (b *ComfyUIBackend) Model() string {
 	if strings.TrimSpace(b.Checkpoint) != "" {
@@ -119,7 +144,37 @@ func (b *ComfyUIBackend) Generate(ctx context.Context, req ImageGenerateRequest,
 	if steps > maxComfyWorkflowSteps {
 		steps = maxComfyWorkflowSteps
 	}
-	wf := comfyWorkflow(ckpt, prompt, w, h, n, steps, seed)
+	var wf map[string]any
+	if len(req.References) > 0 {
+		if len(req.References) > b.MaxReferences() {
+			return nil, &ImageBackendError{
+				Backend: "comfyui",
+				Body:    fmt.Sprintf("ComfyUI img2img accepts at most %d reference image, got %d", b.MaxReferences(), len(req.References)),
+			}
+		}
+		ref := req.References[0]
+		if len(ref.Data) == 0 {
+			return nil, &ImageBackendError{Backend: "comfyui", Body: "reference image is empty"}
+		}
+		mime, err := referenceMime(ref)
+		if err != nil {
+			return nil, &ImageBackendError{Backend: "comfyui", Body: err.Error(), Sentry: core.ErrUnsupportedMime}
+		}
+		// 未指定尺寸：沿用参考图自身的比例/尺寸（缩到 ≤2048、8 的倍数），
+		// 别把 1536x1024 的图硬塞进 1024² 的方框。
+		if strings.TrimSpace(req.Size) == "" || strings.EqualFold(strings.TrimSpace(req.Size), "auto") {
+			if rw, rh := decodeSize(ref.Data); rw > 0 && rh > 0 {
+				w, h = clampComfyDimension(rw), clampComfyDimension(rh)
+			}
+		}
+		uploaded, err := b.uploadImage(ctx, ref.Data, mime)
+		if err != nil {
+			return nil, err
+		}
+		wf = comfyImg2ImgWorkflow(ckpt, prompt, uploaded, w, h, n, steps, seed, b.denoise())
+	} else {
+		wf = comfyWorkflow(ckpt, prompt, w, h, n, steps, seed)
+	}
 
 	if onProgress != nil {
 		onProgress(ImageGenProgress{Stage: "submitted", Message: "queued in ComfyUI"})
@@ -367,6 +422,107 @@ func comfyWorkflow(ckpt, prompt string, width, height, batch, steps int, seed in
 		"8": map[string]any{"class_type": "VAEDecode", "inputs": map[string]any{"samples": []any{"3", 0}, "vae": []any{"4", 2}}},
 		"9": map[string]any{"class_type": "SaveImage", "inputs": map[string]any{"filename_prefix": "hai-harness", "images": []any{"8", 0}}},
 	}
+}
+
+// clampComfyDimension 把尺寸夹到 SD 可用的范围并向下对齐 8 的倍数（latent 要求）。
+func clampComfyDimension(v int) int {
+	if v < 64 {
+		v = 64
+	}
+	if v > 2048 {
+		v = 2048
+	}
+	return (v / 8) * 8
+}
+
+// uploadImage 把参考图传到 ComfyUI 的 input 区（POST /upload/image）。
+// 文件名内容寻址（hai-ref-<sha8>.<ext> + overwrite=true）：同一张图不会越传越多份。
+func (b *ComfyUIBackend) uploadImage(ctx context.Context, data []byte, mime string) (string, error) {
+	ext := core.MediaExt(mime)
+	if ext == "" {
+		return "", &ImageBackendError{Backend: "comfyui", Body: "unsupported reference mime " + mime, Sentry: core.ErrUnsupportedMime}
+	}
+	sum := sha256.Sum256(data)
+	name := fmt.Sprintf("hai-ref-%x.%s", sum[:8], ext)
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("overwrite", "true")
+	_ = mw.WriteField("type", "input")
+	hdr := textproto.MIMEHeader{}
+	hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="image"; filename="%s"`, name))
+	hdr.Set("Content-Type", mime)
+	part, err := mw.CreatePart(hdr)
+	if err != nil {
+		return "", &ImageBackendError{Backend: "comfyui", Body: err.Error()}
+	}
+	if _, err := part.Write(data); err != nil {
+		return "", &ImageBackendError{Backend: "comfyui", Body: err.Error()}
+	}
+	if err := mw.Close(); err != nil {
+		return "", &ImageBackendError{Backend: "comfyui", Body: err.Error()}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.base()+"/upload/image", &buf)
+	if err != nil {
+		return "", &ImageBackendError{Backend: "comfyui", Body: err.Error()}
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := b.client().Do(req)
+	if err != nil {
+		return "", comfyTransportError(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", &ImageBackendError{Backend: "comfyui", Status: resp.StatusCode, Body: err.Error()}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", &ImageBackendError{Backend: "comfyui", Status: resp.StatusCode, Body: truncateErrBody(raw), Sentry: classifyComfyStatus(resp.StatusCode)}
+	}
+	var parsed struct {
+		Name      string `json:"name"`
+		Subfolder string `json:"subfolder"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Name == "" {
+		return "", &ImageBackendError{Backend: "comfyui", Status: resp.StatusCode, Body: "invalid /upload/image response: " + truncateErrBody(raw)}
+	}
+	// LoadImage 认的是「subfolder/name」形态（ComfyUI 返回同名时也可直接用 name）。
+	if sub := strings.Trim(parsed.Subfolder, "/"); sub != "" {
+		return sub + "/" + parsed.Name, nil
+	}
+	return parsed.Name, nil
+}
+
+// comfyImg2ImgWorkflow img2img 图：在文生图小图上换掉空 latent 为参考图编码。
+//
+//	10 LoadImage(image) → 11 ImageScale(w×h, center) → 12 VAEEncode →（n>1: 13 RepeatLatentBatch）→ 3 KSampler(denoise)
+//
+// KSampler 的 denoise < 1 是 img2img 的语义本体：从带噪的参考图 latent 开始，
+// 只走到 denoise 比例的位置 —— 去掉它就退化成「拿参考图当随机噪声」。
+func comfyImg2ImgWorkflow(ckpt, prompt, uploaded string, width, height, batch, steps int, seed int64, denoise float64) map[string]any {
+	latent := []any{"12", 0}
+	wf := map[string]any{
+		"3": map[string]any{
+			"class_type": "KSampler",
+			"inputs": map[string]any{
+				"seed": seed, "steps": steps, "cfg": 7.0, "sampler_name": "euler", "scheduler": "normal", "denoise": denoise,
+				"model": []any{"4", 0}, "positive": []any{"6", 0}, "negative": []any{"7", 0}, "latent_image": latent,
+			},
+		},
+		"4":  map[string]any{"class_type": "CheckpointLoaderSimple", "inputs": map[string]any{"ckpt_name": ckpt}},
+		"6":  map[string]any{"class_type": "CLIPTextEncode", "inputs": map[string]any{"text": prompt, "clip": []any{"4", 1}}},
+		"7":  map[string]any{"class_type": "CLIPTextEncode", "inputs": map[string]any{"text": "", "clip": []any{"4", 1}}},
+		"8":  map[string]any{"class_type": "VAEDecode", "inputs": map[string]any{"samples": []any{"3", 0}, "vae": []any{"4", 2}}},
+		"9":  map[string]any{"class_type": "SaveImage", "inputs": map[string]any{"filename_prefix": "hai-harness", "images": []any{"8", 0}}},
+		"10": map[string]any{"class_type": "LoadImage", "inputs": map[string]any{"image": uploaded}},
+		"11": map[string]any{"class_type": "ImageScale", "inputs": map[string]any{"image": []any{"10", 0}, "upscale_method": "bilinear", "width": width, "height": height, "crop": "center"}},
+		"12": map[string]any{"class_type": "VAEEncode", "inputs": map[string]any{"pixels": []any{"11", 0}, "vae": []any{"4", 2}}},
+	}
+	if batch > 1 {
+		wf["13"] = map[string]any{"class_type": "RepeatLatentBatch", "inputs": map[string]any{"samples": []any{"12", 0}, "amount": batch}}
+		ks := wf["3"].(map[string]any)["inputs"].(map[string]any)
+		ks["latent_image"] = []any{"13", 0}
+	}
+	return wf
 }
 
 // parseImageSize "1024x1024" → (1024, 1024)；空/auto/非法 → 1024²（上游默认）。
