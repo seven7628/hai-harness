@@ -205,7 +205,11 @@ func (e *Executor) ExecuteScript(ctx context.Context, opts ScriptOpts) (RunResul
 	if err != nil {
 		return RunResult{}, err
 	}
-	files, err := newRunFiles()
+	cwd := opts.Cwd
+	if cwd == "" {
+		cwd = e.opt.Cwd
+	}
+	files, err := newRunFiles(spoolBase(cwd))
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -241,10 +245,6 @@ func (e *Executor) ExecuteScript(ctx context.Context, opts ScriptOpts) (RunResul
 		return RunResult{}, err
 	}
 
-	cwd := opts.Cwd
-	if cwd == "" {
-		cwd = e.opt.Cwd
-	}
 	var exitCode int
 	var timedOut, canceled bool
 	out, runErr := sbx.Run(runCtx, sandbox.ExecSpec{
@@ -364,15 +364,39 @@ type runFiles struct {
 // 权限（被观察者自报，不是宿主观察）。同 sandbox 包 killProcGroup 的测试注入点。
 var onRunFiles func(files runFiles)
 
+// spoolDirPrefix 是帧 spool 临时目录名前缀：点在前面，落在会话 workspace 时默认
+// 列表不展示（目录随本次执行结束删除）。
+const spoolDirPrefix = ".codemode-run-"
+
+// spoolBase 选帧 spool 的宿主目录：优先调用方 Cwd（它必须被沙箱按同一绝对路径挂载为
+// 可写，例如 agent-builder 的 workspace；bwrap 的私有 /tmp 看不到宿主 /tmp）。Cwd 为空、
+// 不存在或不是目录时回落 /tmp（无沙箱与 Seatbelt 下 /tmp 可写；macOS 的 $TMPDIR 是只读
+// 的 /var/folders/...，不能拿 os.TempDir() 顶替）。
+func spoolBase(cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return "/tmp"
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return "/tmp"
+	}
+	if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
+		return "/tmp"
+	}
+	return abs
+}
+
 // newRunFiles 建临时目录并**先建**帧 spool。
 //
-// 目录选 /tmp 而**不是** os.TempDir()：Seatbelt 策略里 /tmp 是唯一「可读**且**可写」
-// 的位置（file-read* 见 systemReadPaths，file-write* 见 buildPolicy），而 macOS 的
-// $TMPDIR 是 /var/folders/... —— 只读不可写，真开着沙箱时帧 spool 会写失败
-// （sandbox.isolatedEnv 把子进程的 TMPDIR 钉成 /tmp 也是同一个理由）。/tmp 是 1777，
-// 但本目录是 0700，只有本人能进。
-func newRunFiles() (runFiles, error) {
-	dir, err := os.MkdirTemp("/tmp", "codemode-run-")
+// base 由 spoolBase 选（通常是调用方 workspace）：沙箱必须能按同一绝对路径看到它，
+// 否则节点的 sh 重定向 `> frames.ndjson` 会 ENOENT（bwrap 的 --tmpfs /tmp 就是）。base
+// 建不出来时回落 /tmp，保持无 workspace/无沙箱调用方的旧行为。
+func newRunFiles(base string) (runFiles, error) {
+	dir, err := os.MkdirTemp(base, spoolDirPrefix)
+	if err != nil && base != "/tmp" {
+		dir, err = os.MkdirTemp("/tmp", spoolDirPrefix)
+	}
 	if err != nil {
 		return runFiles{}, fmt.Errorf("codemode: 建临时目录失败（帧 spool 要落盘）: %w", err)
 	}

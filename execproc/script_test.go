@@ -85,6 +85,52 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 	return b
 }
 
+// TestExecuteScriptSpoolUnderCwd 钉住帧 spool 优先落在执行器 Cwd（也就是会话
+// workspace）：沙箱按同一路径挂载 workspace，但 bwrap 的 --tmpfs /tmp 看不到宿主
+// /tmp；spool 若落 /tmp，沙箱里的 `> frames.ndjson` 会 ENOENT 并耗到墙钟超时。
+func TestExecuteScriptSpoolUnderCwd(t *testing.T) {
+	requireNode(t)
+	ws := t.TempDir()
+	e := New(gosandbox.NoSandbox{}, nil)
+
+	var mu sync.Mutex
+	var seen runFiles
+	oldHook := onRunFiles
+	onRunFiles = func(f runFiles) {
+		mu.Lock()
+		defer mu.Unlock()
+		seen = f
+	}
+	defer func() { onRunFiles = oldHook }()
+
+	res, err := e.ExecuteScript(context.Background(), ScriptOpts{
+		Cwd:     ws,
+		Timeout: 10 * time.Second,
+		Script:  `return 1;`,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteScript: %v (raw=%q)", err, res.Raw)
+	}
+	if res.ExitCode != 0 || res.Value == nil || string(res.Value) != "1" {
+		t.Fatalf("ExecuteScript result = %+v, want exit 0 / value 1", res)
+	}
+	mu.Lock()
+	f := seen
+	mu.Unlock()
+	if f.dir == "" {
+		t.Fatal("onRunFiles 没拿到路径，spool 路径断言会空转")
+	}
+	if got := filepath.Dir(f.dir); got != ws {
+		t.Fatalf("spool 目录 = %q, want 在 Cwd %q 下", got, ws)
+	}
+	if got := filepath.Base(f.dir); !strings.HasPrefix(got, spoolDirPrefix) {
+		t.Fatalf("spool 目录名 = %q, want 前缀 %q", got, spoolDirPrefix)
+	}
+	if _, err := os.Stat(f.dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("spool 目录运行结束后仍存在（err=%v）", err)
+	}
+}
+
 // ---- ① 单次往返：结构化值 resolve + IsError reject ----
 
 // TestExecuteScriptSingleCallRoundTrip 钉住一次 `await tools.x()` 的完整往返：

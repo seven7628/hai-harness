@@ -10,8 +10,8 @@ package execproc
 //  1. **stdin 必须被转发**（sandbox.ExecSpec.Stdin → runExec）：桥接的 host→sandbox 通道
 //     就是 stdin，Seatbelt 曾静默丢弃它（那时只改了 NoSandbox.Run）—— 本测试会在那个
 //     回归下失败（脚本收不到 init → 桥接 die）；
-//  2. **临时资材必须在 /tmp**：策略里 `file-read*` 与 `file-write*` 唯一同时放行的位置
-//     （$TMPDIR=/var/folders 能读不能写 → 帧 spool 写失败）；
+//  2. **临时资材要落在沙箱可写位置**：优先 workspace Cwd（策略同时放行读与写），
+//     回落到 /tmp（macOS $TMPDIR=/var/folders 只读，不能拿 os.TempDir() 顶替）；
 //  3. node 可执行文件与 data: URL 形式的 prelude 在策略内可执行/可加载。
 
 import (
