@@ -49,6 +49,7 @@ import {
   V8_HEAP_BUDGET_BYTES,
 } from './viewBudget'
 import { useHubStore } from '../hub/useHubStore'
+import { effectiveInput } from '../lib/cache'
 import { t as i18nT } from '../i18n'
 // 归属（owner）编码：信任/启用按归属隔离（FE 侧只做展示与回传，判定在 bridge）
 import { ownerValid } from '../lib/owner'
@@ -5195,6 +5196,17 @@ function taskUsageFromEvent(u?: RawUsage): UsageAgg | undefined {
   return agg.input || agg.output || agg.cacheRead || agg.cacheWrite || agg.reasoning || cost > 0 ? agg : undefined
 }
 
+// callUsageFromEvent = **单次 LLM 调用**（llm_end / llm_error attempt）的用量投影。
+// taskUsageFromEvent 也会用于 agent_end/task_end 这类跨轮累计（不能对累计值套
+// EffectiveInput：会把正常轮次的 cacheRead 也补进 Input，导致重复计数）；
+// 单轮调用使用这里，历史坏行按 EffectiveInput 把缓存补回总输入。
+function callUsageFromEvent(u?: RawUsage): UsageAgg | undefined {
+  const agg = taskUsageFromEvent(u)
+  if (!agg) return undefined
+  const input = effectiveInput(agg.input, agg.cacheRead, agg.cacheWrite)
+  return input === agg.input ? agg : { ...agg, input }
+}
+
 // applyTaskUsage 把任务终态用量挂到匹配的卡片（agent / async_task / promoted tool）。
 // 覆盖而非累加：TaskEnd 与 task_result_delivered 同源同值（重复投递幂等），
 // 且终态值是任务全量（覆盖运行中按轮累加的近似值）。
@@ -7796,6 +7808,9 @@ export function dispatchEvent(raw: AnyEvent): void {
       const sid = getSid(raw, getState().activeSessionId)
       const ru = (raw.usage as RawUsage | undefined) || {}
       const runId = raw.run_id ? String(raw.run_id) : undefined
+      // 单轮总输入归一：历史坏行（被误标「已含缓存」→ Input 只是未命中段）把缓存
+      // 补回，与 Go core.Usage.EffectiveInput 同口径；正常行为原值。
+      const ruInput = effectiveInput(ru.Input, ru.CacheRead, ru.CacheWrite)
       setState((s) => {
         const v = s.views[sid] ?? emptyView()
         const isSub = runId ? isSubAgentRun(v, runId) : false
@@ -7820,7 +7835,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         if (started != null) delete thinkStartTs[key]
         if (turnThinkMs[key] != null) delete turnThinkMs[key]
         const g = {
-          input: v.usage.input + (ru.Input ?? 0),
+          input: v.usage.input + ruInput,
           output: v.usage.output + (ru.Output ?? 0),
           cacheRead: v.usage.cacheRead + (ru.CacheRead ?? 0),
           cacheWrite: v.usage.cacheWrite + (ru.CacheWrite ?? 0),
@@ -7839,7 +7854,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         const listCost = typeof raw.list_cost_usd === 'number' ? raw.list_cost_usd : cost
         const turn: TurnMetric = {
           model: String(raw.model || ''),
-          input: ru.Input ?? 0,
+          input: ruInput,
           output: ru.Output ?? 0,
           cacheRead: ru.CacheRead ?? 0,
           cacheWrite: ru.CacheWrite ?? 0,
@@ -7887,7 +7902,7 @@ export function dispatchEvent(raw: AnyEvent): void {
                 ...(ru.ReasoningSummarized === true ? { thinkingSummarized: true } : {}),
               }, runId),
               usage: {
-                input: ag.usage.input + (ru.Input ?? 0),
+                input: ag.usage.input + ruInput,
                 output: ag.usage.output + (ru.Output ?? 0),
                 cacheRead: ag.usage.cacheRead + (ru.CacheRead ?? 0),
                 cacheWrite: ag.usage.cacheWrite + (ru.CacheWrite ?? 0),
@@ -7926,8 +7941,8 @@ export function dispatchEvent(raw: AnyEvent): void {
         // 主 agent：当前上下文占用 = 本轮模型实际输入（system + 有效上下文 + 最新输入，
         // 压缩后自动变小）；子 agent 的不进主窗口
         // 用量 0 视为缺数（上游未回 usage）：保留上一轮占用，不清零（问题九防御纵深）
-        const ctxHasUsage = typeof ru.Input === 'number' && ru.Input > 0
-        const ctxTokens = ctxHasUsage ? ru.Input : v.ctxTokens
+        const ctxHasUsage = ruInput > 0
+        const ctxTokens = ctxHasUsage ? ruInput : v.ctxTokens
         // provider 真实报数 → 口径回到「真实」（清掉压缩后的 ≈ 估算标记）
         const ctxTokensEstimated = ctxHasUsage ? false : v.ctxTokensEstimated
         // 非工具调用的最终文本回复在消息底部展示本轮 TTFT 与总耗时；
@@ -8001,7 +8016,7 @@ export function dispatchEvent(raw: AnyEvent): void {
       // 失败尝试的已产生用量（2026-10）：此前只记成本、不记 token —— 顶栏 in/out 与
       // 轮尾账都少这一份，而 Go/bridge 的 metrics 一直记全（Kind=attempt_failed）。
       // 口径与 llm_end 一致：都是本次 attempt 自己的量（拿不到时 undefined，不编 0）。
-      const attemptUsage = taskUsageFromEvent(raw.usage as RawUsage | undefined)
+      const attemptUsage = callUsageFromEvent(raw.usage as RawUsage | undefined)
       const errorKind = String(raw.error_kind || '')
       const runId = raw.run_id ? String(raw.run_id) : undefined
       const isContextExceeded = errorKind === 'context_exceeded'

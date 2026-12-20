@@ -326,6 +326,9 @@ export interface CheckpointView {
   run_nodes: CheckpointRunNode[]
   turns: CheckpointTurn[]
   usage: CheckpointUsage
+  // usage_input_normalized：bridge 已按 EffectiveInput 口径迁移过历史坏行（新快照恒 true；
+  // 旧 record 恢复时桥会修正并置位）。renderer 只透传，不依赖它参与计算。
+  usage_input_normalized?: boolean
   cost_usd: number
   // list_cost_usd 会话累计**清单价**（按价目表应付）：订阅/额度端点实收恒 0，
   // 这个数才是「这些 token 值多少钱」。旧记录缺字段 → 与 cost_usd 相等。

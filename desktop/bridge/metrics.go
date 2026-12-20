@@ -173,12 +173,13 @@ func costUsdAt(prov, model string, u core.Usage, at time.Time) (float64, string)
 			return 0, "" // 未知 provider/模型无价表：不计费（不阻塞指标）
 		}
 	}
+	prompt := u.EffectiveInput()
 	var rule string
 	if at.IsZero() {
-		rule = p.TierNote(u.Input)
-		p = p.TierAt(u.Input)
+		rule = p.TierNote(prompt)
+		p = p.TierAt(prompt)
 	} else {
-		p, rule = p.AtContext(provider.PriceContext{At: at, PromptTokens: u.Input})
+		p, rule = p.AtContext(provider.PriceContext{At: at, PromptTokens: prompt})
 	}
 	// 未命中输入（core 口径唯一实现；下限 0 防异常负数）
 	miss := u.CacheMiss()
@@ -421,7 +422,8 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 		// 有价性三分桶（2026-09-23）：Source 为空 = 旧行（字段尚未落盘）→ unknown，
 		// 既不冒充「有价」也不污染「无价」分母。**只有真的产生用量的行**才进桶 ——
 		// 失败尝试常拿不到用量（上游未回 usage），那是「未知」而不是「无价」。
-		hasUsage := e.Usage.Input+e.Usage.Output+e.Usage.CacheRead+e.Usage.CacheWrite > 0
+		inTok := e.Usage.EffectiveInput()
+		hasUsage := inTok+e.Usage.Output+e.Usage.CacheRead+e.Usage.CacheWrite > 0
 		unpriced := false
 		switch {
 		case !hasUsage:
@@ -441,8 +443,8 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 		}
 		day := e.Timestamp.Local().Format("2006-01-02")
 		// 全历史段（Stats 数据源；不受 From/To 影响）
-		allDays[day] += e.Usage.Input + e.Usage.Output
-		stats.TotalTokens += e.Usage.Input + e.Usage.Output
+		allDays[day] += inTok + e.Usage.Output
+		stats.TotalTokens += inTok + e.Usage.Output
 		stats.TotalCostUsd += cost
 		stats.ListCostUsd += listCost
 		if e.SessionID != "" {
@@ -460,7 +462,7 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 		if q.To != nil && e.Timestamp.After(*q.To) {
 			continue
 		}
-		rep.Total.Input += e.Usage.Input
+		rep.Total.Input += inTok
 		rep.Total.Output += e.Usage.Output
 		rep.Total.Reasoning += e.Usage.Reasoning
 		rep.Total.CacheRead += e.Usage.CacheRead
@@ -483,7 +485,7 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 				*groups = append(*groups, GroupTotals{Key: key})
 			}
 			g := &(*groups)[i]
-			g.Input += e.Usage.Input
+			g.Input += inTok
 			g.Output += e.Usage.Output
 			g.Reasoning += e.Usage.Reasoning
 			g.CacheRead += e.Usage.CacheRead
@@ -511,7 +513,7 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 			rep.ByDayModel = append(rep.ByDayModel, DayModelTotals{Day: day, Model: providerModel(e.Provider, e.Model)})
 		}
 		dg := &rep.ByDayModel[i]
-		dg.Input += e.Usage.Input
+		dg.Input += inTok
 		dg.Output += e.Usage.Output
 		dg.Reasoning += e.Usage.Reasoning
 		dg.CacheRead += e.Usage.CacheRead

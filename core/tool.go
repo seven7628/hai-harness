@@ -419,12 +419,26 @@ type UsageDetails struct {
 	PredictionRejected int64 // 预测输出被拒（rejected_prediction_tokens，通常不计费）
 }
 
-// CacheMiss 未命中缓存的输入 token（= Input - CacheRead - CacheWrite，下限 0）。
+// EffectiveInput 用于展示/累加的**总输入** token。
+//
+// 正常记录里 Input 已经符合契约（含缓存命中/写入，Anthropic 协议在 provider 层归一）。
+// 但历史记录在端点计数形状误判（显式标注「已含缓存」而端点其实返回未命中段）时，
+// 会出现 CacheRead+CacheWrite > Input 的不可能行。对这类行把缓存量补回，保证命中率
+// 与上下文占用不再超过 100%；正常行原样返回（幂等）。
+func (u Usage) EffectiveInput() int64 {
+	cache := u.CacheRead + u.CacheWrite
+	if u.Input < cache {
+		return u.Input + cache
+	}
+	return u.Input
+}
+
+// CacheMiss 未命中缓存的输入 token（= EffectiveInput - CacheRead - CacheWrite，下限 0）。
 // 这是成本里按**全价**计费的那一段，也是「本轮新读入的上下文」量 —— 此前 provider 与
-// bridge 各自手算一遍，现收进这里（口径唯一）。异常数据（CacheRead > Input，网关计数
-// 形状判错时会出现）钳到 0，不产生负值。
+// bridge 各自手算一遍，现收进这里（口径唯一）。正常记录即 Input - CacheRead - CacheWrite；
+// 历史坏行（CacheRead+CacheWrite > Input）用 EffectiveInput 补回，miss = 原始未命中段。
 func (u Usage) CacheMiss() int64 {
-	miss := u.Input - u.CacheRead - u.CacheWrite
+	miss := u.EffectiveInput() - u.CacheRead - u.CacheWrite
 	if miss < 0 {
 		return 0
 	}

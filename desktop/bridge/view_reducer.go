@@ -103,8 +103,12 @@ type Checkpoint struct {
 
 	// usage / cost_usd 是当前 clear generation 的展示累计（clear 后归零）；
 	// lifetime_usage / lifetime_cost_usd 是跨 generation 的对账值（clear 不清）。
-	Usage   Usage   `json:"usage"`
-	CostUSD float64 `json:"cost_usd"`
+	Usage Usage `json:"usage"`
+	// UsageInputNormalized 标记该 checkpoint 的 usage/turns 已按 EffectiveInput 口径
+	// 归一（新代码始终写 true）。旧 record 缺这个字段 → 加载时迁移一次（把历史
+	// 「已含缓存」误标行补回缓存，修复状态栏 136%→夹成 100% 的旧会话）。
+	UsageInputNormalized bool    `json:"usage_input_normalized,omitempty"`
+	CostUSD              float64 `json:"cost_usd"`
 	// ListCostUSD 按价目表应付的累计（USD）。与 CostUSD 相等 = 没有订阅/免费额度；
 	// 不等 = 实收被计划覆盖，差额是「清单价」。
 	ListCostUSD     float64 `json:"list_cost_usd"`
@@ -1189,21 +1193,22 @@ func (r *ViewReducer) snapshotForEncodeLocked() *Checkpoint {
 		RunNodes: cloneRunNodes(r.runNodes),
 		// turns 只带尾部窗口 + 总数：body 从 25.8MB 降到 1.6MB，打开时的
 		// record 解析从 ~150ms 降到 ~20ms（历史在 <record>.turns 追加日志里）。
-		Turns:              r.turnsWindowLocked(),
-		TurnsTotal:         r.turnsTotal,
-		Usage:              r.usage,
-		CostUSD:            r.costUSD,
-		ListCostUSD:        r.listCost,
-		ShownCostUSD:       r.shownCost,
-		LifetimeUsage:      r.lifetime,
-		LifetimeCostUSD:    r.lifetimeCost,
-		Todos:              cloneTodos(r.todos),
-		PendingQuestions:   clonePendingQuestions(r.pendingQuestions),
-		CtxTokens:          r.ctxTokens,
-		CtxTokensEstimated: r.ctxTokensEst,
-		ContextWindow:      r.contextWindow,
-		Diffs:              cloneDiffs(r.diffs),
-		Degraded:           r.degraded,
+		Turns:                r.turnsWindowLocked(),
+		TurnsTotal:           r.turnsTotal,
+		Usage:                r.usage,
+		UsageInputNormalized: true,
+		CostUSD:              r.costUSD,
+		ListCostUSD:          r.listCost,
+		ShownCostUSD:         r.shownCost,
+		LifetimeUsage:        r.lifetime,
+		LifetimeCostUSD:      r.lifetimeCost,
+		Todos:                cloneTodos(r.todos),
+		PendingQuestions:     clonePendingQuestions(r.pendingQuestions),
+		CtxTokens:            r.ctxTokens,
+		CtxTokensEstimated:   r.ctxTokensEst,
+		ContextWindow:        r.contextWindow,
+		Diffs:                cloneDiffs(r.diffs),
+		Degraded:             r.degraded,
 	}
 	if r.lastRun != nil {
 		lr := *r.lastRun
@@ -1278,24 +1283,25 @@ func (r *ViewReducer) snapshotLockedMode(deep bool) *Checkpoint {
 	}
 
 	out := &Checkpoint{
-		SchemaVersion:      checkpointSchemaVersion,
-		Blocks:             blocks,
-		RunNodes:           cloneRunNodes(r.runNodes),
-		Turns:              cloneTurns(r.turns),
-		TurnsTotal:         r.turnsTotal,
-		Usage:              r.usage,
-		CostUSD:            r.costUSD,
-		ListCostUSD:        r.listCost,
-		ShownCostUSD:       r.shownCost,
-		LifetimeUsage:      r.lifetime,
-		LifetimeCostUSD:    r.lifetimeCost,
-		Todos:              cloneTodos(r.todos),
-		PendingQuestions:   clonePendingQuestions(r.pendingQuestions),
-		CtxTokens:          r.ctxTokens,
-		CtxTokensEstimated: r.ctxTokensEst,
-		ContextWindow:      r.contextWindow,
-		Diffs:              cloneDiffs(r.diffs),
-		Degraded:           r.degraded,
+		SchemaVersion:        checkpointSchemaVersion,
+		Blocks:               blocks,
+		RunNodes:             cloneRunNodes(r.runNodes),
+		Turns:                cloneTurns(r.turns),
+		TurnsTotal:           r.turnsTotal,
+		Usage:                r.usage,
+		UsageInputNormalized: true,
+		CostUSD:              r.costUSD,
+		ListCostUSD:          r.listCost,
+		ShownCostUSD:         r.shownCost,
+		LifetimeUsage:        r.lifetime,
+		LifetimeCostUSD:      r.lifetimeCost,
+		Todos:                cloneTodos(r.todos),
+		PendingQuestions:     clonePendingQuestions(r.pendingQuestions),
+		CtxTokens:            r.ctxTokens,
+		CtxTokensEstimated:   r.ctxTokensEst,
+		ContextWindow:        r.contextWindow,
+		Diffs:                cloneDiffs(r.diffs),
+		Degraded:             r.degraded,
 	}
 	if r.lastRun != nil {
 		lr := *r.lastRun
@@ -2685,8 +2691,8 @@ func (r *ViewReducer) applyLLMEndLocked(e *events.LLMEnd, meta EventMeta) {
 			r.blockIdxDirty = true
 		}
 		// 上下文占用 = 本轮实际输入（0 视为缺数保留旧值）；provider 真实报数 → 口径置回真实
-		if u.Input > 0 {
-			r.ctxTokens = u.Input
+		if agg.Input > 0 {
+			r.ctxTokens = agg.Input
 			r.ctxTokensEst = false
 		}
 	} else if abid := r.agentBlockID[e.RunId]; abid != 0 {
@@ -4547,8 +4553,11 @@ func llmEndKey(e *events.LLMEnd, seq uint64) string {
 	return "llm_end:run:" + e.RunId + "\x00" + uitoa(uint64(millis(e.Timestamp))) + "\x00" + uitoa(seq)
 }
 
+// usageFromCore 投影单轮用量。Input 走 core.Usage.EffectiveInput：新调用契约上
+// Input 已是总输入；重放历史坏行（被误标「已含缓存」，Input=未命中段）时把缓存补回，
+// 否则状态栏会话累计命中率会 >100% 并被夹成 100.00%。
 func usageFromCore(u core.Usage) Usage {
-	return Usage{Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite,
+	return Usage{Input: u.EffectiveInput(), Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite,
 		CacheWrite1h: u.CacheWrite1h, Reasoning: u.Reasoning}
 }
 

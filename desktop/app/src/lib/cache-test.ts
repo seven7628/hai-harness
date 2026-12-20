@@ -4,7 +4,7 @@
 // 上游计数异常（cacheRead > input）不输出 >100 的数，但要能被上层标出来。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cacheHit, currentContextHit } from './cache'
+import { cacheHit, currentContextHit, effectiveInput } from './cache'
 
 test('命中率 = cacheRead / input（input 含命中与写入）', () => {
   // 真实一轮：in 166,201 / cacheRead 164,608 → 99.04%
@@ -32,6 +32,17 @@ test('浮点擦边不算异常', () => {
   const r = cacheHit(1000, 1000)
   assert.equal(r.pct, 100)
   assert.equal(r.overInput, false)
+})
+
+test('effectiveInput：正常行不变，历史坏行（cacheRead+cacheWrite > input）把缓存补回', () => {
+  assert.equal(effectiveInput(166_201, 164_608, 0), 166_201)
+  assert.equal(effectiveInput(1206, 434_432, 0), 435_638)
+  assert.equal(effectiveInput(100, 200, 300), 600)
+  // 修正后再算幂等
+  assert.equal(effectiveInput(435_638, 434_432, 0), 435_638)
+  // 无数据/非法值不产出 NaN
+  assert.equal(effectiveInput(undefined, undefined), 0)
+  assert.equal(effectiveInput(Number.NaN, 100), 100)
 })
 
 test('非法输入不产出 NaN', () => {

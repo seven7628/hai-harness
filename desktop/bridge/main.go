@@ -2366,6 +2366,16 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 					if cp.PagedBlocks == nil {
 						rec.ReleaseView() // 没有分页句柄 → 解码完即可释放映射
 					}
+					// 旧 record 的 usage 归一迁移（历史「已含缓存」误标行 → EffectiveInput）。
+					// 新快照写 usage_input_normalized=true，迁移只发生一次；必须在
+					// RestoreOwned 之前改写 cp.Usage / cp.Turns。
+					if !cp.UsageInputNormalized {
+						rp, rerr := recordStore.RecordPath(wsKey, id)
+						if rerr != nil {
+							rp = ""
+						}
+						repairLegacyCheckpointUsage(cp, rp)
+					}
 					// RestoreOwned：cp 是刚解出来的、随后就丢弃 ⇒ 不必深拷贝
 					// （真实大会话实测省下 ~120MB 常驻）。
 					if err := reducer.RestoreOwned(cp); err != nil {

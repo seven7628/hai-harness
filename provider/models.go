@@ -925,7 +925,7 @@ func (r *Registry) FillUsageCostAt(provider, model string, u *core.Usage, at tim
 	}
 	// 两阶段展开：① 按输入规模选档（绝对改价）→ ② 按时机/档位乘倍率。
 	// 规模用**总输入**（含缓存命中/写入）—— 长上下文阈值按 prompt 总量算。
-	p, ruleNote := p.AtContext(PriceContext{At: at, Tier: tier, PromptTokens: u.Input})
+	p, ruleNote := p.AtContext(PriceContext{At: at, Tier: tier, PromptTokens: u.EffectiveInput()})
 	u.Cost = core.Cost{
 		Input:      int64(float64(u.CacheMiss()) * p.Input),
 		CacheRead:  int64(float64(u.CacheRead) * p.CacheRead),
