@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.9] - 2026-12-20
+
+### Fixed
+
+- **启动时不再弹出「屏幕录制」权限请求。** 启动路径里原有一次无条件的
+  `desktopCapturer.getSources()` 预热，是给已删除的 Computer Use 截图留的；现在没有功能
+  依赖它，却在每次启动时触发 macOS TCC 屏幕录制授权弹窗。已被删除，将来真需要截图时再在
+  用户触发截图的那一刻请求权限。
+- **说明（未签名构建的权限/钥匙串提示）：** 本地构建没有 Developer ID 签名（ad-hoc），
+  每次重建/重装 CDHash 都会变；macOS 的 TCC 授权与 `hai-desktop Safe Storage` 钥匙串 ACL
+  都绑定旧 CDHash，所以系统会把新包当成另一个应用重新询问。要在升级之间保留权限，需要用
+  固定签名证书（Developer ID 或本机自签证书）签名；`始终允许` 只对同一份二进制有效。
+
 ## [0.6.8] - 2026-12-20
 
 ### Fixed
