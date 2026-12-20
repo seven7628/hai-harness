@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **模型目录 2026-12 更新：DeepSeek V4.1 Flash 1214、MiniMax M4 系、Google Gemini 4 系、
+  OpenAI GPT-6.1/6.2/6.3 系、Claude Fable 5.1/5.2。** 逐渠道按各自真实 id 与口径接入
+  （`provider/providers.json` 单一事实源）：
+  - DeepSeek V4.1 Flash 1214（官方 API 调用方式未变）：OpenRouter 新增
+    `deepseek/deepseek-v4.1-flash-1214`；OpenCode Go 的 `deepseek-v4.1-flash` 即 1214 并补
+    `deepseek-v4.1-flash-fast`；OpenDesign 新增 `deepseek-v4.1-flash-1214`；CommandCode 等
+    自建网关的 `deepseek/deepseek-v4.1-flash` 走别名兜底（含分时价）。
+  - MiniMax：官方 / Token Plan 补 `MiniMax-M4-Highspeed` 与转售的 `DeepSeek-Flash`
+    （当前 1214，沿用 DeepSeek 峰值 ×2 分时价）；OpenCode Go / OpenRouter / OpenDesign 补 M4。
+  - Google：新增 `google` 预设（Gemini API 的 OpenAI 兼容端点
+    `https://generativelanguage.googleapis.com/v1beta/openai/`，协议 chat_completions）与
+    Gemini 4 系（Carbon / Neon / Helium / Hydrogen；已弃用的 Argon 保留元数据供中继渠道别名
+    解析但不进预设），并在 OpenCode / OpenRouter / GitHub Copilot / OpenDesign 同步。
+  - OpenAI：官方 / Codex / Copilot / OpenRouter（含 `-pro`）/ OpenCode / OpenDesign 补
+    GPT-6.1 Terra、GPT-6.2 Astra·Sol、GPT-6.3 Astra（1.05M 窗口 / 128K 输出 / 官方价）。
+  - Anthropic：官方 / OpenRouter / GitHub Copilot / OpenDesign 预设补 Claude Fable 5.1 / 5.2
+    与 Claude Opus 5.5（1M / 128K / $4·$20）；OpenCode 保留这些模型的注册表元数据（供
+    `list_models` 解析），不进预设清单以免把默认模型从 deepseek-v4-flash 改掉。
+
 ## [0.5.1] - 2026-12-14
 
 ### Changed

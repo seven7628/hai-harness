@@ -26,7 +26,7 @@ export interface CatalogEntry {
   }
 }
 
-// 目录条目：24 条预设 + 2 条自定义模板。
+// 目录条目：25 条预设 + 2 条自定义模板。
 // 分类口径（与 cc-switch 的 5 类对齐，但只保留我们真有的）：
 //   sub        登录订阅（OAuth 订阅制：Claude Pro/Max、Codex、Copilot、Kimi Coding、Grok）
 //   vendor     模型厂商官方 API
@@ -51,6 +51,7 @@ export const CATALOG: CatalogEntry[] = [
   { id: 'minimax', name: 'MiniMax', host: 'api.minimax.io', category: 'vendor', aliases: ['abab', '海螺'], glyph: 'MM', hue: 340 },
   { id: 'minimax-token-plan', name: 'MiniMax Token Plan', host: 'api.minimax.cn', category: 'vendor', aliases: ['minimax cn', 'minimax 国内', 'token plan', 'm plan', 'coding plan', '海螺'], glyph: 'MM', hue: 340 },
   { id: 'mistral', name: 'Mistral', host: 'api.mistral.ai', category: 'vendor', aliases: ['mixtral', 'codestral'], glyph: 'M', hue: 32 },
+  { id: 'google', name: 'Google', host: 'generativelanguage.googleapis.com', category: 'vendor', aliases: ['gemini', 'google ai', 'aistudio', 'ai studio', '谷歌'], glyph: 'G', hue: 218 },
 
   // —— 第三方推理平台 ——
   { id: 'groq', name: 'Groq', host: 'api.groq.com', category: 'platform', aliases: ['lpU', 'fast'], glyph: 'G', hue: 12 },

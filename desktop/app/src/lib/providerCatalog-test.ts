@@ -17,6 +17,7 @@ test('搜索：别名命中（glm → 智谱、grok → xAI、moonshot → Kimi�
   assert.ok(ids('moonshot').includes('kimi'))
   assert.ok(ids('智谱').includes('zhipu'))
   assert.ok(ids('通义').includes('qwen'))
+  assert.ok(ids('gemini').includes('google'))
 })
 
 test('搜索：host 片段命中（bigmodel / opencode.ai）', () => {

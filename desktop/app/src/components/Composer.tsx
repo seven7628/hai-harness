@@ -451,6 +451,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     deepseek: t('composer.providerDisplay.deepseek'), openai: t('composer.providerDisplay.openai'), opencode: t('composer.providerDisplay.opencode'), kimi: t('composer.providerDisplay.kimi'), zhipu: t('composer.providerDisplay.zhipu'),
     anthropic: 'Anthropic', groq: 'Groq', xai: 'xAI (Grok)', mistral: 'Mistral', minimax: 'MiniMax',
     'minimax-token-plan': 'MiniMax Token Plan',
+    google: 'Google',
     qwen: t('composer.providerDisplay.qwen'), xiaomi: t('composer.providerDisplay.xiaomi'), together: t('composer.providerDisplay.together'), fireworks: t('composer.providerDisplay.fireworks'),
     cerebras: 'Cerebras', baseten: 'Baseten', nvidia: 'NVIDIA NIM', huggingface: 'Hugging Face', openrouter: 'OpenRouter',
     opendesign: 'OpenDesign',

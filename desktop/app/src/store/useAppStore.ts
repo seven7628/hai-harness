@@ -219,7 +219,7 @@ export interface ToastState {
 
 // 内置 provider 预设清单（对齐 SettingsModal BUILTIN_PROVIDERS；addProvider 判断
 // 是否该用 minimal compat 默认 —— 内置/preset 走官方完整能力，只有自定义走 minimal）。
-export const BUILTIN_PROVIDER_IDS = ['deepseek', 'openai', 'opencode', 'kimi', 'zhipu', 'anthropic', 'groq', 'xai', 'mistral', 'minimax', 'minimax-token-plan', 'qwen', 'xiaomi', 'together', 'fireworks', 'cerebras', 'baseten', 'nvidia', 'huggingface', 'openrouter', 'openai-codex', 'github-copilot', 'kimi-coding', 'opendesign']
+export const BUILTIN_PROVIDER_IDS = ['deepseek', 'openai', 'opencode', 'kimi', 'zhipu', 'anthropic', 'groq', 'xai', 'mistral', 'google', 'minimax', 'minimax-token-plan', 'qwen', 'xiaomi', 'together', 'fireworks', 'cerebras', 'baseten', 'nvidia', 'huggingface', 'openrouter', 'openai-codex', 'github-copilot', 'kimi-coding', 'opendesign']
 
 export interface GitStatus { is_repo: boolean; root?: string; branch?: string; head?: string; detached?: boolean; ahead: number; behind: number; staged: number; modified: number; untracked: number; conflicted: number; clean: boolean }
 export interface GitFile { path: string; status: string; staged: boolean; additions: number; deletions: number; diff?: string; changedAt?: number }
@@ -3005,7 +3005,7 @@ export const MODEL_WINDOW_1M = 1_000_000
 // 数据源：provider 注册表（provider/models_*.go，models.dev 2026-08，与 pi 对齐）。
 export const KNOWN_MODEL_WINDOWS: Record<string, Record<string, number>> = {
   deepseek: { 'deepseek-flash': 1000000, 'deepseek-v4.1-flash': 1000000, 'deepseek-v4-flash': 1000000, 'deepseek-v4-pro': 1000000, 'deepseek-v4-flash-vision-exp': 1000000, 'deepseek-chat': 64000 },
-  openai: { 'gpt-6-astra': 1050000, 'gpt-6-sol': 1050000, 'gpt-6-luna': 1050000, 'gpt-6.1-sol': 1050000, 'gpt-4o': 128000, 'gpt-4o-mini': 128000, 'gpt-4.1': 1047576, 'gpt-5-nano': 400000, 'gpt-5': 400000, 'gpt-5-mini': 400000, 'gpt-5.3-chat-latest': 128000, 'gpt-3.5-turbo': 16385 }, // gpt-4.1 = 1M 上下文
+  openai: { 'gpt-6-astra': 1050000, 'gpt-6-sol': 1050000, 'gpt-6-luna': 1050000, 'gpt-6.1-sol': 1050000, 'gpt-6.1-terra': 1050000, 'gpt-6.2-astra': 1050000, 'gpt-6.2-sol': 1050000, 'gpt-6.3-astra': 1050000, 'gpt-4o': 128000, 'gpt-4o-mini': 128000, 'gpt-4.1': 1047576, 'gpt-5-nano': 400000, 'gpt-5': 400000, 'gpt-5-mini': 400000, 'gpt-5.3-chat-latest': 128000, 'gpt-3.5-turbo': 16385 }, // gpt-4.1 = 1M 上下文
   // OpenCode Go（chat/completions 族）：模型真实窗口（models.dev 2026-08；与注册表一致）
   opencode: {
     'deepseek-flash': 1000000, 'deepseek-v4.1-flash': 1000000, 'deepseek-v4-flash': 1000000, 'deepseek-v4-pro': 1000000, 'deepseek-v4-flash-vision-exp': 1000000,
@@ -3013,12 +3013,15 @@ export const KNOWN_MODEL_WINDOWS: Record<string, Record<string, number>> = {
     'kimi-k3': 1048576, 'kimi-k2.7-code': 262144, 'kimi-k2.6': 262144, 'kimi-k2.5': 262144,
     'mimo-v2.6-pro': 1048576, 'mimo-v2.6-flash': 1048576, 'mimo-v2.5': 1000000, 'mimo-v2.5-pro': 1048576, 'hy3': 256000, 'hy4-preview': 1024000,
     'qwen3.6-plus': 1000000, 'qwen3.7-max': 1000000, 'qwen3.7-plus': 1000000, 'qwen3.8-max': 1000000, 'qwen3.8-flash': 1000000,
-    'minimax-m2.7': 204800, 'minimax-m3': 1000000, 'gpt-5.6-luna': 1050000, 'gpt-6-luna': 1050000, 'claude-haiku-5-5': 1000000, 'grok-4.6': 500000,
+    'minimax-m2.7': 204800, 'minimax-m3': 1000000, 'minimax-m4': 1000000, 'gpt-5.6-luna': 1050000, 'gpt-6-luna': 1050000, 'gpt-6.1-sol': 1050000, 'gpt-6.2-astra': 1050000, 'gpt-6.2-sol': 1050000, 'gpt-6.3-astra': 1050000, 'claude-haiku-5-5': 1000000, 'claude-opus-5-5': 1000000, 'claude-sonnet-5-5': 1000000, 'claude-fable-5-1': 1000000, 'claude-fable-5-2': 1000000, 'gemini-4-argon': 1048576, 'gemini-4-carbon': 1048576, 'gemini-4-hydrogen': 1048576, 'gemini-4-neon': 1048576, 'gemini-helium': 1048576, 'deepseek-v4.1-flash-fast': 1000000, 'grok-4.6': 500000,
     'muse-spark-1.2-contributor': 1048576, 'longcat-2.0': 1000000,
   },
   kimi: { 'kimi-k2.6': 262144, 'kimi-k2.7-code': 262144, 'kimi-k2.7-code-highspeed': 262144, 'kimi-k2.7': 262144, 'kimi-k2.5': 262144, 'kimi-k2-thinking': 262144, 'kimi-k3': 1048576 },
   zhipu: { 'glm-4.6': 204800, 'glm-4.7': 204800, 'glm-5-turbo': 200000, 'glm-5.1': 202752, 'glm-5.2': 1000000, 'glm-5.2-highspeed': 1000000, 'glm-5.3': 1000000, 'glm-5.3-flash': 1000000, 'glm-5.3-highspeed': 1000000, 'glm-5': 1000000, 'glm-5v-turbo': 200000, 'glm-4.5-flash': 131072, 'glm-4.5': 131072, 'glm-4.5-air': 131072 },
-  anthropic: { 'claude-opus-5-5': 1000000, 'claude-sonnet-5-5': 1000000, 'claude-haiku-5-5': 1000000, 'claude-sonnet-4-5': 1000000, 'claude-sonnet-4-6': 1000000, 'claude-sonnet-5': 1000000, 'claude-opus-4-5': 200000, 'claude-opus-4-6': 1000000, 'claude-opus-4-7': 1000000, 'claude-opus-4-8': 1000000, 'claude-opus-5': 1000000, 'claude-haiku-4-5': 200000, 'claude-fable-5': 1000000 },
+  anthropic: { 'claude-opus-5-5': 1000000, 'claude-sonnet-5-5': 1000000, 'claude-haiku-5-5': 1000000, 'claude-sonnet-4-5': 1000000, 'claude-sonnet-4-6': 1000000, 'claude-sonnet-5': 1000000, 'claude-opus-4-5': 200000, 'claude-opus-4-6': 1000000, 'claude-opus-4-7': 1000000, 'claude-opus-4-8': 1000000, 'claude-opus-5': 1000000, 'claude-haiku-4-5': 200000, 'claude-fable-5': 1000000, 'claude-fable-5-1': 1000000, 'claude-fable-5-2': 1000000 },
+  minimax: { 'MiniMax-M4': 1000000, 'MiniMax-M4-Highspeed': 1000000, 'MiniMax-M3.1-Flash': 1000000, 'MiniMax-M3': 1000000, 'DeepSeek-Flash': 1000000 },
+  'minimax-token-plan': { 'MiniMax-M4': 1000000, 'MiniMax-M4-Highspeed': 1000000, 'MiniMax-M3.1-Flash': 1000000, 'MiniMax-M3': 1000000, 'DeepSeek-Flash': 1000000 },
+  google: { 'gemini-4-carbon': 1048576, 'gemini-4-neon': 1048576, 'gemini-helium': 1048576, 'gemini-4-hydrogen': 1048576, 'gemini-4-argon': 1048576 },
 }
 
 // 单次输出上限兜底（未知模型）：与 bridge defaultMaxTokens 一致。
@@ -3053,19 +3056,22 @@ export const FIRST_CHUNK_TIMEOUT_MAX = 900
 // 数据源：provider 注册表（provider/models_*.go，models.dev 2026-08，与 pi 对齐）。
 export const KNOWN_MODEL_MAX_TOKENS: Record<string, Record<string, number>> = {
   deepseek: { 'deepseek-flash': 384000, 'deepseek-v4.1-flash': 384000, 'deepseek-v4-flash': 384000, 'deepseek-v4-pro': 384000, 'deepseek-v4-flash-vision-exp': 384000, 'deepseek-chat': 8192 },
-  openai: { 'gpt-6-astra': 128000, 'gpt-6-sol': 128000, 'gpt-6-luna': 128000, 'gpt-6.1-sol': 128000, 'gpt-4o': 16384, 'gpt-4o-mini': 16384, 'gpt-4.1': 32768, 'gpt-5-nano': 128000, 'gpt-5': 128000, 'gpt-5-mini': 128000, 'gpt-5.3-chat-latest': 16384, 'gpt-3.5-turbo': 4096 },
+  openai: { 'gpt-6-astra': 128000, 'gpt-6-sol': 128000, 'gpt-6-luna': 128000, 'gpt-6.1-sol': 128000, 'gpt-6.1-terra': 128000, 'gpt-6.2-astra': 128000, 'gpt-6.2-sol': 128000, 'gpt-6.3-astra': 128000, 'gpt-4o': 16384, 'gpt-4o-mini': 16384, 'gpt-4.1': 32768, 'gpt-5-nano': 128000, 'gpt-5': 128000, 'gpt-5-mini': 128000, 'gpt-5.3-chat-latest': 16384, 'gpt-3.5-turbo': 4096 },
   opencode: {
     'deepseek-flash': 384000, 'deepseek-v4.1-flash': 384000, 'deepseek-v4-flash': 384000, 'deepseek-v4-pro': 384000, 'deepseek-v4-flash-vision-exp': 384000,
     'glm-5.1': 32768, 'glm-5.2': 131072, 'glm-5.3': 131072, 'glm-5.3-flash': 131072,
     'kimi-k3': 131072, 'kimi-k2.7-code': 262144, 'kimi-k2.6': 65536, 'kimi-k2.5': 262144,
     'mimo-v2.6-pro': 131072, 'mimo-v2.6-flash': 131072, 'mimo-v2.5': 128000, 'mimo-v2.5-pro': 128000, 'hy3': 64000, 'hy4-preview': 64000,
     'qwen3.6-plus': 65536, 'qwen3.7-max': 65536, 'qwen3.7-plus': 65536, 'qwen3.8-max': 131072, 'qwen3.8-flash': 131072,
-    'minimax-m2.7': 131072, 'minimax-m3': 131072, 'gpt-5.6-luna': 128000, 'gpt-6-luna': 128000, 'claude-haiku-5-5': 128000, 'grok-4.6': 500000,
+    'minimax-m2.7': 131072, 'minimax-m3': 131072, 'minimax-m4': 262144, 'gpt-5.6-luna': 128000, 'gpt-6-luna': 128000, 'gpt-6.1-sol': 128000, 'gpt-6.2-astra': 128000, 'gpt-6.2-sol': 128000, 'gpt-6.3-astra': 128000, 'claude-haiku-5-5': 128000, 'claude-opus-5-5': 128000, 'claude-sonnet-5-5': 128000, 'claude-fable-5-1': 128000, 'claude-fable-5-2': 128000, 'gemini-4-argon': 65536, 'gemini-4-carbon': 65536, 'gemini-4-hydrogen': 65536, 'gemini-4-neon': 65536, 'gemini-helium': 65536, 'deepseek-v4.1-flash-fast': 384000, 'grok-4.6': 500000,
     'muse-spark-1.2-contributor': 131072, 'longcat-2.0': 131072,
   },
   kimi: { 'kimi-k2.6': 262144, 'kimi-k2.7-code': 262144, 'kimi-k2.7-code-highspeed': 262144, 'kimi-k2.7': 262144, 'kimi-k2.5': 262144, 'kimi-k2-thinking': 262144, 'kimi-k3': 131072 },
   zhipu: { 'glm-4.6': 131072, 'glm-4.7': 131072, 'glm-5-turbo': 131072, 'glm-5.1': 32768, 'glm-5.2': 131072, 'glm-5.2-highspeed': 131072, 'glm-5.3': 131072, 'glm-5.3-flash': 131072, 'glm-5.3-highspeed': 131072, 'glm-5': 131072, 'glm-5v-turbo': 131072, 'glm-4.5-flash': 98304, 'glm-4.5': 98304, 'glm-4.5-air': 98304 },
-  anthropic: { 'claude-opus-5-5': 128000, 'claude-sonnet-5-5': 128000, 'claude-haiku-5-5': 128000, 'claude-sonnet-4-5': 64000, 'claude-sonnet-4-6': 128000, 'claude-sonnet-5': 128000, 'claude-opus-4-5': 64000, 'claude-opus-4-6': 128000, 'claude-opus-4-7': 128000, 'claude-opus-4-8': 128000, 'claude-opus-5': 128000, 'claude-haiku-4-5': 64000, 'claude-fable-5': 128000 },
+  anthropic: { 'claude-opus-5-5': 128000, 'claude-sonnet-5-5': 128000, 'claude-haiku-5-5': 128000, 'claude-sonnet-4-5': 64000, 'claude-sonnet-4-6': 128000, 'claude-sonnet-5': 128000, 'claude-opus-4-5': 64000, 'claude-opus-4-6': 128000, 'claude-opus-4-7': 128000, 'claude-opus-4-8': 128000, 'claude-opus-5': 128000, 'claude-haiku-4-5': 64000, 'claude-fable-5': 128000, 'claude-fable-5-1': 128000, 'claude-fable-5-2': 128000 },
+  minimax: { 'MiniMax-M4': 262144, 'MiniMax-M4-Highspeed': 262144, 'MiniMax-M3.1-Flash': 524288, 'MiniMax-M3': 524288, 'DeepSeek-Flash': 393216 },
+  'minimax-token-plan': { 'MiniMax-M4': 262144, 'MiniMax-M4-Highspeed': 262144, 'MiniMax-M3.1-Flash': 524288, 'MiniMax-M3': 524288, 'DeepSeek-Flash': 393216 },
+  google: { 'gemini-4-carbon': 65536, 'gemini-4-neon': 65536, 'gemini-helium': 65536, 'gemini-4-hydrogen': 65536, 'gemini-4-argon': 65536 },
 }
 
 // DeepSeek V4 Flash supports vision input through the OpenAI-compatible
@@ -3074,13 +3080,14 @@ export const KNOWN_MODEL_MAX_TOKENS: Record<string, Record<string, number>> = {
 // 仅列真实支持 image 输入的模型；其余默认纯文本（前端上传按钮据此显隐）。
 export const KNOWN_MODEL_INPUT_TYPES: Record<string, Record<string, string[]>> = {
   deepseek: { 'deepseek-flash': ['text', 'image'], 'deepseek-v4.1-flash': ['text', 'image'], 'deepseek-v4-flash-vision-exp': ['text', 'image'] },
-  openai: { 'gpt-6-astra': ['text', 'image'], 'gpt-6-sol': ['text', 'image'], 'gpt-6-luna': ['text', 'image'], 'gpt-6.1-sol': ['text', 'image'], 'gpt-4o': ['text', 'image'], 'gpt-4o-mini': ['text', 'image'], 'gpt-4.1': ['text', 'image'], 'gpt-5-nano': ['text', 'image'], 'gpt-5': ['text', 'image'], 'gpt-5-mini': ['text', 'image'], 'gpt-5.3-chat-latest': ['text', 'image'] },
-  anthropic: { 'claude-opus-5-5': ['text', 'image'], 'claude-sonnet-5-5': ['text', 'image'], 'claude-haiku-5-5': ['text', 'image'], 'claude-sonnet-4-5': ['text', 'image'], 'claude-sonnet-4-6': ['text', 'image'], 'claude-sonnet-5': ['text', 'image'], 'claude-opus-4-5': ['text', 'image'], 'claude-opus-4-6': ['text', 'image'], 'claude-opus-4-7': ['text', 'image'], 'claude-opus-4-8': ['text', 'image'], 'claude-opus-5': ['text', 'image'], 'claude-haiku-4-5': ['text', 'image'], 'claude-fable-5': ['text', 'image'] },
+  openai: { 'gpt-6-astra': ['text', 'image'], 'gpt-6-sol': ['text', 'image'], 'gpt-6-luna': ['text', 'image'], 'gpt-6.1-sol': ['text', 'image'], 'gpt-6.1-terra': ['text', 'image'], 'gpt-6.2-astra': ['text', 'image'], 'gpt-6.2-sol': ['text', 'image'], 'gpt-6.3-astra': ['text', 'image'], 'gpt-4o': ['text', 'image'], 'gpt-4o-mini': ['text', 'image'], 'gpt-4.1': ['text', 'image'], 'gpt-5-nano': ['text', 'image'], 'gpt-5': ['text', 'image'], 'gpt-5-mini': ['text', 'image'], 'gpt-5.3-chat-latest': ['text', 'image'] },
+  anthropic: { 'claude-opus-5-5': ['text', 'image'], 'claude-sonnet-5-5': ['text', 'image'], 'claude-haiku-5-5': ['text', 'image'], 'claude-sonnet-4-5': ['text', 'image'], 'claude-sonnet-4-6': ['text', 'image'], 'claude-sonnet-5': ['text', 'image'], 'claude-opus-4-5': ['text', 'image'], 'claude-opus-4-6': ['text', 'image'], 'claude-opus-4-7': ['text', 'image'], 'claude-opus-4-8': ['text', 'image'], 'claude-opus-5': ['text', 'image'], 'claude-haiku-4-5': ['text', 'image'], 'claude-fable-5': ['text', 'image'], 'claude-fable-5-1': ['text', 'image'], 'claude-fable-5-2': ['text', 'image'] },
   zhipu: { 'glm-5v-turbo': ['text', 'image'], 'glm-5.3-flash': ['text', 'image'] },
   kimi: { 'kimi-k2.6': ['text', 'image'], 'kimi-k2.7-code': ['text', 'image'], 'kimi-k2.7-code-highspeed': ['text', 'image'], 'kimi-k2.5': ['text', 'image'], 'kimi-k3': ['text', 'image'] },
-  opencode: { 'deepseek-v4.1-flash': ['text', 'image'], 'claude-haiku-5-5': ['text', 'image'], 'deepseek-v4-flash-vision-exp': ['text', 'image'], 'kimi-k3': ['text', 'image'], 'kimi-k2.6': ['text', 'image'], 'kimi-k2.7-code': ['text', 'image'], 'kimi-k2.5': ['text', 'image'], 'mimo-v2.6-pro': ['text', 'image'], 'mimo-v2.6-flash': ['text', 'image'], 'mimo-v2.5': ['text', 'image'], 'glm-5.3-flash': ['text', 'image'], 'qwen3.6-plus': ['text', 'image'], 'qwen3.7-plus': ['text', 'image'], 'qwen3.8-max': ['text', 'image'], 'qwen3.8-flash': ['text', 'image'], 'minimax-m3': ['text', 'image'], 'gpt-5.6-luna': ['text', 'image'], 'gpt-6-luna': ['text', 'image'], 'grok-4.6': ['text', 'image'], 'muse-spark-1.2-contributor': ['text', 'image'] },
-  minimax: { 'MiniMax-M4': ['text', 'image'], 'MiniMax-M3.1-Flash': ['text', 'image'], 'MiniMax-M3': ['text', 'image'] },
-  'minimax-token-plan': { 'MiniMax-M4': ['text', 'image'], 'MiniMax-M3.1-Flash': ['text', 'image'], 'MiniMax-M3': ['text', 'image'] },
+  opencode: { 'deepseek-v4.1-flash': ['text', 'image'], 'deepseek-v4.1-flash-fast': ['text', 'image'], 'minimax-m4': ['text', 'image'], 'gemini-4-argon': ['text', 'image'], 'gemini-4-carbon': ['text', 'image'], 'gemini-4-hydrogen': ['text', 'image'], 'gemini-4-neon': ['text', 'image'], 'gemini-helium': ['text', 'image'], 'gpt-6.1-sol': ['text', 'image'], 'gpt-6.2-astra': ['text', 'image'], 'gpt-6.2-sol': ['text', 'image'], 'gpt-6.3-astra': ['text', 'image'], 'claude-opus-5-5': ['text', 'image'], 'claude-sonnet-5-5': ['text', 'image'], 'claude-fable-5-1': ['text', 'image'], 'claude-fable-5-2': ['text', 'image'], 'claude-haiku-5-5': ['text', 'image'], 'deepseek-v4-flash-vision-exp': ['text', 'image'], 'kimi-k3': ['text', 'image'], 'kimi-k2.6': ['text', 'image'], 'kimi-k2.7-code': ['text', 'image'], 'kimi-k2.5': ['text', 'image'], 'mimo-v2.6-pro': ['text', 'image'], 'mimo-v2.6-flash': ['text', 'image'], 'mimo-v2.5': ['text', 'image'], 'glm-5.3-flash': ['text', 'image'], 'qwen3.6-plus': ['text', 'image'], 'qwen3.7-plus': ['text', 'image'], 'qwen3.8-max': ['text', 'image'], 'qwen3.8-flash': ['text', 'image'], 'minimax-m3': ['text', 'image'], 'gpt-5.6-luna': ['text', 'image'], 'gpt-6-luna': ['text', 'image'], 'grok-4.6': ['text', 'image'], 'muse-spark-1.2-contributor': ['text', 'image'] },
+  minimax: { 'MiniMax-M4': ['text', 'image'], 'MiniMax-M4-Highspeed': ['text', 'image'], 'MiniMax-M3.1-Flash': ['text', 'image'], 'MiniMax-M3': ['text', 'image'], 'DeepSeek-Flash': ['text', 'image'] },
+  'minimax-token-plan': { 'MiniMax-M4': ['text', 'image'], 'MiniMax-M4-Highspeed': ['text', 'image'], 'MiniMax-M3.1-Flash': ['text', 'image'], 'MiniMax-M3': ['text', 'image'], 'DeepSeek-Flash': ['text', 'image'] },
+  google: { 'gemini-4-carbon': ['text', 'image'], 'gemini-4-neon': ['text', 'image'], 'gemini-helium': ['text', 'image'], 'gemini-4-hydrogen': ['text', 'image'], 'gemini-4-argon': ['text', 'image'] },
   xai: { 'grok-4.6': ['text', 'image'], 'grok-4.5': ['text', 'image'] },
 }
 

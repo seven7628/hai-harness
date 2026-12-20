@@ -31,6 +31,7 @@ function providerDisplay(t: (k: string) => string, key: string): string {
   const fixed: Record<string, string> = {
     anthropic: 'Anthropic', groq: 'Groq', xai: 'xAI (Grok)', mistral: 'Mistral', minimax: 'MiniMax',
     'minimax-token-plan': 'MiniMax Token Plan',
+    google: 'Google',
     cerebras: 'Cerebras', baseten: 'Baseten', nvidia: 'NVIDIA NIM', huggingface: 'Hugging Face', openrouter: 'OpenRouter',
     'openai-codex': 'OpenAI Codex', 'github-copilot': 'GitHub Copilot', 'kimi-coding': 'Kimi Coding',
     opendesign: 'OpenDesign',

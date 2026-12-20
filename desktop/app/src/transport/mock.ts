@@ -2976,6 +2976,7 @@ class MockTransport implements Transport {
           { name: 'GitHub Copilot', id: 'github-copilot', base_url: 'https://api.individual.githubcopilot.com', protocol: 'anthropic', models: [], oauth: { name: 'GitHub Copilot', flow: 'github-copilot', is_subscription: true } },
           { name: 'Kimi Coding', id: 'kimi-coding', base_url: 'https://api.kimi.com/coding', protocol: 'anthropic', models: [], oauth: { name: 'Kimi Code (subscription)', flow: 'kimi-coding', is_subscription: true, login_label: 'Sign in with Kimi Code' } },
           { name: 'OpenDesign', id: 'opendesign', base_url: 'https://amr-link.open-design.ai/v1', protocol: 'chat_completions', models: [] },
+          { name: 'Google', id: 'google', base_url: 'https://generativelanguage.googleapis.com/v1beta/openai/', protocol: 'chat_completions', models: ['gemini-4-carbon', 'gemini-4-neon', 'gemini-helium', 'gemini-4-hydrogen'] },
           // 以下 9 家与 provider/providers.json 对齐：目录里能选到的都必须在预设里，
           // 否则「从目录卡片进表单」会拿到空 base_url（mock 与真 bridge 的形状差异会在浏览器验证时暴露）。
           { name: 'Qwen', id: 'qwen', base_url: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1', protocol: 'chat_completions', models: [] },
