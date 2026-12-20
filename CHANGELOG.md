@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.12] - 2026-12-20
+
+### Fixed
+
+- **自动更新安装成功后删除下载的更新包与解压目录。** 换包脚本原来的只 `rm` 旧 `.app`、
+  `mv` 新 `.app`、`open` 新应用，下载的 `HAI-<version>-arm64.zip`（约 140MB）与
+  `extract-<stamp>/` 会一直留在 `~/Library/Application Support/hai-desktop/updates/`，
+  直到下一次下载更新才被 `cleanupStale` 清掉。现在 `mv` 成功后脚本立即删除解压目录与 zip
+  （只保留很小的 install 日志便于排障）；换包失败时仍保留 zip，用户可重试。
+
 ## [0.6.11] - 2026-12-20
 
 ### Fixed
