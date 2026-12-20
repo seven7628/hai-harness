@@ -19,12 +19,12 @@ import path from 'node:path'
 import { surfaceRoot } from './surface-index'
 import type { SurfaceWebDecl, SurfaceWebStartDecl } from './surface-index'
 import {
-  baseServerEnv,
   cleanLogLine,
   joinHealthUrl,
   pickEntryScript,
   resolveServerCwd,
   serverSig,
+  serverSpawnEnv,
   serverTimeoutMs,
   staleServerReason,
   type ServerHealthInfo,
@@ -261,7 +261,9 @@ async function startServer(st: ServerState): Promise<PluginServerResult> {
   try {
     const pluginDir = path.join(surfaceRoot(), st.pluginId)
     const cwd = resolveServerCwd(pluginDir, start.cwd)
-    const env = { ...baseServerEnv(), ...(start.env ?? {}), PWD: cwd }
+    // serverSpawnEnv = 最小环境 + manifest 覆盖 + PATH 补 node（GUI 启动 PATH 缺
+    // Homebrew/nvm 的 node；否则内置 context-insights 的 `node server.mjs` 必挂 ENOENT）。
+    const env = { ...serverSpawnEnv(start.env), PWD: cwd }
     child = spawn(start.command, start.args ?? [], {
       cwd,
       env,

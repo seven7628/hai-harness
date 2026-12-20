@@ -10,6 +10,7 @@ import {
   pickEntryScript,
   resolveServerCwd,
   serverSig,
+  serverSpawnEnv,
   serverTimeoutMs,
   staleServerReason,
   stripAnsi,
@@ -48,6 +49,41 @@ test('最小环境不含宿主的 SECRET / ELECTRON_*，manifest env 可覆盖',
   assert.equal(env.ELECTRON_RUN_AS_NODE, undefined)
   assert.equal(env.PATH, '/bin')
   assert.equal(env.HOME, '/home/u')
+})
+
+test('serverSpawnEnv：PATH 缺 node 时前插探测到的 node 目录（GUI 启动 spawn node ENOENT 回归）', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'plugin-server-node-'))
+  const nodeDir = path.join(home, '.volta', 'bin')
+  fs.mkdirSync(nodeDir, { recursive: true })
+  const exe = process.platform === 'win32' ? 'node.exe' : 'node'
+  fs.writeFileSync(path.join(nodeDir, exe), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  const savedPath = process.env.GO_CODE_NODE_PATH_OVERRIDE
+  const savedVers = process.env.GO_CODE_NODE_VERSION_OVERRIDE
+  process.env.GO_CODE_NODE_PATH_OVERRIDE = nodeDir
+  process.env.GO_CODE_NODE_VERSION_OVERRIDE = '/nonexistent-override'
+  try {
+    const env = serverSpawnEnv(
+      { PORT: '5391' },
+      { PATH: '/usr/bin:/bin', HOME: home, SECRET_TOKEN: 'x' } as NodeJS.ProcessEnv,
+      { home, platform: process.platform },
+    )
+    assert.equal(env.PORT, '5391')
+    assert.equal(env.SECRET_TOKEN, undefined)
+    assert.ok(env.PATH.startsWith(nodeDir + path.delimiter), `PATH 应前插 ${nodeDir}：${env.PATH}`)
+    assert.ok(env.PATH.endsWith('/usr/bin:/bin'))
+    // PATH 已有 node（用户/插件显式给了）不动，显式 PATH 优先
+    const withNode = serverSpawnEnv(
+      { PATH: nodeDir },
+      { PATH: '/usr/bin:/bin', HOME: home } as NodeJS.ProcessEnv,
+      { home, platform: process.platform },
+    )
+    assert.equal(withNode.PATH, nodeDir)
+  } finally {
+    if (savedPath === undefined) delete process.env.GO_CODE_NODE_PATH_OVERRIDE
+    else process.env.GO_CODE_NODE_PATH_OVERRIDE = savedPath
+    if (savedVers === undefined) delete process.env.GO_CODE_NODE_VERSION_OVERRIDE
+    else process.env.GO_CODE_NODE_VERSION_OVERRIDE = savedVers
+  }
 })
 
 test('health URL 只拼字符串（协议相对也留在原 origin）', () => {

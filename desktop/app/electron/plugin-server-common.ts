@@ -7,6 +7,7 @@
 //   4. 复用「已在跑的服务」之前判新鲜度（旧进程 = 旧代码，见 staleServerReason）。
 import fs from 'node:fs'
 import path from 'node:path'
+import { augmentPathWithNode } from './node-path'
 
 /** spawn 到就绪的缺省上限（与 bridge 的 surfaceWebStartDefaultTimeoutMS 同值）。 */
 export const DEFAULT_SERVER_TIMEOUT_MS = 20000
@@ -32,6 +33,26 @@ export function baseServerEnv(src: NodeJS.ProcessEnv = process.env): Record<stri
     if (typeof v === 'string' && v) out[k] = v
   }
   return out
+}
+
+/**
+ * serverSpawnEnv 在最小环境上补 Node 探测路径。
+ *
+ * 为什么必须补：打包后的桌面 App 由 Finder/Dock 启动时继承的是 launchd 最小 PATH
+ * （/usr/bin:/bin:…），不含 Homebrew/nvm/fnm 的 node。内置面板插件（如上下文洞察）
+ * 的 web.start 是 `node server.mjs`，不补就固定 `spawn node ENOENT`；bridgeEnv 早已
+ * 为 Go bridge 补过同一条候选（见 node-path.ts），插件服务漏了这一步。
+ * 只在 PATH 上没有 node 时前插探测到的 bin 目录，用户/插件显式给的 PATH 优先。
+ */
+export function serverSpawnEnv(
+  manifestEnv: Record<string, string> = {},
+  src: NodeJS.ProcessEnv = process.env,
+  opts?: { home?: string; platform?: NodeJS.Platform },
+): Record<string, string> {
+  const env = { ...baseServerEnv(src), ...manifestEnv }
+  const augmented = augmentPathWithNode(env.PATH, opts)
+  if (augmented && augmented !== env.PATH) env.PATH = augmented
+  return env
 }
 
 /**
