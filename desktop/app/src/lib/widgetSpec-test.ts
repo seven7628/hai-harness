@@ -67,7 +67,7 @@ test('validate：question / detail 的上限与类型', () => {
   rejects({ kind: 'text', spec: {} }, 'question_missing')
   rejects({ kind: 'text', question: '  \n\t ', spec: {} }, 'question_missing')
   rejects({ kind: 'text', question: 42, spec: {} }, 'question_missing')
-  rejects({ kind: 'text', question: '字'.repeat(121), spec: {} }, 'question_too_long')
+  rejects({ kind: 'text', question: '字'.repeat(61), spec: {} }, 'question_too_long')
   rejects({ kind: 'text', question: 'q', detail: 42, spec: {} }, 'detail_invalid')
   rejects({ kind: 'text', question: 'q', detail: '字'.repeat(601), spec: {} }, 'detail_too_long')
 })
@@ -222,10 +222,10 @@ test('accept：选项可以没有 id（label 仍必填），但无 id 时禁止 
   rejects(choice({ options: [{ id: 'a', label: 'A' }, { label: '  ' }] }), 'option_invalid')
 })
 
-test('accept：边界值本身通过（120 / 600 / 8 项 / 20 / 80 / 2048B）', () => {
+test('accept：边界值本身通过（60 / 600 / 8 项 / 20 / 80 / 2048B）', () => {
   const r = validateComponent({
     kind: 'choice',
-    question: '字'.repeat(120),
+    question: '字'.repeat(60),
     detail: '字'.repeat(600),
     spec: {
       options: Array.from({ length: 8 }, (_, i) => ({
@@ -238,7 +238,7 @@ test('accept：边界值本身通过（120 / 600 / 8 项 / 20 / 80 / 2048B）', 
   })
   assert.equal(r.ok, true)
   if (r.ok) {
-    assert.equal(r.value.question.length, 120)
+    assert.equal(r.value.question.length, 60)
     assert.equal((r.value.spec.options as unknown[]).length, 8)
     assert.equal(r.value.submit?.label, 'x'.repeat(20))
   }

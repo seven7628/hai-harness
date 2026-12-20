@@ -228,7 +228,9 @@ export const BLOCK_REGISTRY: ReadonlyMap<string, BlockRegistryEntry> = new Map(
           // DOM 层级比视觉层级低一档（对话里 h1/h2 属于页面标题），aria-level 说真话
           // （aria-level 由 a11y 统一挂上，这里只决定标签）。
           const tag = level === 2 ? 'h3' : level === 4 ? 'h5' : 'h4'
-          return h(tag, { className: 'blk-h' }, body ?? '')
+          // data-level：v2 §A 的标题三级（2→16 / 3→15 / 4→14.5）用属性落到 DOM，
+          // 与 aria-level 同源（不另写一套判定）。
+          return h(tag, { className: 'blk-h', 'data-level': String(level) }, body ?? '')
         },
       },
       {

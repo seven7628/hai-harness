@@ -101,9 +101,12 @@ const VERBS: Record<string, string> = {
   plan_submit: 'Plan',
   web_fetch: 'Fetch',
   web_search: 'Search',
+  // v2 §F5：render_ui 的显示名走「界面」（协议层工具名仍是 render_ui，一字不动）。
+  render_ui: '界面',
 }
 
-export function toolVerb(name: string): string {
+export function toolVerb(name: string, t: (k: string) => string = defaultT): string {
+  if (name === 'render_ui') return t('tool.verb.render_ui')
   const v = VERBS[name]
   if (v) return v
   if (!name) return ''

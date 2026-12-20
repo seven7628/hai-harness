@@ -324,6 +324,7 @@ try {
         rawJsonShown: (host.textContent ?? '').includes('"spec"'),
         // 逐个 kind 的可交互控件都在（断言「真组件」而不是一张图/一段文字）
         ariaGroup: block?.getAttribute('role'),
+        badges: [...(block?.querySelectorAll('.w-badge') ?? [])].map((n) => (n.textContent ?? '').trim()),
       }
     })
     check('围栏渲染成 1 个原生组件', r.blocks === 1, `blocks=${r.blocks}`)
@@ -332,6 +333,7 @@ try {
     check('没有 <pre>/`.codeblock`：`language-hai-ui` 没落到代码块', r.pre === 0 && r.codeblock === 0 && r.langLeak === 0, JSON.stringify([r.pre, r.codeblock, r.langLeak]))
     check('围栏正文（JSON）没有当文本摊在转录里', r.rawJsonShown === false)
     check('组件是一个可访问的分组（role=group）', r.ariaGroup === 'group', String(r.ariaGroup))
+    check('组件卡不再画来源徽标「组件 · 单选」（v2 §F1：只留状态胶囊）', !r.badges.some((b) => b.includes('组件') || b.includes('单选')), JSON.stringify(r.badges))
   }
 
   // ══ ② 点选 → 待发送条；通道 ② **绝不自动发送**（红线）════════════════════════
@@ -377,7 +379,7 @@ try {
         sentTypes: window.__probe.sentTypes(),
       }
     })
-    check('待发送条出现，来源写着「组件 · 单选」', r.source.includes('组件') && r.source.includes('单选'), head(r.source))
+    check('待发送条来源写着「组件 · 单选」（来源只在 strip 上，组件卡已不画徽标）', r.source.includes('组件') && r.source.includes('单选'), head(r.source))
     check('条上正文 = 选项原文（读者看到的就是将要发送的那句话）', r.body === '方案 B', head(r.body))
     check('条上明说「不会自动发送」', r.hint === true)
     check('组件内播报「已加入待发送条（不会自动发送）」', r.notice.includes('已加入待发送条'), head(r.notice))
@@ -435,18 +437,18 @@ try {
     check('发送后仍未落块（要等 user_inputs_consumed 才入转录）', before === (await P(() => window.__probe.blocks().length)))
     // 服务端消费这条输入（真事件）：块进入转录 —— 这一步是「入库」而不是「发送」，分开验。
     await P((t) => window.__probe.consume([t]), sentMessage)
-    await page.waitForSelector('#probe-transcript .rt-you .w-action', { timeout: 8000 })
+    await page.waitForSelector('#probe-transcript .rt-you', { timeout: 8000 })
     const chip = await P(() => {
-      const el = document.querySelector('#probe-transcript .rt-you .w-action')
+      const el = document.querySelector('#probe-transcript .rt-you')
       return {
-        text: (el.textContent ?? '').trim(),
-        title: el.getAttribute('title'),
-        body: (el.closest('.rt-body')?.textContent ?? '').trim(),
-        rawJson: (el.closest('.rt-body')?.textContent ?? '').includes('"ui_id"'),
+        chipCount: document.querySelectorAll('#probe-transcript .rt-you .w-action').length,
+        body: (el?.textContent ?? '').trim(),
+        rawJson: (el?.textContent ?? '').includes('"ui_id"'),
       }
     })
-    check('用户消息进入转录并渲染成 chip（不是原始 JSON）', chip.text.includes('已选择') && chip.text.includes('方案 B'), head(chip.text))
-    check('chip 带动作标识（submit: <实例 id>，便于定位是哪个组件）', (chip.title ?? '').startsWith('submit:'), String(chip.title))
+    // v2 §F3：用户消息正文已经写明答案（「方案 B」）时不再重复画 chip（摘要同源）。
+    check('用户消息进入转录（正文已写明答案 → 不再重复画 chip，不是原始 JSON）',
+      chip.chipCount === 0 && chip.body.includes('方案 B'), JSON.stringify(chip))
     check('转录里看不到原始 JSON 文本', chip.rawJson === false && chip.body.includes('方案 B'), head(chip.body))
   }
 
@@ -598,18 +600,18 @@ try {
       return texts.join('\n')
     })
     await P((t) => window.__probe.consume([t]), sentText)
-    await page.waitForSelector('#probe-transcript .rt-you .w-action', { timeout: 8000 })
+    await page.waitForSelector('#probe-transcript .rt-you', { timeout: 8000 })
     const before = await P(() => ({
       derived: window.__probe.derived(),
-      chipTitle: document.querySelector('#probe-transcript .rt-you .w-action')?.getAttribute('title') ?? '',
       declBlockId: window.__probe.blocks().find((b) => b.kind === 'assistant')?.id ?? null,
       instanceId: window.__probe.derived()[0]?.id ?? '',
+      badges: [...document.querySelectorAll('#probe-transcript .w-block .w-badge')].map((n) => (n.textContent ?? '').trim()),
+      disabled: [...document.querySelectorAll('#probe-transcript .w-block .w-opt')].map((n) => n.disabled),
     }))
-    check('重放侧认出这条回答：实例 id 与渲染侧同源（B-2）',
-      before.derived.length === 1
-      && before.derived[0].answered !== null
-      && before.chipTitle === 'submit: ' + before.derived[0].id,
-      JSON.stringify([before.derived, before.chipTitle]))
+    check('重放侧认出这条回答且渲染侧已显示「已发送」/ 已锁定（实例 id 两端同源，B-2）',
+      before.derived.length === 1 && before.derived[0].answered !== null
+      && before.badges.includes('已发送') && before.disabled.length === 2 && before.disabled.every(Boolean),
+      JSON.stringify(before))
 
     // 真刷新：页面重载 → 全新 store（blockSeq 从头计）→ 把同一批事件重放一遍（= 会话记录回放）。
     // 如果实例 id 两端算法不一致（B-2 的原始 bug），重放出来的声明会拿到**另一个** id，
@@ -628,7 +630,8 @@ try {
       derived: window.__probe.derived(),
       badges: [...document.querySelectorAll('#probe-transcript .w-block .w-badge')].map((n) => (n.textContent ?? '').trim()),
       disabled: [...document.querySelectorAll('#probe-transcript .w-block .w-opt')].map((n) => n.disabled),
-      chipTitle: document.querySelector('#probe-transcript .rt-you .w-action')?.getAttribute('title') ?? '',
+      chips: document.querySelectorAll('#probe-transcript .rt-you .w-action').length,
+      body: (document.querySelector('#probe-transcript .rt-you')?.textContent ?? '').trim(),
       staged: window.__probe.staged().length,
     }))
     // 声明块（实例 id 的 seed）必须重建成同一个 —— 这是「重放可复现」的可观测形态。
@@ -638,7 +641,7 @@ try {
       JSON.stringify([before.declBlockId, after.declBlockId, before.instanceId, after.instanceId]))
     check('刷新后组件显示「已发送」（已回答态来自会话记录，不是内存）', after.badges.includes('已发送'), JSON.stringify(after.badges))
     check('刷新后不能重复作答（选项全部 disabled，且没人在待发送条上）', after.disabled.length === 2 && after.disabled.every(Boolean) && after.staged === 0, JSON.stringify([after.disabled, after.staged]))
-    check('刷新后 chip 指向同一个实例 id', after.chipTitle === before.chipTitle && after.chipTitle.startsWith('submit: '), JSON.stringify([before.chipTitle, after.chipTitle]))
+    check('刷新后正文仍写明答案且不重复画 chip（去重）', after.chips === 0 && after.body.includes('认得'), JSON.stringify([after.chips, after.body]))
     check('刷新后重放侧仍然认出 answered（同一个 id）', after.derived.length === 1 && after.derived[0].answered !== null, JSON.stringify(after.derived))
   }
 
@@ -890,6 +893,37 @@ try {
       JSON.stringify(r.formInputs) === JSON.stringify(['text', 'number']) && r.formRequired === true && r.formSubmitDisabled === true,
       JSON.stringify([r.formInputs, r.formRequired, r.formSubmitDisabled]))
     check('text 是一个输入框 + 提交按钮（未输入时不可提交）', r.textInput === 1 && r.textSubmitDisabled === true && r.textPh !== '', JSON.stringify([r.textInput, r.textSubmitDisabled, r.textPh]))
+
+    // F7 状态机（R1 Major）：confirm 点一颗 = 立刻进待发送条；待发送/丢弃后都不能画成
+    // 「已回答」—— data-answered /「你选的」只认 answeredPick（重放出来的事实），不认本地 pick。
+    const confirmBlock = page.locator('#probe-transcript .w-block', { hasText: '确认：继续吗？' })
+    await confirmBlock.locator('.w-foot .w-btn').first().click()
+    await page.waitForSelector('.w-strip', { timeout: 8000 })
+    await frame(page)
+    const readConfirm = () => {
+      const block = [...document.querySelectorAll('#probe-transcript .w-block')]
+        .find((b) => (b.textContent ?? '').includes('确认：继续吗？'))
+      return {
+        answered: [...(block?.querySelectorAll('.w-btn') ?? [])].map((b) => b.getAttribute('data-answered')),
+        ans: [...(block?.querySelectorAll('.w-opt-ans') ?? [])].length,
+        disabled: [...(block?.querySelectorAll('.w-btn') ?? [])].map((b) => b.disabled),
+        badge: [...(block?.querySelectorAll('.w-badge') ?? [])].map((n) => (n.textContent ?? '').trim()),
+        staged: window.__probe.staged().length,
+      }
+    }
+    const pendingConfirm = await P(readConfirm)
+    check('confirm 入待发送条时：不画「已回答」留痕，两颗按钮锁定，徽标「待发送」',
+      pendingConfirm.answered.every((v) => v !== '1') && pendingConfirm.ans === 0
+      && pendingConfirm.disabled.every(Boolean) && pendingConfirm.badge.includes('待发送'),
+      JSON.stringify(pendingConfirm))
+    await page.click('.w-strip-acts .w-btn:not(.primary)') // 丢弃
+    await page.waitForFunction(() => !document.querySelector('.w-strip'), null, { timeout: 8000 })
+    await frame(page)
+    const afterDiscardConfirm = await P(readConfirm)
+    check('confirm 丢弃后：回到未回答样式且可以再点（不会卡在已回答/禁用）',
+      afterDiscardConfirm.answered.every((v) => v !== '1') && afterDiscardConfirm.ans === 0
+      && afterDiscardConfirm.disabled.every((v) => v === false) && afterDiscardConfirm.staged === 0,
+      JSON.stringify(afterDiscardConfirm))
   }
 
   check('全程无页面/控制台报错', errs.length === 0, errs.join(' | '))

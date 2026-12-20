@@ -274,7 +274,7 @@ export const ToolRow = memo(function ToolRow({ b, host = 'main' }: { b: ToolRowD
           <span className={`t ${err ? 'err' : ''}`}>{isMcp ? 'MCP' : isPlugin ? 'PLUGIN' : 'SKILL'}({b.args})</span>
         ) : (
           <>
-            <span className={`t ${err ? 'err' : ''}`}>{toolVerb(b.name)}</span>
+            <span className={`t ${err ? 'err' : ''}`}>{toolVerb(b.name, t)}</span>
             {/* 档位徽标与对象文本共用行头的第五格（1fr）。
                 行头是设计给的六列网格（14 · 14 · 56 · 1fr · auto · 52）；徽标若作为第七个
                 网格子项，网格会把它放进 1fr 那格、把对象/度量/时长挤到第二行 —— 用户 2026-10

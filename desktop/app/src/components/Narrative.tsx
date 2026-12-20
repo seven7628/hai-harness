@@ -1374,7 +1374,10 @@ export default function Narrative({ viewSid, source, header, footer, density: de
       // 派发调用（agent_spawn/…）不进转录：子 agent 由车道那一行讲完，再画一遍就是
       // 同一个子 agent 出现两次（见 batch.ts 的 isDispatchTool）
       const rItems = r.items.filter((b) => !(b.kind === 'tool' && isDispatchTool(b.name)))
-      const tools = rItems.filter((b): b is Extract<MsgBlock, { kind: 'tool' }> => b.kind === 'tool')
+      // render_ui 的产物是一块**界面**（内容，不是过程）：永远铺在批次外、第一屏可见
+      // （审计 F1）；同批的其他工具照常进 BatchGroup（v2 §F5：别把 bash 组头一起吞掉）。
+      const renderUi = rItems.filter((b): b is Extract<MsgBlock, { kind: 'tool' }> => b.kind === 'tool' && b.name === 'render_ui')
+      const tools = rItems.filter((b): b is Extract<MsgBlock, { kind: 'tool' }> => b.kind === 'tool' && b.name !== 'render_ui')
       const others = rItems.filter((b) => b.kind !== 'tool')
       const line = tools.length ? batchLine(tools) : ''
       return (
@@ -1382,6 +1385,7 @@ export default function Narrative({ viewSid, source, header, footer, density: de
           {/* 这一轮的旁白/记录照原顺序留在外面 */}
           {r.say ? groupBlocks([r.say], textOnlyId) : null}
           {others.length ? groupBlocks(others, textOnlyId) : null}
+          {renderUi.length ? groupBlocks(renderUi, textOnlyId) : null}
           {/* 一组调用折成一行，行本身是折角按钮（设计 .cy-act）：动词 + 对象 + 它数的量
               + 耗时，点开/收起的是**这一组逐条的行**，不牵动旁白与记录 */}
           {/* 没有批次语法可拼的调用（codemode / MCP 之类不在 BATCH_VERB 表里）**必须**逐条画：

@@ -33,6 +33,7 @@
 # 开发期的压缩评测脚本（体积与依赖都只对本机有意义）
 /tools/eval_compress_v3.py
 # 本机工具与编辑器状态
+.curriculum/
 .agents/
 .claude/
 .idea/

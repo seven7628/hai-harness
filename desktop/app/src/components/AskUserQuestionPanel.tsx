@@ -104,28 +104,27 @@ export default function AskUserQuestionPanel() {
   // 这里只做展示过滤（别人的提问不该在你眼前挡住面板）。
   const question = useScopedQuestion()
   const answerQuestion = useAppStore((s) => s.answerQuestion)
-  // 每题作答：'' = 未答；点选选项或自由输入即答
-  const [answers, setAnswers] = useState<Record<string, string>>({})
-  /* 单选**点的是哪一个下标**（S-3）。`answers` 存的是 label（自由输入也会写进来），
-     只用 label 反查选项在**同名选项**上会命中错的那一个：模型给两个都叫「方案 A」的
-     选项、用户点第二个 → 回传的 id 是第一个的。下标是点选那一刻唯一无歧义的信息。 */
+  // 每题**自由输入**（'' = 没写）：choice/multi 是补充说明，text 是整题回答；
+  // confirm 的 reason 也放这里（一题只有一种 kind，同一格不会冲突）。
+  // 84 审计 B4：选中态与自由输入**解耦** —— 点选只写 pickedIdx/multiSel，不再把
+  // label 抄进输入框；随后在输入框里打字是「补充」，不会把选择冲掉。
+  const [freeText, setFreeText] = useState<Record<string, string>>({})
+  /* 单选**点的是哪一个下标**（S-3）。只存下标：label 反查在**同名选项**上会命中错的那一个
+     （模型给两个都叫「方案 A」的选项、用户点第二个 → 回传的 id 是第一个的），
+     而且选中态一旦回读输入框就会和自由输入纠缠（84 审计 B4）。 */
   const [pickedIdx, setPickedIdx] = useState<Record<string, number>>({})
-  /** 点选固定下标（同时写 label 供按钮态/键盘沿用）。 */
-  const pickAt = (id: string, idx: number, label: string) => {
+  /** 点选固定下标（选中态只看这里，不回读 label —— B4）。 */
+  const pickAt = (id: string, idx: number) => {
     setPickedIdx((m) => ({ ...m, [id]: idx }))
-    setAnswers((m) => ({ ...m, [id]: label }))
   }
-  /** 反查「当前选中的下标」：点选优先，退化到 label（自由输入/恢复态）。 */
-  const selIdxOf = (it: { id: string; options: { label: string }[] }): number => {
-    const at = pickedIdx[it.id]
-    if (at !== undefined) return at
-    const typed = (answers[it.id] ?? '').trim()
-    return typed ? it.options.findIndex((o) => o.label === typed) : -1
-  }
-  // 多选题的勾选状态（questionId → 已选选项集合）；单选/自由输入仍走 answers
+  /** 当前选中的下标：点选优先，没有就 -1（不再按 label 反查）。 */
+  const selIdxOf = (it: { id: string }): number => pickedIdx[it.id] ?? -1
+  // confirm 的两值选择（'ok' | 'no'）：独立于自由输入，也不靠回读 label 判断。
+  const [confirmPick, setConfirmPick] = useState<Record<string, 'ok' | 'no'>>({})
+  // 多选题的勾选状态（questionId → 已选选项集合）
   const [multiSel, setMultiSel] = useState<Record<string, string[]>>({})
-  // form 题的字段值（questionId → 字段 id → 文本）。与 answers 分开：form 的「作答」
-  // 是整张表，逐字段写进 answers 会让「答了几题」失去意义。
+  // form 题的字段值（questionId → 字段 id → 文本）。与自由输入分开：form 的「作答」
+  // 是整张表，逐字段写会让「答了几题」失去意义。
   const [forms, setForms] = useState<Record<string, Record<string, string>>>({})
   // 面板收起（只留标题条）——把版面让给叙述区；作答状态都在本组件里，收起不丢
   const [folded, setFolded] = useState(false)
@@ -147,17 +146,27 @@ export default function AskUserQuestionPanel() {
   const cardRef = useRef<HTMLDivElement>(null)
   const cd = useCountdown(question)
 
-  // 每次新批次：重置作答 + 聚焦第一个输入（键盘直达；有选项的可先点选）。
+  // 每次新批次：重置作答 + 聚焦卡片（键盘直达；有选项的可先点选）。
   // preventScroll：面板恒在视野内，别让聚焦把叙述区的阅读位置带跑（用户可能正在翻历史）。
+  // B3：读者正在输入框里打字时**不抢焦点**（否则随后的 1/2/Enter 会被卡片快捷键吃成选项）；
+  // 程序聚焦不画可见环（一挂载就套 2px 蓝框会被读成「被选中」），键盘 Tab 进来仍有环。
   useEffect(() => {
-    setAnswers({})
+    setFreeText({})
+    setPickedIdx({})
+    setConfirmPick({})
     setMultiSel({})
     setForms({})
+    setFolded(false)
     setStep(0)
     setCursor(-1)
     setHoverIdx(-1)
     setSubmitted(false)
-    if (question) requestAnimationFrame(() => cardRef.current?.focus({ preventScroll: true }))
+    if (question) requestAnimationFrame(() => {
+      const ae = document.activeElement as HTMLElement | null
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable)) return
+      const opts: FocusOptions & { focusVisible?: boolean } = { preventScroll: true, focusVisible: false }
+      cardRef.current?.focus(opts)
+    })
   }, [question?.id])
 
   if (!question) return null
@@ -174,12 +183,16 @@ export default function AskUserQuestionPanel() {
       if (req.length) return req.every((f) => (vals[f.id] ?? '').trim() !== '')
       return fields.some((f) => (vals[f.id] ?? '').trim() !== '')
     }
-    if (it.uiKind === 'confirm') return (answers[it.id] ?? '').trim() !== ''
+    if (it.uiKind === 'confirm') return confirmPick[it.id] !== undefined
     if (it.uiKind === 'multi') {
-      return (multiSel[it.id]?.length ?? 0) > 0 || (answers[it.id] ?? '').trim() !== ''
+      return (multiSel[it.id]?.length ?? 0) > 0 || (freeText[it.id] ?? '').trim() !== ''
     }
-    // choice / text：与改造前逐字一致
-    return (answers[it.id] ?? '').trim() !== ''
+    if (it.uiKind === 'choice') {
+      const at = selIdxOf(it)
+      return (at >= 0 && at < it.options.length) || (freeText[it.id] ?? '').trim() !== ''
+    }
+    // text（含 spec 降级成 text 的题）
+    return (freeText[it.id] ?? '').trim() !== ''
   }
   const answered = items.filter(isAnswered).length
   const allAnswered = items.length > 0 && answered === items.length
@@ -191,15 +204,21 @@ export default function AskUserQuestionPanel() {
       const next = cur.includes(o) ? cur.filter((x) => x !== o) : [...cur, o]
       return { ...m, [id]: next }
     })
-  // 自由输入 / 单选选项的作答值
-  const setAnswer = (id: string, v: string) => setAnswers((m) => ({ ...m, [id]: v }))
   // form 题的单个字段
   const setFormField = (qid: string, fid: string, v: string) =>
     setForms((m) => ({ ...m, [qid]: { ...(m[qid] ?? {}), [fid]: v } }))
 
+  const confirmLabels = (it: UiQuestion): { ok: string; no: string } => {
+    const spec = it.component?.spec ?? {}
+    return {
+      ok: typeof spec.okLabel === 'string' && spec.okLabel ? spec.okLabel : t('widget.yes'),
+      no: typeof spec.cancelLabel === 'string' && spec.cancelLabel ? spec.cancelLabel : t('widget.no'),
+    }
+  }
   // 组装每题最终答案（人类可读的那一半；机器可读的 value 由 Go 侧从 answer 再加工）：
-  //   多选 = 勾选选项用「；」拼接（+ 自由输入追加）；单选/自由输入 = 原值；
-  //   confirm = 读者点的那颗按钮的文案（「是」/「否」，带自定义文案时用它）；
+  //   多选 = 勾选选项用「；」拼接（+ 自由输入追加）；
+  //   单选 = 选中项 + 自由补充（B4：选择与输入互不清空）；纯自由输入 = 原值；
+  //   confirm = 读者点的那颗按钮的文案（「是」/「否」，带自定义文案时用它；带理由时 `否：why`）；
   //   form = 「字段：值」用「；」拼接（与多选同一个分隔符，模型读得懂一行）。
   const finalAnswer = (it: UiQuestion): string => {
     if (it.uiKind === 'form') {
@@ -209,13 +228,29 @@ export default function AskUserQuestionPanel() {
         .map((f) => `${f.label}：${(vals[f.id] ?? '').trim()}`)
         .join('；')
     }
+    if (it.uiKind === 'confirm') {
+      const pick = confirmPick[it.id]
+      if (!pick) return ''
+      const { ok, no } = confirmLabels(it)
+      if (pick === 'ok') return ok
+      const why = (freeText[it.id] ?? '').trim()
+      const allowReason = it.component?.spec?.reason === true
+      return allowReason && why ? `${no}：${why}` : no
+    }
     if (it.uiKind === 'multi') {
       const parts = [...(multiSel[it.id] ?? [])]
-      const text = (answers[it.id] ?? '').trim()
+      const text = (freeText[it.id] ?? '').trim()
       if (text) parts.push(text)
       return parts.join('；')
     }
-    return (answers[it.id] ?? '').trim()
+    const typed = (freeText[it.id] ?? '').trim()
+    if (it.uiKind === 'choice') {
+      const at = selIdxOf(it)
+      const picked = at >= 0 && at < it.options.length ? it.options[at]?.label : undefined
+      if (picked && typed) return `${picked}；${typed}`
+      return picked ?? typed
+    }
+    return typed
   }
 
   // ── 结构化回答（协议 §2 的 `value`，G1）────────────────────────────────────────
@@ -229,7 +264,7 @@ export default function AskUserQuestionPanel() {
   //   ③ 选项 id 的口径只有一处：`optionsOf`（有 id 用 id，没有 id 用下标字符串）——
   //      与围栏组件回传的 id 同源，模型不需要反查 spec。
   const finalValue = (it: UiQuestion): Record<string, unknown> | undefined => {
-    const typed = (answers[it.id] ?? '').trim()
+    const typed = (freeText[it.id] ?? '').trim()
     // choice/multi 的选项清单：有校验过的 spec 用它（带 id），旧事件退回「下标当 id」。
     const opts = (): { id: string; label: string }[] => {
       const fromSpec = optionsOf(it.component)
@@ -249,11 +284,12 @@ export default function AskUserQuestionPanel() {
       return Object.keys(out).length ? out : undefined
     }
     if (it.uiKind === 'confirm') {
-      const spec = it.component?.spec ?? {}
-      const ok = typeof spec.okLabel === 'string' && spec.okLabel ? spec.okLabel : t('widget.yes')
-      const no = typeof spec.cancelLabel === 'string' && spec.cancelLabel ? spec.cancelLabel : t('widget.no')
-      if (typed === ok) return { ok: true }
-      if (typed === no) return { ok: false }
+      const pick = confirmPick[it.id]
+      if (pick === 'ok') return { ok: true }
+      if (pick === 'no') {
+        const allowReason = it.component?.spec?.reason === true
+        return allowReason && typed ? { ok: false, reason: typed } : { ok: false }
+      }
       return undefined
     }
     if (it.uiKind === 'multi') {
@@ -268,13 +304,18 @@ export default function AskUserQuestionPanel() {
       }
     }
     // choice：**按下标取值**（S-3）。同名选项各自有下标，用 label 反查会命中错的那个；
-    // 只有「自由输入恰好等于某个 label」的路径才退化到按 label 找第一个。
+    // 已选时不再回读输入框（B4：输入是补充说明，不是选择的镜像）。
     const list = opts()
     const at = selIdxOf(it)
-    if (at >= 0 && it.options[at] && it.options[at].label === typed && list[at]) {
-      return { option: list[at].id, label: list[at].label }
+    if (at >= 0 && it.options[at] && list[at]) {
+      return {
+        option: list[at].id,
+        label: list[at].label,
+        ...(typed ? { text: typed } : {}),
+      }
     }
-    const hit = list.find((o) => o.label === typed)
+    // 纯自由输入恰好等于某个 label：沿用「人看到什么就发什么」的旧口径。
+    const hit = typed ? list.find((o) => o.label === typed) : undefined
     if (hit) return { option: hit.id, label: hit.label }
     // text（含 spec 非法降级成 text 的题）：自由输入就是全部。
     return typed ? { text: typed } : undefined
@@ -309,10 +350,11 @@ export default function AskUserQuestionPanel() {
     if (withPv.length === 0) return null
     // 顺序照设计：指针 > 键盘光标 > 已选 > 第一条带预览的。指针压过键盘，
     // 因为指针的位置是用户刚放下的，键盘光标可能还停在上一次的方向键上。
+    const at = selIdxOf(it)
     const cand = [
       hoverIdx >= 0 ? it.options[hoverIdx] : undefined,
       cursor >= 0 ? it.options[cursor] : undefined,
-      withPv.find((o) => o.label === answers[it.id]),
+      at >= 0 ? it.options[at] : undefined,
       withPv[0],
     ].find((o) => o && o.preview)
     return cand ? { label: cand.label, preview: cand.preview as string } : null
@@ -351,7 +393,7 @@ export default function AskUserQuestionPanel() {
                 setCursor(-1)
                 setHoverIdx(it.options.indexOf(o))
               }}
-              onClick={() => (isMulti(it) ? toggle(it.id, o.label) : pickAt(it.id, oi, o.label))}
+              onClick={() => (isMulti(it) ? toggle(it.id, o.label) : pickAt(it.id, oi))}
             >
               {/* 设计的三段结构：标记（圆点/勾）· 文案 · 序号键位（各占一列，
                   否则每个标签后跟着数字会参差，参差读起来像失误） */}
@@ -371,14 +413,14 @@ export default function AskUserQuestionPanel() {
         {list}
         <div className="ask-pv" role="figure" aria-label={t('ask.previewAria').replace('{label}', pv.label)}>
           <div className="ask-pv-head mono">
-            {/* 设计只写一个词（preview），右侧才是选项名 —— 两处都印名字会把
+            {/* 设计只写一个标签（走 i18n），右侧才是选项名 —— 两处都印名字会把
                 同一句话在一行里说两遍 */}
-            <span>preview</span>
+            <span>{t('ask.previewLabel')}</span>
             <span className="ask-pv-which">{pv.label}</span>
           </div>
           {/* 预览是**排版好的纯文本**（parts/ask.css:238-247：mono + pre + 保留
              缩进，ASCII 图换行就不是图了）。所以这里不过 markdown 渲染器。 */}
-          <pre key={pv.label} className="ask-pv-pre ask-swap" data-empty={pv.preview ? undefined : '1'}>
+          <pre key={pv.label} className="ask-pv-pre ask-swap">
             {pv.preview || ''}
           </pre>
         </div>
@@ -419,8 +461,6 @@ export default function AskUserQuestionPanel() {
         >
           <span className="chev" aria-hidden="true">{folded ? '▸' : '▾'}</span>
           <span className="q-mark">?</span> {t('ask.title')}
-          {items.length > 1 ? t('ask.count').replace('{n}', String(items.length)) : ''}
-          {question.runId && <span className="mono q-run">run {question.runId}</span>}
           {cd && (
             <span
               className={`mono dock-countdown${cd.leftMs === 0 ? ' over' : cd.leftMs <= 60_000 ? ' soon' : ''}`}
@@ -431,7 +471,7 @@ export default function AskUserQuestionPanel() {
           )}
           {folded && (
             <span className="dock-fold-hint">
-              {t('ask.folded').replace('{answered}', String(answered)).replace('{total}', String(items.length))}
+              {t('ask.folded').replace('{n}', String(Math.max(0, items.length - answered)))}
             </span>
           )}
         </h3>
@@ -476,7 +516,7 @@ export default function AskUserQuestionPanel() {
                       const o = it.options[k - 1]
                       setCursor(k - 1)
                       if (isMulti(it)) toggle(it.id, o.label)
-                      else pickAt(it.id, k - 1, o.label)
+                      else pickAt(it.id, k - 1)
                       return
                     }
                   }
@@ -493,7 +533,7 @@ export default function AskUserQuestionPanel() {
                       if (o) {
                         e.preventDefault()
                         if (isMulti(it)) toggle(it.id, o.label)
-                        else pickAt(it.id, cursor, o.label)
+                        else pickAt(it.id, cursor)
                         return
                       }
                     }
@@ -531,83 +571,94 @@ export default function AskUserQuestionPanel() {
                     : null}
                   {/* confirm：就是「是 / 否」两颗按钮（协议 §2 的 confirm kind）。
                       不做成选项列表 —— 两值判断题摆成列表会被当成"选一个更喜欢的"。 */}
-                  {it.uiKind === 'confirm' ? (
-                    <div className="ask-list" role="group" aria-label={t('ask.kindHints.confirm')}>
-                      {(() => {
-                        const spec = it.component?.spec ?? {}
-                        const ok = typeof spec.okLabel === 'string' && spec.okLabel ? spec.okLabel : t('widget.yes')
-                        const no = typeof spec.cancelLabel === 'string' && spec.cancelLabel ? spec.cancelLabel : t('widget.no')
-                        const cur = answers[it.id] ?? ''
-                        return (
-                          <>
-                            <button
-                              type="button"
-                              className="ask-opt"
-                              role="radio"
-                              aria-checked={cur === ok}
-                              onClick={() => setAnswer(it.id, ok)}
-                            >
-                              <span className="ask-mark" aria-hidden="true" />
-                              <span className="ask-lab">{ok}</span>
-                            </button>
-                            <button
-                              type="button"
-                              className="ask-opt"
-                              role="radio"
-                              aria-checked={cur === no}
-                              onClick={() => setAnswer(it.id, no)}
-                            >
-                              <span className="ask-mark" aria-hidden="true" />
-                              <span className="ask-lab">{no}</span>
-                            </button>
-                          </>
-                        )
-                      })()}
-                    </div>
-                  ) : null}
+                  {it.uiKind === 'confirm' ? (() => {
+                    const spec = it.component?.spec ?? {}
+                    const { ok, no } = confirmLabels(it)
+                    const danger = spec.danger === true
+                    const reason = spec.reason === true
+                    const pick = confirmPick[it.id]
+                    return (
+                      <div className="ask-list" role="group" aria-label={t('ask.kindHints.confirm')}>
+                        <button
+                          type="button"
+                          className="ask-opt"
+                          role="radio"
+                          aria-checked={pick === 'ok'}
+                          {...(danger ? { 'data-danger': '1' } : {})}
+                          onClick={() => setConfirmPick((m) => ({ ...m, [it.id]: 'ok' }))}
+                        >
+                          <span className="ask-mark" aria-hidden="true" />
+                          <span className="ask-lab">{ok}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ask-opt"
+                          role="radio"
+                          aria-checked={pick === 'no'}
+                          onClick={() => setConfirmPick((m) => ({ ...m, [it.id]: 'no' }))}
+                        >
+                          <span className="ask-mark" aria-hidden="true" />
+                          <span className="ask-lab">{no}</span>
+                        </button>
+                        {reason ? (
+                          <input
+                            className="w-input ask-reason"
+                            value={freeText[it.id] ?? ''}
+                            maxLength={500}
+                            placeholder={t('widget.reasonPlaceholder')}
+                            aria-label={t('widget.reasonAria')}
+                            onChange={(e) => setFreeText((m) => ({ ...m, [it.id]: e.target.value }))}
+                          />
+                        ) : null}
+                      </div>
+                    )
+                  })() : null}
                   {/* form：字段列表（≤6 字段，来自已校验的 spec）。 */}
                   {it.uiKind === 'form' ? (
                     <div className="w-fields">
-                      {fieldsOf(it.component).map((f) => (
-                        <label key={f.id} className="w-field">
-                          <span className="w-field-lab">
-                            {f.label}
-                            {f.required ? <span aria-hidden="true"> *</span> : null}
-                          </span>
-                          {f.type === 'select' ? (
-                            <select
-                              className="w-input"
-                              value={forms[it.id]?.[f.id] ?? ''}
-                              onChange={(e) => setFormField(it.id, f.id, e.target.value)}
-                            >
-                              <option value="">{f.placeholder ?? '—'}</option>
-                              {(f.options ?? []).map((o) => (
-                                <option key={o} value={o}>{o}</option>
-                              ))}
-                            </select>
-                          ) : f.type === 'textarea' ? (
-                            <textarea
-                              className="w-input"
-                              rows={3}
-                              value={forms[it.id]?.[f.id] ?? ''}
-                              maxLength={f.max ?? 500}
-                              placeholder={f.placeholder}
-                              onChange={(e) => setFormField(it.id, f.id, e.target.value)}
-                            />
-                          ) : (
-                            <input
-                              ref={f === fieldsOf(it.component)[0] ? firstRef : undefined}
-                              className="w-input"
-                              type={f.type === 'number' ? 'number' : 'text'}
-                              value={forms[it.id]?.[f.id] ?? ''}
-                              maxLength={f.type === 'number' ? undefined : (f.max ?? 500)}
-                              placeholder={f.placeholder}
-                              onChange={(e) => setFormField(it.id, f.id, e.target.value)}
-                            />
-                          )}
-                        </label>
-                      ))}
-                      <span className="ask-note">{t('ask.kindHints.form')}</span>
+                      {fieldsOf(it.component).map((f) => {
+                        const val = forms[it.id]?.[f.id] ?? ''
+                        return (
+                          <label key={f.id} className="w-field">
+                            <span className="w-field-lab">
+                              {f.label}
+                              {f.required ? <span aria-hidden="true"> *</span> : null}
+                            </span>
+                            {f.type === 'select' ? (
+                              <select
+                                className="w-input w-select"
+                                value={val}
+                                data-empty={val ? undefined : '1'}
+                                onChange={(e) => setFormField(it.id, f.id, e.target.value)}
+                              >
+                                <option value="">{f.placeholder ?? '—'}</option>
+                                {(f.options ?? []).map((o) => (
+                                  <option key={o} value={o}>{o}</option>
+                                ))}
+                              </select>
+                            ) : f.type === 'textarea' ? (
+                              <textarea
+                                className="w-input"
+                                rows={3}
+                                value={val}
+                                maxLength={f.max ?? 500}
+                                placeholder={f.placeholder}
+                                onChange={(e) => setFormField(it.id, f.id, e.target.value)}
+                              />
+                            ) : (
+                              <input
+                                ref={f === fieldsOf(it.component)[0] ? firstRef : undefined}
+                                className="w-input"
+                                type={f.type === 'number' ? 'number' : 'text'}
+                                value={val}
+                                maxLength={f.type === 'number' ? undefined : (f.max ?? 500)}
+                                placeholder={f.placeholder}
+                                onChange={(e) => setFormField(it.id, f.id, e.target.value)}
+                              />
+                            )}
+                          </label>
+                        )
+                      })}
                     </div>
                   ) : null}
                   {/* 声明有误 → 已降级为自由输入：说清楚，别让读者以为模型只想问一句话。 */}
@@ -627,15 +678,21 @@ export default function AskUserQuestionPanel() {
                   <input
                     ref={firstRef}
                     name={`question-answer-${at}`}
-                    value={answers[it.id] ?? ''}
-                    onChange={(e) => setAnswer(it.id, e.target.value)}
+                    value={freeText[it.id] ?? ''}
+                    onChange={(e) => setFreeText((m) => ({ ...m, [it.id]: e.target.value }))}
                     onKeyDown={(e) => {
                       if (e.key !== 'Enter') return
                       if (e.nativeEvent.isComposing || e.keyCode === 229) return
                       e.preventDefault()
                       goNext()
                     }}
-                    placeholder={isMulti(it) ? t('ask.placeholderExtra') : it.options.length ? t('ask.placeholderOptions') : t('ask.placeholder')}
+                    placeholder={
+                      isMulti(it)
+                        ? t('ask.placeholderExtra')
+                        : it.uiKind === 'choice' && selIdxOf(it) >= 0
+                          ? t('ask.placeholderExtra')
+                          : it.options.length ? t('ask.placeholderOptions') : t('ask.placeholder')
+                    }
                     aria-label={t('ask.inputAria').replace('{n}', String(at + 1))}
                     spellCheck={false}
                   />
@@ -654,10 +711,9 @@ export default function AskUserQuestionPanel() {
                         : t('ask.stepNote').replace('{done}', String(answered)).replace('{total}', String(items.length))}
                   </span>
                   <div className="ask-acts">
-                    {/* 单选卡（非分步）按设计给三样：多选的全选/清空、跳过、继续。
-                        分步批次只给「上一步 / 下一问」，因为中途跳过会让后面几问失去
-                        上下文（设计 parts/ask.js:190-208 也是这么分的）。 */}
-                    {items.length === 1 && isMulti(it) && it.options.length > 1 && (() => {
+                    {/* 多选（含分步批次）给全选/清空、分步给上一问、任何模式都给跳过
+                        （未答的题按空答案提交）；最右是继续/提交。 */}
+                    {isMulti(it) && it.options.length > 1 && (() => {
                       const picked = multiSel[it.id] ?? []
                       const allPicked = it.options.length > 0 && it.options.every((o) => picked.includes(o.label))
                       return (
@@ -678,11 +734,7 @@ export default function AskUserQuestionPanel() {
                         </button>
                       )
                     })()}
-                    {items.length === 1 ? (
-                      <button type="button" className="ask-btn ghost" disabled={submitted} onClick={() => submitAll(true)}>
-                        {t('ask.skip')}
-                      </button>
-                    ) : (
+                    {items.length > 1 && (
                       <button
                         type="button"
                         className="ask-btn ghost"
@@ -695,6 +747,9 @@ export default function AskUserQuestionPanel() {
                         {t('ask.back')}
                       </button>
                     )}
+                    <button type="button" className="ask-btn ghost" disabled={submitted} onClick={() => submitAll(true)}>
+                      {t('ask.skip')}
+                    </button>
                     <button type="button" className="ask-btn go" disabled={!here || submitted || cd?.leftMs === 0} onClick={goNext}>
                       {last ? t('ask.done') : t('ask.next')}
                     </button>

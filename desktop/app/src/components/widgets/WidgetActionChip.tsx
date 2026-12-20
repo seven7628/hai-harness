@@ -25,8 +25,9 @@ export function WidgetActionChip({ action }: { action: WidgetAction }) {
   const inst = useWidgetInstanceState(action.uiId)
   const summary = widgetActionSummary(action, inst?.spec, t)
   const prefix = action.action === 'submit' ? t('widget.chipSubmit') : action.action
+  // v2 §F3：chip 不再把内部实例 / 树 id 印在 tooltip 上（title 去掉 `submit: uiId`）。
   return (
-    <span className="w-action" title={`${action.action}: ${action.uiId}`}>
+    <span className="w-action">
       <b>{prefix}</b>
       <span aria-hidden="true">·</span>
       <span>{summary}</span>
