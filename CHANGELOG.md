@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-20
+
 ### Fixed
 
 - **软件更新检查不再把落后于当前版本的 Release 谎报成「已是最新版本」。**
