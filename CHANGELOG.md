@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-20
+
+### Fixed
+
+- **上下文洞察修复 Anthropic 行缓存重复相加（Minimax token-plan 命中率显示 50% 的根因）。**
+  `metrics.jsonl` 遵循 `core.Usage` 契约：`Input` 已是总输入（Anthropic 协议在 provider 层
+  已把 `CacheRead`/`CacheWrite` 加进去），`InputSemantics` 只记录判定来源。插件旧逻辑按
+  `protocol:anthropic` 再相加一次，把 164M 总输入算成 326.7M、命中率 ~99% 算成 ~50%；
+  现统一以 `Input` 为总输入，并对 `CacheRead+CacheWrite > Input` 的历史坏行（曾把
+  Anthropic 端点误标成「已含缓存」）补回缓存避免命中率超过 100%。内置插件版本 0.2.1。
+- **切换接入协议时 usage 口径回到「自动」。** 不再把旧协议的手工标注带进新协议：
+  自动按协议默认 + 响应形状判定（Anthropic → 未含，OpenAI/Responses → 已含），
+  只有端点违背协议声明时才需要手动覆盖。
+
 ## [0.6.7] - 2026-12-20
 
 ### Fixed
