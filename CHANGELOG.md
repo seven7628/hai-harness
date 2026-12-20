@@ -637,6 +637,7 @@ All notable changes to this project are documented here. The format follows
 
 Earlier releases are available on the [GitHub releases page](https://github.com/seven7628/hai-harness/releases).
 
+[0.6.12]: https://github.com/seven7628/hai-harness/compare/v0.6.11...v0.6.12
 [0.6.11]: https://github.com/seven7628/hai-harness/compare/v0.6.10...v0.6.11
 [0.6.10]: https://github.com/seven7628/hai-harness/compare/v0.6.9...v0.6.10
 [0.6.9]: https://github.com/seven7628/hai-harness/compare/v0.6.8...v0.6.9
