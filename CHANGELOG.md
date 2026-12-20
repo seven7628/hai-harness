@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-20
+
+### Fixed
+
+- **软件更新检查改用 Chromium 网络栈，并让失败原因可诊断、可手动兜底。**
+  主进程不再用 Node 全局 `fetch`（不跟随系统代理/PAC，代理环境下只会得到
+  `fetch failed`），改为 Electron `net.fetch`（跟随系统代理、证书与 Chromium DNS）；
+  检查更新在网络失败时自动重试一次（10s × 2），并把 `fetch failed` 的底层原因
+  （如 `UND_ERR_CONNECT_TIMEOUT`）展开到错误文案里；网络失败卡片明确提示检查网络/代理，
+  并始终提供「打开发布页」——检查失败没有 release 信息时主进程退回仓库 Releases 页，
+  用户仍可手动下载安装包。
+
 ## [0.6.5] - 2026-12-20
 
 ### Fixed
