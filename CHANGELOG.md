@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-20
+
+### Fixed
+
+- **`TestHubConversationRunTimeoutInterruptsAndContinues` 不再等待转瞬即逝的空闲窗口。**
+  第一轮超时后泵会立刻投出排队的第二轮，`!running && !busy` 在 CI 上可能永远抓不到；
+  改为以账本第一轮 `failed(run_timeout)` 为准。配合 0.6.4 把后续轮次上限提前调大，
+  release 工作流恢复绿灯。
+
 ## [0.6.4] - 2026-12-20
 
 ### Fixed
