@@ -48,6 +48,7 @@ import {
   cleanupStale,
   downloadUpdate,
   prepareInstall,
+  releasesPageUrl,
   startInstall,
   type UpdateCheckResult,
   type UpdateEnv,
@@ -1728,7 +1729,18 @@ function updateEnv(): UpdateEnv {
     // 测试/内网镜像可覆盖（生产不设 = api.github.com + seven7628/hai-harness）
     apiBase: process.env.HAI_UPDATE_API_BASE || '',
     repo: process.env.HAI_UPDATE_REPO || '',
+    // 更新检查/下载走 Electron 的 net.fetch（Chromium 网络栈：跟随系统代理/PAC、
+    // 系统证书与 Chromium DNS），而不是 Node 全局 fetch —— 后者不走系统代理，
+    // 开了代理的机器上固定表现为 “fetch failed”。
+    fetchImpl: electronNetFetch,
   }
+}
+
+// 把 Electron 的 net.fetch 适配成 updater 期望的全局 fetch 形状（updater 只传
+// 绝对 URL 字符串；net.fetch 的 init 就是标准 RequestInit）。
+const electronNetFetch: typeof fetch = (input, init) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+  return net.fetch(url, init as RequestInit) as unknown as Promise<Response>
 }
 
 function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：黑屏定位）
@@ -2317,7 +2329,9 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     return { ok: true }
   })
   ipcMain.handle('update:open-release', async () => {
-    const url = String(lastUpdateCheck?.release?.htmlUrl || '')
+    // 检查失败时 lastUpdateCheck 里没有 release（没有 htmlUrl）：退到仓库的 Releases
+    // 页面，让用户仍有一条可执行的手动下载路径，而不是死在「fetch failed」。
+    const url = String(lastUpdateCheck?.release?.htmlUrl || '') || releasesPageUrl(updateEnv())
     if (!/^https:\/\/github\.com\//i.test(url)) return { ok: false, error: '没有可打开发布页' }
     await shell.openExternal(url)
     return { ok: true }

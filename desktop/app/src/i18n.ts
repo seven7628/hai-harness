@@ -2151,6 +2151,7 @@ const zh: Record<string, string> = {
   'settings.update.downloadFail': '下载更新失败',
   'settings.update.installFail': '安装更新失败',
   'settings.update.revealFail': '无法定位更新包',
+  'settings.update.networkHint': 'GitHub API 当前不可达：请检查网络或系统代理后重试；也可以打开发布页手动下载安装包。',
   // ===== JsonView =====
   'json.collapse': '收起',
   'json.expandFull': '展开全文（{n} 字符）',
@@ -4815,6 +4816,7 @@ const en: Record<string, string> = {
   'settings.update.downloadFail': 'Failed to download the update',
   'settings.update.installFail': 'Failed to install the update',
   'settings.update.revealFail': 'Cannot locate the update package',
+  'settings.update.networkHint': 'GitHub API is unreachable: check your network or system proxy and retry, or open the releases page to download manually.',
   // ===== JsonView =====
   'json.collapse': 'Collapse',
   'json.expandFull': 'Expand full ({n} chars)',

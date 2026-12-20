@@ -245,6 +245,11 @@ function repoOf(env: UpdateEnv): string {
   return String(env.repo || 'seven7628/hai-harness')
 }
 
+/** GitHub Releases 页面（检查失败时也能跳过去手动下载）。 */
+export function releasesPageUrl(env: UpdateEnv): string {
+  return `https://github.com/${repoOf(env)}/releases`
+}
+
 function fetchImplOf(env: UpdateEnv): typeof fetch {
   return env.fetchImpl ?? fetch
 }
@@ -264,19 +269,33 @@ function urlAllowed(env: UpdateEnv, u: string): boolean {
   }
 }
 
+/** 单次检查的超时与重试：跨网访问 GitHub 时 DNS/连接失败常常是瞬时的，重试一次能
+ *  直接少一次「重试按钮」点击；总时长仍压在 ~20s 内（10s × 2 + 0.6s）。 */
+const CHECK_TIMEOUT_MS = 10_000
+const CHECK_RETRY_DELAY_MS = 600
+const CHECK_ATTEMPTS = 2
+
 export async function checkForUpdate(env: UpdateEnv): Promise<UpdateCheckResult> {
   const current = normalizeVersion(env.currentVersion)
   const block = installBlockFor(env)
   const url = `${apiBaseOf(env)}/repos/${repoOf(env)}/releases/latest`
   const f = fetchImplOf(env)
-  let res: Response
-  try {
-    res = await f(url, {
-      headers: { Accept: 'application/vnd.github+json', 'User-Agent': `hai-desktop/${current}` },
-      signal: AbortSignal.timeout(20_000),
-    })
-  } catch (e) {
-    return { ok: false, code: 'network', error: `无法连接更新服务器：${errText(e)}`, current }
+  let res: Response | null = null
+  let lastErr: unknown
+  for (let attempt = 0; attempt < CHECK_ATTEMPTS; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, CHECK_RETRY_DELAY_MS))
+    try {
+      res = await f(url, {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': `hai-desktop/${current}` },
+        signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+      })
+      break
+    } catch (e) {
+      lastErr = e
+    }
+  }
+  if (!res) {
+    return { ok: false, code: 'network', error: `无法连接更新服务器：${errText(lastErr)}`, current }
   }
   if (res.status === 404) {
     return { ok: false, code: 'no_releases', error: `还没有正式发布版本（${repoOf(env)}）`, current }
@@ -684,7 +703,18 @@ export function cleanupStale(env: UpdateEnv, keepZip?: string): void {
 }
 
 function errText(e: unknown): string {
-  if (e instanceof Error) return e.message
+  if (e instanceof Error) {
+    // Node/undici 的 fetch 失败只把 "fetch failed" 放在 message，真正原因（DNS 解析
+    // 失败 / 连接超时 / 代理拒绝）在 cause 里 —— 不展开的话用户只看到「fetch failed」，
+    // 没法判断该查网络还是查代理。
+    const cause = (e as { cause?: unknown }).cause
+    if (cause instanceof Error) {
+      const code = String((cause as { code?: unknown }).code ?? '').trim()
+      const detail = [code, cause.message].filter(Boolean).join(': ')
+      if (detail && !e.message.includes(detail)) return `${e.message}（${detail}）`
+    }
+    return e.message
+  }
   return String(e ?? 'unknown error')
 }
 

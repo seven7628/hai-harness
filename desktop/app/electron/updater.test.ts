@@ -28,6 +28,7 @@ import {
   pickUpdateAsset,
   prepareInstall,
   readBundleVersion,
+  releasesPageUrl,
   safeAssetName,
   shQuote,
   startInstall,
@@ -339,6 +340,33 @@ test('checkForUpdate：错误分类（404 / 403 / 500 / 网络 / 坏 JSON）', a
   const off = await checkForUpdate(envOf({ apiBase: `http://127.0.0.1:${dead}` }))
   assert.equal(off.ok, false)
   assert.equal(off.code, 'network')
+})
+
+test('checkForUpdate：网络失败时展开 cause 原因并重试一次', async () => {
+  let calls = 0
+  const cause = Object.assign(new Error('Connect Timeout Error (attempted address: api.github.com:443)'), {
+    code: 'UND_ERR_CONNECT_TIMEOUT',
+  })
+  const err = Object.assign(new Error('fetch failed'), { cause })
+  const r = await checkForUpdate(
+    envOf({
+      apiBase: 'http://127.0.0.1:1',
+      fetchImpl: (async () => {
+        calls++
+        throw err
+      }) as unknown as typeof fetch,
+    }),
+  )
+  assert.equal(r.ok, false)
+  assert.equal(r.code, 'network')
+  assert.equal(calls, 2, '网络失败应重试一次（共 2 次尝试）')
+  assert.ok(r.error?.includes('UND_ERR_CONNECT_TIMEOUT'), r.error)
+  assert.ok(r.error?.includes('Connect Timeout Error'), r.error)
+})
+
+test('releasesPageUrl：默认仓库 + 可覆盖 repo（检查失败时的兜底发布页）', () => {
+  assert.equal(releasesPageUrl(envOf()), 'https://github.com/seven7628/hai-harness/releases')
+  assert.equal(releasesPageUrl(envOf({ repo: 'me/fork' })), 'https://github.com/me/fork/releases')
 })
 
 // ———————————————————————— 下载 ————————————————————————

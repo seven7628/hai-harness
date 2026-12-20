@@ -348,6 +348,8 @@ async function main() {
     check('error 卡片 role=alert', (await card.getAttribute('role')) === 'alert')
     check('显示错误原因', ((await card.locator('.upd-meta').textContent()) || '').includes('无法连接更新服务器'))
     check('显示稳定错误码 network', ((await card.locator('.upd-tag').textContent()) || '').includes('network'))
+    check('网络失败提示检查网络/代理', ((await card.locator('.upd-note').textContent()) || '').includes('代理'))
+    check('网络失败也给「打开发布页」兜底', ((await card.locator('.upd-actions').textContent()) || '').includes('打开发布页'))
     check('给「重新检查」主按钮', ((await card.locator('.btn.primary').textContent()) || '').includes('重新检查'))
     await snap('error')
 

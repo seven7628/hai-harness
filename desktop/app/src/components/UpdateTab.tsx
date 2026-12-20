@@ -64,7 +64,9 @@ export default function UpdateTab() {
     released ? t('settings.update.meta').replace('{date}', released).replace('{size}', fmtBytes(update.asset?.size ?? 0)) : '',
   ].filter(Boolean)
 
-  const openBtn = release?.htmlUrl ? (
+  // 发布页按钮不依赖 release 对象：检查失败（network 等）时没有 htmlUrl，但主进程
+  // 会退到仓库 Releases 页面 —— 这是网络不可达时用户唯一能手动下载的出路。
+  const openBtn = supported ? (
     <button className="btn ghost" type="button" onClick={() => void openRelease()}>
       {t('settings.update.openRelease')}
     </button>
@@ -245,6 +247,9 @@ export default function UpdateTab() {
             {update.errorCode ? <span className="upd-tag">{update.errorCode}</span> : null}
           </div>
           {update.error ? <div className="upd-meta">{update.error}</div> : null}
+          {update.errorCode === 'network' ? (
+            <div className="upd-note">{t('settings.update.networkHint')}</div>
+          ) : null}
           <div className="upd-actions">
             {update.canInstall ? (
               update.zipPath ? (
