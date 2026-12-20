@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-20
+
+### Fixed
+
+- **内置面板插件（上下文洞察 / 排行榜）打开不再报 `spawn node ENOENT`。**
+  打包版从 Finder 启动时 Electron 继承的是 launchd 最小 PATH，不含 Homebrew/nvm 的
+  `node`；插件服务此前直接拷贝进程 PATH（Go bridge 已补过、插件服务漏了），导致
+  `web.start.command = "node"` 固定启动失败。现在 `serverSpawnEnv` 复用 `node-path.ts`
+  的探测结果（Homebrew / nvm / fnm / volta / mise 等），PATH 缺 `node` 时前插其 bin 目录，
+  并补了回归单测与插件 README 说明。
+
 ## [0.6.6] - 2026-12-20
 
 ### Fixed
