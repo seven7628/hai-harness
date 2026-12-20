@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.11] - 2026-12-20
+
+### Fixed
+
+- **历史 usage 坏行按 EffectiveInput 口径修正，旧会话状态栏缓存命中率不再被夹成 100%。**
+  `minimax-token-plan` 曾被误标「已含缓存」，Provider 把 Anthropic 的未命中段
+  `input_tokens` 写进 `core.Usage.Input`，出现 `CacheRead+CacheWrite > Input` 的不可能行；
+  状态栏按会话累计 `cacheRead/input` 算命中率时超过 100%（实测 136%）被夹成 100.00%，
+  改回「自动」只影响新调用。现在 `core.Usage.EffectiveInput()` 统一修正单轮历史坏行
+  （provider 计费/收尾、桥重放与前端实时累计都走同一口径），旧 checkpoint 在首次
+  加载时按 `<record>.turns` 日志修正累计与轮次并迁移一次（新增
+  `usage_input_normalized` 标记），无需新开会话即可恢复真实命中率（实测 98.67%）。
+
 ## [0.6.10] - 2026-12-20
 
 ### Fixed
