@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.10] - 2026-12-20
+
+### Fixed
+
+- **修复 release 工作流里 `TestHubDMStreamMultiSegment` 的落盘/事件时序竞态。**
+  DM 回复先写索引再发 `hub_message` 事件；测试只等索引里看到两条就断言事件条数，
+  高负载 CI 上会撞上中间窗口（事件还差最后一条）。现在两者都到齐再断言。
+
 ## [0.6.9] - 2026-12-20
 
 ### Fixed
