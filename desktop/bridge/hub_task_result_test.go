@@ -1008,6 +1008,9 @@ func TestAssignTaskPumpCanceledNote(t *testing.T) {
 	if task.Error == "" || !strings.Contains(note, task.Error) {
 		t.Fatalf("note = %q 缺 task.Error=%q", note, task.Error)
 	}
+	// 回推在后台通知簿里异步执行（emit 持 dispatchMu 时不能跨会话同步推），
+	// 等排空再检查派发者上下文，否则断言会跟 goroutine 赛跑。
+	waitResultNotifyDrained(t, m)
 	cards := p3bTaskResultCards(p3bMessages(t, m, g.ID), task.ID)
 	if len(cards) != 1 || p3bRefString(t, cards[0].Refs, "status") != string(agenthub.TaskCanceled) {
 		t.Fatalf("同步泵取消没有写结果卡: %+v", cards)

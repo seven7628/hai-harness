@@ -18,10 +18,16 @@ import (
 )
 
 // copyTree 递归复制目录（只用于测试里「拍一份磁盘快照」）。
+// 快照期间第一个 manager 仍在写盘：原子写会创建/删除 *.tmp 和归档文件，
+// Walk 的 lstat 或随后 ReadFile 可能撞上已消失的临时文件——那不是快照内容，
+// 跳过即可（等价于崩溃时刻它还没落盘）。
 func copyTree(t *testing.T, src, dst string) {
 	t.Helper()
 	err := filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
 			return err
 		}
 		rel, rerr := filepath.Rel(src, path)
@@ -34,6 +40,9 @@ func copyTree(t *testing.T, src, dst string) {
 		}
 		data, rerr := os.ReadFile(path)
 		if rerr != nil {
+			if os.IsNotExist(rerr) {
+				return nil
+			}
 			return rerr
 		}
 		return os.WriteFile(target, data, 0o600)
