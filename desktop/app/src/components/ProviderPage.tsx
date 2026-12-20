@@ -505,6 +505,15 @@ export default function ProviderPage() {
   }
 
   // 协议选择器（卡片 + 添加表单共用）：三协议均已实现（chat-completions / responses / anthropic）
+  // 切换协议时把 usage 口径草稿回到「自动」：新协议可能不再适用旧的手工标注
+  // （自动会按协议默认 + 响应形状判定：Anthropic → 未含；OpenAI/Responses → 已含）。
+  // 不在协议切换时强行写「已含缓存」——Anthropic 官方/多数兼容端点 input_tokens 未含缓存，
+  // 写反会把总输入/命中率整体算错（2026-12-20 Minimax token-plan 报障）。
+  const changeProtocol = (pid: string, v: ProtocolId) => {
+    setProtocols((m) => ({ ...m, [pid]: v }))
+    setUsageIncls((m) => ({ ...m, [pid]: 'auto' }))
+  }
+
   const renderProtocol = (pid: string, current: ProtocolId, onChange: (v: ProtocolId) => void) => (
     <div className="seg" role="radiogroup" aria-label={t('provider.protocol')}>
       {PROTOCOL_OPTIONS.map((opt) => (
@@ -1181,7 +1190,7 @@ export default function ProviderPage() {
                 <div className="set-row">
                   <div className="set-label">{t('provider.protocol')}</div>
                   {/* 接入协议：三协议均已实现（chat-completions / responses / anthropic），可自由切换 */}
-                  {renderProtocol(pid, protocols[pid] ?? 'chat_completions', (v) => setProtocols((m) => ({ ...m, [pid]: v })))}
+                  {renderProtocol(pid, protocols[pid] ?? 'chat_completions', (v) => changeProtocol(pid, v))}
                 </div>
                 {/* usage 口径（2026-09-21）：input_tokens 是否已含缓存。端点违背所声明协议时
                     （anthropic 协议 + OpenAI 计数形状）必须显式标注，否则上下文占用/命中率/成本

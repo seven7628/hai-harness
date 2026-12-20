@@ -981,7 +981,7 @@ const zh: Record<string, string> = {
   'provider.cacheTTL': '缓存 TTL',
   'provider.cacheTTLDesc': 'Anthropic 缓存断点的存活时长。默认 5 分钟对本 Harness 的工具批/后台任务/用户思考太短，跨轮必过期；1h（extended TTL）写入价 2× 基础输入价、但命中价不变。官方端点默认 1h，兼容端点默认 5m（不认识 ttl 扩展字段）。',
   'provider.usageIncl': 'usage 口径',
-  'provider.usageInclDesc': '输入 token 是否已含缓存命中/写入。Anthropic 官方与多数兼容端点：未含（总输入 = input + 缓存）；new-api 类网关把 OpenAI 计数搬过来：已含。判错会让上下文占用与命中率整体偏一倍。',
+  'provider.usageInclDesc': '输入 token 是否已含缓存命中/写入。Anthropic 官方与多数兼容端点：未含（总输入 = input + 缓存）；new-api 类网关把 OpenAI 计数搬过来：已含。通常保持「自动」即可（按协议默认 + 响应形状判定）；判错会让上下文占用与命中率整体偏一倍。',
   'provider.protocol': '接入协议',
   // —— Provider 管理页（2026-11 重绘：列表 / 添加目录 / 详情）——
   // —— 计量（余额 / 配额窗口；数据面见 provider/billing）——
@@ -3671,7 +3671,7 @@ const en: Record<string, string> = {
   'provider.cacheTTL': 'Cache TTL',
   'provider.cacheTTLDesc': 'How long the Anthropic cache breakpoints live. The 5-minute default is too short for this harness (long tool batches, background tasks, user think time) — the cache expires between turns. 1h (extended TTL) costs 2x base input for writes (reads unchanged). Official endpoints default to 1h, compatible ones to 5m (ttl is a Claude extension they do not implement).',
   'provider.usageIncl': 'Usage accounting',
-  'provider.usageInclDesc': 'Whether input_tokens already includes cache hits/writes. Anthropic (and most compatible endpoints): excludes cache (total input = input + cache). new-api style gateways carry OpenAI counters over: includes cache. Getting this wrong doubles or halves the context usage and cache hit rate.',
+  'provider.usageInclDesc': 'Whether input_tokens already includes cache hits/writes. Anthropic (and most compatible endpoints): excludes cache (total input = input + cache). new-api style gateways carry OpenAI counters over: includes cache. Keep "Auto" unless the endpoint misreports its protocol; getting this wrong doubles or halves the context usage and cache hit rate.',
   'provider.protocol': 'Protocol',
   // —— Provider management page (2026-11 redesign: list / catalog / detail) ——
   // —— Meters (balance / quota windows; see provider/billing) ——
