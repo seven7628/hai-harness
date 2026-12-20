@@ -2684,19 +2684,10 @@ app.whenReady().then(() => {
   if (process.env.HAI_PLATFORM_NO_DAEMON !== '1') {
     setTimeout(() => { void ensureDaemon().catch(() => {}) }, 800)
   }
-  // 屏幕录制 SCK 预热（2026-09 Computer Use 截图排障）：macOS 14+ 截屏走
-  // ScreenCaptureKit 独立 TCC（kTCCServiceScreenCaptureKit）——screencapture 命令
-  // 与 desktopCapturer 都依赖它，系统设置「屏幕录制」只写旧服务。启动时调一次
-  // desktopCapturer.getSources 触发系统授权弹窗（用户允许后截图通道可用）。
-  // 幂等：已授权则无弹窗静默成功。
-  try {
-    const { desktopCapturer } = require('electron') as typeof import('electron')
-    desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 64, height: 64 } })
-      .then((sources) => {
-        if (sources.length > 0) console.log('[screen] SCK 预热成功（截图通道可用）')
-      })
-      .catch(() => { /* 未授权/拒绝：Computer Use 截图会返回权限引导 */ })
-  } catch { /* desktopCapturer 不可用（非 darwin）忽略 */ }
+  // 这里曾无条件调用 desktopCapturer.getSources() 做「屏幕录制 SCK 预热」（为已删除的
+  // Computer Use 截图）。但它会让 macOS 在每次启动都弹「屏幕录制」授权请求，而当前
+  // 产品已没有需要屏幕录制的功能 —— 不要再在启动路径触碰它。将来真需要截图时，再在
+  // 用户触发截图的那一刻请求权限。
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
