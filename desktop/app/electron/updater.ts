@@ -574,8 +574,22 @@ export function shQuote(s: string): string {
  * 换包脚本：脱离父进程运行。等待旧进程退出 → 删旧 .app → 移新 .app → 去 quarantine
  * → `open` 新 .app。日志写进 logPath（失败要看得见）。
  */
-export function buildInstallScript(o: { pid: number; targetBundle: string; newApp: string; logPath: string }): string {
+export function buildInstallScript(o: {
+  pid: number
+  targetBundle: string
+  newApp: string
+  logPath: string
+  /** 解压目录：换包成功后清掉（避免每次更新残留一份 .app 解压目录）。 */
+  extractDir?: string
+  /** 下载的 zip：换包成功后删掉（否则每次更新都在 updates/ 留 ~140MB）。 */
+  zipPath?: string
+}): string {
   const pid = Math.max(1, Math.floor(Number(o.pid) || 1))
+  // 只在换包成功之后清理下载产物：mv 失败时保留 zip/解压目录，用户还能重试或手动处理。
+  const cleanup: string[] = []
+  if (o.extractDir) cleanup.push(`rm -rf ${shQuote(o.extractDir)} 2>/dev/null || true`)
+  if (o.zipPath) cleanup.push(`rm -f ${shQuote(o.zipPath)} 2>/dev/null || true`)
+  if (cleanup.length) cleanup.push(`echo "[update] $(date) cleaned update package"`)
   return `#!/bin/sh
 # HAI auto-update install script (generated ${new Date().toISOString()})
 exec >>${shQuote(o.logPath)} 2>&1
@@ -594,6 +608,7 @@ sleep 0.6
 rm -rf ${shQuote(o.targetBundle)} || { echo "[update] rm old bundle failed"; exit 11; }
 mv ${shQuote(o.newApp)} ${shQuote(o.targetBundle)} || { echo "[update] move new bundle failed"; exit 12; }
 xattr -dr com.apple.quarantine ${shQuote(o.targetBundle)} 2>/dev/null || true
+${cleanup.join('\n')}
 open ${shQuote(o.targetBundle)} || { echo "[update] open new bundle failed"; exit 13; }
 echo "[update] $(date) done"
 exit 0
@@ -660,6 +675,8 @@ export async function prepareInstall(
     targetBundle: target,
     newApp,
     logPath,
+    extractDir,
+    zipPath: opts.zipPath,
   })
   try {
     fs.writeFileSync(scriptPath, script, { mode: 0o755 })

@@ -450,16 +450,28 @@ test('downloadUpdate：http 明文只允许本机测试基点（apiBase 是 http
 
 // ———————————————————————— 安装 ————————————————————————
 
-test('buildInstallScript：等旧进程退出 → 换包 → 去 quarantine → 重新打开', () => {
+test('buildInstallScript：等旧进程退出 → 换包 → 去 quarantine → 清理更新包 → 重新打开', () => {
   const target = "/Applications/HAI's App.app"
   const newApp = '/tmp/upd/extract-1/HAI.app'
-  const s = buildInstallScript({ pid: 4321, targetBundle: target, newApp, logPath: '/tmp/upd/install.log' })
+  const s = buildInstallScript({
+    pid: 4321,
+    targetBundle: target,
+    newApp,
+    logPath: '/tmp/upd/install.log',
+    extractDir: '/tmp/upd/extract-1',
+    zipPath: '/tmp/upd/HAI-0.6.0-arm64.zip',
+  })
   assert.match(s, /^#!\/bin\/sh/)
   assert.match(s, /exec >>'\/tmp\/upd\/install\.log' 2>&1/)
   assert.match(s, /while kill -0 4321 2>\/dev\/null; do/)
   assert.match(s, /rm -rf '\/Applications\/HAI'\\''s App\.app'/)
   assert.match(s, /mv '\/tmp\/upd\/extract-1\/HAI\.app' '\/Applications\/HAI'\\''s App\.app'/)
   assert.match(s, /xattr -dr com\.apple\.quarantine/)
+  assert.match(s, /rm -rf '\/tmp\/upd\/extract-1'/)
+  assert.match(s, /rm -f '\/tmp\/upd\/HAI-0\.6\.0-arm64\.zip'/)
+  // 清理必须在 mv 之后（换包失败不能丢更新包）；open 之前/之后都行，这里固定在 open 前
+  assert.ok(s.indexOf("rm -f '/tmp/upd/HAI-0.6.0-arm64.zip'") > s.indexOf("mv '/tmp/upd/extract-1/HAI.app'"))
+  assert.ok(s.indexOf("rm -rf '/tmp/upd/extract-1'") > s.indexOf("mv '/tmp/upd/extract-1/HAI.app'"))
   assert.match(s, /open '\/Applications\/HAI'\\''s App\.app'/)
   assert.equal(shQuote("a b'c"), "'a b'\\''c'")
 })
@@ -503,6 +515,9 @@ test('prepareInstall：解压 → 校验版本 → 写可执行脚本（ditto/pl
   assert.equal(fs.statSync(r.scriptPath!).mode & 0o111, 0o111)
   const script = fs.readFileSync(r.scriptPath!, 'utf8')
   assert.match(script, /mv '.*HAI\.app' '.*HAI\.app'/)
+  // 安装脚本要清掉下载的 zip 与解压目录
+  assert.match(script, new RegExp(`rm -f '${zip.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'`))
+  assert.match(script, /rm -rf '.*extract-\d+'/)
   assert.deepEqual(phases, ['extracting', 'installing'])
   assert.ok(calls.some((c) => c[0].endsWith('ditto')))
   assert.ok(calls.some((c) => c[0].endsWith('plutil')))
