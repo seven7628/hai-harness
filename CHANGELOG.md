@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-20
+
+### Fixed
+
+- **继续消除 release 工作流中的测试竞态。**
+  `TestHubConversationRunTimeoutInterruptsAndContinues` 在首轮超时定时器挂上后提前调大后续
+  轮次上限，避免第二轮在测试放行前又撞上 500ms；codemode 的
+  `TestScriptErrorCancelsInFlightCall` / `TestExitCancelsInFlightCall` 接受「call 帧在脚本
+  收尾后才分派、工具根本未启动（零副作用）」这一合法结局，只有真的启动过的慢调用才要求
+  收到取消信号。
+
 ## [0.6.3] - 2026-12-20
 
 ### Fixed
