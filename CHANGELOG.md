@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
 ### Added
 
 - **模型目录 2026-12 更新：DeepSeek V4.1 Flash 1214、MiniMax M4 系、Google Gemini 4 系、
