@@ -19,6 +19,11 @@ package session
 // 期望值随之更新；旧口径的读取兼容由 TestLegacyChecksumStillReadable 覆盖。
 //
 // 生成新期望值：临时打印 commit 后的 r.Checksum 与文件 sha256。
+//
+// 2026-12-20：媒体输出合入（Cost 增加 `Media` 字段，见 provider/core 的 Media 纵
+// 向贯通）后 record 序列化多出 `"Media":0`（两处 Cost：sdk_state.usage.cost 与
+// sdk_state.cost）→ 824 → 844 字节。这是有意 schema 变更：读取路径对缺字段按零值
+// 反序列化，旧 record 仍可读（见 TestLegacyChecksumStillReadable）。期望值随之更新。
 
 import (
 	"context"
@@ -31,9 +36,9 @@ import (
 
 func TestCommitRecordGoldenBytes(t *testing.T) {
 	const (
-		wantChecksum = "sha256b:1980b821adf3d082cacae7df321a8d9083f542dfcd32bef515015cfb03bf93e5"
-		wantFileSHA  = "2bd60cb9289a7751cd00e60984125239fc64fe0f43a32664144706b6b865c010"
-		wantSize     = 824
+		wantChecksum = "sha256b:16b0a87b0774740833e4abd986d950b1ec1012e01533479bfa6d25a488a1995e"
+		wantFileSHA  = "9b9213fbf6b8a26d1139faa65825b26ca8eb4197a873762fe57f5123a64a5553"
+		wantSize     = 844
 	)
 
 	storage, err := NewFileStorage(t.TempDir())

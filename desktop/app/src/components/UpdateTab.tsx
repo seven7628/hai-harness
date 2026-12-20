@@ -113,14 +113,18 @@ export default function UpdateTab() {
       ) : null}
 
       {phase === 'uptodate' ? (
-        <div className="upd-card" data-upd="uptodate" role="status">
+        <div className="upd-card" data-upd="uptodate" data-upd-behind={update.releaseBehind ? '1' : undefined} role="status">
           <div className="upd-hd">
-            <span className="upd-title">{t('settings.update.uptodate')}</span>
-            {latest ? <span className="upd-tag">v{latest}</span> : null}
+            <span className="upd-title">
+              {t(update.releaseBehind ? 'settings.update.noNewerRelease' : 'settings.update.uptodate')}
+            </span>
+            {latest && !update.releaseBehind ? <span className="upd-tag">v{latest}</span> : null}
           </div>
           {release?.version && released ? (
             <div className="upd-meta">
-              {t('settings.update.uptodateLatest').replace('{version}', release.version).replace('{date}', released)}
+              {t(update.releaseBehind ? 'settings.update.releaseBehindLatest' : 'settings.update.uptodateLatest')
+                .replace('{version}', release.version)
+                .replace('{date}', released)}
             </div>
           ) : null}
           {openBtn ? <div className="upd-actions">{openBtn}</div> : null}

@@ -225,8 +225,22 @@ func TestHubConversationRunTimeoutInterruptsAndContinues(t *testing.T) {
 	}
 	// 队列继续：排在 A 后面的那条唤醒照常投出去（第二轮真的开跑）。
 	convWait(t, "队列继续（A 的第二轮开跑）", func() bool { return fa.callCount() >= 2 })
-	// 第二轮立刻放行收尾（它自己也有超时定时器；收尾时该定时器要被撤掉）。
+	// 第二轮把上限调大后重挂，再放行收尾：高负载 CI 上 500ms 窗口里调度延迟可能让
+	// 第二轮自己撞上超时（失败面表现为两条「超时A」说明）。这里要验证的是第一轮
+	// 收尾后定时器不会迟到补刀，以及收尾时定时器确实被撤掉。
+	convLimits(m, agenthub.ConversationLimits{Cooldown: -1, RunTimeout: 10 * time.Second})
+	m.rearmHubRunTimeouts()
 	release()
+	convWait(t, "A 第二轮收尾且定时器已撤", func() bool {
+		ds := convDeliveriesFor(m, g.ID, a.ID)
+		if len(ds) < 2 || ds[len(ds)-1].Status != agenthub.DeliveryDone {
+			return false
+		}
+		m.hubRunTimerMu.Lock()
+		_, still := m.hubRunTimers[hubRunTimerKey(g.ID, a.ID)]
+		m.hubRunTimerMu.Unlock()
+		return !still
+	})
 
 	// 已经收尾的 run 不会再被迟到的定时器补一刀：只留一条超时说明。
 	time.Sleep(250 * time.Millisecond)

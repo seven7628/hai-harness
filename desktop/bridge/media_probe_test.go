@@ -174,15 +174,25 @@ func probeViaDispatch(t *testing.T, m *manager, buf *syncBuf, ws, path string) m
 	t.Helper()
 	m.dispatch(cmd(0, "media_probe", map[string]any{"workspace": ws, "path": path}))
 	lines := readLines(buf)
-	if len(lines) == 0 {
-		t.Fatal("media_probe 没有响应")
+	// 先滤出 command_response：create/装配失败时会先写一条 sandbox_status 事件
+	//（例如测试把 PATH 指向空目录验证 ffprobe 缺失，sandbox-exec 也会随之找不到），
+	// 不能假设第一行就是响应。
+	var resp map[string]any
+	for _, l := range lines {
+		if l["event_type"] == "command_response" {
+			resp = l
+			break
+		}
 	}
-	if lines[0]["ok"] != true {
-		t.Fatalf("media_probe 必须 ok:true（降级不是错误）: %v", lines[0])
+	if resp == nil {
+		t.Fatalf("media_probe 没有 command_response 响应: %v", lines)
 	}
-	data, _ := lines[0]["data"].(map[string]any)
+	if resp["ok"] != true {
+		t.Fatalf("media_probe 必须 ok:true（降级不是错误）: %v", resp)
+	}
+	data, _ := resp["data"].(map[string]any)
 	if data == nil {
-		t.Fatalf("media_probe 响应没有 data: %v", lines[0])
+		t.Fatalf("media_probe 响应没有 data: %v", resp)
 	}
 	return data
 }

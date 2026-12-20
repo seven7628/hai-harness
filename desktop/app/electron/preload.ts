@@ -115,6 +115,7 @@ export interface UpdateCheckResultWire {
   current: string
   latest?: string
   hasUpdate?: boolean
+  releaseBehind?: boolean
   release?: UpdateReleaseInfoWire
   asset?: UpdateAssetWire
   canInstall?: boolean

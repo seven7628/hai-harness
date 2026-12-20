@@ -21,6 +21,8 @@ export interface UpdateState {
   current: string
   phase: UpdatePhase
   latest?: string
+  /** 最近发布比当前版本旧（不是「已是最新」的同一件事，UI 文案要区分）。 */
+  releaseBehind?: boolean
   release?: UpdateCheckResult['release']
   asset?: UpdateCheckResult['asset']
   /** false = 有新版但当前环境装不了（dev 构建 / 非 mac arm64 / 发布缺 zip）。 */
@@ -55,6 +57,7 @@ export function updateStateFromCheck(res: UpdateCheckResult, at = Date.now()): U
     current: res.current,
     phase: res.hasUpdate ? 'available' : 'uptodate',
     latest: res.latest,
+    releaseBehind: res.releaseBehind === true,
     release: res.release,
     asset: res.asset,
     canInstall: res.canInstall === true,

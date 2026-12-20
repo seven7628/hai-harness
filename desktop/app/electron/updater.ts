@@ -99,6 +99,8 @@ export interface UpdateCheckResult {
   current: string
   latest?: string
   hasUpdate?: boolean
+  /** true = GitHub 上最近的正式发布反而比当前运行的版本旧（发布可能还没跟上）。 */
+  releaseBehind?: boolean
   release?: ReleaseInfo
   /** 只有 canInstall=true 且 hasUpdate=true 时才带下载地址。 */
   asset?: UpdateAsset
@@ -296,7 +298,9 @@ export async function checkForUpdate(env: UpdateEnv): Promise<UpdateCheckResult>
   }
   const tag = rel.tag_name.trim()
   const latest = normalizeVersion(tag)
-  const hasUpdate = compareVersions(latest, current) > 0
+  const cmp = compareVersions(latest, current)
+  const hasUpdate = cmp > 0
+  const releaseBehind = cmp < 0
   const release: ReleaseInfo = {
     version: latest,
     tag,
@@ -305,7 +309,7 @@ export async function checkForUpdate(env: UpdateEnv): Promise<UpdateCheckResult>
     publishedAt: typeof rel.published_at === 'string' ? rel.published_at : undefined,
     htmlUrl: /^https:\/\//i.test(String(rel.html_url ?? '')) ? String(rel.html_url) : undefined,
   }
-  const out: UpdateCheckResult = { ok: true, current, latest, hasUpdate, release }
+  const out: UpdateCheckResult = { ok: true, current, latest, hasUpdate, releaseBehind, release }
   if (block) {
     out.canInstall = false
     out.installBlock = block

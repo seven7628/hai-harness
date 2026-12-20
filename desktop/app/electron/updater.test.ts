@@ -219,12 +219,14 @@ test('checkForUpdate：同版本 / 当前更新 → hasUpdate=false，不选资�
       const same = await checkForUpdate(envOf({ currentVersion: '0.6.0', apiBase: base }))
       assert.equal(same.ok, true)
       assert.equal(same.hasUpdate, false)
+      assert.equal(same.releaseBehind, false)
       assert.equal(same.canInstall, false)
       assert.equal(same.asset, undefined)
       // 仓库 Release 落后于本地版本（0.5.1 > 0.6.0 之外的场景：最新发布 0.2.0）
       const newer = await checkForUpdate(envOf({ currentVersion: '0.9.0', apiBase: base }))
       assert.equal(newer.ok, true)
       assert.equal(newer.hasUpdate, false)
+      assert.equal(newer.releaseBehind, true)
     },
   )
 })

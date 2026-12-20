@@ -510,6 +510,8 @@ export interface UpdateCheckResult {
   current: string
   latest?: string
   hasUpdate?: boolean
+  /** GitHub 最近正式发布比当前运行版本旧（例如新版本还没发布出来）。 */
+  releaseBehind?: boolean
   release?: UpdateReleaseInfo
   asset?: UpdateAsset
   canInstall?: boolean

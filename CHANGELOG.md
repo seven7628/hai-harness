@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **软件更新检查不再把落后于当前版本的 Release 谎报成「已是最新版本」。**
+  `checkForUpdate` 新增 `releaseBehind`（GitHub 最近正式发布 < 当前运行版本时为 true），
+  设置页此时显示「没有比当前版本更新的发布」并说明最近发布版本/日期，不再把 v0.2.0
+  挂在 v0.6.0 下面当「已是最新版本」。
+- **修复 v0.5.0 以来 release 工作流的测试失败，恢复 GitHub Release 发布。**
+  `session.TestCommitRecordGoldenBytes` 跟进媒体输出新增 `Cost.Media` 字段后的序列化
+  字节（844 字节 / 新 sha256）；`media_probe_test` 的 `probeViaDispatch` 改为筛选
+  `command_response`（PATH 置空验证 ffprobe 缺失时 `sandbox_status` 事件会先到）；
+  Hub 单轮超时用例在高负载 CI 上重挂第二轮上限，避免误撞 500ms 窗口。
+
 ## [0.6.1] - 2026-12-20
 
 ### Removed

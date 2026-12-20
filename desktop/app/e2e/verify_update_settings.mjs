@@ -42,7 +42,7 @@ fs.writeFileSync(
   `import '../../src/index.css'
 
 // —— 假宿主（fake window.desktop）——：L0 一次性交接，必须在动态 import 之前摆好。
-type CheckMode = 'uptodate' | 'available' | 'dev' | 'error'
+type CheckMode = 'uptodate' | 'available' | 'dev' | 'error' | 'behind'
 const cfg: { mode: CheckMode; failDownload: boolean; failInstall: boolean; holdDownload: boolean; holdInstall: boolean } = {
   mode: 'uptodate', failDownload: false, failInstall: false, holdDownload: false, holdInstall: false,
 }
@@ -55,6 +55,10 @@ let installResolve: ((r: unknown) => void) | null = null
 const RELEASE_UPTODATE = {
   version: '0.5.1', tag: 'v0.5.1', name: 'v0.5.1', notes: '',
   publishedAt: '2026-12-14T01:00:00Z', htmlUrl: 'https://github.com/seven7628/hai-harness/releases/tag/v0.5.1',
+}
+const RELEASE_BEHIND = {
+  version: '0.2.0', tag: 'v0.2.0', name: 'v0.2.0', notes: '',
+  publishedAt: '2026-11-15T13:52:29Z', htmlUrl: 'https://github.com/seven7628/hai-harness/releases/tag/v0.2.0',
 }
 const RELEASE_NEW = {
   version: '0.6.0', tag: 'v0.6.0', name: 'v0.6.0',
@@ -78,6 +82,9 @@ const stub: Record<string, unknown> = {
         ok: true, current: '0.5.1', latest: '0.6.0', hasUpdate: true, canInstall: false,
         installBlock: 'dev_build', installBlockDetail: '当前是开发构建（v0.5.1），不能自动替换应用', release: RELEASE_NEW,
       }
+    }
+    if (cfg.mode === 'behind') {
+      return { ok: true, current: '0.5.1', latest: '0.2.0', hasUpdate: false, releaseBehind: true, canInstall: false, release: RELEASE_BEHIND }
     }
     return { ok: true, current: '0.5.1', latest: '0.5.1', hasUpdate: false, canInstall: false, release: RELEASE_UPTODATE }
   },
@@ -237,6 +244,18 @@ async function main() {
     check('显示「已是最新版本」', ((await card.locator('.upd-title').textContent()) || '').includes('已是最新版本'))
     const meta = (await card.locator('.upd-meta').textContent()) || ''
     check('给出最近发布版本 + 日期', meta.includes('0.5.1') && meta.includes('2026'), meta)
+  }
+
+  console.log('\nT1b Release 落后于当前版本 → 不谎报「已是最新」')
+  {
+    await page.evaluate(() => { window.__probe.cfg.mode = 'behind' })
+    await page.locator('.set-head-actions .btn').click()
+    await page.waitForSelector('[data-upd="uptodate"][data-upd-behind="1"]', { timeout: 6000 })
+    const card = page.locator('[data-upd="uptodate"]')
+    check('标题为「没有比当前版本更新的发布」', ((await card.locator('.upd-title').textContent()) || '').includes('没有比当前版本更新的发布'))
+    const meta = (await card.locator('.upd-meta').textContent()) || ''
+    check('说明最近发布低于当前版本', meta.includes('v0.2.0') && meta.includes('低于当前运行的版本'), meta)
+    check('不在旧版本上挂「已是最新」标签', (await card.locator('.upd-tag').count()) === 0)
   }
 
   console.log('\nT2 发现新版本 → 只显示目标版本与说明，不自动下载')
