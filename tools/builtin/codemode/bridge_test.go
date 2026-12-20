@@ -1098,12 +1098,24 @@ throw new Error("die-now");
 	if !res.IsError {
 		t.Fatalf("脚本抛错必须判失败: %q", res.Result)
 	}
+	waitSlowToolCanceled(t, slow, "脚本报错后仍在跑的调用没有被取消（教学正文承诺 calls that are still running are cancelled）\n结果文本:\n"+res.Result)
+}
+
+// waitSlowToolCanceled 等待慢工具收到取消信号。
+//
+// 脚本收尾与 call 帧分派是并发的：极短的脚本（throw / exit）可能在宿主分派该帧
+// 之前就结束，此时 codemode 的 runTool 看到 runCtx 已取消，直接不再启动工具
+// （slow.calls==0）——没有在途调用要取消，且零副作用，承诺同样满足。只有真的
+// 启动了的调用（calls>0）才必须收到取消、不能被误判为「跑完了」。
+func waitSlowToolCanceled(t *testing.T, slow *slowStub, failure string) {
+	t.Helper()
+	if slow.calls.Load() == 0 {
+		return
+	}
 	select {
 	case <-slow.done:
-		// 好：在途调用收到取消信号。
 	case <-time.After(5 * time.Second):
-		t.Fatalf("脚本报错后仍在跑的调用没有被取消（教学正文承诺 calls that are still running "+
-			"are cancelled）\n结果文本:\n%s", res.Result)
+		t.Fatalf("%s (calls=%d)", failure, slow.calls.Load())
 	}
 	if slow.finished.Load() {
 		t.Fatal("被判为「跑完了」—— 取消没生效")
@@ -1128,11 +1140,7 @@ exit("stopped-early");
 	if !strings.Contains(res.Result, "stopped-early") {
 		t.Fatalf("exit(v) 的值应成为结果: %s", res.Result)
 	}
-	select {
-	case <-slow.done:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("exit() 之后仍在跑的调用没有被取消:\n%s", res.Result)
-	}
+	waitSlowToolCanceled(t, slow, "exit() 之后仍在跑的调用没有被取消:\n"+res.Result)
 }
 
 // TestUnawaitedCallAfterPlainReturnPinsTransportLimit 把**已知边界**钉在这里（不是期望行为）。

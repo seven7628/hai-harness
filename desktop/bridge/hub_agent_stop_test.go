@@ -203,6 +203,10 @@ func TestHubConversationRunTimeoutInterruptsAndContinues(t *testing.T) {
 	fa.waitStarted(t)
 
 	// ② 人类 @B：B 秒回并 @A —— 这条排队等 A（A 还在跑）。
+	// 先把后续轮次的上限调大：第一轮的定时器已按 500ms 挂上（armHubRunTimeout
+	// 捕获了当时的限额），但队列继续后第二轮不该再撞 500ms。这里**不能**调
+	// rearmHubRunTimeouts（它会把第一轮也重挂成 10s，超时就不再发生）。
+	convLimits(m, agenthub.ConversationLimits{Cooldown: -1, RunTimeout: 10 * time.Second})
 	if ok, errMsg, _ := hubCmd(t, m, buf, 12, "hub_group_send", map[string]any{
 		"group_id": string(g.ID), "text": "@超时B 叫一下 A",
 	}); !ok {
@@ -225,11 +229,7 @@ func TestHubConversationRunTimeoutInterruptsAndContinues(t *testing.T) {
 	}
 	// 队列继续：排在 A 后面的那条唤醒照常投出去（第二轮真的开跑）。
 	convWait(t, "队列继续（A 的第二轮开跑）", func() bool { return fa.callCount() >= 2 })
-	// 第二轮把上限调大后重挂，再放行收尾：高负载 CI 上 500ms 窗口里调度延迟可能让
-	// 第二轮自己撞上超时（失败面表现为两条「超时A」说明）。这里要验证的是第一轮
-	// 收尾后定时器不会迟到补刀，以及收尾时定时器确实被撤掉。
-	convLimits(m, agenthub.ConversationLimits{Cooldown: -1, RunTimeout: 10 * time.Second})
-	m.rearmHubRunTimeouts()
+	// 放行第二轮收尾，再验证：这一轮按新上限 10s 正常完成，且收尾时定时器被撤掉。
 	release()
 	convWait(t, "A 第二轮收尾且定时器已撤", func() bool {
 		ds := convDeliveriesFor(m, g.ID, a.ID)
