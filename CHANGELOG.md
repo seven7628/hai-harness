@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-20
+
 ### Removed
 
 - **LibreOffice 办公组件（office kit）整条链路已移除。** 办公文档预览已改为渲染进程内
