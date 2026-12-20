@@ -78,24 +78,6 @@ export interface ExternalSkillsStatus {
   enabled: boolean
   sources: ExternalSkillSource[]
 }
-// 与 src/transport/types.ts 的 OfficeKitStatus 同构（两处都得写：preload 不能 import renderer 代码）。
-export interface OfficeKitStatus {
-  available: boolean
-  state: 'ok' | 'missing' | 'invalid'
-  source?: 'system' | 'kit'
-  bin?: string
-  root?: string
-  version?: string
-  platform: string
-  sizeBytes: number
-  license?: string
-  licenseUrl?: string
-  sourceUrl?: string
-  reason?: string
-  errors?: string[]
-  platforms: { id: string; os: string; arch: string; supply: 'kit' | 'system'; sizeBytes: number; license: string; note?: string }[]
-  pinnedVersion: string
-}
 export interface ExternalSkillsStatusResult {
   ok: boolean
   status?: ExternalSkillsStatus
@@ -242,9 +224,6 @@ const api = {
   inputHistoryForget: (p: { prefix: string; subtree?: boolean }) => ipcRenderer.invoke('input-history:forget', p) as Promise<{ ok: boolean; error?: string }>,
   sttTranscribe: (p: { audio: ArrayBuffer; mimeType: string }) => ipcRenderer.invoke('stt:transcribe', p) as Promise<{ ok: boolean; text?: string; error?: string }>,
   externalSkillsStatus: () => ipcRenderer.invoke('external-skills:status') as Promise<ExternalSkillsStatusResult>,
-  // 办公组件（LibreOffice kit，R08d）：状态查询 + 重新探测。kit 缺失时 available=false 是
-  // **正常结果**（前端据此出横幅），不是 IPC 错误。
-  officeKit: (req?: { refresh?: boolean }) => ipcRenderer.invoke('office-kit:status', req ?? {}) as Promise<{ ok: boolean; kit?: OfficeKitStatus; error?: string }>,
   importExternalSkills: () => ipcRenderer.invoke('external-skills:import') as Promise<{ ok: boolean; result?: ExternalSkillsImportResult; error?: string }>,
   pickApp: () => ipcRenderer.invoke('app:pick') as Promise<{ name: string; bundleId?: string } | null>,
   egoInstall: () => ipcRenderer.invoke('ego:install') as Promise<{ ok: boolean; error?: string }>,
@@ -496,7 +475,6 @@ export interface HostApi {
   inputHistoryForget: (p: { prefix: string; subtree?: boolean }) => Promise<{ ok: boolean; error?: string }>
   sttTranscribe: (p: { audio: ArrayBuffer; mimeType: string }) => Promise<{ ok: boolean; text?: string; error?: string }>
   externalSkillsStatus: () => Promise<ExternalSkillsStatusResult>
-  officeKit: (req?: { refresh?: boolean }) => Promise<{ ok: boolean; kit?: OfficeKitStatus; error?: string }>
   importExternalSkills: () => Promise<{ ok: boolean; result?: ExternalSkillsImportResult; error?: string }>
   updateVersion: () => Promise<string>
   updateCheck: () => Promise<UpdateCheckResultWire>

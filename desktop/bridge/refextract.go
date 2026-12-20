@@ -265,8 +265,8 @@ main()
 
 // newPDFExtractor 构造 @引用 PDF 抽取器（agents.RefExtractor 实现）。
 //
-// py = 受管运行时（与 officekit 同一个单例；nil = 未装配 → 每次调用返回明确错误，
-// 调用方回退既有二进制行为，不 panic）。sbxFor = 按**会话工作区**构造沙箱后端
+// py = 受管运行时（nil = 未装配 → 每次调用返回明确错误，调用方回退既有二进制行为，
+// 不 panic）。sbxFor = 按**会话工作区**构造沙箱后端
 // （nil = NoSandbox 直通）；形态照 builtin.SandboxFor —— Seatbelt 的读写根在构造时
 // 注入，而本抽取器是进程级单例、不按工作区隔离。workspace = 本会话工作区。
 func newPDFExtractor(py *goruntime.Runtime, sbxFor func(ws string) sandbox.Sandbox, workspace string) agents.RefExtractor {

@@ -17,7 +17,7 @@
  */
 
 import type { PlatformApi } from '../platform/types'
-import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, OfficeKitStatus, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, UpdateCheckResult, UpdateOpResult, UpdateProgress } from '../transport/types'
+import type { AppSettings, ProviderSaveInput, MCPServerCfg, ExternalSkillsStatusResult, ExternalSkillsImportResult, FsOpReply, FsImportReply, InputHistoryItem, InputHistoryReply, SurfaceIndex, SurfaceCommandReply, SurfaceActionResult, SurfaceAuditReply, SurfaceAgentEventPayload, SurfaceAppStatus, SurfaceAppOpenInput, SurfaceHostRequest, UpdateCheckResult, UpdateOpResult, UpdateProgress } from '../transport/types'
 
 export type DesktopApi = {
   /** 产物平台（P0）；旧主进程没有这个字段。 */
@@ -61,7 +61,6 @@ export type DesktopApi = {
   inputHistoryForget: (p: { prefix: string; subtree?: boolean }) => Promise<{ ok: boolean; error?: string }>
   sttTranscribe: (p: { audio: ArrayBuffer; mimeType: string }) => Promise<{ ok: boolean; text?: string; error?: string }>
   externalSkillsStatus: () => Promise<ExternalSkillsStatusResult>
-  officeKit: (req?: { refresh?: boolean }) => Promise<{ ok: boolean; kit?: OfficeKitStatus; error?: string }>
   importExternalSkills: () => Promise<{ ok: boolean; result?: ExternalSkillsImportResult; error?: string }>
   pickApp: () => Promise<{ name: string; bundleId?: string } | null>
   egoInstall: () => Promise<{ ok: boolean; error?: string }>

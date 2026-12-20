@@ -3,7 +3,7 @@ import { getTransport } from '../transport'
 import type { RightLayout } from '../lib/layout'
 import type { PlatformSessionItem } from '../platform/types'
 import { afterDrag, collapse as layoutCollapse, expand as layoutExpand, normalizeLayout } from '../lib/layout'
-import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, OfficeKitStatus, HubConversationSettings, PluginSurfaceRef } from '../transport/types'
+import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, HubConversationSettings, PluginSurfaceRef } from '../transport/types'
 import { initialUpdateState, updateStateFromCheck, type UpdateState } from './update'
 import type { AnyEvent, BridgeCommand } from './events'
 // 运行位收敛诊断（BR-15）：只做有界记录，状态改写仍在 store
@@ -3889,10 +3889,6 @@ export interface AppState {
   // 应用自更新（2026-12-16）：设置 → 软件更新 的整个状态机（单一写者在这个 store；
   // 决定权在主进程 updater.ts，这里只表达「屏幕该显示哪一段」）。
   update: UpdateState
-  // 办公组件（LibreOffice kit，R08d）：面板横幅 + 设置页共用这一份状态。
-  // undefined = 还没查过（此时**不**出横幅：宁可晚一点，也不要先冤枉成「未安装」）。
-  officeKit?: OfficeKitStatus
-  officeKitLoading: boolean
   externalSkillsLoading: boolean
   externalSkillsImporting: boolean
   externalSkillsError?: string
@@ -4159,8 +4155,6 @@ export interface AppState {
   fetchSkills(): void // 技能清单（SkillsPage + /skill 命令补全数据源）
   fetchCtxBreakdown(): void // 上下文构成分区（Composer ctx 环 hover 面板）
   refreshExternalSkillsStatus(): Promise<void>
-  // 办公组件状态（refresh=true = 设置页点了「重新探测」：安装/卸载发生在本进程之外）
-  fetchOfficeKit(refresh?: boolean): Promise<void>
   importExternalSkills(): Promise<boolean>
   // 应用自更新（2026-12-16）：当前版本 / 检查更新 / 下载 / 重启并安装 / 打开发布页
   hydrateUpdateVersion(): Promise<void>
@@ -6139,14 +6133,6 @@ export function dispatchEvent(raw: AnyEvent): void {
       case 'dream_changed': {
         setState({ dreamRunning: raw.running === true })
         getState().fetchDream()
-        break
-      }
-      // 办公组件状态变化（R08d）：bridge 在「kit 的 bin 已经不存在」时主动推一份新状态
-      //（转换回落的那一刻就是事实变化的时刻）。更新同一份字段，横幅随之自己消失 ——
-      // 否则它要等用户去设置页点「重新探测」，等于说谎。
-      case 'office_kit_status': {
-        const d = raw.data as { kit?: OfficeKitStatus } | undefined
-        if (d?.kit) setState({ officeKit: d.kit, officeKitLoading: false })
         break
       }
       // ego lite 激活提示（引擎=ego + load_skill(ego-browser) 时 bridge 发；方案 1）：
@@ -11578,8 +11564,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   skills: [],
   externalSkillsStatus: undefined,
   update: initialUpdateState,
-  officeKit: undefined,
-  officeKitLoading: false,
   // 记忆浏览初始态：未加载。memoryBrowseAvailable=false 表示"还没查到"，
   // 与"查到了但记忆关着"在 UI 上表现相同（都不列文件），故不额外区分。
   memoryBrowseAvailable: false,
@@ -13424,17 +13408,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     const sid = get().activeSessionId
     if (!sid) return
     send({ type: 'context_breakdown', payload: { session_id: sid } })
-  },
-  fetchOfficeKit: async (refresh) => {
-    set({ officeKitLoading: true })
-    try {
-      const kit = await transport.officeKitStatus(refresh === true)
-      set({ officeKit: kit, officeKitLoading: false })
-    } catch {
-      // 查不到 = 不展示状态（横幅的缺省是「不出」）。这里刻意不 toast：设置页一打开就
-      // 弹错属于噪音，用户真正需要知道的是「有没有 kit」，而那个问题下一轮还会再问。
-      set({ officeKitLoading: false })
-    }
   },
   refreshExternalSkillsStatus: async () => {
     set({ externalSkillsLoading: true, externalSkillsError: undefined })

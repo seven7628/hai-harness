@@ -107,12 +107,6 @@ const stub: Record<string, unknown> = {
     revealed.push(String(p))
     return { ok: true }
   },
-  // 设置页「通用」里的办公组件区块会在没有 kit 时反复自动探测 —— 给一份「可用」的
-  // 假状态（真机里 bridge 总会回 kit；不返回会掉进那个自动探测循环，与更新无关）。
-  officeKit: async () => ({
-    ok: true,
-    kit: { available: true, state: 'ok', platform: 'darwin', sizeBytes: 1024, platforms: [], pinnedVersion: '0', version: '1.0' },
-  }),
   settingsGet: async () => ({}),
   settingsSet: async () => ({ ok: true }),
   onEvent: () => () => {},

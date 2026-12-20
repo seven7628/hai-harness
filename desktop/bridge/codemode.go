@@ -115,7 +115,7 @@ type codemodeSettings struct {
 // 刻意**不在**名单里的（即 only 模式下进脚本的那批）：**产物全族 14**（artifact_* /
 // source_* / designsystem_get / preview_locate / preview_inspect / **preview_screenshot** /
 // board_apply / board_propose —— 用户口径：产物工具数量太大，一律不外放；脚本里可用
-// image(path) 把截图带回来）、ui_inspect、surface_*、memory_dream、office_*、Cron*、
+// image(path) 把截图带回来）、ui_inspect、surface_*、memory_dream、Cron*、
 // session_*（mesh）、computer 语义工具、browser_*、MCP（deferred，靠 searchTools 现查）。
 //
 // 未注册的名字静默忽略：同一份名单要能喂给 Work（无 bash）/code 两种 profile。

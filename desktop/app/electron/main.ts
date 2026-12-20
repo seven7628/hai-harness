@@ -106,7 +106,7 @@ let bridge: ChildProcessWithoutNullStreams | null = null
 //
 // `ensureBridgeBin()` 在产物比源码旧时会**跑 go build**（数秒）。这段时间里
 // `bridge` 还是 null，而渲染层**已经在发命令**了（wire 的快照、hub attach、
-// office-kit 探针、new_session…）⇒ 老实现直接回「bridge 未运行」⇒
+// new_session…）⇒ 老实现直接回「bridge 未运行」⇒
 // 前端 `looksBridgeDown()` 命中 ⇒ `bridgeStatus` 被**永久** latch 成 error
 // ⇒ 红色横幅「bridge 已退出」常驻，要用户手点「重启 bridge」才消失。
 // （实测：刚重建过 bridge 就会命中——产物与源码的 mtime 比较正好触发 go build。）
@@ -1159,7 +1159,7 @@ function newestMtime(paths: string[]): number {
 async function ensureBridgeBin(): Promise<{ ok: boolean; bin?: string; error?: string }> {
   // 闸门在**这里**上，而不是只在 `bridge:start` 的处理器里上：
   // ensureBridgeBin 可能要跑 go build（数秒），期间渲染层的命令要排队。
-  // 所有调用方（bridge:start / office-kit:status / 各 preview 通路…）都紧接着
+  // 所有调用方（bridge:start / 各 preview 通路…）都紧接着
   // spawnBridge（⇒ 'running'），所以在这里置 'starting' 是覆盖最全的位置。
   bridgeState = 'starting'
   if (app.isPackaged) {
@@ -1903,16 +1903,6 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     const response = await sendBridgeRequest('external_skills_status')
     if (!response.ok) return { ok: false, error: response.error ?? '检测外部 Skills 失败' }
     return { ok: true, status: response.data?.status }
-  })
-  // 办公组件状态（R08d）：设置页展示 + 「重新探测」。kit 缺失是正常结果（ok:true +
-  // available:false），由前端决定横幅/引导文案；只有 bridge 真的不可用才是 error。
-  ipcMain.handle('office-kit:status', async (_e, req: { refresh?: boolean } = {}) => {
-    const started = await ensureBridgeBin()
-    if (!started.ok || !started.bin) return { ok: false, error: started.error ?? 'bridge 不可用' }
-    if (!spawnBridge(started.bin)) return { ok: false, error: 'bridge 启动失败' }
-    const response = await sendBridgeRequest('office_kit_status', { refresh: req?.refresh === true })
-    if (!response.ok) return { ok: false, error: response.error ?? '读取办公组件状态失败' }
-    return { ok: true, kit: response.data?.kit }
   })
   ipcMain.handle('external-skills:import', async () => {
     const started = await ensureBridgeBin()

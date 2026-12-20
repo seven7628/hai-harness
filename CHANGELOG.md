@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Removed
+
+- **LibreOffice 办公组件（office kit）整条链路已移除。** 办公文档预览已改为渲染进程内
+  直接解析（docx-preview / pptxviewjs / SheetJS / xlsx），不再依赖 LibreOffice：
+  `internal/officekit`、`office_convert` / `office_render` 工具、`office_kit_status` 命令与
+  `office-kit:status` IPC、设置页「办公组件」面板与预览横幅、`~/.go-code/office-kit`
+  探测/预热、`sandbox.RunArgs` 以及只服务它的预览转换缓存（`desktop/bridge/conversion`、
+  周期清扫器）全部删除。
+
 ## [0.6.0] - 2026-12-20
 
 ### Added

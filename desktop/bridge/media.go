@@ -8,7 +8,7 @@ package main
 //  3. 媒体引用 → 磁盘绝对路径（渲染层要 hai-media:// URL 时的唯一入口）。
 //
 // 为什么后端「没配就不注册工具」：注册一个注定返回 media_unsupported 的工具只会让
-// 模型白耗一轮 tool call（与 registerOfficeTools 的「kit 不可用则不注册」同一条纪律）。
+// 模型白耗一轮 tool call。
 
 import (
 	"context"

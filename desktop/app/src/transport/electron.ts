@@ -1,4 +1,4 @@
-import type { Transport, ExternalSkillsStatus, ExternalSkillsImportResult, FsBinaryResult, FsImageResult, OAuthStatus, OfficeKitStatus, PtyInfo } from './types'
+import type { Transport, ExternalSkillsStatus, ExternalSkillsImportResult, FsBinaryResult, FsImageResult, OAuthStatus, PtyInfo } from './types'
 import { bridge } from '../lib/bridge'
 
 // [recovered] 依据 docs/TERMINAL_MODULE_SWEEP.md §3.1（bundle `src/transport/electron.ts` 切片）
@@ -44,11 +44,6 @@ export function electronTransport(): Transport {
       return result.status
     },
     importExternalSkills: async (): Promise<{ ok: boolean; result?: ExternalSkillsImportResult; error?: string }> => d.importExternalSkills(),
-    officeKitStatus: async (refresh?: boolean): Promise<OfficeKitStatus> => {
-      const result = await d.officeKit({ refresh: refresh === true })
-      if (!result.ok || !result.kit) throw new Error(result.error ?? '读取办公组件状态失败')
-      return result.kit
-    },
     pickApp: () => d.pickApp(),
     providerSave: (p) => d.providerSave(p),
     providerRemove: (provider) => d.providerRemove(provider),
