@@ -215,9 +215,12 @@ func TestHubConversationRunTimeoutInterruptsAndContinues(t *testing.T) {
 	convWait(t, "B 的 @ 排在 A 后面", func() bool { return convView(m, g.ID).QueueLen == 1 })
 
 	// ③ 超时：A 的 run 被中断（不用等人手动停）。
+	// 不能等 `!running && !busy`：第一轮收尾后泵会立刻把排队的第二轮投出去，
+	// 那个「空闲窗口」短到测试抓不到（高负载 CI 上表现为恒定超时）。以账本为准：
+	// 第一轮的投递记录变成 failed(run_timeout) 就说明定时器确实开了刀。
 	convWait(t, "A 的 run 超时被中断", func() bool {
-		bs, err := m.hubGroupSession(string(a.ID), string(g.ID))
-		return err == nil && !bs.running.Load() && !bs.hubGroupBusy.Load()
+		ds := convDeliveriesFor(m, g.ID, a.ID)
+		return len(ds) > 0 && ds[0].Status == agenthub.DeliveryFailed && ds[0].Reason == agenthub.DeliveryReasonTimeout
 	})
 	ds := convDeliveriesFor(m, g.ID, a.ID)
 	if len(ds) == 0 || ds[0].Status != agenthub.DeliveryFailed || ds[0].Reason != agenthub.DeliveryReasonTimeout {
