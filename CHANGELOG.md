@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-20
+
+### Fixed
+
+- **修复 release 工作流中 bridge 测试的剩余不稳定用例，发布链恢复绿灯。**
+  `TestAssignTaskPumpCanceledNote` 先等异步回推通知簿排空再断言派发者上下文；
+  `TestRestartCorruptStateNotOverwritten` 的磁盘快照复制容忍写盘期间消失的
+  `*.tmp` 临时文件；`TestHubDispatchAttachments` 用门闩式 fake provider 阻止
+  runLoop 抢先 drain inbox，消除断言与 goroutine 的竞态。
+
 ## [0.6.2] - 2026-12-20
 
 ### Fixed
