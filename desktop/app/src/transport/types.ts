@@ -516,6 +516,52 @@ export interface FsOpReply {
   code?: string
 }
 
+// —— 应用自更新（2026-12-16）——
+// 与 electron/updater.ts（main.ts 的 update:* IPC）、electron/preload.ts 的 *Wire 同构。
+// 检查结果里 hasUpdate/canInstall 分开：有新版但当前是 dev 构建/非 mac arm64/发布缺 zip
+// 时 hasUpdate=true 而 canInstall=false（installBlock 说明原因，UI 只能引导去发布页）。
+export interface UpdateReleaseInfo {
+  version: string
+  tag: string
+  name?: string
+  notes?: string
+  publishedAt?: string
+  htmlUrl?: string
+}
+export interface UpdateAsset {
+  name: string
+  size: number
+  url: string
+  sha256?: string
+}
+export interface UpdateCheckResult {
+  ok: boolean
+  code?: string
+  error?: string
+  current: string
+  latest?: string
+  hasUpdate?: boolean
+  release?: UpdateReleaseInfo
+  asset?: UpdateAsset
+  canInstall?: boolean
+  installBlock?: 'dev_build' | 'unsupported_platform' | 'missing_asset'
+  installBlockDetail?: string
+}
+export interface UpdateOpResult {
+  ok: boolean
+  code?: string
+  error?: string
+  path?: string
+  size?: number
+  sha256?: string
+}
+export interface UpdateProgress {
+  phase: 'downloading' | 'verifying' | 'extracting' | 'installing'
+  received?: number
+  total?: number
+  pct?: number
+}
+
 // —— 输入框历史（本地文件持久化）——
 // 与 electron/input-history.ts、src/lib/inputHistory.ts 同构；图片只存指纹。
 export interface InputHistoryRef { path: string; name: string; size: number }

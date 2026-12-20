@@ -4,7 +4,7 @@ import { useAppStore, SUBAGENT_CONCURRENCY_DEFAULT, COMPRESS_THRESHOLD_DEFAULT, 
 import { useT } from '../i18n'
 import { meshUUID, meshToken } from '../lib/meshRand'
 import { copyText } from '../lib/clipboard'
-import { AccessIcon, BarChart, ChevronDown, EyeIcon, EyeOffIcon, Gear, Globe, HookIcon, LayersIcon, PaletteIcon, PinIcon, SendIcon, SessionIcon, Smartphone, Sparkles, TerminalIcon, UsersIcon } from './icons'
+import { AccessIcon, BarChart, ChevronDown, EyeIcon, EyeOffIcon, Gear, Globe, HookIcon, LayersIcon, PaletteIcon, PinIcon, RefreshIcon, SendIcon, SessionIcon, Smartphone, Sparkles, TerminalIcon, UsersIcon } from './icons'
 import { BrowserSettingsEditor } from './BrowserSettingsEditor'
 import { ComputerSettingsEditor } from './ComputerSettingsEditor'
 import { IMSettingsEditor } from './IMSettingsEditor'
@@ -14,6 +14,7 @@ import { HooksTab } from './HooksTab'
 import SurfacesPage from './SurfacesPage'
 import MobileTab from './MobileTab'
 import UsageStats from './UsageStats'
+import UpdateTab from './UpdateTab'
 import ProviderPage from './ProviderPage'
 import Sel, { type SelOption } from './Sel'
 import SetHead from './SetHead'
@@ -25,7 +26,7 @@ import { bridge } from '../lib/bridge'
 
 // 左侧导航分组（5 组 14 项：基础 / 模型 / 能力 / 连接 / 数据）。
 // 表驱动而非七段硬编码：新增模块只加一行，分组标题由 label 决定（null = 不显示分组标题）。
-type SettingsTab = 'general' | 'appearance' | 'shortcuts' | 'provider' | 'mcp' | 'hooks' | 'plugin' | 'surfaces' | 'im' | 'mesh' | 'conversation' | 'mobile' | 'memory' | 'usage'
+type SettingsTab = 'general' | 'appearance' | 'shortcuts' | 'provider' | 'mcp' | 'hooks' | 'plugin' | 'surfaces' | 'im' | 'mesh' | 'conversation' | 'mobile' | 'memory' | 'usage' | 'update'
 const NAV_GROUPS: { id: string; label: string | null; items: { key: SettingsTab; label: string; icon: ReactElement }[] }[] = [
   {
     id: 'base',
@@ -73,11 +74,18 @@ const NAV_GROUPS: { id: string; label: string | null; items: { key: SettingsTab;
       { key: 'usage', label: 'settings.usage', icon: <BarChart size={14} /> },
     ],
   },
+  {
+    id: 'about',
+    // 关于组：应用自身的版本与自更新（2026-12-16）。放在最后 —— 日常调参不在这里，
+    // 但「检查更新」是用户找得到的固定位置。
+    label: 'settings.nav.about',
+    items: [{ key: 'update', label: 'settings.update', icon: <RefreshIcon size={14} /> }],
+  },
 ]
 
 // 设置弹窗：两栏（左窄导航 + 右宽内容），背景虚化（.modal-hint.blur backdrop-filter）。
 // 分区见 NAV_GROUPS：通用、外观、快捷键、模型服务、外部工具、自动化、插件、面板、消息接入、
-// 会话协作、群聊引擎、手机连接、项目记忆、用量。
+// 会话协作、群聊引擎、手机连接、项目记忆、用量、软件更新。
 // 持久化：settings.json（~/.go-code；mock=localStorage）；API key 明文落 settings.json provider 段
 //（providerSave，2026-08-16 用户决策；key 输入框草稿保存后清空不回显，providerKeys 指示已设置）。
 export default function SettingsModal() {
@@ -150,6 +158,7 @@ export default function SettingsModal() {
           {tab === 'mobile' && <MobileTab />}
           {tab === 'memory' && <MemoryTab />}
           {tab === 'usage' && <UsageStats />}
+          {tab === 'update' && <UpdateTab />}
         </div>
       </div>
     </>
@@ -1954,8 +1963,15 @@ function OfficeKitSection() {
   const fetchOfficeKit = useAppStore((s) => s.fetchOfficeKit)
   const [open, setOpen] = useState(false)
   // 打开设置页时如果还没查过就查一次（App 启动已经查过；这里覆盖「启动时 bridge 还没起」）。
+  // 只自动探一次：bridge 失败时 officeKit 保持 undefined、loading 回落 false —— 不带一次性
+  // 判据的话这个 effect 每次重渲染都重新发请求（实测会把主进程/桥打成一个死循环）。
+  const autoProbed = useRef(false)
   useEffect(() => {
-    if (!kit && !loading) void fetchOfficeKit()
+    if (autoProbed.current) return
+    if (!kit && !loading) {
+      autoProbed.current = true
+      void fetchOfficeKit()
+    }
   }, [kit, loading, fetchOfficeKit])
   const stateLabel = !kit
     ? '—'

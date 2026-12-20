@@ -4,6 +4,7 @@ import type { RightLayout } from '../lib/layout'
 import type { PlatformSessionItem } from '../platform/types'
 import { afterDrag, collapse as layoutCollapse, expand as layoutExpand, normalizeLayout } from '../lib/layout'
 import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, OfficeKitStatus, HubConversationSettings, PluginSurfaceRef } from '../transport/types'
+import { initialUpdateState, updateStateFromCheck, type UpdateState } from './update'
 import type { AnyEvent, BridgeCommand } from './events'
 // 运行位收敛诊断（BR-15）：只做有界记录，状态改写仍在 store
 import { recordRunSettle, type RunSettleSource } from './events'
@@ -3878,6 +3879,9 @@ export interface AppState {
   // 会话级：带 sessionId，渲染方须校验归属（切会话后旧响应不得当新会话展示）。
   ctxBreakdown?: CtxBreakdown
   externalSkillsStatus?: ExternalSkillsStatus
+  // 应用自更新（2026-12-16）：设置 → 软件更新 的整个状态机（单一写者在这个 store；
+  // 决定权在主进程 updater.ts，这里只表达「屏幕该显示哪一段」）。
+  update: UpdateState
   // 办公组件（LibreOffice kit，R08d）：面板横幅 + 设置页共用这一份状态。
   // undefined = 还没查过（此时**不**出横幅：宁可晚一点，也不要先冤枉成「未安装」）。
   officeKit?: OfficeKitStatus
@@ -4151,6 +4155,12 @@ export interface AppState {
   // 办公组件状态（refresh=true = 设置页点了「重新探测」：安装/卸载发生在本进程之外）
   fetchOfficeKit(refresh?: boolean): Promise<void>
   importExternalSkills(): Promise<boolean>
+  // 应用自更新（2026-12-16）：当前版本 / 检查更新 / 下载 / 重启并安装 / 打开发布页
+  hydrateUpdateVersion(): Promise<void>
+  checkUpdate(): Promise<void>
+  downloadUpdate(): Promise<void>
+  installUpdate(): Promise<void>
+  openUpdateRelease(): Promise<void>
   toggleSkill(name: string, enabled: boolean): void // 启用/禁用（真过滤：发现清单 + load_skill）
   getSkill(name: string): void // 技能详情预览（skill_get）
   closeSkill(): void
@@ -11435,6 +11445,15 @@ function wire(): void {
       enforceViewBudget(true)
     })
   }
+  // 更新下载/解压进度（2026-12-16）：主进程推真实字节数；只有处在下载/安装阶段才采纳
+  // （迟到的帧不能把已 settled 的状态改回进行中）。
+  if (bridge?.onUpdateProgress) {
+    bridge.onUpdateProgress((p) => {
+      const cur = useAppStore.getState().update
+      if (cur.phase !== 'downloading' && cur.phase !== 'installing') return
+      useAppStore.setState({ update: { ...cur, progress: p } })
+    })
+  }
   transport.onEvent((line) => {
     try {
       const ev = JSON.parse(line) as AnyEvent
@@ -11551,6 +11570,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   titleOverrides: initTitles,
   skills: [],
   externalSkillsStatus: undefined,
+  update: initialUpdateState,
   officeKit: undefined,
   officeKitLoading: false,
   // 记忆浏览初始态：未加载。memoryBrowseAvailable=false 表示"还没查到"，
@@ -13440,6 +13460,92 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ externalSkillsImporting: false, externalSkillsError: e instanceof Error ? e.message : String(e) })
       return false
     }
+  },
+  // —— 应用自更新（2026-12-16）——
+  // 四步状态机：hydrate（版本号）→ check → download → install。主进程负责版本比较、
+  // 下载校验、解压与换包；这里只按回执切 phase。**任何失败都落 error/errorCode**，
+  // 界面按 code 分流（不靠文案），绝不停在「点了没反应」。
+  hydrateUpdateVersion: async () => {
+    const d = bridge
+    if (!d?.updateVersion) return
+    try {
+      const v = await d.updateVersion()
+      if (typeof v === 'string' && v) {
+        set((st) => ({ update: { ...st.update, current: st.update.current || v } }))
+      }
+    } catch {
+      /* 取不到版本号不致命：检查更新时结果里会带 current */
+    }
+  },
+  checkUpdate: async () => {
+    const d = bridge
+    if (!d?.updateCheck) {
+      set((st) => ({
+        update: { ...st.update, phase: 'error', errorCode: 'unsupported', error: i18nT('settings.update.unsupported') },
+      }))
+      return
+    }
+    set((st) => ({ update: { ...st.update, phase: 'checking', error: undefined, errorCode: undefined } }))
+    const res = await d.updateCheck()
+    set({ update: updateStateFromCheck(res) })
+  },
+  downloadUpdate: async () => {
+    const d = bridge
+    const cur = get().update
+    if (!d?.updateDownload) return
+    if (!cur.canInstall || (cur.phase !== 'available' && cur.phase !== 'error')) return
+    set((st) => ({
+      update: { ...st.update, phase: 'downloading', progress: undefined, error: undefined, errorCode: undefined },
+    }))
+    const r = await d.updateDownload()
+    const now = get().update
+    if (!r.ok) {
+      set({
+        update: {
+          ...now,
+          phase: 'error',
+          errorCode: r.code,
+          error: r.error || i18nT('settings.update.downloadFail'),
+        },
+      })
+      return
+    }
+    set({
+      update: {
+        ...now,
+        phase: 'ready',
+        zipPath: r.path,
+        zipSize: r.size,
+        error: undefined,
+        errorCode: undefined,
+        progress: { phase: 'downloading', received: r.size ?? 0, total: r.size ?? 0, pct: 100 },
+      },
+    })
+  },
+  installUpdate: async () => {
+    const d = bridge
+    const cur = get().update
+    if (!d?.updateInstall) return
+    // 允许两种入口：刚下载完（ready），或上次安装失败但更新包还在（error + zipPath → 重试）
+    if (cur.phase !== 'ready' && !(cur.phase === 'error' && cur.zipPath)) return
+    set((st) => ({ update: { ...st.update, phase: 'installing', error: undefined, errorCode: undefined } }))
+    const r = await d.updateInstall()
+    if (!r.ok) {
+      const now = get().update
+      set({
+        update: {
+          ...now,
+          phase: 'error',
+          errorCode: r.code,
+          error: r.error || i18nT('settings.update.installFail'),
+        },
+      })
+      return
+    }
+    // 成功：主进程 350ms 后退出并换包重启 —— 保持 installing（界面显示「正在重启并安装…」）。
+  },
+  openUpdateRelease: async () => {
+    await bridge?.updateOpenRelease?.()
   },
   // 启用/禁用：乐观更新 + 回拉确认（bridge 持久化到 {ws}/.go-code/skills.json（启用状态，路径不变））
   toggleSkill: (name, enabled) => {

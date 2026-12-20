@@ -150,6 +150,7 @@
     "test:platform-tabs": "node scripts/test-platform-tabs.mjs",
     "test:platform-chat": "node scripts/test-platform-chat.mjs",
     "test:media-protocol": "esbuild electron/media-protocol.test.ts --bundle --loader:.go=text --platform=node --format=cjs --outfile=/tmp/media-protocol.test.cjs && node --test /tmp/media-protocol.test.cjs",
+    "test:update": "esbuild electron/updater.test.ts --bundle --platform=node --format=cjs --outfile=/tmp/updater.test.cjs && node --test /tmp/updater.test.cjs",
     "test:surface-protocol": "esbuild electron/surface-protocol.test.ts --bundle --platform=node --format=cjs --outfile=/tmp/surface-protocol.test.cjs && node --test /tmp/surface-protocol.test.cjs",
     "test:surface-index": "esbuild electron/surface-index.test.ts --bundle --platform=node --format=cjs --outfile=/tmp/surface-index.test.cjs && node --test /tmp/surface-index.test.cjs",
     "test:known-workspaces": "esbuild electron/known-workspaces.test.ts --bundle --platform=node --format=cjs --outfile=/tmp/known-workspaces.test.cjs && node --test /tmp/known-workspaces.test.cjs",
@@ -298,6 +299,7 @@
     "e2e:platform-real:native": "electron e2e/native/platform_real_smoke.cjs",
     "e2e:platform-lru:native": "electron e2e/native/platform_lru_e2e.cjs",
     "e2e:media-output": "node e2e/verify_media_output.mjs",
+    "e2e:update-settings": "node e2e/verify_update_settings.mjs",
     "showcase:media-output": "node e2e/showcase_media_output.mjs"
   },
   "build": {

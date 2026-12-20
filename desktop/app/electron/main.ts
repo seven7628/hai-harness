@@ -41,6 +41,17 @@ import { SURFACE_ID_RE, configureSurfaceRoot, readSurfaceIndex } from './surface
 // 媒体协议的信任锚：只有用户在系统选择器里亲手打开过的工作区才能当媒体根（见文件头注释）
 import { configureKnownWorkspaces, forgetWorkspace, isKnownWorkspace, rememberWorkspace } from './known-workspaces'
 
+// 应用自更新（2026-12-16）：检查 GitHub Release → 下载校验 → 换包重启。
+// 领域逻辑在 updater.ts（纯 Node、有单测）；main.ts 只注入 Electron 事实与编排 IPC。
+import {
+  checkForUpdate,
+  cleanupStale,
+  downloadUpdate,
+  prepareInstall,
+  startInstall,
+  type UpdateCheckResult,
+  type UpdateEnv,
+} from './updater'
 // hub:// 深链（P4-02）：argv 提取是纯逻辑，单独文件才能被 Node 测试
 import { HUB_PROTOCOL, extractHubDeepLinkArg } from './deeplink'
 // 主进程 → 渲染进程的唯一发送通道（BR-04）：窗口 null／webContents 已销毁时丢弃而不是抛错
@@ -1676,6 +1687,50 @@ function isTrustedIpcSender(e: Electron.IpcMainInvokeEvent): boolean {
   return e.sender === wc && e.senderFrame === wc.mainFrame
 }
 
+// —— 应用自更新（2026-12-16）——
+// lastUpdateCheck 是「检查更新」的结果（下载要用它的 asset / htmlUrl）；
+// downloadedUpdate 是下载通过的更新包（安装要用它的 path / version）。
+// 都只在主进程里，渲染层拿不到也不该拿到本机路径以外的决定权（install 的产物路径由这里定）。
+let lastUpdateCheck: UpdateCheckResult | null = null
+let downloadedUpdate: { path: string; version: string } | null = null
+
+// appVersion：打包态读 Info.plist（app.getVersion）；dev 读 package.json 的 version
+// （`electron .` 时 app.getVersion() 也读它，但个别环境会回 0.0.0，兜底再读一次文件）。
+function appVersion(): string {
+  const v = app.getVersion()
+  if (v && v !== '0.0.0') return v
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8')) as { version?: string }
+    return String(pkg.version || v || '0.0.0')
+  } catch {
+    return v || '0.0.0'
+  }
+}
+
+// appBundlePath：<bundle>/Contents/MacOS/HAI → <bundle>（换包脚本替换的目标）。
+function appBundlePath(): string {
+  try {
+    return path.resolve(path.dirname(app.getPath('exe')), '..', '..')
+  } catch {
+    return ''
+  }
+}
+
+function updateEnv(): UpdateEnv {
+  return {
+    currentVersion: appVersion(),
+    platform: process.platform,
+    arch: process.arch,
+    packaged: app.isPackaged,
+    userDataDir: app.getPath('userData'),
+    appBundlePath: process.platform === 'darwin' && app.isPackaged ? appBundlePath() : '',
+    pid: process.pid,
+    // 测试/内网镜像可覆盖（生产不设 = api.github.com + seven7628/hai-harness）
+    apiBase: process.env.HAI_UPDATE_API_BASE || '',
+    repo: process.env.HAI_UPDATE_REPO || '',
+  }
+}
+
 function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：黑屏定位）
   ipcMain.handle('startup-mark', (_e, phase: string) => {
     startupMark(`renderer:${phase}`)
@@ -2219,6 +2274,62 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
   ipcMain.handle('app:quit-anyway', () => {
     allowQuit = true
     app.quit()
+    return { ok: true }
+  })
+  // —— 应用自更新（2026-12-16）——
+  // 当前版本号：打开设置页先显示「当前版本 vX」，不必等到点检查更新。
+  ipcMain.handle('update:version', () => appVersion())
+  // 检查 → 下载 → 安装三步分开：用户在设置页先看到目标版本（确认），再下载，下载完再
+  // 点「重启并安装」。下载进度经 update:progress 事件回传（真字节数，不编百分比）。
+  ipcMain.handle('update:check', async (e) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'forbidden', error: '不受信任的调用来源', current: '' }
+    const res = await checkForUpdate(updateEnv())
+    lastUpdateCheck = res
+    return res
+  })
+  ipcMain.handle('update:download', async (e) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'forbidden', error: '不受信任的调用来源' }
+    const c = lastUpdateCheck
+    if (!c || !c.ok || !c.hasUpdate || !c.canInstall || !c.asset || !c.latest) {
+      return { ok: false, code: 'no_update', error: '没有可下载的更新，请先检查更新' }
+    }
+    const env = updateEnv()
+    const r = await downloadUpdate(env, c.asset, (p) => {
+      sendToRenderer('update:progress', p)
+    })
+    if (r.ok && r.path) {
+      downloadedUpdate = { path: r.path, version: c.latest }
+      cleanupStale(env, r.path)
+    }
+    return r
+  })
+  ipcMain.handle('update:install', async (e) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'forbidden', error: '不受信任的调用来源' }
+    if (!downloadedUpdate) return { ok: false, code: 'not_downloaded', error: '更新包还没下载完成' }
+    const env = updateEnv()
+    const prep = await prepareInstall(env, {
+      zipPath: downloadedUpdate.path,
+      version: downloadedUpdate.version,
+      onProgress: (p) => {
+        sendToRenderer('update:progress', p)
+      },
+    })
+    // 只回 ok/错误（scriptPath / newAppPath / targetBundle 是主进程内部路径，不回给渲染层）
+    if (!prep.ok || !prep.scriptPath) return { ok: false, code: prep.code, error: prep.error }
+    const started = startInstall(env, prep.scriptPath)
+    if (!started.ok) return { ok: false, code: 'install_spawn_failed', error: started.error || '无法启动安装脚本' }
+    // 先让 IPC 结论送达（渲染层据此显示「正在重启并安装」），350ms 后再退出。
+    // allowQuit：跳过 before-quit 的脏文档确认 —— 更新重启不该被「未保存的编辑」拦住。
+    setTimeout(() => {
+      allowQuit = true
+      app.quit()
+    }, 350)
+    return { ok: true }
+  })
+  ipcMain.handle('update:open-release', async () => {
+    const url = String(lastUpdateCheck?.release?.htmlUrl || '')
+    if (!/^https:\/\/github\.com\//i.test(url)) return { ok: false, error: '没有可打开发布页' }
+    await shell.openExternal(url)
     return { ok: true }
   })
   // 下载安装 ego lite（Browser 引擎=ego 的引导，2026-09）：
