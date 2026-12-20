@@ -37,27 +37,36 @@ function metric({ ts = '2026-11-25T10:00:00-08:00', input = 1000, output = 100, 
   }, prices)
 }
 
-test('inclusive 语义：Input 已含缓存读取，计费总量不重复加', () => {
-  const e = metric({ input: 1000, output: 100, cacheRead: 800, cacheWrite: 50 })
-  assert.equal(e.billedInput, 1000)
-  assert.equal(e.uncachedInput, 150)
-  assert.equal(e.total, 1100)
+test('Input 已是总输入：任意 InputSemantics 都不再相加（core.Usage 契约）', () => {
+  // provider 层已把 Anthropic 的 raw input_tokens + cache 归一进 Input；InputSemantics
+  // 只是判定来源标记，不是「还要不要再加缓存」的指令。之前按 protocol:anthropic 再加
+  // 一次 CacheRead，让 Minimax token-plan 的 164M 变 327M、命中率 99% → 50%。
+  for (const sem of ['protocol:anthropic', 'annotation:exclusive', 'annotation:inclusive', 'protocol:openai', 'shape:inclusive', '']) {
+    const e = metric({ input: 1000, output: 100, cacheRead: 800, cacheWrite: 50, sem })
+    assert.equal(e.billedInput, 1000, `billedInput (${sem})`)
+    assert.equal(e.uncachedInput, 150, `uncachedInput (${sem})`)
+    assert.equal(e.total, 1100, `total (${sem})`)
+  }
 })
 
-test('exclusive 语义：总输入 = input + cacheRead + cacheWrite', () => {
-  const e = metric({ input: 200, output: 100, cacheRead: 800, cacheWrite: 50, sem: 'protocol:anthropic' })
-  assert.equal(e.billedInput, 1050)
-  assert.equal(e.uncachedInput, 200)
-  assert.equal(e.total, 1150)
+test('坏行防御：CacheRead+CacheWrite > Input（误标已含的 Anthropic 行）补回总输入', () => {
+  const e = metric({ input: 100, output: 50, cacheRead: 800, cacheWrite: 50, sem: 'annotation:inclusive' })
+  assert.equal(e.billedInput, 950) // 100 + 800 + 50
+  assert.equal(e.uncachedInput, 100)
+  assert.equal(e.total, 1000)
 })
 
-test('SubAgent usage 汇总遵守 inclusive/exclusive 与推理拆分', () => {
+test('SubAgent usage 汇总：Input 已是总输入 + 推理不重复加总 + 坏行补回', () => {
   const inc = usageTotalsOf({ Input: 1000, Output: 100, CacheRead: 800, CacheWrite: 50, Reasoning: 40, InputSemantics: 'protocol:openai' })
   assert.equal(inc.tokens, 1100)
   assert.equal(inc.uncachedInput, 150)
-  const exc = usageTotalsOf({ Input: 200, Output: 100, CacheRead: 800, CacheWrite: 50, Reasoning: 40, InputSemantics: 'protocol:anthropic' })
+  const exc = usageTotalsOf({ Input: 1050, Output: 100, CacheRead: 800, CacheWrite: 50, Reasoning: 40, InputSemantics: 'protocol:anthropic' })
   assert.equal(exc.tokens, 1150)
   assert.equal(exc.uncachedInput, 200)
+  const repaired = usageTotalsOf({ Input: 200, Output: 100, CacheRead: 800, CacheWrite: 50, InputSemantics: 'annotation:inclusive' })
+  assert.equal(repaired.input, 1050)
+  assert.equal(repaired.uncachedInput, 200)
+  assert.equal(repaired.tokens, 1150)
 })
 
 test('推理是 Output 的拆分，不重复加总', () => {
