@@ -57,7 +57,6 @@ import (
 	"github.com/seven7628/hai-harness/agents/prompt"
 	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/cron"
-	"github.com/seven7628/hai-harness/desktop/bridge/conversion"
 	"github.com/seven7628/hai-harness/desktop/bridge/jsonwire"
 	"github.com/seven7628/hai-harness/events"
 	"github.com/seven7628/hai-harness/hooks"
@@ -111,8 +110,6 @@ const (
 // 这里只关**触发器**：删除函数本身留在代码里（将来需要时可显式调用），
 // 便于复查与回滚。影响范围：
 //   - sweepSessionFilesInBackground（会话清扫 + events gzip 封存 + sidecar 死字节回收 + record 清扫）
-//   - sweepPreviewCache（预览缓存过期/LRU，启动时一次）
-//   - startPreviewCacheSweeper（预览缓存，每 30 分钟）
 //   - cron.autoClean（cron 派生会话 30 天保留期清理，见 cron.go）
 //   - sweepSpillResources（工具输出 spill 的 TTL 回收，见 main.go）
 //
@@ -391,6 +388,9 @@ type bridgeSession struct {
 	// hubGroupBusy 该群会话已投递但尚未 AgentEnd 的唤醒。忙时不投第二个快照，
 	// 避免两个 round 共用一次 AgentEnd。
 	hubGroupBusy atomic.Bool
+	// hubRunMedia 本轮根 run 产出的媒体引用（P3 Hub 时间线卡片，见 hub_media.go）。
+	// AgentStart 清空、emit 里收集、AgentEnd 收尾时挂到回复消息上。
+	hubRunMedia []core.MediaRef
 	// hubDelta Hub 流式草稿的生产侧（nil = 项目会话）：群/DM 都按 LLM 轮次分段，
 	// 每段一条草稿、一次 LLMEnd 收口一段。只在 emit 的 run goroutine 写。
 	hubDelta *hubDeltaSink
@@ -575,6 +575,10 @@ func isStreamingChunkType(t events.EventType) bool {
 	// 最终结果一定由 tool_run_end 携带，尾巴只是等待时的窗口。落盘只会让事件日志
 	// 按「命令跑了多久」线性膨胀（一条 10 分钟的命令 ≈ 2400 帧）。
 	case events.ToolOutputType:
+		return true
+	// 媒体预览帧（llm_media_preview）：展示层增量，终图由 llm_media_end 携带引用。
+	// 与 chunk 同一条纪律 —— 一次 3 帧的生成不该往事件日志里落几百 KB 的 data URL。
+	case events.MediaPreviewType:
 		return true
 	}
 	return false
@@ -856,6 +860,9 @@ func (bs *bridgeSession) emit(e events.Event) {
 			}
 		}
 		bs.resetLive() // 新 run：旧 run 的残留文本不能串到这一轮
+		if ev.ParentRunId == "" && ev.Depth == 0 {
+			bs.hubRunMedia = nil // 新一轮根 run：清掉上一轮的媒体收集
+		}
 	case *events.UserInputsConsumed:
 		// 相关性（§6.7.2）：只认 batch 开口（Injected=插话不算新任务）。
 		// 注入路径消费到的 hub_task 不能静默丢：闸门失效 → 任务 failed + 告警。
@@ -970,6 +977,15 @@ func (bs *bridgeSession) emit(e events.Event) {
 		}
 	case *events.ToolResponse:
 		bs.lastActive.Store(time.Now().UnixMilli()) // 有产出 → 更新最近活跃
+		// 工具产出的媒体（image_gen）：收集给 Hub 回复消息（P3 时间线卡片）。
+		// 子 agent 的工具不进主时间线（AgentTaskId 非空跳过）。
+		if ev.AgentTaskId == "" {
+			for i := range ev.Media {
+				if ev.Media[i].Ref != nil {
+					bs.addHubRunMedia(*ev.Media[i].Ref)
+				}
+			}
+		}
 		if todoResponseCarriesSnapshot(ev) {
 			// 快照属主 = 发出本次调用的运行（事件携带；见 events.ToolResponse.Todos）：
 			// 子 agent 的 todo_* 带它自己那份清单，主会话清单不得被顶掉。
@@ -979,6 +995,12 @@ func (bs *bridgeSession) emit(e events.Event) {
 		}
 		if strings.HasPrefix(ev.Name, "Cron") {
 			bs.out.writeLine(map[string]any{"event_type": "cron_changed", "workspace": bs.workspace, "session_id": bs.id})
+		}
+	case *events.MediaEnd:
+		// 模型原生产出的媒体终图（Responses hosted image_generation）：终态完成后
+		// 收集引用给 Hub 回复消息；失败/拒答没有可挂的资产（错误已在流里显示）。
+		if ev.Status == "completed" && ev.Media != nil && ev.Media.SHA256 != "" && ev.AgentTaskId == "" {
+			bs.addHubRunMedia(*ev.Media)
 		}
 	case *events.AgentEnd:
 		// 选区引用收尾（V2 §12.2 M11）：只清**已注入**的 refs —— 用户在这次运行期间
@@ -1682,7 +1704,7 @@ type manager struct {
 	// browserEngine 浏览器引擎开关（mcp|ego；settings.json 顶层 browser_engine，
 	// 独立 browserEngineMu 保护——见 browser_engine.go）。启动/热读刷新。
 	browserEngine BrowserEngine
-	// pyRT 受管 Python 运行时（refextract / office 的解释器来源；懒创建——New 只解析配置
+	// pyRT 受管 Python 运行时（refextract 的解释器来源；懒创建——New 只解析配置
 	// 不做 I/O，建 venv 是首次调用时 Ensure 的职责）。全局单例：运行时根在 home
 	// （~/.go-code/runtime/python），与工作区无关；Ensure 自身按 Root 串行 + flock 去重。
 	pyRT *goruntime.Runtime
@@ -1698,13 +1720,6 @@ type manager struct {
 	//     项目会话按 workspace 归属；Hub DM 按 agent；Hub 群聊按 group。
 	// 迁移：旧版全局条目落在 legacy 名下，只对 workspace 维兼容生效（见 hooks/trust.go）。
 	// 归属派生：bridge/owner_wire.go 的 ownerFromPayload / ownerOfSession（唯一入口）。
-	// conv 预览产物缓存（内容寻址 + 512 MiB / 24h 回收，见 conversion.Store）。
-	// **必须是进程级单例**：Cache.mu 是实例级锁，启动清扫与写入必须共用同一实例；
-	// 懒建（见 previewStore）。
-	conv *conversion.Store
-	// previewSweeper 预览缓存的**运行期**周期清扫器（2026-11-18 资源有界化第 3 步）。
-	// 零值可用（manager 由多处字面量构造）—— nil = 没起周期清扫。
-	previewSweeper *previewCacheSweeper
 	// orphanSweeper 逃逸者兜底清扫器（2026-11-18 资源有界化第 5 步）：扫出
 	// 「父进程已死 + 带我们执行标记」的孤儿并收掉（组杀够不着的那一类）。
 	// 零值可用 —— nil = 没起兜底清扫。
@@ -1718,10 +1733,6 @@ type manager struct {
 	// fileEdMu 只保护这一个指针 —— 不用 m.mu（watcher 的 emit 路径也会碰 m.mu）。
 	fileEdMu sync.Mutex
 	fileEd   *fileEditor
-	// office 办公组件（R08d）的进程级状态：kit 探测缓存 + soffice 信号量 + 渲染函数。
-	// 零值可用（懒建，见 officeKitState）；officeMu 只保护这一个指针。
-	officeMu sync.Mutex
-	office   *officeKitState
 	// ui 渲染层最近一次自述的快照（PR-12，见 ui_state.go）。
 	// 零值可用（内嵌结构体，自带 mutex）：不进事件流、不落盘，只服务 ui_inspect。
 	ui uiState
@@ -1746,25 +1757,6 @@ type manager struct {
 	// "是不是卡住了"与"卡住的是哪一轮"（见 dream_scheduler.go 的 dreamWatchdog）。
 	dreamSince  time.Time
 	dreamRunSID string
-}
-
-// previewStoreLocked 取（或懒创建）预览产物缓存单例（调用方须持 m.mu）。
-//
-// 产物落 appdata（~/.go-code/previews），**不落工作区**：预览产物不是用户资产。
-// 缓存实例必须进程内唯一：Cache.mu 是实例级锁，启动清扫与写入共用它，
-// 另建一份同目录的 Cache 会让「Sweep 与 Put 互斥」失效（见 conversion.Cache 注释）。
-func (m *manager) previewStoreLocked() *conversion.Store {
-	if m.conv == nil {
-		m.conv = conversion.NewStore(conversion.DefaultCacheDir(appDataDir()))
-	}
-	return m.conv
-}
-
-// previewStore 加锁取缓存单例（命令分支用）。
-func (m *manager) previewStore() *conversion.Store {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.previewStoreLocked()
 }
 
 // workspaceRuntime：单个工作区的会话集合 + 持久化目录 + 技能注册表 + 自定义 subagent 注册表 + MCP 管理器（按工作区隔离）
@@ -1925,7 +1917,7 @@ func (m *manager) workspaceList() []*workspaceRuntime {
 	return out
 }
 
-// pythonRuntime 取受管 Python 运行时单例（refextract / office 的解释器来源）。
+// pythonRuntime 取受管 Python 运行时单例（refextract 的解释器来源）。
 //
 // 为什么放 manager 而不是每次 newSessionEngine 现造：运行时根在 home（与工作区无关）、
 // Ensure 自身幂等（进程内按 Root 串行 + 跨进程 flock），但**每次会话重建都 new 一个
@@ -2121,7 +2113,7 @@ func (m *manager) runtime(path string) *workspaceRuntime {
 	// ego-browser skill 随包分发同步（2026-09）：内置 skill（Resources/ego-browser-skill）
 	// → ~/.agents/skills/ego-browser（不存在才复制）。保证未装 ego lite 的机器上
 	// 打包版也能在技能面板看到 ego-browser（对齐 browser/computer 的 vendor 同步）。
-	// ⚠ 与上方 office 同步同理，必须在下方的 buildSkillsRegistry **之前**：注册表只扫
+	// ⚠ 与上方内置技能同步同理，必须在下方的 buildSkillsRegistry **之前**：注册表只扫
 	// 一次目录，晚于建表则首次启动技能已落盘却不在清单里（E2E 实测：registry skills = []），
 	// 而未装 ego lite 的机器正是唯一要走这条分发的场景。
 	egoSyncStart := time.Now()
@@ -2373,6 +2365,16 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 				default:
 					if cp.PagedBlocks == nil {
 						rec.ReleaseView() // 没有分页句柄 → 解码完即可释放映射
+					}
+					// 旧 record 的 usage 归一迁移（历史「已含缓存」误标行 → EffectiveInput）。
+					// 新快照写 usage_input_normalized=true，迁移只发生一次；必须在
+					// RestoreOwned 之前改写 cp.Usage / cp.Turns。
+					if !cp.UsageInputNormalized {
+						rp, rerr := recordStore.RecordPath(wsKey, id)
+						if rerr != nil {
+							rp = ""
+						}
+						repairLegacyCheckpointUsage(cp, rp)
 					}
 					// RestoreOwned：cp 是刚解出来的、随后就丢弃 ⇒ 不必深拷贝
 					// （真实大会话实测省下 ~120MB 常驻）。
@@ -3372,6 +3374,9 @@ func (m *manager) dispatch(c command) {
 					MimeType: str(bm, "mime_type"),
 				})
 			}
+			// 用户贴的图登记进媒体库（P2 图生图）：挂 Ref/Placeholder/Wire（保留 Content），
+			// 模型才能在 image_gen 的 reference 里用 med_<id> 指向它（见 media.go）。
+			importUserImageBlocks(blocks)
 			// 图片体积闸门（P0）：单条消息的图片总量必须留在 stdin 单行上限内，
 			// 否则整批 ask_batch 会被「command line too long」拒绝——那条错误
 			// 用户完全无法行动（不知道是图太大还是消息太多）。此处按条精确报错 + 专属
@@ -4296,6 +4301,30 @@ func (m *manager) dispatch(c command) {
 		}
 		m.resp(c, true, "", map[string]any{"presets": out, "models_cost": modelsCost})
 
+	case "media_path": // 媒体引用（sha）→ 磁盘绝对路径（渲染层据此向主进程要 hai-media:// URL）
+		sha := strings.TrimSpace(str(c.Payload, "sha"))
+		if sha == "" {
+			m.resp(c, false, "sha 为空", nil)
+			return
+		}
+		st := sharedMediaStore()
+		if st == nil {
+			m.respCode(c, false, "媒体库不可用", "media_unsupported", nil)
+			return
+		}
+		p, err := st.Path(sha)
+		if err != nil {
+			m.respCode(c, false, err.Error(), "media_missing", nil)
+			return
+		}
+		m.resp(c, true, "", map[string]any{"path": p})
+
+	case "media_save": // 卡片动作「保存到工作区」：媒体库图 → <workspace>/assets/（见 media_actions.go）
+		m.handleMediaSave(c, ws)
+
+	case "media_save_artifact": // 卡片动作「保存为产物」：经 platform 的 Artifact 工具建 page 产物
+		m.handleMediaSaveArtifact(c, ws)
+
 	case "file_preview":
 		path := str(c.Payload, "path")
 		if path == "" {
@@ -4322,9 +4351,6 @@ func (m *manager) dispatch(c command) {
 		m.handleFileSave(c, ws)
 	case CmdFileClose: // 内嵌编辑器：只退订（关标签），无写副作用
 		m.handleFileClose(c, ws)
-
-	case CmdOfficeKitStatus: // 办公组件状态（R08d）：设置页展示 + 重新探测
-		m.handleOfficeKitStatus(c)
 
 	case CmdMediaProbe: // 音视频元信息 + 直放判断（ffprobe 可选；缺失/超时都只是降级，不是错误）
 		m.handleMediaProbe(c, ws)
@@ -5168,8 +5194,7 @@ func (m *manager) dispatch(c command) {
 			m.shutdownAll()     // 兜底：全部工作区
 			m.stopFileWatches() // 进程级：停编辑器目录监听（等 goroutine 退出）
 			m.stopSurfaceWatch()
-			m.previewSweeper.stop() // 进程级：停预览缓存的周期清扫（等 goroutine 退出）
-			m.orphanSweeper.Stop()  // 进程级：停逃逸者兜底清扫（等 goroutine 退出）
+			m.orphanSweeper.Stop() // 进程级：停逃逸者兜底清扫（等 goroutine 退出）
 		}
 		m.resp(c, true, "", nil)
 
@@ -5267,8 +5292,6 @@ func (m *manager) shutdownAll() {
 	// 沙箱作用域收尾（进程退出）：在飞的执行组 + 后台常驻进程（run_in_background
 	// 起的那些）⇒ 我们起的进程由我们负责，不留孤儿（PPID=1、继续烧 CPU）。
 	sandbox.Shutdown()
-	// 预览缓存的周期清扫协程收尾（进程级）。
-	m.previewSweeper.stop()
 	// 逃逸者兜底清扫协程收尾（进程级）。
 	m.orphanSweeper.Stop()
 	// 进程级单例的显式收尾（IM 连接不随工作区关闭而停，只能在这里停一次）
@@ -6829,7 +6852,7 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		effort = string(provider.ReasoningEffortLevelLow)
 	}
 	workspace := ws.path
-	// 受管 Python 运行时（refextract / office 的解释器来源；manager 级单例，见 pythonRuntime 注释）。
+	// 受管 Python 运行时（refextract 的解释器来源；manager 级单例，见 pythonRuntime 注释）。
 	// 在此就地取而不加 newSessionEngine 参数：buildLoop 是唯一的会话装配入口。
 	pyRT := m.pythonRuntime()
 	// Computer Use 插件启用 → 系统提示词追加桌面操控行为准则 + 已授权 App 清单
@@ -6879,10 +6902,9 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		eng, effortRef = m.buildPluginEngine(ws, sid, prov, model, effort, wd, reg, qw, bgCtx)
 	} else {
 		eng, effortRef = newSessionEngineAt(ws.sessionsRoot(), workspace, sid, wd, m.cron, m.provCfg, prov, model, effort, bgCtx, reg, qw, sk, ws.subagents, ws.mcp, ws.plugins, profile, sbx, m.hub, pyRT, m.loadSkillOnLoadHook(), m.bashEgoBeforeExec(), m.memoryConfig())
-		// 办公组件验收工具（R08d）：kit 不可用则不注册（注册必然失败的工具只白耗轮次）。
-		// 放在 newSessionEngine 之后是为了不改那条 20 参数的签名 —— 工具需要的是宿主能力
-		// （缓存/信号量/受管运行时），不是引擎装配的一部分。
-		m.registerOfficeTools(eng, ws.path)
+		// 图像生成工具（2026-12-10）：后端没配（无可生图模型 / 无 ComfyUI）则不注册 ——
+		// 注册一个注定 media_unsupported 的工具只白耗模型轮次。
+		m.registerImageGenTool(eng, workspace)
 		// UI 快照查询工具（PR-12）：**无条件**注册 —— 渲染层没连上时它回答
 		// {ok:false, reason:"no_snapshot"}，那是状态而不是失败（见 ui_tools.go）。
 		m.registerUITools(eng)
@@ -6922,6 +6944,13 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		agents.WithContextWindow(m.provCfg.windowForIn(prov, model)),
 		agents.WithSystemPrompt(sysPrompt),
 	}
+	if st := sharedMediaStore(); st != nil {
+		opts = append(opts, agents.WithMediaStore(st))
+	}
+	// 图像输出门控（会话级）：模型声明/推测可生图时，Requests 带 hosted image_generation
+	// （Responses 路径）；chat 协议由 image_gen 工具承担，Output 不影响它的请求。
+	// 会话中途换模型会重建 loop —— 那时 Output 随之改变（前缀边界由 divider 明示）。
+	opts = append(opts, agents.WithImageOutput(m.provCfg.modelOutputsImage(prov, model)))
 	// C7：易失可调项（postToolNudge / goalAlignmentRounds / 压缩阈值）——装配点只经该值
 	// 类型生成选项，装配断言（assembly_wiring_test.go）钉住「机制不会被悄悄关掉」；
 	// 三者各自的失效史与理由见 codeAgentTuning。
@@ -6936,7 +6965,7 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 	// 返回值交给 rebuildLoop 存进 bridgeSession.skillCaps —— 宿主 UI 的 skills 命令读同一份，
 	// 保证「面板显示可用的」== 「loop 实际注入清单的」。
 	skillCaps := skillCapabilitiesFor(m.provCfg, prov, model, eng)
-	// 上面这一份是**最终**工具集（含 buildLoop 补注册的 ui_inspect / surface_* / office_*）。
+	// 上面这一份是**最终**工具集（含 buildLoop 补注册的 ui_inspect / surface_*）。
 	// load_skill 在 newSessionEngineAt 末尾绑的是残缺版 —— 不回写，requires.tools 点名
 	// 这些工具的技能（create-mode）会被误判成"本会话没有该工具"。
 	refreshLoadSkillCapabilities(eng, skillCaps)
@@ -7865,24 +7894,15 @@ func serve() error {
 	//
 	// 停用的是**触发器**，不是删除函数本身：
 	//   - sweepSessionFilesInBackground（会话清扫 + events gzip 封存 + sidecar 死字节回收）
-	//   - sweepPreviewCache（预览缓存过期/LRU，启动时一次）
-	//   - startPreviewCacheSweeper（预览缓存，每 30 分钟）
 	// 这些函数仍留在代码里（便于将来需要时手动调用），只是不再自动跑。
 	//
 	// 保留的：applyMemoryLimit（纯内存，不删文件）、sandbox.StartOrphanSweeper（只杀进程）。
 	if loadCheckpointSettings().sweepJournals() && !disableAllDiskSweep {
 		go sweepSessionFilesInBackground()
 	}
-	if !disableAllDiskSweep {
-		go m.sweepPreviewCache() // R08a：预览产物缓存清扫（过期 + LRU）
-		// 运行期周期清扫（2026-11-18 第 3 步）：启动那一次扫完就**再也不扫**⇒
-		// 512MiB 的预算在运行期从不生效 ⇒ 桌面端连开一天，磁盘只增不减。
-		m.previewSweeper = startPreviewCacheSweeper(m.sweepPreviewCache)
-	}
 	// 逃逸者兜底清扫（第 5 步）：setsid / 双重 fork 逃出进程组的残留 ⇒ 组杀够不着
 	// ⇒ 靠「执行标记 + 父进程已死」认领并收掉（周期 60s）。
 	m.orphanSweeper = sandbox.StartOrphanSweeper()
-	go m.warmOfficeKit() // R08d：kit 可用时预热一次（空转换，把 3–6s 冷启挪出首次转换）
 	// Browser 引擎开关：启动时读 settings.json 顶层 browser_engine（mcp|ego）。
 	m.refreshBrowserEngine()
 	startupLog("A2.5.browserEngine("+string(m.getBrowserEngine())+")", serveStart)
@@ -8315,32 +8335,6 @@ func sessionCostBytes(bs *bridgeSession) int64 {
 // 实测全量 447 个会话的 record + .bak 共 4.0GB，其中 1.22GB 是 SDK 上下文的
 // 冗余副本、2.59GB 是内嵌块（formal/.bak 各一份）—— 搬进 sidecar 后只存一份。
 // 实测单个工作区 710MB → 75.5MB（省 89%）。
-// sweepPreviewCache R08a：启动时清扫预览缓存（过期 24h + 总量 LRU 到 512 MiB）。
-//
-// 为什么放在启动（而不是每次转换顺手扫）：清扫要遍历缓存目录、删几十个目录，
-// 属于后台维护；挂在转换路径上会让「点一下预览」偶发变慢，且并发路径下要额外加锁。
-// 为什么放 goroutine：不该拖延 bridge_ready（前端自举以它为准）。
-// 失败只打一行 stderr：缓存是**派生物**，清扫不成功最多是磁盘多占一点，不该报错给用户。
-func (m *manager) sweepPreviewCache() {
-	defer func() {
-		if r := recover(); r != nil {
-			fmt.Fprintln(os.Stderr, "preview cache sweep: panic:", r)
-		}
-	}()
-	// **必须**走 Store 自己的那个 Cache 实例（不是 NewCache 另建一份）：
-	// Cache.mu 是**实例级**锁，另建一份同目录的 Cache = 两把锁 = 「Sweep 与 Put 互斥」
-	// 在生产里是空操作（评审抓到的正是这处）。窗口只能收窄到 Chtimes 之前，不能归零。
-	st, err := m.previewStore().Sweep()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "preview cache sweep: %v\n", err)
-		return
-	}
-	if st.Removed > 0 {
-		fmt.Fprintf(os.Stderr, "preview cache sweep: 删 %d 条（释放 %s），现存 %d 条 / %s\n",
-			st.Removed, humanBytes(int(st.Freed)), st.Entries, humanBytes(int(st.Bytes)))
-	}
-}
-
 func sweepSessionFilesInBackground() {
 	root := filepath.Join(appDataDir(), "sessions")
 	if fi, err := os.Stat(root); err != nil || !fi.IsDir() {

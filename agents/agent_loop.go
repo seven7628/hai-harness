@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"github.com/seven7628/hai-harness/agents/prompt"
 	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/events"
+	"github.com/seven7628/hai-harness/media"
 	"github.com/seven7628/hai-harness/provider"
 	"github.com/seven7628/hai-harness/skills"
 	"github.com/seven7628/hai-harness/todo"
@@ -25,9 +27,20 @@ import (
 )
 
 // Config 是 AgentLoop 的不可变配置，创建时经 Option 构建，跨多次 Run 复用。
+// MediaStore 媒体库接口（*media.Store 满足）。nil = 媒体输出不可用：
+// 收到终图时如实报 media_unsupported，**不静默丢图**。
+//
+// Read 是请求组装侧用的（Wire=inline 的块要把字节读出来发出去，见
+// agents/media_wire.go）；Put 是终图落盘侧用的。
+type MediaStore interface {
+	Put(ctx context.Context, data []byte, mime, alt string, origin *core.MediaOrigin) (core.MediaRef, error)
+	Read(sha string) ([]byte, error)
+}
+
 type Config struct {
 	Provider   provider.Provider
 	ToolEngine tools.ToolEngine
+	MediaStore MediaStore
 
 	// 模型默认参数，每轮构建 StreamRequest 的取值来源
 	Model           string
@@ -46,6 +59,12 @@ type Config struct {
 	// SessionID 会话稳定标识（2026-09 新增）：Responses prompt cache key + session affinity
 	// 头用（对齐 pi options.sessionId）。空 = 不启用。bridge 装配时 WithSessionID 注入。
 	SessionID string
+
+	// ImageOutput 本会话模型声明了图像输出（ModelInfo.Outputs 含 "image"）。
+	// bridge 装配时按当前模型定一次（会话级 —— hosted tool 属于 tools 缓存段，
+	// 会话中途改它 = 整段前缀失效，见设计文档 §4.2/§5.9 第 4 条）。
+	// true 时每次请求带 Output（Responses 翻译成 tools:[{type:"image_generation"}]）。
+	ImageOutput bool
 
 	// ProviderName 本 loop 绑定的 provider 名（价表/模型元数据 Lookup 用）。bridge
 	// 装配时 WithProviderName 注入；空 = StreamRequest.Provider 缺省 → 注册表按模型名
@@ -188,6 +207,11 @@ func WithToolEngine(te tools.ToolEngine) Option {
 	return func(c *Config) { c.ToolEngine = te }
 }
 
+// WithMediaStore 注入媒体落盘（bridge 装配时传 *media.Store）。
+func WithMediaStore(ms MediaStore) Option {
+	return func(c *Config) { c.MediaStore = ms }
+}
+
 func WithModel(m string) Option {
 	return func(c *Config) { c.Model = m }
 }
@@ -218,6 +242,12 @@ func WithRetainReasoning(b bool) Option {
 // WithSessionID 注入会话稳定标识（Responses prompt cache key + session affinity 头）。
 func WithSessionID(sid string) Option {
 	return func(c *Config) { c.SessionID = sid }
+}
+
+// WithImageOutput 声明本会话模型支持图像输出（按 outputs 门控；会话级固定）。
+// 会话中途开关 hosted tool = 改 tools 缓存段 = 整段前缀失效（设计文档 §5.9 第 4 条）。
+func WithImageOutput(on bool) Option {
+	return func(c *Config) { c.ImageOutput = on }
 }
 
 // WithProviderName 绑定本 loop 的 provider 名（价表/模型元数据 Lookup 用）。
@@ -1268,7 +1298,9 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 		lastContent, lastReasoning = round.content, round.reasoning
 		// A1(b) 零输出 run 的可见化：本轮是否产出过 assistant 文本（trim 后非空）。
 		// 只看聚合后的 round.content —— 流式增量只走事件，最终文本由 LLMEnd.Content 携带。
-		if strings.TrimSpace(round.content) != "" {
+		// 「产出过可见交付」= 有文本**或**有媒体。纯图回复（正文为空）也是交付：
+		// 只看文本会让画完图的运行被记成「全程没说一句话」（2026-12 走查 D 类问题）。
+		if strings.TrimSpace(round.content) != "" || len(round.media) > 0 {
 			ac.sawAssistantText = true
 		}
 		// 一次成功的 LLMStart → LLMEnd 是一轮 Agent 决策。Provider 重试只有
@@ -1280,7 +1312,7 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 			// 「仅 reasoning、无 content 无工具调用」的空轮即 stop——任务被静默中断，
 			// 用户必须再输入才继续。此处注入一次性 ephemeral 提醒让模型继续；
 			// 再空则按现状结束（防死循环）。非工具轮后的空轮维持原语义。
-			if round.content == "" && a.enablePostToolNudge && ac.afterTools && !ac.postToolNudgePending && !ac.postToolNudgeUsed {
+			if round.content == "" && len(round.media) == 0 && a.enablePostToolNudge && ac.afterTools && !ac.postToolNudgePending && !ac.postToolNudgeUsed {
 				ac.postToolNudgePending = true
 				ac.postToolNudgeUsed = true
 				ac.afterTools = false
@@ -1291,9 +1323,9 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 				// 空回复轮（模型只思考/无可见文本、无工具调用）不回写上下文 —— 否则
 				// 历史里多一条空 assistant 消息，下一轮回传时上游 400 "content or
 				// tool_calls must be set"（opencode 网关 2026-08-17 实证）。
-				if round.content != "" {
+				if round.content != "" || len(round.media) > 0 {
 					assistantMsg := core.NewAssistantMessageWithSignature(
-						[]core.Content{{Type: "text", Content: round.content}},
+						assistantBlocks(round),
 						round.reasoning, round.reasoningSignature,
 						nil,
 					)
@@ -1309,9 +1341,9 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 				}
 			} else {
 				// 非流式模式：最终回复只计入本轮历史（不回写上下文，保持 Messages 语义）
-				if round.content != "" || round.reasoning != "" {
+				if round.content != "" || round.reasoning != "" || len(round.media) > 0 {
 					sigMsg := core.NewAssistantMessageWithSignature(
-						[]core.Content{{Type: "text", Content: round.content}},
+						assistantBlocks(round),
 						round.reasoning, round.reasoningSignature,
 						nil,
 					)
@@ -1396,7 +1428,7 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 			// 不重试：截断是**配置与任务的匹配问题**（输出预算 < 该任务需要的答案量），
 			// 重试装不下同一份答案，只会再烧一轮 token。不判永久错误：调大 max_tokens /
 			// 拆小任务后同一请求完全可能成功，它不该被 MarkPermanent 的语义污染。
-			if round.finishReason == core.FinishReasonLength && strings.TrimSpace(round.content) == "" {
+			if round.finishReason == core.FinishReasonLength && strings.TrimSpace(round.content) == "" && len(round.media) == 0 {
 				ac.Err = &provider.OutputTruncatedError{
 					Limit:            a.currentMaxTokens(),
 					ReasoningChars:   len(round.reasoning),
@@ -1424,7 +1456,7 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 			// 用户主动放弃或本就不需要回复，把它报成 error 会污染失败率读数。
 			// 守卫同 B4 门控：abort / ctx 取消属打断而非自然收尾，不发事件；
 			// 出错路径（ac.Err != nil）在上面就已 break，到不了这里。
-			if strings.TrimSpace(round.content) == "" && !ac.IsAborted() && ac.ctx.Err() == nil {
+			if strings.TrimSpace(round.content) == "" && len(round.media) == 0 && !ac.IsAborted() && ac.ctx.Err() == nil {
 				a.emitRunSilentEnd(ac, len(allToolCalls))
 			}
 			a.onTurn(ac, opts)
@@ -1442,7 +1474,7 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 		// 工具结果按 Id 回写上下文，进入下一轮（assistant 消息完整回传 Reasoning/ToolCalls，
 		// 推理模型如 DeepSeek 在工具调用场景要求完整回传，否则 400）
 		assistantMsg := core.NewAssistantMessageWithSignature(
-			[]core.Content{{Type: "text", Content: round.content}},
+			assistantBlocks(round),
 			round.reasoning, round.reasoningSignature,
 			round.toolCalls,
 		)
@@ -1462,13 +1494,27 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 				text := r.Result
 				// 图片类工具结果（read_file 读图 / 截图 / MCP image）：图片块随 tool
 				// 消息原样入上下文（模型可见）。
+				// 媒体块按 Wire 分发（2026-12-10）：
+				//   inline → 字节随 tool 消息进上下文（模型要真的看见像素）；
+				//   ref    → 只在结果文本里附占位符，不发块。
+				// 旧消息没有 Wire 字段，core.WireOf 会把 image 推导成 inline —— 行为不变。
 				var images []core.Content
-				if len(r.Blocks) > 0 {
-					for _, b := range r.Blocks {
-						if b.Type == core.ContentTypeImage {
-							images = append(images, b)
+				var placeholders []string
+				for _, b := range r.Blocks {
+					if !core.IsMediaType(b.Type) {
+						continue
+					}
+					switch core.WireOf(b) {
+					case core.WireInline:
+						images = append(images, b)
+					default:
+						if b.Placeholder != "" {
+							placeholders = append(placeholders, b.Placeholder)
 						}
 					}
+				}
+				if len(placeholders) > 0 {
+					text = strings.TrimRight(text, "\n") + "\n" + strings.Join(placeholders, "\n")
 				}
 				toolMsg := core.NewToolMessageWithImages(tc.Id, text, images)
 				// 文件账本记账（S1-B）：append 前记录 read/write 类工具触达的路径；
@@ -1887,6 +1933,9 @@ type roundResult struct {
 	reasoning          string
 	reasoningSignature string                // Anthropic thinking signature（多轮回传）
 	blocks             []core.AssistantBlock // 原始响应块顺序（interleaved thinking 回传）
+	// media 本轮产出的媒体块（本阶段只有图像）。**预览帧不进这里**——它们只走事件，
+	// 永不进上下文（与 ToolOutput 同一条纪律）。终态才 append，顺序保真。
+	media []core.Content
 	// requestId 本次尝试的请求 id（provider 的 LLMStart 带来；首事件前就失败时为空）。
 	// 每个 attempt 重置一次：重试 = 新 request id，失败事件要归到**自己那次**。
 	requestId string
@@ -1895,6 +1944,41 @@ type roundResult struct {
 	// chunk 也没有 reasoning chunk）。每个 attempt 重置一次（见 streamOnce）。
 	llmStartAt   time.Time
 	firstDeltaAt time.Time
+}
+
+// mediaOutputRequest 本会话的媒体输出请求；模型未声明图像输出 → nil。
+//
+// PartialImages=2：让 Responses 回两帧预览（「预览 k/N」的真实数据源）。
+// 它是 hosted tool 声明的一部分、属于 tools 缓存段 —— 会话级固定，不随轮次变。
+func (a *AgentLoop) mediaOutputRequest() *provider.MediaOutputRequest {
+	if !a.cfg.ImageOutput {
+		return nil
+	}
+	return &provider.MediaOutputRequest{
+		Modalities: []string{"text", "image"},
+		Image:      &provider.ImageOutRequest{PartialImages: 2},
+	}
+}
+
+// assistantBlocks 把一轮的文本 + 媒体变成内容块。
+//
+// 媒体块在这里**定型**（这是缓存不变量的落点）：
+//   - Wire=ref：助手自己刚产出的图，不需要再看一遍像素；要重挂时由用户在尾部追加消息；
+//   - Placeholder 由 media.RenderPlaceholder 生成（纯函数 + golden 测试），它进历史、
+//     进压缩输入、进缓存前缀，所以必须逐字节稳定。
+//
+// 空文本 + 无媒体时仍回一条空 text 块 —— 保持旧行为（纯工具调用轮的 assistant 消息
+// 本来就是这样；上游要求 content 或 tool_calls 至少一个）。
+func assistantBlocks(round roundResult) []core.Content {
+	if round.content == "" && len(round.media) == 0 {
+		return []core.Content{{Type: core.ContentTypeText, Content: ""}}
+	}
+	out := make([]core.Content, 0, len(round.media)+1)
+	if round.content != "" {
+		out = append(out, core.Content{Type: core.ContentTypeText, Content: round.content})
+	}
+	out = append(out, round.media...)
+	return out
 }
 
 // isContextOverflowError 识别上下文超限类错误（R2/C7）：优先用 provider 层的
@@ -2145,6 +2229,13 @@ func (a *AgentLoop) streamOnce(ac *AgentContext, r *roundResult) (bool, error) {
 		requestMessages = append(requestMessages, core.Message{Role: core.User, Content: []core.Content{{Type: core.ContentTypeText, Content: prompt.PostToolContinueNudge}}})
 	}
 	ac.est.beginRequest(len(requestMessages)) // 压缩预估锚点：本次请求对应的消息数
+	// 媒体 wire 形态展开（§5.4）：带 Ref 的块按出生时冻结的 Wire 展开成线上形态
+	// （inline → 从媒体库读字节发出去；ref → 只发占位符）。无 Ref 的消息不复制。
+	// 读不到字节 = media_missing 硬失败（永久，不重试）—— 不发一个「图不在」的请求。
+	wireMessages, err := a.materializeMediaForRequest(requestMessages)
+	if err != nil {
+		return false, err
+	}
 	req := &provider.StreamRequest{
 		Model:    a.currentModel(),
 		Provider: a.cfg.ProviderName,
@@ -2157,14 +2248,17 @@ func (a *AgentLoop) streamOnce(ac *AgentContext, r *roundResult) (bool, error) {
 			RetainReasoning: a.cfg.RetainReasoning,
 		},
 		SessionID: a.cfg.SessionID, // Responses prompt cache key + session affinity（空 = 不启用）
-		Messages:  requestMessages,
+		Messages:  wireMessages,
+		// 图像输出（本会话模型声明可生图时）：Responses 翻译成 tools:[{type:"image_generation"}]。
+		// Output=nil 时请求字节与今天逐字节相同（golden 单测钉在 provider/responses）。
+		Output: a.mediaOutputRequest(),
 		// schema 装配带上 cwd 分区键：工具**执行**时按它取本调用方的 cwd。
 		// 描述层不得输出 cwd（tools 是缓存第一段，动态 schema = 整段前缀失效）；
 		// 当前目录由工具结果里的 cd 回执承载。
 		Tools: a.frozenToolSchemas(streamCtx, ac),
 	}
 
-	err := a.cfg.Provider.Stream(streamCtx, req, func(e provider.StreamEvent) error {
+	err = a.cfg.Provider.Stream(streamCtx, req, func(e provider.StreamEvent) error {
 		// 首字到达：解除看门狗（幂等，可重复 Stop）。此后本次尝试不再受首字预算约束 ——
 		// 长 reasoning / 大文档生成跑到数分钟也不会被切（策略边界只到「首个事件」）。
 		if !gotFirstEvent {
@@ -2258,6 +2352,65 @@ func (a *AgentLoop) translate(ac *AgentContext, e provider.StreamEvent, received
 			Content:   ev.Delta,
 			EventType: events.ReasoningChunkType,
 			Timestamp: time.Now(),
+		})
+	case provider.LLMMediaStartEvent:
+		ts := time.Now()
+		ac.emit(&events.MediaStart{
+			RunId: ac.RunId, RequestId: ev.RequestId, Part: ev.Part,
+			Kind: ev.Kind, Mime: ev.Mime, Total: ev.Total, Origin: ev.Origin,
+			Timestamp: ts, EventType: events.MediaStartType,
+		})
+	case provider.LLMMediaPreviewEvent:
+		// 纯展示层：降采样后透传，不进 round.media（帧永不进上下文、永不落盘）。
+		// 降采样失败（损坏帧）→ 发一个空帧（只更新计数），绝不把原始大图塞进事件。
+		var dataURL string
+		if len(ev.Data) > 0 {
+			if small, mime, err := media.DownscaleJPEG(ev.Data, 0, 0); err == nil {
+				dataURL = "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(small)
+			}
+		}
+		ac.emit(&events.MediaPreview{
+			RunId: ac.RunId, RequestId: ev.RequestId, Part: ev.Part,
+			Index: ev.Index, Total: ev.Total, Data: dataURL, Last: ev.Last,
+			Timestamp: time.Now(), EventType: events.MediaPreviewType,
+		})
+	case provider.LLMMediaEndEvent:
+		// 终态：**原始字节**落盘（不重编码 —— sha 是内容身份），再进上下文。
+		// 助手产出的媒体一律 Wire=ref（见 assistantBlocks 的注释）。
+		var refPtr *core.MediaRef
+		status, errMsg, code := ev.Status, ev.Error, ev.Code
+		if status == "completed" {
+			switch {
+			case len(ev.Data) == 0:
+				status, code, errMsg = "failed", "media_unsupported", "upstream returned no image bytes"
+			case a.cfg.MediaStore == nil:
+				// 没接媒体库：如实报错。静默丢图 = 用户看到「生成成功」但什么都没有。
+				status, code, errMsg = "failed", "media_unsupported", "media store not configured"
+			default:
+				alt := strings.TrimSpace(ev.Origin.Prompt)
+				if alt == "" {
+					alt = "generated image"
+				}
+				ref, err := a.cfg.MediaStore.Put(ac.ctx, ev.Data, ev.Mime, alt, &ev.Origin)
+				if err != nil {
+					status, code, errMsg = "failed", mediaErrCode(err), err.Error()
+				} else {
+					ref.Width, ref.Height = ev.Width, ev.Height
+					refPtr = &ref
+					r.media = append(r.media, core.Content{
+						Type:        ref.Kind,
+						Ref:         refPtr,
+						MimeType:    ref.Mime,
+						Placeholder: media.RenderPlaceholder(ref),
+						Wire:        core.WireRef,
+					})
+				}
+			}
+		}
+		ac.emit(&events.MediaEnd{
+			RunId: ac.RunId, RequestId: ev.RequestId, Part: ev.Part,
+			Media: refPtr, Status: status, Error: errMsg, ErrorCode: code,
+			Timestamp: time.Now(), EventType: events.MediaEndType,
 		})
 	case provider.LLMToolCallStartEvent, provider.LLMToolCallDeltaEvent:
 		// 工具调用增量不逐条透传，由 LLMEnd 聚合后统一触发工具执行
@@ -3117,4 +3270,16 @@ func (ac *AgentContext) todoSnapshot() []events.TodoSnapshot {
 		})
 	}
 	return out
+}
+
+// mediaErrCode 把落盘错误映射成宿主可用的分类码（重试 / 换模型 / 调参数）。
+func mediaErrCode(err error) string {
+	switch {
+	case errors.Is(err, core.ErrMediaTooLarge):
+		return "media_too_large"
+	case errors.Is(err, core.ErrUnsupportedMime), errors.Is(err, core.ErrUnsupportedKind):
+		return "media_unsupported"
+	default:
+		return "media_store_failed"
+	}
 }

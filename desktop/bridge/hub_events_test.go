@@ -1082,10 +1082,26 @@ func TestHubDMStreamMultiSegment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	countAgentEvents := func() int {
+		n := 0
+		for _, ev := range hubEvents(t, buf, "hub_message") {
+			body, _ := ev["message"].(map[string]any)
+			if body == nil {
+				continue
+			}
+			sender, _ := body["sender"].(map[string]any)
+			if sender != nil && sender["kind"] == string(agenthub.SenderAgent) {
+				n++
+			}
+		}
+		return n
+	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		msgs, err = st.ReadDirectMessages(context.Background(), p.ID, 0, 500)
-		if err == nil && len(agentDMTexts(msgs)) >= 2 {
+		// 「落盘可见」与「hub_message 事件写出」是两步：只在 store 看到两条就断言事件
+		// 条数会在高负载 CI 上撞上中间窗口（事件还差最后一条）；两件事都到齐再断言。
+		if err == nil && len(agentDMTexts(msgs)) >= 2 && countAgentEvents() >= 2 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -1101,17 +1117,7 @@ func TestHubDMStreamMultiSegment(t *testing.T) {
 		t.Fatalf("两段 message_id = %q / %q，必须各自 msg_ 前缀且不同", agentMsgs[0].ID, agentMsgs[1].ID)
 	}
 	// hub_message 事件：一条人发 + 两条 agent（前端按 id 回显）。
-	var dmAgentEvents int
-	for _, ev := range hubEvents(t, buf, "hub_message") {
-		body, _ := ev["message"].(map[string]any)
-		if body == nil {
-			continue
-		}
-		sender, _ := body["sender"].(map[string]any)
-		if sender != nil && sender["kind"] == string(agenthub.SenderAgent) {
-			dmAgentEvents++
-		}
-	}
+	dmAgentEvents := countAgentEvents()
 	if dmAgentEvents != 2 {
 		t.Fatalf("agent hub_message 事件 = %d，want 2", dmAgentEvents)
 	}

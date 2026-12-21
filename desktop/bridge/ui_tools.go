@@ -3,11 +3,9 @@
 // 为什么需要它：改 UI 之前先查（哪个面板装着、当前标签是哪个、右栏开着没有），
 // 比让模型猜或让用户复述可靠得多；装上插件之后也要能自证「真的挂上了」。
 //
-// 与 office 工具的关键差别：**无条件注册**。
-//   - office 的 kit 不可用时不注册（注册了必然失败，只白耗轮次）；
-//   - ui_inspect 恰恰要在「渲染层还没连上/刚启动」时可用 —— 那种情况的正确答案是
-//     `{ok:false, reason:"no_snapshot"}`（可编程的状态），而不是「工具不存在」
-//     （模型会以为这个产品没有这个能力，转而瞎猜）。
+// 注册纪律：**无条件注册** —— ui_inspect 恰恰要在「渲染层还没连上/刚启动」时可用，
+// 那种情况的正确答案是 `{ok:false, reason:"no_snapshot"}`（可编程的状态），而不是
+// 「工具不存在」（模型会以为这个产品没有这个能力，转而瞎猜）。
 //
 // CodeMode（00-conventions §2）：实现 OutputSchemaProvider 并把同一份 JSON 写进
 // StructuredSink —— 脚本路径拿到的是**对象**（`s.data.tabs`），不是 20 KB 文本。
@@ -154,8 +152,8 @@ func uiInspectFieldOK(what string) bool {
 
 // registerUITools 注册 ui_inspect（**无条件**，见文件头注释）。
 //
-// 注册点与 office 同一处（main.go 建 loop 时），但不做可用性判断：这个工具回答的是
-// 「渲染层现在是什么状态」，工具本身不依赖任何宿主能力。
+// 注册点在 main.go 建 loop 时，不做可用性判断：这个工具回答的是「渲染层现在是什么
+// 状态」，工具本身不依赖任何宿主能力。
 func (m *manager) registerUITools(eng *tools.Engine) {
 	if m == nil || eng == nil {
 		return

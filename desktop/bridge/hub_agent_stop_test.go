@@ -203,6 +203,10 @@ func TestHubConversationRunTimeoutInterruptsAndContinues(t *testing.T) {
 	fa.waitStarted(t)
 
 	// ② 人类 @B：B 秒回并 @A —— 这条排队等 A（A 还在跑）。
+	// 先把后续轮次的上限调大：第一轮的定时器已按 500ms 挂上（armHubRunTimeout
+	// 捕获了当时的限额），但队列继续后第二轮不该再撞 500ms。这里**不能**调
+	// rearmHubRunTimeouts（它会把第一轮也重挂成 10s，超时就不再发生）。
+	convLimits(m, agenthub.ConversationLimits{Cooldown: -1, RunTimeout: 10 * time.Second})
 	if ok, errMsg, _ := hubCmd(t, m, buf, 12, "hub_group_send", map[string]any{
 		"group_id": string(g.ID), "text": "@超时B 叫一下 A",
 	}); !ok {
@@ -211,9 +215,12 @@ func TestHubConversationRunTimeoutInterruptsAndContinues(t *testing.T) {
 	convWait(t, "B 的 @ 排在 A 后面", func() bool { return convView(m, g.ID).QueueLen == 1 })
 
 	// ③ 超时：A 的 run 被中断（不用等人手动停）。
+	// 不能等 `!running && !busy`：第一轮收尾后泵会立刻把排队的第二轮投出去，
+	// 那个「空闲窗口」短到测试抓不到（高负载 CI 上表现为恒定超时）。以账本为准：
+	// 第一轮的投递记录变成 failed(run_timeout) 就说明定时器确实开了刀。
 	convWait(t, "A 的 run 超时被中断", func() bool {
-		bs, err := m.hubGroupSession(string(a.ID), string(g.ID))
-		return err == nil && !bs.running.Load() && !bs.hubGroupBusy.Load()
+		ds := convDeliveriesFor(m, g.ID, a.ID)
+		return len(ds) > 0 && ds[0].Status == agenthub.DeliveryFailed && ds[0].Reason == agenthub.DeliveryReasonTimeout
 	})
 	ds := convDeliveriesFor(m, g.ID, a.ID)
 	if len(ds) == 0 || ds[0].Status != agenthub.DeliveryFailed || ds[0].Reason != agenthub.DeliveryReasonTimeout {
@@ -225,8 +232,18 @@ func TestHubConversationRunTimeoutInterruptsAndContinues(t *testing.T) {
 	}
 	// 队列继续：排在 A 后面的那条唤醒照常投出去（第二轮真的开跑）。
 	convWait(t, "队列继续（A 的第二轮开跑）", func() bool { return fa.callCount() >= 2 })
-	// 第二轮立刻放行收尾（它自己也有超时定时器；收尾时该定时器要被撤掉）。
+	// 放行第二轮收尾，再验证：这一轮按新上限 10s 正常完成，且收尾时定时器被撤掉。
 	release()
+	convWait(t, "A 第二轮收尾且定时器已撤", func() bool {
+		ds := convDeliveriesFor(m, g.ID, a.ID)
+		if len(ds) < 2 || ds[len(ds)-1].Status != agenthub.DeliveryDone {
+			return false
+		}
+		m.hubRunTimerMu.Lock()
+		_, still := m.hubRunTimers[hubRunTimerKey(g.ID, a.ID)]
+		m.hubRunTimerMu.Unlock()
+		return !still
+	})
 
 	// 已经收尾的 run 不会再被迟到的定时器补一刀：只留一条超时说明。
 	time.Sleep(250 * time.Millisecond)

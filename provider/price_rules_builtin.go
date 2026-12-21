@@ -4,7 +4,8 @@
 // 规则是「这个厂商此刻怎么卖」，两者变更节奏不同；而且 providers.json 的 days 字段
 // 需要人类可读的 "mon" 而不是数字 1，改动 schema 的收益不抵风险。
 //
-// 目前两条：DeepSeek 直连的分时价，MiniMax-M3 的上下文阶梯 + priority 档位价。
+// 目前三条：DeepSeek 直连的分时价，MiniMax 转售 DeepSeek-Flash 的同口径分时价，
+// 以及 MiniMax-M3 的上下文阶梯 + priority 档位价。
 //
 // 依据（2026-11-30 取官方文档 https://api-docs.deepseek.com/quick_start/pricing）：
 //
@@ -40,6 +41,14 @@ func BuiltinPriceRules(provider, model string) []PriceRule {
 		copy(out, deepseekPeakRules)
 		return out
 	case "minimax", "minimax-token-plan":
+		// MiniMax 官方转售的 DeepSeek-Flash（当前即 DeepSeek-V4.1-Flash-1214）沿用
+		// DeepSeek 官方分时价口径（官方 pricing 页原文：Peak 01:00–04:00 / 06:00–10:00
+		// UTC Mon–Fri，其余时段 Off-peak 五折）。内置价存的是 off-peak，峰值 ×2。
+		if model == "DeepSeek-Flash" {
+			out := make([]PriceRule, len(deepseekPeakRules))
+			copy(out, deepseekPeakRules)
+			return out
+		}
 		return minimaxPriceRules(model)
 	}
 	return nil

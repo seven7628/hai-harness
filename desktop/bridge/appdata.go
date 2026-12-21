@@ -74,6 +74,12 @@ func wsSessionsDir(wsPath string) string {
 	return filepath.Join(appDataDir(), "sessions", workspaceKey(wsPath))
 }
 
+// mediaDir 媒体库目录（APP 级，~/.go-code/media）。
+// 跨工作区存活、可 GC、不污染 git —— 生成物不写进工作区（设计文档 §10 已定第 1 条）。
+func mediaDir() string {
+	return filepath.Join(appDataDir(), "media")
+}
+
 // wsEventsDir 某 workspace 的事件日志目录（APP 级，~/.go-code/events/<wsKey>）。
 func wsEventsDir(wsPath string) string {
 	return filepath.Join(appDataDir(), "events", workspaceKey(wsPath))

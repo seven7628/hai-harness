@@ -10,9 +10,14 @@ const (
 	LLMErrorType       EventType = "llm_error"
 	ReasoningChunkType EventType = "reasoning_chunk"
 	ContentChunkType   EventType = "content_chunk"
-	ToolRunStartType   EventType = "tool_run_start"
-	ToolRunEndType     EventType = "tool_run_end"
-	ToolApprovalType   EventType = "tool_approval_requested"
+	// 媒体输出（2026-12-10，本阶段只有图像）。preview 与 content_chunk 同类：
+	// 纯展示层增量，**不落盘**（见 bridge 的 isStreamingChunkType）。
+	MediaStartType   EventType = "llm_media_start"
+	MediaPreviewType EventType = "llm_media_preview"
+	MediaEndType     EventType = "llm_media_end"
+	ToolRunStartType EventType = "tool_run_start"
+	ToolRunEndType   EventType = "tool_run_end"
+	ToolApprovalType EventType = "tool_approval_requested"
 	// ToolOutputType 工具**运行中**的输出尾部（客户端 tail -f 用，绝不进模型上下文）。
 	// 不落盘：可重建的展示层增量，与 content_chunk / reasoning_chunk 同口径。
 	ToolOutputType EventType = "tool_output"

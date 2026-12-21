@@ -41,6 +41,18 @@ import { SURFACE_ID_RE, configureSurfaceRoot, readSurfaceIndex } from './surface
 // 媒体协议的信任锚：只有用户在系统选择器里亲手打开过的工作区才能当媒体根（见文件头注释）
 import { configureKnownWorkspaces, forgetWorkspace, isKnownWorkspace, rememberWorkspace } from './known-workspaces'
 
+// 应用自更新（2026-12-16）：检查 GitHub Release → 下载校验 → 换包重启。
+// 领域逻辑在 updater.ts（纯 Node、有单测）；main.ts 只注入 Electron 事实与编排 IPC。
+import {
+  checkForUpdate,
+  cleanupStale,
+  downloadUpdate,
+  prepareInstall,
+  releasesPageUrl,
+  startInstall,
+  type UpdateCheckResult,
+  type UpdateEnv,
+} from './updater'
 // hub:// 深链（P4-02）：argv 提取是纯逻辑，单独文件才能被 Node 测试
 import { HUB_PROTOCOL, extractHubDeepLinkArg } from './deeplink'
 // 主进程 → 渲染进程的唯一发送通道（BR-04）：窗口 null／webContents 已销毁时丢弃而不是抛错
@@ -95,7 +107,7 @@ let bridge: ChildProcessWithoutNullStreams | null = null
 //
 // `ensureBridgeBin()` 在产物比源码旧时会**跑 go build**（数秒）。这段时间里
 // `bridge` 还是 null，而渲染层**已经在发命令**了（wire 的快照、hub attach、
-// office-kit 探针、new_session…）⇒ 老实现直接回「bridge 未运行」⇒
+// new_session…）⇒ 老实现直接回「bridge 未运行」⇒
 // 前端 `looksBridgeDown()` 命中 ⇒ `bridgeStatus` 被**永久** latch 成 error
 // ⇒ 红色横幅「bridge 已退出」常驻，要用户手点「重启 bridge」才消失。
 // （实测：刚重建过 bridge 就会命中——产物与源码的 mtime 比较正好触发 go build。）
@@ -1148,7 +1160,7 @@ function newestMtime(paths: string[]): number {
 async function ensureBridgeBin(): Promise<{ ok: boolean; bin?: string; error?: string }> {
   // 闸门在**这里**上，而不是只在 `bridge:start` 的处理器里上：
   // ensureBridgeBin 可能要跑 go build（数秒），期间渲染层的命令要排队。
-  // 所有调用方（bridge:start / office-kit:status / 各 preview 通路…）都紧接着
+  // 所有调用方（bridge:start / 各 preview 通路…）都紧接着
   // spawnBridge（⇒ 'running'），所以在这里置 'starting' 是覆盖最全的位置。
   bridgeState = 'starting'
   if (app.isPackaged) {
@@ -1676,6 +1688,61 @@ function isTrustedIpcSender(e: Electron.IpcMainInvokeEvent): boolean {
   return e.sender === wc && e.senderFrame === wc.mainFrame
 }
 
+// —— 应用自更新（2026-12-16）——
+// lastUpdateCheck 是「检查更新」的结果（下载要用它的 asset / htmlUrl）；
+// downloadedUpdate 是下载通过的更新包（安装要用它的 path / version）。
+// 都只在主进程里，渲染层拿不到也不该拿到本机路径以外的决定权（install 的产物路径由这里定）。
+let lastUpdateCheck: UpdateCheckResult | null = null
+let downloadedUpdate: { path: string; version: string } | null = null
+
+// appVersion：打包态读 Info.plist（app.getVersion）；dev 读 package.json 的 version
+// （`electron .` 时 app.getVersion() 也读它，但个别环境会回 0.0.0，兜底再读一次文件）。
+function appVersion(): string {
+  const v = app.getVersion()
+  if (v && v !== '0.0.0') return v
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8')) as { version?: string }
+    return String(pkg.version || v || '0.0.0')
+  } catch {
+    return v || '0.0.0'
+  }
+}
+
+// appBundlePath：<bundle>/Contents/MacOS/HAI → <bundle>（换包脚本替换的目标）。
+function appBundlePath(): string {
+  try {
+    return path.resolve(path.dirname(app.getPath('exe')), '..', '..')
+  } catch {
+    return ''
+  }
+}
+
+function updateEnv(): UpdateEnv {
+  return {
+    currentVersion: appVersion(),
+    platform: process.platform,
+    arch: process.arch,
+    packaged: app.isPackaged,
+    userDataDir: app.getPath('userData'),
+    appBundlePath: process.platform === 'darwin' && app.isPackaged ? appBundlePath() : '',
+    pid: process.pid,
+    // 测试/内网镜像可覆盖（生产不设 = api.github.com + seven7628/hai-harness）
+    apiBase: process.env.HAI_UPDATE_API_BASE || '',
+    repo: process.env.HAI_UPDATE_REPO || '',
+    // 更新检查/下载走 Electron 的 net.fetch（Chromium 网络栈：跟随系统代理/PAC、
+    // 系统证书与 Chromium DNS），而不是 Node 全局 fetch —— 后者不走系统代理，
+    // 开了代理的机器上固定表现为 “fetch failed”。
+    fetchImpl: electronNetFetch,
+  }
+}
+
+// 把 Electron 的 net.fetch 适配成 updater 期望的全局 fetch 形状（updater 只传
+// 绝对 URL 字符串；net.fetch 的 init 就是标准 RequestInit）。
+const electronNetFetch: typeof fetch = (input, init) => {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+  return net.fetch(url, init as RequestInit) as unknown as Promise<Response>
+}
+
 function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：黑屏定位）
   ipcMain.handle('startup-mark', (_e, phase: string) => {
     startupMark(`renderer:${phase}`)
@@ -1848,16 +1915,6 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     const response = await sendBridgeRequest('external_skills_status')
     if (!response.ok) return { ok: false, error: response.error ?? '检测外部 Skills 失败' }
     return { ok: true, status: response.data?.status }
-  })
-  // 办公组件状态（R08d）：设置页展示 + 「重新探测」。kit 缺失是正常结果（ok:true +
-  // available:false），由前端决定横幅/引导文案；只有 bridge 真的不可用才是 error。
-  ipcMain.handle('office-kit:status', async (_e, req: { refresh?: boolean } = {}) => {
-    const started = await ensureBridgeBin()
-    if (!started.ok || !started.bin) return { ok: false, error: started.error ?? 'bridge 不可用' }
-    if (!spawnBridge(started.bin)) return { ok: false, error: 'bridge 启动失败' }
-    const response = await sendBridgeRequest('office_kit_status', { refresh: req?.refresh === true })
-    if (!response.ok) return { ok: false, error: response.error ?? '读取办公组件状态失败' }
-    return { ok: true, kit: response.data?.kit }
   })
   ipcMain.handle('external-skills:import', async () => {
     const started = await ensureBridgeBin()
@@ -2221,6 +2278,64 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     app.quit()
     return { ok: true }
   })
+  // —— 应用自更新（2026-12-16）——
+  // 当前版本号：打开设置页先显示「当前版本 vX」，不必等到点检查更新。
+  ipcMain.handle('update:version', () => appVersion())
+  // 检查 → 下载 → 安装三步分开：用户在设置页先看到目标版本（确认），再下载，下载完再
+  // 点「重启并安装」。下载进度经 update:progress 事件回传（真字节数，不编百分比）。
+  ipcMain.handle('update:check', async (e) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'forbidden', error: '不受信任的调用来源', current: '' }
+    const res = await checkForUpdate(updateEnv())
+    lastUpdateCheck = res
+    return res
+  })
+  ipcMain.handle('update:download', async (e) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'forbidden', error: '不受信任的调用来源' }
+    const c = lastUpdateCheck
+    if (!c || !c.ok || !c.hasUpdate || !c.canInstall || !c.asset || !c.latest) {
+      return { ok: false, code: 'no_update', error: '没有可下载的更新，请先检查更新' }
+    }
+    const env = updateEnv()
+    const r = await downloadUpdate(env, c.asset, (p) => {
+      sendToRenderer('update:progress', p)
+    })
+    if (r.ok && r.path) {
+      downloadedUpdate = { path: r.path, version: c.latest }
+      cleanupStale(env, r.path)
+    }
+    return r
+  })
+  ipcMain.handle('update:install', async (e) => {
+    if (!isTrustedIpcSender(e)) return { ok: false, code: 'forbidden', error: '不受信任的调用来源' }
+    if (!downloadedUpdate) return { ok: false, code: 'not_downloaded', error: '更新包还没下载完成' }
+    const env = updateEnv()
+    const prep = await prepareInstall(env, {
+      zipPath: downloadedUpdate.path,
+      version: downloadedUpdate.version,
+      onProgress: (p) => {
+        sendToRenderer('update:progress', p)
+      },
+    })
+    // 只回 ok/错误（scriptPath / newAppPath / targetBundle 是主进程内部路径，不回给渲染层）
+    if (!prep.ok || !prep.scriptPath) return { ok: false, code: prep.code, error: prep.error }
+    const started = startInstall(env, prep.scriptPath)
+    if (!started.ok) return { ok: false, code: 'install_spawn_failed', error: started.error || '无法启动安装脚本' }
+    // 先让 IPC 结论送达（渲染层据此显示「正在重启并安装」），350ms 后再退出。
+    // allowQuit：跳过 before-quit 的脏文档确认 —— 更新重启不该被「未保存的编辑」拦住。
+    setTimeout(() => {
+      allowQuit = true
+      app.quit()
+    }, 350)
+    return { ok: true }
+  })
+  ipcMain.handle('update:open-release', async () => {
+    // 检查失败时 lastUpdateCheck 里没有 release（没有 htmlUrl）：退到仓库的 Releases
+    // 页面，让用户仍有一条可执行的手动下载路径，而不是死在「fetch failed」。
+    const url = String(lastUpdateCheck?.release?.htmlUrl || '') || releasesPageUrl(updateEnv())
+    if (!/^https:\/\/github\.com\//i.test(url)) return { ok: false, error: '没有可打开发布页' }
+    await shell.openExternal(url)
+    return { ok: true }
+  })
   // 下载安装 ego lite（Browser 引擎=ego 的引导，2026-09）：
   // 跑随包 skill 的 scripts/install.sh（下载 DMG → 装 /Applications → 去 quarantine → 启动）。
   // 输出实时回传（install 日志可能很长；ret 聚合尾部几行）。不阻塞主进程。
@@ -2569,19 +2684,10 @@ app.whenReady().then(() => {
   if (process.env.HAI_PLATFORM_NO_DAEMON !== '1') {
     setTimeout(() => { void ensureDaemon().catch(() => {}) }, 800)
   }
-  // 屏幕录制 SCK 预热（2026-09 Computer Use 截图排障）：macOS 14+ 截屏走
-  // ScreenCaptureKit 独立 TCC（kTCCServiceScreenCaptureKit）——screencapture 命令
-  // 与 desktopCapturer 都依赖它，系统设置「屏幕录制」只写旧服务。启动时调一次
-  // desktopCapturer.getSources 触发系统授权弹窗（用户允许后截图通道可用）。
-  // 幂等：已授权则无弹窗静默成功。
-  try {
-    const { desktopCapturer } = require('electron') as typeof import('electron')
-    desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 64, height: 64 } })
-      .then((sources) => {
-        if (sources.length > 0) console.log('[screen] SCK 预热成功（截图通道可用）')
-      })
-      .catch(() => { /* 未授权/拒绝：Computer Use 截图会返回权限引导 */ })
-  } catch { /* desktopCapturer 不可用（非 darwin）忽略 */ }
+  // 这里曾无条件调用 desktopCapturer.getSources() 做「屏幕录制 SCK 预热」（为已删除的
+  // Computer Use 截图）。但它会让 macOS 在每次启动都弹「屏幕录制」授权请求，而当前
+  // 产品已没有需要屏幕录制的功能 —— 不要再在启动路径触碰它。将来真需要截图时，再在
+  // 用户触发截图的那一刻请求权限。
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })

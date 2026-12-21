@@ -3,6 +3,8 @@
 // 只描述「UI 用到的那部分」：profile 在 Go 侧字段很多（工具策略/权限/预算），
 // 资料页用到的字段单独写，避免前端复制一份领域模型后与后端漂移。
 
+import type { CheckpointMediaRef } from '../store/checkpoint'
+
 export interface HubAvatar {
   kind?: string // emoji | image
   value?: string // emoji
@@ -71,6 +73,11 @@ export interface HubMessage {
   text?: string
   /** 旧消息没有这个字段（undefined 兼容）；只有人类发送时才带上。 */
   attachments?: HubAttachment[]
+  /**
+   * 智能体产出的媒体引用（Hub 时间线卡片，P3 2026-12-16；bridge 的
+   * agenthub.Message.Media）。只存引用（无字节），旧消息没有这个字段。
+   */
+  media?: CheckpointMediaRef[]
   created_at?: string
   round_id?: string
   context?: { trigger_seqs?: number[]; senders?: Array<{ agent_id?: string; name?: string }>; reason?: string }

@@ -38,9 +38,11 @@ Node 程序，可以只读这些本机文件。manifest 里**没有声明任何�
 ## 数据口径
 
 - **Token / 成本 / 模型**：`~/.go-code/metrics.jsonl`，bridge 每次 LLM 调用落一行。
-  - `Input` 是否含缓存读写由 `InputSemantics` 判定：inclusive（OpenAI）直接用；exclusive
-    （Anthropic，`protocol:anthropic` / `annotation:exclusive`）总输入 = Input + CacheRead +
-    CacheWrite。计费 Token = 总输入 + Output。
+  - `Input` 已是总输入（`core.Usage` 契约：Anthropic 协议由 provider 层把 `CacheRead` /
+    `CacheWrite` 加进 `Input`；`InputSemantics` 只是判定来源标记，汇总时**不再相加**）。
+    计费 Token = `Input + Output`，缓存命中 = `CacheRead / Input`。防御历史坏行：若
+    `CacheRead + CacheWrite > Input`（曾把 Anthropic 端点误标成「已含缓存」），按
+    `Input + CacheRead + CacheWrite` 补回总输入，否则命中率会超过 100%。
   - 成本有两个数：`Usage.Cost.Total` 是**实收**（µUSD，订阅/额度端点恒 0 是正确结论），
     `Usage.Cost.ListTotal` 是**清单价**（按价目表应付）。展示口径与状态栏一致：
     实收 > 0 显示实收，实收为 0 显示清单价，差额写在 KPI 副行 —— 只读 Total 会让
@@ -103,8 +105,10 @@ cd desktop/vendor/builtin-surfaces/context-insights && node --test server.test.m
 入口在右栏 `＋ → 面板插件` → 「上下文洞察 / 排行榜」。
 **不需要**先手动起 server：第一次打开标签时宿主会探活，没起才 spawn；关标签不杀服务。
 
-> 从 Finder 启动应用时 `PATH` 里可能没有 `node`；把 `surface.json` 的
-> `web.start.command` 改成 `which node` 的绝对路径（例如 `/opt/homebrew/bin/node`）。
+> 从 Finder 启动应用时宿主进程的 `PATH` 是 launchd 最小集合；宿主在 spawn 插件服务前
+> 会按 `node-path.ts` 的常见安装位置（Homebrew / nvm / fnm / volta / mise 等）把探测到的
+> `node` 目录前插到服务 `PATH`。若 node 装在未覆盖的自定义位置，可在 `surface.json` 里把
+> `web.start.command` 写成 `which node` 的绝对路径（例如 `/opt/homebrew/bin/node`）。
 
 ## 设置
 

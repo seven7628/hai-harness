@@ -148,7 +148,7 @@ func TestUIInspectReturnsSectionAndAlias(t *testing.T) {
 	}
 }
 
-// ---- 无条件注册（与 office 的「kit 不可用就不注册」正好相反）----
+// ---- 无条件注册 ----
 
 func TestRegisterUIToolsIsUnconditional(t *testing.T) {
 	m, _ := testManager(t)

@@ -10,6 +10,7 @@ import AgentSigil from './AgentSigil'
 import { AgentMessage, UserMessage } from './ConversationMessage'
 import TaskResultCard from './TaskResultCard'
 import HubAttachments from './HubAttachments'
+import HubMedia from './HubMedia'
 import TurnContextLine from './TurnContextLine'
 import { formatClockTime } from './conversation'
 import { ALL_MENTION_ID, linkifyMentions, type MentionAgent } from './mentions'
@@ -299,6 +300,8 @@ export function GroupBubble({
       />
       {/* agent 消息目前不带附件，但后端将来若回传（图片/文件）也要能显示，不能崩。 */}
       <HubAttachments attachments={msg.attachments} />
+      {/* 本轮产出的媒体（image_gen / hosted image_generation）：Hub 时间线卡片。 */}
+      <HubMedia media={msg.media} />
     </AgentMessage>
   )
 }

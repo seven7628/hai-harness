@@ -78,24 +78,6 @@ export interface ExternalSkillsStatus {
   enabled: boolean
   sources: ExternalSkillSource[]
 }
-// 与 src/transport/types.ts 的 OfficeKitStatus 同构（两处都得写：preload 不能 import renderer 代码）。
-export interface OfficeKitStatus {
-  available: boolean
-  state: 'ok' | 'missing' | 'invalid'
-  source?: 'system' | 'kit'
-  bin?: string
-  root?: string
-  version?: string
-  platform: string
-  sizeBytes: number
-  license?: string
-  licenseUrl?: string
-  sourceUrl?: string
-  reason?: string
-  errors?: string[]
-  platforms: { id: string; os: string; arch: string; supply: 'kit' | 'system'; sizeBytes: number; license: string; note?: string }[]
-  pinnedVersion: string
-}
 export interface ExternalSkillsStatusResult {
   ok: boolean
   status?: ExternalSkillsStatus
@@ -109,6 +91,50 @@ export interface ExternalSkillImport {
 export interface ExternalSkillsImportResult {
   status: ExternalSkillsStatus
   imported: ExternalSkillImport[]
+}
+
+/** 应用自更新（2026-12-16）：与 electron/updater.ts / src/transport/types.ts 的 UpdateCheckResult 同构。 */
+export interface UpdateReleaseInfoWire {
+  version: string
+  tag: string
+  name?: string
+  notes?: string
+  publishedAt?: string
+  htmlUrl?: string
+}
+export interface UpdateAssetWire {
+  name: string
+  size: number
+  url: string
+  sha256?: string
+}
+export interface UpdateCheckResultWire {
+  ok: boolean
+  code?: string
+  error?: string
+  current: string
+  latest?: string
+  hasUpdate?: boolean
+  releaseBehind?: boolean
+  release?: UpdateReleaseInfoWire
+  asset?: UpdateAssetWire
+  canInstall?: boolean
+  installBlock?: 'dev_build' | 'unsupported_platform' | 'missing_asset'
+  installBlockDetail?: string
+}
+export interface UpdateOpResultWire {
+  ok: boolean
+  code?: string
+  error?: string
+  path?: string
+  size?: number
+  sha256?: string
+}
+export interface UpdateProgressWire {
+  phase: 'downloading' | 'verifying' | 'extracting' | 'installing'
+  received?: number
+  total?: number
+  pct?: number
 }
 
 // 文件树写操作的统一回复形状（与 electron/fs-ops.ts 的 FsOpResult 同构）。
@@ -199,14 +225,23 @@ const api = {
   inputHistoryForget: (p: { prefix: string; subtree?: boolean }) => ipcRenderer.invoke('input-history:forget', p) as Promise<{ ok: boolean; error?: string }>,
   sttTranscribe: (p: { audio: ArrayBuffer; mimeType: string }) => ipcRenderer.invoke('stt:transcribe', p) as Promise<{ ok: boolean; text?: string; error?: string }>,
   externalSkillsStatus: () => ipcRenderer.invoke('external-skills:status') as Promise<ExternalSkillsStatusResult>,
-  // 办公组件（LibreOffice kit，R08d）：状态查询 + 重新探测。kit 缺失时 available=false 是
-  // **正常结果**（前端据此出横幅），不是 IPC 错误。
-  officeKit: (req?: { refresh?: boolean }) => ipcRenderer.invoke('office-kit:status', req ?? {}) as Promise<{ ok: boolean; kit?: OfficeKitStatus; error?: string }>,
   importExternalSkills: () => ipcRenderer.invoke('external-skills:import') as Promise<{ ok: boolean; result?: ExternalSkillsImportResult; error?: string }>,
   pickApp: () => ipcRenderer.invoke('app:pick') as Promise<{ name: string; bundleId?: string } | null>,
   egoInstall: () => ipcRenderer.invoke('ego:install') as Promise<{ ok: boolean; error?: string }>,
   // 启动已安装的 ego lite（已装未运行时用；open -a，无需 TCC 授权）
   egoLaunch: () => ipcRenderer.invoke('ego:launch') as Promise<{ ok: boolean; error?: string }>,
+  // 应用自更新（2026-12-16）：检查 → 下载 → 安装三步；进度经 onUpdateProgress 事件回传。
+  // 三条都只做转发 —— 版本比较、校验和、换包脚本全在 electron/updater.ts（纯 Node、有单测）。
+  updateVersion: () => ipcRenderer.invoke('update:version') as Promise<string>,
+  updateCheck: () => ipcRenderer.invoke('update:check') as Promise<UpdateCheckResultWire>,
+  updateDownload: () => ipcRenderer.invoke('update:download') as Promise<UpdateOpResultWire>,
+  updateInstall: () => ipcRenderer.invoke('update:install') as Promise<UpdateOpResultWire>,
+  updateOpenRelease: () => ipcRenderer.invoke('update:open-release') as Promise<{ ok: boolean; error?: string }>,
+  onUpdateProgress: (cb: (p: UpdateProgressWire) => void) => {
+    const listener = (_e: unknown, p: UpdateProgressWire) => cb(p)
+    ipcRenderer.on('update:progress', listener)
+    return () => ipcRenderer.removeListener('update:progress', listener)
+  },
   providerSave: (p: { provider: string; active?: string; base_url?: string; label?: string; protocol?: string; models?: Record<string, number>; max_tokens?: Record<string, number>; input_types?: Record<string, string[]>; openai_compat?: { minimal?: boolean; base_path?: string; reasoning_effort?: boolean; max_completion_tokens?: boolean; stream_usage?: boolean; tools?: boolean }; auth_type?: 'api_key' | 'oauth'; usage_input_includes_cache?: boolean | null; cache_ttl_1h?: boolean | null; api_key?: string | null }) =>
     ipcRenderer.invoke('provider:save', p) as Promise<{ ok: boolean; hasKey?: boolean; error?: string }>,
   providerRemove: (provider: string) => ipcRenderer.invoke('provider:remove', provider) as Promise<{ ok: boolean; error?: string }>,
@@ -441,8 +476,13 @@ export interface HostApi {
   inputHistoryForget: (p: { prefix: string; subtree?: boolean }) => Promise<{ ok: boolean; error?: string }>
   sttTranscribe: (p: { audio: ArrayBuffer; mimeType: string }) => Promise<{ ok: boolean; text?: string; error?: string }>
   externalSkillsStatus: () => Promise<ExternalSkillsStatusResult>
-  officeKit: (req?: { refresh?: boolean }) => Promise<{ ok: boolean; kit?: OfficeKitStatus; error?: string }>
   importExternalSkills: () => Promise<{ ok: boolean; result?: ExternalSkillsImportResult; error?: string }>
+  updateVersion: () => Promise<string>
+  updateCheck: () => Promise<UpdateCheckResultWire>
+  updateDownload: () => Promise<UpdateOpResultWire>
+  updateInstall: () => Promise<UpdateOpResultWire>
+  updateOpenRelease: () => Promise<{ ok: boolean; error?: string }>
+  onUpdateProgress: (cb: (p: UpdateProgressWire) => void) => () => void
   pickApp: () => Promise<{ name: string; bundleId?: string } | null>
   providerSave: (p: { provider: string; active?: string; base_url?: string; label?: string; protocol?: string; models?: Record<string, number>; max_tokens?: Record<string, number>; input_types?: Record<string, string[]>; openai_compat?: { minimal?: boolean; base_path?: string; reasoning_effort?: boolean; max_completion_tokens?: boolean; stream_usage?: boolean; tools?: boolean }; auth_type?: 'api_key' | 'oauth'; usage_input_includes_cache?: boolean | null; cache_ttl_1h?: boolean | null; api_key?: string | null }) => Promise<{ ok: boolean; hasKey?: boolean; error?: string }>
   providerKeyStatus: (provider: string) => Promise<boolean>

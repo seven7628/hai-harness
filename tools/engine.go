@@ -29,6 +29,14 @@ const (
 	defaultMaxImageBytes = 3 << 20
 	// defaultMaxResultImages 单次工具结果携带图片数量上限（防一屏截图/整目录读图刷爆上下文）。
 	defaultMaxResultImages = 4
+
+	// defaultMaxMediaBytes 单个媒体资产的上限（按 MediaRef.Bytes 计；与 media.MaxAssetBytes
+	// 同源：4K PNG 约 10-20MB，32MB 留足余量）。媒体块只有引用、没有 data URL，闸门按 ref
+	// 登记的原始字节判。
+	defaultMaxMediaBytes = 32 << 20
+	// defaultMaxResultMedia 单次工具结果携带媒体数量上限（与图片同口径；image_gen 的 n 默认 1，
+	// 模型要 4 张也放得下）。
+	defaultMaxResultMedia = 4
 )
 
 // toolStuckTimeout 取消后等待工具退出的硬上限：工具忽略 ctx 时不再无限等待
@@ -55,6 +63,11 @@ type Engine struct {
 	// 图片闸门（ToolImageProvider 产出经此过滤；0 = 不限）。
 	maxImageBytes int // 单张图片 data URL 上限（默认 3MB ≈ 2.2MB 原始字节，视觉模型足够）
 	maxImages     int // 单次工具结果图片数量上限（默认 4）
+
+	// 媒体闸门（MediaSink 产出经此过滤；0 = 不限）。与图片闸门**各自独立**：
+	// 媒体块只有 MediaRef（字节在 media.Store），按 ref.Bytes 判体积，不进 data URL 预算。
+	maxMediaBytes int // 单个媒体资产上限（默认 32MB，与 media.MaxAssetBytes 同源）
+	maxMediaCount int // 单次工具结果媒体数量上限（默认 4）
 
 	// taskAlphabet/taskIDPrefix 工具任务 id 生成（tooltask-<8位随机>；事件/占位结果/
 	// 前端关联同源）。随机 id 与 subagent 侧 newTaskID 同设计（registry.go taskIDAlphabet）：
@@ -167,6 +180,17 @@ func WithMaxResultImages(n int) Option {
 	return func(e *Engine) { e.maxImages = n }
 }
 
+// WithMaxMediaBytes 设置单个媒体资产的上限（默认 32MiB，0 = 不限）。
+// 超限媒体不进结果块（结果文本附明示说明，模型可见后改参数重试）。
+func WithMaxMediaBytes(n int) Option {
+	return func(e *Engine) { e.maxMediaBytes = n }
+}
+
+// WithMaxResultMedia 设置单次工具结果携带媒体的数量上限（默认 4，0 = 不限）。
+func WithMaxResultMedia(n int) Option {
+	return func(e *Engine) { e.maxMediaCount = n }
+}
+
 func NewToolEngine(opts ...Option) *Engine {
 	e := &Engine{
 		tools:             make(map[string]Tool),
@@ -177,6 +201,8 @@ func NewToolEngine(opts ...Option) *Engine {
 		toolTimeout:       defaultToolTimeout,
 		maxImageBytes:     defaultMaxImageBytes,
 		maxImages:         defaultMaxResultImages,
+		maxMediaBytes:     defaultMaxMediaBytes,
+		maxMediaCount:     defaultMaxResultMedia,
 	}
 	for _, o := range opts {
 		o(e)
@@ -1407,6 +1433,9 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 	// 图片收集槽：每次调用独立（放 ctx）——并行批不得共享暂存，否则结果会张冠李戴
 	//（见 tools.ImageSink 注释）。工具经 ImageSinkFrom(ctx).Add(...) 报告图片。
 	sink := &ImageSink{}
+	// 媒体收集槽：同为每次调用独立放 ctx。工具经 MediaSinkFrom(ctx).Add(...) 报告
+	// 带 MediaRef 的媒体块（image_gen 等）—— 与 ImageSink 的内联 data URL 图片分开两槽。
+	mediaSink := &MediaSink{}
 	// 命令执行结局收集槽：同为「每次调用独立放 ctx」范式（ExecSink）——命令类工具
 	// （bash 等）在 Call 内上报退出码/超时，引擎据此把「失败/超时」升级为结构化信号，
 	// 而 **Call 仍返回 nil error**（否则下面 err != nil 分支会丢弃整个 out，非目标 1）。
@@ -1418,7 +1447,7 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 	// 当前调用的 tooltask-* id 注入工具 ctx：bash 起常驻进程时据此发 TaskPromoted/
 	// TaskEnd（让进程在会话里成为可见任务）。嵌套调用不经 execute ⇒ 拿不到这个 id。
 	ctx = events.WithCallTaskID(ctx, taskID)
-	out, err := callTool(tool, WithDiffSink(WithExecSink(WithImageSink(WithStructuredSink(ctx, structuredSink), sink), execSink), diffSink), call)
+	out, err := callTool(tool, WithMediaSink(WithDiffSink(WithExecSink(WithImageSink(WithStructuredSink(ctx, structuredSink), sink), execSink), diffSink), mediaSink), call)
 	if err != nil {
 		return e.finish(ctx, handler, call, finishInput{result: err.Error(), isErr: true})
 	}
@@ -1530,12 +1559,14 @@ func (e *Engine) execute(ctx context.Context, call core.ToolCall, handler events
 		text = e.truncateTo(out, call.Id, limit)
 	}
 	text, images := e.limitImages(text, sink)
+	text, mediaBlocks := e.limitMedia(text, mediaSink)
 	return e.finish(ctx, handler, call, finishInput{
 		result:     text,
 		isErr:      isErr,
 		usage:      usage,
 		diff:       diff,
 		images:     images,
+		media:      mediaBlocks,
 		exec:       execStatus,
 		structured: structured,
 	})
@@ -1577,6 +1608,41 @@ func (e *Engine) limitImages(text string, sink *ImageSink) (string, []core.Conte
 	return text + note, kept
 }
 
+// limitMedia 取本次调用收集的媒体块并做体积/数量闸门（tools.MediaSink）。
+// 与 limitImages 同一条纪律：被丢弃的写进结果文本（模型知道有产出但拿不到），
+// 不静默。
+//
+// 字节按 MediaRef.Bytes 判（块里没有 data URL —— 字节在 media.Store 里）。
+// 没有 Ref 的块不进这个槽（MediaSink.Add 已过滤）。
+func (e *Engine) limitMedia(text string, sink *MediaSink) (string, []core.Content) {
+	blocks := sink.Media()
+	if len(blocks) == 0 {
+		return text, nil
+	}
+	kept := make([]core.Content, 0, len(blocks))
+	dropped := 0
+	for _, c := range blocks {
+		if e.maxMediaCount > 0 && len(kept) >= e.maxMediaCount {
+			dropped++
+			continue
+		}
+		if c.Ref != nil && e.maxMediaBytes > 0 && c.Ref.Bytes > int64(e.maxMediaBytes) {
+			dropped++
+			continue
+		}
+		kept = append(kept, c)
+	}
+	if dropped == 0 {
+		return text, kept
+	}
+	note := fmt.Sprintf("\n\n[%d media item(s) omitted: exceeds the per-item or per-result size/count limit (max %s/item, %d media/result)]",
+		dropped, humanBytes(e.maxMediaBytes), e.maxMediaCount)
+	if len(kept) == 0 {
+		return text + note, nil
+	}
+	return text + note, kept
+}
+
 // humanBytes 人类可读字节数（错误提示用）。
 func humanBytes(n int) string {
 	switch {
@@ -1609,6 +1675,7 @@ type finishInput struct {
 	usage      core.Usage
 	diff       *core.FileDiff
 	images     []core.Content   // 图片类工具产出的内容块（ToolImageProvider）
+	media      []core.Content   // 媒体类工具产出的引用块（MediaSink；带 MediaRef，无字节）
 	exec       *core.ExecStatus // 命令类工具的执行结局（ExecSink 旁路；nil = 不适用/未采集）
 	structured []byte           // 结构化结果原文（OutputSchemaProvider；nil = 无）
 }
@@ -1652,7 +1719,7 @@ func (e *Engine) finish(ctx context.Context, handler events.EventHandler, call c
 			rec.MarkTodoWrite()
 		}
 	}
-	r := core.ToolResult{Id: call.Id, Result: in.result, IsError: in.isErr, Usage: in.usage, Blocks: buildResultBlocks(in.result, in.images), Exec: in.exec, NestedCalls: nested, Structured: in.structured}
+	r := core.ToolResult{Id: call.Id, Result: in.result, IsError: in.isErr, Usage: in.usage, Blocks: buildResultBlocks(in.result, in.images, in.media), Exec: in.exec, NestedCalls: nested, Structured: in.structured}
 	if hostOps != nil {
 		r.HostOps = *hostOps
 	}
@@ -1722,6 +1789,7 @@ func (e *Engine) finish(ctx context.Context, handler events.EventHandler, call c
 			Recovery:     errorRecovery(r.ToolError),
 			Diff:         in.diff,
 			Images:       in.images,
+			Media:        in.media,
 			Usage:        &r.Usage,
 			Exec:         in.exec,
 			ParentCallId: call.ParentCallId,
@@ -1736,17 +1804,19 @@ func (e *Engine) finish(ctx context.Context, handler events.EventHandler, call c
 	return r
 }
 
-// buildResultBlocks 组装结果的完整内容块：文本块（结果文本）+ 图片块。
-// 无图片 → nil（保持 Result 单文本语义，ToolResult.Blocks 空 = 纯文本，向后兼容）。
-func buildResultBlocks(text string, images []core.Content) []core.Content {
-	if len(images) == 0 {
+// buildResultBlocks 组装结果的完整内容块：文本块（结果文本）+ 图片块 + 媒体块。
+// 无图片也无媒体 → nil（保持 Result 单文本语义，ToolResult.Blocks 空 = 纯文本，向后兼容）。
+// 媒体块排在图片之后：文本投影（Result）只取文本，UI 按块顺序渲染。
+func buildResultBlocks(text string, images []core.Content, media []core.Content) []core.Content {
+	if len(images) == 0 && len(media) == 0 {
 		return nil
 	}
-	blocks := make([]core.Content, 0, len(images)+1)
+	blocks := make([]core.Content, 0, len(images)+len(media)+1)
 	if text != "" {
 		blocks = append(blocks, core.Content{Type: core.ContentTypeText, Content: text})
 	}
-	return append(blocks, images...)
+	blocks = append(blocks, images...)
+	return append(blocks, media...)
 }
 
 // runOf 取工具事件所属 run（事件自包含：主/子 agent 并发工具归属）。

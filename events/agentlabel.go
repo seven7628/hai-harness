@@ -79,6 +79,13 @@ func StampAgentTaskID(ev Event, id string) {
 		e.AgentTaskId = id
 	case *ReasoningChunk:
 		e.AgentTaskId = id
+	// —— run-scoped：媒体输出（2026-12-10）——
+	case *MediaStart:
+		e.AgentTaskId = id
+	case *MediaPreview:
+		e.AgentTaskId = id
+	case *MediaEnd:
+		e.AgentTaskId = id
 	// —— run-scoped：工具 ——
 	case *ToolStart:
 		e.AgentTaskId = id

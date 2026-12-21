@@ -322,6 +322,14 @@ func (r *Registry) ApplyUsageCost(provider, model string, u *core.Usage, up *Ups
 	if u == nil {
 		return
 	}
+	// 总输入归一（历史坏行防御）：显式标注「已含缓存」/形状自报却把未命中段写进
+	// Input 时，会出现 CacheRead+CacheWrite > Input —— 不可能小于缓存部分。按
+	// EffectiveInput 把缓存补回并把 TotalTokens 对齐；正常记录无变化（幂等）。
+	// 放在最前面：上游自报费用的早退路径也要带着修正后的 Input 进入事件/指标/视图。
+	if eff := u.EffectiveInput(); eff != u.Input {
+		u.Input = eff
+		u.TotalTokens = u.Input + u.Output
+	}
 	if micro, ok := up.CostMicro(); ok {
 		// 只填 Total：上游报的是「这一笔一共扣了多少」，多数不给维度拆分，
 		// 按价表反推四段等于用估算冒充实收（见 core.CostSourceUpstream 注释）。

@@ -3400,6 +3400,8 @@ button.hub-context-chip:focus-visible { outline: 2px solid var(--accent-border);
 
 /* 消息气泡里的附件：与正文保持 6px 间距，图片最多 4 张（再多给 +N）。 */
 .hub-demo .hub-msg-attach { margin-top: 6px; max-width: 100%; min-width: 0; }
+/* Hub 时间线媒体卡片（P3）：与主对话页共用 MediaCard 的只读形态，只留间距。 */
+.hub-demo .hub-media { margin-top: 6px; max-width: 100%; min-width: 0; }
 .hub-demo .hub-msg-imgs {
   display: flex;
   flex-wrap: wrap;

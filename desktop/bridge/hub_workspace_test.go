@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/seven7628/hai-harness/agenthub"
+	"github.com/seven7628/hai-harness/agents"
 	"github.com/seven7628/hai-harness/core"
 )
 
@@ -678,6 +679,14 @@ func TestHubDispatchAttachments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 本用例只验 Dispatch 构造的消息块，不需要真跑模型。给会话装一个门闩式
+	// fake：第一轮开流后一直阻塞在 Stream 里，runLoop 不会结束去抢下一批输入，
+	// 后两次 Dispatch 的消息才能稳定留在 inbox 里被断言（否则 runLoop 会瞬间
+	// drain 掉它们，测试跟 goroutine 赛跑）。
+	fake := newConvProvider("收到")
+	release := releaseOnce(fake.gated())
+	defer release()
+	bs.s.SetLoop(agents.NewAgentLoop(agents.WithProvider(fake)))
 	ops := newHubWorkspaceOps(m)
 	ctx := context.Background()
 	pngPath := filepath.Join(wsPath, "shot.png")
@@ -701,7 +710,19 @@ func TestHubDispatchAttachments(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("image-only dispatch: %v", err)
 	}
-	msg := lastMessage()
+	// 第一条消息已被 runLoop 消费进首轮请求：从 fake 的请求里核对它。
+	fake.waitStarted(t)
+	req := fake.lastRequest()
+	if req == nil {
+		t.Fatal("fake provider 没收到首轮请求")
+	}
+	var msg core.Message
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == core.User {
+			msg = req.Messages[i]
+			break
+		}
+	}
 	if len(msg.Content) != 2 || msg.Content[0].Type != core.ContentTypeText || msg.Content[0].Content != hubImageOnlyText {
 		t.Fatalf("image-only content = %+v", msg.Content)
 	}

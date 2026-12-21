@@ -26,6 +26,7 @@ type jsonModel struct {
 	ContextWindow            int64             `json:"context_window"`
 	MaxTokens                int64             `json:"max_tokens"`
 	Input                    []string          `json:"input"`
+	Output                   []string          `json:"output,omitempty"`
 	MaxTokensField           string            `json:"max_tokens_field,omitempty"`
 	Reasoning                *bool             `json:"reasoning,omitempty"`
 	ThinkingFormat           string            `json:"thinking_format,omitempty"`
@@ -158,6 +159,9 @@ func jsonModelToInfo(prov string, jm jsonModel) ModelInfo {
 	if len(jm.Input) == 0 {
 		info.Inputs = []string{"text"}
 	}
+	// Output 缺省 = 不知道（nil），**不要**兜底成 ["text"]：那会把「没声明」
+	// 说成「明确只出文本」，生图入口就永远不出现了（且用户无从发现）。
+	info.Outputs = jm.Output
 	if info.MaxTokensField == "" {
 		info.MaxTokensField = "max_completion_tokens"
 	}
@@ -223,6 +227,7 @@ func builtinModelsFromJSON() map[string]ModelInfo {
 			for _, info := range list {
 				info.Provider = prov
 				info.SupportsImage = supportsImageOf(info.Inputs)
+				info.SupportsImageOutput = supportsImageOutputOf(info.Outputs)
 				out[prov+"\x00"+info.ID] = info
 			}
 		}

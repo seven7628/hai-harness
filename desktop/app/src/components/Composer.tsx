@@ -451,6 +451,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     deepseek: t('composer.providerDisplay.deepseek'), openai: t('composer.providerDisplay.openai'), opencode: t('composer.providerDisplay.opencode'), kimi: t('composer.providerDisplay.kimi'), zhipu: t('composer.providerDisplay.zhipu'),
     anthropic: 'Anthropic', groq: 'Groq', xai: 'xAI (Grok)', mistral: 'Mistral', minimax: 'MiniMax',
     'minimax-token-plan': 'MiniMax Token Plan',
+    google: 'Google',
     qwen: t('composer.providerDisplay.qwen'), xiaomi: t('composer.providerDisplay.xiaomi'), together: t('composer.providerDisplay.together'), fireworks: t('composer.providerDisplay.fireworks'),
     cerebras: 'Cerebras', baseten: 'Baseten', nvidia: 'NVIDIA NIM', huggingface: 'Hugging Face', openrouter: 'OpenRouter',
     opendesign: 'OpenDesign',
@@ -602,6 +603,41 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     // widgetReply，而它一被消费就被清空，所以加 draftKey 不会造成重复注入。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [widgetReply, clearWidgetReply, draftKey])
+
+  // 图像卡片「用这张图继续改」→ 草稿（P2 图生图，2026-12-16）：图片进附件区 +
+  // 预填一句「用这张图继续改：」让人补完指令再发（绝不自动发送）。
+  // 与 widgetReply 同一形态：一次性信号，消费后立刻 clear；写的是**当前** draftKey。
+  const composerInject = useAppStore((s) => s.composerInject)
+  const clearComposerInject = useAppStore((s) => s.clearComposerInject)
+  useEffect(() => {
+    if (!composerInject) return
+    const { images, text: injectText } = composerInject
+    clearComposerInject()
+    if (images.length) {
+      setDraftAttachments((drafts) => {
+        const cur = drafts[draftKey] ?? NO_ATTACHMENTS
+        const next = [...cur]
+        for (const img of images) {
+          if (next.some((x) => x.type === 'image' && x.content === img.content)) continue
+          if (next.length >= MAX_IMAGE_ATTACHMENTS) break
+          next.push(img)
+        }
+        if (next.length === cur.length) return drafts
+        return { ...drafts, [draftKey]: next }
+      })
+    }
+    if (injectText) {
+      setText((prev) => (prev.includes(injectText) ? prev : prev + (prev && !/\s$/.test(prev) ? ' ' : '') + injectText))
+    }
+    requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(el.value.length, el.value.length)
+    })
+    // draftKey 必须进依赖（同 widgetReply：setText / setDraftAttachments 写的是渲染时捕获的键）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [composerInject, clearComposerInject, draftKey])
 
   // 插件面板的引用 → 当前草稿（09-agent-bridge §6.2，D7：**只插草稿，绝不自动发送**）。
   //

@@ -542,8 +542,13 @@ func (m *manager) finishHubReply(bs *bridgeSession, spec *hubSessionSpec, ae *ev
 	if spec == nil || ae == nil {
 		return
 	}
+	// 本轮根 run 产出的媒体（Hub 时间线卡片，P3）：从会话收集槽一次取走，挂到回复消息。
+	var media []core.MediaRef
+	if bs != nil {
+		media = bs.takeHubRunMedia()
+	}
 	if spec.Scope.Kind != agenthub.ScopeGroup {
-		m.appendHubReply(spec, ae.Content, segs)
+		m.appendHubReply(spec, ae.Content, segs, media...)
 		return
 	}
 	wake := bs.hubGroupWake
@@ -572,7 +577,7 @@ func (m *manager) finishHubReply(bs *bridgeSession, spec *hubSessionSpec, ae *ev
 		// 回推触发的 run：落一条不路由的群气泡（Sender = 发起者，round = nil）。
 		// 其余无 wake 的 run（普通 API 调用、群任务批次）保持静默：不往群里写空气泡。
 		if taskResult != "" {
-			m.finishHubTaskResultReply(spec, ae, segs)
+			m.finishHubTaskResultReply(spec, ae, segs, media...)
 		}
 		return
 	}
@@ -608,7 +613,7 @@ func (m *manager) finishHubReply(bs *bridgeSession, spec *hubSessionSpec, ae *ev
 		m.advanceHubGroupCursor(wake.GroupID, spec.Agent.ID, wake.TriggerSeq)
 		return
 	}
-	m.finishHubRound(spec, wake, ae.Content, segs)
+	m.finishHubRound(spec, wake, ae.Content, segs, media...)
 }
 
 // finishHubTaskResultReply 把「Hub 任务结果回推唤起」的群 run 正文落成发起者的
@@ -622,7 +627,7 @@ func (m *manager) finishHubReply(bs *bridgeSession, spec *hubSessionSpec, ae *ev
 // 落账口径与群 final 一致：非空段各一条，全空回退 AgentEnd.Content。
 // 空正文 = 模型选择不输出 → 一条都不写（只留结果卡，不造空气泡）；
 // 被中断/失败/护栏截断的 run → 不写半截总结（FinishReason != stop）。
-func (m *manager) finishHubTaskResultReply(spec *hubSessionSpec, ae *events.AgentEnd, segs []hubSegment) {
+func (m *manager) finishHubTaskResultReply(spec *hubSessionSpec, ae *events.AgentEnd, segs []hubSegment, media ...core.MediaRef) {
 	if m == nil || spec == nil || ae == nil {
 		return
 	}
@@ -635,8 +640,11 @@ func (m *manager) finishHubTaskResultReply(spec *hubSessionSpec, ae *events.Agen
 			texts = []hubSegment{{text: text}}
 		}
 	}
-	if len(texts) == 0 {
+	if len(texts) == 0 && len(media) == 0 {
 		return
+	}
+	if len(texts) == 0 {
+		texts = []hubSegment{{text: ""}}
 	}
 	st, err := m.hubStore()
 	if err != nil {
@@ -666,13 +674,26 @@ func (m *manager) finishHubTaskResultReply(spec *hubSessionSpec, ae *events.Agen
 		lastText = last.Text
 	}
 	for i, seg := range texts {
-		if i == len(texts)-1 && sameGroupReply(lastText, seg.text) {
+		last := i == len(texts)-1
+		if last && sameGroupReply(lastText, seg.text) {
+			// 与 group_say 重复：正文不重复写；但产出的媒体不能丢（单独一张卡）。
+			if len(media) > 0 {
+				w := agentGroupWrite{Text: "", MessageID: seg.messageID, SkipRoute: true, Media: media}
+				if _, _, _, err := m.appendAgentGroupMessageLocked(ctx, st, g, spec.Agent.ID, w); err != nil {
+					m.hubGroupSendMu.Unlock()
+					m.hubAlertf("group_reply_failed", "群回复落账失败：%v", err)
+					return
+				}
+			}
 			break
 		}
 		w := agentGroupWrite{
 			Text: seg.text, MessageID: seg.messageID,
 			// 不路由：这条气泡不对应任何 round，@ 不应唤醒任何人。
 			SkipRoute: true,
+		}
+		if last && len(media) > 0 {
+			w.Media = media
 		}
 		if _, _, _, err := m.appendAgentGroupMessageLocked(ctx, st, g, spec.Agent.ID, w); err != nil {
 			m.hubGroupSendMu.Unlock()
@@ -712,7 +733,7 @@ func hubFinishRoundBarrier(gid agenthub.GroupID) {
 	}
 }
 
-func (m *manager) finishHubRound(spec *hubSessionSpec, wake *agenthub.GroupWakeHeader, content string, segs []hubSegment) {
+func (m *manager) finishHubRound(spec *hubSessionSpec, wake *agenthub.GroupWakeHeader, content string, segs []hubSegment, media ...core.MediaRef) {
 	if spec == nil || wake == nil {
 		return
 	}
@@ -767,6 +788,11 @@ func (m *manager) finishHubRound(spec *hubSessionSpec, wake *agenthub.GroupWakeH
 			texts = []hubSegment{{messageID: wake.MessageID, text: text}}
 		}
 	}
+	// 纯媒体回复（只生成了图、没有正文）：仍落一条带 Media 的气泡（Hub 时间线
+	// 只渲染消息，不渲染会话事件 —— 不写就是图沉默消失）。
+	if len(texts) == 0 && len(media) > 0 {
+		texts = []hubSegment{{messageID: wake.MessageID, text: ""}}
+	}
 	if len(texts) == 0 {
 		// 纯工具轮/空回复：不写气泡，但这一轮已经处理过，推进游标。
 		if err := m.advanceGroupAgentCursor(ctx, st, wake.GroupID, spec.Agent.ID, wake.TriggerSeq); err != nil {
@@ -813,6 +839,18 @@ func (m *manager) finishHubRound(spec *hubSessionSpec, wake *agenthub.GroupWakeH
 		if last && sameGroupReply(dedupBase, seg.text) {
 			// 模型先 group_say 做了完整汇报，AgentEnd 的最后一段是同一段收尾，
 			// 不能再写一条重复气泡；本轮已处理，推进游标。
+			// 但本轮产出的媒体不能丢：落一条只有媒体卡的短气泡（不路由）。
+			if len(media) > 0 {
+				w := agentGroupWrite{
+					Text: "", RoundID: wake.RoundID, MessageID: seg.messageID,
+					SkipRoute: true, Context: turnCtx, Media: media,
+				}
+				if _, _, _, err := m.appendAgentGroupMessageLocked(ctx, st, g, spec.Agent.ID, w); err != nil {
+					m.hubGroupSendMu.Unlock()
+					m.hubAlertf("group_reply_failed", "群回复落账失败：%v", err)
+					return
+				}
+			}
 			break
 		}
 		w := agentGroupWrite{
@@ -821,6 +859,9 @@ func (m *manager) finishHubRound(spec *hubSessionSpec, wake *agenthub.GroupWakeH
 		}
 		if last {
 			w.Context = turnCtx
+			if len(media) > 0 {
+				w.Media = media
+			}
 		}
 		msg, routed, routeErr, err := m.appendAgentGroupMessageLocked(ctx, st, g, spec.Agent.ID, w)
 		if err != nil {
@@ -866,6 +907,9 @@ type agentGroupWrite struct {
 	// Context 是本轮回复的触发上下文（final 由 finishHubRound 从游标窗口算；
 	// group_say 暂不填）。只进 UI，不参与路由/唤醒。
 	Context *agenthub.TurnContext
+	// Media 这条落账消息附带的媒体引用（Hub 时间线卡片，P3：本轮产出的图挂在
+	// 最后一段 final 上；group_say 暂无媒体）。
+	Media []core.MediaRef
 }
 
 // appendAgentGroupMessageLocked 是 group_say / final 共用的「路由 + 落账」路径。
@@ -893,6 +937,7 @@ func (m *manager) appendAgentGroupMessageLocked(ctx context.Context, st agenthub
 		GroupID: g.ID, Kind: agenthub.KindText, ID: w.MessageID,
 		Sender: agenthub.Sender{Kind: agenthub.SenderAgent, AgentID: sender},
 		Text:   w.Text, RoundID: w.RoundID, Context: w.Context,
+		Media: w.Media,
 	}
 	if r != nil {
 		routed = r

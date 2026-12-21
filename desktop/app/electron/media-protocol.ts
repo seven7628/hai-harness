@@ -19,6 +19,7 @@
 // 生产入口是 handleMediaRequest()：主进程的 protocol.handle 只做「Request → 这里 → Response」
 // 的翻译，单测直接调它（00 §4.7：测试必须走生产入口，不许在测试里另建等价物）。
 import * as fs from 'node:fs'
+import * as os from 'node:os'
 import * as path from 'node:path'
 import { PassThrough, type Readable } from 'node:stream'
 import { isSensitiveFsPath } from './fs-guard'
@@ -68,6 +69,13 @@ export const MEDIA_MIMES: Record<string, string> = {
   opus: 'audio/ogg',
   flac: 'audio/flac',
   wma: 'audio/x-ms-wma',
+  // 图像（2026-12-10 图像输出）：模型生成的图落在 ~/.go-code/media/<sha>.<ext>，
+  // 渲染层用同一个 hai-media:// 通道取（不读成 data URL，不经过 fs:read-image 的 8MiB 上限）。
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
 }
 
 /** 扩展名（小写、不含点）。`foo` / `.gitignore` / `a/b.mp4/` 都要能给出正确答案。 */
@@ -84,6 +92,28 @@ export function isMediaExt(p: string): boolean {
 
 export function mimeOfMediaPath(p: string): string {
   return MEDIA_MIMES[extOfMediaPath(p)] ?? 'application/octet-stream'
+}
+
+// —— 第二受信根：~/.go-code/media（媒体库，2026-12-10 图像输出）——
+//
+// 生成物按内容寻址落在 ~/.go-code/media/<sha 前2位>/<sha>.<ext>，跨工作区存活、
+// 不属于任何工作区。所以协议多认这一根根（同样 realpath 后比较，同样的扩展名白名单）；
+// index.jsonl / index.lock 的扩展名不在白名单里，天然 403（不需要特判）。
+// 根目录不存在（还没生成过图）→ 返回 null，不报错。
+export function defaultMediaRoot(): string | null {
+  try {
+    const home = os.homedir()
+    if (!home) return null
+    return fs.realpathSync(path.join(home, '.go-code', 'media'))
+  } catch {
+    return null
+  }
+}
+
+export function insideDefaultMediaRoot(real: string): boolean {
+  const root = defaultMediaRoot()
+  if (!root) return false
+  return real === root || real.startsWith(root + path.sep)
 }
 
 // —— Range 解析（纯函数）——
@@ -221,9 +251,11 @@ export function resolveMediaPath(rawPathname: string): MediaPathResult {
   // `ws/x.mp4 -> ~/foo.json` 会过 abs 的白名单、realpath 成 .json —— 不重判就等于
   // 「白名单只管文件名不管内容」。
   if (!isMediaExt(real)) return { ok: false, status: 403, reason: '目标不是媒体文件（软链指向其它类型）' }
-  if (roots.length === 0) return { ok: false, status: 403, reason: '没有已登记的工作区' }
   const inside = roots.some((r) => real === r || real.startsWith(r + path.sep))
-  if (!inside) return { ok: false, status: 403, reason: '文件在工作区外' }
+  if (!inside && !insideDefaultMediaRoot(real)) {
+    if (roots.length === 0) return { ok: false, status: 403, reason: '没有已登记的工作区' }
+    return { ok: false, status: 403, reason: '文件在工作区外' }
+  }
   if (isSensitiveFsPath(real)) return { ok: false, status: 403, reason: '该路径受保护' }
   let st: fs.Stats
   try {
@@ -257,6 +289,23 @@ export function mediaUrlForFile(
   const raw = String(rawPath ?? '')
   const ws = String(workspace ?? '')
   if (!raw) return { ok: false, error: 'path 为空' }
+  // 媒体库第二根：~/.go-code/media 下的绝对路径不要求工作区（生成物不属于任何工作区）。
+  if (path.isAbsolute(raw)) {
+    const absMedia = path.resolve(raw)
+    if (isMediaExt(absMedia)) {
+      let realMedia: string
+      try {
+        realMedia = fs.realpathSync(absMedia)
+      } catch {
+        return { ok: false, error: `无法读取文件: ${absMedia}` }
+      }
+      if (!isMediaExt(realMedia)) return { ok: false, error: '目标不是媒体文件（软链指向其它类型）' }
+      if (isSensitiveFsPath(realMedia)) return { ok: false, error: '该路径受保护（含敏感凭据）' }
+      if (insideDefaultMediaRoot(realMedia)) {
+        return { ok: true, url: mediaUrlFor(realMedia), abs: realMedia }
+      }
+    }
+  }
   if (!ws || !path.isAbsolute(ws)) return { ok: false, error: 'workspace 为空' }
   // 信任判断在**登记根之前**：不是用户亲手打开过的工作区，连根都登记不上。
   let realWs: string

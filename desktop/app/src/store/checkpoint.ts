@@ -50,6 +50,29 @@ export interface CheckpointContent {
   mime_type?: string
 }
 
+// CheckpointMediaRef 媒体引用（对齐 Go 的 MediaRefView / core.MediaRef 投影）。
+export interface CheckpointMediaRef {
+  id: string
+  sha256: string
+  kind: string
+  mime: string
+  bytes?: number
+  width?: number
+  height?: number
+  alt: string
+  origin?: {
+    source: string
+    tool?: string
+    provider?: string
+    model?: string
+    prompt?: string
+    revised_prompt?: string
+    /** 图生图的原图 sha（P2）：重新生成时回填 reference。 */
+    reference?: string
+    params?: Record<string, string>
+  }
+}
+
 export interface CheckpointToolError {
   code?: string
   changed?: string
@@ -134,6 +157,18 @@ export interface CheckpointBlock {
   // 位置不是证据：恢复出来的视图里，正在写的那段正文已经不再是 streaming 了。
   after_run?: boolean
   images?: CheckpointContent[] // tool 结果图片（read_file 读图 / 截图）
+  // 媒体引用（2026-12-10 图像输出）。**没有路径**：sha 是身份，要 URL 时走
+  // bridge media_path + hai-media://。
+  media_ref?: CheckpointMediaRef
+  // media 块（kind='media'，模型产出的图像）
+  media_kind?: string
+  media_part?: number
+  media_preview_index?: number
+  media_preview_total?: number
+  media_error?: string
+  media_error_code?: string
+  // tool 块：ToolResponse.Media 的媒体引用列表
+  media?: CheckpointMediaRef[]
   model?: string
   run_id?: string
   request_id?: string
@@ -291,6 +326,9 @@ export interface CheckpointView {
   run_nodes: CheckpointRunNode[]
   turns: CheckpointTurn[]
   usage: CheckpointUsage
+  // usage_input_normalized：bridge 已按 EffectiveInput 口径迁移过历史坏行（新快照恒 true；
+  // 旧 record 恢复时桥会修正并置位）。renderer 只透传，不依赖它参与计算。
+  usage_input_normalized?: boolean
   cost_usd: number
   // list_cost_usd 会话累计**清单价**（按价目表应付）：订阅/额度端点实收恒 0，
   // 这个数才是「这些 token 值多少钱」。旧记录缺字段 → 与 cost_usd 相等。

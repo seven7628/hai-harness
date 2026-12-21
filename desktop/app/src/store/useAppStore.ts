@@ -3,11 +3,12 @@ import { getTransport } from '../transport'
 import type { RightLayout } from '../lib/layout'
 import type { PlatformSessionItem } from '../platform/types'
 import { afterDrag, collapse as layoutCollapse, expand as layoutExpand, normalizeLayout } from '../lib/layout'
-import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, OfficeKitStatus, HubConversationSettings, PluginSurfaceRef } from '../transport/types'
+import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, HubConversationSettings, PluginSurfaceRef } from '../transport/types'
+import { initialUpdateState, updateStateFromCheck, type UpdateState } from './update'
 import type { AnyEvent, BridgeCommand } from './events'
 // 运行位收敛诊断（BR-15）：只做有界记录，状态改写仍在 store
 import { recordRunSettle, type RunSettleSource } from './events'
-import type { CheckpointView, CheckpointNestedCall, CheckpointHostOps } from './checkpoint'
+import type { CheckpointView, CheckpointNestedCall, CheckpointHostOps, CheckpointMediaRef } from './checkpoint'
 import { shownCostDelta, shownCostFromCheckpoint } from './cost'
 import { TRACE_SPAN_TYPES } from './trace'
 // 导航丢弃判定与诊断 trace（FE-03）：stale（正常过期）/ inconsistent（身份不一致）
@@ -48,6 +49,7 @@ import {
   V8_HEAP_BUDGET_BYTES,
 } from './viewBudget'
 import { useHubStore } from '../hub/useHubStore'
+import { effectiveInput } from '../lib/cache'
 import { t as i18nT } from '../i18n'
 // 归属（owner）编码：信任/启用按归属隔离（FE 侧只做展示与回传，判定在 bridge）
 import { ownerValid } from '../lib/owner'
@@ -218,7 +220,7 @@ export interface ToastState {
 
 // 内置 provider 预设清单（对齐 SettingsModal BUILTIN_PROVIDERS；addProvider 判断
 // 是否该用 minimal compat 默认 —— 内置/preset 走官方完整能力，只有自定义走 minimal）。
-export const BUILTIN_PROVIDER_IDS = ['deepseek', 'openai', 'opencode', 'kimi', 'zhipu', 'anthropic', 'groq', 'xai', 'mistral', 'minimax', 'minimax-token-plan', 'qwen', 'xiaomi', 'together', 'fireworks', 'cerebras', 'baseten', 'nvidia', 'huggingface', 'openrouter', 'openai-codex', 'github-copilot', 'kimi-coding', 'opendesign']
+export const BUILTIN_PROVIDER_IDS = ['deepseek', 'openai', 'opencode', 'kimi', 'zhipu', 'anthropic', 'groq', 'xai', 'mistral', 'google', 'minimax', 'minimax-token-plan', 'qwen', 'xiaomi', 'together', 'fireworks', 'cerebras', 'baseten', 'nvidia', 'huggingface', 'openrouter', 'openai-codex', 'github-copilot', 'kimi-coding', 'opendesign']
 
 export interface GitStatus { is_repo: boolean; root?: string; branch?: string; head?: string; detached?: boolean; ahead: number; behind: number; staged: number; modified: number; untracked: number; conflicted: number; clean: boolean }
 export interface GitFile { path: string; status: string; staged: boolean; additions: number; deletions: number; diff?: string; changedAt?: number }
@@ -771,6 +773,11 @@ export interface QueuedContent {
   content: string // 文本，或图片的 URL / data URL
   mimeType?: string // image/jpeg, image/png
 }
+
+// 媒体引用：与 checkpoint 投影同一份形状（checkpoint.ts 的 CheckpointMediaRef）。
+// **没有路径**：路径会变（工作区移动 / 换机器），sha 才是身份；要 URL 时走
+// bridge 的 media_path 命令 + hai-media://（受信第二根 ~/.go-code/media）。
+export type MediaRefView = CheckpointMediaRef
 // 客户端暂存队列项（Q1 体验优化）：用户在 Agent 运行期间连发的消息先入本地暂存队列
 // （不立即推送到后端），LLM End（或空闲发送）时整队一次性 ask_batch 推送；每条消息 =
 // 一组内容块（普通文本 / 文本+图片），结构对齐服务端 Message.Content。
@@ -876,7 +883,7 @@ export type MsgBlock =
   | { kind: 'assistant'; id: number; text: string; streaming: boolean; model?: string; runId?: string; thinking: string; thinkMs?: number; ttftMs?: number; durMs?: number; agentDurMs?: number; agentEndTs?: number; thinkStart?: number; outputTokens?: number; reasoningTokens?: number; thinkingSummarized?: boolean; genMs?: number; ts?: number }
   // 工具块：nestedCalls = 编排型工具（codemode）脚本内的嵌套调用清单（外层结果自带，
   // 子调用**不生成**自己的工具块）；spillPath = 完整输出落盘路径（缺失时渲染层不显示该行）。
-  | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; status: 'running' | 'done'; taskId?: string; promoted?: boolean; process?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number }
+  | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; status: 'running' | 'done'; taskId?: string; promoted?: boolean; process?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number; media?: MediaRefView[] }
   // todos：该子 agent **自己**的待办清单（它是独立上下文，因此也是独立 TODO ——
   // 与会话级视图字段 SessionView.todos 互不相干，见 events.TodoSnapshot 的注释）。
   | { kind: 'agent'; id: number; runId: string; parentRunId?: string; parentTaskId?: string; label: string; status: AsyncTaskStatus; spawnedAt: number; taskId?: string; toolName?: string; ctxWindow?: number; durMs?: number; thinkMs?: number; usage: UsageAgg; items: AgentItem[]; todos?: TodoItem[]; itemsTrimmed?: number; historyOffset?: number; historyLoading?: boolean; historyError?: string; historyHasMore?: boolean; historyTotal?: number; taskResult?: string; taskError?: string; deliveredToMain?: boolean; retrying?: boolean; retryCount?: number; retryMax?: number; retryMessage?: string; compressing?: boolean; compressStartTs?: number; artifacts?: ArtifactItem[]; artifactsTruncated?: boolean; endKind?: string }
@@ -909,6 +916,14 @@ export type MsgBlock =
   // 本轮产出汇总（AgentEnd.Artifacts）：对话页尾部「本次产出」卡片。
   // 数据来自运行结束时的文件汇总（write_file/edit_file 落盘），不含文件内容。
   | { kind: 'artifacts'; id: number; runId?: string; items: ArtifactItem[]; truncated?: boolean }
+  // 模型产出的图像（2026-12-10）：一个 part 一块。生成中只有骨架/预览帧（previewDataUrl
+  // 只在内存里 —— 不落 checkpoint，见 Go view_reducer 的 applyMediaPreviewLocked）；
+  // 终态只存引用（ref），渲染时按 sha 向 bridge 解析路径。
+  | { kind: 'media'; id: number; runId?: string; requestId?: string; part: number; mediaKind?: string;
+      status: 'generating' | 'done' | 'failed';
+      ref?: MediaRefView;
+      previewDataUrl?: string; previewIndex?: number; previewTotal?: number; previewLast?: boolean;
+      error?: string; errorCode?: string; startedAt: number; durMs?: number; ts?: number; sizeHint?: string }
 
 // pushSignal 往叙述通道追加一行信号。**去重**：同一类事件在同一秒内重复到达
 // （bridge 会从多个 EventHandler 各转一次）不该刷出两行 —— 键 = 类型 + 关键事实。
@@ -1351,7 +1366,7 @@ export type AgentItem =
   // 完整输出落盘路径（来源与语义见 lib/codemodeNested.ts；嵌套调用自身没有工具行）。
   // todos：todo_* 工具项那一刻**该子 agent 自己**的清单快照（历史计划卡定格显示，
   // 语义与主对话工具块的 todos 同源，但归属是它自己的卡片，不是会话清单）
-  | { kind: 'tool'; toolId: string; name: string; args?: string; status: 'running' | 'done' | 'error'; result?: string; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; startedAt?: number; taskId?: string; promoted?: boolean; process?: boolean; diff?: Diff; images?: QueuedContent[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; todos?: TodoItem[]; liveTail?: string; liveSeq?: number; liveTotal?: number; runId?: string }
+  | { kind: 'tool'; toolId: string; name: string; args?: string; status: 'running' | 'done' | 'error'; result?: string; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; startedAt?: number; taskId?: string; promoted?: boolean; process?: boolean; diff?: Diff; images?: QueuedContent[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; todos?: TodoItem[]; liveTail?: string; liveSeq?: number; liveTotal?: number; runId?: string; media?: MediaRefView[] }
   // user 子运行上下文里的一条用户/模型消息（来源见 events.AgentUserMessage）。
   // 它是**转录的一部分**（子会话里能看到「我对它说了什么」），不是任务结果。
   // historyIndex = 它在子任务 journal 全量历史里的条目序号（agent_history 分页才有）：
@@ -2991,7 +3006,7 @@ export const MODEL_WINDOW_1M = 1_000_000
 // 数据源：provider 注册表（provider/models_*.go，models.dev 2026-08，与 pi 对齐）。
 export const KNOWN_MODEL_WINDOWS: Record<string, Record<string, number>> = {
   deepseek: { 'deepseek-flash': 1000000, 'deepseek-v4.1-flash': 1000000, 'deepseek-v4-flash': 1000000, 'deepseek-v4-pro': 1000000, 'deepseek-v4-flash-vision-exp': 1000000, 'deepseek-chat': 64000 },
-  openai: { 'gpt-6-astra': 1050000, 'gpt-6-sol': 1050000, 'gpt-6-luna': 1050000, 'gpt-6.1-sol': 1050000, 'gpt-4o': 128000, 'gpt-4o-mini': 128000, 'gpt-4.1': 1047576, 'gpt-5-nano': 400000, 'gpt-5': 400000, 'gpt-5-mini': 400000, 'gpt-5.3-chat-latest': 128000, 'gpt-3.5-turbo': 16385 }, // gpt-4.1 = 1M 上下文
+  openai: { 'gpt-6-astra': 1050000, 'gpt-6-sol': 1050000, 'gpt-6-luna': 1050000, 'gpt-6.1-sol': 1050000, 'gpt-6.1-terra': 1050000, 'gpt-6.2-astra': 1050000, 'gpt-6.2-sol': 1050000, 'gpt-6.3-astra': 1050000, 'gpt-4o': 128000, 'gpt-4o-mini': 128000, 'gpt-4.1': 1047576, 'gpt-5-nano': 400000, 'gpt-5': 400000, 'gpt-5-mini': 400000, 'gpt-5.3-chat-latest': 128000, 'gpt-3.5-turbo': 16385 }, // gpt-4.1 = 1M 上下文
   // OpenCode Go（chat/completions 族）：模型真实窗口（models.dev 2026-08；与注册表一致）
   opencode: {
     'deepseek-flash': 1000000, 'deepseek-v4.1-flash': 1000000, 'deepseek-v4-flash': 1000000, 'deepseek-v4-pro': 1000000, 'deepseek-v4-flash-vision-exp': 1000000,
@@ -2999,12 +3014,15 @@ export const KNOWN_MODEL_WINDOWS: Record<string, Record<string, number>> = {
     'kimi-k3': 1048576, 'kimi-k2.7-code': 262144, 'kimi-k2.6': 262144, 'kimi-k2.5': 262144,
     'mimo-v2.6-pro': 1048576, 'mimo-v2.6-flash': 1048576, 'mimo-v2.5': 1000000, 'mimo-v2.5-pro': 1048576, 'hy3': 256000, 'hy4-preview': 1024000,
     'qwen3.6-plus': 1000000, 'qwen3.7-max': 1000000, 'qwen3.7-plus': 1000000, 'qwen3.8-max': 1000000, 'qwen3.8-flash': 1000000,
-    'minimax-m2.7': 204800, 'minimax-m3': 1000000, 'gpt-5.6-luna': 1050000, 'gpt-6-luna': 1050000, 'claude-haiku-5-5': 1000000, 'grok-4.6': 500000,
+    'minimax-m2.7': 204800, 'minimax-m3': 1000000, 'minimax-m4': 1000000, 'gpt-5.6-luna': 1050000, 'gpt-6-luna': 1050000, 'gpt-6.1-sol': 1050000, 'gpt-6.2-astra': 1050000, 'gpt-6.2-sol': 1050000, 'gpt-6.3-astra': 1050000, 'claude-haiku-5-5': 1000000, 'claude-opus-5-5': 1000000, 'claude-sonnet-5-5': 1000000, 'claude-fable-5-1': 1000000, 'claude-fable-5-2': 1000000, 'gemini-4-argon': 1048576, 'gemini-4-carbon': 1048576, 'gemini-4-hydrogen': 1048576, 'gemini-4-neon': 1048576, 'gemini-helium': 1048576, 'deepseek-v4.1-flash-fast': 1000000, 'grok-4.6': 500000,
     'muse-spark-1.2-contributor': 1048576, 'longcat-2.0': 1000000,
   },
   kimi: { 'kimi-k2.6': 262144, 'kimi-k2.7-code': 262144, 'kimi-k2.7-code-highspeed': 262144, 'kimi-k2.7': 262144, 'kimi-k2.5': 262144, 'kimi-k2-thinking': 262144, 'kimi-k3': 1048576 },
   zhipu: { 'glm-4.6': 204800, 'glm-4.7': 204800, 'glm-5-turbo': 200000, 'glm-5.1': 202752, 'glm-5.2': 1000000, 'glm-5.2-highspeed': 1000000, 'glm-5.3': 1000000, 'glm-5.3-flash': 1000000, 'glm-5.3-highspeed': 1000000, 'glm-5': 1000000, 'glm-5v-turbo': 200000, 'glm-4.5-flash': 131072, 'glm-4.5': 131072, 'glm-4.5-air': 131072 },
-  anthropic: { 'claude-opus-5-5': 1000000, 'claude-sonnet-5-5': 1000000, 'claude-haiku-5-5': 1000000, 'claude-sonnet-4-5': 1000000, 'claude-sonnet-4-6': 1000000, 'claude-sonnet-5': 1000000, 'claude-opus-4-5': 200000, 'claude-opus-4-6': 1000000, 'claude-opus-4-7': 1000000, 'claude-opus-4-8': 1000000, 'claude-opus-5': 1000000, 'claude-haiku-4-5': 200000, 'claude-fable-5': 1000000 },
+  anthropic: { 'claude-opus-5-5': 1000000, 'claude-sonnet-5-5': 1000000, 'claude-haiku-5-5': 1000000, 'claude-sonnet-4-5': 1000000, 'claude-sonnet-4-6': 1000000, 'claude-sonnet-5': 1000000, 'claude-opus-4-5': 200000, 'claude-opus-4-6': 1000000, 'claude-opus-4-7': 1000000, 'claude-opus-4-8': 1000000, 'claude-opus-5': 1000000, 'claude-haiku-4-5': 200000, 'claude-fable-5': 1000000, 'claude-fable-5-1': 1000000, 'claude-fable-5-2': 1000000 },
+  minimax: { 'MiniMax-M4': 1000000, 'MiniMax-M4-Highspeed': 1000000, 'MiniMax-M3.1-Flash': 1000000, 'MiniMax-M3': 1000000, 'DeepSeek-Flash': 1000000 },
+  'minimax-token-plan': { 'MiniMax-M4': 1000000, 'MiniMax-M4-Highspeed': 1000000, 'MiniMax-M3.1-Flash': 1000000, 'MiniMax-M3': 1000000, 'DeepSeek-Flash': 1000000 },
+  google: { 'gemini-4-carbon': 1048576, 'gemini-4-neon': 1048576, 'gemini-helium': 1048576, 'gemini-4-hydrogen': 1048576, 'gemini-4-argon': 1048576 },
 }
 
 // 单次输出上限兜底（未知模型）：与 bridge defaultMaxTokens 一致。
@@ -3039,19 +3057,22 @@ export const FIRST_CHUNK_TIMEOUT_MAX = 900
 // 数据源：provider 注册表（provider/models_*.go，models.dev 2026-08，与 pi 对齐）。
 export const KNOWN_MODEL_MAX_TOKENS: Record<string, Record<string, number>> = {
   deepseek: { 'deepseek-flash': 384000, 'deepseek-v4.1-flash': 384000, 'deepseek-v4-flash': 384000, 'deepseek-v4-pro': 384000, 'deepseek-v4-flash-vision-exp': 384000, 'deepseek-chat': 8192 },
-  openai: { 'gpt-6-astra': 128000, 'gpt-6-sol': 128000, 'gpt-6-luna': 128000, 'gpt-6.1-sol': 128000, 'gpt-4o': 16384, 'gpt-4o-mini': 16384, 'gpt-4.1': 32768, 'gpt-5-nano': 128000, 'gpt-5': 128000, 'gpt-5-mini': 128000, 'gpt-5.3-chat-latest': 16384, 'gpt-3.5-turbo': 4096 },
+  openai: { 'gpt-6-astra': 128000, 'gpt-6-sol': 128000, 'gpt-6-luna': 128000, 'gpt-6.1-sol': 128000, 'gpt-6.1-terra': 128000, 'gpt-6.2-astra': 128000, 'gpt-6.2-sol': 128000, 'gpt-6.3-astra': 128000, 'gpt-4o': 16384, 'gpt-4o-mini': 16384, 'gpt-4.1': 32768, 'gpt-5-nano': 128000, 'gpt-5': 128000, 'gpt-5-mini': 128000, 'gpt-5.3-chat-latest': 16384, 'gpt-3.5-turbo': 4096 },
   opencode: {
     'deepseek-flash': 384000, 'deepseek-v4.1-flash': 384000, 'deepseek-v4-flash': 384000, 'deepseek-v4-pro': 384000, 'deepseek-v4-flash-vision-exp': 384000,
     'glm-5.1': 32768, 'glm-5.2': 131072, 'glm-5.3': 131072, 'glm-5.3-flash': 131072,
     'kimi-k3': 131072, 'kimi-k2.7-code': 262144, 'kimi-k2.6': 65536, 'kimi-k2.5': 262144,
     'mimo-v2.6-pro': 131072, 'mimo-v2.6-flash': 131072, 'mimo-v2.5': 128000, 'mimo-v2.5-pro': 128000, 'hy3': 64000, 'hy4-preview': 64000,
     'qwen3.6-plus': 65536, 'qwen3.7-max': 65536, 'qwen3.7-plus': 65536, 'qwen3.8-max': 131072, 'qwen3.8-flash': 131072,
-    'minimax-m2.7': 131072, 'minimax-m3': 131072, 'gpt-5.6-luna': 128000, 'gpt-6-luna': 128000, 'claude-haiku-5-5': 128000, 'grok-4.6': 500000,
+    'minimax-m2.7': 131072, 'minimax-m3': 131072, 'minimax-m4': 262144, 'gpt-5.6-luna': 128000, 'gpt-6-luna': 128000, 'gpt-6.1-sol': 128000, 'gpt-6.2-astra': 128000, 'gpt-6.2-sol': 128000, 'gpt-6.3-astra': 128000, 'claude-haiku-5-5': 128000, 'claude-opus-5-5': 128000, 'claude-sonnet-5-5': 128000, 'claude-fable-5-1': 128000, 'claude-fable-5-2': 128000, 'gemini-4-argon': 65536, 'gemini-4-carbon': 65536, 'gemini-4-hydrogen': 65536, 'gemini-4-neon': 65536, 'gemini-helium': 65536, 'deepseek-v4.1-flash-fast': 384000, 'grok-4.6': 500000,
     'muse-spark-1.2-contributor': 131072, 'longcat-2.0': 131072,
   },
   kimi: { 'kimi-k2.6': 262144, 'kimi-k2.7-code': 262144, 'kimi-k2.7-code-highspeed': 262144, 'kimi-k2.7': 262144, 'kimi-k2.5': 262144, 'kimi-k2-thinking': 262144, 'kimi-k3': 131072 },
   zhipu: { 'glm-4.6': 131072, 'glm-4.7': 131072, 'glm-5-turbo': 131072, 'glm-5.1': 32768, 'glm-5.2': 131072, 'glm-5.2-highspeed': 131072, 'glm-5.3': 131072, 'glm-5.3-flash': 131072, 'glm-5.3-highspeed': 131072, 'glm-5': 131072, 'glm-5v-turbo': 131072, 'glm-4.5-flash': 98304, 'glm-4.5': 98304, 'glm-4.5-air': 98304 },
-  anthropic: { 'claude-opus-5-5': 128000, 'claude-sonnet-5-5': 128000, 'claude-haiku-5-5': 128000, 'claude-sonnet-4-5': 64000, 'claude-sonnet-4-6': 128000, 'claude-sonnet-5': 128000, 'claude-opus-4-5': 64000, 'claude-opus-4-6': 128000, 'claude-opus-4-7': 128000, 'claude-opus-4-8': 128000, 'claude-opus-5': 128000, 'claude-haiku-4-5': 64000, 'claude-fable-5': 128000 },
+  anthropic: { 'claude-opus-5-5': 128000, 'claude-sonnet-5-5': 128000, 'claude-haiku-5-5': 128000, 'claude-sonnet-4-5': 64000, 'claude-sonnet-4-6': 128000, 'claude-sonnet-5': 128000, 'claude-opus-4-5': 64000, 'claude-opus-4-6': 128000, 'claude-opus-4-7': 128000, 'claude-opus-4-8': 128000, 'claude-opus-5': 128000, 'claude-haiku-4-5': 64000, 'claude-fable-5': 128000, 'claude-fable-5-1': 128000, 'claude-fable-5-2': 128000 },
+  minimax: { 'MiniMax-M4': 262144, 'MiniMax-M4-Highspeed': 262144, 'MiniMax-M3.1-Flash': 524288, 'MiniMax-M3': 524288, 'DeepSeek-Flash': 393216 },
+  'minimax-token-plan': { 'MiniMax-M4': 262144, 'MiniMax-M4-Highspeed': 262144, 'MiniMax-M3.1-Flash': 524288, 'MiniMax-M3': 524288, 'DeepSeek-Flash': 393216 },
+  google: { 'gemini-4-carbon': 65536, 'gemini-4-neon': 65536, 'gemini-helium': 65536, 'gemini-4-hydrogen': 65536, 'gemini-4-argon': 65536 },
 }
 
 // DeepSeek V4 Flash supports vision input through the OpenAI-compatible
@@ -3060,13 +3081,14 @@ export const KNOWN_MODEL_MAX_TOKENS: Record<string, Record<string, number>> = {
 // 仅列真实支持 image 输入的模型；其余默认纯文本（前端上传按钮据此显隐）。
 export const KNOWN_MODEL_INPUT_TYPES: Record<string, Record<string, string[]>> = {
   deepseek: { 'deepseek-flash': ['text', 'image'], 'deepseek-v4.1-flash': ['text', 'image'], 'deepseek-v4-flash-vision-exp': ['text', 'image'] },
-  openai: { 'gpt-6-astra': ['text', 'image'], 'gpt-6-sol': ['text', 'image'], 'gpt-6-luna': ['text', 'image'], 'gpt-6.1-sol': ['text', 'image'], 'gpt-4o': ['text', 'image'], 'gpt-4o-mini': ['text', 'image'], 'gpt-4.1': ['text', 'image'], 'gpt-5-nano': ['text', 'image'], 'gpt-5': ['text', 'image'], 'gpt-5-mini': ['text', 'image'], 'gpt-5.3-chat-latest': ['text', 'image'] },
-  anthropic: { 'claude-opus-5-5': ['text', 'image'], 'claude-sonnet-5-5': ['text', 'image'], 'claude-haiku-5-5': ['text', 'image'], 'claude-sonnet-4-5': ['text', 'image'], 'claude-sonnet-4-6': ['text', 'image'], 'claude-sonnet-5': ['text', 'image'], 'claude-opus-4-5': ['text', 'image'], 'claude-opus-4-6': ['text', 'image'], 'claude-opus-4-7': ['text', 'image'], 'claude-opus-4-8': ['text', 'image'], 'claude-opus-5': ['text', 'image'], 'claude-haiku-4-5': ['text', 'image'], 'claude-fable-5': ['text', 'image'] },
+  openai: { 'gpt-6-astra': ['text', 'image'], 'gpt-6-sol': ['text', 'image'], 'gpt-6-luna': ['text', 'image'], 'gpt-6.1-sol': ['text', 'image'], 'gpt-6.1-terra': ['text', 'image'], 'gpt-6.2-astra': ['text', 'image'], 'gpt-6.2-sol': ['text', 'image'], 'gpt-6.3-astra': ['text', 'image'], 'gpt-4o': ['text', 'image'], 'gpt-4o-mini': ['text', 'image'], 'gpt-4.1': ['text', 'image'], 'gpt-5-nano': ['text', 'image'], 'gpt-5': ['text', 'image'], 'gpt-5-mini': ['text', 'image'], 'gpt-5.3-chat-latest': ['text', 'image'] },
+  anthropic: { 'claude-opus-5-5': ['text', 'image'], 'claude-sonnet-5-5': ['text', 'image'], 'claude-haiku-5-5': ['text', 'image'], 'claude-sonnet-4-5': ['text', 'image'], 'claude-sonnet-4-6': ['text', 'image'], 'claude-sonnet-5': ['text', 'image'], 'claude-opus-4-5': ['text', 'image'], 'claude-opus-4-6': ['text', 'image'], 'claude-opus-4-7': ['text', 'image'], 'claude-opus-4-8': ['text', 'image'], 'claude-opus-5': ['text', 'image'], 'claude-haiku-4-5': ['text', 'image'], 'claude-fable-5': ['text', 'image'], 'claude-fable-5-1': ['text', 'image'], 'claude-fable-5-2': ['text', 'image'] },
   zhipu: { 'glm-5v-turbo': ['text', 'image'], 'glm-5.3-flash': ['text', 'image'] },
   kimi: { 'kimi-k2.6': ['text', 'image'], 'kimi-k2.7-code': ['text', 'image'], 'kimi-k2.7-code-highspeed': ['text', 'image'], 'kimi-k2.5': ['text', 'image'], 'kimi-k3': ['text', 'image'] },
-  opencode: { 'deepseek-v4.1-flash': ['text', 'image'], 'claude-haiku-5-5': ['text', 'image'], 'deepseek-v4-flash-vision-exp': ['text', 'image'], 'kimi-k3': ['text', 'image'], 'kimi-k2.6': ['text', 'image'], 'kimi-k2.7-code': ['text', 'image'], 'kimi-k2.5': ['text', 'image'], 'mimo-v2.6-pro': ['text', 'image'], 'mimo-v2.6-flash': ['text', 'image'], 'mimo-v2.5': ['text', 'image'], 'glm-5.3-flash': ['text', 'image'], 'qwen3.6-plus': ['text', 'image'], 'qwen3.7-plus': ['text', 'image'], 'qwen3.8-max': ['text', 'image'], 'qwen3.8-flash': ['text', 'image'], 'minimax-m3': ['text', 'image'], 'gpt-5.6-luna': ['text', 'image'], 'gpt-6-luna': ['text', 'image'], 'grok-4.6': ['text', 'image'], 'muse-spark-1.2-contributor': ['text', 'image'] },
-  minimax: { 'MiniMax-M4': ['text', 'image'], 'MiniMax-M3.1-Flash': ['text', 'image'], 'MiniMax-M3': ['text', 'image'] },
-  'minimax-token-plan': { 'MiniMax-M4': ['text', 'image'], 'MiniMax-M3.1-Flash': ['text', 'image'], 'MiniMax-M3': ['text', 'image'] },
+  opencode: { 'deepseek-v4.1-flash': ['text', 'image'], 'deepseek-v4.1-flash-fast': ['text', 'image'], 'minimax-m4': ['text', 'image'], 'gemini-4-argon': ['text', 'image'], 'gemini-4-carbon': ['text', 'image'], 'gemini-4-hydrogen': ['text', 'image'], 'gemini-4-neon': ['text', 'image'], 'gemini-helium': ['text', 'image'], 'gpt-6.1-sol': ['text', 'image'], 'gpt-6.2-astra': ['text', 'image'], 'gpt-6.2-sol': ['text', 'image'], 'gpt-6.3-astra': ['text', 'image'], 'claude-opus-5-5': ['text', 'image'], 'claude-sonnet-5-5': ['text', 'image'], 'claude-fable-5-1': ['text', 'image'], 'claude-fable-5-2': ['text', 'image'], 'claude-haiku-5-5': ['text', 'image'], 'deepseek-v4-flash-vision-exp': ['text', 'image'], 'kimi-k3': ['text', 'image'], 'kimi-k2.6': ['text', 'image'], 'kimi-k2.7-code': ['text', 'image'], 'kimi-k2.5': ['text', 'image'], 'mimo-v2.6-pro': ['text', 'image'], 'mimo-v2.6-flash': ['text', 'image'], 'mimo-v2.5': ['text', 'image'], 'glm-5.3-flash': ['text', 'image'], 'qwen3.6-plus': ['text', 'image'], 'qwen3.7-plus': ['text', 'image'], 'qwen3.8-max': ['text', 'image'], 'qwen3.8-flash': ['text', 'image'], 'minimax-m3': ['text', 'image'], 'gpt-5.6-luna': ['text', 'image'], 'gpt-6-luna': ['text', 'image'], 'grok-4.6': ['text', 'image'], 'muse-spark-1.2-contributor': ['text', 'image'] },
+  minimax: { 'MiniMax-M4': ['text', 'image'], 'MiniMax-M4-Highspeed': ['text', 'image'], 'MiniMax-M3.1-Flash': ['text', 'image'], 'MiniMax-M3': ['text', 'image'], 'DeepSeek-Flash': ['text', 'image'] },
+  'minimax-token-plan': { 'MiniMax-M4': ['text', 'image'], 'MiniMax-M4-Highspeed': ['text', 'image'], 'MiniMax-M3.1-Flash': ['text', 'image'], 'MiniMax-M3': ['text', 'image'], 'DeepSeek-Flash': ['text', 'image'] },
+  google: { 'gemini-4-carbon': ['text', 'image'], 'gemini-4-neon': ['text', 'image'], 'gemini-helium': ['text', 'image'], 'gemini-4-hydrogen': ['text', 'image'], 'gemini-4-argon': ['text', 'image'] },
   xai: { 'grok-4.6': ['text', 'image'], 'grok-4.5': ['text', 'image'] },
 }
 
@@ -3184,6 +3206,31 @@ export function modelInputTypes(s: AppSettings, model: string): string[] {
 // 当前模型是否支持图片输入（图片上传按钮门控）
 export function modelSupportsImage(s: AppSettings, model: string): boolean {
   return modelInputTypes(s, model).includes('image')
+}
+
+// 输出模态（生图能力）。**与输入模态分开**：输入看 settings.input_types（用户可勾），
+// 输出看 list_models 下发的 capabilities.outputs（端点的自述，换端点就该变，故不落 settings）。
+//
+// 三态必须能被区分：
+//   undefined  = 还没拉过模型列表（UI 不显示任何标记）
+//   []         = 拉过，但端点/目录/名字都没声明（UI 显示「未声明」）
+//   ["text","image"] = 可生图（UI 显示「可生图」，并标注来源）
+export function modelOutputTypes(
+  outputs: Record<string, Record<string, string[]>> | undefined,
+  pid: string,
+  model: string,
+): string[] {
+  const m = outputs?.[pid]
+  return m?.[model] ?? []
+}
+
+// 当前活跃 provider 下某模型能否生图（生图入口 / 图生图上传的门控）。
+export function modelSupportsImageOutput(
+  outputs: Record<string, Record<string, string[]>> | undefined,
+  pid: string,
+  model: string,
+): boolean {
+  return modelOutputTypes(outputs, pid, model).includes('image')
 }
 
 // 某 Provider 的默认模型（对齐 bridge defaultModel：deepseek 固定 deepseek-v4-flash-vision-exp；
@@ -3717,6 +3764,11 @@ export interface AppState {
   modelCosts: Record<string, Record<string, ModelPrices>> // provider → model → 注册表内置价（list_models capabilities.cost；价格编辑器空覆盖时回显）
   modelCostSource: Record<string, Record<string, string>> // provider → model → 生效价来源（override/endpoint/builtin；价格编辑器徽标）
   modelServiceTiers: Record<string, Record<string, string[]>> // provider → model → 端点声明的服务档位（list_models capabilities.service_tiers）
+  // provider → model → 输出模态（list_models capabilities.outputs）：["text"] / ["text","image"] / []（未知）
+  modelOutputs: Record<string, Record<string, string[]>>
+  // provider → model → 输出模态的来源（endpoint / declared / inferred / none）。
+  // 「推测」必须能被看见：inferred 的徽章要标出来，否则用户以为那是端点保证的。
+  modelOutputSource: Record<string, Record<string, string>>
   // 端点的定价条件里有本 Harness 没建模的谓词（按模态分档 / 未知字段）：这些模型只能按
   // 基础价估，成本会偏低。**不静默** —— 计数与 id 清单下发，Provider 面板据此提示。
   modelUnmodeled: Record<string, { count: number; models: string[] }>
@@ -3835,10 +3887,9 @@ export interface AppState {
   // 会话级：带 sessionId，渲染方须校验归属（切会话后旧响应不得当新会话展示）。
   ctxBreakdown?: CtxBreakdown
   externalSkillsStatus?: ExternalSkillsStatus
-  // 办公组件（LibreOffice kit，R08d）：面板横幅 + 设置页共用这一份状态。
-  // undefined = 还没查过（此时**不**出横幅：宁可晚一点，也不要先冤枉成「未安装」）。
-  officeKit?: OfficeKitStatus
-  officeKitLoading: boolean
+  // 应用自更新（2026-12-16）：设置 → 软件更新 的整个状态机（单一写者在这个 store；
+  // 决定权在主进程 updater.ts，这里只表达「屏幕该显示哪一段」）。
+  update: UpdateState
   externalSkillsLoading: boolean
   externalSkillsImporting: boolean
   externalSkillsError?: string
@@ -3952,6 +4003,10 @@ export interface AppState {
   // 中间隔着一层，透传回调会污染 4 个组件的签名；而"发到输入框"本质是全局意图。
   // 为什么不存进 Composer 的 draftTexts：那个 state 是 Composer 私有的，外部写不进去。
   widgetReply?: { id: string; text: string; ts: number }
+  // 卡片动作「用这张图继续改」（2026-12-16 P2）：把图片附件（+ 预填文案）注入 Composer
+  // 草稿的一次性信号。与 widgetReply 同一条理由：Composer 的 draftAttachments 是私有
+  // state，外部写不进去，只能经全局意图；Composer 消费后立即 clearComposerInject()。
+  composerInject?: { id: string; images: QueuedContent[]; text?: string; ts: number }
   /**
    * 原生组件（```hai-ui）的动作 → 待发送条。**按草稿键分域**（key = Composer 的 draftKey）：
    * 动作属于「那一份草稿」，切会话不该跟着漂（与附件/引用 chips 同一条约定）。
@@ -3976,6 +4031,12 @@ export interface AppState {
   // 同 id 重复投递被丢弃（iframe 重挂载/重复点击都会重发同一条）。
   receiveWidgetReply(text: string, id: string): void
   clearWidgetReply(): void
+  // 图像卡片动作（P2）：把附件+文案注入 Composer（不自动发送）；Composer 消费后清空。
+  injectComposerImages(images: QueuedContent[], text?: string): void
+  clearComposerInject(): void
+  // 图像卡片动作（P2）：保存到当前工作区 assets/；保存为产物（Open Artifact）。均带 toast。
+  saveMediaToWorkspace(sha: string): Promise<{ ok: boolean; path?: string; rel?: string; error?: string }>
+  saveMediaAsArtifact(sha: string): Promise<{ ok: boolean; url?: string; view_url?: string; error?: string }>
   /**
    * 原生组件动作 → 待发送条（**绝不自动发送**）。返回：
    *  · `staged`    已进条；
@@ -4095,9 +4156,13 @@ export interface AppState {
   fetchSkills(): void // 技能清单（SkillsPage + /skill 命令补全数据源）
   fetchCtxBreakdown(): void // 上下文构成分区（Composer ctx 环 hover 面板）
   refreshExternalSkillsStatus(): Promise<void>
-  // 办公组件状态（refresh=true = 设置页点了「重新探测」：安装/卸载发生在本进程之外）
-  fetchOfficeKit(refresh?: boolean): Promise<void>
   importExternalSkills(): Promise<boolean>
+  // 应用自更新（2026-12-16）：当前版本 / 检查更新 / 下载 / 重启并安装 / 打开发布页
+  hydrateUpdateVersion(): Promise<void>
+  checkUpdate(): Promise<void>
+  downloadUpdate(): Promise<void>
+  installUpdate(): Promise<void>
+  openUpdateRelease(): Promise<void>
   toggleSkill(name: string, enabled: boolean): void // 启用/禁用（真过滤：发现清单 + load_skill）
   getSkill(name: string): void // 技能详情预览（skill_get）
   closeSkill(): void
@@ -4913,6 +4978,28 @@ function sendData(cmd: Omit<BridgeCommand, 'id'>): Promise<{ ok: boolean; error?
   })
 }
 
+// resolveMediaUrl：媒体 sha → hai-media:// URL（2026-12-10 图像输出）。
+// 两步：① bridge 的 media_path 命令拿绝对路径（media 库只认 sha）；② 主进程
+// mediaUrl 签 URL（协议只认受信根：工作区 + ~/.go-code/media 第二根）。
+// 结果按 sha 缓存（内容寻址：同一个 sha 的文件不会变）；失败不缓存（可能刚被落盘）。
+const mediaUrlCache = new Map<string, string>()
+
+export async function resolveMediaUrl(sha256: string, workspace?: string): Promise<{ ok: boolean; url?: string; path?: string; error?: string }> {
+  if (!sha256) return { ok: false, error: 'missing sha' }
+  const cached = mediaUrlCache.get(sha256)
+  if (cached) return { ok: true, url: cached }
+  const r = await sendData({ type: 'media_path', payload: { sha: sha256 } } as Omit<BridgeCommand, 'id'>)
+  if (!r.ok) return { ok: false, error: r.error || 'media_missing' }
+  const p = String((r.data as { path?: unknown } | undefined)?.path ?? '')
+  if (!p) return { ok: false, error: 'media_path returned no path' }
+  const d = bridge
+  if (!d?.mediaUrl) return { ok: false, error: 'media protocol unavailable' }
+  const u = await d.mediaUrl({ path: p, workspace: workspace ?? '' })
+  if (!u.ok || !u.url) return { ok: false, error: u.error || 'cannot open media', path: p }
+  mediaUrlCache.set(sha256, u.url)
+  return { ok: true, url: u.url, path: p }
+}
+
 // pendingRestoreAttempt：会话 → 最近一次 new_session 的 attempt 序号（陈旧响应丢弃用）。
 const pendingRestoreAttempt: Record<string, number> = {}
 // imChatReq：im_chat_list 请求 id → gateway_id（响应分发时定位群列表归属）。
@@ -5107,6 +5194,17 @@ function taskUsageFromEvent(u?: RawUsage): UsageAgg | undefined {
     ...(cost > 0 ? { costUsd: cost } : {}),
   }
   return agg.input || agg.output || agg.cacheRead || agg.cacheWrite || agg.reasoning || cost > 0 ? agg : undefined
+}
+
+// callUsageFromEvent = **单次 LLM 调用**（llm_end / llm_error attempt）的用量投影。
+// taskUsageFromEvent 也会用于 agent_end/task_end 这类跨轮累计（不能对累计值套
+// EffectiveInput：会把正常轮次的 cacheRead 也补进 Input，导致重复计数）；
+// 单轮调用使用这里，历史坏行按 EffectiveInput 把缓存补回总输入。
+function callUsageFromEvent(u?: RawUsage): UsageAgg | undefined {
+  const agg = taskUsageFromEvent(u)
+  if (!agg) return undefined
+  const input = effectiveInput(agg.input, agg.cacheRead, agg.cacheWrite)
+  return input === agg.input ? agg : { ...agg, input }
 }
 
 // applyTaskUsage 把任务终态用量挂到匹配的卡片（agent / async_task / promoted tool）。
@@ -5653,6 +5751,59 @@ function pickToolError(raw: Record<string, unknown>): ToolErrorInfo | undefined 
 // pickImages 事件/checkpoint 的图片内容块 → 前端 QueuedContent（UI 直显用）。
 // 返回 undefined（而非空数组）表示「无图片」—— 渲染层据此跳过图片区，也避免
 // 每次工具结束都新建一个空数组导致无谓的引用变化。
+// pickSizeHint 从 MediaStart.Origin.Params 取请求的尺寸（骨架按它定 aspect-ratio，
+// 避免出图瞬间从方块跳成宽图）。
+function pickSizeHint(origin: unknown): string | undefined {
+  if (!origin || typeof origin !== 'object') return undefined
+  const params = (origin as { params?: unknown }).params
+  if (!params || typeof params !== 'object') return undefined
+  const size = String((params as Record<string, unknown>).size ?? '')
+  return /^\d+x\d+$/.test(size) ? size : undefined
+}
+
+// pickMediaRef 事件里的 core.MediaRef 形状 → MediaRefView（校验最小字段）。
+function pickMediaRef(raw: unknown): MediaRefView | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const o = raw as Record<string, unknown>
+  const id = String(o.id ?? '')
+  const sha256 = String(o.sha256 ?? '')
+  if (!id || !sha256) return undefined
+  const originRaw = (o.origin && typeof o.origin === 'object' ? o.origin : undefined) as Record<string, unknown> | undefined
+  const origin = originRaw
+    ? {
+        source: String(originRaw.source ?? ''),
+        ...(originRaw.tool ? { tool: String(originRaw.tool) } : {}),
+        ...(originRaw.provider ? { provider: String(originRaw.provider) } : {}),
+        ...(originRaw.model ? { model: String(originRaw.model) } : {}),
+        ...(originRaw.prompt ? { prompt: String(originRaw.prompt) } : {}),
+        ...(originRaw.revised_prompt ? { revised_prompt: String(originRaw.revised_prompt) } : {}),
+        ...(originRaw.params && typeof originRaw.params === 'object' ? { params: originRaw.params as Record<string, string> } : {}),
+      }
+    : undefined
+  return {
+    id, sha256,
+    kind: String(o.kind ?? 'image'),
+    mime: String(o.mime ?? 'image/png'),
+    ...(typeof o.bytes === 'number' ? { bytes: o.bytes } : {}),
+    ...(typeof o.width === 'number' ? { width: o.width } : {}),
+    ...(typeof o.height === 'number' ? { height: o.height } : {}),
+    alt: String(o.alt ?? ''),
+    ...(origin ? { origin } : {}),
+  }
+}
+
+// pickMediaRefs 工具结果里的媒体块（core.Content[] 且带 ref）→ 引用列表。
+function pickMediaRefs(raw: unknown): MediaRefView[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: MediaRefView[] = []
+  for (const c of raw) {
+    if (!c || typeof c !== 'object') continue
+    const m = pickMediaRef((c as Record<string, unknown>).ref)
+    if (m) out.push(m)
+  }
+  return out.length ? out : undefined
+}
+
 function pickImages(imgs?: unknown): QueuedContent[] | undefined {
   if (!Array.isArray(imgs) || imgs.length === 0) return undefined
   const out: QueuedContent[] = []
@@ -5994,14 +6145,6 @@ export function dispatchEvent(raw: AnyEvent): void {
       case 'dream_changed': {
         setState({ dreamRunning: raw.running === true })
         getState().fetchDream()
-        break
-      }
-      // 办公组件状态变化（R08d）：bridge 在「kit 的 bin 已经不存在」时主动推一份新状态
-      //（转换回落的那一刻就是事实变化的时刻）。更新同一份字段，横幅随之自己消失 ——
-      // 否则它要等用户去设置页点「重新探测」，等于说谎。
-      case 'office_kit_status': {
-        const d = raw.data as { kit?: OfficeKitStatus } | undefined
-        if (d?.kit) setState({ officeKit: d.kit, officeKitLoading: false })
         break
       }
       // ego lite 激活提示（引擎=ego + load_skill(ego-browser) 时 bridge 发；方案 1）：
@@ -7086,11 +7229,13 @@ export function dispatchEvent(raw: AnyEvent): void {
             const knownMax = KNOWN_MODEL_MAX_TOKENS[prov] ?? {}
             // capabilities（后端注册表真实 inputs/窗口/上限/cost）：并入 input_types（图片门控）
             // 与 modelCosts（注册表内置价 —— 价格编辑器空覆盖回显）
-            const caps = (d.capabilities ?? {}) as Record<string, { inputs?: string[]; context_window?: number; max_tokens?: number; reasoning?: boolean; cost?: { input?: number; cache_read?: number; cache_write?: number; output?: number; multiplier?: number; rules?: ModelPrices['rules'] }; cost_source?: string; service_tiers?: string[] }>
+            const caps = (d.capabilities ?? {}) as Record<string, { inputs?: string[]; context_window?: number; max_tokens?: number; reasoning?: boolean; cost?: { input?: number; cache_read?: number; cache_write?: number; output?: number; multiplier?: number; rules?: ModelPrices['rules'] }; cost_source?: string; service_tiers?: string[]; outputs?: string[]; output_source?: string }>
             const mergedInputTypes = { ...(pc.input_types ?? {}) }
             const mergedCosts = { ...(s.modelCosts[prov] ?? {}) }
             const mergedSources = { ...(s.modelCostSource[prov] ?? {}) }
             const mergedTiers = { ...(s.modelServiceTiers[prov] ?? {}) }
+            const mergedOutputs = { ...(s.modelOutputs[prov] ?? {}) }
+            const mergedOutputSrc = { ...(s.modelOutputSource[prov] ?? {}) }
             for (const name of d.models as string[]) {
               const cur = merged[name]
               // 窗口：后端 capabilities（注册表真实窗口，权威）> 已知表 > 默认 128k；
@@ -7118,6 +7263,12 @@ export function dispatchEvent(raw: AnyEvent): void {
                 // 来源徽标：override（手填）/ endpoint（端点自报）/ builtin（注册表内置+兜底）
                 if (caps[name]?.cost_source) mergedSources[name] = caps[name].cost_source as string
               }
+              // 输出模态：**总是记录**（含空数组 = 明确的未知）。空数组与「没拉到」在
+              // UI 上是两种状态：前者显示「未声明」，后者不显示任何东西。
+              if (Array.isArray(caps[name]?.outputs)) {
+                mergedOutputs[name] = caps[name].outputs as string[]
+                mergedOutputSrc[name] = String(caps[name].output_source ?? 'none')
+              }
               // 服务档位：端点声明了才记录（UI 据此显示入口；没声明就不发，见 provider/service_tier.go）
               if (Array.isArray(caps[name]?.service_tiers) && caps[name].service_tiers.length > 0) {
                 mergedTiers[name] = caps[name].service_tiers as string[]
@@ -7129,6 +7280,8 @@ export function dispatchEvent(raw: AnyEvent): void {
               modelCosts: { ...s.modelCosts, [prov]: mergedCosts },
               modelCostSource: { ...s.modelCostSource, [prov]: mergedSources },
               modelServiceTiers: { ...s.modelServiceTiers, [prov]: mergedTiers },
+              modelOutputs: { ...s.modelOutputs, [prov]: mergedOutputs },
+              modelOutputSource: { ...s.modelOutputSource, [prov]: mergedOutputSrc },
               // 未建模的定价条件：**只有本次响应说没有才清空**（缺字段 = 旧后端，保留原值）
               modelUnmodeled:
                 typeof d.unmodeled_count === 'number'
@@ -7566,10 +7719,98 @@ export function dispatchEvent(raw: AnyEvent): void {
       })
       break
     }
+    case 'llm_media_start': {
+      const sid = getSid(raw, getState().activeSessionId)
+      const runId = raw.run_id ? String(raw.run_id) : undefined
+      const reqId = raw.request_id ? String(raw.request_id) : ''
+      const part = Number(raw.part ?? 0) || 0
+      const ts = evTs(raw) ?? Date.now()
+      setState((s) => {
+        const v = s.views[sid] ?? emptyView()
+        if (v.blocks.some((b) => b.kind === 'media' && (b.requestId ?? '') === reqId && b.part === part)) return s
+        const block: MsgBlock = {
+          kind: 'media', id: blockSeq++, ...(runId ? { runId } : {}), ...(reqId ? { requestId: reqId } : {}),
+          part, mediaKind: String(raw.kind || 'image'),
+          status: 'generating', previewIndex: -1,
+          ...(Number(raw.total) > 0 ? { previewTotal: Number(raw.total) } : {}),
+          ...(pickSizeHint(raw.origin) ? { sizeHint: pickSizeHint(raw.origin) } : {}),
+          startedAt: ts, ts,
+        }
+        return setView(s, sid, { ...v, blocks: [...v.blocks, block] })
+      })
+      break
+    }
+    case 'llm_media_preview': {
+      const sid = getSid(raw, getState().activeSessionId)
+      const reqId = raw.request_id ? String(raw.request_id) : ''
+      const part = Number(raw.part ?? 0) || 0
+      const index = Number(raw.index ?? 0) || 0
+      const total = Number(raw.total ?? 0) || 0
+      const dataUrl = String(raw.data || '')
+      setState((s) => {
+        const v = s.views[sid] ?? emptyView()
+        const i = v.blocks.findIndex((b) => b.kind === 'media' && (b.requestId ?? '') === reqId && b.part === part)
+        if (i < 0) return s
+        const b = v.blocks[i] as Extract<MsgBlock, { kind: 'media' }>
+        // 顺序守卫：终态之后到达的帧一律丢弃；更小的帧号不采纳（替换语义）。
+        if (b.status !== 'generating') return s
+        if (index <= (b.previewIndex ?? -1)) return s
+        const blocks = v.blocks.slice()
+        blocks[i] = {
+          ...b,
+          previewIndex: index,
+          ...(total > 0 ? { previewTotal: total } : {}),
+          ...(dataUrl ? { previewDataUrl: dataUrl } : {}),
+          previewLast: raw.last === true || undefined,
+        }
+        return setView(s, sid, { ...v, blocks })
+      })
+      break
+    }
+    case 'llm_media_end': {
+      const sid = getSid(raw, getState().activeSessionId)
+      const runId = raw.run_id ? String(raw.run_id) : undefined
+      const reqId = raw.request_id ? String(raw.request_id) : ''
+      const part = Number(raw.part ?? 0) || 0
+      const ts = evTs(raw) ?? Date.now()
+      const ref = pickMediaRef(raw.media)
+      const ok = String(raw.status || '') === 'completed' && !!ref
+      const error = String(raw.error || '')
+      const errorCode = String(raw.error_code || '')
+      setState((s) => {
+        const v = s.views[sid] ?? emptyView()
+        let i = v.blocks.findIndex((b) => b.kind === 'media' && (b.requestId ?? '') === reqId && b.part === part)
+        let base = v.blocks
+        if (i < 0) {
+          // 异常序：没有 start 直接 end —— 兜底补块（终态可见，不静默消失）
+          base = [...v.blocks, {
+            kind: 'media', id: blockSeq++, ...(runId ? { runId } : {}), ...(reqId ? { requestId: reqId } : {}),
+            part, mediaKind: 'image', status: 'generating', previewIndex: -1, startedAt: ts, ts,
+          } as MsgBlock]
+          i = base.length - 1
+        }
+        const b = base[i] as Extract<MsgBlock, { kind: 'media' }>
+        const blocks = base.slice()
+        blocks[i] = {
+          ...b,
+          status: ok ? 'done' : 'failed',
+          ...(ok && ref ? { ref } : {}),
+          previewDataUrl: undefined, previewLast: undefined,
+          ...(ok ? { error: undefined, errorCode: undefined } : { error: error || 'image generation failed', errorCode: errorCode || 'media_failed' }),
+          durMs: Math.max(0, ts - b.startedAt),
+          ts,
+        }
+        return setView(s, sid, { ...v, blocks })
+      })
+      break
+    }
     case 'llm_end': {
       const sid = getSid(raw, getState().activeSessionId)
       const ru = (raw.usage as RawUsage | undefined) || {}
       const runId = raw.run_id ? String(raw.run_id) : undefined
+      // 单轮总输入归一：历史坏行（被误标「已含缓存」→ Input 只是未命中段）把缓存
+      // 补回，与 Go core.Usage.EffectiveInput 同口径；正常行为原值。
+      const ruInput = effectiveInput(ru.Input, ru.CacheRead, ru.CacheWrite)
       setState((s) => {
         const v = s.views[sid] ?? emptyView()
         const isSub = runId ? isSubAgentRun(v, runId) : false
@@ -7594,7 +7835,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         if (started != null) delete thinkStartTs[key]
         if (turnThinkMs[key] != null) delete turnThinkMs[key]
         const g = {
-          input: v.usage.input + (ru.Input ?? 0),
+          input: v.usage.input + ruInput,
           output: v.usage.output + (ru.Output ?? 0),
           cacheRead: v.usage.cacheRead + (ru.CacheRead ?? 0),
           cacheWrite: v.usage.cacheWrite + (ru.CacheWrite ?? 0),
@@ -7613,7 +7854,7 @@ export function dispatchEvent(raw: AnyEvent): void {
         const listCost = typeof raw.list_cost_usd === 'number' ? raw.list_cost_usd : cost
         const turn: TurnMetric = {
           model: String(raw.model || ''),
-          input: ru.Input ?? 0,
+          input: ruInput,
           output: ru.Output ?? 0,
           cacheRead: ru.CacheRead ?? 0,
           cacheWrite: ru.CacheWrite ?? 0,
@@ -7661,7 +7902,7 @@ export function dispatchEvent(raw: AnyEvent): void {
                 ...(ru.ReasoningSummarized === true ? { thinkingSummarized: true } : {}),
               }, runId),
               usage: {
-                input: ag.usage.input + (ru.Input ?? 0),
+                input: ag.usage.input + ruInput,
                 output: ag.usage.output + (ru.Output ?? 0),
                 cacheRead: ag.usage.cacheRead + (ru.CacheRead ?? 0),
                 cacheWrite: ag.usage.cacheWrite + (ru.CacheWrite ?? 0),
@@ -7700,8 +7941,8 @@ export function dispatchEvent(raw: AnyEvent): void {
         // 主 agent：当前上下文占用 = 本轮模型实际输入（system + 有效上下文 + 最新输入，
         // 压缩后自动变小）；子 agent 的不进主窗口
         // 用量 0 视为缺数（上游未回 usage）：保留上一轮占用，不清零（问题九防御纵深）
-        const ctxHasUsage = typeof ru.Input === 'number' && ru.Input > 0
-        const ctxTokens = ctxHasUsage ? ru.Input : v.ctxTokens
+        const ctxHasUsage = ruInput > 0
+        const ctxTokens = ctxHasUsage ? ruInput : v.ctxTokens
         // provider 真实报数 → 口径回到「真实」（清掉压缩后的 ≈ 估算标记）
         const ctxTokensEstimated = ctxHasUsage ? false : v.ctxTokensEstimated
         // 非工具调用的最终文本回复在消息底部展示本轮 TTFT 与总耗时；
@@ -7775,7 +8016,7 @@ export function dispatchEvent(raw: AnyEvent): void {
       // 失败尝试的已产生用量（2026-10）：此前只记成本、不记 token —— 顶栏 in/out 与
       // 轮尾账都少这一份，而 Go/bridge 的 metrics 一直记全（Kind=attempt_failed）。
       // 口径与 llm_end 一致：都是本次 attempt 自己的量（拿不到时 undefined，不编 0）。
-      const attemptUsage = taskUsageFromEvent(raw.usage as RawUsage | undefined)
+      const attemptUsage = callUsageFromEvent(raw.usage as RawUsage | undefined)
       const errorKind = String(raw.error_kind || '')
       const runId = raw.run_id ? String(raw.run_id) : undefined
       const isContextExceeded = errorKind === 'context_exceeded'
@@ -8403,7 +8644,7 @@ export function dispatchEvent(raw: AnyEvent): void {
                     ...b,
                     items: b.items.map((it) =>
                       it.kind === 'tool' && it.toolId === toolId
-                        ? { ...it, status: ((it.promoted && it.process) ? 'running' : (raw.is_error ? 'error' : 'done')) as Extract<AgentItem, { kind: 'tool' }>['status'], result: toolResult, errorInfo, durMs, diff: raw.diff ? pickDiff(raw.diff) : undefined, images: pickImages(raw.images), ...(callUsage ? { usage: callUsage } : {}), ...(nestedCalls ? { nestedCalls } : {}), ...(spillPath ? { spillPath } : {}), ...(hostOps ? { hostOps } : {}), ...(Array.isArray(raw.todos) ? { todos: raw.todos as TodoItem[] } : {}) }
+                        ? { ...it, status: ((it.promoted && it.process) ? 'running' : (raw.is_error ? 'error' : 'done')) as Extract<AgentItem, { kind: 'tool' }>['status'], result: toolResult, errorInfo, durMs, diff: raw.diff ? pickDiff(raw.diff) : undefined, images: pickImages(raw.images), ...(pickMediaRefs(raw.media) ? { media: pickMediaRefs(raw.media) } : {}), ...(callUsage ? { usage: callUsage } : {}), ...(nestedCalls ? { nestedCalls } : {}), ...(spillPath ? { spillPath } : {}), ...(hostOps ? { hostOps } : {}), ...(Array.isArray(raw.todos) ? { todos: raw.todos as TodoItem[] } : {}) }
                         : it,
                     ),
                     // todo_* 调用：把**该子 agent 自己**的清单滚动到卡片上（计划卡与
@@ -8441,6 +8682,7 @@ export function dispatchEvent(raw: AnyEvent): void {
                   result: toolResult,
                   diff: raw.diff ? pickDiff(raw.diff) : undefined,
                   images: pickImages(raw.images),
+                  ...(pickMediaRefs(raw.media) ? { media: pickMediaRefs(raw.media) } : {}),
                   isError: Boolean(raw.is_error),
                   errorInfo,
                   durMs,
@@ -8459,6 +8701,7 @@ export function dispatchEvent(raw: AnyEvent): void {
                 result: toolResult,
                 diff: raw.diff ? pickDiff(raw.diff) : undefined,
                 images: pickImages(raw.images),
+                ...(pickMediaRefs(raw.media) ? { media: pickMediaRefs(raw.media) } : {}),
                 isError: Boolean(raw.is_error),
                 errorInfo,
                 durMs,
@@ -10392,6 +10635,7 @@ function cpAgentItem(it: {
   dur_ms?: number; started_at?: number; task_id?: string; process?: boolean
   diff?: { path: string; added: number; removed: number; unified?: string; truncated?: boolean }
   images?: { type: string; content: string; mime_type?: string }[]
+  media?: CheckpointMediaRef[]
   before?: number; after?: number; ctx_tokens?: number; reason?: string; model?: string; summary?: string
   usage?: { input?: number; output?: number; cache_read?: number; cacheRead?: number; cache_write?: number; cacheWrite?: number; cache_write_1h?: number; cacheWrite1h?: number; reasoning?: number; cost_usd?: number; costUsd?: number }
   error?: string; aborted?: boolean; active?: boolean; analysis?: string
@@ -10421,6 +10665,7 @@ function cpAgentItem(it: {
     return {
       kind: 'tool', toolId: it.tool_id ?? '', name: it.name ?? '', args: it.args,
       images: pickImages(it.images),
+      ...(pickMediaRefs(it.media) ? { media: pickMediaRefs(it.media) } : {}),
       status: it.status === 'error' ? 'error' : it.status === 'running' ? 'running' : 'done',
       result: it.result, errorInfo: cpToolError(it.error_info), durMs: it.dur_ms,
       ...(it.started_at != null ? { startedAt: it.started_at } : {}),
@@ -10515,6 +10760,7 @@ function checkpointToView(cp: CheckpointView): SessionView {
           ...(b.request_id ? { requestId: b.request_id } : {}),
           result: b.result, diff: b.diff ? cpDiff(b.diff) : undefined,
           images: pickImages(b.images), isError: b.is_error === true,
+          ...(pickMediaRefs(b.media) ? { media: pickMediaRefs(b.media) } : {}),
           errorInfo: cpToolError(b.error_info), durMs: b.dur_ms,
           status: b.status === 'running' ? 'running' : 'done',
           ...(b.task_id ? { taskId: b.task_id } : {}),
@@ -10532,6 +10778,27 @@ function checkpointToView(cp: CheckpointView): SessionView {
           // spill 路径是**文本里的事实**（它本身没进 checkpoint schema）：从结果原文提取，
           // 旧会话重放同样有效；取不到就不显示那一行。
           ...(cpSpill ? { spillPath: cpSpill } : {}),
+        })
+        break
+      }
+      case 'media': {
+        const ref = pickMediaRef(b.media_ref)
+        const done = (b.status ?? '') === 'done' && !!ref
+        blocks.push({
+          kind: 'media', id: b.id,
+          ...(b.run_id ? { runId: b.run_id } : {}),
+          ...(b.request_id ? { requestId: b.request_id } : {}),
+          part: b.media_part ?? 0,
+          mediaKind: b.media_kind ?? 'image',
+          // 恢复时：生成中/失败都是失败态（Go NormalizeForRestore 已收敛；旧 checkpoint 兜底）
+          status: done ? 'done' : 'failed',
+          ...(done && ref ? { ref } : {}),
+          ...(b.media_preview_index != null && b.media_preview_index >= 0 ? { previewIndex: b.media_preview_index } : {}),
+          ...(b.media_preview_total ? { previewTotal: b.media_preview_total } : {}),
+          ...(done ? {} : { error: b.media_error || 'image generation failed', errorCode: b.media_error_code || 'media_failed' }),
+          startedAt: b.started_at ?? b.ts ?? Date.now(),
+          ...(b.dur_ms != null ? { durMs: b.dur_ms } : {}),
+          ...(b.ts != null ? { ts: b.ts } : {}),
         })
         break
       }
@@ -11186,6 +11453,15 @@ function wire(): void {
       enforceViewBudget(true)
     })
   }
+  // 更新下载/解压进度（2026-12-16）：主进程推真实字节数；只有处在下载/安装阶段才采纳
+  // （迟到的帧不能把已 settled 的状态改回进行中）。
+  if (bridge?.onUpdateProgress) {
+    bridge.onUpdateProgress((p) => {
+      const cur = useAppStore.getState().update
+      if (cur.phase !== 'downloading' && cur.phase !== 'installing') return
+      useAppStore.setState({ update: { ...cur, progress: p } })
+    })
+  }
   transport.onEvent((line) => {
     try {
       const ev = JSON.parse(line) as AnyEvent
@@ -11302,8 +11578,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   titleOverrides: initTitles,
   skills: [],
   externalSkillsStatus: undefined,
-  officeKit: undefined,
-  officeKitLoading: false,
+  update: initialUpdateState,
   // 记忆浏览初始态：未加载。memoryBrowseAvailable=false 表示"还没查到"，
   // 与"查到了但记忆关着"在 UI 上表现相同（都不列文件），故不额外区分。
   memoryBrowseAvailable: false,
@@ -11393,6 +11668,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   modelCosts: {}, // 注册表内置价（list_models capabilities.cost；价格编辑器空覆盖回显）
   modelCostSource: {}, // 生效价来源（override/endpoint/builtin）—— 与 modelCosts 同源，价格编辑器徽标用
   modelServiceTiers: {}, // 端点声明的服务档位（空 = 不支持，UI 不显示入口）
+  modelOutputs: {}, // 模型输出模态（[] = 端点/目录/推测都没有；UI 显示「未声明」）
+  modelOutputSource: {}, // 输出模态来源（endpoint/declared/inferred/none）
   modelUnmodeled: {}, // 未建模的定价条件（provider → {count, models}）
   serviceTier: '', // 会话级服务档位（OpenAI service_tier；空 = 不发）
   providerPresets: [], // 启动后经 fetchProviderPresets 拉取（providers.json 单一事实源）
@@ -11670,6 +11947,46 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   clearWidgetReply: () => {
     if (get().widgetReply) set({ widgetReply: undefined })
+  },
+
+  // 图像卡片 → Composer 注入（P2）：只写一次性信号，绝不自动发送（用户补完指令再发）。
+  injectComposerImages: (images, text) => {
+    if (!images || images.length === 0) return
+    const body = typeof text === 'string' && text.trim() ? text.trim() : undefined
+    set({ composerInject: { id: `ci-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, images: [...images], ...(body ? { text: body } : {}), ts: Date.now() } })
+  },
+  clearComposerInject: () => {
+    if (get().composerInject) set({ composerInject: undefined })
+  },
+
+  // 「保存到工作区」：bridge 把媒体库文件复制到 <workspace>/assets/（重名加后缀）。
+  saveMediaToWorkspace: async (sha) => {
+    if (!sha) return { ok: false, error: 'missing sha' }
+    const r = await sendData({ type: 'media_save', payload: { sha } } as Omit<BridgeCommand, 'id'>)
+    if (!r.ok) {
+      const error = r.error || r.code || i18nT('media.saveWorkspaceFail')
+      get().showToast(error, 'error')
+      return { ok: false, error }
+    }
+    const d = (r.data ?? {}) as { path?: string; rel?: string }
+    const shown = d.rel || d.path || ''
+    get().showToast(i18nT('media.savedWorkspace').replace('{path}', shown), 'ok')
+    return { ok: true, path: d.path, rel: d.rel }
+  },
+
+  // 「保存为产物」：bridge 经 platform 的 Artifact 工具建 page 产物并写图。
+  saveMediaAsArtifact: async (sha) => {
+    if (!sha) return { ok: false, error: 'missing sha' }
+    const sid = get().activeSessionId
+    const r = await sendData({ type: 'media_save_artifact', payload: { sha, ...(sid ? { session_id: sid } : {}) } } as Omit<BridgeCommand, 'id'>)
+    if (!r.ok) {
+      const error = r.error || r.code || i18nT('media.saveArtifactFail')
+      get().showToast(error, 'error')
+      return { ok: false, error }
+    }
+    const d = (r.data ?? {}) as { url?: string; view_url?: string }
+    get().showToast(i18nT('media.savedArtifact'), 'ok')
+    return { ok: true, url: d.url, view_url: d.view_url }
   },
 
   // ── 原生组件动作 → 待发送条（```hai-ui；协议 §7）────────────────────────────────
@@ -13107,17 +13424,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!sid) return
     send({ type: 'context_breakdown', payload: { session_id: sid } })
   },
-  fetchOfficeKit: async (refresh) => {
-    set({ officeKitLoading: true })
-    try {
-      const kit = await transport.officeKitStatus(refresh === true)
-      set({ officeKit: kit, officeKitLoading: false })
-    } catch {
-      // 查不到 = 不展示状态（横幅的缺省是「不出」）。这里刻意不 toast：设置页一打开就
-      // 弹错属于噪音，用户真正需要知道的是「有没有 kit」，而那个问题下一轮还会再问。
-      set({ officeKitLoading: false })
-    }
-  },
   refreshExternalSkillsStatus: async () => {
     set({ externalSkillsLoading: true, externalSkillsError: undefined })
     try {
@@ -13149,6 +13455,92 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ externalSkillsImporting: false, externalSkillsError: e instanceof Error ? e.message : String(e) })
       return false
     }
+  },
+  // —— 应用自更新（2026-12-16）——
+  // 四步状态机：hydrate（版本号）→ check → download → install。主进程负责版本比较、
+  // 下载校验、解压与换包；这里只按回执切 phase。**任何失败都落 error/errorCode**，
+  // 界面按 code 分流（不靠文案），绝不停在「点了没反应」。
+  hydrateUpdateVersion: async () => {
+    const d = bridge
+    if (!d?.updateVersion) return
+    try {
+      const v = await d.updateVersion()
+      if (typeof v === 'string' && v) {
+        set((st) => ({ update: { ...st.update, current: st.update.current || v } }))
+      }
+    } catch {
+      /* 取不到版本号不致命：检查更新时结果里会带 current */
+    }
+  },
+  checkUpdate: async () => {
+    const d = bridge
+    if (!d?.updateCheck) {
+      set((st) => ({
+        update: { ...st.update, phase: 'error', errorCode: 'unsupported', error: i18nT('settings.update.unsupported') },
+      }))
+      return
+    }
+    set((st) => ({ update: { ...st.update, phase: 'checking', error: undefined, errorCode: undefined } }))
+    const res = await d.updateCheck()
+    set({ update: updateStateFromCheck(res) })
+  },
+  downloadUpdate: async () => {
+    const d = bridge
+    const cur = get().update
+    if (!d?.updateDownload) return
+    if (!cur.canInstall || (cur.phase !== 'available' && cur.phase !== 'error')) return
+    set((st) => ({
+      update: { ...st.update, phase: 'downloading', progress: undefined, error: undefined, errorCode: undefined },
+    }))
+    const r = await d.updateDownload()
+    const now = get().update
+    if (!r.ok) {
+      set({
+        update: {
+          ...now,
+          phase: 'error',
+          errorCode: r.code,
+          error: r.error || i18nT('settings.update.downloadFail'),
+        },
+      })
+      return
+    }
+    set({
+      update: {
+        ...now,
+        phase: 'ready',
+        zipPath: r.path,
+        zipSize: r.size,
+        error: undefined,
+        errorCode: undefined,
+        progress: { phase: 'downloading', received: r.size ?? 0, total: r.size ?? 0, pct: 100 },
+      },
+    })
+  },
+  installUpdate: async () => {
+    const d = bridge
+    const cur = get().update
+    if (!d?.updateInstall) return
+    // 允许两种入口：刚下载完（ready），或上次安装失败但更新包还在（error + zipPath → 重试）
+    if (cur.phase !== 'ready' && !(cur.phase === 'error' && cur.zipPath)) return
+    set((st) => ({ update: { ...st.update, phase: 'installing', error: undefined, errorCode: undefined } }))
+    const r = await d.updateInstall()
+    if (!r.ok) {
+      const now = get().update
+      set({
+        update: {
+          ...now,
+          phase: 'error',
+          errorCode: r.code,
+          error: r.error || i18nT('settings.update.installFail'),
+        },
+      })
+      return
+    }
+    // 成功：主进程 350ms 后退出并换包重启 —— 保持 installing（界面显示「正在重启并安装…」）。
+  },
+  openUpdateRelease: async () => {
+    await bridge?.updateOpenRelease?.()
   },
   // 启用/禁用：乐观更新 + 回拉确认（bridge 持久化到 {ws}/.go-code/skills.json（启用状态，路径不变））
   toggleSkill: (name, enabled) => {

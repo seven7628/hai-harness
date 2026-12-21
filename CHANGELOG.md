@@ -6,6 +6,165 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.12] - 2026-12-20
+
+### Fixed
+
+- **自动更新安装成功后删除下载的更新包与解压目录。** 换包脚本原来的只 `rm` 旧 `.app`、
+  `mv` 新 `.app`、`open` 新应用，下载的 `HAI-<version>-arm64.zip`（约 140MB）与
+  `extract-<stamp>/` 会一直留在 `~/Library/Application Support/hai-desktop/updates/`，
+  直到下一次下载更新才被 `cleanupStale` 清掉。现在 `mv` 成功后脚本立即删除解压目录与 zip
+  （只保留很小的 install 日志便于排障）；换包失败时仍保留 zip，用户可重试。
+
+## [0.6.11] - 2026-12-20
+
+### Fixed
+
+- **历史 usage 坏行按 EffectiveInput 口径修正，旧会话状态栏缓存命中率不再被夹成 100%。**
+  `minimax-token-plan` 曾被误标「已含缓存」，Provider 把 Anthropic 的未命中段
+  `input_tokens` 写进 `core.Usage.Input`，出现 `CacheRead+CacheWrite > Input` 的不可能行；
+  状态栏按会话累计 `cacheRead/input` 算命中率时超过 100%（实测 136%）被夹成 100.00%，
+  改回「自动」只影响新调用。现在 `core.Usage.EffectiveInput()` 统一修正单轮历史坏行
+  （provider 计费/收尾、桥重放与前端实时累计都走同一口径），旧 checkpoint 在首次
+  加载时按 `<record>.turns` 日志修正累计与轮次并迁移一次（新增
+  `usage_input_normalized` 标记），无需新开会话即可恢复真实命中率（实测 98.67%）。
+
+## [0.6.10] - 2026-12-20
+
+### Fixed
+
+- **修复 release 工作流里 `TestHubDMStreamMultiSegment` 的落盘/事件时序竞态。**
+  DM 回复先写索引再发 `hub_message` 事件；测试只等索引里看到两条就断言事件条数，
+  高负载 CI 上会撞上中间窗口（事件还差最后一条）。现在两者都到齐再断言。
+
+## [0.6.9] - 2026-12-20
+
+### Fixed
+
+- **启动时不再弹出「屏幕录制」权限请求。** 启动路径里原有一次无条件的
+  `desktopCapturer.getSources()` 预热，是给已删除的 Computer Use 截图留的；现在没有功能
+  依赖它，却在每次启动时触发 macOS TCC 屏幕录制授权弹窗。已被删除，将来真需要截图时再在
+  用户触发截图的那一刻请求权限。
+- **说明（未签名构建的权限/钥匙串提示）：** 本地构建没有 Developer ID 签名（ad-hoc），
+  每次重建/重装 CDHash 都会变；macOS 的 TCC 授权与 `hai-desktop Safe Storage` 钥匙串 ACL
+  都绑定旧 CDHash，所以系统会把新包当成另一个应用重新询问。要在升级之间保留权限，需要用
+  固定签名证书（Developer ID 或本机自签证书）签名；`始终允许` 只对同一份二进制有效。
+
+## [0.6.8] - 2026-12-20
+
+### Fixed
+
+- **上下文洞察修复 Anthropic 行缓存重复相加（Minimax token-plan 命中率显示 50% 的根因）。**
+  `metrics.jsonl` 遵循 `core.Usage` 契约：`Input` 已是总输入（Anthropic 协议在 provider 层
+  已把 `CacheRead`/`CacheWrite` 加进去），`InputSemantics` 只记录判定来源。插件旧逻辑按
+  `protocol:anthropic` 再相加一次，把 164M 总输入算成 326.7M、命中率 ~99% 算成 ~50%；
+  现统一以 `Input` 为总输入，并对 `CacheRead+CacheWrite > Input` 的历史坏行（曾把
+  Anthropic 端点误标成「已含缓存」）补回缓存避免命中率超过 100%。内置插件版本 0.2.1。
+- **切换接入协议时 usage 口径回到「自动」。** 不再把旧协议的手工标注带进新协议：
+  自动按协议默认 + 响应形状判定（Anthropic → 未含，OpenAI/Responses → 已含），
+  只有端点违背协议声明时才需要手动覆盖。
+
+## [0.6.7] - 2026-12-20
+
+### Fixed
+
+- **内置面板插件（上下文洞察 / 排行榜）打开不再报 `spawn node ENOENT`。**
+  打包版从 Finder 启动时 Electron 继承的是 launchd 最小 PATH，不含 Homebrew/nvm 的
+  `node`；插件服务此前直接拷贝进程 PATH（Go bridge 已补过、插件服务漏了），导致
+  `web.start.command = "node"` 固定启动失败。现在 `serverSpawnEnv` 复用 `node-path.ts`
+  的探测结果（Homebrew / nvm / fnm / volta / mise 等），PATH 缺 `node` 时前插其 bin 目录，
+  并补了回归单测与插件 README 说明。
+
+## [0.6.6] - 2026-12-20
+
+### Fixed
+
+- **软件更新检查改用 Chromium 网络栈，并让失败原因可诊断、可手动兜底。**
+  主进程不再用 Node 全局 `fetch`（不跟随系统代理/PAC，代理环境下只会得到
+  `fetch failed`），改为 Electron `net.fetch`（跟随系统代理、证书与 Chromium DNS）；
+  检查更新在网络失败时自动重试一次（10s × 2），并把 `fetch failed` 的底层原因
+  （如 `UND_ERR_CONNECT_TIMEOUT`）展开到错误文案里；网络失败卡片明确提示检查网络/代理，
+  并始终提供「打开发布页」——检查失败没有 release 信息时主进程退回仓库 Releases 页，
+  用户仍可手动下载安装包。
+
+## [0.6.5] - 2026-12-20
+
+### Fixed
+
+- **`TestHubConversationRunTimeoutInterruptsAndContinues` 不再等待转瞬即逝的空闲窗口。**
+  第一轮超时后泵会立刻投出排队的第二轮，`!running && !busy` 在 CI 上可能永远抓不到；
+  改为以账本第一轮 `failed(run_timeout)` 为准。配合 0.6.4 把后续轮次上限提前调大，
+  release 工作流恢复绿灯。
+
+## [0.6.4] - 2026-12-20
+
+### Fixed
+
+- **继续消除 release 工作流中的测试竞态。**
+  `TestHubConversationRunTimeoutInterruptsAndContinues` 在首轮超时定时器挂上后提前调大后续
+  轮次上限，避免第二轮在测试放行前又撞上 500ms；codemode 的
+  `TestScriptErrorCancelsInFlightCall` / `TestExitCancelsInFlightCall` 接受「call 帧在脚本
+  收尾后才分派、工具根本未启动（零副作用）」这一合法结局，只有真的启动过的慢调用才要求
+  收到取消信号。
+
+## [0.6.3] - 2026-12-20
+
+### Fixed
+
+- **修复 release 工作流中 bridge 测试的剩余不稳定用例，发布链恢复绿灯。**
+  `TestAssignTaskPumpCanceledNote` 先等异步回推通知簿排空再断言派发者上下文；
+  `TestRestartCorruptStateNotOverwritten` 的磁盘快照复制容忍写盘期间消失的
+  `*.tmp` 临时文件；`TestHubDispatchAttachments` 用门闩式 fake provider 阻止
+  runLoop 抢先 drain inbox，消除断言与 goroutine 的竞态。
+
+## [0.6.2] - 2026-12-20
+
+### Fixed
+
+- **软件更新检查不再把落后于当前版本的 Release 谎报成「已是最新版本」。**
+  `checkForUpdate` 新增 `releaseBehind`（GitHub 最近正式发布 < 当前运行版本时为 true），
+  设置页此时显示「没有比当前版本更新的发布」并说明最近发布版本/日期，不再把 v0.2.0
+  挂在 v0.6.0 下面当「已是最新版本」。
+- **修复 v0.5.0 以来 release 工作流的测试失败，恢复 GitHub Release 发布。**
+  `session.TestCommitRecordGoldenBytes` 跟进媒体输出新增 `Cost.Media` 字段后的序列化
+  字节（844 字节 / 新 sha256）；`media_probe_test` 的 `probeViaDispatch` 改为筛选
+  `command_response`（PATH 置空验证 ffprobe 缺失时 `sandbox_status` 事件会先到）；
+  Hub 单轮超时用例在高负载 CI 上重挂第二轮上限，避免误撞 500ms 窗口。
+
+## [0.6.1] - 2026-12-20
+
+### Removed
+
+- **LibreOffice 办公组件（office kit）整条链路已移除。** 办公文档预览已改为渲染进程内
+  直接解析（docx-preview / pptxviewjs / SheetJS / xlsx），不再依赖 LibreOffice：
+  `internal/officekit`、`office_convert` / `office_render` 工具、`office_kit_status` 命令与
+  `office-kit:status` IPC、设置页「办公组件」面板与预览横幅、`~/.go-code/office-kit`
+  探测/预热、`sandbox.RunArgs` 以及只服务它的预览转换缓存（`desktop/bridge/conversion`、
+  周期清扫器）全部删除。
+
+## [0.6.0] - 2026-12-20
+
+### Added
+
+- **模型目录 2026-12 更新：DeepSeek V4.1 Flash 1214、MiniMax M4 系、Google Gemini 4 系、
+  OpenAI GPT-6.1/6.2/6.3 系、Claude Fable 5.1/5.2。** 逐渠道按各自真实 id 与口径接入
+  （`provider/providers.json` 单一事实源）：
+  - DeepSeek V4.1 Flash 1214（官方 API 调用方式未变）：OpenRouter 新增
+    `deepseek/deepseek-v4.1-flash-1214`；OpenCode Go 的 `deepseek-v4.1-flash` 即 1214 并补
+    `deepseek-v4.1-flash-fast`；OpenDesign 新增 `deepseek-v4.1-flash-1214`；CommandCode 等
+    自建网关的 `deepseek/deepseek-v4.1-flash` 走别名兜底（含分时价）。
+  - MiniMax：官方 / Token Plan 补 `MiniMax-M4-Highspeed` 与转售的 `DeepSeek-Flash`
+    （当前 1214，沿用 DeepSeek 峰值 ×2 分时价）；OpenCode Go / OpenRouter / OpenDesign 补 M4。
+  - Google：新增 `google` 预设（Gemini API 的 OpenAI 兼容端点
+    `https://generativelanguage.googleapis.com/v1beta/openai/`，协议 chat_completions）与
+    Gemini 4 系（Carbon / Neon / Helium / Hydrogen；已弃用的 Argon 保留元数据供中继渠道别名
+    解析但不进预设），并在 OpenCode / OpenRouter / GitHub Copilot / OpenDesign 同步。
+  - OpenAI：官方 / Codex / Copilot / OpenRouter（含 `-pro`）/ OpenCode / OpenDesign 补
+    GPT-6.1 Terra、GPT-6.2 Astra·Sol、GPT-6.3 Astra（1.05M 窗口 / 128K 输出 / 官方价）。
+  - Anthropic：官方 / OpenRouter / GitHub Copilot / OpenDesign 预设补 Claude Fable 5.1 / 5.2
+    与 Claude Opus 5.5（1M / 128K / $4·$20）；OpenCode 保留这些模型的注册表元数据（供
+    `list_models` 解析），不进预设清单以免把默认模型从 deepseek-v4-flash 改掉。
+
 ## [0.5.1] - 2026-12-14
 
 ### Changed
@@ -478,6 +637,19 @@ All notable changes to this project are documented here. The format follows
 
 Earlier releases are available on the [GitHub releases page](https://github.com/seven7628/hai-harness/releases).
 
+[0.6.12]: https://github.com/seven7628/hai-harness/compare/v0.6.11...v0.6.12
+[0.6.11]: https://github.com/seven7628/hai-harness/compare/v0.6.10...v0.6.11
+[0.6.10]: https://github.com/seven7628/hai-harness/compare/v0.6.9...v0.6.10
+[0.6.9]: https://github.com/seven7628/hai-harness/compare/v0.6.8...v0.6.9
+[0.6.8]: https://github.com/seven7628/hai-harness/compare/v0.6.7...v0.6.8
+[0.6.7]: https://github.com/seven7628/hai-harness/compare/v0.6.6...v0.6.7
+[0.6.6]: https://github.com/seven7628/hai-harness/compare/v0.6.5...v0.6.6
+[0.6.5]: https://github.com/seven7628/hai-harness/compare/v0.6.4...v0.6.5
+[0.6.4]: https://github.com/seven7628/hai-harness/compare/v0.6.3...v0.6.4
+[0.6.3]: https://github.com/seven7628/hai-harness/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/seven7628/hai-harness/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/seven7628/hai-harness/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/seven7628/hai-harness/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/seven7628/hai-harness/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/seven7628/hai-harness/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/seven7628/hai-harness/compare/v0.3.0...v0.4.0

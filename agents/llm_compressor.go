@@ -988,8 +988,16 @@ func messageText(m core.Message) string {
 	for _, c := range m.Content {
 		switch c.Type {
 		case core.ContentTypeImage:
-			// 连续多图合并为一个标记（同 provider.ReplaceImagesWithPlaceholder 语义，
-			// 避免一屏截图在压缩输入里刷成多行同样的占位）。
+			// 有 Ref 的块（模型产出的图）写**占位符**：它带着 id/尺寸/prompt，
+			// 是「模型产出过什么」的唯一线索。直接写 imageMarker 会让压缩后的摘要
+			// 完全不记得画过图（用户说「改一下刚才那张」时模型装傻）。
+			// 旧消息（无 Ref）保持 imageMarker 语义：连续多图合并成一个标记，
+			// 避免一屏截图在压缩输入里刷成多行同样的占位。
+			if c.Ref != nil && c.Placeholder != "" {
+				b.WriteString(c.Placeholder)
+				sawImage = false
+				continue
+			}
 			if !sawImage {
 				b.WriteString(imageMarker)
 			}

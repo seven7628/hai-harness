@@ -364,6 +364,9 @@ export const ALWAYS_SHOWN = new Set<MsgBlock['kind']>([
   'divider',
   // 本轮产出（AgentEnd.Artifacts）：这一轮的**结果**，轮尾固定落位（见 Narrative）。
   'artifacts',
+  // 模型产出的图像（2026-12-10）：图的全部价值就是被看到 —— 折进 Working 盒子
+  // 等于「一圈跑完什么都没生成」。生成中的骨架也必须留在外面（否则 30 秒里看不到任何动静）。
+  'media',
 ])
 
 /** 记录类块：一行信号 / 后台任务回执。它们的位置按到达时刻决定，见上方注释。 */

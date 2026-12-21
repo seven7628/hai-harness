@@ -9,8 +9,11 @@
 //   · Token / 成本 / 模型维度：只来自 metrics.jsonl（bridge 落盘的每次 LLM 调用用量）。
 //   · 工具 / 命令 / 技能 / 耗时：只来自事件日志的 tool_run_start/tool_run_end/llm_*；首次
 //     扫描 400MB 级日志约 2s，之后按文件 mtime/size 增量索引（~/.go-code/cache/context-insights）。
-//   · 缓存命中的拆法与 core.Usage.InputSemantics 一致：inclusive（OpenAI 语义）时 Input 已含
-//     CacheRead/CacheWrite；exclusive（Anthropic）时总输入 = Input + CacheRead + CacheWrite。
+//   · 缓存命中的拆法与 core.Usage 契约一致：metrics.jsonl 里的 Input **已是总输入**
+//     （Anthropic 协议在 provider 层已把 CacheRead/CacheWrite 加进 Input；
+//     InputSemantics 只记录这一行是怎么判定的，不是「还要不要加缓存」的指令）。
+//     缓存命中率 = CacheRead / Input；历史坏行若 CacheRead+CacheWrite > Input（曾把
+//     Anthropic 端点误标成「已含缓存」），按未含语义补回总输入，避免命中率 >100%。
 //   · 不估算「工具定义占多少 token」这类不可知数据；构成环只展示 usage 自报的量。
 //
 // 安全边界：只监听 127.0.0.1；只读；不代理任何写操作；静态文件白名单在 public/ 下。
@@ -163,12 +166,12 @@ export function providerOf(key) {
   return i >= 0 ? key.slice(0, i) : ''
 }
 
-// 输入语义：空 = 旧行，按 OpenAI（inclusive）处理 —— 本机历史数据里 95% 以上是这种。
-function isInclusive(sem) {
-  const s = String(sem || '')
-  // 空 = 旧行，按 OpenAI 语义处理；Anthropic 的 protocol marker 是「未含」而不是字面 exclusive。
-  if (s.includes('exclusive') || s.includes('anthropic')) return false
-  return true
+// effectiveInput：metrics 行的总输入。core.Usage 契约里 Input 已经是总输入（Anthropic
+// 协议由 provider 层归一），正常行原样返回；只有 CacheRead+CacheWrite > Input（历史行
+// 被误标成「已含缓存」、Input 其实是未命中段）时补回缓存，避免命中率 >100%。
+function effectiveInput(input, cacheRead, cacheWrite) {
+  const cacheTotal = cacheRead + cacheWrite
+  return input < cacheTotal ? input + cacheTotal : input
 }
 
 // 金额有两个数（与 desktop/bridge/metrics.go 的 Total / ListTotal 同源）：
@@ -180,11 +183,14 @@ function costFromTable(entry, prices) {
   const p = priceFor(prices, entry.provider, entry.model)
   if (!p) return null
   const u = entry.raw?.Usage || {}
-  const miss = Math.max(0, Number(u.Input || 0) - Number(u.CacheRead || 0) - Number(u.CacheWrite || 0))
+  const cacheRead = Number(u.CacheRead || 0)
+  const cacheWrite = Number(u.CacheWrite || 0)
+  const billed = effectiveInput(Number(u.Input || 0), cacheRead, cacheWrite)
+  const miss = Math.max(0, billed - cacheRead - cacheWrite)
   const usd =
     (miss * p.input +
-      Number(u.CacheRead || 0) * p.cacheRead +
-      Number(u.CacheWrite || 0) * p.cacheWrite +
+      cacheRead * p.cacheRead +
+      cacheWrite * p.cacheWrite +
       Number(u.Output || 0) * p.output) /
     1e6
   return usd
@@ -227,9 +233,11 @@ export function normalizeMetric(raw, prices = {}) {
   const cacheRead = Number(u.CacheRead || 0)
   const cacheWrite = Number(u.CacheWrite || 0)
   const reasoning = Math.min(Number(u.Reasoning || 0), output)
-  const inclusive = isInclusive(u.InputSemantics)
-  const billedInput = inclusive ? input : input + cacheRead + cacheWrite
-  const uncachedInput = inclusive ? Math.max(0, input - cacheRead - cacheWrite) : input
+  // Input 已是总输入（core.Usage 契约）；InputSemantics 只做自证，不再重复相加。
+  // 否则 protocol:anthropic 的 Minimax token-plan 会把 CacheRead 加两次：总 Token 翻倍、
+  // 命中率从 ~99% 变成 ~50%（2026-12-20 报障）。
+  const billedInput = effectiveInput(input, cacheRead, cacheWrite)
+  const uncachedInput = Math.max(0, billedInput - cacheRead - cacheWrite)
   const cost = costUsdOf({ raw, provider: raw.Provider, model: raw.Model }, prices)
   return {
     raw,
@@ -412,9 +420,9 @@ export function usageTotalsOf(u) {
   const cacheRead = Number(u.CacheRead || 0)
   const cacheWrite = Number(u.CacheWrite || 0)
   const reasoning = Math.min(Number(u.Reasoning || 0), output)
-  const inclusive = isInclusive(u.InputSemantics)
-  const billedInput = inclusive ? input : input + cacheRead + cacheWrite
-  const uncachedInput = inclusive ? Math.max(0, input - cacheRead - cacheWrite) : input
+  // 与 normalizeMetric 同一条口径：Input 已是总输入，坏行按 effectiveInput 补回。
+  const billedInput = effectiveInput(input, cacheRead, cacheWrite)
+  const uncachedInput = Math.max(0, billedInput - cacheRead - cacheWrite)
   const c = u.Cost || {}
   return {
     tokens: billedInput + output,

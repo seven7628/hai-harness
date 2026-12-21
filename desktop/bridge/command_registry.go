@@ -157,12 +157,6 @@ const (
 	CmdFileOpen  Command = "file_open"
 	CmdFileSave  Command = "file_save"
 	CmdFileClose Command = "file_close"
-	// CmdOfficeKitStatus 办公组件（LibreOffice kit）状态（R08d，实现见 office.go）。
-	// payload {refresh?: bool} → {kit:{available,state,source,bin,root,version,platform,
-	// sizeBytes,license,licenseUrl,sourceUrl,reason,errors,platforms,pinnedVersion}}。
-	// 不可用**不是错误**（ok:true + available:false）：设置页据此展示安装方式，
-	// 且 office tools 不会注册（不给模型一个必然失败的工具）。
-	CmdOfficeKitStatus Command = "office_kit_status"
 	// CmdMediaProbe 音视频元信息 + 直放判断（R08c，实现见 media_probe.go / media_matrix.go）。
 	// payload {path, workspace?} → {path, size, modified_ms, available, state, duration_ms,
 	// bit_rate, streams, playback{mode,kind,container,video_codec,audio_codec,reason,probed}, cached}。

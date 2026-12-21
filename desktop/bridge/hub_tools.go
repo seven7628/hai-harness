@@ -170,6 +170,10 @@ func (m *manager) buildHubEngine(ws *workspaceRuntime, sid string, spec *hubSess
 	registerHubWorkspaceTools(eng, svc, func(code, message string) {
 		m.emitHubAlert(hubAlertEvent{Code: code, AgentID: p.ID, Message: message})
 	})
+	// 图像生成（P3 Hub 时间线卡片，2026-12-16）：与项目会话同一个 image_gen 工具
+	// （后端没配时 registerImageGenTool 内部不注册）；参考图锚点是智能体的 home。
+	// 放在 applyHubToolPolicy 之前：readonly 预设照常撤下（image_gen 非只读）。
+	m.registerImageGenTool(eng, ws.path)
 	applyHubToolPolicy(context.Background(), eng, p.Tools)
 	return eng, effortRef
 }

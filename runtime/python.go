@@ -3,7 +3,7 @@
 // PDF 抽取/预览与办公样本需要 Python 侧依赖，但用户机器上的 Python 环境
 // 不可依赖：系统自带 / Homebrew / Anaconda 各不相同，预装了哪些库完全未知。因此自管
 // 一份隔离运行时 —— ~/.go-code/runtime/python/{venv,requirements.lock} —— 由本包
-// bootstrap（建 venv + 按锁文件装依赖），后续 refextract / officekit 直接用它。
+// bootstrap（建 venv + 按锁文件装依赖），后续 refextract 直接用它。
 //
 // 两个实测前提（2026-09，改动本包前先读）：
 //
@@ -153,7 +153,7 @@ type Runtime struct {
 type Python struct {
 	Root       string // 运行时根（~/.go-code/runtime/python）
 	VenvDir    string // venv 目录（Root/venv）
-	VenvPython string // venv 解释器绝对路径（refextract / officekit 该用的就是它）
+	VenvPython string // venv 解释器绝对路径（refextract 该用的就是它）
 	Base       string // 基座解释器（建 venv 时所用；排查版本问题看它）
 	Created    bool   // 本次 Ensure 是否真的执行了创建（false = 命中已有环境）
 }

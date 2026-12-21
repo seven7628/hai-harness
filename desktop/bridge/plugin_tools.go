@@ -132,8 +132,6 @@ func (m *manager) buildPluginEngine(ws *workspaceRuntime, sid, prov, model, effo
 		nil, // mesh Hub：分流点 6 —— 插件会话不进 Session Mesh（session_* 不注册）
 		m.pythonRuntime(), m.loadSkillOnLoadHook(), m.bashEgoBeforeExec(), m.memoryConfig(),
 	)
-	// 办公组件验收工具（§7.1 允许清单含 office）：kit 不可用时注册函数自己跳过。
-	m.registerOfficeTools(eng, ws.path)
 	// ⚠ 刻意**不**注册 registerUITools / registerSurfaceTools：
 	//   ui_inspect（读宿主 UI 快照）、surface_*（装/卸插件）都在 §7.2/D11 的剔除表里。
 	//   项目会话（buildLoop 的非插件分支）照旧注册，那里是用户自己的操作面。

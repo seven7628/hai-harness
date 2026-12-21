@@ -3,6 +3,8 @@ package agenthub
 import (
 	"fmt"
 	"time"
+
+	"github.com/seven7628/hai-harness/core"
 )
 
 // SenderKind 是消息发送者的类型。
@@ -90,16 +92,21 @@ type Message struct {
 	Text    string       `json:"text,omitempty"`
 	// Attachments 是这条消息的图片/文件引用。图片以 data URL 持久化 —— 前端刷新
 	// 后仍能直接渲染，不用回读会话 jsonl；文件只是路径引用（后端不读内容）。
-	Attachments []Attachment   `json:"attachments,omitempty"`
-	Mentions    []AgentID      `json:"mentions,omitempty"`
-	MentionAll  bool           `json:"mention_all,omitempty"`
-	ReplyToSeq  int64          `json:"reply_to_seq,omitempty"`
-	Intent      Intent         `json:"intent,omitempty"`
-	TaskID      TaskID         `json:"task_id,omitempty"`
-	Turn        int            `json:"turn,omitempty"`
-	Visibility  Visibility     `json:"visibility"`
-	Refs        map[string]any `json:"refs,omitempty"`
-	CreatedAt   time.Time      `json:"created_at"`
+	Attachments []Attachment `json:"attachments,omitempty"`
+	// Media 是这条消息附带产出的**媒体引用**（Hub 时间线卡片，P3 2026-12-16）。
+	// 只存引用（core.MediaRef，无字节）—— 字节在 ~/.go-code/media，前端经 media_path +
+	// hai-media:// 解析。与 Attachments 是两条路：Attachments 是**用户输入**，Media 是
+	// **智能体产出**（image_gen / hosted image_generation）。
+	Media      []core.MediaRef `json:"media,omitempty"`
+	Mentions   []AgentID       `json:"mentions,omitempty"`
+	MentionAll bool            `json:"mention_all,omitempty"`
+	ReplyToSeq int64           `json:"reply_to_seq,omitempty"`
+	Intent     Intent          `json:"intent,omitempty"`
+	TaskID     TaskID          `json:"task_id,omitempty"`
+	Turn       int             `json:"turn,omitempty"`
+	Visibility Visibility      `json:"visibility"`
+	Refs       map[string]any  `json:"refs,omitempty"`
+	CreatedAt  time.Time       `json:"created_at"`
 }
 
 // OwnerOnlyPlaceholder 是 owner-only 消息进入其他智能体上下文时的替身，绝不泄露正文。
@@ -156,6 +163,7 @@ func (m Message) Redacted(isHuman bool) Message {
 	}
 	m.Text = OwnerOnlyPlaceholder
 	m.Attachments = nil // owner-only 附件（图片 data URL/文件名）同样不能泄给其他读方
+	m.Media = nil       // owner-only 产出的媒体引用同理（sha/id 也不能外泄）
 	m.Refs = nil
 	m.Mentions = nil
 	m.MentionAll = false

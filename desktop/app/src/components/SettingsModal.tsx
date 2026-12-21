@@ -4,7 +4,7 @@ import { useAppStore, SUBAGENT_CONCURRENCY_DEFAULT, COMPRESS_THRESHOLD_DEFAULT, 
 import { useT } from '../i18n'
 import { meshUUID, meshToken } from '../lib/meshRand'
 import { copyText } from '../lib/clipboard'
-import { AccessIcon, BarChart, ChevronDown, EyeIcon, EyeOffIcon, Gear, Globe, HookIcon, LayersIcon, PaletteIcon, PinIcon, SendIcon, SessionIcon, Smartphone, Sparkles, TerminalIcon, UsersIcon } from './icons'
+import { AccessIcon, BarChart, ChevronDown, EyeIcon, EyeOffIcon, Gear, Globe, HookIcon, LayersIcon, PaletteIcon, PinIcon, RefreshIcon, SendIcon, SessionIcon, Smartphone, Sparkles, TerminalIcon, UsersIcon } from './icons'
 import { BrowserSettingsEditor } from './BrowserSettingsEditor'
 import { ComputerSettingsEditor } from './ComputerSettingsEditor'
 import { IMSettingsEditor } from './IMSettingsEditor'
@@ -14,6 +14,7 @@ import { HooksTab } from './HooksTab'
 import SurfacesPage from './SurfacesPage'
 import MobileTab from './MobileTab'
 import UsageStats from './UsageStats'
+import UpdateTab from './UpdateTab'
 import ProviderPage from './ProviderPage'
 import Sel, { type SelOption } from './Sel'
 import SetHead from './SetHead'
@@ -25,7 +26,7 @@ import { bridge } from '../lib/bridge'
 
 // 左侧导航分组（5 组 14 项：基础 / 模型 / 能力 / 连接 / 数据）。
 // 表驱动而非七段硬编码：新增模块只加一行，分组标题由 label 决定（null = 不显示分组标题）。
-type SettingsTab = 'general' | 'appearance' | 'shortcuts' | 'provider' | 'mcp' | 'hooks' | 'plugin' | 'surfaces' | 'im' | 'mesh' | 'conversation' | 'mobile' | 'memory' | 'usage'
+type SettingsTab = 'general' | 'appearance' | 'shortcuts' | 'provider' | 'mcp' | 'hooks' | 'plugin' | 'surfaces' | 'im' | 'mesh' | 'conversation' | 'mobile' | 'memory' | 'usage' | 'update'
 const NAV_GROUPS: { id: string; label: string | null; items: { key: SettingsTab; label: string; icon: ReactElement }[] }[] = [
   {
     id: 'base',
@@ -73,11 +74,18 @@ const NAV_GROUPS: { id: string; label: string | null; items: { key: SettingsTab;
       { key: 'usage', label: 'settings.usage', icon: <BarChart size={14} /> },
     ],
   },
+  {
+    id: 'about',
+    // 关于组：应用自身的版本与自更新（2026-12-16）。放在最后 —— 日常调参不在这里，
+    // 但「检查更新」是用户找得到的固定位置。
+    label: 'settings.nav.about',
+    items: [{ key: 'update', label: 'settings.update', icon: <RefreshIcon size={14} /> }],
+  },
 ]
 
 // 设置弹窗：两栏（左窄导航 + 右宽内容），背景虚化（.modal-hint.blur backdrop-filter）。
 // 分区见 NAV_GROUPS：通用、外观、快捷键、模型服务、外部工具、自动化、插件、面板、消息接入、
-// 会话协作、群聊引擎、手机连接、项目记忆、用量。
+// 会话协作、群聊引擎、手机连接、项目记忆、用量、软件更新。
 // 持久化：settings.json（~/.go-code；mock=localStorage）；API key 明文落 settings.json provider 段
 //（providerSave，2026-08-16 用户决策；key 输入框草稿保存后清空不回显，providerKeys 指示已设置）。
 export default function SettingsModal() {
@@ -150,6 +158,7 @@ export default function SettingsModal() {
           {tab === 'mobile' && <MobileTab />}
           {tab === 'memory' && <MemoryTab />}
           {tab === 'usage' && <UsageStats />}
+          {tab === 'update' && <UpdateTab />}
         </div>
       </div>
     </>
@@ -359,9 +368,6 @@ function GeneralTab() {
           {externalSkillsImported > 0 ? t('settings.skillsImport.done').replace('{n}', String(externalSkillsImported)) : t('settings.skillsImport.none')}
         </div>
       )}
-      {/* 办公组件（LibreOffice kit，R08d）：版本/体积/许可/路径/状态 + 重新探测。
-          只展示与说明，**不自动下载** —— 分发是 PR-13。 */}
-      <OfficeKitSection />
       {/* 语音输入（STT）：整段折进可折叠卡片（默认收起）——OpenAI 兼容 /audio/transcriptions 端点 */}
       <STTSection />
     </>
@@ -1925,96 +1931,6 @@ function DreamSection() {
           error={detailError}
         />
       )}
-    </>
-  )
-}
-
-// —— 办公组件（LibreOffice kit，R08d）——
-//
-// 这一块是「用户能不能看懂自己有没有、为什么没有」的唯一落点：状态 + 版本 + 体积 +
-// 许可 + 路径 + 一个「重新探测」。安装动作**不在这里**（不自动下载，分发是 PR-13），
-// 只给手动的说明与目标目录 —— 让用户能把 kit 放对地方，而不是看着「未安装」没辙。
-const OFFICE_PLATFORM_LABEL: Record<string, string> = {
-  'darwin-arm64': 'macOS · Apple Silicon',
-  'darwin-x64': 'macOS · Intel',
-  'windows-x64': 'Windows · x64',
-  'linux-x64': 'Linux · x64',
-}
-
-function fmtKitSize(n: number): string {
-  if (n >= 1 << 30) return `${(n / (1 << 30)).toFixed(1)} GB`
-  if (n >= 1 << 20) return `${Math.round(n / (1 << 20))} MB`
-  return `${n} B`
-}
-
-function OfficeKitSection() {
-  const t = useT()
-  const kit = useAppStore((s) => s.officeKit)
-  const loading = useAppStore((s) => s.officeKitLoading)
-  const fetchOfficeKit = useAppStore((s) => s.fetchOfficeKit)
-  const [open, setOpen] = useState(false)
-  // 打开设置页时如果还没查过就查一次（App 启动已经查过；这里覆盖「启动时 bridge 还没起」）。
-  useEffect(() => {
-    if (!kit && !loading) void fetchOfficeKit()
-  }, [kit, loading, fetchOfficeKit])
-  const stateLabel = !kit
-    ? '—'
-    : kit.available
-      ? t('office.kit.state.ok')
-      : kit.state === 'invalid'
-        ? t('office.kit.state.invalid')
-        : t('office.kit.state.missing')
-  const sourceLabel = kit?.source === 'system' ? t('office.kit.source.system') : kit?.source === 'kit' ? t('office.kit.source.kit') : ''
-  return (
-    <>
-      <div className="settings-sec-title">
-        {t('office.kit.title')}
-        <span className={`okb-badge ${kit?.available ? 'ok' : kit ? 'bad' : ''}`} data-office-kit-state={kit?.state ?? 'unknown'}>{stateLabel}</span>
-      </div>
-      <div className="set-row">
-        <div>
-          <div className="set-label">{t('office.kit.subtitle')}</div>
-          <div className="set-desc">{t('office.kit.desc')}</div>
-          {/* 工具注册是启动期快照（desktop/bridge/office_tools.go）：状态可以热刷新，
-              问 agent 要 office_convert/office_render 必须重启 —— 写在这里，别让
-              「重新探测」暗示工具也热生效。 */}
-          <div className="set-desc">{t('office.kit.restartHint')}</div>
-          {kit && (
-            <div className="okb-meta">
-              <div><span className="okb-k">{t('office.kit.version')}</span><span className="okb-v mono">{kit.version || '—'}{sourceLabel ? `（${sourceLabel}）` : ''}</span></div>
-              <div><span className="okb-k">{t('office.kit.size')}</span><span className="okb-v mono">{kit.sizeBytes > 0 ? fmtKitSize(kit.sizeBytes) : '—'}</span></div>
-              <div><span className="okb-k">{t('office.kit.license')}</span><span className="okb-v">{kit.license || '—'}</span></div>
-              <div><span className="okb-k">{t('office.kit.path')}</span><span className="okb-v mono okb-path" title={kit.bin || kit.root || ''}>{kit.bin || kit.root || '—'}</span></div>
-            </div>
-          )}
-        </div>
-        <button className="btn" disabled={loading} onClick={() => void fetchOfficeKit(true)}>
-          {loading ? t('office.kit.probing') : t('office.kit.reprobe')}
-        </button>
-      </div>
-      {kit?.reason && <div className="external-skills-feedback error">{kit.reason}</div>}
-      {kit?.errors && kit.errors.length > 0 && <div className="external-skills-feedback error okb-errors mono">{kit.errors.join(' · ')}</div>}
-      <div className="set-row">
-        <div>
-          <div className="set-label">{t('office.kit.howto')}</div>
-          <div className="set-desc">{t('office.kit.install.manual')}</div>
-          {open && kit && (
-            <div className="okb-platforms">
-              {kit.platforms.map((p) => (
-                <div className="okb-platform" key={p.id}>
-                  <span className="okb-p-name">{OFFICE_PLATFORM_LABEL[p.id] ?? p.id}</span>
-                  <span className="okb-p-supply">{p.supply === 'system' ? t('office.kit.supply.system') : t('office.kit.supply.kit')}</span>
-                  <span className="okb-p-size mono">{p.sizeBytes > 0 ? fmtKitSize(p.sizeBytes) : '—'}</span>
-                  <span className="okb-p-note">{p.note ?? ''}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-        <button className="btn link" onClick={() => setOpen((v) => !v)}>
-          {open ? t('office.kit.howto.hide') : t('office.kit.howto.show')}
-        </button>
-      </div>
     </>
   )
 }

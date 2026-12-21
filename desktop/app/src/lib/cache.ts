@@ -20,6 +20,20 @@ export interface CacheHit {
   overInput: boolean
 }
 
+/** effectiveInput：总输入 token 的唯一修正口径（与 Go core.Usage.EffectiveInput /
+ *  上下文洞察插件 effectiveInput 同口径）。
+ *
+ * core.Usage 契约里 `input` 已是总输入（含缓存命中/写入）；但历史记录在端点计数
+ * 形状误判（被标成「已含缓存」而端点其实返回未命中段）时会留下 cacheRead+cacheWrite
+ * > input 的不可能行。对这类行把缓存量补回，避免会话累计命中率 >100% 被夹成 100%。
+ * 正常行原样返回；幂等。 */
+export function effectiveInput(input?: number, cacheRead?: number, cacheWrite?: number): number {
+  const inTok = Number.isFinite(input) ? Math.max(0, input as number) : 0
+  const cr = Number.isFinite(cacheRead) ? Math.max(0, cacheRead as number) : 0
+  const cw = Number.isFinite(cacheWrite) ? Math.max(0, cacheWrite as number) : 0
+  return inTok < cr + cw ? inTok + cr + cw : inTok
+}
+
 export function cacheHit(cacheRead?: number, input?: number): CacheHit {
   const cr = Number.isFinite(cacheRead) ? Math.max(0, cacheRead as number) : 0
   const inTok = Number.isFinite(input) ? Math.max(0, input as number) : 0
