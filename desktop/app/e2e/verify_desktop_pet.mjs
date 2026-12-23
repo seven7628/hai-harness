@@ -244,11 +244,23 @@ const run = (async () => {
     })
     await petWin.locator('[data-pet-field="asr-base-url"]').fill('https://dashscope.aliyuncs.com')
     await petWin.locator('[data-pet-field="asr-workspace-id"]').fill('ws_asr_e2e')
+    // 音色下拉：mlx_audio 预设 9 个 Qwen3-TTS 音色；切换供应商时落到默认音色 Vivian
+    await petWin.locator('[data-pet-field="tts-provider"]').fill('mlx_audio')
+    await waitFor(async () => (await petWin.locator('[data-pet-field="tts-voice"]').inputValue()) === 'Vivian', {
+      timeout: 5000, label: 'mlx_audio 默认音色 Vivian',
+    })
+    const mlxVoices = await petWin.locator('[data-pet-field="tts-voice"] option').evaluateAll((els) => els.map((e) => e.value))
+    if (mlxVoices.length === 9 && mlxVoices.includes('Vivian') && mlxVoices.includes('Serena') && mlxVoices.includes('Uncle_Fu')) {
+      ok('音色下拉：mlx_audio 9 个预设音色（默认 Vivian）')
+    } else bad(`音色下拉 mlx_audio 选项异常: ${JSON.stringify(mlxVoices)}`)
     await petWin.locator('[data-pet-field="tts-provider"]').fill('aliyun_dashscope')
     await waitFor(async () => (await petWin.locator('[data-pet-field="tts-model"]').inputValue()) === 'qwen3-tts-flash', {
       timeout: 5000, label: 'TTS 模型自动填充',
     })
-    await petWin.locator('[data-pet-field="tts-voice"]').fill('Ethan')
+    await waitFor(async () => (await petWin.locator('[data-pet-field="tts-voice"]').inputValue()) === 'Cherry', {
+      timeout: 5000, label: '切到 aliyun 后音色回到默认 Cherry',
+    })
+    await petWin.locator('[data-pet-field="tts-voice"]').selectOption('Ethan')
     await petWin.locator('[data-pet-field="tts-base-url"]').fill('https://dashscope-intl.aliyuncs.com')
     await petWin.locator('[data-pet-field="tts-workspace-id"]').fill('ws_tts_e2e')
     await petWin.locator('[data-pet-field="api-key"]').fill(SECRET)

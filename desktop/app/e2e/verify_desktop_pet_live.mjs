@@ -287,7 +287,7 @@ const run = (async () => {
     await petWin.locator('[data-pet-field="asr-base-url"]').fill(ALIYUN_BASE)
     await petWin.locator('[data-pet-field="tts-provider"]').fill('aliyun_dashscope')
     await waitFor(async () => (await petWin.locator('[data-pet-field="tts-model"]').inputValue()) === 'qwen3-tts-flash', { timeout: 5000, label: 'TTS 模型自动填充' })
-    await petWin.locator('[data-pet-field="tts-voice"]').fill('Cherry')
+    await petWin.locator('[data-pet-field="tts-voice"]').selectOption('Cherry')
     await petWin.locator('[data-pet-field="tts-base-url"]').fill(ALIYUN_BASE)
     await petWin.locator('[data-pet-field="api-key"]').fill(KEY)
     await petWin.locator('[data-pet-action="save"]').click({ timeout: 15000 })

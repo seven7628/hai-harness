@@ -9,6 +9,7 @@ import { useT } from '../i18n'
 import { useRealtimeVoice, localizeVoiceError, statusLabelKey } from '../voice/useRealtimeVoice'
 import { VOICE_GLOBAL_SESSION_ID, VOICE_RPC_API, speechConfigGet, speechConfigSet } from '../voice/voiceRpc'
 import { useVoiceStore } from '../voice/voiceStore'
+import { ASR_PROVIDERS, TTS_PROVIDERS, defaultTtsVoice, isAliyunProvider, isMLXAudioProvider, ttsVoiceLabel, ttsVoiceOptions } from '../lib/ttsVoices'
 import { derivePetBubble } from './petBubble'
 import './pet.css'
 
@@ -23,14 +24,11 @@ const SETTINGS_W = 380
 const SETTINGS_H = 600
 const BUBBLE_IDLE_MS = 20_000
 
-const TTS_VOICES = ['Cherry', 'Ethan', 'Nofish', 'Chelsie', 'Serena', 'Dylan']
-const TTS_PROVIDERS = ['fake', 'aliyun_dashscope']
-const ASR_PROVIDERS = ['fake', 'aliyun_dashscope']
-
 const ACTIVE_STATUSES = new Set(['listening', 'transcribing', 'thinking', 'speaking', 'connecting'])
 
 function providerDefaultModel(provider: string, kind: 'tts' | 'asr'): string {
   if (provider === 'aliyun_dashscope') return kind === 'tts' ? 'qwen3-tts-flash' : 'qwen3-asr-flash'
+  if (isMLXAudioProvider(provider)) return ''
   return kind === 'tts' ? 'fake-tts' : 'fake-asr'
 }
 
@@ -240,12 +238,12 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
     const v = settings?.voice ?? {}
     setRealtimeOn((v.mode ?? (v.enabled ? 'text_speech' : 'text_only')) === 'realtime_voice')
     setAsrProvider(v.asr?.provider ?? 'fake')
-    setAsrModel(v.asr?.model ?? (v.asr?.provider === 'aliyun_dashscope' ? 'qwen3-asr-flash' : 'fake-asr'))
+    setAsrModel(v.asr?.model ?? providerDefaultModel(v.asr?.provider ?? '', 'asr'))
     setAsrBaseUrl(v.asr?.base_url ?? '')
     setAsrWorkspaceId(v.asr?.workspace_id ?? '')
     setTtsProvider(v.speech?.provider ?? 'fake')
-    setTtsModel(v.speech?.model ?? (v.speech?.provider === 'aliyun_dashscope' ? 'qwen3-tts-flash' : 'fake-tts'))
-    setVoiceId(v.speech?.voice_id ?? 'Cherry')
+    setTtsModel(v.speech?.model ?? providerDefaultModel(v.speech?.provider ?? '', 'tts'))
+    setVoiceId(v.speech?.voice_id ?? defaultTtsVoice(v.speech?.provider))
     setTtsBaseUrl(v.speech?.base_url ?? '')
     setTtsWorkspaceId(v.speech?.workspace_id ?? '')
     setApiKey('')
@@ -274,6 +272,16 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
     setNotice('')
     setError('')
     try {
+      if (realtimeOn && isMLXAudioProvider(asrProvider) && (!asrModel.trim() || asrModel.trim() === 'fake-asr')) {
+        setError(t('pet.needModel'))
+        setSaving(false)
+        return
+      }
+      if (isMLXAudioProvider(ttsProvider) && (!ttsModel.trim() || ttsModel.trim() === 'fake-tts')) {
+        setError(t('pet.needModel'))
+        setSaving(false)
+        return
+      }
       const cur = settings.voice ?? {}
       const mode = realtimeOn
         ? 'realtime_voice'
@@ -295,7 +303,7 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
           ...(cur.speech ?? {}),
           provider: ttsProvider.trim() || 'fake',
           model: ttsModel.trim() || providerDefaultModel(ttsProvider.trim(), 'tts'),
-          voice_id: voiceId.trim() || 'Cherry',
+          voice_id: voiceId.trim() || defaultTtsVoice(ttsProvider),
           base_url: ttsBaseUrl.trim(),
           workspace_id: ttsWorkspaceId.trim(),
           storage_format: cur.speech?.storage_format ?? 'wav',
@@ -599,9 +607,10 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
                   const v = e.target.value
                   setAsrProvider(v)
                   if (v === 'aliyun_dashscope' && (!asrModel.trim() || asrModel === 'fake-asr')) setAsrModel('qwen3-asr-flash')
+                  else if (isMLXAudioProvider(v) && (!asrModel.trim() || asrModel === 'fake-asr' || asrModel === 'qwen3-asr-flash')) setAsrModel('')
                   else if (v === 'fake' && asrModel === 'qwen3-asr-flash') setAsrModel('fake-asr')
                 }}
-                placeholder="fake / aliyun_dashscope"
+                placeholder="fake / aliyun_dashscope / mlx_audio"
               />
             </label>
             <datalist id="pet-asr-providers">
@@ -609,19 +618,19 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
             </datalist>
             <label className="pet-field">
               <span>{t('pet.model')}</span>
-              <input data-pet-field="asr-model" value={asrModel} onChange={(e) => setAsrModel(e.target.value)} placeholder="fake-asr / qwen3-asr-flash" />
+              <input data-pet-field="asr-model" value={asrModel} onChange={(e) => setAsrModel(e.target.value)} placeholder={isMLXAudioProvider(asrProvider) ? '本地模型目录（…/models/Qwen3-ASR-0.6B-8bit）' : 'fake-asr / qwen3-asr-flash'} />
             </label>
-            {asrProvider.trim() === 'aliyun_dashscope' ? (
-              <>
-                <label className="pet-field">
-                  <span>{t('pet.baseUrl')}</span>
-                  <input data-pet-field="asr-base-url" value={asrBaseUrl} onChange={(e) => setAsrBaseUrl(e.target.value)} placeholder="https://dashscope.aliyuncs.com" />
-                </label>
-                <label className="pet-field">
-                  <span>{t('pet.workspaceId')}</span>
-                  <input data-pet-field="asr-workspace-id" value={asrWorkspaceId} onChange={(e) => setAsrWorkspaceId(e.target.value)} placeholder="ws_…" />
-                </label>
-              </>
+            {isAliyunProvider(asrProvider) || isMLXAudioProvider(asrProvider) ? (
+              <label className="pet-field">
+                <span>{t('pet.baseUrl')}</span>
+                <input data-pet-field="asr-base-url" value={asrBaseUrl} onChange={(e) => setAsrBaseUrl(e.target.value)} placeholder={isMLXAudioProvider(asrProvider) ? 'http://127.0.0.1:8000' : 'https://dashscope.aliyuncs.com'} />
+              </label>
+            ) : null}
+            {isAliyunProvider(asrProvider) ? (
+              <label className="pet-field">
+                <span>{t('pet.workspaceId')}</span>
+                <input data-pet-field="asr-workspace-id" value={asrWorkspaceId} onChange={(e) => setAsrWorkspaceId(e.target.value)} placeholder="ws_…" />
+              </label>
             ) : null}
 
             <div className="pet-section-title">{t('pet.tts')}</div>
@@ -635,9 +644,12 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
                   const v = e.target.value
                   setTtsProvider(v)
                   if (v === 'aliyun_dashscope' && (!ttsModel.trim() || ttsModel === 'fake-tts')) setTtsModel('qwen3-tts-flash')
+                  else if (isMLXAudioProvider(v) && (!ttsModel.trim() || ttsModel === 'fake-tts' || ttsModel === 'qwen3-tts-flash')) setTtsModel('')
                   else if (v === 'fake' && ttsModel === 'qwen3-tts-flash') setTtsModel('fake-tts')
+                  const opts = ttsVoiceOptions(v)
+                  if (opts.length > 0 && !opts.some((o) => o.id === voiceId.trim())) setVoiceId(defaultTtsVoice(v))
                 }}
-                placeholder="fake / aliyun_dashscope"
+                placeholder="fake / aliyun_dashscope / mlx_audio"
               />
             </label>
             <datalist id="pet-tts-providers">
@@ -645,32 +657,40 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
             </datalist>
             <label className="pet-field">
               <span>{t('pet.model')}</span>
-              <input data-pet-field="tts-model" value={ttsModel} onChange={(e) => setTtsModel(e.target.value)} placeholder="fake-tts / qwen3-tts-flash" />
+              <input data-pet-field="tts-model" value={ttsModel} onChange={(e) => setTtsModel(e.target.value)} placeholder={isMLXAudioProvider(ttsProvider) ? '本地模型目录（…/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit）' : 'fake-tts / qwen3-tts-flash'} />
             </label>
             <label className="pet-field">
               <span>{t('pet.voice')}</span>
-              <input
-                data-pet-field="tts-voice"
-                list="pet-tts-voices"
-                value={voiceId}
-                onChange={(e) => setVoiceId(e.target.value)}
-                placeholder="Cherry"
-              />
+              {ttsVoiceOptions(ttsProvider, voiceId).length > 0 ? (
+                <select
+                  data-pet-field="tts-voice"
+                  value={voiceId}
+                  onChange={(e) => setVoiceId(e.target.value)}
+                >
+                  {ttsVoiceOptions(ttsProvider, voiceId).map((o) => (
+                    <option key={o.id} value={o.id}>{ttsVoiceLabel(ttsProvider, o.id, t)}</option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  data-pet-field="tts-voice"
+                  value={voiceId}
+                  onChange={(e) => setVoiceId(e.target.value)}
+                  placeholder={defaultTtsVoice(ttsProvider)}
+                />
+              )}
             </label>
-            <datalist id="pet-tts-voices">
-              {TTS_VOICES.map((v) => <option key={v} value={v} />)}
-            </datalist>
-            {ttsProvider.trim() === 'aliyun_dashscope' ? (
-              <>
-                <label className="pet-field">
-                  <span>{t('pet.baseUrl')}</span>
-                  <input data-pet-field="tts-base-url" value={ttsBaseUrl} onChange={(e) => setTtsBaseUrl(e.target.value)} placeholder="https://dashscope.aliyuncs.com" />
-                </label>
-                <label className="pet-field">
-                  <span>{t('pet.workspaceId')}</span>
-                  <input data-pet-field="tts-workspace-id" value={ttsWorkspaceId} onChange={(e) => setTtsWorkspaceId(e.target.value)} placeholder="ws_…" />
-                </label>
-              </>
+            {isAliyunProvider(ttsProvider) || isMLXAudioProvider(ttsProvider) ? (
+              <label className="pet-field">
+                <span>{t('pet.baseUrl')}</span>
+                <input data-pet-field="tts-base-url" value={ttsBaseUrl} onChange={(e) => setTtsBaseUrl(e.target.value)} placeholder={isMLXAudioProvider(ttsProvider) ? 'http://127.0.0.1:8000' : 'https://dashscope.aliyuncs.com'} />
+              </label>
+            ) : null}
+            {isAliyunProvider(ttsProvider) ? (
+              <label className="pet-field">
+                <span>{t('pet.workspaceId')}</span>
+                <input data-pet-field="tts-workspace-id" value={ttsWorkspaceId} onChange={(e) => setTtsWorkspaceId(e.target.value)} placeholder="ws_…" />
+              </label>
             ) : null}
 
             <div className="pet-section-title">{t('pet.key')}</div>

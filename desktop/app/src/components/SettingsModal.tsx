@@ -24,6 +24,7 @@ import DreamRunDrawer from './DreamRunDrawer'
 import type { MeshSettings, AppSettings, HubConversationSettings } from '../transport/types'
 import type { DreamSettingsInput } from '../store/useAppStore'
 import { bridge } from '../lib/bridge'
+import { ASR_PROVIDERS, TTS_PROVIDERS, defaultTtsVoice, isAliyunProvider, isMLXAudioProvider, ttsVoiceLabel, ttsVoiceOptions } from '../lib/ttsVoices'
 
 // 左侧导航分组（5 组 14 项：基础 / 模型 / 能力 / 连接 / 数据）。
 // 表驱动而非七段硬编码：新增模块只加一行，分组标题由 label 决定（null = 不显示分组标题）。
@@ -540,7 +541,7 @@ function SpeechSection() {
   const [modeDraft, setModeDraft] = useState<'text_only' | 'text_speech' | 'realtime_voice'>(mode)
   const [provider, setProvider] = useState(sp.provider ?? 'fake')
   const [model, setModel] = useState(sp.model ?? 'fake-tts')
-  const [voiceId, setVoiceId] = useState(sp.voice_id ?? 'Cherry')
+  const [voiceId, setVoiceId] = useState(sp.voice_id ?? defaultTtsVoice(sp.provider))
   const [ttsBaseUrl, setTtsBaseUrl] = useState(sp.base_url ?? '')
   const [ttsWorkspaceId, setTtsWorkspaceId] = useState(sp.workspace_id ?? '')
   const [asrProvider, setAsrProvider] = useState(voice.asr?.provider ?? 'fake')
@@ -575,7 +576,7 @@ function SpeechSection() {
   useEffect(() => {
     setProvider(sp.provider ?? 'fake')
     setModel(sp.model ?? 'fake-tts')
-    setVoiceId(sp.voice_id ?? 'Cherry')
+    setVoiceId(sp.voice_id ?? defaultTtsVoice(sp.provider))
     setTtsBaseUrl(sp.base_url ?? '')
     setTtsWorkspaceId(sp.workspace_id ?? '')
   }, [sp.provider, sp.model, sp.voice_id, sp.base_url, sp.workspace_id])
@@ -605,6 +606,14 @@ function SpeechSection() {
       setErr(t('settings.speech.needModel'))
       return
     }
+    if (saveEnabled && isMLXAudioProvider(provider) && model.trim() === 'fake-tts') {
+      setErr(t('settings.speech.mlxModelNeeded'))
+      return
+    }
+    if (saveMode === 'realtime_voice' && isMLXAudioProvider(asrProvider) && (!asrModel.trim() || asrModel.trim() === 'fake-asr')) {
+      setErr(t('settings.speech.mlxAsrModelNeeded'))
+      return
+    }
     const silence = Math.max(100, Math.min(5000, Number(silenceMs) || 600))
     void setSpeechSettings({
       enabled: saveEnabled,
@@ -615,7 +624,7 @@ function SpeechSection() {
             asr: {
               ...(voice.asr ?? {}),
               provider: asrProvider.trim() || 'fake',
-              model: asrModel.trim() || (asrProvider.trim() === 'aliyun_dashscope' ? 'qwen3-asr-flash' : 'fake-asr'),
+              model: asrModel.trim() || (asrProvider.trim() === 'aliyun_dashscope' ? 'qwen3-asr-flash' : isMLXAudioProvider(asrProvider) ? '' : 'fake-asr'),
               streaming: false,
               ...(asrBaseUrl.trim() ? { base_url: asrBaseUrl.trim() } : {}),
               ...(asrWorkspaceId.trim() ? { workspace_id: asrWorkspaceId.trim() } : {}),
@@ -626,8 +635,8 @@ function SpeechSection() {
       speech: {
         ...sp,
         provider: provider.trim() || 'fake',
-        model: model.trim() || (provider.trim() === 'aliyun_dashscope' ? 'qwen3-tts-flash' : 'fake-tts'),
-        voice_id: voiceId.trim() || 'Cherry',
+        model: model.trim() || (provider.trim() === 'aliyun_dashscope' ? 'qwen3-tts-flash' : isMLXAudioProvider(provider) ? '' : 'fake-tts'),
+        voice_id: voiceId.trim() || defaultTtsVoice(provider),
         storage_format: sp.storage_format ?? 'wav',
         storage_sample_rate: sp.storage_sample_rate ?? 24000,
         storage_channels: sp.storage_channels ?? 1,
@@ -693,7 +702,7 @@ function SpeechSection() {
   const summary = modeDraft === 'realtime_voice'
     ? `realtime · ${asrProvider || 'fake'}/${asrModel || 'fake-asr'} · ${provider || 'fake'}/${model || 'fake-tts'}`
     : enabled
-      ? `${provider || 'fake'} · ${model || 'fake-tts'} · ${voiceId || 'Cherry'}`
+      ? `${provider || 'fake'} · ${model || 'fake-tts'} · ${voiceId || defaultTtsVoice(provider)}`
       : t('settings.speech.summaryOff')
   return (
     <div className="stt-card">
@@ -749,11 +758,13 @@ function SpeechSection() {
                   setAsrProvider(v)
                   if (v === 'aliyun_dashscope') {
                     if (!asrModel.trim() || asrModel === 'fake-asr') setAsrModel('qwen3-asr-flash')
+                  } else if (isMLXAudioProvider(v)) {
+                    if (!asrModel.trim() || asrModel === 'fake-asr' || asrModel === 'qwen3-asr-flash') setAsrModel('')
                   } else if (v === 'fake' && asrModel === 'qwen3-asr-flash') {
                     setAsrModel('fake-asr')
                   }
                 }}
-                placeholder="fake / aliyun_dashscope"
+                placeholder={isMLXAudioProvider(asrProvider) ? '本地模型目录（如 …/models/Qwen3-ASR-0.6B-8bit）' : 'fake / aliyun_dashscope / mlx_audio'}
               />
             </div>
             <div className="set-row">
@@ -761,25 +772,30 @@ function SpeechSection() {
                 <div className="set-label">{t('settings.speech.asrModel')}</div>
                 <div className="set-desc">{t('settings.speech.asrModel.desc')}</div>
               </div>
-              <input className="prov-input" value={asrModel} onChange={(e) => setAsrModel(e.target.value)} placeholder="fake-asr / qwen3-asr-flash" />
+              <input className="prov-input" value={asrModel} onChange={(e) => setAsrModel(e.target.value)} placeholder={isMLXAudioProvider(asrProvider) ? '本地模型目录（如 …/models/Qwen3-ASR-0.6B-8bit）' : 'fake-asr / qwen3-asr-flash'} />
             </div>
-            {asrProvider.trim() === 'aliyun_dashscope' ? (
-              <>
-                <div className="set-row">
-                  <div>
-                    <div className="set-label">{t('settings.speech.asrBaseUrl')}</div>
-                    <div className="set-desc">{t('settings.speech.asrBaseUrl.desc')}</div>
-                  </div>
-                  <input className="prov-input" value={asrBaseUrl} onChange={(e) => setAsrBaseUrl(e.target.value)} placeholder="https://dashscope.aliyuncs.com" />
+            {isAliyunProvider(asrProvider) || isMLXAudioProvider(asrProvider) ? (
+              <div className="set-row">
+                <div>
+                  <div className="set-label">{t('settings.speech.asrBaseUrl')}</div>
+                  <div className="set-desc">{t('settings.speech.asrBaseUrl.desc')}</div>
                 </div>
-                <div className="set-row">
-                  <div>
-                    <div className="set-label">{t('settings.speech.asrWorkspaceId')}</div>
-                    <div className="set-desc">{t('settings.speech.asrWorkspaceId.desc')}</div>
-                  </div>
-                  <input className="prov-input" value={asrWorkspaceId} onChange={(e) => setAsrWorkspaceId(e.target.value)} placeholder="ws_…（可选）" />
+                <input
+                  className="prov-input"
+                  value={asrBaseUrl}
+                  onChange={(e) => setAsrBaseUrl(e.target.value)}
+                  placeholder={isMLXAudioProvider(asrProvider) ? 'http://127.0.0.1:8000' : 'https://dashscope.aliyuncs.com'}
+                />
+              </div>
+            ) : null}
+            {isAliyunProvider(asrProvider) ? (
+              <div className="set-row">
+                <div>
+                  <div className="set-label">{t('settings.speech.asrWorkspaceId')}</div>
+                  <div className="set-desc">{t('settings.speech.asrWorkspaceId.desc')}</div>
                 </div>
-              </>
+                <input className="prov-input" value={asrWorkspaceId} onChange={(e) => setAsrWorkspaceId(e.target.value)} placeholder="ws_…（可选）" />
+              </div>
             ) : null}
             <div className="set-row">
               <div>
@@ -804,49 +820,74 @@ function SpeechSection() {
               setProvider(v)
               if (v === 'aliyun_dashscope') {
                 if (!model.trim() || model === 'fake-tts') setModel('qwen3-tts-flash')
-                if (!voiceId.trim()) setVoiceId('Cherry')
+              } else if (isMLXAudioProvider(v)) {
+                if (!model.trim() || model === 'fake-tts' || model === 'qwen3-tts-flash') setModel('')
               } else if (v === 'fake' && model === 'qwen3-tts-flash') {
                 setModel('fake-tts')
               }
+              // 音色：切到有预设的 provider 时，当前值不在预设里就换成该 provider 默认
+              const opts = ttsVoiceOptions(v)
+              if (opts.length > 0 && !opts.some((o) => o.id === voiceId.trim())) {
+                setVoiceId(defaultTtsVoice(v))
+              }
             }}
-            placeholder="fake / aliyun_dashscope"
+            placeholder="fake / aliyun_dashscope / mlx_audio"
           />
         </div>
         <datalist id="speech-provider-presets">
-          <option value="fake" />
-          <option value="aliyun_dashscope" />
+          {Array.from(new Set([...ASR_PROVIDERS, ...TTS_PROVIDERS])).map((p) => (
+            <option key={p} value={p} />
+          ))}
         </datalist>
-        {provider.trim() === 'aliyun_dashscope' ? (
-          <>
-            <div className="set-row">
-              <div>
-                <div className="set-label">{t('settings.speech.baseUrl')}</div>
-                <div className="set-desc">{t('settings.speech.baseUrl.desc')}</div>
-              </div>
-              <input className="prov-input" value={ttsBaseUrl} onChange={(e) => setTtsBaseUrl(e.target.value)} placeholder="https://dashscope.aliyuncs.com" />
+        {isAliyunProvider(provider) || isMLXAudioProvider(provider) ? (
+          <div className="set-row">
+            <div>
+              <div className="set-label">{t('settings.speech.baseUrl')}</div>
+              <div className="set-desc">{t('settings.speech.baseUrl.desc')}</div>
             </div>
-            <div className="set-row">
-              <div>
-                <div className="set-label">{t('settings.speech.workspaceId')}</div>
-                <div className="set-desc">{t('settings.speech.workspaceId.desc')}</div>
-              </div>
-              <input className="prov-input" value={ttsWorkspaceId} onChange={(e) => setTtsWorkspaceId(e.target.value)} placeholder="ws_…（可选）" />
+            <input
+              className="prov-input"
+              value={ttsBaseUrl}
+              onChange={(e) => setTtsBaseUrl(e.target.value)}
+              placeholder={isMLXAudioProvider(provider) ? 'http://127.0.0.1:8000' : 'https://dashscope.aliyuncs.com'}
+            />
+          </div>
+        ) : null}
+        {isAliyunProvider(provider) ? (
+          <div className="set-row">
+            <div>
+              <div className="set-label">{t('settings.speech.workspaceId')}</div>
+              <div className="set-desc">{t('settings.speech.workspaceId.desc')}</div>
             </div>
-          </>
+            <input className="prov-input" value={ttsWorkspaceId} onChange={(e) => setTtsWorkspaceId(e.target.value)} placeholder="ws_…（可选）" />
+          </div>
         ) : null}
         <div className="set-row">
           <div>
             <div className="set-label">{t('settings.speech.model')}</div>
             <div className="set-desc">{t('settings.speech.model.desc')}</div>
           </div>
-          <input className="prov-input" value={model} onChange={(e) => setModel(e.target.value)} placeholder="fake-tts / qwen3-tts-flash" />
+          <input className="prov-input" value={model} onChange={(e) => setModel(e.target.value)} placeholder={isMLXAudioProvider(provider) ? '本地模型目录（如 …/models/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit）' : 'fake-tts / qwen3-tts-flash'} />
         </div>
         <div className="set-row">
           <div>
             <div className="set-label">{t('settings.speech.voiceId')}</div>
             <div className="set-desc">{t('settings.speech.voiceId.desc')}</div>
           </div>
-          <input className="prov-input" value={voiceId} onChange={(e) => setVoiceId(e.target.value)} placeholder="Cherry" />
+          {ttsVoiceOptions(provider, voiceId).length > 0 ? (
+            <select
+              className="prov-input"
+              data-speech-field="tts-voice"
+              value={voiceId}
+              onChange={(e) => setVoiceId(e.target.value)}
+            >
+              {ttsVoiceOptions(provider, voiceId).map((o) => (
+                <option key={o.id} value={o.id}>{ttsVoiceLabel(provider, o.id, t)}</option>
+              ))}
+            </select>
+          ) : (
+            <input className="prov-input" data-speech-field="tts-voice" value={voiceId} onChange={(e) => setVoiceId(e.target.value)} placeholder={defaultTtsVoice(provider)} />
+          )}
         </div>
         <div className="set-row">
           <div>

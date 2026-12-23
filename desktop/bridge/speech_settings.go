@@ -255,14 +255,21 @@ func (s speechSettings) toVoiceSpec() speech.VoiceSpec {
 		v.Provider = "fake"
 	}
 	if v.Model == "" {
-		if v.Provider == "aliyun_dashscope" {
+		switch v.Provider {
+		case "aliyun_dashscope":
 			v.Model = "qwen3-tts-flash"
-		} else {
+		case "mlx_audio":
+			// 本机模型没有通用路径，留空由构造器给出可执行的配置错误。
+		default:
 			v.Model = "fake-tts"
 		}
 	}
 	if v.VoiceID == "" {
-		v.VoiceID = "Cherry"
+		if v.Provider == "mlx_audio" {
+			v.VoiceID = "Vivian"
+		} else {
+			v.VoiceID = "Cherry"
+		}
 	}
 	if v.Format == "" {
 		// P1 尚未接入 Opus 编码器：默认 wav（Chromium 可播放）；存储格式仍按配置协商。
@@ -276,6 +283,8 @@ func normalizeSpeechProviderName(name string) string {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "aliyun", "dashscope", "aliyun_dashscope":
 		return "aliyun_dashscope"
+	case "mlx", "mlx-audio", "mlx_audio", "local_mlx":
+		return "mlx_audio"
 	default:
 		return strings.ToLower(strings.TrimSpace(name))
 	}
@@ -283,10 +292,10 @@ func normalizeSpeechProviderName(name string) string {
 
 func validateSpeechProviderName(name string) error {
 	switch normalizeSpeechProviderName(name) {
-	case "", "fake", "aliyun_dashscope":
+	case "", "fake", "aliyun_dashscope", "mlx_audio":
 		return nil
 	default:
-		return fmt.Errorf("speech provider %q 尚未接入（支持 fake|aliyun_dashscope）", name)
+		return fmt.Errorf("speech provider %q 尚未接入（支持 fake|aliyun_dashscope|mlx_audio）", name)
 	}
 }
 
@@ -304,8 +313,17 @@ func newSpeechProvider(s speechSettings, apiKey string) (speech.TTSProvider, err
 			BaseURL:     s.TTSBaseURL,
 			WorkspaceID: s.TTSWorkspaceID,
 		}), nil
+	case "mlx_audio":
+		model := strings.TrimSpace(s.Model)
+		if model == "" || model == "fake-tts" {
+			return nil, fmt.Errorf("mlx_audio tts: 需要配置 model（本机 Qwen3-TTS 模型目录，例如 ~/workspace/local-speech/models/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit）")
+		}
+		return tts.NewMLXAudioProvider(tts.MLXAudioConfig{
+			BaseURL: s.TTSBaseURL,
+			Model:   model,
+		}), nil
 	default:
-		return nil, fmt.Errorf("speech provider %q 尚未接入（支持 fake|aliyun_dashscope）", prov)
+		return nil, fmt.Errorf("speech provider %q 尚未接入（支持 fake|aliyun_dashscope|mlx_audio）", prov)
 	}
 }
 
@@ -327,8 +345,17 @@ func newASRProvider(s speechSettings, apiKey string) (voice.ASRProvider, error) 
 			WorkspaceID: s.ASRWorkspaceID,
 			Model:       model,
 		}), nil
+	case "mlx_audio":
+		model := strings.TrimSpace(s.ASRModel)
+		if model == "" || model == "fake-asr" {
+			return nil, fmt.Errorf("mlx_audio asr: 需要配置 model（本机 Qwen3-ASR 模型目录，例如 ~/workspace/local-speech/models/Qwen3-ASR-0.6B-8bit）")
+		}
+		return voiceasr.NewMLXAudioProvider(voiceasr.MLXAudioConfig{
+			BaseURL: s.ASRBaseURL,
+			Model:   model,
+		}), nil
 	default:
-		return nil, fmt.Errorf("asr provider %q 尚未接入（支持 fake|aliyun_dashscope）", prov)
+		return nil, fmt.Errorf("asr provider %q 尚未接入（支持 fake|aliyun_dashscope|mlx_audio）", prov)
 	}
 }
 
