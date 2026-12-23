@@ -107,6 +107,7 @@ func testManagerWithDataDir(t *testing.T, dataDir string) (*manager, *syncBuf) {
 	t.Cleanup(func() {
 		// Hub 智能体运行态不在 m.workspaces 里（刻意分开登记），单独收尾：
 		// 否则 DM 会话的 run goroutine 会在 TempDir 清理后继续写盘（directory not empty）。
+		m.shutdownGlobalVoiceRuntime()
 		m.shutdownHubRuntimes()
 		// 产物会话的运行时同样不在 m.workspaces 里（platformWire.runtimes）：不收尾，
 		// run goroutine 会在 TempDir 清理后继续写 record（directory not empty）。
@@ -137,6 +138,10 @@ func testManagerWithDataDir(t *testing.T, dataDir string) (*manager, *syncBuf) {
 			// MCP 配置监听必须停：否则测试目录（t.TempDir）被清理时 watcher 会收到事件、
 			// 触发 apply → m.runtime 把运行态复活并在已删目录里建目录（cleanup flaky）。
 			ws.stopMCPWatch()
+		}
+		// 本地回环语音 HTTP 服务/transport goroutine 也属于进程级资源，测试收尾关闭。
+		if host := m.voiceHostIfAny(); host != nil {
+			host.shutdown()
 		}
 	})
 	return m, buf
@@ -532,7 +537,7 @@ func TestEmitFiltersStreamingChunks(t *testing.T) {
 // 回归点：事件行 JSON key 按字母序排列，长 chunk 会把 event_type 推到很后面——
 // 若按行首子串匹配会漏判（chunk 照样落盘），故必须用 typed event 判定。
 func TestIsStreamingChunkType(t *testing.T) {
-	chunks := []events.EventType{events.ContentChunkType, events.ReasoningChunkType}
+	chunks := []events.EventType{events.ContentChunkType, events.ReasoningChunkType, events.VoiceEventType}
 	for _, ty := range chunks {
 		if !isStreamingChunkType(ty) {
 			t.Fatalf("%s 应判定为流式增量（不落盘）", ty)

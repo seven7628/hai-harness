@@ -1,0 +1,1580 @@
+package voice
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/seven7628/hai-harness/events/integration"
+)
+
+// ─────────────────────────────── actor messages ───────────────────────────────
+
+type MsgInputStarted struct {
+	InputID string
+	Format  AudioFormat
+	PTT     bool
+}
+
+type MsgInputStopped struct {
+	InputID string
+	Reason  string
+}
+
+// MsgInputCancelled 取消当前输入段（静音/丢弃），不触发端点/ASR。
+type MsgInputCancelled struct {
+	InputID string
+	Reason  string
+}
+
+type MsgInputDegraded struct {
+	InputID string
+	Reason  string
+}
+
+type MsgAudioFrame struct {
+	InputID string
+	Data    []byte
+}
+
+type MsgAgentEvent struct {
+	Event AgentEvent
+}
+
+type MsgSpeechEvent struct {
+	Event integration.Event
+}
+
+type MsgPlayback struct {
+	Progress PlaybackProgress
+}
+
+type MsgChunkAck struct {
+	ResponseID    string
+	ChunkID       string
+	ChunkSeq      uint64
+	Generation    uint64
+	PlaybackEpoch uint64
+}
+
+type MsgStop struct {
+	Reason     InterruptReason
+	Generation uint64
+}
+
+type MsgSuspend struct {
+	Reason    string
+	ConnEpoch uint64 // transport connection epoch; stale suspends after a newer resume are ignored
+}
+
+type MsgResume struct {
+	LastServerSequence  int64
+	CurrentGeneration   uint64
+	ActiveResponseID    string
+	PlaybackEpoch       uint64
+	ConfirmedPositionMs int64
+	ConfirmedChunkSeq   int64
+	InstanceEpoch       uint64
+	SequenceGap         bool
+	Replay              []ControlEvent
+	ReplayCount         int
+	ConnEpoch           uint64
+}
+
+type MsgResumeTimeout struct{}
+
+type MsgClose struct {
+	Reason string
+}
+
+type MsgPing struct {
+	TS int64
+}
+
+type MsgQuerySnapshot struct{}
+
+type MsgASRResult struct {
+	InputID string
+	TurnID  string
+	Result  ASRResult
+	Err     error
+}
+
+type MsgSubmitResult struct {
+	TurnID string
+	Result SubmitTurnResult
+	Err    error
+}
+
+type MsgAudioLoaded struct {
+	ResponseID string
+	ChunkID    string
+	Data       []byte
+	Err        error
+}
+
+type MsgSealTimer struct {
+	ResponseID  string
+	InterruptID string
+}
+
+// MsgCreditTimeout 回收丢失确认的投递额度（ack/playback 丢失不能永久卡住响应）。
+type MsgCreditTimeout struct {
+	ChunkID string
+}
+
+type actorEnvelope struct {
+	msg   any
+	reply chan any
+}
+
+// Runtime is the single-writer VoiceSession actor (02 V5, 06 §0).
+type Runtime struct {
+	cfg     SessionConfig
+	session *VoiceSession
+	ledger  *InteractionLedger
+	vad     *EnergyVAD
+
+	agent  AgentBridge
+	speech SpeechBridge
+	out    Outbound
+	store  VoiceStore
+	asr    ASRProvider
+
+	in     chan actorEnvelope
+	done   chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	closeOnce      sync.Once
+	wg             sync.WaitGroup
+	persistCh      chan PersistedRecord
+	persistWG      sync.WaitGroup
+	serverSeq      atomic.Int64
+	terminal       atomic.Bool
+	persistDropped atomic.Int64
+	connEpoch      uint64 // actor-only: highest transport connection epoch seen via resume
+
+	// ── actor-only state (no mutex; only run goroutine touches) ──
+	currentInput       *VoiceInput
+	inputEndpointDone  bool
+	micIgnoredNotified bool
+	activeTurnID       string
+	asrStarted         map[string]bool
+	taskToResponse     map[string]string
+	segToChunk         map[string]string
+	taskCompleted      map[string]bool
+	loadingChunks      map[string]bool
+	inFlight           map[string]bool
+	inFlightCount      int
+	responseEnded      map[string]bool
+	turnRunEnded       map[string]bool
+	turnCompletedSent  map[string]bool
+	turnByRun          map[string]string
+	turnByResponse     map[string]string
+	pendingCancel      map[string]InterruptReason
+	sealTimers         map[string]*time.Timer
+	creditTimers       map[string]*time.Timer
+	graceTimer         *time.Timer
+	closedReason       string
+	latency            map[string]*latencyTrack
+}
+
+func NewRuntime(cfg SessionConfig, agent AgentBridge, speech SpeechBridge, out Outbound, store VoiceStore, asr ASRProvider) (*Runtime, error) {
+	cfg = cfg.Normalize()
+	if strings.TrimSpace(cfg.VoiceSessionID) == "" {
+		return nil, errors.New("voice: VoiceSessionID is required")
+	}
+	if agent == nil {
+		return nil, errors.New("voice: AgentBridge is required")
+	}
+	if speech == nil {
+		return nil, errors.New("voice: SpeechBridge is required")
+	}
+	if out == nil {
+		return nil, errors.New("voice: Outbound is required")
+	}
+	now := cfg.Clock()
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &Runtime{
+		cfg: cfg,
+		session: &VoiceSession{
+			ID:             cfg.VoiceSessionID,
+			Workspace:      cfg.Workspace,
+			AgentSessionID: cfg.AgentSessionID,
+			Mode:           cfg.Mode,
+			BargeIn:        cfg.BargeIn,
+			Status:         SessionCreated,
+			InstanceEpoch:  cfg.InstanceEpoch,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			Turns:          map[string]*VoiceTurn{},
+			Responses:      map[string]*VoiceResponse{},
+			Interrupts:     map[string]*InterruptRecord{},
+		},
+		ledger:            NewLedger(cfg.VoiceSessionID),
+		vad:               NewEnergyVAD(cfg.Endpointing, 16000, 1),
+		agent:             agent,
+		speech:            speech,
+		out:               out,
+		store:             store,
+		asr:               asr,
+		in:                make(chan actorEnvelope, cfg.InputQueueSize),
+		done:              make(chan struct{}),
+		ctx:               ctx,
+		cancel:            cancel,
+		asrStarted:        map[string]bool{},
+		taskToResponse:    map[string]string{},
+		segToChunk:        map[string]string{},
+		taskCompleted:     map[string]bool{},
+		loadingChunks:     map[string]bool{},
+		inFlight:          map[string]bool{},
+		responseEnded:     map[string]bool{},
+		turnRunEnded:      map[string]bool{},
+		turnCompletedSent: map[string]bool{},
+		turnByRun:         map[string]string{},
+		turnByResponse:    map[string]string{},
+		pendingCancel:     map[string]InterruptReason{},
+		sealTimers:        map[string]*time.Timer{},
+		creditTimers:      map[string]*time.Timer{},
+		latency:           map[string]*latencyTrack{},
+	}
+	if store != nil {
+		r.persistCh = make(chan PersistedRecord, 512)
+		r.persistWG.Add(1)
+		go r.persistLoop()
+	}
+	go r.run()
+	return r, nil
+}
+
+func (r *Runtime) SessionID() string { return r.cfg.VoiceSessionID }
+
+// Terminal reports whether the VoiceSession actor has reached closed/failed or
+// its run loop has exited. Cheap and safe for host LRU checks.
+func (r *Runtime) Terminal() bool {
+	if r == nil {
+		return true
+	}
+	return r.terminal.Load()
+}
+
+// SetLastServerSequence is called by the transport after assigning a
+// server_sequence; it is safe for concurrent use.
+func (r *Runtime) SetLastServerSequence(n int64) {
+	for {
+		cur := r.serverSeq.Load()
+		if n <= cur {
+			return
+		}
+		if r.serverSeq.CompareAndSwap(cur, n) {
+			return
+		}
+	}
+}
+
+// Send enqueues a message without blocking. Terminal/control callers should
+// treat ErrQueueFull as an observable backpressure error.
+func (r *Runtime) Send(msg any) error {
+	select {
+	case <-r.done:
+		return ErrSessionClosed
+	default:
+	}
+	select {
+	case <-r.done:
+		return ErrSessionClosed
+	case r.in <- actorEnvelope{msg: msg}:
+		return nil
+	default:
+		return ErrQueueFull
+	}
+}
+
+// SendBlocking enqueues a message, waiting until the actor has room or ctx is
+// done. Used for terminal facts that must not be dropped (e.g. close).
+func (r *Runtime) SendBlocking(ctx context.Context, msg any) error {
+	select {
+	case <-r.done:
+		return ErrSessionClosed
+	case r.in <- actorEnvelope{msg: msg}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *Runtime) Call(ctx context.Context, msg any) (any, error) {
+	reply := make(chan any, 1)
+	select {
+	case <-r.done:
+		return nil, ErrSessionClosed
+	case r.in <- actorEnvelope{msg: msg, reply: reply}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case v := <-reply:
+		return v, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-r.done:
+		return nil, ErrSessionClosed
+	}
+}
+
+func (r *Runtime) Snapshot(ctx context.Context) (*SessionSnapshot, error) {
+	v, err := r.Call(ctx, MsgQuerySnapshot{})
+	if err != nil {
+		return nil, err
+	}
+	s, _ := v.(*SessionSnapshot)
+	return s, nil
+}
+
+// Close asks the actor to close the session and waits for all workers.
+func (r *Runtime) Close(ctx context.Context) error {
+	var err error
+	r.closeOnce.Do(func() {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if e := r.SendBlocking(ctx, MsgClose{Reason: "host_close"}); e != nil && !errors.Is(e, ErrSessionClosed) {
+			err = e
+		}
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			r.cancel()
+			err = ctx.Err()
+		}
+	})
+	return err
+}
+
+func (r *Runtime) deliver(msg any) {
+	select {
+	case <-r.done:
+	case <-r.ctx.Done():
+	case r.in <- actorEnvelope{msg: msg}:
+	}
+}
+
+func (r *Runtime) spawn(fn func()) {
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		fn()
+	}()
+}
+
+func (r *Runtime) run() {
+	r.onInit()
+	defer func() {
+		r.terminal.Store(true)
+		r.cancel()
+		if r.persistCh != nil {
+			close(r.persistCh)
+		}
+		r.wg.Wait()
+		r.persistWG.Wait()
+		close(r.done)
+	}()
+	for {
+		select {
+		case env := <-r.in:
+			r.handle(env.msg)
+			if env.reply != nil {
+				env.reply <- r.replyFor(env.msg)
+			}
+			if _, ok := env.msg.(MsgClose); ok {
+				return
+			}
+		case <-r.ctx.Done():
+			return
+		}
+	}
+}
+
+func (r *Runtime) replyFor(msg any) any {
+	if _, ok := msg.(MsgQuerySnapshot); ok {
+		return r.snapshotLocked()
+	}
+	return nil
+}
+
+func (r *Runtime) onInit() {
+	r.setSessionStatus(SessionInitializing)
+	r.setSessionStatus(SessionReady)
+	r.persist("voice_session", r.session)
+	r.emit("voice.session.ready", map[string]any{
+		"voice_session_id":      r.session.ID,
+		"instance_epoch":        r.session.InstanceEpoch,
+		"generation":            r.session.Generation,
+		"mode":                  r.session.Mode,
+		"barge_in":              r.session.BargeIn,
+		"endpointing":           endpointingPayload(r.cfg.Endpointing),
+		"server_sequence_start": 1,
+		"audio": map[string]any{
+			"input":  map[string]any{"codec": "pcm16", "sample_rate": 16000, "channels": 1, "frame_ms": 20},
+			"output": map[string]any{"codec": "pcm16", "sample_rate": 24000, "channels": 1, "frame_ms": 20},
+		},
+		"features": map[string]any{
+			"barge_in":      r.session.BargeIn,
+			"endpointing":   true,
+			"delivery_only": false,
+			"mock":          r.cfg.Mock,
+		},
+	})
+}
+
+func endpointingPayload(ep EndpointingConfig) map[string]any {
+	return map[string]any{
+		"frame_ms": ep.FrameMs, "speech_start_frames": ep.SpeechStartFrames,
+		"hangover_ms": ep.HangoverMs, "silence_ms": ep.SilenceMs,
+		"min_speech_ms": ep.MinSpeechMs, "max_utterance_ms": ep.MaxUtteranceMs,
+		"cooldown_ms": ep.CooldownMs, "preroll_ms": ep.PrerollMs,
+		"energy_threshold": ep.EnergyThreshold, "adaptive": ep.Adaptive,
+	}
+}
+
+func (r *Runtime) handle(msg any) {
+	switch m := msg.(type) {
+	case MsgInputStarted:
+		r.onInputStarted(m)
+	case MsgAudioFrame:
+		r.onAudioFrame(m)
+	case MsgInputStopped:
+		r.onInputStopped(m)
+	case MsgInputCancelled:
+		r.onInputCancelled(m)
+	case MsgInputDegraded:
+		r.onInputDegraded(m)
+	case MsgASRResult:
+		r.onASRResult(m)
+	case MsgSubmitResult:
+		r.onSubmitResult(m)
+	case MsgAgentEvent:
+		r.onAgentEvent(m.Event)
+	case MsgSpeechEvent:
+		r.onSpeechEvent(m.Event)
+	case MsgPlayback:
+		r.onPlayback(m.Progress)
+	case MsgChunkAck:
+		r.onChunkAck(m)
+	case MsgStop:
+		r.interruptActive(m.Reason)
+	case MsgSuspend:
+		r.onSuspend(m.Reason, m.ConnEpoch)
+	case MsgResume:
+		r.onResume(m)
+	case MsgResumeTimeout:
+		r.onResumeTimeout()
+	case MsgAudioLoaded:
+		r.onAudioLoaded(m)
+	case MsgSealTimer:
+		r.onSealTimer(m)
+	case MsgCreditTimeout:
+		r.onCreditTimeout(m)
+	case MsgPing:
+		r.emit("voice.pong", map[string]any{"ts": m.TS})
+	case MsgClose:
+		r.onClose(m.Reason)
+	case MsgQuerySnapshot:
+		// reply handled by replyFor
+	}
+}
+
+func (r *Runtime) now() time.Time { return r.cfg.Clock() }
+
+// setSessionStatus transitions and surfaces illegal transitions as a
+// classified voice.error instead of silently ignoring them (V3).
+func (r *Runtime) setSessionStatus(to SessionStatus) {
+	if err := transitionSession(r.session, to); err != nil {
+		r.emit("voice.error", map[string]any{"code": "invalid_transition", "message": err.Error()})
+	}
+}
+
+func (r *Runtime) setTurnStatus(turn *VoiceTurn, to TurnStatus) {
+	if turn == nil {
+		return
+	}
+	if err := transitionTurn(turn, to); err != nil {
+		r.emit("voice.error", map[string]any{"code": "invalid_transition", "message": err.Error()})
+	}
+}
+
+func (r *Runtime) newID(prefix string) string { return r.cfg.IDs.NewID(prefix) }
+
+func (r *Runtime) emit(typ string, payload map[string]any) {
+	r.out.EmitControl(ControlEvent{Type: typ, Payload: payload, Timestamp: r.now()})
+}
+
+func (r *Runtime) emitGen(typ string, generation uint64, payload map[string]any) {
+	r.out.EmitControl(ControlEvent{Type: typ, Generation: generation, Payload: payload, Timestamp: r.now()})
+}
+
+func (r *Runtime) persist(typ string, v any) {
+	if r.persistCh == nil {
+		return
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		r.notifyPersistError("ledger_persist_error", "marshal snapshot: "+err.Error())
+		return
+	}
+	rec := PersistedRecord{Type: typ, At: r.now(), Data: data}
+	select {
+	case r.persistCh <- rec:
+	default:
+		// Persistence is best-effort for high-frequency snapshots; terminal
+		// milestones should fit in the 512 buffer under normal operation.
+		// Never drop silently: surface a coalesced diagnostic.
+		if r.persistDropped.Add(1) == 1 {
+			r.notifyPersistError("ledger_persist_error", "persistence queue full; snapshot dropped (next snapshot will catch up)")
+		}
+	}
+}
+
+func (r *Runtime) persistLoop() {
+	defer r.persistWG.Done()
+	var lastErr time.Time
+	for rec := range r.persistCh {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := r.store.Append(ctx, r.cfg.VoiceSessionID, rec)
+		cancel()
+		if err != nil {
+			now := time.Now()
+			if now.Sub(lastErr) >= 2*time.Second {
+				lastErr = now
+				r.notifyPersistError("ledger_persist_error", err.Error())
+			}
+		}
+	}
+}
+
+func (r *Runtime) notifyPersistError(code, message string) {
+	if r == nil || r.cfg.OnPersistError == nil {
+		return
+	}
+	// Never let a host callback block the actor or persistence goroutine.
+	go r.cfg.OnPersistError(code, message)
+}
+
+func (r *Runtime) outputActive() bool {
+	resp := r.session.Responses[r.session.ActiveResponseID]
+	if resp == nil {
+		return false
+	}
+	if resp.Delivery == DeliveryInterrupted || resp.Delivery == DeliveryCancelled || resp.Delivery == DeliveryFailed {
+		return false
+	}
+	if resp.DeliveryOnly {
+		return false
+	}
+	if resp.Playback == PlaybackPlaying || resp.Playback == PlaybackBuffering {
+		return true
+	}
+	return resp.Delivery == DeliveryDelivered && !resp.TerminalPlayback()
+}
+
+func (r *Runtime) ensureActive() bool {
+	switch r.session.Status {
+	case SessionReady:
+		if err := transitionSession(r.session, SessionActive); err == nil {
+			r.session.UpdatedAt = r.now()
+			return true
+		}
+	case SessionActive:
+		return true
+	}
+	return false
+}
+
+func (r *Runtime) onInputStarted(m MsgInputStarted) {
+	if r.session.Terminal() || r.session.Status == SessionSuspended {
+		r.emit("voice.error", map[string]any{"code": "session_not_active", "message": "voice session is not active"})
+		return
+	}
+	if !r.ensureActive() {
+		r.emit("voice.error", map[string]any{"code": "session_not_active", "message": fmt.Sprintf("voice session status %s", r.session.Status)})
+		return
+	}
+	// A new input supersedes any uncommitted turn (02 §3.3).
+	if r.activeTurnID != "" {
+		if t := r.session.Turns[r.activeTurnID]; t != nil && !t.Terminal() && t.Status != TurnCommitted && t.Status != TurnProcessing {
+			r.cancelTurn(t, "superseded")
+		}
+		r.activeTurnID = ""
+	}
+	format := m.Format.Normalize()
+	r.currentInput = &VoiceInput{ID: m.InputID, Format: format, StartedAt: r.now()}
+	if m.InputID == "" {
+		r.currentInput.ID = r.newID("input")
+	}
+	r.inputEndpointDone = false
+	r.micIgnoredNotified = false
+	r.vad = NewEnergyVAD(r.cfg.Endpointing, format.SampleRate, format.Channels)
+	r.emit("voice.input.accepted", map[string]any{"input_id": r.currentInput.ID, "format": format})
+}
+
+func (r *Runtime) onAudioFrame(m MsgAudioFrame) {
+	if r.currentInput == nil || r.inputEndpointDone || m.InputID != r.currentInput.ID {
+		return
+	}
+	if r.session.Status != SessionActive {
+		return
+	}
+	// Half-duplex (P2 default): ignore microphone while TTS output is active.
+	if !r.session.BargeIn && r.outputActive() {
+		if !r.micIgnoredNotified {
+			r.micIgnoredNotified = true
+			r.emit("voice.error", map[string]any{
+				"code":     "mic_ignored_during_playback",
+				"message":  "当前为半双工模式：播报期间忽略麦克风，请先停止播报再说话",
+				"input_id": r.currentInput.ID,
+			})
+		}
+		return
+	}
+	r.currentInput.Bytes += len(m.Data)
+	events := r.vad.Feed(m.Data)
+	for _, ev := range events {
+		r.handleVADEvent(ev)
+	}
+}
+
+func (r *Runtime) onInputCancelled(m MsgInputCancelled) {
+	if r.currentInput == nil {
+		return
+	}
+	if m.InputID != "" && m.InputID != r.currentInput.ID {
+		return
+	}
+	in := r.currentInput
+	if !r.inputEndpointDone && r.activeTurnID != "" {
+		if t := r.session.Turns[r.activeTurnID]; t != nil && !t.Terminal() && t.Status == TurnListening {
+			r.cancelTurn(t, "cancelled")
+		}
+		r.activeTurnID = ""
+	}
+	r.emit("voice.input.cancelled", map[string]any{"input_id": in.ID, "reason": m.Reason})
+	r.currentInput = nil
+	r.inputEndpointDone = false
+	r.vad.Reset()
+}
+
+func (r *Runtime) onInputDegraded(m MsgInputDegraded) {
+	if r.currentInput == nil {
+		return
+	}
+	if m.InputID != "" && r.currentInput.ID != m.InputID {
+		return
+	}
+	r.currentInput.QualityDegraded = true
+	r.emit("voice.input.quality_degraded", map[string]any{
+		"input_id": r.currentInput.ID, "reason": m.Reason,
+	})
+}
+
+func (r *Runtime) onInputStopped(m MsgInputStopped) {
+	if r.currentInput == nil || m.InputID != r.currentInput.ID {
+		return
+	}
+	in := r.currentInput
+	in.EndedAt = r.now()
+	if !r.inputEndpointDone {
+		// Flush residual bytes, then force manual endpoint for PTT.
+		for _, ev := range r.vad.Flush() {
+			r.handleVADEvent(ev)
+		}
+		if !r.inputEndpointDone {
+			if ev, ok := r.vad.ForceEndpoint(EndpointManual); ok {
+				r.handleVADEvent(ev)
+			}
+		}
+	}
+	if !r.inputEndpointDone {
+		// No speech recognized at all.
+		if t := r.session.Turns[r.activeTurnID]; t != nil && !t.Terminal() {
+			r.cancelTurn(t, "no_speech")
+			r.activeTurnID = ""
+		} else {
+			r.emit("voice.turn.cancelled", map[string]any{
+				"turn_id": "", "input_id": in.ID, "reason": "no_speech",
+			})
+		}
+	}
+	r.currentInput = nil
+	r.inputEndpointDone = false
+}
+
+func (r *Runtime) handleVADEvent(ev VADEvent) {
+	if r.currentInput == nil {
+		return
+	}
+	in := r.currentInput
+	switch ev.Type {
+	case VADSpeechStarted:
+		if r.activeTurnID != "" {
+			if t := r.session.Turns[r.activeTurnID]; t != nil && !t.Terminal() && t.Status != TurnCommitted && t.Status != TurnProcessing {
+				r.cancelTurn(t, "superseded")
+			}
+		}
+		turn := &VoiceTurn{
+			ID:        r.newID("turn"),
+			SessionID: r.session.ID,
+			InputID:   in.ID,
+			Status:    TurnCreated,
+			CreatedAt: r.now(),
+			UpdatedAt: r.now(),
+		}
+		r.setTurnStatus(turn, TurnListening)
+		r.session.Turns[turn.ID] = turn
+		r.session.TurnOrder = append(r.session.TurnOrder, turn.ID)
+		r.activeTurnID = turn.ID
+		tr := r.ensureLatencyTrack(turn)
+		if tr != nil {
+			tr.speechStartedAt = r.now()
+		}
+		r.emit("voice.speech.started", map[string]any{
+			"input_id": in.ID, "turn_id": turn.ID, "timestamp": r.now().UTC().Format(time.RFC3339Nano),
+		})
+		r.emit("voice.turn.started", map[string]any{"turn_id": turn.ID, "input_id": in.ID})
+	case VADSpeechEnded:
+		if r.inputEndpointDone {
+			return
+		}
+		r.inputEndpointDone = true
+		in.EndpointReason = ev.Reason
+		in.DurationMs = ev.DurationMs
+		in.Bytes = len(ev.Audio)
+		turn := r.session.Turns[r.activeTurnID]
+		if ev.TooShort {
+			if turn != nil && !turn.Terminal() {
+				r.cancelTurn(turn, "too_short")
+				r.activeTurnID = ""
+			} else {
+				r.emit("voice.turn.cancelled", map[string]any{
+					"turn_id": "", "input_id": in.ID, "reason": "too_short",
+				})
+			}
+			return
+		}
+		if turn == nil {
+			turn = &VoiceTurn{
+				ID: r.newID("turn"), SessionID: r.session.ID, InputID: in.ID,
+				Status: TurnCreated, CreatedAt: r.now(), UpdatedAt: r.now(),
+			}
+			r.setTurnStatus(turn, TurnListening)
+			r.session.Turns[turn.ID] = turn
+			r.session.TurnOrder = append(r.session.TurnOrder, turn.ID)
+			r.activeTurnID = turn.ID
+			r.emit("voice.turn.started", map[string]any{"turn_id": turn.ID, "input_id": in.ID})
+		}
+		if turn.Status == TurnListening {
+			r.setTurnStatus(turn, TurnTranscribing)
+			turn.UpdatedAt = r.now()
+		}
+		now := r.now()
+		if tr := r.ensureLatencyTrack(turn); tr != nil {
+			trailing := ev.TrailingSilenceMs
+			if trailing < 0 {
+				trailing = 0
+			}
+			if ev.DurationMs > 0 && trailing > ev.DurationMs {
+				trailing = ev.DurationMs
+			}
+			tr.endpointAt = now
+			tr.trailingSilenceMs = trailing
+			tr.endpointReason = ev.Reason
+			tr.anchorAt = now.Add(-time.Duration(trailing) * time.Millisecond)
+			if !tr.speechStartedAt.IsZero() && tr.anchorAt.Before(tr.speechStartedAt) {
+				tr.anchorAt = tr.speechStartedAt
+			}
+		}
+		r.emit("voice.speech.ended", map[string]any{
+			"input_id": in.ID, "turn_id": turn.ID, "reason": string(ev.Reason),
+			"duration_ms": ev.DurationMs, "speech_ms": ev.SpeechMs,
+			"timestamp": now.UTC().Format(time.RFC3339Nano),
+		})
+		r.emitTurnLatency(turn, "measuring")
+		r.startASR(turn, in, ev.Audio)
+	}
+}
+
+func (r *Runtime) startASR(turn *VoiceTurn, in *VoiceInput, pcm []byte) {
+	if r.asrStarted[turn.ID] {
+		return
+	}
+	r.asrStarted[turn.ID] = true
+	if r.asr == nil {
+		r.spawn(func() {
+			r.deliver(MsgASRResult{InputID: in.ID, TurnID: turn.ID, Err: errors.New("asr provider unavailable")})
+		})
+		return
+	}
+	req := ASRRequest{InputID: in.ID, Format: in.Format, PCM: append([]byte(nil), pcm...), DurationMs: in.DurationMs}
+	r.spawn(func() {
+		ctx, cancel := context.WithTimeout(r.ctx, r.cfg.ASRTimeout)
+		defer cancel()
+		res, err := r.asr.Transcribe(ctx, req)
+		r.deliver(MsgASRResult{InputID: in.ID, TurnID: turn.ID, Result: res, Err: err})
+	})
+}
+
+func (r *Runtime) onASRResult(m MsgASRResult) {
+	turn := r.session.Turns[m.TurnID]
+	if turn == nil {
+		for _, t := range r.session.Turns {
+			if t.InputID == m.InputID {
+				turn = t
+				break
+			}
+		}
+	}
+	if turn == nil || turn.Status != TurnTranscribing {
+		return
+	}
+	if m.Err != nil {
+		code := "asr_error"
+		if c, _, ok := ASRErrorInfo(m.Err); ok && c != "" {
+			code = c
+		}
+		r.failTurn(turn, "asr_error", m.Err.Error())
+		r.emit("voice.error", map[string]any{"code": code, "message": m.Err.Error(), "input_id": m.InputID})
+		return
+	}
+	text := strings.TrimSpace(m.Result.Text)
+	if text == "" {
+		r.cancelTurn(turn, "no_speech")
+		return
+	}
+	transcript := Transcript{
+		ID:         r.newID("tr"),
+		InputID:    m.InputID,
+		TurnID:     turn.ID,
+		Text:       text,
+		Language:   m.Result.Language,
+		Confidence: m.Result.Confidence,
+		Final:      true,
+		StartMs:    m.Result.StartMs,
+		EndMs:      m.Result.EndMs,
+	}
+	turn.Transcript = transcript
+	turn.UpdatedAt = r.now()
+	if err := transitionTurn(turn, TurnRecognized); err != nil {
+		r.failTurn(turn, "invalid_state", err.Error())
+		return
+	}
+	r.emit("voice.transcript.final", map[string]any{
+		"transcript_id": transcript.ID, "input_id": m.InputID, "turn_id": turn.ID,
+		"text": transcript.Text, "language": transcript.Language,
+		"confidence": transcript.Confidence, "start_ms": transcript.StartMs, "end_ms": transcript.EndMs,
+	})
+	if err := transitionTurn(turn, TurnCommitted); err != nil {
+		r.failTurn(turn, "invalid_state", err.Error())
+		return
+	}
+	now := r.now()
+	turn.CommittedAt = &now
+	turn.UpdatedAt = now
+	if tr := r.ensureLatencyTrack(turn); tr != nil {
+		tr.transcriptFinalAt = now
+		tr.responseID = ""
+		tr.generation = 0
+	}
+	r.ledger.RecordInput(InputRecord{
+		InputID: m.InputID, TurnID: turn.ID, TranscriptID: transcript.ID,
+		Text: transcript.Text, Language: transcript.Language, Final: true, Committed: true,
+		StartedAt: turn.CreatedAt, EndedAt: now,
+	})
+	if r.activeTurnID == turn.ID {
+		r.activeTurnID = ""
+	}
+	r.persist("turn", turn)
+	r.emit("voice.turn.committed", map[string]any{
+		"turn_id": turn.ID, "input_id": m.InputID, "transcript_id": transcript.ID,
+		"text": transcript.Text, "language": transcript.Language, "confidence": transcript.Confidence,
+	})
+	r.emitTurnLatency(turn, "measuring")
+	req := SubmitTurnRequest{
+		VoiceSessionID: r.session.ID, TurnID: turn.ID, InputID: m.InputID,
+		TranscriptID: transcript.ID, Text: transcript.Text, Language: transcript.Language,
+		Confidence: transcript.Confidence, Timestamp: now,
+	}
+	r.spawn(func() {
+		res, err := r.agent.SubmitTurn(r.ctx, req)
+		r.deliver(MsgSubmitResult{TurnID: turn.ID, Result: res, Err: err})
+	})
+}
+
+func (r *Runtime) onSubmitResult(m MsgSubmitResult) {
+	turn := r.session.Turns[m.TurnID]
+	if turn == nil {
+		return
+	}
+	if m.Err != nil || m.Result.Status != SubmitAccepted {
+		code := string(m.Result.Status)
+		msg := m.Result.Error
+		if m.Err != nil {
+			code = "submit_error"
+			msg = m.Err.Error()
+		}
+		if code == "" {
+			code = "submit_error"
+		}
+		r.failTurn(turn, code, msg)
+		return
+	}
+	if m.Result.RunID != "" {
+		turn.AgentRunID = m.Result.RunID
+		r.turnByRun[m.Result.RunID] = turn.ID
+		if turn.Status == TurnCommitted {
+			r.setTurnStatus(turn, TurnProcessing)
+		}
+	}
+	turn.UpdatedAt = r.now()
+	r.persist("turn", turn)
+}
+
+func (r *Runtime) cancelTurn(turn *VoiceTurn, reason string) {
+	if turn == nil || turn.Terminal() {
+		return
+	}
+	if turn.Status == TurnCommitted || turn.Status == TurnProcessing {
+		if CanTransitionTurn(turn.Status, TurnInterrupted) {
+			r.setTurnStatus(turn, TurnInterrupted)
+		}
+		turn.Reason = reason
+		turn.UpdatedAt = r.now()
+		r.emit("voice.turn.completed", map[string]any{"turn_id": turn.ID, "input_id": turn.InputID, "status": string(TurnInterrupted), "reason": reason})
+		r.turnCompletedSent[turn.ID] = true
+		r.finishTurnLatency(turn)
+		r.persist("turn", turn)
+		return
+	}
+	if CanTransitionTurn(turn.Status, TurnCancelled) {
+		r.setTurnStatus(turn, TurnCancelled)
+	}
+	turn.Reason = reason
+	turn.UpdatedAt = r.now()
+	r.emit("voice.turn.cancelled", map[string]any{"turn_id": turn.ID, "input_id": turn.InputID, "reason": reason})
+	r.finishTurnLatency(turn)
+	r.persist("turn", turn)
+}
+
+func (r *Runtime) failTurn(turn *VoiceTurn, code, message string) {
+	if turn == nil || turn.Terminal() {
+		return
+	}
+	if CanTransitionTurn(turn.Status, TurnFailed) {
+		r.setTurnStatus(turn, TurnFailed)
+	}
+	turn.Reason = code
+	turn.UpdatedAt = r.now()
+	r.emit("voice.turn.failed", map[string]any{"turn_id": turn.ID, "input_id": turn.InputID, "reason": code, "message": message})
+	r.finishTurnLatency(turn)
+	r.persist("turn", turn)
+	r.pruneHistory()
+}
+
+func (r *Runtime) onAgentEvent(ev AgentEvent) {
+	switch ev.Kind {
+	case AgentTurnBound:
+		r.bindTurn(ev)
+	case AgentResponseStartedEv:
+		r.onAgentResponseStarted(ev)
+	case AgentResponseDeltaEv:
+		r.onAgentResponseDelta(ev)
+	case AgentResponseCompletedEv:
+		r.onAgentResponseCompleted(ev)
+	case AgentResponseCancelledEv:
+		r.onAgentResponseCancelled(ev)
+	case AgentResponseFailedEv:
+		r.onAgentResponseFailed(ev)
+	case AgentRunEndedEv:
+		r.onAgentRunEnded(ev)
+	case AgentCancelSettledEv:
+		r.onAgentCancelSettled(ev)
+	case AgentApprovalResolvedEv:
+		r.onApprovalResolved(ev)
+	}
+}
+
+func (r *Runtime) findTurnBy(ev AgentEvent) *VoiceTurn {
+	if ev.TurnID != "" {
+		if t := r.session.Turns[ev.TurnID]; t != nil {
+			return t
+		}
+	}
+	if ev.InputID != "" {
+		for _, t := range r.session.Turns {
+			if t.InputID == ev.InputID {
+				return t
+			}
+		}
+	}
+	if ev.RunID != "" {
+		if id := r.turnByRun[ev.RunID]; id != "" {
+			return r.session.Turns[id]
+		}
+		for _, t := range r.session.Turns {
+			if t.AgentRunID == ev.RunID {
+				return t
+			}
+		}
+	}
+	if ev.ResponseID != "" {
+		if id := r.turnByResponse[ev.ResponseID]; id != "" {
+			return r.session.Turns[id]
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) bindTurn(ev AgentEvent) {
+	turn := r.findTurnBy(ev)
+	if turn == nil {
+		return
+	}
+	if ev.RunID != "" {
+		turn.AgentRunID = ev.RunID
+		r.turnByRun[ev.RunID] = turn.ID
+	}
+	if turn.Status == TurnCommitted {
+		r.setTurnStatus(turn, TurnProcessing)
+	}
+	turn.UpdatedAt = r.now()
+	r.persist("turn", turn)
+	if reason, ok := r.pendingCancel[turn.ID]; ok && ev.RunID != "" {
+		delete(r.pendingCancel, turn.ID)
+		r.cancelAgentRun(turn, reason)
+	}
+}
+
+func (r *Runtime) onAgentResponseStarted(ev AgentEvent) {
+	turn := r.findTurnBy(ev)
+	if turn == nil {
+		return
+	}
+	if turn.Status == TurnInterrupted {
+		reason := InterruptUserStop
+		if turn.Interrupt != nil && turn.Interrupt.Reason != "" {
+			reason = turn.Interrupt.Reason
+		}
+		r.cancelAgentRun(turn, reason)
+		// A late response started after the turn was interrupted is not played,
+		// but its text still belongs in the ledger (never silently drop it).
+		if ev.ResponseID != "" {
+			if _, exists := r.session.Responses[ev.ResponseID]; !exists {
+				now := r.now()
+				resp := &VoiceResponse{
+					ID: ev.ResponseID, TurnID: turn.ID, RunID: ev.RunID,
+					AgentResponseID: ev.ResponseID, Generation: r.session.Generation,
+					Delivery: DeliveryInterrupted, Playback: PlaybackInterrupted,
+					CreatedAt: now, UpdatedAt: now, Sealed: true,
+				}
+				r.session.Responses[resp.ID] = resp
+				r.session.ResponseOrder = append(r.session.ResponseOrder, resp.ID)
+				turn.ResponseIDs = append(turn.ResponseIDs, resp.ID)
+				r.turnByResponse[resp.ID] = turn.ID
+				r.ledger.EnsureResponse(ResponseRecord{
+					ResponseID: resp.ID, RunID: resp.RunID, TurnID: turn.ID,
+					Generation: resp.Generation, Delivery: DeliveryInterrupted,
+					Playback: PlaybackInterrupted, UpdatedAt: now,
+				})
+				r.ledger.Seal(resp.ID, now)
+				r.persist("response", resp)
+			}
+		}
+		return
+	}
+	responseID := ev.ResponseID
+	if responseID == "" {
+		responseID = r.newID("resp")
+	}
+	if _, exists := r.session.Responses[responseID]; exists {
+		return
+	}
+	r.session.Generation++
+	now := r.now()
+	runID := ev.RunID
+	if runID == "" {
+		runID = turn.AgentRunID
+	}
+	if tr := r.ensureLatencyTrack(turn); tr != nil {
+		if tr.responseStartedAt.IsZero() {
+			tr.responseStartedAt = timeOrNow(ev.Timestamp, now)
+		}
+		if tr.responseID == "" {
+			tr.responseID = responseID
+			tr.generation = r.session.Generation
+		}
+		if ev.Model != "" && (tr.llmModel == "" || tr.firstTokenAt.IsZero()) {
+			tr.llmModel = ev.Model
+		}
+	}
+	resp := &VoiceResponse{
+		ID: responseID, TurnID: turn.ID, RunID: runID, AgentResponseID: responseID,
+		Generation: r.session.Generation, Delivery: DeliveryReceiving, Playback: PlaybackIdle,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	r.session.Responses[responseID] = resp
+	r.session.ResponseOrder = append(r.session.ResponseOrder, responseID)
+	turn.ResponseIDs = append(turn.ResponseIDs, responseID)
+	r.turnByResponse[responseID] = turn.ID
+	if turn.Status == TurnCommitted {
+		r.setTurnStatus(turn, TurnProcessing)
+	}
+	r.ledger.EnsureResponse(ResponseRecord{
+		ResponseID: responseID, RunID: runID, TurnID: turn.ID, Generation: resp.Generation,
+		Delivery: DeliveryReceiving, Playback: PlaybackIdle, UpdatedAt: now,
+	})
+	r.persist("response", resp)
+	r.emitGen("voice.response.started", resp.Generation, map[string]any{
+		"response_id": responseID, "turn_id": turn.ID, "run_id": runID, "generation": resp.Generation,
+	})
+	r.emitTurnLatency(turn, "measuring")
+	r.speech.PublishResponse(AgentResponseEvent{
+		Type: AgentResponseStarted, SessionID: r.cfg.AgentSessionID, RunID: runID,
+		ResponseID: responseID, Generation: resp.Generation, Timestamp: now,
+	})
+	r.advanceActiveResponse()
+}
+
+func (r *Runtime) onAgentResponseDelta(ev AgentEvent) {
+	resp := r.session.Responses[ev.ResponseID]
+	if resp == nil {
+		return
+	}
+	now := r.now()
+	r.ledger.AppendGenerated(resp.ID, ev.Text, now)
+	r.syncResponseFromLedger(resp)
+	if tr := r.latency[resp.TurnID]; tr != nil && tr.firstTokenAt.IsZero() && (ev.Text != "" || ev.Sequence > 0) {
+		tr.firstTokenAt = timeOrNow(ev.Timestamp, now)
+		if tr.responseID == "" {
+			tr.responseID = resp.ID
+			tr.generation = resp.Generation
+		}
+		if tr.responseStartedAt.IsZero() {
+			tr.responseStartedAt = tr.transcriptFinalAt
+			if tr.responseStartedAt.IsZero() {
+				tr.responseStartedAt = tr.firstTokenAt
+			}
+		}
+		if turn := r.session.Turns[resp.TurnID]; turn != nil {
+			r.emitTurnLatency(turn, "measuring")
+		}
+	}
+	if resp.Delivery != DeliveryReceiving {
+		return // late/interrupted response: keep text in ledger, do not synthesize
+	}
+	r.speech.PublishResponse(AgentResponseEvent{
+		Type: AgentResponseContentDelta, SessionID: r.cfg.AgentSessionID, RunID: resp.RunID,
+		ResponseID: resp.ID, Generation: resp.Generation, Sequence: ev.Sequence, Content: ev.Text, Partial: true, Timestamp: now,
+	})
+}
+
+func (r *Runtime) onAgentResponseCompleted(ev AgentEvent) {
+	resp := r.session.Responses[ev.ResponseID]
+	if resp == nil {
+		return
+	}
+	now := r.now()
+	r.ledger.SetGenerated(resp.ID, ev.Text, ev.Complete, now)
+	r.syncResponseFromLedger(resp)
+	if tr := r.latency[resp.TurnID]; tr != nil && tr.firstTokenAt.IsZero() && ev.Text != "" {
+		tr.firstTokenAt = timeOrNow(ev.Timestamp, now)
+		if tr.responseID == "" {
+			tr.responseID = resp.ID
+			tr.generation = resp.Generation
+		}
+		if tr.responseStartedAt.IsZero() {
+			tr.responseStartedAt = tr.transcriptFinalAt
+			if tr.responseStartedAt.IsZero() {
+				tr.responseStartedAt = tr.firstTokenAt
+			}
+		}
+		if turn := r.session.Turns[resp.TurnID]; turn != nil {
+			r.emitTurnLatency(turn, "measuring")
+		}
+	}
+	if resp.Delivery != DeliveryReceiving {
+		return
+	}
+	r.speech.PublishResponse(AgentResponseEvent{
+		Type: AgentResponseContentCompleted, SessionID: r.cfg.AgentSessionID, RunID: resp.RunID,
+		ResponseID: resp.ID, Generation: resp.Generation, Content: ev.Text, Partial: false, Timestamp: now,
+	})
+	r.speech.PublishResponse(AgentResponseEvent{
+		Type: AgentResponseCompleted, SessionID: r.cfg.AgentSessionID, RunID: resp.RunID,
+		ResponseID: resp.ID, Generation: resp.Generation, Content: ev.Text, Timestamp: now,
+	})
+}
+
+func (r *Runtime) onAgentResponseCancelled(ev AgentEvent) {
+	resp := r.session.Responses[ev.ResponseID]
+	if resp == nil {
+		return
+	}
+	now := r.now()
+	r.ledger.SetGenerated(resp.ID, ev.Text, false, now)
+	lr := r.ledger.Response(resp.ID)
+	if lr != nil && CanTransitionDelivery(lr.Delivery, DeliveryInterrupted) {
+		_ = r.ledger.SetDelivery(resp.ID, DeliveryInterrupted, now)
+	}
+	r.syncResponseFromLedger(resp)
+	r.speech.PublishResponse(AgentResponseEvent{
+		Type: AgentResponseCancelled, SessionID: r.cfg.AgentSessionID, RunID: resp.RunID,
+		ResponseID: resp.ID, Generation: resp.Generation, Content: ev.Text, Reason: ev.CancelReason, Timestamp: now,
+	})
+	// F3: if an interrupt is pending settlement, the seal window must stay open
+	// for the client's old-generation playback.interrupted/completed receipt.
+	// Only a cancellation without a pending interrupt seals immediately.
+	if lr == nil || lr.Interrupted == nil {
+		r.ledger.Seal(resp.ID, now)
+		resp.Sealed = true
+	}
+	r.maybeEndResponse(resp)
+	if t := r.session.Turns[resp.TurnID]; t != nil {
+		if tr := r.latency[t.ID]; tr != nil && tr.firstAudioSent.IsZero() && !tr.terminalEmitted {
+			r.emitTurnLatency(t, "cancelled")
+		}
+		r.checkTurnCompletion(t)
+	}
+}
+
+func (r *Runtime) onAgentResponseFailed(ev AgentEvent) {
+	resp := r.session.Responses[ev.ResponseID]
+	if resp == nil {
+		return
+	}
+	now := r.now()
+	r.ledger.SetGenerated(resp.ID, ev.Text, false, now)
+	if lr := r.ledger.Response(resp.ID); lr != nil {
+		if CanTransitionDelivery(lr.Delivery, DeliveryFailed) {
+			_ = r.ledger.SetDelivery(resp.ID, DeliveryFailed, now)
+		}
+	}
+	resp.ErrorCode = ev.Status
+	r.syncResponseFromLedger(resp)
+	r.speech.PublishResponse(AgentResponseEvent{
+		Type: AgentResponseFailed, SessionID: r.cfg.AgentSessionID, RunID: resp.RunID,
+		ResponseID: resp.ID, Generation: resp.Generation, ErrorKind: ev.Status, Message: ev.Text, Timestamp: now,
+	})
+	r.emitGen("voice.response.failed", resp.Generation, map[string]any{
+		"response_id": resp.ID, "generation": resp.Generation, "code": ev.Status, "error": ev.Text,
+	})
+	r.ledger.Seal(resp.ID, now)
+	r.persist("response", resp)
+	r.maybeEndResponse(resp)
+	if t := r.session.Turns[resp.TurnID]; t != nil {
+		if tr := r.latency[t.ID]; tr != nil && tr.firstAudioSent.IsZero() && !tr.terminalEmitted {
+			r.emitTurnLatency(t, "failed")
+		}
+		r.checkTurnCompletion(t)
+	}
+}
+
+func (r *Runtime) onAgentRunEnded(ev AgentEvent) {
+	turn := r.findTurnBy(ev)
+	if turn == nil {
+		return
+	}
+	r.turnRunEnded[turn.ID] = true
+	turn.UpdatedAt = r.now()
+	switch ev.Status {
+	case "failed":
+		r.failTurn(turn, "agent_failed", ev.CancelReason)
+		return
+	case "aborted", "cancelled":
+		if turn.Interrupt != nil || ev.CancelReason != "" {
+			if CanTransitionTurn(turn.Status, TurnInterrupted) {
+				r.setTurnStatus(turn, TurnInterrupted)
+			}
+			turn.Reason = ev.CancelReason
+			if turn.Reason == "" && turn.Interrupt != nil {
+				turn.Reason = string(turn.Interrupt.Reason)
+			}
+			r.sendTurnCompleted(turn)
+		} else {
+			r.cancelTurn(turn, ev.CancelReason)
+		}
+		return
+	}
+	r.checkTurnCompletion(turn)
+}
+
+func (r *Runtime) onAgentCancelSettled(ev AgentEvent) {
+	// Cancellation is asynchronous; nothing else to do besides a diagnostic.
+	_ = ev
+}
+
+func (r *Runtime) onApprovalResolved(ev AgentEvent) {
+	if ev.Cancelled {
+		r.emit("voice.approval_resolved", map[string]any{
+			"approval_id": ev.ApprovalID, "cancelled": true, "turn_id": ev.TurnID,
+		})
+	}
+}
+
+func (r *Runtime) checkTurnCompletion(turn *VoiceTurn) {
+	if turn == nil || turn.Terminal() && turn.Status != TurnInterrupted {
+		return
+	}
+	if turn.Status == TurnInterrupted {
+		if r.turnRunEnded[turn.ID] {
+			r.sendTurnCompleted(turn)
+		}
+		return
+	}
+	if !r.turnRunEnded[turn.ID] {
+		return
+	}
+	for _, rid := range turn.ResponseIDs {
+		resp := r.session.Responses[rid]
+		if resp == nil {
+			continue
+		}
+		if !resp.TerminalDelivery() {
+			return
+		}
+		if !resp.DeliveryOnly && !resp.TerminalPlayback() {
+			return
+		}
+	}
+	if CanTransitionTurn(turn.Status, TurnCompleted) {
+		r.setTurnStatus(turn, TurnCompleted)
+	}
+	turn.UpdatedAt = r.now()
+	r.persist("turn", turn)
+	r.sendTurnCompleted(turn)
+}
+
+func (r *Runtime) sendTurnCompleted(turn *VoiceTurn) {
+	if r.turnCompletedSent[turn.ID] {
+		return
+	}
+	r.turnCompletedSent[turn.ID] = true
+	payload := map[string]any{
+		"turn_id": turn.ID, "input_id": turn.InputID, "status": string(turn.Status),
+	}
+	if turn.Reason != "" {
+		payload["reason"] = turn.Reason
+	}
+	if turn.AgentRunID != "" {
+		payload["run_id"] = turn.AgentRunID
+	}
+	r.emit("voice.turn.completed", payload)
+	r.finishTurnLatency(turn)
+	r.persist("turn", turn)
+	r.pruneHistory()
+}
+
+func (r *Runtime) cancelAgentRun(turn *VoiceTurn, reason InterruptReason) {
+	if turn == nil {
+		return
+	}
+	if turn.AgentRunID == "" {
+		r.pendingCancel[turn.ID] = reason
+		return
+	}
+	respID := ""
+	var gen uint64
+	if len(turn.ResponseIDs) > 0 {
+		respID = turn.ResponseIDs[len(turn.ResponseIDs)-1]
+		if resp := r.session.Responses[respID]; resp != nil {
+			gen = resp.Generation
+		}
+	}
+	req := CancelRunRequest{
+		VoiceSessionID: r.session.ID, TurnID: turn.ID, RunID: turn.AgentRunID,
+		ResponseID: respID, Generation: gen, Reason: reason, Scope: "llm_only",
+	}
+	r.spawn(func() {
+		// Terminal cancels may run while r.ctx is being cancelled by actor
+		// shutdown; use an independent bounded context so the adapter still sees
+		// a live ctx.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err := r.agent.CancelRun(ctx, req)
+		status := "cancelled"
+		if errors.Is(err, ErrStaleRun) {
+			status = "stale_run"
+		}
+		r.deliver(MsgAgentEvent{Event: AgentEvent{Kind: AgentCancelSettledEv, TurnID: turn.ID, RunID: turn.AgentRunID, Status: status, CancelReason: string(reason), Timestamp: r.now()}})
+	})
+}
+
+// Bounded history for long-lived sessions (voice.global is never recreated):
+// keep the most recent terminal turns/responses/interrupts so ledger snapshots
+// and resume payloads cannot grow without bound.
+const (
+	maxSessionTurns      = 32
+	maxSessionResponses  = 32
+	maxSessionInterrupts = 64
+	maxLedgerInputs      = 64
+	maxLedgerResponses   = 32
+)
+
+func (r *Runtime) pruneHistory() {
+	if r == nil || r.session == nil {
+		return
+	}
+	// Responses: drop oldest terminal response beyond the cap.
+	for len(r.session.ResponseOrder) > maxSessionResponses {
+		idx := -1
+		for i, id := range r.session.ResponseOrder {
+			resp := r.session.Responses[id]
+			if resp == nil {
+				idx = i
+				break
+			}
+			if id != r.session.ActiveResponseID && responseActiveDone(resp) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			break
+		}
+		id := r.session.ResponseOrder[idx]
+		r.session.ResponseOrder = append(r.session.ResponseOrder[:idx], r.session.ResponseOrder[idx+1:]...)
+		resp := r.session.Responses[id]
+		delete(r.session.Responses, id)
+		delete(r.responseEnded, id)
+		delete(r.turnByResponse, id)
+		if lr := r.ledger.Response(id); lr != nil && lr.SpeechTaskID != "" {
+			delete(r.taskCompleted, lr.SpeechTaskID)
+		}
+		if resp != nil {
+			for _, c := range resp.Chunks {
+				if c == nil {
+					continue
+				}
+				r.releaseCredit(c.ID)
+				delete(r.loadingChunks, c.ID)
+				if c.SegmentID != "" {
+					delete(r.segToChunk, c.SegmentID)
+				}
+			}
+		}
+		for taskID, respID := range r.taskToResponse {
+			if respID == id {
+				delete(r.taskToResponse, taskID)
+				delete(r.taskCompleted, taskID)
+			}
+		}
+		for _, turn := range r.session.Turns {
+			if turn == nil || len(turn.ResponseIDs) == 0 {
+				continue
+			}
+			kept := turn.ResponseIDs[:0]
+			for _, rid := range turn.ResponseIDs {
+				if rid != id {
+					kept = append(kept, rid)
+				}
+			}
+			turn.ResponseIDs = kept
+		}
+	}
+	// Turns: drop oldest terminal turn beyond the cap.
+	for len(r.session.TurnOrder) > maxSessionTurns {
+		idx := -1
+		for i, id := range r.session.TurnOrder {
+			turn := r.session.Turns[id]
+			if turn == nil {
+				idx = i
+				break
+			}
+			if id != r.activeTurnID && turn.Terminal() {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			break
+		}
+		id := r.session.TurnOrder[idx]
+		r.session.TurnOrder = append(r.session.TurnOrder[:idx], r.session.TurnOrder[idx+1:]...)
+		delete(r.session.Turns, id)
+		delete(r.turnRunEnded, id)
+		delete(r.turnCompletedSent, id)
+		delete(r.pendingCancel, id)
+		delete(r.asrStarted, id)
+		delete(r.latency, id)
+		for runID, tid := range r.turnByRun {
+			if tid == id {
+				delete(r.turnByRun, runID)
+			}
+		}
+		for respID, tid := range r.turnByResponse {
+			if tid == id {
+				delete(r.turnByResponse, respID)
+			}
+		}
+	}
+	// Interrupts: bounded ring.
+	for len(r.session.InterruptOrder) > maxSessionInterrupts {
+		id := r.session.InterruptOrder[0]
+		r.session.InterruptOrder = r.session.InterruptOrder[1:]
+		delete(r.session.Interrupts, id)
+	}
+	r.ledger.Prune(maxLedgerInputs, maxLedgerResponses)
+}
+
+func (r *Runtime) snapshotLocked() *SessionSnapshot {
+	snap := &SessionSnapshot{
+		VoiceSessionID:   r.session.ID,
+		Status:           r.session.Status,
+		Generation:       r.session.Generation,
+		InstanceEpoch:    r.session.InstanceEpoch,
+		ActiveTurnID:     r.activeTurnID,
+		ActiveResponseID: r.session.ActiveResponseID,
+		Ledger:           r.ledger.Snapshot(),
+		LastServerSeq:    r.serverSeq.Load(),
+	}
+	for _, id := range r.session.TurnOrder {
+		if t := r.session.Turns[id]; t != nil {
+			cp := *t
+			cp.ResponseIDs = append([]string(nil), t.ResponseIDs...)
+			if t.Interrupt != nil {
+				ir := *t.Interrupt
+				cp.Interrupt = &ir
+			}
+			cp.Latency = cloneTurnLatency(t.Latency)
+			snap.Turns = append(snap.Turns, &cp)
+		}
+	}
+	for _, id := range r.session.ResponseOrder {
+		if resp := r.session.Responses[id]; resp != nil {
+			cp := *resp
+			cp.Chunks = make([]*SpeechChunk, 0, len(resp.Chunks))
+			for _, c := range resp.Chunks {
+				if c == nil {
+					continue
+				}
+				cc := *c
+				cp.Chunks = append(cp.Chunks, &cc)
+			}
+			if resp.Interrupt != nil {
+				ir := *resp.Interrupt
+				cp.Interrupt = &ir
+			}
+			snap.Responses = append(snap.Responses, &cp)
+		}
+	}
+	for _, id := range r.session.InterruptOrder {
+		if ir := r.session.Interrupts[id]; ir != nil {
+			cp := *ir
+			snap.Interrupts = append(snap.Interrupts, &cp)
+		}
+	}
+	return snap
+}

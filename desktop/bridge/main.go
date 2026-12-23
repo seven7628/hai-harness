@@ -502,6 +502,13 @@ type bridgeSession struct {
 	eventsF   *os.File   // 懒打开的事件日志文件（O_APPEND）
 
 	questions *events.QuestionWaiter // ask_user 提问等待器（工具与 Session 共享；answer_question 命令注入）
+	// speech 本会话的语音播报运行时（仅 text_speech/realtime_voice 装配；nil = 未装配）。
+	speech *speechSession
+	// voice 本会话的实时语音运行时（仅 realtime_voice 且 voice_session_create 后装配）。
+	voiceMu sync.Mutex
+	voice   *bridgeVoiceSession
+	// m 宿主 manager 引用（Voice/Speech 适配器按需取进程级资源）。
+	m *manager
 
 	// ViewReducer + checkpoint commit coordinator（目标恢复架构，见 checkpoint.go）：
 	// emit 是所有 SDK 事件的唯一漏斗——observe 先 Apply 进 reducer，再发 stdout/IPC；
@@ -579,6 +586,9 @@ func isStreamingChunkType(t events.EventType) bool {
 	// 媒体预览帧（llm_media_preview）：展示层增量，终图由 llm_media_end 携带引用。
 	// 与 chunk 同一条纪律 —— 一次 3 帧的生成不该往事件日志里落几百 KB 的 data URL。
 	case events.MediaPreviewType:
+		return true
+	// 语音/播报 UI 状态（voice_event）：高频短命，不进事件日志/checkpoint（03 §7.3）。
+	case events.VoiceEventType:
 		return true
 	}
 	return false
@@ -949,28 +959,78 @@ func (bs *bridgeSession) emit(e events.Event) {
 		// （调用数只数 call，重试浪费看 RetryCostUsd）；cost_usd 供前端会话成本累计 +
 		// 重试块展示。用量可能为 nil（OpenAI 系协议 usage 只在收尾帧 → 中途失败拿不到）
 		// —— 此时仍记一行（FailedAttempts 计数用），不污染 token/成本合计。
-		entry := MetricsEntry{
-			Timestamp: ev.Timestamp, Workspace: bs.workspace, SessionID: bs.id,
-			Provider: prov, Model: ev.Model, Kind: MetricsKindAttemptFailed,
-		}
-		if ev.Usage != nil {
-			entry.Usage = *ev.Usage
+		//
+		// 2026-12（03 §7.1）：取消类（aborted/canceled）不计 attempt_failed/failed；
+		// 取消只计一次 —— 以 LLMCancelled（kind=attempt_aborted）为 Response 取消终态。
+		// 这里仍下发 cost_usd（旧客户端/重试块兼容），但不写 metrics 行。
+		cancelAttempt := ev.ErrorKind == "aborted" || ev.ErrorKind == "canceled"
+		if !cancelAttempt {
+			entry := MetricsEntry{
+				Timestamp: ev.Timestamp, Workspace: bs.workspace, SessionID: bs.id,
+				Provider: prov, Model: ev.Model, Kind: MetricsKindAttemptFailed,
+			}
+			if ev.Usage != nil {
+				entry.Usage = *ev.Usage
+				attemptCost := costUsd(prov, ev.Model, *ev.Usage)
+				extras = map[string]any{"cost_usd": attemptCost}
+				// 清单价与实收不同时一并下发（与 llm_end 同口径）：失败轮也要记「这些 token
+				// 值多少」，否则每次重试浪费都会让清单价与用量对不上，刷新后还会往回跳。
+				if list := listCostUsd(*ev.Usage); list > attemptCost {
+					extras["list_cost_usd"] = list
+				}
+			}
+			if bs.metrics != nil {
+				_ = bs.metrics.Record(entry)
+			}
+		} else if ev.Usage != nil {
+			// 保留旧客户端的成本展示（新客户端带 response_id 时跳过本次记账，等 LLMCancelled）。
 			attemptCost := costUsd(prov, ev.Model, *ev.Usage)
 			extras = map[string]any{"cost_usd": attemptCost}
-			// 清单价与实收不同时一并下发（与 llm_end 同口径）：失败轮也要记「这些 token
-			// 值多少」，否则每次重试浪费都会让清单价与用量对不上，刷新后还会往回跳。
 			if list := listCostUsd(*ev.Usage); list > attemptCost {
 				extras["list_cost_usd"] = list
 			}
-		}
-		if bs.metrics != nil {
-			_ = bs.metrics.Record(entry)
 		}
 		// 重试会换 RequestId：丢弃失败那次已流出的半截正文（不冻成气泡），
 		// 成功的那次由新的 LLMStart 开新段、新 message_id。
 		if ev.WillRetry && bs.hubDelta != nil {
 			bs.hubDelta.discardSegment(ev.RunId)
 		}
+	case *events.LLMCancelled:
+		// Response 级取消终态（不是失败）：metrics 单列 attempt_aborted（取消只计一次），
+		// 用量/成本以本事件为准（同一次取消的 llm_error{aborted} 已跳过 metrics）。
+		bs.lastActive.Store(time.Now().UnixMilli())
+		_, model, _ := bs.modelCfg()
+		entry := MetricsEntry{
+			Timestamp: ev.Timestamp, Workspace: bs.workspace, SessionID: bs.id,
+			Provider: prov, Model: model, Kind: MetricsKindAttemptAborted,
+		}
+		if model != "" {
+			// LLMCancelled 本身不带 model 字段（03 §7.1 契约）；宿主把本轮实际模型作为
+			// UI extras 下发，前端 Turn 指标才有归因（与 llm_end 的 model 同口径）。
+			extras = map[string]any{"model": model}
+		}
+		if ev.Usage != nil {
+			entry.Usage = *ev.Usage
+			costUSD := costUsd(prov, entry.Model, *ev.Usage)
+			if extras == nil {
+				extras = map[string]any{}
+			}
+			extras["cost_usd"] = costUSD
+			if list := listCostUsd(*ev.Usage); list > costUSD {
+				extras["list_cost_usd"] = list
+			}
+		}
+		if bs.metrics != nil {
+			_ = bs.metrics.Record(entry)
+		}
+		if bs.hubDelta != nil {
+			// 取消的段落不进 Hub 最终回复（与 abort 语义一致）：丢弃流式草稿段。
+			bs.hubDelta.discardSegment(ev.RunId)
+		}
+	case *events.ToolApprovalResolved:
+		// 审批收口：Hub need 由 AgentEnd/ToolResponse 兜底清理；这里仅更新活跃时间，
+		// 让会话列表不会因长时间等审批后被误判空闲。
+		bs.lastActive.Store(time.Now().UnixMilli())
 	case *events.ToolStart:
 		if bs.hubDelta != nil {
 			bs.hubDelta.flush()
@@ -1096,6 +1156,11 @@ func (bs *bridgeSession) emit(e events.Event) {
 	// stdout 事件行同序，也不会与 run goroutine 争 writer（delta 的 50ms 合并同样
 	// 拿 dispatchMu 再写，见 surface_agent.go）。
 	bs.observeSurfaceAgentEvent(e)
+	// 语音/播报旁路（P1 text_speech）：只做 O(1) 非阻塞入队；text_only 时 bs.speech == nil。
+	// 必须在 dispatchMu 内、stdout 之后（顺序与现有事件一致，不阻塞 emit）。
+	bs.observeSpeech(e)
+	// 实时语音旁路（P2）：仅 realtime_voice 活跃会话有 bs.voice；同样 O(1) 非阻塞入队。
+	bs.observeVoice(e)
 	// AgentEnd 快照归档推迟到这里：事件已落盘，ExtractMessages 能读到完整对话
 	//（含本条 agent_end 的最终回复）。只对定时任务派生会话生效（cronLedger 非空）。
 	if e.Type() == events.AgentEndType && bs.cronLedger != nil && bs.cronRun != "" {
@@ -1546,6 +1611,18 @@ func (bs *bridgeSession) hubRunName(runID string) string {
 type manager struct {
 	mu         sync.Mutex
 	workspaces map[string]*workspaceRuntime // key = workspace 绝对路径
+	// 语音/播报宿主（settings.json voice 段 + 进程级 TTS/AudioStore/信号量；懒创建）。
+	// text_only 模式下只读配置、不建 store/provider/goroutine（P1 零开销）。
+	speechMu sync.Mutex
+	speech   *speechHost
+	// 实时语音宿主（本地回环 WS + ticket + 会话表；仅 realtime_voice 首次 create 懒启动）。
+	voiceMu sync.Mutex
+	voice   *voiceHost
+	// 全局语音智能体（桌宠）：不绑工作区的固定会话运行时（懒装配，见 voice_global.go）。
+	globalVoiceRT *workspaceRuntime
+	voiceGlobalMu sync.Mutex
+	// 轻量语音指标（08 §7.3；内存计数，不落高频事件/日志）。
+	voiceMetrics voiceMetricsState
 	// sbxWarnMu/sbxWarned 「系统沙箱开着但没有可用后端」的**每工作区一次**告警簿
 	// （Linux 缺 bubblewrap / macOS 缺 sandbox-exec）。不记的话每个会话都刷一条事件。
 	sbxWarnMu sync.Mutex
@@ -1773,6 +1850,7 @@ const (
 	runtimeHubAgent                    // Agent Hub 智能体：全局层 + 工具面，无项目上下文
 	runtimePlugin                      // 插件虚拟 Project：全局层 + denylist，home 在 plugin-sessions/（09 §4）
 	runtimeArtifact                    // 产物会话（P0-08）：全局层 + 产物根，不读项目 hooks
+	runtimeGlobal                      // 全局实时语音智能体：全局层 + 自有 home，不绑工作区
 )
 
 type workspaceRuntime struct {
@@ -1841,6 +1919,16 @@ func (bs *bridgeSession) liveSnapshot() (text, think string) {
 }
 
 func (m *manager) get(wsPath, id string) *bridgeSession {
+	if strings.TrimSpace(wsPath) == "" || strings.TrimSpace(id) == "" {
+		return nil
+	}
+	// 全局语音智能体：固定 home 不是工作区，直接命中已装配的全局语音会话。
+	if isVoiceAgentHomePath(wsPath) {
+		if id == voiceGlobalSessionID {
+			return m.globalVoiceSessionIfExists()
+		}
+		return nil
+	}
 	// Hub 智能体的 home 不是工作区：直接走 m.runtime(wsPath) 会**造出**一个项目 kind 的
 	// runtime（读项目层、并混进 m.workspaces）。按 home 命中已有 hub runtime 时先查它，
 	// 让 interrupt/compact/blocks_page//clear 这些按 workspace+session_id 寻址的命令
@@ -2064,6 +2152,9 @@ func (m *manager) readOnlyConvertSandbox(workspace, scope string) sandbox.Sandbo
 const restoreWindowBlocks = 500
 
 func (m *manager) runtime(path string) *workspaceRuntime {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if ws, ok := m.workspaces[path]; ok {
@@ -2080,6 +2171,11 @@ func (m *manager) runtime(path string) *workspaceRuntime {
 			return nil
 		}
 		return m.pluginRuntimes[id]
+	}
+	// 全局语音智能体 home：不是项目工作区（不读项目层、不进 workspaces）。
+	// 命中已装配的全局语音运行时返回它，未装配返回 nil。
+	if isVoiceAgentHomePath(path) {
+		return m.globalVoiceRT
 	}
 	// 产物根（P1.5）：产物会话的运行时不在 m.workspaces 里，但它自己的根就是它的工作区。
 	// 不在这里命中，按 workspace 走的命令会为产物根造一个**新的项目运行时**（历史为空）。
@@ -2502,7 +2598,7 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	warnHook := func(name, message string) { bs.warnHook(name, message) }
 	hookOpt := session.WithHooks(nil)
 	var hookDisp *hooks.Dispatcher
-	if ws.kind == runtimeHubAgent || ws.kind == runtimePlugin || ws.kind == runtimeArtifact {
+	if ws.kind == runtimeHubAgent || ws.kind == runtimePlugin || ws.kind == runtimeArtifact || ws.kind == runtimeGlobal {
 		// 插件虚拟 Project 与 Hub 同规（09 §4.3 第 1 点）：插件 home 是**插件自己**
 		// 可写的目录，把它当 WorkspaceDir 就等于「插件写 hooks.json、宿主执行命令」。
 		// 产物会话（P0-08）同规：产物根是产物源码目录，不是工作区，不读项目 hooks。
@@ -2539,7 +2635,7 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	}
 	startupLog("A6.NewSession", nsStart)
 	ctx, cancel := context.WithCancel(context.Background())
-	bs = &bridgeSession{id: id, wd: wd, eng: eng, runtime: ws, s: s, hookDisp: hookDisp, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }}
+	bs = &bridgeSession{m: m, id: id, wd: wd, eng: eng, runtime: ws, s: s, hookDisp: hookDisp, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }}
 	// hooks 可观测/异步结果出口（bs 已赋值：observer 走 bs.emit，sink 走宿主回注）。
 	m.attachHookRuntime(bs, hookDisp)
 	bs.hubInterrupt = func() { bs.s.Interrupt() }
@@ -2646,8 +2742,20 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	bs.lastUsed.Store(time.Now().UnixNano())
 	ws.mu.Lock()
 	ws.sessions[id] = bs
-	m.evictIdleSessionsLocked(ws, id)
+	victims := m.evictIdleSessionsLocked(ws, id)
 	ws.mu.Unlock()
+	// Close evicted sessions outside ws.mu: closeVoice/closeSpeech may wait up
+	// to 2s for runtime shutdown; holding the workspace lock would stall every
+	// command/session lookup for the whole workspace.
+	for _, victim := range victims {
+		victim.closeVoice()
+		victim.closeSpeech()
+		victim.cancel()
+		if m.hub != nil {
+			m.hub.Unregister(victim.id)
+		}
+		startupLog("A7.evict: "+victim.id, time.Now())
+	}
 	// Session Mesh 注册（本机会话入 Hub 注册表；重复注册幂等忽略——进程内复用路径已挡）
 	// Hub 智能体会话**不注册**（方案 §6.1.2 第 3 点）：一旦进 mesh，工作区主会话的
 	// session_list 就会列出智能体，等于默认打开一条跨层投递通道。P4 要「工作区反问
@@ -2672,6 +2780,7 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 		bs.im = m.imBridgeRef()
 	}
 	rlStart := time.Now()
+	m.attachSpeech(bs, ws, opts)
 	bs.runLoop()
 	startupLog("A6.runLoop", rlStart)
 	if isNewSession {
@@ -2739,6 +2848,12 @@ func (m *manager) dispatch(c command) {
 	// 平台命令（platform_*，P0-08）。flag=false 时 dispatchPlatformCommands 恒 false，
 	// 未知命令仍落到既有 default。
 	if m.dispatchPlatformCommands(c) {
+		return
+	}
+	if m.dispatchSpeech(c) {
+		return
+	}
+	if m.dispatchVoice(c) {
 		return
 	}
 	// TEMP-STARTUP A9：命令耗时（仅启动相关命令，避免全量噪音）
@@ -3084,7 +3199,7 @@ func (m *manager) dispatch(c command) {
 			m.resp(c, false, err.Error(), nil)
 			return
 		}
-		m.resp(c, true, "", map[string]any{"report": rep})
+		m.resp(c, true, "", map[string]any{"report": rep, "voice": m.voiceMetrics.snapshot()})
 
 	case "refresh_prices": // 实时价源补价（不需 session_id；payload: provider?/source?/overwrite?）
 		// 内置价表是编译期快照（go:embed），网关新模型/改价不发版就是 0 成本 ——
@@ -4059,6 +4174,7 @@ func (m *manager) dispatch(c command) {
 		m.refreshComputerApprovedApps() // Computer Use 已授权 App 热更新（无需重启插件）
 		m.applyMeshSettings()           // Session Mesh 开关热更新（Hub 门 + 远程网关 + rebuildAll 对齐工具）
 		m.refreshBrowserEngine()        // Browser 引擎开关热更新（browser_engine: mcp|ego）
+		m.reloadSpeechSettings()        // 语音/播报配置热更新（voice 段；下一次 Task 生效）
 		// MCP 未声明档位的默认落点随 codemode 开关走（§7.11）：必须排在 rebuildAll 之前
 		// —— 适配器在 newSessionEngine → Manager.Tools 时按这个值定型。
 		m.applyMCPDefaultExposureAllWorkspaces()
@@ -5238,6 +5354,9 @@ func (m *manager) shutdownWorkspace(wsPath string) {
 		if bs.ctx.Err() != nil {
 			continue // 已关闭，跳过（避免重复 SessionClosed）
 		}
+		// 先取消语音/播报（fence/停播），再 Shutdown 会话（04 §4.2 顺序）。
+		bs.closeVoice()
+		bs.closeSpeech()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = bs.s.Shutdown(ctx)
 		cancel()
@@ -5267,6 +5386,9 @@ func (m *manager) shutdownAll() {
 	for _, p := range paths {
 		m.shutdownWorkspace(p)
 	}
+	if host := m.voiceHostIfAny(); host != nil {
+		host.shutdown()
+	}
 	// MCP 配置监听停止（进程退出前显式收尾：watcher goroutine + fd）。
 	// 此处不持 m.mu（stop 会等 apply 收尾，而 apply 要取 m.mu）。
 	m.mu.Lock()
@@ -5279,6 +5401,8 @@ func (m *manager) shutdownAll() {
 		ws.stopMCPWatch()
 		ws.stopMCPHealth() // 探活 goroutine 收尾（Refresh 会取 Manager 锁：不得持锁调用）
 	}
+	// 全局语音智能体运行时（不在 m.workspaces 里，单独收尾）
+	m.shutdownGlobalVoiceRuntime()
 	// Hub 智能体运行时同理（不在 m.workspaces 里，单独收尾）
 	m.shutdownHubRuntimes()
 	// 插件虚拟 Project 同样单独收尾（09 §4.3 第 5 点）：停 run goroutine、关 MCP 与
@@ -5376,6 +5500,7 @@ func (m *manager) deleteSession(wsPath, id string) {
 	_ = os.Remove(filepath.Join(recDir, id+".record.json.blocks"))
 	_ = os.Remove(filepath.Join(recDir, id+".record.json.blocks.idx"))
 	removeSubagentJournals(storeDir, id)
+	removeVoiceSessionData(wsPath, id)
 	// 清理该会话的置顶标记与手动标题（防残留文件把已删会话又「复活」）
 	sessionPins.set(workspaceKey(wsPath), id, false)
 	sessionManualTitles.set(workspaceKey(wsPath), id, "")
@@ -5530,6 +5655,7 @@ func (m *manager) deleteWorkspace(wsPath string) {
 	// 清理 APP 级（跨 workspace）的该工作区会话/事件数据
 	_ = os.RemoveAll(wsSessionsDir(wsPath))
 	_ = os.RemoveAll(wsEventsDir(wsPath))
+	removeVoiceWorkspaceData(wsPath)
 }
 
 // stopSession 优雅停止单个会话：Shutdown 落盘（随后即删，无碍）+ cancel 停 runLoop +
@@ -5537,6 +5663,8 @@ func (m *manager) deleteWorkspace(wsPath string) {
 // 异步 commit 又把 record 写回）。幂等：已 cancel 的跳过 Shutdown。
 func stopSession(bs *bridgeSession) {
 	// 群闩是进程内 liveness 状态：会话关闭后必须释放，不能把智能体永久标忙。
+	bs.closeVoice()
+	bs.closeSpeech()
 	bs.hubGroupBusy.Store(false)
 	bs.hubGroupOwner.Store(0)
 	bs.hubGroupRunSeq.Store(0)
@@ -7350,13 +7478,17 @@ func (m *manager) sessionByID(sid string) *bridgeSession {
 		return nil
 	}
 	m.mu.Lock()
-	wss := make([]*workspaceRuntime, 0, len(m.workspaces)+len(m.hubRuntimes))
+	wss := make([]*workspaceRuntime, 0, len(m.workspaces)+len(m.hubRuntimes)+1)
 	for _, ws := range m.workspaces {
 		wss = append(wss, ws)
 	}
 	// Hub 智能体会话不在 m.workspaces（hubRuntimes 单独登记）：审批/提问
 	// 的 need.Need.SessionID 是 hub.<agent>.dm，只扫项目工作区会永远找不到（P2-06 B1）。
 	for _, ws := range m.hubRuntimes {
+		wss = append(wss, ws)
+	}
+	// 全局语音智能体同样不在 workspaces（voice.global 不绑工作区）。
+	if ws := m.globalVoiceRT; ws != nil {
 		wss = append(wss, ws)
 	}
 	m.mu.Unlock()
@@ -8269,8 +8401,9 @@ func maxLiveSessions() int {
 //
 // 会话数上限**保留**：小会话场景行为不变（≤5 个不淘汰），
 // 只是字节账算不过来时**额外**淘汰。
-func (m *manager) evictIdleSessionsLocked(ws *workspaceRuntime, keepID string) {
+func (m *manager) evictIdleSessionsLocked(ws *workspaceRuntime, keepID string) []*bridgeSession {
 	limit := maxLiveSessions()
+	var victims []*bridgeSession
 	for {
 		overCount := len(ws.sessions) > limit
 		overBytes := false
@@ -8282,7 +8415,7 @@ func (m *manager) evictIdleSessionsLocked(ws *workspaceRuntime, keepID string) {
 			overBytes = total > sessionMemBudgetBytes
 		}
 		if !overCount && !overBytes {
-			return
+			return victims
 		}
 		var victim *bridgeSession
 		var oldest int64
@@ -8293,9 +8426,9 @@ func (m *manager) evictIdleSessionsLocked(ws *workspaceRuntime, keepID string) {
 			}
 			// 不只 running：Hub 任务可能已 Ask 未开跑（hubDispatchPending）、
 			// 群轮已投递未回复（hubGroupBusy）、AgentEnd 未结算（hubSettling），
-			// 或输入还在 inbox 里（PendingCount>0）。这些会话被淘汰 = 任务直接丢失，
-			// 而它们都不在 running 里 —— LRU 必须与 hubSessionBusy 同口径。
-			if hubSessionBusy(bs) || (bs.s != nil && bs.s.PendingCount() > 0) {
+			// 或输入还在 inbox 里（PendingCount>0），或仍有活跃 VoiceSession。
+			// 这些会话被淘汰 = 任务/语音直接丢失，LRU 必须与这些忙口径一致。
+			if hubSessionBusy(bs) || (bs.s != nil && bs.s.PendingCount() > 0) || bs.voiceBusy() {
 				continue
 			}
 			if now.Sub(time.Unix(0, bs.lastUsed.Load())) < sessionEvictGrace {
@@ -8307,14 +8440,10 @@ func (m *manager) evictIdleSessionsLocked(ws *workspaceRuntime, keepID string) {
 		}
 		if victim == nil {
 			startupLog("A7.evictSkip: 无空闲会话可淘汰，超过上限继续运行", now)
-			return
+			return victims
 		}
 		delete(ws.sessions, victim.id)
-		victim.cancel()
-		if m.hub != nil {
-			m.hub.Unregister(victim.id)
-		}
-		startupLog("A7.evict: "+victim.id, now)
+		victims = append(victims, victim)
 	}
 }
 

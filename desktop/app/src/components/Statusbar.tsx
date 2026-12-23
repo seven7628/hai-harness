@@ -3,6 +3,7 @@ import { ctxTokensOf, ctxWindowOf } from '../lib/ctxScope'
 import { cacheHit, currentContextHit } from '../lib/cache'
 import { fmtTokens, fmtUsd } from './ui'
 import { useT } from '../i18n'
+import { bridge } from '../lib/bridge'
 
 // 窄窗分档（HUB-STATUS-01）：固定 26px 的单行底栏里，段太多时内容会把行高撑到 30/39px
 //（scrollHeight > clientHeight，视觉上被裁一行、叠字）。≤900 先隐藏诊断类读数
@@ -82,6 +83,16 @@ export default function Statusbar() {
         onClick={() => { openTab({ kind: 'git' }); setRightExpanded(true) }}
       >⑂ <span className="mono">{git.is_repo ? (git.branch || 'detached') : 'no git'}</span>{git.is_repo && !git.clean && <span className="git-modified"> M {git.modified + git.untracked}</span>}</span>
       <span className="grow" />
+      {bridge?.petToggle ? (
+        <button
+          type="button"
+          className="status-pet"
+          onClick={() => { void bridge?.petToggle?.() }}
+          title={t('status.petTitle')}
+        >
+          {t('status.pet')}
+        </button>
+      ) : null}
       <span className="sb-bridge" style={{ color: 'var(--text-3)' }}>{bridgeStatus === 'running' ? `Code · ${model} · ${t('status.mode.' + mode) ?? mode}` : bridgeStatus}</span>
     </footer>
   )

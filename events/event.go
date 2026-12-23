@@ -8,6 +8,7 @@ const (
 	LLMStartType       EventType = "llm_start"
 	LLMEndType         EventType = "llm_end"
 	LLMErrorType       EventType = "llm_error"
+	LLMCancelledType   EventType = "llm_cancelled"
 	ReasoningChunkType EventType = "reasoning_chunk"
 	ContentChunkType   EventType = "content_chunk"
 	// 媒体输出（2026-12-10，本阶段只有图像）。preview 与 content_chunk 同类：
@@ -18,6 +19,9 @@ const (
 	ToolRunStartType EventType = "tool_run_start"
 	ToolRunEndType   EventType = "tool_run_end"
 	ToolApprovalType EventType = "tool_approval_requested"
+	// ToolApprovalResolvedType 审批收口（批准/拒绝/超时/取消）：与 ToolApprovalRequested 成对，
+	// 避免取消/超时后 UI 悬空审批卡（03 §7.1）。只增不改。
+	ToolApprovalResolvedType EventType = "tool_approval_resolved"
 	// ToolOutputType 工具**运行中**的输出尾部（客户端 tail -f 用，绝不进模型上下文）。
 	// 不落盘：可重建的展示层增量，与 content_chunk / reasoning_chunk 同口径。
 	ToolOutputType EventType = "tool_output"
@@ -64,6 +68,9 @@ const (
 	SessionClosedType         EventType = "session_closed"
 	SessionRunErrorType       EventType = "session_run_error"
 	UserInputsConsumedType    EventType = "user_inputs_consumed"
+
+	// VoiceEventType 面向 UI 的语音/播报状态（不落盘、不进 checkpoint；03 §7.3）。
+	VoiceEventType EventType = "voice_event"
 )
 
 type Event interface {

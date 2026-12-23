@@ -1,0 +1,338 @@
+package main
+
+// 语音/播报配置（settings.json 的 voice 段；04 §2.2）。
+// 与 browser_engine/image_gen 同一模式：bridge 只读 settings.json，客户端负责落盘；
+// reload_settings / speech_config_set 热更新内存。默认 text_only（零语音路径）。
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/seven7628/hai-harness/speech"
+	"github.com/seven7628/hai-harness/speech/tts"
+	"github.com/seven7628/hai-harness/voice"
+	voiceasr "github.com/seven7628/hai-harness/voice/asr"
+)
+
+const (
+	SpeechModeTextOnly      = "text_only"
+	SpeechModeTextSpeech    = "text_speech"
+	SpeechModeRealtimeVoice = "realtime_voice"
+)
+
+type speechPolicyConfig struct {
+	Streaming            bool   `json:"streaming"`
+	FirstSegmentLength   int    `json:"first_segment_length"`
+	MaxSegmentLength     int    `json:"max_segment_length"`
+	MinSegmentLength     int    `json:"min_segment_length"`
+	MaxWaitMs            int64  `json:"max_wait_ms"`
+	MaxConcurrent        int    `json:"max_concurrent"`
+	GlobalMaxConcurrent  int    `json:"global_max_concurrent"`
+	RetryCount           *int   `json:"retry_count"`
+	AllowPartialOutput   *bool  `json:"allow_partial_output"`
+	SpeakIntermediate    *bool  `json:"speak_intermediate"`
+	FailurePolicy        string `json:"failure_policy"`
+	FirstAudioTimeoutMs  int64  `json:"first_audio_timeout_ms"`
+	StreamStallTimeoutMs int64  `json:"stream_stall_timeout_ms"`
+	SegmentTimeoutMs     int64  `json:"segment_timeout_ms"`
+	URLPolicy            string `json:"url_policy"`
+}
+
+type speechSettings struct {
+	Enabled           bool
+	Mode              string
+	Provider          string
+	Model             string
+	VoiceID           string
+	Language          string
+	Instructions      string
+	StorageFormat     string
+	StorageSampleRate int
+	StorageChannels   int
+	Policy            speechPolicyConfig
+	// DashScope 等真实 provider 的端点/工作空间（非秘密；密钥仍只走宿主内存注入）。
+	TTSBaseURL     string
+	TTSWorkspaceID string
+
+	// realtime_voice（P2 离线 mock）配置；barge_in 在 P2 manual_only 下恒为 false。
+	BargeIn        bool
+	Endpointing    voice.EndpointingConfig
+	ASRProvider    string
+	ASRModel       string
+	ASRStreaming   bool
+	ASRBaseURL     string
+	ASRWorkspaceID string
+}
+
+// speechSettingsFile 只用于解析 settings.json；与 speechSettings 分开以保留
+// “缺键 = 默认值”的语义（bool 指针/零值不覆盖默认）。
+type speechSettingsFile struct {
+	Voice *struct {
+		Enabled     bool   `json:"enabled"`
+		Mode        string `json:"mode"`
+		BargeIn     bool   `json:"barge_in"`
+		Endpointing *struct {
+			FrameMs           int     `json:"frame_ms"`
+			SpeechStartFrames int     `json:"speech_start_frames"`
+			HangoverMs        int     `json:"hangover_ms"`
+			SilenceMs         int     `json:"silence_ms"`
+			MinSpeechMs       int     `json:"min_speech_ms"`
+			MaxUtteranceMs    int     `json:"max_utterance_ms"`
+			CooldownMs        int     `json:"cooldown_ms"`
+			PrerollMs         int     `json:"preroll_ms"`
+			EnergyThreshold   float64 `json:"energy_threshold"`
+			Adaptive          bool    `json:"adaptive"`
+		} `json:"endpointing"`
+		ASR *struct {
+			Provider    string `json:"provider"`
+			Model       string `json:"model"`
+			Streaming   bool   `json:"streaming"`
+			BaseURL     string `json:"base_url"`
+			WorkspaceID string `json:"workspace_id"`
+		} `json:"asr"`
+		Speech *struct {
+			Provider          string             `json:"provider"`
+			Model             string             `json:"model"`
+			VoiceID           string             `json:"voice_id"`
+			Language          string             `json:"language"`
+			Instructions      string             `json:"instructions"`
+			StorageFormat     string             `json:"storage_format"`
+			StorageSampleRate int                `json:"storage_sample_rate"`
+			StorageChannels   int                `json:"storage_channels"`
+			Policy            speechPolicyConfig `json:"policy"`
+			BaseURL           string             `json:"base_url"`
+			WorkspaceID       string             `json:"workspace_id"`
+		} `json:"speech"`
+	} `json:"voice"`
+}
+
+// loadSpeechSettings 读取 settings.json 的 voice 段。缺失/坏 JSON → 默认 text_only。
+func loadSpeechSettings() (speechSettings, error) {
+	out := speechSettings{Mode: SpeechModeTextOnly}
+	raw, err := os.ReadFile(homeCfgPath("settings.json"))
+	if err != nil {
+		return out, nil
+	}
+	var outer speechSettingsFile
+	if err := json.Unmarshal(raw, &outer); err != nil {
+		return out, fmt.Errorf("settings.json 不是合法 JSON: %w", err)
+	}
+	if outer.Voice == nil {
+		return out, nil
+	}
+	v := outer.Voice
+	mode := strings.TrimSpace(v.Mode)
+	switch mode {
+	case "":
+		if v.Enabled {
+			mode = SpeechModeTextSpeech
+		} else {
+			mode = SpeechModeTextOnly
+		}
+	case SpeechModeTextOnly, SpeechModeTextSpeech, SpeechModeRealtimeVoice:
+	default:
+		return out, fmt.Errorf("voice.mode 非法: %q（可选 text_only|text_speech|realtime_voice）", v.Mode)
+	}
+	out.Mode = mode
+	out.Enabled = v.Enabled || mode == SpeechModeTextSpeech || mode == SpeechModeRealtimeVoice
+	if v.BargeIn {
+		return out, fmt.Errorf("voice.barge_in=true 暂不支持（P2 manual_only，需 AEC 验收；见 09 D1）")
+	}
+	out.BargeIn = false
+	if v.Endpointing != nil {
+		ep := v.Endpointing
+		out.Endpointing = voice.EndpointingConfig{
+			FrameMs: ep.FrameMs, SpeechStartFrames: ep.SpeechStartFrames,
+			HangoverMs: ep.HangoverMs, SilenceMs: ep.SilenceMs,
+			MinSpeechMs: ep.MinSpeechMs, MaxUtteranceMs: ep.MaxUtteranceMs,
+			CooldownMs: ep.CooldownMs, PrerollMs: ep.PrerollMs,
+			EnergyThreshold: ep.EnergyThreshold, Adaptive: ep.Adaptive,
+		}.Normalize()
+	}
+	if v.ASR != nil {
+		out.ASRProvider = normalizeSpeechProviderName(v.ASR.Provider)
+		out.ASRModel = strings.TrimSpace(v.ASR.Model)
+		out.ASRStreaming = v.ASR.Streaming
+		out.ASRBaseURL = strings.TrimSpace(v.ASR.BaseURL)
+		out.ASRWorkspaceID = strings.TrimSpace(v.ASR.WorkspaceID)
+	}
+	if out.Endpointing.FrameMs == 0 {
+		out.Endpointing = voice.EndpointingConfig{}.Normalize()
+	}
+	if v.Speech != nil {
+		sp := v.Speech
+		out.Provider = normalizeSpeechProviderName(sp.Provider)
+		out.Model = strings.TrimSpace(sp.Model)
+		out.VoiceID = strings.TrimSpace(sp.VoiceID)
+		out.Language = strings.TrimSpace(sp.Language)
+		out.Instructions = strings.TrimSpace(sp.Instructions)
+		out.StorageFormat = strings.TrimSpace(sp.StorageFormat)
+		out.StorageSampleRate = sp.StorageSampleRate
+		out.StorageChannels = sp.StorageChannels
+		out.Policy = sp.Policy
+		out.TTSBaseURL = strings.TrimSpace(sp.BaseURL)
+		out.TTSWorkspaceID = strings.TrimSpace(sp.WorkspaceID)
+	}
+	return out, nil
+}
+
+// toSpeechPolicy 把 settings 配置映射为领域策略（缺省走 DefaultPolicy）。
+func (s speechSettings) toSpeechPolicy() speech.SpeechPolicy {
+	p := speech.DefaultPolicy()
+	p.Enabled = s.Enabled
+	c := s.Policy
+	// realtime_voice 的首段策略：实测（2026-12-17，阿里云 qwen3-tts-flash）把
+	// first=8 / min=4 / max_wait=150ms 相对默认 24/6/300ms 可将首声 1111ms→780ms
+	//（中位数，-30%），两段并行合成同时完成。用户显式配置 policy 时以用户值为准。
+	if s.Mode == SpeechModeRealtimeVoice {
+		p.FirstSegmentLength = 8
+		p.MinSegmentLength = 4
+		p.MaxWaitDuration = 150 * time.Millisecond
+	}
+	if c.Streaming {
+		p.Streaming = true
+	}
+	if c.FirstSegmentLength > 0 {
+		p.FirstSegmentLength = c.FirstSegmentLength
+	}
+	if c.MaxSegmentLength > 0 {
+		p.MaxSegmentLength = c.MaxSegmentLength
+	}
+	if c.MinSegmentLength > 0 {
+		p.MinSegmentLength = c.MinSegmentLength
+	}
+	if c.MaxWaitMs > 0 {
+		p.MaxWaitDuration = time.Duration(c.MaxWaitMs) * time.Millisecond
+	}
+	if c.MaxConcurrent > 0 {
+		p.MaxConcurrent = c.MaxConcurrent
+	}
+	if c.GlobalMaxConcurrent > 0 {
+		p.GlobalMaxConcurrent = c.GlobalMaxConcurrent
+	}
+	if c.RetryCount != nil && *c.RetryCount >= 0 {
+		p.RetryCount = *c.RetryCount
+	}
+	if c.AllowPartialOutput != nil {
+		p.AllowPartialOutput = *c.AllowPartialOutput
+	}
+	if c.SpeakIntermediate != nil {
+		p.SpeakIntermediate = *c.SpeakIntermediate
+	}
+	if c.FailurePolicy != "" {
+		p.FailurePolicy = speech.FailurePolicy(c.FailurePolicy)
+	}
+	if c.FirstAudioTimeoutMs > 0 {
+		p.FirstAudioTimeout = time.Duration(c.FirstAudioTimeoutMs) * time.Millisecond
+	}
+	if c.StreamStallTimeoutMs > 0 {
+		p.StreamStallTimeout = time.Duration(c.StreamStallTimeoutMs) * time.Millisecond
+	}
+	if c.SegmentTimeoutMs > 0 {
+		p.SegmentTimeout = time.Duration(c.SegmentTimeoutMs) * time.Millisecond
+	}
+	if c.URLPolicy != "" {
+		p.URLPolicy = c.URLPolicy
+	}
+	return p.Normalize()
+}
+
+func (s speechSettings) toVoiceSpec() speech.VoiceSpec {
+	v := speech.VoiceSpec{
+		Provider:     s.Provider,
+		Model:        s.Model,
+		VoiceID:      s.VoiceID,
+		Language:     s.Language,
+		Instructions: s.Instructions,
+		Format:       s.StorageFormat,
+		SampleRate:   s.StorageSampleRate,
+		Channels:     s.StorageChannels,
+	}
+	if v.Provider == "" {
+		v.Provider = "fake"
+	}
+	if v.Model == "" {
+		if v.Provider == "aliyun_dashscope" {
+			v.Model = "qwen3-tts-flash"
+		} else {
+			v.Model = "fake-tts"
+		}
+	}
+	if v.VoiceID == "" {
+		v.VoiceID = "Cherry"
+	}
+	if v.Format == "" {
+		// P1 尚未接入 Opus 编码器：默认 wav（Chromium 可播放）；存储格式仍按配置协商。
+		v.Format = "wav"
+	}
+	return v.Normalize()
+}
+
+// normalizeSpeechProviderName 统一 provider 别名；未知值原样保留，交给构造器报错。
+func normalizeSpeechProviderName(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "aliyun", "dashscope", "aliyun_dashscope":
+		return "aliyun_dashscope"
+	default:
+		return strings.ToLower(strings.TrimSpace(name))
+	}
+}
+
+func validateSpeechProviderName(name string) error {
+	switch normalizeSpeechProviderName(name) {
+	case "", "fake", "aliyun_dashscope":
+		return nil
+	default:
+		return fmt.Errorf("speech provider %q 尚未接入（支持 fake|aliyun_dashscope）", name)
+	}
+}
+
+// newSpeechProvider 根据配置构造 TTS 适配器：fake（离线）或阿里云百炼
+// aliyun_dashscope（qwen3-tts-flash，native HTTP 生成音频 URL → 下载）。
+// apiKey 只存在内存（由宿主命令注入），不落 settings/日志/事件。
+func newSpeechProvider(s speechSettings, apiKey string) (speech.TTSProvider, error) {
+	prov := normalizeSpeechProviderName(s.Provider)
+	switch prov {
+	case "", "fake":
+		return tts.NewFakeProvider(tts.FakeConfig{Name: "fake"}), nil
+	case "aliyun_dashscope":
+		return tts.NewAliyunDashScopeProvider(tts.AliyunDashScopeConfig{
+			APIKey:      apiKey,
+			BaseURL:     s.TTSBaseURL,
+			WorkspaceID: s.TTSWorkspaceID,
+		}), nil
+	default:
+		return nil, fmt.Errorf("speech provider %q 尚未接入（支持 fake|aliyun_dashscope）", prov)
+	}
+}
+
+// newASRProvider 构造 ASR 适配器：fake（离线）或阿里云百炼 aliyun_dashscope
+// （qwen3-asr-flash，OpenAI 兼容 chat/completions 的 Base64 input_audio）。
+func newASRProvider(s speechSettings, apiKey string) (voice.ASRProvider, error) {
+	prov := normalizeSpeechProviderName(s.ASRProvider)
+	switch prov {
+	case "", "fake":
+		return voiceasr.NewFakeProvider(), nil
+	case "aliyun_dashscope":
+		model := strings.TrimSpace(s.ASRModel)
+		if model == "" {
+			model = "qwen3-asr-flash"
+		}
+		return voiceasr.NewAliyunDashScopeProvider(voiceasr.AliyunDashScopeConfig{
+			APIKey:      apiKey,
+			BaseURL:     s.ASRBaseURL,
+			WorkspaceID: s.ASRWorkspaceID,
+			Model:       model,
+		}), nil
+	default:
+		return nil, fmt.Errorf("asr provider %q 尚未接入（支持 fake|aliyun_dashscope）", prov)
+	}
+}
+
+// speechAudioRoot 音频资产目录（语音本地存储，不进 media.Store）。
+func speechAudioRoot() string {
+	return homeCfgPath("voice/speech")
+}

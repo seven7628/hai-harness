@@ -45,6 +45,8 @@ func sessionRecordKey(ws *workspaceRuntime, wsPath string, opts sessionOpts) str
 			key = "hub-" + ws.agentID
 		case ws.kind == runtimePlugin && ws.pluginID != "":
 			key = "plugin-" + ws.pluginID
+		case ws.kind == runtimeGlobal:
+			key = voiceGlobalRecordKey
 		}
 	}
 	if opts.wsKey != "" {

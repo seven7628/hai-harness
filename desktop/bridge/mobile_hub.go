@@ -174,7 +174,7 @@ func isChunkEvent(line []byte) bool {
 // 其余一律按控制事件处理（宁可挤占缓冲也不静默丢）。
 func isDroppableEvent(line []byte) bool {
 	switch eventTypeOf(line) {
-	case "content_chunk", "reasoning_chunk", "hub_message_delta":
+	case "content_chunk", "reasoning_chunk", "hub_message_delta", "voice_event":
 		return true
 	}
 	return false

@@ -131,7 +131,7 @@ func (ws *workspaceRuntime) sessionsRoot() string {
 	if ws == nil {
 		return ""
 	}
-	if ws.kind == runtimePlugin {
+	if ws.kind == runtimePlugin || ws.kind == runtimeGlobal {
 		return ws.storeDir
 	}
 	return wsSessionsDir(ws.path)

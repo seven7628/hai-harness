@@ -1215,7 +1215,8 @@ func (e *Engine) preApprove(ctx context.Context, calls []core.ToolCall, handler 
 		if wait == nil {
 			return nil, fmt.Errorf("approver returned nil wait function for call %q", c.Id)
 		}
-		if handler != nil && !decided {
+		requested := handler != nil && !decided
+		if requested {
 			handler(ctx, events.WithAgentTaskID(ctx, &events.ToolApprovalRequested{
 				RunId:        tc.RunId,
 				RequestId:    c.RequestId,
@@ -1229,21 +1230,46 @@ func (e *Engine) preApprove(ctx context.Context, calls []core.ToolCall, handler 
 				EventType:    events.ToolApprovalType,
 			}))
 		}
+		// 审批收口事件（03 §7.1）：与 requested 成对；取消/超时/拒绝都必须收口，
+		// 否则 UI 审批卡悬空（tools/engine.go 旧实现只在 ToolResponse 时清）。
+		emitResolved := func(decision, reason string) {
+			if !requested {
+				return // 未发过 requested（hook 直接决策 / 无 handler）：没有可收口的卡
+			}
+			handler(ctx, events.WithAgentTaskID(ctx, &events.ToolApprovalResolved{
+				RunId:     tc.RunId,
+				Id:        c.Id,
+				Name:      c.Name,
+				Decision:  decision,
+				Reason:    reason,
+				Timestamp: time.Now(),
+				EventType: events.ToolApprovalResolvedType,
+			}))
+		}
 		ok, err := wait(ctx)
 		var denied *events.ApprovalDeniedError
 		if errors.As(err, &denied) {
 			// 带原因的拒绝（PermissionRequest hook）：不中断整批，按拒绝结果回传模型。
+			emitResolved(events.ApprovalDecisionDenied, denied.Error())
 			decisions[c.Id] = approvalDecision{approved: false, reason: denied.Error()}
 			continue
 		}
 		if errors.Is(err, events.ErrApprovalTimeout) {
 			// 窗口用尽、用户没做决定：记「超时未决」并继续处理本批其余调用
 			//（不是本轮审批失败 —— abort 等真错误才中断）。
+			emitResolved(events.ApprovalDecisionTimeout, events.ErrApprovalTimeout.Error())
 			decisions[c.Id] = approvalDecision{timedOut: true}
 			continue
 		}
 		if err != nil {
+			// 取消（ctx 取消 / 会话关闭）等：先收口审批卡，再把错误上抛（runTools 设 ac.Err）。
+			emitResolved(events.ApprovalDecisionCancelled, err.Error())
 			return nil, err // 打断（ctx 取消）等：本轮审批失败
+		}
+		if ok {
+			emitResolved(events.ApprovalDecisionApproved, "")
+		} else {
+			emitResolved(events.ApprovalDecisionDenied, "")
 		}
 		decisions[c.Id] = approvalDecision{approved: ok}
 	}

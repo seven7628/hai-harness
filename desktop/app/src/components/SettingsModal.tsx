@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
-import { useAppStore, SUBAGENT_CONCURRENCY_DEFAULT, COMPRESS_THRESHOLD_DEFAULT, COMPRESS_THRESHOLD_MIN, COMPRESS_THRESHOLD_MAX, FIRST_CHUNK_TIMEOUT_DEFAULT, FIRST_CHUNK_TIMEOUT_MIN, FIRST_CHUNK_TIMEOUT_MAX } from '../store/useAppStore'
+import { useAppStore, requestSpeechSpeak, requestVoiceCleanup, SUBAGENT_CONCURRENCY_DEFAULT, COMPRESS_THRESHOLD_DEFAULT, COMPRESS_THRESHOLD_MIN, COMPRESS_THRESHOLD_MAX, FIRST_CHUNK_TIMEOUT_DEFAULT, FIRST_CHUNK_TIMEOUT_MIN, FIRST_CHUNK_TIMEOUT_MAX } from '../store/useAppStore'
+import { useVoiceStore } from '../voice/voiceStore'
 import { useT } from '../i18n'
 import { meshUUID, meshToken } from '../lib/meshRand'
 import { copyText } from '../lib/clipboard'
@@ -370,6 +371,8 @@ function GeneralTab() {
       )}
       {/* 语音输入（STT）：整段折进可折叠卡片（默认收起）——OpenAI 兼容 /audio/transcriptions 端点 */}
       <STTSection />
+      {/* 语音输出（TTS / text_speech）：流式播报 + 本地播放（P1 离线 fake provider） */}
+      <SpeechSection />
     </>
   )
 }
@@ -522,6 +525,374 @@ const loadSttOpen = (): boolean => {
 }
 const saveSttOpen = (open: boolean) => {
   try { localStorage.setItem(STT_OPEN_KEY, open ? '1' : '0') } catch { /* 隐私模式/配额：忽略 */ }
+}
+
+function SpeechSection() {
+  const t = useT()
+  const settings = useAppStore((s) => s.settings)
+  const setSpeechSettings = useAppStore((s) => s.setSpeechSettings)
+  const setSpeechAPIKey = useAppStore((s) => s.setSpeechAPIKey)
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const voice = settings.voice ?? {}
+  const sp = voice.speech ?? {}
+  const mode = voice.mode ?? (voice.enabled ? 'text_speech' : 'text_only')
+  const enabled = mode === 'text_speech' || mode === 'realtime_voice'
+  const [modeDraft, setModeDraft] = useState<'text_only' | 'text_speech' | 'realtime_voice'>(mode)
+  const [provider, setProvider] = useState(sp.provider ?? 'fake')
+  const [model, setModel] = useState(sp.model ?? 'fake-tts')
+  const [voiceId, setVoiceId] = useState(sp.voice_id ?? 'Cherry')
+  const [ttsBaseUrl, setTtsBaseUrl] = useState(sp.base_url ?? '')
+  const [ttsWorkspaceId, setTtsWorkspaceId] = useState(sp.workspace_id ?? '')
+  const [asrProvider, setAsrProvider] = useState(voice.asr?.provider ?? 'fake')
+  const [asrModel, setAsrModel] = useState(voice.asr?.model ?? 'fake-asr')
+  const [asrBaseUrl, setAsrBaseUrl] = useState(voice.asr?.base_url ?? '')
+  const [asrWorkspaceId, setAsrWorkspaceId] = useState(voice.asr?.workspace_id ?? '')
+  const [silenceMs, setSilenceMs] = useState(String(voice.endpointing?.silence_ms ?? 600))
+  const [apiKey, setApiKey] = useState('')
+  const [err, setErr] = useState('')
+  const [saved, setSaved] = useState('')
+  const [storageInfo, setStorageInfo] = useState<{ bytes: number; files: number } | undefined>(undefined)
+  const refreshStorage = (): void => {
+    void requestVoiceCleanup().then((r) => {
+      if (!r.ok || !r.data) return
+      setStorageInfo({
+        bytes: Number(r.data.total_bytes ?? 0),
+        files: Number(r.data.total_files ?? 0),
+      })
+    })
+  }
+  const cleanupStorage = (): void => {
+    if (!window.confirm(t('settings.speech.cleanupConfirm'))) return
+    void requestVoiceCleanup({ all: true, confirm: true }).then((r) => {
+      if (!r.ok) {
+        setErr(r.error || t('settings.speech.cleanupFail'))
+        return
+      }
+      setSaved(t('settings.speech.cleanupDone'))
+      refreshStorage()
+    })
+  }
+  useEffect(() => {
+    setProvider(sp.provider ?? 'fake')
+    setModel(sp.model ?? 'fake-tts')
+    setVoiceId(sp.voice_id ?? 'Cherry')
+    setTtsBaseUrl(sp.base_url ?? '')
+    setTtsWorkspaceId(sp.workspace_id ?? '')
+  }, [sp.provider, sp.model, sp.voice_id, sp.base_url, sp.workspace_id])
+  useEffect(() => {
+    setModeDraft(mode)
+  }, [mode])
+  useEffect(() => {
+    setAsrProvider(voice.asr?.provider ?? 'fake')
+    setAsrModel(voice.asr?.model ?? 'fake-asr')
+    setAsrBaseUrl(voice.asr?.base_url ?? '')
+    setAsrWorkspaceId(voice.asr?.workspace_id ?? '')
+    setSilenceMs(String(voice.endpointing?.silence_ms ?? 600))
+  }, [voice.asr?.provider, voice.asr?.model, voice.asr?.base_url, voice.asr?.workspace_id, voice.endpointing?.silence_ms])
+  const latestTask = useVoiceStore((s) => {
+    if (!activeSessionId) return undefined
+    const sess = s.sessions[activeSessionId]
+    if (!sess) return undefined
+    const id = sess.activeTaskId ?? sess.taskOrder[sess.taskOrder.length - 1]
+    return id ? sess.tasks[id] : undefined
+  })
+  const save = (): void => {
+    setErr('')
+    setSaved('')
+    const saveMode = modeDraft
+    const saveEnabled = saveMode !== 'text_only'
+    if (saveEnabled && !model.trim()) {
+      setErr(t('settings.speech.needModel'))
+      return
+    }
+    const silence = Math.max(100, Math.min(5000, Number(silenceMs) || 600))
+    void setSpeechSettings({
+      enabled: saveEnabled,
+      mode: saveMode,
+      ...(saveMode === 'realtime_voice'
+        ? {
+            barge_in: false,
+            asr: {
+              ...(voice.asr ?? {}),
+              provider: asrProvider.trim() || 'fake',
+              model: asrModel.trim() || (asrProvider.trim() === 'aliyun_dashscope' ? 'qwen3-asr-flash' : 'fake-asr'),
+              streaming: false,
+              ...(asrBaseUrl.trim() ? { base_url: asrBaseUrl.trim() } : {}),
+              ...(asrWorkspaceId.trim() ? { workspace_id: asrWorkspaceId.trim() } : {}),
+            },
+            endpointing: { ...(voice.endpointing ?? {}), silence_ms: silence },
+          }
+        : {}),
+      speech: {
+        ...sp,
+        provider: provider.trim() || 'fake',
+        model: model.trim() || (provider.trim() === 'aliyun_dashscope' ? 'qwen3-tts-flash' : 'fake-tts'),
+        voice_id: voiceId.trim() || 'Cherry',
+        storage_format: sp.storage_format ?? 'wav',
+        storage_sample_rate: sp.storage_sample_rate ?? 24000,
+        storage_channels: sp.storage_channels ?? 1,
+        policy: sp.policy ?? {},
+        ...(ttsBaseUrl.trim() ? { base_url: ttsBaseUrl.trim() } : {}),
+        ...(ttsWorkspaceId.trim() ? { workspace_id: ttsWorkspaceId.trim() } : {}),
+      },
+    }).then((res) => {
+      if (!res.ok) {
+        setErr(res.error || t('settings.speech.savedFail'))
+        return
+      }
+      if (apiKey.trim()) {
+        void setSpeechAPIKey(apiKey.trim()).then((kr) => {
+          if (!kr.ok) {
+            setErr(kr.error || t('settings.speech.savedFail'))
+            return
+          }
+          setApiKey('')
+          setSaved(t('settings.speech.saved'))
+        })
+        return
+      }
+      setSaved(t('settings.speech.saved'))
+    })
+  }
+  const preview = (): void => {
+    setErr('')
+    if (!activeSessionId) {
+      setErr(t('settings.speech.noSession'))
+      return
+    }
+    void requestSpeechSpeak(activeSessionId, t('settings.speech.previewText')).then((r) => {
+      if (!r.ok) setErr(r.error || t('settings.speech.previewFail'))
+    })
+  }
+  const statusLabel = (() => {
+    if (!latestTask) return t('settings.speech.status.idle')
+    switch (latestTask.status) {
+      case 'created':
+      case 'running':
+        return t('speech.status.speaking')
+      case 'completed':
+        return t('speech.status.done')
+      case 'partial_completed':
+        return t('speech.status.partial')
+      case 'failed':
+        return t('speech.status.failed')
+      case 'cancelled':
+        return t('speech.status.cancelled')
+      default:
+        return latestTask.status
+    }
+  })()
+  const statusTone =
+    latestTask?.status === 'failed'
+      ? ' error'
+      : latestTask?.status === 'completed' || latestTask?.status === 'partial_completed'
+        ? ' ok'
+        : latestTask?.status === 'running' || latestTask?.status === 'created'
+          ? ' busy'
+          : ''
+  const summary = modeDraft === 'realtime_voice'
+    ? `realtime · ${asrProvider || 'fake'}/${asrModel || 'fake-asr'} · ${provider || 'fake'}/${model || 'fake-tts'}`
+    : enabled
+      ? `${provider || 'fake'} · ${model || 'fake-tts'} · ${voiceId || 'Cherry'}`
+      : t('settings.speech.summaryOff')
+  return (
+    <div className="stt-card">
+      <div className="stt-head" role="group" aria-label={t('settings.speech')}>
+        <span className={`stt-dot ${enabled ? 'on' : ''}`} />
+        <span className="stt-title">{t('settings.speech')}</span>
+        <span className="stt-summary" title={summary}>{summary}</span>
+      </div>
+      <div className="stt-body">
+        <div className="set-row">
+          <div>
+            <div className="set-label">{t('settings.speech.mode')}</div>
+            <div className="set-desc">{t('settings.speech.mode.desc')}</div>
+          </div>
+          <div className="seg" role="radiogroup" aria-label={t('settings.speech.mode')}>
+            {(['text_only', 'text_speech', 'realtime_voice'] as const).map((m) => (
+              <button
+                key={m}
+                className={modeDraft === m ? 'cur' : ''}
+                aria-pressed={modeDraft === m}
+                onClick={() => {
+                  setModeDraft(m)
+                  setErr('')
+                  void setSpeechSettings({ enabled: m !== 'text_only', mode: m, ...(m === 'realtime_voice' ? { barge_in: false } : {}) }).then((res) => {
+                    if (!res.ok) {
+                      setErr(res.error || t('settings.speech.savedFail'))
+                      setModeDraft(mode)
+                    }
+                  })
+                }}
+              >
+                {t(`settings.speech.mode.${m}`)}
+              </button>
+            ))}
+          </div>
+        </div>
+        {modeDraft === 'realtime_voice' ? (
+          <>
+            <div className="set-row">
+              <div className="set-desc">{t('settings.speech.realtimeHint')}</div>
+            </div>
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.asrProvider')}</div>
+                <div className="set-desc">{t('settings.speech.asrProvider.desc')}</div>
+              </div>
+              <input
+                className="prov-input"
+                list="speech-provider-presets"
+                value={asrProvider}
+                onChange={(e) => {
+                  const v = e.target.value
+                  setAsrProvider(v)
+                  if (v === 'aliyun_dashscope') {
+                    if (!asrModel.trim() || asrModel === 'fake-asr') setAsrModel('qwen3-asr-flash')
+                  } else if (v === 'fake' && asrModel === 'qwen3-asr-flash') {
+                    setAsrModel('fake-asr')
+                  }
+                }}
+                placeholder="fake / aliyun_dashscope"
+              />
+            </div>
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.asrModel')}</div>
+                <div className="set-desc">{t('settings.speech.asrModel.desc')}</div>
+              </div>
+              <input className="prov-input" value={asrModel} onChange={(e) => setAsrModel(e.target.value)} placeholder="fake-asr / qwen3-asr-flash" />
+            </div>
+            {asrProvider.trim() === 'aliyun_dashscope' ? (
+              <>
+                <div className="set-row">
+                  <div>
+                    <div className="set-label">{t('settings.speech.asrBaseUrl')}</div>
+                    <div className="set-desc">{t('settings.speech.asrBaseUrl.desc')}</div>
+                  </div>
+                  <input className="prov-input" value={asrBaseUrl} onChange={(e) => setAsrBaseUrl(e.target.value)} placeholder="https://dashscope.aliyuncs.com" />
+                </div>
+                <div className="set-row">
+                  <div>
+                    <div className="set-label">{t('settings.speech.asrWorkspaceId')}</div>
+                    <div className="set-desc">{t('settings.speech.asrWorkspaceId.desc')}</div>
+                  </div>
+                  <input className="prov-input" value={asrWorkspaceId} onChange={(e) => setAsrWorkspaceId(e.target.value)} placeholder="ws_…（可选）" />
+                </div>
+              </>
+            ) : null}
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.endpointSilence')}</div>
+                <div className="set-desc">{t('settings.speech.endpointSilence.desc')}</div>
+              </div>
+              <input className="prov-input" type="number" min={100} max={5000} value={silenceMs} onChange={(e) => setSilenceMs(e.target.value)} />
+            </div>
+          </>
+        ) : null}
+        <div className="set-row">
+          <div>
+            <div className="set-label">{t('settings.speech.provider')}</div>
+            <div className="set-desc">{t('settings.speech.provider.desc')}</div>
+          </div>
+          <input
+            className="prov-input"
+            list="speech-provider-presets"
+            value={provider}
+            onChange={(e) => {
+              const v = e.target.value
+              setProvider(v)
+              if (v === 'aliyun_dashscope') {
+                if (!model.trim() || model === 'fake-tts') setModel('qwen3-tts-flash')
+                if (!voiceId.trim()) setVoiceId('Cherry')
+              } else if (v === 'fake' && model === 'qwen3-tts-flash') {
+                setModel('fake-tts')
+              }
+            }}
+            placeholder="fake / aliyun_dashscope"
+          />
+        </div>
+        <datalist id="speech-provider-presets">
+          <option value="fake" />
+          <option value="aliyun_dashscope" />
+        </datalist>
+        {provider.trim() === 'aliyun_dashscope' ? (
+          <>
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.baseUrl')}</div>
+                <div className="set-desc">{t('settings.speech.baseUrl.desc')}</div>
+              </div>
+              <input className="prov-input" value={ttsBaseUrl} onChange={(e) => setTtsBaseUrl(e.target.value)} placeholder="https://dashscope.aliyuncs.com" />
+            </div>
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.workspaceId')}</div>
+                <div className="set-desc">{t('settings.speech.workspaceId.desc')}</div>
+              </div>
+              <input className="prov-input" value={ttsWorkspaceId} onChange={(e) => setTtsWorkspaceId(e.target.value)} placeholder="ws_…（可选）" />
+            </div>
+          </>
+        ) : null}
+        <div className="set-row">
+          <div>
+            <div className="set-label">{t('settings.speech.model')}</div>
+            <div className="set-desc">{t('settings.speech.model.desc')}</div>
+          </div>
+          <input className="prov-input" value={model} onChange={(e) => setModel(e.target.value)} placeholder="fake-tts / qwen3-tts-flash" />
+        </div>
+        <div className="set-row">
+          <div>
+            <div className="set-label">{t('settings.speech.voiceId')}</div>
+            <div className="set-desc">{t('settings.speech.voiceId.desc')}</div>
+          </div>
+          <input className="prov-input" value={voiceId} onChange={(e) => setVoiceId(e.target.value)} placeholder="Cherry" />
+        </div>
+        <div className="set-row">
+          <div>
+            <div className="set-label">{t('settings.speech.apiKey')}</div>
+            <div className="set-desc">{t('settings.speech.apiKey.desc')}</div>
+          </div>
+          <input className="prov-input" type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="sk-…" autoComplete="off" />
+        </div>
+        <div className="set-row">
+          <div>
+            <div className="set-label">{t('settings.speech.storage')}</div>
+            <div className="set-desc">
+              {storageInfo
+                ? t('settings.speech.storageUsage')
+                    .replace('{size}', `${(storageInfo.bytes / 1024 / 1024).toFixed(2)} MB`)
+                    .replace('{files}', String(storageInfo.files))
+                : t('settings.speech.storageHint')}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button className="btn" type="button" onClick={refreshStorage}>{t('settings.speech.storageRefresh')}</button>
+            <button className="btn" type="button" onClick={cleanupStorage}>{t('settings.speech.cleanup')}</button>
+          </div>
+        </div>
+        <div className="set-row">
+          <div>
+            <div className="set-label">{t('settings.speech.status')}</div>
+            <div className="set-desc">{latestTask?.errorMessage || latestTask?.errorCode || statusLabel}</div>
+          </div>
+          <span className={`msg-speech-btn is-static${statusTone}`} role="status" aria-live="polite">
+            <span className="msg-speech-dot" aria-hidden="true" />
+            <span>{statusLabel}</span>
+          </span>
+        </div>
+        <div className="set-row">
+          <div />
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <button className="btn" type="button" onClick={preview}>{t('settings.speech.preview')}</button>
+            <button className="btn primary" type="button" onClick={save}>{t('settings.stt.save')}</button>
+            {saved ? <span style={{ fontSize: 11, color: 'var(--bamboo)' }}>{saved}</span> : null}
+            {err ? <span style={{ fontSize: 11, color: 'var(--crimson)' }} role="alert">{err}</span> : null}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
 }
 
 function STTSection() {

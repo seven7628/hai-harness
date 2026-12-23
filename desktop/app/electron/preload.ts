@@ -5,6 +5,7 @@ export interface BridgeExitInfo {
   err: string
 }
 
+
 /** URL 型插件原生视图的加载状态（与 src/transport/types.ts 的 SurfaceAppStatus 同构）。 */
 export interface PluginAppStatusWire {
   key: string
@@ -217,6 +218,27 @@ const api = {
     ipcRenderer.send('plugin-app:event', p)
   },
   stopBridge: () => ipcRenderer.invoke('bridge:stop'),
+  // 桌宠悬浮窗：显示/隐藏/尺寸/拖拽/可见性通知（主窗口 → 主进程 → 桌宠窗口）。
+  petToggle: () => ipcRenderer.invoke('pet:toggle') as Promise<{ ok: boolean; open?: boolean; error?: string }>,
+  petHide: () => ipcRenderer.invoke('pet:hide') as Promise<{ ok: boolean; open?: boolean; error?: string }>,
+  petSetSize: (p: { width: number; height: number }) => ipcRenderer.invoke('pet:set-size', p) as Promise<{ ok: boolean }>,
+  petDragStart: (p: { x: number; y: number }) => { ipcRenderer.send('pet:drag-start', p) },
+  petDragMove: (p: { x: number; y: number }) => { ipcRenderer.send('pet:drag-move', p) },
+  petDragEnd: () => { ipcRenderer.send('pet:drag-end') },
+  petSetIgnoreMouse: (ignore: boolean) => { ipcRenderer.send('pet:set-ignore-mouse', ignore) },
+  onPetVisibility: (cb: (p: { visible: boolean }) => void) => {
+    const listener = (_e: unknown, p: { visible: boolean }) => cb(p)
+    ipcRenderer.on('pet:visibility', listener)
+    return () => ipcRenderer.removeListener('pet:visibility', listener)
+  },
+  // 实时语音传输所有权：同一 voice.global 会话只允许一个窗口持有 WS/麦克风。
+  voiceClaimOwner: () => ipcRenderer.invoke('voice:claim-owner') as Promise<{ ok: boolean; owner?: boolean; error?: string }>,
+  voiceReleaseOwner: () => ipcRenderer.invoke('voice:release-owner') as Promise<{ ok: boolean }>,
+  onVoiceOwnerLost: (cb: () => void) => {
+    const listener = () => cb()
+    ipcRenderer.on('voice:owner-lost', listener)
+    return () => ipcRenderer.removeListener('voice:owner-lost', listener)
+  },
   settingsGet: () => ipcRenderer.invoke('settings:get') as Promise<AppSettings>,
   settingsSet: (patch: Partial<AppSettings>) => ipcRenderer.invoke('settings:set', patch) as Promise<{ ok: boolean; error?: string; settings?: AppSettings }>,
   // 输入历史：主进程写 ~/.go-code/input-history.json（跨重启/可备份；不再只靠 localStorage）

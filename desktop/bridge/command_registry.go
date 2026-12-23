@@ -61,6 +61,20 @@ const (
 	// CmdMeshPing 主动 ping 一个已连/出站节点（连接检测；设置页「检测连接」按钮）。
 	CmdMeshPing Command = "mesh_ping"
 
+	// —— 语音/播报（P1 text_speech）——
+	CmdSpeechConfigGet Command = "speech_config_get"
+	CmdSpeechConfigSet Command = "speech_config_set"
+	CmdSpeechAudioGet  Command = "speech_audio_get"
+	CmdSpeechSpeak     Command = "speech_speak"
+
+	// —— 实时语音（P2 realtime_voice）——
+	CmdVoiceSessionCreate       Command = "voice_session_create"
+	CmdVoiceSessionClose        Command = "voice_session_close"
+	CmdVoiceSessionStatus       Command = "voice_session_status"
+	CmdVoiceSessionResumeTicket Command = "voice_session_resume_ticket"
+	CmdVoiceStateGet            Command = "voice_state_get"
+	CmdVoiceCleanup             Command = "voice_cleanup"
+
 	// —— 右栏终端（PTY 控制面；docs/TERMINAL_BRIDGE_SPEC.md §1.4） ——
 	// 数据面不走 NDJSON，而是 pty_ticket 返回的一次性 ticket + /pty WebSocket
 	// （见 pty.go）。三条命令只负责「建/取票/关」，字节流全在 WS 上。

@@ -3,7 +3,8 @@ import { getTransport } from '../transport'
 import type { RightLayout } from '../lib/layout'
 import type { PlatformSessionItem } from '../platform/types'
 import { afterDrag, collapse as layoutCollapse, expand as layoutExpand, normalizeLayout } from '../lib/layout'
-import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, HubConversationSettings, PluginSurfaceRef } from '../transport/types'
+import type { BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, ProviderPreset, BillingSnapshot, MCPServerCfg, CronJob, CronRun, CronRunDetail, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, IMConfig, IMGatewaySchema, IMChat, IMBindRequest, IMChatInfo, STTSettings, VoiceSettings, MeshSettings, MeshStatusInfo, ModelPrices, AgentSettings, CodemodeSettings, HubConversationSettings, PluginSurfaceRef } from '../transport/types'
+import { useVoiceStore } from '../voice/voiceStore'
 import { initialUpdateState, updateStateFromCheck, type UpdateState } from './update'
 import type { AnyEvent, BridgeCommand } from './events'
 // 运行位收敛诊断（BR-15）：只做有界记录，状态改写仍在 store
@@ -4369,6 +4370,8 @@ export interface AppState {
   setFirstChunkTimeout(sec: number): void // 首字预算秒数（乐观 + 持久化 + bridge 热更新）
   setProviderConcurrency(n: number): void // provider 并发上限（P6-03；0 = 不限，上限 64）
   setSTTSettings(patch: Partial<STTSettings>): void // 语音输入（话筒）配置（乐观 + 持久化）
+  setSpeechSettings(patch: Partial<VoiceSettings>): Promise<{ ok: boolean; error?: string }> // 语音输出（text_speech）配置（乐观 + 持久化 + bridge 热更新）
+  setSpeechAPIKey(apiKey: string): Promise<{ ok: boolean; error?: string }> // 语音服务密钥：只注入 bridge 内存（不写 settings.json）
   openNewFolder(): void // 「新建文件夹…」：打开创建文件夹 modal
   closeNewFolder(): void
   loadSettings(): Promise<void> // boot 水合全局设置（settings:get）
@@ -4976,6 +4979,121 @@ function sendData(cmd: Omit<BridgeCommand, 'id'>): Promise<{ ok: boolean; error?
   return new Promise((resolve) => {
     send(cmd, false, undefined, (r) => resolve({ ok: r.ok, error: r.error, code: r.code, data: (r.data ?? undefined) as Record<string, unknown> | undefined }))
   })
+}
+
+// 语音播报（text_speech）命令的 Promise 包装：手动朗读与音频取字节。
+export async function requestSpeechSpeak(sessionId: string, text: string): Promise<{ ok: boolean; error?: string; responseId?: string }> {
+  const r = await sendData({ type: 'speech_speak', payload: { session_id: sessionId, text } })
+  if (!r.ok) return { ok: false, error: r.error || '朗读失败' }
+  const resp = typeof r.data?.response_id === 'string' ? r.data.response_id : undefined
+  return { ok: true, responseId: resp }
+}
+
+// 实时语音（P2 realtime_voice）控制面：创建/续票/关闭 + 状态查询。
+export interface VoiceSessionTicketData {
+  voiceSessionId: string
+  wsUrl: string
+  ticket: string
+  expiresIn: number
+  instanceEpoch: number
+  mode?: string
+  bargeIn?: boolean
+  endpointing?: Record<string, unknown>
+}
+
+function parseVoiceTicketData(d: Record<string, unknown> | undefined): VoiceSessionTicketData | undefined {
+  if (!d) return undefined
+  const wsUrl = typeof d.ws_url === 'string' ? d.ws_url : ''
+  const ticket = typeof d.ticket === 'string' ? d.ticket : ''
+  const voiceSessionId = typeof d.voice_session_id === 'string' ? d.voice_session_id : ''
+  if (!wsUrl || !ticket || !voiceSessionId) return undefined
+  return {
+    voiceSessionId,
+    wsUrl,
+    ticket,
+    expiresIn: typeof d.expires_in === 'number' ? d.expires_in : 30,
+    instanceEpoch: typeof d.instance_epoch === 'number' ? d.instance_epoch : 0,
+    mode: typeof d.mode === 'string' ? d.mode : undefined,
+    bargeIn: d.barge_in === true,
+    endpointing: (d.endpointing && typeof d.endpointing === 'object' && !Array.isArray(d.endpointing))
+      ? (d.endpointing as Record<string, unknown>)
+      : undefined,
+  }
+}
+
+export async function ensureVoiceSession(
+  sessionId: string,
+  workspace?: string,
+): Promise<{ ok: boolean; error?: string; code?: string; data?: VoiceSessionTicketData }> {
+  const r = await sendData({
+    type: 'voice_session_create',
+    payload: { session_id: sessionId, ...(workspace ? { workspace } : {}) },
+  })
+  if (!r.ok) return { ok: false, error: r.error || '实时语音会话创建失败', code: r.code }
+  const data = parseVoiceTicketData(r.data)
+  if (!data) return { ok: false, error: '实时语音会话响应缺少 ws_url/ticket' }
+  return { ok: true, data }
+}
+
+export async function requestVoiceResumeTicket(
+  sessionId: string,
+  workspace?: string,
+  voiceSessionId?: string,
+): Promise<{ ok: boolean; error?: string; code?: string; data?: VoiceSessionTicketData }> {
+  const r = await sendData({
+    type: 'voice_session_resume_ticket',
+    payload: {
+      session_id: sessionId,
+      ...(workspace ? { workspace } : {}),
+      ...(voiceSessionId ? { voice_session_id: voiceSessionId } : {}),
+    },
+  })
+  if (!r.ok) return { ok: false, error: r.error || '语音续票失败', code: r.code }
+  const data = parseVoiceTicketData(r.data)
+  if (!data) return { ok: false, error: '语音续票响应缺少 ws_url/ticket' }
+  return { ok: true, data }
+}
+
+export async function closeVoiceSession(
+  sessionId: string,
+  workspace?: string,
+  voiceSessionId?: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const r = await sendData({
+    type: 'voice_session_close',
+    payload: {
+      session_id: sessionId,
+      ...(workspace ? { workspace } : {}),
+      ...(voiceSessionId ? { voice_session_id: voiceSessionId } : {}),
+    },
+  })
+  return { ok: r.ok, error: r.error }
+}
+
+export async function requestVoiceCleanup(scope: { all?: boolean; audio_only?: boolean; confirm?: boolean } = {}): Promise<{ ok: boolean; error?: string; data?: Record<string, unknown> }> {
+  const r = await sendData({ type: 'voice_cleanup', payload: scope })
+  return { ok: r.ok, error: r.error, data: r.data }
+}
+
+export async function requestSpeechAudio(input: {
+  session_id?: string
+  sha256: string
+  mime: string
+  bytes?: number
+  duration_ms?: number
+  alt?: string
+}): Promise<{ ok: boolean; error?: string; data?: { url?: string; mime?: string; duration_ms?: number } }> {
+  const r = await sendData({ type: 'speech_audio_get', payload: { ...input } })
+  if (!r.ok) return { ok: false, error: r.error || '读取音频失败' }
+  const d = r.data ?? {}
+  return {
+    ok: true,
+    data: {
+      url: typeof d.url === 'string' ? d.url : undefined,
+      mime: typeof d.mime === 'string' ? d.mime : undefined,
+      duration_ms: typeof d.duration_ms === 'number' ? d.duration_ms : undefined,
+    },
+  }
 }
 
 // resolveMediaUrl：媒体 sha → hai-media:// URL（2026-12-10 图像输出）。
@@ -6047,6 +6165,30 @@ export function dispatchEvent(raw: AnyEvent): void {
     case 'provider_billing_update': {
       const snap = raw.snapshot as BillingSnapshot | undefined
       if (snap?.provider) setState((s) => ({ billing: { ...s.billing, [snap.provider]: snap } }))
+      break
+    }
+
+    // 语音/播报（P1 text_speech）：voice_event 只更新渲染层 voiceStore，
+    // 不建会话视图、不进 checkpoint、不落盘（03 §7.3）。
+    case 'voice_event': {
+      const sid = getSid(raw, getState().activeSessionId)
+      if (!sid) break
+      const kind = typeof raw.kind === 'string' ? raw.kind : ''
+      let payload = raw.payload
+      if (typeof payload === 'string') {
+        try {
+          payload = JSON.parse(payload) as unknown
+        } catch {
+          payload = {}
+        }
+      }
+      const ev = (payload && typeof payload === 'object' && !Array.isArray(payload)
+        ? (payload as Record<string, unknown>)
+        : {}) as Record<string, unknown>
+      if (kind === 'error') {
+        ev.message = ev.message ?? raw.message
+      }
+      useVoiceStore.getState().applyVoiceEvent(sid, kind, ev)
       break
     }
 
@@ -7992,6 +8134,123 @@ export function dispatchEvent(raw: AnyEvent): void {
       if (!isSubRun) send({ type: 'list', payload: {} })
       break
     }
+    // llm_cancelled：Response 级取消终态（03 §7.1，不是失败）。结算该轮用量/成本、
+    // 收口活动 assistant 块并落一条 Turn（与 Go view_reducer.applyLLMCancelledLocked 同口径）。
+    // 旧日志没有本事件时，llm_error{aborted/canceled} 仍按旧路径收尾。
+    case 'llm_cancelled': {
+      const sid = getSid(raw, getState().activeSessionId)
+      const ru = (raw.usage as RawUsage | undefined) || {}
+      const runId = raw.run_id ? String(raw.run_id) : undefined
+      const runKey = runId ?? ''
+      const ruInput = effectiveInput(ru.Input, ru.CacheRead, ru.CacheWrite)
+      setState((s) => {
+        const v = s.views[sid] ?? emptyView()
+        const isSub = runId ? isSubAgentRun(v, runId) : false
+        const now = evTs(raw) ?? Date.now()
+        const started = v.thinkStartTs[runKey]
+        const thinkMs = v.turnThinkMs[runKey] ?? (started != null ? now - started : undefined)
+        const thinkStartTs = { ...v.thinkStartTs }
+        const turnThinkMs = { ...v.turnThinkMs }
+        if (started != null) delete thinkStartTs[runKey]
+        if (v.turnThinkMs[runKey] != null) delete turnThinkMs[runKey]
+        const turnTtft = { ...v.turnTtft }
+        delete turnTtft[runKey]
+        const g = {
+          input: v.usage.input + ruInput,
+          output: v.usage.output + (ru.Output ?? 0),
+          cacheRead: v.usage.cacheRead + (ru.CacheRead ?? 0),
+          cacheWrite: v.usage.cacheWrite + (ru.CacheWrite ?? 0),
+          cacheWrite1h: v.usage.cacheWrite1h + (ru.CacheWrite1h ?? 0),
+          reasoning: v.usage.reasoning + (ru.Reasoning ?? 0),
+        }
+        const turnStarted = v.turnStartTs?.[runKey]
+        const durMs = turnStarted != null ? now - turnStarted : undefined
+        const cost = typeof raw.cost_usd === 'number' ? raw.cost_usd : 0
+        const listCost = typeof raw.list_cost_usd === 'number' ? raw.list_cost_usd : cost
+        const reqBlock = { ...v.reqBlock }
+        if (raw.request_id) delete reqBlock[String(raw.request_id)]
+        const bid = raw.request_id ? v.reqBlock[String(raw.request_id)] : v.lastLLMBlockId
+        const idx = bid != null ? v.blocks.findIndex((b) => b.id === bid) : -1
+        const blockModel =
+          idx >= 0 && v.blocks[idx].kind === 'assistant'
+            ? (v.blocks[idx] as Extract<MsgBlock, { kind: 'assistant' }>).model
+            : undefined
+        const turn: TurnMetric = {
+          model: String(raw.model || blockModel || ''),
+          input: ruInput,
+          output: ru.Output ?? 0,
+          cacheRead: ru.CacheRead ?? 0,
+          cacheWrite: ru.CacheWrite ?? 0,
+          reasoning: ru.Reasoning ?? 0,
+          durMs,
+          ...(thinkMs != null ? { thinkMs } : {}),
+          costUsd: cost,
+          runId,
+        }
+        const turns = [...v.turns, turn]
+        const costUsd = v.costUsd + cost
+        const listCostUsd = v.listCostUsd + listCost
+        const shownCostUsd = v.shownCostUsd + shownCostDelta(cost, listCost)
+        const turnStartTs = { ...v.turnStartTs }
+        if (turnStarted != null) delete turnStartTs[runKey]
+        const content = String(raw.content ?? '')
+        const reasoning = String(raw.reasoning ?? '')
+        if (isSub && runId) {
+          const blocks = v.blocks.map((b) =>
+            b.kind === 'agent' && b.runId === runId
+              ? {
+                  ...b,
+                  retrying: false,
+                  retryMessage: undefined,
+                  ...(thinkMs != null ? { thinkMs } : {}),
+                  usage: {
+                    input: b.usage.input + ruInput,
+                    output: b.usage.output + (ru.Output ?? 0),
+                    cacheRead: b.usage.cacheRead + (ru.CacheRead ?? 0),
+                    cacheWrite: b.usage.cacheWrite + (ru.CacheWrite ?? 0),
+                    cacheWrite1h: b.usage.cacheWrite1h + (ru.CacheWrite1h ?? 0),
+                    reasoning: b.usage.reasoning + (ru.Reasoning ?? 0),
+                    ...(cost > 0 || (b.usage.costUsd ?? 0) > 0 ? { costUsd: (b.usage.costUsd ?? 0) + cost } : {}),
+                  },
+                }
+              : b,
+          )
+          return setView(s, sid, { ...v, blocks, reqBlock, usage: g, turns, costUsd, listCostUsd, shownCostUsd, turnStartTs, thinkStartTs, turnThinkMs, turnTtft })
+        }
+        const settleCancelled = (b: Extract<MsgBlock, { kind: 'assistant' }>): Extract<MsgBlock, { kind: 'assistant' }> => ({
+          ...b,
+          streaming: false,
+          // 终态全文是权威事实：即使 chunk 已写入部分正文，也以 llm_cancelled.content 覆盖
+          //（丢块/跳号兜底；与 Go view_reducer.applyLLMCancelledLocked 同口径）。
+          ...(content ? { text: content } : {}),
+          ...(reasoning ? { thinking: reasoning } : {}),
+        })
+        let blocks = [...v.blocks]
+        if (idx >= 0 && blocks[idx].kind === 'assistant') {
+          blocks[idx] = settleCancelled(blocks[idx] as Extract<MsgBlock, { kind: 'assistant' }>)
+        } else {
+          const last = blocks[blocks.length - 1]
+          if (last && last.kind === 'assistant') blocks[blocks.length - 1] = settleCancelled(last)
+        }
+        return setView(s, sid, {
+          ...v,
+          blocks,
+          reqBlock,
+          streaming: false,
+          aborted: true,
+          usage: g,
+          turns,
+          costUsd,
+          listCostUsd,
+          shownCostUsd,
+          turnStartTs,
+          thinkStartTs,
+          turnThinkMs,
+          turnTtft,
+        })
+      })
+      break
+    }
     // llm_error：LLM 调用失败（SDK 重试）。will_retry=true 时叙述通道显示重试进度块
     //（原位更新，多次重试只留一条）；最终失败由 session_run_error 接管为最终错误。
     // 2026-09-18 文案/状态改版：Attempt 是**已失败的那一次**，旧的「正在重试 1…」在下一次
@@ -8019,9 +8278,16 @@ export function dispatchEvent(raw: AnyEvent): void {
       const attemptUsage = callUsageFromEvent(raw.usage as RawUsage | undefined)
       const errorKind = String(raw.error_kind || '')
       const runId = raw.run_id ? String(raw.run_id) : undefined
+      const responseId = raw.response_id ? String(raw.response_id) : ''
       const isContextExceeded = errorKind === 'context_exceeded'
       // 已产出内容后宿主主动不重试（2026-12）：不是「重试耗尽」。
       const partialOutput = raw.partial_output === true
+      // 取消类 + 带 response_id：这是 attempt 级记录，Response 终态由随后的 llm_cancelled
+      // 结算（用量/成本/turn 只在那里计一次，03 §7.1）；旧日志无 response_id 保持旧路径。
+      const deferToCancelled = responseId !== '' && !willRetry && (errorKind === 'aborted' || errorKind === 'canceled')
+      const acctUsage = deferToCancelled ? undefined : attemptUsage
+      const addCost = deferToCancelled ? 0 : attemptCost
+      const addListCost = deferToCancelled ? 0 : attemptListCost
       const failedLabel = maxAttempts > 0 && attempt > 0 ? `第 ${attempt}/${maxAttempts} 次尝试失败` : `第 ${attempt} 次尝试失败`
       // 取消类（2026-09-24）：必须先于 willRetry 判定，且**绝不能**落到「重试已耗尽」——
       // 取消发生在第 1 次尝试上（实测日志：48 条 llm_error 里 6 条取消全是 attempt=1），
@@ -8056,25 +8322,25 @@ export function dispatchEvent(raw: AnyEvent): void {
         const runKey = runId ?? ''
         const turnStarted = v.turnStartTs?.[runKey]
         const failedAt = evTs(raw) ?? Date.now()
-        const usage = attemptUsage
+        const usage = acctUsage
           ? {
-              input: v.usage.input + attemptUsage.input,
-              output: v.usage.output + attemptUsage.output,
-              cacheRead: v.usage.cacheRead + attemptUsage.cacheRead,
-              cacheWrite: v.usage.cacheWrite + attemptUsage.cacheWrite,
-              cacheWrite1h: v.usage.cacheWrite1h + attemptUsage.cacheWrite1h,
-              reasoning: v.usage.reasoning + attemptUsage.reasoning,
+              input: v.usage.input + acctUsage.input,
+              output: v.usage.output + acctUsage.output,
+              cacheRead: v.usage.cacheRead + acctUsage.cacheRead,
+              cacheWrite: v.usage.cacheWrite + acctUsage.cacheWrite,
+              cacheWrite1h: v.usage.cacheWrite1h + acctUsage.cacheWrite1h,
+              reasoning: v.usage.reasoning + acctUsage.reasoning,
             }
           : v.usage
-        const closedTurn: TurnMetric | undefined = willRetry || turnStarted == null
+        const closedTurn: TurnMetric | undefined = willRetry || deferToCancelled || turnStarted == null
           ? undefined
           : {
               model: String(raw.model || ''),
-              input: attemptUsage?.input ?? 0,
-              output: attemptUsage?.output ?? 0,
-              cacheRead: attemptUsage?.cacheRead ?? 0,
-              cacheWrite: attemptUsage?.cacheWrite ?? 0,
-              reasoning: attemptUsage?.reasoning ?? 0,
+              input: acctUsage?.input ?? 0,
+              output: acctUsage?.output ?? 0,
+              cacheRead: acctUsage?.cacheRead ?? 0,
+              cacheWrite: acctUsage?.cacheWrite ?? 0,
+              reasoning: acctUsage?.reasoning ?? 0,
               durMs: failedAt - turnStarted,
               costUsd: attemptCost,
               runId,
@@ -8095,13 +8361,13 @@ export function dispatchEvent(raw: AnyEvent): void {
                   items: upsertAgentErrorItem(b.items, text, runId),
                   usage: {
                     ...b.usage,
-                    input: b.usage.input + (attemptUsage?.input ?? 0),
-                    output: b.usage.output + (attemptUsage?.output ?? 0),
-                    cacheRead: b.usage.cacheRead + (attemptUsage?.cacheRead ?? 0),
-                    cacheWrite: b.usage.cacheWrite + (attemptUsage?.cacheWrite ?? 0),
-                    cacheWrite1h: b.usage.cacheWrite1h + (attemptUsage?.cacheWrite1h ?? 0),
-                    reasoning: b.usage.reasoning + (attemptUsage?.reasoning ?? 0),
-                    costUsd: (b.usage?.costUsd ?? 0) + attemptCost,
+                    input: b.usage.input + (acctUsage?.input ?? 0),
+                    output: b.usage.output + (acctUsage?.output ?? 0),
+                    cacheRead: b.usage.cacheRead + (acctUsage?.cacheRead ?? 0),
+                    cacheWrite: b.usage.cacheWrite + (acctUsage?.cacheWrite ?? 0),
+                    cacheWrite1h: b.usage.cacheWrite1h + (acctUsage?.cacheWrite1h ?? 0),
+                    reasoning: b.usage.reasoning + (acctUsage?.reasoning ?? 0),
+                    costUsd: (b.usage?.costUsd ?? 0) + addCost,
                   },
                   retryCount,
                   // 总次数：卡片徽章显示「重试 N/M」（与主叙述同口径）
@@ -8116,9 +8382,9 @@ export function dispatchEvent(raw: AnyEvent): void {
             usage,
             turns,
             turnStartTs,
-            costUsd: v.costUsd + attemptCost, // 子 agent 的重试浪费同样进会话成本（与 llm_end 同口径）
-            listCostUsd: v.listCostUsd + attemptListCost,
-            shownCostUsd: v.shownCostUsd + shownCostDelta(attemptCost, attemptListCost),
+            costUsd: v.costUsd + addCost, // 子 agent 的重试浪费同样进会话成本（与 llm_end 同口径）
+            listCostUsd: v.listCostUsd + addListCost,
+            shownCostUsd: v.shownCostUsd + shownCostDelta(addCost, addListCost),
           })
           return { ...upd, busySids: busySidsFromViews(upd.views) }
         }
@@ -8150,9 +8416,9 @@ export function dispatchEvent(raw: AnyEvent): void {
           usage,
           turns,
           turnStartTs,
-          costUsd: v.costUsd + attemptCost, // 失败尝试的已产生成本计入会话累计（重试浪费不丢）
-          listCostUsd: v.listCostUsd + attemptListCost,
-          shownCostUsd: v.shownCostUsd + shownCostDelta(attemptCost, attemptListCost),
+          costUsd: v.costUsd + addCost, // 失败尝试的已产生成本计入会话累计（重试浪费不丢）
+          listCostUsd: v.listCostUsd + addListCost,
+          shownCostUsd: v.shownCostUsd + shownCostDelta(addCost, addListCost),
           blocks: upsertErrorAt(v, blocks, text, {
             ts: evTs(raw) ?? Date.now(),
             retrying: willRetry && !isContextExceeded,
@@ -8282,6 +8548,19 @@ export function dispatchEvent(raw: AnyEvent): void {
             ? { focusedAgent: { nodeId: focusNodeIdFor(v, runId!), runId: runId! } }
             : {}),
         })
+      })
+      break
+    }
+    case 'tool_approval_resolved': {
+      // 审批收口（批准/拒绝/超时/取消）：与 tool_approval_requested 成对，按 id 幂等移除。
+      // 取消时后端不再有 ToolResponse，缺这条会让审批卡永远悬在输入区上方。
+      const sid = getSid(raw, getState().activeSessionId)
+      const approvalId = String(raw.id || '')
+      if (!approvalId) break
+      setState((s) => {
+        const v = s.views[sid] ?? emptyView()
+        if (!v.approvals.some((a) => a.id === approvalId)) return s
+        return setView(s, sid, { ...v, approvals: v.approvals.filter((a) => a.id !== approvalId) })
       })
       break
     }
@@ -15052,6 +15331,67 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({ settings: { ...s.settings, stt: next } }))
     void transport.settingsSet({ stt: next })
   },
+  // 语音输出（text_speech）：settings.json voice 段持久化 + speech_config_set 热更新。
+  // api_key 不写 settings.json（只经 setSpeechAPIKey 注入 bridge 内存）。
+  setSpeechSettings: async (patch: Partial<VoiceSettings>) => {
+    const prev = get().settings.voice
+    const cur = prev ?? {}
+    const next: VoiceSettings = {
+      ...cur,
+      ...patch,
+      ...(patch.speech
+        ? {
+            speech: {
+              ...(cur.speech ?? {}),
+              ...patch.speech,
+              ...(patch.speech.policy
+                ? { policy: { ...(cur.speech?.policy ?? {}), ...patch.speech.policy } }
+                : {}),
+            },
+          }
+        : {}),
+    }
+    set((s) => ({ settings: { ...s.settings, voice: next } }))
+    const r = await transport.settingsSet({ voice: next })
+    if (!r.ok) {
+      set((s) => ({ settings: { ...s.settings, voice: prev } }))
+      return { ok: false, error: r.error || 'settings save failed' }
+    }
+    const sp = next.speech ?? {}
+    const payload: Record<string, unknown> = {
+      enabled: next.enabled === true,
+      mode: next.mode ?? (next.enabled ? 'text_speech' : 'text_only'),
+      ...(sp.provider !== undefined ? { provider: sp.provider } : {}),
+      ...(sp.model !== undefined ? { model: sp.model } : {}),
+      ...(sp.voice_id !== undefined ? { voice_id: sp.voice_id } : {}),
+      ...(sp.language !== undefined ? { language: sp.language } : {}),
+      ...(sp.storage_format !== undefined ? { storage_format: sp.storage_format } : {}),
+      ...(sp.storage_sample_rate !== undefined ? { storage_sample_rate: sp.storage_sample_rate } : {}),
+      ...(sp.storage_channels !== undefined ? { storage_channels: sp.storage_channels } : {}),
+      ...(sp.policy !== undefined ? { policy: sp.policy } : {}),
+      ...(sp.base_url !== undefined ? { base_url: sp.base_url } : {}),
+      ...(sp.workspace_id !== undefined ? { workspace_id: sp.workspace_id } : {}),
+      ...(next.barge_in !== undefined ? { barge_in: next.barge_in } : {}),
+      ...(next.endpointing !== undefined ? { endpointing: next.endpointing } : {}),
+      ...(next.asr !== undefined ? { asr: next.asr } : {}),
+    }
+    const bridgeResp = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      send({ type: 'speech_config_set', payload }, false, (resp) => resolve({ ok: resp.ok, error: resp.error }))
+    })
+    if (!bridgeResp.ok) {
+      // bridge rejected the config (unsupported provider/policy): roll back the
+      // optimistic settings.json write so UI does not claim it was saved.
+      set((s) => ({ settings: { ...s.settings, voice: prev } }))
+      void transport.settingsSet({ voice: prev })
+      return { ok: false, error: bridgeResp.error || 'speech config rejected' }
+    }
+    return { ok: true }
+  },
+  setSpeechAPIKey: (apiKey: string) => new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    send({ type: 'speech_config_set', payload: { api_key: apiKey } }, false, (resp) => {
+      resolve({ ok: resp.ok, error: resp.error })
+    })
+  }),
   setTheme: (theme) => {
     set((s) => ({ settings: { ...s.settings, theme } }))
     void transport.settingsSet({ theme })

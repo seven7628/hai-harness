@@ -75,6 +75,8 @@ func StampAgentTaskID(ev Event, id string) {
 		e.AgentTaskId = id
 	case *LLMError:
 		e.AgentTaskId = id
+	case *LLMCancelled:
+		e.AgentTaskId = id
 	case *ContentChunk:
 		e.AgentTaskId = id
 	case *ReasoningChunk:
@@ -94,6 +96,8 @@ func StampAgentTaskID(ev Event, id string) {
 	case *ToolOutput:
 		e.AgentTaskId = id
 	case *ToolApprovalRequested:
+		e.AgentTaskId = id
+	case *ToolApprovalResolved:
 		e.AgentTaskId = id
 	case *ToolHookWarning:
 		e.AgentTaskId = id
@@ -120,6 +124,9 @@ func StampAgentTaskID(ev Event, id string) {
 	case *HookRunEnd:
 		e.AgentTaskId = id
 	case *HookResult:
+		e.AgentTaskId = id
+	// —— 面向 UI 的语音/播报状态（不落盘）——
+	case *VoiceEvent:
 		e.AgentTaskId = id
 	}
 }

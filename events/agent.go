@@ -39,6 +39,11 @@ type AgentStart struct {
 	// 1M 标记热切换后客户端本地表可能滞后（问题六），以此为准。
 	ContextWindow int64 `json:"context_window,omitempty"`
 
+	// InputIds/TurnId 本批输入与 Voice Turn 的精确绑定（03 §7.1）：由 Session.Run 从本批
+	// 输入带入 RunOptions，空 = 旧日志/无语音元数据。
+	InputIds []string `json:"input_ids,omitempty"`
+	TurnId   string   `json:"turn_id,omitempty"`
+
 	EventType EventType `json:"event_type"`
 }
 
@@ -115,8 +120,26 @@ type AgentEnd struct {
 	// 所以 omitempty —— 空数组不写进 JSON，checkpoint 体积逐字节不变。
 	ArtifactVersions []ArtifactVersionRef `json:"artifact_versions,omitempty"`
 
+	// CancelReason/CancelScope 取消归因（仅 FinishReason=abort 时由 AbortWithReason 写入；
+	// 兼容旧 Abort() 的空值）。取值见下方 CancelReason* / CancelScope* 常量。
+	CancelReason string `json:"cancel_reason,omitempty"`
+	CancelScope  string `json:"cancel_scope,omitempty"`
+
 	EventType EventType `json:"event_type"`
 }
+
+// 取消归因/范围常量（03 §7.1 / 02 §2.2）。
+const (
+	CancelReasonUserBargeIn     = "user_barge_in"
+	CancelReasonUserStop        = "user_stop"
+	CancelReasonSessionShutdown = "session_shutdown"
+	CancelReasonParentCancel    = "parent_cancel"
+	CancelReasonOther           = "other"
+
+	CancelScopeLLMOnly           = "llm_only"
+	CancelScopeTools             = "tools"
+	CancelScopeIncludeBackground = "include_background"
+)
 
 // ArtifactVersionRef 产物入口 → 版本的投影（checkpoint 稳定 schema）。
 //

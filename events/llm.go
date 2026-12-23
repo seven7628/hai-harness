@@ -9,10 +9,12 @@ import (
 type LLMStart struct {
 	RunId string `json:"run_id,omitempty"` // 所属运行（事件自包含，多运行区分归属）
 	// AgentTaskId 子智能体身份（`task-xxx`）；空 = 主会话自己的事件。语义与理由见 events/agentlabel.go。
-	AgentTaskId string    `json:"agent_task_id,omitempty"`
-	Model       string    `json:"model"`
-	RequestId   string    `json:"request_id,omitempty"`
-	Timestamp   time.Time `json:"timestamp"`
+	AgentTaskId string `json:"agent_task_id,omitempty"`
+	// ResponseId 逻辑 LLM 轮次锚（跨 provider attempt 稳定）；RequestId 仍标识单次 attempt。
+	ResponseId string    `json:"response_id,omitempty"`
+	Model      string    `json:"model"`
+	RequestId  string    `json:"request_id,omitempty"`
+	Timestamp  time.Time `json:"timestamp"`
 
 	EventType EventType `json:"event_type"`
 }
@@ -25,10 +27,12 @@ func (l *LLMStart) Type() EventType {
 type LLMEnd struct {
 	RunId string `json:"run_id,omitempty"` // 所属运行（事件自包含）
 	// AgentTaskId 子智能体身份（`task-xxx`）；空 = 主会话自己的事件。语义与理由见 events/agentlabel.go。
-	AgentTaskId string          `json:"agent_task_id,omitempty"`
-	Content     string          `json:"content"`
-	Reasoning   string          `json:"reasoning"`
-	ToolCalls   []core.ToolCall `json:"tool_calls"`
+	AgentTaskId string `json:"agent_task_id,omitempty"`
+	// ResponseId 逻辑 LLM 轮次锚（跨 attempt 稳定）。
+	ResponseId string          `json:"response_id,omitempty"`
+	Content    string          `json:"content"`
+	Reasoning  string          `json:"reasoning"`
+	ToolCalls  []core.ToolCall `json:"tool_calls"`
 
 	FinishReason core.FinishReason `json:"finish_reason"`
 
@@ -69,7 +73,9 @@ type LLMError struct {
 	RunId string `json:"run_id"` // 所属运行（事件自包含）
 	// AgentTaskId 子智能体身份（`task-xxx`）；空 = 主会话自己的事件。语义与理由见 events/agentlabel.go。
 	AgentTaskId string `json:"agent_task_id,omitempty"`
-	Model       string `json:"model,omitempty"` // 失败的那次调用用的模型（metrics 归因/展示用）
+	// ResponseId 逻辑 LLM 轮次锚（跨 attempt 稳定）。
+	ResponseId string `json:"response_id,omitempty"`
+	Model      string `json:"model,omitempty"` // 失败的那次调用用的模型（metrics 归因/展示用）
 	// RequestId 失败 attempt 的请求 id —— provider 在 LLMStart 里给的那个（首字节之前
 	// 就失败/取消时为空，如连接失败、首字超时）。用途：把这次失败**精确归到那一轮**。
 	//
@@ -102,5 +108,31 @@ type LLMError struct {
 }
 
 func (l *LLMError) Type() EventType {
+	return l.EventType
+}
+
+// LLMCancelled 逻辑 LLM 轮次的取消终态（Response 级事实，不是失败）。
+//
+// 与 LLMError{error_kind:"aborted"/"canceled"} 并存：后者保留为 attempt 级记录，
+// 本事件是该 Response 的唯一取消终态，携带取消时已生成的全文（content/reasoning）
+// 与本次 attempt 已产生的用量（usage?），供 Speech/Voice/Ledger 作为 Generated 权威来源。
+// 不写回 Messages（下一轮是否追加由 ContextManager 策略决定，02 §2.5）。
+// 每个 LLMStart 之后必须有且仅有一个 Response 终态（LLMEnd / 最终 LLMError / LLMCancelled）。
+type LLMCancelled struct {
+	RunId       string `json:"run_id"` // 所属运行（事件自包含）
+	AgentTaskId string `json:"agent_task_id,omitempty"`
+	RequestId   string `json:"request_id,omitempty"` // 被取消的那次 attempt（空 = 退避等待中取消）
+	ResponseId  string `json:"response_id,omitempty"`
+	// Reason 取消归因（user_barge_in/user_stop/session_shutdown/parent_cancel/other）。
+	Reason    string      `json:"reason,omitempty"`
+	Content   string      `json:"content"`
+	Reasoning string      `json:"reasoning"`
+	Usage     *core.Usage `json:"usage,omitempty"`
+	Timestamp time.Time   `json:"timestamp"`
+
+	EventType EventType `json:"event_type"`
+}
+
+func (l *LLMCancelled) Type() EventType {
 	return l.EventType
 }

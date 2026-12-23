@@ -841,6 +841,7 @@ type ViewReducer struct {
 	// 稳定去重集合（内存态；Restore 后清空——恢复之后到达的都是新事件）
 	llmEndSeen        map[string]bool
 	llmErrorSeen      map[string]bool
+	llmCancelledSeen  map[string]bool
 	toolStartSeen     map[string]bool
 	toolEndSeen       map[string]bool
 	approvalSeen      map[string]bool
@@ -946,6 +947,7 @@ func newReducer(seq, clearGeneration uint64) *ViewReducer {
 		diag:              map[string]*diagEntry{},
 		llmEndSeen:        map[string]bool{},
 		llmErrorSeen:      map[string]bool{},
+		llmCancelledSeen:  map[string]bool{},
 		toolStartSeen:     map[string]bool{},
 		toolEndSeen:       map[string]bool{},
 		approvalSeen:      map[string]bool{},
@@ -1913,6 +1915,7 @@ func (r *ViewReducer) restore(cp *Checkpoint, takeOwnership bool) error {
 	// 去重集合与瞬态全部复位
 	r.llmEndSeen = map[string]bool{}
 	r.llmErrorSeen = map[string]bool{}
+	r.llmCancelledSeen = map[string]bool{}
 	r.toolStartSeen = map[string]bool{}
 	r.toolEndSeen = map[string]bool{}
 	r.approvalSeen = map[string]bool{}
@@ -2088,6 +2091,8 @@ func (r *ViewReducer) applyLocked(ev events.Event, meta EventMeta) {
 		r.applyLLMEndLocked(e, meta)
 	case *events.LLMError:
 		r.applyLLMErrorLocked(e, meta)
+	case *events.LLMCancelled:
+		r.applyLLMCancelledLocked(e, meta)
 	case *events.ToolApprovalRequested:
 		r.flushChunkLocked()
 		key := "approval:" + e.Id
@@ -2095,6 +2100,14 @@ func (r *ViewReducer) applyLocked(ev events.Event, meta EventMeta) {
 			return
 		}
 		r.approvalSeen[key] = true
+	case *events.ToolApprovalResolved:
+		// 审批收口：瞬时等待态（UI 侧按 id 移除审批卡）；稳定视图无对应块。
+		// 显式处理，避免落进 default 产生未知事件诊断噪音。
+		r.flushChunkLocked()
+	case *events.VoiceEvent:
+		// 语音/播报状态只给 UI（不落盘、不进 checkpoint）；稳定视图无对应块。
+		// 显式忽略，避免未知事件诊断噪音。
+		return
 	case *events.ToolStart:
 		r.applyToolStartLocked(e)
 	case *events.ToolResponse:
@@ -2745,6 +2758,184 @@ func (r *ViewReducer) applyLLMEndLocked(e *events.LLMEnd, meta EventMeta) {
 	}
 }
 
+// applyLLMCancelledLocked 结算逻辑 LLM 轮次的取消终态（03 §7.1）：
+//   - 这是 Response 级事实，不是失败；用量/成本/turn 只在这里记一次（带 response_id 的
+//     LLMError{aborted/canceled} 已跳过记账，旧日志无 response_id 仍走旧路径）；
+//   - 主 agent：把活动 assistant 块收口为 Settled（避免流式块悬挂），chunk 缺失时用
+//     Content/Reasoning 补全；
+//   - 子 agent：累加卡片用量并把本轮指标落到最后一条文本/思考项；
+//   - 不写回 Messages（是否追加由 ContextManager 策略决定）。
+func (r *ViewReducer) applyLLMCancelledLocked(e *events.LLMCancelled, meta EventMeta) {
+	r.flushChunkLocked()
+	key := "llm_cancelled:" + e.RunId + "\x00" + e.ResponseId + "\x00" + e.RequestId
+	if e.ResponseId == "" && e.RequestId == "" {
+		key += "\x00" + uitoa(uint64(millis(e.Timestamp)))
+	}
+	if r.llmCancelledSeen[key] {
+		return
+	}
+	r.llmCancelledSeen[key] = true
+
+	now := e.Timestamp
+	if now.IsZero() {
+		now = time.Now()
+	}
+	runKey := e.RunId
+	thinkMs := r.turnThinkMs[runKey]
+	if started, ok := r.thinkStart[runKey]; ok {
+		thinkMs = msBetween(started, now)
+		delete(r.thinkStart, runKey)
+	}
+	delete(r.turnThinkMs, runKey)
+	delete(r.turnStart, runKey)
+
+	var rs *reqState
+	if e.RequestId != "" {
+		rs = r.reqState[e.RequestId]
+	} else if s, ok := r.reqState["$"+e.RunId]; ok {
+		rs = s
+	}
+	var durMs, ttftMs int64
+	if rs != nil && !rs.start.IsZero() {
+		durMs = msBetween(rs.start, now)
+		ttftMs = rs.ttftMs
+	}
+	bid := uint64(0)
+	model := ""
+	if rs != nil {
+		bid = rs.blockID
+		model = rs.model
+	}
+	if bid == 0 && !r.isSubRunLocked(e.RunId) {
+		bid = r.lastAssistantBlockLocked()
+	}
+	if model == "" && bid != 0 {
+		if idx := r.findBlockLocked(bid); idx >= 0 {
+			model = r.blocks[idx].Model
+		}
+	}
+
+	var u core.Usage
+	if e.Usage != nil {
+		u = *e.Usage
+	}
+	agg := usageFromCore(u)
+	addUsage(&r.usage, agg)
+	addUsage(&r.lifetime, agg)
+	cost := meta.CostUSD
+	if cost <= 0 {
+		cost = costUsd(meta.Provider, model, u)
+	}
+	r.costUSD += cost
+	r.lifetimeCost += cost
+	listCost := meta.ListCostUSD
+	if listCost <= 0 {
+		listCost = listCostUsd(u)
+	}
+	if listCost <= 0 {
+		listCost = cost
+	}
+	r.listCost += listCost
+	r.shownCost += shownCostOf(cost, listCost)
+
+	r.appendTurnLocked(Turn{
+		Model: model, Input: agg.Input, Output: agg.Output,
+		CacheRead: agg.CacheRead, CacheWrite: agg.CacheWrite, Reasoning: agg.Reasoning,
+		DurMs: durMs, ThinkMs: thinkMs, TtftMs: ttftMs, CostUSD: cost,
+		ReasoningSummarized: u.ReasoningSummarized,
+		RunID:               e.RunId, RequestID: e.RequestId,
+		FinishReason: string(core.FinishReasonAbort),
+	})
+
+	if !r.isSubRunLocked(e.RunId) {
+		if idx := r.findBlockLocked(bid); idx >= 0 && r.blocks[idx].Kind == blockKindAssistant {
+			b := r.blocks[idx]
+			if model != "" {
+				b.Model = model
+			}
+			b.Settled = true
+			// e.Content/e.Reasoning 是 Response 的权威全文（03 §7.1）：即使 chunk 已把
+			// 部分文本写进块，也要以终态全文覆盖（丢块/跳号时靠它兜底）。
+			if e.Content != "" {
+				b.Text = e.Content
+			}
+			if e.Reasoning != "" {
+				b.Thinking = e.Reasoning
+			}
+			if thinkMs > 0 {
+				b.ThinkMs = thinkMs
+			}
+			if ttftMs > 0 {
+				b.TtftMs = ttftMs
+			}
+			if durMs > 0 {
+				b.DurMs = durMs
+			}
+			b.OutputTokens = u.Output
+			b.ReasoningTokens = u.Reasoning
+			b.ThinkingSummarized = u.ReasoningSummarized
+			r.blocks[idx] = b
+			r.markBlockDirty(b.ID)
+		}
+		if agg.Input > 0 {
+			r.ctxTokens = agg.Input
+			r.ctxTokensEst = false
+		}
+	} else if abid := r.agentBlockID[e.RunId]; abid != 0 {
+		if idx := r.findBlockLocked(abid); idx >= 0 && r.blocks[idx].Kind == blockKindAgent {
+			b := r.blocks[idx]
+			items := b.Items
+			for i := len(items) - 1; i >= 0; i-- {
+				if items[i].Kind != agentItemText && items[i].Kind != agentItemThinking {
+					continue
+				}
+				if model != "" {
+					items[i].Model = model
+				}
+				if items[i].RunID == "" {
+					items[i].RunID = e.RunId
+				}
+				if durMs > 0 {
+					items[i].DurMs = durMs
+				}
+				if ttftMs > 0 {
+					items[i].TTFTMs = ttftMs
+				}
+				if thinkMs > 0 {
+					items[i].ThinkMs = thinkMs
+				}
+				items[i].OutputTokens = u.Output
+				items[i].ReasoningTokens = u.Reasoning
+				items[i].ThinkingSummarized = u.ReasoningSummarized
+				break
+			}
+			b.Items = items
+			b.Usage.Input += agg.Input
+			b.Usage.Output += agg.Output
+			b.Usage.CacheRead += agg.CacheRead
+			b.Usage.CacheWrite += agg.CacheWrite
+			b.Usage.CacheWrite1h += agg.CacheWrite1h
+			b.Usage.Reasoning += agg.Reasoning
+			b.Usage.CostUSD += cost
+			if thinkMs > 0 && b.ThinkMs == 0 {
+				b.ThinkMs = thinkMs
+			}
+			r.blocks[idx] = b
+			r.markBlockDirty(b.ID)
+		}
+	}
+
+	if e.RequestId != "" {
+		delete(r.reqState, e.RequestId)
+	} else {
+		for k, rs := range r.reqState {
+			if rs.runID == e.RunId {
+				delete(r.reqState, k)
+			}
+		}
+	}
+}
+
 // applyLLMErrorLocked 记录错误：主 agent 走 error 块，子 agent 挂卡片错误项。
 func (r *ViewReducer) applyLLMErrorLocked(e *events.LLMError, meta EventMeta) {
 	r.flushChunkLocked()
@@ -2753,6 +2944,11 @@ func (r *ViewReducer) applyLLMErrorLocked(e *events.LLMError, meta EventMeta) {
 		return
 	}
 	r.llmErrorSeen[key] = true
+	// 取消类（aborted/canceled）且带 response_id：这是 attempt 级记录，Response 终态由
+	// 随后的 LLMCancelled 结算（用量/成本/turn 都只在那边计一次，03 §7.1）。旧日志没有
+	// response_id 时保持原有行为（llm_error 独立收尾），避免历史重放语义变化。
+	deferToCancelled := e.ResponseId != "" && !e.WillRetry &&
+		(e.ErrorKind == "aborted" || e.ErrorKind == "canceled")
 
 	// 失败 attempt 的 reqState 清理：每次 attempt 的 llm_start 都按**自己的** request_id
 	// 开一条 reqState（上游 chatcmpl id 每次 attempt 都不同），但只有成功那次有 llm_end
@@ -2764,12 +2960,15 @@ func (r *ViewReducer) applyLLMErrorLocked(e *events.LLMError, meta EventMeta) {
 	// 所以**精确删那一格**。没有 id 的旧日志 / 首事件前就失败（连接失败、首字超时）
 	// 退回按 run 整扫：同 run 内 LLM 调用严格串行，该 run 名下唯一活着的条目就是这次
 	// attempt 的，安全，也不会误删并发中的其它 run（父 run 正在计时的轮、兄弟子 agent 各占各的 key）。
-	if e.RequestId != "" {
-		delete(r.reqState, e.RequestId)
-	} else {
-		for k, rs := range r.reqState {
-			if rs.runID == e.RunId {
-				delete(r.reqState, k)
+	// 取消等待 LLMCancelled 结算时保留该格（它需要 rs 取 blockID/durMs/ttft）。
+	if !deferToCancelled {
+		if e.RequestId != "" {
+			delete(r.reqState, e.RequestId)
+		} else {
+			for k, rs := range r.reqState {
+				if rs.runID == e.RunId {
+					delete(r.reqState, k)
+				}
 			}
 		}
 	}
@@ -2784,8 +2983,10 @@ func (r *ViewReducer) applyLLMErrorLocked(e *events.LLMError, meta EventMeta) {
 	var agg Usage
 	if e.Usage != nil {
 		agg = usageFromCore(*e.Usage)
-		addUsage(&r.usage, agg)
-		addUsage(&r.lifetime, agg)
+		if !deferToCancelled {
+			addUsage(&r.usage, agg)
+			addUsage(&r.lifetime, agg)
+		}
 	}
 	// 失败尝试的已产生成本（2026-09-23）：上游按已生成 token 计费，这笔钱此前整个丢弃。
 	// 口径与 llm_end 一致（同一价表/同一 costUsd 兜底），只是记在「重试浪费」上：
@@ -2794,7 +2995,7 @@ func (r *ViewReducer) applyLLMErrorLocked(e *events.LLMError, meta EventMeta) {
 	if e.Usage != nil && e.Usage.Cost.Total > 0 {
 		cost = costUsd(meta.Provider, e.Model, *e.Usage)
 	}
-	if e.Usage != nil {
+	if e.Usage != nil && !deferToCancelled {
 		// 清单价：失败轮**同样记账**（2026-12-14 用户口径「失败轮如果有计费肯定要记录」）。
 		// 此前只进实收、不进清单价，于是「这些 token 值多少」少掉每一次重试浪费，
 		// 刷新（hydrate）后清单价还会往回跳。旧数据没有 ListTotal → 本地折算值即清单价。
@@ -2806,7 +3007,7 @@ func (r *ViewReducer) applyLLMErrorLocked(e *events.LLMError, meta EventMeta) {
 		// 展示值逐笔回落（见 Checkpoint.ShownCostUSD）：这笔没真扣钱就按清单价加。
 		r.shownCost += shownCostOf(cost, listCost)
 	}
-	if cost > 0 {
+	if cost > 0 && !deferToCancelled {
 		r.costUSD += cost
 		r.lifetimeCost += cost
 	}
@@ -2818,7 +3019,8 @@ func (r *ViewReducer) applyLLMErrorLocked(e *events.LLMError, meta EventMeta) {
 	//
 	// 为什么要有这条：中断发生在 llm_start ↔ llm_end 之间时，这一轮永远不会有
 	// llm_end，此前在 Turns 里完全不存在 —— 轮尾账（按 turns 求和）与回合数都少一轮。
-	if !e.WillRetry {
+	// 新事件（带 response_id）的取消收尾交给 LLMCancelled，避免同一轮记两次。
+	if !e.WillRetry && !deferToCancelled {
 		ts := e.Timestamp
 		if ts.IsZero() {
 			ts = time.Now()
@@ -2847,14 +3049,16 @@ func (r *ViewReducer) applyLLMErrorLocked(e *events.LLMError, meta EventMeta) {
 			b := r.blocks[idx]
 			b.Items = upsertAgentErrorItem(b.Items, text, e.RunId)
 			// 子 agent 卡片也累加 tokens（成本原本就累加）：终态 TaskEnd 的权威值会覆盖，
-			// 运行中这张卡读的就是这些增量。
-			b.Usage.Input += agg.Input
-			b.Usage.Output += agg.Output
-			b.Usage.CacheRead += agg.CacheRead
-			b.Usage.CacheWrite += agg.CacheWrite
-			b.Usage.CacheWrite1h += agg.CacheWrite1h
-			b.Usage.Reasoning += agg.Reasoning
-			b.Usage.CostUSD += cost // 子 agent 卡片成本含重试浪费（终态 TaskEnd 权威值会覆盖）
+			// 运行中这张卡读的就是这些增量。取消类等待 LLMCancelled 统一记账，避免双计。
+			if !deferToCancelled {
+				b.Usage.Input += agg.Input
+				b.Usage.Output += agg.Output
+				b.Usage.CacheRead += agg.CacheRead
+				b.Usage.CacheWrite += agg.CacheWrite
+				b.Usage.CacheWrite1h += agg.CacheWrite1h
+				b.Usage.Reasoning += agg.Reasoning
+				b.Usage.CostUSD += cost // 子 agent 卡片成本含重试浪费（终态 TaskEnd 权威值会覆盖）
+			}
 			if e.ErrorKind == "context_exceeded" || !e.WillRetry {
 				b.Status = statusFailed
 				b.TaskError = e.Message

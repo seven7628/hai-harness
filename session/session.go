@@ -2,6 +2,8 @@ package session
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/seven7628/hai-harness/agents"
@@ -26,7 +28,44 @@ var (
 	ErrQueueFull = errors.New("session input queue full")
 	// ErrSessionClosed 会话已关闭（Shutdown 后拒绝新输入与新运行）。
 	ErrSessionClosed = errors.New("session closed")
+	// ErrRunInProgress 同一会话已有 Run 在执行（P0 并发守卫：不依赖 Locker 是否实现）。
+	ErrRunInProgress = errors.New("session run already in progress")
 )
+
+// Input 一条待受理的用户输入（02 §1.3）：元数据放这里，不污染 core.Message。
+// Ask 自动生成 ID/Source="text" 并复用同一路径；语音 Turn 由 Voice 生成 ID/TurnID/Source。
+type Input struct {
+	ID         string       // InputID；空 = Submit 自动生成
+	TurnID     string       // 语音 Turn；空 = 文本输入
+	Source     string       // "text" | "voice" | "task" | "hook" | ...
+	Message    core.Message // 送进 inbox 的消息（文本/图片）
+	ReceivedAt time.Time
+}
+
+// inputMeta 输入元数据（与 inbox 中消息 FIFO 对齐；受 s.mu 保护）。
+type inputMeta struct {
+	ID     string
+	TurnID string
+	Source string
+}
+
+// inboxEntry 一条队列消息 + 其元数据（内部传递用）。
+type inboxEntry struct {
+	msg  core.Message
+	meta inputMeta
+}
+
+// maxAcceptedInputs 会话级 InputID 幂等表上限（有界；超出按 FIFO 淘汰最旧）。
+const maxAcceptedInputs = 1024
+
+// newInputID 生成会话输入标识（Ask/Submit 受理时；语音可由调用方自带）。
+func newInputID() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("inp_%d", time.Now().UnixNano())
+	}
+	return "inp_" + hex.EncodeToString(b)
+}
 
 // State 会话状态快照：有效上下文 + 累计用量/成本 + 未消费的输入积压。
 type State struct {
@@ -198,6 +237,9 @@ type Session struct {
 	approver *approvalWaiter      // 工具审批等待器（WithApprovalTimeout 启用；nil = 不审批）
 
 	mu             sync.Mutex
+	pendingMeta    []inputMeta // 与 inbox FIFO 对齐的输入元数据（Ask/Submit/PushHook/Command/恢复）
+	acceptedInputs map[string]struct{}
+	acceptedOrder  []string
 	messages       []core.Message // 有效上下文（发给模型的）
 	history        []core.Message // 完整历史（Ask 输入 + 每轮 RunHistory，append-only）
 	persistedCount int            // 已写入消息日志的历史条数（增量持久化）
@@ -263,12 +305,13 @@ type Session struct {
 // NewSession 创建（或恢复）会话：store 命中则从快照恢复历史/成本/积压输入。
 func NewSession(id string, loop *agents.AgentLoop, store Store, opts ...Option) (*Session, error) {
 	s := &Session{
-		id:          id,
-		loop:        loop,
-		store:       store,
-		inbox:       make(chan core.Message, 64),
-		todo:        todo.New(),
-		toolBatches: make(map[*tools.BatchController]struct{}),
+		id:             id,
+		loop:           loop,
+		store:          store,
+		inbox:          make(chan core.Message, 64),
+		todo:           todo.New(),
+		toolBatches:    make(map[*tools.BatchController]struct{}),
+		acceptedInputs: make(map[string]struct{}),
 	}
 	// Session 级 ctx（跨项基建③）：后台任务生命周期 + 批超时豁免等待
 	s.sessionCtx, s.sessionCancel = context.WithCancel(context.Background())
@@ -374,12 +417,46 @@ func WithInterrupt() AskOption {
 // 幂等：无运行中 run 时无事发生。被中断轮次不产生半截上下文
 // （AgentEnd.FinishReason = abort，非失败）。
 func (s *Session) Interrupt() {
+	s.InterruptWithReason(events.CancelReasonUserStop, events.CancelScopeLLMOnly)
+}
+
+// InterruptWithReason 带归因/范围地硬停当前运行（语音 barge-in / 用户停止 / 会话关闭等）。
+// 保留 Interrupt() 兼容；无运行中 run 时无事发生（幂等）。
+func (s *Session) InterruptWithReason(reason, scope string) {
 	s.mu.Lock()
 	running := s.running
 	s.mu.Unlock()
 	if running != nil {
-		running.Abort()
+		running.AbortWithReason(reason, scope)
 	}
+}
+
+// HookBlockedError is returned when a UserPromptSubmit hook rejects an input.
+// Callers should classify with errors.As instead of matching error strings.
+type HookBlockedError struct {
+	Hook   string
+	Reason string
+}
+
+func (e *HookBlockedError) Error() string {
+	if e == nil {
+		return "user input rejected by hook"
+	}
+	reason := e.Reason
+	if reason == "" {
+		reason = "blocked by UserPromptSubmit hook"
+	}
+	return fmt.Sprintf("user input rejected by hook: %s", reason)
+}
+
+// ActiveRunID returns the currently running root run id ("" when idle).
+func (s *Session) ActiveRunID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running == nil {
+		return ""
+	}
+	return s.running.RunId
 }
 
 // SetMode 设置会话当前模式（plan / normal / all-pass 或自定义）。
@@ -515,21 +592,55 @@ func (s *Session) closeFileWatch() {
 }
 
 func (s *Session) Ask(ctx context.Context, input core.Message, opts ...AskOption) error {
-	if s.isClosed() {
-		return ErrSessionClosed
-	}
 	cfg := askConfig{}
 	for _, o := range opts {
 		o(&cfg)
 	}
+	return s.submit(ctx, Input{Message: input, Source: "text"}, cfg)
+}
+
+// Submit 受理一条带元数据的输入（02 §1.3）：与 Ask 同一线性化校验/hook/预算/入队/历史，
+// 但输入已有 InputID/TurnID/Source。重复 InputID 幂等返回 nil（受理表有界）。
+func (s *Session) Submit(ctx context.Context, input Input) error {
+	return s.submit(ctx, input, askConfig{})
+}
+
+func (s *Session) submit(ctx context.Context, in Input, cfg askConfig) error {
+	if s.isClosed() {
+		return ErrSessionClosed
+	}
+	if in.ID == "" {
+		in.ID = newInputID()
+	}
+	if in.Source == "" {
+		in.Source = "text"
+	}
+	if in.ReceivedAt.IsZero() {
+		in.ReceivedAt = time.Now()
+	}
+	// 幂等检查（受理表）：重复提交同一个 InputID 直接返回已受理，不重跑 hook/不重复入队。
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrSessionClosed
+	}
+	if s.inputSeenLocked(in.ID) {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+
 	if cfg.interrupt {
+		// 与 pollInputs 同一把锁：poll 在 drain 前检查 running.IsAborted，避免
+		// Abort 与入队之间被旧 Run 的 Poll 把新输入 drain 走（R10「打断后没反应」）。
 		s.mu.Lock()
 		running := s.running
-		s.mu.Unlock()
 		if running != nil {
-			running.Abort()
+			running.AbortWithReason(events.CancelReasonUserBargeIn, events.CancelScopeLLMOnly)
 		}
+		s.mu.Unlock()
 	}
+	input := in.Message
 	if input.Role != core.User {
 		return fmt.Errorf("session input must be user role, got %q", input.Role)
 	}
@@ -561,7 +672,7 @@ func (s *Session) Ask(ctx context.Context, input core.Message, opts ...AskOption
 			if reason == "" {
 				reason = "blocked by UserPromptSubmit hook"
 			}
-			return fmt.Errorf("user input rejected by hook: %s", reason)
+			return &HookBlockedError{Hook: "UserPromptSubmit", Reason: reason}
 		}
 		input = appendTextToMessage(input, res.AdditionalContext)
 	}
@@ -574,13 +685,19 @@ func (s *Session) Ask(ctx context.Context, input core.Message, opts ...AskOption
 		s.mu.Unlock()
 		return ErrSessionClosed
 	}
+	if s.inputSeenLocked(in.ID) {
+		s.mu.Unlock()
+		return nil
+	}
 	select {
 	case s.inbox <- input:
+		s.pendingMeta = append(s.pendingMeta, inputMeta{ID: in.ID, TurnID: in.TurnID, Source: in.Source})
+		s.history = append(s.history, input)
+		s.rememberInputLocked(in.ID)
 	default:
 		s.mu.Unlock()
 		return ErrQueueFull
 	}
-	s.history = append(s.history, input)
 	s.mu.Unlock()
 	if s.store != nil {
 		if s.isRunning() {
@@ -595,6 +712,31 @@ func (s *Session) Ask(ctx context.Context, input core.Message, opts ...AskOption
 		}
 	}
 	return nil
+}
+
+// InjectSystemMessage appends a system message to the inbox without waking the
+// session (it is consumed at the next LLM turn boundary). Used by Voice
+// playback-coverage correction (06 §4.2 / P2-6); never rewrites old messages.
+func (s *Session) InjectSystemMessage(text string) error {
+	if s == nil {
+		return ErrSessionClosed
+	}
+	if strings.TrimSpace(text) == "" {
+		return errors.New("system context is empty")
+	}
+	msg := core.NewSystemMessage(text)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrSessionClosed
+	}
+	select {
+	case s.inbox <- msg:
+		s.pendingMeta = append(s.pendingMeta, inputMeta{ID: newInputID(), Source: "voice"})
+		return nil
+	default:
+		return ErrQueueFull
+	}
 }
 
 // PushTaskResult 后台任务完成 → 结果全量合成一条消息推入主会话（Ask 同路径：
@@ -644,39 +786,62 @@ func (s *Session) PushHookContext(info HookContext, text string) error {
 		DurationMs: info.DurationMs,
 		At:         info.At,
 	}
-	if s.isClosed() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
 		s.emitHookResult("dropped", info, len(text), "session closed")
 		return ErrSessionClosed
 	}
 	select {
 	case s.inbox <- msg:
+		s.pendingMeta = append(s.pendingMeta, inputMeta{ID: newInputID(), Source: "hook"})
+		s.mu.Unlock()
 		s.emitHookResult("queued", info, len(text), "")
 		return nil
 	default:
+		s.mu.Unlock()
 		s.emitHookResult("dropped", info, len(text), "queue full")
 		return ErrQueueFull
 	}
 }
 
 // dropPendingHookContexts 会话关闭时把队列里未投递的异步 hook 结果标成 dropped。
-// 非 hook 消息原样放回（待发送的用户输入不能被这里吃掉）。
+// 非 hook 消息原样放回（待发送的用户输入不能被这里吃掉），并保持元数据对齐。
 func (s *Session) dropPendingHookContexts() {
-	var keep []core.Message
+	var keep []inboxEntry
+	type droppedHook struct {
+		info  HookContext
+		bytes int
+	}
+	var dropped []droppedHook
+	s.mu.Lock()
 	for {
 		select {
 		case m := <-s.inbox:
+			meta := s.popMetaLocked(m)
 			ref := m.HookRef
 			if ref == nil {
-				keep = append(keep, m)
+				keep = append(keep, inboxEntry{msg: m, meta: meta})
 				continue
 			}
-			s.emitHookResult("dropped", HookContext{
-				Event: ref.Event, Name: ref.Name, Status: ref.Status, RunID: ref.RunID,
-				DurationMs: ref.DurationMs, At: ref.At,
-			}, len(messageTextOf(m)), "session closed")
+			dropped = append(dropped, droppedHook{
+				info: HookContext{
+					Event: ref.Event, Name: ref.Name, Status: ref.Status, RunID: ref.RunID,
+					DurationMs: ref.DurationMs, At: ref.At,
+				},
+				bytes: len(messageTextOf(m)),
+			})
 		default:
-			for _, m := range keep {
-				s.inbox <- m
+			for _, e := range keep {
+				s.inbox <- e.msg
+			}
+			s.pendingMeta = make([]inputMeta, len(keep))
+			for i, e := range keep {
+				s.pendingMeta[i] = e.meta
+			}
+			s.mu.Unlock()
+			for _, d := range dropped {
+				s.emitHookResult("dropped", d.info, d.bytes, "session closed")
 			}
 			return
 		}
@@ -766,7 +931,7 @@ func (s *Session) PushTaskResultUsage(taskID, name, result, status string, usage
 	// wakeRun 唤醒 run loop——若事件先发、消息后入队，runLoop 可能先醒并发现 inbox
 	// 为空直接返回（takeBatch 非阻塞），结果从此滞留队列无人再唤醒。入队失败仍发
 	// 事件：客户端任务卡终态收敛不依赖入队成功（结果留在 Registry，宿主可 Wait 补取）。
-	if perr := s.Ask(s.Context(), core.NewTaskResultMessageWithStatus(taskID, name, result, status, err)); perr != nil {
+	if perr := s.Submit(s.Context(), Input{Message: core.NewTaskResultMessageWithStatus(taskID, name, result, status, err), Source: "task"}); perr != nil {
 		s.emit(ev)
 		return perr
 	}
@@ -951,6 +1116,11 @@ func (s *Session) Run(ctx context.Context, handler events.EventHandler) error {
 		runCancel()
 		return ErrSessionClosed
 	}
+	if s.inRun {
+		s.mu.Unlock()
+		runCancel()
+		return ErrRunInProgress // 同会话不并发两个 Run（R6：不依赖 Locker 是否实现）
+	}
 	s.inRun = true
 	s.runCancel = runCancel
 	s.mu.Unlock()
@@ -965,10 +1135,11 @@ func (s *Session) Run(ctx context.Context, handler events.EventHandler) error {
 	// 每次 Run 入口对齐一次监听；无 FileChanged 时是零开销。
 	s.syncFileWatch()
 	for {
-		batch, ok := s.takeBatch(runCtx)
+		entries, ok := s.takeBatchEntries(runCtx)
 		if !ok {
 			return nil
 		}
+		batch := entriesToMessages(entries)
 		// 异步 hook 结果进入模型上下文：发 delivered（一次性；重放不重复）。
 		s.emitHookDelivered(batch)
 
@@ -980,11 +1151,15 @@ func (s *Session) Run(ctx context.Context, handler events.EventHandler) error {
 		// 精确告知「这批用户输入已消费进本轮」：桌面端据此把待发送清单中对应的消息移入对话页
 		// （其余仍悬浮等待）——而非靠 agent_start 启发式猜测。UserContents 供恢复重放时
 		// 重建图片附件（事件日志是 UI 恢复的唯一数据源）。
-		if texts, contents := collectUserContents(batch); len(texts) > 0 || len(contents) > 0 {
+		texts, contents, inputIDs, turnID, sources := collectUserEntries(entries)
+		if len(texts) > 0 || len(contents) > 0 {
 			s.emit(&events.UserInputsConsumed{
 				SessionId:    s.id,
 				UserTexts:    texts,
 				UserContents: contents,
+				InputIds:     inputIDs,
+				TurnId:       turnID,
+				Sources:      sources,
 				Timestamp:    time.Now(),
 				EventType:    events.UserInputsConsumedType,
 			})
@@ -1141,6 +1316,9 @@ func (s *Session) Run(ctx context.Context, handler events.EventHandler) error {
 			Approver: wrappedApprover,
 			Mode:     mode,
 			Poll:     s.pollInputs,
+			// AgentStart 的 Turn↔Run 精确绑定（03 §7.1）：本批输入元数据随 RunOptions 透传
+			InputIds: inputIDs,
+			TurnId:   turnID,
 			// 命令框架：自定义命令执行器（注册表查询，miss 报错 → CommandResult 事件）
 			CommandHandler: s.dispatchCommand,
 			// E hooks 透传（Session 级配置 → RunOptions）
@@ -1302,18 +1480,19 @@ func (s *Session) Shutdown(ctx context.Context) error {
 
 	// FileChanged 监听先停：关闭窗口期不再派发新的文件变更 hook。
 	s.closeFileWatch()
-	// Wake every request in the Session-level approval FIFO before aborting the
-	// current run. This also releases parallel SubAgents that are waiting for
-	// their turn, rather than leaving them behind a closed session.
-	if s.approver != nil {
-		s.approver.close()
-	}
+	// 先置 abort 归因（session_shutdown）再关闭审批等待器：否则 approver.close() 会先让
+	// wait(ctx) 返回 context.Canceled，与 Abort 竞态时终态可能被误判成 canceled/error（R7）。
 	if running != nil {
-		running.Abort()
+		running.AbortWithReason(events.CancelReasonSessionShutdown, events.CancelScopeLLMOnly)
 	} else if runCancel != nil {
 		// 窗口期（inRun=true 但 OnRunning 尚未登记）：直接取消 Run 的 ctx——
 		// 保证启动中的 Run 也会被 Shutdown 取消（V2 P1-RUNTIME-01）。
 		runCancel()
+	}
+	// Wake every request in the Session-level approval FIFO after abort is set.
+	// This also releases parallel SubAgents that are waiting for their turn.
+	if s.approver != nil {
+		s.approver.close()
 	}
 	// 等待 Run 收尾（inRun 含 persist 阶段；未在运行则立即通过）
 	for {
@@ -1594,6 +1773,7 @@ func (s *Session) enqueuePending(pending []core.Message) {
 	}
 	for _, m := range pending {
 		s.inbox <- m
+		s.pendingMeta = append(s.pendingMeta, inputMeta{ID: newInputID(), Source: "text"})
 	}
 }
 
@@ -1614,34 +1794,112 @@ func (s *Session) Persist(ctx context.Context) error {
 	return s.persist(ctx, s.messages)
 }
 
-// takeBatch 非阻塞取一批输入：先取一条，再聚合当前全部积压；队列空返回 false。
-// 会话已关闭（Shutdown）时不再消费：返回 false 让 Run 循环优雅退出。
-func (s *Session) takeBatch(ctx context.Context) ([]core.Message, bool) {
-	if s.isClosed() {
-		return nil, false
+// inputSeenLocked 该 InputID 是否已受理（s.mu 持有）。
+func (s *Session) inputSeenLocked(id string) bool {
+	if id == "" || s.acceptedInputs == nil {
+		return false
 	}
-	select {
-	case msg := <-s.inbox:
-		return append([]core.Message{msg}, s.drainInputs(ctx)...), true
-	case <-ctx.Done():
-		return nil, false
-	default:
-		return nil, false
+	_, ok := s.acceptedInputs[id]
+	return ok
+}
+
+// rememberInputLocked 记录已受理 InputID（有界 FIFO 淘汰最旧；s.mu 持有）。
+func (s *Session) rememberInputLocked(id string) {
+	if id == "" {
+		return
+	}
+	if s.acceptedInputs == nil {
+		s.acceptedInputs = make(map[string]struct{})
+	}
+	if _, ok := s.acceptedInputs[id]; ok {
+		return
+	}
+	s.acceptedInputs[id] = struct{}{}
+	s.acceptedOrder = append(s.acceptedOrder, id)
+	if len(s.acceptedOrder) > maxAcceptedInputs {
+		old := s.acceptedOrder[0]
+		s.acceptedOrder = s.acceptedOrder[1:]
+		delete(s.acceptedInputs, old)
 	}
 }
 
-// drainInputs 聚合当前积压为一批（AgentLoop 插话检查点回调）。
-func (s *Session) drainInputs(context.Context) []core.Message {
-	var batch []core.Message
-	for {
-		select {
-		case msg := <-s.inbox:
-			batch = append(batch, msg)
-			continue
-		default:
-			return batch
-		}
+// popMetaLocked 取与 inbox 队首消息对应的元数据（s.mu 持有）。
+// 直接写 s.inbox 的旧测试/恢复消息没有元数据 → 现场生成（ID + text），保证
+// UserInputsConsumed.input_ids 始终可用。生产路径全部经 Submit/Push/Command 入队，
+// 元数据顺序与 channel 严格一致。
+func (s *Session) popMetaLocked(msg core.Message) inputMeta {
+	var meta inputMeta
+	if len(s.pendingMeta) > 0 {
+		meta = s.pendingMeta[0]
+		s.pendingMeta = s.pendingMeta[1:]
 	}
+	if meta.ID == "" {
+		meta.ID = newInputID()
+	}
+	if meta.Source == "" {
+		meta.Source = "text"
+	}
+	return meta
+}
+
+// dequeueLocked 非阻塞取一条消息 + 元数据（s.mu 持有）。
+func (s *Session) dequeueLocked() (inboxEntry, bool) {
+	select {
+	case msg := <-s.inbox:
+		return inboxEntry{msg: msg, meta: s.popMetaLocked(msg)}, true
+	default:
+		return inboxEntry{}, false
+	}
+}
+
+// drainEntriesLocked 聚合当前积压为一批（s.mu 持有）。
+func (s *Session) drainEntriesLocked() []inboxEntry {
+	var out []inboxEntry
+	for {
+		entry, ok := s.dequeueLocked()
+		if !ok {
+			return out
+		}
+		out = append(out, entry)
+	}
+}
+
+func entriesToMessages(entries []inboxEntry) []core.Message {
+	out := make([]core.Message, len(entries))
+	for i, e := range entries {
+		out[i] = e.msg
+	}
+	return out
+}
+
+// takeBatchEntries 非阻塞取一批输入（含元数据）：先取一条，再聚合当前全部积压；
+// 队列空/已关闭返回 false。s.mu 保护 channel 与 pendingMeta 的原子对齐。
+func (s *Session) takeBatchEntries(ctx context.Context) ([]inboxEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, false
+	}
+	select {
+	case <-ctx.Done():
+		return nil, false
+	default:
+	}
+	first, ok := s.dequeueLocked()
+	if !ok {
+		return nil, false
+	}
+	rest := s.drainEntriesLocked()
+	return append([]inboxEntry{first}, rest...), true
+}
+
+// takeBatch 兼容包装：只返回消息（测试/旧调用方）；元数据仍被同步消费。
+func (s *Session) takeBatch(ctx context.Context) ([]core.Message, bool) {
+	entries, ok := s.takeBatchEntries(ctx)
+	if !ok {
+		return nil, false
+	}
+	return entriesToMessages(entries), true
 }
 
 // messageTextOf 取出消息里的文本内容（多段以换行连接）；用于把消息交给 hooks 的
@@ -1766,21 +2024,72 @@ func collectUserContents(msgs []core.Message) (texts []string, contents [][]core
 	return texts, contents
 }
 
+// collectUserEntries 与 collectUserContents 同口径，同时带回 InputIds/TurnId/Sources
+// （与 UserContents 逐条平行；03 §7.1）。TurnId 取批内首个非空值（语音一批对应一个 Turn）。
+func collectUserEntries(entries []inboxEntry) (texts []string, contents [][]core.Content, ids []string, turnID string, sources []string) {
+	for _, ent := range entries {
+		m := ent.msg
+		if m.Role != core.User {
+			continue
+		}
+		var t []string
+		isInput := false
+		for _, c := range m.Content {
+			switch c.Type {
+			case core.ContentTypeText:
+				t = append(t, c.Content)
+				isInput = true
+			case core.ContentTypeImage:
+				isInput = true
+			}
+		}
+		if !isInput {
+			continue
+		}
+		texts = append(texts, t...)
+		contents = append(contents, m.Content)
+		ids = append(ids, ent.meta.ID)
+		if turnID == "" && ent.meta.TurnID != "" {
+			turnID = ent.meta.TurnID
+		}
+		sources = append(sources, ent.meta.Source)
+	}
+	return texts, contents, ids, turnID, sources
+}
+
 // pollInputs AgentLoop 插话检查点回调：drain 当前积压 + 发 UserInputsConsumed（前端感知
 // 插话消费，与 takeBatch 路径一致），再返回给循环插入下一轮。
 //
 // Injected=true：这条路径消费的是**运行中**插进来的输入（takeBatch 才是新运行的开口）。
 // 前端据此把它留在同一个 Working 盒子里，而不是新开一轮。
+//
+// R10 竞态守卫：运行已 abort（Ask(WithInterrupt) 在 Abort 后入队新输入）时不得 drain，
+// 否则新输入会被即将退出的旧 Run 吃掉、下一个 Run 永远等不到它（「打断后发消息没反应」）。
+// 检查与 drain 同持 s.mu，与 Ask 的 AbortWithReason+入队串行化。
 func (s *Session) pollInputs(ctx context.Context) []core.Message {
-	batch := s.drainInputs(ctx)
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.closed || (s.running != nil && s.running.IsAborted()) {
+		s.mu.Unlock()
+		return nil
+	}
+	entries := s.drainEntriesLocked()
+	s.mu.Unlock()
+	batch := entriesToMessages(entries)
 	// 运行中消费：异步 hook 结果已进入下一轮上下文。
 	s.emitHookDelivered(batch)
-	if texts, contents := collectUserContents(batch); len(texts) > 0 || len(contents) > 0 {
+	texts, contents, ids, turnID, sources := collectUserEntries(entries)
+	if len(texts) > 0 || len(contents) > 0 {
 		s.emit(&events.UserInputsConsumed{
 			SessionId:    s.id,
 			UserTexts:    texts,
 			UserContents: contents,
 			Injected:     true,
+			InputIds:     ids,
+			TurnId:       turnID,
+			Sources:      sources,
 			Timestamp:    time.Now(),
 			EventType:    events.UserInputsConsumedType,
 		})

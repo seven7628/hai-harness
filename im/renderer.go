@@ -94,6 +94,9 @@ func (r *Renderer) Handle(e events.Event, chat Chat) []OutMessage {
 	case *events.LLMEnd:
 		// 一轮 LLM 结束，flush 累积的正文（若存在）
 		return r.flush(ev.RequestId, chat)
+	case *events.LLMCancelled:
+		// 取消也收口：已生成的半截正文是权威内容，不能丢在缓冲里。
+		return r.flush(ev.RequestId, chat)
 	default:
 		return nil
 	}

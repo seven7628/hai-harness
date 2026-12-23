@@ -174,6 +174,54 @@ func isSHA256Hex(s string) bool {
 	return true
 }
 
+// NewAudioRef 构造音频资产引用（语音 Speech 流水线用）。与 NewMediaRef 分开：
+// media.Store/MediaExt 仍然只收图像（audio 必须继续被 media.Store 拒绝），
+// 音频字节由 speech 的 AudioStore 按同一套 sha 内容寻址保存。
+// 不变量与 NewMediaRef 一致：sha 合法、Alt 必填、mime 必须是 audio/*。
+func NewAudioRef(sha256, mime string, bytes, durationMs int64, alt string) (MediaRef, error) {
+	sha256 = strings.ToLower(strings.TrimSpace(sha256))
+	if !isSHA256Hex(sha256) {
+		return MediaRef{}, fmt.Errorf("%w: %q", ErrMediaBadSHA, sha256)
+	}
+	alt = strings.TrimSpace(alt)
+	if alt == "" {
+		return MediaRef{}, ErrMediaNoAlt
+	}
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	if !isAudioMime(mime) {
+		return MediaRef{}, fmt.Errorf("%w: %q", ErrUnsupportedMime, mime)
+	}
+	if bytes < 0 || durationMs < 0 {
+		return MediaRef{}, fmt.Errorf("media: negative audio size/duration")
+	}
+	return MediaRef{
+		ID:         MediaIDOf(sha256),
+		SHA256:     sha256,
+		Kind:       MediaKindAudio,
+		Mime:       mime,
+		Bytes:      bytes,
+		DurationMs: durationMs,
+		Alt:        alt,
+	}, nil
+}
+
+// isAudioMime 音频 mime 白名单（与 media.Store 的图像白名单互不混用）。
+func isAudioMime(mime string) bool {
+	switch mime {
+	case "audio/ogg", "audio/opus", "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/pcm", "audio/aac", "audio/flac", "audio/webm":
+		return true
+	}
+	return false
+}
+
+// IsAudioMime 供 speech/audio 与适配器复用的音频 mime 判定。
+func IsAudioMime(mime string) bool { return isAudioMime(strings.ToLower(strings.TrimSpace(mime))) }
+
+// IsAudioRef 该引用是否是音频资产（Kind=audio + audio mime）。
+func IsAudioRef(ref MediaRef) bool {
+	return ref.Kind == MediaKindAudio && isAudioMime(strings.ToLower(strings.TrimSpace(ref.Mime)))
+}
+
 // mediaKindOfMime 本阶段只认图像；音视频返回 false（调用方报 ErrUnsupportedMime）。
 func mediaKindOfMime(mime string) (string, bool) {
 	switch mime {

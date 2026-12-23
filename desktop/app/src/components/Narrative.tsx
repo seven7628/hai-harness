@@ -1,7 +1,8 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { cloneElement } from 'react'
 import type { ReactElement, ReactNode } from 'react'
-import { useAppStore, mainRunEnded } from '../store/useAppStore'
+import { useAppStore, mainRunEnded, requestSpeechSpeak } from '../store/useAppStore'
+import { useVoiceStore } from '../voice/voiceStore'
 import { resolveRunState, turnLive } from '../lib/turnSettle'
 import { signalText } from '../lib/signalFacts'
 import type { RevealWindow } from '../lib/scrollFollow'
@@ -56,6 +57,79 @@ const FULL_CHECK_INTERVAL_MS = 250
 // 空页表：切转录时先用它渲染，避免把上一段转录的展开状态带进来。
 const EMPTY_LIVE_PAGES: Record<string, number> = {}
 
+
+// 语音播报动作（text_speech）：手动朗读一条 assistant 消息；状态/失败原因可见（双编码：文案 + 颜色）。
+function SpeechAction({ sessionId, text }: { sessionId?: string; text: string }) {
+  const t = useT()
+  const [respId, setRespId] = useState<string | undefined>(undefined)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState<string | undefined>(undefined)
+  const task = useVoiceStore((s) => {
+    if (!sessionId || !respId) return undefined
+    const sess = s.sessions[sessionId]
+    if (!sess) return undefined
+    return Object.values(sess.tasks).find((tk) => tk.responseId === respId)
+  })
+  const status = task?.status
+  const statusErr = status === 'failed' ? task?.errorMessage || task?.errorCode : undefined
+  const label =
+    status === 'created' || status === 'running'
+      ? t('speech.status.speaking')
+      : status === 'completed'
+        ? t('speech.status.done')
+        : status === 'partial_completed'
+          ? t('speech.status.partial')
+          : status === 'failed'
+            ? t('speech.status.failed')
+            : status === 'cancelled'
+              ? t('speech.status.cancelled')
+              : t('speech.read')
+  const tone =
+    status === 'failed' ? ' error' : status === 'completed' || status === 'partial_completed' ? ' ok' : status === 'running' || status === 'created' ? ' busy' : ''
+  const onClick = (): void => {
+    if (!sessionId || busy) return
+    setErr(undefined)
+    setRespId(undefined)
+    setBusy(true)
+    void requestSpeechSpeak(sessionId, text).then((r) => {
+      setBusy(false)
+      if (!r.ok) {
+        setErr(r.error || t('speech.status.failed'))
+        return
+      }
+      setRespId(r.responseId)
+    })
+  }
+  const shownErr = err || statusErr
+  return (
+    <span className="msg-speech-action">
+      <button
+        type="button"
+        className={`msg-speech-btn${tone}`}
+        disabled={busy}
+        onClick={onClick}
+        title={t('speech.read.title')}
+      >
+        <span className="msg-speech-dot" aria-hidden="true" />
+        <span>{busy ? t('speech.status.starting') : label}</span>
+      </button>
+      {shownErr ? <span className="msg-speech-err" role="alert">{shownErr}</span> : null}
+    </span>
+  )
+}
+
+// 会话级语音错误（voice_event error / speech.task.failed）：始终可见，不静默失败。
+function SpeechSessionError({ sessionId }: { sessionId?: string }) {
+  const t = useT()
+  const err = useVoiceStore((s) => (sessionId ? s.sessions[sessionId]?.error : undefined))
+  if (!err) return null
+  const resyncReasons = new Set([
+    'sequence_gap', 'generation_mismatch', 'server_restart', 'stale_epoch',
+    'active_response_mismatch', 'session_closed', 'session_failed', 'resync_required',
+  ])
+  const shown = resyncReasons.has(err) ? t(`voice.resync.${err}`) : err
+  return <div className="speech-session-error" role="alert">{shown}</div>
+}
 
 // 压缩结果：和工具调用一样保留在对话流中，默认展示结果概要，展开后给出完整用量与上下文变化。
 // 导出：右栏任务 Tab 的主压缩镜像复用同一组件（同源，不建第二套渲染）。
@@ -274,6 +348,8 @@ export default function Narrative({ viewSid, source, header, footer, density: de
   // 从中间切开（实测 test:transcript 的场景 C：插话被切到第一段、盒子只剩后半段）。
   const settledAtRef = useRef<Map<string, { at: number; lastId?: number }>>(new Map())
   const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const voiceMode = useAppStore((s) => s.settings.voice?.mode)
+  const speechSessionId = !source && (!viewSid || viewSid === activeSessionId) ? activeSessionId : undefined
   /* 组件作用域（协议 §10）：只有**主会话的首屏转录**可交互。
      判据与下面的 `hookApplies` 同源（viewSid / source / runState 任一存在 = 不是主会话）。
      这是推导而不是新 state：这些入参在一次挂载里不变，所以 widgetInteractive 也不变。 */
@@ -1269,6 +1345,9 @@ export default function Narrative({ viewSid, source, header, footer, density: de
           <HaiLogo className="who-hai" height={16} />
           {b.model && <span className="mono" style={{ fontSize: 11, color: 'var(--text-3)' }}>{b.model}</span>}
           {b.ts != null && <span className="msg-ts mono">{fmtClock(b.ts)}</span>}
+          {b.text && !b.streaming && voiceMode === 'text_speech' && speechSessionId ? (
+            <SpeechAction sessionId={speechSessionId} text={b.text} />
+          ) : null}
         </div>
         <div className="body">
           {b.thinking && !opts?.textOnly && (
@@ -1941,6 +2020,7 @@ export default function Narrative({ viewSid, source, header, footer, density: de
         </div>
       )}
       {header}
+      {!viewSid && !source ? <SpeechSessionError sessionId={activeSessionId} /> : null}
       {blocks.length === 0 && (source ? source.empty ?? null : <EmptyChat />)}
       {items}
       {footer}

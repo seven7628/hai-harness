@@ -230,6 +230,67 @@ export interface STTSettings {
   base_urls?: Record<string, string> // 各服务商手改过的端点（按厂商 id 分组；UI 切回该厂商时回显，转写仍用上面的 base_url）
   custom_models?: Record<string, string[]> // 用户自定义模型名（按厂商 id 分组；下拉列表 = 预设模型 + 此处）
 }
+// 语音输出（TTS / text_speech）配置：settings.json 的 voice 段（04 §2.2）。
+// 密钥不落这里（宿主命令内存注入 / keys.json）；api_key 仅在设置页草稿里出现。
+export interface VoiceSpeechPolicySettings {
+  streaming?: boolean
+  first_segment_length?: number
+  max_segment_length?: number
+  min_segment_length?: number
+  max_wait_ms?: number
+  max_concurrent?: number
+  global_max_concurrent?: number
+  retry_count?: number
+  allow_partial_output?: boolean
+  speak_intermediate?: boolean
+  failure_policy?: string
+  first_audio_timeout_ms?: number
+  stream_stall_timeout_ms?: number
+  segment_timeout_ms?: number
+  url_policy?: string
+}
+export interface VoiceSpeechSettings {
+  provider?: string
+  model?: string
+  voice_id?: string
+  language?: string
+  instructions?: string
+  storage_format?: string
+  storage_sample_rate?: number
+  storage_channels?: number
+  policy?: VoiceSpeechPolicySettings
+  // 真实 provider（aliyun_dashscope）端点与工作空间；密钥不落这里。
+  base_url?: string
+  workspace_id?: string
+}
+export interface VoiceEndpointingSettings {
+  frame_ms?: number
+  speech_start_frames?: number
+  hangover_ms?: number
+  silence_ms?: number
+  min_speech_ms?: number
+  max_utterance_ms?: number
+  cooldown_ms?: number
+  preroll_ms?: number
+  energy_threshold?: number
+  adaptive?: boolean
+}
+export interface VoiceASRSettings {
+  provider?: string
+  model?: string
+  streaming?: boolean
+  base_url?: string
+  workspace_id?: string
+}
+export interface VoiceSettings {
+  enabled?: boolean
+  mode?: 'text_only' | 'text_speech' | 'realtime_voice'
+  barge_in?: boolean
+  endpointing?: VoiceEndpointingSettings
+  asr?: VoiceASRSettings
+  speech?: VoiceSpeechSettings
+}
+
 // Session Mesh 会话间通信（docs/SESSION_MESH_COLLABORATION.md）。
 // 缺省全关（安全默认）：开启后才注册 session_send/session_list 工具。
 export interface MeshSettings {
@@ -274,6 +335,7 @@ export interface AppSettings {
   agent?: AgentSettings // Agent 运行时设置（提醒阈值 + 子 agent 并发槽上限）
   hub?: { conversation?: HubConversationSettings } // 群聊对话引擎全局护栏（P6-04/D8）
   stt?: STTSettings // 语音输入（话筒）配置；配置齐全才显示话筒按钮
+  voice?: VoiceSettings // 语音输出（TTS / text_speech）配置（04 §2.2）
   // 内嵌编辑器回滚开关（PR-05b）：false → 文件树/预览工具栏的「编辑」入口**不出现**。
   // 缺省（字段不存在）视为开启 —— 老 settings.json 不该因为少一个键就没了这条能力。
   editor?: boolean

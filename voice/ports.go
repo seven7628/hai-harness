@@ -1,0 +1,455 @@
+package voice
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/seven7628/hai-harness/core"
+)
+
+// ─────────────────────────────── config ───────────────────────────────
+
+type EndpointingConfig struct {
+	FrameMs           int `json:"frame_ms,omitempty"`
+	SpeechStartFrames int `json:"speech_start_frames,omitempty"`
+	HangoverMs        int `json:"hangover_ms,omitempty"`
+	SilenceMs         int `json:"silence_ms,omitempty"`
+	MinSpeechMs       int `json:"min_speech_ms,omitempty"`
+	MaxUtteranceMs    int `json:"max_utterance_ms,omitempty"`
+	CooldownMs        int `json:"cooldown_ms,omitempty"`
+	PrerollMs         int `json:"preroll_ms,omitempty"`
+	// EnergyThreshold 是 RMS 阈值（PCM16 归一化到 [-1,1] 后）。0 = 归一化为默认 0.02。
+	EnergyThreshold float64 `json:"energy_threshold,omitempty"`
+	Adaptive        bool    `json:"adaptive,omitempty"`
+}
+
+func (c EndpointingConfig) Normalize() EndpointingConfig {
+	if c.FrameMs <= 0 {
+		c.FrameMs = 20
+	}
+	if c.SpeechStartFrames <= 0 {
+		c.SpeechStartFrames = 3
+	}
+	if c.HangoverMs <= 0 {
+		c.HangoverMs = 250
+	}
+	if c.SilenceMs <= 0 {
+		c.SilenceMs = 600
+	}
+	if c.MinSpeechMs <= 0 {
+		c.MinSpeechMs = 200
+	}
+	if c.MaxUtteranceMs <= 0 {
+		c.MaxUtteranceMs = 30000
+	}
+	if c.CooldownMs < 0 {
+		c.CooldownMs = 0
+	}
+	if c.CooldownMs == 0 {
+		c.CooldownMs = 300
+	}
+	if c.PrerollMs <= 0 {
+		c.PrerollMs = 300
+	}
+	if c.EnergyThreshold <= 0 {
+		c.EnergyThreshold = 0.02
+	}
+	return c
+}
+
+func (c EndpointingConfig) Validate() error {
+	if c.FrameMs <= 0 || c.FrameMs > 100 {
+		return fmt.Errorf("endpointing.frame_ms must be 1..100, got %d", c.FrameMs)
+	}
+	if c.SilenceMs < 0 || c.SilenceMs > 5000 {
+		return fmt.Errorf("endpointing.silence_ms must be 0..5000, got %d", c.SilenceMs)
+	}
+	if c.MinSpeechMs < 0 || c.MaxUtteranceMs <= 0 {
+		return fmt.Errorf("invalid endpointing speech durations")
+	}
+	return nil
+}
+
+type SessionConfig struct {
+	VoiceSessionID        string
+	Workspace             string
+	AgentSessionID        string
+	Mode                  string
+	BargeIn               bool
+	Endpointing           EndpointingConfig
+	InstanceEpoch         uint64
+	SealWindow            time.Duration
+	ResumeGrace           time.Duration
+	ASRTimeout            time.Duration
+	MaxInFlightChunks     int
+	DeliveryCreditTimeout time.Duration
+	Mock                  bool
+	InputQueueSize        int
+	MaxAudioQueueFrames   int
+	MaxControlRing        int
+	Clock                 Clock
+	IDs                   IDGenerator
+	Persistence           bool
+	// OnPersistError is called (from the persistence goroutine) when a snapshot
+	// append fails or the persistence queue overflows. The host maps it to a
+	// voice_event error + stderr; it must not block the actor.
+	OnPersistError func(code, message string)
+}
+
+func (c SessionConfig) Normalize() SessionConfig {
+	c.Endpointing = c.Endpointing.Normalize()
+	if c.Mode == "" {
+		c.Mode = "realtime_voice"
+	}
+	if c.SealWindow <= 0 {
+		c.SealWindow = 500 * time.Millisecond
+	}
+	if c.ResumeGrace <= 0 {
+		c.ResumeGrace = 45 * time.Second
+	}
+	if c.ASRTimeout <= 0 {
+		c.ASRTimeout = 30 * time.Second
+	}
+	if c.MaxInFlightChunks <= 0 {
+		c.MaxInFlightChunks = 4
+	}
+	if c.DeliveryCreditTimeout <= 0 {
+		c.DeliveryCreditTimeout = 15 * time.Second
+	}
+	if c.InputQueueSize <= 0 {
+		c.InputQueueSize = 256
+	}
+	if c.MaxAudioQueueFrames <= 0 {
+		c.MaxAudioQueueFrames = 64
+	}
+	if c.MaxControlRing <= 0 {
+		c.MaxControlRing = 512
+	}
+	if c.Clock == nil {
+		c.Clock = time.Now
+	}
+	if c.IDs == nil {
+		c.IDs = defaultIDGenerator{}
+	}
+	return c
+}
+
+// ─────────────────────────────── agent bridge ───────────────────────────────
+
+type SubmitTurnRequest struct {
+	VoiceSessionID string
+	TurnID         string
+	InputID        string
+	TranscriptID   string
+	Text           string
+	Language       string
+	Confidence     *float64
+	Timestamp      time.Time
+}
+
+type SubmitTurnResult struct {
+	Status SubmitStatus
+	RunID  string
+	Error  string
+}
+
+type CancelRunRequest struct {
+	VoiceSessionID string
+	TurnID         string
+	RunID          string
+	ResponseID     string
+	Generation     uint64
+	Reason         InterruptReason
+	Scope          string // llm_only | tool_and_llm | all
+}
+
+type ContextNote struct {
+	ResponseID    string
+	Generation    uint64
+	ConfirmedText string
+	Coverage      string // append_partial_and_note | note_only
+	Note          string
+}
+
+// AgentBridge is the host adapter over Session (06 §1, §3.4). Implementations
+// must be safe to call from a worker goroutine; the actor never blocks on them.
+type AgentBridge interface {
+	SubmitTurn(ctx context.Context, req SubmitTurnRequest) (SubmitTurnResult, error)
+	CancelRun(ctx context.Context, req CancelRunRequest) error
+	InjectContext(ctx context.Context, note ContextNote) error
+}
+
+// ─────────────────────────────── speech bridge ───────────────────────────────
+
+type AgentResponseEventType string
+
+const (
+	AgentResponseStarted          AgentResponseEventType = "agent.response.started"
+	AgentResponseContentDelta     AgentResponseEventType = "agent.response.content.delta"
+	AgentResponseContentCompleted AgentResponseEventType = "agent.response.content.completed"
+	AgentResponseCompleted        AgentResponseEventType = "agent.response.completed"
+	AgentResponseCancelled        AgentResponseEventType = "agent.response.cancelled"
+	AgentResponseFailed           AgentResponseEventType = "agent.response.failed"
+	AgentRunCancelled             AgentResponseEventType = "agent.run.cancelled"
+)
+
+type AgentResponseEvent struct {
+	Type       AgentResponseEventType
+	SessionID  string
+	RunID      string
+	ResponseID string
+	Generation uint64
+	Sequence   uint64
+	Content    string
+	Partial    bool
+	Reason     string
+	ErrorKind  string
+	Message    string
+	Timestamp  time.Time
+}
+
+// SpeechBridge is the host adapter over speech.Runtime. PublishResponse must be
+// O(1) and never block the actor.
+type SpeechBridge interface {
+	PublishResponse(ev AgentResponseEvent)
+	CancelResponse(responseID, reason string)
+	CancelAll(reason string)
+	ReadAudio(ctx context.Context, ref core.MediaRef) ([]byte, error)
+}
+
+// ─────────────────────────────── ASR ───────────────────────────────
+
+type ASRRequest struct {
+	InputID    string
+	Format     AudioFormat
+	PCM        []byte
+	DurationMs int64
+}
+
+type ASRResult struct {
+	Text       string
+	Language   string
+	Confidence *float64
+	StartMs    int64
+	EndMs      int64
+}
+
+type ASRCapabilities struct {
+	Streaming  bool
+	MaxAudioMs int64
+	Formats    []string
+}
+
+type ASRProvider interface {
+	Name() string
+	Capabilities() ASRCapabilities
+	Transcribe(ctx context.Context, req ASRRequest) (ASRResult, error)
+}
+
+// ─────────────────────────────── outbound ───────────────────────────────
+
+type ControlEvent struct {
+	Type           string         `json:"type"`
+	Payload        map[string]any `json:"payload,omitempty"`
+	Generation     uint64         `json:"generation,omitempty"`
+	ServerSequence int64          `json:"server_sequence,omitempty"`
+	Timestamp      time.Time      `json:"timestamp"`
+}
+
+// AudioFrame is one server→client binary frame payload (06 §2.2 header is
+// added by the transport). Audio bytes never enter control JSON or events.
+type AudioFrame struct {
+	ResponseID string
+	ChunkID    string
+	Generation uint64
+	ChunkSeq   uint32
+	OffsetMs   uint32
+	Codec      uint8 // 1=pcm16, 2=wav, 3=opus, 4=mp3
+	Flags      uint8
+	Data       []byte
+}
+
+// Outbound receives ordered control events and audio frames from the actor.
+// The transport owns server_sequence assignment, the resume ring, WS writing
+// and UI voice_event fan-out; both methods must be non-blocking.
+type Outbound interface {
+	EmitControl(ev ControlEvent)
+	// EmitAudio returns an error when the transport cannot accept the frame:
+	// ErrNoTransport (no live connection / suspended) or ErrTransportBackpressure
+	// (bounded audio queue full). The actor must not mark the chunk delivered
+	// when this fails.
+	EmitAudio(frame AudioFrame) error
+}
+
+// SessionSnapshot is the resync/resume payload (no audio bytes).
+type SessionSnapshot struct {
+	VoiceSessionID   string             `json:"voice_session_id"`
+	Status           SessionStatus      `json:"status"`
+	Generation       uint64             `json:"generation"`
+	InstanceEpoch    uint64             `json:"instance_epoch"`
+	ActiveTurnID     string             `json:"active_turn_id,omitempty"`
+	ActiveResponseID string             `json:"active_response_id,omitempty"`
+	Turns            []*VoiceTurn       `json:"turns,omitempty"`
+	Responses        []*VoiceResponse   `json:"responses,omitempty"`
+	Interrupts       []*InterruptRecord `json:"interrupts,omitempty"`
+	Ledger           *InteractionLedger `json:"ledger,omitempty"`
+	LastServerSeq    int64              `json:"last_server_sequence"`
+}
+
+// ─────────────────────────────── persistence ───────────────────────────────
+
+type PersistedRecord struct {
+	Type string          `json:"type"`
+	At   time.Time       `json:"at"`
+	Data json.RawMessage `json:"data,omitempty"`
+}
+
+// VoiceStore appends snapshots/milestones per VoiceSession. Implementations
+// must tolerate a torn trailing line on Load (07 §3).
+type VoiceStore interface {
+	Append(ctx context.Context, sessionID string, rec PersistedRecord) error
+	Load(ctx context.Context, sessionID string) ([]PersistedRecord, error)
+	Close() error
+}
+
+// ─────────────────────────────── playback progress ───────────────────────────────
+
+type PlaybackProgress struct {
+	VoiceSessionID  string
+	ResponseID      string
+	Generation      uint64
+	ChunkID         string
+	ChunkSeq        uint64
+	Status          string // started | progress | completed | interrupted | failed
+	PlayedMs        int64
+	AudioPositionMs int64
+	PlaybackEpoch   uint64
+	ClientTimeMs    int64
+	Reason          string
+}
+
+// ─────────────────────────────── agent events into actor ───────────────────────────────
+
+type AgentEventKind string
+
+const (
+	AgentTurnBound           AgentEventKind = "turn_bound" // UserInputsConsumed/AgentStart 绑定 Turn↔Run
+	AgentResponseStartedEv   AgentEventKind = "response_started"
+	AgentResponseDeltaEv     AgentEventKind = "response_delta"
+	AgentResponseCompletedEv AgentEventKind = "response_completed"
+	AgentResponseCancelledEv AgentEventKind = "response_cancelled"
+	AgentResponseFailedEv    AgentEventKind = "response_failed"
+	AgentRunEndedEv          AgentEventKind = "run_ended"
+	AgentCancelSettledEv     AgentEventKind = "cancel_settled"
+	AgentApprovalResolvedEv  AgentEventKind = "approval_resolved"
+)
+
+type AgentEvent struct {
+	Kind         AgentEventKind
+	TurnID       string
+	InputID      string
+	RunID        string
+	ResponseID   string
+	Generation   uint64
+	Sequence     uint64
+	Text         string
+	Complete     bool
+	Model        string // LLMStart 的模型名（耗时面板/诊断展示；空 = 未知）
+	Status       string // completed | aborted | failed | cancelled
+	CancelReason string
+	ApprovalID   string
+	Approved     bool
+	Cancelled    bool
+	Timestamp    time.Time
+}
+
+// ─────────────────────────────── small utilities ───────────────────────────────
+
+type Clock func() time.Time
+
+type IDGenerator interface {
+	NewID(prefix string) string
+}
+
+type defaultIDGenerator struct{}
+
+func (defaultIDGenerator) NewID(prefix string) string {
+	if prefix == "" {
+		prefix = "id"
+	}
+	return fmt.Sprintf("%s_%s", prefix, randHex(12))
+}
+
+func randHex(n int) string {
+	if n <= 0 {
+		n = 8
+	}
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%016x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+// ErrSessionClosed is returned when Send is called after Close.
+var ErrSessionClosed = errors.New("voice: session closed")
+
+// ErrQueueFull is returned when the actor inbox is saturated.
+var ErrQueueFull = errors.New("voice: actor queue full")
+
+// ASRError is the classified ASR failure surface (mirrors speech.Error codes
+// so the voice actor/UI can distinguish auth / rate_limit / timeout / invalid
+// input / unavailable without parsing error strings).
+type ASRError struct {
+	Code      string
+	Message   string
+	Retryable bool
+	Cause     error
+}
+
+func (e *ASRError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	if e.Cause != nil {
+		return e.Cause.Error()
+	}
+	return e.Code
+}
+
+func (e *ASRError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+// ASRErrorInfo extracts the classified code/retryability from an error chain.
+func ASRErrorInfo(err error) (code string, retryable bool, ok bool) {
+	var ae *ASRError
+	if errors.As(err, &ae) && ae != nil {
+		return ae.Code, ae.Retryable, true
+	}
+	return "", false, false
+}
+
+// ErrNoTransport is returned by Outbound.EmitAudio when no live WS connection
+// is attached (e.g. the client is suspended). The chunk stays Ready and is
+// retried after resume.
+var ErrNoTransport = errors.New("voice: no transport connection")
+
+// ErrTransportBackpressure is returned when the bounded audio queue is full.
+// Per 06 §2.2 the response must fail with client_backpressure and seal.
+var ErrTransportBackpressure = errors.New("voice: transport backpressure")
+
+// ErrStaleRun is returned by AgentBridge.CancelRun when the requested RunID is
+// not the session's active run (must not abort a newer run).
+var ErrStaleRun = errors.New("voice: stale run")

@@ -1,0 +1,1042 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { bridge } from '../lib/bridge'
+import { useVoiceStore, type RealtimeVoiceStatus, type RealtimeVoiceState } from './voiceStore'
+
+// 实时语音（P2 realtime_voice Phase 1）：本地回环 WS + PTT 采集 + 音频播放 + 打断/停止。
+// 音频只走 WS 二进制帧（22B 帧头 + WAV/PCM），不进 stdout/voice_event。
+// 本 hook 不依赖 useAppStore：主窗口与桌宠窗口共用同一套状态机/播放逻辑。
+
+export interface VoiceTicketData {
+  voiceSessionId: string
+  wsUrl: string
+  ticket: string
+  expiresIn: number
+  instanceEpoch: number
+  mode?: string
+  bargeIn?: boolean
+  endpointing?: Record<string, unknown>
+}
+
+export interface RealtimeVoiceRpc {
+  ensureSession: (sessionId: string, workspace?: string) => Promise<{ ok: boolean; error?: string; data?: VoiceTicketData }>
+  resumeTicket: (sessionId: string, workspace?: string, voiceSessionId?: string) => Promise<{ ok: boolean; error?: string; data?: VoiceTicketData }>
+  closeSession: (sessionId: string, workspace?: string, voiceSessionId?: string) => Promise<{ ok: boolean; error?: string }>
+}
+
+export interface UseRealtimeVoiceOptions {
+  sessionId?: string
+  workspace?: string
+  enabled: boolean
+  api: RealtimeVoiceRpc
+  t: (key: string) => string
+}
+
+export interface RealtimeVoiceController {
+  status: RealtimeVoiceStatus
+  transcript: string
+  error?: string
+  rt?: RealtimeVoiceState
+  connecting: boolean
+  localError?: string
+  canStop: boolean
+  onStop: () => void
+  // 点击说话 / 静音（连续语音模式；桌宠与主窗口共用）
+  micOn: boolean
+  toggleMic: () => void
+  // 停止采集/播放并关闭 WS（不关闭 bridge 会话；桌宠隐藏/被接管时用）
+  disconnect: () => void
+}
+
+const AUDIO_HEADER_LEN = 22
+const INPUT_HEADER_LEN = 8
+const TARGET_SAMPLE_RATE = 16000
+const FRAME_SAMPLES = 320 // 20ms @ 16k
+
+interface PendingChunkMeta {
+  responseId: string
+  generation: number
+  chunkId: string
+  chunkSeq: number
+  text: string
+  durationMs: number
+  sampleRate: number
+  codec: number
+}
+
+interface QueuedAudio {
+  meta: PendingChunkMeta
+  url: string
+  durationMs: number
+}
+
+interface PlayingState {
+  audio: HTMLAudioElement
+  meta: PendingChunkMeta
+  url: string
+  timer: number
+}
+
+export function statusLabelKey(status: RealtimeVoiceStatus): string {
+  switch (status) {
+    case 'connecting':
+      return 'voice.status.connecting'
+    case 'ready':
+      return 'voice.status.ready'
+    case 'listening':
+      return 'voice.status.listening'
+    case 'transcribing':
+      return 'voice.status.transcribing'
+    case 'thinking':
+      return 'voice.status.thinking'
+    case 'speaking':
+      return 'voice.status.speaking'
+    case 'interrupted':
+      return 'voice.status.interrupted'
+    case 'error':
+      return 'voice.status.error'
+    default:
+      return 'voice.status.idle'
+  }
+}
+
+export function localizeVoiceError(err: string | undefined, t: (k: string) => string): string | undefined {
+  if (!err) return undefined
+  switch (err) {
+    case 'sequence_gap':
+    case 'generation_mismatch':
+    case 'server_restart':
+    case 'stale_epoch':
+    case 'active_response_mismatch':
+    case 'session_closed':
+    case 'session_failed':
+    case 'resync_required':
+      return t(`voice.resync.${err}`)
+    default:
+      return err
+  }
+}
+
+function pcm16ToWav(pcm: Uint8Array, sampleRate: number): Blob {
+  const header = new ArrayBuffer(44)
+  const v = new DataView(header)
+  const writeStr = (off: number, s: string): void => {
+    for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i))
+  }
+  writeStr(0, 'RIFF')
+  v.setUint32(4, 36 + pcm.byteLength, true)
+  writeStr(8, 'WAVE')
+  writeStr(12, 'fmt ')
+  v.setUint32(16, 16, true)
+  v.setUint16(20, 1, true)
+  v.setUint16(22, 1, true)
+  v.setUint32(24, sampleRate, true)
+  v.setUint32(28, sampleRate * 2, true)
+  v.setUint16(32, 2, true)
+  v.setUint16(34, 16, true)
+  writeStr(36, 'data')
+  v.setUint32(40, pcm.byteLength, true)
+  const body = pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength) as ArrayBuffer
+  return new Blob([header, body], { type: 'audio/wav' })
+}
+
+function decodeAudioBlob(payload: Uint8Array, codec: number, sampleRate: number): Blob | null {
+  if (codec === 1) return pcm16ToWav(payload, sampleRate || 24000)
+  const copy = new Uint8Array(payload)
+  const buf = copy.buffer as ArrayBuffer
+  if (codec === 2) return new Blob([buf], { type: 'audio/wav' })
+  if (codec === 3) return new Blob([buf], { type: 'audio/ogg' })
+  if (codec === 4) return new Blob([buf], { type: 'audio/mpeg' })
+  return null
+}
+
+export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceController {
+  const { sessionId: activeSessionId, workspace, enabled, api, t } = opts
+  const rt = useVoiceStore((s) => (activeSessionId ? s.sessions[activeSessionId]?.realtime : undefined))
+  const status: RealtimeVoiceStatus = rt?.status ?? 'idle'
+  const transcript = rt?.transcriptFinal || rt?.transcriptPartial || ''
+  const error = rt?.error
+
+  const [micOn, setMicOn] = useState(false)
+  const [localError, setLocalError] = useState<string | undefined>(undefined)
+  const [connecting, setConnecting] = useState(false)
+
+  const wsRef = useRef<WebSocket | null>(null)
+  const wsSessionRef = useRef<string | null>(null)
+  const readyWaiterRef = useRef<{ resolve: () => void; reject: (e: Error) => void; timer?: number; ws?: WebSocket } | null>(null)
+  const connectPromiseRef = useRef<Promise<boolean> | null>(null)
+  const connectSessionRef = useRef<string | null>(null)
+  const needsResumeRef = useRef(false)
+  const clientSeqRef = useRef(0)
+  const inputSeqRef = useRef(0)
+  const inputIdRef = useRef<string | null>(null)
+  const inputCounterRef = useRef(0)
+  const captureGenRef = useRef(0)
+  const prevEnabledRef = useRef(enabled)
+  const captureRef = useRef<{
+    ctx: AudioContext
+    stream: MediaStream
+    source: MediaStreamAudioSourceNode
+    processor: ScriptProcessorNode
+    gain: GainNode
+  } | null>(null)
+  const capturePendingRef = useRef<Int16Array[]>([])
+  const capturePendingLenRef = useRef(0)
+  const micOnRef = useRef(false)
+  const inputActiveRef = useRef(false)
+  const beginInputRef = useRef<() => boolean>(() => false)
+  const endInputRef = useRef<(reason?: string, cancel?: boolean) => void>(() => undefined)
+  const stopCaptureRef = useRef<(sendStopped: boolean, reason?: string, cancel?: boolean) => void>(() => undefined)
+  const ownerLostRef = useRef(false)
+
+  const currentGenRef = useRef(0)
+  const playbackEpochRef = useRef(1)
+  const pendingMetaRef = useRef<Map<string, PendingChunkMeta>>(new Map())
+  const queueRef = useRef<QueuedAudio[]>([])
+  const playingRef = useRef<PlayingState | null>(null)
+  const responseBaseMsRef = useRef(0)
+  // 首声耗时分解的本机侧计时：PTT 松开 → 首块到达 → 实际开始播放。
+  const pttEndedAtRef = useRef<number | null>(null)
+  const firstChunkAtRef = useRef<number | null>(null)
+  const firstChunkResponseRef = useRef<string | null>(null)
+  const firstPlayResponseRef = useRef<string | null>(null)
+
+  const sendWS = useCallback((type: string, payload: Record<string, unknown>, generation?: number): boolean => {
+    const ws = wsRef.current
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false
+    clientSeqRef.current += 1
+    const seq = clientSeqRef.current
+    const vsid = useVoiceStore.getState().sessions[wsSessionRef.current ?? '']?.realtime?.voiceSessionId
+    const env: Record<string, unknown> = {
+      event_id: `c_${seq}`,
+      type,
+      voice_session_id: vsid,
+      client_sequence: seq,
+      timestamp: new Date().toISOString(),
+      payload,
+    }
+    if (generation && generation > 0) env.generation = generation
+    try {
+      ws.send(JSON.stringify(env))
+      return true
+    } catch {
+      return false
+    }
+  }, [])
+
+  const revokeQueue = useCallback((): void => {
+    for (const q of queueRef.current) {
+      try {
+        URL.revokeObjectURL(q.url)
+      } catch {
+        /* ignore */
+      }
+    }
+    queueRef.current = []
+  }, [])
+
+  const stopPlayback = useCallback((reason: string, report: boolean): void => {
+    const cur = playingRef.current
+    if (cur) {
+      window.clearInterval(cur.timer)
+      const playedMs = Math.min(cur.meta.durationMs || Infinity, Math.max(0, cur.audio.currentTime * 1000))
+      try {
+        cur.audio.pause()
+      } catch {
+        /* ignore */
+      }
+      if (report) {
+        sendWS('voice.playback.interrupted', {
+          response_id: cur.meta.responseId,
+          generation: cur.meta.generation,
+          chunk_id: cur.meta.chunkId,
+          chunk_seq: cur.meta.chunkSeq,
+          position_ms: responseBaseMsRef.current + playedMs,
+          played_duration_ms: playedMs,
+          audio_position_ms: responseBaseMsRef.current + playedMs,
+          playback_epoch: playbackEpochRef.current,
+          reason,
+        }, cur.meta.generation)
+      }
+      try {
+        URL.revokeObjectURL(cur.url)
+      } catch {
+        /* ignore */
+      }
+      playingRef.current = null
+    }
+    revokeQueue()
+    pendingMetaRef.current.clear()
+  }, [revokeQueue, sendWS])
+
+  const playNext = useCallback((): void => {
+    if (playingRef.current) return
+    const next = queueRef.current.shift()
+    if (!next) return
+    const meta = next.meta
+    if (meta.generation < currentGenRef.current) {
+      URL.revokeObjectURL(next.url)
+      playNext()
+      return
+    }
+    const audio = new Audio(next.url)
+    const startedAt = responseBaseMsRef.current
+    const state: PlayingState = {
+      audio,
+      meta,
+      url: next.url,
+      timer: 0,
+    }
+    playingRef.current = state
+    const sendStarted = (): void => {
+      if (playingRef.current !== state) return
+      const playKey = `${meta.responseId}:${meta.generation}`
+      if (firstPlayResponseRef.current !== playKey) {
+        firstPlayResponseRef.current = playKey
+        const nowMs = performance.now()
+        const chunkAt = firstChunkAtRef.current
+        const endedAt = pttEndedAtRef.current
+        const clientWaitMs = chunkAt != null ? Math.max(0, Math.round(nowMs - chunkAt)) : undefined
+        const clientTotalMs = endedAt != null ? Math.max(0, Math.round(nowMs - endedAt)) : undefined
+        if (activeSessionId && (clientWaitMs != null || clientTotalMs != null)) {
+          useVoiceStore.getState().recordRealtimePlaybackLatency(activeSessionId, {
+            responseId: meta.responseId,
+            generation: meta.generation,
+            ...(clientWaitMs != null ? { clientWaitMs } : {}),
+            ...(clientTotalMs != null ? { clientTotalMs } : {}),
+          })
+        }
+      }
+      sendWS('voice.playback.started', {
+        response_id: meta.responseId,
+        generation: meta.generation,
+        chunk_id: meta.chunkId,
+        chunk_seq: meta.chunkSeq,
+        playback_epoch: playbackEpochRef.current,
+      }, meta.generation)
+    }
+    audio.onplaying = sendStarted
+    audio.onended = (): void => {
+      if (playingRef.current !== state) return
+      window.clearInterval(state.timer)
+      const duration = meta.durationMs > 0 ? meta.durationMs : Math.max(0, audio.duration * 1000 || 0)
+      sendWS('voice.playback.completed', {
+        response_id: meta.responseId,
+        generation: meta.generation,
+        chunk_id: meta.chunkId,
+        chunk_seq: meta.chunkSeq,
+        played_duration_ms: duration,
+        audio_position_ms: startedAt + duration,
+        playback_epoch: playbackEpochRef.current,
+      }, meta.generation)
+      responseBaseMsRef.current = startedAt + duration
+      try {
+        URL.revokeObjectURL(state.url)
+      } catch {
+        /* ignore */
+      }
+      playingRef.current = null
+      playNext()
+    }
+    audio.onerror = (): void => {
+      if (playingRef.current !== state) return
+      window.clearInterval(state.timer)
+      sendWS('voice.playback.interrupted', {
+        response_id: meta.responseId,
+        generation: meta.generation,
+        chunk_id: meta.chunkId,
+        chunk_seq: meta.chunkSeq,
+        position_ms: startedAt,
+        played_duration_ms: 0,
+        audio_position_ms: startedAt,
+        playback_epoch: playbackEpochRef.current,
+        reason: 'playback_failed',
+      }, meta.generation)
+      try {
+        URL.revokeObjectURL(state.url)
+      } catch {
+        /* ignore */
+      }
+      playingRef.current = null
+      if (activeSessionId) {
+        useVoiceStore.getState().setRealtimeStatus(activeSessionId, 'error', t('voice.playbackFailed'))
+      }
+      playNext()
+    }
+    state.timer = window.setInterval(() => {
+      if (playingRef.current !== state) return
+      const played = Math.min(meta.durationMs || Infinity, Math.max(0, audio.currentTime * 1000))
+      sendWS('voice.playback.progress', {
+        response_id: meta.responseId,
+        generation: meta.generation,
+        chunk_id: meta.chunkId,
+        chunk_seq: meta.chunkSeq,
+        status: 'playing',
+        played_duration_ms: played,
+        audio_position_ms: startedAt + played,
+        playback_epoch: playbackEpochRef.current,
+      }, meta.generation)
+    }, 250)
+    void audio.play().catch((err: unknown) => {
+      if (playingRef.current !== state) return
+      window.clearInterval(state.timer)
+      try {
+        URL.revokeObjectURL(state.url)
+      } catch {
+        /* ignore */
+      }
+      playingRef.current = null
+      const msg = err instanceof Error ? err.message : t('voice.playbackFailed')
+      if (activeSessionId) useVoiceStore.getState().setRealtimeStatus(activeSessionId, 'error', msg)
+      playNext()
+    })
+  }, [activeSessionId, sendWS, t])
+
+  const handleControl = useCallback((env: Record<string, unknown>): void => {
+    const type = typeof env.type === 'string' ? env.type : ''
+    const payload = (env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)
+      ? (env.payload as Record<string, unknown>)
+      : {})
+    const gen = typeof env.generation === 'number' ? env.generation : 0
+    if ((type === 'voice.session.ready' && !needsResumeRef.current) || type === 'voice.session.resumed' || type === 'voice.session.resync_required') {
+      needsResumeRef.current = false
+      const w = readyWaiterRef.current
+      readyWaiterRef.current = null
+      w?.resolve()
+    }
+    if (type === 'voice.response.started') {
+      currentGenRef.current = gen
+      responseBaseMsRef.current = 0
+      pendingMetaRef.current.clear()
+      firstChunkAtRef.current = null
+      firstChunkResponseRef.current = null
+      firstPlayResponseRef.current = null
+    }
+    if (type === 'voice.response.chunk') {
+      const chunkId = typeof payload.chunk_id === 'string' ? payload.chunk_id : ''
+      const chunkSeq = typeof payload.chunk_seq === 'number' ? payload.chunk_seq : 0
+      const responseId = typeof payload.response_id === 'string' ? payload.response_id : ''
+      const text = typeof payload.text === 'string' ? payload.text : ''
+      const durationMs = typeof payload.duration_ms === 'number' ? payload.duration_ms : 0
+      const fmt = (payload.audio_format && typeof payload.audio_format === 'object' && !Array.isArray(payload.audio_format))
+        ? (payload.audio_format as Record<string, unknown>)
+        : {}
+      const sampleRate = typeof fmt.sample_rate === 'number' ? fmt.sample_rate : 24000
+      if (gen > currentGenRef.current) currentGenRef.current = gen
+      if (firstChunkAtRef.current == null || firstChunkResponseRef.current !== responseId) {
+        firstChunkAtRef.current = performance.now()
+        firstChunkResponseRef.current = responseId
+      }
+      if (chunkId) {
+        const meta: PendingChunkMeta = {
+          responseId, generation: gen || currentGenRef.current, chunkId, chunkSeq, text, durationMs, sampleRate, codec: 2,
+        }
+        pendingMetaRef.current.set(`${meta.generation}:${chunkSeq}`, meta)
+      }
+    }
+    if (type === 'voice.response.interrupted') {
+      const reason = typeof payload.reason === 'string' ? payload.reason : 'server_interrupted'
+      const hadPlaying = Boolean(playingRef.current)
+      stopPlayback(reason, true)
+      if (!hadPlaying && typeof payload.response_id === 'string' && payload.response_id) {
+        const pos = typeof payload.confirmed_position_ms === 'number' ? payload.confirmed_position_ms : 0
+        sendWS('voice.playback.interrupted', {
+          response_id: payload.response_id,
+          generation: gen,
+          position_ms: pos,
+          played_duration_ms: 0,
+          audio_position_ms: pos,
+          playback_epoch: typeof payload.playback_epoch === 'number' ? payload.playback_epoch : playbackEpochRef.current,
+          reason,
+        }, gen)
+      }
+    }
+    if (type === 'voice.session.resync_required' || type === 'voice.session.closed' || type === 'voice.session.suspended') {
+      stopPlayback('session_lost', false)
+      micOnRef.current = false
+      setMicOn(false)
+      stopCaptureRef.current(false)
+      if (type === 'voice.session.resync_required' || type === 'voice.session.closed') {
+        playbackEpochRef.current += 1
+      }
+    }
+    // 服务端 VAD 已端点：停止发送当前输入段（连续语音模式随后会在 ready 时开新段）。
+    if (type === 'voice.speech.ended') {
+      endInputRef.current('endpoint', false)
+    }
+  }, [sendWS, stopPlayback])
+
+  const handleBinary = useCallback((buf: ArrayBuffer): void => {
+    if (buf.byteLength < AUDIO_HEADER_LEN) return
+    const v = new DataView(buf)
+    if (v.getUint8(0) !== 0x48 || v.getUint8(1) !== 0x56) return
+    const codec = v.getUint8(3)
+    const lo = v.getUint32(6, true)
+    const hi = v.getUint32(10, true)
+    const generation = hi * 0x100000000 + lo
+    const chunkSeq = v.getUint32(14, true)
+    if (generation < currentGenRef.current) return
+    const meta = pendingMetaRef.current.get(`${generation}:${chunkSeq}`)
+    if (!meta) return
+    meta.codec = codec
+    const payload = new Uint8Array(buf, AUDIO_HEADER_LEN)
+    const blob = decodeAudioBlob(payload, codec, meta.sampleRate)
+    if (!blob) {
+      if (activeSessionId) useVoiceStore.getState().setRealtimeStatus(activeSessionId, 'error', t('voice.unsupportedAudio'))
+      return
+    }
+    const url = URL.createObjectURL(blob)
+    queueRef.current.push({ meta, url, durationMs: meta.durationMs })
+    sendWS('voice.chunk_ack', {
+      response_id: meta.responseId,
+      generation: meta.generation,
+      chunk_id: meta.chunkId,
+      chunk_seq: meta.chunkSeq,
+      playback_epoch: playbackEpochRef.current,
+    }, meta.generation)
+    playNext()
+  }, [activeSessionId, playNext, sendWS, t])
+
+  const closeWS = useCallback((target?: WebSocket): void => {
+    const current = wsRef.current
+    if (target && current && current !== target) {
+      // Closing a stale socket: detach and close it without touching the live one.
+      target.onopen = null
+      target.onmessage = null
+      target.onerror = null
+      target.onclose = null
+      try {
+        target.close()
+      } catch {
+        /* ignore */
+      }
+      return
+    }
+    const ws = target ?? current
+    if (wsRef.current === ws) {
+      wsRef.current = null
+      wsSessionRef.current = null
+    }
+    const waiter = readyWaiterRef.current
+    if (waiter && (!ws || waiter.ws === ws)) {
+      readyWaiterRef.current = null
+      if (waiter.timer) window.clearTimeout(waiter.timer)
+      waiter.reject(new Error('ws closed'))
+    }
+    if (ws) {
+      ws.onopen = null
+      ws.onmessage = null
+      ws.onerror = null
+      ws.onclose = null
+      try {
+        ws.close()
+      } catch {
+        /* ignore */
+      }
+    }
+  }, [])
+
+  const claimOwner = useCallback(async (): Promise<boolean> => {
+    const api = bridge
+    if (!api?.voiceClaimOwner) return true
+    try {
+      const r = await api.voiceClaimOwner()
+      return r.ok && r.owner !== false
+    } catch {
+      return false
+    }
+  }, [])
+
+  const connect = useCallback((sessionId: string): Promise<boolean> => {
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && wsSessionRef.current === sessionId) {
+      return Promise.resolve(true)
+    }
+    if (connectPromiseRef.current && connectSessionRef.current === sessionId) {
+      return connectPromiseRef.current
+    }
+    closeWS()
+    const run = async (): Promise<boolean> => {
+      setConnecting(true)
+      try {
+        // 同一 voice.global 只允许一个窗口持有 WS/麦克风；新持有者接管时旧窗口收 owner-lost。
+        if (!(await claimOwner())) {
+          const msg = t('voice.takenOver')
+          useVoiceStore.getState().setRealtimeStatus(sessionId, 'error', msg)
+          setLocalError(msg)
+          return false
+        }
+        ownerLostRef.current = false
+        const st = useVoiceStore.getState()
+        const existing = st.sessions[sessionId]?.realtime
+        let data = existing?.voiceSessionId
+          ? (await api.resumeTicket(sessionId, workspace, existing.voiceSessionId)).data
+          : undefined
+        let resume = Boolean(data && existing?.voiceSessionId)
+        if (!data) {
+          const r = await api.ensureSession(sessionId, workspace)
+          if (!r.ok || !r.data) {
+            const msg = r.error || t('voice.connectFailed')
+            st.setRealtimeStatus(sessionId, 'error', msg)
+            setLocalError(msg)
+            return false
+          }
+          data = r.data
+          resume = false
+        }
+        const resetPatch = resume
+          ? {}
+          : {
+              seenSequences: [],
+              lastServerSequence: 0,
+              generation: 0,
+              responseId: undefined,
+              turnId: undefined,
+              transcriptFinal: '',
+              transcriptPartial: '',
+              chunks: {},
+              chunkOrder: [],
+              latency: undefined,
+              latencyHistory: [],
+            }
+        useVoiceStore.getState().setRealtimeConnection(sessionId, {
+          voiceSessionId: data.voiceSessionId,
+          wsUrl: data.wsUrl,
+          ticket: data.ticket,
+          instanceEpoch: data.instanceEpoch,
+          connected: false,
+          status: 'connecting',
+          bargeIn: data.bargeIn === true,
+          ...(data.endpointing !== undefined ? { endpointing: data.endpointing } : {}),
+          ...resetPatch,
+        })
+        const url = `${data.wsUrl}?ticket=${encodeURIComponent(data.ticket)}`
+        const ws = new WebSocket(url)
+        ws.binaryType = 'arraybuffer'
+        wsRef.current = ws
+        wsSessionRef.current = sessionId
+        needsResumeRef.current = resume
+        const readyPromise = new Promise<void>((resolve, reject) => {
+          const waiter: { resolve: () => void; reject: (e: Error) => void; timer?: number; ws?: WebSocket } = {
+            ws,
+            resolve: () => {
+              if (waiter.timer) window.clearTimeout(waiter.timer)
+              if (readyWaiterRef.current === waiter) readyWaiterRef.current = null
+              resolve()
+            },
+            reject: (e: Error) => {
+              if (waiter.timer) window.clearTimeout(waiter.timer)
+              if (readyWaiterRef.current === waiter) readyWaiterRef.current = null
+              reject(e)
+            },
+          }
+          readyWaiterRef.current = waiter
+          waiter.timer = window.setTimeout(() => {
+            if (readyWaiterRef.current === waiter) {
+              readyWaiterRef.current = null
+              reject(new Error(t('voice.readyTimeout')))
+            }
+          }, 4000)
+        })
+        ws.onopen = (): void => {
+          if (!resume) return
+          const cur = useVoiceStore.getState().sessions[sessionId]?.realtime
+          const active = cur && (cur.status === 'speaking' || cur.status === 'thinking') ? cur.responseId ?? '' : ''
+          sendWS('voice.session.resume', {
+            last_server_sequence: cur?.lastServerSequence ?? 0,
+            current_generation: cur?.generation ?? 0,
+            active_response_id: active,
+            playback_epoch: cur?.playbackEpoch ?? 1,
+            confirmed_position_ms: 0,
+            confirmed_chunk_seq: 0,
+            instance_epoch: cur?.instanceEpoch ?? data.instanceEpoch,
+          })
+        }
+        ws.onmessage = (ev: MessageEvent): void => {
+          if (wsRef.current !== ws) return
+          if (typeof ev.data === 'string') {
+            try {
+              const env = JSON.parse(ev.data) as Record<string, unknown>
+              useVoiceStore.getState().applyVoiceEnvelope(sessionId, env)
+              handleControl(env)
+            } catch {
+              /* malformed server frame: ignore, server reports protocol errors */
+            }
+          } else if (ev.data instanceof ArrayBuffer) {
+            handleBinary(ev.data)
+          }
+        }
+        ws.onerror = (): void => {
+          const w = readyWaiterRef.current
+          if (w && w.ws === ws) {
+            w.reject(new Error(t('voice.wsError')))
+          }
+        }
+        ws.onclose = (): void => {
+          if (wsRef.current === ws) {
+            wsRef.current = null
+            wsSessionRef.current = null
+          }
+          const w = readyWaiterRef.current
+          if (w && w.ws === ws) {
+            w.reject(new Error(t('voice.wsClosed')))
+          }
+          // 断线必须停采集/播放并复位麦克风：否则 MediaStream 常开、PCM 永远堆积，
+          // 且 UI 会把 status=idle 误显示成「正在听」。
+          micOnRef.current = false
+          setMicOn(false)
+          stopCaptureRef.current(false)
+          stopPlayback('ws_closed', false)
+          if (ownerLostRef.current) {
+            const msg = t('voice.takenOver')
+            useVoiceStore.getState().setRealtimeStatus(sessionId, 'idle', msg)
+            setLocalError(msg)
+            return
+          }
+          const cur = useVoiceStore.getState().sessions[sessionId]?.realtime
+          if (cur?.connected) {
+            useVoiceStore.getState().setRealtimeConnection(sessionId, {
+              connected: false,
+              status: 'idle',
+              error: t('voice.disconnected'),
+            })
+          }
+        }
+        try {
+          await readyPromise
+          return true
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : t('voice.connectFailed')
+          useVoiceStore.getState().setRealtimeStatus(sessionId, 'error', msg)
+          setLocalError(msg)
+          closeWS(ws)
+          return false
+        }
+      } finally {
+        setConnecting(false)
+      }
+    }
+    const p = run()
+    connectPromiseRef.current = p
+    connectSessionRef.current = sessionId
+    void p.finally(() => {
+      if (connectPromiseRef.current === p) {
+        connectPromiseRef.current = null
+        connectSessionRef.current = null
+      }
+    }).catch(() => undefined)
+    return p
+  }, [api, claimOwner, closeWS, handleBinary, handleControl, sendWS, stopPlayback, t, workspace])
+
+  const beginInput = useCallback((): boolean => {
+    const ws = wsRef.current
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false
+    if (inputIdRef.current) return true
+    inputCounterRef.current += 1
+    const inputId = `in_${Date.now()}_${inputCounterRef.current}`
+    inputIdRef.current = inputId
+    inputActiveRef.current = true
+    inputSeqRef.current = 0
+    capturePendingRef.current = []
+    capturePendingLenRef.current = 0
+    return sendWS('voice.input.started', {
+      input_id: inputId,
+      format: { codec: 'pcm16', sample_rate: TARGET_SAMPLE_RATE, channels: 1, frame_ms: 20 },
+    })
+  }, [sendWS])
+  beginInputRef.current = beginInput
+
+  const endInputSegment = useCallback((reason = 'endpoint', cancel = false): void => {
+    const id = inputIdRef.current
+    if (reason !== 'mute') pttEndedAtRef.current = performance.now()
+    inputActiveRef.current = false
+    inputIdRef.current = null
+    capturePendingRef.current = []
+    capturePendingLenRef.current = 0
+    if (id) {
+      sendWS(cancel ? 'voice.input.cancelled' : 'voice.input.stopped', { input_id: id, reason })
+    }
+  }, [sendWS])
+  endInputRef.current = endInputSegment
+
+  const stopCapture = useCallback((sendStopped: boolean, reason = 'ptt', cancel = false): void => {
+    captureGenRef.current += 1
+    const cap = captureRef.current
+    captureRef.current = null
+    inputActiveRef.current = false
+    if (sendStopped && inputIdRef.current) {
+      sendWS(cancel ? 'voice.input.cancelled' : 'voice.input.stopped', { input_id: inputIdRef.current, reason })
+    }
+    inputIdRef.current = null
+    capturePendingRef.current = []
+    capturePendingLenRef.current = 0
+    if (cap) {
+      try {
+        cap.processor.disconnect()
+      } catch {
+        /* ignore */
+      }
+      try {
+        cap.source.disconnect()
+      } catch {
+        /* ignore */
+      }
+      try {
+        cap.gain.disconnect()
+      } catch {
+        /* ignore */
+      }
+      try {
+        cap.stream.getTracks().forEach((tr) => tr.stop())
+      } catch {
+        /* ignore */
+      }
+      void cap.ctx.close().catch(() => undefined)
+    }
+  }, [sendWS])
+  stopCaptureRef.current = stopCapture
+
+  const flushPcm = useCallback((samples: Int16Array): void => {
+    if (!inputActiveRef.current || !inputIdRef.current) return
+    const ws = wsRef.current
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      // 先检查 socket 再缓冲：断线期间绝不能把 PCM 无限塞进 pending。
+      capturePendingRef.current = []
+      capturePendingLenRef.current = 0
+      return
+    }
+    const pending = capturePendingRef.current
+    pending.push(samples)
+    capturePendingLenRef.current += samples.length
+    while (capturePendingLenRef.current >= FRAME_SAMPLES) {
+      const frame = new Int16Array(FRAME_SAMPLES)
+      let filled = 0
+      while (filled < FRAME_SAMPLES && pending.length > 0) {
+        const head = pending[0]
+        const need = FRAME_SAMPLES - filled
+        if (head.length <= need) {
+          frame.set(head, filled)
+          filled += head.length
+          pending.shift()
+        } else {
+          frame.set(head.subarray(0, need), filled)
+          pending[0] = head.subarray(need)
+          filled += need
+        }
+      }
+      capturePendingLenRef.current -= FRAME_SAMPLES
+      inputSeqRef.current += 1
+      const out = new Uint8Array(INPUT_HEADER_LEN + FRAME_SAMPLES * 2)
+      out[0] = 1 // ver
+      out[1] = 1 // codec pcm16
+      out[2] = 0
+      out[3] = 0
+      const dv = new DataView(out.buffer)
+      dv.setUint32(4, inputSeqRef.current, true)
+      const body = new DataView(out.buffer, INPUT_HEADER_LEN)
+      for (let i = 0; i < FRAME_SAMPLES; i++) body.setInt16(i * 2, frame[i], true)
+      try {
+        ws.send(out.buffer)
+      } catch {
+        return
+      }
+    }
+  }, [])
+
+  const startCapture = useCallback(async (sessionId: string): Promise<void> => {
+    if (captureRef.current) return
+    const gen = ++captureGenRef.current
+    const ok = await connect(sessionId)
+    if (!ok || !micOnRef.current || gen !== captureGenRef.current) return
+    if (!navigator.mediaDevices?.getUserMedia) {
+      const msg = t('voice.micUnavailable')
+      useVoiceStore.getState().setRealtimeStatus(sessionId, 'error', msg)
+      setLocalError(msg)
+      return
+    }
+    let stream: MediaStream
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true },
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t('voice.micDenied')
+      useVoiceStore.getState().setRealtimeStatus(sessionId, 'error', msg)
+      setLocalError(msg)
+      return
+    }
+    if (!micOnRef.current || gen !== captureGenRef.current) {
+      stream.getTracks().forEach((tr) => tr.stop())
+      return
+    }
+    const ctx = new AudioContext()
+    void ctx.resume().catch(() => undefined)
+    const source = ctx.createMediaStreamSource(stream)
+    const processor = ctx.createScriptProcessor(2048, 1, 1)
+    const gain = ctx.createGain()
+    gain.gain.value = 0
+    const ratio = ctx.sampleRate / TARGET_SAMPLE_RATE
+    processor.onaudioprocess = (ev: AudioProcessingEvent): void => {
+      if (!micOnRef.current) return
+      if (!inputActiveRef.current || !inputIdRef.current) return
+      const input = ev.inputBuffer.getChannelData(0)
+      const outLen = Math.max(1, Math.floor(input.length / ratio))
+      const out = new Int16Array(outLen)
+      for (let i = 0; i < outLen; i++) {
+        const start = Math.floor(i * ratio)
+        const end = Math.min(input.length, Math.floor((i + 1) * ratio))
+        let sum = 0
+        for (let j = start; j < end; j++) sum += input[j]
+        const s = end > start ? sum / (end - start) : input[start] ?? 0
+        const clamped = Math.max(-1, Math.min(1, s))
+        out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff
+      }
+      flushPcm(out)
+    }
+    source.connect(processor)
+    processor.connect(gain)
+    gain.connect(ctx.destination)
+    captureRef.current = { ctx, stream, source, processor, gain }
+    if (!inputActiveRef.current) beginInputRef.current()
+  }, [connect, flushPcm, t])
+
+  const onStop = useCallback((): void => {
+    if (!activeSessionId) return
+    if (micOnRef.current) {
+      micOnRef.current = false
+      setMicOn(false)
+      stopCapture(true, 'mute', true)
+    }
+    sendWS('voice.response.stop', { reason: 'user_stop' })
+    stopPlayback('user_stop', true)
+    useVoiceStore.getState().setRealtimeStatus(activeSessionId, 'interrupted')
+  }, [activeSessionId, sendWS, stopCapture, stopPlayback])
+
+  const startMic = useCallback(async (): Promise<void> => {
+    if (!activeSessionId || micOnRef.current) return
+    micOnRef.current = true
+    setMicOn(true)
+    setLocalError(undefined)
+    await startCapture(activeSessionId)
+    if (!micOnRef.current) return
+    if (!captureRef.current) {
+      micOnRef.current = false
+      setMicOn(false)
+      return
+    }
+    if (wsRef.current?.readyState === WebSocket.OPEN && !inputActiveRef.current) {
+      beginInputRef.current()
+    }
+  }, [activeSessionId, startCapture])
+
+  const stopMic = useCallback((): void => {
+    if (!micOnRef.current) return
+    micOnRef.current = false
+    setMicOn(false)
+    stopCapture(true, 'mute', true)
+  }, [stopCapture])
+
+  const toggleMic = useCallback((): void => {
+    if (micOnRef.current) stopMic()
+    else void startMic()
+  }, [startMic, stopMic])
+
+  const disconnect = useCallback((): void => {
+    micOnRef.current = false
+    setMicOn(false)
+    stopCaptureRef.current(false)
+    stopPlayback('disconnect', false)
+    closeWS()
+    void bridge?.voiceReleaseOwner?.()
+  }, [closeWS, stopPlayback])
+
+  // 连续语音模式：一轮回答结束 / 空闲后自动开启下一段输入（直到用户静音）。
+  useEffect(() => {
+    if (!micOn || !activeSessionId) return
+    if (!captureRef.current || inputActiveRef.current) return
+    if (status === 'ready' || status === 'idle' || status === 'interrupted') {
+      beginInputRef.current()
+    }
+  }, [micOn, activeSessionId, status])
+
+  // 切会话：停采集/播放/WS，避免音频串台。
+  useEffect(() => {
+    return () => {
+      micOnRef.current = false
+      setMicOn(false)
+      stopCapture(false)
+      stopPlayback('session_switch', false)
+      closeWS()
+      void bridge?.voiceReleaseOwner?.()
+      currentGenRef.current = 0
+      responseBaseMsRef.current = 0
+      needsResumeRef.current = false
+      pttEndedAtRef.current = null
+      firstChunkAtRef.current = null
+      firstChunkResponseRef.current = null
+      firstPlayResponseRef.current = null
+    }
+  }, [activeSessionId, closeWS, stopCapture, stopPlayback])
+
+  useEffect(() => {
+    return () => {
+      micOnRef.current = false
+      stopCapture(false)
+      stopPlayback('unmount', false)
+      closeWS()
+      void bridge?.voiceReleaseOwner?.()
+    }
+  }, [closeWS, stopCapture, stopPlayback])
+
+  // 另一窗口接管语音传输（voice:owner-lost）：立即停采集/播放并关闭本窗口 WS。
+  useEffect(() => {
+    const api = bridge
+    if (!api?.onVoiceOwnerLost) return
+    return api.onVoiceOwnerLost(() => {
+      ownerLostRef.current = true
+      micOnRef.current = false
+      setMicOn(false)
+      stopCaptureRef.current(false)
+      stopPlayback('owner_lost', false)
+      closeWS()
+      const msg = t('voice.takenOver')
+      setLocalError(msg)
+      if (activeSessionId) {
+        useVoiceStore.getState().setRealtimeStatus(activeSessionId, 'idle', msg)
+      }
+    })
+  }, [activeSessionId, closeWS, stopPlayback, t])
+
+  // 关闭实时语音模式时立即静音并停止采集。
+  useEffect(() => {
+    if (enabled) return
+    micOnRef.current = false
+    setMicOn(false)
+    if (captureRef.current) stopCapture(false)
+    stopPlayback('disabled', false)
+    closeWS()
+    void bridge?.voiceReleaseOwner?.()
+  }, [enabled, closeWS, stopCapture, stopPlayback])
+
+  // Leaving realtime_voice mode tears down the bridge voice session explicitly.
+  useEffect(() => {
+    const prev = prevEnabledRef.current
+    prevEnabledRef.current = enabled
+    if (prev && !enabled && activeSessionId) {
+      void api.closeSession(activeSessionId, workspace)
+    }
+  }, [enabled, activeSessionId, workspace, api])
+
+  return {
+    status,
+    transcript,
+    error,
+    rt,
+    connecting,
+    localError,
+    canStop: status === 'speaking' || status === 'thinking' || status === 'listening' || status === 'transcribing',
+    onStop,
+    micOn,
+    toggleMic,
+    disconnect,
+  }
+}
+

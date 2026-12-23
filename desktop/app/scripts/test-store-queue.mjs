@@ -1636,5 +1636,47 @@ assert.ok(Math.abs(useAppStore.getState().shownCostUsd - 22.984446) < 1e-6,
   `旧 record 迁移取较大者（got ${useAppStore.getState().shownCostUsd}）`)
 console.log('PASS 场景43：cost 展示值逐笔回落，失败轮照记且读数不倒退')
 
+// ===== 场景 44：实时语音 P0 —— llm_cancelled 只结算一次 + 审批收口 =====
+// 取消时 llm_error{aborted} 是 attempt 级记录（带 response_id），用量/成本/turn 由随后的
+// llm_cancelled 统一结算；assistant 块以终态全文收口（丢块兜底），不悬挂流式标记。
+setup()
+EV('agent_start', { run_id: 'r44' })
+EV('llm_start', { run_id: 'r44', request_id: 'q44', response_id: 'resp_44', model: 'm44' })
+EV('content_chunk', {
+  run_id: 'r44', request_id: 'q44', response_id: 'resp_44', sequence: 1, index: 0, content: 'hel',
+})
+EV('llm_error', {
+  run_id: 'r44', request_id: 'q44', response_id: 'resp_44', model: 'm44',
+  message: 'context canceled', attempt: 1, max_attempts: 3, will_retry: false,
+  error_kind: 'aborted', usage: { Input: 100, Output: 20 }, cost_usd: 0.01,
+})
+let v44 = viewOf()
+assert.equal(v44.turns.length, 0, '带 response_id 的 llm_error{aborted} 不得提前记轮（等 llm_cancelled）')
+assert.equal(v44.usage.input, 0, '取消类 llm_error 不得提前记用量（避免双计）')
+EV('llm_cancelled', {
+  run_id: 'r44', request_id: 'q44', response_id: 'resp_44', model: 'm44',
+  reason: 'user_stop', content: 'hello', reasoning: 'think',
+  usage: { Input: 100, Output: 20 }, cost_usd: 0.01,
+})
+EV('agent_end', { run_id: 'r44', finish_reason: 'abort' })
+v44 = viewOf()
+assert.equal(v44.turns.length, 1, '取消只记一轮')
+assert.equal(v44.turns[0].model, 'm44', '取消轮保留模型归因（llm_cancelled 无 model 字段，取宿主 extras）')
+assert.equal(v44.usage.input, 100, '用量只记一次')
+assert.equal(v44.usage.output, 20, '用量只记一次')
+assert.ok(Math.abs(v44.costUsd - 0.01) < 1e-9, `成本只记一次（got ${v44.costUsd}）`)
+const ab44 = v44.blocks.find((b) => b.kind === 'assistant')
+assert.ok(ab44 && ab44.kind === 'assistant', '应存在 assistant 块')
+assert.equal(ab44.text, 'hello', 'llm_cancelled.content 是权威全文，覆盖已流出的部分正文')
+assert.equal(ab44.streaming, false, 'assistant 块必须收口，不悬挂流式标记')
+// 审批收口：取消后审批卡不得悬空
+EV('tool_approval_requested', { run_id: 'r44', id: 'c44', name: 'bash', arguments: '{"command":"ls"}' })
+assert.equal(viewOf().approvals.length, 1, '审批请求应进入队列')
+EV('tool_approval_resolved', {
+  run_id: 'r44', id: 'c44', name: 'bash', decision: 'cancelled', reason: 'context canceled',
+})
+assert.equal(viewOf().approvals.length, 0, 'tool_approval_resolved 必须移除审批卡')
+console.log('PASS 场景44：llm_cancelled 只结算一次、终态全文收口、审批卡收口')
+
 console.log('STORE_TEST_PASS')
 process.exit(0)

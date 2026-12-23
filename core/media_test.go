@@ -153,3 +153,33 @@ func TestIsMediaType(t *testing.T) {
 		}
 	}
 }
+
+// 音频引用构造器（P1）：与图像白名单分离 —— media.Store/MediaExt 仍只认图像。
+func TestNewAudioRef(t *testing.T) {
+	ref, err := NewAudioRef(testSHA, "audio/wav", 3200, 1200, "  朗读片段  ")
+	if err != nil {
+		t.Fatalf("NewAudioRef: %v", err)
+	}
+	if ref.Kind != MediaKindAudio || ref.Mime != "audio/wav" || ref.Bytes != 3200 || ref.DurationMs != 1200 {
+		t.Fatalf("ref = %+v", ref)
+	}
+	if ref.ID != "med_ab12cd34ef567890" || ref.Alt != "朗读片段" || !IsAudioRef(ref) {
+		t.Fatalf("audio ref identity/alt = %+v", ref)
+	}
+	if _, err := NewAudioRef(testSHA, "image/png", 1, 0, "x"); !errors.Is(err, ErrUnsupportedMime) {
+		t.Fatalf("image mime in NewAudioRef err = %v, want ErrUnsupportedMime", err)
+	}
+	if _, err := NewAudioRef(testSHA, "audio/wav", 1, 0, ""); !errors.Is(err, ErrMediaNoAlt) {
+		t.Fatalf("empty alt err = %v, want ErrMediaNoAlt", err)
+	}
+	if _, err := NewAudioRef("bad", "audio/wav", 1, 0, "x"); !errors.Is(err, ErrMediaBadSHA) {
+		t.Fatalf("bad sha err = %v, want ErrMediaBadSHA", err)
+	}
+	// 图像入口仍拒绝音频（media.Store 的约束不变）。
+	if _, err := NewMediaRef(testSHA, "audio/wav", 1, "x"); !errors.Is(err, ErrUnsupportedMime) {
+		t.Fatalf("NewMediaRef(audio) err = %v, want ErrUnsupportedMime", err)
+	}
+	if got := MediaExt("audio/wav"); got != "" {
+		t.Fatalf("MediaExt(audio/wav) = %q, want empty", got)
+	}
+}

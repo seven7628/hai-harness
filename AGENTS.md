@@ -350,6 +350,30 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
     `binDir` 会**前置**到子进程 PATH（留空 = 全局 PATH；支持绝对、`~/`、相对项目根）。
     只前置不替换：hook 里的 `git`/`gofmt` 等仍走全局 PATH。
 
+### 5.3 实时语音与桌宠
+
+- **全局实时语音不绑 workspace。** `voice.global` 会话是唯一入口，空 workspace 的
+  `manager.get` / `runtime` 必须返回 nil（不能造幻影项目 runtime）；`speech_*` 以
+  `session_id` 为主键解析 store，路径组件过 `session.ValidateSessionID`。
+- **同一时刻只有一个窗口持有全局语音**：`voice:claim-owner` / `release-owner` /
+  `owner-lost`；被接管或隐藏时必须停采集、停播放、关 WS 并清 inputId/PCM 缓冲。
+- **桌宠窗口几何以主进程 `petAnchor`（right/bottom）为准。** 展开/收起只从锚点换算左上角，
+  绝不用 `getBounds()` 反推——快速连续切换尺寸时 macOS 的 `setBounds`/`getBounds` 会短暂
+  不同步，反推会让宠物图标永久漂移；拖拽时同步更新锚点并落 `pet-window.json`。
+- **实时语音首段策略默认 8/4/150ms**（`speech_settings.go` 的 `toSpeechPolicy`，显式用户
+  policy 优先）；`barge_in` 仍固定 false，`voice/bargein` 是纯 Go 零依赖模块，不接入 runtime。
+- **分段器不硬切中文词。** 超过 maxLen 仍找不到弱边界（逗号/顿号/冒号/空格）时，允许再等
+  `boundaryWaitSlack`(8) 个字符：等来边界就切在边界上，到硬上限才按 maxLen 硬切。2026-12 实
+  报：「我是你的软件工程助手，…」被切成「我是你的软件工程」+「助手，…」，两段 TTS 各自起调
+  听成句中停顿。硬切前先等边界（含测试 `TestSegmenterFirstSegmentWaitsForWeakBoundary`）。
+- **桌宠气泡按说话人着色（双重编码）。** `petBubble.ts` 的 `derivePetBubble` 产出
+  `is-user`（人声收音/ASR 识别，朱砂）/ `is-agent`（Agent 播报，靛蓝）+ 角色胶囊（你 / Agent）；
+  回放上一轮问答、思考中、错误态保持中性不标说话人。连续语音一轮播完后（listening 且
+  transcriptFinal 已收口）气泡保留上一轮助手回复，不回退显示用户原话。
+- **E2E 的 `HOME` 是临时目录，必须给 Electron 传 `--use-mock-keychain`。** 否则
+  `safeStorage.encryptString` 会弹 macOS 钥匙串授权框并同步阻塞主进程，点击/保存永久挂起
+  （表现为 Playwright click 超时，而非保存逻辑失败）。
+
 ## 6. Verification map
 
 | Change | Run |
@@ -360,6 +384,10 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 技能描述 / 技能命中观测 | `cd desktop/app && npm run test:skill-descriptions`（description linter + 黄金基线） 与 `npm run skill:hit-report`（从既有 `tool_run_start`/`user_inputs_consumed` 派生，只读、不新增事件） |
 | Provider 价源 / 端点自报价 | `go test ./desktop/bridge/ -run 'Price|ListModels' && go test ./provider/ -run 'Catalog|Price'` |
 | LLM 超时/重试（客户端类口径：无默认 TTFT 闸、3 次尝试、已产出不重试） | `go test ./agents/ -run 'Retry|Partial|Stall|FirstChunk|Compress' -count=1` |
+| 实时语音 P0 事件/取消契约（`response_id`、`llm_cancelled`、`tool_approval_resolved`、`cancel_*`、`input_ids/turn_id`、chunk `sequence`） | `go test ./events/... ./agents ./session ./tools -run 'P0|ApprovalResolved|Increment|Mapping' -count=1 && go test ./desktop/bridge/ -run 'TestP0' -count=1 && cd desktop/app && npx tsc --noEmit -p tsconfig.json` |
+| 语音播报 P1（text_speech / fake TTS / `voice_event`）与实时语音 P2（voice actor / Ledger / VAD / 本地 WS / PTT / cleanup / metrics） | `go test ./speech/... ./voice/... -count=1 -race && go test ./desktop/bridge/ -run 'TestP1|TestP2|TestVoice|TestSpeech' -count=1`, `cd desktop/app && npm run test:voice && npm run test:store && npm run test:settings-store` |
+| 桌宠悬浮窗 / 全局实时语音 / 点击说话·静音（`e2e:pet`） | `cd desktop/app && npm run e2e:pet && npm run test:pet-bubble`（真 Electron：168×168 置顶可拖动、点击说话/静音、右键设置、密钥只落 keys.json、无项目会话可启用、隐藏停麦、主窗关闭后仍可说话；`e2e:pet:live` 是 `VOICE_LIVE_TEST=1` opt-in 的真实 ASR/LLM/TTS 验收） |
+| 零依赖打断模块（`voice/bargein`：能量/频谱/回声门/关键词正则并行融合） | `go test ./voice/bargein/ -count=1 -race`（含 `BenchmarkEngineFeed`） |
 | MCP 服务器名校验 / 工具清单刷新 / 撞名可见 | `go test ./mcp/ -count=1 && go test ./desktop/bridge/ -run 'MCP|Mcp' -count=1` |
 | read_file 窗口（500 行）/ 256 KB 连续预算 / 引擎 per-tool 上限 | `go test ./tools/builtin/ -run 'ReadFile' -count=1 && go test ./tools/ -run 'ResponseLimit|Truncate|Spill' -count=1` |
 | UI 积木（`render_ui` / `ui_catalog`：28 类型 = 24 原语 + 4 预设；校验/展开/a11y/schema/预算/目录/性能） | `go test ./tools/render_ui/ -count=1 && go test ./desktop/bridge -run 'TestCodemodeModeCounts\|TestCodemodeRenderUIStaysOuter\|TestCodemodeUICatalogStaysOuter\|TestToolSchemaMetrics' -count=1`, `cd desktop/app && npm run test:block-spec && npm run test:render-ui-catalog && npm run test:render-ui-budget && npm run test:render-ui-schema && npm run test:render-ui-perf && npm run e2e:blocks && npm run e2e:skin-blocks`（`e2e:skin-blocks` 用真机 `data-skin="runtime"`——探针皮肤与真机不同，缺了它会「绿着但屏幕上看不见」） |

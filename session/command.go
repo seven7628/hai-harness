@@ -52,9 +52,6 @@ func (s *Session) RegisterCommand(name string, fn CommandFunc) error {
 // 消息经 inbox 注入（跳过 Ask 的角色校验与 history 记录）：指令消息不持久化，
 // 崩溃恢复后不重放执行（恢复丢指令可接受）。
 func (s *Session) Command(ctx context.Context, name, args string) error {
-	if s.isClosed() {
-		return ErrSessionClosed
-	}
 	if !builtinCommandNames[name] {
 		s.mu.Lock()
 		fn := s.commands[name]
@@ -64,14 +61,20 @@ func (s *Session) Command(ctx context.Context, name, args string) error {
 		}
 	}
 	msg := core.NewCommandMessage(name, args)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrSessionClosed
+	}
 	select {
 	case s.inbox <- msg:
+		s.pendingMeta = append(s.pendingMeta, inputMeta{ID: newInputID(), Source: "command"})
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	default:
 		return ErrQueueFull
 	}
-	return nil
 }
 
 // dispatchCommand 自定义命令执行器：注入 AgentLoop.RunOptions.CommandHandler

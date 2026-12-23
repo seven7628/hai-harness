@@ -53,6 +53,19 @@ export type DesktopApi = {
   pluginAppHostReply: (p: { id: number; reply: SurfaceCommandReply }) => void
   pluginAppEvent: (p: { pluginId: string; type: string; event: unknown }) => void
   stopBridge: () => Promise<{ ok: boolean }>
+  // 桌宠悬浮窗（Electron 主进程；旧主进程没有这些方法 → 可选调用）。
+  petToggle?: () => Promise<{ ok: boolean; open?: boolean; error?: string }>
+  petHide?: () => Promise<{ ok: boolean; open?: boolean; error?: string }>
+  petSetSize?: (p: { width: number; height: number }) => Promise<{ ok: boolean }>
+  petDragStart?: (p: { x: number; y: number }) => void
+  petDragMove?: (p: { x: number; y: number }) => void
+  petDragEnd?: () => void
+  petSetIgnoreMouse?: (ignore: boolean) => void
+  onPetVisibility?: (cb: (p: { visible: boolean }) => void) => () => void
+  // 实时语音传输所有权（主窗口/桌宠共用 voice.global，同一时刻只允许一个 WS 持有者）。
+  voiceClaimOwner?: () => Promise<{ ok: boolean; owner?: boolean; error?: string }>
+  voiceReleaseOwner?: () => Promise<{ ok: boolean }>
+  onVoiceOwnerLost?: (cb: () => void) => () => void
   settingsGet: () => Promise<AppSettings>
   settingsSet: (patch: Partial<AppSettings>) => Promise<{ ok: boolean; error?: string; settings?: AppSettings }>
   // 输入历史本地文件（~/.go-code/input-history.json；与 localStorage 镜像配合）

@@ -88,7 +88,12 @@ type UserInputsConsumed struct {
 	// Injected 这批输入是在**运行中**被消费的（AgentLoop 插话 Poll），不是一次新运行的开口
 	//（Session.Run 的 takeBatch）。同一个 run 里被插入的用户消息仍然属于这一轮：消费方
 	//（桌面端转录）据此不把它当成新的一轮 —— 否则一次运行会画出两个 Working 盒子。
-	Injected  bool      `json:"injected,omitempty"`
+	Injected bool `json:"injected,omitempty"`
+	// InputIds/TurnId/Sources 输入元数据（03 §7.1）：与 UserContents 逐条平行；
+	// 旧日志缺省为空，消费方按缺省回退。
+	InputIds  []string  `json:"input_ids,omitempty"`
+	TurnId    string    `json:"turn_id,omitempty"`
+	Sources   []string  `json:"sources,omitempty"`
 	Timestamp time.Time `json:"timestamp"`
 
 	EventType EventType `json:"event_type"`

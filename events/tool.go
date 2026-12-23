@@ -68,6 +68,31 @@ type ToolApprovalRequested struct {
 
 func (a *ToolApprovalRequested) Type() EventType { return a.EventType }
 
+// ToolApprovalResolved 审批收口事件（03 §7.1）：与 ToolApprovalRequested 成对，
+// 批准/拒绝/超时/取消都发一条，避免取消/超时后 UI 悬空审批卡。
+type ToolApprovalResolved struct {
+	RunId string `json:"run_id"` // 所属运行（事件自包含）
+	// AgentTaskId 子智能体身份（`task-xxx`）；空 = 主会话自己的事件。语义与理由见 events/agentlabel.go。
+	AgentTaskId string    `json:"agent_task_id,omitempty"`
+	Id          string    `json:"id"`       // 调用 id（与 ToolApprovalRequested 同键）
+	Name        string    `json:"name"`     // 工具名（便于消费方直接展示/审计）
+	Decision    string    `json:"decision"` // approved | denied | timeout | cancelled
+	Reason      string    `json:"reason,omitempty"`
+	Timestamp   time.Time `json:"timestamp"`
+
+	EventType EventType `json:"event_type"`
+}
+
+func (a *ToolApprovalResolved) Type() EventType { return a.EventType }
+
+// 审批决策取值（ToolApprovalResolved.Decision）。
+const (
+	ApprovalDecisionApproved  = "approved"
+	ApprovalDecisionDenied    = "denied"
+	ApprovalDecisionTimeout   = "timeout"
+	ApprovalDecisionCancelled = "cancelled"
+)
+
 // ToolStart 工具执行开始。
 type ToolStart struct {
 	RequestId string `json:"request_id,omitempty"` // 发起该调用的请求（事件自包含）

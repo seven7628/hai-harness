@@ -1,4 +1,4 @@
-import { app, BrowserWindow, WebContentsView, ipcMain, dialog, safeStorage, session, shell, net, clipboard, protocol, nativeTheme } from 'electron'
+import { app, BrowserWindow, WebContentsView, ipcMain, dialog, safeStorage, session, shell, net, clipboard, protocol, nativeTheme, screen } from 'electron'
 import { spawn, spawnSync, execFile, ChildProcessWithoutNullStreams } from 'child_process'
 import * as readline from 'readline'
 import * as path from 'path'
@@ -95,12 +95,85 @@ import {
 protocol.registerSchemesAsPrivileged([MEDIA_SCHEME_PRIVILEGES, SURFACE_SCHEME_PRIVILEGES, THUMB_SCHEME_PRIVILEGES])
 
 let mainWindow: BrowserWindow | null = null
+let petWindow: BrowserWindow | null = null
 let stopLibraryWatch: (() => void) | null = null
+
+let petDragState: { startX: number; startY: number; winX: number; winY: number; winW: number; winH: number } | null = null
+// 桌宠窗口发出的命令 id：command_response 只路由回桌宠，避免主窗口 store 把
+// 未知 id 的失败响应当成全局 bridgeError。
+const petCommandIDs = new Set<number>()
+// 桌宠窗口几何：紧凑态只放宠物图标，气泡/设置展开时以右下角为锚点向左上长。
+// 位置落在 <cfgDir>/pet-window.json（HAI_DATA_DIR 模式下随实例隔离），重启后回到原处。
+const PET_COMPACT_SIZE = { width: 168, height: 168 }
+const petBoundsFile = (): string => path.join(cfgDir(), 'pet-window.json')
+
+interface PetAnchor { right: number; bottom: number }
+
+function petCompactRect(anchor: PetAnchor): { x: number; y: number; width: number; height: number } {
+  return {
+    x: Math.round(anchor.right - PET_COMPACT_SIZE.width),
+    y: Math.round(anchor.bottom - PET_COMPACT_SIZE.height),
+    width: PET_COMPACT_SIZE.width,
+    height: PET_COMPACT_SIZE.height,
+  }
+}
+
+// 当前右下角锚点。展开/收起都从锚点换算左上角，绝不从 getBounds() 反推：
+// 快速连续切换尺寸时（气泡/设置开合），macOS 的 setBounds 与 getBounds 可能短暂不同步，
+// 反推会把「展开后的左上角」当成紧凑态位置，宠物图标就永久漂移了。
+let petAnchor: PetAnchor | null = null
+
+function loadPetAnchor(): PetAnchor | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(petBoundsFile(), 'utf8')) as {
+      right?: unknown; bottom?: unknown; x?: unknown; y?: unknown
+    }
+    let right = Number(raw.right)
+    let bottom = Number(raw.bottom)
+    if (!Number.isFinite(right) || !Number.isFinite(bottom)) {
+      // 旧版本存的是当前窗口左上角（拖拽时可能是展开态）——按紧凑尺寸换算成右下角锚点。
+      const x = Number(raw.x)
+      const y = Number(raw.y)
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+      right = x + PET_COMPACT_SIZE.width
+      bottom = y + PET_COMPACT_SIZE.height
+    }
+    const rect = petCompactRect({ right, bottom })
+    // 至少有一个显示器的可用区域能接住紧凑窗口（避免拔掉外接屏后桌宠永久消失）。
+    const displays = screen.getAllDisplays()
+    const visible = displays.some((d) => {
+      const a = d.workArea
+      return rect.x >= a.x - 40 && rect.x <= a.x + a.width - 40 &&
+        rect.y >= a.y - 40 && rect.y <= a.y + a.height - 40
+    })
+    return visible ? { right: Math.round(right), bottom: Math.round(bottom) } : null
+  } catch {
+    return null
+  }
+}
+
+// 持久化右下角锚点（而非当前窗口左上角）：拖拽可能发生在气泡/设置展开态，
+// 存左上角会让重启后的紧凑窗口按展开尺寸偏移几百像素。
+function savePetBounds(): void {
+  if (!petWindow || petWindow.isDestroyed()) return
+  try {
+    const b = petWindow.getBounds()
+    const anchor = petAnchor ?? { right: b.x + b.width, bottom: b.y + b.height }
+    fs.mkdirSync(path.dirname(petBoundsFile()), { recursive: true })
+    fs.writeFileSync(petBoundsFile(), JSON.stringify({
+      right: Math.round(anchor.right),
+      bottom: Math.round(anchor.bottom),
+    }))
+  } catch {
+    /* 位置持久化失败不影响桌宠使用 */
+  }
+}
 
 // sendToRenderer：所有 webContents.send 的唯一出口（见 renderer-send.ts 的取舍说明）。
 // 传 getter 而不是实例：主窗口会在关闭/重开时重建。
 const rendererSender = createRendererSender(() => mainWindow)
 const sendToRenderer = rendererSender.send
+const petSender = createRendererSender(() => petWindow)
 let bridge: ChildProcessWithoutNullStreams | null = null
 
 // —— bridge 生命周期闸门（2026-11-14 首版，2026-11-15 补 'idle'）——
@@ -490,6 +563,8 @@ const cfgDir = () => MULTI_DATA_DIR
   : path.join(os.homedir(), '.go-code')
 const SETTINGS_FILE = () => path.join(cfgDir(), 'settings.json')
 const KEYS_FILE = () => path.join(cfgDir(), 'keys.json')
+// keys.json 的语音密钥槽（TTS/ASR）；与 provider 共用 safeStorage 加密与 0600 纪律。
+const SPEECH_KEY_SLOT = 'voice_speech'
 
 interface OpenAICompatCapabilities {
   minimal?: boolean
@@ -579,6 +654,14 @@ interface AppSettings {
   permissions?: PermissionsSettings // Computer Use 已授权 App（空 = 全部拒绝）
   agent?: AgentRuntimeSettings // Agent 运行时设置（提醒阈值 + 压缩阈值 + 子 agent 并发槽上限）
   stt?: STTSettings // 语音输入（话筒）配置；配置齐全才显示话筒
+  voice?: {
+    enabled?: boolean
+    mode?: string
+    barge_in?: boolean
+    endpointing?: Record<string, unknown>
+    asr?: Record<string, unknown>
+    speech?: Record<string, unknown>
+  } // 语音输出（P1 text_speech / P2 realtime_voice）配置
   editor?: boolean // 内嵌编辑器回滚开关（PR-05b）；缺省 = 开启
 }
 
@@ -635,6 +718,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   sandbox: { mode: 'seatbelt', sensitive_paths: [] }, // 命令沙箱默认开启（2026-08-16 用户决策）
   permissions: { computer_approved_apps: [] }, // Computer Use 已授权 App 空 = 全部拒绝（安全默认）
   stt: { enabled: false }, // 语音输入默认关闭（配置 base_url/model/api_key 后开启）
+  voice: { enabled: false, mode: 'text_only' }, // 语音输出默认关闭（P1 text_speech）
   editor: true, // 内嵌编辑器（PR-05b）默认开启；设 false = 隐藏所有「编辑」入口（回滚用）
 }
 
@@ -937,6 +1021,25 @@ function legacyPlainKey(provider: string): string {
   }
 }
 
+function pushSpeechKey(): string {
+  return keyStoreGetKey(keyStoreArgs(), SPEECH_KEY_SLOT)
+}
+
+// speech_config_set 里的 api_key 落 keys.json（不落 settings.json/日志/事件）。
+// 返回 false 仅表示写盘失败；key 仍会随命令进入 bridge 内存（本次可用）。
+function persistSpeechKeyFromCommand(cmd: unknown): void {
+  if (!cmd || typeof cmd !== 'object') return
+  const c = cmd as { type?: unknown; payload?: unknown }
+  if (c.type !== 'speech_config_set') return
+  if (!c.payload || typeof c.payload !== 'object') return
+  const p = c.payload as Record<string, unknown>
+  if (typeof p.api_key !== 'string') return
+  const key = p.api_key.trim()
+  if (!key) return
+  const r = keyStoreSetKey(keyStoreArgs(), SPEECH_KEY_SLOT, key)
+  if (!r.ok) console.error(`[keys] 保存语音密钥失败：${r.error}`)
+}
+
 /** 某 provider 的明文 key：keys.json 优先，迁移未完成时回退 settings 遗留明文（保证可用）。 */
 function providerKeyOf(provider: string): string {
   if (!isValidProviderName(provider)) return ''
@@ -1034,7 +1137,9 @@ function createWindow(): void {
   // 策略抽到 permission-policy.ts（纯函数 → 毫秒级单测；含权限名漂移的实测依据）。
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
     const isMain = webContents === mainWindow?.webContents
-    if (isMain && isMainWindowPermissionAllowed(permission)) {
+    const isPet = webContents === petWindow?.webContents
+    const allowed = isMain ? isMainWindowPermissionAllowed(permission) : isPet && permission === 'media'
+    if (allowed) {
       callback(true)
     } else {
       callback(false)
@@ -1131,11 +1236,98 @@ function createWindow(): void {
     closeAllPluginApps()
     setPluginAppWindow(null)
     mainWindow = null
+    if (process.platform !== 'darwin' && petWindow && !petWindow.isDestroyed()) petWindow.close()
   })
   // M0：窗口尺寸变化时按右侧区域自动重排内嵌视图（渲染进程手动定位后不再覆盖）
   mainWindow.on('resize', () => {
     reflowEmbed()
   })
+}
+
+// 桌宠窗口：无边框透明置顶悬浮窗，加载同一 renderer 的 ?pet=1 入口（PetApp）。
+// 与主窗口共用 preload 的桥接能力，但事件只接收主进程筛选后的 voice_event 与
+// 自己发出的 command_response（见 spawnBridge 的转发逻辑）。
+function createPetWindow(): BrowserWindow {
+  if (petWindow && !petWindow.isDestroyed()) return petWindow
+  const { workArea } = screen.getPrimaryDisplay()
+  const width = PET_COMPACT_SIZE.width
+  const height = PET_COMPACT_SIZE.height
+  const saved = loadPetAnchor()
+  const x = saved
+    ? Math.min(Math.max(workArea.x, saved.right - width), workArea.x + workArea.width - width)
+    : Math.max(workArea.x, workArea.x + workArea.width - width - 24)
+  const y = saved
+    ? Math.min(Math.max(workArea.y, saved.bottom - height), workArea.y + workArea.height - height)
+    : Math.max(workArea.y, workArea.y + workArea.height - height - 24)
+  petAnchor = { right: x + width, bottom: y + height }
+  const win = new BrowserWindow({
+    width,
+    height,
+    x,
+    y,
+    show: false,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    hasShadow: false,
+    resizable: false,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  })
+  petWindow = win
+  win.setAlwaysOnTop(true, 'floating')
+  if (process.platform === 'darwin') win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+    return { action: 'deny' }
+  })
+  // 与主窗口同一道 will-navigate 兜底：桌宠也挂着完整 preload，不能被导航到任意源。
+  const baseUrl = devUrl() || pathToFileURL(path.join(APP_ROOT, 'dist', 'index.html')).href
+  const normPetUrl = (u: string): string => {
+    const noHash = u.split('#')[0]
+    const q = noHash.indexOf('?')
+    const pathPart = (q >= 0 ? noHash.slice(0, q) : noHash).replace(/\/+$/, '')
+    return q >= 0 ? `${pathPart}${noHash.slice(q)}` : pathPart
+  }
+  win.webContents.on('will-navigate', (e, target) => {
+    const t = normPetUrl(target)
+    const base = normPetUrl(baseUrl)
+    if (t === base || t === `${base}?pet=1` || t === `${base}&pet=1`) return
+    e.preventDefault()
+    if (/^https?:\/\//i.test(target)) void shell.openExternal(target)
+  })
+  const url = devUrl()
+  if (url) {
+    const sep = url.includes('?') ? '&' : '?'
+    void win.loadURL(`${url}${sep}pet=1`)
+  } else {
+    void win.loadFile(path.join(APP_ROOT, 'dist', 'index.html'), { query: { pet: '1' } })
+  }
+  const notifyVisibility = (visible: boolean): void => {
+    petSender.send('pet:visibility', { visible })
+  }
+  win.on('show', () => notifyVisibility(true))
+  win.on('hide', () => notifyVisibility(false))
+  win.once('ready-to-show', () => {
+    if (!win.isDestroyed()) win.show()
+  })
+  win.webContents.on('did-finish-load', () => {
+    notifyVisibility(win.isVisible())
+  })
+  win.on('closed', () => {
+    if (petWindow === win) petWindow = null
+  })
+  return win
 }
 
 // 若 bridge 二进制缺失，dev 阶段自动 go build
@@ -1240,10 +1432,13 @@ function spawnBridge(bin: string): boolean {
   }
   const flush = () => {
     if (pending.length === 0) return
+    const batch = pending.splice(0)
+    // 桌宠窗口只消费 voice_event；其余会话事实继续只投主窗口。
+    const voiceLines = batch.filter((l) => l.includes('"event_type":"voice_event"'))
+    if (voiceLines.length > 0) petSender.send('bridge:event', { lines: voiceLines })
     // 送不到（窗口不在/已销毁）就丢弃这一批：与原逐行行为一致，防缓冲泄漏。
     // 这里在 16ms 定时器里执行，抛异常会变成 uncaughtException —— 统一走 sendToRenderer。
-    if (sendToRenderer('bridge:event', { lines: pending.splice(0) })) return
-    pending.length = 0
+    sendToRenderer('bridge:event', { lines: batch })
   }
   const scheduleFlush = () => {
     if (flushTimer) return // 同一批已有一枚定时器，不重置（避免无限推迟）
@@ -1256,7 +1451,9 @@ function spawnBridge(bin: string): boolean {
   const rl = readline.createInterface({ input: bridge.stdout })
   rl.on('line', (line) => {
     const t = line.trim()
-    if (!t || !mainWindow) return
+    // 主窗口关闭后（macOS 桌宠仍活着）bridge 事件仍必须路由到桌宠：
+    // 不能因为 mainWindow=null 就丢弃整条流。sendToRenderer 自己会安全丢弃。
+    if (!t) return
     // 手机端请求「在电脑上选目录」：主进程弹选择器 → 回填 workspace_pick_result。
     // 不回给渲染进程：结果由 bridge 广播 workspace_picked，桌面左栏走常规刷新。
     if (t.includes('"event_type":"workspace_pick_request"')) {
@@ -1357,6 +1554,9 @@ function spawnBridge(bin: string): boolean {
         pendingBridgeRequests.delete(response.id)
         clearTimeout(request.timer)
         request.resolve(response)
+      } else if (response?.id != null && petCommandIDs.has(response.id)) {
+        petCommandIDs.delete(response.id)
+        petSender.send('bridge:event', t)
       } else {
         sendToRenderer('bridge:event', t)
       }
@@ -1397,6 +1597,7 @@ function spawnBridge(bin: string): boolean {
     // 退出时窗口常在拆除中（webContents 已销毁）：此前 if (mainWindow) 挡不住 destroyed，
     // send 直接抛在 exit 回调里。统一走判空通道。
     sendToRenderer('bridge:exit', { code, err: err.slice(-4000) })
+    petSender.send('bridge:exit', { code, err: err.slice(-4000) })
   })
   void pushProviderKeys()
   return true
@@ -1426,6 +1627,11 @@ async function pushProviderKeys(): Promise<void> {
       if (r.ok) pushed++
     }
     if (pushed > 0) console.log(`[keys] 已向 bridge 注入 ${pushed} 个 provider 的 key`)
+    const speechKey = pushSpeechKey()
+    if (speechKey) {
+      const r = await sendBridgeRequest('speech_config_set', { api_key: speechKey })
+      if (r.ok) console.log('[keys] 已向 bridge 注入语音密钥')
+    }
   } catch (e) {
     console.error('[keys] provider key 预热失败（不影响启动，切 provider 时会再注入）', e)
   }
@@ -1438,6 +1644,7 @@ async function pushProviderKeys(): Promise<void> {
 //   · payload 已带 api_key（用户输入 / 显式空串清 key）一律不覆盖。
 // key 只进 stdin，**不进日志/错误消息**（这里也不打印 cmd）。
 function sendCommand(cmd: unknown): { ok: boolean; error?: string } {
+  persistSpeechKeyFromCommand(cmd)
   if (!bridge || bridge.killed) {
     // bridge 还没就绪（'idle' 还没起过 / 'starting' 正在 spawn）⇒ **排队**，
     // 别把前端推进永久错误态（老实现回「bridge 未运行」⇒ 前端 latch 成
@@ -1481,6 +1688,7 @@ function dropBridgeBootQueue(reason: string): void {
   if (bridgeBootQueue.length === 0) return
   const dropped = bridgeBootQueue.splice(0)
   const lines: string[] = []
+  const petLines: string[] = []
   for (const raw of dropped) {
     let id: number | undefined
     let workspace: string | undefined
@@ -1493,16 +1701,17 @@ function dropBridgeBootQueue(reason: string): void {
       /* 解析不了就当没有 id（渲染层按内容分流，缺 id 不会误结算别的命令） */
     }
     if (id === undefined) continue
-    lines.push(
-      JSON.stringify({
-        event_type: 'command_response',
-        id,
-        ok: false,
-        error: reason,
-        ...(workspace ? { workspace } : {}),
-      }),
-    )
+    const line = JSON.stringify({
+      event_type: 'command_response',
+      id,
+      ok: false,
+      error: reason,
+      ...(workspace ? { workspace } : {}),
+    })
+    if (petCommandIDs.delete(id)) petLines.push(line)
+    else lines.push(line)
   }
+  if (petLines.length > 0) petSender.send('bridge:event', { lines: petLines })
   if (lines.length > 0) sendToRenderer('bridge:event', { lines })
 }
 
@@ -1838,7 +2047,125 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
     }
     return { ok: true }
   })
-  ipcMain.handle('bridge:command', (_e, cmd: unknown) => sendCommand(cmd))
+  ipcMain.handle('bridge:command', (e, cmd: unknown) => {
+    if (petWindow && !petWindow.isDestroyed() && e.sender === petWindow.webContents) {
+      const id = (cmd && typeof cmd === 'object') ? (cmd as { id?: unknown }).id : undefined
+      if (typeof id === 'number' && Number.isFinite(id)) {
+        petCommandIDs.add(id)
+        if (petCommandIDs.size > 2048) {
+          const oldest = petCommandIDs.values().next().value
+          if (typeof oldest === 'number') petCommandIDs.delete(oldest)
+        }
+      }
+    }
+    return sendCommand(cmd)
+  })
+  // —— 实时语音传输所有权 ——
+  // 主窗口与桌宠共用 voice.global：同一时刻只允许一个窗口持有 WS/麦克风。
+  // 新持有者 claim 时旧持有者收到 voice:owner-lost 并停采集/关 WS（不关 bridge 会话）。
+  let voiceOwnerWC: Electron.WebContents | null = null
+  const claimVoiceOwner = (e: Electron.IpcMainInvokeEvent): { ok: boolean; owner?: boolean; error?: string } => {
+    const isMain = isTrustedIpcSender(e)
+    const isPet = Boolean(petWindow && !petWindow.isDestroyed() && e.sender === petWindow.webContents)
+    if (!isMain && !isPet) return { ok: false, owner: false, error: '不受信任的调用来源' }
+    const prev = voiceOwnerWC
+    if (prev && prev !== e.sender && !prev.isDestroyed()) {
+      try { prev.send('voice:owner-lost') } catch { /* 窗口已销毁 */ }
+    }
+    voiceOwnerWC = e.sender
+    e.sender.once('destroyed', () => {
+      if (voiceOwnerWC === e.sender) voiceOwnerWC = null
+    })
+    return { ok: true, owner: true }
+  }
+  ipcMain.handle('voice:claim-owner', (e) => claimVoiceOwner(e))
+  ipcMain.handle('voice:release-owner', (e) => {
+    if (voiceOwnerWC === e.sender) voiceOwnerWC = null
+    return { ok: true }
+  })
+  // —— 桌宠窗口控制 ——
+  const isTrustedPetCaller = (e: Electron.IpcMainInvokeEvent): boolean =>
+    isTrustedIpcSender(e) || Boolean(petWindow && !petWindow.isDestroyed() && e.sender === petWindow.webContents)
+  ipcMain.handle('pet:hide', (e) => {
+    if (!isTrustedPetCaller(e)) return { ok: false, error: '不受信任的调用来源' }
+    if (petWindow && !petWindow.isDestroyed()) petWindow.hide()
+    return { ok: true, open: false }
+  })
+  ipcMain.handle('pet:toggle', (e) => {
+    if (!isTrustedPetCaller(e)) return { ok: false, error: '不受信任的调用来源' }
+    const win = createPetWindow()
+    if (win.isVisible()) {
+      win.hide()
+      return { ok: true, open: false }
+    }
+    win.show()
+    return { ok: true, open: true }
+  })
+  ipcMain.handle('pet:set-size', (e, raw: unknown) => {
+    if (!petWindow || petWindow.isDestroyed() || e.sender !== petWindow.webContents) return { ok: false }
+    const r = (raw && typeof raw === 'object') ? raw as { width?: unknown; height?: unknown } : {}
+    const w = Math.max(120, Math.min(460, Math.round(Number(r.width) || PET_COMPACT_SIZE.width)))
+    const h = Math.max(120, Math.min(700, Math.round(Number(r.height) || PET_COMPACT_SIZE.height)))
+    if (!petAnchor) {
+      const b = petWindow.getBounds()
+      petAnchor = { right: b.x + b.width, bottom: b.y + b.height }
+    }
+    const anchor = petAnchor
+    const area = screen.getDisplayNearestPoint({
+      x: Math.round(anchor.right - 1),
+      y: Math.round(anchor.bottom - 1),
+    }).workArea
+    // 以右下角为锚点展开/收起（气泡/设置面板变大时向左上长，宠物图标位置不跳）。
+    let x = Math.round(anchor.right - w)
+    let y = Math.round(anchor.bottom - h)
+    x = Math.min(Math.max(area.x, x), area.x + area.width - w)
+    y = Math.min(Math.max(area.y, y), area.y + area.height - h)
+    petWindow.setBounds({ x, y, width: w, height: h })
+    savePetBounds()
+    return { ok: true }
+  })
+  // 透明区域点击穿透：渲染层按指针是否落在宠物/气泡/设置上切换；forward 让鼠标移动仍能回调。
+  // 不支持 forward 的平台一旦 ignore=true 就再也收不到 mousemove（桌宠永久点不到）——
+  // 因此只在确认支持 forward 的桌面平台启用点击穿透，其余平台保持可交互。
+  const petForwardSupported = process.platform === 'darwin' || process.platform === 'win32'
+  ipcMain.on('pet:set-ignore-mouse', (e, ignore: unknown) => {
+    if (!petWindow || petWindow.isDestroyed() || e.sender !== petWindow.webContents) return
+    if (ignore === true && !petForwardSupported) return
+    try {
+      petWindow.setIgnoreMouseEvents(ignore === true, { forward: true })
+    } catch {
+      /* forward 不可用：保持当前可交互状态，绝不做不可恢复的无 forward 忽略 */
+    }
+  })
+  ipcMain.on('pet:drag-start', (e, raw: unknown) => {
+    if (!petWindow || petWindow.isDestroyed() || e.sender !== petWindow.webContents) return
+    const r = (raw && typeof raw === 'object') ? raw as { x?: unknown; y?: unknown } : {}
+    const b = petWindow.getBounds()
+    petDragState = {
+      startX: Number(r.x) || 0,
+      startY: Number(r.y) || 0,
+      winX: b.x,
+      winY: b.y,
+      winW: b.width,
+      winH: b.height,
+    }
+  })
+  ipcMain.on('pet:drag-move', (e, raw: unknown) => {
+    if (!petWindow || petWindow.isDestroyed() || e.sender !== petWindow.webContents || !petDragState) return
+    const r = (raw && typeof raw === 'object') ? raw as { x?: unknown; y?: unknown } : {}
+    const dx = (Number(r.x) || 0) - petDragState.startX
+    const dy = (Number(r.y) || 0) - petDragState.startY
+    const nx = Math.round(petDragState.winX + dx)
+    const ny = Math.round(petDragState.winY + dy)
+    petWindow.setPosition(nx, ny)
+    petAnchor = { right: nx + petDragState.winW, bottom: ny + petDragState.winH }
+  })
+  ipcMain.on('pet:drag-end', (e) => {
+    if (petWindow && !petWindow.isDestroyed() && e.sender === petWindow.webContents) {
+      petDragState = null
+      savePetBounds()
+    }
+  })
   ipcMain.handle('bridge:stop', () => {
     stopBridge()
     return { ok: true }
@@ -2663,6 +2990,7 @@ app.whenReady().then(() => {
   configureSurfaceRoot(path.join(cfgDir(), 'surfaces'))
   registerSurfaceProtocol()
   createWindow()
+  createPetWindow()
   startMemPressureWatch()
   installThumbProtocol(openArtifactHome())
   const platformHome = openArtifactHome()
@@ -2689,7 +3017,7 @@ app.whenReady().then(() => {
   // 产品已没有需要屏幕录制的功能 —— 不要再在启动路径触碰它。将来真需要截图时，再在
   // 用户触发截图的那一刻请求权限。
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    if (!mainWindow || mainWindow.isDestroyed()) createWindow()
   })
 })
 app.on('window-all-closed', () => {

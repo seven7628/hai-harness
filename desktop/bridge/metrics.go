@@ -208,15 +208,17 @@ type MetricsEntry struct {
 	Model     string
 	Usage     core.Usage
 	// Kind 行类型（2026-09-23）：call = 成功调用（llm_end / compress_end）；
-	// attempt_failed = 失败尝试（llm_error，Usage 可能为零 = 上游没回用量）。
+	// attempt_failed = 失败尝试（llm_error，Usage 可能为零 = 上游没回用量）；
+	// attempt_aborted = 取消的 Response（llm_cancelled；不计 FailedAttempts/failed）。
 	// 空 = call（旧行兼容）。用途：调用数与「重试浪费」分开统计，不互相污染。
 	Kind string `json:"Kind,omitempty"`
 }
 
 // MetricsEntry.Kind 取值。
 const (
-	MetricsKindCall          = "call"
-	MetricsKindAttemptFailed = "attempt_failed"
+	MetricsKindCall           = "call"
+	MetricsKindAttemptFailed  = "attempt_failed"
+	MetricsKindAttemptAborted = "attempt_aborted"
 )
 
 // MetricsQuery 聚合查询。From/To nil = 全部；Workspace 空 = 全局（跨项目）。
@@ -305,6 +307,9 @@ type MetricsStats struct {
 	// 与成功调用（call）分开统计 —— 调用数看 call，重试浪费看 RetryCostUsd。
 	FailedAttempts int64   // 失败尝试次数（含拿不到用量的：上游未回 usage 也计数）
 	RetryCostUsd   float64 // 失败尝试的已产生成本（USD；上游已计费的那部分）
+	// 取消（2026-12，03 §7.1）：以 llm_cancelled 为 Response 取消终态单列，不计失败。
+	AbortedAttempts int64   // 取消的 Response 数（attempt_aborted 行）
+	AbortedCostUsd  float64 // 取消前已产生成本（USD）
 }
 
 // MetricsReport 聚合报告：总合计 + 全局统计 + 四组维度（每日 / 每日×模型 / 分模型 / 分项目）。
@@ -418,6 +423,10 @@ func (s *FileMetricsStore) Aggregate(q MetricsQuery) (MetricsReport, error) {
 		if e.Kind == MetricsKindAttemptFailed {
 			stats.FailedAttempts++
 			stats.RetryCostUsd += cost
+		}
+		if e.Kind == MetricsKindAttemptAborted {
+			stats.AbortedAttempts++
+			stats.AbortedCostUsd += cost
 		}
 		// 有价性三分桶（2026-09-23）：Source 为空 = 旧行（字段尚未落盘）→ unknown，
 		// 既不冒充「有价」也不污染「无价」分母。**只有真的产生用量的行**才进桶 ——

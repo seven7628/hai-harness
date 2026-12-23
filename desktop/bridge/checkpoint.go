@@ -648,7 +648,7 @@ func (bs *bridgeSession) observe(e events.Event) {
 // 后台结果交付改变 SDK state 也提交）。
 func commitBoundary(e events.Event) bool {
 	switch e.(type) {
-	case *events.LLMEnd, *events.ToolResponse, *events.TaskEnd,
+	case *events.LLMEnd, *events.LLMCancelled, *events.ToolResponse, *events.TaskEnd,
 		*events.TaskResultDelivered, *events.AgentEnd, *events.CompressEnd,
 		*events.CommandResult, *events.SessionRunError, *events.SessionClosed,
 		*events.UserInputsConsumed:
@@ -746,6 +746,9 @@ func parseLegacyEvent(line string) (events.Event, error) {
 	case events.LLMErrorType:
 		var e events.LLMError
 		return &e, json.Unmarshal([]byte(line), &e)
+	case events.LLMCancelledType:
+		var e events.LLMCancelled
+		return &e, json.Unmarshal([]byte(line), &e)
 	case events.ContentChunkType:
 		var e events.ContentChunk
 		return &e, json.Unmarshal([]byte(line), &e)
@@ -760,6 +763,9 @@ func parseLegacyEvent(line string) (events.Event, error) {
 		return &e, json.Unmarshal([]byte(line), &e)
 	case events.ToolApprovalType:
 		var e events.ToolApprovalRequested
+		return &e, json.Unmarshal([]byte(line), &e)
+	case events.ToolApprovalResolvedType:
+		var e events.ToolApprovalResolved
 		return &e, json.Unmarshal([]byte(line), &e)
 	case events.TaskStartedType:
 		var e events.TaskStarted
@@ -793,6 +799,9 @@ func parseLegacyEvent(line string) (events.Event, error) {
 		return &e, json.Unmarshal([]byte(line), &e)
 	case events.ToolHookWarningType:
 		var e events.ToolHookWarning
+		return &e, json.Unmarshal([]byte(line), &e)
+	case events.VoiceEventType:
+		var e events.VoiceEvent
 		return &e, json.Unmarshal([]byte(line), &e)
 	case events.HookRunStartType:
 		var e events.HookRunStart

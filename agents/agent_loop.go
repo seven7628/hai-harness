@@ -536,6 +536,11 @@ type AgentContext struct {
 	cancel  context.CancelFunc
 	aborted atomic.Bool
 
+	// 取消归因/范围（AbortWithReason 写入；零值 = 旧 Abort()/旧日志）。
+	cancelMu     sync.Mutex
+	cancelReason string
+	cancelScope  string
+
 	// toolAborted 本次运行是否**死在工具执行中间**（工具批在跑时 ctx 被取消：
 	// abort / Shutdown / 父取消）。会话用它给 session_closed 记账（设计 v2 的
 	// 「1 abandoned mid-tool」）——「被打断在思考阶段」不算这一类，两者对用户
@@ -641,10 +646,34 @@ func (ac *AgentContext) emit(ev events.Event) {
 	ac.Handler(ac.ctx, ev)
 }
 
-// Abort 中断当前轮后退出。
+// Abort 中断当前轮后退出（兼容入口：等价于 AbortWithReason(other, llm_only)）。
 func (ac *AgentContext) Abort() {
+	ac.AbortWithReason(events.CancelReasonOther, events.CancelScopeLLMOnly)
+}
+
+// AbortWithReason 带归因/范围的中断（Voice barge-in / 用户停止 / 会话关闭 / 父取消）。
+// 归因只记录事实，不改变取消语义：aborted=true + cancel ctx；AgentEnd 携带 cancel_reason/
+// cancel_scope，llm_cancelled.reason 同步使用该归因。
+func (ac *AgentContext) AbortWithReason(reason, scope string) {
+	if reason == "" {
+		reason = events.CancelReasonOther
+	}
+	if scope == "" {
+		scope = events.CancelScopeLLMOnly
+	}
+	ac.cancelMu.Lock()
+	ac.cancelReason = reason
+	ac.cancelScope = scope
+	ac.cancelMu.Unlock()
 	ac.aborted.Store(true)
 	ac.cancel()
+}
+
+// CancelInfo 返回最近一次取消的归因/范围（空 = 从未 AbortWithReason/Abort）。
+func (ac *AgentContext) CancelInfo() (reason, scope string) {
+	ac.cancelMu.Lock()
+	defer ac.cancelMu.Unlock()
+	return ac.cancelReason, ac.cancelScope
 }
 
 // Cancel 立即取消整次运行。
@@ -939,6 +968,11 @@ type RunOptions struct {
 	// 空 = 同步运行 / 非后台任务。
 	TaskId string
 
+	// InputIds/TurnId 本批输入的精确关联（03 §7.1）：Session.Run 从 takeBatch 的输入元数据
+	// 带入，AgentStart 原样透传；空 = 旧调用方/无语音元数据。
+	InputIds []string
+	TurnId   string
+
 	// ParentTaskId 发起方**后台任务** id（子→孙派发时 = 发起方子智能体的 task_id；
 	// SubAgent 工具从 ToolContext.TaskId 注入）。随 AgentStart 下发，卡片从运行事件就能
 	// 拿到归属，不依赖 task_started 占位卡还在不在窗口里。空 = 主 Agent 直派 / 同步子运行。
@@ -1191,6 +1225,8 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 		Model:        a.currentModel(),
 		// ContextWindow 上报（问题六）：前端占比分母单一事实源（1M 热切换后本地表滞后）
 		ContextWindow: a.currentContextWindow(),
+		InputIds:      append([]string(nil), opts.InputIds...),
+		TurnId:        opts.TurnId,
 		Timestamp:     time.Now(),
 		EventType:     events.AgentStartType,
 	})
@@ -1465,7 +1501,14 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 
 		allToolCalls = append(allToolCalls, round.toolCalls...)
 		results, err := a.runTools(ac, opts, round.toolCalls)
-		if err != nil || results == nil {
+		if err != nil {
+			// R2：工具批/审批等待因 ctx 取消或 approver 关闭返回 err 时，必须落到 ac.Err，
+			// 否则 RunStream 以 stop 收尾（Session 还会误记 consumed）。abort 路径的
+			// FinishReason 仍由 ac.IsAborted() 优先判为 abort（非失败）。
+			ac.Err = err
+			break
+		}
+		if results == nil {
 			break
 		}
 		// LLM 轮已经计数；工具执行结束后仅处理成功 write/edit 的清零。
@@ -1541,6 +1584,7 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 	endReason := core.FinishReasonStop
 	errMsg := ""
 	errKind := ""
+	cancelReason, cancelScope := ac.CancelInfo()
 	switch {
 	case ac.IsAborted():
 		endReason = core.FinishReasonAbort // 主动打断（如用户插话中断），非失败
@@ -1555,6 +1599,9 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 		// 达到轮数护栏被截断：任务未完成、无最终答复，须以 distinct reason 暴露，
 		// 否则 UI 会误判为自然 stop「完成」——用户只能靠再次输入「继续」续跑。
 		endReason = core.FinishReasonMaxIterations
+	}
+	if endReason != core.FinishReasonAbort {
+		cancelReason, cancelScope = "", ""
 	}
 	usage := ac.Usage
 	ac.FinalResponse = lastContent
@@ -1616,6 +1663,8 @@ func (a *AgentLoop) RunStream(ctx context.Context, input []core.Message, handler
 		ParentRunId:        ac.ParentRunId,
 		Depth:              ac.Depth,
 		Model:              a.currentModel(),
+		CancelReason:       cancelReason,
+		CancelScope:        cancelScope,
 		Timestamp:          time.Now(),
 		DurationMS:         time.Since(startTime).Milliseconds(),
 		EventType:          events.AgentEndType,
@@ -1815,6 +1864,15 @@ func newRunID() string {
 	return hex.EncodeToString(b)
 }
 
+// newResponseID 生成一个逻辑 LLM 轮次锚（与 run_id 区分前缀，便于日志/语音侧辨认）。
+func newResponseID() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("resp_%d", time.Now().UnixNano())
+	}
+	return "resp_" + hex.EncodeToString(b)
+}
+
 // composeSystemPrompt 组装分层 system 提示词（单条消息，拼接序固定）：
 //
 //	层1a 行为契约 cfg.BaseSystemPrompt（SDK 拥有，默认 DefaultSystemPrompt，字节最稳定）
@@ -1936,6 +1994,20 @@ type roundResult struct {
 	// media 本轮产出的媒体块（本阶段只有图像）。**预览帧不进这里**——它们只走事件，
 	// 永不进上下文（与 ToolOutput 同一条纪律）。终态才 append，顺序保真。
 	media []core.Content
+	// responseId 逻辑 LLM 轮次锚（每轮一个，跨 provider attempt 稳定）；requestId 是
+	// 单次 attempt 的请求 id。P0：所有 llm_* 事件都带 response_id。
+	responseId string
+	// llmStarted/responseTerminal 响应终态不变量（03 §7.1）：LLMStart 发出后必须且只能
+	// 有 LLMEnd / 最终 LLMError / LLMCancelled 之一。llmStarted 由 translate 置位；
+	// 取消路径据此决定是否补发 LLMCancelled（避免给没有 start 的尝试发取消终态）。
+	llmStarted       bool
+	responseTerminal bool
+	// contentSeq/reasoningSeq Response 内增量序号（1 起；跨 attempt 连续）。
+	contentSeq   uint64
+	reasoningSeq uint64
+	// lastAttemptUsage 本次 attempt 失败时上游已产生的用量（PartialUsage）；取消时
+	// 写入 LLMCancelled.Usage（LLMError 同时保留一份给旧消费者，新消费者只计一次）。
+	lastAttemptUsage *core.Usage
 	// requestId 本次尝试的请求 id（provider 的 LLMStart 带来；首事件前就失败时为空）。
 	// 每个 attempt 重置一次：重试 = 新 request id，失败事件要归到**自己那次**。
 	requestId string
@@ -2017,13 +2089,19 @@ func (a *AgentLoop) streamWithRetry(ac *AgentContext, r *roundResult) error {
 	if maxAttempts <= 0 {
 		maxAttempts = 1
 	}
+	if r.responseId == "" {
+		r.responseId = newResponseID() // 逻辑轮次锚：跨 attempt 稳定
+	}
 	for attempt := 1; ; attempt++ {
 		// 中断守卫：abort 已请求则立即以 ctx 错误结束，不再发起/重试任何 LLM 调用。
 		// 保证客户端中断（Abort）立即生效 —— 不依赖 provider 对取消的感知时机。
+		// 若上一 attempt 已发过 LLMStart 但尚未终态（如退避等待中取消），补发 LLMCancelled。
 		if ac.IsAborted() {
+			a.emitLLMCancelledIfNeeded(ac, r, nil)
 			return ac.ctx.Err()
 		}
 		r.requestId = "" // 新 attempt：上一次的 request id 不能串到这次的失败事件上
+		r.lastAttemptUsage = nil
 		receivedEnd, err := a.streamOnce(ac, r)
 		// 校验契约：一轮调用必须收到 LLMEnd 事件，否则视为失败（防「假成功」）
 		if err == nil && !receivedEnd {
@@ -2045,7 +2123,7 @@ func (a *AgentLoop) streamWithRetry(ac *AgentContext, r *roundResult) error {
 		// 取消（用户中断/会话关闭）不算「partial 抑制重试」：那是用户/系统的动作，
 		// 文案走 llmErrorKind 的 aborted/canceled 分支，不能追加「宿主没重试」的说明。
 		partial := !errors.Is(err, context.Canceled) && !r.firstDeltaAt.IsZero()
-		willRetry := attempt < maxAttempts && retryable(err) && !partial
+		willRetry := attempt < maxAttempts && retryable(err) && !partial && !ac.IsAborted()
 
 		// 「一个事件都没等到」最多试 2 次（客户端类：连接/首事件失败重试一次就够）。
 		// FirstChunkTimeout 与 StreamStall 都算（后者在首事件前由 streamOnce 统一归因成前者，
@@ -2088,6 +2166,7 @@ func (a *AgentLoop) streamWithRetry(ac *AgentContext, r *roundResult) error {
 		if u, ok := provider.PartialUsage(err); ok {
 			ac.addUsage(u)
 			partialUsage = &u
+			r.lastAttemptUsage = &u
 		}
 		// 文案：partial 时把「为什么不自动重试」说清楚（否则用户只看到上游原文，
 		// 以为宿主漏了重试）。这是宿主观察到的事实，不是对上游的归因。
@@ -2095,8 +2174,10 @@ func (a *AgentLoop) streamWithRetry(ac *AgentContext, r *roundResult) error {
 		if partial {
 			msg += "（重试会丢弃已生成内容，故未自动重试）"
 		}
+		cancelErr := errors.Is(err, context.Canceled) || ac.IsAborted()
 		ac.emit(&events.LLMError{
 			RunId:         ac.RunId,
+			ResponseId:    r.responseId, // 逻辑轮次锚（跨 attempt 稳定）
 			Model:         a.currentModel(),
 			RequestId:     r.requestId, // 失败 attempt 的请求 id（空 = 首事件前就失败）
 			Message:       msg,
@@ -2110,16 +2191,55 @@ func (a *AgentLoop) streamWithRetry(ac *AgentContext, r *roundResult) error {
 			Timestamp:     time.Now(),
 			EventType:     events.LLMErrorType,
 		})
+		if cancelErr {
+			// 取消时 Response 终态是 LLMCancelled（LLMError 仅 attempt 级记录）。
+			// 已产出内容/用量随 LLMCancelled 携带；未发过 LLMStart 时无 Response 终态可补。
+			a.emitLLMCancelledIfNeeded(ac, r, partialUsage)
+		}
 		if !willRetry {
+			r.responseTerminal = true
 			return err
 		}
 		// ctx 感知的退避等待：等待中取消 = 本轮以 ctx 错误结束（与 provider 层语义一致）
 		select {
 		case <-time.After(delay):
 		case <-ac.ctx.Done():
+			a.emitLLMCancelledIfNeeded(ac, r, nil)
 			return ac.ctx.Err()
 		}
 	}
+}
+
+// emitLLMCancelledIfNeeded 在取消路径补发 Response 级取消终态（03 §7.1）。
+// 只有已发过 LLMStart 且尚未收到 Response 终态时才发；LLMError{aborted/canceled}
+// 仍是 attempt 级记录。Content/Reasoning 取本轮流式累计的 partial 全文；usage 只传
+// 本次取消 attempt 的 partial usage（前序失败 attempt 的用量已在各自 LLMError 记账，
+// 不重复）。
+func (a *AgentLoop) emitLLMCancelledIfNeeded(ac *AgentContext, r *roundResult, usage *core.Usage) {
+	if r == nil || !r.llmStarted || r.responseTerminal {
+		return
+	}
+	reason, _ := ac.CancelInfo()
+	if reason == "" {
+		reason = events.CancelReasonOther
+	}
+	var up *core.Usage
+	if usage != nil {
+		u := *usage
+		up = &u
+	}
+	ac.emit(&events.LLMCancelled{
+		RunId:      ac.RunId,
+		RequestId:  r.requestId,
+		ResponseId: r.responseId,
+		Reason:     reason,
+		Content:    r.content,
+		Reasoning:  r.reasoning,
+		Usage:      up,
+		Timestamp:  time.Now(),
+		EventType:  events.LLMCancelledType,
+	})
+	r.responseTerminal = true
 }
 
 // retryable 判断错误是否值得重试：用户取消与永久错误不重试。
@@ -2328,30 +2448,40 @@ func (a *AgentLoop) translate(ac *AgentContext, e provider.StreamEvent, received
 		}
 		r.requestId = ev.RequestId // 失败事件据此归轮（见 roundResult.requestId）
 		r.llmStartAt = ts          // 首字耗时的起点（与 firstDeltaAt 配对，见 LLMEnd.TTFTMs）
+		r.llmStarted = true
 		ac.emit(&events.LLMStart{
-			RunId:     ac.RunId, // 事件自包含：多并发 agent 归属
-			Model:     ev.Model,
-			RequestId: ev.RequestId,
-			Timestamp: ts,
-			EventType: events.LLMStartType,
+			RunId:      ac.RunId, // 事件自包含：多并发 agent 归属
+			ResponseId: r.responseId,
+			Model:      ev.Model,
+			RequestId:  ev.RequestId,
+			Timestamp:  ts,
+			EventType:  events.LLMStartType,
 		})
 	case provider.LLMContentDeltaEvent:
+		r.content += ev.Delta // 取消时作为 LLMCancelled.Content 的 partial 全文
+		r.contentSeq++
 		ac.emit(&events.ContentChunk{
-			RunId:     ac.RunId,
-			RequestId: ev.RequestId,
-			Index:     ev.Index,
-			Content:   ev.Delta,
-			EventType: events.ContentChunkType,
-			Timestamp: time.Now(),
+			RunId:      ac.RunId,
+			ResponseId: r.responseId,
+			Sequence:   r.contentSeq,
+			RequestId:  ev.RequestId,
+			Index:      ev.Index,
+			Content:    ev.Delta,
+			EventType:  events.ContentChunkType,
+			Timestamp:  time.Now(),
 		})
 	case provider.LLMReasoningDeltaEvent:
+		r.reasoning += ev.Delta // 取消时作为 LLMCancelled.Reasoning 的 partial 全文
+		r.reasoningSeq++
 		ac.emit(&events.ReasoningChunk{
-			RunId:     ac.RunId,
-			RequestId: ev.RequestId,
-			Index:     ev.Index,
-			Content:   ev.Delta,
-			EventType: events.ReasoningChunkType,
-			Timestamp: time.Now(),
+			RunId:      ac.RunId,
+			ResponseId: r.responseId,
+			Sequence:   r.reasoningSeq,
+			RequestId:  ev.RequestId,
+			Index:      ev.Index,
+			Content:    ev.Delta,
+			EventType:  events.ReasoningChunkType,
+			Timestamp:  time.Now(),
 		})
 	case provider.LLMMediaStartEvent:
 		ts := time.Now()
@@ -2416,6 +2546,7 @@ func (a *AgentLoop) translate(ac *AgentContext, e provider.StreamEvent, received
 		// 工具调用增量不逐条透传，由 LLMEnd 聚合后统一触发工具执行
 	case provider.LLMEndEvent:
 		*receivedEnd = true
+		r.responseTerminal = true
 		r.toolCalls = ev.ToolCalls
 		fr := ev.FinishReason
 		if fr == "" {
@@ -2445,6 +2576,7 @@ func (a *AgentLoop) translate(ac *AgentContext, e provider.StreamEvent, received
 		}
 		ac.emit(&events.LLMEnd{
 			RunId:        ac.RunId, // 事件自包含：用量按 run 归集
+			ResponseId:   r.responseId,
 			Content:      ev.Content,
 			Reasoning:    ev.Reasoning,
 			ToolCalls:    ev.ToolCalls,
