@@ -1,6 +1,7 @@
 package asr
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -64,7 +65,9 @@ func (p *MLXAudioProvider) Name() string { return "mlx_audio" }
 
 func (p *MLXAudioProvider) Capabilities() voice.ASRCapabilities {
 	return voice.ASRCapabilities{
-		Streaming:  false,
+		// 结果侧流式（stream=true → application/x-ndjson）。注意上传侧不是流式，
+		// 见 buildRequest 的说明。
+		Streaming:  true,
 		MaxAudioMs: p.cfg.MaxAudioMs,
 		Formats:    []string{"pcm16", "wav"},
 	}
@@ -77,14 +80,23 @@ type mlxASRResponse struct {
 	Detail   json.RawMessage `json:"detail,omitempty"`
 }
 
-func (p *MLXAudioProvider) Transcribe(ctx context.Context, req voice.ASRRequest) (voice.ASRResult, error) {
+// buildRequest 构造 /v1/audio/transcriptions 的 multipart 请求。
+//
+//	stream=false → response_format=verbose_json（一次拿到 text + 模型识别的 language）
+//	stream=true  → 只给 stream=true，不带 response_format（服务端默认 application/x-ndjson，
+//	               逐 token 吐 {text,start,end,is_final,language} 行）
+//
+// ⚠ 上传侧**不是**流式：mlx_audio.server 的 stt_transcriptions 先 `await file.read()` 把整个
+// multipart body 读完、再 audio_read 解析出完整 WAV，之后才提交推理。所以「边说话边上传、
+// 边识别」在这条 HTTP 端点做不到（慢速 chunked 上传实测：响应首行出现在 body 收完之后）。
+// 流的只是**结果**：body 送达后，同一次请求的 token 逐条返回 —— 首个 token 比整段响应早。
+// 服务端另有一条真流式的 WebSocket /v1/realtime（create_streaming_session 协议），
+// Qwen3-ASR 目前没有实现它，这里用不上。
+func (p *MLXAudioProvider) buildRequest(ctx context.Context, req voice.ASRRequest, stream bool) (*http.Request, int64, error) {
 	model := strings.TrimSpace(p.cfg.Model)
 	if model == "" {
-		return voice.ASRResult{}, asrErr("asr_invalid_input", false,
+		return nil, 0, asrErr("asr_invalid_input", false,
 			errors.New("mlx_audio asr: model 未配置（需指向本机 Qwen3-ASR 模型目录，例如 …/models/Qwen3-ASR-0.6B-8bit）"))
-	}
-	if len(req.PCM) == 0 {
-		return voice.ASRResult{}, nil
 	}
 	f := req.Format.Normalize()
 	durationMs := req.DurationMs
@@ -92,49 +104,70 @@ func (p *MLXAudioProvider) Transcribe(ctx context.Context, req voice.ASRRequest)
 		durationMs = int64(len(req.PCM)) * 1000 / int64(f.SampleRate*f.Channels*2)
 	}
 	if durationMs > p.cfg.MaxAudioMs {
-		return voice.ASRResult{}, asrErr("asr_invalid_input", false,
+		return nil, 0, asrErr("asr_invalid_input", false,
 			fmt.Errorf("mlx_audio asr: 音频时长 %dms 超过上限 %dms（请缩短单次录音）", durationMs, p.cfg.MaxAudioMs))
 	}
 	wav, err := mlxASRAudio(req)
 	if err != nil {
-		return voice.ASRResult{}, asrErr("asr_invalid_input", false, err)
+		return nil, 0, asrErr("asr_invalid_input", false, err)
 	}
 	if len(wav) > p.cfg.MaxAudioBytes {
-		return voice.ASRResult{}, asrErr("asr_invalid_input", false,
+		return nil, 0, asrErr("asr_invalid_input", false,
 			fmt.Errorf("mlx_audio asr: 音频 %d 字节超过上限 %d 字节", len(wav), p.cfg.MaxAudioBytes))
 	}
 
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
-	if err := mw.WriteField("model", model); err != nil {
-		return voice.ASRResult{}, fmt.Errorf("mlx_audio asr: 请求编码失败: %w", err)
+	field := func(k, v string) error {
+		if werr := mw.WriteField(k, v); werr != nil {
+			return fmt.Errorf("mlx_audio asr: 请求编码失败: %w", werr)
+		}
+		return nil
 	}
-	// verbose_json 一次性拿到 text + 模型识别出的 language（json 只有 text）。
-	if err := mw.WriteField("response_format", "verbose_json"); err != nil {
-		return voice.ASRResult{}, fmt.Errorf("mlx_audio asr: 请求编码失败: %w", err)
+	if err := field("model", model); err != nil {
+		return nil, 0, err
+	}
+	if stream {
+		if err := field("stream", "true"); err != nil {
+			return nil, 0, err
+		}
+	} else if err := field("response_format", "verbose_json"); err != nil {
+		// verbose_json 一次性拿到 text + 模型识别出的 language（json 只有 text）。
+		return nil, 0, err
 	}
 	if lang := mlxASRLanguage(p.cfg.Language); lang != "" {
-		if err := mw.WriteField("language", lang); err != nil {
-			return voice.ASRResult{}, fmt.Errorf("mlx_audio asr: 请求编码失败: %w", err)
+		if err := field("language", lang); err != nil {
+			return nil, 0, err
 		}
 	}
 	part, err := mw.CreateFormFile("file", "audio.wav")
 	if err != nil {
-		return voice.ASRResult{}, fmt.Errorf("mlx_audio asr: 请求编码失败: %w", err)
+		return nil, 0, fmt.Errorf("mlx_audio asr: 请求编码失败: %w", err)
 	}
 	if _, err := part.Write(wav); err != nil {
-		return voice.ASRResult{}, fmt.Errorf("mlx_audio asr: 请求编码失败: %w", err)
+		return nil, 0, fmt.Errorf("mlx_audio asr: 请求编码失败: %w", err)
 	}
 	if err := mw.Close(); err != nil {
-		return voice.ASRResult{}, fmt.Errorf("mlx_audio asr: 请求编码失败: %w", err)
+		return nil, 0, fmt.Errorf("mlx_audio asr: 请求编码失败: %w", err)
 	}
 
 	endpoint := strings.TrimRight(strings.TrimSpace(p.cfg.BaseURL), "/") + mlxAudioASREndpoint
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
 	if err != nil {
-		return voice.ASRResult{}, fmt.Errorf("mlx_audio asr: 请求构造失败: %w", err)
+		return nil, 0, fmt.Errorf("mlx_audio asr: 请求构造失败: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", mw.FormDataContentType())
+	return httpReq, durationMs, nil
+}
+
+func (p *MLXAudioProvider) Transcribe(ctx context.Context, req voice.ASRRequest) (voice.ASRResult, error) {
+	if len(req.PCM) == 0 && strings.TrimSpace(p.cfg.Model) != "" {
+		return voice.ASRResult{}, nil
+	}
+	httpReq, durationMs, err := p.buildRequest(ctx, req, false)
+	if err != nil {
+		return voice.ASRResult{}, err
+	}
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
 		return voice.ASRResult{}, mlxASRTransportError(ctx, err)
@@ -161,6 +194,136 @@ func (p *MLXAudioProvider) Transcribe(ctx context.Context, req voice.ASRRequest)
 		StartMs:  0,
 		EndMs:    durationMs,
 	}, nil
+}
+
+// StreamTranscribe 走结果侧流式转写：同一次请求里服务端逐 token 吐结果，这里累加成
+// 累计文本逐条回调 onPartial（文本变化才回调），最后恰好一条 Final。
+//
+// 契约见 voice.ASRStreamProvider：onPartial 在返回前同步调用；错误分类与 Transcribe 一致
+// （asr_invalid_input / asr_cancelled / asr_timeout / asr_unavailable）；已经回调过的文本
+// 不因后段失败而回收。
+func (p *MLXAudioProvider) StreamTranscribe(ctx context.Context, req voice.ASRRequest, onPartial func(voice.ASRPartial)) error {
+	if onPartial == nil {
+		onPartial = func(voice.ASRPartial) {}
+	}
+	if len(req.PCM) == 0 && strings.TrimSpace(p.cfg.Model) != "" {
+		return nil
+	}
+	httpReq, _, err := p.buildRequest(ctx, req, true)
+	if err != nil {
+		return err
+	}
+	resp, err := p.client.Do(httpReq)
+	if err != nil {
+		return mlxASRTransportError(ctx, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return mlxASRHTTPError(resp.StatusCode, body)
+	}
+	return mlxASRReadStream(ctx, resp.Body, mlxASRLanguage(p.cfg.Language), onPartial)
+}
+
+// mlxASRStreamLine 是 ndjson 的一行。三种形状都要认：
+//   - 流式模型：{text（token 增量）, start, end, is_final, language}
+//   - 不支持 stream 的模型：整段结果对象 {text, language, segments, ...}（没有 is_final）
+//   - 流内推理失败：{error:{message, type}}（服务端 ndjson_errors=True）
+type mlxASRStreamLine struct {
+	Text     string          `json:"text"`
+	IsFinal  *bool           `json:"is_final,omitempty"`
+	Language json.RawMessage `json:"language,omitempty"`
+	Detail   json.RawMessage `json:"detail,omitempty"`
+	Error    json.RawMessage `json:"error,omitempty"`
+}
+
+// mlxASRStreamError 取流内错误行的可读文案（服务端给 {message,type}，也容忍裸字符串）。
+func mlxASRStreamError(raw json.RawMessage) string {
+	var obj struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		if m := strings.TrimSpace(obj.Message); m != "" {
+			return m
+		}
+		if t := strings.TrimSpace(obj.Type); t != "" {
+			return t
+		}
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil && strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s)
+	}
+	if msg := strings.TrimSpace(string(bytes.TrimSpace(raw))); msg != "" && msg != "null" {
+		return msg
+	}
+	return "unknown stream error"
+}
+
+// mlxASRReadStream 按行解析 ndjson 并把 token 增量累加成累计文本回调出去。
+//
+// 容错（都有用例）：空行 / 非 JSON 行忽略；空 text 不回调；is_final 之后的文本按乱序/重复
+// 忽略；重复的 is_final 只发一条 Final；没有 is_final 的流（整段对象或提前 EOF）在 EOF 处
+// 补一条 Final；空文本不发 Final。
+func mlxASRReadStream(ctx context.Context, body io.Reader, fallbackLang string, onPartial func(voice.ASRPartial)) error {
+	reader := bufio.NewReader(body)
+	var acc strings.Builder
+	lang := fallbackLang
+	lastEmitted := ""
+	finished := false // 已见 is_final
+	finalSent := false
+	sendFinal := func() {
+		if finalSent {
+			return
+		}
+		finalSent = true
+		if text := strings.TrimSpace(acc.String()); text != "" {
+			onPartial(voice.ASRPartial{Text: text, Language: lang, Final: true})
+		}
+	}
+	for {
+		line, readErr := reader.ReadString('\n')
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			var ev mlxASRStreamLine
+			if uerr := json.Unmarshal([]byte(trimmed), &ev); uerr == nil {
+				if raw := bytes.TrimSpace(ev.Error); len(raw) > 0 && string(raw) != "null" {
+					return asrErr("asr_unavailable", true,
+						fmt.Errorf("mlx_audio asr: 流式推理失败: %s",
+							aliyunTruncate(mlxASRStreamError(raw), 240)))
+				}
+				if len(ev.Detail) > 0 {
+					return asrErr("asr_invalid_input", false,
+						fmt.Errorf("mlx_audio asr: 服务端拒绝流式请求: %s",
+							aliyunTruncate(mlxASRDetail([]byte(trimmed)), 240)))
+				}
+				if l := mlxASRParseLanguage(ev.Language); l != "" {
+					lang = l
+				}
+				if !finished {
+					if ev.Text != "" {
+						acc.WriteString(ev.Text)
+						if text := strings.TrimSpace(acc.String()); text != "" && text != lastEmitted {
+							lastEmitted = text
+							onPartial(voice.ASRPartial{Text: text, Language: lang})
+						}
+					}
+					if ev.IsFinal != nil && *ev.IsFinal {
+						finished = true
+						sendFinal()
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return mlxASRTransportError(ctx, readErr)
+		}
+	}
+	sendFinal()
+	return nil
 }
 
 // mlxASRAudio 把请求音频封装成服务端接受的 WAV（仅 pcm16/wav；服务端会做重采样）。
@@ -273,4 +436,7 @@ func mlxASRDetail(body []byte) string {
 	return string(trimmed)
 }
 
-var _ voice.ASRProvider = (*MLXAudioProvider)(nil)
+var (
+	_ voice.ASRProvider       = (*MLXAudioProvider)(nil)
+	_ voice.ASRStreamProvider = (*MLXAudioProvider)(nil)
+)

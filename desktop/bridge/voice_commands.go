@@ -194,6 +194,10 @@ func (m *manager) voiceSessionCreateCmd(c command) {
 		// 只影响回显；最终文本仍由整段 ASR 给出（本地 mlx_audio RTF≈0.55，600ms 够它跑完一发）。
 		PartialASRInterval: 600 * time.Millisecond,
 		PartialASRMinAudio: 300 * time.Millisecond,
+		// 结果侧流式（P4）：provider 协商通过（mlx_audio 支持，aliyun/fake 不支持）时，
+		// 这一发改成 stream=true 逐 token 回调累计文本 —— 首个字比整段响应早（本机实测
+		// 6.7s 音频 130ms vs 285ms）；不支持的 provider 自动留在上面的伪流式。
+		PartialASRStreaming: true,
 		// 语义端点（P2）：增量转写文本说完就提前收（280ms）、没说完多等（600ms）。
 		SemanticEndpoint:   true,
 		SemanticCompleteMs: 280,

@@ -430,6 +430,20 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   `tsconfig.electron` 的 rootDir 是 `electron`，两边互相 import 不到，所以 `npm run test:stt` 里有一条
   「两份实现在全部用例上结果一致」的断言强制对齐；改动判据必须两边同改。设置页 STT 服务商多了
   「本机 MLX（Qwen3-ASR）」预设（无密钥输入框，模型 = 本机模型目录，按 `custom_models[mlx_audio]` 记住）。
+- **增量转写（P4）是结果侧流式，不是上传侧流式。** 本机 `mlx_audio.server` 的
+  `POST /v1/audio/transcriptions` 先 `await file.read()` 收完整个 multipart body 再推理（慢速 chunked
+  上传实测：响应首行出现在 body 结束之后），所以「边说话边上传」这条路走不通；`stream=true`
+  流的是**结果**（`application/x-ndjson`，逐 token `{text,is_final,language}` 增量，最后一条
+  `is_final:true`），服务端另有的真流式 WebSocket `/v1/realtime` 需要 `create_streaming_session`，
+  Qwen3-ASR 没实现。契约在 `voice/ports.go`：`ASRPartial`（累计文本）+ `ASRStreamProvider` +
+  唯一协商入口 `ASRStreaming`（能力位 **与** 接口都要成立；`mlx_audio` true，aliyun/fake false）。
+  `SessionConfig.PartialASRStreaming` 默认关 = 原有「每 600ms 整段重转」；开了且协商通过时 actor
+  用 `StreamTranscribe` 逐条发 `voice.transcript.partial`（文本变化才发，**新文本是已显示文本的
+  前缀时不发**——快照重转从第一句重新解码，回显不能往回退），首字之前流式失败降级成一次整段
+  `Transcribe`，已吐出文本后失败静默；**端点后的最终文本仍只走一次整段 ASR + `voice.transcript.final`**。
+  端点/新输入/取消会 `cancel` 在途那一发（本机服务串行推理，留着会堵住最终整段 ASR）。
+  本机实测（`medium.wav` 6.77s，`voice/asr/mlx_audio_stream_live_test.go`）：流式首字中位 132ms vs
+  整段 278ms，整段耗时基本持平（278ms vs 278ms）。
 - **E2E 的 `HOME` 是临时目录，必须给 Electron 传 `--use-mock-keychain`。** 否则
   `safeStorage.encryptString` 会弹 macOS 钥匙串授权框并同步阻塞主进程，点击/保存永久挂起
   （表现为 Playwright click 超时，而非保存逻辑失败）。
@@ -451,6 +465,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 语音助手专用 LLM（`voice.llm` provider/model/effort 与全局语音会话装配/热更新） | `go test ./desktop/bridge -run 'VoiceLLM|GlobalVoice' -count=1`, `cd desktop/app && npm run test:settings-store` |
 | 本地 ASR/TTS（`mlx_audio` provider / Qwen3-0.6B / 音色下拉） | `go test ./voice/asr ./speech/tts ./desktop/bridge -run 'MLXAudio' -count=1`, `cd desktop/app && npm run test:tts-voices && npm run e2e:pet`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioASRLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./desktop/bridge -run TestSpeechMLXAudioLive -count=1 -v`、分段策略/时延 trace：`VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> VOICE_LIVE_REPLY_TEXT=… VOICE_LIVE_FIRST_SEGMENT=8 VOICE_LIVE_MIN_SEGMENT=2 VOICE_LIVE_MAX_SEGMENT=15 VOICE_LIVE_MAX_WAIT_MS=150 VOICE_LIVE_MAX_CONCURRENT=1 go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v`；桌宠端到端（本机 ASR/TTS）：`VOICE_LIVE_TEST=1 VOICE_LIVE_ASR_PROVIDER=mlx_audio VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_MODEL=<目录> VOICE_LIVE_TTS_MODEL=<目录> VOICE_LIVE_LLM_MODEL=<模型> VOICE_LIVE_LLM_BASE_URL=<LLM 端点> ALIYUN_API_KEY=<LLM key> node e2e/verify_desktop_pet_live.mjs` |
 | 桌宠悬浮窗 / 全局实时语音 / 点击说话·静音（`e2e:pet`） | `cd desktop/app && npm run e2e:pet && npm run test:pet-bubble`（真 Electron：168×168 置顶可拖动、点击说话/静音、右键设置、密钥只落 keys.json、无项目会话可启用、隐藏停麦、主窗关闭后仍可说话；`e2e:pet:live` 是 `VOICE_LIVE_TEST=1` opt-in 的真实 ASR/LLM/TTS 验收） |
+| 增量转写 P4（结果侧流式 ASR：ndjson 行解析 / 能力协商 / actor 流式 partial + 端点取消 + 降级 / 最终仍整段 ASR） | `go test ./voice/... -count=1 -race`（`TestMLXAudioStreamTranscribe*`、`TestASRStreamingCapabilityNegotiation`、`TestActorStreamingPartial*`），live（需本机 `mlx_audio.server`）：`VOICE_LIVE_TEST=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioStreamTranscribeLive -count=1 -v` |
 | 零依赖打断模块（`voice/bargein`：能量/频谱/回声门/关键词正则并行融合） | `go test ./voice/bargein/ -count=1 -race`（含 `BenchmarkEngineFeed`） |
 | MCP 服务器名校验 / 工具清单刷新 / 撞名可见 | `go test ./mcp/ -count=1 && go test ./desktop/bridge/ -run 'MCP|Mcp' -count=1` |
 | read_file 窗口（500 行）/ 256 KB 连续预算 / 引擎 per-tool 上限 | `go test ./tools/builtin/ -run 'ReadFile' -count=1 && go test ./tools/ -run 'ResponseLimit|Truncate|Spill' -count=1` |

@@ -219,7 +219,8 @@ func TestMLXAudioProviderNameAndCaps(t *testing.T) {
 		t.Fatalf("name = %q", p.Name())
 	}
 	caps := p.Capabilities()
-	if caps.Streaming || caps.MaxAudioMs != mlxAudioASRDefaultMaxMs {
+	// 结果侧流式（stream=true，ndjson）：能力位与 ASRStreamProvider 接口同时成立。
+	if !caps.Streaming || caps.MaxAudioMs != mlxAudioASRDefaultMaxMs {
 		t.Fatalf("caps = %+v", caps)
 	}
 	if len(caps.Formats) != 2 || caps.Formats[0] != "pcm16" || caps.Formats[1] != "wav" {
