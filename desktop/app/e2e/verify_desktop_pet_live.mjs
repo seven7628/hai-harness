@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// 桌宠「真实场景」验收（默认 skip，仅 VOICE_LIVE_TEST=1 + ALIYUN_API_KEY/DASHSCOPE_API_KEY 时联网）：
+// 桌宠「真实场景」验收（默认 skip，仅 VOICE_LIVE_TEST=1 + LLM 密钥时跑）：
 //   真实中文语音 WAV（Chromium fake audio capture 注入麦克风）
-//     → 真实阿里云 ASR（qwen3-asr-flash）
-//     → 真实全局语音智能体（真实 LLM，DashScope OpenAI 兼容 / qwen-flash）
-//     → 真实阿里云 TTS（qwen3-tts-flash）
+//     → 真实 ASR（默认阿里云 qwen3-asr-flash；VOICE_LIVE_ASR_PROVIDER=mlx_audio 走本机 mlx-audio）
+//     → 真实全局语音智能体（LLM，DashScope OpenAI 兼容 / qwen-flash，可用 VOICE_LIVE_LLM_* 改端点）
+//     → 真实 TTS（默认阿里云 qwen3-tts-flash；VOICE_LIVE_TTS_PROVIDER=mlx_audio 走本机 mlx-audio）
 //     → 桌宠气泡 + 真实音频播放（HTMLAudioElement）
 //
 // 环境变量：
@@ -11,8 +11,14 @@
 //   ALIYUN_API_KEY / DASHSCOPE_API_KEY  真实密钥（只从 env 读；不打印、不进日志；只落在临时数据目录，结束删除）
 //   VOICE_LIVE_LLM_MODEL         默认 qwen-flash
 //   VOICE_LIVE_LLM_BASE_URL      默认 https://dashscope.aliyuncs.com/compatible-mode/v1
+//   VOICE_LIVE_ASR_PROVIDER / VOICE_LIVE_TTS_PROVIDER  默认 aliyun_dashscope；可设 mlx_audio（本机）
+//   VOICE_LIVE_ASR_MODEL / VOICE_LIVE_TTS_MODEL        本地模式必填：本机模型目录
+//   VOICE_LIVE_VOICE_ID          默认 Cherry（mlx_audio 默认 Vivian）
+//   VOICE_LIVE_LOCAL_BASE        本机 mlx-audio 地址，默认 http://127.0.0.1:8000
 //   VOICE_LIVE_INPUT_WAV         可选：自定义输入 WAV（缺失时用 `say -v Tingting` + ffmpeg 现造）
 //   VOICE_LIVE_SAY_TEXT          默认「你好，请用一句话介绍你自己。」
+//   GO_CODE_DESKTOP_BIN          指定现成 bridge 二进制（不重建，避免覆盖正在运行的 app 的 dist/hai-bridge）
+//   VOICE_LIVE_KEEP=1            失败排查时保留临时数据目录（默认结束后删除）
 //
 // 输出：每阶段时延（mic 点击 → ASR final → LLM 首字/首句 → TTS 首帧 → 实际播放）、
 // voice.latency 服务端分解、气泡文本与断言结果，最后一行 LIVE_METRICS=<json> 便于汇总。
@@ -35,6 +41,14 @@ const LLM_MODEL = (process.env.VOICE_LIVE_LLM_MODEL || 'qwen-flash').trim()
 const LLM_BASE = (process.env.VOICE_LIVE_LLM_BASE_URL || 'https://dashscope.aliyuncs.com/compatible-mode/v1').trim()
 const SAY_TEXT = (process.env.VOICE_LIVE_SAY_TEXT || '你好，请用一句话介绍你自己。').trim()
 const ALIYUN_BASE = 'https://dashscope.aliyuncs.com'
+// ASR/TTS 可切本机 mlx-audio（Qwen3-0.6B，~/workspace/local-speech），此时不填阿里云密钥；
+// 本机模型的 model 必须是服务端可解析的模型目录，所以本地模式必须显式给 *_MODEL。
+const ASR_PROVIDER = (process.env.VOICE_LIVE_ASR_PROVIDER || 'aliyun_dashscope').trim()
+const TTS_PROVIDER = (process.env.VOICE_LIVE_TTS_PROVIDER || 'aliyun_dashscope').trim()
+const LOCAL_BASE = (process.env.VOICE_LIVE_LOCAL_BASE || 'http://127.0.0.1:8000').trim()
+const ASR_MODEL = (process.env.VOICE_LIVE_ASR_MODEL || (ASR_PROVIDER === 'mlx_audio' ? '' : 'qwen3-asr-flash')).trim()
+const TTS_MODEL = (process.env.VOICE_LIVE_TTS_MODEL || (TTS_PROVIDER === 'mlx_audio' ? '' : 'qwen3-tts-flash')).trim()
+const VOICE_ID = (process.env.VOICE_LIVE_VOICE_ID || (TTS_PROVIDER === 'mlx_audio' ? 'Vivian' : 'Cherry')).trim()
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 let pass = 0
@@ -77,6 +91,7 @@ function ensureBuild() {
     const b = spawnSync('npm', ['run', 'build'], { cwd: APP, encoding: 'utf8' })
     if (b.status !== 0) throw new Error(`npm run build 失败:\n${b.stdout}\n${b.stderr}`)
   }
+  if ((process.env.GO_CODE_DESKTOP_BIN || '').trim()) return
   const r = spawnSync('go', ['build', '-o', 'desktop/app/dist/hai-bridge', './desktop/bridge'], { cwd: REPO, encoding: 'utf8' })
   if (r.status !== 0) throw new Error(`go build bridge 失败:\n${r.stderr}`)
 }
@@ -102,6 +117,14 @@ const run = (async () => {
   }
   if (!KEY) {
     log('skipped: ALIYUN_API_KEY / DASHSCOPE_API_KEY 未设置')
+    return
+  }
+  if (ASR_PROVIDER === 'mlx_audio' && !ASR_MODEL) {
+    log('skipped: VOICE_LIVE_ASR_MODEL 未设置（mlx_audio 的 model 必须是本机 ASR 模型目录）')
+    return
+  }
+  if (TTS_PROVIDER === 'mlx_audio' && !TTS_MODEL) {
+    log('skipped: VOICE_LIVE_TTS_MODEL 未设置（mlx_audio 的 model 必须是本机 TTS 模型目录）')
     return
   }
   ensureBuild()
@@ -279,22 +302,39 @@ const run = (async () => {
     }
     ok('桌宠启用实时语音（点击说话/静音按钮出现）')
 
-    // 2) 打开设置面板，填入真实 ASR/TTS 端点与密钥并保存
+    // 2) 打开设置面板，填入真实 ASR/TTS 端点（阿里云或本机 mlx_audio）与密钥并保存
     await petWin.locator('.pet-avatar').click({ button: 'right' })
     await waitFor(() => petWin.locator('.pet-settings').isVisible(), { timeout: 10000, label: '打开桌宠设置面板' })
-    await petWin.locator('[data-pet-field="asr-provider"]').fill('aliyun_dashscope')
-    await waitFor(async () => (await petWin.locator('[data-pet-field="asr-model"]').inputValue()) === 'qwen3-asr-flash', { timeout: 5000, label: 'ASR 模型自动填充' })
-    await petWin.locator('[data-pet-field="asr-base-url"]').fill(ALIYUN_BASE)
-    await petWin.locator('[data-pet-field="tts-provider"]').fill('aliyun_dashscope')
-    await waitFor(async () => (await petWin.locator('[data-pet-field="tts-model"]').inputValue()) === 'qwen3-tts-flash', { timeout: 5000, label: 'TTS 模型自动填充' })
-    await petWin.locator('[data-pet-field="tts-voice"]').selectOption('Cherry')
-    await petWin.locator('[data-pet-field="tts-base-url"]').fill(ALIYUN_BASE)
-    await petWin.locator('[data-pet-field="api-key"]').fill(KEY)
+    const needsSpeechKey = ASR_PROVIDER === 'aliyun_dashscope' || TTS_PROVIDER === 'aliyun_dashscope'
+    const speechBase = (prov) => (prov === 'aliyun_dashscope' ? ALIYUN_BASE : LOCAL_BASE)
+    await petWin.locator('[data-pet-field="asr-provider"]').fill(ASR_PROVIDER)
+    if (ASR_PROVIDER === 'aliyun_dashscope') {
+      await waitFor(async () => (await petWin.locator('[data-pet-field="asr-model"]').inputValue()) === 'qwen3-asr-flash', { timeout: 5000, label: 'ASR 模型自动填充' })
+    } else {
+      await waitFor(async () => (await petWin.locator('[data-pet-field="asr-model"]').inputValue()) === '', { timeout: 5000, label: '切到本机 ASR 后清空占位模型' })
+      await petWin.locator('[data-pet-field="asr-model"]').fill(ASR_MODEL)
+    }
+    await petWin.locator('[data-pet-field="asr-base-url"]').fill(speechBase(ASR_PROVIDER))
+    await petWin.locator('[data-pet-field="tts-provider"]').fill(TTS_PROVIDER)
+    if (TTS_PROVIDER === 'aliyun_dashscope') {
+      await waitFor(async () => (await petWin.locator('[data-pet-field="tts-model"]').inputValue()) === 'qwen3-tts-flash', { timeout: 5000, label: 'TTS 模型自动填充' })
+    } else {
+      await waitFor(async () => (await petWin.locator('[data-pet-field="tts-model"]').inputValue()) === '', { timeout: 5000, label: '切到本机 TTS 后清空占位模型' })
+      await petWin.locator('[data-pet-field="tts-model"]').fill(TTS_MODEL)
+    }
+    await petWin.locator('[data-pet-field="tts-voice"]').selectOption(VOICE_ID)
+    await petWin.locator('[data-pet-field="tts-base-url"]').fill(speechBase(TTS_PROVIDER))
+    if (needsSpeechKey) await petWin.locator('[data-pet-field="api-key"]').fill(KEY)
     await petWin.locator('[data-pet-action="save"]').click({ timeout: 15000 })
     await waitFor(() => petWin.locator('.pet-notice').isVisible(), { timeout: 20000, label: '保存成功提示' })
     const sv = readSettings().voice ?? {}
-    if (sv.mode === 'realtime_voice' && sv.asr?.provider === 'aliyun_dashscope' && sv.speech?.provider === 'aliyun_dashscope' && sv.speech?.model === 'qwen3-tts-flash') {
-      ok('保存成功：settings.json voice=realtime_voice + aliyun ASR/TTS 配置落盘')
+    if (
+      sv.mode === 'realtime_voice' &&
+      sv.asr?.provider === ASR_PROVIDER && sv.asr?.model === ASR_MODEL &&
+      sv.speech?.provider === TTS_PROVIDER && sv.speech?.model === TTS_MODEL &&
+      sv.speech?.voice_id === VOICE_ID
+    ) {
+      ok(`保存成功：settings.json voice=realtime_voice + ${ASR_PROVIDER}/${TTS_PROVIDER} 配置落盘（voice=${VOICE_ID}）`)
     } else bad(`settings.json voice 字段不符: ${JSON.stringify(sv).slice(0, 300)}`)
     if (JSON.stringify(readSettings()).includes(KEY)) bad('API key 明文出现在 settings.json')
     else ok('settings.json 不含明文密钥')
@@ -483,7 +523,10 @@ const run = (async () => {
     else ok('桌宠 renderer 无报错')
   } finally {
     try { if (app) await Promise.race([app.close(), sleep(4000)]) } catch { /* 已退出 */ }
-    try { fs.rmSync(TMP_ROOT, { recursive: true, force: true }) } catch { /* 尽力 */ }
+    try {
+      if ((process.env.VOICE_LIVE_KEEP || '').trim() === '1') log(`VOICE_LIVE_KEEP=1，保留临时目录: ${TMP_ROOT}`)
+      else fs.rmSync(TMP_ROOT, { recursive: true, force: true })
+    } catch { /* 尽力 */ }
   }
 })()
 

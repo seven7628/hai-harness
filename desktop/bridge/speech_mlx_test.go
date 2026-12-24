@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/seven7628/hai-harness/speech"
 	speechtts "github.com/seven7628/hai-harness/speech/tts"
+	"github.com/seven7628/hai-harness/voice"
 	voiceasr "github.com/seven7628/hai-harness/voice/asr"
 )
 
@@ -102,5 +107,86 @@ func TestMLXAudioVoiceSpecDefaults(t *testing.T) {
 	fake := speechSettings{}.toVoiceSpec()
 	if fake.VoiceID != "Cherry" || fake.Model != "fake-tts" {
 		t.Fatalf("fake defaults = %+v", fake)
+	}
+}
+
+// TestSpeechMLXAudioLive 真实本机 mlx-audio 服务接线验收（默认跳过）：
+// speechSettings → newSpeechProvider/newASRProvider → 真实 Synthesize / Transcribe。
+// 它验证的是「宿主设置 → 构造器 → 真实服务」整条链（provider 单测只到构造器）。
+//
+//	MLX_AUDIO_LIVE=1 \
+//	MLX_AUDIO_TTS_MODEL=/abs/path/models/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit \
+//	MLX_AUDIO_ASR_MODEL=/abs/path/models/Qwen3-ASR-0.6B-8bit \
+//	MLX_AUDIO_LIVE_WAV=/abs/path/fixtures/short.wav \
+//	go test ./desktop/bridge -run TestSpeechMLXAudioLive -count=1 -v
+func TestSpeechMLXAudioLive(t *testing.T) {
+	if os.Getenv("MLX_AUDIO_LIVE") != "1" {
+		t.Skip("set MLX_AUDIO_LIVE=1 to run against a real local mlx-audio server")
+	}
+	ttsModel := strings.TrimSpace(os.Getenv("MLX_AUDIO_TTS_MODEL"))
+	asrModel := strings.TrimSpace(os.Getenv("MLX_AUDIO_ASR_MODEL"))
+	wavPath := strings.TrimSpace(os.Getenv("MLX_AUDIO_LIVE_WAV"))
+	if ttsModel == "" || asrModel == "" || wavPath == "" {
+		t.Skip("set MLX_AUDIO_TTS_MODEL, MLX_AUDIO_ASR_MODEL and MLX_AUDIO_LIVE_WAV")
+	}
+	base := strings.TrimSpace(os.Getenv("MLX_AUDIO_BASE_URL"))
+	settings := speechSettings{
+		Enabled: true, Mode: SpeechModeRealtimeVoice,
+		Provider: "mlx_audio", Model: ttsModel, VoiceID: "Vivian", Language: "zh-CN",
+		StorageFormat: "wav", StorageSampleRate: 24000, StorageChannels: 1, TTSBaseURL: base,
+		ASRProvider: "mlx_audio", ASRModel: asrModel, ASRBaseURL: base,
+	}
+	ttsProv, err := newSpeechProvider(settings, "")
+	if err != nil {
+		t.Fatalf("newSpeechProvider: %v", err)
+	}
+	asrProv, err := newASRProvider(settings, "")
+	if err != nil {
+		t.Fatalf("newASRProvider: %v", err)
+	}
+	voiceSpec := settings.toVoiceSpec()
+	if voiceSpec.Provider != "mlx_audio" || voiceSpec.Model != ttsModel || voiceSpec.VoiceID != "Vivian" {
+		t.Fatalf("toVoiceSpec = %+v", voiceSpec)
+	}
+
+	// TTS：用实时语音的首段策略（8 字）量一次真实首段合成耗时。
+	firstText := "你好，我是你的软件工程助手。"
+	ttsStart := time.Now()
+	ttsRes, err := ttsProv.Synthesize(context.Background(), speech.TTSSynthesizeRequest{
+		RequestID: "live_bridge_tts", Text: firstText, Voice: voiceSpec, Format: "wav",
+	})
+	if err != nil {
+		t.Fatalf("Synthesize: %v", err)
+	}
+	ttsElapsed := time.Since(ttsStart)
+	t.Logf("live bridge tts: bytes=%d duration=%s elapsed=%s voice=%s",
+		len(ttsRes.Audio), ttsRes.Duration.Round(time.Millisecond), ttsElapsed.Round(time.Millisecond), voiceSpec.VoiceID)
+	if len(ttsRes.Audio) < 1000 || ttsRes.Format != "wav" || string(ttsRes.Audio[:4]) != "RIFF" || ttsRes.Duration <= 0 {
+		t.Fatalf("unexpected audio: format=%q bytes=%d dur=%s", ttsRes.Format, len(ttsRes.Audio), ttsRes.Duration)
+	}
+
+	// ASR：把真实 WAV 去头成 pcm16（与宿主输入口径一致）再转写。
+	wav, err := os.ReadFile(wavPath)
+	if err != nil {
+		t.Fatalf("read wav: %v", err)
+	}
+	if len(wav) <= 44 || string(wav[:4]) != "RIFF" {
+		t.Fatalf("%s is not a PCM WAV", wavPath)
+	}
+	pcm := wav[44:]
+	asrStart := time.Now()
+	asrRes, err := asrProv.Transcribe(context.Background(), voice.ASRRequest{
+		InputID:    "live_bridge_asr",
+		Format:     voice.AudioFormat{Codec: "pcm16", SampleRate: 16000, Channels: 1, FrameMs: 20},
+		PCM:        pcm,
+		DurationMs: int64(len(pcm)) * 1000 / (16000 * 2),
+	})
+	if err != nil {
+		t.Fatalf("Transcribe: %v", err)
+	}
+	t.Logf("live bridge asr: text=%q language=%q elapsed=%s",
+		asrRes.Text, asrRes.Language, time.Since(asrStart).Round(time.Millisecond))
+	if strings.TrimSpace(asrRes.Text) == "" {
+		t.Fatalf("empty transcript")
 	}
 }
