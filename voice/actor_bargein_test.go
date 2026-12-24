@@ -265,3 +265,49 @@ func TestActorBargeInFusedRequiresAEC(t *testing.T) {
 		t.Fatalf("no-AEC session interrupted the response: %+v", lr)
 	}
 }
+
+// 有 AEC 的融合路下，播报期没人说话（Silero 不把 440Hz 正弦当人声）就不跑打断
+// ASR：本机 mlx_audio.server 的 ASR 与 TTS 串行共享同一个推理 worker，空转的
+// 打断转写会抢占 TTS 生成，把流式播报拖出卡顿（2026-12 报障）。
+func TestActorBargeInFusedSkipsASRWhenNoSpeech(t *testing.T) {
+	asr := newFakeASR("你好。")
+	rt, agent, speech, out, _ := newTestRuntime(t, asr, func(c *SessionConfig) {
+		c.BargeIn = true
+		c.PartialASRInterval = 600 * time.Millisecond
+		c.PartialASRMinAudio = 100 * time.Millisecond
+	})
+	out.waitControl(t, "voice.session.ready", time.Second)
+	_, responseID := setupActiveResponse(t, rt, out, agent, speech)
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: responseID, Text: "好的，我马上处理。"}})
+	sendReadyChunk(t, rt, "task_1", "seg_1", responseID, 1, 1, "好的，我马上处理。", 3000)
+	out.waitControl(t, "voice.response.chunk", 2*time.Second)
+	out.waitAudio(t, 1, 2*time.Second)
+	sendTaskCompleted(t, rt, "task_1", responseID, 1, time.Now())
+	_ = rt.Send(MsgPlayback{Progress: PlaybackProgress{ResponseID: responseID, Generation: 1, ChunkID: "seg_1", ChunkSeq: 1, Status: "started", PlaybackEpoch: 1}})
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		lr := s.Ledger.Response(responseID)
+		return lr != nil && lr.Playback == PlaybackPlaying
+	}, 2*time.Second)
+
+	baseline := asr.Calls()
+	if err := rt.Send(MsgInputStarted{InputID: "in_silent",
+		Format: AudioFormat{Codec: "pcm16", SampleRate: 16000, Channels: 1, FrameMs: 20}, AEC: true}); err != nil {
+		t.Fatalf("Send input started: %v", err)
+	}
+	// 30 帧 = 600ms 播报期音频（> PartialASRMinAudio 100ms；门槛不过时第一发就会打 ASR）。
+	for i := 0; i < 30; i++ {
+		if err := rt.Send(MsgAudioFrame{InputID: "in_silent", Data: loudFrames(1)}); err != nil {
+			t.Fatalf("Send frame: %v", err)
+		}
+		time.Sleep(4 * time.Millisecond)
+	}
+	if got := asr.Calls() - baseline; got != 0 {
+		reqs := asr.Requests()
+		t.Fatalf("barge-in ASR ran %d times during non-speech playback, want 0 (shares the TTS inference worker); reqs=%+v", got, reqs[len(reqs)-got:])
+	}
+	for _, ev := range out.eventsSnapshot() {
+		if ev.Type == "voice.barge_in" {
+			t.Fatalf("non-speech must not trigger barge_in: %+v", ev.Payload)
+		}
+	}
+}

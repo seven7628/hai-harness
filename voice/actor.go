@@ -220,6 +220,7 @@ type Runtime struct {
 	bargeInFlight    bool
 	bargeKeywordOnly bool          // 当前 r.barge 是按「只认关键字」建的
 	bargeProber      *speechProber // 打断融合路的 Silero 判据（16k 单声道才建）
+	bargeVADProb     float64       // 最近一帧的 Silero 语音概率（门控打断 ASR）
 	inputAEC         bool          // 本次 input 客户端声明开了 AEC
 	// outputEndedAt 播报结束（正常）的时刻：之后 250ms 的麦克风帧当回声尾巴丢掉。
 	outputEndedAt     time.Time

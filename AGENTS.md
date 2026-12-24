@@ -482,6 +482,14 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   等 `onended`（每 0.32s 会被切出一个可闻空隙）；收口判据在 `streamReadyToFinish`（final + 无在途解码
   + 全部播完，少一条会吞尾音）。实测（`TestVoiceLiveLatencyTrace`，ASR 之后到首个音频帧）：
   流式 216-227ms vs 非流式 3153-3519ms。
+  **时间轴按 response+generation，不按 chunk**：合成比实时快，下一 chunk 的第一片常在上一段还没播完
+  时到达 —— 同一响应的后续 chunk 必须 append 到同一条 `nextStartAt` 时间轴上（`streamFrameAction`），
+  「来了新 chunk 就把正在播的停掉」会在每个 chunk 边界把上一句拦腰截断（2026-12 报障：桌宠 TTS
+  播报严重卡顿/跳字）；`playback.completed` 仍按 chunk 各自在「final + 本 chunk 帧全部放完」时收口；
+  `decodeAudioData` 的解码/排播要串行（`decodeChain`，promise 不保证按到达顺序 resolve）。
+  **打断 ASR 在有 AEC 的融合路下按 Silero 概率门控**（`bargeVADProb >= sileroThreshold` 才跑）：
+  `mlx_audio.server` 的 ASR 与 TTS 串行共享同一个推理 worker，播报期空转的 1.2s 打断转写会抢 TTS
+  生成（无 AEC 的关键字路不能筛，那种采集只能靠 ASR 文本认关键字）。
 - **E2E 的 `HOME` 是临时目录，必须给 Electron 传 `--use-mock-keychain`。** 否则
   `safeStorage.encryptString` 会弹 macOS 钥匙串授权框并同步阻塞主进程，点击/保存永久挂起
   （表现为 Playwright click 超时，而非保存逻辑失败）。

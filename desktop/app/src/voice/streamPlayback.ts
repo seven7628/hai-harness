@@ -47,3 +47,75 @@ export function streamReadyToFinish(s: StreamProgressState): boolean {
   if (s.sources === 0) return false
   return s.ended >= s.sources
 }
+
+// ── 多 chunk 的流式响应（一个 response 的多个 chunk 共用一条时间轴）──
+//
+// 服务端按 chunk 顺序把 ~0.32s 的音频片连发；下一 chunk 的第一片经常在上一 chunk
+// 还没播完时就到了（合成比实时快）。客户端必须把这些片接在同一条时间轴上依次
+// 排播，不能「新 chunk 来了就把正在播的旧 chunk 停掉」——那会在每个 chunk 边界
+// 把上一句拦腰截断（2026-12 报障：桌宠 TTS 播报严重卡顿/跳字）。
+
+/** 单个 chunk 的排播进度（ctx.currentTime 时间轴，秒）。 */
+export interface StreamChunkProgress {
+  /** 本 chunk 首帧的起播时刻（0 = 还没排进时间轴）。 */
+  startAt: number
+  /** 本 chunk 最后一帧排播的结束时刻。 */
+  endAt: number
+  /** final 元数据给出的本 chunk 总时长（毫秒，0 = 还不知道）。 */
+  durationMs: number
+  /** 收到该 chunk 的 final 元数据（不会再有后续帧）。 */
+  final: boolean
+  /** 已排进时间轴的帧数 / 已放完（onended）的帧数。 */
+  sources: number
+  ended: number
+}
+
+/**
+ * 一个 chunk 是否可以收口它的 playback.completed：
+ * final 元数据已到、至少排进过一帧、且本 chunk 的所有帧都放完。
+ * 不看整个 stream 的在途解码——后面 chunk 的解码不能拖住前面 chunk 的收口。
+ */
+export function streamChunkDone(c: StreamChunkProgress): boolean {
+  return c.final && c.sources > 0 && c.ended >= c.sources
+}
+
+/** chunk 的实际时长（毫秒）：优先 final 元数据，否则按排播时间轴估算（跨 chunk 无空隙）。 */
+export function streamChunkDurationMs(c: StreamChunkProgress): number {
+  return streamCompletionMs(c.endAt, c.startAt, c.durationMs)
+}
+
+/**
+ * 此刻正在出声的 chunk 下标：`startAt <= now` 的最后一个（chunk 首尾相接，
+ * 所以最后一个已起播的就是当前 chunk）；还没有任何 chunk 起播时返回 -1。
+ */
+export function activeStreamChunkIndex(chunks: ReadonlyArray<StreamChunkProgress>, now: number): number {
+  let idx = -1
+  for (let i = 0; i < chunks.length; i++) {
+    const c = chunks[i]
+    if (c.startAt > 0 && c.startAt <= now) idx = i
+  }
+  return idx
+}
+
+/** 流式时间轴的归属：一个 response 的一次 generation。 */
+export interface StreamOwner {
+  responseId: string
+  generation: number
+}
+
+export type StreamFrameAction = 'create' | 'append' | 'supersede' | 'drop'
+
+/**
+ * 新到一帧流式音频时，当前时间轴该怎么处理：
+ *   - 没有时间轴 → create；
+ *   - 同一 response 的同一 generation（不管是不是下一个 chunk）→ append（接在同一条
+ *     时间轴后面，绝不停止上一段）；
+ *   - 更新的 generation（新响应顶掉旧响应）→ supersede；
+ *   - 更旧的 generation（迟到的旧帧）→ drop。
+ */
+export function streamFrameAction(current: StreamOwner | null, incoming: StreamOwner): StreamFrameAction {
+  if (!current) return 'create'
+  if (current.responseId === incoming.responseId && current.generation === incoming.generation) return 'append'
+  if (incoming.generation < current.generation) return 'drop'
+  return 'supersede'
+}

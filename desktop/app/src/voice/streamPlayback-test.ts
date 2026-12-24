@@ -5,8 +5,12 @@ import test from 'node:test'
 
 import {
   STREAM_START_LEAD_MS,
+  activeStreamChunkIndex,
   planStreamStart,
+  streamChunkDone,
+  streamChunkDurationMs,
   streamCompletionMs,
+  streamFrameAction,
   streamPlayedMs,
   streamReadyToFinish,
 } from './streamPlayback'
@@ -48,4 +52,65 @@ test('streamReadyToFinish：final + 无在途解码 + 全部播完才收口', ()
   assert.equal(streamReadyToFinish({ ...allDone, ended: 2 }), false)
   // 一帧都没接到时间轴上。
   assert.equal(streamReadyToFinish({ final: true, inflightDecodes: 0, sources: 0, ended: 0 }), false)
+})
+
+test('streamChunkDone：只有 final + 至少一帧 + 本 chunk 全部放完才收口', () => {
+  const base = { startAt: 10, endAt: 10.32, durationMs: 320, final: true, sources: 1, ended: 0 }
+  assert.equal(streamChunkDone(base), false) // 最后一帧还没放完
+  assert.equal(streamChunkDone({ ...base, ended: 1 }), true)
+  assert.equal(streamChunkDone({ ...base, ended: 1, final: false }), false) // 还有后续帧
+  assert.equal(streamChunkDone({ ...base, ended: 0, sources: 0 }), false)
+})
+
+test('streamChunkDurationMs：优先 final 元数据，否则按排播窗口估算', () => {
+  assert.equal(streamChunkDurationMs({ startAt: 10, endAt: 10.32, durationMs: 320, final: true, sources: 1, ended: 1 }), 320)
+  assert.equal(streamChunkDurationMs({ startAt: 10, endAt: 11.0, durationMs: 0, final: true, sources: 3, ended: 3 }), 1000)
+  assert.equal(streamChunkDurationMs({ startAt: 0, endAt: 0, durationMs: 0, final: false, sources: 0, ended: 0 }), 0)
+})
+
+test('activeStreamChunkIndex：按 ctx 时间轴找此刻正在出声的 chunk（跨 chunk 首尾相接）', () => {
+  const chunks = [
+    { startAt: 10.0, endAt: 10.96, durationMs: 960, final: true, sources: 3, ended: 3 },
+    { startAt: 10.96, endAt: 13.92, durationMs: 2960, final: true, sources: 9, ended: 5 },
+    { startAt: 13.92, endAt: 14.24, durationMs: 320, final: false, sources: 1, ended: 0 },
+  ]
+  assert.equal(activeStreamChunkIndex(chunks, 9.9), -1) // 还没起播
+  assert.equal(activeStreamChunkIndex(chunks, 10.1), 0)
+  assert.equal(activeStreamChunkIndex(chunks, 10.96), 1) // 边界即切到下一段
+  assert.equal(activeStreamChunkIndex(chunks, 12.0), 1)
+  assert.equal(activeStreamChunkIndex(chunks, 14.1), 2)
+})
+
+test('跨 chunk 接续排播：下一段 chunk 的第一帧接在上一段末尾，不截断也不留空隙', () => {
+  // 场景：chunk1 两帧（0.32s each）排到 10.64；chunk2 第一帧在 10.2s 到达（chunk1 还在播）——
+  // 时间轴按 planStreamStart 继续往后排 10.64，而不是从 now 重新起一条时间轴。
+  const frames = [
+    { arrive: 10.0, dur: 0.32 },
+    { arrive: 10.15, dur: 0.32 },
+    { arrive: 10.2, dur: 0.32 }, // chunk2 第一帧
+    { arrive: 10.35, dur: 0.32 }, // chunk2 第二帧
+  ]
+  let nextStartAt = 0
+  const starts: number[] = []
+  for (const f of frames) {
+    const startAt = planStreamStart(f.arrive, nextStartAt)
+    starts.push(startAt)
+    nextStartAt = startAt + f.dur
+  }
+  assert.equal(starts[0], 10.0 + STREAM_START_LEAD_MS / 1000)
+  assert.equal(starts[1], starts[0] + 0.32)
+  assert.equal(starts[2], starts[1] + 0.32) // 跨 chunk：紧接上一帧
+  assert.equal(starts[3], starts[2] + 0.32)
+})
+
+test('streamFrameAction：同响应的后续 chunk 接在同一条时间轴，绝不顶掉上一段', () => {
+  const cur = { responseId: 'resp1', generation: 3 }
+  // 同一响应下一段 chunk（responseId/generation 相同）→ 追加，不能 stop 正在播的 chunk1。
+  assert.equal(streamFrameAction(cur, { responseId: 'resp1', generation: 3 }), 'append')
+  // 还没有时间轴 → 新建。
+  assert.equal(streamFrameAction(null, { responseId: 'resp1', generation: 3 }), 'create')
+  // 更新的 generation（新响应）→ 顶掉旧时间轴。
+  assert.equal(streamFrameAction(cur, { responseId: 'resp2', generation: 4 }), 'supersede')
+  // 旧 generation 的迟到帧 → 丢弃（不能把新响应截断）。
+  assert.equal(streamFrameAction(cur, { responseId: 'resp0', generation: 2 }), 'drop')
 })

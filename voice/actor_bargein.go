@@ -78,7 +78,6 @@ func (r *Runtime) feedBargeIn(data []byte) bool {
 	if limit := r.bargeBufLimit(); len(r.bargeBuf) > limit {
 		r.bargeBuf = append([]byte(nil), r.bargeBuf[len(r.bargeBuf)-limit:]...)
 	}
-	r.maybeBargeASR()
 	in := bargein.Input{
 		PCM:               data,
 		PlaybackActive:    true,
@@ -90,8 +89,10 @@ func (r *Runtime) feedBargeIn(data []byte) bool {
 		if p := r.bargeSileroProber(); p != nil {
 			in.HasVAD = true
 			in.VADProb = p.Feed(data)
+			r.bargeVADProb = in.VADProb
 		}
 	}
+	r.maybeBargeASR(keywordOnly)
 	dec := r.barge.Feed(in)
 	if !dec.Trigger {
 		return false
@@ -100,11 +101,16 @@ func (r *Runtime) feedBargeIn(data []byte) bool {
 	return true
 }
 
-// bargeSileroProber 返回打断融合路用的 Silero 判据（16 kHz 单声道 PCM16 才有；
-// 其它格式返回 nil，融合路退回 bargein 的能量检测器）。
-func (r *Runtime) bargeSileroProber() *speechProber {
+// bargeSileroVADAvailable 报告打断融合路能否用 Silero 判据（16 kHz 单声道 PCM16；
+// 其它格式退回 bargein 的能量检测器）。
+func (r *Runtime) bargeSileroVADAvailable() bool {
 	f := r.bargeFormat()
-	if f.Codec != "pcm16" || f.SampleRate != 16000 || f.Channels != 1 {
+	return f.Codec == "pcm16" && f.SampleRate == 16000 && f.Channels == 1
+}
+
+// bargeSileroProber 返回打断融合路用的 Silero 判据（格式不支持时 nil）。
+func (r *Runtime) bargeSileroProber() *speechProber {
+	if !r.bargeSileroVADAvailable() {
 		return nil
 	}
 	if r.bargeProber == nil {
@@ -117,11 +123,19 @@ func (r *Runtime) resetBargeProber() {
 	if r.bargeProber != nil {
 		r.bargeProber.Reset()
 	}
+	r.bargeVADProb = 0
 }
 
 // maybeBargeASR 在播报期按节拍对缓冲音频跑一次 ASR，只为拿关键字文本。
-func (r *Runtime) maybeBargeASR() {
+func (r *Runtime) maybeBargeASR(keywordOnly bool) {
 	if r.asr == nil || r.bargeInFlight || r.cfg.PartialASRInterval <= 0 {
+		return
+	}
+	// 有 AEC 的融合路：Silero 说此刻没人声（外放回放已被消掉）就别在播报期反复
+	// 跑打断 ASR —— 本机 mlx_audio.server 的 ASR 与 TTS 串行共享同一个推理 worker，
+	// 空转的转写会抢占 TTS 生成，把流式播报拖出卡顿（2026-12 报障）。
+	// 没 AEC 的关键字路不能这么筛（那种采集只能靠 ASR 文本认关键字），维持原样。
+	if !keywordOnly && r.bargeSileroVADAvailable() && r.bargeVADProb < sileroThreshold {
 		return
 	}
 	now := r.now()
