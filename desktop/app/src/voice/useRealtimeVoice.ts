@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { bridge } from '../lib/bridge'
+import { pcm16ToWav } from '../lib/micPcm'
 import { useVoiceStore, type RealtimeVoiceStatus, type RealtimeVoiceState } from './voiceStore'
 
 // 实时语音（P2 realtime_voice Phase 1）：本地回环 WS + PTT 采集 + 音频播放 + 打断/停止。
@@ -114,29 +115,6 @@ export function localizeVoiceError(err: string | undefined, t: (k: string) => st
     default:
       return err
   }
-}
-
-function pcm16ToWav(pcm: Uint8Array, sampleRate: number): Blob {
-  const header = new ArrayBuffer(44)
-  const v = new DataView(header)
-  const writeStr = (off: number, s: string): void => {
-    for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i))
-  }
-  writeStr(0, 'RIFF')
-  v.setUint32(4, 36 + pcm.byteLength, true)
-  writeStr(8, 'WAVE')
-  writeStr(12, 'fmt ')
-  v.setUint32(16, 16, true)
-  v.setUint16(20, 1, true)
-  v.setUint16(22, 1, true)
-  v.setUint32(24, sampleRate, true)
-  v.setUint32(28, sampleRate * 2, true)
-  v.setUint16(32, 2, true)
-  v.setUint16(34, 16, true)
-  writeStr(36, 'data')
-  v.setUint32(40, pcm.byteLength, true)
-  const body = pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength) as ArrayBuffer
-  return new Blob([header, body], { type: 'audio/wav' })
 }
 
 function decodeAudioBlob(payload: Uint8Array, codec: number, sampleRate: number): Blob | null {

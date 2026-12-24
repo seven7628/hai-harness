@@ -29,3 +29,11 @@ export function voiceEchoOf(rt: VoiceEchoInput | null | undefined, focused = fal
   if (text === '' || !ECHO_STATUSES.has(rt.status ?? '')) return { text: '', live: false, show: false }
   return { text, live: partial !== '', show: true }
 }
+
+// 话筒（Composer 自己的录音）的增量识别文本：录音中就显示，live=true（还在长字）；
+// 停止后到整段落定前 live=false（不再呼吸，但文本不闪掉）。
+export function micEchoOf(partial: string, recording: boolean): VoiceEchoView {
+  const text = partial.trim()
+  if (!text) return { text: '', live: false, show: false }
+  return { text, live: recording, show: true }
+}

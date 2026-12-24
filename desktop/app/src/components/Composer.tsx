@@ -33,7 +33,11 @@ import {
 import { getTransport } from '../transport'
 import { useVoiceStore } from '../voice/voiceStore'
 import { VOICE_GLOBAL_SESSION_ID } from '../voice/voiceRpc'
-import { voiceEchoOf } from '../lib/voiceEcho'
+import { micEchoOf, voiceEchoOf } from '../lib/voiceEcho'
+import {
+  MIC_PARTIAL_INTERVAL_MS, MIC_SAMPLE_RATE, concatInt16, downmixToInt16, int16Bytes,
+  pcm16ToWav, shouldSendMicPartial,
+} from '../lib/micPcm'
 import { sttIsLocalService } from '../lib/sttConfig'
 import { subscribeUI } from '../lib/uiBus'
 import {
@@ -316,7 +320,6 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   // 发送仍走语音会话）。语音唯一入口是桌宠，所以主窗口只读 voice.global 这一条实时状态；
   // 说话中显示 partial（呼吸点），停顿后落到 final；回答开始（speaking/ready）即隐去。
   const voiceRt = useVoiceStore((s) => s.sessions[VOICE_GLOBAL_SESSION_ID]?.realtime)
-  const { text: voiceEcho, live: voiceEchoLive, show: showVoiceEcho } = voiceEchoOf(voiceRt, Boolean(focused))
   const setText = (next: string | ((prev: string) => string)) => {
     setDraftTexts((drafts) => {
       const current = drafts[draftKey] ?? ''
@@ -514,6 +517,67 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const mediaChunksRef = useRef<Blob[]>([])
   const mediaMimeRef = useRef('audio/webm')
+  // 增量转写（用户 2026-12 要求：打开话筒就边说话边出字，不发送）：
+  // 录音期间另采一路 PCM（16k 单声道），每 ~700ms 把**当前累计的音频**送 STT 一次，
+  // 结果只显示在输入框上方的回显条里（不回写草稿、不发送）；停止时仍走原有整段转写
+  // （MediaRecorder 的 webm → transcribeBlob → 追加进草稿）。
+  const [micPartial, setMicPartial] = useState('')
+  type PcmCapture = {
+    ctx: AudioContext
+    src: MediaStreamAudioSourceNode
+    proc: ScriptProcessorNode
+    gain: GainNode
+    chunks: Int16Array[]
+    total: number
+    timer?: ReturnType<typeof setInterval>
+    inFlight: boolean
+    lastAt: number
+    lastText: string
+  }
+  const pcmRef = useRef<PcmCapture | null>(null)
+  // 回显条只有一条：话筒录音中（本窗口自己采的 PCM 增量）优先，其次是桌宠实时语音的识别文本。
+  const rtEcho = voiceEchoOf(voiceRt, Boolean(focused))
+  const micEcho = micEchoOf(micPartial, recording)
+  const { text: voiceEcho, live: voiceEchoLive, show: showVoiceEcho } = micEcho.show ? micEcho : rtEcho
+
+  const stopPcmCapture = () => {
+    const p = pcmRef.current
+    if (!p) return
+    pcmRef.current = null // 先摘引用：在途的增量结果回来时会发现自己是过期的一发
+    if (p.timer !== undefined) clearInterval(p.timer)
+    try { p.proc.onaudioprocess = null } catch { /* ignore */ }
+    try { p.src.disconnect() } catch { /* ignore */ }
+    try { p.proc.disconnect() } catch { /* ignore */ }
+    try { p.gain.disconnect() } catch { /* ignore */ }
+    void p.ctx.close().catch(() => undefined)
+  }
+
+  const sendMicPartial = async () => {
+    const p = pcmRef.current
+    if (!p || p.inFlight) return
+    const now = Date.now()
+    if (!shouldSendMicPartial({ totalSamples: p.total, lastAt: p.lastAt, inFlight: p.inFlight, now })) return
+    p.inFlight = true
+    p.lastAt = now
+    try {
+      const wav = pcm16ToWav(int16Bytes(concatInt16(p.chunks, p.total)), MIC_SAMPLE_RATE)
+      const r = await getTransport().sttTranscribe(await wav.arrayBuffer(), 'audio/wav')
+      // 这一发已被停止/重开取代：结果作废（否则停止后回显会再冒出来）
+      if (pcmRef.current !== p) return
+      if (!r.ok) return
+      const text = (r.text ?? '').trim()
+      if (!text || text === p.lastText) return
+      p.lastText = text
+      setMicPartial(text)
+    } catch {
+      /* 增量失败静默：整段转写仍在停止时进行，绝不打断录音 */
+    } finally {
+      p.inFlight = false
+    }
+  }
+
+  // 卸载时收尾（热麦克风 + 定时器都不能留在后台）
+  useEffect(() => () => stopPcmCapture(), [])
 
   const toggleRecording = async () => {
     if (recording) {
@@ -522,6 +586,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       return
     }
     setSttError('')
+    setMicPartial('')
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
       // 优先选浏览器/Electron 支持的编码；webm 为 Chromium 系（Electron）通用
@@ -533,13 +598,35 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       mr.onstop = () => {
         // 停止后释放麦克风
         for (const t of stream.getTracks()) t.stop()
+        stopPcmCapture()
         const blob = new Blob(mediaChunksRef.current, { type: mediaMimeRef.current })
-        if (blob.size === 0) { setRecording(false); return }
+        if (blob.size === 0) { setRecording(false); setMicPartial(''); return }
         setRecording(false)
         void transcribeBlob(blob)
       }
       mr.start()
       mediaRecorderRef.current = mr
+      // 同一路麦克风再采一份 PCM：只为增量回显（MediaRecorder 的 webm 仍在停止时才拿到）
+      const ctx = new AudioContext()
+      void ctx.resume().catch(() => undefined)
+      const src = ctx.createMediaStreamSource(stream)
+      const proc = ctx.createScriptProcessor(2048, 1, 1)
+      const gain = ctx.createGain()
+      gain.gain.value = 0
+      const ratio = ctx.sampleRate / MIC_SAMPLE_RATE
+      const capture: PcmCapture = {
+        ctx, src, proc, gain, chunks: [], total: 0, inFlight: false, lastAt: 0, lastText: '',
+      }
+      proc.onaudioprocess = (ev: AudioProcessingEvent) => {
+        const out = downmixToInt16(ev.inputBuffer.getChannelData(0), ratio)
+        capture.chunks.push(out)
+        capture.total += out.length
+      }
+      src.connect(proc)
+      proc.connect(gain)
+      gain.connect(ctx.destination)
+      capture.timer = setInterval(() => { void sendMicPartial() }, MIC_PARTIAL_INTERVAL_MS)
+      pcmRef.current = capture
       setRecording(true)
     } catch (e) {
       setSttError(t('composer.mic.denied'))
@@ -573,6 +660,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       setSttError(e instanceof Error ? e.message : String(e))
     } finally {
       setSttBusy(false)
+      setMicPartial('')
     }
   }
 
@@ -2184,7 +2272,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                 <PaperclipIcon size={15} />
               </button>
             )}
-            {/* 语音输入（话筒）：设置里配置了语音模型才显示；按住说话 → 松手转写 → 文字入输入框 */}
+            {/* 语音输入（话筒）：设置里配置了语音模型才显示；点一下开始（边说边在输入框上方回显识别文本，
+                不写草稿、不发送），再点一下结束 → 整段转写追加进草稿 */}
             {!mobile && sttEnabled && (
               <button
                 className={`mic-btn ${recording ? 'recording' : ''}`}
