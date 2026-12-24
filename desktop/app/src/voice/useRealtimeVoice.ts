@@ -131,6 +131,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
   const { sessionId: activeSessionId, workspace, enabled, api, t } = opts
   const rt = useVoiceStore((s) => (activeSessionId ? s.sessions[activeSessionId]?.realtime : undefined))
   const status: RealtimeVoiceStatus = rt?.status ?? 'idle'
+  const bargeIn = rt?.bargeIn === true
   const transcript = rt?.transcriptFinal || rt?.transcriptPartial || ''
   const error = rt?.error
 
@@ -927,13 +928,17 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
   }, [closeWS, stopPlayback])
 
   // 连续语音模式：一轮回答结束 / 空闲后自动开启下一段输入（直到用户静音）。
+  // 开了 barge-in 时播报期（speaking/thinking）也保持输入在线——服务端要靠这段
+  // 麦克风做关键字打断检测（voice.barge_in）；半双工时服务端仍会丢弃这些帧。
   useEffect(() => {
     if (!micOn || !activeSessionId) return
     if (!captureRef.current || inputActiveRef.current) return
     if (status === 'ready' || status === 'idle' || status === 'interrupted') {
       beginInputRef.current()
+    } else if (bargeIn && (status === 'speaking' || status === 'thinking')) {
+      beginInputRef.current()
     }
-  }, [micOn, activeSessionId, status])
+  }, [micOn, activeSessionId, status, bargeIn])
 
   // 切会话：停采集/播放/WS，避免音频串台。
   useEffect(() => {

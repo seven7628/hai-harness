@@ -369,6 +369,13 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 - **桌宠窗口几何以主进程 `petAnchor`（right/bottom）为准。** 展开/收起只从锚点换算左上角，
   绝不用 `getBounds()` 反推——快速连续切换尺寸时 macOS 的 `setBounds`/`getBounds` 会短暂
   不同步，反推会让宠物图标永久漂移；拖拽时同步更新锚点并落 `pet-window.json`。
+- **barge-in（P1）默认关，开了也只认关键字。** `voice/actor_bargein.go`：播报期麦克风
+  不再丢（`BargeIn=true` 时），每 800ms 对 1.2s 缓冲重转一次拿文本，喂 `bargein.Engine`
+  （`KeywordOnly: !BargeInFused`，因为采集 `echoCancellation:false` 没有 AEC，能量/频谱路
+  会被外放回声秒触发）；转写整段被 `resp.GeneratedText` 包含 = 回声，丢弃；
+  触发 → `voice.barge_in` 事件 + `interruptActive(user_barge_in)` + 用打断前的缓冲音频起新
+  VAD/新 turn。客户端在 `bargeIn` 为真时**播报期也保持输入在线**（`useRealtimeVoice` 的连续
+  模式 effect），半双工下服务端仍丢帧。`voice.barge_in` 是公开事件（store 清 partial 字幕）。
 - **语义端点（P2）用增量转写文本改静音阈值**（`voice/endpoint_semantic.go` +
   `EnergyVAD.SetSemanticSilenceMs`）：句末标点/语气词（。？！吗呢吧…）→ 280ms 提前收，逗号/顿号/
   连接词（然后、因为、就是…）→ 600ms 多等，看不出来 → 基础 400ms；端点原因记 `semantic`

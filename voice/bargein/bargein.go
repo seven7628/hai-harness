@@ -43,6 +43,9 @@ type Config struct {
 	MinPlaybackMs     int // ignore the first N ms of playback (TTS onset/echo tail)
 	Keywords          []string
 	MaxTranscriptRune int
+	// KeywordOnly 关掉能量/频谱/回声融合路，只认关键字。没有 AEC 的采集必须开：
+	// 外放回声会让能量路在播报刚开始就误触发。
+	KeywordOnly bool
 }
 
 // DefaultKeywords are short, unambiguous interrupt phrases. Chinese phrases
@@ -262,7 +265,7 @@ func (e *Engine) Feed(in Input) Decision {
 			d.Keyword = kwText
 			d.Score = 1
 			d.LatencyMs = 0
-		} else if e.speechMs >= e.cfg.MinSpeechMs &&
+		} else if !e.cfg.KeywordOnly && e.speechMs >= e.cfg.MinSpeechMs &&
 			energy.Score >= e.cfg.MinEnergyScore &&
 			spectral.Score >= e.cfg.MinSpectralScore && !echo.Suppress {
 			d.Trigger = true

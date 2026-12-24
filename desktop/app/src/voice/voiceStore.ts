@@ -623,6 +623,10 @@ function applyControl(rt: RealtimeVoiceState, type: string, payload: Record<stri
       if (rt.chunks[id].status === 'playing') rt.status = 'speaking'
       break
     }
+    case 'voice.barge_in':
+      // 用户在播报期用关键字打断：上一句的增量字幕立刻清掉，接下来是新的一句。
+      rt.transcriptPartial = ''
+      break
     case 'voice.response.interrupted':
       rt.status = 'interrupted'
       rt.responseId = str(payload.response_id) || rt.responseId

@@ -191,7 +191,8 @@ func StringOrEmpty(v any) string {
 	return s
 }
 
-func TestP1SpeechConfigRejectsBargeIn(t *testing.T) {
+// barge_in 现在接受（关键字打断，见 voice/actor_bargein.go），默认仍为 false。
+func TestP1SpeechConfigAcceptsBargeInKeywordOnly(t *testing.T) {
 	m, buf := testManager(t)
 	m.dispatch(command{Id: 9201, Type: CmdSpeechConfigSet, Payload: map[string]any{
 		"mode": "realtime_voice", "barge_in": true,
@@ -202,11 +203,17 @@ func TestP1SpeechConfigRejectsBargeIn(t *testing.T) {
 			resp = line
 		}
 	}
-	if resp == nil || resp["ok"] == true {
-		t.Fatalf("barge_in=true must be rejected: %v", resp)
+	if resp == nil || resp["ok"] != true {
+		t.Fatalf("barge_in=true must be accepted: %v", resp)
 	}
-	if msg, _ := resp["error"].(string); !strings.Contains(msg, "barge_in") {
-		t.Fatalf("barge_in rejection error = %q", msg)
+	m.dispatch(command{Id: 9202, Type: CmdSpeechConfigSet, Payload: map[string]any{"barge_in": false}})
+	for _, line := range readAllLines(buf) {
+		if line["event_type"] == "command_response" && line["id"] == float64(9202) {
+			resp = line
+		}
+	}
+	if resp["ok"] != true {
+		t.Fatalf("barge_in=false must be accepted: %v", resp)
 	}
 }
 

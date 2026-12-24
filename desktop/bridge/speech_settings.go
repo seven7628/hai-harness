@@ -78,7 +78,7 @@ type speechSettings struct {
 	TTSBaseURL     string
 	TTSWorkspaceID string
 
-	// realtime_voice（P2 离线 mock）配置；barge_in 在 P2 manual_only 下恒为 false。
+	// realtime_voice 配置；barge_in 打开时播报期只做关键字打断检测（无 AEC）。
 	BargeIn        bool
 	Endpointing    voice.EndpointingConfig
 	ASRProvider    string
@@ -164,10 +164,8 @@ func loadSpeechSettings() (speechSettings, error) {
 	}
 	out.Mode = mode
 	out.Enabled = v.Enabled || mode == SpeechModeTextSpeech || mode == SpeechModeRealtimeVoice
-	if v.BargeIn {
-		return out, fmt.Errorf("voice.barge_in=true 暂不支持（P2 manual_only，需 AEC 验收；见 09 D1）")
-	}
-	out.BargeIn = false
+	// barge_in 只认关键字打断（没有 AEC，能量/频谱路会被外放回声误触发，见 voice/actor_bargein.go）。
+	out.BargeIn = v.BargeIn
 	if v.Endpointing != nil {
 		ep := v.Endpointing
 		out.Endpointing = voice.EndpointingConfig{

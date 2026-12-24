@@ -1,0 +1,208 @@
+package voice
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/seven7628/hai-harness/voice/bargein"
+)
+
+// ─────────────────────────────── 打断（P1 barge-in） ───────────────────────────────
+//
+// 播报期间的麦克风帧不走 VAD/端点，只喂给 bargein.Engine 做打断检测：
+//
+//	· 没有 AEC（采集是 echoCancellation:false），能量/频谱路会被外放回声误触发，
+//	  所以默认只认**关键字**（停一下/别说了/stop…，见 bargein.DefaultKeywords）；
+//	· 关键字来自增量转写（每 BargeInASRInterval 对播放期缓冲重转一次），
+//	  转写文本若整段来自助手自己正在说的话（GeneratedText）就丢弃 —— 那是回声；
+//	· 触发后：interruptActive(user_barge_in) 打断当前播报/生成，把打断前 1.2s 的
+//	  麦克风音频当 preroll 起一个新的 VAD，用户这句话自然成为下一轮输入。
+//
+// 会话不开 BargeIn 时行为完全不变（onAudioFrame 里仍然丢麦 + 报 mic_ignored）。
+
+const (
+	bargeInBufMs = 1200
+	// bargeInASRInterval 播放期增量转写的节拍：既给关键字检测，也别把本机
+	// mlx_audio.server 打满（它同时还在合成 TTS）。
+	bargeInASRInterval = 800 * time.Millisecond
+)
+
+func (r *Runtime) bargeFormat() AudioFormat {
+	if r.currentInput != nil {
+		return r.currentInput.Format.Normalize()
+	}
+	return AudioFormat{Codec: "pcm16", SampleRate: 16000, Channels: 1, FrameMs: 20}.Normalize()
+}
+
+func (r *Runtime) bargeBufLimit() int {
+	f := r.bargeFormat()
+	bytesPerMs := f.SampleRate * f.Channels * 2 / 1000
+	if f.Codec == "pcm8" {
+		bytesPerMs = f.SampleRate * f.Channels / 1000
+	}
+	if bytesPerMs < 1 {
+		bytesPerMs = 32
+	}
+	return bargeInBufMs * bytesPerMs
+}
+
+// feedBargeIn 处理播报期间的一帧麦克风音频；返回 true 表示这一帧触发了打断。
+func (r *Runtime) feedBargeIn(data []byte) bool {
+	if r.barge == nil {
+		r.barge = bargein.New(bargein.Config{KeywordOnly: !r.cfg.BargeInFused})
+	}
+	now := r.now()
+	if r.bargeArmedAt.IsZero() {
+		r.bargeArmedAt = now
+		r.barge.Reset()
+		r.bargeTranscript = ""
+		r.bargeInFlight = false
+		r.bargeLastAt = time.Time{}
+	}
+	r.bargeBuf = append(r.bargeBuf, data...)
+	if limit := r.bargeBufLimit(); len(r.bargeBuf) > limit {
+		r.bargeBuf = append([]byte(nil), r.bargeBuf[len(r.bargeBuf)-limit:]...)
+	}
+	r.maybeBargeASR()
+	dec := r.barge.Feed(bargein.Input{
+		PCM:               data,
+		PlaybackActive:    true,
+		PlaybackElapsedMs: now.Sub(r.bargeArmedAt).Milliseconds(),
+		Transcript:        r.bargeTranscript,
+		NowMs:             now.UnixMilli(),
+	})
+	if !dec.Trigger {
+		return false
+	}
+	r.triggerBargeIn(dec)
+	return true
+}
+
+// maybeBargeASR 在播报期按节拍对缓冲音频跑一次 ASR，只为拿关键字文本。
+func (r *Runtime) maybeBargeASR() {
+	if r.asr == nil || r.bargeInFlight || r.cfg.PartialASRInterval <= 0 {
+		return
+	}
+	now := r.now()
+	if !r.bargeLastAt.IsZero() && now.Sub(r.bargeLastAt) < bargeInASRInterval {
+		return
+	}
+	in := r.currentInput
+	if in == nil {
+		return
+	}
+	if len(r.bargeBuf) < r.partialMinBytes(in.Format) {
+		return
+	}
+	format := in.Format.Normalize()
+	bytesPerMs := format.SampleRate * format.Channels * 2 / 1000
+	if format.Codec == "pcm8" {
+		bytesPerMs = format.SampleRate * format.Channels / 1000
+	}
+	if bytesPerMs < 1 {
+		bytesPerMs = 32
+	}
+	req := ASRRequest{
+		InputID: in.ID, Format: format, PCM: append([]byte(nil), r.bargeBuf...),
+		DurationMs: int64(len(r.bargeBuf) / bytesPerMs),
+	}
+	inputID := in.ID
+	r.bargeInFlight = true
+	r.bargeLastAt = now
+	r.spawn(func() {
+		ctx, cancel := context.WithTimeout(r.ctx, r.cfg.ASRTimeout)
+		defer cancel()
+		res, err := r.asr.Transcribe(ctx, req)
+		r.deliver(MsgBargeASR{InputID: inputID, Text: res.Text, Err: err})
+	})
+}
+
+func (r *Runtime) onBargeASR(m MsgBargeASR) {
+	r.bargeInFlight = false
+	if r.currentInput == nil || m.InputID != r.currentInput.ID || !r.outputActive() {
+		return
+	}
+	if m.Err != nil {
+		return
+	}
+	text := strings.TrimSpace(m.Text)
+	if text == "" {
+		return
+	}
+	if r.bargeEcho(text) {
+		// 整段来自助手自己正在说的话：是外放回声，不是用户在打断。
+		r.bargeTranscript = ""
+		return
+	}
+	r.bargeTranscript = text
+}
+
+// bargeEcho 判断转写文本是否只是助手当前播报内容的回声（归一化后整段被包含）。
+func (r *Runtime) bargeEcho(text string) bool {
+	resp := r.session.Responses[r.session.ActiveResponseID]
+	if resp == nil || resp.GeneratedText == "" {
+		return false
+	}
+	norm := func(s string) string {
+		var b strings.Builder
+		for _, ru := range strings.ToLower(s) {
+			if ru == ' ' || ru == '\t' || ru == '\n' || ru == '\r' {
+				continue
+			}
+			if strings.ContainsRune("，,。.！!？?、：:；;…\"'“”‘’（）()", ru) {
+				continue
+			}
+			b.WriteRune(ru)
+		}
+		return b.String()
+	}
+	spoken := norm(resp.GeneratedText)
+	heard := norm(text)
+	if len([]rune(heard)) < 2 {
+		return false
+	}
+	return strings.Contains(spoken, heard)
+}
+
+// triggerBargeIn 打断当前回复，并把打断前的缓冲音频起成新一句的开头。
+func (r *Runtime) triggerBargeIn(dec bargein.Decision) {
+	in := r.currentInput
+	if in == nil {
+		return
+	}
+	r.emit("voice.barge_in", map[string]any{
+		"input_id": in.ID, "reason": dec.Reason, "keyword": dec.Keyword,
+		"score": dec.Score, "latency_ms": dec.LatencyMs,
+	})
+	r.interruptActive(InterruptUserBargeIn)
+
+	preroll := r.bargeBuf
+	r.bargeBuf = nil
+	r.bargeTranscript = ""
+	r.bargeArmedAt = time.Time{}
+	r.bargeInFlight = false
+	r.bargeLastAt = time.Time{}
+	if r.barge != nil {
+		r.barge.Reset()
+	}
+	format := in.Format.Normalize()
+	r.vad = NewEnergyVAD(r.cfg.Endpointing, format.SampleRate, format.Channels)
+	r.inputEndpointDone = false
+	if len(preroll) > 0 {
+		for _, ev := range r.vad.Feed(preroll) {
+			r.handleVADEvent(ev)
+		}
+	}
+}
+
+func (r *Runtime) resetBargeIn() {
+	r.bargeBuf = nil
+	r.bargeTranscript = ""
+	r.bargeArmedAt = time.Time{}
+	r.bargeInFlight = false
+	r.bargeLastAt = time.Time{}
+	if r.barge != nil {
+		r.barge.Reset()
+	}
+}

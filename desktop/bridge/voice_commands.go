@@ -184,7 +184,7 @@ func (m *manager) voiceSessionCreateCmd(c command) {
 		Workspace:      ws,
 		AgentSessionID: sid,
 		Mode:           SpeechModeRealtimeVoice,
-		BargeIn:        false, // P2 manual_only：自动 barge-in 不接入（06 §4 / 09 P2）
+		BargeIn:        settings.BargeIn, // 关键字打断（无 AEC，融合路关着）
 		Endpointing:    endpointing,
 		InstanceEpoch:  host.instanceEpoch,
 		SealWindow:     500 * time.Millisecond,
@@ -247,9 +247,9 @@ func (m *manager) voiceSessionCreateCmd(c command) {
 		"expires_at":       time.Now().Add(voiceTicketTTL).UTC().Format(time.RFC3339),
 		"instance_epoch":   host.instanceEpoch,
 		"mode":             settings.Mode,
-		"barge_in":         false,
+		"barge_in":         settings.BargeIn,
 		"endpointing":      endpointingPayload(endpointing),
-		"features":         voiceFeaturesPayload(endpointing, speechProvidersAreMock(settings)),
+		"features":         voiceFeaturesPayload(endpointing, speechProvidersAreMock(settings), settings.BargeIn),
 		"audio": map[string]any{
 			"input":  map[string]any{"codec": "pcm16", "sample_rate": 16000, "channels": 1, "frame_ms": 20},
 			"output": map[string]any{"codec": "pcm16", "sample_rate": 24000, "channels": 1, "frame_ms": 20},
@@ -257,9 +257,9 @@ func (m *manager) voiceSessionCreateCmd(c command) {
 	})
 }
 
-func voiceFeaturesPayload(ep voice.EndpointingConfig, mock bool) map[string]any {
+func voiceFeaturesPayload(ep voice.EndpointingConfig, mock, bargeIn bool) map[string]any {
 	return map[string]any{
-		"barge_in": false, "endpointing": true, "delivery_only": false, "mock": mock,
+		"barge_in": bargeIn, "endpointing": true, "delivery_only": false, "mock": mock,
 		"endpointing_config": endpointingPayload(ep),
 	}
 }
@@ -299,9 +299,9 @@ func (m *manager) respondVoiceSessionTicket(c command, host *voiceHost, vs *brid
 		"expires_at":       time.Now().Add(voiceTicketTTL).UTC().Format(time.RFC3339),
 		"instance_epoch":   vs.instanceEpoch,
 		"mode":             SpeechModeRealtimeVoice,
-		"barge_in":         false,
+		"barge_in":         settings.BargeIn,
 		"endpointing":      endpointingPayload(endpointing),
-		"features":         voiceFeaturesPayload(endpointing, speechProvidersAreMock(settings)),
+		"features":         voiceFeaturesPayload(endpointing, speechProvidersAreMock(settings), settings.BargeIn),
 		"connected":        vs.transport != nil && vs.transport.connected(),
 	})
 }

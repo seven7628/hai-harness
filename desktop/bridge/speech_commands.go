@@ -257,10 +257,7 @@ func applySpeechSettingsPayload(cur speechSettings, p map[string]any) (speechSet
 		out.Policy = mergeSpeechPolicyPayload(out.Policy, pm)
 	}
 	if v, ok := p["barge_in"].(bool); ok {
-		if v {
-			return out, fmt.Errorf("voice.barge_in=true 暂不支持（P2 manual_only，需 AEC 验收；见 09 D1）")
-		}
-		out.BargeIn = false
+		out.BargeIn = v
 	}
 	if ep, ok := p["endpointing"].(map[string]any); ok {
 		cur := out.Endpointing

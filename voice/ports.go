@@ -83,11 +83,14 @@ type SessionConfig struct {
 	AgentSessionID string
 	Mode           string
 	BargeIn        bool
-	Endpointing    EndpointingConfig
-	InstanceEpoch  uint64
-	SealWindow     time.Duration
-	ResumeGrace    time.Duration
-	ASRTimeout     time.Duration
+	// BargeInFused 允许能量/频谱/回声融合路触发打断（默认关 = 只认关键字）：
+	// 采集没有 AEC 时，外放回声会让能量路在播报刚开始就误触发。等 AEC 落地再开。
+	BargeInFused  bool
+	Endpointing   EndpointingConfig
+	InstanceEpoch uint64
+	SealWindow    time.Duration
+	ResumeGrace   time.Duration
+	ASRTimeout    time.Duration
 	// PartialASRInterval 说话过程中的增量转写间隔（0 = 关闭）。
 	// 每过一个间隔就把当前 utterance 快照重转一次并发 voice.transcript.partial，
 	// 只服务「边说话边出字」的回显：不提交回合、不落账本，最终文本仍走

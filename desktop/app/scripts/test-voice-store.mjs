@@ -136,6 +136,11 @@ rtApply({ type: 'voice.response.chunk.updated', server_sequence: 9, generation: 
 assert.equal(useVoiceStore.getState().sessions[sid].realtime.chunks.seg1.status, 'played')
 rtApply({ type: 'voice.response.ended', server_sequence: 10, generation: 1, payload: { response_id: 'resp1', reason: 'completed' } })
 assert.equal(useVoiceStore.getState().sessions[sid].realtime.status, 'ready')
+// 关键字打断（voice.barge_in）：上一句增量字幕清空，状态由随后的 interrupted 决定
+rtApply({ type: 'voice.transcript.partial', server_sequence: 10.5, payload: { input_id: 'in1', turn_id: 't1', text: '停一' } })
+assert.equal(useVoiceStore.getState().sessions[sid].realtime.transcriptPartial, '停一')
+rtApply({ type: 'voice.barge_in', server_sequence: 10.6, payload: { input_id: 'in1', reason: 'keyword', keyword: '停一下' } })
+assert.equal(useVoiceStore.getState().sessions[sid].realtime.transcriptPartial, '')
 // interrupt path + stale generation/chunk status
 rtApply({ type: 'voice.response.interrupted', server_sequence: 11, generation: 2, payload: { response_id: 'resp2', generation: 2, reason: 'user_stop' } })
 assert.equal(useVoiceStore.getState().sessions[sid].realtime.status, 'interrupted')

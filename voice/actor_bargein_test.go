@@ -1,0 +1,109 @@
+package voice
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+// 播报期的关键字打断（P1 barge-in，保守档）：
+//
+//	· 会话开 BargeIn 时，播报期麦克风不再被丢，而是进 bargein 引擎；
+//	· 增量转写出现关键字（停一下/别说了…）→ 打断当前回复（user_barge_in）
+//	  并把打断前的缓冲音频起成新一句（新 turn）；
+//	· 转写文本若整段来自助手自己正在说的话（外放回声）→ 不触发。
+func TestActorBargeInKeywordInterruptsPlayback(t *testing.T) {
+	asr := newFakeASR("你好。")
+	rt, agent, speech, out, _ := newTestRuntime(t, asr, func(c *SessionConfig) {
+		c.BargeIn = true
+		c.PartialASRInterval = 600 * time.Millisecond
+		c.PartialASRMinAudio = 100 * time.Millisecond
+	})
+	out.waitControl(t, "voice.session.ready", time.Second)
+	_, responseID := setupActiveResponse(t, rt, out, agent, speech)
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: responseID, Text: "好的，我马上处理。"}})
+	sendReadyChunk(t, rt, "task_1", "seg_1", responseID, 1, 1, "好的，我马上处理。", 3000)
+	out.waitControl(t, "voice.response.chunk", 2*time.Second)
+	out.waitAudio(t, 1, 2*time.Second)
+	sendTaskCompleted(t, rt, "task_1", responseID, 1, time.Now())
+	_ = rt.Send(MsgPlayback{Progress: PlaybackProgress{ResponseID: responseID, Generation: 1, ChunkID: "seg_1", ChunkSeq: 1, Status: "started", PlaybackEpoch: 1}})
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		lr := s.Ledger.Response(responseID)
+		return lr != nil && lr.Playback == PlaybackPlaying
+	}, 2*time.Second)
+
+	sendInput(t, rt, "in_barge")
+	asr.Enqueue(scriptedText("停一下")) // 播报期增量转写给到的文本
+	for i := 0; i < 120; i++ {
+		if err := rt.Send(MsgAudioFrame{InputID: "in_barge", Data: loudFrames(1)}); err != nil {
+			t.Fatalf("Send frame: %v", err)
+		}
+		time.Sleep(4 * time.Millisecond)
+	}
+	ev := out.waitControl(t, "voice.barge_in", 2*time.Second)
+	if got := ev.Payload["keyword"]; got != "停一下" {
+		t.Fatalf("barge_in keyword = %v, want 停一下", got)
+	}
+	if got := ev.Payload["reason"]; got != "keyword" {
+		t.Fatalf("barge_in reason = %v, want keyword", got)
+	}
+	// 当前回复必须被打断（原因 user_barge_in）。
+	snap, err := rt.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lr := snap.Ledger.Response(responseID)
+	if lr == nil || lr.Delivery != DeliveryInterrupted {
+		t.Fatalf("ledger delivery after barge-in = %+v, want interrupted", lr)
+	}
+	// 打断的那句话成为新的一句：新 turn 落在同一个 input 上。
+	var newTurn *VoiceTurn
+	for _, tn := range snap.Turns {
+		if tn.InputID == "in_barge" {
+			newTurn = tn
+		}
+	}
+	if newTurn == nil {
+		t.Fatalf("barge-in did not start a new turn on in_barge: %+v", snap.Turns)
+	}
+}
+
+// 回声不触发：助手自己说的内容被麦克风录回来转写成同一段文字，不算用户打断。
+func TestActorBargeInIgnoresAssistantEcho(t *testing.T) {
+	asr := newFakeASR("你好。")
+	rt, agent, speech, out, _ := newTestRuntime(t, asr, func(c *SessionConfig) {
+		c.BargeIn = true
+		c.PartialASRInterval = 600 * time.Millisecond
+		c.PartialASRMinAudio = 100 * time.Millisecond
+	})
+	out.waitControl(t, "voice.session.ready", time.Second)
+	_, responseID := setupActiveResponse(t, rt, out, agent, speech)
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: responseID, Text: "好的，我马上停止这个任务。"}})
+	sendReadyChunk(t, rt, "task_1", "seg_1", responseID, 1, 1, "好的，我马上停止这个任务。", 3000)
+	out.waitControl(t, "voice.response.chunk", 2*time.Second)
+	out.waitAudio(t, 1, 2*time.Second)
+	sendTaskCompleted(t, rt, "task_1", responseID, 1, time.Now())
+	_ = rt.Send(MsgPlayback{Progress: PlaybackProgress{ResponseID: responseID, Generation: 1, ChunkID: "seg_1", ChunkSeq: 1, Status: "started", PlaybackEpoch: 1}})
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		lr := s.Ledger.Response(responseID)
+		return lr != nil && lr.Playback == PlaybackPlaying
+	}, 2*time.Second)
+
+	sendInput(t, rt, "in_echo")
+	asr.Enqueue(scriptedText("我马上停止这个任务")) // 助手自己的话（含「停止」）
+	for i := 0; i < 120; i++ {
+		if err := rt.Send(MsgAudioFrame{InputID: "in_echo", Data: loudFrames(1)}); err != nil {
+			t.Fatalf("Send frame: %v", err)
+		}
+		time.Sleep(4 * time.Millisecond)
+	}
+	for _, ev := range out.eventsSnapshot() {
+		if ev.Type == "voice.barge_in" {
+			t.Fatalf("echo must not trigger barge-in: %+v", ev.Payload)
+		}
+	}
+	snap, _ := rt.Snapshot(context.Background())
+	if lr := snap.Ledger.Response(responseID); lr == nil || lr.Delivery == DeliveryInterrupted {
+		t.Fatalf("echo interrupted the response: %+v", lr)
+	}
+}

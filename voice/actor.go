@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/seven7628/hai-harness/voice/bargein"
+
 	"github.com/seven7628/hai-harness/events/integration"
 )
 
@@ -114,6 +116,13 @@ type MsgASRPartial struct {
 	Err     error
 }
 
+// MsgBargeASR 是播报期增量转写的结果（只服务关键字打断检测）。
+type MsgBargeASR struct {
+	InputID string
+	Text    string
+	Err     error
+}
+
 type MsgSubmitResult struct {
 	TurnID string
 	Result SubmitTurnResult
@@ -179,23 +188,30 @@ type Runtime struct {
 	partialInFlight    bool
 	partialLastAt      time.Time
 	partialLastText    string
-	taskToResponse     map[string]string
-	segToChunk         map[string]string
-	taskCompleted      map[string]bool
-	loadingChunks      map[string]bool
-	inFlight           map[string]bool
-	inFlightCount      int
-	responseEnded      map[string]bool
-	turnRunEnded       map[string]bool
-	turnCompletedSent  map[string]bool
-	turnByRun          map[string]string
-	turnByResponse     map[string]string
-	pendingCancel      map[string]InterruptReason
-	sealTimers         map[string]*time.Timer
-	creditTimers       map[string]*time.Timer
-	graceTimer         *time.Timer
-	closedReason       string
-	latency            map[string]*latencyTrack
+	// 播报期打断检测（见 actor_bargein.go）。
+	barge             *bargein.Engine
+	bargeBuf          []byte
+	bargeArmedAt      time.Time
+	bargeLastAt       time.Time
+	bargeTranscript   string
+	bargeInFlight     bool
+	taskToResponse    map[string]string
+	segToChunk        map[string]string
+	taskCompleted     map[string]bool
+	loadingChunks     map[string]bool
+	inFlight          map[string]bool
+	inFlightCount     int
+	responseEnded     map[string]bool
+	turnRunEnded      map[string]bool
+	turnCompletedSent map[string]bool
+	turnByRun         map[string]string
+	turnByResponse    map[string]string
+	pendingCancel     map[string]InterruptReason
+	sealTimers        map[string]*time.Timer
+	creditTimers      map[string]*time.Timer
+	graceTimer        *time.Timer
+	closedReason      string
+	latency           map[string]*latencyTrack
 }
 
 func NewRuntime(cfg SessionConfig, agent AgentBridge, speech SpeechBridge, out Outbound, store VoiceStore, asr ASRProvider) (*Runtime, error) {
@@ -472,6 +488,8 @@ func (r *Runtime) handle(msg any) {
 		r.onASRResult(m)
 	case MsgASRPartial:
 		r.onASRPartial(m)
+	case MsgBargeASR:
+		r.onBargeASR(m)
 	case MsgSubmitResult:
 		r.onSubmitResult(m)
 	case MsgAgentEvent:
@@ -634,6 +652,7 @@ func (r *Runtime) onInputStarted(m MsgInputStarted) {
 	}
 	r.inputEndpointDone = false
 	r.micIgnoredNotified = false
+	r.resetBargeIn()
 	r.vad = NewEnergyVAD(r.cfg.Endpointing, format.SampleRate, format.Channels)
 	r.emit("voice.input.accepted", map[string]any{"input_id": r.currentInput.ID, "format": format})
 }
@@ -645,17 +664,23 @@ func (r *Runtime) onAudioFrame(m MsgAudioFrame) {
 	if r.session.Status != SessionActive {
 		return
 	}
-	// Half-duplex (P2 default): ignore microphone while TTS output is active.
-	if !r.session.BargeIn && r.outputActive() {
-		if !r.micIgnoredNotified {
-			r.micIgnoredNotified = true
-			r.emit("voice.error", map[string]any{
-				"code":     "mic_ignored_during_playback",
-				"message":  "当前为半双工模式：播报期间忽略麦克风，请先停止播报再说话",
-				"input_id": r.currentInput.ID,
-			})
+	// 播报期间：半双工（默认）丢麦；开 barge-in 时只做打断检测，不跑 VAD。
+	if r.outputActive() {
+		if !r.session.BargeIn {
+			if !r.micIgnoredNotified {
+				r.micIgnoredNotified = true
+				r.emit("voice.error", map[string]any{
+					"code":     "mic_ignored_during_playback",
+					"message":  "当前为半双工模式：播报期间忽略麦克风，请先停止播报再说话",
+					"input_id": r.currentInput.ID,
+				})
+			}
+			return
 		}
-		return
+		if !r.feedBargeIn(m.Data) {
+			return
+		}
+		// 触发了打断：这一帧之后按正常收音处理（outputActive 已经是 false）。
 	}
 	r.currentInput.Bytes += len(m.Data)
 	events := r.vad.Feed(m.Data)
@@ -683,6 +708,7 @@ func (r *Runtime) onInputCancelled(m MsgInputCancelled) {
 	r.currentInput = nil
 	r.inputEndpointDone = false
 	r.partialTurnID = ""
+	r.resetBargeIn()
 	r.vad.Reset()
 }
 
