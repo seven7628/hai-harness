@@ -31,6 +31,9 @@ import {
   type HistoryImageFingerprint, type HistoryNavigation, type InputHistoryItem,
 } from '../lib/inputHistory'
 import { getTransport } from '../transport'
+import { useVoiceStore } from '../voice/voiceStore'
+import { VOICE_GLOBAL_SESSION_ID } from '../voice/voiceRpc'
+import { voiceEchoOf } from '../lib/voiceEcho'
 import { sttIsLocalService } from '../lib/sttConfig'
 import { subscribeUI } from '../lib/uiBus'
 import {
@@ -309,6 +312,11 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   const historyScope = inputHistoryScope(workspace, activeSessionId, focused?.taskId || focused?.runId)
   const [draftTexts, setDraftTexts] = useState<Record<string, string>>({})
   const text = draftTexts[draftKey] ?? ''
+  // 桌宠实时语音的识别文本回显（用户 2026-12 决策 A：只回显，**不写草稿、不参与发送**——
+  // 发送仍走语音会话）。语音唯一入口是桌宠，所以主窗口只读 voice.global 这一条实时状态；
+  // 说话中显示 partial（呼吸点），停顿后落到 final；回答开始（speaking/ready）即隐去。
+  const voiceRt = useVoiceStore((s) => s.sessions[VOICE_GLOBAL_SESSION_ID]?.realtime)
+  const { text: voiceEcho, live: voiceEchoLive, show: showVoiceEcho } = voiceEchoOf(voiceRt, Boolean(focused))
   const setText = (next: string | ((prev: string) => string)) => {
     setDraftTexts((drafts) => {
       const current = drafts[draftKey] ?? ''
@@ -1741,6 +1749,16 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
           </div>
         ) : null}
         {attachmentNotice && <div className="attach-notice" role="status" aria-live="polite">{attachmentNotice}</div>}
+        {showVoiceEcho && (
+          /* 识别文本回显：显示在输入框里但不进草稿（textarea 的 value 不受影响，
+             回车发送也不会把它带出去）。呼吸点 + 标签是双重编码（live=说话中，静止=终稿）；
+             不用 role=status/aria-live —— partial 每 600ms 变一次，读屏会被刷屏。 */
+          <div className={`voice-echo${voiceEchoLive ? ' live' : ''}`} aria-label={t('composer.voiceEcho')}>
+            <span className="voice-echo-dot" aria-hidden="true" />
+            <span className="voice-echo-tag">{t('composer.voiceEcho')}</span>
+            <span className="voice-echo-text">{voiceEcho}</span>
+          </div>
+        )}
         <div className="input-wrap">
           <div className="input-hl" aria-hidden>
             <div className="input-hl-inner" ref={hlRef}>{text ? highlightInput(text, slashCommands) : ''}</div>

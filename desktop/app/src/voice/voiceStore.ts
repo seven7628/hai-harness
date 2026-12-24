@@ -528,9 +528,19 @@ function applyControl(rt: RealtimeVoiceState, type: string, payload: Record<stri
       rt.error = undefined
       break
     case 'voice.speech.ended':
+      // 不清 transcriptPartial：endpointing 判定结束到 voice.transcript.final 之间还有一段
+      // ASR 时延（本地 0.3-0.6s），这段里保留最后一段增量文本，输入框/气泡才不会先清空再
+      // 蹦出终稿（闪一下）。终稿由 final 清 partial，放弃的回合由 turn.cancelled 清。
       rt.status = 'transcribing'
-      rt.transcriptPartial = ''
       break
+    case 'voice.transcript.partial': {
+      // 说话中的增量转写（Go actor 每 ~600ms 发一次）：只做回显，不改状态、不动终稿；
+      // 终稿仍由 voice.transcript.final 落（它会把 partial 清空）。
+      const text = str(payload.text)
+      if (!text) break
+      rt.transcriptPartial = text
+      break
+    }
     case 'voice.transcript.final':
       rt.status = 'thinking'
       rt.turnId = str(payload.turn_id) || rt.turnId
@@ -555,6 +565,7 @@ function applyControl(rt: RealtimeVoiceState, type: string, payload: Record<stri
     }
     case 'voice.turn.cancelled': {
       rt.status = 'ready'
+      rt.transcriptPartial = ''
       const reason = str(payload.reason)
       // 用户静音取消（cancelled）与 superseded 都不是错误，不写红色错误态。
       rt.error = reason === 'no_speech' ? '未识别到语音' : reason && reason !== 'superseded' && reason !== 'cancelled' ? reason : undefined

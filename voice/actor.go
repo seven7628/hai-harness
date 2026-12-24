@@ -105,6 +105,15 @@ type MsgASRResult struct {
 	Err     error
 }
 
+// MsgASRPartial 说话过程中的增量转写结果：只用于回显（voice.transcript.partial），
+// 不提交回合、不落账本；最终文本仍由 speech.ended 之后的整段 ASR 给出。
+type MsgASRPartial struct {
+	InputID string
+	TurnID  string
+	Text    string
+	Err     error
+}
+
 type MsgSubmitResult struct {
 	TurnID string
 	Result SubmitTurnResult
@@ -166,6 +175,10 @@ type Runtime struct {
 	micIgnoredNotified bool
 	activeTurnID       string
 	asrStarted         map[string]bool
+	partialTurnID      string
+	partialInFlight    bool
+	partialLastAt      time.Time
+	partialLastText    string
 	taskToResponse     map[string]string
 	segToChunk         map[string]string
 	taskCompleted      map[string]bool
@@ -457,6 +470,8 @@ func (r *Runtime) handle(msg any) {
 		r.onInputDegraded(m)
 	case MsgASRResult:
 		r.onASRResult(m)
+	case MsgASRPartial:
+		r.onASRPartial(m)
 	case MsgSubmitResult:
 		r.onSubmitResult(m)
 	case MsgAgentEvent:
@@ -647,6 +662,7 @@ func (r *Runtime) onAudioFrame(m MsgAudioFrame) {
 	for _, ev := range events {
 		r.handleVADEvent(ev)
 	}
+	r.maybePartialASR()
 }
 
 func (r *Runtime) onInputCancelled(m MsgInputCancelled) {
@@ -666,6 +682,7 @@ func (r *Runtime) onInputCancelled(m MsgInputCancelled) {
 	r.emit("voice.input.cancelled", map[string]any{"input_id": in.ID, "reason": m.Reason})
 	r.currentInput = nil
 	r.inputEndpointDone = false
+	r.partialTurnID = ""
 	r.vad.Reset()
 }
 
@@ -712,6 +729,7 @@ func (r *Runtime) onInputStopped(m MsgInputStopped) {
 	}
 	r.currentInput = nil
 	r.inputEndpointDone = false
+	r.partialTurnID = ""
 }
 
 func (r *Runtime) handleVADEvent(ev VADEvent) {
@@ -738,6 +756,7 @@ func (r *Runtime) handleVADEvent(ev VADEvent) {
 		r.session.Turns[turn.ID] = turn
 		r.session.TurnOrder = append(r.session.TurnOrder, turn.ID)
 		r.activeTurnID = turn.ID
+		r.beginPartialASR(turn.ID)
 		tr := r.ensureLatencyTrack(turn)
 		if tr != nil {
 			tr.speechStartedAt = r.now()
@@ -751,6 +770,8 @@ func (r *Runtime) handleVADEvent(ev VADEvent) {
 			return
 		}
 		r.inputEndpointDone = true
+		// 端点之后不再有增量转写（在途结果由 onASRPartial 按 turn 状态丢弃）。
+		r.partialTurnID = ""
 		in.EndpointReason = ev.Reason
 		in.DurationMs = ev.DurationMs
 		in.Bytes = len(ev.Audio)
@@ -825,6 +846,90 @@ func (r *Runtime) startASR(turn *VoiceTurn, in *VoiceInput, pcm []byte) {
 		defer cancel()
 		res, err := r.asr.Transcribe(ctx, req)
 		r.deliver(MsgASRResult{InputID: in.ID, TurnID: turn.ID, Result: res, Err: err})
+	})
+}
+
+// ─────────────────────── 增量转写（边说话边出字） ───────────────────────
+//
+// 只在「说话中」用当前 utterance 快照重转一次并发 voice.transcript.partial：
+//   · 不提交回合、不落账本、不写错误态（失败就等最终文本，绝不打断收音）；
+//   · 同一时刻只有一发在途（partialInFlight），结果回来前不重复发请求；
+//   · 文本与上一次相同就不发（ASR 重转会反复给出同一句）。
+
+func (r *Runtime) beginPartialASR(turnID string) {
+	r.partialTurnID = turnID
+	r.partialInFlight = false
+	r.partialLastAt = time.Time{}
+	r.partialLastText = ""
+}
+
+func (r *Runtime) partialMinBytes(format AudioFormat) int {
+	f := format.Normalize()
+	bytesPerMs := f.SampleRate * f.Channels * 2 / 1000
+	if f.Codec == "pcm8" {
+		bytesPerMs = f.SampleRate * f.Channels / 1000
+	}
+	if bytesPerMs < 1 {
+		bytesPerMs = 1
+	}
+	return int(r.cfg.PartialASRMinAudio.Milliseconds()) * bytesPerMs
+}
+
+func (r *Runtime) maybePartialASR() {
+	if r.cfg.PartialASRInterval <= 0 || r.asr == nil || r.partialInFlight || r.partialTurnID == "" {
+		return
+	}
+	in := r.currentInput
+	if in == nil || r.inputEndpointDone || !r.vad.InSpeech() {
+		return
+	}
+	now := r.now()
+	if !r.partialLastAt.IsZero() && now.Sub(r.partialLastAt) < r.cfg.PartialASRInterval {
+		return
+	}
+	pcm := r.vad.UtteranceSnapshot()
+	if len(pcm) == 0 || len(pcm) < r.partialMinBytes(in.Format) {
+		return
+	}
+	format := in.Format.Normalize()
+	bytesPerMs := format.SampleRate * format.Channels * 2 / 1000
+	if format.Codec == "pcm8" {
+		bytesPerMs = format.SampleRate * format.Channels / 1000
+	}
+	if bytesPerMs < 1 {
+		bytesPerMs = 1
+	}
+	req := ASRRequest{InputID: in.ID, Format: format, PCM: pcm, DurationMs: int64(len(pcm) / bytesPerMs)}
+	turnID, inputID := r.partialTurnID, in.ID
+	r.partialInFlight = true
+	r.partialLastAt = now
+	r.spawn(func() {
+		ctx, cancel := context.WithTimeout(r.ctx, r.cfg.ASRTimeout)
+		defer cancel()
+		res, err := r.asr.Transcribe(ctx, req)
+		r.deliver(MsgASRPartial{InputID: inputID, TurnID: turnID, Text: res.Text, Err: err})
+	})
+}
+
+func (r *Runtime) onASRPartial(m MsgASRPartial) {
+	r.partialInFlight = false
+	if m.TurnID == "" || m.TurnID != r.partialTurnID {
+		return
+	}
+	turn := r.session.Turns[m.TurnID]
+	if turn == nil || turn.Status != TurnListening {
+		return
+	}
+	if m.Err != nil {
+		return
+	}
+	text := strings.TrimSpace(m.Text)
+	if text == "" || text == r.partialLastText {
+		return
+	}
+	r.partialLastText = text
+	r.emit("voice.transcript.partial", map[string]any{
+		"input_id": m.InputID, "turn_id": m.TurnID, "text": text, "final": false,
 	})
 }
 

@@ -323,5 +323,37 @@ assert.equal(rtResume.latency.turnId, 't_resume')
 assert.equal(rtResume.latency.serverTotalMs, 500)
 assert.equal(rtResume.latencyHistory.length, 1)
 
+// voice.transcript.partial：说话中的增量回显，只覆盖 transcriptPartial ——
+// 不改状态、不动终稿（终稿只由 voice.transcript.final 落）。
+rtApply({ type: 'voice.transcript.partial', server_sequence: 50, payload: { turn_id: 't9', text: '再说一句' } })
+rt = useVoiceStore.getState().sessions[sid].realtime
+assert.equal(rt.transcriptPartial, '再说一句')
+assert.equal(rt.transcriptFinal, '恢复字幕')
+assert.equal(rt.status, 'ready')
+// 说话中的自然序列：started → partial（逐次覆盖）→ ended → final（清 partial）
+rtApply({ type: 'voice.speech.started', server_sequence: 51, payload: { turn_id: 't10' } })
+rtApply({ type: 'voice.transcript.partial', server_sequence: 52, payload: { turn_id: 't10', text: '你好' } })
+rt = useVoiceStore.getState().sessions[sid].realtime
+assert.equal(rt.transcriptPartial, '你好')
+assert.equal(rt.status, 'listening')
+rtApply({ type: 'voice.transcript.partial', server_sequence: 53, payload: { turn_id: 't10', text: '你好世界' } })
+assert.equal(useVoiceStore.getState().sessions[sid].realtime.transcriptPartial, '你好世界')
+// speech.ended → transcribing 之间保留最后一段增量（否则输入框/气泡先清空再蹦终稿，闪一下）
+rtApply({ type: 'voice.speech.ended', server_sequence: 54, payload: { turn_id: 't10' } })
+rt = useVoiceStore.getState().sessions[sid].realtime
+assert.equal(rt.status, 'transcribing')
+assert.equal(rt.transcriptPartial, '你好世界')
+rtApply({ type: 'voice.transcript.final', server_sequence: 55, payload: { turn_id: 't10', text: '你好世界。' } })
+rt = useVoiceStore.getState().sessions[sid].realtime
+assert.equal(rt.transcriptFinal, '你好世界。')
+assert.equal(rt.transcriptPartial, '')
+// 放弃的回合（no_speech）必须清 partial，不能把上一段残留文本留在界面上
+rtApply({ type: 'voice.speech.started', server_sequence: 56, payload: { turn_id: 't11' } })
+rtApply({ type: 'voice.transcript.partial', server_sequence: 57, payload: { turn_id: 't11', text: '嗯' } })
+rtApply({ type: 'voice.turn.cancelled', server_sequence: 58, payload: { turn_id: 't11', reason: 'no_speech' } })
+rt = useVoiceStore.getState().sessions[sid].realtime
+assert.equal(rt.status, 'ready')
+assert.equal(rt.transcriptPartial, '')
+
 console.log('VOICE_STORE_TEST_PASS')
 process.exit(0)

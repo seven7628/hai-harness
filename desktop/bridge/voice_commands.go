@@ -180,19 +180,23 @@ func (m *manager) voiceSessionCreateCmd(c command) {
 		endpointing = voice.EndpointingConfig{}.Normalize()
 	}
 	cfg := voice.SessionConfig{
-		VoiceSessionID:    vsID,
-		Workspace:         ws,
-		AgentSessionID:    sid,
-		Mode:              SpeechModeRealtimeVoice,
-		BargeIn:           false, // P2 manual_only：自动 barge-in 不接入（06 §4 / 09 P2）
-		Endpointing:       endpointing,
-		InstanceEpoch:     host.instanceEpoch,
-		SealWindow:        500 * time.Millisecond,
-		ResumeGrace:       45 * time.Second,
-		ASRTimeout:        30 * time.Second,
-		MaxInFlightChunks: 4,
-		Mock:              speechProvidersAreMock(settings),
-		Persistence:       true,
+		VoiceSessionID: vsID,
+		Workspace:      ws,
+		AgentSessionID: sid,
+		Mode:           SpeechModeRealtimeVoice,
+		BargeIn:        false, // P2 manual_only：自动 barge-in 不接入（06 §4 / 09 P2）
+		Endpointing:    endpointing,
+		InstanceEpoch:  host.instanceEpoch,
+		SealWindow:     500 * time.Millisecond,
+		ResumeGrace:    45 * time.Second,
+		ASRTimeout:     30 * time.Second,
+		// 说话过程中的增量转写（边说话边出字）：600ms 一次、至少 300ms 音频才重转。
+		// 只影响回显；最终文本仍由整段 ASR 给出（本地 mlx_audio RTF≈0.55，600ms 够它跑完一发）。
+		PartialASRInterval: 600 * time.Millisecond,
+		PartialASRMinAudio: 300 * time.Millisecond,
+		MaxInFlightChunks:  4,
+		Mock:               speechProvidersAreMock(settings),
+		Persistence:        true,
 		OnPersistError: func(code, message string) {
 			fmt.Fprintf(os.Stderr, "voice persist error: %s: %s\n", code, message)
 			// 持久化持续失败（磁盘满等）时每记录一次就会触发；合并为至多一条在途诊断，

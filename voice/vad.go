@@ -310,6 +310,15 @@ func (v *EnergyVAD) Flush() []VADEvent {
 
 func (v *EnergyVAD) InSpeech() bool { return v.state == vadSpeech }
 
+// UtteranceSnapshot 复制当前 utterance 已累积的 PCM（不在说话中返回 nil）。
+// 只给「边说话边出字」的增量转写用：必须在 actor goroutine 里调用（vad 无锁）。
+func (v *EnergyVAD) UtteranceSnapshot() []byte {
+	if v.state != vadSpeech || len(v.utterance) == 0 {
+		return nil
+	}
+	return append([]byte(nil), v.utterance...)
+}
+
 func (v *EnergyVAD) SpeechMs() int { return v.speechMs }
 
 func pcmRMS(pcm []byte) float64 {

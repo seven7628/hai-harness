@@ -76,16 +76,23 @@ func (c EndpointingConfig) Validate() error {
 }
 
 type SessionConfig struct {
-	VoiceSessionID        string
-	Workspace             string
-	AgentSessionID        string
-	Mode                  string
-	BargeIn               bool
-	Endpointing           EndpointingConfig
-	InstanceEpoch         uint64
-	SealWindow            time.Duration
-	ResumeGrace           time.Duration
-	ASRTimeout            time.Duration
+	VoiceSessionID string
+	Workspace      string
+	AgentSessionID string
+	Mode           string
+	BargeIn        bool
+	Endpointing    EndpointingConfig
+	InstanceEpoch  uint64
+	SealWindow     time.Duration
+	ResumeGrace    time.Duration
+	ASRTimeout     time.Duration
+	// PartialASRInterval 说话过程中的增量转写间隔（0 = 关闭）。
+	// 每过一个间隔就把当前 utterance 快照重转一次并发 voice.transcript.partial，
+	// 只服务「边说话边出字」的回显：不提交回合、不落账本，最终文本仍走
+	// speech.ended → ASR → voice.transcript.final。
+	PartialASRInterval time.Duration
+	// PartialASRMinAudio 增量转写的最小音频时长（默认 300ms：更短的重转没有意义）。
+	PartialASRMinAudio    time.Duration
 	MaxInFlightChunks     int
 	DeliveryCreditTimeout time.Duration
 	Mock                  bool
@@ -114,6 +121,9 @@ func (c SessionConfig) Normalize() SessionConfig {
 	}
 	if c.ASRTimeout <= 0 {
 		c.ASRTimeout = 30 * time.Second
+	}
+	if c.PartialASRMinAudio <= 0 {
+		c.PartialASRMinAudio = 300 * time.Millisecond
 	}
 	if c.MaxInFlightChunks <= 0 {
 		c.MaxInFlightChunks = 4
