@@ -38,7 +38,6 @@ import { applyAppearance, useAppearance } from './lib/appearance'
 import { syncPlatformTheme } from './lib/platformTheme'
 import { AskTargetDialog } from './components/artifact/AskTargetDialog'
 import { SpeechPlayerHost } from './voice/SpeechPlayer'
-import { VoicePTT } from './voice/VoicePTT'
 
 // 三栏面板的稳定 id：Group.onLayoutChanged 的 layout 以 id 为键（`{[id]: percentage}`）——
 // 不显式给 id 就只能拿到库自动生成的键，读不到「右栏占多少」。拖拽时用它换算成
@@ -719,9 +718,9 @@ export default function App() {
       ) : null}
       {/* Hub 现在是 App shell 的一部分，状态栏常驻（工作区与 Hub 共用同一条底栏）。 */}
       <Statusbar />
-      {/* P1 播放器只服务 text_speech；realtime_voice 的音频由 VoicePTT 经 WS 唯一播放。 */}
+      {/* P1 播放器只服务 text_speech；realtime_voice 的音频由桌宠窗口经 WS 唯一播放
+          （主窗口不再挂语音面板：语音只有一个入口 = 桌宠）。 */}
       {voiceMode === 'text_speech' ? <SpeechPlayerHost /> : null}
-      <VoicePTT />
       {/* 会话正文的「选中 → 右键：复制 / 引用到会话」。判据在 lib/selectionQuote（有单测），
           只接管 [data-quote-scope] 里的右键，输入框一律放行系统菜单。 */}
       <SelectionMenu />

@@ -11,20 +11,35 @@ html.pet-root #root {
   overflow: hidden;
 }
 
+/* index.css 的 body::before 是主窗口的宣纸/墨晕底（整窗铺一层 radial-gradient）。
+   桌宠是透明悬浮窗：这层底会让窗口矩形在桌面上显出一块「背景 + 边框」
+   （深色主题下 4.5% 的 ink 叠在深色壁纸上就是一块灰卡）。桌宠里整层关掉。 */
+html.pet-root body::before {
+  content: none;
+}
+
 .pet-app {
   position: relative;
   box-sizing: border-box;
   width: 100%;
   height: 100vh;
-  padding: 8px;
+  padding: 0;
   display: flex;
-  align-items: flex-end;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: center;
   color: var(--ink);
   font-family: var(--font-ui);
   user-select: none;
   background: transparent;
   pointer-events: none;
+}
+
+/* 展开气泡时窗口变大（340×300），图标仍钉在右下角：气泡从图标左上方长出来，
+   拖动锚点（窗口右下角）不动，图标位置才不会跳。 */
+.pet-app.is-expanded {
+  padding: 8px 8px 22px;
+  align-items: flex-end;
+  justify-content: flex-end;
 }
 
 /* ─── 最新一轮对话气泡（悬浮在宠物左上方，右下角锚定不遮住宠物） ─── */
@@ -413,7 +428,14 @@ html.pet-root #root {
   box-sizing: border-box;
 }
 
+/* 状态行不参与居中：它平时是空的，若留在流里会把「头像 + 说话按钮」这一组
+   顶高 14px，看起来就是没居中。改成贴在图标组下方（绝对定位），居中按图标组算。 */
 .pet-status-line {
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  transform: translateX(-50%);
+  margin-top: 2px;
   height: 14px;
   min-width: 0;
   max-width: 140px;
@@ -425,6 +447,7 @@ html.pet-root #root {
   white-space: nowrap;
   text-overflow: ellipsis;
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
 }
 
 .pet-error {

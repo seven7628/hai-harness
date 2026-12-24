@@ -4,7 +4,17 @@ import './index.css'
 import { bridge } from './lib/bridge'
 
 const isPetWindow = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('pet')
-if (isPetWindow) document.documentElement.classList.add('pet-root')
+if (isPetWindow) {
+  document.documentElement.classList.add('pet-root')
+  // 透明悬浮窗：PetApp + pet.css 是动态 import，在它到达之前 index.css 的
+  // body 底色（深色主题下就是一块灰卡）已经画到窗口上了。这里的 inline 兜底
+  // 先于任何样式表生效，窗口从第一帧起就是透明的（pet.css 负责后续规则）。
+  document.documentElement.style.background = 'transparent'
+  document.body.style.background = 'transparent'
+  const preboot = document.createElement('style')
+  preboot.textContent = 'body::before{content:none!important}'
+  document.head.appendChild(preboot)
+}
 
 // TEMP-STARTUP：黑屏定位打点（renderer 侧时间轴，经 IPC 回传 main 写 electron-startup.log）
 if (bridge) {
