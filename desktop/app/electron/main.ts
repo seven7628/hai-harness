@@ -1373,6 +1373,10 @@ async function ensureBridgeBin(): Promise<{ ok: boolean; bin?: string; error?: s
     path.join(repoRoot, 'session'),
     path.join(repoRoot, 'events'),
     path.join(repoRoot, 'core'),
+    // bridge 直接依赖的语音/播报包：漏了它们时改了分段/策略不会触发 bridge 重建，
+    // Electron 复用旧二进制，表现为「修好的语音逻辑没生效」。
+    path.join(repoRoot, 'speech'),
+    path.join(repoRoot, 'voice'),
   ]
   const sourceMtime = newestMtime(devSources)
   let binMtime = 0

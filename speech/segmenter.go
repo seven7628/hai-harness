@@ -232,8 +232,9 @@ func (s *Segmenter) extract(now time.Time, final bool) []SegmentDraft {
 				cut = len(s.pending)
 			}
 		} else {
-			if b := s.strongBoundaryCut(); b > 0 {
-				cut = b
+			strong := s.strongBoundaryCut()
+			if strong > 0 && strong <= maxLen {
+				cut = strong
 			} else if len(s.pending) >= maxLen {
 				cut = s.cutByLength(maxLen)
 				// 硬切（找不到弱边界，按 maxLen 直接切）会把中文词从中间切断
@@ -243,6 +244,9 @@ func (s *Segmenter) extract(now time.Time, final bool) []SegmentDraft {
 				if cut == maxLen {
 					if b := s.weakBoundaryCutAfter(maxLen, maxLen+boundaryWaitSlack); b > 0 {
 						cut = b
+					} else if strong > 0 {
+						// 强边界在 maxLen 之外且等不到弱边界：按句末整句提交（不在字中间硬切）。
+						cut = strong
 					} else if len(s.pending) < maxLen+boundaryWaitSlack {
 						cut = 0
 					}

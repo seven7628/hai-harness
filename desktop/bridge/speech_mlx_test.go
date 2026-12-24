@@ -190,3 +190,36 @@ func TestSpeechMLXAudioLive(t *testing.T) {
 		t.Fatalf("empty transcript")
 	}
 }
+
+func TestMLXAudioPolicyDefaults(t *testing.T) {
+	// realtime_voice 默认：首段 8 / 最小 2 / 最大 15 / 150ms / 串行 1（本机 TTS 服务合批会拖慢短段）。
+	rt := speechSettings{Mode: SpeechModeRealtimeVoice, Provider: "mlx_audio"}.toSpeechPolicy()
+	if rt.FirstSegmentLength != 8 || rt.MinSegmentLength != 2 || rt.MaxSegmentLength != 15 ||
+		rt.MaxWaitDuration != 150*time.Millisecond || rt.MaxConcurrent != 1 {
+		t.Fatalf("mlx realtime policy = first=%d min=%d max=%d wait=%v concurrent=%d",
+			rt.FirstSegmentLength, rt.MinSegmentLength, rt.MaxSegmentLength, rt.MaxWaitDuration, rt.MaxConcurrent)
+	}
+	// text_speech：同样首段/最大段/并发（wait 保持 300ms 默认）。
+	ts := speechSettings{Mode: SpeechModeTextSpeech, Provider: "mlx_audio"}.toSpeechPolicy()
+	if ts.FirstSegmentLength != 8 || ts.MinSegmentLength != 2 || ts.MaxSegmentLength != 15 ||
+		ts.MaxWaitDuration != 300*time.Millisecond || ts.MaxConcurrent != 1 {
+		t.Fatalf("mlx text_speech policy = first=%d min=%d max=%d wait=%v concurrent=%d",
+			ts.FirstSegmentLength, ts.MinSegmentLength, ts.MaxSegmentLength, ts.MaxWaitDuration, ts.MaxConcurrent)
+	}
+	if p := (speechSettings{Mode: SpeechModeRealtimeVoice, Provider: "mlx-audio"}).toSpeechPolicy(); p.MinSegmentLength != 2 || p.MaxConcurrent != 1 {
+		t.Fatalf("mlx alias policy = %+v", p)
+	}
+	// 显式用户配置优先。
+	explicit := speechSettings{Mode: SpeechModeRealtimeVoice, Provider: "mlx_audio", Policy: speechPolicyConfig{
+		FirstSegmentLength: 12, MinSegmentLength: 4, MaxSegmentLength: 30, MaxWaitMs: 400, MaxConcurrent: 2,
+	}}.toSpeechPolicy()
+	if explicit.FirstSegmentLength != 12 || explicit.MinSegmentLength != 4 || explicit.MaxSegmentLength != 30 ||
+		explicit.MaxWaitDuration != 400*time.Millisecond || explicit.MaxConcurrent != 2 {
+		t.Fatalf("explicit policy not preserved: %+v", explicit)
+	}
+	// 云端 provider 的 realtime 默认不受影响（min=4 / 并发 2 / max=60）。
+	cloud := speechSettings{Mode: SpeechModeRealtimeVoice, Provider: "aliyun_dashscope"}.toSpeechPolicy()
+	if cloud.MinSegmentLength != 4 || cloud.MaxConcurrent != 2 || cloud.MaxSegmentLength != 60 {
+		t.Fatalf("aliyun realtime policy changed: %+v", cloud)
+	}
+}

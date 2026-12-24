@@ -192,6 +192,26 @@ func (s speechSettings) toSpeechPolicy() speech.SpeechPolicy {
 		p.MinSegmentLength = 4
 		p.MaxWaitDuration = 150 * time.Millisecond
 	}
+	// 本机 mlx_audio TTS（非流式、RTF≈0.55、单次合成 ~0.5s 固定开销 + ~0.1s/字）的默认 profile：
+	//   - 首段更短（first=8 / min=2 / max=15）：强边界短句（「你好！」）能直接成为首段
+	//     （实测首声 ~0.6s；min=4 要等第一个逗号 ~2.0s），后续段按逗号切小，串行合成也跟得上播放。
+	//   - MaxConcurrent=1：mlx_audio.server 会把同一批到达的同音色请求合成一批生成，短段被长段
+	//     拖慢（实测「你好！」单独 796ms，同毫秒并发 2398ms）；RTF<1，串行足够跟上播放。
+	// 显式配置（settings.voice.speech.policy）仍然优先（在下方逐个覆盖）。
+	if normalizeSpeechProviderName(s.Provider) == "mlx_audio" {
+		if c.FirstSegmentLength <= 0 {
+			p.FirstSegmentLength = 8
+		}
+		if c.MinSegmentLength <= 0 {
+			p.MinSegmentLength = 2
+		}
+		if c.MaxSegmentLength <= 0 {
+			p.MaxSegmentLength = 15
+		}
+		if c.MaxConcurrent <= 0 {
+			p.MaxConcurrent = 1
+		}
+	}
 	if c.Streaming {
 		p.Streaming = true
 	}

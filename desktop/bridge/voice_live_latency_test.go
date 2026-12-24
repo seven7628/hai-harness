@@ -1,12 +1,24 @@
 package main
 
-// 真实延迟 smoke（默认 skip，仅 VOICE_LIVE_TEST=1 + ALIYUN_API_KEY/DASHSCOPE_API_KEY 时联网）：
-//   VOICE_LIVE_TEST=1 ALIYUN_API_KEY=... go test ./desktop/bridge -run TestVoiceLiveAliyunLatencyTrace -count=1 -v
+// 真实延迟 trace（默认 skip，仅 VOICE_LIVE_TEST=1 时跑；ASR/TTS 可选阿里云或本机 mlx_audio）：
 //
-// 用真实阿里云百炼 ASR + TTS 跑一轮完整 Voice Runtime 回合（LLM 用固定文本 stub，
-// 不消耗 LLM 额度；若需真实 LLM 延迟，可在真实会话里看 VoiceLatencyPanel）。
+//	阿里云：VOICE_LIVE_TEST=1 ALIYUN_API_KEY=... \
+//	  go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v
+//	本机 mlx_audio：VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio \
+//	  MLX_AUDIO_TTS_MODEL=<模型目录> MLX_AUDIO_ASR_MODEL=<模型目录> \
+//	  go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v
+//
+// 用真实 ASR + TTS 跑一轮完整 Voice Runtime 回合（LLM 用固定文本 stub，不消耗 LLM 额度；
+// 若需真实 LLM 延迟，可在真实会话里看 VoiceLatencyPanel）。
 // 产出走 voice/latency.go 的 TurnLatency 设计：silence_wait/asr/llm_start/first_words/
-// first_sentence/first_sound/delivery 各阶段毫秒 + server_total_ms。
+// first_sentence/first_sound/delivery 各阶段毫秒 + server_total_ms，并打印每段 ready 时间线
+// 便于对比分段/并发策略：
+//
+//	VOICE_LIVE_REPLY_TEXT / VOICE_LIVE_FIRST_SEGMENT / VOICE_LIVE_MIN_SEGMENT /
+//	VOICE_LIVE_MAX_SEGMENT / VOICE_LIVE_MAX_WAIT_MS / VOICE_LIVE_MAX_CONCURRENT /
+//	VOICE_LIVE_SILENCE_MS / VOICE_LIVE_STUB_CHUNK_RUNES / VOICE_LIVE_STUB_CHUNK_MS /
+//	VOICE_LIVE_TTS_VOICE
+//
 // 纪律：key 只从环境变量读，不打印、不写盘、不进日志；调用硬上限 2 次 TTS + 1 次 ASR，
 // 文本 ≤16 字符。
 
@@ -152,7 +164,33 @@ func (a *liveLatencyAgent) send(ev voice.AgentEvent) {
 func (a *liveLatencyAgent) run(ctx context.Context, req voice.SubmitTurnRequest) {
 	if a.llm == nil {
 		a.send(voice.AgentEvent{Kind: voice.AgentResponseStartedEv, TurnID: req.TurnID, RunID: "live_run", ResponseID: "live_resp", Model: "live-llm-stub", Timestamp: time.Now()})
-		a.send(voice.AgentEvent{Kind: voice.AgentResponseDeltaEv, TurnID: req.TurnID, RunID: "live_run", ResponseID: "live_resp", Text: a.stubText, Sequence: 1, Timestamp: time.Now()})
+		// 可选模拟 LLM 流式吐字（VOICE_LIVE_STUB_CHUNK_RUNES / _MS）：一次性 delta 会让
+		// 分段器在 Flush 时同时提交所有段（时序不真实）；实时语音里首段在第一个句读就到了。
+		runes := []rune(a.stubText)
+		chunkRunes := envInt("VOICE_LIVE_STUB_CHUNK_RUNES")
+		chunkDelay := time.Duration(envInt("VOICE_LIVE_STUB_CHUNK_MS")) * time.Millisecond
+		if chunkRunes > 0 && chunkDelay > 0 && chunkRunes < len(runes) {
+			var seq uint64
+			for i := 0; i < len(runes); i += chunkRunes {
+				end := i + chunkRunes
+				if end > len(runes) {
+					end = len(runes)
+				}
+				seq++
+				a.send(voice.AgentEvent{Kind: voice.AgentResponseDeltaEv, TurnID: req.TurnID, RunID: "live_run", ResponseID: "live_resp", Text: string(runes[i:end]), Sequence: seq, Timestamp: time.Now()})
+				if end < len(runes) {
+					timer := time.NewTimer(chunkDelay)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+				}
+			}
+		} else {
+			a.send(voice.AgentEvent{Kind: voice.AgentResponseDeltaEv, TurnID: req.TurnID, RunID: "live_run", ResponseID: "live_resp", Text: a.stubText, Sequence: 1, Timestamp: time.Now()})
+		}
 		a.send(voice.AgentEvent{Kind: voice.AgentResponseCompletedEv, TurnID: req.TurnID, RunID: "live_run", ResponseID: "live_resp", Text: a.stubText, Complete: true, Timestamp: time.Now()})
 		a.send(voice.AgentEvent{Kind: voice.AgentRunEndedEv, TurnID: req.TurnID, RunID: "live_run", Status: "completed", Timestamp: time.Now()})
 		return
@@ -513,18 +551,74 @@ func wavToPCM16Mono16k(data []byte) ([]byte, error) {
 	return out, nil
 }
 
-func TestVoiceLiveAliyunLatencyTrace(t *testing.T) {
-	if os.Getenv("VOICE_LIVE_TEST") != "1" {
-		t.Skip("VOICE_LIVE_TEST != 1; live Aliyun latency smoke disabled")
+// liveLatencyProviders 按 VOICE_LIVE_TTS_PROVIDER / VOICE_LIVE_ASR_PROVIDER 选 provider：
+// 默认 aliyun_dashscope（需 ALIYUN_API_KEY/DASHSCOPE_API_KEY）；mlx_audio 走本机
+// mlx_audio.server（MLX_AUDIO_TTS_MODEL / MLX_AUDIO_ASR_MODEL / MLX_AUDIO_BASE_URL，无需 key）。
+func liveLatencyProviders(t *testing.T) (speech.TTSProvider, voice.ASRProvider, speech.VoiceSpec) {
+	t.Helper()
+	ttsName := strings.ToLower(strings.TrimSpace(os.Getenv("VOICE_LIVE_TTS_PROVIDER")))
+	if ttsName == "" {
+		ttsName = "aliyun_dashscope"
+	}
+	asrName := strings.ToLower(strings.TrimSpace(os.Getenv("VOICE_LIVE_ASR_PROVIDER")))
+	if asrName == "" {
+		asrName = "aliyun_dashscope"
 	}
 	key := strings.TrimSpace(os.Getenv("ALIYUN_API_KEY"))
 	if key == "" {
 		key = strings.TrimSpace(os.Getenv("DASHSCOPE_API_KEY"))
 	}
-	if key == "" {
-		t.Skip("VOICE_LIVE_TEST=1 but ALIYUN_API_KEY/DASHSCOPE_API_KEY is not set")
+	aliyunBase := strings.TrimSpace(os.Getenv("VOICE_LIVE_BASE_URL"))
+	mlxBase := strings.TrimSpace(os.Getenv("MLX_AUDIO_BASE_URL"))
+	voiceOverride := strings.TrimSpace(os.Getenv("VOICE_LIVE_TTS_VOICE"))
+
+	var ttsProv speech.TTSProvider
+	var voiceSpec speech.VoiceSpec
+	switch ttsName {
+	case "aliyun_dashscope":
+		if key == "" {
+			t.Skip("VOICE_LIVE_TEST=1 but ALIYUN_API_KEY/DASHSCOPE_API_KEY is not set")
+		}
+		ttsProv = speechtts.NewAliyunDashScopeProvider(speechtts.AliyunDashScopeConfig{APIKey: key, BaseURL: aliyunBase})
+		voiceSpec = speech.VoiceSpec{Provider: "aliyun_dashscope", Model: "qwen3-tts-flash", VoiceID: "Cherry", Language: "zh-CN", Format: "wav", SampleRate: 24000, Channels: 1}
+	case "mlx_audio":
+		model := strings.TrimSpace(os.Getenv("MLX_AUDIO_TTS_MODEL"))
+		if model == "" {
+			t.Skip("mlx_audio 需要 MLX_AUDIO_TTS_MODEL（本机模型目录）")
+		}
+		voiceSpec = speech.VoiceSpec{Provider: "mlx_audio", Model: model, VoiceID: "Vivian", Language: "zh-CN", Format: "wav", SampleRate: 24000, Channels: 1}
+		ttsProv = speechtts.NewMLXAudioProvider(speechtts.MLXAudioConfig{BaseURL: mlxBase, Model: model})
+	default:
+		t.Fatalf("unsupported VOICE_LIVE_TTS_PROVIDER=%q", ttsName)
 	}
-	baseURL := strings.TrimSpace(os.Getenv("VOICE_LIVE_BASE_URL"))
+	if voiceOverride != "" {
+		voiceSpec.VoiceID = voiceOverride
+	}
+
+	var asrProv voice.ASRProvider
+	switch asrName {
+	case "aliyun_dashscope":
+		if key == "" {
+			t.Skip("VOICE_LIVE_TEST=1 but ALIYUN_API_KEY/DASHSCOPE_API_KEY is not set")
+		}
+		asrProv = voiceasr.NewAliyunDashScopeProvider(voiceasr.AliyunDashScopeConfig{APIKey: key, BaseURL: aliyunBase, Model: "qwen3-asr-flash"})
+	case "mlx_audio":
+		model := strings.TrimSpace(os.Getenv("MLX_AUDIO_ASR_MODEL"))
+		if model == "" {
+			t.Skip("mlx_audio 需要 MLX_AUDIO_ASR_MODEL（本机模型目录）")
+		}
+		asrProv = voiceasr.NewMLXAudioProvider(voiceasr.MLXAudioConfig{BaseURL: mlxBase, Model: model})
+	default:
+		t.Fatalf("unsupported VOICE_LIVE_ASR_PROVIDER=%q", asrName)
+	}
+	return ttsProv, asrProv, voiceSpec
+}
+
+func TestVoiceLiveLatencyTrace(t *testing.T) {
+	if os.Getenv("VOICE_LIVE_TEST") != "1" {
+		t.Skip("VOICE_LIVE_TEST != 1; live latency trace disabled")
+	}
+	ttsProvider, asrProvider, voiceSpec := liveLatencyProviders(t)
 	const inputText = "你好"
 	replyText := strings.TrimSpace(os.Getenv("VOICE_LIVE_REPLY_TEXT"))
 	if replyText == "" {
@@ -553,14 +647,11 @@ func TestVoiceLiveAliyunLatencyTrace(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	ttsProvider := speechtts.NewAliyunDashScopeProvider(speechtts.AliyunDashScopeConfig{APIKey: key, BaseURL: baseURL})
-	asrProvider := voiceasr.NewAliyunDashScopeProvider(voiceasr.AliyunDashScopeConfig{APIKey: key, BaseURL: baseURL, Model: "qwen3-asr-flash"})
-
 	// 1) 先用真实 TTS 造一段用户语音（用于喂给真实 ASR；耗时单独打印，不计入回合延迟）。
 	t0 := time.Now()
 	userAudio, err := ttsProvider.Synthesize(ctx, speech.TTSSynthesizeRequest{
 		Text:   inputText,
-		Voice:  speech.VoiceSpec{Provider: "aliyun_dashscope", Model: "qwen3-tts-flash", VoiceID: "Cherry", Language: "zh-CN"},
+		Voice:  voiceSpec,
 		Format: "wav",
 	})
 	genTTSMs := time.Since(t0).Milliseconds()
@@ -588,28 +679,50 @@ func TestVoiceLiveAliyunLatencyTrace(t *testing.T) {
 	if v := envInt("VOICE_LIVE_MIN_SEGMENT"); v > 0 {
 		policy.MinSegmentLength = v
 	}
+	if v := envInt("VOICE_LIVE_MAX_SEGMENT"); v > 0 {
+		policy.MaxSegmentLength = v
+	}
 	if v := envInt("VOICE_LIVE_MAX_WAIT_MS"); v > 0 {
 		policy.MaxWaitDuration = time.Duration(v) * time.Millisecond
 	}
 	if v := envInt("VOICE_LIVE_MAX_CONCURRENT"); v > 0 {
 		policy.MaxConcurrent = v
 	}
+	silenceMs := envInt("VOICE_LIVE_SILENCE_MS")
+	if silenceMs <= 0 {
+		silenceMs = 500
+	}
 	type speechMark struct {
-		typ integration.Type
-		at  time.Time
+		typ       integration.Type
+		at        time.Time
+		segmentID string
+		seq       uint64
+		text      string
+		durMs     int64
 	}
 	var speechMu sync.Mutex
 	var speechMarks []speechMark
 	speechStarted := time.Now()
 	speechRT, err := speech.NewRuntime(speech.RuntimeConfig{
 		AgentSessionID: "live-latency", Workspace: "live-latency",
-		Voice:    speech.VoiceSpec{Provider: "aliyun_dashscope", Model: "qwen3-tts-flash", VoiceID: "Cherry", Language: "zh-CN", Format: "wav", SampleRate: 24000, Channels: 1},
+		Voice:    voiceSpec,
 		Policy:   policy,
 		Provider: ttsProvider,
 		Store:    store,
 		Sink: func(ev integration.Event) {
+			m := speechMark{typ: ev.Type, at: time.Now()}
+			switch ev.Type {
+			case integration.TypeSpeechSegmentCreated:
+				if p, ok := ev.Payload.(integration.SpeechSegmentCreated); ok {
+					m.segmentID, m.seq, m.text = p.SegmentID, p.Sequence, p.NormalizedText
+				}
+			case integration.TypeSpeechSegmentReady:
+				if p, ok := ev.Payload.(integration.SpeechSegmentReady); ok {
+					m.segmentID, m.seq, m.text, m.durMs = p.SegmentID, p.Sequence, p.NormalizedText, p.DurationMs
+				}
+			}
 			speechMu.Lock()
-			speechMarks = append(speechMarks, speechMark{typ: ev.Type, at: time.Now()})
+			speechMarks = append(speechMarks, m)
 			speechMu.Unlock()
 			if vrt != nil {
 				_ = vrt.Send(voice.MsgSpeechEvent{Event: ev})
@@ -634,7 +747,7 @@ func TestVoiceLiveAliyunLatencyTrace(t *testing.T) {
 		Mode:           "realtime_voice",
 		BargeIn:        false,
 		Endpointing: voice.EndpointingConfig{
-			FrameMs: 20, SpeechStartFrames: 3, MinSpeechMs: 100, SilenceMs: 500,
+			FrameMs: 20, SpeechStartFrames: 3, MinSpeechMs: 100, SilenceMs: silenceMs,
 			MaxUtteranceMs: 30000, CooldownMs: 0, PrerollMs: 100,
 		},
 		InstanceEpoch: 1,
@@ -763,6 +876,13 @@ func TestVoiceLiveAliyunLatencyTrace(t *testing.T) {
 	speechMu.Lock()
 	segCreated, segReady, segSynth := 0, 0, 0
 	firstReadyMs, lastReadyMs, taskDoneMs := int64(-1), int64(-1), int64(-1)
+	type readySeg struct {
+		Seq     uint64
+		ReadyMs int64
+		DurMs   int64
+		Text    string
+	}
+	var timeline []readySeg
 	for _, m := range speechMarks {
 		ms := m.at.Sub(speechStarted).Milliseconds()
 		switch m.typ {
@@ -776,6 +896,7 @@ func TestVoiceLiveAliyunLatencyTrace(t *testing.T) {
 				firstReadyMs = ms
 			}
 			lastReadyMs = ms
+			timeline = append(timeline, readySeg{Seq: m.seq, ReadyMs: ms, DurMs: m.durMs, Text: m.text})
 		case integration.TypeSpeechTaskCompleted, integration.TypeSpeechTaskPartialCompleted, integration.TypeSpeechTaskFailed:
 			if taskDoneMs < 0 {
 				taskDoneMs = ms
@@ -785,9 +906,16 @@ func TestVoiceLiveAliyunLatencyTrace(t *testing.T) {
 	speechMu.Unlock()
 	t.Logf("live latency: llm=%s reasoning_chars=%d first_reasoning_ms=%d tts_input_gen_ms=%d asr_chars=%d server_total_ms=%d stages=[%s] providers=%v settings=%v",
 		llmMode, reasoningChars, reasoningMs, genTTSMs, len([]rune(finalText)), lat.ServerTotalMs, strings.Join(parts, " "), lat.Providers, lat.Settings)
-	t.Logf("live tts: policy(first=%d min=%d max_wait_ms=%d concurrent=%d) segments_created=%d synthesizing=%d ready=%d first_ready_ms=%d last_ready_ms=%d task_done_ms=%d",
-		policy.FirstSegmentLength, policy.MinSegmentLength, policy.MaxWaitDuration.Milliseconds(), policy.MaxConcurrent,
+	t.Logf("live tts: policy(first=%d min=%d max=%d max_wait_ms=%d concurrent=%d) segments_created=%d synthesizing=%d ready=%d first_ready_ms=%d last_ready_ms=%d task_done_ms=%d",
+		policy.FirstSegmentLength, policy.MinSegmentLength, policy.MaxSegmentLength, policy.MaxWaitDuration.Milliseconds(), policy.MaxConcurrent,
 		segCreated, segSynth, segReady, firstReadyMs, lastReadyMs, taskDoneMs)
+	if len(timeline) > 0 {
+		segs := make([]string, 0, len(timeline))
+		for _, s := range timeline {
+			segs = append(segs, fmt.Sprintf("#%d ready=%dms dur=%dms %q", s.Seq, s.ReadyMs, s.DurMs, s.Text))
+		}
+		t.Logf("live tts segments: %s", strings.Join(segs, " | "))
+	}
 	if len(lat.Stages) == 0 || lat.Stages[len(lat.Stages)-1].Key != "delivery" {
 		t.Fatalf("incomplete latency stages: %+v", lat.Stages)
 	}

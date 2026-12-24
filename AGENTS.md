@@ -383,6 +383,14 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   `VOICE_LIVE_ASR_PROVIDER=mlx_audio` / `VOICE_LIVE_TTS_PROVIDER=mlx_audio` + `VOICE_LIVE_ASR_MODEL` /
   `VOICE_LIVE_TTS_MODEL`（LLM 仍走 `VOICE_LIVE_LLM_*` + `ALIYUN_API_KEY`）；`GO_CODE_DESKTOP_BIN` 指定
   现成 bridge，避免覆盖正在运行的 app 的 `dist/hai-bridge`。
+  本机 TTS 的默认策略（`speech_settings.go` 的 `toSpeechPolicy`，显式 `voice.speech.policy` 仍优先）：
+  `first=8 / min=2 / max=15 / max_concurrent=1`（text_speech 的 `max_wait_ms` 保持 300，realtime 150）。
+  两条实测依据：①`min=2` 让「你好！」这类强边界短句直接成为首段（首声 ~0.6-0.9s，min=4 要等到第一个逗号
+  ~2.0-2.2s）；②`mlx_audio.server` 会把**同一批同时到达**的同音色请求合成一批生成，短段被长段拖慢
+  （「你好！」单独 796ms → 同毫秒并发 2398ms），RTF≈0.55 串行足够，所以默认 MaxConcurrent=1。
+  `speech/segmenter.go`：强边界在 `max_len` 之外时先按 maxLen/弱边界切（≥70% 窗口内找弱边界），
+  等不到弱边界才退回句末强边界整句提交——整段一次性到达与流式到达分段一致，不在字中硬切。
+  `max_wait_ms` 不要小于 LLM 的 token 间隔（真流式 ~30-80ms）：实测 50ms 会把回复切成 5 个 2-4 字碎片。
 - **E2E 的 `HOME` 是临时目录，必须给 Electron 传 `--use-mock-keychain`。** 否则
   `safeStorage.encryptString` 会弹 macOS 钥匙串授权框并同步阻塞主进程，点击/保存永久挂起
   （表现为 Playwright click 超时，而非保存逻辑失败）。
@@ -399,7 +407,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | LLM 超时/重试（客户端类口径：无默认 TTFT 闸、3 次尝试、已产出不重试） | `go test ./agents/ -run 'Retry|Partial|Stall|FirstChunk|Compress' -count=1` |
 | 实时语音 P0 事件/取消契约（`response_id`、`llm_cancelled`、`tool_approval_resolved`、`cancel_*`、`input_ids/turn_id`、chunk `sequence`） | `go test ./events/... ./agents ./session ./tools -run 'P0|ApprovalResolved|Increment|Mapping' -count=1 && go test ./desktop/bridge/ -run 'TestP0' -count=1 && cd desktop/app && npx tsc --noEmit -p tsconfig.json` |
 | 语音播报 P1（text_speech / fake TTS / `voice_event`）与实时语音 P2（voice actor / Ledger / VAD / 本地 WS / PTT / cleanup / metrics） | `go test ./speech/... ./voice/... -count=1 -race && go test ./desktop/bridge/ -run 'TestP1|TestP2|TestVoice|TestSpeech' -count=1`, `cd desktop/app && npm run test:voice && npm run test:store && npm run test:settings-store` |
-| 本地 ASR/TTS（`mlx_audio` provider / Qwen3-0.6B / 音色下拉） | `go test ./voice/asr ./speech/tts ./desktop/bridge -run 'MLXAudio' -count=1`, `cd desktop/app && npm run test:tts-voices && npm run e2e:pet`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioASRLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./desktop/bridge -run TestSpeechMLXAudioLive -count=1 -v`；桌宠端到端（本机 ASR/TTS）：`VOICE_LIVE_TEST=1 VOICE_LIVE_ASR_PROVIDER=mlx_audio VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_MODEL=<目录> VOICE_LIVE_TTS_MODEL=<目录> VOICE_LIVE_LLM_MODEL=<模型> VOICE_LIVE_LLM_BASE_URL=<LLM 端点> ALIYUN_API_KEY=<LLM key> node e2e/verify_desktop_pet_live.mjs` |
+| 本地 ASR/TTS（`mlx_audio` provider / Qwen3-0.6B / 音色下拉） | `go test ./voice/asr ./speech/tts ./desktop/bridge -run 'MLXAudio' -count=1`, `cd desktop/app && npm run test:tts-voices && npm run e2e:pet`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioASRLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./desktop/bridge -run TestSpeechMLXAudioLive -count=1 -v`、分段策略/时延 trace：`VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> VOICE_LIVE_REPLY_TEXT=… VOICE_LIVE_FIRST_SEGMENT=8 VOICE_LIVE_MIN_SEGMENT=2 VOICE_LIVE_MAX_SEGMENT=15 VOICE_LIVE_MAX_WAIT_MS=150 VOICE_LIVE_MAX_CONCURRENT=1 go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v`；桌宠端到端（本机 ASR/TTS）：`VOICE_LIVE_TEST=1 VOICE_LIVE_ASR_PROVIDER=mlx_audio VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_MODEL=<目录> VOICE_LIVE_TTS_MODEL=<目录> VOICE_LIVE_LLM_MODEL=<模型> VOICE_LIVE_LLM_BASE_URL=<LLM 端点> ALIYUN_API_KEY=<LLM key> node e2e/verify_desktop_pet_live.mjs` |
 | 桌宠悬浮窗 / 全局实时语音 / 点击说话·静音（`e2e:pet`） | `cd desktop/app && npm run e2e:pet && npm run test:pet-bubble`（真 Electron：168×168 置顶可拖动、点击说话/静音、右键设置、密钥只落 keys.json、无项目会话可启用、隐藏停麦、主窗关闭后仍可说话；`e2e:pet:live` 是 `VOICE_LIVE_TEST=1` opt-in 的真实 ASR/LLM/TTS 验收） |
 | 零依赖打断模块（`voice/bargein`：能量/频谱/回声门/关键词正则并行融合） | `go test ./voice/bargein/ -count=1 -race`（含 `BenchmarkEngineFeed`） |
 | MCP 服务器名校验 / 工具清单刷新 / 撞名可见 | `go test ./mcp/ -count=1 && go test ./desktop/bridge/ -run 'MCP|Mcp' -count=1` |

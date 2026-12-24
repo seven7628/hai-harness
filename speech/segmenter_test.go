@@ -258,3 +258,43 @@ func TestSegmenterWeakBoundaryWaitChunkInvariance(t *testing.T) {
 		t.Fatalf("首段应在逗号后切分，got=%+v", base)
 	}
 }
+
+// 整句超过 maxLen 时先按 maxLen/弱边界切（「我是你的软件工程助手，|很高兴认识你。」），
+// 不在 maxLen 处字中硬切；等不到弱边界才退回句末强边界整句提交（既有语义）。
+// 整段一次性到达与流式到达必须产出相同分段（本机 mlx_audio TTS 段越小越早出声）。
+func TestSegmenterLongSentenceCutsAtWeakBoundaryBeforeStrong(t *testing.T) {
+	p := DefaultPolicy().Normalize()
+	p.FirstSegmentLength = 8
+	p.MinSegmentLength = 2
+	p.MaxSegmentLength = 15
+	p.MaxWaitDuration = 150 * time.Millisecond
+	now := time.Unix(1700000000, 0)
+	text := "你好！我是你的软件工程助手，很高兴认识你。"
+	want := []string{"你好！", "我是你的软件工程助手，", "很高兴认识你。"}
+
+	check := func(name string, chunks []string) {
+		t.Helper()
+		got := collectDrafts(NewSegmenter(p, func() time.Time { return now }), chunks, now)
+		if len(got) != len(want) {
+			t.Fatalf("%s: got %d drafts %+v, want %q", name, len(got), got, want)
+		}
+		for i := range want {
+			if got[i].SpeakText != want[i] {
+				t.Fatalf("%s: draft %d = %q, want %q", name, i, got[i].SpeakText, want[i])
+			}
+		}
+	}
+	check("whole", []string{text})
+	check("runes", splitRunes(text))
+	check("2", splitFixed(text, 2))
+	check("5", splitFixed(text, 5))
+
+	// 无弱边界的超长句：仍按句末提交整句，不在字中间硬切。
+	seg := NewSegmenter(p, func() time.Time { return now })
+	sentence := "如果没有的话我们再看一下网络连接是否正常。"
+	got := seg.FeedAt(sentence, now)
+	got = append(got, seg.Flush()...)
+	if len(got) != 1 || got[0].SpeakText != sentence {
+		t.Fatalf("无弱边界长句 = %+v, want 整句提交", got)
+	}
+}
