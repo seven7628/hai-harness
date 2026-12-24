@@ -202,7 +202,7 @@ html.pet-root #root {
 .pet-avatar {
   position: relative;
   width: 116px;
-  height: 96px;
+  height: 100px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -219,110 +219,46 @@ html.pet-root #root {
   cursor: grabbing;
 }
 
-.pet-svg {
-  width: 116px;
-  height: 96px;
+/* 图标本身是 Hub 的 Luna 球面头像（AgentSigil）：几何/眼形/眨眼/视线全在
+   hub/vendor 引擎里画，桌宠窗口只补上窗口内的尺寸、悬停与状态动效
+   （hub.css 不进桌宠窗口）。 */
+.pet-avatar .luna-avatar {
+  display: inline-flex;
+  flex: 0 0 auto;
+  position: relative;
+  border-radius: 50%;
+  pointer-events: none;
+  transition: transform 160ms var(--ease);
+}
+
+.pet-avatar .luna-avatar > svg {
+  width: 100%;
+  height: 100%;
+  display: block;
   overflow: visible;
-  pointer-events: none;
 }
 
-.pet-shadow {
-  fill: rgba(0, 0, 0, 0.18);
+.pet-avatar.is-interactive:hover .luna-avatar {
+  transform: scale(1.04);
 }
 
-.pet-body {
-  transform-origin: 90px 110px;
-  transition: transform 160ms var(--ease);
-  animation: pet-breathe 3.2s ease-in-out infinite;
-  animation-play-state: paused;
+/* 工作中（收音/识别/思考/播报/连接）：头像轻微呼吸，静止时不跑合成器动画。 */
+.pet-avatar .luna-avatar[data-state='working'] > svg {
+  animation: pet-luna-work 2.2s ease-in-out infinite;
 }
 
-.pet-head {
-  fill: var(--paper-2);
-  stroke: var(--ink);
-  stroke-width: 2.5;
-}
-
-.pet-ear {
-  fill: var(--paper-2);
-  stroke: var(--ink);
-  stroke-width: 2.5;
-  stroke-linejoin: round;
-  transform-origin: 90px 60px;
-  transition: transform 160ms var(--ease);
-}
-
-.pet-tail {
-  fill: var(--paper-2);
-  stroke: var(--ink);
-  stroke-width: 2.5;
-  stroke-linejoin: round;
-  transform-origin: 126px 108px;
-  animation: pet-tail-sway 2.8s ease-in-out infinite;
-  animation-play-state: paused;
-}
-
-.pet-muzzle {
-  fill: var(--paper);
-  opacity: 0.85;
-}
-
-.pet-eye {
-  fill: var(--ink);
-  animation: pet-blink 4.6s ease-in-out infinite;
-  animation-play-state: paused;
-}
-
-/* 透明置顶窗口常驻：静止时不跑合成器动画（省电/降 GPU），活跃或悬停时恢复。 */
-.pet-app:hover .pet-body,
-.pet-app:focus-within .pet-body,
-.pet-app.is-mic-on .pet-body,
-.pet-status-listening .pet-body,
-.pet-status-transcribing .pet-body,
-.pet-status-thinking .pet-body,
-.pet-status-speaking .pet-body,
-.pet-status-connecting .pet-body,
-.pet-app:hover .pet-tail,
-.pet-app:focus-within .pet-tail,
-.pet-app.is-mic-on .pet-tail,
-.pet-status-listening .pet-tail,
-.pet-status-transcribing .pet-tail,
-.pet-status-thinking .pet-tail,
-.pet-status-speaking .pet-tail,
-.pet-status-connecting .pet-tail,
-.pet-app:hover .pet-eye,
-.pet-app:focus-within .pet-eye,
-.pet-status-listening .pet-eye,
-.pet-status-speaking .pet-eye {
-  animation-play-state: running;
-}
-
-.pet-eye-shine {
-  fill: var(--paper);
-  pointer-events: none;
-}
-
-.pet-cheek {
-  fill: var(--cinnabar);
-  opacity: 0.35;
-}
-
-.pet-nose {
-  fill: var(--cinnabar);
-  opacity: 0.75;
-}
-
-.pet-mouth {
-  fill: none;
-  stroke: var(--ink);
-  stroke-width: 2.5;
-  stroke-linecap: round;
-  transform-origin: 90px 103px;
+/* 报错：头描边（currentColor）转朱砂。 */
+.pet-status-error .pet-avatar {
+  color: var(--crimson);
 }
 
 .pet-pulse {
   position: absolute;
-  inset: 6px 12px 4px;
+  left: 50%;
+  top: 50%;
+  width: 98px;
+  height: 98px;
+  margin: -49px 0 0 -49px;
   border-radius: 50%;
   pointer-events: none;
   opacity: 0;
@@ -352,36 +288,6 @@ html.pet-root #root {
   opacity: 0.35;
   border-color: var(--ochre);
   animation: pet-ring 1.8s ease-out infinite;
-}
-
-.pet-status-listening .pet-body {
-  transform: scale(1.03);
-  animation: none;
-}
-
-.pet-status-listening .pet-ear {
-  transform: rotate(-7deg) translateY(-2px);
-}
-
-.pet-status-thinking .pet-body {
-  transform: rotate(-2.5deg) translateY(-2px);
-}
-
-.pet-status-speaking .pet-body {
-  animation: pet-bob 520ms ease-in-out infinite;
-}
-
-.pet-status-speaking .pet-mouth {
-  animation: pet-mouth-talk 260ms ease-in-out infinite;
-}
-
-.pet-status-error .pet-body {
-  transform: translateX(1px) rotate(1.5deg);
-  animation: none;
-}
-
-.pet-status-error .pet-head {
-  stroke: var(--crimson);
 }
 
 /* 说话时宠物旁的小音波 */
@@ -687,21 +593,6 @@ html.pet-root #root {
   height: 36px;
 }
 
-@keyframes pet-tail-sway {
-  0%, 100% { transform: rotate(0deg); }
-  50% { transform: rotate(7deg); }
-}
-
-@keyframes pet-blink {
-  0%, 94%, 100% { transform: scaleY(1); }
-  96% { transform: scaleY(0.12); }
-}
-
-@keyframes pet-breathe {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.012); }
-}
-
 @keyframes pet-ring {
   0% { transform: scale(0.86); opacity: 0.55; }
   100% { transform: scale(1.08); opacity: 0; }
@@ -712,14 +603,9 @@ html.pet-root #root {
   to { transform: rotate(360deg); }
 }
 
-@keyframes pet-bob {
+@keyframes pet-luna-work {
   0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-3px); }
-}
-
-@keyframes pet-mouth-talk {
-  0%, 100% { transform: scaleY(1); }
-  50% { transform: scaleY(2.1); }
+  50% { transform: translateY(-2px); }
 }
 
 @keyframes pet-wave {
@@ -733,9 +619,8 @@ html.pet-root #root {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pet-body,
-  .pet-tail,
-  .pet-eye,
+  .pet-avatar .luna-avatar,
+  .pet-avatar .luna-avatar > svg,
   .pet-pulse,
   .pet-wave i,
   .pet-live-badge i,

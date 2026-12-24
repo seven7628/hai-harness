@@ -11,6 +11,8 @@ import { VOICE_GLOBAL_SESSION_ID, VOICE_RPC_API, speechConfigGet, speechConfigSe
 import { useVoiceStore } from '../voice/voiceStore'
 import { ASR_PROVIDERS, TTS_PROVIDERS, defaultTtsVoice, isAliyunProvider, isMLXAudioProvider, ttsVoiceLabel, ttsVoiceOptions } from '../lib/ttsVoices'
 import { derivePetBubble } from './petBubble'
+import AgentSigil from '../hub/AgentSigil'
+import { LUNA_PALETTE } from '../hub/lunaAvatar'
 import './pet.css'
 
 // 桌宠窗口三档尺寸（主进程以右下角为锚点缩放，宠物图标屏幕位置不动）：
@@ -25,6 +27,14 @@ const SETTINGS_H = 600
 const BUBBLE_IDLE_MS = 20_000
 
 const ACTIVE_STATUSES = new Set(['listening', 'transcribing', 'thinking', 'speaking', 'connecting'])
+
+// 桌宠图标 = Hub 现成的 Luna 球面头像（AgentSigil + vendor 引擎），不另画一张脸。
+// 身份色固定 palette 蓝（用户指定）；状态只映射到引擎表情：干活中 → inspecting，报错 → surprised。
+const PET_AVATAR_COLOR = LUNA_PALETTE.blue
+function petAvatarState(status: string): 'idle' | 'working' | 'needs_attention' | 'offline' {
+  if (status === 'error') return 'needs_attention'
+  return ACTIVE_STATUSES.has(status) ? 'working' : 'idle'
+}
 
 function providerDefaultModel(provider: string, kind: 'tts' | 'asr'): string {
   if (provider === 'aliyun_dashscope') return kind === 'tts' ? 'qwen3-tts-flash' : 'qwen3-asr-flash'
@@ -508,24 +518,14 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
               onPointerUp={onPetPointerUp}
               onPointerCancel={onPetPointerCancel}
             >
-              <svg viewBox="0 0 180 150" className="pet-svg" aria-hidden="true">
-                <ellipse className="pet-shadow" cx="90" cy="138" rx="46" ry="8" />
-                <g className="pet-body">
-                  <path className="pet-tail" d="M132 112 C158 108 164 84 148 74 C150 94 140 104 126 104 Z" />
-                  <path className="pet-ear" d="M48 62 C34 38 40 22 58 24 C68 34 72 46 72 58 Z" />
-                  <path className="pet-ear" d="M132 62 C146 38 140 22 122 24 C112 34 108 46 108 58 Z" />
-                  <ellipse className="pet-head" cx="90" cy="86" rx="56" ry="48" />
-                  <ellipse className="pet-muzzle" cx="90" cy="104" rx="26" ry="18" />
-                  <circle className="pet-eye" cx="68" cy="80" r="6" />
-                  <circle className="pet-eye" cx="112" cy="80" r="6" />
-                  <circle className="pet-eye-shine" cx="70" cy="78" r="2" />
-                  <circle className="pet-eye-shine" cx="114" cy="78" r="2" />
-                  <ellipse className="pet-cheek" cx="50" cy="98" rx="9" ry="5" />
-                  <ellipse className="pet-cheek" cx="130" cy="98" rx="9" ry="5" />
-                  <ellipse className="pet-nose" cx="90" cy="94" rx="4" ry="3" />
-                  <path className="pet-mouth" d="M82 103 Q90 110 98 103" />
-                </g>
-              </svg>
+              <AgentSigil
+                agentId="voice.global"
+                state={petAvatarState(visualStatus)}
+                size={100}
+                status={false}
+                color={PET_AVATAR_COLOR}
+                className="pet-luna"
+              />
               <span className={`pet-pulse ${visualStatus}`} />
               {visualStatus === 'speaking' ? (
                 <span className="pet-wave" aria-hidden="true"><i /><i /><i /><i /></span>

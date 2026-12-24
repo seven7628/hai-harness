@@ -35,6 +35,7 @@ export default function AgentSigil({
   className = '',
   style,
   live = true,
+  color,
 }: {
   agentId?: string | null
   /** 参与职责规则匹配（demo 的 avatarColor 同样吃 id+name+role）。
@@ -53,6 +54,8 @@ export default function AgentSigil({
   /** false：会话行头像。引擎不再随机换风格（data-live="off"），CSS 也不跑工作呼吸动画。
    *  静态 prop：调用点传常量，不进 effect 依赖。 */
   live?: boolean
+  /** 显式身份色（不传则按 id/name/职责从 12 色 palette 推导）。桌宠用它钉死蓝色。 */
+  color?: string
 }) {
   const ref = useRef<HTMLSpanElement>(null)
   const id = agentId || name || 'agent'
@@ -60,7 +63,7 @@ export default function AgentSigil({
   // 叠放里的 peer 也要保留工作/待审批表情；状态点由 .avatar-stack 的 CSS 隐藏。
   const st = state
   const expr = lunaExpression(st as 'idle' | 'working' | 'needs_attention' | 'offline')
-  const fill = lunaColor(id, name ?? '', responsibility ?? '')
+  const fill = color || lunaColor(id, name ?? '', responsibility ?? '')
 
   useEffect(() => {
     const host = ref.current

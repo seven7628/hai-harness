@@ -11,7 +11,7 @@ import './vendor/luna-face.js'
 
 export type LunaState = 'idle' | 'working' | 'needs_attention' | 'offline'
 
-const PALETTE = {
+export const LUNA_PALETTE = {
   teal: '#54B9A6',
   cyan: '#38A9C9',
   blue: '#3C82F6',
@@ -27,7 +27,7 @@ const PALETTE = {
 } as const
 
 // 职责 → 固定色；没有命中才按 id 散列。颜色是身份，不随机。
-const ROLE_RULES: Array<[RegExp, keyof typeof PALETTE]> = [
+const ROLE_RULES: Array<[RegExp, keyof typeof LUNA_PALETTE]> = [
   [/chief|coordinator|orchestrat|主理|协调/i, 'teal'],
   [/critic|review|risk|反例|评审|风险/i, 'red'],
   [/research|talent|recruit|hiring|研究|招聘/i, 'blue'],
@@ -42,7 +42,7 @@ const ROLE_RULES: Array<[RegExp, keyof typeof PALETTE]> = [
   [/legal|compliance|policy|合规|法务|政策/i, 'slate'],
 ]
 
-const KEYS = Object.keys(PALETTE) as Array<keyof typeof PALETTE>
+const KEYS = Object.keys(LUNA_PALETTE) as Array<keyof typeof LUNA_PALETTE>
 
 export function hashLuna(input: string): number {
   let h = 0
@@ -56,8 +56,8 @@ export function hashLuna(input: string): number {
 // 用户改 accent 不应把头像换成另一种颜色。
 export function lunaColor(id: string, name = '', responsibility = ''): string {
   const seed = `${id} ${name} ${responsibility}`
-  for (const [pattern, key] of ROLE_RULES) if (pattern.test(seed)) return PALETTE[key]
-  return PALETTE[KEYS[hashLuna(id) % KEYS.length]]
+  for (const [pattern, key] of ROLE_RULES) if (pattern.test(seed)) return LUNA_PALETTE[key]
+  return LUNA_PALETTE[KEYS[hashLuna(id) % KEYS.length]]
 }
 
 export function lunaPhase(id: string): string {
