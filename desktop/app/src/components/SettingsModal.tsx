@@ -24,6 +24,7 @@ import DreamRunDrawer from './DreamRunDrawer'
 import type { MeshSettings, AppSettings, HubConversationSettings } from '../transport/types'
 import type { DreamSettingsInput } from '../store/useAppStore'
 import { bridge } from '../lib/bridge'
+import { isLocalSttVendor, isLoopbackBaseUrl } from '../lib/sttConfig'
 import { ASR_PROVIDERS, TTS_PROVIDERS, defaultTtsVoice, isAliyunProvider, isMLXAudioProvider, ttsVoiceLabel, ttsVoiceOptions } from '../lib/ttsVoices'
 
 // 左侧导航分组（5 组 14 项：基础 / 模型 / 能力 / 连接 / 数据）。
@@ -177,6 +178,9 @@ const STT_PRESETS: { id: string; label: string; base_url: string; models: string
   { id: 'zhipu', label: '智谱', base_url: 'https://open.bigmodel.cn/api/paas/v4', models: ['whisper-1'], default_model: 'whisper-1' },
   { id: 'kimi', label: 'Kimi', base_url: 'https://api.moonshot.cn/v1', models: ['whisper-1'], default_model: 'whisper-1' },
   { id: 'qwen', label: '阿里云', base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', models: ['qwen2.5-omni', 'paraformer-realtime-v2'], default_model: 'qwen2.5-omni' },
+  // 本机 mlx_audio（Qwen3-ASR-0.6B，Apple Silicon）：无密钥，端点 http://127.0.0.1:8000，
+  // 模型填本机模型目录；主进程会显式带 response_format=json（不传默认回 ndjson 流）。
+  { id: 'mlx_audio', label: '本机 MLX（Qwen3-ASR）', base_url: 'http://127.0.0.1:8000', models: [], default_model: '' },
   { id: 'custom', label: '自定义', base_url: '', models: [], default_model: '' },
 ]
 const STT_CUSTOM_ID = 'custom'
@@ -946,7 +950,7 @@ function STTSection() {
   // 当前服务商：显式记录（stt.vendor）优先；旧配置无 vendor → 按 base_url 反查预设，
   // 查不到且没配过地址 = 全新安装 → 默认 OpenAI（与旧版行为一致：默认给 OpenAI 预设）；
   // 查不到但有地址 = 用户手填的地址 → 自定义。
-  const explicitVendor = stt.vendor && sttPresetOf(stt.vendor) ? stt.vendor : undefined
+  const explicitVendor = stt.vendor && sttPresetOf(stt.vendor) ? stt.vendor : (stt.vendor && isLocalSttVendor(stt.vendor) ? 'mlx_audio' : undefined)
   const matchedVendor = STT_PRESETS.find((p) => p.base_url && p.base_url === normBaseUrl(stt.base_url ?? ''))?.id
   const vendorId = explicitVendor ?? matchedVendor ?? (stt.base_url?.trim() ? STT_CUSTOM_ID : STT_PRESETS[0].id)
   const vendor = sttPresetOf(vendorId) ?? STT_PRESETS[STT_PRESETS.length - 1]
@@ -963,6 +967,9 @@ function STTSection() {
   // 显示/保存用的模型：已选则用它，全新安装则展示服务商默认（保存时一并写入）
   const modelShown = model || (firstConfig ? vendor.default_model : '')
   const [keyDraft, setKeyDraft] = useState(stt.api_key ?? '')
+  // 本机 MLX 的「模型」是本地目录路径：和地址一样走草稿（失焦/Enter/保存才落盘），
+  // 避免每个按键写一次 settings.json。
+  const [modelDraft, setModelDraft] = useState(model)
   const [showKey, setShowKey] = useState(false)
   const [err, setErr] = useState('')
   const [vendorOpen, setVendorOpen] = useState(false)
@@ -987,8 +994,9 @@ function STTSection() {
   useEffect(() => {
     setUrlDraft(baseUrl.trim() ? baseUrl : vendor.base_url)
     setKeyDraft((d) => d || (stt.api_key ?? ''))
+    setModelDraft(model)
     // vendor.base_url 随服务商变：切服务商时 pickVendor 已显式 setUrlDraft，此处只兜水合/外部改动
-  }, [baseUrl, stt.api_key, vendor.base_url])
+  }, [baseUrl, stt.api_key, vendor.base_url, model])
   // 下拉：点击外部 / Esc 关闭（两弹层共用一套监听）
   useEffect(() => {
     if (!vendorOpen && !modelOpen) return
@@ -1014,7 +1022,25 @@ function STTSection() {
   }, [vendorOpen, modelOpen])
 
   const toggleOpen = () => setOpen((v) => { saveSttOpen(!v); return !v })
-  const ready = Boolean(urlDraft.trim() && modelShown.trim() && (keyDraft.trim() || stt.api_key?.trim()))
+  // 本机 MLX 服务无密钥：key 只在非本机服务商时是必需项（与 electron/stt.ts 同口径）。
+  // vendorId 是按「显式 vendor → 预设反查 → 自定义」推出来的：手写配置只填了 loopback 地址时
+  // 会落到 custom，所以这里再按端点兜底判一次（sttIsLocalService 同一判据）。
+  const sttLocal = isLocalSttVendor(vendorId) || (!stt.vendor && isLoopbackBaseUrl(urlDraft))
+  const modelFinal = sttLocal ? modelDraft.trim() : modelShown.trim()
+  const ready = Boolean(urlDraft.trim() && modelFinal && (sttLocal || keyDraft.trim() || stt.api_key?.trim()))
+  // 本机 MLX 的模型目录按服务商记在 custom_models[mlx_audio]：`model` 是单个字段，
+  // 切到云端服务商会被覆盖成 whisper-1 之类，切回来还能把目录捞回来（不靠用户重抄路径）。
+  const withLocalModel = (dir: string): Record<string, string[]> => {
+    const cur = customModels[vendorId] ?? []
+    if (!dir || cur.includes(dir)) return customModels
+    return { ...customModels, [vendorId]: [...cur, dir] }
+  }
+  // 本机目录模型草稿提交（失焦 / Enter / 保存时）
+  const commitModel = () => {
+    const v = modelDraft.trim()
+    if (v === model) return
+    setSTTSettings({ model: v, ...(sttLocal && v ? { custom_models: withLocalModel(v) } : {}) })
+  }
   // 提交地址草稿（失焦 / Enter / 保存 / 切服务商时）：按服务商分别记忆，切走再切回仍是用户的值
   const commitUrl = () => {
     const v = urlDraft.trim()
@@ -1024,17 +1050,19 @@ function STTSection() {
   // 保存：写下地址/模型（含服务商记忆）+ key，并启用（Composer 话筒据此显隐）
   const save = () => {
     const apiKey = keyDraft.trim() || (stt.api_key ?? '').trim()
-    if (!urlDraft.trim() || !modelShown.trim() || !apiKey) {
-      setErr(t('settings.stt.needConfig'))
+    const modelToSave = sttLocal ? modelDraft.trim() : modelShown.trim()
+    if (!urlDraft.trim() || !modelToSave || (!sttLocal && !apiKey)) {
+      setErr(t(sttLocal ? 'settings.stt.needLocalConfig' : 'settings.stt.needConfig'))
       return
     }
     setErr('')
     setSTTSettings({
       base_url: urlDraft.trim(),
-      model: modelShown.trim(),
-      api_key: apiKey,
+      model: modelToSave,
+      ...(apiKey ? { api_key: apiKey } : {}),
       vendor: vendorId,
       base_urls: { ...baseURLs, [vendorId]: urlDraft.trim() },
+      ...(sttLocal ? { custom_models: withLocalModel(modelToSave) } : {}),
       enabled: true,
     })
   }
@@ -1046,13 +1074,16 @@ function STTSection() {
     }
     if (!ready) {
       // 配置不全：给出明确提示而不是禁用按钮（用户看到「为什么不能开」）
-      setErr(t('settings.stt.needConfig'))
+      setErr(t(sttLocal ? 'settings.stt.needLocalConfig' : 'settings.stt.needConfig'))
       return
     }
     setErr('')
     setSTTSettings({
       enabled: true,
       ...(keyDraft.trim() ? { api_key: keyDraft.trim() } : {}),
+      // 本机服务：模型目录是草稿，开启时一并落盘（否则只点了「开启」没点「保存」会留着空 model）
+      ...(sttLocal && modelDraft.trim() !== model ? { model: modelDraft.trim() } : {}),
+      ...(sttLocal && urlDraft.trim() !== baseUrl ? { base_url: urlDraft.trim(), base_urls: { ...baseURLs, [vendorId]: urlDraft.trim() } } : {}),
     })
   }
   // 服务商切换：当前服务商的地址先落进记忆表，再带出新服务商的地址（用户改过的优先于预设）+ 模型
@@ -1062,17 +1093,34 @@ function STTSection() {
     const nextPool = [...(next?.models ?? []), ...(customModels[id] ?? [])]
     // 同名模型在新服务商也存在（如 whisper-1）→ 保留当前模型；新服务商有清单 → 用其默认/首个；
     // 新服务商无任何模型（如「自定义」）→ 保留当前模型，避免用户手填的模型名被清空
-    const nextModel = !nextPool.length
+    let nextModel = !nextPool.length
       ? model
       : (model && nextPool.includes(model) ? model : (next?.default_model || nextPool[0]))
+    // 本机 MLX 的「模型」= 本地目录：从云端服务商切过来时旧的模型名（whisper-1 等）不是目录，
+    // 留着会直接把云端模型名发到本机端点。优先捞回上次给这个服务商存过的目录，
+    // 捞不到才清空让用户填（占位符已给示例）。
+    if (isLocalSttVendor(id) && !/^[/~]/.test(nextModel.trim())) {
+      const saved = (customModels[id] ?? []).find((m) => /^[/~]/.test(m.trim()))
+      nextModel = saved ?? ''
+    }
+    if (!isLocalSttVendor(id) && isLocalSttVendor(vendorId) && nextModel === model) {
+      const pool = [...(next?.models ?? []), ...(customModels[id] ?? [])]
+      nextModel = next?.default_model || pool[0] || ''
+    }
     setVendorOpen(false)
     setErr('')
     setUrlDraft(nextBase)
+    setModelDraft(nextModel)
+    // 离开本机服务商前，把当前模型目录记进 custom_models[当前 vendor]（切回来能从下拉里选回）
+    const keepLocalDir = sttLocal && /^[/~]/.test(model.trim()) && !(customModels[vendorId] ?? []).includes(model.trim())
+      ? { ...customModels, [vendorId]: [...(customModels[vendorId] ?? []), model.trim()] }
+      : customModels
     setSTTSettings({
       vendor: id,
       base_url: nextBase,
       base_urls: { ...baseURLs, [vendorId]: urlDraft.trim(), [id]: nextBase },
       model: nextModel,
+      ...(keepLocalDir !== customModels ? { custom_models: keepLocalDir } : {}),
     })
   }
   // 自定义模型：写入当前服务商的列表并直接选中（同服务商内去重；预设已有的名字不重复记）
@@ -1093,7 +1141,7 @@ function STTSection() {
   }
   // 折叠态摘要：一眼看出「开没开 + 当前服务商/模型」
   const summary = stt.enabled && ready
-    ? `${vendorId === STT_CUSTOM_ID ? t('settings.stt.vendorCustom') : vendor.label} · ${modelShown}`
+    ? `${vendorId === STT_CUSTOM_ID ? t('settings.stt.vendorCustom') : vendor.label} · ${sttLocal ? modelDraft : modelShown}`
     : t('settings.stt.summaryOff')
   return (
     <div className={`stt-card ${open ? '' : 'collapsed'}`}>
@@ -1189,7 +1237,20 @@ function STTSection() {
               <div className="set-label">{t('settings.stt.model')}</div>
               <div className="set-desc">{t('settings.stt.model.desc')}</div>
             </div>
-            {/* 模型下拉：当前服务商预设 + 自定义；行内可继续手输新模型名添加 */}
+            {sttLocal ? (
+              /* 本机 MLX：模型 = 本机 ASR 模型目录（不是模型名清单）→ 直接手填，失焦/Enter 落盘 */
+              <input
+                className="prov-input"
+                value={modelDraft}
+                onChange={(e) => { setModelDraft(e.target.value); setErr('') }}
+                onBlur={commitModel}
+                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitModel() } }}
+                placeholder={t('settings.stt.modelAddPhLocal')}
+                aria-label={t('settings.stt.model')}
+                spellCheck={false}
+              />
+            ) : (
+            /* 模型下拉：当前服务商预设 + 自定义；行内可继续手输新模型名添加 */
             <div className="prov-preset" ref={modelRef}>
               <button
                 type="button"
@@ -1260,13 +1321,19 @@ function STTSection() {
                 </div>
               )}
             </div>
+            )}
           </div>
           <div className="set-row">
             <div>
               <div className="set-label">{t('settings.stt.apiKey')}</div>
-              <div className="set-desc">{t('settings.stt.apiKey.desc')}</div>
+              <div className="set-desc">{t(sttLocal ? 'settings.stt.apiKey.local' : 'settings.stt.apiKey.desc')}</div>
             </div>
             <div className="prov-keyrow">
+              {sttLocal ? (
+                /* 本机服务无密钥：不渲染输入框，避免用户以为必须填 key 才能开话筒 */
+                <button className="btn primary" onClick={save}>{t('settings.stt.save')}</button>
+              ) : (
+              <>
               <div className="prov-keyinput">
                 <input
                   className="prov-input"
@@ -1289,13 +1356,15 @@ function STTSection() {
                 </button>
               </div>
               <button className="btn primary" onClick={save}>{t('settings.stt.save')}</button>
+              </>
+              )}
             </div>
           </div>
           <div className="set-desc stt-status">
             {err ? (
               <span className="stt-err" role="alert">{err}</span>
             ) : stt.enabled && ready ? (
-              t('settings.stt.ready').replace('{model}', modelShown)
+              t('settings.stt.ready').replace('{model}', sttLocal ? modelDraft : modelShown)
             ) : (
               t('settings.stt.notReady')
             )}

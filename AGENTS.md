@@ -391,6 +391,15 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   `speech/segmenter.go`：强边界在 `max_len` 之外时先按 maxLen/弱边界切（≥70% 窗口内找弱边界），
   等不到弱边界才退回句末强边界整句提交——整段一次性到达与流式到达分段一致，不在字中硬切。
   `max_wait_ms` 不要小于 LLM 的 token 间隔（真流式 ~30-80ms）：实测 50ms 会把回复切成 5 个 2-4 字碎片。
+- **话筒（Composer 语音输入）复用主进程 `transcribeAudio`，本机 ASR 是其中一条分支。** `settings.stt`
+  的 `vendor` 为本机 provider（`mlx_audio` 及别名；缺 vendor 时按 loopback 端点兜底）→ 免 `api_key`、
+  **必须显式 `response_format=json`**（本机服务默认回 `application/x-ndjson` 流，JSON.parse 必炸），
+  端点根只有 `/v1` 前缀路由（裸 host 补 `/v1`，实测 `/audio/transcriptions` 404）。云端 OpenAI 兼容端点
+  仍按 `base_url + model + api_key` 三件套。判据有两份同构实现：`desktop/app/electron/stt.ts`（主进程）
+  与 `desktop/app/src/lib/sttConfig.ts`（renderer：Composer 显隐 / 设置页校验 / mock transport）——
+  `tsconfig.electron` 的 rootDir 是 `electron`，两边互相 import 不到，所以 `npm run test:stt` 里有一条
+  「两份实现在全部用例上结果一致」的断言强制对齐；改动判据必须两边同改。设置页 STT 服务商多了
+  「本机 MLX（Qwen3-ASR）」预设（无密钥输入框，模型 = 本机模型目录，按 `custom_models[mlx_audio]` 记住）。
 - **E2E 的 `HOME` 是临时目录，必须给 Electron 传 `--use-mock-keychain`。** 否则
   `safeStorage.encryptString` 会弹 macOS 钥匙串授权框并同步阻塞主进程，点击/保存永久挂起
   （表现为 Playwright click 超时，而非保存逻辑失败）。
@@ -407,6 +416,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | LLM 超时/重试（客户端类口径：无默认 TTFT 闸、3 次尝试、已产出不重试） | `go test ./agents/ -run 'Retry|Partial|Stall|FirstChunk|Compress' -count=1` |
 | 实时语音 P0 事件/取消契约（`response_id`、`llm_cancelled`、`tool_approval_resolved`、`cancel_*`、`input_ids/turn_id`、chunk `sequence`） | `go test ./events/... ./agents ./session ./tools -run 'P0|ApprovalResolved|Increment|Mapping' -count=1 && go test ./desktop/bridge/ -run 'TestP0' -count=1 && cd desktop/app && npx tsc --noEmit -p tsconfig.json` |
 | 语音播报 P1（text_speech / fake TTS / `voice_event`）与实时语音 P2（voice actor / Ledger / VAD / 本地 WS / PTT / cleanup / metrics） | `go test ./speech/... ./voice/... -count=1 -race && go test ./desktop/bridge/ -run 'TestP1|TestP2|TestVoice|TestSpeech' -count=1`, `cd desktop/app && npm run test:voice && npm run test:store && npm run test:settings-store` |
+| 话筒 STT（本机 mlx_audio 分支 / 端点与表单判据 / 设置页本机预设） | `cd desktop/app && npm run test:stt && npm run test:tts-voices && npx tsc --noEmit -p tsconfig.electron.json && npx tsc --noEmit -p tsconfig.json` |
 | 本地 ASR/TTS（`mlx_audio` provider / Qwen3-0.6B / 音色下拉） | `go test ./voice/asr ./speech/tts ./desktop/bridge -run 'MLXAudio' -count=1`, `cd desktop/app && npm run test:tts-voices && npm run e2e:pet`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioASRLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./desktop/bridge -run TestSpeechMLXAudioLive -count=1 -v`、分段策略/时延 trace：`VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> VOICE_LIVE_REPLY_TEXT=… VOICE_LIVE_FIRST_SEGMENT=8 VOICE_LIVE_MIN_SEGMENT=2 VOICE_LIVE_MAX_SEGMENT=15 VOICE_LIVE_MAX_WAIT_MS=150 VOICE_LIVE_MAX_CONCURRENT=1 go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v`；桌宠端到端（本机 ASR/TTS）：`VOICE_LIVE_TEST=1 VOICE_LIVE_ASR_PROVIDER=mlx_audio VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_MODEL=<目录> VOICE_LIVE_TTS_MODEL=<目录> VOICE_LIVE_LLM_MODEL=<模型> VOICE_LIVE_LLM_BASE_URL=<LLM 端点> ALIYUN_API_KEY=<LLM key> node e2e/verify_desktop_pet_live.mjs` |
 | 桌宠悬浮窗 / 全局实时语音 / 点击说话·静音（`e2e:pet`） | `cd desktop/app && npm run e2e:pet && npm run test:pet-bubble`（真 Electron：168×168 置顶可拖动、点击说话/静音、右键设置、密钥只落 keys.json、无项目会话可启用、隐藏停麦、主窗关闭后仍可说话；`e2e:pet:live` 是 `VOICE_LIVE_TEST=1` opt-in 的真实 ASR/LLM/TTS 验收） |
 | 零依赖打断模块（`voice/bargein`：能量/频谱/回声门/关键词正则并行融合） | `go test ./voice/bargein/ -count=1 -race`（含 `BenchmarkEngineFeed`） |

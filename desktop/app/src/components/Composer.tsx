@@ -31,6 +31,7 @@ import {
   type HistoryImageFingerprint, type HistoryNavigation, type InputHistoryItem,
 } from '../lib/inputHistory'
 import { getTransport } from '../transport'
+import { sttIsLocalService } from '../lib/sttConfig'
 import { subscribeUI } from '../lib/uiBus'
 import {
   acceptImages, dataUrlBytes, fmtBytes,
@@ -492,10 +493,13 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   const canAcceptDrop = canAcceptImageDrop || (!queueFull && !compressing && docRefs.length < MAX_DOC_REFS)
 
   // —— 语音输入（话筒）：录音 → STT 转写 → 文本插入输入框 ——
-  // 配置齐全（enabled + base_url + model + api_key）才显示话筒；录音用 MediaRecorder，
+  // 配置齐全（enabled + base_url + model + key）才显示话筒；录音用 MediaRecorder，
   // 转写经主进程转发 OpenAI 兼容端点（Electron net.fetch，无 CORS、key 不进网页层）。
+  // 本机 mlx_audio 服务无密钥：key 只在**非本机** provider 时才是必需项
+  // （判据 sttIsLocalService 与主进程 electron/stt.ts 的 planSttTranscription 同口径）。
   const sttCfg = settings.stt
-  const sttEnabled = Boolean(sttCfg?.enabled && sttCfg?.base_url?.trim() && sttCfg?.model?.trim() && sttCfg?.api_key?.trim())
+  const sttLocal = sttIsLocalService(sttCfg)
+  const sttEnabled = Boolean(sttCfg?.enabled && sttCfg?.base_url?.trim() && sttCfg?.model?.trim() && (sttLocal || sttCfg?.api_key?.trim()))
   const [recording, setRecording] = useState(false)
   const [sttBusy, setSttBusy] = useState(false)
   const [sttError, setSttError] = useState('')

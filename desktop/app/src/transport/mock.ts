@@ -1,5 +1,6 @@
 import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, PtyCreateResult, PtyTicketResult, PtyCloseResult } from './types'
 import type { BridgeCommand } from '../store/events'
+import { sttAudioExt, sttEndpointRoot, sttIsLocalService } from '../lib/sttConfig'
 import type { MCPProjectInfo, MCPProjectServer, HookSectionView } from '../store/useAppStore'
 import currentProjectReadmeZh from '../../../../README.zh-CN.md?raw'
 import haiLogoDarkUrl from '../../../../brand/hai-logo-dark.svg?no-inline'
@@ -2242,21 +2243,24 @@ class MockTransport implements Transport {
     this.saveSettings(next)
     return { ok: true, settings: next }
   }
-  // mock：浏览器直连 OpenAI 兼容端点（无 CORS 保护；仅开发调试用，真实走 Electron 主进程）
+  // mock：浏览器直连端点（无 CORS 保护；仅开发调试用，真实走 Electron 主进程的 transcribeAudio）。
+  // 判据与主进程 electron/stt.ts 同口径：本机 mlx_audio 无密钥 + response_format=json + 根补 /v1。
   async sttTranscribe(audio: ArrayBuffer, mimeType: string): Promise<{ ok: boolean; text?: string; error?: string }> {
     const stt = this.settings().stt
     const baseUrl = (stt?.base_url ?? '').trim().replace(/\/+$/, '')
     const model = (stt?.model ?? '').trim()
     const apiKey = (stt?.api_key ?? '').trim()
-    if (!baseUrl || !model || !apiKey) return { ok: false, error: '语音模型未配置' }
+    const local = sttIsLocalService(stt)
+    if (!baseUrl || !model || (!local && !apiKey)) return { ok: false, error: '语音模型未配置' }
     try {
       const fd = new FormData()
-      const ext = mimeType.includes('webm') ? 'webm' : mimeType.includes('ogg') ? 'ogg' : 'wav'
+      const ext = sttAudioExt(mimeType)
       fd.append('file', new Blob([audio], { type: mimeType }), `recording.${ext}`)
       fd.append('model', model)
-      const res = await fetch(`${baseUrl}/audio/transcriptions`, {
+      if (local) fd.append('response_format', 'json')
+      const res = await fetch(`${sttEndpointRoot(baseUrl, local)}/audio/transcriptions`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${apiKey}` },
+        headers: local ? {} : { Authorization: `Bearer ${apiKey}` },
         body: fd,
       })
       if (!res.ok) return { ok: false, error: `转写失败（HTTP ${res.status}）` }

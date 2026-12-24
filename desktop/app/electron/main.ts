@@ -40,6 +40,8 @@ import { scanLibrary, watchLibrary } from './platform/library-index'
 import { SURFACE_ID_RE, configureSurfaceRoot, readSurfaceIndex } from './surface-index'
 // 媒体协议的信任锚：只有用户在系统选择器里亲手打开过的工作区才能当媒体根（见文件头注释）
 import { configureKnownWorkspaces, forgetWorkspace, isKnownWorkspace, rememberWorkspace } from './known-workspaces'
+// 话筒（STT）转写请求规划：本机 mlx_audio（无密钥 + response_format=json）vs 云端 OpenAI 兼容
+import { buildSttBody, planSttTranscription } from './stt'
 
 // 应用自更新（2026-12-16）：检查 GitHub Release → 下载校验 → 换包重启。
 // 领域逻辑在 updater.ts（纯 Node、有单测）；main.ts 只注入 Electron 事实与编排 IPC。
@@ -928,36 +930,23 @@ function migrateProviderKeysOnStartup(): void {
 
 // —— 语音输入（STT）：主进程把录音转发到 OpenAI 兼容 /audio/transcriptions ——
 // 走 Electron net.fetch（主进程发起，无 CORS）；API key 从 settings 读取，不进网页层。
+// 两条端点走同一个函数，分支判据在 stt.ts 的 planSttTranscription（纯函数、有单测）：
+//   · 本机 mlx_audio（Qwen3-ASR，settings.stt.vendor = mlx_audio）：无密钥，必须显式
+//     `response_format=json`（不传时服务端默认回 application/x-ndjson 流，JSON.parse 必炸）；
+//   · 云端 OpenAI 兼容端点：仍按 base_url/model/api_key 三件套齐全才发。
 async function transcribeAudio(audio: ArrayBuffer, mimeType: string): Promise<{ ok: boolean; text?: string; error?: string }> {
-  const stt = readSettings().stt
-  const baseUrl = (stt?.base_url ?? '').trim().replace(/\/+$/, '')
-  const model = (stt?.model ?? '').trim()
-  const apiKey = (stt?.api_key ?? '').trim()
-  if (!baseUrl || !model || !apiKey) return { ok: false, error: '语音模型未配置（设置 → 通用设置 → 语音输入）' }
-  const url = `${baseUrl}/audio/transcriptions`
+  const planned = planSttTranscription(readSettings().stt)
+  if (!planned.ok) return { ok: false, error: planned.error }
+  const { url, headers, fields } = planned.plan
   try {
-    // multipart/form-data：OpenAI 兼容端点要求 file + model 字段（Go bridge 同构）
+    // multipart/form-data：OpenAI 兼容端点要求 file + model 字段（Go bridge 同构）；
+    // 字节组装在 stt.ts 的 buildSttBody（纯函数、有单测）。
     const boundary = `----HAI-STT-${Date.now().toString(16)}`
-    const ext = mimeType.includes('webm') ? 'webm' : mimeType.includes('ogg') ? 'ogg' : 'wav'
-    const enc = new TextEncoder()
-    const head = enc.encode(
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="file"; filename="recording.${ext}"\r\n` +
-      `Content-Type: ${mimeType}\r\n\r\n`,
-    )
-    const field = enc.encode(
-      `\r\n--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="model"\r\n\r\n` +
-      `${model}\r\n--${boundary}--\r\n`,
-    )
-    const body = new Uint8Array(head.byteLength + audio.byteLength + field.byteLength)
-    body.set(head, 0)
-    body.set(new Uint8Array(audio), head.byteLength)
-    body.set(field, head.byteLength + audio.byteLength)
+    const body = buildSttBody(boundary, audio, mimeType, fields)
     const res = await net.fetch(url, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        ...headers,
         'Content-Type': `multipart/form-data; boundary=${boundary}`,
       },
       body: Buffer.from(body.buffer),
@@ -965,6 +954,11 @@ async function transcribeAudio(audio: ArrayBuffer, mimeType: string): Promise<{ 
     if (!res.ok) {
       const detail = (await res.text().catch(() => '')).slice(0, 300)
       return { ok: false, error: `转写失败（HTTP ${res.status}）：${detail}` }
+    }
+    // 本机服务在缺少 response_format 时回 ndjson：这里显式失败并说清原因，而不是「转写结果为空」。
+    const ct = (res.headers.get('content-type') ?? '').toLowerCase()
+    if (ct.includes('ndjson')) {
+      return { ok: false, error: '转写端点返回了 ndjson 流（缺少 response_format=json）' }
     }
     const data = (await res.json().catch(() => null)) as { text?: string } | null
     const text = (data?.text ?? '').trim()
