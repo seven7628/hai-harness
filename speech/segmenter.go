@@ -244,12 +244,15 @@ func (s *Segmenter) extract(now time.Time, final bool) []SegmentDraft {
 				if cut == maxLen {
 					if b := s.weakBoundaryCutAfter(maxLen, maxLen+boundaryWaitSlack); b > 0 {
 						cut = b
-					} else if strong > 0 {
-						// 强边界在 maxLen 之外且等不到弱边界：按句末整句提交（不在字中间硬切）。
+					} else if strong > 0 && strong <= maxLen+boundaryWaitSlack {
+						// 强边界就在等待窗口内（稍超 maxLen 的整句）：按句末提交。
 						cut = strong
-					} else if len(s.pending) < maxLen+boundaryWaitSlack {
+					} else if strong == 0 && len(s.pending) < maxLen+boundaryWaitSlack {
 						cut = 0
 					}
+					// 强边界远在窗口之外（长句里一个逗号都没有）：仍按 maxLen 硬切。
+					// 否则整段一次性到达时会「等句末」吐出一个几十字的长段（TTS 5s+ 才出声），
+					// 且与流式到达（流式在 maxLen+slack 处就硬切了）产出的分段不一致。
 				}
 			} else if s.policy.MaxWaitDuration > 0 && !s.lastDeltaAt.IsZero() &&
 				now.Sub(s.lastDeltaAt) >= s.policy.MaxWaitDuration &&

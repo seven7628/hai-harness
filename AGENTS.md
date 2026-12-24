@@ -392,6 +392,10 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   `boundaryWaitSlack`(8) 个字符：等来边界就切在边界上，到硬上限才按 maxLen 硬切。2026-12 实
   报：「我是你的软件工程助手，…」被切成「我是你的软件工程」+「助手，…」，两段 TTS 各自起调
   听成句中停顿。硬切前先等边界（含测试 `TestSegmenterFirstSegmentWaitsForWeakBoundary`）。
+  **强边界只在 `maxLen+boundaryWaitSlack` 窗口内才「整句提交」**：句末远在窗口外（长句里一个
+  逗号都没有 / 整段一次性到达）时仍按 maxLen 硬切 —— 否则一整段 40+ 字会一次性塞进 TTS
+  （本机 mlx 实测 5.2s 才出声，分段器还把整段当一段），且与流式到达的分段不一致
+  （`TestSegmenterLongUnpunctuatedSentenceDoesNotBlob`）。
 - **桌宠气泡按说话人着色（双重编码）。** `petBubble.ts` 的 `derivePetBubble` 产出
   `is-user`（人声收音/ASR 识别，朱砂）/ `is-agent`（Agent 播报，靛蓝）+ 角色胶囊（你 / Agent）；
   回放上一轮问答、思考中、错误态保持中性不标说话人。连续语音一轮播完后（listening 且

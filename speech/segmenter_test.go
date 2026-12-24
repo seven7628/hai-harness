@@ -289,12 +289,51 @@ func TestSegmenterLongSentenceCutsAtWeakBoundaryBeforeStrong(t *testing.T) {
 	check("2", splitFixed(text, 2))
 	check("5", splitFixed(text, 5))
 
-	// 无弱边界的超长句：仍按句末提交整句，不在字中间硬切。
-	seg := NewSegmenter(p, func() time.Time { return now })
+	// 无弱边界且句末远在 maxLen+boundaryWaitSlack 之外：按 maxLen 硬切（不再整句提交）。
+	// 整句提交会让一段 20+ 字的文本一次性进 TTS（本机 mlx 5s+ 才出声），也违反
+	// AGENTS.md 的「到硬上限才按 maxLen 硬切」。流式与整段到达必须一致。
 	sentence := "如果没有的话我们再看一下网络连接是否正常。"
-	got := seg.FeedAt(sentence, now)
-	got = append(got, seg.Flush()...)
-	if len(got) != 1 || got[0].SpeakText != sentence {
-		t.Fatalf("无弱边界长句 = %+v, want 整句提交", got)
+	wantHard := []string{"如果没有的话我们", "再看一下网络连接是否正常。"}
+	for name, chunks := range map[string][]string{
+		"whole": {sentence}, "runes": splitRunes(sentence), "5": splitFixed(sentence, 5),
+	} {
+		got := collectDrafts(NewSegmenter(p, func() time.Time { return now }), chunks, now)
+		if len(got) != len(wantHard) {
+			t.Fatalf("%s: 无弱边界长句 = %+v, want %q", name, got, wantHard)
+		}
+		for i := range wantHard {
+			if got[i].SpeakText != wantHard[i] {
+				t.Fatalf("%s: draft %d = %q, want %q", name, i, got[i].SpeakText, wantHard[i])
+			}
+		}
+	}
+}
+
+// 长句里逗号落在 maxLen 之外、句末很远时：整段一次性到达（LLM 一次给完整句）不得
+// 吐出一个几十字的长段——分段必须与流式到达一致，且每段都受 maxLen+boundaryWaitSlack 约束。
+func TestSegmenterLongUnpunctuatedSentenceDoesNotBlob(t *testing.T) {
+	p := DefaultPolicy().Normalize()
+	p.FirstSegmentLength = 8
+	p.MinSegmentLength = 2
+	p.MaxSegmentLength = 15
+	p.MaxWaitDuration = 150 * time.Millisecond
+	now := time.Unix(1700000000, 0)
+	text := "好的，我先把今天的会议纪要整理出来，然后帮你把待办事项排个优先级，最后再检查一下明天的日程安排。"
+	limit := p.MaxSegmentLength + boundaryWaitSlack
+	for name, chunks := range map[string][]string{
+		"whole": {text}, "runes": splitRunes(text), "3": splitFixed(text, 3),
+	} {
+		got := collectDrafts(NewSegmenter(p, func() time.Time { return now }), chunks, now)
+		if len(got) == 0 {
+			t.Fatalf("%s: no drafts", name)
+		}
+		if n := len([]rune(got[0].SpeakText)); n > p.FirstSegmentLength+boundaryWaitSlack {
+			t.Fatalf("%s: first segment = %q (%d runes), want <= %d", name, got[0].SpeakText, n, p.FirstSegmentLength+boundaryWaitSlack)
+		}
+		for i, d := range got {
+			if n := len([]rune(d.SpeakText)); n > limit {
+				t.Fatalf("%s: segment %d = %q (%d runes), want <= %d", name, i, d.SpeakText, n, limit)
+			}
+		}
 	}
 }
