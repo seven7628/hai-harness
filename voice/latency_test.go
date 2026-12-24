@@ -126,7 +126,7 @@ func TestVADReportsDetectAndTrailingSilence(t *testing.T) {
 			ended = &e
 		}
 	}
-	if ended == nil || ended.TrailingSilenceMs != 600 {
-		t.Fatalf("speech_ended trailing silence = %+v, want 600", ended)
+	if ended == nil || ended.TrailingSilenceMs != 400 {
+		t.Fatalf("speech_ended trailing silence = %+v, want 400 (default endpointing.silence_ms)", ended)
 	}
 }

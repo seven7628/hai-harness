@@ -369,6 +369,10 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 - **桌宠窗口几何以主进程 `petAnchor`（right/bottom）为准。** 展开/收起只从锚点换算左上角，
   绝不用 `getBounds()` 反推——快速连续切换尺寸时 macOS 的 `setBounds`/`getBounds` 会短暂
   不同步，反推会让宠物图标永久漂移；拖拽时同步更新锚点并落 `pet-window.json`。
+- **端点静音默认 400ms**（`voice/ports.go` 的 `EndpointingConfig.Normalize`）：600 每轮白等
+  200ms；350 贴着真实录音的句内停顿（fixtures `short.wav` 340ms@500ms、`medium.wav`
+  320ms@4420ms）只剩 10ms 余量，一帧噪声就切句。判据是 `voice/vad_fixture_test.go`
+  （`VOICE_FIXTURE_DIR` 或本机 `~/workspace/local-speech/fixtures`，缺了 skip）。
 - **实时语音首段策略默认 8/4/150ms**（`speech_settings.go` 的 `toSpeechPolicy`，显式用户
   policy 优先）；`barge_in` 仍固定 false，`voice/bargein` 是纯 Go 零依赖模块，不接入 runtime。
 - **分段器不硬切中文词。** 超过 maxLen 仍找不到弱边界（逗号/顿号/冒号/空格）时，允许再等

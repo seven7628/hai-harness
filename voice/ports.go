@@ -39,7 +39,9 @@ func (c EndpointingConfig) Normalize() EndpointingConfig {
 		c.HangoverMs = 250
 	}
 	if c.SilenceMs <= 0 {
-		c.SilenceMs = 600
+		// 400ms：600 让每轮多等 200ms 静音；350 紧贴真实录音的句内停顿
+		// （fixtures/short.wav 340ms、medium.wav 320ms，见 vad_fixture_test.go）。
+		c.SilenceMs = 400
 	}
 	if c.MinSpeechMs <= 0 {
 		c.MinSpeechMs = 200

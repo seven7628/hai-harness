@@ -553,7 +553,7 @@ function SpeechSection() {
   const [asrModel, setAsrModel] = useState(voice.asr?.model ?? 'fake-asr')
   const [asrBaseUrl, setAsrBaseUrl] = useState(voice.asr?.base_url ?? '')
   const [asrWorkspaceId, setAsrWorkspaceId] = useState(voice.asr?.workspace_id ?? '')
-  const [silenceMs, setSilenceMs] = useState(String(voice.endpointing?.silence_ms ?? 600))
+  const [silenceMs, setSilenceMs] = useState(String(voice.endpointing?.silence_ms ?? 400))
   // 语音助手专用 LLM（voice.llm）：空 = 跟随全局 active / 首选模型。
   const [llmProvider, setLlmProvider] = useState(voice.llm?.provider ?? '')
   const [llmModel, setLlmModel] = useState(voice.llm?.model ?? '')
@@ -607,7 +607,7 @@ function SpeechSection() {
     setAsrModel(voice.asr?.model ?? 'fake-asr')
     setAsrBaseUrl(voice.asr?.base_url ?? '')
     setAsrWorkspaceId(voice.asr?.workspace_id ?? '')
-    setSilenceMs(String(voice.endpointing?.silence_ms ?? 600))
+    setSilenceMs(String(voice.endpointing?.silence_ms ?? 400))
   }, [voice.asr?.provider, voice.asr?.model, voice.asr?.base_url, voice.asr?.workspace_id, voice.endpointing?.silence_ms])
   useEffect(() => {
     setLlmProvider(voice.llm?.provider ?? '')
