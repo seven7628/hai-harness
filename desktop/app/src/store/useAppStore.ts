@@ -15372,6 +15372,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       ...(sp.base_url !== undefined ? { base_url: sp.base_url } : {}),
       ...(sp.workspace_id !== undefined ? { workspace_id: sp.workspace_id } : {}),
       ...(next.barge_in !== undefined ? { barge_in: next.barge_in } : {}),
+      ...(next.barge_in_vad !== undefined ? { barge_in_vad: next.barge_in_vad } : {}),
       ...(next.endpointing !== undefined ? { endpointing: next.endpointing } : {}),
       ...(next.asr !== undefined ? { asr: next.asr } : {}),
       ...(next.llm !== undefined ? { llm: next.llm } : {}),

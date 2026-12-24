@@ -263,6 +263,9 @@ func applySpeechSettingsPayload(cur speechSettings, p map[string]any) (speechSet
 	} else if modeProvided && out.Mode == SpeechModeRealtimeVoice {
 		out.BargeIn = true
 	}
+	if v, ok := p["barge_in_vad"].(bool); ok {
+		out.BargeInVAD = v
+	}
 	if ep, ok := p["endpointing"].(map[string]any); ok {
 		cur := out.Endpointing
 		if v, ok := ep["frame_ms"].(float64); ok {
@@ -410,6 +413,7 @@ func speechSettingsPayload(s speechSettings, hasKey bool) map[string]any {
 		"workspace_id":        s.TTSWorkspaceID,
 		"has_key":             hasKey,
 		"barge_in":            s.BargeIn,
+		"barge_in_vad":        s.BargeInVAD,
 		"endpointing": map[string]any{
 			"frame_ms": s.Endpointing.FrameMs, "speech_start_frames": s.Endpointing.SpeechStartFrames,
 			"hangover_ms": s.Endpointing.HangoverMs, "silence_ms": s.Endpointing.SilenceMs,

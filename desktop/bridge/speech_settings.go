@@ -78,9 +78,12 @@ type speechSettings struct {
 	TTSBaseURL     string
 	TTSWorkspaceID string
 
-	// realtime_voice 配置；barge_in 缺省 = 开（客户端采集带 AEC 时播报期可直接
-	// 说话打断，无 AEC 的采集服务端自动退回只认关键字，见 voice/actor_bargein.go）。
-	BargeIn        bool
+	// realtime_voice 配置；barge_in 缺省 = 开（播报期可被打断：默认关键字打断；
+	// 打开 barge_in_vad 且客户端声明 AEC 才走 VAD 自动打断融合路，见 voice/actor_bargein.go）。
+	BargeIn bool
+	// BargeInVAD VAD 自动打断（直接开口就打断）的显式开关，默认关：外放 + 开放空间
+	// 下话筒会把 TTS 回流与环境人声当人声，播报刚起就自打断（2026-12 报障）。
+	BargeInVAD     bool
 	Endpointing    voice.EndpointingConfig
 	ASRProvider    string
 	ASRModel       string
@@ -96,6 +99,7 @@ type speechSettingsFile struct {
 		Enabled     bool   `json:"enabled"`
 		Mode        string `json:"mode"`
 		BargeIn     *bool  `json:"barge_in"`
+		BargeInVAD  *bool  `json:"barge_in_vad"`
 		Endpointing *struct {
 			Vad               string  `json:"vad"`
 			FrameMs           int     `json:"frame_ms"`
@@ -172,6 +176,9 @@ func loadSpeechSettings() (speechSettings, error) {
 		out.BargeIn = *v.BargeIn
 	} else {
 		out.BargeIn = mode == SpeechModeRealtimeVoice
+	}
+	if v.BargeInVAD != nil {
+		out.BargeInVAD = *v.BargeInVAD
 	}
 	if v.Endpointing != nil {
 		ep := v.Endpointing

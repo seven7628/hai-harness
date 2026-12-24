@@ -385,6 +385,7 @@ export const SETTINGS_SCHEMA: Record<string, FieldKind> = {
       enabled: { t: 'bool' },
       mode: { t: 'string' },
       barge_in: { t: 'bool' },
+      barge_in_vad: { t: 'bool' },
       endpointing: {
         t: 'object',
         fields: {

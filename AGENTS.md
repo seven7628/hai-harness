@@ -369,15 +369,17 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 - **桌宠窗口几何以主进程 `petAnchor`（right/bottom）为准。** 展开/收起只从锚点换算左上角，
   绝不用 `getBounds()` 反推——快速连续切换尺寸时 macOS 的 `setBounds`/`getBounds` 会短暂
   不同步，反推会让宠物图标永久漂移；拖拽时同步更新锚点并落 `pet-window.json`。
-- **全双工 barge-in：`realtime_voice` 默认开（`barge_in` 缺省 = 开）；开不开融合路由客户端
-  的 AEC 声明决定。** `voice/actor_bargein.go`：
+- **barge-in：`realtime_voice` 默认开（`barge_in` 缺省 = 开），默认只认关键字；VAD 自动打断是
+  opt-in（`barge_in_vad`，默认关，还要客户端声明 AEC）。** `voice/actor_bargein.go`：
   - 客户端采集 `getUserMedia({echoCancellation:true})`，把 `track.getSettings().echoCancellation`
     随 `voice.input.started` 的 `echo_cancellation` 上报（`MsgInputStarted.AEC`）；
-  - **有 AEC → 融合路**：`bargein.Engine` 的「此刻是人声」判据是 **Silero 语音概率**（`speechProber`，
-    与端点同一个内嵌模型；16k 单声道才有，其它格式退回能量检测器）+ 频谱 + 回声门，持续
-    `bargeInMinSpeechMs`(200ms) 就打断 —— 用户直接开口，不用喊关键字；
-  - **没有 AEC → 只认关键字**：外放回放在 Silero 眼里 p≈0.96 也是人声，融合路会一播报就自打断，
-    所以那种采集退回关键字（每 800ms 对 1.2s 缓冲重转一次拿文本）；
+  - **`barge_in_vad` 开 + 有 AEC → 融合路**：`bargein.Engine` 的「此刻是人声」判据是 **Silero 语音概率**
+    （`speechProber`，与端点同一个内嵌模型；16k 单声道才有，其它格式退回能量检测器）+ 频谱 + 回声门，
+    持续 `bargeInMinSpeechMs`(200ms) 就打断 —— 用户直接开口，不用喊关键字；
+  - **默认（没开 `barge_in_vad` 或客户端没声明 AEC）→ 只认关键字**：外放 + 开放空间下 Mac 话筒会
+    收到自己的 TTS 回流和环境人声，Silero 判它们也是语音（真实 TTS 回放 p≈0.96），融合路会在播报
+    刚起 ~200ms 就把自己打断（2026-12 报障：桌宠开放空间外放，5 次回复里 3 次 0.2s 自断 + 把
+    打断前沿的回声当新一句转成乱码回合）。关键字每 800ms 对 1.2s 缓冲重转一次拿文本；
   - 两条路都要求转写文本不是助手自己正在说的话（整段被 `resp.GeneratedText` 包含 = 回声，丢弃）；
   - 触发 → `voice.barge_in`（`reason: fused|keyword`）→ `interruptActive(user_barge_in)` +
     用打断前 1.2s 缓冲起新 VAD/新 turn。
@@ -385,6 +387,8 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
     半双工（`barge_in:false`）下服务端仍丢麦并报 `mic_ignored_during_playback`。`voice.barge_in`
     是公开事件（store 清 partial 字幕）。UI 不得再写死 `barge_in:false`
     （桌宠启用实时语音 = `barge_in:true`；设置页保存不再携带 `barge_in`，跟随默认）。
+  - `barge_in_vad` 只能显式打开（设置页「直接说话打断（VAD）」/ 桌宠设置面板同一开关），
+    缺省必须 false，且不随 `mode` 切换或无关字段更新被翻动。
 - **语义端点（P2）用增量转写文本改静音阈值**（`voice/endpoint_semantic.go` +
   `EnergyVAD.SetSemanticSilenceMs`）：句末标点/语气词（。？！吗呢吧…）→ 280ms 提前收，逗号/顿号/
   连接词（然后、因为、就是…）→ 600ms 多等，看不出来 → 基础 400ms；端点原因记 `semantic`
@@ -400,7 +404,8 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   `EndpointingConfig.Vad`（`silero` 默认 / `energy`，其它值 Validate 拒绝）；**单测/夹具里
   用正弦当语音时必须显式 `Vad: voice.VadEnergy`**（Silero 不把 440Hz 正弦当人声）。
   **Silero 判不出「自己外放的声音」**：真实 TTS 回放（RMS 0.06–0.10）p≈0.96 —— 打断融合路
-  因此以客户端 AEC 声明为闸（`echo_cancellation`），没有 AEC 只能退回关键字；别把这条闸去掉。
+  因此有两道闸：`barge_in_vad` 默认关 + 客户端 AEC 声明（`echo_cancellation`），缺一条就只能
+  退回关键字；别把任何一道闸去掉。
 - **端点静音默认跟判据走**（`voice/ports.go` 的 `EndpointingConfig.Normalize`）：
   `energy` 400 ms（600 每轮白等 200 ms；350 贴着真实录音的句内停顿 fixtures `short.wav`
   340ms@500ms、`medium.wav` 320ms@4420ms，一帧噪声就切句）；`silero` 300 ms（它不在
@@ -515,7 +520,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 增量转写 P4（结果侧流式 ASR：ndjson 行解析 / 能力协商 / actor 流式 partial + 端点取消 + 降级 / 最终仍整段 ASR） | `go test ./voice/... -count=1 -race`（`TestMLXAudioStreamTranscribe*`、`TestASRStreamingCapabilityNegotiation`、`TestActorStreamingPartial*`），live（需本机 `mlx_audio.server`）：`VOICE_LIVE_TEST=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioStreamTranscribeLive -count=1 -v` |
 | 段内流式 TTS P3（WAV 分片切流 / `speech.segment.audio` / 渐进投递 / 客户端无缝排播） | `go test ./speech/... ./voice/... -count=1`（`TestMLXAudioTTSStreamUnits`、`TestRuntimeStreamsStandaloneUnitsProgressively`、`TestSegmentPartsDeliveredProgressively`）、`go test ./desktop/bridge -run 'TestMLXAudioDefaultsToStreamingPolicy' -count=1`、`cd desktop/app && npm run test:voice-stream && npm run test:voice`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -count=1 -v` 与 `VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> VOICE_LIVE_REPLY_TEXT=… go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v`（对比 `VOICE_LIVE_STREAMING=0/1` 的 `first_audio_ms` / `audio_frames`） |
 | 零依赖打断模块（`voice/bargein`：VAD/能量/频谱/回声门/关键词正则并行融合） | `go test ./voice/bargein/ -count=1 -race`（含 `BenchmarkEngineFeed`） |
-| 全双工打断（AEC 声明开融合路 / 无 AEC 退回关键字 / `barge_in` 默认开） | `go test ./voice/ -run 'BargeIn' -count=1 && go test ./desktop/bridge/ -run 'BargeIn' -count=1`（真实录音用例需 `VOICE_FIXTURE_DIR` 或本机 fixtures，缺了 skip） |
+| 打断（`barge_in` 默认开=关键字；`barge_in_vad` opt-in + AEC 才走融合路） | `go test ./voice/ -run 'BargeIn' -count=1 && go test ./desktop/bridge/ -run 'BargeIn' -count=1`（真实录音用例需 `VOICE_FIXTURE_DIR` 或本机 fixtures，缺了 skip） |
 | MCP 服务器名校验 / 工具清单刷新 / 撞名可见 | `go test ./mcp/ -count=1 && go test ./desktop/bridge/ -run 'MCP|Mcp' -count=1` |
 | read_file 窗口（500 行）/ 256 KB 连续预算 / 引擎 per-tool 上限 | `go test ./tools/builtin/ -run 'ReadFile' -count=1 && go test ./tools/ -run 'ResponseLimit|Truncate|Spill' -count=1` |
 | UI 积木（`render_ui` / `ui_catalog`：28 类型 = 24 原语 + 4 预设；校验/展开/a11y/schema/预算/目录/性能） | `go test ./tools/render_ui/ -count=1 && go test ./desktop/bridge -run 'TestCodemodeModeCounts\|TestCodemodeRenderUIStaysOuter\|TestCodemodeUICatalogStaysOuter\|TestToolSchemaMetrics' -count=1`, `cd desktop/app && npm run test:block-spec && npm run test:render-ui-catalog && npm run test:render-ui-budget && npm run test:render-ui-schema && npm run test:render-ui-perf && npm run e2e:blocks && npm run e2e:skin-blocks`（`e2e:skin-blocks` 用真机 `data-skin="runtime"`——探针皮肤与真机不同，缺了它会「绿着但屏幕上看不见」） |

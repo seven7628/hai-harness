@@ -295,6 +295,9 @@ export interface VoiceSettings {
   enabled?: boolean
   mode?: 'text_only' | 'text_speech' | 'realtime_voice'
   barge_in?: boolean
+  // VAD 自动打断（播报时直接开口就打断，opt-in）：需要耳机/可靠回声消除，
+  // 外放+开放空间会自打断，默认关；关闭时仍可用关键字（停一下 等）与停止按钮。
+  barge_in_vad?: boolean
   endpointing?: VoiceEndpointingSettings
   asr?: VoiceASRSettings
   speech?: VoiceSpeechSettings

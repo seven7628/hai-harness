@@ -185,6 +185,7 @@ func TestActorBargeInFusedInterruptsOnSpeechWithAEC(t *testing.T) {
 	asr := newFakeASR("你好。")
 	rt, agent, speech, out, _ := newTestRuntime(t, asr, func(c *SessionConfig) {
 		c.BargeIn = true
+		c.BargeInVAD = true
 	})
 	out.waitControl(t, "voice.session.ready", time.Second)
 	_, responseID := setupActiveResponse(t, rt, out, agent, speech)
@@ -233,6 +234,7 @@ func TestActorBargeInFusedRequiresAEC(t *testing.T) {
 	asr := newFakeASR("你好。")
 	rt, agent, speech, out, _ := newTestRuntime(t, asr, func(c *SessionConfig) {
 		c.BargeIn = true
+		c.BargeInVAD = true // 开了 VAD 自动打断，但客户端没声明 AEC → 仍只认关键字
 	})
 	out.waitControl(t, "voice.session.ready", time.Second)
 	_, responseID := setupActiveResponse(t, rt, out, agent, speech)
@@ -273,6 +275,7 @@ func TestActorBargeInFusedSkipsASRWhenNoSpeech(t *testing.T) {
 	asr := newFakeASR("你好。")
 	rt, agent, speech, out, _ := newTestRuntime(t, asr, func(c *SessionConfig) {
 		c.BargeIn = true
+		c.BargeInVAD = true
 		c.PartialASRInterval = 600 * time.Millisecond
 		c.PartialASRMinAudio = 100 * time.Millisecond
 	})
@@ -309,5 +312,48 @@ func TestActorBargeInFusedSkipsASRWhenNoSpeech(t *testing.T) {
 		if ev.Type == "voice.barge_in" {
 			t.Fatalf("non-speech must not trigger barge_in: %+v", ev.Payload)
 		}
+	}
+}
+
+// VAD 自动打断是 opt-in：即使客户端声明了 AEC，只要会话没开 BargeInVAD（默认关），
+// 播报期真实人声也不走融合路 —— 外放 + 开放空间下它就是靠不住（2026-12 报障）。
+func TestActorBargeInFusedRequiresOptInVAD(t *testing.T) {
+	pcm := fixtureSpeechPCM(t, 1500)
+	asr := newFakeASR("你好。")
+	rt, agent, speech, out, _ := newTestRuntime(t, asr, func(c *SessionConfig) {
+		c.BargeIn = true // BargeInVAD 保持默认 false
+	})
+	out.waitControl(t, "voice.session.ready", time.Second)
+	_, responseID := setupActiveResponse(t, rt, out, agent, speech)
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: responseID, Text: "好的，我马上处理。"}})
+	sendReadyChunk(t, rt, "task_1", "seg_1", responseID, 1, 1, "好的，我马上处理。", 3000)
+	out.waitControl(t, "voice.response.chunk", 2*time.Second)
+	out.waitAudio(t, 1, 2*time.Second)
+	sendTaskCompleted(t, rt, "task_1", responseID, 1, time.Now())
+	_ = rt.Send(MsgPlayback{Progress: PlaybackProgress{ResponseID: responseID, Generation: 1, ChunkID: "seg_1", ChunkSeq: 1, Status: "started", PlaybackEpoch: 1}})
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		lr := s.Ledger.Response(responseID)
+		return lr != nil && lr.Playback == PlaybackPlaying
+	}, 2*time.Second)
+
+	if err := rt.Send(MsgInputStarted{InputID: "in_optin",
+		Format: AudioFormat{Codec: "pcm16", SampleRate: 16000, Channels: 1, FrameMs: 20}, AEC: true}); err != nil {
+		t.Fatalf("Send input started: %v", err)
+	}
+	const frameBytes = 640
+	for off := 0; off+frameBytes <= len(pcm); off += frameBytes {
+		if err := rt.Send(MsgAudioFrame{InputID: "in_optin", Data: pcm[off : off+frameBytes]}); err != nil {
+			t.Fatalf("Send frame: %v", err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	for _, ev := range out.eventsSnapshot() {
+		if ev.Type == "voice.barge_in" {
+			t.Fatalf("BargeInVAD=false must stay keyword-only: %+v", ev.Payload)
+		}
+	}
+	snap, _ := rt.Snapshot(context.Background())
+	if lr := snap.Ledger.Response(responseID); lr == nil || lr.Delivery == DeliveryInterrupted {
+		t.Fatalf("VAD opt-in off still interrupted: %+v", lr)
 	}
 }

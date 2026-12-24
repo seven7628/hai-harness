@@ -241,6 +241,14 @@ func TestSpeechSettingsBargeInDefaultsOnForRealtimeVoice(t *testing.T) {
 		if got.BargeIn != tc.want {
 			t.Fatalf("%s: barge_in = %v, want %v", tc.name, got.BargeIn, tc.want)
 		}
+		if got.BargeInVAD {
+			t.Fatalf("%s: barge_in_vad 缺省必须是 false（外放/开放空间会自打断）", tc.name)
+		}
+	}
+	writeVoiceSettings(t, `{"voice":{"mode":"realtime_voice","barge_in":true,"barge_in_vad":true}}`)
+	got, err := loadSpeechSettings()
+	if err != nil || !got.BargeInVAD {
+		t.Fatalf("barge_in_vad=true 读盘失败: %v %+v", err, got)
 	}
 }
 
@@ -269,6 +277,22 @@ func TestApplySpeechSettingsPayloadBargeInFollowsMode(t *testing.T) {
 	}
 	if keep.BargeIn {
 		t.Fatalf("unrelated update must not flip barge_in")
+	}
+	// barge_in_vad 只能显式打开，且不随其他字段更新被翻动。
+	if keep.BargeInVAD {
+		t.Fatalf("barge_in_vad 缺省必须是 false")
+	}
+	vadOn, err := applySpeechSettingsPayload(keep, map[string]any{"barge_in_vad": true})
+	if err != nil || !vadOn.BargeInVAD {
+		t.Fatalf("barge_in_vad=true 必须被接受: %v %+v", err, vadOn)
+	}
+	vadOff, err := applySpeechSettingsPayload(vadOn, map[string]any{"barge_in_vad": false})
+	if err != nil || vadOff.BargeInVAD {
+		t.Fatalf("barge_in_vad=false 必须被接受: %v %+v", err, vadOff)
+	}
+	again, err := applySpeechSettingsPayload(vadOn, map[string]any{"language": "zh"})
+	if err != nil || !again.BargeInVAD {
+		t.Fatalf("unrelated update must not flip barge_in_vad: %v %+v", err, again)
 	}
 }
 

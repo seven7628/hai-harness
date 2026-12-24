@@ -111,10 +111,13 @@ type SessionConfig struct {
 	Workspace      string
 	AgentSessionID string
 	Mode           string
-	// BargeIn 允许播报期被用户打断（半双工关闭时播报期丢麦）。融合路（VAD/
-	// 能量/频谱）只在客户端声明开了 AEC 的 input 上启用，否则只认关键字 ——
-	// 见 actor_bargein.go。
-	BargeIn       bool
+	// BargeIn 允许播报期被用户打断（半双工关闭时播报期丢麦）。
+	BargeIn bool
+	// BargeInVAD 打开 VAD 自动打断（融合路：Silero 语音概率 + 频谱 + 回声门，
+	// 播报时直接开口即可打断）。默认关 = 只认关键字：外放 + 开放空间下 Mac 话筒
+	// 会收到自己的 TTS 回流和环境人声，Silero 判它们也是语音，播报刚起 200ms 就
+	// 会自己把自己打断（2026-12 报障）。开了还必须客户端声明 AEC 才生效。
+	BargeInVAD    bool
 	Endpointing   EndpointingConfig
 	InstanceEpoch uint64
 	SealWindow    time.Duration

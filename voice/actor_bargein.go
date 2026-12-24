@@ -12,12 +12,13 @@ import (
 //
 // 播报期间的麦克风帧不走 VAD/端点，只喂给 bargein.Engine 做打断检测：
 //
-//	· 客户端采集开系统 AEC（getUserMedia echoCancellation，并在 input.started 里
-//	  声明）。有 AEC 才开**融合路**：Silero 语音概率（与端点同一个内嵌模型，见
-//	  speechProber）+ 频谱 + 回声门持续够 bargeInMinSpeechMs 就打断，用户直接
-//	  开口说话即可，不用喊关键字；
-//	· 没有 AEC 的采集退回**只认关键字**（停一下/别说了/stop…，bargein.DefaultKeywords）：
-//	  外放回放在 Silero 眼里 p≈0.96 也是人声，融合路会一播报就自打断；
+//	· **融合路（VAD 自动打断）是 opt-in**：会话开了 BargeInVAD 且客户端声明 AEC
+//	  （getUserMedia echoCancellation，随 input.started 上报）才启用。Silero 语音概率
+//	  （与端点同一个内嵌模型，见 speechProber）+ 频谱 + 回声门持续够 bargeInMinSpeechMs
+//	  就打断，用户直接开口说话即可，不用喊关键字；
+//	· 否则**只认关键字**（停一下/别说了/stop…，bargein.DefaultKeywords）：外放 +
+//	  开放空间下话筒会收到自己的 TTS 回流和环境人声，Silero 判它们也是语音
+//	  （真实 TTS 回放 p≈0.96），融合路会一播报就自打断；
 //	· 关键字来自增量转写（每 BargeInASRInterval 对播放期缓冲重转一次），
 //	  转写文本若整段来自助手自己正在说的话（GeneratedText）就丢弃 —— 那是回声；
 //	· 触发后：interruptActive(user_barge_in) 打断当前播报/生成，把打断前 1.2s 的
@@ -59,8 +60,8 @@ func (r *Runtime) bargeBufLimit() int {
 
 // feedBargeIn 处理播报期间的一帧麦克风音频；返回 true 表示这一帧触发了打断。
 func (r *Runtime) feedBargeIn(data []byte) bool {
-	// 融合路只在客户端声明开了 AEC 时启用（见文件头注释）。
-	keywordOnly := !r.inputAEC
+	// 融合路 = BargeInVAD 显式打开 + 客户端声明 AEC（见文件头注释）；默认只认关键字。
+	keywordOnly := !(r.inputAEC && r.cfg.BargeInVAD)
 	if r.barge == nil || r.bargeKeywordOnly != keywordOnly {
 		r.barge = bargein.New(bargein.Config{KeywordOnly: keywordOnly, MinSpeechMs: bargeInMinSpeechMs})
 		r.bargeKeywordOnly = keywordOnly

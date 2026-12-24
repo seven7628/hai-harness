@@ -184,7 +184,8 @@ func (m *manager) voiceSessionCreateCmd(c command) {
 		Workspace:      ws,
 		AgentSessionID: sid,
 		Mode:           SpeechModeRealtimeVoice,
-		BargeIn:        settings.BargeIn, // 全双工打断（有 AEC 才走融合路，见 voice/actor_bargein.go）
+		BargeIn:        settings.BargeIn,    // 播报期可被打断（默认关键字）
+		BargeInVAD:     settings.BargeInVAD, // VAD 自动打断（opt-in；还要客户端声明 AEC）
 		Endpointing:    endpointing,
 		InstanceEpoch:  host.instanceEpoch,
 		SealWindow:     500 * time.Millisecond,

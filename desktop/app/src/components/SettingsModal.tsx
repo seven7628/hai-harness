@@ -554,6 +554,7 @@ function SpeechSection() {
   const [asrBaseUrl, setAsrBaseUrl] = useState(voice.asr?.base_url ?? '')
   const [asrWorkspaceId, setAsrWorkspaceId] = useState(voice.asr?.workspace_id ?? '')
   const [silenceMs, setSilenceMs] = useState(String(voice.endpointing?.silence_ms ?? 400))
+  const [bargeVad, setBargeVad] = useState(voice.barge_in_vad === true)
   // 语音助手专用 LLM（voice.llm）：空 = 跟随全局 active / 首选模型。
   const [llmProvider, setLlmProvider] = useState(voice.llm?.provider ?? '')
   const [llmModel, setLlmModel] = useState(voice.llm?.model ?? '')
@@ -608,7 +609,8 @@ function SpeechSection() {
     setAsrBaseUrl(voice.asr?.base_url ?? '')
     setAsrWorkspaceId(voice.asr?.workspace_id ?? '')
     setSilenceMs(String(voice.endpointing?.silence_ms ?? 400))
-  }, [voice.asr?.provider, voice.asr?.model, voice.asr?.base_url, voice.asr?.workspace_id, voice.endpointing?.silence_ms])
+    setBargeVad(voice.barge_in_vad === true)
+  }, [voice.asr?.provider, voice.asr?.model, voice.asr?.base_url, voice.asr?.workspace_id, voice.endpointing?.silence_ms, voice.barge_in_vad])
   useEffect(() => {
     setLlmProvider(voice.llm?.provider ?? '')
     setLlmModel(voice.llm?.model ?? '')
@@ -644,6 +646,7 @@ function SpeechSection() {
       mode: saveMode,
       ...(saveMode === 'realtime_voice'
         ? {
+            barge_in_vad: bargeVad,
             asr: {
               ...(voice.asr ?? {}),
               provider: asrProvider.trim() || 'fake',
@@ -832,6 +835,16 @@ function SpeechSection() {
                 <div className="set-desc">{t('settings.speech.endpointSilence.desc')}</div>
               </div>
               <input className="prov-input" type="number" min={100} max={5000} value={silenceMs} onChange={(e) => setSilenceMs(e.target.value)} />
+            </div>
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.bargeVad')}</div>
+                <div className="set-desc">{t('settings.speech.bargeVad.desc')}</div>
+              </div>
+              <div className="seg" role="radiogroup" aria-label={t('settings.speech.bargeVad')}>
+                <button className={bargeVad ? 'cur' : ''} aria-pressed={bargeVad} onClick={() => setBargeVad(true)}>{t('settings.on')}</button>
+                <button className={!bargeVad ? 'cur' : ''} aria-pressed={!bargeVad} onClick={() => setBargeVad(false)}>{t('settings.off')}</button>
+              </div>
             </div>
             <div className="set-row">
               <div>

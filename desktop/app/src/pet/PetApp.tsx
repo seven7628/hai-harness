@@ -113,6 +113,7 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
   const [bubbleHidden, setBubbleHidden] = useState(false)
 
   const [realtimeOn, setRealtimeOn] = useState(false)
+  const [bargeVad, setBargeVad] = useState(false)
   const [asrProvider, setAsrProvider] = useState('fake')
   const [asrModel, setAsrModel] = useState('fake-asr')
   const [asrBaseUrl, setAsrBaseUrl] = useState('')
@@ -247,6 +248,7 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
   const syncDrafts = useCallback(() => {
     const v = settings?.voice ?? {}
     setRealtimeOn((v.mode ?? (v.enabled ? 'text_speech' : 'text_only')) === 'realtime_voice')
+    setBargeVad(v.barge_in_vad === true)
     setAsrProvider(v.asr?.provider ?? 'fake')
     setAsrModel(v.asr?.model ?? providerDefaultModel(v.asr?.provider ?? '', 'asr'))
     setAsrBaseUrl(v.asr?.base_url ?? '')
@@ -301,6 +303,7 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
         enabled: mode !== 'text_only',
         mode,
         barge_in: true,
+        barge_in_vad: bargeVad,
         asr: {
           ...(cur.asr ?? {}),
           provider: asrProvider.trim() || 'fake',
@@ -342,6 +345,7 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
         base_url: sp.base_url || '',
         workspace_id: sp.workspace_id || '',
         barge_in: true,
+        barge_in_vad: bargeVad,
         ...(nextVoice.endpointing !== undefined ? { endpointing: nextVoice.endpointing } : {}),
         asr: nextVoice.asr,
         ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
@@ -595,6 +599,15 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
               />
               <span>{t('pet.enableRealtime')}</span>
             </label>
+            <label className="pet-toggle">
+              <input
+                type="checkbox"
+                checked={bargeVad}
+                onChange={(e) => setBargeVad(e.target.checked)}
+              />
+              <span>{t('settings.speech.bargeVad')}</span>
+            </label>
+            <div className="pet-hint">{t('settings.speech.bargeVad.desc')}</div>
 
             <div className="pet-section-title">{t('pet.asr')}</div>
             <label className="pet-field">
