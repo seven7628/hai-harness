@@ -119,3 +119,75 @@ export function streamFrameAction(current: StreamOwner | null, incoming: StreamO
   if (incoming.generation < current.generation) return 'drop'
   return 'supersede'
 }
+// ── 响应分帧元数据（chunk 元数据 ↔ 二进制音频帧的认领）──
+//
+// 一次语音会话里服务端可以同时存在多条响应：同一 turn 的多次 LLM 轮（工具调用后的
+// 第二段回答）、用户连续快说排队的新 turn。它们的 voice.response.started 会在当前
+// 响应还没播/正在播时先到，所以：
+//   · 新响应 started 绝不能清空旧响应的 chunk 元数据，也不能重置播放基准；
+//   · 二进制帧的认领只看「这个 generation:seq 的元数据在不在 / 响应是否已死」，
+//     绝不按「generation 小于当前最大 generation」丢帧 —— 那会把正在等播放的响应
+//     直接饿死，整个会话听起来就是卡住（2026-12 卡住实证：gen7 音频被 gen9 的
+//     started 顶掉，89s 没有一声，直到用户按停止）。
+export interface ChunkMetaOwner {
+  responseId: string
+  generation: number
+}
+
+export function chunkMetaKey(generation: number, chunkSeq: number): string {
+  return `${generation}:${chunkSeq}`
+}
+
+/** 记录一条 chunk 元数据：已死响应（被打断/失败）不再登记；别的响应的元数据不动。 */
+export function rememberChunkMeta<T extends ChunkMetaOwner>(
+  pending: Map<string, T>,
+  dead: ReadonlySet<string>,
+  key: string,
+  meta: T,
+): void {
+  if (!key || !meta.responseId) return
+  if (dead.has(meta.responseId)) return
+  pending.set(key, meta)
+}
+
+/** 认领一个二进制音频帧对应的元数据：不存在或响应已死才丢弃（不看 generation 新旧）。 */
+export function claimChunkMeta<T extends ChunkMetaOwner>(
+  pending: Map<string, T>,
+  dead: ReadonlySet<string>,
+  generation: number,
+  chunkSeq: number,
+): T | null {
+  const meta = pending.get(chunkMetaKey(generation, chunkSeq))
+  if (!meta) return null
+  if (dead.has(meta.responseId)) return null
+  return meta
+}
+
+/** 删掉某个响应的全部 chunk 元数据（响应终结/failed 时）。 */
+export function forgetResponseMeta<T extends ChunkMetaOwner>(pending: Map<string, T>, responseId: string): void {
+  if (!responseId) return
+  for (const [key, meta] of Array.from(pending.entries())) {
+    if (meta.responseId === responseId) pending.delete(key)
+  }
+}
+
+/** 丢掉已死响应还排在普通音频队列里的条目（并 revoke 它们的 object URL）。 */
+export function pruneDeadQueuedAudio<T extends { meta: ChunkMetaOwner; url: string }>(
+  queue: T[],
+  dead: ReadonlySet<string>,
+  revoke: (url: string) => void,
+): T[] {
+  const keep: T[] = []
+  for (const q of queue) {
+    if (dead.has(q.meta.responseId)) {
+      try {
+        revoke(q.url)
+      } catch {
+        /* ignore */
+      }
+      continue
+    }
+    keep.push(q)
+  }
+  return keep
+}

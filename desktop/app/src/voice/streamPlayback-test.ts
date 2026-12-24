@@ -6,7 +6,12 @@ import test from 'node:test'
 import {
   STREAM_START_LEAD_MS,
   activeStreamChunkIndex,
+  chunkMetaKey,
+  claimChunkMeta,
+  forgetResponseMeta,
   planStreamStart,
+  pruneDeadQueuedAudio,
+  rememberChunkMeta,
   streamChunkDone,
   streamChunkDurationMs,
   streamCompletionMs,
@@ -113,4 +118,62 @@ test('streamFrameAction：同响应的后续 chunk 接在同一条时间轴，�
   assert.equal(streamFrameAction(cur, { responseId: 'resp2', generation: 4 }), 'supersede')
   // 旧 generation 的迟到帧 → 丢弃（不能把新响应截断）。
   assert.equal(streamFrameAction(cur, { responseId: 'resp0', generation: 2 }), 'drop')
+})
+// ── 响应分帧元数据认领（排队响应/多轮响应不互相饿死）──
+// 回归 2026-12 卡住：gen7 的音频帧被后来到的 gen8/gen9 response.started 顶掉，
+// 89s 一声不出。认领只按「元数据在不在 + 响应是否已死」，与 generation 新旧无关。
+
+test('claimChunkMeta：更新的 generation 先 started，旧响应的帧照样能认领', () => {
+  const pending = new Map<string, { responseId: string; generation: number }>()
+  const dead = new Set<string>()
+  // 服务器先发 gen7 的 chunk 元数据；紧接着 gen8 / gen9 的 response.started 已到（客户端只记最大 gen）。
+  rememberChunkMeta(pending, dead, chunkMetaKey(7, 1), { responseId: 'resp_7', generation: 7 })
+  const meta = claimChunkMeta(pending, dead, 7, 1)
+  assert.equal(meta?.responseId, 'resp_7')
+  // 同 generation+seq 的另一条响应元数据（元数据 key 唯一，不会串）
+  rememberChunkMeta(pending, dead, chunkMetaKey(9, 1), { responseId: 'resp_9', generation: 9 })
+  assert.equal(claimChunkMeta(pending, dead, 7, 1)?.responseId, 'resp_7')
+  assert.equal(claimChunkMeta(pending, dead, 9, 1)?.responseId, 'resp_9')
+  assert.equal(claimChunkMeta(pending, dead, 8, 1), null)
+})
+
+test('rememberChunkMeta / claimChunkMeta：已死响应的元数据不登记、迟到帧丢弃', () => {
+  const pending = new Map<string, { responseId: string; generation: number }>()
+  const dead = new Set<string>(['resp_dead'])
+  rememberChunkMeta(pending, dead, chunkMetaKey(3, 1), { responseId: 'resp_dead', generation: 3 })
+  assert.equal(pending.size, 0)
+  pending.set(chunkMetaKey(3, 1), { responseId: 'resp_dead', generation: 3 })
+  assert.equal(claimChunkMeta(pending, dead, 3, 1), null)
+})
+
+test('rememberChunkMeta：新响应 started 不会清掉别的响应元数据（没有清空入口）', () => {
+  const pending = new Map<string, { responseId: string; generation: number }>()
+  const dead = new Set<string>()
+  rememberChunkMeta(pending, dead, chunkMetaKey(7, 1), { responseId: 'resp_7', generation: 7 })
+  // 新响应 started 只是另一条事件：这里再登记 gen8 的元数据，gen7 的必须还在。
+  rememberChunkMeta(pending, dead, chunkMetaKey(8, 1), { responseId: 'resp_8', generation: 8 })
+  assert.equal(pending.get(chunkMetaKey(7, 1))?.responseId, 'resp_7')
+  assert.equal(claimChunkMeta(pending, dead, 7, 1)?.responseId, 'resp_7')
+})
+
+test('forgetResponseMeta：只清该响应，同 generation 键前缀兜底不误伤其他响应', () => {
+  const pending = new Map<string, { responseId: string; generation: number }>()
+  const dead = new Set<string>()
+  rememberChunkMeta(pending, dead, chunkMetaKey(7, 1), { responseId: 'resp_7', generation: 7 })
+  rememberChunkMeta(pending, dead, chunkMetaKey(8, 1), { responseId: 'resp_8', generation: 8 })
+  forgetResponseMeta(pending, 'resp_7')
+  assert.equal(claimChunkMeta(pending, dead, 7, 1), null)
+  assert.equal(claimChunkMeta(pending, dead, 8, 1)?.responseId, 'resp_8')
+})
+
+test('pruneDeadQueuedAudio：丢掉已死响应的排队音频并 revoke，保留其他响应', () => {
+  const revoked: string[] = []
+  const queue = [
+    { meta: { responseId: 'resp_dead', generation: 7 }, url: 'blob:dead-1' },
+    { meta: { responseId: 'resp_live', generation: 9 }, url: 'blob:live-1' },
+    { meta: { responseId: 'resp_dead', generation: 7 }, url: 'blob:dead-2' },
+  ]
+  const keep = pruneDeadQueuedAudio(queue, new Set(['resp_dead']), (u) => revoked.push(u))
+  assert.deepEqual(keep.map((q) => q.url), ['blob:live-1'])
+  assert.deepEqual(revoked, ['blob:dead-1', 'blob:dead-2'])
 })

@@ -389,6 +389,25 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
     （桌宠启用实时语音 = `barge_in:true`；设置页保存不再携带 `barge_in`，跟随默认）。
   - `barge_in_vad` 只能显式打开（设置页「直接说话打断（VAD）」/ 桌宠设置面板同一开关），
     缺省必须 false，且不随 `mode` 切换或无关字段更新被翻动。
+  - 关键字清单（`bargein.DefaultKeywords`）含常见口语说法（停停停 / 别说话 / 闭嘴 /
+    quiet…）：播报期用户说「停停停」必须真的打断，而不是被当普通回合再回一句。
+- **实时语音不按 generation 丢帧，响应不能被「卡住」**：一个 turn 可以连续产出多条响应
+  （工具调用后的第二段回答），用户连续快说也会让新 turn 的响应排队 —— 服务端会先发
+  后续响应的 `voice.response.started` 再发当前响应的音频。客户端 `pendingMeta` 按
+  `generation:seq` 存、认领只看「元数据在不在 + 响应是否已死」（`streamPlayback.ts` 的
+  `rememberChunkMeta/claimChunkMeta`，`deadResponses` 由 interrupted/failed 标记），
+  `response.started` 绝不清元数据/重置播放基准/停掉正在播的流。服务端兜底：响应投递完
+  （Delivered）后 `DeliveryCreditTimeout`（bridge 8s）内没有任何播放进展 → `playback_timeout`
+  判失败并推进 ActiveResponseID（`armPlaybackWatchdog`）；非流式 chunk 投递额度回收后仍
+  无任何播放证据同样升级为 `delivery_timeout`（`deliveryConfirmStalled`）。没有兜底时，
+  一次丢帧会让当前响应永远占着 ActiveResponseID，后面排队的响应全被饿死（2026-12 实证：
+  delivery=delivered/playback=idle 挂了 89s，用户连按两次停止才出声）。
+- **实时语音采集走 AudioWorklet（音频线程）**：`voice/micCaptureWorklet.js` 做采集 +
+  多相 windowed-sinc 抗混叠重采样（48k/44.1k→16k）+ 切 20ms 帧；主线程只收已切好的
+  Int16 帧塞 WS，`audioWorklet` 不可用时才回退 ScriptProcessor。原因：ScriptProcessor 的
+  `onaudioprocess` 在主线程，解码 TTS 帧/渲染气泡时会丢输入缓冲，而对话框话筒的最终
+  文本来自 MediaRecorder（音频线程）—— 同一 Qwen3-ASR 模型下实时语音识别更差的一个
+  结构性原因。判据 `npm run test:mic-worklet`。
 - **语义端点（P2）用增量转写文本改静音阈值**（`voice/endpoint_semantic.go` +
   `EnergyVAD.SetSemanticSilenceMs`）：句末标点/语气词（。？！吗呢吧…）→ 280ms 提前收，逗号/顿号/
   连接词（然后、因为、就是…）→ 600ms 多等，看不出来 → 基础 400ms；端点原因记 `semantic`
@@ -512,6 +531,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 前端 VAD（内嵌 Silero 推理 / fp32 权重导出 / 黄金概率 / 静音下限 300 / 噪声与低音量） | `go test ./voice/vadsilero/ -count=1 && go test ./voice/ -run 'VAD|Silero|Fixture' -count=1 && go test ./desktop/bridge/ -run 'Voice|Speech|P1|P2' -count=1` |
 | 实时语音 P0 事件/取消契约（`response_id`、`llm_cancelled`、`tool_approval_resolved`、`cancel_*`、`input_ids/turn_id`、chunk `sequence`） | `go test ./events/... ./agents ./session ./tools -run 'P0|ApprovalResolved|Increment|Mapping' -count=1 && go test ./desktop/bridge/ -run 'TestP0' -count=1 && cd desktop/app && npx tsc --noEmit -p tsconfig.json` |
 | 语音播报 P1（text_speech / fake TTS / `voice_event`）与实时语音 P2（voice actor / Ledger / VAD / 本地 WS / PTT / cleanup / metrics） | `go test ./speech/... ./voice/... -count=1 -race && go test ./desktop/bridge/ -run 'TestP1|TestP2|TestVoice|TestSpeech' -count=1`, `cd desktop/app && npm run test:voice && npm run test:store && npm run test:settings-store` |
+| 实时语音不卡死（排队/多轮响应不按 generation 丢帧、playback_timeout / delivery_timeout 兜底）与音频线程采集（AudioWorklet 抗混叠 16k） | `go test ./voice/ -run 'PlaybackTimeout\|CreditTimeout\|Delivery' -count=1 && go test ./desktop/bridge/ -run 'Voice\|P1\|P2' -count=1`, `cd desktop/app && npm run test:voice-stream && npm run test:mic-worklet && npm run test:voice && npm run e2e:pet` |
 | 话筒边说边出字（识别文本直接画在输入框里、不分两层；100ms 节拍 + 本地 350ms / 云端 700ms 节流增量转写、自动跟到最新；停止立刻落草稿、整段转写回来再润色） | `cd desktop/app && npm run test:mic-pcm && npm run test:voice-echo && npm run e2e:mic-stream`（真麦克风采集 + 假 STT：录音中回显且草稿为空） |
 | 话筒 STT（本机 mlx_audio 分支 / 端点与表单判据 / 设置页本机预设） | `cd desktop/app && npm run test:stt && npm run test:tts-voices && npx tsc --noEmit -p tsconfig.electron.json && npx tsc --noEmit -p tsconfig.json` |
 | 语音助手专用 LLM（`voice.llm` provider/model/effort 与全局语音会话装配/热更新） | `go test ./desktop/bridge -run 'VoiceLLM|GlobalVoice' -count=1`, `cd desktop/app && npm run test:settings-store` |

@@ -204,8 +204,12 @@ func (m *manager) voiceSessionCreateCmd(c command) {
 		SemanticCompleteMs: 280,
 		SemanticContinueMs: 600,
 		MaxInFlightChunks:  4,
-		Mock:               speechProvidersAreMock(settings),
-		Persistence:        true,
+		// 投递额度/播放看门狗的时限：客户端收到 chunk 帧立刻回 chunk_ack、开始出声
+		// 立刻回 playback.started，正常都在毫秒级；8s 没任何进展就是客户端丢帧/卡住，
+		// 判该响应超时并推进到下一条排队响应（默认 15s 太长，用户体感就是「卡住」）。
+		DeliveryCreditTimeout: 8 * time.Second,
+		Mock:                  speechProvidersAreMock(settings),
+		Persistence:           true,
 		OnPersistError: func(code, message string) {
 			fmt.Fprintf(os.Stderr, "voice persist error: %s: %s\n", code, message)
 			// 持久化持续失败（磁盘满等）时每记录一次就会触发；合并为至多一条在途诊断，

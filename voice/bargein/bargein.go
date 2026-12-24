@@ -61,8 +61,9 @@ type Config struct {
 // are matched as phrases; single "停" only matches at a token boundary so
 // "停车场" does not trigger.
 var DefaultKeywords = []string{
-	"停一下", "停下", "停止", "别说了", "不要说了", "打住", "等等", "先别说了",
-	"stop", "wait", "hold on", "cancel", "shut up",
+	"停一下", "停下", "停止", "停停停", "停停", "先停", "打住", "等等", "先别说了",
+	"别说了", "不要说了", "别说话", "不要说话", "别讲了", "不要讲了", "闭嘴", "安静",
+	"stop", "wait", "hold on", "cancel", "shut up", "stop talking", "be quiet", "quiet",
 }
 
 func (c Config) normalize() Config {

@@ -553,7 +553,8 @@ function SpeechSection() {
   const [asrModel, setAsrModel] = useState(voice.asr?.model ?? 'fake-asr')
   const [asrBaseUrl, setAsrBaseUrl] = useState(voice.asr?.base_url ?? '')
   const [asrWorkspaceId, setAsrWorkspaceId] = useState(voice.asr?.workspace_id ?? '')
-  const [silenceMs, setSilenceMs] = useState(String(voice.endpointing?.silence_ms ?? 400))
+  // 留空 = 跟随 VAD 默认（Silero 300 / Energy 400）；只有用户显式填了才写 silence_ms。
+  const [silenceMs, setSilenceMs] = useState(voice.endpointing?.silence_ms != null ? String(voice.endpointing.silence_ms) : '')
   const [bargeVad, setBargeVad] = useState(voice.barge_in_vad === true)
   // 语音助手专用 LLM（voice.llm）：空 = 跟随全局 active / 首选模型。
   const [llmProvider, setLlmProvider] = useState(voice.llm?.provider ?? '')
@@ -608,7 +609,7 @@ function SpeechSection() {
     setAsrModel(voice.asr?.model ?? 'fake-asr')
     setAsrBaseUrl(voice.asr?.base_url ?? '')
     setAsrWorkspaceId(voice.asr?.workspace_id ?? '')
-    setSilenceMs(String(voice.endpointing?.silence_ms ?? 400))
+    setSilenceMs(voice.endpointing?.silence_ms != null ? String(voice.endpointing.silence_ms) : '')
     setBargeVad(voice.barge_in_vad === true)
   }, [voice.asr?.provider, voice.asr?.model, voice.asr?.base_url, voice.asr?.workspace_id, voice.endpointing?.silence_ms, voice.barge_in_vad])
   useEffect(() => {
@@ -640,7 +641,14 @@ function SpeechSection() {
       setErr(t('settings.speech.mlxAsrModelNeeded'))
       return
     }
-    const silence = Math.max(100, Math.min(5000, Number(silenceMs) || 600))
+    const rawSilence = Number(String(silenceMs).trim())
+    const hasSilence = String(silenceMs).trim() !== '' && Number.isFinite(rawSilence) && rawSilence > 0
+    const nextEndpointing: Record<string, unknown> = { ...(voice.endpointing ?? {}) }
+    if (hasSilence) {
+      nextEndpointing.silence_ms = Math.max(100, Math.min(5000, Math.round(rawSilence)))
+    } else {
+      delete nextEndpointing.silence_ms
+    }
     void setSpeechSettings({
       enabled: saveEnabled,
       mode: saveMode,
@@ -655,7 +663,7 @@ function SpeechSection() {
               ...(asrBaseUrl.trim() ? { base_url: asrBaseUrl.trim() } : {}),
               ...(asrWorkspaceId.trim() ? { workspace_id: asrWorkspaceId.trim() } : {}),
             },
-            endpointing: { ...(voice.endpointing ?? {}), silence_ms: silence },
+            endpointing: nextEndpointing,
             llm: {
               ...(voice.llm ?? {}),
               provider: llmProvider.trim(),
@@ -834,7 +842,15 @@ function SpeechSection() {
                 <div className="set-label">{t('settings.speech.endpointSilence')}</div>
                 <div className="set-desc">{t('settings.speech.endpointSilence.desc')}</div>
               </div>
-              <input className="prov-input" type="number" min={100} max={5000} value={silenceMs} onChange={(e) => setSilenceMs(e.target.value)} />
+              <input
+                className="prov-input"
+                type="number"
+                min={100}
+                max={5000}
+                value={silenceMs}
+                placeholder={t('settings.speech.endpointSilence.placeholder')}
+                onChange={(e) => setSilenceMs(e.target.value)}
+              />
             </div>
             <div className="set-row">
               <div>

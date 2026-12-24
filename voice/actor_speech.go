@@ -821,7 +821,146 @@ func (r *Runtime) finishResponseDeliveryIfReady(resp *VoiceResponse) {
 	}
 	r.syncResponseFromLedger(resp)
 	r.persist("ledger_snapshot", r.ledger.Snapshot())
+	r.armPlaybackWatchdog(resp)
 	r.maybeEndResponse(resp)
+}
+
+// armPlaybackWatchdog 在「音频已全部投递」时起一只看门狗：客户端本应很快回报
+// playback.started，若 DeliveryCreditTimeout 内没有任何播放进展，这条响应就会
+// 永远占着 ActiveResponseID，排队的后续响应全被饿死（2026-12 卡死实证：响应
+// delivery=delivered/playback=idle/confirmed=0 挂了几十秒，直到用户按停止）。
+// 超时后由 onPlaybackTimeout 判失败并推进。
+func (r *Runtime) armPlaybackWatchdog(resp *VoiceResponse) {
+	if resp == nil || resp.DeliveryOnly {
+		return
+	}
+	if resp.Snapshot.ConfirmedPositionMs > 0 || resp.Snapshot.ConfirmedChunkSeq > 0 {
+		return
+	}
+	if resp.Playback != PlaybackIdle {
+		return
+	}
+	if r.playbackTimers == nil {
+		r.playbackTimers = map[string]*time.Timer{}
+	}
+	if r.playbackTimers[resp.ID] != nil {
+		return
+	}
+	id := resp.ID
+	r.playbackTimers[id] = time.AfterFunc(r.cfg.DeliveryCreditTimeout, func() {
+		r.deliver(MsgPlaybackTimeout{ResponseID: id})
+	})
+}
+
+func (r *Runtime) stopPlaybackTimer(responseID string) {
+	if responseID == "" {
+		return
+	}
+	if t := r.playbackTimers[responseID]; t != nil {
+		t.Stop()
+		delete(r.playbackTimers, responseID)
+	}
+}
+
+func (r *Runtime) clearPlaybackTimers() {
+	for id, t := range r.playbackTimers {
+		t.Stop()
+		delete(r.playbackTimers, id)
+	}
+}
+
+// onPlaybackTimeout 看门狗到期：响应仍是当前活跃响应、已投递完、却没有任何播放进展，
+// 判投递失败并推进到下一条（否则整个语音会话卡死）。
+func (r *Runtime) onPlaybackTimeout(responseID string) {
+	delete(r.playbackTimers, responseID)
+	resp := r.session.Responses[responseID]
+	if resp == nil || r.responseEnded[resp.ID] {
+		return
+	}
+	if resp.ID != r.session.ActiveResponseID || resp.Delivery != DeliveryDelivered {
+		return
+	}
+	if resp.Snapshot.ConfirmedPositionMs > 0 || resp.Snapshot.ConfirmedChunkSeq > 0 {
+		return
+	}
+	if resp.Playback != PlaybackIdle {
+		return
+	}
+	r.failResponseDelivery(resp, "playback_timeout", "音频已投递但客户端未回报播放，已跳过该响应", r.now())
+}
+
+// failResponseDelivery 把响应判为投递失败并收口（与 handleEmitAudioFailure 同一出口）：
+// 发出 voice.response.failed + voice.response.ended(reason=failed)，推进 ActiveResponseID。
+func (r *Runtime) failResponseDelivery(resp *VoiceResponse, code, message string, now time.Time) {
+	if resp == nil {
+		return
+	}
+	r.stopPlaybackTimer(resp.ID)
+	for _, c := range resp.Chunks {
+		if c != nil {
+			r.releaseCredit(c.ID)
+		}
+	}
+	if lr := r.ledger.Response(resp.ID); lr != nil {
+		if CanTransitionDelivery(lr.Delivery, DeliveryFailed) {
+			_ = r.ledger.SetDelivery(resp.ID, DeliveryFailed, now)
+		}
+	}
+	resp.ErrorCode = code
+	r.syncResponseFromLedger(resp)
+	r.emitGen("voice.response.failed", resp.Generation, map[string]any{
+		"response_id": resp.ID, "generation": resp.Generation, "code": code, "error": message,
+	})
+	r.ledger.Seal(resp.ID, now)
+	resp.Sealed = true
+	r.persist("response", resp)
+	if turn := r.session.Turns[resp.TurnID]; turn != nil {
+		if tr := r.latency[turn.ID]; tr != nil && tr.firstAudioSent.IsZero() {
+			r.emitTurnLatency(turn, "failed")
+		}
+	}
+	r.maybeEndResponse(resp)
+	if t := r.session.Turns[resp.TurnID]; t != nil {
+		r.checkTurnCompletion(t)
+	}
+	r.deliverReadyChunks()
+}
+
+// deliveryConfirmStalled 判断当前活跃响应是否「已经全部投递、却从未回报过任何播放」：
+// 投递额度回收后客户端仍然一个播放事件都没有，响应永远结束不了（后续响应被饿死）。
+func (r *Runtime) deliveryConfirmStalled(resp *VoiceResponse) bool {
+	if resp == nil || resp.ID != r.session.ActiveResponseID {
+		return false
+	}
+	if resp.Delivery != DeliveryReceiving && resp.Delivery != DeliveryDelivered {
+		return false
+	}
+	if r.inFlightCount > 0 || len(r.loadingChunks) > 0 {
+		return false
+	}
+	if resp.Snapshot.ConfirmedPositionMs > 0 || resp.Snapshot.ConfirmedChunkSeq > 0 {
+		return false
+	}
+	if resp.Playback != PlaybackIdle {
+		return false
+	}
+	lr := r.ledger.Response(resp.ID)
+	if lr == nil || len(lr.Chunks) == 0 {
+		return false
+	}
+	for i := range lr.Chunks {
+		c := &lr.Chunks[i]
+		switch c.Status {
+		case ChunkPending, ChunkReady, ChunkPlaying, ChunkPlayed:
+			return false
+		case ChunkDelivered:
+			// 段内流式：分片还没发完（收口元数据未发）说明合成/投递仍在进行。
+			if len(c.Parts) > 0 && (!c.StreamFinal || c.PartsDelivered < len(c.Parts)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (r *Runtime) maybeEndResponse(resp *VoiceResponse) {
@@ -853,6 +992,7 @@ func (r *Runtime) maybeEndResponse(resp *VoiceResponse) {
 	if reason == "" {
 		return
 	}
+	r.stopPlaybackTimer(resp.ID)
 	r.responseEnded[resp.ID] = true
 	payload := map[string]any{
 		"response_id": resp.ID, "turn_id": resp.TurnID, "generation": resp.Generation, "reason": reason,
@@ -939,6 +1079,9 @@ func (r *Runtime) onCreditTimeout(m MsgCreditTimeout) {
 		"code": "delivery_timeout", "message": "音频块投递确认超时，已回收投递额度", "chunk_id": m.ChunkID,
 	})
 	r.deliverReadyChunks()
+	if resp := r.session.Responses[r.session.ActiveResponseID]; r.deliveryConfirmStalled(resp) {
+		r.failResponseDelivery(resp, "delivery_timeout", "音频块投递确认超时，客户端未回报播放，已跳过该响应", r.now())
+	}
 }
 
 func (r *Runtime) onPlayback(p PlaybackProgress) {
@@ -969,6 +1112,7 @@ func (r *Runtime) onPlayback(p PlaybackProgress) {
 	if !applied {
 		return
 	}
+	r.stopPlaybackTimer(resp.ID)
 	r.syncResponseFromLedger(resp)
 	if chunk != nil {
 		r.emitGen("voice.response.chunk.updated", resp.Generation, map[string]any{
@@ -1200,6 +1344,7 @@ func (r *Runtime) onSuspend(reason string, connEpoch uint64) {
 	// Release delivery credits and requeue delivered-but-unacked chunks so a
 	// reconnect can resume without leaking the 4-chunk window or losing audio.
 	r.clearCredits()
+	r.clearPlaybackTimers()
 	if id := r.session.ActiveResponseID; id != "" {
 		now := r.now()
 		r.ledger.RequeueUnackedChunks(id, now)
@@ -1272,6 +1417,11 @@ func (r *Runtime) onResume(m MsgResume) {
 	}
 	r.clearCredits()
 	r.session.UpdatedAt = now
+	// 挂起时看门狗被清掉了：恢复后如果活跃响应当初就已经投递完但还没人播，
+	// 重新起一只，免得这次卡住再也没有超时兜底。
+	if resp := r.session.Responses[r.session.ActiveResponseID]; resp != nil && resp.Delivery == DeliveryDelivered && resp.Playback == PlaybackIdle {
+		r.armPlaybackWatchdog(resp)
+	}
 	replayCount := len(m.Replay)
 	if m.ReplayCount > replayCount {
 		replayCount = m.ReplayCount
@@ -1327,6 +1477,7 @@ func (r *Runtime) shutdown(reason string) {
 		delete(r.sealTimers, id)
 	}
 	r.clearCredits()
+	r.clearPlaybackTimers()
 	if r.graceTimer != nil {
 		r.graceTimer.Stop()
 		r.graceTimer = nil

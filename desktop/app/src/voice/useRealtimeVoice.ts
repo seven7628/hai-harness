@@ -3,7 +3,12 @@ import { bridge } from '../lib/bridge'
 import { pcm16ToWav } from '../lib/micPcm'
 import {
   activeStreamChunkIndex,
+  chunkMetaKey,
+  claimChunkMeta,
+  forgetResponseMeta,
   planStreamStart,
+  pruneDeadQueuedAudio,
+  rememberChunkMeta,
   streamChunkDone,
   streamChunkDurationMs,
   streamFrameAction,
@@ -60,6 +65,27 @@ const AUDIO_HEADER_LEN = 22
 const INPUT_HEADER_LEN = 8
 const TARGET_SAMPLE_RATE = 16000
 const FRAME_SAMPLES = 320 // 20ms @ 16k
+// 采集 worklet（音频线程采集 + 抗混叠 16k 重采样 + 分帧）：Vite 把 new URL(..., import.meta.url)
+// 当静态资源处理（dev 直接服务源文件、build 拷贝成带 hash 的 asset）。
+const MIC_WORKLET_URL = new URL('./micCaptureWorklet.js', import.meta.url).href
+
+type MicCaptureHandle =
+  | {
+      kind: 'worklet'
+      ctx: AudioContext
+      stream: MediaStream
+      source: MediaStreamAudioSourceNode
+      node: AudioWorkletNode
+      gain: GainNode
+    }
+  | {
+      kind: 'script'
+      ctx: AudioContext
+      stream: MediaStream
+      source: MediaStreamAudioSourceNode
+      processor: ScriptProcessorNode
+      gain: GainNode
+    }
 
 interface PendingChunkMeta {
   responseId: string
@@ -223,13 +249,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
   // 关键字）—— 没 AEC 时外放回放在 VAD 眼里也是人声，融合路会一播报就自打断。
   const aecRef = useRef(false)
   const prevEnabledRef = useRef(enabled)
-  const captureRef = useRef<{
-    ctx: AudioContext
-    stream: MediaStream
-    source: MediaStreamAudioSourceNode
-    processor: ScriptProcessorNode
-    gain: GainNode
-  } | null>(null)
+  const captureRef = useRef<MicCaptureHandle | null>(null)
   const capturePendingRef = useRef<Int16Array[]>([])
   const capturePendingLenRef = useRef(0)
   const micOnRef = useRef(false)
@@ -239,14 +259,23 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
   const stopCaptureRef = useRef<(sendStopped: boolean, reason?: string, cancel?: boolean) => void>(() => undefined)
   const ownerLostRef = useRef(false)
 
+  // currentGenRef 只记「见过的最大 generation」（chunk 元数据缺 generation 时的兜底）。
+  // 不能拿它当「最新的响应才许播」的闸：一个 turn 可能连续产出多个响应（多次 LLM 轮），
+  // 或用户连续快说让后续 turns 的响应排队 —— 服务端会先发后续响应的 response.started
+  // 再发当前响应的音频，按 generation 丢旧帧会把正在等播放的响应直接饿死（2026-12 卡住）。
   const currentGenRef = useRef(0)
+  // deadResponsesRef 记录已被打断/终结的 responseId：它们迟到的 chunk 元数据/音频帧一律丢弃。
+  const deadResponsesRef = useRef<Set<string>>(new Set())
   const playbackEpochRef = useRef(1)
   const pendingMetaRef = useRef<Map<string, PendingChunkMeta>>(new Map())
   const queueRef = useRef<QueuedAudio[]>([])
   const playingRef = useRef<PlayingState | null>(null)
   const streamRef = useRef<StreamingPlayback | null>(null)
   const playbackCtxRef = useRef<AudioContext | null>(null)
+  // responseBaseMsRef 的累加基准属于哪个 response：多响应排队时，只有下一个响应的
+  // 首块音频真正到来才重置（voice.response.started 可能提前到达、不能在那里清零）。
   const responseBaseMsRef = useRef(0)
+  const baseResponseRef = useRef<string | null>(null)
   // 首声耗时分解的本机侧计时：PTT 松开 → 首块到达 → 实际开始播放。
   const pttEndedAtRef = useRef<number | null>(null)
   const firstChunkAtRef = useRef<number | null>(null)
@@ -357,17 +386,25 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     pendingMetaRef.current.clear()
   }, [revokeQueue, sendWS, stopStreamPlayback])
 
+  // ensureResponseBase 在某个 response 的首块音频开始播放时切换累加基准（只切一次）。
+  const ensureResponseBase = useCallback((responseId: string): void => {
+    if (baseResponseRef.current === responseId) return
+    baseResponseRef.current = responseId
+    responseBaseMsRef.current = 0
+  }, [])
+
   const playNext = useCallback((): void => {
     // 段内流式时间轴还在排播时不抢播（流式 chunk 播完 maybeFinishStream 会再调）。
     if (playingRef.current || streamRef.current) return
     const next = queueRef.current.shift()
     if (!next) return
     const meta = next.meta
-    if (meta.generation < currentGenRef.current) {
+    if (deadResponsesRef.current.has(meta.responseId)) {
       URL.revokeObjectURL(next.url)
       playNext()
       return
     }
+    ensureResponseBase(meta.responseId)
     const audio = new Audio(next.url)
     const startedAt = responseBaseMsRef.current
     const state: PlayingState = {
@@ -479,7 +516,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
       if (activeSessionId) useVoiceStore.getState().setRealtimeStatus(activeSessionId, 'error', msg)
       playNext()
     })
-  }, [activeSessionId, sendWS, t])
+  }, [activeSessionId, ensureResponseBase, sendWS, t])
 
   const ensurePlaybackCtx = useCallback((): AudioContext | null => {
     try {
@@ -598,6 +635,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
   // generation/response 才替换旧时间轴（旧响应被新响应顶掉），同响应的后续 chunk
   // 绝不能停掉正在播的上一段。
   const playStreamFrame = useCallback((meta: PendingChunkMeta, payload: Uint8Array, codec: number): void => {
+    if (deadResponsesRef.current.has(meta.responseId)) return
     const ctx = ensurePlaybackCtx()
     const blob = decodeAudioBlob(payload, codec, meta.sampleRate)
     if (!ctx || !blob) {
@@ -615,6 +653,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
       // 'append'：同一响应的后续 chunk，接在同一条时间轴后面（不能停掉正在播的上一段）。
     }
     if (!st) {
+      ensureResponseBase(meta.responseId)
       const next: StreamingPlayback = {
         responseId: meta.responseId,
         generation: meta.generation,
@@ -653,7 +692,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     state.inflightDecodes += 1
     // 串行解码：帧与帧、chunk 与 chunk 都按到达顺序排进时间轴。
     state.decodeChain = state.decodeChain.then(() => scheduleStreamFrame(state, chunk, blob))
-  }, [activeSessionId, ensurePlaybackCtx, scheduleStreamFrame, sendWS, stopStreamPlayback, t])
+  }, [activeSessionId, ensurePlaybackCtx, ensureResponseBase, scheduleStreamFrame, sendWS, stopStreamPlayback, t])
 
   const handleControl = useCallback((env: Record<string, unknown>): void => {
     const type = typeof env.type === 'string' ? env.type : ''
@@ -668,17 +707,10 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
       w?.resolve()
     }
     if (type === 'voice.response.started') {
-      currentGenRef.current = gen
-      responseBaseMsRef.current = 0
-      pendingMetaRef.current.clear()
-      firstChunkAtRef.current = null
-      firstChunkResponseRef.current = null
-      firstPlayResponseRef.current = null
-      // 同一 generation 的新响应（或新一轮）绝不能带着上一条响应的时间轴继续播。
-      const st = streamRef.current
-      if (st && (st.generation !== gen || st.responseId !== (typeof payload.response_id === 'string' ? payload.response_id : st.responseId))) {
-        stopStreamPlayback('superseded', false)
-      }
+      // 只记最大 generation：服务端可以连续创建多个排队响应（同一 turn 的多次 LLM 轮 /
+      // 用户连续快说），后一个响应的 started 常在当前响应还在播时到达 —— 这里绝不能清
+      // pendingMeta / 重置播放基准 / 停掉正在播的流，否则当前响应被饿死、整个会话卡住。
+      if (gen > currentGenRef.current) currentGenRef.current = gen
     }
     if (type === 'voice.response.chunk') {
       const chunkId = typeof payload.chunk_id === 'string' ? payload.chunk_id : ''
@@ -697,15 +729,15 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
         firstChunkAtRef.current = performance.now()
         firstChunkResponseRef.current = responseId
       }
-      if (chunkId) {
-        const metaKey = `${gen || currentGenRef.current}:${chunkSeq}`
+      if (chunkId && !(responseId && deadResponsesRef.current.has(responseId))) {
+        const metaKey = chunkMetaKey(gen || currentGenRef.current, chunkSeq)
         const prev = pendingMetaRef.current.get(metaKey)
         const meta: PendingChunkMeta = {
           responseId, generation: gen || currentGenRef.current, chunkId, chunkSeq, text, durationMs, sampleRate, codec: 2,
           stream: streamed || prev?.stream === true,
           final: isFinal,
         }
-        pendingMetaRef.current.set(metaKey, meta)
+        rememberChunkMeta(pendingMetaRef.current, deadResponsesRef.current, metaKey, meta)
         // 段内流式的收口元数据：补上总时长，并让已放完的该 chunk 立刻收口
         // （其余 chunk 的时间轴与收口状态互不影响）。
         const cur = streamRef.current
@@ -721,8 +753,39 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
         }
       }
     }
+    // 服务端把响应判失败（如 playback_timeout / delivery_timeout：客户端没回报播放）：
+    // 迟到帧一律丢弃、把这条响应已排队的音频/流清掉，别让晚期帧再响起或卡住下一条。
+    if (type === 'voice.response.failed') {
+      const responseId = typeof payload.response_id === 'string' ? payload.response_id : ''
+      if (responseId) {
+        deadResponsesRef.current.add(responseId)
+        forgetResponseMeta(pendingMetaRef.current, responseId)
+        queueRef.current = pruneDeadQueuedAudio(queueRef.current, deadResponsesRef.current, (url) => URL.revokeObjectURL(url))
+        const st = streamRef.current
+        if (st && st.responseId === responseId) stopStreamPlayback('response_failed', false)
+        const cur = playingRef.current
+        if (cur && cur.meta.responseId === responseId) {
+          window.clearInterval(cur.timer)
+          try {
+            cur.audio.pause()
+          } catch {
+            /* ignore */
+          }
+          try {
+            URL.revokeObjectURL(cur.url)
+          } catch {
+            /* ignore */
+          }
+          playingRef.current = null
+          playNext()
+        }
+      }
+    }
     if (type === 'voice.response.interrupted') {
       const reason = typeof payload.reason === 'string' ? payload.reason : 'server_interrupted'
+      if (typeof payload.response_id === 'string' && payload.response_id) {
+        deadResponsesRef.current.add(payload.response_id)
+      }
       const hadPlaying = Boolean(playingRef.current || streamRef.current)
       stopPlayback(reason, true)
       if (!hadPlaying && typeof payload.response_id === 'string' && payload.response_id) {
@@ -752,12 +815,21 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     if (type === 'voice.response.ended') {
       const st = streamRef.current
       if (st && st.generation <= gen) stopStreamPlayback('response_ended', false)
+      // 该响应的 chunk 元数据不会再被用到（后续响应按自己的 generation 建键）。
+      const endedResponseId = typeof payload.response_id === 'string' ? payload.response_id : ''
+      if (endedResponseId) {
+        forgetResponseMeta(pendingMetaRef.current, endedResponseId)
+      } else {
+        for (const key of Array.from(pendingMetaRef.current.keys())) {
+          if (key.startsWith(`${gen}:`)) pendingMetaRef.current.delete(key)
+        }
+      }
     }
     // 服务端 VAD 已端点：停止发送当前输入段（连续语音模式随后会在 ready 时开新段）。
     if (type === 'voice.speech.ended') {
       endInputRef.current('endpoint', false)
     }
-  }, [maybeCompleteChunk, maybeFinishStream, sendWS, stopPlayback, stopStreamPlayback])
+  }, [maybeCompleteChunk, maybeFinishStream, playNext, sendWS, stopPlayback, stopStreamPlayback])
 
   const handleBinary = useCallback((buf: ArrayBuffer): void => {
     if (buf.byteLength < AUDIO_HEADER_LEN) return
@@ -768,8 +840,9 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     const hi = v.getUint32(10, true)
     const generation = hi * 0x100000000 + lo
     const chunkSeq = v.getUint32(14, true)
-    if (generation < currentGenRef.current) return
-    const meta = pendingMetaRef.current.get(`${generation}:${chunkSeq}`)
+    // 只按 chunk 元数据认领（响应已死/元数据被清才丢弃），不能按
+    // 「generation 小于最新」丢帧 —— 排队响应会让 generation 先于音频到达。
+    const meta = claimChunkMeta(pendingMetaRef.current, deadResponsesRef.current, generation, chunkSeq)
     if (!meta) return
     meta.codec = codec
     const payload = new Uint8Array(buf, AUDIO_HEADER_LEN)
@@ -1077,10 +1150,23 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     capturePendingRef.current = []
     capturePendingLenRef.current = 0
     if (cap) {
-      try {
-        cap.processor.disconnect()
-      } catch {
-        /* ignore */
+      if (cap.kind === 'worklet') {
+        try {
+          cap.node.port.onmessage = null
+        } catch {
+          /* ignore */
+        }
+        try {
+          cap.node.disconnect()
+        } catch {
+          /* ignore */
+        }
+      } else {
+        try {
+          cap.processor.disconnect()
+        } catch {
+          /* ignore */
+        }
       }
       try {
         cap.source.disconnect()
@@ -1183,31 +1269,68 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     const ctx = new AudioContext()
     void ctx.resume().catch(() => undefined)
     const source = ctx.createMediaStreamSource(stream)
-    const processor = ctx.createScriptProcessor(2048, 1, 1)
     const gain = ctx.createGain()
     gain.gain.value = 0
-    const ratio = ctx.sampleRate / TARGET_SAMPLE_RATE
-    processor.onaudioprocess = (ev: AudioProcessingEvent): void => {
-      if (!micOnRef.current) return
-      if (!inputActiveRef.current || !inputIdRef.current) return
-      const input = ev.inputBuffer.getChannelData(0)
-      const outLen = Math.max(1, Math.floor(input.length / ratio))
-      const out = new Int16Array(outLen)
-      for (let i = 0; i < outLen; i++) {
-        const start = Math.floor(i * ratio)
-        const end = Math.min(input.length, Math.floor((i + 1) * ratio))
-        let sum = 0
-        for (let j = start; j < end; j++) sum += input[j]
-        const s = end > start ? sum / (end - start) : input[start] ?? 0
-        const clamped = Math.max(-1, Math.min(1, s))
-        out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff
+    let attached = false
+    // 首选 AudioWorklet：采集 + 抗混叠重采样 + 分帧全在音频线程（主线程卡顿不丢样）。
+    // 音频线程采集是实时语音的最终 ASR 音频来源；ScriptProcessor 跑在主线程，解码 TTS
+    // 帧/渲染气泡时丢输入缓冲，同一模型下识别会不如对话框话筒（MediaRecorder 在音频线程）。
+    if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+      try {
+        await ctx.audioWorklet.addModule(MIC_WORKLET_URL)
+        if (!micOnRef.current || gen !== captureGenRef.current) {
+          stream.getTracks().forEach((tr) => tr.stop())
+          void ctx.close().catch(() => undefined)
+          return
+        }
+        const node = new AudioWorkletNode(ctx, 'mic-capture', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+          channelCount: 1,
+          channelCountMode: 'explicit',
+          channelInterpretation: 'speakers',
+          processorOptions: { targetRate: TARGET_SAMPLE_RATE, frameSamples: FRAME_SAMPLES },
+        })
+        node.port.onmessage = (ev: MessageEvent): void => {
+          const data = ev.data
+          if (data instanceof Int16Array) flushPcm(data)
+          else if (data instanceof ArrayBuffer) flushPcm(new Int16Array(data))
+        }
+        source.connect(node)
+        node.connect(gain)
+        gain.connect(ctx.destination)
+        captureRef.current = { kind: 'worklet', ctx, stream, source, node, gain }
+        attached = true
+      } catch {
+        /* worklet 不可用（老环境/测试）：退回 ScriptProcessor */
       }
-      flushPcm(out)
     }
-    source.connect(processor)
-    processor.connect(gain)
-    gain.connect(ctx.destination)
-    captureRef.current = { ctx, stream, source, processor, gain }
+    if (!attached) {
+      const processor = ctx.createScriptProcessor(2048, 1, 1)
+      const ratio = ctx.sampleRate / TARGET_SAMPLE_RATE
+      processor.onaudioprocess = (ev: AudioProcessingEvent): void => {
+        if (!micOnRef.current) return
+        if (!inputActiveRef.current || !inputIdRef.current) return
+        const input = ev.inputBuffer.getChannelData(0)
+        const outLen = Math.max(1, Math.floor(input.length / ratio))
+        const out = new Int16Array(outLen)
+        for (let i = 0; i < outLen; i++) {
+          const start = Math.floor(i * ratio)
+          const end = Math.min(input.length, Math.floor((i + 1) * ratio))
+          let sum = 0
+          for (let j = start; j < end; j++) sum += input[j]
+          const s = end > start ? sum / (end - start) : input[start] ?? 0
+          const clamped = Math.max(-1, Math.min(1, s))
+          out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff
+        }
+        flushPcm(out)
+      }
+      source.connect(processor)
+      processor.connect(gain)
+      gain.connect(ctx.destination)
+      captureRef.current = { kind: 'script', ctx, stream, source, processor, gain }
+    }
     if (!inputActiveRef.current) beginInputRef.current()
   }, [connect, flushPcm, t])
 
@@ -1276,6 +1399,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
 
   // 切会话：停采集/播放/WS，避免音频串台。
   useEffect(() => {
+    const deadResponses = deadResponsesRef.current
     return () => {
       micOnRef.current = false
       setMicOn(false)
@@ -1284,6 +1408,8 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
       closeWS()
       void bridge?.voiceReleaseOwner?.()
       currentGenRef.current = 0
+      deadResponses.clear()
+      baseResponseRef.current = null
       responseBaseMsRef.current = 0
       needsResumeRef.current = false
       pttEndedAtRef.current = null

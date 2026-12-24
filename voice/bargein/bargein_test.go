@@ -83,6 +83,12 @@ func TestKeywordMatcher(t *testing.T) {
 		{"hold on a second", true, "hold on"},
 		{"weight is 5kg", false, ""},
 		{"wait", true, "wait"},
+		{"停停停！", true, "停停停"},
+		{"你别说话了，行吗？", true, "别说话"},
+		{"闭嘴", true, "闭嘴"},
+		{"不要说话", true, "不要说话"},
+		{"stay quiet", true, "quiet"},
+		{"quietly", false, ""},
 		{"好的", false, ""},
 	}
 	for _, tc := range cases {

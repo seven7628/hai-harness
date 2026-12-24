@@ -6,6 +6,94 @@ import (
 	"time"
 )
 
+// waitControlMatching 轮询控制事件直到出现匹配 predicate 的一条。
+func waitControlMatching(t *testing.T, out *fakeOut, typ string, match func(ControlEvent) bool, timeout time.Duration) ControlEvent {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		for _, ev := range out.eventsSnapshot() {
+			if ev.Type == typ && match(ev) {
+				return ev
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting for control %q (matched); got %v", typ, controlTypes(out.eventsSnapshot()))
+	return ControlEvent{}
+}
+
+// 响应音频已全部投递、但客户端从未回报播放（playback.started）时，看门狗必须把它判
+// playback_timeout 并推进到下一条排队的响应 —— 否则这条响应永远占着 ActiveResponseID，
+// 后续响应全部被饿死（2026-12 卡死：delivery=delivered/playback=idle 挂了 89s）。
+func TestPlaybackTimeoutUnblocksQueuedResponse(t *testing.T) {
+	rt, agent, speech, out, _ := newTestRuntime(t, newFakeASR("你好。"), func(cfg *SessionConfig) {
+		cfg.DeliveryCreditTimeout = 80 * time.Millisecond
+	})
+	out.waitControl(t, "voice.session.ready", time.Second)
+	turnID, responseID := setupActiveResponse(t, rt, out, agent, speech)
+
+	now := time.Now()
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: responseID, Text: "第一句。", Sequence: 1, Timestamp: now}})
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseCompletedEv, ResponseID: responseID, Text: "第一句。", Complete: true, Timestamp: now}})
+	sendReadyChunk(t, rt, "task_1", "seg_1", responseID, 1, 1, "第一句。", 1000)
+	sendTaskCompleted(t, rt, "task_1", responseID, 1, now)
+	out.waitAudio(t, 1, 2*time.Second) // 投递完成，但没有任何 playback.* 回报
+	// 客户端收到了音频（chunk_ack 会回收投递额度），却始终没有开始播放。
+	_ = rt.Send(MsgChunkAck{ResponseID: responseID, ChunkSeq: 1, Generation: 1})
+
+	// 同一 turn 的第二轮（如工具调用后的第二段回答）排队等 ActiveResponseID。
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseStartedEv, TurnID: turnID, RunID: "run_1", ResponseID: "resp_2", Model: "test-model"}})
+	now2 := time.Now()
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: "resp_2", Text: "第二句。", Sequence: 1, Timestamp: now2}})
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseCompletedEv, ResponseID: "resp_2", Text: "第二句。", Complete: true, Timestamp: now2}})
+	sendReadyChunk(t, rt, "task_2", "seg_2", "resp_2", 2, 1, "第二句。", 1000)
+
+	failed := waitControlMatching(t, out, "voice.response.failed", func(ev ControlEvent) bool {
+		return ev.Payload["response_id"] == responseID
+	}, 2*time.Second)
+	if failed.Payload["code"] != "playback_timeout" {
+		t.Fatalf("code = %v, want playback_timeout", failed.Payload["code"])
+	}
+	audio := out.waitAudio(t, 2, 2*time.Second)
+	if audio[1].ResponseID != "resp_2" {
+		t.Fatalf("second audio response = %q, want resp_2", audio[1].ResponseID)
+	}
+}
+
+// 非流式 chunk 投递后既没有 chunk_ack 也没有播放回报：额度回收后响应仍卡着没有结束，
+// 必须升级成投递失败并推进到下一条排队的响应。
+func TestCreditTimeoutStalledResponseAdvances(t *testing.T) {
+	rt, agent, speech, out, _ := newTestRuntime(t, newFakeASR("你好。"), func(cfg *SessionConfig) {
+		cfg.MaxInFlightChunks = 1
+		cfg.DeliveryCreditTimeout = 60 * time.Millisecond
+	})
+	out.waitControl(t, "voice.session.ready", time.Second)
+	turnID, responseID := setupActiveResponse(t, rt, out, agent, speech)
+
+	now := time.Now()
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: responseID, Text: "第一句。", Sequence: 1, Timestamp: now}})
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseCompletedEv, ResponseID: responseID, Text: "第一句。", Complete: true, Timestamp: now}})
+	sendReadyChunk(t, rt, "task_1", "seg_1", responseID, 1, 1, "第一句。", 1000)
+	out.waitAudio(t, 1, 2*time.Second) // 不 chunk_ack、不回报播放
+
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseStartedEv, TurnID: turnID, RunID: "run_1", ResponseID: "resp_2", Model: "test-model"}})
+	now2 := time.Now()
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: "resp_2", Text: "第二句。", Sequence: 1, Timestamp: now2}})
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseCompletedEv, ResponseID: "resp_2", Text: "第二句。", Complete: true, Timestamp: now2}})
+	sendReadyChunk(t, rt, "task_2", "seg_2", "resp_2", 2, 1, "第二句。", 1000)
+
+	failed := waitControlMatching(t, out, "voice.response.failed", func(ev ControlEvent) bool {
+		return ev.Payload["response_id"] == responseID
+	}, 2*time.Second)
+	if failed.Payload["code"] != "delivery_timeout" {
+		t.Fatalf("code = %v, want delivery_timeout", failed.Payload["code"])
+	}
+	audio := out.waitAudio(t, 2, 2*time.Second)
+	if audio[1].ResponseID != "resp_2" {
+		t.Fatalf("second audio response = %q, want resp_2", audio[1].ResponseID)
+	}
+}
+
 // A lost chunk_ack/playback event must not wedge the response forever: the
 // per-chunk delivery credit is reclaimed after DeliveryCreditTimeout and the
 // next ready chunk is dispatched.

@@ -165,6 +165,14 @@ type MsgCreditTimeout struct {
 	ChunkID string
 }
 
+// MsgPlaybackTimeout 响应音频已经全部投递，但客户端在 DeliveryCreditTimeout 内
+// 没有任何播放进展（playback.started / progress）：这条响应再等下去也不会结束，
+// 会让排队的下一条响应永远得不到 ActiveResponseID（2026-12 卡死），由 actor
+// 判失败并推进。
+type MsgPlaybackTimeout struct {
+	ResponseID string
+}
+
 type actorEnvelope struct {
 	msg   any
 	reply chan any
@@ -238,6 +246,7 @@ type Runtime struct {
 	pendingCancel     map[string]InterruptReason
 	sealTimers        map[string]*time.Timer
 	creditTimers      map[string]*time.Timer
+	playbackTimers    map[string]*time.Timer
 	graceTimer        *time.Timer
 	closedReason      string
 	latency           map[string]*latencyTrack
@@ -300,6 +309,7 @@ func NewRuntime(cfg SessionConfig, agent AgentBridge, speech SpeechBridge, out O
 		pendingCancel:     map[string]InterruptReason{},
 		sealTimers:        map[string]*time.Timer{},
 		creditTimers:      map[string]*time.Timer{},
+		playbackTimers:    map[string]*time.Timer{},
 		latency:           map[string]*latencyTrack{},
 	}
 	if cfg.PartialASRStreaming {
@@ -549,6 +559,8 @@ func (r *Runtime) handle(msg any) {
 		r.onSealTimer(m)
 	case MsgCreditTimeout:
 		r.onCreditTimeout(m)
+	case MsgPlaybackTimeout:
+		r.onPlaybackTimeout(m.ResponseID)
 	case MsgPing:
 		r.emit("voice.pong", map[string]any{"ts": m.TS})
 	case MsgClose:
