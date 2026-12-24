@@ -109,11 +109,17 @@ type MsgASRResult struct {
 
 // MsgASRPartial 说话过程中的增量转写结果：只用于回显（voice.transcript.partial），
 // 不提交回合、不落账本；最终文本仍由 speech.ended 之后的整段 ASR 给出。
+//
+// ReqID 标识哪一发增量转写（新一发或新回合开始后，旧发的消息按 ReqID 丢弃）。
+// Streaming 为 true 表示这条来自流式回调（请求仍在途，不清 partialInFlight）；
+// 否则是这一发的收尾通知（成功/失败都清在途标记）。
 type MsgASRPartial struct {
-	InputID string
-	TurnID  string
-	Text    string
-	Err     error
+	ReqID     uint64
+	InputID   string
+	TurnID    string
+	Text      string
+	Err       error
+	Streaming bool
 }
 
 // MsgBargeASR 是播报期增量转写的结果（只服务关键字打断检测）。
@@ -163,6 +169,8 @@ type Runtime struct {
 	out    Outbound
 	store  VoiceStore
 	asr    ASRProvider
+	// partialStream 非空 = 增量转写走结果侧流式（PartialASRStreaming 开 + 能力协商通过）。
+	partialStream ASRStreamProvider
 
 	in     chan actorEnvelope
 	done   chan struct{}
@@ -188,6 +196,8 @@ type Runtime struct {
 	partialInFlight    bool
 	partialLastAt      time.Time
 	partialLastText    string
+	partialReq         uint64             // 当前/最近一发增量转写的编号
+	partialCancel      context.CancelFunc // 在途那一发的取消（端点/新输入时掐掉，别堵住最终整段 ASR）
 	// 播报期打断检测（见 actor_bargein.go）。
 	barge           *bargein.Engine
 	bargeBuf        []byte
@@ -274,6 +284,10 @@ func NewRuntime(cfg SessionConfig, agent AgentBridge, speech SpeechBridge, out O
 		sealTimers:        map[string]*time.Timer{},
 		creditTimers:      map[string]*time.Timer{},
 		latency:           map[string]*latencyTrack{},
+	}
+	if cfg.PartialASRStreaming {
+		// 能力协商：能力位 + 可选接口都成立才走流式，否则留在原有伪流式。
+		r.partialStream, _ = ASRStreaming(asr)
 	}
 	if store != nil {
 		r.persistCh = make(chan PersistedRecord, 512)
@@ -655,6 +669,7 @@ func (r *Runtime) onInputStarted(m MsgInputStarted) {
 	r.inputEndpointDone = false
 	r.micIgnoredNotified = false
 	r.resetBargeIn()
+	r.cancelPartialASR()
 	r.vad = NewEnergyVAD(r.cfg.Endpointing, format.SampleRate, format.Channels)
 	r.emit("voice.input.accepted", map[string]any{"input_id": r.currentInput.ID, "format": format})
 }
@@ -716,6 +731,7 @@ func (r *Runtime) onInputCancelled(m MsgInputCancelled) {
 	r.currentInput = nil
 	r.inputEndpointDone = false
 	r.partialTurnID = ""
+	r.cancelPartialASR()
 	r.resetBargeIn()
 	r.vad.Reset()
 }
@@ -764,6 +780,7 @@ func (r *Runtime) onInputStopped(m MsgInputStopped) {
 	r.currentInput = nil
 	r.inputEndpointDone = false
 	r.partialTurnID = ""
+	r.cancelPartialASR()
 }
 
 func (r *Runtime) handleVADEvent(ev VADEvent) {
@@ -805,7 +822,9 @@ func (r *Runtime) handleVADEvent(ev VADEvent) {
 		}
 		r.inputEndpointDone = true
 		// 端点之后不再有增量转写（在途结果由 onASRPartial 按 turn 状态丢弃）。
+		// 同时掐掉在途那一发：本机 mlx 服务是串行推理，留着它会挡住最终整段 ASR。
 		r.partialTurnID = ""
+		r.cancelPartialASR()
 		in.EndpointReason = ev.Reason
 		in.DurationMs = ev.DurationMs
 		in.Bytes = len(ev.Audio)
@@ -885,16 +904,30 @@ func (r *Runtime) startASR(turn *VoiceTurn, in *VoiceInput, pcm []byte) {
 
 // ─────────────────────── 增量转写（边说话边出字） ───────────────────────
 //
-// 只在「说话中」用当前 utterance 快照重转一次并发 voice.transcript.partial：
+// 只在「说话中」用当前 utterance 快照转写并发 voice.transcript.partial：
 //   · 不提交回合、不落账本、不写错误态（失败就等最终文本，绝不打断收音）；
-//   · 同一时刻只有一发在途（partialInFlight），结果回来前不重复发请求；
-//   · 文本与上一次相同就不发（ASR 重转会反复给出同一句）。
+//   · 同一时刻只有一发在途（partialInFlight），结束通知回来前不重复发请求；
+//   · 文本与上一次相同就不发（ASR 重转会反复给出同一句）；新文本是上一次的前缀
+//     （快照重转从第一句重新解码）也不发——回显不能往回退；
+//   · PartialASRStreaming 开且 provider 协商通过时走结果侧流式（一次请求里逐 token
+//     回调累计文本）；否则仍是每个间隔整段重转一次；
+//   · 端点 / 新输入 / 取消时掐掉在途那一发（本机服务串行推理，留着会挡住最终整段 ASR）。
 
 func (r *Runtime) beginPartialASR(turnID string) {
+	r.cancelPartialASR()
+	r.partialReq++
 	r.partialTurnID = turnID
 	r.partialInFlight = false
 	r.partialLastAt = time.Time{}
 	r.partialLastText = ""
+}
+
+// cancelPartialASR 取消在途的增量转写（幂等）。在途结果仍会回到 actor，但按 ReqID 丢弃。
+func (r *Runtime) cancelPartialASR() {
+	if r.partialCancel != nil {
+		r.partialCancel()
+		r.partialCancel = nil
+	}
 }
 
 func (r *Runtime) partialMinBytes(format AudioFormat) int {
@@ -935,18 +968,48 @@ func (r *Runtime) maybePartialASR() {
 	}
 	req := ASRRequest{InputID: in.ID, Format: format, PCM: pcm, DurationMs: int64(len(pcm) / bytesPerMs)}
 	turnID, inputID := r.partialTurnID, in.ID
+	r.partialReq++
+	reqID := r.partialReq
 	r.partialInFlight = true
 	r.partialLastAt = now
+	// ctx 在 actor 侧创建，好让端点能掐掉这一发（在途 goroutine 里 defer cancel 释放）。
+	ctx, cancel := context.WithTimeout(r.ctx, r.cfg.ASRTimeout)
+	r.partialCancel = cancel
+	if r.partialStream != nil {
+		stream, asr := r.partialStream, r.asr
+		r.spawn(func() {
+			defer cancel()
+			var emitted atomic.Bool
+			err := stream.StreamTranscribe(ctx, req, func(part ASRPartial) {
+				emitted.Store(true)
+				r.deliver(MsgASRPartial{ReqID: reqID, InputID: inputID, TurnID: turnID, Text: part.Text, Streaming: true})
+			})
+			if err != nil && !emitted.Load() && ctx.Err() == nil {
+				// 首字之前流式就不可用：这一发降级成原有的一次整段转写（失败照旧静默）。
+				res, ferr := asr.Transcribe(ctx, req)
+				r.deliver(MsgASRPartial{ReqID: reqID, InputID: inputID, TurnID: turnID, Text: res.Text, Err: ferr})
+				return
+			}
+			r.deliver(MsgASRPartial{ReqID: reqID, InputID: inputID, TurnID: turnID, Err: err})
+		})
+		return
+	}
 	r.spawn(func() {
-		ctx, cancel := context.WithTimeout(r.ctx, r.cfg.ASRTimeout)
 		defer cancel()
 		res, err := r.asr.Transcribe(ctx, req)
-		r.deliver(MsgASRPartial{InputID: inputID, TurnID: turnID, Text: res.Text, Err: err})
+		r.deliver(MsgASRPartial{ReqID: reqID, InputID: inputID, TurnID: turnID, Text: res.Text, Err: err})
 	})
 }
 
 func (r *Runtime) onASRPartial(m MsgASRPartial) {
-	r.partialInFlight = false
+	if m.ReqID != r.partialReq {
+		return // 旧发的在途结果（新一发/新回合已经开始）
+	}
+	if !m.Streaming {
+		// 收尾通知：清在途标记，允许下一个间隔再发。
+		r.partialInFlight = false
+		r.partialCancel = nil
+	}
 	if m.TurnID == "" || m.TurnID != r.partialTurnID {
 		return
 	}
@@ -959,6 +1022,10 @@ func (r *Runtime) onASRPartial(m MsgASRPartial) {
 	}
 	text := strings.TrimSpace(m.Text)
 	if text == "" || text == r.partialLastText {
+		return
+	}
+	if strings.HasPrefix(r.partialLastText, text) {
+		// 新文本只是已显示文本的前缀（快照重转从第一句重新解码）：不往回退。
 		return
 	}
 	r.partialLastText = text
