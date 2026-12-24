@@ -129,6 +129,43 @@ func (r *Runtime) onSpeechEvent(ev integration.Event) {
 	case integration.TypeSpeechSegmentSynthesizing:
 		// metadata only; no state transition until ready/failed
 
+	case integration.TypeSpeechSegmentAudio:
+		// 段内流式：段还没合成完就到位的分片。记进 chunk 的 Parts，立刻可投递。
+		p, ok := payloadAs[integration.SpeechSegmentAudio](ev.Payload)
+		if !ok {
+			return
+		}
+		if r.ledger.Response(resp.ID) == nil {
+			return
+		}
+		chunkID := r.segToChunk[p.SegmentID]
+		if chunkID == "" {
+			chunkID = p.SegmentID
+			if chunkID == "" {
+				chunkID = fmt.Sprintf("%s:%d", taskID, p.Sequence)
+			}
+			r.segToChunk[p.SegmentID] = chunkID
+		}
+		format := AudioFormat{
+			Codec: p.AudioFormat.Codec, SampleRate: p.AudioFormat.SampleRate,
+			Channels: p.AudioFormat.Channels, FrameMs: p.AudioFormat.FrameMs,
+		}
+		if format.Codec == "" {
+			format.Codec = "wav"
+		}
+		if r.ledger.Chunk(resp.ID, chunkID) == nil {
+			// 分片先于 segment.created（不该发生）时补建 chunk，不丢音频。
+			r.ledger.AddChunk(resp.ID, ChunkRecord{
+				ChunkID: chunkID, SegmentID: p.SegmentID, Sequence: p.Sequence,
+				Status: ChunkPending, AudioFormat: format,
+			}, now)
+		}
+		r.ledger.AddChunkPart(resp.ID, chunkID, ChunkPart{
+			Index: p.PartIndex, AudioRef: p.AudioRef, OffsetMs: p.OffsetMs, DurationMs: p.DurationMs,
+		}, format, now)
+		r.syncResponseFromLedger(resp)
+		r.deliverReadyChunks()
+
 	case integration.TypeSpeechSegmentReady:
 		p, ok := payloadAs[integration.SpeechSegmentReady](ev.Payload)
 		if !ok {
@@ -180,6 +217,7 @@ func (r *Runtime) onSpeechEvent(ev integration.Event) {
 			}
 		}
 		r.deliverReadyChunks()
+		r.maybeEmitStreamFinal(resp, r.findChunk(resp, chunkID, 0))
 
 	case integration.TypeSpeechSegmentFailed:
 		p, ok := payloadAs[integration.SpeechSegmentFailed](ev.Payload)
@@ -357,6 +395,9 @@ func (r *Runtime) syncResponseFromLedger(resp *VoiceResponse) {
 		c.Delivered = lc.Delivered
 		c.Acked = lc.Acked
 		c.DeliveryUnconfirmed = lc.DeliveryUnconfirmed
+		c.Parts = append([]ChunkPart(nil), lc.Parts...)
+		c.PartsDelivered = lc.PartsDelivered
+		c.StreamFinal = lc.StreamFinal
 		c.Alignment = append([]TextAudioAlignment(nil), lc.Alignment...)
 		c.DeliveredAt = lc.DeliveredAt
 		c.CompletedAt = lc.CompletedAt
@@ -456,6 +497,32 @@ func (r *Runtime) deliverReadyChunks() {
 		if c == nil {
 			continue
 		}
+		if len(c.Parts) > 0 {
+			// 段内流式：一片一片发，不等整段合成完（首片就能出声）。
+			if c.PartsDelivered < len(c.Parts) {
+				if r.loadingChunks[c.ID] {
+					return
+				}
+				idx := c.PartsDelivered
+				part := c.Parts[idx]
+				r.loadingChunks[c.ID] = true
+				ref := part.AudioRef
+				chunkID := c.ID
+				respID := resp.ID
+				r.spawn(func() {
+					ctx, cancel := contextWithTimeout(r.ctx, 10*time.Second)
+					defer cancel()
+					data, err := r.speech.ReadAudio(ctx, ref)
+					r.deliver(MsgPartAudioLoaded{ResponseID: respID, ChunkID: chunkID, PartIndex: idx, Data: data, Err: err})
+				})
+				return
+			}
+			if c.Delivered {
+				continue
+			}
+			// 分片都发完了但整段还没收口（segment.ready 未到）：等它把总时长/引用补上。
+			return
+		}
 		switch c.Status {
 		case ChunkPending:
 			return
@@ -528,40 +595,7 @@ func (r *Runtime) onAudioLoaded(m MsgAudioLoaded) {
 		Data: m.Data,
 	})
 	if err != nil {
-		if errors.Is(err, ErrNoTransport) {
-			// Client disconnected/suspended between scheduling and send: keep the
-			// chunk Ready; onResume re-arms delivery. Do not spin retries here.
-			return
-		}
-		// Bounded audio queue full (or unknown transport error): fail + seal the
-		// response with an observable code (06 §2.2), never silently drop audio.
-		code := "client_backpressure"
-		if !errors.Is(err, ErrTransportBackpressure) {
-			code = "client_disconnected"
-		}
-		if lr := r.ledger.Response(resp.ID); lr != nil {
-			if CanTransitionDelivery(lr.Delivery, DeliveryFailed) {
-				_ = r.ledger.SetDelivery(resp.ID, DeliveryFailed, now)
-			}
-		}
-		resp.ErrorCode = code
-		r.syncResponseFromLedger(resp)
-		r.emitGen("voice.response.failed", resp.Generation, map[string]any{
-			"response_id": resp.ID, "generation": resp.Generation, "code": code, "error": err.Error(),
-		})
-		r.ledger.Seal(resp.ID, now)
-		resp.Sealed = true
-		r.persist("response", resp)
-		if turn := r.session.Turns[resp.TurnID]; turn != nil {
-			if tr := r.latency[turn.ID]; tr != nil && tr.firstAudioSent.IsZero() {
-				r.emitTurnLatency(turn, "failed")
-			}
-		}
-		r.maybeEndResponse(resp)
-		if t := r.session.Turns[resp.TurnID]; t != nil {
-			r.checkTurnCompletion(t)
-		}
-		r.deliverReadyChunks()
+		r.handleEmitAudioFailure(resp, err, now)
 		return
 	}
 	if tr := r.latency[resp.TurnID]; tr != nil && tr.firstAudioSent.IsZero() {
@@ -583,6 +617,134 @@ func (r *Runtime) onAudioLoaded(m MsgAudioLoaded) {
 	r.armCreditTimer(chunk.ID)
 	r.finishResponseDeliveryIfReady(resp)
 	r.deliverReadyChunks()
+}
+
+// （保留 chunk，恢复时重投递）；背压/断连 = 带可观测 code 封口，绝不静默丢音频。
+func (r *Runtime) handleEmitAudioFailure(resp *VoiceResponse, err error, now time.Time) {
+	if errors.Is(err, ErrNoTransport) {
+		// Client disconnected/suspended between scheduling and send: keep the
+		// chunk Ready; onResume re-arms delivery. Do not spin retries here.
+		return
+	}
+	code := "client_backpressure"
+	if !errors.Is(err, ErrTransportBackpressure) {
+		code = "client_disconnected"
+	}
+	if lr := r.ledger.Response(resp.ID); lr != nil {
+		if CanTransitionDelivery(lr.Delivery, DeliveryFailed) {
+			_ = r.ledger.SetDelivery(resp.ID, DeliveryFailed, now)
+		}
+	}
+	resp.ErrorCode = code
+	r.syncResponseFromLedger(resp)
+	r.emitGen("voice.response.failed", resp.Generation, map[string]any{
+		"response_id": resp.ID, "generation": resp.Generation, "code": code, "error": err.Error(),
+	})
+	r.ledger.Seal(resp.ID, now)
+	resp.Sealed = true
+	r.persist("response", resp)
+	if turn := r.session.Turns[resp.TurnID]; turn != nil {
+		if tr := r.latency[turn.ID]; tr != nil && tr.firstAudioSent.IsZero() {
+			r.emitTurnLatency(turn, "failed")
+		}
+	}
+	r.maybeEndResponse(resp)
+	if t := r.session.Turns[resp.TurnID]; t != nil {
+		r.checkTurnCompletion(t)
+	}
+	r.deliverReadyChunks()
+}
+
+// onPartAudioLoaded 段内流式的一片音频读盘完成：首片发 chunk 元数据（stream=true，
+// 时长待定），每片一个带 OffsetMs 的二进制帧；首片记 delivered（客户端逐帧 ack）。
+func (r *Runtime) onPartAudioLoaded(m MsgPartAudioLoaded) {
+	delete(r.loadingChunks, m.ChunkID)
+	resp := r.session.Responses[m.ResponseID]
+	if resp == nil {
+		return
+	}
+	now := r.now()
+	if m.Err != nil {
+		r.ledger.MarkChunkFailed(resp.ID, m.ChunkID, "audio_read_failed", now)
+		r.syncResponseFromLedger(resp)
+		r.emitChunkUpdated(resp, m.ChunkID)
+		r.finishResponseDeliveryIfReady(resp)
+		r.deliverReadyChunks()
+		return
+	}
+	if resp.ID != r.session.ActiveResponseID || resp.Delivery != DeliveryReceiving {
+		// 响应还没轮到/已中断：分片留着，等它成为 active 后再发；被取消则不再发。
+		if resp.Delivery != DeliveryReceiving {
+			r.ledger.MarkChunkCancelled(resp.ID, m.ChunkID, now)
+			r.syncResponseFromLedger(resp)
+		}
+		r.deliverReadyChunks()
+		return
+	}
+	chunk := r.findChunk(resp, m.ChunkID, 0)
+	if chunk == nil || m.PartIndex >= len(chunk.Parts) {
+		r.deliverReadyChunks()
+		return
+	}
+	part := chunk.Parts[m.PartIndex]
+	if m.PartIndex == 0 {
+		r.emitGen("voice.response.chunk", resp.Generation, map[string]any{
+			"response_id": resp.ID, "chunk_id": chunk.ID, "chunk_seq": chunk.Sequence,
+			"segment_id": chunk.SegmentID, "generation": resp.Generation,
+			"text": chunk.SpeakText, "audio_format": audioFormatMap(chunk.AudioFormat),
+			"duration_ms": chunk.DurationMs, "delivery": "binary", "stream": true,
+			"audio_ref": chunk.AudioRef,
+		})
+	}
+	err := r.out.EmitAudio(AudioFrame{
+		ResponseID: resp.ID, ChunkID: chunk.ID, Generation: resp.Generation,
+		ChunkSeq: uint32(chunk.Sequence), OffsetMs: uint32(part.OffsetMs),
+		Codec: codecByte(chunk.AudioFormat.Codec), Data: m.Data,
+	})
+	if err != nil {
+		r.handleEmitAudioFailure(resp, err, now)
+		return
+	}
+	if m.PartIndex == 0 {
+		if tr := r.latency[resp.TurnID]; tr != nil && tr.firstAudioSent.IsZero() {
+			tr.firstAudioSent = r.now()
+			tr.responseID = resp.ID
+			tr.generation = resp.Generation
+			if turn := r.session.Turns[resp.TurnID]; turn != nil {
+				r.emitTurnLatency(turn, "first_audio")
+			}
+		}
+		r.ledger.MarkChunkDelivered(resp.ID, m.ChunkID, now, false)
+	}
+	r.ledger.MarkChunkPartDelivered(resp.ID, m.ChunkID, m.PartIndex, now)
+	r.syncResponseFromLedger(resp)
+	chunk = r.findChunk(resp, m.ChunkID, 0)
+	r.maybeEmitStreamFinal(resp, chunk)
+	r.finishResponseDeliveryIfReady(resp)
+	r.deliverReadyChunks()
+}
+
+// maybeEmitStreamFinal 分片全部发完、整段也合成完时补一条收口元数据（带总时长）：
+// 客户端据此知道这一段没有后续音频，可以收口 playback.completed。
+func (r *Runtime) maybeEmitStreamFinal(resp *VoiceResponse, chunk *SpeechChunk) {
+	if resp == nil || chunk == nil || len(chunk.Parts) == 0 || chunk.StreamFinal {
+		return
+	}
+	if chunk.Status == ChunkPending || chunk.PartsDelivered < len(chunk.Parts) {
+		return
+	}
+	if resp.ID != r.session.ActiveResponseID || resp.Delivery != DeliveryReceiving {
+		return
+	}
+	r.ledger.MarkChunkStreamFinal(resp.ID, chunk.ID)
+	r.emitGen("voice.response.chunk", resp.Generation, map[string]any{
+		"response_id": resp.ID, "chunk_id": chunk.ID, "chunk_seq": chunk.Sequence,
+		"segment_id": chunk.SegmentID, "generation": resp.Generation,
+		"text": chunk.SpeakText, "audio_format": audioFormatMap(chunk.AudioFormat),
+		"duration_ms": chunk.DurationMs, "delivery": "binary", "stream": true, "final": true,
+		"audio_ref": chunk.AudioRef,
+	})
+	r.syncResponseFromLedger(resp)
 }
 
 func contextWithTimeout(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {

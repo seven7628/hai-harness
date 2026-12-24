@@ -41,8 +41,13 @@ type ChunkRecord struct {
 	AudioFormat         AudioFormat          `json:"audio_format,omitempty"`
 	Alignment           []TextAudioAlignment `json:"alignment,omitempty"`
 	DeliveryUnconfirmed bool                 `json:"delivery_unconfirmed,omitempty"`
-	ErrorCode           string               `json:"error_code,omitempty"`
-	CompletedAt         *time.Time           `json:"completed_at,omitempty"`
+	// Parts 段内流式到位的分片（按 Index 升序）；空 = 一次性交付的普通 chunk。
+	Parts          []ChunkPart `json:"parts,omitempty"`
+	PartsDelivered int         `json:"parts_delivered,omitempty"`
+	// StreamFinal 已向客户端发过「本段没有后续音频」的收口元数据。
+	StreamFinal bool       `json:"stream_final,omitempty"`
+	ErrorCode   string     `json:"error_code,omitempty"`
+	CompletedAt *time.Time `json:"completed_at,omitempty"`
 }
 
 type ResponseRecord struct {
@@ -212,15 +217,71 @@ func (l *InteractionLedger) chunk(responseID, chunkID string) *ChunkRecord {
 	return nil
 }
 
+// Chunk 暴露单条 chunk 记录（只读用途；单写者仍在 actor 线程内）。
+func (l *InteractionLedger) Chunk(responseID, chunkID string) *ChunkRecord {
+	return l.chunk(responseID, chunkID)
+}
+
+// AddChunkPart 记下段内流式到位的一片音频。首片把 chunk 由 Pending 推成 Ready
+// （可投递）；TotalMs 取「已到位分片的末尾」，避免段没合成完时总时长为 0。
+func (l *InteractionLedger) AddChunkPart(responseID, chunkID string, part ChunkPart, format AudioFormat, now time.Time) {
+	c := l.chunk(responseID, chunkID)
+	if c == nil {
+		return
+	}
+	for i := range c.Parts {
+		if c.Parts[i].Index == part.Index {
+			c.Parts[i] = part
+			return
+		}
+	}
+	c.Parts = append(c.Parts, part)
+	sort.SliceStable(c.Parts, func(i, j int) bool { return c.Parts[i].Index < c.Parts[j].Index })
+	if c.AudioFormat.Codec == "" || c.AudioFormat.SampleRate == 0 {
+		c.AudioFormat = format
+	}
+	if end := part.OffsetMs + part.DurationMs; end > c.TotalMs {
+		c.TotalMs = end
+	}
+	if CanTransitionChunk(c.Status, ChunkReady) && c.Status == ChunkPending {
+		c.Status = ChunkReady
+	}
+	if r := l.Response(responseID); r != nil {
+		r.UpdatedAt = now
+	}
+}
+
+// MarkChunkPartDelivered 记某一片已经发给客户端（PartsDelivered 是已发前缀长度）。
+func (l *InteractionLedger) MarkChunkPartDelivered(responseID, chunkID string, index int, now time.Time) {
+	c := l.chunk(responseID, chunkID)
+	if c == nil {
+		return
+	}
+	if index+1 > c.PartsDelivered {
+		c.PartsDelivered = index + 1
+	}
+	if r := l.Response(responseID); r != nil {
+		r.UpdatedAt = now
+	}
+}
+
+// MarkChunkStreamFinal 记「已发出本段没有后续音频的收口元数据」。
+func (l *InteractionLedger) MarkChunkStreamFinal(responseID, chunkID string) {
+	if c := l.chunk(responseID, chunkID); c != nil {
+		c.StreamFinal = true
+	}
+}
+
 func (l *InteractionLedger) MarkChunkReady(responseID, chunkID string, ref core.MediaRef, format AudioFormat, durationMs int64, alignment []TextAudioAlignment, now time.Time) {
 	c := l.chunk(responseID, chunkID)
 	if c == nil {
 		return
 	}
-	if !CanTransitionChunk(c.Status, ChunkReady) {
-		return
+	// 段内流式的 chunk 可能在整段合成完之前就已经投递（Status 已 Delivered/Playing）：
+	// 状态不再回退，但 AudioRef/总时长仍要补上（重投递/恢复时整段重放用）。
+	if CanTransitionChunk(c.Status, ChunkReady) {
+		c.Status = ChunkReady
 	}
-	c.Status = ChunkReady
 	c.AudioRef = &ref
 	c.AudioFormat = format
 	if durationMs > 0 {

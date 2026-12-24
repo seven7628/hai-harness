@@ -133,3 +133,35 @@ func TestRealtimeVoicePolicyFastFirstSegment(t *testing.T) {
 	}
 	_ = m
 }
+
+// 段内流式：本机 mlx_audio 默认开（provider 现在能按片交付），显式 streaming=false 仍然优先。
+func TestMLXAudioDefaultsToStreamingPolicy(t *testing.T) {
+	m, _ := testManager(t)
+	writeVoiceSettings(t, `{"voice":{"mode":"realtime_voice","speech":{"provider":"mlx_audio","model":"/opt/models/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit"}}}`)
+	settings, err := loadSpeechSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := settings.toSpeechPolicy(); !p.Streaming {
+		t.Fatalf("mlx_audio default policy must stream (segment-internal streaming)")
+	}
+	// fake provider 不支持流式；不要凭空打开。
+	writeVoiceSettings(t, `{"voice":{"mode":"realtime_voice","speech":{"provider":"fake","model":"fake-tts"}}}`)
+	settings, err = loadSpeechSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := settings.toSpeechPolicy(); p.Streaming {
+		t.Fatalf("fake provider must not default to streaming")
+	}
+	// 显式关：用户写 streaming=false 时不得被默认值覆盖。
+	writeVoiceSettings(t, `{"voice":{"mode":"realtime_voice","speech":{"provider":"mlx_audio","model":"/opt/models/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit","policy":{"streaming":false}}}}`)
+	settings, err = loadSpeechSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := settings.toSpeechPolicy(); p.Streaming {
+		t.Fatalf("explicit policy.streaming=false must win over mlx_audio default")
+	}
+	_ = m
+}

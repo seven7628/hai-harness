@@ -341,7 +341,7 @@ func applySpeechSettingsPayload(cur speechSettings, p map[string]any) (speechSet
 func mergeSpeechPolicyPayload(cur speechPolicyConfig, p map[string]any) speechPolicyConfig {
 	out := cur
 	if v, ok := p["streaming"].(bool); ok {
-		out.Streaming = v
+		out.Streaming = &v
 	}
 	if v, ok := p["first_segment_length"].(float64); ok {
 		out.FirstSegmentLength = int(v)

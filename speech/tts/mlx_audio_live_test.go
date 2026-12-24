@@ -52,10 +52,51 @@ func TestMLXAudioTTSLive(t *testing.T) {
 		t.Fatalf("zero duration")
 	}
 
-	// 显式流式仍应报 unsupported（能力协商 Streaming=false）。
-	if _, err := p.Stream(context.Background(), speech.TTSSynthesizeRequest{Text: text}); err == nil {
-		t.Fatalf("Stream must return unsupported")
-	} else if code := speech.ErrorCodeOf(err); code != speech.ErrCodeUnsupported {
-		t.Fatalf("Stream code = %s (%v)", code, err)
+	// 流式：首片应远早于整段完成，每片都是可独立解码的 WAV。
+	streamStart := time.Now()
+	st, err := p.Stream(context.Background(), speech.TTSSynthesizeRequest{
+		RequestID: "live_tts_1_stream",
+		Text:      text,
+		Voice:     speech.VoiceSpec{Provider: "mlx_audio", Model: model, VoiceID: voiceID, Language: "zh-CN", Format: "wav"},
+		Format:    "wav",
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer st.Close()
+	var firstAt time.Duration
+	units, bytesTotal := 0, 0
+	for {
+		ev, rerr := st.Recv()
+		if len(ev.AudioDelta) > 0 {
+			if units == 0 {
+				firstAt = time.Since(streamStart)
+			}
+			if !ev.Standalone {
+				t.Fatalf("stream delta %d not standalone", units)
+			}
+			if string(ev.AudioDelta[0:4]) != "RIFF" {
+				t.Fatalf("stream delta %d is not a WAV unit (%q)", units, string(ev.AudioDelta[0:4]))
+			}
+			if len(ev.AudioDelta) <= 500 {
+				t.Fatalf("stream delta %d too small: %d bytes", units, len(ev.AudioDelta))
+			}
+			units++
+			bytesTotal += len(ev.AudioDelta)
+		}
+		if rerr != nil {
+			break
+		}
+		if ev.IsFinal {
+			break
+		}
+	}
+	t.Logf("live tts stream: units=%d bytes=%d first_unit=%s total=%s (whole=%s)",
+		units, bytesTotal, firstAt.Round(time.Millisecond), time.Since(streamStart).Round(time.Millisecond), elapsed.Round(time.Millisecond))
+	if units == 0 {
+		t.Fatalf("stream returned no audio units")
+	}
+	if firstAt >= elapsed {
+		t.Fatalf("stream first unit (%s) not faster than whole synthesis (%s)", firstAt, elapsed)
 	}
 }

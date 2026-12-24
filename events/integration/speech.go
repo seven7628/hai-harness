@@ -13,6 +13,7 @@ const (
 	TypeSpeechTaskStarted          Type = "speech.task.started"
 	TypeSpeechSegmentCreated       Type = "speech.segment.created"
 	TypeSpeechSegmentSynthesizing  Type = "speech.segment.synthesizing"
+	TypeSpeechSegmentAudio         Type = "speech.segment.audio"
 	TypeSpeechSegmentReady         Type = "speech.segment.ready"
 	TypeSpeechSegmentFailed        Type = "speech.segment.failed"
 	TypeSpeechSegmentCancelled     Type = "speech.segment.cancelled"
@@ -103,6 +104,20 @@ type SpeechSegmentSynthesizing struct {
 }
 
 func (SpeechSegmentSynthesizing) payloadType() Type { return TypeSpeechSegmentSynthesizing }
+
+// SpeechSegmentAudio 段内流式：段还没合成完就到位的一片自包含音频（可独立解码/播放）。
+// Voice 侧按 PartIndex 顺序渐进投递；segment.ready 仍在本段全部分片之后到达（给总时长/对齐）。
+type SpeechSegmentAudio struct {
+	SegmentID   string        `json:"segment_id"`
+	Sequence    uint64        `json:"sequence"`
+	PartIndex   int           `json:"part_index"`
+	AudioRef    core.MediaRef `json:"audio_ref"`
+	AudioFormat AudioFormat   `json:"audio_format"`
+	OffsetMs    int64         `json:"offset_ms"`
+	DurationMs  int64         `json:"duration_ms"`
+}
+
+func (SpeechSegmentAudio) payloadType() Type { return TypeSpeechSegmentAudio }
 
 type SpeechSegmentReady struct {
 	SegmentID         string               `json:"segment_id"`

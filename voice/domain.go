@@ -230,28 +230,42 @@ type VoiceTurn struct {
 	UpdatedAt   time.Time        `json:"updated_at"`
 }
 
+// ChunkPart 段内流式的一段音频：自带容器头、可独立解码播放（本机 TTS 每 ~0.32s 一片）。
+// OffsetMs 是它在整段里的起点，Voice 侧按 Index 顺序发二进制帧。
+type ChunkPart struct {
+	Index      int           `json:"index"`
+	AudioRef   core.MediaRef `json:"audio_ref"`
+	OffsetMs   int64         `json:"offset_ms"`
+	DurationMs int64         `json:"duration_ms"`
+}
+
 type SpeechChunk struct {
-	ID                  string               `json:"id"`
-	ResponseID          string               `json:"response_id"`
-	SegmentID           string               `json:"segment_id,omitempty"`
-	Sequence            uint64               `json:"sequence"`
-	TextRange           TextRange            `json:"text_range,omitempty"`
-	SpeakText           string               `json:"speak_text,omitempty"`
-	Status              ChunkStatus          `json:"status"`
-	AudioRef            *core.MediaRef       `json:"audio_ref,omitempty"`
-	AudioFormat         AudioFormat          `json:"audio_format,omitempty"`
-	DurationMs          int64                `json:"duration_ms"`
-	PlayedMs            int64                `json:"played_ms"`
-	PlaybackEpoch       uint64               `json:"playback_epoch,omitempty"`
-	ErrorCode           string               `json:"error_code,omitempty"`
-	Delivered           bool                 `json:"delivered,omitempty"`
-	Acked               bool                 `json:"acked,omitempty"`
-	DeliveryUnconfirmed bool                 `json:"delivery_unconfirmed,omitempty"`
-	Alignment           []TextAudioAlignment `json:"alignment,omitempty"`
-	CreatedAt           time.Time            `json:"created_at"`
-	DeliveredAt         *time.Time           `json:"delivered_at,omitempty"`
-	PlayingAt           *time.Time           `json:"playing_at,omitempty"`
-	CompletedAt         *time.Time           `json:"completed_at,omitempty"`
+	ID                  string         `json:"id"`
+	ResponseID          string         `json:"response_id"`
+	SegmentID           string         `json:"segment_id,omitempty"`
+	Sequence            uint64         `json:"sequence"`
+	TextRange           TextRange      `json:"text_range,omitempty"`
+	SpeakText           string         `json:"speak_text,omitempty"`
+	Status              ChunkStatus    `json:"status"`
+	AudioRef            *core.MediaRef `json:"audio_ref,omitempty"`
+	AudioFormat         AudioFormat    `json:"audio_format,omitempty"`
+	DurationMs          int64          `json:"duration_ms"`
+	PlayedMs            int64          `json:"played_ms"`
+	PlaybackEpoch       uint64         `json:"playback_epoch,omitempty"`
+	ErrorCode           string         `json:"error_code,omitempty"`
+	Delivered           bool           `json:"delivered,omitempty"`
+	Acked               bool           `json:"acked,omitempty"`
+	DeliveryUnconfirmed bool           `json:"delivery_unconfirmed,omitempty"`
+	// Parts 段内流式到位的分片（按 Index 升序）；空 = 一次性交付的普通 chunk。
+	Parts          []ChunkPart `json:"parts,omitempty"`
+	PartsDelivered int         `json:"parts_delivered,omitempty"`
+	// StreamFinal 已向客户端发过「本段没有后续音频」的收口元数据。
+	StreamFinal bool                 `json:"stream_final,omitempty"`
+	Alignment   []TextAudioAlignment `json:"alignment,omitempty"`
+	CreatedAt   time.Time            `json:"created_at"`
+	DeliveredAt *time.Time           `json:"delivered_at,omitempty"`
+	PlayingAt   *time.Time           `json:"playing_at,omitempty"`
+	CompletedAt *time.Time           `json:"completed_at,omitempty"`
 }
 
 type TextAudioAlignment struct {

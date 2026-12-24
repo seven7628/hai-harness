@@ -1,8 +1,10 @@
 package tts
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/seven7628/hai-harness/speech"
@@ -40,6 +43,9 @@ const (
 	mlxAudioTTSMaxTextRunes    = 600
 	mlxAudioTTSDefaultMaxBytes = 32 << 20 // 32 MiB
 	mlxAudioTTSSampleRate      = 24000
+	// mlxAudioTTSStreamIntervalSecs 流式每片音频时长（秒）。服务端默认 2.0s 太粗
+	// （一段 3.7s 语音只两片，首片 ~1.2s）；0.32s 实测首片 400~550ms。
+	mlxAudioTTSStreamIntervalSecs = 0.32
 )
 
 func NewMLXAudioProvider(cfg MLXAudioConfig) *MLXAudioProvider {
@@ -63,7 +69,7 @@ func (p *MLXAudioProvider) Name() string { return "mlx_audio" }
 
 func (p *MLXAudioProvider) Capabilities() speech.TTSCapabilities {
 	return speech.TTSCapabilities{
-		Streaming:    false,
+		Streaming:    true,
 		Alignment:    false,
 		MaxTextRunes: mlxAudioTTSMaxTextRunes,
 		Formats:      []string{"wav"},
@@ -80,6 +86,9 @@ type mlxAudioTTSRequest struct {
 	Instruct       string `json:"instruct,omitempty"`
 	ResponseFormat string `json:"response_format,omitempty"`
 	Stream         bool   `json:"stream"`
+	// StreamingInterval 每个流片覆盖的音频秒数（mlx-audio 服务端默认 2.0s：一段 3.7s 的
+	// 语音只切两片，首片要等到 ~1.2s 才出）。实测 0.32s → 首片 400~550ms、每段 7~11 片。
+	StreamingInterval float64 `json:"streaming_interval,omitempty"`
 }
 
 // mlxAudioTTSResponse 仅用于解析错误响应（FastAPI detail / 通用 message）。
@@ -90,41 +99,11 @@ type mlxAudioTTSResponse struct {
 }
 
 func (p *MLXAudioProvider) Synthesize(ctx context.Context, req speech.TTSSynthesizeRequest) (*speech.TTSSynthesizeResult, error) {
-	text := strings.TrimSpace(req.Text)
-	if text == "" {
-		return nil, speech.NewError(speech.ErrCodeInvalidInput, "mlx_audio tts: 文本为空", false, nil)
+	raw, format, perr := p.prepareBody(req, false)
+	if perr != nil {
+		return nil, perr
 	}
-	if n := len([]rune(text)); n > mlxAudioTTSMaxTextRunes {
-		return nil, speech.NewError(speech.ErrCodeInvalidInput,
-			fmt.Sprintf("mlx_audio tts: 单次请求最多 %d 字符，当前 %d（请缩短分段）", mlxAudioTTSMaxTextRunes, n), false, nil)
-	}
-	model := strings.TrimSpace(req.Voice.Model)
-	if model == "" {
-		model = strings.TrimSpace(p.cfg.Model)
-	}
-	if model == "" {
-		return nil, speech.NewError(speech.ErrCodeInvalidInput,
-			"mlx_audio tts: model 未配置（需指向本机 Qwen3-TTS 模型目录，例如 …/models/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit）", false, nil)
-	}
-	voice := strings.TrimSpace(req.Voice.VoiceID)
-	if voice == "" {
-		voice = p.cfg.DefaultVoice
-	}
-	format := mlxAudioTTSFormat(req.Format)
-	body := mlxAudioTTSRequest{
-		Model:          model,
-		Input:          text,
-		Voice:          voice,
-		LangCode:       mlxAudioTTSLanguage(req.Voice.Language),
-		Instruct:       strings.TrimSpace(req.Voice.Instructions),
-		ResponseFormat: format,
-		Stream:         false,
-	}
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return nil, speech.NewError(speech.ErrCodeInvalidInput, "mlx_audio tts: 请求编码失败", false, err)
-	}
-	endpoint := strings.TrimRight(strings.TrimSpace(p.cfg.BaseURL), "/") + mlxAudioTTSEndpoint
+	endpoint := p.endpoint()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
 		return nil, speech.NewError(speech.ErrCodeInvalidInput, "mlx_audio tts: 请求构造失败", false, err)
@@ -157,12 +136,192 @@ func (p *MLXAudioProvider) Synthesize(ctx context.Context, req speech.TTSSynthes
 	return &speech.TTSSynthesizeResult{Audio: respBody, Format: detected, Duration: dur}, nil
 }
 
+// Stream 流式合成：POST /v1/audio/speech 带 stream:true，服务端每个 streaming_interval
+// 回一片独立 WAV（RIFF 头 + 负载）。这里按 WAV 单元切开，每片作为 Standalone delta 立刻交付，
+// 首片就能播放（本机实测首片 ~217ms vs 整段 1460ms）。
+func (p *MLXAudioProvider) Stream(ctx context.Context, req speech.TTSSynthesizeRequest) (speech.TTSStream, error) {
+	body, format, err := p.prepareBody(req, true)
+	if err != nil {
+		return nil, err
+	}
+	// 流式响应不能被整体读超时掐断：复制 client 但去掉 Timeout（取消靠 ctx）。
+	client := &http.Client{Transport: p.client.Transport}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint(), bytes.NewReader(body))
+	if err != nil {
+		return nil, speech.NewError(speech.ErrCodeInvalidInput, "mlx_audio tts: 请求构造失败", false, err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return nil, mlxAudioTTSTransportError(ctx, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		return nil, mlxAudioTTSHTTPError(resp.StatusCode, respBody)
+	}
+	switch strings.ToLower(format) {
+	case "", "wav":
+	default:
+		// 非 wav 流没有可切分的容器边界；退回一次性合成，不静默拼坏音频。
+		resp.Body.Close()
+		return nil, speech.NewError(speech.ErrCodeUnsupported,
+			"mlx_audio tts: 流式仅支持 wav（response_format=wav），当前请求格式 "+format, false, nil)
+	}
+	return &mlxAudioStream{ctx: ctx, body: resp.Body, br: bufio.NewReaderSize(resp.Body, 64<<10),
+		maxBytes: p.cfg.MaxAudioBytes, closer: resp.Body}, nil
+}
+
+// prepareBody 组装请求体（Synthesize 与 Stream 共用；stream=true 时强制 wav）。
+func (p *MLXAudioProvider) prepareBody(req speech.TTSSynthesizeRequest, streaming bool) ([]byte, string, error) {
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		return nil, "", speech.NewError(speech.ErrCodeInvalidInput, "mlx_audio tts: 文本为空", false, nil)
+	}
+	if n := len([]rune(text)); n > mlxAudioTTSMaxTextRunes {
+		return nil, "", speech.NewError(speech.ErrCodeInvalidInput,
+			fmt.Sprintf("mlx_audio tts: 单次请求最多 %d 字符，当前 %d（请缩短分段）", mlxAudioTTSMaxTextRunes, n), false, nil)
+	}
+	model := strings.TrimSpace(req.Voice.Model)
+	if model == "" {
+		model = strings.TrimSpace(p.cfg.Model)
+	}
+	if model == "" {
+		return nil, "", speech.NewError(speech.ErrCodeInvalidInput,
+			"mlx_audio tts: model 未配置（需指向本机 Qwen3-TTS 模型目录，例如 …/models/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit）", false, nil)
+	}
+	voice := strings.TrimSpace(req.Voice.VoiceID)
+	if voice == "" {
+		voice = p.cfg.DefaultVoice
+	}
+	format := mlxAudioTTSFormat(req.Format)
+	if streaming {
+		format = "wav"
+	}
+	body := mlxAudioTTSRequest{
+		Model:          model,
+		Input:          text,
+		Voice:          voice,
+		LangCode:       mlxAudioTTSLanguage(req.Voice.Language),
+		Instruct:       strings.TrimSpace(req.Voice.Instructions),
+		ResponseFormat: format,
+		Stream:         streaming,
+	}
+	if streaming {
+		body.StreamingInterval = mlxAudioTTSStreamIntervalSecs
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, "", speech.NewError(speech.ErrCodeInvalidInput, "mlx_audio tts: 请求编码失败", false, err)
+	}
+	return raw, format, nil
+}
+
+func (p *MLXAudioProvider) endpoint() string {
+	return strings.TrimRight(strings.TrimSpace(p.cfg.BaseURL), "/") + mlxAudioTTSEndpoint
+}
+
+// mlxAudioStream 把连续到达的 WAV 单元逐片交付（Recv 阻塞读下一片）。
+type mlxAudioStream struct {
+	ctx      context.Context
+	br       *bufio.Reader
+	body     io.ReadCloser
+	closer   io.Closer
+	maxBytes int64
+	done     bool
+	once     sync.Once
+}
+
+func (s *mlxAudioStream) Recv() (speech.TTSStreamEvent, error) {
+	if s.done {
+		return speech.TTSStreamEvent{}, io.EOF
+	}
+	unit, err := readWAVUnit(s.br, s.maxBytes)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			s.done = true
+			return speech.TTSStreamEvent{IsFinal: true}, nil
+		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			s.done = true
+			terr := speech.NewError(speech.ErrCodeUnavailable, "mlx_audio tts: 流式响应在音频单元中途断开", true, err)
+			return speech.TTSStreamEvent{Err: terr}, terr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+			s.ctx.Err() != nil {
+			s.done = true
+			terr := mlxAudioTTSTransportError(s.ctx, err)
+			return speech.TTSStreamEvent{Err: terr}, terr
+		}
+		s.done = true
+		terr := mlxAudioTTSTransportError(s.ctx, err)
+		return speech.TTSStreamEvent{Err: terr}, terr
+	}
+	return speech.TTSStreamEvent{AudioDelta: unit, Standalone: true}, nil
+}
+
+func (s *mlxAudioStream) Close() error {
+	var err error
+	s.once.Do(func() {
+		if s.body != nil {
+			err = s.body.Close()
+		}
+	})
+	return err
+}
+
+// readWAVUnit 从 WAV 字节流里读出一个自包含 WAV（全部前置 chunk + data 负载）。
+// 流结束时返回 io.EOF（没有任何新字节）；半个单元截断返回 io.ErrUnexpectedEOF。
+func readWAVUnit(br *bufio.Reader, maxBytes int64) ([]byte, error) {
+	const wavHeaderLen = 12
+	head := make([]byte, wavHeaderLen)
+	if _, err := io.ReadFull(br, head); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, io.EOF // 结尾零散字节（服务端收尾），当成流结束
+		}
+		return nil, err
+	}
+	if string(head[0:4]) != "RIFF" || string(head[8:12]) != "WAVE" {
+		return nil, speech.NewError(speech.ErrCodeUnavailable, "mlx_audio tts: 流式响应不是 WAV 单元", false, nil)
+	}
+	out := append([]byte(nil), head...)
+	for {
+		ch := make([]byte, 8)
+		if _, err := io.ReadFull(br, ch); err != nil {
+			return nil, err
+		}
+		id := string(ch[0:4])
+		size := int64(binary.LittleEndian.Uint32(ch[4:8]))
+		if size < 0 || size > maxBytes || int64(len(out))+8+size > maxBytes {
+			return nil, speech.NewError(speech.ErrCodeTooLarge,
+				fmt.Sprintf("mlx_audio tts: 流式分片超过上限 %d 字节", maxBytes), false, nil)
+		}
+		out = append(out, ch...)
+		if id == "data" {
+			payload := make([]byte, size)
+			if _, err := io.ReadFull(br, payload); err != nil {
+				return nil, err
+			}
+			out = append(out, payload...)
+			if size%2 == 1 {
+				// RIFF 规定奇数长度 chunk 后面补 1 字节；读掉并把 pad 留在该片里。
+				pad := make([]byte, 1)
+				if _, err := io.ReadFull(br, pad); err == nil {
+					out = append(out, pad...)
+				}
+			}
+			return out, nil
+		}
+		payload := make([]byte, size)
+		if _, err := io.ReadFull(br, payload); err != nil {
+			return nil, err
+		}
+		out = append(out, payload...)
+	}
+}
+
 // Stream 非流式适配器不支持流式；能力协商（Capabilities.Streaming=false）后
 // orchestrator 会走 Synthesize。直接调用必须显式失败，不静默返回空流。
-func (p *MLXAudioProvider) Stream(ctx context.Context, req speech.TTSSynthesizeRequest) (speech.TTSStream, error) {
-	return nil, speech.NewError(speech.ErrCodeUnsupported,
-		"mlx_audio tts: 当前适配器不支持流式合成（Capabilities.Streaming=false）", false, nil)
-}
 
 // mlxAudioTTSFormat 规整请求格式；空/未知回落 wav（服务端支持 wav/flac/mp3/ogg/opus/vorbis/webm）。
 func mlxAudioTTSFormat(format string) string {

@@ -69,6 +69,11 @@ type TTSStreamEvent struct {
 	Alignment  []TextAudioAlignment
 	IsFinal    bool
 	Err        error
+	// Standalone 表示 AudioDelta 是「自包含的完整音频片段」：自带容器头
+	// （如本机 mlx_audio 按 streaming_interval 切出的独立 WAV），可以立刻投递/播放，
+	// 不需要等整段合成完。为 false 时 AudioDelta 只是整段音频的连续字节切片
+	// （旧行为：必须全部收完才能落盘，否则容器不完整）。
+	Standalone bool
 }
 
 // TTSStream 流式合成句柄（Recv/Close 显式错误，05 §3.1）。

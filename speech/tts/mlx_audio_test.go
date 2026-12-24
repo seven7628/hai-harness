@@ -1,6 +1,7 @@
 package tts
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -151,11 +152,17 @@ func TestMLXAudioTTSRejectsBadInput(t *testing.T) {
 		t.Fatalf("missing model message = %v", err)
 	}
 
-	stream, err := p.Stream(context.Background(), speech.TTSSynthesizeRequest{Text: "你好。"})
-	if err == nil || stream != nil {
-		t.Fatalf("Stream must fail explicitly, got %v, %v", stream, err)
+	// 流式同样先做入参校验（不打服务端）：空文本 / 超长文本都是 invalid_input。
+	st, err := p.Stream(context.Background(), speech.TTSSynthesizeRequest{Text: "  "})
+	if err == nil || st != nil {
+		t.Fatalf("Stream(empty) must fail explicitly, got %v, %v", st, err)
 	}
-	assertTTSError(t, err, speech.ErrCodeUnsupported, false)
+	assertTTSError(t, err, speech.ErrCodeInvalidInput, false)
+	st, err = p.Stream(context.Background(), speech.TTSSynthesizeRequest{Text: strings.Repeat("字", mlxAudioTTSMaxTextRunes+1)})
+	if err == nil || st != nil {
+		t.Fatalf("Stream(too long) must fail explicitly, got %v, %v", st, err)
+	}
+	assertTTSError(t, err, speech.ErrCodeInvalidInput, false)
 }
 
 func TestMLXAudioTTSHTTPErrorMapping(t *testing.T) {
@@ -232,11 +239,99 @@ func TestMLXAudioTTSNameAndCaps(t *testing.T) {
 		t.Fatalf("name = %q", p.Name())
 	}
 	caps := p.Capabilities()
-	if caps.Streaming || !caps.Instructions || caps.MaxTextRunes != mlxAudioTTSMaxTextRunes {
+	if !caps.Streaming || !caps.Instructions || caps.MaxTextRunes != mlxAudioTTSMaxTextRunes {
 		t.Fatalf("caps = %+v", caps)
 	}
 	if len(caps.Formats) != 1 || caps.Formats[0] != "wav" || len(caps.SampleRates) != 1 || caps.SampleRates[0] != 24000 {
 		t.Fatalf("formats/rates = %v / %v", caps.Formats, caps.SampleRates)
+	}
+}
+
+// TestMLXAudioTTSStreamUnits 流式响应 = 连续到达的独立 WAV 单元（本机服务每个
+// streaming_interval 一片），Provider 必须按 RIFF 边界切开、每片标 Standalone。
+func TestMLXAudioTTSStreamUnits(t *testing.T) {
+	unit1 := testWAV(24000, 2400) // 100ms
+	unit2 := testWAV(24000, 4800) // 200ms
+	unit3 := testWAV(24000, 1200) // 50ms
+	var gotBody mlxAudioTTSRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		w.Header().Set("Content-Type", "audio/wav")
+		fl, _ := w.(http.Flusher)
+		for _, u := range [][]byte{unit1, unit2, unit3} {
+			_, _ = w.Write(u)
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+	p := NewMLXAudioProvider(MLXAudioConfig{BaseURL: srv.URL, Model: "/models/qwen3-tts"})
+	st, err := p.Stream(context.Background(), speech.TTSSynthesizeRequest{
+		RequestID: "seg_1#1", Text: "你好，我是你的软件工程助手。",
+		Voice: speech.VoiceSpec{VoiceID: "Serena", Language: "zh-CN"}, Format: "mp3",
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer st.Close()
+	if !gotBody.Stream || gotBody.ResponseFormat != "wav" {
+		t.Fatalf("request stream=%v format=%q, want true/wav", gotBody.Stream, gotBody.ResponseFormat)
+	}
+	want := [][]byte{unit1, unit2, unit3}
+	got := 0
+	for {
+		ev, rerr := st.Recv()
+		if len(ev.AudioDelta) > 0 {
+			if !ev.Standalone {
+				t.Fatalf("delta %d not standalone", got)
+			}
+			if got >= len(want) || !bytes.Equal(ev.AudioDelta, want[got]) {
+				t.Fatalf("delta %d = %d bytes (want %d bytes, byte-identical)", got, len(ev.AudioDelta), len(want[min(got, len(want)-1)]))
+			}
+			got++
+		}
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				t.Fatalf("Recv: %v", rerr)
+			}
+			break
+		}
+		if ev.IsFinal {
+			break
+		}
+	}
+	if got != len(want) {
+		t.Fatalf("units = %d, want %d", got, len(want))
+	}
+}
+
+// TestMLXAudioTTSStreamTruncatedUnit：服务端在单元中途断开 → 报错，不把半截 WAV 当正常结束。
+func TestMLXAudioTTSStreamTruncatedUnit(t *testing.T) {
+	wav := testWAV(24000, 2400)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(wav[:len(wav)-100])
+	}))
+	defer srv.Close()
+	p := NewMLXAudioProvider(MLXAudioConfig{BaseURL: srv.URL, Model: "/models/qwen3-tts"})
+	st, err := p.Stream(context.Background(), speech.TTSSynthesizeRequest{Text: "你好。", Format: "wav"})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer st.Close()
+	for {
+		ev, rerr := st.Recv()
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				t.Fatalf("truncated stream ended as clean EOF (half WAV must surface as an error)")
+			}
+			return
+		}
+		if ev.IsFinal {
+			t.Fatalf("truncated stream reported IsFinal")
+		}
 	}
 }
 

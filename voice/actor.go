@@ -136,6 +136,15 @@ type MsgAudioLoaded struct {
 	Err        error
 }
 
+// MsgPartAudioLoaded 段内流式的一片音频读盘完成（PartIndex 是它在整段里的片序号）。
+type MsgPartAudioLoaded struct {
+	ResponseID string
+	ChunkID    string
+	PartIndex  int
+	Data       []byte
+	Err        error
+}
+
 type MsgSealTimer struct {
 	ResponseID  string
 	InterruptID string
@@ -512,6 +521,8 @@ func (r *Runtime) handle(msg any) {
 		r.onResumeTimeout()
 	case MsgAudioLoaded:
 		r.onAudioLoaded(m)
+	case MsgPartAudioLoaded:
+		r.onPartAudioLoaded(m)
 	case MsgSealTimer:
 		r.onSealTimer(m)
 	case MsgCreditTimeout:

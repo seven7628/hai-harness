@@ -134,14 +134,17 @@ type taskState struct {
 }
 
 type workerJob struct {
-	taskID    string
-	segmentID string
-	seq       uint64
-	attempt   int
-	text      string
-	voice     VoiceSpec
-	policy    SpeechPolicy
-	ctx       context.Context
+	taskID     string
+	segmentID  string
+	seq        uint64
+	attempt    int
+	text       string
+	voice      VoiceSpec
+	policy     SpeechPolicy
+	ctx        context.Context
+	runID      string
+	responseID string
+	generation uint64
 }
 
 type workerResult struct {
@@ -668,6 +671,7 @@ func (r *Runtime) startWorker(ts *taskState, seg *SpeechSegment, attempt int) {
 	job := workerJob{
 		taskID: ts.task.ID, segmentID: seg.ID, seq: seg.Sequence, attempt: attempt,
 		text: seg.NormalizedText, voice: ts.task.Voice, policy: ts.task.Policy, ctx: ts.ctx,
+		runID: ts.task.RunID, responseID: ts.task.ResponseID, generation: ts.task.Generation,
 	}
 	r.wg.Add(1)
 	go func() {
@@ -998,6 +1002,29 @@ func (r *Runtime) emitTask(ts *taskState, typ integration.Type, payload integrat
 	}
 }
 
+// emitSegmentAudio 发出段内流式的一片音频事件（worker goroutine 调用；
+// SpeechEnvelope 的所有权保证它先于本段的 segment.ready 到达 Sink）。
+func (r *Runtime) emitSegmentAudio(job workerJob, partIndex int, ref core.MediaRef, format AudioFormat, offsetMs, durMs int64) {
+	p := integration.SpeechSegmentAudio{
+		SegmentID: job.segmentID, Sequence: job.seq, PartIndex: partIndex,
+		AudioRef: ref,
+		AudioFormat: integration.AudioFormat{
+			Codec: format.Codec, SampleRate: format.SampleRate, Channels: format.Channels, FrameMs: format.FrameMs,
+		},
+		OffsetMs: offsetMs, DurationMs: durMs,
+	}
+	ev := integration.Event{
+		Envelope: integration.Envelope{Type: integration.TypeSpeechSegmentAudio, SegmentID: job.segmentID},
+		Payload:  p,
+	}
+	ev = integration.SpeechEnvelope(ev, job.taskID, r.cfg.AgentSessionID, job.runID, job.responseID, job.generation, job.seq, r.clock())
+	// 同一段会有多片：EventID 带上片序号，保持每个事件 ID 唯一。
+	ev.Envelope.EventID = fmt.Sprintf("%s:part%d", ev.Envelope.EventID, partIndex)
+	if r.cfg.Sink != nil {
+		r.cfg.Sink(ev)
+	}
+}
+
 func (r *Runtime) emitSegment(ts *taskState, typ integration.Type, segmentID string, seq uint64, payload integration.Payload, tsTime time.Time) {
 	ev := integration.Event{Envelope: integration.Envelope{Type: typ, SegmentID: segmentID}, Payload: payload}
 	ev = integration.SpeechEnvelope(ev, ts.task.ID, r.cfg.AgentSessionID, ts.task.RunID, ts.task.ResponseID, ts.task.Generation, seq, tsTime)
@@ -1080,6 +1107,14 @@ func (r *Runtime) runStreamAttempt(job workerJob) workerResult {
 	var audio []byte
 	var alignment []TextAudioAlignment
 	produced := false
+	// 段内流式：provider 直接交付自包含音频片（Standalone）时，每片立刻落盘并
+	// 发 speech.segment.audio，Voice 侧可边合成边播；整段的合并音频仍然在最后
+	// 落一个完整 WAV（segment.ready 的 AudioRef，重投递/恢复时整段重放用）。
+	var parts [][]byte
+	var partPCM []byte
+	partOffsetMs := int64(0)
+	partSR, partCh := job.voice.SampleRate, job.voice.Channels
+	unitFormat := AudioFormat{Codec: "wav", SampleRate: job.voice.SampleRate, Channels: job.voice.Channels}.Normalize()
 	var timedOut atomic.Bool
 	var timer *time.Timer
 	stallTimeout := job.policy.StreamStallTimeout
@@ -1111,10 +1146,34 @@ func (r *Runtime) runStreamAttempt(job workerJob) workerResult {
 		}
 		ev, rerr := stream.Recv()
 		if len(ev.AudioDelta) > 0 {
-			audio = append(audio, ev.AudioDelta...)
 			produced = true
 			if timer != nil {
 				timer.Reset(stallTimeout)
+			}
+			if ev.Standalone {
+				// 自包含音频片：立刻落盘 + 发事件，让 Voice 侧边合成边播。
+				dur, _ := ProbeDuration(ev.AudioDelta, unitFormat)
+				pcm, sr, ch, ok := WAVPCM(ev.AudioDelta)
+				if !ok {
+					return workerResult{err: NewError(ErrCodeUnavailable, "tts stream unit is not a decodable wav", false, nil), producedBytes: produced}
+				}
+				if partSR <= 0 {
+					partSR = sr
+				}
+				if partCh <= 0 {
+					partCh = ch
+				}
+				partPCM = append(partPCM, pcm...)
+				ref, perr := r.cfg.Store.Put(ctx, ev.AudioDelta, unitFormat, dur.Milliseconds())
+				if perr != nil {
+					return workerResult{err: perr, producedBytes: produced}
+				}
+				idx := len(parts)
+				parts = append(parts, ev.AudioDelta)
+				r.emitSegmentAudio(job, idx, ref, unitFormat, partOffsetMs, dur.Milliseconds())
+				partOffsetMs += dur.Milliseconds()
+			} else {
+				audio = append(audio, ev.AudioDelta...)
 			}
 		}
 		if len(ev.Alignment) > 0 {
@@ -1134,6 +1193,21 @@ func (r *Runtime) runStreamAttempt(job workerJob) workerResult {
 		}
 		if ev.IsFinal {
 			break
+		}
+	}
+	if len(parts) > 0 {
+		format := unitFormat
+		dur := time.Duration(partOffsetMs) * time.Millisecond
+		if ctx.Err() != nil {
+			return workerResult{err: NewError(ErrCodeCancelled, "canceled before storing audio", false, ctx.Err()), producedBytes: produced}
+		}
+		ref, err := r.cfg.Store.Put(ctx, BuildWAV(partPCM, partSR, partCh), format, partOffsetMs)
+		if err != nil {
+			return workerResult{err: err, producedBytes: produced}
+		}
+		return workerResult{
+			ok: true, ref: ref, format: format, duration: dur,
+			alignment: alignment, producedBytes: produced,
 		}
 	}
 	if len(audio) == 0 {

@@ -24,7 +24,7 @@ const (
 )
 
 type speechPolicyConfig struct {
-	Streaming            bool   `json:"streaming"`
+	Streaming            *bool  `json:"streaming"`
 	FirstSegmentLength   int    `json:"first_segment_length"`
 	MaxSegmentLength     int    `json:"max_segment_length"`
 	MinSegmentLength     int    `json:"min_segment_length"`
@@ -243,7 +243,10 @@ func (s speechSettings) toSpeechPolicy() speech.SpeechPolicy {
 			p.MaxConcurrent = 1
 		}
 	}
-	if c.Streaming {
+	// 段内流式（每 ~0.32s 一片、首片就能出声）：本机 mlx_audio 起默认开；显式配置仍然优先。
+	if c.Streaming != nil {
+		p.Streaming = *c.Streaming
+	} else if normalizeSpeechProviderName(s.Provider) == "mlx_audio" {
 		p.Streaming = true
 	}
 	if c.FirstSegmentLength > 0 {

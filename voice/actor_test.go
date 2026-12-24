@@ -378,6 +378,8 @@ func speechEvent(t *testing.T, taskID, segmentID, responseID string, generation 
 		typ = integration.TypeSpeechSegmentCreated
 	case integration.SpeechSegmentSynthesizing:
 		typ = integration.TypeSpeechSegmentSynthesizing
+	case integration.SpeechSegmentAudio:
+		typ = integration.TypeSpeechSegmentAudio
 	case integration.SpeechSegmentReady:
 		typ = integration.TypeSpeechSegmentReady
 	case integration.SpeechSegmentFailed:

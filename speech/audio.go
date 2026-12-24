@@ -132,3 +132,65 @@ func probeWAV(data []byte) (time.Duration, bool) {
 	ms := int64(dataBytes) * 1000 / int64(byteRate)
 	return time.Duration(ms) * time.Millisecond, true
 }
+
+// WAVPCM 取出一个自包含 WAV 的 PCM 负载与格式参数（段内流式的分片要合并成本段完整音频）。
+func WAVPCM(unit []byte) (pcm []byte, sampleRate, channels int, ok bool) {
+	if len(unit) < 12 || string(unit[0:4]) != "RIFF" || string(unit[8:12]) != "WAVE" {
+		return nil, 0, 0, false
+	}
+	off := 12
+	for off+8 <= len(unit) {
+		id := string(unit[off : off+4])
+		size := int(binary.LittleEndian.Uint32(unit[off+4 : off+8]))
+		body := off + 8
+		if size < 0 || body+size > len(unit) {
+			size = len(unit) - body
+		}
+		switch id {
+		case "fmt ":
+			if size >= 16 {
+				channels = int(binary.LittleEndian.Uint16(unit[body+2 : body+4]))
+				sampleRate = int(binary.LittleEndian.Uint32(unit[body+4 : body+8]))
+				bits := int(binary.LittleEndian.Uint16(unit[body+14 : body+16]))
+				if bits != 16 {
+					return nil, 0, 0, false
+				}
+			}
+		case "data":
+			pcm = unit[body : body+size]
+			return pcm, sampleRate, channels, sampleRate > 0 && channels > 0
+		}
+		advance := 8 + size
+		if size%2 == 1 {
+			advance++
+		}
+		off += advance
+	}
+	return nil, 0, 0, false
+}
+
+// BuildWAV 用 PCM16 负载拼一个标准 44 字节头 WAV（端到端 16bit，位深固定 16）。
+func BuildWAV(pcm []byte, sampleRate, channels int) []byte {
+	if sampleRate <= 0 {
+		sampleRate = 24000
+	}
+	if channels <= 0 {
+		channels = 1
+	}
+	buf := make([]byte, 44+len(pcm))
+	copy(buf[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(36+len(pcm)))
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(buf[16:20], 16)
+	binary.LittleEndian.PutUint16(buf[20:22], 1) // PCM
+	binary.LittleEndian.PutUint16(buf[22:24], uint16(channels))
+	binary.LittleEndian.PutUint32(buf[24:28], uint32(sampleRate))
+	binary.LittleEndian.PutUint32(buf[28:32], uint32(sampleRate*channels*2))
+	binary.LittleEndian.PutUint16(buf[32:34], uint16(channels*2))
+	binary.LittleEndian.PutUint16(buf[34:36], 16)
+	copy(buf[36:40], "data")
+	binary.LittleEndian.PutUint32(buf[40:44], uint32(len(pcm)))
+	copy(buf[44:], pcm)
+	return buf
+}
