@@ -256,8 +256,12 @@ func applySpeechSettingsPayload(cur speechSettings, p map[string]any) (speechSet
 	if pm, ok := p["policy"].(map[string]any); ok {
 		out.Policy = mergeSpeechPolicyPayload(out.Policy, pm)
 	}
+	// barge_in 缺省跟模式走（同 loadSpeechSettings）：切到 realtime_voice 而 payload
+	// 没给 barge_in 时默认开（全双工）；显式 true/false 以 payload 为准。
 	if v, ok := p["barge_in"].(bool); ok {
 		out.BargeIn = v
+	} else if modeProvided && out.Mode == SpeechModeRealtimeVoice {
+		out.BargeIn = true
 	}
 	if ep, ok := p["endpointing"].(map[string]any); ok {
 		cur := out.Endpointing

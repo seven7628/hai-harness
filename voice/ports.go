@@ -111,10 +111,10 @@ type SessionConfig struct {
 	Workspace      string
 	AgentSessionID string
 	Mode           string
-	BargeIn        bool
-	// BargeInFused 允许能量/频谱/回声融合路触发打断（默认关 = 只认关键字）：
-	// 采集没有 AEC 时，外放回声会让能量路在播报刚开始就误触发。等 AEC 落地再开。
-	BargeInFused  bool
+	// BargeIn 允许播报期被用户打断（半双工关闭时播报期丢麦）。融合路（VAD/
+	// 能量/频谱）只在客户端声明开了 AEC 的 input 上启用，否则只认关键字 ——
+	// 见 actor_bargein.go。
+	BargeIn       bool
 	Endpointing   EndpointingConfig
 	InstanceEpoch uint64
 	SealWindow    time.Duration

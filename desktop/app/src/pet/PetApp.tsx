@@ -300,7 +300,7 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
         ...cur,
         enabled: mode !== 'text_only',
         mode,
-        barge_in: false,
+        barge_in: true,
         asr: {
           ...(cur.asr ?? {}),
           provider: asrProvider.trim() || 'fake',
@@ -341,7 +341,7 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
         ...(sp.policy !== undefined ? { policy: sp.policy } : {}),
         base_url: sp.base_url || '',
         workspace_id: sp.workspace_id || '',
-        barge_in: false,
+        barge_in: true,
         ...(nextVoice.endpointing !== undefined ? { endpointing: nextVoice.endpointing } : {}),
         asr: nextVoice.asr,
         ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
@@ -369,13 +369,13 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
     setError('')
     try {
       const cur = settings.voice ?? {}
-      const next: VoiceSettings = { ...cur, enabled: true, mode: 'realtime_voice', barge_in: false }
+      const next: VoiceSettings = { ...cur, enabled: true, mode: 'realtime_voice', barge_in: true }
       const saved = await transport.settingsSet({ voice: next })
       if (!saved.ok) {
         setError(saved.error || t('pet.saveFailed'))
         return
       }
-      const res = await speechConfigSet({ enabled: true, mode: 'realtime_voice', barge_in: false })
+      const res = await speechConfigSet({ enabled: true, mode: 'realtime_voice', barge_in: true })
       if (!res.ok) {
         await transport.settingsSet({ voice: cur })
         setError(res.error || t('pet.saveFailed'))

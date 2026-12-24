@@ -369,13 +369,22 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 - **桌宠窗口几何以主进程 `petAnchor`（right/bottom）为准。** 展开/收起只从锚点换算左上角，
   绝不用 `getBounds()` 反推——快速连续切换尺寸时 macOS 的 `setBounds`/`getBounds` 会短暂
   不同步，反推会让宠物图标永久漂移；拖拽时同步更新锚点并落 `pet-window.json`。
-- **barge-in（P1）默认关，开了也只认关键字。** `voice/actor_bargein.go`：播报期麦克风
-  不再丢（`BargeIn=true` 时），每 800ms 对 1.2s 缓冲重转一次拿文本，喂 `bargein.Engine`
-  （`KeywordOnly: !BargeInFused`，因为采集 `echoCancellation:false` 没有 AEC，能量/频谱路
-  会被外放回声秒触发）；转写整段被 `resp.GeneratedText` 包含 = 回声，丢弃；
-  触发 → `voice.barge_in` 事件 + `interruptActive(user_barge_in)` + 用打断前的缓冲音频起新
-  VAD/新 turn。客户端在 `bargeIn` 为真时**播报期也保持输入在线**（`useRealtimeVoice` 的连续
-  模式 effect），半双工下服务端仍丢帧。`voice.barge_in` 是公开事件（store 清 partial 字幕）。
+- **全双工 barge-in：`realtime_voice` 默认开（`barge_in` 缺省 = 开）；开不开融合路由客户端
+  的 AEC 声明决定。** `voice/actor_bargein.go`：
+  - 客户端采集 `getUserMedia({echoCancellation:true})`，把 `track.getSettings().echoCancellation`
+    随 `voice.input.started` 的 `echo_cancellation` 上报（`MsgInputStarted.AEC`）；
+  - **有 AEC → 融合路**：`bargein.Engine` 的「此刻是人声」判据是 **Silero 语音概率**（`speechProber`，
+    与端点同一个内嵌模型；16k 单声道才有，其它格式退回能量检测器）+ 频谱 + 回声门，持续
+    `bargeInMinSpeechMs`(200ms) 就打断 —— 用户直接开口，不用喊关键字；
+  - **没有 AEC → 只认关键字**：外放回放在 Silero 眼里 p≈0.96 也是人声，融合路会一播报就自打断，
+    所以那种采集退回关键字（每 800ms 对 1.2s 缓冲重转一次拿文本）；
+  - 两条路都要求转写文本不是助手自己正在说的话（整段被 `resp.GeneratedText` 包含 = 回声，丢弃）；
+  - 触发 → `voice.barge_in`（`reason: fused|keyword`）→ `interruptActive(user_barge_in)` +
+    用打断前 1.2s 缓冲起新 VAD/新 turn。
+  - 客户端在 `bargeIn` 为真时**播报期也保持输入在线**（`useRealtimeVoice` 的连续模式 effect），
+    半双工（`barge_in:false`）下服务端仍丢麦并报 `mic_ignored_during_playback`。`voice.barge_in`
+    是公开事件（store 清 partial 字幕）。UI 不得再写死 `barge_in:false`
+    （桌宠启用实时语音 = `barge_in:true`；设置页保存不再携带 `barge_in`，跟随默认）。
 - **语义端点（P2）用增量转写文本改静音阈值**（`voice/endpoint_semantic.go` +
   `EnergyVAD.SetSemanticSilenceMs`）：句末标点/语气词（。？！吗呢吧…）→ 280ms 提前收，逗号/顿号/
   连接词（然后、因为、就是…）→ 600ms 多等，看不出来 → 基础 400ms；端点原因记 `semantic`
@@ -390,8 +399,8 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   0–200 ms、且它没有 64 样本 context 输入），别把它当「同一模型的半精度」。替换点：
   `EndpointingConfig.Vad`（`silero` 默认 / `energy`，其它值 Validate 拒绝）；**单测/夹具里
   用正弦当语音时必须显式 `Vad: voice.VadEnergy`**（Silero 不把 440Hz 正弦当人声）。
-  **barge-in 仍只认关键字**：真实 TTS 回放（RMS 0.06–0.10）Silero 也判语音（p≈0.96），
-  外放回声只能靠回声参考 + 关键字，别因为换了 VAD 就打开融合路。
+  **Silero 判不出「自己外放的声音」**：真实 TTS 回放（RMS 0.06–0.10）p≈0.96 —— 打断融合路
+  因此以客户端 AEC 声明为闸（`echo_cancellation`），没有 AEC 只能退回关键字；别把这条闸去掉。
 - **端点静音默认跟判据走**（`voice/ports.go` 的 `EndpointingConfig.Normalize`）：
   `energy` 400 ms（600 每轮白等 200 ms；350 贴着真实录音的句内停顿 fixtures `short.wav`
   340ms@500ms、`medium.wav` 320ms@4420ms，一帧噪声就切句）；`silero` 300 ms（它不在
@@ -399,7 +408,8 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   判据是 `voice/vad_fixture_test.go` + `voice/vadsilero/vad_test.go` 的黄金概率
   （`VOICE_FIXTURE_DIR` 或本机 `~/workspace/local-speech/fixtures`，缺了 skip）。
 - **实时语音首段策略默认 8/4/150ms**（`speech_settings.go` 的 `toSpeechPolicy`，显式用户
-  policy 优先）；`barge_in` 仍固定 false，`voice/bargein` 是纯 Go 零依赖模块，不接入 runtime。
+  policy 优先）；`voice/bargein` 是纯 Go 零依赖模块（外部 VAD 概率由 runtime 经
+  `Input.VADProb/HasVAD` 传入，包本身不 import vadsilero）。
 - **分段器不硬切中文词。** 超过 maxLen 仍找不到弱边界（逗号/顿号/冒号/空格）时，允许再等
   `boundaryWaitSlack`(8) 个字符：等来边界就切在边界上，到硬上限才按 maxLen 硬切。2026-12 实
   报：「我是你的软件工程助手，…」被切成「我是你的软件工程」+「助手，…」，两段 TTS 各自起调
@@ -496,7 +506,8 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 桌宠悬浮窗 / 全局实时语音 / 点击说话·静音（`e2e:pet`） | `cd desktop/app && npm run e2e:pet && npm run test:pet-bubble`（真 Electron：168×168 置顶可拖动、点击说话/静音、右键设置、密钥只落 keys.json、无项目会话可启用、隐藏停麦、主窗关闭后仍可说话；`e2e:pet:live` 是 `VOICE_LIVE_TEST=1` opt-in 的真实 ASR/LLM/TTS 验收） |
 | 增量转写 P4（结果侧流式 ASR：ndjson 行解析 / 能力协商 / actor 流式 partial + 端点取消 + 降级 / 最终仍整段 ASR） | `go test ./voice/... -count=1 -race`（`TestMLXAudioStreamTranscribe*`、`TestASRStreamingCapabilityNegotiation`、`TestActorStreamingPartial*`），live（需本机 `mlx_audio.server`）：`VOICE_LIVE_TEST=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioStreamTranscribeLive -count=1 -v` |
 | 段内流式 TTS P3（WAV 分片切流 / `speech.segment.audio` / 渐进投递 / 客户端无缝排播） | `go test ./speech/... ./voice/... -count=1`（`TestMLXAudioTTSStreamUnits`、`TestRuntimeStreamsStandaloneUnitsProgressively`、`TestSegmentPartsDeliveredProgressively`）、`go test ./desktop/bridge -run 'TestMLXAudioDefaultsToStreamingPolicy' -count=1`、`cd desktop/app && npm run test:voice-stream && npm run test:voice`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -count=1 -v` 与 `VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> VOICE_LIVE_REPLY_TEXT=… go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v`（对比 `VOICE_LIVE_STREAMING=0/1` 的 `first_audio_ms` / `audio_frames`） |
-| 零依赖打断模块（`voice/bargein`：能量/频谱/回声门/关键词正则并行融合） | `go test ./voice/bargein/ -count=1 -race`（含 `BenchmarkEngineFeed`） |
+| 零依赖打断模块（`voice/bargein`：VAD/能量/频谱/回声门/关键词正则并行融合） | `go test ./voice/bargein/ -count=1 -race`（含 `BenchmarkEngineFeed`） |
+| 全双工打断（AEC 声明开融合路 / 无 AEC 退回关键字 / `barge_in` 默认开） | `go test ./voice/ -run 'BargeIn' -count=1 && go test ./desktop/bridge/ -run 'BargeIn' -count=1`（真实录音用例需 `VOICE_FIXTURE_DIR` 或本机 fixtures，缺了 skip） |
 | MCP 服务器名校验 / 工具清单刷新 / 撞名可见 | `go test ./mcp/ -count=1 && go test ./desktop/bridge/ -run 'MCP|Mcp' -count=1` |
 | read_file 窗口（500 行）/ 256 KB 连续预算 / 引擎 per-tool 上限 | `go test ./tools/builtin/ -run 'ReadFile' -count=1 && go test ./tools/ -run 'ResponseLimit|Truncate|Spill' -count=1` |
 | UI 积木（`render_ui` / `ui_catalog`：28 类型 = 24 原语 + 4 预设；校验/展开/a11y/schema/预算/目录/性能） | `go test ./tools/render_ui/ -count=1 && go test ./desktop/bridge -run 'TestCodemodeModeCounts\|TestCodemodeRenderUIStaysOuter\|TestCodemodeUICatalogStaysOuter\|TestToolSchemaMetrics' -count=1`, `cd desktop/app && npm run test:block-spec && npm run test:render-ui-catalog && npm run test:render-ui-budget && npm run test:render-ui-schema && npm run test:render-ui-perf && npm run e2e:blocks && npm run e2e:skin-blocks`（`e2e:skin-blocks` 用真机 `data-skin="runtime"`——探针皮肤与真机不同，缺了它会「绿着但屏幕上看不见」） |

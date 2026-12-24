@@ -21,6 +21,10 @@ type MsgInputStarted struct {
 	InputID string
 	Format  AudioFormat
 	PTT     bool
+	// AEC 是客户端声明的「这次采集开了系统回声消除」（getUserMedia 的
+	// echoCancellation 已生效）。只有它为真才开打断融合路（能量/频谱/VAD 触发），
+	// 否则退回只认关键字 —— 没有 AEC 的外放回声会被判成人声，一播报就自打断。
+	AEC bool
 }
 
 type MsgInputStopped struct {
@@ -208,12 +212,15 @@ type Runtime struct {
 	partialReq         uint64             // 当前/最近一发增量转写的编号
 	partialCancel      context.CancelFunc // 在途那一发的取消（端点/新输入时掐掉，别堵住最终整段 ASR）
 	// 播报期打断检测（见 actor_bargein.go）。
-	barge           *bargein.Engine
-	bargeBuf        []byte
-	bargeArmedAt    time.Time
-	bargeLastAt     time.Time
-	bargeTranscript string
-	bargeInFlight   bool
+	barge            *bargein.Engine
+	bargeBuf         []byte
+	bargeArmedAt     time.Time
+	bargeLastAt      time.Time
+	bargeTranscript  string
+	bargeInFlight    bool
+	bargeKeywordOnly bool          // 当前 r.barge 是按「只认关键字」建的
+	bargeProber      *speechProber // 打断融合路的 Silero 判据（16k 单声道才建）
+	inputAEC         bool          // 本次 input 客户端声明开了 AEC
 	// outputEndedAt 播报结束（正常）的时刻：之后 250ms 的麦克风帧当回声尾巴丢掉。
 	outputEndedAt     time.Time
 	taskToResponse    map[string]string
@@ -679,6 +686,7 @@ func (r *Runtime) onInputStarted(m MsgInputStarted) {
 	}
 	r.inputEndpointDone = false
 	r.micIgnoredNotified = false
+	r.inputAEC = m.AEC
 	r.resetBargeIn()
 	r.cancelPartialASR()
 	r.vad = NewVAD(r.cfg.Endpointing, format.SampleRate, format.Channels)

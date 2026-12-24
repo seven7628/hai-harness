@@ -154,6 +154,50 @@ func NewSileroVAD(cfg EndpointingConfig, sampleRate, channels int) *SileroVAD {
 	return &SileroVAD{newEndpointer(cfg, sampleRate, channels, sileroFrameMs, judge, det.Reset)}
 }
 
+// speechProber 用 Silero 对 16 kHz 单声道 PCM16 分片给出「当前是否人声」的概率，
+// 不跑端点状态机 —— 播报期的打断检测（actor_bargein.go）用它当语音判据，和端点
+// 用同一个内嵌模型，而不是两套口径（旧的打断融合路只有自适应 RMS 能量）。
+//
+// 帧长由模型定（512 样本 = 32 ms），调用方按协议帧长（20 ms）喂进来即可，
+// Feed 内部重组；不足一帧的余量留到下一发。
+type speechProber struct {
+	det     *vadsilero.VAD
+	buf     []float32
+	pending []byte
+	prob    float64
+}
+
+func newSpeechProber() *speechProber {
+	return &speechProber{det: vadsilero.New(), buf: make([]float32, vadsilero.SamplesPerFrame)}
+}
+
+// Feed 追加一段 PCM 并跑完所有凑满 32 ms 的帧，返回最新的语音概率。
+func (p *speechProber) Feed(pcm []byte) float64 {
+	const frameBytes = vadsilero.SamplesPerFrame * 2
+	p.pending = append(p.pending, pcm...)
+	for len(p.pending) >= frameBytes {
+		frame := p.pending[:frameBytes]
+		for i := 0; i < vadsilero.SamplesPerFrame; i++ {
+			p.buf[i] = float32(int16(binary.LittleEndian.Uint16(frame[i*2:]))) / 32768.0
+		}
+		p.prob = float64(p.det.Process(p.buf))
+		p.pending = p.pending[frameBytes:]
+	}
+	if len(p.pending) == 0 {
+		p.pending = nil
+	} else if cap(p.pending) > frameBytes*4 {
+		// 别让底下的切片窗口一直缩进大数组
+		p.pending = append([]byte(nil), p.pending...)
+	}
+	return p.prob
+}
+
+func (p *speechProber) Reset() {
+	p.det.Reset()
+	p.pending = nil
+	p.prob = 0
+}
+
 // NewVAD 按 EndpointingConfig.Vad 挑前端判据：
 //   - "" / "silero"：SileroVAD（默认），但只支持 16 kHz 单声道，其它格式退 EnergyVAD；
 //   - "energy"：EnergyVAD。

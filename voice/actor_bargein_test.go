@@ -2,6 +2,8 @@ package voice
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -155,4 +157,111 @@ func TestActorBargeInEchoGraceAfterPlayback(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	out.waitControl(t, "voice.speech.started", 2*time.Second)
+}
+
+// fixtureSpeechPCM 读真实录音（fixtures/short.wav，16k 单声道）截前 1.5s 当「用户开口」；
+// 机器上没有 fixtures 时 skip（与 vad_fixture_test 同一约定）。
+func fixtureSpeechPCM(t *testing.T, limitMs int) []byte {
+	t.Helper()
+	path := filepath.Join(fixtureDir(), "short.wav")
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("fixtures not available at %s: %v", fixtureDir(), err)
+	}
+	pcm, rate := readWAVPCM16(t, path)
+	if rate != 16000 {
+		t.Fatalf("fixture sample rate = %d, want 16000", rate)
+	}
+	if max := rate * 2 * limitMs / 1000; len(pcm) > max {
+		pcm = pcm[:max]
+	}
+	return pcm
+}
+
+// 客户端声明 AEC（input.started 带 AEC）+ 用户真的开口（真实录音）：融合路
+// （Silero 语音概率 + 频谱 + 回声门）持续够 bargeInMinSpeechMs 就直接打断，
+// 不需要说关键字 —— 这就是全双工打断。
+func TestActorBargeInFusedInterruptsOnSpeechWithAEC(t *testing.T) {
+	pcm := fixtureSpeechPCM(t, 1500)
+	asr := newFakeASR("你好。")
+	rt, agent, speech, out, _ := newTestRuntime(t, asr, func(c *SessionConfig) {
+		c.BargeIn = true
+	})
+	out.waitControl(t, "voice.session.ready", time.Second)
+	_, responseID := setupActiveResponse(t, rt, out, agent, speech)
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: responseID, Text: "好的，我马上处理。"}})
+	sendReadyChunk(t, rt, "task_1", "seg_1", responseID, 1, 1, "好的，我马上处理。", 3000)
+	out.waitControl(t, "voice.response.chunk", 2*time.Second)
+	out.waitAudio(t, 1, 2*time.Second)
+	sendTaskCompleted(t, rt, "task_1", responseID, 1, time.Now())
+	_ = rt.Send(MsgPlayback{Progress: PlaybackProgress{ResponseID: responseID, Generation: 1, ChunkID: "seg_1", ChunkSeq: 1, Status: "started", PlaybackEpoch: 1}})
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		lr := s.Ledger.Response(responseID)
+		return lr != nil && lr.Playback == PlaybackPlaying
+	}, 2*time.Second)
+
+	if err := rt.Send(MsgInputStarted{InputID: "in_fused",
+		Format: AudioFormat{Codec: "pcm16", SampleRate: 16000, Channels: 1, FrameMs: 20}, AEC: true}); err != nil {
+		t.Fatalf("Send input started: %v", err)
+	}
+	const frameBytes = 640
+	for off := 0; off+frameBytes <= len(pcm); off += frameBytes {
+		if err := rt.Send(MsgAudioFrame{InputID: "in_fused", Data: pcm[off : off+frameBytes]}); err != nil {
+			t.Fatalf("Send frame: %v", err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	ev := out.waitControl(t, "voice.barge_in", 2*time.Second)
+	if got := ev.Payload["reason"]; got != "fused" {
+		t.Fatalf("barge_in reason = %v, want fused", got)
+	}
+	if kw, _ := ev.Payload["keyword"].(string); kw != "" {
+		t.Fatalf("fused trigger must not carry a keyword: %q", kw)
+	}
+	snap, err := rt.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lr := snap.Ledger.Response(responseID); lr == nil || lr.Delivery != DeliveryInterrupted {
+		t.Fatalf("ledger delivery after fused barge-in = %+v, want interrupted", lr)
+	}
+}
+
+// 客户端没声明 AEC（老客户端/平台不支持）：只认关键字 —— 同一段真实人声也不开
+// 融合路，否则外放 TTS 回来（Silero p≈0.96）一播报就自打断。
+func TestActorBargeInFusedRequiresAEC(t *testing.T) {
+	pcm := fixtureSpeechPCM(t, 1500)
+	asr := newFakeASR("你好。")
+	rt, agent, speech, out, _ := newTestRuntime(t, asr, func(c *SessionConfig) {
+		c.BargeIn = true
+	})
+	out.waitControl(t, "voice.session.ready", time.Second)
+	_, responseID := setupActiveResponse(t, rt, out, agent, speech)
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: responseID, Text: "好的，我马上处理。"}})
+	sendReadyChunk(t, rt, "task_1", "seg_1", responseID, 1, 1, "好的，我马上处理。", 3000)
+	out.waitControl(t, "voice.response.chunk", 2*time.Second)
+	out.waitAudio(t, 1, 2*time.Second)
+	sendTaskCompleted(t, rt, "task_1", responseID, 1, time.Now())
+	_ = rt.Send(MsgPlayback{Progress: PlaybackProgress{ResponseID: responseID, Generation: 1, ChunkID: "seg_1", ChunkSeq: 1, Status: "started", PlaybackEpoch: 1}})
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		lr := s.Ledger.Response(responseID)
+		return lr != nil && lr.Playback == PlaybackPlaying
+	}, 2*time.Second)
+
+	sendInput(t, rt, "in_noaec") // AEC=false（默认）
+	const frameBytes = 640
+	for off := 0; off+frameBytes <= len(pcm); off += frameBytes {
+		if err := rt.Send(MsgAudioFrame{InputID: "in_noaec", Data: pcm[off : off+frameBytes]}); err != nil {
+			t.Fatalf("Send frame: %v", err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	for _, ev := range out.eventsSnapshot() {
+		if ev.Type == "voice.barge_in" {
+			t.Fatalf("no-AEC session must stay keyword-only: %+v", ev.Payload)
+		}
+	}
+	snap, _ := rt.Snapshot(context.Background())
+	if lr := snap.Ledger.Response(responseID); lr == nil || lr.Delivery == DeliveryInterrupted {
+		t.Fatalf("no-AEC session interrupted the response: %+v", lr)
+	}
 }

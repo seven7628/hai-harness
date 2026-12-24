@@ -217,6 +217,61 @@ func TestP1SpeechConfigAcceptsBargeInKeywordOnly(t *testing.T) {
 	}
 }
 
+// barge_in 缺省跟模式走：realtime_voice（settings.json 里没有 barge_in 键）默认开
+// —— 全双工，播报期可以直接说话打断；显式 false 仍然是半双工（播报期丢麦）。
+func TestSpeechSettingsBargeInDefaultsOnForRealtimeVoice(t *testing.T) {
+	_, _ = testManager(t) // 隔离 HOME
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"realtime_voice 缺省", `{"voice":{"mode":"realtime_voice"}}`, true},
+		{"realtime_voice 显式 false", `{"voice":{"mode":"realtime_voice","barge_in":false}}`, false},
+		{"realtime_voice 显式 true", `{"voice":{"mode":"realtime_voice","barge_in":true}}`, true},
+		{"text_speech 缺省", `{"voice":{"mode":"text_speech"}}`, false},
+		{"text_only 缺省", `{"voice":{"mode":"text_only"}}`, false},
+	}
+	for _, tc := range cases {
+		writeVoiceSettings(t, tc.body)
+		got, err := loadSpeechSettings()
+		if err != nil {
+			t.Fatalf("%s: loadSpeechSettings: %v", tc.name, err)
+		}
+		if got.BargeIn != tc.want {
+			t.Fatalf("%s: barge_in = %v, want %v", tc.name, got.BargeIn, tc.want)
+		}
+	}
+}
+
+// speech_config_set 切到 realtime_voice 而 payload 没带 barge_in 时同样默认开；
+// 显式 false 仍然以 payload 为准。
+func TestApplySpeechSettingsPayloadBargeInFollowsMode(t *testing.T) {
+	cur := speechSettings{Mode: SpeechModeTextOnly}
+	next, err := applySpeechSettingsPayload(cur, map[string]any{"mode": "realtime_voice"})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if !next.BargeIn {
+		t.Fatalf("switch to realtime_voice without barge_in must default true")
+	}
+	off, err := applySpeechSettingsPayload(cur, map[string]any{"mode": "realtime_voice", "barge_in": false})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if off.BargeIn {
+		t.Fatalf("explicit barge_in=false must stay false")
+	}
+	// 已经在 realtime_voice 时改别的字段（没带 mode/barge_in）保持原值。
+	keep, err := applySpeechSettingsPayload(speechSettings{Mode: SpeechModeRealtimeVoice, BargeIn: false}, map[string]any{"language": "zh"})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if keep.BargeIn {
+		t.Fatalf("unrelated update must not flip barge_in")
+	}
+}
+
 func TestP1SpeechConfigCommandKeyNotEchoed(t *testing.T) {
 	m, buf := testManager(t)
 	m.dispatch(command{Id: 9101, Type: CmdSpeechConfigSet, Payload: map[string]any{

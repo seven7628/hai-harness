@@ -150,6 +150,63 @@ func TestFusedBargeInAfterSustainedSpeech(t *testing.T) {
 	}
 }
 
+// 外接 VAD 概率（runtime 喂的是 Silero）接管「此刻是不是人声」：概率高 + 频谱
+// 像语音 → 持续够久才打断；Signals 里多一路 "vad"。
+func TestFusedBargeInUsesExternalVADProb(t *testing.T) {
+	eng := New(testConfig())
+	now := int64(1000)
+	var triggered Decision
+	for i := 0; i < 12; i++ {
+		dec := eng.Feed(Input{
+			PCM: pcmBytes(speechSamples(testFrame, float64(i)*0.7)), PlaybackActive: true,
+			PlaybackElapsedMs: 500, NowMs: now, VADProb: 0.9, HasVAD: true,
+		})
+		if i == 0 {
+			names := make([]string, 0, len(dec.Signals))
+			for _, s := range dec.Signals {
+				names = append(names, s.Detector)
+			}
+			want := []string{"energy", "spectral", "echo", "keyword", "vad"}
+			if len(names) != len(want) {
+				t.Fatalf("detectors=%v want=%v", names, want)
+			}
+			for j := range want {
+				if names[j] != want[j] {
+					t.Fatalf("detectors=%v want=%v", names, want)
+				}
+			}
+		}
+		if dec.Trigger {
+			triggered = dec
+			break
+		}
+		now += 20
+	}
+	if !triggered.Trigger || triggered.Reason != "fused" {
+		t.Fatalf("expected fused trigger from VAD signal, got %+v", triggered)
+	}
+}
+
+// 响但 VAD 说不是人声（键盘/click/回声尾巴/稳态噪声）：能量路会判它响，融合路
+// 不能因此打断 —— 这正是把 Silero 接进打断检测的意义。
+func TestVADProbRejectsLoudNonSpeech(t *testing.T) {
+	eng := New(testConfig())
+	now := int64(1000)
+	for i := 0; i < 60; i++ {
+		dec := eng.Feed(Input{
+			PCM: pcmBytes(speechSamples(testFrame, float64(i)*0.4)), PlaybackActive: true,
+			PlaybackElapsedMs: 500, NowMs: now, VADProb: 0.12, HasVAD: true,
+		})
+		if dec.Trigger {
+			t.Fatalf("loud non-speech frame %d triggered: %+v", i, dec)
+		}
+		if dec.SpeechMs != 0 {
+			t.Fatalf("frame %d SpeechMs=%d want 0", i, dec.SpeechMs)
+		}
+		now += 20
+	}
+}
+
 func TestEchoGateSuppressesSelfAudio(t *testing.T) {
 	eng := New(testConfig())
 	now := int64(1000)

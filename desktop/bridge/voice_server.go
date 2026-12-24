@@ -595,7 +595,10 @@ func (c *voiceConn) handleText(data []byte) {
 				format.FrameMs = v
 			}
 		}
-		if c.sendActor(voice.MsgInputStarted{InputID: inputID, Format: format, PTT: true}, typ) {
+		// echo_cancellation：客户端声明这次采集的系统 AEC 已生效（只有它为真，
+		// 服务端才开打断融合路；缺字段/老客户端一律当 false = 只认关键字）。
+		aec, _ := payload["echo_cancellation"].(bool)
+		if c.sendActor(voice.MsgInputStarted{InputID: inputID, Format: format, PTT: true, AEC: aec}, typ) {
 			c.setInput(inputID)
 		}
 

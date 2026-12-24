@@ -162,8 +162,8 @@ const run = (async () => {
       const s = readSettings()
       return s?.voice?.mode === 'realtime_voice' ? s : false
     }, { timeout: 10000, label: 'settings.json voice.mode=realtime_voice' })
-    if (s1.voice.barge_in !== false) bad(`voice.barge_in 应为 false，实际 ${s1.voice.barge_in}`)
-    else ok('启用实时语音：settings.json mode=realtime_voice / barge_in=false')
+    if (s1.voice.barge_in !== true) bad(`voice.barge_in 应为 true，实际 ${s1.voice.barge_in}`)
+    else ok('启用实时语音：settings.json mode=realtime_voice / barge_in=true（全双工）')
 
     const micBtn = petWin.locator('[data-pet-action="mic"]')
     const micText = ((await micBtn.textContent()) ?? '').trim()

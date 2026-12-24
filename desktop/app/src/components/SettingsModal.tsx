@@ -644,7 +644,6 @@ function SpeechSection() {
       mode: saveMode,
       ...(saveMode === 'realtime_voice'
         ? {
-            barge_in: false,
             asr: {
               ...(voice.asr ?? {}),
               provider: asrProvider.trim() || 'fake',
@@ -756,7 +755,7 @@ function SpeechSection() {
                 onClick={() => {
                   setModeDraft(m)
                   setErr('')
-                  void setSpeechSettings({ enabled: m !== 'text_only', mode: m, ...(m === 'realtime_voice' ? { barge_in: false } : {}) }).then((res) => {
+                  void setSpeechSettings({ enabled: m !== 'text_only', mode: m }).then((res) => {
                     if (!res.ok) {
                       setErr(res.error || t('settings.speech.savedFail'))
                       setModeDraft(mode)

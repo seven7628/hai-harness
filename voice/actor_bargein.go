@@ -12,8 +12,12 @@ import (
 //
 // 播报期间的麦克风帧不走 VAD/端点，只喂给 bargein.Engine 做打断检测：
 //
-//	· 没有 AEC（采集是 echoCancellation:false），能量/频谱路会被外放回声误触发，
-//	  所以默认只认**关键字**（停一下/别说了/stop…，见 bargein.DefaultKeywords）；
+//	· 客户端采集开系统 AEC（getUserMedia echoCancellation，并在 input.started 里
+//	  声明）。有 AEC 才开**融合路**：Silero 语音概率（与端点同一个内嵌模型，见
+//	  speechProber）+ 频谱 + 回声门持续够 bargeInMinSpeechMs 就打断，用户直接
+//	  开口说话即可，不用喊关键字；
+//	· 没有 AEC 的采集退回**只认关键字**（停一下/别说了/stop…，bargein.DefaultKeywords）：
+//	  外放回放在 Silero 眼里 p≈0.96 也是人声，融合路会一播报就自打断；
 //	· 关键字来自增量转写（每 BargeInASRInterval 对播放期缓冲重转一次），
 //	  转写文本若整段来自助手自己正在说的话（GeneratedText）就丢弃 —— 那是回声；
 //	· 触发后：interruptActive(user_barge_in) 打断当前播报/生成，把打断前 1.2s 的
@@ -26,6 +30,9 @@ const (
 	// bargeInASRInterval 播放期增量转写的节拍：既给关键字检测，也别把本机
 	// mlx_audio.server 打满（它同时还在合成 TTS）。
 	bargeInASRInterval = 800 * time.Millisecond
+	// bargeInMinSpeechMs 融合路要求「持续像人声」的最短时长：比按键/click 长、
+	// 比一句真打断（通常 >500ms）短，也和 32ms 的 Silero 帧粒度对得上。
+	bargeInMinSpeechMs = 200
 	// bargeInEchoGraceMs 播报正常结束后的回声尾巴：这 250ms 的帧不进 VAD，
 	// 否则外放余音会被当成「用户开口」起一个 TooShort 的回合（打断触发的结束不走这里）。
 	bargeInEchoGrace = 250 * time.Millisecond
@@ -52,8 +59,11 @@ func (r *Runtime) bargeBufLimit() int {
 
 // feedBargeIn 处理播报期间的一帧麦克风音频；返回 true 表示这一帧触发了打断。
 func (r *Runtime) feedBargeIn(data []byte) bool {
-	if r.barge == nil {
-		r.barge = bargein.New(bargein.Config{KeywordOnly: !r.cfg.BargeInFused})
+	// 融合路只在客户端声明开了 AEC 时启用（见文件头注释）。
+	keywordOnly := !r.inputAEC
+	if r.barge == nil || r.bargeKeywordOnly != keywordOnly {
+		r.barge = bargein.New(bargein.Config{KeywordOnly: keywordOnly, MinSpeechMs: bargeInMinSpeechMs})
+		r.bargeKeywordOnly = keywordOnly
 	}
 	now := r.now()
 	if r.bargeArmedAt.IsZero() {
@@ -62,24 +72,51 @@ func (r *Runtime) feedBargeIn(data []byte) bool {
 		r.bargeTranscript = ""
 		r.bargeInFlight = false
 		r.bargeLastAt = time.Time{}
+		r.resetBargeProber()
 	}
 	r.bargeBuf = append(r.bargeBuf, data...)
 	if limit := r.bargeBufLimit(); len(r.bargeBuf) > limit {
 		r.bargeBuf = append([]byte(nil), r.bargeBuf[len(r.bargeBuf)-limit:]...)
 	}
 	r.maybeBargeASR()
-	dec := r.barge.Feed(bargein.Input{
+	in := bargein.Input{
 		PCM:               data,
 		PlaybackActive:    true,
 		PlaybackElapsedMs: now.Sub(r.bargeArmedAt).Milliseconds(),
 		Transcript:        r.bargeTranscript,
 		NowMs:             now.UnixMilli(),
-	})
+	}
+	if !keywordOnly {
+		if p := r.bargeSileroProber(); p != nil {
+			in.HasVAD = true
+			in.VADProb = p.Feed(data)
+		}
+	}
+	dec := r.barge.Feed(in)
 	if !dec.Trigger {
 		return false
 	}
 	r.triggerBargeIn(dec)
 	return true
+}
+
+// bargeSileroProber 返回打断融合路用的 Silero 判据（16 kHz 单声道 PCM16 才有；
+// 其它格式返回 nil，融合路退回 bargein 的能量检测器）。
+func (r *Runtime) bargeSileroProber() *speechProber {
+	f := r.bargeFormat()
+	if f.Codec != "pcm16" || f.SampleRate != 16000 || f.Channels != 1 {
+		return nil
+	}
+	if r.bargeProber == nil {
+		r.bargeProber = newSpeechProber()
+	}
+	return r.bargeProber
+}
+
+func (r *Runtime) resetBargeProber() {
+	if r.bargeProber != nil {
+		r.bargeProber.Reset()
+	}
 }
 
 // maybeBargeASR 在播报期按节拍对缓冲音频跑一次 ASR，只为拿关键字文本。
@@ -187,6 +224,7 @@ func (r *Runtime) triggerBargeIn(dec bargein.Decision) {
 	r.bargeInFlight = false
 	r.bargeLastAt = time.Time{}
 	r.outputEndedAt = time.Time{} // 打断不是「正常结束」，别把用户这句话当成回声丢掉
+	r.resetBargeProber()
 	if r.barge != nil {
 		r.barge.Reset()
 	}
@@ -206,6 +244,7 @@ func (r *Runtime) resetBargeIn() {
 	r.bargeArmedAt = time.Time{}
 	r.bargeInFlight = false
 	r.bargeLastAt = time.Time{}
+	r.resetBargeProber()
 	if r.barge != nil {
 		r.barge.Reset()
 	}

@@ -170,6 +170,10 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
   const inputIdRef = useRef<string | null>(null)
   const inputCounterRef = useRef(0)
   const captureGenRef = useRef(0)
+  // 这次采集的系统回声消除是否真的生效（track.getSettings().echoCancellation）。
+  // 随 voice.input.started 上报：服务端只有看到它为真才开打断融合路（否则只认
+  // 关键字）—— 没 AEC 时外放回放在 VAD 眼里也是人声，融合路会一播报就自打断。
+  const aecRef = useRef(false)
   const prevEnabledRef = useRef(enabled)
   const captureRef = useRef<{
     ctx: AudioContext
@@ -929,6 +933,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     return sendWS('voice.input.started', {
       input_id: inputId,
       format: { codec: 'pcm16', sample_rate: TARGET_SAMPLE_RATE, channels: 1, frame_ms: 20 },
+      echo_cancellation: aecRef.current,
     })
   }, [sendWS])
   beginInputRef.current = beginInput
@@ -951,6 +956,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     const cap = captureRef.current
     captureRef.current = null
     inputActiveRef.current = false
+    aecRef.current = false
     if (sendStopped && inputIdRef.current) {
       sendWS(cancel ? 'voice.input.cancelled' : 'voice.input.stopped', { input_id: inputIdRef.current, reason })
     }
@@ -1043,8 +1049,11 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     }
     let stream: MediaStream
     try {
+      // echoCancellation 必须是 true：全双工打断全靠它把外放 TTS 从麦克风信号里
+      // 消掉（macOS/Chromium 走系统 AEC）。关掉它时播报期听到的「用户说话」其实
+      // 是助手自己的声音，服务端只能退回关键字打断。
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true },
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       })
     } catch (err) {
       const msg = err instanceof Error ? err.message : t('voice.micDenied')
@@ -1056,6 +1065,8 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
       stream.getTracks().forEach((tr) => tr.stop())
       return
     }
+    // 以浏览器实际应用到的设置为准（平台不支持时 getSettings 会说 false）。
+    aecRef.current = stream.getAudioTracks()[0]?.getSettings?.().echoCancellation === true
     const ctx = new AudioContext()
     void ctx.resume().catch(() => undefined)
     const source = ctx.createMediaStreamSource(stream)

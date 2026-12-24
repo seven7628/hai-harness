@@ -78,7 +78,8 @@ type speechSettings struct {
 	TTSBaseURL     string
 	TTSWorkspaceID string
 
-	// realtime_voice 配置；barge_in 打开时播报期只做关键字打断检测（无 AEC）。
+	// realtime_voice 配置；barge_in 缺省 = 开（客户端采集带 AEC 时播报期可直接
+	// 说话打断，无 AEC 的采集服务端自动退回只认关键字，见 voice/actor_bargein.go）。
 	BargeIn        bool
 	Endpointing    voice.EndpointingConfig
 	ASRProvider    string
@@ -94,7 +95,7 @@ type speechSettingsFile struct {
 	Voice *struct {
 		Enabled     bool   `json:"enabled"`
 		Mode        string `json:"mode"`
-		BargeIn     bool   `json:"barge_in"`
+		BargeIn     *bool  `json:"barge_in"`
 		Endpointing *struct {
 			Vad               string  `json:"vad"`
 			FrameMs           int     `json:"frame_ms"`
@@ -165,8 +166,13 @@ func loadSpeechSettings() (speechSettings, error) {
 	}
 	out.Mode = mode
 	out.Enabled = v.Enabled || mode == SpeechModeTextSpeech || mode == SpeechModeRealtimeVoice
-	// barge_in 只认关键字打断（没有 AEC，能量/频谱路会被外放回声误触发，见 voice/actor_bargein.go）。
-	out.BargeIn = v.BargeIn
+	// barge_in 缺省跟模式走：realtime_voice 默认开（全双工，播报期可直接打断），
+	// 显式 false 仍然尊重 = 半双工（播报期丢麦）。
+	if v.BargeIn != nil {
+		out.BargeIn = *v.BargeIn
+	} else {
+		out.BargeIn = mode == SpeechModeRealtimeVoice
+	}
 	if v.Endpointing != nil {
 		ep := v.Endpointing
 		out.Endpointing = voice.EndpointingConfig{

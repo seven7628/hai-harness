@@ -6,7 +6,13 @@
 // detectors run in parallel for every frame/window and are fused by a small
 // state machine:
 //
-//   - energy:   adaptive-noise-floor RMS / sustained speech
+//   - energy:   adaptive-noise-floor RMS / sustained speech (fallback when no
+//     external VAD is available, e.g. non-16k input)
+//   - vad:      the caller's speech probability for this window (the runtime
+//     feeds Silero's probability; see Input.VADProb). When present it replaces
+//     the energy detector as the "is this speech right now" gate: the same
+//     judge that runs the endpointing VAD decides whether the user started
+//     talking over the assistant.
 //   - spectral: zero-crossing rate + crest factor + Goertzel band flatness
 //     (rejects steady tones, clicks and broadband hiss)
 //   - echo:     normalized correlation + energy ratio against the known TTS
@@ -43,6 +49,9 @@ type Config struct {
 	MinPlaybackMs     int // ignore the first N ms of playback (TTS onset/echo tail)
 	Keywords          []string
 	MaxTranscriptRune int
+	// MinVADProb 是外接 VAD 判「正在说话」的概率阈值（Input.HasVAD 为真时生效）。
+	// 默认 0.5 与端点 VAD（voice.sileroThreshold）同一个阈值，免得两处口径分家。
+	MinVADProb float64
 	// KeywordOnly 关掉能量/频谱/回声融合路，只认关键字。没有 AEC 的采集必须开：
 	// 外放回声会让能量路在播报刚开始就误触发。
 	KeywordOnly bool
@@ -99,6 +108,9 @@ func (c Config) normalize() Config {
 	if c.MaxTranscriptRune <= 0 {
 		c.MaxTranscriptRune = 256
 	}
+	if c.MinVADProb <= 0 {
+		c.MinVADProb = 0.5
+	}
 	return c
 }
 
@@ -113,6 +125,11 @@ type Input struct {
 	PlaybackElapsedMs int64
 	Transcript        string
 	NowMs             int64
+	// VADProb 是调用方外接 VAD（runtime 喂的是 Silero）对当前窗口给出的语音
+	// 概率 0..1；HasVAD=false 表示没有可用判据（如非 16k 单声道），融合路退回
+	// 能量检测器。
+	VADProb float64
+	HasVAD  bool
 }
 
 // Signal is one detector's output for an Input.
@@ -235,11 +252,24 @@ func (e *Engine) Feed(in Input) Decision {
 		}
 	}
 
+	// 「此刻是不是人声」：有外接 VAD 就用它的概率（Silero 对噪声/click 的判别
+	// 比自适应 RMS 稳得多），否则退回能量检测器。
+	speechNow := energy.Speech
+	speechScore := energy.Score
+	if in.HasVAD {
+		speechNow = in.VADProb >= e.cfg.MinVADProb
+		speechScore = in.VADProb
+		signals = append(signals, Signal{
+			Detector: "vad", Score: clamp01(in.VADProb), Speech: speechNow,
+			Reason: formatFloat(in.VADProb),
+		})
+	}
+
 	d := Decision{Signals: signals, EchoSuppressed: echo.Suppress}
 	frameMs := e.frameMs(len(in.PCM))
 	// Track sustained speech only while playback is active (barge-in is only
 	// meaningful while the assistant is producing output).
-	if in.PlaybackActive && energy.Speech && spectral.Score >= e.cfg.MinSpectralScore && !echo.Suppress {
+	if in.PlaybackActive && speechNow && spectral.Score >= e.cfg.MinSpectralScore && !echo.Suppress {
 		if e.speechMs == 0 {
 			e.onsetMs = nowMs
 		}
@@ -266,11 +296,11 @@ func (e *Engine) Feed(in Input) Decision {
 			d.Score = 1
 			d.LatencyMs = 0
 		} else if !e.cfg.KeywordOnly && e.speechMs >= e.cfg.MinSpeechMs &&
-			energy.Score >= e.cfg.MinEnergyScore &&
-			spectral.Score >= e.cfg.MinSpectralScore && !echo.Suppress {
+			speechNow && spectral.Score >= e.cfg.MinSpectralScore && !echo.Suppress &&
+			(in.HasVAD || energy.Score >= e.cfg.MinEnergyScore) {
 			d.Trigger = true
 			d.Reason = "fused"
-			d.Score = math.Max(energy.Score, spectral.Score)
+			d.Score = math.Max(speechScore, spectral.Score)
 			if e.onsetMs > 0 && nowMs > e.onsetMs {
 				d.LatencyMs = nowMs - e.onsetMs
 			}
