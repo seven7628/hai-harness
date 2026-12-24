@@ -4901,49 +4901,6 @@ body.is-electron .left.collapsed .rail .rbtn {
   color: var(--warning);
   font-size: 10.5px;
 }
-/* 桌宠实时语音的识别文本回显（Composer 顶部一行，只读）：字号与输入框正文一致，
-   颜色退一档（--ink-2）以区分「这不是你可以编辑的草稿」。点 = 状态（live 呼吸 / 静止），
-   标签 = 第二重编码（不靠颜色单独表意）。文字最多 3 行，避免长句把输入框顶得老高。 */
-.composer .voice-echo {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  padding: 10px 12px 0;
-  font-size: 13.5px;
-  line-height: 1.6;
-  color: var(--ink-2);
-}
-.composer .voice-echo-dot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ink-3);
-  transform: translateY(-1px);
-}
-.composer .voice-echo.live .voice-echo-dot {
-  background: var(--cinnabar);
-  animation: voice-echo-pulse 1.2s var(--ease) infinite;
-}
-@keyframes voice-echo-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: .35; }
-}
-.composer .voice-echo-tag {
-  flex: none;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ink-3);
-}
-.composer .voice-echo-text {
-  min-width: 0;
-  white-space: pre-wrap;
-  overflow-wrap: break-word;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-  overflow: hidden;
-}
 .composer .input-wrap {
   position: relative;
 }

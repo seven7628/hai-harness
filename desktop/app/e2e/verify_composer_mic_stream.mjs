@@ -30,7 +30,7 @@ const WS = '/mock/mic-stream'
 
 fs.mkdirSync(PROBE_DIR, { recursive: true })
 fs.writeFileSync(path.join(PROBE_DIR, 'index.html'),
-  '<!doctype html><html lang="zh" data-theme="ink"><head><meta charset="utf-8">'
+  '<!doctype html><html lang="zh" data-theme="ink" data-skin="runtime"><head><meta charset="utf-8">'
   + `<title>composer mic stream probe</title></head>`
   + '<body><div id="root" style="height:100vh"></div>'
   + '<script type="module" src="./main.tsx"></script></body></html>')
@@ -64,8 +64,16 @@ const stub: Record<string, unknown> = {
   sttTranscribe: async (p: { audio: ArrayBuffer; mimeType: string }) => {
     sttCalls++
     const n = sttCalls
+    const mime = p?.mimeType ?? ''
     await new Promise((r) => setTimeout(r, 40))
-    return { ok: true, text: '流式识别第' + n + '句', mime: p?.mimeType ?? '' }
+    // 增量（wav，录音中）回一段很长的文本：要能把输入框撑过 max-height 才测得到「自动跟到最新」
+    if (mime.includes('wav')) {
+      const tail = '这是一段很长的语音识别文本用来把输入框撑过它的最大高度，'
+      return { ok: true, text: '流式识别第' + n + '句，' + tail.repeat(6) }
+    }
+    // 整段（webm，停止后）回终稿：故意慢（700ms）—— 用户「关闭话筒」的体感不能等它
+    await new Promise((r) => setTimeout(r, 700))
+    return { ok: true, text: '终稿第' + n + '句' }
   },
 }
 ;(window as unknown as { desktop: unknown }).desktop = new Proxy(stub, {
@@ -98,8 +106,14 @@ w.__probe = {
   })),
   newSession: () => useAppStore.getState().newSession(),
   draft: () => (document.querySelector('textarea.input') as HTMLTextAreaElement | null)?.value ?? '',
-  echoText: () => (document.querySelector('.voice-echo .voice-echo-text')?.textContent ?? '').trim(),
-  echoLive: () => !!document.querySelector('.voice-echo.live'),
+  // 只有**一个面**：识别文本就在输入框里（不再有单独的回显条）
+  echoStrip: () => !!document.querySelector('.voice-echo'),
+  live: () => !!document.querySelector('.composer[data-live]'),
+  scroll: () => {
+    const el = document.querySelector('textarea.input') as HTMLTextAreaElement | null
+    if (!el) return null
+    return { top: el.scrollTop, h: el.clientHeight, sh: el.scrollHeight }
+  },
   recording: () => !!document.querySelector('.mic-btn.recording'),
   sttCalls: () => sttCalls,
   sentTypes: () => sent.map((c) => c.type),
@@ -153,45 +167,55 @@ try {
   await page.waitForSelector('.mic-btn', { timeout: 8000 })
   check('话筒按钮可见', await page.locator('.mic-btn').isVisible())
 
-  console.log('\nT2 点话筒开始录音：还没停止就已经有识别文本（回显）')
+  console.log('\nT2 点话筒开始录音：还没停止就已经有识别文本（而且就在输入框里，不分两层）')
   await page.locator('.mic-btn').click()
   await page.waitForFunction(() => window.__probe.recording(), null, { timeout: 8000 })
   check('进入录音态（.mic-btn.recording）', await page.evaluate(() => window.__probe.recording()))
-  await page.waitForFunction(() => window.__probe.echoText().length > 0, null, { timeout: 8000 }).catch(() => null)
-  const firstText = await page.evaluate(() => window.__probe.echoText())
-  check('录音中就有回显文本', firstText.length > 0, JSON.stringify(firstText))
-  check('回显条是 live（呼吸点）', await page.evaluate(() => window.__probe.echoLive()))
+  await page.waitForFunction(() => window.__probe.draft().length > 0, null, { timeout: 8000 }).catch(() => null)
+  const firstText = await page.evaluate(() => window.__probe.draft())
+  check('录音中识别文本就在输入框里', firstText.includes('流式识别第'), JSON.stringify(firstText.slice(0, 40)))
+  check('没有单独的「回显条」这一层', !(await page.evaluate(() => window.__probe.echoStrip())))
+  check('对话框复用运行中动效（composer[data-live]）', await page.evaluate(() => window.__probe.live()))
 
-  console.log('\nT3 增量是「流式」的：录音期间文本会更新（≥2 发不同文本）')
+  console.log('\nT3 增量是「流式」的：录音期间文本会更新（≥2 发不同文本，覆盖而不是累加）')
   const changed = await page.waitForFunction(
     (prev) => {
-      const t = window.__probe.echoText()
+      const t = window.__probe.draft()
       return t.length > 0 && t !== prev
     },
     firstText,
     { timeout: 10000 },
   ).then(() => true).catch(() => false)
-  check('录音中回显文本发生变化（≥2 次增量）', changed, JSON.stringify(await page.evaluate(() => window.__probe.echoText())))
+  const second = await page.evaluate(() => window.__probe.draft())
+  check('录音中识别文本发生变化（≥2 次增量）', changed, JSON.stringify(second.slice(0, 40)))
+  check('是一次覆盖上一次（不是把两次拼在一起）', second.split('流式识别第').length - 1 === 1,
+    JSON.stringify(second.slice(0, 80)))
   const callsWhileRecording = await page.evaluate(() => window.__probe.sttCalls())
   check('录音中已经发出 ≥2 次 STT 请求', callsWhileRecording >= 2, String(callsWhileRecording))
   check('仍然在录音（没被停止）', await page.evaluate(() => window.__probe.recording()))
 
-  console.log('\nT4 增量只回显：不写草稿、不发送')
-  check('草稿框仍是空的', (await page.evaluate(() => window.__probe.draft())) === '',
-    JSON.stringify(await page.evaluate(() => window.__probe.draft())))
+  console.log('\nT4 超出输入框高度时自动跟到最新（不把新内容藏在折叠线下面）')
+  const sc = await page.evaluate(() => window.__probe.scroll())
+  check('内容确实超过输入框高度（要测得到滚动）', !!sc && sc.sh > sc.h + 10, JSON.stringify(sc))
+  check('已滚到底部（最新一段可见）', !!sc && sc.top + sc.h >= sc.sh - 2, JSON.stringify(sc))
+
+  console.log('\nT5 增量期间不发送')
   const sentTypes = await page.evaluate(() => window.__probe.sentTypes())
   check('没有发出任何消息命令', !sentTypes.includes('ask_batch'), JSON.stringify(sentTypes))
   check('会话没有多出轮次', (await page.evaluate(() => window.__probe.turns())) === 0)
 
-  console.log('\nT5 停止话筒 → 整段转写落进草稿（原有行为），回显条收起')
+  console.log('\nT6 停止话筒：立刻落草稿（不等整段转写），终稿回来再润色')
   await page.locator('.mic-btn').click()
-  await page.waitForFunction(() => window.__probe.draft().length > 0, null, { timeout: 10000 }).catch(() => null)
-  const draft = await page.evaluate(() => window.__probe.draft())
-  check('停止后文本进了草稿', draft.includes('流式识别第'), JSON.stringify(draft))
-  await page.waitForFunction(() => !window.__probe.echoText(), null, { timeout: 5000 }).catch(() => null)
-  check('回显条已消失', (await page.evaluate(() => window.__probe.echoText())) === '',
-    JSON.stringify(await page.evaluate(() => window.__probe.echoText())))
+  await page.waitForFunction(() => !window.__probe.recording(), null, { timeout: 5000 }).catch(() => null)
   check('停止后不再录音', !(await page.evaluate(() => window.__probe.recording())))
+  const rightAfterStop = await page.evaluate(() => window.__probe.draft())
+  check('停止的当下文本还在草稿里（不等整段转写）', rightAfterStop.includes('流式识别第'),
+    JSON.stringify(rightAfterStop.slice(0, 40)))
+  check('停止后不再显示「识别中」动效', !(await page.evaluate(() => window.__probe.live())))
+  await page.waitForFunction(() => window.__probe.draft().includes('终稿第'), null, { timeout: 10000 }).catch(() => null)
+  const refined = await page.evaluate(() => window.__probe.draft())
+  check('整段转写回来后润色成终稿', refined.includes('终稿第'), JSON.stringify(refined.slice(0, 40)))
+  check('不会被追加成两份（增量那段被替换掉）', !refined.includes('流式识别第'), JSON.stringify(refined.slice(0, 60)))
   const sentAfter = await page.evaluate(() => window.__probe.sentTypes())
   check('停止后也没有自动发送', !sentAfter.includes('ask_batch'), JSON.stringify(sentAfter))
   check('没有未捕获的页面错误', errs.length === 0, errs.join(' | '))

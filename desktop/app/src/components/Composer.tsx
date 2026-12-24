@@ -33,7 +33,7 @@ import {
 import { getTransport } from '../transport'
 import { useVoiceStore } from '../voice/voiceStore'
 import { VOICE_GLOBAL_SESSION_ID } from '../voice/voiceRpc'
-import { micEchoOf, voiceEchoOf } from '../lib/voiceEcho'
+import { appendDraftText, composerPreviewOf, voiceEchoOf } from '../lib/voiceEcho'
 import {
   MIC_PARTIAL_INTERVAL_MS, MIC_SAMPLE_RATE, concatInt16, downmixToInt16, int16Bytes,
   pcm16ToWav, shouldSendMicPartial,
@@ -517,11 +517,15 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const mediaChunksRef = useRef<Blob[]>([])
   const mediaMimeRef = useRef('audio/webm')
-  // 增量转写（用户 2026-12 要求：打开话筒就边说话边出字，不发送）：
+  // 增量转写（用户 2026-12：打开话筒就边说话边出字，不发送；**不要分两层**——
+  // 识别文本直接画在输入框里，盒子复用运行中那套呼吸动效）：
   // 录音期间另采一路 PCM（16k 单声道），每 ~700ms 把**当前累计的音频**送 STT 一次，
-  // 结果只显示在输入框上方的回显条里（不回写草稿、不发送）；停止时仍走原有整段转写
-  // （MediaRecorder 的 webm → transcribeBlob → 追加进草稿）。
-  const [micPartial, setMicPartial] = useState('')
+  // 增量文本接管输入框显示（= 录音前草稿 + 增量）；停止时立刻把已识别到的文本提交进
+  // 草稿（不等整段转写，否则「关闭话筒」要等好几秒），整段转写回来后在不被用户改动的
+  // 前提下把这段替换成终稿。
+  const [micLive, setMicLive] = useState('')
+  const micLiveRef = useRef('')
+  const micBaseRef = useRef('')
   type PcmCapture = {
     ctx: AudioContext
     src: MediaStreamAudioSourceNode
@@ -535,10 +539,20 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     lastText: string
   }
   const pcmRef = useRef<PcmCapture | null>(null)
-  // 回显条只有一条：话筒录音中（本窗口自己采的 PCM 增量）优先，其次是桌宠实时语音的识别文本。
-  const rtEcho = voiceEchoOf(voiceRt, Boolean(focused))
-  const micEcho = micEchoOf(micPartial, recording)
-  const { text: voiceEcho, live: voiceEchoLive, show: showVoiceEcho } = micEcho.show ? micEcho : rtEcho
+  // 输入框只有一个面：话筒增量（录音中）优先，其次是桌宠实时语音的识别文本，都没有就是草稿。
+  const preview = composerPreviewOf({
+    micBase: micBaseRef.current, micLive, recording,
+    petEcho: voiceEchoOf(voiceRt, Boolean(focused)),
+  })
+  const displayText = preview.show ? preview.text : text
+  // 增量文本越写越长会超出输入框高度（.input 的 max-height 180px）：每来一段就滚到底，
+  // 让最新的一句始终看得见（滚动事件由 onScroll 同步背景高亮层，两处不会错位）。
+  useEffect(() => {
+    if (!preview.show) return
+    const el = textareaRef.current
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+  }, [preview.show, preview.text])
 
   const stopPcmCapture = () => {
     const p = pcmRef.current
@@ -568,7 +582,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       const text = (r.text ?? '').trim()
       if (!text || text === p.lastText) return
       p.lastText = text
-      setMicPartial(text)
+      micLiveRef.current = text
+      setMicLive(text)
     } catch {
       /* 增量失败静默：整段转写仍在停止时进行，绝不打断录音 */
     } finally {
@@ -586,7 +601,9 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       return
     }
     setSttError('')
-    setMicPartial('')
+    micLiveRef.current = ''
+    setMicLive('')
+    micBaseRef.current = text
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
       // 优先选浏览器/Electron 支持的编码；webm 为 Chromium 系（Electron）通用
@@ -599,10 +616,16 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
         // 停止后释放麦克风
         for (const t of stream.getTracks()) t.stop()
         stopPcmCapture()
-        const blob = new Blob(mediaChunksRef.current, { type: mediaMimeRef.current })
-        if (blob.size === 0) { setRecording(false); setMicPartial(''); return }
+        const base = micBaseRef.current
+        const live = micLiveRef.current.trim()
+        // 先落已识别到的文本（用户感知的「关闭话筒」= 这一下，不再等整段转写）
+        if (live) setText(() => appendDraftText(base, live))
         setRecording(false)
-        void transcribeBlob(blob)
+        micLiveRef.current = ''
+        setMicLive('')
+        const blob = new Blob(mediaChunksRef.current, { type: mediaMimeRef.current })
+        if (blob.size === 0) return
+        void transcribeBlob(blob, base, live)
       }
       mr.start()
       mediaRecorderRef.current = mr
@@ -634,33 +657,36 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     }
   }
 
-  const transcribeBlob = async (blob: Blob) => {
+  // 整段转写（停止话筒后）：`base` = 录音前的草稿，`liveAtStop` = 停止那一刻已经提交进草稿的
+  // 增量文本。增量有字时这里只是**把那段替换成终稿**（用户已经改过/发出去就不动它）；
+  // 没有增量（说得太短）时仍按老语义把文本追加进草稿。
+  const transcribeBlob = async (blob: Blob, base: string, liveAtStop: string) => {
     setSttBusy(true)
     setSttError('')
     try {
       const buf = await blob.arrayBuffer()
       const r = await getTransport().sttTranscribe(buf, blob.type || 'audio/webm')
       if (!r.ok) {
-        setSttError(r.error ?? t('composer.mic.failed'))
+        // 已经有增量文本在输入框里 → 不把它抹掉、也不摆红字（那一份就是可用结果）
+        if (!liveAtStop) setSttError(r.error ?? t('composer.mic.failed'))
         return
       }
-      const text = (r.text ?? '').trim()
-      if (!text) { setSttError(t('composer.mic.empty')); return }
-      // 转写文本插入输入框：追加到现有草稿末尾（若末尾无空白则补一个空格）
-      setText((prev) => {
-        const sep = !prev || /\s$/.test(prev) ? '' : ' '
-        return prev + sep + text
-      })
+      const finalText = (r.text ?? '').trim()
+      if (!finalText) {
+        if (!liveAtStop) setSttError(t('composer.mic.empty'))
+        return
+      }
+      const committed = liveAtStop ? appendDraftText(base, liveAtStop) : base
+      setText((prev) => (prev === committed ? appendDraftText(base, finalText) : prev))
       requestAnimationFrame(() => {
         textareaRef.current?.focus()
         const el = textareaRef.current
         if (el) el.setSelectionRange(el.value.length, el.value.length)
       })
     } catch (e) {
-      setSttError(e instanceof Error ? e.message : String(e))
+      if (!liveAtStop) setSttError(e instanceof Error ? e.message : String(e))
     } finally {
       setSttBusy(false)
-      setMicPartial('')
     }
   }
 
@@ -1395,6 +1421,9 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   }
 
   const submit = async () => {
+    // 输入框正被语音识别文本接管（话筒录音中 / 桌宠在说话）：那是**显示**，不是用户要发的内容
+    // —— 此刻回车发送草稿会把「看得见的字」和「发出去的字」分开，宁可不发。
+    if (preview.show) return
     const raw = text
     const trimmed = raw.trim()
     if (!trimmed && attachments.length === 0 && docRefs.length === 0) return
@@ -1553,7 +1582,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       <div
         className={`composer${compressing ? ' compressing' : ''}${dragActive ? ' drag-active' : ''}`}
         // 设计 .prompt-box[data-live]：跑起来时盒子自己会呼吸（两道 4.6s 的环，错开 2.3s）
-        data-live={focused ? (focusedRunning ? '' : undefined) : (runActive ? '' : undefined)}
+        data-live={preview.live || (focused ? focusedRunning : runActive) ? '' : undefined}
         aria-busy={compressing}
         onDragEnter={onDragEnter}
         onDragOver={onDragOver}
@@ -1837,19 +1866,9 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
           </div>
         ) : null}
         {attachmentNotice && <div className="attach-notice" role="status" aria-live="polite">{attachmentNotice}</div>}
-        {showVoiceEcho && (
-          /* 识别文本回显：显示在输入框里但不进草稿（textarea 的 value 不受影响，
-             回车发送也不会把它带出去）。呼吸点 + 标签是双重编码（live=说话中，静止=终稿）；
-             不用 role=status/aria-live —— partial 每 600ms 变一次，读屏会被刷屏。 */
-          <div className={`voice-echo${voiceEchoLive ? ' live' : ''}`} aria-label={t('composer.voiceEcho')}>
-            <span className="voice-echo-dot" aria-hidden="true" />
-            <span className="voice-echo-tag">{t('composer.voiceEcho')}</span>
-            <span className="voice-echo-text">{voiceEcho}</span>
-          </div>
-        )}
         <div className="input-wrap">
           <div className="input-hl" aria-hidden>
-            <div className="input-hl-inner" ref={hlRef}>{text ? highlightInput(text, slashCommands) : ''}</div>
+            <div className="input-hl-inner" ref={hlRef}>{displayText ? highlightInput(displayText, slashCommands) : ''}</div>
           </div>
           <textarea
             ref={textareaRef}
@@ -1864,8 +1883,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                   : queueFull ? t('composer.queueFull').replace('{n}', String(QUEUE_CAP))
                     : t(focused ? 'composer.placeholderSub' : mobile ? 'composer.placeholderMobile' : 'composer.placeholder')
             }
-            value={text}
-            readOnly={queueFull || compressing}
+            value={displayText}
+            readOnly={queueFull || compressing || preview.show}
             disabled={compressing}
             onPaste={onPaste}
             onChange={(e) => {
@@ -2272,8 +2291,9 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                 <PaperclipIcon size={15} />
               </button>
             )}
-            {/* 语音输入（话筒）：设置里配置了语音模型才显示；点一下开始（边说边在输入框上方回显识别文本，
-                不写草稿、不发送），再点一下结束 → 整段转写追加进草稿 */}
+            {/* 语音输入（话筒）：设置里配置了语音模型才显示；点一下开始（识别文本边说边显示在
+                输入框里，框复用运行中呼吸动效；不发送），再点一下结束 → 文本留作草稿，
+                整段转写回来后再润色成终稿 */}
             {!mobile && sttEnabled && (
               <button
                 className={`mic-btn ${recording ? 'recording' : ''}`}
@@ -2290,7 +2310,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
             <button
               className={`send-btn${stopping ? ' is-stop' : ''}`}
               onClick={stopping ? stopCurrent : () => void submit()}
-              disabled={expanding || (queueFull && !stopping)}
+              disabled={expanding || (queueFull && !stopping) || (preview.show && !stopping)}
               title={compressing ? t('composer.compressing.abort') : expanding ? t('composer.expanding') : stopping ? t('composer.stop') : t('composer.send')}
               aria-label={compressing ? t('composer.compressing.abort') : expanding ? t('composer.expanding') : stopping ? t('composer.stop') : t('composer.send')}
             >

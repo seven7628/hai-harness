@@ -1,8 +1,14 @@
-// 主窗口输入框里的「语音识别回显」判定（用户 2026-12 决策 A：只回显，不写草稿、不发送）。
+// 输入框的「语音识别文本」口径（用户 2026-12 决策 A + 后续「不要分两层」）：
 //
-// 抽成纯函数是因为「什么时候显示 / 什么时候隐去」是产品决定，写死在 Composer 的 JSX 里
-// 没法测：改错一个状态就会变成「说完了文本还赖在输入框里」或「回答都开始了还挂着旧字幕」。
-// 语音唯一入口是桌宠，主窗口只读 voice.global 这一条实时状态。
+// 只有一个面 —— **输入框本身**。识别文本直接画在 textarea 里（值 = 原草稿 + 识别文本），
+// 盒子复用运行中那套呼吸动效（`.composer[data-live]`），不再另起一条「回显条」。
+//
+// 两个来源共用一个显示位：
+//   · 本窗口话筒（正在录音）：显示「录音前的草稿 + 当前增量」，停止时提交进草稿；
+//   · 桌宠实时语音（voice.global）：只显示，**不进草稿、不参与发送**（发送走语音会话）。
+//
+// 抽成纯函数是因为「什么时候显示/隐去」是产品决定，写死在 JSX 里没法测：改错一个状态
+// 就会变成「说完了文本还赖在输入框里」或「回答都开始了还挂着旧字幕」。
 
 export interface VoiceEchoInput {
   status?: string
@@ -11,15 +17,15 @@ export interface VoiceEchoInput {
 }
 
 export interface VoiceEchoView {
-  /** 要显示的文本（partial 优先，没有就用终稿）；空串 = 什么都不画 */
+  /** 要显示的文本；空串 = 不接管输入框 */
   text: string
-  /** true = 说话中（还在长字），false = 已经落到终稿 */
+  /** true = 还在长字（说话中 / 录音中） */
   live: boolean
   show: boolean
 }
 
-// 只有「这一轮还没开始回答」时才回显：回答一旦开始（speaking / ready / interrupted / error），
-// 输入框就该空着等用户打字，不能挂着上一句的识别文本。
+// 桌宠实时语音只在「这一轮还没开始回答」时显示：回答一旦开始（speaking / ready /
+// interrupted / error），输入框就该回到用户自己的草稿，不能挂着上一句的识别文本。
 const ECHO_STATUSES = new Set(['listening', 'transcribing', 'thinking'])
 
 export function voiceEchoOf(rt: VoiceEchoInput | null | undefined, focused = false): VoiceEchoView {
@@ -30,10 +36,32 @@ export function voiceEchoOf(rt: VoiceEchoInput | null | undefined, focused = fal
   return { text, live: partial !== '', show: true }
 }
 
-// 话筒（Composer 自己的录音）的增量识别文本：录音中就显示，live=true（还在长字）；
-// 停止后到整段落定前 live=false（不再呼吸，但文本不闪掉）。
-export function micEchoOf(partial: string, recording: boolean): VoiceEchoView {
-  const text = partial.trim()
-  if (!text) return { text: '', live: false, show: false }
-  return { text, live: recording, show: true }
+/** 把一句话接到草稿末尾：原草稿末尾不是空白就补一个空格（与「语音文本进草稿」同一口径）。 */
+export function appendDraftText(base: string, seg: string): string {
+  if (!seg) return base
+  if (!base) return seg
+  return base + (/\s$/.test(base) ? '' : ' ') + seg
+}
+
+export interface ComposerPreviewInput {
+  /** 录音开始那一刻的草稿（冻结）：增量文本接在它后面显示 */
+  micBase: string
+  /** 话筒当前的增量识别文本（空 = 还没识别出字） */
+  micLive: string
+  recording: boolean
+  petEcho: VoiceEchoView
+}
+
+/**
+ * 输入框此刻要显示什么：
+ *   · 话筒在录音且已出字 → 原草稿 + 增量（live=true，停止时提交进草稿）；
+ *   · 否则看桌宠实时语音（只显示，不进草稿）；
+ *   · 都没有 → 交给输入框自己的草稿（show=false）。
+ */
+export function composerPreviewOf(input: ComposerPreviewInput): VoiceEchoView {
+  if (input.recording && input.micLive.trim() !== '') {
+    return { text: appendDraftText(input.micBase, input.micLive.trim()), live: true, show: true }
+  }
+  if (input.petEcho.show) return input.petEcho
+  return { text: '', live: false, show: false }
 }
