@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { bridge } from '../lib/bridge'
 import { pcm16ToWav } from '../lib/micPcm'
+import { planStreamStart, streamCompletionMs, streamPlayedMs, streamReadyToFinish } from './streamPlayback'
 import { useVoiceStore, type RealtimeVoiceStatus, type RealtimeVoiceState } from './voiceStore'
 
 // 实时语音（P2 realtime_voice Phase 1）：本地回环 WS + PTT 采集 + 音频播放 + 打断/停止。
@@ -62,6 +63,10 @@ interface PendingChunkMeta {
   durationMs: number
   sampleRate: number
   codec: number
+  // 段内流式：同一个 chunk 会有多帧音频（每帧一段独立 WAV，按 OffsetMs 排播）；
+  // final=true 的元数据带来总时长，表示该 chunk 没有后续音频了。
+  stream: boolean
+  final: boolean
 }
 
 interface QueuedAudio {
@@ -74,6 +79,21 @@ interface PlayingState {
   audio: HTMLAudioElement
   meta: PendingChunkMeta
   url: string
+  timer: number
+}
+
+// StreamingPlayback 段内流式的无缝排播（Web Audio 定时接续，不给每帧留 onended 间隙）。
+interface StreamingPlayback {
+  meta: PendingChunkMeta
+  ctx: AudioContext
+  sources: AudioBufferSourceNode[]
+  ended: number
+  inflightDecodes: number
+  // 下一帧的排播时刻（ctx.currentTime 时间轴）；startedAt 是首帧真正起播的时刻。
+  nextStartAt: number
+  startedAt: number
+  started: boolean
+  final: boolean
   timer: number
 }
 
@@ -172,6 +192,8 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
   const pendingMetaRef = useRef<Map<string, PendingChunkMeta>>(new Map())
   const queueRef = useRef<QueuedAudio[]>([])
   const playingRef = useRef<PlayingState | null>(null)
+  const streamRef = useRef<StreamingPlayback | null>(null)
+  const playbackCtxRef = useRef<AudioContext | null>(null)
   const responseBaseMsRef = useRef(0)
   // 首声耗时分解的本机侧计时：PTT 松开 → 首块到达 → 实际开始播放。
   const pttEndedAtRef = useRef<number | null>(null)
@@ -213,7 +235,36 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     queueRef.current = []
   }, [])
 
+  const stopStreamPlayback = useCallback((reason: string, report: boolean): void => {
+    const st = streamRef.current
+    if (!st) return
+    streamRef.current = null
+    window.clearInterval(st.timer)
+    for (const src of st.sources) {
+      try {
+        src.stop()
+      } catch {
+        /* ignore */
+      }
+    }
+    if (report && st.started) {
+      const playedMs = streamPlayedMs(st.ctx.currentTime, st.startedAt, st.meta.durationMs)
+      sendWS('voice.playback.interrupted', {
+        response_id: st.meta.responseId,
+        generation: st.meta.generation,
+        chunk_id: st.meta.chunkId,
+        chunk_seq: st.meta.chunkSeq,
+        position_ms: responseBaseMsRef.current + playedMs,
+        played_duration_ms: playedMs,
+        audio_position_ms: responseBaseMsRef.current + playedMs,
+        playback_epoch: playbackEpochRef.current,
+        reason,
+      }, st.meta.generation)
+    }
+  }, [sendWS])
+
   const stopPlayback = useCallback((reason: string, report: boolean): void => {
+    stopStreamPlayback(reason, report)
     const cur = playingRef.current
     if (cur) {
       window.clearInterval(cur.timer)
@@ -245,7 +296,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     }
     revokeQueue()
     pendingMetaRef.current.clear()
-  }, [revokeQueue, sendWS])
+  }, [revokeQueue, sendWS, stopStreamPlayback])
 
   const playNext = useCallback((): void => {
     if (playingRef.current) return
@@ -370,6 +421,140 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     })
   }, [activeSessionId, sendWS, t])
 
+  const ensurePlaybackCtx = useCallback((): AudioContext | null => {
+    try {
+      if (!playbackCtxRef.current) {
+        const Ctor =
+          window.AudioContext ??
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+        if (!Ctor) return null
+        playbackCtxRef.current = new Ctor()
+      }
+      const ctx = playbackCtxRef.current
+      if (ctx.state === 'suspended') void ctx.resume()
+      return ctx
+    } catch {
+      return null
+    }
+  }, [])
+
+  // 段内流式收口：最后一次解码完成、最后一帧也放完 → 报 playback.completed，再取下一块。
+  const maybeFinishStream = useCallback((st: StreamingPlayback): void => {
+    if (streamRef.current !== st) return
+    if (!streamReadyToFinish({ final: st.final, inflightDecodes: st.inflightDecodes, sources: st.sources.length, ended: st.ended })) return
+    streamRef.current = null
+    window.clearInterval(st.timer)
+    const duration = streamCompletionMs(st.nextStartAt, st.startedAt, st.meta.durationMs)
+    const startedAt = responseBaseMsRef.current
+    sendWS('voice.playback.completed', {
+      response_id: st.meta.responseId,
+      generation: st.meta.generation,
+      chunk_id: st.meta.chunkId,
+      chunk_seq: st.meta.chunkSeq,
+      played_duration_ms: duration,
+      audio_position_ms: startedAt + duration,
+      playback_epoch: playbackEpochRef.current,
+    }, st.meta.generation)
+    responseBaseMsRef.current = startedAt + duration
+    playNext()
+  }, [playNext, sendWS])
+
+  // 段内流式的一帧：解码成 AudioBuffer，按 nextStartAt 无缝排到下一位（不给帧间留 onended 间隙）。
+  const playStreamFrame = useCallback((meta: PendingChunkMeta, payload: Uint8Array, codec: number): void => {
+    const ctx = ensurePlaybackCtx()
+    const blob = decodeAudioBlob(payload, codec, meta.sampleRate)
+    if (!ctx || !blob) {
+      if (activeSessionId) useVoiceStore.getState().setRealtimeStatus(activeSessionId, 'error', t('voice.unsupportedAudio'))
+      return
+    }
+    const key = `${meta.generation}:${meta.chunkSeq}`
+    let st = streamRef.current
+    if (st && `${st.meta.generation}:${st.meta.chunkSeq}` !== key) {
+      stopStreamPlayback('superseded', false)
+      st = null
+    }
+    if (!st) {
+      const next: StreamingPlayback = {
+        meta, ctx, sources: [], ended: 0, inflightDecodes: 0,
+        nextStartAt: 0, startedAt: 0, started: false, final: meta.final, timer: 0,
+      }
+      next.timer = window.setInterval(() => {
+        if (streamRef.current !== next || !next.started) return
+        const played = streamPlayedMs(next.ctx.currentTime, next.startedAt, next.meta.durationMs)
+        sendWS('voice.playback.progress', {
+          response_id: next.meta.responseId,
+          generation: next.meta.generation,
+          chunk_id: next.meta.chunkId,
+          chunk_seq: next.meta.chunkSeq,
+          status: 'playing',
+          played_duration_ms: played,
+          audio_position_ms: responseBaseMsRef.current + played,
+          playback_epoch: playbackEpochRef.current,
+        }, next.meta.generation)
+      }, 250)
+      streamRef.current = next
+      st = next
+    }
+    const state = st
+    state.inflightDecodes += 1
+    void blob
+      .arrayBuffer()
+      .then((ab) => ctx.decodeAudioData(ab))
+      .then((audioBuf) => {
+        if (streamRef.current !== state) return
+        const src = ctx.createBufferSource()
+        src.buffer = audioBuf
+        src.connect(ctx.destination)
+        const startAt = planStreamStart(ctx.currentTime, state.nextStartAt)
+        src.start(startAt)
+        state.nextStartAt = startAt + audioBuf.duration
+        state.sources.push(src)
+        src.onended = () => {
+          if (streamRef.current !== state) return
+          state.ended += 1
+          maybeFinishStream(state)
+        }
+        if (!state.started) {
+          state.started = true
+          state.startedAt = startAt
+          const playKey = `${state.meta.responseId}:${state.meta.generation}`
+          if (firstPlayResponseRef.current !== playKey) {
+            firstPlayResponseRef.current = playKey
+            const nowMs = performance.now()
+            const chunkAt = firstChunkAtRef.current
+            const endedAt = pttEndedAtRef.current
+            const clientWaitMs = chunkAt != null ? Math.max(0, Math.round(nowMs - chunkAt)) : undefined
+            const clientTotalMs = endedAt != null ? Math.max(0, Math.round(nowMs - endedAt)) : undefined
+            if (activeSessionId && (clientWaitMs != null || clientTotalMs != null)) {
+              useVoiceStore.getState().recordRealtimePlaybackLatency(activeSessionId, {
+                responseId: state.meta.responseId,
+                generation: state.meta.generation,
+                ...(clientWaitMs != null ? { clientWaitMs } : {}),
+                ...(clientTotalMs != null ? { clientTotalMs } : {}),
+              })
+            }
+          }
+          sendWS('voice.playback.started', {
+            response_id: state.meta.responseId,
+            generation: state.meta.generation,
+            chunk_id: state.meta.chunkId,
+            chunk_seq: state.meta.chunkSeq,
+            playback_epoch: playbackEpochRef.current,
+          }, state.meta.generation)
+        }
+      })
+      .catch(() => {
+        if (streamRef.current !== state) return
+        stopStreamPlayback('playback_failed', true)
+        if (activeSessionId) useVoiceStore.getState().setRealtimeStatus(activeSessionId, 'error', t('voice.playbackFailed'))
+      })
+      .finally(() => {
+        if (streamRef.current !== state) return
+        state.inflightDecodes -= 1
+        maybeFinishStream(state)
+      })
+  }, [activeSessionId, ensurePlaybackCtx, maybeFinishStream, sendWS, stopStreamPlayback, t])
+
   const handleControl = useCallback((env: Record<string, unknown>): void => {
     const type = typeof env.type === 'string' ? env.type : ''
     const payload = (env.payload && typeof env.payload === 'object' && !Array.isArray(env.payload)
@@ -400,16 +585,29 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
         ? (payload.audio_format as Record<string, unknown>)
         : {}
       const sampleRate = typeof fmt.sample_rate === 'number' ? fmt.sample_rate : 24000
+      const streamed = payload.stream === true
+      const isFinal = payload.final === true
       if (gen > currentGenRef.current) currentGenRef.current = gen
       if (firstChunkAtRef.current == null || firstChunkResponseRef.current !== responseId) {
         firstChunkAtRef.current = performance.now()
         firstChunkResponseRef.current = responseId
       }
       if (chunkId) {
+        const metaKey = `${gen || currentGenRef.current}:${chunkSeq}`
+        const prev = pendingMetaRef.current.get(metaKey)
         const meta: PendingChunkMeta = {
           responseId, generation: gen || currentGenRef.current, chunkId, chunkSeq, text, durationMs, sampleRate, codec: 2,
+          stream: streamed || prev?.stream === true,
+          final: isFinal,
         }
-        pendingMetaRef.current.set(`${meta.generation}:${chunkSeq}`, meta)
+        pendingMetaRef.current.set(metaKey, meta)
+        // 段内流式的收口元数据：补上总时长，并允许已放完的帧立刻收口。
+        const cur = streamRef.current
+        if (cur && isFinal && `${cur.meta.generation}:${cur.meta.chunkSeq}` === metaKey) {
+          cur.meta = { ...cur.meta, durationMs: durationMs > 0 ? durationMs : cur.meta.durationMs, final: true }
+          cur.final = true
+          maybeFinishStream(cur)
+        }
       }
     }
     if (type === 'voice.response.interrupted') {
@@ -442,7 +640,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     if (type === 'voice.speech.ended') {
       endInputRef.current('endpoint', false)
     }
-  }, [sendWS, stopPlayback])
+  }, [maybeFinishStream, sendWS, stopPlayback])
 
   const handleBinary = useCallback((buf: ArrayBuffer): void => {
     if (buf.byteLength < AUDIO_HEADER_LEN) return
@@ -458,6 +656,18 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     if (!meta) return
     meta.codec = codec
     const payload = new Uint8Array(buf, AUDIO_HEADER_LEN)
+    if (meta.stream) {
+      // 段内流式：同一 chunk 多帧音频，Web Audio 定时无缝接续（不逐帧等 onended）。
+      playStreamFrame(meta, payload, codec)
+      sendWS('voice.chunk_ack', {
+        response_id: meta.responseId,
+        generation: meta.generation,
+        chunk_id: meta.chunkId,
+        chunk_seq: meta.chunkSeq,
+        playback_epoch: playbackEpochRef.current,
+      }, meta.generation)
+      return
+    }
     const blob = decodeAudioBlob(payload, codec, meta.sampleRate)
     if (!blob) {
       if (activeSessionId) useVoiceStore.getState().setRealtimeStatus(activeSessionId, 'error', t('voice.unsupportedAudio'))
@@ -473,7 +683,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
       playback_epoch: playbackEpochRef.current,
     }, meta.generation)
     playNext()
-  }, [activeSessionId, playNext, sendWS, t])
+  }, [activeSessionId, playNext, playStreamFrame, sendWS, t])
 
   const closeWS = useCallback((target?: WebSocket): void => {
     const current = wsRef.current

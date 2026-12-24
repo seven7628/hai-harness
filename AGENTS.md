@@ -444,6 +444,22 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   端点/新输入/取消会 `cancel` 在途那一发（本机服务串行推理，留着会堵住最终整段 ASR）。
   本机实测（`medium.wav` 6.77s，`voice/asr/mlx_audio_stream_live_test.go`）：流式首字中位 132ms vs
   整段 278ms，整段耗时基本持平（278ms vs 278ms）。
+- **段内流式 TTS（P3）：一个语音段还没合成完就按片交付，首片就能出声。** 本机 `mlx_audio.server`
+  `POST /v1/audio/speech` 带 `stream:true` 时，每个 `streaming_interval` 回一片**独立 WAV**
+  （RIFF 头 + 负载），所以别把它当成「一个文件的字节切片」拼（旧 `TTSStreamEvent` 语义）——
+  `Standalone:true` 的 delta 是自包含音频，立刻 `Store.Put` + 发公开事件 `speech.segment.audio`
+  （`PartIndex/OffsetMs/DurationMs/AudioRef`），Voice 侧 `ChunkRecord.Parts` 一片一片发二进制帧
+  （同 chunk_id，`OffsetMs` 递增），**`segment.ready` 仍在本段所有分片之后**（带合并后的整段
+  `AudioRef` 与总时长，重投递/恢复时整段重放）；分片发完且 segment ready 后补一条
+  `voice.response.chunk{stream:true, final:true, duration_ms}` 收口。服务端默认
+  `streaming_interval=2.0s` 太粗（一段 3.7s 只两片、首片 ~1.2s），请求里固定 0.32s（首片
+  ~400-600ms）。策略开关：`policy.Streaming` 对 `mlx_audio` 起默认开
+  （`speechPolicyConfig.Streaming` 是 `*bool`，显式 `false` 仍优先；fake/aliyun 不默认开）。
+  客户端（`useRealtimeVoice.ts` + `voice/streamPlayback.ts`）用 Web Audio
+  `decodeAudioData` + `AudioBufferSourceNode.start(nextStartAt)` 无缝接续，**不能**逐帧 `new Audio`
+  等 `onended`（每 0.32s 会被切出一个可闻空隙）；收口判据在 `streamReadyToFinish`（final + 无在途解码
+  + 全部播完，少一条会吞尾音）。实测（`TestVoiceLiveLatencyTrace`，ASR 之后到首个音频帧）：
+  流式 216-227ms vs 非流式 3153-3519ms。
 - **E2E 的 `HOME` 是临时目录，必须给 Electron 传 `--use-mock-keychain`。** 否则
   `safeStorage.encryptString` 会弹 macOS 钥匙串授权框并同步阻塞主进程，点击/保存永久挂起
   （表现为 Playwright click 超时，而非保存逻辑失败）。
@@ -466,6 +482,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 本地 ASR/TTS（`mlx_audio` provider / Qwen3-0.6B / 音色下拉） | `go test ./voice/asr ./speech/tts ./desktop/bridge -run 'MLXAudio' -count=1`, `cd desktop/app && npm run test:tts-voices && npm run e2e:pet`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioASRLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./desktop/bridge -run TestSpeechMLXAudioLive -count=1 -v`、分段策略/时延 trace：`VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> VOICE_LIVE_REPLY_TEXT=… VOICE_LIVE_FIRST_SEGMENT=8 VOICE_LIVE_MIN_SEGMENT=2 VOICE_LIVE_MAX_SEGMENT=15 VOICE_LIVE_MAX_WAIT_MS=150 VOICE_LIVE_MAX_CONCURRENT=1 go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v`；桌宠端到端（本机 ASR/TTS）：`VOICE_LIVE_TEST=1 VOICE_LIVE_ASR_PROVIDER=mlx_audio VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_MODEL=<目录> VOICE_LIVE_TTS_MODEL=<目录> VOICE_LIVE_LLM_MODEL=<模型> VOICE_LIVE_LLM_BASE_URL=<LLM 端点> ALIYUN_API_KEY=<LLM key> node e2e/verify_desktop_pet_live.mjs` |
 | 桌宠悬浮窗 / 全局实时语音 / 点击说话·静音（`e2e:pet`） | `cd desktop/app && npm run e2e:pet && npm run test:pet-bubble`（真 Electron：168×168 置顶可拖动、点击说话/静音、右键设置、密钥只落 keys.json、无项目会话可启用、隐藏停麦、主窗关闭后仍可说话；`e2e:pet:live` 是 `VOICE_LIVE_TEST=1` opt-in 的真实 ASR/LLM/TTS 验收） |
 | 增量转写 P4（结果侧流式 ASR：ndjson 行解析 / 能力协商 / actor 流式 partial + 端点取消 + 降级 / 最终仍整段 ASR） | `go test ./voice/... -count=1 -race`（`TestMLXAudioStreamTranscribe*`、`TestASRStreamingCapabilityNegotiation`、`TestActorStreamingPartial*`），live（需本机 `mlx_audio.server`）：`VOICE_LIVE_TEST=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioStreamTranscribeLive -count=1 -v` |
+| 段内流式 TTS P3（WAV 分片切流 / `speech.segment.audio` / 渐进投递 / 客户端无缝排播） | `go test ./speech/... ./voice/... -count=1`（`TestMLXAudioTTSStreamUnits`、`TestRuntimeStreamsStandaloneUnitsProgressively`、`TestSegmentPartsDeliveredProgressively`）、`go test ./desktop/bridge -run 'TestMLXAudioDefaultsToStreamingPolicy' -count=1`、`cd desktop/app && npm run test:voice-stream && npm run test:voice`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -count=1 -v` 与 `VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> VOICE_LIVE_REPLY_TEXT=… go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v`（对比 `VOICE_LIVE_STREAMING=0/1` 的 `first_audio_ms` / `audio_frames`） |
 | 零依赖打断模块（`voice/bargein`：能量/频谱/回声门/关键词正则并行融合） | `go test ./voice/bargein/ -count=1 -race`（含 `BenchmarkEngineFeed`） |
 | MCP 服务器名校验 / 工具清单刷新 / 撞名可见 | `go test ./mcp/ -count=1 && go test ./desktop/bridge/ -run 'MCP|Mcp' -count=1` |
 | read_file 窗口（500 行）/ 256 KB 连续预算 / 引擎 per-tool 上限 | `go test ./tools/builtin/ -run 'ReadFile' -count=1 && go test ./tools/ -run 'ResponseLimit|Truncate|Spill' -count=1` |

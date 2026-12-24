@@ -47,6 +47,7 @@
     "test:preview-renderers": "esbuild src/surfaces/preview/renderers-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/preview-renderers.test.cjs --loader:.svg=text --loader:.png=dataurl --loader:.md=text --loader:.css=text --loader:.ttf=dataurl --loader:.woff=dataurl --loader:.woff2=dataurl --loader:.jpg=dataurl --loader:.jpeg=dataurl --loader:.gif=dataurl && node --test /tmp/preview-renderers.test.cjs",
     "test:store": "node scripts/test-store-queue.mjs",
     "test:voice": "node scripts/test-voice-store.mjs",
+    "test:voice-stream": "esbuild src/voice/streamPlayback-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/voice-stream.test.cjs && node --test /tmp/voice-stream.test.cjs",
     "test:voice-echo": "esbuild src/lib/voiceEcho-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/voice-echo.test.cjs && node --test /tmp/voice-echo.test.cjs",
     "test:mic-pcm": "esbuild src/lib/micPcm-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/mic-pcm.test.cjs && node --test /tmp/mic-pcm.test.cjs",
     "e2e:mic-stream": "node e2e/verify_composer_mic_stream.mjs",

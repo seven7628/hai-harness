@@ -47,9 +47,10 @@ import (
 )
 
 type liveLatencyOut struct {
-	mu     sync.Mutex
-	events []voice.ControlEvent
-	audio  int
+	mu           sync.Mutex
+	events       []voice.ControlEvent
+	audio        int
+	firstAudioAt time.Time
 }
 
 func (o *liveLatencyOut) EmitControl(ev voice.ControlEvent) {
@@ -62,6 +63,9 @@ func (o *liveLatencyOut) EmitAudio(frame voice.AudioFrame) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.audio++
+	if o.firstAudioAt.IsZero() {
+		o.firstAudioAt = time.Now()
+	}
 	return nil
 }
 
@@ -688,6 +692,13 @@ func TestVoiceLiveLatencyTrace(t *testing.T) {
 	if v := envInt("VOICE_LIVE_MAX_CONCURRENT"); v > 0 {
 		policy.MaxConcurrent = v
 	}
+	// 段内流式（provider 按片交付）：本机 mlx_audio 默认开；VOICE_LIVE_STREAMING=0/1 可显式关/开。
+	if v := envInt("VOICE_LIVE_STREAMING"); v > 0 {
+		policy.Streaming = true
+	} else if strings.TrimSpace(os.Getenv("VOICE_LIVE_STREAMING")) != "0" &&
+		strings.EqualFold(strings.TrimSpace(os.Getenv("VOICE_LIVE_TTS_PROVIDER")), "mlx_audio") {
+		policy.Streaming = true
+	}
 	silenceMs := envInt("VOICE_LIVE_SILENCE_MS")
 	if silenceMs <= 0 {
 		silenceMs = 500
@@ -906,9 +917,16 @@ func TestVoiceLiveLatencyTrace(t *testing.T) {
 	speechMu.Unlock()
 	t.Logf("live latency: llm=%s reasoning_chars=%d first_reasoning_ms=%d tts_input_gen_ms=%d asr_chars=%d server_total_ms=%d stages=[%s] providers=%v settings=%v",
 		llmMode, reasoningChars, reasoningMs, genTTSMs, len([]rune(finalText)), lat.ServerTotalMs, strings.Join(parts, " "), lat.Providers, lat.Settings)
-	t.Logf("live tts: policy(first=%d min=%d max=%d max_wait_ms=%d concurrent=%d) segments_created=%d synthesizing=%d ready=%d first_ready_ms=%d last_ready_ms=%d task_done_ms=%d",
-		policy.FirstSegmentLength, policy.MinSegmentLength, policy.MaxSegmentLength, policy.MaxWaitDuration.Milliseconds(), policy.MaxConcurrent,
-		segCreated, segSynth, segReady, firstReadyMs, lastReadyMs, taskDoneMs)
+	firstAudioMs := int64(-1)
+	out.mu.Lock()
+	if !out.firstAudioAt.IsZero() {
+		firstAudioMs = out.firstAudioAt.Sub(speechStarted).Milliseconds()
+	}
+	audioFrames := out.audio
+	out.mu.Unlock()
+	t.Logf("live tts: policy(first=%d min=%d max=%d max_wait_ms=%d concurrent=%d streaming=%v) segments_created=%d synthesizing=%d ready=%d first_ready_ms=%d last_ready_ms=%d task_done_ms=%d audio_frames=%d first_audio_ms=%d",
+		policy.FirstSegmentLength, policy.MinSegmentLength, policy.MaxSegmentLength, policy.MaxWaitDuration.Milliseconds(), policy.MaxConcurrent, policy.Streaming,
+		segCreated, segSynth, segReady, firstReadyMs, lastReadyMs, taskDoneMs, audioFrames, firstAudioMs)
 	if len(timeline) > 0 {
 		segs := make([]string, 0, len(timeline))
 		for _, s := range timeline {
