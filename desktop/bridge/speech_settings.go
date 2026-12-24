@@ -96,6 +96,7 @@ type speechSettingsFile struct {
 		Mode        string `json:"mode"`
 		BargeIn     bool   `json:"barge_in"`
 		Endpointing *struct {
+			Vad               string  `json:"vad"`
 			FrameMs           int     `json:"frame_ms"`
 			SpeechStartFrames int     `json:"speech_start_frames"`
 			HangoverMs        int     `json:"hangover_ms"`
@@ -169,6 +170,7 @@ func loadSpeechSettings() (speechSettings, error) {
 	if v.Endpointing != nil {
 		ep := v.Endpointing
 		out.Endpointing = voice.EndpointingConfig{
+			Vad:     strings.TrimSpace(ep.Vad),
 			FrameMs: ep.FrameMs, SpeechStartFrames: ep.SpeechStartFrames,
 			HangoverMs: ep.HangoverMs, SilenceMs: ep.SilenceMs,
 			MinSpeechMs: ep.MinSpeechMs, MaxUtteranceMs: ep.MaxUtteranceMs,

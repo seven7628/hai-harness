@@ -39,11 +39,10 @@ func readWAVPCM16(t *testing.T, path string) ([]byte, int) {
 	return nil, 0
 }
 
-// utteranceSpans 把整段音频喂进 EnergyVAD，返回每个端点的 (startMs, durMs)。
-func utteranceSpans(t *testing.T, pcm []byte, sampleRate int, cfg EndpointingConfig) (spans [][2]int64, speechStarts int) {
+// utteranceSpans 把整段音频喂进一个 VAD，返回每个端点的 (startMs, durMs)。
+func utteranceSpans(t *testing.T, v VAD, pcm []byte) (spans [][2]int64, speechStarts int) {
 	t.Helper()
-	v := NewEnergyVAD(cfg, sampleRate, 1)
-	const frameBytes = 640 // 20ms @16k mono pcm16
+	const frameBytes = 640 // 20ms @16k mono pcm16（与协议帧长一致）
 	for off := 0; off < len(pcm); off += frameBytes {
 		end := off + frameBytes
 		if end > len(pcm) {
@@ -67,11 +66,16 @@ func utteranceSpans(t *testing.T, pcm []byte, sampleRate int, cfg EndpointingCon
 // 350 只剩 10ms 余量（一帧噪声就会切句）。
 //
 // 需要 VOICE_FIXTURE_DIR（或本机 ~/workspace/local-speech/fixtures）存在，否则 skip。
-func TestVADFixtureSilenceAB(t *testing.T) {
+func fixtureDir() string {
 	dir := os.Getenv("VOICE_FIXTURE_DIR")
 	if dir == "" {
 		dir = "/Users/admin/workspace/local-speech/fixtures"
 	}
+	return dir
+}
+
+func TestVADFixtureSilenceAB(t *testing.T) {
+	dir := fixtureDir()
 	if _, err := os.Stat(filepath.Join(dir, "short.wav")); err != nil {
 		t.Skipf("fixtures not available at %s: %v", dir, err)
 	}
@@ -80,16 +84,75 @@ func TestVADFixtureSilenceAB(t *testing.T) {
 		// 尾部补 1.5s 静音：录音文件结尾的静音不足一个端点窗口，不补就不会出 speech_ended。
 		pcm = append(append([]byte(nil), pcm...), make([]byte, 16000*2*3/2)...)
 		for _, silence := range []int{600, 400, 350} {
-			cfg := EndpointingConfig{SilenceMs: silence}.Normalize()
-			spans, starts := utteranceSpans(t, pcm, sr, cfg)
+			cfg := EndpointingConfig{Vad: VadEnergy, SilenceMs: silence}
+			spans, starts := utteranceSpans(t, NewEnergyVAD(cfg, sr, 1), pcm)
 			t.Logf("%s silence_ms=%d -> utterances=%d speech_starts=%d spans=%v", name, silence, len(spans), starts, spans)
 			if silence >= 400 && len(spans) != 1 {
 				t.Errorf("%s silence_ms=%d split the utterance into %d pieces: %v", name, silence, len(spans), spans)
 			}
 		}
 	}
-	// 默认值必须是 400：600 太慢（+200ms 静音等待），350 会被 340ms 句内停顿切句。
-	if got := (EndpointingConfig{}).Normalize().SilenceMs; got != 400 {
-		t.Errorf("default endpointing.silence_ms = %d, want 400", got)
+	// 默认值跟判据走：energy 必须 400（600 太慢，350 会被 340ms 句内停顿切句）；
+	// silero 300（它不在句内停顿处抖动，见 docs/vad-research-2026-12.md §2.6）。
+	if got := (EndpointingConfig{Vad: VadEnergy}).Normalize().SilenceMs; got != 400 {
+		t.Errorf("default energy silence_ms = %d, want 400", got)
 	}
+	if got := (EndpointingConfig{}).Normalize(); got.Vad != VadSilero || got.SilenceMs != 300 {
+		t.Errorf("default endpointing = {%s %d}, want {silero 300}", got.Vad, got.SilenceMs)
+	}
+}
+
+// TestSileroVADFixtureSilence 用同一对真实录音锁 Silero 的静音下限：默认 300ms 不切句
+// （200ms 会切——所以下限就是 300，不能更低）。
+func TestSileroVADFixtureSilence(t *testing.T) {
+	dir := fixtureDir()
+	if _, err := os.Stat(filepath.Join(dir, "short.wav")); err != nil {
+		t.Skipf("fixtures not available at %s: %v", dir, err)
+	}
+	for _, name := range []string{"short.wav", "medium.wav"} {
+		pcm, sr := readWAVPCM16(t, filepath.Join(dir, name))
+		pcm = append(append([]byte(nil), pcm...), make([]byte, 16000*2*3/2)...)
+		for _, tc := range []struct {
+			silence   int
+			wantSplit bool
+		}{{600, false}, {400, false}, {300, false}, {200, true}} {
+			cfg := EndpointingConfig{SilenceMs: tc.silence}
+			spans, starts := utteranceSpans(t, NewVAD(cfg, sr, 1), pcm)
+			t.Logf("silero %s silence_ms=%d -> utterances=%d starts=%d spans=%v", name, tc.silence, len(spans), starts, spans)
+			if tc.wantSplit && len(spans) < 2 {
+				t.Errorf("silero %s silence_ms=%d: want split (below 300ms floor), got %d utterances", name, tc.silence, len(spans))
+			}
+			if !tc.wantSplit && len(spans) != 1 {
+				t.Errorf("silero %s silence_ms=%d split the utterance into %d pieces: %v", name, tc.silence, len(spans), spans)
+			}
+		}
+		// 小音量：-20 dB / -30 dB 的同一句话，Silero 必须仍然整句检出；EnergyVAD
+		// 在 -20 dB 就整句漏检（这正是换判据的原因）。
+		for _, gain := range []float64{0.1, 0.0316} {
+			quiet := scalePCM16(pcm, gain)
+			cfg := EndpointingConfig{SilenceMs: 300}
+			sSpans, _ := utteranceSpans(t, NewVAD(cfg, sr, 1), quiet)
+			eSpans, _ := utteranceSpans(t, NewEnergyVAD(EndpointingConfig{}, sr, 1), quiet)
+			t.Logf("%s gain=%.4f -> silero utterances=%d energy utterances=%d", name, gain, len(sSpans), len(eSpans))
+			if len(sSpans) != 1 {
+				t.Errorf("silero %s gain=%.4f: want 1 utterance, got %d", name, gain, len(sSpans))
+			}
+		}
+	}
+}
+
+// scalePCM16 按增益缩放 PCM16（小音量录音用）。
+func scalePCM16(pcm []byte, gain float64) []byte {
+	out := make([]byte, len(pcm))
+	for i := 0; i+1 < len(pcm); i += 2 {
+		s := int16(binary.LittleEndian.Uint16(pcm[i:]))
+		v := int(float64(s) * gain)
+		if v > 32767 {
+			v = 32767
+		} else if v < -32768 {
+			v = -32768
+		}
+		binary.LittleEndian.PutUint16(out[i:], uint16(int16(v)))
+	}
+	return out
 }

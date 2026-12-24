@@ -304,7 +304,10 @@ func newTestRuntime(t *testing.T, asr ASRProvider, opts ...func(*SessionConfig))
 		Workspace:      "/tmp/ws",
 		AgentSessionID: "sess_1",
 		Mode:           "realtime_voice",
+		// 测试喂的是 440Hz 正弦（pcmFrame），只有能量判据会当语音；Silero 判据的用例
+		// 在 vad_silero_test.go（合成语音 / 噪声）与 vad_fixture_test.go（真实录音）。
 		Endpointing: EndpointingConfig{
+			Vad:     VadEnergy,
 			FrameMs: 20, SpeechStartFrames: 3, MinSpeechMs: 200, SilenceMs: 600,
 			MaxUtteranceMs: 30000, CooldownMs: 0, PrerollMs: 100,
 		},

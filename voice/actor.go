@@ -171,7 +171,7 @@ type Runtime struct {
 	cfg     SessionConfig
 	session *VoiceSession
 	ledger  *InteractionLedger
-	vad     *EnergyVAD
+	vad     VAD
 
 	agent  AgentBridge
 	speech SpeechBridge
@@ -268,7 +268,7 @@ func NewRuntime(cfg SessionConfig, agent AgentBridge, speech SpeechBridge, out O
 			Interrupts:     map[string]*InterruptRecord{},
 		},
 		ledger:            NewLedger(cfg.VoiceSessionID),
-		vad:               NewEnergyVAD(cfg.Endpointing, 16000, 1),
+		vad:               NewVAD(cfg.Endpointing, 16000, 1),
 		agent:             agent,
 		speech:            speech,
 		out:               out,
@@ -681,7 +681,7 @@ func (r *Runtime) onInputStarted(m MsgInputStarted) {
 	r.micIgnoredNotified = false
 	r.resetBargeIn()
 	r.cancelPartialASR()
-	r.vad = NewEnergyVAD(r.cfg.Endpointing, format.SampleRate, format.Channels)
+	r.vad = NewVAD(r.cfg.Endpointing, format.SampleRate, format.Channels)
 	r.emit("voice.input.accepted", map[string]any{"input_id": r.currentInput.ID, "format": format})
 }
 

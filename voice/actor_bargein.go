@@ -191,7 +191,7 @@ func (r *Runtime) triggerBargeIn(dec bargein.Decision) {
 		r.barge.Reset()
 	}
 	format := in.Format.Normalize()
-	r.vad = NewEnergyVAD(r.cfg.Endpointing, format.SampleRate, format.Channels)
+	r.vad = NewVAD(r.cfg.Endpointing, format.SampleRate, format.Channels)
 	r.inputEndpointDone = false
 	if len(preroll) > 0 {
 		for _, ev := range r.vad.Feed(preroll) {

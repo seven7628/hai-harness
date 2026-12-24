@@ -709,6 +709,7 @@ func pruneEmptyDirs(root string) {
 func endpointingPayload(e voice.EndpointingConfig) map[string]any {
 	e = e.Normalize()
 	return map[string]any{
+		"vad":                 e.Vad,
 		"frame_ms":            e.FrameMs,
 		"speech_start_frames": e.SpeechStartFrames,
 		"hangover_ms":         e.HangoverMs,

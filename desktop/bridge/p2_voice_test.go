@@ -179,7 +179,9 @@ func TestP2VoiceTransportWSMockFlow(t *testing.T) {
 	cfg := voice.SessionConfig{
 		VoiceSessionID: "vs_ws", Workspace: "/tmp/ws", AgentSessionID: "sess",
 		Mode: "realtime_voice", InstanceEpoch: host.instanceEpoch,
+		// p2LoudFrames 是正弦，只有能量判据会当语音（默认前端是 Silero）。
 		Endpointing: voice.EndpointingConfig{
+			Vad:     voice.VadEnergy,
 			FrameMs: 20, SpeechStartFrames: 3, MinSpeechMs: 200, SilenceMs: 600,
 			MaxUtteranceMs: 30000, CooldownMs: 0, PrerollMs: 100,
 		},
@@ -635,7 +637,9 @@ func TestP2ObserveVoiceMapping(t *testing.T) {
 	cfg := voice.SessionConfig{
 		VoiceSessionID: "vs_map", Workspace: "/tmp/ws", AgentSessionID: "sess",
 		Mode: "realtime_voice", InstanceEpoch: 1,
+		// p2LoudFrames 是正弦，只有能量判据会当语音（默认前端是 Silero）。
 		Endpointing: voice.EndpointingConfig{
+			Vad:     voice.VadEnergy,
 			FrameMs: 20, SpeechStartFrames: 3, MinSpeechMs: 200, SilenceMs: 600,
 			MaxUtteranceMs: 30000, CooldownMs: 0, PrerollMs: 100,
 		},

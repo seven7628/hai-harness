@@ -264,6 +264,8 @@ export interface VoiceSpeechSettings {
   workspace_id?: string
 }
 export interface VoiceEndpointingSettings {
+  /** 前端判据：silero（默认，16k 单声道）/ energy（RMS 兜底） */
+  vad?: string
   frame_ms?: number
   speech_start_frames?: number
   hangover_ms?: number

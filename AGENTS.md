@@ -382,9 +382,21 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   （i18n `voice.latency.reason.semantic` 已有）。**判据只来自 ASR 自报文本**（本地 Qwen3-ASR 带标点），
   ASR 不吐标点时自然退化成原行为。装配点 `desktop/bridge/voice_commands.go` 的
   `SemanticEndpoint/SemanticCompleteMs/SemanticContinueMs`，判据 `voice/actor_semantic_endpoint_test.go`。
-- **端点静音默认 400ms**（`voice/ports.go` 的 `EndpointingConfig.Normalize`）：600 每轮白等
-  200ms；350 贴着真实录音的句内停顿（fixtures `short.wav` 340ms@500ms、`medium.wav`
-  320ms@4420ms）只剩 10ms 余量，一帧噪声就切句。判据是 `voice/vad_fixture_test.go`
+- **前端 VAD 默认是内嵌 Silero（纯 Go，`voice/vadsilero/`），`EnergyVAD` 只作 fallback。**
+  判据是 Silero 概率 ≥ 0.5（噪声峰值 0.06–0.22）；16 kHz 单声道才走它，别的格式由
+  `voice.NewVAD` 退到能量判据；帧长由判据定（Silero 32 ms = 512 样本，对外协议帧长 20 ms
+  不变，`Feed` 内部重组）。权重是**官方 fp32 ONNX**导出的（`weights_gen.py`，纯标准库），
+  不是 govad 自带那份——govad 的 silero_vad.bin 数值分布明显不同（概率偏低、onset 慢
+  0–200 ms、且它没有 64 样本 context 输入），别把它当「同一模型的半精度」。替换点：
+  `EndpointingConfig.Vad`（`silero` 默认 / `energy`，其它值 Validate 拒绝）；**单测/夹具里
+  用正弦当语音时必须显式 `Vad: voice.VadEnergy`**（Silero 不把 440Hz 正弦当人声）。
+  **barge-in 仍只认关键字**：真实 TTS 回放（RMS 0.06–0.10）Silero 也判语音（p≈0.96），
+  外放回声只能靠回声参考 + 关键字，别因为换了 VAD 就打开融合路。
+- **端点静音默认跟判据走**（`voice/ports.go` 的 `EndpointingConfig.Normalize`）：
+  `energy` 400 ms（600 每轮白等 200 ms；350 贴着真实录音的句内停顿 fixtures `short.wav`
+  340ms@500ms、`medium.wav` 320ms@4420ms，一帧噪声就切句）；`silero` 300 ms（它不在
+  句内停顿处抖动，200 ms 实测会把短句切两段，所以 300 是下限；32 ms 帧 → 有效 320 ms）。
+  判据是 `voice/vad_fixture_test.go` + `voice/vadsilero/vad_test.go` 的黄金概率
   （`VOICE_FIXTURE_DIR` 或本机 `~/workspace/local-speech/fixtures`，缺了 skip）。
 - **实时语音首段策略默认 8/4/150ms**（`speech_settings.go` 的 `toSpeechPolicy`，显式用户
   policy 优先）；`barge_in` 仍固定 false，`voice/bargein` 是纯 Go 零依赖模块，不接入 runtime。
@@ -474,6 +486,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 技能描述 / 技能命中观测 | `cd desktop/app && npm run test:skill-descriptions`（description linter + 黄金基线） 与 `npm run skill:hit-report`（从既有 `tool_run_start`/`user_inputs_consumed` 派生，只读、不新增事件） |
 | Provider 价源 / 端点自报价 | `go test ./desktop/bridge/ -run 'Price|ListModels' && go test ./provider/ -run 'Catalog|Price'` |
 | LLM 超时/重试（客户端类口径：无默认 TTFT 闸、3 次尝试、已产出不重试） | `go test ./agents/ -run 'Retry|Partial|Stall|FirstChunk|Compress' -count=1` |
+| 前端 VAD（内嵌 Silero 推理 / fp32 权重导出 / 黄金概率 / 静音下限 300 / 噪声与低音量） | `go test ./voice/vadsilero/ -count=1 && go test ./voice/ -run 'VAD|Silero|Fixture' -count=1 && go test ./desktop/bridge/ -run 'Voice|Speech|P1|P2' -count=1` |
 | 实时语音 P0 事件/取消契约（`response_id`、`llm_cancelled`、`tool_approval_resolved`、`cancel_*`、`input_ids/turn_id`、chunk `sequence`） | `go test ./events/... ./agents ./session ./tools -run 'P0|ApprovalResolved|Increment|Mapping' -count=1 && go test ./desktop/bridge/ -run 'TestP0' -count=1 && cd desktop/app && npx tsc --noEmit -p tsconfig.json` |
 | 语音播报 P1（text_speech / fake TTS / `voice_event`）与实时语音 P2（voice actor / Ledger / VAD / 本地 WS / PTT / cleanup / metrics） | `go test ./speech/... ./voice/... -count=1 -race && go test ./desktop/bridge/ -run 'TestP1|TestP2|TestVoice|TestSpeech' -count=1`, `cd desktop/app && npm run test:voice && npm run test:store && npm run test:settings-store` |
 | 话筒边说边出字（识别文本直接画在输入框里、不分两层；100ms 节拍 + 本地 350ms / 云端 700ms 节流增量转写、自动跟到最新；停止立刻落草稿、整段转写回来再润色） | `cd desktop/app && npm run test:mic-pcm && npm run test:voice-echo && npm run e2e:mic-stream`（真麦克风采集 + 假 STT：录音中回显且草稿为空） |

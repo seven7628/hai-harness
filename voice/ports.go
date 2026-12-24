@@ -14,21 +14,35 @@ import (
 
 // ─────────────────────────────── config ───────────────────────────────
 
+// 前端判据名（EndpointingConfig.Vad）。
+const (
+	// VadSilero 是默认：内嵌 Silero VNN（16 kHz 单声道；噪声 0 帧误判、小音量不漏检）。
+	VadSilero = "silero"
+	// VadEnergy 是原有 RMS 能量阈值（其他采样率/声道数会强制退到它）。
+	VadEnergy = "energy"
+)
+
 type EndpointingConfig struct {
-	FrameMs           int `json:"frame_ms,omitempty"`
-	SpeechStartFrames int `json:"speech_start_frames,omitempty"`
-	HangoverMs        int `json:"hangover_ms,omitempty"`
-	SilenceMs         int `json:"silence_ms,omitempty"`
-	MinSpeechMs       int `json:"min_speech_ms,omitempty"`
-	MaxUtteranceMs    int `json:"max_utterance_ms,omitempty"`
-	CooldownMs        int `json:"cooldown_ms,omitempty"`
-	PrerollMs         int `json:"preroll_ms,omitempty"`
+	// Vad 选前端判据：""/"silero"（默认）或 "energy"。其它值 Validate 拒绝。
+	// Silero 需要 16 kHz 单声道，别的格式由 NewVAD 退到 energy。
+	Vad               string `json:"vad,omitempty"`
+	FrameMs           int    `json:"frame_ms,omitempty"`
+	SpeechStartFrames int    `json:"speech_start_frames,omitempty"`
+	HangoverMs        int    `json:"hangover_ms,omitempty"`
+	SilenceMs         int    `json:"silence_ms,omitempty"`
+	MinSpeechMs       int    `json:"min_speech_ms,omitempty"`
+	MaxUtteranceMs    int    `json:"max_utterance_ms,omitempty"`
+	CooldownMs        int    `json:"cooldown_ms,omitempty"`
+	PrerollMs         int    `json:"preroll_ms,omitempty"`
 	// EnergyThreshold 是 RMS 阈值（PCM16 归一化到 [-1,1] 后）。0 = 归一化为默认 0.02。
 	EnergyThreshold float64 `json:"energy_threshold,omitempty"`
 	Adaptive        bool    `json:"adaptive,omitempty"`
 }
 
 func (c EndpointingConfig) Normalize() EndpointingConfig {
+	if c.Vad == "" {
+		c.Vad = VadSilero
+	}
 	if c.FrameMs <= 0 {
 		c.FrameMs = 20
 	}
@@ -39,9 +53,16 @@ func (c EndpointingConfig) Normalize() EndpointingConfig {
 		c.HangoverMs = 250
 	}
 	if c.SilenceMs <= 0 {
-		// 400ms：600 让每轮多等 200ms 静音；350 紧贴真实录音的句内停顿
-		// （fixtures/short.wav 340ms、medium.wav 320ms，见 vad_fixture_test.go）。
-		c.SilenceMs = 400
+		// 静音下限取决于判据：
+		//   - energy（RMS）：400ms —— 350 紧贴真实录音的句内停顿（fixtures/short.wav
+		//     340ms、medium.wav 320ms），一帧噪声就会切句；
+		//   - silero：300ms —— 帧长 32ms（有效 320ms），实测句内最长停顿 256ms，
+		//     VAD 判据本身不在停顿处抖动（docs/vad-research-2026-12.md §2.6）。
+		if IsSileroVad(c.Vad) {
+			c.SilenceMs = 300
+		} else {
+			c.SilenceMs = 400
+		}
 	}
 	if c.MinSpeechMs <= 0 {
 		c.MinSpeechMs = 200
@@ -64,7 +85,15 @@ func (c EndpointingConfig) Normalize() EndpointingConfig {
 	return c
 }
 
+// IsSileroVad 报告该配置是否走 Silero 前端（空值 = 默认）。
+func IsSileroVad(vad string) bool { return vad == "" || vad == VadSilero }
+
 func (c EndpointingConfig) Validate() error {
+	switch c.Vad {
+	case "", VadSilero, VadEnergy:
+	default:
+		return fmt.Errorf("endpointing.vad must be %q or %q, got %q", VadSilero, VadEnergy, c.Vad)
+	}
 	if c.FrameMs <= 0 || c.FrameMs > 100 {
 		return fmt.Errorf("endpointing.frame_ms must be 1..100, got %d", c.FrameMs)
 	}
