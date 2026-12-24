@@ -189,12 +189,14 @@ type Runtime struct {
 	partialLastAt      time.Time
 	partialLastText    string
 	// 播报期打断检测（见 actor_bargein.go）。
-	barge             *bargein.Engine
-	bargeBuf          []byte
-	bargeArmedAt      time.Time
-	bargeLastAt       time.Time
-	bargeTranscript   string
-	bargeInFlight     bool
+	barge           *bargein.Engine
+	bargeBuf        []byte
+	bargeArmedAt    time.Time
+	bargeLastAt     time.Time
+	bargeTranscript string
+	bargeInFlight   bool
+	// outputEndedAt 播报结束（正常）的时刻：之后 250ms 的麦克风帧当回声尾巴丢掉。
+	outputEndedAt     time.Time
 	taskToResponse    map[string]string
 	segToChunk        map[string]string
 	taskCompleted     map[string]bool
@@ -666,6 +668,7 @@ func (r *Runtime) onAudioFrame(m MsgAudioFrame) {
 	}
 	// 播报期间：半双工（默认）丢麦；开 barge-in 时只做打断检测，不跑 VAD。
 	if r.outputActive() {
+		r.outputEndedAt = r.now()
 		if !r.session.BargeIn {
 			if !r.micIgnoredNotified {
 				r.micIgnoredNotified = true
@@ -681,6 +684,11 @@ func (r *Runtime) onAudioFrame(m MsgAudioFrame) {
 			return
 		}
 		// 触发了打断：这一帧之后按正常收音处理（outputActive 已经是 false）。
+	} else if !r.outputEndedAt.IsZero() {
+		if r.now().Sub(r.outputEndedAt) < bargeInEchoGrace {
+			return // 播报刚结束的回声尾巴：不喂 VAD
+		}
+		r.outputEndedAt = time.Time{}
 	}
 	r.currentInput.Bytes += len(m.Data)
 	events := r.vad.Feed(m.Data)

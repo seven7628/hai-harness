@@ -107,3 +107,52 @@ func TestActorBargeInIgnoresAssistantEcho(t *testing.T) {
 		t.Fatalf("echo interrupted the response: %+v", lr)
 	}
 }
+
+// 播报正常结束后的 250ms 是回声尾巴：这段时间的麦克风帧不进 VAD（否则外放余音会
+// 起一个 TooShort 的假回合）；超过之后恢复正常收音。
+func TestActorBargeInEchoGraceAfterPlayback(t *testing.T) {
+	asr := newFakeASR("你好。")
+	rt, agent, speech, out, _ := newTestRuntime(t, asr, func(c *SessionConfig) {
+		c.BargeIn = true
+		c.PartialASRInterval = 600 * time.Millisecond
+		c.PartialASRMinAudio = 100 * time.Millisecond
+	})
+	out.waitControl(t, "voice.session.ready", time.Second)
+	_, responseID := setupActiveResponse(t, rt, out, agent, speech)
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: responseID, Text: "好的。"}})
+	sendReadyChunk(t, rt, "task_1", "seg_1", responseID, 1, 1, "好的。", 500)
+	out.waitControl(t, "voice.response.chunk", 2*time.Second)
+	out.waitAudio(t, 1, 2*time.Second)
+	sendTaskCompleted(t, rt, "task_1", responseID, 1, time.Now())
+	_ = rt.Send(MsgPlayback{Progress: PlaybackProgress{ResponseID: responseID, Generation: 1, ChunkID: "seg_1", ChunkSeq: 1, Status: "started", PlaybackEpoch: 1}})
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		lr := s.Ledger.Response(responseID)
+		return lr != nil && lr.Playback == PlaybackPlaying
+	}, 2*time.Second)
+
+	sendInput(t, rt, "in_tail")
+	mark := len(out.eventsSnapshot())
+	for i := 0; i < 20; i++ { // 回声尾巴：结束前 20 帧不该起回合
+		if err := rt.Send(MsgAudioFrame{InputID: "in_tail", Data: loudFrames(1)}); err != nil {
+			t.Fatalf("Send frame: %v", err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	_ = rt.Send(MsgPlayback{Progress: PlaybackProgress{ResponseID: responseID, Generation: 1, ChunkID: "seg_1", ChunkSeq: 1, Status: "completed", PlayedMs: 500, AudioPositionMs: 500, PlaybackEpoch: 1}})
+	for i := 0; i < 5; i++ {
+		_ = rt.Send(MsgAudioFrame{InputID: "in_tail", Data: loudFrames(1)})
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(30 * time.Millisecond)
+	for _, ev := range out.eventsSnapshot()[mark:] {
+		if ev.Type == "voice.speech.started" {
+			t.Fatalf("echo tail started a turn: %+v", ev.Payload)
+		}
+	}
+	time.Sleep(300 * time.Millisecond) // 过了 grace 窗口
+	for i := 0; i < 20; i++ {
+		_ = rt.Send(MsgAudioFrame{InputID: "in_tail", Data: loudFrames(1)})
+		time.Sleep(2 * time.Millisecond)
+	}
+	out.waitControl(t, "voice.speech.started", 2*time.Second)
+}

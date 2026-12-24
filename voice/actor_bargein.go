@@ -26,6 +26,9 @@ const (
 	// bargeInASRInterval 播放期增量转写的节拍：既给关键字检测，也别把本机
 	// mlx_audio.server 打满（它同时还在合成 TTS）。
 	bargeInASRInterval = 800 * time.Millisecond
+	// bargeInEchoGraceMs 播报正常结束后的回声尾巴：这 250ms 的帧不进 VAD，
+	// 否则外放余音会被当成「用户开口」起一个 TooShort 的回合（打断触发的结束不走这里）。
+	bargeInEchoGrace = 250 * time.Millisecond
 )
 
 func (r *Runtime) bargeFormat() AudioFormat {
@@ -183,6 +186,7 @@ func (r *Runtime) triggerBargeIn(dec bargein.Decision) {
 	r.bargeArmedAt = time.Time{}
 	r.bargeInFlight = false
 	r.bargeLastAt = time.Time{}
+	r.outputEndedAt = time.Time{} // 打断不是「正常结束」，别把用户这句话当成回声丢掉
 	if r.barge != nil {
 		r.barge.Reset()
 	}
