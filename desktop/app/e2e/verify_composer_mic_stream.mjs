@@ -194,6 +194,12 @@ try {
   check('录音中已经发出 ≥2 次 STT 请求', callsWhileRecording >= 2, String(callsWhileRecording))
   check('仍然在录音（没被停止）', await page.evaluate(() => window.__probe.recording()))
 
+  console.log('\nT3b 刷新节奏：录音 6s 内至少 6 发（本地 350ms 节流，卡不卡就看这个数）')
+  const t0 = Date.now()
+  await sleep(Math.max(0, 6000 - (Date.now() - t0)))
+  const callsAt6s = await page.evaluate(() => window.__probe.sttCalls())
+  check('6s 录音发出 ≥6 次增量请求（≈0.4s 刷新一次）', callsAt6s >= 6, String(callsAt6s))
+
   console.log('\nT4 超出输入框高度时自动跟到最新（不把新内容藏在折叠线下面）')
   const sc = await page.evaluate(() => window.__probe.scroll())
   check('内容确实超过输入框高度（要测得到滚动）', !!sc && sc.sh > sc.h + 10, JSON.stringify(sc))

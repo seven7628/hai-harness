@@ -1,7 +1,7 @@
 // 输入框语音文本口径单测：钉住「什么时候显示 / 隐去」「话筒增量怎么接在草稿后面」。
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { appendDraftText, composerPreviewOf, voiceEchoOf } from './voiceEcho'
+import { appendDraftText, composerPreviewOf, stabilizeTranscript, voiceEchoOf } from './voiceEcho'
 
 const NO_PET = { text: '', live: false, show: false }
 
@@ -64,4 +64,16 @@ test('话筒优先于桌宠语音文本（同一时间只有一个面）', () =>
   assert.equal(v.live, true)
   const petOnly = composerPreviewOf({ micBase: '', micLive: '', recording: false, petEcho: pet })
   assert.deepEqual(petOnly, pet)
+})
+
+test('不回退：新版本变短时已显示的字不删，追加时原样跟最新', () => {
+  // 正常的追加
+  assert.equal(stabilizeTranscript('你好', '你好世界'), '你好世界')
+  // 一模一样 / 上一版为空
+  assert.equal(stabilizeTranscript('你好', '你好'), '你好')
+  assert.equal(stabilizeTranscript('', '你好'), '你好')
+  // 新版本变短（这一版少吃了一个词）→ 已显示的字留着，不回缩
+  assert.equal(stabilizeTranscript('你好世界', '你好'), '你好世界')
+  // 模型在前面改了词：以新版本为准（硬留旧字会和后面接不上）
+  assert.equal(stabilizeTranscript('你好世界', '尼好世界啊'), '尼好世界啊')
 })

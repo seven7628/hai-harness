@@ -65,3 +65,17 @@ export function composerPreviewOf(input: ComposerPreviewInput): VoiceEchoView {
   if (input.petEcho.show) return input.petEcho
   return { text: '', live: false, show: false }
 }
+
+/**
+ * 增量识别文本的合并：**只挡回退**。
+ *
+ * 每次增量都是把**整段音频重转一遍**，模型偶尔会给出比上一版更短的结果（这一版少吃了一个
+ * 词）。直接整个替换，输入框里的字就会往回缩一下 —— 看着像卡了一下。这里只在「新版本是上一版
+ * 的前缀、而且更短」时保留上一版；其余一律以新版本为准（模型改写前面的词就跟着改，
+ * 硬留着旧字会和后面的内容接不上）。停止时整段转写会把整句重新润色成终稿。
+ */
+export function stabilizeTranscript(prev: string, next: string): string {
+  if (!prev) return next
+  if (next.length < prev.length && prev.startsWith(next)) return prev
+  return next
+}

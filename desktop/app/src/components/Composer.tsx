@@ -33,10 +33,10 @@ import {
 import { getTransport } from '../transport'
 import { useVoiceStore } from '../voice/voiceStore'
 import { VOICE_GLOBAL_SESSION_ID } from '../voice/voiceRpc'
-import { appendDraftText, composerPreviewOf, voiceEchoOf } from '../lib/voiceEcho'
+import { appendDraftText, composerPreviewOf, stabilizeTranscript, voiceEchoOf } from '../lib/voiceEcho'
 import {
-  MIC_PARTIAL_INTERVAL_MS, MIC_SAMPLE_RATE, concatInt16, downmixToInt16, int16Bytes,
-  pcm16ToWav, shouldSendMicPartial,
+  MIC_PARTIAL_INTERVAL_CLOUD_MS, MIC_PARTIAL_INTERVAL_LOCAL_MS, MIC_PARTIAL_TICK_MS,
+  MIC_SAMPLE_RATE, concatInt16, downmixToInt16, int16Bytes, pcm16ToWav, shouldSendMicPartial,
 } from '../lib/micPcm'
 import { sttIsLocalService } from '../lib/sttConfig'
 import { subscribeUI } from '../lib/uiBus'
@@ -537,6 +537,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     inFlight: boolean
     lastAt: number
     lastText: string
+    /** 这一轮的节流间隔（本地 350ms / 云端 700ms，录完不变） */
+    intervalMs: number
   }
   const pcmRef = useRef<PcmCapture | null>(null)
   // 输入框只有一个面：话筒增量（录音中）优先，其次是桌宠实时语音的识别文本，都没有就是草稿。
@@ -570,7 +572,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     const p = pcmRef.current
     if (!p || p.inFlight) return
     const now = Date.now()
-    if (!shouldSendMicPartial({ totalSamples: p.total, lastAt: p.lastAt, inFlight: p.inFlight, now })) return
+    if (!shouldSendMicPartial({ totalSamples: p.total, lastAt: p.lastAt, inFlight: p.inFlight, now, intervalMs: p.intervalMs })) return
     p.inFlight = true
     p.lastAt = now
     try {
@@ -582,8 +584,10 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       const text = (r.text ?? '').trim()
       if (!text || text === p.lastText) return
       p.lastText = text
-      micLiveRef.current = text
-      setMicLive(text)
+      // 已经显示出去的前缀不再被重转结果改写（否则每次刷新都在「跳字」，看着卡）
+      const stable = stabilizeTranscript(micLiveRef.current, text)
+      micLiveRef.current = stable
+      setMicLive(stable)
     } catch {
       /* 增量失败静默：整段转写仍在停止时进行，绝不打断录音 */
     } finally {
@@ -639,6 +643,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       const ratio = ctx.sampleRate / MIC_SAMPLE_RATE
       const capture: PcmCapture = {
         ctx, src, proc, gain, chunks: [], total: 0, inFlight: false, lastAt: 0, lastText: '',
+        intervalMs: sttLocal ? MIC_PARTIAL_INTERVAL_LOCAL_MS : MIC_PARTIAL_INTERVAL_CLOUD_MS,
       }
       proc.onaudioprocess = (ev: AudioProcessingEvent) => {
         const out = downmixToInt16(ev.inputBuffer.getChannelData(0), ratio)
@@ -648,7 +653,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       src.connect(proc)
       proc.connect(gain)
       gain.connect(ctx.destination)
-      capture.timer = setInterval(() => { void sendMicPartial() }, MIC_PARTIAL_INTERVAL_MS)
+      capture.timer = setInterval(() => { void sendMicPartial() }, MIC_PARTIAL_TICK_MS)
       pcmRef.current = capture
       setRecording(true)
     } catch (e) {

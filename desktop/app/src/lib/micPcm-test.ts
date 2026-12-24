@@ -3,7 +3,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  MIC_PARTIAL_INTERVAL_MS,
+  MIC_PARTIAL_INTERVAL_CLOUD_MS,
+  MIC_PARTIAL_INTERVAL_LOCAL_MS,
   MIC_PARTIAL_MIN_MS,
   MIC_SAMPLE_RATE,
   concatInt16,
@@ -65,23 +66,38 @@ test('WAV 头：RIFF/WAVE/fmt/data + 16k 单声道 16bit 字节率', () => {
 
 test('增量转写闸门：太短不发、间隔没到不发、有在途不发', () => {
   const minSamples = Math.ceil((MIC_PARTIAL_MIN_MS * MIC_SAMPLE_RATE) / 1000)
-  // 刚开口：不够 400ms
-  assert.equal(shouldSendMicPartial({ totalSamples: minSamples - 1, lastAt: 0, inFlight: false, now: 1000 }), false)
+  const I = MIC_PARTIAL_INTERVAL_LOCAL_MS
+  // 刚开口：不够最短音频
+  assert.equal(shouldSendMicPartial({ totalSamples: minSamples - 1, lastAt: 0, inFlight: false, now: 1000, intervalMs: I }), false)
   // 够长了、还没发过 → 发
-  assert.equal(shouldSendMicPartial({ totalSamples: minSamples, lastAt: 0, inFlight: false, now: 1000 }), true)
+  assert.equal(shouldSendMicPartial({ totalSamples: minSamples, lastAt: 0, inFlight: false, now: 1000, intervalMs: I }), true)
   // 间隔没到
   assert.equal(
-    shouldSendMicPartial({ totalSamples: minSamples * 3, lastAt: 1000, inFlight: false, now: 1000 + MIC_PARTIAL_INTERVAL_MS - 1 }),
+    shouldSendMicPartial({ totalSamples: minSamples * 3, lastAt: 1000, inFlight: false, now: 1000 + I - 1, intervalMs: I }),
     false,
   )
   // 间隔到了 → 发
   assert.equal(
-    shouldSendMicPartial({ totalSamples: minSamples * 3, lastAt: 1000, inFlight: false, now: 1000 + MIC_PARTIAL_INTERVAL_MS }),
+    shouldSendMicPartial({ totalSamples: minSamples * 3, lastAt: 1000, inFlight: false, now: 1000 + I, intervalMs: I }),
     true,
   )
-  // 上一发还在途：再长也不叠请求
+  // 上一发还在途：再长也不叠请求（本地 ASR 串行，并发只会更慢）
   assert.equal(
-    shouldSendMicPartial({ totalSamples: minSamples * 10, lastAt: 1000, inFlight: true, now: 99_999 }),
+    shouldSendMicPartial({ totalSamples: minSamples * 10, lastAt: 1000, inFlight: true, now: 99_999, intervalMs: I }),
     false,
+  )
+})
+
+test('本地的节流间隔比云端短（本土重传不花钱、要更跟手）', () => {
+  assert.ok(MIC_PARTIAL_INTERVAL_LOCAL_MS < MIC_PARTIAL_INTERVAL_CLOUD_MS)
+  // 本地间隔下，0.45s 音频之后每 0.35s 就能再发一发 → 每秒近 3 次刷新
+  const minSamples = Math.ceil((MIC_PARTIAL_MIN_MS * MIC_SAMPLE_RATE) / 1000)
+  assert.equal(
+    shouldSendMicPartial({ totalSamples: minSamples * 2, lastAt: 0, inFlight: false, now: 1, intervalMs: MIC_PARTIAL_INTERVAL_LOCAL_MS }),
+    true,
+  )
+  assert.equal(
+    shouldSendMicPartial({ totalSamples: minSamples * 2, lastAt: 0, inFlight: false, now: 1, intervalMs: MIC_PARTIAL_INTERVAL_CLOUD_MS }),
+    true,
   )
 })
