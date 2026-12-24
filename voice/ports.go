@@ -98,6 +98,10 @@ type SessionConfig struct {
 	PartialASRInterval time.Duration
 	// PartialASRMinAudio 增量转写的最小音频时长（默认 300ms：更短的重转没有意义）。
 	PartialASRMinAudio time.Duration
+	// PartialASRStreaming 打开结果侧流式增量转写（默认关 = 原有伪流式：每个间隔把快照
+	// 整段重转一次）。开着也仍需 provider 协商通过（能力位 + ASRStreamProvider 接口），
+	// 否则自动退回伪流式；流式失败/超时静默降级，不影响收音与最终文本。
+	PartialASRStreaming bool
 	// SemanticEndpoint 打开语义端点：用增量转写文本的形态（句末标点/语气词 vs 逗号/连接词）
 	// 改写本次端点的静音阈值——说完了提前收，话没说完多等一点（见 endpoint_semantic.go）。
 	// 需要 PartialASRInterval>0 且有 ASR；ASR 不吐标点时自然退化成基础阈值。
@@ -270,6 +274,37 @@ type ASRCapabilities struct {
 	Streaming  bool
 	MaxAudioMs int64
 	Formats    []string
+}
+
+// ASRStreamProvider 是可选能力接口（结果侧流式）：一次请求的音频仍整段送达，
+// 服务端边解码边吐结果，provider 把它累加成**累计文本**逐条回调。
+// 实现方必须同时满足 ASRProvider 并把 Capabilities().Streaming 标为 true ——
+// 调用方只经 ASRStreaming 协商，缺一个都退回整段 Transcribe。
+//
+// 约束：onPartial 必须在 StreamTranscribe 返回前同步回调（同一 goroutine）；
+// 失败时返回错误，已回调的文本不回收；不做整段重试。
+type ASRStreamProvider interface {
+	StreamTranscribe(ctx context.Context, req ASRRequest, onPartial func(ASRPartial)) error
+}
+
+// ASRPartial 是流式回调里的一条结果：Text 是本次请求到目前为止的累计文本
+// （服务端吐的是 token 增量，累加由 provider 负责），Final 表示这是本次请求的最后一条。
+type ASRPartial struct {
+	Text     string
+	Language string
+	Final    bool
+}
+
+// ASRStreaming 是 provider 能力协商的唯一入口：能力位与可选接口两者都要成立。
+func ASRStreaming(p ASRProvider) (ASRStreamProvider, bool) {
+	if p == nil || !p.Capabilities().Streaming {
+		return nil, false
+	}
+	sp, ok := p.(ASRStreamProvider)
+	if !ok {
+		return nil, false
+	}
+	return sp, true
 }
 
 type ASRProvider interface {
