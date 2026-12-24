@@ -282,6 +282,13 @@ export interface VoiceASRSettings {
   base_url?: string
   workspace_id?: string
 }
+// 语音助手专用 LLM（settings.voice.llm）：只作用于全局语音会话（voice.global），
+// 空字段跟随全局 active / 首选模型。语音要低延迟（常关思考），与聊天用强模型诉求不同。
+export interface VoiceLLMSettings {
+  provider?: string
+  model?: string
+  effort?: string
+}
 export interface VoiceSettings {
   enabled?: boolean
   mode?: 'text_only' | 'text_speech' | 'realtime_voice'
@@ -289,6 +296,7 @@ export interface VoiceSettings {
   endpointing?: VoiceEndpointingSettings
   asr?: VoiceASRSettings
   speech?: VoiceSpeechSettings
+  llm?: VoiceLLMSettings
 }
 
 // Session Mesh 会话间通信（docs/SESSION_MESH_COLLABORATION.md）。

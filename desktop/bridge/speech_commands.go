@@ -59,6 +59,8 @@ func (m *manager) dispatchSpeech(c command) bool {
 		host.provider = nil
 		hasKey := host.apiKey != ""
 		host.mu.Unlock()
+		// voice.llm 改动热应用到已装配的全局语音会话（下一次 Run 生效；未装配时下次装配读最新值）。
+		m.applyVoiceLLMConfig()
 		if next.Mode == SpeechModeTextSpeech || next.Mode == SpeechModeRealtimeVoice {
 			if next.Mode == SpeechModeTextSpeech {
 				if _, _, err := host.ensureRuntimeDeps(); err != nil {
@@ -321,6 +323,21 @@ func applySpeechSettingsPayload(cur speechSettings, p map[string]any) (speechSet
 	if out.Endpointing.FrameMs == 0 {
 		out.Endpointing = out.Endpointing.Normalize()
 	}
+	// 语音助手专用 LLM（voice.llm）：provider/model/effort 都是可选的（空 = 跟随全局）。
+	if llm, ok := p["llm"].(map[string]any); ok {
+		if v, ok := llm["provider"].(string); ok {
+			out.LLM.Provider = strings.TrimSpace(v)
+		}
+		if v, ok := llm["model"].(string); ok {
+			out.LLM.Model = strings.TrimSpace(v)
+		}
+		if v, ok := llm["effort"].(string); ok {
+			out.LLM.Effort = strings.TrimSpace(v)
+		}
+		if out.LLM.Effort != "" && !validReasoningEffort(out.LLM.Effort) {
+			return out, fmt.Errorf("voice.llm.effort 非法: %q（可选 none|minimal|low|medium|high|xhigh|max，或留空跟随全局）", out.LLM.Effort)
+		}
+	}
 	return out, nil
 }
 
@@ -402,6 +419,9 @@ func speechSettingsPayload(s speechSettings, hasKey bool) map[string]any {
 		"asr": map[string]any{
 			"provider": s.ASRProvider, "model": s.ASRModel, "streaming": s.ASRStreaming,
 			"base_url": s.ASRBaseURL, "workspace_id": s.ASRWorkspaceID,
+		},
+		"llm": map[string]any{
+			"provider": s.LLM.Provider, "model": s.LLM.Model, "effort": s.LLM.Effort,
 		},
 		"policy": map[string]any{
 			"streaming":               p.Streaming,

@@ -357,6 +357,15 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   `session_id` 为主键解析 store，路径组件过 `session.ValidateSessionID`。
 - **同一时刻只有一个窗口持有全局语音**：`voice:claim-owner` / `release-owner` /
   `owner-lost`；被接管或隐藏时必须停采集、停播放、关 WS 并清 inputId/PCM 缓冲。
+- **语音助手专用 LLM 在 `settings.voice.llm`（provider/model/effort，空字段跟随全局）。**
+  只作用于全局语音会话（`voice.global`）：语音要低延迟（常关思考），与聊天用强模型诉求不同
+  （范式同 `hubLoopOptions`）。装配 `createIn` 一次性解析（`resolveVoiceLLM`）并同时写进
+  `buildLoop` 实参与 `bridgeSession.provider/model` —— 只改 loop 不改 bs 的话 `rebuildLoop`
+  会掉回全局 active；`buildLoop` 内采样默认 / opencode 网关判定也必须按**显式 prov** 取
+  （`samplingDefaultsFor` / `isOpenCodeGatewayFor`），按全局 active 取会把 A 的默认发给 B。
+  配错（provider 已删 / 模型不属于它 / effort 非法）不静默：回退到可用值并发
+  `voice_llm_invalid`（首次装配在 `createIn` 尾部发，改配置经 `applyVoiceLLMConfig` 热应用）；
+  会话级 `switch_effort` 永远优先于 `voice.llm.effort`。
 - **桌宠窗口几何以主进程 `petAnchor`（right/bottom）为准。** 展开/收起只从锚点换算左上角，
   绝不用 `getBounds()` 反推——快速连续切换尺寸时 macOS 的 `setBounds`/`getBounds` 会短暂
   不同步，反推会让宠物图标永久漂移；拖拽时同步更新锚点并落 `pet-window.json`。
@@ -417,6 +426,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 实时语音 P0 事件/取消契约（`response_id`、`llm_cancelled`、`tool_approval_resolved`、`cancel_*`、`input_ids/turn_id`、chunk `sequence`） | `go test ./events/... ./agents ./session ./tools -run 'P0|ApprovalResolved|Increment|Mapping' -count=1 && go test ./desktop/bridge/ -run 'TestP0' -count=1 && cd desktop/app && npx tsc --noEmit -p tsconfig.json` |
 | 语音播报 P1（text_speech / fake TTS / `voice_event`）与实时语音 P2（voice actor / Ledger / VAD / 本地 WS / PTT / cleanup / metrics） | `go test ./speech/... ./voice/... -count=1 -race && go test ./desktop/bridge/ -run 'TestP1|TestP2|TestVoice|TestSpeech' -count=1`, `cd desktop/app && npm run test:voice && npm run test:store && npm run test:settings-store` |
 | 话筒 STT（本机 mlx_audio 分支 / 端点与表单判据 / 设置页本机预设） | `cd desktop/app && npm run test:stt && npm run test:tts-voices && npx tsc --noEmit -p tsconfig.electron.json && npx tsc --noEmit -p tsconfig.json` |
+| 语音助手专用 LLM（`voice.llm` provider/model/effort 与全局语音会话装配/热更新） | `go test ./desktop/bridge -run 'VoiceLLM|GlobalVoice' -count=1`, `cd desktop/app && npm run test:settings-store` |
 | 本地 ASR/TTS（`mlx_audio` provider / Qwen3-0.6B / 音色下拉） | `go test ./voice/asr ./speech/tts ./desktop/bridge -run 'MLXAudio' -count=1`, `cd desktop/app && npm run test:tts-voices && npm run e2e:pet`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioASRLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./desktop/bridge -run TestSpeechMLXAudioLive -count=1 -v`、分段策略/时延 trace：`VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> VOICE_LIVE_REPLY_TEXT=… VOICE_LIVE_FIRST_SEGMENT=8 VOICE_LIVE_MIN_SEGMENT=2 VOICE_LIVE_MAX_SEGMENT=15 VOICE_LIVE_MAX_WAIT_MS=150 VOICE_LIVE_MAX_CONCURRENT=1 go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v`；桌宠端到端（本机 ASR/TTS）：`VOICE_LIVE_TEST=1 VOICE_LIVE_ASR_PROVIDER=mlx_audio VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_MODEL=<目录> VOICE_LIVE_TTS_MODEL=<目录> VOICE_LIVE_LLM_MODEL=<模型> VOICE_LIVE_LLM_BASE_URL=<LLM 端点> ALIYUN_API_KEY=<LLM key> node e2e/verify_desktop_pet_live.mjs` |
 | 桌宠悬浮窗 / 全局实时语音 / 点击说话·静音（`e2e:pet`） | `cd desktop/app && npm run e2e:pet && npm run test:pet-bubble`（真 Electron：168×168 置顶可拖动、点击说话/静音、右键设置、密钥只落 keys.json、无项目会话可启用、隐藏停麦、主窗关闭后仍可说话；`e2e:pet:live` 是 `VOICE_LIVE_TEST=1` opt-in 的真实 ASR/LLM/TTS 验收） |
 | 零依赖打断模块（`voice/bargein`：能量/频谱/回声门/关键词正则并行融合） | `go test ./voice/bargein/ -count=1 -race`（含 `BenchmarkEngineFeed`） |

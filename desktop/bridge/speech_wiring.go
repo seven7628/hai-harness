@@ -172,6 +172,7 @@ func (m *manager) reloadSpeechSettings() {
 	host.provider = nil // 配置可能换 provider/model；新会话按新配置建，旧会话保留旧 provider
 	host.limiter = nil  // global_max_concurrent 变化对新会话生效（旧 limiter 自然排空）
 	host.mu.Unlock()
+	m.applyVoiceLLMConfig() // voice.llm 改动热应用到全局语音会话（reload_settings 路径）
 	if err == nil && (settings.Mode == SpeechModeTextSpeech || settings.Mode == SpeechModeRealtimeVoice) {
 		if settings.Mode == SpeechModeTextSpeech {
 			if _, _, derr := host.ensureRuntimeDeps(); derr == nil {

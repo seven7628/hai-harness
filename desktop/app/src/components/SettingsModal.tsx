@@ -26,6 +26,7 @@ import type { DreamSettingsInput } from '../store/useAppStore'
 import { bridge } from '../lib/bridge'
 import { isLocalSttVendor, isLoopbackBaseUrl } from '../lib/sttConfig'
 import { ASR_PROVIDERS, TTS_PROVIDERS, defaultTtsVoice, isAliyunProvider, isMLXAudioProvider, ttsVoiceLabel, ttsVoiceOptions } from '../lib/ttsVoices'
+import { EFFORT_VALUES, chooseModelOnProviderSwitch, effortChoices, modelsForProvider, providerOptions, unlistedValue } from '../hub/agentModelOptions'
 
 // 左侧导航分组（5 组 14 项：基础 / 模型 / 能力 / 连接 / 数据）。
 // 表驱动而非七段硬编码：新增模块只加一行，分组标题由 label 决定（null = 不显示分组标题）。
@@ -553,6 +554,20 @@ function SpeechSection() {
   const [asrBaseUrl, setAsrBaseUrl] = useState(voice.asr?.base_url ?? '')
   const [asrWorkspaceId, setAsrWorkspaceId] = useState(voice.asr?.workspace_id ?? '')
   const [silenceMs, setSilenceMs] = useState(String(voice.endpointing?.silence_ms ?? 600))
+  // 语音助手专用 LLM（voice.llm）：空 = 跟随全局 active / 首选模型。
+  const [llmProvider, setLlmProvider] = useState(voice.llm?.provider ?? '')
+  const [llmModel, setLlmModel] = useState(voice.llm?.model ?? '')
+  const [llmEffort, setLlmEffort] = useState(voice.llm?.effort ?? '')
+  const providerSettings = useAppStore((s) => s.settings.provider)
+  const fetchedModels = useAppStore((s) => s.fetchedModels)
+  const activeProvider = typeof providerSettings.active === 'string' ? providerSettings.active : ''
+  const llmProviders = providerOptions(providerSettings)
+  const llmProviderIds = llmProviders.map((p) => p.id)
+  const llmModels = modelsForProvider(providerSettings, fetchedModels, llmProvider || activeProvider)
+  const unlistedProvider = unlistedValue(llmProvider, llmProviderIds)
+  const unlistedModel = unlistedValue(llmModel, llmModels)
+  const unlistedLlmEffort = unlistedValue(llmEffort, EFFORT_VALUES)
+  const effChoices = effortChoices()
   const [apiKey, setApiKey] = useState('')
   const [err, setErr] = useState('')
   const [saved, setSaved] = useState('')
@@ -594,6 +609,11 @@ function SpeechSection() {
     setAsrWorkspaceId(voice.asr?.workspace_id ?? '')
     setSilenceMs(String(voice.endpointing?.silence_ms ?? 600))
   }, [voice.asr?.provider, voice.asr?.model, voice.asr?.base_url, voice.asr?.workspace_id, voice.endpointing?.silence_ms])
+  useEffect(() => {
+    setLlmProvider(voice.llm?.provider ?? '')
+    setLlmModel(voice.llm?.model ?? '')
+    setLlmEffort(voice.llm?.effort ?? '')
+  }, [voice.llm?.provider, voice.llm?.model, voice.llm?.effort])
   const latestTask = useVoiceStore((s) => {
     if (!activeSessionId) return undefined
     const sess = s.sessions[activeSessionId]
@@ -634,6 +654,12 @@ function SpeechSection() {
               ...(asrWorkspaceId.trim() ? { workspace_id: asrWorkspaceId.trim() } : {}),
             },
             endpointing: { ...(voice.endpointing ?? {}), silence_ms: silence },
+            llm: {
+              ...(voice.llm ?? {}),
+              provider: llmProvider.trim(),
+              model: llmModel.trim(),
+              effort: llmEffort.trim(),
+            },
           }
         : {}),
       speech: {
@@ -807,6 +833,66 @@ function SpeechSection() {
                 <div className="set-desc">{t('settings.speech.endpointSilence.desc')}</div>
               </div>
               <input className="prov-input" type="number" min={100} max={5000} value={silenceMs} onChange={(e) => setSilenceMs(e.target.value)} />
+            </div>
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.llm')}</div>
+                <div className="set-desc">{t('settings.speech.llm.desc')}</div>
+              </div>
+            </div>
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.llm.provider')}</div>
+                <div className="set-desc">{t('settings.speech.llm.provider.desc')}</div>
+              </div>
+              <Sel
+                className="set-select"
+                value={llmProvider}
+                placeholder={t('settings.speech.llm.followGlobal')}
+                options={[
+                  { value: '', label: t('settings.speech.llm.followGlobal') },
+                  ...(unlistedProvider ? [{ value: unlistedProvider, label: `${unlistedProvider} · ${t('hub.option.unlisted')}`, disabled: true }] : []),
+                  ...llmProviders.map((p) => ({ value: p.id, label: p.label })),
+                ]}
+                onChange={(v) => {
+                  setLlmProvider(v)
+                  const prov = v || activeProvider
+                  setLlmModel((cur) => chooseModelOnProviderSwitch(cur, modelsForProvider(providerSettings, fetchedModels, prov)))
+                }}
+              />
+            </div>
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.llm.model')}</div>
+                <div className="set-desc">{t('settings.speech.llm.model.desc')}</div>
+              </div>
+              <Sel
+                className="set-select"
+                value={llmModel}
+                placeholder={t('settings.speech.llm.modelFollow')}
+                options={[
+                  { value: '', label: t('settings.speech.llm.modelFollow') },
+                  ...(unlistedModel ? [{ value: unlistedModel, label: `${unlistedModel} · ${t('hub.option.unlisted')}`, disabled: true }] : []),
+                  ...llmModels.map((m) => ({ value: m, label: m })),
+                ]}
+                onChange={setLlmModel}
+              />
+            </div>
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.llm.effort')}</div>
+                <div className="set-desc">{t('settings.speech.llm.effort.desc')}</div>
+              </div>
+              <Sel
+                className="set-select"
+                value={llmEffort}
+                options={[
+                  { value: '', label: t('settings.speech.llm.effortDefault') },
+                  ...effChoices.filter((c) => c.value !== '').map((c) => ({ value: c.value, label: c.label })),
+                  ...(unlistedLlmEffort ? [{ value: unlistedLlmEffort, label: `${unlistedLlmEffort} · ${t('hub.option.unlisted')}`, disabled: true }] : []),
+                ]}
+                onChange={setLlmEffort}
+              />
             </div>
           </>
         ) : null}

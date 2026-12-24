@@ -426,6 +426,16 @@ export const SETTINGS_SCHEMA: Record<string, FieldKind> = {
           workspace_id: { t: 'string' },
         },
       },
+      // 语音助手专用 LLM（bridge speech_settings.go 的 voice.llm）：只给全局语音会话用，
+      // 空字段跟随全局 active。白名单不放开 → settingsSet 报 unknown settings key。
+      llm: {
+        t: 'object',
+        fields: {
+          provider: { t: 'string' },
+          model: { t: 'string' },
+          effort: { t: 'string' },
+        },
+      },
     },
   },
   schema_version: { t: 'forbidden' },

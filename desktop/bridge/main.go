@@ -2323,6 +2323,11 @@ type sessionOpts struct {
 	// loop 走 buildHubLoop（L1/L2 提示词、显式 provider），事件回写 DM 索引。
 	// 项目会话保持 nil，装配路径逐字不变。
 	hub *hubSessionSpec
+	// voiceLLM 非 nil = 语音助手专用 LLM（settings.voice.llm，只给全局语音会话用）：
+	// provider/model/effort 显式装配，不读全局 active / preferredModel。
+	// 为什么不能只改调用方传的 effort：buildLoop 的 provider/model 是写死的全局值，
+	// 而 bs.provider/model 又要与 loop 一致（否则 rebuildLoop 掉回全局 active）。
+	voiceLLM *voiceLLMConfig
 }
 
 // createOpts 项目路径入口：先把工作区运行态取出来（必要时装配），再交给 createIn。
@@ -2364,6 +2369,22 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	storedCfg, hasStoredCfg := m.sessionConfigStore.get(wsPath, id)
 	if hasStoredCfg && storedCfg.effort != "" {
 		effort = storedCfg.effort
+	}
+	// 语音助手专用 LLM（opts.voiceLLM = settings.voice.llm，只给全局语音会话）：
+	// provider/model/effort 在这里一次性解析，装配 loop 与 bridgeSession.provider/model
+	// 都用同一组值 —— 否则 rebuildLoop 会按 bs.provider 掉回全局 active。
+	// 配错（provider 已删/模型不属于它/档位非法）不静默：回退到能用的值，并把原因存进
+	// voiceLLMProblems，bs 装配好后发 voice_event error 让用户看见。
+	llmProv, llmModel := m.provCfg.providerName(), m.preferredModel()
+	var voiceLLMProblems []string
+	if opts.voiceLLM != nil {
+		p, md, e, probs := m.resolveVoiceLLM(*opts.voiceLLM, llmProv, llmModel)
+		llmProv, llmModel = p, md
+		voiceLLMProblems = probs
+		// 会话级 switch_effort 优先于 voice.llm.effort（用户对这个会话的直接选择）
+		if e != "" && !(hasStoredCfg && storedCfg.effort != "") {
+			effort = e
+		}
 	}
 	// 会话首次创建前自动恢复「上次已启用」的插件（持久化标记；本进程每工作区一次）。
 	// 未安装/启用失败仅记日志，不阻断会话创建。
@@ -2569,7 +2590,7 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 		skillCaps = skillCapabilitiesFor(m.provCfg, opts.hub.Agent.Provider, opts.hub.Agent.Model, eng)
 		hubEng = eng
 	} else {
-		loop, effortRef, skillCaps, eng = m.buildLoop(ws, id, m.provCfg.providerName(), m.preferredModel(), effort, wd,
+		loop, effortRef, skillCaps, eng = m.buildLoop(ws, id, llmProv, llmModel, effort, wd,
 			func() context.Context { return s.Context() }, reg, qw, sk, profiles["code"], &sandboxReleaseGate{m: m, ws: wsPath, id: id}) // 默认 Persona = code
 	}
 	startupLog("A6.buildLoop", loopStart)
@@ -2635,7 +2656,7 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	}
 	startupLog("A6.NewSession", nsStart)
 	ctx, cancel := context.WithCancel(context.Background())
-	bs = &bridgeSession{m: m, id: id, wd: wd, eng: eng, runtime: ws, s: s, hookDisp: hookDisp, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: m.preferredModel(), provider: m.provCfg.providerName(), persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }}
+	bs = &bridgeSession{m: m, id: id, wd: wd, eng: eng, runtime: ws, s: s, hookDisp: hookDisp, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: llmModel, provider: llmProv, persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }}
 	// hooks 可观测/异步结果出口（bs 已赋值：observer 走 bs.emit，sink 走宿主回注）。
 	m.attachHookRuntime(bs, hookDisp)
 	bs.hubInterrupt = func() { bs.s.Interrupt() }
@@ -2778,6 +2799,11 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 		bs.im = nil
 	} else {
 		bs.im = m.imBridgeRef()
+	}
+	// voice.llm 配错（provider 已删/模型不属于它/档位非法）已回退到可用的值，但必须说出来：
+	// 静默回退会让用户以为配置生效（语音还在用全局强模型/默认档）。
+	for _, p := range voiceLLMProblems {
+		bs.emitVoiceError("voice_llm_invalid", p)
 	}
 	rlStart := time.Now()
 	m.attachSpeech(bs, ws, opts)
@@ -7141,14 +7167,16 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 	// 上下文预算只由压缩（compress_threshold）治理：不再装配滚动瘦身 ——
 	// 改写旧消息会打断前缀缓存，每轮替换的代价远大于省下的 token。
 	// 采样默认（宿主决策 2026-08）：DeepSeek 显式 top_p=0.95 / temperature=1.0；OpenAI 厂商默认
-	if temperature, topP := m.provCfg.samplingDefaults(); temperature != nil {
+	// 按**本会话显式 provider** 取（不是全局 active）：voice.llm 会让语音会话的 provider
+	// 与全局不同，按 active 取会把 A 的采样默认发给 B。
+	if temperature, topP := m.provCfg.samplingDefaultsFor(prov); temperature != nil {
 		opts = append(opts, agents.WithTemperature(*temperature), agents.WithTopP(*topP))
 	}
 	// 推理内容全量回传（宿主决策 2026-08-18）：OpenCode Go 网关对全部思考模型要求
 	// reasoning_content 原样回传（工具调用轮缺失即 400）。autoRetainReasoning 只按
 	// 模型名覆盖 deepseek/kimi/glm/qwen…，对网关未知/边缘模型（如 gpt-5.6-luna）会漏，
 	// 此处按 provider 全量强制回传兜底。
-	if m.provCfg.isOpenCodeGateway() {
+	if m.provCfg.isOpenCodeGatewayFor(prov) {
 		opts = append(opts, agents.WithRetainReasoning(true))
 	}
 	// Project Memory 启动注入（Step 3）。装配期算一次：composeSystemPrompt 每轮

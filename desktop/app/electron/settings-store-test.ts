@@ -1141,3 +1141,20 @@ test('main.ts：迁移在 app 启动、bridge spawn 之前调用，失败只记�
   assert.match(body, /console\.error/)
   assert.ok(body.includes('runSettingsMigration('))
 })
+test('voice.llm（语音助手专用 LLM）白名单可写：三字段落盘，未知子键仍被拒', () => {
+  const raw: JsonObject = {
+    schema_version: 2,
+    voice: { mode: 'realtime_voice', speech: { provider: 'mlx_audio', model: 'x' }, asr: { provider: 'mlx_audio', model: 'y' } },
+  }
+  const ok = applySettingsPatch(raw, { voice: { llm: { provider: 'openai', model: 'gpt-4o', effort: 'none' } } })
+  assert.ok(ok.ok, ok.ok ? '' : ok.error)
+  if (!ok.ok) return
+  // 同段其它字段原样保留（只改 patch 提到的叶子）
+  assert.deepEqual(ok.raw.voice.llm, { provider: 'openai', model: 'gpt-4o', effort: 'none' })
+  assert.equal((ok.raw.voice.speech as JsonObject).provider, 'mlx_audio')
+  assert.ok(explicitPathsOf(ok.raw).includes('voice.llm.effort'))
+
+  const bad = applySettingsPatch({ schema_version: 2 }, { voice: { llm: { temperature: 1 } } })
+  assert.equal(bad.ok, false)
+  if (!bad.ok) assert.match(bad.error, /unknown settings key voice\.llm\.temperature/)
+})

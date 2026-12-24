@@ -927,9 +927,18 @@ func (pc *providerConfig) providerName() string {
 // 缺失即 400 "The reasoning_content in the thinking mode must be passed back to the API"。
 // 因此 buildLoop 对 opencode 网关强制 RetainReasoning=true（覆盖按模型名自动判断）。
 func (pc *providerConfig) isOpenCodeGateway() bool {
+	return pc.isOpenCodeGatewayFor(pc.providerName())
+}
+
+// isOpenCodeGatewayFor 指定 provider 是否走 OpenCode Go 网关（显式 provider 装配用：
+// voice.llm 让语音会话的 provider ≠ 全局 active 时，仍按该会话真正的 provider 判定）。
+func (pc *providerConfig) isOpenCodeGatewayFor(prov string) bool {
 	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	u := strings.ToLower(pc.baseURL[pc.active])
+	if prov == "" {
+		prov = pc.active
+	}
+	u := strings.ToLower(pc.baseURL[prov])
 	return strings.Contains(u, "opencode.ai")
 }
 
@@ -1217,15 +1226,27 @@ func (pc *providerConfig) activeProvider() provider.Provider {
 
 func (pc *providerConfig) defaultModel() string {
 	pc.mu.Lock()
+	active := pc.active
+	pc.mu.Unlock()
+	return pc.defaultModelIn(active)
+}
+
+// defaultModelIn 某 provider 的默认模型（与 defaultModel 同规则，但按显式 provider 解析）。
+// 全局语音会话的 voice.llm 只指定 provider 时用它补齐 model，不读全局 active。
+func (pc *providerConfig) defaultModelIn(prov string) string {
+	pc.mu.Lock()
 	defer pc.mu.Unlock()
-	if pc.active == "deepseek" {
+	if prov == "" {
+		prov = pc.active
+	}
+	if prov == "deepseek" {
 		return "deepseek-v4-flash-vision-exp"
 	}
 	// 其余 provider：取配置模型列表排序首个（与前端 defaultModelFor 一致）
-	if keys := sortedModelKeys(pc.models[pc.active]); len(keys) > 0 {
+	if keys := sortedModelKeys(pc.models[prov]); len(keys) > 0 {
 		return keys[0]
 	}
-	switch pc.active {
+	switch prov {
 	case "openai":
 		return "gpt-4o"
 	case "kimi":

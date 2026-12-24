@@ -41,6 +41,24 @@ type speechPolicyConfig struct {
 	URLPolicy            string `json:"url_policy"`
 }
 
+// voiceLLMConfig 语音助手专用 LLM（settings.voice.llm）：只作用于全局语音会话（voice.global）。
+// 语音对话要低延迟（常关思考），跟聊天用的强模型不是同一个诉求，所以单独一层；
+// 空字段 = 跟随全局（active provider / 最近选的模型 / 低档）。
+type voiceLLMConfig struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Effort   string `json:"effort"`
+}
+
+// validReasoningEffort 思考档位合法值（与 provider.ReasoningEffortLevel 同一集合）。
+func validReasoningEffort(e string) bool {
+	switch e {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		return true
+	}
+	return false
+}
+
 type speechSettings struct {
 	Enabled           bool
 	Mode              string
@@ -53,6 +71,9 @@ type speechSettings struct {
 	StorageSampleRate int
 	StorageChannels   int
 	Policy            speechPolicyConfig
+	// LLM 语音助手专用 Provider+Model+Effort（voice.llm）；全局语音会话装配时用它，
+	// 而不是全局 active / preferredModel。空 = 跟随全局。
+	LLM voiceLLMConfig
 	// DashScope 等真实 provider 的端点/工作空间（非秘密；密钥仍只走宿主内存注入）。
 	TTSBaseURL     string
 	TTSWorkspaceID string
@@ -106,6 +127,11 @@ type speechSettingsFile struct {
 			BaseURL           string             `json:"base_url"`
 			WorkspaceID       string             `json:"workspace_id"`
 		} `json:"speech"`
+		LLM *struct {
+			Provider string `json:"provider"`
+			Model    string `json:"model"`
+			Effort   string `json:"effort"`
+		} `json:"llm"`
 	} `json:"voice"`
 }
 
@@ -175,6 +201,13 @@ func loadSpeechSettings() (speechSettings, error) {
 		out.Policy = sp.Policy
 		out.TTSBaseURL = strings.TrimSpace(sp.BaseURL)
 		out.TTSWorkspaceID = strings.TrimSpace(sp.WorkspaceID)
+	}
+	if v.LLM != nil {
+		out.LLM = voiceLLMConfig{
+			Provider: strings.TrimSpace(v.LLM.Provider),
+			Model:    strings.TrimSpace(v.LLM.Model),
+			Effort:   strings.TrimSpace(v.LLM.Effort),
+		}
 	}
 	return out, nil
 }

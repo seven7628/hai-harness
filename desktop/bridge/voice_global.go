@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/seven7628/hai-harness/mcp"
+	"github.com/seven7628/hai-harness/provider"
 )
 
 const (
@@ -111,11 +113,99 @@ func (m *manager) globalVoiceSession() (*bridgeSession, error) {
 	if existing != nil {
 		return existing, nil
 	}
-	bs, err := m.createIn(ws, voiceGlobalSessionID, "", sessionOpts{})
+	// 语音助手专用 LLM（settings.voice.llm）：显式 provider/model/effort，不读全局 active。
+	// 语音对话要低延迟（常关思考），跟聊天用的强模型不是同一个诉求（范式同 hubLoopOptions）。
+	cfg := m.voiceLLMConfigFor()
+	bs, err := m.createIn(ws, voiceGlobalSessionID, "", sessionOpts{voiceLLM: &cfg})
 	if err != nil {
 		return nil, err
 	}
 	return bs, nil
+}
+
+// voiceLLMConfigFor 读语音助手专用 LLM 配置（voice.llm）：内存热值（speech_config_set）优先，
+// 否则读 settings.json；都没有 = 空（跟随全局）。
+func (m *manager) voiceLLMConfigFor() voiceLLMConfig {
+	if host := m.speechHostIfAny(); host != nil {
+		if s, err := host.snapshotSettings(); err == nil {
+			return s.LLM
+		}
+	}
+	if s, err := loadSpeechSettings(); err == nil {
+		return s.LLM
+	}
+	return voiceLLMConfig{}
+}
+
+// resolveVoiceLLM 把 voice.llm 解析成实际装配用的 provider/model/effort。
+//
+// 空字段跟随全局（globalProv/globalModel）；非法值**不静默忽略** —— 回落到能用的值，
+// 并把原因放进 problems（调用方发 voice_event error，用户能看见是配置没生效而不是「没反应」）。
+func (m *manager) resolveVoiceLLM(cfg voiceLLMConfig, globalProv, globalModel string) (prov, model, effort string, problems []string) {
+	prov, model = globalProv, globalModel
+	p := strings.TrimSpace(cfg.Provider)
+	mm := strings.TrimSpace(cfg.Model)
+	if p != "" {
+		if m.provCfg.providerExists(p) {
+			prov = p
+		} else {
+			problems = append(problems, fmt.Sprintf("voice.llm.provider %q 未配置或已删除，已回退全局 provider %q", p, globalProv))
+			p = ""
+		}
+	}
+	switch {
+	case mm != "" && (m.provCfg.hasModelIn(prov, mm) || m.provCfg.allowUnlistedModel(prov)):
+		model = mm
+	case mm != "" && p == "":
+		// 没钉 provider 却给了不在当前 provider 表里的模型 → 按模型名找归属
+		if owner := m.provCfg.providerForModel(mm); owner != "" {
+			prov, model = owner, mm
+		} else {
+			problems = append(problems, fmt.Sprintf("voice.llm.model %q 不属于 provider %q，已回退全局模型 %q", mm, prov, globalModel))
+		}
+	case mm != "":
+		problems = append(problems, fmt.Sprintf("voice.llm.model %q 不属于 provider %q，已改用该 provider 的默认模型", mm, prov))
+		model = m.provCfg.defaultModelIn(prov)
+	case p != "":
+		// 只钉了 provider：用该 provider 的默认模型（不能把全局模型挂到别的 provider 名下）
+		model = m.provCfg.defaultModelIn(prov)
+	}
+	if e := strings.TrimSpace(cfg.Effort); e != "" {
+		if validReasoningEffort(e) {
+			effort = e
+		} else {
+			problems = append(problems, fmt.Sprintf("voice.llm.effort %q 非法（可选 none|minimal|low|medium|high|xhigh|max），已用默认档位", e))
+		}
+	}
+	return prov, model, effort, problems
+}
+
+// applyVoiceLLMConfig 把 voice.llm 的改动热应用到已装配的全局语音会话（下一次 Run 生效）。
+// 尚未装配时不用管 —— globalVoiceSession 首次装配会读最新配置。
+func (m *manager) applyVoiceLLMConfig() {
+	bs := m.globalVoiceSessionIfExists()
+	if bs == nil {
+		return
+	}
+	cfg := m.voiceLLMConfigFor()
+	prov, model, effort, problems := m.resolveVoiceLLM(cfg, m.provCfg.providerName(), m.preferredModel())
+	// 会话上显式 switch_effort 过的档位优先（那是用户对这个会话的直接选择）
+	if st, ok := m.sessionConfigStore.get(bs.workspace, bs.id); ok && st.effort != "" {
+		effort = st.effort
+	}
+	if effort == "" {
+		effort = string(provider.ReasoningEffortLevelLow)
+	}
+	for _, p := range problems {
+		bs.emitVoiceError("voice_llm_invalid", p)
+	}
+	curProv, curModel, curEffort := bs.modelCfg()
+	if curProv == prov && curModel == model && curEffort == effort {
+		return
+	}
+	bs.editModelCfg(prov, model, effort)
+	bs.setProviderExplicit(true)
+	m.rebuildLoop(bs)
 }
 
 // globalVoiceSessionIfExists 只查已装配的全局语音会话（不创建运行时）。
