@@ -190,7 +190,18 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 		ttl1h = v
 	}
 	oneHourTTL := sendCacheControl && ttl1h
-	system, msgs := translateMessages(messages, req.Model, sendCacheControl, oneHourTTL)
+	// 推理回传（Anthropic 兼容端点）：OpenAI 转译层（new-api 等，brgroup 的
+	// t.100credit.cn 实测）回传的 thinking 块**没有 signature**，而上游 DeepSeek/MiMo
+	// 工具调用轮要求 reasoning 回传（RequiresReasoningContent）。官方 Anthropic 仍必须
+	// 有 signature 才回放；兼容端点 + 需回传模型时放开无签名 thinking 回放。
+	// ShouldRetainReasoning 兜住显式 RetainReasoning=false（用户主动关闭回传）。
+	retainReasoning := p.registry.ShouldRetainReasoning(req.Provider, req.Model, cfg)
+	replayUnsigned := p.compat && retainReasoning && p.registry.RequiresReasoningContent(req.Provider, req.Model)
+	system, msgs := translateMessages(messages, req.Model, translateOptions{
+		cacheControl:   sendCacheControl,
+		oneHourTTL:     oneHourTTL,
+		replayUnsigned: replayUnsigned,
+	})
 	// 对话尾部滚动断点（第三处断点，见 markConversationTail）：没有它，缓存前缀只剩
 	// 「系统提示词 + 工具 schema」，对话增长部分每轮全价。断点合计 ≤3（< 官方 4 上限）。
 	if sendCacheControl {
@@ -252,12 +263,18 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 	//   omitThinking 为 true 时整个 thinking 块不发送（既不 enabled 也不 disabled）。
 	adaptive := p.registry.SupportsAdaptiveThinking(req.Provider, req.Model) ||
 		(p.compat && p.registry.SupportsCompatAdaptiveThinking(req.Provider, req.Model))
+	// 兼容端点还有一个子类：OpenAI 转译层（new-api 等，把上游 DeepSeek/MiMo 的 OpenAI
+	// 协议包装成 Messages API）。它不认识 adaptive、默认也不按我们选的档位思考，但基础
+	// Messages `thinking` 字段可用（brgroup 压缩请求带 disabled 已实测 200）。判据沿用
+	// RequiresReasoningContent（deepseek/mimo 族）；其余兼容端点（智谱 GLM / Kimi /
+	// Copilot 的 Claude 代理）继续省略 thinking，避免未知字段被严格校验 400。
+	compatThinking := p.compat && !adaptive && p.registry.RequiresReasoningContent(req.Provider, req.Model)
 	omitThinking := false
 	if p.compat {
 		if p.registry.ThinkingForceOn(req.Provider, req.Model) {
 			// 强制思考：disabled 会 400 → 不认识 adaptive 的端点省略（省略 = 默认开）
 			omitThinking = !adaptive
-		} else if td.Enabled && !adaptive {
+		} else if td.Enabled && !adaptive && !compatThinking {
 			// 兼容端点开思考且非 adaptive：不发送 budget 形式 → 省略（依赖端点默认）
 			omitThinking = true
 		}
@@ -326,7 +343,17 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req *provider.StreamRequ
 				}
 			}
 			params.Thinking = anthropic.ThinkingConfigParamOfEnabled(budget)
-			params.Thinking.OfEnabled.Display = anthropic.ThinkingConfigEnabledDisplaySummarized
+			if !p.compat {
+				params.Thinking.OfEnabled.Display = anthropic.ThinkingConfigEnabledDisplaySummarized
+			} else if eff := p.registry.MapEffort(req.Provider, req.Model, td.Effort); eff != "" && !td.ToggleOnly {
+				// 兼容端点（OpenAI 转译层）：不发 display（Anthropic 扩展）。档位另走
+				// output_config.effort —— budget_tokens 只能落进厂商粗档（new-api 按阈值
+				// 折成 low/medium/high，表达不了 DeepSeek 的 max）；new-api 把 effort
+				// 透传为上游 reasoning_effort（low/high/max 与模型档位表一致）。
+				params.OutputConfig = anthropic.OutputConfigParam{
+					Effort: anthropic.OutputConfigEffort(eff),
+				}
+			}
 		}
 	}
 

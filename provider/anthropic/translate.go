@@ -11,6 +11,20 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/packages/param"
 )
 
+// translateOptions 翻译层行为开关（Anthropic Messages 请求形状）。
+type translateOptions struct {
+	cacheControl bool // system 缓存断点开关（默认 true）
+	oneHourTTL   bool // 缓存断点 TTL 档位：true = 1h extended TTL，false = 5m 默认
+	// replayUnsigned 是否回放**无 signature** 的 thinking 块（兼容端点）。
+	// Anthropic 官方要求 thinking 带 signature（缺失 400）；但 OpenAI 转译层（new-api 等）
+	// 面向 DeepSeek/MiMo 时回的是无签名 thinking 块，而上游工具调用轮要求 reasoning 回传
+	// （RequiresReasoningContent）。只由调用方在该模型需回传且端点非官方时打开。
+	replayUnsigned bool
+}
+
+// defaultTranslateOptions 旧调用兼容的默认行为：cache_control 开、5m TTL、不回放无签名 thinking。
+func defaultTranslateOptions() translateOptions { return translateOptions{cacheControl: true} }
+
 // translateMessages 把抽象消息翻译为 Anthropic MessageParam。
 // 返回 (system 顶层参数, messages)。
 // 关键差异 vs OpenAI：
@@ -18,23 +32,18 @@ import (
 //     （对齐 pi：system 提示默认加 ephemeral 缓存标记，长对话省 token/降延迟）；
 //     对话开始后出现的 system 消息（运行期提醒）**原位转 user 消息**（见 core.System 分支）
 //   - tool 消息 → user 角色 + tool_result 块
-//   - assistant thinking 回传（有 signature 才回传 —— 决策 #1，对齐 pi）
+//   - assistant thinking 回传：有 signature 才回传（决策 #1，对齐 pi）；兼容端点
+//     （opt.replayUnsigned）允许无 signature 回放（new-api 等转译层不签 thinking）
 //   - 图片：data URL → base64 source；http(s) URL → URL source（Anthropic 支持）
 //   - tool_call id 归一（对齐 pi normalizeToolCallId）：Anthropic 只收
 //     ^[A-Za-z0-9_-]{1,64}$，跨协议会话（responses 450+ 字符含 | 的 id）必须归一。
 //
-// cacheControl：system 缓存断点开关（默认 true = 发；由调用方按 provider/模型决策，
-// 第三方聚合网关（自建反代 / 聚合端点，如某些托管版 DeepSeek）支持 prompt cache 应开启）。
-// 参数可省略（旧调用兼容）：省略 = true（发）；第二个可选参数 = 1h TTL 档位（省略 = 5m）。
-func translateMessages(messages []core.Message, currentModel string, cacheControlOpt ...bool) ([]anthropic.TextBlockParam, []anthropic.MessageParam) {
-	cacheControl := true
-	if len(cacheControlOpt) > 0 {
-		cacheControl = cacheControlOpt[0]
-	}
-	// 第二参：TTL 档位（true = 1h extended TTL；省略 = 5m 默认）。见 cacheControlEphemeral。
-	oneHourTTL := false
-	if len(cacheControlOpt) > 1 {
-		oneHourTTL = cacheControlOpt[1]
+// 参数可省略（旧调用/单测兼容）：省略 = defaultTranslateOptions()（cache_control 开、5m TTL、
+// 不回放无签名 thinking）。
+func translateMessages(messages []core.Message, currentModel string, opts ...translateOptions) ([]anthropic.TextBlockParam, []anthropic.MessageParam) {
+	opt := defaultTranslateOptions()
+	if len(opts) > 0 {
+		opt = opts[0]
 	}
 	var system []anthropic.TextBlockParam
 	var out []anthropic.MessageParam
@@ -95,26 +104,26 @@ func translateMessages(messages []core.Message, currentModel string, cacheContro
 		case core.Assistant:
 			// 原始块回放（interleaved thinking）：Anthropic 兼容端点要求把
 			// response.content 原样回传（MiniMax M4/M3.1：工具调用之间继续思考）。
-			// 只在同模型且每个 thinking 块都有 signature 时使用；否则落回扁平路径
-			//（缺 signature 的 thinking 回传可能被严格端点 400）。
-			if replay, ok := replayAssistantBlocks(m, currentModel, toolCallIDMap); ok {
+			// 签名块沿用「有 signature 才回放」（严格端点缺签名 400）；无签名块仅在
+			// opt.replayUnsigned（兼容端点 + RequiresReasoningContent 模型）时回放，
+			// 否则落回扁平路径。
+			if replay, ok := replayAssistantBlocks(m, currentModel, toolCallIDMap, opt.replayUnsigned); ok {
 				out = append(out, anthropic.NewAssistantMessage(replay...))
 				continue
 			}
 			var blocks []anthropic.ContentBlockParamUnion
 			// thinking 回传：有 signature 且同模型才回传（对齐 pi isSameModel ——
 			// Anthropic signature 模型绑定，跨模型回传旧 signature 会 400）。
+			// 兼容端点（opt.replayUnsigned）无 signature 也回传（上游要 reasoning 续传）。
 			// 消息未记录模型（旧会话/未知）→ 保守回传（signature 存在性近似）。
-			if m.Reasoning != "" && thinkingSignature(m) != "" && (m.Model == "" || m.Model == currentModel) {
-				blocks = append(blocks, anthropic.ContentBlockParamUnion{
-					OfThinking: &anthropic.ThinkingBlockParam{
-						Thinking:  provider.SanitizeSurrogates(m.Reasoning),
-						Signature: thinkingSignature(m),
-					},
-				})
+			sig := thinkingSignature(m)
+			if m.Reasoning != "" && (strings.TrimSpace(sig) != "" || opt.replayUnsigned) && (m.Model == "" || m.Model == currentModel) {
+				blocks = append(blocks, thinkingBlockParam(provider.SanitizeSurrogates(m.Reasoning), sig))
 			}
 			for _, c := range m.Content {
-				if c.Type == core.ContentTypeText {
+				// 空 text 块不发：assistant 消息常带一个占位空 text（content=""），严格端点
+				// 会判「text content blocks must be non-empty」；有工具调用时纯噪声。
+				if c.Type == core.ContentTypeText && c.Content != "" {
 					blocks = append(blocks, anthropic.ContentBlockParamUnion{
 						OfText: &anthropic.TextBlockParam{Text: provider.SanitizeSurrogates(c.Content)},
 					})
@@ -177,8 +186,8 @@ func translateMessages(messages []core.Message, currentModel string, cacheContro
 	}
 	// 系统提示词断点打在**末块**（见 core.System 分支注释）：一个断点即可把整段
 	// system（行为契约 + 产品层 + 工作记忆 + 技能清单 + 交接提醒）纳入同一条缓存前缀。
-	if cacheControl && len(system) > 0 {
-		system[len(system)-1].CacheControl = cacheControlEphemeral(oneHourTTL)
+	if opt.cacheControl && len(system) > 0 {
+		system[len(system)-1].CacheControl = cacheControlEphemeral(opt.oneHourTTL)
 	}
 	return system, out
 }
@@ -421,10 +430,11 @@ func parseDataURL(c core.Content) (string, string) {
 // 返回 ok=false 时调用方走扁平回退（Reasoning + Content + ToolCalls）：
 //   - 旧消息没有 AssistantBlocks；
 //   - 跨模型（signature 模型绑定，回传旧 signature 会 400）；
-//   - 任一 thinking 块缺 signature（严格端点会 400；宁可丢弃思考也不破坏请求）。
+//   - 有 thinking 块缺 signature 且未允许回放无签名 thinking（严格端点会 400；
+//     replayUnsigned=true 的兼容端点按原顺序回放 {type,thinking}，见 thinkingBlockParam）。
 //
 // toolCallIDMap 与扁平路径共用：tool_result 的 tool_use_id 必须与这里归一后的 id 一致。
-func replayAssistantBlocks(m core.Message, currentModel string, toolCallIDMap map[string]string) ([]anthropic.ContentBlockParamUnion, bool) {
+func replayAssistantBlocks(m core.Message, currentModel string, toolCallIDMap map[string]string, replayUnsigned bool) ([]anthropic.ContentBlockParamUnion, bool) {
 	if len(m.AssistantBlocks) == 0 {
 		return nil, false
 	}
@@ -435,15 +445,14 @@ func replayAssistantBlocks(m core.Message, currentModel string, toolCallIDMap ma
 	for _, b := range m.AssistantBlocks {
 		switch b.Type {
 		case "thinking":
-			if strings.TrimSpace(b.Signature) == "" {
+			signed := strings.TrimSpace(b.Signature) != ""
+			if !signed && !replayUnsigned {
 				return nil, false
 			}
-			blocks = append(blocks, anthropic.ContentBlockParamUnion{
-				OfThinking: &anthropic.ThinkingBlockParam{
-					Thinking:  provider.SanitizeSurrogates(b.Text),
-					Signature: b.Signature,
-				},
-			})
+			if !signed && strings.TrimSpace(b.Text) == "" {
+				continue // 空的无签名 thinking：无信息量，跳过
+			}
+			blocks = append(blocks, thinkingBlockParam(provider.SanitizeSurrogates(b.Text), b.Signature))
 		case "text":
 			if b.Text == "" {
 				continue
@@ -476,6 +485,37 @@ func replayAssistantBlocks(m core.Message, currentModel string, toolCallIDMap ma
 // thinkingSignature 从 core.Message 取 thinking signature（core.Message.ReasoningSignature）。
 func thinkingSignature(m core.Message) string {
 	return m.ReasoningSignature
+}
+
+// thinkingBlockParam 组装 assistant 回放用的 thinking 块。
+//   - 有 signature：原样带上（官方 Anthropic 多轮续传/校验必需）；
+//   - 无 signature（兼容端点：new-api 等转译层面向 DeepSeek/MiMo）：只发
+//     {"type":"thinking","thinking":...}，不发空 signature 字段 —— SDK 的
+//     ThinkingBlockParam.Signature 没有 omitempty，直接构造会序列化出 "signature":""。
+//     用 union 级 param.Override 省略，保持与原响应块同形（override 在 struct 级嵌进
+//     MessageParam 的 union 时会被序列化成 base64 串，必须包在 ContentBlockParamUnion 上）。
+func thinkingBlockParam(thinking, signature string) anthropic.ContentBlockParamUnion {
+	if strings.TrimSpace(signature) != "" {
+		return anthropic.ContentBlockParamUnion{
+			OfThinking: &anthropic.ThinkingBlockParam{
+				Thinking:  thinking,
+				Signature: signature,
+			},
+		}
+	}
+	raw, err := json.Marshal(struct {
+		Type     string `json:"type"`
+		Thinking string `json:"thinking"`
+	}{Type: "thinking", Thinking: thinking})
+	if err != nil {
+		// string 序列化不会失败；兜底退回 SDK 结构（带空 signature），不吞块。
+		return anthropic.ContentBlockParamUnion{
+			OfThinking: &anthropic.ThinkingBlockParam{Thinking: thinking},
+		}
+	}
+	// 注意传 json.RawMessage（不是 []byte）：[]byte 会被 shimjson 当字节串编码成 base64。
+	v := param.Override[anthropic.ContentBlockParamUnion](json.RawMessage(raw))
+	return v
 }
 
 // jsonStringToAny 把 tool arguments JSON 字符串解析为 any（Anthropic ToolUseBlockParam.Input）。
