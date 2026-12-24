@@ -194,6 +194,10 @@ func (m *manager) voiceSessionCreateCmd(c command) {
 		// 只影响回显；最终文本仍由整段 ASR 给出（本地 mlx_audio RTF≈0.55，600ms 够它跑完一发）。
 		PartialASRInterval: 600 * time.Millisecond,
 		PartialASRMinAudio: 300 * time.Millisecond,
+		// 语义端点（P2）：增量转写文本说完就提前收（280ms）、没说完多等（600ms）。
+		SemanticEndpoint:   true,
+		SemanticCompleteMs: 280,
+		SemanticContinueMs: 600,
 		MaxInFlightChunks:  4,
 		Mock:               speechProvidersAreMock(settings),
 		Persistence:        true,

@@ -928,9 +928,27 @@ func (r *Runtime) onASRPartial(m MsgASRPartial) {
 		return
 	}
 	r.partialLastText = text
+	r.applySemanticEndpoint(text)
 	r.emit("voice.transcript.partial", map[string]any{
 		"input_id": m.InputID, "turn_id": m.TurnID, "text": text, "final": false,
 	})
+}
+
+// applySemanticEndpoint 用刚拿到的增量转写文本改写本次端点的静音阈值：
+// 说完了（句末标点/语气词）提前收，话没说完（逗号/连接词）多等一点，其余回基础值。
+// 只在说话中（turn 仍在 listening、尚未端点）生效；不提交回合、不发事件。
+func (r *Runtime) applySemanticEndpoint(text string) {
+	if !r.cfg.SemanticEndpoint || r.vad == nil || r.inputEndpointDone {
+		return
+	}
+	switch semanticHintOf(text) {
+	case semanticComplete:
+		r.vad.SetSemanticSilenceMs(r.cfg.SemanticCompleteMs)
+	case semanticContinuing:
+		r.vad.SetSemanticSilenceMs(r.cfg.SemanticContinueMs)
+	default:
+		r.vad.SetSemanticSilenceMs(0)
+	}
 }
 
 func (r *Runtime) onASRResult(m MsgASRResult) {

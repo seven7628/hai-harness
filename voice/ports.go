@@ -94,7 +94,13 @@ type SessionConfig struct {
 	// speech.ended → ASR → voice.transcript.final。
 	PartialASRInterval time.Duration
 	// PartialASRMinAudio 增量转写的最小音频时长（默认 300ms：更短的重转没有意义）。
-	PartialASRMinAudio    time.Duration
+	PartialASRMinAudio time.Duration
+	// SemanticEndpoint 打开语义端点：用增量转写文本的形态（句末标点/语气词 vs 逗号/连接词）
+	// 改写本次端点的静音阈值——说完了提前收，话没说完多等一点（见 endpoint_semantic.go）。
+	// 需要 PartialASRInterval>0 且有 ASR；ASR 不吐标点时自然退化成基础阈值。
+	SemanticEndpoint      bool
+	SemanticCompleteMs    int
+	SemanticContinueMs    int
 	MaxInFlightChunks     int
 	DeliveryCreditTimeout time.Duration
 	Mock                  bool
@@ -126,6 +132,12 @@ func (c SessionConfig) Normalize() SessionConfig {
 	}
 	if c.PartialASRMinAudio <= 0 {
 		c.PartialASRMinAudio = 300 * time.Millisecond
+	}
+	if c.SemanticCompleteMs <= 0 {
+		c.SemanticCompleteMs = 280
+	}
+	if c.SemanticContinueMs <= 0 {
+		c.SemanticContinueMs = 600
 	}
 	if c.MaxInFlightChunks <= 0 {
 		c.MaxInFlightChunks = 4

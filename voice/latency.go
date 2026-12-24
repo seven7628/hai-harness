@@ -266,6 +266,12 @@ func (r *Runtime) ensureLatencyTrack(turn *VoiceTurn) *latencyTrack {
 	tr := r.latency[turn.ID]
 	if tr == nil {
 		tr = newLatencyTrack(turn, r.cfg.Endpointing, r.asrName())
+		if r.cfg.SemanticEndpoint {
+			// 语义端点开着时把三个阈值一并记进 trace（silence_ms 仍是基础值，
+			// 实际生效值看 endpoint_reason=semantic 与 semantic_*_ms）。
+			tr.settings["semantic_complete_ms"] = int64(r.cfg.SemanticCompleteMs)
+			tr.settings["semantic_continue_ms"] = int64(r.cfg.SemanticContinueMs)
+		}
 		r.latency[turn.ID] = tr
 	}
 	return tr

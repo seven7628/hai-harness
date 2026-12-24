@@ -60,6 +60,10 @@ type EnergyVAD struct {
 	cooldownMs int
 	pending    []byte
 	lastReason EndpointReason
+	// baseSilenceMs 是配置里的 silence_ms；semanticSilence 表示当前阈值被语义端点改写过
+	// （说完了提前收 / 没说完多等），此时 endpoint_reason 记 semantic。
+	baseSilenceMs   int
+	semanticSilence bool
 }
 
 func NewEnergyVAD(cfg EndpointingConfig, sampleRate, channels int) *EnergyVAD {
@@ -71,11 +75,12 @@ func NewEnergyVAD(cfg EndpointingConfig, sampleRate, channels int) *EnergyVAD {
 		channels = 1
 	}
 	v := &EnergyVAD{
-		cfg:        cfg,
-		sampleRate: sampleRate,
-		channels:   channels,
-		frameMs:    cfg.FrameMs,
-		noiseFloor: 0.002,
+		cfg:           cfg,
+		sampleRate:    sampleRate,
+		channels:      channels,
+		frameMs:       cfg.FrameMs,
+		noiseFloor:    0.002,
+		baseSilenceMs: cfg.SilenceMs,
 	}
 	return v
 }
@@ -106,6 +111,21 @@ func (v *EnergyVAD) threshold() float64 {
 	}
 	return v.cfg.EnergyThreshold
 }
+
+// SetSemanticSilenceMs 用语义端点提示改写本次端点的静音阈值；ms<=0 回到基础阈值。
+// 只影响当前 VAD 实例（每次 input started 都会新建），不污染配置。
+func (v *EnergyVAD) SetSemanticSilenceMs(ms int) {
+	if ms <= 0 || ms == v.baseSilenceMs {
+		v.cfg.SilenceMs = v.baseSilenceMs
+		v.semanticSilence = false
+		return
+	}
+	v.cfg.SilenceMs = ms
+	v.semanticSilence = true
+}
+
+// SilenceMs 返回当前生效的静音阈值（语义端点改写后是改写值）。
+func (v *EnergyVAD) SilenceMs() int { return v.cfg.SilenceMs }
 
 // Reset clears per-utterance state; call when a new PTT input begins.
 func (v *EnergyVAD) Reset() {
@@ -210,7 +230,11 @@ func (v *EnergyVAD) feedFrame(frame []byte) (VADEvent, bool) {
 				ev.Audio = nil
 				return ev, true
 			}
-			return v.end(EndpointSilence), true
+			reason := EndpointSilence
+			if v.semanticSilence {
+				reason = EndpointSemantic
+			}
+			return v.end(reason), true
 		}
 		return VADEvent{}, false
 	}
