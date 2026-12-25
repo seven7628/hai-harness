@@ -516,9 +516,12 @@ func TestCompressor(t *testing.T) {
 	if comp.compactCalls != 1 {
 		t.Fatalf("want 1 compact call, got %d", comp.compactCalls)
 	}
-	// 压缩后上下文 = 压缩结果 + 压缩继续提醒（maybeCompact 注入 compact reminder）
-	if len(ac.Messages) != 2 {
-		t.Fatalf("context should be compacted to summary + compact reminder, got %d", len(ac.Messages))
+	// 压缩后上下文 = 压缩结果本身（不再追加 Handoff 交接系统提醒：摘要就是唯一交接产物）。
+	if len(ac.Messages) != 1 {
+		t.Fatalf("context should be compacted to summary only (no handoff reminder), got %d", len(ac.Messages))
+	}
+	if txt := messageText(ac.Messages[0]); strings.Contains(txt, "Handoff after compaction") {
+		t.Fatalf("compaction must not inject a handoff system reminder: %s", txt)
 	}
 
 	counts := map[events.EventType]int{}

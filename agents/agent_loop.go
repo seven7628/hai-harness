@@ -114,8 +114,6 @@ type Config struct {
 	// CompactBackoff 自动压缩失败后的退避时长（R3/C3.2；WithCompactBackoff 配置）：
 	// 失败后该窗口内不触发自动压缩。零值 = 不退避。
 	CompactBackoff time.Duration
-	// HandoffReminderAsUser 压缩交接提醒以 user 角色注入（H2，兼容单 system 网关）。
-	HandoffReminderAsUser bool
 	// GoalAlignmentReminderRounds 连续无进展的 LLM 决策轮数；0 = 禁用。
 	// 「进展」不止写文件（见 resetGoalAlignmentAfterSuccessfulWrite 的白名单）。
 	GoalAlignmentReminderRounds int
@@ -272,13 +270,6 @@ func WithPostToolNudgeEnabled() Option {
 // 的失控循环（实测 211k/231k 失控样本）。0 = 不退避（旧行为）。建议 3min。
 func WithCompactBackoff(d time.Duration) Option {
 	return func(c *Config) { c.CompactBackoff = d }
-}
-
-// WithHandoffReminderAsUser 将压缩交接提醒以 user 角色注入（H2/目录 §10.7）：
-// 兼容只接受一条 system 消息的网关（压缩边界一次注入多条 system 时摘要可能被
-// 丢弃或 400）。默认 false = system 角色（语义正确）；纯说明性注记降级 user 无损。
-func WithHandoffReminderAsUser() Option {
-	return func(c *Config) { c.HandoffReminderAsUser = true }
 }
 
 func WithGoalAlignmentReminderRounds(n int) Option {
@@ -549,10 +540,10 @@ type AgentContext struct {
 
 	Usage core.Usage // 累计用量与成本（含压缩调用；Cost 内嵌于 Usage）
 
-	// failures 本 Run 工具失败账本（C5 去重守卫 + C6 压缩交接 [RecentFailures] 的
-	// **共享前置件**）：对**所有** IsError 结果记账（不要求 ToolError 信封 —— bash 与
-	// 散文错误因此才进得来；兜底分类器不写 ToolResult.ToolError 的既有决策未动），
-	// 记录工具名 + 首行摘要 + code（可空）+ 工具轮序号。
+	// failures 本 Run 工具失败账本（C5 去重守卫的前置件）：对**所有** IsError 结果
+	// 记账（不要求 ToolError 信封 —— bash 与散文错误因此才进得来；兜底分类器不写
+	// ToolResult.ToolError 的既有决策未动），记录工具名 + 首行摘要 + code（可空）+
+	// 工具轮序号。
 	// 去重拦截只认「紧邻的上一轮工具轮 + 其间无状态变更」（见 runTools / failureLedger
 	// .blockedIn）——**绝不**因「本 Run 内失败过」永久拦截：go build / go test 的合法
 	// 重跑必须放行（batch1 书面决策）。
@@ -1059,9 +1050,9 @@ type RunOptions struct {
 	// 用户主动 promote（Session.PromoteTask → bridge promote_task）恒可用，不受此影响。
 	AsyncPromoteAfter time.Duration
 
-	// TaskState 后台任务状态渲染回调（S1-B 交接提醒的 [TaskStates] 段来源）：
-	// 压缩成功后注入的 CompactHandoffReminder 里附在途任务状态（id/名称/最后已知状态），
-	// 续跑模型由此知道哪些任务还挂着（未见终态 = running，不得假设完成）。
+	// TaskState 后台任务状态渲染回调（S1-B 压缩输入侧 [TaskStates] 段来源）：
+	// 压缩时附在压缩输入里的在途任务状态（id/名称/最后已知状态），
+	// 摘要由此知道哪些任务还挂着（未见终态 = running，不得假设完成）。
 	// 由 Session 组装时闭包取 Registry().List() 渲染；nil（子 agent 运行等无 Registry
 	// 场景）= 不注入该段。
 	TaskState func() string
@@ -2655,8 +2646,8 @@ func hasUserBody(msgs []core.Message) bool {
 // forced = 强制压缩（命令框架：compact 命令），跳过 ShouldCompact 预估直接压缩；
 // 空历史语义复用（无可压缩 → CompressEnd 带说明，不报错、不中断运行）。
 // 压缩成功后：todo 默认只裁掉已完成条目（PruneDone；未完成项是压缩后的推进锚点，
-// WithTodoResetOnCompact=true 时恢复旧语义：整份快照注入 + Clear + CompactTodoReminder）
-// + 注入统一交接提醒（CompactHandoffReminder，含文件账本/任务状态/裁剪后的 todo 段）。
+// WithTodoResetOnCompact=true 时恢复旧语义：整份快照注入 + Clear + CompactTodoReminder）。
+// 压缩结果（摘要 + TaskAnchorReminder?）就是模型续跑上下文，不再追加 Handoff 系统提醒。
 func (a *AgentLoop) maybeCompact(ac *AgentContext, opts *RunOptions, forced bool) {
 	if a.cfg.Compressor == nil {
 		return
@@ -2682,8 +2673,7 @@ func (a *AgentLoop) maybeCompact(ac *AgentContext, opts *RunOptions, forced bool
 	}
 	// 引擎侧文件账本（S1-B）注入压缩输入（与 PreCompact 同位置）：摘要 LLM 可见
 	// [FileLedger] 权威清单（SummaryPrompt 条款要求照抄），File Context 不再依赖
-	// 模型从工具参数里自行提取。注入串进压缩输入、出压缩输出（输出侧由
-	// CompactHandoffReminder 携带同一清单）。
+	// 模型从工具参数里自行提取。注入串进压缩输入、出压缩输出。
 	if ac.fileLedger != nil {
 		if ledger := ac.fileLedger.render(); ledger != "" {
 			messages = injectPreCompactContext(messages, ledger)
@@ -2786,22 +2776,13 @@ func (a *AgentLoop) maybeCompact(ac *AgentContext, opts *RunOptions, forced bool
 	ac.inputMark = len(ac.Messages) // 压缩替换 Messages：@展开边界重置（摘要无待展开原文）
 	// 压缩边界裁剪已完成待办（2026-11）：todo 是会话级独立状态、压缩不清空它（S1-F），
 	// 但 done 条目压缩后没有信息量——它们已被摘要覆盖，留在清单里只会随会话线性上涨
-	// （实测长会话 60+ 条，UI 面板与 [TodoSnapshot] 都从"当前计划"变成"档案"）。
+	// （实测长会话 60+ 条，UI 面板都从"当前计划"变成"档案"）。
 	// 未完成条目一律保留；依赖已完成条目的 blocked_by 由 PruneDone 摘掉。
-	// 必须在 renderCompactHandoff 之前：交接提醒里的 [TodoSnapshot] 要反映裁剪后的清单，
-	// CompressEnd.Todos 也据此刷新宿主面板（checkpoint 同一快照落盘）。
+	// 在 CompressEnd 之前：CompressEnd.Todos 据此刷新宿主面板（checkpoint 同快照落盘）。
 	if ac.Todo != nil && !a.cfg.TodoResetOnCompact {
 		ac.Todo.PruneDone()
 	}
-	// 压缩后统一交接提醒（S1-B/S1-E，替代单句 CompactContinueReminder 的注入定位）：
-	// 模型看到 [system, 摘要, TaskAnchorReminder?, 近窗?, 最新输入]，提醒它从摘要继续、
-	// 不重启重做；原始任务目标以 TaskAnchorReminder 为权威；文件账本/在途任务状态/
-	// todo 快照附在段尾（任一为空则省略）。H2：兼容单 system 网关时可配 user 角色。
-	handoff := core.NewSystemMessage(a.renderCompactHandoff(ac, opts))
-	if a.cfg.HandoffReminderAsUser {
-		handoff = core.NewUserMessage(core.Content{Type: "text", Content: a.renderCompactHandoff(ac, opts)})
-	}
-	ac.Messages = append(ac.Messages, handoff)
+	// 压缩后不再追加任何 Handoff 系统提醒：摘要本身就是唯一交接产物（2026-12 决定）。
 	// 会话 todo 的默认语义已在上面执行：只裁掉已完成条目（PruneDone），未完成项跨压缩
 	// 保留——todo 是会话级独立状态（Session.State.Todo 持久化、UI 面板数据源），
 	// 压缩没有清空它的技术必要性。向后兼容：WithTodoResetOnCompact(true) 恢复旧语义

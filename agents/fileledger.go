@@ -3,7 +3,6 @@ package agents
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/seven7628/hai-harness/agents/prompt"
 	"github.com/seven7628/hai-harness/core"
 	"strings"
 )
@@ -12,8 +11,7 @@ import (
 //
 // 定位：File Context 的权威数据源——不依赖摘要 LLM 从工具调用参数里"提取"
 // （bash 里写文件、路径缺失、摘要截断丢节都是失真源）。压缩时渲染 [FileLedger]
-// 进压缩输入（摘要 LLM 照抄优先，见 SummaryPrompt 权威段条款）+ 交接提醒
-// （续跑模型拿到引擎级准确清单 + "内容已不在上下文需重读"指示）。
+// 进压缩输入（摘要 LLM 照抄优先，见 SummaryPrompt 权威段条款）。
 //
 // 生命周期：per-Run（AgentContext.fileLedger，RunStream 创建）。压缩成功后**不**
 // reset——账本是元数据（不携带消息下标），不随 Messages 替换失效，
@@ -148,70 +146,27 @@ func readRangeFromArgs(arguments string) []string {
 	return []string{fmt.Sprintf("L%d", args.StartLine)}
 }
 
-// renderCompactHandoff 渲染压缩后统一交接提醒（S1-B/S1-E 提醒层补丁）：
-// CompactHandoffReminderV2 模板 + 引擎侧清单段（[FileLedger] + [TaskStates] +
-// [TodoSnapshot] + [RecentFailures]，任一为空则省略）。V2 文案为 2026-08-25 现行标准
-// （单步继续 / 地图非阅读清单 / todo 权威），V1 常量仅作回滚对照保留。
-func (a *AgentLoop) renderCompactHandoff(ac *AgentContext, opts *RunOptions) string {
-	var seg strings.Builder
-	if ac.fileLedger != nil {
-		if ledger := ac.fileLedger.render(); ledger != "" {
-			seg.WriteString("\n")
-			seg.WriteString(ledger)
-		}
-	}
-	if opts != nil && opts.TaskState != nil {
-		if st := opts.TaskState(); st != "" {
-			seg.WriteString("\n")
-			seg.WriteString(st)
-		}
-	}
-	// 压缩元数据三块双侧注入·输出侧（L3/§10.6）：[TodoSnapshot] 在 [TaskStates] 之后
-	// ——压缩后模型上下文由此获得权威 todo 视图（用 todo_update 推进，不重建）。
-	// TodoResetOnCompact=true 兼容路径由 CompactTodoReminder 携带快照，此处跳过防双份。
-	if !a.cfg.TodoResetOnCompact && ac.Todo != nil {
-		if items := ac.Todo.Items(); len(items) > 0 {
-			seg.WriteString("\n")
-			seg.WriteString("[TodoSnapshot] (authoritative session task list)\n" + ac.Todo.List())
-		}
-	}
-	// 最近失败段（C6/§2.2 剩余项，2026-09-18）：前三段注入里**没有失败信息** ——
-	// 压缩后模型不知道「刚才哪条命令失败了、code 是什么」，于是可能重跑同一条失败命令
-	// 或误判已完成。空账本 = 空串 ⇒ 整段省略（不注入空块）。与 [TodoSnapshot] 无重叠：
-	// 本段只渲染工具失败，todo 状态仍由 todo 两段负责（不重复注入）。
-	if seg2 := ac.failures.render(); seg2 != "" {
-		seg.WriteString("\n")
-		seg.WriteString(seg2)
-	}
-	return fmt.Sprintf(prompt.CompactHandoffReminderV2, seg.String())
-}
-
 // ---------------------------------------------------------------------------
-// 失败账本（C5 去重守卫 + C6 压缩交接 [RecentFailures] 的**共享前置件**，2026-09-18）
+// 失败账本（C5 去重守卫的前置件，2026-09-18）
 // ---------------------------------------------------------------------------
 //
 // 为什么需要它：C5 的旧记录条件（r.IsError && r.ToolError != nil）按构造看不见
-// bash 失败与散文错误（兜底分类器**不**写 ToolResult.ToolError —— 既有决策，未动），
-// 而 C6 需要的「最近失败」在交接路径上根本没有数据源。两者缺的是同一件东西：
-// 一份「本 Run 的工具失败」账本。
+// bash 失败与散文错误（兜底分类器**不**写 ToolResult.ToolError —— 既有决策，未动）：
+// 需要一份「本 Run 的工具失败」账本。
 //
 // 记账范围：**所有** IsError 结果（不要求 ToolError 信封）——工具名 + 首行摘要 +
 // code（可空）+ 工具轮序号；信封可用时额外留 next_action/fix 供 C5 拦截文案用。
 //
 // 生命周期：per-Run（AgentContext.failures，RunStream 创建）。压缩后**不** reset
-// （与 fileLedger 同理：携带的事实不随 Messages 替换失效，正是要在压缩后渲染出来）；
+// （与 fileLedger 同理：携带的事实不随 Messages 替换失效）；
 // 仅由 C5 的清理规则清空——见 clear 与 recordToolOutcomes。
 //
 // 并发：仅 Run 循环内读写（runTools 单 goroutine 顺序调用），无锁需求。
 
-// failureLedgerMaxEntries [RecentFailures] 渲染条数上限（C6：最近 N 条，N ≤ 5）。
-// 失败清单是「别重犯错」的提示，不是日志——超过 5 条只会稀释提示词预算。
-const failureLedgerMaxEntries = 5
-
 // failureDetailMaxRunes 单条失败摘要的字符上限（信封逐字照抄无用，首行足够定位问题）。
 const failureDetailMaxRunes = 200
 
-// toolFailure 一条工具失败记录（C5 去重判定 + C6 交接渲染共用同一份数据）。
+// toolFailure 一条工具失败记录（C5 去重判定与拦截文案共用同一份数据）。
 type toolFailure struct {
 	tool   string // 工具名（渲染与拦截文案用）
 	detail string // 失败结果首行摘要（信封优先 detail: 行）
@@ -230,32 +185,21 @@ func (f toolFailure) retryUnchanged() bool {
 
 // failureLedger per-Run 工具失败账本。
 // entries 按**调用键**（sha256(工具名 \0 参数)，见 toolCallKey）索引：同一失败调用
-// 重复出现只留最新一条（轮次随之刷新），渲染清单因此不会同一行刷屏。
+// 重复出现只留最新一条（轮次随之刷新）。
 type failureLedger struct {
 	entries map[string]toolFailure
-	order   []string // 按最后出现排序（渲染序 = 旧 → 新）
 }
 
 func newFailureLedger() *failureLedger {
 	return &failureLedger{entries: make(map[string]toolFailure)}
 }
 
-// record 记账一次失败调用：写/刷新渲染清单 + 去重索引（同一 entries）。
+// record 记账一次失败调用（同键覆盖，轮次随之刷新）。
 func (l *failureLedger) record(key string, f toolFailure) {
 	if l == nil || key == "" {
 		return
 	}
-	if _, ok := l.entries[key]; ok {
-		// 移出旧位置（末尾追加 = 最后出现排序）
-		for i, k := range l.order {
-			if k == key {
-				l.order = append(l.order[:i], l.order[i+1:]...)
-				break
-			}
-		}
-	}
 	l.entries[key] = f
-	l.order = append(l.order, key)
 }
 
 // clear 清空账本（C5 清理规则：任何状态变更类调用**成功** ⇒ 局面变了 ⇒ 重跑合理）。
@@ -266,7 +210,6 @@ func (l *failureLedger) clear() {
 		return
 	}
 	l.entries = make(map[string]toolFailure)
-	l.order = nil
 }
 
 // blockedIn 判定「该调用在**紧邻的上一轮工具轮**里也失败过」（C5 拦截条件，刻意收窄）。
@@ -287,37 +230,11 @@ func (l *failureLedger) blockedIn(key string, round int) (toolFailure, bool) {
 	return f, true
 }
 
-// render 渲染 [RecentFailures] 段（无失败 = 空串；调用方据此**省略整段**不注入空块）。
-// 段头写成可执行的话：压缩后「重跑刚失败过的同一条命令」是审计里最贵的浪费形态之一。
-func (l *failureLedger) render() string {
-	if l == nil || len(l.entries) == 0 {
-		return ""
-	}
-	order := l.order
-	if len(order) > failureLedgerMaxEntries {
-		order = order[len(order)-failureLedgerMaxEntries:]
-	}
-	var b strings.Builder
-	b.WriteString("[RecentFailures] (recent failing tool calls this run — engine-tracked; do not repeat one unchanged. Change state or arguments first)\n")
-	for _, k := range order {
-		f := l.entries[k]
-		fmt.Fprintf(&b, "- %s", f.tool)
-		if f.code != "" {
-			fmt.Fprintf(&b, " [%s]", f.code)
-		}
-		if f.detail != "" {
-			fmt.Fprintf(&b, ": %s", f.detail)
-		}
-		b.WriteByte('\n')
-	}
-	return strings.TrimSuffix(b.String(), "\n")
-}
-
-// recordToolOutcomes 工具批结果落账（C5/C6 唯一写入口，runTools 批末调用）：
+// recordToolOutcomes 工具批结果落账（C5 唯一写入口，runTools 批末调用）：
 // 先记失败，再按**状态变更**清理。
 //
 // 顺序刻意如此：同一轮里「失败 + 成功写文件」时清理赢 —— 局面已变，该失败不再具备
-// 任何拦截理由；也正因如此，交接段不会渲染已被后续动作取代的失败。
+// 任何拦截理由。
 // 只记 engine 执行过的结果（calls ⊇ results 的反查）：模式/hook 拒绝与守卫自身的
 // 拦截结果**不**记账 —— 否则被拦的调用会刷新自己的轮次，变成「永久拦截」。
 //
@@ -468,8 +385,8 @@ const (
 // 信封是本包**自造**的（Code=repeated_failed_call，字段取现网统一缺省值
 // Changed="false"/Retryable=true/RetryWithSameArguments=false），不是原始信封的转发
 // ——文案与信封必须说同一件事（旧实现转发原信封，文本说 repeated_failed_call、信封
-// 却带着原 code，两者不一致）。原始 code 不丢：它就在上一轮的工具结果里，也进
-// [RecentFailures] 段。next_action/fix 优先用原始信封声明的（工具最懂自己的恢复方式）。
+// 却带着原 code，两者不一致）。原始 code 不丢：它就在上一轮的工具结果里。
+// next_action/fix 优先用原始信封声明的（工具最懂自己的恢复方式）。
 func (f toolFailure) blockedResult(id string) core.ToolResult {
 	next, fix := repeatedCallNextAction, repeatedCallFix
 	if f.envelope != nil {

@@ -21,23 +21,21 @@ func hasCJK(s string) bool {
 // 本表同步移除对应两项——它只做「非空 + 全英文」两条规范断言,不是常量存在性契约;
 // 常量本身的删除依据与核实过程见 docs/PROMPT_CATALOG_CN.md §12。
 var allPrompts = map[string]string{
-	"DefaultSystemPrompt":      DefaultSystemPrompt,
-	"SummaryPrompt":            SummaryPrompt,
-	"SummaryPromptV2":          SummaryPromptV2,
-	"PlanModeHint":             PlanModeHint,
-	"CompactContinueReminder":  CompactContinueReminder,
-	"CompactHandoffReminder":   CompactHandoffReminder,
-	"CompactHandoffReminderV2": CompactHandoffReminderV2,
-	"PendingTasksReminder":     PendingTasksReminder,
-	"TaskAnchorReminder":       TaskAnchorReminder,
-	"CompactTodoReminder":      CompactTodoReminder,
-	"SkillManifestHeader":      SkillManifestHeader,
-	"LoadedSkillHeader":        LoadedSkillHeader,
-	"DesktopCodePromptV2":      DesktopCodePromptV2,
-	"DesktopExploreV2":         DesktopExploreV2,
-	"DesktopWork":              DesktopWork,
-	"FlappyMain":               FlappyMain,
-	"FlappyReview":             FlappyReview,
+	"DefaultSystemPrompt":     DefaultSystemPrompt,
+	"SummaryPrompt":           SummaryPrompt,
+	"SummaryPromptV2":         SummaryPromptV2,
+	"PlanModeHint":            PlanModeHint,
+	"CompactContinueReminder": CompactContinueReminder,
+	"PendingTasksReminder":    PendingTasksReminder,
+	"TaskAnchorReminder":      TaskAnchorReminder,
+	"CompactTodoReminder":     CompactTodoReminder,
+	"SkillManifestHeader":     SkillManifestHeader,
+	"LoadedSkillHeader":       LoadedSkillHeader,
+	"DesktopCodePromptV2":     DesktopCodePromptV2,
+	"DesktopExploreV2":        DesktopExploreV2,
+	"DesktopWork":             DesktopWork,
+	"FlappyMain":              FlappyMain,
+	"FlappyReview":            FlappyReview,
 }
 
 // TestPromptsNonEmpty 全部提示词非空。
@@ -185,20 +183,6 @@ func TestSummaryPromptV2Sections(t *testing.T) {
 	} {
 		if !strings.Contains(SummaryPromptV2, "## "+s) {
 			t.Errorf("SummaryPromptV2 missing section %q", "## "+s)
-		}
-	}
-}
-
-// TestCompactHandoffReminderV2Clauses V2 交接提醒关键条款（目录 §10.3.1）。
-func TestCompactHandoffReminderV2Clauses(t *testing.T) {
-	for _, s := range []string{
-		"Continuation State",                           // 单步继续
-		"do not bulk re-read",                          // 显式禁批量重读
-		"todo_update; do not rebuild it with todo_add", // todo 权威
-		"map, not a reading list",                      // 地图语义
-	} {
-		if !strings.Contains(CompactHandoffReminderV2, s) {
-			t.Errorf("CompactHandoffReminderV2 missing clause %q", s)
 		}
 	}
 }

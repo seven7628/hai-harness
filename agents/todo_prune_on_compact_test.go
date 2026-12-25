@@ -63,7 +63,7 @@ func runCompactWithTodo(t *testing.T, loop *AgentLoop, st *todo.Store) (*AgentCo
 
 // 压缩边界只删已完成待办：未完成项（含被裁掉的依赖）保留，事件里的快照同步变短。
 //
-// 用户口径（2026-11）：长会话反复压缩时 TODO 只增不减，UI 面板与注入的
+// 用户口径（2026-11）：长会话反复压缩时 TODO 只增不减，UI 面板与压缩输入里的
 // [TodoSnapshot] 都从"当前计划"变成"一整份档案"（实测 60+ 条）。done 条目已被
 // 摘要覆盖，压缩后没有信息量，应当移除。
 func TestCompactPrunesDoneTodos(t *testing.T) {
@@ -97,14 +97,13 @@ func TestCompactPrunesDoneTodos(t *testing.T) {
 		t.Fatalf("compress_end.Todos = %+v, want 只剩 %s（宿主面板据此刷新）", ce.Todos, openID)
 	}
 
-	// 交接提醒里的 [TodoSnapshot] 是压缩后模型看到的权威清单：不能含已完成项，
-	// 否则模型会继续围着旧条目打转、清单也白裁。
-	snap := todoSnapshotMessage(t, ac)
-	if strings.Contains(snap, "已完成 A") || strings.Contains(snap, "已完成 C") {
-		t.Fatalf("交接提醒仍含已完成条目：\n%s", snap)
-	}
-	if !strings.Contains(snap, "待办 B") {
-		t.Fatalf("交接提醒丢了未完成条目：\n%s", snap)
+	// 压缩后不再追加 Handoff 交接系统提醒（2026-12）：摘要本身是唯一交接产物，
+	// 模型上下文里不该再出现 "Handoff after compaction" / [TodoSnapshot] 注入块。
+	for _, m := range ac.Messages {
+		txt := messageText(m)
+		if strings.Contains(txt, "Handoff after compaction") || strings.Contains(txt, "[TodoSnapshot]") {
+			t.Fatalf("压缩后不应再注入交接提醒：\n%s", txt)
+		}
 	}
 }
 
@@ -162,18 +161,6 @@ func TestCompactTodoResetStillClearsAll(t *testing.T) {
 	if !strings.Contains(joined, "Session todos were cleared on compaction") {
 		t.Fatalf("兼容路径应注入 CompactTodoReminder：\n%s", joined)
 	}
-}
-
-// todoSnapshotMessage 取压缩后交接提醒里 [TodoSnapshot] 所在的那条消息。
-func todoSnapshotMessage(t *testing.T, ac *AgentContext) string {
-	t.Helper()
-	for _, m := range ac.Messages {
-		if txt := messageText(m); strings.Contains(txt, "[TodoSnapshot]") {
-			return txt
-		}
-	}
-	t.Fatalf("压缩后上下文里没有 [TodoSnapshot]：\n%s", messagesText(ac))
-	return ""
 }
 
 // messagesText 拼出压缩后全部消息的文本（失败信息用）。

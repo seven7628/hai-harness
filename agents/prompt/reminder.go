@@ -12,34 +12,9 @@ const GoalAlignmentReminder = `<system-remind>
 I should check whether my current work still serves the user's requested outcome. If it does, I should ignore this reminder and continue. If it does not, I should refocus on the user's request and choose the next justified action. I must not change files merely to satisfy this reminder.
 </system-remind>`
 
-// 不重启重做。语义对应 base 移除的"对话可能压缩,harness 自动处理"教育,
-// 改为只在真正压缩发生时出现。
-// 用法:agent_loop.maybeCompact 压缩成功后追加为 system 消息(低频,压缩本已断层,
-// 缓存代价可忽略)。
-//
-// 中文释义:"你的对话历史已被压缩成上方的摘要。直接从摘要与最新输入继续;
-// 不要重启或重做已完成的工作。"
-// 注:maybeCompact 现默认注入 CompactHandoffReminder(统一交接提醒,含锚点/文件账本/
-// 任务状态);本常量保留兼容(独立使用或回退场景)。
+// 历史常量：已不再由 maybeCompact 注入（压缩后只保留摘要本身，2026-12 删除 Handoff
+// 系统提醒）；保留常量以免破坏外部引用。
 const CompactContinueReminder = "Your conversation history was compacted into a summary above. Continue naturally from the summary and the most recent input; do not restart or redo work already completed."
-
-// CompactHandoffReminder 压缩后统一交接提醒(S1-B/S1-E 提醒层补丁,替代单句
-// CompactContinueReminder 的注入定位,常量保留兼容)。告诉续跑模型:
-//   - 从摘要继续、不重启重做;
-//   - 原始任务目标已由引擎逐字保留在 TaskAnchorReminder 消息中(如存在),视为权威;
-//   - 文件内容已不在上下文,依赖细节前用 read_file 重读;
-//   - %s = 引擎侧上下文清单段:文件账本 [FileLedger] + 后台任务状态 [TaskStates]
-//     (任一不存在即为空,提醒退化为前三句)。
-//
-// 中文释义:"压缩后交接:对话历史已压缩为上方摘要,从摘要与最近输入继续,不重启
-// 不重做;原始任务目标(如存在)已由引擎逐字保留在上方 TaskAnchorReminder 中,
-// 视为权威;此前读取/修改的文件内容已不在上下文,需要细节时先 read_file 重读。
-// %s 为引擎记录的文件账本与后台任务状态。"
-const CompactHandoffReminder = `<system-reminder>Handoff after compaction:
-- The conversation history was compacted into a summary above. Continue naturally from the summary and the most recent inputs; do not restart or redo work already completed.
-- The original task goal, if present, was preserved verbatim by the engine in the TaskAnchorReminder message above — treat it as authoritative.
-- Tool results and file contents read earlier are no longer in context — re-read files with read_file before relying on details.%s
-</system-reminder>`
 
 // TaskAnchorReminder 压缩后任务锚点注记(S1-A):引擎在压缩时逐字保留首条用户任务
 // 指令(不经过摘要转述),注入摘要之后、近窗/最新输入之前——任务目标不随滚动合并
@@ -64,26 +39,6 @@ const TaskAnchorReminder = `<system-reminder>This session's original task goal �
 // 请调用 todo_add/todo_update 重建):\n<快照>"
 const CompactTodoReminder = `<system-reminder>Session todos were cleared on compaction. Snapshot of the todo list before compaction (recreate with todo_add / todo_update if your plan needs them):
 %s
-</system-reminder>`
-
-// CompactHandoffReminderV2 压缩后统一交接提醒 V2（2026-08-24 压缩优化方案，
-// 标准：docs/PROMPT_CATALOG_CN.md §10.3.1；依据：方案文档 §6 H1）。
-// 与 V1（CompactHandoffReminder）并存用于 A/B 对比与回滚；接线（maybeCompact 按
-// SW2 选用）在第三批。
-//
-// 相对 V1 的核心变化：
-//   - 单步继续：指向摘要 Continuation State 的单一下一步（弱模型唯一锚点）；
-//   - 显式禁止批量重读（V1 的 "re-read before relying on details" 无范围限定，
-//     是压缩后批量重读的直接触发点之一）；
-//   - todo 快照权威：todo_update 推进而非 todo_add 重建（治压缩后清单漂移）；
-//   - [FileLedger] 地图语义 + 即用即读 + 定位手段（targeted range / grep）。
-//
-// %s = 引擎侧清单段（[FileLedger] + [TaskStates] + [TodoSnapshot]，空段省略）。
-const CompactHandoffReminderV2 = `<system-reminder>Handoff after compaction:
-- Continue with the single next action from "Continuation State" in the summary above; do not restart, do not redo completed work, and do not bulk re-read.
-- The original task goal, if present, was preserved verbatim by the engine in the TaskAnchorReminder message above — treat it as authoritative.
-- The todo snapshot below, if present, is the authoritative session task list — completed items were removed at compaction; advance the remaining items with todo_update; do not rebuild it with todo_add.
-- Files read earlier are no longer in context. The [FileLedger] below is a map, not a reading list: re-read just-in-time, only the files the current next action needs (prefer targeted read_file ranges or grep).%s
 </system-reminder>`
 
 // PendingTasksReminder stop 检查点在途任务提醒（2026-08-24 增补，
