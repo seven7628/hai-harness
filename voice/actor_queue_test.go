@@ -92,6 +92,62 @@ func TestQueuedTurnSubmitWaitsForPreviousRun(t *testing.T) {
 	}
 }
 
+// 连续听（B0）：思考中按停止键只能打断在跑的轮（turn1），不能打断排队未提交的
+// 新一轮（turn2 → Interrupted 且永远没有 run 结束 → submitBlocked 永久卡死）；
+// 旧 run 收尾后排队轮必须立刻提交（turn.completed 在打断时已发过也不能漏 flush）。
+func TestStopDuringThinkingInterruptsRunningTurnNotQueued(t *testing.T) {
+	agent := &seqAgent{}
+	speech := &fakeSpeech{}
+	out := &fakeOut{}
+	store := &fakeStore{}
+	cfg := SessionConfig{
+		VoiceSessionID: "vs_stopq", Workspace: "/tmp/ws", AgentSessionID: "sess_stopq", Mode: "realtime_voice",
+		Endpointing:   EndpointingConfig{Vad: VadEnergy, FrameMs: 20, SpeechStartFrames: 3, MinSpeechMs: 120, SilenceMs: 600, MaxUtteranceMs: 30000, CooldownMs: 0, PrerollMs: 100},
+		InstanceEpoch: 2, SealWindow: 50 * time.Millisecond, ASRTimeout: 2 * time.Second,
+	}
+	rt, err := NewRuntime(cfg, agent, speech, out, store, newFakeASR("你好。"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+	out.waitControl(t, "voice.session.ready", time.Second)
+
+	sendSpeechAndStop(t, rt, "in_s1", 15)
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return len(s.Turns) >= 1 && s.Turns[0].Status == TurnProcessing && s.Turns[0].AgentRunID == "run_1"
+	}, 2*time.Second)
+	firstID := func() string {
+		snap, _ := rt.Snapshot(context.Background())
+		return snap.Turns[0].ID
+	}()
+	sendSpeechAndStop(t, rt, "in_s2", 15)
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return len(s.Turns) >= 2 && s.Turns[1].Status == TurnCommitted
+	}, 2*time.Second)
+	if got := agent.submitCount(); got != 1 {
+		t.Fatalf("queued turn submitted early: submits=%d", got)
+	}
+	// 思考中（还没有任何 response）按停止。
+	if err := rt.Send(MsgStop{Reason: InterruptUserStop}); err != nil {
+		t.Fatal(err)
+	}
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return len(s.Turns) >= 2 && s.Turns[0].Status == TurnInterrupted && s.Turns[1].Status == TurnCommitted
+	}, 2*time.Second)
+	// 旧 run 收尾 → 排队轮必须提交（run_2 绑定到 turn2）。
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentRunEndedEv, TurnID: firstID, RunID: "run_1", Status: "aborted", CancelReason: "user_stop"}})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap, _ := rt.Snapshot(context.Background())
+		if agent.submitCount() == 2 && len(snap.Turns) >= 2 && snap.Turns[1].AgentRunID == "run_2" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	snap, _ := rt.Snapshot(context.Background())
+	t.Fatalf("queued turn not submitted after interrupted run ended: submits=%d turns=%s", agent.submitCount(), turnStatuses(snap))
+}
+
 // blockingASR 第一次 Transcribe 阻塞到 release 关闭（模拟 ASR 在途），之后立即返回。
 type blockingASR struct {
 	release chan struct{}

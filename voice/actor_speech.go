@@ -1014,6 +1014,12 @@ func (r *Runtime) maybeEndResponse(resp *VoiceResponse) {
 	if reason == "" {
 		return
 	}
+	// 正常播报结束记下时刻：之后 250ms 的回声尾巴（onAudioFrame）与 2s 内归属门
+	// echo 判定（gateTranscript OutputEndedAt）都以它为准。不能只在「播报期收到
+	// 麦克风帧」时记（半双工本来就没帧），也不能在 250ms 后清掉（2s 窗就废了）。
+	if reason == string(PlaybackCompleted) && resp.Interrupt == nil {
+		r.outputEndedAt = r.now()
+	}
 	r.stopPlaybackTimer(resp.ID)
 	r.responseEnded[resp.ID] = true
 	payload := map[string]any{
@@ -1215,10 +1221,12 @@ func (r *Runtime) interruptActive(reason InterruptReason) {
 	resp := r.session.Responses[r.session.ActiveResponseID]
 	if resp == nil {
 		// Stop before any response started (agent is still thinking): cancel the
-		// latest processing turn so the stop button is not a no-op.
+		// latest processing turn so the stop button is not a no-op. 排队未提交的轮
+		//（pendingSubmits / pendingReports）不在此列 —— 它没有 agent run，打断它
+		// 既停不了当前生成，还会让 submitBlocked 永远等一个不会结束的 run。
 		for i := len(r.session.TurnOrder) - 1; i >= 0; i-- {
 			turn := r.session.Turns[r.session.TurnOrder[i]]
-			if turn == nil || turn.Terminal() {
+			if turn == nil || turn.Terminal() || r.isQueuedTurn(turn.ID) {
 				continue
 			}
 			if turn.Status == TurnProcessing || turn.Status == TurnCommitted {
@@ -1237,8 +1245,23 @@ func (r *Runtime) interruptActive(reason InterruptReason) {
 				r.cancelAgentRun(turn, reason)
 				r.sendTurnCompleted(turn)
 				r.persist("turn", turn)
-				break
+				return
 			}
+		}
+		// 没有在跑的轮次、只剩排队未提交的用户轮：取消最新一条排队轮（从未提交 →
+		// 记 runEnded，submitBlocked 不会等一个不会来的 run）。
+		for i := len(r.pendingSubmits) - 1; i >= 0; i-- {
+			id := r.pendingSubmits[i].turnID
+			turn := r.session.Turns[id]
+			if turn == nil || turn.Terminal() {
+				r.pendingSubmits = append(r.pendingSubmits[:i], r.pendingSubmits[i+1:]...)
+				continue
+			}
+			r.pendingSubmits = append(r.pendingSubmits[:i], r.pendingSubmits[i+1:]...)
+			r.turnRunEnded[id] = true
+			r.cancelTurn(turn, string(reason))
+			r.flushPendingSubmits()
+			break
 		}
 		return
 	}

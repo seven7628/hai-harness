@@ -126,6 +126,66 @@ func TestBackgroundReportSubmitFailureSurfaces(t *testing.T) {
 	}
 }
 
+// 会话忙（SubmitQueueFull）是瞬态：后台汇报重试提交，不丢结果、不重发 turn.started。
+func TestBackgroundReportRetriesWhileSessionBusy(t *testing.T) {
+	rt, agent, _, out, _ := newTestRuntime(t, newFakeASR("x"))
+	agent.reportResFn = func(call int, _ SubmitBackgroundReportRequest) (SubmitTurnResult, error) {
+		if call == 1 {
+			return SubmitTurnResult{Status: SubmitQueueFull, Error: "session busy"}, nil
+		}
+		return SubmitTurnResult{Status: SubmitAccepted, RunID: "run_bg_retry"}, nil
+	}
+	out.waitControl(t, "voice.session.ready", time.Second)
+	if err := rt.Send(MsgBackgroundReport{
+		TurnID: "turn_report_retry", TaskID: "task_retry", Name: "后台任务", Result: "ok", Status: "completed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for len(agent.reportsSnapshot()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := len(agent.reportsSnapshot()); got != 2 {
+		t.Fatalf("report submit attempts = %d, want 2 (busy must retry, not drop)", got)
+	}
+	starts := 0
+	for _, ev := range out.eventsSnapshot() {
+		if ev.Type == "voice.turn.started" {
+			starts++
+		}
+	}
+	if starts != 1 {
+		t.Fatalf("voice.turn.started emitted %d times during retry, want 1", starts)
+	}
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return len(s.Turns) == 1 && s.Turns[0].AgentRunID == "run_bg_retry"
+	}, 2*time.Second)
+}
+
+// 会话持久忙 → 重试用尽后失败必须可见：voice.turn.failed + voice.background.task dropped。
+func TestBackgroundReportQueueFullExhaustedFailsVisibly(t *testing.T) {
+	rt, agent, _, out, _ := newTestRuntime(t, newFakeASR("x"))
+	agent.reportResFn = func(_ int, _ SubmitBackgroundReportRequest) (SubmitTurnResult, error) {
+		return SubmitTurnResult{Status: SubmitQueueFull, Error: "session busy"}, nil
+	}
+	out.waitControl(t, "voice.session.ready", time.Second)
+	if err := rt.Send(MsgBackgroundReport{
+		TurnID: "turn_report_busy", TaskID: "task_busy", Name: "忙任务", Result: "r", Status: "completed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = out.waitControl(t, "voice.turn.failed", 4*time.Second)
+	var dropped map[string]any
+	for _, ev := range out.eventsSnapshot() {
+		if ev.Type == "voice.background.task" && ev.Payload["phase"] == "dropped" {
+			dropped = ev.Payload
+		}
+	}
+	if dropped == nil || dropped["task_id"] != "task_busy" || dropped["reason"] != string(SubmitQueueFull) {
+		t.Fatalf("missing dropped background.task event: %+v", dropped)
+	}
+}
+
 // 常开麦 idle（有 input 但没在说话）不阻塞报告：不能把 currentInput 存在当「正在说话」。
 func TestBackgroundReportNotBlockedByIdleOpenInput(t *testing.T) {
 	rt, agent, _, out, _ := newTestRuntime(t, newFakeASR("x"))

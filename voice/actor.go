@@ -187,6 +187,9 @@ type MsgBackgroundReport struct {
 	Usage  core.Usage
 }
 
+// MsgReportRetry 后台汇报瞬态提交失败（会话忙）后的重试定时器到点。
+type MsgReportRetry struct{}
+
 type pendingReport struct {
 	TurnID string
 	TaskID string
@@ -195,7 +198,16 @@ type pendingReport struct {
 	Status string
 	Error  string
 	Usage  core.Usage
+	// attempts 已尝试提交的次数；retryAfter 非零 = 等会话忙缓解后再试。
+	attempts   int
+	retryAfter time.Time
 }
+
+// maxReportSubmitAttempts 后台汇报在「会话忙」时的提交尝试上限（含首次）。
+// 每次失败按 reportSubmitRetryBase 翻倍退避（200/400/800ms）；仍失败则可见失败。
+const maxReportSubmitAttempts = 4
+
+const reportSubmitRetryBase = 200 * time.Millisecond
 
 // pendingSubmit 已转写提交、但在等上一轮（或报告轮）收尾的用户轮。
 // 连续听下用户说完一句就开下一段，第二句提交时必须等第一轮 run 结束再进会话，
@@ -332,6 +344,11 @@ type Runtime struct {
 	// 排队期间对应 VoiceTurn 已存在（TurnCommitted，Kind=background_report），
 	// reportBlocked 会把「仍在队里的报告轮」排除在阻塞判据外。
 	pendingReports []pendingReport
+	// reportInFlight 已提交、等 SubmitBackgroundReport 结果的汇报载荷（会话忙退避重试用）。
+	reportInFlight       map[string]pendingReport
+	reportRetryScheduled bool
+	// turnStartedSent 已发过 voice.turn.started 的轮（汇报轮重试时不重复发）。
+	turnStartedSent map[string]bool
 	// pendingSubmits 已提交但等上一轮收尾的用户轮（连续听/连说多句时的串行提交队列）。
 	pendingSubmits []pendingSubmit
 }
@@ -391,6 +408,8 @@ func NewRuntime(cfg SessionConfig, agent AgentBridge, speech SpeechBridge, out O
 		turnByRun:         map[string]string{},
 		turnByResponse:    map[string]string{},
 		pendingCancel:     map[string]InterruptReason{},
+		reportInFlight:    map[string]pendingReport{},
+		turnStartedSent:   map[string]bool{},
 		sealTimers:        map[string]*time.Timer{},
 		creditTimers:      map[string]*time.Timer{},
 		playbackTimers:    map[string]*time.Timer{},
@@ -623,6 +642,9 @@ func (r *Runtime) handle(msg any) {
 		r.onSubmitResult(m)
 	case MsgBackgroundReport:
 		r.onBackgroundReport(m)
+	case MsgReportRetry:
+		r.reportRetryScheduled = false
+		r.flushPendingReports()
 	case MsgAgentEvent:
 		r.onAgentEvent(m.Event)
 	case MsgSpeechEvent:
@@ -828,7 +850,8 @@ func (r *Runtime) onAudioFrame(m MsgAudioFrame) {
 		if r.now().Sub(r.outputEndedAt) < bargeInEchoGrace {
 			return // 播报刚结束的回声尾巴：不喂 VAD
 		}
-		r.outputEndedAt = time.Time{}
+		// 不清 outputEndedAt：归属门 echo 用「播报结束后 2s 内」这个窗口
+		//（见 gateTranscript / maybeEndResponse）。
 	}
 	r.currentInput.Bytes += len(m.Data)
 	events := r.vad.Feed(m.Data)
@@ -901,6 +924,7 @@ func (r *Runtime) onInputStopped(m MsgInputStopped) {
 	}
 	if !r.inputEndpointDone {
 		// No speech recognized at all.
+		r.clearSpec() // 未端点的投机快照也作废（掐掉在途那一发）
 		if t := r.session.Turns[r.activeTurnID]; t != nil && !t.Terminal() {
 			r.cancelTurn(t, "no_speech")
 			r.activeTurnID = ""
@@ -965,6 +989,7 @@ func (r *Runtime) handleVADEvent(ev VADEvent) {
 		in.Bytes = len(ev.Audio)
 		turn := r.session.Turns[r.activeTurnID]
 		if ev.TooShort {
+			r.clearSpec()
 			if turn != nil && !turn.Terminal() {
 				r.cancelTurn(turn, "too_short")
 				r.activeTurnID = ""
@@ -1071,11 +1096,20 @@ func (r *Runtime) startASRWith(turn *VoiceTurn, inputID string, format AudioForm
 // 失败不放大：任何错误都退回正常 ASR。
 
 func (r *Runtime) clearSpec() {
+	spec := r.spec
 	if r.specCancel != nil {
 		r.specCancel()
 		r.specCancel = nil
 	}
 	r.spec = nil
+	// 端点已到、结果仍在途时被作废（新 input / 取消）：这一轮已经转 Transcribing
+	// 且正常 ASR 还没发过 —— 必须回落整段 ASR，否则轮次永远卡在转写中。
+	if spec != nil && spec.atEndpoint && !spec.done {
+		if turn := r.session.Turns[spec.turnID]; turn != nil &&
+			turn.Status == TurnTranscribing && !r.asrStarted[turn.ID] {
+			r.startASRWith(turn, spec.inputID, spec.format, spec.endpointDurMs, spec.endpointPCM)
+		}
+	}
 }
 
 func (r *Runtime) maybeSpeculativeASR() {
@@ -1473,8 +1507,15 @@ func (r *Runtime) onSubmitResult(m MsgSubmitResult) {
 		if code == "" {
 			code = "submit_error"
 		}
+		if turn.Kind == TurnKindBackgroundReport {
+			r.onBackgroundReportSubmitFailure(turn, m, code, msg)
+			return
+		}
 		r.failTurn(turn, code, msg)
 		return
+	}
+	if turn.Kind == TurnKindBackgroundReport {
+		delete(r.reportInFlight, turn.ID)
 	}
 	if m.Result.RunID != "" {
 		turn.AgentRunID = m.Result.RunID
@@ -1501,6 +1542,21 @@ func (r *Runtime) isPendingReport(turnID string) bool {
 		}
 	}
 	return false
+}
+
+func (r *Runtime) isPendingSubmit(turnID string) bool {
+	for _, p := range r.pendingSubmits {
+		if p.turnID == turnID {
+			return true
+		}
+	}
+	return false
+}
+
+// isQueuedTurn 已建轮但还没提交给 agent（报告轮在 pendingReports / 用户轮在 pendingSubmits）。
+// 排队轮从未有过 agent run：打断/阻塞判据不能把它当成在途 run（否则永远等不到 run 结束）。
+func (r *Runtime) isQueuedTurn(turnID string) bool {
+	return r.isPendingReport(turnID) || r.isPendingSubmit(turnID)
 }
 
 // reportBlocked 报告轮能否现在提交：用户正在说话（input 未端点）/ 有活跃未终态轮 /
@@ -1551,7 +1607,7 @@ func (r *Runtime) submitBlocked(exceptTurnID string) bool {
 			}
 			return true
 		case TurnInterrupted:
-			if !r.turnRunEnded[t.ID] {
+			if !r.turnRunEnded[t.ID] && !r.isQueuedTurn(t.ID) {
 				return true
 			}
 		}
@@ -1654,20 +1710,29 @@ func (r *Runtime) flushPendingReports() {
 		return
 	}
 	p := r.pendingReports[0]
+	if wait := p.retryAfter.Sub(r.now()); wait > 0 {
+		r.scheduleReportRetry(wait)
+		return
+	}
 	r.pendingReports = r.pendingReports[1:]
 	turn := r.session.Turns[p.TurnID]
 	if turn == nil || turn.Terminal() {
 		r.flushPendingReports()
 		return
 	}
-	r.emit("voice.turn.started", map[string]any{
-		"turn_id": turn.ID, "input_id": turn.InputID, "kind": string(turn.Kind),
-		"task_id": p.TaskID, "task_name": p.Name, "status": p.Status,
-	})
+	if !r.turnStartedSent[turn.ID] {
+		r.turnStartedSent[turn.ID] = true
+		r.emit("voice.turn.started", map[string]any{
+			"turn_id": turn.ID, "input_id": turn.InputID, "kind": string(turn.Kind),
+			"task_id": p.TaskID, "task_name": p.Name, "status": p.Status,
+		})
+	}
 	r.emit("voice.background.task", map[string]any{
 		"phase": "submitting", "task_id": p.TaskID, "task_name": p.Name,
 		"turn_id": p.TurnID, "status": p.Status,
 	})
+	p.attempts++
+	r.reportInFlight[turn.ID] = p
 	req := SubmitBackgroundReportRequest{
 		VoiceSessionID: r.session.ID, TurnID: p.TurnID, TaskID: p.TaskID,
 		Name: p.Name, Result: p.Result, Status: p.Status, Error: p.Error, Usage: p.Usage,
@@ -1676,6 +1741,59 @@ func (r *Runtime) flushPendingReports() {
 		res, err := r.agent.SubmitBackgroundReport(r.ctx, req)
 		r.deliver(MsgSubmitResult{TurnID: p.TurnID, Result: res, Err: err})
 	})
+}
+
+// scheduleReportRetry 单飞定时器：到点投 MsgReportRetry 重新 flush 报告队列。
+func (r *Runtime) scheduleReportRetry(wait time.Duration) {
+	if r.reportRetryScheduled {
+		return
+	}
+	r.reportRetryScheduled = true
+	r.spawn(func() {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-r.ctx.Done():
+		case <-timer.C:
+			r.deliver(MsgReportRetry{})
+		}
+	})
+}
+
+// onBackgroundReportSubmitFailure 汇报轮提交失败：会话忙（SubmitQueueFull）是瞬态，
+// 退避重试直到上限；永久失败/重试用尽必须可见（voice.background.task dropped +
+// voice.turn.failed），绝不把后台任务结果静默吞掉。
+func (r *Runtime) onBackgroundReportSubmitFailure(turn *VoiceTurn, m MsgSubmitResult, code, msg string) {
+	p, tracked := r.reportInFlight[turn.ID]
+	delete(r.reportInFlight, turn.ID)
+	if tracked && !turn.Terminal() && m.Err == nil && m.Result.Status == SubmitQueueFull &&
+		p.attempts < maxReportSubmitAttempts {
+		shift := p.attempts - 1
+		if shift < 0 {
+			shift = 0
+		}
+		wait := reportSubmitRetryBase << shift
+		if wait <= 0 {
+			wait = reportSubmitRetryBase
+		}
+		p.retryAfter = r.now().Add(wait)
+		r.pendingReports = append([]pendingReport{p}, r.pendingReports...)
+		r.emit("voice.background.task", map[string]any{
+			"phase": "queued", "reason": "session_busy",
+			"task_id": p.TaskID, "task_name": p.Name, "turn_id": p.TurnID, "status": p.Status,
+		})
+		r.flushPendingReports()
+		return
+	}
+	name, status := p.Name, p.Status
+	if name == "" {
+		name = turn.TaskID
+	}
+	r.emit("voice.background.task", map[string]any{
+		"phase": "dropped", "reason": code,
+		"task_id": turn.TaskID, "task_name": name, "turn_id": turn.ID, "status": status,
+	})
+	r.failTurn(turn, code, msg)
 }
 
 func (r *Runtime) cancelTurn(turn *VoiceTurn, reason string) {
@@ -2099,6 +2217,10 @@ func (r *Runtime) checkTurnCompletion(turn *VoiceTurn) {
 
 func (r *Runtime) sendTurnCompleted(turn *VoiceTurn) {
 	if r.turnCompletedSent[turn.ID] {
+		// 打断路径（interruptActive）会在 run 结束前先发 completed；之后 run 收尾
+		// 再次走到这里时仍必须 flush 队列，否则排队轮要等到下一次输入才提交。
+		r.flushPendingReports()
+		r.flushPendingSubmits()
 		return
 	}
 	r.turnCompletedSent[turn.ID] = true
@@ -2248,6 +2370,8 @@ func (r *Runtime) pruneHistory() {
 		delete(r.session.Turns, id)
 		delete(r.turnRunEnded, id)
 		delete(r.turnCompletedSent, id)
+		delete(r.turnStartedSent, id)
+		delete(r.reportInFlight, id)
 		delete(r.pendingCancel, id)
 		delete(r.asrStarted, id)
 		delete(r.latency, id)

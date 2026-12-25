@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -146,5 +147,64 @@ func TestActorGateTranscriptEchoUsesRecentResponse(t *testing.T) {
 	}
 	if got := rt.gateTranscript("明天天气怎么样", nil); got != GateAddress {
 		t.Fatalf("gateTranscript(normal) = %s, want addressed", got)
+	}
+}
+
+// 播报刚结束 2s 内的话筒内容若整段来自助手刚说的话：actor 必须按 echo 忽略。
+// 回归：outputEndedAt 只在「播报期来了麦克风帧」时才被写、播报结束 250ms 后又被清零，
+// 真实半双工（播报期无输入帧）与播报后正常收音都拿不到时间戳 → 回声直接进了 LLM。
+func TestActorGateEchoAfterPlaybackEnded(t *testing.T) {
+	asr := newFakeASR("备用").Enqueue(scriptedText("开始。"), scriptedText("我马上处理"))
+	rt, agent, _, out, _ := newTestRuntime(t, asr, func(cfg *SessionConfig) {
+		cfg.Gate = GateConfig{Echo: true}
+	})
+	out.waitControl(t, "voice.session.ready", time.Second)
+
+	sendSpeechAndStop(t, rt, "in_echo0", 12)
+	out.waitControl(t, "voice.turn.committed", 2*time.Second)
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return len(s.Turns) == 1 && s.Turns[0].Status == TurnProcessing
+	}, 2*time.Second)
+	snap, _ := rt.Snapshot(context.Background())
+	turnID := snap.Turns[0].ID
+
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseStartedEv, TurnID: turnID, RunID: "run_1", ResponseID: "resp_echo", Model: "test-model"}})
+	started := out.waitControl(t, "voice.response.started", 2*time.Second)
+	respID, _ := started.Payload["response_id"].(string)
+	gen, _ := started.Payload["generation"].(uint64)
+	if respID == "" || gen == 0 {
+		t.Fatalf("response.started payload = %+v", started.Payload)
+	}
+	const reply = "好的，我马上处理这件事。"
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: respID, Text: reply}})
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseCompletedEv, ResponseID: respID, Text: reply, Complete: true}})
+	sendReadyChunk(t, rt, "task_echo", "seg_echo", respID, gen, 1, reply, 1000)
+	out.waitControl(t, "voice.response.chunk", 2*time.Second)
+	out.waitAudio(t, 1, 2*time.Second)
+	sendTaskCompleted(t, rt, "task_echo", respID, gen, time.Now())
+	_ = rt.Send(MsgPlayback{Progress: PlaybackProgress{ResponseID: respID, Generation: gen, ChunkID: "seg_echo", ChunkSeq: 1, Status: "started", PlaybackEpoch: 1}})
+	_ = rt.Send(MsgPlayback{Progress: PlaybackProgress{ResponseID: respID, Generation: gen, ChunkID: "seg_echo", ChunkSeq: 1, Status: "progress", PlayedMs: 400, AudioPositionMs: 400, PlaybackEpoch: 1}})
+	_ = rt.Send(MsgPlayback{Progress: PlaybackProgress{ResponseID: respID, Generation: gen, ChunkID: "seg_echo", ChunkSeq: 1, Status: "completed", PlayedMs: 1000, AudioPositionMs: 1000, PlaybackEpoch: 1}})
+	out.waitControl(t, "voice.response.ended", 2*time.Second)
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentRunEndedEv, TurnID: turnID, RunID: "run_1", Status: "completed"}})
+	out.waitControl(t, "voice.turn.completed", 2*time.Second)
+
+	// 播报结束 300ms 后麦克风重新收音（期间有帧流过），用户/外放说出助手刚说过的话。
+	sendInput(t, rt, "in_echo1")
+	for i := 0; i < 6; i++ { // 6 × 50ms = 300ms：越过 250ms 回声尾巴，但仍在 gate 的 2s 窗内
+		_ = rt.Send(MsgAudioFrame{InputID: "in_echo1", Data: silenceFrames1()})
+		time.Sleep(50 * time.Millisecond)
+	}
+	for i := 0; i < 15; i++ {
+		_ = rt.Send(MsgAudioFrame{InputID: "in_echo1", Data: loudFrames(1)})
+		time.Sleep(8 * time.Millisecond)
+	}
+	_ = rt.Send(MsgInputStopped{InputID: "in_echo1", Reason: "ptt"})
+	ignored := out.waitControl(t, "voice.turn.ignored", 2*time.Second)
+	if got := ignored.Payload["reason"]; got != string(GateEcho) {
+		t.Fatalf("ignored reason = %v, want echo", got)
+	}
+	if got := len(agent.submitsSnapshot()); got != 1 {
+		t.Fatalf("agent submits = %d, want 1 (echo must not reach LLM)", got)
 	}
 }

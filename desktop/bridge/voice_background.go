@@ -202,8 +202,9 @@ func voiceLLMKey(cfg voiceLLMConfig) string {
 }
 
 // reportTaskResultToVoice 后台任务终态 → 语音 actor 的 background_report 轮。
-// 返回 true = 已接管（结果将口语播报）；false = 无活跃语音会话/actor 队列满 →
-// 调用方回落默认 PushTaskResultUsage（结果进会话历史，不静默丢）。
+// 返回 true = 已接管（结果将口语播报；会话忙时 actor 会退避重试）；false =
+// 无活跃语音会话 → 调用方回落默认 PushTaskResultUsage（结果进会话历史，不静默丢）。
+// actor 侧排队满（maxPendingReports）或重试用尽时发 voice.background.task{phase:"dropped"}。
 func (bs *bridgeSession) reportTaskResultToVoice(taskID, name, result, status string, usage core.Usage, err error) bool {
 	if bs == nil {
 		return false

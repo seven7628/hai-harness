@@ -22,12 +22,17 @@ type fakeAgent struct {
 	contexts  []ContextNote
 	submitRes SubmitTurnResult
 	submitErr error
+	// reportResFn 按第 N 次调用（1 起）覆盖 SubmitBackgroundReport 结果（瞬态 busy 重试用例）。
+	reportResFn func(call int, req SubmitBackgroundReportRequest) (SubmitTurnResult, error)
 }
 
 func (f *fakeAgent) SubmitBackgroundReport(_ context.Context, req SubmitBackgroundReportRequest) (SubmitTurnResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reports = append(f.reports, req)
+	if f.reportResFn != nil {
+		return f.reportResFn(len(f.reports), req)
+	}
 	if f.submitErr != nil {
 		return SubmitTurnResult{}, f.submitErr
 	}
