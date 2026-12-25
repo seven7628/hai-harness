@@ -353,3 +353,40 @@ func BenchmarkEngineFeed(b *testing.B) {
 		_ = eng.Feed(in)
 	}
 }
+
+// 附和词（嗯/好的…）不是打断意图：SuppressSpeech 时 VAD/能量都不能累计 speechMs，
+// 融合路不应被一声「嗯嗯」打断播报（M3 归属门在 barge-in 路径的闸门）。
+func TestSuppressSpeechBlocksFusedAndEnergyTrigger(t *testing.T) {
+	eng := New(testConfig())
+	now := int64(1000)
+	for i := 0; i < 30; i++ {
+		dec := eng.Feed(Input{
+			PCM: pcmBytes(speechSamples(testFrame, float64(i)*0.7)), PlaybackActive: true,
+			PlaybackElapsedMs: 500, NowMs: now, VADProb: 0.95, HasVAD: true,
+			SuppressSpeech: true,
+		})
+		if dec.Trigger {
+			t.Fatalf("suppressed backchannel frame %d triggered: %+v", i, dec)
+		}
+		if dec.SpeechMs != 0 {
+			t.Fatalf("suppressed frame %d SpeechMs=%d want 0", i, dec.SpeechMs)
+		}
+		now += 20
+	}
+	// 同一引擎上解除抑制后仍能正常触发（不是把引擎卡死）。
+	triggered := false
+	for i := 0; i < 20; i++ {
+		dec := eng.Feed(Input{
+			PCM: pcmBytes(speechSamples(testFrame, float64(i)*0.7)), PlaybackActive: true,
+			PlaybackElapsedMs: 900 + int64(i*20), NowMs: now, VADProb: 0.95, HasVAD: true,
+		})
+		if dec.Trigger {
+			triggered = true
+			break
+		}
+		now += 20
+	}
+	if !triggered {
+		t.Fatalf("engine stuck after suppressed frames")
+	}
+}

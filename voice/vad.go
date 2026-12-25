@@ -42,6 +42,9 @@ type VAD interface {
 	InSpeech() bool
 	UtteranceSnapshot() []byte
 	SpeechMs() int
+	// TrailingSilenceMs 当前 utterance 已连续静音的毫秒数（非 speech 状态为 0）。
+	// 供投机终稿 ASR 判断「疑似说完」的静音时长。
+	TrailingSilenceMs() int
 	SetSemanticSilenceMs(ms int)
 	SilenceMs() int
 }
@@ -257,6 +260,14 @@ func (v *endpointer) SetSemanticSilenceMs(ms int) {
 
 // SilenceMs 返回当前生效的静音阈值（语义端点改写后是改写值）。
 func (v *endpointer) SilenceMs() int { return v.cfg.SilenceMs }
+
+// TrailingSilenceMs 返回当前 utterance 已连续静音的毫秒数（只在 speech 状态有意义）。
+func (v *endpointer) TrailingSilenceMs() int {
+	if v.state != vadSpeech {
+		return 0
+	}
+	return v.silenceMs
+}
 
 // Reset clears per-utterance state; call when a new PTT input begins.
 func (v *endpointer) Reset() {

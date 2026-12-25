@@ -360,5 +360,37 @@ rt = useVoiceStore.getState().sessions[sid].realtime
 assert.equal(rt.status, 'ready')
 assert.equal(rt.transcriptPartial, '')
 
+// 后台任务汇报轮（M1）：voice.turn.started{kind:background_report} → 清用户转写/进 thinking，
+// voice.background.task 投影任务状态，voice.turn.ignored 清回显且不写红色错误。
+rtApply({
+  type: 'voice.turn.started', server_sequence: 60,
+  payload: { turn_id: 't_bg', kind: 'background_report', task_id: 'task_9', task_name: '查天气', status: 'completed' },
+})
+rt = useVoiceStore.getState().sessions[sid].realtime
+assert.equal(rt.status, 'thinking')
+assert.equal(rt.turnId, 't_bg')
+assert.equal(rt.turnKind, 'background_report')
+assert.equal(rt.backgroundTaskId, 'task_9')
+assert.equal(rt.backgroundTaskName, '查天气')
+rtApply({
+  type: 'voice.background.task', server_sequence: 61,
+  payload: { phase: 'submitting', task_id: 'task_9', task_name: '查天气', turn_id: 't_bg', status: 'completed' },
+})
+rt = useVoiceStore.getState().sessions[sid].realtime
+assert.equal(rt.backgroundTasks.task_9.phase, 'submitting')
+assert.equal(rt.backgroundTasks.task_9.turnId, 't_bg')
+rtApply({
+  type: 'voice.turn.ignored', server_sequence: 62,
+  payload: { turn_id: 't_ign', reason: 'backchannel', text: '嗯嗯' },
+})
+rt = useVoiceStore.getState().sessions[sid].realtime
+assert.equal(rt.status, 'ready')
+assert.equal(rt.ignoredReason, 'backchannel')
+assert.equal(rt.error, undefined)
+// 归属门忽略后的 turn.cancelled(ignored:*) 也不应写错误
+rtApply({ type: 'voice.turn.cancelled', server_sequence: 63, payload: { turn_id: 't_ign', reason: 'ignored:backchannel' } })
+rt = useVoiceStore.getState().sessions[sid].realtime
+assert.equal(rt.error, undefined)
+
 console.log('VOICE_STORE_TEST_PASS')
 process.exit(0)

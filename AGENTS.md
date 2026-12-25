@@ -534,6 +534,36 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 - **E2E 的 `HOME` 是临时目录，必须给 Electron 传 `--use-mock-keychain`。** 否则
   `safeStorage.encryptString` 会弹 macOS 钥匙串授权框并同步阻塞主进程，点击/保存永久挂起
   （表现为 Playwright click 超时，而非保存逻辑失败）。
+- **语音前后台拆分（M1）：前台快答派活，后台 Model 独立干活，结果以 `background_report` 轮播报。**
+  全局语音会话 persona=`voice`（`voiceFront`，= code 提示 + 语音对话规则 + 只在此会话注册的
+  `voice_background` 工具）；后台 loop 用 `settings.voice.background.llm`（空=跟随全局 active，
+  配错发 `voice_background_llm_invalid`，单会话并发上限 3，满则报错不阻塞）。任务终态经
+  `Bridge.reportTaskResultToVoice` → 语音 actor `MsgBackgroundReport` →
+  `Session.PushVoiceReport` 把 task_result 带 **TurnID** 投进会话（`Run` 的 TurnID 认非文本输入的
+  meta，模型消息 4000 rune 截断、`TaskResultDelivered` 事件仍全文）→ `AgentStart.TurnId` 绑回
+  report 轮。actor 只在「无说话中 input / 无在途轮次 / 无排队提交」时提交（排队上限 8，满发
+  `voice.background.task{phase:"dropped"}`）；无活跃语音运行时就地回落 `PushTaskResultUsage`。
+  新增事件：`voice.turn.started{kind,task_id,task_name}`、`voice.background.task{phase,...}`、
+  `voice.turn.ignored{reason,text}`（events 只增不改；消费方 `desktop/app/src/voice/voiceStore.ts`）。
+- **连续听（B0）：新 input 只取消 Listening 轮。** `onInputStarted` / `VADSpeechStarted` 不得
+  取消已在 Transcribing/Recognized/Committed/Processing 的旧轮；客户端 `transcribing` 也保持
+  输入在线（`useRealtimeVoice.ts` 效果）。已提交未收尾的轮还在时，新一轮的 `SubmitTurn` 进
+  `pendingSubmits` 排队、前一轮收尾后自动提交（否则 `Session.pollInputs` 会把第二句当插话塞进
+  第一轮，第二句永远停在 committed）。
+- **端点/终稿（B1）：语义阈值分档 + 投机终稿 ASR。** 强句末（。？！!?…）`SemanticStrongMs=180`、
+  语气词 `SemanticCompleteMs=280`、续说 `SemanticContinueMs=600`；强/弱完成 + 静音 ≥
+  `SpeculativeASRProbeMs=120` 时对 `UtteranceSnapshot` 提前发整段 ASR，端点时若 `SpeechMs` 未增长
+  （期间没新语音）直接复用（latency `asr` stage detail 带 `reuse`），期间有新语音或出错则作废/回退
+  正常 `startASR`；`partialInFlight` 时不并发投机；播报期（`outputActive`）不跑 partial。桥装配
+  `PartialASRMinAudio=200ms / PartialASRInterval=600ms`。
+- **语音归属门（C）：`voice/gate.go` 纯函数规则。** 顺序 echo → low_confidence → backchannel →
+  ambient → addressed；默认只开 echo（`settings.voice.gate` 显式开其余），回声只在 OutputActive 或
+  outputEndedAt 后 2s 内、且文本 ≥2 字整段被最近 3 条 `GeneratedText` 包含时命中。命中不提交
+  Agent：发 `voice.turn.ignored` + `cancelTurn("ignored:<reason>")`（voiceStore 不写红色错误态）。
+  播报期（barge-in）附和词走 `bargein.Input.SuppressSpeech`（不累计 speechMs、不触发融合路），
+  空闲附和词只有 `backchannel_idle=true` 才忽略。指标在 `desktop/bridge/voice_metrics.go`
+  （`voice_semantic_endpoint_total` / `voice_spec_asr_reuse_total` / `voice_ignored_*` /
+  `voice_background_report_total`）。
 
 ## 6. Verification map
 
@@ -553,6 +583,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 话筒 STT（本机 mlx_audio 分支 / 端点与表单判据 / 设置页本机预设） | `cd desktop/app && npm run test:stt && npm run test:tts-voices && npx tsc --noEmit -p tsconfig.electron.json && npx tsc --noEmit -p tsconfig.json` |
 | 语音助手专用 LLM（`voice.llm` provider/model/effort 与全局语音会话装配/热更新） | `go test ./desktop/bridge -run 'VoiceLLM|GlobalVoice' -count=1`, `cd desktop/app && npm run test:settings-store` |
 | 本地 ASR/TTS（`mlx_audio` provider / Qwen3-0.6B / 音色下拉） | `go test ./voice/asr ./speech/tts ./desktop/bridge -run 'MLXAudio' -count=1`, `cd desktop/app && npm run test:tts-voices && npm run e2e:pet`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioASRLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./desktop/bridge -run TestSpeechMLXAudioLive -count=1 -v`、分段策略/时延 trace：`VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> VOICE_LIVE_REPLY_TEXT=… VOICE_LIVE_FIRST_SEGMENT=8 VOICE_LIVE_MIN_SEGMENT=2 VOICE_LIVE_MAX_SEGMENT=15 VOICE_LIVE_MAX_WAIT_MS=150 VOICE_LIVE_MAX_CONCURRENT=1 go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v`；桌宠端到端（本机 ASR/TTS）：`VOICE_LIVE_TEST=1 VOICE_LIVE_ASR_PROVIDER=mlx_audio VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_MODEL=<目录> VOICE_LIVE_TTS_MODEL=<目录> VOICE_LIVE_LLM_MODEL=<模型> VOICE_LIVE_LLM_BASE_URL=<LLM 端点> ALIYUN_API_KEY=<LLM key> node e2e/verify_desktop_pet_live.mjs` |
+| 语音前后台拆分 / 连续听 + 投机终稿 / 归属门（M1-M3） | `go test ./voice/... -count=1 && go test ./session -run 'VoiceReport\|TaskResult' -count=1 && go test ./desktop/bridge -run 'VoiceBackground\|ReportTaskResult\|VoiceMetrics\|VoiceGate' -count=1`, `cd desktop/app && npm run test:voice && npx tsx electron/settings-store-test.ts` |
 | 桌宠悬浮窗 / 全局实时语音 / 点击说话·静音（`e2e:pet`） | `cd desktop/app && npm run e2e:pet && npm run test:pet-bubble`（真 Electron：168×168 置顶可拖动、点击说话/静音、右键设置、密钥只落 keys.json、无项目会话可启用、隐藏停麦、主窗关闭后仍可说话；`e2e:pet:live` 是 `VOICE_LIVE_TEST=1` opt-in 的真实 ASR/LLM/TTS 验收） |
 | 增量转写 P4（结果侧流式 ASR：ndjson 行解析 / 能力协商 / actor 流式 partial + 端点取消 + 降级 / 最终仍整段 ASR） | `go test ./voice/... -count=1 -race`（`TestMLXAudioStreamTranscribe*`、`TestASRStreamingCapabilityNegotiation`、`TestActorStreamingPartial*`），live（需本机 `mlx_audio.server`）：`VOICE_LIVE_TEST=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioStreamTranscribeLive -count=1 -v` |
 | 段内流式 TTS P3（WAV 分片切流 / `speech.segment.audio` / 渐进投递 / 客户端无缝排播） | `go test ./speech/... ./voice/... -count=1`（`TestMLXAudioTTSStreamUnits`、`TestRuntimeStreamsStandaloneUnitsProgressively`、`TestSegmentPartsDeliveredProgressively`）、`go test ./desktop/bridge -run 'TestMLXAudioDefaultsToStreamingPolicy' -count=1`、`cd desktop/app && npm run test:voice-stream && npm run test:voice`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -count=1 -v` 与 `VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> VOICE_LIVE_REPLY_TEXT=… go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v`（对比 `VOICE_LIVE_STREAMING=0/1` 的 `first_audio_ms` / `audio_frames`） |

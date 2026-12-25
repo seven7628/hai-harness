@@ -10,11 +10,17 @@ import "strings"
 //
 // 判据只来自 ASR 自报的文本（本地 Qwen3-ASR 会带标点：「你好，请用一句话介绍你自己。」），
 // 不猜语义、不做关键词硬匹配长句。ASR 不吐标点时自然退化成中性 = 原行为。
+//
+// 2026-12 分档：强句末只等 180ms（SemanticStrongMs），语气词 280ms（SemanticCompleteMs）。
+// 「。」后用户在说话中几乎不会停顿（那是句号的意义），语气词则可能只是换气。
 
 type semanticHint int
 
 const (
 	semanticNeutral semanticHint = iota
+	// semanticStrong 强句末（。？！!?…）：话基本说完了，静音阈值可以压到 180ms。
+	semanticStrong
+	// semanticComplete 弱完成（吗/呢/吧/啊… 语气词）：说完了但可能只是停顿，保留 280ms。
 	semanticComplete
 	semanticContinuing
 )
@@ -34,6 +40,7 @@ var continuingSuffixes = []string{
 }
 
 // semanticHintOf 只做「文本形态」判定，返回该文本是否像是说完了。
+// 强句末（标点）与弱完成（语气词）分档：前者 180ms 早收，后者仍 280ms。
 func semanticHintOf(text string) semanticHint {
 	t := strings.TrimSpace(text)
 	if t == "" {
@@ -43,7 +50,7 @@ func semanticHintOf(text string) semanticHint {
 	last := rs[len(rs)-1]
 	for _, r := range sentenceFinalRunes {
 		if r == last {
-			return semanticComplete
+			return semanticStrong
 		}
 	}
 	for _, r := range continuingRunes {

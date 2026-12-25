@@ -131,6 +131,9 @@ type Input struct {
 	// 能量检测器。
 	VADProb float64
 	HasVAD  bool
+	// SuppressSpeech 调用方已判定这段音频是附和词（嗯/好的…，不是打断意图）：
+	// 引擎不把它计入持续语音（speechMs），避免 VAD 融合路被一声「嗯嗯」打断播报。
+	SuppressSpeech bool
 }
 
 // Signal is one detector's output for an Input.
@@ -264,6 +267,11 @@ func (e *Engine) Feed(in Input) Decision {
 			Detector: "vad", Score: clamp01(in.VADProb), Speech: speechNow,
 			Reason: formatFloat(in.VADProb),
 		})
+	}
+	if in.SuppressSpeech {
+		// 附和词（嗯/好的…）：不算打断语音，能量/VAD 都不能累计 speechMs。
+		speechNow = false
+		speechScore = 0
 	}
 
 	d := Decision{Signals: signals, EchoSuppressed: echo.Suppress}

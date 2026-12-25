@@ -89,6 +89,16 @@ const (
 	EndpointSemantic    EndpointReason = "semantic"
 )
 
+// TurnKind 区分用户语音轮（零值 = user，兼容旧记录）与后台任务汇报轮。
+// background_report 轮没有用户录音/转写，由宿主把任务终态投进 voice 会话后
+// 以同名 TurnID 关联 AgentStart（见 MsgBackgroundReport）。
+type TurnKind string
+
+const (
+	TurnKindUser             TurnKind = "user"
+	TurnKindBackgroundReport TurnKind = "background_report"
+)
+
 type InterruptReason string
 
 const (
@@ -215,9 +225,13 @@ type VoiceInput struct {
 }
 
 type VoiceTurn struct {
-	ID          string           `json:"id"`
-	SessionID   string           `json:"session_id"`
-	InputID     string           `json:"input_id"`
+	ID        string `json:"id"`
+	SessionID string `json:"session_id"`
+	InputID   string `json:"input_id"`
+	// Kind 空 = user（旧记录兼容）；background_report = 后台任务完成后的语音汇报轮。
+	Kind TurnKind `json:"kind,omitempty"`
+	// TaskID 后台任务 id（仅 background_report 轮有值）。
+	TaskID      string           `json:"task_id,omitempty"`
 	Status      TurnStatus       `json:"status"`
 	Transcript  Transcript       `json:"transcript,omitempty"`
 	CommittedAt *time.Time       `json:"committed_at,omitempty"`

@@ -361,7 +361,7 @@ func voiceEventKindFor(typ string) string {
 		return events.VoiceEventKindSession
 	case strings.HasPrefix(typ, "voice.transcript."), strings.HasPrefix(typ, "voice.speech."), strings.HasPrefix(typ, "voice.input."):
 		return events.VoiceEventKindTranscript
-	case strings.HasPrefix(typ, "voice.turn."):
+	case strings.HasPrefix(typ, "voice.turn."), strings.HasPrefix(typ, "voice.background."):
 		return events.VoiceEventKindTurn
 	case strings.HasPrefix(typ, "voice.response.chunk"):
 		return events.VoiceEventKindChunk
@@ -410,6 +410,36 @@ func (b *voiceAgentBridge) SubmitTurn(ctx context.Context, req voice.SubmitTurnR
 		if errors.As(err, &hookErr) {
 			return voice.SubmitTurnResult{Status: voice.SubmitHookBlocked, Error: err.Error()}, nil
 		}
+		return voice.SubmitTurnResult{}, err
+	}
+}
+
+func (b *voiceAgentBridge) SubmitBackgroundReport(_ context.Context, req voice.SubmitBackgroundReportRequest) (voice.SubmitTurnResult, error) {
+	if b == nil || b.bs == nil || b.bs.s == nil {
+		return voice.SubmitTurnResult{Status: voice.SubmitSessionClosed, Error: "session unavailable"}, nil
+	}
+	// 会话正在跑别的 run（文本输入/上一轮未收尾）时不能把 task_result 塞进 inbox：
+	// Session.pollInputs 会把它当插话插进当前回答，汇报轮也拿不到自己的 AgentStart。
+	if b.bs.s.IsRunning() {
+		return voice.SubmitTurnResult{Status: voice.SubmitQueueFull, Error: "session busy"}, nil
+	}
+	var rerr error
+	if req.Error != "" {
+		rerr = errors.New(req.Error)
+	}
+	err := b.bs.s.PushVoiceReport(req.TaskID, req.Name, req.Result, req.Status, req.Usage, rerr, req.TurnID)
+	if err == nil {
+		b.bs.wakeRun()
+		return voice.SubmitTurnResult{Status: voice.SubmitAccepted}, nil
+	}
+	switch {
+	case errors.Is(err, session.ErrSessionClosed):
+		return voice.SubmitTurnResult{Status: voice.SubmitSessionClosed, Error: err.Error()}, nil
+	case errors.Is(err, session.ErrBudgetExceeded):
+		return voice.SubmitTurnResult{Status: voice.SubmitBudgetExceeded, Error: err.Error()}, nil
+	case errors.Is(err, session.ErrQueueFull):
+		return voice.SubmitTurnResult{Status: voice.SubmitQueueFull, Error: err.Error()}, nil
+	default:
 		return voice.SubmitTurnResult{}, err
 	}
 }

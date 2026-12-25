@@ -106,6 +106,15 @@ export interface RealtimeVoiceState {
   transcriptPartial: string
   transcriptFinal: string
   turnId?: string
+  // 当前轮类型：'user'（用户语音）| 'background_report'（后台任务完成后的口头汇报，
+  // 没有用户转写；由 voice.turn.started{kind} 标记）。
+  turnKind?: string
+  // 后台任务（voice.background.task / background_report 轮）投影：task_id → 状态。
+  backgroundTaskId?: string
+  backgroundTaskName?: string
+  backgroundTasks?: Record<string, { taskId: string; name: string; phase: string; status?: string; turnId?: string }>
+  // 归属门忽略原因（voice.turn.ignored：echo/low_confidence/backchannel/ambient）。
+  ignoredReason?: string
   responseId?: string
   generation: number
   playbackEpoch: number
@@ -523,6 +532,10 @@ function applyControl(rt: RealtimeVoiceState, type: string, payload: Record<stri
     case 'voice.speech.started':
       rt.status = 'listening'
       rt.turnId = str(payload.turn_id) || rt.turnId
+      rt.turnKind = 'user'
+      rt.backgroundTaskId = undefined
+      rt.backgroundTaskName = undefined
+      rt.ignoredReason = undefined
       rt.transcriptPartial = ''
       rt.transcriptFinal = ''
       rt.error = undefined
@@ -544,16 +557,64 @@ function applyControl(rt: RealtimeVoiceState, type: string, payload: Record<stri
     case 'voice.transcript.final':
       rt.status = 'thinking'
       rt.turnId = str(payload.turn_id) || rt.turnId
+      rt.turnKind = 'user'
+      rt.backgroundTaskId = undefined
+      rt.backgroundTaskName = undefined
+      rt.ignoredReason = undefined
       rt.transcriptFinal = str(payload.text)
       rt.transcriptPartial = ''
       rt.error = undefined
       break
-    case 'voice.turn.started':
+    case 'voice.turn.started': {
       rt.turnId = str(payload.turn_id) || rt.turnId
+      const kind = str(payload.kind)
+      if (kind === 'background_report') {
+        // 后台任务完成后的口头汇报轮：无用户转写，直接进入处理/播报。
+        rt.turnKind = 'background_report'
+        rt.backgroundTaskId = str(payload.task_id) || rt.backgroundTaskId
+        rt.backgroundTaskName = str(payload.task_name) || rt.backgroundTaskName
+        rt.transcriptPartial = ''
+        rt.transcriptFinal = ''
+        rt.ignoredReason = undefined
+        rt.status = 'thinking'
+        rt.error = undefined
+      } else {
+        rt.turnKind = 'user'
+        rt.backgroundTaskId = undefined
+        rt.backgroundTaskName = undefined
+      }
+      break
+    }
+    case 'voice.background.task': {
+      const taskId = str(payload.task_id)
+      if (!taskId) break
+      const prev = rt.backgroundTasks?.[taskId]
+      const next = {
+        taskId,
+        name: str(payload.task_name) || prev?.name || taskId,
+        phase: str(payload.phase) || prev?.phase || '',
+        status: str(payload.status) || prev?.status,
+        turnId: str(payload.turn_id) || prev?.turnId,
+      }
+      rt.backgroundTasks = { ...(rt.backgroundTasks ?? {}), [taskId]: next }
+      if (next.phase === 'submitting' && next.turnId) {
+        rt.backgroundTaskId = taskId
+        rt.backgroundTaskName = next.name
+      }
+      break
+    }
+    case 'voice.turn.ignored':
+      // 归属门过滤（回声/低置信度/附和词/非对己）：不提交 LLM，清掉回显等下一句。
+      rt.status = 'ready'
+      rt.transcriptPartial = ''
+      rt.transcriptFinal = ''
+      rt.ignoredReason = str(payload.reason) || 'ignored'
+      rt.error = undefined
       break
     case 'voice.turn.committed':
       rt.status = 'thinking'
       rt.turnId = str(payload.turn_id) || rt.turnId
+      rt.turnKind = 'user'
       if (str(payload.text)) rt.transcriptFinal = str(payload.text)
       rt.error = undefined
       break
@@ -567,8 +628,8 @@ function applyControl(rt: RealtimeVoiceState, type: string, payload: Record<stri
       rt.status = 'ready'
       rt.transcriptPartial = ''
       const reason = str(payload.reason)
-      // 用户静音取消（cancelled）与 superseded 都不是错误，不写红色错误态。
-      rt.error = reason === 'no_speech' ? '未识别到语音' : reason && reason !== 'superseded' && reason !== 'cancelled' ? reason : undefined
+      // 用户静音取消（cancelled）、superseded、归属门忽略都不是错误，不写红色错误态。
+      rt.error = reason === 'no_speech' ? '未识别到语音' : reason && reason !== 'superseded' && reason !== 'cancelled' && !reason.startsWith('ignored:') ? reason : undefined
       break
     }
     case 'voice.turn.failed':

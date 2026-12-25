@@ -437,6 +437,30 @@ export const SETTINGS_SCHEMA: Record<string, FieldKind> = {
           effort: { t: 'string' },
         },
       },
+      // 后台工作 Agent 的模型（voice.background.llm，voice_background 工具用）。
+      background: {
+        t: 'object',
+        fields: {
+          llm: {
+            t: 'object',
+            fields: {
+              provider: { t: 'string' },
+              model: { t: 'string' },
+              effort: { t: 'string' },
+            },
+          },
+        },
+      },
+      // 语音归属门（voice.gate）：回声/低置信度/附和词/常开麦注意力过滤。
+      gate: {
+        t: 'object',
+        fields: {
+          echo: { t: 'bool' },
+          low_confidence: { t: 'number' },
+          backchannel_idle: { t: 'bool' },
+          ambient: { t: 'bool' },
+        },
+      },
     },
   },
   schema_version: { t: 'forbidden' },

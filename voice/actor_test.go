@@ -17,10 +17,34 @@ import (
 type fakeAgent struct {
 	mu        sync.Mutex
 	submits   []SubmitTurnRequest
+	reports   []SubmitBackgroundReportRequest
 	cancels   []CancelRunRequest
 	contexts  []ContextNote
 	submitRes SubmitTurnResult
 	submitErr error
+}
+
+func (f *fakeAgent) SubmitBackgroundReport(_ context.Context, req SubmitBackgroundReportRequest) (SubmitTurnResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reports = append(f.reports, req)
+	if f.submitErr != nil {
+		return SubmitTurnResult{}, f.submitErr
+	}
+	res := f.submitRes
+	if res.Status == "" {
+		res.Status = SubmitAccepted
+		if res.RunID == "" {
+			res.RunID = "run_bg_1"
+		}
+	}
+	return res, nil
+}
+
+func (f *fakeAgent) reportsSnapshot() []SubmitBackgroundReportRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]SubmitBackgroundReportRequest(nil), f.reports...)
 }
 
 func (f *fakeAgent) SubmitTurn(_ context.Context, req SubmitTurnRequest) (SubmitTurnResult, error) {

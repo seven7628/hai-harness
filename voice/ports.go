@@ -137,9 +137,20 @@ type SessionConfig struct {
 	// SemanticEndpoint 打开语义端点：用增量转写文本的形态（句末标点/语气词 vs 逗号/连接词）
 	// 改写本次端点的静音阈值——说完了提前收，话没说完多等一点（见 endpoint_semantic.go）。
 	// 需要 PartialASRInterval>0 且有 ASR；ASR 不吐标点时自然退化成基础阈值。
-	SemanticEndpoint      bool
-	SemanticCompleteMs    int
-	SemanticContinueMs    int
+	SemanticEndpoint bool
+	// SemanticCompleteMs 弱完成（语气词：吗/呢/吧…）的静音阈值，默认 280ms。
+	SemanticCompleteMs int
+	// SemanticStrongMs 强句末（。？！!?…）的静音阈值，默认 180ms。
+	SemanticStrongMs   int
+	SemanticContinueMs int
+	// SpeculativeASR 打开投机终稿：强/弱句末 + 静音达到 SpeculativeASRProbeMs 时，
+	// 对当前 utterance 快照提前发一次整段 ASR；端点到来时若语音内容未变（期间没有
+	// 新语音帧）直接复用结果，省掉端点后的整段 ASR 等待；变了就丢弃重跑。
+	SpeculativeASR bool
+	// SpeculativeASRProbeMs 触发投机终稿所需的静音时长（默认 120ms）。
+	SpeculativeASRProbeMs int
+	// Gate 语音归属门（echo / low_conf / backchannel / ambient），见 gate.go。
+	Gate                  GateConfig
 	MaxInFlightChunks     int
 	DeliveryCreditTimeout time.Duration
 	Mock                  bool
@@ -175,9 +186,16 @@ func (c SessionConfig) Normalize() SessionConfig {
 	if c.SemanticCompleteMs <= 0 {
 		c.SemanticCompleteMs = 280
 	}
+	if c.SemanticStrongMs <= 0 {
+		c.SemanticStrongMs = 180
+	}
 	if c.SemanticContinueMs <= 0 {
 		c.SemanticContinueMs = 600
 	}
+	if c.SpeculativeASRProbeMs <= 0 {
+		c.SpeculativeASRProbeMs = 120
+	}
+	c.Gate = c.Gate.Normalize()
 	if c.MaxInFlightChunks <= 0 {
 		c.MaxInFlightChunks = 4
 	}
@@ -221,6 +239,19 @@ type SubmitTurnResult struct {
 	Error  string
 }
 
+// SubmitBackgroundReportRequest 把后台任务终态作为一次「汇报轮」投进语音所属的
+// Agent 会话（task_result 消息 + 报告 TurnID），由模型生成一句口语汇报再走 TTS。
+type SubmitBackgroundReportRequest struct {
+	VoiceSessionID string
+	TurnID         string
+	TaskID         string
+	Name           string
+	Result         string
+	Status         string // completed | failed | interrupted | abandoned
+	Error          string
+	Usage          core.Usage
+}
+
 type CancelRunRequest struct {
 	VoiceSessionID string
 	TurnID         string
@@ -243,6 +274,10 @@ type ContextNote struct {
 // must be safe to call from a worker goroutine; the actor never blocks on them.
 type AgentBridge interface {
 	SubmitTurn(ctx context.Context, req SubmitTurnRequest) (SubmitTurnResult, error)
+	// SubmitBackgroundReport 投递后台任务结果（task_result 消息，携带报告 TurnID），
+	// 让 agent 会话下一条 AgentStart.TurnId == req.TurnID，语音 actor 据此把响应
+	// 绑定到汇报轮。无活跃/已关闭会话时返回可分类的 SubmitStatus。
+	SubmitBackgroundReport(ctx context.Context, req SubmitBackgroundReportRequest) (SubmitTurnResult, error)
 	CancelRun(ctx context.Context, req CancelRunRequest) error
 	InjectContext(ctx context.Context, note ContextNote) error
 }

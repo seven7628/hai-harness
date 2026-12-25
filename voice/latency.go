@@ -88,6 +88,7 @@ type latencyTrack struct {
 
 	status          string
 	terminalEmitted bool
+	asrReused       bool
 
 	asrProvider string
 	llmModel    string
@@ -218,7 +219,11 @@ func (t *latencyTrack) build(now time.Time) *TurnLatency {
 		cursor = anchor.Add(time.Duration(endMs) * time.Millisecond)
 	}
 	appendStage("silence_wait", t.endpointAt, string(t.endpointReason))
-	appendStage("asr", t.transcriptFinalAt, t.asrProvider)
+	asrDetail := t.asrProvider
+	if t.asrReused {
+		asrDetail += " reuse"
+	}
+	appendStage("asr", t.transcriptFinalAt, asrDetail)
 	appendStage("llm_start", t.responseStartedAt, t.llmModel)
 	appendStage("first_words", t.firstTokenAt, t.llmModel)
 	appendStage("first_sentence", t.firstSegmentCreated, "")
@@ -277,7 +282,12 @@ func (r *Runtime) ensureLatencyTrack(turn *VoiceTurn) *latencyTrack {
 			// 语义端点开着时把三个阈值一并记进 trace（silence_ms 仍是基础值，
 			// 实际生效值看 endpoint_reason=semantic 与 semantic_*_ms）。
 			tr.settings["semantic_complete_ms"] = int64(r.cfg.SemanticCompleteMs)
+			tr.settings["semantic_strong_ms"] = int64(r.cfg.SemanticStrongMs)
 			tr.settings["semantic_continue_ms"] = int64(r.cfg.SemanticContinueMs)
+		}
+		if r.cfg.SpeculativeASR {
+			tr.settings["speculative_asr"] = 1
+			tr.settings["speculative_probe_ms"] = int64(r.cfg.SpeculativeASRProbeMs)
 		}
 		r.latency[turn.ID] = tr
 	}

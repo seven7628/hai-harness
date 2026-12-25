@@ -157,6 +157,9 @@ func (a *liveLatencyAgent) SubmitTurn(ctx context.Context, req voice.SubmitTurnR
 }
 func (a *liveLatencyAgent) CancelRun(context.Context, voice.CancelRunRequest) error { return nil }
 func (a *liveLatencyAgent) InjectContext(context.Context, voice.ContextNote) error  { return nil }
+func (a *liveLatencyAgent) SubmitBackgroundReport(context.Context, voice.SubmitBackgroundReportRequest) (voice.SubmitTurnResult, error) {
+	return voice.SubmitTurnResult{Status: voice.SubmitAccepted}, nil
+}
 
 func (a *liveLatencyAgent) send(ev voice.AgentEvent) {
 	if a.rt == nil {

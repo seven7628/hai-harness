@@ -45,6 +45,13 @@ func (a *p2Agent) CancelRun(_ context.Context, req voice.CancelRunRequest) error
 	return nil
 }
 
+func (a *p2Agent) SubmitBackgroundReport(_ context.Context, req voice.SubmitBackgroundReportRequest) (voice.SubmitTurnResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.submits = append(a.submits, voice.SubmitTurnRequest{TurnID: req.TurnID, InputID: "task:" + req.TaskID, Text: req.Result})
+	return voice.SubmitTurnResult{Status: voice.SubmitAccepted, RunID: "run_ws"}, nil
+}
+
 func (a *p2Agent) InjectContext(context.Context, voice.ContextNote) error { return nil }
 
 type p2Speech struct {

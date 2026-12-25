@@ -137,11 +137,30 @@ func (m *manager) voiceLLMConfigFor() voiceLLMConfig {
 	return voiceLLMConfig{}
 }
 
+// voiceBackgroundLLMConfigFor 读后台工作 Agent 的 LLM 配置（voice.background.llm）：
+// 内存热值优先，其次 settings.json；空 = 跟随全局 active / 首选模型 / 低档。
+func (m *manager) voiceBackgroundLLMConfigFor() voiceLLMConfig {
+	if host := m.speechHostIfAny(); host != nil {
+		if s, err := host.snapshotSettings(); err == nil {
+			return s.Background
+		}
+	}
+	if s, err := loadSpeechSettings(); err == nil {
+		return s.Background
+	}
+	return voiceLLMConfig{}
+}
+
 // resolveVoiceLLM 把 voice.llm 解析成实际装配用的 provider/model/effort。
 //
 // 空字段跟随全局（globalProv/globalModel）；非法值**不静默忽略** —— 回落到能用的值，
 // 并把原因放进 problems（调用方发 voice_event error，用户能看见是配置没生效而不是「没反应」）。
 func (m *manager) resolveVoiceLLM(cfg voiceLLMConfig, globalProv, globalModel string) (prov, model, effort string, problems []string) {
+	return m.resolveVoiceLLMWithLabel("voice.llm", cfg, globalProv, globalModel)
+}
+
+// resolveVoiceLLMWithLabel 同 resolveVoiceLLM，label 进告警文案（voice.llm / voice.background.llm）。
+func (m *manager) resolveVoiceLLMWithLabel(label string, cfg voiceLLMConfig, globalProv, globalModel string) (prov, model, effort string, problems []string) {
 	prov, model = globalProv, globalModel
 	p := strings.TrimSpace(cfg.Provider)
 	mm := strings.TrimSpace(cfg.Model)
@@ -149,7 +168,7 @@ func (m *manager) resolveVoiceLLM(cfg voiceLLMConfig, globalProv, globalModel st
 		if m.provCfg.providerExists(p) {
 			prov = p
 		} else {
-			problems = append(problems, fmt.Sprintf("voice.llm.provider %q 未配置或已删除，已回退全局 provider %q", p, globalProv))
+			problems = append(problems, fmt.Sprintf("%s.provider %q 未配置或已删除，已回退全局 provider %q", label, p, globalProv))
 			p = ""
 		}
 	}
@@ -161,10 +180,10 @@ func (m *manager) resolveVoiceLLM(cfg voiceLLMConfig, globalProv, globalModel st
 		if owner := m.provCfg.providerForModel(mm); owner != "" {
 			prov, model = owner, mm
 		} else {
-			problems = append(problems, fmt.Sprintf("voice.llm.model %q 不属于 provider %q，已回退全局模型 %q", mm, prov, globalModel))
+			problems = append(problems, fmt.Sprintf("%s.model %q 不属于 provider %q，已回退全局模型 %q", label, mm, prov, globalModel))
 		}
 	case mm != "":
-		problems = append(problems, fmt.Sprintf("voice.llm.model %q 不属于 provider %q，已改用该 provider 的默认模型", mm, prov))
+		problems = append(problems, fmt.Sprintf("%s.model %q 不属于 provider %q，已改用该 provider 的默认模型", label, mm, prov))
 		model = m.provCfg.defaultModelIn(prov)
 	case p != "":
 		// 只钉了 provider：用该 provider 的默认模型（不能把全局模型挂到别的 provider 名下）
@@ -174,7 +193,7 @@ func (m *manager) resolveVoiceLLM(cfg voiceLLMConfig, globalProv, globalModel st
 		if validReasoningEffort(e) {
 			effort = e
 		} else {
-			problems = append(problems, fmt.Sprintf("voice.llm.effort %q 非法（可选 none|minimal|low|medium|high|xhigh|max），已用默认档位", e))
+			problems = append(problems, fmt.Sprintf("%s.effort %q 非法（可选 none|minimal|low|medium|high|xhigh|max），已用默认档位", label, e))
 		}
 	}
 	return prov, model, effort, problems
@@ -200,7 +219,13 @@ func (m *manager) applyVoiceLLMConfig() {
 		bs.emitVoiceError("voice_llm_invalid", p)
 	}
 	curProv, curModel, curEffort := bs.modelCfg()
+	// 后台模型（voice.background.llm）改了也要重建 loop（voice_background 工具在装配期
+	// 构建后台 loop 并持有模型）。前端模型不变时不动 bs 的显式配置，只重建挂工具。
+	bgChanged := bs.voiceFront && bs.voiceBgKey != voiceLLMKey(m.voiceBackgroundLLMConfigFor())
 	if curProv == prov && curModel == model && curEffort == effort {
+		if bgChanged {
+			m.rebuildLoop(bs)
+		}
 		return
 	}
 	bs.editModelCfg(prov, model, effort)

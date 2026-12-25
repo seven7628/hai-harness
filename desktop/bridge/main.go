@@ -167,6 +167,8 @@ type personaProfile struct {
 	withBash     bool // Work 无 bash（办公助理不跑命令）
 	withAgent    bool // Work 无 agent_*/plan_submit（不派子 agent / 不规划）
 	replaceBase  bool // systemPrompt 自带行为契约时停用 SDK DefaultSystemPrompt（防重复拼接）
+	// voiceFront 实时语音前台（voice.global）：附加语音对话提示词与 voice_background 工具。
+	voiceFront bool
 }
 
 var profiles = map[string]personaProfile{
@@ -318,6 +320,10 @@ type bridgeSession struct {
 	// 「这个会话现在的工作目录是哪个」只能问引擎（工具描述里就带着它）。
 	// 留着引用也让「重建后 cwd 是否还在」这类不变量**可被测试直接断言**。
 	eng *tools.Engine
+	// voiceFront 实时语音前台会话（voice.global）：rebuildLoop 后需重挂 voice_background 工具。
+	voiceFront bool
+	// voiceBgKey 上次装配 voice_background 时的 voice.background.llm 指纹（热更新检测）。
+	voiceBgKey string
 	// runtime 本会话所属的工作区运行态（rebuildLoop 用它取技能/插件/MCP/子代理）。
 	// nil = 旧会话（按 bs.workspace 兜底 re-resolve）。
 	runtime *workspaceRuntime
@@ -2590,8 +2596,13 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 		skillCaps = skillCapabilitiesFor(m.provCfg, opts.hub.Agent.Provider, opts.hub.Agent.Model, eng)
 		hubEng = eng
 	} else {
+		prof := profiles["code"] // 默认 Persona = code
+		if opts.voiceLLM != nil {
+			// 全局语音会话：语音前台 profile（追加语音提示词 + voice_background 工具）。
+			prof = voiceProfile
+		}
 		loop, effortRef, skillCaps, eng = m.buildLoop(ws, id, llmProv, llmModel, effort, wd,
-			func() context.Context { return s.Context() }, reg, qw, sk, profiles["code"], &sandboxReleaseGate{m: m, ws: wsPath, id: id}) // 默认 Persona = code
+			func() context.Context { return s.Context() }, reg, qw, sk, prof, &sandboxReleaseGate{m: m, ws: wsPath, id: id})
 	}
 	startupLog("A6.buildLoop", loopStart)
 	nsStart := time.Now()
@@ -2641,6 +2652,10 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 		session.WithHookCwd(wsPath),
 		hookOpt,
 		session.WithAITitle(restoredTitle), // 恢复 AI 标题（空 = 未生成/新会话）
+		// 摘离工具任务完成 → 语音会话走 background_report 轮播报（无活跃语音运行时回落默认路径）。
+		session.WithTaskResultIntercept(func(taskID, name, result, status string, usage core.Usage, err error) bool {
+			return bs.reportTaskResultToVoice(taskID, name, result, status, usage, err)
+		}),
 		session.WithEventHandler(func(_ context.Context, e events.Event) {
 			bs.emit(e) // 转发会话级事件（session_closed 等）
 			// 摘离工具任务完成 → TaskResultDelivered（toolTaskSink → PushTaskResult 发出）：
@@ -2657,6 +2672,12 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	startupLog("A6.NewSession", nsStart)
 	ctx, cancel := context.WithCancel(context.Background())
 	bs = &bridgeSession{m: m, id: id, wd: wd, eng: eng, runtime: ws, s: s, hookDisp: hookDisp, loop: loop, effort: effort, subagentEffort: effortRef, skillCaps: skillCaps, model: llmModel, provider: llmProv, persona: "code", ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), out: m.out, workspace: wsPath, metrics: m.metrics, eventsDir: eventsDir, questions: qw, mobile: m.mobileHub(), hubPumpQueue: m.scheduleHubPump, hubBudgetCheck: m.hubBudgetCheck, hubFinishTask: func(ae *events.AgentEnd) { m.finishHubTask(bs, ae) }, hubTaskRunning: func(runID string) { m.markHubTaskRunning(bs, runID) }}
+	if opts.voiceLLM != nil && opts.hub == nil {
+		// 实时语音前台：persona=voice（rebuildLoop 读 voiceProfile），挂 voice_background 工具。
+		bs.persona = voiceProfile.name
+		bs.voiceFront = true
+		m.attachVoiceBackgroundTool(bs, eng)
+	}
 	// hooks 可观测/异步结果出口（bs 已赋值：observer 走 bs.emit，sink 走宿主回注）。
 	m.attachHookRuntime(bs, hookDisp)
 	bs.hubInterrupt = func() { bs.s.Interrupt() }
@@ -2752,6 +2773,11 @@ func (m *manager) createIn(ws *workspaceRuntime, id, effort string, opts session
 	// 队列内消息按 FIFO 消费；与 interrupt 同时触发时 abort 立即生效（对运行中 ctx 直接作用），
 	// 推送只入队、无竞争——无需特殊排序代码。
 	reg.SetOnTaskDone(func(taskID, name, result string, status subagent.TaskStatus, usage core.Usage, err error) {
+		// 语音会话：后台任务终态先交给语音 actor（background_report 轮口语播报）；
+		// 无活跃语音运行时/actor 队列满 → 返回 false，回落默认结果投递（不静默丢）。
+		if bs.reportTaskResultToVoice(taskID, name, result, string(status), usage, err) {
+			return
+		}
 		// usage 随结果一并回传（TaskResultDelivered.Usage）：任务卡片展示 tokens + 成本，
 		// 会话级累计另经 Registry.TotalUsage 合成（不重复记账）。
 		if perr := s.PushTaskResultUsage(taskID, name, result, string(status), usage, err); perr != nil {
@@ -7216,6 +7242,9 @@ func (m *manager) rebuildLoop(bs *bridgeSession) {
 		return
 	}
 	profile := profiles[bs.persona]
+	if bs.persona == voiceProfile.name {
+		profile = voiceProfile
+	}
 	ws := bs.runtime
 	if ws == nil {
 		ws = m.runtime(bs.workspace) // 兜底：本提交之前创建的会话没有 runtime 快照
@@ -7236,6 +7265,9 @@ func (m *manager) rebuildLoop(bs *bridgeSession) {
 	bs.eng = eng
 	bs.subagentEffort = effortRef // 子 agent 档位持有者随新引擎换代（旧引擎的 loop 已废弃）
 	bs.skillCaps = caps           // 与本次 loop 注入清单的**同一对象**（skills 命令读它）
+	if bs.voiceFront {
+		m.attachVoiceBackgroundTool(bs, eng)
+	}
 	wireAgentResume(bs, eng)
 }
 

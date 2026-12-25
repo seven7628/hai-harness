@@ -291,6 +291,18 @@ export interface VoiceLLMSettings {
   model?: string
   effort?: string
 }
+// 后台工作 Agent 的 LLM（voice.background.llm）：语音前台通过 voice_background 把长任务
+// 交给它异步执行（完整工具面）。空字段跟随全局 active / 首选模型。
+export interface VoiceBackgroundSettings {
+  llm?: VoiceLLMSettings
+}
+// 语音归属门（voice.gate）：回声/低置信度/附和词/常开麦注意力过滤。默认只开回声过滤。
+export interface VoiceGateSettings {
+  echo?: boolean
+  low_confidence?: number
+  backchannel_idle?: boolean
+  ambient?: boolean
+}
 export interface VoiceSettings {
   enabled?: boolean
   mode?: 'text_only' | 'text_speech' | 'realtime_voice'
@@ -302,6 +314,8 @@ export interface VoiceSettings {
   asr?: VoiceASRSettings
   speech?: VoiceSpeechSettings
   llm?: VoiceLLMSettings
+  background?: VoiceBackgroundSettings
+  gate?: VoiceGateSettings
 }
 
 // Session Mesh 会话间通信（docs/SESSION_MESH_COLLABORATION.md）。

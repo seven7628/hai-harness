@@ -1456,7 +1456,9 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     if (!captureRef.current || inputActiveRef.current) return
     if (status === 'ready' || status === 'idle' || status === 'interrupted') {
       activateInput()
-    } else if (bargeIn && (status === 'speaking' || status === 'thinking')) {
+    } else if (bargeIn && (status === 'speaking' || status === 'thinking' || status === 'transcribing')) {
+      // transcribing 也保持输入在线：端点后到终稿之间（ASR 200-300ms）不再断流，
+      // 用户停顿后接着说不会丢句；服务端把新输入当下一轮（不取消正在转写的轮）。
       activateInput()
     }
   }, [micOn, activeSessionId, status, bargeIn, activateInput])

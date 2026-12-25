@@ -347,6 +347,46 @@ func applySpeechSettingsPayload(cur speechSettings, p map[string]any) (speechSet
 			return out, fmt.Errorf("voice.llm.effort 非法: %q（可选 none|minimal|low|medium|high|xhigh|max，或留空跟随全局）", out.LLM.Effort)
 		}
 	}
+	// 后台工作 Agent 的 LLM（voice.background.llm）：语义同 voice.llm（空 = 跟随全局）。
+	if bg, ok := p["background"].(map[string]any); ok {
+		if llm, ok := bg["llm"].(map[string]any); ok {
+			if v, ok := llm["provider"].(string); ok {
+				out.Background.Provider = strings.TrimSpace(v)
+			}
+			if v, ok := llm["model"].(string); ok {
+				out.Background.Model = strings.TrimSpace(v)
+			}
+			if v, ok := llm["effort"].(string); ok {
+				out.Background.Effort = strings.TrimSpace(v)
+			}
+			if out.Background.Effort != "" && !validReasoningEffort(out.Background.Effort) {
+				return out, fmt.Errorf("voice.background.llm.effort 非法: %q（可选 none|minimal|low|medium|high|xhigh|max，或留空跟随全局）", out.Background.Effort)
+			}
+		}
+	}
+	// 归属门（voice.gate）：默认只开回声过滤；显式字段覆盖。
+	if gate, ok := p["gate"].(map[string]any); ok {
+		if v, ok := gate["echo"].(bool); ok {
+			out.Gate.Echo = v
+		}
+		if v, ok := gate["low_confidence"].(float64); ok {
+			if v < 0 || v > 1 {
+				return out, fmt.Errorf("voice.gate.low_confidence 必须在 0..1 之间，收到 %v", v)
+			}
+			out.Gate.LowConfidence = v
+		} else if v, ok := gate["low_confidence"].(int); ok {
+			if v < 0 || v > 1 {
+				return out, fmt.Errorf("voice.gate.low_confidence 必须在 0..1 之间，收到 %d", v)
+			}
+			out.Gate.LowConfidence = float64(v)
+		}
+		if v, ok := gate["backchannel_idle"].(bool); ok {
+			out.Gate.BackchannelIdle = v
+		}
+		if v, ok := gate["ambient"].(bool); ok {
+			out.Gate.Ambient = v
+		}
+	}
 	return out, nil
 }
 
@@ -432,6 +472,15 @@ func speechSettingsPayload(s speechSettings, hasKey bool) map[string]any {
 		},
 		"llm": map[string]any{
 			"provider": s.LLM.Provider, "model": s.LLM.Model, "effort": s.LLM.Effort,
+		},
+		"background": map[string]any{
+			"llm": map[string]any{
+				"provider": s.Background.Provider, "model": s.Background.Model, "effort": s.Background.Effort,
+			},
+		},
+		"gate": map[string]any{
+			"echo": s.Gate.Echo, "low_confidence": s.Gate.LowConfidence,
+			"backchannel_idle": s.Gate.BackchannelIdle, "ambient": s.Gate.Ambient,
 		},
 		"policy": map[string]any{
 			"streaming":               p.Streaming,

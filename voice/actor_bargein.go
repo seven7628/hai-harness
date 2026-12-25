@@ -94,6 +94,8 @@ func (r *Runtime) feedBargeIn(data []byte) bool {
 		}
 	}
 	r.maybeBargeASR(keywordOnly)
+	// 用户只是「嗯/好的」附和：不打断播报（融合路不累计 speechMs，关键字也不匹配）。
+	in.SuppressSpeech = isBackchannelText(r.bargeTranscript)
 	dec := r.barge.Feed(in)
 	if !dec.Trigger {
 		return false

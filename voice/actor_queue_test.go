@@ -1,0 +1,172 @@
+package voice
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+)
+
+// seqAgent 每次 SubmitTurn 分配独立 run id（run_1、run_2…），用于验证串行提交队列。
+type seqAgent struct {
+	mu      sync.Mutex
+	submits []SubmitTurnRequest
+	reports []SubmitBackgroundReportRequest
+	nextRun int
+}
+
+func (a *seqAgent) SubmitTurn(_ context.Context, req SubmitTurnRequest) (SubmitTurnResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.submits = append(a.submits, req)
+	a.nextRun++
+	return SubmitTurnResult{Status: SubmitAccepted, RunID: fmt.Sprintf("run_%d", a.nextRun)}, nil
+}
+
+func (a *seqAgent) SubmitBackgroundReport(_ context.Context, req SubmitBackgroundReportRequest) (SubmitTurnResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.reports = append(a.reports, req)
+	a.nextRun++
+	return SubmitTurnResult{Status: SubmitAccepted, RunID: fmt.Sprintf("run_%d", a.nextRun)}, nil
+}
+
+func (a *seqAgent) CancelRun(context.Context, CancelRunRequest) error { return nil }
+func (a *seqAgent) InjectContext(context.Context, ContextNote) error  { return nil }
+
+func (a *seqAgent) submitCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.submits)
+}
+
+func (a *seqAgent) submitsSnapshot() []SubmitTurnRequest {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]SubmitTurnRequest(nil), a.submits...)
+}
+
+// 连续听（B0）：第二轮在上一轮还在 Processing 时完成转写/提交 → 必须排队，
+// 等上一轮 run 结束才 SubmitTurn（否则第二句会被会话 pollInputs 当插话吞掉）。
+func TestQueuedTurnSubmitWaitsForPreviousRun(t *testing.T) {
+	agent := &seqAgent{}
+	speech := &fakeSpeech{}
+	out := &fakeOut{}
+	store := &fakeStore{}
+	cfg := SessionConfig{
+		VoiceSessionID: "vs_q", Workspace: "/tmp/ws", AgentSessionID: "sess_q", Mode: "realtime_voice",
+		Endpointing:   EndpointingConfig{Vad: VadEnergy, FrameMs: 20, SpeechStartFrames: 3, MinSpeechMs: 120, SilenceMs: 600, MaxUtteranceMs: 30000, CooldownMs: 0, PrerollMs: 100},
+		InstanceEpoch: 1, SealWindow: 50 * time.Millisecond, ASRTimeout: 2 * time.Second,
+	}
+	rt, err := NewRuntime(cfg, agent, speech, out, store, newFakeASR("你好。"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+	out.waitControl(t, "voice.session.ready", time.Second)
+
+	sendSpeechAndStop(t, rt, "in_q1", 15)
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return len(s.Turns) >= 1 && s.Turns[0].Status == TurnProcessing && agent.submitCount() == 1
+	}, 2*time.Second)
+	first := agent.submitsSnapshot()[0]
+	// 第一轮还在 Processing（run_1 未结束）时，第二句说完并转写完成。
+	sendSpeechAndStop(t, rt, "in_q2", 15)
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return len(s.Turns) >= 2 && s.Turns[1].Status == TurnCommitted
+	}, 2*time.Second)
+	time.Sleep(50 * time.Millisecond)
+	if got := agent.submitCount(); got != 1 {
+		t.Fatalf("second turn submitted while first run active: submits=%d (queue must hold it)", got)
+	}
+	// 第一轮 run 收尾 → 自动提交第二轮。
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentTurnBound, TurnID: first.TurnID, RunID: "run_1"}})
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentRunEndedEv, TurnID: first.TurnID, RunID: "run_1", Status: "completed"}})
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return agent.submitCount() == 2 && s.Turns[1].AgentRunID == "run_2"
+	}, 2*time.Second)
+	subs := agent.submitsSnapshot()
+	if subs[1].TurnID == subs[0].TurnID {
+		t.Fatalf("queued turn reused previous turn id: %+v", subs)
+	}
+}
+
+// blockingASR 第一次 Transcribe 阻塞到 release 关闭（模拟 ASR 在途），之后立即返回。
+type blockingASR struct {
+	release chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	calls   int
+}
+
+func (b *blockingASR) Name() string                  { return "blocking-asr" }
+func (b *blockingASR) Capabilities() ASRCapabilities { return ASRCapabilities{MaxAudioMs: 300000} }
+func (b *blockingASR) Transcribe(ctx context.Context, _ ASRRequest) (ASRResult, error) {
+	b.mu.Lock()
+	b.calls++
+	call := b.calls
+	b.mu.Unlock()
+	if call == 1 {
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return ASRResult{}, ctx.Err()
+		}
+	}
+	return ASRResult{Text: "你好。", Language: "zh-CN"}, nil
+}
+
+// 连续听（B0）：新一轮 input 在前一轮还在 Transcribing 时打开，不能把前一轮
+// 以 superseded 取消（此前 onInputStarted 会杀掉正在转写的轮次 → 用户停顿后
+// 接着说会丢句）。
+func TestNewInputDoesNotCancelTranscribingTurn(t *testing.T) {
+	asr := &blockingASR{release: make(chan struct{})}
+	rt, _, _, out, _ := newTestRuntime(t, asr)
+	out.waitControl(t, "voice.session.ready", time.Second)
+	sendSpeechAndStop(t, rt, "in_t1", 12)
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return len(s.Turns) == 1 && s.Turns[0].Status == TurnTranscribing
+	}, 2*time.Second)
+	firstTurnID := func() string {
+		snap, err := rt.Snapshot(context.Background())
+		if err != nil || len(snap.Turns) == 0 {
+			return ""
+		}
+		return snap.Turns[0].ID
+	}()
+	// 前一轮还在转写时立即打开下一段 input 并说话。
+	sendInput(t, rt, "in_t2")
+	for i := 0; i < 12; i++ {
+		if err := rt.Send(MsgAudioFrame{InputID: "in_t2", Data: loudFrames(1)}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(4 * time.Millisecond)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(out.eventsSnapshot()) > 0 {
+			for _, ev := range out.eventsSnapshot() {
+				if ev.Type == "voice.speech.started" {
+					if tid, _ := ev.Payload["turn_id"].(string); tid != "" && tid != firstTurnID {
+						goto started
+					}
+				}
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("second speech did not start a new turn")
+started:
+	snap, err := rt.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Turns[0].Status != TurnTranscribing {
+		t.Fatalf("transcribing turn status = %s, want transcribing (must not be superseded)", snap.Turns[0].Status)
+	}
+	close(asr.release)
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return s.Turns[0].Status == TurnCompleted || s.Turns[0].Status == TurnProcessing
+	}, 2*time.Second)
+}

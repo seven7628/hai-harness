@@ -1158,3 +1158,26 @@ test('voice.llm（语音助手专用 LLM）白名单可写：三字段落盘，�
   assert.equal(bad.ok, false)
   if (!bad.ok) assert.match(bad.error, /unknown settings key voice\.llm\.temperature/)
 })
+test('voice.background.llm 与 voice.gate 白名单可写，未知子键仍被拒', () => {
+  const raw: JsonObject = { schema_version: 2, voice: { mode: 'realtime_voice' } }
+  const ok = applySettingsPatch(raw, {
+    voice: {
+      background: { llm: { provider: 'deepseek', model: 'deepseek-chat', effort: 'low' } },
+      gate: { echo: false, low_confidence: 0.35, backchannel_idle: true, ambient: false },
+    },
+  })
+  assert.ok(ok.ok, ok.ok ? '' : ok.error)
+  if (!ok.ok) return
+  assert.deepEqual(ok.raw.voice.background, { llm: { provider: 'deepseek', model: 'deepseek-chat', effort: 'low' } })
+  const gate = ok.raw.voice.gate as JsonObject
+  assert.equal(gate.echo, false)
+  assert.equal(gate.low_confidence, 0.35)
+  assert.ok(explicitPathsOf(ok.raw).includes('voice.background.llm.model'))
+  assert.ok(explicitPathsOf(ok.raw).includes('voice.gate.backchannel_idle'))
+  const bad = applySettingsPatch({ schema_version: 2 }, { voice: { background: { llm: { temperature: 1 } } } })
+  assert.equal(bad.ok, false)
+  if (!bad.ok) assert.match(bad.error, /unknown settings key voice\.background\.llm\.temperature/)
+  const badGate = applySettingsPatch({ schema_version: 2 }, { voice: { gate: { timeout: 1 } } })
+  assert.equal(badGate.ok, false)
+  if (!badGate.ok) assert.match(badGate.error, /unknown settings key voice\.gate\.timeout/)
+})

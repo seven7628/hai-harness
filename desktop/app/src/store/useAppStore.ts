@@ -15376,6 +15376,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       ...(next.endpointing !== undefined ? { endpointing: next.endpointing } : {}),
       ...(next.asr !== undefined ? { asr: next.asr } : {}),
       ...(next.llm !== undefined ? { llm: next.llm } : {}),
+      ...(next.background !== undefined ? { background: next.background } : {}),
+      ...(next.gate !== undefined ? { gate: next.gate } : {}),
     }
     const bridgeResp = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
       send({ type: 'speech_config_set', payload }, false, (resp) => resolve({ ok: resp.ok, error: resp.error }))

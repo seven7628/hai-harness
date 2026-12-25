@@ -560,6 +560,10 @@ function SpeechSection() {
   const [llmProvider, setLlmProvider] = useState(voice.llm?.provider ?? '')
   const [llmModel, setLlmModel] = useState(voice.llm?.model ?? '')
   const [llmEffort, setLlmEffort] = useState(voice.llm?.effort ?? '')
+  // 后台工作 Agent 的模型（voice.background.llm）：前台 voice_background 派出的长任务用它。
+  const [bgLlmProvider, setBgLlmProvider] = useState(voice.background?.llm?.provider ?? '')
+  const [bgLlmModel, setBgLlmModel] = useState(voice.background?.llm?.model ?? '')
+  const [bgLlmEffort, setBgLlmEffort] = useState(voice.background?.llm?.effort ?? '')
   const providerSettings = useAppStore((s) => s.settings.provider)
   const fetchedModels = useAppStore((s) => s.fetchedModels)
   const activeProvider = typeof providerSettings.active === 'string' ? providerSettings.active : ''
@@ -569,6 +573,10 @@ function SpeechSection() {
   const unlistedProvider = unlistedValue(llmProvider, llmProviderIds)
   const unlistedModel = unlistedValue(llmModel, llmModels)
   const unlistedLlmEffort = unlistedValue(llmEffort, EFFORT_VALUES)
+  const bgLlmModels = modelsForProvider(providerSettings, fetchedModels, bgLlmProvider || activeProvider)
+  const unlistedBgProvider = unlistedValue(bgLlmProvider, llmProviderIds)
+  const unlistedBgModel = unlistedValue(bgLlmModel, bgLlmModels)
+  const unlistedBgLlmEffort = unlistedValue(bgLlmEffort, EFFORT_VALUES)
   const effChoices = effortChoices()
   const [apiKey, setApiKey] = useState('')
   const [err, setErr] = useState('')
@@ -617,6 +625,11 @@ function SpeechSection() {
     setLlmModel(voice.llm?.model ?? '')
     setLlmEffort(voice.llm?.effort ?? '')
   }, [voice.llm?.provider, voice.llm?.model, voice.llm?.effort])
+  useEffect(() => {
+    setBgLlmProvider(voice.background?.llm?.provider ?? '')
+    setBgLlmModel(voice.background?.llm?.model ?? '')
+    setBgLlmEffort(voice.background?.llm?.effort ?? '')
+  }, [voice.background?.llm?.provider, voice.background?.llm?.model, voice.background?.llm?.effort])
   const latestTask = useVoiceStore((s) => {
     if (!activeSessionId) return undefined
     const sess = s.sessions[activeSessionId]
@@ -669,6 +682,15 @@ function SpeechSection() {
               provider: llmProvider.trim(),
               model: llmModel.trim(),
               effort: llmEffort.trim(),
+            },
+            background: {
+              ...(voice.background ?? {}),
+              llm: {
+                ...(voice.background?.llm ?? {}),
+                provider: bgLlmProvider.trim(),
+                model: bgLlmModel.trim(),
+                effort: bgLlmEffort.trim(),
+              },
             },
           }
         : {}),
@@ -920,6 +942,66 @@ function SpeechSection() {
                   ...(unlistedLlmEffort ? [{ value: unlistedLlmEffort, label: `${unlistedLlmEffort} · ${t('hub.option.unlisted')}`, disabled: true }] : []),
                 ]}
                 onChange={setLlmEffort}
+              />
+            </div>
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.bgLlm')}</div>
+                <div className="set-desc">{t('settings.speech.bgLlm.desc')}</div>
+              </div>
+            </div>
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.llm.provider')}</div>
+                <div className="set-desc">{t('settings.speech.llm.provider.desc')}</div>
+              </div>
+              <Sel
+                className="set-select"
+                value={bgLlmProvider}
+                placeholder={t('settings.speech.llm.followGlobal')}
+                options={[
+                  { value: '', label: t('settings.speech.llm.followGlobal') },
+                  ...(unlistedBgProvider ? [{ value: unlistedBgProvider, label: `${unlistedBgProvider} · ${t('hub.option.unlisted')}`, disabled: true }] : []),
+                  ...llmProviders.map((p) => ({ value: p.id, label: p.label })),
+                ]}
+                onChange={(v) => {
+                  setBgLlmProvider(v)
+                  const prov = v || activeProvider
+                  setBgLlmModel((cur) => chooseModelOnProviderSwitch(cur, modelsForProvider(providerSettings, fetchedModels, prov)))
+                }}
+              />
+            </div>
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.llm.model')}</div>
+                <div className="set-desc">{t('settings.speech.llm.model.desc')}</div>
+              </div>
+              <Sel
+                className="set-select"
+                value={bgLlmModel}
+                placeholder={t('settings.speech.llm.modelFollow')}
+                options={[
+                  { value: '', label: t('settings.speech.llm.modelFollow') },
+                  ...(unlistedBgModel ? [{ value: unlistedBgModel, label: `${unlistedBgModel} · ${t('hub.option.unlisted')}`, disabled: true }] : []),
+                  ...bgLlmModels.map((m) => ({ value: m, label: m })),
+                ]}
+                onChange={setBgLlmModel}
+              />
+            </div>
+            <div className="set-row">
+              <div>
+                <div className="set-label">{t('settings.speech.llm.effort')}</div>
+                <div className="set-desc">{t('settings.speech.llm.effort.desc')}</div>
+              </div>
+              <Sel
+                className="set-select"
+                value={bgLlmEffort}
+                options={[
+                  { value: '', label: t('settings.speech.llm.effortDefault') },
+                  ...effChoices.filter((c) => c.value !== '').map((c) => ({ value: c.value, label: c.label })),
+                  ...(unlistedBgLlmEffort ? [{ value: unlistedBgLlmEffort, label: `${unlistedBgLlmEffort} · ${t('hub.option.unlisted')}`, disabled: true }] : []),
+                ]}
+                onChange={setBgLlmEffort}
               />
             </div>
           </>

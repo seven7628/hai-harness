@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/seven7628/hai-harness/core"
 	"github.com/seven7628/hai-harness/voice/bargein"
 
 	"github.com/seven7628/hai-harness/events/integration"
@@ -109,6 +110,40 @@ type MsgASRResult struct {
 	TurnID  string
 	Result  ASRResult
 	Err     error
+	// Speculative = 复用了提前发出的投机终稿结果（只用于耗时口径标注）。
+	Speculative bool
+}
+
+// MsgSpecASR 投机终稿 ASR 的结果：对「疑似说完」时拍的快照提前转写；
+// 端点到来且内容没变时直接复用，否则丢弃重跑（见 maybeSpeculativeASR）。
+type MsgSpecASR struct {
+	ReqID   uint64
+	InputID string
+	TurnID  string
+	Result  ASRResult
+	Err     error
+}
+
+// specASR 一次投机终稿转写的 actor 侧状态（同一次 utterance 只跑一发）。
+type specASR struct {
+	reqID      uint64
+	turnID     string
+	inputID    string
+	format     AudioFormat
+	durationMs int64
+	// speechMs 拍快照时的 VAD 语音时长；之后只要检测到更多语音帧就作废
+	// （用户又说了 → 快照过期）。
+	speechMs int
+
+	valid  bool
+	done   bool
+	result ASRResult
+	err    error
+
+	// 端点先到、结果后到时等待用的上下文（此时 currentInput 可能已被 input.stopped 清空）。
+	atEndpoint    bool
+	endpointPCM   []byte
+	endpointDurMs int64
 }
 
 // MsgASRPartial 说话过程中的增量转写结果：只用于回显（voice.transcript.partial），
@@ -138,6 +173,41 @@ type MsgSubmitResult struct {
 	Result SubmitTurnResult
 	Err    error
 }
+
+// MsgBackgroundReport 后台任务终态（宿主在任务完成/失败时投给语音 actor）。
+// actor 创建 background_report 轮；用户正在说话或上一轮还在处理时先排队，
+// 空闲后经 AgentBridge.SubmitBackgroundReport 投进 agent 会话再播报。
+type MsgBackgroundReport struct {
+	TurnID string
+	TaskID string
+	Name   string
+	Result string
+	Status string // completed | failed | interrupted | abandoned
+	Error  string
+	Usage  core.Usage
+}
+
+type pendingReport struct {
+	TurnID string
+	TaskID string
+	Name   string
+	Result string
+	Status string
+	Error  string
+	Usage  core.Usage
+}
+
+// pendingSubmit 已转写提交、但在等上一轮（或报告轮）收尾的用户轮。
+// 连续听下用户说完一句就开下一段，第二句提交时必须等第一轮 run 结束再进会话，
+// 否则 Session.pollInputs 会把第二句当插话塞进第一轮，第二轮永远拿不到自己的响应。
+type pendingSubmit struct {
+	turnID string
+	req    SubmitTurnRequest
+}
+
+const maxPendingSubmits = 4
+
+const maxPendingReports = 8
 
 type MsgAudioLoaded struct {
 	ResponseID string
@@ -207,6 +277,11 @@ type Runtime struct {
 	persistDropped atomic.Int64
 	connEpoch      uint64 // actor-only: highest transport connection epoch seen via resume
 
+	// spec 投机终稿 ASR（强/弱句末 + 静音 ≥ probe 时提前对快照转写，端点复用）。
+	// actor-only：同一次 utterance 单飞；期间一旦有新语音帧就作废。
+	spec       *specASR
+	specReq    uint64
+	specCancel context.CancelFunc
 	// ── actor-only state (no mutex; only run goroutine touches) ──
 	currentInput       *VoiceInput
 	inputEndpointDone  bool
@@ -230,6 +305,9 @@ type Runtime struct {
 	bargeProber      *speechProber // 打断融合路的 Silero 判据（16k 单声道才建）
 	bargeVADProb     float64       // 最近一帧的 Silero 语音概率（门控打断 ASR）
 	inputAEC         bool          // 本次 input 客户端声明开了 AEC
+	// attentionUntil 注意力窗截止（手动 PTT/最近一次对助手说话后的一段窗口）。
+	// 只有开启 Gate.Ambient 时才用于归属判定；当前产品默认关闭。
+	attentionUntil time.Time
 	// outputEndedAt 播报结束（正常）的时刻：之后 250ms 的麦克风帧当回声尾巴丢掉。
 	outputEndedAt     time.Time
 	taskToResponse    map[string]string
@@ -250,6 +328,12 @@ type Runtime struct {
 	graceTimer        *time.Timer
 	closedReason      string
 	latency           map[string]*latencyTrack
+	// pendingReports 待提交的后台任务汇报（宿主任务终态 → 语音汇报轮）。
+	// 排队期间对应 VoiceTurn 已存在（TurnCommitted，Kind=background_report），
+	// reportBlocked 会把「仍在队里的报告轮」排除在阻塞判据外。
+	pendingReports []pendingReport
+	// pendingSubmits 已提交但等上一轮收尾的用户轮（连续听/连说多句时的串行提交队列）。
+	pendingSubmits []pendingSubmit
 }
 
 func NewRuntime(cfg SessionConfig, agent AgentBridge, speech SpeechBridge, out Outbound, store VoiceStore, asr ASRProvider) (*Runtime, error) {
@@ -529,12 +613,16 @@ func (r *Runtime) handle(msg any) {
 		r.onInputDegraded(m)
 	case MsgASRResult:
 		r.onASRResult(m)
+	case MsgSpecASR:
+		r.onSpecASR(m)
 	case MsgASRPartial:
 		r.onASRPartial(m)
 	case MsgBargeASR:
 		r.onBargeASR(m)
 	case MsgSubmitResult:
 		r.onSubmitResult(m)
+	case MsgBackgroundReport:
+		r.onBackgroundReport(m)
 	case MsgAgentEvent:
 		r.onAgentEvent(m.Event)
 	case MsgSpeechEvent:
@@ -685,9 +773,10 @@ func (r *Runtime) onInputStarted(m MsgInputStarted) {
 		r.emit("voice.error", map[string]any{"code": "session_not_active", "message": fmt.Sprintf("voice session status %s", r.session.Status)})
 		return
 	}
-	// A new input supersedes any uncommitted turn (02 §3.3).
+	// 只取消「还在听」的旧轮。已在转写/识别/提交/处理中的轮次属于上一句，
+	// 必须继续跑完 —— 连续听时下一段 input 会在 ASR/LLM 还没完成时就打开。
 	if r.activeTurnID != "" {
-		if t := r.session.Turns[r.activeTurnID]; t != nil && !t.Terminal() && t.Status != TurnCommitted && t.Status != TurnProcessing {
+		if t := r.session.Turns[r.activeTurnID]; t != nil && t.Status == TurnListening {
 			r.cancelTurn(t, "superseded")
 		}
 		r.activeTurnID = ""
@@ -700,8 +789,12 @@ func (r *Runtime) onInputStarted(m MsgInputStarted) {
 	r.inputEndpointDone = false
 	r.micIgnoredNotified = false
 	r.inputAEC = m.AEC
+	if m.PTT {
+		r.extendAttention()
+	}
 	r.resetBargeIn()
 	r.cancelPartialASR()
+	r.clearSpec()
 	r.vad = NewVAD(r.cfg.Endpointing, format.SampleRate, format.Channels)
 	r.emit("voice.input.accepted", map[string]any{"input_id": r.currentInput.ID, "format": format})
 }
@@ -742,7 +835,12 @@ func (r *Runtime) onAudioFrame(m MsgAudioFrame) {
 	for _, ev := range events {
 		r.handleVADEvent(ev)
 	}
+	// 投机终稿期间又检测到新语音帧（SpeechMs 增长）→ 快照过期，作废并允许稍后重试。
+	if !r.inputEndpointDone && r.spec != nil && r.spec.valid && r.vad.InSpeech() && r.vad.SpeechMs() > r.spec.speechMs {
+		r.clearSpec()
+	}
 	r.maybePartialASR()
+	r.maybeSpeculativeASR()
 }
 
 func (r *Runtime) onInputCancelled(m MsgInputCancelled) {
@@ -764,8 +862,11 @@ func (r *Runtime) onInputCancelled(m MsgInputCancelled) {
 	r.inputEndpointDone = false
 	r.partialTurnID = ""
 	r.cancelPartialASR()
+	r.clearSpec()
 	r.resetBargeIn()
 	r.vad.Reset()
+	r.flushPendingReports()
+	r.flushPendingSubmits()
 }
 
 func (r *Runtime) onInputDegraded(m MsgInputDegraded) {
@@ -813,6 +914,8 @@ func (r *Runtime) onInputStopped(m MsgInputStopped) {
 	r.inputEndpointDone = false
 	r.partialTurnID = ""
 	r.cancelPartialASR()
+	r.flushPendingReports()
+	r.flushPendingSubmits()
 }
 
 func (r *Runtime) handleVADEvent(ev VADEvent) {
@@ -823,7 +926,7 @@ func (r *Runtime) handleVADEvent(ev VADEvent) {
 	switch ev.Type {
 	case VADSpeechStarted:
 		if r.activeTurnID != "" {
-			if t := r.session.Turns[r.activeTurnID]; t != nil && !t.Terminal() && t.Status != TurnCommitted && t.Status != TurnProcessing {
+			if t := r.session.Turns[r.activeTurnID]; t != nil && t.Status == TurnListening {
 				r.cancelTurn(t, "superseded")
 			}
 		}
@@ -910,28 +1013,153 @@ func (r *Runtime) handleVADEvent(ev VADEvent) {
 			"timestamp": now.UTC().Format(time.RFC3339Nano),
 		})
 		r.emitTurnLatency(turn, "measuring")
+		// 投机终稿复用：端点到时若快照期间没有新语音（valid），直接用提前发出的结果：
+		//   - 已返回：立即推进（省掉整段 ASR 的 150–290ms）；
+		//   - 在途：转 Transcribing 等 MsgSpecASR，结果回来再推进；
+		//   - 出错/过期：清掉，走正常 startASR（不改变原有行为）。
+		if spec := r.spec; spec != nil && spec.valid && spec.turnID == turn.ID {
+			spec.atEndpoint = true
+			spec.endpointPCM = append([]byte(nil), ev.Audio...)
+			spec.endpointDurMs = ev.DurationMs
+			if spec.done {
+				result, specErr := spec.result, spec.err
+				r.clearSpec()
+				if specErr == nil && strings.TrimSpace(result.Text) != "" {
+					r.onASRResult(MsgASRResult{InputID: spec.inputID, TurnID: turn.ID, Result: result, Speculative: true})
+					return
+				}
+				r.startASR(turn, in, ev.Audio)
+				return
+			}
+			return
+		}
+		r.clearSpec()
 		r.startASR(turn, in, ev.Audio)
 	}
 }
 
 func (r *Runtime) startASR(turn *VoiceTurn, in *VoiceInput, pcm []byte) {
-	if r.asrStarted[turn.ID] {
+	r.startASRWith(turn, in.ID, in.Format, in.DurationMs, pcm)
+}
+
+func (r *Runtime) startASRWith(turn *VoiceTurn, inputID string, format AudioFormat, durationMs int64, pcm []byte) {
+	if turn == nil || r.asrStarted[turn.ID] {
 		return
 	}
 	r.asrStarted[turn.ID] = true
 	if r.asr == nil {
 		r.spawn(func() {
-			r.deliver(MsgASRResult{InputID: in.ID, TurnID: turn.ID, Err: errors.New("asr provider unavailable")})
+			r.deliver(MsgASRResult{InputID: inputID, TurnID: turn.ID, Err: errors.New("asr provider unavailable")})
 		})
 		return
 	}
-	req := ASRRequest{InputID: in.ID, Format: in.Format, PCM: append([]byte(nil), pcm...), DurationMs: in.DurationMs}
+	req := ASRRequest{InputID: inputID, Format: format, PCM: append([]byte(nil), pcm...), DurationMs: durationMs}
 	r.spawn(func() {
 		ctx, cancel := context.WithTimeout(r.ctx, r.cfg.ASRTimeout)
 		defer cancel()
 		res, err := r.asr.Transcribe(ctx, req)
-		r.deliver(MsgASRResult{InputID: in.ID, TurnID: turn.ID, Result: res, Err: err})
+		r.deliver(MsgASRResult{InputID: inputID, TurnID: turn.ID, Result: res, Err: err})
 	})
+}
+
+// ─────────────────────── 投机终稿 ASR（B1） ───────────────────────
+//
+// 语义端点只知道「文本看着说完了」，还要等满静音阈值才端点；这期间先对当前
+// utterance 快照提前跑一次整段 ASR（单飞）。端点到来时：
+//   - 快照之后没有新语音帧（SpeechMs 未增长）→ 复用结果，省掉端点后的整段等待；
+//   - 用户又说了 → 之前已经 clearSpec，重新走正常 ASR。
+// 失败不放大：任何错误都退回正常 ASR。
+
+func (r *Runtime) clearSpec() {
+	if r.specCancel != nil {
+		r.specCancel()
+		r.specCancel = nil
+	}
+	r.spec = nil
+}
+
+func (r *Runtime) maybeSpeculativeASR() {
+	if !r.cfg.SpeculativeASR || r.vad == nil || r.asr == nil || r.inputEndpointDone || r.currentInput == nil || r.activeTurnID == "" {
+		return
+	}
+	if r.spec != nil {
+		return
+	}
+	// 增量转写仍在途时别并发再发一发（本机 mlx 串行推理，两发会互相排队拖慢端点）。
+	if r.partialInFlight {
+		return
+	}
+	turn := r.session.Turns[r.activeTurnID]
+	if turn == nil || turn.Status != TurnListening {
+		return
+	}
+	hint := semanticHintOf(r.partialLastText)
+	if hint != semanticStrong && hint != semanticComplete {
+		return
+	}
+	if r.vad.TrailingSilenceMs() < r.cfg.SpeculativeASRProbeMs {
+		return
+	}
+	in := r.currentInput
+	format := in.Format.Normalize()
+	if r.vad.SpeechMs() == 0 {
+		return
+	}
+	pcm := append([]byte(nil), r.vad.UtteranceSnapshot()...)
+	if len(pcm) < r.partialMinBytes(format) {
+		return
+	}
+	bytesPerMs := voiceBytesPerMs(format)
+	if bytesPerMs < 1 {
+		bytesPerMs = 1
+	}
+	r.specReq++
+	spec := &specASR{
+		reqID: r.specReq, turnID: turn.ID, inputID: in.ID, format: format,
+		durationMs: int64(len(pcm) / bytesPerMs), speechMs: r.vad.SpeechMs(),
+		valid: true,
+	}
+	r.spec = spec
+	req := ASRRequest{InputID: in.ID, Format: format, PCM: pcm, DurationMs: spec.durationMs}
+	ctx, cancel := context.WithTimeout(r.ctx, r.cfg.ASRTimeout)
+	r.specCancel = cancel
+	r.spawn(func() {
+		defer cancel()
+		res, err := r.asr.Transcribe(ctx, req)
+		r.deliver(MsgSpecASR{ReqID: spec.reqID, InputID: in.ID, TurnID: turn.ID, Result: res, Err: err})
+	})
+}
+
+func (r *Runtime) onSpecASR(m MsgSpecASR) {
+	spec := r.spec
+	if spec == nil || spec.reqID != m.ReqID {
+		return // 旧发结果（快照已作废/新一次投机）
+	}
+	if r.specCancel != nil {
+		r.specCancel()
+		r.specCancel = nil
+	}
+	spec.done = true
+	spec.result = m.Result
+	spec.err = m.Err
+	if !spec.atEndpoint {
+		return // 端点还没到：先存着，端点时直接复用
+	}
+	turn := r.session.Turns[spec.turnID]
+	endpointPCM := spec.endpointPCM
+	endpointDurMs := spec.endpointDurMs
+	format := spec.format
+	inputID := spec.inputID
+	result, specErr := spec.result, spec.err
+	r.clearSpec()
+	if turn == nil || turn.Status != TurnTranscribing {
+		return
+	}
+	if specErr == nil && strings.TrimSpace(result.Text) != "" {
+		r.onASRResult(MsgASRResult{InputID: inputID, TurnID: turn.ID, Result: result, Speculative: true})
+		return
+	}
+	r.startASRWith(turn, inputID, format, endpointDurMs, endpointPCM)
 }
 
 // ─────────────────────── 增量转写（边说话边出字） ───────────────────────
@@ -963,6 +1191,10 @@ func (r *Runtime) cancelPartialASR() {
 }
 
 func (r *Runtime) partialMinBytes(format AudioFormat) int {
+	return int(r.cfg.PartialASRMinAudio.Milliseconds()) * voiceBytesPerMs(format)
+}
+
+func voiceBytesPerMs(format AudioFormat) int {
 	f := format.Normalize()
 	bytesPerMs := f.SampleRate * f.Channels * 2 / 1000
 	if f.Codec == "pcm8" {
@@ -971,11 +1203,16 @@ func (r *Runtime) partialMinBytes(format AudioFormat) int {
 	if bytesPerMs < 1 {
 		bytesPerMs = 1
 	}
-	return int(r.cfg.PartialASRMinAudio.Milliseconds()) * bytesPerMs
+	return bytesPerMs
 }
 
 func (r *Runtime) maybePartialASR() {
 	if r.cfg.PartialASRInterval <= 0 || r.asr == nil || r.partialInFlight || r.partialTurnID == "" {
+		return
+	}
+	// 播报期不跑增量转写：本机 mlx 的 ASR 与 TTS 串行共享推理 worker，空转的
+	// partial 会抢占 TTS 生成（打断关键字检测走 maybeBargeASR，另有一条节拍）。
+	if r.outputActive() {
 		return
 	}
 	in := r.currentInput
@@ -1075,6 +1312,12 @@ func (r *Runtime) applySemanticEndpoint(text string) {
 		return
 	}
 	switch semanticHintOf(text) {
+	case semanticStrong:
+		strong := r.cfg.SemanticStrongMs
+		if strong <= 0 {
+			strong = 180
+		}
+		r.vad.SetSemanticSilenceMs(strong)
 	case semanticComplete:
 		r.vad.SetSemanticSilenceMs(r.cfg.SemanticCompleteMs)
 	case semanticContinuing:
@@ -1082,6 +1325,38 @@ func (r *Runtime) applySemanticEndpoint(text string) {
 	default:
 		r.vad.SetSemanticSilenceMs(0)
 	}
+}
+
+// 语音归属门（M3，见 gate.go）：在 ASR 终稿之后、提交 Agent 之前裁决。
+// 只看能拿到的证据（本次文本 / 置信度 / 最近播报文本 / 输出状态），不做语义猜测。
+func (r *Runtime) gateTranscript(text string, confidence *float64) GateDecision {
+	cfg := r.cfg.Gate
+	if !cfg.Enabled() {
+		return GateAddress
+	}
+	var recent []string
+	for i := len(r.session.ResponseOrder) - 1; i >= 0 && len(recent) < 3; i-- {
+		if resp := r.session.Responses[r.session.ResponseOrder[i]]; resp != nil && strings.TrimSpace(resp.GeneratedText) != "" {
+			recent = append(recent, resp.GeneratedText)
+		}
+	}
+	attention := true
+	if cfg.Normalize().Ambient {
+		attention = !r.now().After(r.attentionUntil)
+	}
+	return cfg.Decide(GateInput{
+		Text: text, Confidence: confidence,
+		OutputActive: r.outputActive(), OutputEndedAt: r.outputEndedAt, Now: r.now(),
+		RecentAssistantTexts: recent, AttentionActive: attention,
+	})
+}
+
+func (r *Runtime) extendAttention() {
+	window := time.Duration(r.cfg.Gate.Normalize().AmbientWindowMs) * time.Millisecond
+	if window <= 0 {
+		window = 30 * time.Second
+	}
+	r.attentionUntil = r.now().Add(window)
 }
 
 func (r *Runtime) onASRResult(m MsgASRResult) {
@@ -1097,6 +1372,14 @@ func (r *Runtime) onASRResult(m MsgASRResult) {
 	if turn == nil || turn.Status != TurnTranscribing {
 		return
 	}
+	if r.spec != nil && r.spec.turnID == turn.ID {
+		r.clearSpec()
+	}
+	if m.Speculative {
+		if tr := r.ensureLatencyTrack(turn); tr != nil {
+			tr.asrReused = true
+		}
+	}
 	if m.Err != nil {
 		code := "asr_error"
 		if c, _, ok := ASRErrorInfo(m.Err); ok && c != "" {
@@ -1111,6 +1394,14 @@ func (r *Runtime) onASRResult(m MsgASRResult) {
 		r.cancelTurn(turn, "no_speech")
 		return
 	}
+	if decision := r.gateTranscript(text, m.Result.Confidence); decision != GateAddress {
+		r.emit("voice.turn.ignored", map[string]any{
+			"turn_id": turn.ID, "input_id": m.InputID, "reason": string(decision), "text": text,
+		})
+		r.cancelTurn(turn, "ignored:"+string(decision))
+		return
+	}
+	r.extendAttention()
 	transcript := Transcript{
 		ID:         r.newID("tr"),
 		InputID:    m.InputID,
@@ -1164,10 +1455,7 @@ func (r *Runtime) onASRResult(m MsgASRResult) {
 		TranscriptID: transcript.ID, Text: transcript.Text, Language: transcript.Language,
 		Confidence: transcript.Confidence, Timestamp: now,
 	}
-	r.spawn(func() {
-		res, err := r.agent.SubmitTurn(r.ctx, req)
-		r.deliver(MsgSubmitResult{TurnID: turn.ID, Result: res, Err: err})
-	})
+	r.enqueueTurnSubmit(turn, req)
 }
 
 func (r *Runtime) onSubmitResult(m MsgSubmitResult) {
@@ -1199,6 +1487,197 @@ func (r *Runtime) onSubmitResult(m MsgSubmitResult) {
 	r.persist("turn", turn)
 }
 
+// ─────────────────────── 后台任务汇报轮（前后台拆分 A） ───────────────────────
+//
+// 宿主在后台任务完成/失败时把终态投成 MsgBackgroundReport：actor 建一条
+// Kind=background_report 的 Turn（TurnCommitted），等用户没在说话、没有在途轮次
+// 时再调 AgentBridge 把 task_result 投进 agent 会话（TurnID 同名）→ AgentStart/
+// LLMStart/AgentEnd 经 TurnID 绑定回来，响应自然走 segmenter/TTS 播报。
+
+func (r *Runtime) isPendingReport(turnID string) bool {
+	for _, p := range r.pendingReports {
+		if p.TurnID == turnID {
+			return true
+		}
+	}
+	return false
+}
+
+// reportBlocked 报告轮能否现在提交：用户正在说话（input 未端点）/ 有活跃未终态轮 /
+// 有已提交但尚未完成的轮（含在途 report 轮）/ 有排队中的用户轮都等一等 —— 绝不把
+// task_result 塞进正在跑的 run（Session.pollInputs 会把它当插话插进当前回答）。
+func (r *Runtime) reportBlocked() bool {
+	// 注意：不能按「currentInput != nil && !inputEndpointDone」判阻塞 —— 连续听下
+	// 麦克风常开、idle 时也有一个未完端点的 input，那样报告会被永远卡住。
+	// 真正「用户在说话」= 存在未终态的 Listening/Transcribing/... 轮。
+	if len(r.pendingSubmits) > 0 {
+		return true
+	}
+	for _, t := range r.session.Turns {
+		if t == nil || t.Terminal() {
+			continue
+		}
+		if t.Kind == TurnKindBackgroundReport {
+			// 仍在排队的报告轮不算阻塞（它是待提交的），已提交的才算。
+			if (t.Status == TurnCommitted || t.Status == TurnProcessing) && !r.isPendingReport(t.ID) {
+				return true
+			}
+			continue
+		}
+		switch t.Status {
+		case TurnListening, TurnTranscribing, TurnRecognized, TurnCommitted, TurnProcessing:
+			return true
+		}
+	}
+	return false
+}
+
+// ─────────────────────── 用户轮串行提交（连续听 B0） ───────────────────────
+//
+// 连续听下用户在上一轮 ASR/LLM 还没完成时继续说话：新一轮照常收音/转写/提交，
+// 但不能在上一轮 run 还活跃时 SubmitTurn —— 否则会话的 pollInputs 会把新输入当
+// 插话塞进上一轮的回答（新轮拿不到自己的 AgentStart/响应，永远停在 committed）。
+// 所以已提交未收尾的轮（含报告轮）还在时，新一轮先进 pendingSubmits，等前者收尾再提交。
+
+func (r *Runtime) submitBlocked(exceptTurnID string) bool {
+	for _, t := range r.session.Turns {
+		if t == nil || t.ID == exceptTurnID {
+			continue
+		}
+		switch t.Status {
+		case TurnCommitted, TurnProcessing:
+			if t.Kind == TurnKindBackgroundReport && r.isPendingReport(t.ID) {
+				continue
+			}
+			return true
+		case TurnInterrupted:
+			if !r.turnRunEnded[t.ID] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *Runtime) submitTurnAsync(turn *VoiceTurn, req SubmitTurnRequest) {
+	if turn == nil {
+		return
+	}
+	r.spawn(func() {
+		res, err := r.agent.SubmitTurn(r.ctx, req)
+		r.deliver(MsgSubmitResult{TurnID: turn.ID, Result: res, Err: err})
+	})
+}
+
+func (r *Runtime) enqueueTurnSubmit(turn *VoiceTurn, req SubmitTurnRequest) {
+	if turn == nil {
+		return
+	}
+	if r.submitBlocked(turn.ID) {
+		if len(r.pendingSubmits) >= maxPendingSubmits {
+			r.failTurn(turn, "voice_queue_full", "too many queued voice turns")
+			return
+		}
+		r.pendingSubmits = append(r.pendingSubmits, pendingSubmit{turnID: turn.ID, req: req})
+		return
+	}
+	r.submitTurnAsync(turn, req)
+}
+
+func (r *Runtime) flushPendingSubmits() {
+	for len(r.pendingSubmits) > 0 {
+		next := r.pendingSubmits[0]
+		turn := r.session.Turns[next.turnID]
+		if turn == nil || turn.Terminal() {
+			r.pendingSubmits = r.pendingSubmits[1:]
+			continue
+		}
+		if r.submitBlocked(turn.ID) {
+			return
+		}
+		r.pendingSubmits = r.pendingSubmits[1:]
+		r.submitTurnAsync(turn, next.req)
+		// 提交后它仍是 Committed（等 MsgSubmitResult/AgentTurnBound），下一条等它收尾。
+		return
+	}
+}
+
+func (r *Runtime) onBackgroundReport(m MsgBackgroundReport) {
+	if r.session.Terminal() {
+		return
+	}
+	turnID := strings.TrimSpace(m.TurnID)
+	if turnID == "" {
+		turnID = r.newID("turn")
+	}
+	if _, exists := r.session.Turns[turnID]; exists {
+		return
+	}
+	if len(r.pendingReports) >= maxPendingReports {
+		r.emit("voice.background.task", map[string]any{
+			"phase": "dropped", "reason": "report_queue_full",
+			"task_id": m.TaskID, "task_name": m.Name, "status": m.Status,
+		})
+		return
+	}
+	now := r.now()
+	turn := &VoiceTurn{
+		ID:        turnID,
+		SessionID: r.session.ID,
+		InputID:   "task:" + m.TaskID,
+		Kind:      TurnKindBackgroundReport,
+		TaskID:    m.TaskID,
+		Status:    TurnCommitted,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	turn.CommittedAt = &now
+	r.session.Turns[turn.ID] = turn
+	r.session.TurnOrder = append(r.session.TurnOrder, turn.ID)
+	r.persist("turn", turn)
+	// 排队期只发 background.task（不动 UI 的 turn 状态：用户可能正在说话/听）；
+	// voice.turn.started{kind:background_report} 在实际提交时才发（见 flushPendingReports）。
+	r.emit("voice.background.task", map[string]any{
+		"phase": "queued", "task_id": m.TaskID, "task_name": m.Name,
+		"turn_id": turn.ID, "status": m.Status,
+	})
+	r.pendingReports = append(r.pendingReports, pendingReport{
+		TurnID: turnID, TaskID: m.TaskID, Name: m.Name,
+		Result: m.Result, Status: m.Status, Error: m.Error, Usage: m.Usage,
+	})
+	r.flushPendingReports()
+	r.flushPendingSubmits()
+}
+
+func (r *Runtime) flushPendingReports() {
+	if len(r.pendingReports) == 0 || r.reportBlocked() {
+		return
+	}
+	p := r.pendingReports[0]
+	r.pendingReports = r.pendingReports[1:]
+	turn := r.session.Turns[p.TurnID]
+	if turn == nil || turn.Terminal() {
+		r.flushPendingReports()
+		return
+	}
+	r.emit("voice.turn.started", map[string]any{
+		"turn_id": turn.ID, "input_id": turn.InputID, "kind": string(turn.Kind),
+		"task_id": p.TaskID, "task_name": p.Name, "status": p.Status,
+	})
+	r.emit("voice.background.task", map[string]any{
+		"phase": "submitting", "task_id": p.TaskID, "task_name": p.Name,
+		"turn_id": p.TurnID, "status": p.Status,
+	})
+	req := SubmitBackgroundReportRequest{
+		VoiceSessionID: r.session.ID, TurnID: p.TurnID, TaskID: p.TaskID,
+		Name: p.Name, Result: p.Result, Status: p.Status, Error: p.Error, Usage: p.Usage,
+	}
+	r.spawn(func() {
+		res, err := r.agent.SubmitBackgroundReport(r.ctx, req)
+		r.deliver(MsgSubmitResult{TurnID: p.TurnID, Result: res, Err: err})
+	})
+}
+
 func (r *Runtime) cancelTurn(turn *VoiceTurn, reason string) {
 	if turn == nil || turn.Terminal() {
 		return
@@ -1213,6 +1692,7 @@ func (r *Runtime) cancelTurn(turn *VoiceTurn, reason string) {
 		r.turnCompletedSent[turn.ID] = true
 		r.finishTurnLatency(turn)
 		r.persist("turn", turn)
+		r.flushPendingReports()
 		return
 	}
 	if CanTransitionTurn(turn.Status, TurnCancelled) {
@@ -1223,6 +1703,8 @@ func (r *Runtime) cancelTurn(turn *VoiceTurn, reason string) {
 	r.emit("voice.turn.cancelled", map[string]any{"turn_id": turn.ID, "input_id": turn.InputID, "reason": reason})
 	r.finishTurnLatency(turn)
 	r.persist("turn", turn)
+	r.flushPendingReports()
+	r.flushPendingSubmits()
 }
 
 func (r *Runtime) failTurn(turn *VoiceTurn, code, message string) {
@@ -1238,6 +1720,8 @@ func (r *Runtime) failTurn(turn *VoiceTurn, code, message string) {
 	r.finishTurnLatency(turn)
 	r.persist("turn", turn)
 	r.pruneHistory()
+	r.flushPendingReports()
+	r.flushPendingSubmits()
 }
 
 func (r *Runtime) onAgentEvent(ev AgentEvent) {
@@ -1631,6 +2115,8 @@ func (r *Runtime) sendTurnCompleted(turn *VoiceTurn) {
 	r.finishTurnLatency(turn)
 	r.persist("turn", turn)
 	r.pruneHistory()
+	r.flushPendingReports()
+	r.flushPendingSubmits()
 }
 
 func (r *Runtime) cancelAgentRun(turn *VoiceTurn, reason InterruptReason) {

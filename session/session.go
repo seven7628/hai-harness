@@ -160,6 +160,12 @@ type Config struct {
 
 	// aiTitle 恢复注入的 AI 标题（jsonl meta 尾扫；NewSession 后置入 Session.aiTitle）。
 	aiTitle string
+
+	// taskResultIntercept 后台任务结果拦截钩子（语音会话用）：返回 true = 宿主已接管
+	// 结果投递（例如转成语音汇报轮），toolTaskSink 不再走默认 PushTaskResultUsage。
+	// 只在 toolTaskSink（promoted 工具任务）调用；异步子 agent 走 Registry.OnTaskDone
+	// （宿主自己在桥层拦截）。nil = 默认行为不变。
+	taskResultIntercept func(taskID, name, result, status string, usage core.Usage, err error) bool
 }
 
 type Option func(*Config)
@@ -215,6 +221,13 @@ func WithRegistry(reg *subagent.Registry) Option {
 // Session.AnswerQuestions 共享同一实例）：默认 NewSession 自动创建。
 func WithQuestionWaiter(w *events.QuestionWaiter) Option {
 	return func(cfg *Config) { cfg.questionWaiter = w }
+}
+
+// WithTaskResultIntercept 注入 promoted 工具任务结果的拦截钩子（语音会话把后台结果
+// 转成语音汇报轮用）。返回 true = 已接管投递（跳过默认 PushTaskResultUsage）；
+// false = 走默认路径。异步子 agent 不经过这里（宿主在 Registry.OnTaskDone 处拦截）。
+func WithTaskResultIntercept(fn func(taskID, name, result, status string, usage core.Usage, err error) bool) Option {
+	return func(cfg *Config) { cfg.taskResultIntercept = fn }
 }
 
 // Session 是长时运行 Agent Harness 的会话容器：
@@ -907,10 +920,8 @@ func (s *Session) parentTaskIDOf(taskID string) string {
 	return reg.ParentTaskIDOf(taskID)
 }
 
-func (s *Session) PushTaskResultUsage(taskID, name, result, status string, usage core.Usage, err error) error {
-	// TaskResultDelivered 事件先发：客户端任务卡片的终态收敛不依赖入队成功 ——
-	// Ask 失败（队列满 / 预算超 / 会话关闭）只说明「模型侧收不到结果」
-	//（结果仍在 Registry，宿主可 Wait 补取），UI 不能因此永远停在「执行中/中断中」。
+// taskResultDeliveredEvent 构造 TaskResultDelivered（TaskResult 全文随事件给 UI/日志）。
+func (s *Session) taskResultDeliveredEvent(taskID, name, result, status string, usage core.Usage, err error) *events.TaskResultDelivered {
 	ev := &events.TaskResultDelivered{
 		SessionId:    s.id,
 		TaskId:       taskID,
@@ -927,6 +938,52 @@ func (s *Session) PushTaskResultUsage(taskID, name, result, status string, usage
 	if err != nil {
 		ev.Error = err.Error()
 	}
+	return ev
+}
+
+// maxVoiceReportMessageRunes 语音汇报轮投给模型的 task_result 正文上限（rune）。
+// 背景：后台任务全文可能很长，语音模型只需要结论；事件里的 TaskResultDelivered
+// 仍携带全文（任务卡片/日志可查），只有进模型上下文的那份做截断（一次性，不改写历史）。
+const maxVoiceReportMessageRunes = 4000
+
+func truncateVoiceReportResult(result string) string {
+	rs := []rune(result)
+	if len(rs) <= maxVoiceReportMessageRunes {
+		return result
+	}
+	return string(rs[:maxVoiceReportMessageRunes]) +
+		fmt.Sprintf("\n…（后台任务结果已截断，共 %d 字；全文见任务卡片/日志）", len(rs))
+}
+
+// PushVoiceReport 把后台任务终态作为「语音汇报轮」投进会话：task_result 消息带
+// 显式 TurnID（Session.Run 会把它写进 AgentStart.TurnId，语音 actor 据此绑定
+// background_report 轮）；TaskResultDelivered 事件照常发出（全文），UI 任务卡片收敛。
+// turnID 为空时退化为普通 PushTaskResultUsage。
+func (s *Session) PushVoiceReport(taskID, name, result, status string, usage core.Usage, err error, turnID string) error {
+	if turnID == "" {
+		return s.PushTaskResultUsage(taskID, name, result, status, usage, err)
+	}
+	ev := s.taskResultDeliveredEvent(taskID, name, result, status, usage, err)
+	msgResult := truncateVoiceReportResult(result)
+	// 先入队后发事件（顺序同 PushTaskResultUsage）：事件处理器在 TaskResultDelivered
+	// 里 wakeRun，事件先发会先醒再发现 inbox 空。
+	if perr := s.Submit(s.Context(), Input{
+		Message: core.NewTaskResultMessageWithStatus(taskID, name, msgResult, status, err),
+		Source:  "voice_background",
+		TurnID:  turnID,
+	}); perr != nil {
+		s.emit(ev)
+		return perr
+	}
+	s.emit(ev)
+	return nil
+}
+
+func (s *Session) PushTaskResultUsage(taskID, name, result, status string, usage core.Usage, err error) error {
+	// TaskResultDelivered 事件先发：客户端任务卡片的终态收敛不依赖入队成功 ——
+	// Ask 失败（队列满 / 预算超 / 会话关闭）只说明「模型侧收不到结果」
+	//（结果仍在 Registry，宿主可 Wait 补取），UI 不能因此永远停在「执行中/中断中」。
+	ev := s.taskResultDeliveredEvent(taskID, name, result, status, usage, err)
 	// 先入队后发事件（顺序即正确性）：WithEventHandler 在 TaskResultDelivered 里
 	// wakeRun 唤醒 run loop——若事件先发、消息后入队，runLoop 可能先醒并发现 inbox
 	// 为空直接返回（takeBatch 非阻塞），结果从此滞留队列无人再唤醒。入队失败仍发
@@ -1045,6 +1102,14 @@ func (s *Session) toolTaskSink(taskID string, r core.ToolResult, interrupted boo
 		end.Usage = &u
 	}
 	s.emit(end)
+	// 语音会话：宿主可接管结果投递（转成 voice background_report 轮）。
+	// 钩子返回 true = 已接管（跳过默认推送）；false/nil = 原路径不变。
+	if s.cfg.taskResultIntercept != nil && s.cfg.taskResultIntercept(taskID, "", r.Result, status, r.Usage, errOf(r)) {
+		s.mu.Lock()
+		s.usage = addUsage(s.usage, r.Usage)
+		s.mu.Unlock()
+		return
+	}
 	// push 失败（会话关闭/预算超/队列满）仅忽略：摘离结果已由工具层消费，
 	// 与 reg.SetOnTaskDone 的推送失败同语义（宿主可经事件/日志补取）
 	_ = s.PushTaskResultUsage(taskID, "", r.Result, status, r.Usage, errOf(r))
@@ -1152,6 +1217,16 @@ func (s *Session) Run(ctx context.Context, handler events.EventHandler) error {
 		// （其余仍悬浮等待）——而非靠 agent_start 启发式猜测。UserContents 供恢复重放时
 		// 重建图片附件（事件日志是 UI 恢复的唯一数据源）。
 		texts, contents, inputIDs, turnID, sources := collectUserEntries(entries)
+		if turnID == "" {
+			// 语音汇报轮（task_result 输入）不带用户文本，仍可能显式携带 TurnID：
+			// 认「任一输入元数据里的 TurnID」，让 AgentStart.TurnId 能把 run 绑回语音 turn。
+			for _, ent := range entries {
+				if ent.meta.TurnID != "" {
+					turnID = ent.meta.TurnID
+					break
+				}
+			}
+		}
 		if len(texts) > 0 || len(contents) > 0 {
 			s.emit(&events.UserInputsConsumed{
 				SessionId:    s.id,

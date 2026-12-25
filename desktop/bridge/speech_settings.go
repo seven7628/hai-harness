@@ -74,6 +74,9 @@ type speechSettings struct {
 	// LLM 语音助手专用 Provider+Model+Effort（voice.llm）；全局语音会话装配时用它，
 	// 而不是全局 active / preferredModel。空 = 跟随全局。
 	LLM voiceLLMConfig
+	// Background 后台工作 Agent 的 LLM（voice.background.llm）：语音前台把长任务交给它
+	// 异步执行（完整工具面）；空字段 = 跟随全局 active / 首选模型 / 低档。
+	Background voiceLLMConfig
 	// DashScope 等真实 provider 的端点/工作空间（非秘密；密钥仍只走宿主内存注入）。
 	TTSBaseURL     string
 	TTSWorkspaceID string
@@ -90,6 +93,17 @@ type speechSettings struct {
 	ASRStreaming   bool
 	ASRBaseURL     string
 	ASRWorkspaceID string
+
+	// Gate 语音归属门（echo/low_conf/backchannel/ambient），见 voice/gate.go。
+	Gate voiceGateSettings
+}
+
+// voiceGateSettings settings.json 的 voice.gate 段（规则默认保守：只开回声过滤）。
+type voiceGateSettings struct {
+	Echo            bool
+	LowConfidence   float64
+	BackchannelIdle bool
+	Ambient         bool
 }
 
 // speechSettingsFile 只用于解析 settings.json；与 speechSettings 分开以保留
@@ -138,12 +152,25 @@ type speechSettingsFile struct {
 			Model    string `json:"model"`
 			Effort   string `json:"effort"`
 		} `json:"llm"`
+		Background *struct {
+			LLM *struct {
+				Provider string `json:"provider"`
+				Model    string `json:"model"`
+				Effort   string `json:"effort"`
+			} `json:"llm"`
+		} `json:"background"`
+		Gate *struct {
+			Echo            *bool   `json:"echo"`
+			LowConfidence   float64 `json:"low_confidence"`
+			BackchannelIdle bool    `json:"backchannel_idle"`
+			Ambient         bool    `json:"ambient"`
+		} `json:"gate"`
 	} `json:"voice"`
 }
 
 // loadSpeechSettings 读取 settings.json 的 voice 段。缺失/坏 JSON → 默认 text_only。
 func loadSpeechSettings() (speechSettings, error) {
-	out := speechSettings{Mode: SpeechModeTextOnly}
+	out := speechSettings{Mode: SpeechModeTextOnly, Gate: voiceGateSettings{Echo: true}}
 	raw, err := os.ReadFile(homeCfgPath("settings.json"))
 	if err != nil {
 		return out, nil
@@ -221,6 +248,23 @@ func loadSpeechSettings() (speechSettings, error) {
 			Model:    strings.TrimSpace(v.LLM.Model),
 			Effort:   strings.TrimSpace(v.LLM.Effort),
 		}
+	}
+	if v.Background != nil && v.Background.LLM != nil {
+		out.Background = voiceLLMConfig{
+			Provider: strings.TrimSpace(v.Background.LLM.Provider),
+			Model:    strings.TrimSpace(v.Background.LLM.Model),
+			Effort:   strings.TrimSpace(v.Background.LLM.Effort),
+		}
+	}
+	// 归属门默认保守：只开回声过滤（其余显式配置才开）。
+	out.Gate = voiceGateSettings{Echo: true}
+	if v.Gate != nil {
+		if v.Gate.Echo != nil {
+			out.Gate.Echo = *v.Gate.Echo
+		}
+		out.Gate.LowConfidence = v.Gate.LowConfidence
+		out.Gate.BackchannelIdle = v.Gate.BackchannelIdle
+		out.Gate.Ambient = v.Gate.Ambient
 	}
 	return out, nil
 }

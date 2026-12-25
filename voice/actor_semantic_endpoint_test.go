@@ -11,9 +11,9 @@ func TestSemanticHintOf(t *testing.T) {
 		want semanticHint
 	}{
 		{"", semanticNeutral},
-		{"你好，请用一句话介绍你自己。", semanticComplete},
-		{"帮我把今天下午三点的会议改到明天上午十点，然后通知所有参与者。", semanticComplete},
-		{"今天天气怎么样？", semanticComplete},
+		{"你好，请用一句话介绍你自己。", semanticStrong},
+		{"帮我把今天下午三点的会议改到明天上午十点，然后通知所有参与者。", semanticStrong},
+		{"今天天气怎么样？", semanticStrong},
 		{"你能帮我看看吗", semanticComplete},
 		{"这样就行吧", semanticComplete},
 		{"帮我把今天下午三点的会议改到明天上午十点，", semanticContinuing},
@@ -22,6 +22,8 @@ func TestSemanticHintOf(t *testing.T) {
 		{"然后", semanticContinuing},
 		{"因为", semanticContinuing},
 		{"你在干什么呢", semanticComplete},
+		{"这样啊！", semanticStrong},
+		{"可以吗", semanticComplete},
 		{"打开设置页面", semanticNeutral},
 		{"帮我把会议改到明天", semanticNeutral},
 	}
@@ -90,7 +92,9 @@ func TestActorAppliesSemanticEndpoint(t *testing.T) {
 		wantEnded   bool
 		wantReason  string
 	}{
-		{"complete-shortens", "你好，请用一句话介绍你自己。", 15, true, string(EndpointSemantic)},
+		{"strong-shortens-180", "你好，请用一句话介绍你自己。", 10, true, string(EndpointSemantic)},
+		{"weak-complete-still-280", "你能帮我看看吗", 10, false, ""},
+		{"weak-complete-fires-by-280", "你能帮我看看吗", 15, true, string(EndpointSemantic)},
 		{"continuing-extends", "帮我把今天下午三点的会议改到明天上午十点，", 15, false, ""},
 		{"neutral-keeps-base", "帮我把会议改到明天", 15, false, ""},
 	}

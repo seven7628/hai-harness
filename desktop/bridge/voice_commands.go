@@ -194,16 +194,28 @@ func (m *manager) voiceSessionCreateCmd(c command) {
 		// 说话过程中的增量转写（边说话边出字）：600ms 一次、至少 300ms 音频才重转。
 		// 只影响回显；最终文本仍由整段 ASR 给出（本地 mlx_audio RTF≈0.55，600ms 够它跑完一发）。
 		PartialASRInterval: 600 * time.Millisecond,
-		PartialASRMinAudio: 300 * time.Millisecond,
+		// 首包最小音频 200ms（原 300ms）：短句在端点前就能拿到一句 partial，
+		// 语义端点/投机终稿才有文本可用（本地 mlx 同一发仍受 interval 节流）。
+		PartialASRMinAudio: 200 * time.Millisecond,
 		// 结果侧流式（P4）：provider 协商通过（mlx_audio 支持，aliyun/fake 不支持）时，
 		// 这一发改成 stream=true 逐 token 回调累计文本 —— 首个字比整段响应早（本机实测
 		// 6.7s 音频 130ms vs 285ms）；不支持的 provider 自动留在上面的伪流式。
 		PartialASRStreaming: true,
-		// 语义端点（P2）：增量转写文本说完就提前收（280ms）、没说完多等（600ms）。
+		// 语义端点（P2）：增量转写文本说完就提前收（强句末 180ms / 语气词 280ms）、
+		// 没说完多等（600ms）。
 		SemanticEndpoint:   true,
 		SemanticCompleteMs: 280,
+		SemanticStrongMs:   180,
 		SemanticContinueMs: 600,
-		MaxInFlightChunks:  4,
+		// 投机终稿：语义提示说完了、静音满 120ms 就先跑整段 ASR，端点内容未变直接复用。
+		SpeculativeASR:        true,
+		SpeculativeASRProbeMs: 120,
+		// 归属门（C）：默认只开回声过滤（settings.voice.gate 可覆盖）。
+		Gate: voice.GateConfig{
+			Echo: settings.Gate.Echo, LowConfidence: settings.Gate.LowConfidence,
+			BackchannelIdle: settings.Gate.BackchannelIdle, Ambient: settings.Gate.Ambient,
+		},
+		MaxInFlightChunks: 4,
 		// 投递额度/播放看门狗的时限：客户端收到 chunk 帧立刻回 chunk_ack、开始出声
 		// 立刻回 playback.started，正常都在毫秒级；8s 没任何进展就是客户端丢帧/卡住，
 		// 判该响应超时并推进到下一条排队响应（默认 15s 太长，用户体感就是「卡住」）。
