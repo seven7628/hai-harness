@@ -136,6 +136,35 @@ func (p *MLXAudioProvider) Synthesize(ctx context.Context, req speech.TTSSynthes
 	return &speech.TTSSynthesizeResult{Audio: respBody, Format: detected, Duration: dur}, nil
 }
 
+// Prewarm 预热本机 TTS 模型（mlx_audio.server lazy load：首个请求要载入模型 + 编译，
+// 冷启 ~2–4s）。走 stream=true 只取首片就关闭：模型已载入、首片路径已热，
+// 对服务端串行推理 worker 的占用也只是一次极短合成。
+func (p *MLXAudioProvider) Prewarm(ctx context.Context) error {
+	req := speech.TTSSynthesizeRequest{
+		RequestID: "prewarm",
+		Text:      "好",
+		Voice: speech.VoiceSpec{
+			Provider: "mlx_audio", Model: p.cfg.Model, VoiceID: p.cfg.DefaultVoice,
+			Language: "zh-CN", Format: "wav",
+		},
+		Format: "wav", SampleRate: mlxAudioTTSSampleRate, Channels: 1,
+	}
+	st, err := p.Stream(ctx, req)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	for {
+		ev, rerr := st.Recv()
+		if len(ev.AudioDelta) > 0 {
+			return nil
+		}
+		if rerr != nil || ev.IsFinal {
+			return rerr
+		}
+	}
+}
+
 // Stream 流式合成：POST /v1/audio/speech 带 stream:true，服务端每个 streaming_interval
 // 回一片独立 WAV（RIFF 头 + 负载）。这里按 WAV 单元切开，每片作为 Standalone delta 立刻交付，
 // 首片就能播放（本机实测首片 ~217ms vs 整段 1460ms）。

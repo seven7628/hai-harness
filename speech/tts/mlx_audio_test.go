@@ -348,3 +348,29 @@ func assertTTSError(t *testing.T, err error, wantCode speech.ErrorCode, wantRetr
 		t.Fatalf("speech error code=%q retryable=%v (want %q/%v): %v", se.Code, se.Retryable, wantCode, wantRetryable, err)
 	}
 }
+
+// Prewarm 走流式端点只取首片就收手（载入模型 + 热首片路径，不占满一整段合成）。
+func TestMLXAudioTTSPrewarmStreamsAndStopsAtFirstUnit(t *testing.T) {
+	unit := testWAV(24000, 2400)
+	var gotBody mlxAudioTTSRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		w.Header().Set("Content-Type", "audio/wav")
+		_, _ = w.Write(unit)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	p := NewMLXAudioProvider(MLXAudioConfig{BaseURL: srv.URL, Model: "/models/qwen3-tts", DefaultVoice: "Serena"})
+	var _ speech.TTSPrewarmer = p
+	if err := p.Prewarm(context.Background()); err != nil {
+		t.Fatalf("Prewarm: %v", err)
+	}
+	if !gotBody.Stream || gotBody.ResponseFormat != "wav" || gotBody.Voice != "Serena" {
+		t.Fatalf("prewarm request = %+v, want stream wav with default voice", gotBody)
+	}
+}

@@ -56,6 +56,9 @@ export interface RealtimeVoiceController {
   onStop: () => void
   // 点击说话 / 静音（连续语音模式；桌宠与主窗口共用）
   micOn: boolean
+  // 麦克风采集与输入通道都就绪（voice.input.started 已发出、音频帧在发）。
+  // micOn 一按下就为 true；captureLive 之前界面应显示「准备麦克风…」而不是「正在听」。
+  captureLive: boolean
   toggleMic: () => void
   // 停止采集/播放并关闭 WS（不关闭 bridge 会话；桌宠隐藏/被接管时用）
   disconnect: () => void
@@ -65,6 +68,9 @@ const AUDIO_HEADER_LEN = 22
 const INPUT_HEADER_LEN = 8
 const TARGET_SAMPLE_RATE = 16000
 const FRAME_SAMPLES = 320 // 20ms @ 16k
+// 采集已起、但 WS/input.started 还没就绪时本地先攒的预卷上限（1.2s = 60 帧）；
+// 用户点完「点击说话」立刻开口，首句不丢（input 激活后按序补发）。
+const PREROLL_MAX_SAMPLES = 19200
 // 采集 worklet（音频线程采集 + 抗混叠 16k 重采样 + 分帧）：Vite 把 new URL(..., import.meta.url)
 // 当静态资源处理（dev 直接服务源文件、build 拷贝成带 hash 的 asset）。
 const MIC_WORKLET_URL = new URL('./micCaptureWorklet.js', import.meta.url).href
@@ -230,6 +236,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
   const error = rt?.error
 
   const [micOn, setMicOn] = useState(false)
+  const [captureLive, setCaptureLive] = useState(false)
   const [localError, setLocalError] = useState<string | undefined>(undefined)
   const [connecting, setConnecting] = useState(false)
 
@@ -252,6 +259,11 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
   const captureRef = useRef<MicCaptureHandle | null>(null)
   const capturePendingRef = useRef<Int16Array[]>([])
   const capturePendingLenRef = useRef(0)
+  // 首次点击说话：连接/取麦/装 worklet 还在进行时采集已经在出帧 —— 先入本地预卷，
+  // 等 voice.input.started 发出后补发（只在 arming 期间，避免把播放期回声带进下一轮）。
+  const armingRef = useRef(false)
+  const prerollRef = useRef<Int16Array[]>([])
+  const prerollSamplesRef = useRef(0)
   const micOnRef = useRef(false)
   const inputActiveRef = useRef(false)
   const beginInputRef = useRef<() => boolean>(() => false)
@@ -1131,6 +1143,8 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     inputIdRef.current = null
     capturePendingRef.current = []
     capturePendingLenRef.current = 0
+    prerollRef.current = []
+    prerollSamplesRef.current = 0
     if (id) {
       sendWS(cancel ? 'voice.input.cancelled' : 'voice.input.stopped', { input_id: id, reason })
     }
@@ -1142,6 +1156,10 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     const cap = captureRef.current
     captureRef.current = null
     inputActiveRef.current = false
+    armingRef.current = false
+    prerollRef.current = []
+    prerollSamplesRef.current = 0
+    setCaptureLive(false)
     aecRef.current = false
     if (sendStopped && inputIdRef.current) {
       sendWS(cancel ? 'voice.input.cancelled' : 'voice.input.stopped', { input_id: inputIdRef.current, reason })
@@ -1189,7 +1207,20 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
   stopCaptureRef.current = stopCapture
 
   const flushPcm = useCallback((samples: Int16Array): void => {
-    if (!inputActiveRef.current || !inputIdRef.current) return
+    if (!inputActiveRef.current || !inputIdRef.current) {
+      // voice.input.started 还没发出（连接/取麦/装 worklet 进行中）：arming 期间先在本地
+      // 预卷里攒着，激活后补发 —— 点完「点击说话」立即开口也不丢首句；其余时候直接丢。
+      if (micOnRef.current && armingRef.current) {
+        const pre = prerollRef.current
+        pre.push(samples)
+        prerollSamplesRef.current += samples.length
+        while (prerollSamplesRef.current > PREROLL_MAX_SAMPLES && pre.length > 1) {
+          const dropped = pre.shift()
+          if (dropped) prerollSamplesRef.current -= dropped.length
+        }
+      }
+      return
+    }
     const ws = wsRef.current
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       // 先检查 socket 再缓冲：断线期间绝不能把 PCM 无限塞进 pending。
@@ -1235,12 +1266,32 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     }
   }, [])
 
+  // activateInput：确保输入已激活（发 voice.input.started），并补发 arming 期间的预卷音频。
+  // 首帧在预卷里的顺序不变，input_seq 从 1 连续递增（服务端的 input_sequence_gap 校验不会报）。
+  const activateInput = useCallback((): boolean => {
+    if (!inputActiveRef.current) {
+      if (!beginInputRef.current()) return false
+    }
+    if (armingRef.current) {
+      armingRef.current = false
+      const pre = prerollRef.current
+      prerollRef.current = []
+      prerollSamplesRef.current = 0
+      for (const chunk of pre) flushPcm(chunk)
+    }
+    if (micOnRef.current) setCaptureLive(true)
+    return true
+  }, [flushPcm])
+
   const startCapture = useCallback(async (sessionId: string): Promise<void> => {
     if (captureRef.current) return
     const gen = ++captureGenRef.current
-    const ok = await connect(sessionId)
-    if (!ok || !micOnRef.current || gen !== captureGenRef.current) return
+    // 连接（会话/ticket/WS）与本地采集（getUserMedia + AudioWorklet）并行起：
+    // 用户点完「点击说话」立刻开口时，连接慢一点也不会漏掉首句 —— 采集先出帧进预卷
+    // 缓冲，input.started 发出后 activateInput 立即补发（flushPcm / PREROLL_MAX_SAMPLES）。
+    const connPromise = connect(sessionId)
     if (!navigator.mediaDevices?.getUserMedia) {
+      void connPromise.catch(() => undefined)
       const msg = t('voice.micUnavailable')
       useVoiceStore.getState().setRealtimeStatus(sessionId, 'error', msg)
       setLocalError(msg)
@@ -1255,6 +1306,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       })
     } catch (err) {
+      void connPromise.catch(() => undefined)
       const msg = err instanceof Error ? err.message : t('voice.micDenied')
       useVoiceStore.getState().setRealtimeStatus(sessionId, 'error', msg)
       setLocalError(msg)
@@ -1311,7 +1363,6 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
       const ratio = ctx.sampleRate / TARGET_SAMPLE_RATE
       processor.onaudioprocess = (ev: AudioProcessingEvent): void => {
         if (!micOnRef.current) return
-        if (!inputActiveRef.current || !inputIdRef.current) return
         const input = ev.inputBuffer.getChannelData(0)
         const outLen = Math.max(1, Math.floor(input.length / ratio))
         const out = new Int16Array(outLen)
@@ -1331,8 +1382,18 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
       gain.connect(ctx.destination)
       captureRef.current = { kind: 'script', ctx, stream, source, processor, gain }
     }
-    if (!inputActiveRef.current) beginInputRef.current()
-  }, [connect, flushPcm, t])
+    const ok = await connPromise
+    if (!ok || !micOnRef.current || gen !== captureGenRef.current) {
+      if (gen === captureGenRef.current) stopCapture(false)
+      return
+    }
+    if (!activateInput()) {
+      const msg = t('voice.connectFailed')
+      useVoiceStore.getState().setRealtimeStatus(sessionId, 'error', msg)
+      setLocalError(msg)
+      if (gen === captureGenRef.current) stopCapture(false)
+    }
+  }, [activateInput, connect, flushPcm, stopCapture, t])
 
   const onStop = useCallback((): void => {
     if (!activeSessionId) return
@@ -1349,19 +1410,22 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
   const startMic = useCallback(async (): Promise<void> => {
     if (!activeSessionId || micOnRef.current) return
     micOnRef.current = true
+    armingRef.current = true
+    prerollRef.current = []
+    prerollSamplesRef.current = 0
     setMicOn(true)
     setLocalError(undefined)
     await startCapture(activeSessionId)
     if (!micOnRef.current) return
     if (!captureRef.current) {
       micOnRef.current = false
+      armingRef.current = false
       setMicOn(false)
+      setCaptureLive(false)
       return
     }
-    if (wsRef.current?.readyState === WebSocket.OPEN && !inputActiveRef.current) {
-      beginInputRef.current()
-    }
-  }, [activeSessionId, startCapture])
+    activateInput()
+  }, [activeSessionId, activateInput, startCapture])
 
   const stopMic = useCallback((): void => {
     if (!micOnRef.current) return
@@ -1391,11 +1455,11 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     if (!micOn || !activeSessionId) return
     if (!captureRef.current || inputActiveRef.current) return
     if (status === 'ready' || status === 'idle' || status === 'interrupted') {
-      beginInputRef.current()
+      activateInput()
     } else if (bargeIn && (status === 'speaking' || status === 'thinking')) {
-      beginInputRef.current()
+      activateInput()
     }
-  }, [micOn, activeSessionId, status, bargeIn])
+  }, [micOn, activeSessionId, status, bargeIn, activateInput])
 
   // 切会话：停采集/播放/WS，避免音频串台。
   useEffect(() => {
@@ -1478,6 +1542,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     canStop: status === 'speaking' || status === 'thinking' || status === 'listening' || status === 'transcribing',
     onStop,
     micOn,
+    captureLive,
     toggleMic,
     disconnect,
   }

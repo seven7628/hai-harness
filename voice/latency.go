@@ -83,6 +83,7 @@ type latencyTrack struct {
 	firstTokenAt        time.Time
 	firstSegmentCreated time.Time
 	firstSegmentReady   time.Time
+	firstAudioReady     time.Time
 	firstAudioSent      time.Time
 
 	status          string
@@ -221,7 +222,13 @@ func (t *latencyTrack) build(now time.Time) *TurnLatency {
 	appendStage("llm_start", t.responseStartedAt, t.llmModel)
 	appendStage("first_words", t.firstTokenAt, t.llmModel)
 	appendStage("first_sentence", t.firstSegmentCreated, "")
-	appendStage("first_sound", t.firstSegmentReady, trace.Providers["tts"])
+	// first_sound = 首片音频就绪（段内流式时是第一个分片到达，不等整段合成完；
+	// 整段 ready 只作为非流式/缺分片时的兜底）；delivery = 首片真正下发到 WS。
+	firstSound := t.firstAudioReady
+	if firstSound.IsZero() {
+		firstSound = t.firstSegmentReady
+	}
+	appendStage("first_sound", firstSound, trace.Providers["tts"])
 	appendStage("delivery", t.firstAudioSent, "")
 	if !t.firstAudioSent.IsZero() {
 		total := t.firstAudioSent.Sub(anchor).Milliseconds()

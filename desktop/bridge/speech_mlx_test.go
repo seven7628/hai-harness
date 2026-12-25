@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -221,5 +225,55 @@ func TestMLXAudioPolicyDefaults(t *testing.T) {
 	cloud := speechSettings{Mode: SpeechModeRealtimeVoice, Provider: "aliyun_dashscope"}.toSpeechPolicy()
 	if cloud.MinSegmentLength != 4 || cloud.MaxConcurrent != 2 || cloud.MaxSegmentLength != 60 {
 		t.Fatalf("aliyun realtime policy changed: %+v", cloud)
+	}
+}
+
+// 本机 mlx 模型懒加载：语音配置落定（设置页保存 / 桌宠启动读配置）时后台预热 ASR+TTS，
+// 把首请求的模型载入挪出用户的第一句；冷却期内不重复打预热请求。
+func TestWarmLocalSpeechPrewarmsMLXProvidersOnce(t *testing.T) {
+	var asrHits, ttsHits atomic.Int32
+	unit := speech.BuildWAV(make([]byte, 24000), 24000, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/audio/transcriptions":
+			asrHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"text": ""})
+		case "/v1/audio/speech":
+			ttsHits.Add(1)
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(unit)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	m, buf := testManager(t)
+	m.dispatch(command{Id: 9330, Type: CmdSpeechConfigSet, Payload: map[string]any{
+		"mode": "realtime_voice", "barge_in": false,
+		"provider": "mlx_audio", "model": "/opt/models/qwen3-tts",
+		"voice_id": "Serena", "base_url": srv.URL,
+		"asr": map[string]any{"provider": "mlx_audio", "model": "/opt/models/qwen3-asr", "base_url": srv.URL},
+	}})
+	if resp := waitCommandResponse(t, buf, 9330); resp["ok"] != true {
+		t.Fatalf("speech_config_set failed: %v", resp)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && (asrHits.Load() == 0 || ttsHits.Load() == 0) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if asrHits.Load() != 1 || ttsHits.Load() != 1 {
+		t.Fatalf("warm hits asr=%d tts=%d, want 1/1", asrHits.Load(), ttsHits.Load())
+	}
+	// 冷却期内的 speech_config_get（桌宠/主窗挂载都会发）不得重复预热。
+	m.dispatch(command{Id: 9331, Type: CmdSpeechConfigGet})
+	if resp := waitCommandResponse(t, buf, 9331); resp["ok"] != true {
+		t.Fatalf("speech_config_get failed: %v", resp)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if asrHits.Load() != 1 || ttsHits.Load() != 1 {
+		t.Fatalf("cooldown warm hits asr=%d tts=%d, want 1/1", asrHits.Load(), ttsHits.Load())
 	}
 }

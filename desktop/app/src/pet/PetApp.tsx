@@ -137,7 +137,7 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
     api: VOICE_RPC_API,
     t,
   })
-  const { status, transcript, connecting, canStop, onStop, micOn, toggleMic, disconnect } = rtVoice
+  const { status, transcript, connecting, canStop, onStop, micOn, captureLive, toggleMic, disconnect } = rtVoice
   const rt = rtVoice.rt
 
   // 桌宠窗口被隐藏时停麦克风/播放并关闭 WS（隐藏后没有可见指示，不能留热麦）。
@@ -173,8 +173,19 @@ function PetShell({ settings, onReload }: { settings?: AppSettings; onReload: ()
   const shownError = rtVoice.localError || localizeVoiceError(rtVoice.error, t) || error
   // 有错误时不得把 idle 伪装成 listening（否则断线/被接管时气泡仍显示「我在听」）。
   const baseStatus = shownError && status === 'idle' ? 'error' : status
-  const visualStatus = !shownError && micOn && (status === 'ready' || status === 'idle') ? 'listening' : baseStatus
-  const statusText = micOn && visualStatus === 'listening' ? t('pet.listeningNow') : t(statusLabelKey(baseStatus))
+  // 点下「点击说话」到采集真正出声之间（连接/取麦/装 worklet）显示「正在准备麦克风…」，
+  // 不能先显示「正在听」—— 否则用户以为可以说了，首句却没收进去（2026-12 实证）。
+  const arming = micOn && !captureLive && !shownError && (status === 'ready' || status === 'idle' || status === 'connecting')
+  const visualStatus = arming
+    ? 'connecting'
+    : !shownError && micOn && (status === 'ready' || status === 'idle')
+      ? 'listening'
+      : baseStatus
+  const statusText = micOn && visualStatus === 'listening'
+    ? t('pet.listeningNow')
+    : arming
+      ? t('pet.preparing')
+      : t(statusLabelKey(baseStatus))
   const canTalk = voiceMode === 'realtime_voice' && !showSettings
   const isActive = ACTIVE_STATUSES.has(visualStatus)
 

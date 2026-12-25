@@ -313,6 +313,8 @@ func (m *manager) respondVoiceSessionTicket(c command, host *voiceHost, vs *brid
 		"features":         voiceFeaturesPayload(endpointing, speechProvidersAreMock(settings), settings.BargeIn),
 		"connected":        vs.transport != nil && vs.transport.connected(),
 	})
+	// 点击说话建会话时后台预热本机模型（冷却内 no-op；pet 启动时 speech_config_get 已热过）。
+	m.speechHostState().warmLocalSpeech()
 }
 
 func (m *manager) voiceSessionCloseCmd(c command) {

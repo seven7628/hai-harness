@@ -90,6 +90,13 @@ type TTSProvider interface {
 	Stream(ctx context.Context, req TTSSynthesizeRequest) (TTSStream, error)
 }
 
+// TTSPrewarmer 可选接口：本机模型（mlx_audio lazy load）首个请求要载入模型
+// （冷启 ~2–4s）。桥在语音模式启用 / 实时语音会话建立时后台调用一次预热；
+// 云端 provider 不实现它（预热不能产生额外计费请求）。失败无副作用。
+type TTSPrewarmer interface {
+	Prewarm(ctx context.Context) error
+}
+
 // TTSSynthesizeResult 一次性合成结果。
 type TTSSynthesizeResult struct {
 	Audio     []byte

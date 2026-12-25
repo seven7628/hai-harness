@@ -160,6 +160,15 @@ func (p *MLXAudioProvider) buildRequest(ctx context.Context, req voice.ASRReques
 	return httpReq, durationMs, nil
 }
 
+// Prewarm 预热本机模型（mlx_audio.server 是 lazy load：首个请求要把 ASR 模型载入内存，
+// 冷启 ~2–4s）。用一小段静音 PCM 走同一条 /v1/audio/transcriptions 路径，不产生副作用。
+func (p *MLXAudioProvider) Prewarm(ctx context.Context) error {
+	f := voice.AudioFormat{Codec: "pcm16", SampleRate: 16000, Channels: 1}
+	pcm := make([]byte, 16000*2/5) // 200ms 静音
+	_, err := p.Transcribe(ctx, voice.ASRRequest{InputID: "prewarm", Format: f, PCM: pcm})
+	return err
+}
+
 func (p *MLXAudioProvider) Transcribe(ctx context.Context, req voice.ASRRequest) (voice.ASRResult, error) {
 	if len(req.PCM) == 0 && strings.TrimSpace(p.cfg.Model) != "" {
 		return voice.ASRResult{}, nil

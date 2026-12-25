@@ -164,6 +164,12 @@ func (r *Runtime) onSpeechEvent(ev integration.Event) {
 			Index: p.PartIndex, AudioRef: p.AudioRef, OffsetMs: p.OffsetMs, DurationMs: p.DurationMs,
 		}, format, now)
 		r.syncResponseFromLedger(resp)
+		// 首片音频就绪即可出声（段内流式），不等整段合成完 —— 首声耗时按它算。
+		if tr := r.ensureLatencyTrack(r.session.Turns[resp.TurnID]); tr != nil && tr.firstAudioReady.IsZero() {
+			tr.firstAudioReady = timeOrNow(ev.Timestamp, now)
+			tr.responseID = resp.ID
+			tr.generation = resp.Generation
+		}
 		r.deliverReadyChunks()
 
 	case integration.TypeSpeechSegmentReady:
@@ -208,16 +214,25 @@ func (r *Runtime) onSpeechEvent(ev integration.Event) {
 		}
 		r.ledger.MarkChunkReady(resp.ID, chunkID, ref, format, p.DurationMs, alignmentsFromIntegration(p.Alignment), now)
 		r.syncResponseFromLedger(resp)
-		if tr := r.ensureLatencyTrack(r.session.Turns[resp.TurnID]); tr != nil && tr.firstSegmentReady.IsZero() {
-			tr.firstSegmentReady = timeOrNow(ev.Timestamp, now)
-			tr.responseID = resp.ID
-			tr.generation = resp.Generation
-			if turn := r.session.Turns[resp.TurnID]; turn != nil {
-				r.emitTurnLatency(turn, "measuring")
+		if tr := r.ensureLatencyTrack(r.session.Turns[resp.TurnID]); tr != nil {
+			readyAt := timeOrNow(ev.Timestamp, now)
+			if tr.firstSegmentReady.IsZero() {
+				tr.firstSegmentReady = readyAt
+				tr.responseID = resp.ID
+				tr.generation = resp.Generation
+				if turn := r.session.Turns[resp.TurnID]; turn != nil {
+					r.emitTurnLatency(turn, "measuring")
+				}
+			}
+			if tr.firstAudioReady.IsZero() {
+				tr.firstAudioReady = readyAt
 			}
 		}
 		r.deliverReadyChunks()
 		r.maybeEmitStreamFinal(resp, r.findChunk(resp, chunkID, 0))
+		// 段内流式的分片可能早于 segment.ready 全部发完：收口元数据刚补上时，
+		// 要再判一次「投递完成」，否则响应会一直留在 receiving。
+		r.finishResponseDeliveryIfReady(resp)
 
 	case integration.TypeSpeechSegmentFailed:
 		p, ok := payloadAs[integration.SpeechSegmentFailed](ev.Payload)
@@ -790,6 +805,13 @@ func (r *Runtime) finishResponseDeliveryIfReady(resp *VoiceResponse) {
 		case ChunkPending, ChunkReady:
 			return // still waiting for synthesis/load
 		case ChunkDelivered, ChunkPlaying, ChunkPlayed:
+			// 段内流式：ChunkDelivered 在首片发出时就置上（状态不回退），分片没发完或
+			// segment.ready 的收口元数据还没发出时不能算投递完成 —— 否则响应提前变
+			// delivered，deliverReadyChunks 的 Receiving 闸把后续分片永远挡住
+			// （2026-12 实证：gen8 3 片只发了 1 片、gen9 末块 10 片只发了 1 片）。
+			if len(c.Parts) > 0 && (c.PartsDelivered < len(c.Parts) || !c.StreamFinal) {
+				return
+			}
 			delivered++
 		case ChunkInterrupted:
 			if c.Delivered {

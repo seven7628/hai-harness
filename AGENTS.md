@@ -408,6 +408,23 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   `onaudioprocess` 在主线程，解码 TTS 帧/渲染气泡时会丢输入缓冲，而对话框话筒的最终
   文本来自 MediaRecorder（音频线程）—— 同一 Qwen3-ASR 模型下实时语音识别更差的一个
   结构性原因。判据 `npm run test:mic-worklet`。
+- **段内流式 chunk 的「投递完成」必须等分片发完 + `StreamFinal`**：`MarkChunkDelivered` 在
+  首片发出时就把 chunk 置 delivered（状态不回退），`finishResponseDeliveryIfReady` 若不看
+  `PartsDelivered == len(Parts) && StreamFinal`，排队响应的末块一旦在合成任务已完成之后才
+  开始投递，首片就会被当成「整个响应投递完成」→ `resp.Delivery` 变 delivered →
+  `deliverReadyChunks` 的 Receiving 闸把剩下分片永远挡住（2026-12 实证：gen8 3 片只发 1 片、
+  gen9 末块 10 片只发 1 片）。首声耗时里 `first_sound` 是**首片音频就绪**（`firstAudioReady`，
+  段内流式不等整段 ready），`delivery` 是首片真正下发；别再用 `firstSegmentReady` 充首声。
+- **本机模型懒加载要预热**：mlx_audio lazily load 模型（冷启 ASR ~2–4s / TTS ~2–4s；闲置后首请求
+  也抖动）—— 2026-12-24 18:10 实证首轮 ASR 2225ms / 首段 TTS ~1.8s，后续轮 160–290ms / 180ms。
+  provider 实现可选接口 `voice.ASRPrewarmer` / `speech.TTSPrewarmer`（`Prewarm(ctx)`），云端
+  provider **不实现**（不能产生收费请求）。桥在 `speech_config_get`（桌宠/主窗挂载都会发）、
+  `speech_config_set`、`voice_session_create`、`reloadSpeechSettings` 后台调用
+  `speechHost.warmLocalSpeech()`（单飞 + 5min 冷却；ASR 先 TTS 后；失败静默）。
+- **点「点击说话」即可开口**：`startCapture` 并行跑 `connect()` 与 `getUserMedia + AudioWorklet`，
+  arming 期间的 PCM 先攒本地预卷（`PREROLL_MAX_SAMPLES` = 1.2s），`voice.input.started` 发出后
+  `activateInput()` 立刻补发；`captureLive` 之前桌宠只显示「正在准备麦克风…」，不许先显示
+  「正在听」（2026-12 实证：点完立刻说「你好」，连接/取麦 1.5s 空窗让首句直接丢了没回复）。
 - **语义端点（P2）用增量转写文本改静音阈值**（`voice/endpoint_semantic.go` +
   `EnergyVAD.SetSemanticSilenceMs`）：句末标点/语气词（。？！吗呢吧…）→ 280ms 提前收，逗号/顿号/
   连接词（然后、因为、就是…）→ 600ms 多等，看不出来 → 基础 400ms；端点原因记 `semantic`

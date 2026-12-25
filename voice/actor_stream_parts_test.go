@@ -105,3 +105,64 @@ func TestSegmentPartsDeliveredProgressively(t *testing.T) {
 		t.Fatalf("audio frames = %d, want 2 (final metadata must not re-send audio)", got)
 	}
 }
+
+// 段内流式：合成早已完成（task.completed 先于分片投递）时，末块的每个分片仍必须逐个发完；
+// 首片把 chunk 置成 delivered 不等于响应投递完成（2026-12 实证：末块 10 片只发了 1 片，
+// 剩下 9 片因为响应提前 delivered 被 deliverReadyChunks 的 Receiving 闸永远挡住）。
+func TestStreamingPartsAllDeliveredWhenTaskCompletedEarly(t *testing.T) {
+	rt, agent, speech, out, _ := newTestRuntime(t, newFakeASR("你好。"), func(cfg *SessionConfig) {
+		cfg.DeliveryCreditTimeout = 150 * time.Millisecond
+	})
+	out.waitControl(t, "voice.session.ready", time.Second)
+	_, responseID := setupActiveResponse(t, rt, out, agent, speech)
+	now := time.Now()
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: responseID, Text: "第一句话有点长。", Sequence: 1, Timestamp: now}})
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseCompletedEv, ResponseID: responseID, Text: "第一句话有点长。", Complete: true, Timestamp: now}})
+
+	taskID, segmentID, gen, seq := "task_p2", "seg_p2", uint64(1), uint64(1)
+	send := func(payload integration.Payload) {
+		_ = rt.Send(MsgSpeechEvent{Event: speechEvent(t, taskID, segmentID, responseID, gen, seq, payload, time.Now())})
+	}
+	send(integration.SpeechTaskCreated{
+		ResponseID: responseID, Generation: gen,
+		Voice:  integration.VoiceSpecDTO{Provider: "mlx_audio", Model: "qwen3-tts", VoiceID: "Serena"},
+		Policy: integration.SpeechPolicyDTO{FirstSegmentLength: 16, MaxWaitMs: 300, MaxConcurrent: 1},
+	})
+	send(integration.SpeechSegmentCreated{SegmentID: segmentID, Sequence: seq, Text: "第一句话有点长。"})
+	sendTaskCompleted(t, rt, taskID, responseID, gen, time.Now())
+
+	partRef := func(suffix string) core.MediaRef {
+		ref, err := core.NewAudioRef(strings.Repeat(suffix, 64), "audio/wav", 15404, 320, "audio/wav")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	for i, suffix := range []string{"a", "b", "c"} {
+		send(integration.SpeechSegmentAudio{
+			SegmentID: segmentID, Sequence: seq, PartIndex: i, AudioRef: partRef(suffix),
+			AudioFormat: integration.AudioFormat{Codec: "wav", SampleRate: 24000, Channels: 1},
+			OffsetMs:    int64(i) * 320, DurationMs: 320,
+		})
+	}
+	send(integration.SpeechSegmentReady{
+		SegmentID: segmentID, Sequence: seq, Text: "第一句话有点长。",
+		AudioRef: partRef("d"), AudioFormat: integration.AudioFormat{Codec: "wav", SampleRate: 24000, Channels: 1},
+		DurationMs: 960,
+	})
+	frames := out.waitAudio(t, 3, 2*time.Second)
+	if len(frames) != 3 || frames[0].OffsetMs != 0 || frames[1].OffsetMs != 320 || frames[2].OffsetMs != 640 {
+		t.Fatalf("streaming parts = %+v, want 3 parts offset 0/320/640", frames)
+	}
+	waitControlMatching(t, out, "voice.response.chunk", func(ev ControlEvent) bool {
+		return ev.Payload["response_id"] == responseID && ev.Payload["final"] == true
+	}, 2*time.Second)
+
+	// 客户端始终不回报播放：看门狗必须覆盖流式 chunk（响应不能永远占着 ActiveResponseID）。
+	failed := waitControlMatching(t, out, "voice.response.failed", func(ev ControlEvent) bool {
+		return ev.Payload["response_id"] == responseID
+	}, 2*time.Second)
+	if failed.Payload["code"] != "playback_timeout" {
+		t.Fatalf("code = %v, want playback_timeout", failed.Payload["code"])
+	}
+}

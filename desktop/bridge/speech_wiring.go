@@ -35,6 +35,73 @@ type speechHost struct {
 	store    speech.AudioStore
 	stores   map[string]speech.AudioStore
 	limiter  *speech.Limiter
+
+	// 本机模型预热（mlx_audio lazy load）：单飞 + 冷却。
+	warmMu       sync.Mutex
+	warmInFlight bool
+	warmLastAt   time.Time
+}
+
+// speechWarmCooldown 预热冷却：模型在服务端进程内常驻，只在长时间闲置被换出后需要重载；
+// 冷却避免每次建会话/读配置都往服务端串行推理 worker 里塞一个预热请求。
+const speechWarmCooldown = 5 * time.Minute
+
+// resetWarm 清掉预热冷却（配置/模型变了要按新模型重热）。
+func (h *speechHost) resetWarm() {
+	if h == nil {
+		return
+	}
+	h.warmMu.Lock()
+	h.warmLastAt = time.Time{}
+	h.warmMu.Unlock()
+}
+
+// warmLocalSpeech 后台预热本机语音模型（ASR 先、TTS 后）：mlx_audio.server 是 lazy load，
+// 首个请求要把模型载入内存（冷启 ~2–4s）。不预热时这段等待正好落在用户第一句上：
+// 2026-12-24 18:10 实证首轮 ASR 2225ms + 首段 TTS 1800ms（后续轮 160–290ms / 180ms）。
+// 只对实现了 ASRPrewarmer/TTSPrewarmer 的 provider 生效 —— 云端 provider 不会多打收费请求。
+// 失败静默：预热只是把首请求的载入挪到空闲时，不改变任何状态/事件。
+func (h *speechHost) warmLocalSpeech() {
+	if h == nil {
+		return
+	}
+	h.warmMu.Lock()
+	if h.warmInFlight || (!h.warmLastAt.IsZero() && time.Since(h.warmLastAt) < speechWarmCooldown) {
+		h.warmMu.Unlock()
+		return
+	}
+	h.warmInFlight = true
+	h.warmMu.Unlock()
+	go func() {
+		defer func() {
+			h.warmMu.Lock()
+			h.warmInFlight = false
+			h.warmLastAt = time.Now()
+			h.warmMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		settings, err := h.snapshotSettings()
+		if err != nil {
+			return
+		}
+		if settings.Mode != SpeechModeRealtimeVoice && settings.Mode != SpeechModeTextSpeech {
+			return
+		}
+		apiKey := h.apiKeySnapshot()
+		if settings.Mode == SpeechModeRealtimeVoice {
+			if asr, aerr := newASRProvider(settings, apiKey); aerr == nil {
+				if pr, ok := asr.(voice.ASRPrewarmer); ok {
+					_ = pr.Prewarm(ctx)
+				}
+			}
+		}
+		if provider, _, perr := h.ensureRuntimeDeps(); perr == nil && provider != nil {
+			if pr, ok := provider.(speech.TTSPrewarmer); ok {
+				_ = pr.Prewarm(ctx)
+			}
+		}
+	}()
 }
 
 func (m *manager) speechHostIfAny() *speechHost {
@@ -172,6 +239,7 @@ func (m *manager) reloadSpeechSettings() {
 	host.provider = nil // 配置可能换 provider/model；新会话按新配置建，旧会话保留旧 provider
 	host.limiter = nil  // global_max_concurrent 变化对新会话生效（旧 limiter 自然排空）
 	host.mu.Unlock()
+	host.resetWarm()        // 配置/模型可能变了，重新预热
 	m.applyVoiceLLMConfig() // voice.llm 改动热应用到全局语音会话（reload_settings 路径）
 	if err == nil && (settings.Mode == SpeechModeTextSpeech || settings.Mode == SpeechModeRealtimeVoice) {
 		if settings.Mode == SpeechModeTextSpeech {
@@ -181,6 +249,7 @@ func (m *manager) reloadSpeechSettings() {
 		} else if _, _, _, derr := host.ensureDeps(); derr == nil {
 			m.updateSpeechSessions(settings.toVoiceSpec(), settings.toSpeechPolicy())
 		}
+		host.warmLocalSpeech()
 	}
 }
 

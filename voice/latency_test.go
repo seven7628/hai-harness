@@ -130,3 +130,37 @@ func TestVADReportsDetectAndTrailingSilence(t *testing.T) {
 		t.Fatalf("speech_ended trailing silence = %+v, want 400 (default endpointing.silence_ms)", ended)
 	}
 }
+
+// 段内流式：first_sound 是首片音频就绪（早于整段 segment.ready），delivery 是从首片就绪到下发。
+func TestLatencyTrackFirstSoundUsesFirstAudioPart(t *testing.T) {
+	anchor := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	tr := &latencyTrack{
+		turnID:              "turn_3",
+		anchorAt:            anchor,
+		endpointAt:          anchor.Add(300 * time.Millisecond),
+		transcriptFinalAt:   anchor.Add(500 * time.Millisecond),
+		responseStartedAt:   anchor.Add(520 * time.Millisecond),
+		firstTokenAt:        anchor.Add(900 * time.Millisecond),
+		firstSegmentCreated: anchor.Add(950 * time.Millisecond),
+		firstAudioReady:     anchor.Add(1150 * time.Millisecond),
+		firstSegmentReady:   anchor.Add(1700 * time.Millisecond),
+		firstAudioSent:      anchor.Add(1170 * time.Millisecond),
+		status:              "first_audio",
+	}
+	got := tr.build(anchor.Add(2 * time.Second))
+	want := map[string]int64{"first_sentence": 50, "first_sound": 200, "delivery": 20}
+	for _, s := range got.Stages {
+		if ms, ok := want[s.Key]; ok {
+			if s.DurationMs != ms {
+				t.Fatalf("stage %s = %dms, want %dms (stages=%+v)", s.Key, s.DurationMs, ms, got.Stages)
+			}
+			delete(want, s.Key)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing stages %v; got %+v", want, got.Stages)
+	}
+	if got.ServerTotalMs != 1170 {
+		t.Fatalf("server_total_ms = %d, want 1170 (first audio sent, not segment ready)", got.ServerTotalMs)
+	}
+}

@@ -253,3 +253,30 @@ func assertASRError(t *testing.T, err error, wantCode string, wantRetryable bool
 		t.Fatalf("ASRError code=%q retryable=%v (want %q/%v): %v", ae.Code, ae.Retryable, wantCode, wantRetryable, err)
 	}
 }
+
+// Prewarm 走同一条转写端点（模型懒加载，预热即把模型载入内存）；不传任何真实内容。
+func TestMLXAudioASRPrewarmHitsTranscriptions(t *testing.T) {
+	hits, gotFileLen := 0, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if r.URL.Path != "/v1/audio/transcriptions" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		if err := r.ParseMultipartForm(8 << 20); err != nil {
+			t.Errorf("parse multipart: %v", err)
+		} else if f, _, err := r.FormFile("file"); err == nil {
+			data, _ := io.ReadAll(f)
+			gotFileLen = len(data)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"text": ""})
+	}))
+	defer srv.Close()
+	p := NewMLXAudioProvider(MLXAudioConfig{BaseURL: srv.URL, Model: "/models/Qwen3-ASR-0.6B-8bit"})
+	var _ voice.ASRPrewarmer = p
+	if err := p.Prewarm(context.Background()); err != nil {
+		t.Fatalf("Prewarm: %v", err)
+	}
+	if hits != 1 || gotFileLen < 44 {
+		t.Fatalf("hits=%d file_len=%d, want 1 hit with a wav file", hits, gotFileLen)
+	}
+}

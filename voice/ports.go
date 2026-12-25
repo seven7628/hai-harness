@@ -345,6 +345,13 @@ type ASRProvider interface {
 	Transcribe(ctx context.Context, req ASRRequest) (ASRResult, error)
 }
 
+// ASRPrewarmer 可选接口：本机模型（mlx_audio lazy load）首个请求要载入模型，冷启 ~2–4s。
+// 桥在语音模式启用 / 实时语音会话建立时后台调用一次，把这段载入挪出用户的第一句；
+// 云端 provider 不实现它（预热不能产生额外计费请求）。失败无副作用。
+type ASRPrewarmer interface {
+	Prewarm(ctx context.Context) error
+}
+
 // ─────────────────────────────── outbound ───────────────────────────────
 
 type ControlEvent struct {

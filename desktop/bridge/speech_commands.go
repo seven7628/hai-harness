@@ -26,6 +26,8 @@ func (m *manager) dispatchSpeech(c command) bool {
 		hasKey := host.apiKey != ""
 		host.mu.Unlock()
 		m.resp(c, true, "", speechSettingsPayload(settings, hasKey))
+		// 桌宠/主窗加载时都会读配置：语音模式已启用就顺手预热本机模型（冷却内无副作用）。
+		host.warmLocalSpeech()
 		return true
 
 	case CmdSpeechConfigSet:
@@ -74,6 +76,9 @@ func (m *manager) dispatchSpeech(c command) bool {
 			m.updateSpeechSessions(next.toVoiceSpec(), next.toSpeechPolicy())
 		}
 		m.resp(c, true, "", speechSettingsPayload(next, hasKey))
+		// 配置/模型可能换了：清冷却并按新配置预热。
+		host.resetWarm()
+		host.warmLocalSpeech()
 		return true
 
 	case CmdSpeechAudioGet:
