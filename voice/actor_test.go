@@ -24,6 +24,8 @@ type fakeAgent struct {
 	submitErr error
 	// reportResFn 按第 N 次调用（1 起）覆盖 SubmitBackgroundReport 结果（瞬态 busy 重试用例）。
 	reportResFn func(call int, req SubmitBackgroundReportRequest) (SubmitTurnResult, error)
+	// submitResFn 按第 N 次调用（1 起）覆盖 SubmitTurn 结果（会话忙退避重试用例）。
+	submitResFn func(call int, req SubmitTurnRequest) (SubmitTurnResult, error)
 }
 
 func (f *fakeAgent) SubmitBackgroundReport(_ context.Context, req SubmitBackgroundReportRequest) (SubmitTurnResult, error) {
@@ -56,6 +58,9 @@ func (f *fakeAgent) SubmitTurn(_ context.Context, req SubmitTurnRequest) (Submit
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.submits = append(f.submits, req)
+	if f.submitResFn != nil {
+		return f.submitResFn(len(f.submits), req)
+	}
 	if f.submitErr != nil {
 		return SubmitTurnResult{}, f.submitErr
 	}
@@ -100,6 +105,7 @@ type fakeSpeech struct {
 	cancelAll []string
 	audio     []byte
 	readErr   error
+	readCalls int
 }
 
 func (f *fakeSpeech) PublishResponse(ev AgentResponseEvent) {
@@ -123,6 +129,7 @@ func (f *fakeSpeech) CancelAll(reason string) {
 func (f *fakeSpeech) ReadAudio(_ context.Context, _ core.MediaRef) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.readCalls++
 	if f.readErr != nil {
 		return nil, f.readErr
 	}
@@ -130,6 +137,18 @@ func (f *fakeSpeech) ReadAudio(_ context.Context, _ core.MediaRef) ([]byte, erro
 		return []byte("RIFFFAKE"), nil
 	}
 	return append([]byte(nil), f.audio...), nil
+}
+
+func (f *fakeSpeech) readCallsSnapshot() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.readCalls
+}
+
+func (f *fakeSpeech) setReadErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readErr = err
 }
 
 func (f *fakeSpeech) publishedSnapshot() []AgentResponseEvent {
@@ -723,6 +742,33 @@ func TestActorTooShortUtteranceCancelsTurn(t *testing.T) {
 	if asr.Calls() != 0 || len(agent.submitsSnapshot()) != 0 {
 		t.Fatal("too-short utterance must not call ASR/submit")
 	}
+}
+
+// TooShort 端点也必须发 voice.speech.ended：客户端靠它结束当前输入段并在 ready 后
+// 重新开新 input；缺了它浏览器仍往旧 input 发帧，服务端 inputEndpointDone 后全丢 →
+// 连接还在但麦克风永久失聪（2026-12 真实语音 corner case）。
+func TestTooShortEndpointEmitsSpeechEnded(t *testing.T) {
+	rt, _, _, out, _ := newTestRuntime(t, newFakeASR("不会调用"))
+	out.waitControl(t, "voice.session.ready", time.Second)
+	sendInput(t, rt, "in_ts")
+	for i := 0; i < 3; i++ {
+		_ = rt.Send(MsgAudioFrame{InputID: "in_ts", Data: loudFrames(1)})
+	}
+	for i := 0; i < 32; i++ {
+		_ = rt.Send(MsgAudioFrame{InputID: "in_ts", Data: silenceFrames1()})
+	}
+	ended := out.waitControl(t, "voice.speech.ended", 2*time.Second)
+	if got := ended.Payload["input_id"]; got != "in_ts" {
+		t.Fatalf("speech.ended input_id = %v, want in_ts", got)
+	}
+	cancelled := out.waitControl(t, "voice.turn.cancelled", 2*time.Second)
+	if got := cancelled.Payload["reason"]; got != "too_short" {
+		t.Fatalf("cancel reason = %v, want too_short", got)
+	}
+	// 客户端按 speech.ended 结束旧 input 并开新 input；新 input 必须正常收音（未失聪）。
+	_ = rt.Send(MsgInputStopped{InputID: "in_ts", Reason: "endpoint"})
+	sendSpeechAndStop(t, rt, "in_ts2", 20)
+	out.waitControl(t, "voice.transcript.final", 2*time.Second)
 }
 
 func TestActorASRFailuresAndNoSpeech(t *testing.T) {

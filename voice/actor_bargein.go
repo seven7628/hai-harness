@@ -196,27 +196,16 @@ func (r *Runtime) onBargeASR(m MsgBargeASR) {
 }
 
 // bargeEcho 判断转写文本是否只是助手当前播报内容的回声（归一化后整段被包含）。
+// 阈值与归属门共用 minEchoRunes：「停一下」这类短打断不能因为碰巧是助手话里的
+// 一截就被当回声吞掉（否则关键字打断永远不触发）。
 func (r *Runtime) bargeEcho(text string) bool {
 	resp := r.session.Responses[r.session.ActiveResponseID]
 	if resp == nil || resp.GeneratedText == "" {
 		return false
 	}
-	norm := func(s string) string {
-		var b strings.Builder
-		for _, ru := range strings.ToLower(s) {
-			if ru == ' ' || ru == '\t' || ru == '\n' || ru == '\r' {
-				continue
-			}
-			if strings.ContainsRune("，,。.！!？?、：:；;…\"'“”‘’（）()", ru) {
-				continue
-			}
-			b.WriteRune(ru)
-		}
-		return b.String()
-	}
-	spoken := norm(resp.GeneratedText)
-	heard := norm(text)
-	if len([]rune(heard)) < 2 {
+	spoken := normalizeUtteranceText(resp.GeneratedText)
+	heard := normalizeUtteranceText(text)
+	if len([]rune(heard)) < minEchoRunes {
 		return false
 	}
 	return strings.Contains(spoken, heard)

@@ -2,6 +2,7 @@ package voice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -90,6 +91,102 @@ func TestQueuedTurnSubmitWaitsForPreviousRun(t *testing.T) {
 	if subs[1].TurnID == subs[0].TurnID {
 		t.Fatalf("queued turn reused previous turn id: %+v", subs)
 	}
+}
+
+// slowSubmitAgent 第 1 次 SubmitTurn 阻塞到 release 关闭后返回 err（模拟提交在途 + 失败），
+// 之后立即接受并分配 run_N。
+type slowSubmitAgent struct {
+	mu      sync.Mutex
+	submits int
+	reports int
+	called  chan struct{}
+	release chan struct{}
+	err     error
+}
+
+func (a *slowSubmitAgent) SubmitTurn(ctx context.Context, _ SubmitTurnRequest) (SubmitTurnResult, error) {
+	a.mu.Lock()
+	a.submits++
+	n := a.submits
+	a.mu.Unlock()
+	if n == 1 {
+		select {
+		case a.called <- struct{}{}:
+		default:
+		}
+		select {
+		case <-a.release:
+		case <-ctx.Done():
+			return SubmitTurnResult{}, ctx.Err()
+		}
+		return SubmitTurnResult{}, a.err
+	}
+	return SubmitTurnResult{Status: SubmitAccepted, RunID: fmt.Sprintf("run_%d", n)}, nil
+}
+
+func (a *slowSubmitAgent) SubmitBackgroundReport(context.Context, SubmitBackgroundReportRequest) (SubmitTurnResult, error) {
+	a.mu.Lock()
+	a.reports++
+	n := a.reports
+	a.mu.Unlock()
+	return SubmitTurnResult{Status: SubmitAccepted, RunID: fmt.Sprintf("run_bg_%d", n)}, nil
+}
+
+func (a *slowSubmitAgent) CancelRun(context.Context, CancelRunRequest) error { return nil }
+func (a *slowSubmitAgent) InjectContext(context.Context, ContextNote) error  { return nil }
+
+func (a *slowSubmitAgent) submitCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.submits
+}
+
+// 提交在途时按停止（思考中），随后提交失败：该轮已是 Interrupted 且从未有过 run。
+// 若不把「无 run 可等」记进 turnRunEnded，submitBlocked 会永久等一个不会结束的 run，
+// 之后所有用户轮都被挡在 pendingSubmits 里没回复。
+func TestStopDuringInFlightSubmitFailureDoesNotWedgeQueue(t *testing.T) {
+	agent := &slowSubmitAgent{
+		called: make(chan struct{}, 1), release: make(chan struct{}),
+		err: errors.New("submit rejected"),
+	}
+	out := &fakeOut{}
+	cfg := SessionConfig{
+		VoiceSessionID: "vs_subfail", Workspace: "/tmp/ws", AgentSessionID: "sess_subfail", Mode: "realtime_voice",
+		Endpointing:   EndpointingConfig{Vad: VadEnergy, FrameMs: 20, SpeechStartFrames: 3, MinSpeechMs: 120, SilenceMs: 600, MaxUtteranceMs: 30000, CooldownMs: 0, PrerollMs: 100},
+		InstanceEpoch: 4, SealWindow: 50 * time.Millisecond, ASRTimeout: 2 * time.Second,
+	}
+	rt, err := NewRuntime(cfg, agent, &fakeSpeech{}, out, &fakeStore{}, newFakeASR("你好。"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+	out.waitControl(t, "voice.session.ready", time.Second)
+
+	sendSpeechAndStop(t, rt, "in_sf1", 20)
+	select {
+	case <-agent.called:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SubmitTurn never started")
+	}
+	if err := rt.Send(MsgStop{Reason: InterruptUserStop}); err != nil {
+		t.Fatal(err)
+	}
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return len(s.Turns) >= 1 && s.Turns[0].Status == TurnInterrupted
+	}, 2*time.Second)
+	close(agent.release)
+	// 提交失败回来之后再说下一句：必须能提交，不能被「Interrupted 但没 run」挡住。
+	sendSpeechAndStop(t, rt, "in_sf2", 20)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap, _ := rt.Snapshot(context.Background())
+		if agent.submitCount() >= 2 && len(snap.Turns) >= 2 && snap.Turns[1].AgentRunID == "run_2" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	snap, _ := rt.Snapshot(context.Background())
+	t.Fatalf("queue wedged after interrupted turn's submit failed: submits=%d turns=%s", agent.submitCount(), turnStatuses(snap))
 }
 
 // 连续听：上一轮未收尾时可能排队 ≥2 条用户轮；队首提交不能被「排在后面的排队轮」

@@ -389,6 +389,12 @@ func (b *voiceAgentBridge) SubmitTurn(ctx context.Context, req voice.SubmitTurnR
 	if b == nil || b.bs == nil || b.bs.s == nil {
 		return voice.SubmitTurnResult{Status: voice.SubmitSessionClosed, Error: "session unavailable"}, nil
 	}
+	// 会话正在跑别的 run（例如项目会话里用户同时打字聊天）：不能把语音输入塞进 inbox ——
+	// Session.pollInputs 会把它当插话吃掉，语音轮拿不到自己的 AgentStart/响应，
+	// 永远停在 committed 堵死后续队列。返回瞬态忙，actor 会退避重试到会话空闲。
+	if b.bs.s.IsRunning() {
+		return voice.SubmitTurnResult{Status: voice.SubmitQueueFull, Error: "session busy"}, nil
+	}
 	msg := core.NewUserMessage(core.Content{Type: core.ContentTypeText, Content: req.Text})
 	err := b.bs.s.Submit(ctx, session.Input{
 		ID: req.InputID, TurnID: req.TurnID, Source: "voice", Message: msg, ReceivedAt: req.Timestamp,

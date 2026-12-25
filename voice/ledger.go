@@ -166,6 +166,18 @@ func (l *InteractionLedger) SetSpeechTask(responseID, taskID string, now time.Ti
 	r.UpdatedAt = now
 }
 
+// MarkDeliveryOnly marks a response as having no speech to play (e.g. an LLM
+// response with no text, such as a pure tool-call round). Delivery-only responses
+// finish as soon as delivery completes without waiting for playback receipts.
+func (l *InteractionLedger) MarkDeliveryOnly(responseID string, now time.Time) {
+	r := l.Response(responseID)
+	if r == nil {
+		return
+	}
+	r.DeliveryOnly = true
+	r.UpdatedAt = now
+}
+
 func (l *InteractionLedger) SetDelivery(responseID string, d DeliveryStatus, now time.Time) error {
 	r := l.Response(responseID)
 	if r == nil {

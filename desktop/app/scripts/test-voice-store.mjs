@@ -391,6 +391,11 @@ assert.equal(rt.error, undefined)
 rtApply({ type: 'voice.turn.cancelled', server_sequence: 63, payload: { turn_id: 't_ign', reason: 'ignored:backchannel' } })
 rt = useVoiceStore.getState().sessions[sid].realtime
 assert.equal(rt.error, undefined)
+// 转写中按停止（turn.cancelled reason=user_stop）也是正常取消，不写红色错误态
+rtApply({ type: 'voice.turn.cancelled', server_sequence: 64, payload: { turn_id: 't_stop', reason: 'user_stop' } })
+rt = useVoiceStore.getState().sessions[sid].realtime
+assert.equal(rt.status, 'ready')
+assert.equal(rt.error, undefined)
 
 console.log('VOICE_STORE_TEST_PASS')
 process.exit(0)

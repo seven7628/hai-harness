@@ -116,11 +116,15 @@ func normalizeUtteranceText(s string) string {
 	return b.String()
 }
 
-// textContainedInAny 判定 text 归一化后是否整段被任一段助手文本包含（≥2 字才生效，
-// 避免「嗯」「好」这类单字回声触发误杀）。
+// minEchoRunes 回声判定要求的最短归一化长度。短回答（「继续」「打开设置」「开心」）常整段
+// 落在助手刚说的问句里（「要我现在继续吗？」）——阈值太低会把用户正常回答当回声吞掉
+// （2026-12 报障）；所以 ≥5 字才做包含判定（单字/短词回声宁可不拦，不能吞真回答）。
+const minEchoRunes = 5
+
+// textContainedInAny 判定 text 归一化后是否整段被任一段助手文本包含（≥minEchoRunes 字才生效）。
 func textContainedInAny(text string, assistantTexts []string) bool {
 	heard := normalizeUtteranceText(text)
-	if len([]rune(heard)) < 2 {
+	if len([]rune(heard)) < minEchoRunes {
 		return false
 	}
 	for _, at := range assistantTexts {

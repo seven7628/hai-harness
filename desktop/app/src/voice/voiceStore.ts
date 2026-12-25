@@ -629,7 +629,7 @@ function applyControl(rt: RealtimeVoiceState, type: string, payload: Record<stri
       rt.transcriptPartial = ''
       const reason = str(payload.reason)
       // 用户静音取消（cancelled）、superseded、归属门忽略都不是错误，不写红色错误态。
-      rt.error = reason === 'no_speech' ? '未识别到语音' : reason && reason !== 'superseded' && reason !== 'cancelled' && !reason.startsWith('ignored:') ? reason : undefined
+      rt.error = reason === 'no_speech' ? '未识别到语音' : reason && reason !== 'superseded' && reason !== 'cancelled' && reason !== 'user_stop' && !reason.startsWith('ignored:') ? reason : undefined
       break
     }
     case 'voice.turn.failed':

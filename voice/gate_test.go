@@ -24,13 +24,27 @@ func TestGateDecideRules(t *testing.T) {
 		{
 			name: "echo just after playback ended",
 			cfg:  GateConfig{Echo: true},
-			in:   GateInput{Text: "马上处理", OutputEndedAt: now.Add(-500 * time.Millisecond), RecentAssistantTexts: []string{"好的，我马上处理。"}, Now: now},
+			in:   GateInput{Text: "我马上处理", OutputEndedAt: now.Add(-500 * time.Millisecond), RecentAssistantTexts: []string{"好的，我马上处理。"}, Now: now},
 			want: GateEcho,
 		},
 		{
 			name: "echo window expired",
 			cfg:  GateConfig{Echo: true},
-			in:   GateInput{Text: "马上处理", OutputEndedAt: now.Add(-5 * time.Second), RecentAssistantTexts: []string{"好的，我马上处理。"}, Now: now},
+			in:   GateInput{Text: "我马上处理", OutputEndedAt: now.Add(-5 * time.Second), RecentAssistantTexts: []string{"好的，我马上处理。"}, Now: now},
+			want: GateAddress,
+		},
+		{
+			// 常见短回答（「继续」「开心」「打开设置」）常整段落进助手刚说的问句里：
+			// 不能当回声吞掉（播报结束 2s 内用户正常回答必须提交）。
+			name: "short reply not treated as echo",
+			cfg:  GateConfig{Echo: true},
+			in:   GateInput{Text: "继续", OutputEndedAt: now.Add(-800 * time.Millisecond), RecentAssistantTexts: []string{"要我现在继续吗？"}, Now: now},
+			want: GateAddress,
+		},
+		{
+			name: "four char reply not treated as echo",
+			cfg:  GateConfig{Echo: true},
+			in:   GateInput{Text: "打开设置", OutputEndedAt: now.Add(-800 * time.Millisecond), RecentAssistantTexts: []string{"要我帮你打开设置吗？"}, Now: now},
 			want: GateAddress,
 		},
 		{
@@ -88,9 +102,9 @@ func TestGateDecideRules(t *testing.T) {
 			want: GateAddress,
 		},
 		{
-			name: "echo wins over backchannel",
-			cfg:  GateConfig{Echo: true},
-			in:   GateInput{Text: "好的好的", OutputActive: true, RecentAssistantTexts: []string{"好的好的，马上。"}, Now: now},
+			name: "echo wins over low confidence",
+			cfg:  GateConfig{Echo: true, LowConfidence: 0.4},
+			in:   GateInput{Text: "我马上处理", Confidence: conf(0.1), OutputActive: true, RecentAssistantTexts: []string{"好的，我马上处理。"}, Now: now},
 			want: GateEcho,
 		},
 	}

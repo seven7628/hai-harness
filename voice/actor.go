@@ -190,6 +190,9 @@ type MsgBackgroundReport struct {
 // MsgReportRetry 后台汇报瞬态提交失败（会话忙）后的重试定时器到点。
 type MsgReportRetry struct{}
 
+// MsgSubmitRetry 用户轮提交遇会话忙（SubmitQueueFull）后退避重试的定时器到点。
+type MsgSubmitRetry struct{}
+
 type pendingReport struct {
 	TurnID string
 	TaskID string
@@ -213,11 +216,27 @@ const reportSubmitRetryBase = 200 * time.Millisecond
 // 连续听下用户说完一句就开下一段，第二句提交时必须等第一轮 run 结束再进会话，
 // 否则 Session.pollInputs 会把第二句当插话塞进第一轮，第二轮永远拿不到自己的响应。
 type pendingSubmit struct {
-	turnID string
-	req    SubmitTurnRequest
+	turnID     string
+	req        SubmitTurnRequest
+	retryAfter time.Time
 }
 
 const maxPendingSubmits = 4
+
+// 用户轮提交遇会话忙（有别的 run 在跑：项目会话里用户同时在打字聊天等）时退避重试，
+// 最多 ~30s 后可见失败 —— 不能把输入塞进正在跑的 run（pollInputs 会当插话吞掉，
+// 语音轮永远拿不到自己的 AgentStart/响应），也不能直接丢弃用户这句话。
+const (
+	maxSubmitBusyAttempts = 30
+	submitBusyRetryBase   = 200 * time.Millisecond
+	submitBusyRetryMax    = 1 * time.Second
+)
+
+// inFlightSubmit 已发起（或忙退避中）的 SubmitTurn：保存请求载荷与已尝试次数。
+type inFlightSubmit struct {
+	req      SubmitTurnRequest
+	attempts int
+}
 
 const maxPendingReports = 8
 
@@ -350,7 +369,9 @@ type Runtime struct {
 	// turnStartedSent 已发过 voice.turn.started 的轮（汇报轮重试时不重复发）。
 	turnStartedSent map[string]bool
 	// pendingSubmits 已提交但等上一轮收尾的用户轮（连续听/连说多句时的串行提交队列）。
-	pendingSubmits []pendingSubmit
+	pendingSubmits       []pendingSubmit
+	submitted            map[string]inFlightSubmit
+	submitRetryScheduled bool
 }
 
 func NewRuntime(cfg SessionConfig, agent AgentBridge, speech SpeechBridge, out Outbound, store VoiceStore, asr ASRProvider) (*Runtime, error) {
@@ -409,6 +430,7 @@ func NewRuntime(cfg SessionConfig, agent AgentBridge, speech SpeechBridge, out O
 		turnByResponse:    map[string]string{},
 		pendingCancel:     map[string]InterruptReason{},
 		reportInFlight:    map[string]pendingReport{},
+		submitted:         map[string]inFlightSubmit{},
 		turnStartedSent:   map[string]bool{},
 		sealTimers:        map[string]*time.Timer{},
 		creditTimers:      map[string]*time.Timer{},
@@ -645,6 +667,9 @@ func (r *Runtime) handle(msg any) {
 	case MsgReportRetry:
 		r.reportRetryScheduled = false
 		r.flushPendingReports()
+	case MsgSubmitRetry:
+		r.submitRetryScheduled = false
+		r.flushPendingSubmits()
 	case MsgAgentEvent:
 		r.onAgentEvent(m.Event)
 	case MsgSpeechEvent:
@@ -845,7 +870,9 @@ func (r *Runtime) onAudioFrame(m MsgAudioFrame) {
 		if !r.feedBargeIn(m.Data) {
 			return
 		}
-		// 触发了打断：这一帧之后按正常收音处理（outputActive 已经是 false）。
+		// 触发了打断：这一帧已经随 bargeBuf 作为 preroll 喂进新 VAD 了
+		// （triggerBargeIn），不能再往下喂第二遍（重复 20ms 音频，端点后还会多起一轮）。
+		return
 	} else if !r.outputEndedAt.IsZero() {
 		if r.now().Sub(r.outputEndedAt) < bargeInEchoGrace {
 			return // 播报刚结束的回声尾巴：不喂 VAD
@@ -989,6 +1016,19 @@ func (r *Runtime) handleVADEvent(ev VADEvent) {
 		in.Bytes = len(ev.Audio)
 		turn := r.session.Turns[r.activeTurnID]
 		if ev.TooShort {
+			// 端点事件契约：客户端只在收到 voice.speech.ended 时结束当前输入段
+			//（发 input.stopped）并在 ready 后开新 input。TooShort 也要发 —— 否则浏览器
+			// 继续往旧 input 发帧，而服务端 inputEndpointDone=true 后整段丢弃 → 麦克风
+			// 永久失聪（连接还在、说什么都没反应）。
+			turnID := ""
+			if turn != nil {
+				turnID = turn.ID
+			}
+			r.emit("voice.speech.ended", map[string]any{
+				"input_id": in.ID, "turn_id": turnID, "reason": string(ev.Reason),
+				"duration_ms": ev.DurationMs, "speech_ms": ev.SpeechMs, "too_short": true,
+				"timestamp": r.now().UTC().Format(time.RFC3339Nano),
+			})
 			r.clearSpec()
 			if turn != nil && !turn.Terminal() {
 				r.cancelTurn(turn, "too_short")
@@ -1507,13 +1547,40 @@ func (r *Runtime) onSubmitResult(m MsgSubmitResult) {
 		if code == "" {
 			code = "submit_error"
 		}
+		if turn.Terminal() {
+			delete(r.submitted, turn.ID)
+			// 提交失败时轮已终止（提交在途时被停止打断等）：这次提交没有产生 agent run
+			// → 记 runEnded，别让 submitBlocked 永久等一个不会结束的 run。
+			r.turnRunEnded[turn.ID] = true
+			p := r.reportInFlight[turn.ID]
+			delete(r.reportInFlight, turn.ID)
+			if turn.Kind == TurnKindBackgroundReport {
+				name, status := p.Name, p.Status
+				if name == "" {
+					name = turn.TaskID
+				}
+				r.emit("voice.background.task", map[string]any{
+					"phase": "dropped", "reason": code,
+					"task_id": turn.TaskID, "task_name": name, "turn_id": turn.ID, "status": status,
+				})
+			}
+			r.flushPendingReports()
+			r.flushPendingSubmits()
+			return
+		}
 		if turn.Kind == TurnKindBackgroundReport {
 			r.onBackgroundReportSubmitFailure(turn, m, code, msg)
 			return
 		}
+		if m.Err == nil && m.Result.Status == SubmitQueueFull {
+			r.onUserSubmitBusy(turn)
+			return
+		}
+		delete(r.submitted, turn.ID)
 		r.failTurn(turn, code, msg)
 		return
 	}
+	delete(r.submitted, turn.ID)
 	if turn.Kind == TurnKindBackgroundReport {
 		delete(r.reportInFlight, turn.ID)
 	}
@@ -1553,6 +1620,16 @@ func (r *Runtime) isPendingSubmit(turnID string) bool {
 	return false
 }
 
+// hasPendingSubmitWork 队列里是否还有未终态的用户轮（无关的终态残留不阻塞报告/提交）。
+func (r *Runtime) hasPendingSubmitWork() bool {
+	for _, p := range r.pendingSubmits {
+		if t := r.session.Turns[p.turnID]; t != nil && !t.Terminal() {
+			return true
+		}
+	}
+	return false
+}
+
 // isQueuedTurn 已建轮但还没提交给 agent（报告轮在 pendingReports / 用户轮在 pendingSubmits）。
 // 排队轮从未有过 agent run：打断/阻塞判据不能把它当成在途 run（否则永远等不到 run 结束）。
 func (r *Runtime) isQueuedTurn(turnID string) bool {
@@ -1566,7 +1643,7 @@ func (r *Runtime) reportBlocked() bool {
 	// 注意：不能按「currentInput != nil && !inputEndpointDone」判阻塞 —— 连续听下
 	// 麦克风常开、idle 时也有一个未完端点的 input，那样报告会被永远卡住。
 	// 真正「用户在说话」= 存在未终态的 Listening/Transcribing/... 轮。
-	if len(r.pendingSubmits) > 0 {
+	if r.hasPendingSubmitWork() {
 		return true
 	}
 	for _, t := range r.session.Turns {
@@ -1621,6 +1698,9 @@ func (r *Runtime) submitTurnAsync(turn *VoiceTurn, req SubmitTurnRequest) {
 	if turn == nil {
 		return
 	}
+	state := r.submitted[turn.ID]
+	state.req = req
+	r.submitted[turn.ID] = state
 	r.spawn(func() {
 		res, err := r.agent.SubmitTurn(r.ctx, req)
 		r.deliver(MsgSubmitResult{TurnID: turn.ID, Result: res, Err: err})
@@ -1631,7 +1711,7 @@ func (r *Runtime) enqueueTurnSubmit(turn *VoiceTurn, req SubmitTurnRequest) {
 	if turn == nil {
 		return
 	}
-	if r.submitBlocked(turn.ID) {
+	if len(r.pendingSubmits) > 0 || r.submitBlocked(turn.ID) {
 		if len(r.pendingSubmits) >= maxPendingSubmits {
 			r.failTurn(turn, "voice_queue_full", "too many queued voice turns")
 			return
@@ -1647,10 +1727,15 @@ func (r *Runtime) flushPendingSubmits() {
 		next := r.pendingSubmits[0]
 		turn := r.session.Turns[next.turnID]
 		if turn == nil || turn.Terminal() {
+			delete(r.submitted, next.turnID)
 			r.pendingSubmits = r.pendingSubmits[1:]
 			continue
 		}
 		if r.submitBlocked(turn.ID) {
+			return
+		}
+		if wait := next.retryAfter.Sub(r.now()); wait > 0 {
+			r.scheduleSubmitRetry(wait)
 			return
 		}
 		r.pendingSubmits = r.pendingSubmits[1:]
@@ -1762,6 +1847,54 @@ func (r *Runtime) scheduleReportRetry(wait time.Duration) {
 	})
 }
 
+// onUserSubmitBusy 用户轮 SubmitTurn 遇会话忙（有别的 run 在跑，例如项目会话里用户
+// 同时在打字聊天）：退避重排到 pendingSubmits 队首，等会话空闲再提交；超过上限则可见失败。
+func (r *Runtime) onUserSubmitBusy(turn *VoiceTurn) {
+	state, ok := r.submitted[turn.ID]
+	if !ok || strings.TrimSpace(state.req.TurnID) == "" {
+		delete(r.submitted, turn.ID)
+		r.failTurn(turn, string(SubmitQueueFull), "语音会话正忙，请稍后再试")
+		return
+	}
+	state.attempts++
+	if state.attempts >= maxSubmitBusyAttempts {
+		delete(r.submitted, turn.ID)
+		r.failTurn(turn, string(SubmitQueueFull), "语音会话一直很忙（有其他任务在运行），请稍后再试")
+		return
+	}
+	r.submitted[turn.ID] = state
+	wait := submitBusyRetryBase
+	for i := 1; i < state.attempts && wait < submitBusyRetryMax; i++ {
+		wait *= 2
+	}
+	if wait > submitBusyRetryMax {
+		wait = submitBusyRetryMax
+	}
+	entry := pendingSubmit{turnID: turn.ID, req: state.req, retryAfter: r.now().Add(wait)}
+	r.pendingSubmits = append([]pendingSubmit{entry}, r.pendingSubmits...)
+	r.scheduleSubmitRetry(wait)
+}
+
+// scheduleSubmitRetry 单飞定时器：到点投 MsgSubmitRetry 重新 flush 用户轮队列。
+func (r *Runtime) scheduleSubmitRetry(wait time.Duration) {
+	if r.submitRetryScheduled {
+		return
+	}
+	if wait <= 0 {
+		wait = time.Millisecond
+	}
+	r.submitRetryScheduled = true
+	r.spawn(func() {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-r.ctx.Done():
+		case <-timer.C:
+			r.deliver(MsgSubmitRetry{})
+		}
+	})
+}
+
 // onBackgroundReportSubmitFailure 汇报轮提交失败：会话忙（SubmitQueueFull）是瞬态，
 // 退避重试直到上限；永久失败/重试用尽必须可见（voice.background.task dropped +
 // voice.turn.failed），绝不把后台任务结果静默吞掉。
@@ -1813,6 +1946,7 @@ func (r *Runtime) cancelTurn(turn *VoiceTurn, reason string) {
 		r.finishTurnLatency(turn)
 		r.persist("turn", turn)
 		r.flushPendingReports()
+		r.flushPendingSubmits()
 		return
 	}
 	if CanTransitionTurn(turn.Status, TurnCancelled) {
@@ -2068,6 +2202,13 @@ func (r *Runtime) onAgentResponseCompleted(ev AgentEvent) {
 	if resp.Delivery != DeliveryReceiving {
 		return
 	}
+	if resp.SpeechTaskID == "" && strings.TrimSpace(resp.GeneratedText) == "" {
+		// 没有可播报文本（纯工具调用轮 / 空回答）：speech 运行时不会建 task，也就不会
+		// 回 SpeechTaskCompleted —— 不在这里收口的话响应永远停在 receiving 占着
+		// ActiveResponseID，turn/队列全部卡死（2026-12 corner case）。
+		r.finishEmptyResponse(resp, now)
+		return
+	}
 	r.speech.PublishResponse(AgentResponseEvent{
 		Type: AgentResponseContentCompleted, SessionID: r.cfg.AgentSessionID, RunID: resp.RunID,
 		ResponseID: resp.ID, Generation: resp.Generation, Content: ev.Text, Partial: false, Timestamp: now,
@@ -2076,6 +2217,21 @@ func (r *Runtime) onAgentResponseCompleted(ev AgentEvent) {
 		Type: AgentResponseCompleted, SessionID: r.cfg.AgentSessionID, RunID: resp.RunID,
 		ResponseID: resp.ID, Generation: resp.Generation, Content: ev.Text, Timestamp: now,
 	})
+}
+
+// finishEmptyResponse 收口没有可播报文本的响应（DeliveryOnly）：标记 delivered 并
+// 直接走 response.ended(reason=delivered)，让 ActiveResponseID 推进、turn 可完成。
+func (r *Runtime) finishEmptyResponse(resp *VoiceResponse, now time.Time) {
+	if resp == nil || resp.Delivery != DeliveryReceiving {
+		return
+	}
+	r.ledger.MarkDeliveryOnly(resp.ID, now)
+	if lr := r.ledger.Response(resp.ID); lr != nil && CanTransitionDelivery(lr.Delivery, DeliveryDelivered) {
+		_ = r.ledger.SetDelivery(resp.ID, DeliveryDelivered, now)
+	}
+	r.syncResponseFromLedger(resp)
+	r.persist("response", resp)
+	r.maybeEndResponse(resp)
 }
 
 func (r *Runtime) onAgentResponseCancelled(ev AgentEvent) {
@@ -2151,6 +2307,12 @@ func (r *Runtime) onAgentRunEnded(ev AgentEvent) {
 	turn.UpdatedAt = r.now()
 	switch ev.Status {
 	case "failed":
+		if turn.Terminal() {
+			// 已被停止/打断的轮再收到 run failed：failTurn 对终态轮是 no-op，但这里
+			// 必须走一次收尾把排队轮放行（否则 submitBlocked 永远等一个已结束的 run）。
+			r.sendTurnCompleted(turn)
+			return
+		}
 		r.failTurn(turn, "agent_failed", ev.CancelReason)
 		return
 	case "aborted", "cancelled":
@@ -2376,6 +2538,7 @@ func (r *Runtime) pruneHistory() {
 		delete(r.reportInFlight, id)
 		delete(r.pendingCancel, id)
 		delete(r.asrStarted, id)
+		delete(r.submitted, id)
 		delete(r.latency, id)
 		for runID, tid := range r.turnByRun {
 			if tid == id {

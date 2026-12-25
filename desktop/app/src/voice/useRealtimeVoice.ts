@@ -9,6 +9,8 @@ import {
   planStreamStart,
   pruneDeadQueuedAudio,
   rememberChunkMeta,
+  rememberDeadResponse,
+  shouldEndInputFor,
   streamChunkDone,
   streamChunkDurationMs,
   streamFrameAction,
@@ -770,7 +772,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     if (type === 'voice.response.failed') {
       const responseId = typeof payload.response_id === 'string' ? payload.response_id : ''
       if (responseId) {
-        deadResponsesRef.current.add(responseId)
+        rememberDeadResponse(deadResponsesRef.current, responseId)
         forgetResponseMeta(pendingMetaRef.current, responseId)
         queueRef.current = pruneDeadQueuedAudio(queueRef.current, deadResponsesRef.current, (url) => URL.revokeObjectURL(url))
         const st = streamRef.current
@@ -796,7 +798,7 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
     if (type === 'voice.response.interrupted') {
       const reason = typeof payload.reason === 'string' ? payload.reason : 'server_interrupted'
       if (typeof payload.response_id === 'string' && payload.response_id) {
-        deadResponsesRef.current.add(payload.response_id)
+        rememberDeadResponse(deadResponsesRef.current, payload.response_id)
       }
       const hadPlaying = Boolean(playingRef.current || streamRef.current)
       stopPlayback(reason, true)
@@ -838,8 +840,12 @@ export function useRealtimeVoice(opts: UseRealtimeVoiceOptions): RealtimeVoiceCo
       }
     }
     // 服务端 VAD 已端点：停止发送当前输入段（连续语音模式随后会在 ready 时开新段）。
+    // 只结束事件对应的那一段：迟到/错配的 speech.ended 不能掐掉新开的 input。
     if (type === 'voice.speech.ended') {
-      endInputRef.current('endpoint', false)
+      const endedInputId = typeof payload.input_id === 'string' ? payload.input_id : ''
+      if (shouldEndInputFor(inputIdRef.current, endedInputId)) {
+        endInputRef.current('endpoint', false)
+      }
     }
   }, [maybeCompleteChunk, maybeFinishStream, playNext, sendWS, stopPlayback, stopStreamPlayback])
 

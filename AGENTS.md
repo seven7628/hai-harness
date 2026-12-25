@@ -550,6 +550,18 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   输入在线（`useRealtimeVoice.ts` 效果）。已提交未收尾的轮还在时，新一轮的 `SubmitTurn` 进
   `pendingSubmits` 排队、前一轮收尾后自动提交（否则 `Session.pollInputs` 会把第二句当插话塞进
   第一轮，第二句永远停在 committed）。
+- **语音轮不能停在「没人再触发」的状态。** ①空文本 LLM 响应（纯工具调用轮）不会在
+  speech 运行时建 task / 回 `SpeechTaskCompleted` → actor 在 `onAgentResponseCompleted` 直接按
+  delivery-only 收口（`MarkDeliveryOnly` + Delivered + `response.ended{reason:delivered}`），否则
+  永远占着 ActiveResponseID、turn/队列全卡死；②`voiceAgentBridge.SubmitTurn` 在
+  `Session.IsRunning()` 时返回 `SubmitQueueFull`（项目会话里用户同时在打字聊天）：绝不能把语音
+  输入塞 inbox —— `pollInputs` 会当插话吞掉、语音轮永远拿不到自己的 AgentStart；actor 退避重试
+  （200ms→1s，约 30 次后可见失败）且排队期保持 FIFO；③取消/失败收尾（`cancelTurn` 的
+  Committed/Processing 分支、停止后 run 以 failed 结束、转写中按停止）都必须放行
+  `pendingSubmits`。
+- **打断状态属于单条响应，不跨响应残留。** `maybeEndResponse` 清掉 bargeBuf/转写/prober/
+  引擎（连续听时 input 常开、跨响应不换 input，旧缓冲会让下一段播报第一帧就误触发 ASR）；
+  触发打断的那一帧已随 preroll 喂进新 VAD，`onAudioFrame` 不能再喂第二遍。
 - **端点/终稿（B1）：语义阈值分档 + 投机终稿 ASR。** 强句末（。？！!?…）`SemanticStrongMs=180`、
   语气词 `SemanticCompleteMs=280`、续说 `SemanticContinueMs=600`；强/弱完成 + 静音 ≥
   `SpeculativeASRProbeMs=120` 时对 `UtteranceSnapshot` 提前发整段 ASR，端点时若 `SpeechMs` 未增长
@@ -558,7 +570,8 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   `PartialASRMinAudio=200ms / PartialASRInterval=600ms`。
 - **语音归属门（C）：`voice/gate.go` 纯函数规则。** 顺序 echo → low_confidence → backchannel →
   ambient → addressed；默认只开 echo（`settings.voice.gate` 显式开其余），回声只在 OutputActive 或
-  outputEndedAt 后 2s 内、且文本 ≥2 字整段被最近 3 条 `GeneratedText` 包含时命中。命中不提交
+  outputEndedAt 后 2s 内、且文本 ≥5 字整段被最近 3 条 `GeneratedText` 包含时命中（阈值太低会把
+  「继续」「打开设置」这类短回答当回声吞掉）。命中不提交
   Agent：发 `voice.turn.ignored` + `cancelTurn("ignored:<reason>")`（voiceStore 不写红色错误态）。
   播报期（barge-in）附和词走 `bargein.Input.SuppressSpeech`（不累计 speechMs、不触发融合路），
   空闲附和词只有 `backchannel_idle=true` 才忽略。指标在 `desktop/bridge/voice_metrics.go`

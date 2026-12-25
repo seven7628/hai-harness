@@ -12,6 +12,8 @@ import {
   planStreamStart,
   pruneDeadQueuedAudio,
   rememberChunkMeta,
+  rememberDeadResponse,
+  shouldEndInputFor,
   streamChunkDone,
   streamChunkDurationMs,
   streamCompletionMs,
@@ -176,4 +178,26 @@ test('pruneDeadQueuedAudio：丢掉已死响应的排队音频并 revoke，保�
   const keep = pruneDeadQueuedAudio(queue, new Set(['resp_dead']), (u) => revoked.push(u))
   assert.deepEqual(keep.map((q) => q.url), ['blob:live-1'])
   assert.deepEqual(revoked, ['blob:dead-1', 'blob:dead-2'])
+})
+
+test('shouldEndInputFor：只结束匹配的 input，迟到旧段 ended 不掐新 input', () => {
+  assert.equal(shouldEndInputFor('in_2', 'in_1'), false)
+  assert.equal(shouldEndInputFor('in_1', 'in_1'), true)
+  assert.equal(shouldEndInputFor('in_1', ''), true) // 兼容不带 input_id 的旧服务端
+  assert.equal(shouldEndInputFor(null, 'in_1'), false)
+  assert.equal(shouldEndInputFor(null, ''), false)
+})
+
+test('rememberDeadResponse：集合有界（只留最近 max 个）且幂等', () => {
+  const dead = new Set<string>()
+  for (let i = 0; i < 150; i++) rememberDeadResponse(dead, `resp_${i}`, 128)
+  assert.equal(dead.size, 128)
+  assert.equal(dead.has('resp_0'), false)
+  assert.equal(dead.has('resp_21'), false)
+  assert.equal(dead.has('resp_22'), true)
+  assert.equal(dead.has('resp_149'), true)
+  rememberDeadResponse(dead, 'resp_149', 128)
+  assert.equal(dead.size, 128)
+  rememberDeadResponse(dead, '', 128)
+  assert.equal(dead.size, 128)
 })

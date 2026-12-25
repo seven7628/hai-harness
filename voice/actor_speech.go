@@ -513,6 +513,11 @@ func (r *Runtime) deliverReadyChunks() {
 			continue
 		}
 		if len(c.Parts) > 0 {
+			// 读盘失败的段不能再重试（否则每条错误消息又触发一次加载，形成忙等风暴）：
+			// 跳过它让后续 chunk/响应收口。
+			if c.Status == ChunkFailed || c.Status == ChunkCancelled {
+				continue
+			}
 			// 段内流式：一片一片发，不等整段合成完（首片就能出声）。
 			if c.PartsDelivered < len(c.Parts) {
 				if r.loadingChunks[c.ID] {
@@ -569,6 +574,7 @@ func (r *Runtime) onAudioLoaded(m MsgAudioLoaded) {
 	delete(r.loadingChunks, m.ChunkID)
 	resp := r.session.Responses[m.ResponseID]
 	if resp == nil {
+		r.deliverReadyChunks()
 		return
 	}
 	now := r.now()
@@ -676,6 +682,7 @@ func (r *Runtime) onPartAudioLoaded(m MsgPartAudioLoaded) {
 	delete(r.loadingChunks, m.ChunkID)
 	resp := r.session.Responses[m.ResponseID]
 	if resp == nil {
+		r.deliverReadyChunks()
 		return
 	}
 	now := r.now()
@@ -1022,6 +1029,10 @@ func (r *Runtime) maybeEndResponse(resp *VoiceResponse) {
 	}
 	r.stopPlaybackTimer(resp.ID)
 	r.responseEnded[resp.ID] = true
+	// 响应收尾后打断状态必须清掉：bargeBuf/bargeTranscript/prober/引擎是「本次播报」
+	// 的状态，连续听（输入常开、跨响应不换 input）时若不重置，下一次播报会带着上一轮
+	// 的旧音频/旧转写/旧 VAD 概率进打断检测（旧转写里的关键字会立刻误打断）。
+	r.resetBargeIn()
 	payload := map[string]any{
 		"response_id": resp.ID, "turn_id": resp.TurnID, "generation": resp.Generation, "reason": reason,
 	}
@@ -1245,6 +1256,16 @@ func (r *Runtime) interruptActive(reason InterruptReason) {
 				r.cancelAgentRun(turn, reason)
 				r.sendTurnCompleted(turn)
 				r.persist("turn", turn)
+				return
+			}
+			// 还在转写（端点已到、ASR 在途）：停止键必须掐掉这一轮，不能在用户按停之后
+			// 还转录完成并提交给 agent（2026-12 corner case：说完立刻点停止仍被回复）。
+			if turn.Status == TurnTranscribing || turn.Status == TurnRecognized {
+				if r.activeTurnID == turn.ID {
+					r.activeTurnID = ""
+				}
+				r.cancelTurn(turn, string(reason))
+				r.clearSpec()
 				return
 			}
 		}

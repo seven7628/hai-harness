@@ -191,3 +191,27 @@ export function pruneDeadQueuedAudio<T extends { meta: ChunkMetaOwner; url: stri
   }
   return keep
 }
+/**
+ * 服务端 voice.speech.ended 只结束它对应的输入段：迟到的旧段 ended（例如静音后快速
+ * 重新开麦，旧段的端点事件才到）不能把当前新开的 input 掐掉（会发错 input.stopped，
+ * 服务端 ForceEndpoint 把新一句提前结束）。缺 input_id 的老服务端沿用旧行为。
+ */
+export function shouldEndInputFor(currentInputId: string | null, endedInputId: string): boolean {
+  if (!currentInputId) return false
+  if (!endedInputId) return true
+  return currentInputId === endedInputId
+}
+
+/**
+ * 记录已死（被打断/失败）响应 id：迟到帧一律丢弃。长会话里打断很频繁，集合要有界，
+ * 只留最近 max 个（最老的响应早已收尾，不会再迟到帧）。
+ */
+export function rememberDeadResponse(dead: Set<string>, responseId: string, max = 128): void {
+  if (!responseId) return
+  dead.add(responseId)
+  while (dead.size > max) {
+    const oldest = dead.values().next().value
+    if (oldest === undefined) break
+    dead.delete(oldest)
+  }
+}
