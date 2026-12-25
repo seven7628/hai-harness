@@ -1602,7 +1602,9 @@ func (r *Runtime) submitBlocked(exceptTurnID string) bool {
 		}
 		switch t.Status {
 		case TurnCommitted, TurnProcessing:
-			if t.Kind == TurnKindBackgroundReport && r.isPendingReport(t.ID) {
+			// 排队未提交的轮（pendingSubmits / pendingReports）没有 agent run：
+			// 不能当成「在途轮」挡住队首提交 —— 否则 ≥2 条排队用户轮互相卡死。
+			if r.isQueuedTurn(t.ID) {
 				continue
 			}
 			return true

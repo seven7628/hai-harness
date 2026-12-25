@@ -92,6 +92,69 @@ func TestQueuedTurnSubmitWaitsForPreviousRun(t *testing.T) {
 	}
 }
 
+// 连续听：上一轮未收尾时可能排队 ≥2 条用户轮；队首提交不能被「排在后面的排队轮」
+// 当成在途 Committed 轮挡住 —— 否则两条以上排队轮互相锁死，之后所有输入全部无回复
+// （2026-12-25 真机报障：第一句答完，后面三句全是 committed 无响应）。
+func TestMultipleQueuedTurnsSubmitInOrder(t *testing.T) {
+	agent := &seqAgent{}
+	speech := &fakeSpeech{}
+	out := &fakeOut{}
+	store := &fakeStore{}
+	cfg := SessionConfig{
+		VoiceSessionID: "vs_multi", Workspace: "/tmp/ws", AgentSessionID: "sess_multi", Mode: "realtime_voice",
+		Endpointing:   EndpointingConfig{Vad: VadEnergy, FrameMs: 20, SpeechStartFrames: 3, MinSpeechMs: 120, SilenceMs: 600, MaxUtteranceMs: 30000, CooldownMs: 0, PrerollMs: 100},
+		InstanceEpoch: 3, SealWindow: 50 * time.Millisecond, ASRTimeout: 2 * time.Second,
+	}
+	rt, err := NewRuntime(cfg, agent, speech, out, store, newFakeASR("你好。"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+	out.waitControl(t, "voice.session.ready", time.Second)
+
+	sendSpeechAndStop(t, rt, "in_m1", 15)
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return len(s.Turns) >= 1 && s.Turns[0].AgentRunID == "run_1"
+	}, 2*time.Second)
+	sendSpeechAndStop(t, rt, "in_m2", 15)
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return len(s.Turns) >= 2 && s.Turns[1].Status == TurnCommitted
+	}, 2*time.Second)
+	sendSpeechAndStop(t, rt, "in_m3", 15)
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		return len(s.Turns) >= 3 && s.Turns[2].Status == TurnCommitted
+	}, 2*time.Second)
+	if got := agent.submitCount(); got != 1 {
+		t.Fatalf("queued turns submitted early: submits=%d", got)
+	}
+	snap, _ := rt.Snapshot(context.Background())
+	t1, t2 := snap.Turns[0].ID, snap.Turns[1].ID
+	// turn1 run 收尾 → 队首 turn2 必须立刻提交（不能被 turn3 挡住）。
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentRunEndedEv, TurnID: t1, RunID: "run_1", Status: "completed"}})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap, _ = rt.Snapshot(context.Background())
+		if agent.submitCount() == 2 && len(snap.Turns) >= 3 && snap.Turns[1].AgentRunID == "run_2" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if agent.submitCount() != 2 {
+		t.Fatalf("queue head blocked by later queued turns: submits=%d turns=%s", agent.submitCount(), turnStatuses(snap))
+	}
+	// turn2 run 收尾 → turn3 提交。
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentRunEndedEv, TurnID: t2, RunID: "run_2", Status: "completed"}})
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap, _ = rt.Snapshot(context.Background())
+		if agent.submitCount() == 3 && len(snap.Turns) >= 3 && snap.Turns[2].AgentRunID == "run_3" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("third queued turn not submitted: submits=%d turns=%s", agent.submitCount(), turnStatuses(snap))
+}
+
 // 连续听（B0）：思考中按停止键只能打断在跑的轮（turn1），不能打断排队未提交的
 // 新一轮（turn2 → Interrupted 且永远没有 run 结束 → submitBlocked 永久卡死）；
 // 旧 run 收尾后排队轮必须立刻提交（turn.completed 在打断时已发过也不能漏 flush）。
