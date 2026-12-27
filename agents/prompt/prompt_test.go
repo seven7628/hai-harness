@@ -335,9 +335,10 @@ func TestOutputFormatStyleContract(t *testing.T) {
 	} {
 		low := strings.ToLower(p)
 		for _, s := range []string{
-			"prefer gfm",  // 默认 GFM（应用已配色、随主题适配）
-			"```html```",  // html 块仍是可用出口
-			"inherits no", // 兜底红线：沙箱不继承应用样式（技能被禁用时仍要生效）
+			"prefer gfm",    // 默认 GFM（应用已配色、随主题适配）
+			"```html```",    // html 块仍是可用出口
+			"design tokens", // 兜底红线：沙箱由宿主注入设计 token + 基础样式（Live Widget v2；技能被禁用时也要说对）
+			"base styles",   // 同上（不要说成浏览器默认样式）
 		} {
 			if !strings.Contains(low, s) {
 				t.Errorf("%s missing output-style clause %q", name, s)
@@ -348,6 +349,7 @@ func TestOutputFormatStyleContract(t *testing.T) {
 			"white background",      // 已是主题感知画布（深色主题近黑），这句是错的
 			"its own <style>",       // 归技能：requirements 表 + 模板骨架已写明
 			"bare browser defaults", // 归技能：Where the HTML actually runs 一节
+			"inherits no",           // Live Widget v2 起宿主注入 token + base 样式；旧口径是错的
 		} {
 			if strings.Contains(low, s) {
 				t.Errorf("%s reintroduced sandbox mechanism %q — it belongs to the "+

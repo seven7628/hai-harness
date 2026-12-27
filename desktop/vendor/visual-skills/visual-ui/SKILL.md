@@ -1,7 +1,7 @@
 ---
 name: visual-ui
-version: 1.10.0
-description: 'Use when the user wants a summary, explanation or comparison of a system, change or numbers, or a diagram: the ```html``` block IS the whole answer. Triggers: 总结, 梳理, 讲解, 汇报, 架构, 时序, 流程图, 数据模型, ER图, 图表, 地图, 看板, 表单, 原型, dashboard, mockup, interactive. Not for auditing an existing UI (visual-review).'
+version: 1.11.0
+description: 'Use when a visual answer explains it better than plain text (diagram, chart, map, dashboard, mockup, form, interactive page or summary): the ```html``` block is the whole answer. Triggers: 总结, 汇报, 架构, 时序, 流程图, ER图, 图表, 看板, 表单, 原型, 地图, flowchart, timeline, plot. Not for UI audits (visual-review).'
 ---
 
 # Visual answers as sandboxed HTML
