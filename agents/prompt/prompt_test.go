@@ -325,9 +325,15 @@ func TestDesktopExploreV2Clauses(t *testing.T) {
 // 「底色为白」是深色画布（markdown.tsx 的 canvasCss 注入 --hai-bg，深色主题近黑）
 // 之前的遗留说法，留着只会让模型在深色主题下放浅色硬编码块。
 //
+// 2026-12 用户口径修正：**GFM-first 只是兜底默认结构**，不是「Markdown 真表达不了才准用
+// html」的闸门——有更准确的表达形式（图表/地图/看板/时间线/表单/整页…）就该用它。实测
+// （DeepSeek-Flash，英文 "Timeline of the Apollo 11 mission"）：旧句 "Only when Markdown
+// genuinely cannot express the layout" 让模型在 reasoning 里念完 "visual-ui triggers:
+// timeline" 后仍判定「表格也能表达」→ 改走 GFM 表格，技能没被加载。
+//
 // 故提示词只保留两条**技能承载不了**的信息：
-//  1. 默认 GFM（技能只讲"要图就用我"，讲不了"能不用就别用"——这是全局优先级）；
-//  2. 沙箱不继承应用样式（这一条即使技能被用户禁用也必须生效，是兜底红线）。
+//  1. GFM 是默认兜底结构（技能只讲"要图就用我"，讲不了"默认用什么"——这是全局优先级）；
+//  2. 更准确的形式优先 + 宿主注入 design tokens/base styles（技能被禁用时也要生效，兜底红线）。
 func TestOutputFormatStyleContract(t *testing.T) {
 	for name, p := range map[string]string{
 		"DesktopCodePromptV2": DesktopCodePromptV2,
@@ -335,11 +341,13 @@ func TestOutputFormatStyleContract(t *testing.T) {
 	} {
 		low := strings.ToLower(p)
 		for _, s := range []string{
-			"prefer gfm",    // 默认 GFM（应用已配色、随主题适配）
-			"```html```",    // html 块仍是可用出口
-			"design tokens", // 兜底红线：沙箱由宿主注入设计 token + 基础样式（Live Widget v2；技能被禁用时也要说对）
-			"base styles",   // 同上（不要说成浏览器默认样式）
-			"timeline",      // 载体清单必须覆盖 visual-ui description 的英文触发名词——漏掉 timeline 时模型判定「GFM 表格也能表达」而不加载技能（2026-12 实测）
+			"gfm",                // 默认格式仍是 GFM（应用已配色、随主题适配）
+			"is the default",     // GFM 只是兜底默认结构，不是唯一格式
+			"more accurate form", // 判据：有更准确的形式就用它（2026-12 用户口径；不是「Markdown 表达不了才用」）
+			"```html```",         // html 块是更准确形式的出口
+			"design tokens",      // 兜底红线：沙箱由宿主注入设计 token + 基础样式（Live Widget v2；技能被禁用时也要说对）
+			"base styles",        // 同上（不要说成浏览器默认样式）
+			"timeline",           // 载体清单必须覆盖 visual-ui description 的英文触发名词（2026-12 实测漏掉它时模型不加载技能）
 		} {
 			if !strings.Contains(low, s) {
 				t.Errorf("%s missing output-style clause %q", name, s)
@@ -347,10 +355,12 @@ func TestOutputFormatStyleContract(t *testing.T) {
 		}
 		// 机制细节不得回流：它们归 visual-ui 技能，抄回提示词就是重复计费 + 漂移源。
 		for _, s := range []string{
-			"white background",      // 已是主题感知画布（深色主题近黑），这句是错的
-			"its own <style>",       // 归技能：requirements 表 + 模板骨架已写明
-			"bare browser defaults", // 归技能：Where the HTML actually runs 一节
-			"inherits no",           // Live Widget v2 起宿主注入 token + base 样式；旧口径是错的
+			"white background",          // 已是主题感知画布（深色主题近黑），这句是错的
+			"its own <style>",           // 归技能：requirements 表 + 模板骨架已写明
+			"bare browser defaults",     // 归技能：Where the HTML actually runs 一节
+			"inherits no",               // Live Widget v2 起宿主注入 token + base 样式；旧口径是错的
+			"genuinely cannot express",  // 旧闸门「Markdown 表达不了才准用 html」——2026-12 已按用户口径撤回
+			"cannot express the layout", // 同上（另一 persona 的旧句）
 		} {
 			if strings.Contains(low, s) {
 				t.Errorf("%s reintroduced sandbox mechanism %q — it belongs to the "+

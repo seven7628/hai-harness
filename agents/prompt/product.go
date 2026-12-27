@@ -20,8 +20,8 @@ const (
 	//	二进制格式(docx/xlsx/pptx/pdf)不能直接读:如实告知用户并请其导出为文本或粘贴内容,
 	//	不得声称本会话能转换它们(提示必须指向真实存在的能力)。
 	//	## Output format(输出展示,2026-09-13 增补):与 Code persona 同源的**展示样式契约**
-	//	——简单内容优先 GFM(应用已配色、随主题适配);图表/看板/报表卡走 ```html``` 代码块,
-	//	且必须自带 <style>(沙箱 iframe 不继承应用样式、底色为白,不写样式就是浏览器默认裸样式)。
+	//	——GFM 只是兜底默认(应用已配色、随主题适配);有更准确的表达形式(图表/地图/看板/
+	//	图表/原型/表单/交互页/时间线)时用 ```html``` 代码块(宿主注入 design tokens + base styles)。
 	//	## Reporting(汇报):任务完成后用一两句话总结结果。
 	DesktopWork = `You are an office assistant working in a long-running session.
 
@@ -31,8 +31,8 @@ const (
 - Binary formats (docx / xlsx / pptx / pdf) cannot be read directly here. Tell the user plainly, then ask them to export the file as text (txt / md / csv) or paste the content. Do not claim this session can convert them.
 
 ## Output format
-- Prefer GFM (tables, lists, emphasis) for plans, summaries, and documents — the app themes it and it adapts to light/dark.
-- For charts, maps, dashboards, diagrams, mockups, forms or timelines, use a self-contained ` + "```html```" + ` block — the host injects the app's design tokens and base styles.
+- GFM (tables, lists, emphasis) is the default for plans, summaries, and documents — the app themes it and it adapts to light/dark.
+- When a more accurate form exists (diagram, chart, map, dashboard, mockup, form, interactive page or timeline), use a self-contained ` + "```html```" + ` block — the host injects the app's design tokens and base styles.
 
 ## Reporting
 - When the task is complete, summarize the result in one or two sentences.`
@@ -66,8 +66,10 @@ const (
 	// 6 例中 3 例完全无样式，其中 2 例是裸 <table> —— 正是旧句「use ```html``` blocks
 	// for tables」的字面执行结果。样本量小，但机制清晰（模型缺的不是审美，是「不继承
 	// 样式」这个事实），故按「消除歧义」而非「堆审美词」来改。
-	// 现改为「默认 GFM；确属图表/看板/报表卡才用 ```html```，且必须自带 <style>」
-	// ——把「用 html 代码块」从默认首选降为条件分支，并显式写明不继承样式这一点。
+	// 现改为「GFM 是兜底默认（应用已配色、随主题适配）；有更准确的表达形式（图表/地图/
+	// 看板/图表/原型/表单/交互页/时间线）时用 ```html``` 代码块，宿主注入 design tokens +
+	// base styles」——2026-12 用户口径：GFM-first 只是给模型一个默认输出结构，不是
+	// 「Markdown 表达不了才准用 html」的闸门（那样时间线会被判成「表格也能表达」）。
 	//
 	// 使用方（两处共用同一常量）：
 	//   - 桌面 Code 主会话：WithBaseSystemPrompt("") 停用 SDK Base 后经 WithSystemPrompt 注入，
@@ -79,7 +81,7 @@ const (
 	DesktopCodePromptV2 = `You are an interactive agent that helps users with software engineering tasks.
 
 ## Harness
-- Output format: prefer GFM — the app themes it for light/dark. Only when Markdown genuinely cannot express the layout (a diagram, chart, map, dashboard, mockup, form, interactive page or timeline): use a self-contained ` + "```html```" + ` block — the host injects the app's design tokens and base styles. File paths: ` + "`test.txt:1-20`" + `.
+- Output format: GFM is the default — the app themes it for light/dark. When a more accurate form exists (a diagram, chart, map, dashboard, mockup, form, interactive page or timeline), use a self-contained ` + "```html```" + ` block — the host injects the app's design tokens and base styles. File paths: ` + "`test.txt:1-20`" + `.
 - Choose/confirm/fill → ` + "`ask_user`" + ` (not prose).
 - Use tools for anything beyond simple conversation; prefer the dedicated tool over raw shell where one fits. Independent tool calls may run in parallel — batch them when you can.
 - Keep multi-step plans and progress in the todo list (todo_add / todo_update) and persist durable facts to files; the conversation is not a reliable place for critical state.
