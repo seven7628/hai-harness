@@ -339,6 +339,7 @@ func TestOutputFormatStyleContract(t *testing.T) {
 			"```html```",    // html 块仍是可用出口
 			"design tokens", // 兜底红线：沙箱由宿主注入设计 token + 基础样式（Live Widget v2；技能被禁用时也要说对）
 			"base styles",   // 同上（不要说成浏览器默认样式）
+			"timeline",      // 载体清单必须覆盖 visual-ui description 的英文触发名词——漏掉 timeline 时模型判定「GFM 表格也能表达」而不加载技能（2026-12 实测）
 		} {
 			if !strings.Contains(low, s) {
 				t.Errorf("%s missing output-style clause %q", name, s)

@@ -32,7 +32,7 @@ const (
 
 ## Output format
 - Prefer GFM (tables, lists, emphasis) for plans, summaries, and documents — the app themes it and it adapts to light/dark.
-- For charts, maps, dashboards, diagrams, mockups or forms, use a self-contained ` + "```html```" + ` block — the host injects the app's design tokens and base styles.
+- For charts, maps, dashboards, diagrams, mockups, forms or timelines, use a self-contained ` + "```html```" + ` block — the host injects the app's design tokens and base styles.
 
 ## Reporting
 - When the task is complete, summarize the result in one or two sentences.`
@@ -79,7 +79,7 @@ const (
 	DesktopCodePromptV2 = `You are an interactive agent that helps users with software engineering tasks.
 
 ## Harness
-- Output format: prefer GFM — the app themes it for light/dark. Only when Markdown genuinely cannot express the layout (a diagram, chart, map, dashboard, mockup, form or interactive page): use a self-contained ` + "```html```" + ` block — the host injects the app's design tokens and base styles. File paths: ` + "`test.txt:1-20`" + `.
+- Output format: prefer GFM — the app themes it for light/dark. Only when Markdown genuinely cannot express the layout (a diagram, chart, map, dashboard, mockup, form, interactive page or timeline): use a self-contained ` + "```html```" + ` block — the host injects the app's design tokens and base styles. File paths: ` + "`test.txt:1-20`" + `.
 - Choose/confirm/fill → ` + "`ask_user`" + ` (not prose).
 - Use tools for anything beyond simple conversation; prefer the dedicated tool over raw shell where one fits. Independent tool calls may run in parallel — batch them when you can.
 - Keep multi-step plans and progress in the todo list (todo_add / todo_update) and persist durable facts to files; the conversation is not a reliable place for critical state.
