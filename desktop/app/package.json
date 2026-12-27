@@ -180,6 +180,7 @@
     "e2e:plugin-loader": "node e2e/verify_plugin_loader.mjs",
     "e2e:composer-quote": "node e2e/verify_composer_quote.mjs",
     "e2e:hai-ui": "node e2e/verify_hai_ui.mjs",
+    "e2e:live-widget": "node e2e/verify_live_widget.mjs",
     "e2e:ask-look": "node e2e/verify_ask_look.mjs",
     "e2e:blocks": "node e2e/verify_blocks.mjs",
     "e2e:skin-blocks": "node e2e/verify_skin_blocks.mjs",
@@ -311,7 +312,9 @@
     "e2e:update-settings": "node e2e/verify_update_settings.mjs",
     "showcase:media-output": "node e2e/showcase_media_output.mjs",
     "e2e:pet:live": "node e2e/verify_desktop_pet_live.mjs",
-    "test:pet-bubble": "node scripts/test-pet-bubble.mjs"
+    "test:pet-bubble": "node scripts/test-pet-bubble.mjs",
+    "test:live-widget": "esbuild src/components/livewidget/livewidget-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/live-widget.test.cjs && node --test /tmp/live-widget.test.cjs",
+    "test:font-protocol": "esbuild electron/font-protocol-test.ts --bundle --platform=node --format=cjs --outfile=/tmp/font-protocol.test.cjs && node --test /tmp/font-protocol.test.cjs"
   },
   "build": {
     "appId": "ai.hai.desktop",

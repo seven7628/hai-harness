@@ -24,6 +24,11 @@ export default defineConfig({
   server: {
     port: devPort,
     strictPort: true,
+    // Live widget 的 iframe 是 opaque origin（`Origin: null`）：它加载本地字体
+    // （/@fs/... 或 /src/assets/fonts/...）必须拿到 `Access-Control-Allow-Origin: *`，
+    // 否则 Chromium 以 CORS 拒掉（生产打包走 hai-font://，见 electron/font-protocol.ts）。
+    // Vite 默认只放行 localhost 源，不匹配 `null`。
+    cors: true,
     // —— 2026-11-13：别盯「测试产物」目录 ——
     //
     // vite 的 watcher 盯着整个 root（desktop/app）。别的会话在这个仓库里跑

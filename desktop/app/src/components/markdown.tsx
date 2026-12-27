@@ -31,10 +31,22 @@ import {
 } from '../store/viewBudget'
 import { bridge } from '../lib/bridge'
 // 原生组件（```hai-ui 围栏）：词表/校验/派生全部复用 W1 的协议库，这里只做渲染与分发。
-import { decodeWidgetAction, deriveWidgetId, parseHaiUiBlock } from '../lib/widgetSpec'
+import { decodeWidgetAction, deriveWidgetId, parseHaiUiBlock, WIDGET_ACTION_KIND } from '../lib/widgetSpec'
 import { WidgetBlock } from './widgets/WidgetBlock'
 import { WidgetActionChip } from './widgets/WidgetActionChip'
 import { widgetActionSummary } from './widgets/widgetState'
+import { buildFinalDoc, buildShellDoc } from './livewidget/doc'
+import { liveWidgetMeta, resolveLiveWidgetId } from './livewidget/identity'
+import {
+  fixPrompt,
+  isHttpUrl,
+  sanitizeDownloadName,
+  validateActInput,
+  validateHaiError,
+  validateHaiState,
+} from './livewidget/protocol'
+import { parseLivePartial } from './livewidget/streamingHtml'
+import { readLiveTokens } from './livewidget/tokenBridge'
 import './widgets/widgets.css'
 
 // 沙箱 UI 回复协议的校验常量 —— 与 vendor/visual-skills/visual-ui/references/reply-protocol.md
@@ -51,6 +63,24 @@ const WIDGET_REPLY_KINDS: ReadonlySet<string> = new Set([
 ])
 const WIDGET_REPLY_MAX_TEXT = 2000 // 单条回复正文上限（字符）
 const WIDGET_REPLY_MAX_DATA = 4096 // data 序列化后上限（字节）
+
+/**
+ * 围栏在原文里是否已闭合（86-live-widget-v2-plan.md §3.6：流式 settle 的触发条件）。
+ * 从 `startLine`（1-based，围栏起始行）往下找同字符、不短于开启标记的闭合行。
+ */
+function isFenceClosedAt(text: string, startLine: number): boolean {
+  if (!Number.isFinite(startLine) || startLine <= 0) return false
+  const lines = text.replace(/\r\n?/g, '\n').split('\n')
+  const open = /^ {0,3}(`{3,}|~{3,})/.exec(lines[startLine - 1] ?? '')
+  if (!open) return false
+  const marker = open[1][0]
+  const len = open[1].length
+  for (let i = startLine; i < lines.length; i++) {
+    const m = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(lines[i])
+    if (m && m[1][0] === marker && m[1].length >= len) return true
+  }
+  return false
+}
 
 // mermaid 懒加载单例（与 shiki 同策略）：首次出现 mermaid 块才动态 import。
 // 避免初始 bundle 拖入 mermaid 本体（体积大，走独立 chunk）。
@@ -662,7 +692,24 @@ function canvasCss(theme: 'ink' | 'paper'): string {
 // 故流式中只渲染与主题一致的骨架（高度固定，避免布局跳动），等围栏闭合/流结束后
 // 一次性挂 iframe。用户感知：先看到"正在生成"，结束后看到完整成品 —— 与修复前
 // "最后才显示完整 UI" 的观感一致，但过程不再闪、不再报错。
-function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?: boolean; path?: string }) {
+function HtmlPreviewBlock({
+  code,
+  streaming,
+  path,
+  fenceClosed,
+  widgetBlockId,
+  widgetSessionId,
+  widgetInteractive,
+}: {
+  code: string
+  streaming?: boolean
+  path?: string
+  /** 围栏在原文里是否已闭合（流式期 settle 的触发条件；缺省 = 只认 `streaming`）。 */
+  fenceClosed?: boolean
+  widgetBlockId?: string
+  widgetSessionId?: string
+  widgetInteractive?: boolean
+}) {
   const t = useT()
   // 通道 ② 的回传能力（协议 §12）：手机上是 false（没有草稿区）。此时组件照常渲染
   //（预览还是要能看），但**明说**「需要回到桌面端交互」，并且不接 iframe 的回复。
@@ -706,83 +753,51 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
      避免把它塞进 useMemo 的依赖里又变成"每切一次主题重造 srcDoc"。 */
   const resolvedRef = useRef(resolved)
   resolvedRef.current = resolved
+  /* —— Live widget v2（86-live-widget-v2-plan.md）——
+     流式期挂「shell iframe」只加载一次（无模型脚本）+ 节流 patch 去脚本 HTML/CSS；
+     围栏闭合（fenceClosed）或消息结束（streaming=false）后一次性重挂 finalDoc（脚本才执行）。
+     身份 = `<meta name="hai-id">` 或内容寻址 `hw-<8hex>`（deriveLiveWidgetId）。 */
+  const live = Boolean(streaming) && !fenceClosed
+  const showSkeleton = live && !code.trim()
+  const liveRef = useRef(live)
+  liveRef.current = live
+  const meta = useMemo(() => liveWidgetMeta(code), [code])
+  const uiId = useMemo(() => resolveLiveWidgetId(widgetBlockId, code), [widgetBlockId, code])
+  const uiIdRef = useRef(uiId)
+  uiIdRef.current = uiId
+  const scopeRef = useRef({ sessionId: widgetSessionId ?? '', blockId: widgetBlockId ?? '', interactive: Boolean(widgetInteractive) })
+  scopeRef.current = { sessionId: widgetSessionId ?? '', blockId: widgetBlockId ?? '', interactive: Boolean(widgetInteractive) }
+  const [errors, setErrors] = useState<string[]>([])
 
-  // 组装 iframe 文档：完整 <html> 直接用；片段（无 <html>）包基本骨架。
-  // 末尾注入探针脚本（opaque origin 下跨域通信的唯一通道），上报两件事：
-  //   ① 高度：DOMContentLoaded/load/ResizeObserver 三路触发，报 body 内容高度。
-  //      注意：必须量 body.scrollHeight 而非 documentElement.scrollHeight —— 后者在
-  //      body 内容矮于 iframe 视口时会被视口高度撑开（如视口 240 时恒报 246），
-  //      导致矮内容无法收缩。body.scrollHeight 反映真实内容高度。
-  //   ② 悬停：指针进入/在预览内移动时上报（见上「悬停为何不能只用 CSS」）。
-  //      节流 150ms：移动中每 150ms 一次足够维持浮出态，又不至于刷屏。
-  //
-  // 主题底色（2026-09-13 增补）：**注入骨架的主题画布**。iframe 看不到应用的 CSS 变量，
-  // 所以随主题把「最近一次解析出的主题值」烘进骨架 style —— 深色主题给深色画布、亮色给
-  // 亮色，让「模型没写 body 背景」的片段也与对话区融为一体（此前恒白底：深色主题下
-  // 是一块刺眼的白，正是用户反馈的「不像一体」）。**不覆盖模型自己的样式**：画布只落在
-  // <body> 上且是普通声明，模型写了 body{background} 会自然覆盖（同优先级、后者胜）。
-  // 另外给上默认字体栈/行高/文字色，让「完全没写样式」的产出也读得下去。
-  const doc = useMemo(() => {
-    // 高度上报不能只报一次：iframe 可能先落在**收起的容器**里（工作盒 / content-visibility
-    // 折叠段），那时 body.scrollHeight 还是 0，等它展开时不会再有 load 事件 ——
-    // 结果就是这块永远停在兜底高度（实测：套件里同一条断言时绿时红）。
-    // 所以先按 200ms 重试到拿到非 0 值（最多 20 次 ≈ 4s），再交给 ResizeObserver 盯变化。
-    const probe = '<script>(function(){' +
-      'var n=0;' +
-      // 报 12 次（~2.4s）而不是「报一次就停」：第一条消息可能在宿主**挂上监听之前**就发出去了
-      // （srcDoc 的脚本比 React 的 effect 早），也可能因为流式重建丢掉那一条 —— 实测就是这样
-      // 让这一块永远停在兜底高度。多报几次是幂等的（同一个数写同一个 state）。
-      'function h(){var v=document.body.scrollHeight||0;try{parent.postMessage({__htmlh:v},\'*\')}catch(e){}' +
-      'if(++n<12)setTimeout(h,200)}' +
-      'h();' + // 立即报一次：让父组件尽早确认「探针活着」（探针失效兜底判定用，见下）
-      'document.addEventListener(\'DOMContentLoaded\',h);' +
-      'window.addEventListener(\'load\',function(){h();setTimeout(h,100);setTimeout(h,400)});' +
-      'if(window.ResizeObserver){var ro=new ResizeObserver(h);window.addEventListener(\'load\',function(){ro.observe(document.body)})}' +
-      'else{setInterval(h,400)}' +
-      'var ht=0;function hv(){var n=Date.now();if(n-ht<150)return;ht=n;try{parent.postMessage({__htmlhover:1},\'*\')}catch(e){}}' +
-      'window.addEventListener(\'mousemove\',hv,true);' +
-      'window.addEventListener(\'mouseover\',hv,true);' +
-      // 主题热更新（R1）：切主题时宿主**不重建 srcDoc**，改发一条 __haitheme 消息，这里把
-      // 当前画布色写进 :root 的内联样式（内联优先级高于骨架 <style> 里的 :root{}，所以
-      // 换主题真的会换底色，而不是"没重载也没变"）。只认父窗口；改写后重报一次高度 ——
-      // 换了底色/字体回落可能改变换行。这一步不能写进 document.write 的骨架里，
-      // 因为骨架只在挂载时生成一次。
-      'try{window.addEventListener(\'message\',function(e){' +
-      'if(e.source!==parent)return;var d=e.data;' +
-      'if(!d||d.__haitheme!==1)return;var r=document.documentElement;' +
-      'if(d.colorScheme)r.style.colorScheme=d.colorScheme;' +
-      'if(d.vars)for(var k in d.vars){try{r.style.setProperty(k,d.vars[k])}catch(e2){}}' +
-      'try{h()}catch(e3){}' +
-      '},false)}catch(e){}' +
-      '})();</script>'
-    const base = /<html[\s>]/i.test(code)
-      ? code
-      : `<!doctype html><html><head><meta charset="utf-8"><style>${canvasCss(resolvedRef.current)}</style></head><body>${code}</body></html>`
-    // 探针插到 </body> 前（无则追加末尾）；避免破坏用户文档结构
-    return /<\/body>/i.test(base) ? base.replace(/<\/body>/i, probe + '</body>') : base + probe
-    // 依赖里**没有 resolved**（R1）：主题不进 srcDoc 的键，否则每切一次主题、
-    // 每一块片段预览都整帧重载。首帧仍按当前主题把底色烘进骨架（挂载那一刻的
-    // resolvedRef.current），之后由 __haitheme 就地改写（见下面的 themeMsg/postTheme）。
-  }, [code])
+  // shell 文档只构建一次（主题初始值烘进去；切主题走 __haitheme，不重建 srcDoc）。
+  const shellDoc = useMemo(() => buildShellDoc(resolvedRef.current), [])
+
+  // 最终文档（settle）：模型原文 + CSP + base/theme 样式 + 探针（脚本此时才执行）。
+  // 依赖里**没有 resolved**（R1）：主题不进 srcDoc 的键，否则每切一次主题整帧重载。
+  // 流式期不构建（`live` 时用 shellDoc）——避免每个 chunk 重算一次完整文档。
+  const doc = useMemo(() => (live ? '' : buildFinalDoc(code, { uiId, theme: resolvedRef.current })), [code, uiId, live])
+
 
   // 代码变化 → 重置高度等待重新测量。
   // 注意不动 frameHover：流式下 srcDoc 会反复重载，若跟着复位，指针停在预览上时
   // 工具条会跟着闪。
   useEffect(() => {
+    // 流式 patch 期间高度由探针持续回报；这里不重置（否则每 chunk 掉回 240 兜底 → 跳）。
+    if (liveRef.current) return
     measuredRef.current = false // 新文档要重新量（见 measuredRef 的注释）
     setHeight(undefined)
   }, [code])
 
   /* 计量口径（R3）：srcdoc 字符数随 code 变（含注入的骨架/探针），[budget] 那行据此
      算 frame 的估算字节。放 ref 而不是 effect 的依赖：注册只做一次，值随时读最新。 */
-  docCharsRef.current = doc.length
+  docCharsRef.current = live ? shellDoc.length : doc.length
 
   /* 注册到帧预算（每会话一个注册表，见 store/viewBudget 的 registerLiveFrame）。
      `host` 里的闭包全部读 ref，所以注册只做一次 —— 若跟着 code/theme 重注册，每次
      流式 chunk 都会把这块从「已注册」里摘掉再塞回去，决策器就会把它当成新块。
      streaming 期间没有 iframe（见组件头注释），不注册；等围栏闭合再进账。 */
   useEffect(() => {
-    if (streaming) return
+    if (showSkeleton) return
     const host: FrameHost = {
       id: frameIdRef.current,
       rect: () => blockRef.current?.getBoundingClientRect() ?? null,
@@ -812,25 +827,64 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
     }
     const off = registerLiveFrame(host)
     return off
-  }, [streaming])
+  }, [showSkeleton])
 
   /* 回到视口 → 重新挂载。rootMargin 提前一屏（与 FRAME_NEAR_SCREENS 同一个数）：
      滚到眼前才唤醒已经来不及了，那会是一块白。这里只负责**唤醒**，判定仍在
      runFrameBudget 里（一条决策路径，避免「IO 说挂、planner 说卸」的拉锯）。 */
   useEffect(() => {
-    if (streaming) return
+    if (showSkeleton) return
     const el = blockRef.current
     if (!el || typeof IntersectionObserver === 'undefined') return
     const m = `${FRAME_NEAR_SCREENS * 100}% 0px ${FRAME_NEAR_SCREENS * 100}% 0px`
     const io = new IntersectionObserver(() => scheduleFrameBudget(), { rootMargin: m })
     io.observe(el)
     return () => io.disconnect()
-  }, [streaming])
+  }, [showSkeleton])
 
   // 切到源码 / 切回预览也是「用户在看这块」的信号：让决策器重算一次。
   useEffect(() => {
     scheduleFrameBudget()
-  }, [mode, streaming])
+  }, [mode, showSkeleton])
+
+  /* —— 流式 patch（86-live-widget-v2-plan.md §3.4/§3.5）——
+     每 chunk 解析 partial（DOMParser + 去脚本/事件/远程资源），≤80ms 合并一次，
+     用 postMessage 写进 shell iframe 的 `#hai-style` / `#hai-root`（root inert）。
+     文本没变不发；settle 后走 finalDoc 重挂（脚本此时才执行）。 */
+  const patchRef = useRef({ style: '', html: '' })
+  const lastPatchRef = useRef('')
+  const patchTimerRef = useRef<number | null>(null)
+  const flushPatch = () => {
+    const cur = patchRef.current
+    const key = cur.style + '\u0000' + cur.html
+    if (key === lastPatchRef.current) return
+    lastPatchRef.current = key
+    try {
+      frameRef.current?.contentWindow?.postMessage({ __hai: 1, t: 'patch', style: cur.style, html: cur.html }, '*')
+    } catch {
+      /* iframe 没了 */
+    }
+  }
+  useEffect(() => {
+    if (!live) return
+    const p = parseLivePartial(code)
+    if (p.tooLarge) return
+    patchRef.current = { style: p.style, html: p.html }
+    if (patchTimerRef.current != null) return
+    patchTimerRef.current = window.setTimeout(() => {
+      patchTimerRef.current = null
+      flushPatch()
+    }, 80)
+  }, [code, live])
+  useEffect(
+    () => () => {
+      if (patchTimerRef.current != null) {
+        window.clearTimeout(patchTimerRef.current)
+        patchTimerRef.current = null
+      }
+    },
+    [],
+  )
 
   // 接收 iframe 内探针上报：高度 + 悬停 + 「把这句话发回会话」。
   //
@@ -852,10 +906,19 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
         __htmlh?: number
         __htmlhover?: number
         __haireply?: number
+        __haiact?: number
+        __hai?: number
+        t?: unknown
+        height?: unknown
         id?: unknown
         kind?: unknown
         text?: unknown
         data?: unknown
+        ui_id?: unknown
+        action?: unknown
+        payload?: unknown
+        message?: unknown
+        values?: unknown
       } | null
       if (!d || typeof d !== 'object') return
 
@@ -879,6 +942,132 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
           }
         }
         hostRef.current.receiveWidgetReply(body, id)
+        return
+      }
+
+      // v2：`__hai` 子类型（错误 / 状态 / resize / ack / ready）
+      if (d.__hai === 1) {
+        const sub = d.t
+        if (sub === 'error') {
+          const err = validateHaiError(d)
+          if (err && !liveRef.current) {
+            setErrors((prev) => (prev.includes(err.message) ? prev : [...prev, err.message].slice(-3)))
+          }
+          return
+        }
+        if (sub === 'state') {
+          const st = validateHaiState(d)
+          if (st) {
+            const sc = scopeRef.current
+            hostRef.current.setWidgetState(sc.sessionId, uiIdRef.current, st.values)
+          }
+          return
+        }
+        if (sub === 'resize') {
+          const h = d.height
+          if (typeof h === 'number' && h > 0 && h <= 4000) {
+            measuredRef.current = true
+            setHeight(Math.max(h + 2, 40))
+          }
+          return
+        }
+        return
+      }
+
+      // v2：`__haiact`（window.hai 的动作）。四道闸：e.source（上方）→ 版本 → 形状 →
+      // 幂等（stageWidgetAction 的去重键）；状态门（流式/只读/无会话归属一律拒）。
+      if (d.__haiact === 1) {
+        const sc = scopeRef.current
+        const ack = (status: string, id?: unknown) => {
+          try {
+            frameRef.current?.contentWindow?.postMessage(
+              { __hai: 1, t: 'ack', id: typeof id === 'string' ? id : '', status },
+              '*',
+            )
+          } catch {
+            /* noop */
+          }
+        }
+        const res = validateActInput(d, uiIdRef.current)
+        if (!res.ok) return
+        const act = res.act
+        if (liveRef.current || !sc.sessionId || !sc.interactive) {
+          ack('rejected', act.id)
+          return
+        }
+        const stage = (action: 'prompt' | 'submit', text: string) =>
+          hostRef.current.stageWidgetAction({
+            sessionId: sc.sessionId,
+            blockId: sc.blockId,
+            uiId: uiIdRef.current,
+            kind: WIDGET_ACTION_KIND,
+            action,
+            text,
+            ...(act.payload === undefined ? {} : { data: act.payload }),
+          })
+        if (act.action === 'prompt') {
+          const text = (act.text ?? '').trim()
+          if (!text) {
+            ack('rejected', act.id)
+            return
+          }
+          const r = stage('prompt', text)
+          ack(r === 'staged' ? 'staged' : r === 'duplicate' ? 'duplicate' : 'rejected', act.id)
+          return
+        }
+        if (act.action === 'submit') {
+          const values = act.payload
+          if (!values || typeof values !== 'object' || Array.isArray(values)) {
+            ack('rejected', act.id)
+            return
+          }
+          const text = (act.text ?? '').trim() || tStatic('livewidget.submitLabel')
+          const r = stage('submit', text)
+          ack(r === 'staged' ? 'staged' : r === 'duplicate' ? 'duplicate' : 'rejected', act.id)
+          return
+        }
+        if (act.action === 'link') {
+          const url = (act.payload as { url?: unknown } | undefined)?.url
+          if (!isHttpUrl(url)) {
+            ack('rejected', act.id)
+            return
+          }
+          hostRef.current.openExternal(url)
+          ack('done', act.id)
+          return
+        }
+        if (act.action === 'notify') {
+          const p = (act.payload ?? {}) as { text?: unknown; level?: unknown }
+          const msg = typeof p.text === 'string' ? p.text.slice(0, 300) : ''
+          if (msg) hostRef.current.showToast(msg, p.level === 'error' ? 'error' : 'ok')
+          ack('done', act.id)
+          return
+        }
+        if (act.action === 'resize') {
+          const h = (act.payload as { height?: unknown } | undefined)?.height
+          if (typeof h === 'number' && h > 0 && h <= 4000) {
+            measuredRef.current = true
+            setHeight(Math.max(h + 2, 40))
+          }
+          ack('done', act.id)
+          return
+        }
+        if (act.action === 'download') {
+          const p = (act.payload ?? {}) as { name?: unknown; mime?: unknown; dataBase64?: unknown }
+          const name = sanitizeDownloadName(p.name)
+          const mime = typeof p.mime === 'string' && p.mime ? p.mime.slice(0, 100) : 'application/octet-stream'
+          const b64 = typeof p.dataBase64 === 'string' ? p.dataBase64 : ''
+          if (!b64) {
+            ack('rejected', act.id)
+            return
+          }
+          void hostRef.current.saveFile(name, mime, b64).then((r) => {
+            if (!r.ok && r.error && r.error !== '已取消') hostRef.current.showToast(r.error, 'error')
+          })
+          ack('done', act.id)
+          return
+        }
+        ack('rejected', act.id)
         return
       }
 
@@ -938,18 +1127,10 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
      已挂载的浏览上下文因此**一次都不重载**：填了一半的表单、展开的折叠、滑块位置都在。 */
   const themeMsg = useMemo(() => {
     const darkNow = resolved !== 'paper'
-    const tk = readHaiTokens(darkNow)
     return {
       __haitheme: 1,
       colorScheme: darkNow ? 'dark' : 'light',
-      vars: {
-        '--hai-bg': tk.bg,
-        '--hai-surface': tk.surface,
-        '--hai-text': tk.text,
-        '--hai-text-2': tk.text2,
-        '--hai-line': tk.line,
-        '--hai-accent': tk.accent,
-      },
+      vars: readLiveTokens(darkNow),
     }
   }, [resolved])
   const postTheme = () => {
@@ -966,15 +1147,51 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [themeMsg, mode])
 
+  // `__haistate` 广播（§5.6）：iframe load 后发一次（恢复 answered/values 外观）。
+  const postState = () => {
+    try {
+      const sc = scopeRef.current
+      const st = hostRef.current.getWidgetState(sc.sessionId, uiIdRef.current)
+      frameRef.current?.contentWindow?.postMessage(
+        {
+          __haistate: 1,
+          ui_id: uiIdRef.current,
+          answered: Boolean(st?.answered),
+          ...(st?.values ? { values: st.values } : {}),
+        },
+        '*',
+      )
+    } catch {
+      /* iframe 已卸载 */
+    }
+  }
+  const onFrameLoad = () => {
+    postTheme()
+    if (liveRef.current) {
+      // shell 刚加载完：补发最后一帧 patch（加载前发的消息没人接）
+      lastPatchRef.current = ''
+      flushPatch()
+    } else {
+      postState()
+    }
+  }
+  const interactiveLive = Boolean(widgetInteractive && widgetSessionId && caps.supportsWidgetReply)
+  const onFixError = () => {
+    const msg = errors[0]
+    if (!msg || !interactiveLive) return
+    hostRef.current.sendUserMessage(fixPrompt(meta.title ?? '', uiIdRef.current, msg))
+    setErrors([])
+  }
+
   const openInBrowser = () => {
     // 未落盘的纯展示代码块：内容本身即展示对象 → 右侧侧边栏（web tab）展示。
     // 有落盘文件的场景由 write_file 工具卡「打开」负责（file://），此处不猜路径。
     hostRef.current.openHtmlContentInBrowser(cleanDoc)
   }
 
-  // 流式中：不挂 iframe（见组件头注释）。骨架高度跟内容走一个保守估计，
-  // 且**不留白底** —— 底色用主题 token，深色主题下不会出现刺眼白块。
-  if (streaming) {
+  // 流式中且还没有任何内容：渲染与主题一致的骨架（高度固定，避免布局跳动）。
+  // 有内容后走 shell iframe 的流式 patch（§3.3）。
+  if (showSkeleton) {
     return (
       <div ref={blockRef} className="htmlblock htmlblock-streaming">
         <div className="htmlblock-hd hd-on">
@@ -1040,8 +1257,8 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
                 ref={frameRef}
                 className="pv-frame"
                 sandbox="allow-scripts"
-                srcDoc={doc}
-                onLoad={postTheme}
+                srcDoc={live ? shellDoc : doc}
+                onLoad={onFrameLoad}
                 style={height != null ? { height } : undefined}
                 title={t('md.htmlPreview')}
               />
@@ -1050,6 +1267,17 @@ function HtmlPreviewBlock({ code, streaming, path }: { code: string; streaming?:
             <pre className="pv-code">{code}</pre>
           )}
         </div>
+        {/* 运行时错误条（§5.5）：iframe 的 error/unhandledrejection 上报 → 宿主 UI。
+            「让 AI 修复」是**宿主按钮的点击**（用户手势），iframe 自己不能触发发送。 */}
+        {mode === 'preview' && errors.length > 0 && !live ? (
+          <div className="hai-errbar" role="alert">
+            <span className="hai-errbar-text">{t('md.htmlRuntimeError')}: {errors[0]}</span>
+            {interactiveLive ? (
+              <button className="pv-btn" onClick={onFixError}>{t('md.htmlFixWithAi')}</button>
+            ) : null}
+            <button className="pv-btn" onClick={() => setErrors([])} aria-label={t('md.htmlErrorDismiss')}>×</button>
+          </div>
+        ) : null}
       </div>
       {/* 手机（或任何没有草稿区的宿主）：widget 的「发送」在这里没有落点。
           以前是静默 no-op —— 读者点了按钮，什么都没发生，也不知道为什么（协议 §12
@@ -1343,6 +1571,10 @@ const MarkdownBody = memo(function MarkdownBody({
   // 工作区根走 host seam（P8-01b）：markdown.tsx 是 Hub 消息渲染的一部分，
   // 直接读 useAppStore 会把整个桌面 store 拖进手机包。
   const workspace = useHostWorkspace()
+  // text 每 chunk 都变，但 components 是 useMemo 的（依赖里故意不放 text，避免每次
+  // chunk 重建整棵组件表）。围栏闭合判定要读**最新**原文 → 经 ref 读。
+  const textRef = useRef(text)
+  textRef.current = text
   const dark = resolved !== 'paper'
   // 相对图片/链接的锚点目录：优先「文件所在目录」（文件预览传 baseDir），对话区退回工作区根。
   // 注意别把它叫成 anchor —— a 覆盖里已有一个「页内锚点 href」的同名局部变量，遮蔽过一次
@@ -1435,7 +1667,20 @@ const MarkdownBody = memo(function MarkdownBody({
             // mermaid 图表：```mermaid 围栏 → 渲染为 SVG（而非高亮源码）
             if (match && match[1] === 'mermaid') return <MermaidBlock code={code} />
             // HTML：iframe 沙箱实时预览（渲染/源码可切换，见 HtmlPreviewBlock）
-            if (match && (match[1] === 'html' || match[1] === 'html-preview')) return <HtmlPreviewBlock code={code} streaming={streaming} />
+            if (match && (match[1] === 'html' || match[1] === 'html-preview')) {
+              const pos = (node as { position?: { start?: { line?: number } } } | undefined)?.position?.start?.line ?? 0
+              const fenceClosed = !streaming || isFenceClosedAt(textRef.current, pos)
+              return (
+                <HtmlPreviewBlock
+                  code={code}
+                  streaming={streaming}
+                  fenceClosed={fenceClosed}
+                  widgetBlockId={widgetBlockId}
+                  widgetSessionId={widgetSessionId}
+                  widgetInteractive={widgetInteractive}
+                />
+              )
+            }
             // ── ```hai-ui：原生组件（协议 §4 载体 B）────────────────────────────
             // 三条出路，一条都不能吞内容：
             //   · 合法 → 原生组件（可交互与否由 widgetInteractive 决定）；
@@ -1572,7 +1817,7 @@ const MarkdownBody = memo(function MarkdownBody({
             </div>
           ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [assetBase, workspace, renderMention, streaming, widgetBlockId, widgetInteractive, suppressChipId])
+  }), [assetBase, workspace, renderMention, streaming, widgetBlockId, widgetSessionId, widgetInteractive, suppressChipId])
   return <>{hastToElements(tree, components)}</>
 })
 

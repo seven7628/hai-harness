@@ -18,7 +18,8 @@ import type { TraceSpan, TraceSummary, TraceDetail } from './trace'
 import { toolNodeLabel } from '../lib/toolSummary'
 import { normalizeQuestionKind, parseQuestionOptions, type QuestionOption } from '../lib/questionOptions'
 // 组件动作的硬上限（value ≤ 2 KB）与「归一化口径」都来自 W1 的协议库，store 不另立一份。
-import { BLOCK_ACTION_KIND, WIDGET_VALUE_MAX_BYTES } from '../lib/widgetSpec'
+import { BLOCK_ACTION_KIND, WIDGET_ACTION_KIND, WIDGET_VALUE_MAX_BYTES } from '../lib/widgetSpec'
+import type { LiveWidgetState } from '../components/livewidget/protocol'
 // 原生组件的运行期信号（待发送 / 已发送）：组件在 markdown.tsx 里，那里不能 import store
 // （手机包复用同一份渲染），所以信号走这个无依赖的模块；store 是唯一的写方。
 import { clearWidgetPending, forgetWidgetRuntime, setWidgetRuntime } from '../components/widgets/widgetState'
@@ -4021,6 +4022,12 @@ export interface AppState {
    * 「发送」，这条动作就永远只是一个待发送项；丢弃即消失。
    */
   stagedWidgetActions: Record<string, StagedWidgetAction[] | undefined>
+  /**
+   * Live widget（```html 围栏 / `window.hai`）的会话内状态（86-live-widget-v2-plan.md §5.6）：
+   * key = `${sessionId}\0${uiId}`，不持久化（与协议 §6 一致；刷新丢失可接受）。
+   * `values` 由窗口内 `hai.setState` 写；`answered` 由 `stageWidgetAction(kind:"widget")` 标。
+   */
+  widgetStates: Record<string, LiveWidgetState>
 
   start(workspace?: string): Promise<void>
   autoBoot(): void // 启动：有持久项目 → 直接恢复（跳过 BootScreen）；无 → 保持 idle
@@ -4045,6 +4052,9 @@ export interface AppState {
    *  · `rejected`  形状/上限不合规，或 `sessionId` 不是当前活跃会话（协议 §10）。
    */
   stageWidgetAction(input: StageWidgetInput): StageWidgetResult
+  /** Live widget 状态（`__haistate` 广播的来源；会话内内存态）。 */
+  getWidgetState(sessionId: string, uiId: string): LiveWidgetState | undefined
+  setWidgetState(sessionId: string, uiId: string, values: Record<string, unknown>): void
   /**
    * 读者改正文：改过之后与 payload 脱钩（协议 §7「编辑即脱钩」）。
    * 按 `key`（= 去重键）定位是哪一条 —— 同一份草稿上可能同时停着多个组件/按钮的动作。
@@ -11848,6 +11858,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 原生组件动作的待发送条（key = draftKey）：初始为空，且**不持久化**
   // （协议 §6：与草稿同寿命，刷新即失）。
   stagedWidgetActions: {},
+  widgetStates: {},
   // 初始即「已结算」：没有在跑的 run，折叠行/轮尾账可以正常显示历史轮
   runEnded: true,
   turnsTotal: 0,
@@ -12279,6 +12290,26 @@ export const useAppStore = create<AppState>((set, get) => ({
   //   ② 形状：uiId/kind/action/text 非空、action 是 `[a-z0-9-]{1,40}`、
   //      data 序列化 ≤ 2 KB（value 的硬上限）；
   //   ③ 去重：同一 (会话,实例,动作,data) 24h 内只接受一次。
+  // Live widget 的会话内状态（`hai.setState` / `__haistate`）。key 与 widget 运行时信号同构：
+  // `${sessionId}\0${uiId}` —— 同一个 ui_id 在不同会话是两个实例。
+  getWidgetState: (sessionId, uiId) => {
+    if (!uiId) return undefined
+    return get().widgetStates[`${sessionId ?? ''}\u0000${uiId}`]
+  },
+  setWidgetState: (sessionId, uiId, values) => {
+    if (!uiId || !values || typeof values !== 'object' || Array.isArray(values)) return
+    const key = `${sessionId ?? ''}\u0000${uiId}`
+    set((s) => {
+      const prev = s.widgetStates[key]
+      return {
+        widgetStates: {
+          ...s.widgetStates,
+          [key]: { ...(prev ?? { values: {} }), values },
+        },
+      }
+    })
+  },
+
   // 落库按**行 key** upsert：组件仍是「一个实例一格」（kind ≠ block），块树按
   // `(树, 动作, data)` 各占一格 —— 同一棵树的两个按钮必须能同时在条上排队（S3 红线）。
   stageWidgetAction: (input) => {
@@ -12303,6 +12334,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       return 'rejected'
     }
     const isBlock = kind === BLOCK_ACTION_KIND
+    const isWidget = kind === WIDGET_ACTION_KIND
+    // 两种「按槽」的动作：块树的每个 Button / live widget 的每个动作各占一格（互不顶掉）；
+    // 组件仍是「一个实例一格」。
+    const isSlotted = isBlock || isWidget
     // payload ≤ 2 KB（协议 §2 的 value 上限；超出**硬拒**而不是截断 —— 截断等于替模型改话）
     if (input.data !== undefined) {
       try {
@@ -12340,13 +12375,21 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => {
       // 组件（kind ≠ block）：同一实例只占一格（S1 起的行为，一个组件只有一个提交动作）。
       // 块树：只替换**同一个 (树, 动作, data)** 那一格 —— 同树的不同按钮互不顶掉。
-      const list = (s.stagedWidgetActions[draftKey] ?? []).filter((a) => a.key !== key && (isBlock || a.uiId !== uiId))
+      const list = (s.stagedWidgetActions[draftKey] ?? []).filter((a) => a.key !== key && (isSlotted || a.uiId !== uiId))
       return { stagedWidgetActions: { ...s.stagedWidgetActions, [draftKey]: [...list, row] } }
     })
+    // Live widget：动作进了待发送条 = 这一实例已作答（`__haistate.answered` 的来源）。
+    if (isWidget) {
+      const stateKey = `${sid}\u0000${uiId}`
+      set((s) => {
+        const prev = s.widgetStates[stateKey]
+        return { widgetStates: { ...s.widgetStates, [stateKey]: { values: prev?.values ?? {}, answered: true } } }
+      })
+    }
     // 运行期信号：组件据此禁用并显示「待发送」（消息块要等 user_inputs_consumed 才有）。
-    // 块树跳过：运行期信号按**实例**记账（`bt-` 是一棵树，多个按钮共用一格，
-    // 写「待发送/已发送」只会让另一个按钮显示别人的状态）。
-    if (!isBlock) setWidgetRuntime(sid, uiId, { pending: true })
+    // 块树 / live widget 跳过：信号按**实例**记账（`bt-`/`hw-` 是整棵树/整个 widget，
+    // 多个按钮共用一格），写「待发送/已发送」只会让另一个按钮显示别人的状态。
+    if (!isSlotted) setWidgetRuntime(sid, uiId, { pending: true })
     return 'staged'
   },
 
@@ -12378,7 +12421,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (rest.length) next[draftKey] = rest
     else delete next[draftKey]
     set({ stagedWidgetActions: next })
-    if (cur.kind !== BLOCK_ACTION_KIND) clearWidgetPending(cur.sessionId, cur.uiId)
+    if (cur.kind !== BLOCK_ACTION_KIND && cur.kind !== WIDGET_ACTION_KIND) clearWidgetPending(cur.sessionId, cur.uiId)
   },
 
   clearStagedWidgetAction: (draftKey, key) => {
@@ -12393,7 +12436,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 已发送：运行期信号置 sent —— 组件立刻显示「已发送」，不必等消息块回放
     // （`ask()` 只是把消息放进暂存队列，块要等 user_inputs_consumed 才出现；
     //  20-perf R4：点了没反应是交互体验的最大杀手）。块树不写（见 stageWidgetAction）。
-    if (cur.kind === BLOCK_ACTION_KIND) return
+    if (cur.kind === BLOCK_ACTION_KIND || cur.kind === WIDGET_ACTION_KIND) return
     setWidgetRuntime(cur.sessionId, cur.uiId, {
       pending: false,
       sent: { action: cur.action, ...(cur.data === undefined ? {} : { data: cur.data }) },

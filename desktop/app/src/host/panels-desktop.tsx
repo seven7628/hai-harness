@@ -10,6 +10,7 @@
 import { useMemo, type ReactNode } from 'react'
 import { useAppStore } from '../store/useAppStore'
 import { useHubStore } from '../hub/useHubStore'
+import { bridge } from '../lib/bridge'
 import {
   DESKTOP_CAPABILITIES,
   HostCapabilitiesContext,
@@ -51,6 +52,38 @@ export function HostPanelsProvider({ children }: { children: ReactNode }) {
       // 原生组件动作 → 待发送条（协议 §7）。落点与 iframe 回复**不同**：那个进草稿，
       // 这个进「待发送条」—— 因为它带一份结构化 payload，正文可编辑、编辑后与 payload 脱钩。
       stageWidgetAction: (input) => useAppStore.getState().stageWidgetAction(input),
+      // Live widget v2（86-live-widget-v2-plan.md）：openLink / download / 修复 / 状态。
+      openExternal: (url) => {
+        if (!/^https?:\/\//i.test(url)) return
+        // Electron 的 setWindowOpenHandler 把 http/https 交系统浏览器（main.ts:1096-1110）；
+        // 浏览器环境退化成普通新标签页。
+        window.open(url, '_blank', 'noopener,noreferrer')
+      },
+      saveFile: async (name, mime, dataBase64) => {
+        if (bridge && typeof bridge.saveWidgetFile === 'function') {
+          return bridge.saveWidgetFile({ name, mime, dataBase64 })
+        }
+        try {
+          const bin = atob(dataBase64)
+          const bytes = new Uint8Array(bin.length)
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+          const blob = new Blob([bytes], { type: mime || 'application/octet-stream' })
+          const url = URL.createObjectURL(blob)
+          const a = document.createElement('a')
+          a.href = url
+          a.download = name || 'download'
+          a.click()
+          setTimeout(() => URL.revokeObjectURL(url), 1000)
+          return { ok: true }
+        } catch (e) {
+          return { ok: false, error: e instanceof Error ? e.message : String(e) }
+        }
+      },
+      sendUserMessage: (text) => {
+        if (typeof text === 'string' && text.trim()) useAppStore.getState().ask(text)
+      },
+      getWidgetState: (sessionId, uiId) => useAppStore.getState().getWidgetState(sessionId, uiId),
+      setWidgetState: (sessionId, uiId, values) => useAppStore.getState().setWidgetState(sessionId, uiId, values),
     }),
     [setRightExpanded, showToast, setActiveSession],
   )

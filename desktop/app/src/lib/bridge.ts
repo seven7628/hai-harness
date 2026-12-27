@@ -143,6 +143,8 @@ export type DesktopApi = {
   // 安全：主进程侧只接受绝对路径且拒绝 ~/.go-code（含 settings.json/api_key）。
   openPath: (p: string) => Promise<{ ok: boolean; error?: string }>
   showItemInFolder: (p: string) => Promise<{ ok: boolean; error?: string }>
+  /** Live widget 下载（`hai.download`，可选：老主进程没有这条 → 渲染层降级 blob 下载）。 */
+  saveWidgetFile?: (p: { name: string; mime: string; dataBase64: string }) => Promise<{ ok: boolean; path?: string; error?: string }>
   // 右栏终端（PTY）控制面（docs/TERMINAL_DESIGN.md §5.1）：三条都是「主进程直发 bridge 命令
   // + 把 command_response 的 data 原样带回」，因为渲染层的 command 通道只结算 ok/error，
   // 拿不到 data（pty_create 的 pty_id、pty_ticket 的 url/ticket 都在 data 里）。

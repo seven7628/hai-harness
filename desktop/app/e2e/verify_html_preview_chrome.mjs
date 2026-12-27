@@ -402,14 +402,20 @@ async function main() {
       return {
         frameBg: getComputedStyle(f).backgroundColor,
         injected: (f.getAttribute('srcdoc') || '').includes('--hai-bg'),
+        scopeReverted: (f.getAttribute('srcdoc') || '').includes('id="hai-doc"'),
       }
     }
     return { fullDoc: info('[data-case="fullDoc"]'), fragment: info('[data-case="fragment"]') }
   })
   assert(canvas.fullDoc?.frameBg === 'rgba(0, 0, 0, 0)',
     `完整文档 iframe 元素不铺底色（实际 ${canvas.fullDoc?.frameBg}）—— 作者文档的白底假设不被覆盖`)
-  assert(canvas.fullDoc.injected === false,
-    '完整文档不注入主题骨架（作者写了 <html>/<body>，宿主不得改写其文档）')
+  // Live Widget v2（2026-12）：完整文档也注入 token/字体/base 样式（设计系统对齐），
+  // 但用 `#hai-doc` 把 body 底色/文字色/color-scheme revert 回浏览器默认（保留作者的画布）；
+  // 片段则由宿主主题画布接管。
+  assert(canvas.fullDoc.injected === true,
+    '完整文档注入 token（--hai-bg 等）—— 作者仍可显式使用主题变量')
+  assert(canvas.fullDoc.scopeReverted === true,
+    '完整文档保留作者画布（#hai-doc revert body 底色/color-scheme）')
   assert(canvas.fragment?.injected === true,
     '片段注入主题骨架（--hai-bg）—— 没写背景的片段才随主题，而不是一块刺眼白')
 

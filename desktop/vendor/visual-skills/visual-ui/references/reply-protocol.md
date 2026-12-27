@@ -12,10 +12,42 @@ every rule below:
 | Fact | Consequence |
 |---|---|
 | The frame has an opaque origin (`"null"`) | `e.origin` is useless for identification. The host must validate by `e.source`. |
-| There is no bridge object, no `window.parent.api` | The only channel is `parent.postMessage`, *outward*. There is no reply channel. |
-| `localStorage` / `sessionStorage` / cookies throw | A widget cannot remember that it already sent something, or what the user picked last time. |
+| There is no `window.parent` DOM access and no `window.parent.api` | The channels are `parent.postMessage` *outward* (v1 `__haireply`, v2 `__haiact`) and the host bridge `window.hai` (v2, below). |
+| `localStorage` / `sessionStorage` / cookies throw | A widget cannot remember that it already sent something in web storage; use `window.hai.setState/getState` for session-local state (v2). |
 | The widget may be re-rendered at any time | It must be able to send the same reply again without side effects. |
 | The host may not implement this protocol at all | Sending must degrade silently. A widget that breaks when unlistened is broken. |
+
+## v2 host bridge (`window.hai`)
+
+New widgets should use the v2 bridge instead of hand-rolling `postMessage`. It is injected into the
+sandbox and degrades silently when no host listens:
+
+```js
+window.hai = {
+  sendPrompt(text, opts?)   // → pending action (prompt) in the app's send bar
+  submitForm(values, opts?) // → pending action (submit) with a structured payload
+  openLink(url)             // http/https only
+  download(name, data, opts?) // string or Blob; host saves the file (≤8 MB)
+  resize(height?)           // explicit height in px (the frame also auto-measures)
+  notify(text, level?)      // transient toast, does not reach the model
+  setState(values)          // session-local state (not localStorage)
+  getState()                // current state snapshot
+}
+```
+
+- **Never auto-sends.** `sendPrompt` / `submitForm` place an action in the pending-send bar; the
+  reader edits/confirms and presses send. It is not a way to bypass the reader. Call them only from
+  a real reader action (click / submit / change), never on load, scroll or hover.
+- **Idempotency.** Pass a stable `opts.id` for one logical action; the host deduplicates by
+  `(widget instance, id)` and answers with a `hai:ack` event (`window.addEventListener('hai:ack', …)`).
+- **State.** The host broadcasts `hai:state` after load (`{values, answered}`); `getState()` returns
+  the same snapshot. State lasts for the session, not across reloads.
+- **Envelope (if you must post directly).** `{__haiact: 1, ui_id, id, action, text?, payload?}`
+  where `ui_id` is injected by the host (do not invent it) and `action` is one of
+  `prompt | submit | link | notify | download | resize`. Wrong version / wrong `ui_id` / unknown
+  action / payload > 4 KB / text > 2000 chars are dropped by the host.
+- **v1 (`__haireply`) still works** and still appends to the composer draft; existing widgets do
+  not need to change. New widgets should prefer `window.hai`.
 
 ## Message envelope
 

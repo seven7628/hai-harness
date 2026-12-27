@@ -75,41 +75,46 @@
       "name": "visual-ui",
       "set": "visual-skills",
       "path": "desktop/vendor/visual-skills/visual-ui/SKILL.md",
-      "version": "1.8.1",
-      "runes": 289,
-      "bytes": 363,
-      "sha256": "2c5b7c33517c2da7072f39fd8d46cd3ce0fc8620a426c15dbdbfd52d808dd9d9",
-      "description": "Use when the user wants a summary, explanation or comparison of a system, a change or numbers, or a diagram: the ```html``` block IS the whole answer. Triggers: 总结, 梳理, 讲解, 汇报, 方案, 架构, 系统结构, 调用链, 时序, 流程图, 数据模型, 实体关系, ER图, 图表, 看板, dashboard. Not for auditing an existing UI (visual-review).",
+      "version": "1.10.0",
+      "runes": 299,
+      "bytes": 359,
+      "sha256": "7b4f879e2bee0a81c1353989509930f39b7825d4eb9b9385ef2b81a89c3157e5",
+      "description": "Use when the user wants a summary, explanation or comparison of a system, change or numbers, or a diagram: the ```html``` block IS the whole answer. Triggers: 总结, 梳理, 讲解, 汇报, 架构, 时序, 流程图, 数据模型, ER图, 图表, 地图, 看板, 表单, 原型, dashboard, mockup, interactive. Not for auditing an existing UI (visual-review).",
       "triggers": [
         "总结",
         "梳理",
         "讲解",
         "汇报",
-        "方案",
         "架构",
-        "系统结构",
-        "调用链",
         "时序",
         "流程图",
         "数据模型",
-        "实体关系",
         "ER图",
         "图表",
+        "地图",
         "看板",
-        "dashboard"
+        "表单",
+        "原型",
+        "dashboard",
+        "mockup",
+        "interactive"
       ],
       "user_triggers": [
         "总结",
         "梳理",
         "讲解",
-        "方案",
         "架构",
-        "调用链",
         "时序",
+        "流程图",
         "数据模型",
         "图表",
+        "地图",
         "看板",
-        "dashboard"
+        "表单",
+        "原型",
+        "dashboard",
+        "mockup",
+        "interactive"
       ]
     }
   ],
@@ -123,13 +128,13 @@
     {
       "a": "visual-review",
       "b": "visual-ui",
-      "jaccard": 0.0139,
+      "jaccard": 0.0147,
       "contested_triggers": []
     },
     {
       "a": "visual-ui",
       "b": "create-mode",
-      "jaccard": 0.0143,
+      "jaccard": 0.0152,
       "contested_triggers": []
     }
   ]

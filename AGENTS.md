@@ -153,6 +153,14 @@ Rules that keep the client coherent:
    （`fileKeyOf` / `sameFilePath`）仍按归一化路径，标签与缓存匹配不变。`file_preview` 失败必须落
    `filePreviewErrors` 并在面板画「读取失败 + 原因 + 重试」：停在「正在读取文件…」是本项目反复
    出现的报障形态。
+11. **会话内 `html` 围栏是 Live Widget v2**（`docs/agentic-ui/86-live-widget-v2-plan.md`）：
+   流式期只挂**不含模型脚本**的 shell iframe + 节流 patch 去脚本 HTML/CSS，围栏闭合/消息结束才
+   一次性重挂完整文档执行脚本；宿主桥 `window.hai`（sendPrompt/submitForm/openLink/download/
+   resize/notify/setState）的动作只进**待发送条**（`kind:"widget"`，绝不自动推进回合）；
+   运行时错误条 +「让 AI 修复」是宿主按钮（iframe 不能触发发送）；样式由宿主注入
+   `#hai-base` 设计系统基础 + 全量 token + 本地 Plex 字体（完整文档用 `#hai-doc` revert 保留
+   作者画布）；加组件/改路由看 `visual-ui` 技能与 `agents/prompt`（常驻提示词**不再**写
+   `render_ui`/`ui_catalog` 路由）。改这里先读该方案文档与 `10-protocol.md` §5。
 
 ## 4. Left rail: one information architecture
 
@@ -606,6 +614,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | read_file 窗口（500 行）/ 256 KB 连续预算 / 引擎 per-tool 上限 | `go test ./tools/builtin/ -run 'ReadFile' -count=1 && go test ./tools/ -run 'ResponseLimit|Truncate|Spill' -count=1` |
 | UI 积木（`render_ui` / `ui_catalog`：28 类型 = 24 原语 + 4 预设；校验/展开/a11y/schema/预算/目录/性能） | `go test ./tools/render_ui/ -count=1 && go test ./desktop/bridge -run 'TestCodemodeModeCounts\|TestCodemodeRenderUIStaysOuter\|TestCodemodeUICatalogStaysOuter\|TestToolSchemaMetrics' -count=1`, `cd desktop/app && npm run test:block-spec && npm run test:render-ui-catalog && npm run test:render-ui-budget && npm run test:render-ui-schema && npm run test:render-ui-perf && npm run e2e:blocks && npm run e2e:skin-blocks`（`e2e:skin-blocks` 用真机 `data-skin="runtime"`——探针皮肤与真机不同，缺了它会「绿着但屏幕上看不见」） |
 | html 围栏 live frame 上限 / 离屏卸载 / 计量 | `cd desktop/app && npm run e2e:frame-cap && npm run e2e:html-preview`（上限 6、占位高度 = 卸载前实测、`[budget]` 里 `frames n/m`） |
+| Live widget v2（html 围栏：token 级流式 / `window.hai` 回传 / 错误条修复 / 样式对齐 / `kind:"widget"` / hai-font 字体） | `go test ./events/... ./agents/prompt/... && cd desktop/app && npm run test:live-widget && npm run test:font-protocol && npm run test:widget-spec && npm run test:widget-reply && npm run test:block-spec && npm run test:render-ui-schema && npm run test:render-ui-budget && npm run test:skill-descriptions && npm run test:host-seams && go test ./desktop/bridge/ -run 'Skill\|Sync\|Retire\|Visual' && npm run e2e:html-preview && npm run e2e:frame-cap && npm run e2e:live-widget` |
 | 权限模式 / 沙箱边界（`~/.go-code` 放开、密钥文件 deny、full-access 直通） | `go test ./desktop/bridge/ -run 'Mode|Switch|Sandbox' && go test ./sandbox/... && go test ./tools/builtin/ ./tools/builtin/codemode/ -run 'Resolve|Secret|Previews|Memory|DenyHostRead|Image'` |
 | Hooks（超时/async/回注/热配置/等待态/v3+v4 事件） | `go test ./hooks/... && go test ./session/ -run 'Hook|SessionEnd|StopFailure|Notification|Permission|FileWatch|UserPrompt' && go test ./agents/ -run 'Hook\|PostToolUse\|PreToolUse\|Permission\|UserPrompt' && go test ./subagent/ -run 'Task' && go test ./desktop/bridge/ -run 'Hook'`, `cd desktop/app && npm run test:hook-rules && npm run test:signal-facts && npm run test:turn-layout && npm run test:turn-settle && npm run test:store` |
 | 价格编辑器（规则明细 / 1h 写入价口径） | `cd desktop/app && npm run test:price-rules && npm run e2e:price-rules` |

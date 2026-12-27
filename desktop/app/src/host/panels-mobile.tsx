@@ -110,6 +110,12 @@ export function MobileHostPanelsProvider({
       receiveWidgetReply: () => {},
       // 原生组件的动作同样没有落点（手机没有待发送条）：明确拒绝，组件显示「只读」。
       stageWidgetAction: () => 'rejected',
+      // Live widget v2 的宿主动作在手机上都没有落点（能力位会先拦一层）。
+      openExternal: () => {},
+      saveFile: () => Promise.resolve({ ok: false, error: 'unsupported' }),
+      sendUserMessage: () => {},
+      getWidgetState: () => undefined,
+      setWidgetState: () => {},
     }),
     [onToast, onOpenSession, workspace],
   )

@@ -90,13 +90,22 @@ export const COMPONENT_KINDS: readonly ComponentKind[] = ['choice', 'multi', 'co
 export const BLOCK_ACTION_KIND = 'block'
 
 /**
- * 动作消息的 kind 闭集 = 5 个组件 kind + `block`。
+ * **Live widget（```html 围栏）动作**的 kind 值（Live Widget v2，`window.hai` → 待发送条）。
+ *
+ * 与 `block` 同一理由：`data` 是任意表单值/状态快照，既不是选项 id（choice）也不是
+ * 自由文本（text），也不是块树的控件值快照（block）——混读会按错的语义解释它。
+ * 这是公开契约的加法：Go 侧 `events.ActionKindNames` 同步加 `widget`。
+ */
+export const WIDGET_ACTION_KIND = 'widget'
+
+/**
+ * 动作消息的 kind 闭集 = 5 个组件 kind + `block` + `widget`。
  *
  * 与 `COMPONENT_KINDS` **分开**：组件 kind 是给 `validateComponent` 用的（`block` 不是一种
  * 组件，它没有 question/spec），动作 kind 是给「这条消息该谁读」用的。合成一张表会让
  * `{"kind":"block","question":…}` 通过组件校验，然后在渲染层变成一块空白。
  */
-export const ACTION_KINDS: readonly string[] = [...COMPONENT_KINDS, BLOCK_ACTION_KIND]
+export const ACTION_KINDS: readonly string[] = [...COMPONENT_KINDS, BLOCK_ACTION_KIND, WIDGET_ACTION_KIND]
 
 /** 是不是一个已知的动作 kind（编码前的守门；解码时只要求是字符串，见 `parseAction`）。 */
 export function isActionKind(kind: unknown): kind is string {
@@ -630,6 +639,18 @@ const normFence = (s: unknown): string => (typeof s === 'string' ? s.replace(/\r
 export function deriveWidgetId(blockId: string, fenceBody: string): string {
   const seed = `${typeof blockId === 'string' ? blockId : ''}#${hex8(fnv1a32(normFence(fenceBody)))}`
   return `h-${hex8(fnv1a32(seed))}`
+}
+
+/**
+ * Live widget（```html 围栏）实例 id：`hw-<8hex>`（Live Widget v2，§2.4）。
+ *
+ * 与 `deriveWidgetId` 同一条内容寻址纪律（不用渲染期序号），前缀 `hw-` 与
+ * `h-`（hai-ui）/ `bt-`（块树）区分。显式覆盖见 `<meta name="hai-id">`（由
+ * livewidget/identity 解析；修复重发时模型照抄该 id，状态才能延续）。
+ */
+export function deriveLiveWidgetId(blockId: string, fenceBody: string): string {
+  const seed = `${typeof blockId === 'string' ? blockId : ''}#${hex8(fnv1a32(normFence(fenceBody)))}`
+  return `hw-${hex8(fnv1a32(seed))}`
 }
 
 // ─────────────────────────── 状态派生（§6） ───────────────────────────

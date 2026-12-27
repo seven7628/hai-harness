@@ -14,7 +14,7 @@
 //      只许出现常驻 8 名（8 名常驻是 §6 的设计，禁的是把完整词表写成 enum/提示词）。
 //   ②-b 行数扫表（4/6/8/10 行）：把「日志表比例地板 ~58%」从文档里的一句话变成 CI 里的数 ——
 //      同一份内容复制行，预设 vs 嵌套 JSON 的比例必须**单调不降**，最小值出在 4 行。
-//   ④ **常驻三项之和**（S4）：`render_ui` desc + `ui_catalog` desc + 产品提示词里那句三通道路由
+//   ④ **常驻三项之和**（S4）：`render_ui` desc + `ui_catalog` desc + 产品提示词里的 ask_user 路由行
 //      ≤420 字符 / ≤150 token。为什么是这三项：它们是模型每轮都要读的「UI 通道说明」，
 //      散落在三个文件里（两个 Go 常量 + 一个提示词行），只有合起来看才知道有没有瘦下来。
 //      为什么是 420 而不是 900：900 是「目录进提示词」的量级，放在这条断言里等于没断言。
@@ -201,7 +201,9 @@ check('description 里也不点名组件清单以外的状态（静态声明）'
 // 三项 = 模型每轮都要读的「UI 通道」全部内容，散在**三个文件**里：
 //   ① `render_ui` 的 description（Go 常量，schema 快照里就有）；
 //   ② `ui_catalog` 的 description（Go 常量，`TestWriteCatalogSnapshot` 写出）；
-//   ③ 产品提示词里那句三通道路由（`agents/prompt/product.go` 的 DesktopCodePromptV2）。
+//   ③ 产品提示词里的 ask_user 路由行（`agents/prompt/product.go` 的 DesktopCodePromptV2）。
+//      2026-12-27：用户指令删掉了这里的 render_ui / ui_catalog 路由（工具清单自带入口），
+//      所以路由行现在只要求 ask_user 在、两个工具名**不在**。
 // 只看其中一项的预算看得见「某项变小了」，看不见「总量被另一项抵掉」——S4 删了 291 字符的
 // kind 枚举散文，同时新增了一个工具描述，只有把三项加起来才知道到底赚没赚。
 //
@@ -213,14 +215,14 @@ console.log('\n④ 常驻三项（UI 通道说明的总成本：两个工具描�
 const RESIDENT_UI_MAX_CHARS = 420
 const RESIDENT_UI_MAX_TOKENS = 150
 
-/** 从 product.go 取「三通道路由」那一行（还原 Go 的反引号拼接：` + "`x`" + ` → `x`）。 */
+/** 从 product.go 取 ask_user 路由那一行（还原 Go 的反引号拼接：` + "`x`" + ` → `x`）。 */
 function promptRoutingLine() {
   const src = readFileSync(join(ROOT, 'agents', 'prompt', 'product.go'), 'utf8')
   const raw = src.split('\n').find((l) => l.includes('`ask_user`'))
   if (!raw) return null
   const line = raw.replace(/`\s*\+\s*"/g, '').replace(/"\s*\+\s*`/g, '').replace(/^- /, '').trim()
-  // 解析失败的信号是「三个工具名不全」——绝不能静默返回一个短字符串让预算变绿。
-  const ok = ['ask_user', 'render_ui', 'ui_catalog'].every((n) => line.includes('`' + n + '`'))
+  // 解析失败的信号：ask_user 不在，或已删除的 render_ui / ui_catalog 路由又长回来了。
+  const ok = line.includes('`ask_user`') && !line.includes('`render_ui`') && !line.includes('`ui_catalog`')
   return ok ? line : null
 }
 
@@ -239,7 +241,7 @@ for (const r of resident) {
   )
 }
 console.log(`      合计             ${String(residentChars).padStart(4)} 字符 / ${String(residentTokens).padStart(3)} tok`)
-check('提示词里的三通道路由行可解析（ask_user / render_ui / ui_catalog 都在）', routing !== null, 'product.go 的解析结果不含三个工具名')
+check('提示词里的 ask_user 路由行可解析（且 render_ui / ui_catalog 路由已删除）', routing !== null, 'product.go 的解析结果不合预期（要么缺 ask_user，要么 render_ui/ui_catalog 又回来了）')
 check(`三项之和 ≤ ${RESIDENT_UI_MAX_CHARS} 字符（实测 ${residentChars}）`, residentChars <= RESIDENT_UI_MAX_CHARS, String(residentChars))
 check(`三项之和 ≤ ${RESIDENT_UI_MAX_TOKENS} token（估算口径同上）`, residentTokens <= RESIDENT_UI_MAX_TOKENS, String(residentTokens))
 check('`render_ui` desc 里仍然没有完整词表（只有常驻 8 名）', namesInText(resident[0].text, names).every((n) => RESIDENT_NAMES.includes(n)))

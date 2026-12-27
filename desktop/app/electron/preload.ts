@@ -362,6 +362,9 @@ const api = {
   clipboardWrite: (text: string) => ipcRenderer.invoke('clipboard:write', text) as Promise<{ ok: boolean; error?: string }>,
   openPath: (p: string) => ipcRenderer.invoke('shell:open-path', p) as Promise<{ ok: boolean; error?: string }>,
   showItemInFolder: (p: string) => ipcRenderer.invoke('shell:show-item', p) as Promise<{ ok: boolean; error?: string }>,
+  // Live widget 下载（`hai.download`）：主进程弹保存对话框写盘（≤8MB）。老主进程没有这条 → 渲染层降级 blob 下载。
+  saveWidgetFile: (p: { name: string; mime: string; dataBase64: string }) =>
+    ipcRenderer.invoke('widget:save-file', p) as Promise<{ ok: boolean; path?: string; error?: string }>,
   // 右栏终端（PTY）控制面（docs/TERMINAL_DESIGN.md §5.1）：三条都**主进程直发** bridge 命令
   // 并把 command_response 的 data 带回来（渲染层 command 通道只结算 ok/error，拿不到
   // pty_id / url / ticket）。WS 数据面不过 IPC —— 渲染层拿 url 自己开 WebSocket。

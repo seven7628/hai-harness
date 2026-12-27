@@ -12,8 +12,10 @@ import {
   COMPONENT_KINDS,
   DEFAULT_SUBMIT_LABEL,
   DEFAULT_SUBMIT_MODE,
+  WIDGET_ACTION_KIND,
   WIDGET_MAX_BYTES,
   WIDGET_OPTION_LABEL_MAX,
+  deriveLiveWidgetId,
   deriveWidgetId,
   deriveWidgetState,
   decodeWidgetAction,
@@ -534,17 +536,29 @@ test('encodeWidgetAction：kind:"block" 且无 data（只演练、没改任何�
   assert.equal(fence, '```json\n{"ui_id":"h-1","action":"close","kind":"block"}\n```')
 })
 
-test('isActionKind / ACTION_KINDS：block 是动作 kind，但不是组件 kind', () => {
+test('isActionKind / ACTION_KINDS：block / widget 是动作 kind，但不是组件 kind', () => {
   assert.equal(isActionKind('block'), true)
   assert.equal(isActionKind(BLOCK_ACTION_KIND), true)
+  assert.equal(isActionKind(WIDGET_ACTION_KIND), true)
   for (const k of COMPONENT_KINDS) assert.equal(isActionKind(k), true, `组件 kind ${k} 也必须是动作 kind`)
-  // 闭集 = 5 个组件 kind + block（顺序即文档 §7 的写法，Go 侧 events.ActionKindNames 同值同序）
-  assert.deepEqual(ACTION_KINDS, [...COMPONENT_KINDS, 'block'])
+  // 闭集 = 5 个组件 kind + block + widget（顺序即文档 §7 的写法，Go 侧 events.ActionKindNames 同值同序）
+  assert.deepEqual(ACTION_KINDS, [...COMPONENT_KINDS, 'block', 'widget'])
 
-  // 两条词表**故意**分开：`block` 没有 question/spec，混进 COMPONENT_KINDS 会让
+  // 两条词表**故意**分开：`block`/`widget` 没有 question/spec，混进 COMPONENT_KINDS 会让
   // `{"kind":"block","question":…}` 通过组件校验、然后在渲染层变成一块空白。
   assert.equal((COMPONENT_KINDS as readonly string[]).includes('block'), false)
+  assert.equal((COMPONENT_KINDS as readonly string[]).includes('widget'), false)
   rejects({ kind: 'block', question: 'x', spec: {} }, 'unknown_kind')
+})
+
+test('deriveLiveWidgetId：内容寻址、hw- 前缀、与 deriveWidgetId 不撞', () => {
+  const a = deriveLiveWidgetId('b1', '<div>hi</div>')
+  const b = deriveLiveWidgetId('b1', '<div>hi</div>')
+  const c = deriveLiveWidgetId('b1', '<div>hi2</div>')
+  assert.match(a, /^hw-[0-9a-f]{8}$/)
+  assert.equal(a, b)
+  assert.notEqual(a, c)
+  assert.notEqual(a, deriveWidgetId('b1', '<div>hi</div>'))
 })
 
 test('encodeWidgetAction：未知 kind 抛错（出站契约，不许发一条消费方只能忽略的消息）', () => {

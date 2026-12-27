@@ -33,6 +33,7 @@ import { MEDIA_SCHEME_PRIVILEGES, mediaStats, mediaUrlForFile, registerMediaProt
 import { SURFACE_SCHEME_PRIVILEGES, registerSurfaceProtocol } from './surface-protocol'
 import { openArtifactHome, ensureDaemon, stopDaemon, runtimeDirFor } from './platform/supervisor'
 import { THUMB_SCHEME_PRIVILEGES, installThumbProtocol } from './platform/thumb-protocol'
+import { FONT_SCHEME_PRIVILEGES, installFontProtocol } from './font-protocol'
 import { configurePlatformIpc, forwardPlatformBridgeEvent, registerPlatformIpc, resetArtifactBindings } from './platform/ipc'
 import { closeArtifactViewsForWindow, setArtifactSaved } from './platform/artifact-view'
 import { scanLibrary, watchLibrary } from './platform/library-index'
@@ -94,7 +95,7 @@ import {
 // （1 小时 mp4 不整个读进内存），supportFetchAPI 让探针能 fetch 同一 URL 断言 206。
 // `hai-surface://` 同理：渲染层的 loader 要用 `import()` 拉 panel.js，所以它必须是
 // standard + secure + supportFetchAPI（见 surface-protocol.ts 的常量注释）。
-protocol.registerSchemesAsPrivileged([MEDIA_SCHEME_PRIVILEGES, SURFACE_SCHEME_PRIVILEGES, THUMB_SCHEME_PRIVILEGES])
+protocol.registerSchemesAsPrivileged([MEDIA_SCHEME_PRIVILEGES, SURFACE_SCHEME_PRIVILEGES, THUMB_SCHEME_PRIVILEGES, FONT_SCHEME_PRIVILEGES])
 
 let mainWindow: BrowserWindow | null = null
 let petWindow: BrowserWindow | null = null
@@ -2774,6 +2775,27 @@ function registerIpc(): void {  // renderer 启动打点回传（TEMP-STARTUP：
       return { ok: false, error: (err as Error).message }
     }
   })
+  // Live widget 的下载动作（`hai.download`，86-live-widget-v2-plan.md §5.1）：
+  // 主进程弹保存对话框并写盘。**只允许主窗口**（与 clipboard:write 同边界），
+  // 上限 8MB；文件名去掉路径分隔符（base64 解码在内存里完成，不读任意路径）。
+  ipcMain.handle('widget:save-file', async (e, p: unknown) => {
+    try {
+      if (e.sender !== mainWindow?.webContents) return { ok: false, error: '仅主窗口可保存文件' }
+      const rec = (p ?? {}) as { name?: unknown; mime?: unknown; dataBase64?: unknown }
+      const raw = typeof rec.dataBase64 === 'string' ? rec.dataBase64 : ''
+      const buf = Buffer.from(raw, 'base64')
+      if (!buf.length) return { ok: false, error: '空文件' }
+      if (buf.length > 8 * 1024 * 1024) return { ok: false, error: '文件超过 8MB 上限' }
+      const safeName = String(rec.name ?? 'download').replace(/[\\/:*?"<>|]/g, '_').slice(0, 120) || 'download'
+      const o = { defaultPath: safeName }
+      const r = mainWindow ? await dialog.showSaveDialog(mainWindow, o) : await dialog.showSaveDialog(o)
+      if (r.canceled || !r.filePath) return { ok: false, error: '已取消' }
+      await fs.promises.writeFile(r.filePath, buf)
+      return { ok: true, path: r.filePath }
+    } catch (err) {
+      return { ok: false, error: (err as Error).message }
+    }
+  })
   // 本地文件动作（Artifacts 产出卡片）：用系统默认程序打开本地文件（.xlsx → Excel、
   // .png → 预览）与在 Finder 中显示。文件已在本机，无需「下载/另存为」。
   //
@@ -2987,6 +3009,8 @@ app.whenReady().then(() => {
   // 且**只服务 enabled 的插件**（禁用/卸载后立刻 404）。路径判定见 surface-protocol.ts。
   configureSurfaceRoot(path.join(cfgDir(), 'surfaces'))
   registerSurfaceProtocol()
+  // Live widget iframe 的本地字体（hai-font://，打包后 file:// 渲染进程下 file 字体被 Chromium 拒）
+  installFontProtocol(path.join(APP_ROOT, 'dist', 'assets'))
   createWindow()
   createPetWindow()
   startMemPressureWatch()

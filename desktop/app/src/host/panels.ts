@@ -18,6 +18,7 @@
 // 缺省值全部是 no-op：组件被单独渲染（单测、lab、P8-01a 的最小手机壳）时不会抛。
 import { createContext, useContext } from 'react'
 import type { StageWidgetInput, StageWidgetResult } from '../store/useAppStore'
+import type { LiveWidgetState } from '../components/livewidget/protocol'
 
 /** 一次性动作（引用稳定，桌面实现见 panels-desktop.tsx）。 */
 export interface HostPanelsActions {
@@ -41,6 +42,18 @@ export interface HostPanelsActions {
    * 拖进手机包（见文件头的边界说明）。组件只认识这个动作，落点由宿主决定。
    */
   stageWidgetAction(input: StageWidgetInput): StageWidgetResult
+  /**
+   * Live widget（```html 围栏 / `window.hai`）的宿主动作（86-live-widget-v2-plan.md §4-§5）：
+   * 全部过 seam —— 手机没有这些落点（no-op / unsupported），组件不直接 import store。
+   */
+  openExternal(url: string): void
+  /** `hai.download`：base64 数据 → 桌面走主进程保存对话框（≤8MB），无 IPC 时降级 blob 下载。 */
+  saveFile(name: string, mime: string, dataBase64: string): Promise<{ ok: boolean; error?: string }>
+  /** 「让 AI 修复」：把宿主构造的修复文案作为一条普通用户消息发送。 */
+  sendUserMessage(text: string): void
+  /** 会话内 widget 状态（`hai.setState/getState` 与 `__haistate` 广播的来源）。 */
+  getWidgetState(sessionId: string, uiId: string): LiveWidgetState | undefined
+  setWidgetState(sessionId: string, uiId: string, values: Record<string, unknown>): void
 }
 
 /**
@@ -100,6 +113,11 @@ const NOOP_ACTIONS: HostPanelsActions = {
   // 没有 provider 的组件（夹具/单测/lab）= 桌面语义，但通道 ② 的落点在这里是 no-op：
   // 组件照样渲染（布局与只读态可测），动作被明确拒绝而不是"看起来发出去了"。
   stageWidgetAction: () => 'rejected',
+  openExternal: () => {},
+  saveFile: () => Promise.resolve({ ok: false, error: 'unsupported' }),
+  sendUserMessage: () => {},
+  getWidgetState: () => undefined,
+  setWidgetState: () => {},
 }
 
 export const HostPanelsActionsContext = createContext<HostPanelsActions>(NOOP_ACTIONS)

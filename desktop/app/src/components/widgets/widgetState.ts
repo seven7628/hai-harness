@@ -18,7 +18,7 @@
 // useSyncExternalStore 读。**没有持久化**（协议 §6：不建服务端 widget 状态库，
 // 待发送条与草稿同寿命）。
 import { useSyncExternalStore } from 'react'
-import { BLOCK_ACTION_KIND, type ComponentSpec, type WidgetAction } from '../../lib/widgetSpec'
+import { BLOCK_ACTION_KIND, WIDGET_ACTION_KIND, type ComponentSpec, type WidgetAction } from '../../lib/widgetSpec'
 
 /** 一个实例的运行期状态：待发送（在条上等着）/ 已发出（消息块还没回放到）。 */
 export interface WidgetRuntime {
@@ -115,7 +115,7 @@ export function widgetActionSummary(a: WidgetAction, spec?: ComponentSpec, t?: (
   //     `data` 仍是 `{}`（BlockTree 的 stage 保证字段存在，见那里的注释）；
   //   · 把 `{}` / 整份 data 摊出来等于让读者读自己刚点的按钮的序列化结果（协议 §7）。
   // 优先级：`data.label`（回答值总带 label）→ 收集到的字段名 → 中性词。
-  if (a.kind === BLOCK_ACTION_KIND) {
+  if (a.kind === BLOCK_ACTION_KIND || a.kind === WIDGET_ACTION_KIND) {
     if (typeof data.label === 'string' && data.label.trim()) return data.label.trim()
     const collected = Object.keys(data).filter((k) => data[k] !== undefined && data[k] !== '')
     if (collected.length) {

@@ -45,9 +45,13 @@ const QuestionKindNames = "choice, multi, confirm, form, text"
 // 要能按树去重/关联。
 const BlockActionKind = "block"
 
-// ActionKindNames 动作消息 kind 闭集的人类可读写法 = 5 个组件 kind + block。
+// LiveWidgetActionKind **live widget（```html 围栏）动作**的 kind（Live Widget v2）。
+// 动作消息形状不变，`kind` 闭集再次加法：data 是该 widget 的表单值/参数快照。
+const LiveWidgetActionKind = "widget"
+
+// ActionKindNames 动作消息 kind 闭集的人类可读写法 = 5 个组件 kind + block + widget。
 // 报错/文档共用，别在调用点另抄一份闭集。
-var ActionKindNames = QuestionKindNames + ", " + BlockActionKind
+var ActionKindNames = QuestionKindNames + ", " + BlockActionKind + ", " + LiveWidgetActionKind
 
 // IsActionKind 判断一条动作消息的 kind 是否在闭集内（组件 kind 或 block）。
 //
@@ -55,7 +59,7 @@ var ActionKindNames = QuestionKindNames + ", " + BlockActionKind
 // 变更，要同时改两端 + §7 的文档）。空串不在这里兜底 —— 「组件缺省 = choice」是调用点的
 // 兼容规则（§9 兼容矩阵），不是闭集的一部分。
 func IsActionKind(kind string) bool {
-	return kind == BlockActionKind || IsQuestionKind(kind)
+	return kind == BlockActionKind || kind == LiveWidgetActionKind || IsQuestionKind(kind)
 }
 
 // IsQuestionKind 判断 kind 是否在闭集内。空串不算已知 kind —— 「缺省 = choice」是

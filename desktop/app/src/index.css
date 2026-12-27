@@ -17804,3 +17804,22 @@ body.is-electron .page-head {
     transition: none;
   }
 }
+/* ── Live widget v2：运行时错误条（86-live-widget-v2-plan.md §4.7 / §5.5） ──
+   错误条仿 Alert 配方：左条 --crimson + 8% 底、无外框；「让 AI 修复」是宿主按钮。 */
+.hai-errbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-left: 3px solid var(--crimson);
+  background: color-mix(in srgb, var(--crimson) 8%, transparent);
+  border-radius: 0 var(--r-sm, 8px) var(--r-sm, 8px) 0;
+  font-size: 12px;
+  color: var(--ink);
+}
+.hai-errbar-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

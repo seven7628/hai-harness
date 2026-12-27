@@ -15,14 +15,14 @@ import (
 
 func TestActionKinds(t *testing.T) {
 	// ① 闭集内容与顺序（文档 §7 的写法；两端同值）。
-	want := "choice, multi, confirm, form, text, block"
+	want := "choice, multi, confirm, form, text, block, widget"
 	if ActionKindNames != want {
 		t.Fatalf("ActionKindNames = %q，want %q（协议 §7 的闭集，改动是公开契约变更）", ActionKindNames, want)
 	}
 
-	// ② 闭集的**加法**性质：既有的 5 个组件 kind 一个不少，新的 block 在里面。
+	// ② 闭集的**加法**性质：既有的 5 个组件 kind 一个不少，block / widget 在里面。
 	for _, k := range []string{
-		QuestionKindChoice, QuestionKindMulti, QuestionKindConfirm, QuestionKindForm, QuestionKindText, BlockActionKind,
+		QuestionKindChoice, QuestionKindMulti, QuestionKindConfirm, QuestionKindForm, QuestionKindText, BlockActionKind, LiveWidgetActionKind,
 	} {
 		if !IsActionKind(k) {
 			t.Errorf("IsActionKind(%q) = false，want true", k)

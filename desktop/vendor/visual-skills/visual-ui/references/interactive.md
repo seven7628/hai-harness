@@ -158,3 +158,56 @@ Tab rules that prevent the two classic failures:
 })();
 </script>
 ```
+### Form (submitForm → pending-send bar)
+
+A small form whose values need structure the chat box cannot express (several fields, numbers the
+model must read exactly) can stage a `submit` action. The action still lands in the pending-send bar —
+the reader confirms it; nothing is sent automatically.
+
+```html
+<div class="hai-card">
+  <h3>回测窗口</h3>
+  <form id="f">
+    <div class="field">
+      <label for="days">窗口（天）</label>
+      <input id="days" name="days" type="number" min="1" max="365" value="90">
+    </div>
+    <div class="field">
+      <label for="market">市场</label>
+      <select id="market" name="market">
+        <option value="all">全部</option>
+        <option value="hs">沪深</option>
+        <option value="hk">港股</option>
+      </select>
+    </div>
+    <button class="hai-btn-primary" type="submit">应用到回测</button>
+  </form>
+</div>
+<style>
+  .hai-card { padding: 14px 16px; }
+  .hai-card h3 { margin: 0 0 10px; font-size: 15px; font-weight: 600; }
+  .field { display: grid; gap: 4px; margin-bottom: 10px; font-size: 12px; color: var(--hai-text-2); }
+  .field input, .field select { font-size: 13px; color: var(--hai-text);
+    background: var(--hai-bg); border: 1px solid var(--hai-line); border-radius: 8px; padding: 6px 8px; }
+</style>
+<script>
+(function () {
+  var form = document.getElementById('f');
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var days = form.elements.days.valueAsNumber;
+    if (!Number.isFinite(days) || days < 1 || days > 365) return; // never send NaN
+    if (window.hai && window.hai.submitForm) {
+      window.hai.submitForm(
+        { days: days, market: form.elements.market.value },
+        { label: '把窗口改成 ' + days + ' 天' }
+      );
+    }
+  });
+})();
+</script>
+```
+
+Rules: call `submitForm` only from the `submit` event (after validating); give the action a stable
+`id` when the same action can repeat. For a blocking question or a plain choice use `ask_user` /
+`hai-ui` / `render_ui` instead of building a form.
