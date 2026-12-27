@@ -210,4 +210,5 @@ the reader confirms it; nothing is sent automatically.
 
 Rules: call `submitForm` only from the `submit` event (after validating); give the action a stable
 `id` when the same action can repeat. For a blocking question or a plain choice use `ask_user` /
-`hai-ui` / `render_ui` instead of building a form.
+`hai-ui` / `render_ui` instead of building a form. **Full control catalogue** (select / radio /
+checkbox / switch / slider / date / validation / wizard / local filter panels): `references/forms.md`.

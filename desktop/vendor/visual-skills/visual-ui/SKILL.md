@@ -62,7 +62,7 @@ full-answer mode **replaces** the Markdown reply (do not write both).
 | 地图 map (locations, routes, regions) | **offline SVG map** (world outline + lat/lon projection) — never tiles | `references/maps.md` |
 | dashboard / 看板 | full-answer page: masthead → KPI row → sections | `references/summary-page.md` |
 | diagram (architecture, sequence, ER, state) | SVG / layered HTML diagram | `references/architecture-and-uml.md`, `references/diagram-and-status.md` |
-| form | prefer `ask_user` / `render_ui` inputs / `hai-ui`; else HTML form + `window.hai.submitForm` | `references/interactive.md`, `references/live-widget.md` |
+| form (输入/选择/单选复选/开关/滑块/日期/校验/分步) | **原生控件** + `.hai-form*` 类（宿主已配好设计系统样式）；提交走 `window.hai.submitForm`；简单表单优先 `ask_user`/`render_ui` inputs | `references/forms.md` |
 | mockup (app screen, landing page) | phone frame / page section built with tokens | `references/mockup.md` |
 | interactive (tabs, calculator, sorting, state) | local JS + `window.hai` (`sendPrompt` / `submitForm` / `setState`) | `references/interactive.md`, `references/live-widget.md` |
 
@@ -121,7 +121,8 @@ Single-visual mode: pick **one** shape. Full-answer mode: pick a few page blocks
 | how a system is put together | **layered architecture** (stacked bands, chips) | one SVG with 15 boxes |
 | who calls whom, in what order | **sequence diagram** (lifelines + numbered messages) | flowchart with numbered arrows |
 | entities and how they relate | **ER diagram** (entity cards + cardinality) | a table of tables |
-| inputs that change a result | **calculator / simulator** with live output | static numbers |
+| inputs that change a result | **calculator / simulator** or **form + result** | static numbers |
+| gathering settings / sign-up / filter form | **form** (native controls + validation) | fake controls |
 | status of many items | **status list** with a badge per row | traffic-light emoji |
 | an app screen / a page to look at | **mockup** (phone frame / page section) | lorem ipsum + boxes |
 
@@ -154,7 +155,7 @@ control; if no, ship it static — pokeable-but-inert is worse than static.
 5. **Sending back is opt-in** — `sendPrompt` / `submitForm` only from a real reader action (never on
    load/scroll/hover); it lands in the pending-send bar, never auto-sent. For a plain choice use a
    `hai-ui` fence.
-6. **Patterns to copy:** Tabs / Calculator / Form (`interactive.md`); Heatmap hover / Bar sort
+6. **Patterns to copy:** Tabs / Calculator (`interactive.md`); Forms (`forms.md`); Heatmap hover / Bar sort
    (`charts.md`); Weighted comparison (`compare-and-sequence.md`); Flowchart highlight
    (`diagram-and-status.md`). Everything else there is static — do not bolt on a control.
 
@@ -169,7 +170,8 @@ files for one answer.
 | bar chart · line chart · heatmap | `references/charts.md` |
 | map · routes · region values | `references/maps.md` |
 | mockup · app screen · landing page | `references/mockup.md` |
-| tabbed panels · calculator · form | `references/interactive.md` |
+| tabbed panels · calculator | `references/interactive.md` |
+| **forms** · every native control · validation · wizard | `references/forms.md` |
 | comparison table · timeline · progress · pricing cards | `references/compare-and-sequence.md` |
 | SVG diagram · KPI strip · status list | `references/diagram-and-status.md` |
 | layered architecture · sequence · ER · state machine · class | `references/architecture-and-uml.md` |
@@ -185,13 +187,11 @@ resources" section. Each snippet is complete — copy it, keep its `<style>` and
 
 1. **Never invent data** — sample numbers get a visible "示例数据".
 2. **Validate every input** (`valueAsNumber`, `Number.isFinite`, bounds, non-zero divisors) — error, not `NaN`.
-3. **Every control must do real work**; a11y: semantic headings, `<label for>`, keyboard buttons,
-   visible focus, contrast ≥ 4.5:1, `aria-live="polite"` on live results; **no `top-level await`**.
+3. **Every control must do real work**; a11y: semantic headings, `<label for>`, keyboard buttons, visible focus, contrast ≥ 4.5:1, `aria-live="polite"` on live results; **no `top-level await`**.
 
 ## Stability checklist (full list: `references/checklist.md`)
 
-- [ ] Scripts complete; no `import`/`export`/`type="module"`; script after its DOM; no `localStorage`;
-      `window.hai` only; `JSON.parse` in `try/catch`.
+- [ ] Scripts complete; no `import`/`export`/`type="module"`; script after its DOM; no `localStorage`; `window.hai` only; `JSON.parse` in `try/catch`.
 - [ ] No `NaN`/`Infinity`/`-0`; divisions guarded; round once at display; unit on every number;
       axes labelled; bars start at zero; sorted when order matters.
 - [ ] No fixed pixel text width; `min-width: 0` on flex/grid; grids collapse at ~320/~560 px; nothing

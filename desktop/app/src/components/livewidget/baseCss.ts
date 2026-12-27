@@ -55,6 +55,18 @@ input,select,textarea{
   border-radius:var(--r-sm,8px);
   padding:6px 8px;
 }
+textarea{resize:vertical;min-height:58px;line-height:1.5}
+input::placeholder,textarea::placeholder{color:var(--ink-3,var(--ink-2,currentColor))}
+input:disabled,select:disabled,textarea:disabled,button:disabled{
+  background:var(--paper-3,var(--paper-2,transparent));color:var(--ink-3,currentColor);cursor:not-allowed
+}
+input[type=checkbox],input[type=radio]{
+  accent-color:var(--accent-solid,var(--cinnabar-2,currentColor));
+  width:15px;height:15px;margin:0;padding:0;background:none;border:0;flex:0 0 auto
+}
+input[type=range]{accent-color:var(--accent-solid,var(--cinnabar-2,currentColor));padding:0;background:transparent;border:0}
+fieldset{border:0;margin:0;padding:0;min-width:0}
+legend{padding:0}
 :focus-visible{outline:2px solid var(--focus-ring,var(--indigo,currentColor));outline-offset:2px}
 ::selection{background:var(--accent-weak,transparent)}
 *{scrollbar-width:thin;scrollbar-color:var(--ink-line-2,currentColor) transparent}
@@ -106,4 +118,24 @@ input,select,textarea{
 }
 .hai-row{display:flex;gap:12px;flex-wrap:wrap}
 .hai-grid{display:grid;gap:12px}
+/* forms: every native control is styled above; these compose them */
+.hai-form{display:grid;gap:12px;margin:0}
+.hai-form-row{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
+.hai-field{display:grid;gap:4px;min-width:0}
+.hai-label{font-size:12px;font-weight:500;color:var(--ink-2,inherit)}
+.hai-help{font-size:11.5px;color:var(--ink-3,var(--ink-2,inherit))}
+.hai-error{font-size:11.5px;color:var(--crimson,currentColor);margin:0}
+.hai-check{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}
+.hai-switch{
+  appearance:none;-webkit-appearance:none;position:relative;width:34px;height:20px;border-radius:99px;
+  background:var(--paper-3,var(--paper-2,transparent));border:1px solid var(--ink-line-2,currentColor);
+  cursor:pointer;padding:0;transition:background-color 140ms var(--ease,ease)
+}
+.hai-switch::after{
+  content:'';position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;
+  background:var(--ink-2,currentColor);transition:transform 140ms var(--ease,ease)
+}
+.hai-switch:checked{background:var(--accent-solid,var(--cinnabar-2,currentColor));border-color:var(--accent-solid,var(--cinnabar-2,currentColor))}
+.hai-switch:checked::after{transform:translateX(14px);background:white}
+.hai-form-actions{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
 `.trim()
