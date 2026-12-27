@@ -93,7 +93,7 @@ test('readLiveTokens：无 document 时用主题兜底，含 legacy 别名与 --
 
 test('BASE_CSS：不含 hex 颜色字面量（全走 token）；含设计系统类', () => {
   assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(BASE_CSS), false, 'baseCss 不得写死 hex 颜色')
-  for (const cls of ['.hai-card', '.hai-btn', '.hai-btn-primary', '.hai-alert', '.hai-muted', '.hai-mono']) {
+  for (const cls of ['.hai-card', '.hai-btn', '.hai-btn-primary', '.hai-alert', '.hai-muted', '.hai-mono', '.hai-form', '.hai-field', '.hai-label', '.hai-error', '.hai-check', '.hai-switch']) {
     assert.ok(BASE_CSS.includes(cls), cls)
   }
 })
