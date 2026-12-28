@@ -259,7 +259,7 @@ export const SETTINGS_SCHEMA: Record<string, FieldKind> = {
   // <html data-skin>），渲染侧不再发这个 patch。旧 settings.json 里带着它**不会**报错 ——
   // 本 schema 只校验写侧 patch，读侧「未知键一律保留」（见 pruneSection / applySettingsPatch），
   // 所以老文件原样留着那个键，只是再也不会被读或被改。
-  narrative_density: { t: 'enum', values: ['concise', 'detailed'] },
+  narrative_density: { t: 'enum', values: ['minimal', 'concise', 'detailed'] },
   provider: { t: 'providerMap' },
   mcpServers: { t: 'mcpServers' },
   agent: {

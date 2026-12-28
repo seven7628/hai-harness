@@ -1,10 +1,21 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Face } from '../Face'
-import { toolArgsSummary, toolMetric, toolVerb } from '../../../lib/toolSummary'
+import { FoldIcon } from '../FoldIcon'
 import { fmtRun } from '../../../lib/duration'
 import { activeElapsed, settlePause } from '../../../lib/activeElapsed'
 import { useNow } from '../../../lib/useNow'
 import { useAppStore, type MsgBlock } from '../../../store/useAppStore'
+import { useT } from '../../../i18n'
+import { ActivityRing } from '../../activity/ActivityRing'
+import { agentRunStateFromView, type ViewAgentBlock, type ViewRunNode } from '../../../lib/agentTree'
+import {
+  ACTIVITY_RANK,
+  activityText,
+  activityTooltip,
+  deriveScopeActivity,
+  deriveSessionActivity,
+  type Activity,
+} from '../../../lib/agentActivity'
 import './live-panel.css'
 
 /* The working block: one header line for the whole run (AgentStart → AgentEnd)
@@ -36,11 +47,35 @@ const actOf = (items: MsgBlock[]): string => {
 
 export type Waiting = 'approval' | 'input' | null
 
+// 等待态的合成活动（盾牌 = 审批 / 问号 = 提问，needsUser 让环停在琥珀静止态）。
+const WAITING_ACTIVITIES: Record<Exclude<Waiting, null>, Activity> = {
+  approval: {
+    id: 'waiting:approval',
+    kind: 'waiting',
+    glyph: 'shield',
+    rank: ACTIVITY_RANK.wait,
+    labelKey: 'activity.approval',
+    shortKey: 'activity.approval.short',
+    needsUser: true,
+  },
+  input: {
+    id: 'waiting:input',
+    kind: 'waiting',
+    glyph: 'question',
+    rank: ACTIVITY_RANK.wait,
+    labelKey: 'activity.askUser',
+    shortKey: 'activity.askUser.short',
+    needsUser: true,
+  },
+}
+
 export function LivePanel({
   items,
   startedAt,
   waiting = null,
   tail,
+  open = true,
+  onToggle,
   children,
 }: {
   /** 完整这一段（头部计数 / 正在做什么读它，不受盒内窗口影响）。 */
@@ -51,16 +86,44 @@ export function LivePanel({
   startedAt?: number
   /** 正在等用户：审批 / 提问。等待期间时钟停住，阶段标签改成 Waiting for … */
   waiting?: Waiting
+  /** 极简档：头也可以折叠（点开/收起这一段的正文）。缺省展开。 */
+  open?: boolean
+  /** 传入时头变成可点击的折叠行（极简档）；缺省保持原来的静止标题行。 */
+  onToggle?: () => void
   children?: ReactNode
 }) {
   // 设计里时钟 100ms 一跳（ui.js: setInterval(..., 100)）
   const now = useNow(true, 100)
-  // 非工具 hook（PreToolUse / UserPromptSubmit / SessionStart）没有工具行可挂：
-  // 头部直接说「running automation “gofmt” · 3.2s」，别把等待算成 thinking。
-  const activeHook = useAppStore((s) => s.views[s.activeSessionId ?? '']?.activeHook)
+  const t = useT()
+  // 头部右侧「正在做什么」：与左栏 / 运行条共用同一份活动模型（环 = 状态，字形 = 动作）。
+  // 聚焦子会话时只看它那个 run 子树；否则看整个主会话（含子 run / 等待态 / hook）。
+  const view = useAppStore((s) => (s.activeSessionId ? s.views[s.activeSessionId] : undefined))
+  const focused = useAppStore((s) => s.focusedAgent)
+  const summary = useMemo(() => {
+    if (!view) return undefined
+    if (focused) {
+      const cards = [...view.blocks, ...(view.agentDetached ?? [])]
+        .filter((b) => b.kind === 'agent') as ViewAgentBlock[]
+      const state = agentRunStateFromView(cards, view.runNodes as ViewRunNode[], focused)
+      return deriveScopeActivity(view, state.runId ?? focused.runId)
+    }
+    return deriveSessionActivity(view)
+  }, [view, focused])
+  // 非工具 hook（PreToolUse / UserPromptSubmit / SessionStart）没有工具行可挂、也还没进
+  // 活动汇总时的兜底（有汇总时 activeHook 本身就是其中一条 hook 活动，不再重复写）。
+  const activeHook = view?.activeHook
   const hookAct = activeHook
     ? `running automation “${activeHook.name}” · ${fmtRun(Math.max(0, now - activeHook.startedAt))}`
     : undefined
+  const waitingAct = waiting
+    ? (summary?.top.needsUser ? summary.top : WAITING_ACTIVITIES[waiting])
+    : undefined
+  const top = waitingAct ?? summary?.top
+  const actTip = top && summary && top === summary.top
+    ? activityTooltip(summary.top, t, summary)
+    : top
+      ? activityTooltip(top, t)
+      : undefined
   // 等待段的记账：结束的并进 pausedMs，正在等的那一段由 activeElapsed 扣掉
   const [pausedMs, setPausedMs] = useState(0)
   const waitStartRef = useRef<number | null>(null)
@@ -96,26 +159,44 @@ export function LivePanel({
     stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48
   }
 
+  const head = (
+    <>
+      {/* 等待时不转：状态脸给 'work'（在等一个外部回应），跑起来才是 'run' */}
+      <Face state={waiting ? 'work' : 'run'} />
+      <span className="lv-lbl">{waiting ? 'Waiting' : 'Working'}</span>
+      <span className="lv-clock">{fmtRun(elapsed)}</span>
+      <span className="lv-sep">·</span>
+      <span className="lv-n">{calls} {calls === 1 ? 'call' : 'calls'}</span>
+      <span className="lv-act" data-waiting={waiting ?? undefined} title={actTip}>
+        {top ? (
+          <>
+            <ActivityRing activity={top} size={14} glyphSize={8} />
+            <span className="lv-act-text">{activityText(top, t)}</span>
+          </>
+        ) : (
+          <span className="lv-act-text">{hookAct ?? actOf(items)}</span>
+        )}
+      </span>
+      {onToggle ? <FoldIcon open={open} /> : null}
+    </>
+  )
   return (
-    <div className="cy-live" data-waiting={waiting ?? undefined}>
-      <div className="cy-live-head">
-        {/* 等待时不转：状态脸给 'work'（在等一个外部回应），跑起来才是 'run' */}
-        <Face state={waiting ? 'work' : 'run'} />
-        <span className="lv-lbl">{waiting ? 'Waiting' : 'Working'}</span>
-        <span className="lv-clock">{fmtRun(elapsed)}</span>
-        <span className="lv-sep">·</span>
-        <span className="lv-n">{calls} {calls === 1 ? 'call' : 'calls'}</span>
-        <span className="lv-act" data-waiting={waiting ?? undefined}>
-          {waiting === 'approval'
-            ? 'waiting for approval'
-            : waiting === 'input'
-              ? 'waiting for input'
-              : hookAct ?? actOf(items)}
-        </span>
-      </div>
-      {/* 只有头、没有内容（hook 在第一次 LLM 调用之前跑）：不要画一个空的滚动区，
-          46vh 的盒子会留下一段莫名其妙的空白。 */}
-      {children ? (
+    <div className="cy-live" data-waiting={waiting ?? undefined} data-collapsed={!open || undefined}>
+      {onToggle ? (
+        <button
+          type="button"
+          className="cy-live-head cy-live-head-btn"
+          aria-expanded={open}
+          onClick={onToggle}
+        >
+          {head}
+        </button>
+      ) : (
+        <div className="cy-live-head">{head}</div>
+      )}
+      {/* 只有头、没有内容（hook 在第一次 LLM 调用之前跑）或极简档收起时：不要画
+          空的滚动区，46vh 的盒子会留下一段莫名其妙的空白。 */}
+      {open && children ? (
         <div className="rt-work-body" ref={bodyRef} onScroll={onBodyScroll}>
           {children}
         </div>

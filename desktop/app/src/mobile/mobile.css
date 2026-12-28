@@ -1207,6 +1207,11 @@ body {
   overflow-anchor: none;
   -webkit-overflow-scrolling: touch;
 }
+/* 离开底部阅读历史时与桌面同一口径：交回浏览器原生 scroll anchoring
+   （见 index.css 的 .narrative[data-away]）。 */
+.m-session .narrative[data-away] {
+  overflow-anchor: auto;
+}
 
 /* composer 贴底：桌面是 max-width:800 居中的一块，手机铺满；home 条由 .m-app 的
    padding 让位（不要在这里再吃 env()，否则双倍内边距）。 */

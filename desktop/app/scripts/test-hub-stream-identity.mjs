@@ -163,7 +163,14 @@ const ROOT_RUN = 'run_root_1'
   const notified = countNotifications(() => chunk(GROUP_SID, 'run_group_1', '群正文'))
   eq(H.getState().live, 'g0', '群模式 content_chunk 不写 live（群正文走 groupDrafts）')
   eq(H.getState().running, runningBefore, '群模式 running 引用不变')
-  eq(notified, 0, '群模式 content_chunk 零通知')
+  // Hub 活动追踪（hubActivity）：该群会话第一次收到 chunk 时 thinking→output 是一次
+  // 可见变化（左栏/群成员条要更新），live/running 仍不动；重复 chunk 回到零通知。
+  eq(notified, 1, '群模式首个 chunk 只更新自己的活动相位（1 次）')
+  const activityMap = H.getState().hubActivity
+  const notifiedAgain = countNotifications(() => chunk(GROUP_SID, 'run_group_1', '群正文2'))
+  assert(H.getState().hubActivity === activityMap, '群模式重复 chunk 复用活动 map（引用不变）')
+  eq(H.getState().live, 'g0', '群模式重复 chunk 仍不写 live')
+  eq(notifiedAgain, 0, '群模式重复 chunk 零通知')
 }
 
 // —— 7) final 落地清掉草稿后，content_chunk 又能写 live（闸门没写死）——
@@ -202,7 +209,14 @@ const ROOT_RUN = 'run_root_1'
   eq(notifiedSub, 0, '子 agent 的 chunk 零通知')
   const notifiedOther = countNotifications(() => chunk('hub.ag_mockwri2.dm', ROOT_RUN, '别人的会话'))
   eq(H.getState().live, liveBefore, '别的会话的 chunk 不写 live')
-  eq(notifiedOther, 0, '别的会话的 chunk 零通知')
+  // 活动追踪会为别的 Hub 会话建自己的相位（只此一次可见更新，live/running 不动）；
+  // 同一会话后续 chunk 复用原 map → 零通知。
+  eq(notifiedOther, 1, '别的会话首个 chunk 只写它自己的活动相位（1 次）')
+  const otherMap = H.getState().hubActivity
+  const notifiedOtherAgain = countNotifications(() => chunk('hub.ag_mockwri2.dm', ROOT_RUN, '别人的会话2'))
+  assert(H.getState().hubActivity === otherMap, '别的会话重复 chunk 复用活动 map')
+  eq(H.getState().live, liveBefore, '别的会话重复 chunk 仍不写 live')
+  eq(notifiedOtherAgain, 0, '别的会话重复 chunk 零通知')
   // 根 run 已设：run_id 对不上的根级 chunk 也要丢（同一会话里上一轮迟到的正文）。
   const notifiedRun = countNotifications(() => chunk(DM_SID, 'run_root_old', '上一轮'))
   eq(H.getState().live, liveBefore, 'run_id 对不上根 run 的 chunk 不写 live')

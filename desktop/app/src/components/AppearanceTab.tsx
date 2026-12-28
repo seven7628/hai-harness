@@ -80,7 +80,8 @@ export default function AppearanceTab() {
     { value: 'system', label: t('settings.system') },
   ]
 
-  const densityOptions: { value: 'concise' | 'detailed'; label: string }[] = [
+  const densityOptions: { value: 'minimal' | 'concise' | 'detailed'; label: string }[] = [
+    { value: 'minimal', label: t('settings.narrativeDensity.minimal') },
     { value: 'concise', label: t('settings.narrativeDensity.concise') },
     { value: 'detailed', label: t('settings.narrativeDensity.detailed') },
   ]

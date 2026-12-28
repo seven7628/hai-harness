@@ -3099,7 +3099,7 @@ export const KNOWN_MODEL_INPUT_TYPES: Record<string, Record<string, string[]>> =
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
   lang: 'zh',
-  narrative_density: 'concise', // 会话密度：简洁 = 工作过程收进一行（v2 画布默认档）
+  narrative_density: 'concise', // 会话密度：极简 / 简洁（默认，工作过程收进一行）/ 详细
   provider: {
     active: 'deepseek',
     deepseek: {
@@ -4390,7 +4390,7 @@ export interface AppState {
   toast: ToastState | null // 全局 Toast（保存成功/失败等轻提示；自动消失）
   showToast(msg: string, kind?: 'ok' | 'error'): void // 弹全局 Toast（覆盖旧 Toast；~2.5s 自动消失）
   setTheme(theme: 'dark' | 'light' | 'system'): void // 乐观 + 持久化 + Electron 窗口底色跟随
-  setNarrativeDensity(d: 'concise' | 'detailed'): void // 会话密度（乐观 + 持久化；视觉由 Narrative 的 density prop 读同一份设置）
+  setNarrativeDensity(d: 'minimal' | 'concise' | 'detailed'): void // 会话密度（乐观 + 持久化；视觉由 Narrative 的 density prop 读同一份设置）
   setLang(lang: 'zh' | 'en'): void // 乐观 + 持久化（i18n 立即重渲染）
   setSandboxMode(mode: 'none' | 'seatbelt'): void // 命令沙箱模式（乐观 + 持久化；bridge loop 重建时生效）
   computerApprovedSave(apps: string[]): void // Computer Use 已授权 App（统一授权；乐观 + 持久化 + 热生效）

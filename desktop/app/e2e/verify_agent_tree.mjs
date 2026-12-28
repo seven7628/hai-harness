@@ -272,12 +272,12 @@ async function main() {
   )
   // 根级有 3 个同级（bash / 文档校对 / auth 审查）—— 2026-10 起**倒序**（最新在前），
   // 所以末位是最早派发的 auth 审查，而不是最后派发的 bash。
-  assert(labels[0] === 'bash', `根层倒序：最后派生/开始的任务在最上（实际首位 ${labels[0]}）`)
+  assert(labels[0] === 'bash sleep 30', `根层倒序：最后派生/开始的任务在最上（实际首位 ${labels[0]}）`)
   assert(
     labels.indexOf('文档校对') < labels.indexOf('auth 审查'),
     `更晚派发的在前（文档校对 早于 auth 审查 之外的位置关系不对：${labels.join(' / ')}）`,
   )
-  assert(byLabel['bash']?.last === false, '「bash」后面还有同级 → 非末位（画 ├）')
+  assert(byLabel['bash sleep 30']?.last === false, '「bash sleep 30」后面还有同级 → 非末位（画 ├）')
   assert(byLabel['文档校对']?.last === false, '「文档校对」也不是末位（auth 审查 还在后面）')
   assert(byLabel['auth 审查']?.last === true, '根级最后一个（最早派发）→ 末位（画 └）')
   assert(byLabel['跑测试']?.last === true, '孙节点是它父的唯一孩子 → 自己也收头（└）')
@@ -313,7 +313,8 @@ async function main() {
       return r.left + r.width / 2
     }
     const item = document.querySelector('.session-item.active') || document.querySelector('.session-item')
-    const dot = item.querySelector('.dot')
+    // 忙碌会话行是活动环（旧圆点只在空闲行）；两者同心（.session-dot-slot 槽心不动）
+    const dot = item.querySelector('.dot, .activity-ring')
     const title = item.querySelector('.session-title')
     const row = document.querySelector('.agent-tree .atree-row')
     return {
@@ -330,6 +331,53 @@ async function main() {
     `树干就落在圆点正下方（树干 ${hierarchy.nodeX}px / 圆点 ${hierarchy.dotX}px）`)
   assert(hierarchy.labelX > hierarchy.titleX,
     `子智能体标签在会话标题右侧（层级看得出：${hierarchy.labelX} > ${hierarchy.titleX}px）`)
+
+  // —— 图标横纵对齐（用户 2026-12 提醒）——
+  // 会话行活动环 / 连线列 elbow / 活动环字形三者同心；SVG 连线也要穿过环心，
+  // 不能因为 flex gap 或 -2px 列宽在深层偏出去。量中心点，不量外框。
+  const align = await page.evaluate(() => {
+    const center = (el) => {
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { x: +(r.left + r.width / 2).toFixed(2), y: +(r.top + r.height / 2).toFixed(2) }
+    }
+    const item = document.querySelector('.session-item.active') || document.querySelector('.session-item')
+    const ring = item?.querySelector('.activity-ring')
+    const glyph = ring?.querySelector('.activity-ring-glyph svg')
+    const rows = [...document.querySelectorAll('.agent-tree .atree-row')]
+    const active = rows.find((r) => r.querySelector('.atree-activity'))
+    const child = rows.find((r) => r.querySelector('.atree-activity') && r.getAttribute('aria-level') === '2')
+    const info = (row) => {
+      if (!row) return null
+      const m = row.querySelector('.atree-activity')
+      return {
+        marker: center(m),
+        elbow: center(row.querySelector('.atree-elbow')),
+        label: center(row.querySelector('.atree-label')),
+      }
+    }
+    return {
+      session: { ring: center(ring), glyph: center(glyph), title: center(item?.querySelector('.session-title')) },
+      active: info(active),
+      child: info(child),
+    }
+  })
+  if (REPORT) console.log(JSON.stringify(align, null, 2))
+  const near = (a, b, tol = 0.75) => !!a && !!b && Math.abs(a - b) <= tol
+  assert(near(align.session.ring?.x, hierarchy.dotX, 0.6),
+    `会话活动环中心在圆点位置（环 ${align.session.ring?.x}px / 圆点 ${hierarchy.dotX}px）`)
+  assert(near(align.session.ring?.y, align.session.title?.y, 0.6),
+    `会话活动环与标题垂直居中（环 ${align.session.ring?.y} / 标题 ${align.session.title?.y}）`)
+  assert(near(align.session.ring?.x, align.session.glyph?.x, 0.3) && near(align.session.ring?.y, align.session.glyph?.y, 0.3),
+    `活动环与内嵌字形同心（环 ${align.session.ring?.x},${align.session.ring?.y} / 字形 ${align.session.glyph?.x},${align.session.glyph?.y}）`)
+  assert(near(align.active?.marker?.x, hierarchy.nodeX, 0.6),
+    `运行中子智能体在连线列上（环 ${align.active?.marker?.x} / 连线列 ${hierarchy.nodeX}）`)
+  assert(near(align.active?.marker?.x, align.active?.elbow?.x, 0.3) && near(align.active?.marker?.y, align.active?.elbow?.y, 0.3),
+    `连线列与活动环同心（elbow ${align.active?.elbow?.x},${align.active?.elbow?.y} / 环 ${align.active?.marker?.x},${align.active?.marker?.y}）`)
+  assert(near(align.active?.marker?.y, align.active?.label?.y, 0.6),
+    `活动环与行内标签垂直居中（环 ${align.active?.marker?.y} / 标签 ${align.active?.label?.y}）`)
+  assert(near(align.child?.marker?.x, align.child?.elbow?.x, 0.3) && near(align.child?.marker?.y, align.child?.elbow?.y, 0.3),
+    `孙节点在第二层连线列上（环 ${align.child?.marker?.x},${align.child?.marker?.y} / elbow ${align.child?.elbow?.x},${align.child?.elbow?.y}）`)
   // 行距：一行到底占多高。>20px 会让 5 个子智能体吃掉半屏（用户实测反馈）。
   const pitch = await page.locator('.agent-tree .atree-row').evaluateAll((els) => {
     const ys = els.map((el) => el.getBoundingClientRect().top)
@@ -388,10 +436,16 @@ async function main() {
   await page.waitForTimeout(160)
   const bgHover = await rowBg()
   assert(bgIdle !== bgHover, `hover 有底色反馈（静止 ${bgIdle} → 悬停 ${bgHover}）`)
-  // 节点标记（连线上的珠子）也要在 hover 时提亮，否则鼠标划过整行只有一片底色
-  const nodeRing = await page.locator('.agent-tree .atree-row', { hasText: '文档校对' }).first()
+  // 节点标记（连线上的珠子）也要在 hover 时提亮，否则鼠标划过整行只有一片底色。
+  // 任务节点/非运行行仍是 .atree-node（运行中的子智能体连线上换成了活动环，单独断言）。
+  const nodeRing = await page.locator('.agent-tree .atree-row', { hasText: 'bash' }).first()
     .locator('.atree-node').evaluate((el) => getComputedStyle(el).boxShadow)
   assert(nodeRing !== 'none', `连线上的节点标记有描边/填充（实际 ${nodeRing.slice(0, 40)}）`)
+  const agentRing = await page.locator('.agent-tree .atree-row', { hasText: '文档校对' }).first()
+    .locator('.atree-elbow .activity-ring')
+    .evaluate((el) => ({ label: el.getAttribute('aria-label') || '', title: el.getAttribute('title') || '' }))
+  assert(agentRing.label.length > 0 && agentRing.title.length > 0,
+    `运行中的子智能体在连线上显示活动环（带活动 tooltip，实际「${agentRing.label}」）`)
 
   // 选中最上面的 vs 最下面的根级节点 → 后者线更长（用户明确要的效果）
   const lenOf = async (label) => {
@@ -400,7 +454,7 @@ async function main() {
     const m = await measurePath()
     return m ? m.len : -1
   }
-  const lenTop = await lenOf('bash')          // 根层最上
+  const lenTop = await lenOf('bash sleep 30')   // 根层最上
   const lenBottom = await lenOf('auth 审查')  // 根层最下（最早派发）
   assert(lenTop > 0 && lenBottom > lenTop + 10,
     `选中的越靠下，连线越长（最上 ${lenTop}px / 最下 ${lenBottom}px）`)
@@ -698,7 +752,8 @@ async function main() {
   }))
   assert(scopeBar.scope === 'subagent', `运行条作用域 = subagent（实际 ${scopeBar.scope}）`)
   assert(scopeBar.task === 'task-1', `运行条锚定当前子智能体（实际 ${scopeBar.task}）`)
-  assert(/智能体运行中/.test(scopeBar.text), '运行条文案仍在（不是把整条藏掉）')
+  assert(/思考中|运行|读取|编辑|等待|智能体运行中/.test(scopeBar.text),
+    `运行条文案仍在（显示当前活动，不是把整条藏掉；实际「${scopeBar.text.trim()}」）`)
   await page.evaluate(() => {
     const st = window.__store.getState()
     window.__stopCalls = { main: 0, tasks: [] }

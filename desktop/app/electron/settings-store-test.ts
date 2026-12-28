@@ -327,6 +327,17 @@ test('settings:set 未知键（顶层/嵌套/provider 字段）一律拒绝，�
   }
 })
 
+test('settings:set 会话密度接受 minimal / concise / detailed，其它值拒绝', () => {
+  for (const d of ['minimal', 'concise', 'detailed']) {
+    const r = applySettingsPatch(v2(), { narrative_density: d })
+    assert.equal(r.ok, true)
+    if (r.ok) assert.equal(r.raw.narrative_density, d)
+  }
+  const bad = applySettingsPatch(v2(), { narrative_density: 'ultra' })
+  assert.equal(bad.ok, false)
+  if (!bad.ok) assert.match(bad.error, /invalid settings value narrative_density/)
+})
+
 test('settings:set 放行 features.surfaceTools（默认不写；开关只写用户显式的值）', () => {
   const raw = v2()
   const r = applySettingsPatch(raw, { features: { surfaceTools: true } })

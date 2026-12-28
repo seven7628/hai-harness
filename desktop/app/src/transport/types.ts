@@ -339,7 +339,7 @@ export interface AppSettings {
   browser_engine?: 'mcp' | 'ego'
   // 注：会话页皮肤只有 runtime 一套（2026-11 移除 current/v3 选择项），故无 narrative_skin
   // 字段；旧 settings.json / 老 bridge 若还带着它，按未知字段忽略（不报错、不回写）。
-  narrative_density?: 'concise' | 'detailed'
+  narrative_density?: 'minimal' | 'concise' | 'detailed'
   provider: {
     active: string // 当前活跃 provider id
     deepseek: ProviderCfg

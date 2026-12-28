@@ -237,13 +237,24 @@ try {
   //（不是禁用、不是只剩一项）—— 用户不该再看到这个选择项。
   assert(!inAppearance.includes('会话页样式'),
     `「会话页样式」整行已删除（实得：${inAppearance.join(' / ')}）`)
-  await page.click('.settings-nav-item:has-text("通用设置")')
+  // 2026-12：会话密度新增「极简」档（工作时也收成一行，点开才是简洁档）
+  const densityRow = page.locator('.set-row', { hasText: '会话密度' }).first()
+  const densityLabels = (await densityRow.locator('.seg button').allTextContents()).map((x) => x.trim())
+  assert(densityLabels.join(' / ') === '极简 / 简洁 / 详细',
+    `会话密度三档：极简 / 简洁 / 详细（实得：${densityLabels.join(' / ')}）`)
+  await densityRow.locator('.seg button', { hasText: '极简' }).click()
+  await sleep(150)
+  const curDensity = (await densityRow.locator('.seg button.cur').textContent())?.trim()
+  assert(curDensity === '极简', `点「极简」即选中（实得 ${curDensity}）`)
+  await densityRow.locator('.seg button', { hasText: '简洁' }).click()
+  await sleep(150)
+  await page.click('.settings-nav-item:has-text("通用")')
   await page.waitForSelector('.set-row', { timeout: 10000 })
   await sleep(200)
   await page.screenshot({ path: path.join(SHOTS, 'general-tab.png'), fullPage: true })
   const inGeneral = await rowLabels()
   assert(!inGeneral.includes('主题') && !inGeneral.includes('会话页样式'),
-    `「通用设置」里已移除主题/会话页样式（实得：${inGeneral.join(' / ')}）`)
+    `「通用」里已移除主题/会话页样式（实得：${inGeneral.join(' / ')}）`)
   await page.click('.settings-nav-item:has-text("外观")')
   await page.waitForSelector('.ct-grid', { timeout: 10000 })
 

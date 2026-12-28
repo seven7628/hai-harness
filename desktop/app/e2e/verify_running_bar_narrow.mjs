@@ -6,13 +6,13 @@
 // 「工作中 + 时长」，知道还在跑即可。
 //
 // 修法是容器查询（.composer-strip 是查询容器，按**这一行自身宽度**判，不按窗口宽度）：
-//   · ≤520px：运行条换短档 —— 去掉 logo，只留呼吸点 +「工作中」+ 时长；
+//   · ≤520px：运行条换短档 —— 保留活动环（状态 + 字形）+ 短活动名（如「思考」）+ 时长；
 //   · ≤400px：待办页签的格子让位（3/8 的数字还在）。
 //
 // 本脚本判的是**真渲染**，不是「CSS 里写了 @container」：
 //   ① 任何宽度下运行条都只有**一行**（文字行盒 = 1，且各块竖直中心对齐 = 没被挤到第二行）；
 //   ② 任何宽度下这一行都不横向溢出（scrollWidth ≤ clientWidth + 1）；
-//   ③ 宽档显示「智能体运行中」、窄档显示「工作中」，时长始终在（阈值两侧各测一次）；
+//   ③ 宽档显示完整活动文案、窄档显示短活动名，活动环在所有宽度都在，时长始终在（阈值两侧各测一次）；
 //   ④ 待办页签同样只有一行，且 ≤400px 时格子隐藏、数字仍在；
 //   ⑤ 容器查询没碰坏展开的待办卡片（左右各缩 20px、下沿钻进输入框 14px）；
 //   ⑥ 桌面正在被操作时窄档说「操作桌面」（安全相关信号不降级成泛泛的「工作中」）。
@@ -133,7 +133,7 @@ const MEASURE = () => {
   const full = document.querySelector('.agent-running-label-full')
   const short = document.querySelector('.agent-running-label-short')
   const ms = document.querySelector('.agent-running-ms')
-  const logo = document.querySelector('.agent-running-logo')
+  const ring = document.querySelector('.agent-running-bar .activity-ring')
   const tab = document.querySelector('.todo-hd')
   const segs = document.querySelector('.todo-hd .todo-segs')
   const count = document.querySelector('.todo-hd .todo-count')
@@ -148,6 +148,14 @@ const MEASURE = () => {
   }
 
   const box = (el) => { if (!el) return null; const b = el.getBoundingClientRect(); return { w: Math.round(b.width), h: Math.round(b.height) } }
+  // 环的几何中心 vs 文字行盒中心：中文/数字的可见墨迹在行盒里偏上约 1px，
+  // 所以 CSS 给环抬了 1px（见 index.css .agent-running-bar > .activity-ring）。
+  // 这里量这个偏移，防止误删后「DOM 中心对齐但看起来图标偏低」回归。
+  const ringY = ring ? (() => {
+    const rb = ring.getBoundingClientRect()
+    const lb = label?.getBoundingClientRect()
+    return lb ? Math.round((rb.top + rb.height / 2 - (lb.top + lb.height / 2)) * 10) / 10 : null
+  })() : null
   // 一行 = 所有子项的**竖直中心**对齐（align-items:center：字与点高度不同，中心一致）；
   // 被挤到第二行时中心会分成两组，差值 ≥ 行高。返回差值（px）。
   const spread = (el) => {
@@ -164,9 +172,12 @@ const MEASURE = () => {
     barLines: lines(label),
     barSpread: spread(bar),
     fullShown: shown(full),
+    fullText: shown(full) ? full.textContent : '',
     shortShown: shown(short),
     shortText: shown(short) ? short.textContent : '',
-    logoShown: shown(logo),
+    ringShown: shown(ring),
+    ringBox: box(ring),
+    ringOffsetY: ringY,
     ms: ms ? ms.textContent : '',
     msShown: shown(ms),
     tabBox: box(tab),
@@ -202,8 +213,8 @@ async function main() {
     seen.push({ w, ...m })
     await page.screenshot({ path: path.join(SHOTS, `strip-${w}.png`), clip: { x: 0, y: 0, width: 900, height: 260 } })
     console.log(`  ${String(w).padStart(3)}px → strip ${String(m.stripW).padStart(3)} · bar ${m.barBox?.w}x${m.barBox?.h} lines=${m.barLines}`
-      + ` full=${m.fullShown ? 'Y' : 'n'} short=${m.shortShown ? 'Y' : 'n'} logo=${m.logoShown ? 'Y' : 'n'} ms="${m.ms}"`
-      + ` · tab ${m.tabBox?.w}x${m.tabBox?.h} segs=${m.segsShown ? 'Y' : 'n'} count="${m.count}" overflow=${m.rowOverflow}`)
+      + ` full=${m.fullShown ? 'Y' : 'n'} short=${m.shortShown ? 'Y' : 'n'} ring=${m.ringShown ? `${m.ringBox?.w}x${m.ringBox?.h}` : 'n'} ms="${m.ms}"`
+      + ` ringΔy=${m.ringOffsetY} · tab ${m.tabBox?.w}x${m.tabBox?.h} segs=${m.segsShown ? 'Y' : 'n'} count="${m.count}" overflow=${m.rowOverflow}`)
   }
   if (REPORT) { await browser.close(); console.log('[report] 只截图，未判定'); return }
 
@@ -211,19 +222,23 @@ async function main() {
   for (const m of seen) {
     assert(m.barLines === 1, `${m.w}px：运行条只有一行（文字行盒=${m.barLines}，竖排会 >1）`)
     assert(m.barSpread <= 2, `${m.w}px：运行条各块同一行（中心差 ${m.barSpread}px）`)
+    assert(m.ringOffsetY != null && m.ringOffsetY <= -0.5 && m.ringOffsetY >= -1.6,
+      `${m.w}px：活动环按墨迹中心与文字对齐（环中心相对行盒中心 ${m.ringOffsetY}px，应约 -1px）`)
     assert(m.barBox.h <= 24, `${m.w}px：运行条高度是一行（${m.barBox.h}px）`)
     assert(m.tabSpread <= 2 && m.tabBox.h === 26, `${m.w}px：待办页签一行 26px（${m.tabBox.h}px / 中心差 ${m.tabSpread}px）`)
     assert(m.tabOverflow <= 1, `${m.w}px：页签内容不横向溢出（${m.tabOverflow}px）`)
     assert(m.rowOverflow <= 1, `${m.w}px：这一行不横向溢出（scrollWidth-clientWidth=${m.rowOverflow}）`)
     assert(m.msShown && /^\d+m?\d*s$/.test(m.ms.trim()), `${m.w}px：时长始终在（"${m.ms}"）`)
   }
-  // ② 宽档：完整说法 + logo 都在；窄档：短档 + 无 logo
+  // ② 宽档：完整活动文案 + 活动环；窄档：短活动名，环仍在（不再有 logo）
   const wide = seen.find((m) => m.stripW > 520)
   const narrow = seen.find((m) => m.stripW <= 520)
-  assert(wide && wide.fullShown && !wide.shortShown, `strip ${wide?.stripW}px：宽档说的是「智能体运行中」`)
-  assert(wide && wide.logoShown, `strip ${wide?.stripW}px：宽档保留 logo`)
-  assert(narrow && narrow.shortShown && !narrow.fullShown, `strip ${narrow?.stripW}px：窄档说的是「工作中」`)
-  assert(narrow && !narrow.logoShown, `strip ${narrow?.stripW}px：窄档让出 logo`)
+  assert(wide && wide.fullShown && !wide.shortShown, `strip ${wide?.stripW}px：宽档说的是完整活动（「${wide?.fullText}」）`)
+  assert(wide && wide.ringShown && wide.ringBox?.w === 16 && wide.ringBox?.h === 16,
+    `strip ${wide?.stripW}px：宽档有 16px 活动环（实际 ${wide?.ringBox?.w}x${wide?.ringBox?.h}）`)
+  assert(narrow && narrow.shortShown && !narrow.fullShown, `strip ${narrow?.stripW}px：窄档说的是短活动名（「${narrow?.shortText}」）`)
+  assert(narrow && narrow.ringShown && narrow.ringBox?.w === 16 && narrow.ringBox?.h === 16,
+    `strip ${narrow?.stripW}px：窄档仍保留活动环（实际 ${narrow?.ringBox?.w}x${narrow?.ringBox?.h}）`)
   // ③ 阈值两侧各测一次（不是「宽窄各撞对一次」）
   const justWide = seen.find((m) => m.stripW === 522)
   const justNarrow = seen.find((m) => m.stripW === 520)

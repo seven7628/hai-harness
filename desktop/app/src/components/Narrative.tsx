@@ -220,6 +220,36 @@ function fenceHintOf(b: MsgBlock): 0 | 1 | 2 {
   return hint
 }
 
+/** 滚动锚点：挑一个视口里可见、且前插历史时节点身份稳定的块（优先 .msg.user）。
+ *  前插后用它自己的几何位移做补偿，比 scrollHeight 差值精确 —— 差值会混入
+ *  边距折叠/底部流式增长/异步撑高，实测会偏十几像素（用户 2026-12 报障）。 */
+function visibleScrollAnchor(root: HTMLElement): { el: Element; top: number } | null {
+  const r = root.getBoundingClientRect()
+  const xs = [r.left + r.width * 0.5, r.left + Math.min(r.width - 24, Math.max(16, r.width * 0.3))]
+  const ys = [r.top + Math.min(96, r.height * 0.25), r.top + r.height * 0.45, r.top + r.height * 0.65]
+  for (const y of ys) {
+    if (y <= r.top + 2 || y >= r.bottom - 2) continue
+    for (const x of xs) {
+      for (const node of document.elementsFromPoint(x, y)) {
+        if (!(node instanceof Element) || !root.contains(node)) continue
+        const user = node.closest('.msg.user')
+        if (user && root.contains(user)) return { el: user, top: user.getBoundingClientRect().top }
+        const turn = node.closest('.rt-turn')
+        if (turn && root.contains(turn)) return { el: turn, top: turn.getBoundingClientRect().top }
+      }
+    }
+  }
+  // 点在间隙上 / 命中测试落空：退回第一个与视口相交的直接子元素。
+  for (const child of Array.from(root.children)) {
+    if (child.classList.contains('narrative-anchor') || child.classList.contains('narrative-jump-wrap')) continue
+    const cr = child.getBoundingClientRect()
+    if (cr.height <= 0 || cr.bottom <= r.top) continue
+    if (cr.top >= r.bottom) break
+    return { el: child, top: cr.top }
+  }
+  return null
+}
+
 export default function Narrative({ viewSid, source, header, footer, density: densityProp, runState, sourceKey, widgetInteractive: widgetInteractiveProp }: {
   viewSid?: string
   source?: NarrativeSource
@@ -229,10 +259,11 @@ export default function Narrative({ viewSid, source, header, footer, density: de
   /** 末行插槽（宿主追加额外行：子会话的任务级错误）。结果不再用它重复渲染 ——
    *  结果就是转录最后一条 assistant 正文。 */
   footer?: ReactNode
-  /** 详细 / 简洁。详细 = 旧观感（工作块全展开、无折叠行）；简洁 = 一轮的工作
-   *  收进一行，跑着的时候敞开、跑完收起，点开读全过程。缺省读设置（默认简洁 ——
+  /** 极简 / 简洁 / 详细。详细 = 旧观感（工作块全展开、无折叠行）；简洁 = 一轮的工作
+   *  收进一行，跑着的时候敞开、跑完收起，点开读全过程；极简 = 工作时也默认收起，
+   *  只留一行 Working + 活动指示器，点开即简洁档。缺省读设置（默认简洁 ——
    *  v2 画布的默认档就是 concise，移植过来的东西不该以另一副样子出现）。 */
-  density?: 'concise' | 'detailed'
+  density?: 'minimal' | 'concise' | 'detailed'
   /** 这段转录**自己的**运行态（子会话页 / 任务卡内的子转录）。缺省 = 读主会话视图的
    *  AgentEnd 结算位与顶层 run 节点 —— 子 agent 在跑不能拿主 agent 的结算位代表。 */
   runState?: { live: boolean; startedAt?: number; runId?: string }
@@ -320,7 +351,8 @@ export default function Narrative({ viewSid, source, header, footer, density: de
   // 产出卡的动作：预览 = 用户在文件栏点它的同一条路；Finder = workspace + 相对路径
   const openFile = useAppStore((s) => s.openFile)
   const workspace = useAppStore((s) => s.workspace)
-  // 简洁档下点开过的轮：展开是这一轮自己的状态，不是全局设置
+  // 折叠档（简洁 / 极简）下点开过的轮：展开是这一轮自己的状态，不是全局设置。
+  // 极简档的 live 头也走这里（默认收起，点开才是简洁档的 LivePanel 展开态）。
   const [openTurns, setOpenTurns] = useState<Record<string, boolean>>({})
   // live 盒「加载更早」的展开页数：按 turn/run 键记，切转录时清零（见下）。
   const [liveMore, setLiveMore] = useState<{ key: string; pages: Record<string, number> }>({ key: '', pages: {} })
@@ -559,8 +591,31 @@ export default function Narrative({ viewSid, source, header, footer, density: de
   }, [reveal.key, revealing])
   const storeLoadOlder = useAppStore((s) => s.loadOlderBlocks)
   const sourceLoadOlder = source?.onLoadOlder
+  // 首块 id：onLoadOlder 的依赖不跟每个流式 chunk 走（blocks 身份每 chunk 都换），
+  // 用 ref 取当次渲染的首块 id。
+  const firstIDRef = useRef(blocks.length ? blocks[0].id : 0)
+  firstIDRef.current = blocks.length ? blocks[0].id : 0
   const onLoadOlder = useCallback(() => {
     if (olderLoading) return
+    // 请求发出前钉住当前视口的参考节点（滚动事件也会刷新；这里兜底「一直停在
+    // 顶部直接点按钮」/ 之前从未滚过的情况）。
+    const el = ref.current
+    if (el) {
+      const a = anchorRef2.current
+      if (a && a.el && a.el.isConnected) {
+        a.elTop = a.el.getBoundingClientRect().top
+      } else {
+        const picked = visibleScrollAnchor(el)
+        if (a) {
+          if (picked) { a.el = picked.el; a.elTop = picked.top }
+        } else if (picked) {
+          anchorRef2.current = {
+            height: el.scrollHeight, top: el.scrollTop, firstID: firstIDRef.current,
+            el: picked.el, elTop: picked.top,
+          }
+        }
+      }
+    }
     if (sourceLoadOlder) sourceLoadOlder()
     else storeLoadOlder(viewSid)
   }, [olderLoading, sourceLoadOlder, storeLoadOlder, viewSid])
@@ -568,7 +623,9 @@ export default function Narrative({ viewSid, source, header, footer, density: de
   // —— 滚动锚定补偿（仅在「前插历史」时保持视觉位置）——
   //
   // 从顶部前插 N 个块会让 scrollHeight 变大、原有内容整体下移，用户正在读的
-  // 那一行会跳走。补偿方式：按高度差把 scrollTop 推回去。
+  // 那一行会跳走。阅读态（data-away）下先交给浏览器原生 scroll anchoring；同时
+  // 记下视口里的参考节点做几何补偿兜底（像素级，避免 scrollHeight 差值混入边距折叠 /
+  // content-visibility 估算 / 底部流式增长 —— 2026-12 报障「无法精确定位」）。
   //
   // ## 为什么必须区分「前插」与「追加」（2026-10-21 修 bug）
   //
@@ -583,10 +640,41 @@ export default function Narrative({ viewSid, source, header, footer, density: de
   //     （用户正在上方阅读，底部增长不该影响他的位置）。
   //
   // 用 id 而不是 length 判断：id 单调递增，且分页返回的历史块 id 必然更小。
-  const anchorRef2 = useRef<{ height: number; top: number; firstID: number } | null>(null)
+  const anchorRef2 = useRef<{
+    height: number
+    top: number
+    firstID: number
+    /** 视口里的参考节点（优先 .msg.user，key=b.id，前插不会重挂）。 */
+    el?: Element
+    /** 参考节点上一次观测到的视口 top（前插前）。 */
+    elTop?: number
+  } | null>(null)
+  const anchorKeyRef = useRef(transcriptKey)
+  const refreshAnchor = (el: HTMLElement, base: { height: number; top: number; firstID: number }) => {
+    const cur = anchorRef2.current
+    const rootRect = el.getBoundingClientRect()
+    let existing = cur?.el && cur.el.isConnected ? cur.el : undefined
+    // 参考节点已经滚出视口：换成当前视口顶部的块。锚一个离屏很远的节点时，
+    // 它与视口之间若因 content-visibility / 异步渲染发生高度变化，视口就会漂移。
+    if (existing) {
+      const er = existing.getBoundingClientRect()
+      if (er.bottom <= rootRect.top || er.top >= rootRect.bottom) existing = undefined
+    }
+    const picked = existing ? undefined : visibleScrollAnchor(el)
+    const target = existing ?? picked?.el
+    anchorRef2.current = {
+      ...base,
+      ...(target ? { el: target, elTop: target.getBoundingClientRect().top } : {}),
+    }
+  }
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
+    // 换转录（root key 变化 ⇒ 新 DOM）：旧锚点属于上一段内容，必须作废。
+    if (anchorKeyRef.current !== transcriptKey) {
+      anchorKeyRef.current = transcriptKey
+      anchorRef2.current = null
+    }
     const prev = anchorRef2.current
     const firstID = blocks.length ? blocks[0].id : 0
     // ── 跟随态：**绘制前**钉到底部 ──────────────────────────────────────
@@ -609,33 +697,59 @@ export default function Narrative({ viewSid, source, header, footer, density: de
         expectedTopRef.current = el.scrollTop
         lastTopRef.current = el.scrollTop
       }
+      // 贴底跟随期间不需要参考节点（否则每个流式 chunk 都要做一次命中测试）；
+      // 用户离开底部时 onScroll 会重新挑当前视口里的块。
       anchorRef2.current = { height: el.scrollHeight, top: el.scrollTop, firstID }
       return
     }
+    // 补偿必须基于**此刻**的 scrollTop：用户上滑读到半途（距上次 blocks 变化
+    // 可能已经滚了很远 / 很久）后才触发「加载更早」；旧实现用 prev.top（上一次
+    // blocks 变化时记的、往往还是贴底时的位置）+ grew，历史一到就把视图甩回
+    // 底部（2026-12 报障：上滑看历史，加载更早后定位错、找不到正在读的内容）。
+    // 阅读态的原生 scroll anchoring 可能在这次布局里已经调好 scrollTop，
+    // 此时参考节点 delta≈0，不会重复补偿。
+    const topBefore = el.scrollTop
+    const heightNow = el.scrollHeight
     if (!prev) {
-      anchorRef2.current = { height: el.scrollHeight, top: el.scrollTop, firstID }
+      refreshAnchor(el, { height: heightNow, top: topBefore, firstID })
       return
     }
     // 前插的判据：首块 id 变小了（有更早的块插到了前面）。
     // 只是追加（首块 id 不变）→ 什么都不做。
     const prepended = firstID > 0 && prev.firstID > 0 && firstID < prev.firstID
     if (!prepended) {
-      anchorRef2.current = { height: el.scrollHeight, top: el.scrollTop, firstID }
+      refreshAnchor(el, { height: heightNow, top: topBefore, firstID })
       return
     }
-    const grew = el.scrollHeight - prev.height
-    anchorRef2.current = { height: el.scrollHeight, top: el.scrollTop, firstID }
-    // 贴底时由校准循环接管（前插后仍应贴底）；用户在上方阅读时才补偿。
-    if (stickRef.current) return
-    if (grew > 0) {
-      el.scrollTop = prev.top + grew
+    // 前插补偿：优先用**参考节点自己的位移**（几何精确，不受下方边距/流式增长
+    // 影响）；参考节点被重挂/丢失时退回 scrollHeight 差值。
+    const anchorEl = prev.el && prev.el.isConnected ? prev.el : undefined
+    const hasAnchorGeometry = !!anchorEl && prev.elTop != null
+    // 原生 scroll anchoring（.narrative[data-away]）在阅读态下开启：它通常已经在
+    // 布局阶段把 scrollTop 调好了 —— 此时参考节点已回到原位（delta≈0），下面的
+    // 手写补偿不会重复加。只有参考节点仍在错位（浏览器没锚 / 锚被抑制）才兜底。
+    const nativeAnchored = el.getAttribute('data-away') === '1'
+    const delta = hasAnchorGeometry
+      ? anchorEl!.getBoundingClientRect().top - prev.elTop!
+      : heightNow - prev.height
+    const shouldCompensate = hasAnchorGeometry ? Math.abs(delta) > 0.5 : delta > 0.5
+    if ((!nativeAnchored || hasAnchorGeometry) && shouldCompensate) {
+      const floor = Math.max(0, el.scrollHeight - el.clientHeight)
+      el.scrollTop = Math.min(floor, Math.max(0, topBefore + delta))
+      // 二次校准：补偿写入可能被浏览器取整/钳制，锚点差多少补多少。
+      if (hasAnchorGeometry) {
+        const residual = anchorEl!.getBoundingClientRect().top - prev.elTop!
+        if (Math.abs(residual) > 0.5) el.scrollTop = Math.min(floor, Math.max(0, el.scrollTop + residual))
+      }
       // tick 的「外部改动」判据只认「tick 自己写过什么」。这里是补偿写入，
       // 不同步基准会让下一帧把它误判成用户上滑而关掉跟随。
       expectedTopRef.current = el.scrollTop
       lastTopRef.current = el.scrollTop
     }
+    // 记录**补偿后**的位置：连续多页前插时，下一页必须从补偿后的位置继续算。
+    refreshAnchor(el, { height: heightNow, top: el.scrollTop, firstID })
     // revealStart：铺开每推进一批都会改变可见范围，必须在绘制前重新钉底
-  }, [blocks, revealStart])
+  }, [blocks, revealStart, transcriptKey])
 
   // —— 滚动到顶部自动加载（你要求的「滚动加载」）——
   //
@@ -659,9 +773,6 @@ export default function Narrative({ viewSid, source, header, footer, density: de
       if (!hasMore || olderLoading || olderError) return
       if (!moreCursor) return
       if (el.scrollTop > TOP_THRESHOLD) return
-      // 不需要在这里手工记锚点：补偿 effect 自己在每次 blocks 变化时维护
-      // anchorRef2（它用首块 id 判断是否前插）。这里再写一次反而会写入
-      // 「还没前插」的状态，导致补偿时 grew 算错。
       onLoadOlder()
     }
     const onScroll = () => {
@@ -942,6 +1053,39 @@ export default function Narrative({ viewSid, source, header, footer, density: de
       const max = el.scrollHeight - el.clientHeight
       const prevMax = scrollMaxRef.current
       scrollMaxRef.current = max
+      // 滚动本身也刷新前插补偿的基准：用户上滑后到「加载更早」返回之间可能没有
+      // 任何 blocks 变化，旧实现用上一次 blocks 变化时的 prev.top 补偿，历史一到
+      // 就把视图甩回底部（2026-12 报障）。这里把 scrollTop / scrollHeight 与
+      // 参考节点一起刷新到滚动后的真实状态 —— 参考节点必须是**此刻视口里**的
+      // 块（不是上一次布局时的旧锚点），否则锚点与视口之间的高度变化会让
+      // 位置差出十几像素（2026-12 报障「无法精确定位」）。
+      const anchorNow = anchorRef2.current
+      if (anchorNow) {
+        anchorNow.height = max + el.clientHeight
+        anchorNow.top = top
+        if (stickRef.current) {
+          // 贴底跟随时不需要锚点（也避免每次钉底 scroll 都做命中测试）。
+          anchorNow.el = undefined
+          anchorNow.elTop = undefined
+        } else {
+          const rootRect = el.getBoundingClientRect()
+          let ael = anchorNow.el && anchorNow.el.isConnected ? anchorNow.el : undefined
+          let elTop: number | undefined
+          if (ael) {
+            const ar = ael.getBoundingClientRect()
+            if (ar.bottom > rootRect.top && ar.top < rootRect.bottom) elTop = ar.top
+            else ael = undefined
+          }
+          if (ael && elTop != null) {
+            anchorNow.el = ael
+            anchorNow.elTop = elTop
+          } else {
+            const picked = visibleScrollAnchor(el)
+            anchorNow.el = picked?.el
+            anchorNow.elTop = picked?.top
+          }
+        }
+      }
       // 方向兜底：scrollTop 变小 = 用户往上看更早的内容。
       //
       // 必须排除两种**非用户**的变小（2026-10-21，端到端实测踩到）：
@@ -1524,7 +1668,10 @@ export default function Narrative({ viewSid, source, header, footer, density: de
     const usage = turnUsage(turn, turnMetrics)
     const head = turnHead(turn)
     const turnStart = head.t0
-    const concise = density === 'concise'
+    // 折叠档 = 简洁与极简（两者共享同一套工作盒 / 分段 / 结论口径）；
+    // 极简只是把「运行中默认展开」翻成「运行中默认收起」。
+    const concise = density !== 'detailed'
+    const minimal = density === 'minimal'
     /* 这一轮还在不在跑 = **主 run 交卷了没有**（AgentEnd 是唯一折叠时刻）。
        AgentEnd 之后一律折叠：块上残留的 running（后台子 agent / 被 promote 的工具）
        属于任务自己的生命周期，不得把整轮重新拉回 Working。见 lib/turnSettle.ts。 */
@@ -1549,9 +1696,9 @@ export default function Narrative({ viewSid, source, header, footer, density: de
        （见下方 runs），上半段仍然保持折叠 —— 既有口径「同一个 turn 里第二个 run 起新
        盒子」不受影响。 */
     const live = rawLive && !(settleAt != null && settleAt === turn.items.length)
-    // 正在跑的这一轮默认敞开：折叠行的脸能说明它在动，但看不见它在做什么，
-    // 用户就没法判断它卡在哪。跑完再按用户的选择收起。
-    const open = !concise || (openTurns[turn.key] ?? live)
+    // 简洁档：正在跑的这一轮默认敞开（折叠行看不见它在做什么）；跑完收起。
+    // 极简档：跑不跑都先收起（一行 Working + 活动指示器），用户点开才是简洁档展开态。
+    const open = !concise || (openTurns[turn.key] ?? (minimal ? false : live))
     /* 盒子装什么、要不要画盒子：同一个事实源（workBody 非空 = 有东西可装）。
        之前「有没有工具」决定画不画盒子 —— async_task-only / system-only 的轮次
        workBody 有行却没有盒子，那些行就整轮消失。 */
@@ -1860,6 +2007,11 @@ export default function Narrative({ viewSid, source, header, footer, density: de
               const seg = segs[p.box]
               if (!seg) return null
               const segLive = seg.live
+              // 段键必须在 live / settled 两个分支间保持一致：极简档在跑时点开的
+              // LivePanel，交卷后要落成同一个 WorkBox 的展开态，不能弹回去。
+              const segKey = `${turn.key}#${p.box}`
+              const segOpen = openTurns[segKey] ?? false
+              const segToggle = () => setOpenTurns((m) => ({ ...m, [segKey]: !segOpen }))
               if (segLive) {
                 // 这一段自己的起点（首块的时间戳）—— 不是整轮的起点，否则第二个盒子的钟从 0 起涨
                 const first = seg.run.items[0]
@@ -1868,28 +2020,36 @@ export default function Narrative({ viewSid, source, header, footer, density: de
                   : first && 'ts' in first && typeof first.ts === 'number' ? first.ts : turnStart
                 const segWin = liveWindow(seg.items, livePageOf(seg.run.runId ?? seg.run.key))
                 return (
-                  <LivePanel key={seg.run.key} items={seg.items} tail={segWin.shown[segWin.shown.length - 1]} startedAt={startedAt ?? runStartedAt} waiting={waiting}>
-                    <div className="rt-turn-in">
-                      {segWin.hidden > 0 ? (
-                        <button type="button" className="rt-work-more" onClick={() => bumpLivePage(seg.run.runId ?? seg.run.key)}>
-                          {t('agent.liveOlderN').replace('{n}', String(segWin.hidden))}
-                        </button>
-                      ) : null}
-                      {groupRounds(segWin.shown)}
-                    </div>
+                  <LivePanel
+                    key={seg.run.key}
+                    items={seg.items}
+                    tail={segWin.shown[segWin.shown.length - 1]}
+                    startedAt={startedAt ?? runStartedAt}
+                    waiting={waiting}
+                    open={minimal ? segOpen : undefined}
+                    onToggle={minimal ? segToggle : undefined}
+                  >
+                    {minimal && !segOpen ? null : (
+                      <div className="rt-turn-in">
+                        {segWin.hidden > 0 ? (
+                          <button type="button" className="rt-work-more" onClick={() => bumpLivePage(seg.run.runId ?? seg.run.key)}>
+                            {t('agent.liveOlderN').replace('{n}', String(segWin.hidden))}
+                          </button>
+                        ) : null}
+                        {groupRounds(segWin.shown)}
+                      </div>
+                    )}
                   </LivePanel>
                 )
               }
               const rows = groupRounds(seg.items)
-              const segKey = `${turn.key}#${p.box}`
-              const segOpen = openTurns[segKey] ?? false
               return (
                 <WorkBox
                   key={seg.run.key}
                   stats={seg.stats}
                   running={false}
                   open={segOpen}
-                  onToggle={() => setOpenTurns((m) => ({ ...m, [segKey]: !segOpen }))}
+                  onToggle={segToggle}
                 >
                   {rows.length ? rows : null}
                 </WorkBox>
@@ -1904,15 +2064,24 @@ export default function Narrative({ viewSid, source, header, footer, density: de
              内容取 liveBox（工作行 + 正在写的正文），不是 turn.items —— 记录（信号/回执）
              属于时间线，已经在外面渲染过，再塞进面板就是同一行画两遍。
              只渲染尾部一页，更早的按页补：盒子只有 46vh，几百行离屏内容没有收益。 */
-          <LivePanel items={liveBox} tail={liveWin.shown[liveWin.shown.length - 1]} startedAt={runStartedAt ?? turnStart} waiting={waiting}>
-            <div className="rt-turn-in">
-              {liveWin.hidden > 0 ? (
-                <button type="button" className="rt-work-more" onClick={() => bumpLivePage(turn.key)}>
-                  {t('agent.liveOlderN').replace('{n}', String(liveWin.hidden))}
-                </button>
-              ) : null}
-              {groupRounds(liveWin.shown)}
-            </div>
+          <LivePanel
+            items={liveBox}
+            tail={liveWin.shown[liveWin.shown.length - 1]}
+            startedAt={runStartedAt ?? turnStart}
+            waiting={waiting}
+            open={minimal ? open : undefined}
+            onToggle={minimal ? () => setOpenTurns((m) => ({ ...m, [turn.key]: !open })) : undefined}
+          >
+            {minimal && !open ? null : (
+              <div className="rt-turn-in">
+                {liveWin.hidden > 0 ? (
+                  <button type="button" className="rt-work-more" onClick={() => bumpLivePage(turn.key)}>
+                    {t('agent.liveOlderN').replace('{n}', String(liveWin.hidden))}
+                  </button>
+                ) : null}
+                {groupRounds(liveWin.shown)}
+              </div>
+            )}
           </LivePanel>
         ) : hookHead ? (
           /* 只有头：SessionStart / UserPromptSubmit 在第一次 LLM 调用之前跑。没有工作
@@ -1975,6 +2144,9 @@ export default function Narrative({ viewSid, source, header, footer, density: de
       className={`narrative${animOn ? ' narrative-enter' : ''}${crossFade ? ' is-crossfade' : ''}`}
       // 选区右键（引用/复制）的作用域标记：SelectionMenu 只接管这里面的右键。
       data-quote-scope="narrative"
+      // 离开底部阅读历史时启用浏览器原生 scroll anchoring（CSS .narrative[data-away]）：
+      // 前插历史 / content-visibility 高度从估算变实测时，浏览器自己保持视口锚点稳定。
+      data-away={away ? '1' : undefined}
       // ## 为什么这里**没有** key（2026-10-21 修 bug）
       //
       // 上一版把 enterAnimAt 放进 key 来「重播渐入动画」：

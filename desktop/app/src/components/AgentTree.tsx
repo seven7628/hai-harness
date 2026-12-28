@@ -3,6 +3,10 @@ import { useAppStore } from '../store/useAppStore'
 import type { RunNode } from '../store/useAppStore'
 import { agentTreeFromView, flattenVisible, collectTreeKeys, pathOfNode, pathKeyOf, subtreeSize, pageRoots, DEFAULT_ROOT_PAGE } from '../lib/agentTree'
 import type { AgentTreeNode } from '../lib/agentTree'
+import { activityTooltip, deriveScopeActivity } from '../lib/agentActivity'
+import type { ActivitySummary } from '../lib/agentActivity'
+import { summaryOfActivity, thinkingActivity } from './activityModel'
+import { ActivityRing } from './activity/ActivityRing'
 import { useT } from '../i18n'
 import { Bot, ChevronDown, Clock } from './icons'
 
@@ -40,6 +44,8 @@ export const AgentTree = memo(function AgentTree({
   const focused = useAppStore((s) => s.focusedAgent)
   // 折叠集合按**会话**记：切会话再回来，用户的折叠选择还在（纯 UI 偏好，不落盘）
   const sid = useAppStore((s) => s.activeSessionId) || ''
+  // 活动推导读活跃会话的完整视图（环的字形/状态来自同一份 SessionView；见 lib/agentActivity）。
+  const view = useAppStore((s) => (s.activeSessionId ? s.views[s.activeSessionId] : undefined))
   const [collapsed, setCollapsed] = useState<Record<string, Set<string>>>({})
   // 「加载更多」按会话记：切走再回来仍是展开态（与 collapsed 同一种纯 UI 偏好，不落盘）
   const [expandedAll, setExpandedAll] = useState<Record<string, boolean>>({})
@@ -74,6 +80,20 @@ export const AgentTree = memo(function AgentTree({
     [roots, showAll, focused?.nodeId],
   )
   const rows = useMemo(() => flattenVisible(paged.roots, mine), [paged, mine])
+  // 运行中的子智能体：连线上不画旧脉冲点，换 ActivityRing（环 = 状态，字形 = 正在做什么）。
+  // 只对可见的 running agent 行推导；视图里查不到该 run（被裁/旧数据）时合成「思考中」，
+  // 保证环仍会转 —— 不静默退回一个没有含义的圆点。
+  const activityByRow = useMemo(() => {
+    const out = new Map<string, ActivitySummary>()
+    for (const n of rows) {
+      if (n.kind !== 'agent') continue
+      if (n.status !== 'running' && n.status !== 'interrupting') continue
+      const runId = n.runId ?? n.id
+      const summary = deriveScopeActivity(view, runId) ?? summaryOfActivity(thinkingActivity(runId, n.startedAt))
+      out.set(n.id, summary)
+    }
+    return out
+  }, [rows, view])
   // —— 连线：静态骨架 + 选中链，都是量出几何后画的一条 SVG 折线 ——
   //
   // 为什么不用 CSS 伪元素逐行画（旧做法）：每行的 guide/elbow 只覆盖自己那一格，
@@ -96,9 +116,15 @@ export const AgentTree = memo(function AgentTree({
     }
     const box = el.getBoundingClientRect()
     const step = parseFloat(getComputedStyle(el).getPropertyValue('--atree-step')) || 14
-    // 第 d 层的连线列中心：前面有 d-1 个 guide 列，elbow 列宽 step-2。
-    // 子节点列与父节点这一列重合（子行比父行多一个 guide，正好补上这一步）。
-    const xOf = (depth: number) => (depth - 1) * step + step / 2
+    // 连线列中心**从真实 DOM 量**（elbow 的几何中心）：行内有 flex gap + 每层 guide，
+    // 按 step 公式推会在深层/改 gap 时偏几像素（旧实现第 2 层就偏 4px，连线穿过
+    // 活动环/节点标记的边缘而不是圆心）。量出来才能和图标横纵都对齐。
+    const xOfRow = (id: string): number | null => {
+      const elbow = rowRefs.current.get(id)?.querySelector('.atree-elbow') as HTMLElement | null
+      if (!elbow) return null
+      const r = elbow.getBoundingClientRect()
+      return r.left + r.width / 2 - box.left
+    }
     const yOf = (id: string) => {
       const r = rowRefs.current.get(id)?.getBoundingClientRect()
       return r ? r.top - box.top + r.height / 2 : null
@@ -110,15 +136,17 @@ export const AgentTree = memo(function AgentTree({
     const bones: string[] = []
     const rootRows = rows.filter((r) => r.depth === 1)
     const lastRootY = rootRows.length ? yOf(rootRows[rootRows.length - 1].id) : null
-    if (lastRootY != null) bones.push(`M ${xOf(1)} ${startY} L ${xOf(1)} ${lastRootY}`)
+    const rootX = rootRows.length ? xOfRow(rootRows[0].id) : null
+    if (lastRootY != null && rootX != null) bones.push(`M ${rootX} ${startY} L ${rootX} ${lastRootY}`)
     for (const r of rows) {
       if (!r.children.length) continue
       const kids = r.children.filter((c) => rowRefs.current.has(c.id))
       if (!kids.length) continue
       const a = yOf(r.id)
       const b = yOf(kids[kids.length - 1].id)
-      if (a == null || b == null) continue
-      bones.push(`M ${xOf(r.depth)} ${a} L ${xOf(r.depth)} ${b}`)
+      const x = xOfRow(r.id)
+      if (a == null || b == null || x == null) continue
+      bones.push(`M ${x} ${a} L ${x} ${b}`)
     }
 
     // 选中链：从会话行一路连到选中节点（选得越靠下，线越长）
@@ -127,8 +155,9 @@ export const AgentTree = memo(function AgentTree({
     const pts: Array<{ x: number; y: number }> = []
     for (const n of chain) {
       const y = yOf(n.id)
-      if (y == null) break // 祖先被折叠/分页挡住 → 没有可达的几何，别画半条线
-      pts.push({ x: xOf(n.depth), y })
+      const x = xOfRow(n.id)
+      if (y == null || x == null) break // 祖先被折叠/分页挡住 → 没有可达的几何，别画半条线
+      pts.push({ x, y })
     }
     if (pts.length === chain.length && pts.length > 0) {
       const r = Math.min(4, step / 3)
@@ -182,6 +211,7 @@ export const AgentTree = memo(function AgentTree({
         const isCollapsed = mine.has(key)
         const running = n.status === 'running' || n.status === 'interrupting'
         const st = statusMeta(n.status, t)
+        const activity = running && n.kind === 'agent' ? activityByRow.get(n.id) : undefined
         return (
           <div
             key={n.id}
@@ -206,9 +236,23 @@ export const AgentTree = memo(function AgentTree({
             ))}
             {/* 本层连线列：**节点标记画在这条线上**（参考设计的样子：一条贯通的细线 +
                 每行一个标记），而不是另起一列画状态点。标记自带一圈底色把线"打断"，
-                线与节点就融为一体了。 */}
-            <span className={`atree-elbow${n.last ? ' last' : ''}`} aria-hidden="true">
-              <span className={`atree-node st-${st.cls}${running ? ' running' : ''}`} />
+                线与节点就融为一体了。运行中的子智能体用活动环（环 = 状态、字形 = 在干嘛），
+                任务节点 / 非运行行仍用原来的状态点。 */}
+            <span
+              className={`atree-elbow${n.last ? ' last' : ''}`}
+              aria-hidden={activity ? undefined : true}
+            >
+              {activity ? (
+                <ActivityRing
+                  className="atree-activity"
+                  activity={activity.top}
+                  size={16}
+                  glyphSize={9}
+                  label={activityTooltip(activity.top, t, activity)}
+                />
+              ) : (
+                <span className={`atree-node st-${st.cls}${running ? ' running' : ''}`} />
+              )}
             </span>
             {n.kind === 'task' ? <Clock size={11} /> : <Bot size={11} />}
             <span className="atree-label">{n.label}</span>

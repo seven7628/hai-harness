@@ -161,6 +161,26 @@ Rules that keep the client coherent:
    `#hai-base` 设计系统基础 + 全量 token + 本地 Plex 字体（完整文档用 `#hai-doc` revert 保留
    作者画布）；加组件/改路由看 `visual-ui` 技能与 `agents/prompt`（常驻提示词**不再**写
    `render_ui`/`ui_catalog` 路由）。改这里先读该方案文档与 `10-protocol.md` §5。
+12. **Agent 活动指示器只有一套口径**（`desktop/app/src/lib/agentActivity.ts` +
+   `components/activity/ActivityRing|Glyph`）：左栏会话行 / SubAgent 树 / 输入框上沿运行条 /
+   LivePanel / Hub 单聊与群聊都从它取 `ActivitySummary.top`，同一套内联 SVG 字形（Lucide ISC +
+   Simple Icons CC0，字形统一 `--ink-2`，颜色只表达状态：运行靛蓝旋转 28% 弧 1.6s linear、等待
+   琥珀静态 72%、重试朱红旋转；`prefers-reduced-motion` 停转保留静态弧）。优先级固定为
+   **等你确认（审批 / 提问 / 沙箱放行）> 重试 > 命令（Bash/Python/Node）= 写/改文件 >
+   读取/检索/加载技能 > 其他工具 > 压缩上下文 > 输出中 > 思考中 > 子智能体占位**；同级取最早
+   `startedAt`，其余并发进 tooltip「+N」。新工具/状态先改 `classifyToolActivity` + 单测，不要在
+   组件里另写 if/else 猜工具名；selector 必须返回稳定值（不要每 chunk 新对象），否则整栏每
+   token 重渲染。
+13. **转录密度三档**（设置 → 外观 → 会话密度）：`minimal` 极简 / `concise` 简洁（默认）/
+   `detailed` 详细。极简与简洁共用同一套工作盒 / 分段 / 结论口径，唯一区别是运行中的盒子默认
+   收起：只留一行 `Working + 时钟 · 调用数 + 活动指示器`，点开头展开的正是简洁档的 LivePanel
+   （头是 `aria-expanded` 按钮 + FoldIcon）；交卷后同样落成 Worked 行、点开读全过程。不要给极简
+   另造一套渲染分支。
+14. **上滑读历史时保持阅读位置**（`Narrative` 的 `anchorRef2` + `.narrative[data-away]`）：离开
+   底部阅读时启用浏览器原生 scroll anchoring，并用视口内参考节点（优先 `.msg.user`）校准前插
+   历史。补偿必须基于**此刻**的 scrollTop / 参考节点几何，不能用上次 blocks 变化时的旧快照
+   （否则加载更早会跳回底部或漂十几像素）；贴底跟随态继续关掉原生锚定（防与钉底循环抖动），
+   底部追加新内容不能改 scrollTop。
 
 ## 4. Left rail: one information architecture
 
@@ -620,6 +640,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 价格编辑器（规则明细 / 1h 写入价口径） | `cd desktop/app && npm run test:price-rules && npm run e2e:price-rules` |
 | 会话成本展示口径（逐笔回落 / 失败轮记账 / 旧 record 迁移） | `go test ./desktop/bridge/ -run 'ShownCost\|ListCost\|Upstream' -count=1 && cd desktop/app && npm run test:store` |
 | 输入框上沿（运行状态 / 待办页签 / 窄档） | `cd desktop/app && npm run e2e:running-bar` |
+| 转录极简档 / 上滑加载历史的滚动锚定 | `cd desktop/app && npm run e2e:narrative-modes` |
 | 长正文折叠（用户输入 / 智能体回答 / 完整内容弹窗） | `cd desktop/app && npm run test:collapse && npm run e2e:user-blocks` |
 | 文件预览读取（产出卡相对路径 / 失败可见） | `cd desktop/app && npm run e2e:artifacts && npm run test:right-tabs && npm run e2e:md-file-modes && npm run e2e:csv` |
 | 图像输出（`image_gen` 文生图/图生图、媒体卡片状态与动作、Hub 媒体卡片） | `go test ./media/... -count=1 && go test ./tools/builtin/ -run 'ImageGen' -count=1 && go test ./agents/ -run 'Materialize' -count=1 && go test ./desktop/bridge/ -run 'Media\|ImportUser\|HubRunMedia' -count=1`, `cd desktop/app && npm run e2e:media-output && npm run test:media-protocol` |

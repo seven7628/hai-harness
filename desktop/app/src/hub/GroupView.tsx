@@ -49,6 +49,9 @@ import { withFileRefs } from './attachments'
 import AttachmentStrip from './AttachmentStrip'
 import HubInlineNeeds from './HubInlineNeeds'
 import HubInlineTodos from './HubInlineTodos'
+import HubActivityChip from './HubActivityChip'
+import GroupActivityStrip from './GroupActivityStrip'
+import { useGroupActivitySummary } from './useHubActivity'
 
 // 群组视图（P3a-08 → P3b-07）：群头（成员叠图）/ 自动对话状态条 / 时间线 /
 // 路由动作 / Chat|Run / 发言（@ 选择器）与派任务表单。
@@ -79,6 +82,8 @@ export default function GroupView({ group }: { group: HubGroup }) {
   const running = useHubStore((s) => s.running)
   const pendingIds = usePendingAgents()
   const stateOf = stateResolver({ running, pending: pendingIds })
+  // 群头/群行聚合活动：取成员里最高优先级的一条（等待审批 > 工具 > 思考…）。
+  const groupActivity = useGroupActivitySummary(group.id, group.members)
   const tasks = useHubStore((s) => s.tasks)
   const send = useHubStore((s) => s.sendGroup)
   const sendAssign = useHubStore((s) => s.sendGroupAssign)
@@ -477,6 +482,9 @@ export default function GroupView({ group }: { group: HubGroup }) {
           <div className="chat-title">
             <span className="name">{group.name}</span>
             {group.deleted ? <span className="agent-tag">已删除</span> : null}
+            {groupActivity ? (
+              <HubActivityChip summary={groupActivity} size={18} short detail={false} className="chat-activity-chip" />
+            ) : null}
           </div>
           <div
             className="chat-sub"
@@ -558,6 +566,9 @@ export default function GroupView({ group }: { group: HubGroup }) {
           ) : null}
         </div>
       </header>
+
+      {/* 成员活动条：谁在跑什么（等待审批 / 运行 Python / 思考中…），有人有活动才显示。 */}
+      <GroupActivityStrip groupId={group.id} members={members} names={agentNames} />
 
       {/* 状态条（P6-10）：本轮/本链/队列/pair 倒计时/投递账本 + 重置/停止门禁。
           放在 header 与消息区之间：状态是当前事实，滚动历史时不能跟着滚走。 */}

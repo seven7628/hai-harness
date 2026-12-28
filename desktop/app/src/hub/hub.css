@@ -3781,3 +3781,121 @@ button.hub-context-chip:focus-visible { outline: 2px solid var(--accent-border);
   padding: 6px 8px;
 }
 .hub-channel-form .sel { width: 100%; }
+/* ============ Hub 活动指示（DM / 群共用，口径见 lib/agentActivity.ts） ============
+   环 = 状态（运行靛蓝旋转 / 等用户琥珀静止 / 重试朱红旋转），字形 + 文字 = 正在做什么。
+   只在这里补 Hub 的布局/截断；环/字形的样式来自 index.css 的 .activity-ring*。 */
+.hub-activity-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  line-height: 1.2;
+  vertical-align: middle;
+}
+.hub-activity-chip-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.hub-activity-chip .hub-activity-label {
+  flex: none;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.hub-activity-chip .hub-activity-detail {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--ink-3);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 左栏行：沿用 .hub-preview 的位置（flex:1 占满 meta 行、time 仍右对齐）与既有 class 选择器。 */
+.hub-activity-chip.hub-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: clip;
+}
+.hub-activity-chip.hub-preview .hub-activity-chip-text {
+  flex: 1;
+  min-width: 0;
+}
+/* DM / 群头部：名字后跟当前活动；窄了先截活动文字，不撑破 chat-title。 */
+.hub-demo .chat-title { min-width: 0; }
+.hub-demo .chat-title .name { min-width: 0; flex: 0 1 auto; }
+.hub-demo .chat-title .hub-activity-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  padding-left: 2px;
+}
+.hub-demo .chat-title .hub-activity-chip .hub-activity-label { font-size: 12px; }
+.hub-demo .chat-title .hub-activity-chip .hub-activity-detail { font-size: 11.5px; }
+
+/* DM 时间线里「思考中 / 当前动作」那一行：环 + 文字，仍在两条分隔线之间。 */
+.hub-demo .hub-activity-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 72%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.hub-demo .hub-activity-line > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* GroupView 成员活动条：放在群头与 ConversationBar 之间；没人有活动时 :empty 隐藏。 */
+.group-activity-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 6px 28px;
+  border-bottom: 1px solid var(--ink-line);
+  background: color-mix(in srgb, var(--paper-2) 70%, transparent);
+}
+.group-activity-strip:empty { display: none; }
+.group-activity-member {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.group-activity-member .group-activity-name {
+  flex: none;
+  max-width: 9em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-3);
+  font-size: 11px;
+  font-weight: 600;
+}
+.group-activity-member .hub-activity-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.group-activity-member .hub-activity-label { font-size: 11.5px; }
+@media (max-width: 640px) {
+  .group-activity-strip { padding: 5px 12px; gap: 4px 10px; }
+  .group-activity-member { max-width: 100%; }
+  .hub-demo .hub-activity-line { max-width: 88%; }
+}

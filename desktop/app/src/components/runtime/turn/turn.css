@@ -28,7 +28,7 @@
   overflow: hidden;
 }
 
-.rt-turn[data-density='concise']:not([data-open]) > .rt-turn-body {
+.rt-turn:is([data-density='concise'], [data-density='minimal']):not([data-open]) > .rt-turn-body {
   grid-template-rows: 0fr;
 }
 

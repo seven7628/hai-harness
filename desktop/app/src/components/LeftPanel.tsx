@@ -12,6 +12,7 @@ import PluginAssetIcon from '../surfaces/PluginAssetIcon'
 import { isPluginAssetPath } from '../surfaces/pluginAsset'
 import { useT } from '../i18n'
 import { bridge } from '../lib/bridge'
+import { SessionActivitySlot } from './SessionActivitySlot'
 import './left-panel.css'
 
 /** 路径最后一段（产物会话行右侧的归属名；空/根路径给空串）。 */
@@ -100,9 +101,8 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
   const addWorkspace = useAppStore((s) => s.addWorkspace)
   const openNewFolder = useAppStore((s) => s.openNewFolder)
   const createSessionIn = useAppStore((s) => s.createSessionIn)
-  // 每会话是否在运行（是否忙）：store 事件级维护的 busy 会话 id 集合（agent/tool 起止时更新），
-  // 左栏运行点据此点亮。busySids 只在这些转移点变更 → 流式 chunk 不重渲左栏。
-  const busySids = useAppStore((s) => s.busySids)
+  // 运行态槽自己订阅 busySids + 活动键（SessionActivitySlot）：左栏不订阅 views，
+  // 流式 chunk 不会让整列重渲染。
   const pinnedWorkspaceCount = projects.filter((p) => p.pinned).length
   // 每个项目的展开状态（默认：活跃工作区展开）+ 每个工作区的「展示更多」。
   //
@@ -367,7 +367,7 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
                                         setActiveSession(s.id, p.path)
                                       }}
                                     >
-                                      <span className={`dot ${s.id === activeSessionId ? 'active' : busySids.has(s.id) ? 'running' : 'done'}`} />
+                                      <SessionActivitySlot sid={s.id} active={s.id === activeSessionId} />
                                       <span className="session-title">{title}</span>
                                       <button
                                         className="session-del"
@@ -427,7 +427,7 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
                         openArtifactSession(it.sessionId, it.root)
                       }}
                     >
-                      <span className={`dot ${active ? 'active' : 'done'}`} />
+                      <SessionActivitySlot sid={it.sessionId} active={active} />
                       <span className="session-title">{label}</span>
                       {it.project ? <span className="session-ws">{basenameOf(it.project)}</span> : null}
                     </div>
@@ -616,8 +616,8 @@ export default function LeftPanel({ collapsed }: { collapsed?: boolean }) {
                                   onDoubleClick={() => { setEditing({ path: p.path, sid: s.id }); setDraft(title) }}
                                   title={t('left.renameHint')}
                                 >
-                                  {/* 圆点：当前查看=accent 高亮；后台在跑=脉冲；空闲=绿 */}
-                                  <span className={`dot ${s.id === activeSessionId ? 'active' : busySids.has(s.id) ? 'running' : 'done'}`} />
+                                  {/* 状态槽：忙 = 活动环（说明在做什么）；空闲 = 圆点（当前查看 accent / 其余绿） */}
+                                  <SessionActivitySlot sid={s.id} active={s.id === activeSessionId} />
                                   {isEditing ? (
                                     <input
                                       className="rename-input"

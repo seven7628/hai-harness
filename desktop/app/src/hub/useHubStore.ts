@@ -15,6 +15,7 @@ import {
 } from './search'
 import { addHubAlert, alertFromEvent } from './alerts'
 import { applyHubDelta, dmScopeFromSession, dropDraftsForAgent, finalizeHubDraft, groupScopeFromSession, reconcileDraftsWithMessages, type HubMessageDelta, type HubStreamDraft } from './groupStream'
+import { applyHubActivityEvent, type HubActivityMap } from './hubActivity'
 import {
   isHubTargetActive, projectGroupMessage, projectGroupRead, projectTaskUpdate, shouldApplyDMInfo,
   shouldApplyGroupProgress,
@@ -138,6 +139,12 @@ interface HubState {
   rootRunId: string | null
   /** agent_id → 是否在跑（左栏状态环）。 */
   running: Record<string, boolean>
+  /**
+   * 每个 Hub 会话（hub.<agent>.dm / hub.<agent>.g.<group>）的 Agent 活动追踪。
+   * 纯归约见 hubActivity.ts：高频 chunk 复用原引用（不触发渲染），root agent_end /
+   * hub_agent_status idle/deleted 清理；不持久化。
+   */
+  hubActivity: HubActivityMap
   /** 每个 agent 未发送的草稿（切 surface 不丢）。 */
   drafts: Record<string, string>
   /** 每个群 composer 的草稿（与 drafts 同语义；重试成功后按正文比对清空）。 */
@@ -520,6 +527,7 @@ export const useHubStore = create<HubState>((set, get) => ({
   live: '',
   rootRunId: null,
   running: {},
+  hubActivity: {},
   drafts: {},
   groupDraftText: {},
   failedByCid: {},
@@ -1773,6 +1781,12 @@ export const useHubStore = create<HubState>((set, get) => ({
       target_agent_id?: string
       target_kind?: string
       group?: HubGroup
+      /** 嵌套工具调用（codemode 内部子调用）：不作独立活动。 */
+      parent_call_id?: string
+      /** LLM 失败/重试（llm_error）：will_retry 时才显示「重试中」。 */
+      will_retry?: boolean
+      attempt?: number
+      max_attempts?: number
       /** tool_run_end 的待办快照（属主 = 发出该调用的 run）。缺字段 = 无快照。 */
       todos?: unknown
     }
@@ -1797,6 +1811,16 @@ export const useHubStore = create<HubState>((set, get) => ({
         // 缺字段不能当空清单：那样每条普通工具都会把一张活的卡清空。
         get().applyTodoSnapshot(ev)
       }
+    }
+    // —— Hub 会话的 Agent 活动追踪（DM / 群共用，见 hubActivity.ts）——
+    // 必须在下面的 activeId/sid 闸门**之前**收：后台 DM/群的工具/思考也要更新左栏
+    // 与群成员条。Project 会话与非 Hub 会话由纯归约按 session_id 丢弃；没有可见变化
+    // 时归约返回同一个 map 引用（return s → Zustand 零通知，高频 chunk 不引起渲染）。
+    if (!isProjectSession(ev.session_id) && (ev.session_id || ev.event_type === 'hub_agent_status')) {
+      set((s) => {
+        const next = applyHubActivityEvent(s.hubActivity, ev)
+        return next === s.hubActivity ? s : { hubActivity: next }
+      })
     }
     const { activeId, sid } = get()
     const isRoot = (ev.parent_run_id ?? '') === '' && (ev.depth ?? 0) === 0

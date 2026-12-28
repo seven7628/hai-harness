@@ -27,6 +27,10 @@ import HubMedia from './HubMedia'
 import HubInlineNeeds from './HubInlineNeeds'
 import HubInlineTodos from './HubInlineTodos'
 import HubAttachments from './HubAttachments'
+import HubActivityChip from './HubActivityChip'
+import { useDmActivitySummary } from './useHubActivity'
+import { ActivityRing } from '../components/activity/ActivityRing'
+import { activityText, activityTooltip } from '../lib/agentActivity'
 import { useResolvedTheme } from '../lib/useTheme'
 import './hub.css'
 
@@ -183,6 +187,9 @@ export default function HubSurface() {
     [agents, activeId, profile],
   )
   const isRunning = activeId ? running[activeId] === true : false
+  // 当前 DM 的活动摘要（工具/思考/等待审批…）；running 为真但没有 tracker 时给兜底
+  // 的「思考中」。等待态（approval/question）rank 最高，盖过工具。
+  const dmActivity = useDmActivitySummary(activeId, isRunning)
   const activeState = useAgentState(activeId, activeAgent?.deleted)
   // 深链指向「最新一条」：seq 最大的已落盘消息（跳转高亮由深链的 seq 决定）。
   const latestSeq = useMemo(
@@ -338,7 +345,9 @@ export default function HubSurface() {
                 <div className="chat-title-wrap">
                   <div className="chat-title">
                     <span className="name">{activeAgent.name}</span>
-                    {isRunning ? <span className="dot live" title={t('hub.running')} /> : null}
+                    {dmActivity ? (
+                      <HubActivityChip summary={dmActivity} size={18} short detail className="chat-activity-chip" />
+                    ) : null}
                   </div>
                   <div className="chat-sub">
                     {activeAgent.role ? <span>{activeAgent.role}</span> : null}
@@ -428,9 +437,19 @@ export default function HubSurface() {
                     </AgentMessage>
                   ))}
                   {/* 「思考中」只在完全没有任何流式内容时出现：有草稿时活草稿已经自带
-                      「正在输入」标签，再来一行就会重复。 */}
+                      「正在输入」标签，再来一行就会重复。有活动摘要时把环 + 当前动作画出来
+                      （等待审批/运行 Python 等）；否则退回原来的思考文案。 */}
                   {isRunning && !live && dmDrafts.length === 0 ? (
-                    <div className="system-line"><span>{t('hub.thinking')}</span></div>
+                    dmActivity ? (
+                      <div className="system-line" title={activityTooltip(dmActivity.top, t, dmActivity)}>
+                        <span className="hub-activity-line">
+                          <ActivityRing activity={dmActivity.top} size={16} />
+                          <span>{activityText(dmActivity.top, t)}</span>
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="system-line"><span>{t('hub.thinking')}</span></div>
+                    )
                   ) : null}
                 </div>
                 </>

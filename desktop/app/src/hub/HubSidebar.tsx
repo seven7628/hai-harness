@@ -15,7 +15,9 @@ import { formatRelativeTime, groupPreview, unreadBadge } from './conversation'
 import { useHubStore } from './useHubStore'
 import { useHostCapabilities } from '../host/panels'
 import GroupEditor from './GroupEditor'
-import type { HubAgent, HubSearchScope } from './types'
+import HubActivityChip from './HubActivityChip'
+import { useDmActivitySummary, useGroupActivitySummary } from './useHubActivity'
+import type { HubAgent, HubGroup, HubSearchScope } from './types'
 import './hub.css'
 
 // 左栏「智能体」段（P4-UI-1）：常驻 App 左栏，位于 Persona 与「工作区」之间。
@@ -324,7 +326,7 @@ export default function HubSidebar({ variant = 'desktop' }: { variant?: 'desktop
                           ) : null}
                         </span>
                         <span className="hub-side-meta">
-                          <span className="hub-preview" title={preview}>{preview}</span>
+                          <GroupMetaPreview group={g} preview={preview} />
                           {time ? <span className="hub-side-time">{time}</span> : null}
                         </span>
                       </span>
@@ -392,6 +394,8 @@ function HubRow({
 }) {
   const accent = accentOfAgent(agent)
   const state = useAgentState(agent.id, agent.deleted)
+  // 活动（工具/思考/等待审批…）优先于最后一条消息预览；空闲时保持原样。
+  const activity = useDmActivitySummary(agent.id, running)
   return (
     <button
       className={`hub-side-row ${active ? 'on' : ''} ${running ? 'running' : ''}`}
@@ -416,12 +420,23 @@ function HubRow({
           ) : null}
         </span>
         <span className="hub-side-meta">
-          <span className="hub-preview">{preview || agent.role || '—'}</span>
+          {activity ? (
+            <HubActivityChip summary={activity} size={16} short detail className="hub-preview" />
+          ) : (
+            <span className="hub-preview">{preview || agent.role || '—'}</span>
+          )}
           {time ? <span className="hub-side-time">{time}</span> : null}
         </span>
       </span>
     </button>
   )
+}
+
+/** 群行预览位：有成员活动就显示活动芯片，否则保持原预览文案。 */
+function GroupMetaPreview({ group, preview }: { group: HubGroup; preview: string }) {
+  const activity = useGroupActivitySummary(group.id, group.members)
+  if (!activity) return <span className="hub-preview" title={preview}>{preview}</span>
+  return <HubActivityChip summary={activity} size={16} short detail className="hub-preview" />
 }
 
 /** 行身份色通过 CSS 变量下发：hover/active/指示条共享同一支色，不逐个写内联。 */
