@@ -6,6 +6,42 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.13] - 2026-12-28
+
+### Added
+
+- **全局实时语音与桌宠。** 语音唯一入口收敛到桌宠（支持无项目会话启用、隐藏停麦、
+  主窗关闭后仍可说话）；实时语音支持关键字打断与可选的 Silero VAD 自动打断
+  （需显式开启 + 客户端 AEC 声明）、语义端点、连续听与投机终稿、语音助手专用 LLM；
+  本机 `mlx_audio` Qwen3-0.6B ASR/TTS、段内流式 TTS、结果侧流式 partial ASR、
+  AudioWorklet 音频线程采集与抗混叠重采样。
+- **语音前后台拆分。** 前台快答、后台独立模型执行并以 `background_report` 回播报；
+  连续听排队、打断与失败路径不再互相阻塞。
+- **Live Widget v2（会话内 html 围栏）。** 流式期无脚本 shell + token 级 patch，
+  闭合后执行完整文档；`window.hai` 动作只进待发送条，支持错误条一键让 AI 修复，
+  宿主注入设计令牌、基础样式与本地字体；补齐 `form` 等原生表单控件。
+- **Agent 活动指示器。** 统一活动模型与内联 SVG 环/字形，覆盖桌面端左栏、SubAgent 树、
+  输入框上沿运行条、LivePanel 与 Hub 单聊/群聊；按优先级只显示最重要一项，其余进 tooltip。
+- **转录密度新增「极简」档**（极简 / 简洁 / 详细）：运行时默认收起为一行
+  `Working + 活动指示器`，点开即简洁档展开态；交卷后与简洁档共用同一 WorkBox。
+
+### Fixed
+
+- **上滑查看历史消息时加载更早内容定位错误。** 阅读态启用浏览器原生 scroll anchoring，
+  并以视口内参考节点做几何补偿；连续多页前插与底部追加新内容都保持当前阅读位置。
+- **输入框上沿运行状态条活动环与文字未对齐**（按文字墨迹中心校正 1px）。
+- **Anthropic 兼容端点**（new-api 等转译层）的推理回传与思考档位处理。
+- **实时语音边界问题**：空响应导致的响应/队列卡死、连续听多条排队死锁、段内流式跨
+  chunk 截断、首段延迟与首句丢失、播报回声自打断、停止后队列不放行等。
+- **execproc codemode spool 路径移入沙箱可见目录**，避免沙箱内读取失败。
+
+### Changed
+
+- **压缩后不再追加上下文 Handoff 系统提醒**（摘要 + TaskAnchorReminder 即续跑上下文；
+  输入侧 `[FileLedger]` / `[TodoSnapshot]` / `[TaskStates]` 注入保留）。
+- **提示词与 `visual-ui` 技能对齐**：GFM 作为兜底默认格式；载体清单补齐 timeline；
+  触发词中英融合并说明宿主注入设计令牌/基础样式。
+
 ## [0.6.12] - 2026-12-20
 
 ### Fixed
@@ -637,6 +673,7 @@ All notable changes to this project are documented here. The format follows
 
 Earlier releases are available on the [GitHub releases page](https://github.com/seven7628/hai-harness/releases).
 
+[0.6.13]: https://github.com/seven7628/hai-harness/compare/v0.6.12...v0.6.13
 [0.6.12]: https://github.com/seven7628/hai-harness/compare/v0.6.11...v0.6.12
 [0.6.11]: https://github.com/seven7628/hai-harness/compare/v0.6.10...v0.6.11
 [0.6.10]: https://github.com/seven7628/hai-harness/compare/v0.6.9...v0.6.10
