@@ -345,6 +345,19 @@ func main() {
 `session_id` + `workspace` 路由键。如果你的宿主不是 Go，这是最短的接入路径 ——
 读 `desktop/bridge/main.go`（文件头列了完整命令集）。
 
+### D. 在编辑器与脚本里使用 HAI（ACP / headless）
+
+- **ACP server** —— 任何支持 Agent Client Protocol 的客户端（Zed / JetBrains / Neovim…）
+  都可以启动 `hai-acp`（需要 `hai-acp` 与 `hai-bridge` 同目录或在 `PATH` 上），把完整 HAI
+  agent loop 当作外部智能体使用。ACP v1 over stdio；适配器只走现有 bridge 协议，不参与核心流程。
+- **Headless** —— `hai-exec -p "修复失败的测试" --cwd . --output-format stream-json`：
+  逐行输出事件 JSON（`type`、`session_id` 等），最后一行是 `result` 对象；支持
+  `--resume <session-id>`、`--mode hitl|auto|full-access`、`--model`、`--effort`；
+  退出码 0 成功 / 1 运行失败 / 2 参数错误 / 130 中断。
+- **npm 包装** —— `packaging/npm` 发布 `@hai/cli`（`npx @hai/cli acp`、`npx @hai/cli exec …`）；
+  对应 release 资产是 `HAI-acp-<version>-macos-arm64.zip`（仅 macOS）。
+- **ACP Registry** —— `packaging/acp/agent.json`（含 `icon.svg`）是 Registry 清单。
+
 ## Provider 与模型
 
 | 协议 | 厂商预设 |

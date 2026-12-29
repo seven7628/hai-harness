@@ -349,6 +349,20 @@ The desktop bridge is a plain stdio NDJSON host: a command per line on stdin
 `session_id` + `workspace`. If you want a non-Go host, that protocol is the shortest path — read
 `desktop/bridge/main.go` (the file header lists the full command set).
 
+### D. Use HAI from editors and scripts (ACP / headless)
+
+- **ACP server** — any Agent Client Protocol client (Zed, JetBrains, Neovim, …) can launch
+  `hai-acp` (needs `hai-acp` + `hai-bridge` next to each other or on `PATH`) and get the full
+  HAI agent loop as an external agent. ACP v1 over stdio; the adapter only talks to the
+  existing bridge protocol — no core changes.
+- **Headless** — `hai-exec -p "fix the failing test" --cwd . --output-format stream-json`
+  streams one JSON event per line (`type`, `session_id`, …) and ends with a `result` object.
+  Flags: `--resume <session-id>`, `--mode hitl|auto|full-access`, `--model`, `--effort`;
+  exit codes 0 success / 1 run error / 2 usage / 130 interrupted.
+- **npm wrapper** — `packaging/npm` publishes `@hai/cli` (`npx @hai/cli acp`, `npx @hai/cli exec …`);
+  the matching release asset is `HAI-acp-<version>-macos-arm64.zip` (macOS only).
+- **ACP Registry** — `packaging/acp/agent.json` (with `icon.svg`) is the registry manifest.
+
 ## Providers & models
 
 | Protocol | Presets |

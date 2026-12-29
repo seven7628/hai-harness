@@ -529,12 +529,22 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   Qwen3-ASR 没实现。契约在 `voice/ports.go`：`ASRPartial`（累计文本）+ `ASRStreamProvider` +
   唯一协商入口 `ASRStreaming`（能力位 **与** 接口都要成立；`mlx_audio` true，aliyun/fake false）。
   `SessionConfig.PartialASRStreaming` 默认关 = 原有「每 600ms 整段重转」；开了且协商通过时 actor
-  用 `StreamTranscribe` 逐条发 `voice.transcript.partial`（文本变化才发，**新文本是已显示文本的
-  前缀时不发**——快照重转从第一句重新解码，回显不能往回退），首字之前流式失败降级成一次整段
+  用 `StreamTranscribe` 逐条发 `voice.transcript.partial`（文本变化才发），首字之前流式失败降级成一次整段
   `Transcribe`，已吐出文本后失败静默；**端点后的最终文本仍只走一次整段 ASR + `voice.transcript.final`**。
   端点/新输入/取消会 `cancel` 在途那一发（本机服务串行推理，留着会堵住最终整段 ASR）。
   本机实测（`medium.wav` 6.77s，`voice/asr/mlx_audio_stream_live_test.go`）：流式首字中位 132ms vs
   整段 278ms，整段耗时基本持平（278ms vs 278ms）。
+- **增量转写文本的「已定前缀」（2026-12 用户决策：可以变，但确认过的就不再变）。** 整段重转的
+  ASR 输出对同一前缀**不保证稳定**：本机 Qwen3-ASR 实测大小写/标点/断句每 350ms 翻一次、尾巴还冒
+  幻觉词（`hello。 → Hello, hello. → Hello, Hello，能听。 → hello hello，…`）——直接整句替换会让
+  用户看着已经听对的字被删了又加回来。口径：**两连一致才冻结**（LocalAgreement-2，按内容字符比，
+  不看大小写/标点）——`committed` 一旦写下内容/大小写/标点都不动，只有尾巴（还没被两次同意的部分）
+  跟最新假设走；模型整段改口只保留仍一致的内容前缀（rebase），更短的假设不回缩。两份同构实现必须
+  同步改：`voice/transcript_commit.go`（actor 侧，`voice.transcript.partial` 发出去的就是稳定文本；
+  `applySemanticEndpoint`/投机终稿仍吃**原始假设**的标点，别拿 display）与
+  `desktop/app/src/lib/micTranscript.ts`（Composer 话筒增量，`Composer.sendMicPartial` 用它的
+  `display`）。尾部 filler 一律不显示/不冻结（模型每发给半句话补的「。」是抖动源），停止后的终稿
+  仍整段重转一次润色（用户预期的一次收口）。
 - **段内流式 TTS（P3）：一个语音段还没合成完就按片交付，首片就能出声。** 本机 `mlx_audio.server`
   `POST /v1/audio/speech` 带 `stream:true` 时，每个 `streaming_interval` 回一片**独立 WAV**
   （RIFF 头 + 负载），所以别把它当成「一个文件的字节切片」拼（旧 `TTSStreamEvent` 语义）——
@@ -620,7 +630,8 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 实时语音 P0 事件/取消契约（`response_id`、`llm_cancelled`、`tool_approval_resolved`、`cancel_*`、`input_ids/turn_id`、chunk `sequence`） | `go test ./events/... ./agents ./session ./tools -run 'P0|ApprovalResolved|Increment|Mapping' -count=1 && go test ./desktop/bridge/ -run 'TestP0' -count=1 && cd desktop/app && npx tsc --noEmit -p tsconfig.json` |
 | 语音播报 P1（text_speech / fake TTS / `voice_event`）与实时语音 P2（voice actor / Ledger / VAD / 本地 WS / PTT / cleanup / metrics） | `go test ./speech/... ./voice/... -count=1 -race && go test ./desktop/bridge/ -run 'TestP1|TestP2|TestVoice|TestSpeech' -count=1`, `cd desktop/app && npm run test:voice && npm run test:store && npm run test:settings-store` |
 | 实时语音不卡死（排队/多轮响应不按 generation 丢帧、playback_timeout / delivery_timeout 兜底）与音频线程采集（AudioWorklet 抗混叠 16k） | `go test ./voice/ -run 'PlaybackTimeout\|CreditTimeout\|Delivery' -count=1 && go test ./desktop/bridge/ -run 'Voice\|P1\|P2' -count=1`, `cd desktop/app && npm run test:voice-stream && npm run test:mic-worklet && npm run test:voice && npm run e2e:pet` |
-| 话筒边说边出字（识别文本直接画在输入框里、不分两层；100ms 节拍 + 本地 350ms / 云端 700ms 节流增量转写、自动跟到最新；停止立刻落草稿、整段转写回来再润色） | `cd desktop/app && npm run test:mic-pcm && npm run test:voice-echo && npm run e2e:mic-stream`（真麦克风采集 + 假 STT：录音中回显且草稿为空） |
+| 话筒边说边出字（识别文本直接画在输入框里、不分两层；100ms 节拍 + 本地 350ms / 云端 700ms 节流增量转写、自动跟到最新；停止立刻落草稿、整段转写回来再润色） | `cd desktop/app && npm run test:mic-pcm && npm run test:mic-transcript && npm run test:voice-echo && npm run e2e:mic-stream`（真麦克风采集 + 假 STT：录音中回显且草稿为空） |
+| 增量转写文本的已定前缀（两连一致才冻结 / 整段改口 rebase / 更短假设不回缩 / 语义端点仍吃原文标点） | `go test ./voice/ -run 'TranscriptCommit\|ActorPartial\|ActorStreamingPartial\|Semantic\|Speculative' -count=1`（`TestTranscriptCommitRealReplayNeverRewritesFrozenPrefix` 用 2026-12 本机 Qwen3-ASR 实测的 17 帧重转结果回放） |
 | 话筒 STT（本机 mlx_audio 分支 / 端点与表单判据 / 设置页本机预设） | `cd desktop/app && npm run test:stt && npm run test:tts-voices && npx tsc --noEmit -p tsconfig.electron.json && npx tsc --noEmit -p tsconfig.json` |
 | 语音助手专用 LLM（`voice.llm` provider/model/effort 与全局语音会话装配/热更新） | `go test ./desktop/bridge -run 'VoiceLLM|GlobalVoice' -count=1`, `cd desktop/app && npm run test:settings-store` |
 | 本地 ASR/TTS（`mlx_audio` provider / Qwen3-0.6B / 音色下拉） | `go test ./voice/asr ./speech/tts ./desktop/bridge -run 'MLXAudio' -count=1`, `cd desktop/app && npm run test:tts-voices && npm run e2e:pet`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioASRLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./desktop/bridge -run TestSpeechMLXAudioLive -count=1 -v`、分段策略/时延 trace：`VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> VOICE_LIVE_REPLY_TEXT=… VOICE_LIVE_FIRST_SEGMENT=8 VOICE_LIVE_MIN_SEGMENT=2 VOICE_LIVE_MAX_SEGMENT=15 VOICE_LIVE_MAX_WAIT_MS=150 VOICE_LIVE_MAX_CONCURRENT=1 go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v`；桌宠端到端（本机 ASR/TTS）：`VOICE_LIVE_TEST=1 VOICE_LIVE_ASR_PROVIDER=mlx_audio VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_MODEL=<目录> VOICE_LIVE_TTS_MODEL=<目录> VOICE_LIVE_LLM_MODEL=<模型> VOICE_LIVE_LLM_BASE_URL=<LLM 端点> ALIYUN_API_KEY=<LLM key> node e2e/verify_desktop_pet_live.mjs` |
@@ -649,6 +660,9 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | Artifact platform (Open Artifact) | `go test ./platform/... && go test ./desktop/bridge/ -run 'Platform'`, `cd desktop/app && npm run test:platform`, `npm run e2e:platform:native` (real daemon: `npm run e2e:platform-real:native`) |
 | Surface 插件工具（`scope: global` / `web.tool_api` / `/plugin:<id>`） | `go test ./desktop/bridge/ -run 'Surface\|Plugin'`, `cd desktop/app && npm run test:surface-index && npm run test:slash-ref && npm run e2e:mcp-ref` |
 | 随包内置插件（安装/升级/保留启停/卸载墓碑） | `go test ./desktop/bridge/ -run 'BuiltinSurface\|Surface'`, `cd desktop/vendor/builtin-surfaces/context-insights && node --test server.test.mjs`, `bash desktop/vendor/create-mode-skills/create-mode/scripts/install-smoke.sh "$PWD/desktop/vendor/builtin-surfaces/context-insights"` |
+| ACP 适配器（`desktop/acp` + `hai-acp`：独立进程经现有 bridge NDJSON 翻译，零核心改动、单向依赖；compaction_update / list 游标分页 / session/resume） | `go test ./desktop/acp/... -count=1 -race`（fake bridge、golden、双向 import 分层测试）；`go build ./desktop/acp/cmd/hai-acp`；真机联调：`cd desktop/app && npm run e2e:acp`（`hai-bridge` + `hai-acp`，temp HOME：`initialize` / `session/new|list|load|resume` / `set_mode` / `prompt` 错误面） |
+| 外部智能体（`desktop/externalagent` + `external_agents_list/refresh/set`、`external_agent_task` + 设置页/Composer 选择器/任务与审批徽标；elicitation→AskUserQuestion、`remove:true`、选择持久化） | `go test ./desktop/externalagent/... -count=1 && go test ./desktop/bridge -run 'ExternalAgent|ElicitationSchema' -count=1`, `cd desktop/app && npm run test:external-agents && npm run test:external-agents-store && npm run e2e:external-agents`（+ `npx tsc --noEmit -p tsconfig.json && npm run lint`） |
+| headless CLI 与 ACP 分发（`hai-exec` stream-json v1 / `@hai/cli` npx 包装 / `HAI-acp-<v>-macos-arm64.zip` / `packaging/acp/agent.json`） | `go test ./desktop/acp/exec/... -count=1 && go build ./desktop/acp/cmd/hai-acp ./desktop/acp/cmd/hai-exec`, `node --check packaging/npm/bin/hai.js && node --test packaging/npm/test/hai-test.mjs` |
 
 Environment caveats: this repo's full `go test ./desktop/bridge/` expects macOS Seatbelt, `fsnotify`, and
 `ffprobe`. In a restricted sandbox those tests fail for environmental reasons (`operation not permitted`,
