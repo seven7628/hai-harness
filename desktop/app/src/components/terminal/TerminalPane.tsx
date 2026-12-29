@@ -192,9 +192,17 @@ export function TerminalPane({ tabId, ptyId }: { tabId: string; ptyId: string })
     focusTerm('open')
     requestAnimationFrame(() => { if (!disposed) focusTerm('raf') })
     termRef.current = term
-    // 点到面板任何空白处（含滚动条区域、覆盖层之外的边距）也回到输入态。
-    const onMouseDown = () => focusTerm('mousedown')
-    host.addEventListener('mousedown', onMouseDown)
+    // 点到面板的呼吸边距也回到输入态（padding 在 term-pane 上、不在 host 上，
+    // 否则 FitAddon 按含 padding 的外高算行数，最底一行会被裁）。
+    // host 内（xterm 屏幕/滚动条）交给 xterm 自己（选区、focus 都靠它）；边距上
+    // 必须 preventDefault，否则 mousedown 的默认动作会在我们 focus 之后把焦点打回 body。
+    const pane = host.parentElement ?? host
+    const onMouseDown = (e: MouseEvent) => {
+      if (host.contains(e.target as Node)) return
+      e.preventDefault()
+      focusTerm('mousedown')
+    }
+    pane.addEventListener('mousedown', onMouseDown)
 
     const writer = terminalWriter((data: Uint8Array, done: () => void) => term.write(data, done))
 
@@ -330,7 +338,7 @@ export function TerminalPane({ tabId, ptyId }: { tabId: string; ptyId: string })
       ro.disconnect()
       offTheme()
       host.removeEventListener('keydown', onKeyDown)
-      host.removeEventListener('mousedown', onMouseDown)
+      pane.removeEventListener('mousedown', onMouseDown)
       writer.clear()
       sockRef.current?.close()
       sockRef.current = null

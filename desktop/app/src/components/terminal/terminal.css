@@ -10,7 +10,12 @@
  *   （.failed/.exited/.loading）/ .term-overlay-text / .term-insert / .term-menu / .term-menu-sep
  */
 
-/* [reconstructed] 满幅容器：right-body.full-mode 已去内边距，这里自己管溢出。 */
+/* [reconstructed] 满幅容器：right-body.full-mode 已去内边距，这里自己管溢出。
+   四周的呼吸边（8/10px）必须留在这层、而不是 .term-host：FitAddon 量的是
+   terminal.element.parentElement 的 getComputedStyle().height/width —— 全局
+   border-box 下它含 padding，padding 若在 .term-host 上，行数会按「含 padding 的
+   外高」算满，xterm-screen 比可用内容高 16px，最底一行被 pane 下沿裁掉
+   （看起来像被底栏压住）。2026-12 用户报障。 */
 .term-pane {
   position: relative;
   display: flex;
@@ -18,18 +23,21 @@
   width: 100%;
   height: 100%;
   min-height: 0;
+  padding: 8px 10px;
+  box-sizing: border-box;
   overflow: hidden;
   /* 截图观感：终端底色比面板更深，接近代码块底 */
   background: var(--code-block-bg, var(--paper-3, #1e1b19));
   color: var(--ink, #e9e3dd);
 }
 
-/* [reconstructed] xterm 挂载点：撑满，四周留一点呼吸边（截图约 8–10px）。 */
+/* [reconstructed] xterm 挂载点：吃满 pane 的内容盒、自身零 padding（FitAddon 契约）。
+   点四周 padding 边距仍能聚焦输入：TerminalPane 的 mousedown 挂在 .term-pane 上。 */
 .term-host {
   flex: 1 1 auto;
   min-height: 0;
   width: 100%;
-  padding: 8px 10px;
+  padding: 0;
   box-sizing: border-box;
   overflow: hidden;
 }
