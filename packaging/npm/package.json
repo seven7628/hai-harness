@@ -1,0 +1,28 @@
+{
+  "name": "@hai/cli",
+  "version": "0.6.12",
+  "description": "HAI Harness CLI — run the HAI agent as an ACP server (hai acp) or headless runner (hai exec)",
+  "license": "MIT",
+  "private": false,
+  "bin": {
+    "hai": "bin/hai.js",
+    "hai-acp": "bin/hai.js"
+  },
+  "files": [
+    "bin",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/seven7628/hai-harness.git"
+  },
+  "scripts": {
+    "test": "node --test test/hai-test.mjs"
+  }
+}
