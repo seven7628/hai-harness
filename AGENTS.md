@@ -170,7 +170,10 @@ Rules that keep the client coherent:
    读取/检索/加载技能 > 其他工具 > 压缩上下文 > 输出中 > 思考中 > 子智能体占位**；同级取最早
    `startedAt`，其余并发进 tooltip「+N」。新工具/状态先改 `classifyToolActivity` + 单测，不要在
    组件里另写 if/else 猜工具名；selector 必须返回稳定值（不要每 chunk 新对象），否则整栏每
-   token 重渲染。
+   token 重渲染。**已摘离为后台任务的工具（`promoted`）不参与活动推导**：任务还在跑时它的块/节点
+   `status` 仍是 `running`，但那是任务自己的生命周期（任务卡 / 子智能体树里照旧可见），不是「Agent
+   此刻在做什么」—— 不排除的话，长 bash 一被自动摘离就永远占着 exec 档，运行条 / Working 头 /
+   左栏会话行一直停在它上面，不再跟着实时活动变（2026-12 用户报障）。
 13. **转录密度三档**（设置 → 外观 → 会话密度）：`minimal` 极简 / `concise` 简洁（默认）/
    `detailed` 详细。极简与简洁共用同一套工作盒 / 分段 / 结论口径，唯一区别是运行中的盒子默认
    收起：只留一行 `Working + 时钟 · 调用数 + 活动指示器`，点开头展开的正是简洁档的 LivePanel

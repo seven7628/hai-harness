@@ -618,9 +618,15 @@ function collectRunActivities(v: SessionView, runId: string, rootId: string): Ac
   }
 
   // 4. 运行中的工具
+  //
+  // **已摘离为后台任务的工具（promoted）不算**：任务还在跑 → 它的块/节点 status 仍是
+  // running，但那是任务自己的生命周期，不是「Agent 此刻在做什么」。不排除的话，长 bash
+  // 一被自动摘离（task_promoted）就永远占着 exec 档（rank 85 > 思考/输出的 50/55），
+  // Working 头、输入框上沿运行条、左栏会话行会一直显示那条 bash、不再跟着实时活动变
+  // （2026-12 用户报障）。后台任务在任务卡 / 子智能体树里照旧可见。
   if (isRoot) {
     for (const b of v.blocks) {
-      if (b.kind !== 'tool' || b.status !== 'running') continue
+      if (b.kind !== 'tool' || b.status !== 'running' || b.promoted) continue
       const owner = b.parentRunId ?? rootId
       if (owner !== runId) continue
       if (b.name === 'ask_user' && hasQuestion) continue
@@ -628,14 +634,14 @@ function collectRunActivities(v: SessionView, runId: string, rootId: string): Ac
     }
   } else if (card) {
     for (const it of card.items) {
-      if (it.kind !== 'tool' || it.status !== 'running') continue
+      if (it.kind !== 'tool' || it.status !== 'running' || it.promoted) continue
       if (it.name === 'ask_user' && hasQuestion) continue
       out.push(toolActivityFromParts(it.toolId, it.name, it.args, it.startedAt, runId, it.hookRunning, it.hookStartedAt))
     }
   }
   // runNodes 的工具节点是同一批调用的第二来源（块缺失时的兜底；同 id 会被 topActivity 去重）
   for (const n of v.runNodes) {
-    if (n.kind !== 'tool' || n.status !== 'running' || n.parentId !== runId) continue
+    if (n.kind !== 'tool' || n.status !== 'running' || n.parentId !== runId || n.promoted) continue
     const toolId = n.id.startsWith('tool-') ? n.id.slice(5) : n.id
     if (n.name === 'ask_user' && hasQuestion) continue
     out.push(toolActivityFromParts(toolId, n.name ?? '', n.args, n.startedAt, runId))

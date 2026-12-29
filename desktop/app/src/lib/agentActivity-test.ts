@@ -332,3 +332,58 @@ test('activityText / activityTooltip：短标签、并发列表', () => {
   assert.match(tip, /activity\.bash · npm test/)
   assert.match(tip, /activity\.read · a\.ts/)
 })
+test('已摘离为后台任务的工具（promoted）不再是「此刻在做」的活动', () => {
+  // 2026-12 用户报障：长 bash 自动摘离为后台任务后（promoted 置位，任务仍在跑 → status 还是
+  // running），Working 头 / 输入框上沿运行条 / 左栏会话行一直显示那条 bash，不再跟着实时
+  // 活动变。已摘离的工具属于任务自己的生命周期，不属于「Agent 此刻在做什么」。
+  const promotedBash = {
+    kind: 'tool' as const, id: 1, toolId: 'bg', taskId: 'tooltask-1', promoted: true, process: false,
+    name: 'bash', args: JSON.stringify({ command: 'docker pull mysql:8.0 2>&1' }),
+    status: 'running' as const, startedAt: 1,
+  }
+  const promotedToolNode = {
+    id: 'tool-bg', parentId: 'r1', label: 'bash docker pull', status: 'running' as const, depth: 0,
+    kind: 'tool' as const, name: 'bash', taskId: 'tooltask-1', promoted: true, startedAt: 1,
+  }
+  const onlyPromoted = makeView({
+    runNodes: [rootNode, promotedToolNode],
+    blocks: [promotedBash],
+    turnStartTs: { r1: 50 },
+  })
+  const s1 = deriveSessionActivity(onlyPromoted)!
+  assert.equal(s1.top.kind, 'thinking', '只有被摘离的后台任务时，回落到「思考中」而不是那条 bash')
+
+  // 有别的当前活动（读文件）时，显示的是它，而不是被摘离的 bash
+  const withRead = makeView({
+    ...onlyPromoted,
+    turnStartTs: {},
+    blocks: [
+      promotedBash,
+      { kind: 'tool', id: 2, toolId: 'r1', name: 'read_file', args: JSON.stringify({ path: 'a.ts' }), status: 'running', startedAt: 60 },
+    ],
+  })
+  const s2 = deriveSessionActivity(withRead)!
+  assert.equal(s2.top.kind, 'read')
+  assert.equal(s2.top.detail, 'a.ts')
+  assert.equal(s2.count, 1, '被摘离的后台任务不算并发活动（tooltip 的 +N 不能虚增）')
+
+  // 子智能体卡片内的工具项同样：promoted 项不进活动
+  const subPromoted = makeView({
+    runNodes: [rootNode, childNode('c1', 'r1')],
+    blocks: [
+      {
+        kind: 'agent', id: 20, runId: 'c1', parentRunId: 'r1', label: 'worker', status: 'running', spawnedAt: 200,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0, reasoning: 0 },
+        items: [
+          {
+            kind: 'tool', toolId: 'bg2', taskId: 'tooltask-2', promoted: true, name: 'bash',
+            args: JSON.stringify({ command: 'docker pull' }), status: 'running', startedAt: 210, runId: 'c1',
+          },
+        ],
+      },
+    ],
+  })
+  const child = deriveScopeActivity(subPromoted, 'c1')!
+  assert.equal(child.top.kind, 'thinking', '子 run 里被摘离的工具也不能冒充当前活动')
+  assert.equal(deriveSessionActivity(subPromoted)!.top.kind, 'thinking')
+})

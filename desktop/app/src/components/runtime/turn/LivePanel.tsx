@@ -39,7 +39,9 @@ const actOf = (items: MsgBlock[]): string => {
     const b = items[i]
     // hook 正在这个工具上跑：先说 hook，别把等待算成「模型在思考」或「命令还在跑」。
     if (b.kind === 'tool' && b.hookRunning) return `running automation “${b.hookRunning}”`
-    if (b.kind === 'tool' && b.status === 'running') return 'running a command'
+    // 已摘离为后台任务（promoted）的工具不是「现在在跑的调用」—— 任务还在跑但它属于
+    // 任务自己的生命周期（同 lib/agentActivity 的排除口径），别让整段显示成还在跑命令。
+    if (b.kind === 'tool' && b.status === 'running' && !b.promoted) return 'running a command'
     if (b.kind === 'agent' && (b.status === 'running' || b.status === 'interrupting')) return 'thinking'
   }
   return 'thinking'
