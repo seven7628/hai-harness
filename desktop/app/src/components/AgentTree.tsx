@@ -9,6 +9,7 @@ import { summaryOfActivity, thinkingActivity } from './activityModel'
 import { ActivityRing } from './activity/ActivityRing'
 import { useT } from '../i18n'
 import { Bot, ChevronDown, Clock } from './icons'
+import { AgentGlyph } from './agents/AgentGlyph'
 
 // 子智能体树：**一次会话派生出去的所有运行**（子智能体 / 孙智能体 / 后台任务）。
 //
@@ -36,6 +37,9 @@ export const AgentTree = memo(function AgentTree({
   const t = useT()
   const runNodes = useAppStore((s) => s.runNodes)
   const blocks = useAppStore((s) => s.blocks)
+  // 外部智能体清单 + 任务映射：树的节点身份/图标（agentId 兜底推断用；刷新后也能还原）
+  const externalAgents = useAppStore((s) => s.externalAgents)
+  const externalAgentTaskMap = useAppStore((s) => s.externalAgentTaskMap)
   // 窗口外的卡片（首屏只回最近 200 块，跑半天的会话里 agent 卡片早就在窗口之外 ——
   // 不并进来，刷新一次树就空一次。见 store 的 SessionView.agentDetached）
   const detached = useAppStore((s) => s.agentDetached)
@@ -70,9 +74,14 @@ export const AgentTree = memo(function AgentTree({
     [blocks, detached],
   )
   const roots = useMemo(
-    () => agentTreeFromView(runNodes as RunNode[], treeBlocks as Parameters<typeof agentTreeFromView>[1]),
-    [runNodes, treeBlocks],
+    () => agentTreeFromView(
+      runNodes as RunNode[],
+      treeBlocks as Parameters<typeof agentTreeFromView>[1],
+      { agents: externalAgents, taskMap: externalAgentTaskMap },
+    ),
+    [runNodes, treeBlocks, externalAgents, externalAgentTaskMap],
   )
+  const externalAgentNameOf = (id: string): string => externalAgents.find((a) => a.id === id)?.name ?? id
   const keys = useMemo(() => collectTreeKeys(roots), [roots])
   // 根层分页：默认最近 DEFAULT_ROOT_PAGE 个；聚焦节点被挡掉时它那棵会被补进来（见 pageRoots）
   const paged = useMemo(
@@ -254,7 +263,9 @@ export const AgentTree = memo(function AgentTree({
                 <span className={`atree-node st-${st.cls}${running ? ' running' : ''}`} />
               )}
             </span>
-            {n.kind === 'task' ? <Clock size={11} /> : <Bot size={11} />}
+            {n.agentId
+              ? <AgentGlyph id={n.agentId} name={externalAgentNameOf(n.agentId)} size={11} />
+              : n.kind === 'task' ? <Clock size={11} /> : <Bot size={11} />}
             <span className="atree-label">{n.label}</span>
             {isCollapsed && hasKids && (
               <span className="atree-more mono" title={t('left.agentsHidden').replace('{n}', String(subtreeSize(n) - 1))}>

@@ -17,6 +17,9 @@ import type { ReactNode } from 'react'
 import { useAppStore } from '../store/useAppStore'
 import type { MsgBlock, AsyncTaskStatus, UsageAgg } from '../store/useAppStore'
 import { Bot } from './icons'
+import { AgentGlyph } from './agents/AgentGlyph'
+import { ExternalAgentBadge } from './agents/ExternalAgentBadge'
+import { resolveTaskAgentId } from '../lib/externalAgents'
 import { fmtDuration, fmtUsd, UsageChip } from './ui'
 import { ElapsedTimer } from './ElapsedTimer'
 import Narrative from './Narrative'
@@ -141,14 +144,30 @@ export const AgentTaskCard = memo(function AgentTaskCard({ b }: { b: Extract<Msg
   const interruptTask = useAppStore((s) => s.interruptTask)
   const loadAgentHistory = useAppStore((s) => s.loadAgentHistory)
   const focusAgent = useAppStore((s) => s.focusAgent)
+  // 外部智能体归属：块上的客户端字段优先；刷新/恢复后按 taskMap → 标签前缀兜底。
+  const externalAgents = useAppStore((s) => s.externalAgents)
+  const externalAgentTaskMap = useAppStore((s) => s.externalAgentTaskMap)
   const running = b.status === 'running'
   const interrupting = b.status === 'interrupting'
   const canStop = Boolean(b.taskId) && (running || interrupting)
+  const agentId = b.agentId ?? resolveTaskAgentId(b.taskId, b.label, externalAgentTaskMap, externalAgents)
+  const extAgent = agentId ? externalAgents.find((a) => a.id === agentId) : undefined
+  const extName = extAgent?.name ?? agentId ?? ''
   return (
     <TaskCard
       status={b.status}
-      icon={<Bot size={16} />}
-      label={b.label}
+      icon={agentId
+        ? <AgentGlyph id={agentId} name={extName} icon={extAgent?.icon} size={16} />
+        : <Bot size={16} />}
+      label={agentId
+        ? (
+            <span className="ext-agent-label-row">
+              <span className="ext-agent-label-text">{b.label}</span>
+              <ExternalAgentBadge variant="pill" agentId={agentId} name={extName} />
+            </span>
+          )
+        : b.label}
+      labelTitle={b.label}
       delivered={b.deliveredToMain}
       usage={b.usage}
       thinkMs={b.thinkMs}

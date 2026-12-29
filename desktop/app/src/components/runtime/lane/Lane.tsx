@@ -1,6 +1,10 @@
 import { useState } from 'react'
+import { useAppStore } from '../../../store/useAppStore'
 import type { MsgBlock, AgentItem } from '../../../store/useAppStore'
 import { AgentMark } from '../AgentMark'
+import { AgentGlyph } from '../../agents/AgentGlyph'
+import { ExternalAgentBadge } from '../../agents/ExternalAgentBadge'
+import { resolveTaskAgentId } from '../../../lib/externalAgents'
 import { FoldIcon } from '../FoldIcon'
 import { toolArgsSummary, toolVerb } from '../../../lib/toolSummary'
 import { signalText } from '../../../lib/signalFacts'
@@ -99,6 +103,10 @@ function eventRows(items: AgentItem[] | undefined) {
    没有 taskId/runId 可指（旧数据）时点进去只会得到一张空页。 */
 export function Lane({ agents, onOpen }: { agents: AgentMsg[]; onOpen?: (b: AgentMsg) => void }) {
   const [open, setOpen] = useState<Record<string, boolean>>({})
+  // 外部智能体归属（与 TaskCard 同一判据）：块上的客户端字段优先，刷新/恢复后按
+  // taskMap → 标签前缀兜底。图标从不单独表意 —— 行里同时给 AgentGlyph +「外部」pill。
+  const externalAgents = useAppStore((s) => s.externalAgents)
+  const externalAgentTaskMap = useAppStore((s) => s.externalAgentTaskMap)
   // 「同时派发」= 起始时刻彼此相差不到 1.2s。设计强调两个同时开跑的子 agent 不能被
   // 读成一前一后，而时间轴要么造假偏移、要么加一条刻度 —— 用一句话说清最省。
   const same = agents
@@ -127,14 +135,22 @@ export function Lane({ agents, onOpen }: { agents: AgentMsg[]; onOpen?: (b: Agen
         const dur = b.durMs != null ? b.durMs : live ? Date.now() - started : 0
         const markState = s === 'run' ? 'run' : s === 'stop' ? 'stop' : 'done'
         const rows = eventRows(b.items)
+        const agentId = b.agentId ?? resolveTaskAgentId(b.taskId, b.label, externalAgentTaskMap, externalAgents)
+        const extAgent = agentId ? externalAgents.find((a) => a.id === agentId) : undefined
+        const extName = extAgent?.name ?? agentId ?? ''
         return (
           <div className="la-row" data-s={s} data-id={ids[i]} title={ids[i]} data-open={isOpen ? '1' : undefined} key={ids[i] + i}>
             <button className="la-head" type="button" aria-expanded={isOpen} onClick={() => setOpen((m) => ({ ...m, [ids[i]]: !isOpen }))}>
               <span className="la-ico">
-                <AgentMark kind="scout" state={markState as 'run' | 'stop' | 'done'} />
+                {agentId
+                  ? <AgentGlyph id={agentId} name={extName} {...(extAgent?.icon ? { icon: extAgent.icon } : {})} size={14} />
+                  : <AgentMark kind="scout" state={markState as 'run' | 'stop' | 'done'} />}
               </span>
               <span className="la-id">
-                <span className="la-name">{b.label || ids[i]}</span>
+                <span className="la-name-row">
+                  <span className="la-name">{b.label || ids[i]}</span>
+                  {agentId ? <ExternalAgentBadge variant="pill" agentId={agentId} name={extName} /> : null}
+                </span>
               </span>
               <span className="la-state">
                 {WORD[s]}

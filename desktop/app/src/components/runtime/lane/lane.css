@@ -88,6 +88,20 @@ html[data-skin='runtime'] .la-id {
   min-width: 0;
 }
 
+html[data-skin='runtime'] .la-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+html[data-skin='runtime'] .la-name-row .ext-agent-pill-wrap { flex: 0 0 auto; }
+
+html[data-skin='runtime'] .la-name-row .la-name {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
 html[data-skin='runtime'] .la-name {
   font-size: 13px;
   font-weight: 450;

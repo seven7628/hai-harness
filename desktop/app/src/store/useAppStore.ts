@@ -98,6 +98,22 @@ import { startPluginLoader, surfaceBaseUrl } from '../surfaces/plugin/loader'
 import { emitUI, subscribeUI } from '../lib/uiBus'
 import { bridge } from '../lib/bridge'
 import { isKnownSlashToken } from '../lib/slashRef'
+// 外部智能体（External Agents）：判据与类型都在 lib（纯逻辑，node 可单测）。
+import {
+  BUILTIN_AGENT_ID,
+  EXTERNAL_AGENT_PICK_STORAGE_KEY,
+  clampExternalAgentPick,
+  inferAgentIdFromToolName,
+  isExternalAgentId,
+  mergeTaskAgentMap,
+  normalizeExternalAgents,
+  normalizeExternalAgentTasks,
+  parseStoredAgentPick,
+  resolveTaskAgentId,
+  type ExternalAgentInfo,
+  type ExternalAgentPatch,
+  type ExternalAgentTask,
+} from '../lib/externalAgents'
 export { isPendingWebTab, samePreviewTarget, webTabKey }
 
 // R11b：选择器同 webTab 系列一并 re-export —— RightPanel 等读点的 import 路径不分裂
@@ -888,9 +904,9 @@ export type MsgBlock =
   | { kind: 'tool'; id: number; toolId: string; name: string; runId?: string; requestId?: string; args?: string; result?: string; diff?: Diff; images?: QueuedContent[]; isError?: boolean; errorInfo?: ToolErrorInfo; durMs?: number; hookMs?: number; hookRunning?: string; hookStartedAt?: number; hookTimeoutMs?: number; hookStatus?: string; status: 'running' | 'done'; taskId?: string; promoted?: boolean; process?: boolean; interrupting?: boolean; startedAt?: number; taskStatus?: AsyncTaskStatus; todos?: TodoItem[]; usage?: UsageAgg; nestedCalls?: NestedCallView[]; spillPath?: string; hostOps?: HostOpsView; parentRunId?: string; liveTail?: string; liveSeq?: number; liveTotal?: number; media?: MediaRefView[] }
   // todos：该子 agent **自己**的待办清单（它是独立上下文，因此也是独立 TODO ——
   // 与会话级视图字段 SessionView.todos 互不相干，见 events.TodoSnapshot 的注释）。
-  | { kind: 'agent'; id: number; runId: string; parentRunId?: string; parentTaskId?: string; label: string; status: AsyncTaskStatus; spawnedAt: number; taskId?: string; toolName?: string; ctxWindow?: number; durMs?: number; thinkMs?: number; usage: UsageAgg; items: AgentItem[]; todos?: TodoItem[]; itemsTrimmed?: number; historyOffset?: number; historyLoading?: boolean; historyError?: string; historyHasMore?: boolean; historyTotal?: number; taskResult?: string; taskError?: string; deliveredToMain?: boolean; retrying?: boolean; retryCount?: number; retryMax?: number; retryMessage?: string; compressing?: boolean; compressStartTs?: number; artifacts?: ArtifactItem[]; artifactsTruncated?: boolean; endKind?: string }
+  | { kind: 'agent'; id: number; runId: string; parentRunId?: string; parentTaskId?: string; label: string; status: AsyncTaskStatus; spawnedAt: number; taskId?: string; toolName?: string; ctxWindow?: number; durMs?: number; thinkMs?: number; usage: UsageAgg; items: AgentItem[]; todos?: TodoItem[]; itemsTrimmed?: number; historyOffset?: number; historyLoading?: boolean; historyError?: string; historyHasMore?: boolean; historyTotal?: number; taskResult?: string; taskError?: string; deliveredToMain?: boolean; retrying?: boolean; retryCount?: number; retryMax?: number; retryMessage?: string; compressing?: boolean; compressStartTs?: number; artifacts?: ArtifactItem[]; artifactsTruncated?: boolean; endKind?: string; agentId?: string }
   // 后台任务结果会优先挂到对应任务卡片；无法匹配旧事件/占位任务时才保留独立结果块。
-  | { kind: 'async_task'; id: number; taskId: string; label: string; toolName?: string; status: AsyncTaskStatus; startedAt: number; parentRunId?: string; parentTaskId?: string; endedAt?: number; taskResult?: string; taskError?: string; deliveredToMain?: boolean; usage?: UsageAgg }
+  | { kind: 'async_task'; id: number; taskId: string; label: string; toolName?: string; status: AsyncTaskStatus; startedAt: number; parentRunId?: string; parentTaskId?: string; endedAt?: number; taskResult?: string; taskError?: string; deliveredToMain?: boolean; usage?: UsageAgg; agentId?: string }
   | { kind: 'task_result'; id: number; taskId: string; result: string; error?: string; parentTaskId?: string }
   | { kind: 'task_delivery'; id: number; taskId: string; status: TerminalTaskStatus; result?: string; error?: string; afterRun?: boolean; parentTaskId?: string }
   | CompressionInfo
@@ -1103,6 +1119,11 @@ export interface Approval {
   timeoutMs?: number
   // 审批请求到达时刻（本地）——倒计时起点，避免面板重挂（切会话再回来）时倒计时重头开始。
   arrivedAt?: number
+  // 外部智能体归属（客户端字段；Go checkpoint 不持久化，渲染层还有 taskMap/工具名兜底）。
+  agentId?: string
+  // 发起该审批的子智能体身份（raw.agent_task_id）：渲染时可按 store 的 taskMap 再解析一次
+  // （刷新/恢复后 agentId 丢失时的兜底）。
+  taskId?: string
 }
 
 export interface RunNode {
@@ -1229,6 +1250,7 @@ export interface PendingQuestionItem {
 export interface PendingQuestion {
   id: string // 批次 id（answer_question 命令的 batch_id 锚）
   runId?: string
+  agentId?: string // 外部智能体归属（客户端字段，见 Approval.agentId）
   items: PendingQuestionItem[]
   // 决策倒计时（2026-09-20）：timeoutMs = 等待窗口（后端 QuestionWaiter.Timeout() 同源，
   // 事件 timeout_ms；0/缺省 = 无时限 → 不显示倒计时）；ts = 提问时刻（事件时间戳，
@@ -3554,6 +3576,34 @@ const initRecent = Array.isArray(persistedBoot?.recent)
 // 全局偏好（最近一次选择）：模块加载时同步恢复，首帧即生效（问题 2，2026-08-17）
 const persistedPrefs = loadJSON<Partial<Prefs>>(LS_PREFS) ?? {}
 
+// —— 外部智能体选择（Composer 的 externalAgentPick）持久化 ——
+// 与 go-code.projects / .prefs 同族：重启后仍保持上次选中的外部智能体；写到删除/停用
+// 该智能体时由 clampExternalAgentPick 夹回内置 HAI（见 external_agents_* 回执处理）。
+function loadStoredExternalAgentPick(): string {
+  try {
+    const raw = localStorage.getItem(EXTERNAL_AGENT_PICK_STORAGE_KEY)
+    if (!raw) return BUILTIN_AGENT_ID
+    let parsed: unknown = raw
+    try {
+      parsed = JSON.parse(raw) // 正常路径：saveJSON 写的是 JSON 字符串
+    } catch {
+      parsed = raw // 裸字符串（手改/旧版本）：parseStoredAgentPick 会 trim 后判定
+    }
+    return parseStoredAgentPick(parsed)
+  } catch {
+    return BUILTIN_AGENT_ID
+  }
+}
+function persistExternalAgentPick(id: string): void {
+  try {
+    if (isExternalAgentId(id)) saveJSON(EXTERNAL_AGENT_PICK_STORAGE_KEY, id)
+    else localStorage.removeItem(EXTERNAL_AGENT_PICK_STORAGE_KEY)
+  } catch {
+    /* 配额/隐私模式：忽略，持久化非致命 */
+  }
+}
+const initExternalAgentPick = loadStoredExternalAgentPick()
+
 // persistProjects 把当前项目树（paths + 活跃项目 + 最近会话）同步到 localStorage。
 // 在启动、新建会话、切会话这些项目状态变化的时点调用。
 function persistProjects(s: AppState): void {
@@ -3740,6 +3790,7 @@ export interface AppState {
   inSkills: boolean
   showNewWsModal: boolean // 「新建文件夹…」modal（创建文件夹并注册工作区）
   inSettings: boolean // 设置弹窗
+  settingsTab: string // 设置弹窗当前分区（openSettingsTab(tab) 可直达，如 'externalAgents'）
   inCron: boolean // 定时任务管理页（左栏入口；设置上方，CronPage 全屏子页）
   cronJobs: CronJob[] // 定时任务清单（cron_list；CronPage 数据源）
   cronRuns: CronRun[] // 运行账本（cron_runs；CronRunsPage「执行历史」）
@@ -3889,6 +3940,14 @@ export interface AppState {
   // 会话级：带 sessionId，渲染方须校验归属（切会话后旧响应不得当新会话展示）。
   ctxBreakdown?: CtxBreakdown
   externalSkillsStatus?: ExternalSkillsStatus
+  // —— 外部智能体（External Agents）——
+  // 全局（不按会话）：探测/配置清单 + 任务归属映射 + Composer 当前选择（默认内置 HAI）。
+  externalAgents: ExternalAgentInfo[]
+  externalAgentTasks: ExternalAgentTask[]
+  externalAgentTaskMap: Record<string, string> // task_id → agent_id（回执与本地发起合并）
+  externalAgentPick: string // Composer 选择：'hai'（内置）或外部智能体 id
+  externalAgentsLoading: boolean
+  externalAgentsError?: string
   // 应用自更新（2026-12-16）：设置 → 软件更新 的整个状态机（单一写者在这个 store；
   // 决定权在主进程 updater.ts，这里只表达「屏幕该显示哪一段」）。
   update: UpdateState
@@ -4385,7 +4444,15 @@ export interface AppState {
   openNewFolder(): void // 「新建文件夹…」：打开创建文件夹 modal
   closeNewFolder(): void
   loadSettings(): Promise<void> // boot 水合全局设置（settings:get）
-  openSettings(): void
+  openSettings(): void // 打开设置弹窗（回到 'general'）
+  openSettingsTab(tab: string): void // 打开设置弹窗并直达某分区（如 'externalAgents'）
+  setSettingsTab(tab: string): void // 设置弹窗内切换分区（SettingsModal 导航）
+  // —— 外部智能体（External Agents）——
+  fetchExternalAgents(): void // external_agents_list（面板/选择器打开时）
+  refreshExternalAgents(): void // external_agents_refresh（重新探测）
+  setExternalAgent(patch: ExternalAgentPatch): Promise<{ ok: boolean; error?: string }> // external_agents_set（新建/编辑/启停）
+  startExternalAgentTask(input: { sessionId?: string; agentId: string; prompt: string; title?: string }): Promise<{ ok: boolean; taskId?: string; error?: string }> // external_agent_task
+  setExternalAgentPick(id: string): void // Composer 选择（'hai' = 内置）
   closeSettings(): void
   toast: ToastState | null // 全局 Toast（保存成功/失败等轻提示；自动消失）
   showToast(msg: string, kind?: 'ok' | 'error'): void // 弹全局 Toast（覆盖旧 Toast；~2.5s 自动消失）
@@ -6133,6 +6200,28 @@ function flushQueueAfterTool(sid: string): void {
   useAppStore.getState().flushPending(sid)
 }
 
+// recordExternalAgentTask：登记一条外部智能体任务（task_id → agent_id），
+// 供事件（task_started / agent_start / 审批）与卡片渲染归属 provider。
+// 映射表是会话无关的顶层状态（任务 id 全局唯一）；回执与本地发起都走这里（幂等）。
+function recordExternalAgentTask(taskId: string, agentId: string, name?: string): void {
+  if (!taskId || !isExternalAgentId(agentId)) return
+  useAppStore.setState((s) => {
+    const exists = s.externalAgentTasks.some((t) => t.task_id === taskId)
+    const task: ExternalAgentTask = {
+      task_id: taskId,
+      agent_id: agentId,
+      ...(name ? { name } : {}),
+      status: 'running',
+    }
+    return {
+      externalAgentTaskMap: { ...s.externalAgentTaskMap, [taskId]: agentId },
+      externalAgentTasks: exists
+        ? s.externalAgentTasks.map((t) => (t.task_id === taskId ? { ...t, agent_id: agentId, ...(name ? { name } : {}) } : t))
+        : [...s.externalAgentTasks, task],
+    }
+  })
+}
+
 // bridge 事件 → 状态更新：按 session_id 路由进 views[sid]（后台会话事件进自己 view，不打扰当前显示）；
 // 活跃会话同步顶层镜像（组件读顶层零改动）。
 export function dispatchEvent(raw: AnyEvent): void {
@@ -6347,6 +6436,52 @@ export function dispatchEvent(raw: AnyEvent): void {
       delete pending[r.id]
       const t = meta?.type ?? ''
       embedBridgeAlive = true // 任意响应到达 ⇒ bridge 已就绪（embed 自举的放行信号）
+      // —— 外部智能体（External Agents）命令响应 ——
+      // `external_agents_list/refresh/set`：成功回填清单并合并任务映射；失败写
+      // externalAgentsError（面板/表单就地展示 + 重试），**不落**下面通用的 bridgeError
+      //（一次探测/配置失败不是桥挂了）。
+      if (t === 'external_agents_list' || t === 'external_agents_refresh' || t === 'external_agents_set') {
+        if (!r.ok) {
+          setState({
+            externalAgentsLoading: false,
+            externalAgentsError: r.error || i18nT('externalAgents.error.requestFailed'),
+          })
+          return
+        }
+        const payload = (r.data ?? {}) as { agents?: unknown; tasks?: unknown }
+        const loadedAgents = normalizeExternalAgents(payload.agents)
+        // 清单已到齐 = 权威快照：把选择夹回合法值（被删除/停用的外部智能体立刻回落到
+        // 内置 HAI，不把幽灵 id 留在 Composer 上或发给桥）。夹回结果同步写回 localStorage。
+        const prevPick = getState().externalAgentPick
+        const nextPick = clampExternalAgentPick(prevPick, loadedAgents)
+        if (nextPick !== prevPick) persistExternalAgentPick(nextPick)
+        setState((s) => {
+          const agents = loadedAgents
+          const tasks = normalizeExternalAgentTasks(payload.tasks)
+          return {
+            externalAgents: agents,
+            externalAgentTasks: tasks,
+            // 合并而不是替换：本会话刚发起的任务可能还没进桥的快照，本地映射要保留。
+            externalAgentTaskMap: mergeTaskAgentMap(s.externalAgentTaskMap, tasks),
+            externalAgentPick: nextPick,
+            externalAgentsLoading: false,
+            externalAgentsError: undefined,
+          }
+        })
+        return
+      }
+      // `external_agent_task`：成功 → 记 task_id → agent_id 映射；失败由调用方（Composer /
+      // 表单）就地展示（不写 bridgeError）。
+      if (t === 'external_agent_task') {
+        if (r.ok) {
+          const d = (r.data ?? {}) as { task_id?: unknown; agent_id?: unknown; name?: unknown }
+          const taskId = typeof d.task_id === 'string' ? d.task_id : ''
+          const agentId = typeof d.agent_id === 'string' ? d.agent_id : ''
+          const name = typeof d.name === 'string' ? d.name : undefined
+          if (taskId && agentId) recordExternalAgentTask(taskId, agentId, name)
+        }
+        return
+      }
       // 编辑器三命令（file_open/file_save/file_close）：响应由 editCommand 的 Promise 消费，
       // 这里**就地返回**。不返回的话，file_save 的冲突（ok:false + code=conflict）会掉进下面的
       // 通用失败分支 → 把「文件已被外部修改」写成全局 bridgeError（甚至把 bridge 标红）。
@@ -8532,6 +8667,12 @@ export function dispatchEvent(raw: AnyEvent): void {
         // order and only deduplicates replay/duplicate delivery by call id.
         if (v.approvals.some((a) => a.id === approvalId)) return s
         const isActive = sid === s.activeSessionId
+        // 外部智能体归属：agent_task_id（子智能体身份）→ 任务映射；兜底看工具名
+        // `external.<agent>.<tool>`；再兜底事件自带 agent_id。客户端字段（checkpoint 不存）。
+        const agentTaskId = typeof raw.agent_task_id === 'string' ? raw.agent_task_id : ''
+        const approvalAgentId = resolveTaskAgentId(agentTaskId, undefined, s.externalAgentTaskMap, s.externalAgents)
+          ?? inferAgentIdFromToolName(String(raw.name || ''), s.externalAgents)
+          ?? (typeof raw.agent_id === 'string' && isExternalAgentId(raw.agent_id) ? raw.agent_id : undefined)
         return setView(s, sid, {
           ...v,
           approvals: [
@@ -8545,6 +8686,8 @@ export function dispatchEvent(raw: AnyEvent): void {
               diff: pickDiff(raw.diff),
               timeoutMs: typeof raw.timeout_ms === 'number' && raw.timeout_ms > 0 ? raw.timeout_ms : undefined,
               arrivedAt: Date.now(),
+              ...(approvalAgentId ? { agentId: approvalAgentId } : {}),
+              ...(agentTaskId ? { taskId: agentTaskId } : {}),
             },
           ],
           // 子智能体的审批到达 → 把用户**带去看它**（不再有「任务 tab」可切）。
@@ -8818,9 +8961,12 @@ export function dispatchEvent(raw: AnyEvent): void {
       const evTs = typeof raw.timestamp === 'string' ? Date.parse(raw.timestamp) : NaN
       setState((s) => {
         const v = s.views[sid] ?? emptyView()
+        const qAgentTaskId = typeof raw.agent_task_id === 'string' ? raw.agent_task_id : ''
+        const qAgentId = resolveTaskAgentId(qAgentTaskId, undefined, s.externalAgentTaskMap, s.externalAgents)
         const next: PendingQuestion = {
           id: String(raw.id || ''),
           runId: raw.run_id ? String(raw.run_id) : undefined,
+          ...(qAgentId ? { agentId: qAgentId } : {}),
           timeoutMs,
           // 提问时刻：优先事件时间戳（与后端计时同源），缺失时回退接收时刻
           ts: Number.isFinite(evTs) ? evTs : Date.now(),
@@ -9337,7 +9483,13 @@ export function dispatchEvent(raw: AnyEvent): void {
                 const withoutPlaceholder = taskId
                   ? v.blocks.filter((b) => !(b.kind === 'async_task' && b.taskId === taskId))
                   : v.blocks
-                return [...withoutPlaceholder, { kind: 'agent', id: blockSeq++, runId: id, parentRunId: resolvedParentId, label: subName || String(raw.content || 'agent'), status: 'running', spawnedAt: ts, taskId, ...(parentTaskId ? { parentTaskId } : {}), ...(cw > 0 ? { ctxWindow: cw } : {}), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0, reasoning: 0 }, items: [] }]
+                // 外部智能体归属：taskMap（task_id 命中）→ 占位卡继承 → 标签前缀兜底。
+                const cardLabel = subName || String(raw.content || 'agent')
+                const explicitAgent = typeof raw.agent_id === 'string' && isExternalAgentId(raw.agent_id) ? raw.agent_id : undefined
+                const agentId = resolveTaskAgentId(taskId, cardLabel, s.externalAgentTaskMap, s.externalAgents)
+                  ?? placeholder?.agentId
+                  ?? explicitAgent
+                return [...withoutPlaceholder, { kind: 'agent', id: blockSeq++, runId: id, parentRunId: resolvedParentId, label: cardLabel, status: 'running', spawnedAt: ts, taskId, ...(parentTaskId ? { parentTaskId } : {}), ...(cw > 0 ? { ctxWindow: cw } : {}), ...(agentId ? { agentId } : {}), usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0, reasoning: 0 }, items: [] }]
               })()
             : clearErrorBlocks(v.blocks), // 新顶层 run 开始：清上次失败的错误块
           runningAgentCount: isSub ? v.runningAgentCount + 1 : v.runningAgentCount,
@@ -10087,17 +10239,21 @@ export function dispatchEvent(raw: AnyEvent): void {
         // 点亮、刷新后又变回去（用户 2026-11：agentResume 影响 Worked）。
         const existing = v.blocks.findLastIndex((b) => (b.kind === 'async_task' || b.kind === 'agent') && b.taskId === taskId)
         const status = asyncTaskStatus(raw.status, raw.error, 'running')
+        // 外部智能体归属：taskMap 优先（external_agent_task 回执登记），标签前缀兜底。
+        const taskLabel = String(raw.name || raw.tool_name || '后台任务')
+        const explicitAgent = typeof raw.agent_id === 'string' && isExternalAgentId(raw.agent_id) ? raw.agent_id : undefined
+        const agentId = resolveTaskAgentId(taskId, taskLabel, s.externalAgentTaskMap, s.externalAgents) ?? explicitAgent
         if (existing >= 0) {
           const task = v.blocks[existing] as Extract<MsgBlock, { kind: 'agent' | 'async_task' }>
           if (task.status !== 'running' && task.status !== 'interrupting') return s
           const blocks = [...v.blocks]
-          blocks[existing] = { ...task, status }
+          blocks[existing] = { ...task, status, ...(agentId && !task.agentId ? { agentId } : {}) }
           const upd = setView(s, sid, { ...v, blocks })
           return { ...upd, busySids: busySidsFromViews(upd.views) }
         }
         // parentTaskId = 发起方**后台任务** id（子→孙派发时非空）：左栏树的父锚点，
         // 不靠 parent_run_id 反查（父卡被裁/窗口外就查不到 → 孙节点会掉成主会话下的根）。
-        const block = { kind: 'async_task' as const, id: blockSeq++, taskId, label: String(raw.name || raw.tool_name || '后台任务'), toolName: raw.tool_name ? String(raw.tool_name) : undefined, status, startedAt: ts, ...(raw.parent_run_id ? { parentRunId: String(raw.parent_run_id) } : {}), ...(raw.parent_task_id ? { parentTaskId: String(raw.parent_task_id) } : {}) }
+        const block = { kind: 'async_task' as const, id: blockSeq++, taskId, label: taskLabel, toolName: raw.tool_name ? String(raw.tool_name) : undefined, status, startedAt: ts, ...(raw.parent_run_id ? { parentRunId: String(raw.parent_run_id) } : {}), ...(raw.parent_task_id ? { parentTaskId: String(raw.parent_task_id) } : {}), ...(agentId ? { agentId } : {}) }
         // 卡片与它自己的说明行落在一起（同一判据见 insertRecordAt）：任务是由哪次运行
         // 发起的，就排在那次运行的位置上，不因为晚到而积到新的 Working 下面。
         const upd = setView(s, sid, {
@@ -11937,6 +12093,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   inSkills: false,
   showNewWsModal: false,
   inSettings: false,
+  settingsTab: 'general',
+  // 外部智能体（External Agents）：初始为空，打开设置页/选择器时拉取；默认选择内置 HAI。
+  externalAgents: [],
+  externalAgentTasks: [],
+  externalAgentTaskMap: {},
+  externalAgentPick: initExternalAgentPick, // 持久恢复（模块加载时读 localStorage）；清单到达后夹回合法值
+  externalAgentsLoading: false,
+  externalAgentsError: undefined,
   inCron: false,
   cronJobs: [],
   cronRuns: [],
@@ -12118,6 +12282,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 启动即自动加载当前工作区 .agents/skills + .go-code/skills 技能清单（SkillsPage / 斜杠命令补全数据源；
     // 避免用户必须先进 Skills 页才会拉取技能列表）。
     get().fetchSkills()
+    // 外部智能体清单：上次选中的是外部智能体时启动即拉一次 —— 否则重启后 Composer
+    // 只能显示一个还没探测过的 id、发送时被当成「未就绪」拒绝。清单到达后 store 会
+    // 把已删除/停用的选择夹回 HAI（见 command_response 的 external_agents_* 分支）。
+    if (isExternalAgentId(get().externalAgentPick)) get().fetchExternalAgents()
     // MCP 服务器清单同理：`/` 菜单的 MCP 分组、`/mcp:<server>` 的命令判定、以及恢复
     // 历史里那条引用徽章都要读它 —— 只在「首开菜单时拉」会让刚启动的历史消息少一枚
     // 徽章（看着像引用没生效）。未装配/未配置时是一条空清单，无副作用。
@@ -15105,8 +15273,69 @@ export const useAppStore = create<AppState>((set, get) => ({
       /* 保持默认 */
     }
   },
-  openSettings: () => set({ inSettings: true }),
+  openSettings: () => set({ inSettings: true, settingsTab: 'general' }),
+  openSettingsTab: (tab) => set({ inSettings: true, settingsTab: tab || 'general' }),
   closeSettings: () => set({ inSettings: false }),
+  setSettingsTab: (tab) => set({ settingsTab: tab || 'general' }),
+  // —— 外部智能体（External Agents）——
+  // 命令失败的错误落 externalAgentsError（面板/表单就地展示），不写全局 bridgeError
+  //（command_response 的专用分支已 return，见 dispatchEvent）。
+  fetchExternalAgents: () => {
+    set({ externalAgentsLoading: true, externalAgentsError: undefined })
+    send({ type: 'external_agents_list', payload: {} })
+  },
+  refreshExternalAgents: () => {
+    set({ externalAgentsLoading: true, externalAgentsError: undefined })
+    send({ type: 'external_agents_refresh', payload: {} })
+  },
+  setExternalAgent: (patch) =>
+    new Promise((resolve) => {
+      send(
+        { type: 'external_agents_set', payload: { ...patch } as Record<string, unknown> },
+        false,
+        undefined,
+        (r) => resolve({ ok: r.ok, error: r.error }),
+      )
+    }),
+  startExternalAgentTask: (input) =>
+    new Promise((resolve) => {
+      const sid = input.sessionId || get().activeSessionId || ''
+      if (!sid) {
+        resolve({ ok: false, error: i18nT('externalAgents.error.noSession') })
+        return
+      }
+      const payload: Record<string, unknown> = {
+        session_id: sid,
+        agent_id: input.agentId,
+        prompt: input.prompt,
+      }
+      if (input.title) payload.title = input.title
+      send({ type: 'external_agent_task', payload }, false, undefined, (r) => {
+        if (!r.ok) {
+          // 桥的稳定错误码 → 本地化文案（未知码/无码回落桥原文，绝不吞错）。
+          const code = r.code || ''
+          const mapped =
+            code === 'agent_not_enabled' ? i18nT('externalAgents.error.agentDisabled').replace('{name}', input.agentId)
+              : code === 'agent_not_found' ? i18nT('externalAgents.error.unknownAgent').replace('{name}', input.agentId)
+                : code === 'session_not_found' ? i18nT('externalAgents.error.noSession')
+                  : code === 'agent_not_available' ? i18nT('externalAgents.error.agentUnavailable')
+                    : ''
+          resolve({ ok: false, error: mapped || r.error || i18nT('externalAgents.error.taskFailed') })
+          return
+        }
+        const d = (r.data ?? {}) as { task_id?: unknown; agent_id?: unknown; name?: unknown }
+        const taskId = typeof d.task_id === 'string' ? d.task_id : ''
+        const agentId = typeof d.agent_id === 'string' && isExternalAgentId(d.agent_id) ? d.agent_id : input.agentId
+        const name = typeof d.name === 'string' ? d.name : undefined
+        if (taskId) recordExternalAgentTask(taskId, agentId, name)
+        resolve({ ok: true, ...(taskId ? { taskId } : {}) })
+      })
+    }),
+  setExternalAgentPick: (id) => {
+    const next = parseStoredAgentPick(typeof id === 'string' ? id : '')
+    persistExternalAgentPick(next)
+    set({ externalAgentPick: next })
+  },
   // 全局 Toast：轻提示（保存成功/失败）。覆盖旧 Toast；2.5s 自动消失。
   // 用于 Provider 保存、Mesh 配置保存等「操作完成」反馈，替代内联文本提示。
   showToast: (msg, kind) => {

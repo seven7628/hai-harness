@@ -13,6 +13,14 @@ import type { ViewAgentBlock, ViewRunNode } from '../lib/agentTree'
 import { useScopedCompression } from './sessionScope'
 import { SendIcon, StopIcon, ChevronDown, ChevronLeft, ChevronRight, ImageIcon, AccessIcon, EffortIcon, TierIcon, Sparkles, MicIcon, PaperclipIcon, FileIcon, LayersIcon, PlugIcon } from './icons'
 import { CtxRing, fmtTokens, ChipMenu } from './ui'
+import { AgentPickerChip } from './AgentPickerChip'
+import { AgentGlyph } from './agents/AgentGlyph'
+import {
+  BUILTIN_AGENT_ID,
+  agentDisplayName,
+  agentUnavailableReasonKey,
+  isAgentSelectable,
+} from '../lib/externalAgents'
 import CompactConfirm from './CompactConfirm'
 import CtxBreakdownPanel from './CtxBreakdown'
 import FileRefPanel from './FileRefPanel'
@@ -237,6 +245,13 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       ]
     : []
   const switchModel = useAppStore((s) => s.switchModel)
+  // 外部智能体（External Agents）：选择器选中的外部 agent 会把下一条任务交给它执行。
+  const externalAgents = useAppStore((s) => s.externalAgents)
+  const externalAgentPick = useAppStore((s) => s.externalAgentPick)
+  const startExternalAgentTask = useAppStore((s) => s.startExternalAgentTask)
+  const extPickActive = externalAgentPick !== BUILTIN_AGENT_ID
+  const extPickedAgent = extPickActive ? externalAgents.find((a) => a.id === externalAgentPick) : undefined
+  const extPickName = extPickActive ? (extPickedAgent ? agentDisplayName(extPickedAgent) : externalAgentPick) : 'HAI'
   const mainPendingQueue = useAppStore((s) => s.pendingQueue) // 暂存队列（未推送 / 已推送待确认；逐条可编辑）
   const mainPendingQueueError = useAppStore((s) => s.pendingQueueError) // 推送失败提示（ask_batch ok:false 回滚，问题十）
   // 主智能体的非工具 hook：UserPromptSubmit 检查输入 / SessionStart 启动自动化。
@@ -366,6 +381,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     })
   }
   const [attachmentNotice, setAttachmentNotice] = useState('')
+  // 外部智能体提交失败的就地提示（未就绪/无会话/桥拒绝）—— 不清空输入，也不改道 HAI。
+  const [agentNotice, setAgentNotice] = useState('')
   const [attachmentBusy, setAttachmentBusy] = useState(false) // 图片压缩中（大图降采样耗时）
   // 文档引用（本地文件路径 → @引用，不复制内容）：与图片 attachments 并列。
   // 不复用 QueuedContent（它直接对齐服务端 core.Content，加新 type 会动协议层）。
@@ -872,6 +889,14 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   useEffect(() => {
     if (focused) setMenu(false)
   }, [focused])
+  // 切到外部智能体时收起 HAI 的模型菜单（模型/Effort 芯片已被只读「由 X 管理」替换）。
+  useEffect(() => {
+    if (extPickActive) setMenu(false)
+  }, [extPickActive])
+  // 换智能体时清掉上一次的就地错误提示（避免旧原因挂在新选择上）。
+  useEffect(() => {
+    setAgentNotice('')
+  }, [externalAgentPick])
 
   // @ 引用面板：点击外部 / Esc 关闭
   useEffect(() => {
@@ -1502,6 +1527,50 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       setDocRefs([])
       return
     }
+    // —— 外部智能体：这条消息交给所选外部智能体执行（external_agent_task）——
+    // 未就绪 / 无会话 / 桥拒绝都**就地说明**：不清空输入、不改道 HAI、不写全局错误。
+    if (extPickActive) {
+      const agent = extPickedAgent
+      if (!agent || !isAgentSelectable(agent)) {
+        const reasonKey = agent ? agentUnavailableReasonKey(agent) : 'externalAgents.reason.error'
+        setAgentNotice(
+          t('externalAgents.error.notReady')
+            .replace('{name}', agent ? agentDisplayName(agent) : externalAgentPick)
+            .replace('{reason}', t(reasonKey ?? 'externalAgents.reason.error')),
+        )
+        return
+      }
+      if (!activeSessionId) {
+        setAgentNotice(t('externalAgents.error.noSession'))
+        return
+      }
+      const body = withDocRefs(raw)
+      if (!body) {
+        if (attachments.length) setAttachmentNotice(t('composer.agent.textOnly'))
+        return
+      }
+      setAgentNotice('')
+      setExpanding(true)
+      try {
+        const res = await startExternalAgentTask({
+          sessionId: activeSessionId,
+          agentId: agent.id,
+          prompt: body,
+        })
+        if (!res.ok) {
+          setAgentNotice(res.error || t('externalAgents.error.taskFailed'))
+          return
+        }
+        rememberInput()
+        setText('')
+        setCmdMenu(false)
+        setAttachments([])
+        setDocRefs([])
+      } finally {
+        setExpanding(false)
+      }
+      return
+    }
     setExpanding(true)
     const lines = raw.split('\n')
     const first = lines[0].trim()
@@ -1871,6 +1940,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
           </div>
         ) : null}
         {attachmentNotice && <div className="attach-notice" role="status" aria-live="polite">{attachmentNotice}</div>}
+        {agentNotice && <div className="attach-notice" role="alert">{agentNotice}</div>}
         <div className="input-wrap">
           <div className="input-hl" aria-hidden>
             <div className="input-hl-inner" ref={hlRef}>{displayText ? highlightInput(displayText, slashCommands) : ''}</div>
@@ -1886,7 +1956,9 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                     .replace('{d}', fmtDuration(Math.max(0, checkNow - activeHook.startedAt)))
                 : compressing ? t('composer.compressing.wait')
                   : queueFull ? t('composer.queueFull').replace('{n}', String(QUEUE_CAP))
-                    : t(focused ? 'composer.placeholderSub' : mobile ? 'composer.placeholderMobile' : 'composer.placeholder')
+                    : focused ? t('composer.placeholderSub')
+                      : extPickActive ? t('composer.placeholderExternal').replace('{name}', extPickName)
+                        : t(mobile ? 'composer.placeholderMobile' : 'composer.placeholder')
             }
             value={displayText}
             readOnly={queueFull || compressing || preview.show}
@@ -2037,17 +2109,24 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
         <div className="row2">
           {/* 模式恒在最左（P 布局决策）；模型/思考强度/上下文/发送归右组 */}
           {!mobile && (
-            <ChipMenu
-              className="mode-chip"
-              label={<><span className="compact-chip-icon"><AccessIcon size={14} /></span><span className="chip-full-label"><span style={{ color: 'var(--text-3)' }}>{t('composer.mode')}</span> <span className="mono">{modes.find((m) => m.key === mode)?.label ?? mode}</span></span></>}
-              items={modes}
-              value={mode}
-              disabled={compressing || Boolean(focused)}
-              title={focused ? t('composer.subInherited') : undefined}
-              onSelect={compressing ? () => undefined : switchMode}
-            />
+            <>
+              <ChipMenu
+                className="mode-chip"
+                label={<><span className="compact-chip-icon"><AccessIcon size={14} /></span><span className="chip-full-label"><span style={{ color: 'var(--text-3)' }}>{t('composer.mode')}</span> <span className="mono">{modes.find((m) => m.key === mode)?.label ?? mode}</span></span></>}
+                items={modes}
+                value={mode}
+                disabled={compressing || Boolean(focused)}
+                title={focused ? t('composer.subInherited') : undefined}
+                onSelect={compressing ? () => undefined : switchMode}
+              />
+              {/* 智能体选择器：内置 HAI / 外部智能体（紧挨模式 chip，窄档只留图标） */}
+              <AgentPickerChip
+                disabled={compressing || Boolean(focused)}
+                title={focused ? t('composer.subInherited') : undefined}
+              />
+            </>
           )}
-          {!mobile && capsOpen && (
+          {!mobile && capsOpen && !extPickActive && (
             <CapsPop
               onClose={() => setCapsOpen(false)}
               onInsert={(cmd) => {
@@ -2061,6 +2140,23 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
             {/* 手机不渲染这一整段（模型/Effort/能力/上下文环）：allowlist 里没有
                 switch_model/effort/mode 与 compact，点了只会 403 —— 见函数头的 variant 注释。 */}
             {!mobile && (
+              <>
+            {/* 选中外部智能体时：模型 / Effort / 服务档位由该外部智能体管理 —— 不展示
+                可点的 HAI 芯片，替换为一枚只读的「由 <Agent> 管理」芯片（§6.2）。 */}
+            {extPickActive ? (
+              <span
+                className="model-chip agent-managed-chip"
+                role="note"
+                aria-label={t('composer.agentManagedBy').replace('{name}', extPickName)}
+                title={t('composer.agentManagedByTitle')}
+              >
+                <span className="compact-chip-icon"><AgentGlyph id={externalAgentPick} name={extPickName} icon={extPickedAgent?.icon} size={14} /></span>
+                <span className="chip-full-label agent-pick-full">
+                  <AgentGlyph id={externalAgentPick} name={extPickName} icon={extPickedAgent?.icon} size={14} />
+                  <span className="agent-pick-name">{t('composer.agentManagedBy').replace('{name}', extPickName)}</span>
+                </span>
+              </span>
+            ) : (
               <>
             <div
               ref={chipRef}
@@ -2182,6 +2278,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                 onSelect={compressing ? () => undefined : switchServiceTier}
               />
             )}
+              </>
+            )}
             {/* 能力入口（设计 index.html:901）：图标 + 「能力」+ 数量 + chevron，落在
                 Effort 之后。数量 = 启用技能 + 内置斜杠命令（这个输入框真能触发的清单），
                 点它写入 `/` 打开**同一份**菜单 —— 不另造一份能力表。 */}
@@ -2191,8 +2289,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
               onClick={() => setCapsOpen((v) => !v)}
               aria-expanded={capsOpen}
               aria-haspopup="dialog"
-              disabled={queueFull || compressing || Boolean(focused)}
-              title={focused ? t('composer.subInherited') : t('composer.caps.hint').replace('{n}', String(slashItems.length))}
+              disabled={queueFull || compressing || Boolean(focused) || extPickActive}
+              title={focused ? t('composer.subInherited') : extPickActive ? t('composer.agentManagedByTitle') : t('composer.caps.hint').replace('{n}', String(slashItems.length))}
               aria-label={t('composer.caps.aria').replace('{n}', String(slashItems.length))}
             >
               <LayersIcon size={12} />

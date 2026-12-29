@@ -6,6 +6,8 @@ import { UnifiedDiff } from './ui'
 import { prettyArgs } from '../lib/toolSummary'
 import { pluginToolLabel } from '../surfaces/plugin/entries'
 import JsonView from './JsonView'
+import { ExternalAgentBadge } from './agents/ExternalAgentBadge'
+import { inferAgentIdFromToolName, resolveTaskAgentId } from '../lib/externalAgents'
 
 // 审批（HITL）等待窗口的兜底值（秒）：**只在事件没带 timeout_ms 时**用于倒计时
 // （老事件/其他宿主）。桌面端桥接层会注入 timeout_ms（= 后端审批等待窗口，2026-09-20 起 30 分钟）。
@@ -26,6 +28,15 @@ export default function ApprovalCard({ a, ownerLabel, folded, onToggleFold }: {
   const [args, setArgs] = useState('')
   const [showArgs, setShowArgs] = useState(false)
   const approve = useAppStore((s) => s.approve)
+  // 外部智能体归属：客户端字段优先 → store 的 taskMap（按 agent_task_id）→ 工具名
+  // `external.<agent>.<tool>` 兜底 —— 刷新/旧事件（checkpoint 不存 agentId）也能还原。
+  const externalAgents = useAppStore((s) => s.externalAgents)
+  const externalAgentTaskMap = useAppStore((s) => s.externalAgentTaskMap)
+  const extAgentId = a.agentId
+    ?? resolveTaskAgentId(a.taskId, undefined, externalAgentTaskMap, externalAgents)
+    ?? inferAgentIdFromToolName(a.name, externalAgents)
+  const extAgent = extAgentId ? externalAgents.find((x) => x.id === extAgentId) : undefined
+  const extName = extAgent?.name ?? extAgentId ?? ''
   // 倒计时窗口：事件带的 timeout_ms 优先（与后端同源），缺省回退兜底值
   const windowMs = (a.timeoutMs && a.timeoutMs > 0 ? a.timeoutMs : APPROVAL_TIMEOUT * 1000)
   const startedAt = a.arrivedAt ?? Date.now()
@@ -81,6 +92,11 @@ export default function ApprovalCard({ a, ownerLabel, folded, onToggleFold }: {
         } : undefined}
       >
         {onToggleFold && <span className="chev" aria-hidden="true">{folded ? '▸' : '▾'}</span>}
+        {extAgentId && (
+          <span className="appr-ext-badge">
+            <ExternalAgentBadge variant="full" agentId={extAgentId} name={extName} icon={extAgent?.icon} size={13} />
+          </span>
+        )}
         <span style={{ color: 'var(--warning)' }}>✦</span> {t('approval.pending').replace('{name}', displayName)}
         {ownerLabel && <span className="appr-owner mono">　{ownerLabel}</span>}
         {path && <span className="mono" style={{ color: 'var(--text-3)', fontWeight: 400, fontSize: 12 }}>　{path}</span>}
@@ -90,6 +106,9 @@ export default function ApprovalCard({ a, ownerLabel, folded, onToggleFold }: {
           </span>
         )}
       </h3>
+      {!folded && extAgentId && (
+        <div className="appr-ext-note">{t('approval.externalNote')}</div>
+      )}
       {folded ? null : hasDiff ? (
         <>
           <div className="appr-diff">

@@ -11,6 +11,7 @@
 // 只按 run/task 的父子锚点连边，**不按时间排序猜**：并发派发时时间序等于没有信息。
 import type { AsyncTaskStatus } from '../store/useAppStore'
 import { toolNodeLabel } from './toolSummary'
+import { resolveTaskAgentId, type ExternalAgentInfo } from './externalAgents'
 
 export type AgentNodeKind = 'agent' | 'task'
 
@@ -41,6 +42,8 @@ export interface AgentTreeInput {
    *  同一 run 的卡片状态是后到的（interrupting 等），不能被先到的 runNode 挡住；
    *  不同 run 仍以 startedAt 判新旧，避免旧卡晚到把续跑打回上一轮。 */
   priority?: number
+  /** 外部智能体归属（task_id 映射或标签前缀推断；客户端字段）。 */
+  agentId?: string
 }
 
 export interface AgentTreeNode {
@@ -68,6 +71,8 @@ export interface AgentTreeNode {
   last: boolean
   /** 祖先是否还有后续兄弟节点（决定每层竖线画不画）：长度 = depth - 1 */
   guides: boolean[]
+  /** 外部智能体归属（有值时树/会话头用外部智能体 glyph 而不是通用 Bot/Clock）。 */
+  agentId?: string
 }
 
 /**
@@ -116,6 +121,7 @@ export function buildAgentTree(input: AgentTreeInput[], opts?: { order?: 'asc' |
           if (it.label) prev.label = it.label
           if (it.parentId) prev.parentId = it.parentId
           if (it.kind === 'agent') prev.kind = 'agent'
+          if (it.agentId) prev.agentId = it.agentId
           if (it.process) prev.process = true
           rank.set(id, itRank)
         }
@@ -131,6 +137,7 @@ export function buildAgentTree(input: AgentTreeInput[], opts?: { order?: 'asc' |
       if (!prev.label && it.label) prev.label = it.label
       if (!prev.taskId && it.taskId) prev.taskId = it.taskId
       if (!prev.toolName && it.toolName) prev.toolName = it.toolName
+      if (!prev.agentId && it.agentId) prev.agentId = it.agentId
       if (it.process) prev.process = true
       if (!prev.startedAt && it.startedAt) prev.startedAt = it.startedAt
       // 同一 run：来源等级不低才允许覆盖运行态。卡片（1）能盖 runNode（0），
@@ -163,6 +170,7 @@ export function buildAgentTree(input: AgentTreeInput[], opts?: { order?: 'asc' |
       taskId: it.taskId || undefined,
       toolName: it.toolName || undefined,
       process: it.process || undefined,
+      agentId: it.agentId || undefined,
       depth: 1, // 占位，下面按父链重算
       status: it.status,
       startedAt: it.startedAt,
@@ -376,6 +384,8 @@ export interface ViewAgentBlock {
   parentTaskId?: string
   taskId?: string
   label?: string
+  /** 外部智能体归属（客户端字段；缺省时按 label 前缀 + agents 兜底推断）。 */
+  agentId?: string
   status?: string
   spawnedAt?: number
   durMs?: number
@@ -395,6 +405,8 @@ export interface ViewTaskBlock {
   startedAt?: number
   promoted?: boolean
   process?: boolean
+  /** 外部智能体归属（客户端字段；缺省时按 label 前缀 + agents 兜底推断）。 */
+  agentId?: string
 }
 
 /**
@@ -412,7 +424,14 @@ export interface ViewTaskBlock {
 export function agentTreeFromView(
   runNodes: ViewRunNode[],
   blocks: readonly (ViewAgentBlock | ViewTaskBlock)[],
+  agentContext?: { agents?: readonly ExternalAgentInfo[]; taskMap?: Record<string, string> },
 ): AgentTreeNode[] {
+  // 外部智能体归属兜底：块/节点自带 agentId 优先；否则 taskMap → 标签前缀（刷新后
+  // 客户端字段丢失时仍能画对 glyph）。
+  const agentIdOf = (taskId: string | undefined, label: string | undefined, explicit?: string): string | undefined => {
+    if (explicit && explicit !== 'hai') return explicit
+    return resolveTaskAgentId(taskId, label, agentContext?.taskMap, agentContext?.agents)
+  }
   // runId → 节点键（父链查找用；必须先于建图算好，否则「父的 taskId」还没确定）
   const keyOfRun = new Map<string, string>()
   for (const b of blocks) {
@@ -434,6 +453,7 @@ export function agentTreeFromView(
       kind: 'agent',
       label: n.label,
       taskId: n.taskId,
+      agentId: agentIdOf(n.taskId, n.label),
       status: runStatusToNode(n.status),
       startedAt: n.startedAt,
       durMs: n.durMs,
@@ -453,6 +473,7 @@ export function agentTreeFromView(
         kind: 'agent',
         label: b.label,
         taskId: b.taskId,
+        agentId: agentIdOf(b.taskId, b.label, b.agentId),
         status: b.status as AgentNodeStatus | undefined,
         startedAt: b.spawnedAt,
         durMs: b.durMs,
@@ -471,6 +492,7 @@ export function agentTreeFromView(
       // 一排一模一样的 "bash"（2026-12 用户报障：四个 bash 完全分不清谁是谁）。
       label: b.kind === 'async_task' ? b.label : toolNodeLabel(b.name ?? '', b.args ?? ''),
       taskId: b.taskId,
+      agentId: agentIdOf(b.taskId, b.kind === 'async_task' ? b.label : undefined, b.agentId),
       toolName: b.kind === 'async_task' ? b.toolName : b.name,
       process: b.kind === 'tool' ? b.process : undefined,
       status: b.status as AgentNodeStatus | undefined,

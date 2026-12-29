@@ -2908,6 +2908,9 @@ func (m *manager) dispatch(c command) {
 	if m.dispatchVoice(c) {
 		return
 	}
+	if m.dispatchExternalAgentCommands(c) {
+		return
+	}
 	// TEMP-STARTUP A9：命令耗时（仅启动相关命令，避免全量噪音）
 	cmdStart := time.Now()
 	defer func() {

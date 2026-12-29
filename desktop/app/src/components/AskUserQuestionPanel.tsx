@@ -10,6 +10,7 @@ import { validateComponent, type ComponentSpec } from '../lib/widgetSpec'
 import { fieldsOf, optionsOf } from './widgets/widgetState'
 import { useT } from '../i18n'
 import { useScopedQuestion } from './sessionScope'
+import { ExternalAgentBadge } from './agents/ExternalAgentBadge'
 import './ask-runtime.css'
 // 新 kind（form 的字段列表）沿用原生组件的同一套 token 样式（--paper-3 / --ink-line /
 // --radius / --focus-ring）：提问面板与围栏组件是同一件事的两个入口，样式不该分两套。
@@ -104,6 +105,7 @@ export default function AskUserQuestionPanel() {
   // 这里只做展示过滤（别人的提问不该在你眼前挡住面板）。
   const question = useScopedQuestion()
   const answerQuestion = useAppStore((s) => s.answerQuestion)
+  const externalAgents = useAppStore((s) => s.externalAgents)
   // 每题**自由输入**（'' = 没写）：choice/multi 是补充说明，text 是整题回答；
   // confirm 的 reason 也放这里（一题只有一种 kind，同一格不会冲突）。
   // 84 审计 B4：选中态与自由输入**解耦** —— 点选只写 pickedIdx/multiSel，不再把
@@ -461,6 +463,15 @@ export default function AskUserQuestionPanel() {
         >
           <span className="chev" aria-hidden="true">{folded ? '▸' : '▾'}</span>
           <span className="q-mark">?</span> {t('ask.title')}
+          {question.agentId && (
+            <ExternalAgentBadge
+              variant="full"
+              agentId={question.agentId}
+              name={externalAgents.find((a) => a.id === question.agentId)?.name ?? question.agentId}
+              size={12}
+              className="ask-ext-badge"
+            />
+          )}
           {cd && (
             <span
               className={`mono dock-countdown${cd.leftMs === 0 ? ' over' : cd.leftMs <= 60_000 ? ' soon' : ''}`}

@@ -5,8 +5,9 @@ import { useVoiceStore } from '../voice/voiceStore'
 import { useT } from '../i18n'
 import { meshUUID, meshToken } from '../lib/meshRand'
 import { copyText } from '../lib/clipboard'
-import { AccessIcon, BarChart, ChevronDown, EyeIcon, EyeOffIcon, Gear, Globe, HookIcon, LayersIcon, PaletteIcon, PinIcon, RefreshIcon, SendIcon, SessionIcon, Smartphone, Sparkles, TerminalIcon, UsersIcon } from './icons'
+import { AccessIcon, BarChart, Bot, ChevronDown, EyeIcon, EyeOffIcon, Gear, Globe, HookIcon, LayersIcon, PaletteIcon, PinIcon, RefreshIcon, SendIcon, SessionIcon, Smartphone, Sparkles, TerminalIcon, UsersIcon } from './icons'
 import { BrowserSettingsEditor } from './BrowserSettingsEditor'
+import ExternalAgentsTab from './ExternalAgentsTab'
 import { ComputerSettingsEditor } from './ComputerSettingsEditor'
 import { IMSettingsEditor } from './IMSettingsEditor'
 import AppearanceTab from './AppearanceTab'
@@ -30,7 +31,7 @@ import { EFFORT_VALUES, chooseModelOnProviderSwitch, effortChoices, modelsForPro
 
 // 左侧导航分组（5 组 14 项：基础 / 模型 / 能力 / 连接 / 数据）。
 // 表驱动而非七段硬编码：新增模块只加一行，分组标题由 label 决定（null = 不显示分组标题）。
-type SettingsTab = 'general' | 'appearance' | 'shortcuts' | 'provider' | 'mcp' | 'hooks' | 'plugin' | 'surfaces' | 'im' | 'mesh' | 'conversation' | 'mobile' | 'memory' | 'usage' | 'update'
+type SettingsTab = 'general' | 'appearance' | 'shortcuts' | 'provider' | 'mcp' | 'hooks' | 'plugin' | 'surfaces' | 'externalAgents' | 'im' | 'mesh' | 'conversation' | 'mobile' | 'memory' | 'usage' | 'update'
 const NAV_GROUPS: { id: string; label: string | null; items: { key: SettingsTab; label: string; icon: ReactElement }[] }[] = [
   {
     id: 'base',
@@ -56,6 +57,8 @@ const NAV_GROUPS: { id: string; label: string | null; items: { key: SettingsTab;
       { key: 'plugin', label: 'settings.plugin', icon: <AccessIcon size={14} /> },
       // 面板（Surface）：~/.go-code/surfaces/ 里的自定义 UI；宿主插件是上面那条 `plugin`。
       { key: 'surfaces', label: 'settings.surfaces', icon: <LayersIcon size={14} /> },
+      // 外部智能体（External Agents）：探测/启停本机已安装的 Codex / Claude Code / Antigravity…
+      { key: 'externalAgents', label: 'settings.externalAgents', icon: <Bot size={14} /> },
     ],
   },
   {
@@ -87,6 +90,9 @@ const NAV_GROUPS: { id: string; label: string | null; items: { key: SettingsTab;
   },
 ]
 
+// 有效分区集合（store 里 settingsTab 是 string：SettingsModal 的本地窄化判据）
+const SETTINGS_TABS: ReadonlySet<string> = new Set(NAV_GROUPS.flatMap((g) => g.items.map((it) => it.key)))
+
 // 设置弹窗：两栏（左窄导航 + 右宽内容），背景虚化（.modal-hint.blur backdrop-filter）。
 // 分区见 NAV_GROUPS：通用、外观、快捷键、模型服务、外部工具、自动化、插件、面板、消息接入、
 // 会话协作、群聊引擎、手机连接、项目记忆、用量、软件更新。
@@ -96,12 +102,14 @@ export default function SettingsModal() {
   const t = useT()
   const inSettings = useAppStore((s) => s.inSettings)
   const closeSettings = useAppStore((s) => s.closeSettings)
-  const [tab, setTab] = useState<SettingsTab>('general')
+  // 当前分区由 store 持有：openSettings() 回 'general'；openSettingsTab('externalAgents')
+  // 让选择器底部的「管理外部智能体…」能直达对应页。未知值一律回 'general'。
+  const settingsTab = useAppStore((s) => s.settingsTab)
+  const setSettingsTab = useAppStore((s) => s.setSettingsTab)
+  const tab = SETTINGS_TABS.has(settingsTab) ? (settingsTab as SettingsTab) : 'general'
+  const setTab = (next: SettingsTab) => setSettingsTab(next)
 
-  // 打开时重置到通用；Esc 关闭
-  useEffect(() => {
-    if (inSettings) setTab('general')
-  }, [inSettings])
+  // Esc 关闭（分区持久在 store，不改写 —— 关闭后从入口再开会由 openSettings 重置）
   useEffect(() => {
     if (!inSettings) return
     const onKey = (e: KeyboardEvent) => {
@@ -156,6 +164,7 @@ export default function SettingsModal() {
           {tab === 'hooks' && <HooksTab />}
           {tab === 'plugin' && <PluginTab />}
           {tab === 'surfaces' && <SurfacesPage />}
+          {tab === 'externalAgents' && <ExternalAgentsTab />}
           {tab === 'im' && <IMTab />}
           {tab === 'mesh' && <MeshTab />}
           {tab === 'conversation' && <ConversationTab />}

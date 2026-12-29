@@ -13,6 +13,9 @@ import { agentDurationOf } from '../lib/agentDuration'
 import { fmtUsd, UsageChip } from './ui'
 import { useScopedCompression } from './sessionScope'
 import { Bot, ChevronRight, Clock } from './icons'
+import { AgentGlyph } from './agents/AgentGlyph'
+import { ExternalAgentBadge } from './agents/ExternalAgentBadge'
+import { resolveTaskAgentId } from '../lib/externalAgents'
 import { useT } from '../i18n'
 
 // 子智能体「子会话」视图：选中左栏树里的某个子智能体时，叙述区展示**它**的一切。
@@ -44,6 +47,9 @@ export const AgentSessionView = memo(function AgentSessionView({ focus }: { focu
   const runNodes = useAppStore((s) => s.runNodes)
   const blocks = useAppStore((s) => s.blocks)
   const detached = useAppStore((s) => s.agentDetached)
+  // 外部智能体归属（会话头 glyph +「外部」胶囊；刷新后靠 taskMap/标签前缀还原）
+  const externalAgents = useAppStore((s) => s.externalAgents)
+  const externalAgentTaskMap = useAppStore((s) => s.externalAgentTaskMap)
   const focusAgent = useAppStore((s) => s.focusAgent)
   const interruptTask = useAppStore((s) => s.interruptTask)
   const loadAgentHistory = useAppStore((s) => s.loadAgentHistory)
@@ -58,8 +64,11 @@ export const AgentSessionView = memo(function AgentSessionView({ focus }: { focu
     [allBlocks],
   )
   const roots = useMemo(
-    () => agentTreeFromView(runNodes, treeBlocks as Parameters<typeof agentTreeFromView>[1]),
-    [runNodes, treeBlocks],
+    () => agentTreeFromView(runNodes, treeBlocks as Parameters<typeof agentTreeFromView>[1], {
+      agents: externalAgents,
+      taskMap: externalAgentTaskMap,
+    }),
+    [runNodes, treeBlocks, externalAgents, externalAgentTaskMap],
   )
   const chain = useMemo(() => pathOfNode(roots, nodeId), [roots, nodeId])
   // 卡片按**真实 runId** 找；退化到 taskId（agent 卡片先到、runNode 已收敛的恢复场景）。
@@ -229,9 +238,17 @@ export const AgentSessionView = memo(function AgentSessionView({ focus }: { focu
     ),
   }
 
+  const extAgentId = resolveTaskAgentId(currentTaskId ?? node.taskId, card?.label ?? node.label, externalAgentTaskMap, externalAgents)
+  const extAgent = extAgentId ? externalAgents.find((a) => a.id === extAgentId) : undefined
+  const extName = extAgent?.name ?? extAgentId ?? ''
+
   const header = (
     <div className="as-hd">
-      <span className="as-icon" aria-hidden="true">{node.kind === 'task' ? <Clock size={14} /> : <Bot size={14} />}</span>
+      <span className="as-icon" aria-hidden="true">
+        {extAgentId
+          ? <AgentGlyph id={extAgentId} name={extName} icon={extAgent?.icon} size={14} />
+          : node.kind === 'task' ? <Clock size={14} /> : <Bot size={14} />}
+      </span>
       {/* 面包屑：祖先链每一层都可点（递归场景下直接回到上游某一层） */}
       <span className="as-crumb">
         {chain.slice(0, -1).map((a) => (
@@ -247,6 +264,7 @@ export const AgentSessionView = memo(function AgentSessionView({ focus }: { focu
         ))}
         <span className="as-crumb-cur" title={node.label}>{node.label}</span>
       </span>
+      {extAgentId && <ExternalAgentBadge variant="pill" agentId={extAgentId} name={extName} />}
       <span className={`as-st mono st-${statusCls(currentStatus)}`}>{statusLabel({ ...node, status: currentStatus }, t)}</span>
       {usage && (usage.input > 0 || usage.output > 0) && (
         <UsageChip

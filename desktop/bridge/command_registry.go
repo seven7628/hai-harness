@@ -75,6 +75,13 @@ const (
 	CmdVoiceStateGet            Command = "voice_state_get"
 	CmdVoiceCleanup             Command = "voice_cleanup"
 
+	// —— 外部智能体（ACP v1；desktop/externalagent）——
+	// external_agents_* 为设置类命令（不需要 workspace/session）；external_agent_task 按会话发起任务。
+	CmdExternalAgentsList    Command = "external_agents_list"
+	CmdExternalAgentsRefresh Command = "external_agents_refresh"
+	CmdExternalAgentsSet     Command = "external_agents_set"
+	CmdExternalAgentTask     Command = "external_agent_task"
+
 	// —— 右栏终端（PTY 控制面；docs/TERMINAL_BRIDGE_SPEC.md §1.4） ——
 	// 数据面不走 NDJSON，而是 pty_ticket 返回的一次性 ticket + /pty WebSocket
 	// （见 pty.go）。三条命令只负责「建/取票/关」，字节流全在 WS 上。

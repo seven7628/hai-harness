@@ -1,6 +1,7 @@
 import type { Transport, BridgeExitInfo, AppSettings, ProviderSaveInput, ProviderCfg, MCPServerCfg, ExternalSkillsStatus, ExternalSkillsImportResult, OAuthStatus, InputHistoryItem, InputHistoryReply, IMConfig, IMChat, IMRouteCfg, PtyCreateResult, PtyTicketResult, PtyCloseResult } from './types'
 import type { BridgeCommand } from '../store/events'
 import { sttAudioExt, sttEndpointRoot, sttIsLocalService } from '../lib/sttConfig'
+import type { ExternalAgentInfo, ExternalAgentTask } from '../lib/externalAgents'
 import type { MCPProjectInfo, MCPProjectServer, HookSectionView } from '../store/useAppStore'
 import currentProjectReadmeZh from '../../../../README.zh-CN.md?raw'
 import haiLogoDarkUrl from '../../../../brand/hai-logo-dark.svg?no-inline'
@@ -789,6 +790,32 @@ class MockTransport implements Transport {
   private hubAgentCreateNo = 0
   // 每群脚本代际：hub_conversation_stop 换代后，未到点的任务卡/流式回调全部作废（N9）。
   private hubGroupGen = new Map<string, number>()
+  // —— 外部智能体（External Agents，浏览器 mock）——
+  // 三个示例内置 agent 覆盖三态：Claude Code = 已检测未启用；Codex = 已就绪；
+  // Antigravity = 未安装。external_agents_set 就地改这份清单，选择器/设置页都能联动。
+  // defaultExternalAgents() 保留一份「目录默认」：remove 内置条目 = 清掉覆盖回到默认。
+  private defaultExternalAgents(): ExternalAgentInfo[] {
+    return [
+      {
+        id: 'claude', name: 'Claude Code', description: 'Anthropic Claude Code（ACP 适配器）', icon: 'claude',
+        source: 'builtin', command: 'claude', args: [], enabled: false, auto_approve: false,
+        installed: true, version: '1.0.0', status: 'disabled',
+      },
+      {
+        id: 'codex', name: 'Codex', description: 'OpenAI Codex（ACP 适配器）', icon: 'codex',
+        source: 'builtin', command: 'codex', args: ['--acp'], enabled: true, auto_approve: false,
+        installed: true, version: '0.5.0', status: 'ready',
+      },
+      {
+        id: 'antigravity', name: 'Antigravity', description: 'Google Antigravity（agy acp）', icon: 'antigravity',
+        source: 'builtin', command: 'agy', args: ['acp', '--process-per-session'], enabled: false, auto_approve: false,
+        installed: false, status: 'not_installed', status_detail: '未找到命令 agy（PATH）',
+      },
+    ]
+  }
+  private externalAgentsList: ExternalAgentInfo[] = this.defaultExternalAgents()
+  private externalAgentTasks: ExternalAgentTask[] = []
+  private externalTaskSeq = 0
 
   /** 浏览器回归/截图用的场景开关（?hubFixture=cards|needs|tasks）；默认 mock 保持原样。 */
   private hubFixture(): string {
@@ -4634,6 +4661,142 @@ class MockTransport implements Transport {
         const backup = files.has(path) ? `${path}.${Date.now()}.bak` : ''
         files.set(path, content)
         this.respond(cmd, { path, backup, bytes: content.length, effective: 'next_run' })
+        break
+      }
+      // —— 外部智能体（External Agents，浏览器 mock）——
+      case 'external_agents_list':
+      case 'external_agents_refresh': {
+        this.respond(cmd, { agents: this.externalAgentsList, tasks: this.externalAgentTasks })
+        break
+      }
+      case 'external_agents_set': {
+        const p = cmd.payload ?? {}
+        const id = typeof p.id === 'string' ? p.id.trim() : ''
+        const strList = (v: unknown): string[] | undefined =>
+          Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined
+        const envOf = (v: unknown): Record<string, string> | undefined => {
+          if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined
+          const out: Record<string, string> = {}
+          for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+            if (typeof val === 'string') out[k] = val
+          }
+          return out
+        }
+        const applyPatch = (cur: ExternalAgentInfo): ExternalAgentInfo => {
+          const next: ExternalAgentInfo = { ...cur }
+          if (typeof p.name === 'string' && p.name.trim()) next.name = p.name.trim()
+          if (typeof p.description === 'string') next.description = p.description
+          if (typeof p.command === 'string' && p.command.trim()) next.command = p.command.trim()
+          const args = strList(p.args)
+          if (args) next.args = args
+          const env = envOf(p.env)
+          if (env) next.env = env
+          if (typeof p.enabled === 'boolean') next.enabled = p.enabled
+          if (typeof p.auto_approve === 'boolean') next.auto_approve = p.auto_approve
+          // mock 的 status 跟着启停/安装态走（与真桥的探测结果同向）。
+          if (!next.installed) next.status = 'not_installed'
+          else if (!next.enabled) next.status = 'disabled'
+          else if (next.status !== 'error') next.status = 'ready'
+          return next
+        }
+        if (p.remove === true) {
+          if (!id) {
+            this.respondErr(cmd, 'remove requires id')
+            break
+          }
+          // 与真桥同向：自定义 → 摘掉；内置 → 清掉覆盖回到目录默认；未知 id 幂等成功。
+          const builtin = this.defaultExternalAgents().find((a) => a.id === id)
+          if (builtin) {
+            this.externalAgentsList = this.externalAgentsList.map((a) => (a.id === id ? builtin : a))
+          } else {
+            this.externalAgentsList = this.externalAgentsList.filter((a) => a.id !== id)
+          }
+          this.respond(cmd, { agents: this.externalAgentsList, tasks: this.externalAgentTasks })
+          break
+        }
+        if (id) {
+          const idx = this.externalAgentsList.findIndex((a) => a.id === id)
+          if (idx < 0) {
+            this.respondErr(cmd, `unknown external agent: ${id}`)
+            break
+          }
+          this.externalAgentsList = this.externalAgentsList.map((a) => (a.id === id ? applyPatch(a) : a))
+          this.respond(cmd, { agents: this.externalAgentsList, tasks: this.externalAgentTasks })
+          break
+        }
+        // 新建自定义 agent（省略 id）：name + command 必填。
+        const name = typeof p.name === 'string' ? p.name.trim() : ''
+        const command = typeof p.command === 'string' ? p.command.trim() : ''
+        if (!name || !command) {
+          this.respondErr(cmd, 'name and command are required')
+          break
+        }
+        const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || `agent-${++this.externalTaskSeq}`
+        const newId = `custom-${slug}`
+        const fresh: ExternalAgentInfo = applyPatch({
+          id: newId, name, source: 'custom', command, args: [], enabled: true, installed: true, status: 'ready',
+        })
+        // 同 id 覆盖（幂等）；否则追加。
+        this.externalAgentsList = this.externalAgentsList.some((a) => a.id === newId)
+          ? this.externalAgentsList.map((a) => (a.id === newId ? fresh : a))
+          : [...this.externalAgentsList, fresh]
+        this.respond(cmd, { agents: this.externalAgentsList, tasks: this.externalAgentTasks })
+        break
+      }
+      case 'external_agent_task': {
+        const sid = this.cmdSid(cmd)
+        const agentId = String(cmd.payload?.agent_id ?? '')
+        const prompt = String(cmd.payload?.prompt ?? '')
+        const title = typeof cmd.payload?.title === 'string' ? cmd.payload.title.trim() : ''
+        const agent = this.externalAgentsList.find((a) => a.id === agentId)
+        if (!agent) {
+          this.respondErr(cmd, `unknown external agent: ${agentId}`)
+          break
+        }
+        if (!agent.enabled) {
+          this.respondErr(cmd, `external agent disabled: ${agentId}`)
+          break
+        }
+        if (agent.status !== 'ready') {
+          this.respondErr(cmd, `external agent not ready: ${agentId}`)
+          break
+        }
+        const seq = ++this.externalTaskSeq
+        const taskId = `task-mock-${seq}`
+        const runId = `run-ext-${seq}`
+        const taskTitle = title || prompt.split('\n')[0].trim().slice(0, 32) || agent.name
+        // 桥的命名约定：`<Agent 显示名> · <title>`（卡片/树/审批的归属都靠它兜底）。
+        const label = `${agent.name} · ${taskTitle}`
+        this.externalAgentTasks = [
+          ...this.externalAgentTasks,
+          { task_id: taskId, agent_id: agentId, name: label, status: 'running' },
+        ]
+        this.respond(cmd, { task_id: taskId, agent_id: agentId, name: label })
+        this.afterBg(120, () => this.emit({
+          event_type: 'task_started', session_id: sid, task_id: taskId, tool_name: 'external_agent',
+          name: label, async: true, status: 'running', timestamp: ts(),
+        }), sid)
+        this.afterBg(160, () => this.emit({
+          event_type: 'agent_start', session_id: sid, run_id: runId, depth: 1, task_id: taskId,
+          name: label, content: label, model: agentId, timestamp: ts(),
+        }), sid)
+        this.afterBg(220, () => this.emit({
+          event_type: 'content_chunk', session_id: sid, run_id: runId,
+          content: `${agent.name}（mock）已接手：${taskTitle}`, timestamp: ts(),
+        }), sid)
+        this.afterBg(260, () => this.emit({
+          event_type: 'agent_end', session_id: sid, run_id: runId, depth: 1, name: label,
+          content: 'done', finish_reason: 'end', model: agentId, timestamp: ts(),
+        }), sid)
+        this.afterBg(280, () => {
+          this.externalAgentTasks = this.externalAgentTasks.map((t) =>
+            t.task_id === taskId ? { ...t, status: 'completed' } : t,
+          )
+          this.emit({
+            event_type: 'task_end', session_id: sid, task_id: taskId, status: 'completed',
+            result: `${agent.name}（mock）done`, timestamp: ts(),
+          })
+        }, sid)
         break
       }
       default:
