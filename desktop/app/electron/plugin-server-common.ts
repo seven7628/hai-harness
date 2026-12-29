@@ -7,7 +7,7 @@
 //   4. 复用「已在跑的服务」之前判新鲜度（旧进程 = 旧代码，见 staleServerReason）。
 import fs from 'node:fs'
 import path from 'node:path'
-import { augmentPathWithNode } from './node-path'
+import { augmentPathWithNode, augmentPathWithLocalBin } from './node-path'
 
 /** spawn 到就绪的缺省上限（与 bridge 的 surfaceWebStartDefaultTimeoutMS 同值）。 */
 export const DEFAULT_SERVER_TIMEOUT_MS = 20000
@@ -52,6 +52,8 @@ export function serverSpawnEnv(
   const env = { ...baseServerEnv(src), ...manifestEnv }
   const augmented = augmentPathWithNode(env.PATH, opts)
   if (augmented && augmented !== env.PATH) env.PATH = augmented
+  const withLocalBin = augmentPathWithLocalBin(env.PATH, opts)
+  if (withLocalBin && withLocalBin !== env.PATH) env.PATH = withLocalBin
   return env
 }
 

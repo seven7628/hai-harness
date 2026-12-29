@@ -191,7 +191,7 @@ func Start(ctx context.Context, spec Spec, h Handlers) (Session, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cmd := exec.Command(spec.Command, spec.Args...)
+	cmd := exec.Command(ResolveCommand(spec.Command), spec.Args...)
 	if spec.Workspace != "" {
 		cwd := spec.Workspace
 		if abs, err := filepath.Abs(cwd); err == nil {

@@ -141,3 +141,55 @@ func TestDetectSkipsNpxVersionProbe(t *testing.T) {
 		t.Fatal("Detect ran `npx --version` (would trigger downloads)")
 	}
 }
+
+// Bare command names not on PATH must still be found in the fallback dirs:
+// the DSH desktop app installs its `dsh` launcher into ~/.local/bin, which a
+// Finder/Dock-launched bridge does not have on PATH.
+func TestDetectFallsBackToSearchDirs(t *testing.T) {
+	ClearDetectCache()
+	defer ClearDetectCache()
+
+	prev := fallbackSearchDirs
+	dir := t.TempDir()
+	fallbackSearchDirs = func() []string { return []string{dir} }
+	defer func() { fallbackSearchDirs = prev }()
+
+	bin := filepath.Join(dir, "fakeagent-fallback-test")
+	script := "#!/bin/sh\necho 'fakeagent 9.9.9'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	// A non-executable file of the same name in another dir must not count.
+	nonExecDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonExecDir, "fakeagent-noexec-test"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write non-exec: %v", err)
+	}
+	t.Setenv("PATH", t.TempDir())
+
+	installed, version, err := Detect("fakeagent-fallback-test")
+	if err != nil {
+		t.Fatalf("Detect(fallback) error: %v", err)
+	}
+	if !installed || version != "fakeagent 9.9.9" {
+		t.Fatalf("Detect(fallback) = %v %q, want true/9.9.9", installed, version)
+	}
+
+	// Hosts spawn through the same resolution (PATH alone would ENOENT).
+	if got := ResolveCommand("fakeagent-fallback-test"); got != bin {
+		t.Fatalf("ResolveCommand = %q, want %q", got, bin)
+	}
+
+	// Only executable files in a fallback dir qualify.
+	fallbackSearchDirs = func() []string { return []string{nonExecDir} }
+	installed, _, err = Detect("fakeagent-noexec-test")
+	if err != nil || installed {
+		t.Fatalf("Detect(non-exec) = %v %v, want false nil", installed, err)
+	}
+
+	// Explicit paths are never guessed into another directory.
+	fallbackSearchDirs = func() []string { return []string{dir} }
+	installed, _, err = Detect(filepath.Join(nonExecDir, "fakeagent-fallback-test"))
+	if err != nil || installed {
+		t.Fatalf("Detect(explicit missing path) = %v %v, want false nil", installed, err)
+	}
+}

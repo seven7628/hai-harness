@@ -13,7 +13,7 @@ import { closeAllPluginApps, hideAllPluginApps, registerPluginAppIpc, setPluginA
 // 登录同步：一键导入用户 Chrome 登录状态（读+解密 → 写入 Electron partition；见 chrome-import.ts）
 import { importCookiesToPartition } from './chrome-import'
 import type { ChromeCookie as ImportableChromeCookie } from './chrome-cookies-read'
-import { augmentPathWithNode } from './node-path'
+import { augmentPathWithNode, augmentPathWithLocalBin } from './node-path'
 import { isMainWindowPermissionAllowed } from './permission-policy'
 // 敏感目录判定（.ssh/.aws 等）：@ 引用读取与本地图片通道共用同一份，见 fs-guard.ts
 import { isSensitiveFsPath } from './fs-guard'
@@ -549,6 +549,11 @@ function bridgeEnv(): NodeJS.ProcessEnv {
   // 探测逻辑见 node-path.ts（pathForNode/augmentPathWithNode，纯函数可单测）。
   const augmented = augmentPathWithNode(env.PATH)
   if (augmented !== env.PATH) env.PATH = augmented
+  // 用户级 ~/.local/bin 无条件补：它不在最小 PATH 上，却住着用户装的 CLI
+  // （DSH 桌面版「管理 dsh 命令…」把 dsh 启动器装在这里）——缺它时外部智能体
+  // 探测 exec.LookPath("dsh") 报「未安装」。见 node-path.ts。
+  const withLocalBin = augmentPathWithLocalBin(env.PATH)
+  if (withLocalBin !== env.PATH) env.PATH = withLocalBin
   // 手机端页面（/m/）：和桌面渲染页一样走**一个磁盘目录**，不 embed、不 zip、不缓存。
   // dev = 仓库 desktop/app/dist-mobile；打包态 = Resources/mobile-web（extraResources）。
   env.HAI_MOBILE_WEB_DIR = bundledMobileWebDir()

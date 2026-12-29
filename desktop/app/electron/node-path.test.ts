@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { pathForNode, augmentPathWithNode, hasNodeOnPath, versionNums, nodeDirCandidates, nodeVersionRoots } from './node-path.ts'
+import { pathForNode, augmentPathWithNode, augmentPathWithLocalBin, hasNodeOnPath, versionNums, nodeDirCandidates, nodeVersionRoots } from './node-path.ts'
 
 const PLAT = process.platform === 'win32' ? 'win32' : 'darwin'
 const EXE = PLAT === 'win32' ? 'node.exe' : 'node'
@@ -125,4 +125,23 @@ test('augmentPathWithNode：PATH 无 node 且探测不到 → 原 PATH', () => {
   const cur = '/usr/bin:/bin'
   const out = augmentPathWithNode(cur, { home: fakeHome(), platform: PLAT })
   assert.equal(out, cur)
+})
+
+test('augmentPathWithLocalBin：目录存在且 PATH 没有 → 前插 ~/.local/bin', () => {
+  const home = fakeHome()
+  const localBin = path.join(home, '.local', 'bin')
+  fs.mkdirSync(localBin, { recursive: true })
+  const out = augmentPathWithLocalBin('/usr/bin:/bin', { home })
+  assert.equal(out, localBin + path.delimiter + '/usr/bin:/bin')
+})
+
+test('augmentPathWithLocalBin：PATH 已有（含尾斜杠写法）→ 不动；目录不存在 → 不动', () => {
+  const home = fakeHome()
+  const localBin = path.join(home, '.local', 'bin')
+  // 目录还不存在：即便 PATH 里没有也不注入（不引入幻影目录）
+  assert.equal(augmentPathWithLocalBin('/usr/bin:/bin', { home }), '/usr/bin:/bin')
+  fs.mkdirSync(localBin, { recursive: true })
+  assert.equal(augmentPathWithLocalBin(localBin + path.delimiter + '/usr/bin', { home }), localBin + path.delimiter + '/usr/bin')
+  assert.equal(augmentPathWithLocalBin('/usr/bin:' + localBin + path.sep, { home }), '/usr/bin:' + localBin + path.sep)
+  assert.equal(augmentPathWithLocalBin(undefined, { home }), localBin + path.delimiter)
 })

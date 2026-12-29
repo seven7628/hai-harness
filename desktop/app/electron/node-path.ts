@@ -149,3 +149,23 @@ export function augmentPathWithNode(currentPath: string | undefined, opts?: { ho
   if (!found) return currentPath
   return found.binDir + path.delimiter + (currentPath || '')
 }
+
+// augmentPathWithLocalBin 把用户级 ~/.local/bin 并入 PATH（缺则前插，已有则不动）。
+//
+// 背景同 node：GUI（Finder/Dock）启动的 bridge 只有最小 PATH。用户级 CLI 装在这一层
+// ——DSH 桌面版「管理 dsh 命令…」把 dsh 启动器写到 ~/.local/bin，PATH 里没有它，
+// exec.LookPath("dsh") 就报「未安装」。目录不存在时不动 PATH（不引入幻影目录）。
+export function augmentPathWithLocalBin(currentPath: string | undefined, opts?: { home?: string }): string | undefined {
+  const home = opts?.home ?? os.homedir()
+  const dir = path.join(home, '.local', 'bin')
+  const entries = (currentPath ?? '').split(path.delimiter).filter(Boolean)
+  if (entries.some((d) => path.normalize(d).replace(/[\\/]+$/, '') === path.normalize(dir).replace(/[\\/]+$/, ''))) {
+    return currentPath
+  }
+  try {
+    if (!fs.statSync(dir).isDirectory()) return currentPath
+  } catch {
+    return currentPath
+  }
+  return dir + path.delimiter + (currentPath || '')
+}

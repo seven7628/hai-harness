@@ -98,6 +98,13 @@ it encodes the decisions that are expensive to re-derive and easy to regress.
   look at their own history, and every denial turned into an approval prompt. Two escapes are
   still real and must stay closed: symlinks **and** hardlinks into a secret file (EvalSymlinks
   cannot see hardlinks — inode compare, `isHardlinkToProtected`).
+- **User-level CLIs live in `~/.local/bin`; the bridge must see it.** A desktop app started from
+  Finder/Dock inherits launchd's minimal PATH, so `exec.LookPath("dsh")` reported "not installed" even
+  though the DSH desktop app was installed (its "管理 dsh 命令…" writes the `dsh` launcher into
+  `~/.local/bin`). Electron `bridgeEnv` / `serverSpawnEnv` now prepend `~/.local/bin` unconditionally
+  (`augmentPathWithLocalBin`), and `externalagent` falls back to `~/.local/bin`, `/usr/local/bin`,
+  `/opt/homebrew/bin` for bare command names **and spawns through `ResolveCommand`** — probe and spawn
+  must resolve the same binary, or detection says ready and the child dies ENOENT.
 
 ## 2. Before you push
 
@@ -664,7 +671,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | Surface 插件工具（`scope: global` / `web.tool_api` / `/plugin:<id>`） | `go test ./desktop/bridge/ -run 'Surface\|Plugin'`, `cd desktop/app && npm run test:surface-index && npm run test:slash-ref && npm run e2e:mcp-ref` |
 | 随包内置插件（安装/升级/保留启停/卸载墓碑） | `go test ./desktop/bridge/ -run 'BuiltinSurface\|Surface'`, `cd desktop/vendor/builtin-surfaces/context-insights && node --test server.test.mjs`, `bash desktop/vendor/create-mode-skills/create-mode/scripts/install-smoke.sh "$PWD/desktop/vendor/builtin-surfaces/context-insights"` |
 | ACP 适配器（`desktop/acp` + `hai-acp`：独立进程经现有 bridge NDJSON 翻译，零核心改动、单向依赖；compaction_update / list 游标分页 / session/resume） | `go test ./desktop/acp/... -count=1 -race`（fake bridge、golden、双向 import 分层测试）；`go build ./desktop/acp/cmd/hai-acp`；真机联调：`cd desktop/app && npm run e2e:acp`（`hai-bridge` + `hai-acp`，temp HOME：`initialize` / `session/new|list|load|resume` / `set_mode` / `prompt` 错误面） |
-| 外部智能体（`desktop/externalagent` + `external_agents_list/refresh/set`、`external_agent_task` + 设置页/Composer 选择器/任务与审批徽标；elicitation→AskUserQuestion、`remove:true`、选择持久化） | `go test ./desktop/externalagent/... -count=1 && go test ./desktop/bridge -run 'ExternalAgent|ElicitationSchema' -count=1`, `cd desktop/app && npm run test:external-agents && npm run test:external-agents-store && npm run e2e:external-agents`（+ `npx tsc --noEmit -p tsconfig.json && npm run lint`） |
+| 外部智能体（`desktop/externalagent` + `external_agents_list/refresh/set`、`external_agent_task` + 设置页/Composer 选择器/任务与审批徽标；elicitation→AskUserQuestion、`remove:true`、选择持久化） | `go test ./desktop/externalagent/... -count=1 && go test ./desktop/bridge -run 'ExternalAgent|ElicitationSchema' -count=1`, `cd desktop/app && npm run test:external-agents && npm run test:external-agents-store && npm run e2e:external-agents`（+ `npx tsc --noEmit -p tsconfig.json && npm run lint`）；改 PATH/探测兜底时加 `npm run test:node-path && npm run test:plugin-server-common` |
 | headless CLI 与 ACP 分发（`hai-exec` stream-json v1 / `@hai/cli` npx 包装 / `HAI-acp-<v>-macos-arm64.zip` / `packaging/acp/agent.json`） | `go test ./desktop/acp/exec/... -count=1 && go build ./desktop/acp/cmd/hai-acp ./desktop/acp/cmd/hai-exec`, `node --check packaging/npm/bin/hai.js && node --test packaging/npm/test/hai-test.mjs` |
 
 Environment caveats: this repo's full `go test ./desktop/bridge/` expects macOS Seatbelt, `fsnotify`, and

@@ -144,3 +144,23 @@ test('staleServerReason：进程比入口脚本旧 ⇒ 报错（带 pid 与时�
   // 坏 startedAt：同样跳过（缺信息不等于旧代码）
   assert.equal(staleServerReason({ pid: 1, startedAt: 'not-a-date' }, entry, newer), undefined)
 })
+
+test('serverSpawnEnv：home 下有 ~/.local/bin 时并入 PATH（用户级 CLI 如 dsh 要靠它被找到）', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'plugin-server-localbin-'))
+  const localBin = path.join(home, '.local', 'bin')
+  fs.mkdirSync(localBin, { recursive: true })
+  // 屏蔽本机真实 node 探测，只测 ~/.local/bin 这一条
+  const savedPath = process.env.GO_CODE_NODE_PATH_OVERRIDE
+  const savedVers = process.env.GO_CODE_NODE_VERSION_OVERRIDE
+  process.env.GO_CODE_NODE_PATH_OVERRIDE = '/nonexistent-override'
+  process.env.GO_CODE_NODE_VERSION_OVERRIDE = '/nonexistent-override'
+  try {
+    const env = serverSpawnEnv({}, { PATH: '/usr/bin:/bin', HOME: home } as NodeJS.ProcessEnv, { home, platform: process.platform })
+    assert.ok(env.PATH.startsWith(localBin + path.delimiter), `PATH 应前插 ${localBin}：${env.PATH}`)
+  } finally {
+    if (savedPath === undefined) delete process.env.GO_CODE_NODE_PATH_OVERRIDE
+    else process.env.GO_CODE_NODE_PATH_OVERRIDE = savedPath
+    if (savedVers === undefined) delete process.env.GO_CODE_NODE_VERSION_OVERRIDE
+    else process.env.GO_CODE_NODE_VERSION_OVERRIDE = savedVers
+  }
+})

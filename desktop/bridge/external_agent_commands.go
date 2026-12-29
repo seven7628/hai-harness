@@ -134,7 +134,7 @@ func externalAgentPayload(r resolvedExternalAgent, det externalDetectResult) map
 			statusDetail = "未配置启动命令"
 		case !installed:
 			status = "not_installed"
-			statusDetail = "未在 PATH 中找到可执行命令"
+			statusDetail = "未找到可执行命令（已查 PATH 与 ~/.local/bin 等常见目录）"
 		default:
 			status = "ready"
 		}
