@@ -19,10 +19,22 @@ All notable changes to this project are documented here. The format follows
   白名单放行 `realtime_model` / `realtime_base_url`。会话打不开 / 中途断线 / 非流式模型
   自动回落原有快照重转与整段转写；桌宠 actor 一次 utterance 一条会话（预卷补喂、
   打开期攒帧 ≤3s、打断预卷、在线时伪流式与投机终稿让位）。
+- **外部智能体模型侧工具**：新增 `external_agent` / `external_agent_send` /
+  `external_agent_interrupt` / `external_agent_resume` / `external_agent_list`（direct 与
+  codemode 均可达，只在至少启用一个外部智能体时注册；schema 字节稳定，动态清单走工具结果）。
+  支持运行中排队发送、同 task_id 续跑（ACP `session/resume` 接回原会话，失败回落
+  `session/load`）、磁盘记录桥接重启 adopt；Composer 发起的任务仍只走事件/任务卡。
 - **测试与验收**：`go test ./voice/...`（流式客户端单测 + actor 真流式单测）、
   `npm run test:mic-realtime`、`npm run e2e:mic-realtime`（真 Chromium 假麦 + 脚本化
   `/v1/realtime`：append-only、16k 声明、实时在线时跳过快照、停止后整段润色、
   非流式回落）；live 验收见 AGENTS.md §6「真流式 ASR」行。
+
+### Fixed
+
+- 外部智能体：PATH 缺 `~/.local/bin` 等目录时误报「未安装」（探测与 ACP spawn 走同一解析，
+  Electron bridge/plugin 子进程环境补 `~/.local/bin`）。
+- 已摘离为后台任务的工具不再冒充当前活动：Working 头、输入框上沿运行条与左栏会话行
+  跟随真实活动变化（后台任务仍在任务卡/子智能体树可见）。
 
 ## [0.7.0] - 2026-12-29
 
