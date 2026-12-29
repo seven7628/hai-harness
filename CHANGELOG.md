@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
+### Added
+
+- **真流式 ASR（`/v1/realtime`）—— 话筒与桌宠实时语音的说话中字幕边走边出、只增不改。**
+  说话中的回显改为模型级增量解码（append-only：已显示过的字不再被重写），端点/停止后
+  仍由 Qwen3-ASR 整段转写给出终稿（中文与标点更准）。流式后端可与整段后端分址配置
+  （`voice.asr.realtime_base_url` / `settings.stt.realtime_base_url`，空 = 与 `base_url`
+  同址；本机默认接 X-ASR-zh-en 的 sherpa-onnx CPU sidecar `:8001`，模型
+  `x-asr-zh-en-480ms`），设置页新增「流式模型」「流式服务地址」字段，`settings-store`
+  白名单放行 `realtime_model` / `realtime_base_url`。会话打不开 / 中途断线 / 非流式模型
+  自动回落原有快照重转与整段转写；桌宠 actor 一次 utterance 一条会话（预卷补喂、
+  打开期攒帧 ≤3s、打断预卷、在线时伪流式与投机终稿让位）。
+- **测试与验收**：`go test ./voice/...`（流式客户端单测 + actor 真流式单测）、
+  `npm run test:mic-realtime`、`npm run e2e:mic-realtime`（真 Chromium 假麦 + 脚本化
+  `/v1/realtime`：append-only、16k 声明、实时在线时跳过快照、停止后整段润色、
+  非流式回落）；live 验收见 AGENTS.md §6「真流式 ASR」行。
+
 ## [0.7.0] - 2026-12-29
 
 ### Added
