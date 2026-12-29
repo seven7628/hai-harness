@@ -52,8 +52,13 @@ func fakeNotify(method string, params any) {
 	fakeWrite(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
 }
 
+// fakeCurrentSessionID is the session id the fake agent announces in
+// session/update (session/new gives fakeSessionID; a resumed session keeps the
+// id the client passed in).
+var fakeCurrentSessionID = fakeSessionID
+
 func fakeSendUpdate(update map[string]any) {
-	fakeNotify("session/update", map[string]any{"sessionId": fakeSessionID, "update": update})
+	fakeNotify("session/update", map[string]any{"sessionId": fakeCurrentSessionID, "update": update})
 }
 
 func fakeTextChunk(text string) {
@@ -128,6 +133,7 @@ func runFakeACP() int {
 	var nextAgentReqID int64 = 100
 	var pendingPromptID json.RawMessage
 	var sessionCwd string
+	resumedSessionID := ""
 
 	for msg := range lines {
 		method := fakeRawString(msg, "method")
@@ -165,6 +171,22 @@ func runFakeACP() int {
 				"protocolVersion":   1,
 				"agentCapabilities": map[string]any{},
 			})
+		case "session/resume", "session/load":
+			if mode != "resume_ok" {
+				fakeError(id, -32601, "Method not found: "+method)
+				continue
+			}
+			var params struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(msg["params"], &params)
+			if params.SessionID == "" {
+				fmt.Fprintln(os.Stderr, "bad resume params")
+				return 11
+			}
+			resumedSessionID = params.SessionID
+			fakeCurrentSessionID = params.SessionID
+			fakeResult(id, map[string]any{})
 		case "session/new":
 			var params struct {
 				Cwd        string            `json:"cwd"`
@@ -320,6 +342,9 @@ func runFakeACP() int {
 					}
 				}
 				fakeTextChunk("elicit=" + action + " content=" + content)
+				fakeResult(id, map[string]any{"stopReason": "end_turn"})
+			case "resume_ok":
+				fakeTextChunk("resumed:" + resumedSessionID)
 				fakeResult(id, map[string]any{"stopReason": "end_turn"})
 			case "noisy":
 				// Non-JSON lines interleaved with valid JSON-RPC must be ignored,

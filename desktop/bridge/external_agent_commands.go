@@ -193,6 +193,8 @@ func (m *manager) externalAgentsSetCmd(c command) {
 			}
 		}
 		externalagent.ClearDetectCache()
+		// 启用清单变了 → 工具面要跟着对齐（external_agent* 只在有启用者时注册）。
+		m.rebuildAll()
 		m.externalAgentsListCmd(c, false)
 		return
 	}
@@ -322,6 +324,8 @@ func (m *manager) externalAgentsSetCmd(c command) {
 		return
 	}
 	externalagent.ClearDetectCache()
+	// 启用清单变了 → 工具面要跟着对齐（external_agent* 只在有启用者时注册）。
+	m.rebuildAll()
 	m.externalAgentsListCmd(c, false)
 }
 
@@ -360,7 +364,7 @@ func (m *manager) externalAgentTaskCmd(c command) {
 		m.respCode(c, false, "prompt 不能为空", "bad_request", nil)
 		return
 	}
-	task, err := startExternalTask(bs, agent, prompt, str(p, "title"))
+	task, err := startExternalTask(bs, agent, prompt, str(p, "title"), externalTaskOptions{})
 	if err != nil {
 		m.respCode(c, false, "启动外部智能体任务失败: "+err.Error(), "external_agent_start_failed", nil)
 		return
@@ -399,25 +403,13 @@ func (m *manager) externalInterruptTaskCmd(c command) bool {
 			return false
 		}
 	}
-	t.mu.Lock()
-	st := t.status
-	switch st {
-	case "completed", "failed", "interrupted":
-		t.mu.Unlock()
+	already, err := t.requestInterrupt()
+	if err != nil {
 		m.respCode(c, false, "task already finished", "task_finished", nil)
 		return true
-	case "interrupting":
-		// 幂等：已在中断中，重复命令仍回 ok（只回一次响应，不再重复 cancel）。
-		t.mu.Unlock()
-		m.resp(c, true, "", map[string]any{"task_id": taskID})
-		return true
 	}
-	t.status = "interrupting"
-	cancel := t.cancel
-	t.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+	// 幂等：已在 interrupting 时重复命令仍回 ok（只回一次响应，不再重复 cancel）。
+	_ = already
 	m.resp(c, true, "", map[string]any{"task_id": taskID})
 	return true
 }

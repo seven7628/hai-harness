@@ -498,6 +498,56 @@ func TestHostRequestsDeclinedAndUnsupported(t *testing.T) {
 	}
 }
 
+func TestSessionIDExposed(t *testing.T) {
+	sess, err := Start(context.Background(), fakeSpec(t, "happy", nil), Handlers{})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		_ = sess.Close(context.Background())
+		_ = sess.Wait()
+	}()
+	if got := sess.SessionID(); got != fakeSessionID {
+		t.Fatalf("SessionID = %q, want %q", got, fakeSessionID)
+	}
+}
+
+func TestStartResumesExistingSession(t *testing.T) {
+	rec := &updateRecorder{}
+	spec := fakeSpec(t, "resume_ok", nil)
+	spec.SessionID = "resume-me-42"
+	sess, err := Start(context.Background(), spec, Handlers{OnUpdate: rec.onUpdate, OnLog: rec.onLog})
+	if err != nil {
+		t.Fatalf("Start resume: %v", err)
+	}
+	defer func() {
+		_ = sess.Close(context.Background())
+		_ = sess.Wait()
+	}()
+	if got := sess.SessionID(); got != "resume-me-42" {
+		t.Fatalf("SessionID = %q, want resume-me-42", got)
+	}
+	if _, err := sess.Prompt(context.Background(), "continue"); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	if got := textOf(rec.snapshot()); got != "resumed:resume-me-42" {
+		t.Fatalf("prompt text = %q, want resumed:resume-me-42", got)
+	}
+}
+
+func TestStartResumeUnsupportedReportsBothMethods(t *testing.T) {
+	spec := fakeSpec(t, "happy", nil)
+	spec.SessionID = "no-such-session"
+	_, err := Start(context.Background(), spec, Handlers{})
+	if err == nil {
+		t.Fatal("Start succeeded, want resume failure")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "session/resume") || !strings.Contains(msg, "session/load") {
+		t.Fatalf("Start error = %q, want both resume methods mentioned", msg)
+	}
+}
+
 func TestStartRejectsUnsupportedProtocolVersion(t *testing.T) {
 	_, err := Start(context.Background(), fakeSpec(t, "bad_version", nil), Handlers{})
 	if err == nil || !strings.Contains(err.Error(), "protocol version") {

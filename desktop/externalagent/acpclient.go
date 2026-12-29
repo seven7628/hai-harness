@@ -52,6 +52,10 @@ type Spec struct {
 	Env         map[string]string
 	Workspace   string
 	AutoApprove bool
+	// SessionID resumes an existing ACP session (session/resume, falling back to
+	// session/load for agents that only implement the older method) instead of
+	// creating a new one with session/new. Empty = create a new session.
+	SessionID string
 }
 
 // UsageCost is the ACP cost payload (ISO 4217 currency or "credits").
@@ -146,6 +150,10 @@ type PromptResult struct {
 
 // Session is one running ACP agent session (one child process).
 type Session interface {
+	// SessionID is the ACP session id (session/new result, or the id passed in
+	// Spec.SessionID when resuming). It is stable for the life of the session
+	// and is what a later Start(Spec{SessionID: ...}) resumes.
+	SessionID() string
 	Prompt(ctx context.Context, text string) (PromptResult, error)
 	Cancel(ctx context.Context) error
 	Close(ctx context.Context) error
@@ -330,12 +338,15 @@ type acpSession struct {
 
 	nextID atomic.Int64
 
-	mu         sync.Mutex
-	pending    map[int64]chan rpcResponse
-	sessionID  string
-	promptCtx  context.Context
-	badLines   int
-	stderrRing []string
+	mu        sync.Mutex
+	pending   map[int64]chan rpcResponse
+	sessionID string
+	// suppressUpdates drops session/update notifications while a session/load
+	// replay is in flight (history must not be re-emitted as new content).
+	suppressUpdates bool
+	promptCtx       context.Context
+	badLines        int
+	stderrRing      []string
 
 	exitMu  sync.Mutex
 	exitErr error
@@ -395,6 +406,15 @@ func (s *acpSession) handshake(ctx context.Context) error {
 			cwd = "."
 		}
 	}
+	if resumeID := strings.TrimSpace(s.spec.SessionID); resumeID != "" {
+		if err := s.resumeSession(ctx, resumeID, cwd); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.sessionID = resumeID
+		s.mu.Unlock()
+		return nil
+	}
 	raw, err = s.call(ctx, "session/new", map[string]any{
 		"cwd":        cwd,
 		"mcpServers": []any{},
@@ -421,6 +441,36 @@ func (s *acpSession) sessionIDValue() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.sessionID
+}
+
+// SessionID implements Session: the ACP session id (resume token for a later Start).
+func (s *acpSession) SessionID() string { return s.sessionIDValue() }
+
+// resumeSession attaches to an existing ACP session. Prefers session/resume
+// (current ACP; dsh implements it and returns without replaying history); falls
+// back to session/load (older ACP: the agent replays the conversation through
+// session/update) when resume is rejected. Updates are suppressed while
+// session/load runs so replayed history never reaches the host as new content.
+func (s *acpSession) resumeSession(ctx context.Context, sid, cwd string) error {
+	params := map[string]any{"sessionId": sid, "cwd": cwd, "mcpServers": []any{}}
+	_, resumeErr := s.call(ctx, "session/resume", params)
+	if resumeErr == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("session/resume: %w", resumeErr)
+	}
+	s.mu.Lock()
+	s.suppressUpdates = true
+	s.mu.Unlock()
+	_, loadErr := s.call(ctx, "session/load", params)
+	s.mu.Lock()
+	s.suppressUpdates = false
+	s.mu.Unlock()
+	if loadErr == nil {
+		return nil
+	}
+	return fmt.Errorf("session/resume: %w (session/load fallback: %v)", resumeErr, loadErr)
 }
 
 func (s *acpSession) setPromptCtx(ctx context.Context) {
@@ -1166,6 +1216,12 @@ func (s *acpSession) handleSessionUpdate(params json.RawMessage) {
 
 func (s *acpSession) emitUpdate(u Update) {
 	if s.h.OnUpdate == nil {
+		return
+	}
+	s.mu.Lock()
+	suppressed := s.suppressUpdates
+	s.mu.Unlock()
+	if suppressed {
 		return
 	}
 	defer func() {

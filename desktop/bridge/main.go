@@ -7097,6 +7097,9 @@ func (m *manager) buildLoop(ws *workspaceRuntime, sid, prov, model, effort strin
 		m.registerSurfaceTools(eng)
 		// 全局 surface 工具：scope=global 的插件工具注册到所有项目会话（发现不启动 runtime）。
 		m.registerGlobalSurfaceTools(eng, sid)
+		// 外部智能体（ACP）模型侧工具：仅当设置里至少启用了一个外部智能体时注册
+		//（未启用 = 零常驻 schema；external_agents_set 保存后 rebuildAll 对齐工具面）。
+		m.registerExternalAgentTools(eng, workspace, sid)
 	}
 	startupLog("A7.newSessionEngine", engStart)
 	// TEMP-STARTUP A7：newProvider

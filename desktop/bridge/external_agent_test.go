@@ -7,7 +7,9 @@ package main
 // 任务中断（自有 id 拦截 + 未知 id 回落主 switch）、失败路径（启动即退出 / prompt error）。
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,16 +17,20 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/seven7628/hai-harness/tools"
 )
 
 const extFakeAgentScript = `'use strict';
 const readline = require('readline');
 const mode = process.env.FAKE_ACP_MODE || 'happy';
-const sessionId = 'fake-session-1';
+let currentSessionId = 'fake-session-1';
+let resumed = false;
+let promptCount = 0;
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
 const result = (id, r) => send({ jsonrpc: '2.0', id, result: r });
 const errorResp = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
-const update = (u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } });
+const update = (u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: currentSessionId, update: u } });
 const text = (t) => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t } });
 
 let pendingPrompt = null;
@@ -46,7 +52,18 @@ rl.on('line', (line) => {
     return;
   }
   if (msg.method === 'session/new') {
-    result(msg.id, { sessionId });
+    result(msg.id, { sessionId: currentSessionId });
+    return;
+  }
+  if (msg.method === 'session/resume' || msg.method === 'session/load') {
+    if (mode === 'resume_unsupported') {
+      errorResp(msg.id, -32601, 'Method not found: ' + msg.method);
+      return;
+    }
+    const p = msg.params || {};
+    if (p.sessionId) currentSessionId = p.sessionId;
+    resumed = true;
+    result(msg.id, {});
     return;
   }
   if (msg.method === 'session/cancel') {
@@ -57,6 +74,25 @@ rl.on('line', (line) => {
     return;
   }
   if (msg.method !== 'session/prompt') return;
+  promptCount++;
+  if (mode === 'slow_turns') {
+    if (promptCount === 1) {
+      setTimeout(() => {
+        text('turn1');
+        if (pendingPrompt === msg.id) pendingPrompt = null;
+        result(msg.id, { stopReason: 'end_turn' });
+      }, 400);
+      return;
+    }
+    text('turn2');
+    result(msg.id, { stopReason: 'end_turn' });
+    return;
+  }
+  if (mode === 'resume_echo') {
+    text('resumed:' + (resumed ? 'yes' : 'no'));
+    result(msg.id, { stopReason: 'end_turn' });
+    return;
+  }
 
   if (mode === 'slow_cancel') {
     pendingPrompt = msg.id;
@@ -73,7 +109,7 @@ rl.on('line', (line) => {
     send({
       jsonrpc: '2.0', id: reqId, method: 'elicitation/create',
       params: {
-        sessionId,
+        sessionId: currentSessionId,
         message: 'configure',
         mode: 'form',
         requestedSchema: {
@@ -105,7 +141,7 @@ rl.on('line', (line) => {
     send({
       jsonrpc: '2.0', id: reqId, method: 'session/request_permission',
       params: {
-        sessionId,
+        sessionId: currentSessionId,
         toolCall: { toolCallId: 'call-1', title: 'bash: ls', kind: 'execute', rawInput: { command: 'ls' } },
         options: [
           { optionId: 'opt-allow-once', name: 'Allow once', kind: 'allow_once' },
@@ -1360,5 +1396,356 @@ func TestExternalAgentInterruptWrongSessionFallsThrough(t *testing.T) {
 	})
 	if ok || code != "task_finished" || errMsg == "" {
 		t.Fatalf("interrupt after finish: ok=%v code=%q err=%q", ok, code, errMsg)
+	}
+}
+
+// ── 模型侧工具（external_agent / _send / _interrupt / _resume / _list）──────────
+
+func extToolCall(t *testing.T, bs *bridgeSession, name, args string) (string, error) {
+	t.Helper()
+	tl, err := bs.eng.GetTool(context.Background(), name)
+	if err != nil {
+		t.Fatalf("tool %s: %v", name, err)
+	}
+	return tl.Call(context.Background(), name, args)
+}
+
+func extToolSpawn(t *testing.T, bs *bridgeSession, args string) (taskID string, raw string) {
+	t.Helper()
+	raw, err := extToolCall(t, bs, "external_agent", args)
+	if err != nil {
+		t.Fatalf("external_agent: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatalf("external_agent result json: %v (%s)", err, raw)
+	}
+	taskID = str(out, "task_id")
+	if str(out, "status") != "started" || taskID == "" {
+		t.Fatalf("external_agent result = %s", raw)
+	}
+	return taskID, raw
+}
+
+func extWaitTaskEnd(t *testing.T, buf *syncBuf, taskID, status string, n int) {
+	t.Helper()
+	extWaitFor(t, fmt.Sprintf("task_end(%s) x%d", status, n), 10*time.Second, func() bool {
+		count := 0
+		for _, l := range readAllLines(buf) {
+			if l["event_type"] != "task_end" || str(l, "task_id") != taskID {
+				continue
+			}
+			if status == "" || str(l, "status") == status {
+				count++
+			}
+		}
+		return count >= n
+	})
+}
+
+func extWaitTaskResultDelivered(t *testing.T, buf *syncBuf, taskID, status string, n int) {
+	t.Helper()
+	extWaitFor(t, fmt.Sprintf("task_result_delivered(%s) x%d", status, n), 10*time.Second, func() bool {
+		count := 0
+		for _, l := range readAllLines(buf) {
+			if l["event_type"] != "task_result_delivered" || str(l, "task_id") != taskID {
+				continue
+			}
+			if status == "" || str(l, "status") == status {
+				count++
+			}
+		}
+		return count >= n
+	})
+}
+
+func TestExternalAgentToolsGatedByEnabledAgents(t *testing.T) {
+	m, buf := testManager(t)
+	ws := t.TempDir()
+	sid := newSessionID(t, m, buf, ws)
+	bs := m.get(ws, sid)
+	names := []string{"external_agent", "external_agent_send", "external_agent_interrupt", "external_agent_resume", "external_agent_list"}
+	for _, name := range names {
+		if _, err := bs.eng.GetTool(context.Background(), name); err == nil {
+			t.Fatalf("session without enabled external agents must not expose %s", name)
+		}
+	}
+	extSetupFakeAgent(t, m, buf, "fake", "happy")
+	for _, name := range names {
+		tl, err := bs.eng.GetTool(context.Background(), name)
+		if err != nil {
+			t.Fatalf("enabling an external agent must register %s (hot rebuild): %v", name, err)
+		}
+		// direct = 声明给模型 + 可在 codemode 脚本里 tools.<name> 调用。
+		if got := tools.ToolExposureOf(tl); got != tools.ExposureDirect || !tools.CallableFromScript(tl) {
+			t.Fatalf("%s exposure = %s (callable=%v), want direct + codemode callable", name, got, tools.CallableFromScript(tl))
+		}
+	}
+	// schema 静态：不含启用清单/工作区等会话状态。
+	rawParams, _ := json.Marshal(mustTool(t, bs, "external_agent").Parameters())
+	for _, leak := range []string{"fake", ws, "Fake Agent"} {
+		if strings.Contains(string(rawParams), leak) {
+			t.Fatalf("external_agent schema must stay byte-stable (leaked %q): %s", leak, rawParams)
+		}
+	}
+	ok, errMsg, code, _ := extDispatchCmd(t, m, buf, "external_agents_set", map[string]any{"id": "fake", "enabled": false})
+	if !ok {
+		t.Fatalf("disable: %s (%s)", errMsg, code)
+	}
+	for _, name := range names {
+		if _, err := bs.eng.GetTool(context.Background(), name); err == nil {
+			t.Fatalf("disabling the last external agent must unregister %s", name)
+		}
+	}
+}
+
+func mustTool(t *testing.T, bs *bridgeSession, name string) interface {
+	Parameters() any
+} {
+	t.Helper()
+	tl, err := bs.eng.GetTool(context.Background(), name)
+	if err != nil {
+		t.Fatalf("tool %s: %v", name, err)
+	}
+	return tl
+}
+
+func TestExternalAgentToolSpawnSendAndResultDelivery(t *testing.T) {
+	m, buf := testManager(t)
+	ws := t.TempDir()
+	extSetupFakeAgent(t, m, buf, "fake", "slow_turns")
+	sid := newSessionID(t, m, buf, ws)
+	bs := m.get(ws, sid)
+
+	taskID, raw := extToolSpawn(t, bs, `{"prompt":"say hi twice","title":"greet"}`)
+	if !strings.Contains(raw, `"agent_id":"fake"`) || !strings.Contains(raw, `greet`) {
+		t.Fatalf("spawn result = %s", raw)
+	}
+
+	// 运行中 send：排队，当前回合结束后送进同一个 ACP 会话。
+	sendRaw, err := extToolCall(t, bs, "external_agent_send", fmt.Sprintf(`{"task_id":%q,"message":"say again"}`, taskID))
+	if err != nil {
+		t.Fatalf("external_agent_send: %v", err)
+	}
+	if !strings.Contains(sendRaw, `"queued"`) {
+		t.Fatalf("send result = %s", sendRaw)
+	}
+
+	extWaitTaskEnd(t, buf, taskID, "completed", 1)
+	lines := readAllLines(buf)
+	var taskStarts, agentStarts, taskEnds int
+	var taskEnd map[string]any
+	var content strings.Builder
+	for _, l := range lines {
+		switch l["event_type"] {
+		case "task_started":
+			if str(l, "task_id") == taskID {
+				taskStarts++
+			}
+		case "agent_start":
+			if str(l, "task_id") == taskID {
+				agentStarts++
+			}
+		case "agent_end":
+			if str(l, "task_id") == taskID && str(l, "finish_reason") != "stop" {
+				t.Fatalf("agent_end finish_reason = %q, want stop", str(l, "finish_reason"))
+			}
+		case "content_chunk":
+			if str(l, "agent_task_id") == taskID {
+				content.WriteString(str(l, "content"))
+			}
+		case "task_end":
+			if str(l, "task_id") == taskID {
+				taskEnds++
+				taskEnd = l
+			}
+		}
+	}
+	if taskEnds != 1 || taskStarts != 1 || agentStarts != 1 {
+		t.Fatalf("queued send must continue the same run: task_started=%d agent_start=%d task_end=%d\n%s", taskStarts, agentStarts, taskEnds, buf.String())
+	}
+	if got := content.String(); got != "turn1turn2" {
+		t.Fatalf("content = %q, want turn1turn2 (both turns in one run)", got)
+	}
+	if str(taskEnd, "status") != "completed" || str(taskEnd, "result") != "turn1turn2" {
+		t.Fatalf("task_end = %v", taskEnd)
+	}
+	// 模型侧发起的任务：结果回注会话（task_result_delivered）。
+	extWaitFor(t, "task_result_delivered", 5*time.Second, func() bool {
+		for _, l := range readAllLines(buf) {
+			if l["event_type"] == "task_result_delivered" && str(l, "task_id") == taskID && str(l, "status") == "completed" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestExternalAgentToolInterruptAndTerminalGuards(t *testing.T) {
+	m, buf := testManager(t)
+	ws := t.TempDir()
+	extSetupFakeAgent(t, m, buf, "fake", "slow_cancel")
+	sid := newSessionID(t, m, buf, ws)
+	bs := m.get(ws, sid)
+
+	taskID, _ := extToolSpawn(t, bs, `{"prompt":"wait forever"}`)
+	extWaitFor(t, "agent content", 5*time.Second, func() bool {
+		for _, l := range readAllLines(buf) {
+			if l["event_type"] == "content_chunk" && str(l, "agent_task_id") == taskID {
+				return true
+			}
+		}
+		return false
+	})
+	raw, err := extToolCall(t, bs, "external_agent_interrupt", fmt.Sprintf(`{"task_id":%q}`, taskID))
+	if err != nil {
+		t.Fatalf("external_agent_interrupt: %v", err)
+	}
+	if !strings.Contains(raw, `"interrupting"`) {
+		t.Fatalf("interrupt result = %s", raw)
+	}
+	extWaitTaskEnd(t, buf, taskID, "interrupted", 1)
+	extWaitTaskResultDelivered(t, buf, taskID, "interrupted", 1)
+
+	// 终态后：再 interrupt 报错；send 报错并指向 resume。
+	if _, err := extToolCall(t, bs, "external_agent_interrupt", fmt.Sprintf(`{"task_id":%q}`, taskID)); err == nil {
+		t.Fatal("interrupting a finished task must error")
+	}
+	_, err = extToolCall(t, bs, "external_agent_send", fmt.Sprintf(`{"task_id":%q,"message":"hi"}`, taskID))
+	if err == nil || !strings.Contains(err.Error(), "external_agent_resume") {
+		t.Fatalf("send after finish error = %v, want pointer to external_agent_resume", err)
+	}
+}
+
+func TestExternalAgentToolResumeContinuesSameTask(t *testing.T) {
+	m, buf := testManager(t)
+	ws := t.TempDir()
+	extSetupFakeAgent(t, m, buf, "fake", "resume_echo")
+	sid := newSessionID(t, m, buf, ws)
+	bs := m.get(ws, sid)
+
+	taskID, _ := extToolSpawn(t, bs, `{"prompt":"first turn"}`)
+	extWaitTaskEnd(t, buf, taskID, "completed", 1)
+
+	raw, err := extToolCall(t, bs, "external_agent_resume", fmt.Sprintf(`{"task_id":%q,"message":"second turn"}`, taskID))
+	if err != nil {
+		t.Fatalf("external_agent_resume: %v", err)
+	}
+	if !strings.Contains(raw, `"resumed"`) || !strings.Contains(raw, taskID) {
+		t.Fatalf("resume result = %s", raw)
+	}
+	extWaitFor(t, "second task_end", 10*time.Second, func() bool {
+		n := 0
+		for _, l := range readAllLines(buf) {
+			if l["event_type"] == "task_end" && str(l, "task_id") == taskID && str(l, "status") == "completed" {
+				n++
+			}
+		}
+		return n >= 2
+	})
+
+	extWaitTaskResultDelivered(t, buf, taskID, "completed", 2)
+
+	lines := readAllLines(buf)
+	var runIDs []string
+	var taskEnds []map[string]any
+	for _, l := range lines {
+		switch l["event_type"] {
+		case "agent_start":
+			if str(l, "task_id") == taskID {
+				runIDs = append(runIDs, str(l, "run_id"))
+			}
+		case "task_end":
+			if str(l, "task_id") == taskID {
+				taskEnds = append(taskEnds, l)
+			}
+		}
+	}
+	if len(runIDs) != 2 || runIDs[0] != "extrun-"+taskID || runIDs[1] != "extrun-"+taskID+"-r2" {
+		t.Fatalf("agent_start run ids = %v", runIDs)
+	}
+	if len(taskEnds) != 2 || str(taskEnds[0], "result") != "resumed:no" || str(taskEnds[1], "result") != "resumed:yes" {
+		t.Fatalf("task_end results = %v / %v", taskEnds[0]["result"], taskEnds[1]["result"])
+	}
+	// 续跑重发 TaskStarted（卡片从终态翻回 running）。
+	nStarted := 0
+	for _, l := range lines {
+		if l["event_type"] == "task_started" && str(l, "task_id") == taskID {
+			nStarted++
+		}
+	}
+	if nStarted != 2 {
+		t.Fatalf("task_started count = %d, want 2 (resume re-announces the task)", nStarted)
+	}
+}
+
+func TestExternalAgentToolResumeAdoptsFromDisk(t *testing.T) {
+	m, buf := testManager(t)
+	ws := t.TempDir()
+	extSetupFakeAgent(t, m, buf, "fake", "resume_echo")
+	sid := newSessionID(t, m, buf, ws)
+	bs := m.get(ws, sid)
+
+	taskID, _ := extToolSpawn(t, bs, `{"prompt":"first turn"}`)
+	extWaitTaskEnd(t, buf, taskID, "completed", 1)
+
+	// 模拟 bridge 重启：内存任务表里没有了，只剩磁盘记录 + agent 自己持久化的会话。
+	externalTasksFor(m).remove(taskID)
+	raw, err := extToolCall(t, bs, "external_agent_resume", fmt.Sprintf(`{"task_id":%q,"message":"after restart"}`, taskID))
+	if err != nil {
+		t.Fatalf("resume after eviction: %v", err)
+	}
+	if !strings.Contains(raw, `"resumed"`) {
+		t.Fatalf("resume result = %s", raw)
+	}
+	extWaitFor(t, "resumed-after-restart task_end", 10*time.Second, func() bool {
+		n := 0
+		for _, l := range readAllLines(buf) {
+			if l["event_type"] == "task_end" && str(l, "task_id") == taskID && str(l, "status") == "completed" {
+				n++
+			}
+		}
+		return n >= 2
+	})
+	extWaitTaskResultDelivered(t, buf, taskID, "completed", 2)
+	// list 也要能看见（磁盘记录 + 内存一致）。
+	raw, err = extToolCall(t, bs, "external_agent_list", `{}`)
+	if err != nil {
+		t.Fatalf("external_agent_list: %v", err)
+	}
+	if !strings.Contains(raw, `"id":"fake"`) || !strings.Contains(raw, taskID) || !strings.Contains(raw, `"resumable":true`) {
+		t.Fatalf("list result = %s", raw)
+	}
+}
+
+func TestExternalAgentToolListAndResumeGuards(t *testing.T) {
+	m, buf := testManager(t)
+	ws := t.TempDir()
+	extSetupFakeAgent(t, m, buf, "fake", "happy")
+	sid := newSessionID(t, m, buf, ws)
+	bs := m.get(ws, sid)
+
+	if _, err := extToolCall(t, bs, "external_agent", `{"prompt":"  "}`); err == nil {
+		t.Fatal("empty prompt must be rejected")
+	}
+	if _, err := extToolCall(t, bs, "external_agent", `{"prompt":"hi","agent_id":"nope"}`); err == nil || !strings.Contains(err.Error(), "external_agent_list") {
+		t.Fatalf("unknown agent error = %v", err)
+	}
+	if _, err := extToolCall(t, bs, "external_agent_resume", `{"task_id":"task-zzzzzzzz"}`); err == nil {
+		t.Fatal("resuming an unknown task must error")
+	}
+	taskID, _ := extToolSpawn(t, bs, `{"prompt":"say hi"}`)
+	extWaitTaskEnd(t, buf, taskID, "completed", 1)
+	extWaitTaskResultDelivered(t, buf, taskID, "completed", 1)
+
+	raw, err := extToolCall(t, bs, "external_agent_list", `{}`)
+	if err != nil {
+		t.Fatalf("external_agent_list: %v", err)
+	}
+	if !strings.Contains(raw, `"id":"fake"`) || !strings.Contains(raw, taskID) || !strings.Contains(raw, `"status":"completed"`) || !strings.Contains(raw, `"resumable":true`) {
+		t.Fatalf("list result = %s", raw)
+	}
+	if _, err := extToolCall(t, bs, "external_agent_send", `{"task_id":"task-zzzzzzzz","message":"hi"}`); err == nil {
+		t.Fatal("send to an unknown task must error")
 	}
 }
