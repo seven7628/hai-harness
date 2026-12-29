@@ -6,6 +6,36 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
+### Added
+
+- **外部智能体（External Agents）——在 HAI 里直接驱动 Claude Code / Codex / Antigravity /
+  OpenCode / Gemini 等桌面 Agent。** 设置页新增「外部智能体」（内置目录 + 检测状态 + 启停 /
+  自动批准 / 自定义条目增删），Composer 新增智能体选择器（键盘可达、选择持久化、被删/停用
+  自动回落 HAI），任务卡 / 车道 / 审批卡统一展示品牌图标 + 应用名 + 「外部」胶囊。
+  底层新增 `desktop/externalagent`（纯标准库 ACP v1 客户端）与 bridge 仅 4 条新命令
+  （`external_agents_list/refresh/set`、`external_agent_task`）+ 1 行 dispatch，零核心流程
+  改动；任务复用现有事件（`agent_task_id`），审批经 `Session.RequestApproval` 全路径配对，
+  外部 elicitation 映射到 `AskUserQuestion`。
+- **HAI 作为 ACP 服务端（`hai-acp`）——让 Zed / JetBrains / Neovim 等 ACP 客户端接入 HAI。**
+  `desktop/acp` 用独立进程经现有 bridge NDJSON 翻译 ACP v1（单向依赖，分层测试锁定）：
+  `initialize` / `session/new|list|load|resume` / `set_mode` / `set_title` / `prompt` /
+  `cancel` / `request_permission` / elicitation；支持 `compaction_update`、`session/list`
+  游标分页与客户端能力协商。
+- **`hai-exec` headless CLI**：`-p/--print`、`--output-format stream-json|json|text`、
+  `--cwd/--mode/--model/--effort/--resume`，退出码 0/1/2/130。
+- **分发**：`@hai/cli` npx 包装（平台守卫、GitHub Release 下载、SHA256 与解包校验）、
+  ACP Registry `packaging/acp/agent.json` + icon；release 产出
+  `HAI-acp-<version>-macos-arm64.zip`（macOS arm64 only），并校验三处清单版本号。
+
+### Fixed
+
+- ACP 适配器评审修复：错误码对齐 schema、`session/load` 历史回放去重与 tool 状态映射、
+  取消后迟到事件隔离、陈旧审批不自动放行、`BridgeClient` 末行丢失、exec `--mode/--resume`
+  预校验与结算级取消。
+- 外部智能体评审修复：超长行 / 关闭卡锁、请求 panic 兜底、空闲不误发 `session/cancel`、
+  工具终态与 `TaskEnd` 顺序、审批全路径配对、`interrupt_task` 仅拦截自有任务。
 ## [0.6.13] - 2026-12-28
 
 ### Added
