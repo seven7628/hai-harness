@@ -134,6 +134,12 @@ type SessionConfig struct {
 	// 整段重转一次）。开着也仍需 provider 协商通过（能力位 + ASRStreamProvider 接口），
 	// 否则自动退回伪流式；流式失败/超时静默降级，不影响收音与最终文本。
 	PartialASRStreaming bool
+	// RealtimeASR 打开 live-input 真流式增量转写（/v1/realtime WebSocket）：一次说话
+	// 一条会话，每帧 PCM 持续喂进去，模型增量解码出 append-only 文本（确认过的字不会
+	// 被重转改写）。开着仍需 provider 协商通过（能力位 + ASRRealtimeProvider，例如
+	// mlx_audio 配了 realtime_model）；协商不成立/会话失败自动回落伪流式/整段。
+	// 只影响回显与语义端点提示；终稿仍走端点后的整段 ASR（Qwen3-ASR 更准）。
+	RealtimeASR bool
 	// SemanticEndpoint 打开语义端点：用增量转写文本的形态（句末标点/语气词 vs 逗号/连接词）
 	// 改写本次端点的静音阈值——说完了提前收，话没说完多等一点（见 endpoint_semantic.go）。
 	// 需要 PartialASRInterval>0 且有 ASR；ASR 不吐标点时自然退化成基础阈值。
@@ -338,7 +344,11 @@ type ASRResult struct {
 }
 
 type ASRCapabilities struct {
-	Streaming  bool
+	Streaming bool
+	// Realtime 标明 provider 实现了 ASRRealtimeProvider（live-input 真流式：
+	// 持续喂 PCM、模型增量解码、文本 append-only），且当前配置确实可用
+	// （例如 mlx_audio 配了 realtime_model 才为 true）。
+	Realtime   bool
 	MaxAudioMs int64
 	Formats    []string
 }
@@ -372,6 +382,54 @@ func ASRStreaming(p ASRProvider) (ASRStreamProvider, bool) {
 		return nil, false
 	}
 	return sp, true
+}
+
+// ASRRealtimeProvider 是可选能力接口（live-input 真流式）：调用方把 PCM 帧**持续**写进
+// 会话，模型边收边解码，provider 把 append-only 的**累计文本**回调出去（不是重转整段，
+// 已经发出的前缀不会改写）。一次 input 一条会话（mlx_audio 的 WebSocket /v1/realtime，
+// 模型必须有 create_streaming_session——Qwen3-ASR 没有）。
+//
+// 实现方必须同时满足 ASRProvider 并把 Capabilities().Realtime 标为 true；
+// 调用方只经 ASRRealtime 协商，不成立就退回伪流式（快照重转）/整段。
+//
+// 约束：
+//   - Feed 不阻塞（有界发送队列，满/会话已死返回错误），由调用方决定失败后回落；
+//   - onPartial 在会话自己的 goroutine 里回调，调用方不得在回调里阻塞；
+//   - Cancel 幂等，可在任何时机调用（含会话未就绪/已结束）。
+type ASRRealtimeProvider interface {
+	OpenRealtime(ctx context.Context, opts ASRRealtimeOptions) (ASRRealtimeSession, error)
+}
+
+// ASRRealtimeOptions 打开一条 live-input 流式会话的参数。
+type ASRRealtimeOptions struct {
+	InputID string
+	// Format 是 Feed 里 PCM 的格式（pcm16 单声道；采样率/声道照此声明给服务端）。
+	Format AudioFormat
+	// Language 可选（空 = 模型自动识别）。
+	Language string
+	// OnPartial 收到 append-only 的累计文本（文本变化才回调；Final 恒 false——
+	// 本接口只服务说话中的回显，终稿仍由调用方走整段 Transcribe）。
+	OnPartial func(ASRPartial)
+}
+
+// ASRRealtimeSession 是一条已打开的 live-input 流式会话。
+type ASRRealtimeSession interface {
+	// Feed 把一段 PCM（opts.Format）排进发送队列。不阻塞；队列满或会话已死返回错误。
+	Feed(pcm []byte) error
+	// Cancel 关闭会话并释放连接（幂等；不产生终稿）。
+	Cancel()
+}
+
+// ASRRealtime 是 live-input 能力协商的唯一入口：能力位与可选接口两者都要成立。
+func ASRRealtime(p ASRProvider) (ASRRealtimeProvider, bool) {
+	if p == nil || !p.Capabilities().Realtime {
+		return nil, false
+	}
+	rp, ok := p.(ASRRealtimeProvider)
+	if !ok {
+		return nil, false
+	}
+	return rp, true
 }
 
 type ASRProvider interface {

@@ -42,6 +42,7 @@ import { getTransport } from '../transport'
 import { useVoiceStore } from '../voice/voiceStore'
 import { VOICE_GLOBAL_SESSION_ID } from '../voice/voiceRpc'
 import { appendDraftText, composerPreviewOf, stabilizeTranscript, voiceEchoOf } from '../lib/voiceEcho'
+import { MicRealtimeSession, micRealtimeUrl } from '../lib/micRealtime'
 import {
   MIC_PARTIAL_INTERVAL_CLOUD_MS, MIC_PARTIAL_INTERVAL_LOCAL_MS, MIC_PARTIAL_TICK_MS,
   MIC_SAMPLE_RATE, concatInt16, downmixToInt16, int16Bytes, pcm16ToWav, shouldSendMicPartial,
@@ -556,6 +557,9 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     lastText: string
     /** 这一轮的节流间隔（本地 350ms / 云端 700ms，录完不变） */
     intervalMs: number
+    /** 真流式会话（本机 mlx_audio /v1/realtime）：非空 = 增量回显走模型级增量解码，
+     *  不再发快照重转；失败（onFail）置回 null，原快照节流立刻接手。 */
+    rt: MicRealtimeSession | null
   }
   const pcmRef = useRef<PcmCapture | null>(null)
   // 输入框只有一个面：话筒增量（录音中）优先，其次是桌宠实时语音的识别文本，都没有就是草稿。
@@ -577,6 +581,11 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     const p = pcmRef.current
     if (!p) return
     pcmRef.current = null // 先摘引用：在途的增量结果回来时会发现自己是过期的一发
+    if (p.rt) {
+      const rt = p.rt
+      p.rt = null
+      try { rt.close() } catch { /* ignore */ }
+    }
     if (p.timer !== undefined) clearInterval(p.timer)
     try { p.proc.onaudioprocess = null } catch { /* ignore */ }
     try { p.src.disconnect() } catch { /* ignore */ }
@@ -587,7 +596,9 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
 
   const sendMicPartial = async () => {
     const p = pcmRef.current
-    if (!p || p.inFlight) return
+    // 真流式会话在线时不发快照重转：两套 partial 会互相打架，且真流式是 append-only
+    //（确认过的字不会再变）；会话失败后 p.rt 被清空，原节拍立刻接手。
+    if (!p || p.rt || p.inFlight) return
     const now = Date.now()
     if (!shouldSendMicPartial({ totalSamples: p.total, lastAt: p.lastAt, inFlight: p.inFlight, now, intervalMs: p.intervalMs })) return
     p.inFlight = true
@@ -661,17 +672,44 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       const capture: PcmCapture = {
         ctx, src, proc, gain, chunks: [], total: 0, inFlight: false, lastAt: 0, lastText: '',
         intervalMs: sttLocal ? MIC_PARTIAL_INTERVAL_LOCAL_MS : MIC_PARTIAL_INTERVAL_CLOUD_MS,
+        rt: null,
+      }
+      pcmRef.current = capture
+      // 真流式增量显示（本机 mlx_audio 配了 realtime_model 才启用）：每采集到一帧就
+      // 直接喂 /v1/realtime，模型增量解码、delta 是 append-only 的（不会反复改写已显示的字）。
+      // 建连失败/非流式模型在 onFail 里把 rt 置空 → 回落原来的快照重转节拍。
+      const rtUrl = micRealtimeUrl(sttCfg, sttLocal)
+      if (rtUrl) {
+        try {
+          const rt = new MicRealtimeSession(rtUrl, {
+            onText: (text) => {
+              if (pcmRef.current !== capture) return
+              const next = stabilizeTranscript(micLiveRef.current, text)
+              micLiveRef.current = next
+              capture.lastText = next
+              setMicLive(next)
+            },
+            onFail: () => {
+              if (pcmRef.current !== capture) return
+              capture.rt = null
+              capture.lastAt = 0 // 让快照重转立刻发第一发，不等下一整拍
+            },
+          })
+          capture.rt = rt
+        } catch {
+          /* 建连失败静默：回落快照重转节拍 */
+        }
       }
       proc.onaudioprocess = (ev: AudioProcessingEvent) => {
         const out = downmixToInt16(ev.inputBuffer.getChannelData(0), ratio)
         capture.chunks.push(out)
         capture.total += out.length
+        if (capture.rt) capture.rt.sendPcm(int16Bytes(out))
       }
       src.connect(proc)
       proc.connect(gain)
       gain.connect(ctx.destination)
       capture.timer = setInterval(() => { void sendMicPartial() }, MIC_PARTIAL_TICK_MS)
-      pcmRef.current = capture
       setRecording(true)
     } catch (e) {
       setSttError(t('composer.mic.denied'))

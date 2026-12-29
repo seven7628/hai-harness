@@ -1152,6 +1152,33 @@ test('main.ts：迁移在 app 启动、bridge spawn 之前调用，失败只记�
   assert.match(body, /console\.error/)
   assert.ok(body.includes('runSettingsMigration('))
 })
+test('stt / voice.asr 的真流式字段（realtime_model / realtime_base_url）白名单可写并进 explicit', () => {
+  const raw: JsonObject = { schema_version: 2, stt: { enabled: true } }
+  const ok = applySettingsPatch(raw, {
+    stt: { realtime_model: 'x-asr-zh-en-480ms', realtime_base_url: 'http://127.0.0.1:8001' },
+    voice: {
+      mode: 'realtime_voice',
+      asr: { provider: 'mlx_audio', realtime_model: 'x-asr-zh-en-480ms', realtime_base_url: 'http://127.0.0.1:8001' },
+    },
+  })
+  assert.ok(ok.ok, ok.ok ? '' : ok.error)
+  if (!ok.ok) return
+  const stt = ok.raw.stt as JsonObject
+  assert.equal(stt.realtime_model, 'x-asr-zh-en-480ms')
+  assert.equal(stt.realtime_base_url, 'http://127.0.0.1:8001')
+  assert.equal(stt.enabled, true, '同段其它字段保留')
+  const asr = (ok.raw.voice as JsonObject).asr as JsonObject
+  assert.equal(asr.realtime_model, 'x-asr-zh-en-480ms')
+  assert.equal(asr.realtime_base_url, 'http://127.0.0.1:8001')
+  const exp = explicitPathsOf(ok.raw)
+  for (const k of ['stt.realtime_model', 'stt.realtime_base_url', 'voice.asr.realtime_model', 'voice.asr.realtime_base_url']) {
+    assert.ok(exp.includes(k), `explicit missing ${k}`)
+  }
+  const bad = applySettingsPatch({ schema_version: 2 }, { stt: { realtime_url: 'x' } })
+  assert.equal(bad.ok, false)
+  if (!bad.ok) assert.match(bad.error, /unknown settings key stt\.realtime_url/)
+})
+
 test('voice.llm（语音助手专用 LLM）白名单可写：三字段落盘，未知子键仍被拒', () => {
   const raw: JsonObject = {
     schema_version: 2,

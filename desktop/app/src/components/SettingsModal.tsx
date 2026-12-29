@@ -560,6 +560,8 @@ function SpeechSection() {
   const [ttsWorkspaceId, setTtsWorkspaceId] = useState(sp.workspace_id ?? '')
   const [asrProvider, setAsrProvider] = useState(voice.asr?.provider ?? 'fake')
   const [asrModel, setAsrModel] = useState(voice.asr?.model ?? 'fake-asr')
+  const [asrRealtimeModel, setAsrRealtimeModel] = useState(voice.asr?.realtime_model ?? '')
+  const [asrRealtimeBaseUrl, setAsrRealtimeBaseUrl] = useState(voice.asr?.realtime_base_url ?? '')
   const [asrBaseUrl, setAsrBaseUrl] = useState(voice.asr?.base_url ?? '')
   const [asrWorkspaceId, setAsrWorkspaceId] = useState(voice.asr?.workspace_id ?? '')
   // 留空 = 跟随 VAD 默认（Silero 300 / Energy 400）；只有用户显式填了才写 silence_ms。
@@ -624,11 +626,13 @@ function SpeechSection() {
   useEffect(() => {
     setAsrProvider(voice.asr?.provider ?? 'fake')
     setAsrModel(voice.asr?.model ?? 'fake-asr')
+    setAsrRealtimeModel(voice.asr?.realtime_model ?? '')
+    setAsrRealtimeBaseUrl(voice.asr?.realtime_base_url ?? '')
     setAsrBaseUrl(voice.asr?.base_url ?? '')
     setAsrWorkspaceId(voice.asr?.workspace_id ?? '')
     setSilenceMs(voice.endpointing?.silence_ms != null ? String(voice.endpointing.silence_ms) : '')
     setBargeVad(voice.barge_in_vad === true)
-  }, [voice.asr?.provider, voice.asr?.model, voice.asr?.base_url, voice.asr?.workspace_id, voice.endpointing?.silence_ms, voice.barge_in_vad])
+  }, [voice.asr?.provider, voice.asr?.model, voice.asr?.realtime_model, voice.asr?.realtime_base_url, voice.asr?.base_url, voice.asr?.workspace_id, voice.endpointing?.silence_ms, voice.barge_in_vad])
   useEffect(() => {
     setLlmProvider(voice.llm?.provider ?? '')
     setLlmModel(voice.llm?.model ?? '')
@@ -682,6 +686,8 @@ function SpeechSection() {
               provider: asrProvider.trim() || 'fake',
               model: asrModel.trim() || (asrProvider.trim() === 'aliyun_dashscope' ? 'qwen3-asr-flash' : isMLXAudioProvider(asrProvider) ? '' : 'fake-asr'),
               streaming: false,
+              realtime_model: isMLXAudioProvider(asrProvider) ? asrRealtimeModel.trim() : '',
+              realtime_base_url: isMLXAudioProvider(asrProvider) ? asrRealtimeBaseUrl.trim() : '',
               ...(asrBaseUrl.trim() ? { base_url: asrBaseUrl.trim() } : {}),
               ...(asrWorkspaceId.trim() ? { workspace_id: asrWorkspaceId.trim() } : {}),
             },
@@ -845,6 +851,36 @@ function SpeechSection() {
               </div>
               <input className="prov-input" value={asrModel} onChange={(e) => setAsrModel(e.target.value)} placeholder={isMLXAudioProvider(asrProvider) ? '本地模型目录（如 …/models/Qwen3-ASR-0.6B-8bit）' : 'fake-asr / qwen3-asr-flash'} />
             </div>
+            {isMLXAudioProvider(asrProvider) ? (
+              <>
+                <div className="set-row">
+                  <div>
+                    <div className="set-label">{t('settings.speech.asrRealtimeModel')}</div>
+                    <div className="set-desc">{t('settings.speech.asrRealtimeModel.desc')}</div>
+                  </div>
+                  <input
+                    className="prov-input"
+                    value={asrRealtimeModel}
+                    onChange={(e) => setAsrRealtimeModel(e.target.value)}
+                    placeholder={t('settings.speech.asrRealtimeModel.ph')}
+                    spellCheck={false}
+                  />
+                </div>
+                <div className="set-row">
+                  <div>
+                    <div className="set-label">{t('settings.speech.asrRealtimeBaseUrl')}</div>
+                    <div className="set-desc">{t('settings.speech.asrRealtimeBaseUrl.desc')}</div>
+                  </div>
+                  <input
+                    className="prov-input"
+                    value={asrRealtimeBaseUrl}
+                    onChange={(e) => setAsrRealtimeBaseUrl(e.target.value)}
+                    placeholder={t('settings.speech.asrRealtimeBaseUrl.ph')}
+                    spellCheck={false}
+                  />
+                </div>
+              </>
+            ) : null}
             {isAliyunProvider(asrProvider) || isMLXAudioProvider(asrProvider) ? (
               <div className="set-row">
                 <div>
@@ -1175,6 +1211,10 @@ function STTSection() {
   // 本机 MLX 的「模型」是本地目录路径：和地址一样走草稿（失焦/Enter/保存才落盘），
   // 避免每个按键写一次 settings.json。
   const [modelDraft, setModelDraft] = useState(model)
+  // 流式模型（/v1/realtime 真流式增量显示）：同样走草稿，失焦/Enter/保存才落盘。
+  const [realtimeModelDraft, setRealtimeModelDraft] = useState(stt.realtime_model ?? '')
+  // 流式端点根（可选）：空 = 跟 base_url 同一个服务；本机 X-ASR sidecar 是 :8001。
+  const [realtimeBaseUrlDraft, setRealtimeBaseUrlDraft] = useState(stt.realtime_base_url ?? '')
   const [showKey, setShowKey] = useState(false)
   const [err, setErr] = useState('')
   const [vendorOpen, setVendorOpen] = useState(false)
@@ -1200,8 +1240,10 @@ function STTSection() {
     setUrlDraft(baseUrl.trim() ? baseUrl : vendor.base_url)
     setKeyDraft((d) => d || (stt.api_key ?? ''))
     setModelDraft(model)
+    setRealtimeModelDraft(stt.realtime_model ?? '')
+    setRealtimeBaseUrlDraft(stt.realtime_base_url ?? '')
     // vendor.base_url 随服务商变：切服务商时 pickVendor 已显式 setUrlDraft，此处只兜水合/外部改动
-  }, [baseUrl, stt.api_key, vendor.base_url, model])
+  }, [baseUrl, stt.api_key, vendor.base_url, model, stt.realtime_model, stt.realtime_base_url])
   // 下拉：点击外部 / Esc 关闭（两弹层共用一套监听）
   useEffect(() => {
     if (!vendorOpen && !modelOpen) return
@@ -1246,6 +1288,18 @@ function STTSection() {
     if (v === model) return
     setSTTSettings({ model: v, ...(sttLocal && v ? { custom_models: withLocalModel(v) } : {}) })
   }
+  // 流式模型草稿提交（失焦 / Enter / 保存时）：空串 = 关掉真流式（回到快照重转）。
+  const commitRealtimeModel = () => {
+    const v = realtimeModelDraft.trim()
+    if (v === (stt.realtime_model ?? '').trim()) return
+    setSTTSettings({ realtime_model: v })
+  }
+  // 流式端点根草稿提交（失焦 / Enter / 保存时）：空串 = 跟 base_url 同一个服务。
+  const commitRealtimeBaseUrl = () => {
+    const v = realtimeBaseUrlDraft.trim()
+    if (v === (stt.realtime_base_url ?? '').trim()) return
+    setSTTSettings({ realtime_base_url: v })
+  }
   // 提交地址草稿（失焦 / Enter / 保存 / 切服务商时）：按服务商分别记忆，切走再切回仍是用户的值
   const commitUrl = () => {
     const v = urlDraft.trim()
@@ -1264,6 +1318,8 @@ function STTSection() {
     setSTTSettings({
       base_url: urlDraft.trim(),
       model: modelToSave,
+      ...(sttLocal ? { realtime_model: realtimeModelDraft.trim() } : {}),
+      ...(sttLocal ? { realtime_base_url: realtimeBaseUrlDraft.trim() } : {}),
       ...(apiKey ? { api_key: apiKey } : {}),
       vendor: vendorId,
       base_urls: { ...baseURLs, [vendorId]: urlDraft.trim() },
@@ -1528,6 +1584,42 @@ function STTSection() {
             </div>
             )}
           </div>
+          {sttLocal ? (
+            <>
+              <div className="set-row">
+                <div>
+                  <div className="set-label">{t('settings.stt.realtimeModel')}</div>
+                  <div className="set-desc">{t('settings.stt.realtimeModel.desc')}</div>
+                </div>
+                <input
+                  className="prov-input"
+                  value={realtimeModelDraft}
+                  onChange={(e) => { setRealtimeModelDraft(e.target.value); setErr('') }}
+                  onBlur={commitRealtimeModel}
+                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitRealtimeModel() } }}
+                  placeholder={t('settings.stt.realtimeModel.ph')}
+                  aria-label={t('settings.stt.realtimeModel')}
+                  spellCheck={false}
+                />
+              </div>
+              <div className="set-row">
+                <div>
+                  <div className="set-label">{t('settings.stt.realtimeBaseUrl')}</div>
+                  <div className="set-desc">{t('settings.stt.realtimeBaseUrl.desc')}</div>
+                </div>
+                <input
+                  className="prov-input"
+                  value={realtimeBaseUrlDraft}
+                  onChange={(e) => { setRealtimeBaseUrlDraft(e.target.value); setErr('') }}
+                  onBlur={commitRealtimeBaseUrl}
+                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitRealtimeBaseUrl() } }}
+                  placeholder={t('settings.stt.realtimeBaseUrl.ph')}
+                  aria-label={t('settings.stt.realtimeBaseUrl')}
+                  spellCheck={false}
+                />
+              </div>
+            </>
+          ) : null}
           <div className="set-row">
             <div>
               <div className="set-label">{t('settings.stt.apiKey')}</div>

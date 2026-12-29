@@ -21,12 +21,21 @@ import (
 // BaseURL 指向 mlx_audio.server（默认 http://127.0.0.1:8000）；Model 为服务端模型目录
 // 或 mlx-audio 模型名（必填，缺省报 asr_invalid_input 而不是悄悄换模型）。
 type MLXAudioConfig struct {
-	BaseURL       string
-	Model         string
-	Language      string // 可选：zh / zh-CN / Chinese / auto；空 = 模型自动识别
-	HTTPClient    *http.Client
-	MaxAudioBytes int
-	MaxAudioMs    int64
+	BaseURL  string
+	Model    string
+	Language string // 可选：zh / zh-CN / Chinese / auto；空 = 模型自动识别
+	// RealtimeModel 是 /v1/realtime 的 live-input 流式模型（如
+	// x-asr-zh-en-480ms，或 mlx 的流式模型名）。空 = 不具备真流式能力
+	// （Capabilities().Realtime=false），调用方留在伪流式/整段。
+	// 整段 Transcribe 仍用 Model（Qwen3-ASR 中文更准，终稿走它）。
+	RealtimeModel string
+	// RealtimeBaseURL 是 /v1/realtime 服务地址（可不同于 BaseURL：本机默认流式后端是
+	// sherpa-onnx 的 X-ASR sidecar，跑在 8001；整段转写仍在 mlx_audio.server 8000）。
+	// 空 = 与 BaseURL 同址。
+	RealtimeBaseURL string
+	HTTPClient      *http.Client
+	MaxAudioBytes   int
+	MaxAudioMs      int64
 }
 
 // MLXAudioProvider 走本机 mlx-audio 的 OpenAI 风格转写端点：
@@ -67,7 +76,9 @@ func (p *MLXAudioProvider) Capabilities() voice.ASRCapabilities {
 	return voice.ASRCapabilities{
 		// 结果侧流式（stream=true → application/x-ndjson）。注意上传侧不是流式，
 		// 见 buildRequest 的说明。
-		Streaming:  true,
+		Streaming: true,
+		// 真流式（live-input WebSocket /v1/realtime）：只在配置了 realtime_model 时成立。
+		Realtime:   strings.TrimSpace(p.cfg.RealtimeModel) != "",
 		MaxAudioMs: p.cfg.MaxAudioMs,
 		Formats:    []string{"pcm16", "wav"},
 	}
@@ -161,12 +172,22 @@ func (p *MLXAudioProvider) buildRequest(ctx context.Context, req voice.ASRReques
 }
 
 // Prewarm 预热本机模型（mlx_audio.server 是 lazy load：首个请求要把 ASR 模型载入内存，
-// 冷启 ~2–4s）。用一小段静音 PCM 走同一条 /v1/audio/transcriptions 路径，不产生副作用。
+// 冷启 ~2–4s）。用一小段静音 PCM 走同一条 /v1/audio/transcriptions 路径，不产生副作用；
+// 配了 realtime_model 时再开/关一条 /v1/realtime 会话，把流式模型也载入内存
+// （否则第一句话的增量显示要等模型冷载）。
 func (p *MLXAudioProvider) Prewarm(ctx context.Context) error {
 	f := voice.AudioFormat{Codec: "pcm16", SampleRate: 16000, Channels: 1}
 	pcm := make([]byte, 16000*2/5) // 200ms 静音
 	_, err := p.Transcribe(ctx, voice.ASRRequest{InputID: "prewarm", Format: f, PCM: pcm})
-	return err
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(p.cfg.RealtimeModel) != "" {
+		if sess, rerr := p.OpenRealtime(ctx, voice.ASRRealtimeOptions{InputID: "prewarm", Format: f}); rerr == nil {
+			sess.Cancel()
+		}
+	}
+	return nil
 }
 
 func (p *MLXAudioProvider) Transcribe(ctx context.Context, req voice.ASRRequest) (voice.ASRResult, error) {

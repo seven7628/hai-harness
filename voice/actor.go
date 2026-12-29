@@ -161,6 +161,25 @@ type MsgASRPartial struct {
 	Streaming bool
 }
 
+// MsgRealtimeOpen 是 live-input 流式会话（/v1/realtime）打开的结果：成功带会话，
+// 失败带 Err（打不开就本 input 回落伪流式/整段，见 actor_realtime.go）。
+type MsgRealtimeOpen struct {
+	ReqID   uint64
+	InputID string
+	TurnID  string
+	Session ASRRealtimeSession
+	Err     error
+}
+
+// MsgRealtimePartial 是 live-input 流式会话的 append-only 累计文本：
+// 只用于说话中的回显（voice.transcript.partial）与语义端点提示，不提交回合、不落账本。
+type MsgRealtimePartial struct {
+	ReqID   uint64
+	InputID string
+	TurnID  string
+	Text    string
+}
+
 // MsgBargeASR 是播报期增量转写的结果（只服务关键字打断检测）。
 type MsgBargeASR struct {
 	InputID string
@@ -293,6 +312,9 @@ type Runtime struct {
 	asr    ASRProvider
 	// partialStream 非空 = 增量转写走结果侧流式（PartialASRStreaming 开 + 能力协商通过）。
 	partialStream ASRStreamProvider
+	// realtimeASR 非空 = 增量转写走 live-input 真流式（/v1/realtime；RealtimeASR 开 +
+	// 能力协商通过）：一次 utterance 一条会话，append-only 文本只长不改。
+	realtimeASR ASRRealtimeProvider
 
 	in     chan actorEnvelope
 	done   chan struct{}
@@ -325,6 +347,19 @@ type Runtime struct {
 	partialLastText    string
 	partialReq         uint64             // 当前/最近一发增量转写的编号
 	partialCancel      context.CancelFunc // 在途那一发的取消（端点/新输入时掐掉，别堵住最终整段 ASR）
+	// ── live-input 真流式 ASR（actor_realtime.go）──
+	rtReq          uint64
+	rtOpenCancel   context.CancelFunc
+	rtOpening      bool
+	rtSess         ASRRealtimeSession
+	rtInputID      string
+	rtTurnID       string
+	rtLastText     string
+	rtFailed       bool
+	rtPending      [][]byte
+	rtPendingMs    int
+	rtPreroll      [][]byte
+	rtPrerollBytes int
 	// 播报期打断检测（见 actor_bargein.go）。
 	barge            *bargein.Engine
 	bargeBuf         []byte
@@ -440,6 +475,10 @@ func NewRuntime(cfg SessionConfig, agent AgentBridge, speech SpeechBridge, out O
 	if cfg.PartialASRStreaming {
 		// 能力协商：能力位 + 可选接口都成立才走流式，否则留在原有伪流式。
 		r.partialStream, _ = ASRStreaming(asr)
+	}
+	if cfg.RealtimeASR {
+		// live-input 真流式协商：不成立（未配 realtime_model / 云端 provider）就留在伪流式。
+		r.realtimeASR, _ = ASRRealtime(asr)
 	}
 	if store != nil {
 		r.persistCh = make(chan PersistedRecord, 512)
@@ -658,6 +697,10 @@ func (r *Runtime) handle(msg any) {
 		r.onSpecASR(m)
 	case MsgASRPartial:
 		r.onASRPartial(m)
+	case MsgRealtimeOpen:
+		r.onRealtimeOpen(m)
+	case MsgRealtimePartial:
+		r.onRealtimePartial(m)
 	case MsgBargeASR:
 		r.onBargeASR(m)
 	case MsgSubmitResult:
@@ -842,6 +885,7 @@ func (r *Runtime) onInputStarted(m MsgInputStarted) {
 	r.resetBargeIn()
 	r.cancelPartialASR()
 	r.clearSpec()
+	r.resetRealtimeInputState()
 	r.vad = NewVAD(r.cfg.Endpointing, format.SampleRate, format.Channels)
 	r.emit("voice.input.accepted", map[string]any{"input_id": r.currentInput.ID, "format": format})
 }
@@ -885,6 +929,9 @@ func (r *Runtime) onAudioFrame(m MsgAudioFrame) {
 	for _, ev := range events {
 		r.handleVADEvent(ev)
 	}
+	// 真流式回显：开口前进预卷环，开口后（含刚触发 speech started 的这一帧）喂给
+	// /v1/realtime 会话；会话失败时内部置 rtFailed，后续帧直接忽略（伪流式接手）。
+	r.feedRealtimeAudio(m.Data)
 	// 投机终稿期间又检测到新语音帧（SpeechMs 增长）→ 快照过期，作废并允许稍后重试。
 	if !r.inputEndpointDone && r.spec != nil && r.spec.valid && r.vad.InSpeech() && r.vad.SpeechMs() > r.spec.speechMs {
 		r.clearSpec()
@@ -913,6 +960,7 @@ func (r *Runtime) onInputCancelled(m MsgInputCancelled) {
 	r.partialTurnID = ""
 	r.cancelPartialASR()
 	r.clearSpec()
+	r.resetRealtimeInputState()
 	r.resetBargeIn()
 	r.vad.Reset()
 	r.flushPendingReports()
@@ -965,6 +1013,7 @@ func (r *Runtime) onInputStopped(m MsgInputStopped) {
 	r.inputEndpointDone = false
 	r.partialTurnID = ""
 	r.cancelPartialASR()
+	r.resetRealtimeInputState()
 	r.flushPendingReports()
 	r.flushPendingSubmits()
 }
@@ -994,6 +1043,7 @@ func (r *Runtime) handleVADEvent(ev VADEvent) {
 		r.session.TurnOrder = append(r.session.TurnOrder, turn.ID)
 		r.activeTurnID = turn.ID
 		r.beginPartialASR(turn.ID)
+		r.startRealtimeUtterance(turn.ID)
 		tr := r.ensureLatencyTrack(turn)
 		if tr != nil {
 			tr.speechStartedAt = r.now()
@@ -1011,6 +1061,8 @@ func (r *Runtime) handleVADEvent(ev VADEvent) {
 		// 同时掐掉在途那一发：本机 mlx 服务是串行推理，留着它会挡住最终整段 ASR。
 		r.partialTurnID = ""
 		r.cancelPartialASR()
+		// 真流式回显会话也就到这里：关掉（不 commit），终稿走下面的整段 ASR。
+		r.endRealtimeUtterance()
 		in.EndpointReason = ev.Reason
 		in.DurationMs = ev.DurationMs
 		in.Bytes = len(ev.Audio)
@@ -1156,6 +1208,10 @@ func (r *Runtime) maybeSpeculativeASR() {
 	if !r.cfg.SpeculativeASR || r.vad == nil || r.asr == nil || r.inputEndpointDone || r.currentInput == nil || r.activeTurnID == "" {
 		return
 	}
+	// 真流式会话正在回显：语义提示已经拿到，不再额外发整段快照（抢串行推理）。
+	if r.realtimeUtteranceActive() {
+		return
+	}
 	if r.spec != nil {
 		return
 	}
@@ -1282,6 +1338,11 @@ func voiceBytesPerMs(format AudioFormat) int {
 
 func (r *Runtime) maybePartialASR() {
 	if r.cfg.PartialASRInterval <= 0 || r.asr == nil || r.partialInFlight || r.partialTurnID == "" {
+		return
+	}
+	// 真流式会话正在回显这一句：不让快照重转再发一套（两套 partial 会互相打架、
+	// 还会抢本机串行推理）。
+	if r.realtimeUtteranceActive() {
 		return
 	}
 	// 播报期不跑增量转写：本机 mlx 的 ASR 与 TTS 串行共享推理 worker，空转的

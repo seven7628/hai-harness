@@ -93,6 +93,13 @@ type speechSettings struct {
 	ASRStreaming   bool
 	ASRBaseURL     string
 	ASRWorkspaceID string
+	// ASRRealtimeModel 是 live-input 真流式（/v1/realtime）的流式模型（voice.asr.realtime_model）：
+	// 空 = 不启用（停在伪流式/整段）；配了（如 x-asr-zh-en-480ms，或 mlx 的流式模型名）
+	// 说话中的回显走模型级增量解码（append-only），终稿仍由 ASRModel（Qwen3-ASR）整段转写。
+	ASRRealtimeModel string
+	// ASRRealtimeBaseURL 是 /v1/realtime 服务地址（voice.asr.realtime_base_url）：
+	// 本机流式后端 sidecar 跑在 8001（X-ASR sherpa-onnx sidecar）；空 = 与 ASRBaseURL 同址。
+	ASRRealtimeBaseURL string
 
 	// Gate 语音归属门（echo/low_conf/backchannel/ambient），见 voice/gate.go。
 	Gate voiceGateSettings
@@ -128,11 +135,13 @@ type speechSettingsFile struct {
 			Adaptive          bool    `json:"adaptive"`
 		} `json:"endpointing"`
 		ASR *struct {
-			Provider    string `json:"provider"`
-			Model       string `json:"model"`
-			Streaming   bool   `json:"streaming"`
-			BaseURL     string `json:"base_url"`
-			WorkspaceID string `json:"workspace_id"`
+			Provider        string `json:"provider"`
+			Model           string `json:"model"`
+			Streaming       bool   `json:"streaming"`
+			RealtimeModel   string `json:"realtime_model"`
+			RealtimeBaseURL string `json:"realtime_base_url"`
+			BaseURL         string `json:"base_url"`
+			WorkspaceID     string `json:"workspace_id"`
 		} `json:"asr"`
 		Speech *struct {
 			Provider          string             `json:"provider"`
@@ -224,6 +233,8 @@ func loadSpeechSettings() (speechSettings, error) {
 		out.ASRStreaming = v.ASR.Streaming
 		out.ASRBaseURL = strings.TrimSpace(v.ASR.BaseURL)
 		out.ASRWorkspaceID = strings.TrimSpace(v.ASR.WorkspaceID)
+		out.ASRRealtimeModel = strings.TrimSpace(v.ASR.RealtimeModel)
+		out.ASRRealtimeBaseURL = strings.TrimSpace(v.ASR.RealtimeBaseURL)
 	}
 	if out.Endpointing.FrameMs == 0 {
 		out.Endpointing = voice.EndpointingConfig{}.Normalize()
@@ -464,8 +475,10 @@ func newASRProvider(s speechSettings, apiKey string) (voice.ASRProvider, error) 
 			return nil, fmt.Errorf("mlx_audio asr: 需要配置 model（本机 Qwen3-ASR 模型目录，例如 ~/workspace/local-speech/models/Qwen3-ASR-0.6B-8bit）")
 		}
 		return voiceasr.NewMLXAudioProvider(voiceasr.MLXAudioConfig{
-			BaseURL: s.ASRBaseURL,
-			Model:   model,
+			BaseURL:         s.ASRBaseURL,
+			Model:           model,
+			RealtimeModel:   s.ASRRealtimeModel,
+			RealtimeBaseURL: s.ASRRealtimeBaseURL,
 		}), nil
 	default:
 		return nil, fmt.Errorf("asr provider %q 尚未接入（支持 fake|aliyun_dashscope|mlx_audio）", prov)

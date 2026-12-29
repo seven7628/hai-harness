@@ -237,6 +237,9 @@ func (r *Runtime) triggerBargeIn(dec bargein.Decision) {
 	format := in.Format.Normalize()
 	r.vad = NewVAD(r.cfg.Endpointing, format.SampleRate, format.Channels)
 	r.inputEndpointDone = false
+	// 打断后的新一句：bargeBuf 就是用户开口前后那段音频，种进真流式预卷，
+	// 随后 VADSpeechStarted 打开会话时连同它一起喂进去（首字不被吞）。
+	r.seedRealtimePreroll(preroll)
 	if len(preroll) > 0 {
 		for _, ev := range r.vad.Feed(preroll) {
 			r.handleVADEvent(ev)

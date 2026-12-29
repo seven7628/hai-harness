@@ -1538,6 +1538,8 @@ func (r *Runtime) shutdown(reason string) {
 	r.closedReason = reason
 	r.currentInput = nil
 	r.inputEndpointDone = false
+	r.cancelPartialASR()
+	r.resetRealtimeInputState()
 	for id, t := range r.sealTimers {
 		t.Stop()
 		delete(r.sealTimers, id)

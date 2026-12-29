@@ -37,10 +37,7 @@ func TestMLXAudioStreamTranscribeLive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read wav: %v", err)
 	}
-	if len(wav) <= 44 || string(wav[0:4]) != "RIFF" {
-		t.Fatalf("%s is not a PCM WAV", wavPath)
-	}
-	pcm := wav[44:]
+	pcm := wavPCM(t, wav, wavPath)
 	req := voice.ASRRequest{
 		InputID:    "live_stream_1",
 		Format:     voice.AudioFormat{Codec: "pcm16", SampleRate: 16000, Channels: 1, FrameMs: 20},

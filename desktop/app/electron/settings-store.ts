@@ -372,6 +372,8 @@ export const SETTINGS_SCHEMA: Record<string, FieldKind> = {
     fields: {
       enabled: { t: 'bool' },
       base_url: { t: 'string' },
+      realtime_model: { t: 'string' },
+      realtime_base_url: { t: 'string' },
       model: { t: 'string' },
       api_key: { t: 'string' },
       vendor: { t: 'string' },
@@ -407,6 +409,10 @@ export const SETTINGS_SCHEMA: Record<string, FieldKind> = {
           provider: { t: 'string' },
           model: { t: 'string' },
           streaming: { t: 'bool' },
+          // live-input 真流式（/v1/realtime）的流式模型与端点（bridge speech_settings.go 的
+          // ASRRealtimeModel / ASRRealtimeBaseURL，空 realtime_base_url = 跟 base_url）。
+          realtime_model: { t: 'string' },
+          realtime_base_url: { t: 'string' },
           base_url: { t: 'string' },
           workspace_id: { t: 'string' },
         },

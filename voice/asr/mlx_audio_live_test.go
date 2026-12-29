@@ -30,10 +30,7 @@ func TestMLXAudioASRLive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read wav: %v", err)
 	}
-	if len(wav) <= 44 || string(wav[0:4]) != "RIFF" {
-		t.Fatalf("%s is not a PCM WAV", wavPath)
-	}
-	pcm := wav[44:]
+	pcm := wavPCM(t, wav, wavPath)
 	p := NewMLXAudioProvider(MLXAudioConfig{BaseURL: base, Model: model})
 	start := time.Now()
 	res, err := p.Transcribe(context.Background(), voice.ASRRequest{

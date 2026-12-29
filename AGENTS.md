@@ -544,17 +544,45 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   端点/新输入/取消会 `cancel` 在途那一发（本机服务串行推理，留着会堵住最终整段 ASR）。
   本机实测（`medium.wav` 6.77s，`voice/asr/mlx_audio_stream_live_test.go`）：流式首字中位 132ms vs
   整段 278ms，整段耗时基本持平（278ms vs 278ms）。
-- **增量转写文本的「已定前缀」（2026-12 用户决策：可以变，但确认过的就不再变）。** 整段重转的
-  ASR 输出对同一前缀**不保证稳定**：本机 Qwen3-ASR 实测大小写/标点/断句每 350ms 翻一次、尾巴还冒
-  幻觉词（`hello。 → Hello, hello. → Hello, Hello，能听。 → hello hello，…`）——直接整句替换会让
-  用户看着已经听对的字被删了又加回来。口径：**两连一致才冻结**（LocalAgreement-2，按内容字符比，
-  不看大小写/标点）——`committed` 一旦写下内容/大小写/标点都不动，只有尾巴（还没被两次同意的部分）
-  跟最新假设走；模型整段改口只保留仍一致的内容前缀（rebase），更短的假设不回缩。两份同构实现必须
-  同步改：`voice/transcript_commit.go`（actor 侧，`voice.transcript.partial` 发出去的就是稳定文本；
-  `applySemanticEndpoint`/投机终稿仍吃**原始假设**的标点，别拿 display）与
-  `desktop/app/src/lib/micTranscript.ts`（Composer 话筒增量，`Composer.sendMicPartial` 用它的
-  `display`）。尾部 filler 一律不显示/不冻结（模型每发给半句话补的「。」是抖动源），停止后的终稿
-  仍整段重转一次润色（用户预期的一次收口）。
+- **真流式 ASR（live-input `/v1/realtime`，2026-12 用户决策）：说话中的回显走模型级增量解码，
+  文本 append-only —— 用户口径「可以变，但确认过的就不能再变」。** 旧口径（每 350–600ms 把累计
+  音频整段重转一次）对同一前缀**不保证稳定**：本机 Qwen3-ASR 实测大小写/标点/断句每 350ms 翻一次、
+  尾巴还冒幻觉词，用户看到字一直在删了又加。`mlx_audio.server` 的 `POST /v1/audio/transcriptions`
+  只有结果侧流式（上传仍整段，见上条）；真流式是另一条 WebSocket `/v1/realtime`：客户端把 PCM 帧
+  **持续**喂进去，模型的流式解码只会在尾巴上长 token，provider 累加成累计文本按 trim 后去重回调。
+  **流式后端 = X-ASR-zh-en sidecar（`~/workspace/local-speech/xasr_realtime_server.py`，监听
+  `127.0.0.1:8001`，LaunchAgent `com.hai.xasr-realtime` / `start-xasr.sh`）**：0.16B Zipformer2
+  RNN-T（Apache-2.0，480ms chunk，int8 encoder）跑 sherpa-onnx **CPU**（RTF ≈ 0.15，RSS ~520MB），
+  中英双语自带标点/大小写，协议与 mlx_audio 的 `/v1/realtime` 兼容（HAI 侧 Go provider 与话筒
+  客户端协议不变）。为什么不用 nemotron：600M MLX 模型中文会把「话筒」听成同音「话桶」、流式无
+  标点；为什么不用 MLX 流式 Qwen3：Qwen3-ASR 没有 `create_streaming_session`（mlx-audio 0.6.13
+  里只有 nemotron_asr / voxtral_realtime / fish_omni 有，连上去服务端回 `error` 后关闭）。CPU
+  sidecar 还不抢 GPU：整段终稿与 TTS 仍在 `mlx_audio.server`（:8000）上。**终稿仍由 Qwen3-ASR
+  整段转写**给出（流式只服务回显，不 commit、不取 completed——中文精度/标点靠 Qwen3；连 26 字节
+  WAV 头噪声喂进流式模型都会把「讨论一下」听成「讨论伊夏」，测试取 PCM 必须按 data chunk 而不是
+  `wav[44:]`，见 `voice/asr/wav_helper_test.go`）。
+  协议要点（踩过的坑）：客户端必须先 `session.update` 声明输入采样率（`audio.input.format.rate`）
+  ——缺了服务端按默认 24k 线性重采样 16k→24k→16k，实测「测试」被识别成「此学」；`turn_detection:null`
+  手动模式；delta 是 token 增量（`conversation.item.input_audio_transcription.delta`）；sidecar
+  自己也不改写已发前缀（非前缀结果忽略并计数告警），480ms chunk 首条 partial 实测 ~1.2s（zh）/
+  ~0.7s（en）；160ms chunk 质量相同但 CPU 约 2 倍，不用。
+  配置：`voice.asr.realtime_model`（桌宠 actor）与 `settings.stt.realtime_model`（Composer 话筒）
+  = `x-asr-zh-en-480ms`，配 `voice.asr.realtime_base_url` / `settings.stt.realtime_base_url` =
+  `http://127.0.0.1:8001`（**空 = 跟 `base_url` 同址**，显式写了但非法就报错不回落；TS
+  `micRealtimeUrl` 与 Go `OpenRealtime` 同口径）；**realtime_model 空 = 不启用**，回落原来的
+  伪流式/整段，一切照旧工作。TS 设置白名单（`electron/settings-store.ts` 的 stt / voice.asr）
+  必须放行 `realtime_model` / `realtime_base_url`，否则保存被拒/丢字段。接入点：
+  `voice/ports.go` 的 `ASRRealtimeProvider` + `ASRRealtime` 协商（能力位 `Capabilities().Realtime`
+  **与** 接口都要成立）→ `voice/asr/mlx_audio_realtime.go`（WS 客户端；`Prewarm` 会开/关一条会话把
+  流式模型也预热）→ actor `voice/actor_realtime.go`（**一次 utterance 一条会话**：VAD `speech_started`
+  打开并把预卷环（`Endpointing.PrerollMs`）一起补喂、开口后每帧 `Feed`；端点/取消/新 input/关会话
+  `endRealtimeUtterance` 关掉；打开期间攒帧 ≤3s；建连失败/中途断线置 `rtFailed=true` 本 input 回落，
+  并清 `partialLastAt` 让伪流式立刻接手；打断触发时把 `bargeBuf` 种进预卷；**会话在线时
+  `maybePartialASR`/`maybeSpeculativeASR` 让位**（两套 partial 会打架、抢本机串行推理）；partial 仍
+  走 `applySemanticEndpoint`）；话筒在渲染层直连流式服务（`desktop/app/src/lib/micRealtime.ts`：
+  `micRealtimeUrl` + 建连期间最多缓冲 12s 音频、就绪后先 `session.update` 再补发；`Composer` 的
+  `PcmCapture.rt` 非空时 `sendMicPartial` 不发快照，`onFail` 置空即回落旧节拍）。两条路停止/端点后
+  仍走一次整段转写润色（用户接受的一次收口），**不要改成用流式 completed 当终稿**——中文精度靠 Qwen3。
 - **段内流式 TTS（P3）：一个语音段还没合成完就按片交付，首片就能出声。** 本机 `mlx_audio.server`
   `POST /v1/audio/speech` 带 `stream:true` 时，每个 `streaming_interval` 回一片**独立 WAV**
   （RIFF 头 + 负载），所以别把它当成「一个文件的字节切片」拼（旧 `TTSStreamEvent` 语义）——
@@ -641,8 +669,9 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 语音播报 P1（text_speech / fake TTS / `voice_event`）与实时语音 P2（voice actor / Ledger / VAD / 本地 WS / PTT / cleanup / metrics） | `go test ./speech/... ./voice/... -count=1 -race && go test ./desktop/bridge/ -run 'TestP1|TestP2|TestVoice|TestSpeech' -count=1`, `cd desktop/app && npm run test:voice && npm run test:store && npm run test:settings-store` |
 | 实时语音不卡死（排队/多轮响应不按 generation 丢帧、playback_timeout / delivery_timeout 兜底）与音频线程采集（AudioWorklet 抗混叠 16k） | `go test ./voice/ -run 'PlaybackTimeout\|CreditTimeout\|Delivery' -count=1 && go test ./desktop/bridge/ -run 'Voice\|P1\|P2' -count=1`, `cd desktop/app && npm run test:voice-stream && npm run test:mic-worklet && npm run test:voice && npm run e2e:pet` |
 | 话筒边说边出字（识别文本直接画在输入框里、不分两层；100ms 节拍 + 本地 350ms / 云端 700ms 节流增量转写、自动跟到最新；停止立刻落草稿、整段转写回来再润色） | `cd desktop/app && npm run test:mic-pcm && npm run test:mic-transcript && npm run test:voice-echo && npm run e2e:mic-stream`（真麦克风采集 + 假 STT：录音中回显且草稿为空） |
-| 增量转写文本的已定前缀（两连一致才冻结 / 整段改口 rebase / 更短假设不回缩 / 语义端点仍吃原文标点） | `go test ./voice/ -run 'TranscriptCommit\|ActorPartial\|ActorStreamingPartial\|Semantic\|Speculative' -count=1`（`TestTranscriptCommitRealReplayNeverRewritesFrozenPrefix` 用 2026-12 本机 Qwen3-ASR 实测的 17 帧重转结果回放） |
 | 话筒 STT（本机 mlx_audio 分支 / 端点与表单判据 / 设置页本机预设） | `cd desktop/app && npm run test:stt && npm run test:tts-voices && npx tsc --noEmit -p tsconfig.electron.json && npx tsc --noEmit -p tsconfig.json` |
+| 真流式 ASR（live-input `/v1/realtime`：桌宠 actor + 话筒；append-only 增量 / 失败回落 / 终稿仍整段） | `go test ./voice/... -count=1 && go test ./desktop/bridge/ -run 'RealtimeModelWiring' -count=1`, live（需 X-ASR sidecar :8001 或 mlx_audio.server + `realtime_model`）：`VOICE_LIVE_TEST=1 MLX_AUDIO_REALTIME_BASE_URL=http://127.0.0.1:8001 MLX_AUDIO_REALTIME_MODEL=x-asr-zh-en-480ms MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run 'TestMLXAudioRealtimeLive|TestVoiceActorRealtimeASRLive' -count=1 -v`, `cd desktop/app && npm run test:mic-realtime && npm run e2e:mic-realtime && npm run e2e:mic-stream` |
+| 桌宠真流式 ASR 回落 / 语义端点 / 打断预卷 | `go test ./voice/ -run 'TestActorRealtime' -count=1 && go test ./voice/asr/ -run 'TestMLXAudioRealtime' -count=1` |
 | 语音助手专用 LLM（`voice.llm` provider/model/effort 与全局语音会话装配/热更新） | `go test ./desktop/bridge -run 'VoiceLLM|GlobalVoice' -count=1`, `cd desktop/app && npm run test:settings-store` |
 | 本地 ASR/TTS（`mlx_audio` provider / Qwen3-0.6B / 音色下拉） | `go test ./voice/asr ./speech/tts ./desktop/bridge -run 'MLXAudio' -count=1`, `cd desktop/app && npm run test:tts-voices && npm run e2e:pet`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_ASR_MODEL=<模型目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./voice/asr -run TestMLXAudioASRLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -v`、`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> MLX_AUDIO_LIVE_WAV=<wav> go test ./desktop/bridge -run TestSpeechMLXAudioLive -count=1 -v`、分段策略/时延 trace：`VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> VOICE_LIVE_REPLY_TEXT=… VOICE_LIVE_FIRST_SEGMENT=8 VOICE_LIVE_MIN_SEGMENT=2 VOICE_LIVE_MAX_SEGMENT=15 VOICE_LIVE_MAX_WAIT_MS=150 VOICE_LIVE_MAX_CONCURRENT=1 go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v`；桌宠端到端（本机 ASR/TTS）：`VOICE_LIVE_TEST=1 VOICE_LIVE_ASR_PROVIDER=mlx_audio VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_MODEL=<目录> VOICE_LIVE_TTS_MODEL=<目录> VOICE_LIVE_LLM_MODEL=<模型> VOICE_LIVE_LLM_BASE_URL=<LLM 端点> ALIYUN_API_KEY=<LLM key> node e2e/verify_desktop_pet_live.mjs` |
 | 语音前后台拆分 / 连续听 + 投机终稿 / 归属门（M1-M3） | `go test ./voice/... -count=1 && go test ./session -run 'VoiceReport\|TaskResult' -count=1 && go test ./desktop/bridge -run 'VoiceBackground\|ReportTaskResult\|VoiceMetrics\|VoiceGate' -count=1`, `cd desktop/app && npm run test:voice && npx tsx electron/settings-store-test.ts` |

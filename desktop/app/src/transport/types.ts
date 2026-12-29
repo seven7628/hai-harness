@@ -225,6 +225,13 @@ export interface STTSettings {
   enabled?: boolean // 语音输入总开关（缺省 false）
   base_url?: string // 端点根（如 https://api.openai.com/v1）；请求发往 {base_url}/audio/transcriptions
   model?: string // 转写模型（如 whisper-1 / gpt-4o-transcribe）
+  // 流式模型（可选；仅本机）：配了就走 /v1/realtime 真流式增量显示
+  //（录音中模型级增量解码，文本 append-only）；空 = 原来的快照重转伪流式。
+  // 终稿仍是 model（整段转写，更准）。
+  realtime_model?: string
+  // 流式端点根（可选；仅本机）：空 = 跟 base_url 同一个服务；本机 X-ASR sidecar 是
+  // http://127.0.0.1:8001（整段转写仍在 base_url 的 mlx_audio :8000）。
+  realtime_base_url?: string
   api_key?: string // API key（STT 历史：仍存 settings.json；provider key 已迁 keys.json，见 BR-08）
   vendor?: string // 当前语音服务商预设 id（openai/groq/…/custom）；仅 UI 回显（切换厂商恢复手改过的 URL/模型列表）
   base_urls?: Record<string, string> // 各服务商手改过的端点（按厂商 id 分组；UI 切回该厂商时回显，转写仍用上面的 base_url）
@@ -281,6 +288,11 @@ export interface VoiceASRSettings {
   provider?: string
   model?: string
   streaming?: boolean
+  // live-input 真流式模型（/v1/realtime，如 X-ASR-zh-en 的 x-asr-zh-en-480ms）：说话中的
+  // 回显走模型级增量解码（append-only，确认过的字不再变）；空 = 不启用（留在伪流式/结果侧流式）。
+  realtime_model?: string
+  // 流式端点根（可选）：空 = 跟 base_url 同一个服务；本机 X-ASR sidecar 是 http://127.0.0.1:8001。
+  realtime_base_url?: string
   base_url?: string
   workspace_id?: string
 }

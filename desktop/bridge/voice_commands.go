@@ -201,6 +201,10 @@ func (m *manager) voiceSessionCreateCmd(c command) {
 		// 这一发改成 stream=true 逐 token 回调累计文本 —— 首个字比整段响应早（本机实测
 		// 6.7s 音频 130ms vs 285ms）；不支持的 provider 自动留在上面的伪流式。
 		PartialASRStreaming: true,
+		// 真流式（live-input /v1/realtime）：provider 配了 realtime_model 时，说话中的
+		// 回显改走模型级增量解码（append-only，确认过的字不再变）；协商不成立自动留在
+		// 上面的伪流式/结果侧流式。
+		RealtimeASR: true,
 		// 语义端点（P2）：增量转写文本说完就提前收（强句末 180ms / 语气词 280ms）、
 		// 没说完多等（600ms）。
 		SemanticEndpoint:   true,

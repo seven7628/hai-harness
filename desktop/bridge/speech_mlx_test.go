@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,30 @@ import (
 	"github.com/seven7628/hai-harness/voice"
 	voiceasr "github.com/seven7628/hai-harness/voice/asr"
 )
+
+// wavDataPCM 取 PCM WAV 的 data chunk 负载。不能假设 44 字节头：ffmpeg 会插 LIST 等块
+// （fixtures 里 data 从 70 开始）；把头部字节当 PCM 喂给流式模型会让开头失真
+// （实测 26 字节头部噪声把「讨论一下」识别成「讨论伊夏」）。
+func wavDataPCM(t *testing.T, wav []byte, path string) []byte {
+	t.Helper()
+	if len(wav) < 12 || string(wav[:4]) != "RIFF" || string(wav[8:12]) != "WAVE" {
+		t.Fatalf("%s is not a PCM WAV", path)
+	}
+	for off := 12; off+8 <= len(wav); {
+		id := string(wav[off : off+4])
+		size := int(binary.LittleEndian.Uint32(wav[off+4 : off+8]))
+		body := off + 8
+		if id == "data" {
+			if size <= 0 || body+size > len(wav) {
+				t.Fatalf("%s: bad data chunk (size %d)", path, size)
+			}
+			return wav[body : body+size]
+		}
+		off = body + size + size%2
+	}
+	t.Fatalf("%s: no data chunk", path)
+	return nil
+}
 
 func TestSpeechConfigMLXAudioWiring(t *testing.T) {
 	m, buf := testManager(t)
@@ -174,10 +199,7 @@ func TestSpeechMLXAudioLive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read wav: %v", err)
 	}
-	if len(wav) <= 44 || string(wav[:4]) != "RIFF" {
-		t.Fatalf("%s is not a PCM WAV", wavPath)
-	}
-	pcm := wav[44:]
+	pcm := wavDataPCM(t, wav, wavPath)
 	asrStart := time.Now()
 	asrRes, err := asrProv.Transcribe(context.Background(), voice.ASRRequest{
 		InputID:    "live_bridge_asr",
@@ -275,5 +297,79 @@ func TestWarmLocalSpeechPrewarmsMLXProvidersOnce(t *testing.T) {
 	time.Sleep(80 * time.Millisecond)
 	if asrHits.Load() != 1 || ttsHits.Load() != 1 {
 		t.Fatalf("cooldown warm hits asr=%d tts=%d, want 1/1", asrHits.Load(), ttsHits.Load())
+	}
+}
+
+// 真流式 ASR（/v1/realtime）配置接线：voice.asr.realtime_model 解析 → 构造器 →
+// provider 能力协商；以及 speech_settings_set 载荷的往返保留。
+func TestSpeechSettingsRealtimeModelWiring(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	raw := `{"voice":{"mode":"realtime_voice","asr":{"provider":"mlx_audio","model":"/m/qwen3-asr","realtime_model":"x-asr-zh-en-480ms","realtime_base_url":"http://127.0.0.1:8001","base_url":"http://127.0.0.1:8000"}}}`
+	if err := os.MkdirAll(home+"/.go-code", 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(home+"/.go-code/settings.json", []byte(raw), 0o600); err != nil {
+		t.Fatalf("write settings: %v", err)
+	}
+	loaded, lerr := loadSpeechSettings()
+	if lerr != nil {
+		t.Fatalf("loadSpeechSettings: %v", lerr)
+	}
+	want := "x-asr-zh-en-480ms"
+	if got := loaded.ASRRealtimeModel; got != want {
+		t.Fatalf("realtime_model = %q, want %q", got, want)
+	}
+	if got := loaded.ASRRealtimeBaseURL; got != "http://127.0.0.1:8001" {
+		t.Fatalf("realtime_base_url = %q", got)
+	}
+	// 构造器把 realtime_model 带进 provider：能力位 + 可选接口都成立。
+	prov, err := newASRProvider(speechSettings{
+		ASRProvider: "mlx_audio", ASRModel: "/m/qwen3-asr", ASRRealtimeModel: want,
+		ASRRealtimeBaseURL: "http://127.0.0.1:8001",
+		ASRBaseURL:         "http://127.0.0.1:8000",
+	}, "")
+	if err != nil {
+		t.Fatalf("newASRProvider: %v", err)
+	}
+	if !prov.Capabilities().Realtime {
+		t.Fatal("Capabilities().Realtime should be true with realtime_model")
+	}
+	if _, ok := voice.ASRRealtime(prov); !ok {
+		t.Fatal("ASRRealtime must negotiate with realtime_model set")
+	}
+	// 没配 realtime_model：不启用真流式（回落伪流式/结果侧流式），但整段仍可用。
+	prov2, err := newASRProvider(speechSettings{ASRProvider: "mlx_audio", ASRModel: "/m/qwen3-asr"}, "")
+	if err != nil {
+		t.Fatalf("newASRProvider without realtime: %v", err)
+	}
+	if prov2.Capabilities().Realtime {
+		t.Fatal("Realtime capability must be false without realtime_model")
+	}
+	if _, ok := voice.ASRRealtime(prov2); ok {
+		t.Fatal("ASRRealtime must not negotiate without realtime_model")
+	}
+
+	// speech_settings_set → apply → payload 往返保留 realtime_model。
+	cur := speechSettings{Mode: SpeechModeRealtimeVoice, ASRProvider: "mlx_audio", ASRModel: "/m/qwen3-asr"}
+	next, err := applySpeechSettingsPayload(cur, map[string]any{
+		"asr": map[string]any{"realtime_model": want, "realtime_base_url": "http://127.0.0.1:8001"},
+	})
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if next.ASRRealtimeModel != want {
+		t.Fatalf("applied realtime_model = %q, want %q", next.ASRRealtimeModel, want)
+	}
+	if next.ASRRealtimeBaseURL != "http://127.0.0.1:8001" {
+		t.Fatalf("applied realtime_base_url = %q", next.ASRRealtimeBaseURL)
+	}
+	payload := speechSettingsPayload(next, false)
+	asrPayload, _ := payload["asr"].(map[string]any)
+	if got, _ := asrPayload["realtime_model"].(string); got != want {
+		t.Fatalf("payload realtime_model = %q, want %q", got, want)
+	}
+	if got, _ := asrPayload["realtime_base_url"].(string); got != "http://127.0.0.1:8001" {
+		t.Fatalf("payload realtime_base_url = %q", got)
 	}
 }

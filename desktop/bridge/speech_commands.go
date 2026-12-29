@@ -322,6 +322,12 @@ func applySpeechSettingsPayload(cur speechSettings, p map[string]any) (speechSet
 		if v, ok := asr["streaming"].(bool); ok {
 			out.ASRStreaming = v
 		}
+		if v, ok := asr["realtime_model"].(string); ok {
+			out.ASRRealtimeModel = strings.TrimSpace(v)
+		}
+		if v, ok := asr["realtime_base_url"].(string); ok {
+			out.ASRRealtimeBaseURL = strings.TrimSpace(v)
+		}
 		if v, ok := asr["base_url"].(string); ok {
 			out.ASRBaseURL = strings.TrimSpace(v)
 		}
@@ -468,7 +474,9 @@ func speechSettingsPayload(s speechSettings, hasKey bool) map[string]any {
 		},
 		"asr": map[string]any{
 			"provider": s.ASRProvider, "model": s.ASRModel, "streaming": s.ASRStreaming,
-			"base_url": s.ASRBaseURL, "workspace_id": s.ASRWorkspaceID,
+			"realtime_model":    s.ASRRealtimeModel,
+			"realtime_base_url": s.ASRRealtimeBaseURL,
+			"base_url":          s.ASRBaseURL, "workspace_id": s.ASRWorkspaceID,
 		},
 		"llm": map[string]any{
 			"provider": s.LLM.Provider, "model": s.LLM.Model, "effort": s.LLM.Effort,
