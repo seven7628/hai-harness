@@ -1,7 +1,7 @@
 {
   "id": "hai-harness",
   "name": "HAI Harness",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Event-driven, long-running agent harness in Go (macOS)",
   "repository": "https://github.com/seven7628/hai-harness",
   "authors": ["HAI"],

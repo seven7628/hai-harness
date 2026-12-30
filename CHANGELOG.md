@@ -6,6 +6,30 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-30
+
+### Fixed
+
+- **实时语音打断 / 抢话**：用户已经在说话（Listening 轮 + VAD 正在收音）时助手才开始播报 ——
+  不再把麦克风切去打断检测并重置 VAD，而是发 `voice.barge_in{reason:"overlap"}` 停播并
+  保留现有输入 / Listening 轮（此前会把整句切成多个碎片回合、连锁打断多个 turn）。关键字
+  打断的增量 ASR 增加能量格栅 + 200ms 语音漏桶（播报期静音不再空转 ASR 抢 TTS 推理
+  worker）、裁剪缓冲前导静音与自适应重试（非回声 150ms / 回声 800ms），命中更快且不再因
+  晚触发截掉关键字开头（「停一下」不再被听成「等一下」）。
+- **流式 TTS 收口**：段内流式在段未合成完（`AudioRef` 未到）时不再提前发 `final`；响应
+  `delivery=delivered` 后补判 `playback.completed`（短音频 / 收口晚于播放结束不再卡在
+  `playing`，响应正常 `ended`）。
+- **轮次检测**：Silero 端点静音默认 300 → 350 ms（有效 352 ms，+32 ms/轮），320 ms 句内
+  停顿（如「…发布计划，」）不再把一句话切成两轮回复；设置页默认文案同步。
+
+### Added
+
+- **真实语音场景验证台与组件基准**：`TestVoiceLiveScenario*`（真实 X-ASR 流式 + Qwen3-ASR
+  终稿 + mlx TTS + 真实 Speech/Voice Runtime：多轮、关键字/融合/连续/overlap 打断、轮次
+  检测、过短/噪声/回声、关键字路忽略非关键字）、`TestVoiceLiveBench*`（终稿/流式 partial/TTS
+  流式 vs 非流式/端到端分阶段首声 + sidecar CPU/RSS），以及桌宠真 Electron 场景 E2E
+  `npm run e2e:pet:live-scenarios`（两轮「停一下」关键字打断 + 真实 Web Audio 播放）。
+
 ## [0.8.0] - 2026-12-29
 
 ### Added

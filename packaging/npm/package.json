@@ -1,6 +1,6 @@
 {
   "name": "@hai/cli",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "HAI Harness CLI — run the HAI agent as an ACP server (hai acp) or headless runner (hai exec)",
   "license": "MIT",
   "private": false,
