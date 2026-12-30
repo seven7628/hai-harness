@@ -417,10 +417,18 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   - **默认（没开 `barge_in_vad` 或客户端没声明 AEC）→ 只认关键字**：外放 + 开放空间下 Mac 话筒会
     收到自己的 TTS 回流和环境人声，Silero 判它们也是语音（真实 TTS 回放 p≈0.96），融合路会在播报
     刚起 ~200ms 就把自己打断（2026-12 报障：桌宠开放空间外放，5 次回复里 3 次 0.2s 自断 + 把
-    打断前沿的回声当新一句转成乱码回合）。关键字每 800ms 对 1.2s 缓冲重转一次拿文本；
+    打断前沿的回声当新一句转成乱码回合）。关键字路对 1.2s 缓冲的打断 ASR 有**能量格栅**
+    （`bargeASRMinRMS` + 200ms 语音漏桶）：播报期静音不跑 ASR（本机 ASR 与 TTS 串行共享推理
+    worker，空转转写会抢 TTS）；有声音后才起第一发，且先裁掉缓冲开头的静音（`trimBargePCM`）。
+    非回声结果 150ms 快重试，回声/失败按 800ms 放慢（不抢 TTS）。2026-12 实测「停一下」从
+    开口到打断 ~1.0s（旧 800ms 固定节拍 ~1.1–1.5s，晚到还会把关键字开头挤出 1.2s 缓冲 →
+    下一轮把「停一下」听成「等一下」）；
   - 两条路都要求转写文本不是助手自己正在说的话（整段被 `resp.GeneratedText` 包含 = 回声，丢弃）；
-  - 触发 → `voice.barge_in`（`reason: fused|keyword`）→ `interruptActive(user_barge_in)` +
-    用打断前 1.2s 缓冲起新 VAD/新 turn。
+  - 触发 → `voice.barge_in`（`reason: fused|keyword|overlap`）→ `interruptActive(user_barge_in)` +
+    用打断前 1.2s 缓冲起新 VAD/新 turn。**`overlap` 是另一条路**：用户已经在说（VAD 正在收音、
+    有 Listening 轮）时助手才把音频投出来 —— 助手抢了话头，直接 `interruptActive` 停播，但
+    **不动 VAD / currentInput / Listening 轮**（不走 `triggerBargeIn`：它重置 VAD、只留最后
+    1.2s，2026-12 实测 7.9s 的一整句被切成 3 个碎片回合并连锁打断 5 个 turn）；
   - 客户端在 `bargeIn` 为真时**播报期也保持输入在线**（`useRealtimeVoice` 的连续模式 effect），
     半双工（`barge_in:false`）下服务端仍丢麦并报 `mic_ignored_during_playback`。`voice.barge_in`
     是公开事件（store 清 partial 字幕）。UI 不得再写死 `barge_in:false`
@@ -482,8 +490,12 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   退回关键字；别把任何一道闸去掉。
 - **端点静音默认跟判据走**（`voice/ports.go` 的 `EndpointingConfig.Normalize`）：
   `energy` 400 ms（600 每轮白等 200 ms；350 贴着真实录音的句内停顿 fixtures `short.wav`
-  340ms@500ms、`medium.wav` 320ms@4420ms，一帧噪声就切句）；`silero` 300 ms（它不在
-  句内停顿处抖动，200 ms 实测会把短句切两段，所以 300 是下限；32 ms 帧 → 有效 320 ms）。
+  340ms@500ms、`medium.wav` 320ms@4420ms，一帧噪声就切句）；`silero` 350 ms（32 ms 帧 →
+  有效 352 ms；200 ms 会把短句切两段。**2026-12 从 300 抬到 350**：真实语句的句内停顿
+  可到 320ms —— `fixtures/zh2.wav`「…发布计划，」后 320ms 静音正好被 300ms（10 帧 = 320ms）
+  切成两段回复；350ms 只多等一帧 +32ms。**semantic 端点提示实际几乎不生效**：X-ASR 真流式
+  partial 每 ~480ms 才来一条且大多不带标点（只有偶尔带逗号），端点时最后一条 partial 往往
+  只是半句，所以绝大多数端点 reason=silence；别指望它替代静音阈值）。
   判据是 `voice/vad_fixture_test.go` + `voice/vadsilero/vad_test.go` 的黄金概率
   （`VOICE_FIXTURE_DIR` 或本机 `~/workspace/local-speech/fixtures`，缺了 skip）。
 - **实时语音首段策略默认 8/4/150ms**（`speech_settings.go` 的 `toSpeechPolicy`，显式用户
@@ -625,7 +637,9 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
   取消已在 Transcribing/Recognized/Committed/Processing 的旧轮；客户端 `transcribing` 也保持
   输入在线（`useRealtimeVoice.ts` 效果）。已提交未收尾的轮还在时，新一轮的 `SubmitTurn` 进
   `pendingSubmits` 排队、前一轮收尾后自动提交（否则 `Session.pollInputs` 会把第二句当插话塞进
-  第一轮，第二句永远停在 committed）。
+  第一轮，第二句永远停在 committed）。**例外：用户已经在说话（Listening 轮 + VAD in speech）
+  时助手开始播报 → `interruptOverlappingSpeech` 停播并保留这一句**（`reason: overlap`，见
+  barge-in 一节）—— 这条不走排队：用户没说完就被抢话还继续排队，等于让助手盖着用户说。
 - **语音轮不能停在「没人再触发」的状态。** ①空文本 LLM 响应（纯工具调用轮）不会在
   speech 运行时建 task / 回 `SpeechTaskCompleted` → actor 在 `onAgentResponseCompleted` 直接按
   delivery-only 收口（`MarkDeliveryOnly` + Delivered + `response.ended{reason:delivered}`），否则
@@ -680,6 +694,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 段内流式 TTS P3（WAV 分片切流 / `speech.segment.audio` / 渐进投递 / 客户端无缝排播） | `go test ./speech/... ./voice/... -count=1`（`TestMLXAudioTTSStreamUnits`、`TestRuntimeStreamsStandaloneUnitsProgressively`、`TestSegmentPartsDeliveredProgressively`）、`go test ./desktop/bridge -run 'TestMLXAudioDefaultsToStreamingPolicy' -count=1`、`cd desktop/app && npm run test:voice-stream && npm run test:voice`；live（需本机 `mlx_audio.server`）：`MLX_AUDIO_LIVE=1 MLX_AUDIO_TTS_MODEL=<模型目录> go test ./speech/tts -run TestMLXAudioTTSLive -count=1 -v` 与 `VOICE_LIVE_TEST=1 VOICE_LIVE_TTS_PROVIDER=mlx_audio VOICE_LIVE_ASR_PROVIDER=mlx_audio MLX_AUDIO_TTS_MODEL=<目录> MLX_AUDIO_ASR_MODEL=<目录> VOICE_LIVE_REPLY_TEXT=… go test ./desktop/bridge -run TestVoiceLiveLatencyTrace -count=1 -v`（对比 `VOICE_LIVE_STREAMING=0/1` 的 `first_audio_ms` / `audio_frames`） |
 | 零依赖打断模块（`voice/bargein`：VAD/能量/频谱/回声门/关键词正则并行融合） | `go test ./voice/bargein/ -count=1 -race`（含 `BenchmarkEngineFeed`） |
 | 打断（`barge_in` 默认开=关键字；`barge_in_vad` opt-in + AEC 才走融合路） | `go test ./voice/ -run 'BargeIn' -count=1 && go test ./desktop/bridge/ -run 'BargeIn' -count=1`（真实录音用例需 `VOICE_FIXTURE_DIR` 或本机 fixtures，缺了 skip） |
+| 真实语音场景验证（单轮/多轮/关键字&融合打断/连续多打断/思考中插话/轮次检测/回声/过短/噪声）与组件基准（X-ASR 流式 + Qwen3 终稿 + MLX TTS） | `VOICE_LIVE_TEST=1 go test ./desktop/bridge -run 'TestVoiceLiveScenario' -count=1 -v`；`VOICE_LIVE_TEST=1 go test ./desktop/bridge -run 'TestVoiceLiveBench' -count=1 -v`（需本机 mlx_audio :8000 + X-ASR sidecar :8001 + fixtures zh1/zh2/zh3/en1/stop/td_*）；真 Electron 桌宠（关键字打断 + 两轮 + 真实 Web Audio 播放，本地 stub LLM）：`cd desktop/app && VOICE_LIVE_TEST=1 VOICE_LIVE_ASR_MODEL=<目录> VOICE_LIVE_TTS_MODEL=<目录> npm run e2e:pet:live-scenarios` |
 | MCP 服务器名校验 / 工具清单刷新 / 撞名可见 | `go test ./mcp/ -count=1 && go test ./desktop/bridge/ -run 'MCP|Mcp' -count=1` |
 | read_file 窗口（500 行）/ 256 KB 连续预算 / 引擎 per-tool 上限 | `go test ./tools/builtin/ -run 'ReadFile' -count=1 && go test ./tools/ -run 'ResponseLimit|Truncate|Spill' -count=1` |
 | UI 积木（`render_ui` / `ui_catalog`：28 类型 = 24 原语 + 4 预设；校验/展开/a11y/schema/预算/目录/性能） | `go test ./tools/render_ui/ -count=1 && go test ./desktop/bridge -run 'TestCodemodeModeCounts\|TestCodemodeRenderUIStaysOuter\|TestCodemodeUICatalogStaysOuter\|TestToolSchemaMetrics' -count=1`, `cd desktop/app && npm run test:block-spec && npm run test:render-ui-catalog && npm run test:render-ui-budget && npm run test:render-ui-schema && npm run test:render-ui-perf && npm run e2e:blocks && npm run e2e:skin-blocks`（`e2e:skin-blocks` 用真机 `data-skin="runtime"`——探针皮肤与真机不同，缺了它会「绿着但屏幕上看不见」） |
