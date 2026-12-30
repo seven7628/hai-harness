@@ -93,17 +93,18 @@ func TestVADFixtureSilenceAB(t *testing.T) {
 		}
 	}
 	// 默认值跟判据走：energy 必须 400（600 太慢，350 会被 340ms 句内停顿切句）；
-	// silero 300（它不在句内停顿处抖动，见 docs/vad-research-2026-12.md §2.6）。
+	// silero 350（帧长 32ms → 有效 352ms；300 会在 320ms 句内停顿处切句，实测
+	// fixtures/zh2.wav「发布计划，」后 320ms 静音被拆成两次回复）。
 	if got := (EndpointingConfig{Vad: VadEnergy}).Normalize().SilenceMs; got != 400 {
 		t.Errorf("default energy silence_ms = %d, want 400", got)
 	}
-	if got := (EndpointingConfig{}).Normalize(); got.Vad != VadSilero || got.SilenceMs != 300 {
-		t.Errorf("default endpointing = {%s %d}, want {silero 300}", got.Vad, got.SilenceMs)
+	if got := (EndpointingConfig{}).Normalize(); got.Vad != VadSilero || got.SilenceMs != 350 {
+		t.Errorf("default endpointing = {%s %d}, want {silero 350}", got.Vad, got.SilenceMs)
 	}
 }
 
-// TestSileroVADFixtureSilence 用同一对真实录音锁 Silero 的静音下限：默认 300ms 不切句
-// （200ms 会切——所以下限就是 300，不能更低）。
+// TestSileroVADFixtureSilence 用同一对真实录音锁 Silero 的静音下限：300ms 不切句
+// （200ms 会切）；默认已抬到 350ms 越过 320ms 级句内停顿（见 Normalize 注释）。
 func TestSileroVADFixtureSilence(t *testing.T) {
 	dir := fixtureDir()
 	if _, err := os.Stat(filepath.Join(dir, "short.wav")); err != nil {

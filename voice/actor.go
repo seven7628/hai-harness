@@ -370,6 +370,7 @@ type Runtime struct {
 	bargeKeywordOnly bool          // 当前 r.barge 是按「只认关键字」建的
 	bargeProber      *speechProber // 打断融合路的 Silero 判据（16k 单声道才建）
 	bargeVADProb     float64       // 最近一帧的 Silero 语音概率（门控打断 ASR）
+	bargeVoiceMs     int           // 关键字路：近期「像人声」帧的漏桶时长（门控打断 ASR）
 	inputAEC         bool          // 本次 input 客户端声明开了 AEC
 	// attentionUntil 注意力窗截止（手动 PTT/最近一次对助手说话后的一段窗口）。
 	// 只有开启 Gate.Ambient 时才用于归属判定；当前产品默认关闭。
@@ -898,9 +899,13 @@ func (r *Runtime) onAudioFrame(m MsgAudioFrame) {
 		return
 	}
 	// 播报期间：半双工（默认）丢麦；开 barge-in 时只做打断检测，不跑 VAD。
+	// 例外：用户已经在说话（VAD 正在收音、有 Listening 轮）时助手才开始播报 —— 这是
+	// 助手抢了用户的话头，先打断播报并保持现有输入/VAD 不动（见 actor_bargein.go）。
 	if r.outputActive() {
 		r.outputEndedAt = r.now()
-		if !r.session.BargeIn {
+		if r.interruptOverlappingSpeech() {
+			// 已停播；这一帧属于用户未说完的那句话，继续往下喂 VAD。
+		} else if !r.session.BargeIn {
 			if !r.micIgnoredNotified {
 				r.micIgnoredNotified = true
 				r.emit("voice.error", map[string]any{
@@ -910,13 +915,13 @@ func (r *Runtime) onAudioFrame(m MsgAudioFrame) {
 				})
 			}
 			return
-		}
-		if !r.feedBargeIn(m.Data) {
+		} else if !r.feedBargeIn(m.Data) {
+			return
+		} else {
+			// 触发了打断：这一帧已经随 bargeBuf 作为 preroll 喂进新 VAD 了
+			// （triggerBargeIn），不能再往下喂第二遍（重复 20ms 音频，端点后还会多起一轮）。
 			return
 		}
-		// 触发了打断：这一帧已经随 bargeBuf 作为 preroll 喂进新 VAD 了
-		// （triggerBargeIn），不能再往下喂第二遍（重复 20ms 音频，端点后还会多起一轮）。
-		return
 	} else if !r.outputEndedAt.IsZero() {
 		if r.now().Sub(r.outputEndedAt) < bargeInEchoGrace {
 			return // 播报刚结束的回声尾巴：不喂 VAD

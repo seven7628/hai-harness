@@ -357,3 +357,143 @@ func TestActorBargeInFusedRequiresOptInVAD(t *testing.T) {
 		t.Fatalf("VAD opt-in off still interrupted: %+v", lr)
 	}
 }
+
+// 用户已经在说话（VAD 正在收音、有 Listening 轮）时助手才开始播报：这是助手抢了
+// 用户的话头 —— 必须打断播报，但保持现有 input/VAD/Listening 轮不动（不能走
+// triggerBargeIn 重置 VAD 只留最后 1.2s，否则用户一句话会被切碎成多个回合）。
+func TestActorOverlapSpeechInterruptsPlaybackKeepingUtterance(t *testing.T) {
+	asr := newFakeASR("我在听。")
+	rt, agent, speech, out, _ := newTestRuntime(t, asr, func(c *SessionConfig) {
+		c.BargeIn = true
+		c.PartialASRInterval = 0
+	})
+	out.waitControl(t, "voice.session.ready", time.Second)
+	_, responseID := setupActiveResponse(t, rt, out, agent, speech)
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: responseID, Text: "好的，我马上处理。"}})
+	sendReadyChunk(t, rt, "task_1", "seg_1", responseID, 1, 1, "好的，我马上处理。", 3000)
+	out.waitControl(t, "voice.response.chunk", 2*time.Second)
+	out.waitAudio(t, 1, 2*time.Second)
+	// 播报还没开始（task 未 completed → Delivery != delivered → outputActive=false）：
+	// 用户先开口，VAD 开始收音。
+	sendInput(t, rt, "in_overlap")
+	for i := 0; i < 12; i++ {
+		if err := rt.Send(MsgAudioFrame{InputID: "in_overlap", Data: loudFrames(1)}); err != nil {
+			t.Fatalf("Send frame: %v", err)
+		}
+	}
+	out.waitControl(t, "voice.speech.started", 2*time.Second)
+	snap, err := rt.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listeningTurn string
+	for _, tn := range snap.Turns {
+		if tn.InputID == "in_overlap" && tn.Status == TurnListening {
+			listeningTurn = tn.ID
+		}
+	}
+	if listeningTurn == "" {
+		t.Fatalf("no Listening turn for in_overlap: %+v", snap.Turns)
+	}
+	turnsBefore := len(snap.Turns)
+	mark := len(out.eventsSnapshot())
+
+	// 助手这时才把音频投出来（task completed → 全部投递 → outputActive=true）。
+	sendTaskCompleted(t, rt, "task_1", responseID, 1, time.Now())
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		lr := s.Ledger.Response(responseID)
+		return lr != nil && lr.Delivery == DeliveryDelivered
+	}, 2*time.Second)
+	if err := rt.Send(MsgAudioFrame{InputID: "in_overlap", Data: loudFrames(1)}); err != nil {
+		t.Fatalf("Send frame: %v", err)
+	}
+	ev := out.waitControlAfter(t, "voice.barge_in", mark, 2*time.Second)
+	if got := ev.Payload["reason"]; got != "overlap" {
+		t.Fatalf("barge_in reason = %v, want overlap", got)
+	}
+	snap, err = rt.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lr := snap.Ledger.Response(responseID); lr == nil || lr.Delivery != DeliveryInterrupted {
+		t.Fatalf("ledger delivery after overlap = %+v, want interrupted", lr)
+	}
+	if len(snap.Turns) != turnsBefore {
+		t.Fatalf("overlap interrupt created/cancelled turns: before=%d after=%d", turnsBefore, len(snap.Turns))
+	}
+	var still *VoiceTurn
+	for _, tn := range snap.Turns {
+		if tn.ID == listeningTurn {
+			still = tn
+		}
+	}
+	if still == nil || still.Status != TurnListening {
+		t.Fatalf("listening turn changed after overlap interrupt: %+v", still)
+	}
+
+	// 继续把这句话说完 + 静音收尾：必须还是同一个 Listening 轮端点、一次整段 ASR 提交。
+	for i := 0; i < 10; i++ {
+		_ = rt.Send(MsgAudioFrame{InputID: "in_overlap", Data: loudFrames(1)})
+	}
+	for i := 0; i < 40; i++ { // 800ms 静音 > 默认端点阈值 600ms
+		_ = rt.Send(MsgAudioFrame{InputID: "in_overlap", Data: silenceFrames1()})
+	}
+	committed := out.waitControlAfter(t, "voice.turn.committed", mark, 2*time.Second)
+	if got := committed.Payload["turn_id"]; got != listeningTurn {
+		t.Fatalf("committed turn = %v, want %s (utterance must not be split)", got, listeningTurn)
+	}
+	// 只有 setup 的 in_1 与本次整句 in_overlap 两次终稿 ASR，没有碎片转写。
+	if got := len(asr.Requests()); got != 2 {
+		t.Fatalf("ASR requests = %d, want 2 (no fragment ASR)", got)
+	}
+}
+
+// 关键字路（默认、无 AEC）播报期静音帧不跑打断 ASR：本机 mlx ASR 与 TTS 串行共享
+// 推理 worker，空转的转写会抢 TTS 生成；有声音累计够 200ms 后才发第一发。
+func TestActorBargeInKeywordSkipsASRWhenSilent(t *testing.T) {
+	asr := newFakeASR("你好。")
+	rt, agent, speech, out, _ := newTestRuntime(t, asr, func(c *SessionConfig) {
+		c.BargeIn = true
+		c.PartialASRInterval = 600 * time.Millisecond
+		c.PartialASRMinAudio = 200 * time.Millisecond
+	})
+	out.waitControl(t, "voice.session.ready", time.Second)
+	_, responseID := setupActiveResponse(t, rt, out, agent, speech)
+	_ = rt.Send(MsgAgentEvent{Event: AgentEvent{Kind: AgentResponseDeltaEv, ResponseID: responseID, Text: "好的，我马上处理。"}})
+	sendReadyChunk(t, rt, "task_1", "seg_1", responseID, 1, 1, "好的，我马上处理。", 30000)
+	out.waitControl(t, "voice.response.chunk", 2*time.Second)
+	out.waitAudio(t, 1, 2*time.Second)
+	sendTaskCompleted(t, rt, "task_1", responseID, 1, time.Now())
+	_ = rt.Send(MsgPlayback{Progress: PlaybackProgress{ResponseID: responseID, Generation: 1, ChunkID: "seg_1", ChunkSeq: 1, Status: "started", PlaybackEpoch: 1}})
+	waitSnapshot(t, rt, func(s *SessionSnapshot) bool {
+		lr := s.Ledger.Response(responseID)
+		return lr != nil && lr.Playback == PlaybackPlaying
+	}, 2*time.Second)
+
+	sendInput(t, rt, "in_silence_barge")
+	base := asr.Calls()
+	for i := 0; i < 60; i++ { // 1.2s 静音帧
+		if err := rt.Send(MsgAudioFrame{InputID: "in_silence_barge", Data: silenceFrames1()}); err != nil {
+			t.Fatalf("Send frame: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := asr.Calls() - base; got != 0 {
+		t.Fatalf("barge ASR ran %d times on silent playback, want 0", got)
+	}
+	// 正对照：有声音累计到 200ms 后才跑（240ms 的响帧）。
+	for i := 0; i < 12; i++ {
+		if err := rt.Send(MsgAudioFrame{InputID: "in_silence_barge", Data: loudFrames(1)}); err != nil {
+			t.Fatalf("Send frame: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && asr.Calls() == base {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if asr.Calls() == base {
+		t.Fatal("barge ASR never ran after 240ms voiced frames")
+	}
+}

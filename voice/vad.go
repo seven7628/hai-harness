@@ -119,7 +119,7 @@ func newEndpointer(cfg EndpointingConfig, sampleRate, channels, frameMs int, jud
 type EnergyVAD struct{ *endpointer }
 
 func NewEnergyVAD(cfg EndpointingConfig, sampleRate, channels int) *EnergyVAD {
-	// 静音下限跟判据走：能量判据要 400ms（否则 340ms 句内停顿会切句），Silero 300ms。
+	// 静音下限跟判据走：能量判据要 400ms（否则 340ms 句内停顿会切句），Silero 350ms。
 	cfg.Vad = VadEnergy
 	cfg = cfg.Normalize()
 	return &EnergyVAD{newEndpointer(cfg, sampleRate, channels, cfg.FrameMs, nil, nil)}

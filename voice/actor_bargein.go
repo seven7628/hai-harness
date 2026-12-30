@@ -31,6 +31,20 @@ const (
 	// bargeInASRInterval 播放期增量转写的节拍：既给关键字检测，也别把本机
 	// mlx_audio.server 打满（它同时还在合成 TTS）。
 	bargeInASRInterval = 800 * time.Millisecond
+	// bargeASRMinRMS 是关键字路打断 ASR 的能量格栅（归一化 RMS，≈-40 dBFS）：
+	// 静音/底噪帧不跑 ASR —— 本机 ASR 与 TTS 串行共享推理 worker，播报期空转的
+	// 打断转写会一直抢 TTS 生成；静音期也不推进节拍（下一句开口立刻能发）。
+	bargeASRMinRMS = 0.01
+	// bargeInVoiceMs 是发第一发打断 ASR 前要累计的「像人声」帧时长（漏桶）：
+	// 开口 ~200ms 后才发第一发，此时已经攒到关键字的大半，命中更稳（旧实现从
+	// 播报一开始就按 800ms 打 ASR，常常在关键字说到一半时发了一发无效请求，
+	// 下一次要 800ms 后 → 首字等 1.1s+，晚到还会把关键字开头挤出 1.2s 预卷缓冲，
+	// 下一轮把「停一下」听成「等一下」）。
+	bargeInVoiceMs = 200
+	// bargeInASRRetry 是「有声音但转写还没命中关键字/为空」后的快速重试间隔：
+	// 让关键字说完后半秒内就能被识别（回声命中仍按 bargeInASRInterval 放慢，
+	// 不抢 TTS 的推理 worker）。
+	bargeInASRRetry = 150 * time.Millisecond
 	// bargeInMinSpeechMs 融合路要求「持续像人声」的最短时长：比按键/click 长、
 	// 比一句真打断（通常 >500ms）短，也和 32ms 的 Silero 帧粒度对得上。
 	bargeInMinSpeechMs = 200
@@ -73,7 +87,24 @@ func (r *Runtime) feedBargeIn(data []byte) bool {
 		r.bargeTranscript = ""
 		r.bargeInFlight = false
 		r.bargeLastAt = time.Time{}
+		r.bargeVoiceMs = 0
 		r.resetBargeProber()
+	}
+	// 关键字路的语音活跃漏桶：有声累加、静音衰减（ syllable 间隙不清零）。
+	frameMs := r.bargeFormat().FrameMs
+	if frameMs <= 0 {
+		frameMs = 20
+	}
+	if pcmRMS(data) >= bargeASRMinRMS {
+		r.bargeVoiceMs += frameMs
+		if r.bargeVoiceMs > 2000 {
+			r.bargeVoiceMs = 2000
+		}
+	} else if r.bargeVoiceMs > 0 {
+		r.bargeVoiceMs -= frameMs
+		if r.bargeVoiceMs < 0 {
+			r.bargeVoiceMs = 0
+		}
 	}
 	r.bargeBuf = append(r.bargeBuf, data...)
 	if limit := r.bargeBufLimit(); len(r.bargeBuf) > limit {
@@ -137,12 +168,20 @@ func (r *Runtime) maybeBargeASR(keywordOnly bool) {
 	// 有 AEC 的融合路：Silero 说此刻没人声（外放回放已被消掉）就别在播报期反复
 	// 跑打断 ASR —— 本机 mlx_audio.server 的 ASR 与 TTS 串行共享同一个推理 worker，
 	// 空转的转写会抢占 TTS 生成，把流式播报拖出卡顿（2026-12 报障）。
-	// 没 AEC 的关键字路不能这么筛（那种采集只能靠 ASR 文本认关键字），维持原样。
 	if !keywordOnly && r.bargeSileroVADAvailable() && r.bargeVADProb < sileroThreshold {
 		return
 	}
+	// 关键字路没有 VAD 判据：用漏桶里最近的声音能量顶上（静音不打 ASR）。
+	// 门限跟 PartialASRMinAudio 取小值：测试/宿主可以把最小音频配置得更短。
+	minVoice := bargeInVoiceMs
+	if v := int(r.cfg.PartialASRMinAudio.Milliseconds()); v > 0 && v < minVoice {
+		minVoice = v
+	}
+	if keywordOnly && r.bargeVoiceMs < minVoice {
+		return
+	}
 	now := r.now()
-	if !r.bargeLastAt.IsZero() && now.Sub(r.bargeLastAt) < bargeInASRInterval {
+	if !r.bargeLastAt.IsZero() && now.Before(r.bargeLastAt) {
 		return
 	}
 	in := r.currentInput
@@ -160,13 +199,18 @@ func (r *Runtime) maybeBargeASR(keywordOnly bool) {
 	if bytesPerMs < 1 {
 		bytesPerMs = 32
 	}
+	pcm := trimBargePCM(r.bargeBuf, format, bargeASRMinRMS)
+	if len(pcm) == 0 {
+		r.bargeLastAt = now.Add(bargeInASRRetry)
+		return
+	}
 	req := ASRRequest{
-		InputID: in.ID, Format: format, PCM: append([]byte(nil), r.bargeBuf...),
-		DurationMs: int64(len(r.bargeBuf) / bytesPerMs),
+		InputID: in.ID, Format: format, PCM: pcm,
+		DurationMs: int64(len(pcm) / bytesPerMs),
 	}
 	inputID := in.ID
 	r.bargeInFlight = true
-	r.bargeLastAt = now
+	r.bargeLastAt = now.Add(bargeInASRInterval)
 	r.spawn(func() {
 		ctx, cancel := context.WithTimeout(r.ctx, r.cfg.ASRTimeout)
 		defer cancel()
@@ -181,18 +225,26 @@ func (r *Runtime) onBargeASR(m MsgBargeASR) {
 		return
 	}
 	if m.Err != nil {
+		r.bargeLastAt = r.now().Add(bargeInASRInterval)
 		return
 	}
 	text := strings.TrimSpace(m.Text)
 	if text == "" {
+		// 只是还没听到字（半个音节/底噪）：马上允许下一发（能量格栅仍会拦静音）。
+		r.bargeLastAt = r.now().Add(bargeInASRRetry)
 		return
 	}
 	if r.bargeEcho(text) {
 		// 整段来自助手自己正在说的话：是外放回声，不是用户在打断。
+		// 回声期放慢节奏（800ms），别把 TTS 的推理 worker 打满。
 		r.bargeTranscript = ""
+		r.bargeLastAt = r.now().Add(bargeInASRInterval)
 		return
 	}
 	r.bargeTranscript = text
+	// 用户正在说话（不是回声）但还没命中关键字：尽快再转一次（含刚到的后半个词），
+	// 但保留最小节拍，避免每帧都打 ASR；回放回声走上面的 800ms 节奏，不抢 TTS worker。
+	r.bargeLastAt = r.now().Add(bargeInASRRetry)
 }
 
 // bargeEcho 判断转写文本是否只是助手当前播报内容的回声（归一化后整段被包含）。
@@ -209,6 +261,74 @@ func (r *Runtime) bargeEcho(text string) bool {
 		return false
 	}
 	return strings.Contains(spoken, heard)
+}
+
+// interruptOverlappingSpeech 处理「用户已经在说话（VAD 正在收音、有 Listening 轮）时
+// 助手才开始播报」的抢话场景：
+//
+//   - 不停播就会盖着用户说话，而且 onAudioFrame 会把播报期的麦克风帧切去打断检测，
+//     用户这半句在 VAD 里永远等不到端点（2026-12 实测：7.9s 的一整句被切成 3 个
+//     碎片回合，而且每一段回复又被下一段打断，连锁 5 个 turn）；
+//   - 直接 interruptActive 停掉播报，但**不动** VAD / currentInput / Listening 轮：
+//     不能走 triggerBargeIn（它会重置 VAD、只把最后 1.2s 塞进预卷，前半句就丢了）。
+//
+// 返回 true 表示本帧应继续按普通麦克风帧喂给 VAD（属于用户未说完的那句话）。
+func (r *Runtime) interruptOverlappingSpeech() bool {
+	if r.inputEndpointDone || r.currentInput == nil {
+		return false
+	}
+	turn := r.session.Turns[r.activeTurnID]
+	if turn == nil || turn.Status != TurnListening {
+		return false
+	}
+	if r.vad == nil || !r.vad.InSpeech() {
+		return false
+	}
+	resp := r.session.Responses[r.session.ActiveResponseID]
+	if resp == nil || resp.Interrupt != nil {
+		return false
+	}
+	r.emit("voice.barge_in", map[string]any{
+		"input_id": r.currentInput.ID, "reason": "overlap", "keyword": "",
+		"score": 0.0, "latency_ms": 0, "interrupted_response_id": resp.ID,
+	})
+	// 打断不是「播报正常结束」：清掉 outputEndedAt，否则后面 250ms 的回声尾巴
+	// 守卫会把用户正在说的这句话的帧白白丢掉。
+	r.outputEndedAt = time.Time{}
+	r.interruptActive(InterruptUserBargeIn)
+	return true
+}
+
+// trimBargePCM 去掉打断缓冲开头的静音段（有声起点前保留 100ms 余量）。
+// 缓冲最长 1.2s，常常是「一段静音 + 用户刚开口的半个词」：整窗送 ASR 既慢
+// （本机推理按音频长度算）又容易让模型在长静音上瞎猜；裁掉静音后首字更快。
+func trimBargePCM(buf []byte, format AudioFormat, minRMS float64) []byte {
+	bytesPerMs := voiceBytesPerMs(format)
+	if bytesPerMs <= 0 || len(buf) == 0 {
+		return buf
+	}
+	frameMs := format.FrameMs
+	if frameMs <= 0 {
+		frameMs = 20
+	}
+	frameBytes := bytesPerMs * frameMs
+	firstVoiced := -1
+	for off := 0; off+frameBytes <= len(buf); off += frameBytes {
+		if pcmRMS(buf[off:off+frameBytes]) >= minRMS {
+			firstVoiced = off
+			break
+		}
+	}
+	if firstVoiced <= 0 {
+		return append([]byte(nil), buf...)
+	}
+	start := firstVoiced - 100*bytesPerMs
+	if start < 0 {
+		start = 0
+	}
+	// 对齐到帧边界
+	start -= start % frameBytes
+	return append([]byte(nil), buf[start:]...)
 }
 
 // triggerBargeIn 打断当前回复，并把打断前的缓冲音频起成新一句的开头。
@@ -229,6 +349,7 @@ func (r *Runtime) triggerBargeIn(dec bargein.Decision) {
 	r.bargeArmedAt = time.Time{}
 	r.bargeInFlight = false
 	r.bargeLastAt = time.Time{}
+	r.bargeVoiceMs = 0
 	r.outputEndedAt = time.Time{} // 打断不是「正常结束」，别把用户这句话当成回声丢掉
 	r.resetBargeProber()
 	if r.barge != nil {
@@ -253,6 +374,7 @@ func (r *Runtime) resetBargeIn() {
 	r.bargeArmedAt = time.Time{}
 	r.bargeInFlight = false
 	r.bargeLastAt = time.Time{}
+	r.bargeVoiceMs = 0
 	r.resetBargeProber()
 	if r.barge != nil {
 		r.barge.Reset()

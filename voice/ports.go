@@ -56,10 +56,12 @@ func (c EndpointingConfig) Normalize() EndpointingConfig {
 		// 静音下限取决于判据：
 		//   - energy（RMS）：400ms —— 350 紧贴真实录音的句内停顿（fixtures/short.wav
 		//     340ms、medium.wav 320ms），一帧噪声就会切句；
-		//   - silero：300ms —— 帧长 32ms（有效 320ms），实测句内最长停顿 256ms，
-		//     VAD 判据本身不在停顿处抖动（docs/vad-research-2026-12.md §2.6）。
+		//   - silero：350ms —— 帧长 32ms（11 帧 = 352ms）。2026-12 实测真实语句的
+		//     句内停顿可达 320ms（fixtures/zh2.wav「…发布计划，」后 320ms 静音），
+		//     300ms（10 帧 = 320ms）正好在句内停顿处切句（一句话被拆成两次回复）；
+		//     350ms 只多等一帧（+32ms/轮）就越过这类停顿。200ms 会把短句切两段。
 		if IsSileroVad(c.Vad) {
-			c.SilenceMs = 300
+			c.SilenceMs = 350
 		} else {
 			c.SilenceMs = 400
 		}

@@ -755,6 +755,13 @@ func (r *Runtime) maybeEmitStreamFinal(resp *VoiceResponse, chunk *SpeechChunk) 
 	if chunk.Status == ChunkPending || chunk.PartsDelivered < len(chunk.Parts) {
 		return
 	}
+	// 段还没合成完（segment.ready 未到，AudioRef 为空）时不能收口：chunk.Parts 是
+	// 「已到位的分片」，不是「本段全部分片」—— 首片投递完就发 final 会让客户端按首片
+	// 时长提前 playback.completed；后续分片到达时账本 TotalMs 已变大、而 playback 状态
+	// 回不到 completed，响应永远停在 playing（2026-12 实测，真实流式 TTS 必现）。
+	if chunk.AudioRef == nil {
+		return
+	}
 	if resp.ID != r.session.ActiveResponseID || resp.Delivery != DeliveryReceiving {
 		return
 	}
@@ -847,6 +854,12 @@ func (r *Runtime) finishResponseDeliveryIfReady(resp *VoiceResponse) {
 	}
 	if CanTransitionDelivery(lr.Delivery, DeliveryDelivered) {
 		_ = r.ledger.SetDelivery(resp.ID, DeliveryDelivered, now)
+	}
+	// 所有块在「投递完成」之前就已被客户端播完时（短音频 / 收口晚于播放结束），
+	// maybeCompletePlayback 当时因 delivery != delivered 提前返回了；这里补判一次，
+	// 否则 ledger.Playback 永远停在 playing、响应不收尾（2026-12 实测）。
+	if lr := r.ledger.Response(resp.ID); lr != nil {
+		r.ledger.maybeCompletePlayback(lr, now)
 	}
 	r.syncResponseFromLedger(resp)
 	r.persist("ledger_snapshot", r.ledger.Snapshot())

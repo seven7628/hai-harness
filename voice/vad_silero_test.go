@@ -92,7 +92,7 @@ func TestSileroIgnoresSteadyNoise(t *testing.T) {
 	}
 }
 
-// 合成语音必须被检出，并在静音尾部按默认 300ms 收口。
+// 合成语音必须被检出，并在静音尾部按默认 350ms 收口。
 func TestSileroDetectsSpeechAndEndpoints(t *testing.T) {
 	pcm := append(synthSpeech(1.2), make([]byte, 16000*2/2)...) // 后面接 0.5s 静音
 	v := NewVAD(EndpointingConfig{}, 16000, 1)
@@ -130,7 +130,7 @@ func TestEndpointingValidateRejectsUnknownVad(t *testing.T) {
 	}
 }
 
-// Silero 帧长是 32ms（512 样本）：静音阈值按帧累积，300ms 默认 → 第 10 帧（320ms）收口。
+// Silero 帧长是 32ms（512 样本）：静音阈值按帧累积，350ms 默认 → 第 11 帧（352ms）收口。
 func TestSileroEndpointTimingGranularity(t *testing.T) {
 	v := NewVAD(EndpointingConfig{}, 16000, 1)
 	pcm := append(synthSpeech(0.8), make([]byte, 16000*2)...)
@@ -151,8 +151,8 @@ func TestSileroEndpointTimingGranularity(t *testing.T) {
 	if ended == nil {
 		t.Fatalf("no speech_ended")
 	}
-	if ended.TrailingSilenceMs < 300 || ended.TrailingSilenceMs > 352 {
-		t.Errorf("trailing silence = %dms, want 300..352 (32ms frames)", ended.TrailingSilenceMs)
+	if ended.TrailingSilenceMs < 350 || ended.TrailingSilenceMs > 384 {
+		t.Errorf("trailing silence = %dms, want 352..384 (32ms frames, 350ms threshold)", ended.TrailingSilenceMs)
 	}
 	if ended.DurationMs <= 0 {
 		t.Errorf("utterance duration = %dms, want > 0", ended.DurationMs)
@@ -162,7 +162,7 @@ func TestSileroEndpointTimingGranularity(t *testing.T) {
 }
 
 // 端到端（真实录音 → 默认 Silero 前端 → 端点 → 假 ASR）：整套 runtime 必须认出
-// 这句话、在 300ms 尾部静音后收口、并且送进 ASR 的 PCM 覆盖整句。
+// 这句话、在默认 350ms 尾部静音后收口、并且送进 ASR 的 PCM 覆盖整句。
 func TestActorSileroVADCommitsRealRecording(t *testing.T) {
 	dir := fixtureDir()
 	if _, err := os.Stat(filepath.Join(dir, "short.wav")); err != nil {
@@ -173,7 +173,7 @@ func TestActorSileroVADCommitsRealRecording(t *testing.T) {
 
 	asr := newFakeASR("你好世界。")
 	rt, agent, _, out, _ := newTestRuntime(t, asr, func(c *SessionConfig) {
-		c.Endpointing = EndpointingConfig{} // 默认 = Silero 前端 + 300ms
+		c.Endpointing = EndpointingConfig{} // 默认 = Silero 前端 + 350ms
 	})
 	out.waitControl(t, "voice.session.ready", time.Second)
 	sendInput(t, rt, "in_real")

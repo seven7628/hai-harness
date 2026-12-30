@@ -564,7 +564,7 @@ function SpeechSection() {
   const [asrRealtimeBaseUrl, setAsrRealtimeBaseUrl] = useState(voice.asr?.realtime_base_url ?? '')
   const [asrBaseUrl, setAsrBaseUrl] = useState(voice.asr?.base_url ?? '')
   const [asrWorkspaceId, setAsrWorkspaceId] = useState(voice.asr?.workspace_id ?? '')
-  // 留空 = 跟随 VAD 默认（Silero 300 / Energy 400）；只有用户显式填了才写 silence_ms。
+  // 留空 = 跟随 VAD 默认（Silero 350 / Energy 400）；只有用户显式填了才写 silence_ms。
   const [silenceMs, setSilenceMs] = useState(voice.endpointing?.silence_ms != null ? String(voice.endpointing.silence_ms) : '')
   const [bargeVad, setBargeVad] = useState(voice.barge_in_vad === true)
   // 语音助手专用 LLM（voice.llm）：空 = 跟随全局 active / 首选模型。
