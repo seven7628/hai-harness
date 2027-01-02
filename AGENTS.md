@@ -201,8 +201,10 @@ Rules that keep the client coherent:
 16. **引用只挂来源 chip、正文随消息发送；评论进同一份正文（唯一编解码 = `lib/userQuote.ts`）。**
    对话选中 / 终端 / 右侧文件预览与编辑器选中（「Ask Agent」）/ 插件面板的引用都走同一条
    `composer_quote` 通道：只把 `{来源, 原文, 评论}` 加进草稿 chips，**不把原文塞进 textarea**
-   （用户 2027-01 决策：标签更清楚）；点 chip 打开编辑器看原文 + 写评论 + 保存（点外部 = 保存、
-   Esc = 放弃）。发送时拼成消息正文前缀
+   （用户 2027-01 决策：标签更清楚）；会话正文的「引用到会话」先弹 `QuoteConfirmModal` 二次
+   弹窗（看原文 + 写评论，确认才挂进输入框；Esc / 点背景 = 取消，什么都不挂）；点 chip（或
+   弹窗确认后再次点 chip）打开编辑器看原文 + 改评论 + 保存（点外部 = 保存、Esc = 放弃），
+   也就是弹窗之后**输入框里的修改能力仍保留**（同一份 DraftQuote）。发送时拼成消息正文前缀
    `<quote source="…">…</quote>\n<comment>…</comment>`（无评论不写 comment 块），这是唯一同时
    满足「模型读得到 / 事件日志与 checkpoint 原样持久化 / 刷新后还能还原结构」的载体 ——
    `core.Content` 没有 quote 类型，**不要再造第二套编码或在 Go 加块类型**。`UserBlock` 解析开头

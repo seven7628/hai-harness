@@ -5176,6 +5176,77 @@ body.is-electron .left.collapsed .rail .rbtn {
   color: #fff;
 }
 .quote-editor-btn.primary:hover { background: var(--accent-hover); }
+/* 「引用到会话」二次确认弹窗：看原文 + 写评论 + 确认才挂进输入框（.modal-hint/.card 基座） */
+.modal-hint .card.quote-confirm-card {
+  width: 540px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.quote-confirm-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.quote-confirm-ico { flex: none; color: var(--accent); }
+.quote-confirm-title {
+  flex: none;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.quote-confirm-src {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: right;
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quote-confirm-text {
+  max-height: 180px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-left: 2px solid var(--ink-line-2);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.quote-confirm-text:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.quote-confirm-comment {
+  width: 100%;
+  min-height: 68px;
+  max-height: 180px;
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid var(--ink-line);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.quote-confirm-comment::placeholder { color: var(--text-3); }
+.quote-confirm-comment:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.quote-confirm-hint {
+  font-size: 11px;
+  color: var(--text-3);
+}
 .attach-notice {
   padding: 5px 12px 0;
   color: var(--warning);

@@ -8,12 +8,16 @@
 //
 // 「引用到会话」走的是插件面板同一条通道：`emitUI('composer_quote', …)` → Composer 插进
 // **当前草稿**并挂一枚可删的来源 chip，**绝不自动发送**（09-agent-bridge D7 的同一条红线）。
+//
+// 二次弹窗（QuoteConfirmModal）：点「引用到会话」先弹窗让用户写评论，确认后才挂进
+// Composer；Composer 里的 chip 仍可再点开修改评论（同一份对象）。取消/关闭 = 什么都没发生。
 import { useEffect, useRef, useState } from 'react'
 import { emitUI } from '../lib/uiBus'
 import { copyText } from '../lib/clipboard'
 import { markdownFromFragment, planSelectionQuote, shouldOfferSelectionMenu } from '../lib/selectionQuote'
 import { useAppStore } from '../store/useAppStore'
 import { useT } from '../i18n'
+import QuoteConfirmModal from './QuoteConfirmModal'
 
 interface Pos {
   x: number
@@ -22,6 +26,13 @@ interface Pos {
   text: string
   /** 右键那一刻的选中区间：复制时据此把 DOM 反推回 Markdown（选区在菜单弹出后可能已丢）。 */
   range: Range | null
+}
+
+/** 「引用到会话」的二次弹窗草稿：选区规整后的正文 + 来源（确认后才投 composer_quote）。 */
+interface PendingQuote {
+  text: string
+  sourceId: string
+  sourceTitle: string
 }
 
 /** 右键位置是否落在可编辑区（input/textarea/contenteditable）。 */
@@ -42,10 +53,15 @@ export default function SelectionMenu() {
   const t = useT()
   const showToast = useAppStore((s) => s.showToast)
   const [pos, setPos] = useState<Pos | null>(null)
+  const [pending, setPending] = useState<PendingQuote | null>(null)
+  // 弹窗开着时不再接受新的右键菜单（ref 是为了让 [] 依赖的监听器读到最新值）。
+  const pendingRef = useRef<PendingQuote | null>(null)
+  pendingRef.current = pending
   const menuRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     const onContextMenu = (e: MouseEvent) => {
+      if (pendingRef.current) return
       const target = e.target instanceof Element ? e.target : null
       const selection = window.getSelection()?.toString() ?? ''
       if (!shouldOfferSelectionMenu({
@@ -88,12 +104,11 @@ export default function SelectionMenu() {
     }
   }, [])
 
-  if (!pos) return null
-
   // 复制：把选区**反推回 Markdown**（会话正文就是 Markdown 流式输出，扁平文字会把加粗/
   // 列表/代码围栏全丢掉）。同时带一份 text/html：散文场景（Word/邮件）粘进去还是富文本，
   // 纯文本场景（编辑器/另一个对话）得到的是 Markdown。两条都失败再退回纯文本。
   const copy = async () => {
+    if (!pos) return
     const plan = planSelectionQuote(pos.text)
     const range = pos.range
     setPos(null)
@@ -130,32 +145,64 @@ export default function SelectionMenu() {
     showToast(ok ? (md ? t('selection.copiedMarkdown') : t('selection.copied')) : t('selection.copyFailed'), ok ? 'ok' : 'error')
   }
 
+  // 「引用到会话」→ 先开二次弹窗写评论（用户 2027-01 建议），确认后才真的投递。
   const quote = () => {
+    if (!pos) return
     const plan = planSelectionQuote(pos.text)
     setPos(null)
     if (!plan.ok) {
       showToast(t('selection.tooLarge'), 'error')
       return
     }
-    // 与插件面板引用同一条通道：插进草稿 + 来源 chip，不自动发送。
-    emitUI('composer_quote', { text: plan.text, source: { id: 'chat-selection', title: t('selection.quoteSource') } })
+    setPending({ text: plan.text, sourceId: 'chat-selection', sourceTitle: t('selection.quoteSource') })
+  }
+
+  const confirmQuote = (comment: string) => {
+    const q = pending
+    setPending(null)
+    if (!q) return
+    // 与插件面板引用同一条通道：插进草稿 + 来源 chip（带评论），不自动发送。
+    emitUI('composer_quote', {
+      text: q.text,
+      ...(comment ? { comment } : {}),
+      source: { id: q.sourceId, title: q.sourceTitle },
+    })
     showToast(t('selection.quoted'), 'ok')
+    // 确认后把焦点还给输入框（Composer 的 quoteRef 在同一帧里也会 focus，双保险）。
+    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('textarea.input')?.focus())
+  }
+
+  const cancelQuote = () => {
+    setPending(null)
+    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('textarea.input')?.focus())
   }
 
   return (
-    <div
-      ref={menuRef}
-      className="ctx-menu selection-menu"
-      style={{ left: pos.x, top: pos.y }}
-      role="menu"
-      data-selection-menu="1"
-    >
-      <button className="ctx-item" role="menuitem" data-sel-copy="1" onClick={() => void copy()}>
-        {t('selection.copy')}
-      </button>
-      <button className="ctx-item" role="menuitem" data-sel-quote="1" onClick={quote}>
-        {t('selection.quote')}
-      </button>
-    </div>
+    <>
+      {pos && (
+        <div
+          ref={menuRef}
+          className="ctx-menu selection-menu"
+          style={{ left: pos.x, top: pos.y }}
+          role="menu"
+          data-selection-menu="1"
+        >
+          <button className="ctx-item" role="menuitem" data-sel-copy="1" onClick={() => void copy()}>
+            {t('selection.copy')}
+          </button>
+          <button className="ctx-item" role="menuitem" data-sel-quote="1" onClick={quote}>
+            {t('selection.quote')}
+          </button>
+        </div>
+      )}
+      {pending && (
+        <QuoteConfirmModal
+          text={pending.text}
+          sourceTitle={pending.sourceTitle}
+          onCancel={cancelQuote}
+          onConfirm={confirmQuote}
+        />
+      )}
+    </>
   )
 }
