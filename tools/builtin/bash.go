@@ -697,17 +697,45 @@ func publishBackgroundProcess(ctx context.Context, proc sandbox.BackgroundProc) 
 	// 进程可能活过本 run（run_in_background 的本意）：等退出时用一个不带取消的 ctx，
 	// 保留 ToolContext（归属/agent_task_id）但不让 run 的取消把「进程退出了」这件事吞掉。
 	if w, ok := proc.(sandbox.BackgroundWaiter); ok {
+		// 停止入口：任务树/工具行/子会话头的停止按钮 → interrupt_task → Session.InterruptTask
+		// 在批控制器未命中时兜底查这里 → kill 进程组。进程退出（Done 关闭）时注销。
+		unregister := tools.RegisterProcessTask(taskID, func() { _ = proc.Kill() })
 		bgCtx := context.WithoutCancel(ctx)
 		go func() {
 			<-w.Done()
+			unregister()
+			status, errMsg := backgroundTaskEndStatus(proc)
 			h(bgCtx, events.WithAgentTaskID(bgCtx, &events.TaskEnd{
 				TaskId:    taskID,
-				Status:    "completed",
+				Status:    status,
+				Error:     errMsg,
 				Timestamp: time.Now(),
 				EventType: events.TaskEndType,
 			}))
 		}()
 	}
+}
+
+// backgroundTaskEndStatus 把进程退出事实映射成任务终态（不再一刀切 completed）：
+//   - 宿主 kill（用户点停止 / 应用关闭）→ interrupted（不是失败，也不是正常完成）；
+//   - 退出码 0 → completed；
+//   - 非零/被信号杀（外部 kill）→ failed + 可读原因（退出码给出来，模型/用户能看出是信号还是码）。
+func backgroundTaskEndStatus(proc sandbox.BackgroundProc) (status, errMsg string) {
+	out, ok := proc.(sandbox.BackgroundOutcome)
+	if !ok {
+		return "completed", ""
+	}
+	if out.KilledByHost() {
+		return "interrupted", "stopped"
+	}
+	code := out.ExitCode()
+	if code == 0 {
+		return "completed", ""
+	}
+	if code < 0 {
+		return "failed", "process terminated by signal"
+	}
+	return "failed", fmt.Sprintf("process exited with code %d", code)
 }
 
 // cwdKey 调用方的 cwd 记忆分区键（实现与理由见同包的 workdir.go）：

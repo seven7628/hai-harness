@@ -38,10 +38,21 @@ it encodes the decisions that are expensive to re-derive and easy to regress.
 - **`run_in_background` 是进程任务，不是「被摘离的工具调用」。** 起进程成功即发
   `TaskPromoted{process:true}`（TaskId 复用本次调用的 `tooltask-*`），进程退出才发
   `TaskEnd`；工具响应/`tool_run_end` 只代表**启动调用返回**，不得把任务收敛成 completed。
-  进程没有可取消的执行 ctx，任务树/工具行都不画停止按钮（用结果里的 `kill <pid>`）。
+  **停止入口**：任务树 / 工具行 / 子会话头的停止按钮 → `interrupt_task` →
+  `Session.InterruptTask` 在批控制器未命中时走 `tools.InterruptProcessTask`（bash 起进程时
+  按 taskId 登记 kill 进程组，退出自动注销）→ `TaskEnd{status:"interrupted"}`。`TaskEnd` 状态按
+  退出事实：宿主 kill = interrupted，退出码 0 = completed，非零/信号 = failed + 原因
+  （`sandbox.BackgroundOutcome`）—— 不再一刀切 completed。
   只有主 agent 直调会登记（子 agent 的 handler 随它的 run 结束，进程却可能活得更久）。
   任务标签用 `toolNodeLabel(name, args)`（`bash <命令摘要>`），否则左栏会出现一排
   「bash」——2026-12 报障的原图。
+- **`ViewReducer` 的块字节缓存只认写入方 `markBlockDirty`。** `encodeLockedMode` / `MarshalTail`
+  按 `dirtyBlocks` 决定是否重序列化块、其余直接复用 `blockBytes`；所以**任何原地改块**
+  （`r.blocks[idx] = b`）都必须 `r.markBlockDirty(b.ID)`，且 `MarshalTail` 的截断分支也要
+  尊重脏集合。漏标 = 内存里改了、Marshal/checkpoint/UI 快照仍返回旧字节 —— 2027-01 报障的
+  「run_in_background 进程早已退出（task_end 已到），任务树/记录永远显示运行中」就是
+  `applyTaskEndLocked` 漏了 `markBlockDirty`。新增改块路径后跑
+  `go test ./desktop/bridge -run 'IncrementalMarshal|BlockCache|ProcessTask'`。
 - **`read_file` 是「行数 + 连续字节」双预算：500 行 / 256 KB，先到者生效。** 工具必须
   自己按整行截断并在表头给出真实的 `start_line`，不能把 500 行丢给引擎的 20 KB
   「头尾保留、中间打洞」（首尾行号断开、续读位置对不上）。`read_file` 通过

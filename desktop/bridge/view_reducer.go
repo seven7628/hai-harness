@@ -986,20 +986,12 @@ func (r *ViewReducer) Apply(ev events.Event, meta EventMeta) error {
 	r.applyLocked(ev, meta)
 	// 防御性失效：缓存判据已含 seq，但显式清空以免依赖「seq 必递增」的隐含前提。
 	r.invalidateMarshalCache()
-	// 逐块字节缓存：只有「本轮可能被改动的块」需要失效。
-	//
-	// 不能整体清空（那样每次 Apply 都要重新序列化 86MB，优化归零），
-	// 也不能不清（终态块若被原地改就会返回旧字节）。
-	//
-	// 判据：applyLocked 完成后，凡是**内容可能变化**的块都失效：
-	//   · 非终态块（running/interrupting）—— 下一轮反正会重新序列化，无需处理；
-	//   · 本轮被改动过的块 —— 通过与 before 比较指针/长度无法可靠判断，
-	//     因此采用「保守但正确」的做法：**失效所有非终态块 + 新增块**，
-	//     终态块保持缓存。
-	//
-	// 终态块「内容不再变化」是 reducer 的写模型保证（所有写入路径都只改活动块，
-	// 见 view_reducer 各处 toolBlockID / running 块查找）。任何破例都必须
-	// 在这里补失效 —— TestIncrementalMarshalMatchesFull 覆盖了主要事件类型。
+	// 逐块字节缓存（blockBytes）的失效**只由写入方 markBlockDirty 驱动**：
+	// encodeLockedMode 只重序列化 dirtyBlocks 里的块，其余直接复用缓存字节。
+	// 因此任何原地改块（r.blocks[idx] = b）都必须显式 markBlockDirty(b.ID) ——
+	// 没有兜底扫描。漏标 = 内存里改了、Marshal/checkpoint/UI 快照仍返回旧字节
+	// （2027-01 的 applyTaskEndLocked 漏标 → 进程早已退出，任务树/记录永远 running）。
+	// 测试：TestBlockCacheHonorsDirtyMarkers / TestBlockCacheProcessTaskConvergesAfterTaskEnd。
 	return nil
 }
 
@@ -1851,6 +1843,9 @@ func (r *ViewReducer) restore(cp *Checkpoint, takeOwnership bool) error {
 		r.blocks = cloneBlocks(cp.Blocks)
 	}
 	r.blockIdxDirty = true // 索引随新 blocks 惰性重建
+	// 块字节缓存随新 blocks 作废（旧块 id 可能被新 blocks 复用）。
+	r.blockBytes = nil
+	r.dirtyBlocks = nil
 	r.runNodes = cloneRunNodes(cp.RunNodes)
 	r.turns = cloneTurns(cp.Turns)
 	r.turnsTotal = cp.TurnsTotal
@@ -1969,6 +1964,10 @@ func (r *ViewReducer) NormalizeForRestore() {
 	defer r.mu.Unlock()
 	// 该方法直接改写 blocks/runNodes（收敛悬空态），绕过 Apply → 失效缓存。
 	r.invalidateMarshalCache()
+	// 逐块字节缓存也必须整份作废：归一化改的是块内容（status/task_status），
+	// 不经过 markBlockDirty。
+	r.blockBytes = nil
+	r.dirtyBlocks = nil
 	hadRunningMain := false // 顶层 run（runNodes 根节点）仍在跑 → 进程关闭/重启被杀 → 插 shutdown divider
 	blocks := make([]Block, 0, len(r.blocks))
 	for i := range r.blocks {
@@ -3477,6 +3476,7 @@ func (r *ViewReducer) applyTaskPromotedLocked(e *events.TaskPromoted) {
 			b.Process = e.Process
 			b.TaskStatus = statusRunning
 			r.blocks[i] = b
+			r.markBlockDirty(b.ID)
 			continue
 		}
 		// 子 agent 在自己会话里摘离的工具：命中卡片里的工具项（顶层块里没有那一行）。
@@ -3493,6 +3493,7 @@ func (r *ViewReducer) applyTaskPromotedLocked(e *events.TaskPromoted) {
 			if touched {
 				b.Items = items
 				r.blocks[i] = b
+				r.markBlockDirty(b.ID)
 			}
 		}
 	}
@@ -3999,6 +4000,7 @@ func (r *ViewReducer) applyTaskStartedLocked(e *events.TaskStarted) {
 			if b.Status == statusRunning || b.Status == "interrupting" {
 				b.Status = statusRunning
 				r.blocks[i] = b
+				r.markBlockDirty(b.ID)
 			}
 			return
 		}
@@ -4092,6 +4094,10 @@ func (r *ViewReducer) applyTaskEndLocked(e *events.TaskEnd) {
 		}
 	}
 	r.blocks[idx] = b
+	// 必须标脏：块字节缓存（blockBytes）按「写入方标脏」增量失效 —— 漏了这行，
+	// task_end 在内存里改了块，但 Marshal/checkpoint/UI 快照仍返回缓存的 running 字节
+	// （2027-01 报障：run_in_background 进程早已退出，任务树/记录里永远「运行中」）。
+	r.markBlockDirty(b.ID)
 }
 
 // afterRunFlag 记录类块的 AfterRun 盖章值（false 也要写出去，见 Block.AfterRun 的注释）。
@@ -4567,6 +4573,7 @@ func (r *ViewReducer) upsertErrorBlockLocked(text string, e *events.LLMError, co
 			b.RetryStartedAt = retry.startedAt
 			b.RetryCostUSD += costUSD // 跨多次重试累加（同一轮重试 = 同一条错误块）
 			r.blocks[i] = b
+			r.markBlockDirty(b.ID)
 			return
 		}
 	}
@@ -5273,10 +5280,16 @@ func (r *ViewReducer) MarshalTail(limit int) (*PartialView, error) {
 	totalBytes := 0
 	for i := range tail {
 		id := tail[i].ID
-		if b, ok := r.blockBytes[id]; ok {
-			parts[i] = b
-			totalBytes += len(b) + 1
-			continue
+		// 尊重写入方脏标记：块刚被 applyX 改过但还没走全量 encodeLocked 时，
+		// blockBytes 里还是旧字节 —— 打开会话的快照不能拿旧字节（否则刚收敛的任务
+		// 在 UI 里又翻回 running）。脏标记不在这里消费：留给下次提交的 encodeLocked。
+		_, isDirty := r.dirtyBlocks[id]
+		if !isDirty {
+			if b, ok := r.blockBytes[id]; ok {
+				parts[i] = b
+				totalBytes += len(b) + 1
+				continue
+			}
 		}
 		b, err := json.Marshal(&tail[i])
 		if err != nil {
@@ -5495,8 +5508,10 @@ func (r *ViewReducer) ReadBlockPage(beforeID uint64, limit int) (blocks []json.R
 	}
 	for i := range page {
 		id := page[i].ID
+		_, isDirty := r.dirtyBlocks[id]
 		b, ok := r.blockBytes[id]
-		if !ok {
+		if !ok || isDirty {
+			// 脏块（刚被 applyX 改过、还没走全量 encodeLocked）不能拿旧缓存字节。
 			b, err = json.Marshal(&page[i])
 			if err != nil {
 				return nil, 0, false, total, err

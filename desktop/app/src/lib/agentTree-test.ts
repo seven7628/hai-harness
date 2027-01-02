@@ -107,7 +107,16 @@ test('promoted 工具任务：标签带参数摘要，四个 bash 不再同名',
   assert.equal(roots[0].label, 'bash go test ./desktop/bridge/ -count=1')
   assert.equal(roots[1].label, 'bash npm run e2e:platform:native')
   assert.equal(roots[0].taskId, 'tooltask-1', '任务 id 必须保留（点击/悬浮用它）')
-  assert.equal(roots[0].process, true, '进程任务标记必须保留（UI 据此不显示停止按钮、不提前收敛）')
+  assert.equal(roots[0].process, true, '进程任务标记必须保留（UI 据此不提前收敛，等 TaskEnd 才落终态）')
+})
+
+test('工具任务终态细分：taskStatus 优先于 status（被停止的进程显示 interrupted）', () => {
+  const roots = agentTreeFromView([], [
+    { kind: 'tool', taskId: 'tooltask-stop', name: 'bash', args: '{"command":"npm run dev","run_in_background":true}', promoted: true, process: true, status: 'done', taskStatus: 'interrupted', startedAt: 2 },
+    { kind: 'tool', taskId: 'tooltask-ok', name: 'bash', args: '{"command":"npm run dev","run_in_background":true}', promoted: true, process: true, status: 'done', taskStatus: 'completed', startedAt: 1 },
+  ])
+  assert.equal(roots[0].status, 'interrupted')
+  assert.equal(roots[1].status, 'completed')
 })
 
 test('task→agent 升级：同一 id 的占位卡与运行卡合成一个节点（kind 取 agent）', () => {

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/seven7628/hai-harness/events"
+	"github.com/seven7628/hai-harness/tools"
 )
 
 // bashBGAlive 探活（signal 0）：true = 进程还在。
@@ -222,5 +223,117 @@ func TestBashRunInBackgroundPublishesTask(t *testing.T) {
 	}
 	if end.TaskId != "tooltask-bgtest" || end.Status != "completed" {
 		t.Fatalf("TaskEnd = %+v，want tooltask-bgtest/completed", end)
+	}
+}
+
+// collectBGEvents 收集后台任务事件（test helper）。
+func collectBGEvents() (context.Context, func() []events.Event) {
+	var mu sync.Mutex
+	var got []events.Event
+	ctx := events.WithToolContextForRun(context.Background(), "run-bg", "", 0,
+		func(_ context.Context, e events.Event) {
+			mu.Lock()
+			got = append(got, e)
+			mu.Unlock()
+		}, nil, nil)
+	return ctx, func() []events.Event {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]events.Event, len(got))
+		copy(out, got)
+		return out
+	}
+}
+
+// waitBGEvents 等 TaskPromoted+TaskEnd 都到达（或超时）。
+func waitBGEvents(t *testing.T, snapshot func() []events.Event) (*events.TaskPromoted, *events.TaskEnd) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	var promoted *events.TaskPromoted
+	var end *events.TaskEnd
+	for time.Now().Before(deadline) {
+		for _, e := range snapshot() {
+			switch ev := e.(type) {
+			case *events.TaskPromoted:
+				promoted = ev
+			case *events.TaskEnd:
+				end = ev
+			}
+		}
+		if promoted != nil && end != nil {
+			return promoted, end
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return promoted, end
+}
+
+// TestBashRunInBackgroundNonZeroExitIsFailed：进程非零退出 → TaskEnd failed + 原因
+// （不再一刀切 completed）。旧实现不管退出码一律 completed，任务卡会把崩溃的服务
+// 显示成「已完成」。
+func TestBashRunInBackgroundNonZeroExitIsFailed(t *testing.T) {
+	dir := t.TempDir()
+	tool := NewBashTool(dir, 5*time.Second, nil, nil)
+	ctx, snap := collectBGEvents()
+	ctx = events.WithCallId(ctx, "call-bg-fail")
+	ctx = events.WithCallTaskID(ctx, "tooltask-bgfail")
+
+	if out, err := tool.Call(ctx, "call-bg-fail",
+		`{"command":`+strconv.Quote("exit 3")+`,"run_in_background":true}`); err != nil {
+		t.Fatalf("后台启动失败: %v (out=%q)", err, out)
+	}
+	_, end := waitBGEvents(t, snap)
+	if end == nil {
+		t.Fatalf("进程退出后没有 TaskEnd: %+v", snap())
+	}
+	if end.Status != "failed" || !strings.Contains(end.Error, "code 3") {
+		t.Fatalf("非零退出应 TaskEnd failed + code 3: %+v", end)
+	}
+}
+
+// TestBashRunInBackgroundInterruptStopsProcess：interrupt_task 的进程任务路由 ——
+// tools.InterruptProcessTask 按 taskId 找到 kill 入口 → 杀进程组 → TaskEnd interrupted、
+// 进程真的消失、登记表注销（再 interrupt 就 not found，不假装成功）。
+func TestBashRunInBackgroundInterruptStopsProcess(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "bg-int.pid")
+	tool := NewBashTool(dir, 5*time.Second, nil, nil)
+	ctx, snap := collectBGEvents()
+	ctx = events.WithCallId(ctx, "call-bg-int")
+	ctx = events.WithCallTaskID(ctx, "tooltask-bgint")
+
+	out, err := tool.Call(ctx, "call-bg-int",
+		`{"command":`+strconv.Quote("echo $$ > "+pidFile+"; sleep 30")+`,"run_in_background":true}`)
+	if err != nil {
+		t.Fatalf("后台启动失败: %v (out=%q)", err, out)
+	}
+	logPath := bashBGLogPath(t, out)
+	defer os.RemoveAll(filepath.Dir(logPath))
+	pid := bashBGReadPID(t, pidFile)
+	if !bashBGAlive(pid) {
+		t.Fatalf("后台进程 %d 未启动", pid)
+	}
+
+	if found, err := tools.InterruptProcessTask("tooltask-does-not-exist"); found || err != nil {
+		t.Fatalf("未知 taskId 应 found=false: found=%v err=%v", found, err)
+	}
+	found, err := tools.InterruptProcessTask("tooltask-bgint")
+	if !found || err != nil {
+		t.Fatalf("进程任务应能被 interrupt 路由命中: found=%v err=%v", found, err)
+	}
+	_, end := waitBGEvents(t, snap)
+	if end == nil {
+		t.Fatalf("被停止后没有 TaskEnd: %+v", snap())
+	}
+	if end.Status != "interrupted" {
+		t.Fatalf("宿主停止应为 interrupted，got %+v", end)
+	}
+	if !bashBGWaitGone(pid, 5*time.Second) {
+		t.Fatalf("被停止的进程 %d 仍活着", pid)
+	}
+	// 退出后登记表必须注销（重复停止 → not found，不泄漏条目）。TaskEnd 是在注销之后
+	// 才发出的（见 publishBackgroundProcess 的协程顺序），此刻已应查不到。
+	if found, _ := tools.InterruptProcessTask("tooltask-bgint"); found {
+		t.Fatalf("进程退出后 taskId 登记未注销")
 	}
 }

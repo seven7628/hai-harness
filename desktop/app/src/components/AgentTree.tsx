@@ -287,7 +287,7 @@ export const AgentTree = memo(function AgentTree({
             {variant === 'center' && (
               <>
                 <span className="atree-st mono">{st.label}</span>
-                {running && n.taskId && !n.process && (
+                {running && n.taskId && (
                   <button
                     className="atree-stop"
                     title={t('rp.task.stopTask')}

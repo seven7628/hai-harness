@@ -25,6 +25,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -145,6 +146,16 @@ type BackgroundWaiter interface {
 	Done() <-chan struct{}
 }
 
+// BackgroundOutcome 可选能力：查询后台进程的退出结果（宿主据此把任务卡收敛成
+// completed / failed / interrupted，而不是一刀切 completed）。
+//   - ExitCode：进程自身退出码（0 = 正常；非零 = 失败；-1 = 被信号杀死/未知）；
+//   - KilledByHost：是否经本包 Kill()（用户点停止 / 应用关闭）终止 —— 终态必须是
+//     interrupted，不是 failed/completed。
+type BackgroundOutcome interface {
+	ExitCode() int
+	KilledByHost() bool
+}
+
 // errNoBackground 后端不支持后台运行。
 var errNoBackground = errors.New("sandbox: 当前执行后端不支持后台运行")
 
@@ -206,14 +217,22 @@ func startBackgroundProcess(ctx context.Context, argv []string, cwd string, env 
 	cgroupAttach(cmd.Process.Pid)
 	p := &bgProcess{cmd: cmd, done: make(chan struct{})}
 	bgRegistry.add(p)
-	// 回收协程：进程退出后 wait（**不制造僵尸**）+ 关日志文件 + 注销。
+	// 回收协程：进程退出后 wait（**不制造僵尸**）+ 关日志文件 + 记录退出码 + 关 done + 注销。
 	// ctx 只管「起进程」这一刻（与 startProcProcess 同口径）：后台进程要活过
 	// 这次调用，甚至活过会话。
 	_ = ctx
 	go func() {
-		_ = cmd.Wait()
+		werr := cmd.Wait()
 		_ = f.Close()
-		close(p.done) // 先通知等待者（任务卡收敛），再注销
+		code := 0
+		if werr != nil {
+			code = -1
+			if cmd.ProcessState != nil {
+				code = cmd.ProcessState.ExitCode()
+			}
+		}
+		p.exitCode.Store(int32(code))
+		close(p.done) // 先写退出码 → 再通知等待者（happens-before），最后注销
 		bgRegistry.remove(p)
 	}()
 	return p, nil
@@ -221,13 +240,21 @@ func startBackgroundProcess(ctx context.Context, argv []string, cwd string, env 
 
 // bgProcess 后台进程句柄的实现。
 type bgProcess struct {
-	cmd  *exec.Cmd
-	once sync.Once
-	done chan struct{}
+	cmd      *exec.Cmd
+	once     sync.Once
+	done     chan struct{}
+	killed   atomic.Bool // 经本包 Kill() 终止（用户停止/应用关闭）
+	exitCode atomic.Int32
 }
 
 // Done 实现 BackgroundWaiter：进程退出（Wait 回收完成）后关闭。
 func (p *bgProcess) Done() <-chan struct{} { return p.done }
+
+// ExitCode 实现 BackgroundOutcome：Wait 完成后可读（0 = 正常退出，非零 = 失败/-1 信号）。
+func (p *bgProcess) ExitCode() int { return int(p.exitCode.Load()) }
+
+// KilledByHost 实现 BackgroundOutcome：是否经 Kill() 终止。
+func (p *bgProcess) KilledByHost() bool { return p.killed.Load() }
 
 func (p *bgProcess) Pid() int {
 	if p.cmd == nil || p.cmd.Process == nil {
@@ -244,6 +271,7 @@ func (p *bgProcess) Kill() error {
 	}
 	var err error
 	p.once.Do(func() {
+		p.killed.Store(true)
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 		// 宽限后强杀（后台进程可能忽略 SIGTERM）。
 		go func() {

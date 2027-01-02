@@ -56,7 +56,7 @@ export interface AgentTreeNode {
   label: string
   taskId?: string
   toolName?: string
-  /** task 节点：常驻进程（bash run_in_background）；停止入口不在任务树里 */
+  /** task 节点：常驻进程（bash run_in_background）：工具调用返回 ≠ 进程结束，等 TaskEnd 收敛 */
   process?: boolean
   /** 相对根的深度：1 = 直接挂在当前会话下 */
   depth: number
@@ -402,6 +402,9 @@ export interface ViewTaskBlock {
   args?: string
   toolName?: string
   status?: string
+  /** 工具任务终态（completed/interrupted/failed/abandoned）：status 在 TaskEnd 后统一是 done，
+   *  真正区分「正常结束 / 被停止 / 失败」的是 taskStatus。 */
+  taskStatus?: string
   startedAt?: number
   promoted?: boolean
   process?: boolean
@@ -495,7 +498,9 @@ export function agentTreeFromView(
       agentId: agentIdOf(b.taskId, b.kind === 'async_task' ? b.label : undefined, b.agentId),
       toolName: b.kind === 'async_task' ? b.toolName : b.name,
       process: b.kind === 'tool' ? b.process : undefined,
-      status: b.status as AgentNodeStatus | undefined,
+      // 工具任务的终态细分在 taskStatus（status 在 TaskEnd 后一律 done）：
+      // 被停止的进程任务要显示 interrupted，而不是「已完成」。
+      status: (b.kind === 'tool' ? (b.taskStatus ?? b.status) : b.status) as AgentNodeStatus | undefined,
       startedAt: b.startedAt,
       priority: 1,
     })

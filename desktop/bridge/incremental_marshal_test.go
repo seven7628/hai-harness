@@ -156,3 +156,108 @@ func TestIncrementalMarshalRestoreEquivalence(t *testing.T) {
 		t.Fatal("NormalizeForRestore 后增量与全量不一致（缓存未失效）")
 	}
 }
+
+// TestBlockCacheProcessTaskConvergesAfterTaskEnd：run_in_background 进程任务的
+// 块字节缓存必须在 TaskEnd 后失效。
+//
+// 2027-01 报障（真实会话 s-1798812543178232000-6）：14 个 run_in_background 进程
+// 早已退出、事件日志里 task_end completed 齐全，但 checkpoint / 会话记录里的块
+// 一直停在 status=running、task_status=running —— 任务树永远「运行中」。
+// 根因：applyTaskEndLocked 改了 r.blocks[idx] 却没 markBlockDirty → blockBytes 缓存
+// 继续返回 tool_run_end 那一次提交序列化出来的 running 字节。
+func TestBlockCacheProcessTaskConvergesAfterTaskEnd(t *testing.T) {
+	r := NewViewReducer()
+	ts := time.Now()
+	_ = r.ApplyPlain(&events.AgentStart{RunId: "root", Content: "x", Timestamp: ts, EventType: events.AgentStartType})
+	_ = r.ApplyPlain(&events.GoalAlignmentReminder{RunId: "root", Round: 1, EventType: events.GoalAlignmentReminderType})
+	_ = r.ApplyPlain(&events.GoalAlignmentReminder{RunId: "root", Round: 2, EventType: events.GoalAlignmentReminderType})
+	_ = r.ApplyPlain(&events.ToolStart{
+		RunId: "root", Id: "call-1", Name: "bash",
+		Arguments: `{"command":"sleep 30","run_in_background":true}`, TaskId: "tooltask-proc",
+		Timestamp: ts, EventType: events.ToolRunStartType,
+	})
+	_ = r.ApplyPlain(&events.TaskPromoted{
+		TaskId: "tooltask-proc", Kind: "tool", Name: "bash", Process: true,
+		Timestamp: ts.Add(time.Millisecond), EventType: events.TaskPromotedType,
+	})
+	_ = r.ApplyPlain(&events.ToolResponse{
+		RunId: "root", Id: "call-1", Name: "bash", Result: "[started in background] pid=42",
+		Timestamp: ts.Add(2 * time.Millisecond), EventType: events.ToolRunEndType,
+	})
+	// 关键：先序列化一次（真实 bridge 在 tool_run_end 这个提交边界写 checkpoint）→
+	// running 字节进 blockBytes 缓存。
+	before, err := r.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(before, []byte(`"task_status":"running"`)) {
+		t.Fatalf("启动返回后应为 running: %s", before)
+	}
+
+	// 进程退出 → TaskEnd。Marshal 必须反映终态，且与全量对拍一致。
+	_ = r.ApplyPlain(&events.TaskEnd{
+		TaskId: "tooltask-proc", Status: "completed",
+		Timestamp: ts.Add(3 * time.Second), EventType: events.TaskEndType,
+	})
+	after, err := r.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(after, []byte(`"task_status":"completed"`)) {
+		t.Fatalf("TaskEnd 后块缓存没失效（仍是 running 字节）: %s", after)
+	}
+	if bytes.Contains(after, []byte(`"task_status":"running"`)) {
+		t.Fatalf("TaskEnd 后仍残留 task_status=running: %s", after)
+	}
+	if want := marshalFull(t, r); !bytes.Equal(after, want) {
+		t.Fatal("TaskEnd 后增量与全量不一致")
+	}
+
+	// MarshalTail 的截断分支同样不能拿旧缓存：先让缓存里保留 running 字节，再发 TaskEnd。
+	r2 := NewViewReducer()
+	_ = r2.ApplyPlain(&events.AgentStart{RunId: "root", Content: "x", Timestamp: ts, EventType: events.AgentStartType})
+	_ = r2.ApplyPlain(&events.GoalAlignmentReminder{RunId: "root", Round: 1, EventType: events.GoalAlignmentReminderType})
+	_ = r2.ApplyPlain(&events.GoalAlignmentReminder{RunId: "root", Round: 2, EventType: events.GoalAlignmentReminderType})
+	_ = r2.ApplyPlain(&events.ToolStart{
+		RunId: "root", Id: "call-1", Name: "bash",
+		Arguments: `{"command":"sleep 30","run_in_background":true}`, TaskId: "tooltask-proc",
+		Timestamp: ts, EventType: events.ToolRunStartType,
+	})
+	_ = r2.ApplyPlain(&events.TaskPromoted{TaskId: "tooltask-proc", Kind: "tool", Name: "bash", Process: true, Timestamp: ts.Add(time.Millisecond), EventType: events.TaskPromotedType})
+	_ = r2.ApplyPlain(&events.ToolResponse{RunId: "root", Id: "call-1", Name: "bash", Result: "[started in background] pid=42", Timestamp: ts.Add(2 * time.Millisecond), EventType: events.ToolRunEndType})
+	if _, err := r2.MarshalTail(2); err != nil { // 截断分支 → 缓存 running 字节
+		t.Fatal(err)
+	}
+	_ = r2.ApplyPlain(&events.TaskEnd{TaskId: "tooltask-proc", Status: "completed", Timestamp: ts.Add(3 * time.Second), EventType: events.TaskEndType})
+	pv, err := r2.MarshalTail(2) // 此时 dirty 尚未被全量 encode 消费
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(pv.View, []byte(`"task_status":"completed"`)) {
+		t.Fatalf("MarshalTail 截断分支返回了陈旧的 running 字节: %s", pv.View)
+	}
+
+	// NormalizeForRestore（重启恢复）同样绕过 markBlockDirty 改块 → 字节缓存必须作废。
+	r3 := NewViewReducer()
+	_ = r3.ApplyPlain(&events.ToolStart{
+		RunId: "root", Id: "call-1", Name: "bash",
+		Arguments: `{"command":"sleep 30","run_in_background":true}`, TaskId: "tooltask-proc",
+		Timestamp: ts, EventType: events.ToolRunStartType,
+	})
+	_ = r3.ApplyPlain(&events.TaskPromoted{TaskId: "tooltask-proc", Kind: "tool", Name: "bash", Process: true, Timestamp: ts.Add(time.Millisecond), EventType: events.TaskPromotedType})
+	_ = r3.ApplyPlain(&events.ToolResponse{RunId: "root", Id: "call-1", Name: "bash", Result: "[started in background] pid=42", Timestamp: ts.Add(2 * time.Millisecond), EventType: events.ToolRunEndType})
+	if _, err := r3.Marshal(); err != nil {
+		t.Fatal(err)
+	}
+	r3.NormalizeForRestore() // running → done/abandoned
+	afterRestore, err := r3.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(afterRestore, []byte(`"task_status":"abandoned"`)) {
+		t.Fatalf("NormalizeForRestore 后块缓存未失效: %s", afterRestore)
+	}
+	if want := marshalFull(t, r3); !bytes.Equal(afterRestore, want) {
+		t.Fatal("NormalizeForRestore 后增量与全量不一致")
+	}
+}

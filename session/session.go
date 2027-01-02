@@ -1040,6 +1040,15 @@ func (s *Session) InterruptTask(taskID string) error {
 		if known {
 			return fmt.Errorf("%w: %s", subagent.ErrTaskFinished, taskID)
 		}
+		// 常驻进程任务（bash run_in_background）：起完进程工具调用就返回了，不在批控制器
+		// 的待摘离集合里 —— 工具层按 taskID 登记了 kill 入口，kill 进程组后由工具发
+		// TaskEnd{status:"interrupted"}。找不到 = 真的未知/已结束。
+		if found, err := tools.InterruptProcessTask(taskID); found {
+			if err != nil {
+				return err
+			}
+			return nil
+		}
 		return fmt.Errorf("%w: %s", subagent.ErrTaskNotFound, taskID)
 	}
 	return s.registry.Interrupt(taskID)

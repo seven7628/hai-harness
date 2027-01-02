@@ -192,9 +192,9 @@ export const AgentSessionView = memo(function AgentSessionView({ focus }: { focu
   const currentRunId = card?.runId ?? node.runId
   const currentTaskId = card?.taskId ?? node.taskId
   const currentStartedAt = card?.spawnedAt ?? node.startedAt
-  // 进程任务（run_in_background）没有可取消的执行 ctx：停止入口由工具侧 kill pid 负责，
-  // 任务树不画一个按不动的停止按钮。
-  const canStop = Boolean(currentTaskId) && running && !node.process
+  // 常驻进程任务（run_in_background）也能停：interrupt_task → 工具层登记的进程停止入口
+  // kill 进程组 → 进程退出发 TaskEnd(interrupted)（不只是「被摘离的工具调用」那一路）。
+  const canStop = Boolean(currentTaskId) && running
   const usage = card?.usage
   const trimmed = cards.reduce((n, c) => n + (c.itemsTrimmed ?? 0), 0)
   // 「还有更早」的判据：**有 task_id 就有 journal** —— 续跑轮的卡片 items 非空、trimmed=0，
