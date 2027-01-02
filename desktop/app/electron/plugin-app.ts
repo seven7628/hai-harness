@@ -213,8 +213,14 @@ function createEntry(win: BrowserWindow, req: PluginAppOpenInput): AppEntry {
     openExternal(url)
   })
   view.webContents.on('did-start-loading', () => {
+    // 已经 ready 之后，WebContentsView 仍会为**同文档跳转 / pushState / iframe 加载**发
+    // did-start-loading，却不会再发 did-finish-load。以前这里无条件 setStatus('loading')：
+    // 视图被 DOM 的 loading 态盖住（renderer 见 status !== ready 会 pluginAppHide），
+    // 就永远停在「正在打开插件页面…」（2027-01 报障：插件页 hash 切页签 / iframe 预览）。
+    // 首次加载（loadEntry 会把 ready 置 false 并已 setStatus('loading')）之外不再改状态。
+    if (entry.ready) return
     // 首次加载期间不露 Chromium 的空白页：DOM 侧有宿主自己的 loading 态。
-    if (!entry.ready) view.setVisible(false)
+    view.setVisible(false)
     setStatus(entry, 'loading')
   })
   view.webContents.on('did-finish-load', () => {
