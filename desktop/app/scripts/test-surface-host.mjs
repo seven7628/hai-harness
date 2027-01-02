@@ -324,6 +324,9 @@ console.log('\nT11 composer.quote：只投 uiBus、不代发、8 KiB / 空文本
   eq('source 允许纯字符串', await host.command('composer.quote', { text: 'a', source: '来源' }), { ok: true })
   eq('字符串 source 归一成 {title}', seen[1], { text: 'a', source: { title: '来源' } })
 
+  eq('comment 随载荷透传（trim）', await host.command('composer.quote', { text: 'b', comment: '  改短  ' }), { ok: true })
+  eq('投递的载荷含 comment', seen[2], { text: 'b', comment: '改短' })
+
   eq('空文本 → invalid_input', await host.command('composer.quote', { text: '   ' }), { ok: false, reason: 'invalid_input' })
   eq('缺 text → invalid_input', await host.command('composer.quote', {}), { ok: false, reason: 'invalid_input' })
   eq('非字符串 text → invalid_input', await host.command('composer.quote', { text: 42 }), { ok: false, reason: 'invalid_input' })
@@ -331,12 +334,12 @@ console.log('\nT11 composer.quote：只投 uiBus、不代发、8 KiB / 空文本
   eq('8 KiB + 1 字节 → invalid_input', await host.command('composer.quote', { text: 'x'.repeat(8193) }), { ok: false, reason: 'invalid_input' })
   // 中文 3 字节：2731 字 = 8193 字节 → invalid_input（用 length 判就会放过它）
   eq('按字节而不是字符', await host.command('composer.quote', { text: '中'.repeat(2731) }), { ok: false, reason: 'invalid_input' })
-  eq('失败的投递一条都没进 uiBus', seen.length, 3)
+  eq('失败的投递一条都没进 uiBus', seen.length, 4)
 
   // 无活动会话：草稿是会话作用域的，宁可回 no_session 也不静默写进另一份草稿
   const noSession = createHost(ITEM, makeDeps({ hasActiveSession: () => false }).deps, [], fakeAgent())
   eq('无活动会话 → no_session', await noSession.command('composer.quote', { text: 'hi' }), { ok: false, reason: 'no_session' })
-  eq('no_session 也不投递', seen.length, 3)
+  eq('no_session 也不投递', seen.length, 4)
   off()
 }
 

@@ -638,11 +638,13 @@ export interface UpdateProgress {
 // 与 electron/input-history.ts、src/lib/inputHistory.ts 同构；图片只存指纹。
 export interface InputHistoryRef { path: string; name: string; size: number }
 export interface InputHistoryImage { mime: string; len: number; hash: string }
+export interface InputHistoryQuote { title: string; text: string; comment?: string }
 export interface InputHistoryItem {
   text: string
   at?: number
   refs?: InputHistoryRef[]
   images?: InputHistoryImage[]
+  quotes?: InputHistoryQuote[]
 }
 export interface InputHistoryReply { ok: boolean; items?: InputHistoryItem[]; error?: string }
 

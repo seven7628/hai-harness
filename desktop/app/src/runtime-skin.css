@@ -923,6 +923,94 @@ html[data-skin='runtime'] .composer .attach-chip.doc-chip .attach-x:hover {
   color: var(--ink);
 }
 
+/* 引用 chip（来源 + 评论摘要）：沿用 .doc-chip 的度量，只补引用特有的字色/字体 */
+html[data-skin='runtime'] .composer .attach-chip.doc-chip.quote-chip {
+  max-width: 340px;
+}
+html[data-skin='runtime'] .composer .quote-chip .quote-ico {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  color: var(--accent);
+  stroke-width: 1.8;
+}
+html[data-skin='runtime'] .composer .quote-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+html[data-skin='runtime'] .composer .quote-chip-comment {
+  max-width: 150px;
+  font: 400 11px/1 var(--mono);
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-skin='runtime'] .composer .quote-chip-add {
+  flex: none;
+  font: 400 10px/1 var(--mono);
+  color: var(--accent);
+  opacity: .8;
+}
+html[data-skin='runtime'] .composer .quote-chip-main:hover .quote-chip-add { opacity: 1; }
+html[data-skin='runtime'] .composer .quote-chip-main:hover .doc-chip-name { color: var(--ink); }
+
+/* 引用评论编辑器（runtime 皮肤）：度量对齐设计卡片/按钮，底色跟主题面 */
+html[data-skin='runtime'] .composer .quote-editor {
+  margin: 8px 12px 0;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--card-2);
+  gap: 8px;
+}
+html[data-skin='runtime'] .composer .quote-editor-title {
+  font: 600 12px/1.2 var(--font-ui);
+  color: var(--ink);
+}
+html[data-skin='runtime'] .composer .quote-editor-sub {
+  font: 400 11px/1.2 var(--font-ui);
+  color: var(--ink-3);
+}
+html[data-skin='runtime'] .composer .quote-editor-close:hover { background: var(--line); color: var(--ink); }
+html[data-skin='runtime'] .composer .quote-editor-text {
+  border-left: 2px solid var(--ink-line-2);
+  border-radius: var(--r-xs);
+  background: var(--paper);
+  font: 400 11.5px/1.55 var(--font-ui);
+  color: var(--ink-2);
+}
+html[data-skin='runtime'] .composer .quote-editor-comment {
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--paper);
+  color: var(--ink);
+  font: 400 12px/1.5 var(--font-ui);
+}
+html[data-skin='runtime'] .composer .quote-editor-btn {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs);
+  font: 400 11px/1 var(--mono);
+  color: var(--ink-2);
+}
+html[data-skin='runtime'] .composer .quote-editor-btn:hover { background: var(--raised); color: var(--ink); }
+html[data-skin='runtime'] .composer .quote-editor-btn.primary {
+  border-color: var(--accent-solid);
+  background: var(--accent-solid);
+  color: #fff;
+}
+html[data-skin='runtime'] .composer .quote-editor-btn.primary:hover { background: var(--accent-hover); }
+
 /* 输入卡的底部工具条 = 设计 .prompt-bar 的 .ptool（ui.components.css:1050-1079）。
    只改**度量与色**，不动结构与行为：三个 chip 还是原来的 ChipMenu（键盘/开合/选项
    全照旧），只是长得像设计里的那一排：26px 高、11px mono、悬停才浮出底色，

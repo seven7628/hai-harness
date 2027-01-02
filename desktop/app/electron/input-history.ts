@@ -21,11 +21,14 @@ export const INPUT_HISTORY_TOTAL_CHARS = 1_500_000
 
 export interface InputHistoryRef { path: string; name: string; size: number }
 export interface InputHistoryImage { mime: string; len: number; hash: string }
+/** 引用 + 评论快照（与渲染层 lib/inputHistory 的 InputHistoryQuote 同形）。 */
+export interface InputHistoryQuote { title: string; text: string; comment?: string }
 export interface InputHistoryItem {
   text: string
   at?: number
   refs?: InputHistoryRef[]
   images?: InputHistoryImage[]
+  quotes?: InputHistoryQuote[]
 }
 interface ScopeHistory { t: number; items: InputHistoryItem[] }
 export interface InputHistoryFile { v: number; scopes: Record<string, ScopeHistory> }
@@ -51,20 +54,33 @@ function isImage(x: unknown): x is InputHistoryImage {
   return typeof i.mime === 'string' && typeof i.len === 'number' && typeof i.hash === 'string'
 }
 
-/** 与渲染层同口径：trim 正文、丢弃非法 refs/images、空条目拒收、单条超限拒收。 */
+function isQuote(x: unknown): x is InputHistoryQuote {
+  if (!x || typeof x !== 'object') return false
+  const q = x as { title?: unknown; text?: unknown; comment?: unknown }
+  if (typeof q.title !== 'string' || typeof q.text !== 'string') return false
+  if (!q.text.trim()) return false
+  return q.comment === undefined || typeof q.comment === 'string'
+}
+
+/** 与渲染层同口径：trim 正文、丢弃非法 refs/images/quotes、空条目拒收、单条超限拒收。 */
 export function normalizeInputHistoryItem(raw: unknown): InputHistoryItem | undefined {
   if (!raw || typeof raw !== 'object') return undefined
-  const o = raw as { text?: unknown; at?: unknown; refs?: unknown; images?: unknown }
+  const o = raw as { text?: unknown; at?: unknown; refs?: unknown; images?: unknown; quotes?: unknown }
   const text = typeof o.text === 'string' ? o.text.trim() : ''
   const refs = Array.isArray(o.refs) ? o.refs.filter(isRef).map((r) => ({ path: r.path, name: r.name, size: r.size })) : []
   const images = Array.isArray(o.images) ? o.images.filter(isImage).map((i) => ({ mime: i.mime, len: i.len, hash: i.hash })) : []
-  if (!text && !refs.length && !images.length) return undefined
+  const quotes = Array.isArray(o.quotes) ? o.quotes.filter(isQuote).map((q) => {
+    const comment = typeof q.comment === 'string' ? q.comment.trim() : ''
+    return { title: q.title.trim(), text: q.text, ...(comment ? { comment } : {}) }
+  }) : []
+  if (!text && !refs.length && !images.length && !quotes.length) return undefined
   const at = typeof o.at === 'number' && Number.isFinite(o.at) ? o.at : undefined
   const item: InputHistoryItem = {
     text,
     ...(at != null ? { at } : {}),
     ...(refs.length ? { refs } : {}),
     ...(images.length ? { images } : {}),
+    ...(quotes.length ? { quotes } : {}),
   }
   if (JSON.stringify(item).length > INPUT_HISTORY_ENTRY_CHARS) return undefined
   return item
@@ -88,7 +104,7 @@ export function normalizeInputHistoryItems(raw: unknown): InputHistoryItem[] {
 
 /** 条目身份 = 内容（不算 at；同一句话重发应移到最新，而不是并存两条）。 */
 export function itemKey(item: InputHistoryItem): string {
-  return JSON.stringify([item.text, item.refs ?? [], item.images ?? []])
+  return JSON.stringify([item.text, item.refs ?? [], item.images ?? [], item.quotes ?? []])
 }
 
 function charsOf(items: readonly InputHistoryItem[]): number {

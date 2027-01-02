@@ -20,6 +20,8 @@ import { isEditorEnabled, saveBlock } from '../lib/editorState'
 import { FilePreviewTab } from './FilePreview'
 import { plainCodeHtml } from './highlight'
 import { useCodeHtml } from '../surfaces/preview/useCodeHtml'
+import { emitUI } from '../lib/uiBus'
+import { planSelectionQuote } from '../lib/selectionQuote'
 
 /** 光标所在行号（1 起）：行号栏高亮与「外部变更后保留光标行」共用。 */
 function lineOf(text: string, offset: number): number {
@@ -146,11 +148,21 @@ export function Editor({ tab }: { tab: FileTabInstance }) {
     const el = areaRef.current
     if (!el) { setAskMenu(null); return }
     const selected = content.slice(el.selectionStart, el.selectionEnd)
-    if (!selected.trim()) { setAskMenu(null); return }
-    const prompt = `文件：${path}\n选中片段：\n\`\`\`\n${selected}\n\`\`\`\n请直接编辑修改上述选中内容。`
     setAskMenu(null)
-    useAppStore.getState().receiveWidgetReply(prompt, `ask-${Date.now()}`)
-  }, [content, path])
+    if (!selected.trim()) return
+    const plan = planSelectionQuote(selected)
+    if (!plan.ok) {
+      useAppStore.getState().showToast(t('selection.tooLarge'), 'error')
+      return
+    }
+    // 走统一引用通道：编辑器里选中的代码也挂来源 chip（文件 · 路径）+ 可编辑评论，
+    // 不再把整段 prompt 砸进草稿（用户 2027-01 要求「各种选中引用」都有评论能力）。
+    emitUI('composer_quote', {
+      text: plan.text,
+      comment: t('file.quoteComment'),
+      source: { id: `file:${path}`, title: `${t('file.quoteSource')} · ${path}` },
+    })
+  }, [content, path, t])
 
   const save = useCallback(async (overwrite = false) => {
     const blocked = saveBlock(editorDocs.get(tab.id), overwrite)

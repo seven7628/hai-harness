@@ -58,7 +58,13 @@ export interface InputHistoryItem {
   at?: number
   refs?: InputHistoryRef[]
   images?: HistoryImageFingerprint[]
+  /** 引用 + 评论快照（发送时随消息一起发的那几条）。↑ 回填时还原成引用 chip，
+   *  「引用原文」不进 text（输入框里只显示标签），所以必须单独持久化。 */
+  quotes?: InputHistoryQuote[]
 }
+
+/** 引用快照：与 lib/userQuote 的 MessageQuote 同形（title/text/comment）。 */
+export interface InputHistoryQuote { title: string; text: string; comment?: string }
 
 interface ScopeHistory { t: number; items: InputHistoryItem[] }
 export interface InputHistoryState { v: number; scopes: Record<string, ScopeHistory> }
@@ -128,9 +134,9 @@ export function findHistoryImages<T extends FingerprintableContent>(
   return undefined
 }
 
-/** 条目身份：文本 + 引用路径 + 图片指纹。用于去重与「同文不同附件」区分。 */
+/** 条目身份：文本 + 引用路径 + 图片指纹 + 引用/评论。用于去重与「同文不同附件」区分。 */
 export function itemKey(item: InputHistoryItem): string {
-  return JSON.stringify([item.text, item.refs ?? [], item.images ?? []])
+  return JSON.stringify([item.text, item.refs ?? [], item.images ?? [], item.quotes ?? []])
 }
 
 function validRef(x: unknown): x is InputHistoryRef {
@@ -145,18 +151,31 @@ function validImage(x: unknown): x is HistoryImageFingerprint {
   return typeof i.mime === 'string' && typeof i.len === 'number' && typeof i.hash === 'string'
 }
 
-/** 规范化：trim 正文；丢弃非法 refs/images；空条目 → undefined。 */
+function validQuote(x: unknown): x is InputHistoryQuote {
+  if (!x || typeof x !== 'object') return false
+  const q = x as { title?: unknown; text?: unknown; comment?: unknown }
+  if (typeof q.title !== 'string' || typeof q.text !== 'string') return false
+  if (!q.text.trim()) return false
+  return q.comment === undefined || typeof q.comment === 'string'
+}
+
+/** 规范化：trim 正文；丢弃非法 refs/images/quotes；空条目 → undefined。 */
 export function normalizeHistoryItem(item: InputHistoryItem): InputHistoryItem | undefined {
   const text = typeof item.text === 'string' ? item.text.trim() : ''
   const refs = (item.refs ?? []).filter(validRef).map((r) => ({ path: r.path, name: r.name, size: r.size }))
   const images = (item.images ?? []).filter(validImage).map((i) => ({ mime: i.mime, len: i.len, hash: i.hash }))
-  if (!text && !refs.length && !images.length) return undefined
+  const quotes = (item.quotes ?? []).filter(validQuote).map((q) => {
+    const comment = typeof q.comment === 'string' ? q.comment.trim() : ''
+    return { title: q.title.trim(), text: q.text, ...(comment ? { comment } : {}) }
+  })
+  if (!text && !refs.length && !images.length && !quotes.length) return undefined
   const at = typeof item.at === 'number' && Number.isFinite(item.at) ? item.at : undefined
   const clean: InputHistoryItem = {
     text,
     ...(at != null ? { at } : {}),
     ...(refs.length ? { refs } : {}),
     ...(images.length ? { images } : {}),
+    ...(quotes.length ? { quotes } : {}),
   }
   // 单条上限：拒绝超大条目，别让它先驱逐旧历史、再被 prune 掉（等于白发一次）
   if (itemKey(clean).length > INPUT_HISTORY_ENTRY_CHARS) return undefined
@@ -334,6 +353,7 @@ function copyItem(item: InputHistoryItem): InputHistoryItem {
     ...(item.at != null ? { at: item.at } : {}),
     ...(item.refs ? { refs: item.refs.map((r) => ({ ...r })) } : {}),
     ...(item.images ? { images: item.images.map((i) => ({ ...i })) } : {}),
+    ...(item.quotes ? { quotes: item.quotes.map((q) => ({ ...q })) } : {}),
   }
 }
 

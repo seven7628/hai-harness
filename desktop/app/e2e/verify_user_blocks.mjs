@@ -101,6 +101,20 @@ const USER_TEXT = USER_LINES.join('\n')
 const LONG_LINES = Array.from({ length: 20 }, (_, i) => `第 ${i + 1} 行：按顺序把这段需求做完，别跳步。`)
 const LONG_TEXT = LONG_LINES.join('\n')
 const LONG_LAST = LONG_LINES[LONG_LINES.length - 1]
+// 第三条用户消息：带「引用 + 评论」的消息（发送格式见 src/lib/userQuote.ts）。
+// 事件里存的是**消息正文原文**（含 <quote>/<comment> 块）—— 刷新回显靠的就是这一份，
+// UserBlock 必须把它解析成引用卡（来源 / 原文 / 评论），绝不能把标签原样画给用户。
+const QUOTED_TEXT = [
+  '<quote source="对话选中">',
+  '第一行引用',
+  '第二行引用',
+  '</quote>',
+  '<comment>',
+  '请把这里改短一点',
+  '</comment>',
+  '',
+  '按评论修改一下',
+].join('\n')
 const PROMPT_SHOW_LINES = 8 // 与 src/lib/collapse.ts 的 PROMPT_MAX_LINES 对齐
 const REPLY = '看过日志了：那个 map 是 items 为空时调的，改成可选链就行。'
 // 一条**图文**消息（截图 + 文字）+ 两个 @引用（一个已加载、一个缺失）：
@@ -195,6 +209,13 @@ ev({
   user_texts: [LONG_LINES.join('\\n')],
   user_contents: [[{ type: 'text', content: LONG_LINES.join('\\n') }]],
 }, 5_000)
+
+// 第三条用户消息：引用 + 评论（原文以 <quote>/<comment> 块随消息持久化，回显见 UserBlock）。
+ev({
+  event_type: 'user_inputs_consumed',
+  user_texts: [${JSON.stringify(QUOTED_TEXT)}],
+  user_contents: [[{ type: 'text', content: ${JSON.stringify(QUOTED_TEXT)} }]],
+}, 6_500)
 
 createRoot(document.getElementById('root')!).render(<CenterPanel />)
 
@@ -303,6 +324,23 @@ async function probe(page, label) {
       })(),
       // 短消息（3 行）不该多出按钮 —— 「太少也不折」
       shortHasButton: !!users[0]?.querySelector('.cm-more-btn'),
+      // 引用 + 评论消息（users[2]）：解析成引用卡回显，不是原样标签
+      quoted: (() => {
+        const u = users[2]
+        if (!u) return null
+        const q = u.querySelector('.rt-quote')
+        return {
+          hasBlock: !!u.querySelector('.rt-quotes'),
+          count: u.querySelectorAll('.rt-quote').length,
+          title: q ? q.getAttribute('data-quote-title') : null,
+          src: q ? (q.querySelector('.rt-quote-src')?.textContent ?? '') : '',
+          text: q ? (q.querySelector('.rt-quote-text')?.innerText ?? '') : '',
+          commentLabel: q ? (q.querySelector('.rt-quote-comment-label')?.textContent ?? '') : '',
+          comment: q ? (q.querySelector('.rt-quote-comment-text')?.innerText ?? '') : '',
+          rawTagShown: u.innerText.includes('<quote') || u.innerText.includes('<comment>'),
+          bodyText: u.innerText,
+        }
+      })(),
     }
   }, { ok: REF_OK, missing: REF_MISSING, longLast: LONG_LAST })
 
@@ -353,6 +391,8 @@ async function main() {
     console.log(`\n── 皮肤 ${label} ──`)
     const r = await probe(page, label)
     got[label] = r
+    // 再打开一次（= 刷新重放事件）：持久化正文重新回显成同一张引用卡 + 同一条评论
+    got[`${label}:reload`] = await probe(page, `${label}-reload`)
     console.log(`  data-skin=${r.skinAttr}  .msg.user=${r.userCount}  .msg.assistant=${r.assistantCount}`
       + `  .rt-you=${r.userIsRt ? 'yes' : 'no'}`)
     console.log(`  用户块盒子 ${JSON.stringify(r.userBox)}  中心点命中 ${JSON.stringify(r.userHit)}`)
@@ -368,7 +408,7 @@ async function main() {
       console.log(`\n── 断言 ${label} ──`)
       // ① 存在
       check(r.narrative, `${label}：转录容器存在`)
-      check(r.userCount === 2, `${label}：用户消息块渲染了（.msg.user 应为 2：一条普通 + 一条长 prompt，实际 ${r.userCount}）`)
+      check(r.userCount === 3, `${label}：用户消息块渲染了（.msg.user 应为 3：普通 + 长 prompt + 引用评论，实际 ${r.userCount}）`)
       // ② 内容一致：三行逐行出现（顺序即语义）
       if (!text) check(false, `${label}：用户块有文本可读（实际 ${JSON.stringify(r.userText)}）`)
       else {
@@ -412,6 +452,17 @@ async function main() {
           `${label}：整块高度被压到全文之下（实际 ${L.blockHeight}px < 全文 ${fullH}px）`)
         check(r.shortHasButton === false, `${label}：3 行的普通消息没有按钮（太少不折）`)
       }
+      // ⑤ 引用 + 评论回显（持久化正文 → 引用卡，不显示原始标签）
+      const Q = r.quoted
+      check(!!Q, `${label}：引用 + 评论那条用户消息渲染了`)
+      if (Q) {
+        check(Q.hasBlock && Q.count === 1, `${label}：引用解析成 1 张引用卡（实际 ${Q.count}）`)
+        check(Q.title === '对话选中' && Q.src.includes('对话选中'), `${label}：引用卡显示来源标签（实际 ${JSON.stringify(Q.title)} / ${JSON.stringify(Q.src)}）`)
+        check(Q.text.includes('第一行引用') && Q.text.includes('第二行引用'), `${label}：引用卡显示原文两行（实际 ${JSON.stringify(Q.text)}）`)
+        check(Q.commentLabel.includes('评论') && Q.comment.includes('请把这里改短一点'), `${label}：引用卡显示用户评论（实际 ${JSON.stringify(Q.commentLabel + Q.comment)}）`)
+        check(Q.rawTagShown === false, `${label}：原始 <quote>/<comment> 标签不出现在可见文本里（实际 ${JSON.stringify(Q.bodyText.slice(0, 80))}）`)
+        check(Q.bodyText.includes('按评论修改一下'), `${label}：引用之外的用户正文照常显示`)
+      }
       // ⑥ 完整内容弹窗：全文 + 锁背景滚动 + Esc 关闭回焦
       check(!!r.dialog, `${label}：「查看完整详情」点得开弹窗`)
       if (r.dialog) {
@@ -425,6 +476,14 @@ async function main() {
         check(r.dialog.overflowClosed === '', `${label}：关闭后恢复背景滚动（实际 ${JSON.stringify(r.dialog.overflowClosed)}）`)
         check(r.dialog.focusBack === true, `${label}：Esc 关闭后焦点回到触发按钮`)
       }
+    }
+    // 刷新重放（持久化回显）：同一条消息的引用卡 / 评论 / 原文与首次渲染完全一致
+    {
+      const a = got.runtime
+      const b = got['runtime:reload']
+      check(!!b.quoted && b.quoted.count === a.quoted?.count && b.quoted.text === a.quoted?.text
+        && b.quoted.comment === a.quoted?.comment && b.quoted.rawTagShown === false,
+        '刷新重放后引用卡与评论原样回显（持久化正文可还原）')
     }
     // 用户块由 UserBlock（.rt-you）渲染：只有这一条路，没有「另一档皮肤兜底」
     console.log('\n── 断言 皮肤路由 ──')

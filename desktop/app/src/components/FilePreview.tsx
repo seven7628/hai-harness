@@ -24,6 +24,8 @@ import { useCodeHtml } from '../surfaces/preview/useCodeHtml'
 import { fileRefOf } from '../surfaces/preview/registry'
 import { preloadRenderers } from '../surfaces/preview/loader'
 import { bridge } from '../lib/bridge'
+import { emitUI } from '../lib/uiBus'
+import { planSelectionQuote } from '../lib/selectionQuote'
 
 // Markdown 文件判定（「最终文件」视图据此提供预览/纯文本双模式）：
 // .md / .markdown / .mdx（MDX 也走同一套渲染 —— 它的 JSX 部分会按 HTML 处理，
@@ -642,10 +644,20 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
   const askAgentSelection = () => {
     const selected = (window.getSelection()?.toString() || '').trim()
     const filePath = standalonePath || selectedPath || tabPath || ''
-    if (!selected) { setAskMenu(null); return }
-    const prompt = `文件：${filePath}\n选中片段：\n\`\`\`\n${selected}\n\`\`\`\n请直接编辑修改上述选中内容。`
     setAskMenu(null)
-    useAppStore.getState().receiveWidgetReply(prompt, `ask-${Date.now()}`)
+    if (!selected) return
+    const plan = planSelectionQuote(selected)
+    if (!plan.ok) {
+      useAppStore.getState().showToast(t('selection.tooLarge'), 'error')
+      return
+    }
+    // 走统一引用通道（与对话选中 / 终端同一条）：输入框挂来源 chip（文件 · 路径），
+    // 点开可写评论；原文随消息发送，不再把整段 prompt 砸进草稿。
+    emitUI('composer_quote', {
+      text: plan.text,
+      comment: t('file.quoteComment'),
+      source: { id: `file:${filePath}`, title: `${t('file.quoteSource')} · ${filePath}` },
+    })
   }
 
   return <div

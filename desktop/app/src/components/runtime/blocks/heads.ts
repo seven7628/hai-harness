@@ -1,5 +1,6 @@
 import type { MsgBlock } from '../../../store/useAppStore'
 import { toolArgsSummary, toolVerb } from '../../../lib/toolSummary'
+import { messagePreview } from '../../../lib/userQuote'
 import type { CompactHead } from './Compact'
 
 /* 压缩运行时要显示「正在读哪几条」——这不是新数据：压缩的对象就是转录里**已经存在的**
@@ -22,7 +23,7 @@ export function headsOf(list: MsgBlock[], limit = 8): CompactHead[] {
     } else if (b.kind === 'assistant') {
       h = (b.text || '').split('\n')[0] || (b.thinking ? 'thinking' : '')
     } else if (b.kind === 'user') {
-      h = '你：' + (b.text || '').split('\n')[0]
+      h = '你：' + messagePreview(b.text || '').split('\n')[0]
     } else if (b.kind === 'agent') {
       h = 'subagent · ' + (b.label || '')
     } else if (b.kind === 'compression') {

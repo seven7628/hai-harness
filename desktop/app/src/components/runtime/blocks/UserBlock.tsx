@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { BUILTIN_SLASH, useAppStore } from '../../../store/useAppStore'
 import type { MsgBlock } from '../../../store/useAppStore'
 import { useT } from '../../../i18n'
 import CollapsibleBody from '../../collapse/CollapsibleBody'
 import { PROMPT_MAX_LINES, PROMPT_MIN_EXTRA_LINES } from '../../../lib/collapse'
-import { FileIcon, FolderIcon } from '../../icons'
+import { FileIcon, FolderIcon, QuoteIcon } from '../../icons'
 import { Markdown } from '../../markdown'
 import { fmtClock } from '../../ui'
+import { parseMessageQuotes } from '../../../lib/userQuote'
 import './user-block.css'
 
 type UserMsg = Extract<MsgBlock, { kind: 'user' }>
@@ -52,7 +53,11 @@ export function UserBlock({ b }: { b: UserMsg }) {
   const mcpEnabled = new Set(mcpServers.filter((s) => s.enabled).map((s) => s.name))
   // 插件引用（/plugin:<id>）同理：只给「有全局工具、且启用」的插件画徽章。
   const pluginEnabled = new Set(pluginSurfaces.map((p) => p.id))
-  const toks = tokensOf(b.text, enabled, mcpEnabled, pluginEnabled)
+  // 引用/评论（lib/userQuote 格式）：正文开头连续的 <quote>…</quote>（含可选 <comment>）
+  // 解析成结构化卡片回显 —— 原始标签绝不直接显示给用户；其余正文照旧走 Markdown。
+  const parsed = useMemo(() => parseMessageQuotes(b.text ?? ''), [b.text])
+  const bodyText = parsed.rest
+  const toks = tokensOf(bodyText, enabled, mcpEnabled, pluginEnabled)
   const imgs = (b.contents ?? []).filter((c) => c.type === 'image')
   const refs = b.refs ?? []
   const mid = (imgs.length - 1) / 2
@@ -90,16 +95,46 @@ export function UserBlock({ b }: { b: UserMsg }) {
           折叠壳（components/collapse/CollapsibleBody）只裁视觉，DOM 里仍是全文；
           弹窗与块内共用 .rt-prompt 这一套 Markdown 口径（否则弹窗里反而没有换行 ——
           那就不叫完整内容了）。行数口径见 lib/collapse.ts：8 行、且至少还要藏 3 行才折。 */}
-      {b.text ? (
+      {/* 引用（+评论）：发送时被拼成 <quote>/<comment> 块进消息正文 —— 模型看得到、
+          事件日志也原样持久化；这里解析回引用卡（来源 + 原文 + 评论）回显，刷新/恢复后
+          走的是同一份正文，所以回显与实时发送完全一致。原文过长同样走折叠壳。 */}
+      {parsed.quotes.length > 0 ? (
+        <div className="rt-quotes" data-quote-block="1">
+          {parsed.quotes.map((q, i) => (
+            <div className="rt-quote" key={i} data-quote-title={q.title}>
+              <div className="rt-quote-head">
+                <QuoteIcon size={11} className="rt-quote-ico" />
+                <span className="rt-quote-src">{q.title || t('narrative.quote')}</span>
+              </div>
+              <CollapsibleBody
+                maxLines={6}
+                minExtraLines={2}
+                ariaLabel={t('narrative.quote')}
+                fullClassName="cm-pre"
+                full={<div className="rt-quote-text">{q.text}</div>}
+              >
+                <div className="rt-quote-text">{q.text}</div>
+              </CollapsibleBody>
+              {q.comment ? (
+                <div className="rt-quote-comment">
+                  <span className="rt-quote-comment-label">{t('narrative.quoteComment')}</span>
+                  <span className="rt-quote-comment-text">{q.comment}</span>
+                </div>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
+      {bodyText.trim() ? (
         <CollapsibleBody
           maxLines={PROMPT_MAX_LINES}
           minExtraLines={PROMPT_MIN_EXTRA_LINES}
           ariaLabel={t('narrative.user')}
           fullClassName="cm-pre"
-          full={<div className="rt-prompt"><Markdown text={b.text} /></div>}
+          full={<div className="rt-prompt"><Markdown text={bodyText} /></div>}
         >
           <div className="rt-body rt-prompt">
-            <Markdown text={b.text} />
+            <Markdown text={bodyText} />
           </div>
         </CollapsibleBody>
       ) : null}

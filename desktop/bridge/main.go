@@ -5984,7 +5984,7 @@ func firstUserText(msgs []core.Message) string {
 		}
 		for _, c := range m.Content {
 			if c.Type == core.ContentTypeText {
-				if t := strings.TrimSpace(c.Content); t != "" {
+				if t := titleTextFromUserInput(c.Content); t != "" {
 					return t
 				}
 			}
@@ -7583,7 +7583,7 @@ func (m *manager) firstWorkspace() string {
 func firstTextOf(blocks []core.Content) string {
 	for _, b := range blocks {
 		if b.Type == core.ContentTypeText {
-			if t := strings.TrimSpace(b.Content); t != "" {
+			if t := titleTextFromUserInput(b.Content); t != "" {
 				return t
 			}
 		}

@@ -351,6 +351,84 @@ html[data-skin='runtime'] .rt-lb-x:hover {
   }
 }
 
+/* --- quoted content + comment ---------------------------------------------
+   A message that was sent with quotes carries them as <quote>/<comment> blocks in
+   its text (lib/userQuote). They echo back as cards, not as raw tags: source label,
+   the quoted text (same collapse shell as any long body), and the user's comment
+   with the accent label so "what I asked" reads apart from "what I quoted". */
+html[data-skin='runtime'] .rt-quotes {
+  display: grid;
+  gap: 6px;
+  padding-left: 12px;
+  min-width: 0;
+}
+
+html[data-skin='runtime'] .rt-quote {
+  display: grid;
+  gap: 5px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-left: 2px solid var(--ink-line-2);
+  border-radius: var(--r-sm);
+  background: var(--card-2);
+  min-width: 0;
+}
+
+html[data-skin='runtime'] .rt-quote-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+html[data-skin='runtime'] .rt-quote-ico {
+  flex: none;
+  color: var(--accent);
+}
+
+html[data-skin='runtime'] .rt-quote-src {
+  font: 400 10px/1 var(--mono);
+  letter-spacing: 0.05em;
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+html[data-skin='runtime'] .rt-quote-text {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+html[data-skin='runtime'] .rt-quote-comment {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  padding-top: 5px;
+  border-top: 1px dashed var(--line);
+}
+
+html[data-skin='runtime'] .rt-quote-comment-label {
+  flex: none;
+  font: 400 10px/1.4 var(--mono);
+  letter-spacing: 0.04em;
+  color: var(--accent);
+}
+
+html[data-skin='runtime'] .rt-quote-comment-text {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
 /* 运行中插话：同一位说话人，但它在 Working 盒子内部 —— 名字后面补一句
    灰字，否则读起来像是这一轮的开口（用户 2026-11：同一个 run 不该出现第二个
    Working，插话必须能看出「这是在它跑的时候补的」）。 */

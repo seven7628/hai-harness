@@ -52,7 +52,7 @@ func firstUserTextFromFile(path string) string {
 				}
 				for _, c := range m.Content {
 					if c.Type == core.ContentTypeText {
-						if t := strings.TrimSpace(c.Content); t != "" {
+						if t := titleTextFromUserInput(c.Content); t != "" {
 							return t
 						}
 					}

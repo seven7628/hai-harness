@@ -198,6 +198,22 @@ Rules that keep the client coherent:
    按钮 28px（中栏下限 300 → composer 252 仍不溢出、发送钮恒在框内贴右）。旧阈值 430 只在
    「已经挤爆」时才触发，430–705 之间整行横向溢出（2027-01 右栏占大半屏、中栏 ~447px 报障）。
    验收 `npm run e2e:composer-narrow`。
+16. **引用只挂来源 chip、正文随消息发送；评论进同一份正文（唯一编解码 = `lib/userQuote.ts`）。**
+   对话选中 / 终端 / 右侧文件预览与编辑器选中（「Ask Agent」）/ 插件面板的引用都走同一条
+   `composer_quote` 通道：只把 `{来源, 原文, 评论}` 加进草稿 chips，**不把原文塞进 textarea**
+   （用户 2027-01 决策：标签更清楚）；点 chip 打开编辑器看原文 + 写评论 + 保存（点外部 = 保存、
+   Esc = 放弃）。发送时拼成消息正文前缀
+   `<quote source="…">…</quote>\n<comment>…</comment>`（无评论不写 comment 块），这是唯一同时
+   满足「模型读得到 / 事件日志与 checkpoint 原样持久化 / 刷新后还能还原结构」的载体 ——
+   `core.Content` 没有 quote 类型，**不要再造第二套编码或在 Go 加块类型**。`UserBlock` 解析开头
+   连续的引用块渲染成卡片（来源 + 原文 + 评论），原始标签绝不出现在可见文本里；`inputHistory`
+   单独存 quotes 快照（引用正文不在 text 里，不存就 ↑ 回填丢引用）；暂存队列展示用
+   `messagePreview`、编辑只改用户正文并在保存时拼回引用。清理是硬要求：**发送成功后必须清掉
+   引用 chips 与 `attachmentNotice`**（黄色「图片已自动压缩」提示说的是上一份附件，2027-01 报障
+   是发送后仍挂着）；`hasDraft`（停止钮 vs 发送钮）必须把 chips 算进草稿，否则「只有引用」的
+   草稿在运行中会变成停止钮。Go 侧标题生成/回退用 `titleTextFromUserInput` 剥掉这些标签
+   （`desktop/bridge/user_quote.go`）。验收 `npm run test:user-quote && npm run e2e:composer-quote
+   && npm run e2e:user-blocks && npm run test:input-history && npm run test:input-history-file`。
 
 ## 4. Left rail: one information architecture
 
@@ -713,6 +729,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 会话成本展示口径（逐笔回落 / 失败轮记账 / 旧 record 迁移） | `go test ./desktop/bridge/ -run 'ShownCost\|ListCost\|Upstream' -count=1 && cd desktop/app && npm run test:store` |
 | 输入框上沿（运行状态 / 待办页签 / 窄档） | `cd desktop/app && npm run e2e:running-bar` |
 | 输入框底部工具条窄档（右栏挤窄中栏：图标按钮 / 不溢出 / 发送钮贴右 / dense 兜底） | `cd desktop/app && npm run e2e:composer-narrow` |
+| 引用 + 评论（chip-only / 编解码 / 持久化回显 / 发送清 chips 与黄色提示 / ↑ 历史回填） | `go test ./desktop/bridge -run 'TitleText\|FirstUserTextStripsQuote' -count=1 && cd desktop/app && npm run test:user-quote && npm run e2e:composer-quote && npm run e2e:user-blocks && npm run test:input-history && npm run test:input-history-file` |
 | 转录极简档 / 上滑加载历史的滚动锚定 | `cd desktop/app && npm run e2e:narrative-modes` |
 | 长正文折叠（用户输入 / 智能体回答 / 完整内容弹窗） | `cd desktop/app && npm run test:collapse && npm run e2e:user-blocks` |
 | 文件预览读取（产出卡相对路径 / 失败可见） | `cd desktop/app && npm run e2e:artifacts && npm run test:right-tabs && npm run e2e:md-file-modes && npm run e2e:csv` |

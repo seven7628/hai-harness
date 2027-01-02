@@ -378,12 +378,13 @@ function replyPanelBlocked(
  * source 允许字符串（人读的来源名）或 `{id?, title?}`（同一个来源的稳定指纹，便于去重），
  * 其它形状**丢弃而不是报错** —— 多一个未知字段不该让整条引用失败。
  */
-function readQuotePayload(payload: unknown): { ok: true; text: string; source?: { id?: string; title: string } } | { ok: false } {
+function readQuotePayload(payload: unknown): { ok: true; text: string; comment?: string; source?: { id?: string; title: string } } | { ok: false } {
   const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? (payload as Record<string, unknown>) : {}
   const text = typeof p.text === 'string' ? p.text.trim() : ''
   if (!text) return { ok: false }
   // 字节而不是字符：一个中文字 3 字节，用 length 会放过 3 倍大的东西（与 tabs 的持久化上限同一口径）。
   if (new TextEncoder().encode(text).length > QUOTE_MAX_BYTES) return { ok: false }
+  const comment = typeof p.comment === 'string' ? p.comment.trim().slice(0, 2000) : ''
   const raw = p.source
   let source: { id?: string; title: string } | undefined
   if (typeof raw === 'string' && raw.trim()) source = { title: raw.trim().slice(0, 200) }
@@ -395,7 +396,7 @@ function readQuotePayload(payload: unknown): { ok: true; text: string; source?: 
     const label = title || sid
     if (label) source = { ...(sid ? { id: sid } : {}), title: label }
   }
-  return { ok: true, text, ...(source ? { source } : {}) }
+  return { ok: true, text, ...(comment ? { comment } : {}), ...(source ? { source } : {}) }
 }
 
 /**
@@ -463,8 +464,8 @@ export function createHost(
           if (deps.hasActiveSession && !deps.hasActiveSession()) return { ok: false, reason: 'no_session' }
           const q = readQuotePayload(payload)
           if (!q.ok) return { ok: false, reason: 'invalid_input' }
-          // 只投递、不代发（D7）：Composer 收到后插进草稿并挂一个可删的来源 chip。
-          emitUI('composer_quote', { text: q.text, ...(q.source ? { source: q.source } : {}) })
+          // 只投递、不代发（D7）：Composer 收到后挂一枚可删的来源 chip（原文随消息发送）。
+          emitUI('composer_quote', { text: q.text, ...(q.comment ? { comment: q.comment } : {}), ...(q.source ? { source: q.source } : {}) })
           return { ok: true }
         }
         if (name === 'ui.toast') {

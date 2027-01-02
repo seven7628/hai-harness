@@ -5010,6 +5010,172 @@ body.is-electron .left.collapsed .rail .rbtn {
   right: 4px;
   transform: translateY(-50%);
 }
+/* 引用 chip（来源 + 评论摘要；点主体打开评论编辑器，× 移除） */
+.attach-chip.doc-chip.quote-chip {
+  max-width: 340px;
+}
+.quote-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.quote-chip-main:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.quote-chip .quote-ico {
+  color: var(--accent);
+  flex: none;
+}
+.quote-chip-main:hover .doc-chip-name { color: var(--accent); }
+.quote-chip-comment {
+  min-width: 0;
+  max-width: 150px;
+  font-size: 11px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quote-chip-comment::before {
+  content: '· ';
+  color: var(--text-3);
+}
+.quote-chip-add {
+  flex: none;
+  font-size: 10px;
+  color: var(--accent);
+  opacity: .75;
+}
+.quote-chip-main:hover .quote-chip-add { opacity: 1; }
+/* 引用评论编辑器（输入框内、chip 下方：看原文 + 写评论 + 保存） */
+.quote-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--ink-line);
+  border-radius: 10px;
+  background: var(--paper-2);
+  min-width: 0;
+}
+.quote-editor-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.quote-editor-ico { flex: none; color: var(--accent); }
+.quote-editor-title {
+  flex: 0 1 auto;
+  max-width: 45%;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quote-editor-sub {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quote-editor-close {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.quote-editor-close:hover { background: var(--paper-3); color: var(--text); }
+.quote-editor-close:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.quote-editor-text {
+  max-height: 128px;
+  overflow: auto;
+  padding: 7px 9px;
+  border-left: 2px solid var(--ink-line-2);
+  border-radius: 6px;
+  background: var(--paper);
+  color: var(--text-2);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.quote-editor-comment {
+  width: 100%;
+  min-height: 42px;
+  max-height: 140px;
+  resize: vertical;
+  padding: 7px 9px;
+  border: 1px solid var(--ink-line);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.quote-editor-comment::placeholder { color: var(--text-3); }
+.quote-editor-comment:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.quote-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.quote-editor-spacer { flex: 1 1 auto; }
+.quote-editor-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--ink-line);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.quote-editor-btn:hover { background: var(--paper-3); color: var(--text); }
+.quote-editor-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.quote-editor-btn.primary {
+  border-color: var(--accent-solid);
+  background: var(--accent-solid);
+  color: #fff;
+}
+.quote-editor-btn.primary:hover { background: var(--accent-hover); }
 .attach-notice {
   padding: 5px 12px 0;
   color: var(--warning);

@@ -205,14 +205,38 @@ try {
   page.setDefaultTimeout(5000)
   const errs = []
   page.on('pageerror', (e) => errs.push('pageerror: ' + e.message))
-  await page.goto(PROBE_URL, { waitUntil: 'domcontentloaded' })
+  await page.goto(PROBE_URL, { waitUntil: 'domcontentloaded', timeout: 30000 })
   await page.waitForFunction(() => !!window.__probe, null, { timeout: 30000 })
   // 等真 loader 把探针插件装上（host 由 apply 交出来）
   await page.waitForFunction(() => !!globalThis.__hostQuote, null, { timeout: 15000 })
 
   const call = (name, payload) => page.evaluate(([n, p]) => window.__probe.command(n, p), [name, payload])
   const draft = () => page.evaluate(() => window.__probe.draft())
-  const chips = () => page.evaluate(() => window.__probe.chips())
+  const chips = () => page.evaluate(() => [...document.querySelectorAll('[data-quote-chip]')].map((n) => n.getAttribute('data-quote-chip')))
+  const chipFacts = () => page.evaluate(() => [...document.querySelectorAll('[data-quote-chip]')].map((n) => ({
+    title: n.getAttribute('data-quote-chip'),
+    hasComment: n.getAttribute('data-has-comment') === '1',
+    comment: n.querySelector('.quote-chip-comment')?.textContent ?? '',
+    label: n.innerText,
+  })))
+  const editorOpen = () => page.evaluate(() => !!document.querySelector('[data-quote-editor]'))
+  const sentTypes = () => page.evaluate(() => window.__probe.sentTypes())
+  const askBatches = () => page.evaluate(() => window.__probe.sent().filter((c) => c.type === 'ask_batch'))
+  const textOfMessage = (batch, i = 0) => {
+    const blocks = batch?.payload?.messages?.[i]?.content ?? []
+    return blocks.filter((b) => b.type === 'text').map((b) => b.content).join('\n')
+  }
+  const waitChips = (n) => page.waitForFunction((want) => document.querySelectorAll('[data-quote-chip]').length === want, n, { timeout: 3000 })
+  const waitEditorClosed = () => page.waitForFunction(() => !document.querySelector('[data-quote-editor]'), null, { timeout: 3000 })
+  const openEditor = async () => {
+    await page.click('[data-quote-chip] [data-quote-edit]')
+    await page.waitForSelector('[data-quote-editor]', { timeout: 3000 })
+  }
+  const createSession = async () => {
+    const prev = await page.evaluate(() => window.__probe.sessionId())
+    await page.evaluate(() => window.__probe.newSession())
+    await page.waitForFunction((p) => !!window.__probe.sessionId() && window.__probe.sessionId() !== p, prev, { timeout: 8000 })
+  }
 
   console.log('\nT1 host 的形状：command + onEvent，没有 events')
   const shape = await page.evaluate(() => window.__probe.hostShape())
@@ -225,74 +249,120 @@ try {
   check('草稿还是空的', (await draft()) === '', JSON.stringify(await draft()))
   check('没有 chip', (await chips()).length === 0, JSON.stringify(await chips()))
 
-  console.log('\nT3 建会话 → 引用插入草稿（末尾追加）+ 来源 chip')
+  console.log('\nT3 引用只挂来源 chip（原文不进输入框），编辑器可看原文')
   await page.evaluate(() => window.__probe.newSession())
   await page.waitForFunction(() => !!window.__probe.sessionId(), null, { timeout: 8000 })
-  // 用户先打了一半的字：引用必须**追加**，不能覆盖
   await page.click('textarea.input')
   await page.keyboard.type('我的问题：')
   const okQuote = await call('composer.quote', { text: '  选中了一段讲义  ', source: { id: 'sel-1', title: '讲义 p.12' } })
   check('回执 ok', okQuote?.ok === true, JSON.stringify(okQuote))
-  // 回执只说明「投递成功」；草稿是 React state，提交要等下一帧（这里等它真的落进 textarea，
-  // 读早了就是一条与实现无关的假红 —— 2026-11-27 实测同一条断言会偶发失败）。
-  await page.waitForFunction(() => (document.querySelector('textarea.input')?.value ?? '').includes('选中了一段讲义'), null, { timeout: 2000 }).catch(() => null)
+  await waitChips(1)
   const d1 = await draft()
-  check('文本进了草稿（trim 过）', d1.includes('选中了一段讲义'), JSON.stringify(d1))
-  check('用户已经打的字还在（追加，不覆盖）', d1.startsWith('我的问题：'), JSON.stringify(d1))
-  const c1 = await chips()
-  check('chip 出现且文案 = source.title', c1.length === 1 && c1[0] === '讲义 p.12', JSON.stringify(c1))
+  check('引用原文不再塞进输入框（只显示来源 chip）', d1 === '我的问题：' && !d1.includes('选中了一段讲义'), JSON.stringify(d1))
+  const c1 = await chipFacts()
+  check('chip 文案 = source.title', c1.length === 1 && c1[0].title === '讲义 p.12', JSON.stringify(c1))
+  check('未评论时 chip 显示「＋评论」且无评论摘要', c1[0].hasComment === false && c1[0].comment === '', JSON.stringify(c1[0]))
+  check('用户已打的字还在', d1.startsWith('我的问题：'), JSON.stringify(d1))
+
+  console.log('\nT3b 评论编辑器：看原文 → 写评论 → 保存 / Esc 放弃 / 点外部保存')
+  await openEditor()
+  const previewText = await page.locator('.quote-editor-text').innerText()
+  check('编辑器显示引用原文预览', previewText.includes('选中了一段讲义'), JSON.stringify(previewText))
+  await page.fill('[data-quote-comment-input]', '临时评论不要保存')
+  await page.keyboard.press('Escape')
+  await waitEditorClosed()
+  check('Esc 关闭编辑器', (await editorOpen()) === false)
+  check('Esc 放弃未保存的评论（chip 仍无评论）', (await chipFacts())[0].hasComment === false, JSON.stringify(await chipFacts()))
+  await openEditor()
+  await page.fill('[data-quote-comment-input]', '把这段写短一点')
+  await page.click('[data-quote-comment-save]')
+  await waitEditorClosed()
+  const c2 = await chipFacts()
+  check('保存后 chip 带评论摘要（data-has-comment + 文案）',
+    c2[0].hasComment === true && c2[0].comment.includes('把这段写短一点'), JSON.stringify(c2))
+  await openEditor()
+  const savedComment = await page.inputValue('[data-quote-comment-input]')
+  check('再次打开编辑器回显已保存的评论', savedComment === '把这段写短一点', JSON.stringify(savedComment))
+  await page.click('[data-quote-comment-cancel]')
+  await waitEditorClosed()
+  check('取消不丢已保存的评论', (await chipFacts())[0].hasComment === true)
 
   console.log('\nT4 绝不自动发送（D7）')
-  check('没有任何 ask_batch 发出去', !(await page.evaluate(() => window.__probe.sentTypes())).includes('ask_batch'),
-    JSON.stringify(await page.evaluate(() => window.__probe.sentTypes())))
+  check('没有任何 ask_batch 发出去', !(await sentTypes()).includes('ask_batch'), JSON.stringify(await sentTypes()))
   check('会话里没有多出轮次', (await page.evaluate(() => window.__probe.turns())) === 0, String(await page.evaluate(() => window.__probe.turns())))
-  check('输入框里还是有内容（不是被发送清空）', (await draft()).includes('选中了一段讲义'))
+  check('输入框里仍有内容（不是被发送清空）', (await draft()) === '我的问题：')
 
-  console.log('\nT5 同一动作重复投递 → 只插一次（文本一次、chip 一枚）')
+  console.log('\nT5 重复投递 / 同文不同来源 → 同一段文本只挂一枚 chip（不重复发送）')
   const again = await call('composer.quote', { text: '选中了一段讲义', source: { id: 'sel-1', title: '讲义 p.12' } })
   check('重复投递仍回 ok（幂等，不是错误）', again?.ok === true, JSON.stringify(again))
-  const d2 = await draft()
-  check('文本只出现一次', d2.split('选中了一段讲义').length - 1 === 1, JSON.stringify(d2))
   check('chip 仍是一枚', (await chips()).length === 1, JSON.stringify(await chips()))
-  // 另一个来源的同一段文本：允许（不同 chip，文本已存在所以不再追加）
   const other = await call('composer.quote', { text: '选中了一段讲义', source: { id: 'sel-2', title: '另一份讲义' } })
   check('换来源仍 ok', other?.ok === true, JSON.stringify(other))
-  check('文本依旧只有一份', (await draft()).split('选中了一段讲义').length - 1 === 1, JSON.stringify(await draft()))
-  check('chip 变成两枚（来源不同）', (await chips()).length === 2, JSON.stringify(await chips()))
+  check('同文不同来源仍只一枚 chip（引用正文只发一遍）', (await chips()).length === 1, JSON.stringify(await chips()))
+  check('已有 chip 的评论保留', (await chipFacts())[0].comment.includes('把这段写短一点'), JSON.stringify(await chipFacts()))
 
-  console.log('\nT6 chip 可删，且删 chip 不动正文')
-  const removed = await page.evaluate(() => window.__probe.removeChip())
-  check('点到了 ×', removed === true)
-  check('少了一枚 chip', (await chips()).length === 1, JSON.stringify(await chips()))
-  check('正文一个字都没少', (await draft()).includes('选中了一段讲义'), JSON.stringify(await draft()))
+  console.log('\nT6 移除 chip 不动正文；点编辑器外部 = 保存并关闭')
+  await page.click('[data-quote-chip] .attach-x')
+  await waitChips(0)
+  check('× 移除引用 chip', (await chips()).length === 0, JSON.stringify(await chips()))
+  check('正文一个字都没少', (await draft()) === '我的问题：', JSON.stringify(await draft()))
+  const readd = await call('composer.quote', { text: '选中了一段讲义', source: { id: 'sel-1', title: '讲义 p.12' } })
+  check('重新引用 ok', readd?.ok === true, JSON.stringify(readd))
+  await waitChips(1)
+  check('重新引用后评论为空（新的一枚 chip）', (await chipFacts())[0].hasComment === false, JSON.stringify(await chipFacts()))
+  await openEditor()
+  await page.fill('[data-quote-comment-input]', '改短一点')
+  await page.click('textarea.input')
+  await waitEditorClosed()
+  const c3 = await chipFacts()
+  check('点编辑器外部 → 编辑器关闭并保存评论', c3[0].hasComment === true && c3[0].comment.includes('改短一点'), JSON.stringify(c3))
 
   console.log('\nT7 拒绝：空文本 / 超 8 KiB / 非字符串')
   check('空文本 → invalid_input', (await call('composer.quote', { text: '   ' }))?.reason === 'invalid_input')
   check('缺 text → invalid_input', (await call('composer.quote', {}))?.reason === 'invalid_input')
   check('数字 text → invalid_input', (await call('composer.quote', { text: 42 }))?.reason === 'invalid_input')
   check('8 KiB+1 → invalid_input', (await call('composer.quote', { text: 'x'.repeat(8193) }))?.reason === 'invalid_input')
-  const draftAfterRejects = await draft()
-  check('拒绝没有改动草稿', draftAfterRejects.includes('选中了一段讲义') && draftAfterRejects.length < 8193, String(draftAfterRejects.length))
+  check('拒绝没有改动草稿 / chip', (await draft()) === '我的问题：' && (await chips()).length === 1)
 
-  console.log('\nT8 换会话：引用进的是**当前**草稿（不串台，切回来原样还在）')
+  console.log('\nT8 换会话：引用属于那份草稿（不串台，切回来连同评论原样还在）')
   const firstId = await page.evaluate(() => window.__probe.sessionId())
-  const firstDraft = await draft()
-  await page.evaluate(() => window.__probe.newSession())
-  await page.waitForFunction((prev) => !!window.__probe.sessionId() && window.__probe.sessionId() !== prev, firstId, { timeout: 8000 }).catch(() => {})
+  await createSession()
   const second = await call('composer.quote', { text: '第二个会话的引用', source: { id: 'sel-9', title: '另一课' } })
   check('第二个会话回执 ok', second?.ok === true, JSON.stringify(second))
-  const d3 = await draft()
-  check('新草稿只有新引用', d3.includes('第二个会话的引用') && !d3.includes('选中了一段讲义'), JSON.stringify(d3))
-  check('新会话的 chip 只有一枚', (await chips()).length === 1, JSON.stringify(await chips()))
-  // 切回第一个会话 → 那份草稿与它的 chip 原样还在（引用属于那份草稿）
+  await waitChips(1)
+  check('新会话的草稿为空（引用正文不落输入框）', (await draft()) === '', JSON.stringify(await draft()))
+  check('新会话 chip 只有一枚且是新课的', (await chips())[0] === '另一课', JSON.stringify(await chips()))
   await page.evaluate((id) => window.__probe.store.getState().setActiveSession(id), firstId)
-  await page.waitForFunction((id) => window.__probe.sessionId() === id, firstId, { timeout: 5000 }).catch(() => {})
-  const back = await draft()
-  check('切回来的草稿 = 第一个会话那份', back === firstDraft, JSON.stringify(back))
-  check('切回来的 chip 也回来了', (await chips()).length === 1, JSON.stringify(await chips()))
+  await page.waitForFunction((id) => window.__probe.sessionId() === id, firstId, { timeout: 5000 })
+  await waitChips(1)
+  const backChip = await chipFacts()
+  check('切回来草稿 = 第一个会话那份', (await draft()) === '我的问题：', JSON.stringify(await draft()))
+  check('切回来的 chip + 评论也回来了', backChip[0].title === '讲义 p.12' && backChip[0].comment.includes('改短一点'), JSON.stringify(backChip))
 
-  console.log('\nT10 会话正文选中文本 → 右键：复制 / 引用到会话')
-  // 会话正文由本文档注入一段带作用域标记的文本（真 Narrative 的根节点同样带 data-quote-scope）。
+  console.log('\nT9 发送：引用 + 评论拼进消息正文，chip 清空；↑ 历史能回填引用与评论')
+  const beforeSend = (await askBatches()).length
+  await page.click('.send-btn')
+  await page.waitForFunction((n) => window.__probe.sent().filter((c) => c.type === 'ask_batch').length > n, beforeSend, { timeout: 5000 })
+  const batches = await askBatches()
+  const sentText = textOfMessage(batches[batches.length - 1])
+  check('ask_batch 文本以 <quote source="讲义 p.12"> 开头',
+    sentText.startsWith('<quote source="讲义 p.12">\n选中了一段讲义\n</quote>\n<comment>\n改短一点\n</comment>'), JSON.stringify(sentText))
+  check('用户正文在引用块之后（空一行）', sentText.endsWith('\n\n我的问题：'), JSON.stringify(sentText))
+  await waitChips(0)
+  check('发送后引用 chip 清空', (await chips()).length === 0, JSON.stringify(await chips()))
+  check('发送后草稿清空', (await draft()) === '', JSON.stringify(await draft()))
+  check('发送后编辑器关闭', (await editorOpen()) === false)
+
+  // ↑ 历史：刚发的这条带引用 + 评论，必须原样回填（引用正文不在 text 里，靠 quotes 快照）
+  await page.click('textarea.input')
+  await page.keyboard.press('ArrowUp')
+  await waitChips(1)
+  const histChip = await chipFacts()
+  check('↑ 回填正文', (await draft()) === '我的问题：', JSON.stringify(await draft()))
+  check('↑ 回填引用 chip 与评论', histChip[0].title === '讲义 p.12' && histChip[0].comment.includes('改短一点'), JSON.stringify(histChip))
+
+  console.log('\nT10 会话正文选中文本 → 右键：复制 / 引用到会话（+ 评论随消息发送）')
+  await createSession()
   await page.evaluate(() => {
     const d = document.createElement('div')
     d.id = 'probe-scope'
@@ -303,16 +373,15 @@ try {
   })
   const selectIn = async (sel) => {
     await page.evaluate((q) => {
-    const el = document.querySelector(q)
-    const range = document.createRange()
-    range.selectNodeContents(el)
-    const s = window.getSelection()
-    s.removeAllRanges()
-    s.addRange(range)
-    const r = el.getBoundingClientRect()
-    el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 6, clientY: r.top + 6 }))
-  }, sel)
-    // React 的 setState 在事件处理里是异步提交的：等菜单真的挂上再断言。
+      const el = document.querySelector(q)
+      const range = document.createRange()
+      range.selectNodeContents(el)
+      const s = window.getSelection()
+      s.removeAllRanges()
+      s.addRange(range)
+      const r = el.getBoundingClientRect()
+      el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 6, clientY: r.top + 6 }))
+    }, sel)
     await page.waitForSelector('[data-selection-menu]', { timeout: 2000 }).catch(() => null)
     return page.evaluate(() => !!document.querySelector('[data-selection-menu]'))
   }
@@ -323,11 +392,23 @@ try {
     (await page.evaluate(() => document.querySelectorAll('[data-selection-menu] .ctx-item').length)) === 2)
   await clearSel()
   await page.click('[data-sel-quote]')
-  await page.waitForTimeout(50)
-  const quotedDraft = await draft()
-  check('「引用到会话」进了草稿', quotedDraft.includes('这是会话正文里的选中文本'), JSON.stringify(quotedDraft))
-  check('引用带来源 chip', (await chips()).includes('对话选中'), JSON.stringify(await chips()))
+  await waitChips(1)
+  check('「引用到会话」只挂来源 chip（原文不进输入框）', (await draft()) === '', JSON.stringify(await draft()))
+  check('引用带来源 chip = 对话选中', (await chips())[0] === '对话选中', JSON.stringify(await chips()))
   check('引用后菜单关闭', !(await page.evaluate(() => !!document.querySelector('[data-selection-menu]'))))
+  await openEditor()
+  await page.fill('[data-quote-comment-input]', '这里语气太硬，改柔一点')
+  await page.click('[data-quote-comment-save]')
+  await waitEditorClosed()
+  const beforeSelSend = (await askBatches()).length
+  await page.click('.send-btn')
+  await page.waitForFunction((n) => window.__probe.sent().filter((c) => c.type === 'ask_batch').length > n, beforeSelSend, { timeout: 5000 })
+  const selBatch = (await askBatches()).slice(-1)[0]
+  const selText = textOfMessage(selBatch)
+  check('选中引用 + 评论随消息发送',
+    selText === '<quote source="对话选中">\n这是会话正文里的选中文本\n</quote>\n<comment>\n这里语气太硬，改柔一点\n</comment>', JSON.stringify(selText))
+  await waitChips(0)
+  check('选中引用发送后 chip 清空', (await chips()).length === 0)
 
   // 复制保留 Markdown：正文里一段**加粗** + 列表，复制出来的 text/plain 必须还是 Markdown，
   // 而不是浏览器那种扁平文字（用户报障的正是「加粗/列表/代码围栏全丢了」）。
@@ -376,7 +457,66 @@ try {
   })
   check('输入框里右键 → 不接管', inInput === false)
 
-  console.log('\nT9 全程零 pageerror')
+  console.log('\nT11 图片压缩黄色提示：发送后必须消失（2027-01 报障）')
+  await createSession()
+  // 当前模型要有图片输入能力（隐藏的 <input type=file> 才会渲染）
+  await page.evaluate(() => {
+    const st = window.__probe.store.getState()
+    const prov = st.settings.provider.active
+    const model = st.model
+    const cfg = st.settings.provider[prov]
+    window.__probe.store.setState({
+      settings: {
+        ...st.settings,
+        provider: {
+          ...st.settings.provider,
+          [prov]: { ...cfg, input_types: { ...(cfg.input_types ?? {}), [model]: ['text', 'image'] } },
+        },
+      },
+    })
+  })
+  await page.waitForSelector('input[type=file]', { state: 'attached', timeout: 3000 })
+  const bigUrl = await page.evaluate(() => {
+    const c = document.createElement('canvas')
+    c.width = 1300
+    c.height = 1300
+    const ctx = c.getContext('2d')
+    const img = ctx.createImageData(c.width, c.height)
+    let x = 2463534242
+    const next = () => {
+      x ^= x << 13
+      x >>>= 0
+      x ^= x >>> 17
+      x ^= x << 5
+      x >>>= 0
+      return x
+    }
+    for (let i = 0; i < img.data.length; i += 4) {
+      img.data[i] = next() >>> 24
+      img.data[i + 1] = next() >>> 24
+      img.data[i + 2] = next() >>> 24
+      img.data[i + 3] = 255
+    }
+    ctx.putImageData(img, 0, 0)
+    return c.toDataURL('image/png')
+  })
+  check('测试图确实超过附件压缩阈值（>3MiB data URL）', bigUrl.length > 3 * 1024 * 1024, String(bigUrl.length))
+  await page.locator('input[type=file]').setInputFiles({ name: 'big-noise.png', mimeType: 'image/png', buffer: Buffer.from(bigUrl.split(',')[1], 'base64') })
+  await page.waitForFunction(() => document.querySelectorAll('.cy-im').length === 1, null, { timeout: 15000 })
+  const noticeText = await page.evaluate(() => document.querySelector('.attach-notice')?.textContent ?? '')
+  check('压缩后出现黄色提示', /压缩|compress/i.test(noticeText), JSON.stringify(noticeText))
+  check('图片附件缩略图在', (await page.evaluate(() => document.querySelectorAll('.cy-im').length)) === 1)
+  const beforeImgSend = (await askBatches()).length
+  await page.click('.send-btn')
+  await page.waitForFunction((n) => window.__probe.sent().filter((c) => c.type === 'ask_batch').length > n, beforeImgSend, { timeout: 8000 })
+  const imgBatch = (await askBatches()).slice(-1)[0]
+  const imgBlocks = imgBatch?.payload?.messages?.[0]?.content ?? []
+  check('ask_batch 带上了图片块', imgBlocks.some((b) => b.type === 'image'), JSON.stringify(imgBlocks.map((b) => b.type)))
+  await page.waitForFunction(() => !document.querySelector('.attach-notice'), null, { timeout: 3000 }).catch(() => null)
+  check('发送后黄色提示消失', (await page.evaluate(() => !document.querySelector('.attach-notice') && !document.querySelector('.attach-notice')?.textContent)))
+  check('发送后图片附件清空', (await page.evaluate(() => document.querySelectorAll('.cy-im').length)) === 0)
+
+  console.log('\nT12 全程零 pageerror')
   check('pageerror = 0', errs.length === 0, errs.slice(0, 3).join(' | '))
 
   await browser.close()

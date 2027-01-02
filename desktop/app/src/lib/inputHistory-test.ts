@@ -92,6 +92,46 @@ test('条目快照：文本、文档引用、图片指纹同时保留；同文�
   assert.deepEqual(again.at(-1)?.images, imageFingerprints([img1]), '附件指纹随条目保留')
 })
 
+test('条目快照：引用 + 评论随条目持久化，评论不同是两条', () => {
+  const q1 = { title: '对话选中', text: '原文段落', comment: '改短一点' }
+  const q2 = { title: '对话选中', text: '原文段落', comment: '换个说法' }
+  const a: InputHistoryItem = { text: '请按评论修改', quotes: [q1] }
+  const b: InputHistoryItem = { text: '请按评论修改', quotes: [q2] }
+  assert.notEqual(itemKey(a), itemKey(b), '评论不同 → 不同条目')
+
+  const kv = memStorage()
+  const store = new InputHistoryStore(kv)
+  store.add('s', a, 1000)
+  assert.deepEqual(store.get('s'), [{ text: '请按评论修改', at: 1000, quotes: [q1] }], '引用与评论原样读回')
+
+  // 只有引用、没有正文的条目也要保留（引用正文就是内容）
+  store.add('s', { text: '', quotes: [{ title: '终端', text: 'ls 输出' }] }, 1001)
+  assert.deepEqual(store.get('s')[1], { text: '', at: 1001, quotes: [{ title: '终端', text: 'ls 输出' }] })
+
+  // 非法引用被丢弃（空 text / 错类型），不整条拒收已有内容
+  const parsed = parseInputHistory(JSON.stringify({
+    v: 2,
+    scopes: {
+      a: {
+        t: 1,
+        items: [{
+          text: '正文',
+          quotes: [
+            { title: 'x', text: '好' },
+            { title: 'x', text: '   ' },
+            { title: 1, text: '坏' },
+            { title: 'y', text: '有评论', comment: ' 评论 ' },
+          ],
+        }],
+      },
+    },
+  }))
+  assert.deepEqual(parsed.scopes.a.items, [{
+    text: '正文',
+    quotes: [{ title: 'x', text: '好' }, { title: 'y', text: '有评论', comment: '评论' }],
+  }], '只保留合法引用并 trim 评论')
+})
+
 test('图片指纹：按图片块提取、忽略文本块；字节不写进持久化条目', () => {
   const huge = `data:image/jpeg;base64,${'Z'.repeat(30_000)}`
   const fps = imageFingerprints([

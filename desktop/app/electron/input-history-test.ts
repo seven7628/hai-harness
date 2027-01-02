@@ -97,6 +97,30 @@ test('删除：会话只清自己 + 子智能体；工作区清整棵', () => {
   assert.equal(Object.keys(afterWs.scopes).length, 0, '工作区整棵清空')
 })
 
+test('引用 + 评论：文件往返保留，非法引用被丢弃', () => {
+  const dir = tempDir()
+  try {
+    const file = inputHistoryFilePath(dir)
+    const next = setInputHistory(emptyInputHistoryFile(), 'ws\u0000s1', [
+      { text: '请按评论改', at: 1000, quotes: [{ title: '对话选中', text: '原文', comment: '改短' }] },
+      { text: '', at: 1001, quotes: [{ title: '终端', text: 'ls 输出' }] },
+    ])
+    writeInputHistoryFile(file, next)
+    const got = readInputHistoryFile(file)
+    assert.deepEqual(getInputHistory(got, 'ws\u0000s1'), [
+      { text: '请按评论改', at: 1000, quotes: [{ title: '对话选中', text: '原文', comment: '改短' }] },
+      { text: '', at: 1001, quotes: [{ title: '终端', text: 'ls 输出' }] },
+    ], '引用/评论往返一致（含只有引用的条目）')
+    const parsed = parseInputHistoryFile(JSON.stringify({
+      v: 1,
+      scopes: { s: { t: 1, items: [{ text: 'x', quotes: [{ title: 'a', text: 'b' }, { title: 'a', text: '  ' }, { text: 'no title' }] }] } },
+    }))
+    assert.deepEqual(getInputHistory(parsed, 's'), [{ text: 'x', quotes: [{ title: 'a', text: 'b' }] }], '非法引用丢弃')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('坏文件：解析为空、不抛；IPC set 覆盖成合法文件', () => {
   const dir = tempDir()
   try {

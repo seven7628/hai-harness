@@ -155,6 +155,7 @@ export interface InputHistoryWireItem {
   at?: number
   refs?: { path: string; name: string; size: number }[]
   images?: { mime: string; len: number; hash: string }[]
+  quotes?: { title: string; text: string; comment?: string }[]
 }
 
 // —— L0（D6）：一次性交接 ——

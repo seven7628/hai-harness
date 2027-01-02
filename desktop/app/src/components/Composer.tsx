@@ -5,13 +5,13 @@ import { ctxEstimatedOf, ctxTokensOf, ctxWindowOf } from '../lib/ctxScope'
 import { fmtDuration } from '../lib/duration'
 import { useNow } from '../lib/useNow'
 import { useAppStore, modelWindowOf, QUEUE_CAP, queuedText, queuedHasAttach, modelSupportsImage, inputTypesForProvider, BUILTIN_SLASH, mainRunActive, isSubAgentRun, agentQueueKey, widgetDraftKey } from '../store/useAppStore'
-import type { QueuedContent } from '../store/useAppStore'
+import type { QueuedContent, QueuedInput } from '../store/useAppStore'
 import { encodeWidgetAction } from '../lib/widgetSpec'
 import { WidgetActionStrip } from './WidgetActionStrip'
 import { agentRunStateFromView } from '../lib/agentTree'
 import type { ViewAgentBlock, ViewRunNode } from '../lib/agentTree'
 import { useScopedCompression } from './sessionScope'
-import { SendIcon, StopIcon, ChevronDown, ChevronLeft, ChevronRight, ImageIcon, AccessIcon, EffortIcon, TierIcon, Sparkles, MicIcon, PaperclipIcon, FileIcon, LayersIcon, PlugIcon } from './icons'
+import { SendIcon, StopIcon, ChevronDown, ChevronLeft, ChevronRight, ImageIcon, AccessIcon, EffortIcon, TierIcon, Sparkles, MicIcon, PaperclipIcon, FileIcon, LayersIcon, PlugIcon, QuoteIcon } from './icons'
 import { CtxRing, fmtTokens, ChipMenu } from './ui'
 import { AgentPickerChip } from './AgentPickerChip'
 import { AgentGlyph } from './agents/AgentGlyph'
@@ -53,6 +53,10 @@ import {
   acceptImages, dataUrlBytes, fmtBytes,
   MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_DATA_URL_BYTES,
 } from '../lib/imageAttach'
+import {
+  composeUserMessage, messagePreview, parseMessageQuotes, quotesSignature,
+  type MessageQuote,
+} from '../lib/userQuote'
 
 const EFFORTS = [
   { key: 'none', label: 'None' },
@@ -83,18 +87,24 @@ const MAX_DOC_REFS = 10
 const HISTORY_IMAGE_CACHE_CHARS = 32 * 1024 * 1024
 /** 无附件时的稳定空数组：避免 `?? []` 每次渲染都产生新引用，把历史签名 effect 变成每帧跑。 */
 const NO_ATTACHMENTS: QueuedContent[] = []
-/** 进入历史前的完整草稿：正文 + 文档引用 chips + 图片原图（↓ 越过最新 / Esc 时原样恢复）。 */
-type HistoryDraft = { text: string; refs: DocRef[]; attachments: QueuedContent[] }
+/** 进入历史前的完整草稿：正文 + 文档引用 chips + 图片原图 + 引用/评论（↓ 越过最新 / Esc 时原样恢复）。 */
+type HistoryDraft = { text: string; refs: DocRef[]; attachments: QueuedContent[]; quotes: DraftQuote[] }
 /** 回填后的状态签名：用于区分「历史回填触发的渲染」与「用户真的改了输入」。 */
-type HistoryShown = { text: string; refsKey: string; imagesKey: string }
+type HistoryShown = { text: string; refsKey: string; imagesKey: string; quotesKey: string }
 /**
- * 插件面板引用进来的一段文本（`composer.quote`，09-agent-bridge §6.2 / D7）。
+ * 一条引用（来源 + 原文 + 可选的用户评论）。
  *
+ * 输入框里**只显示来源 chip**，原文不再塞进 textarea（用户 2027-01 决策：标签更清楚；
+ * 正文发送时由 lib/userQuote 拼回消息前缀，照样发给 Agent / 落进事件日志）。
  * key = `来源 id ␀ 文本`：同一来源的同一段文本**只挂一个 chip**（连点/面板重挂载的重复
  * 投递在这里被吃掉）。chips 按 draftKey 存 —— 引用属于那份草稿，切会话不应该跟着漂。
  */
-type DraftQuote = { key: string; title: string; text: string }
+type DraftQuote = { key: string; title: string; text: string; comment?: string }
 const NO_QUOTES: DraftQuote[] = []
+/** 引用 chip 的稳定 key（同一来源 + 同一段文本只挂一枚）。 */
+function draftQuoteKey(sourceId: string, text: string): string {
+  return `${sourceId}\u0000${text}`
+}
 /** 「添加文件」/拖拽目标的类型过滤（引用不复制，所以放宽到常用文档而非全类型）。 */
 const DOC_ACCEPT = 'image/*,.pdf,.docx,.xlsx,.xlsm,.xls,.pptx,.csv,.html,.htm,.txt,.md,.json'
 /** DOC_ACCEPT 的扩展名部分（原生对话框 filters 用；不带 * 与点）。 */
@@ -291,6 +301,24 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   const hasUnpushed = pendingQueue.some((q) => !q.pushed)
   const [editingId, setEditingId] = useState<number | null>(null) // 正在编辑的暂存队列项 id
   const [editText, setEditText] = useState('')
+  // 暂存队列编辑：队列项正文里带着 <quote>/<comment> 块（发送时拼的），编辑时只让用户改
+  // 自己打的正文，保存时再把原引用块拼回去 —— 否则 editText 里全是标签、一保存引用就没了。
+  const editQuotesRef = useRef<MessageQuote[]>([])
+  const startPendingEdit = (q: QueuedInput) => {
+    const parsed = parseMessageQuotes(queuedText(q))
+    editQuotesRef.current = parsed.quotes
+    setEditingId(q.id)
+    setEditText(parsed.rest)
+  }
+  const commitPendingEdit = (id: number) => {
+    updatePending(id, composeUserMessage(editQuotesRef.current, editText))
+    editQuotesRef.current = []
+    setEditingId(null)
+  }
+  const cancelPendingEdit = () => {
+    editQuotesRef.current = []
+    setEditingId(null)
+  }
   const skills = useAppStore((s) => s.skills)
   // 灯箱：图片附件的放大视图（设计 .cy-lb）。null = 关。
   const [zoom, setZoom] = useState<number | null>(null)
@@ -363,9 +391,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   // 回车永远走 submit()（入暂存队列，不中断）；Abort 只经「草稿为空时的停止按钮」。
   // 停止态按**当前作用域**：看子会话时只停子智能体（interrupt_task），
   // 草稿为空才显示停止；同步子智能体没有 task_id → 不提供停止，绝不停主会话。
-  const stopping = focused
-    ? (focusedRunning && !text.trim() && attachments.length === 0) || (compressing && Boolean(focusedTaskId))
-    : (runActive && !text.trim() && attachments.length === 0) || compressing
+  // 草稿 = 正文 / 图片 / 文档引用 / 引用 的判据在 docRefs 声明之后（见下方 hasDraft/stopping）。
   const stopCurrent = () => {
     if (focused) {
       if (focusedTaskId) interruptTask(focusedTaskId)
@@ -382,12 +408,22 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     })
   }
   const [attachmentNotice, setAttachmentNotice] = useState('')
+  // 引用评论编辑器：正在编辑哪枚引用 + 未保存的评论草稿。null = 关闭。
+  const [quoteEditor, setQuoteEditor] = useState<{ key: string; comment: string } | null>(null)
+  const quoteEditorRef = useRef<HTMLDivElement>(null)
+  const quoteCommentRef = useRef<HTMLTextAreaElement>(null)
   // 外部智能体提交失败的就地提示（未就绪/无会话/桥拒绝）—— 不清空输入，也不改道 HAI。
   const [agentNotice, setAgentNotice] = useState('')
   const [attachmentBusy, setAttachmentBusy] = useState(false) // 图片压缩中（大图降采样耗时）
   // 文档引用（本地文件路径 → @引用，不复制内容）：与图片 attachments 并列。
   // 不复用 QueuedContent（它直接对齐服务端 core.Content，加新 type 会动协议层）。
   const [docRefs, setDocRefs] = useState<DocRef[]>([])
+  // 草稿 = 正文 / 图片 / 文档引用 / 引用（引用只显示 chip、正文框可以是空的 —— 只按
+  // text 判会把「只有引用 chip」的草稿当成空草稿，发送钮变停止钮、点一下把正在跑的一轮停掉）。
+  const hasDraft = text.trim().length > 0 || attachments.length > 0 || docRefs.length > 0 || quotes.length > 0
+  const stopping = focused
+    ? (focusedRunning && !hasDraft) || (compressing && Boolean(focusedTaskId))
+    : (runActive && !hasDraft) || compressing
   const [expanding, setExpanding] = useState(false)
   const [confirmCompact, setConfirmCompact] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -833,25 +869,25 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   //（直接在 effect 里捕获会写进挂载那一刻的草稿，切会话后串台）。
   const quoteRef = useRef<(data: unknown) => void>(() => {})
   quoteRef.current = (data: unknown) => {
-    const d = (data && typeof data === 'object' ? data : {}) as { text?: unknown; source?: { id?: string; title?: string } }
+    const d = (data && typeof data === 'object' ? data : {}) as { text?: unknown; comment?: unknown; source?: { id?: string; title?: string } }
     const body = typeof d.text === 'string' ? d.text.trim() : ''
     if (!body) return
     const src = d.source
-    const title = src && typeof src.title === 'string' && src.title ? src.title : t('composer.quote.source')
-    const key = `${src?.id ?? ''}\u0000${body}`
-    // 去重（与 receiveWidgetReply 同一条思路）：同一来源的同一段文本已经在草稿里/已有 chip
-    // ⇒ 这次投递是重复动作（连点 / 面板重挂载），什么都不做。
-    if (text.includes(body)) {
-      setDraftQuotes((all) => (all[draftKey] ?? NO_QUOTES).some((q) => q.key === key)
-        ? all
-        : { ...all, [draftKey]: [...(all[draftKey] ?? NO_QUOTES), { key, title, text: body }] })
-      return
-    }
-    // 追加到末尾（与 widgetReply 同一条语义：绝不覆盖用户已经打了一半的字）。
-    setText((prev) => prev.includes(body) ? prev : prev + (prev && !/\s$/.test(prev) ? '\n\n' : '') + body)
-    setDraftQuotes((all) => (all[draftKey] ?? NO_QUOTES).some((q) => q.key === key)
-      ? all
-      : { ...all, [draftKey]: [...(all[draftKey] ?? NO_QUOTES), { key, title, text: body }] })
+    const title = (src && typeof src.title === 'string' && src.title ? src.title : t('composer.quote.source'))
+      .replace(/\s+/g, ' ').trim().slice(0, 200) || t('composer.quote.source')
+    const comment = typeof d.comment === 'string' ? d.comment.trim() : ''
+    const key = draftQuoteKey(src && typeof src.id === 'string' ? src.id : '', body)
+    // 去重（与 receiveWidgetReply 同一条思路）：同一来源的同一段文本已经有 chip ⇒ 这次投递是
+    // 重复动作（连点 / 面板重挂载），什么都不做。
+    // 只挂来源 chip、**不把原文塞进输入框**（用户 2027-01 决策：标签清楚，正文发送时由
+    // lib/userQuote 拼回消息）；焦点回输入框 —— 下一步是写自己的话，或点 chip 补评论。
+    setDraftQuotes((all) => {
+      const cur = all[draftKey] ?? NO_QUOTES
+      // 同一段文本只挂一枚 chip（不管来源 id 是否相同）：引用正文在 chip 里，两枚同文 chip
+      // = 同一段话被发两遍。已有那枚的评论原样保留。
+      if (cur.some((q) => q.key === key || q.text === body)) return all
+      return { ...all, [draftKey]: [...cur, { key, title, text: body, ...(comment ? { comment } : {}) }] }
+    })
     requestAnimationFrame(() => {
       const el = textareaRef.current
       if (!el) return
@@ -861,11 +897,97 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
   }
   useEffect(() => subscribeUI('composer_quote', (data) => quoteRef.current(data)), [])
 
+  // 引用评论：点 chip 打开编辑器（看原文 + 写评论 + 保存）；保存进草稿里的引用对象，
+  // 发送时随引用一起进消息正文（<comment> 块），回显由 UserBlock 解析还原。
+  const openQuoteEditor = (q: DraftQuote) => {
+    if (quoteEditor?.key === q.key) {
+      quoteCommentRef.current?.focus()
+      return
+    }
+    setQuoteEditor({ key: q.key, comment: q.comment ?? '' })
+  }
+  const saveQuoteComment = () => {
+    if (!quoteEditor) return
+    const key = quoteEditor.key
+    const comment = quoteEditor.comment.trim()
+    setDraftQuotes((all) => ({
+      ...all,
+      [draftKey]: (all[draftKey] ?? NO_QUOTES).map((q) => {
+        if (q.key !== key) return q
+        if (!comment) {
+          const next: DraftQuote = { key: q.key, title: q.title, text: q.text }
+          return next
+        }
+        return { ...q, comment }
+      }),
+    }))
+    setQuoteEditor(null)
+    focusComposerIfClosed()
+  }
+  const quoteSaveRef = useRef<() => void>(() => {})
+  quoteSaveRef.current = saveQuoteComment
+  // 编辑器是否开着（保存/关闭后下一帧要不要把焦点还给主输入框）。
+  // 点另一枚 chip 时会先「保存上一条」再「打开下一条」—— 那一下不能把焦点从新编辑器的
+  // 评论框抢回主输入框：只有这一刻没人开着编辑器才回焦。
+  const quoteEditorOpenRef = useRef(false)
+  quoteEditorOpenRef.current = quoteEditor != null
+  const focusComposerIfClosed = () => {
+    requestAnimationFrame(() => {
+      if (quoteEditorOpenRef.current) return
+      textareaRef.current?.focus()
+    })
+  }
+  const removeDraftQuote = (key: string) => {
+    setDraftQuotes((all) => ({ ...all, [draftKey]: (all[draftKey] ?? NO_QUOTES).filter((x) => x.key !== key) }))
+    setQuoteEditor((cur) => (cur?.key === key ? null : cur))
+  }
+  const clearDraftQuotes = () => {
+    setDraftQuotes((all) => {
+      if (!all[draftKey]?.length) return all
+      return { ...all, [draftKey]: [] }
+    })
+    setQuoteEditor(null)
+  }
+  // 打开编辑器时把焦点放到评论框末尾。
+  useEffect(() => {
+    if (!quoteEditor) return
+    const el = quoteCommentRef.current
+    if (!el) return
+    el.focus()
+    el.setSelectionRange(el.value.length, el.value.length)
+    // 只在切换编辑对象/首次打开时抢焦点；每次输入都重设光标会打断编辑。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [quoteEditor?.key])
+  // 点编辑器外部 = 保存并关闭：评论是用户打的字，不能因为顺手点了输入框就丢；
+  // Esc /「取消」才是明确放弃。点**正在编辑的这枚**引用 chip 不算外部（chip 自己保持编辑态，
+  // 评论草稿不重设）；点另一枚 chip 先保存这一条，再由它的 onClick 切过去。
+  useEffect(() => {
+    if (!quoteEditor) return
+    const onDown = (e: MouseEvent) => {
+      const target = e.target
+      if (!(target instanceof Node)) return
+      if (quoteEditorRef.current?.contains(target)) return
+      const chip = target instanceof Element ? target.closest('[data-quote-chip]') : null
+      if (chip && chip.getAttribute('data-quote-key') === quoteEditor.key) return
+      quoteSaveRef.current()
+    }
+    document.addEventListener('mousedown', onDown, true)
+    return () => document.removeEventListener('mousedown', onDown, true)
+    // 只在切换编辑对象时重装监听（评论输入触发的 quoteEditor 变化不该反复重装；
+    // 保存动作经 quoteSaveRef 取最新闭包）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [quoteEditor?.key])
+  // 引用被移除（× / 发送清空 / 切草稿）后编辑器不再有对象 → 关掉，避免挂着已删引用的编辑器。
+  useEffect(() => {
+    if (quoteEditor && !quotes.some((q) => q.key === quoteEditor.key)) setQuoteEditor(null)
+  }, [quoteEditor, quotes])
+
   useEffect(() => {
     // 会话切换时关闭只对原草稿有意义的临时面板；草稿正文和附件由 draftKey 自动恢复。
     setCmdMenu(false)
     setAtOpen(false)
     setAttachmentNotice('')
+    setQuoteEditor(null)
   }, [draftKey])  // 历史作用域切换（切会话 / 从主会话点进子智能体）→ 立刻退出历史浏览：
   // 否则继续按 ↑ 会把主会话的历史条目插进子智能体的输入框（作用域串台）。
   useEffect(() => {
@@ -911,9 +1033,10 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     if (!cur) return
     const refsKey = JSON.stringify(docRefs)
     const imagesKey = imageKey(imageFingerprints(attachments))
-    if (text === cur.shown.text && refsKey === cur.shown.refsKey && imagesKey === cur.shown.imagesKey) return
+    if (text === cur.shown.text && refsKey === cur.shown.refsKey && imagesKey === cur.shown.imagesKey
+      && quotesSignature(quotes) === cur.shown.quotesKey) return
     histNavRef.current = null
-  }, [text, docRefs, attachments])
+  }, [text, docRefs, attachments, quotes])
 
   useEffect(() => {
     if (!menu) return
@@ -1284,12 +1407,15 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     text,
     refs: [...docRefs],
     attachments: [...attachments],
+    quotes: [...quotes],
   })
 
   const restoreHistoryDraft = (draft: HistoryDraft) => {
     setText(draft.text)
     setDocRefs([...draft.refs])
     setAttachments([...draft.attachments])
+    setDraftQuotes((all) => ({ ...all, [draftKey]: [...draft.quotes] }))
+    setQuoteEditor(null)
     setAttachmentNotice('')
   }
 
@@ -1300,6 +1426,17 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     setDocRefs(refs)
     const images = resolveHistoryImages(item.images) ?? []
     setAttachments(images)
+    // 引用 + 评论随条目一起回填：引用正文不在 text 里（输入框只显示 chip），不还原就丢了。
+    const restoredQuotes: DraftQuote[] = (item.quotes ?? [])
+      .filter((q) => q && typeof q.text === 'string' && q.text.trim())
+      .map((q) => ({
+        key: draftQuoteKey(`hist:${q.title ?? ''}`, q.text),
+        title: q.title || t('composer.quote.source'),
+        text: q.text,
+        ...(typeof q.comment === 'string' && q.comment.trim() ? { comment: q.comment.trim() } : {}),
+      }))
+    setDraftQuotes((all) => ({ ...all, [draftKey]: restoredQuotes }))
+    setQuoteEditor(null)
     // 附件丢失必须明说：否则用户以为原图被一起重新选上了
     setAttachmentNotice(item.images?.length && !images.length ? t('composer.history.attachLost') : '')
     // 记录**实际回填**的状态（refs 可能被过滤、图片可能没找回），effect 据此判断是否用户改动
@@ -1307,6 +1444,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       text: item.text,
       refsKey: JSON.stringify(refs),
       imagesKey: imageKey(imageFingerprints(images)),
+      quotesKey: quotesSignature(restoredQuotes),
     }
   }
 
@@ -1494,10 +1632,14 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
     if (preview.show) return
     const raw = text
     const trimmed = raw.trim()
-    if (!trimmed && attachments.length === 0 && docRefs.length === 0) return
+    if (!trimmed && attachments.length === 0 && docRefs.length === 0 && quotes.length === 0) return
     if (queueFull || expanding || compressing) return
     const attach = attachments.length ? [...attachments] : undefined
     if (attach && !canImage) return // 模型不支持图片输入：图被禁掉后的兜底（按钮已隐藏）
+    // 引用 + 评论快照（发送时快照，发送后草稿里的 chips 会被清掉）。
+    const sentQuotes: MessageQuote[] = quotes.map((q) => ({
+      title: q.title, text: q.text, ...(q.comment ? { comment: q.comment } : {}),
+    }))
     // 文档引用拼成一行 @引用（既有语法，服务端 fileref 会自动展开内容给模型）。
     // 为什么用 @引用 而不是新协议块：fileref 已实现展开 + 截断检测 + 二进制检测 +
     // 敏感路径闸门，复用即零协议改动；且用户能在历史里看到自己引了什么（可读、可编辑）。
@@ -1507,10 +1649,13 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       if (!refsLine) return body
       return body ? `${body}\n${refsLine}` : refsLine
     }
+    // 引用（+评论）拼在消息最前面：文本块是唯一同时满足「模型读得到 + 事件日志持久化 +
+    // 刷新后 UserBlock 还能还原成引用卡」的载体（格式契约见 lib/userQuote）。
+    const withQuotes = (message: string) => composeUserMessage(sentQuotes, withDocRefs(message))
     // 图文/文档消息必须把展开后的文本块与图片块放在同一条消息中；ask 的 contents 参数
     // 表示完整内容块，不能只传附件，否则文本会被附件块替换掉。
     const withAttachments = (message: string, imageBlocks?: QueuedContent[]) => {
-      const body = withDocRefs(message)
+      const body = withQuotes(message)
       if (!imageBlocks?.length) {
         // 无图片：只有「本次真有文档引用」才需要显式传 contents（否则保持 undefined 的既有链路）
         return refsLine && body ? [{ type: 'text' as const, content: body }] : undefined
@@ -1520,7 +1665,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
         ...imageBlocks,
       ]
     }
-    // 输入历史：记**发送前的完整输入快照** —— 正文（含 /命令）+ 文档 chips + 图片指纹。
+    // 输入历史：记**发送前的完整输入快照** —— 正文（含 /命令）+ 文档 chips + 图片指纹 + 引用/评论。
     // 空输入不记；重复输入由 recordInputHistory 移到最新。发送走主会话还是子智能体都记，
     // 但作用域不同（historyScope 已按 focused.taskId 分域）。
     const rememberInput = () => {
@@ -1530,6 +1675,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
         text: raw,
         refs: docRefs.map((d) => ({ path: d.path, name: d.name, size: d.size })),
         images: imageFingerprints(imageBlocks),
+        ...(sentQuotes.length ? { quotes: sentQuotes } : {}),
       })
       // 异步落本地文件；失败不回滚本地镜像（历史不是关键路径，下一次写会重试）
       void getTransport().inputHistorySet(historyScope, items).catch(() => { /* keep local */ })
@@ -1547,20 +1693,24 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       }
       // 子智能体通道（agent_send）只收文本：历史也只记**实际发出去的正文**（含 @引用）。
       // 图片不在这个通道上，不能记进历史 —— 否则 ↑ 会回填一张从没发出去的附件。
-      const body = withDocRefs(raw)
+      const body = withQuotes(raw)
       if (!body) {
         // 纯图片：agent_send 没有内容可发。不能让附件静默消失（旧实现会清空且什么都不发）。
         if (attachments.length) setAttachmentNotice(t('composer.agent.textOnly'))
         return
       }
       sendToAgent(focusedTaskId, body)
-      const items = recordInputHistory(historyScope, { text: body })
+      const items = recordInputHistory(historyScope, {
+        text: withDocRefs(raw),
+        ...(sentQuotes.length ? { quotes: sentQuotes } : {}),
+      })
       void getTransport().inputHistorySet(historyScope, items).catch(() => { /* keep local */ })
       histNavRef.current = null
       setText('')
       setCmdMenu(false)
+      clearDraftQuotes()
       // 文本已发出；图片不在该通道上，清掉但明确告知，而不是让它无声消失
-      if (attachments.length) setAttachmentNotice(t('composer.agent.imagesDropped'))
+      setAttachmentNotice(attachments.length ? t('composer.agent.imagesDropped') : '')
       setAttachments([])
       setDocRefs([])
       return
@@ -1582,7 +1732,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
         setAgentNotice(t('externalAgents.error.noSession'))
         return
       }
-      const body = withDocRefs(raw)
+      const body = withQuotes(raw)
       if (!body) {
         if (attachments.length) setAttachmentNotice(t('composer.agent.textOnly'))
         return
@@ -1602,6 +1752,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
         rememberInput()
         setText('')
         setCmdMenu(false)
+        clearDraftQuotes()
+        setAttachmentNotice('')
         setAttachments([])
         setDocRefs([])
       } finally {
@@ -1617,11 +1769,14 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
         // 仅完整匹配已知命令时才按命令发送；未知 /path 一律作为普通文本。
         ask(first)
         const body = lines.slice(1).join('\n').trim()
-        if (body || attach || refsLine) ask(body ? body : t('composer.attach.pleaseView'), withAttachments(body ? body : t('composer.attach.pleaseView'), attach))
+        if (body || attach || refsLine || sentQuotes.length) {
+          const follow = body ? body : (attach || refsLine ? t('composer.attach.pleaseView') : '')
+          ask(withQuotes(follow), withAttachments(follow, attach))
+        }
       } else {
         // @引用展开已下沉到 AgentHarness 层（Go agents）：此处保留原文（@./path）发送，
         // 历史回显即原文；展开由服务端在拼接 LLM Messages 前完成（refs_loaded 事件反馈）。
-        ask(withDocRefs(raw), withAttachments(raw, attach))
+        ask(withQuotes(raw), withAttachments(raw, attach))
       }
     } finally {
       rememberInput()
@@ -1630,8 +1785,13 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
       setCmdMenu(false)
       setAttachments([])
       setDocRefs([]) // 与图片附件一致：发出即清空（引用已进消息正文，不再重复携带）
+      clearDraftQuotes() // 引用 chip 也是发出即清空（发送后还挂着是 2027-01 报障）
+      setAttachmentNotice('') // 黄色提示（图片已压缩等）说的是上一份附件，发出后必须消失
     }
   }
+
+  // 正在编辑评论的那条引用（找不到 = 已被移除/清空，由上面的 effect 收掉编辑器）。
+  const quoteEditing = quoteEditor ? quotes.find((q) => q.key === quoteEditor.key) : undefined
 
   // 拖拽提示的正文：能不能放、为什么不能放，判据全在这里，两档皮肤只是画法不同
   const dropText = dragKind === 'image'
@@ -1742,7 +1902,10 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
               </div>
             )}
             <div className="pq-list">
-              {pendingQueue.map((q, i) => (
+              {pendingQueue.map((q, i) => {
+                const qRaw = queuedText(q)
+                const qPreview = messagePreview(qRaw, { quote: t('composer.quote.label'), comment: t('composer.quote.comment') }) || t('composer.pq.attach')
+                return (
                 <div className={`pq-item ${editingId === q.id ? 'editing' : ''}`} key={q.id}>
                   <span className="pq-no">{i + 1}</span>
                   {editingId === q.id ? (
@@ -1757,21 +1920,20 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                           if (e.key === 'Escape') {
                             // Esc = 放弃这条的改动，队列其他条不受影响
                             e.preventDefault()
-                            setEditingId(null)
+                            cancelPendingEdit()
                             return
                           }
                           if (e.key === 'Enter' && !e.shiftKey) {
                             // 输入法组合态（中文等用 Enter 选字/上屏）不得提交编辑
                             if (e.nativeEvent.isComposing || e.keyCode === 229) return
                             e.preventDefault()
-                            updatePending(q.id, editText)
-                            setEditingId(null)
+                            commitPendingEdit(q.id)
                           }
                         }}
                       />
                       <span className="pq-actions">
-                        <button className="pq-btn primary" onClick={() => { updatePending(q.id, editText); setEditingId(null) }}>{t('composer.pq.confirm')}</button>
-                        <button className="pq-btn" onClick={() => setEditingId(null)}>{t('composer.pq.cancel')}</button>
+                        <button className="pq-btn primary" onClick={() => commitPendingEdit(q.id)}>{t('composer.pq.confirm')}</button>
+                        <button className="pq-btn" onClick={cancelPendingEdit}>{t('composer.pq.cancel')}</button>
                       </span>
                     </>
                   ) : (
@@ -1781,19 +1943,19 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                       <button
                         type="button"
                         className="pq-text"
-                        title={queuedText(q) || t('composer.pq.attach')}
+                        title={qPreview}
                         disabled={q.pushed}
-                        onClick={() => { setEditingId(q.id); setEditText(queuedText(q)) }}
+                        onClick={() => startPendingEdit(q)}
                       >
                         {queuedHasAttach(q) && <span className="pq-attach">📎</span>}
-                        {queuedText(q) || t('composer.pq.attach')}
+                        {qPreview}
                       </button>
                       <span className="pq-actions">
                         {q.pushed ? (
                           <span className="pq-pushed" title={t('composer.pq.pushedHint')}>{t('composer.pq.pushed')}</span>
                         ) : (
                           <>
-                            <button className="pq-btn" onClick={() => { setEditingId(q.id); setEditText(queuedText(q)) }}>{t('composer.pq.edit')}</button>
+                            <button className="pq-btn" onClick={() => startPendingEdit(q)}>{t('composer.pq.edit')}</button>
                             <button className="pq-btn" onClick={() => removePending(q.id)} title={t('composer.pq.remove')}>×</button>
                           </>
                         )}
@@ -1801,7 +1963,8 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                     </>
                   )}
                 </div>
-              ))}
+                )
+              })}
             </div>
           </div>
         )}
@@ -1936,26 +2099,115 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                 >×</button>
               </div>
             ))}
-            {/* 插件面板引用进来的文本（composer.quote）：只标来源，**不重复正文**
-                （正文已经在输入框里，用户可以照常编辑）。× 只摘 chip、不动正文 ——
-                删用户可能已经改过的文字比留一个多余的标更糟。 */}
+            {/* 引用（composer.quote / 对话选中 / 终端）：输入框里**只显示来源 chip**，原文不再
+                塞进 textarea（用户 2027-01 决策：标签更清楚，正文发送时由 lib/userQuote 拼回
+                消息前缀）。点 chip 主体打开评论编辑器（有评论时 chip 上直接带评论摘要）；
+                × 移除这条引用（引用正文不在输入框里，所以移除 = 这条不再随消息发送）。 */}
             {quotes.map((q) => (
               <div
-                className="attach-chip doc-chip quote-chip"
+                className={`attach-chip doc-chip quote-chip${q.comment ? ' has-comment' : ''}`}
                 role="listitem"
                 key={`quote-${q.key}`}
                 data-quote-chip={q.title}
-                title={`${q.title}\n${t('composer.quote.hint')}`}
+                data-quote-key={q.key}
+                data-has-comment={q.comment ? '1' : undefined}
+                title={`${q.title}${q.comment ? `\n${t('composer.quote.comment')}：${q.comment}` : ''}\n${t('composer.quote.hint')}`}
               >
-                <span className="doc-chip-name">{q.title}</span>
+                <button
+                  type="button"
+                  className="quote-chip-main"
+                  data-quote-edit="1"
+                  aria-haspopup="dialog"
+                  aria-label={t('composer.quote.editAria').replace('{title}', q.title)}
+                  onClick={() => openQuoteEditor(q)}
+                >
+                  <QuoteIcon size={11} className="att-i quote-ico" />
+                  <span className="doc-chip-name">{q.title}</span>
+                  {q.comment
+                    ? <span className="quote-chip-comment">{q.comment}</span>
+                    : <span className="quote-chip-add">{t('composer.quote.commentAdd')}</span>}
+                </button>
                 <button
                   className="attach-x"
-                  onClick={() => setDraftQuotes((all) => ({ ...all, [draftKey]: (all[draftKey] ?? NO_QUOTES).filter((x) => x.key !== q.key) }))}
+                  onClick={() => removeDraftQuote(q.key)}
                   aria-label={t('composer.quote.remove')}
                   title={t('composer.quote.remove')}
                 >×</button>
               </div>
             ))}
+          </div>
+        )}
+        {quoteEditing && quoteEditor && (
+          /* 引用评论编辑器：看原文 + 写评论 + 保存。保存后评论随引用一起发（<comment> 块），
+             对话里由 UserBlock 还原成引用卡（原文 + 评论）。点外部 = 保存并关闭（评论是用户
+             打的字，不能因为点了一下输入框就丢）；Esc /「取消」= 放弃未保存的改动。 */
+          <div
+            className="quote-editor"
+            ref={quoteEditorRef}
+            role="dialog"
+            aria-label={t('composer.quote.editorTitle')}
+            data-quote-editor={quoteEditing.key}
+          >
+            <div className="quote-editor-head">
+              <QuoteIcon size={12} className="quote-editor-ico" />
+              <span className="quote-editor-title">{quoteEditing.title || t('composer.quote.source')}</span>
+              <span className="quote-editor-sub">{t('composer.quote.editorHint')}</span>
+              <button
+                type="button"
+                className="quote-editor-close"
+                aria-label={t('composer.quote.editorClose')}
+                title={t('composer.quote.editorClose')}
+                onClick={() => { setQuoteEditor(null); requestAnimationFrame(() => textareaRef.current?.focus()) }}
+              >×</button>
+            </div>
+            <div className="quote-editor-text" tabIndex={0}>{quoteEditing.text}</div>
+            <textarea
+              ref={quoteCommentRef}
+              className="quote-editor-comment"
+              data-quote-comment-input="1"
+              rows={2}
+              value={quoteEditor.comment}
+              onChange={(e) => setQuoteEditor((cur) => (cur ? { ...cur, comment: e.target.value } : cur))}
+              placeholder={t('composer.quote.commentPlaceholder')}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setQuoteEditor(null)
+                  requestAnimationFrame(() => textareaRef.current?.focus())
+                  return
+                }
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault()
+                  saveQuoteComment()
+                }
+              }}
+            />
+            <div className="quote-editor-actions">
+              {quoteEditing.comment
+                ? (
+                  <button
+                    type="button"
+                    className="quote-editor-btn"
+                    data-quote-comment-clear="1"
+                    onClick={() => setQuoteEditor((cur) => (cur ? { ...cur, comment: '' } : cur))}
+                  >{t('composer.quote.commentClear')}</button>
+                )
+                : null}
+              <span className="quote-editor-spacer" />
+              <button
+                type="button"
+                className="quote-editor-btn"
+                data-quote-comment-cancel="1"
+                onClick={() => { setQuoteEditor(null); requestAnimationFrame(() => textareaRef.current?.focus()) }}
+              >{t('composer.quote.cancel')}</button>
+              <button
+                type="button"
+                className="quote-editor-btn primary"
+                data-quote-comment-save="1"
+                onClick={saveQuoteComment}
+              >{t('composer.quote.save')}</button>
+            </div>
           </div>
         )}
         {zoom != null && attachments[zoom] ? (
@@ -1966,6 +2218,7 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
                 style={{ right: 34 }}
                 onClick={() => {
                   setAttachments((prev) => prev.filter((_, j) => j !== zoom))
+                  setAttachmentNotice('')
                   setZoom(null)
                 }}
                 aria-label={t('composer.attach.remove')}
