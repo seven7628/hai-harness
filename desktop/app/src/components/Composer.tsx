@@ -2144,7 +2144,9 @@ export default function Composer({ variant = 'desktop' }: { variant?: 'desktop' 
             }}
           />
         </div>
-        <div className="row2">
+        {/* 底部工具条：服务档位 / 话筒这类「额外控件」在场时（dense）才允许模式 /
+            智能体 / Effort / 能力收成省略号兜底；平常只有模型名收缩（见 index.css）。 */}
+        <div className={`row2${tierItems.length > 0 || sttEnabled ? ' dense' : ''}`}>
           {/* 模式恒在最左（P 布局决策）；模型/思考强度/上下文/发送归右组 */}
           {!mobile && (
             <>

@@ -141,9 +141,11 @@ for (const [tag, model] of NAMES) {
 
     const sameLine = Math.abs(r.mode.y - r.right.y) < 3
     const sendPinned = Math.abs(r.send.right - (r.composer.right - r.padR)) < 1.5
-    const noOverflow = r.rightScrollW <= r.rightClientW + 0.5 && r.chipScrollW <= r.chipClientW + 0.5
-    // 非紧凑态（composer > 430）：模式 chip 恒最左；紧凑态整行右对齐（既有设计）
-    const modeLeft = r.composer.w <= 430 || Math.abs(r.mode.x - (r.composer.x + r.padL + 1)) < 1.5
+    // chip 的 scrollWidth/clientWidth 各自四舍五入到整数，亚像素宽度会差 1px（非溢出）
+    const noOverflow = r.rightScrollW <= r.rightClientW + 0.5 && r.chipScrollW <= r.chipClientW + 1.5
+    // 非紧凑态（composer > 720，与 index.css 的 @container 同阈值）：模式 chip 恒最左；
+    // 紧凑态整行右对齐（既有设计）
+    const modeLeft = r.composer.w <= 720 || Math.abs(r.mode.x - (r.composer.x + r.padL + 1)) < 1.5
     const truncated = r.labelScrollW > r.labelClientW
     const ellipsisOk = !truncated || r.labelStyle === 'hidden/ellipsis'
     const problems = []

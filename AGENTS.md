@@ -191,6 +191,13 @@ Rules that keep the client coherent:
    历史。补偿必须基于**此刻**的 scrollTop / 参考节点几何，不能用上次 blocks 变化时的旧快照
    （否则加载更早会跳回底部或漂十几像素）；贴底跟随态继续关掉原生锚定（防与钉底循环抖动），
    底部追加新内容不能改 scrollTop。
+15. **输入框底部工具条按自身宽度收档**（`.composer` 是 inline-size 容器，阈值只在 index.css 改；
+   runtime-skin.css 有一组同阈值的皮肤层覆盖）：>720px 完整文案——只有模型名收缩，服务档位 /
+   话筒在场（`.row2.dense`）才允许模式 / 智能体 / Effort / 能力收成省略号兜底；≤720px 模式 /
+   智能体 / 模型 / Effort 收成 30×30 图标按钮、能力只留图标+数量；≤340px 能力与 ctx 环让位、
+   按钮 28px（中栏下限 300 → composer 252 仍不溢出、发送钮恒在框内贴右）。旧阈值 430 只在
+   「已经挤爆」时才触发，430–705 之间整行横向溢出（2027-01 右栏占大半屏、中栏 ~447px 报障）。
+   验收 `npm run e2e:composer-narrow`。
 
 ## 4. Left rail: one information architecture
 
@@ -705,6 +712,7 @@ Hard rules (they were all violated at some point, each with a user-visible bug):
 | 价格编辑器（规则明细 / 1h 写入价口径） | `cd desktop/app && npm run test:price-rules && npm run e2e:price-rules` |
 | 会话成本展示口径（逐笔回落 / 失败轮记账 / 旧 record 迁移） | `go test ./desktop/bridge/ -run 'ShownCost\|ListCost\|Upstream' -count=1 && cd desktop/app && npm run test:store` |
 | 输入框上沿（运行状态 / 待办页签 / 窄档） | `cd desktop/app && npm run e2e:running-bar` |
+| 输入框底部工具条窄档（右栏挤窄中栏：图标按钮 / 不溢出 / 发送钮贴右 / dense 兜底） | `cd desktop/app && npm run e2e:composer-narrow` |
 | 转录极简档 / 上滑加载历史的滚动锚定 | `cd desktop/app && npm run e2e:narrative-modes` |
 | 长正文折叠（用户输入 / 智能体回答 / 完整内容弹窗） | `cd desktop/app && npm run test:collapse && npm run e2e:user-blocks` |
 | 文件预览读取（产出卡相对路径 / 失败可见） | `cd desktop/app && npm run e2e:artifacts && npm run test:right-tabs && npm run e2e:md-file-modes && npm run e2e:csv` |

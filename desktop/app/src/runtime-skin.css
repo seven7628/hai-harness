@@ -971,6 +971,14 @@ html[data-skin='runtime'] .row2 .model-chip-label {
   color: var(--violet);
 }
 
+/* 宽档里 ✦ 被藏掉（见下方 .spark 规则），基础 min-width 54px 里给图标留的
+   14px + 6px 间隙就不该再占着 —— 按真实内容（内距 14 + chevron 12 + 间隙 6）
+   收到 32px，把 22px 让给「长模型名 + 服务档位 + 话筒」这类极端组合收敛。
+   窄档另有 30×30 的图标按钮尺寸（见文件下方 @container）。 */
+html[data-skin='runtime'] .row2-right .model-chip:not(.mode-chip):not(.effort-chip) {
+  min-width: calc(14px + 12px + 6px);
+}
+
 html[data-skin='runtime'] .row2 .chip-full-label > span:first-child {
   color: var(--ink-3);
 }
@@ -1044,6 +1052,54 @@ html[data-skin='runtime'] .row2 .ctx {
 html[data-skin='runtime'] .row2 .ctx:hover {
   border-color: var(--amber);
   background: color-mix(in oklab, var(--amber) 14%, transparent);
+}
+
+/* —— 窄档（≤720px，与 index.css 的 @container 同一阈值）——
+   皮肤层的基础规则带 `html[data-skin='runtime']` 前缀、特异性高于 index.css 的
+   `.composer .mode-chip` 窄档规则，所以这里必须补一组同结构的覆盖：否则模式 / Effort
+   的 30×30 图标按钮会被按回「26px 高、无边框、有内距」的文本 chip，而模型 / 智能体
+   （选择器带 :not(...)，特异性更高）却有边框 —— 同一排按钮两种长相（探针实测）。
+   分隔竖线属于「文本 chip 并排」的宽档形态；图标按钮各自有边框，不再画。
+   模型 chip 的 ✦ 在宽档被皮肤藏掉（只剩文字），窄档文字让位后要放回来，
+   否则是一颗空盒子（窄档探针实测）。 */
+@container (max-width: 720px) {
+  html[data-skin='runtime'] .row2 .mode-chip,
+  html[data-skin='runtime'] .row2 .model-chip,
+  html[data-skin='runtime'] .row2 .effort-chip {
+    height: 30px;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: color-mix(in oklab, var(--bg) 62%, transparent);
+    color: var(--ink-3);
+  }
+
+  /* 图标按钮恒 30×30：宽档那条 min-width: 32px 不能跟进来 */
+  html[data-skin='runtime'] .row2-right .model-chip:not(.mode-chip):not(.effort-chip) {
+    min-width: 0;
+  }
+
+  html[data-skin='runtime'] .row2 .mode-chip::after,
+  html[data-skin='runtime'] .row2 .model-chip::after,
+  html[data-skin='runtime'] .row2 .effort-chip::after {
+    display: none;
+  }
+
+  html[data-skin='runtime'] .row2 .model-chip .spark {
+    display: inline-flex;
+  }
+}
+
+@container (max-width: 340px) {
+  /* 能力入口在皮肤层是 `html[data-skin='runtime'] .row2 .caps-btn`（display: inline-flex），
+     特异性高于 index.css 的 `.composer .caps-btn` —— 这里补同前缀才真的让位。 */
+  html[data-skin='runtime'] .row2 .caps-btn { display: none; }
+
+  html[data-skin='runtime'] .row2 .mode-chip,
+  html[data-skin='runtime'] .row2 .model-chip,
+  html[data-skin='runtime'] .row2 .effort-chip {
+    height: 28px;
+  }
 }
 
 /* 命令输出的定级着色（设计 #m-tail 的 .tl .ok/.warn/.err/.dim，ui.components.css:851-855）

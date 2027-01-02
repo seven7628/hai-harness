@@ -5139,6 +5139,8 @@ body.is-electron .left.collapsed .rail .rbtn {
   margin-left: auto;
   white-space: nowrap; /* chip 内文本恒单行 */
   flex-wrap: nowrap; /* 换行会把发送钮留在中间；收缩交给模型 chip 的 label */
+  /* 收缩优先吃在右组上：左簇（模式/智能体）不收缩，右组 min-width 必须是 0
+     （auto 会按子项 max-content 算最小宽度，整组根本缩不动；探针实测 752px 溢出 138px）。 */
   min-width: 0;
 }
 /* 子会话里模型/模式/Effort 是「沿用主会话」的只读值：保留同款控件（不隐藏），
@@ -5152,29 +5154,72 @@ body.is-electron .left.collapsed .rail .rbtn {
   color: var(--text-3);
 }
 /* 右组内除模型 chip 外一律不收缩：收缩只发生在模型名上（省略号），
-   保证发送钮恒贴右边界、其余控件不被挤扁。 */
+   保证发送钮恒贴右边界、其余控件不被挤扁。
+   宽档里多出服务档位 / 话筒时（.row2.dense）允许模式 / 智能体 / Effort / 能力
+   跟着收成省略号兜底 —— 它们在场时整行多需要 ~90px 的空间；不这么做就会把
+   ctx / 附件 / 发送钮顶出输入框（探针 732px 极端组合实测溢出）。 */
 .composer .mode-chip,
-.composer .effort-chip,
+.composer .effort-chip {
+  flex: 0 0 auto;
+}
 .composer .ctx,
 .composer .attach-btn,
 .composer .mic-btn,
 .composer .send-btn {
   flex: 0 0 auto;
 }
+.composer .row2.dense .mode-chip,
+.composer .row2.dense .effort-chip,
+.composer .row2.dense .agent-pick-wrap,
+.composer .row2.dense .caps-btn {
+  flex: 0 1 auto;
+}
+.composer .row2-right .model-chip:not(.mode-chip):not(.effort-chip) {
+  flex-shrink: 1000;
+}
+/* 能力入口是最后一档可收缩项：多出服务档位 / 话筒时先让「能力」两个字收成省略号，
+   计数（9）与图标仍完整。 */
+.composer .row2 .caps-btn {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+.composer .caps-btn .lbl {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .compact-chip-icon { display: none; }
-/* Composer 跟随中栏宽度而非窗口宽度：中等偏窄时 ctx 只留占用环（数字让位给模型名，
-   title/aria-label 仍可读全量）；极窄时把模式/模型/effort 收为统一线性图标按钮。 */
+/* Composer 跟随中栏宽度而非窗口宽度：
+   · ≤560：ctx 只留占用环（数字让位给模型名，title/aria-label 仍可读全量）；
+   · ≤720：底部整行收成图标按钮（模式/智能体/模型/Effort 30×30，能力只留图标+数量）；
+   · ≤340：能力入口与 ctx 环让位，按钮再收一档（28px）。
+   阈值为什么是 720 而不是 430：完整文案在 runtime 皮肤下实测要 ~705px（composer
+   自身宽度），而 composer 最宽也只有 752px（composer-wrap max 800 - 48px 内距）。
+   430 只在「已经挤爆」时才触发，430–705 之间整行横向溢出，把 ctx / 附件 / 发送钮
+   顶到输入框外（2027-01 右栏占大半屏、中栏 ~447px 的截图报障）。 */
 @container (max-width: 560px) {
   /* 环 + 数字的固定宽度会把模型 chip 压到没有可读宽度；只留环可省 ~66px */
   .composer .ctx { padding: 0 4px; }
   .composer .ctx > span { display: none; }
 }
-@container (max-width: 430px) {
+@container (max-width: 720px) {
   .composer .row2 { flex-wrap: nowrap; justify-content: flex-end; gap: 5px; padding-inline: 8px; }
-  .composer .row2-right { flex: 0 1 auto; flex-wrap: nowrap; gap: 5px; justify-content: flex-end; }
+  /* 窄档里这些控件都是固定 30×30 的图标按钮，dense 的「可收缩」规则不能跟进来 */
+  .composer .row2.dense .mode-chip,
+  .composer .row2.dense .effort-chip,
+  .composer .row2.dense .agent-pick-wrap,
+  .composer .row2.dense .caps-btn { flex: 0 0 auto; }
+  /* 不收缩：右组一收缩，子项就从左侧溢出压到模式/智能体上（探针 282px 实测重叠）。
+     放不下的宽度由下面 340px 档再让位，而不是靠压扁这一组。 */
+  .composer .row2-right { flex: 0 0 auto; flex-wrap: nowrap; gap: 5px; justify-content: flex-end; }
+  .composer .agent-pick-wrap { flex: 0 0 auto; }
+  /* 图标按钮恒 30×30：宽档那条 flex-shrink: 1000 / min-width 不能跟进来 */
+  .composer .row2-right .model-chip:not(.mode-chip):not(.effort-chip) { flex: 0 0 auto; }
   .composer .mode-chip,
   .composer .effort-chip,
   .composer .model-chip:not(.mode-chip):not(.effort-chip) {
+    flex: 0 0 auto;
     width: 30px;
     height: 30px;
     min-width: 0; /* 覆盖基础规则的 min-width（label 已隐藏，图标按钮恒 30×30） */
@@ -5200,6 +5245,26 @@ body.is-electron .left.collapsed .rail .rbtn {
   .composer .effort-chip > svg,
   .composer .model-chip:not(.mode-chip):not(.effort-chip) > svg { display: none; }
   .composer .ctx { margin-left: 1px; }
+  /* 能力入口：只留图标 + 数量（「能力」文案与 chevron 让位） */
+  .composer .caps-btn .lbl,
+  .composer .caps-btn .chev { display: none; }
+}
+/* 极窄（中栏被右栏挤到下限 ~300px → composer ~252px）：能力入口与 ctx 环让位、
+   按钮收一档 —— 保证发送钮永远在框内，不横向溢出、不互相重叠。 */
+@container (max-width: 340px) {
+  .composer .row2 { gap: 2px; padding-inline: 4px; }
+  .composer .row2-right { gap: 2px; }
+  .composer .caps-btn,
+  .composer .ctx-wrap { display: none; }
+  .composer .mode-chip,
+  .composer .effort-chip,
+  .composer .model-chip:not(.mode-chip):not(.effort-chip),
+  .composer .attach-btn,
+  .composer .mic-btn,
+  .composer .send-btn {
+    width: 28px;
+    height: 28px;
+  }
 }
 .model-provider-filter {
   display: flex;
@@ -18338,9 +18403,9 @@ body.is-electron .page-head {
 .appr-ext-note { margin: 0 0 8px; font-size: 12px; color: var(--ink-3); line-height: 1.5; }
 .ask-ext-badge { margin-left: 8px; vertical-align: middle; }
 
-/* —— 窄档（≤430px，与 .mode-chip 同一阈值，只在 index.css 里改）：选择器/只读 chip
+/* —— 窄档（≤720px，与 .mode-chip 同一阈值，只在 index.css 里改）：选择器/只读 chip
       只留图标（.compact-chip-icon），文案由 title/aria-label 承载 —— 永不竖排换行。 —— */
-@container (max-width: 430px) {
+@container (max-width: 720px) {
   .composer .agent-pick-chip,
   .composer .agent-managed-chip { max-width: none; }
   .composer .agent-pick-chip .chip-full-label,
