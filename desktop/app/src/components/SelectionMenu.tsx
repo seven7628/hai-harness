@@ -12,12 +12,11 @@
 // 二次弹窗（QuoteConfirmModal）：点「引用到会话」先弹窗让用户写评论，确认后才挂进
 // Composer；Composer 里的 chip 仍可再点开修改评论（同一份对象）。取消/关闭 = 什么都没发生。
 import { useEffect, useRef, useState } from 'react'
-import { emitUI } from '../lib/uiBus'
 import { copyText } from '../lib/clipboard'
 import { markdownFromFragment, planSelectionQuote, shouldOfferSelectionMenu } from '../lib/selectionQuote'
 import { useAppStore } from '../store/useAppStore'
 import { useT } from '../i18n'
-import QuoteConfirmModal from './QuoteConfirmModal'
+import { useQuoteConfirm } from './useQuoteConfirm'
 
 interface Pos {
   x: number
@@ -26,13 +25,6 @@ interface Pos {
   text: string
   /** 右键那一刻的选中区间：复制时据此把 DOM 反推回 Markdown（选区在菜单弹出后可能已丢）。 */
   range: Range | null
-}
-
-/** 「引用到会话」的二次弹窗草稿：选区规整后的正文 + 来源（确认后才投 composer_quote）。 */
-interface PendingQuote {
-  text: string
-  sourceId: string
-  sourceTitle: string
 }
 
 /** 右键位置是否落在可编辑区（input/textarea/contenteditable）。 */
@@ -53,10 +45,10 @@ export default function SelectionMenu() {
   const t = useT()
   const showToast = useAppStore((s) => s.showToast)
   const [pos, setPos] = useState<Pos | null>(null)
-  const [pending, setPending] = useState<PendingQuote | null>(null)
+  const { requestQuote, hasPending, dialog: quoteDialog } = useQuoteConfirm()
   // 弹窗开着时不再接受新的右键菜单（ref 是为了让 [] 依赖的监听器读到最新值）。
-  const pendingRef = useRef<PendingQuote | null>(null)
-  pendingRef.current = pending
+  const pendingRef = useRef(false)
+  pendingRef.current = hasPending
   const menuRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
@@ -145,7 +137,7 @@ export default function SelectionMenu() {
     showToast(ok ? (md ? t('selection.copiedMarkdown') : t('selection.copied')) : t('selection.copyFailed'), ok ? 'ok' : 'error')
   }
 
-  // 「引用到会话」→ 先开二次弹窗写评论（用户 2027-01 建议），确认后才真的投递。
+  // 「引用到会话」→ 统一两步流（useQuoteConfirm）：先弹窗写评论，确认才投 composer_quote。
   const quote = () => {
     if (!pos) return
     const plan = planSelectionQuote(pos.text)
@@ -154,27 +146,13 @@ export default function SelectionMenu() {
       showToast(t('selection.tooLarge'), 'error')
       return
     }
-    setPending({ text: plan.text, sourceId: 'chat-selection', sourceTitle: t('selection.quoteSource') })
-  }
-
-  const confirmQuote = (comment: string) => {
-    const q = pending
-    setPending(null)
-    if (!q) return
-    // 与插件面板引用同一条通道：插进草稿 + 来源 chip（带评论），不自动发送。
-    emitUI('composer_quote', {
-      text: q.text,
-      ...(comment ? { comment } : {}),
-      source: { id: q.sourceId, title: q.sourceTitle },
+    requestQuote({
+      text: plan.text,
+      sourceId: 'chat-selection',
+      sourceTitle: t('selection.quoteSource'),
+      // 关闭后把焦点还给输入框（Composer 的 quoteRef 确认时也会 focus，双保险）。
+      onClose: () => requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('textarea.input')?.focus()),
     })
-    showToast(t('selection.quoted'), 'ok')
-    // 确认后把焦点还给输入框（Composer 的 quoteRef 在同一帧里也会 focus，双保险）。
-    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('textarea.input')?.focus())
-  }
-
-  const cancelQuote = () => {
-    setPending(null)
-    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('textarea.input')?.focus())
   }
 
   return (
@@ -195,14 +173,7 @@ export default function SelectionMenu() {
           </button>
         </div>
       )}
-      {pending && (
-        <QuoteConfirmModal
-          text={pending.text}
-          sourceTitle={pending.sourceTitle}
-          onCancel={cancelQuote}
-          onConfirm={confirmQuote}
-        />
-      )}
+      {quoteDialog}
     </>
   )
 }

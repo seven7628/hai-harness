@@ -24,8 +24,8 @@ import { useCodeHtml } from '../surfaces/preview/useCodeHtml'
 import { fileRefOf } from '../surfaces/preview/registry'
 import { preloadRenderers } from '../surfaces/preview/loader'
 import { bridge } from '../lib/bridge'
-import { emitUI } from '../lib/uiBus'
 import { planSelectionQuote } from '../lib/selectionQuote'
+import { useQuoteConfirm } from './useQuoteConfirm'
 
 // Markdown 文件判定（「最终文件」视图据此提供预览/纯文本双模式）：
 // .md / .markdown / .mdx（MDX 也走同一套渲染 —— 它的 JSX 部分会按 HTML 处理，
@@ -157,6 +157,8 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
   const editorOn = useAppStore((s) => isEditorEnabled(s.settings))
   const openFileForEdit = useAppStore((s) => s.openFileForEdit)
   const showToast = useAppStore((s) => s.showToast)
+  // 「Ask Agent」引用 = 统一两步流：先弹窗写评论（预填默认要求，可改可清）→ 确认才挂到输入框。
+  const { requestQuote, dialog: quoteDialog } = useQuoteConfirm()
   // 高亮 HTML（text 渲染器的输入）：抽到 surfaces/preview/useCodeHtml，与独立预览面板
   // 共用同一实现 —— 包括「外观 → 代码主题」换到同侧另一个主题时必须重算这一条
   //（高亮结果是字符串，不像 CSS 变量会自动跟着走；此前踩过的缺陷见该文件顶部注释）。
@@ -651,12 +653,13 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
       useAppStore.getState().showToast(t('selection.tooLarge'), 'error')
       return
     }
-    // 走统一引用通道（与对话选中 / 终端同一条）：输入框挂来源 chip（文件 · 路径），
-    // 点开可写评论；原文随消息发送，不再把整段 prompt 砸进草稿。
-    emitUI('composer_quote', {
+    // 走统一引用通道（与对话选中 / 终端同一条）：先二次弹窗写评论（预填默认要求，
+    // 可改可清），确认后才在输入框挂来源 chip（文件 · 路径）；原文随消息发送。
+    requestQuote({
       text: plan.text,
-      comment: t('file.quoteComment'),
-      source: { id: `file:${filePath}`, title: `${t('file.quoteSource')} · ${filePath}` },
+      sourceId: `file:${filePath}`,
+      sourceTitle: `${t('file.quoteSource')} · ${filePath}`,
+      initialComment: t('file.quoteComment'),
     })
   }
 
@@ -769,6 +772,7 @@ export function FilePreviewTab({ tab }: { tab: FileTabInstance }) {
         <button type="button" className="editor-btn primary" onClick={askAgentSelection}>Ask Agent</button>
       </div>
     )}
+    {quoteDialog}
   </div>
 }
 // M5/M6：内嵌视图状态类型与 AI 动作描述已上移至 store（全局订阅，tab 未开也更新）

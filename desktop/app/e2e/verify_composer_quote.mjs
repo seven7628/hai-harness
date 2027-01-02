@@ -112,6 +112,8 @@ const stub: Record<string, unknown> = {
   surfaceCommand: async () => ({ ok: true, data: {} }),
   surfaceAgentToken: async (id: string) => ({ ok: true, token: 'probe-token-' + id }),
   surfaceAgent: async () => ({ ok: true, data: {} }),
+  // 终端探针（T13）：ptyTicket 给一个假 WS 地址，数据面由 Playwright routeWebSocket 接住。
+  ptyTicket: async () => ({ ok: true, data: { url: 'ws://127.0.0.1:9/pty', ticket: 'probe-ticket', expires_in: 60 } }),
   onSurfaceAgentEvent: (cb: (p: Record<string, unknown>) => void) => {
     agentFeeds.push(cb)
     return () => {
@@ -128,17 +130,21 @@ const stub: Record<string, unknown> = {
 })
 
 const { createRoot } = await import('react-dom/client')
-const [{ default: Composer }, { default: SelectionMenu }] = await Promise.all([
+const [{ default: Composer }, { default: SelectionMenu }, { TerminalPane }] = await Promise.all([
   import('../../src/components/Composer'),
   import('../../src/components/SelectionMenu'),
+  import('../../src/components/terminal/TerminalPane'),
 ])
 const { setPluginBaseUrlForTest } = await import('../../src/surfaces/plugin/loader')
 setPluginBaseUrlForTest((id: string) => \`/e2e/${path.basename(PROBE_DIR)}/plugins/\${id}\`)
 const { useAppStore } = await import('../../src/store/useAppStore')
 
 createRoot(document.getElementById('root')!).render(
-  <div style={{ display: 'flex', flexDirection: 'column', minHeight: '100vh', background: 'var(--bg)' }}>
-    <div style={{ flex: '1 1 auto' }} />
+  <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', background: 'var(--bg)' }}>
+    <div style={{ position: 'fixed', left: 400, top: 20, width: 420, height: 200, minHeight: 0, border: '1px solid #444' }}>
+      <TerminalPane tabId="t-quote" ptyId="p-1" />
+    </div>
+    <div style={{ flex: '1 1 auto', minHeight: 0 }} />
     <Composer />
     <SelectionMenu />
   </div>,
@@ -205,6 +211,15 @@ try {
   page.setDefaultTimeout(5000)
   const errs = []
   page.on('pageerror', (e) => errs.push('pageerror: ' + e.message))
+  // 终端探针（T13）：WS 数据面用 Playwright 的 routeWebSocket 拦下来，推一段可见输出，
+  // 让 TerminalPane 走 replaying → live（菜单「引用当前屏幕」引的就是这块屏幕缓冲）。
+  await page.routeWebSocket(/\/pty\?ticket=/, (ws) => {
+    ws.onMessage(() => {})
+    const ctrl = (o) => Buffer.concat([Buffer.from([0]), Buffer.from(JSON.stringify(o))])
+    ws.send(ctrl({ t: 'hello' }))
+    ws.send(ctrl({ t: 'reset' }))
+    ws.send(Buffer.from('hello from stub terminal\r\n$ ls -la\r\n'))
+  })
   await page.goto(PROBE_URL, { waitUntil: 'domcontentloaded', timeout: 30000 })
   await page.waitForFunction(() => !!window.__probe, null, { timeout: 30000 })
   // 等真 loader 把探针插件装上（host 由 apply 交出来）
@@ -538,7 +553,59 @@ try {
   check('发送后黄色提示消失', (await page.evaluate(() => !document.querySelector('.attach-notice') && !document.querySelector('.attach-notice')?.textContent)))
   check('发送后图片附件清空', (await page.evaluate(() => document.querySelectorAll('.cy-im').length)) === 0)
 
-  console.log('\nT12 全程零 pageerror')
+  console.log('\nT13 终端引用：同样先弹评论确认框（引用当前屏幕 / 评论框聚焦 / 确认挂 chip / 取消）')
+  await createSession()
+  await page.waitForSelector('.term-pane[data-state="live"]', { timeout: 8000 })
+  // xterm 的写入是异步批量的：等屏幕缓冲真的出现那两行再引用（否则场景会偶发拿到空屏）。
+  await page.waitForFunction(() => (document.querySelector('.xterm-rows')?.textContent ?? '').includes('hello from stub terminal'), null, { timeout: 5000 })
+  const quoteTermScreen = async () => {
+    await page.click('.term-host', { button: 'right', position: { x: 24, y: 24 } })
+    await page.waitForSelector('.term-menu', { timeout: 3000 })
+    const items = await page.evaluate(() => [...document.querySelectorAll('.term-menu [role="menuitem"]')].map((n) => n.textContent ?? ''))
+    await page.locator('.term-menu [role="menuitem"]').nth(1).click()
+    await page.waitForSelector('[data-quote-confirm-dialog]', { timeout: 3000 })
+    return items
+  }
+  const termMenuItems = await quoteTermScreen()
+  check('终端右键菜单有引用项', termMenuItems.some((x) => x.includes('引用当前屏幕')), JSON.stringify(termMenuItems))
+  const termDlgText = await page.locator('.quote-confirm-text').innerText()
+  const termDlgSrc = await page.locator('.quote-confirm-src').innerText()
+  check('终端引用先弹二次确认框（展示屏幕内容）',
+    termDlgText.includes('hello from stub terminal') && termDlgText.includes('$ ls -la'), JSON.stringify(termDlgText))
+  check('弹窗来源 = 终端', termDlgSrc === '终端', JSON.stringify(termDlgSrc))
+  check('终端引用未确认时不挂 chip', (await chips()).length === 0, JSON.stringify(await chips()))
+  // 终端 pane 有原生 mousedown（preventDefault + 抢焦点给 xterm）：弹窗里的点击/输入不能被它吞掉。
+  await page.click('[data-quote-confirm-input]')
+  check('点评论框后焦点在评论框（终端 pane 不抢焦点）',
+    (await page.evaluate(() => document.activeElement?.getAttribute('data-quote-confirm-input'))) === '1',
+    await page.evaluate(() => document.activeElement?.className ?? ''))
+  await page.keyboard.type('终端这段报错了，帮我看看')
+  const termComment = await page.inputValue('[data-quote-confirm-input]')
+  check('弹窗评论框可键入', termComment === '终端这段报错了，帮我看看', JSON.stringify(termComment))
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(() => !document.querySelector('[data-quote-confirm-dialog]'), null, { timeout: 3000 })
+  check('Esc 取消终端引用：不挂 chip', (await chips()).length === 0, JSON.stringify(await chips()))
+  await quoteTermScreen()
+  await page.fill('[data-quote-confirm-input]', '终端这段报错了，帮我看看')
+  await page.click('[data-quote-confirm-ok]')
+  await waitChips(1)
+  const termChip = await chipFacts()
+  check('终端引用确认后挂来源 chip + 评论',
+    termChip[0].title === '终端' && termChip[0].comment.includes('终端这段报错了'), JSON.stringify(termChip))
+  check('终端引用同样不把原文塞进输入框', (await draft()) === '', JSON.stringify(await draft()))
+  const beforeTermSend = (await askBatches()).length
+  await page.click('.send-btn')
+  await page.waitForFunction((n) => window.__probe.sent().filter((c) => c.type === 'ask_batch').length > n, beforeTermSend, { timeout: 5000 })
+  const termBatch = (await askBatches()).slice(-1)[0]
+  const termSent = textOfMessage(termBatch)
+  check('终端引用 + 评论随消息发送',
+    termSent.startsWith('<quote source="终端">\n')
+      && termSent.includes('hello from stub terminal')
+      && termSent.includes('<comment>\n终端这段报错了，帮我看看\n</comment>'),
+    JSON.stringify(termSent))
+  await waitChips(0)
+
+  console.log('\nT14 全程零 pageerror')
   check('pageerror = 0', errs.length === 0, errs.slice(0, 3).join(' | '))
 
   await browser.close()

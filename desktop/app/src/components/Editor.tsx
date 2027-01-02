@@ -20,8 +20,8 @@ import { isEditorEnabled, saveBlock } from '../lib/editorState'
 import { FilePreviewTab } from './FilePreview'
 import { plainCodeHtml } from './highlight'
 import { useCodeHtml } from '../surfaces/preview/useCodeHtml'
-import { emitUI } from '../lib/uiBus'
 import { planSelectionQuote } from '../lib/selectionQuote'
+import { useQuoteConfirm } from './useQuoteConfirm'
 
 /** 光标所在行号（1 起）：行号栏高亮与「外部变更后保留光标行」共用。 */
 function lineOf(text: string, offset: number): number {
@@ -64,6 +64,8 @@ export function Editor({ tab }: { tab: FileTabInstance }) {
   const [composing, setComposing] = useState(false)
   const [askMenu, setAskMenu] = useState<{ x: number; y: number } | null>(null)
   const askMenuRef = useRef<HTMLDivElement>(null)
+  // 「Ask Agent」引用 = 统一两步流：先弹窗写评论（预填默认要求，可改可清）→ 确认才挂到输入框。
+  const { requestQuote, dialog: quoteDialog } = useQuoteConfirm()
 
   // 语法高亮层（shiki，与应用 → 代码主题同一套配色）。禁用条件：
   //   · 编辑器开关关闭 / 文档还没 ready（空白或加载中）；
@@ -155,14 +157,15 @@ export function Editor({ tab }: { tab: FileTabInstance }) {
       useAppStore.getState().showToast(t('selection.tooLarge'), 'error')
       return
     }
-    // 走统一引用通道：编辑器里选中的代码也挂来源 chip（文件 · 路径）+ 可编辑评论，
-    // 不再把整段 prompt 砸进草稿（用户 2027-01 要求「各种选中引用」都有评论能力）。
-    emitUI('composer_quote', {
+    // 走统一引用通道：编辑器里选中的代码同样先二次弹窗写评论（预填默认要求，
+    // 可改可清），确认后才挂来源 chip（文件 · 路径）—— 与对话选中/终端/文件预览一致。
+    requestQuote({
       text: plan.text,
-      comment: t('file.quoteComment'),
-      source: { id: `file:${path}`, title: `${t('file.quoteSource')} · ${path}` },
+      sourceId: `file:${path}`,
+      sourceTitle: `${t('file.quoteSource')} · ${path}`,
+      initialComment: t('file.quoteComment'),
     })
-  }, [content, path, t])
+  }, [content, path, t, requestQuote])
 
   const save = useCallback(async (overwrite = false) => {
     const blocked = saveBlock(editorDocs.get(tab.id), overwrite)
@@ -305,6 +308,7 @@ export function Editor({ tab }: { tab: FileTabInstance }) {
           <button type="button" className="editor-btn primary" onClick={askAgentSelection}>Ask Agent</button>
         </div>
       )}
+      {quoteDialog}
     </div>
   )
 }

@@ -15,8 +15,8 @@ import '@xterm/xterm/css/xterm.css'
 import { useT } from '../../i18n'
 import { useAppStore } from '../../store/useAppStore'
 import { getTransport } from '../../transport'
-import { emitUI } from '../../lib/uiBus'
 import { copyText } from '../../lib/clipboard'
+import { useQuoteConfirm } from '../useQuoteConfirm'
 import { next, type PaneState, type PaneEvent } from './paneMachine'
 import { terminalWriter } from './writer'
 import { encodeCtrl, decodeFrame, encodeData } from './frame'
@@ -46,6 +46,8 @@ export function TerminalPane({ tabId, ptyId }: { tabId: string; ptyId: string })
   const [selection, setSelection] = useState('')
   const [inserted, setInserted] = useState(false)
   const [menu, setMenu] = useState<MenuPos | null>(null)
+  // 引用到对话 = 统一两步流：先弹窗写评论 → 确认才挂到输入框（与正文右键/Ask Agent 一致）。
+  const { requestQuote, dialog: quoteDialog } = useQuoteConfirm()
 
   // 回放兜底计时器（进入 replaying 时起，离开即清）。用 ref 而已，不必触发渲染。
   const settleRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -89,15 +91,23 @@ export function TerminalPane({ tabId, ptyId }: { tabId: string; ptyId: string })
     (raw: string) => {
       const text = formatSelection(raw).slice(0, 8 << 10)
       if (!text) return false
-      emitUI('composer_quote', {
+      requestQuote({
         text,
-        source: { id: `term:${tabId}`, title: tRef.current('term.quoteSource') },
+        sourceId: `term:${tabId}`,
+        sourceTitle: tRef.current('term.quoteSource'),
+        // 确认成功才闪「已引用」（弹窗取消 = 什么都没发生）。
+        onQuoted: () => {
+          setInserted(true)
+          window.setTimeout(() => setInserted(false), 800)
+        },
+        // 取消后焦点回到终端（确认时 Composer 自己会把焦点给输入框）。
+        onClose: (confirmed) => {
+          if (!confirmed) requestAnimationFrame(() => termRef.current?.focus())
+        },
       })
-      setInserted(true)
-      window.setTimeout(() => setInserted(false), 800)
       return true
     },
-    [tabId],
+    [requestQuote, tabId],
   )
 
   const quoteSelection = useCallback(
@@ -199,6 +209,9 @@ export function TerminalPane({ tabId, ptyId }: { tabId: string; ptyId: string })
     const pane = host.parentElement ?? host
     const onMouseDown = (e: MouseEvent) => {
       if (host.contains(e.target as Node)) return
+      // 引用确认弹窗（.modal-hint）挂在本 pane 内：在弹窗里点输入框/拖选文字不能被
+      // 这里 preventDefault + 抢焦点（否则评论框根本聚焦不了）。
+      if ((e.target as Element | null)?.closest?.('.modal-hint')) return
       e.preventDefault()
       focusTerm('mousedown')
     }
@@ -379,6 +392,8 @@ export function TerminalPane({ tabId, ptyId }: { tabId: string; ptyId: string })
           <kbd>⌘⇧↵</kbd>
         </button>
       )}
+
+      {quoteDialog}
 
       {menu && (
         <div

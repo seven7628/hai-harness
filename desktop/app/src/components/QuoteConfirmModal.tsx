@@ -13,6 +13,7 @@ import { useT } from '../i18n'
 export default function QuoteConfirmModal({
   text,
   sourceTitle,
+  initialComment,
   onCancel,
   onConfirm,
 }: {
@@ -20,12 +21,14 @@ export default function QuoteConfirmModal({
   text: string
   /** 来源名（对话选中 / 终端 / 文件 · 路径）—— 与 composer_quote 的 source.title 同源。 */
   sourceTitle: string
+  /** 预填评论（文件/编辑器「Ask Agent」的默认要求）；可改可清。 */
+  initialComment?: string
   onCancel: () => void
   /** 确认时回传 trim 后的评论（空串 = 只引用、不写评论）。 */
   onConfirm: (comment: string) => void
 }) {
   const t = useT()
-  const [comment, setComment] = useState('')
+  const [comment, setComment] = useState(initialComment ?? '')
   const inputRef = useRef<HTMLTextAreaElement>(null)
 
   // 打开即聚焦评论框：用户点「引用到会话」就是为了写一句，少一次点击。
@@ -52,6 +55,8 @@ export default function QuoteConfirmModal({
   // （click 的 target 会落在遮罩上）不能把用户刚写的评论一起丢掉。
   const downOnBackdrop = useRef(false)
 
+  // 外层没有 onContextMenu 注释：父容器可能自己监听右键（终端面板的右键菜单），
+  // 所以根节点显式 stopPropagation —— 弹窗内的右键不能把终端的菜单弹出来。
   return (
     <div
       className="modal-hint open"
@@ -59,6 +64,7 @@ export default function QuoteConfirmModal({
       aria-modal="true"
       aria-label={t('selection.quoteDialogTitle')}
       data-quote-confirm-dialog="1"
+      onContextMenu={(e) => e.stopPropagation()}
       onMouseDown={(e) => { downOnBackdrop.current = e.target === e.currentTarget }}
       onClick={(e) => { if (downOnBackdrop.current && e.target === e.currentTarget) onCancel() }}
     >
